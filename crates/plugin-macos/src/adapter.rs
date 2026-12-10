@@ -654,7 +654,8 @@ pub struct MacosRuntimeAdapter<B: MacosBackend> {
     op_budget: Duration,
     /// 処理中の操作の中継の記録（`handle` が計測イベントへ移す）。
     last_relay: Option<RelayReport>,
-    /// テスト専用: 次の create の検証を、送信側が閉じるまで作業スレッド内で止める（応答しない OS 呼び出しの代役）。
+    /// テスト専用: 次の create を、検証の後・`config.json` の書き換えの前で、送信側が閉じるまで作業スレッド内で止める
+    /// （応答しない OS 呼び出しの代役）。
     #[cfg(test)]
     validation_gate: Option<std::sync::mpsc::Receiver<()>>,
     /// テスト専用: bundle を `/` 始まりの要求値からこのディレクトリ配下へ読み替える（`RuntimeBundle` は `/` 始まりを
@@ -1015,17 +1016,17 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         #[cfg(test)]
         let gate = self.validation_gate.take();
         let (spec, guest_bundle) = isolate::run(&self.workers, validation, move || {
+            let plan = plan_bundle(&shares, &bundle)?;
+            prepare_console_dir(&console_dir)?;
+            let spec = build_spec(&kernel, &initrd, plan.shares, &console_log)?;
             #[cfg(test)]
             if let Some(gate) = gate {
                 let _ = gate.recv();
             }
-            let plan = plan_bundle(&shares, &bundle)?;
-            prepare_console_dir(&console_dir)?;
-            let spec = build_spec(&kernel, &initrd, plan.shares, &console_log)?;
             // 検証が全部済んでから書く（検証で断る create は bundle を変えない）。launch 以降で失敗しても書き換えは
             // 戻さないため、bundle は create 1 回限り（CLI は create ごとに複製し直す）。
             if let Some(config) = &plan.config {
-                write_bundle_config(&bundle, config)?;
+                write_bundle_config(&bundle, config, &plan.read)?;
             }
             Ok::<_, PluginError>((spec, plan.guest_bundle))
         })
@@ -1558,6 +1559,8 @@ struct BundlePlan {
     guest_bundle: String,
     /// bind が無ければ `None`（`config.json` に触れない）。
     config: Option<Vec<u8>>,
+    /// 読んだ `config.json` の metadata（書き換えで同じファイルか・権限を見る）。
+    read: std::fs::Metadata,
 }
 
 /// bundle と `config.json` を検証し、VM へ渡す共有と bind のソースの書き換えを決める（MAC-1・MAC-4・SEC-4）。
@@ -1584,7 +1587,7 @@ fn plan_bundle(roots: &VirtiofsSharesSpec, bundle: &Path) -> Result<BundlePlan, 
     let mut shares = vec![
         VirtiofsShareSpec::new(root.tag.clone(), host_dir, root.access).with_guest_mount(mount),
     ];
-    let (buf, config) = read_bundle_config(bundle)?;
+    let (buf, config, read) = read_bundle_config(bundle)?;
     let bundle_root = config.root.ok_or_else(|| invalid(MSG_CONFIG_INVALID))?;
     // OCI の path はゲスト（Linux）のパスのため、ホストの `Path` ではなく `/` 区切りの文字列で見る。
     if bundle_root.path.is_empty() {
@@ -1634,6 +1637,7 @@ fn plan_bundle(roots: &VirtiofsSharesSpec, bundle: &Path) -> Result<BundlePlan, 
         shares,
         guest_bundle,
         config,
+        read,
     })
 }
 
@@ -1707,42 +1711,66 @@ fn rewrite_bind_sources(buf: &[u8], rewrites: &[(usize, String)]) -> Result<Vec<
     Ok(out)
 }
 
-/// 書き換えた `config.json` を bundle の中の一時ファイルから rename で置く。
+/// 書き換えた `config.json` を bundle の中の一時ファイルから rename で置く（MAC-4・SEC-4）。
 ///
 /// - 失敗: `INTERNAL`。rename の前に失敗すれば元の `config.json` が残り、作った一時ファイルは消す
-/// - 一時ファイルが既にあれば上書きせず失敗する（`create_new`。symlink も辿らない）
-/// - 権限は元の `config.json` の権限ビットを引き継ぐ（`process.env` を含みうるため広げない）
-fn write_bundle_config(bundle: &Path, config: &[u8]) -> Result<(), PluginError> {
+/// - 一時ファイル: 既にあれば上書きしない（`create_new`。symlink も辿らない）。権限は [`create_rewrite_tmp`]
+/// - 置き換えは、`read`（検証で読んだ `config.json`）と同じファイルが今もそのパスにあるときだけ。期限切れの古い
+///   作業が、作り直した後の bundle を古い内容で上書きしない（理由: docs/design/macos-shared-vm.md「④ の記録」）
+fn write_bundle_config(
+    bundle: &Path,
+    config: &[u8],
+    read: &std::fs::Metadata,
+) -> Result<(), PluginError> {
     let failed = || PluginError::new(PluginErrorCode::Internal, MSG_CONFIG_REWRITE_FAILED);
     let original = bundle.join("config.json");
-    let perms = std::fs::symlink_metadata(&original)
-        .map_err(|_| failed())?
-        .permissions();
     let tmp = bundle.join(CONFIG_REWRITE_TMP);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|_| failed())?;
-    let written = file
-        .set_permissions(perms)
-        .and_then(|()| file.write_all(config));
-    drop(file);
-    if written
-        .and_then(|()| std::fs::rename(&tmp, &original))
-        .is_err()
-    {
-        let _ = std::fs::remove_file(&tmp);
+    let mut file = create_rewrite_tmp(&tmp, read).map_err(|_| failed())?;
+    let mine = file.metadata();
+    let placed = file.write_all(config).and_then(|()| {
+        drop(file);
+        let now = std::fs::symlink_metadata(&original)?;
+        if !same_file(read, &now) {
+            return Err(std::io::Error::other("config.json was replaced"));
+        }
+        std::fs::rename(&tmp, &original)
+    });
+    if placed.is_err() {
+        // 自分の作った一時ファイルだけを消す（bundle が作り直されていれば、同じ名前は新しい作業のもの）。
+        let ours = mine.and_then(|m| Ok(same_file(&m, &std::fs::symlink_metadata(&tmp)?)));
+        if ours.unwrap_or(false) {
+            let _ = std::fs::remove_file(&tmp);
+        }
         return Err(failed());
     }
     Ok(())
 }
 
-/// bundle の `config.json` を上限つきで読み、バイト列と本 plugin が読む欄を返す（MAC-1・SEC-4）。
+/// 書き換え用の一時ファイルを新しく作る（SEC-4）。
+///
+/// unix は作る時点で `read` の権限ビット（umask でさらに狭まりうる）を渡し、元の `config.json`（`process.env` を
+/// 含みうる）より広い時点を作らない。Windows は親の ACL を継ぐ（保持役は macOS だけで、Windows の create は
+/// launch で `UNIMPLEMENTED` になる）。
+fn create_rewrite_tmp(tmp: &Path, read: &std::fs::Metadata) -> std::io::Result<std::fs::File> {
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        open.mode(read.permissions().mode() & 0o777);
+    }
+    #[cfg(not(unix))]
+    let _ = read;
+    open.open(tmp)
+}
+
+/// bundle の `config.json` を上限つきで読み、バイト列・本 plugin が読む欄・開いたファイルの metadata を返す（MAC-1・SEC-4）。
 ///
 /// symlink・通常ファイル以外は開かず、開いた後に同じファイルか（unix は dev / inode）を確かめる。開く前の
 /// 差し替えで FIFO を掴んだ場合の待ちは、呼び出し側の [`CREATE_VALIDATION_TIMEOUT`] が打ち切る。
-fn read_bundle_config(bundle: &Path) -> Result<(Vec<u8>, BundleConfig), PluginError> {
+fn read_bundle_config(
+    bundle: &Path,
+) -> Result<(Vec<u8>, BundleConfig, std::fs::Metadata), PluginError> {
     let path = bundle.join("config.json");
     let unreadable = || invalid(MSG_CONFIG_UNREADABLE);
     let before = std::fs::symlink_metadata(&path).map_err(|_| unreadable())?;
@@ -1766,7 +1794,7 @@ fn read_bundle_config(bundle: &Path) -> Result<(Vec<u8>, BundleConfig), PluginEr
     }
     let config: BundleConfig =
         serde_json::from_slice(&buf).map_err(|_| invalid(MSG_CONFIG_INVALID))?;
-    Ok((buf, config))
+    Ok((buf, config, opened))
 }
 
 #[cfg(unix)]
@@ -2908,6 +2936,82 @@ mod tests {
                     .expect("read")
                     .contains("/mnt/fandhe/bind-0")
             );
+        }
+
+        /// SEC-4・MAC-4・#2281: 書き換えの一時ファイルは作った時点から元の `config.json` の権限より広くない。
+        /// umask はプロセス全体に効くため、この試験だけを `umask 022` の子プロセスで起動し直して見る。
+        #[cfg(unix)]
+        #[test]
+        fn sec4_mac4_2281_rewrite_tmp_is_narrow_from_creation() {
+            use std::os::unix::fs::PermissionsExt;
+            const CHILD: &str = "FANDHE_CONTAINER_TEST_REWRITE_TMP_UMASK";
+            const NAME: &str =
+                "adapter::tests::typed::sec4_mac4_2281_rewrite_tmp_is_narrow_from_creation";
+            if std::env::var_os(CHILD).is_none() {
+                let out = std::process::Command::new("/bin/sh")
+                    .args(["-c", r#"umask 022 && exec "$0" --exact "$1" --nocapture"#])
+                    .arg(std::env::current_exe().expect("exe"))
+                    .arg(NAME)
+                    .env(CHILD, "1")
+                    .output()
+                    .expect("spawn");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{stdout}{stderr}");
+                assert!(stdout.contains("1 passed"), "{stdout}");
+                return;
+            }
+            let fx = fixture("tmpmode");
+            let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+            // 対照: この子プロセスの umask が 022 であること（既定の権限で作ると 0o644）。
+            let plain = fx.dir.join("plain");
+            drop(std::fs::File::create(&plain).expect("plain"));
+            assert_eq!(mode(&plain), 0o644);
+            let config = fx.dir.join("config.json");
+            std::fs::write(&config, b"{}").expect("config");
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+            let read = std::fs::symlink_metadata(&config).expect("meta");
+            let tmp = fx.dir.join(CONFIG_REWRITE_TMP);
+            let _file = create_rewrite_tmp(&tmp, &read).expect("tmp");
+            assert_eq!(mode(&tmp), 0o600);
+        }
+
+        /// MAC-4・SEC-4・REPAIR-5・#2281: 期限切れで残った古い create の作業は、同じ ID・同じパスで作り直した
+        /// bundle の `config.json` を上書きしない（読んだファイルと別のファイルなら書かずに失敗する）。
+        /// Windows は同じファイルかを std で見られず対象外（`same_file`）。
+        #[cfg(unix)]
+        #[test]
+        fn mac4_sec4_2281_stale_rewrite_keeps_recreated_bundle() {
+            let fx = fixture("bindstale");
+            let (mut a, _f) = adapter(&fx);
+            a.create_validation_timeout = Duration::from_millis(20);
+            let mounts = format!("[{}]", bind_json(&host(&fx, "s/data"), r#"["ro"]"#));
+            let b = bind_bundle(&fx, "s", &mounts);
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            a.validation_gate = Some(gate);
+            assert_eq!(
+                err_of(a.handle(create("c", &b, None))),
+                (PluginErrorCode::Timeout, MSG_VALIDATION_TIMEOUT.to_string())
+            );
+            assert_eq!(
+                err_of(a.handle(delete("c", false))).0,
+                PluginErrorCode::NotFound
+            );
+            let dir = fx.dir.join("s");
+            std::fs::remove_dir_all(&dir).expect("remove");
+            bind_bundle(&fx, "s", &mounts);
+            let fresh = std::fs::read(dir.join("config.json")).expect("fresh");
+            drop(release);
+            for _ in 0..500 {
+                if a.workers.live() == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(a.workers.live(), 0);
+            assert_eq!(std::fs::read(dir.join("config.json")).expect("read"), fresh);
+            assert!(!dir.join(CONFIG_REWRITE_TMP).exists());
         }
 
         /// MAC-4・REPAIR-5・#2281: bind は `MAX_BIND_MOUNTS` 件まで（bundle の共有と合わせて

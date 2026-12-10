@@ -519,6 +519,52 @@ fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
     assert!(rec.lock().expect("lock").launched.is_empty());
 }
 
+/// MAC-4・SEC-4・PLUG-1（#2281）: 自分の bundle の中のディレクトリを読み取り専用で bind する create は、UDS 越しに
+/// 受け付けられる。ソースのディレクトリだけを `bind-0`（読み取り専用）で共有し、`config.json` のソースをゲスト側の
+/// パスへ書き換え、ゲストの CLI へ create を中継する。
+#[test]
+fn mac4_sec4_2281_read_only_bind_is_accepted_over_uds() {
+    let mut h = E2e::start();
+    let data = h.dir.path().join("bb").join("data");
+    std::fs::create_dir_all(&data).expect("bind source");
+    let config = serde_json::json!({
+        "ociVersion": "1.2.0",
+        "root": {"path": "rootfs", "readonly": true},
+        "mounts": [{"destination": "/d", "type": "bind",
+                    "source": data.to_str().expect("utf8"), "options": ["rbind", "ro"]}],
+    });
+    let b = bundle(h.dir.path(), "bb", &config.to_string());
+    assert_eq!(
+        expect_ok(h.call(1, create("c1", &b, Some(2))), 1),
+        status("c1", RuntimeState::Created, 2)
+    );
+    let written: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(h.dir.path().join("bb").join("config.json")).expect("config.json"),
+    )
+    .expect("json");
+    assert_eq!(written["mounts"][0]["source"], "/mnt/fandhe/bind-0");
+    assert_eq!(
+        written["mounts"][0]["options"],
+        serde_json::json!(["rbind", "ro"])
+    );
+    let (o, rec) = h.disconnect();
+    assert_eq!(o.events, vec![("create", None, 1, 0)]);
+    let rec = rec.lock().expect("lock");
+    assert_eq!(rec.launched.len(), 1);
+    let spec = &rec.launched[0];
+    assert_eq!(
+        spec.effective_cmdline().expect("cmdline").as_str(),
+        "console=hvc0 fandhe.virtiofs=b:/mnt/fandhe/b:ro fandhe.virtiofs=bind-0:/mnt/fandhe/bind-0:ro"
+    );
+    let shares = spec.shares.shares();
+    assert_eq!(shares.len(), 2);
+    assert_eq!(shares[1].host_dir.as_path(), data);
+    assert_eq!(
+        rec.relays,
+        ["--root /run/fandhe-container create --bundle /mnt/fandhe/b -- c1"]
+    );
+}
+
 /// MAC-4・PLUG-1（#2281）: kill・state・delete はゲスト内 CLI へ中継される。kill は VM を止めず、state は
 /// ゲストの状態を返し、delete は VM を止めて登録を外す。全プロセス宛ての kill は中継せず `UNIMPLEMENTED`。
 #[test]

@@ -1,8 +1,8 @@
 //! macOS の `create`・`start`・`stop`・`kill`・`state` を VM 保持役（`<--root>/@vm-keeper`）へ中継する（設計 4.4 の B。MAC-4・CLI-1）。
 //!
 //! - 手順: 要求の検証 → plugin の検証と死活確認 → 保持役の起動か確認 → 中継 → 応答の ID・種別・状態の照合
-//! - create: 所属の登録 → bundle の配置（`keeper_bundle`）→ 中継。失敗は bundle、登録の順に片付け、
-//!   結果が不明（`Unsure`）なら作られたかもしれないので片付けない
+//! - create: 所属の登録 → bundle の配置（`keeper_bundle`）→ 起動しない中継。片付けは作られていないと確かな
+//!   失敗だけで、ほかは bundle と登録を残す（[`create_cleanup`]）
 //! - 再送: 要求を受けていないと確かな `RelayError::NotSent` だけ、起動の確認から 1 回やり直す。`Unknown`・`Replied` は再送しない
 //! - 計測（REPAIR-4）: 起動の確認は `vm_keeper_ensure`、中継は試行ごとに `vm_keeper_relay.<種類>.<結果>`、
 //!   create は `vm_keeper_register`・`vm_keeper_create_cleanup.<段>`、stop は `vm_keeper_stop.<結果>`、コマンド全体を 1 件。
@@ -30,7 +30,7 @@ use fandhe_container_plugin::runtime_rpc::{
 use fandhe_container_supervisor::vm_keeper::client::{
     ENSURE_RUNNING_TIMEOUT_DEFAULT, KeeperClient, RelayError, spawn_keeper,
 };
-use fandhe_container_supervisor::vm_keeper::protocol::relay_kind;
+use fandhe_container_supervisor::vm_keeper::protocol::{NOT_RELAYED, relay_kind};
 
 use super::CliExit;
 use super::args::{
@@ -110,19 +110,19 @@ pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
     lifecycle_exit(LifecycleOp::Create, r)
 }
 
-/// create の中継の材料（検証済みの ID・annotations と、読んだ bundle）。
+/// create の中継の材料（検証済みの ID と、読んだ bundle）。
 #[derive(Debug)]
 struct CreatePlan {
     id: ContainerId,
-    annotations: RuntimeAnnotations,
     source: keeper_bundle::Source,
 }
 
 /// create の要求を検証し、bundle を読む（保持役・共有ルートには触らない）。
 ///
 /// - ネットワーク系・pasta・起動オプションの指定は Linux の create と同じ順で先に検査する（`INVALID_ARGUMENT` が優先）
-/// - 保持役の経路で運べない指定（`--label` 以外の起動オプション・`--image`・pasta）は黙って捨てず `UNIMPLEMENTED`
-/// - ID・bundle・label は Linux の create と同じ検査（`build_create_request`）を通す
+/// - 保持役の経路で運べない指定（`--label` を含む起動オプション・`--image`・pasta）は黙って捨てず `UNIMPLEMENTED`。
+///   plugin-macos の create は annotations をゲストへ渡さないため、`--label` も受けない
+/// - ID・bundle は Linux の create と同じ検査（`build_create_request`）を通す
 fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, TraitError> {
     let named = super::create_network::check_network_options(
         &args.options.network,
@@ -134,27 +134,17 @@ fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, Tra
         super::create_pasta::detect_install()?,
     )?;
     super::create_options::document_of(&args.options, None)?;
-    let only_labels = CreateOptionArgs {
-        labels: args.options.labels.clone(),
-        ..CreateOptionArgs::default()
-    };
-    if args.image.is_some() || global.pasta.is_some() || args.options != only_labels {
+    if args.image.is_some() || global.pasta.is_some() || args.options != CreateOptionArgs::default()
+    {
         return Err(TraitError::new(
             ErrorCode::Unimplemented,
-            "create through the vm keeper accepts only --label yet",
+            "create through the vm keeper does not accept startup options yet",
         ));
     }
     let req = build_create_request(args)?;
-    let annotations = RuntimeAnnotations::new(
-        req.annotations()
-            .iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned())),
-    )
-    .map_err(|_| unencodable())?;
     let source = keeper_bundle::read_source(req.bundle())?;
     Ok(CreatePlan {
         id: req.id().clone(),
-        annotations,
         source,
     })
 }
@@ -162,9 +152,10 @@ fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, Tra
 /// create を保持役へ中継する。順序は 所属の登録 → bundle の配置 → 中継（設計書「3 本目の記録」）。
 ///
 /// - 登録の失敗（衝突・不明を含む）は何も片付けずに返す（他の create の登録・bundle を消さない）
-/// - 配置・中継が失敗したら bundle を消してから登録を外す。ただし中継の結果が不明（[`Failed::Unsure`]）なら、
-///   作られたかもしれないので片付けない（delete で外す）
-/// - 記録: 登録を `vm_keeper_register`、片付けを段ごとに（[`create_cleanup`]）
+/// - 中継は起動しない（`Spawn::No`）。登録の後に保持役が入れ替わったら、登録の無い保持役へ Create を通さない
+///   （居なければ `NotSent`、別の CLI が起こした保持役なら登録の照合で断られる）
+/// - 配置・中継の失敗の片付けは [`create_cleanup`] が判定する
+/// - 記録: 登録を `vm_keeper_register`、片付けを段ごとに
 fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> Result<(), Failed> {
     ensure_keeper(&keeper.client, &keeper.exe, &keeper.base, recorder).map_err(Failed::Relay)?;
     let started = Instant::now();
@@ -201,22 +192,23 @@ fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> R
             let req = RuntimeRequest::Create(CreateBody {
                 id: runtime_id(plan.id.as_str()).map_err(Failed::Relay)?,
                 bundle,
-                annotations: plan.annotations,
+                annotations: RuntimeAnnotations::default(),
                 instance: None,
             });
-            keeper.relay(&req, Expect::Created, recorder, Spawn::Yes)
+            keeper.relay(&req, Expect::Created, recorder, Spawn::No)
         });
     match relayed {
         Ok(_) => Ok(()),
-        Err(e @ Failed::Unsure(_)) => Err(e),
         Err(e) => Err(create_cleanup(keeper, recorder, &plan.id, Some(&dir), e)),
     }
 }
 
-/// create の失敗の後に、置いた bundle（あれば）を消してから登録を外す。
+/// create の失敗の後始末。VM とコンテナが作られていないと確かな失敗（[`nothing_created`]）だけ、置いた bundle
+/// （あれば）を消してから登録を外す。ほかは delete で片付けるよう両方を残す。
 ///
-/// - 記録: 段ごとに `vm_keeper_create_cleanup.remove`（bundle があるときだけ）・`vm_keeper_create_cleanup.unregister`
-/// - 戻り値: 元の失敗（code は変えない）。片付けで残したものがあれば文言に固定文言で添える
+/// - 記録: 片付けは段ごとに `vm_keeper_create_cleanup.remove`（bundle があるときだけ）・`.unregister`、
+///   残したら `vm_keeper_create_cleanup.kept.<replied|unsure>`（失敗）
+/// - 戻り値: 元の失敗（code は変えない）。残したものがあれば文言に固定文言で添える
 fn create_cleanup(
     keeper: &Keeper,
     recorder: &OpRecorder,
@@ -224,6 +216,23 @@ fn create_cleanup(
     dir: Option<&Path>,
     failed: Failed,
 ) -> Failed {
+    if !nothing_created(&failed) {
+        let why = if matches!(failed, Failed::Replied(_)) {
+            "replied"
+        } else {
+            "unsure"
+        };
+        record(
+            recorder,
+            &format!("vm_keeper_create_cleanup.kept.{why}"),
+            false,
+            Duration::ZERO,
+        );
+        return append(
+            failed,
+            "the bundle and the registration were kept for delete",
+        );
+    }
     let removed = dir.is_none_or(|d| {
         let started = Instant::now();
         let ok = keeper_bundle::remove(d).is_ok();
@@ -253,11 +262,27 @@ fn create_cleanup(
         (true, false) => "the registration",
         (false, false) => "the placed bundle and the registration",
     };
+    append(failed, &format!("cleanup left {left} behind"))
+}
+
+/// create の失敗が、VM とコンテナを作っていないと確かか。
+///
+/// - 確か: 保持役へ Create を届けていない（[`Failed::Setup`]・[`Failed::Relay`]。`NotSent` を含む）か、
+///   保持役が plugin へ渡さずに断った（文言が [`NOT_RELAYED`] の一つ）
+/// - 不確か: plugin の失敗の答え（core が文言を code だけにするため、launch の前の拒否と区別できない）と
+///   [`Failed::Unsure`]
+fn nothing_created(failed: &Failed) -> bool {
+    match failed {
+        Failed::Setup(_) | Failed::Relay(_) => true,
+        Failed::Replied(e) => NOT_RELAYED.contains(&e.message()),
+        Failed::Unsure(_) => false,
+    }
+}
+
+/// 失敗の文言に `; <note>` を添える（code・detail は保つ）。
+fn append(failed: Failed, note: &str) -> Failed {
     failed.map(|e| {
-        let added = TraitError::new(
-            e.code(),
-            format!("{}; cleanup left {left} behind", e.message()),
-        );
+        let added = TraitError::new(e.code(), format!("{}; {note}", e.message()));
         match e.detail() {
             Some(d) => added.with_detail(d),
             None => added,
@@ -1229,7 +1254,7 @@ mod tests {
 
         use fandhe_container_plugin::{Frame, JsonLinesPeerAuthObserver, RpcTimeout, UdsListener};
         use fandhe_container_supervisor::vm_keeper::protocol::{
-            Reason, Request, Response, encode_relay_reply,
+            MSG_CREATE_NOT_REGISTERED, Reason, Request, Response, encode_relay_reply,
         };
 
         use super::super::super::args::{
@@ -1248,10 +1273,14 @@ mod tests {
             GoneAtStatus(u32),
             /// 登録に `AlreadyRegistered` を返す（ほかは `Answer`）。
             RegisterTaken,
-            /// create の中継に plugin の失敗（`FAILED_PRECONDITION`）を返す（`Replied`）。
-            CreateRefused,
-            /// `CreateRefused` に加え、登録の解除に `NotRegistered` を返す（片付けの失敗）。
-            CreateRefusedUnregisterFails,
+            /// create の中継に `FAILED_PRECONDITION` の失敗をこの文言で返す（`Replied`）。
+            /// `unregister_fails` なら登録の解除に `NotRegistered` を返す（片付けの失敗）。
+            CreateRefused {
+                message: &'static str,
+                unregister_fails: bool,
+            },
+            /// 登録に答えた直後に listener を閉じて socket を消し、bind し直さない（登録の後の保持役の入れ替わり）。
+            GoneAfterRegister,
             /// 中継を読んだ後、応答せずに閉じる（`Unknown`）。
             Hangup,
             /// stop の相手。kill に稼働中、state に n 回まで稼働中・以後は停止済みを返す。
@@ -1367,14 +1396,11 @@ mod tests {
                             listener = None;
                             let _ = std::fs::remove_file(socket);
                         }
-                        let reply = if matches!(
-                            mode,
-                            Mode::CreateRefused | Mode::CreateRefusedUnregisterFails
-                        ) && matches!(r.request, RuntimeRequest::Create(_))
-                        {
-                            Err(TraitError::new(ErrorCode::FailedPrecondition, "refused"))
-                        } else {
-                            Ok(answer(mode, &got))
+                        let reply = match (mode, &r.request) {
+                            (Mode::CreateRefused { message, .. }, RuntimeRequest::Create(_)) => {
+                                Err(TraitError::new(ErrorCode::FailedPrecondition, message))
+                            }
+                            _ => Ok(answer(mode, &got)),
                         };
                         encode_relay_reply(r.id, &reply).expect("encode")
                     }
@@ -1383,11 +1409,20 @@ mod tests {
                             (Mode::RegisterTaken, Request::Register(_)) => {
                                 Reason::AlreadyRegistered
                             }
-                            (Mode::CreateRefusedUnregisterFails, Request::Unregister(_)) => {
-                                Reason::NotRegistered
-                            }
+                            (
+                                Mode::CreateRefused {
+                                    unregister_fails: true,
+                                    ..
+                                },
+                                Request::Unregister(_),
+                            ) => Reason::NotRegistered,
                             _ => Reason::Ok,
                         };
+                        if mode == Mode::GoneAfterRegister && matches!(req, Request::Register(_)) {
+                            gone_for_good = true;
+                            listener = None;
+                            let _ = std::fs::remove_file(socket);
+                        }
                         registry.push(req);
                         Response {
                             reason,
@@ -1858,25 +1893,12 @@ mod tests {
             assert_eq!(spawned, "x\n", "the keeper must be spawned once");
         }
 
-        /// create の要求（`--label a=b`）を、試験の外から組み立てた期待値として返す（annotations の写し方は本番と同じ）。
-        fn create_body(scene: &Scene, bundle: &Path) -> RuntimeRequest {
-            let a = parse_create(vec![
-                "--bundle".into(),
-                scene.dir.join("b").into_os_string(),
-                "--label".into(),
-                "a=b".into(),
-                "c1".into(),
-            ])
-            .expect("create args");
-            let req = build_create_request(&a).expect("request");
-            let annotations = req
-                .annotations()
-                .iter()
-                .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        /// 置いた位置の bundle を指す `c1` の create の要求（annotations は空）。
+        fn create_body(bundle: &Path) -> RuntimeRequest {
             RuntimeRequest::Create(CreateBody {
                 id: rid("c1"),
                 bundle: RuntimeBundle::new(bundle.to_str().expect("utf-8")).expect("bundle"),
-                annotations: RuntimeAnnotations::new(annotations).expect("annotations"),
+                annotations: RuntimeAnnotations::default(),
                 instance: None,
             })
         }
@@ -1893,7 +1915,7 @@ mod tests {
         /// 所属を登録してから bundle を共有ルートへ置き、置いた位置で create を中継して成功する（MAC-4・CLI-1）。
         /// 置いた物は config.json が同じバイト列（0644）、rootfs の通常ファイルは中身と権限（setuid は落とす）、
         /// symlink は辿らず同じ先で写る。
-        /// 起動の確認は登録の前と中継の試行の前で 2 回（中継の `NotSent` をやり直せるように）。
+        /// 起動の確認は登録の前の 1 回だけ（中継は起動しない）。
         #[test]
         fn mac4_cli1_2281_create_registers_places_and_relays() {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1910,11 +1932,11 @@ mod tests {
             std::os::unix::fs::symlink("/etc/passwd", b.join("rootfs/link")).expect("symlink");
             let keeper = scene.keeper(Mode::Answer);
             let b_arg = b.to_str().expect("utf-8");
-            let exit = scene.run(&["create", "--bundle", b_arg, "--label", "a=b", "c1"]);
+            let exit = scene.run(&["create", "--bundle", b_arg, "c1"]);
             assert!(matches!(exit, CliExit::Success), "{exit:?}");
             let placed = share.join("c1");
             let served = keeper.finish_all();
-            assert_eq!(served.relays, [create_body(&scene, &placed)]);
+            assert_eq!(served.relays, [create_body(&placed)]);
             assert_eq!(served.registry, [Request::Register(cid("c1"))]);
             let config = std::fs::read(placed.join("config.json")).expect("config");
             assert_eq!(config, CONFIG.as_bytes());
@@ -1932,7 +1954,7 @@ mod tests {
                 scene.ops(),
                 [
                     "\"create\",1,0,1",
-                    "\"vm_keeper_ensure\",2,0,2",
+                    "\"vm_keeper_ensure\",1,0,1",
                     "\"vm_keeper_register\",1,0,1",
                     "\"vm_keeper_relay.create.ok\",1,0,1",
                 ]
@@ -1986,51 +2008,99 @@ mod tests {
             assert_eq!(e.code(), ErrorCode::AlreadyExists);
         }
 
-        /// plugin が create を失敗で答えたら（`Replied`）、置いた bundle を消してから登録を外し、plugin の失敗を返す。
+        /// plugin が create を失敗で答えたら（`Replied`）、launch の前か後かを区別できないので bundle も登録も残し、
+        /// 残したことを記録と文言で示す（codex P1・MAC-4・REPAIR-4）。
         #[test]
-        fn mac4_cli1_2281_create_refused_cleans_up() {
+        fn mac4_cli1_2281_create_plugin_refusal_keeps_bundle_and_registration() {
             let scene = Scene::new("crref");
             let share = scene.share();
             let b = scene.bundle(CONFIG);
-            let keeper = scene.keeper(Mode::CreateRefused);
+            let keeper = scene.keeper(Mode::CreateRefused {
+                message: "plugin backend call failed with FAILED_PRECONDITION",
+                unregister_fails: false,
+            });
             let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
             let served = keeper.finish_all();
             assert_eq!(served.relays.len(), 1, "{:?}", served.relays);
-            assert_eq!(
-                served.registry,
-                [Request::Register(cid("c1")), Request::Unregister(cid("c1"))]
-            );
-            assert!(
-                !share.join("c1").exists(),
-                "the placed bundle must be removed"
-            );
+            assert_eq!(served.registry, [Request::Register(cid("c1"))]);
+            assert!(share.join("c1/config.json").exists(), "the bundle is kept");
             let CliExit::Runtime(e) = exit else {
                 panic!("a refused create must fail: {exit:?}");
             };
             assert_eq!(
                 (e.code(), e.message()),
-                (ErrorCode::FailedPrecondition, "refused")
+                (
+                    ErrorCode::FailedPrecondition,
+                    "plugin backend call failed with FAILED_PRECONDITION; \
+                     the bundle and the registration were kept for delete"
+                )
             );
             assert_eq!(
                 scene.ops(),
                 [
                     "\"create\",0,1,1",
-                    "\"vm_keeper_create_cleanup.remove\",1,0,1",
-                    "\"vm_keeper_create_cleanup.unregister\",1,0,1",
-                    "\"vm_keeper_ensure\",2,0,2",
+                    "\"vm_keeper_create_cleanup.kept.replied\",0,1,1",
+                    "\"vm_keeper_ensure\",1,0,1",
                     "\"vm_keeper_register\",1,0,1",
                     "\"vm_keeper_relay.create.replied\",0,1,1",
                 ]
             );
         }
 
-        /// 片付けで登録を外せなければ、段ごとの記録に失敗が残り、元の code のまま残したものを文言で知らせる。
+        /// 保持役が plugin へ渡さずに断ったら（`NOT_RELAYED` の文言）、作られていないので bundle を消してから
+        /// 登録を外し、保持役の失敗を返す（MAC-4）。
+        #[test]
+        fn mac4_cli1_2281_create_keeper_refusal_cleans_up() {
+            for (i, message) in NOT_RELAYED.into_iter().enumerate() {
+                let scene = Scene::new(&format!("crkr{i}"));
+                let share = scene.share();
+                let b = scene.bundle(CONFIG);
+                let keeper = scene.keeper(Mode::CreateRefused {
+                    message,
+                    unregister_fails: false,
+                });
+                let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
+                let served = keeper.finish_all();
+                assert_eq!(served.relays.len(), 1, "{message}");
+                assert_eq!(
+                    served.registry,
+                    [Request::Register(cid("c1")), Request::Unregister(cid("c1"))],
+                    "{message}"
+                );
+                assert!(!share.join("c1").exists(), "{message}");
+                let CliExit::Runtime(e) = exit else {
+                    panic!("a refused create must fail: {exit:?}");
+                };
+                assert_eq!(
+                    (e.code(), e.message()),
+                    (ErrorCode::FailedPrecondition, message)
+                );
+                assert_eq!(
+                    scene.ops(),
+                    [
+                        "\"create\",0,1,1",
+                        "\"vm_keeper_create_cleanup.remove\",1,0,1",
+                        "\"vm_keeper_create_cleanup.unregister\",1,0,1",
+                        "\"vm_keeper_ensure\",1,0,1",
+                        "\"vm_keeper_register\",1,0,1",
+                        "\"vm_keeper_relay.create.replied\",0,1,1",
+                    ],
+                    "{message}"
+                );
+            }
+        }
+
+        /// 片付けで登録を外せなければ（別の CLI が起こした新しい保持役に登録が無い）、段ごとの記録に失敗が残り、
+        /// 元の code のまま残したものを文言で知らせる。
         #[test]
         fn mac4_cli1_2281_create_cleanup_failure_is_reported() {
             let scene = Scene::new("crclf");
             let share = scene.share();
             let b = scene.bundle(CONFIG);
-            let keeper = scene.keeper(Mode::CreateRefusedUnregisterFails);
+            let keeper = scene.keeper(Mode::CreateRefused {
+                message: MSG_CREATE_NOT_REGISTERED,
+                unregister_fails: true,
+            });
             let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
             let served = keeper.finish_all();
             assert_eq!(
@@ -2045,7 +2115,8 @@ mod tests {
                 (e.code(), e.message()),
                 (
                     ErrorCode::FailedPrecondition,
-                    "refused; cleanup left the registration behind"
+                    "the container is not registered with this vm keeper; \
+                     cleanup left the registration behind"
                 )
             );
             assert_eq!(
@@ -2054,7 +2125,7 @@ mod tests {
                     "\"create\",0,1,1",
                     "\"vm_keeper_create_cleanup.remove\",1,0,1",
                     "\"vm_keeper_create_cleanup.unregister\",0,1,1",
-                    "\"vm_keeper_ensure\",2,0,2",
+                    "\"vm_keeper_ensure\",1,0,1",
                     "\"vm_keeper_register\",1,0,1",
                     "\"vm_keeper_relay.create.replied\",0,1,1",
                 ]
@@ -2081,23 +2152,45 @@ mod tests {
                     panic!("an unsure create must fail: {exit:?}");
                 };
                 assert_eq!(e.code(), code, "{mode:?}");
+                assert!(
+                    e.message()
+                        .ends_with("; the bundle and the registration were kept for delete"),
+                    "{mode:?}: {}",
+                    e.message()
+                );
+                assert!(
+                    scene
+                        .ops()
+                        .contains(&"\"vm_keeper_create_cleanup.kept.unsure\",0,1,1".to_owned()),
+                    "{mode:?}"
+                );
             }
         }
 
-        /// 中継が `NotSent` なら起動の確認からやり直し、create は 1 回だけ届いて成功する（登録は 1 回）。
+        /// 登録の後に保持役が居なくなったら、起動し直して Create を届けることはせず（`Spawn::No`）、
+        /// 届けていないので bundle を消す。登録は保持役が居ないので外せず、文言で知らせる（antigravity P1・MAC-4）。
         #[test]
-        fn mac4_cli1_2281_create_not_sent_retries_once() {
-            let scene = Scene::new("crretry");
-            scene.share();
+        fn mac4_cli1_2281_create_keeper_gone_after_register_is_not_relayed() {
+            let scene = Scene::new("crgone");
+            let share = scene.share();
             let b = scene.bundle(CONFIG);
-            let keeper = scene.keeper(Mode::GoneAtStatus(2));
+            let keeper = scene.keeper(Mode::GoneAfterRegister);
             let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
-            assert!(matches!(exit, CliExit::Success), "{exit:?}");
             let served = keeper.finish_all();
-            assert_eq!(served.relays.len(), 1, "{:?}", served.relays);
+            assert!(served.relays.is_empty(), "{:?}", served.relays);
             assert_eq!(served.registry, [Request::Register(cid("c1"))]);
-            let spawned = std::fs::read_to_string(scene.marker()).expect("marker");
-            assert_eq!(spawned, "x\n", "the keeper must be spawned once");
+            assert!(!share.join("c1").exists(), "the placed bundle is removed");
+            assert!(!scene.marker().exists(), "the keeper must not be spawned");
+            let CliExit::Runtime(e) = exit else {
+                panic!("a create without the keeper must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (
+                    ErrorCode::Unavailable,
+                    "the vm keeper is not running; cleanup left the registration behind"
+                )
+            );
         }
 
         /// bundle・起動オプションの検証で止まる要求と運べない指定は、保持役に触れず（登録も置き場所も作らず）失敗する。
@@ -2108,7 +2201,7 @@ mod tests {
             let b = scene.bundle(&CONFIG.replace("\"rootfs\"", "\"../rootfs\""));
             let b = b.to_str().expect("utf-8");
             let keeper = scene.keeper(Mode::Answer);
-            let cases: [(&[&str], ErrorCode); 3] = [
+            let cases: [(&[&str], ErrorCode); 4] = [
                 (&["create", "--bundle", b, "c1"], ErrorCode::InvalidArgument),
                 (
                     &["create", "--bundle", b, "--ulimit", "bogus", "c1"],
@@ -2116,6 +2209,10 @@ mod tests {
                 ),
                 (
                     &["create", "--bundle", b, "--env", "A=1", "c1"],
+                    ErrorCode::Unimplemented,
+                ),
+                (
+                    &["create", "--bundle", b, "--label", "a=b", "c1"],
                     ErrorCode::Unimplemented,
                 ),
             ];

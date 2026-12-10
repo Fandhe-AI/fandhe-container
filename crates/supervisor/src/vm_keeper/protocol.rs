@@ -284,6 +284,28 @@ fn relay_reply_malformed() -> TraitError {
     TraitError::new(ErrorCode::Internal, "vm keeper relay reply is malformed")
 }
 
+/// 保持役が中継を常駐の plugin へ渡さずに返す失敗の文言（[`NOT_RELAYED`]）。
+pub const MSG_KEEPER_STOPPING: &str = "the vm keeper is stopping";
+/// 中継の待ち行列が満杯（[`NOT_RELAYED`]）。
+pub const MSG_RELAY_QUEUE_FULL: &str = "vm keeper relay queue is full";
+/// VM の状態のロックが poison していた（[`NOT_RELAYED`]）。
+pub const MSG_VM_STATE_POISONED: &str = "vm keeper relay found the vm state poisoned";
+/// create の ID がこの保持役の世代に登録されていない（[`NOT_RELAYED`]）。
+pub const MSG_CREATE_NOT_REGISTERED: &str = "the container is not registered with this vm keeper";
+/// 常駐の plugin が起動前か停止後（[`NOT_RELAYED`]）。
+pub const MSG_BACKEND_NOT_RUNNING: &str = "backend vm is not running";
+
+/// 保持役が plugin へ渡す前に返す失敗の文言の一覧。起動役は、Error の応答の文言がこの一覧と一致すれば
+/// 「plugin は実行していない」と読んでよい。
+/// - 前提: plugin の失敗の文言は core が `plugin backend call failed with <CODE>` へ置き換えるので、一覧と重ならない
+pub const NOT_RELAYED: [&str; 5] = [
+    MSG_KEEPER_STOPPING,
+    MSG_RELAY_QUEUE_FULL,
+    MSG_VM_STATE_POISONED,
+    MSG_CREATE_NOT_REGISTERED,
+    MSG_BACKEND_NOT_RUNNING,
+];
+
 /// 応答の結果分類（機械可読。`Ok` 以外は要求を適用していない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

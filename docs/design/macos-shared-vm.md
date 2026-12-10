@@ -95,7 +95,9 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     - 試験: 結合試験のシナリオ L（ping・state の成功と `NOT_FOUND` の文言の透過、ログに ID が出ないこと）と、`protocol.rs`・`server.rs`・`client.rs` の単体試験
   - 3 本目の分け方: 1 本にすると 300 行を大きく超え、保持役の前提（受付と中継の並行・去った起動役の扱い）と本番の CLI の起動経路の切り替えを同じ PR で判断することになるため、次の 3 本に分ける
     - 3 本目の 1 本目（この節の「中継のスレッド」以下を足した本）: 保持役の側の前提だけ。中継を専用スレッドへ出す（#5345 の 2 点目）、期限で去った起動役の要求を実行しない、#5345 の 1 点目の文書の直し。CLI はまだ保持役を使わず、本番の create は今の main と同じく `FAILED_PRECONDITION` で断られる
-    - 2 本目: CLI の `DetachedLifecycleUnsupported` の経路を、基底 `<--root>/@vm-keeper` の `ensure_running` と中継に切り替える。`RelayError::NotSent` だけを未実行（やり直してよい）とし、`Unknown`・`Replied` は構造化エラーで返して再実行も成功扱いもしない。要求ごとに種類・結果・時間の構造化された 1 行を出し、要求の本体は出さない
+    - 2 本目: CLI の `DetachedLifecycleUnsupported` の経路を、基底 `<--root>/@vm-keeper` の `ensure_running` と中継に切り替える。`RelayError::NotSent` だけを未実行（やり直してよい）とし、`Unknown`・`Replied` は構造化エラーで返して再実行も成功扱いもしない。要求ごとに種類・結果・時間の構造化された 1 行を出し、要求の本体は出さない。300 行を超えるため 2 本に分ける（下の「2 本目の 1 本目の記録」）
+      - 2 本目の 1 本目: start・kill だけを中継する
+      - 2 本目の 2 本目: state（出力の形への写像）と stop（猶予）を中継する
     - 3 本目: bundle を `vm-default-share/` の下に置く手順と、所属の登録・解除と create・delete の順序
   - 中継のスレッド（#5345 の 2 点目。`crates/supervisor/src/vm_keeper/server.rs`）: 受付ループは中継を実行せず、長さ `RELAY_QUEUE_CAP`（4）の待ち行列へ渡して次の接続へ戻る。中継は専用スレッド 1 本が順に 1 件ずつ実行する。VM への操作（死活確認・中継・停止）は 1 つの mutex で直列にし、受付は死活確認に `try_lock` だけを使う（中継の実行中は確かめを飛ばす。その中継の失敗が VM の異常を返す）。このため status・register・unregister は中継の実行中も予算 5 秒の内に応える（結合試験のシナリオ M）
     - 待ち行列が満杯なら中継せずに `RESOURCE_EXHAUSTED`（`vm keeper relay queue is full`）を返し、ログの `result` は `queue_full`。実行はしないが、plugin-macos もゲストのコマンドの失敗を `RESOURCE_EXHAUSTED` で返すため、起動役からは実行後の失敗と区別できない。起動役は他の `Replied` と同じく扱い、再実行しない。深い待ち行列は採らない。1 件が最大 10 秒かかり、起動役の読み取りも 10 秒のため、深く積んでも起動役が去った後の要求が増えるだけになるため
@@ -107,6 +109,17 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     - 残る窓: 確かめた後・応答を書く前に起動役が去ると（確かめはロックの後のため、死活確認のロック待ちの間に去った起動役は窓に入らない）、保持役は実行し、起動役は `Unknown` を受ける。2 本目の CLI は `Unknown` を再実行しないため二重には実行しないが、利用者には結果が分からない。plugin-macos は状態で重複を断る（create は `ALREADY_EXISTS`、delete は `NOT_FOUND`、済んだ start は `FAILED_PRECONDITION`）ので、利用者がやり直しても多くは安全に失敗する。kill は冪等でなく、やり直すとシグナルが 2 回届きうる。実 VM で未計測（#5322）
     - 採らない案: 中継の要求に期限の時刻を載せ、過ぎていれば実行しない案。ホストの時計の比較で済むが、プロトコルの形式を変え、切断の確かめと同じく確かめた後の窓は残るため
   - 試験: 結合試験のシナリオ M（中継の実行中に status が応えること、待ち行列の満杯の `RESOURCE_EXHAUSTED` と未実行、送ってすぐ閉じた要求の `abandoned` と未実行）、N（中継の実行中に猶予が過ぎたとき、待ち行列の中継が `UNAVAILABLE` で未実行になり、VM の停止が実行中の中継の後になること）と、`server.rs` の単体試験（`relay` の行の語彙、2 スレッドからの件数、ロックを持ったままの panic で poison したロックが `INTERNAL` になること、受け手の無い待ち行列で中継が `UNAVAILABLE` になり受付へ停止を知らせること）。M の status の段は、中継を受付ループで実行していた base では期限切れで失敗する。poison の単体試験は、poison を VM の喪失と数えていた写像では `UNAVAILABLE` になって失敗する
+  - 2 本目の 1 本目の記録（MAC-4・CLI-1・REPAIR-4・REPAIR-5。`crates/cli/src/commands/keeper_relay.rs`）: macOS（cli の `plugin` feature あり）の `start`・`kill` は、状態ストアを使わず保持役へ中継する。cli の `plugin` feature は supervisor の `vm-keeper` を有効にし、plugin 無効の構成には保持役のクライアントが入らない（PLUG-3）
+    - 手順: 要求の検証（不正なら状態ルートも保持役も触らない）→ plugin の信頼性検証と死活確認（従来の `plugin_backend` の経路。拒否と監査はそのまま）→ 状態ルートの検証（`FileStateStore::open`）→ 基底 `<--root>/@vm-keeper` を 0700 で作る → `KeeperClient::new`（基底の検証と socket パスの長さ。`sun_path` を超えると起動の前に `INVALID_ARGUMENT` の `socket path is too long`）→ 保持役の実行ファイルの解決 → `ensure_running` → 中継 → 応答の照合
+    - plugin の検証は CLI の事前検査で、保持役が plugin-macos を起動するときの検証とは別に行う。保持役は既定の発見規則で探し、CLI の `--plugin-path-search` は渡さない（保持役の側に `PATH` 探索の opt-in を受ける口はまだ無い）
+    - 保持役の実行ファイル: CLI の実体（`current_exe`）と同じディレクトリの `fandhe-container-vm-keeper`。`PATH` は探さない（supervisor の bin と同じ規則）。無ければ起動の前に `FAILED_PRECONDITION`（`the vm keeper executable is not installed next to the cli`）
+    - やり直し: `NotSent` のときだけ、`ensure_running` からもう 1 回試す（合わせて 2 回）。`Unknown` は `the vm keeper relay outcome is unknown; the request may have been executed: <中継の文言>` に包み、元のコードのまま返す。`Replied` は保持役・plugin のコードと文言のまま返す。どちらも再実行しない
+    - 応答の照合: 応答は `status` で、ID が要求と同じで、状態と pid・終了コードの組み合わせが core と同じ形であること。start は `running` だけを受ける。外れたら `INTERNAL`（`the vm keeper relay reply does not match the request`）にし、成功にしない
+    - 観測（REPAIR-4）: 既存の op ログ（`FANDHE_CONTAINER_OP_LOG`）に、`vm_keeper_ensure`、試行ごとの `vm_keeper_relay.<種類>.<結果>`（結果は `ok`・`not_sent`・`unknown`・`replied`）、コマンド全体の `start`・`kill` を記録する。要求の本体・ID・文言は記録しない。保持役の側の `vm_keeper_op` の行（上の「2 本目の中継」）はそのまま
+    - 期限（REPAIR-5）: 1 回の試行は `ensure_running` の 10 秒と中継の 15 秒が上限で、最大 2 回。配分は実 VM で未計測（#5322）
+    - 対象外: `start --audit-policy` は保持役の経路で運べないため `UNIMPLEMENTED`（`start --audit-policy is not supported through the vm keeper yet`）。全プロセス宛ての kill は中継し、plugin-macos が `UNIMPLEMENTED` で断る（いまの `kill` に全プロセス宛ての指定は無い）。create・delete・state・stop は従来どおり `FAILED_PRECONDITION` で止まる
+    - 現状の効き方: create を中継しないため、plugin-macos の中にコンテナが無く、本番の start・kill は plugin の `NOT_FOUND` を `Replied` で返す。所属の登録も無いため、保持役は猶予 30 秒の後に止まる。どちらも 3 本目で create と登録を入れて解ける
+    - 試験: `keeper_relay.rs` の単体試験（`NotSent` の 1 回のやり直し、2 回で止めること、`Unknown`・`Replied` を再送しないこと、起動の確認の失敗で中継しないこと、応答の ID・状態の照合）。偽の起動・中継で回し、実 VM と保持役の実プロセスは使わない
   - 別 issue: 書き込める rootfs の層、1 MiB を超える出力（#5305）、delete でのコンソールログの消去（#5327）、#5320・#5322・#5323・#5325・#5326・#5329・#5339・#5340・#5342・#5344。中継の期限の配分と、中継の実行中の待ちの長さは実 VM で未計測（#5322）
 
 ## 項目 2: VM 生成後にコンテナ単位の bind mount を届ける方法

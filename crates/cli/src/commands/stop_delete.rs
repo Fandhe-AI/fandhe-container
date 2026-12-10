@@ -16,7 +16,7 @@
 //!   cgroup の検出失敗を記録の経路へ回すかは、オーナー判断待ち。
 //! - macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4）。非 Linux では `production_runtime` が `plugin_backend` を呼び、
 //!   現状は必ず fail-closed で失敗する（macOS は起動と死活確認の後、都度起動の段階 1 の `DetachedLifecycleUnsupported` で
-//!   止まる。設計は docs/design/plugin-backend-wiring.md 4.4、配線は W8・TASK-125）。
+//!   止まる。macOS の kill だけは `keeper_relay` が VM 保持役へ中継する。設計は docs/design/plugin-backend-wiring.md 4.4）。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -91,7 +91,7 @@ fn build_stop_request(args: &StopArgs) -> Result<KillRequest, TraitError> {
 ///
 /// シグナルは `kill_signal::parse_kill_signal`（spec の固定表）で解釈し、不正値は固定文言の `INVALID_ARGUMENT`。
 /// 状態ルートを開く前に終わるので、非 Linux でも同じ結果になる。
-fn build_kill_request(args: &KillArgs) -> Result<KillRequest, TraitError> {
+pub(super) fn build_kill_request(args: &KillArgs) -> Result<KillRequest, TraitError> {
     let signal = match args.signal.as_deref() {
         Some(text) => parse_kill_signal(text)?,
         None => Signal::SIGTERM,
@@ -282,6 +282,8 @@ pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
 /// `stop --signal` の Docker の語彙と異なる。
 /// 残余: moby の `kill` は SIGKILL か StopSignal と一致するとき再起動を止めるが、本実装は止めない（`always`・
 /// `unless-stopped`・`on-failure` では `kill <id> KILL` の後に再起動されうる）。Docker 互換にするかはオーナー判断待ち。
+// macOS（`plugin` feature あり）では `keeper_relay` が代わりに受け持ち、呼ばれない。
+#[cfg_attr(all(target_os = "macos", feature = "plugin"), allow(dead_code))]
 pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
     let started = Instant::now();
     let prepared = production_runtime(global, OpRecorder::new(), "kill", started, || {

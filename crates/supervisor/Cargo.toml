@@ -70,7 +70,7 @@ doc = false
 # 特権ランチャーの bin（入口検証 → 権限昇格 → 検証済み fd で supervisor を exec。#1719・SUP-14）。名前は spec（TASK-171 の成果物欄）で確定。
 # doc = false は supervisor の bin と同じ理由（lib の rustdoc の出力名との衝突を避ける）。
 # macOS の VM 保持役（#2278・MAC-4）。plugin 境界基盤（peer 照合つき UDS）を使うため feature `vm-keeper` の下に置き、
-# 既定のビルド・cli の依存木には入れない（PLUG-3・#3204）。
+# 既定のビルドには入れない（cli は `plugin` feature の下でだけ有効にする。PLUG-3・#3204）。
 [[bin]]
 name = "fandhe-container-vm-keeper"
 path = "src/bin/fandhe-container-vm-keeper.rs"
@@ -105,7 +105,7 @@ fandhe-container-plugin = { workspace = true, optional = true }
 [features]
 exec-test-support = ["fandhe-container-core/exec-test-support"]
 # macOS の VM 保持役（src/vm_keeper.rs）。plugin-macos を core の常駐の入口で起動するため core の `plugin` feature を
-# 有効にする（#2281・MAC-4）。cli はこの feature を有効にしないため、cli の plugin 無効構成には入らない（PLUG-3）。
+# 有効にする（#2281・MAC-4）。cli は自身の `plugin` feature の下でだけ有効にするため、cli の plugin 無効構成には入らない（PLUG-3）。
 vm-keeper = ["dep:fandhe-container-plugin", "fandhe-container-core/plugin"]
 # start-status-test-support: `SupervisorLaunch::resolve_beside_with_status`（`/proc/self/status` の読み取りだけを差し替える入口）を有効にする。
 # 有効にする経路は試験用だけ: cli の feature `start-status-test-support`・plugin-cri の feature `rootful-test-support`・

@@ -43,7 +43,8 @@
 //!   許可済みハッシュ一覧の読み込み（I5・#4697。設計は docs/design/plugin-hash-allowlist.md）と、macOS の起動と死活確認
 //!   （core の入口 `open_backend_runtime` へ W8・#4705 で配線。設計は docs/design/plugin-backend-wiring.md）は配線済みだが、
 //!   都度起動ではコマンドをまたいでコンテナを保てず操作の往復をしない（`DetachedLifecycleUnsupported`。設計 4.4 の段階 1）。
-//!   このため非 Linux の全コマンドは fail-closed に失敗する（候補なし・一覧なし・段階 1 は `FAILED_PRECONDITION`（5）、
+//!   macOS の start・kill だけは VM 保持役へ中継する（`keeper_relay`。#2281・MAC-4）。
+//!   それ以外の非 Linux のコマンドは fail-closed に失敗する（候補なし・一覧なし・段階 1 は `FAILED_PRECONDITION`（5）、
 //!   信頼性検証の拒否は `PERMISSION_DENIED`（6）、Windows ホストは `UNIMPLEMENTED`（8）。全種別は `plugin_backend` の
 //!   `BackendFailure`）。plugin 解決の失敗の
 //!   `message` は `plugin_backend` の固定文言表で、「未導入」と「信頼性検証の拒否」を区別できる。create 系はそのまま、
@@ -74,6 +75,9 @@ mod image;
 mod image_refs;
 mod image_root;
 mod image_unpack;
+// macOS の start・kill の VM 保持役への中継（#2281・MAC-4）。本番の呼び出し元が macOS だけのため、試験も macOS で回す。
+#[cfg(all(target_os = "macos", feature = "plugin"))]
+mod keeper_relay;
 mod kill_signal;
 mod list_logs;
 mod net_recorder;
@@ -571,6 +575,12 @@ pub fn run_to<I: IntoIterator<Item = OsString>>(args: I, stdout: &mut dyn Write)
             Ok(a) => create_start::run_create(&global, &a),
             Err(_) => usage(),
         },
+        #[cfg(all(target_os = "macos", feature = "plugin"))]
+        Command::Start => match parse_start(tail) {
+            Ok(a) => keeper_relay::run_start(&global, &a),
+            Err(_) => usage(),
+        },
+        #[cfg(not(all(target_os = "macos", feature = "plugin")))]
         Command::Start => match parse_start(tail) {
             Ok(a) => create_start::run_start(&global, &a),
             Err(_) => usage(),
@@ -579,6 +589,12 @@ pub fn run_to<I: IntoIterator<Item = OsString>>(args: I, stdout: &mut dyn Write)
             Ok(a) => stop_delete::run_stop(&global, &a),
             Err(_) => usage(),
         },
+        #[cfg(all(target_os = "macos", feature = "plugin"))]
+        Command::Kill => match parse_kill(tail) {
+            Ok(a) => keeper_relay::run_kill(&global, &a),
+            Err(_) => usage(),
+        },
+        #[cfg(not(all(target_os = "macos", feature = "plugin")))]
         Command::Kill => match parse_kill(tail) {
             Ok(a) => stop_delete::run_kill(&global, &a),
             Err(_) => usage(),

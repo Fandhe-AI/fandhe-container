@@ -2144,8 +2144,9 @@ fn assert_state_root_after_fail_closed(root: &std::path::Path) {
     assert_eq!(meta.permissions().mode() & 0o777, 0o700);
 }
 
-/// SEC-1・PLUG-4: Linux 以外では plugin 発見機構経由になり、候補なし（既定探索先が空）の fail-closed で
-/// FAILED_PRECONDITION（5）。状態ルートは macOS では 0700 で作られる。
+/// SEC-1・MAC-4: macOS（plugin あり）の create は保持役へ中継する前に bundle を読み、無い bundle は Linux と同じ
+/// `NOT_FOUND`（3）で止まる。保持役にも状態ルートにも触れない。plugin なしは plugin の解決で
+/// `FAILED_PRECONDITION`（5）。
 // Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(any(target_os = "linux", windows)))]
 #[test]
@@ -2161,13 +2162,19 @@ fn sec1_create_fails_closed_off_linux() {
         abs_bundle.to_str().expect("utf8"),
         "c1",
     ]);
-    assert_eq!(out.status.code(), Some(5));
-    assert_eq!(
-        op_and_code(&out),
-        ("create".into(), "FAILED_PRECONDITION".into())
-    );
     assert!(out.stdout.is_empty());
-    assert_state_root_after_fail_closed(&root);
+    if cfg!(all(target_os = "macos", feature = "plugin")) {
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(op_and_code(&out), ("create".into(), "NOT_FOUND".into()));
+        assert!(!root.exists(), "state root must not be created");
+    } else {
+        assert_eq!(out.status.code(), Some(5));
+        assert_eq!(
+            op_and_code(&out),
+            ("create".into(), "FAILED_PRECONDITION".into())
+        );
+        assert_state_root_after_fail_closed(&root);
+    }
     // 引数不正は plugin 解決より先に 2 で弾く（3 OS 同一）。
     let out = run(&["create", "--bundle", "relative", "c1"]);
     assert_eq!(out.status.code(), Some(2));
@@ -2187,6 +2194,16 @@ fn sec1_stop_delete_fail_closed_off_linux() {
         assert!(out.stdout.is_empty());
     }
     assert_state_root_after_fail_closed(&root);
+    // MAC-4: macOS（plugin あり）の delete は保持役の経路へ入り、未対応の `--image-root` を保持役に触れる前に
+    // UNIMPLEMENTED（8）で断る（入口が keeper_relay へ向いていることの照合）。
+    if cfg!(all(target_os = "macos", feature = "plugin")) {
+        let root = tmp.0.join("keeper");
+        let r = root.to_str().expect("utf8");
+        let out = run(&["--root", r, "delete", "--image-root", r, "c1"]);
+        assert_eq!(out.status.code(), Some(8));
+        assert_eq!(op_and_code(&out), ("delete".into(), "UNIMPLEMENTED".into()));
+        assert!(!root.exists(), "state root must not be created");
+    }
 }
 
 /// CLI-1・#1902: 不正なシグナルは OS を問わず状態ルートを開く前に INVALID_ARGUMENT（2）で拒否される。
@@ -5184,11 +5201,12 @@ mod op_log_macos_windows {
         run_with_log(&tmp.0, &log, "start");
         let text = std::fs::read_to_string(&log).expect("op log must be written");
         let lines: Vec<&str> = text.lines().collect();
-        // macOS は core の入口（#4705）が入口の失敗と内訳（未導入）の 2 件を先に 1 組で出す。Windows は入口を
-        // 通らず、中継の 1 件だけ。
+        // macOS（plugin あり）の start は core の入口（#4705）が入口の失敗と内訳（未導入）の 2 件を先に 1 組で出す。
+        // macOS の create は config.json の無い bundle を保持役に触れる前に断るため 1 件だけ。plugin なし・Windows は
+        // 1 件だけ（Windows は中継）。
         let mut want: Vec<(String, Option<&str>)> = Vec::new();
         for op in ["create", "start"] {
-            if cfg!(target_os = "macos") {
+            if cfg!(all(target_os = "macos", feature = "plugin")) && op == "start" {
                 want.push((group("plugin_backend_open"), None));
                 want.push((group("plugin_backend_open_not_installed"), None));
                 want.push((String::new(), Some(META_TWO)));

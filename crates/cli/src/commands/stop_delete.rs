@@ -102,7 +102,7 @@ pub(super) fn build_kill_request(args: &KillArgs) -> Result<KillRequest, TraitEr
     ))
 }
 
-fn build_delete_request(args: &DeleteArgs) -> Result<DeleteRequest, TraitError> {
+pub(super) fn build_delete_request(args: &DeleteArgs) -> Result<DeleteRequest, TraitError> {
     Ok(DeleteRequest::new(ContainerId::new(args.id.as_str())?).with_force(args.force))
 }
 
@@ -323,6 +323,10 @@ pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
 ///   cgroup の配置を記録したコンテナは消せない（`doctor` の `CGROUP_NOT_DELEGATED` で事前に確かめられる）。
 ///   回避策は委譲されたスコープの中で実行すること（`systemd-run --user --scope -p Delegate=yes -- fandhe-container delete <id>`。
 ///   検出が成功し、スコープの不一致から記録の経路へ入る）。
+#[cfg_attr(
+    all(target_os = "macos", feature = "plugin"),
+    allow(dead_code, reason = "macOS（plugin あり）は keeper_relay が受け持つ")
+)]
 pub(super) fn run_delete(global: &GlobalArgs, args: &DeleteArgs) -> CliExit {
     let started = Instant::now();
     let prepared = production_runtime(global, OpRecorder::new(), "delete", started, || {

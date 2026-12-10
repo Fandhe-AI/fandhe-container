@@ -18,7 +18,8 @@
 //! - `supervisorPid`・`pid` は記録値でありシグナル送信先・権限判断に使わない（SUP-5・SUP-8）。
 //! - Linux 以外では core が `Unimplemented` を返し、そのまま伝播する（CLI-1）。
 //! - `state <id>`（CLI-1・SUP-11・TASK-79 追補）は同じ [`InspectReport`] を OCI Runtime Spec の state の項目へ寄せた
-//!   [`InspectReport::to_oci_state_json`] で出す（キー・`pid`・`annotations` の扱いは同関数の doc）。
+//!   [`InspectReport::to_oci_state_json`] で出す（キー・`pid`・`annotations` の扱いは同関数の doc）。macOS の VM 保持役の
+//!   経路は記録を持たないため、中継で得た状態を [`relayed_oci_state_json`] で同じ形に寄せる（#2281・MAC-4）。
 //! - 出力は有界: ID 255 バイト・bundle / cgroupScope 各 4096 バイト以下（core が検証）、
 //!   エスケープで最大 6 倍。untrusted 値（bundle・cgroupScope）は必ずエスケープする。
 
@@ -28,8 +29,9 @@ use std::num::NonZeroU32;
 use std::path::Path;
 
 use fandhe_container_core::traits::{
-    CgroupPlacement, ContainerId, ContainerState, ErrorCode, ExitTime, ExplicitStop,
-    GetStateRequest, HealthStatus, StateRecord, StateRevision, StateStore, TraitError,
+    CgroupPlacement, ContainerId, ContainerState, ContainerStatus, ErrorCode, ExitTime,
+    ExplicitStop, GetStateRequest, HealthStatus, StateRecord, StateRevision, StateStore,
+    TraitError,
 };
 
 /// bundle・cgroupScope の最大バイト数（出力有界化の上限。core の `state.json` 検証値と揃える）。
@@ -341,16 +343,7 @@ impl InspectReport {
     /// `create --label` の label で（bundle の `config.json` の annotations ではない）、無ければ `{}`。値の上限検証は
     /// `from_record`（bundle）と core の `Annotations`（64 件・キー 255 B・合計 4 KiB）が持ち、ここでは二重に検証しない。
     pub fn to_oci_state_json(&self) -> String {
-        let mut s = String::with_capacity(256);
-        s.push_str("{\"ociVersion\":");
-        push_str_value(&mut s, OCI_STATE_VERSION);
-        s.push_str(",\"id\":");
-        push_str_value(&mut s, self.id().as_str());
-        s.push_str(",\"status\":");
-        push_str_value(&mut s, self.status().as_str());
-        if let Some(p) = self.pid() {
-            let _ = write!(s, ",\"pid\":{p}");
-        }
+        let mut s = oci_state_head(self.id(), self.status(), self.pid());
         s.push_str(",\"bundle\":");
         push_str_value(&mut s, &self.bundle().to_string_lossy());
         s.push_str(",\"annotations\":{");
@@ -379,6 +372,31 @@ impl InspectReport {
         line.push('\n');
         w.write_all(line.as_bytes())
     }
+}
+
+/// VM 保持役の中継で得た状態の OCI state（末尾改行なし。MAC-4・CLI-1・#2281）。
+///
+/// キーの順は [`InspectReport::to_oci_state_json`] と同じ。`pid` は応答にあるときだけ出す（ゲスト側の記録値）。
+/// 応答に無い `bundle`・`annotations` は作らず `null` にする（空の値で「無い」と読ませない。OCI schema の型とは違う）。
+pub fn relayed_oci_state_json(status: &ContainerStatus) -> String {
+    let mut s = oci_state_head(status.id(), status.state(), status.pid());
+    s.push_str(",\"bundle\":null,\"annotations\":null}");
+    s
+}
+
+/// OCI state の `ociVersion`・`id`・`status`・`pid`（あるときだけ）までを、閉じ括弧なしで組む。
+fn oci_state_head(id: &ContainerId, status: ContainerState, pid: Option<NonZeroU32>) -> String {
+    let mut s = String::with_capacity(256);
+    s.push_str("{\"ociVersion\":");
+    push_str_value(&mut s, OCI_STATE_VERSION);
+    s.push_str(",\"id\":");
+    push_str_value(&mut s, id.as_str());
+    s.push_str(",\"status\":");
+    push_str_value(&mut s, status.as_str());
+    if let Some(p) = pid {
+        let _ = write!(s, ",\"pid\":{p}");
+    }
+    s
 }
 
 /// ストアから 1 件読んで [`InspectReport`] を作る（読み取りのみ）。
@@ -576,6 +594,19 @@ mod tests {
         want.push(b'\n');
         assert_eq!(out, want);
         assert_eq!(out.iter().filter(|b| **b == b'\n').count(), 1);
+    }
+
+    /// MAC-4・CLI-1(#2281): 中継で得た状態は同じキー順で、bundle・annotations は null、pid は応答にあるときだけ出す。
+    #[test]
+    fn mac4_cli1_2281_relayed_oci_state_exact() {
+        assert_eq!(
+            relayed_oci_state_json(&ContainerStatus::running(cid("web-1"), nz(42))),
+            "{\"ociVersion\":\"1.3.0\",\"id\":\"web-1\",\"status\":\"running\",\"pid\":42,\"bundle\":null,\"annotations\":null}"
+        );
+        assert_eq!(
+            relayed_oci_state_json(&ContainerStatus::stopped(cid("c"), Some(137))),
+            "{\"ociVersion\":\"1.3.0\",\"id\":\"c\",\"status\":\"stopped\",\"bundle\":null,\"annotations\":null}"
+        );
     }
 
     /// CLI-1(#1903): ストアのエラーは `inspect` と同じ経路でそのまま返る(`state` も同じ読み口)。

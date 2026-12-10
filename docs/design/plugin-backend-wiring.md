@@ -101,7 +101,7 @@ stop・kill・delete・state は plugin-macos がゲスト内 CLI へ中継す�
 - 推奨:
   - 段階 1（本配線の範囲）: A。モードは `PluginMode` で操作ごとに決め、ping と create の検証は都度起動にする。start は「同じ CLI プロセス内で VM を保つ必要がある」ので、コマンドをまたいで保てないことを固定の `FailedPrecondition`（新しい `BackendFailure` の値）で正直に返す
   - 段階 2: B を正式な方式として別の設計 issue で決める。`macos-vm-strategy.md` の未決事項「VM を保持する主体と寿命」（#370）と同じ論点なのでそこで一緒に決める。本書では方向（コンテナごとの保持役・中央の常駐デーモンは持たない）だけを推奨する
-  - 段階 2 の配線の状況: macOS の `start`・`kill` は保持役（`<--root>/@vm-keeper`）へ中継する（cli の `keeper_relay`。#2281・MAC-4）。それ以外のコマンドは段階 1 の `FailedPrecondition` のまま。分け方と記録は [macos-shared-vm.md](macos-shared-vm.md)「#2281 ③ の記録」
+  - 段階 2 の配線の状況: macOS の `start`・`kill`・`state` は保持役（`<--root>/@vm-keeper`）へ中継する（cli の `keeper_relay`。#2281・MAC-4）。それ以外のコマンドは段階 1 の `FailedPrecondition` のまま。分け方と記録は [macos-shared-vm.md](macos-shared-vm.md)「#2281 ③ の記録」
 - 常駐の寿命は起動したプロセス（段階 1 では CLI）のセッションと同じ。`PluginSession::shutdown` または `Drop` で kill・回収する
 
 ### 4.5 期限（REPAIR-5）

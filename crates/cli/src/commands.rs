@@ -43,7 +43,7 @@
 //!   許可済みハッシュ一覧の読み込み（I5・#4697。設計は docs/design/plugin-hash-allowlist.md）と、macOS の起動と死活確認
 //!   （core の入口 `open_backend_runtime` へ W8・#4705 で配線。設計は docs/design/plugin-backend-wiring.md）は配線済みだが、
 //!   都度起動ではコマンドをまたいでコンテナを保てず操作の往復をしない（`DetachedLifecycleUnsupported`。設計 4.4 の段階 1）。
-//!   macOS の start・kill だけは VM 保持役へ中継する（`keeper_relay`。#2281・MAC-4）。
+//!   macOS の start・kill・state だけは VM 保持役へ中継する（`keeper_relay`。#2281・MAC-4）。
 //!   それ以外の非 Linux のコマンドは fail-closed に失敗する（候補なし・一覧なし・段階 1 は `FAILED_PRECONDITION`（5）、
 //!   信頼性検証の拒否は `PERMISSION_DENIED`（6）、Windows ホストは `UNIMPLEMENTED`（8）。全種別は `plugin_backend` の
 //!   `BackendFailure`）。plugin 解決の失敗の
@@ -620,6 +620,12 @@ pub fn run_to<I: IntoIterator<Item = OsString>>(args: I, stdout: &mut dyn Write)
             Ok(a) => list_logs::run_inspect(&global, &a, stdout),
             Err(_) => usage(),
         },
+        #[cfg(all(target_os = "macos", feature = "plugin"))]
+        Command::State => match parse_state(tail) {
+            Ok(a) => keeper_relay::run_state(&global, &a, stdout),
+            Err(_) => usage(),
+        },
+        #[cfg(not(all(target_os = "macos", feature = "plugin")))]
         Command::State => match parse_state(tail) {
             Ok(a) => list_logs::run_state(&global, &a, stdout),
             Err(_) => usage(),

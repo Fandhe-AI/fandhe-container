@@ -1,34 +1,39 @@
-//! macOS の `start`・`kill` を VM 保持役（`<--root>/@vm-keeper`）へ中継する（設計 4.4 の B。MAC-4・CLI-1）。
+//! macOS の `start`・`kill`・`state` を VM 保持役（`<--root>/@vm-keeper`）へ中継する（設計 4.4 の B。MAC-4・CLI-1）。
 //!
 //! - 手順: 要求の検証 → plugin の検証と死活確認（`plugin_backend::check_backend`）→ 保持役の起動か確認
 //!   （`KeeperClient::ensure_running`）→ 中継（`KeeperClient::relay`）→ 応答の ID・種別・状態の照合
 //! - 再送: 保持役が要求を受けていないと確かな `RelayError::NotSent` だけ、起動の確認から 1 回やり直す。
 //!   `Unknown`（実行の有無が不明）・`Replied`（plugin が実行した後の失敗を含む）は再送せず失敗で返す
 //! - 計測（REPAIR-4）: 起動の確認は `vm_keeper_ensure`、中継は試行ごとに `vm_keeper_relay.<種類>.<結果>` を 1 件、
-//!   コマンド全体は `start`・`kill` を 1 件記録する。応答の照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
+//!   コマンド全体は `start`・`kill`・`state` を 1 件記録する。応答の照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
 //! - 試験: 本番の入口は macOS だけ。本体 [`run_with`] は unix で組み、偽の保持役の socket で CLI の引数から通す
 //! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒が上限で、最大 2 試行。実 VM で未計測（#5322）
-//! - 未配線: create・delete・state・stop は従来どおり `plugin_backend::unavailable` で止まる
+//! - state: 応答を OCI state の 1 行へ写し、失敗は固定文言で出す（設計書「2 本目の 2 本目の記録（state）」）
+//! - 未配線: create・delete・stop は従来どおり `plugin_backend::unavailable` で止まる
 //!   （設計は docs/design/macos-shared-vm.md「#2281 ③ の記録」）
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::{LifecycleOp, OciRuntimeError};
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
-use fandhe_container_core::traits::{ErrorCode, KillTarget, TraitError};
+use fandhe_container_core::traits::{
+    ContainerId, ContainerStatus, ErrorCode, KillTarget, TraitError,
+};
 use fandhe_container_plugin::runtime_rpc::{
     IdBody, KillBody, RuntimeId, RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal,
     RuntimeState, StatusBody,
 };
+use fandhe_container_supervisor::inspect::relayed_oci_state_json;
 use fandhe_container_supervisor::vm_keeper::client::{
     ENSURE_RUNNING_TIMEOUT_DEFAULT, KeeperClient, RelayError, spawn_keeper,
 };
 use fandhe_container_supervisor::vm_keeper::protocol::relay_kind;
 
 use super::CliExit;
-use super::args::{GlobalArgs, KillArgs, StartArgs};
+use super::args::{GlobalArgs, KillArgs, StartArgs, StateArgs};
 use super::create_start::{OP_LOG_ENV, build_audit_policy, build_start_request, export_ops};
 use super::stop_delete::build_kill_request;
 
@@ -45,71 +50,160 @@ const RELAY_ATTEMPTS: u32 = 2;
 enum Expect {
     /// start: 稼働中だけ受ける（plugin-macos の start は成功で running を返す）。
     Running,
-    /// kill: 形の正しい状態ならどれでも受ける（送った後の状態は plugin が観測した値）。
+    /// kill・state: 形の正しい状態ならどれでも受ける（plugin が観測した値）。
     AnyState,
 }
 
 /// 本番入口の macOS の `start`（成功時は何も出さない。OCI の start 互換）。
 #[cfg(target_os = "macos")]
 pub(super) fn run_start(global: &GlobalArgs, args: &StartArgs) -> CliExit {
-    run(global, LifecycleOp::Start, "start", || start_request(args))
+    let r = run(global, "start", || start_request(args), |_| Ok(()));
+    lifecycle_exit(LifecycleOp::Start, r)
 }
 
 /// 本番入口の macOS の `kill`（成功時は何も出さない。シグナルの語彙は Linux と同じ固定表）。
 #[cfg(target_os = "macos")]
 pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
-    run(global, LifecycleOp::Kill, "kill", || kill_request(args))
+    let r = run(global, "kill", || kill_request(args), |_| Ok(()));
+    lifecycle_exit(LifecycleOp::Kill, r)
 }
 
-/// 要求の構築から中継までを通し、計測を書き出して終了コードへ写す。要求が不正なら状態ルートも保持役も触らない。
+/// 本番入口の macOS の `state`（成功時は OCI state を 1 行。失敗は Linux の state と同じ op なしの `cli_error`）。
+#[cfg(target_os = "macos")]
+pub(super) fn run_state(global: &GlobalArgs, args: &StateArgs, stdout: &mut dyn Write) -> CliExit {
+    let r = run(
+        global,
+        "state",
+        || state_request(args),
+        |s| write_state(&s, stdout),
+    );
+    state_exit(r)
+}
+
+/// 要求の構築から中継までを通し、計測を書き出す。要求が不正なら状態ルートも保持役も触らない。
 #[cfg(target_os = "macos")]
 fn run(
     global: &GlobalArgs,
-    op: LifecycleOp,
     op_name: &str,
     build: impl FnOnce() -> Result<(RuntimeRequest, Expect), TraitError>,
-) -> CliExit {
+    finish: impl FnOnce(ContainerStatus) -> Result<(), TraitError>,
+) -> Result<(), Failed> {
     run_with(
         global,
-        op,
         op_name,
         build,
+        finish,
         super::plugin_backend::check_backend,
         keeper_exe,
     )
 }
 
 /// [`run`] の本体。plugin の検証と保持役の実行ファイルの解決だけを引数で受ける（試験は偽の保持役の socket で通す。
-/// plugin の検証は plugin_backend の試験が受け持つ）。
+/// plugin の検証は plugin_backend の試験が受け持つ）。`finish` は照合済みの応答の状態を受け、その失敗もコマンドの失敗に数える。
 fn run_with(
     global: &GlobalArgs,
-    op: LifecycleOp,
     op_name: &str,
     build: impl FnOnce() -> Result<(RuntimeRequest, Expect), TraitError>,
+    finish: impl FnOnce(ContainerStatus) -> Result<(), TraitError>,
     check_backend: impl FnOnce(&GlobalArgs) -> Result<(), TraitError>,
     keeper_exe: impl FnOnce() -> Result<PathBuf, TraitError>,
-) -> CliExit {
+) -> Result<(), Failed> {
     let started = Instant::now();
     let recorder = OpRecorder::new();
-    let result = build().and_then(|(req, expect)| {
-        check_backend(global)?;
-        let base = keeper_base(global)?;
-        let client = KeeperClient::new(&base)?;
-        let exe = keeper_exe()?;
-        relay_with_retry(
-            &req,
-            expect,
-            &recorder,
-            || ensure_keeper(&client, &exe, &base, &recorder),
-            |r| client.relay(r),
-        )
-    });
+    let result = build()
+        .and_then(|(req, expect)| {
+            check_backend(global)?;
+            let base = keeper_base(global)?;
+            let client = KeeperClient::new(&base)?;
+            let exe = keeper_exe()?;
+            Ok((req, expect, base, client, exe))
+        })
+        .map_err(Failed::Setup)
+        .and_then(|(req, expect, base, client, exe)| {
+            let mut replied = false;
+            relay_with_retry(
+                &req,
+                expect,
+                &recorder,
+                || ensure_keeper(&client, &exe, &base, &recorder),
+                |r| {
+                    let out = client.relay(r);
+                    replied = matches!(out, Err(RelayError::Replied(_)));
+                    out
+                },
+            )
+            .and_then(finish)
+            .map_err(|e| {
+                if replied {
+                    Failed::Replied(e)
+                } else {
+                    Failed::Relay(e)
+                }
+            })
+        });
     record(&recorder, op_name, result.is_ok(), started.elapsed());
     export_ops(&recorder, std::env::var_os(OP_LOG_ENV).as_deref());
-    match result {
-        Ok(()) => CliExit::Success,
-        Err(e) => CliExit::Runtime(OciRuntimeError::from_trait_error(op, e)),
+    result
+}
+
+/// [`run_with`] の失敗と、それが起きた段（state の固定文言の選び分けに使う）。
+#[derive(Debug)]
+enum Failed {
+    /// 保持役へ触れる前（要求・plugin・状態ルート・保持役の実行ファイルの検証）。
+    Setup(TraitError),
+    /// 起動の確認・中継の通信・応答の照合・`finish`（plugin が答えていない失敗）。
+    Relay(TraitError),
+    /// 最後の試行で保持役・plugin が失敗を答えた（`RelayError::Replied`）。
+    Replied(TraitError),
+}
+
+impl Failed {
+    fn into_error(self) -> TraitError {
+        match self {
+            Self::Setup(e) | Self::Relay(e) | Self::Replied(e) => e,
+        }
     }
+}
+
+/// start・kill の終了コード（core の `OciRuntimeError` の op つきの形）。
+fn lifecycle_exit(op: LifecycleOp, r: Result<(), Failed>) -> CliExit {
+    match r {
+        Ok(()) => CliExit::Success,
+        Err(e) => CliExit::Runtime(OciRuntimeError::from_trait_error(op, e.into_error())),
+    }
+}
+
+/// state の終了コード。Linux の state と同じ op なしの `cli_error` で、文言は固定表だけ（保持役・plugin の文言は出さない）。
+/// - 保持役へ触れる前: 状態ストアを開く段の写し方（`store_open_failure`）。保持役の実行ファイルの不在だけは CLI 自身の
+///   固定文言のまま出す
+/// - plugin の答え: code の固定文言（`NOT_FOUND` は `container not found`）
+/// - 通信・起動の確認の `NOT_FOUND`: コンテナの不在と読ませないよう `UNAVAILABLE`
+fn state_exit(r: Result<(), Failed>) -> CliExit {
+    match r {
+        Ok(()) => CliExit::Success,
+        Err(Failed::Setup(e)) if e.message() == KEEPER_NOT_INSTALLED => {
+            CliExit::Error(crate::error::CliError::new(e.code(), KEEPER_NOT_INSTALLED))
+        }
+        Err(Failed::Setup(e)) => super::list_logs::store_open_failure(&e),
+        Err(Failed::Replied(e)) => CliExit::failed(e.code()),
+        Err(Failed::Relay(e)) if e.code() == ErrorCode::NotFound => {
+            CliExit::failed(ErrorCode::Unavailable)
+        }
+        Err(Failed::Relay(e)) => CliExit::failed(e.code()),
+    }
+}
+
+/// 保持役の実行ファイルが CLI の隣に無い（`keeper_exe` の失敗。state でもこの固定文言を出す）。
+const KEEPER_NOT_INSTALLED: &str = "the vm keeper executable is not installed next to the cli";
+
+/// 応答の状態を OCI state の 1 行（末尾 LF）で書く。書けなければ `INTERNAL`（出力が欠けたまま成功にしない）。
+fn write_state(status: &ContainerStatus, stdout: &mut dyn Write) -> Result<(), TraitError> {
+    let mut line = relayed_oci_state_json(status);
+    line.push('\n');
+    stdout
+        .write_all(line.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|_| TraitError::new(ErrorCode::Internal, "cannot write the state output"))
 }
 
 /// start の要求。`--audit-policy` は保持役の経路で運べないため、指定があれば黙って捨てず `UNIMPLEMENTED` で止める。
@@ -140,6 +234,15 @@ fn kill_request(args: &KillArgs) -> Result<(RuntimeRequest, Expect), TraitError>
         stop_intent: req.stop_intent(),
     };
     Ok((RuntimeRequest::Kill(body), Expect::AnyState))
+}
+
+/// state の要求（ID は Linux の state と同じ `ContainerId` の検査を先に通す）。
+fn state_request(args: &StateArgs) -> Result<(RuntimeRequest, Expect), TraitError> {
+    let id = ContainerId::new(args.id.as_str())?;
+    let body = IdBody {
+        id: runtime_id(id.as_str())?,
+    };
+    Ok((RuntimeRequest::State(body), Expect::AnyState))
 }
 
 fn runtime_id(id: &str) -> Result<RuntimeId, TraitError> {
@@ -191,7 +294,7 @@ fn keeper_exe() -> Result<PathBuf, TraitError> {
     if !path.is_file() {
         return Err(TraitError::new(
             ErrorCode::FailedPrecondition,
-            "the vm keeper executable is not installed next to the cli",
+            KEEPER_NOT_INSTALLED,
         ));
     }
     Ok(path)
@@ -220,7 +323,7 @@ fn ensure_keeper(
 
 /// 起動の確認と中継を、`NotSent` のときだけ最大 [`RELAY_ATTEMPTS`] 回まで行う。
 ///
-/// - 戻り値: 応答が要求と一致したときだけ `Ok`
+/// - 戻り値: 応答が要求と一致したときだけ、その状態を `Ok` で返す
 /// - エラー: 起動の確認の失敗はそのまま。中継の失敗は [`relay_failure`] で写す。応答の不一致は `Internal`
 /// - 記録: 試行ごとに `vm_keeper_relay.<種類>.<結果>` を 1 件。応答の不一致は `mismatch` の失敗で、`ok` に数えない
 fn relay_with_retry(
@@ -229,14 +332,14 @@ fn relay_with_retry(
     recorder: &OpRecorder,
     mut ensure: impl FnMut() -> Result<(), TraitError>,
     mut relay: impl FnMut(&RuntimeRequest) -> Result<RuntimeResponse, RelayError>,
-) -> Result<(), TraitError> {
+) -> Result<ContainerStatus, TraitError> {
     let mut attempt = 1;
     loop {
         ensure()?;
         let started = Instant::now();
         let outcome = relay(req).map(|resp| check_reply(req, expect, resp));
         let label = match &outcome {
-            Ok(Ok(())) => "ok",
+            Ok(Ok(_)) => "ok",
             Ok(Err(_)) => "mismatch",
             Err(RelayError::NotSent(_)) => "not_sent",
             Err(RelayError::Unknown(_)) => "unknown",
@@ -246,7 +349,7 @@ fn relay_with_retry(
         record(
             recorder,
             &name,
-            matches!(outcome, Ok(Ok(()))),
+            matches!(outcome, Ok(Ok(_))),
             started.elapsed(),
         );
         match outcome {
@@ -271,36 +374,38 @@ fn relay_failure(e: RelayError) -> TraitError {
     }
 }
 
-/// 応答が要求と同じ ID の状態で、期待する状態と矛盾しないことを確かめる（種別は `relay` が照合済み）。
+/// 応答が要求と同じ ID の状態で、期待する状態と矛盾しないことを確かめ、core の状態へ写す（種別は `relay` が照合済み）。
 fn check_reply(
     req: &RuntimeRequest,
     expect: Expect,
     resp: RuntimeResponse,
-) -> Result<(), TraitError> {
+) -> Result<ContainerStatus, TraitError> {
     let want = match req {
-        RuntimeRequest::Start(IdBody { id }) | RuntimeRequest::Kill(KillBody { id, .. }) => id,
+        RuntimeRequest::Start(IdBody { id })
+        | RuntimeRequest::State(IdBody { id })
+        | RuntimeRequest::Kill(KillBody { id, .. }) => id,
         _ => return Err(mismatch()),
     };
     match resp {
-        RuntimeResponse::Status(body)
-            if body.id.as_str() == want.as_str() && state_ok(&body, expect) =>
-        {
-            Ok(())
+        RuntimeResponse::Status(body) if body.id.as_str() == want.as_str() => {
+            status_from_body(body, expect).ok_or_else(mismatch)
         }
         _ => Err(mismatch()),
     }
 }
 
-/// 状態と pid・終了コードの組が core の proxy の照合（`status_from_body`）と同じ形かを見る。
-fn state_ok(body: &StatusBody, expect: Expect) -> bool {
-    let shaped = matches!(
-        (body.state, body.pid, body.exit_code),
-        (RuntimeState::Creating, None, None)
-            | (RuntimeState::Created, _, None)
-            | (RuntimeState::Running, _, None)
-            | (RuntimeState::Stopped, None, _)
-    );
-    shaped && (expect == Expect::AnyState || body.state == RuntimeState::Running)
+/// 状態と pid・終了コードの組を core の proxy の照合（`status_from_body`）と同じ形で写す。表せない組・期待に
+/// 合わない状態は `None`。`instance` は CLI の出力に使わないため写さない。
+fn status_from_body(body: StatusBody, expect: Expect) -> Option<ContainerStatus> {
+    let id = ContainerId::new(body.id.as_str()).ok()?;
+    let status = match (body.state, body.pid, body.exit_code) {
+        (RuntimeState::Creating, None, None) => ContainerStatus::creating(id),
+        (RuntimeState::Created, pid, None) => ContainerStatus::created(id, pid),
+        (RuntimeState::Running, pid, None) => ContainerStatus::running(id, pid),
+        (RuntimeState::Stopped, None, code) => ContainerStatus::stopped(id, code),
+        _ => return None,
+    };
+    (expect == Expect::AnyState || body.state == RuntimeState::Running).then_some(status)
 }
 
 fn mismatch() -> TraitError {
@@ -323,6 +428,8 @@ fn record(recorder: &OpRecorder, name: &str, ok: bool, elapsed: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use fandhe_container_core::traits::ContainerState;
+
     use super::*;
 
     fn rid(s: &str) -> RuntimeId {
@@ -377,7 +484,7 @@ mod tests {
             },
             |_| replies.pop().expect("reply"),
         );
-        assert_eq!(r, Ok(()));
+        assert_eq!(r.map(|s| s.state()), Ok(ContainerState::Running));
         assert_eq!(ensures, 2);
         assert_eq!(
             names(&recorder),
@@ -463,7 +570,9 @@ mod tests {
             stop_intent: false,
         });
         let check = |req: &RuntimeRequest, expect, resp| {
-            check_reply(req, expect, resp).map_err(|e| (e.code(), e.message().to_owned()))
+            check_reply(req, expect, resp)
+                .map(drop)
+                .map_err(|e| (e.code(), e.message().to_owned()))
         };
         let bad = Err((
             ErrorCode::Internal,
@@ -598,6 +707,135 @@ mod tests {
         );
     }
 
+    /// state の応答は 4 つの形だけを core の状態へ写し（pid・終了コードを保つ）、別 ID・表せない組は `INTERNAL`
+    /// （保持役から得られない値を作らない。MAC-4・CLI-1）。
+    #[test]
+    fn mac4_cli1_2281_state_reply_maps_to_core_status() {
+        let req = RuntimeRequest::State(IdBody { id: rid("c1") });
+        let reply = |id: &str, state, pid: Option<u32>, exit_code| {
+            RuntimeResponse::Status(StatusBody {
+                id: rid(id),
+                state,
+                pid: pid.and_then(std::num::NonZeroU32::new),
+                exit_code,
+                instance: None,
+            })
+        };
+        let got = |resp| {
+            check_reply(&req, Expect::AnyState, resp)
+                .map(|s| (s.state(), s.pid().map(|p| p.get()), s.exit_code()))
+                .map_err(|e| e.code())
+        };
+        for (state, pid, code, want) in [
+            (RuntimeState::Creating, None, None, ContainerState::Creating),
+            (
+                RuntimeState::Created,
+                Some(7),
+                None,
+                ContainerState::Created,
+            ),
+            (
+                RuntimeState::Running,
+                Some(42),
+                None,
+                ContainerState::Running,
+            ),
+            (RuntimeState::Running, None, None, ContainerState::Running),
+            (
+                RuntimeState::Stopped,
+                None,
+                Some(137),
+                ContainerState::Stopped,
+            ),
+            (RuntimeState::Stopped, None, None, ContainerState::Stopped),
+        ] {
+            assert_eq!(got(reply("c1", state, pid, code)), Ok((want, pid, code)));
+        }
+        assert_eq!(
+            got(reply("c2", RuntimeState::Running, Some(42), None)),
+            Err(ErrorCode::Internal)
+        );
+        assert_eq!(
+            got(reply("c1", RuntimeState::Stopped, Some(42), Some(0))),
+            Err(ErrorCode::Internal)
+        );
+        assert_eq!(
+            got(reply("c1", RuntimeState::Creating, Some(1), None)),
+            Err(ErrorCode::Internal)
+        );
+    }
+
+    /// state の要求: ID は `ContainerId` の検査を通したものだけを `State` で送り、どの状態でも受ける（CLI-1）。
+    #[test]
+    fn mac4_cli1_2281_state_request_checks_id() {
+        let build =
+            |id: &str| state_request(&StateArgs { id: id.to_owned() }).map_err(|e| e.code());
+        assert_eq!(
+            build("c1"),
+            Ok((
+                RuntimeRequest::State(IdBody { id: rid("c1") }),
+                Expect::AnyState
+            ))
+        );
+        assert_eq!(build("../x").map(drop), Err(ErrorCode::InvalidArgument));
+    }
+
+    /// state の失敗は固定文言の `cli_error`（op なし）で、保持役・plugin の文言を出さない。`NOT_FOUND` は、保持役へ触れる前
+    /// なら状態ルートの親の不在、plugin の答えならコンテナの不在、通信の失敗なら `UNAVAILABLE` と読ませる（CLI-1・ERR-1）。
+    #[test]
+    fn mac4_cli1_2281_state_failure_uses_fixed_messages() {
+        let line = |f| match state_exit(Err(f)) {
+            CliExit::Error(e) => (e.code(), e.message().to_owned()),
+            other => panic!("state failure must be cli_error: {other:?}"),
+        };
+        let leaky = |code| TraitError::new(code, "/secret/path c1");
+        assert_eq!(
+            line(Failed::Replied(leaky(ErrorCode::NotFound))),
+            (ErrorCode::NotFound, "container not found".to_owned())
+        );
+        assert_eq!(
+            line(Failed::Relay(leaky(ErrorCode::NotFound))),
+            (ErrorCode::Unavailable, "unavailable".to_owned())
+        );
+        assert_eq!(
+            line(Failed::Setup(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                KEEPER_NOT_INSTALLED
+            ))),
+            (
+                ErrorCode::FailedPrecondition,
+                KEEPER_NOT_INSTALLED.to_owned()
+            )
+        );
+        assert_eq!(
+            line(Failed::Relay(leaky(ErrorCode::Timeout))),
+            (ErrorCode::Timeout, "operation timed out".to_owned())
+        );
+        let (code, msg) = line(Failed::Setup(leaky(ErrorCode::NotFound)));
+        assert_eq!(code, ErrorCode::NotFound);
+        assert_ne!(msg, "container not found");
+        assert!(!msg.contains("secret"), "{msg}");
+    }
+
+    /// 出力を書けなければ `INTERNAL` の失敗（出力が欠けたまま成功にしない）。
+    #[test]
+    fn mac4_cli1_2281_state_write_failure_is_internal() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("closed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let status = ContainerStatus::running(ContainerId::new("c1").expect("id"), None);
+        assert_eq!(
+            write_state(&status, &mut Broken).map_err(|e| e.code()),
+            Err(ErrorCode::Internal)
+        );
+    }
+
     /// CLI の引数から本番の手順（[`run_with`]）を、`<--root>/@vm-keeper` の偽の保持役まで通す試験
     /// （MAC-4・CLI-1・REPAIR-5・REPAIR-12）。
     ///
@@ -615,7 +853,7 @@ mod tests {
             Reason, Request, Response, encode_relay_reply,
         };
 
-        use super::super::super::args::{parse_global, parse_kill, parse_start};
+        use super::super::super::args::{parse_global, parse_kill, parse_start, parse_state};
         use super::*;
         use crate::test_root::{TestRoot, test_root_at};
 
@@ -721,10 +959,10 @@ mod tests {
             got
         }
 
-        /// start には稼働中、kill には停止済みを返す（plugin-macos の応答の形）。
+        /// start・state には稼働中（pid 42）、kill には停止済みを返す（plugin-macos の応答の形）。
         fn answer(req: &RuntimeRequest) -> RuntimeResponse {
             let (id, state, pid, exit_code) = match req {
-                RuntimeRequest::Start(IdBody { id }) => (
+                RuntimeRequest::Start(IdBody { id }) | RuntimeRequest::State(IdBody { id }) => (
                     id,
                     RuntimeState::Running,
                     std::num::NonZeroU32::new(42),
@@ -777,24 +1015,42 @@ mod tests {
 
             /// `start` / `kill` の引数を解析し、本番の手順で中継する。
             fn run(&self, argv: &[&str]) -> CliExit {
+                let (exit, out) = self.run_out(argv);
+                assert_eq!(out, "", "start / kill print nothing");
+                exit
+            }
+
+            /// [`Scene::run`] に `state` を足し、stdout を返す（終了コードの写し方は本番の入口と同じ）。
+            fn run_out(&self, argv: &[&str]) -> (CliExit, String) {
                 let (global, rest) = self.global(argv);
                 let (cmd, args) = rest.split_first().expect("command");
                 let args = args.to_vec();
                 let exe = || Ok(self.exe.clone());
                 let backend = |_: &GlobalArgs| Ok(());
-                match cmd.to_str() {
+                let none = |_| Ok(());
+                let mut out = Vec::new();
+                let exit = match cmd.to_str() {
                     Some("start") => {
                         let a = parse_start(args).expect("start args");
                         let build = || start_request(&a);
-                        run_with(&global, LifecycleOp::Start, "start", build, backend, exe)
+                        let r = run_with(&global, "start", build, none, backend, exe);
+                        lifecycle_exit(LifecycleOp::Start, r)
                     }
                     Some("kill") => {
                         let a = parse_kill(args).expect("kill args");
                         let build = || kill_request(&a);
-                        run_with(&global, LifecycleOp::Kill, "kill", build, backend, exe)
+                        let r = run_with(&global, "kill", build, none, backend, exe);
+                        lifecycle_exit(LifecycleOp::Kill, r)
+                    }
+                    Some("state") => {
+                        let a = parse_state(args).expect("state args");
+                        let build = || state_request(&a);
+                        let finish = |s| write_state(&s, &mut out);
+                        state_exit(run_with(&global, "state", build, finish, backend, exe))
                     }
                     other => panic!("unexpected command {other:?}"),
-                }
+                };
+                (exit, String::from_utf8(out).expect("utf8"))
             }
 
             fn keeper(&self, mode: Mode) -> FakeKeeper {
@@ -827,6 +1083,45 @@ mod tests {
                 CliExit::Success
             ));
             assert_eq!(keeper.finish(), [start("c1"), kill_body(9)]);
+        }
+
+        /// state は保持役の応答を Linux と同じキー順の OCI state 1 行で出し、得られない `bundle`・`annotations` は
+        /// `null` にする。op ログには中継の `vm_keeper_relay.state.ok` とコマンドの `state` が残る。
+        #[test]
+        fn mac4_cli1_2281_state_prints_relayed_status() {
+            let mut scene = Scene::new("state");
+            scene.exe = scene.dir.join("absent");
+            let keeper = scene.keeper(Mode::Answer);
+            let (exit, out) = scene.run_out(&["state", "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            assert_eq!(
+                out,
+                "{\"ociVersion\":\"1.3.0\",\"id\":\"c1\",\"status\":\"running\",\"pid\":42,\"bundle\":null,\"annotations\":null}\n"
+            );
+            assert_eq!(
+                keeper.finish(),
+                [RuntimeRequest::State(IdBody { id: rid("c1") })]
+            );
+        }
+
+        /// state の中継の応答が無い（`Unknown`）ときは再送せず、出力を作らず固定文言で失敗する。
+        #[test]
+        fn mac4_cli1_2281_state_unknown_prints_nothing() {
+            let scene = Scene::new("stunk");
+            let keeper = scene.keeper(Mode::Hangup);
+            let (exit, out) = scene.run_out(&["state", "c1"]);
+            assert_eq!(
+                keeper.finish(),
+                [RuntimeRequest::State(IdBody { id: rid("c1") })]
+            );
+            assert_eq!(out, "");
+            let CliExit::Error(e) = exit else {
+                panic!("unknown relay must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (ErrorCode::Unavailable, "unavailable")
+            );
         }
 
         /// 中継が `NotSent` なら起動の確認（起動役の呼び出しを含む）からやり直し、要求は 1 回だけ届く。

@@ -351,6 +351,8 @@ pub(super) fn run_inspect(
 /// 状態は書き換えない。
 ///
 /// 失敗は `inspect` と同じ(不在は `NOT_FOUND`、書き込み失敗は `INTERNAL`)。出力は部分的に作らない。
+// macOS（`plugin` feature あり）では `keeper_relay` が代わりに受け持ち、呼ばれない。
+#[cfg_attr(all(target_os = "macos", feature = "plugin"), allow(dead_code))]
 pub(super) fn run_state(global: &GlobalArgs, args: &StateArgs, stdout: &mut dyn Write) -> CliExit {
     let started = Instant::now();
     let prepared = production_runtime(global, OpRecorder::new(), "state", started, || {

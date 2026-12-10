@@ -25,7 +25,6 @@ macOS 利用者が fandhe-container を使う前に整えておく前提条件�
 
 - 既定方式（常駐 VM の共用）の未決事項: #1906（`docs/design/macos-shared-vm.md`、承認待ち）
 - 状態ルートの既定: #2431（`docs/design/macos-state-root.md`。案 A 承認済み: 既定なし・`--root` 必須で `FAILED_PRECONDITION`。#4665）
-- Intel Mac への対応: ゲストカーネルは arm64 のみ（#1823 で決定済み）
 
 ## `fandhe-container setup` の表示
 
@@ -54,7 +53,7 @@ macOS で `fandhe-container setup` を実行すると、次の 3 ステップを
 
 - 上の暫定最低版は Virtualization.framework の分である。microVM（Hypervisor.framework）のバックエンドは macOS 15 以降を要する（「microVM（Hypervisor.framework）の entitlement とコード署名」節）
 - fandhe-container は macOS の版を確認も更新もしない
-- ゲストカーネルは arm64 のみのため、実質的な対象は Apple Silicon である（#1823）
+- 対象は Apple Silicon だけで、Intel Mac は対象外（ゲストカーネルは arm64 のみ・#1823。CI の型検査も `aarch64-apple-darwin` だけで `x86_64-apple-darwin` は足さない・2026-12-10 の利用者の判断・#2656）
 
 ## entitlement とコード署名
 

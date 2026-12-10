@@ -56,7 +56,7 @@ crates/cli の対象外: `REAP_LIMIT`（`Duration`。FFI ではない）、`mask
 | aarch64-unknown-linux-musl（製品のゲストのターゲット。guest-init と core・supervisor・cli・net） | `cross-target-check` の `cargo check` / `cargo clippy -p fandhe-container-guest-init --all-targets` と、core・supervisor・cli・net の `--all-targets --all-features` の check / clippy・core・supervisor・cli の `--lib --bins` の単独 clippy（MAC-4・#2274・#4827） | 型検査（`cfg(test)` の const の評価は行われる。試験は実行しない） |
 | x86_64-unknown-linux-musl | なし（対象外。決定は「musl の扱い（#3103）」・#3216 の判断 3） | 配布物が無いため評価しない |
 | aarch64-apple-darwin | `cross-target-check`（既定 feature の clippy を含む）・main の `platform-ci`（macos。ネイティブ） | PR では型検査、main ではネイティブ |
-| x86_64-apple-darwin | なし | CI の空白。手元で `cargo check --all-targets --target x86_64-apple-darwin` を推奨する |
+| x86_64-apple-darwin | なし（対象外。2026-12-10 の利用者の判断・#2656） | macOS の対応範囲は Apple シリコンだけのため評価しない。CI の負荷を上げないため型検査も足さない |
 | Windows | 対象外 | `sys` は `cfg(unix)`。Windows API の自前宣言は #1837 の範囲外 |
 
 ## musl の扱い（#3103）

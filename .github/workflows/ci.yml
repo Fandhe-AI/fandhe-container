@@ -3777,6 +3777,9 @@ jobs:
   # pull_request で plugin-macos の macOS 専用コードの変更が治具を壊しても他のステップでは
   # 検出できない（platform-ci の make poc-venus-jig-check は PR では ubuntu のみ）。
   # 治具の Cargo.lock を固定するため --locked を付ける（make poc-venus-jig-check と同じ）。
+  #
+  # x86_64-apple-darwin（Intel Mac）は足さない（2026-12-10 の利用者の判断・#2656）。macOS の対応範囲は
+  # Apple シリコン（aarch64-apple-darwin）だけで、CI の負荷を上げないため。
   cross-target-check:
     runs-on: ubuntu-latest
     # ハングに対する多層防御。旧 aarch64-linux-check（1 ターゲット）の実測は約 1 分で、3 ターゲットと

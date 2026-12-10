@@ -42,8 +42,10 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    # public リポのため GitHub ホステッド runner（監視する ci.yml の push と同じ ubuntu-latest）
-    runs-on: ubuntu-latest
+    # Issue の起票・更新・close だけの軽量処理（checkout・ビルド・secrets なし）のため、GitHub ホステッドの
+    # 同時実行の枠を空ける目的で org のセルフホストの軽量ランナー（public 用）を使う
+    # （Fandhe-AI/actions の docs/runner-policy.md §3）。ホステッドへ戻すときは ubuntu-latest にする
+    runs-on: gha-light-public
     timeout-minutes: 5
     # Issue の起票・更新・close に必要な最小権限（github.token だけを使い、PAT・secrets は使わない）。
     # actions: read は監視する workflow の最新の run の取得、contents: read は main の ref の読み取り

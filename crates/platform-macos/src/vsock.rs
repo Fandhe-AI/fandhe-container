@@ -4,7 +4,7 @@
 //!   期限つきの待ち。Linux の `make test` で検証する（REPAIR-12）。
 //! - macOS 限定層: `vm::Vm::connect_vsock`。VZ の呼び出しは `sys` に閉じる。
 //! - 期限（REPAIR-5）: ゲストが待ち受けていないと VZ は完了を通知しない（Apple の doc）。待ちは必ず期限で戻り、
-//!   期限後に届いた接続はその場で閉じる。
+//!   期限後に届いた接続はその場で閉じる。待ちの枠は期限で返り、完了の有無に依らない。
 //! - 実機で未確認（REPAIR-3）: 待ち受けなしのときに完了の block が解放されるか・接続 fd の意味論は #2282 で記録する。
 
 use std::sync::Arc;
@@ -17,9 +17,10 @@ use crate::vm::{MAX_OP_TIMEOUT, MIN_OP_TIMEOUT};
 /// 接続の完了を待つ既定の期限（`docs/design/macos-shared-vm.md` の期限の表）。
 pub const DEFAULT_VSOCK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// VM ごとに完了待ちにできる接続の上限。
+/// VM ごとに同時に結果を待てる `connect_vsock` の呼び出しの上限。超えた要求は `TooManyInFlight`。
 ///
-/// 完了しない接続の block は VZ が持ち続け得るため、数を有界にする。超えた要求は `TooManyInFlight`。
+/// 枠は呼び出しが戻るときに返る。期限切れの後も VZ が保持する完了の block は数えない（閉じた送り手だけを持ち、
+/// 遅れて届いた fd は閉じる）。保持された block の数は VZ の解放に依存し、実機での確認は #2282。
 pub const MAX_VSOCK_CONNECTS_IN_FLIGHT: usize = 8;
 
 /// 予約値 `VMADDR_PORT_ANY`（接続先に使えない）。
@@ -148,13 +149,13 @@ pub(crate) fn validate_timeout(timeout: Duration) -> Result<(), VsockConnectErro
     })
 }
 
-/// 完了待ちの接続数を数える（VM ごとに 1 つ）。
+/// 結果を待っている `connect_vsock` の呼び出しを数える（VM ごとに 1 つ）。
 // macOS 限定の `Vm::connect_vsock` だけが使う内部項目。他 OS ではテストからのみ参照されるため、この項目に限り dead_code を許容する。
 #[derive(Debug, Default)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct InFlight(Arc<AtomicUsize>);
 
-/// 完了待ちの枠 1 つ。drop（完了の通知・block の破棄）で枠を返す。
+/// 待ちの枠 1 つ。呼び出し元のスタックで持ち、drop で枠を返す（VZ の block へ渡さない）。
 // macOS 限定の `Vm::connect_vsock` だけが使う内部項目。他 OS ではテストからのみ参照されるため、この項目に限り dead_code を許容する。
 #[derive(Debug)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

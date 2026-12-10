@@ -271,7 +271,10 @@ mod vsock {
     use std::os::unix::net::UnixStream;
 
     use super::*;
-    use crate::vsock::{DEFAULT_VSOCK_CONNECT_TIMEOUT, VsockConnectError, VsockPort};
+    use crate::vm::MIN_OP_TIMEOUT;
+    use crate::vsock::{
+        DEFAULT_VSOCK_CONNECT_TIMEOUT, MAX_VSOCK_CONNECTS_IN_FLIGHT, VsockConnectError, VsockPort,
+    };
 
     /// 期限切れの場面の期限。キューが期限内に要求を実行し `ports` に残るよう、負荷時の遅れより長く取る。
     const HOLD_TIMEOUT: Duration = Duration::from_secs(1);
@@ -339,5 +342,58 @@ mod vsock {
         peer.set_read_timeout(Some(WAIT)).unwrap();
         let mut buf = [0u8; 1];
         assert_eq!(peer.read(&mut buf).unwrap(), 0);
+    }
+
+    /// REPAIR-5・MAC-4・#5239: 完了が届かないまま期限切れが上限を超えて続いても枠は戻り、
+    /// `TooManyInFlight` にならず次の接続が通る。
+    #[test]
+    fn repair5_5239_driver_vsock_timeouts_do_not_exhaust_slots() {
+        let h = harness(OpTimeouts::default());
+        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+        h.fake.vsock.lock().unwrap().hold = true;
+        for _ in 0..=MAX_VSOCK_CONNECTS_IN_FLIGHT {
+            assert_eq!(
+                h.driver
+                    .connect_vsock(port(5002), MIN_OP_TIMEOUT)
+                    .map(|_| ()),
+                Err(VsockConnectError::Timeout {
+                    port: 5002,
+                    after: MIN_OP_TIMEOUT,
+                })
+            );
+        }
+        h.fake.vsock.lock().unwrap().hold = false;
+        let stream = h
+            .driver
+            .connect_vsock(port(5003), DEFAULT_VSOCK_CONNECT_TIMEOUT)
+            .unwrap();
+        assert_eq!(stream.port(), port(5003));
+    }
+
+    /// REPAIR-5・MAC-4・#5239: キューが詰まって締め切り後に実行された要求は VZ へ出さず、呼び出し元は `Timeout`。
+    #[test]
+    fn repair5_5239_driver_vsock_request_after_deadline_is_not_sent() {
+        let h = harness(OpTimeouts::default());
+        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+        let (release, gate) = channel::<()>();
+        h.fake
+            .queue
+            .send(Box::new(move |_| {
+                let _ = gate.recv_timeout(WAIT);
+            }))
+            .unwrap();
+        assert_eq!(
+            h.driver
+                .connect_vsock(port(5004), MIN_OP_TIMEOUT)
+                .map(|_| ()),
+            Err(VsockConnectError::Timeout {
+                port: 5004,
+                after: MIN_OP_TIMEOUT,
+            })
+        );
+        release.send(()).unwrap();
+        // キューはシリアルのため、照会が返った時点で接続の要求の処理は済んでいる。
+        assert_eq!(h.driver.state(), VmState::Running);
+        assert_eq!(h.fake.vsock.lock().unwrap().ports, Vec::<u32>::new());
     }
 }

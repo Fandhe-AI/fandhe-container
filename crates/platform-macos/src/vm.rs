@@ -1139,7 +1139,9 @@ mod mac {
         /// - 前提: VM が実行中（そうでなければ `NotRunning`）。VM キュー上から呼ぶと期限まで戻らない
         /// - 期限: `timeout`（`MIN_OP_TIMEOUT..=MAX_OP_TIMEOUT`。既定は `vsock::DEFAULT_VSOCK_CONNECT_TIMEOUT`）。
         ///   ゲストが待ち受けていなければ `Timeout`。期限後に届いた接続は閉じる
-        /// - 上限: 完了待ちは `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT` 件まで（超えたら `TooManyInFlight`）
+        /// - 上限: 同時に待てる呼び出しは `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT` 件まで（超えたら `TooManyInFlight`）。
+        ///   枠は戻るときに返り、期限切れの後に VZ が完了を通知しなくても次の呼び出しを塞がない。
+        ///   締め切り後にキューで実行された要求は VZ へ出さない
         /// - 記録（REPAIR-4）: 終了経路ごとに結果と所要時間を構造化ログ 1 行で stderr へ出す（`vsock::connect_log_line`）
         pub fn connect_vsock(
             &self,

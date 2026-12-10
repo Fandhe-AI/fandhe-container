@@ -331,6 +331,35 @@ async fn cri6_3761_production_binary_exec_is_wired_and_fail_closed() {
     .expect("watchdog");
 }
 
+/// CRI-2・REPAIR-5・#5363: 本番構成（Linux）で `ExecSync` が `UNIMPLEMENTED` ではなく結線済みで、名前の `argv[0]` も
+/// 記録の照合（不在は `NOT_FOUND`）まで進む。`main.rs` の起動役の注入が消えれば `UNIMPLEMENTED` に戻って検出できる。
+#[tokio::test]
+async fn cri2_5363_production_binary_exec_sync_is_wired() {
+    tokio::time::timeout(WATCHDOG, async {
+        let dir = TempDir::new("essock");
+        let xdg = TempDir::new("esxdg");
+        let sock = dir.0.join("s.sock");
+        let mut guard = spawn_server(&sock, &xdg.0);
+        let ch = connect_when_ready(&sock, &mut guard).await;
+        let mut c = RuntimeServiceClient::new(ch.clone());
+        for cmd in ["/bin/true", "true"] {
+            let req = cri::ExecSyncRequest {
+                container_id: "no-such-container".to_string(),
+                cmd: vec![cmd.to_string()],
+                timeout: 1,
+            };
+            let e = call_with_deadline(c.exec_sync(req), RPC_DEADLINE)
+                .await
+                .expect_err("missing container");
+            assert_eq!(e.code(), PluginErrorCode::NotFound, "cmd={cmd}");
+        }
+        drop((c, ch));
+        assert!(guard.exited().is_none(), "server must still be running");
+    })
+    .await
+    .expect("watchdog");
+}
+
 /// SIGTERM で正常停止させ、期限つきで回収して stderr 全体を返す（#4110。警告行の照合用）。
 async fn terminate_and_read_stderr(guard: &mut ChildGuard) -> String {
     let pid = guard.0.id().to_string();

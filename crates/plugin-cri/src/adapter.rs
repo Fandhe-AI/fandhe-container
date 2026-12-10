@@ -2554,6 +2554,25 @@ mod tests {
 
     use super::*;
 
+    /// CRI-2・REPAIR-5・#5363: `ExecSync` の最長の経路（起動前の状態読み取り → 起動 → コマンド → 流し切り）が
+    /// gRPC の要求の期限より短い。どの定数を変えても照合が追従し、逆転すれば落ちる。
+    #[test]
+    fn cri2_repair5_5363_exec_sync_worst_case_fits_request_timeout() {
+        use fandhe_container_cri::runtime_service::CONTAINER_EXIT_OBSERVE_TIMEOUT;
+        use fandhe_container_cri::streaming::exec_sync::{
+            EXEC_SYNC_DRAIN_TIMEOUT, EXEC_SYNC_LAUNCH_TIMEOUT, MAX_EXEC_SYNC_TIMEOUT,
+        };
+        let worst = CONTAINER_EXIT_OBSERVE_TIMEOUT
+            + EXEC_SYNC_LAUNCH_TIMEOUT
+            + MAX_EXEC_SYNC_TIMEOUT
+            + EXEC_SYNC_DRAIN_TIMEOUT;
+        assert_eq!(worst, Duration::from_secs(576));
+        assert!(
+            PLUGIN_REQUEST_TIMEOUT > worst,
+            "request timeout {PLUGIN_REQUEST_TIMEOUT:?} must exceed exec sync worst case {worst:?}"
+        );
+    }
+
     /// CRI-1・CRI-2・OCI-7・#4176: `.cri/images` を 0700 で作って永続の在庫を開き、開き直しで記録が見える。
     /// 既存の `.cri/images` が group 書き込み可なら（`bundle_provider_with` と同じ基準で）拒否する。
     #[cfg(unix)]

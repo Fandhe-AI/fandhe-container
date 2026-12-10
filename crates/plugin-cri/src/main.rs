@@ -385,6 +385,8 @@ fn serve(
     };
     #[cfg(not(target_os = "linux"))]
     let port_forward = streaming::ProductionPortForward::node_only();
+    // ExecSync は Exec と同じ起動役を使う（非 Linux は `None` で注入しない。CRI-2・CRI-6）。
+    let exec_sync_launcher = exec_dyn.clone();
     let streaming = match rt.block_on(streaming::bind_production_streaming(
         streaming_config.clone(),
         attach_backend,
@@ -402,7 +404,10 @@ fn serve(
     {
         let _ = telemetry::stderr_sink().submit(line.to_string());
     }
-    let svc = svc.with_streaming(streaming.issuer());
+    let svc = streaming::with_production_exec_sync(
+        svc.with_streaming(streaming.issuer()),
+        exec_sync_launcher,
+    );
     // 配送 thread を作れなければ listener の bind 前に起動を中止する（SEC-4・PLUG-12・#2484）。
     #[cfg(target_os = "linux")]
     let audit = match telemetry::PeerAuditForwarder::spawn(

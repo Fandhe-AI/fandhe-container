@@ -542,7 +542,8 @@ const DEFAULT_RUNTIME_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// kubelet の PLEG が頻繁に呼ぶ RPC のため、`StopContainer` の期限や記録の `@lock` 待ち（5 秒）より短くする。
 /// 期限切れでも RPC は記録の値（running）で成功する。根拠と見直しの条件は `docs/design/cri-record-readoption.md`。
-const CONTAINER_EXIT_OBSERVE_TIMEOUT: Duration = Duration::from_secs(1);
+/// `Exec`・`ExecSync` の起動前のインスタンス読み取りの上限も兼ねる（plugin-cri の期限の不等式が参照する）。
+pub const CONTAINER_EXIT_OBSERVE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 1 回の `ListContainers` が実行層の状態を読む候補の上限（#4175。暫定値。見直しの条件は
 /// `docs/design/cri-record-readoption.md`）。超えた分は次の List で読む（未観測・古い順）。
 const LIST_EXIT_OBSERVE_MAX: usize = 64;

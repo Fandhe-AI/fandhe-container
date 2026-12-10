@@ -1,11 +1,17 @@
 //! ExecSync の純部品（出力の上限つきの収集・timeout の正規化・期限の定数。CRI-2・CRI-6・SEC-1・REPAIR-5）。
 //!
-//! 本体（`exec_sync` RPC）は未実装で、現状は `UNIMPLEMENTED` を返す（REPAIR-3）。
+//! 実行の本体は [`run_exec_sync`]。RPC（`exec_sync`）への結線は未実装で、現状は `UNIMPLEMENTED` を返す（REPAIR-3）。
 //! 方式と値の根拠は `docs/design/cri-streaming-server.md` の「ExecSync（#4137）」。
 //! argv の検査は Exec と共有の [`super::validate_exec_command`] を使う。
 
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, ReadBuf};
+
+use super::exec::{ExecLaunch, ExecStreamLauncher};
 use crate::error::CriError;
 
 /// stdout・stderr それぞれの収集の上限（2 MiB − 4 KiB）。
@@ -73,6 +79,160 @@ impl BoundedOutput {
     pub fn into_parts(self) -> (Vec<u8>, bool) {
         (self.buf, self.truncated)
     }
+}
+
+/// コマンドの期限切れの文（`DEADLINE_EXCEEDED`。argv・ID を含めない）。
+pub const MSG_EXEC_SYNC_TIMED_OUT: &str = "exec sync timed out";
+
+/// 起動（`Started` まで）の期限切れの文（`DEADLINE_EXCEEDED`。コマンドの期限切れと文で区別する）。
+pub const MSG_EXEC_SYNC_LAUNCH_TIMED_OUT: &str = "exec sync launch timed out";
+
+/// 起動役の返した stdio が要求（stdout・stderr だけ）と食い違ったときの文（`INTERNAL`）。
+pub const MSG_EXEC_SYNC_STDIO_MISMATCH: &str = "exec sync stdio mismatch";
+
+/// stdout・stderr の読み取りが失敗したときの文（`INTERNAL`）。
+pub const MSG_EXEC_SYNC_OUTPUT_FAILED: &str = "exec sync output read failed";
+
+/// 1 回の poll で 1 本から読む回数の上限。出し続けるコマンドでも期限と終了待ちへ戻る。
+const READS_PER_POLL: usize = 16;
+
+/// [`run_exec_sync`] の期限（REPAIR-5）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecSyncDeadlines {
+    /// 起動（`Started` まで）の期限。
+    pub launch: Duration,
+    /// `Started` からコマンドの終了までの期限（[`normalize_exec_sync_timeout`] の値）。
+    pub command: Duration,
+    /// 終了の後に残りの出力を読む期限。
+    pub drain: Duration,
+}
+
+impl ExecSyncDeadlines {
+    /// コマンドの期限だけを指定し、起動と流し切りは既定の定数にする。
+    pub fn new(command: Duration) -> Self {
+        Self {
+            launch: EXEC_SYNC_LAUNCH_TIMEOUT,
+            command,
+            drain: EXEC_SYNC_DRAIN_TIMEOUT,
+        }
+    }
+}
+
+/// [`run_exec_sync`] の結果（`ExecSyncResponse` の中身と計装用の印）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecSyncOutput {
+    /// stdout（上限まで）。
+    pub stdout: Vec<u8>,
+    /// stderr（上限まで）。
+    pub stderr: Vec<u8>,
+    /// 終了コード（起動役の写し方のまま）。
+    pub exit_code: i32,
+    /// stdout・stderr のどちらかを切り詰めた。
+    pub truncated: bool,
+    /// 終了の後の流し切りが期限までに終わらなかった（集めた分を返す）。
+    pub drain_timed_out: bool,
+}
+
+/// 1 本の出力を上限つきで集める（EOF で `reader` を `None` にする）。
+struct Collect {
+    reader: Option<Box<dyn AsyncRead + Send + Unpin>>,
+    out: BoundedOutput,
+}
+
+impl Collect {
+    fn new(reader: Box<dyn AsyncRead + Send + Unpin>) -> Self {
+        Self {
+            reader: Some(reader),
+            out: BoundedOutput::new(),
+        }
+    }
+
+    /// EOF まで読めたら `Ready(Ok)`、読み取りの失敗は `Ready(Err)`。
+    fn poll_collect(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<Result<(), CriError>> {
+        for _ in 0..READS_PER_POLL {
+            let Some(reader) = self.reader.as_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            let mut rb = ReadBuf::new(buf);
+            match Pin::new(reader).poll_read(cx, &mut rb) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(_)) => {
+                    return Poll::Ready(Err(CriError::internal(MSG_EXEC_SYNC_OUTPUT_FAILED)));
+                }
+                Poll::Ready(Ok(())) if rb.filled().is_empty() => self.reader = None,
+                Poll::Ready(Ok(())) => self.out.push(rb.filled()),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// 2 本を読み進める。両方 EOF なら `Ready(Ok)`。
+fn poll_both(
+    cx: &mut Context<'_>,
+    a: &mut Collect,
+    b: &mut Collect,
+    buf: &mut [u8],
+) -> Poll<Result<(), CriError>> {
+    let ra = a.poll_collect(cx, buf)?;
+    let rb = b.poll_collect(cx, buf)?;
+    if ra.is_ready() && rb.is_ready() {
+        Poll::Ready(Ok(()))
+    } else {
+        Poll::Pending
+    }
+}
+
+/// Exec の起動役で 1 つのコマンドを終わりまで動かし、出力と終了コードを集める（CRI-2・CRI-6・REPAIR-5）。
+///
+/// - 前提: `launch` は stdout・stderr だけを求める（`tty`・`stdin` は偽）。入力・インスタンスの照合は呼び出し元が済ませる
+/// - 戻り値: 終了コードと上限つきの出力。流し切りの期限切れも `Ok`（[`ExecSyncOutput::drain_timed_out`]）
+/// - エラー: 期限切れは `DEADLINE_EXCEEDED`（起動とコマンドで文が違う）。起動役・終了待ちのエラーはコードと文のまま。
+///   stdio の食い違い・読み取りの失敗は `INTERNAL`。文は固定で argv・ID・出力を含めない
+/// - 期限切れ・取り消しでは [`super::exec::ExecSession`] を drop し、起動役の契約で helper とコマンドを止める
+pub async fn run_exec_sync(
+    launcher: &dyn ExecStreamLauncher,
+    launch: ExecLaunch,
+    deadlines: ExecSyncDeadlines,
+) -> Result<ExecSyncOutput, CriError> {
+    let session = tokio::time::timeout(deadlines.launch, launcher.launch(launch))
+        .await
+        .map_err(|_| CriError::timeout(MSG_EXEC_SYNC_LAUNCH_TIMED_OUT))??;
+    let (Some(stdout), Some(stderr), None) = (session.stdout, session.stderr, session.stdin) else {
+        return Err(CriError::internal(MSG_EXEC_SYNC_STDIO_MISMATCH));
+    };
+    let mut exit = session.exit;
+    let mut out = Collect::new(stdout);
+    let mut err = Collect::new(stderr);
+    let mut buf = vec![0u8; 64 * 1024];
+    // 読まないと helper との socketpair が詰まりコマンドが書き込みで止まるため、終了待ちと並行して読む。
+    let exit_code = tokio::time::timeout(
+        deadlines.command,
+        poll_fn(|cx| {
+            if let Poll::Ready(Err(e)) = poll_both(cx, &mut out, &mut err, &mut buf) {
+                return Poll::Ready(Err(e));
+            }
+            exit.as_mut().poll(cx)
+        }),
+    )
+    .await
+    .map_err(|_| CriError::timeout(MSG_EXEC_SYNC_TIMED_OUT))??;
+    let drain_timed_out = tokio::time::timeout(
+        deadlines.drain,
+        poll_fn(|cx| poll_both(cx, &mut out, &mut err, &mut buf)),
+    )
+    .await
+    .map_or(Ok(true), |r| r.map(|()| false))?;
+    let (stdout, out_truncated) = out.out.into_parts();
+    let (stderr, err_truncated) = err.out.into_parts();
+    Ok(ExecSyncOutput {
+        stdout,
+        stderr,
+        exit_code,
+        truncated: out_truncated || err_truncated,
+        drain_timed_out,
+    })
 }
 
 #[cfg(test)]

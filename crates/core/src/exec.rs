@@ -1701,7 +1701,7 @@ const fn root_propagation_of(host_slave: bool) -> sys::RootPropagation {
 /// 本番の launcher と supervisor はこの権限モデルを意図して恒久的に `PermissionDenied` で拒否する（決定 D1 A・D2 A。
 /// `docs/design/rootful-host-root.md`）。この経路は本番経路から呼ばれず、結合試験・計測（CORE-7・CORE-9）用の下位 API として残す（D3 A-1）。
 ///
-/// **用途**: CORE-7・CORE-9 の rootful 分離（spec 上、dev-box02 の PoC-14・15・17 で実機実証済みの
+/// **用途**: CORE-7・CORE-9 の rootful 分離（spec 上、poc14-x86-host の PoC-14・15・17 で実機実証済みの
 /// 構成）。root 起動でもコンテナ内 root を非特権 UID へ写す構成は未実装（TASK-40.2 の
 /// [`plan_rootless_subordinate`] は非 root 起動に限る）で、それまでの暫定経路ではなく明示的に選ぶ別経路として分けている。
 #[derive(Debug, Clone, PartialEq, Eq)]

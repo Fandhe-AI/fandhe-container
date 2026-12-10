@@ -19,13 +19,13 @@ use fandhe_container_gpu::cdi_edits::aggregate_container_edits;
 use fandhe_container_gpu::cdi_paths::{PathLayouts, UsrMergeLayout, normalize_cdi_spec_paths};
 use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
 
-const NODE4: &str = include_str!("fixtures/poc14-node4.json");
-const DEVBOX02: &str = include_str!("fixtures/poc14-devbox02.json");
+const ARM_HOST: &str = include_str!("fixtures/poc14-arm-host.json");
+const X86_HOST: &str = include_str!("fixtures/poc14-x86-host.json");
 #[cfg(unix)]
-const DEVBOX02_RAW: &str = include_str!("fixtures/poc14-devbox02-mount-paths-spec.txt");
+const X86_HOST_RAW: &str = include_str!("fixtures/poc14-x86-host-mount-paths-spec.txt");
 #[cfg(unix)]
-const DEVBOX02_NORMALIZED: &str =
-    include_str!("fixtures/poc14-devbox02-mount-paths-spec-normalized.txt");
+const X86_HOST_NORMALIZED: &str =
+    include_str!("fixtures/poc14-x86-host-mount-paths-spec-normalized.txt");
 
 /// 正規化 → 集計 → bind 変換を通した宛先の一覧。
 fn chain(src: &str, layouts: PathLayouts) -> Vec<String> {
@@ -166,7 +166,7 @@ mod unix {
     /// GPU-1・GPU-2・SEC-1: usr-merge の rootfs で検出 → 正規化した宛先は、リンクを通らない。
     #[test]
     fn gpu1_gpu2_sec1_merged_rootfs_destinations_avoid_usr_merge_links() {
-        for (name, src, total) in [("m-dev", DEVBOX02, 54), ("m-node4", NODE4, 47)] {
+        for (name, src, total) in [("m-x86", X86_HOST, 54), ("m-arm", ARM_HOST, 47)] {
             let root = scratch(name);
             build_rootfs(&root, true, &raw_container_paths(src));
             let (detected, dests) = detect_chain(src, &root);
@@ -175,10 +175,10 @@ mod unix {
             assert_all_clean(&root, &dests);
             let set: BTreeSet<&str> = dests.iter().map(String::as_str).collect();
             assert!(!set.iter().any(|d| first_component(d) == "lib"));
-            if src == DEVBOX02 {
+            if src == X86_HOST {
                 assert!(set.contains("/usr/lib/firmware/nvidia/595.91.07/gsp_ga10x.bin"));
                 assert!(set.contains("/usr/lib/firmware/nvidia/595.91.07/gsp_tu10x.bin"));
-                let want: BTreeSet<&str> = DEVBOX02_NORMALIZED.lines().collect();
+                let want: BTreeSet<&str> = X86_HOST_NORMALIZED.lines().collect();
                 assert_eq!(set, want);
             }
             let _ = std::fs::remove_dir_all(&root);
@@ -188,16 +188,16 @@ mod unix {
     /// GPU-1・GPU-2・SEC-1: 非 usr-merge の rootfs では何も書き換えず、宛先にリンクは無い。
     #[test]
     fn gpu1_gpu2_sec1_split_rootfs_destinations_have_no_links() {
-        for (name, src, total) in [("s-dev", DEVBOX02, 54), ("s-node4", NODE4, 47)] {
+        for (name, src, total) in [("s-x86", X86_HOST, 54), ("s-arm", ARM_HOST, 47)] {
             let root = scratch(name);
             build_rootfs(&root, false, &raw_container_paths(src));
             let (detected, dests) = detect_chain(src, &root);
             assert_eq!(detected, UsrMergeLayout::split());
             assert_eq!(dests.len(), total);
             assert_all_clean(&root, &dests);
-            if src == DEVBOX02 {
+            if src == X86_HOST {
                 let got: BTreeSet<&str> = dests.iter().map(String::as_str).collect();
-                let want: BTreeSet<&str> = DEVBOX02_RAW.lines().collect();
+                let want: BTreeSet<&str> = X86_HOST_RAW.lines().collect();
                 assert_eq!(got, want);
                 assert!(got.contains("/lib/firmware/nvidia/595.91.07/gsp_ga10x.bin"));
             }
@@ -209,9 +209,9 @@ mod unix {
     #[test]
     fn gpu1_gpu2_sec1_unnormalized_destination_hits_lib_link() {
         let root = scratch("unnormalized");
-        build_rootfs(&root, true, &raw_container_paths(DEVBOX02));
+        build_rootfs(&root, true, &raw_container_paths(X86_HOST));
         let dests = chain(
-            DEVBOX02,
+            X86_HOST,
             PathLayouts::new(UsrMergeLayout::merged(), UsrMergeLayout::split()),
         );
         let hits: Vec<&String> = dests
@@ -232,10 +232,10 @@ mod unix {
     fn gpu1_gpu2_sec1_non_usr_merge_links_are_left_for_core() {
         // (a) `lib -> ./usr/lib` は完全一致しないので merged と判定されない（fail-closed）。
         let root = scratch("odd-lib");
-        build_rootfs(&root, true, &raw_container_paths(DEVBOX02));
+        build_rootfs(&root, true, &raw_container_paths(X86_HOST));
         std::fs::remove_file(root.join("lib")).unwrap();
         symlink("./usr/lib", root.join("lib")).unwrap();
-        let (detected, dests) = detect_chain(DEVBOX02, &root);
+        let (detected, dests) = detect_chain(X86_HOST, &root);
         assert!(!detected.is_merged(UsrMergedDir::Lib));
         assert!(detected.is_merged(UsrMergedDir::Bin));
         let fw = "/lib/firmware/nvidia/595.91.07/gsp_ga10x.bin";
@@ -245,11 +245,11 @@ mod unix {
 
         // (b) usr-merge 以外のリンク（`etc/vulkan`）は書き換わらず、当たる。
         let root = scratch("etc-vulkan");
-        build_rootfs(&root, true, &raw_container_paths(DEVBOX02));
+        build_rootfs(&root, true, &raw_container_paths(X86_HOST));
         std::fs::remove_dir_all(root.join("etc/vulkan")).unwrap();
         std::fs::create_dir_all(root.join("opt/vulkan")).unwrap();
         symlink("../opt/vulkan", root.join("etc/vulkan")).unwrap();
-        let (_, dests) = detect_chain(DEVBOX02, &root);
+        let (_, dests) = detect_chain(X86_HOST, &root);
         let mut linked = 0;
         for d in &dests {
             if d.starts_with("/etc/vulkan/") {
@@ -269,7 +269,7 @@ mod unix {
 #[test]
 fn gpu1_gpu2_sec1_normalized_destinations_skip_usr_merge_names() {
     const NAMES: [&str; 6] = ["bin", "sbin", "lib", "lib32", "lib64", "libx32"];
-    for src in [DEVBOX02, NODE4] {
+    for src in [X86_HOST, ARM_HOST] {
         let merged = chain(
             src,
             PathLayouts::new(UsrMergeLayout::merged(), UsrMergeLayout::merged()),

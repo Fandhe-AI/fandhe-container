@@ -125,7 +125,7 @@ test other::io3_crash_test_server_reports_unsupported_platform ... ok
 - 推論: ubuntu と macOS の合格は、アサーションにより「有効 10 回・損失 0」が成立したことを意味する。ただし本書の実測時点では件数が CI に出ず、直接は観測していなかった（#1833 で CI の実行結果の要約に出るようにした。以降の値は各 run の要約を参照）。macOS の永続化対応判定（`PersistSupport`）が `SupportedFileSync` で true になることはコード上の事実だが、macOS の実 FS での挙動は本書の実測範囲外である
 - 事実: Windows は UDS 未対応のため、非対応プラットフォームとして終了コード 5 を返す契約の確認だけを行っており、SIGKILL 耐性は検証していない
 
-## spec の PoC（node4）との比較
+## spec の PoC（poc14-arm-host）との比較
 
 | ケース | PoC（spec） | 本実装の実測 |
 | ------ | ----------- | ------------ |

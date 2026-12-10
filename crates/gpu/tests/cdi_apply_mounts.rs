@@ -11,10 +11,10 @@ use fandhe_container_gpu::cdi_edits::aggregate_container_edits;
 use fandhe_container_gpu::cdi_paths::{PathLayouts, UsrMergeLayout, normalize_cdi_spec_paths};
 use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
 
-const NODE4: &str = include_str!("fixtures/poc14-node4.json");
-const DEVBOX02: &str = include_str!("fixtures/poc14-devbox02.json");
-const DEVBOX02_NORMALIZED: &str =
-    include_str!("fixtures/poc14-devbox02-mount-paths-spec-normalized.txt");
+const ARM_HOST: &str = include_str!("fixtures/poc14-arm-host.json");
+const X86_HOST: &str = include_str!("fixtures/poc14-x86-host.json");
+const X86_HOST_NORMALIZED: &str =
+    include_str!("fixtures/poc14-x86-host-mount-paths-spec-normalized.txt");
 
 fn convert(src: &str) -> Vec<CdiBindMount> {
     let mut spec = parse_cdi_spec(src).unwrap();
@@ -44,19 +44,19 @@ fn check_common(mounts: &[CdiBindMount], total: usize) {
     }
 }
 
-/// GPU-2: node4 の 47 件がオプションを落とさず変換される。
+/// GPU-2: poc14-arm-host の 47 件がオプションを落とさず変換される。
 #[test]
-fn gpu2_task127_2_node4_options_preserved() {
-    check_common(&convert(NODE4), 47);
+fn gpu2_task127_2_arm_host_options_preserved() {
+    check_common(&convert(ARM_HOST), 47);
 }
 
-/// GPU-2: dev-box02 の 54 件が変換され、宛先が正規化済みの一覧と一致する。
+/// GPU-2: poc14-x86-host の 54 件が変換され、宛先が正規化済みの一覧と一致する。
 #[test]
-fn gpu2_task127_2_devbox02_options_and_destinations() {
-    let mounts = convert(DEVBOX02);
+fn gpu2_task127_2_x86_host_options_and_destinations() {
+    let mounts = convert(X86_HOST);
     check_common(&mounts, 54);
     let got: BTreeSet<&str> = mounts.iter().map(|m| m.destination()).collect();
-    let want: BTreeSet<&str> = DEVBOX02_NORMALIZED.lines().collect();
+    let want: BTreeSet<&str> = X86_HOST_NORMALIZED.lines().collect();
     assert_eq!(got, want);
     let nvsmi = mounts
         .iter()

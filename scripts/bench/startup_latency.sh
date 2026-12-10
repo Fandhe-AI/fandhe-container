@@ -5,7 +5,7 @@
 # `create` 開始からコンテナのプロセス実行開始（state が running / stopped を返した時点）
 # までの壁時計時間を複数回計測して中央値を出す。
 # CORE-10 は「create からプロセス実行開始までの起動時間の中央値が Docker 比で同等以下」
-# を求める（Linux の Docker ベースラインは 0.290〜0.298 秒・node4 実測）。本スクリプトは
+# を求める（Linux の Docker ベースラインは 0.290〜0.298 秒・poc14-arm-host 実測）。本スクリプトは
 # TASK-46（担当: 人間）のうち計測ハーネスの準備までを担い、実機での実測・Docker 比較・
 # Conditional Go 条件 1 の判定は #213（TASK-46.h1）で人間が行う。
 # Docker 側の計測と own・Docker の統合レポートは `--mode docker` / `--mode report`（TASK-46.2。下記「モード」）。

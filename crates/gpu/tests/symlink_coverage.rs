@@ -35,8 +35,8 @@ use fandhe_container_gpu::cdi_edits::aggregate_container_edits;
 use fandhe_container_gpu::cdi_paths::detect_usr_merge_layout;
 use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
 
-const DEVBOX02: &str = include_str!("fixtures/poc14-devbox02.json");
-const NODE4: &str = include_str!("fixtures/poc14-node4.json");
+const X86_HOST: &str = include_str!("fixtures/poc14-x86-host.json");
+const ARM_HOST: &str = include_str!("fixtures/poc14-arm-host.json");
 
 // 検証器（層 A・層 B 共通。#4589）。
 #[path = "support/symlink_coverage_check.rs"]
@@ -172,10 +172,10 @@ fn synth_hooks(args: &[&[&str]]) -> Vec<CdiCreateContainerHook> {
 
 // ---------------------------------------------------------------- 期待集合の試験
 
-/// GPU-2: dev-box02 の `all` は 37 リンク（フック内訳は 2・33・2）。
+/// GPU-2: poc14-x86-host の `all` は 37 リンク（フック内訳は 2・33・2）。
 #[test]
-fn gpu2_poc14_devbox02_expects_37_links() {
-    let hooks = hooks_of(DEVBOX02, &["all"]);
+fn gpu2_poc14_x86_host_expects_37_links() {
+    let hooks = hooks_of(X86_HOST, &["all"]);
     let mut counts = link_counts(&hooks);
     counts.sort_unstable();
     assert_eq!(counts, [2, 2, 33]);
@@ -188,10 +188,10 @@ fn gpu2_poc14_devbox02_expects_37_links() {
     );
 }
 
-/// GPU-2: node4 の `all` は 36 リンク（フック内訳は 2・32・2）。
+/// GPU-2: poc14-arm-host の `all` は 36 リンク（フック内訳は 2・32・2）。
 #[test]
-fn gpu2_poc14_node4_expects_36_links() {
-    let hooks = hooks_of(NODE4, &["all"]);
+fn gpu2_poc14_arm_host_expects_36_links() {
+    let hooks = hooks_of(ARM_HOST, &["all"]);
     let mut counts = link_counts(&hooks);
     counts.sort_unstable();
     assert_eq!(counts, [2, 2, 32]);
@@ -207,7 +207,7 @@ fn gpu2_poc14_node4_expects_36_links() {
 /// GPU-2: `["0","all"]` のように同じフックが重なる要求でも、一意なリンクは 37 件（集計側が同一フックを畳む）。
 #[test]
 fn gpu2_overlapping_device_requests_keep_37_unique_links() {
-    let hooks = hooks_of(DEVBOX02, &["0", "all"]);
+    let hooks = hooks_of(X86_HOST, &["0", "all"]);
     assert_eq!(expected_links(&hooks).unwrap().len(), 37);
 }
 
@@ -284,22 +284,22 @@ fn gpu2_malformed_link_args_are_rejected() {
 
 // ---------------------------------------------------------------- 照合の試験
 
-/// GPU-2: 全リンクが作られれば合格（dev-box02 は 37 件）。
+/// GPU-2: 全リンクが作られれば合格（poc14-x86-host は 37 件）。
 #[test]
-fn gpu2_full_coverage_passes_for_poc14_devbox02() {
-    full_flow(DEVBOX02, 37);
+fn gpu2_full_coverage_passes_for_poc14_x86_host() {
+    full_flow(X86_HOST, 37);
 }
 
-/// GPU-2: 全リンクが作られれば合格（node4 は 36 件）。
+/// GPU-2: 全リンクが作られれば合格（poc14-arm-host は 36 件）。
 #[test]
-fn gpu2_full_coverage_passes_for_poc14_node4() {
-    full_flow(NODE4, 36);
+fn gpu2_full_coverage_passes_for_poc14_arm_host() {
+    full_flow(ARM_HOST, 36);
 }
 
 /// GPU-2: 1 件作られなければ不合格（Missing）。
 #[test]
 fn gpu2_missing_link_fails() {
-    let (root, expected, before) = setup(DEVBOX02);
+    let (root, expected, before) = setup(X86_HOST);
     let skip = "/usr/lib/x86_64-linux-gnu/libcuda.so";
     for (l, t) in &expected {
         if l != skip {
@@ -318,7 +318,7 @@ fn gpu2_missing_link_fails() {
 /// GPU-2: 向き先が違えば不合格（WrongTarget）。
 #[test]
 fn gpu2_wrong_target_fails() {
-    let (root, expected, before) = setup(DEVBOX02);
+    let (root, expected, before) = setup(X86_HOST);
     let bad = "/usr/lib/x86_64-linux-gnu/libcuda.so";
     for (l, t) in &expected {
         root.link(if l == bad { "libwrong.so" } else { t }, l);
@@ -338,7 +338,7 @@ fn gpu2_wrong_target_fails() {
 /// GPU-2: spec に無いリンクが期待リンクの親に作られたら不合格（Unexpected）。
 #[test]
 fn gpu2_unexpected_link_fails() {
-    let (root, expected, before) = setup(DEVBOX02);
+    let (root, expected, before) = setup(X86_HOST);
     run_fake_hook(&root, &expected);
     root.link("x", "/usr/lib/x86_64-linux-gnu/extra-link");
     let r = verify(&expected, &before, &snapshot(root.path(), &expected));
@@ -356,7 +356,7 @@ fn gpu2_unexpected_link_fails() {
 /// GPU-2: リンクの位置に通常ファイルがあれば不合格（NotSymlink）。
 #[test]
 fn gpu2_regular_file_at_link_path_fails() {
-    let (root, expected, before) = setup(DEVBOX02);
+    let (root, expected, before) = setup(X86_HOST);
     let bad = "/usr/lib/x86_64-linux-gnu/libcuda.so";
     for (l, t) in &expected {
         if l == bad {
@@ -378,7 +378,7 @@ fn gpu2_regular_file_at_link_path_fails() {
 /// GPU-2: 実行前から在ったリンクは「作られた」に数えず不合格（PreExisting。向き先が同じでも）。
 #[test]
 fn gpu2_preexisting_link_is_not_counted_as_created() {
-    let expected = expected_of(DEVBOX02);
+    let expected = expected_of(X86_HOST);
     let root = TempRoot::new();
     let pre = "/usr/lib/x86_64-linux-gnu/libcuda.so";
     root.link("libcuda.so.1", pre);
@@ -469,7 +469,7 @@ fn drive_windows(
 /// GPU-2・REPAIR-12: 窓の外の他フックが同じ親に作る symlink は数えず、PoC-14 の実機の 3 フック・37 件で合格する。
 #[test]
 fn gpu2_window_ignores_symlinks_made_by_other_hooks() {
-    let r = drive_windows(DEVBOX02, true, |_, _, _| {});
+    let r = drive_windows(X86_HOST, true, |_, _, _| {});
     assert_eq!(
         (
             r.target_hooks,
@@ -485,7 +485,7 @@ fn gpu2_window_ignores_symlinks_made_by_other_hooks() {
 /// GPU-2: create-symlinks の窓の中で余分な symlink が作られたら Unexpected で不合格。
 #[test]
 fn gpu2_window_detects_unexpected_link_inside_window() {
-    let r = drive_windows(DEVBOX02, false, |root, i, _| {
+    let r = drive_windows(X86_HOST, false, |root, i, _| {
         if i == 1 {
             root.link("x", "/usr/lib/x86_64-linux-gnu/extra-link");
         }
@@ -507,7 +507,7 @@ fn gpu2_window_detects_unexpected_link_inside_window() {
 #[test]
 fn gpu2_window_detects_missing_and_wrong_target() {
     let skip = "/usr/lib/x86_64-linux-gnu/libcuda.so";
-    let hooks = hooks_of(DEVBOX02, &["all"]);
+    let hooks = hooks_of(X86_HOST, &["all"]);
     let root = TempRoot::new();
     std::fs::create_dir_all(root.path().join("usr/lib/x86_64-linux-gnu")).unwrap();
     let layout = detect_usr_merge_layout(root.path()).unwrap();

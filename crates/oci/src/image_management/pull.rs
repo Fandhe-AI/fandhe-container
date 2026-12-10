@@ -189,6 +189,11 @@ impl UnpackDir {
         self.inner.rename_child_into(name, &dest.sha256, dest_name)
     }
 
+    /// このディレクトリを fsync する。公開の前に、直下の `unpack-record` などの作成を永続化するために呼ぶ。
+    pub fn sync(&self) -> Result<(), OciError> {
+        self.inner.sync().map_err(|_| sync_err())
+    }
+
     /// 展開器（`layer::extract::extract_image_layers_bounded_in`）へ渡す根。
     pub fn extract_root(&self) -> Result<crate::layer::extract::ExtractRoot, OciError> {
         self.inner.extract_root().map_err(|_| {
@@ -284,6 +289,13 @@ fn subdir_err(e: SubDirError) -> OciError {
     }
 }
 
+fn sync_err() -> OciError {
+    err(
+        OciErrorCode::Internal,
+        "failed to sync the published rootfs directory",
+    )
+}
+
 fn stat_err(_: std::io::Error) -> OciError {
     err(
         OciErrorCode::Internal,
@@ -309,6 +321,11 @@ impl PublishedRootfsDir {
             .open_subdir(hex)
             .map(|o| o.map(|dir| PublishedRootfsEntry { dir }))
             .map_err(subdir_err)
+    }
+
+    /// `<root>/rootfs/sha256` を fsync する。公開の `renameat` を永続化するために、公開の直後に呼ぶ。
+    pub fn sync(&self) -> Result<(), OciError> {
+        self.sha256.sync().map_err(|_| sync_err())
     }
 
     /// `p`（パスで辿った `<root>/rootfs/sha256`）が、開いたこの置き場と同じ実体か（dev / ino の照合）。

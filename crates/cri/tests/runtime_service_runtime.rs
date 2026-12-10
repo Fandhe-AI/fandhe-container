@@ -3911,3 +3911,126 @@ fn cri2_4652_reopen_cancel_runs_each_hook_once() {
         "registered after cancel runs at once"
     );
 }
+
+// ---- #5361: ExecSync RPC（CRI-2・CRI-6・SEC-1・REPAIR-5） ----
+
+/// 受けた起動要求を記録し、固定の出力と終了コード 3 の session を返す偽の起動役。
+#[derive(Default)]
+struct SyncLauncher(Mutex<Vec<fandhe_container_cri::streaming::exec::ExecLaunch>>);
+
+impl fandhe_container_cri::streaming::exec::ExecStreamLauncher for SyncLauncher {
+    fn launch(
+        &self,
+        req: fandhe_container_cri::streaming::exec::ExecLaunch,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<fandhe_container_cri::streaming::exec::ExecSession, CriError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        self.0.lock().unwrap().push(req);
+        Box::pin(async {
+            Ok(fandhe_container_cri::streaming::exec::ExecSession {
+                stdin: None,
+                stdout: Some(Box::new(&b"out"[..])),
+                stderr: Some(Box::new(&b"err"[..])),
+                exit: Box::pin(async { Ok(3) }),
+                resize: None,
+            })
+        })
+    }
+}
+
+fn exec_sync_harness() -> (Harness, Arc<SyncLauncher>) {
+    let mut h = harness();
+    let launcher = Arc::new(SyncLauncher::default());
+    h.service = h.service.with_exec_sync(launcher.clone(), false);
+    (h, launcher)
+}
+
+async fn exec_sync(service: &CriRuntimeService, id: &str) -> Result<v1::ExecSyncResponse, Status> {
+    RuntimeService::exec_sync(
+        service,
+        Request::new(v1::ExecSyncRequest {
+            container_id: id.into(),
+            cmd: vec!["/bin/secret-cmd".into(), "secret-arg".into()],
+            timeout: 0,
+        }),
+    )
+    .await
+    .map(|r| r.into_inner())
+}
+
+/// CRI-2・CRI-6・#5361: 起動役を注入しなければ `UNIMPLEMENTED`。
+#[tokio::test]
+async fn cri6_5361_exec_sync_without_launcher_is_unimplemented() {
+    let h = harness();
+    let sb = run_sandbox(&h.service).await;
+    let id = running_container(&h, &sb, "c").await;
+    let e = exec_sync(&h.service, &id).await.expect_err("unimplemented");
+    assert_eq!(e.code(), Code::Unimplemented);
+}
+
+/// CRI-2・CRI-6・#5361: running のコンテナで、起動役へ stdout・stderr だけの要求と create 時のインスタンスを渡し、
+/// 出力と終了コードを応答へ写す。
+#[tokio::test]
+async fn cri6_5361_exec_sync_returns_output_and_exit_code() {
+    let (h, launcher) = exec_sync_harness();
+    *h.runtime.create_instance.lock().unwrap() = Some(7);
+    let sb = run_sandbox(&h.service).await;
+    let id = running_container(&h, &sb, "c").await;
+    let resp = exec_sync(&h.service, &id).await.expect("exec sync");
+    assert_eq!(
+        (
+            resp.stdout.as_slice(),
+            resp.stderr.as_slice(),
+            resp.exit_code
+        ),
+        (&b"out"[..], &b"err"[..], 3)
+    );
+    let got = launcher.0.lock().unwrap();
+    assert_eq!(got.len(), 1);
+    let l = &got[0];
+    assert_eq!(l.container_id, id);
+    assert_eq!(l.cmd, ["/bin/secret-cmd", "secret-arg"]);
+    assert_eq!(
+        (l.tty, l.stdin, l.stdout, l.stderr, l.instance),
+        (false, false, true, true, Some(7))
+    );
+}
+
+/// CRI-2・CRI-6・SEC-1・#5361: running でない・CRI の外で作り直された（#4322）・create 時の値が無いのに現在値がある
+/// （#4286）コンテナは、起動役を呼ばずに `FAILED_PRECONDITION` で断る。文に argv・ID を含めない。
+#[tokio::test]
+async fn sec1_5361_exec_sync_rejects_not_running_and_recreated() {
+    let (h, launcher) = exec_sync_harness();
+    let sb = run_sandbox(&h.service).await;
+    let created = create(&h.service, &sb, "created").await.expect("create");
+    // create 時の値が無いコンテナ。
+    let no_record = running_container(&h, &sb, "no-record").await;
+    h.runtime
+        .instances
+        .lock()
+        .unwrap()
+        .insert(no_record.clone(), 8);
+    *h.runtime.create_instance.lock().unwrap() = Some(7);
+    let recreated = running_container(&h, &sb, "recreated").await;
+    h.runtime
+        .instances
+        .lock()
+        .unwrap()
+        .insert(recreated.clone(), 8);
+    let recreated_msg = "container was recreated after it was created through CRI";
+    for (id, msg) in [
+        (&created, "container is not running"),
+        (&recreated, recreated_msg),
+        (&no_record, recreated_msg),
+    ] {
+        let e = exec_sync(&h.service, id).await.expect_err("rejected");
+        assert_eq!((e.code(), e.message()), (Code::FailedPrecondition, msg));
+        assert!(!e.message().contains(id.as_str()) && !e.message().contains("secret"));
+    }
+    assert!(launcher.0.lock().unwrap().is_empty());
+}

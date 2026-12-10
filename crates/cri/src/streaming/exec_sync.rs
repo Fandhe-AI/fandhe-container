@@ -1,6 +1,6 @@
 //! ExecSync の純部品（出力の上限つきの収集・timeout の正規化・期限の定数。CRI-2・CRI-6・SEC-1・REPAIR-5）。
 //!
-//! 実行の本体は [`run_exec_sync`]。RPC（`exec_sync`）への結線は未実装で、現状は `UNIMPLEMENTED` を返す（REPAIR-3）。
+//! 実行の本体は [`run_exec_sync`]。RPC（`exec_sync`）の入口は `CriRuntimeService::with_exec_sync` で注入した起動役を使う。
 //! 方式と値の根拠は `docs/design/cri-streaming-server.md` の「ExecSync（#4137）」。
 //! argv の検査は Exec と共有の [`super::validate_exec_command`] を使う。
 
@@ -80,6 +80,10 @@ impl BoundedOutput {
         (self.buf, self.truncated)
     }
 }
+
+/// 同時に走らせる ExecSync の上限（REPAIR-5）。1 件が helper とコマンドと最大 4 MiB の出力を持つため有界にし、
+/// 超えた要求は待たずに `RESOURCE_EXHAUSTED` で断る。
+pub const MAX_EXEC_SYNC_SESSIONS: usize = 16;
 
 /// コマンドの期限切れの文（`DEADLINE_EXCEEDED`。argv・ID を含めない）。
 pub const MSG_EXEC_SYNC_TIMED_OUT: &str = "exec sync timed out";
@@ -189,16 +193,20 @@ fn poll_both(
 
 /// Exec の起動役で 1 つのコマンドを終わりまで動かし、出力と終了コードを集める（CRI-2・CRI-6・REPAIR-5）。
 ///
-/// - 前提: `launch` は stdout・stderr だけを求める（`tty`・`stdin` は偽）。入力・インスタンスの照合は呼び出し元が済ませる
+/// - 前提: 入力・インスタンスの照合は呼び出し元が済ませる
 /// - 戻り値: 終了コードと上限つきの出力。流し切りの期限切れも `Ok`（[`ExecSyncOutput::drain_timed_out`]）
 /// - エラー: 期限切れは `DEADLINE_EXCEEDED`（起動とコマンドで文が違う）。起動役・終了待ちのエラーはコードと文のまま。
-///   stdio の食い違い・読み取りの失敗は `INTERNAL`。文は固定で argv・ID・出力を含めない
+///   stdio の食い違い（`launch` が stdout・stderr だけを求めない、または session がそれに合わない）・読み取りの
+///   失敗は `INTERNAL`。前者の要求側は起動役を呼ぶ前に断る。文は固定で argv・ID・出力を含めない
 /// - 期限切れ・取り消しでは [`super::exec::ExecSession`] を drop し、起動役の契約で helper とコマンドを止める
 pub async fn run_exec_sync(
     launcher: &dyn ExecStreamLauncher,
     launch: ExecLaunch,
     deadlines: ExecSyncDeadlines,
 ) -> Result<ExecSyncOutput, CriError> {
+    if launch.tty || launch.stdin || !launch.stdout || !launch.stderr {
+        return Err(CriError::internal(MSG_EXEC_SYNC_STDIO_MISMATCH));
+    }
     let session = tokio::time::timeout(deadlines.launch, launcher.launch(launch))
         .await
         .map_err(|_| CriError::timeout(MSG_EXEC_SYNC_LAUNCH_TIMED_OUT))??;
@@ -617,6 +625,56 @@ mod tests {
         .expect_err("err");
         assert_eq!(e.code(), CriErrorCode::Internal);
         assert_eq!(e.message(), MSG_EXEC_SYNC_OUTPUT_FAILED);
+    }
+
+    /// 呼ばれた回数だけ数え、起動はしない起動役。
+    struct CountingLauncher(AtomicUsize);
+    impl ExecStreamLauncher for CountingLauncher {
+        fn launch(
+            &self,
+            _req: ExecLaunch,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<ExecSession, CriError>> + Send + '_>>
+        {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(CriError::internal("launched")) })
+        }
+    }
+
+    /// CRI-6・REPAIR-5・#5393: stdout・stderr だけを求めない要求は、起動役を呼ばずに固定文の `INTERNAL` で断る。
+    #[tokio::test]
+    async fn cri6_5393_stdio_mismatch_is_rejected_before_launch() {
+        let cases: [fn(&mut ExecLaunch); 4] = [
+            |l| l.tty = true,
+            |l| l.stdin = true,
+            |l| l.stdout = false,
+            |l| l.stderr = false,
+        ];
+        for set in cases {
+            let launcher = CountingLauncher(AtomicUsize::new(0));
+            let mut req = launch_req();
+            set(&mut req);
+            let e = run_exec_sync(
+                &launcher,
+                req,
+                ExecSyncDeadlines::new(Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("err");
+            assert_eq!(e.code(), CriErrorCode::Internal);
+            assert_eq!(e.message(), MSG_EXEC_SYNC_STDIO_MISMATCH);
+            assert_eq!(launcher.0.load(Ordering::SeqCst), 0);
+        }
+        // 対照: 正しい要求なら起動役を 1 回呼ぶ。
+        let launcher = CountingLauncher(AtomicUsize::new(0));
+        let e = run_exec_sync(
+            &launcher,
+            launch_req(),
+            ExecSyncDeadlines::new(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("err");
+        assert_eq!(e.message(), "launched");
+        assert_eq!(launcher.0.load(Ordering::SeqCst), 1);
     }
 
     /// `gate` が立つまで Pending、立った後は `inner` に任せる読み手。

@@ -147,6 +147,7 @@ fandhe-container/
 │   │   ├── plugin-frame-loop-sharing.md  # plugin-macos・plugin-windows・plugin-microvm の frame_loop の差分表と置き場所の判断記録（案 a: crates/plugin を採用。2026-11-03 オーナー決定・#3773。共通化できない部分は案 c。#3772・REPAIR-1・PLUG-4）
 │   │   ├── container-log-removal-wait.md  # コンテナログ削除で sink の閉鎖を期限つきで待つ方式と、失敗のコード別内訳の観測・`RemoveContainer` の全体の上限と kubelet の期限（#2634・#3027・#3142・SUP-7・CRI-2・REPAIR-4・REPAIR-5）
 │   │   ├── image-rootfs-lifetime.md  # イメージ由来 rootfs（core が create_with_image で作ったもの）の所有・delete での削除・失敗時の扱い（#2378・OCI-7・OCI-5）
+│   │   ├── shared-rootfs-overlay.md  # 同じイメージのコンテナ間で展開済みの木を overlay の下位層として共有する設計案（見積もり・安全の見直し・unsafe の範囲・採らない案。#5395・#4655・OCI-2・CORE-9・SEC-1。オーナー承認待ち）
 │   │   ├── exec-without-supervisor.md  # supervisor 不在時（孤児化・再起動後）の exec の方式（起動時の同一性の証跡と re-adopt での pidfd の取り直し）の判断記録（#2688・SUP-4・SUP-6・SUP-8・SEC-1。オーナー承認待ち）
 │   │   ├── mount-propagation.md   # mount の propagation（rslave を受け rshared を受けない理由・事前複製の方式・却下案・rshared の緩和点・残余。#2669・CRI-2・OCI-4・SEC-1）
 │   │   ├── cri-status-rpc.md      # CRI の Status・Version・UpdateRuntimeConfig RPC（#2896 を併記。RuntimeReady・NetworkReady の判定材料と待ちが無い設計・runtime_handlers・features・verbose で info を出さない方針・kubelet / containerd の一次情報・本番で NetworkReady=false になる帰結・死活確認を足さない判断と再評価条件。#2830・#2897・CRI-1・CRI-2・PLUG-1・PLUG-4・REPAIR-3・REPAIR-5）

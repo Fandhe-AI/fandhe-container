@@ -208,7 +208,8 @@ pub(super) struct SetupArgs;
 pub(super) struct DoctorArgs;
 
 /// `logs --tail` に指定できる件数の上限（supervisor の `MAX_TAIL_RECORDS` と同じ値。範囲外は使い方エラー。
-/// 値の確定はオーナー確認待ち。args は OS 非依存の純粋関数群のため、定数は別に持ち、等しいことを試験で照合する）。
+/// 値は決定（12-10、窓口の判断。#2605）で確定。理由は `MAX_TAIL_RECORDS` の doc。args は OS 非依存の純粋関数群のため、
+/// 定数は別に持ち、等しいことを試験で照合する）。
 pub(super) const MAX_LOGS_TAIL: u32 = 1_000_000;
 
 /// `logs --stream` の値。

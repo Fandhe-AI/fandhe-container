@@ -10,7 +10,8 @@
 //!   create は `vm_keeper_register`・`vm_keeper_create_cleanup.<段>`、delete は `vm_keeper_delete_cleanup.<段>`、
 //!   stop は `vm_keeper_stop.<結果>`、コマンド全体を 1 件。照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
 //! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒、最大 2 試行。登録・解除は各 5 秒。stop は猶予と SIGKILL の後の
-//!   待ちを足した分で有界（[`stop_relayed`]）。実 VM で未計測（#5322）
+//!   待ちを足した分で有界（[`stop_relayed`]）。create・delete は同じ ID のロックを最大 60 秒待つ（[`IdLock`]）。
+//!   実 VM で未計測（#5322）
 //! - state は `bundle`・`annotations` を得られない間 `UNIMPLEMENTED`。本体 [`run_with`] は unix で組み、偽の保持役で試す
 //! - 設計: docs/design/macos-shared-vm.md「3 本目の記録（create と所属の登録）」「3 本目の記録（delete と回収）」
 
@@ -49,6 +50,15 @@ const KEEPER_DIR_NAME: &str = "@vm-keeper";
 const KEEPER_FILE_NAME: &str = "fandhe-container-vm-keeper";
 /// 中継の試行回数の上限（初回 + `NotSent` のやり直し 1 回）。
 const RELAY_ATTEMPTS: u32 = 2;
+/// 保持役の基準ディレクトリの下の、ID ごとのロックの置き場（保持役の使う名前と重ならない）。
+const ID_LOCKS_DIR_NAME: &str = "cli-id-locks";
+/// ID のロックの待ちの上限。相手の delete の有界な所要（中継 2 試行 50 秒 + 解除 5 秒）を覆う。
+/// create の複製は時間で有界でないため、長い複製の間は `TIMEOUT` で返る。
+const ID_LOCK_WAIT: Duration = Duration::from_secs(60);
+/// ID のロックの取り直しの間隔。
+const ID_LOCK_POLL: Duration = Duration::from_millis(5);
+/// ID のロックの待ちの期限切れの文言。
+const ID_LOCK_BUSY: &str = "another create or delete of this container is still in progress";
 
 /// 中継の後に期待する応答の状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +162,7 @@ fn delete_request(args: &DeleteArgs) -> Result<(ContainerId, RuntimeRequest), Tr
 ///
 /// - 片付けへ進む: 中継の成功か、plugin の `NOT_FOUND`（create の失敗・保持役の入れ替わりで残った物の回収）。
 ///   ほかの失敗（`Unknown`・照合の外れを含む）は何も消さずに返す
+/// - 排他: 同じ ID の create・delete とは [`IdLock`] で直列にする（並行する delete が新しい世代を消さない）
 /// - 順序: bundle → 登録。登録が ID の排他を持つので、bundle が消えるまで同じ ID の create を通さない
 /// - 戻り値: plugin の `NOT_FOUND` で消す物も無ければその `NOT_FOUND`。片付けの失敗はその段のエラーに残した物を添える
 /// - 記録: `vm_keeper_delete_cleanup.<remove|unregister>`、進まなければ `.kept.<relay|replied|unsure>`（失敗）
@@ -160,6 +171,7 @@ fn delete_relayed(
     recorder: &OpRecorder,
     (id, req): (ContainerId, RuntimeRequest),
 ) -> Result<(), Failed> {
+    let _lock = IdLock::acquire(&keeper.base, &id, ID_LOCK_WAIT).map_err(Failed::Relay)?;
     let relayed = Instant::now();
     let missing = match keeper.relay(&req, Expect::Deleted, recorder, Spawn::Yes) {
         Ok(_) => None,
@@ -256,12 +268,14 @@ fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, Tra
 
 /// create を保持役へ中継する。順序は 所属の登録 → bundle の配置 → 中継（設計書「3 本目の記録」）。
 ///
+/// - 排他: 起動の確認の前から片付けの後まで [`IdLock`] を持つ
 /// - 登録の失敗（衝突・不明を含む）は何も片付けずに返す（他の create の登録・bundle を消さない）
 /// - 中継は起動しない（`Spawn::No`）。登録の後に保持役が入れ替わったら、登録の無い保持役へ Create を通さない
 ///   （居なければ `NotSent`、別の CLI が起こした保持役なら登録の照合で断られる）
 /// - 配置・中継の失敗の片付けは [`create_cleanup`] が判定する
 /// - 記録: 登録を `vm_keeper_register`、片付けを段ごとに
 fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> Result<(), Failed> {
+    let _lock = IdLock::acquire(&keeper.base, &plan.id, ID_LOCK_WAIT).map_err(Failed::Relay)?;
     ensure_keeper(&keeper.client, &keeper.exe, &keeper.base, recorder).map_err(Failed::Relay)?;
     let started = Instant::now();
     let registered = keeper
@@ -450,6 +464,71 @@ fn single(
     move |keeper, recorder, (req, expect)| {
         let status = keeper.relay(&req, expect, recorder, Spawn::Yes)?;
         finish(status).map_err(Failed::Relay)
+    }
+}
+
+/// 同じ ID の create・delete をプロセスをまたいで直列にするロック（`<基準ディレクトリ>/cli-id-locks/<ID>` の flock）。
+///
+/// - 範囲: create は登録の前から片付けの後まで、delete は中継の前から登録の解除の後まで持つ。持つのは 1 つだけで、
+///   保持役はこのロックを取らないため、待ちは輪にならない（持つ間の保持役との通信はそれぞれ期限つき）
+/// - 信頼: 置き場は `KeeperClient::new` が確かめた 0700 の基準ディレクトリの下（同じ UID の CLI だけが触る）
+/// - 解放: drop で明示 unlock。プロセスの終了でもカーネルが外す。起動役の子は exec で fd（O_CLOEXEC）を閉じる
+/// - 大文字小文字だけが違う ID は、区別しない FS では同じファイルを共有する（直列が増えるだけ）
+// ponytail: ロックファイルは消さない（ID ごとに 0 バイトが残る）。消すなら unlink 後に取り直したファイルとの照合が要る。
+struct IdLock(std::fs::File);
+
+impl IdLock {
+    /// `wait` まで取得を繰り返す。
+    ///
+    /// - エラー: 期限切れは `TIMEOUT`（[`ID_LOCK_BUSY`]）。置き場を作れない・開けない・種別の違いは `INTERNAL`
+    fn acquire(base: &Path, id: &ContainerId, wait: Duration) -> Result<Self, TraitError> {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let internal = || {
+            TraitError::new(
+                ErrorCode::Internal,
+                "the container lock in the vm keeper directory could not be opened",
+            )
+        };
+        let dir = base.join(ID_LOCKS_DIR_NAME);
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(internal()),
+        }
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Err(internal());
+        }
+        // 非ブロッキングで開き、FIFO 等への差し替えで open が止まらないようにする（REPAIR-5）。
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(keeper_bundle::O_NONBLOCK)
+            .open(dir.join(id.as_str()))
+            .map_err(|_| internal())?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(internal());
+        }
+        let deadline = Instant::now().checked_add(wait).ok_or_else(internal)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(ID_LOCK_POLL);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(TraitError::new(ErrorCode::Timeout, ID_LOCK_BUSY));
+                }
+                Err(std::fs::TryLockError::Error(_)) => return Err(internal()),
+            }
+        }
+    }
+}
+
+impl Drop for IdLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -1423,16 +1502,20 @@ mod tests {
         struct Served {
             relays: Vec<RuntimeRequest>,
             registry: Vec<Request>,
+            /// 登録・解除・Create・Delete を受けた時点で、その ID の [`IdLock`] が握られていたか（受けた順）。
+            held: Vec<bool>,
         }
 
         impl FakeKeeper {
-            fn start(socket: PathBuf, marker: PathBuf, mode: Mode) -> Self {
+            /// `base` は CLI の [`IdLock`] の置き場の基準（`keeper_base`）。
+            fn start(socket: PathBuf, marker: PathBuf, mode: Mode, base: PathBuf) -> Self {
                 let _ = std::fs::remove_file(&socket);
                 let listener = UdsListener::bind(&socket).expect("bind");
                 let stop = Arc::new(AtomicBool::new(false));
                 let flag = Arc::clone(&stop);
-                let thread =
-                    std::thread::spawn(move || serve(listener, &socket, &marker, mode, &flag));
+                let thread = std::thread::spawn(move || {
+                    serve(listener, &socket, &marker, &base, mode, &flag)
+                });
                 Self {
                     stop,
                     thread: Some(thread),
@@ -1463,6 +1546,7 @@ mod tests {
             listener: UdsListener,
             socket: &Path,
             marker: &Path,
+            base: &Path,
             mode: Mode,
             stop: &AtomicBool,
         ) -> Served {
@@ -1473,6 +1557,12 @@ mod tests {
             let mut got = Vec::new();
             let mut registry = Vec::new();
             let mut registered = std::collections::HashSet::new();
+            let mut held = Vec::new();
+            // 同じ ID のロックを待ち 0 で試し、取れなければ（`TIMEOUT`）握られている。
+            let probe = |id: &str| {
+                let id = ContainerId::new(id).expect("id");
+                matches!(IdLock::acquire(base, &id, Duration::ZERO), Err(e) if e.code() == ErrorCode::Timeout)
+            };
             while !stop.load(Ordering::SeqCst) {
                 let Some(l) = listener.as_ref() else {
                     if !gone_for_good && marker.exists() {
@@ -1505,6 +1595,13 @@ mod tests {
                         .encode()
                     }
                     Request::Relay(r) => {
+                        match &r.request {
+                            RuntimeRequest::Create(CreateBody { id, .. })
+                            | RuntimeRequest::Delete(DeleteBody { id, .. }) => {
+                                held.push(probe(id.as_str()));
+                            }
+                            _ => {}
+                        }
                         got.push(r.request.clone());
                         if mode == Mode::Hangup {
                             continue;
@@ -1535,6 +1632,9 @@ mod tests {
                         encode_relay_reply(r.id, &reply).expect("encode")
                     }
                     req @ (Request::Register(_) | Request::Unregister(_)) => {
+                        if let Request::Register(id) | Request::Unregister(id) = &req {
+                            held.push(probe(id.as_str()));
+                        }
                         let known = match &req {
                             Request::Register(id) => !registered.insert(id.clone()),
                             Request::Unregister(id) => registered.remove(id),
@@ -1575,6 +1675,7 @@ mod tests {
             Served {
                 relays: got,
                 registry,
+                held,
             }
         }
 
@@ -1770,7 +1871,12 @@ mod tests {
                 let (global, _) = self.global(&[]);
                 let base = keeper_base(&global).expect("keeper base");
                 let client = KeeperClient::new(&base).expect("client");
-                FakeKeeper::start(client.socket_path().to_path_buf(), self.marker(), mode)
+                FakeKeeper::start(
+                    client.socket_path().to_path_buf(),
+                    self.marker(),
+                    mode,
+                    base,
+                )
             }
 
             /// 保持役の共有ルート（本番は保持役が起動時に 0700 で作る。偽の保持役は作らないので試験が作る）。
@@ -2496,6 +2602,86 @@ mod tests {
                     "\"vm_keeper_relay.delete.ok\",1,0,1",
                 ]
             );
+        }
+
+        /// [`IdLock`] は同じ ID だけを排他し、握られていれば待ち 0 で `TIMEOUT`、外れれば待ち手が取れる（MAC-4）。
+        /// 置き場の FIFO は開くときに止まらず `INTERNAL`（REPAIR-5）。
+        #[test]
+        fn mac4_cli1_2281_id_lock_excludes_the_same_id_only() {
+            let dir = test_root_at(PathBuf::from(format!(
+                "/tmp/fkr-{}-idlk",
+                std::process::id()
+            )));
+            let base = dir.join("b");
+            std::fs::create_dir(&base).expect("base");
+            let held = IdLock::acquire(&base, &cid("c1"), Duration::ZERO).expect("first");
+            let busy = IdLock::acquire(&base, &cid("c1"), Duration::ZERO).map(|_| ());
+            assert!(
+                matches!(&busy, Err(e) if (e.code(), e.message()) == (ErrorCode::Timeout, ID_LOCK_BUSY)),
+                "{busy:?}"
+            );
+            IdLock::acquire(&base, &cid("c2"), Duration::ZERO).expect("another id");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waiter = {
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    tx.send(()).expect("send");
+                    IdLock::acquire(&base, &cid("c1"), ID_LOCK_WAIT).map(|_| ())
+                })
+            };
+            rx.recv().expect("waiter started");
+            drop(held);
+            assert!(
+                waiter.join().expect("join").is_ok(),
+                "the waiter gets the lock"
+            );
+            let fifo = base.join(ID_LOCKS_DIR_NAME).join("c3");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(made.success());
+            let e = IdLock::acquire(&base, &cid("c3"), ID_LOCK_WAIT)
+                .map(|_| ())
+                .expect_err("fifo");
+            assert_eq!(e.code(), ErrorCode::Internal);
+        }
+
+        /// create・delete は保持役とのやり取りのすべてを同じ ID の [`IdLock`] を持ったまま行う（MAC-4・CLI-1）。
+        /// delete 2 本の後の create は新しい世代の bundle と登録を残す（2 本目の delete は何も消さない）。
+        #[test]
+        fn mac4_cli1_2281_create_and_delete_hold_the_id_lock() {
+            let scene = Scene::new("idlock");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::Answer);
+            let b_arg = b.to_str().expect("utf-8");
+            for argv in [
+                &["create", "--bundle", b_arg, "c1"][..],
+                &["delete", "c1"],
+                &["delete", "c1"],
+                &["create", "--bundle", b_arg, "c1"],
+            ] {
+                let exit = scene.run(argv);
+                assert!(matches!(exit, CliExit::Success), "{argv:?}: {exit:?}");
+            }
+            let served = keeper.finish_all();
+            assert_eq!(
+                served.registry,
+                [
+                    Request::Register(cid("c1")),
+                    Request::Unregister(cid("c1")),
+                    Request::Unregister(cid("c1")),
+                    Request::Register(cid("c1")),
+                ]
+            );
+            assert_eq!(served.relays.len(), 4);
+            assert_eq!(
+                served.held, [true; 8],
+                "every keeper call runs under the id lock"
+            );
+            let config = std::fs::read(share.join("c1/config.json")).expect("new generation");
+            assert_eq!(config, CONFIG.as_bytes());
         }
 
         /// create が plugin の失敗で残した bundle と登録は、plugin の `NOT_FOUND` を見た delete が回収する（MAC-4）。

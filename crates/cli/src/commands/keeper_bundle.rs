@@ -19,9 +19,9 @@ use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 /// 読む側の `O_NONBLOCK`（`lstat` と `open` の間に FIFO へ差し替えられても止まらない。REPAIR-5）。
 /// 出典: macOS SDK `sys/fcntl.h`・Linux `include/uapi/asm-generic/fcntl.h`（x86_64・aarch64 で同じ値）。
 #[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x0004;
+pub(super) const O_NONBLOCK: i32 = 0x0004;
 #[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4000;
+pub(super) const O_NONBLOCK: i32 = 0o4000;
 
 /// 複製する rootfs の項目数の上限（仮の値。実 VM で未計測）。
 const MAX_ENTRIES: u64 = 1 << 20;
@@ -133,11 +133,16 @@ pub(super) fn remove(dir: &Path) -> io::Result<()> {
 
 /// delete の回収で `<share>/<id>` を消す。消したら `true`、無ければ `false`。
 ///
+/// - 名前の照合（IO-5）: 共有ルートの項目名が ID とバイトで完全一致するときだけ消す。macOS の既定の APFS は
+///   大文字小文字を区別しないため、`<share>/Web` を開くと `web` の bundle に当たる。項目名は作ったときの綴りで残る
 /// - パス境界: ID は 1 要素で、`<share>/<id>` 自体も辿らない（symlink ならリンクだけを消す）。
 ///   ディレクトリの中は `remove_dir_all` が symlink を辿らずに消す
-/// - エラー: 共有ルートの形の違反は `FAILED_PRECONDITION`、消せなければ `INTERNAL`
+/// - エラー: 共有ルートの形の違反は `FAILED_PRECONDITION`、読めない・消せなければ `INTERNAL`
 pub(super) fn remove_placed(share: &Path, id: &ContainerId) -> Result<bool, TraitError> {
     plain_share(share)?;
+    if !has_entry(share, id).map_err(|e| removing(&e))? {
+        return Ok(false);
+    }
     let dir = share.join(id.as_str());
     let removed = match fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -145,15 +150,28 @@ pub(super) fn remove_placed(share: &Path, id: &ContainerId) -> Result<bool, Trai
         Ok(m) if m.file_type().is_dir() => fs::remove_dir_all(&dir),
         Ok(_) => fs::remove_file(&dir),
     };
-    removed.map(|()| true).map_err(|e| {
-        TraitError::new(
-            ErrorCode::Internal,
-            format!(
-                "the bundle could not be removed from the vm share: {}",
-                e.kind()
-            ),
-        )
-    })
+    removed.map(|()| true).map_err(|e| removing(&e))
+}
+
+/// 共有ルートに、名前が ID とバイトで完全一致する項目があるか（大文字小文字を区別しない FS でも綴りで比べる）。
+// ponytail: 共有ルートを全件読む（O(コンテナ数)）。数が問題になったら F_GETPATH 等で実名を引く。
+fn has_entry(share: &Path, id: &ContainerId) -> io::Result<bool> {
+    for entry in fs::read_dir(share)? {
+        if entry?.file_name().as_encoded_bytes() == id.as_str().as_bytes() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn removing(e: &io::Error) -> TraitError {
+    TraitError::new(
+        ErrorCode::Internal,
+        format!(
+            "the bundle could not be removed from the vm share: {}",
+            e.kind()
+        ),
+    )
 }
 
 /// 共有ルートが symlink でないディレクトリか（違えば `FAILED_PRECONDITION`）。
@@ -494,6 +512,28 @@ mod tests {
             ErrorCode::FailedPrecondition
         );
         assert!(outside.join("keep").is_dir());
+    }
+
+    /// 大文字小文字だけが違う ID（IO-5）: `Web` の delete は `web` の bundle を消さない。大文字小文字を区別しない
+    /// FS（macOS の既定の APFS）では、`Web` の create も `web` の置き場に当たって `ALREADY_EXISTS` で止まる。
+    #[test]
+    fn io5_mac4_2281_case_variant_id_does_not_touch_the_other_bundle() {
+        let dir = scratch("case");
+        let share = dir.join("share");
+        fs::create_dir(&share).expect("share");
+        let id = |s| ContainerId::new(s).expect("id");
+        let placed = create_dir(&share, &id("web")).expect("web");
+        fs::write(placed.join("config.json"), "{}").expect("config");
+        assert!(!remove_placed(&share, &id("Web")).expect("case variant"));
+        assert!(placed.join("config.json").is_file(), "web is kept");
+        if fs::symlink_metadata(share.join("Web")).is_ok() {
+            assert_eq!(
+                code(create_dir(&share, &id("Web"))),
+                ErrorCode::AlreadyExists
+            );
+        }
+        assert!(remove_placed(&share, &id("web")).expect("exact"));
+        assert!(fs::symlink_metadata(&placed).is_err());
     }
 
     /// `O_NONBLOCK` の写しが libc と一致する（sys の外の uapi 定数の照合。coding-rust.md）。

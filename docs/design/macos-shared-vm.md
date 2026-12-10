@@ -270,12 +270,26 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       bundle の削除はローカルのファイル操作で、件数の上限は create の複製の上限（項目数 2^20・深さ 128）が置いた物に効く。
       これはゲストが `<共有ルート>/<ID>` へ書けない前提による（plugin-macos の `share_spec` は共有を読み取り専用で渡す）。
       書き込める層を共有に置く変更では、削除の件数と期限を見直す
-    - 残る制約: 同じ ID の create と delete を並行に走らせると、delete の解除が create の登録を外しうる窓がある（同じ利用者の
-      操作どうしで、保持役の登録簿には世代が無い）。実 VM で未計測（#5322）
+    - 名前の照合（IO-5・#5412）: 共有ルートは macOS の既定の APFS（大文字小文字を区別しない）に載るため、`delete Web` の
+      `<共有ルート>/Web` は `web` の bundle にも当たる。そこで消す前に `read_dir(<共有ルート>)` の項目名と ID をバイトで
+      照合し、完全一致の項目が無ければ消さない（APFS は作ったときの綴りを保つ）。create 側は置き場所の排他作成が、大文字
+      小文字だけ違う既存の置き場所に `ALREADY_EXISTS` を返して触れない（上の「片付け」で登録だけ外す）。名前を符号化する案は
+      採らない（大文字を区別できる ASCII の符号化は最長 510 バイトになり NAME_MAX の 255 バイトを超える）。置き場所の名前は
+      `<ID>` のままなので、#5404 の形で置いた bundle の移し替えは要らない（本番の入口はこの本で開いたので、本番で置いた物は無い）。
+      保持役の登録簿・plugin・ゲストは大文字小文字を区別するので変えない
+    - 排他（#5416）: 同じ ID の create と delete は、プロセスをまたいで `<--root>/@vm-keeper/cli-id-locks/<ID>` の flock
+      （`IdLock`）で直列にする。保持役の登録簿には世代が無く、並行する delete の片付けが新しい create の bundle と登録を
+      消しうるため。create は起動の確認の前から片付けの後まで、delete は中継の前から回収の後まで持つ。取得は 5 ミリ秒ごとに
+      試し、60 秒（delete の有界な所要: 中継 2 試行 50 秒と解除 5 秒）で `TIMEOUT`（`another create or delete of this
+      container is still in progress`）を返す。ロックを持つ間の待ちは保持役への要求（各々期限つき）と起動の確認だけで、
+      保持役は CLI の ID のロックを取らず、CLI は ID のロックを 1 つしか持たないので、待ちは輪にならない。APFS では大文字小文字だけ違う
+      ID も同じロックファイルを使い、互いに直列になる（害は待ちだけ）。ロックファイルは消さない（消すと別の open と取り違える）
     - 試験: `tests::keeper_socket` の delete の通し（create の後の delete で bundle と登録が消えることと op ログ、拒否された create が
       残した物の回収、何も無い ID の `NOT_FOUND`、`Replied`・`NOT_RELAYED`・`Unknown`・照合の外れで何も消さないこと、
-      `NotSent` の起動からのやり直し、片付けの失敗の報告、保持役に触れない拒否）、`check_reply` の単体試験、`keeper_bundle.rs` の
-      `remove_placed` の単体試験（パス境界）、`binary_entry.rs` の `sec1_stop_delete_fail_closed_off_linux`（入口の振り分け）
+      `NotSent` の起動からのやり直し、片付けの失敗の報告、保持役に触れない拒否、保持役とのやり取りがすべて ID のロックの中で
+      起きることと delete 2 本の後の create が新しい世代を残すこと）、`IdLock` の単体試験（同じ ID だけの排他・解放後の取得・
+      FIFO の拒否）、`check_reply` の単体試験、`keeper_bundle.rs` の `remove_placed` の単体試験（パス境界・大文字小文字だけ
+      違う ID で消さないこと）、`binary_entry.rs` の `sec1_stop_delete_fail_closed_off_linux`（入口の振り分け）
   - 別 issue: 書き込める rootfs の層、1 MiB を超える出力（#5305）、delete でのコンソールログの消去（#5327）、#5320・#5322・#5323・#5325・#5326・#5329・#5339・#5340・#5342・#5344、platform-macos の vsock の「期限後に届いた接続は閉じる」約束（`vm.rs` の接続の受け付け）。中継の期限の配分と、中継の実行中の待ちの長さは実 VM で未計測（#5322）
 
 ## 項目 2: VM 生成後にコンテナ単位の bind mount を届ける方法

@@ -383,6 +383,11 @@ mod imp {
             File::from(self.0.try_clone()?).sync_all()
         }
 
+        /// この fd が属する FS 全体を `syncfs(2)` で永続化する（展開した木の中身。#5395）。
+        pub(crate) fn sync_filesystem(&self) -> io::Result<()> {
+            crate::sys::syncfs(self.0.as_fd())
+        }
+
         /// 展開器へ渡す根（この fd の複製。`layer::extract_image_layers_bounded_in`）。
         pub(crate) fn extract_root(&self) -> io::Result<crate::layer::extract::ExtractRoot> {
             Ok(crate::layer::extract::ExtractRoot::from_fd(
@@ -670,6 +675,19 @@ mod imp {
                 File::open(&self.0)?.sync_all()
             }
             #[cfg(not(unix))]
+            {
+                Ok(())
+            }
+        }
+
+        /// このディレクトリが属する FS 全体を永続化する（Linux は開いて `syncfs(2)`。他の OS は何もしない。#5395）。
+        pub(crate) fn sync_filesystem(&self) -> io::Result<()> {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsFd as _;
+                crate::sys::syncfs(File::open(&self.0)?.as_fd())
+            }
+            #[cfg(not(target_os = "linux"))]
             {
                 Ok(())
             }

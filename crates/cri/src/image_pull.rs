@@ -723,7 +723,7 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
     /// 作りかけの rootfs は公開先に現れない。失敗時の root は呼び出し側が `unpack/` ごと消し、ステージングは `abort` が消す。
     /// 公開したエントリは overlay の下位層の元になる（#5395）。完了の印は `unpack-record` で、記録とその名前・公開の
     /// `renameat`・祖先は sync し、公開済みを使う前にも sync する（先に公開した pull の sync が済んだとは限らない）。
-    /// 木の中身は sync しない（syncfs は未導入）ため、電源断の後に中身の欠けた木が記録つきで残りうる。
+    /// 木の中身は記録を書く前に `syncfs` で永続化する（Linux。他の OS は中身を sync しない）。
     fn ensure_rootfs(
         &self,
         session: &PullSession<'_>,
@@ -838,6 +838,10 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
                 .sync_published_rootfs_dir(&rootfs_dir)
                 .map_err(|e| PullError::from_store(&e));
         }
+        // 記録より先に木の中身を永続化する（中身の欠けた木を記録つきで残さない）。失敗なら記録も公開もしない。
+        staged_entry
+            .sync_filesystem()
+            .map_err(|e| PullError::from_store(&e))?;
         write_unpack_record(&staged_entry, &record)?;
         // 記録の名前を公開の前に永続化する（記録の無いエントリが公開後に残ると、照合で拒否され続ける）。
         staged_entry.sync().map_err(|e| PullError::from_store(&e))?;

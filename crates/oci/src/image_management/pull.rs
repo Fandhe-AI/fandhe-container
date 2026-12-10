@@ -199,6 +199,17 @@ impl UnpackDir {
         })
     }
 
+    /// このディレクトリが属する FS 全体を永続化する（Linux は `syncfs(2)`。他の OS は何もしない）。
+    /// 記録を書く前に、展開した木の中身を永続化するために呼ぶ（#5395・OCI-2・OCI-7）。
+    pub fn sync_filesystem(&self) -> Result<(), OciError> {
+        self.inner.sync_filesystem().map_err(|_| {
+            err(
+                OciErrorCode::Internal,
+                "failed to sync the unpacked file system",
+            )
+        })
+    }
+
     /// 展開器（`layer::extract::extract_image_layers_bounded_in`）へ渡す根。
     pub fn extract_root(&self) -> Result<crate::layer::extract::ExtractRoot, OciError> {
         self.inner.extract_root().map_err(|_| {

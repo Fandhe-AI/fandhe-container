@@ -79,6 +79,16 @@ impl PullSession<'_> {
         }
         let record = UnpackRecord::new(config, options, descriptors);
         let root_owner = expected_root_owner_for(options, owner)?;
+        // config へこの pull のリースを付けてから照合・公開する（manifest の登録までの間に回収させない。
+        // `publish` / `abort` が外す。ImageStore::reclaim_unused_rootfs）。
+        {
+            let mut guard = self.store.lock().map_err(store)?;
+            let before = guard.inventory_portion();
+            guard
+                .acquire_lease(config.clone(), self.id.clone())
+                .map_err(store)?;
+            guard.persist_inventory(before).map_err(store)?;
+        }
         // layer の表現（圧縮 blob の digest・mediaType）だけ違うなら diff_ids が同じため展開物は同じ。
         // その場合は今回の descriptor で展開を検証するだけで（公開はしない）成功とする（OCI-1）。
         let mut verify_only = false;
@@ -174,7 +184,7 @@ mod tests {
         use super::super::*;
         use super::fresh_dir;
         use crate::config::parse_image_config_rootfs;
-        use crate::image_management::{ImageStore, RECORD_FILE};
+        use crate::image_management::{ImageStore, PullId, RECORD_FILE, ReclaimEntry};
 
         fn sha256_digest(body: &[u8]) -> Digest {
             let hex: String = Sha256::digest(body)
@@ -240,6 +250,12 @@ mod tests {
             };
             session.ensure_rootfs(request, &steps).expect("first");
             assert_eq!((opened.get(), extracted.get()), (1, 1));
+            // OCI-7: manifest の登録前でも、この pull のリースが木を回収から守る。
+            let leases = |s: &ImageStore| s.lock().expect("lock").blob_references(&config).leases;
+            assert_eq!(leases(&store), vec![session.id.clone()]);
+            let mut remove = |e: &ReclaimEntry<'_>| e.remove_rootfs();
+            let kept = store.reclaim_unused_rootfs(&mut remove).expect("reclaim");
+            assert_eq!(kept.detached, Vec::<String>::new());
             let entry = root
                 .join("rootfs")
                 .join("sha256")
@@ -261,6 +277,11 @@ mod tests {
             );
             assert_eq!(opened.get(), 1);
             session.abort().expect("abort");
+            // abort でリースが外れ、参照の無くなった木は回収で消える。
+            assert_eq!(leases(&store), Vec::<PullId>::new());
+            let out = store.reclaim_unused_rootfs(&mut remove).expect("reclaim");
+            assert_eq!(out.removed, vec![hex_of(&config).expect("hex").to_owned()]);
+            assert!(!entry.exists());
         }
     }
 

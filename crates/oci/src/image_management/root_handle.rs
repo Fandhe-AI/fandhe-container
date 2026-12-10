@@ -625,9 +625,24 @@ mod imp {
             File::from(self.0.try_clone()?).metadata()
         }
 
-        /// 公開の `renameat` の宛先に使うための fd（`UnpackDir::rename_child_into`。#4283）。
-        pub(super) fn as_dir_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        /// 公開の `renameat` の宛先・回収の削除の親に使うための fd（#4283・#5395）。
+        pub(crate) fn as_dir_fd(&self) -> std::os::fd::BorrowedFd<'_> {
             self.0.as_fd()
+        }
+
+        /// 直下の `from` を `dst` 直下の `to` へ rename する（symlink は辿らない。空のディレクトリは置き換わる）。
+        pub(crate) fn rename_child_to(&self, from: &str, dst: &SubDir, to: &str) -> io::Result<()> {
+            at::renameat_names(
+                self.0.as_fd(),
+                OsStr::new(from),
+                dst.0.as_fd(),
+                OsStr::new(to),
+            )
+        }
+
+        /// 直下の名前を symlink を辿らず木ごと消す（無ければ成功。マウントは越えない）。
+        pub(crate) fn remove_child_tree(&self, name: &str) -> Result<(), OciError> {
+            crate::layer::remove_name_tree(self.0.as_fd(), OsStr::new(name))
         }
 
         /// 直下の名前を 1 件ずつ返す（`.` と `..` は除く）。呼ぶたびに新しい open file description を開く
@@ -1088,6 +1103,16 @@ mod imp {
         /// 公開の `rename` の宛先（パス起点。#4283）。
         pub(super) fn dir_path(&self) -> &Path {
             &self.0
+        }
+
+        /// 直下の `from` を `dst` 直下の `to` へ rename する（symlink は辿らない）。
+        pub(crate) fn rename_child_to(&self, from: &str, dst: &SubDir, to: &str) -> io::Result<()> {
+            fs::rename(self.0.join(from), dst.0.join(to))
+        }
+
+        /// 直下の名前を木ごと消す（symlink は辿らず、ディレクトリ以外は `remove_file`。無ければ成功）。
+        pub(crate) fn remove_child_tree(&self, name: &str) -> Result<(), OciError> {
+            crate::whiteout::remove_tree_nofollow(&self.0.join(name))
         }
 
         /// 直下の名前を 1 件ずつ返す（`.` と `..` は除く）。

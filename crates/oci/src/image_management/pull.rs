@@ -472,7 +472,7 @@ fn open_blob_readonly(store: &ImageStore, hex: &str) -> Result<File, OciError> {
 #[derive(Debug)]
 pub struct PullSession<'a> {
     pub(super) store: &'a ImageStore,
-    id: PullId,
+    pub(super) id: PullId,
     /// このセッション固有の識別子（`LeasedBlob` の発行元照合）。
     session: u64,
     /// 表示・fetcher への受け渡し用のパス（操作の起点には使わない。`pull_dir` が起点）。

@@ -97,6 +97,12 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - **参照との窓**: create が下位層を見つけてからコンテナ参照を記録するまでを、イメージストアのロック（prune と排他）の中で行う
 - **削除**: rootless の下位層は subuid 所有で、実効 uid では消せない。`image rm`・`image prune` から user namespace の中で消す経路（`ImageRootfsPrivilege` の配線。#2315・#2243）が、本方式の前提になる。
   削除は先に回収用の名前へ rename してから行い、途中のクラッシュは孤児の回収で拾う
+- **回収の手順**（oci の `ImageStore::reclaim_unused_rootfs`）: `rootfs/sha256/<config-hex>` は、登録済み manifest の config か pull のリースがある config なら生きている。
+  `ensure_rootfs` は照合・公開の前にこの pull のリースを config へ付け、publish・abort で外す（manifest の登録までの間に消させない）
+  - 名前を外す: ストアのロックの中で、生きていないディレクトリだけを `rootfs/reclaim/<hex>` へ rename して sync する。symlink・ファイル・hex でない名前は動かさない
+  - 消す: ロックの外で `reclaim/` の直下だけを、symlink を辿らずマウントを越えずに消す。途中で落ちた残骸と消せなかったものは次の回収で再試行する
+  - rootless: エントリのディレクトリはホスト所有で、中の `rootfs/` だけが subuid 所有。呼び出し側は注入口へ、エントリの fd を親として固定名 `rootfs` を消す既存の helper（plugin-cri の `RemoveTarget::BundleRootfs`）を渡す。
+    `image rm`・`image prune` からの呼び出しと helper の配線は plugin-cri 側の別の作業
 - 変わること: 現行の「core が所有する rootfs を別のコンテナと共有する構成は支援しない」は、下位層については共有が前提になる。消すのはイメージストア側だけにし、コンテナの delete は下位層に触れない
 
 ### rootless の user namespace での overlay

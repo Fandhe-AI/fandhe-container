@@ -12,6 +12,7 @@ use super::pull::hex_of;
 use super::root_handle::{SubDir, SubDirError};
 use super::rootfs_record::ROOTFS_SUBDIR;
 use crate::error::{OciError, OciErrorCode};
+use crate::instrument::{OciOpKind, record_oci_op};
 
 /// 退避先（`<root>/rootfs/reclaim`）。名前を外した木だけを置く。
 const RECLAIM_DIR: &str = "reclaim";
@@ -101,59 +102,92 @@ fn hex_names(dir: &SubDir) -> Result<Vec<String>, OciError> {
 impl ImageStore {
     /// 参照の無い展開済み rootfs の名前を外し、退避済みの木を中身ごと消す（OCI-7・SEC-5）。
     ///
-    /// - 生きている: 登録済み manifest の config か、pull のリースがある config（`ensure_rootfs` が付ける）
+    /// - 生きている: 登録済み manifest の config か、pull のリースがある config（`ensure_rootfs` が付ける）。
+    ///   在庫に無い manifest を指すコンテナ参照が残る間は何も外さず、`reclaim/` の残骸だけを消す
     /// - 守り: 名前の付け替えは排他区間で行い、削除は `reclaim/` の下だけ。symlink を辿らず、ディレクトリ以外は動かさない
     ///   （Linux x86_64 / aarch64 は fd 起点でマウントも越えない。他はパス起点で、同じ uid の差し替えまでは防がない）
     /// - `remove_rootfs`: 各エントリの `rootfs/` を消す注入口。既定は [`ReclaimEntry::remove_rootfs`]
-    /// - エラー: 列挙・退避の失敗は `Err`。エントリごとの削除の失敗は [`RootfsReclaim::failed`] に残して続ける
+    /// - エラー: root の再検査・列挙・sync の失敗は `Err`。エントリごとの失敗は [`RootfsReclaim::failed`] に残して続ける
+    /// - 記録: `OciOpKind::ReclaimRootfs` で 1 件。`failed` が空でなければ `Ok` を返しつつ最初の code の失敗として数える（REPAIR-4）
     pub fn reclaim_unused_rootfs(
         &self,
         remove_rootfs: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,
     ) -> Result<RootfsReclaim, OciError> {
+        let mut out = None;
+        let r = record_oci_op(self.recorder(), OciOpKind::ReclaimRootfs, || {
+            let res = self.reclaim_unused_rootfs_inner(remove_rootfs)?;
+            let partial = res.failed.first().map(|(_, c)| *c);
+            out = Some(res);
+            match partial {
+                Some(code) => Err(OciError::new(code, "failed to reclaim some rootfs trees")),
+                None => Ok(()),
+            }
+        });
+        match (out, r) {
+            (Some(res), _) => Ok(res),
+            (None, Err(e)) => Err(e),
+            (None, Ok(())) => Err(reclaim_err("reclaim result missing")),
+        }
+    }
+
+    fn reclaim_unused_rootfs_inner(
+        &self,
+        remove_rootfs: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,
+    ) -> Result<RootfsReclaim, OciError> {
         let mut out = RootfsReclaim::default();
+        // root の差し替えを、置き場を開く前に検出する（SEC-1。`sha256/` が無く排他を取らない経路も通す）。
+        self.reverify_root()?;
         let Some(rootfs) = self.handle().open_subdir("rootfs").map_err(open_err)? else {
             return Ok(out);
         };
-        if let Some(sha256) = rootfs.open_subdir("sha256").map_err(open_err)? {
+        let sha256 = rootfs.open_subdir("sha256").map_err(open_err)?;
+        if let Some(sha256) = &sha256 {
             let guard = self.lock()?;
-            let live: BTreeSet<&str> = guard
-                .manifests()
-                .map(|(_, c)| c.config())
-                .chain(guard.pull_leases.keys())
-                .filter_map(|d| hex_of(d).ok())
-                .collect();
-            let mut reclaim = None;
-            for hex in hex_names(&sha256)? {
-                if live.contains(hex.as_str()) {
-                    continue;
+            if !guard.has_unresolved_container_refs() {
+                let live: BTreeSet<&str> = guard
+                    .manifests()
+                    .map(|(_, c)| c.config())
+                    .chain(guard.pull_leases.keys())
+                    .filter_map(|d| hex_of(d).ok())
+                    .collect();
+                let mut dst = None;
+                for hex in hex_names(sha256)? {
+                    if live.contains(hex.as_str()) {
+                        continue;
+                    }
+                    // 無い・ディレクトリ以外（symlink・ファイル）は自分が公開したものではないため動かさない。
+                    match sha256.stat(&hex) {
+                        Ok(Some(m)) if m.is_dir() => {}
+                        Ok(_) => continue,
+                        Err(_) => {
+                            out.failed.push((hex, OciErrorCode::Internal));
+                            continue;
+                        }
+                    }
+                    let d = match &dst {
+                        Some(d) => d,
+                        None => dst.insert(rootfs.ensure_subdir(RECLAIM_DIR)?),
+                    };
+                    // 退避先に前回の残骸が残っていれば rename は失敗する。残骸を消した次の回収で外す。
+                    match sha256.rename_child_to(&hex, d, &hex) {
+                        Ok(()) => out.detached.push(hex),
+                        Err(_) => out.failed.push((hex, OciErrorCode::Internal)),
+                    }
                 }
-                // ディレクトリ以外（symlink・ファイル）は自分が公開したものではないため動かさない。
-                match sha256.stat(&hex) {
-                    Ok(Some(m)) if m.is_dir() => {}
-                    _ => continue,
-                }
-                let dst = match &reclaim {
-                    Some(d) => d,
-                    None => reclaim.insert(rootfs.ensure_subdir(RECLAIM_DIR)?),
-                };
-                // 退避先に前回の残骸が残っていれば rename は失敗する。残骸を消した次の回収で外す。
-                match sha256.rename_child_to(&hex, dst, &hex) {
-                    Ok(()) => out.detached.push(hex),
-                    Err(_) => out.failed.push((hex, OciErrorCode::Internal)),
-                }
-            }
-            if let Some(d) = &reclaim {
-                // 名前を外したことを、中身を消し始める前に永続化する。
-                sha256
-                    .sync()
-                    .and_then(|()| d.sync())
-                    .map_err(|_| reclaim_err("failed to sync the rootfs directory"))?;
             }
             drop(guard);
         }
         let Some(reclaim) = rootfs.open_subdir(RECLAIM_DIR).map_err(open_err)? else {
             return Ok(out);
         };
+        // 名前を外したこと（前回までの残骸を含む）を、中身を消し始める前に永続化する。
+        // 消し始めた後に rename が巻き戻ると、削除途中の木が公開先へ戻るため。
+        sha256
+            .as_ref()
+            .map_or(Ok(()), SubDir::sync)
+            .and_then(|()| rootfs.sync())
+            .and_then(|()| reclaim.sync())
+            .map_err(|_| reclaim_err("failed to sync the rootfs directory"))?;
         for hex in hex_names(&reclaim)? {
             let result = match reclaim.open_subdir(&hex) {
                 Ok(Some(dir)) => remove_rootfs(&ReclaimEntry {
@@ -288,6 +322,87 @@ mod tests {
             (vec![hex(0xc1)], vec![hex(0xc1)])
         );
         assert!(!same_name.exists());
+    }
+
+    /// OCI-7・#5395: 在庫に無い manifest を指すコンテナ参照が残る間は `sha256/` から外さず、
+    /// `reclaim/` の残骸だけを消す。参照が解決した後は外す。
+    #[test]
+    fn oci7_5395_unresolved_container_ref_blocks_detach() {
+        use super::super::container_ref_persist::CONTAINER_REFS_FILE_NAME;
+        let (root, store, sha) = setup("unresolved");
+        let in_use = tree(&sha, 0xe1);
+        let residue = tree(&root.join("rootfs").join("reclaim"), 0xe2);
+        let refs = root.join(CONTAINER_REFS_FILE_NAME);
+        fs::write(
+            &refs,
+            format!(
+                r#"{{"version":1,"next_generation":2,"entries":[{{"id":"c1","manifest":"sha256:{}","generation":1,"bound":true}}]}}"#,
+                hex(0xb0)
+            ),
+        )
+        .expect("refs");
+        fs::set_permissions(&refs, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        let out = reclaim(&store);
+        assert_eq!(out.detached, Vec::<String>::new());
+        assert_eq!(out.removed, vec![hex(0xe2)]);
+        assert_eq!(out.failed, vec![]);
+        assert!(in_use.join("rootfs").join("etc").join("f").is_file());
+        assert!(!residue.exists());
+
+        fs::write(&refs, r#"{"version":1,"next_generation":2,"entries":[]}"#).expect("resolve");
+        let out = reclaim(&store);
+        assert_eq!(
+            (out.detached, out.removed),
+            (vec![hex(0xe1)], vec![hex(0xe1)])
+        );
+    }
+
+    /// REPAIR-4・#5395: 回収全体が `ReclaimRootfs` で 1 件記録され、`failed` が残れば最初の code の失敗になる。
+    #[test]
+    fn oci7_5395_reclaim_records_outcome() {
+        use crate::instrument::testing::Collect;
+        use crate::instrument::{OciOpKind, OciOpOutcome};
+        let (root, _, sha) = setup("record");
+        let rec = std::sync::Arc::new(Collect::default());
+        let store = ImageStore::open(&root)
+            .expect("open")
+            .with_recorder(rec.clone());
+        tree(&sha, 0xf1);
+        let mut fail = |_: &ReclaimEntry<'_>| -> Result<(), OciError> {
+            Err(OciError::new(OciErrorCode::PermissionDenied, "injected"))
+        };
+        store.reclaim_unused_rootfs(&mut fail).expect("reclaim");
+        reclaim(&store);
+        let got: Vec<_> = rec
+            .items()
+            .into_iter()
+            .filter(|s| s.kind() == OciOpKind::ReclaimRootfs)
+            .map(|s| (s.outcome(), s.error_code()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (OciOpOutcome::Failure, Some(OciErrorCode::PermissionDenied)),
+                (OciOpOutcome::Success, None),
+            ]
+        );
+    }
+
+    /// SEC-1・#5395: open 後に root が差し替わっていれば、`sha256/` が無く `reclaim/` だけの経路でも何も消さない。
+    #[test]
+    fn sec1_5395_reclaim_rejects_replaced_root_before_removing() {
+        let (root, store, _) = setup("swap");
+        let moved = root.with_extension("moved");
+        fs::rename(&root, &moved).expect("move");
+        let residue = tree(&root.join("rootfs").join("reclaim"), 0xf2);
+        fs::set_permissions(&*root, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let err = store
+            .reclaim_unused_rootfs(&mut |e: &ReclaimEntry<'_>| e.remove_rootfs())
+            .expect_err("replaced root");
+        assert_eq!(err.code(), OciErrorCode::Internal);
+        assert!(residue.join("rootfs").join("etc").join("f").is_file());
+        let _ = fs::remove_dir_all(&moved);
     }
 
     /// SEC-1・#5395: symlink・ファイル・hex でない名前は辿らず動かさない（置き場の外を消さない）。

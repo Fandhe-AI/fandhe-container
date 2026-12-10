@@ -6,13 +6,17 @@
 #   キャッシュも /app/.npm（共有しない）。network は両側ともホストのもの（--network host。fandhe の create は省略すると
 #   none〔lo だけ〕になり registry の名前解決ができない。docs/api/network.md）
 # - 10 件を create してから（時間に含めない）10 件の start を同時に投げる。Docker は start -a の戻り、fandhe は
-#   state の stopped を POLL 秒ごとに見る。全体は最初の start から最後の終了まで。Docker、fandhe の順に測り、
-#   Docker の 10 件は fandhe の前に消す。期限の後に見えた完了・残り時間で切った照会は止まった件数に数える
+#   state の pid が /proc から消えたとき（POLL 秒ごと）。全体は最初の start から最後の終了まで。Docker、fandhe の順に
+#   RUNS 回測り（止まったものが出たらその回で打ち切る）、中央値を出す。Docker の 10 件は fandhe の前に消す。
+#   期限の後に見えた完了・残り時間で切った照会は止まった件数に数える
+# - start から終了までの間、SAMPLER が 0.1 秒ごとに PSS の合計と utime+stime を採る（root。sudo -n）。集合は
+#   concurrent_memory_vs_docker.sh と同じ（Docker は dockerd・containerd・shim の子孫、fandhe は supervisor の子孫）。
+#   CPU は採取の初回からの増分で、最後の採取の後に終わったプロセスの分は数えない
 # - 期限（DEADLINE 秒）を超えたものは止まった件数に数え、表と JSON を出して 1。非 0 の終了・start と state の失敗・
 #   10 件そろわないときは表を出さずに 1（0 件で緑にしない）
 # - 前提は fio_bind_compare.sh と同じ（加えて node・npm）。欠ければ 3。AppArmor の緩和は呼び出し側
 # 使い方: npm_ci_compare.sh <cli-dir> <work-dir>（存在しない絶対パス） <out-dir>（result.json・summary.md）
-# 内部用: npm_ci_compare.sh --fandhe-all <work-dir>（委譲スコープの中で 10 件を測る）
+# 内部用: npm_ci_compare.sh --fandhe-all <work-dir> <回>（委譲スコープの中で 10 件を測る）
 # 終了コード: 0 成功 / 1 計測の失敗・止まったものあり / 2 使い方の誤り / 3 前提の欠如 / 4 後始末の失敗（143 は中断）
 # 後始末は fio_bind_compare.sh と同じ形（印のものだけ消し、確かめられなければ 4 で <work-dir> を残す）
 # 自己テスト: scripts/bench/npm_ci_compare_selftest.sh
@@ -24,11 +28,13 @@ SCRIPTS="$(dirname "$(dirname "${SELF}")")"
 source "${SCRIPTS}/lib.sh"
 
 COUNT=10
+RUNS=3
+PROC="${NPM_CI_COMPARE_PROC_DIR:-/proc}"
 # 1 コンテナの期限。68 パッケージの npm ci は単独で十数秒の見込みで、10 並列でもその数倍に収まる想定。
 # 期限はその 10 倍ほどに取り、遅いだけのものを止まったと数えない。自己テストが縮める
 DEADLINE="${NPM_CI_COMPARE_DEADLINE:-300}"
 CLI_TIMEOUT="${NPM_CI_COMPARE_CLI_TIMEOUT:-60}"
-POLL=0.5
+POLL=0.02
 int_in_range "${DEADLINE}" 1 1800 || { err_code usage "NPM_CI_COMPARE_DEADLINE must be 1..1800"; exit 2; }
 int_in_range "${CLI_TIMEOUT}" 1 600 || { err_code usage "NPM_CI_COMPARE_CLI_TIMEOUT must be 1..600"; exit 2; }
 NPM_ARGS='["/node","/npm/bin/npm-cli.js","ci","--ignore-scripts","--no-audit","--no-fund",
@@ -38,6 +44,69 @@ die() { err_code "$1" "$2"; exit "$3"; }
 # lim <秒> <コマンド...>: 期限で TERM、無視されても 5 秒後に KILL（REPAIR-5）
 lim() { local s="$1"; shift; timeout --foreground --kill-after=5 "${s}" "$@"; }
 now_ns() { date +%s%N; }
+
+# SAMPLER <proc> <docker|fandhe> <停止の印> <上限秒>: 初回の採取の後に <印>.ready を作り、印ができる（親ディレクトリが
+# 消える）まで採って JSON を 1 行出す。supervisor は dumpable=0 で非 root から smaps_rollup を読めないため root で動かす。
+# 集合が空なら非 0
+SAMPLER='import json, os, sys, time
+proc, kind, stop, limit = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+def procs():
+    out = {}
+    for p in filter(str.isdigit, os.listdir(proc)):
+        try:
+            st = open(f"{proc}/{p}/stat").read()
+            argv0 = open(f"{proc}/{p}/cmdline", "rb").read().split(b"\0")[0].decode(errors="replace")
+        except OSError:
+            continue
+        f = st[st.rindex(")") + 2:].split()
+        out[int(p)] = (st[st.index("(") + 1:st.rindex(")")], argv0, int(f[1]), int(f[11]) + int(f[12]), f[19])
+    return out
+def is_root(comm, argv0):
+    if kind == "docker":
+        return comm in ("dockerd", "containerd") or comm.startswith("containerd-shim")
+    return os.path.basename(argv0) == "fandhe-container-supervisor"
+def pss(p):
+    try:
+        return next(int(l.split()[1]) for l in open(f"{proc}/{p}/smaps_rollup") if l.startswith("Pss:"))
+    except (OSError, StopIteration):
+        return 0
+base, last, mem, t0 = None, {}, [], time.monotonic()
+while True:
+    ps, kids = procs(), {}
+    for p, v in ps.items():
+        kids.setdefault(v[2], []).append(p)
+    todo, seen = [p for p, v in ps.items() if is_root(v[0], v[1])], set()
+    while todo:
+        p = todo.pop()
+        if p not in seen:
+            seen.add(p)
+            todo += kids.get(p, [])
+    last.update({(p, ps[p][4]): ps[p][3] for p in seen})
+    base = dict(last) if base is None else base
+    mem.append(sum(pss(p) for p in seen))
+    if len(mem) == 1:
+        open(stop + ".ready", "w").close()
+    if os.path.exists(stop) or not os.path.isdir(os.path.dirname(stop)) or time.monotonic() - t0 > limit:
+        break
+    time.sleep(0.1)
+if not max(mem):
+    sys.exit("error: code=sampler_empty message=no processes to sample")
+print(json.dumps({"seconds": time.monotonic() - t0, "samples": len(mem), "pss_peak_kib": max(mem),
+    "pss_avg_kib": sum(mem) / len(mem), "cpu_seconds": sum(v - base.get(k, 0) for k, v in last.items()) / os.sysconf("SC_CLK_TCK")}))'
+# sampler_start <kind> <出力>: 裏で採取を始め、初回の採取（CPU の起点）を待つ。sampler_stop で止めて終了コードを確かめる
+sampler_start() {
+  local k
+  rm -f "${work}/sampler.stop" "${work}/sampler.stop.ready"
+  # shellcheck disable=SC2024 # 出力は呼び出し元の権限で書く
+  sudo -n python3 -c "${SAMPLER}" "${PROC}" "$1" "${work}/sampler.stop" $((DEADLINE + 60)) >"$2" &
+  sampler_pid=$!
+  for k in $(seq 1 500); do
+    [ ! -e "${work}/sampler.stop.ready" ] || return 0
+    sleep 0.02
+  done
+  die sampler_failed "resource sampler did not start (${k} checks)" 1
+}
+sampler_stop() { : >"${work}/sampler.stop"; wait "${sampler_pid}" || die sampler_failed "resource sampler failed" 1; }
 
 # fandhe_gone <id>: state が NOT_FOUND（終了コード 3）なら 0。それ以外は state の出力を ${work}/reclaim.out に残す
 fandhe_gone() {
@@ -66,17 +135,20 @@ fandhe_reclaim() {
   rm -f "${mark}"
 }
 
-# 委譲スコープの中で 10 件を測る。結果は ${work}/fandhe.res に「outcome t0 t1」を 1 行ずつ（stalled の t1 は -）
+# fandhe_all <回>: 委譲スコープの中で 10 件を測る。結果は ${work}/fandhe-<回>.res に「outcome t0 t1」を
+# 1 行ずつ（stalled の t1 は -）、採取は ${work}/fandhe-<回>.mem
 fandhe_all() {
-  local i pids=() t0=() t1=() pending code failed=0 left wait_s rc state status t
+  local i pids=() pid=() gone=() t0=() t1=() pending code failed=0 left wait_s rc state status t
   local dl_ns=$((DEADLINE * 1000000000))
   for i in $(seq 1 "${COUNT}"); do
+    rm -rf "${work}/bundle-${i}"
     mkdir "${work}/bundle-${i}"
     cp -a "${work}/rootfs" "${work}/bundle-${i}/rootfs"
     cp "${work}/config.json" "${work}/bundle-${i}/config.json"
     : >"${work}/fandhe-${i}.owned"
     lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" create --network host --bundle "${work}/bundle-${i}" "npm-${i}"
   done
+  sampler_start fandhe "${work}/fandhe-$1.mem"
   for i in $(seq 1 "${COUNT}"); do
     t0[i]="$(now_ns)"
     lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" start "npm-${i}" &
@@ -93,6 +165,13 @@ fandhe_all() {
     for i in ${pending}; do
       left=$((t0[i] + dl_ns - $(now_ns)))
       if [ "${left}" -le 0 ]; then t1[i]=-; continue; fi
+      # pid が分かれば /proc だけを見る。最初に消えて見えた時刻を終わりとし、state で stopped を確かめる
+      t=""
+      if [ -n "${pid[i]:-}" ]; then
+        if [ -e "${PROC}/${pid[i]}" ]; then next="${next} ${i}"; continue; fi
+        : "${gone[i]:=$(now_ns)}"
+        t="${gone[i]}"
+      fi
       # 照会の待ちを残り時間（切り上げ）で切り、期限の後に見えた完了は stalled にする
       wait_s=$(((left + 999999999) / 1000000000))
       [ "${wait_s}" -le "${CLI_TIMEOUT}" ] || wait_s="${CLI_TIMEOUT}"
@@ -106,15 +185,17 @@ fandhe_all() {
       [ "${rc}" = 0 ] || die state_failed "fandhe state npm-${i} exited with ${rc}" 1
       status="$(jq -r .status <<<"${state}")"
       if [ "${status}" = stopped ]; then
-        t="$(now_ns)"
+        [ -n "${t}" ] || t="$(now_ns)"
         if [ $((t - t0[i])) -lt "${dl_ns}" ]; then t1[i]="${t}"; else t1[i]=-; fi
       else
+        pid[i]="$(jq -r '.pid // empty' <<<"${state}")"
         next="${next} ${i}"
       fi
     done
     pending="${next# }"
     [ -z "${pending}" ] || sleep "${POLL}"
   done
+  sampler_stop
   for i in $(seq 1 "${COUNT}"); do
     [ "${t1[i]}" != - ] || continue
     # 終了コードは state（OCI の形）に無く、inspect にある
@@ -126,16 +207,16 @@ fandhe_all() {
   done
   for i in $(seq 1 "${COUNT}"); do
     if [ "${t1[i]}" = - ]; then echo "stalled ${t0[i]} -"; else echo "ok ${t0[i]} ${t1[i]}"; fi
-  done >"${work}/fandhe.res"
+  done >"${work}/fandhe-$1.res"
 }
 
 if [ "${1:-}" = --fandhe-all ]; then
-  [ "$#" -eq 2 ] || die usage "--fandhe-all <work-dir>" 2
+  [ "$#" -eq 3 ] || die usage "--fandhe-all <work-dir> <run>" 2
   work="$2" cli="$2/bin/fandhe-container" root="$2/state"
   # 後始末の間は INT・TERM を無視し、回収と確認を打ち切らせない
-  trap 'trap "" INT TERM; f=0; for i in $(seq 1 "${COUNT}"); do fandhe_reclaim "${i}" || f=1; done; [ "${f}" = 0 ] || exit 4' EXIT
+  trap 'trap "" INT TERM; : >"${work}/sampler.stop"; f=0; for i in $(seq 1 "${COUNT}"); do fandhe_reclaim "${i}" || f=1; done; [ "${f}" = 0 ] || exit 4' EXIT
   trap 'exit 143' INT TERM
-  fandhe_all
+  fandhe_all "$3"
   exit 0
 fi
 
@@ -171,6 +252,7 @@ done
 npm_cli="$(readlink -f "$(command -v npm)")"
 [ "$(basename "${npm_cli}")" = npm-cli.js ] || die precondition "npm must resolve to npm/bin/npm-cli.js" 3
 lim "${CLI_TIMEOUT}" docker info >/dev/null 2>&1 || die precondition "docker daemon is not reachable" 3
+sudo -n true 2>/dev/null || die precondition "passwordless sudo (for the resource sampler)" 3
 
 # image の tag・コンテナ名は実行ごとに一意にし、同じ daemon の他の資源に触れない
 run_id="$(date +%s)-$$"
@@ -203,6 +285,7 @@ main_cleanup() {
   local rc=$? failed=0 i
   trap - EXIT
   trap '' INT TERM
+  [ ! -d "${work}" ] || : >"${work}/sampler.stop"
   for i in $(seq 1 "${COUNT}"); do
     docker_reclaim "${i}" || failed=1
     fandhe_reclaim "${i}" || failed=1
@@ -251,46 +334,53 @@ tar -C "${rootfs}" -c . | lim "${CLI_TIMEOUT}" docker import - "${image}" >/dev/
   die npm_ci_failed "docker import failed" 1
 imported=1
 
-# Docker: 10 件を create してから、10 件の start -a を同時に投げる。結果は ${work}/docker.res
 cmd=()
 while IFS= read -r a; do cmd+=("${a}"); done < <(jq -r '.[]' <<<"${NPM_ARGS}")
-for i in $(seq 1 "${COUNT}"); do
-  lim "${CLI_TIMEOUT}" docker create --cidfile "${work}/docker-${i}.cid" --name "fandhe-npm-bench-${run_id}-${i}" \
-    --network host --user "$(id -u):$(id -g)" -e HOME=/app -w /app "${image}" "${cmd[@]}" >/dev/null ||
-    die npm_ci_failed "docker create failed (${i})" 1
-done
-for i in $(seq 1 "${COUNT}"); do
-  (
-    ts="$(now_ns)" rc=0
-    lim "${DEADLINE}" docker start -a "$(cat "${work}/docker-${i}.cid")" >"${work}/docker-${i}.log" 2>&1 || rc=$?
-    echo "${rc} ${ts} $(now_ns)" >"${work}/docker-${i}.rc"
-  ) &
-done
-wait
-for i in $(seq 1 "${COUNT}"); do
-  read -r rc t0 t1 <"${work}/docker-${i}.rc" || die npm_ci_failed "no result for docker container ${i}" 1
-  case "${rc}" in
-    0) echo "ok ${t0} ${t1}" ;;
-    124) echo "stalled ${t0} -" ;;
-    # start -a はコンテナの終了コードも返す。期限前の 137（OOM などの SIGKILL）は止まったのではなく失敗
-    137) if [ $((t1 - t0)) -ge $((DEADLINE * 1000000000)) ]; then echo "stalled ${t0} -"; else
-      cat "${work}/docker-${i}.log" >&2; die npm_ci_failed "npm ci in docker container ${i} exited with 137" 1; fi ;;
-    *) cat "${work}/docker-${i}.log" >&2; die npm_ci_failed "npm ci in docker container ${i} exited with ${rc}" 1 ;;
-  esac
-done >"${work}/docker.res"
-# 期限で切れたのは docker start -a の待ちだけで、コンテナは動き続ける。fandhe を測る前に止めて消す
-for i in $(seq 1 "${COUNT}"); do
-  docker_reclaim "${i}" || exit 4
+# 1 回: Docker の 10 件を create してから start -a を同時に投げ、消してから fandhe を測る。結果は ${work}/<側>-<回>.res
+for r in $(seq 1 "${RUNS}"); do
+  for i in $(seq 1 "${COUNT}"); do
+    lim "${CLI_TIMEOUT}" docker create --cidfile "${work}/docker-${i}.cid" --name "fandhe-npm-bench-${run_id}-${r}-${i}" \
+      --network host --user "$(id -u):$(id -g)" -e HOME=/app -w /app "${image}" "${cmd[@]}" >/dev/null ||
+      die npm_ci_failed "docker create failed (${i})" 1
+  done
+  sampler_start docker "${work}/docker-${r}.mem"
+  dpids=()
+  for i in $(seq 1 "${COUNT}"); do
+    (
+      ts="$(now_ns)" rc=0
+      lim "${DEADLINE}" docker start -a "$(cat "${work}/docker-${i}.cid")" >"${work}/docker-${i}.log" 2>&1 || rc=$?
+      echo "${rc} ${ts} $(now_ns)" >"${work}/docker-${i}.rc"
+    ) &
+    dpids[i]=$!
+  done
+  # 素の wait は採取役も待つため pid を指定する
+  for i in $(seq 1 "${COUNT}"); do wait "${dpids[i]}"; done
+  sampler_stop
+  for i in $(seq 1 "${COUNT}"); do
+    read -r rc t0 t1 <"${work}/docker-${i}.rc" || die npm_ci_failed "no result for docker container ${i}" 1
+    case "${rc}" in
+      0) echo "ok ${t0} ${t1}" ;;
+      124) echo "stalled ${t0} -" ;;
+      # start -a はコンテナの終了コードも返す。期限前の 137（OOM などの SIGKILL）は止まったのではなく失敗
+      137) if [ $((t1 - t0)) -ge $((DEADLINE * 1000000000)) ]; then echo "stalled ${t0} -"; else
+        cat "${work}/docker-${i}.log" >&2; die npm_ci_failed "npm ci in docker container ${i} exited with 137" 1; fi ;;
+      *) cat "${work}/docker-${i}.log" >&2; die npm_ci_failed "npm ci in docker container ${i} exited with ${rc}" 1 ;;
+    esac
+  done >"${work}/docker-${r}.res"
+  # 期限で切れたのは docker start -a の待ちだけで、コンテナは動き続ける。fandhe を測る前に止めて消す
+  for i in $(seq 1 "${COUNT}"); do
+    docker_reclaim "${i}" || exit 4
+  done
+  "${SCRIPTS}/run-in-user-scope.sh" --name npm_ci_compare --deadline $((DEADLINE + 20 * CLI_TIMEOUT)) \
+    --log "${work}/fandhe.log" -- "${SELF}" --fandhe-all "${work}" "${r}" ||
+    { cat "${work}/fandhe.log" >&2; die npm_ci_failed "fandhe npm ci run failed" 1; }
+  runs="${r}"
+  if cat "${work}/docker-${r}.res" "${work}/fandhe-${r}.res" | grep -q '^stalled'; then break; fi
 done
 
-# fandhe（委譲スコープの中で CLI を動かす）
-"${SCRIPTS}/run-in-user-scope.sh" --name npm_ci_compare --deadline $((DEADLINE + 20 * CLI_TIMEOUT)) \
-  --log "${work}/fandhe.log" -- "${SELF}" --fandhe-all "${work}" ||
-  { cat "${work}/fandhe.log" >&2; die npm_ci_failed "fandhe npm ci run failed" 1; }
-
-# side <name> <res>: 「outcome t0 t1」の行を集計した JSON。10 件で outcome が ok / stalled でなければ失敗
+# side <name> <回>: 1 回の res と mem の集計。10 件で outcome が ok / stalled でなければ失敗
 side() {
-  jq -R -s -e --arg name "$1" --argjson count "${COUNT}" --argjson deadline "${DEADLINE}" '
+  jq -R -s -e --argjson count "${COUNT}" --slurpfile mem "${work}/$1-$2.mem" '
     def med: if length == 0 then null else (.[(length - 1) / 2 | floor] + .[length / 2 | floor]) / 2 end;
     [split("\n")[] | select(length > 0) | split(" ")
       | {outcome: .[0], t0: (.[1] | tonumber), t1: (if .[2] == "-" then null else .[2] | tonumber end)}] as $c
@@ -298,31 +388,42 @@ side() {
       else . end
     | [$c[] | select(.outcome == "ok") | (.t1 - .t0) / 1e9] | sort as $s
     | ([$c[] | select(.outcome == "stalled")] | length) as $stalled
-    | {runtime: $name, count: $count, deadline_seconds: $deadline, stalled: $stalled,
+    | $mem[0] + {stalled: $stalled,
        total_seconds: (if $stalled == 0 then ([$c[].t1] | max) - ([$c[].t0] | min) | . / 1e9 else null end),
-       per_container_seconds: {min: $s[0], median: ($s | med), max: $s[-1]},
-       containers: [$c[] | {outcome, seconds: (if .t1 then (.t1 - .t0) / 1e9 else null end)}]}' "$2" ||
+       per_container_seconds: {min: $s[0], median: ($s | med), max: $s[-1]}, outcomes: [$c[].outcome]}' "${work}/$1-$2.res" ||
     die npm_ci_failed "$1: results are incomplete" 1
 }
-docker_json="$(side docker "${work}/docker.res")"
-fandhe_json="$(side fandhe "${work}/fandhe.res")"
-jq -n --argjson docker "${docker_json}" --argjson fandhe "${fandhe_json}" \
-  --arg node "$(node --version)" --arg npm "$(npm --version)" '{
-    node: $node, npm: $npm, docker: $docker, fandhe: $fandhe,
-    total_ratio_fandhe_to_docker: (if $docker.total_seconds and $fandhe.total_seconds
-      then $fandhe.total_seconds / $docker.total_seconds else null end)}' >"${out}/result.json"
+# agg <name>: 回ごとの集計を並べ、各値の中央値を出す（止まった件数は合計）
+agg() {
+  for r in $(seq 1 "${runs}"); do side "$1" "${r}"; done | jq -s --arg name "$1" '
+    def med: map(values) | sort | if length == 0 then null else (.[(length - 1) / 2 | floor] + .[length / 2 | floor]) / 2 end;
+    {runtime: $name, runs: ., stalled: (map(.stalled) | add), total_seconds: (map(.total_seconds) | med),
+     memory_peak_mib: (map(.pss_peak_kib / 1024) | med), memory_avg_mib: (map(.pss_avg_kib / 1024) | med),
+     cpu_seconds: (map(.cpu_seconds) | med), cpu_percent: (map(.cpu_seconds / .seconds * 100) | med)}'
+}
+docker_json="$(agg docker)"
+fandhe_json="$(agg fandhe)"
+jq -n --argjson docker "${docker_json}" --argjson fandhe "${fandhe_json}" --argjson count "${COUNT}" \
+  --argjson deadline "${DEADLINE}" --arg node "$(node --version)" --arg npm "$(npm --version)" '{
+    node: $node, npm: $npm, count: $count, deadline_seconds: $deadline, docker: $docker, fandhe: $fandhe}' \
+  >"${out}/result.json"
 
 jq -r 'def r: if . == null then "-" else . * 100 | round / 100 end;
-  def p: .per_container_seconds | "\(.min | r) / \(.median | r) / \(.max | r)";
-  "## npm ci in \(.docker.count) containers at once: fandhe vs Docker", "",
-  "Reference values on a CI virtual machine (GitHub-hosted ubuntu runner). One run each; no pass/fail.",
-  "Docker ran first, then fandhe. node \(.node), npm \(.npm); express 4.21.2 (68 packages, lockfile),",
-  "`npm ci --ignore-scripts` with a per-container cache. fandhe completion is polled every 0.5 s.", "",
+  def row($k; $label): "| \($label) | \(.docker[$k] | r) | \(.fandhe[$k] | r) | " +
+    (if .docker[$k] and .fandhe[$k] and .docker[$k] != 0 then .fandhe[$k] / .docker[$k] * 1000 | round / 1000 else "-" end
+     | tostring) + " |";
+  "## npm ci in \(.count) containers at once: fandhe vs Docker", "",
+  "Reference values on a CI virtual machine (GitHub-hosted ubuntu runner); no pass/fail. Median of \(.docker.runs | length) runs",
+  "(Docker first, then fandhe, each run). node \(.node), npm \(.npm); express 4.21.2 (68 packages, lockfile),",
+  "`npm ci --ignore-scripts` with a per-container cache.", "",
   "| | Docker | fandhe | fandhe / Docker |", "| ---- | ---- | ---- | ---- |",
-  "| All containers done (s) | \(.docker.total_seconds | r) | \(.fandhe.total_seconds | r) | " +
-    "\(.total_ratio_fandhe_to_docker | if . == null then "-" else . * 1000 | round / 1000 end) |",
-  "| Per container min / median / max (s) | \(.docker | p) | \(.fandhe | p) | |",
-  "| Stalled (over \(.docker.deadline_seconds) s) | \(.docker.stalled) | \(.fandhe.stalled) | |"
+  row("total_seconds"; "All containers done (s)"), row("memory_peak_mib"; "Memory peak (MiB)"),
+  row("memory_avg_mib"; "Memory average (MiB)"), row("cpu_seconds"; "CPU time (s)"),
+  row("cpu_percent"; "CPU average (% of one core)"),
+  "| Stalled (over \(.deadline_seconds) s, all runs) | \(.docker.stalled) | \(.fandhe.stalled) | |", "",
+  "Time: first start to last exit (Docker: `start -a` returns; fandhe: the init pid leaves /proc, checked every 20 ms).",
+  "Memory and CPU: sampled every 0.1 s from start to the last exit; PSS sum and utime+stime growth of dockerd, " +
+    "containerd and shim descendants (Docker) or supervisor descendants (fandhe)."
   ' "${out}/result.json" >"${out}/summary.md"
 cat "${out}/summary.md"
 if [ "$(jq '.docker.stalled + .fandhe.stalled' "${out}/result.json")" != 0 ]; then

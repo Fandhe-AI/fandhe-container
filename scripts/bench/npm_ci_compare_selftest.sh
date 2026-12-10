@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # scripts/bench/npm_ci_compare.sh の自己テスト（#5332・REPAIR-12）。
 # 実の node・npm・Docker・fandhe CLI・systemd を使わず、PATH のスタブと cli-dir のスタブ CLI で次を具体値で照合する。
-# - 正常時の表と JSON（10 件・止まった件数 0）・Docker と fandhe の後始末
-# - 期限超えを止まった件数に数え、表を出して 1 で終わり、そのコンテナを回収すること（両側）。
-#   期限の後に見えた完了も止まった件数。Docker の分は fandhe を測る前に回収する
+# - 正常時の表と JSON（3 回・10 件・止まった件数 0・メモリのピークと CPU 時間の具体値）・Docker と fandhe の後始末
+# - 期限超えを止まった件数に数え、その回で打ち切って表を出して 1 で終わり、そのコンテナを回収すること（両側）。
+#   期限の後に見えた完了も止まった件数。Docker の分は fandhe を測る前に回収する。pid が分かれば state を照会しない
 # - state の失敗は表を出さずに 1・start の失敗は全部の start を待ってから回収する
 # - 非 0 の終了・Docker の失敗は表を出さずに 1・回収できないときの 4・前提の欠如（3）・使い方の誤り（2）
 # 実測は .github/workflows/bench-fio-docker.yml（dispatch）で行う。
@@ -48,6 +48,20 @@ cat >"${stub}/python3" <<EOF
 case "\$*" in *syscall\(444*) echo 6 ;; *) exec "${real_python}" "\$@" ;; esac
 EOF
 printf '#!/usr/bin/env bash\ncase "$*" in *is-system-running*) echo running ;; *) exit 1 ;; esac\n' >"${stub}/systemctl"
+cat >"${stub}/sudo" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" != -n ] || shift
+exec "$@"
+EOF
+# mkproc <pid> <comm> <argv0> <ppid> <utime> <pss_kib>: 偽の /proc（NPM_CI_COMPARE_PROC_DIR）にプロセスを置く
+cat >"${stub}/mkproc" <<'EOF'
+#!/usr/bin/env bash
+d="${STUB_PROC}/$1"
+mkdir -p "${d}"
+echo "$1 ($2) S $4 0 0 0 0 0 0 0 0 0 $5 0 0 0 0 0 0 0 $1" >"${d}/stat"
+printf '%s\0' "$3" >"${d}/cmdline"
+echo "Pss: $6 kB" >"${d}/smaps_rollup"
+EOF
 cat >"${stub}/systemd-run" <<'EOF'
 #!/usr/bin/env bash
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
@@ -70,14 +84,16 @@ case "$1" in
     [ "${STUB_DOCKER_FAIL:-0}" != "${i}" ] || exit 1
     [ "${STUB_DOCKER_STALL:-0}" != "${i}" ] || exec sleep 30
     [ "${STUB_DOCKER_OOM:-0}" != "${i}" ] || exit 137
+    mkproc $((300 + i)) node /node 101 50 2048
     ;;
   ps) [ ! -e "${STUB_STATE}/docker-${6#id=}" ] || echo "${6#id=}" ;;
-  rm) rm -f "${STUB_STATE}/docker-$3" ;;
+  rm) rm -f "${STUB_STATE}/docker-$3"; rm -rf "${STUB_PROC}/$((300 + 10#${3: -2}))" ;;
 esac
 EOF
 # fandhe CLI: 状態は <root>/<id>.status。番号 STUB_FANDHE_STALL は running のまま、STUB_FANDHE_EXIT は終了コード 1。
 # STUB_FANDHE_START_FAIL は start が失敗、STUB_FANDHE_START_SLOW は start が 1 秒かかる（終わりに start-done を記録）。
-# STUB_FANDHE_STATE_FAIL は state が失敗、STUB_FANDHE_STATE_SLOW は最初の state だけ 3 秒かかる
+# STUB_FANDHE_STATE_FAIL は state が失敗、STUB_FANDHE_STATE_SLOW は最初の state だけ 3 秒かかる。
+# STUB_RUNNING_PID があれば running の state に pid として出す
 cat >"${cli}/fandhe-container" <<'EOF'
 #!/usr/bin/env bash
 echo "fandhe $*" >>"${STUB_LOG}"
@@ -92,6 +108,7 @@ case "$1" in
     [ "$2" != "npm-${STUB_FANDHE_START_FAIL:-0}" ] || exit 1
     [ "$2" != "npm-${STUB_FANDHE_START_SLOW:-0}" ] || sleep 1
     if [ "$2" = "npm-${STUB_FANDHE_STALL:-0}" ]; then s=running; else s=stopped; fi; echo "${s}" >"${root}/$2.status"
+    mkproc $((400 + ${2#npm-})) node /node 200 30 1024
     echo "fandhe start-done $2" >>"${STUB_LOG}"
     ;;
   state)
@@ -104,10 +121,15 @@ case "$1" in
       : >"${root}/$2.slow"
       sleep 3
     fi
-    echo "{\"status\":\"$(cat "${root}/$2.status")\"}"
+    s="$(cat "${root}/$2.status")"
+    if [ "${s}" = running ] && [ -n "${STUB_RUNNING_PID:-}" ]; then
+      echo "{\"status\":\"${s}\",\"pid\":${STUB_RUNNING_PID}}"
+    else
+      echo "{\"status\":\"${s}\"}"
+    fi
     ;;
   kill) echo stopped >"${root}/$2.status" ;;
-  delete) [ "${STUB_FANDHE_DELETE_FAIL:-0}" = 0 ] || exit 1; rm -f "${root}/$2".* ;;
+  delete) [ "${STUB_FANDHE_DELETE_FAIL:-0}" = 0 ] || exit 1; rm -f "${root}/$2".*; rm -rf "${STUB_PROC}/$((400 + ${2#npm-}))" ;;
   inspect) if [ "$2" = "npm-${STUB_FANDHE_EXIT:-0}" ]; then echo '{"exitCode":1}'; else echo '{"exitCode":0}'; fi ;;
   logs) echo "stub npm log" ;;
 esac
@@ -123,8 +145,13 @@ run() {
   mkdir "${case_dir}"
   work="${case_dir}/work" out="${case_dir}/out" log="${case_dir}/stub.log"
   : >"${log}"
+  STUB_PROC="${case_dir}/proc"
+  STUB_PROC="${STUB_PROC}" "${stub}/mkproc" 100 dockerd /usr/bin/dockerd 1 7 1000
+  STUB_PROC="${STUB_PROC}" "${stub}/mkproc" 101 containerd-shim /usr/bin/containerd-shim-runc-v2 1 7 100
+  STUB_PROC="${STUB_PROC}" "${stub}/mkproc" 200 fandhe-containe /w/bin/fandhe-container-supervisor 1 7 500
   rc=0
   env PATH="${stub}:${PATH}" XDG_RUNTIME_DIR="${xdg}" STUB_LOG="${log}" STUB_STATE="${case_dir}" \
+    STUB_PROC="${STUB_PROC}" NPM_CI_COMPARE_PROC_DIR="${STUB_PROC}" \
     USER="$(id -un)" NPM_CI_COMPARE_SBIN_DIR="${sbin}" NPM_CI_COMPARE_ETC_DIR="${etc}" "$@" \
     setsid bash "${target}" "${cli}" "${work}" "${out}" >"${case_dir}/stdout" 2>"${case_dir}/stderr" || rc=$?
 }
@@ -133,41 +160,48 @@ expect_rc() {
 }
 has() { grep -qF -- "$2" "$1" || fail "$3: '$2' not in $(basename "$1")"; }
 lacks() { ! grep -qF -- "$2" "$1" 2>/dev/null || fail "$3: unexpected '$2' in $(basename "$1")"; }
-# all_reclaimed <名前>: Docker の 10 件を rm -f し、fandhe の 10 件を delete し、image と work-dir が消えたこと
+# all_reclaimed <名前> [件数]: Docker と fandhe の各件数（既定 10）を rm -f・delete し、image と work-dir が消えたこと
 all_reclaimed() {
-  [ "$(grep -c '^docker rm -f ' "${log}")" = 10 ] || fail "$1: docker rm -f x10"
-  [ "$(grep -c '^fandhe .* delete npm-' "${log}")" = 10 ] || fail "$1: fandhe delete x10"
+  [ "$(grep -c '^docker rm -f ' "${log}")" = "${2:-10}" ] || fail "$1: docker rm -f x${2:-10}"
+  [ "$(grep -c '^fandhe .* delete npm-' "${log}")" = "${2:-10}" ] || fail "$1: fandhe delete x${2:-10}"
   has "${log}" "docker rmi fandhe-npm-bench:" "$1"
   [ "$(find "${case_dir}" -maxdepth 1 -name 'docker-*' | wc -l)" = 0 ] || fail "$1: docker containers remain"
   [ ! -e "${work}" ] || fail "$1: work-dir removed"
 }
 
-# 1. 正常: 4 項目の表・JSON（10 件・止まった件数 0・比）・npm の引数・後始末
+# 1. 正常: 3 回の中央値の表・JSON（10 件・止まった件数 0）・npm の引数・後始末。
+# 1 回あたり PSS のピークは Docker 1000+100+10*2048・fandhe 500+10*1024 KiB、CPU は 10*50・10*30 tick（基の 7 は増えない）
 run
 if expect_rc 0 ok; then
-  has "${out}/summary.md" "| Stalled (over 300 s) | 0 | 0 | |" "ok"
+  has "${out}/summary.md" "| Stalled (over 300 s, all runs) | 0 | 0 | |" "ok"
   has "${out}/summary.md" "| All containers done (s) |" "ok"
-  has "${out}/summary.md" "| Per container min / median / max (s) |" "ok"
-  [ "$(jq '[.docker.count, .fandhe.count, (.fandhe.containers | length)] | @csv' -r "${out}/result.json")" = 10,10,10 ] ||
-    fail "ok: count 10"
-  jq -e '.total_ratio_fandhe_to_docker > 0 and .node == "v22.0.0" and .npm == "10.0.0"' "${out}/result.json" >/dev/null ||
-    fail "ok: ratio and versions"
-  [ "$(grep -c '^docker create .*--network host .*/npm/bin/npm-cli.js ci --ignore-scripts' "${log}")" = 10 ] ||
-    fail "ok: docker create x10 with --ignore-scripts"
-  [ "$(grep -c '"ci","--ignore-scripts"' "${case_dir}/fandhe-args")" = 10 ] || fail "ok: fandhe args x10"
+  has "${out}/summary.md" "| Memory peak (MiB) | 21.07 | 10.49 | 0.498 |" "ok"
+  has "${out}/summary.md" "| CPU time (s) | 5 | 3 | 0.6 |" "ok"
+  has "${out}/summary.md" "| Memory average (MiB) |" "ok"
+  has "${out}/summary.md" "| CPU average (% of one core) |" "ok"
+  [ "$(jq -r '[.count, (.docker.runs | length), (.fandhe.runs[2].outcomes | length)] | @csv' "${out}/result.json")" = 10,3,10 ] ||
+    fail "ok: count 10 x3 runs"
+  jq -e '[.docker.runs[].pss_peak_kib, .fandhe.runs[].pss_peak_kib] == [21580, 21580, 21580, 10740, 10740, 10740]
+    and .fandhe.total_seconds > 0 and .node == "v22.0.0" and .npm == "10.0.0"' "${out}/result.json" >/dev/null ||
+    fail "ok: peaks, total and versions"
+  [ "$(grep -c '^docker create .*--network host .*/npm/bin/npm-cli.js ci --ignore-scripts' "${log}")" = 30 ] ||
+    fail "ok: docker create x30 with --ignore-scripts"
+  [ "$(grep -c '"ci","--ignore-scripts"' "${case_dir}/fandhe-args")" = 30 ] || fail "ok: fandhe args x30"
   # 省略すると none（lo だけ）で registry に届かない
-  [ "$(grep -c '^fandhe .* create --network host --bundle ' "${log}")" = 10 ] || fail "ok: fandhe create x10 with --network host"
-  all_reclaimed ok
+  [ "$(grep -c '^fandhe .* create --network host --bundle ' "${log}")" = 30 ] || fail "ok: fandhe create x30 with --network host"
+  all_reclaimed ok 30
   pass ok
 fi
 
-# 2. fandhe の 1 件が期限を超える: 表に止まった件数 1、全体の時間は -、1 で終わり、KILL して回収する
-run STUB_FANDHE_STALL=3 NPM_CI_COMPARE_DEADLINE=2
+# 2. fandhe の 1 件が期限を超える: 1 回で打ち切り、表に止まった件数 1、全体の時間は -、1 で終わり、KILL して回収する。
+# pid（偽の proc の 403 は delete まで消えない）が分かった後は state を照会しない（照会は最初の 1 回と回収の数回だけ）
+run STUB_FANDHE_STALL=3 STUB_RUNNING_PID=403 NPM_CI_COMPARE_DEADLINE=2
 if expect_rc 1 fandhe-stall; then
   has "${case_dir}/stderr" "code=stalled" "fandhe-stall"
-  has "${out}/summary.md" "| Stalled (over 2 s) | 0 | 1 | |" "fandhe-stall"
-  jq -e '.fandhe.total_seconds == null and .fandhe.containers[2].outcome == "stalled"' "${out}/result.json" >/dev/null ||
-    fail "fandhe-stall: json"
+  has "${out}/summary.md" "| Stalled (over 2 s, all runs) | 0 | 1 | |" "fandhe-stall"
+  jq -e '.fandhe.total_seconds == null and (.fandhe.runs | length) == 1 and .fandhe.runs[0].outcomes[2] == "stalled"' \
+    "${out}/result.json" >/dev/null || fail "fandhe-stall: json"
+  [ "$(grep -c '^fandhe .* state npm-3$' "${log}")" -le 5 ] || fail "fandhe-stall: state polled despite pid"
   has "${log}" "kill npm-3 KILL" "fandhe-stall"
   all_reclaimed fandhe-stall
   pass fandhe-stall
@@ -176,7 +210,7 @@ fi
 # 3. Docker の 1 件が期限を超える: 同じく止まった件数 1 で 1、そのコンテナも rm -f で回収する
 run STUB_DOCKER_STALL=2 NPM_CI_COMPARE_DEADLINE=2
 if expect_rc 1 docker-stall; then
-  has "${out}/summary.md" "| Stalled (over 2 s) | 1 | 0 | |" "docker-stall"
+  has "${out}/summary.md" "| Stalled (over 2 s, all runs) | 1 | 0 | |" "docker-stall"
   # 期限で切れた Docker のコンテナは、fandhe を測る前に回収する
   [ "$(grep -n -m 1 '^docker rm -f ' "${log}" | cut -d: -f1)" -lt "$(grep -n -m 1 '^fandhe ' "${log}" | cut -d: -f1)" ] ||
     fail "docker-stall: docker rm -f before fandhe"
@@ -213,7 +247,7 @@ fi
 run STUB_FANDHE_STATE_SLOW=3 NPM_CI_COMPARE_DEADLINE=2
 if expect_rc 1 fandhe-late; then
   has "${case_dir}/stderr" "code=stalled" "fandhe-late"
-  [ "$(jq -r '[.fandhe.containers[].outcome] | join(",")' "${out}/result.json")" = \
+  [ "$(jq -r '.fandhe.runs[0].outcomes | join(",")' "${out}/result.json")" = \
     ok,ok,stalled,stalled,stalled,stalled,stalled,stalled,stalled,stalled ] || fail "fandhe-late: outcomes"
   all_reclaimed fandhe-late
   pass fandhe-late

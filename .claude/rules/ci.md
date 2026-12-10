@@ -146,7 +146,7 @@ macOS cold start 上乗せ確認（TASK-113.4・PLUG-6・MAC-2）は `benches/te
 14c. `make mac-small-files-selftest`（MAC-3 小ファイル多数計測スクリプト `scripts/bench/mac_small_files.sh` の自己テスト。スタブの docker・自前 CLI と一時ディレクトリのみ。bash 3.2 以上・perl（`Time::HiRes`）が必要で、`/bin/bash` が別にあればそれでも回す。macOS では `/usr/bin/perl` の経路も回し、使えなければ失敗にする（Linux では PATH の perl と同じ実体なら飛ばす。#3354）。ubuntu の `/bin/bash` は 5.x のため、3.2 の実行は `platform-ci` の macOS のステップが担う。実測は #381・#354 で人間が行う。TASK-70 準備・#1880・MAC-3）
 14d. `make net-throughput-rtt-selftest`（iperf3 スループットと 1 バイト TCP 往復の計測・Docker 比スクリプト `scripts/bench/net_throughput_rtt.sh` の自己テスト。スタブの保持入口・nsenter・iperf3・probe・docker のみ。実測は #319 で人間が行う。TASK-140 準備・#1882・NET-2・NET-3）
 14e. `make fio-bind-compare-selftest`（fandhe と Docker の fio 4K ランダム write 比較スクリプト `scripts/bench/fio_bind_compare.sh` の自己テスト。スタブの docker・systemd-run・systemctl・CLI のみ。Linux のみ。実測は dispatch の `bench-fio-docker.yml`。#5056・IO-8）
-14f. `make npm-ci-compare-selftest`（fandhe と Docker の npm ci 10 並列比較スクリプト `scripts/bench/npm_ci_compare.sh` の自己テスト。スタブの docker・node・npm・systemd-run・systemctl・CLI のみ。Linux のみ。約 10 秒。実測は dispatch の `bench-fio-docker.yml`。#5332）
+14f. `make npm-ci-compare-selftest`（fandhe と Docker の npm ci 10 並列比較スクリプト `scripts/bench/npm_ci_compare.sh` の自己テスト。スタブの docker・node・npm・systemd-run・systemctl・sudo・CLI と偽の /proc のみ。Linux のみ。約 15 秒。実測は dispatch の `bench-fio-docker.yml`。#5332・#5383）
 15. `make bench-check`（ベンチ実行・基準値比較。現状はプレースホルダの配線確認のみ）
 16. `make bench-plugin-boundary`（plugin 境界ベンチの計測と CORE-10 比のログ出力のみ。基準値比較なし。TASK-113.3）
 17. `make plugin-feature-size`（CLI の実行ファイルの既定 / plugin 除外 release ビルドとサイズ・経過秒の記録。PLUG-3・TASK-111.2・#3204。cli の `plugin` feature と supervisor の `default-features = false` で実行ファイルを計れる。サイズ差に閾値は設けない。release ビルド 2 回で warm 数十秒、cold 約 1 分）

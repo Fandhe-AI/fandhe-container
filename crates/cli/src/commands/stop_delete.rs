@@ -16,7 +16,7 @@
 //!   cgroup の検出失敗を記録の経路へ回すかは、オーナー判断待ち。
 //! - macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4）。非 Linux では `production_runtime` が `plugin_backend` を呼び、
 //!   現状は必ず fail-closed で失敗する（macOS は起動と死活確認の後、都度起動の段階 1 の `DetachedLifecycleUnsupported` で
-//!   止まる。macOS の kill だけは `keeper_relay` が VM 保持役へ中継する。設計は docs/design/plugin-backend-wiring.md 4.4）。
+//!   止まる。macOS の start・stop・kill・state は `keeper_relay` が VM 保持役へ中継する。設計は docs/design/plugin-backend-wiring.md 4.4）。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -76,7 +76,7 @@ use fandhe_container_supervisor::supervisor_log::{
 /// 非 Linux でも同じ結果になる。core に stop（猶予 → SIGKILL）は無く、`stop` は core の `kill` に写像する（#1545）。
 /// 残余（REPAIR-3）: `SIGSTOP`・`SIGCONT`・`SIGCHLD`・`SIGWINCH` など終了させないシグナルでも明示 stop の意図は記録され、
 /// 後の自然終了で再起動されない。
-fn build_stop_request(args: &StopArgs) -> Result<KillRequest, TraitError> {
+pub(super) fn build_stop_request(args: &StopArgs) -> Result<KillRequest, TraitError> {
     let signal = match args.signal.as_deref() {
         Some(text) => Signal::parse_notation(text)?,
         None => Signal::SIGTERM,
@@ -246,6 +246,8 @@ pub(super) fn delete_container_releasing_image_ref(
 /// SEC-1・CORE-1）。
 /// 失敗 JSON の `op` は `kill`（core に `LifecycleOp::Stop` が無いため。core 到達前の失敗も `kill` に揃える）。
 /// 猶予後の SIGKILL と Stopped への遷移確認は未実装（TASK-157・#1545。意図は一度立てば残るので 2 回目は無害）。
+// macOS（`plugin` feature あり）では `keeper_relay` が代わりに受け持ち、呼ばれない。
+#[cfg_attr(all(target_os = "macos", feature = "plugin"), allow(dead_code))]
 pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
     let started = Instant::now();
     let prepared = production_runtime(global, OpRecorder::new(), "kill", started, || {

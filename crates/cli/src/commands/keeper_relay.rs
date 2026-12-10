@@ -1,16 +1,18 @@
-//! macOS の `start`・`kill`・`state` を VM 保持役（`<--root>/@vm-keeper`）へ中継する（設計 4.4 の B。MAC-4・CLI-1）。
+//! macOS の `start`・`stop`・`kill`・`state` を VM 保持役（`<--root>/@vm-keeper`）へ中継する（設計 4.4 の B。MAC-4・CLI-1）。
 //!
 //! - 手順: 要求の検証 → plugin の検証と死活確認（`plugin_backend::check_backend`）→ 保持役の起動か確認
 //!   （`KeeperClient::ensure_running`）→ 中継（`KeeperClient::relay`）→ 応答の ID・種別・状態の照合
 //! - 再送: 保持役が要求を受けていないと確かな `RelayError::NotSent` だけ、起動の確認から 1 回やり直す。
 //!   `Unknown`（実行の有無が不明）・`Replied`（plugin が実行した後の失敗を含む）は再送せず失敗で返す
 //! - 計測（REPAIR-4）: 起動の確認は `vm_keeper_ensure`、中継は試行ごとに `vm_keeper_relay.<種類>.<結果>` を 1 件、
-//!   コマンド全体は `start`・`kill`・`state` を 1 件記録する。応答の照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
+//!   コマンド全体は `start`・`kill`（stop も）・`state` を 1 件記録する。応答の照合に外れた試行は `mismatch` の失敗。
+//!   stop は結果を `vm_keeper_stop.<結果>` で 1 件足す。要求の中身・ID は記録しない
 //! - 試験: 本番の入口は macOS だけ。本体 [`run_with`] は unix で組み、偽の保持役の socket で CLI の引数から通す
-//! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒が上限で、最大 2 試行。実 VM で未計測（#5322）
+//! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒が上限で、最大 2 試行。stop はこれに猶予と SIGKILL の後の
+//!   待ちを足した分で有界（[`stop_relayed`]）。実 VM で未計測（#5322）
 //! - state: 応答の照合までを通す。OCI state の `bundle`・`annotations` を得られない間は成功にせず `UNIMPLEMENTED`
 //!   で返し、失敗は固定文言で出す（設計書「2 本目の 2 本目の記録（state）」）
-//! - 未配線: create・delete・stop は従来どおり `plugin_backend::unavailable` で止まる
+//! - 未配線: create・delete は従来どおり `plugin_backend::unavailable` で止まる
 //!   （設計は docs/design/macos-shared-vm.md「#2281 ③ の記録」）
 
 use std::path::{Path, PathBuf};
@@ -20,7 +22,7 @@ use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::{LifecycleOp, OciRuntimeError};
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
-    ContainerId, ContainerStatus, ErrorCode, KillTarget, TraitError,
+    ContainerId, ContainerState, ContainerStatus, ErrorCode, KillTarget, TraitError,
 };
 use fandhe_container_plugin::runtime_rpc::{
     IdBody, KillBody, RuntimeId, RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal,
@@ -32,9 +34,9 @@ use fandhe_container_supervisor::vm_keeper::client::{
 use fandhe_container_supervisor::vm_keeper::protocol::relay_kind;
 
 use super::CliExit;
-use super::args::{GlobalArgs, KillArgs, StartArgs, StateArgs};
+use super::args::{GlobalArgs, KillArgs, StartArgs, StateArgs, StopArgs};
 use super::create_start::{build_audit_policy, build_start_request, export_ops};
-use super::stop_delete::build_kill_request;
+use super::stop_delete::{build_kill_request, build_stop_request};
 
 /// 状態ルートの下の保持役の基準ディレクトリ名（`ContainerId` に使えない `@` で始め、状態ストアの一覧に混ざらない）。
 const KEEPER_DIR_NAME: &str = "@vm-keeper";
@@ -64,6 +66,18 @@ pub(super) fn run_start(global: &GlobalArgs, args: &StartArgs) -> CliExit {
 #[cfg(target_os = "macos")]
 pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
     let r = run(global, "kill", || kill_request(args), single(|_| Ok(())));
+    lifecycle_exit(LifecycleOp::Kill, r)
+}
+
+/// 本番入口の macOS の `stop`（成功時は何も出さない）。op は Linux の stop と同じ `kill`（core に stop の op が無い）。
+#[cfg(target_os = "macos")]
+pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
+    let r = run(
+        global,
+        "kill",
+        || stop_request(args),
+        |k, rec, req| stop_relayed(k, rec, req, STOP_TIMING),
+    );
     lifecycle_exit(LifecycleOp::Kill, r)
 }
 
@@ -99,7 +113,7 @@ fn run<T>(
 
 /// [`run`] の本体。plugin の検証・保持役の実行ファイルの解決・op ログの書き出し先だけを引数で受ける（試験は偽の保持役の
 /// socket で通す。plugin の検証は plugin_backend の試験が受け持つ）。`body` は保持役の窓口と構築済みの要求を受け、
-/// 中継の全体を行う（その失敗がコマンドの失敗）。1 コマンドで複数の要求を中継する stop（#2281）に備えた形。
+/// 中継の全体を行う（その失敗がコマンドの失敗）。
 fn run_with<T>(
     global: &GlobalArgs,
     op_name: &str,
@@ -131,7 +145,7 @@ fn single(
     finish: impl FnOnce(ContainerStatus) -> Result<(), TraitError>,
 ) -> impl FnOnce(&Keeper, &OpRecorder, (RuntimeRequest, Expect)) -> Result<(), Failed> {
     move |keeper, recorder, (req, expect)| {
-        let status = keeper.relay(&req, expect, recorder)?;
+        let status = keeper.relay(&req, expect, recorder, Spawn::Yes)?;
         finish(status).map_err(Failed::Relay)
     }
 }
@@ -143,33 +157,47 @@ struct Keeper {
     exe: PathBuf,
 }
 
+/// 中継の前に保持役を起動するか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spawn {
+    /// 起動の確認（いなければ起動）をしてから中継する。
+    Yes,
+    /// 起動しない。保持役が居なければ `NotSent` の失敗になる（stop の照会と SIGKILL）。
+    No,
+}
+
 impl Keeper {
-    /// 起動の確認と 1 要求の中継を行い、照合済みの状態を返す（`NotSent` だけ 1 回やり直す。[`relay_with_retry`]）。
+    /// 1 要求を中継し、照合済みの状態を返す（`NotSent` だけ 1 回やり直す。[`relay_with_retry`]）。
     /// 最後の試行で保持役・plugin が失敗を答えたら [`Failed::Replied`]、ほかの失敗は [`Failed::Relay`]。
+    /// `Spawn::No` の通信の `NOT_FOUND`（保持役の socket が無い）は、コンテナの不在と読ませないよう `UNAVAILABLE`。
     fn relay(
         &self,
         req: &RuntimeRequest,
         expect: Expect,
         recorder: &OpRecorder,
+        spawn: Spawn,
     ) -> Result<ContainerStatus, Failed> {
         let mut replied = false;
         relay_with_retry(
             req,
             expect,
             recorder,
-            || ensure_keeper(&self.client, &self.exe, &self.base, recorder),
+            || match spawn {
+                Spawn::Yes => ensure_keeper(&self.client, &self.exe, &self.base, recorder),
+                Spawn::No => Ok(()),
+            },
             |r| {
                 let out = self.client.relay(r);
                 replied = matches!(out, Err(RelayError::Replied(_)));
                 out
             },
         )
-        .map_err(|e| {
-            if replied {
-                Failed::Replied(e)
-            } else {
-                Failed::Relay(e)
-            }
+        .map_err(|e| match (replied, spawn) {
+            (true, _) => Failed::Replied(e),
+            (false, Spawn::No) if e.code() == ErrorCode::NotFound => Failed::Relay(
+                TraitError::new(ErrorCode::Unavailable, "the vm keeper is not running"),
+            ),
+            (false, _) => Failed::Relay(e),
         })
     }
 }
@@ -262,6 +290,131 @@ fn kill_request(args: &KillArgs) -> Result<(RuntimeRequest, Expect), TraitError>
         stop_intent: req.stop_intent(),
     };
     Ok((RuntimeRequest::Kill(body), Expect::AnyState))
+}
+
+/// stop の時間。猶予は最初のシグナルの応答から数える。実 VM で未計測（#5322）。
+#[derive(Debug, Clone, Copy)]
+struct StopTiming {
+    /// 最初のシグナルから SIGKILL へ移るまで。
+    grace: Duration,
+    /// SIGKILL の後に停止を待つ上限。過ぎたら `TIMEOUT` で失敗する。
+    kill_wait: Duration,
+    /// state の照会の間隔。
+    interval: Duration,
+}
+
+/// 本番の stop の時間。猶予 10 秒は Docker の `docker stop` の既定に合わせた暫定値で、指定の口（`--time`）は
+/// Linux の stop と同じく #1545 で足す。照会の間隔は core の proxy の stop と同じ 100 ミリ秒。
+#[cfg(target_os = "macos")]
+const STOP_TIMING: StopTiming = StopTiming {
+    grace: Duration::from_secs(10),
+    kill_wait: Duration::from_secs(5),
+    interval: Duration::from_millis(100),
+};
+
+/// stop の要求（ID とシグナルは Linux の stop と同じ検査・語彙。`--signal` 未指定は SIGTERM）。
+fn stop_request(args: &StopArgs) -> Result<(RuntimeId, RuntimeSignal), TraitError> {
+    let req = build_stop_request(args)?;
+    Ok((
+        runtime_id(req.id().as_str())?,
+        RuntimeSignal::new(req.signal().as_u8()).map_err(|_| unencodable())?,
+    ))
+}
+
+/// stop を保持役への kill・state の往復で組む（core の proxy の stop と同じ分け方。plugin の stop RPC は
+/// SIGKILL・猶予 0 しか受けないため使わない）。
+///
+/// 1. 停止の意図つきの kill（指定のシグナル）を起動の確認つきで送る。失敗はそのまま返す（停止済みは
+///    plugin の `FAILED_PRECONDITION`。Linux の stop と同じ）
+/// 2. 猶予まで state を照会し、stopped になれば成功
+/// 3. 猶予を過ぎたら意図つきの SIGKILL を送る（`FAILED_PRECONDITION` は直前に止まったとみなして次へ）
+/// 4. `kill_wait` まで照会し、stopped にならなければ `TIMEOUT` で失敗する
+///
+/// - 2〜4 は保持役を起動しない。途中で保持役が居なくなれば `NotSent` の失敗（`UNAVAILABLE`）で返し、停止を
+///   確かめられないので成功にしない。照会の失敗（`Unknown`・`Replied` を含む）も SIGKILL へ移らずそのまま返す
+/// - 上限: 各往復の期限（起動の確認 10 秒・中継 15 秒、各 2 試行まで）と猶予・`kill_wait` の和で有界
+/// - 記録: 結果を `vm_keeper_stop.<stopped_in_grace|stopped_after_kill|timed_out|failed>` で 1 件
+fn stop_relayed(
+    keeper: &Keeper,
+    recorder: &OpRecorder,
+    (id, signal): (RuntimeId, RuntimeSignal),
+    timing: StopTiming,
+) -> Result<(), Failed> {
+    let started = Instant::now();
+    let result = stop_steps(keeper, recorder, &id, signal, timing);
+    let label = match &result {
+        Ok(label) => *label,
+        Err(Failed::Relay(e)) if e.message() == STOP_TIMED_OUT => "timed_out",
+        Err(_) => "failed",
+    };
+    let name = format!("vm_keeper_stop.{label}");
+    record(recorder, &name, result.is_ok(), started.elapsed());
+    result.map(|_| ())
+}
+
+/// SIGKILL の後も `kill_wait` の内に止まらなかった（`TIMEOUT`）。
+const STOP_TIMED_OUT: &str = "the container did not stop after SIGKILL";
+
+/// [`stop_relayed`] の手順。成功は記録の名前（止まった段）を返す。
+fn stop_steps(
+    keeper: &Keeper,
+    recorder: &OpRecorder,
+    id: &RuntimeId,
+    signal: RuntimeSignal,
+    timing: StopTiming,
+) -> Result<&'static str, Failed> {
+    let kill = |signal| {
+        RuntimeRequest::Kill(KillBody {
+            id: id.clone(),
+            signal,
+            target: RuntimeKillTarget::Init,
+            stop_intent: true,
+        })
+    };
+    let state = RuntimeRequest::State(IdBody { id: id.clone() });
+    let any = Expect::AnyState;
+    let first = keeper.relay(&kill(signal), any, recorder, Spawn::Yes)?;
+    if first.state() == ContainerState::Stopped
+        || wait_stopped(keeper, &state, recorder, timing.grace, timing.interval)?
+    {
+        return Ok("stopped_in_grace");
+    }
+    let sigkill = RuntimeSignal::new(9).map_err(|_| Failed::Relay(unencodable()))?;
+    match keeper.relay(&kill(sigkill), any, recorder, Spawn::No) {
+        Ok(_) => {}
+        Err(Failed::Replied(e)) if e.code() == ErrorCode::FailedPrecondition => {}
+        Err(e) => return Err(e),
+    }
+    if wait_stopped(keeper, &state, recorder, timing.kill_wait, timing.interval)? {
+        return Ok("stopped_after_kill");
+    }
+    Err(Failed::Relay(TraitError::new(
+        ErrorCode::Timeout,
+        STOP_TIMED_OUT,
+    )))
+}
+
+/// `limit` まで `interval` ごとに state を照会し（保持役は起動しない）、stopped を見たら `true`、期限を過ぎたら
+/// `false`。少なくとも 1 回は照会する。照会の失敗はそのまま返す。
+fn wait_stopped(
+    keeper: &Keeper,
+    state: &RuntimeRequest,
+    recorder: &OpRecorder,
+    limit: Duration,
+    interval: Duration,
+) -> Result<bool, Failed> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let status = keeper.relay(state, Expect::AnyState, recorder, Spawn::No)?;
+        if status.state() == ContainerState::Stopped {
+            return Ok(true);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        std::thread::sleep(interval.min(left));
+    }
 }
 
 /// state の要求（ID は Linux の state と同じ `ContainerId` の検査を先に通す）。
@@ -456,8 +609,6 @@ fn record(recorder: &OpRecorder, name: &str, ok: bool, elapsed: Duration) {
 
 #[cfg(test)]
 mod tests {
-    use fandhe_container_core::traits::ContainerState;
-
     use super::*;
 
     fn rid(s: &str) -> RuntimeId {
@@ -735,6 +886,31 @@ mod tests {
         );
     }
 
+    /// stop の要求は Linux の stop と同じ検査・語彙で、`--signal` 未指定は SIGTERM（MAC-4・CLI-1）。
+    #[test]
+    fn mac4_cli1_2281_stop_request_maps_signal() {
+        let build = |id: &str, signal: Option<&str>| {
+            stop_request(&StopArgs {
+                id: id.to_owned(),
+                signal: signal.map(str::to_owned),
+            })
+        };
+        for (signal, want) in [(None, 15), (Some("KILL"), 9), (Some("SIGINT"), 2)] {
+            assert_eq!(
+                build("c1", signal),
+                Ok((rid("c1"), RuntimeSignal::new(want).expect("sig"))),
+                "{signal:?}"
+            );
+        }
+        for (id, signal) in [("c1", Some("BOGUS")), ("../c1", None)] {
+            assert_eq!(
+                build(id, signal).map_err(|e| e.code()),
+                Err(ErrorCode::InvalidArgument),
+                "{id} {signal:?}"
+            );
+        }
+    }
+
     /// state の応答は 4 つの形だけを core の状態へ写し（pid・終了コードを保つ）、別 ID・表せない組は `INTERNAL`
     /// （保持役から得られない値を作らない。MAC-4・CLI-1）。
     #[test]
@@ -862,7 +1038,9 @@ mod tests {
             Reason, Request, Response, encode_relay_reply,
         };
 
-        use super::super::super::args::{parse_global, parse_kill, parse_start, parse_state};
+        use super::super::super::args::{
+            parse_global, parse_kill, parse_start, parse_state, parse_stop,
+        };
         use super::*;
         use crate::test_root::{TestRoot, test_root_at};
 
@@ -876,6 +1054,14 @@ mod tests {
             GoneOnce,
             /// 中継を読んだ後、応答せずに閉じる（`Unknown`）。
             Hangup,
+            /// stop の相手。kill に稼働中、state に n 回まで稼働中・以後は停止済みを返す。
+            StopAfterStates(u32),
+            /// stop の相手。kill に稼働中、state に SIGKILL を受けるまで稼働中・以後は停止済みを返す。
+            StopOnSigkill,
+            /// stop の相手。kill に稼働中、state に別 ID の状態を返す（応答の食い違い）。
+            StateOfOther,
+            /// stop の相手。kill に稼働中を返した直後に listener を閉じて socket を消し、bind し直さない。
+            GoneAfterKill,
         }
 
         struct FakeKeeper {
@@ -922,10 +1108,11 @@ mod tests {
             let io = RpcTimeout::new(Duration::from_secs(5)).expect("timeout");
             let mut listener = Some(listener);
             let mut gone_once = mode == Mode::GoneOnce;
+            let mut gone_for_good = false;
             let mut got = Vec::new();
             while !stop.load(Ordering::SeqCst) {
                 let Some(l) = listener.as_ref() else {
-                    if marker.exists() {
+                    if !gone_for_good && marker.exists() {
                         listener = Some(UdsListener::bind(socket).expect("rebind"));
                     } else {
                         std::thread::sleep(Duration::from_millis(10));
@@ -958,7 +1145,15 @@ mod tests {
                         if mode == Mode::Hangup {
                             continue;
                         }
-                        encode_relay_reply(r.id, &Ok(answer(&r.request))).expect("encode")
+                        if mode == Mode::GoneAfterKill
+                            && matches!(r.request, RuntimeRequest::Kill(_))
+                        {
+                            // 応答を書く前に消す（受け付け済みの接続は残るので、次の接続だけが失敗する）。
+                            gone_for_good = true;
+                            listener = None;
+                            let _ = std::fs::remove_file(socket);
+                        }
+                        encode_relay_reply(r.id, &Ok(answer(mode, &got))).expect("encode")
                     }
                     other => panic!("unexpected request {other:?}"),
                 };
@@ -968,22 +1163,46 @@ mod tests {
             got
         }
 
-        /// start・state には稼働中（pid 42）、kill には停止済みを返す（plugin-macos の応答の形）。
-        fn answer(req: &RuntimeRequest) -> RuntimeResponse {
-            let (id, state, pid, exit_code) = match req {
-                RuntimeRequest::Start(IdBody { id }) | RuntimeRequest::State(IdBody { id }) => (
-                    id,
-                    RuntimeState::Running,
-                    std::num::NonZeroU32::new(42),
-                    None,
-                ),
-                RuntimeRequest::Kill(KillBody { id, .. }) => {
-                    (id, RuntimeState::Stopped, None, Some(137))
-                }
+        /// 受けた最後の要求（`got` の末尾）への応答。既定では start・state に稼働中（pid 42）、kill に停止済みを
+        /// 返す（plugin-macos の応答の形）。stop の相手の振る舞いは [`Mode`] のとおり。
+        fn answer(mode: Mode, got: &[RuntimeRequest]) -> RuntimeResponse {
+            let req = got.last().expect("request");
+            let stop_mode = matches!(
+                mode,
+                Mode::StopAfterStates(_)
+                    | Mode::StopOnSigkill
+                    | Mode::StateOfOther
+                    | Mode::GoneAfterKill
+            );
+            let (id, stopped) = match req {
+                RuntimeRequest::Start(IdBody { id }) => (id.clone(), false),
+                RuntimeRequest::Kill(KillBody { id, .. }) => (id.clone(), !stop_mode),
+                RuntimeRequest::State(IdBody { id }) => match mode {
+                    Mode::StopAfterStates(n) => {
+                        let states = got
+                            .iter()
+                            .filter(|r| matches!(r, RuntimeRequest::State(_)))
+                            .count();
+                        (id.clone(), states > usize::try_from(n).expect("n"))
+                    }
+                    Mode::StopOnSigkill => {
+                        let killed = got
+                            .iter()
+                            .any(|r| matches!(r, RuntimeRequest::Kill(k) if k.signal.get() == 9));
+                        (id.clone(), killed)
+                    }
+                    Mode::StateOfOther => (rid("other"), false),
+                    _ => (id.clone(), false),
+                },
                 other => panic!("unexpected relay {other:?}"),
             };
+            let (state, pid, exit_code) = if stopped {
+                (RuntimeState::Stopped, None, Some(137))
+            } else {
+                (RuntimeState::Running, std::num::NonZeroU32::new(42), None)
+            };
             RuntimeResponse::Status(StatusBody {
-                id: id.clone(),
+                id,
                 state,
                 pid,
                 exit_code,
@@ -994,6 +1213,8 @@ mod tests {
         struct Scene {
             dir: TestRoot,
             exe: PathBuf,
+            /// `stop` の時間（既定は猶予・SIGKILL の後の待ちとも 30 秒、照会の間隔 10 ミリ秒）。
+            stop: StopTiming,
         }
 
         impl Scene {
@@ -1008,7 +1229,12 @@ mod tests {
                     .expect("script");
                 std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))
                     .expect("chmod");
-                Self { dir, exe }
+                let stop = StopTiming {
+                    grace: Duration::from_secs(30),
+                    kill_wait: Duration::from_secs(30),
+                    interval: Duration::from_millis(10),
+                };
+                Self { dir, exe, stop }
             }
 
             /// 起動役が呼ばれた印（試験の実行ファイルが呼ばれるたびに 1 行足す）。
@@ -1027,7 +1253,7 @@ mod tests {
                 self.dir.join("ops.jsonl")
             }
 
-            /// `start` / `kill` / `state` の引数を解析し、本番の手順で中継する（終了コードの写し方は本番の入口と同じ）。
+            /// `start` / `stop` / `kill` / `state` の引数を解析し、本番の手順で中継する（終了コードの写し方は本番の入口と同じ）。
             fn run(&self, argv: &[&str]) -> CliExit {
                 let (global, rest) = self.global(argv);
                 let (cmd, args) = rest.split_first().expect("command");
@@ -1043,6 +1269,15 @@ mod tests {
                         let build = || start_request(&a);
                         let r = run_with(&global, "start", build, single(none), backend, exe, log);
                         lifecycle_exit(LifecycleOp::Start, r)
+                    }
+                    Some("stop") => {
+                        let a = parse_stop(args).expect("stop args");
+                        let build = || stop_request(&a);
+                        let body = |k: &Keeper, rec: &OpRecorder, req| {
+                            stop_relayed(k, rec, req, self.stop)
+                        };
+                        let r = run_with(&global, "kill", build, body, backend, exe, log);
+                        lifecycle_exit(LifecycleOp::Kill, r)
                     }
                     Some("kill") => {
                         let a = parse_kill(args).expect("kill args");
@@ -1068,6 +1303,20 @@ mod tests {
                 }
             }
 
+            /// op ログの `op_stats` の行を `"<op>",success,failure,count` の形で並べる（時間の値は落とす）。
+            fn ops(&self) -> Vec<String> {
+                let log = std::fs::read_to_string(self.op_log()).expect("op log");
+                log.lines()
+                    .filter_map(|l| l.strip_prefix("{\"event\":\"op_stats\",\"op\":"))
+                    .filter_map(|l| l.split_once(",\"min_us\":").map(|(head, _)| head))
+                    .map(|l| {
+                        l.replace("\"success\":", "")
+                            .replace("\"failure\":", "")
+                            .replace("\"count\":", "")
+                    })
+                    .collect()
+            }
+
             fn keeper(&self, mode: Mode) -> FakeKeeper {
                 let (global, _) = self.global(&[]);
                 let base = keeper_base(&global).expect("keeper base");
@@ -1083,6 +1332,151 @@ mod tests {
                 target: RuntimeKillTarget::Init,
                 stop_intent: false,
             })
+        }
+
+        /// stop が送る停止の意図つきの kill。
+        fn stop_kill(signal: u8) -> RuntimeRequest {
+            RuntimeRequest::Kill(KillBody {
+                id: rid("c1"),
+                signal: RuntimeSignal::new(signal).expect("sig"),
+                target: RuntimeKillTarget::Init,
+                stop_intent: true,
+            })
+        }
+
+        fn state_of(id: &str) -> RuntimeRequest {
+            RuntimeRequest::State(IdBody { id: rid(id) })
+        }
+
+        /// 猶予の内に止まれば SIGKILL を送らず成功する。指定のシグナルを停止の意図つきで送り、state を止まるまで
+        /// 照会する。op ログは中継の試行ごとの結果と `vm_keeper_stop.stopped_in_grace` を残す（MAC-4・CLI-1）。
+        #[test]
+        fn mac4_cli1_2281_stop_within_grace() {
+            let scene = Scene::new("stopok");
+            let keeper = scene.keeper(Mode::StopAfterStates(2));
+            let exit = scene.run(&["stop", "c1", "--signal", "INT"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            let state = state_of("c1");
+            assert_eq!(
+                keeper.finish(),
+                [stop_kill(2), state.clone(), state.clone(), state]
+            );
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"kill\",1,0,1",
+                    "\"vm_keeper_ensure\",1,0,1",
+                    "\"vm_keeper_relay.kill.ok\",1,0,1",
+                    "\"vm_keeper_relay.state.ok\",3,0,3",
+                    "\"vm_keeper_stop.stopped_in_grace\",1,0,1",
+                ]
+            );
+        }
+
+        /// 猶予を過ぎたら停止の意図つきの SIGKILL を送り、止まるのを確かめて成功する（猶予 0 で時間に頼らない）。
+        #[test]
+        fn mac4_cli1_2281_stop_escalates_to_sigkill() {
+            let mut scene = Scene::new("stopkill");
+            scene.stop.grace = Duration::ZERO;
+            let keeper = scene.keeper(Mode::StopOnSigkill);
+            let exit = scene.run(&["stop", "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            assert_eq!(
+                keeper.finish(),
+                [stop_kill(15), state_of("c1"), stop_kill(9), state_of("c1")]
+            );
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"kill\",1,0,1",
+                    "\"vm_keeper_ensure\",1,0,1",
+                    "\"vm_keeper_relay.kill.ok\",2,0,2",
+                    "\"vm_keeper_relay.state.ok\",2,0,2",
+                    "\"vm_keeper_stop.stopped_after_kill\",1,0,1",
+                ]
+            );
+        }
+
+        /// SIGKILL の後も止まらなければ成功にせず `TIMEOUT` で失敗する（待ち 0 で時間に頼らない）。
+        #[test]
+        fn mac4_cli1_2281_stop_timeout_after_sigkill_fails() {
+            let mut scene = Scene::new("stopto");
+            scene.stop.grace = Duration::ZERO;
+            scene.stop.kill_wait = Duration::ZERO;
+            let keeper = scene.keeper(Mode::StopAfterStates(u32::MAX));
+            let exit = scene.run(&["stop", "c1"]);
+            assert_eq!(
+                keeper.finish(),
+                [stop_kill(15), state_of("c1"), stop_kill(9), state_of("c1")]
+            );
+            let CliExit::Runtime(e) = exit else {
+                panic!("a container that did not stop must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.op(), e.code(), e.message()),
+                (LifecycleOp::Kill, ErrorCode::Timeout, STOP_TIMED_OUT)
+            );
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"kill\",0,1,1",
+                    "\"vm_keeper_ensure\",1,0,1",
+                    "\"vm_keeper_relay.kill.ok\",2,0,2",
+                    "\"vm_keeper_relay.state.ok\",2,0,2",
+                    "\"vm_keeper_stop.timed_out\",0,1,1",
+                ]
+            );
+        }
+
+        /// 照会の応答が別 ID なら、止まったと読まず SIGKILL も送らずに `INTERNAL` で失敗する。
+        #[test]
+        fn mac4_cli1_2281_stop_mismatched_state_fails() {
+            let scene = Scene::new("stopmis");
+            let keeper = scene.keeper(Mode::StateOfOther);
+            let exit = scene.run(&["stop", "c1"]);
+            assert_eq!(keeper.finish(), [stop_kill(15), state_of("c1")]);
+            let CliExit::Runtime(e) = exit else {
+                panic!("a mismatched reply must fail: {exit:?}");
+            };
+            assert_eq!((e.op(), e.code()), (LifecycleOp::Kill, ErrorCode::Internal));
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"kill\",0,1,1",
+                    "\"vm_keeper_ensure\",1,0,1",
+                    "\"vm_keeper_relay.kill.ok\",1,0,1",
+                    "\"vm_keeper_relay.state.mismatch\",0,1,1",
+                    "\"vm_keeper_stop.failed\",0,1,1",
+                ]
+            );
+        }
+
+        /// 照会の途中で保持役が居なくなれば起動し直さず（起動役を呼ばない）、止まったと確かめられないので
+        /// `UNAVAILABLE` で失敗する。照会は `NotSent` の 1 回のやり直しまで。
+        #[test]
+        fn mac4_cli1_2281_stop_keeper_gone_midway_fails() {
+            let scene = Scene::new("stopgone");
+            let keeper = scene.keeper(Mode::GoneAfterKill);
+            let exit = scene.run(&["stop", "c1"]);
+            assert_eq!(keeper.finish(), [stop_kill(15)]);
+            assert!(!scene.marker().exists(), "the keeper must not be spawned");
+            let CliExit::Runtime(e) = exit else {
+                panic!("a stop that lost the keeper must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.op(), e.code()),
+                (LifecycleOp::Kill, ErrorCode::Unavailable)
+            );
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"kill\",0,1,1",
+                    "\"vm_keeper_ensure\",1,0,1",
+                    "\"vm_keeper_relay.kill.ok\",1,0,1",
+                    "\"vm_keeper_relay.state.not_sent\",0,2,2",
+                    "\"vm_keeper_stop.failed\",0,1,1",
+                ]
+            );
         }
 
         /// start と kill が 1 回ずつ保持役へ届き、成功（出力なし・終了コード 0）で終わる。起動役は呼ばない

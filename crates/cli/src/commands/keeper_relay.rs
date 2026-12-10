@@ -1,18 +1,19 @@
-//! macOS の `create`・`start`・`stop`・`kill`・`state` を VM 保持役（`<--root>/@vm-keeper`）へ中継する（設計 4.4 の B。MAC-4・CLI-1）。
+//! macOS の `create`・`start`・`stop`・`kill`・`state`・`delete` を VM 保持役（`<--root>/@vm-keeper`）へ中継する（設計 4.4 の B。MAC-4・CLI-1）。
 //!
 //! - 手順: 要求の検証 → plugin の検証と死活確認 → 保持役の起動か確認 → 中継 → 応答の ID・種別・状態の照合
 //! - create: 所属の登録 → bundle の配置（`keeper_bundle`）→ 起動しない中継。片付けは作られていないと確かな
 //!   失敗だけで、ほかは bundle と登録を残す（[`create_cleanup`]）
+//! - delete: 中継の成功か plugin の `NOT_FOUND` を見てから bundle を消し、登録を外す（[`delete_relayed`]）。
+//!   create が残した物もここで回収する
 //! - 再送: 要求を受けていないと確かな `RelayError::NotSent` だけ、起動の確認から 1 回やり直す。`Unknown`・`Replied` は再送しない
 //! - 計測（REPAIR-4）: 起動の確認は `vm_keeper_ensure`、中継は試行ごとに `vm_keeper_relay.<種類>.<結果>`、
-//!   create は `vm_keeper_register`・`vm_keeper_create_cleanup.<段>`、stop は `vm_keeper_stop.<結果>`、コマンド全体を 1 件。
-//!   照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
+//!   create は `vm_keeper_register`・`vm_keeper_create_cleanup.<段>`、delete は `vm_keeper_delete_cleanup.<段>`、
+//!   stop は `vm_keeper_stop.<結果>`、コマンド全体を 1 件。照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
 //! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒、最大 2 試行。登録・解除は各 5 秒。stop は猶予と SIGKILL の後の
-//!   待ちを足した分で有界（[`stop_relayed`]）。実 VM で未計測（#5322）
-//! - state: `bundle`・`annotations` を得られない間は成功にせず `UNIMPLEMENTED`、失敗は固定文言
-//! - 試験: 本番の入口は macOS だけ。本体 [`run_with`] は unix で組み、偽の保持役の socket で CLI の引数から通す
-//! - 未配線: delete は従来どおり `plugin_backend::unavailable` で止まり、create の登録と bundle が残る
-//!   （設計は docs/design/macos-shared-vm.md「3 本目の記録（create と所属の登録）」）
+//!   待ちを足した分で有界（[`stop_relayed`]）。create・delete は同じ ID のロックを最大 60 秒待つ（[`IdLock`]）。
+//!   実 VM で未計測（#5322）
+//! - state は `bundle`・`annotations` を得られない間 `UNIMPLEMENTED`。本体 [`run_with`] は unix で組み、偽の保持役で試す
+//! - 設計: docs/design/macos-shared-vm.md「3 本目の記録（create と所属の登録）」「3 本目の記録（delete と回収）」
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -24,23 +25,23 @@ use fandhe_container_core::traits::{
     ContainerId, ContainerState, ContainerStatus, ErrorCode, KillTarget, TraitError,
 };
 use fandhe_container_plugin::runtime_rpc::{
-    CreateBody, IdBody, KillBody, RuntimeAnnotations, RuntimeBundle, RuntimeId, RuntimeKillTarget,
-    RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
+    CreateBody, DeleteBody, IdBody, KillBody, RuntimeAnnotations, RuntimeBundle, RuntimeId,
+    RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
 };
 use fandhe_container_supervisor::vm_keeper::client::{
     ENSURE_RUNNING_TIMEOUT_DEFAULT, KeeperClient, RelayError, spawn_keeper,
 };
-use fandhe_container_supervisor::vm_keeper::protocol::{NOT_RELAYED, relay_kind};
+use fandhe_container_supervisor::vm_keeper::protocol::{NOT_RELAYED, Reason, relay_kind};
 
 use super::CliExit;
 use super::args::{
-    CreateArgs, CreateOptionArgs, GlobalArgs, KillArgs, StartArgs, StateArgs, StopArgs,
+    CreateArgs, CreateOptionArgs, DeleteArgs, GlobalArgs, KillArgs, StartArgs, StateArgs, StopArgs,
 };
 use super::create_start::{
     build_audit_policy, build_create_request, build_start_request, export_ops,
 };
 use super::keeper_bundle;
-use super::stop_delete::{build_kill_request, build_stop_request};
+use super::stop_delete::{build_delete_request, build_kill_request, build_stop_request};
 
 /// 状態ルートの下の保持役の基準ディレクトリ名（`ContainerId` に使えない `@` で始め、状態ストアの一覧に混ざらない）。
 const KEEPER_DIR_NAME: &str = "@vm-keeper";
@@ -49,6 +50,15 @@ const KEEPER_DIR_NAME: &str = "@vm-keeper";
 const KEEPER_FILE_NAME: &str = "fandhe-container-vm-keeper";
 /// 中継の試行回数の上限（初回 + `NotSent` のやり直し 1 回）。
 const RELAY_ATTEMPTS: u32 = 2;
+/// 保持役の基準ディレクトリの下の、ID ごとのロックの置き場（保持役の使う名前と重ならない）。
+const ID_LOCKS_DIR_NAME: &str = "cli-id-locks";
+/// ID のロックの待ちの上限。相手の delete の有界な所要（中継 2 試行 50 秒 + 解除 5 秒）を覆う。
+/// create の複製は時間で有界でないため、長い複製の間は `TIMEOUT` で返る。
+const ID_LOCK_WAIT: Duration = Duration::from_secs(60);
+/// ID のロックの取り直しの間隔。
+const ID_LOCK_POLL: Duration = Duration::from_millis(5);
+/// ID のロックの待ちの期限切れの文言。
+const ID_LOCK_BUSY: &str = "another create or delete of this container is still in progress";
 
 /// 中継の後に期待する応答の状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +69,8 @@ enum Expect {
     AnyState,
     /// create: 作成済みだけ受ける（plugin-macos の create は成功で created を返す）。
     Created,
+    /// delete: 同じ ID の `Deleted` だけ受ける（状態を持たない応答）。
+    Deleted,
 }
 
 /// 本番入口の macOS の `start`（成功時は何も出さない。OCI の start 互換）。
@@ -98,12 +110,8 @@ pub(super) fn run_state(global: &GlobalArgs, args: &StateArgs) -> CliExit {
     ))
 }
 
-/// 本番入口の macOS の `create`（成功時は何も出さない）。手順は [`create_relayed`]。
-///
-/// 回収（delete の中継）が入るまで `commands::run_to` からは呼ばない（登録が溜まり以後の create を断るため。
-/// 設計書「3 本目の記録」）。開くときは `run_to` の `Command::Create` の振り分けをここへ向ける。
+/// 本番入口の macOS の `create`（成功時は何も出さない）。手順は [`create_relayed`]、回収は [`run_delete`]。
 #[cfg(target_os = "macos")]
-#[allow(dead_code, reason = "delete の中継と同じ本で本番の入口へつなぐ")]
 pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
     let r = run(
         global,
@@ -112,6 +120,105 @@ pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
         create_relayed,
     );
     lifecycle_exit(LifecycleOp::Create, r)
+}
+
+/// 本番入口の macOS の `delete`（成功時は何も出さない）。手順は [`delete_relayed`]。
+#[cfg(target_os = "macos")]
+pub(super) fn run_delete(global: &GlobalArgs, args: &DeleteArgs) -> CliExit {
+    let r = run(global, "delete", || delete_request(args), delete_relayed);
+    lifecycle_exit(LifecycleOp::Delete, r)
+}
+
+/// 保持役の socket が無い（接続の `NOT_FOUND`）ことの文言。コンテナの `NOT_FOUND` と取り違えないよう `UNAVAILABLE` で返す。
+const KEEPER_NOT_RUNNING: &str = "the vm keeper is not running";
+
+/// 保持役の経路の delete は `--image-root` を受けない（create がイメージを受けず、外す参照が無い）。
+const DELETE_IMAGE_ROOT_UNSUPPORTED: &str =
+    "delete --image-root is not supported through the vm keeper yet";
+
+/// delete の片付けが bundle の削除で止まったときの添え文（登録も残る）。
+const CLEANUP_LEFT_BOTH: &str = "cleanup left the placed bundle and the registration behind";
+
+/// delete の片付けが登録の解除で止まったときの添え文。
+const CLEANUP_LEFT_REGISTRATION: &str = "cleanup left the registration behind";
+
+/// delete の要求（ID は Linux の delete と同じ検査を先に通し、`--image-root` の指定は後で `UNIMPLEMENTED`）。
+fn delete_request(args: &DeleteArgs) -> Result<(ContainerId, RuntimeRequest), TraitError> {
+    let req = build_delete_request(args)?;
+    if args.image_root.is_some() {
+        return Err(TraitError::new(
+            ErrorCode::Unimplemented,
+            DELETE_IMAGE_ROOT_UNSUPPORTED,
+        ));
+    }
+    let body = DeleteBody {
+        id: runtime_id(req.id().as_str())?,
+        force: req.force(),
+    };
+    Ok((req.id().clone(), RuntimeRequest::Delete(body)))
+}
+
+/// delete を起動の確認つきで中継し、plugin がコンテナを持たないと確かめてから bundle を消し、登録を外す。
+///
+/// - 片付けへ進む: 中継の成功か、plugin の `NOT_FOUND`（create の失敗・保持役の入れ替わりで残った物の回収）。
+///   ほかの失敗（`Unknown`・照合の外れを含む）は何も消さずに返す
+/// - 排他: 同じ ID の create・delete とは [`IdLock`] で直列にする（並行する delete が新しい世代を消さない）
+/// - 順序: bundle → 登録。登録が ID の排他を持つので、bundle が消えるまで同じ ID の create を通さない
+/// - 戻り値: plugin の `NOT_FOUND` で消す物も無ければその `NOT_FOUND`。片付けの失敗はその段のエラーに残した物を添える
+/// - 記録: `vm_keeper_delete_cleanup.<remove|unregister>`、進まなければ `.kept.<relay|replied|unsure>`（失敗）
+fn delete_relayed(
+    keeper: &Keeper,
+    recorder: &OpRecorder,
+    (id, req): (ContainerId, RuntimeRequest),
+) -> Result<(), Failed> {
+    let _lock = IdLock::acquire(&keeper.base, &id, ID_LOCK_WAIT).map_err(Failed::Relay)?;
+    let relayed = Instant::now();
+    let missing = match keeper.relay(&req, Expect::Deleted, recorder, Spawn::Yes) {
+        Ok(_) => None,
+        // 保持役自身は `NOT_FOUND` を答えない（`NOT_RELAYED` は別の code）ので、plugin の答え。
+        Err(Failed::Replied(e)) if e.code() == ErrorCode::NotFound => Some(e),
+        Err(failed) => {
+            let why = match failed {
+                Failed::Replied(_) => "replied",
+                Failed::Unsure(_) => "unsure",
+                Failed::Setup(_) | Failed::Relay(_) => "relay",
+            };
+            let name = format!("vm_keeper_delete_cleanup.kept.{why}");
+            record(recorder, &name, false, relayed.elapsed());
+            return Err(failed);
+        }
+    };
+    let started = Instant::now();
+    let removed = keeper_bundle::remove_placed(keeper.client.share_root(), &id);
+    record(
+        recorder,
+        "vm_keeper_delete_cleanup.remove",
+        removed.is_ok(),
+        started.elapsed(),
+    );
+    let removed = removed.map_err(|e| append(Failed::Relay(e), CLEANUP_LEFT_BOTH))?;
+    let started = Instant::now();
+    let unregistered = match keeper.client.unregister(&id) {
+        Ok(r) if r.reason == Reason::NotRegistered => Ok(false),
+        Ok(r) => r.into_result().map(|()| true),
+        // 登録の解除の `NOT_FOUND` は `NotRegistered` だけで、ここは接続先の socket が無い。
+        Err(e) if e.code() == ErrorCode::NotFound => {
+            Err(TraitError::new(ErrorCode::Unavailable, KEEPER_NOT_RUNNING))
+        }
+        Err(e) => Err(e),
+    };
+    record(
+        recorder,
+        "vm_keeper_delete_cleanup.unregister",
+        unregistered.is_ok(),
+        started.elapsed(),
+    );
+    let unregistered =
+        unregistered.map_err(|e| append(Failed::Relay(e), CLEANUP_LEFT_REGISTRATION))?;
+    match missing {
+        Some(e) if !removed && !unregistered => Err(Failed::Replied(e)),
+        _ => Ok(()),
+    }
 }
 
 /// create の中継の材料（検証済みの ID と、読んだ bundle）。
@@ -135,7 +242,11 @@ fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, Tra
     let named = super::create_network::check_network_options(&args.options.network, || {
         Ok(super::create_network::PublishPrivilege::Rootless)
     })?;
-    super::create_options::document_of(&args.options, None)?;
+    // `-p` の形式は上で検査済み。`with_publish` は pasta の記録を要し、記録なしの文書では正しい `-p` も
+    // 断られるため、`-p` を除いた指定で文書の形式だけを確かめる。
+    let mut rest = args.options.clone();
+    rest.network.publish.clear();
+    super::create_options::document_of(&rest, None)?;
     super::create_pasta::decide(
         global.pasta.as_ref(),
         named.is_some(),
@@ -157,12 +268,14 @@ fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, Tra
 
 /// create を保持役へ中継する。順序は 所属の登録 → bundle の配置 → 中継（設計書「3 本目の記録」）。
 ///
+/// - 排他: 起動の確認の前から片付けの後まで [`IdLock`] を持つ
 /// - 登録の失敗（衝突・不明を含む）は何も片付けずに返す（他の create の登録・bundle を消さない）
 /// - 中継は起動しない（`Spawn::No`）。登録の後に保持役が入れ替わったら、登録の無い保持役へ Create を通さない
 ///   （居なければ `NotSent`、別の CLI が起こした保持役なら登録の照合で断られる）
 /// - 配置・中継の失敗の片付けは [`create_cleanup`] が判定する
 /// - 記録: 登録を `vm_keeper_register`、片付けを段ごとに
 fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> Result<(), Failed> {
+    let _lock = IdLock::acquire(&keeper.base, &plan.id, ID_LOCK_WAIT).map_err(Failed::Relay)?;
     ensure_keeper(&keeper.client, &keeper.exe, &keeper.base, recorder).map_err(Failed::Relay)?;
     let started = Instant::now();
     let registered = keeper
@@ -354,6 +467,71 @@ fn single(
     }
 }
 
+/// 同じ ID の create・delete をプロセスをまたいで直列にするロック（`<基準ディレクトリ>/cli-id-locks/<ID>` の flock）。
+///
+/// - 範囲: create は登録の前から片付けの後まで、delete は中継の前から登録の解除の後まで持つ。持つのは 1 つだけで、
+///   保持役はこのロックを取らないため、待ちは輪にならない（持つ間の保持役との通信はそれぞれ期限つき）
+/// - 信頼: 置き場は `KeeperClient::new` が確かめた 0700 の基準ディレクトリの下（同じ UID の CLI だけが触る）
+/// - 解放: drop で明示 unlock。プロセスの終了でもカーネルが外す。起動役の子は exec で fd（O_CLOEXEC）を閉じる
+/// - 大文字小文字だけが違う ID は、区別しない FS では同じファイルを共有する（直列が増えるだけ）
+// ponytail: ロックファイルは消さない（ID ごとに 0 バイトが残る）。消すなら unlink 後に取り直したファイルとの照合が要る。
+struct IdLock(std::fs::File);
+
+impl IdLock {
+    /// `wait` まで取得を繰り返す。
+    ///
+    /// - エラー: 期限切れは `TIMEOUT`（[`ID_LOCK_BUSY`]）。置き場を作れない・開けない・種別の違いは `INTERNAL`
+    fn acquire(base: &Path, id: &ContainerId, wait: Duration) -> Result<Self, TraitError> {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let internal = || {
+            TraitError::new(
+                ErrorCode::Internal,
+                "the container lock in the vm keeper directory could not be opened",
+            )
+        };
+        let dir = base.join(ID_LOCKS_DIR_NAME);
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(internal()),
+        }
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Err(internal());
+        }
+        // 非ブロッキングで開き、FIFO 等への差し替えで open が止まらないようにする（REPAIR-5）。
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(keeper_bundle::O_NONBLOCK)
+            .open(dir.join(id.as_str()))
+            .map_err(|_| internal())?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(internal());
+        }
+        let deadline = Instant::now().checked_add(wait).ok_or_else(internal)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(ID_LOCK_POLL);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(TraitError::new(ErrorCode::Timeout, ID_LOCK_BUSY));
+                }
+                Err(std::fs::TryLockError::Error(_)) => return Err(internal()),
+            }
+        }
+    }
+}
+
+impl Drop for IdLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// 保持役の窓口（基準ディレクトリ・クライアント・起動に使う実行ファイル）。
 struct Keeper {
     base: PathBuf,
@@ -402,9 +580,9 @@ impl Keeper {
         .map_err(|e| match (replied, spawn) {
             (true, _) => Failed::Replied(e),
             _ if unsure => Failed::Unsure(e),
-            (false, Spawn::No) if e.code() == ErrorCode::NotFound => Failed::Relay(
-                TraitError::new(ErrorCode::Unavailable, "the vm keeper is not running"),
-            ),
+            (false, Spawn::No) if e.code() == ErrorCode::NotFound => {
+                Failed::Relay(TraitError::new(ErrorCode::Unavailable, KEEPER_NOT_RUNNING))
+            }
             (false, _) => Failed::Relay(e),
         })
     }
@@ -440,7 +618,7 @@ impl Failed {
     }
 }
 
-/// start・kill の終了コード（core の `OciRuntimeError` の op つきの形）。
+/// create・start・kill・delete の終了コード（core の `OciRuntimeError` の op つきの形）。
 fn lifecycle_exit(op: LifecycleOp, r: Result<(), Failed>) -> CliExit {
     match r {
         Ok(()) => CliExit::Success,
@@ -774,7 +952,7 @@ fn relay_failure(e: RelayError) -> TraitError {
     }
 }
 
-/// 応答が要求と同じ ID の状態で、期待する状態と矛盾しないことを確かめ、core の状態へ写す（種別は `relay` が照合済み）。
+/// 応答が要求と同じ ID の状態（delete は `Deleted`）で、期待する状態と矛盾しないことを確かめ、core の状態へ写す（種別は `relay` が照合済み）。
 fn check_reply(
     req: &RuntimeRequest,
     expect: Expect,
@@ -784,12 +962,21 @@ fn check_reply(
         RuntimeRequest::Create(CreateBody { id, .. })
         | RuntimeRequest::Start(IdBody { id })
         | RuntimeRequest::State(IdBody { id })
-        | RuntimeRequest::Kill(KillBody { id, .. }) => id,
+        | RuntimeRequest::Kill(KillBody { id, .. })
+        | RuntimeRequest::Delete(DeleteBody { id, .. }) => id,
         _ => return Err(mismatch()),
     };
     match resp {
         RuntimeResponse::Status(body) if body.id.as_str() == want.as_str() => {
             status_from_body(body, expect).ok_or_else(mismatch)
+        }
+        // delete の応答は状態を持たない。呼び出し側は返す値を使わない。
+        RuntimeResponse::Deleted(IdBody { id })
+            if expect == Expect::Deleted && id.as_str() == want.as_str() =>
+        {
+            ContainerId::new(id.as_str())
+                .map(|id| ContainerStatus::stopped(id, None))
+                .map_err(|_| mismatch())
         }
         _ => Err(mismatch()),
     }
@@ -810,6 +997,7 @@ fn status_from_body(body: StatusBody, expect: Expect) -> Option<ContainerStatus>
         Expect::AnyState => true,
         Expect::Running => body.state == RuntimeState::Running,
         Expect::Created => body.state == RuntimeState::Created,
+        Expect::Deleted => false,
     };
     expected.then_some(status)
 }
@@ -1264,7 +1452,8 @@ mod tests {
         };
 
         use super::super::super::args::{
-            parse_create, parse_global, parse_kill, parse_start, parse_state, parse_stop,
+            parse_create, parse_delete, parse_global, parse_kill, parse_start, parse_state,
+            parse_stop,
         };
         use super::*;
         use crate::test_root::{TestRoot, test_root_at};
@@ -1279,8 +1468,8 @@ mod tests {
             GoneAtStatus(u32),
             /// 登録に `AlreadyRegistered` を返す（ほかは `Answer`）。
             RegisterTaken,
-            /// create の中継に `FAILED_PRECONDITION` の失敗をこの文言で返す（`Replied`）。
-            /// `unregister_fails` なら登録の解除に `NotRegistered` を返す（片付けの失敗）。
+            /// create の中継に `FAILED_PRECONDITION` の失敗をこの文言で返す（`Replied`）。plugin は作っていないので
+            /// delete には `NOT_FOUND` を返す。`unregister_fails` なら登録の解除に `NotRegistered` を返す（片付けの失敗）。
             CreateRefused {
                 message: &'static str,
                 unregister_fails: bool,
@@ -1289,6 +1478,8 @@ mod tests {
             GoneAfterRegister,
             /// 中継を読んだ後、応答せずに閉じる（`Unknown`）。
             Hangup,
+            /// delete の中継にこの code の失敗を `plugin backend call failed with <CODE>` の形で返す（`Replied`）。
+            DeleteRefused(ErrorCode, &'static str),
             /// stop の相手。kill に稼働中、state に n 回まで稼働中・以後は停止済みを返す。
             StopAfterStates(u32),
             /// stop の相手。kill に稼働中、state に SIGKILL を受けるまで稼働中・以後は停止済みを返す。
@@ -1297,6 +1488,8 @@ mod tests {
             StateOfOther,
             /// stop の相手。kill に稼働中を返した直後に listener を閉じて socket を消し、bind し直さない。
             GoneAfterKill,
+            /// delete に答えた直後に listener を閉じて socket を消し、bind し直さない（登録の解除が届かない）。
+            GoneAfterDelete,
         }
 
         struct FakeKeeper {
@@ -1309,16 +1502,20 @@ mod tests {
         struct Served {
             relays: Vec<RuntimeRequest>,
             registry: Vec<Request>,
+            /// 登録・解除・Create・Delete を受けた時点で、その ID の [`IdLock`] が握られていたか（受けた順）。
+            held: Vec<bool>,
         }
 
         impl FakeKeeper {
-            fn start(socket: PathBuf, marker: PathBuf, mode: Mode) -> Self {
+            /// `base` は CLI の [`IdLock`] の置き場の基準（`keeper_base`）。
+            fn start(socket: PathBuf, marker: PathBuf, mode: Mode, base: PathBuf) -> Self {
                 let _ = std::fs::remove_file(&socket);
                 let listener = UdsListener::bind(&socket).expect("bind");
                 let stop = Arc::new(AtomicBool::new(false));
                 let flag = Arc::clone(&stop);
-                let thread =
-                    std::thread::spawn(move || serve(listener, &socket, &marker, mode, &flag));
+                let thread = std::thread::spawn(move || {
+                    serve(listener, &socket, &marker, &base, mode, &flag)
+                });
                 Self {
                     stop,
                     thread: Some(thread),
@@ -1349,6 +1546,7 @@ mod tests {
             listener: UdsListener,
             socket: &Path,
             marker: &Path,
+            base: &Path,
             mode: Mode,
             stop: &AtomicBool,
         ) -> Served {
@@ -1358,6 +1556,13 @@ mod tests {
             let mut gone_for_good = false;
             let mut got = Vec::new();
             let mut registry = Vec::new();
+            let mut registered = std::collections::HashSet::new();
+            let mut held = Vec::new();
+            // 同じ ID のロックを待ち 0 で試し、取れなければ（`TIMEOUT`）握られている。
+            let probe = |id: &str| {
+                let id = ContainerId::new(id).expect("id");
+                matches!(IdLock::acquire(base, &id, Duration::ZERO), Err(e) if e.code() == ErrorCode::Timeout)
+            };
             while !stop.load(Ordering::SeqCst) {
                 let Some(l) = listener.as_ref() else {
                     if !gone_for_good && marker.exists() {
@@ -1390,13 +1595,23 @@ mod tests {
                         .encode()
                     }
                     Request::Relay(r) => {
+                        match &r.request {
+                            RuntimeRequest::Create(CreateBody { id, .. })
+                            | RuntimeRequest::Delete(DeleteBody { id, .. }) => {
+                                held.push(probe(id.as_str()));
+                            }
+                            _ => {}
+                        }
                         got.push(r.request.clone());
                         if mode == Mode::Hangup {
                             continue;
                         }
-                        if mode == Mode::GoneAfterKill
-                            && matches!(r.request, RuntimeRequest::Kill(_))
-                        {
+                        let gone = match r.request {
+                            RuntimeRequest::Kill(_) => mode == Mode::GoneAfterKill,
+                            RuntimeRequest::Delete(_) => mode == Mode::GoneAfterDelete,
+                            _ => false,
+                        };
+                        if gone {
                             // 応答を書く前に消す（受け付け済みの接続は残るので、次の接続だけが失敗する）。
                             gone_for_good = true;
                             listener = None;
@@ -1406,11 +1621,25 @@ mod tests {
                             (Mode::CreateRefused { message, .. }, RuntimeRequest::Create(_)) => {
                                 Err(TraitError::new(ErrorCode::FailedPrecondition, message))
                             }
+                            (Mode::CreateRefused { .. }, RuntimeRequest::Delete(_)) => {
+                                Err(TraitError::new(ErrorCode::NotFound, PLUGIN_NOT_FOUND))
+                            }
+                            (Mode::DeleteRefused(code, message), RuntimeRequest::Delete(_)) => {
+                                Err(TraitError::new(code, message))
+                            }
                             _ => Ok(answer(mode, &got)),
                         };
                         encode_relay_reply(r.id, &reply).expect("encode")
                     }
                     req @ (Request::Register(_) | Request::Unregister(_)) => {
+                        if let Request::Register(id) | Request::Unregister(id) = &req {
+                            held.push(probe(id.as_str()));
+                        }
+                        let known = match &req {
+                            Request::Register(id) => !registered.insert(id.clone()),
+                            Request::Unregister(id) => registered.remove(id),
+                            _ => unreachable!(),
+                        };
                         let reason = match (mode, &req) {
                             (Mode::RegisterTaken, Request::Register(_)) => {
                                 Reason::AlreadyRegistered
@@ -1422,6 +1651,7 @@ mod tests {
                                 },
                                 Request::Unregister(_),
                             ) => Reason::NotRegistered,
+                            (_, Request::Unregister(_)) if !known => Reason::NotRegistered,
                             _ => Reason::Ok,
                         };
                         if mode == Mode::GoneAfterRegister && matches!(req, Request::Register(_)) {
@@ -1445,6 +1675,7 @@ mod tests {
             Served {
                 relays: got,
                 registry,
+                held,
             }
         }
 
@@ -1459,6 +1690,12 @@ mod tests {
                     | Mode::StateOfOther
                     | Mode::GoneAfterKill
             );
+            if let RuntimeRequest::Delete(DeleteBody { id, .. }) = req {
+                if mode == Mode::StateOfOther {
+                    return RuntimeResponse::Deleted(IdBody { id: rid("other") });
+                }
+                return RuntimeResponse::Deleted(IdBody { id: id.clone() });
+            }
             if let RuntimeRequest::Create(CreateBody { id, .. }) = req {
                 let id = if mode == Mode::StateOfOther {
                     rid("other")
@@ -1598,6 +1835,13 @@ mod tests {
                         );
                         state_exit(r)
                     }
+                    Some("delete") => {
+                        let a = parse_delete(args).expect("delete args");
+                        let build = || delete_request(&a);
+                        let r =
+                            run_with(&global, "delete", build, delete_relayed, backend, exe, log);
+                        lifecycle_exit(LifecycleOp::Delete, r)
+                    }
                     Some("create") => {
                         let a = parse_create(args).expect("create args");
                         let build = || create_plan(&global, &a);
@@ -1627,7 +1871,12 @@ mod tests {
                 let (global, _) = self.global(&[]);
                 let base = keeper_base(&global).expect("keeper base");
                 let client = KeeperClient::new(&base).expect("client");
-                FakeKeeper::start(client.socket_path().to_path_buf(), self.marker(), mode)
+                FakeKeeper::start(
+                    client.socket_path().to_path_buf(),
+                    self.marker(),
+                    mode,
+                    base,
+                )
             }
 
             /// 保持役の共有ルート（本番は保持役が起動時に 0700 で作る。偽の保持役は作らないので試験が作る）。
@@ -2121,8 +2370,10 @@ mod tests {
                 (e.code(), e.message()),
                 (
                     ErrorCode::FailedPrecondition,
-                    "the container is not registered with this vm keeper; \
-                     cleanup left the registration behind"
+                    &*format!(
+                        "the container is not registered with this vm keeper; \
+                         {CLEANUP_LEFT_REGISTRATION}"
+                    )
                 )
             );
             assert_eq!(
@@ -2194,7 +2445,7 @@ mod tests {
                 (e.code(), e.message()),
                 (
                     ErrorCode::Unavailable,
-                    "the vm keeper is not running; cleanup left the registration behind"
+                    &*format!("{KEEPER_NOT_RUNNING}; {CLEANUP_LEFT_REGISTRATION}")
                 )
             );
         }
@@ -2271,12 +2522,383 @@ mod tests {
                 };
                 assert_eq!(e.code(), code, "{argv:?}");
             }
+            // 正しい `-p` は文書の形式の検査で断られず、pasta の判定の UNIMPLEMENTED で止まる。Linux の判定は
+            // インストールの種別で変わり、本番の経路も macOS だけのため macOS で照合する。
+            #[cfg(target_os = "macos")]
+            {
+                let argv = [
+                    "create",
+                    "--bundle",
+                    b,
+                    "--network",
+                    "net1",
+                    "-p",
+                    "8080:80",
+                    "c1",
+                ];
+                let CliExit::Runtime(e) = scene.run(&argv) else {
+                    panic!("{argv:?} must fail");
+                };
+                assert_eq!(
+                    (e.code(), e.message()),
+                    (
+                        ErrorCode::Unimplemented,
+                        crate::commands::create_network::PLATFORM_MESSAGE
+                    )
+                );
+            }
             let served = keeper.finish_all();
             assert!(
                 served.relays.is_empty() && served.registry.is_empty(),
                 "{served:?}"
             );
             assert!(!share.join("c1").exists());
+        }
+
+        /// plugin が持たない ID の delete（`deleted` ではない応答）。
+        const PLUGIN_NOT_FOUND: &str = "plugin backend call failed with NOT_FOUND";
+
+        fn delete_body(force: bool) -> RuntimeRequest {
+            RuntimeRequest::Delete(DeleteBody {
+                id: rid("c1"),
+                force,
+            })
+        }
+
+        /// create した物を delete すると、中継の成功の後に bundle を消し、登録を外す（MAC-4・CLI-1）。
+        /// `--force` はそのまま運ぶ。
+        #[test]
+        fn mac4_cli1_2281_delete_removes_bundle_then_registration() {
+            let scene = Scene::new("del");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::Answer);
+            let b_arg = b.to_str().expect("utf-8");
+            let exit = scene.run(&["create", "--bundle", b_arg, "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            let exit = scene.run(&["delete", "--force", "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            let served = keeper.finish_all();
+            assert_eq!(
+                served.relays,
+                [create_body(&share.join("c1")), delete_body(true)]
+            );
+            assert_eq!(
+                served.registry,
+                [Request::Register(cid("c1")), Request::Unregister(cid("c1"))]
+            );
+            assert!(!share.join("c1").exists(), "the bundle is removed");
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"create\",1,0,1",
+                    "\"vm_keeper_ensure\",1,0,1",
+                    "\"vm_keeper_register\",1,0,1",
+                    "\"vm_keeper_relay.create.ok\",1,0,1",
+                    "\"delete\",1,0,1",
+                    "\"vm_keeper_delete_cleanup.remove\",1,0,1",
+                    "\"vm_keeper_delete_cleanup.unregister\",1,0,1",
+                    "\"vm_keeper_ensure\",1,0,1",
+                    "\"vm_keeper_relay.delete.ok\",1,0,1",
+                ]
+            );
+        }
+
+        /// [`IdLock`] は同じ ID だけを排他し、握られていれば待ち 0 で `TIMEOUT`、外れれば待ち手が取れる（MAC-4）。
+        /// 置き場の FIFO は開くときに止まらず `INTERNAL`（REPAIR-5）。
+        #[test]
+        fn mac4_cli1_2281_id_lock_excludes_the_same_id_only() {
+            let dir = test_root_at(PathBuf::from(format!(
+                "/tmp/fkr-{}-idlk",
+                std::process::id()
+            )));
+            let base = dir.join("b");
+            std::fs::create_dir(&base).expect("base");
+            let held = IdLock::acquire(&base, &cid("c1"), Duration::ZERO).expect("first");
+            let busy = IdLock::acquire(&base, &cid("c1"), Duration::ZERO).map(|_| ());
+            assert!(
+                matches!(&busy, Err(e) if (e.code(), e.message()) == (ErrorCode::Timeout, ID_LOCK_BUSY)),
+                "{busy:?}"
+            );
+            IdLock::acquire(&base, &cid("c2"), Duration::ZERO).expect("another id");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waiter = {
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    tx.send(()).expect("send");
+                    IdLock::acquire(&base, &cid("c1"), ID_LOCK_WAIT).map(|_| ())
+                })
+            };
+            rx.recv().expect("waiter started");
+            drop(held);
+            assert!(
+                waiter.join().expect("join").is_ok(),
+                "the waiter gets the lock"
+            );
+            let fifo = base.join(ID_LOCKS_DIR_NAME).join("c3");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(made.success());
+            let e = IdLock::acquire(&base, &cid("c3"), ID_LOCK_WAIT)
+                .map(|_| ())
+                .expect_err("fifo");
+            assert_eq!(e.code(), ErrorCode::Internal);
+        }
+
+        /// create・delete は保持役とのやり取りのすべてを同じ ID の [`IdLock`] を持ったまま行う（MAC-4・CLI-1）。
+        /// delete 2 本の後の create は新しい世代の bundle と登録を残す（2 本目の delete は何も消さない）。
+        #[test]
+        fn mac4_cli1_2281_create_and_delete_hold_the_id_lock() {
+            let scene = Scene::new("idlock");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::Answer);
+            let b_arg = b.to_str().expect("utf-8");
+            for argv in [
+                &["create", "--bundle", b_arg, "c1"][..],
+                &["delete", "c1"],
+                &["delete", "c1"],
+                &["create", "--bundle", b_arg, "c1"],
+            ] {
+                let exit = scene.run(argv);
+                assert!(matches!(exit, CliExit::Success), "{argv:?}: {exit:?}");
+            }
+            let served = keeper.finish_all();
+            assert_eq!(
+                served.registry,
+                [
+                    Request::Register(cid("c1")),
+                    Request::Unregister(cid("c1")),
+                    Request::Unregister(cid("c1")),
+                    Request::Register(cid("c1")),
+                ]
+            );
+            assert_eq!(served.relays.len(), 4);
+            assert_eq!(
+                served.held, [true; 8],
+                "every keeper call runs under the id lock"
+            );
+            let config = std::fs::read(share.join("c1/config.json")).expect("new generation");
+            assert_eq!(config, CONFIG.as_bytes());
+        }
+
+        /// create が plugin の失敗で残した bundle と登録は、plugin の `NOT_FOUND` を見た delete が回収する（MAC-4）。
+        #[test]
+        fn mac4_cli1_2281_delete_reclaims_what_a_refused_create_kept() {
+            let scene = Scene::new("delrec");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::CreateRefused {
+                message: "plugin backend call failed with FAILED_PRECONDITION",
+                unregister_fails: false,
+            });
+            let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
+            assert!(matches!(exit, CliExit::Runtime(_)), "{exit:?}");
+            assert!(share.join("c1/config.json").exists(), "create kept it");
+            let exit = scene.run(&["delete", "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            let served = keeper.finish_all();
+            assert_eq!(served.relays.last(), Some(&delete_body(false)));
+            assert_eq!(
+                served.registry,
+                [Request::Register(cid("c1")), Request::Unregister(cid("c1"))]
+            );
+            assert!(!share.join("c1").exists(), "the kept bundle is reclaimed");
+            let ops = scene.ops();
+            assert!(
+                ops.contains(&"\"vm_keeper_relay.delete.replied\",0,1,1".to_owned())
+                    && ops.contains(&"\"vm_keeper_delete_cleanup.remove\",1,0,1".to_owned())
+                    && ops.contains(&"\"delete\",1,0,1".to_owned()),
+                "{ops:?}"
+            );
+        }
+
+        /// plugin も bundle も登録も持たない ID の delete は、片付けを試した後に plugin の `NOT_FOUND` を返す。
+        #[test]
+        fn mac4_cli1_2281_delete_of_nothing_is_not_found() {
+            let scene = Scene::new("delnf");
+            scene.share();
+            let keeper = scene.keeper(Mode::DeleteRefused(ErrorCode::NotFound, PLUGIN_NOT_FOUND));
+            let exit = scene.run(&["delete", "c1"]);
+            let served = keeper.finish_all();
+            assert_eq!(served.relays, [delete_body(false)]);
+            assert_eq!(served.registry, [Request::Unregister(cid("c1"))]);
+            let CliExit::Runtime(e) = exit else {
+                panic!("a missing container must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.op(), e.code(), e.message()),
+                (LifecycleOp::Delete, ErrorCode::NotFound, PLUGIN_NOT_FOUND)
+            );
+        }
+
+        /// plugin がほかの失敗で答えた・保持役が渡さずに断った（`Replied`）、結果が分からない・応答が合わない
+        /// （`Unknown`・照合の外れ）なら、再送せず、bundle も登録も残して失敗を返す。
+        #[test]
+        fn mac4_cli1_2281_delete_failure_keeps_bundle_and_registration() {
+            let cases = [
+                (
+                    "delref",
+                    Mode::DeleteRefused(
+                        ErrorCode::FailedPrecondition,
+                        "plugin backend call failed with FAILED_PRECONDITION",
+                    ),
+                    ErrorCode::FailedPrecondition,
+                    "replied",
+                ),
+                (
+                    "delkr",
+                    Mode::DeleteRefused(ErrorCode::FailedPrecondition, NOT_RELAYED[0]),
+                    ErrorCode::FailedPrecondition,
+                    "replied",
+                ),
+                ("delunk", Mode::Hangup, ErrorCode::Unavailable, "unsure"),
+                ("delmis", Mode::StateOfOther, ErrorCode::Internal, "unsure"),
+            ];
+            for (tag, mode, code, why) in cases {
+                let scene = Scene::new(tag);
+                let share = scene.share();
+                std::fs::create_dir(share.join("c1")).expect("placed");
+                let keeper = scene.keeper(mode);
+                let exit = scene.run(&["delete", "c1"]);
+                let served = keeper.finish_all();
+                assert_eq!(served.relays, [delete_body(false)], "{mode:?}");
+                assert!(
+                    served.registry.is_empty(),
+                    "{mode:?}: {:?}",
+                    served.registry
+                );
+                assert!(share.join("c1").exists(), "{mode:?}");
+                let CliExit::Runtime(e) = exit else {
+                    panic!("a failed delete must fail: {exit:?}");
+                };
+                assert_eq!((e.op(), e.code()), (LifecycleOp::Delete, code), "{mode:?}");
+                let kept = format!("\"vm_keeper_delete_cleanup.kept.{why}\",0,1,1");
+                assert!(scene.ops().contains(&kept), "{mode:?}: {:?}", scene.ops());
+            }
+        }
+
+        /// 中継が `NotSent` なら起動の確認からやり直し（`Spawn::Yes`）、delete は 1 回だけ届く。
+        #[test]
+        fn mac4_cli1_2281_delete_not_sent_retries_through_spawn() {
+            let scene = Scene::new("delretry");
+            scene.share();
+            let keeper = scene.keeper(Mode::GoneAtStatus(1));
+            let exit = scene.run(&["delete", "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            assert_eq!(keeper.finish(), [delete_body(false)]);
+            let spawned = std::fs::read_to_string(scene.marker()).expect("marker");
+            assert_eq!(spawned, "x\n", "the keeper must be spawned once");
+        }
+
+        /// 片付けの段が失敗したら、その段の失敗に残した物を添えて返し、段ごとの記録に残す。
+        /// bundle を消せなければ登録を外さない。
+        #[test]
+        fn mac4_cli1_2281_delete_cleanup_failure_is_reported() {
+            let scene = Scene::new("delclf");
+            let share = scene.share();
+            let elsewhere = scene.dir.join("elsewhere");
+            std::fs::rename(&share, &elsewhere).expect("move share");
+            std::os::unix::fs::symlink(&elsewhere, &share).expect("symlink share");
+            std::fs::create_dir(elsewhere.join("c1")).expect("placed");
+            let keeper = scene.keeper(Mode::Answer);
+            let exit = scene.run(&["delete", "c1"]);
+            let served = keeper.finish_all();
+            assert!(served.registry.is_empty(), "{:?}", served.registry);
+            assert!(
+                elsewhere.join("c1").exists(),
+                "nothing is removed through a link"
+            );
+            let CliExit::Runtime(e) = exit else {
+                panic!("a failed cleanup must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (
+                    ErrorCode::FailedPrecondition,
+                    &*format!("the vm share root is not a plain directory; {CLEANUP_LEFT_BOTH}")
+                )
+            );
+            assert!(
+                scene
+                    .ops()
+                    .contains(&"\"vm_keeper_delete_cleanup.remove\",0,1,1".to_owned())
+            );
+
+            let scene = Scene::new("delclu");
+            let share = scene.share();
+            std::fs::create_dir(share.join("c1")).expect("placed");
+            let keeper = scene.keeper(Mode::GoneAfterDelete);
+            let exit = scene.run(&["delete", "c1"]);
+            keeper.finish_all();
+            assert!(!share.join("c1").exists(), "the bundle is still removed");
+            let CliExit::Runtime(e) = exit else {
+                panic!("a failed cleanup must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (
+                    ErrorCode::Unavailable,
+                    &*format!("{KEEPER_NOT_RUNNING}; {CLEANUP_LEFT_REGISTRATION}")
+                )
+            );
+            assert!(
+                scene
+                    .ops()
+                    .contains(&"\"vm_keeper_delete_cleanup.unregister\",0,1,1".to_owned())
+            );
+        }
+
+        /// ID の不正は `INVALID_ARGUMENT` を、運べない `--image-root` はその後に `UNIMPLEMENTED` を、保持役に触れずに返す。
+        #[test]
+        fn mac4_cli1_2281_delete_rejected_before_the_keeper() {
+            let scene = Scene::new("delbad");
+            let keeper = scene.keeper(Mode::Answer);
+            let cases: [(&[&str], ErrorCode); 3] = [
+                (&["delete", "bad/id"], ErrorCode::InvalidArgument),
+                (
+                    &["delete", "--image-root", "/x", "bad/id"],
+                    ErrorCode::InvalidArgument,
+                ),
+                (
+                    &["delete", "--image-root", "/x", "c1"],
+                    ErrorCode::Unimplemented,
+                ),
+            ];
+            for (argv, code) in cases {
+                let CliExit::Runtime(e) = scene.run(argv) else {
+                    panic!("{argv:?} must fail");
+                };
+                assert_eq!((e.op(), e.code()), (LifecycleOp::Delete, code), "{argv:?}");
+                if code == ErrorCode::Unimplemented {
+                    assert_eq!(e.message(), DELETE_IMAGE_ROOT_UNSUPPORTED);
+                }
+            }
+            let served = keeper.finish_all();
+            assert!(
+                served.relays.is_empty() && served.registry.is_empty(),
+                "{served:?}"
+            );
+        }
+
+        /// delete の応答は同じ ID の `Deleted` だけを受け、状態の応答は照合に外れる。
+        #[test]
+        fn mac4_2281_delete_reply_must_be_deleted_of_the_same_id() {
+            let req = delete_body(false);
+            let deleted = |id| RuntimeResponse::Deleted(IdBody { id: rid(id) });
+            assert!(check_reply(&req, Expect::Deleted, deleted("c1")).is_ok());
+            assert!(check_reply(&req, Expect::Deleted, deleted("c2")).is_err());
+            assert!(
+                check_reply(
+                    &req,
+                    Expect::Deleted,
+                    status("c1", RuntimeState::Stopped, None)
+                )
+                .is_err()
+            );
+            assert!(check_reply(&start("c1"), Expect::Running, deleted("c1")).is_err());
         }
 
         fn cid(id: &str) -> ContainerId {

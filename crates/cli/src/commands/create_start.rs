@@ -221,13 +221,15 @@ fn build_create_request(args: &CreateArgs) -> Result<CreateRequest, TraitError> 
     Ok(CreateRequest::new(id, args.bundle.clone())?.with_annotations(annotations))
 }
 
-fn build_start_request(args: &StartArgs) -> Result<StartRequest, TraitError> {
+pub(super) fn build_start_request(args: &StartArgs) -> Result<StartRequest, TraitError> {
     Ok(StartRequest::new(ContainerId::new(args.id.as_str())?))
 }
 
 /// `start --audit-policy` の値を core の固定語彙で検証する(未指定は `None` で、supervisor の既定が効く。SEC-4)。
 /// 不正な値は `INVALID_ARGUMENT`(入力値は文言に入らない)。
-fn build_audit_policy(args: &StartArgs) -> Result<Option<AuditCoveragePolicy>, TraitError> {
+pub(super) fn build_audit_policy(
+    args: &StartArgs,
+) -> Result<Option<AuditCoveragePolicy>, TraitError> {
     args.audit_policy
         .as_deref()
         .map(str::parse::<AuditCoveragePolicy>)
@@ -240,8 +242,8 @@ fn build_audit_policy(args: &StartArgs) -> Result<Option<AuditCoveragePolicy>, T
 ///
 /// macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4。TASK-125）。非 Linux では `production_runtime` が状態ストアの
 /// 代わりに plugin の発見・信頼性検証を試み、現状は必ず fail-closed で失敗する（macOS は都度起動の段階 1 の
-/// `DetachedLifecycleUnsupported` で止まる。設計は docs/design/plugin-backend-wiring.md 4.4、配線は W8・#4705。
-/// 詳細は `plugin_backend` module）。
+/// `DetachedLifecycleUnsupported` で止まる。macOS の start・kill はここを通らず `keeper_relay` が中継する。
+/// 設計は docs/design/plugin-backend-wiring.md 4.4）。
 pub(super) fn production_runtime<R>(
     global: &GlobalArgs,
     recorder: OpRecorder,
@@ -1045,6 +1047,8 @@ fn reclaim_timeout_result(timed_out: bool) -> Result<(), OciRuntimeError> {
 /// 起動する（`supervisor_start::start_via_supervisor`）。状態の正否の判定（Created か等）は supervisor の手順に任せ、
 /// CLI は二重に持たない。core の `start` はこのプロセスで呼ばれなくなったため、計測（REPAIR-4）は CLI が
 /// 操作名 `start` の成功・失敗と経過時間を 1 回記録する。
+// macOS（`plugin` feature あり）では `keeper_relay` が代わりに受け持ち、呼ばれない。
+#[cfg_attr(all(target_os = "macos", feature = "plugin"), allow(dead_code))]
 pub(super) fn run_start(global: &GlobalArgs, args: &StartArgs) -> CliExit {
     let started = Instant::now();
     let recorder = OpRecorder::new();

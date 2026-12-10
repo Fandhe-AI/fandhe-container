@@ -71,8 +71,8 @@ pub(super) enum BackendFailure {
     TimedOut,
     /// 死活確認の応答がプロトコルに違反した（core の probe の `ProtocolViolation`。設計 4.10）。
     ProtocolViolation,
-    /// 検証を通過して死活確認も通ったが、都度起動（段階 1・設計 4.4 の A）ではコマンドをまたいでコンテナを
-    /// 保てないため操作の往復はせずに止める（常駐の保持役は段階 2・#370）。
+    /// 検証を通過して死活確認も通ったが、保持役（設計 4.4 の B）へまだ配線していないコマンドで止める。
+    /// 都度起動ではコマンドをまたいでコンテナを保てないため（配線済みは start・kill。`keeper_relay`）。
     DetachedLifecycleUnsupported,
     /// 起動の配線を持たない構成（`plugin` feature 無効の macOS・Windows）で検証を通過した。
     /// `plugin` feature 有効の macOS は core の入口を通るため返さない。
@@ -452,14 +452,25 @@ fn production_audit_sink(global: &GlobalArgs) -> HostAuditSink {
 /// Linux では module が単体テスト時だけコンパイルされ、本番経路からは呼ばれないため dead_code を許す。
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
+    match check_backend(global) {
+        Ok(()) => BackendFailure::DetachedLifecycleUnsupported.into_error(),
+        Err(e) => e,
+    }
+}
+
+/// [`unavailable`] の本体。macOS（`plugin` feature あり）で検証と死活確認まで通ったときだけ `Ok(())` を返す
+/// （保持役の経路 `keeper_relay` はその後へ進み、他のコマンドは [`unavailable`] が 5 に写す）。他の構成・失敗は `Err`。
+/// Linux では本番経路から呼ばれず、単体テスト時だけコンパイルされるため dead_code を許す。
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(super) fn check_backend(global: &GlobalArgs) -> Result<(), TraitError> {
     // Linux の `open_store` と揃え、不正な `--root`（相対パス・`..`）は plugin 解決より先に INVALID_ARGUMENT で拒否する。
     if let Some(root) = global.root.clone()
         && let Err(e) = StateRoot::from_override(root)
     {
-        return e;
+        return Err(e);
     }
     let Some(backend) = host_backend() else {
-        return BackendFailure::NoBackend.into_error();
+        return Err(BackendFailure::NoBackend.into_error());
     };
     let policy = if global.plugin_path_search {
         PathSearchPolicy::Enabled
@@ -490,9 +501,9 @@ pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
                 &sink,
             );
             export_ops(&recorder, std::env::var_os(OP_LOG_ENV).as_deref());
-            e
+            Err(e)
         }
-        Err(e) => e,
+        Err(e) => Err(e),
     }
 }
 
@@ -500,8 +511,8 @@ pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
 /// 進め、開けたら `probe_backend_runtime` で死活確認を 1 往復させ、結果を [`error_for_open`] でエラーへ写す（設計
 /// 4.1・4.4・4.10）。
 ///
-/// - 死活確認が通っても `DetachedLifecycleUnsupported`（5）で止まる。段階 1 の都度起動では plugin が往復ごとに起動して
-///   終わり、コマンドをまたいでコンテナを保てないため（4.4 の A。保持役は段階 2・#370）。
+/// - 死活確認が通ったら `Ok(())`。都度起動の plugin はコマンドをまたいでコンテナを保てないため、操作は
+///   保持役（`keeper_relay`。4.4 の B）が運び、保持役を使わないコマンドは [`unavailable`] が 5 で止める。
 ///   死活確認の期限は都度起動の既定（`OneShotTimeout`）のままで、新しい数値を持たない。
 /// - peer 認証の拒否の記録先は、入口の直前に core の `open_peer_audit_relay` で作る中継（4.7）。作るのはこの経路に
 ///   来たときだけで、プロセスが単一スレッドのうちに限られる（macOS のこの経路は store を開く前に来るため、
@@ -513,7 +524,7 @@ pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
 ///   ときは検証を通っても `LaunchFailed`（9）になり、作った directory は残る。
 #[cfg(feature = "plugin")]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn open_through_core(global: &GlobalArgs, discovery: DiscoveryOptions) -> TraitError {
+fn open_through_core(global: &GlobalArgs, discovery: DiscoveryOptions) -> Result<(), TraitError> {
     let sink = production_audit_sink(global);
     let peer_audit = open_peer_audit_relay(global.root.clone());
     let recorder = Arc::new(OpRecorder::new());
@@ -536,16 +547,18 @@ fn open_through_core(global: &GlobalArgs, discovery: DiscoveryOptions) -> TraitE
     error
 }
 
-/// 開けたランタイムへ死活確認を 1 往復だけ送り、入口と死活確認の結果をエラーへ写す。下位経路の型で
-/// 汎用にしてあるのは、偽の往復で配線（成功でも 5・期限切れ 7・違反 1・起動失敗 9）を固定するため。
+/// 開けたランタイムへ死活確認を 1 往復だけ送り、失敗をエラーへ写す。下位経路の型で
+/// 汎用にしてあるのは、偽の往復で配線（成功は `Ok`・期限切れ 7・違反 1・起動失敗 9）を固定するため。
 /// 都度起動の子は往復の中で起動・回収され、ランタイムを捨てても残らない。
 #[cfg(feature = "plugin")]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn finish_open<X: FrameExchange>(
     opened: Result<PluginContainerRuntime<X>, BackendOpenError>,
     recorder: &OpRecorder,
-) -> TraitError {
-    error_for_open(opened.and_then(|runtime| probe_backend_runtime(&runtime, recorder)))
+) -> Result<(), TraitError> {
+    opened
+        .and_then(|runtime| probe_backend_runtime(&runtime, recorder))
+        .map_err(|e| error_for_open(Err(e)))
 }
 
 /// 入口の結果からエラーへの写像。文言は [`failure_for_open`] の固定文言表から取り、発見の失敗だけはコードを
@@ -1245,8 +1258,8 @@ mod tests {
         }
     }
 
-    /// PLUG-11・REPAIR-5: 開けた後の死活確認の配線を偽の往復で固定する。応答があっても 5（都度起動で
-    /// コンテナが残らないため）、期限切れ 7、違反 1、起動失敗 9。開けなければ往復しない。
+    /// PLUG-11・REPAIR-5: 開けた後の死活確認の配線を偽の往復で固定する。応答があれば `Ok`（0 と表す）、
+    /// 期限切れ 7、違反 1、起動失敗 9。開けなければ往復しない。
     #[cfg(feature = "plugin")]
     #[test]
     fn plug11_4705_finish_open_probes_once_and_maps_exit_codes() {
@@ -1278,19 +1291,22 @@ mod tests {
         }
         let run = |reply| {
             let session = RuntimeRpcSession::new(Fake(Some(reply)), Arc::new(OpRecorder::new()));
-            let e = finish_open(Ok(PluginContainerRuntime::new(session)), &OpRecorder::new());
-            crate::error::CliError::new(e.code(), e.message())
-                .exit_code()
-                .get()
+            match finish_open(Ok(PluginContainerRuntime::new(session)), &OpRecorder::new()) {
+                Ok(()) => 0,
+                Err(e) => crate::error::CliError::new(e.code(), e.message())
+                    .exit_code()
+                    .get(),
+            }
         };
-        assert_eq!(run(Ok(())), 5);
+        assert_eq!(run(Ok(())), 0);
         assert_eq!(run(Err(PluginErrorCode::Timeout)), 7);
         assert_eq!(run(Err(PluginErrorCode::DataLoss)), 1);
         assert_eq!(run(Err(PluginErrorCode::Unavailable)), 9);
         let e = finish_open::<Fake>(
             Err(BackendOpenError::from(BackendOpenErrorKind::NotInstalled)),
             &OpRecorder::new(),
-        );
+        )
+        .unwrap_err();
         assert_eq!(e.code(), ErrorCode::FailedPrecondition);
     }
 

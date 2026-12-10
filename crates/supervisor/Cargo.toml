@@ -1,7 +1,7 @@
 # コンテナごとの軽量監視プロセス（restart・healthcheck・exec・logs・stats。crate-naming.md の表 #3）。
 # 雛形は TASK-1.3（#11・REPAIR-1・MS-0）。本体は G12（TASK-157〜171）で実装する。
 # version は未指定（Cargo の既定で 0.0.0）。公開方針は未決定のため publish = false を明記する。
-# #2278（MAC-4）で macOS の VM 保持役（bin fandhe-container-vm-keeper。feature `vm-keeper`、既定は無効）を追加した。workspace 内 path 依存 fandhe-container-plugin を optional で足した（外部クレートの追加ではない）。
+# #2278（MAC-4）で macOS の VM 保持役（bin fandhe-container-vm-keeper。feature `vm-keeper`。supervisor 自身の既定 feature には無く、cli の既定の `plugin` feature が有効にする）を追加した。workspace 内 path 依存 fandhe-container-plugin を optional で足した（外部クレートの追加ではない）。
 # #4482 で bin の netns-dial の振り分け（src/netns_dial.rs）を追加した（依存は不変）。
 # #3760 で stream-exec helper の本体（src/stream_exec/helper.rs）と実機前提の結合試験 stream_exec_real を追加した（依存は不変）。
 # #4100 で stream-exec の channel の `PtyMaster` の受信を core の `PtyMaster::from_received` で検証するようにした（依存は不変）。
@@ -70,7 +70,8 @@ doc = false
 # 特権ランチャーの bin（入口検証 → 権限昇格 → 検証済み fd で supervisor を exec。#1719・SUP-14）。名前は spec（TASK-171 の成果物欄）で確定。
 # doc = false は supervisor の bin と同じ理由（lib の rustdoc の出力名との衝突を避ける）。
 # macOS の VM 保持役（#2278・MAC-4）。plugin 境界基盤（peer 照合つき UDS）を使うため feature `vm-keeper` の下に置き、
-# 既定のビルド・cli の依存木には入れない（PLUG-3・#3204）。
+# supervisor 単独の既定のビルドには入れない。cli の既定の `plugin` feature が有効にするため、cli の既定のビルドには入り、
+# 入らないのは cli の plugin 無効構成だけ（PLUG-3・#3204）。
 [[bin]]
 name = "fandhe-container-vm-keeper"
 path = "src/bin/fandhe-container-vm-keeper.rs"
@@ -105,7 +106,7 @@ fandhe-container-plugin = { workspace = true, optional = true }
 [features]
 exec-test-support = ["fandhe-container-core/exec-test-support"]
 # macOS の VM 保持役（src/vm_keeper.rs）。plugin-macos を core の常駐の入口で起動するため core の `plugin` feature を
-# 有効にする（#2281・MAC-4）。cli はこの feature を有効にしないため、cli の plugin 無効構成には入らない（PLUG-3）。
+# 有効にする（#2281・MAC-4）。cli は既定の `plugin` feature の下で有効にする（cli の既定のビルドに入り、plugin 無効構成には入らない。PLUG-3）。
 vm-keeper = ["dep:fandhe-container-plugin", "fandhe-container-core/plugin"]
 # start-status-test-support: `SupervisorLaunch::resolve_beside_with_status`（`/proc/self/status` の読み取りだけを差し替える入口）を有効にする。
 # 有効にする経路は試験用だけ: cli の feature `start-status-test-support`・plugin-cri の feature `rootful-test-support`・

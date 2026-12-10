@@ -323,11 +323,6 @@ impl PublishedRootfsDir {
             .map_err(subdir_err)
     }
 
-    /// `<root>/rootfs/sha256` を fsync する。公開の `renameat` を永続化するために、公開の直後に呼ぶ。
-    pub fn sync(&self) -> Result<(), OciError> {
-        self.sha256.sync().map_err(|_| sync_err())
-    }
-
     /// `p`（パスで辿った `<root>/rootfs/sha256`）が、開いたこの置き場と同じ実体か（dev / ino の照合）。
     /// 公開の前に呼び、祖先の差し替えを成功に見せない検出器として使う。パス起点の実装は常に真。
     pub fn matches_path(&self, p: &Path) -> bool {
@@ -1137,6 +1132,14 @@ impl PullSession<'_> {
     /// おとりには届かない。既にあるものが symlink・非ディレクトリなら `FailedPrecondition`。
     pub fn ensure_published_rootfs_dir(&self) -> Result<PublishedRootfsDir, OciError> {
         self.ensure_published_rootfs_parent()?.ensure_sha256()
+    }
+
+    /// `dir` の `sha256`・`rootfs`・ストアの root をこの順に fsync する（公開の `renameat` と、新設しうる祖先の
+    /// 名前を永続化する）。公開の直後と、公開済みのエントリを使う前に呼ぶ（先に公開した pull の sync が済んだとは限らない）。
+    pub fn sync_published_rootfs_dir(&self, dir: &PublishedRootfsDir) -> Result<(), OciError> {
+        dir.sha256.sync().map_err(|_| sync_err())?;
+        dir.rootfs.sync().map_err(|_| sync_err())?;
+        self.store.handle().sync().map_err(|_| sync_err())
     }
 
     /// 公開済み rootfs の親 `<root>/rootfs` だけを（無ければ 0700 で）作って開く。呼び出し側が [`PublishedRootfsParent::metadata`]

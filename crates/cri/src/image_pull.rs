@@ -722,7 +722,8 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
     ///
     /// 作りかけの rootfs は公開先に現れない。失敗時の root は呼び出し側が `unpack/` ごと消し、ステージングは `abort` が消す。
     /// 公開したエントリは overlay の下位層の元になる（#5395）。完了の印は `unpack-record` で、記録とその名前・公開の
-    /// `renameat` は sync する。木の中身は sync しない（syncfs は未導入）ため、電源断の後に中身の欠けた木が記録つきで残りうる。
+    /// `renameat`・祖先は sync し、公開済みを使う前にも sync する（先に公開した pull の sync が済んだとは限らない）。
+    /// 木の中身は sync しない（syncfs は未導入）ため、電源断の後に中身の欠けた木が記録つきで残りうる。
     fn ensure_rootfs(
         &self,
         session: &PullSession<'_>,
@@ -767,7 +768,12 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
             inspect_published_entry(&rootfs_dir, &manifest.config.digest, blob_owner, root_owner)?
         {
             match check_unpack_record(&entry, &record, blob_owner)? {
-                RecordMatch::Exact => return Ok(()),
+                RecordMatch::Exact => {
+                    session
+                        .sync_published_rootfs_dir(&rootfs_dir)
+                        .map_err(|e| PullError::from_store(&e))?;
+                    return Ok(());
+                }
                 RecordMatch::SameImageOtherLayers => verify_only = true,
             }
         }
@@ -853,6 +859,9 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
                 root_owner,
             ) {
                 check_unpack_record(&entry, &record, blob_owner)?;
+                session
+                    .sync_published_rootfs_dir(&rootfs_dir)
+                    .map_err(|e| PullError::from_store(&e))?;
                 return Ok(());
             }
             return Err(PullError::new(
@@ -860,8 +869,9 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
                 "failed to publish image rootfs",
             ));
         }
-        rootfs_dir.sync().map_err(|e| PullError::from_store(&e))?;
-        Ok(())
+        session
+            .sync_published_rootfs_dir(&rootfs_dir)
+            .map_err(|e| PullError::from_store(&e))
     }
 
     /// 展開結果を決める入力（config・所有者と特殊ビットの設定）と、今回の layer の表現を記録にする。

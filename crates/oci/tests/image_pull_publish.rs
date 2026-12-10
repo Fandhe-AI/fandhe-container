@@ -151,7 +151,8 @@ fn oci2_oci7_5395_publish_syncs_entry_and_published_dir() {
     unpack
         .rename_child_into("entry", &dest, "abc")
         .expect("publish");
-    dest.sync().expect("sync published dir");
+    s.sync_published_rootfs_dir(&dest)
+        .expect("sync published dir");
     let published = root.0.join("rootfs").join("sha256").join("abc");
     assert_eq!(
         fs::read(published.join("unpack-record")).expect("record"),

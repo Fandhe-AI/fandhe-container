@@ -2727,6 +2727,11 @@ pub(crate) fn open_tree_clone_host_sysfs(src: &VerifiedHostSysfsFd) -> Result<Ow
 /// tmpfs の `statfs.f_type`（include/uapi/linux/magic.h の `TMPFS_MAGIC`。アーキテクチャ非依存）。
 pub(crate) const TMPFS_MAGIC: i64 = 0x0102_1994;
 
+/// overlayfs の `statfs.f_type`（include/uapi/linux/magic.h の `OVERLAYFS_SUPER_MAGIC`。アーキテクチャ非依存）。
+// 呼び出し側（start での組み立て）は #5395 の後続で配線する。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
+
 /// procfs の `statfs.f_type`（include/uapi/linux/magic.h の `PROC_SUPER_MAGIC`。アーキテクチャ非依存）。
 /// `crate::exec` の exec 再適用が、スレッド数の取得元が本物の procfs であることを確かめるのに使う（SUP-6）。
 pub(crate) const PROC_MAGIC: i64 = 0x9fa0;
@@ -2800,7 +2805,7 @@ fn new_mount_api_fd(rc: i64) -> Result<OwnedFd, SysError> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// `fsconfig(2)` へ渡す 1 件のパラメータ。key は静的文字列、value は整数から生成した数字のみ
+/// `fsconfig(2)` へ渡す 1 件のパラメータ。key は静的文字列、value は整数から生成した文字列か静的な値のみ
 /// （NUL・カンマを含み得ない。SEC-1）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FsconfigParam {
@@ -3076,6 +3081,163 @@ fn create_tmpfs_mount(params: &TmpfsParams) -> Result<OwnedFd, SysError> {
         )
     })?;
     Ok(mnt_fd)
+}
+
+/// [`new_detached_overlay`] の 3 層。いずれも呼び出し側が検証して固定した O_PATH のディレクトリ fd。
+#[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線する。
+pub(crate) struct OverlayLayers<'a> {
+    pub(crate) lower: BorrowedFd<'a>,
+    pub(crate) upper: BorrowedFd<'a>,
+    pub(crate) work: BorrowedFd<'a>,
+}
+
+/// [`new_detached_overlay`] に渡せるフラグ。可変なのは nosuid・noexec の 2 値だけで、`nodev` は常に付ける
+/// （任意のビットを渡せない型にして SEC-1 の fail-closed を保つ）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // 呼び出し側は #5395 の後続で配線する。
+pub(crate) struct OverlayMountFlags {
+    pub(crate) nosuid: bool,
+    pub(crate) noexec: bool,
+}
+
+impl OverlayMountFlags {
+    /// `fsmount(2)` の `attr_flags` 値（`MOUNT_ATTR_NODEV` は固定）。
+    #[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
+    pub(crate) fn attr_bits(self) -> u32 {
+        let mut f = consts::MOUNT_ATTR_NODEV;
+        if self.nosuid {
+            f |= consts::MOUNT_ATTR_NOSUID;
+        }
+        if self.noexec {
+            f |= consts::MOUNT_ATTR_NOEXEC;
+        }
+        f
+    }
+}
+
+/// overlay の `fsconfig` へ流すパラメータ列（3 層 → 固定のオプション → `userxattr`）。
+///
+/// 層の値は fd の整数から作る `/proc/thread-self/fd/<n>` だけで、overlay が解釈する `:`・`\`・NUL を含み得ない。
+/// キーと値は Linux v6.12（adc21867）の fs/overlayfs/params.c の `ovl_parameter_spec`・`ovl_fs_params_verify` と
+/// Documentation/filesystems/overlayfs.rst で確認した。層の名前は `kern_path(LOOKUP_FOLLOW)` で magic link が fd の
+/// 実体へ解決される。`userxattr` は非特権 user namespace で必須で、`redirect_dir` は `nofollow`・`metacopy` は
+/// `off` でないと `EINVAL` になる。設計は docs/design/shared-rootfs-overlay.md。
+#[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
+fn overlay_fsconfig_params(
+    lower: RawFd,
+    upper: RawFd,
+    work: RawFd,
+) -> Result<Vec<FsconfigParam>, SysError> {
+    let layer = |fd: RawFd| {
+        if fd < 0 {
+            return Err(SysError::Os(EBADF));
+        }
+        CString::new(format!("/proc/thread-self/fd/{fd}")).map_err(|_| SysError::Os(EINVAL))
+    };
+    let fixed = |v: &'static CStr| CString::from(v);
+    Ok(vec![
+        FsconfigParam::String(c"lowerdir", layer(lower)?),
+        FsconfigParam::String(c"upperdir", layer(upper)?),
+        FsconfigParam::String(c"workdir", layer(work)?),
+        FsconfigParam::String(c"redirect_dir", fixed(c"nofollow")),
+        FsconfigParam::String(c"metacopy", fixed(c"off")),
+        FsconfigParam::String(c"index", fixed(c"off")),
+        FsconfigParam::String(c"xino", fixed(c"off")),
+        FsconfigParam::String(c"nfs_export", fixed(c"off")),
+        FsconfigParam::Flag(c"userxattr"),
+    ])
+}
+
+/// どこにも接続しない overlay のマウントを作り、そのルートを指す fd（close-on-exec）を返す（SEC-1・#5395）。
+///
+/// - 前提: 層の fd は検証済みで、呼び出しスレッドの今の mount namespace で開いたもの（別の namespace の
+///   マウントは `clone_private_mount` で `EINVAL`）。`/proc` は自分の procfs（pivot の前に呼ぶ）。work は専用の
+///   空ディレクトリで、upper・work をほかの生きた overlay と共有しない（`index=off` では排他されない）
+/// - 前提: `flags` は lower・upper 両方の `ST_NOSUID`・`ST_NOEXEC` の OR（層のマウントの値は引き継がれない）
+/// - 戻り値: 未接続のマウントの fd。接続は [`move_mount_empty_path`]。閉じればカーネルが破棄する
+/// - エラー: `ENOSYS` は [`SysError::Unsupported`]、ほかは各 syscall の errno（縮退しない）
+#[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
+pub(crate) fn new_detached_overlay(
+    layers: &OverlayLayers<'_>,
+    flags: OverlayMountFlags,
+) -> Result<OwnedFd, SysError> {
+    if !consts::SUPPORTED {
+        return Err(SysError::Unsupported);
+    }
+    let fsconfig_params = overlay_fsconfig_params(
+        layers.lower.as_raw_fd(),
+        layers.upper.as_raw_fd(),
+        layers.work.as_raw_fd(),
+    )?;
+    let attr = flags.attr_bits();
+    // syscall 番号は fd を作る前にまとめて取り出す（`ArchSysNo::get` 経由。#1619）。
+    let nr_fsopen = consts::SYS_FSOPEN.get()?;
+    let nr_fsconfig = consts::SYS_FSCONFIG.get()?;
+    let nr_fsmount = consts::SYS_FSMOUNT.get()?;
+    // SAFETY: 静的な NUL 終端文字列のポインタと定数フラグのみ。カーネルは呼び出し中に文字列を複写するだけで
+    // ポインタを保持しない。成功時の戻り値は新規 fd で、直後に `new_mount_api_fd` が唯一の所有者にする。
+    // 承認: https://github.com/Fandhe-AI/fandhe-container/pull/5396#issuecomment-7577581762
+    let fs_fd = new_mount_api_fd(unsafe {
+        ffi_syscall!(
+            nr_fsopen,
+            c"overlay".as_ptr(),
+            i64::from(consts::FSOPEN_CLOEXEC),
+        )
+    })?;
+    for param in &fsconfig_params {
+        // SAFETY: `fs_fd` は生存中の fsopen の fd。key は静的な NUL 終端文字列、value は `fsconfig_params` が
+        // 保持する NUL 終端文字列（文字列形式）または NULL（フラグ形式）で、ループの間生存しカーネルは保持しない。
+        // aux は 0。層の magic link は `layers` の fd が開いている間だけ有効で、`layers` の借用がそれを保証する。
+        // 副作用はこの fs コンテキストへのパラメータ設定と層の path の参照の取得に限る。
+        // 承認: https://github.com/Fandhe-AI/fandhe-container/pull/5396#issuecomment-7577581762
+        let rc = unsafe {
+            match param {
+                FsconfigParam::String(key, value) => ffi_syscall!(
+                    nr_fsconfig,
+                    i64::from(fs_fd.as_raw_fd()),
+                    i64::from(consts::FSCONFIG_SET_STRING),
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    0i64,
+                ),
+                FsconfigParam::Flag(key) => ffi_syscall!(
+                    nr_fsconfig,
+                    i64::from(fs_fd.as_raw_fd()),
+                    i64::from(consts::FSCONFIG_SET_FLAG),
+                    key.as_ptr(),
+                    core::ptr::null::<core::ffi::c_char>(),
+                    0i64,
+                ),
+            }
+        };
+        fsconfig_result(rc)?;
+    }
+    // SAFETY: `fs_fd` は生存中の fsopen の fd。key・value は NULL、aux は 0（`FSCONFIG_CMD_CREATE` の仕様）。
+    // 副作用は未接続の superblock の作成と、work 配下の `work/` の作成（既存なら中身を消す）・xattr 等の試し書き。
+    // 呼び出しスレッドの資格情報は以後の層への操作用に保持される（v6.12 super.c の `ovl_fill_super`）。
+    // 承認: https://github.com/Fandhe-AI/fandhe-container/pull/5396#issuecomment-7577581762
+    fsconfig_result(unsafe {
+        ffi_syscall!(
+            nr_fsconfig,
+            i64::from(fs_fd.as_raw_fd()),
+            i64::from(consts::FSCONFIG_CMD_CREATE),
+            core::ptr::null::<core::ffi::c_char>(),
+            core::ptr::null::<core::ffi::c_char>(),
+            0i64,
+        )
+    })?;
+    // SAFETY: `fs_fd` は生存中の fd。flags は定数、attr は `OverlayMountFlags::attr_bits` が名前つき定数
+    // （nodev・nosuid・noexec）だけから作る値。成功時の戻り値は新規 fd で、直後に `new_mount_api_fd` が唯一の
+    // 所有者にする。副作用は未接続のマウントの作成に限る（fd を閉じればカーネルが破棄する）。
+    // 承認: https://github.com/Fandhe-AI/fandhe-container/pull/5396#issuecomment-7577581762
+    new_mount_api_fd(unsafe {
+        ffi_syscall!(
+            nr_fsmount,
+            i64::from(fs_fd.as_raw_fd()),
+            i64::from(consts::FSMOUNT_CLOEXEC),
+            i64::from(attr),
+        )
+    })
 }
 
 /// `move_mount(2)` に渡すフラグ（`MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH`）。
@@ -5856,6 +6018,12 @@ mod libc_abi {
     const _: () = {
         libc_const_eq!(super::AT_FDCWD, i32, libc::AT_FDCWD, c_int);
         libc_const_eq!(super::TMPFS_MAGIC, i64, libc::TMPFS_MAGIC, c_long);
+        libc_const_eq!(
+            super::OVERLAYFS_SUPER_MAGIC,
+            i64,
+            libc::OVERLAYFS_SUPER_MAGIC,
+            c_long
+        );
         libc_const_eq!(super::PROC_MAGIC, i64, libc::PROC_SUPER_MAGIC, c_long);
         libc_const_eq!(super::DEVPTS_MAGIC, i64, libc::DEVPTS_SUPER_MAGIC, c_long);
         libc_const_eq!(super::SIG_DFL, usize, libc::SIG_DFL, libc::sighandler_t);
@@ -8381,6 +8549,228 @@ mod tests {
         drop(master);
         drop(mnt);
     }
+
+    /// SEC-1（#5395）: overlay の `fsconfig` 列は 3 層の magic link と固定のオプションだけで、負の fd は拒否する。
+    #[test]
+    fn sec1_5395_overlay_fsconfig_params_are_exact() {
+        let strs: Vec<(String, Option<String>)> = overlay_fsconfig_params(3, 14, 255)
+            .unwrap()
+            .iter()
+            .map(|p| match p {
+                FsconfigParam::String(k, v) => (
+                    k.to_str().unwrap().to_owned(),
+                    Some(v.to_str().unwrap().to_owned()),
+                ),
+                FsconfigParam::Flag(k) => (k.to_str().unwrap().to_owned(), None),
+            })
+            .collect();
+        let pair = |k: &str, v: Option<&str>| (k.to_owned(), v.map(str::to_owned));
+        assert_eq!(
+            strs,
+            vec![
+                pair("lowerdir", Some("/proc/thread-self/fd/3")),
+                pair("upperdir", Some("/proc/thread-self/fd/14")),
+                pair("workdir", Some("/proc/thread-self/fd/255")),
+                pair("redirect_dir", Some("nofollow")),
+                pair("metacopy", Some("off")),
+                pair("index", Some("off")),
+                pair("xino", Some("off")),
+                pair("nfs_export", Some("off")),
+                pair("userxattr", None),
+            ]
+        );
+        for (l, u, w) in [(-1, 4, 5), (3, -2, 5), (3, 4, i32::MIN)] {
+            assert_eq!(overlay_fsconfig_params(l, u, w), Err(SysError::Os(EBADF)));
+        }
+    }
+
+    /// SEC-1（#5395）: overlay の `fsmount` の attr は nodev を常に含み、可変なのは nosuid・noexec だけ。
+    #[test]
+    fn sec1_5395_overlay_attr_bits_are_exact() {
+        let f = |nosuid, noexec| OverlayMountFlags { nosuid, noexec }.attr_bits();
+        assert_eq!(f(false, false), 4);
+        assert_eq!(f(true, false), 2 | 4);
+        assert_eq!(f(false, true), 4 | 8);
+        assert_eq!(f(true, true), 2 | 4 | 8);
+        assert_eq!(OVERLAYFS_SUPER_MAGIC, 0x794c_7630);
+    }
+
+    /// SEC-1・SEC-5（#5395）: [`new_detached_overlay`] の実マウント。外側が `unshare --user --map-root-user --mount`
+    /// で自身を再実行し、内側が overlay を作って接続し、magic・下層の読み・上層への書き込み・mountinfo の
+    /// `nosuid,nodev`（`noexec` なし）と `userxattr`・オプションの実効値を具体値で照合する。ホストのマウントは変えない。
+    /// 前提: 一時ディレクトリが overlayfs 上に無いこと（upper が overlayfs だと作成が EINVAL）。
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    #[ignore = "real-machine test: needs Linux 5.11+, util-linux unshare and unprivileged user namespaces. SEC-1/SEC-5"]
+    fn sec1_5395_overlay_real_mount() {
+        const INNER_ENV: &str = "FANDHE_OVERLAY_MOUNT_INNER";
+        if std::env::var_os(INNER_ENV).is_some() {
+            overlay_real_mount_inner();
+            return;
+        }
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-overlay",
+            std::time::Duration::from_secs(10),
+        );
+        let mut child = std::process::Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "private",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sys::tests::sec1_5395_overlay_real_mount",
+                "--ignored",
+                "--no-capture",
+                "--test-threads=1",
+            ])
+            .env(INNER_ENV, "1")
+            .env(OVERLAY_DIR_ENV, scratch.path())
+            .spawn()
+            .expect("spawn unshare (util-linux required)");
+        // 相手の終了待ちには必ず期限を設ける（REPAIR-5）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().expect("kill timed-out inner overlay test");
+                reap_bounded(&mut child, std::time::Duration::from_secs(5))
+                    .expect("reap timed-out inner overlay test within the grace period");
+                panic!("inner overlay mount test timed out after 60s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(
+            status.success(),
+            "inner overlay mount test failed: {status:?}"
+        );
+        // 内側が 0 件実行で終わっても成功にしない。
+        assert!(
+            scratch.path().join("inner-ok").exists(),
+            "inner overlay mount test did not run"
+        );
+    }
+
+    /// 外側の試験が内側へ作業ディレクトリ（`ScratchDir`）を渡す環境変数名（試験専用）。
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    const OVERLAY_DIR_ENV: &str = "FANDHE_OVERLAY_MOUNT_DIR";
+
+    /// [`sec1_5395_overlay_real_mount`] の内側（新しい user + mount namespace の中）。
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn overlay_real_mount_inner() {
+        let parent = std::path::PathBuf::from(
+            std::env::var_os(OVERLAY_DIR_ENV).expect("FANDHE_OVERLAY_MOUNT_DIR must be set"),
+        );
+        let [lower, upper, work, target] =
+            ["lower", "upper", "work", "mnt"].map(|n| parent.join(n));
+        for d in [&lower, &upper, &work, &target] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(lower.join("a"), "lower").unwrap();
+        let open = |p: &std::path::Path| {
+            open_dir_path_nofollow(None, &CString::new(p.to_str().unwrap()).unwrap()).unwrap()
+        };
+        let (l, u, w, t) = (open(&lower), open(&upper), open(&work), open(&target));
+        let mnt = new_detached_overlay(
+            &OverlayLayers {
+                lower: l.as_fd(),
+                upper: u.as_fd(),
+                work: w.as_fd(),
+            },
+            OverlayMountFlags {
+                nosuid: true,
+                noexec: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(fs_type(mnt.as_fd()).unwrap(), 0x794c_7630);
+        // 接続するまで宛先は overlay ではない（切り離したマウント）。
+        assert_ne!(fs_type(t.as_fd()).unwrap(), OVERLAYFS_SUPER_MAGIC);
+        move_mount_empty_path(mnt.as_fd(), t.as_fd()).unwrap();
+        assert_eq!(std::fs::read_to_string(target.join("a")).unwrap(), "lower");
+        std::fs::write(target.join("b"), "upper").unwrap();
+        assert_eq!(std::fs::read_to_string(upper.join("b")).unwrap(), "upper");
+        assert!(!lower.join("b").exists());
+        // 下層のファイルを書き換えても上層へ複写され、下層は変わらない。
+        std::fs::write(target.join("a"), "changed").unwrap();
+        assert_eq!(std::fs::read_to_string(upper.join("a")).unwrap(), "changed");
+        assert_eq!(std::fs::read_to_string(lower.join("a")).unwrap(), "lower");
+
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let mnt_id = crate::oci_runtime::mountinfo_identity::read_fd_mnt_id(mnt.as_fd()).unwrap();
+        let line = mountinfo
+            .lines()
+            .find(|l| l.split(' ').next().and_then(|f| f.parse::<u64>().ok()) == Some(mnt_id))
+            .expect("mountinfo entry for the mount");
+        let (pre, post) = line.split_once(" - ").unwrap();
+        let opts: Vec<&str> = pre.split(' ').nth(5).unwrap().split(',').collect();
+        assert!(
+            opts.contains(&"nosuid") && opts.contains(&"nodev"),
+            "{line}"
+        );
+        assert!(!opts.contains(&"noexec"), "{line}");
+        assert_eq!(post.split(' ').next(), Some("overlay"), "{line}");
+        let super_opts: Vec<&str> = post.split(' ').nth(2).unwrap().split(',').collect();
+        assert!(super_opts.contains(&"userxattr"), "{line}");
+        for (k, fd) in [("lowerdir", &l), ("upperdir", &u), ("workdir", &w)] {
+            let want = format!("{k}=/proc/thread-self/fd/{}", fd.as_raw_fd());
+            assert!(super_opts.contains(&want.as_str()), "{want}: {line}");
+        }
+        // superblock はモジュール既定と違う値だけを出す（v6.12 params.c の `ovl_show_options`）。
+        let def_on = |name: &str| {
+            let p = format!("/sys/module/overlay/parameters/{name}");
+            match std::fs::read_to_string(&p)
+                .unwrap_or_else(|e| panic!("{p}: {e}"))
+                .trim()
+            {
+                "Y" => true,
+                "N" => false,
+                v => panic!("{p}: unexpected {v:?}"),
+            }
+        };
+        for k in ["index", "nfs_export", "metacopy"] {
+            let shown = super_opts.contains(&format!("{k}=off").as_str());
+            assert_eq!(shown, def_on(k), "{k}: {line}");
+        }
+        let redirect_def_not_nofollow = def_on("redirect_dir") || def_on("redirect_always_follow");
+        assert_eq!(
+            super_opts.contains(&"redirect_dir=nofollow"),
+            redirect_def_not_nofollow,
+            "{line}"
+        );
+        for loose in [
+            "redirect_dir=on",
+            "redirect_dir=follow",
+            "metacopy=on",
+            "index=on",
+            "nfs_export=on",
+            "xino=on",
+            "xino=auto",
+        ] {
+            assert!(!super_opts.contains(&loose), "{line}");
+        }
+        std::fs::write(parent.join("inner-ok"), "").unwrap();
+        println!("overlay real mount ok: {line}");
+    }
+
     /// SUP-12（TASK-169 追補・#1472）: `fsmount` の attr フラグは nosuid・nodev を常に含み、可変なのは
     /// ro / exec だけ（`MOUNT_ATTR_*` は `MS_*` と別の名前つき定数から組む）。
     #[test]

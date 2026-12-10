@@ -42,13 +42,19 @@ use crate::pod_holder::{VerifiedSupervisorExe, open_supervisor_beside};
 use crate::telemetry::LineSink;
 
 pub mod diagnostics;
-use diagnostics::DiagTracker;
+use diagnostics::{DiagTracker, LaunchStage};
 
 /// 同時に走らせる exec セッションの上限（`StreamingConfig::max_connections` の既定と同じ。暫定値。見直す条件は `launch` の doc の残余を参照）。
 pub const MAX_EXEC_SESSIONS: usize = 64;
 
 /// kill 後に回収できず保持する helper の上限（暫定値。POD の PortForward の helper の保持と同じ値。見直す条件は同上）。
 pub const MAX_STUCK_HELPERS: usize = 8;
+
+/// 回収できない helper の保持が満杯のときの `RESOURCE_EXHAUSTED` の文。
+const MSG_TOO_MANY_HELPERS: &str = "too many exec helpers";
+
+/// 同時セッションが上限のときの `RESOURCE_EXHAUSTED` の文。
+const MSG_TOO_MANY_SESSIONS: &str = "too many exec sessions";
 
 /// stdio の fd を helper へ渡す期限。
 pub(crate) const HANDOVER_BUDGET: Duration = Duration::from_secs(5);
@@ -286,12 +292,12 @@ impl Shared {
             let mut stuck = self.stuck.lock().unwrap_or_else(PoisonError::into_inner);
             stuck.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
             if stuck.len() + self.reaping.load(Ordering::SeqCst) >= MAX_STUCK_HELPERS {
-                return Err(CriError::resource_exhausted("too many exec helpers"));
+                return Err(CriError::resource_exhausted(MSG_TOO_MANY_HELPERS));
             }
         }
         if self.active.fetch_add(1, Ordering::SeqCst) >= MAX_EXEC_SESSIONS {
             self.active.fetch_sub(1, Ordering::SeqCst);
-            return Err(CriError::resource_exhausted("too many exec sessions"));
+            return Err(CriError::resource_exhausted(MSG_TOO_MANY_SESSIONS));
         }
         Ok(Slot(Arc::clone(self)))
     }
@@ -619,20 +625,44 @@ impl SupervisorExecLauncher {
         }
     }
 
+    /// [`Self::launch_steps`] を走らせ、失敗したら段と code の 1 行を診断の転送先へ出す（REPAIR-4）。ブロッキング。
+    fn launch_blocking(
+        &self,
+        req: &ExecLaunch,
+        cancel: &LaunchCancel,
+    ) -> Result<Launched, CriError> {
+        let mut stage = LaunchStage::Request;
+        let launched = self.launch_steps(req, cancel, &mut stage);
+        if let Err(e) = &launched {
+            self.report_failure(stage, e);
+        }
+        launched
+    }
+
+    /// 起動の失敗を固定語彙の 1 行で出す（ID・パス・argv・エラー文は載せない。CRI-6・REPAIR-4・SEC-1）。
+    fn report_failure(&self, stage: LaunchStage, e: &CriError) {
+        let _ = self
+            .diag_sink
+            .submit(diagnostics::launch_failed_line(stage, e.code()));
+    }
+
     /// 状態を照合して helper を起動し、`Started`（tty なら `PtyMaster` も）まで進める。ブロッキング。
+    /// 失敗で返る前に、どの段で失敗したかを `stage` に残す。
     ///
     /// インスタンスの照合（CRI-5・SEC-1・CORE-1）: `store.get` の直後、Running・pid の確認より前に、`ExecLaunch::instance`
     /// （URL 発行時に実行層が報告した値）と record の識別子を `instance_matches` で比べる。不一致（値違い・片側だけ `None`）は
     /// helper を起動せず `FAILED_PRECONDITION`（`MSG_EXEC_INSTANCE_CHANGED`）で拒否する。pid も同じ record から取るため TOCTOU は無い。
     /// この拒否は cri 側で `ExecStreamOutcome::InstanceChanged`（`cri.exec.instance_changed`）として他の起動失敗と区別して計装される（REPAIR-4）。
     /// 保護されない残余: 両側とも `None`（識別子を報告しない実装・記録の無い旧い `state.json`）は判定できないので通す。
-    fn launch_blocking(
+    fn launch_steps(
         &self,
         req: &ExecLaunch,
         cancel: &LaunchCancel,
+        stage: &mut LaunchStage,
     ) -> Result<Launched, CriError> {
         let cancelled = || CriError::unavailable("exec launch was cancelled");
         if cancel.is_cancelled() {
+            *stage = LaunchStage::Cancelled;
             return Err(cancelled());
         }
         let caps = self.spawner.capabilities();
@@ -651,16 +681,29 @@ impl SupervisorExecLauncher {
             .unwrap_or_else(PoisonError::into_inner)
             .stopped
         {
+            *stage = LaunchStage::Stopped;
             return Err(CriError::unavailable("exec launcher is stopped"));
         }
-        let slot = self.shared.acquire()?;
+        let slot = self.shared.acquire().inspect_err(|e| {
+            *stage = if e.message() == MSG_TOO_MANY_HELPERS {
+                LaunchStage::SlotsStuck
+            } else {
+                LaunchStage::SlotsActive
+            };
+        })?;
 
+        *stage = LaunchStage::Request;
         let id = ContainerId::new(req.container_id.clone())
             .map_err(|_| CriError::invalid_argument("container id is invalid"))?;
+        *stage = LaunchStage::StateRead;
         let record = self
             .store
             .get(&GetStateRequest::new(id.clone()))
             .map_err(|e| {
+                // 状態ストアのロックの期限切れ（`STATE_LOCK_TIMEOUT`）を他の読み取り失敗と分ける。
+                if e.code() == ErrorCode::Timeout {
+                    *stage = LaunchStage::StateTimeout;
+                }
                 if e.code() == ErrorCode::NotFound {
                     CriError::not_found("container not found")
                 } else {
@@ -673,17 +716,23 @@ impl SupervisorExecLauncher {
             req.instance,
             record.instance().map(ContainerInstance::value),
         ) {
+            *stage = LaunchStage::InstanceChanged;
             return Err(CriError::failed_precondition(MSG_EXEC_INSTANCE_CHANGED));
         }
         let status = record.status();
         let pid: NonZeroU32 = match (status.state(), status.pid()) {
             (ContainerState::Running, Some(pid)) => pid,
-            _ => return Err(CriError::failed_precondition("container is not running")),
+            _ => {
+                *stage = LaunchStage::NotRunning;
+                return Err(CriError::failed_precondition("container is not running"));
+            }
         };
         // 状態ストアの読み取りの間に取消されていたら、helper を起動しない（REPAIR-5）。
         if cancel.is_cancelled() {
+            *stage = LaunchStage::Cancelled;
             return Err(cancelled());
         }
+        *stage = LaunchStage::Request;
         // tty のときは stdio の fd を送らない（mask 0。契約: コマンドの fd 0〜2 は pty の slave になり、
         // `with_tty()` と helper の引数解析が mask 0 を強制する。ホストの fd をコンテナへ渡さない。SEC-1）。
         let mask = if req.tty {
@@ -704,6 +753,7 @@ impl SupervisorExecLauncher {
         .map_err(|_| CriError::invalid_argument("exec request was rejected"))?;
 
         // 要求された分だけ socketpair を作る（親側 = plugin-cri、子側 = helper へ渡す端）。
+        *stage = LaunchStage::StdioSetup;
         let mut parent_stdin = None;
         let mut parent_stdout = None;
         let mut parent_stderr = None;
@@ -732,6 +782,7 @@ impl SupervisorExecLauncher {
             }
         }
 
+        *stage = LaunchStage::Spawn;
         let SpawnedHelper {
             child,
             channel,
@@ -763,6 +814,7 @@ impl SupervisorExecLauncher {
         }
         if !cancel.register(&guard) {
             // spawn の間に取消された。`guard` の drop で helper を止める。
+            *stage = LaunchStage::Cancelled;
             return Err(cancelled());
         }
         let stopped = {
@@ -782,9 +834,11 @@ impl SupervisorExecLauncher {
         if stopped {
             // 停止後に起動した helper は直ちに止める（`shutdown_all` の一覧から漏れるため）。
             guard.kill();
+            *stage = LaunchStage::Stopped;
             return Err(CriError::unavailable("exec launcher is stopped"));
         }
 
+        *stage = LaunchStage::Handover;
         send_stdio_handover(
             &channel,
             &StdioSend {
@@ -799,6 +853,7 @@ impl SupervisorExecLauncher {
         drop((child_stdin, child_stdout, child_stderr));
 
         if cancel.is_cancelled() {
+            *stage = LaunchStage::Cancelled;
             return Err(cancelled());
         }
         let started_deadline = Instant::now() + STARTED_BUDGET;
@@ -806,6 +861,7 @@ impl SupervisorExecLauncher {
         match recv_from_helper(&channel, started_deadline) {
             Ok(HelperMessage::Started(_)) => {}
             Ok(HelperMessage::Result(outcome)) => {
+                *stage = LaunchStage::StartedResult;
                 return Err(match map_outcome(outcome) {
                     Err(e) => e,
                     Ok(_) => CriError::internal("exec ended before it started"),
@@ -818,11 +874,16 @@ impl SupervisorExecLauncher {
                 | HelperMessage::SignalAck { .. }
                 | HelperMessage::Spawned { .. },
             ) => {
+                *stage = LaunchStage::StartedOrder;
                 return Err(CriError::internal("exec failed"));
             }
-            Err(e) => return Err(channel_error(&e)),
+            Err(e) => {
+                *stage = LaunchStage::StartedRecv;
+                return Err(channel_error(&e));
+            }
         }
         let pty = if req.tty {
+            *stage = LaunchStage::Pty;
             match recv_from_helper(&channel, started_deadline) {
                 // 検証は受信側（`recv_from_helper`）が済ませる。受信の失敗で戻ると channel を drop し再利用しない。
                 Ok(HelperMessage::PtyMaster(master)) => Some(master),
@@ -836,6 +897,7 @@ impl SupervisorExecLauncher {
             None
         };
 
+        *stage = LaunchStage::Watcher;
         let (exit_w, exit_r) =
             StdUnixStream::pair().map_err(|_| CriError::unavailable("exec stdio setup failed"))?;
         let watch_channel = channel
@@ -941,66 +1003,75 @@ impl ExecStreamLauncher for SupervisorExecLauncher {
             let cancel = Arc::new(LaunchCancel::default());
             let _on_drop = CancelOnDrop(Arc::clone(&cancel));
             let cancel_for_task = Arc::clone(&cancel);
+            let diag_sink = self.diag_sink.clone();
+            let report = |stage: LaunchStage, e: &CriError| {
+                let _ = diag_sink.submit(diagnostics::launch_failed_line(stage, e.code()));
+            };
+            // blocking 側の失敗は blocking 側が出す（期限切れで future が落ちた後も残すため）。
             let launched =
                 tokio::task::spawn_blocking(move || this.launch_blocking(&req2, &cancel_for_task))
                     .await
-                    .map_err(|_| CriError::internal("exec failed"))??;
+                    .map_err(|_| CriError::internal("exec failed"))
+                    .inspect_err(|e| report(LaunchStage::Join, e))??;
             // helper の持ち主は `launched` へ移った。以降の drop は `Launched` / `ExecSession` が担う。
             cancel.disarm();
-            let Launched {
-                guard,
-                stdin,
-                stdout,
-                stderr,
-                exit,
-                pty,
-            } = launched;
-
-            let as_reader =
-                |s: StdUnixStream| -> Result<Box<dyn AsyncRead + Send + Unpin>, CriError> {
-                    Ok(Box::new(to_tokio(s)?))
-                };
-            let as_writer =
-                |s: StdUnixStream| -> Result<Box<dyn AsyncWrite + Send + Unpin>, CriError> {
-                    Ok(Box::new(to_tokio(s)?))
-                };
-            let (stdin, stdout, stderr, resize) = match pty {
-                Some(master) => {
-                    let (out, inp) = bridge_pty(&master)?;
-                    let resize: Option<Box<dyn TerminalResizer>> =
-                        Some(Box::new(PtyResizer(Arc::new(master))));
-                    (
-                        if req.stdin {
-                            Some(as_writer(inp)?)
-                        } else {
-                            None
-                        },
-                        if req.stdout {
-                            Some(as_reader(out)?)
-                        } else {
-                            None
-                        },
-                        None,
-                        resize,
-                    )
-                }
-                None => (
-                    stdin.map(as_writer).transpose()?,
-                    stdout.map(as_reader).transpose()?,
-                    stderr.map(as_reader).transpose()?,
-                    None,
-                ),
-            };
-            let exit_sock = to_tokio(exit)?;
-            Ok(ExecSession {
-                stdin,
-                stdout,
-                stderr,
-                exit: Box::pin(read_exit(exit_sock, guard)),
-                resize,
-            })
+            into_session(launched, &req).inspect_err(|e| report(LaunchStage::StdioBridge, e))
         })
     }
+}
+
+/// 起動済みの helper の stdio・pty・終了通知を tokio の型へ移して [`ExecSession`] にする。tokio の実行時の中で呼ぶ。
+fn into_session(launched: Launched, req: &ExecLaunch) -> Result<ExecSession, CriError> {
+    let Launched {
+        guard,
+        stdin,
+        stdout,
+        stderr,
+        exit,
+        pty,
+    } = launched;
+
+    let as_reader = |s: StdUnixStream| -> Result<Box<dyn AsyncRead + Send + Unpin>, CriError> {
+        Ok(Box::new(to_tokio(s)?))
+    };
+    let as_writer = |s: StdUnixStream| -> Result<Box<dyn AsyncWrite + Send + Unpin>, CriError> {
+        Ok(Box::new(to_tokio(s)?))
+    };
+    let (stdin, stdout, stderr, resize) = match pty {
+        Some(master) => {
+            let (out, inp) = bridge_pty(&master)?;
+            let resize: Option<Box<dyn TerminalResizer>> =
+                Some(Box::new(PtyResizer(Arc::new(master))));
+            (
+                if req.stdin {
+                    Some(as_writer(inp)?)
+                } else {
+                    None
+                },
+                if req.stdout {
+                    Some(as_reader(out)?)
+                } else {
+                    None
+                },
+                None,
+                resize,
+            )
+        }
+        None => (
+            stdin.map(as_writer).transpose()?,
+            stdout.map(as_reader).transpose()?,
+            stderr.map(as_reader).transpose()?,
+            None,
+        ),
+    };
+    let exit_sock = to_tokio(exit)?;
+    Ok(ExecSession {
+        stdin,
+        stdout,
+        stderr,
+        exit: Box::pin(read_exit(exit_sock, guard)),
+        resize,
+    })
 }
 
 #[cfg(test)]

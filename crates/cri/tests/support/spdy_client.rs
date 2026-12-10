@@ -61,6 +61,8 @@ pub struct Spdy {
     pub pings: Vec<u32>,
     pub goaway: Option<u32>,
     pub eof: bool,
+    /// `streamtype: error` で張ったストリームの ID（失敗の報告で中身を添える）。
+    pub error_streams: Vec<u32>,
     /// 読み待ちの対象（EOF・期限切れの失敗の報告に使う）。
     pub waiting: String,
 }
@@ -134,6 +136,7 @@ impl Spdy {
             pings: Vec::new(),
             goaway: None,
             eof: false,
+            error_streams: Vec::new(),
             waiting: String::new(),
         }
     }
@@ -144,8 +147,19 @@ impl Spdy {
         self.tcp.write_all(&out).expect("send");
     }
 
-    /// 受け取り済みのフレームの要約（失敗の報告用）。
+    /// 受け取り済みのフレームの要約（失敗の報告用）。error ストリームだけは中身を先頭 512 バイトまで添える。
     pub fn received(&self) -> String {
+        let errors: Vec<_> = self
+            .error_streams
+            .iter()
+            .filter_map(|id| {
+                let d = self.data.get(id)?;
+                Some((
+                    *id,
+                    String::from_utf8_lossy(d.get(..512).unwrap_or(d)).into_owned(),
+                ))
+            })
+            .collect();
         let mut replies: Vec<_> = self.replies.iter().copied().collect();
         replies.sort_unstable();
         let mut fin: Vec<_> = self.fin.iter().copied().collect();
@@ -153,7 +167,7 @@ impl Spdy {
         let mut data: Vec<_> = self.data.iter().map(|(k, v)| (*k, v.len())).collect();
         data.sort_unstable();
         format!(
-            "syn_reply={replies:?} data_bytes={data:?} fin={fin:?} rst={:?} goaway={:?} pings={}",
+            "syn_reply={replies:?} data_bytes={data:?} fin={fin:?} rst={:?} goaway={:?} pings={} error_data={errors:?}",
             self.rsts,
             self.goaway,
             self.pings.len()
@@ -225,6 +239,9 @@ impl Spdy {
             unidirectional: false,
             headers: h,
         });
+        if headers.contains(&("streamtype", "error")) {
+            self.error_streams.push(id);
+        }
         self.waiting = format!("SYN_REPLY of stream {id}");
         while !self.replies.contains(&id) {
             assert!(

@@ -13,7 +13,8 @@
 //! - A: fd 0 が socket でない helper（`InvalidArgument` になる stdio の注入）。fd 2 の診断を本番と同じ読み手
 //!   （`diagnostics::spawn_reader`）が拾い、段名 `helper_channel`・errno `none` の 1 行が構造化ログへ出る。
 //! - B: 存在しない pid のコンテナを本番の `SupervisorExecLauncher` で exec する。supervisor が不在なので
-//!   `Unavailable` で失敗し、段名 `helper_pidfd_handover` と OS の errno（状態ディレクトリが無い `ENOENT`）の 1 行が出る。
+//!   `Unavailable` で失敗し、段名 `helper_pidfd_handover` と OS の errno（状態ディレクトリが無い `ENOENT`）の 1 行と、
+//!   launcher の起動失敗の段 `started_result` の 1 行が出る（#5223）。
 //! - C: 不正な引数（予約済みの stdio ビット）の helper。段名 `helper_args`・errno `none`。
 //! - D: 記録の無いコンテナ ID。段名 `helper_state_get`・`NOT_FOUND`・errno `none`。
 //!
@@ -403,12 +404,16 @@ mod linux {
         );
         sink.wait_idle(IDLE_WAIT);
         let text = text_of(&buf);
-        let lines: Vec<&str> = text.lines().collect();
+        let mut lines: Vec<&str> = text.lines().collect();
+        // 2 行の順は読み手のスレッド次第なので並べ替えて比べる。
+        lines.sort_unstable();
         // 状態ディレクトリが無く制御チャネルへ届かない: kind 6 の段の失敗が OS の errno（ENOENT = 2）つきで出る。
+        // helper は `Started` より先に `Result` を返すので、launcher の段は `started_result`。
         assert_eq!(
             lines,
             [
-                "{\"event\":\"cri_exec_helper_diagnostic\",\"component\":\"supervisor.stream_exec\",\"code\":\"UNAVAILABLE\",\"stage\":\"helper_pidfd_handover\",\"errno\":2}"
+                "{\"event\":\"cri_exec_helper_diagnostic\",\"component\":\"supervisor.stream_exec\",\"code\":\"UNAVAILABLE\",\"stage\":\"helper_pidfd_handover\",\"errno\":2}",
+                "{\"event\":\"cri_exec_launch_failed\",\"stage\":\"started_result\",\"code\":\"UNAVAILABLE\"}",
             ],
             "scene B: sink lines"
         );

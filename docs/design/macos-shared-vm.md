@@ -100,7 +100,8 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       - 2 本目の 2 本目: state（出力の形への写像）と stop（猶予）を中継する。300 行を超えるため、state を先に
         出し（下の「2 本目の 2 本目の記録（state）」）、stop の猶予は次の本にする。stop の猶予の照会が state の
         中継を使うため、この順にする
-    - 3 本目: bundle を `vm-default-share/` の下に置く手順と、所属の登録・解除と create・delete の順序
+    - 3 本目: bundle を `vm-default-share/` の下に置く手順と、所属の登録・解除と create・delete の順序。state は
+      その記録から `bundle`・`annotations` を埋めて成功にする（いまは `UNIMPLEMENTED`）
   - 中継のスレッド（#5345 の 2 点目。`crates/supervisor/src/vm_keeper/server.rs`）: 受付ループは中継を実行せず、長さ `RELAY_QUEUE_CAP`（4）の待ち行列へ渡して次の接続へ戻る。中継は専用スレッド 1 本が順に 1 件ずつ実行する。VM への操作（死活確認・中継・停止）は 1 つの mutex で直列にし、受付は死活確認に `try_lock` だけを使う（中継の実行中は確かめを飛ばす。その中継の失敗が VM の異常を返す）。このため status・register・unregister は中継の実行中も予算 5 秒の内に応える（結合試験のシナリオ M）
     - 待ち行列が満杯なら中継せずに `RESOURCE_EXHAUSTED`（`vm keeper relay queue is full`）を返し、ログの `result` は `queue_full`。実行はしないが、plugin-macos もゲストのコマンドの失敗を `RESOURCE_EXHAUSTED` で返すため、起動役からは実行後の失敗と区別できない。起動役は他の `Replied` と同じく扱い、再実行しない。深い待ち行列は採らない。1 件が最大 10 秒かかり、起動役の読み取りも 10 秒のため、深く積んでも起動役が去った後の要求が増えるだけになるため
     - 終了の手順では待ち行列を閉じ、残った中継は実行せず `UNAVAILABLE`（`the vm keeper is stopping`。`result` は `stopping`）を返す。実行中の 1 件の終わり（最長で中継の期限 10 秒）を待ってから VM を止める。中継のスレッドが作れない・途中で終わったら（panic を含む。VM の喪失とは数えない）保持役は `INTERNAL`（`vm keeper relay thread ended`）で終わる（停止の順序は保つ）。受付は、スレッドの終わり・VM のロックの poison（ロックを持ったままの panic。`is_finished` より先に見えうる）・待ち行列の受け手の消失（`try_send` の切断。その要求には `UNAVAILABLE` を返す）のどれを見ても、次の接続を受けずに停止の手順へ移る
@@ -129,10 +130,12 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     - 応答の照合: ID が要求と同じで、状態と pid・終了コードの組が core の 4 つの形（`creating`、pid つきの `created`・
       `running`、終了コードつきの `stopped`。pid・終了コードは省略可）のどれかであること。外れたら `INTERNAL` の
       `mismatch` で、出力を作らない
-    - 出力: Linux の `state` と同じキー順の OCI state を 1 行（`fandhe_container_supervisor::inspect::relayed_oci_state_json`）。
-      保持役から得られない値は作らない。`bundle`・`annotations` は `null`、pid は応答にあるときだけ出す（OCI state は
-      終了コードを持たない）。いまの plugin-macos は state に pid を返さない（下の「アダプタへの配線」の state の項）ため、
-      pid は出ない。書けなければ `INTERNAL`（固定文言 `operation failed`）で、op ログの `state` も失敗に数える
+    - 出力: 作らない。照合に通った応答も成功にせず、`UNIMPLEMENTED`（固定文言 `not implemented on this platform`）で
+      返す。OCI state は `bundle`（文字列）と `annotations`（オブジェクト）を要し、保持役の応答には無く、CLI も
+      `--root` の下に記録を持たない。値を作って埋めたり `null` を出したりすると、型付きで読む利用側が拒否する。
+      3 本目で bundle の配置と所属の登録を入れたら、その記録から埋めて成功にする。op ログは中継の
+      `vm_keeper_relay.state.ok` と、コマンドの `state` の失敗を残す。いまは create を中継しないため、本番では
+      plugin の `NOT_FOUND`（下の `container not found`）で返るのが普通
     - 失敗の文言: CLI の固定文言の表（`commands.rs` の約束。保持役・plugin の文言・パス・ID を出さない）に写す。
       保持役へ触れる前の失敗は Linux の state と同じ写し方（状態ルートの親の不在は `NOT_FOUND` の別の文言）で、
       保持役の実行ファイルの不在だけは CLI 自身の固定文言（`the vm keeper executable is not installed next to the cli`）を出す。
@@ -141,9 +144,9 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       `UNAVAILABLE` にする。`Unknown` の区別は op ログの `vm_keeper_relay.state.unknown` に残る。start・kill の文言
       （保持役・plugin の文言をそのまま出す）は変えない
     - やり直し: state は読むだけだが、`Unknown`・`Replied` は start・kill と同じく再送しない（中継の約束を操作で分けない）
-    - 試験: `keeper_relay.rs` の単体試験（応答の 4 つの形の写像と別 ID・表せない組の `INTERNAL`、ID の検査、固定文言、
-      出力の書き込み失敗）、`tests::keeper_socket` の state の通し（出力の 1 行・届いた要求・`Unknown` で出力なし）、
-      `inspect.rs` の `mac4_cli1_2281_relayed_oci_state_exact`（出力の完全一致）
+    - 試験: `keeper_relay.rs` の単体試験（応答の 4 つの形の写像と別 ID・表せない組の `INTERNAL`、ID の検査、固定文言）、
+      `tests::keeper_socket` の state の通し（照合が通っても `UNIMPLEMENTED`・届いた要求・op ログの 3 行、`Unknown` は
+      再送しない）
   - 別 issue: 書き込める rootfs の層、1 MiB を超える出力（#5305）、delete でのコンソールログの消去（#5327）、#5320・#5322・#5323・#5325・#5326・#5329・#5339・#5340・#5342・#5344。中継の期限の配分と、中継の実行中の待ちの長さは実 VM で未計測（#5322）
 
 ## 項目 2: VM 生成後にコンテナ単位の bind mount を届ける方法

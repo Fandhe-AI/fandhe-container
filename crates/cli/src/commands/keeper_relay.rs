@@ -8,11 +8,11 @@
 //!   コマンド全体は `start`・`kill`・`state` を 1 件記録する。応答の照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
 //! - 試験: 本番の入口は macOS だけ。本体 [`run_with`] は unix で組み、偽の保持役の socket で CLI の引数から通す
 //! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒が上限で、最大 2 試行。実 VM で未計測（#5322）
-//! - state: 応答を OCI state の 1 行へ写し、失敗は固定文言で出す（設計書「2 本目の 2 本目の記録（state）」）
+//! - state: 応答の照合までを通す。OCI state の `bundle`・`annotations` を得られない間は成功にせず `UNIMPLEMENTED`
+//!   で返し、失敗は固定文言で出す（設計書「2 本目の 2 本目の記録（state）」）
 //! - 未配線: create・delete・stop は従来どおり `plugin_backend::unavailable` で止まる
 //!   （設計は docs/design/macos-shared-vm.md「#2281 ③ の記録」）
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,6 @@ use fandhe_container_plugin::runtime_rpc::{
     IdBody, KillBody, RuntimeId, RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal,
     RuntimeState, StatusBody,
 };
-use fandhe_container_supervisor::inspect::relayed_oci_state_json;
 use fandhe_container_supervisor::vm_keeper::client::{
     ENSURE_RUNNING_TIMEOUT_DEFAULT, KeeperClient, RelayError, spawn_keeper,
 };
@@ -34,7 +33,7 @@ use fandhe_container_supervisor::vm_keeper::protocol::relay_kind;
 
 use super::CliExit;
 use super::args::{GlobalArgs, KillArgs, StartArgs, StateArgs};
-use super::create_start::{OP_LOG_ENV, build_audit_policy, build_start_request, export_ops};
+use super::create_start::{build_audit_policy, build_start_request, export_ops};
 use super::stop_delete::build_kill_request;
 
 /// 状態ルートの下の保持役の基準ディレクトリ名（`ContainerId` に使えない `@` で始め、状態ストアの一覧に混ざらない）。
@@ -68,16 +67,10 @@ pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
     lifecycle_exit(LifecycleOp::Kill, r)
 }
 
-/// 本番入口の macOS の `state`（成功時は OCI state を 1 行。失敗は Linux の state と同じ op なしの `cli_error`）。
+/// 本番入口の macOS の `state`（いまは出力を作らない。失敗は Linux の state と同じ op なしの `cli_error`）。
 #[cfg(target_os = "macos")]
-pub(super) fn run_state(global: &GlobalArgs, args: &StateArgs, stdout: &mut dyn Write) -> CliExit {
-    let r = run(
-        global,
-        "state",
-        || state_request(args),
-        |s| write_state(&s, stdout),
-    );
-    state_exit(r)
+pub(super) fn run_state(global: &GlobalArgs, args: &StateArgs) -> CliExit {
+    state_exit(run(global, "state", || state_request(args), relayed_state))
 }
 
 /// 要求の構築から中継までを通し、計測を書き出す。要求が不正なら状態ルートも保持役も触らない。
@@ -95,11 +88,13 @@ fn run(
         finish,
         super::plugin_backend::check_backend,
         keeper_exe,
+        std::env::var_os(super::create_start::OP_LOG_ENV).as_deref(),
     )
 }
 
-/// [`run`] の本体。plugin の検証と保持役の実行ファイルの解決だけを引数で受ける（試験は偽の保持役の socket で通す。
-/// plugin の検証は plugin_backend の試験が受け持つ）。`finish` は照合済みの応答の状態を受け、その失敗もコマンドの失敗に数える。
+/// [`run`] の本体。plugin の検証・保持役の実行ファイルの解決・op ログの書き出し先だけを引数で受ける（試験は偽の保持役の
+/// socket で通す。plugin の検証は plugin_backend の試験が受け持つ）。`finish` は照合済みの応答の状態を受け、その失敗も
+/// コマンドの失敗に数える。
 fn run_with(
     global: &GlobalArgs,
     op_name: &str,
@@ -107,6 +102,7 @@ fn run_with(
     finish: impl FnOnce(ContainerStatus) -> Result<(), TraitError>,
     check_backend: impl FnOnce(&GlobalArgs) -> Result<(), TraitError>,
     keeper_exe: impl FnOnce() -> Result<PathBuf, TraitError>,
+    op_log: Option<&std::ffi::OsStr>,
 ) -> Result<(), Failed> {
     let started = Instant::now();
     let recorder = OpRecorder::new();
@@ -142,7 +138,7 @@ fn run_with(
             })
         });
     record(&recorder, op_name, result.is_ok(), started.elapsed());
-    export_ops(&recorder, std::env::var_os(OP_LOG_ENV).as_deref());
+    export_ops(&recorder, op_log);
     result
 }
 
@@ -196,14 +192,14 @@ fn state_exit(r: Result<(), Failed>) -> CliExit {
 /// 保持役の実行ファイルが CLI の隣に無い（`keeper_exe` の失敗。state でもこの固定文言を出す）。
 const KEEPER_NOT_INSTALLED: &str = "the vm keeper executable is not installed next to the cli";
 
-/// 応答の状態を OCI state の 1 行（末尾 LF）で書く。書けなければ `INTERNAL`（出力が欠けたまま成功にしない）。
-fn write_state(status: &ContainerStatus, stdout: &mut dyn Write) -> Result<(), TraitError> {
-    let mut line = relayed_oci_state_json(status);
-    line.push('\n');
-    stdout
-        .write_all(line.as_bytes())
-        .and_then(|()| stdout.flush())
-        .map_err(|_| TraitError::new(ErrorCode::Internal, "cannot write the state output"))
+/// 照合済みの state の応答を受け、OCI state を出せないことを `UNIMPLEMENTED` で返す（出力は作らない）。
+/// OCI state の `bundle`（文字列）・`annotations`（オブジェクト）は保持役の応答に無く、CLI も記録を持たない。
+/// 値を作らず、bundle の配置と所属の登録（#2281 の 3 本目）が入るまで成功にしない。
+fn relayed_state(_: ContainerStatus) -> Result<(), TraitError> {
+    Err(TraitError::new(
+        ErrorCode::Unimplemented,
+        "the bundle of a relayed container is not recorded yet",
+    ))
 }
 
 /// start の要求。`--audit-policy` は保持役の経路で運べないため、指定があれば黙って捨てず `UNIMPLEMENTED` で止める。
@@ -817,25 +813,6 @@ mod tests {
         assert!(!msg.contains("secret"), "{msg}");
     }
 
-    /// 出力を書けなければ `INTERNAL` の失敗（出力が欠けたまま成功にしない）。
-    #[test]
-    fn mac4_cli1_2281_state_write_failure_is_internal() {
-        struct Broken;
-        impl Write for Broken {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("closed"))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let status = ContainerStatus::running(ContainerId::new("c1").expect("id"), None);
-        assert_eq!(
-            write_state(&status, &mut Broken).map_err(|e| e.code()),
-            Err(ErrorCode::Internal)
-        );
-    }
-
     /// CLI の引数から本番の手順（[`run_with`]）を、`<--root>/@vm-keeper` の偽の保持役まで通す試験
     /// （MAC-4・CLI-1・REPAIR-5・REPAIR-12）。
     ///
@@ -1013,44 +990,42 @@ mod tests {
                 parse_global(argv).expect("global args")
             }
 
-            /// `start` / `kill` の引数を解析し、本番の手順で中継する。
-            fn run(&self, argv: &[&str]) -> CliExit {
-                let (exit, out) = self.run_out(argv);
-                assert_eq!(out, "", "start / kill print nothing");
-                exit
+            /// op ログの書き出し先（[`Scene::run`] が毎回渡す）。
+            fn op_log(&self) -> PathBuf {
+                self.dir.join("ops.jsonl")
             }
 
-            /// [`Scene::run`] に `state` を足し、stdout を返す（終了コードの写し方は本番の入口と同じ）。
-            fn run_out(&self, argv: &[&str]) -> (CliExit, String) {
+            /// `start` / `kill` / `state` の引数を解析し、本番の手順で中継する（終了コードの写し方は本番の入口と同じ）。
+            fn run(&self, argv: &[&str]) -> CliExit {
                 let (global, rest) = self.global(argv);
                 let (cmd, args) = rest.split_first().expect("command");
                 let args = args.to_vec();
                 let exe = || Ok(self.exe.clone());
                 let backend = |_: &GlobalArgs| Ok(());
                 let none = |_| Ok(());
-                let mut out = Vec::new();
-                let exit = match cmd.to_str() {
+                let log = self.op_log();
+                let log = Some(log.as_os_str());
+                match cmd.to_str() {
                     Some("start") => {
                         let a = parse_start(args).expect("start args");
                         let build = || start_request(&a);
-                        let r = run_with(&global, "start", build, none, backend, exe);
+                        let r = run_with(&global, "start", build, none, backend, exe, log);
                         lifecycle_exit(LifecycleOp::Start, r)
                     }
                     Some("kill") => {
                         let a = parse_kill(args).expect("kill args");
                         let build = || kill_request(&a);
-                        let r = run_with(&global, "kill", build, none, backend, exe);
+                        let r = run_with(&global, "kill", build, none, backend, exe, log);
                         lifecycle_exit(LifecycleOp::Kill, r)
                     }
                     Some("state") => {
                         let a = parse_state(args).expect("state args");
                         let build = || state_request(&a);
-                        let finish = |s| write_state(&s, &mut out);
-                        state_exit(run_with(&global, "state", build, finish, backend, exe))
+                        let r = run_with(&global, "state", build, relayed_state, backend, exe, log);
+                        state_exit(r)
                     }
                     other => panic!("unexpected command {other:?}"),
-                };
-                (exit, String::from_utf8(out).expect("utf8"))
+                }
             }
 
             fn keeper(&self, mode: Mode) -> FakeKeeper {
@@ -1085,36 +1060,57 @@ mod tests {
             assert_eq!(keeper.finish(), [start("c1"), kill_body(9)]);
         }
 
-        /// state は保持役の応答を Linux と同じキー順の OCI state 1 行で出し、得られない `bundle`・`annotations` は
-        /// `null` にする。op ログには中継の `vm_keeper_relay.state.ok` とコマンドの `state` が残る。
+        /// OCI state は `bundle`（文字列）と `annotations`（オブジェクト）を要し、保持役の応答からは得られない。
+        /// そのため state は照合まで通っても成功にせず、`UNIMPLEMENTED` の固定文言で失敗する（`null` で埋めた
+        /// 1 行を出さない）。op ログは中継の成功（`vm_keeper_relay.state.ok`）とコマンドの `state` の失敗を 1 件ずつ残す。
         #[test]
-        fn mac4_cli1_2281_state_prints_relayed_status() {
+        fn mac4_cli1_2281_state_without_bundle_is_unimplemented() {
             let mut scene = Scene::new("state");
             scene.exe = scene.dir.join("absent");
             let keeper = scene.keeper(Mode::Answer);
-            let (exit, out) = scene.run_out(&["state", "c1"]);
-            assert!(matches!(exit, CliExit::Success), "{exit:?}");
-            assert_eq!(
-                out,
-                "{\"ociVersion\":\"1.3.0\",\"id\":\"c1\",\"status\":\"running\",\"pid\":42,\"bundle\":null,\"annotations\":null}\n"
-            );
+            let exit = scene.run(&["state", "c1"]);
             assert_eq!(
                 keeper.finish(),
                 [RuntimeRequest::State(IdBody { id: rid("c1") })]
+            );
+            let CliExit::Error(e) = exit else {
+                panic!("state must not succeed without the bundle: {exit:?}");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (ErrorCode::Unimplemented, "not implemented on this platform")
+            );
+            let log = std::fs::read_to_string(scene.op_log()).expect("op log");
+            let ops: Vec<&str> = log
+                .lines()
+                .filter_map(|l| l.strip_prefix("{\"event\":\"op_stats\",\"op\":"))
+                .filter_map(|l| l.split_once(",\"count\":1,").map(|(head, _)| head))
+                .collect();
+            assert_eq!(
+                ops,
+                [
+                    "\"state\",\"success\":0,\"failure\":1",
+                    "\"vm_keeper_ensure\",\"success\":1,\"failure\":0",
+                    "\"vm_keeper_relay.state.ok\",\"success\":1,\"failure\":0",
+                ],
+                "{log}"
+            );
+            assert!(
+                log.ends_with("{\"event\":\"op_stats_meta\",\"ops\":3,\"dropped_records\":0}\n"),
+                "{log}"
             );
         }
 
-        /// state の中継の応答が無い（`Unknown`）ときは再送せず、出力を作らず固定文言で失敗する。
+        /// state の中継の応答が無い（`Unknown`）ときは再送せず、固定文言で失敗する。
         #[test]
-        fn mac4_cli1_2281_state_unknown_prints_nothing() {
+        fn mac4_cli1_2281_state_unknown_is_not_resent() {
             let scene = Scene::new("stunk");
             let keeper = scene.keeper(Mode::Hangup);
-            let (exit, out) = scene.run_out(&["state", "c1"]);
+            let exit = scene.run(&["state", "c1"]);
             assert_eq!(
                 keeper.finish(),
                 [RuntimeRequest::State(IdBody { id: rid("c1") })]
             );
-            assert_eq!(out, "");
             let CliExit::Error(e) = exit else {
                 panic!("unknown relay must fail: {exit:?}");
             };

@@ -3,7 +3,8 @@
 # .github/workflows/bench-fio-docker.yml（dispatch のみ）が呼ぶ。CI の仮想機での参考値で、合否は出さない。
 # - 入れるもの: scripts/bench/npm-ci/ の lockfile（版を固定）。`npm ci --ignore-scripts` でスクリプトを動かさない
 # - 両側とも同じ rootfs（ホストの node・npm・共有ライブラリ・resolv.conf・/app）。各コンテナは自分の /app に書き、
-#   キャッシュも /app/.npm（共有しない）。network はホストのもの（fandhe は netns なし・Docker は --network host）
+#   キャッシュも /app/.npm（共有しない）。network は両側ともホストのもの（--network host。fandhe の create は省略すると
+#   none〔lo だけ〕になり registry の名前解決ができない。docs/api/network.md）
 # - 10 件を create してから（時間に含めない）10 件の start を同時に投げる。Docker は start -a の戻り、fandhe は
 #   state の stopped を POLL 秒ごとに見る。全体は最初の start から最後の終了まで。Docker、fandhe の順に測り、
 #   Docker の 10 件は fandhe の前に消す。期限の後に見えた完了・残り時間で切った照会は止まった件数に数える
@@ -74,7 +75,7 @@ fandhe_all() {
     cp -a "${work}/rootfs" "${work}/bundle-${i}/rootfs"
     cp "${work}/config.json" "${work}/bundle-${i}/config.json"
     : >"${work}/fandhe-${i}.owned"
-    lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" create --bundle "${work}/bundle-${i}" "npm-${i}"
+    lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" create --network host --bundle "${work}/bundle-${i}" "npm-${i}"
   done
   for i in $(seq 1 "${COUNT}"); do
     t0[i]="$(now_ns)"

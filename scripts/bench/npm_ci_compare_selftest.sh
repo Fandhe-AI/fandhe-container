@@ -82,7 +82,11 @@ cat >"${cli}/fandhe-container" <<'EOF'
 echo "fandhe $*" >>"${STUB_LOG}"
 root="$2"; shift 2
 case "$1" in
-  create) jq -c .process.args "$3/config.json" >>"${STUB_STATE}/fandhe-args"; echo created >"${root}/$4.status" ;;
+  create)
+    shift
+    while [ "${1#--}" != "$1" ]; do [ "$1" = --bundle ] && bundle="$2"; shift 2; done
+    jq -c .process.args "${bundle}/config.json" >>"${STUB_STATE}/fandhe-args"; echo created >"${root}/$1.status"
+    ;;
   start)
     [ "$2" != "npm-${STUB_FANDHE_START_FAIL:-0}" ] || exit 1
     [ "$2" != "npm-${STUB_FANDHE_START_SLOW:-0}" ] || sleep 1
@@ -150,6 +154,8 @@ if expect_rc 0 ok; then
   [ "$(grep -c '^docker create .*--network host .*/npm/bin/npm-cli.js ci --ignore-scripts' "${log}")" = 10 ] ||
     fail "ok: docker create x10 with --ignore-scripts"
   [ "$(grep -c '"ci","--ignore-scripts"' "${case_dir}/fandhe-args")" = 10 ] || fail "ok: fandhe args x10"
+  # 省略すると none（lo だけ）で registry に届かない
+  [ "$(grep -c '^fandhe .* create --network host --bundle ' "${log}")" = 10 ] || fail "ok: fandhe create x10 with --network host"
   all_reclaimed ok
   pass ok
 fi

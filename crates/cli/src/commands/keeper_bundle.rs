@@ -22,6 +22,15 @@ use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 pub(super) const O_NONBLOCK: i32 = 0x0004;
 #[cfg(target_os = "linux")]
 pub(super) const O_NONBLOCK: i32 = 0o4000;
+/// 最終要素の symlink を辿らない `O_NOFOLLOW`（辿れば `ELOOP`）。
+/// 出典: macOS SDK `sys/fcntl.h`・Linux `include/uapi/asm-generic/fcntl.h`（x86_64）・
+/// `arch/arm64/include/uapi/asm/fcntl.h`（aarch64）。
+#[cfg(target_os = "macos")]
+pub(super) const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) const O_NOFOLLOW: i32 = 0o100000;
 
 /// 複製する rootfs の項目数の上限（仮の値。実 VM で未計測）。
 const MAX_ENTRIES: u64 = 1 << 20;
@@ -536,9 +545,10 @@ mod tests {
         assert!(fs::symlink_metadata(&placed).is_err());
     }
 
-    /// `O_NONBLOCK` の写しが libc と一致する（sys の外の uapi 定数の照合。coding-rust.md）。
+    /// `O_NONBLOCK`・`O_NOFOLLOW` の写しが libc と一致する（sys の外の uapi 定数の照合。coding-rust.md）。
     #[test]
-    fn mac4_2281_o_nonblock_matches_libc() {
+    fn mac4_2281_open_flags_match_libc() {
         assert_eq!(O_NONBLOCK, libc::O_NONBLOCK);
+        assert_eq!(O_NOFOLLOW, libc::O_NOFOLLOW);
     }
 }

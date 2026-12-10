@@ -8,13 +8,17 @@
 //! - 再送: 要求を受けていないと確かな `RelayError::NotSent` だけ、起動の確認から 1 回やり直す。`Unknown`・`Replied` は再送しない
 //! - 計測（REPAIR-4）: 起動の確認は `vm_keeper_ensure`、中継は試行ごとに `vm_keeper_relay.<種類>.<結果>`、
 //!   create は `vm_keeper_register`・`vm_keeper_create_cleanup.<段>`、delete は `vm_keeper_delete_cleanup.<段>`、
-//!   stop は `vm_keeper_stop.<結果>`、コマンド全体を 1 件。照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
-//! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒、最大 2 試行。登録・解除は各 5 秒。stop は猶予と SIGKILL の後の
+//!   state は `vm_keeper_membership`、stop は `vm_keeper_stop.<結果>`、コマンド全体を 1 件。
+//!   照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
+//! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒、最大 2 試行。登録・解除・state の所属の照会は各 5 秒。stop は猶予と SIGKILL の後の
 //!   待ちを足した分で有界（[`stop_relayed`]）。create・delete は同じ ID のロックを最大 60 秒待つ（[`IdLock`]）。
 //!   実 VM で未計測（#5322）
-//! - state は `bundle`・`annotations` を得られない間 `UNIMPLEMENTED`。本体 [`run_with`] は unix で組み、偽の保持役で試す
+//! - state: 起動しない中継と所属の照会から OCI state を 1 行出す（[`state_relayed`]）。本体 [`run_with`] は unix で組み、
+//!   偽の保持役で試す
 //! - 設計: docs/design/macos-shared-vm.md「3 本目の記録（create と所属の登録）」「3 本目の記録（delete と回収）」
+//!   「3 本目の記録（state）」
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -22,7 +26,8 @@ use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::{LifecycleOp, OciRuntimeError};
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
-    ContainerId, ContainerState, ContainerStatus, ErrorCode, KillTarget, TraitError,
+    ContainerId, ContainerState, ContainerStatus, ErrorCode, KillTarget, StateRecord,
+    StateRevision, TraitError,
 };
 use fandhe_container_plugin::runtime_rpc::{
     CreateBody, DeleteBody, IdBody, KillBody, RuntimeAnnotations, RuntimeBundle, RuntimeId,
@@ -99,14 +104,14 @@ pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
     lifecycle_exit(LifecycleOp::Kill, r)
 }
 
-/// 本番入口の macOS の `state`（いまは出力を作らない。失敗は Linux の state と同じ op なしの `cli_error`）。
+/// 本番入口の macOS の `state`（成功は OCI state の 1 行。失敗は Linux の state と同じ op なしの `cli_error`）。
 #[cfg(target_os = "macos")]
-pub(super) fn run_state(global: &GlobalArgs, args: &StateArgs) -> CliExit {
+pub(super) fn run_state(global: &GlobalArgs, args: &StateArgs, stdout: &mut dyn Write) -> CliExit {
     state_exit(run(
         global,
         "state",
         || state_request(args),
-        single(relayed_state),
+        |k, rec, req| state_relayed(k, rec, req, stdout),
     ))
 }
 
@@ -457,7 +462,7 @@ fn run_with<T>(
     result
 }
 
-/// 1 要求を中継して `finish` へ渡す（start・kill・state の `body`）。`finish` の失敗もコマンドの失敗に数える。
+/// 1 要求を中継して `finish` へ渡す（start・kill の `body`）。`finish` の失敗もコマンドの失敗に数える。
 fn single(
     finish: impl FnOnce(ContainerStatus) -> Result<(), TraitError>,
 ) -> impl FnOnce(&Keeper, &OpRecorder, (RuntimeRequest, Expect)) -> Result<(), Failed> {
@@ -499,12 +504,13 @@ impl IdLock {
             return Err(internal());
         }
         // 非ブロッキングで開き、FIFO 等への差し替えで open が止まらないようにする（REPAIR-5）。
+        // symlink は辿らない（差し替えられた先のファイルを掴まない）。
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(keeper_bundle::O_NONBLOCK)
+            .custom_flags(keeper_bundle::O_NONBLOCK | keeper_bundle::O_NOFOLLOW)
             .open(dir.join(id.as_str()))
             .map_err(|_| internal())?;
         if !file.metadata().is_ok_and(|m| m.is_file()) {
@@ -649,15 +655,52 @@ fn state_exit(r: Result<(), Failed>) -> CliExit {
 /// 保持役の実行ファイルが CLI の隣に無い（`keeper_exe` の失敗。state でもこの固定文言を出す）。
 const KEEPER_NOT_INSTALLED: &str = "the vm keeper executable is not installed next to the cli";
 
-/// 照合済みの state の応答を受け、OCI state を出せないことを `UNIMPLEMENTED` で返す（出力は作らない）。
-/// OCI state の `bundle`（文字列）・`annotations`（オブジェクト）は保持役の応答に無く、CLI も記録を持たない。
-/// 値を作らず、bundle の配置と所属の登録（#2281 の 3 本目）が入るまで成功にしない。
-fn relayed_state(_: ContainerStatus) -> Result<(), TraitError> {
-    Err(TraitError::new(
-        ErrorCode::Unimplemented,
-        "the bundle of a relayed container is not recorded yet",
-    ))
+/// state の本体: 所属を照会し、起動しない中継で状態を得て、OCI state を 1 行書く。
+///
+/// - 保持役を起動しない（読み取りで VM を起こさない）。居なければ `UNAVAILABLE`（固定文言は `unavailable`）
+/// - 所属の登録が無ければ中継せず `NOT_FOUND`。登録はバイト一致で、大文字小文字だけ違う ID は別物
+/// - bundle は create が置いた `<共有ルート>/<ID>`、annotations は空（create が `--label` を断る）
+/// - pid は出さない。plugin の pid はゲスト内の値で、ホストの pid ではない
+/// - [`IdLock`] を取らない。登録も bundle も変えず、長い複製の間 create・delete と待たせ合わないため。
+///   途中の create・delete は plugin か所属の `NOT_FOUND` になり、知らないコンテナの bundle を出さない
+fn state_relayed(
+    keeper: &Keeper,
+    recorder: &OpRecorder,
+    (id, req): (ContainerId, RuntimeRequest),
+    out: &mut dyn Write,
+) -> Result<(), Failed> {
+    let started = Instant::now();
+    // 接続先の socket が無い `NOT_FOUND` は `Failed::Relay` で、[`state_exit`] が `UNAVAILABLE` に写す。
+    let member = match keeper.client.state(&id) {
+        Ok(r) => r.into_result().map_err(Failed::Replied),
+        Err(e) => Err(Failed::Relay(e)),
+    };
+    record(
+        recorder,
+        "vm_keeper_membership",
+        member.is_ok(),
+        started.elapsed(),
+    );
+    member?;
+    let status = keeper.relay(&req, Expect::AnyState, recorder, Spawn::No)?;
+    let status = match status.state() {
+        ContainerState::Created => ContainerStatus::created(id.clone(), None),
+        ContainerState::Running => ContainerStatus::running(id.clone(), None),
+        _ => status,
+    };
+    let bundle = keeper.client.share_root().join(id.as_str());
+    // revision は OCI state に出ない（記録の版を持たないので 1 を置く）。
+    let report = StateRecord::new(status, bundle, StateRevision::from_raw(1))
+        .and_then(|r| fandhe_container_supervisor::inspect::InspectReport::from_record(&r))
+        .map_err(Failed::Relay)?;
+    report
+        .write_oci_state_json(out)
+        .and_then(|()| out.flush())
+        .map_err(|_| Failed::Relay(TraitError::new(ErrorCode::Internal, STATE_WRITE_FAILED)))
 }
+
+/// state の 1 行を書けなかった（stdout の失敗）。
+const STATE_WRITE_FAILED: &str = "the container state could not be written";
 
 /// start の要求。`--audit-policy` は保持役の経路で運べないため、指定があれば黙って捨てず `UNIMPLEMENTED` で止める。
 fn start_request(args: &StartArgs) -> Result<(RuntimeRequest, Expect), TraitError> {
@@ -815,12 +858,12 @@ fn wait_stopped(
 }
 
 /// state の要求（ID は Linux の state と同じ `ContainerId` の検査を先に通す）。
-fn state_request(args: &StateArgs) -> Result<(RuntimeRequest, Expect), TraitError> {
+fn state_request(args: &StateArgs) -> Result<(ContainerId, RuntimeRequest), TraitError> {
     let id = ContainerId::new(args.id.as_str())?;
     let body = IdBody {
         id: runtime_id(id.as_str())?,
     };
-    Ok((RuntimeRequest::State(body), Expect::AnyState))
+    Ok((id, RuntimeRequest::State(body)))
 }
 
 fn runtime_id(id: &str) -> Result<RuntimeId, TraitError> {
@@ -1382,7 +1425,7 @@ mod tests {
         );
     }
 
-    /// state の要求: ID は `ContainerId` の検査を通したものだけを `State` で送り、どの状態でも受ける（CLI-1）。
+    /// state の要求: ID は `ContainerId` の検査を通したものだけを、所属の照会と `State` の中継に使う（CLI-1）。
     #[test]
     fn mac4_cli1_2281_state_request_checks_id() {
         let build =
@@ -1390,8 +1433,8 @@ mod tests {
         assert_eq!(
             build("c1"),
             Ok((
-                RuntimeRequest::State(IdBody { id: rid("c1") }),
-                Expect::AnyState
+                ContainerId::new("c1").expect("id"),
+                RuntimeRequest::State(IdBody { id: rid("c1") })
             ))
         );
         assert_eq!(build("../x").map(drop), Err(ErrorCode::InvalidArgument));
@@ -1490,6 +1533,8 @@ mod tests {
             GoneAfterKill,
             /// delete に答えた直後に listener を閉じて socket を消し、bind し直さない（登録の解除が届かない）。
             GoneAfterDelete,
+            /// state に、同じ ID へ最後に届いた create・start・kill の状態を返す（無いか delete の後は `NOT_FOUND`）。
+            Lifecycle,
         }
 
         struct FakeKeeper {
@@ -1627,6 +1672,9 @@ mod tests {
                             (Mode::DeleteRefused(code, message), RuntimeRequest::Delete(_)) => {
                                 Err(TraitError::new(code, message))
                             }
+                            (Mode::Lifecycle, RuntimeRequest::State(IdBody { id })) => {
+                                lifecycle_state(&got, id)
+                            }
                             _ => Ok(answer(mode, &got)),
                         };
                         encode_relay_reply(r.id, &reply).expect("encode")
@@ -1667,7 +1715,20 @@ mod tests {
                         }
                         .encode()
                     }
-                    other => panic!("unexpected request {other:?}"),
+                    Request::State(id) => {
+                        let reason = if registered.contains(&id) {
+                            Reason::Ok
+                        } else {
+                            Reason::NotRegistered
+                        };
+                        registry.push(Request::State(id));
+                        Response {
+                            reason,
+                            refcount: 1,
+                            keeper_pid: std::process::id(),
+                        }
+                        .encode()
+                    }
                 };
                 s.write_frame(&Frame::new(reply).expect("frame"), io)
                     .expect("write");
@@ -1746,6 +1807,36 @@ mod tests {
             })
         }
 
+        /// [`Mode::Lifecycle`] の state の応答（`got` の末尾がこの要求）。
+        fn lifecycle_state(
+            got: &[RuntimeRequest],
+            id: &RuntimeId,
+        ) -> Result<RuntimeResponse, TraitError> {
+            for r in got.iter().rev() {
+                let (state, pid, exit_code) = match r {
+                    RuntimeRequest::Create(CreateBody { id: i, .. }) if i == id => {
+                        (RuntimeState::Created, None, None)
+                    }
+                    RuntimeRequest::Start(IdBody { id: i }) if i == id => {
+                        (RuntimeState::Running, std::num::NonZeroU32::new(42), None)
+                    }
+                    RuntimeRequest::Kill(KillBody { id: i, .. }) if i == id => {
+                        (RuntimeState::Stopped, None, Some(137))
+                    }
+                    RuntimeRequest::Delete(DeleteBody { id: i, .. }) if i == id => break,
+                    _ => continue,
+                };
+                return Ok(RuntimeResponse::Status(StatusBody {
+                    id: id.clone(),
+                    state,
+                    pid,
+                    exit_code,
+                    instance: Some(1),
+                }));
+            }
+            Err(TraitError::new(ErrorCode::NotFound, PLUGIN_NOT_FOUND))
+        }
+
         struct Scene {
             dir: TestRoot,
             exe: PathBuf,
@@ -1789,8 +1880,15 @@ mod tests {
                 self.dir.join("ops.jsonl")
             }
 
-            /// `create` / `start` / `stop` / `kill` / `state` の引数を解析し、本番の手順で中継する（終了コードの写し方は本番の入口と同じ）。
+            /// [`Scene::run_out`] の終了コードだけを返す。
             fn run(&self, argv: &[&str]) -> CliExit {
+                self.run_out(argv).0
+            }
+
+            /// `create` / `start` / `stop` / `kill` / `state` / `delete` の引数を解析し、本番の手順で中継する
+            /// （終了コードの写し方は本番の入口と同じ）。stdout に書いた内容も返す。
+            fn run_out(&self, argv: &[&str]) -> (CliExit, String) {
+                let mut out = Vec::new();
                 let (global, rest) = self.global(argv);
                 let (cmd, args) = rest.split_first().expect("command");
                 let args = args.to_vec();
@@ -1799,7 +1897,7 @@ mod tests {
                 let none = |_| Ok(());
                 let log = self.op_log();
                 let log = Some(log.as_os_str());
-                match cmd.to_str() {
+                let exit = match cmd.to_str() {
                     Some("start") => {
                         let a = parse_start(args).expect("start args");
                         let build = || start_request(&a);
@@ -1824,15 +1922,10 @@ mod tests {
                     Some("state") => {
                         let a = parse_state(args).expect("state args");
                         let build = || state_request(&a);
-                        let r = run_with(
-                            &global,
-                            "state",
-                            build,
-                            single(relayed_state),
-                            backend,
-                            exe,
-                            log,
-                        );
+                        let body = |k: &Keeper, rec: &OpRecorder, req| {
+                            state_relayed(k, rec, req, &mut out)
+                        };
+                        let r = run_with(&global, "state", build, body, backend, exe, log);
                         state_exit(r)
                     }
                     Some("delete") => {
@@ -1850,7 +1943,8 @@ mod tests {
                         lifecycle_exit(LifecycleOp::Create, r)
                     }
                     other => panic!("unexpected command {other:?}"),
-                }
+                };
+                (exit, String::from_utf8(out).expect("utf-8"))
             }
 
             /// op ログの `op_stats` の行を `"<op>",success,failure,count` の形で並べる（時間の値は落とす）。
@@ -1942,7 +2036,7 @@ mod tests {
             let state = state_of("c1");
             assert_eq!(
                 keeper.finish(),
-                [stop_kill(2), state.clone(), state.clone(), state]
+                [stop_kill(2), state_of("c1"), state_of("c1"), state]
             );
             assert_eq!(
                 scene.ops(),
@@ -2077,44 +2171,115 @@ mod tests {
             assert_eq!(keeper.finish(), [start("c1"), kill_body(9)]);
         }
 
-        /// OCI state は `bundle`（文字列）と `annotations`（オブジェクト）を要し、保持役の応答からは得られない。
-        /// そのため state は照合まで通っても成功にせず、`UNIMPLEMENTED` の固定文言で失敗する（`null` で埋めた
-        /// 1 行を出さない）。op ログは中継の成功（`vm_keeper_relay.state.ok`）とコマンドの `state` の失敗を 1 件ずつ残す。
+        /// 所属の登録が無い ID の state は中継も起動もせず `NOT_FOUND`（MAC-4・CLI-1）。
         #[test]
-        fn mac4_cli1_2281_state_without_bundle_is_unimplemented() {
-            let mut scene = Scene::new("state");
+        fn mac4_cli1_2281_state_unregistered_is_not_found() {
+            let mut scene = Scene::new("stunreg");
             scene.exe = scene.dir.join("absent");
             let keeper = scene.keeper(Mode::Answer);
-            let exit = scene.run(&["state", "c1"]);
-            assert_eq!(
-                keeper.finish(),
-                [RuntimeRequest::State(IdBody { id: rid("c1") })]
-            );
+            let (exit, out) = scene.run_out(&["state", "c1"]);
+            let served = keeper.finish_all();
+            assert!(served.relays.is_empty(), "{:?}", served.relays);
+            assert_eq!(served.registry, [Request::State(cid("c1"))]);
+            assert!(!scene.marker().exists(), "state must not spawn the keeper");
+            assert_eq!(out, "");
             let CliExit::Error(e) = exit else {
-                panic!("state must not succeed without the bundle: {exit:?}");
+                panic!("an unregistered id must fail: {exit:?}");
             };
             assert_eq!(
                 (e.code(), e.message()),
-                (ErrorCode::Unimplemented, "not implemented on this platform")
+                (ErrorCode::NotFound, "container not found")
             );
-            let log = std::fs::read_to_string(scene.op_log()).expect("op log");
-            let ops: Vec<&str> = log
-                .lines()
-                .filter_map(|l| l.strip_prefix("{\"event\":\"op_stats\",\"op\":"))
-                .filter_map(|l| l.split_once(",\"count\":1,").map(|(head, _)| head))
-                .collect();
             assert_eq!(
-                ops,
-                [
-                    "\"state\",\"success\":0,\"failure\":1",
-                    "\"vm_keeper_ensure\",\"success\":1,\"failure\":0",
-                    "\"vm_keeper_relay.state.ok\",\"success\":1,\"failure\":0",
-                ],
-                "{log}"
+                scene.ops(),
+                ["\"state\",0,1,1", "\"vm_keeper_membership\",0,1,1"]
             );
-            assert!(
-                log.ends_with("{\"event\":\"op_stats_meta\",\"ops\":3,\"dropped_records\":0}\n"),
-                "{log}"
+        }
+
+        /// 保持役が居なければ起動せず（起動役を呼ばない）`UNAVAILABLE`（MAC-4・CLI-1）。
+        #[test]
+        fn mac4_cli1_2281_state_without_keeper_is_unavailable() {
+            let scene = Scene::new("stnokp");
+            let (exit, out) = scene.run_out(&["state", "c1"]);
+            assert!(!scene.marker().exists(), "state must not spawn the keeper");
+            assert_eq!(out, "");
+            let CliExit::Error(e) = exit else {
+                panic!("state without the keeper must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (ErrorCode::Unavailable, "unavailable")
+            );
+        }
+
+        /// create→start→stop→delete の各段の後の state が OCI state の 1 行（created・running・stopped）を出し、
+        /// delete の後と大文字小文字だけ違う ID は `NOT_FOUND`（MAC-4・CLI-1）。pid は出さない（ゲスト内の値）。
+        #[test]
+        fn mac4_cli1_2281_lifecycle_states_through_delete() {
+            let scene = Scene::new("stlife");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::Lifecycle);
+            let placed = share.join("c1");
+            let line = |status: &str| {
+                format!(
+                    "{{\"ociVersion\":\"1.3.0\",\"id\":\"c1\",\"status\":\"{status}\",\"bundle\":\"{}\",\"annotations\":{{}}}}\n",
+                    placed.display()
+                )
+            };
+            let ok = |argv: &[&str]| {
+                let exit = scene.run(argv);
+                assert!(matches!(exit, CliExit::Success), "{argv:?}: {exit:?}");
+            };
+            let state_ok = |want: &str| {
+                let (exit, out) = scene.run_out(&["state", "c1"]);
+                assert!(matches!(exit, CliExit::Success), "{exit:?}");
+                assert_eq!(out, line(want));
+            };
+            let not_found = |id: &str| {
+                let (exit, out) = scene.run_out(&["state", id]);
+                assert_eq!(out, "");
+                let CliExit::Error(e) = exit else {
+                    panic!("{id} must not be found: {exit:?}");
+                };
+                assert_eq!(
+                    (e.code(), e.message()),
+                    (ErrorCode::NotFound, "container not found")
+                );
+            };
+            ok(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
+            state_ok("created");
+            ok(&["start", "c1"]);
+            state_ok("running");
+            not_found("C1");
+            ok(&["stop", "c1"]);
+            state_ok("stopped");
+            ok(&["delete", "c1"]);
+            not_found("c1");
+            let served = keeper.finish_all();
+            assert_eq!(
+                served.relays,
+                [
+                    create_body(&placed),
+                    state_of("c1"),
+                    start("c1"),
+                    state_of("c1"),
+                    stop_kill(15),
+                    state_of("c1"),
+                    delete_body(false),
+                ]
+            );
+            assert_eq!(
+                served.registry,
+                [
+                    Request::Register(cid("c1")),
+                    Request::State(cid("c1")),
+                    Request::State(cid("c1")),
+                    Request::State(cid("C1")),
+                    Request::State(cid("c1")),
+                    Request::Unregister(cid("c1")),
+                    Request::State(cid("c1")),
+                ]
             );
         }
 
@@ -2123,6 +2288,10 @@ mod tests {
         fn mac4_cli1_2281_state_unknown_is_not_resent() {
             let scene = Scene::new("stunk");
             let keeper = scene.keeper(Mode::Hangup);
+            let (global, _) = scene.global(&[]);
+            let base = keeper_base(&global).expect("keeper base");
+            let client = KeeperClient::new(&base).expect("client");
+            client.register(&cid("c1")).expect("register");
             let exit = scene.run(&["state", "c1"]);
             assert_eq!(
                 keeper.finish(),
@@ -2605,7 +2774,7 @@ mod tests {
         }
 
         /// [`IdLock`] は同じ ID だけを排他し、握られていれば待ち 0 で `TIMEOUT`、外れれば待ち手が取れる（MAC-4）。
-        /// 置き場の FIFO は開くときに止まらず `INTERNAL`（REPAIR-5）。
+        /// 置き場の FIFO は開くときに止まらず `INTERNAL`（REPAIR-5）、symlink は辿らず `INTERNAL`。
         #[test]
         fn mac4_cli1_2281_id_lock_excludes_the_same_id_only() {
             let dir = test_root_at(PathBuf::from(format!(
@@ -2645,6 +2814,15 @@ mod tests {
                 .map(|_| ())
                 .expect_err("fifo");
             assert_eq!(e.code(), ErrorCode::Internal);
+            let target = dir.join("target");
+            std::fs::write(&target, "keep").expect("target");
+            std::os::unix::fs::symlink(&target, base.join(ID_LOCKS_DIR_NAME).join("c4"))
+                .expect("symlink");
+            let e = IdLock::acquire(&base, &cid("c4"), ID_LOCK_WAIT)
+                .map(|_| ())
+                .expect_err("symlink");
+            assert_eq!(e.code(), ErrorCode::Internal);
+            assert_eq!(std::fs::read_to_string(&target).expect("target"), "keep");
         }
 
         /// create・delete は保持役とのやり取りのすべてを同じ ID の [`IdLock`] を持ったまま行う（MAC-4・CLI-1）。

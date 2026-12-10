@@ -98,11 +98,11 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     - 2 本目: CLI の `DetachedLifecycleUnsupported` の経路を、基底 `<--root>/@vm-keeper` の `ensure_running` と中継に切り替える。`RelayError::NotSent` だけを未実行（やり直してよい）とし、`Unknown`・`Replied` は構造化エラーで返して再実行も成功扱いもしない。要求ごとに種類・結果・時間の構造化された 1 行を出し、要求の本体は出さない。300 行を超えるため 2 本に分ける（下の「2 本目の 1 本目の記録」）
       - 2 本目の 1 本目: start・kill だけを中継する
       - 2 本目の 2 本目: state（出力の形への写像）と stop（猶予）を中継する。300 行を超えるため、state を先に
-        出し（下の「2 本目の 2 本目の記録（state）」）、stop の猶予を次の本にした（下の「2 本目の 2 本目の
+        出し（下の「3 本目の記録（state）」）、stop の猶予を次の本にした（下の「2 本目の 2 本目の
         記録（stop）」）。stop の猶予の照会が state の中継を使うため、この順にする
     - 3 本目: bundle を `vm-default-share/` の下に置く手順と、所属の登録・解除と create・delete の順序。state は
-      その記録から `bundle`・`annotations` を埋めて成功にする（いまは `UNIMPLEMENTED`）。300 行を超えるため、
-      create と所属の登録（下の「3 本目の記録（create と所属の登録）」）→ delete → state の出力と結合試験の 3 本に分ける
+      その記録から `bundle`・`annotations` を埋めて成功にする。300 行を超えるため、create と所属の登録
+      （下の「3 本目の記録（create と所属の登録）」）→ delete → state の出力と結合試験（下の「3 本目の記録（state）」）の 3 本に分ける
   - 中継のスレッド（#5345 の 2 点目。`crates/supervisor/src/vm_keeper/server.rs`）: 受付ループは中継を実行せず、長さ `RELAY_QUEUE_CAP`（4）の待ち行列へ渡して次の接続へ戻る。中継は専用スレッド 1 本が順に 1 件ずつ実行する。VM への操作（死活確認・中継・停止）は 1 つの mutex で直列にし、受付は死活確認に `try_lock` だけを使う（中継の実行中は確かめを飛ばす。その中継の失敗が VM の異常を返す）。このため status・register・unregister は中継の実行中も予算 5 秒の内に応える（結合試験のシナリオ M）
     - 待ち行列が満杯なら中継せずに `RESOURCE_EXHAUSTED`（`vm keeper relay queue is full`）を返し、ログの `result` は `queue_full`。実行はしないが、plugin-macos もゲストのコマンドの失敗を `RESOURCE_EXHAUSTED` で返すため、起動役からは実行後の失敗と区別できない。起動役は他の `Replied` と同じく扱い、再実行しない。深い待ち行列は採らない。1 件が最大 10 秒かかり、起動役の読み取りも 10 秒のため、深く積んでも起動役が去った後の要求が増えるだけになるため
     - 終了の手順では待ち行列を閉じ、残った中継は実行せず `UNAVAILABLE`（`the vm keeper is stopping`。`result` は `stopping`）を返す。実行中の 1 件の終わり（最長で中継の期限 10 秒）を待ってから VM を止める。中継のスレッドが作れない・途中で終わったら（panic を含む。VM の喪失とは数えない）保持役は `INTERNAL`（`vm keeper relay thread ended`）で終わる（停止の順序は保つ）。受付は、スレッドの終わり・VM のロックの poison（ロックを持ったままの panic。`is_finished` より先に見えうる）・待ち行列の受け手の消失（`try_send` の切断。その要求には `UNAVAILABLE` を返す）のどれを見ても、次の接続を受けずに停止の手順へ移る
@@ -127,29 +127,35 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       以後の create も断られ、登録がある間は保持役も止まらないため
     - 試験: `keeper_relay.rs` の単体試験（`NotSent` の 1 回のやり直し、2 回で止めること、`Unknown`・`Replied` を再送しないこと、起動の確認の失敗で中継しないこと、応答の ID・状態の照合と不一致の `mismatch` の記録、`start --audit-policy` と kill のシグナル・宛先の写像）。偽の起動・中継で回し、実 VM と保持役の実プロセスは使わない
     - CLI からの通し（`keeper_relay.rs` の `tests::keeper_socket`）: 解析した CLI の引数から `run_with` を呼び、`<--root>/@vm-keeper` の socket で待つ偽の保持役へ start・kill を 1 回ずつ通す（届いた種類・ID・シグナル・宛先、終了コード）。`NotSent` は起動（偽の実行ファイル）を挟んだ 1 回のやり直し、`Unknown` は再送しないことも照合する。差し替えるのは plugin の検証（plugin_backend の試験が受け持つ）と保持役の実行ファイルだけ。実行ファイルを起動する試験にしないのは、信頼済みの plugin-macos（許可済みハッシュと ping）を用意する仕組みが cli の試験に無いため。保持役の窓口は unix の UDS のため、Linux の PR の CI でも回す
-  - 2 本目の 2 本目の記録（state。MAC-4・CLI-1・REPAIR-4・REPAIR-5。`keeper_relay.rs` の `run_state`）: macOS
-    （cli の `plugin` feature あり）の `state` は、状態ストアを読まず保持役へ `Relay(State)` を中継する。手順・やり直し
-    （`NotSent` だけ 1 回）・期限・op ログの形（`vm_keeper_relay.state.<結果>` とコマンドの `state`）は 2 本目の 1 本目と同じ
+  - 3 本目の記録（state。MAC-4・CLI-1・REPAIR-4・REPAIR-5。`keeper_relay.rs` の `run_state`・`state_relayed`）: macOS
+    （cli の `plugin` feature あり）の `state` は、状態ストアを読まず、保持役への所属の照会（`State`）と
+    `Relay(State)` の中継から OCI state の 1 行を出す。中継の手順・やり直し（`NotSent` だけ 1 回）・期限は 2 本目の 1 本目と同じ
+    - 起動しない: 照会も中継も `Spawn::No`。読み取りで VM を起こさない。保持役が居なければ `UNAVAILABLE`
+      （`unavailable`）で、起動役を呼ばない。新しい保持役は前の世代の所属を持たないため、入れ替わった後の照会は
+      `NOT_FOUND` になり、前の世代のコンテナの状態を新しい VM から読むことはない
+    - 照会が先: 所属の登録が無い ID は中継せず `NOT_FOUND`（`container not found`）。登録はバイト一致で照合し、
+      大文字小文字だけ違う ID は別物として `NOT_FOUND` になる。VM を失った登録は保持役が `UNAVAILABLE`
+      （`backend vm lost`）を返す。照会の結果は op ログの `vm_keeper_membership` に残す
     - 応答の照合: ID が要求と同じで、状態と pid・終了コードの組が core の 4 つの形（`creating`、pid つきの `created`・
       `running`、終了コードつきの `stopped`。pid・終了コードは省略可）のどれかであること。外れたら `INTERNAL` の
       `mismatch` で、出力を作らない
-    - 出力: 作らない。照合に通った応答も成功にせず、`UNIMPLEMENTED`（固定文言 `not implemented on this platform`）で
-      返す。OCI state は `bundle`（文字列）と `annotations`（オブジェクト）を要し、保持役の応答には無く、CLI も
-      `--root` の下に記録を持たない。値を作って埋めたり `null` を出したりすると、型付きで読む利用側が拒否する。
-      3 本目で bundle の配置と所属の登録を入れたら、その記録から埋めて成功にする。op ログは中継の
-      `vm_keeper_relay.state.ok` と、コマンドの `state` の失敗を残す。いまは create を中継しないため、本番では
-      plugin の `NOT_FOUND`（下の `container not found`）で返るのが普通
+    - 出力: `{"ociVersion":"1.3.0","id":..,"status":..,"bundle":..,"annotations":{}}` の 1 行（supervisor の
+      `InspectReport` で組む。Linux の state と同じ形）。`bundle` は create が置いた `<共有ルート>/<ID>`、`annotations` は
+      空（create が `--label` を断るため）。`pid` は出さない。plugin-macos の pid はゲスト内の値で、ホストのプロセスではない
+    - ロック: state は `IdLock` を取らない。登録も bundle も変えず、create の長い複製の間 create・delete と待たせ合わない
+      ため。途中の create・delete は照会か plugin の `NOT_FOUND` で返り、知らないコンテナの bundle を出さない。
+      照会と中継の間に delete が終わったときも plugin の `NOT_FOUND` になる
     - 失敗の文言: CLI の固定文言の表（`commands.rs` の約束。保持役・plugin の文言・パス・ID を出さない）に写す。
-      保持役へ触れる前の失敗は Linux の state と同じ写し方（状態ルートの親の不在は `NOT_FOUND` の別の文言）で、
-      保持役の実行ファイルの不在だけは CLI 自身の固定文言（`the vm keeper executable is not installed next to the cli`）を出す。
-      最後の試行で plugin が失敗を答えた（`Replied`）ときは code ごとの固定文言（`NOT_FOUND` は `container not found`）。
-      起動の確認・通信・照合の失敗は code ごとの固定文言で、`NOT_FOUND` だけはコンテナの不在と読ませないよう
-      `UNAVAILABLE` にする。`Unknown` の区別は op ログの `vm_keeper_relay.state.unknown` に残る。start・kill の文言
-      （保持役・plugin の文言をそのまま出す）は変えない
+      保持役へ触れる前の失敗は Linux の state と同じ写し方（状態ルートの親の不在は `NOT_FOUND` の別の文言）。
+      保持役か plugin が失敗を答えた（`Replied`）ときは code ごとの固定文言（`NOT_FOUND` は `container not found`）。
+      通信・照合の失敗は code ごとの固定文言で、`NOT_FOUND` だけはコンテナの不在と読ませないよう `UNAVAILABLE` にする。
+      保持役の実行ファイルの不在だけは CLI 自身の固定文言（`the vm keeper executable is not installed next to the cli`）を出す
     - やり直し: state は読むだけだが、`Unknown`・`Replied` は start・kill と同じく再送しない（中継の約束を操作で分けない）
     - 試験: `keeper_relay.rs` の単体試験（応答の 4 つの形の写像と別 ID・表せない組の `INTERNAL`、ID の検査、固定文言）、
-      `tests::keeper_socket` の state の通し（照合が通っても `UNIMPLEMENTED`・届いた要求・op ログの 3 行、`Unknown` は
-      再送しない）
+      `tests::keeper_socket` の state（未登録の `NOT_FOUND`・保持役が居ないときの `UNAVAILABLE`、どちらも起動しない、
+      `Unknown` は再送しない）と、偽の保持役での create → state → start → state → stop → state → delete → state の
+      通し（各段の 1 行の完全一致、大文字小文字違いと delete の後の `NOT_FOUND`、届いた中継と照会の並び）。
+      実 VM では未計測。保持役の実プロセスを CLI の実行ファイルから通す受け入れ試験は ④（#2281 の残り）で足す
   - 2 本目の 2 本目の記録（stop。MAC-4・CLI-1・REPAIR-4・REPAIR-5。`keeper_relay.rs` の `run_stop`）: macOS
     （cli の `plugin` feature あり）の `stop` は、保持役への kill・state の往復で猶予つきの停止を組む。分け方は core の
     proxy の stop（`runtime_proxy.rs`）と同じ。plugin の stop RPC は SIGKILL・猶予 0 しか受けないため使わない
@@ -204,9 +210,10 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       別の CLI が起こした新しい保持役へ届いた場合は、保持役が待ち行列へ入れる時点で所属が生きた登録か照合し、
       無ければ plugin へ渡さず `FAILED_PRECONDITION`（`the container is not registered with this vm keeper`）で断る。
       新しい保持役は前の世代の所属を失ったものとして読み、参照数に入れないため、そこで create を通すと猶予の後に
-      VM が止まりコンテナを失う。照合は待ち行列へ入れる時点だけで、実行までに解除されても見ない。start・kill・state は
+      VM が止まりコンテナを失う。照合は待ち行列へ入れる時点だけで、実行までに解除されても見ない。start・kill は
       `Spawn::Yes` のまま（既存のコンテナに作用し、新しい保持役の plugin にはコンテナが無いので `NOT_FOUND` で止まる）。
-      新しい状態を作るのは create だけなので、照合と `Spawn::No` は create にだけ入れる
+      新しい状態を作るのは create だけなので、待ち行列での照合は create にだけ入れる。state は読み取りのため
+      `Spawn::No` で、所属の照会を先に行う（上の「3 本目の記録（state）」）
     - 受ける指定: `--bundle` だけ。形式の検査（ID・`--label`・bundle のパス → ネットワーク系 → 起動オプション → pasta）を
       先に行い、形式の不正は運べない指定と組でも `INVALID_ARGUMENT` を返す。`-p` の権限モデルは解決しない（どの解決でも
       下の判定で断るため）。起動オプションの文書は `-p` を除いて組む（`-p` の形式はネットワーク系で検査済みで、
@@ -229,9 +236,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       config.json は 0644。ゲストからは virtiofs 越しに所有者以外として読まれうるため（実 VM で未確認）
     - 観測（REPAIR-4）: `vm_keeper_ensure`・`vm_keeper_register`・試行ごとの `vm_keeper_relay.create.<結果>`・
       `vm_keeper_create_cleanup.<段>` と、コマンド全体の `create`。要求の本体・ID・パスは記録しない（文言にもパスを入れない）
-    - 後の本: state の出力（登録と bundle から埋める）と、偽の
-      保持役と実プロセスでの create → start → state → stop → delete の結合試験。start の失敗の後に state の中継で
-      突き合わせる案も後の本で扱う
+    - 後の本: start の失敗の後に state の中継で突き合わせる案は、core 側の扱いと合わせて後の本で扱う
     - 試験: `tests::keeper_socket` の create の通し（登録・配置・中継の成功と置いた物の中身・権限、登録の衝突、置き場所の
       既存、plugin の失敗で残すこと、保持役の `NOT_RELAYED` の 5 つの文言での片付けと片付けの失敗の報告、`Unknown`・照合の外れで
       残すこと、登録の後に保持役が居なくなったとき中継せず片付けること、`--label` を含む保持役に触れない拒否と、形式の不正が
@@ -283,12 +288,13 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       試し、60 秒（delete の有界な所要: 中継 2 試行 50 秒と解除 5 秒）で `TIMEOUT`（`another create or delete of this
       container is still in progress`）を返す。ロックを持つ間の待ちは保持役への要求（各々期限つき）と起動の確認だけで、
       保持役は CLI の ID のロックを取らず、CLI は ID のロックを 1 つしか持たないので、待ちは輪にならない。APFS では大文字小文字だけ違う
-      ID も同じロックファイルを使い、互いに直列になる（害は待ちだけ）。ロックファイルは消さない（消すと別の open と取り違える）
+      ID も同じロックファイルを使い、互いに直列になる（害は待ちだけ）。ロックファイルは消さない（消すと別の open と取り違える）。
+      ロックファイルは symlink を辿らずに開き（`O_NOFOLLOW`）、FIFO 等も含めて通常ファイルでなければ `INTERNAL`
     - 試験: `tests::keeper_socket` の delete の通し（create の後の delete で bundle と登録が消えることと op ログ、拒否された create が
       残した物の回収、何も無い ID の `NOT_FOUND`、`Replied`・`NOT_RELAYED`・`Unknown`・照合の外れで何も消さないこと、
       `NotSent` の起動からのやり直し、片付けの失敗の報告、保持役に触れない拒否、保持役とのやり取りがすべて ID のロックの中で
       起きることと delete 2 本の後の create が新しい世代を残すこと）、`IdLock` の単体試験（同じ ID だけの排他・解放後の取得・
-      FIFO の拒否）、`check_reply` の単体試験、`keeper_bundle.rs` の `remove_placed` の単体試験（パス境界・大文字小文字だけ
+      FIFO・symlink の拒否）、`check_reply` の単体試験、`keeper_bundle.rs` の `remove_placed` の単体試験（パス境界・大文字小文字だけ
       違う ID で消さないこと）、`binary_entry.rs` の `sec1_stop_delete_fail_closed_off_linux`（入口の振り分け）
   - 別 issue: 書き込める rootfs の層、1 MiB を超える出力（#5305）、delete でのコンソールログの消去（#5327）、#5320・#5322・#5323・#5325・#5326・#5329・#5339・#5340・#5342・#5344、platform-macos の vsock の「期限後に届いた接続は閉じる」約束（`vm.rs` の接続の受け付け）。中継の期限の配分と、中継の実行中の待ちの長さは実 VM で未計測（#5322）
 

@@ -15,6 +15,7 @@ CRI の `Exec`・`Attach`・`PortForward` は、RPC 自体ではデータを流�
 | Attach の SPDY/3.1・remotecommand・Upgrade 後のセッション | 実装済み（fake backend での結合試験）。本番の backend は読み取り専用〔`LogFollowAttachBackend`。回転ログの follow〕で結線済み。非 Linux ではこの読み取り専用が本番で、stdin・tty は RPC 時と接続時に `INVALID_ARGUMENT`。Linux の本番は完全版（#4077・#4078）。backend が無ければ Attach は結線済みと答えず、RPC は `UNIMPLEMENTED`） | #681（TASK-63.3）・#3763 |
 | PortForward | `PortForwardHandler` は実装済み。NODE の dialer で結線済み。POD は `PodNetnsDialer`（#4484。保持役の fd と `netns-dial` helper）で、Linux・非 root で保持役（`ProductionPodHolder`）を注入した構成だけ結線済み（#4486）。それ以外の構成（rootful・注入なし・非 Linux）は RPC 時に `UNIMPLEMENTED`、`CONTAINER`・`TARGET`・未知の network も RPC 時に `UNIMPLEMENTED`（別の固定文。#4485）、`POD` で保持役の記録が無ければ `FAILED_PRECONDITION`。実機は `netns_dial_userns`（#4480・#4481）と `production_binary_exec_real` の段 F（#4487）で照合済み（platform-ci の ubuntu）。実 crictl・kubectl での確認は人間担当（#3730） | #682（TASK-63.4）・#3755・#3766（#4477〜#4487） |
 | plugin-cri からのサーバー起動と `with_streaming` での注入 | 実装済み（loopback で起動し `StreamDispatcher` で注入。結線済みは PortForward〔NODE と、Linux・非 root で保持役を注入した構成の POD。#3755・#4486〕・Attach〔読み取り専用。#3763〕・Exec〔Linux のみ。#3761〕。非 Linux の Exec は「not wired」の `UNIMPLEMENTED`） | #3754 |
+| `ExecSync`（単項 RPC。Exec の helper を再利用） | 設計済み・未実装（現状 `UNIMPLEMENTED`。下の「ExecSync（#4137）」） | #4137・#5360〜#5364 |
 | 本番 backend（Exec の helper・Attach・PortForward の dialer） | PortForward の NODE の dialer は実装済み（#3755）。Exec の stream-exec helper は実装済み（#3760）、plugin-cri 側の本番 launcher と結線も実装済み（#3761。tty も #4417 で結線済み）。Attach は段階 1（読み取り専用）が実装済み（#3763）で、完全版も Linux で実装済み（#4077・#4078）で、実機前提試験 `production_binary_attach_real` も済み（#4079。往復・EOF・resize を照合。platform-ci の ubuntu）。POD の PortForward も実装済み（#3766 の子 issue #4477〜#4487。Linux・非 root で保持役を注入した構成だけ結線）。設計は「本番 backend の設計」の節 | #3753〜#3766 |
 
 ## バインドの方針
@@ -615,6 +616,7 @@ sys に新しい unsafe を足す子（#4478・#4479・#4483）は、PR 本文�
 | `StreamingServer` の SIGTERM での停止 | 受信の検知（100 ms 周期）で待ち受けを閉じる（待ちなし。#3754）。受け付け済みのセッションはシグナルから 5 秒（`STREAMING_DRAIN_WAIT`）ドレインし、期限で exec を止めて 1 秒（`STREAMING_CLOSE_WAIT`）待ち、残りを強制クローズする。gRPC の猶予 10 秒以内に収まり、streaming は全体の上限を延ばさない（全体は #4340 で op-stats の最後の書き出し 1 秒が別に足されて 14.7 秒）（#4164。暫定値のまま承認。#4116 の項目 9・2026-11-12） |
 | helper の fd 2 の読み手（#4171） | 読み取りの刻み 100 ms / 停止後の drain 50 ms / 終了時の待ち 500 ms / 絶対期限 25 秒 + 3600 秒 + 30 秒 |
 | 要求元の切断の検知（helper の serve の刻み）/ 検知から helper の終了まで | 20 ms / 合否値 2 秒（通知処理のない通常ケース。遅延・回収失敗ケースは検知最大 5 秒・回収込み 約 15 秒。期限と `hold_grace` は不変）。#4165。実装済み（#4166）。実機前提試験は `stream_exec_real` の `requester_killed` と `production_binary_exec_real` の段 4（#4167） |
+| `ExecSync`（#4137。未実装） | 起動 30 秒（`launch_timeout`）/ コマンド `timeout` 秒（0 と 541 以上は 540 秒。`Started` から）/ 終了後の流し切り 5 秒。起動前の状態読み取り 1 秒を足して合計 576 秒で `PLUGIN_REQUEST_TIMEOUT` 600 秒の内側（下の「ExecSync（#4137）」） |
 
 ### 実装単位と兄弟 issue の対応
 
@@ -653,7 +655,116 @@ sys に新しい unsafe を足す子（#4478・#4479・#4483）は、PR 本文�
 1. pty をホストの devpts で代わりに割り当てる方式は採らない（変えるならオーナー判断）
 2. argv[0] の PATH の解決（#2439）が出るまでは、相対パスを拒否する
 
-CRI の `ExecSync`（現状 `UNIMPLEMENTED`）も本設計の helper を再利用できる見込みだが、本件の対象外である。
+CRI の `ExecSync` は本設計の helper を再利用する。方式は下の「ExecSync（#4137）」。
+
+## ExecSync（#4137・CRI-2・CRI-6・SUP-6・SEC-1・REPAIR-3・REPAIR-5）
+
+`ExecSync` は URL を返さず、コマンドを終わりまで動かして stdout・stderr・終了コードを 1 回の応答で返す単項 RPC である。kubelet の exec プローブ（liveness・readiness・startup）とライフサイクル hook（PostStart・PreStop）が使う。現状は `UNIMPLEMENTED`（`crates/cri/src/runtime_service.rs` の `exec_sync`）。本節は Agent が決めた方式で、オーナーの承認は得ていない。
+
+### 一次情報
+
+| 出典 | 内容 |
+| ---- | ---- |
+| cri-api v0.37.1 の `api.proto`（`crates/cri/proto/api.proto`） | `ExecSyncRequest.timeout` は「Timeout in seconds to stop the command. Default: 0 (run forever)」。`ExecSyncResponse` の stdout・stderr は「The runtime should cap the output of this response to 16MB」で、超えた分は捨ててエラーにせずに続ける（CVE-2022-1708・CVE-2022-31030） |
+| kubernetes/cri-client v0.34.0 `pkg/remote_runtime.go`（498〜543 行） | timeout が 0 でなければ gRPC の期限は `r.timeout`（既定 2 分）+ timeout、0 なら期限なし。`codes.DeadlineExceeded` を `ErrCommandTimedOut` に読み替える。終了コードが 0 以外なら `CodeExitError`。受信の上限は `pkg/utils.go` の `maxMsgSize` 16 MiB |
+| kubernetes v1.34.0 `pkg/probe/exec/exec.go`・`pkg/kubelet/prober/prober.go` | プローブは `TimeoutSeconds` を timeout に渡し、出力は stdout と stderr を合わせて先頭 10 KiB（`maxReadLength`）だけ使う。終了コード 0 が成功、それ以外が失敗 |
+| kubernetes v1.34.0 `pkg/kubelet/lifecycle/handlers.go`（79 行） | ライフサイクル hook の exec は timeout 0（無期限）で呼ぶ |
+| containerd v2.1.0 `internal/cri/server/container_execsync.go` | stdout・stderr にそれぞれ 16 MiB（`maxStreamSize`）の上限を付け、超えた分は捨てて書き込みは成功扱い。timeout は `process.Start` の後から数え、0 なら期限なし。期限切れは SIGKILL・終了待ち・I/O の流し切りの後に `timeout … exceeded` を返し、`errgrpc.ToGRPC` で `DEADLINE_EXCEEDED` になる |
+
+### 方式
+
+`CriRuntimeService::exec_sync` が、Exec と同じ注入トレイト `ExecStreamLauncher`（plugin-cri の `SupervisorExecLauncher`。上の「Exec（SUP-6・SEC-1・REPAIR-2・REPAIR-5）」）で stream-exec helper を起動し、出力を上限つきで集めて応答を組み立てる。
+
+- 起動: `ExecLaunch { container_id, cmd, tty: false, stdin: false, stdout: true, stderr: true, instance }`。`ExecSyncRequest` に tty・stdin は無い。制御チャネルの新しい種別（kind）・trait のメソッド・helper の引数は足さない。namespace・cgroup・seccomp・capability の継承（SEC-1）、kind 6 の pidfd と kind 7 のガード、名前の argv[0] の解決はすべて Exec の経路のまま
+- 注入: cri に `CriRuntimeService::with_exec_sync(Arc<dyn ExecStreamLauncher>, accepts_relative_command: bool)` を足す。2 つ目の引数は名前の argv[0] を起動役が解決できるかの印で、Exec では `ExecStreamHandler::accepts_relative_command` が持つ値と同じもの（launcher 自身は印を持たない）。plugin-cri は Linux で Exec の dispatcher へ渡すものと同じ `Arc`（`main.rs` の `exec_dyn`。`bind_production_streaming` へ move する前に clone する）と同じ印を渡し、`MAX_EXEC_SESSIONS`（64）と回収できない helper の保持（8）を Exec と共有する。未注入（非 Linux・試験の既定）は今と同じ `UNIMPLEMENTED`（固定文）のままで、実装済みを装わない（REPAIR-3）
+- ExecSync 専用の同時数の上限 `MAX_EXEC_SYNC_SESSIONS` = 16（cri の semaphore。待たずに取り、取れなければ `RESOURCE_EXHAUSTED`）: ExecSync は gRPC の要求を最長 576 秒握る。plugin-cri の gRPC サーバーは 1 接続あたりの同時数が 64（`concurrency_per_connection`・`max_concurrent_streams`。`crates/plugin/src/grpc.rs`）で、kubelet は 1 接続で全 RPC を送る。遅いプローブや timeout 0 の hook が 64 件並ぶと、同じ接続の `ListContainers`・`ContainerStatus`・`StopContainer` が待たされ PLEG が異常になりうる。また Exec と共有する 64 の枠を使い切り、`kubectl exec` も `RESOURCE_EXHAUSTED` になる。16 は接続の同時数と Exec の枠のどちらにも 48 の空きを残す値で、暫定値（実機の確認〔#3730〕か運用で `RESOURCE_EXHAUSTED` を観測したら見直す）
+- 検査の順: 1. 未注入は `UNIMPLEMENTED`、2. 入力（`container_id`・cmd が空でない・件数 `MAX_EXEC_ARGS`・合計バイト数 `MAX_EXEC_CMD_BYTES`・timeout が負でない）は `INVALID_ARGUMENT`、3. argv[0] の規則は Exec と同じ（#2439 の決定 1-B・#5215。印が偽なら絶対パス以外は `INVALID_ARGUMENT`、真なら名前をコンテナの `PATH` で解決する）、4. 未知の ID は `NOT_FOUND`、5. running でなければ `FAILED_PRECONDITION`、6. create 時のインスタンスと現在のインスタンスの照合（#4322。不一致・記録なしは `FAILED_PRECONDITION` の `MSG_EXEC_INSTANCE_NOT_CREATED_ONE`）、7. 専用の同時数の上限、8. 起動。2・3 は別に書き起こさず、Exec と共有する関数にする（規則の食い違いを作らない）。今の `validate_exec_request` は `&v1::ExecRequest` を受けて stdio の検査も含み、`require_exec_options` は `StreamingUrlIssuer` のメソッドなので、`(container_id, cmd)` と印を受ける関数を切り出して両方から呼ぶ。`/` を含む相対パス（`bin/sh` など）は Exec と同じく起動役の引数の検査（`StreamExecArgs::new`）が `INVALID_ARGUMENT` の固定文で拒否する
+- 起動時の照合: `ExecLaunch.instance` に 6 で読んだ値を入れ、起動役が起動時の状態読み取りで同じ照合をする（#4286 の義務。違反は `FAILED_PRECONDITION` の `MSG_EXEC_INSTANCE_CHANGED`）。照合の窓の大きさは Exec と同じ
+- 収集: stdout と stderr を終了の待ちと並行して読む（読まないと helper との socketpair が詰まり、コマンドが書き込みで止まる）。終了の後は、残りを流し切りの期限（Exec の `drain_timeout` と同じ 5 秒）まで読む
+
+### timeout（REPAIR-5）
+
+| 値 | 扱い |
+| -- | ---- |
+| 負 | `INVALID_ARGUMENT`（固定文） |
+| 0 | 上限 `MAX_EXEC_SYNC_TIMEOUT`（540 秒）に置き換える |
+| 1〜540 | その秒数 |
+| 541 以上 | 540 秒に切り詰める（拒否しない） |
+
+- 数え始め: helper の `Started` の後（起動の 30 秒〔`launch_timeout`〕は別に数える）。containerd と同じ
+- 期限切れ: `ExecSession` を drop する。helper は SIGKILL され、kind 7 のガードが exec の子 cgroup を `cgroup.kill` で回収する（Exec の切断時と同じ経路。コマンドと子孫は残らない）。応答は gRPC の `DEADLINE_EXCEEDED`（固定文 `exec sync timed out`。argv・ID を含めない）。kubelet は `ErrCommandTimedOut` に読み替え、プローブを失敗にする。containerd と同じコード
+- 540 秒の根拠: plugin-cri の gRPC サーバーの `PLUGIN_REQUEST_TIMEOUT`（600 秒）は単項 RPC にも効く（tonic の `GrpcTimeout` がサーバーの値とクライアントの `grpc-timeout` の短いほうで handler の future を打ち切る）。超えると handler の future が drop されてコマンドは止まる（`HelperGuard` の SIGKILL）が、応答は `CANCELLED`（`Timeout expired`）になり、kubelet の `ErrCommandTimedOut` に読み替わらない。こちらの期限を先に効かせるため、起動前の状態読み取り 1 秒（`exit_observe_timeout`）+ 起動 30 秒 + 540 秒 + 流し切り 5 秒 = 576 秒とし、600 秒との差 24 秒を余裕に取る。起動・流し切りの期限と 540 秒は cri の `pub` 定数（`EXEC_SYNC_LAUNCH_TIMEOUT`・`EXEC_SYNC_DRAIN_TIMEOUT`・`MAX_EXEC_SYNC_TIMEOUT`）にし、この不等式を plugin-cri の単体試験で固定する（どれかを変えたら落ちる）
+- 0 を無期限にしない理由: CRI は 0 を「無期限」と定めるが、無期限の待ちは REPAIR-5 に反し、helper・枠・gRPC の要求を握り続ける。kubelet が 0 を渡すのはライフサイクル hook で、PostStart・PreStop の hook は 540 秒を超えて動くと打ち切られる（CRI との意図的な差）。PreStop は、kubelet が猶予（`terminationGracePeriodSeconds`）を過ぎると待つのをやめてコンテナを止めるが、ExecSync の RPC 自体は取り消さない。pid が `CONTAINER` の pod では init の終了で pid namespace ごと exec のプロセスも消えて `exit_code` 137 で返り、pid が `POD` の pod では 540 秒まで残る（下の「残余」）
+- 541 以上を拒否しない理由: 拒否するとプローブが毎回失敗し、Pod が Ready にならない・再起動を繰り返す。切り詰めた場合は kubelet の期限（2 分 + timeout）より先にこちらが `DEADLINE_EXCEEDED` を返すので、kubelet 側の見え方はタイムアウトのまま
+- 取り消し: kubelet が要求を取り消すと tonic が handler の future を drop し、`ExecSession` の drop で helper が止まる（期限切れと同じ回収）
+- helper の `--timeout-ms`（3600 秒。`MAX_EXEC_HOLD_SECS`）は変えず、後ろ盾として残す（helper へ渡す値を要求ごとに変えるには launcher の引数が要る。却下案 4）
+
+### 出力の上限（SEC-1・REPAIR-5・OWASP A04）
+
+- stdout・stderr それぞれ `MAX_EXEC_SYNC_OUTPUT_BYTES` = 2 MiB − 4 KiB（2,093,056 バイト）まで集める。超えた分は読み続けて捨て、エラーにしない（CRI の定めと containerd の挙動と同じ。読むのをやめるとコマンドが書き込みで止まり、期限切れに化ける）
+- 上限が CRI・containerd の 16 MiB より小さい理由: plugin-cri の RuntimeService は応答の符号化に `GRPC_MAX_MESSAGE_BYTES`（4 MiB。`crates/plugin/src/grpc.rs`）を課しており、16 MiB 集めると応答が送れず `RESOURCE_EXHAUSTED` 系の失敗になる。2 本の合計 4 MiB − 8 KiB は protobuf の枠（タグ・長さ・exit_code で数十バイト）を足しても 4 MiB に収まる。kubelet のプローブが使うのは先頭 10 KiB なので、プローブの判定は変わらない
+- 2 本で上限を共有しない: 共有すると、どちらが先に書いたかで残る内容が変わる（試験が決定的にならない）
+- 切り詰めの有無は応答に載せない（CRI の応答に欄が無い）。計装で数える（下の「観測」）
+- 最悪の保持: 専用の同時数 16 × 約 4 MiB = 約 64 MiB（CORE-7 の常駐目標の外の、要求が来たときだけの確保）
+
+### 終了コードと失敗の写し方
+
+| 起きたこと | 応答 |
+| ---------- | ---- |
+| コマンドが終了（`Exited(n)`） | `OK`・`exit_code = n` |
+| シグナルで終了（`Signaled(s)`） | `OK`・`exit_code = 128 + s` |
+| 起動の前段の失敗（`NotStarted`・`SetupFailed`） | `OK`・`exit_code` は Exec と同じ 125 / 126 / 127（#4116 の項目 4） |
+| timeout | `DEADLINE_EXCEEDED`（`exec sync timed out`） |
+| `launch_timeout`（`Started` が 30 秒内に来ない） | `DEADLINE_EXCEEDED`（`exec sync launch timed out`。文で timeout と区別する） |
+| ExecSync 専用の同時数の上限 | `RESOURCE_EXHAUSTED`（固定文） |
+| 起動役が返すエラー（supervisor 不在・helper の起動失敗の `UNAVAILABLE`、Exec と共有の枠の `RESOURCE_EXHAUSTED`、`/` を含む相対パスの `INVALID_ARGUMENT`、`NOT_FOUND`、not running・起動時のインスタンス不一致〔`MSG_EXEC_INSTANCE_CHANGED`〕の `FAILED_PRECONDITION`、plugin-cri の停止〔SIGTERM の `shutdown_all`〕の `UNAVAILABLE`） | 起動役のコードと固定文のまま返す（縮退して別経路で動かさない） |
+| 終了の後の流し切りが 5 秒で終わらない | `OK`・集めた分と終了コードを返し、計装で数える |
+| その他（stdio の食い違い・helper の応答の破損） | `INTERNAL` |
+
+- 写像は plugin-cri の `exec_launcher::map_outcome`（Exec の `exit` future）をそのまま使い、ExecSync 用に別の写像を作らない。Exec の SPDY の Status と同じ終了コードが返る
+- Exec の起動失敗はクライアントへ一律 `InternalError` を返すが、ExecSync は単項 RPC で gRPC のコードを返せるので、kubelet が読み替える `DEADLINE_EXCEEDED` と、利用者が直せる `UNAVAILABLE`・`RESOURCE_EXHAUSTED`・`FAILED_PRECONDITION` を分ける。起動役の文はすでに固定の英文（ID・argv・パスを含まない）なので、そのまま通す
+- エラーの文は固定の英文で、argv・パス・ID・出力を含めない。helper の fd 2 の診断（#4171）は Exec と同じく plugin-cri の stderr の構造化行へ出し、応答には入れない
+- 流し切りの期限切れを失敗にしない理由: コマンドは終わっており終了コードは確定している。kind 7 のガードが子孫を回収するので、通常は終了の直後に EOF が来る。containerd は `drain_exec_sync_io_timeout` を設定したときだけ失敗にする（既定は期限なし）が、無期限の待ちは採れず、失敗にするとプローブが偽の失敗になる
+
+### 観測（REPAIR-4）
+
+操作別計装に `cri.exec_sync`（成否と gRPC コード）を足し、`cri.exec_sync.timeout`・`cri.exec_sync.output_truncated`・`cri.exec_sync.drain_timeout` を別の行で数える（60 秒周期の `op_stats` 行。#4228 のスナップショットにも出る）。名前は固定の 4 種で、CRI 記録器の名前数の最悪値は 49 種から 53 種になり、`MAX_TRACKED_OPS`（64）− 8 の余裕（56）に収まる（plugin-cri の試験の値は計装と同じ子 issue で直す）。出力・argv・ID は記録しない。
+
+### 却下案
+
+1. supervisor に常駐の ExecSync の受け口を足す: Exec で却下した案 β と同じ理由（argv が制御チャネルの固定長 frame に収まらず可変長 frame が要る、helper へ fd を渡すのに sys の外の unsafe か 2 段目の SCM_RIGHTS が要る、待ちのスレッドが supervisor に常駐する）
+2. plugin-cri の中で `run_command_with_pidfd_*` を直接呼ぶ: plugin-cri は tokio の多スレッドのプロセスで、exec の fork・setns が要る単一スレッドの前提を満たさない（Exec の helper を作った理由と同じ）
+3. 内部で streaming の URL を発行して自分で接続する: トークン・HTTP・SPDY を経る理由が無く、接続の上限（`max_connections`）を消費し、停止時のドレインの対象にもなる
+4. trait に期限を足し、helper の `--timeout-ms` を主の期限にする: helper の引数と launcher の口が変わり、Exec と ExecSync で launcher の契約が分かれる。drop による回収で同じ停止が得られるので、期限は cri 側の 1 か所に置く
+5. stdout・stderr に CRI どおり 16 MiB の上限を付ける: 4 MiB の符号化の上限で応答が送れない
+6. `GRPC_MAX_MESSAGE_BYTES` を上げる: plugin 境界の全 RPC の共有定数で、全 RPC の受信の確保量（OWASP A04）が広がる
+7. 2 本で上限を共有する: 結果が時機で変わる
+8. timeout 0 を無期限にする: REPAIR-5 に反する
+9. 上限を超える timeout を拒否する: プローブが常に失敗する
+10. 起動の前段の失敗（125 / 126 / 127）を gRPC のエラーにする: Exec の SPDY の Status と終了コードが食い違う（同じコマンドが Exec では終了コード、ExecSync ではエラーになる）。#4116 の項目 4 で承認した写像を両方で使う
+11. ExecSync 専用の上限を置かず Exec の 64 だけを共有する: 上の「専用の同時数の上限」の理由で、kubelet の他の RPC と `kubectl exec` を止めうる
+
+### 子 issue（すべて 2h 以下・phase:7・#4656 の sub-issue）
+
+| issue | 内容 |
+| ----- | ---- |
+| #5360 | cri: 上限つきの出力の収集（2 本・各 `MAX_EXEC_SYNC_OUTPUT_BYTES`・超過分は読み捨て）と timeout の正規化（負は拒否・0 と 541 以上は 540）の純部品、期限の `pub` 定数、Exec と共有する argv の検査関数の切り出し（Exec の挙動は変えない）と単体試験 |
+| #5361 | cri: `exec_sync` の本体（`with_exec_sync` の注入・検査の順・専用の同時数の上限・起動・期限・流し切り・コードの写し方）と偽の launcher での結合試験 |
+| #5362 | cri・plugin-cri: 計装（`cri.exec_sync` と別の行 3 種）と plugin-cri の記録器の名前数の試験の値 |
+| #5363 | plugin-cri: Linux で Exec と同じ `Arc` と印を注入する結線と、`PLUGIN_REQUEST_TIMEOUT` > 状態読み取り + 起動 + `MAX_EXEC_SYNC_TIMEOUT` + 流し切りの不等式の試験 |
+| #5364 | 実機前提試験: `production_binary_exec_real` に段（echo・exit 3・stderr の分離・timeout で `DEADLINE_EXCEEDED` かつコマンドが残らない・出力の切り詰め）を足し、CI の照合と `docs/verification/real-machine-tests.md` を同じ PR で直す |
+
+順序: #5361 は #5360、#5362 と #5363 は #5361、#5364 は #5363 の後。本番で使える経路は #5363 の結線で初めてできるので、入力の検証・上限・期限は #5361 までに入る。
+
+実 crictl・kubelet のプローブでの確認は人間担当の #3730 に含める。
+
+### 残余
+
+- 非 Linux は `UNIMPLEMENTED` のまま（Exec と同じく未結線）
+- ライフサイクル hook の 540 秒の打ち切り（CRI の「無期限」との差）
+- pid が `POD` の pod の PreStop の ExecSync は、コンテナの停止の後も 540 秒まで残りうる（kubelet が RPC を取り消さないため。ExecSync 専用の枠を 1 つ握る）
+- 起動時のインスタンス照合の窓は Exec と同じ（#4286 の残余 (1)）
+- supervisor 不在の間・回収できない helper の扱いと残る窓は Exec と同じ（上の「残るもの」の Exec の残余）
 
 ## 残るもの
 
@@ -671,7 +782,7 @@ CRI の `ExecSync`（現状 `UNIMPLEMENTED`）も本設計の helper を再利�
 - #4116 の項目 1〜11 はすべて判断済み（2026-11-12。上の「オーナー判断（#4116・2026-11-12）と残る確認事項」）。#4116 の範囲外の、Exec の同時セッション 64・回収できない helper の保持 8・Attach の同時セッション 64 は、#4586 で暫定値のまま承認済み（2026-11-13）。見直す条件は、実機の確認〔#3730〕か運用で `RESOURCE_EXHAUSTED` を観測したとき、または `max_connections` の既定を変えるとき。CRI ログの部分行 `P` は #4574 で追跡する。再評価条件は項目 1（1 時間超の exec）・項目 5（#3730）
 - rootful: plugin-cri の start が uid 0 を `PERMISSION_DENIED` で恒久拒否する（#2241 の決定 D1 A・#4709。拒否は #2442 の経路）ため、rootful のコンテナは無く 3 RPC とも使えない。POD の PortForward の持ち越しは #4708（「オーナー判断（2026-11-13・#4708）」）
 - 非 Linux: Exec は未結線の `UNIMPLEMENTED`。コンテナの start 自体も未実装（macOS は既定の状態ルートを持たない恒久拒否。#2431 案 A・#4665）
-- `ExecSync`: `UNIMPLEMENTED` のまま。追跡 issue 未起票。実装するときは Exec と同じインスタンスの記録と起動時の照合を入れる義務がある（#4286）
+- `ExecSync`: `UNIMPLEMENTED` のまま。方式は上の「ExecSync（#4137）」、実装は #5360〜#5364。実装するときは Exec と同じインスタンスの記録と起動時の照合を入れる義務がある（#4286）
 - Exec のインスタンス照合の残余（#4286）: (1) 識別子を報告しない実装・記録の無い旧い `state.json` は両側 `None` で保護されない（試験で固定）。(2) 解消済み（#4322）: create 時のインスタンスを記録と記録ファイル v2 に持たせ、発行前に照合する（旧版の記録・write-ahead の記録は fail-closed。代償と回復手順は上記）。(3) 照合の違反の観測は `ExecStreamOutcome::InstanceChanged`（コードと文 `MSG_EXEC_INSTANCE_CHANGED` の両方で判定）として他の起動失敗と区別され、操作別計装 `cri.exec.session`（`FAILED_PRECONDITION`）に加えて `cri.exec.instance_changed` の失敗として別の行にも出る（二重計上。60 秒周期の `op_stats` 行。#4324・CRI-6・REPAIR-4）。クライアントへの Status は `InternalError` のままで観測だけが分かれる。即時の構造化行は未実装
 - Exec の起動失敗の内訳（#4381・CRI-6・REPAIR-4）: インスタンス不一致以外の起動失敗は `ExecStreamOutcome::LaunchFailed { cause }` として期限切れ（`TimedOut`）・stdio の食い違い（`StdioMismatch`）・起動役のエラー（`LauncherError`。helper の起動失敗や "container is not running" などの拒否を含む catch-all）に分け、それぞれ `cri.exec.launch_timeout`（`DEADLINE_EXCEEDED`）・`cri.exec.stdio_mismatch`（`INTERNAL`）・`cri.exec.launch_error`（`UNAVAILABLE`）で数える。コードは固定で、起動役のエラー文は渡さない。`cri.exec.session` の失敗（`UNAVAILABLE`）にも従来どおり計上する（二重計上）。クライアントへの Status はどの原因でも従来と同じ `InternalError` のまま。記録器の名前数の最悪値は 48 種（上限 `MAX_TRACKED_OPS - 8` 以下）
 - 外部公開の TLS・認証（無い。opt-in の口は #4110 で plugin-cri の CLI に出した。前段の守りが前提）

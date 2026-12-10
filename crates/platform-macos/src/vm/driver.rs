@@ -120,7 +120,6 @@ pub(crate) struct Driver {
     core: Arc<Mutex<Core>>,
     timeouts: OpTimeouts,
     vsock_in_flight: vsock::InFlight,
-    vsock_outstanding: vsock::Outstanding,
 }
 
 // macOS 以外では本番の `Vm` が無く、試験以外のビルドで使われないため。
@@ -132,21 +131,19 @@ impl Driver {
         core: Arc<Mutex<Core>>,
         timeouts: OpTimeouts,
     ) -> Driver {
-        let vsock_outstanding = lock(&core).vsock_outstanding();
+        let vsock_in_flight = lock(&core).vsock_in_flight();
         Driver {
             host,
             core,
             timeouts,
-            vsock_in_flight: vsock::InFlight::default(),
-            vsock_outstanding,
+            vsock_in_flight,
         }
     }
 
     /// ゲストの vsock の `port` へ期限つきで接続する（`Vm::connect_vsock` の本体。MAC-4・REPAIR-5）。
     ///
-    /// - 枠: 呼び出しの間だけ持ち、戻るときに返す（VZ が完了の block を保持し続けても枠は減らない）
-    /// - 未完了の要求: VZ へ出した要求は完了の block が呼ばれるか解放されるまで数え、上限なら VZ へ出さない
-    /// - 期限: 要求の前に締め切りを決め、締め切り後にキューで実行された要求は VZ へ出さない
+    /// - 枠: キューへ積む前に取り、closure から完了の block へ渡す。期限切れでは返さない（資源が残るため）
+    /// - 期限: 要求の前に締め切りを決め、締め切り後にキューで実行された要求は VZ へ出さず枠を返す
     /// - 実行中でなければ VZ へ要求しない。期限後に届いた接続はその場で閉じる
     #[cfg(unix)]
     pub(crate) fn connect_vsock(
@@ -155,14 +152,14 @@ impl Driver {
         timeout: Duration,
     ) -> Result<VsockStream, VsockConnectError> {
         vsock::validate_timeout(timeout)?;
-        let _permit = self.vsock_in_flight.try_acquire()?;
+        let permit = self.vsock_in_flight.try_acquire()?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let outstanding = self.vsock_outstanding.clone();
         let raw = port.get();
         // 待ちより先に決めるため、キュー上の判定は呼び出し元が諦める時点より遅れない。
         let deadline = Instant::now() + timeout;
         self.host.run_async(Box::new(move |vm| {
             if Instant::now() >= deadline {
+                drop(permit);
                 let _ = tx.try_send(Err(VsockConnectError::Timeout {
                     port: raw,
                     after: timeout,
@@ -171,21 +168,15 @@ impl Driver {
             }
             // 実行中でない VM への接続は要求しない（VZ の振る舞いが未確認で、ObjC 例外は abort になるため）。
             if actual_state(vm) != VmState::Running {
+                drop(permit);
                 let _ = tx.try_send(Err(VsockConnectError::NotRunning));
                 return;
             }
-            let issued = match outstanding.try_issue() {
-                Ok(issued) => issued,
-                Err(e) => {
-                    let _ = tx.try_send(Err(e));
-                    return;
-                }
-            };
             vm.vsock_connect(
                 raw,
                 Box::new(move |res| {
-                    // block の呼び出しか解放で未完了の数を戻す。
-                    let _issued = issued;
+                    // block の呼び出しか解放で枠を返す。
+                    let _permit = permit;
                     let res = res.map_err(|f| match f {
                         VsockFailure::NoDevice => VsockConnectError::NoSocketDevice,
                         VsockFailure::Failed((domain, code)) => VsockConnectError::ConnectFailed {

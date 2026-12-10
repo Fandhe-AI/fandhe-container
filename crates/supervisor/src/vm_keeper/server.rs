@@ -7,7 +7,8 @@
 //! 入れ、連続回数と待ちを監査行に載せる（busy loop の防止。`grpc::UdsIncoming` と同じ状態機械。#4684）。
 //! ロックの取得後に VM の世代 ID を作って所属記録（`members`）を読み、読めなければ起動しない（fail-closed）。
 //! 続けて VM を起動し（`VmLifecycle::start`）、受付の周回ごとに死活を確かめる。登録・解除は
-//! 所属記録へ書けたときだけ登録簿へ反映する。中継は専用スレッド 1 本が順に実行する（[`relay_worker`]）。
+//! 所属記録へ書けたときだけ登録簿へ反映する。中継は専用スレッド 1 本が順に実行する（[`relay_worker`]）。create の中継だけは、
+//! ID がこの世代に登録済みのときに限り待ち行列へ入れる（[`create_unregistered`]）。
 
 use std::io;
 use std::path::Path;
@@ -16,16 +17,19 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-use fandhe_container_core::traits::{ErrorCode, TraitError};
+use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 use fandhe_container_plugin::peer_backoff::{ACCEPT_ERROR_BACKOFF, PeerRejectBackoff};
 use fandhe_container_plugin::{
-    Frame, JsonLinesPeerAuthObserver, MessageId, RpcTimeout, RuntimeDir, RuntimeResponse,
-    UdsListener, UdsStream,
+    Frame, JsonLinesPeerAuthObserver, MessageId, RpcTimeout, RuntimeDir, RuntimeRequest,
+    RuntimeResponse, UdsListener, UdsStream,
 };
 
 use super::lock::KeeperLock;
 use super::members::{self, Generation};
-use super::protocol::{Reason, Relay, Request, Response, encode_relay_reply, relay_kind};
+use super::protocol::{
+    MSG_CREATE_NOT_REGISTERED, MSG_KEEPER_STOPPING, MSG_RELAY_QUEUE_FULL, MSG_VM_STATE_POISONED,
+    Reason, Relay, Request, Response, encode_relay_reply, relay_kind,
+};
 use super::registry::{Membership, Registry, Reject};
 use super::{
     KeeperConfig, KeeperExit, RELAY_QUEUE_CAP, REQUEST_IO_TIMEOUT, VM_STOP_DEADLINE, VmLifecycle,
@@ -157,6 +161,8 @@ enum RelayOutcome {
     Stopping,
     /// 待ち行列が満杯だった（`RESOURCE_EXHAUSTED` を返した）。
     QueueFull,
+    /// create の ID がこの世代に登録されていなかった（`FAILED_PRECONDITION` を返した）。
+    NotRegistered,
 }
 
 impl RelayOutcome {
@@ -167,6 +173,7 @@ impl RelayOutcome {
             Self::Abandoned => 2,
             Self::Stopping => 3,
             Self::QueueFull => 4,
+            Self::NotRegistered => 5,
         }
     }
 }
@@ -174,7 +181,7 @@ impl RelayOutcome {
 /// 中継の結果別の件数（受付と中継の 2 スレッドが数える）。
 #[derive(Debug, Default)]
 struct RelayStats {
-    counts: [AtomicU64; 5],
+    counts: [AtomicU64; 6],
 }
 
 impl RelayStats {
@@ -204,6 +211,7 @@ fn relay_line(
         RelayOutcome::Abandoned => String::from("\"result\":\"abandoned\""),
         RelayOutcome::Stopping => String::from("\"result\":\"stopping\""),
         RelayOutcome::QueueFull => String::from("\"result\":\"queue_full\""),
+        RelayOutcome::NotRegistered => String::from("\"result\":\"not_registered\""),
     };
     format!(
         "{{\"level\":\"info\",\"event\":\"vm_keeper_op\",\"op\":\"relay\",\"kind\":\"{kind}\",{outcome},\"count\":{count},\"refcount\":{refcount},\"elapsed_us\":{elapsed_us}}}\n"
@@ -339,7 +347,7 @@ fn reject_relay(
 }
 
 fn stopping_error() -> TraitError {
-    TraitError::new(ErrorCode::Unavailable, "the vm keeper is stopping")
+    TraitError::new(ErrorCode::Unavailable, MSG_KEEPER_STOPPING)
 }
 
 /// 中継のスレッドが終わった（panic を含む）ときの致命的な失敗。ログを残し `INTERNAL` を返す（VM の喪失と数えない）。
@@ -381,7 +389,7 @@ fn peer_waiting(stream: &mut UdsStream) -> bool {
 /// - 終了の手順に入っていれば実行せず `UNAVAILABLE` を返す（VM のロックを取った後にも確かめ直す）。
 /// - VM のロックを取った後、実行の直前に起動役の切断を確かめ、切れていれば実行も応答もしない（`abandoned`。期限で
 ///   去った起動役の要求を後から実行しない）。確かめた後に去った場合は実行する（起動役では `Unknown`。設計文書）。
-/// - 登録簿・sealed は見ない（登録と中継の順序・失われた VM のコンテナの扱いは起動役が持つ）。
+/// - 登録簿・sealed は見ない（create の登録の照合は受付が待ち行列へ入れる前に行う。[`create_unregistered`]）。
 fn run_relay(
     job: RelayJob,
     vm: &Mutex<&mut dyn VmLifecycle>,
@@ -415,10 +423,7 @@ fn run_relay(
     }
     let result = match guard {
         Ok(mut vm) => vm.relay(relay.request),
-        Err(_) => Err(TraitError::new(
-            ErrorCode::Internal,
-            "vm keeper relay found the vm state poisoned",
-        )),
+        Err(_) => Err(TraitError::new(ErrorCode::Internal, MSG_VM_STATE_POISONED)),
     };
     let (body, code) = encode_relay(relay.id, result)?;
     stats.log(
@@ -462,6 +467,18 @@ struct ServeCtx<'a> {
     relay_gone: &'a mut bool,
 }
 
+/// create の中継で、ID がこの世代に登録されていない（`Live` でない）か。
+///
+/// 登録の後に保持役が入れ替わると、旧世代の所属は `Lost` で読まれ参照数に入らない。そのまま作ると猶予の後に VM が
+/// 止まるので、作らせない。照合は待ち行列へ入れる時点で、実行までの間の解除は見ない（解除は起動役の後始末か delete）。
+fn create_unregistered(registry: &Registry, relay: &Relay) -> bool {
+    match &relay.request {
+        RuntimeRequest::Create(body) => !ContainerId::new(body.id.as_str())
+            .is_ok_and(|id| registry.lookup(&id) == Membership::Live),
+        _ => false,
+    }
+}
+
 /// 1 接続の 1 要求を処理する。失敗は呼び出し側が接続を捨てる（受付ループは継続する）。
 fn serve_one(mut stream: UdsStream, ctx: ServeCtx<'_>) -> Result<(), TraitError> {
     let ServeCtx {
@@ -480,21 +497,27 @@ fn serve_one(mut stream: UdsStream, ctx: ServeCtx<'_>) -> Result<(), TraitError>
     let request = match Request::decode(frame.payload())? {
         Request::Relay(relay) => {
             let refcount = u16::try_from(registry.refcount()).unwrap_or(u16::MAX);
+            let unregistered = create_unregistered(registry, &relay);
             let job = RelayJob {
                 stream,
                 relay,
                 refcount,
             };
+            if unregistered {
+                return reject_relay(
+                    job,
+                    relay_stats,
+                    RelayOutcome::NotRegistered,
+                    TraitError::new(ErrorCode::FailedPrecondition, MSG_CREATE_NOT_REGISTERED),
+                );
+            }
             return match relays.try_send(job) {
                 Ok(()) => Ok(()),
                 Err(TrySendError::Full(job)) => reject_relay(
                     job,
                     relay_stats,
                     RelayOutcome::QueueFull,
-                    TraitError::new(
-                        ErrorCode::ResourceExhausted,
-                        "vm keeper relay queue is full",
-                    ),
+                    TraitError::new(ErrorCode::ResourceExhausted, MSG_RELAY_QUEUE_FULL),
                 ),
                 Err(TrySendError::Disconnected(job)) => {
                     *relay_gone = true;
@@ -753,7 +776,7 @@ mod tests {
         });
         s.log("ping", RelayOutcome::Error(ErrorCode::Internal), 0, t);
         let counts: Vec<u64> = s.counts.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-        assert_eq!(counts, vec![0, 1, 200, 0, 0]);
+        assert_eq!(counts, vec![0, 1, 200, 0, 0, 0]);
     }
 
     /// `check` だけを答える偽の VM。
@@ -858,6 +881,111 @@ mod tests {
         );
     }
 
+    /// 偽の起動役から中継を 1 件送って `serve_one` に通す。戻り値は 待ち行列に入った件数と、起動役が受けた応答
+    /// （待ち行列に入った要求は応答せず閉じるので `None`）。
+    fn serve_relay(
+        tag: &str,
+        registry: &mut Registry,
+        request: RuntimeRequest,
+    ) -> (usize, Option<Result<RuntimeResponse, TraitError>>) {
+        use super::super::protocol::decode_relay_reply;
+        let root = crate::test_root::test_root_at(std::path::PathBuf::from(format!(
+            "/tmp/vmk-{}-{tag}",
+            std::process::id()
+        )));
+        let sock = root.join("s");
+        let listener = UdsListener::bind(&sock).expect("bind");
+        let peer = std::thread::spawn(move || {
+            let mut observer = JsonLinesPeerAuthObserver::new();
+            let mut c =
+                UdsStream::connect(&sock, Duration::from_secs(10), &mut observer).expect("connect");
+            let t = RpcTimeout::new(Duration::from_secs(10)).expect("timeout");
+            let req = Request::Relay(Relay {
+                id: MessageId::new(9),
+                request,
+            });
+            let frame = Frame::new(req.encode().expect("encode")).expect("frame");
+            c.write_frame(&frame, t).expect("write");
+            let reply = c.read_frame(t).ok()?;
+            Some(decode_relay_reply(reply.payload(), MessageId::new(9)).expect("decode"))
+        });
+        let mut observer = JsonLinesPeerAuthObserver::new();
+        let stream = listener
+            .accept(Duration::from_secs(10), &mut observer)
+            .expect("accept");
+        let (tx, rx) = mpsc::sync_channel::<RelayJob>(1);
+        let relay_stats = RelayStats::default();
+        let mut stats = OpStats::default();
+        let (mut sealed, mut relay_gone) = (false, false);
+        let ctx = ServeCtx {
+            registry,
+            relays: &tx,
+            relay_stats: &relay_stats,
+            stats: &mut stats,
+            pid: 7,
+            record: Path::new("/nonexistent-fandhe-vm-keeper-2281"),
+            generation: Generation::random().expect("generation"),
+            sealed: &mut sealed,
+            relay_gone: &mut relay_gone,
+        };
+        serve_one(stream, ctx).expect("serve");
+        assert!(!relay_gone);
+        // 入った要求は応答せずに閉じ、起動役の読みを終わらせる。
+        let queued = rx.try_iter().count();
+        (queued, peer.join().expect("peer"))
+    }
+
+    /// create の中継は、ID がこの世代に `Live` で登録されているときだけ待ち行列へ入れる。未登録・失われた世代の所属は
+    /// plugin へ渡さず `FAILED_PRECONDITION` の固定文言で断る。create 以外は登録簿を見ない（MAC-4・REPAIR-12）。
+    #[test]
+    fn mac4_2281_create_relay_requires_live_registration() {
+        use fandhe_container_plugin::runtime_rpc::{
+            CreateBody, RuntimeAnnotations, RuntimeBundle, RuntimeId,
+        };
+        let create = |s: &str| {
+            RuntimeRequest::Create(CreateBody {
+                id: RuntimeId::new(s).expect("id"),
+                bundle: RuntimeBundle::new("/b").expect("bundle"),
+                annotations: RuntimeAnnotations::new([]).expect("annotations"),
+                instance: None,
+            })
+        };
+        let now = Instant::now();
+        let lost = std::collections::HashMap::from([(
+            id("old"),
+            Generation::random().expect("generation"),
+        )]);
+        let mut registry = Registry::with_lost(Duration::from_secs(30), now, lost);
+        registry.register(id("live")).expect("register");
+        let refused = Some(Err((
+            ErrorCode::FailedPrecondition,
+            MSG_CREATE_NOT_REGISTERED.to_string(),
+        )));
+        let view = |(n, r): (usize, Option<Result<RuntimeResponse, TraitError>>)| {
+            (
+                n,
+                r.map(|r| r.map_err(|e| (e.code(), e.message().to_string()))),
+            )
+        };
+        assert_eq!(
+            view(serve_relay("cu", &mut registry, create("unknown"))),
+            (0, refused.clone())
+        );
+        assert_eq!(
+            view(serve_relay("cl", &mut registry, create("old"))),
+            (0, refused)
+        );
+        assert_eq!(
+            view(serve_relay("cv", &mut registry, create("live"))),
+            (1, None)
+        );
+        assert_eq!(
+            view(serve_relay("pu", &mut registry, RuntimeRequest::Ping)),
+            (1, None)
+        );
+        assert_eq!(registry.lookup(&id("old")), Membership::Lost);
+    }
+
     /// 中継の行は種別・結果・失敗のコードと数値だけを持つ（MAC-4・REPAIR-4）。
     #[test]
     fn mac4_2281_relay_line_is_fixed_vocabulary() {
@@ -874,6 +1002,7 @@ mod tests {
             (RelayOutcome::Abandoned, "abandoned"),
             (RelayOutcome::Stopping, "stopping"),
             (RelayOutcome::QueueFull, "queue_full"),
+            (RelayOutcome::NotRegistered, "not_registered"),
         ] {
             assert_eq!(
                 relay_line("kill", outcome, 1, 0, ms),

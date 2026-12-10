@@ -8,8 +8,8 @@
 //!
 //! - 基本（echo・`exit 3`・exec のプロセスの capability / seccomp が init を超えない）と段 4（要求元の異常終了。SUP-6）: `scenario` の doc
 //! - 段 T（tty の往復と resize）・段 P（pod の netns の隔離）・段 F（POD の PortForward）・段 U（hostname と uts）・段 G（pid `TARGET`）・
-//!   段 S（pod の pid ns の共有と保護）・段 L（ログの開き直し）: 各段の関数の doc。仕様 ID は CRI-2・CORE-3・NET-3・SEC-1・SEC-5・SUP-1
-//! - 段 P・F・S・U・G・L の成功行（`pod-net ok:`・`port-forward ok:`・`pod-pid ok:`・`pod-uts ok:`・`pid-target ok:`・`log-reopen ok:`）は CI が
+//!   段 S（pod の pid ns の共有と保護）・段 L（ログの開き直し）・段 X（ExecSync）: 各段の関数の doc。仕様 ID は CRI-2・CORE-3・NET-3・SEC-1・SEC-5・SUP-1
+//! - 段 P・F・S・U・G・L・X の成功行（`pod-net ok:`・`port-forward ok:`・`pod-pid ok:`・`pod-uts ok:`・`pid-target ok:`・`log-reopen ok:`・`exec-sync ok:`）は CI が
 //!   試験ソースから導出して照合する。いずれも pull は増やさない。
 //!
 //! 失敗後の残骸の回収: 本体を 2 回走らせる（1 回目は StartContainer の直後に注入した失敗、回収、2 回目は同じ metadata で通す）。
@@ -2281,6 +2281,166 @@ fn writeln_stderr(line: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     writeln!(std::io::stderr(), "{line}")
 }
+// ---- 段 X: ExecSync（単項 RPC） ----
+
+/// 段 X の成功行 5 行（`check-success-lines.sh` が試験ソースから導出して照合する。プレースホルダは使わない）。
+const EXEC_SYNC_OK_ECHO: &str =
+    "production_binary_exec_real: exec-sync ok: echo returned its stdout with exit code 0";
+const EXEC_SYNC_OK_EXIT: &str =
+    "production_binary_exec_real: exec-sync ok: exit 3 returned exit code 3";
+const EXEC_SYNC_OK_SPLIT: &str =
+    "production_binary_exec_real: exec-sync ok: stdout and stderr were returned separately";
+const EXEC_SYNC_OK_TIMEOUT: &str = "production_binary_exec_real: exec-sync ok: timeout 1 returned DEADLINE_EXCEEDED and left no process or exec cgroup";
+const EXEC_SYNC_OK_CAP: &str = "production_binary_exec_real: exec-sync ok: output over the cap was cut to exactly the cap with OK";
+/// 段 X の timeout の対象。host の `/proc` で一意に見分けるための固定の引数。
+const EXEC_SYNC_SLEEP_ARG: &str = "619";
+/// 段 X の 1 回の RPC の上限（起動 30 秒 + コマンド + 流し切り 5 秒より長い）。
+const EXEC_SYNC_RPC_DEADLINE: Duration = Duration::from_secs(60);
+/// timeout の後にコマンドと `exec-*` 子 cgroup が消えるまでの合格の上限（helper の SIGKILL とガードの回収の待ち）。
+const EXEC_SYNC_REAP_DEADLINE: Duration = Duration::from_secs(10);
+
+/// `ExecSync` を期限つきで呼び、gRPC の `Status` をそのまま返す（コードを照合するため `call_with_deadline` を使わない）。
+async fn exec_sync(
+    mut c: RuntimeServiceClient<Channel>,
+    id: String,
+    cmd: &[&str],
+    timeout: i64,
+) -> Result<cri::ExecSyncResponse, tonic::Status> {
+    let req = cri::ExecSyncRequest {
+        container_id: id,
+        cmd: cmd.iter().map(|s| s.to_string()).collect(),
+        timeout,
+    };
+    tokio::time::timeout(EXEC_SYNC_RPC_DEADLINE, c.exec_sync(req))
+        .await
+        .unwrap_or_else(|_| panic!("exec sync rpc deadline: cmd={cmd:?}"))
+        .map(tonic::Response::into_inner)
+}
+
+/// host の `/proc/<pid>/cgroup` の cgroup v2 のパス（`0::<path>`）。
+fn cgroup_v2_path(pid: u32) -> Option<String> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(str::to_string)
+}
+
+/// 段 X（CRI-2・CRI-6・SEC-1・REPAIR-5・REPAIR-12）。本番の `ExecSync`（Exec と同じ stream-exec helper）を本体のコンテナで通す。
+///
+/// echo の stdout と終了コード 0・`exit 3` の 3・stdout と stderr の分離・timeout 1 秒の `sleep` が `DEADLINE_EXCEEDED`
+/// になりコマンドと `exec-*` 子 cgroup が host に残らないこと・上限を超える出力がちょうど上限で切られ `OK` になることを照合する。
+/// 方式は `docs/design/cri-streaming-server.md` の「ExecSync（#4137）」。
+async fn exec_sync_stage(c: &RuntimeServiceClient<Channel>, id: &str) {
+    let r = exec_sync(
+        c.clone(),
+        id.into(),
+        &["/bin/echo", "hello", "exec-sync"],
+        10,
+    )
+    .await
+    .expect("exec sync echo");
+    assert_eq!(r.stdout, b"hello exec-sync\n");
+    assert_eq!(r.stderr, b"");
+    assert_eq!(r.exit_code, 0);
+    let _ = writeln_stderr(EXEC_SYNC_OK_ECHO);
+
+    let r = exec_sync(c.clone(), id.into(), &["/bin/sh", "-c", "exit 3"], 10)
+        .await
+        .expect("exec sync exit 3");
+    assert_eq!(
+        (r.stdout.as_slice(), r.stderr.as_slice(), r.exit_code),
+        (&b""[..], &b""[..], 3)
+    );
+    let _ = writeln_stderr(EXEC_SYNC_OK_EXIT);
+
+    let r = exec_sync(
+        c.clone(),
+        id.into(),
+        &["/bin/sh", "-c", "echo out; echo err >&2"],
+        10,
+    )
+    .await
+    .expect("exec sync split");
+    assert_eq!(
+        (r.stdout.as_slice(), r.stderr.as_slice(), r.exit_code),
+        (&b"out\n"[..], &b"err\n"[..], 0)
+    );
+    let _ = writeln_stderr(EXEC_SYNC_OK_SPLIT);
+
+    // timeout: 期限（`Started` から 1 秒）の間に host の `/proc` でコマンドを見つけ、開始時刻と cgroup を控える。
+    const ARGV: &[&str] = &["/bin/sleep", EXEC_SYNC_SLEEP_ARG];
+    let argv = ARGV;
+    assert!(
+        live_pids_with_argv(argv).is_empty(),
+        "a stale {argv:?} is already running"
+    );
+    let call = tokio::spawn(exec_sync(c.clone(), id.into(), ARGV, 1));
+    let seen_deadline = Instant::now() + EXEC_SYNC_RPC_DEADLINE;
+    let (pid, start, cg) = loop {
+        if let [(pid, start)] = live_pids_with_argv(argv)[..]
+            && let Some(cg) = cgroup_v2_path(pid)
+        {
+            break (pid, start, cg);
+        }
+        assert!(
+            !call.is_finished(),
+            "exec sync finished before {argv:?} was seen on the host"
+        );
+        assert!(
+            Instant::now() < seen_deadline,
+            "{argv:?} never appeared on the host"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let leaf = Path::new(&cg)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    assert!(
+        leaf.starts_with("exec-"),
+        "the command is not in an exec-* cgroup: {cg}"
+    );
+    let cg_dir = Path::new("/sys/fs/cgroup").join(cg.trim_start_matches('/'));
+    assert!(
+        cg_dir.is_dir(),
+        "the exec cgroup is not visible on the host: {}",
+        cg_dir.display()
+    );
+    let st = call
+        .await
+        .expect("exec sync join")
+        .expect_err("timeout 1 must fail");
+    assert_eq!(st.code(), tonic::Code::DeadlineExceeded, "{st:?}");
+    assert_eq!(
+        st.message(),
+        fandhe_container_cri::streaming::exec_sync::MSG_EXEC_SYNC_TIMED_OUT
+    );
+    let reap_deadline = Instant::now() + EXEC_SYNC_REAP_DEADLINE;
+    while !(is_gone(pid, start) && !cg_dir.exists()) {
+        assert!(
+            Instant::now() < reap_deadline,
+            "after the timeout the command (pid {pid}) or {} is still present",
+            cg_dir.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = writeln_stderr(EXEC_SYNC_OK_TIMEOUT);
+
+    // 出力の上限: 上限を超える 0 バイト列が、ちょうど上限で切られ OK と終了コード 0 で返る。
+    let cap = fandhe_container_cri::streaming::exec_sync::MAX_EXEC_SYNC_OUTPUT_BYTES;
+    let script = format!("head -c {} /dev/zero", cap + 64 * 1024);
+    let r = exec_sync(c.clone(), id.into(), &["/bin/sh", "-c", &script], 30)
+        .await
+        .expect("exec sync over the cap");
+    assert_eq!(r.stdout.len(), cap);
+    assert!(
+        r.stdout.iter().all(|b| *b == 0),
+        "the capped stdout is not the zero bytes"
+    );
+    assert_eq!((r.stderr.as_slice(), r.exit_code), (&b""[..], 0));
+    let _ = writeln_stderr(EXEC_SYNC_OK_CAP);
+}
+
 /// 試験本体（sandbox の作成から exec の照合・後始末まで）。`inject` が真なら StartContainer と Running の確認の直後に
 /// 固定文言で panic する（失敗後の回収の自己照合）。作った ID は台帳へ登録し、Remove が成功したら外す。
 ///
@@ -2293,7 +2453,7 @@ fn writeln_stderr(line: &str) -> std::io::Result<()> {
 /// helper は plugin-cri の子から探し、開始時刻つきで消滅を判定する（plugin-cri の死後は init 等へ再親付けされるため）。
 /// 段 4 の後は再起動した plugin-cri が記録を再採用して後始末する（本物の状態ルートに記録を残さないため）。
 ///
-/// 段 P・F・S・U・G・T は各段の関数の doc。
+/// 段 P・F・S・U・G・T・X は各段の関数の doc。
 async fn scenario(
     mut c: RuntimeServiceClient<Channel>,
     token: String,
@@ -2503,6 +2663,8 @@ async fn scenario(
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), "{TTY_OK}");
     }
+    // 段 X: ExecSync。段 4 は plugin-cri を殺すため、その前に置く。
+    exec_sync_stage(&c, &id).await;
 
     // 段 P: POD ネットワークの pod 内往復。
     let plugin_pid = lock_srv(&srv).guard.0.id();

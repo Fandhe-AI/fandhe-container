@@ -823,20 +823,8 @@ jobs:
             echo "::error::repeat-linux-only=true conflicts with repeat-os=${REPEAT_OS} (nothing would run)" >&2
             exit 1
           fi
-          # 入力 legs で選んでいない OS の leg は無い（2026-12-09）。choice の外の値は matrix の式が all へ倒すので同じ扱い。
-          # Linux 限定（repeat-linux-only・repeat-user-scope）の repeat-os=all は Linux の leg だけで回り、x86_64 の
-          # ubuntu はどの legs にもあるため受ける
-          repeat_os_check="${REPEAT_OS}"
-          if [ "${REPEAT_OS}" = all ] && { [ -n "${LINUX_ONLY}" ] || [ -n "${USER_SCOPE}" ]; }; then
-            repeat_os_check=ubuntu-latest
-          fi
-          case "${repeat_os_check}:${LEGS}" in
-            ubuntu-latest:* | *:all | macos-latest:ubuntu+macos | windows-latest:ubuntu+windows) ;;
-            *:ubuntu | *:ubuntu+arm | *:ubuntu+macos | *:ubuntu+windows)
-              echo "::error::repeat-os=${REPEAT_OS} is not covered by legs=${LEGS} (nothing would run there)" >&2
-              exit 1
-              ;;
-          esac
+          # repeat-os が入力 legs で選んだ leg に含まれるか（scripts/check-repeat-legs.sh。2026-12-09）
+          bash scripts/check-repeat-legs.sh
           # repeat-user-scope は Linux の結合試験（repeat-test-bin）専用。lib 試験との併用、Linux 以外の OS だけの指定は
           # どの leg でも走らず緑になるため失敗にする（#2886）。
           if [ -n "${USER_SCOPE}" ] && [ -n "${LIB_TEST}" ]; then

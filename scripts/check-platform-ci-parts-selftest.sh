@@ -167,6 +167,43 @@ else
   echo "ok: argument rejected"
 fi
 
+# 繰り返しの OS と入力 legs の整合（check-repeat-legs.sh。<期待> <REPEAT_OS> <LEGS> <LINUX_ONLY> <USER_SCOPE>）
+repeat_legs="${here}/check-repeat-legs.sh"
+while read -r want ros legs lo us; do
+  [ "${lo}" = - ] && lo=''
+  [ "${us}" = - ] && us=''
+  got=0
+  REPEAT_OS="${ros}" LEGS="${legs}" LINUX_ONLY="${lo}" USER_SCOPE="${us}" "${repeat_legs}" >/dev/null 2>&1 || got=$?
+  label="repeat-legs: repeat-os=${ros} legs=${legs} linux-only=${lo:-no} user-scope=${us:-no}"
+  if [ "${got}" -ne "${want}" ]; then
+    echo "FAIL: ${label}: exit ${got}, want ${want}" >&2
+    failures=$((failures + 1))
+  else
+    echo "ok: ${label}"
+  fi
+done <<'EOT'
+0 ubuntu-latest ubuntu - -
+0 all all - -
+1 all ubuntu - -
+1 all ubuntu+macos - -
+0 all ubuntu 1 -
+0 all ubuntu+arm - 1
+1 macos-latest ubuntu - -
+0 macos-latest ubuntu+macos - -
+1 macos-latest ubuntu+windows - -
+0 windows-latest ubuntu+windows - -
+1 windows-latest ubuntu+arm - -
+0 macos-latest bogus - -
+EOT
+got=0
+env -u LEGS REPEAT_OS=all "${repeat_legs}" >/dev/null 2>&1 || got=$?
+if [ "${got}" -ne 2 ]; then
+  echo "FAIL: repeat-legs: missing LEGS: exit ${got}, want 2" >&2
+  failures=$((failures + 1))
+else
+  echo "ok: repeat-legs: missing LEGS"
+fi
+
 # 本物のワークフローで全部の部分名が合格する
 expect 0 "real ci.yml: all" "${real_workflow}" all true true true true
 expect 0 "real ci.yml: checks" "${real_workflow}" checks true false false false

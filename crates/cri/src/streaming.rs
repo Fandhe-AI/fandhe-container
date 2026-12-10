@@ -48,6 +48,7 @@ use crate::runtime::v1;
 
 pub mod attach;
 pub mod exec;
+pub mod exec_sync;
 pub mod port_forward;
 pub mod remotecommand;
 pub mod spdy;
@@ -629,16 +630,7 @@ impl StreamingUrlIssuer {
         if tty && !self.wiring.exec_tty() {
             return Err(CriError::invalid_argument("exec with tty is not supported"));
         }
-        if !self.wiring.exec_relative_command()
-            && let Some(first) = cmd.first()
-            // コンテナ内のパスはホスト OS に依らない Unix 意味論なので、先頭が '/' かで判定する（Windows の `Path::is_absolute` は使わない）。
-            && !first.starts_with('/')
-        {
-            return Err(CriError::invalid_argument(
-                "exec command must be an absolute path",
-            ));
-        }
-        Ok(())
+        check_exec_argv0(cmd, self.wiring.exec_relative_command())
     }
 
     /// PortForward の `network` が POD で未対応なら `UNIMPLEMENTED` を返す（REPAIR-3・#3755）。
@@ -1356,22 +1348,51 @@ fn check_stdio_options(stdin: bool, stdout: bool, stderr: bool, tty: bool) -> Re
     Ok(())
 }
 
-/// `ExecRequest` の入力検証（存在照合の前。CRI-6・TASK-63.2・#680）。
-pub fn validate_exec_request(req: &v1::ExecRequest) -> Result<(), CriError> {
-    check_id(&req.container_id, "container_id")?;
-    if req.cmd.is_empty() {
+/// Exec・ExecSync が共有する argv の入力検証（存在照合の前。CRI-6・SEC-1・#2439 の決定 1-B）。
+///
+/// - `accepts_relative_command`: 起動役が名前の `argv[0]` をコンテナの `PATH` で解決できるか。偽なら `/` で始まらない `argv[0]` を断る
+/// - エラー: `INVALID_ARGUMENT` の固定文（argv を含めない）。検査の順は ID・cmd の空・件数・合計バイト数・`argv[0]`
+/// - `/` を含む相対パスは断らない（起動役の引数の検査が断る）
+pub fn validate_exec_command(
+    container_id: &str,
+    cmd: &[String],
+    accepts_relative_command: bool,
+) -> Result<(), CriError> {
+    check_id(container_id, "container_id")?;
+    if cmd.is_empty() {
         return Err(CriError::invalid_argument("cmd is required"));
     }
-    if req.cmd.len() > MAX_EXEC_ARGS {
+    if cmd.len() > MAX_EXEC_ARGS {
         return Err(CriError::invalid_argument("cmd has too many arguments"));
     }
-    let total = req
-        .cmd
+    let total = cmd
         .iter()
         .fold(0usize, |acc, a| acc.saturating_add(a.len()));
     if total > MAX_EXEC_CMD_BYTES {
         return Err(CriError::invalid_argument("cmd is too large"));
     }
+    check_exec_argv0(cmd, accepts_relative_command)
+}
+
+/// 名前の `argv[0]` を受けない構成で、`/` で始まらない `argv[0]` を断る。
+fn check_exec_argv0(cmd: &[String], accepts_relative_command: bool) -> Result<(), CriError> {
+    if !accepts_relative_command
+        && let Some(first) = cmd.first()
+        // コンテナ内のパスはホスト OS に依らない Unix 意味論なので、先頭が '/' かで判定する（Windows の `Path::is_absolute` は使わない）。
+        && !first.starts_with('/')
+    {
+        return Err(CriError::invalid_argument(
+            "exec command must be an absolute path",
+        ));
+    }
+    Ok(())
+}
+
+/// `ExecRequest` の入力検証（存在照合の前。CRI-6・TASK-63.2・#680）。
+///
+/// `argv[0]` の規則は起動役の印に依るため、ここでは見ず [`StreamingUrlIssuer::require_exec_options`] が見る。
+pub fn validate_exec_request(req: &v1::ExecRequest) -> Result<(), CriError> {
+    validate_exec_command(&req.container_id, &req.cmd, true)?;
     check_stdio_options(req.stdin, req.stdout, req.stderr, req.tty)
 }
 
@@ -1988,6 +2009,88 @@ mod tests {
         let long = format!("/exec/{}", "a".repeat(300));
         assert_eq!(classify(&Method::GET, &long), Route::NotFound);
         assert_eq!(classify(&Method::GET, "/"), Route::NotFound);
+    }
+
+    /// CRI-6・SEC-1・#5360: Exec の argv 検査の拒否のコード・文・順序を具体値で固定する。
+    #[test]
+    fn cri6_5360_exec_argv_rejections_are_pinned() {
+        let ok = v1::ExecRequest {
+            container_id: "c".into(),
+            cmd: vec!["/bin/true".into()],
+            tty: false,
+            stdin: false,
+            stdout: true,
+            stderr: false,
+        };
+        let reject = |req: &v1::ExecRequest| {
+            let e = validate_exec_request(req).expect_err("reject");
+            assert_eq!(e.code(), crate::error::CriErrorCode::InvalidArgument);
+            e.message().to_string()
+        };
+        let mut r = ok.clone();
+        r.container_id.clear();
+        assert_eq!(reject(&r), "container_id is required");
+        r.container_id = "x".repeat(MAX_ID_BYTES + 1);
+        assert_eq!(reject(&r), "container_id is too long");
+        // ID の検査は cmd・stdio より先。
+        r.cmd.clear();
+        r.stdout = false;
+        assert_eq!(reject(&r), "container_id is too long");
+        let mut r = ok.clone();
+        r.cmd.clear();
+        r.stdout = false;
+        assert_eq!(reject(&r), "cmd is required");
+        let mut r = ok.clone();
+        r.cmd = vec!["x".into(); MAX_EXEC_ARGS];
+        validate_exec_request(&r).expect("max args");
+        r.cmd.push("x".into());
+        assert_eq!(reject(&r), "cmd has too many arguments");
+        let mut r = ok.clone();
+        r.cmd = vec!["x".repeat(MAX_EXEC_CMD_BYTES / 2); 2];
+        validate_exec_request(&r).expect("max bytes");
+        r.cmd[1].push('x');
+        assert_eq!(reject(&r), "cmd is too large");
+        // 相対 argv[0] は validate_exec_request では断らない（印は require_exec_options が見る）。
+        let mut r = ok.clone();
+        r.cmd = vec!["true".into()];
+        validate_exec_request(&r).expect("relative is not checked here");
+
+        let closed = issuer_with(StreamWiring::only(StreamKind::Exec));
+        let open = issuer_with(StreamWiring::all());
+        assert!(closed.require_exec_options(false, &[]).is_ok());
+        assert!(closed.require_exec_options(false, &["/".into()]).is_ok());
+        for rel in ["", "true", "bin/sh", "./x"] {
+            let e = closed
+                .require_exec_options(false, &[rel.into(), "/abs".into()])
+                .expect_err("relative");
+            assert_eq!(e.code(), crate::error::CriErrorCode::InvalidArgument);
+            assert_eq!(e.message(), "exec command must be an absolute path");
+            assert!(open.require_exec_options(false, &[rel.into()]).is_ok());
+        }
+        // tty の検査は argv[0] より先。
+        let e = closed
+            .require_exec_options(true, &["true".into()])
+            .expect_err("tty");
+        assert_eq!(e.message(), "exec with tty is not supported");
+    }
+
+    /// CRI-6・SEC-1・#5360: ExecSync も使う共有の argv 検査は、印に応じて `argv[0]` を断り、ID・cmd の検査を先に行う。
+    #[test]
+    fn cri6_5360_shared_exec_command_validation() {
+        let rel = vec!["true".to_string()];
+        let abs = vec!["/bin/true".to_string()];
+        validate_exec_command("c", &abs, false).expect("absolute");
+        validate_exec_command("c", &rel, true).expect("relative accepted");
+        let e = validate_exec_command("c", &rel, false).expect_err("relative rejected");
+        assert_eq!(e.code(), crate::error::CriErrorCode::InvalidArgument);
+        assert_eq!(e.message(), "exec command must be an absolute path");
+        let e = validate_exec_command("", &rel, false).expect_err("id first");
+        assert_eq!(e.message(), "container_id is required");
+        let e = validate_exec_command("c", &[], false).expect_err("empty cmd");
+        assert_eq!(e.message(), "cmd is required");
+        let many = vec!["true".to_string(); MAX_EXEC_ARGS + 1];
+        let e = validate_exec_command("c", &many, false).expect_err("count before argv0");
+        assert_eq!(e.message(), "cmd has too many arguments");
     }
 
     /// CRI-6: 要求の入力検証の境界。

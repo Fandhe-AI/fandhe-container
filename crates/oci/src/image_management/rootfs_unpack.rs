@@ -150,17 +150,11 @@ impl PullSession<'_> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::fs;
-    use std::os::unix::fs::MetadataExt as _;
 
-    use sha2::{Digest as _, Sha256};
-
-    use super::*;
-    use crate::config::parse_image_config_rootfs;
-    use crate::image_management::{ImageStore, RECORD_FILE};
+    use crate::image_management::RECORD_FILE;
 
     /// 試験用ディレクトリを排他作成する（REPAIR-12）。既存の名前（前回の残骸・symlink）は消さず・辿らず、
     /// 別名で作る。Drop で自分が作ったパスだけを消す。呼び出し側は返り値のパスを使う。
@@ -168,91 +162,106 @@ mod tests {
         crate::test_root::test_root(prefix, tag)
     }
 
-    fn sha256_digest(body: &[u8]) -> Digest {
-        let hex: String = Sha256::digest(body)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        Digest::parse(&format!("sha256:{hex}")).expect("digest")
-    }
+    /// 公開と命中の試験（Unix。所有者 uid と信頼条件の検査が Unix の前提）。
+    #[cfg(unix)]
+    mod ensure {
+        use std::cell::Cell;
+        use std::fs;
+        use std::os::unix::fs::MetadataExt as _;
 
-    fn rootfs_of(ids: &[&Digest]) -> ImageRootFs {
-        let ids: Vec<String> = ids.iter().map(|d| format!("\"{}\"", d.as_str())).collect();
-        let body = format!(
-            r#"{{"rootfs":{{"type":"layers","diff_ids":[{}]}}}}"#,
-            ids.join(",")
-        );
-        parse_image_config_rootfs(body.as_bytes()).expect("rootfs")
-    }
+        use sha2::{Digest as _, Sha256};
 
-    /// OCI-1・#5395: 初回は展開して `<root>/rootfs/sha256/<config-hex>/` へ記録つきで公開し、
-    /// 同じ設定の 2 回目は層を開かず展開もせずに成功する。
-    #[test]
-    fn oci1_5395_ensure_rootfs_publishes_then_hits_without_extracting() {
-        let root = fresh_dir("fc-oci-unpack", "hit");
-        let owner = fs::metadata(&root).expect("meta").uid();
-        let store = ImageStore::open(&root).expect("open");
-        let session = store.begin_pull_generated().expect("pull");
-        let body = b"layer";
-        let blob = root.join("layer-blob");
-        fs::write(&blob, body).expect("blob");
-        let layer = Descriptor {
-            media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
-            digest: sha256_digest(body),
-            size: body.len() as u64,
-            platform: None,
-        };
-        let config = sha256_digest(b"config");
-        let rootfs = rootfs_of(&[&layer.digest]);
-        let options = ExtractOptions::new();
-        let (opened, extracted) = (Cell::new(0), Cell::new(0));
-        let open_layer = |d: &Descriptor| {
-            opened.set(opened.get() + 1);
-            let file = fs::File::open(&blob).map_err(|_| RootfsRecordError::RecordMissing)?;
-            VerifiedLayerBlob::from_file(file, &d.digest, d.size, owner)
-                .map_err(RootfsRecordError::Extract)
-        };
-        let extract = |layers: &[ImageLayer<'_>], _: &ExtractRoot| {
-            assert_eq!(layers.len(), 1);
-            extracted.set(extracted.get() + 1);
-            Ok(())
-        };
-        let steps = RootfsUnpackSteps {
-            check: &|| Ok(()),
-            open_layer: &open_layer,
-            before_unpack: &|| Ok(()),
-            extract: &extract,
-        };
-        let request = RootfsUnpackRequest {
-            config: &config,
-            layers: std::slice::from_ref(&layer),
-            rootfs: &rootfs,
-            options: &options,
-            owner,
-        };
-        session.ensure_rootfs(request, &steps).expect("first");
-        assert_eq!((opened.get(), extracted.get()), (1, 1));
-        let entry = root
-            .join("rootfs")
-            .join("sha256")
-            .join(hex_of(&config).expect("hex"));
-        assert!(entry.join("rootfs").is_dir());
-        assert!(entry.join(RECORD_FILE).is_file());
-        session.ensure_rootfs(request, &steps).expect("second");
-        assert_eq!((opened.get(), extracted.get()), (1, 1));
+        use super::super::*;
+        use super::fresh_dir;
+        use crate::config::parse_image_config_rootfs;
+        use crate::image_management::{ImageStore, RECORD_FILE};
 
-        // 件数の食い違いは公開済みでも拒否する（層は開かない）。
-        let two = rootfs_of(&[&layer.digest, &layer.digest]);
-        let mismatch = RootfsUnpackRequest {
-            rootfs: &two,
-            ..request
-        };
-        assert_eq!(
-            session.ensure_rootfs(mismatch, &steps),
-            Err(RootfsRecordError::LayerCountMismatch)
-        );
-        assert_eq!(opened.get(), 1);
-        session.abort().expect("abort");
+        fn sha256_digest(body: &[u8]) -> Digest {
+            let hex: String = Sha256::digest(body)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            Digest::parse(&format!("sha256:{hex}")).expect("digest")
+        }
+
+        fn rootfs_of(ids: &[&Digest]) -> ImageRootFs {
+            let ids: Vec<String> = ids.iter().map(|d| format!("\"{}\"", d.as_str())).collect();
+            let body = format!(
+                r#"{{"rootfs":{{"type":"layers","diff_ids":[{}]}}}}"#,
+                ids.join(",")
+            );
+            parse_image_config_rootfs(body.as_bytes()).expect("rootfs")
+        }
+
+        /// OCI-1・#5395: 初回は展開して `<root>/rootfs/sha256/<config-hex>/` へ記録つきで公開し、
+        /// 同じ設定の 2 回目は層を開かず展開もせずに成功する。
+        #[test]
+        fn oci1_5395_ensure_rootfs_publishes_then_hits_without_extracting() {
+            let root = fresh_dir("fc-oci-unpack", "hit");
+            let owner = fs::metadata(&root).expect("meta").uid();
+            let store = ImageStore::open(&root).expect("open");
+            let session = store.begin_pull_generated().expect("pull");
+            let body = b"layer";
+            let blob = root.join("layer-blob");
+            fs::write(&blob, body).expect("blob");
+            let layer = Descriptor {
+                media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                digest: sha256_digest(body),
+                size: body.len() as u64,
+                platform: None,
+            };
+            let config = sha256_digest(b"config");
+            let rootfs = rootfs_of(&[&layer.digest]);
+            let options = ExtractOptions::new();
+            let (opened, extracted) = (Cell::new(0), Cell::new(0));
+            let open_layer = |d: &Descriptor| {
+                opened.set(opened.get() + 1);
+                let file = fs::File::open(&blob).map_err(|_| RootfsRecordError::RecordMissing)?;
+                VerifiedLayerBlob::from_file(file, &d.digest, d.size, owner)
+                    .map_err(RootfsRecordError::Extract)
+            };
+            let extract = |layers: &[ImageLayer<'_>], _: &ExtractRoot| {
+                assert_eq!(layers.len(), 1);
+                extracted.set(extracted.get() + 1);
+                Ok(())
+            };
+            let steps = RootfsUnpackSteps {
+                check: &|| Ok(()),
+                open_layer: &open_layer,
+                before_unpack: &|| Ok(()),
+                extract: &extract,
+            };
+            let request = RootfsUnpackRequest {
+                config: &config,
+                layers: std::slice::from_ref(&layer),
+                rootfs: &rootfs,
+                options: &options,
+                owner,
+            };
+            session.ensure_rootfs(request, &steps).expect("first");
+            assert_eq!((opened.get(), extracted.get()), (1, 1));
+            let entry = root
+                .join("rootfs")
+                .join("sha256")
+                .join(hex_of(&config).expect("hex"));
+            assert!(entry.join("rootfs").is_dir());
+            assert!(entry.join(RECORD_FILE).is_file());
+            session.ensure_rootfs(request, &steps).expect("second");
+            assert_eq!((opened.get(), extracted.get()), (1, 1));
+
+            // 件数の食い違いは公開済みでも拒否する（層は開かない）。
+            let two = rootfs_of(&[&layer.digest, &layer.digest]);
+            let mismatch = RootfsUnpackRequest {
+                rootfs: &two,
+                ..request
+            };
+            assert_eq!(
+                session.ensure_rootfs(mismatch, &steps),
+                Err(RootfsRecordError::LayerCountMismatch)
+            );
+            assert_eq!(opened.get(), 1);
+            session.abort().expect("abort");
+        }
     }
 
     /// OCI-1・REPAIR-12(#3506): 前回の残骸（同名のディレクトリと古いファイル）があっても消さず、
@@ -276,6 +285,7 @@ mod tests {
     }
 
     /// OCI-1・REPAIR-12(#3506): 残骸の symlink（実在ディレクトリ・宛先なし）を辿らない。
+    #[cfg(unix)]
     #[test]
     fn oci1_repair12_3506_fresh_dir_does_not_follow_symlink_residue() {
         use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};

@@ -271,7 +271,10 @@ mod vsock {
     use std::os::unix::net::UnixStream;
 
     use super::*;
-    use crate::vsock::{DEFAULT_VSOCK_CONNECT_TIMEOUT, VsockConnectError, VsockPort};
+    use crate::vm::MIN_OP_TIMEOUT;
+    use crate::vsock::{
+        DEFAULT_VSOCK_CONNECT_TIMEOUT, MAX_VSOCK_CONNECTS_IN_FLIGHT, VsockConnectError, VsockPort,
+    };
 
     /// 期限切れの場面の期限。キューが期限内に要求を実行し `ports` に残るよう、負荷時の遅れより長く取る。
     const HOLD_TIMEOUT: Duration = Duration::from_secs(1);
@@ -339,5 +342,147 @@ mod vsock {
         peer.set_read_timeout(Some(WAIT)).unwrap();
         let mut buf = [0u8; 1];
         assert_eq!(peer.read(&mut buf).unwrap(), 0);
+    }
+
+    /// 完了の block を保持させたまま期限切れを並行に上限回起こし、枠を使い切った状態にする。
+    fn fill_held(h: &Harness, raw: u32) {
+        h.fake.vsock.lock().unwrap().hold = true;
+        let driver = &h.driver;
+        std::thread::scope(|s| {
+            let calls: Vec<_> = (0..MAX_VSOCK_CONNECTS_IN_FLIGHT)
+                .map(|_| s.spawn(move || driver.connect_vsock(port(raw), HOLD_TIMEOUT).map(|_| ())))
+                .collect();
+            for call in calls {
+                assert_eq!(
+                    call.join().unwrap(),
+                    Err(VsockConnectError::Timeout {
+                        port: raw,
+                        after: HOLD_TIMEOUT,
+                    })
+                );
+            }
+        });
+        let v = h.fake.vsock.lock().unwrap();
+        assert_eq!(v.held.len(), MAX_VSOCK_CONNECTS_IN_FLIGHT);
+        assert_eq!(v.ports, vec![raw; MAX_VSOCK_CONNECTS_IN_FLIGHT]);
+        assert_eq!(
+            h.driver.vsock_in_flight.count(),
+            MAX_VSOCK_CONNECTS_IN_FLIGHT
+        );
+    }
+
+    /// REPAIR-5・MAC-4・ERR-1・#5239: VZ が完了を返さない要求は期限切れの後も枠を持ち、上限で `TooManyInFlight`。
+    /// 停止・再起動でも枠は戻らず、同じ固定のエラーが続く（block の解放を確かめずに戻さない。#5382）。
+    /// 溜まった block が解放されて初めて接続できる。
+    #[test]
+    fn repair5_5239_driver_vsock_held_blocks_keep_slots_across_stop_and_restart() {
+        let h = harness(OpTimeouts::default());
+        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+        fill_held(&h, 5002);
+        let too_many = || {
+            let err = h
+                .driver
+                .connect_vsock(port(5003), DEFAULT_VSOCK_CONNECT_TIMEOUT)
+                .map(|_| ())
+                .unwrap_err();
+            assert_eq!(err, VsockConnectError::TooManyInFlight { limit: 8 });
+            assert_eq!(err.code(), "vsock.too_many_in_flight");
+        };
+        too_many();
+
+        for _ in 0..2 {
+            assert_eq!(h.driver.run_op(VmOp::Stop), Ok(()));
+            assert_eq!(h.driver.vsock_in_flight.count(), 8);
+            assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+            assert_eq!(h.driver.vsock_in_flight.count(), 8);
+            too_many();
+        }
+        // 停止・再起動の後も VZ へ出た要求は上限の 8 件のまま（積み増していない）。
+        assert_eq!(h.fake.vsock.lock().unwrap().ports.len(), 8);
+
+        let old = {
+            let mut v = h.fake.vsock.lock().unwrap();
+            v.hold = false;
+            std::mem::take(&mut v.held)
+        };
+        drop(old);
+        assert_eq!(h.driver.vsock_in_flight.count(), 0);
+        let stream = h
+            .driver
+            .connect_vsock(port(5004), DEFAULT_VSOCK_CONNECT_TIMEOUT)
+            .unwrap();
+        assert_eq!(stream.port(), port(5004));
+    }
+
+    /// REPAIR-5・MAC-4・#5239: 遅れた完了 1 つ・呼ばれずに解放された block 1 つで、それぞれ 1 枠戻る。
+    #[test]
+    fn repair5_5239_driver_vsock_late_completion_returns_one_slot() {
+        let h = harness(OpTimeouts::default());
+        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+        fill_held(&h, 5005);
+        let (late_handler, released) = {
+            let mut v = h.fake.vsock.lock().unwrap();
+            v.hold = false;
+            (v.held.pop().unwrap(), v.held.pop().unwrap())
+        };
+        // 受け手は期限で去っているため、遅れて届いた fd は閉じられる。
+        let (late, _peer) = UnixStream::pair().unwrap();
+        h.fake
+            .queue
+            .send(Box::new(move |_| late_handler(Ok(late.into()))))
+            .unwrap();
+        // キューはシリアルのため、照会が返った時点で遅れた完了は処理済み。
+        assert_eq!(h.driver.state(), VmState::Running);
+        assert_eq!(h.driver.vsock_in_flight.count(), 7);
+        drop(released);
+        assert_eq!(h.driver.vsock_in_flight.count(), 6);
+        let stream = h
+            .driver
+            .connect_vsock(port(5006), DEFAULT_VSOCK_CONNECT_TIMEOUT)
+            .unwrap();
+        assert_eq!(stream.port(), port(5006));
+        assert_eq!(h.driver.vsock_in_flight.count(), 6);
+    }
+
+    /// REPAIR-5・MAC-4・#5239: キューが詰まると積まれた要求が期限切れの後も枠を持ち、上限で `TooManyInFlight`。
+    /// 締め切り後に実行された要求は VZ へ出さず、枠を返す。
+    ///
+    /// 公開入口 `Vm::connect_vsock` からは VZ へ要求が出たかを観測できない（取消の API も無い）ため、
+    /// 偽の VM で要求の有無を数えるこの単体試験だけが照合する（結合試験は `tests/vsock_connect.rs`）。
+    #[test]
+    fn repair5_5239_driver_vsock_stalled_queue_holds_slots_and_skips_late_requests() {
+        let h = harness(OpTimeouts::default());
+        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+        let (release, gate) = channel::<()>();
+        h.fake
+            .queue
+            .send(Box::new(move |_| {
+                let _ = gate.recv_timeout(WAIT);
+            }))
+            .unwrap();
+        for _ in 0..MAX_VSOCK_CONNECTS_IN_FLIGHT {
+            assert_eq!(
+                h.driver
+                    .connect_vsock(port(5007), MIN_OP_TIMEOUT)
+                    .map(|_| ()),
+                Err(VsockConnectError::Timeout {
+                    port: 5007,
+                    after: MIN_OP_TIMEOUT,
+                })
+            );
+        }
+        // 呼び出し元は戻っており、枠を持つのは積まれた 8 個の closure。
+        assert_eq!(h.driver.vsock_in_flight.count(), 8);
+        assert_eq!(
+            h.driver
+                .connect_vsock(port(5008), DEFAULT_VSOCK_CONNECT_TIMEOUT)
+                .map(|_| ()),
+            Err(VsockConnectError::TooManyInFlight { limit: 8 })
+        );
+        release.send(()).unwrap();
+        // キューはシリアルのため、照会が返った時点で積まれた要求の処理は済んでいる。
+        assert_eq!(h.driver.state(), VmState::Running);
+        assert_eq!(h.fake.vsock.lock().unwrap().ports, Vec::<u32>::new());
+        assert_eq!(h.driver.vsock_in_flight.count(), 0);
     }
 }

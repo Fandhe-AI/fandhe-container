@@ -4,12 +4,15 @@
 //!   期限つきの待ち。Linux の `make test` で検証する（REPAIR-12）。
 //! - macOS 限定層: `vm::Vm::connect_vsock`。VZ の呼び出しは `sys` に閉じる。
 //! - 期限（REPAIR-5）: ゲストが待ち受けていないと VZ は完了を通知しない（Apple の doc）。待ちは必ず期限で戻り、
-//!   期限後に届いた接続はその場で閉じる。
+//!   期限後に届いた接続はその場で閉じる。期限切れの要求が持つ資源（積まれた closure・VZ の block）は
+//!   待ちの枠（[`MAX_VSOCK_CONNECTS_IN_FLIGHT`]）で数え続け、無制限には溜めない。
+//! - 限界: 枠は VM の停止・再起動でも戻さない（VZ が持つ block の解放を確かめられないため）。完了しない要求が
+//!   上限まで溜まると、プロセスを起動し直すまでその VM の vsock 接続は `TooManyInFlight` で失敗する。
+//!   解放を確かめてから枠を戻す作りは #5382。
 //! - 実機で未確認（REPAIR-3）: 待ち受けなしのときに完了の block が解放されるか・接続 fd の意味論は #2282 で記録する。
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::vm::{MAX_OP_TIMEOUT, MIN_OP_TIMEOUT};
@@ -17,9 +20,12 @@ use crate::vm::{MAX_OP_TIMEOUT, MIN_OP_TIMEOUT};
 /// 接続の完了を待つ既定の期限（`docs/design/macos-shared-vm.md` の期限の表）。
 pub const DEFAULT_VSOCK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// VM ごとに完了待ちにできる接続の上限。
+/// VM ごとの `connect_vsock` の枠の上限。超えた要求は `TooManyInFlight`。
 ///
-/// 完了しない接続の block は VZ が持ち続け得るため、数を有界にする。超えた要求は `TooManyInFlight`。
+/// 数えるのは、待ち中の呼び出し・VM キューに積まれた要求の closure・VZ が持つ完了の block の合計。
+/// 枠は closure が VZ へ出さずに終わるか、block が呼ばれるか解放されると返る。期限切れでは返さない。
+/// VM の停止・再起動・破棄でも戻さない（block の解放を確かめずに戻すと、停止のたびに上限件数ずつ積み増せる）。
+/// 完了しない要求が上限まで溜まると、プロセスを起動し直すまで `TooManyInFlight` が続く（解放の確認は #5382）。
 pub const MAX_VSOCK_CONNECTS_IN_FLIGHT: usize = 8;
 
 /// 予約値 `VMADDR_PORT_ANY`（接続先に使えない）。
@@ -60,7 +66,9 @@ pub enum VsockConnectError {
     NoSocketDevice,
     /// VM が実行中でない（停止中の VM へは接続を要求しない）。
     NotRunning,
-    /// 完了待ちの接続が上限に達している。
+    /// 枠（[`MAX_VSOCK_CONNECTS_IN_FLIGHT`]）が尽きている。VZ が完了を返さない要求も数える。
+    /// 取消の API が無いため、VM の停止・再起動でも戻らない。戻るのは遅れた完了か block の解放、
+    /// またはプロセスの起動し直し（解放の確認は #5382）。
     TooManyInFlight { limit: usize },
     /// 期限内に完了しなかった（ゲストが待ち受けていない場合を含む）。
     Timeout { port: u32, after: Duration },
@@ -148,37 +156,52 @@ pub(crate) fn validate_timeout(timeout: Duration) -> Result<(), VsockConnectErro
     })
 }
 
-/// 完了待ちの接続数を数える（VM ごとに 1 つ）。
-// macOS 限定の `Vm::connect_vsock` だけが使う内部項目。他 OS ではテストからのみ参照されるため、この項目に限り dead_code を許容する。
-#[derive(Debug, Default)]
+/// 待ちの枠を数える（VM ごとに 1 つ。`Core` が持ち、`Driver` が複製を持つ）。
+// macOS 限定の `Vm::connect_vsock` だけが枠を取る。他 OS ではテストからのみ参照されるため、この項目に限り dead_code を許容する。
+#[derive(Debug, Clone, Default)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) struct InFlight(Arc<AtomicUsize>);
+pub(crate) struct InFlight(Arc<Mutex<usize>>);
 
-/// 完了待ちの枠 1 つ。drop（完了の通知・block の破棄）で枠を返す。
+/// 待ちの枠 1 つ。キューへ積む closure、続けて VZ へ渡す完了の block が持ち、drop で枠を返す。
 // macOS 限定の `Vm::connect_vsock` だけが使う内部項目。他 OS ではテストからのみ参照されるため、この項目に限り dead_code を許容する。
 #[derive(Debug)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) struct Permit(Arc<AtomicUsize>);
+pub(crate) struct Permit {
+    counter: Arc<Mutex<usize>>,
+}
+
+fn lock_count(m: &Mutex<usize>) -> std::sync::MutexGuard<'_, usize> {
+    // 毒化しても数は壊れないため、中身をそのまま使う（VZ の block 内で panic させない）。
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 // macOS 限定の `Vm::connect_vsock` だけが使う内部項目。他 OS ではテストからのみ参照されるため、この項目に限り dead_code を許容する。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl InFlight {
     /// 上限未満なら枠を取る。上限なら `TooManyInFlight`。
     pub(crate) fn try_acquire(&self) -> Result<Permit, VsockConnectError> {
-        self.0
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_VSOCK_CONNECTS_IN_FLIGHT).then_some(n + 1)
-            })
-            .map(|_| Permit(Arc::clone(&self.0)))
-            .map_err(|_| VsockConnectError::TooManyInFlight {
+        let mut c = lock_count(&self.0);
+        if *c >= MAX_VSOCK_CONNECTS_IN_FLIGHT {
+            return Err(VsockConnectError::TooManyInFlight {
                 limit: MAX_VSOCK_CONNECTS_IN_FLIGHT,
-            })
+            });
+        }
+        *c += 1;
+        Ok(Permit {
+            counter: Arc::clone(&self.0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        *lock_count(&self.0)
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let mut c = lock_count(&self.counter);
+        *c = c.saturating_sub(1);
     }
 }
 
@@ -323,9 +346,11 @@ mod tests {
         );
         drop(permits.pop());
         let again = in_flight.try_acquire().expect("a slot was returned");
-        assert_eq!(in_flight.0.load(Ordering::Acquire), 8);
+        assert_eq!(in_flight.count(), 8);
         drop(again);
-        assert_eq!(in_flight.0.load(Ordering::Acquire), 7);
+        assert_eq!(in_flight.count(), 7);
+        drop(permits);
+        assert_eq!(in_flight.count(), 0);
     }
 
     /// MAC-4・REPAIR-5: 届いた結果はそのまま返し、送り手が消えたら `CallbackLost`、届かなければ `Timeout`。

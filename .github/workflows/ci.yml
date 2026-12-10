@@ -4125,7 +4125,10 @@ jobs:
       ]
     if: always()
     permissions: {}
-    runs-on: ubuntu-latest
+    # jq のみの軽量処理（checkout・ビルド・secrets なし）のため、GitHub ホステッドの同時実行の枠を空ける目的で
+    # org のセルフホストの軽量ランナー（public 用）を使う（Fandhe-AI/actions の docs/runner-policy.md §3）。
+    # ホステッドへ戻すときは ubuntu-latest にする
+    runs-on: gha-light-public
     # 判定は jq のみの軽量処理のため短時間で終わる想定（ハング時の多層防御）
     timeout-minutes: 5
     steps:

@@ -407,7 +407,18 @@ A1 の注意: 渡した pty master の複製を plugin-cri が読むと捕捉の
 
 **D8. 拒否を外す順序（fail-closed の段階）**
 
-- `bundle/spec.rs` の `unsupported("tty/stdin")` を外すのは最後の実装 issue（C10）だけにする（**#4078 で解除済み**。tty は `process.terminal` へ写り、stdin / stdin_once は記録と StartContainer で運ぶ）。それまでの途中の状態では拒否を残し、要求より弱い挙動のコンテナ（stdin が `/dev/null`、端末が無い）を作らせない。core の `process.terminal` の拒否は D3 の opt-in で段階的に外す。shim v2 の terminal の拒否（`task_service.rs`）は本件の範囲外でそのまま残す
+- `bundle/spec.rs` の `unsupported("tty/stdin")` を外すのは最後の実装 issue（C10）だけにする（**#4078 で解除済み**。tty は `process.terminal` へ写り、stdin / stdin_once は記録と StartContainer で運ぶ）。それまでの途中の状態では拒否を残し、要求より弱い挙動のコンテナ（stdin が `/dev/null`、端末が無い）を作らせない。core の `process.terminal` の拒否は D3 の opt-in で段階的に外す。shim v2 の terminal の拒否（`task_service.rs`）は本件の範囲外でそのまま残す（理由と再評価条件は直後の「D8 の補足」。#4139）
+
+**D8 の補足: shim v2 の terminal・stdin（#4139・2026-12-10。Agent の判断で、オーナー確認は未取得。CRI-5・CRI-6・REPAIR-3）**
+
+- 決定: shim v2 の `Create` と `Exec` の `terminal` と stdin の FIFO は、引き続き `UNIMPLEMENTED`（`"terminal is not supported"`・`"stdio is not supported"`）で拒否する。実装 issue は起票しない
+- 理由 1（前提が無い）: 同じ条件文で stdout・stderr の FIFO も拒否している。containerd v2.1.0 の CRI プラグインはログのために stdout・stderr の FIFO を tty・stdin の有無に関係なく渡す（`internal/cri/io/helpers.go` の `newFifos` が `pkg/cio/io_unix.go` の `NewFIFOSetInDir` で 3 本を作り、外すのは stdin だけ。exec も `internal/cri/io/exec_io.go` の `NewFifoExecIO` が同じ `newFifos` を使う）。そのため containerd の CRI 経由の `Create`・`Exec` は今も通らず、terminal・stdin だけを受けても使える経路は増えない。出力の行き先が無い端末を作るだけになり、D8 の「要求より弱い挙動のコンテナを作らせない」に反する
+- 理由 2（init の部品の形が違う）: containerd の shim はタスクの寿命の間、FIFO と端末の間を自分で複写し続ける（runc の shim は console socket で master を受け、`CopyConsole` で複写する。`cmd/containerd-shim-runc-v2/process/init.go`）。完全版 Attach の部品（core の pty・supervisor の `GenerationIo`・C1〜C4）は master と stdin の書き込み端を supervisor が持ち、attach のたびに複製を渡す形で、`Create` にはそのままは使えない。受けるには、shim が常駐の attach の利用者として複写を続ける設計（shim の再起動・タスクの寿命・背圧）と、未実装の `ResizePty`・`CloseIO` の RPC が別に要る。init の出力は supervisor の捕捉（CRI ログ）が持つため、FIFO への出力と両立させる設計も要る
+- 理由 2'（exec は部品が近いが別の段で止まる）: `Exec` は stream-exec helper を使い、helper は FIFO を受け（`require_stdio_kinds`）、`--tty` で `PtyMaster` も返す（#4416）ので、非 tty なら shim が FIFO を開いて渡すだけで足りうる。ただし containerd が作る exec の spec は `capabilities` 等と env・cwd・user の段で拒否される（[shim-v2-production-binary.md](shim-v2-production-binary.md) の「spec の欄（env・cwd・user）の扱い」・#2712・#680）ため、stdio を受けても containerd の exec は通らない
+- 理由 3（使い手がいない）: CRI-5 は Could で、kubelet からの対話的な利用（`kubectl exec -it`・`kubectl attach`）は plugin-cri の CRI-6 の経路（C10・C11）が担う。containerd 経由で使う計画・要望は現時点で無い
+- 受けるときの順序: (1) stdout・stderr の FIFO（`Exec` の分は shim-v2-production-binary.md の「後続候補（未起票）」にある。`Create` の分はどこにも記載が無く、上のログの捕捉との両立の設計から要る）、(2) stdin の FIFO と `CloseIO`、(3) terminal と `ResizePty`。前の段が入るまで後の段の拒否を外さない
+- 再評価条件: 実 containerd での確認（#3685）や利用で `stdio is not supported`・`terminal is not supported` に当たったとき、containerd 経由（Kubernetes の containerd の runtime handler・`ctr run -t`・nerdctl）で使う計画が出たとき、または stdout・stderr の FIFO を受けると決めたとき。そのときに上の順序で 2h 以下の issue に分けて起票する
+- CLI の `create -i -t`（CLI-1）: 別 issue は今は起こさない。CLI には `-i`・`-t` も attach の入口も無く、CLI-1 で対話的な起動を要件にすると決めたときに起票する
 
 **D9. SEC-1 と OWASP の観点**
 
@@ -424,7 +435,7 @@ A1 の注意: 渡した pty master の複製を plugin-cri が読むと捕捉の
 3. tty の `stdin_once` で閉じないこと: 承認（containerd のコードの挙動に合わせる）
 4. tty の CRI ログで LF の無い出力が遅れて出ること、64 KiB 超の行の切り捨て: CRI ログの部分行 `P` として追跡する（方式は [cri-log-partial-lines.md](cri-log-partial-lines.md)・#4574）
 
-**範囲外**: CLI の `create -i -t`（CLI-1）、shim v2 の terminal、CRI ログの部分行 `P`（#4116 の項目 8 で追跡すると決定・[cri-log-partial-lines.md](cri-log-partial-lines.md)・#4574）。
+**範囲外**: CLI の `create -i -t`（CLI-1）、shim v2 の terminal・stdin（拒否のまま。「D8 の補足」・#4139）、CRI ログの部分行 `P`（#4116 の項目 8 で追跡すると決定・[cri-log-partial-lines.md](cri-log-partial-lines.md)・#4574）。
 
 **子 issue（いずれも #3765 の sub-issue、2h 以下）**
 
@@ -777,6 +788,7 @@ CRI の `ExecSync` は本設計の helper を再利用する。方式は下の�
 - Exec の実機前提試験: #3762。完全版 Attach の実機前提試験は #4079（`production_binary_attach_real`）で実装済み
 - Exec の残余: plugin-cri の異常終了時の helper の早期停止は #4112（#4166・#4167）で解消。残る窓は listener の受け渡し前・通知処理中の最大 5 秒の遅れ・channel の端の漏れだけ（`PtyMaster` の fd 検証は #4100 で解消）
 - Exec の残余（診断）: 生成側は #4284 で入った。状態ストア等 core の `TraitError` 起因の段は errno が `none`（`TraitError` へ errno を持たせる案と、`require_stdio_kinds`・mask の不一致の実機前提の照合は #4327 で `stream_exec_real` に追加済み）
+- shim v2 の terminal・stdin: `Create`・`Exec` とも `UNIMPLEMENTED` の拒否のまま（stdout・stderr の FIFO も拒否）。理由と再評価条件は「D8 の補足」（#4139）
 - Attach の残余: 入力の書き込みは、書き込み先の記述（`fstat` の `st_dev`・`st_ino`）ごとの排他で調停する。表は backend が持ち、生きた項目は入力スレッド数以下（上限 `MAX_ATTACH_SESSIONS`〔64。暫定値のまま承認。#4586・2026-11-13〕。満杯は共有へ縮退せず `RESOURCE_EXHAUSTED`）。pipe・socket は記述ごとに固有の inode、pty master は本番ではコンテナごとの devpts の inode のため、衝突は同じコンテナ内に限る。plugin 外の書き手が空きを使い切ると保持者は `write` で止まり、その間は同じ記述（同じコンテナ）の入力だけが進まない（別コンテナは進む）。同じ記述の他セッションの排他の待ちは取り消しで抜け、スレッド・fd・枠を返す（#4134・#4232・CRI-6・REPAIR-5）
 - Attach の保持者本人の blocking write の取り消し（#4232 の残余を #4287 で pipe について解消。CRI-6・REPAIR-5・REPAIR-3）。比較: (A) スレッド宛てシグナルで `EINTR` にする案は、`sys::signal(3)` が BSD セマンティクス（`SA_RESTART`）で `write` が再開されるため `sigaction`（アーキごとの `struct sigaction`）・`pthread_self`・`pthread_kill` の新しい FFI 宣言とプロセス全体のシグナル配置の変更・`libc` の機械照合が要り、承認待ちで未実装。(B) `/proc/self/fd/N` を `O_WRONLY|O_NONBLOCK` で開き直して plugin-cri 専用の open file description にする案は pipe（FIFO）だけに採用した（`reopen_pipe_nonblocking`）: 記述が自分専用なので supervisor 側へ `O_NONBLOCK` が漏れず、`write` は `EAGAIN` で即戻って保持が有限になる。開く前に FIFO であることを `fstat` で確かめ、開いた後も FIFO と (dev, ino) の一致を照合し、元の記述はすぐ閉じる（唯一の書き込み端が閉じたときの EOF を保つ）。失敗・非対応のアーキ（`O_NONBLOCK` の定数は Linux の x86_64・aarch64 のみ）は従来の共有記述の経路へ戻る。pty master は開くと新しい pty が割り当てられて入力が別の端末へ流れ、socket は `ENXIO` のため開き直さない。(C) `send(MSG_DONTWAIT)`・`pwritev2(RWF_NOWAIT)` は pty に効かず版数依存。(D) fd の close・dup2 は blocking 中の `write` を戻さない。残余: pty・socket は共有記述のままで、plugin 外の書き手に空きを使い切られると保持者は `write` の中で止まる。ただし本番の stdin は pipe で、pty master へ書くのは plugin-cri の attach だけ（同じ排他で直列化され、supervisor の捕捉は読むだけ）のため、`poll` が Ready を返した後の書き込みは止まらず、この残余は本番では起きない見込み。同じ devpts instance の複数の pty master は同じキー（ptmx の dev/ino）に畳まれ、将来 attach がコンテナ内の別 pty を対象にするときは pty 番号をキーに足す必要がある（core の `PtyMaster` に番号の取得口が要る）。コンテナの終了で読み手が閉じれば pipe は `EPIPE`、pty は `EIO` で保持者は抜ける。再評価条件: plugin-cri への `libc` の dev-dependency 追加の承認（#3290・#1837 の子）・plugin 外の書き手が同じ stdin・pty master へ実際に書く経路の追加・止まった保持者による枠の枯渇の観測・attach が別の pty を対象にするとき
 - #4116 の項目 1〜11 はすべて判断済み（2026-11-12。上の「オーナー判断（#4116・2026-11-12）と残る確認事項」）。#4116 の範囲外の、Exec の同時セッション 64・回収できない helper の保持 8・Attach の同時セッション 64 は、#4586 で暫定値のまま承認済み（2026-11-13）。見直す条件は、実機の確認〔#3730〕か運用で `RESOURCE_EXHAUSTED` を観測したとき、または `max_connections` の既定を変えるとき。CRI ログの部分行 `P` は #4574 で追跡する。再評価条件は項目 1（1 時間超の exec）・項目 5（#3730）

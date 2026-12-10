@@ -275,7 +275,7 @@ CLI に `pull` は無いため、plugin-cri の `PullImage` で在庫を埋め�
 | -- | ---- | ---- | ----- | ----- | ------- | ---- | ---- |
 | D01 | `logs --tail`（値欠落） | 2 / `INVALID_ARGUMENT` | | | | | |
 | D02 | `logs --tail x c1` | 2 / `INVALID_ARGUMENT` | | | | | 10 進数字以外（`-1`・`+5`・`all` を含む） |
-| D03 | `logs --tail 1000001 c1` | 2 / `INVALID_ARGUMENT` | | | | | 上限は 1,000,000（値はオーナー確認待ち。#2605） |
+| D03 | `logs --tail 1000001 c1` | 2 / `INVALID_ARGUMENT` | | | | | 上限は 1,000,000（確定（#2605）。本番のローテーションで保持できるのは最大約 39 万件） |
 | D04 | `logs --stream bogus c1` | 2 / `INVALID_ARGUMENT` | | | | | 値は `stdout` / `stderr` のみ |
 | D05 | `logs --follow --follow c1`（重複） | 2 / `INVALID_ARGUMENT` | | | | | `--tail`・`--stream`・`--escape` の重複も同じ |
 | D06 | `logs -f c1` / `logs -n 1 c1`（短縮形） | 2 / `INVALID_ARGUMENT` | | | | | 長い形だけを受ける |
@@ -291,7 +291,7 @@ CLI に `pull` は無いため、plugin-cri の `PullImage` で在庫を埋め�
 | D22 | `logs --stream stderr c1` | 0 / `stderr b<ESC>[1m` のみ（タグを残す） | | 前提未達 | 前提未達 | | コンテナの stderr は CLI の stderr へ流さない |
 | D23 | `logs --escape --stream stderr c1` | 0 / `stderr b^[[1m` | | 前提未達 | 前提未達 | | |
 | D24 | `logs --follow nonexist` | 3 / `NOT_FOUND` | | 前提未達 | 前提未達 | | 待たずに終わる |
-| D25 | `logs --follow c1` の実行中に追記し、Ctrl-C（SIGINT） | シグナル終了・stderr 空・それまでの行は stdout に届く | | 前提未達 | 前提未達 | | 期限は組み込みの 24 時間（値はオーナー確認待ち。#2605）。ローテーションをまたいでも欠落・重複なし（結合試験で確認） |
+| D25 | `logs --follow c1` の実行中に追記し、Ctrl-C（SIGINT） | シグナル終了・stderr 空・それまでの行は stdout に届く | | 前提未達 | 前提未達 | | 期限は組み込みの 24 時間（確定（#2605）。短い期限は `timeout 10m` で包む）。ローテーションをまたいでも欠落・重複なし（結合試験で確認） |
 | D26 | `start` 済みの c1 に対し `logs --follow c1` を実行中に `stop c1` | 残りを出し切って 0 で終わる（stderr 空） | | 前提未達 | 前提未達 | | 書き手の終了（ログのロックの解放）と状態が `Running` でないことの両方で終える。restart ポリシーの再起動の間は終わらない。結合試験 `sup7_logs_follow_ends_when_container_stopped` が書き手の終了を模擬して機械照合。実機の確認は人間（#2605） |
 
 追従の遅延は、LF で終わる行について最大で 1 ポーリング間隔（200 ms）と読み出しの時間で、短縮はしない（`list_logs` module の doc）。世代数 1 の設定の追従は 9 / `UNAVAILABLE` で拒否する（本番は固定の 3 世代で到達しない）。

@@ -1990,6 +1990,69 @@ mod tests {
         assert_eq!(classify(&Method::GET, "/"), Route::NotFound);
     }
 
+    /// CRI-6・SEC-1・#5360: Exec の argv 検査の拒否のコード・文・順序を具体値で固定する。
+    #[test]
+    fn cri6_5360_exec_argv_rejections_are_pinned() {
+        let ok = v1::ExecRequest {
+            container_id: "c".into(),
+            cmd: vec!["/bin/true".into()],
+            tty: false,
+            stdin: false,
+            stdout: true,
+            stderr: false,
+        };
+        let reject = |req: &v1::ExecRequest| {
+            let e = validate_exec_request(req).expect_err("reject");
+            assert_eq!(e.code(), crate::error::CriErrorCode::InvalidArgument);
+            e.message().to_string()
+        };
+        let mut r = ok.clone();
+        r.container_id.clear();
+        assert_eq!(reject(&r), "container_id is required");
+        r.container_id = "x".repeat(MAX_ID_BYTES + 1);
+        assert_eq!(reject(&r), "container_id is too long");
+        // ID の検査は cmd・stdio より先。
+        r.cmd.clear();
+        r.stdout = false;
+        assert_eq!(reject(&r), "container_id is too long");
+        let mut r = ok.clone();
+        r.cmd.clear();
+        r.stdout = false;
+        assert_eq!(reject(&r), "cmd is required");
+        let mut r = ok.clone();
+        r.cmd = vec!["x".into(); MAX_EXEC_ARGS];
+        validate_exec_request(&r).expect("max args");
+        r.cmd.push("x".into());
+        assert_eq!(reject(&r), "cmd has too many arguments");
+        let mut r = ok.clone();
+        r.cmd = vec!["x".repeat(MAX_EXEC_CMD_BYTES / 2); 2];
+        validate_exec_request(&r).expect("max bytes");
+        r.cmd[1].push('x');
+        assert_eq!(reject(&r), "cmd is too large");
+        // 相対 argv[0] は validate_exec_request では断らない（印は require_exec_options が見る）。
+        let mut r = ok.clone();
+        r.cmd = vec!["true".into()];
+        validate_exec_request(&r).expect("relative is not checked here");
+
+        let closed = issuer_with(StreamWiring::only(StreamKind::Exec));
+        let open = issuer_with(StreamWiring::all());
+        assert!(closed.require_exec_options(false, &[]).is_ok());
+        assert!(closed.require_exec_options(false, &["/".into()]).is_ok());
+        for rel in ["", "true", "bin/sh", "./x"] {
+            let e = closed
+                .require_exec_options(false, &[rel.into(), "/abs".into()])
+                .expect_err("relative");
+            assert_eq!(e.code(), crate::error::CriErrorCode::InvalidArgument);
+            assert_eq!(e.message(), "exec command must be an absolute path");
+            assert!(open.require_exec_options(false, &[rel.into()]).is_ok());
+        }
+        // tty の検査は argv[0] より先。
+        let e = closed
+            .require_exec_options(true, &["true".into()])
+            .expect_err("tty");
+        assert_eq!(e.message(), "exec with tty is not supported");
+    }
+
     /// CRI-6: 要求の入力検証の境界。
     #[test]
     fn cri6_request_validation() {

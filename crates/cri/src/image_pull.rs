@@ -46,13 +46,13 @@ use fandhe_container_oci::config::{ImageRootFs, MAX_CONFIG_BYTES, parse_image_co
 use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::{
     BlobReuse, ImageStore, ManifestComposition, PullPublishRequest, PullSession, ROOTFS_SUBDIR,
-    RecordMatch, RootfsRecordError, StagedBlobWriter, TagKey, UnpackRecord, check_unpack_record,
-    expected_root_owner_for, inspect_published_entry, verify_private_meta, write_unpack_record,
+    RootfsRecordError, RootfsUnpackRequest, RootfsUnpackSteps, StagedBlobWriter, TagKey,
+    verify_private_meta,
 };
 use fandhe_container_oci::instrument::{NoopOciOpRecorder, OciOpRecorder};
 use fandhe_container_oci::layer::extract::{
     ExtractBudget, ExtractLimits, ExtractOptions, ExtractRoot, ImageLayer,
-    extract_image_layers_bounded_in, image_layers_from,
+    extract_image_layers_bounded_in,
 };
 use fandhe_container_oci::layer::{
     BlobFileFacts, BlobTrustViolation, DEFAULT_MAX_UNCOMPRESSED_LAYER_BYTES, VerifiedLayerBlob,
@@ -161,7 +161,12 @@ impl PullError {
             E::RecordUnreadable => "image rootfs unpack record could not be read",
             E::RecordTooLarge => "image rootfs unpack record exceeds the size limit",
             E::RecordWriteFailed => "failed to record the image rootfs unpack settings",
+            E::LayerCountMismatch => "image layer count does not match the config",
+            E::StagingDirFailed => "failed to create the image rootfs staging directory",
+            E::CacheDirChanged => "image rootfs cache directory changed during the pull",
+            E::PublishFailed => "failed to publish image rootfs",
             E::Store(e) => return Self::from_store(e),
+            E::Extract(e) => return Self::from_extract(e),
         };
         Self::new(err.code(), message)
     }
@@ -229,6 +234,13 @@ impl fmt::Display for PullError {
 }
 
 impl std::error::Error for PullError {}
+
+/// [`PullSession::ensure_rootfs`] の失敗を `PullError::from_record` で写す。
+impl From<RootfsRecordError> for PullError {
+    fn from(err: RootfsRecordError) -> Self {
+        Self::from_record(err)
+    }
+}
 
 /// oci の分類を gRPC ステータスへ写す（ERR-3）。写像は `CriError` の `From<PullError>` に一本化している。
 impl From<PullError> for Status {
@@ -741,12 +753,9 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
             .join(ROOTFS_SUBDIR)
     }
 
-    /// 展開済み rootfs があれば省き、無ければステージングで展開して成功時だけ公開する（#2323・OCI-1）。
+    /// 展開済み rootfs を用意する（手順は oci の [`PullSession::ensure_rootfs`]。#2323・OCI-1・#5395）。
     ///
-    /// 作りかけの rootfs は公開先に現れない。失敗時の root は呼び出し側が `unpack/` ごと消し、ステージングは `abort` が消す。
-    /// 公開したエントリは overlay の下位層の元になる（#5395）。完了の印は `unpack-record` で、記録とその名前・公開の
-    /// `renameat`・祖先は sync し、公開済みを使う前にも sync する（先に公開した pull の sync が済んだとは限らない）。
-    /// 木の中身は記録を書く前に `syncfs` で永続化する（Linux。他の OS は中身を sync しない）。
+    /// cri が渡すのは層の開き方（確保済みの blob）・予算・展開器（範囲写像なら userns の extractor）だけ。
     fn ensure_rootfs(
         &self,
         session: &PullSession<'_>,
@@ -756,165 +765,42 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
         rootfs_cfg: &ImageRootFs,
         budget: &PullBudget<'_>,
     ) -> Result<(), PullError> {
-        // 公開先 `rootfs/sha256` は検査済み root の fd 起点で作って開く（祖先の差し替えがおとりへ届かない。#4283）。
-        // キャッシュの祖先の検証は pull の入口の `prepare_cache_root` と `ImageStore::open` が済ませている。
-        // `rootfs` の所有者・権限を確かめてから配下の `sha256` を作る（検証前に配下を作らない）。
-        let rootfs_parent = session
-            .ensure_published_rootfs_parent()
-            .map_err(|e| PullError::from_store(&e))?;
-        let parent_meta = rootfs_parent
-            .metadata()
-            .map_err(|e| PullError::from_store(&e))?;
-        verify_private_meta(&parent_meta, blob_owner).map_err(PullError::from_record)?;
-        let rootfs_dir = rootfs_parent
-            .ensure_sha256()
-            .map_err(|e| PullError::from_store(&e))?;
-        let sha_meta = rootfs_dir
-            .metadata()
-            .map_err(|e| PullError::from_store(&e))?;
-        verify_private_meta(&sha_meta, blob_owner).map_err(PullError::from_record)?;
-        let published_path = self.config.cache_dir.join("rootfs").join("sha256");
-        // 公開済みでも件数の照合を飛ばさない（余分な layer を足した不整合な manifest を成功させない。OCI-1）。
-        if manifest.layers.len() != rootfs_cfg.diff_ids().len() {
-            return Err(PullError::new(
-                OciErrorCode::DataLoss,
-                "image layer count does not match the config",
-            ));
-        }
-        let record = UnpackRecord::new(
-            &manifest.config.digest,
-            &self.config.extract_options,
-            &manifest.layers,
-        );
-        let root_owner = self.expected_root_owner(blob_owner)?;
-        // 公開済みの命中は、同じ config・同じ展開設定の記録があるときに限る。layer の表現（圧縮 blob の digest・
-        // mediaType）が違うだけなら、config の diff_ids が同じため展開物は同じ。その場合は今回の descriptor で
-        // 展開を検証するだけで（公開はしない）成功とする（OCI-1）。
-        let mut verify_only = false;
-        if let Some(entry) =
-            inspect_published_entry(&rootfs_dir, &manifest.config.digest, blob_owner, root_owner)
-                .map_err(PullError::from_record)?
-        {
-            match check_unpack_record(&entry, &record, blob_owner)
-                .map_err(PullError::from_record)?
-            {
-                RecordMatch::Exact => {
-                    session
-                        .sync_published_rootfs_dir(&rootfs_dir)
-                        .map_err(|e| PullError::from_store(&e))?;
-                    return Ok(());
-                }
-                RecordMatch::SameImageOtherLayers => verify_only = true,
-            }
-        }
-        // descriptor の数だけ開く（重複 digest も別ハンドル。`image_layers_from` が件数の一致を要求する）。
-        let verified = manifest
-            .layers
-            .iter()
-            .map(|d| {
-                // sha256 の検証が大きさに比例するため、層ごとに確かめる。
-                budget.check()?;
-                let source = paths.get(&d.digest).ok_or_else(|| {
-                    PullError::new(OciErrorCode::Internal, "image layer blob path is missing")
-                })?;
-                // どちらも検査済み root / pull ディレクトリの fd 起点のハンドルから構築する。
-                let file = source
-                    .open(session, &d.digest)
-                    .map_err(|e| PullError::from_store(&e))?;
-                VerifiedLayerBlob::from_file(file, &d.digest, d.size, blob_owner)
-                    .map_err(|e| PullError::from_extract(&e))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let refs: Vec<&VerifiedLayerBlob> = verified.iter().collect();
-        let layers = image_layers_from(&manifest.layers, &refs, rootfs_cfg)
-            .map_err(|e| PullError::from_extract(&e))?;
-        // ステージングの中でエントリ（`rootfs/` と記録）を組み立て、1 回の rename で公開する。
-        // 展開先の作業領域（`unpack/`・`entry/`・`rootfs/`）は pull ディレクトリの fd 起点で作り、展開・記録・公開元の
-        // rename・後始末も同じ fd 起点で行う（`staging/<id>` が差し替えられてもおとりへ届かない。OCI-7・SEC-1）。
-        // 差し替えは次の照合で検出して fail-closed にする（無駄な展開を避けるため作成の前にも確かめる）。
-        session
-            .check_staging_dir_current()
-            .map_err(|e| PullError::from_store(&e))?;
-        self.check_userns_extraction_ready()?;
-        let unpack_dir = session
-            .create_unpack_dir()
-            .map_err(|e| PullError::from_store(&e))?;
-        let staged_entry = unpack_dir
-            .create_subdir("entry")
-            .map_err(|_| staging_dir_error())?;
-        let root = staged_entry
-            .create_subdir(ROOTFS_SUBDIR)
-            .map_err(|_| staging_dir_error())?;
-        let extract_root = root.extract_root().map_err(|e| PullError::from_store(&e))?;
-        budget.check()?;
+        let open_layer = |d: &Descriptor| {
+            let source = paths.get(&d.digest).ok_or_else(|| {
+                PullError::new(OciErrorCode::Internal, "image layer blob path is missing")
+            })?;
+            // どちらも検査済み root / pull ディレクトリの fd 起点のハンドルから構築する。
+            let file = source
+                .open(session, &d.digest)
+                .map_err(|e| PullError::from_store(&e))?;
+            VerifiedLayerBlob::from_file(file, &d.digest, d.size, blob_owner)
+                .map_err(|e| PullError::from_extract(&e))
+        };
         // 期限は pull 全体の残り時間を同じ絶対時刻で渡し、取り消しの旗と合わせてエントリ単位で確かめる（#2967）。
-        self.extract_layers_into(&layers, &extract_root, budget)
-            .map_err(|e| {
+        let extract = |layers: &[ImageLayer<'_>], root: &ExtractRoot| {
+            self.extract_layers_into(layers, root, budget).map_err(|e| {
                 if e.code() == OciErrorCode::Timeout {
                     budget.timeout_error()
                 } else {
                     PullError::from_extract(&e)
                 }
-            })?;
-        budget.check()?;
-        // 展開の間に `staging/<id>` が差し替えられていたら、記録も公開もせず拒否する（fd 起点の操作は検査済みの実体にだけ
-        // 届くため、おとりへは書かれていない。差し替えを成功に見せない検出器。OCI-7・SEC-1・#4180）。
-        session
-            .check_staging_dir_current()
-            .map_err(|e| PullError::from_store(&e))?;
-        if verify_only {
-            // 検証だけの経路も公開済みのエントリを使うため、Exact と同じく使う前に sync する。
-            return session
-                .sync_published_rootfs_dir(&rootfs_dir)
-                .map_err(|e| PullError::from_store(&e));
-        }
-        // 記録より先に木の中身を永続化する（中身の欠けた木を記録つきで残さない）。失敗なら記録も公開もしない。
-        staged_entry
-            .sync_filesystem()
-            .map_err(|e| PullError::from_store(&e))?;
-        write_unpack_record(&staged_entry, &record).map_err(PullError::from_record)?;
-        // 記録の名前を公開の前に永続化する（記録の無いエントリが公開後に残ると、照合で拒否され続ける）。
-        staged_entry.sync().map_err(|e| PullError::from_store(&e))?;
-        // 公開先のパスが、開いた公開先と同じ実体であることを公開の前に確かめる（fd 起点の操作は検査済みの実体にだけ届き、
-        // おとりへは書かれない。差し替えを成功に見せない検出器。OCI-7・SEC-1・#4283）。
-        if !rootfs_dir.matches_path(&published_path) {
-            return Err(PullError::new(
-                OciErrorCode::Internal,
-                "image rootfs cache directory changed during the pull",
-            ));
-        }
-        // 原子的に公開する。並行する pull が先に公開していて信頼できるなら、その展開設定が同じときだけ成功とする。
-        // 公開元は `unpack/` の fd 起点の `renameat`、宛先は開いた `rootfs/sha256`。
-        if unpack_dir
-            .rename_child_into("entry", &rootfs_dir, digest_hex(&manifest.config.digest))
-            .is_err()
-        {
-            if let Ok(Some(entry)) = inspect_published_entry(
-                &rootfs_dir,
-                &manifest.config.digest,
-                blob_owner,
-                root_owner,
-            ) {
-                check_unpack_record(&entry, &record, blob_owner).map_err(PullError::from_record)?;
-                session
-                    .sync_published_rootfs_dir(&rootfs_dir)
-                    .map_err(|e| PullError::from_store(&e))?;
-                return Ok(());
-            }
-            return Err(PullError::new(
-                OciErrorCode::FailedPrecondition,
-                "failed to publish image rootfs",
-            ));
-        }
-        session
-            .sync_published_rootfs_dir(&rootfs_dir)
-            .map_err(|e| PullError::from_store(&e))
-    }
-
-    /// 公開済み rootfs の root が持つべき所有 uid。`ChownMapped` では展開が root を写像先（コンテナ uid 0 の
-    /// ホスト側 ID）へ `chown` するため、それを期待値にする。それ以外は管理プロセスの uid（`owner`）。
-    fn expected_root_owner(&self, owner: u32) -> Result<u32, PullError> {
-        expected_root_owner_for(&self.config.extract_options, owner).map_err(PullError::from_record)
+            })
+        };
+        session.ensure_rootfs(
+            RootfsUnpackRequest {
+                config: &manifest.config.digest,
+                layers: &manifest.layers,
+                rootfs: rootfs_cfg,
+                options: &self.config.extract_options,
+                owner: blob_owner,
+            },
+            &RootfsUnpackSteps {
+                check: &|| budget.check(),
+                open_layer: &open_layer,
+                before_unpack: &|| self.check_userns_extraction_ready(),
+                extract: &extract,
+            },
+        )
     }
 
     /// blob を「リース済みの信頼できる既存 blob」または「ステージングへ取得して検証した blob」として確保し、
@@ -1552,14 +1438,6 @@ pub(crate) const ID_MAPPING_MISMATCH: &str =
 pub(crate) const SETTINGS_MISMATCH: &str =
     "image rootfs cache entry was unpacked with different settings";
 
-/// 展開の作業領域のディレクトリを作れなかったときの固定のエラー。
-fn staging_dir_error() -> PullError {
-    PullError::new(
-        OciErrorCode::FailedPrecondition,
-        "failed to create the image rootfs staging directory",
-    )
-}
-
 /// create 経路の入口で、キャッシュの root を作らずに検査する（#4283・OCI-7・SEC-1・CRI-3）。
 ///
 /// 副作用はない（`prepare_cache_root` と違い何も作らず、所有者のプローブファイルも作らない）。キャッシュの実在する
@@ -2123,6 +2001,31 @@ mod tests {
                 C::Unavailable,
                 "image store is unavailable",
             ),
+            (
+                E::LayerCountMismatch,
+                C::DataLoss,
+                "image layer count does not match the config",
+            ),
+            (
+                E::StagingDirFailed,
+                C::FailedPrecondition,
+                "failed to create the image rootfs staging directory",
+            ),
+            (
+                E::CacheDirChanged,
+                C::Internal,
+                "image rootfs cache directory changed during the pull",
+            ),
+            (
+                E::PublishFailed,
+                C::FailedPrecondition,
+                "failed to publish image rootfs",
+            ),
+            (
+                E::Extract(OciError::new(C::NotFound, "x")),
+                C::NotFound,
+                "image layer references a missing entry",
+            ),
         ];
         for (reason, code, message) in cases {
             let err = PullError::from_record(reason.clone());
@@ -2137,72 +2040,6 @@ mod tests {
             SETTINGS_MISMATCH,
             "image rootfs cache entry was unpacked with different settings"
         );
-    }
-
-    use fandhe_container_oci::image_management::RECORD_FILE;
-
-    /// 試験用ディレクトリを排他作成する（REPAIR-12）。既存の名前（前回の残骸・symlink）は消さず・辿らず、
-    /// 別名で作る。Drop で自分が作ったパスだけを消す。呼び出し側は返り値のパスを使う。
-    pub(crate) fn fresh_dir(prefix: &str, tag: &str) -> crate::test_root::TestRoot {
-        crate::test_root::test_root(prefix, tag)
-    }
-
-    /// OCI-1・REPAIR-12(#3506): 前回の残骸（同名のディレクトリと古いファイル）があっても消さず、
-    /// 別名の空のディレクトリを作る。残骸は無傷で残り、drop で新しい方だけが消える。
-    #[test]
-    fn oci1_repair12_3506_fresh_dir_leaves_stale_residue_untouched() {
-        let parent = fresh_dir("fandhe-cri-stale-parent", "t");
-        let stale = parent.join("stale");
-        fs::create_dir_all(stale.join("old")).expect("stale dir");
-        fs::write(stale.join(RECORD_FILE), b"stale").expect("stale file");
-        let dir = crate::test_root::test_root_at(stale.clone());
-        assert_ne!(&*dir, stale.as_path());
-        assert_eq!(dir.parent(), Some(&*parent));
-        assert_eq!(fs::read_dir(&dir).expect("read_dir").count(), 0);
-        assert!(stale.join("old").is_dir());
-        assert_eq!(fs::read(stale.join(RECORD_FILE)).expect("read"), b"stale");
-        let new_path = dir.to_path_buf();
-        drop(dir);
-        assert!(!new_path.exists());
-        assert!(stale.join("old").is_dir());
-    }
-
-    /// OCI-1・REPAIR-12(#3506): 残骸の symlink（実在ディレクトリ・宛先なし）を辿らない。
-    #[cfg(unix)]
-    #[test]
-    fn oci1_repair12_3506_fresh_dir_does_not_follow_symlink_residue() {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        let parent = fresh_dir("fandhe-cri-symlink-parent", "t");
-        let victim = parent.join("victim");
-        fs::DirBuilder::new()
-            .mode(0o755)
-            .create(&victim)
-            .expect("victim");
-        fs::write(victim.join("keep"), b"keep").expect("keep");
-        let link = parent.join("link");
-        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
-        let target = parent.join("nowhere");
-        let dangling = parent.join("dangling");
-        std::os::unix::fs::symlink(&target, &dangling).expect("dangling");
-
-        let d1 = crate::test_root::test_root_at(link.clone());
-        let d2 = crate::test_root::test_root_at(dangling.clone());
-        assert_ne!(&*d1, link.as_path());
-        assert_ne!(&*d2, dangling.as_path());
-        assert!(
-            !fs::symlink_metadata(&d1)
-                .expect("meta")
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(fs::read_dir(&d1).expect("read_dir").count(), 0);
-        assert_eq!(fs::read_dir(&victim).expect("victim dir").count(), 1);
-        assert_eq!(fs::read(victim.join("keep")).expect("keep"), b"keep");
-        assert_eq!(
-            fs::metadata(&victim).expect("meta").permissions().mode() & 0o777,
-            0o755
-        );
-        assert!(!target.exists());
     }
 }
 
@@ -2221,7 +2058,7 @@ mod blob_trust_fs_tests {
 
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let root = crate::image_pull::tests::fresh_dir("fandhe-cri-blob-trust", tag);
+            let root = crate::test_root::test_root("fandhe-cri-blob-trust", tag);
             Self(root.to_path_buf(), root)
         }
     }
@@ -2611,7 +2448,7 @@ mod non_unix_tests {
     /// SEC・OCI-1: 非 Unix では blob の所有者・権限を確認できないため、既存 blob を再利用せず、公開もしない。
     #[test]
     fn sec_blobs_are_neither_reused_nor_published_without_metadata() {
-        let dir = crate::image_pull::tests::fresh_dir("fandhe-cri-blob", "t");
+        let dir = crate::test_root::test_root("fandhe-cri-blob", "t");
         let path = dir.join("blob");
         fs::write(&path, b"abc").expect("write");
         let digest = Digest::parse(

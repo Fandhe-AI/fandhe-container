@@ -111,6 +111,9 @@ pub use rootfs_record::{
     read_entry_record_body, verify_private_meta, write_unpack_record,
 };
 
+mod rootfs_unpack;
+pub use rootfs_unpack::{ExtractStep, RootfsUnpackRequest, RootfsUnpackSteps};
+
 mod tag;
 pub use tag::{ImageTagChange, ImageTagOutcome, ImageTagSource, MAX_TAG_REFS};
 

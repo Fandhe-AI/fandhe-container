@@ -49,6 +49,16 @@ pub enum RootfsRecordError {
     RecordTooLarge,
     /// 記録の作成・書き込み・sync に失敗した（作ったファイルは消してある）。
     RecordWriteFailed,
+    /// manifest の layers と config の diff_ids の件数が違う（[`super::PullSession::ensure_rootfs`]）。
+    LayerCountMismatch,
+    /// 作業領域 `unpack/` 配下のディレクトリを作れなかった。
+    StagingDirFailed,
+    /// 公開先のパスが、開いた公開先と別の実体を指す（祖先の差し替え）。
+    CacheDirChanged,
+    /// 公開の `renameat` に失敗し、公開済みのエントリも無い。
+    PublishFailed,
+    /// layer と descriptor・diff_ids の突き合わせの失敗（`image_layers_from`）。分類は元のまま。
+    Extract(OciError),
     /// ストアのハンドル操作（開く・stat）の失敗。分類は元のまま。
     Store(OciError),
 }
@@ -66,10 +76,13 @@ impl RootfsRecordError {
             | Self::EntryNotTrusted
             | Self::RecordMissing
             | Self::RecordNotTrusted
-            | Self::RecordWriteFailed => OciErrorCode::FailedPrecondition,
-            Self::RecordUnreadable => OciErrorCode::DataLoss,
+            | Self::RecordWriteFailed
+            | Self::StagingDirFailed
+            | Self::PublishFailed => OciErrorCode::FailedPrecondition,
+            Self::RecordUnreadable | Self::LayerCountMismatch => OciErrorCode::DataLoss,
             Self::RecordTooLarge => OciErrorCode::ResourceExhausted,
-            Self::Store(e) => e.code(),
+            Self::CacheDirChanged => OciErrorCode::Internal,
+            Self::Store(e) | Self::Extract(e) => e.code(),
         }
     }
 }
@@ -571,9 +584,17 @@ mod tests {
             (E::RecordUnreadable, OciErrorCode::DataLoss),
             (E::RecordTooLarge, OciErrorCode::ResourceExhausted),
             (E::RecordWriteFailed, OciErrorCode::FailedPrecondition),
+            (E::LayerCountMismatch, OciErrorCode::DataLoss),
+            (E::StagingDirFailed, OciErrorCode::FailedPrecondition),
+            (E::CacheDirChanged, OciErrorCode::Internal),
+            (E::PublishFailed, OciErrorCode::FailedPrecondition),
             (
                 E::Store(OciError::new(OciErrorCode::Unavailable, "x")),
                 OciErrorCode::Unavailable,
+            ),
+            (
+                E::Extract(OciError::new(OciErrorCode::NotFound, "x")),
+                OciErrorCode::NotFound,
             ),
         ];
         for (reason, code) in cases {

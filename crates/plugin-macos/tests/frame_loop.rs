@@ -349,7 +349,7 @@ fn task115_2_plug1_stalled_partial_frame_times_out() {
 }
 
 /// 3 OS 共通の検証経路（TASK-115.3・#387・#4691・#2281）: 共有ルートとログの置き場所を起動引数で渡すと、create は
-/// plugin 側で bundle を検証し、固定文言で断る。bind（未対応）・`config.json` なし、の順に確かめる。いずれも登録
+/// plugin 側で bundle を検証し、固定文言で断る。共有ルートの外の bind・`config.json` なし、の順に確かめる。いずれも登録
 /// されず（start は NOT_FOUND）、接続は続き、入力値（パス）を反射しない。ゲストカーネルが無い場合は、ホストの
 /// 状態に依らないよう adapter の単体試験（`with_guest_boot`）で確かめる。
 #[test]
@@ -359,7 +359,8 @@ fn task115_3_plug1_4691_create_validates_bundle_with_fixed_messages() {
     let bind = bundle(
         &dir,
         "bind",
-        r#"{"mounts":[{"destination":"/d","type":"bind","source":"/SECRET"}]}"#,
+        r#"{"root":{"path":"rootfs","readonly":true},
+            "mounts":[{"destination":"/d","type":"bind","source":"/SECRET","options":["ro"]}]}"#,
     );
     let empty = dir.join("missing");
     std::fs::create_dir_all(&empty).expect("bundle dir");
@@ -368,8 +369,8 @@ fn task115_3_plug1_4691_create_validates_bundle_with_fixed_messages() {
     let cases = [
         (
             &bind,
-            PluginErrorCode::Unimplemented,
-            "bind mounts are not supported on macOS yet",
+            PluginErrorCode::InvalidArgument,
+            "bind mount source must be an existing directory under a shared directory without symlinks",
         ),
         (
             &missing,

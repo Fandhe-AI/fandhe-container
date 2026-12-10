@@ -13,7 +13,7 @@ macOS 利用者が fandhe-container を使う前に整えておく前提条件�
 | 項目 | 状態 | 備考 |
 | ---- | ---- | ---- |
 | VM の設定・起動・停止、virtiofs のデバイス構成、ゲスト内 mount の指示と報告の検証（`crates/platform-macos`） | 実装済み（実機未確認） | 実行前提は entitlement とコード署名（下記）。実機確認は #1628 |
-| macOS backend plugin（`fandhe-container-plugin-macos`）の UDS 越しの create / start / stop / kill / delete / state | 実装済み（実機未確認） | create は bundle の `config.json` と固定の設置場所の kernel・initrd から組む。bind mount は未対応（#4691） |
+| macOS backend plugin（`fandhe-container-plugin-macos`）の UDS 越しの create / start / stop / kill / delete / state | 実装済み（実機未確認） | create は bundle の `config.json` と固定の設置場所の kernel・initrd から組む。bind mount は共有ルート配下の読み取り専用のディレクトリだけ（#2281） |
 | microVM（Hypervisor.framework。`crates/microvm` の `hvf`・`fandhe-container-plugin-microvm` の start / stop） | 実装済み（実機確認は合成ゲストまで） | 実行前提は `com.apple.security.hypervisor` の署名と Apple Silicon の macOS 15 以降（「microVM（Hypervisor.framework）の entitlement とコード署名」節）。合成ゲストの記録は #3803、実 Linux ゲストは #3988 |
 | ゲストカーネル・initrd のビルドスクリプト | 実装済み（macOS ホストでのビルド・リンクと VM での起動は未確認） | `make guest-kernel-build`・`make guest-initrd-build` |
 | `fandhe-container setup` の手順表示 | 実装済み | 表示のみ。検出も適用もしない |

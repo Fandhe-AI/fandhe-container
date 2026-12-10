@@ -85,10 +85,10 @@ stop・kill・delete・state は plugin-macos がゲスト内 CLI へ中継す�
 - cmdline: 固定の定数 `console=hvc0`（`GUEST_CMDLINE`）。コンソールログは置かない
 - `config.json` の `mounts[]` の扱い（`type` の値で分ける。`type` が無いものは知らない種類として扱う）:
   - `proc`・`sysfs`・`tmpfs`・`devpts`・`mqueue`・`cgroup`（`GUEST_PROVIDED_MOUNT_TYPES`）: ゲスト側が自分で用意する種類として、ホストからは共有せずに通す。普通の OCI bundle の既定の項目のため、断ると普通の bundle が全部失敗する。Linux 側の対応物は core の `oci_runtime/implicit_mounts.rs`（core の内部で destination ごとの分類のため、core に依存しない plugin-macos からは使わない）
-  - `bind`（`type` によらず `options` に `bind`・`rbind` を持つものを含む）: 固定の文言 `bind mounts are not supported on macOS yet`（`UNIMPLEMENTED`）で断る。virtiofs で共有するだけでゲスト内にマウントしないと、create は成功するのにコンテナからは見えず別の場所に読み書きする（成功のふりになる）ため、黙って通さない
+  - `bind`（`type` によらず `options` に `bind`・`rbind` を持つものを含む）: 共有ルート配下のディレクトリで `ro` のものだけを受け、ソースをゲスト側のパスへ書き換える。検査・書き換え・拒否の文言は [macos-shared-vm.md](macos-shared-vm.md) の「④ の記録」を正とする（#2281）
   - それ以外の種類（`type` なしを含む）: 固定の文言 `mount type is not supported`（`UNIMPLEMENTED`。OCI に正当にある種類でも本 plugin が扱えないため）で断る
   - `config.json` が読めない・4 MiB を超える・JSON として不正・`mounts` の件数が 1,024 件または 1 件の `options` が 64 件を超える場合は `INVALID_ARGUMENT` の固定の文言で断る。いずれも入力値（パス）を返さない
-- bind の受け入れ（後続。#5006）: virtiofs で共有したうえでゲスト側が `/mnt/fandhe/<tag>` にマウントし（既存の決まり。`console=hvc0` とコンソールログでマウントの結果を確かめる）、`/mnt/fandhe/<destination>` からコンテナ内の destination へ写す。コンソールログはそのインスタンスの状態ディレクトリの中に置く。plugin-macos はインスタンスの状態ディレクトリを持たず新しい形が要るため、W7 には入れない
+- bind のゲスト内のマウント（後続。#5006）: virtiofs で共有したうえでゲスト側が `/mnt/fandhe/<tag>` にマウントし（既存の決まり。`console=hvc0` とコンソールログでマウントの結果を確かめる）、`/mnt/fandhe/<destination>` からコンテナ内の destination へ写す。コンソールログはそのインスタンスの状態ディレクトリの中に置く。plugin-macos はインスタンスの状態ディレクトリを持たず新しい形が要るため、W7 には入れない
 - stop: ゲスト内 CLI の `stop --signal 9` を中継する。`signal` 9（SIGKILL）・`grace_ms` 0 だけを受け、ほかは副作用の前に固定の文言 `only SIGKILL with no grace period is supported for stop on macOS yet`（`UNIMPLEMENTED`）で断る。ゲストの stop は猶予も SIGKILL への切り替えも持たず、stop と kill の 2 回の中継で組むと途中の失敗の扱いが増えるため。core の stop は Kill と State の照会で組み、Stop RPC を使わない。扱いは [macos-shared-vm.md](macos-shared-vm.md) を正とする
 - bundle は Windows で `/` 始まりの絶対パスを作れない（`RuntimeBundle` の検証）。状態管理の単体試験は、試験専用に bundle を一時ディレクトリ配下へ読み替えて全 OS で回す。symlink を使う検証だけ unix に限る
 

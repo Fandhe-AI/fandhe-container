@@ -469,7 +469,7 @@ fn task115_6_mac1_shutdown_flag_stops_running_vm() {
     assert_eq!(rec.lock().expect("lock").stops, 1);
 }
 
-/// MAC-1・SEC-4・PLUG-1（#4691・#2281）: 不正な bundle（bind・`config.json` が無い・JSON でない）は plugin 側で
+/// MAC-1・SEC-4・PLUG-1（#4691・#2281）: 不正な bundle（共有ルートの外の bind・`config.json` が無い・JSON でない）は plugin 側で
 /// 固定文言の Error フレームで断られ、入力値（パス）を反射せず、接続は維持され、バックエンドへは届かない。
 #[test]
 fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
@@ -477,7 +477,8 @@ fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
     let bind = bundle(
         h.dir.path(),
         "bind",
-        r#"{"mounts":[{"destination":"/d","type":"bind","source":"/SECRET","options":["rbind"]}]}"#,
+        r#"{"root":{"path":"rootfs","readonly":true},
+            "mounts":[{"destination":"/d","type":"bind","source":"/SECRET","options":["rbind","ro"]}]}"#,
     );
     let broken = bundle(h.dir.path(), "broken", "{SECRET");
     let missing =
@@ -485,8 +486,9 @@ fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
     let cases = [
         (
             &bind,
-            PluginErrorCode::Unimplemented,
-            "bind mounts are not supported on macOS yet",
+            PluginErrorCode::InvalidArgument,
+            // 共有ルートの外の bind ソース（#2281）。
+            "bind mount source must be an existing directory under a shared directory without symlinks",
         ),
         (
             &missing,

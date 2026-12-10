@@ -11,22 +11,22 @@
 //! - create は VM を起動し、ゲスト内 CLI の `create` を vsock で中継する。start・stop・kill・delete・state は同名の
 //!   操作を中継する（MAC-4・#2281）。VM を止めて登録を外すのは delete だけ。`Ping`（TASK-115.5）は `Pong`
 //! - 中継の失敗の扱いは操作ごとに決め、ホストの登録とゲストの状態をずらさない（docs/design/macos-shared-vm.md）
-//! - bundle は共有ルート（[`MacosRuntimeAdapter::with_shares`]）の配下に限り、VM へは bundle のディレクトリだけを共有する（SEC-4）
-//! - 保持役は `--share-root`・`--console-log-dir` つきで plugin を常駐させる。CLI から保持役への中継は未配線で、それまで
-//!   本番の CLI の create は `FAILED_PRECONDITION` で断られる（#2281）
+//! - bundle は共有ルート（[`MacosRuntimeAdapter::with_shares`]）の配下に限り、VM へは bundle と各 bind ソースの
+//!   ディレクトリだけを共有する。bind ソースは `config.json` の中でゲスト側のパスへ書き換える（SEC-4・#2281）
+//! - 保持役は `--share-root`・`--console-log-dir` つきで plugin を常駐させる
 //! - VM の寿命は本アダプタが持つ（1 コンテナ = 1 VM。保持役との起動契約は後続）
 //! - エラーは `to_plugin_error` が唯一の変換箇所。要求由来の値は固定文言にして反射しない（ERR-1）
 //! - ファイルシステムに触れる処理は作業スレッドへ隔離して期限つきで待つ。期限超過は `TIMEOUT`、作業枠が
 //!   埋まっていれば `UNAVAILABLE`。create の VM 起動の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）。
 //!   start の中継が失敗したら、アダプタが送る前に止めたもの以外は VM を止めて登録を外す（REPAIR-3・REPAIR-5）
 //! - 停止未確認の VM は登録に残る。同時実行上限に算入され、停止できないまま残れば `plugin.cleanup` の `remaining` に出る（REPAIR-3）
-//! - 未実装: コンソールログの削除（delete 時）・bind mount（ゲスト側パスへの書き換え。それまで `UNIMPLEMENTED`）・rootfs ブロックデバイス・
-//!   CPU / メモリ指定。MAC-4 の既定方式（常駐 VM 共用 + 軽量プロセス分離）は未実装（TASK-191）。状態はプロセス内メモリのみ
+//! - 未実装: コンソールログの削除（delete 時）・ディレクトリでない bind と書き込める bind（`UNIMPLEMENTED`）・
+//!   rootfs ブロックデバイス・CPU / メモリ指定。MAC-4 の既定方式（常駐 VM 共用 + 軽量プロセス分離）は未実装（TASK-191）。状態はプロセス内メモリのみ
 //! - 実機未確認: 期限超過で残った作業スレッドが Virtualization.framework の呼び出し中にプロセスが終了した場合の挙動
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -34,8 +34,10 @@ use fandhe_container_platform_macos::config::{
     ConfigError, ConsoleLogPath, DeviceConfigSpec, SerialConsoleSink, VmConfigSpec,
 };
 use fandhe_container_platform_macos::error::{GuestMountError, PlatformError, VmError};
+use fandhe_container_platform_macos::guest_mount::{GUEST_MOUNT_BASE, GuestMountPoint};
 use fandhe_container_platform_macos::virtiofs::{
-    SharedDirectoryPath, VirtiofsIoError, VirtiofsShareSpec, VirtiofsSharesSpec,
+    MAX_VIRTIOFS_SHARES, ShareAccess, SharedDirectoryPath, SharedRootBind, VirtiofsIoError,
+    VirtiofsShareSpec, VirtiofsSharesSpec, VirtiofsTag,
 };
 use fandhe_container_platform_macos::vm::GRACEFUL_POLL_INTERVAL;
 use fandhe_container_plugin::{
@@ -68,6 +70,10 @@ pub const CONFIG_MAX_MOUNT_OPTIONS: usize = 64;
 pub const GUEST_PROVIDED_MOUNT_TYPES: [&str; 6] =
     ["proc", "sysfs", "tmpfs", "devpts", "mqueue", "cgroup"];
 
+/// bundle の `config.json` の bind の件数の上限（bundle の共有 1 件と合わせて `MAX_VIRTIOFS_SHARES` 件）。
+pub const MAX_BIND_MOUNTS: usize = MAX_VIRTIOFS_SHARES - 1;
+/// bind のソースを書き換えた `config.json` を置く前の一時ファイル名（bundle の中）。
+const CONFIG_REWRITE_TMP: &str = ".config.json.fandhe-rewrite";
 /// 登録できるコンテナ数の上限（無制限確保の防止）。
 pub const MAX_CONTAINERS: usize = 64;
 
@@ -158,7 +164,13 @@ const MSG_WORKER_FAILED: &str = "isolated operation failed";
 const MSG_NO_SHARES: &str = "no shared directories are configured for bundles";
 const MSG_BUNDLE_NOT_SHARED: &str = "bundle is not under a shared directory";
 const MSG_NO_CONSOLE_LOG_DIR: &str = "no console log directory is configured";
-const MSG_BIND_UNSUPPORTED: &str = "bind mounts are not supported on macOS yet";
+const MSG_BIND_SOURCE_REJECTED: &str =
+    "bind mount source must be an existing directory under a shared directory without symlinks";
+const MSG_BIND_NOT_DIRECTORY: &str =
+    "bind mounts of non-directories are not supported on macOS yet";
+const MSG_BIND_WRITABLE: &str = "writable bind mounts are not supported on macOS yet";
+const MSG_TOO_MANY_BINDS: &str = "too many bind mounts for the macOS VM";
+const MSG_CONFIG_REWRITE_FAILED: &str = "bundle config.json could not be rewritten";
 const MSG_GUEST_COMMAND_FAILED: &str = "guest runtime command failed";
 const MSG_RELAY_TIMEOUT: &str = "guest runtime command did not finish in time";
 const MSG_RELAY_UNAVAILABLE: &str = "guest runtime is unavailable";
@@ -990,7 +1002,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             return Err(launch_timeout());
         }
         // 以降はホストのファイルシステムに触れる。取り消せない呼び出しで要求処理を止めないよう作業スレッドへ
-        // 隔離し、期限を過ぎたら結果を待たない（残った検証の副作用はログ用の空ディレクトリだけ。REPAIR-5）。
+        // 隔離し、期限を過ぎたら結果を待たない。残った作業の副作用はログ用の空ディレクトリと、bind を書き換えた
+        // `config.json` だけ（REPAIR-5）。
         let bundle = PathBuf::from(bundle.as_str());
         #[cfg(test)]
         let bundle = match &self.bundle_root {
@@ -1006,11 +1019,15 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             if let Some(gate) = gate {
                 let _ = gate.recv();
             }
-            let (shares, guest_bundle) = bundle_share(&shares, &bundle)?;
-            check_bundle_mounts(&bundle)?;
+            let plan = plan_bundle(&shares, &bundle)?;
             prepare_console_dir(&console_dir)?;
-            let spec = build_spec(&kernel, &initrd, shares, &console_log)?;
-            Ok::<_, PluginError>((spec, guest_bundle))
+            let spec = build_spec(&kernel, &initrd, plan.shares, &console_log)?;
+            // 検証が全部済んでから書く（検証で断る create は bundle を変えない）。launch 以降で失敗しても書き換えは
+            // 戻さないため、bundle は create 1 回限り（CLI は create ごとに複製し直す）。
+            if let Some(config) = &plan.config {
+                write_bundle_config(&bundle, config)?;
+            }
+            Ok::<_, PluginError>((spec, plan.guest_bundle))
         })
         .map_err(|e| match e {
             IsolateError::Timeout { .. } => {
@@ -1327,32 +1344,6 @@ fn launch_unconfirmed() -> PluginError {
     )
 }
 
-/// bundle が共有ルートの配下にあると確かめ、bundle のディレクトリだけを VM へ渡す共有と、ゲスト側の bundle の
-/// パスを返す（MAC-4・SEC-4）。
-///
-/// - 共有: 含む共有ルートのタグ・アクセス権・ゲストのマウント先のまま、ホスト側を bundle に絞る。VM から
-///   見えるのも launch の走査（`SHARE_SCAN_TIMEOUT`）も bundle の下に限る
-/// - 戻り値のパス: 共有ルートのゲスト側マウント先そのもの（bundle がそこへマウントされる）
-/// - エラー: 配下に無い・共有ルートにマウント先が無い・bundle を共有にできない（`INVALID_ARGUMENT`。固定文言）
-/// - bind ソースの書き換え（#2281 の最後の本）では、bind ソースを含む共有を足す必要がある
-fn bundle_share(
-    shares: &VirtiofsSharesSpec,
-    bundle: &Path,
-) -> Result<(VirtiofsSharesSpec, String), PluginError> {
-    let not_shared = || invalid(MSG_BUNDLE_NOT_SHARED);
-    let root = shares
-        .resolve_bind_source(bundle)
-        .map_err(|_| not_shared())?
-        .root;
-    let mount = root.guest_mount.clone().ok_or_else(not_shared)?;
-    let guest = mount.as_str().to_string();
-    let host_dir = SharedDirectoryPath::try_new(bundle).map_err(|_| not_shared())?;
-    let share =
-        VirtiofsShareSpec::new(root.tag.clone(), host_dir, root.access).with_guest_mount(mount);
-    let shares = VirtiofsSharesSpec::try_new(vec![share]).map_err(|_| not_shared())?;
-    Ok((shares, guest))
-}
-
 /// 中継するゲスト内 CLI のサブコマンド。
 #[derive(Clone, Copy)]
 enum GuestCommand<'a> {
@@ -1561,22 +1552,197 @@ fn build_spec(
     Ok(spec)
 }
 
-/// bundle の `config.json` を上限つきで読み、`mounts[]` を分類し、`root` を確かめる（MAC-1・SEC-4）。
+/// create で VM へ渡す共有と、ゲスト側の bundle のパスと、bind のソースを書き換えた `config.json`。
+struct BundlePlan {
+    shares: VirtiofsSharesSpec,
+    guest_bundle: String,
+    /// bind が無ければ `None`（`config.json` に触れない）。
+    config: Option<Vec<u8>>,
+}
+
+/// bundle と `config.json` を検証し、VM へ渡す共有と bind のソースの書き換えを決める（MAC-1・MAC-4・SEC-4）。
 ///
-/// - 通す: `type` が `GUEST_PROVIDED_MOUNT_TYPES` のいずれか（ゲストが自分で用意する種類で、ホスト側では共有しない）
-/// - Error `UNIMPLEMENTED`（`bind mounts are not supported on macOS yet`）: `type` が `bind`、または `options` に `bind` / `rbind`
-/// - Error `UNIMPLEMENTED`（`mount type is not supported`）: それ以外の `type`・`type` なし
-/// - 理由: bind のソースをゲスト側のパスへ書き換える経路が未実装（REPAIR-3・MAC-4）。ホストのパスのまま
-///   中継するとゲストに無いパスを指す。書き換えと受理の試験は共用 VM の最後の本（#2281）で入れる
-/// - `root`: 無ければ `INVALID_ARGUMENT`。`readonly` が true でなければ・`path` が絶対なら `UNIMPLEMENTED`、
-///   `..` を含めば `INVALID_ARGUMENT`。共有ルートは読み取り専用で、書き込み層と `path` の書き換えの方式は
-///   未決（#2281 の範囲外。別 issue）。相対の `path` はゲストで bundle からの相対として共有の中で解決される
-/// - 上限: 大きさ・件数は core の `oci_runtime::config` と同じ値（`CONFIG_MAX_BYTES` ほか）
-/// - 検証エラー（`config.json` の読み取り・分類）は固定文言のみで、パスや type の値を含めない（ERR-1）
+/// - 共有: bundle のディレクトリ（bundle を含む共有ルートのタグ・アクセス権・マウント先のまま）と、bind ごとにソースの
+///   ディレクトリだけ（[`bind_share`]）。共有ルートの他の場所は見せない
+/// - `mounts[]`: `GUEST_PROVIDED_MOUNT_TYPES` は通す。bind（`type` が `bind`、または `options` に `bind` / `rbind`）は
+///   ソースをゲスト側のパスへ書き換える。それ以外の `type`・`type` なしは `UNIMPLEMENTED`
+/// - `root`: 無い・`..` を含めば `INVALID_ARGUMENT`。絶対の `path`・`readonly` が true でなければ `UNIMPLEMENTED`
+///   （書き込み層と `path` の書き換えは別 issue）。相対の `path` はゲストで bundle からの相対として解決される
+/// - 順序: `INVALID_ARGUMENT` の検査を全部済ませてから `UNIMPLEMENTED` を返す。文言は固定で入力値を含めない（ERR-1）
+/// - 上限: 大きさ・件数は core の `oci_runtime::config` と同じ値。bind は [`MAX_BIND_MOUNTS`] 件まで
+fn plan_bundle(roots: &VirtiofsSharesSpec, bundle: &Path) -> Result<BundlePlan, PluginError> {
+    let not_shared = || invalid(MSG_BUNDLE_NOT_SHARED);
+    let SharedRootBind {
+        root,
+        relative: own,
+    } = roots
+        .resolve_bind_source(bundle)
+        .map_err(|_| not_shared())?;
+    let mount = root.guest_mount.clone().ok_or_else(not_shared)?;
+    let guest_bundle = mount.as_str().to_string();
+    let host_dir = SharedDirectoryPath::try_new(bundle).map_err(|_| not_shared())?;
+    let mut shares = vec![
+        VirtiofsShareSpec::new(root.tag.clone(), host_dir, root.access).with_guest_mount(mount),
+    ];
+    let (buf, config) = read_bundle_config(bundle)?;
+    let bundle_root = config.root.ok_or_else(|| invalid(MSG_CONFIG_INVALID))?;
+    // OCI の path はゲスト（Linux）のパスのため、ホストの `Path` ではなく `/` 区切りの文字列で見る。
+    if bundle_root.path.is_empty() {
+        return Err(invalid(MSG_CONFIG_INVALID));
+    }
+    if bundle_root.path.split('/').any(|c| c == "..") {
+        return Err(invalid(MSG_ROOT_OUTSIDE));
+    }
+    let scan = config.mounts;
+    if scan.binds.len() > MAX_BIND_MOUNTS {
+        return Err(invalid(MSG_TOO_MANY_BINDS));
+    }
+    let unimplemented = |msg| PluginError::new(PluginErrorCode::Unimplemented, msg);
+    let mut deferred = scan
+        .unsupported
+        .then(|| unimplemented(MSG_MOUNT_TYPE_UNSUPPORTED));
+    let mut rewrites = Vec::with_capacity(scan.binds.len());
+    for (n, bind) in scan.binds.iter().enumerate() {
+        match bind_share(roots, root, &own, bind, n) {
+            Ok((share, guest)) => {
+                shares.push(share);
+                rewrites.push((bind.index, guest));
+            }
+            Err(e) if e.code() == PluginErrorCode::Unimplemented => {
+                deferred.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if bundle_root.path.starts_with('/') {
+        deferred.get_or_insert(unimplemented(MSG_ROOT_ABSOLUTE));
+    }
+    if !bundle_root.readonly {
+        deferred.get_or_insert(unimplemented(MSG_ROOT_WRITABLE));
+    }
+    if let Some(e) = deferred {
+        return Err(e);
+    }
+    // タグ・マウント先が共有ルートと重なる構成は起動の設定の誤りとして断る（文言は固定）。
+    let shares = VirtiofsSharesSpec::try_new(shares).map_err(config_to_plugin)?;
+    let config = if rewrites.is_empty() {
+        None
+    } else {
+        Some(rewrite_bind_sources(&buf, &rewrites)?)
+    };
+    Ok(BundlePlan {
+        shares,
+        guest_bundle,
+        config,
+    })
+}
+
+/// bind 1 件のソースを確かめ、ソースのディレクトリだけを `<GUEST_MOUNT_BASE>/bind-<n>` へ見せる共有と、その
+/// ゲスト側のパスを返す（MAC-4・SEC-4）。
+///
+/// - `INVALID_ARGUMENT`: ソースが無い・共有ルートの配下に無い（`resolve_bind_source`。`..`・symlink・大文字小文字の
+///   違う綴り・長さの超過を含む）・bundle と同じ共有ルートにあって自分の bundle の外（他のコンテナの bundle を見せない）
+/// - `UNIMPLEMENTED`: ディレクトリでない・`ro` なしの bind（書き込める bind は書き込み層と合わせて別 issue）
+/// - 共有は共有ルートのアクセス権によらず読み取り専用
+fn bind_share(
+    roots: &VirtiofsSharesSpec,
+    bundle_root: &VirtiofsShareSpec,
+    own: &Path,
+    bind: &BindMount,
+    n: usize,
+) -> Result<(VirtiofsShareSpec, String), PluginError> {
+    let rejected = || invalid(MSG_BIND_SOURCE_REJECTED);
+    let source = Path::new(bind.source.as_deref().ok_or_else(rejected)?);
+    let SharedRootBind { root, relative } =
+        roots.resolve_bind_source(source).map_err(|_| rejected())?;
+    // タグは try_new で一意のため、同じタグなら同じ共有ルート。配下の判定は要素単位で大文字小文字を区別する。
+    if root.tag == bundle_root.tag && !relative.starts_with(own) {
+        return Err(rejected());
+    }
+    let host_dir = match SharedDirectoryPath::try_new(source) {
+        Ok(dir) => dir,
+        Err(ConfigError::SharedDirNotDirectory { .. }) => {
+            return Err(PluginError::new(
+                PluginErrorCode::Unimplemented,
+                MSG_BIND_NOT_DIRECTORY,
+            ));
+        }
+        Err(_) => return Err(rejected()),
+    };
+    if !bind.readonly {
+        return Err(PluginError::new(
+            PluginErrorCode::Unimplemented,
+            MSG_BIND_WRITABLE,
+        ));
+    }
+    let name = format!("bind-{n}");
+    let guest = format!("{GUEST_MOUNT_BASE}/{name}");
+    let tag = VirtiofsTag::try_new(&name).map_err(|_| rejected())?;
+    let mount = GuestMountPoint::try_new(&guest).map_err(|_| rejected())?;
+    Ok((
+        VirtiofsShareSpec::new(tag, host_dir, ShareAccess::ReadOnly).with_guest_mount(mount),
+        guest,
+    ))
+}
+
+/// `mounts[index].source` を順にゲスト側のパスへ置き換えた `config.json` を返す（他の欄はそのまま）。
+fn rewrite_bind_sources(buf: &[u8], rewrites: &[(usize, String)]) -> Result<Vec<u8>, PluginError> {
+    let bad = || invalid(MSG_CONFIG_INVALID);
+    let mut config: serde_json::Value = serde_json::from_slice(buf).map_err(|_| bad())?;
+    let mounts = config
+        .get_mut("mounts")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(bad)?;
+    for (index, guest) in rewrites {
+        let mount = mounts
+            .get_mut(*index)
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(bad)?;
+        mount.insert("source".into(), serde_json::Value::String(guest.clone()));
+    }
+    let out = serde_json::to_vec(&config).map_err(|_| bad())?;
+    if u64::try_from(out.len()).map_or(true, |n| n > CONFIG_MAX_BYTES) {
+        return Err(invalid(MSG_CONFIG_TOO_LARGE));
+    }
+    Ok(out)
+}
+
+/// 書き換えた `config.json` を bundle の中の一時ファイルから rename で置く。
+///
+/// - 失敗: `INTERNAL`。rename の前に失敗すれば元の `config.json` が残り、作った一時ファイルは消す
+/// - 一時ファイルが既にあれば上書きせず失敗する（`create_new`。symlink も辿らない）
+/// - 権限は元の `config.json` の権限ビットを引き継ぐ（`process.env` を含みうるため広げない）
+fn write_bundle_config(bundle: &Path, config: &[u8]) -> Result<(), PluginError> {
+    let failed = || PluginError::new(PluginErrorCode::Internal, MSG_CONFIG_REWRITE_FAILED);
+    let original = bundle.join("config.json");
+    let perms = std::fs::symlink_metadata(&original)
+        .map_err(|_| failed())?
+        .permissions();
+    let tmp = bundle.join(CONFIG_REWRITE_TMP);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|_| failed())?;
+    let written = file
+        .set_permissions(perms)
+        .and_then(|()| file.write_all(config));
+    drop(file);
+    if written
+        .and_then(|()| std::fs::rename(&tmp, &original))
+        .is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failed());
+    }
+    Ok(())
+}
+
+/// bundle の `config.json` を上限つきで読み、バイト列と本 plugin が読む欄を返す（MAC-1・SEC-4）。
 ///
 /// symlink・通常ファイル以外は開かず、開いた後に同じファイルか（unix は dev / inode）を確かめる。開く前の
 /// 差し替えで FIFO を掴んだ場合の待ちは、呼び出し側の [`CREATE_VALIDATION_TIMEOUT`] が打ち切る。
-fn check_bundle_mounts(bundle: &Path) -> Result<(), PluginError> {
+fn read_bundle_config(bundle: &Path) -> Result<(Vec<u8>, BundleConfig), PluginError> {
     let path = bundle.join("config.json");
     let unreadable = || invalid(MSG_CONFIG_UNREADABLE);
     let before = std::fs::symlink_metadata(&path).map_err(|_| unreadable())?;
@@ -1600,30 +1766,7 @@ fn check_bundle_mounts(bundle: &Path) -> Result<(), PluginError> {
     }
     let config: BundleConfig =
         serde_json::from_slice(&buf).map_err(|_| invalid(MSG_CONFIG_INVALID))?;
-    if let Some(msg) = config.mounts.0 {
-        return Err(PluginError::new(PluginErrorCode::Unimplemented, msg));
-    }
-    let root = config.root.ok_or_else(|| invalid(MSG_CONFIG_INVALID))?;
-    // OCI の path はゲスト（Linux）のパスのため、ホストの `Path` ではなく `/` 区切りの文字列で見る。
-    if root.path.is_empty() {
-        return Err(invalid(MSG_CONFIG_INVALID));
-    }
-    if root.path.starts_with('/') {
-        return Err(PluginError::new(
-            PluginErrorCode::Unimplemented,
-            MSG_ROOT_ABSOLUTE,
-        ));
-    }
-    if root.path.split('/').any(|c| c == "..") {
-        return Err(invalid(MSG_ROOT_OUTSIDE));
-    }
-    if !root.readonly {
-        return Err(PluginError::new(
-            PluginErrorCode::Unimplemented,
-            MSG_ROOT_WRITABLE,
-        ));
-    }
-    Ok(())
+    Ok((buf, config))
 }
 
 #[cfg(unix)]
@@ -1643,7 +1786,7 @@ fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
 #[derive(Deserialize)]
 struct BundleConfig {
     #[serde(default)]
-    mounts: MountsVerdict,
+    mounts: MountsScan,
     #[serde(default)]
     root: Option<BundleRoot>,
 }
@@ -1656,9 +1799,23 @@ struct BundleRoot {
     readonly: bool,
 }
 
-/// `mounts[]` の最初の拒否理由（`None` は全項目を通す）。項目は保持せず、件数を上限で打ち切る。
+/// `mounts[]` の分類の結果。bind だけを保持し、[`MAX_BIND_MOUNTS`] + 1 件で貯めるのをやめる。
 #[derive(Default)]
-struct MountsVerdict(Option<&'static str>);
+struct MountsScan {
+    /// 項目の通し番号（次の項目の添字）。
+    seen: usize,
+    /// ゲストが用意する種類でも bind でもない項目があった。
+    unsupported: bool,
+    binds: Vec<BindMount>,
+}
+
+/// bind の 1 項目（`mounts[index]`）。
+struct BindMount {
+    index: usize,
+    source: Option<String>,
+    /// `options` の最後の `ro` / `rw`（無ければ false）。
+    readonly: bool,
+}
 
 /// `mounts[]` の 1 項目のうち分類に使う欄。
 #[derive(Deserialize)]
@@ -1666,24 +1823,36 @@ struct BundleMount {
     #[serde(rename = "type", default)]
     kind: Option<String>,
     #[serde(default)]
-    options: HasBindOption,
+    source: Option<String>,
+    #[serde(default)]
+    options: MountOptions,
 }
 
-/// `options` に `bind` / `rbind` があるか。件数を上限で打ち切る。
+/// `options` のうち分類に使うもの。件数を上限で打ち切る。
 #[derive(Default)]
-struct HasBindOption(bool);
-
-fn classify(mount: &BundleMount) -> Option<&'static str> {
-    let kind = mount.kind.as_deref();
-    if mount.options.0 || kind == Some("bind") {
-        return Some(MSG_BIND_UNSUPPORTED);
-    }
-    match kind {
-        Some(k) if GUEST_PROVIDED_MOUNT_TYPES.contains(&k) => None,
-        _ => Some(MSG_MOUNT_TYPE_UNSUPPORTED),
-    }
+struct MountOptions {
+    bind: bool,
+    readonly: bool,
 }
 
+impl MountsScan {
+    fn push(&mut self, mount: BundleMount) {
+        let index = self.seen;
+        self.seen += 1;
+        let kind = mount.kind.as_deref();
+        if mount.options.bind || kind == Some("bind") {
+            if self.binds.len() <= MAX_BIND_MOUNTS {
+                self.binds.push(BindMount {
+                    index,
+                    source: mount.source,
+                    readonly: mount.options.readonly,
+                });
+            }
+        } else if !kind.is_some_and(|k| GUEST_PROVIDED_MOUNT_TYPES.contains(&k)) {
+            self.unsupported = true;
+        }
+    }
+}
 /// 配列を 1 要素ずつ読み、`max` 件を超えたら打ち切る（要素を貯めない。無制限確保の防止）。
 fn fold_capped<'de, A, T, Acc>(
     mut seq: A,
@@ -1706,24 +1875,20 @@ where
     Ok(acc)
 }
 
-impl<'de> Deserialize<'de> for MountsVerdict {
+impl<'de> Deserialize<'de> for MountsScan {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = MountsVerdict;
+            type Value = MountsScan;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("an array of mounts")
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<MountsVerdict, A::Error> {
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<MountsScan, A::Error> {
                 fold_capped(
                     seq,
                     CONFIG_MAX_MOUNTS,
-                    MountsVerdict(None),
-                    |v, m: BundleMount| {
-                        if v.0.is_none() {
-                            v.0 = classify(&m);
-                        }
-                    },
+                    MountsScan::default(),
+                    MountsScan::push,
                 )
             }
         }
@@ -1731,21 +1896,24 @@ impl<'de> Deserialize<'de> for MountsVerdict {
     }
 }
 
-impl<'de> Deserialize<'de> for HasBindOption {
+impl<'de> Deserialize<'de> for MountOptions {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = HasBindOption;
+            type Value = MountOptions;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("an array of mount options")
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<HasBindOption, A::Error> {
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<MountOptions, A::Error> {
                 fold_capped(
                     seq,
                     CONFIG_MAX_MOUNT_OPTIONS,
-                    HasBindOption(false),
-                    |b, o: String| {
-                        b.0 |= o == "bind" || o == "rbind";
+                    MountOptions::default(),
+                    |o, opt: String| match opt.as_str() {
+                        "bind" | "rbind" => o.bind = true,
+                        "ro" => o.readonly = true,
+                        "rw" => o.readonly = false,
+                        _ => {}
                     },
                 )
             }
@@ -2221,14 +2389,17 @@ mod tests {
         /// 試験の共有ルートのゲスト側マウント先。
         const GUEST_ROOT: &str = "/mnt/fandhe/b";
 
-        /// `fx.dir` を [`GUEST_ROOT`] へ写す共有。
+        /// `fx.dir` を [`GUEST_ROOT`] へ読み取り専用で写す共有。
         fn shares_of(dir: &Path) -> VirtiofsSharesSpec {
+            shares_with(dir, ShareAccess::ReadOnly)
+        }
+
+        fn shares_with(dir: &Path, access: ShareAccess) -> VirtiofsSharesSpec {
             use fandhe_container_platform_macos::guest_mount::GuestMountPoint;
-            use fandhe_container_platform_macos::virtiofs::ShareAccess;
             let share = VirtiofsShareSpec::new(
                 VirtiofsTag::try_new("b").expect("tag"),
                 SharedDirectoryPath::try_new(dir).expect("host dir"),
-                ShareAccess::ReadOnly,
+                access,
             )
             .with_guest_mount(GuestMountPoint::try_new(GUEST_ROOT).expect("mount"));
             VirtiofsSharesSpec::try_new(vec![share]).expect("shares")
@@ -2471,32 +2642,327 @@ mod tests {
             assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::NotFound);
         }
 
-        /// MAC-4・SEC-4・#2281: 共有ルート配下をソースにした bind も、ソースの読み替えが入るまで
-        /// `UNIMPLEMENTED` で断る（ホストのパスをゲストへ渡さない）。VM を作らず中継もしない。
+        /// `fx.dir/name` に `rootfs`・`data`（ディレクトリ）・`file`（通常ファイル）を作り、`mounts` を持つ
+        /// bundle を置く。bind のソースに使うホストのパスを返す。
+        fn bind_bundle(fx: &Fixture, name: &str, mounts: &str) -> RuntimeBundle {
+            let dir = fx.dir.join(name);
+            for sub in ["rootfs", "data", "logs"] {
+                std::fs::create_dir_all(dir.join(sub)).expect("subdir");
+            }
+            std::fs::write(dir.join("file"), b"f").expect("file");
+            bundle_with(
+                &fx.dir,
+                name,
+                &format!(r#"{{{ROOT_RO},"mounts":{mounts}}}"#),
+            )
+        }
+
+        /// `"type":"bind"` と `options` を持つ bind 1 項目の JSON。`source` は JSON の文字列として埋める
+        /// （Windows のパスの `\` を含めて正しくエスケープする）。
+        fn bind_json(source: &str, options: &str) -> String {
+            let source = serde_json::to_string(source).expect("json");
+            format!(r#"{{"destination":"/d","type":"bind","source":{source},"options":{options}}}"#)
+        }
+
+        /// `fx.dir` に `/` 区切りの `rel` を要素ごとに足したパス（Windows の `\\?\` 形でも区切りを保つ）。
+        fn host_path(fx: &Fixture, rel: &str) -> PathBuf {
+            rel.split('/')
+                .filter(|c| !c.is_empty())
+                .fold(fx.dir.to_path_buf(), |p, c| p.join(c))
+        }
+
+        fn host(fx: &Fixture, rel: &str) -> String {
+            host_path(fx, rel).to_str().expect("utf-8").to_string()
+        }
+
+        /// MAC-4・SEC-4・#2281: 自分の bundle の配下のディレクトリを bind のソースにすると、ソースだけを
+        /// `bind-<n>` の共有として足し、`config.json` のソースをゲスト側のパスへ書き換えてから launch する。
+        /// 書き換えた `config.json` にホストのパスは残らず、他の欄と bind 以外の項目はそのまま。
         #[test]
-        fn mac4_sec4_2281_shared_bind_source_rejected() {
-            let fx = fixture("sharedbind");
-            std::fs::create_dir(fx.dir.join("data")).expect("data");
-            let source = fx.dir.join("data").to_str().expect("utf-8").to_string();
-            let config = serde_json::json!({
-                "ociVersion": "1.2.0",
-                "process": {"args": ["sh"]},
-                "mounts": [{"destination": "/data", "type": "bind", "source": source,
-                            "options": ["rbind"]}],
-            })
-            .to_string();
-            let bundle = bundle_with(&fx.dir, "bound", &config);
+        fn mac4_sec4_2281_bind_source_rewritten_to_guest_path() {
+            let fx = fixture("bindok");
+            let mounts = format!(
+                r#"[{},{{"destination":"/proc","type":"proc","source":"proc"}},{}]"#,
+                bind_json(&host(&fx, "bound/data"), r#"["rbind","ro"]"#),
+                bind_json(&host(&fx, "bound/logs"), r#"["rw","ro"]"#),
+            );
+            let b = bind_bundle(&fx, "bound", &mounts);
             let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "c", &b);
+            let c = f.0.borrow();
             assert_eq!(
-                err_of(a.handle(create("a", &bundle, None))),
+                c.launched[0].3,
+                vec![
+                    host_path(&fx, "bound"),
+                    host_path(&fx, "bound/data"),
+                    host_path(&fx, "bound/logs")
+                ]
+            );
+            for want in [
+                "fandhe.virtiofs=b:/mnt/fandhe/b:ro",
+                "fandhe.virtiofs=bind-0:/mnt/fandhe/bind-0:ro",
+                "fandhe.virtiofs=bind-1:/mnt/fandhe/bind-1:ro",
+            ] {
+                assert!(
+                    c.launched[0].2.contains(want),
+                    "{} / {want}",
+                    c.launched[0].2
+                );
+            }
+            let raw = std::fs::read_to_string(fx.dir.join("bound/config.json")).expect("config");
+            assert!(!raw.contains("bound"), "{raw}");
+            let v: serde_json::Value = serde_json::from_str(&raw).expect("json");
+            assert_eq!(v["mounts"][0]["source"], "/mnt/fandhe/bind-0");
+            assert_eq!(
+                v["mounts"][0]["options"],
+                serde_json::json!(["rbind", "ro"])
+            );
+            assert_eq!(v["mounts"][1]["source"], "proc");
+            assert_eq!(v["mounts"][2]["source"], "/mnt/fandhe/bind-1");
+            assert_eq!(
+                v["root"],
+                serde_json::json!({"path": "rootfs", "readonly": true})
+            );
+            assert!(!fx.dir.join("bound").join(CONFIG_REWRITE_TMP).exists());
+            assert_eq!(c.relayed[0][2..5], ["create", "--bundle", GUEST_ROOT]);
+        }
+
+        /// MAC-4・SEC-4・#2281: 共有ルートの外・`..`・symlink を経由・大文字小文字の違う綴り・他の bundle・
+        /// 共有ルートそのもの・ソースなし・相対・実在しない・長さの超過は、固定文言の `INVALID_ARGUMENT` で
+        /// 断る。VM を作らず、`config.json` も書き換えない（ホストのパスをゲストへ渡さない）。
+        #[test]
+        fn mac4_sec4_2281_bind_source_outside_rejected() {
+            let fx = fixture("bindbad");
+            let outside = tmp_dir("bindbad-outside");
+            std::fs::create_dir_all(fx.dir.join("other/data")).expect("other");
+            let (mut a, f) = adapter(&fx);
+            let to_s = |p: &Path| p.to_str().expect("utf-8").to_string();
+            let upper_root = {
+                let root = fx.dir.file_name().expect("name").to_str().expect("utf-8");
+                fx.dir.with_file_name(root.to_uppercase())
+            };
+            // 自分の bundle（`name`）からの相対で組む拒否の場面。
+            let cases = |name: &str| -> Vec<String> {
+                let sources = [
+                    to_s(&outside),
+                    to_s(&host_path(&fx, name).join("..").join("other").join("data")),
+                    host(&fx, &format!("{name}/link")),
+                    host(&fx, &format!("{name}/link/x")),
+                    host(&fx, &format!("{}/data", name.to_uppercase())),
+                    to_s(&upper_root.join(name).join("data")),
+                    host(&fx, "other/data"),
+                    host(&fx, ""),
+                    host(&fx, &format!("{name}/nope")),
+                    format!("{name}/data"),
+                    format!("/{}", "a".repeat(5000)),
+                ];
+                let mut v: Vec<String> = sources
+                    .iter()
+                    .map(|s| format!("[{}]", bind_json(s, r#"["ro"]"#)))
+                    .collect();
+                v.push(r#"[{"destination":"/d","type":"bind","options":["ro"]}]"#.into());
+                v.push(r#"[{"destination":"/d","source":null,"options":["rbind","ro"]}]"#.into());
+                v
+            };
+            let want = (
+                PluginErrorCode::InvalidArgument,
+                MSG_BIND_SOURCE_REJECTED.to_string(),
+            );
+            for i in 0..cases("x").len() {
+                let name = format!("bound{i}");
+                let mounts = cases(&name).swap_remove(i);
+                let b = bind_bundle(&fx, &name, &mounts);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(
+                    fx.dir.join(&name).join("data"),
+                    fx.dir.join(&name).join("link"),
+                )
+                .expect("symlink");
+                let before = std::fs::read(fx.dir.join(&name).join("config.json")).expect("read");
+                assert_eq!(err_of(a.handle(create("c", &b, None))), want, "{mounts}");
+                let after = std::fs::read(fx.dir.join(&name).join("config.json")).expect("read");
+                assert_eq!(before, after, "{mounts}");
+            }
+            assert!(f.0.borrow().launch_calls.is_empty());
+        }
+
+        /// MAC-4・SEC-4・#2281: ディレクトリでないソースと、読み取り専用の共有ルートから `ro` なし（最後が
+        /// `rw` を含む）の bind は `UNIMPLEMENTED`。どの組み合わせでも `INVALID_ARGUMENT` を先に返し、
+        /// 断る create は `config.json` を変えない。
+        #[test]
+        fn mac4_sec4_2281_bind_invalid_before_unimplemented() {
+            let fx = fixture("bindorder");
+            let (mut a, f) = adapter(&fx);
+            let file = (
+                PluginErrorCode::Unimplemented,
+                MSG_BIND_NOT_DIRECTORY.to_string(),
+            );
+            let writable = (
+                PluginErrorCode::Unimplemented,
+                MSG_BIND_WRITABLE.to_string(),
+            );
+            let kind = (
+                PluginErrorCode::Unimplemented,
+                MSG_MOUNT_TYPE_UNSUPPORTED.to_string(),
+            );
+            let bad = (
+                PluginErrorCode::InvalidArgument,
+                MSG_BIND_SOURCE_REJECTED.to_string(),
+            );
+            // `None` は overlay、`@` で始まるソースは自分の bundle からの相対。
+            const OVERLAY: Option<(&str, &str)> = None;
+            let bind = |src, opts| Some((src, opts));
+            for (i, (items, want)) in [
+                (vec![bind("@file", r#"["ro"]"#)], &file),
+                (vec![bind("@data", "[]")], &writable),
+                (vec![bind("@data", r#"["ro","rw"]"#)], &writable),
+                (vec![OVERLAY, bind("@data", r#"["ro"]"#)], &kind),
+                (vec![bind("@data", "[]"), OVERLAY], &kind),
+                (vec![OVERLAY, bind("/SECRET", r#"["ro"]"#)], &bad),
+                (
+                    vec![bind("@file", r#"["ro"]"#), bind("@nope", r#"["ro"]"#)],
+                    &bad,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let name = format!("o{i}");
+                let items: Vec<String> = items
+                    .into_iter()
+                    .map(|item| match item {
+                        None => r#"{"destination":"/e","type":"overlay"}"#.to_string(),
+                        Some((src, opts)) => match src.strip_prefix('@') {
+                            Some(rel) => bind_json(&host(&fx, &format!("{name}/{rel}")), opts),
+                            None => bind_json(src, opts),
+                        },
+                    })
+                    .collect();
+                let mounts = format!("[{}]", items.join(","));
+                let b = bind_bundle(&fx, &name, &mounts);
+                let before = std::fs::read(fx.dir.join(&name).join("config.json")).expect("read");
+                assert_eq!(&err_of(a.handle(create("c", &b, None))), want, "{mounts}");
+                let after = std::fs::read(fx.dir.join(&name).join("config.json")).expect("read");
+                assert_eq!(before, after, "{mounts}");
+            }
+            // 書き込み可の root と不正な bind では、bind の `INVALID_ARGUMENT` が先。
+            let name = "rootrw";
+            bind_bundle(&fx, name, "[]");
+            let config = format!(
+                r#"{{"root":{{"path":"rootfs"}},"mounts":[{}]}}"#,
+                bind_json("/SECRET", r#"["ro"]"#)
+            );
+            let b = bundle_with(&fx.dir, name, &config);
+            assert_eq!(err_of(a.handle(create("c", &b, None))), bad);
+            assert!(f.0.borrow().launch_calls.is_empty());
+        }
+
+        /// MAC-4・SEC-4・#2281: 共有ルートが書き込み可でも、`ro` の無い bind は `UNIMPLEMENTED` で断り、
+        /// `ro` の bind の共有は読み取り専用になる。
+        #[test]
+        fn mac4_sec4_2281_bind_share_read_only_under_writable_root() {
+            let fx = fixture("bindrw");
+            let (a, f) = adapter(&fx);
+            let mut a = a.with_shares(shares_with(&fx.dir, ShareAccess::ReadWrite));
+            let rw = format!("[{}]", bind_json(&host(&fx, "rw/data"), "[]"));
+            let b = bind_bundle(&fx, "rw", &rw);
+            assert_eq!(
+                err_of(a.handle(create("c", &b, None))),
                 (
                     PluginErrorCode::Unimplemented,
-                    MSG_BIND_UNSUPPORTED.to_string()
+                    MSG_BIND_WRITABLE.to_string()
                 )
             );
             assert!(f.0.borrow().launch_calls.is_empty());
-            assert!(f.0.borrow().relayed.is_empty());
-            assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::NotFound);
+            let ro = format!("[{}]", bind_json(&host(&fx, "ro/data"), r#"["ro"]"#));
+            let b = bind_bundle(&fx, "ro", &ro);
+            create_ok(&mut a, "c", &b);
+            let cmdline = &f.0.borrow().launched[0].2;
+            assert!(
+                cmdline.contains("fandhe.virtiofs=b:/mnt/fandhe/b:rw"),
+                "{cmdline}"
+            );
+            assert!(
+                cmdline.contains("fandhe.virtiofs=bind-0:/mnt/fandhe/bind-0:ro"),
+                "{cmdline}"
+            );
+        }
+
+        /// MAC-4・SEC-4・#2281: 書き換えた `config.json` は元の権限ビットを引き継ぐ（広げない）。
+        #[cfg(unix)]
+        #[test]
+        fn mac4_sec4_2281_config_rewrite_keeps_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let fx = fixture("bindmode");
+            let (mut a, _f) = adapter(&fx);
+            let mounts = format!("[{}]", bind_json(&host(&fx, "p/data"), r#"["ro"]"#));
+            let b = bind_bundle(&fx, "p", &mounts);
+            let config = fx.dir.join("p/config.json");
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+            create_ok(&mut a, "c", &b);
+            let meta = std::fs::metadata(&config).expect("meta");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert!(
+                std::fs::read_to_string(&config)
+                    .expect("read")
+                    .contains("/mnt/fandhe/bind-0")
+            );
+        }
+
+        /// MAC-4・REPAIR-5・#2281: bind は `MAX_BIND_MOUNTS` 件まで（bundle の共有と合わせて
+        /// `MAX_VIRTIOFS_SHARES` 件）。超えたら固定文言の `INVALID_ARGUMENT`。同じディレクトリを別の bind に
+        /// 使うのは通す。
+        #[test]
+        fn mac4_repair5_2281_bind_count_limit() {
+            let fx = fixture("bindmax");
+            let (mut a, f) = adapter(&fx);
+            assert_eq!(MAX_BIND_MOUNTS, 7);
+            for (n, want) in [(MAX_BIND_MOUNTS, None), (MAX_BIND_MOUNTS + 1, Some(()))] {
+                let name = format!("m{n}");
+                let one = bind_json(&host(&fx, &format!("{name}/data")), r#"["ro"]"#);
+                let mounts = format!("[{}]", vec![one; n].join(","));
+                let b = bind_bundle(&fx, &name, &mounts);
+                match want {
+                    None => create_ok(&mut a, &name, &b),
+                    Some(()) => assert_eq!(
+                        err_of(a.handle(create(&name, &b, None))),
+                        (
+                            PluginErrorCode::InvalidArgument,
+                            MSG_TOO_MANY_BINDS.to_string()
+                        )
+                    ),
+                }
+            }
+            let shares: Vec<usize> = f.0.borrow().launched.iter().map(|l| l.3.len()).collect();
+            assert_eq!(shares, vec![MAX_VIRTIOFS_SHARES]);
+        }
+
+        /// MAC-4・REPAIR-3・#2281: 書き換えた `config.json` を置けなければ `INTERNAL` で断り、VM を作らない。
+        /// 元の `config.json` と、自分が作っていない一時ファイルはそのまま残す。
+        #[test]
+        fn mac4_repair3_2281_config_rewrite_failure_keeps_original() {
+            let fx = fixture("bindwrite");
+            let (mut a, f) = adapter(&fx);
+            let mounts = format!("[{}]", bind_json(&host(&fx, "w/data"), r#"["ro"]"#));
+            let b = bind_bundle(&fx, "w", &mounts);
+            let tmp = fx.dir.join("w").join(CONFIG_REWRITE_TMP);
+            std::fs::write(&tmp, b"stale").expect("stale tmp");
+            let before = std::fs::read(fx.dir.join("w/config.json")).expect("read");
+            assert_eq!(
+                err_of(a.handle(create("c", &b, None))),
+                (
+                    PluginErrorCode::Internal,
+                    MSG_CONFIG_REWRITE_FAILED.to_string()
+                )
+            );
+            assert_eq!(
+                std::fs::read(fx.dir.join("w/config.json")).expect("read"),
+                before
+            );
+            assert_eq!(std::fs::read(&tmp).expect("tmp"), b"stale");
+            assert!(f.0.borrow().launch_calls.is_empty());
+            assert_eq!(err_of(a.handle(start("c"))).0, PluginErrorCode::NotFound);
         }
 
         /// REPAIR-5・MAC-4・#2281: create は中継と停止の分を先に取り、残りを launch へ渡す。launch が
@@ -3465,16 +3931,16 @@ mod tests {
             assert_eq!(shares, vec![1, 1, 1]);
         }
 
-        /// MAC-1・SEC-4・#4691: bind（種類 `bind` か、種類によらず `bind` / `rbind` の option）と、知らない
-        /// 種類・種類なしは固定文言の `UNIMPLEMENTED` で断り、登録しない（黙って通さない）。最初に当たった
-        /// 拒否を返し、入力値を反射しない。
+        /// MAC-1・SEC-4・#4691: 知らない種類・種類なしは固定文言の `UNIMPLEMENTED` で断り、登録しない（黙って
+        /// 通さない）。bind（種類 `bind` か、種類によらず `bind` / `rbind` の option）で共有ルートの外を指すものは
+        /// `INVALID_ARGUMENT`（#2281）。入力値を反射しない。
         #[test]
         fn mac1_sec4_4691_bind_and_unknown_mounts_rejected() {
             let fx = fixture("reject");
             let (mut a, f) = adapter(&fx);
             let bind = (
-                PluginErrorCode::Unimplemented,
-                MSG_BIND_UNSUPPORTED.to_string(),
+                PluginErrorCode::InvalidArgument,
+                MSG_BIND_SOURCE_REJECTED.to_string(),
             );
             let kind = (
                 PluginErrorCode::Unimplemented,
@@ -3508,14 +3974,14 @@ mod tests {
                 ),
                 (
                     r#"[{"destination":"/e","type":"overlay"},{"destination":"/d","type":"bind"}]"#,
-                    &kind,
+                    &bind,
                 ),
             ];
             for (i, (mounts, want)) in cases.iter().enumerate() {
                 let b = bundle_with(
                     &fx.dir,
                     &format!("b{i}"),
-                    &format!(r#"{{"mounts":{mounts}}}"#),
+                    &format!(r#"{{{ROOT_RO},"mounts":{mounts}}}"#),
                 );
                 assert_eq!(&err_of(a.handle(create("c", &b, None))), *want, "{mounts}");
                 assert_eq!(err_of(a.handle(start("c"))).0, PluginErrorCode::NotFound);
@@ -3665,8 +4131,12 @@ mod tests {
             ok(&mut a, start("SECRETID"));
             err_of(a.handle(start("SECRETID")));
             ok(&mut a, delete("SECRETID", false));
-            let bind = bundle_with(&fx.dir, "bind", r#"{"mounts":[{"type":"bind"}]}"#);
-            err_of(a.handle(create("SECRETID", &bind, None)));
+            let unknown = bundle_with(
+                &fx.dir,
+                "unknown",
+                &format!(r#"{{{ROOT_RO},"mounts":[{{"type":"SECRETFS"}}]}}"#),
+            );
+            err_of(a.handle(create("SECRETID", &unknown, None)));
             let ev = events.borrow();
             let ops: Vec<_> = ev.iter().map(|e| (e.op, e.error_code)).collect();
             assert_eq!(

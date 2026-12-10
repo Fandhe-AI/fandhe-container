@@ -21,7 +21,7 @@
 //! - [`container_options`]（SUP-12。TASK-169.1 ulimit・TASK-169.2 shm / tmpfs・TASK-169.3 `--ipc`・TASK-169.4 env・
 //!   TASK-169.4.2 secrets / configs・TASK-169.5.1 label・TASK-169.5.2 同時指定の結合テスト。結線の範囲は同モジュールの doc）。
 //! - 入口と特権: [`start_entry`]・[`start_contract`]・`id_model`（TASK-157 追補。CORE-6・SEC-5。実機確認は #1621）、
-//!   [`privilege`]（TASK-171.1.2・TASK-171.1.3）、[`launcher`]（TASK-171 追補。hash / 署名照合・実機検証〔#538・#539〕は未実装）。
+//!   [`privilege`]（TASK-171.1.2・TASK-171.1.3）、[`launcher`]（TASK-171 追補。hash / 署名照合は v0.1 ではしない決定〔#2661〕。実機検証〔#538・#539〕は未実施）。
 //! - [`control`]（TASK-157 追補・TASK-63.3 の kind 9。SUP-4・REPAIR-2・SEC-1）・`attach_io`（TASK-63.3。CRI-6・SUP-3）・
 //!   `user_scope`（CORE-3・CORE-4）・`vm_keeper`（TASK-191。plugin-macos を常駐させ VM の喪失を検出する。CLI からの中継は未配線〔#2281〕。MAC-4・PLUG-12）。
 

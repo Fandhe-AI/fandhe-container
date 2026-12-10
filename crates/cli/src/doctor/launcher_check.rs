@@ -19,7 +19,7 @@
 //!   のインストール（ランチャー無し）と rootful での省略は通知で、0 に寄与する。
 //!
 //! 未実装・範囲外（REPAIR-3）: ランチャー・supervisor の hash / 署名の照合（`docs/design/privilege-separation.md` 12
-//! 章の未確認事項。#2599）、LSM 下の挙動、superblock の所有 user namespace が init でない場合の `mnt_may_suid`、診断と `start`
+//! 章。v0.1 では照合しない決定。#2661）、LSM 下の挙動、superblock の所有 user namespace が init でない場合の `mnt_may_suid`、診断と `start`
 //! の実行の間の差し替え（TOCTOU。昇格の可否は実行時にランチャーが検証する）。`nosuid` の検出は doctor 自身の mount
 //! namespace の観測で、`start` の実行環境と食い違いうる。
 

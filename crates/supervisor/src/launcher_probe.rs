@@ -7,7 +7,7 @@
 //! xattr の読み取り（`read_launcher_file_caps`）は Linux のみ。
 //!
 //! # 範囲外（実装済みを装わない。REPAIR-3）
-//! - ランチャー・supervisor の hash / 署名の照合（`docs/design/privilege-separation.md` 12 章の未確認事項のまま。PLUG-11）
+//! - ランチャー・supervisor の hash / 署名の照合（`docs/design/privilege-separation.md` 12 章。v0.1 では照合しない決定。#2661）
 //! - `nosuid` マウント上のランチャーの検出は本モジュールでは行わない（setuid と file capability が効かない。
 //!   cli の `doctor` の `launcher_check` が mountinfo で検出し、最終的にはランチャーが実行時に fail-closed で拒否する）
 //! - v1（12 バイト）の `security.capability`。カーネルは受け付けるが、`setcap` が書くのは v2 / v3 で期待集合は

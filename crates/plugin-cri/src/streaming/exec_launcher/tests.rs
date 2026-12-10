@@ -1335,3 +1335,80 @@ mod bin_check_4499 {
         assert_eq!(status.code(), Some(0));
     }
 }
+
+/// 試験が保持一覧へ入れた子を、panic でも kill して `REAP_BUDGET` まで `try_wait` で回収する（無期限に待たない。REPAIR-5）。
+struct ReapStuck(Arc<Shared>);
+
+impl Drop for ReapStuck {
+    fn drop(&mut self) {
+        let mut stuck =
+            std::mem::take(&mut *self.0.stuck.lock().unwrap_or_else(|e| e.into_inner()));
+        for c in &mut stuck {
+            let _ = c.kill();
+        }
+        let deadline = Instant::now() + REAP_BUDGET;
+        while Instant::now() < deadline {
+            stuck.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+            if stuck.is_empty() {
+                return;
+            }
+            std::thread::sleep(REAP_POLL);
+        }
+    }
+}
+
+/// 起動の失敗は段と code だけの 1 行になり、段が失敗の場所を区別する（ID・argv は出ない）。CRI-6・REPAIR-4・REPAIR-12。
+#[tokio::test]
+async fn cri6_repair4_5223_launch_failure_logs_stage_and_code() {
+    let fx = Fixture::new("stage");
+    let (sink, buf) = collecting_sink();
+    let script: Script = Arc::new(|end, mask| {
+        let _ = recv_stdio_handover(&end, mask, deadline()).expect("handover");
+        send_result(
+            &end,
+            &StreamExecOutcome::Failed(ErrorCode::Unavailable),
+            deadline(),
+        )
+        .expect("result");
+    });
+    let (launcher, _pids) = fx.launcher(false, script);
+    let launcher = launcher.with_diagnostic_sink(sink.clone());
+    let fail = |id: &str, tty: bool| launcher.launch(fx.req(id, false, true, false, tty));
+
+    fail("run1", true).await.expect_err("tty");
+    fail("nope", false).await.expect_err("missing");
+    fail("created1", false).await.expect_err("not running");
+    fail("run1", false)
+        .await
+        .expect_err("result before started");
+
+    let slots: Vec<Slot> = (0..MAX_EXEC_SESSIONS)
+        .map(|_| launcher.shared.acquire().expect("slot"))
+        .collect();
+    fail("run1", false).await.expect_err("sessions full");
+    drop(slots);
+
+    let stuck: Vec<Child> = (0..MAX_STUCK_HELPERS)
+        .map(|_| Command::new("/bin/sleep").arg("60").spawn().expect("sleep"))
+        .collect();
+    *launcher.shared.stuck.lock().expect("lock") = stuck;
+    let _reap = ReapStuck(Arc::clone(&launcher.shared));
+    fail("run1", false).await.expect_err("helpers full");
+
+    let line = |stage: &str, code: &str| {
+        format!(
+            "{{\"event\":\"cri_exec_launch_failed\",\"stage\":\"{stage}\",\"code\":\"{code}\"}}"
+        )
+    };
+    assert_eq!(
+        collected_lines(&sink, &buf),
+        [
+            line("request", "INVALID_ARGUMENT"),
+            line("state_read", "NOT_FOUND"),
+            line("not_running", "FAILED_PRECONDITION"),
+            line("started_result", "UNAVAILABLE"),
+            line("slots_active", "RESOURCE_EXHAUSTED"),
+            line("slots_stuck", "RESOURCE_EXHAUSTED"),
+        ]
+    );
+}

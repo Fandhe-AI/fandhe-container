@@ -99,19 +99,31 @@ impl ChildGuard {
         self.0.try_wait().ok().flatten()
     }
 
-    /// 失敗の報告用の 1 行目（終了状態）と stderr の末尾（最大 `STDERR_TAIL_MAX` バイト）。
+    /// 失敗の報告用の 1 行目（終了状態）、exec の起動失敗の行（#5223）、stderr の末尾（最大 `STDERR_TAIL_MAX` バイト）。
+    /// 起動失敗の行は末尾に収まらないことがあるので、`LAUNCH_SCAN_MAX` バイトから別に抜き出す。
     fn diagnostics(&mut self) -> String {
         let status = self.exited();
-        let tail = match read_tail(&self.1.0.join(STDERR_FILE), STDERR_TAIL_MAX) {
+        let path = self.1.0.join(STDERR_FILE);
+        let launch: Vec<String> = read_tail(&path, LAUNCH_SCAN_MAX)
+            .map(|b| {
+                String::from_utf8_lossy(&b)
+                    .lines()
+                    .filter(|l| l.contains("\"event\":\"cri_exec_launch_failed\""))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tail = match read_tail(&path, STDERR_TAIL_MAX) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(e) => format!("<unreadable: {e}>"),
         };
-        format!("plugin exit status={status:?} stderr tail:\n{tail}")
+        format!("plugin exit status={status:?} launch failures={launch:?} stderr tail:\n{tail}")
     }
 }
 
 const STDERR_FILE: &str = "plugin.stderr";
 const STDERR_TAIL_MAX: u64 = 16 * 1024;
+const LAUNCH_SCAN_MAX: u64 = 1024 * 1024;
 
 /// ファイルの末尾 `max` バイト（短ければ全体）を返す。読む間に伸びても `max` を超えて確保しない。
 fn read_tail(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {

@@ -683,6 +683,88 @@ pub fn reader_unavailable_line() -> String {
         .to_string()
 }
 
+/// exec の起動（`launch`）が失敗した段。`cri_exec_launch_failed` の `stage` の固定語彙（CRI-6・REPAIR-4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchStage {
+    /// 取消（`launch_timeout` の期限切れ・切断）を受けた。
+    Cancelled,
+    /// 要求の検査（tty・ID・引数）で拒否した。
+    Request,
+    /// 停止済みの launcher だった。
+    Stopped,
+    /// 回収できない helper の保持が満杯だった。
+    SlotsStuck,
+    /// 同時セッションが上限だった。
+    SlotsActive,
+    /// 状態ストアの読み取りに失敗した（ロックの期限切れを除く）。
+    StateRead,
+    /// 状態ストアのロックの期限（`STATE_LOCK_TIMEOUT`）が切れた。
+    StateTimeout,
+    /// 記録のインスタンスが要求と違った。
+    InstanceChanged,
+    /// コンテナが running でなかった。
+    NotRunning,
+    /// stdio の socketpair を作れなかった。
+    StdioSetup,
+    /// helper を起動できなかった。
+    Spawn,
+    /// stdio の fd を helper へ渡せなかった。
+    Handover,
+    /// `Started` より先に `Result` が来た。
+    StartedResult,
+    /// `Started` を待つ間に受信が失敗した・期限が切れた。
+    StartedRecv,
+    /// `Started` の代わりに想定外の frame が来た。
+    StartedOrder,
+    /// tty の `PtyMaster` を受けられなかった。
+    Pty,
+    /// 終了通知の経路を作れなかった。
+    Watcher,
+    /// blocking の作業の join が失敗した。
+    Join,
+    /// stdio・pty を tokio の型へ移せなかった。
+    StdioBridge,
+}
+
+impl LaunchStage {
+    /// ログに出す固定の名前。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Request => "request",
+            Self::Stopped => "stopped",
+            Self::SlotsStuck => "slots_stuck",
+            Self::SlotsActive => "slots_active",
+            Self::StateRead => "state_read",
+            Self::StateTimeout => "state_timeout",
+            Self::InstanceChanged => "instance_changed",
+            Self::NotRunning => "not_running",
+            Self::StdioSetup => "stdio_setup",
+            Self::Spawn => "spawn",
+            Self::Handover => "handover",
+            Self::StartedResult => "started_result",
+            Self::StartedRecv => "started_recv",
+            Self::StartedOrder => "started_order",
+            Self::Pty => "pty",
+            Self::Watcher => "watcher",
+            Self::Join => "join",
+            Self::StdioBridge => "stdio_bridge",
+        }
+    }
+}
+
+/// 起動の失敗の 1 行。段と code だけを載せ、ID・パス・argv・エラー文は載せない（SEC-1）。
+pub fn launch_failed_line(
+    stage: LaunchStage,
+    code: fandhe_container_cri::error::CriErrorCode,
+) -> String {
+    format!(
+        "{{\"event\":\"cri_exec_launch_failed\",\"stage\":\"{}\",\"code\":\"{}\"}}",
+        stage.as_str(),
+        code.as_str()
+    )
+}
+
 /// 動いている読み手の数。終了時に上限つきで完了を待つ（REPAIR-5）。
 #[derive(Default)]
 pub struct DiagTracker {

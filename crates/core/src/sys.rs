@@ -3102,7 +3102,7 @@ pub(crate) struct OverlayMountFlags {
 
 impl OverlayMountFlags {
     /// `fsmount(2)` の `attr_flags` 値（`MOUNT_ATTR_NODEV` は固定）。
-    #[allow(dead_code)]
+    #[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
     pub(crate) fn attr_bits(self) -> u32 {
         let mut f = consts::MOUNT_ATTR_NODEV;
         if self.nosuid {
@@ -3122,7 +3122,7 @@ impl OverlayMountFlags {
 /// Documentation/filesystems/overlayfs.rst で確認した。層の名前は `kern_path(LOOKUP_FOLLOW)` で magic link が fd の
 /// 実体へ解決される。`userxattr` は非特権 user namespace で必須で、`redirect_dir` は `nofollow`・`metacopy` は
 /// `off` でないと `EINVAL` になる。設計は docs/design/shared-rootfs-overlay.md。
-#[allow(dead_code)]
+#[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
 fn overlay_fsconfig_params(
     lower: RawFd,
     upper: RawFd,
@@ -3156,7 +3156,7 @@ fn overlay_fsconfig_params(
 /// - 前提: `flags` は lower・upper 両方の `ST_NOSUID`・`ST_NOEXEC` の OR（層のマウントの値は引き継がれない）
 /// - 戻り値: 未接続のマウントの fd。接続は [`move_mount_empty_path`]。閉じればカーネルが破棄する
 /// - エラー: `ENOSYS` は [`SysError::Unsupported`]、ほかは各 syscall の errno（縮退しない）
-#[allow(dead_code)]
+#[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
 pub(crate) fn new_detached_overlay(
     layers: &OverlayLayers<'_>,
     flags: OverlayMountFlags,

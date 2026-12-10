@@ -94,7 +94,8 @@
 //! - 疑似 FS は拒否リスト方式で、リストにない未知の疑似 FS は受ける。FUSE（lxcfs のように `/proc`
 //!   に似た内容を作るもの）の中身は検出しない。
 //! - 保護対象が overlayfs 等の積層 FS の上にある場合の逆方向の別名は `protected_overlay_layers` の doc。
-//!   開き直した層の同一性の残余を許可に倒す点はオーナー判断待ち（#2536）。
+//!   開き直した層の同一性の残余は受け入れる（決定 2026-12-10、窓口の判断。#2536。覆えるのはホストの
+//!   mount namespace を操作できる特権主体だけで、一律拒否は overlay 上の環境で全 bind を止めるため）。
 //! - 実機（user namespace・実マウント）での確認は #1916。
 
 use std::cell::RefCell;
@@ -1116,7 +1117,8 @@ fn overlay_layers_of_dev(
 /// 検出できる範囲を照合する（一律拒否にすると保護対象が overlay 上にある限りどの bind
 /// も拒否になるため）。入れ子の overlay は拒否で代える。fstype が `overlay` の完全一致でない積層
 /// FS（`fuse.fuse-overlayfs` 等。super_options に層のパスが載らない）は検出対象外の残余。
-/// 開き直した層の同一性の残余を許可に倒す点はオーナー判断待ち（#2536）。`start` の fork
+/// 開き直した層の同一性の残余は受け入れる（決定 2026-12-10、窓口の判断。#2536。理由は
+/// `docs/api/bind-mounts.md`）。`start` の fork
 /// 前の一次検査（`MountRow` が fstype を持たない）には足さず、restart を含めて毎回走る適用の段が権威である。
 fn protected_overlay_layers(
     ctx: &Ctx<'_>,

@@ -13,7 +13,7 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 
 | ワークフロー | runner | 理由・備考 |
 | ------------ | ------ | ---------- |
-| `ci.yml` | `ubuntu-latest`（`platform-ci` の x86_64 の ubuntu は pull_request と main への push で複数の leg に分けてよい〔[ci](ci.md)「x86_64 の ubuntu の leg の分割」〕。`platform-ci` は main への push と `workflow_dispatch` で `macos-latest`・`windows-latest`・`ubuntu-24.04-arm` も。`rust-ci` は同じイベントで `ubuntu-24.04-arm` も〔[ci](ci.md)「arm64 の `--all-features` の分離」〕） | macOS・Windows のネイティブ実行は OS 要件（[ci](ci.md)「3 OS CI」）。PR では使わない（macOS の同時実行枠待ちで CI が詰まったため）。`ubuntu-24.04-arm` は aarch64 Linux の実行時の確認（実機前提のステップを含む。#4807・#4892）で、public リポでは標準の GitHub ホステッド runner として無料 |
+| `ci.yml` | `ubuntu-latest`（`platform-ci` の x86_64 の ubuntu は pull_request と main への push で複数の leg に分けてよい〔[ci](ci.md)「x86_64 の ubuntu の leg の分割」〕。`platform-ci` は main への push で `macos-latest`・`windows-latest`・`ubuntu-24.04-arm` も。`rust-ci` は同じイベントで `ubuntu-24.04-arm` も。`workflow_dispatch` は入力 `legs` で選んだものだけ〔既定は x86_64 の ubuntu だけ。[ci](ci.md)「3 OS CI」〕〔[ci](ci.md)「arm64 の `--all-features` の分離」〕） | macOS・Windows のネイティブ実行は OS 要件（[ci](ci.md)「3 OS CI」）。PR では使わない（macOS の同時実行枠待ちで CI が詰まったため）。`ubuntu-24.04-arm` は aarch64 Linux の実行時の確認（実機前提のステップを含む。#4807・#4892）で、public リポでは標準の GitHub ホステッド runner として無料 |
 | `update-external.yml`・`release.yml` | `ubuntu-latest` | |
 | `bench-fio-docker.yml` | `ubuntu-latest` | fio（#5056・IO-8）と 50 コンテナ同時起動の集約 PSS（#5057・CORE-9・SUP-1）の Docker 比の参考計測。`workflow_dispatch` のみで必須チェックではない |
 | `main-red-notify.yml` | `ubuntu-latest` | 監視する `ci.yml` の push と同じ値（Fandhe-AI/actions の `main-red-issue/README.md`） |

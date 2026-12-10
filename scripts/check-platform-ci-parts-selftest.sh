@@ -62,6 +62,20 @@ sed 's/\[{"os":"ubuntu-latest","part":"all"},/[{"os":"ubuntu-latest","part":"all
 awk '/github.event_name == .pull_request./ { skip = 3 } skip > 0 { skip--; next } { print }' "${work}/ok.yml" >"${work}/nopr.yml"
 # JSON として読めない文字列リテラル
 sed 's/{"os":"macos-latest","part":"all"}\]'"'"')/{"os":"macos-latest","part":"all"}'"'"')/' "${work}/ok.yml" >"${work}/badjson.yml"
+# workflow_dispatch を入力 legs の選択肢ごとに分岐させた形（2026-12-09）。分岐ごとのリテラルを数える
+cat >"${work}/legs-head.txt" <<'EOT'
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.legs == 'ubuntu'
+          && '[{"os":"ubuntu-latest","part":"all"}]'
+          || github.event_name == 'workflow_dispatch'
+EOT
+awk -v f="${work}/legs-head.txt" '/fromJSON\(github.event_name == .workflow_dispatch./ {
+    while ((getline l < f) > 0) print l
+    next
+  } { print }' "${work}/ok.yml" >"${work}/legs.yml"
+# workflow_dispatch の分岐が無い（イベント名の比較を別のイベントにする）
+sed "s/github.event_name == 'workflow_dispatch'/github.event_name == 'workflow_call'/" "${work}/ok.yml" >"${work}/nodispatch.yml"
+# 上の legs の分岐のリテラルだけを消す（分岐の数よりリテラルが 1 つ少ない）
+grep -vxF '          && '"'"'[{"os":"ubuntu-latest","part":"all"}]'"'"'' "${work}/legs.yml" >"${work}/legs-nolit.yml"
 # コメントにだけ書かれたフラグは参照に数えない
 { grep -v 'PART_CARGO_TEST' "${work}/ok.yml"; echo '      # env.PART_CARGO_TEST == true'; } >"${work}/commentonly.yml"
 
@@ -115,6 +129,10 @@ expect 1 "one event's matrix lacks a part" "${work}/noleg-pr.yml" all true true 
 expect 1 "matrix mixes all and a split part" "${work}/mixed.yml" all true true true true \
   "matrix include literal #1: ubuntu-latest parts are 'all,checks'"
 expect 1 "matrix lacks one event's literal" "${work}/nopr.yml" all true true true true "has 2 JSON literal(s), want 3"
+expect 1 "matrix lacks a workflow_dispatch branch" "${work}/nodispatch.yml" all true true true true \
+  "platform-ci matrix include has no workflow_dispatch branch"
+expect 0 "dispatch branches per legs choice" "${work}/legs.yml" all true true true true
+expect 1 "dispatch branch lacks its literal" "${work}/legs-nolit.yml" all true true true true "has 3 JSON literal(s), want 4"
 expect 1 "matrix literal is not valid JSON" "${work}/badjson.yml" all true true true true "matrix include literal #3 is not valid JSON"
 expect 1 "flag referenced only in a comment" "${work}/commentonly.yml" all true true true true "no step in the workflow references env.PART_CARGO_TEST"
 expect 1 "workflow not found" "${work}/missing.yml" all true true true true "workflow not found"
@@ -147,6 +165,43 @@ if [ "${got}" -ne 2 ]; then
   failures=$((failures + 1))
 else
   echo "ok: argument rejected"
+fi
+
+# 繰り返しの OS と入力 legs の整合（check-repeat-legs.sh。<期待> <REPEAT_OS> <LEGS> <LINUX_ONLY> <USER_SCOPE>）
+repeat_legs="${here}/check-repeat-legs.sh"
+while read -r want ros legs lo us; do
+  [ "${lo}" = - ] && lo=''
+  [ "${us}" = - ] && us=''
+  got=0
+  REPEAT_OS="${ros}" LEGS="${legs}" LINUX_ONLY="${lo}" USER_SCOPE="${us}" "${repeat_legs}" >/dev/null 2>&1 || got=$?
+  label="repeat-legs: repeat-os=${ros} legs=${legs} linux-only=${lo:-no} user-scope=${us:-no}"
+  if [ "${got}" -ne "${want}" ]; then
+    echo "FAIL: ${label}: exit ${got}, want ${want}" >&2
+    failures=$((failures + 1))
+  else
+    echo "ok: ${label}"
+  fi
+done <<'EOT'
+0 ubuntu-latest ubuntu - -
+0 all all - -
+1 all ubuntu - -
+1 all ubuntu+macos - -
+0 all ubuntu 1 -
+0 all ubuntu+arm - 1
+1 macos-latest ubuntu - -
+0 macos-latest ubuntu+macos - -
+1 macos-latest ubuntu+windows - -
+0 windows-latest ubuntu+windows - -
+1 windows-latest ubuntu+arm - -
+0 macos-latest bogus - -
+EOT
+got=0
+env -u LEGS REPEAT_OS=all "${repeat_legs}" >/dev/null 2>&1 || got=$?
+if [ "${got}" -ne 2 ]; then
+  echo "FAIL: repeat-legs: missing LEGS: exit ${got}, want 2" >&2
+  failures=$((failures + 1))
+else
+  echo "ok: repeat-legs: missing LEGS"
 fi
 
 # 本物のワークフローで全部の部分名が合格する

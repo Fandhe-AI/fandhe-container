@@ -20,13 +20,15 @@ gh workflow run ci.yml -R Fandhe-AI/fandhe-container --ref <ブランチ> \
   -f repeat-test-bin=lifecycle_one_shot \
   -f repeat-libtest-name=unix::repair5_one_shot_stops_stderr_reader_when_grandchild_holds_stderr \
   -f repeat-features=test-support \
+  -f legs=ubuntu+macos \
   -f repeat-os=macos-latest \
   -f repeat-count=<N>
 ```
 
+- `legs=ubuntu+macos` が要る（`legs` の既定は x86_64 の ubuntu だけで、macOS の leg が無いと整合確認のステップが失敗にする）
 - 回数 N は 100 以上、かつ「指定した試験の繰り返し」ステップの 30 分に収まる値にする
 - macOS の leg の最終行 `passed=N failed=M count=C test_bin=lifecycle_one_shot` だけを証跡にする
-  （ubuntu・windows の leg ではこのステップは飛ばされる）
+  （ubuntu の leg ではこのステップは飛ばされる）
 - `last_resort` に落ちた回は `reader_stopped=false` で試験が失敗するため、`failed=0` なら全回が `POLLHUP` の経路で
   500ms 以上 4s 未満に止まったことになる。停止時間の分布は既存の assert では区別できない
 

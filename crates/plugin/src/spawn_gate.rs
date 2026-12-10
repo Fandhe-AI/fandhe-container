@@ -87,7 +87,25 @@ static GATE: RwLock<()> = RwLock::new(());
 /// 呼び出し元の期限（accept の接続期限等）に到達できる。
 pub(crate) fn create_fds<T>(deadline: Instant, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     let _guard = read_until(deadline)?;
+    #[cfg(test)]
+    if let Some(until) = GATE_ACQUIRED_DELAY.take() {
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            std::thread::sleep(left);
+        }
+    }
     f()
+}
+
+#[cfg(test)]
+thread_local! {
+    static GATE_ACQUIRED_DELAY: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// 試験用: この thread の次の [`create_fds`] で、ゲートを取った後 `f` の前に `until` まで待たせる（1 回だけ）。
+/// ゲートの取得待ちが呼び出し元の期限を越えた場面を作る。
+#[cfg(test)]
+pub(crate) fn delay_next_create_fds_after_gate(until: Instant) {
+    GATE_ACQUIRED_DELAY.set(Some(until));
 }
 
 /// `cmd` を、fd の生成と排他で spawn する。`lifecycle::spawn_registered` が本番の呼び出し元。

@@ -271,7 +271,10 @@ for i in $(seq 1 "${COUNT}"); do
   read -r rc t0 t1 <"${work}/docker-${i}.rc" || die npm_ci_failed "no result for docker container ${i}" 1
   case "${rc}" in
     0) echo "ok ${t0} ${t1}" ;;
-    124 | 137) echo "stalled ${t0} -" ;;
+    124) echo "stalled ${t0} -" ;;
+    # start -a はコンテナの終了コードも返す。期限前の 137（OOM などの SIGKILL）は止まったのではなく失敗
+    137) if [ $((t1 - t0)) -ge $((DEADLINE * 1000000000)) ]; then echo "stalled ${t0} -"; else
+      cat "${work}/docker-${i}.log" >&2; die npm_ci_failed "npm ci in docker container ${i} exited with 137" 1; fi ;;
     *) cat "${work}/docker-${i}.log" >&2; die npm_ci_failed "npm ci in docker container ${i} exited with ${rc}" 1 ;;
   esac
 done >"${work}/docker.res"

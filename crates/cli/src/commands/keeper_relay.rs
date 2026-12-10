@@ -56,36 +56,41 @@ enum Expect {
 /// 本番入口の macOS の `start`（成功時は何も出さない。OCI の start 互換）。
 #[cfg(target_os = "macos")]
 pub(super) fn run_start(global: &GlobalArgs, args: &StartArgs) -> CliExit {
-    let r = run(global, "start", || start_request(args), |_| Ok(()));
+    let r = run(global, "start", || start_request(args), single(|_| Ok(())));
     lifecycle_exit(LifecycleOp::Start, r)
 }
 
 /// 本番入口の macOS の `kill`（成功時は何も出さない。シグナルの語彙は Linux と同じ固定表）。
 #[cfg(target_os = "macos")]
 pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
-    let r = run(global, "kill", || kill_request(args), |_| Ok(()));
+    let r = run(global, "kill", || kill_request(args), single(|_| Ok(())));
     lifecycle_exit(LifecycleOp::Kill, r)
 }
 
 /// 本番入口の macOS の `state`（いまは出力を作らない。失敗は Linux の state と同じ op なしの `cli_error`）。
 #[cfg(target_os = "macos")]
 pub(super) fn run_state(global: &GlobalArgs, args: &StateArgs) -> CliExit {
-    state_exit(run(global, "state", || state_request(args), relayed_state))
+    state_exit(run(
+        global,
+        "state",
+        || state_request(args),
+        single(relayed_state),
+    ))
 }
 
 /// 要求の構築から中継までを通し、計測を書き出す。要求が不正なら状態ルートも保持役も触らない。
 #[cfg(target_os = "macos")]
-fn run(
+fn run<T>(
     global: &GlobalArgs,
     op_name: &str,
-    build: impl FnOnce() -> Result<(RuntimeRequest, Expect), TraitError>,
-    finish: impl FnOnce(ContainerStatus) -> Result<(), TraitError>,
+    build: impl FnOnce() -> Result<T, TraitError>,
+    body: impl FnOnce(&Keeper, &OpRecorder, T) -> Result<(), Failed>,
 ) -> Result<(), Failed> {
     run_with(
         global,
         op_name,
         build,
-        finish,
+        body,
         super::plugin_backend::check_backend,
         keeper_exe,
         std::env::var_os(super::create_start::OP_LOG_ENV).as_deref(),
@@ -93,13 +98,13 @@ fn run(
 }
 
 /// [`run`] の本体。plugin の検証・保持役の実行ファイルの解決・op ログの書き出し先だけを引数で受ける（試験は偽の保持役の
-/// socket で通す。plugin の検証は plugin_backend の試験が受け持つ）。`finish` は照合済みの応答の状態を受け、その失敗も
-/// コマンドの失敗に数える。
-fn run_with(
+/// socket で通す。plugin の検証は plugin_backend の試験が受け持つ）。`body` は保持役の窓口と構築済みの要求を受け、
+/// 中継の全体を行う（その失敗がコマンドの失敗）。1 コマンドで複数の要求を中継する stop（#2281）に備えた形。
+fn run_with<T>(
     global: &GlobalArgs,
     op_name: &str,
-    build: impl FnOnce() -> Result<(RuntimeRequest, Expect), TraitError>,
-    finish: impl FnOnce(ContainerStatus) -> Result<(), TraitError>,
+    build: impl FnOnce() -> Result<T, TraitError>,
+    body: impl FnOnce(&Keeper, &OpRecorder, T) -> Result<(), Failed>,
     check_backend: impl FnOnce(&GlobalArgs) -> Result<(), TraitError>,
     keeper_exe: impl FnOnce() -> Result<PathBuf, TraitError>,
     op_log: Option<&std::ffi::OsStr>,
@@ -107,39 +112,66 @@ fn run_with(
     let started = Instant::now();
     let recorder = OpRecorder::new();
     let result = build()
-        .and_then(|(req, expect)| {
+        .and_then(|req| {
             check_backend(global)?;
             let base = keeper_base(global)?;
             let client = KeeperClient::new(&base)?;
             let exe = keeper_exe()?;
-            Ok((req, expect, base, client, exe))
+            Ok((req, Keeper { base, client, exe }))
         })
         .map_err(Failed::Setup)
-        .and_then(|(req, expect, base, client, exe)| {
-            let mut replied = false;
-            relay_with_retry(
-                &req,
-                expect,
-                &recorder,
-                || ensure_keeper(&client, &exe, &base, &recorder),
-                |r| {
-                    let out = client.relay(r);
-                    replied = matches!(out, Err(RelayError::Replied(_)));
-                    out
-                },
-            )
-            .and_then(finish)
-            .map_err(|e| {
-                if replied {
-                    Failed::Replied(e)
-                } else {
-                    Failed::Relay(e)
-                }
-            })
-        });
+        .and_then(|(req, keeper)| body(&keeper, &recorder, req));
     record(&recorder, op_name, result.is_ok(), started.elapsed());
     export_ops(&recorder, op_log);
     result
+}
+
+/// 1 要求を中継して `finish` へ渡す（start・kill・state の `body`）。`finish` の失敗もコマンドの失敗に数える。
+fn single(
+    finish: impl FnOnce(ContainerStatus) -> Result<(), TraitError>,
+) -> impl FnOnce(&Keeper, &OpRecorder, (RuntimeRequest, Expect)) -> Result<(), Failed> {
+    move |keeper, recorder, (req, expect)| {
+        let status = keeper.relay(&req, expect, recorder)?;
+        finish(status).map_err(Failed::Relay)
+    }
+}
+
+/// 保持役の窓口（基準ディレクトリ・クライアント・起動に使う実行ファイル）。
+struct Keeper {
+    base: PathBuf,
+    client: KeeperClient,
+    exe: PathBuf,
+}
+
+impl Keeper {
+    /// 起動の確認と 1 要求の中継を行い、照合済みの状態を返す（`NotSent` だけ 1 回やり直す。[`relay_with_retry`]）。
+    /// 最後の試行で保持役・plugin が失敗を答えたら [`Failed::Replied`]、ほかの失敗は [`Failed::Relay`]。
+    fn relay(
+        &self,
+        req: &RuntimeRequest,
+        expect: Expect,
+        recorder: &OpRecorder,
+    ) -> Result<ContainerStatus, Failed> {
+        let mut replied = false;
+        relay_with_retry(
+            req,
+            expect,
+            recorder,
+            || ensure_keeper(&self.client, &self.exe, &self.base, recorder),
+            |r| {
+                let out = self.client.relay(r);
+                replied = matches!(out, Err(RelayError::Replied(_)));
+                out
+            },
+        )
+        .map_err(|e| {
+            if replied {
+                Failed::Replied(e)
+            } else {
+                Failed::Relay(e)
+            }
+        })
+    }
 }
 
 /// [`run_with`] の失敗と、それが起きた段（state の固定文言の選び分けに使う）。
@@ -1009,19 +1041,27 @@ mod tests {
                     Some("start") => {
                         let a = parse_start(args).expect("start args");
                         let build = || start_request(&a);
-                        let r = run_with(&global, "start", build, none, backend, exe, log);
+                        let r = run_with(&global, "start", build, single(none), backend, exe, log);
                         lifecycle_exit(LifecycleOp::Start, r)
                     }
                     Some("kill") => {
                         let a = parse_kill(args).expect("kill args");
                         let build = || kill_request(&a);
-                        let r = run_with(&global, "kill", build, none, backend, exe, log);
+                        let r = run_with(&global, "kill", build, single(none), backend, exe, log);
                         lifecycle_exit(LifecycleOp::Kill, r)
                     }
                     Some("state") => {
                         let a = parse_state(args).expect("state args");
                         let build = || state_request(&a);
-                        let r = run_with(&global, "state", build, relayed_state, backend, exe, log);
+                        let r = run_with(
+                            &global,
+                            "state",
+                            build,
+                            single(relayed_state),
+                            backend,
+                            exe,
+                            log,
+                        );
                         state_exit(r)
                     }
                     other => panic!("unexpected command {other:?}"),

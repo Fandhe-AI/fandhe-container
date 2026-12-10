@@ -120,13 +120,21 @@ pub enum CriOpKind {
     ExecConnWrite,
     /// `RuntimeService.ReopenContainerLog` 1 回（running のコンテナの CRI ログの開き直し。CRI-2・SUP-7・REPAIR-4）。
     ReopenContainerLog,
+    /// `RuntimeService.ExecSync` 1 回（入口から応答の確定まで。CRI-2・CRI-6・REPAIR-4）。
+    ExecSync,
+    /// ExecSync のコマンドの期限切れ（`ExecSync` の失敗と同じ事象を別に数える。起動の期限切れは含めない）。
+    ExecSyncTimeout,
+    /// ExecSync の出力の切り詰め（応答は `OK`。成功として数える）。
+    ExecSyncOutputTruncated,
+    /// ExecSync の終了後の流し切りの期限切れ（応答は `OK`。成功として数える）。
+    ExecSyncDrainTimeout,
 }
 
 impl CriOpKind {
     /// 全種別を宣言順に並べたもの（plugin-cri が共有記録器へ届く操作名の最悪数を数える試験の列挙元。
     /// CRI-6・REPAIR-4・#4380）。種別を足したら本配列と、試験の通し番号の `match`
     /// （`repair4_4380_cri_op_kind_all_is_exhaustive`）を直す。直さないと cri の試験が失敗する。
-    pub const ALL: [CriOpKind; 41] = [
+    pub const ALL: [CriOpKind; 45] = [
         CriOpKind::RunPodSandbox,
         CriOpKind::StopPodSandbox,
         CriOpKind::RemovePodSandbox,
@@ -168,6 +176,10 @@ impl CriOpKind {
         CriOpKind::ExecConnRead,
         CriOpKind::ExecConnWrite,
         CriOpKind::ReopenContainerLog,
+        CriOpKind::ExecSync,
+        CriOpKind::ExecSyncTimeout,
+        CriOpKind::ExecSyncOutputTruncated,
+        CriOpKind::ExecSyncDrainTimeout,
     ];
 
     /// core の `OpName` へ渡す安定した操作名。
@@ -214,6 +226,10 @@ impl CriOpKind {
             CriOpKind::ExecConnRead => "cri.exec.conn_read",
             CriOpKind::ExecConnWrite => "cri.exec.conn_write",
             CriOpKind::ReopenContainerLog => "cri.reopen_container_log",
+            CriOpKind::ExecSync => "cri.exec_sync",
+            CriOpKind::ExecSyncTimeout => "cri.exec_sync.timeout",
+            CriOpKind::ExecSyncOutputTruncated => "cri.exec_sync.output_truncated",
+            CriOpKind::ExecSyncDrainTimeout => "cri.exec_sync.drain_timeout",
         }
     }
 }
@@ -577,19 +593,23 @@ mod tests {
             CriOpKind::ExecConnRead => 38,
             CriOpKind::ExecConnWrite => 39,
             CriOpKind::ReopenContainerLog => 40,
+            CriOpKind::ExecSync => 41,
+            CriOpKind::ExecSyncTimeout => 42,
+            CriOpKind::ExecSyncOutputTruncated => 43,
+            CriOpKind::ExecSyncDrainTimeout => 44,
         }
     }
 
     /// REPAIR-4・CRI-6（#4380）: `ALL` は全種別を宣言順に過不足なく持ち、`as_str` が重複しない。
     #[test]
     fn repair4_4380_cri_op_kind_all_is_exhaustive() {
-        assert_eq!(CriOpKind::ALL.len(), 41);
+        assert_eq!(CriOpKind::ALL.len(), 45);
         for (i, kind) in CriOpKind::ALL.iter().enumerate() {
             assert_eq!(ordinal(*kind), i, "{kind:?} is out of place in ALL");
         }
         let names: std::collections::BTreeSet<&str> =
             CriOpKind::ALL.iter().map(|k| k.as_str()).collect();
-        assert_eq!(names.len(), 41);
+        assert_eq!(names.len(), 45);
     }
 
     /// REPAIR-4・CRI-3（#2966）: HTTP 状態から区分への写像（境界値）と語彙の健全性。
@@ -683,6 +703,16 @@ mod tests {
         assert_eq!(CriOpKind::ImageStatus.as_str(), "cri.image_status");
         assert_eq!(CriOpKind::PullImage.as_str(), "cri.pull_image");
         assert_eq!(CriOpKind::RemoveImage.as_str(), "cri.remove_image");
+        assert_eq!(CriOpKind::ExecSync.as_str(), "cri.exec_sync");
+        assert_eq!(CriOpKind::ExecSyncTimeout.as_str(), "cri.exec_sync.timeout");
+        assert_eq!(
+            CriOpKind::ExecSyncOutputTruncated.as_str(),
+            "cri.exec_sync.output_truncated"
+        );
+        assert_eq!(
+            CriOpKind::ExecSyncDrainTimeout.as_str(),
+            "cri.exec_sync.drain_timeout"
+        );
     }
 
     /// REPAIR-4: 操作名は core の `OpName::new` と同じ規則に収まる（cri は core に依存できないため

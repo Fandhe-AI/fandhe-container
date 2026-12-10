@@ -69,11 +69,15 @@ use crate::runtime::v1::{
     self, ContainerState as CriContainerState, PodSandboxConfig, PodSandboxState,
     runtime_service_server::RuntimeService,
 };
-use crate::streaming::exec::MSG_EXEC_INSTANCE_NOT_CREATED_ONE;
+use crate::streaming::exec::{ExecLaunch, ExecStreamLauncher, MSG_EXEC_INSTANCE_NOT_CREATED_ONE};
+use crate::streaming::exec_sync::{
+    ExecSyncDeadlines, MAX_EXEC_SYNC_SESSIONS, normalize_exec_sync_timeout,
+    record_exec_sync_events, run_exec_sync,
+};
 use crate::streaming::port_forward::PortForwardNetwork;
 use crate::streaming::{
-    StreamKind, StreamRequest, StreamingUrlIssuer, validate_attach_request, validate_exec_request,
-    validate_port_forward_request,
+    StreamKind, StreamRequest, StreamingUrlIssuer, validate_attach_request, validate_exec_command,
+    validate_exec_request, validate_port_forward_request,
 };
 use config_limits::BoundedConfig;
 use container::{
@@ -296,6 +300,16 @@ pub struct CriRuntimeService {
     record_store: Option<Arc<dyn RecordStore>>,
     /// ストリーミング URL の発行口（TASK-63.1・#679・CRI-6）。`None` のとき `Exec`・`Attach`・`PortForward` は `UNIMPLEMENTED`。
     streaming: Option<Arc<StreamingUrlIssuer>>,
+    /// `ExecSync` の起動役（CRI-2・CRI-6）。`None` のとき `ExecSync` は `UNIMPLEMENTED`。
+    exec_sync: Option<ExecSyncBinding>,
+    /// 実行中の `ExecSync` の件数（[`MAX_EXEC_SYNC_SESSIONS`] まで）。
+    exec_syncs_inflight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// `ExecSync` の注入（起動役と、起動役が相対の `argv[0]` を受けるか）。
+struct ExecSyncBinding {
+    launcher: Arc<dyn ExecStreamLauncher>,
+    accepts_relative_command: bool,
 }
 
 /// kubelet の `kubeRuntimeAPIVersion`。`Version` の応答の `version` はこれと完全一致が必須
@@ -498,22 +512,22 @@ const CONTAINER_LOG_REOPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// `UNAVAILABLE` で断る（スレッドを積み上げない）。supervisor 側の枠は 1 コンテナにつき 1 件。
 pub const MAX_CONTAINER_LOG_REOPENS: usize = 4;
 
-/// `ReopenContainerLog` の処理スレッドの枠（Drop で返す）。
-struct ReopenSlot(Arc<std::sync::atomic::AtomicUsize>);
+/// 同時実行の枠（`ReopenContainerLog`・`ExecSync`）。`max` 件まで待たずに取り、Drop で返す。
+struct InflightSlot(Arc<std::sync::atomic::AtomicUsize>);
 
-impl ReopenSlot {
-    fn acquire(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+impl InflightSlot {
+    fn acquire(counter: &Arc<std::sync::atomic::AtomicUsize>, max: usize) -> Option<Self> {
         use std::sync::atomic::Ordering;
         counter
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_CONTAINER_LOG_REOPENS).then_some(n + 1)
+                (n < max).then_some(n + 1)
             })
             .ok()
             .map(|_| Self(Arc::clone(counter)))
     }
 }
 
-impl Drop for ReopenSlot {
+impl Drop for InflightSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
@@ -2047,6 +2061,8 @@ impl CriRuntimeService {
             pod_cidrs: Mutex::new(None),
             record_store: None,
             streaming: None,
+            exec_sync: None,
+            exec_syncs_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -2132,6 +2148,22 @@ impl CriRuntimeService {
         self
     }
 
+    /// `ExecSync` の起動役を差す（CRI-2・CRI-6）。呼ばなければ `UNIMPLEMENTED`。
+    ///
+    /// `accepts_relative_command` は起動役がコンテナの `PATH` で `argv[0]` を解決できるときだけ真にする
+    /// （偽なら相対の `argv[0]` を `INVALID_ARGUMENT` で断る。Exec の URL 発行と同じ規則）。
+    pub fn with_exec_sync(
+        mut self,
+        launcher: Arc<dyn ExecStreamLauncher>,
+        accepts_relative_command: bool,
+    ) -> Self {
+        self.exec_sync = Some(ExecSyncBinding {
+            launcher,
+            accepts_relative_command,
+        });
+        self
+    }
+
     /// `ReopenContainerLog` の注入口を差す（CRI-2・SUP-7・PLUG-1）。呼ばなければ `UNIMPLEMENTED`。
     pub fn with_log_reopener(mut self, reopener: Arc<dyn ContainerLogReopener>) -> Self {
         self.log_reopener = Some(reopener);
@@ -2189,9 +2221,10 @@ impl CriRuntimeService {
         // 同時実行の枠は、先行する状態照会の前に取る。照会の処理スレッドと開き直しの処理スレッドの両方が枠を持ち、
         // どちらも実際に終わるまで返さない（期限で RPC が戻っても、止まりうるスレッドは枠 1 件あたり最大 2 本で有界。REPAIR-5）。
         let slot = Arc::new(
-            ReopenSlot::acquire(&self.log_reopens_inflight).ok_or_else(|| {
-                CriError::unavailable("too many container log reopens are in progress")
-            })?,
+            InflightSlot::acquire(&self.log_reopens_inflight, MAX_CONTAINER_LOG_REOPENS)
+                .ok_or_else(|| {
+                    CriError::unavailable("too many container log reopens are in progress")
+                })?,
         );
         // 自然終了を先に取り込む（`ContainerStatus` と同じ）。終了した supervisor の制御ソケットへ接続して
         // `UNAVAILABLE` になる代わりに、running でないことを `FAILED_PRECONDITION` で返す（#4652）。
@@ -4446,22 +4479,30 @@ impl CriRuntimeService {
     /// 基準になる。実行層の結線が無い（スタブ）ときは `None`。読めなければ RPC を失敗させ URL を発行しない
     /// （fail-closed）。期限は URL 発行には長すぎる `runtime_timeout` ではなく、状態を 1 回読むための
     /// `exit_observe_timeout` を使う（REPAIR-5）。メッセージにコンテナ ID・識別子を含めない。
-    async fn exec_instance_at_issue(&self, container_id: &str) -> Result<Option<u64>, CriError> {
+    /// `hold`（同時数の枠など）は照会の処理スレッドへ移し、期限で戻った後もスレッドが終わるまで保持する。
+    async fn exec_instance_at_issue<H: Send + 'static>(
+        &self,
+        container_id: &str,
+        hold: H,
+    ) -> Result<Option<u64>, CriError> {
         let Some(binding) = &self.runtime else {
             return Ok(None);
         };
         let adapter = binding.adapter.clone();
         let id = container_id.to_owned();
-        let status = run_bounded(self.exit_observe_timeout, move || adapter.state(&id))
-            .await?
-            .map_err(|e| {
-                // 実行層のメッセージは通さず、既存の語彙に揃える（ID・内部の文言を出さない）。
-                if e.code() == CriErrorCode::NotFound {
-                    CriError::not_found("container not found")
-                } else {
-                    e
-                }
-            })?;
+        let status = run_bounded(self.exit_observe_timeout, move || {
+            let _hold = hold;
+            adapter.state(&id)
+        })
+        .await?
+        .map_err(|e| {
+            // 実行層のメッセージは通さず、既存の語彙に揃える（ID・内部の文言を出さない）。
+            if e.code() == CriErrorCode::NotFound {
+                CriError::not_found("container not found")
+            } else {
+                e
+            }
+        })?;
         Ok(status.instance)
     }
 
@@ -4472,7 +4513,7 @@ impl CriRuntimeService {
         // 起動役が受けない tty・相対 argv[0] は URL の発行前に断る（#3761・REPAIR-3）。
         issuer.require_exec_options(req.tty, &req.cmd)?;
         let recorded = self.container_create_instance(&req.container_id)?;
-        let instance = self.exec_instance_at_issue(&req.container_id).await?;
+        let instance = self.exec_instance_at_issue(&req.container_id, ()).await?;
         // create 時の値と発行時の値が違う（CRI の外で作り直された）、または記録に値が無い（旧版の記録・
         // write-ahead 段階で落ちた記録）のに現在値がある場合は、URL を発行しない（fail-closed。#4322・SEC-1）。
         if !instance_matches(recorded, instance) {
@@ -4485,6 +4526,84 @@ impl CriRuntimeService {
             instance,
         })?;
         Ok(v1::ExecResponse { url })
+    }
+
+    /// `ExecSync` の本体（CRI-2・CRI-6・REPAIR-5。方式は `docs/design/cri-streaming-server.md`「ExecSync」）。
+    ///
+    /// 順序: 注入の有無 → 入力（timeout・ID・cmd）→ `argv[0]` → 記録なしは `NOT_FOUND` → running でなければ
+    /// `FAILED_PRECONDITION` → 同時数の枠 → create 時と現在のインスタンスの照合（#4322・#4286）→ 起動。
+    /// 枠は実行層への状態照会の前に取り、照会の処理スレッドが実際に終わるまで持つ（照会が止まっても
+    /// スレッドは枠の数で有界。REPAIR-5）。エラー文は固定で argv・ID・出力を含めない。
+    /// 期限切れ・切り詰め・流し切りの期限切れは別の行で数える（[`record_exec_sync_events`]。REPAIR-4）。
+    async fn exec_sync_impl(
+        &self,
+        req: v1::ExecSyncRequest,
+    ) -> Result<v1::ExecSyncResponse, CriError> {
+        let binding = self
+            .exec_sync
+            .as_ref()
+            .ok_or_else(|| CriError::unimplemented("exec_sync"))?;
+        let command = normalize_exec_sync_timeout(req.timeout)?;
+        validate_exec_command(
+            &req.container_id,
+            &req.cmd,
+            binding.accepts_relative_command,
+        )?;
+        let recorded = self.running_container_instance(&req.container_id)?;
+        let slot = Arc::new(
+            InflightSlot::acquire(&self.exec_syncs_inflight, MAX_EXEC_SYNC_SESSIONS).ok_or_else(
+                || CriError::resource_exhausted("too many exec sync sessions are in progress"),
+            )?,
+        );
+        let instance = self
+            .exec_instance_at_issue(&req.container_id, Arc::clone(&slot))
+            .await?;
+        if !instance_matches(recorded, instance) {
+            return Err(CriError::failed_precondition(
+                MSG_EXEC_INSTANCE_NOT_CREATED_ONE,
+            ));
+        }
+        let launch = ExecLaunch {
+            container_id: req.container_id,
+            cmd: req.cmd,
+            tty: false,
+            stdin: false,
+            stdout: true,
+            stderr: true,
+            instance,
+        };
+        let started = std::time::Instant::now();
+        let result = run_exec_sync(
+            binding.launcher.as_ref(),
+            launch,
+            ExecSyncDeadlines::new(command),
+        )
+        .await;
+        record_exec_sync_events(self.recorder.as_ref(), &result, started.elapsed());
+        let out = result?;
+        drop(slot);
+        Ok(v1::ExecSyncResponse {
+            stdout: out.stdout,
+            stderr: out.stderr,
+            exit_code: out.exit_code,
+        })
+    }
+
+    /// 記録が running であることを確かめ、create 時のインスタンス識別子を返す。記録なしは `NOT_FOUND`、
+    /// running でなければ `FAILED_PRECONDITION`。
+    fn running_container_instance(&self, container_id: &str) -> Result<Option<u64>, CriError> {
+        let registry = self
+            .registry
+            .lock()
+            .map_err(|_| CriError::internal("sandbox registry is unavailable"))?;
+        let record = registry
+            .containers
+            .get(container_id)
+            .ok_or_else(|| CriError::not_found("container not found"))?;
+        if record.state != ContainerState::Running {
+            return Err(CriError::failed_precondition("container is not running"));
+        }
+        Ok(record.instance)
     }
 
     /// `Attach` の本体（CRI-6・TASK-63.3・CRI-2 の D7）。running で、要求がコンテナの構成と
@@ -5256,13 +5375,19 @@ impl RuntimeService for CriRuntimeService {
         timer.finish_with(&result);
         result.map(Response::new)
     }
-    /// 未実装。実装するときは Exec と同じく、要求の受理時にインスタンスを記録し、起動時に
-    /// `instance_matches` で照合すること（#4286・CRI-5・SEC-1・CORE-1）。
+    /// コンテナの中でコマンドを終わりまで動かし、出力と終了コードを返す（`with_exec_sync` 注入時のみ。
+    /// 未注入は `UNIMPLEMENTED`。CRI-2・CRI-6）。入口から応答の確定までを `cri.exec_sync` で数える（REPAIR-4）。
     async fn exec_sync(
         &self,
-        _request: Request<v1::ExecSyncRequest>,
+        request: Request<v1::ExecSyncRequest>,
     ) -> Result<Response<v1::ExecSyncResponse>, Status> {
-        Err(CriError::unimplemented("exec_sync").into())
+        let timer = CriOpTimer::start(self.recorder.as_ref(), CriOpKind::ExecSync);
+        let result = self
+            .exec_sync_impl(request.into_inner())
+            .await
+            .map_err(Status::from);
+        timer.finish_with(&result);
+        result.map(Response::new)
     }
     /// ストリーミング URL を返す（`with_streaming` 注入時の結線済みの種別のみ。未注入・未結線は `UNIMPLEMENTED`。CRI-6・TASK-63.1・#3753）。
     async fn exec(
@@ -7849,5 +7974,166 @@ mod tests {
             writer.join().unwrap();
         });
         assert!(list_c(&svc, None).unwrap().is_empty());
+    }
+
+    /// 呼ばれた回数を数え、終了しない（drop で止まる）session を返す偽の起動役。
+    struct PendingLauncher(Arc<AtomicUsize>);
+    impl ExecStreamLauncher for PendingLauncher {
+        fn launch(
+            &self,
+            _req: ExecLaunch,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<Output = Result<crate::streaming::exec::ExecSession, CriError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn exec_sync_svc(calls: &Arc<AtomicUsize>, relative: bool) -> CriRuntimeService {
+        CriRuntimeService::new()
+            .with_exec_sync(Arc::new(PendingLauncher(Arc::clone(calls))), relative)
+    }
+
+    fn exec_sync_req(id: &str, cmd: &[&str], timeout: i64) -> v1::ExecSyncRequest {
+        v1::ExecSyncRequest {
+            container_id: id.into(),
+            cmd: cmd.iter().map(|s| (*s).to_owned()).collect(),
+            timeout,
+        }
+    }
+
+    /// CRI-2・CRI-6: 起動役の注入が無ければ、要求の中身に依らず `UNIMPLEMENTED`。
+    #[tokio::test]
+    async fn cri6_5361_exec_sync_without_launcher_is_unimplemented() {
+        let svc = CriRuntimeService::new();
+        let e = svc
+            .exec_sync_impl(exec_sync_req("", &[], -1))
+            .await
+            .expect_err("err");
+        assert_eq!(e.code(), CriErrorCode::Unimplemented);
+    }
+
+    /// CRI-2・CRI-6・SEC-1・#5361: 検査の順は 入力 → `argv[0]` → NOT_FOUND → not running。どの段も起動役を呼ばず、
+    /// 文に argv・ID を含めない。
+    #[tokio::test]
+    async fn cri6_5361_exec_sync_check_order_and_codes() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let svc = exec_sync_svc(&calls, false);
+        let sb = run_id(&svc);
+        let created = create(&svc, &sb, Some(container_config("c", 0))).unwrap();
+        let unknown = "f".repeat(64);
+        let cases: [(v1::ExecSyncRequest, CriErrorCode, &str); 5] = [
+            // 負の timeout は、空の cmd・相対の argv[0]・未知の ID より先に断る。
+            (
+                exec_sync_req(&unknown, &[], -1),
+                CriErrorCode::InvalidArgument,
+                "timeout must not be negative",
+            ),
+            (
+                exec_sync_req(&unknown, &[], 0),
+                CriErrorCode::InvalidArgument,
+                "cmd is required",
+            ),
+            // 相対の argv[0] は NOT_FOUND より先。
+            (
+                exec_sync_req(&unknown, &["secret-cmd", "secret-arg"], 0),
+                CriErrorCode::InvalidArgument,
+                "exec command must be an absolute path",
+            ),
+            (
+                exec_sync_req(&unknown, &["/bin/secret-cmd"], 0),
+                CriErrorCode::NotFound,
+                "container not found",
+            ),
+            (
+                exec_sync_req(&created, &["/bin/secret-cmd"], 0),
+                CriErrorCode::FailedPrecondition,
+                "container is not running",
+            ),
+        ];
+        for (req, code, msg) in cases {
+            let e = svc.exec_sync_impl(req).await.expect_err("err");
+            assert_eq!((e.code(), e.message()), (code, msg));
+            assert!(!e.message().contains("secret"));
+            assert!(!e.message().contains(&unknown) && !e.message().contains(&created));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// CRI-6・REPAIR-4・#5362: RPC の入口から結果の確定までを `cri.exec_sync` で 1 件数え、ID を含めない。
+    #[tokio::test]
+    async fn repair4_5362_exec_sync_rpc_is_recorded() {
+        let collect = Arc::new(Collect::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let svc = CriRuntimeService::with_recorder(collect.clone())
+            .with_exec_sync(Arc::new(PendingLauncher(Arc::clone(&calls))), false);
+        let st = svc
+            .exec_sync(Request::new(exec_sync_req(
+                &"f".repeat(64),
+                &["/bin/true"],
+                0,
+            )))
+            .await
+            .expect_err("err");
+        assert_eq!(st.code(), Code::NotFound);
+        assert_eq!(
+            collect.outcomes(),
+            vec![(CriOpKind::ExecSync, CriOpOutcome::Failure, Code::NotFound)]
+        );
+    }
+
+    /// CRI-6・REPAIR-5・#5361: 同時に 16 件まで起動し、17 件目は起動役を呼ばずに `RESOURCE_EXHAUSTED`。
+    /// 実行中の 1 件が終われば（取り消し）枠が戻る。
+    #[tokio::test]
+    async fn repair5_5361_exec_sync_concurrency_limit_is_16() {
+        assert_eq!(MAX_EXEC_SYNC_SESSIONS, 16);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let svc = Arc::new(exec_sync_svc(&calls, false));
+        let sb = run_id(&svc);
+        let id = create(&svc, &sb, Some(container_config("c", 0))).unwrap();
+        start(&svc, &id).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_EXEC_SYNC_SESSIONS {
+            let (svc, id) = (Arc::clone(&svc), id.clone());
+            held.push(tokio::spawn(async move {
+                svc.exec_sync_impl(exec_sync_req(&id, &["/bin/true"], 0))
+                    .await
+            }));
+        }
+        while calls.load(std::sync::atomic::Ordering::SeqCst) < MAX_EXEC_SYNC_SESSIONS {
+            tokio::task::yield_now().await;
+        }
+        let e = svc
+            .exec_sync_impl(exec_sync_req(&id, &["/bin/true"], 0))
+            .await
+            .expect_err("err");
+        assert_eq!(
+            (e.code(), e.message()),
+            (
+                CriErrorCode::ResourceExhausted,
+                "too many exec sync sessions are in progress"
+            )
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 16);
+        let first = held.remove(0);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let (svc2, id2) = (Arc::clone(&svc), id.clone());
+        let again = tokio::spawn(async move {
+            svc2.exec_sync_impl(exec_sync_req(&id2, &["/bin/true"], 0))
+                .await
+        });
+        while calls.load(std::sync::atomic::Ordering::SeqCst) < 17 {
+            tokio::task::yield_now().await;
+        }
+        again.abort();
+        for h in held {
+            h.abort();
+        }
     }
 }

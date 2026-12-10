@@ -66,6 +66,8 @@ pub enum OciOpKind {
     RecoverPendingDeletion,
     /// クラッシュで残った pull のリース・ステージングの回収 GC（走査・リース解放・削除の全体。一部の削除失敗は失敗として記録する。TASK-183.11.2・OCI-7・#852）。
     RecoverStalePulls,
+    /// 参照の無い展開済み rootfs の回収（名前の付け替え・退避済みの木の削除の全体。一部の失敗は失敗として記録する。#5395・OCI-7）。
+    ReclaimRootfs,
 }
 
 impl OciOpKind {
@@ -94,6 +96,7 @@ impl OciOpKind {
             OciOpKind::TagImage => "oci.image.tag",
             OciOpKind::RecoverPendingDeletion => "oci.image.gc_recover",
             OciOpKind::RecoverStalePulls => "oci.pull.gc_recover",
+            OciOpKind::ReclaimRootfs => "oci.rootfs.reclaim",
         }
     }
 }

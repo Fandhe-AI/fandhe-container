@@ -99,6 +99,21 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   削除は先に回収用の名前へ rename してから行い、途中のクラッシュは孤児の回収で拾う
 - **公開前の保持**: oci の `PullSession::ensure_rootfs` は照合・公開の前に config へこの pull のリースを付け、manifest の登録まで木を守る。
   同じ config の blob のトークンの解放（`release_leased`・再利用の Absent）では外さず、publish・abort だけが外す（`PullSession` の `rootfs_held`）
+- **回収の手順**（oci の `ImageStore::reclaim_unused_rootfs`）: `rootfs/sha256/<config-hex>` は、登録済み manifest の config か pull のリースがある config なら生きている
+  - 直列: 回収の全体を root 直下の `@reclaim-lock` の排他で 1 本ずつにする。取れなければ何もせずに返し、次の回収で拾う。
+    ロックの順は `@reclaim-lock` ＞ `@lock`（`@lock` を持ったまま取らない）
+  - 名前を外す: ストアのロックの中で、生きていないディレクトリだけを `rootfs/reclaim/<hex>` へ rename する。symlink・ファイル・hex でない名前は動かさない。
+    在庫に無い manifest を指すコンテナ参照が残る間は外さない
+  - 永続化: 消し始める前に `sha256/`・`rootfs/`・`reclaim/` を sync する。直列のため、この sync の後に `reclaim/` へ未同期の名前が増えることは無い
+  - 消す: ロックの外で `reclaim/` の直下だけを、symlink を辿らずマウントを越えずに消す。途中で落ちた残骸と消せなかったものは次の回収で再試行する
+  - rootless: エントリのディレクトリはホスト所有で、中の `rootfs/` だけが subuid 所有。呼び出し側は注入口へ、エントリの fd を親として固定名 `rootfs` を消す既存の helper（plugin-cri の `RemoveTarget::BundleRootfs`）を渡す。
+    `image rm`・`image prune` からの呼び出しと helper の配線は plugin-cri 側の別の作業
+  - 安全の前提（削除の安全のレビューで確かめた範囲）:
+    - 木を使う者は、manifest・pull のリース・コンテナ参照のどれかで守られてから木に触る。回収は `@create-gate` を見ないので、
+      overlay の create は「下位層を見つけてから参照を記録するまで」を `@lock` の中で行う
+    - `reclaim/` へ名前を足すのは `@reclaim-lock` を持つ回収だけ。`reclaim/` から `sha256/` へ戻す経路は作らない
+    - 削除は退避の sync の後に限り、sync が失敗したら消さない。木は再生成できるキャッシュとして扱う
+    - 非 Linux はパス起点で、同じ uid の差し替えまでは防がない。走査の上限を超えたら回収を止める（安全側）
 - 変わること: 現行の「core が所有する rootfs を別のコンテナと共有する構成は支援しない」は、下位層については共有が前提になる。消すのはイメージストア側だけにし、コンテナの delete は下位層に触れない
 
 ### rootless の user namespace での overlay

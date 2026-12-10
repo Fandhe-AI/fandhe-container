@@ -4478,22 +4478,30 @@ impl CriRuntimeService {
     /// 基準になる。実行層の結線が無い（スタブ）ときは `None`。読めなければ RPC を失敗させ URL を発行しない
     /// （fail-closed）。期限は URL 発行には長すぎる `runtime_timeout` ではなく、状態を 1 回読むための
     /// `exit_observe_timeout` を使う（REPAIR-5）。メッセージにコンテナ ID・識別子を含めない。
-    async fn exec_instance_at_issue(&self, container_id: &str) -> Result<Option<u64>, CriError> {
+    /// `hold`（同時数の枠など）は照会の処理スレッドへ移し、期限で戻った後もスレッドが終わるまで保持する。
+    async fn exec_instance_at_issue<H: Send + 'static>(
+        &self,
+        container_id: &str,
+        hold: H,
+    ) -> Result<Option<u64>, CriError> {
         let Some(binding) = &self.runtime else {
             return Ok(None);
         };
         let adapter = binding.adapter.clone();
         let id = container_id.to_owned();
-        let status = run_bounded(self.exit_observe_timeout, move || adapter.state(&id))
-            .await?
-            .map_err(|e| {
-                // 実行層のメッセージは通さず、既存の語彙に揃える（ID・内部の文言を出さない）。
-                if e.code() == CriErrorCode::NotFound {
-                    CriError::not_found("container not found")
-                } else {
-                    e
-                }
-            })?;
+        let status = run_bounded(self.exit_observe_timeout, move || {
+            let _hold = hold;
+            adapter.state(&id)
+        })
+        .await?
+        .map_err(|e| {
+            // 実行層のメッセージは通さず、既存の語彙に揃える（ID・内部の文言を出さない）。
+            if e.code() == CriErrorCode::NotFound {
+                CriError::not_found("container not found")
+            } else {
+                e
+            }
+        })?;
         Ok(status.instance)
     }
 
@@ -4504,7 +4512,7 @@ impl CriRuntimeService {
         // 起動役が受けない tty・相対 argv[0] は URL の発行前に断る（#3761・REPAIR-3）。
         issuer.require_exec_options(req.tty, &req.cmd)?;
         let recorded = self.container_create_instance(&req.container_id)?;
-        let instance = self.exec_instance_at_issue(&req.container_id).await?;
+        let instance = self.exec_instance_at_issue(&req.container_id, ()).await?;
         // create 時の値と発行時の値が違う（CRI の外で作り直された）、または記録に値が無い（旧版の記録・
         // write-ahead 段階で落ちた記録）のに現在値がある場合は、URL を発行しない（fail-closed。#4322・SEC-1）。
         if !instance_matches(recorded, instance) {
@@ -4522,8 +4530,10 @@ impl CriRuntimeService {
     /// `ExecSync` の本体（CRI-2・CRI-6・REPAIR-5。方式は `docs/design/cri-streaming-server.md`「ExecSync」）。
     ///
     /// 順序: 注入の有無 → 入力（timeout・ID・cmd）→ `argv[0]` → 記録なしは `NOT_FOUND` → running でなければ
-    /// `FAILED_PRECONDITION` → create 時と現在のインスタンスの照合（#4322・#4286）→ 同時数の枠 → 起動。
-    /// 枠は照合の後に取り、断られる要求で枠を使わない。エラー文は固定で argv・ID・出力を含めない。
+    /// `FAILED_PRECONDITION` → 同時数の枠 → create 時と現在のインスタンスの照合（#4322・#4286）→ 起動。
+    /// 枠は実行層への状態照会の前に取り、照会の処理スレッドが実際に終わるまで持つ（照会が止まっても
+    /// スレッドは枠の数で有界。REPAIR-5）。エラー文は固定で argv・ID・出力を含めない。
+    /// 計装は #5362 で足す。Linux の結線（#5363）は #5362 の後。
     async fn exec_sync_impl(
         &self,
         req: v1::ExecSyncRequest,
@@ -4539,16 +4549,19 @@ impl CriRuntimeService {
             binding.accepts_relative_command,
         )?;
         let recorded = self.running_container_instance(&req.container_id)?;
-        let instance = self.exec_instance_at_issue(&req.container_id).await?;
+        let slot = Arc::new(
+            InflightSlot::acquire(&self.exec_syncs_inflight, MAX_EXEC_SYNC_SESSIONS).ok_or_else(
+                || CriError::resource_exhausted("too many exec sync sessions are in progress"),
+            )?,
+        );
+        let instance = self
+            .exec_instance_at_issue(&req.container_id, Arc::clone(&slot))
+            .await?;
         if !instance_matches(recorded, instance) {
             return Err(CriError::failed_precondition(
                 MSG_EXEC_INSTANCE_NOT_CREATED_ONE,
             ));
         }
-        let _slot = InflightSlot::acquire(&self.exec_syncs_inflight, MAX_EXEC_SYNC_SESSIONS)
-            .ok_or_else(|| {
-                CriError::resource_exhausted("too many exec sync sessions are in progress")
-            })?;
         let launch = ExecLaunch {
             container_id: req.container_id,
             cmd: req.cmd,
@@ -4564,6 +4577,7 @@ impl CriRuntimeService {
             ExecSyncDeadlines::new(command),
         )
         .await?;
+        drop(slot);
         Ok(v1::ExecSyncResponse {
             stdout: out.stdout,
             stderr: out.stderr,
@@ -5358,7 +5372,7 @@ impl RuntimeService for CriRuntimeService {
         result.map(Response::new)
     }
     /// コンテナの中でコマンドを終わりまで動かし、出力と終了コードを返す（`with_exec_sync` 注入時のみ。
-    /// 未注入は `UNIMPLEMENTED`。CRI-2・CRI-6）。
+    /// 未注入は `UNIMPLEMENTED`。CRI-2・CRI-6）。成否・件数・遅延の計装（REPAIR-4）は #5362 で足す。
     async fn exec_sync(
         &self,
         request: Request<v1::ExecSyncRequest>,

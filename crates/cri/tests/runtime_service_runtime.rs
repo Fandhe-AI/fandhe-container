@@ -4034,3 +4034,53 @@ async fn sec1_5361_exec_sync_rejects_not_running_and_recreated() {
     }
     assert!(launcher.0.lock().unwrap().is_empty());
 }
+
+/// REPAIR-5・#5361: `ExecSync` の枠は実行層への状態照会の前に取り、照会の処理スレッドが終わるまで持つ。`state` が
+/// 止まると照会は期限で戻るがスレッドは枠を持ち続け、16 件で埋まると 17 件目は照会を始めずに `RESOURCE_EXHAUSTED`。
+/// 照会が終わると枠が返る。
+#[tokio::test]
+async fn repair5_5361_exec_sync_state_queries_hold_the_slots() {
+    use fandhe_container_cri::streaming::exec_sync::MAX_EXEC_SYNC_SESSIONS;
+    let (mut h, launcher) = exec_sync_harness();
+    h.service = h
+        .service
+        .with_exit_observe_timeout(Duration::from_millis(100));
+    let sb = run_sandbox(&h.service).await;
+    let id = running_container(&h, &sb, "c").await;
+    h.runtime.hold_state.store(true, Ordering::SeqCst);
+    for _ in 0..MAX_EXEC_SYNC_SESSIONS {
+        let e = exec_sync(&h.service, &id)
+            .await
+            .expect_err("query times out");
+        assert_ne!(e.code(), Code::ResourceExhausted);
+    }
+    let queries = h.runtime.state_calls.load(Ordering::SeqCst);
+    let e = exec_sync(&h.service, &id)
+        .await
+        .expect_err("the slots are held by the stuck state queries");
+    assert_eq!(
+        (e.code(), e.message()),
+        (
+            Code::ResourceExhausted,
+            "too many exec sync sessions are in progress"
+        )
+    );
+    assert_eq!(
+        h.runtime.state_calls.load(Ordering::SeqCst),
+        queries,
+        "the rejected request must not start a query"
+    );
+    h.runtime.hold_state.store(false, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match exec_sync(&h.service, &id).await {
+            Ok(_) => break,
+            Err(e) => {
+                assert_eq!(e.code(), Code::ResourceExhausted);
+                assert!(Instant::now() < until, "the slots were not released");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+    assert_eq!(launcher.0.lock().unwrap().len(), 1);
+}

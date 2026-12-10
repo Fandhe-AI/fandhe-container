@@ -30,7 +30,7 @@ source "${SCRIPTS}/lib.sh"
 COUNT=10
 RUNS=3
 PROC="${NPM_CI_COMPARE_PROC_DIR:-/proc}"
-# 1 コンテナの期限。68 パッケージの npm ci は単独で十数秒の見込みで、10 並列でもその数倍に収まる想定。
+# 1 コンテナの期限。73 パッケージの npm ci は単独で十数秒の見込みで、10 並列でもその数倍に収まる想定。
 # 期限はその 10 倍ほどに取り、遅いだけのものを止まったと数えない。自己テストが縮める
 DEADLINE="${NPM_CI_COMPARE_DEADLINE:-300}"
 CLI_TIMEOUT="${NPM_CI_COMPARE_CLI_TIMEOUT:-60}"
@@ -424,7 +424,7 @@ jq -r 'def r: if . == null then "-" else . * 100 | round / 100 end;
      | tostring) + " |";
   "## npm ci in \(.count) containers at once: fandhe vs Docker", "",
   "Reference values on a CI virtual machine (GitHub-hosted ubuntu runner); no pass/fail. Median of \(.docker.runs | length) runs",
-  "(Docker first, then fandhe, each run). node \(.node), npm \(.npm); express 4.21.2 (68 packages, lockfile),",
+  "(Docker first, then fandhe, each run). node \(.node), npm \(.npm); express 4.22.3 (73 packages, lockfile),",
   "`npm ci --ignore-scripts` with a per-container cache.", "",
   "| | Docker | fandhe | fandhe / Docker |", "| ---- | ---- | ---- | ---- |",
   row("total_seconds"; "All containers done (s)"), row("memory_peak_mib"; "Memory peak (MiB)"),

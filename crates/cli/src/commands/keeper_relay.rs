@@ -5,7 +5,8 @@
 //! - 再送: 保持役が要求を受けていないと確かな `RelayError::NotSent` だけ、起動の確認から 1 回やり直す。
 //!   `Unknown`（実行の有無が不明）・`Replied`（plugin が実行した後の失敗を含む）は再送せず失敗で返す
 //! - 計測（REPAIR-4）: 起動の確認は `vm_keeper_ensure`、中継は試行ごとに `vm_keeper_relay.<種類>.<結果>` を 1 件、
-//!   コマンド全体は `start`・`kill` を 1 件記録する。要求の中身・ID は記録しない
+//!   コマンド全体は `start`・`kill` を 1 件記録する。応答の照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
+//! - 試験: 本番の入口は macOS だけ。本体 [`run_with`] は unix で組み、偽の保持役の socket で CLI の引数から通す
 //! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒が上限で、最大 2 試行。実 VM で未計測（#5322）
 //! - 未配線: create・delete・state・stop は従来どおり `plugin_backend::unavailable` で止まる
 //!   （設計は docs/design/macos-shared-vm.md「#2281 ③ の記録」）
@@ -34,6 +35,7 @@ use super::stop_delete::build_kill_request;
 /// 状態ルートの下の保持役の基準ディレクトリ名（`ContainerId` に使えない `@` で始め、状態ストアの一覧に混ざらない）。
 const KEEPER_DIR_NAME: &str = "@vm-keeper";
 /// CLI の実体と同じディレクトリに置く保持役の実行ファイル名（`PATH` は探さない）。
+#[cfg(target_os = "macos")]
 const KEEPER_FILE_NAME: &str = "fandhe-container-vm-keeper";
 /// 中継の試行回数の上限（初回 + `NotSent` のやり直し 1 回）。
 const RELAY_ATTEMPTS: u32 = 2;
@@ -48,26 +50,49 @@ enum Expect {
 }
 
 /// 本番入口の macOS の `start`（成功時は何も出さない。OCI の start 互換）。
+#[cfg(target_os = "macos")]
 pub(super) fn run_start(global: &GlobalArgs, args: &StartArgs) -> CliExit {
     run(global, LifecycleOp::Start, "start", || start_request(args))
 }
 
 /// 本番入口の macOS の `kill`（成功時は何も出さない。シグナルの語彙は Linux と同じ固定表）。
+#[cfg(target_os = "macos")]
 pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
     run(global, LifecycleOp::Kill, "kill", || kill_request(args))
 }
 
 /// 要求の構築から中継までを通し、計測を書き出して終了コードへ写す。要求が不正なら状態ルートも保持役も触らない。
+#[cfg(target_os = "macos")]
 fn run(
     global: &GlobalArgs,
     op: LifecycleOp,
     op_name: &str,
     build: impl FnOnce() -> Result<(RuntimeRequest, Expect), TraitError>,
 ) -> CliExit {
+    run_with(
+        global,
+        op,
+        op_name,
+        build,
+        super::plugin_backend::check_backend,
+        keeper_exe,
+    )
+}
+
+/// [`run`] の本体。plugin の検証と保持役の実行ファイルの解決だけを引数で受ける（試験は偽の保持役の socket で通す。
+/// plugin の検証は plugin_backend の試験が受け持つ）。
+fn run_with(
+    global: &GlobalArgs,
+    op: LifecycleOp,
+    op_name: &str,
+    build: impl FnOnce() -> Result<(RuntimeRequest, Expect), TraitError>,
+    check_backend: impl FnOnce(&GlobalArgs) -> Result<(), TraitError>,
+    keeper_exe: impl FnOnce() -> Result<PathBuf, TraitError>,
+) -> CliExit {
     let started = Instant::now();
     let recorder = OpRecorder::new();
     let result = build().and_then(|(req, expect)| {
-        super::plugin_backend::check_backend(global)?;
+        check_backend(global)?;
         let base = keeper_base(global)?;
         let client = KeeperClient::new(&base)?;
         let exe = keeper_exe()?;
@@ -149,6 +174,7 @@ fn keeper_base(global: &GlobalArgs) -> Result<PathBuf, TraitError> {
 
 /// CLI の実体と同じディレクトリの保持役の実行ファイル（`PATH`・環境変数による上書きは作らない。supervisor と同じ規則）。
 /// 無ければ `FAILED_PRECONDITION`。
+#[cfg(target_os = "macos")]
 fn keeper_exe() -> Result<PathBuf, TraitError> {
     let precondition = || {
         TraitError::new(
@@ -196,6 +222,7 @@ fn ensure_keeper(
 ///
 /// - 戻り値: 応答が要求と一致したときだけ `Ok`
 /// - エラー: 起動の確認の失敗はそのまま。中継の失敗は [`relay_failure`] で写す。応答の不一致は `Internal`
+/// - 記録: 試行ごとに `vm_keeper_relay.<種類>.<結果>` を 1 件。応答の不一致は `mismatch` の失敗で、`ok` に数えない
 fn relay_with_retry(
     req: &RuntimeRequest,
     expect: Expect,
@@ -207,17 +234,23 @@ fn relay_with_retry(
     loop {
         ensure()?;
         let started = Instant::now();
-        let outcome = relay(req);
+        let outcome = relay(req).map(|resp| check_reply(req, expect, resp));
         let label = match &outcome {
-            Ok(_) => "ok",
+            Ok(Ok(())) => "ok",
+            Ok(Err(_)) => "mismatch",
             Err(RelayError::NotSent(_)) => "not_sent",
             Err(RelayError::Unknown(_)) => "unknown",
             Err(RelayError::Replied(_)) => "replied",
         };
         let name = format!("vm_keeper_relay.{}.{label}", relay_kind(req));
-        record(recorder, &name, outcome.is_ok(), started.elapsed());
+        record(
+            recorder,
+            &name,
+            matches!(outcome, Ok(Ok(()))),
+            started.elapsed(),
+        );
         match outcome {
-            Ok(resp) => return check_reply(req, expect, resp),
+            Ok(checked) => return checked,
             Err(RelayError::NotSent(_)) if attempt < RELAY_ATTEMPTS => attempt += 1,
             Err(e) => return Err(relay_failure(e)),
         }
@@ -488,5 +521,343 @@ mod tests {
             ),
             bad
         );
+    }
+
+    /// 要求と食い違う応答は `mismatch` の失敗で記録し、`ok` の成功に数えない（MAC-4・REPAIR-4）。
+    #[test]
+    fn mac4_2281_mismatched_reply_is_recorded_as_failure() {
+        let recorder = OpRecorder::new();
+        let r = relay_with_retry(
+            &start("c1"),
+            Expect::Running,
+            &recorder,
+            || Ok(()),
+            |_| Ok(status("c2", RuntimeState::Running, None)),
+        );
+        assert_eq!(r.map_err(|e| e.code()), Err(ErrorCode::Internal));
+        assert_eq!(
+            names(&recorder),
+            [("vm_keeper_relay.start.mismatch".to_owned(), 0, 1)]
+        );
+    }
+
+    /// start の要求: `--audit-policy` は語彙外なら `INVALID_ARGUMENT`、語彙内でも保持役の経路で運べないため
+    /// `UNIMPLEMENTED`（黙って捨てない）。指定なしは start と稼働中の期待（MAC-4・SEC-4・CLI-1）。
+    #[test]
+    fn mac4_2281_start_request_rejects_audit_policy() {
+        let build = |policy: Option<&str>| {
+            start_request(&StartArgs {
+                id: "c1".to_owned(),
+                audit_policy: policy.map(str::to_owned),
+            })
+            .map_err(|e| (e.code(), e.message().to_owned()))
+        };
+        assert_eq!(
+            build(Some("bogus")).map_err(|e| e.0),
+            Err(ErrorCode::InvalidArgument)
+        );
+        for policy in ["best-effort", "strict"] {
+            assert_eq!(
+                build(Some(policy)),
+                Err((
+                    ErrorCode::Unimplemented,
+                    "start --audit-policy is not supported through the vm keeper yet".to_owned()
+                )),
+                "{policy}"
+            );
+        }
+        assert_eq!(build(None), Ok((start("c1"), Expect::Running)));
+    }
+
+    /// kill の要求: シグナルは Linux と同じ固定表（省略は SIGTERM）、送り先は init、停止の意図なし、
+    /// 応答はどの状態でも受ける。不正なシグナルは `INVALID_ARGUMENT`（MAC-4・CLI-1）。
+    #[test]
+    fn mac4_2281_kill_request_maps_signal_and_target() {
+        let build = |signal: Option<&str>| {
+            kill_request(&KillArgs {
+                id: "c1".to_owned(),
+                signal: signal.map(str::to_owned),
+            })
+        };
+        for (signal, want) in [(None, 15), (Some("KILL"), 9), (Some("SIGUSR1"), 10)] {
+            let body = KillBody {
+                id: rid("c1"),
+                signal: RuntimeSignal::new(want).expect("sig"),
+                target: RuntimeKillTarget::Init,
+                stop_intent: false,
+            };
+            assert_eq!(
+                build(signal),
+                Ok((RuntimeRequest::Kill(body), Expect::AnyState)),
+                "{signal:?}"
+            );
+        }
+        assert_eq!(
+            build(Some("BOGUS")).map_err(|e| e.code()),
+            Err(ErrorCode::InvalidArgument)
+        );
+    }
+
+    /// CLI の引数から本番の手順（[`run_with`]）を、`<--root>/@vm-keeper` の偽の保持役まで通す試験
+    /// （MAC-4・CLI-1・REPAIR-5・REPAIR-12）。
+    ///
+    /// - 差し替えるのは plugin の検証（信頼済みの plugin-macos が要る。検証は plugin_backend の試験が受け持つ）と、
+    ///   保持役の実行ファイル（印のファイルを書いて終了コード 5 で終わる sh。5 はロック競合の負けで、窓口は待ち続ける）
+    /// - 状態ルート・保持役の基準ディレクトリ・窓口・中継・応答の照合は本番と同じ
+    /// - socket は sun_path の上限（macOS は 104 バイト）に収めるため `/tmp` 直下に置く
+    mod keeper_socket {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread::JoinHandle;
+
+        use fandhe_container_plugin::{Frame, JsonLinesPeerAuthObserver, RpcTimeout, UdsListener};
+        use fandhe_container_supervisor::vm_keeper::protocol::{
+            Reason, Request, Response, encode_relay_reply,
+        };
+
+        use super::super::super::args::{parse_global, parse_kill, parse_start};
+        use super::*;
+        use crate::test_root::{TestRoot, test_root_at};
+
+        /// 偽の保持役の振る舞い。
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            /// status に `Ok`、中継に要求と同じ ID の状態を返す。
+            Answer,
+            /// 最初の status に答える前に listener を閉じて socket を消す（直後の中継は接続できず `NotSent`）。
+            /// 起動役の印を見てから同じパスへ bind し直し、以後は `Answer`。
+            GoneOnce,
+            /// 中継を読んだ後、応答せずに閉じる（`Unknown`）。
+            Hangup,
+        }
+
+        struct FakeKeeper {
+            stop: Arc<AtomicBool>,
+            thread: Option<JoinHandle<Vec<RuntimeRequest>>>,
+        }
+
+        impl FakeKeeper {
+            fn start(socket: PathBuf, marker: PathBuf, mode: Mode) -> Self {
+                let _ = std::fs::remove_file(&socket);
+                let listener = UdsListener::bind(&socket).expect("bind");
+                let stop = Arc::new(AtomicBool::new(false));
+                let flag = Arc::clone(&stop);
+                let thread =
+                    std::thread::spawn(move || serve(listener, &socket, &marker, mode, &flag));
+                Self {
+                    stop,
+                    thread: Some(thread),
+                }
+            }
+
+            /// 止めて、受けた中継の要求を受けた順に返す。
+            fn finish(mut self) -> Vec<RuntimeRequest> {
+                self.stop.store(true, Ordering::SeqCst);
+                let thread = self.thread.take().expect("thread");
+                thread.join().expect("fake keeper")
+            }
+        }
+
+        impl Drop for FakeKeeper {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+            }
+        }
+
+        /// 1 接続 1 要求で答える。受け付けの待ちを短く刻み、止める印を見て抜ける（有界）。
+        fn serve(
+            listener: UdsListener,
+            socket: &Path,
+            marker: &Path,
+            mode: Mode,
+            stop: &AtomicBool,
+        ) -> Vec<RuntimeRequest> {
+            let io = RpcTimeout::new(Duration::from_secs(5)).expect("timeout");
+            let mut listener = Some(listener);
+            let mut gone_once = mode == Mode::GoneOnce;
+            let mut got = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                let Some(l) = listener.as_ref() else {
+                    if marker.exists() {
+                        listener = Some(UdsListener::bind(socket).expect("rebind"));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    continue;
+                };
+                let accepted = l.accept(
+                    Duration::from_millis(50),
+                    &mut JsonLinesPeerAuthObserver::new(),
+                );
+                let Ok(mut s) = accepted else { continue };
+                let Ok(frame) = s.read_frame(io) else {
+                    continue;
+                };
+                let reply = match Request::decode(frame.payload()).expect("request") {
+                    Request::Status => {
+                        if std::mem::take(&mut gone_once) {
+                            listener = None;
+                            let _ = std::fs::remove_file(socket);
+                        }
+                        Response {
+                            reason: Reason::Ok,
+                            refcount: 0,
+                            keeper_pid: std::process::id(),
+                        }
+                        .encode()
+                    }
+                    Request::Relay(r) => {
+                        got.push(r.request.clone());
+                        if mode == Mode::Hangup {
+                            continue;
+                        }
+                        encode_relay_reply(r.id, &Ok(answer(&r.request))).expect("encode")
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                };
+                s.write_frame(&Frame::new(reply).expect("frame"), io)
+                    .expect("write");
+            }
+            got
+        }
+
+        /// start には稼働中、kill には停止済みを返す（plugin-macos の応答の形）。
+        fn answer(req: &RuntimeRequest) -> RuntimeResponse {
+            let (id, state, pid, exit_code) = match req {
+                RuntimeRequest::Start(IdBody { id }) => (
+                    id,
+                    RuntimeState::Running,
+                    std::num::NonZeroU32::new(42),
+                    None,
+                ),
+                RuntimeRequest::Kill(KillBody { id, .. }) => {
+                    (id, RuntimeState::Stopped, None, Some(137))
+                }
+                other => panic!("unexpected relay {other:?}"),
+            };
+            RuntimeResponse::Status(StatusBody {
+                id: id.clone(),
+                state,
+                pid,
+                exit_code,
+                instance: Some(1),
+            })
+        }
+
+        struct Scene {
+            dir: TestRoot,
+            exe: PathBuf,
+        }
+
+        impl Scene {
+            fn new(tag: &str) -> Self {
+                use std::os::unix::fs::PermissionsExt as _;
+                let dir = test_root_at(PathBuf::from(format!(
+                    "/tmp/fkr-{}-{tag}",
+                    std::process::id()
+                )));
+                let exe = dir.join("keeper.sh");
+                std::fs::write(&exe, "#!/bin/sh\necho x >> \"$0.spawned\"\nexit 5\n")
+                    .expect("script");
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))
+                    .expect("chmod");
+                Self { dir, exe }
+            }
+
+            /// 起動役が呼ばれた印（試験の実行ファイルが呼ばれるたびに 1 行足す）。
+            fn marker(&self) -> PathBuf {
+                self.dir.join("keeper.sh.spawned")
+            }
+
+            fn global(&self, rest: &[&str]) -> (GlobalArgs, Vec<std::ffi::OsString>) {
+                let mut argv = vec!["--root".into(), self.dir.join("s").into_os_string()];
+                argv.extend(rest.iter().map(Into::into));
+                parse_global(argv).expect("global args")
+            }
+
+            /// `start` / `kill` の引数を解析し、本番の手順で中継する。
+            fn run(&self, argv: &[&str]) -> CliExit {
+                let (global, rest) = self.global(argv);
+                let (cmd, args) = rest.split_first().expect("command");
+                let args = args.to_vec();
+                let exe = || Ok(self.exe.clone());
+                let backend = |_: &GlobalArgs| Ok(());
+                match cmd.to_str() {
+                    Some("start") => {
+                        let a = parse_start(args).expect("start args");
+                        let build = || start_request(&a);
+                        run_with(&global, LifecycleOp::Start, "start", build, backend, exe)
+                    }
+                    Some("kill") => {
+                        let a = parse_kill(args).expect("kill args");
+                        let build = || kill_request(&a);
+                        run_with(&global, LifecycleOp::Kill, "kill", build, backend, exe)
+                    }
+                    other => panic!("unexpected command {other:?}"),
+                }
+            }
+
+            fn keeper(&self, mode: Mode) -> FakeKeeper {
+                let (global, _) = self.global(&[]);
+                let base = keeper_base(&global).expect("keeper base");
+                let client = KeeperClient::new(&base).expect("client");
+                FakeKeeper::start(client.socket_path().to_path_buf(), self.marker(), mode)
+            }
+        }
+
+        fn kill_body(signal: u8) -> RuntimeRequest {
+            RuntimeRequest::Kill(KillBody {
+                id: rid("c1"),
+                signal: RuntimeSignal::new(signal).expect("sig"),
+                target: RuntimeKillTarget::Init,
+                stop_intent: false,
+            })
+        }
+
+        /// start と kill が 1 回ずつ保持役へ届き、成功（出力なし・終了コード 0）で終わる。起動役は呼ばない
+        /// （実行ファイルを置かないので、呼べば起動が同期で失敗して成功にならない）。
+        #[test]
+        fn mac4_cli1_2281_start_and_kill_reach_the_keeper() {
+            let mut scene = Scene::new("ok");
+            scene.exe = scene.dir.join("absent");
+            let keeper = scene.keeper(Mode::Answer);
+            assert!(matches!(scene.run(&["start", "c1"]), CliExit::Success));
+            assert!(matches!(
+                scene.run(&["kill", "c1", "KILL"]),
+                CliExit::Success
+            ));
+            assert_eq!(keeper.finish(), [start("c1"), kill_body(9)]);
+        }
+
+        /// 中継が `NotSent` なら起動の確認（起動役の呼び出しを含む）からやり直し、要求は 1 回だけ届く。
+        #[test]
+        fn mac4_cli1_2281_not_sent_retries_through_spawn() {
+            let scene = Scene::new("retry");
+            let keeper = scene.keeper(Mode::GoneOnce);
+            assert!(matches!(scene.run(&["kill", "c1"]), CliExit::Success));
+            assert_eq!(keeper.finish(), [kill_body(15)]);
+            let spawned = std::fs::read_to_string(scene.marker()).expect("marker");
+            assert_eq!(spawned, "x\n", "the keeper must be spawned once");
+        }
+
+        /// 応答の無い中継（`Unknown`）はやり直さず、実行されたかもしれないことを示して失敗する。
+        #[test]
+        fn mac4_cli1_2281_unknown_is_not_reexecuted() {
+            let scene = Scene::new("unknown");
+            let keeper = scene.keeper(Mode::Hangup);
+            let exit = scene.run(&["start", "c1"]);
+            assert_eq!(keeper.finish(), [start("c1")]);
+            let CliExit::Runtime(e) = exit else {
+                panic!("unknown relay must fail: {exit:?}");
+            };
+            assert_eq!(e.op(), LifecycleOp::Start);
+            assert!(
+                e.message().starts_with(
+                    "the vm keeper relay outcome is unknown; the request may have been executed: "
+                ),
+                "{}",
+                e.message()
+            );
+        }
     }
 }

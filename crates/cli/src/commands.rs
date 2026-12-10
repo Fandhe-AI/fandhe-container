@@ -75,8 +75,9 @@ mod image;
 mod image_refs;
 mod image_root;
 mod image_unpack;
-// macOS の start・kill の VM 保持役への中継（#2281・MAC-4）。本番の呼び出し元が macOS だけのため、試験も macOS で回す。
-#[cfg(all(target_os = "macos", feature = "plugin"))]
+// macOS の start・kill の VM 保持役への中継（#2281・MAC-4）。本番の呼び出し元は macOS だけ。試験は unix でも
+// 組み、Linux の PR の CI で回す（保持役の窓口は unix の UDS で、OS 固有の処理は本番入口の側にだけある）。
+#[cfg(all(feature = "plugin", any(target_os = "macos", all(test, unix))))]
 mod keeper_relay;
 mod kill_signal;
 mod list_logs;

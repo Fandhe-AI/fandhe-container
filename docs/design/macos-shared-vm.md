@@ -115,11 +115,12 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     - 保持役の実行ファイル: CLI の実体（`current_exe`）と同じディレクトリの `fandhe-container-vm-keeper`。`PATH` は探さない（supervisor の bin と同じ規則）。無ければ起動の前に `FAILED_PRECONDITION`（`the vm keeper executable is not installed next to the cli`）
     - やり直し: `NotSent` のときだけ、`ensure_running` からもう 1 回試す（合わせて 2 回）。`Unknown` は `the vm keeper relay outcome is unknown; the request may have been executed: <中継の文言>` に包み、元のコードのまま返す。`Replied` は保持役・plugin のコードと文言のまま返す。どちらも再実行しない
     - 応答の照合: 応答は `status` で、ID が要求と同じで、状態と pid・終了コードの組み合わせが core と同じ形であること。start は `running` だけを受ける。外れたら `INTERNAL`（`the vm keeper relay reply does not match the request`）にし、成功にしない
-    - 観測（REPAIR-4）: 既存の op ログ（`FANDHE_CONTAINER_OP_LOG`）に、`vm_keeper_ensure`、試行ごとの `vm_keeper_relay.<種類>.<結果>`（結果は `ok`・`not_sent`・`unknown`・`replied`）、コマンド全体の `start`・`kill` を記録する。要求の本体・ID・文言は記録しない。保持役の側の `vm_keeper_op` の行（上の「2 本目の中継」）はそのまま
+    - 観測（REPAIR-4）: 既存の op ログ（`FANDHE_CONTAINER_OP_LOG`）に、`vm_keeper_ensure`、試行ごとの `vm_keeper_relay.<種類>.<結果>`（結果は `ok`・`mismatch`・`not_sent`・`unknown`・`replied`。応答の照合に外れた試行は `mismatch` の失敗で、`ok` に数えない）、コマンド全体の `start`・`kill` を記録する。要求の本体・ID・文言は記録しない。保持役の側の `vm_keeper_op` の行（上の「2 本目の中継」）はそのまま
     - 期限（REPAIR-5）: 1 回の試行は `ensure_running` の 10 秒と中継の 15 秒が上限で、最大 2 回。配分は実 VM で未計測（#5322）
     - 対象外: `start --audit-policy` は保持役の経路で運べないため `UNIMPLEMENTED`（`start --audit-policy is not supported through the vm keeper yet`）。全プロセス宛ての kill は中継し、plugin-macos が `UNIMPLEMENTED` で断る（いまの `kill` に全プロセス宛ての指定は無い）。create・delete・state・stop は従来どおり `FAILED_PRECONDITION` で止まる
     - 現状の効き方: create を中継しないため、plugin-macos の中にコンテナが無く、本番の start・kill は plugin の `NOT_FOUND` を `Replied` で返す。所属の登録も無いため、保持役は猶予 30 秒の後に止まる。どちらも 3 本目で create と登録を入れて解ける
-    - 試験: `keeper_relay.rs` の単体試験（`NotSent` の 1 回のやり直し、2 回で止めること、`Unknown`・`Replied` を再送しないこと、起動の確認の失敗で中継しないこと、応答の ID・状態の照合）。偽の起動・中継で回し、実 VM と保持役の実プロセスは使わない
+    - 試験: `keeper_relay.rs` の単体試験（`NotSent` の 1 回のやり直し、2 回で止めること、`Unknown`・`Replied` を再送しないこと、起動の確認の失敗で中継しないこと、応答の ID・状態の照合と不一致の `mismatch` の記録、`start --audit-policy` と kill のシグナル・宛先の写像）。偽の起動・中継で回し、実 VM と保持役の実プロセスは使わない
+    - CLI からの通し（`keeper_relay.rs` の `tests::keeper_socket`）: 解析した CLI の引数から `run_with` を呼び、`<--root>/@vm-keeper` の socket で待つ偽の保持役へ start・kill を 1 回ずつ通す（届いた種類・ID・シグナル・宛先、終了コード）。`NotSent` は起動（偽の実行ファイル）を挟んだ 1 回のやり直し、`Unknown` は再送しないことも照合する。差し替えるのは plugin の検証（plugin_backend の試験が受け持つ）と保持役の実行ファイルだけ。実行ファイルを起動する試験にしないのは、信頼済みの plugin-macos（許可済みハッシュと ping）を用意する仕組みが cli の試験に無いため。保持役の窓口は unix の UDS のため、Linux の PR の CI でも回す
   - 別 issue: 書き込める rootfs の層、1 MiB を超える出力（#5305）、delete でのコンソールログの消去（#5327）、#5320・#5322・#5323・#5325・#5326・#5329・#5339・#5340・#5342・#5344。中継の期限の配分と、中継の実行中の待ちの長さは実 VM で未計測（#5322）
 
 ## 項目 2: VM 生成後にコンテナ単位の bind mount を届ける方法

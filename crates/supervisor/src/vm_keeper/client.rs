@@ -63,6 +63,11 @@ impl KeeperClient {
         Ok(Self { socket })
     }
 
+    /// 保持役の socket のパス（`base` 直下。保持役の bind 先と同じ）。
+    pub fn socket_path(&self) -> &Path {
+        &self.socket
+    }
+
     /// 1 要求を送る。接続・送受信・やり直しのすべてを `deadline` までに収める（REPAIR-5）。サーバーが期限直前の接続を
     /// 閉じる窓（`server::ACCEPT_SLICE` の doc）に当たると `Unavailable` になるため、残り時間があれば 1 回だけ新しい
     /// 接続でやり直す。やり直しは読むだけの `Status`・`State` と、要求の送信が完了する前の失敗（接続・書き込み）に限る。

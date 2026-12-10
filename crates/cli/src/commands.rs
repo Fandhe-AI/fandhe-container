@@ -642,7 +642,7 @@ pub fn run_to<I: IntoIterator<Item = OsString>>(args: I, stdout: &mut dyn Write)
         },
         #[cfg(all(target_os = "macos", feature = "plugin"))]
         Command::State => match parse_state(tail) {
-            Ok(a) => keeper_relay::run_state(&global, &a),
+            Ok(a) => keeper_relay::run_state(&global, &a, stdout),
             Err(_) => usage(),
         },
         #[cfg(not(all(target_os = "macos", feature = "plugin")))]

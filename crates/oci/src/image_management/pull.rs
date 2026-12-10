@@ -51,6 +51,7 @@
 //!   保存の順序は「リース解放の保存 → ステージング削除」で、保存に失敗したらテーブルを戻してステージングを消さずに返す。
 //!   公開の保存に失敗しても公開済みの blob は消さない。`system df` のステージング容量の集計は `usage` で行う。
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -473,6 +474,10 @@ fn open_blob_readonly(store: &ImageStore, hex: &str) -> Result<File, OciError> {
 pub struct PullSession<'a> {
     pub(super) store: &'a ImageStore,
     id: PullId,
+    /// [`PullSession::ensure_rootfs`] が展開済みの木の保持に付けた config のリース（OCI-7・#5395）。
+    /// blob のトークンとは別に持ち、`release_own` はこの digest のリースを外さない（publish・abort だけが外す）。
+    /// `ensure_rootfs` が `&self` のため内部可変（`PullSession` は `!Sync`。共有が要るなら Mutex へ替える）。
+    pub(super) rootfs_held: RefCell<BTreeSet<Digest>>,
     /// このセッション固有の識別子（`LeasedBlob` の発行元照合）。
     session: u64,
     /// 表示・fetcher への受け渡し用のパス（操作の起点には使わない。`pull_dir` が起点）。
@@ -823,6 +828,7 @@ impl ImageStore {
         Ok(PullSession {
             store: self,
             id,
+            rootfs_held: RefCell::new(BTreeSet::new()),
             session: SESSION_SEQ.fetch_add(1, Ordering::Relaxed),
             staging_dir: dir,
             pull_dir,
@@ -929,7 +935,7 @@ impl PullSession<'_> {
 
     /// 既存 blob を再利用する前に、自分の `PullId` のリースを排他下で登録する（OCI-7）。
     ///
-    /// 登録後にキャッシュ上の実体を調べ、通常ファイルでなければ自分のリースだけを外して
+    /// 登録後にキャッシュ上の実体を調べ、通常ファイルでなければ自分のリースだけを外して（[`Self::ensure_rootfs`] の保持中は残す）
     /// [`BlobReuse::Absent`] / [`BlobReuse::NotRegularFile`] を返す。
     ///
     /// 同じ digest のトークンが未解放のうちに再度呼ぶと `AlreadyExists`（1 リース = 1 トークン）。
@@ -1003,7 +1009,7 @@ impl PullSession<'_> {
         }
     }
 
-    /// 検証失敗などで再利用をやめるとき、トークンを消費して自分のリースだけを外す。
+    /// 検証失敗などで再利用をやめるとき、トークンを消費して自分のリースだけを外す（[`Self::ensure_rootfs`] の保持中は残す）。
     ///
     /// 別セッション・別ストアが発行したトークンは `PermissionDenied` で拒否し、テーブルを変えない。
     pub fn release_leased(&mut self, blob: LeasedBlob) -> Result<(), OciError> {
@@ -1027,7 +1033,12 @@ impl PullSession<'_> {
         self.release_own(&blob.digest)
     }
 
+    /// 自分のリースを外す。`ensure_rootfs` が木の保持に使っている digest は外さない
+    /// （`release_leased` と再利用の Absent・NotRegularFile・stat 失敗が通る共有の口）。
     fn release_own(&self, digest: &Digest) -> Result<(), OciError> {
+        if self.rootfs_held.borrow().contains(digest) {
+            return Ok(());
+        }
         let mut guard = self.store.lock()?;
         let before = guard.inventory_portion();
         guard.release_lease(digest, &self.id)?;

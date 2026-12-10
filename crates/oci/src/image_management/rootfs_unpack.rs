@@ -79,6 +79,9 @@ impl PullSession<'_> {
         }
         let record = UnpackRecord::new(config, options, descriptors);
         let root_owner = expected_root_owner_for(options, owner)?;
+        // 照合・公開の前に config へこの pull のリースを付け、manifest の登録まで木を回収から守る（OCI-7）。
+        // blob のトークンの解放では外れず、publish・abort が外す（`rootfs_held`）。
+        self.hold_rootfs(config).map_err(store)?;
         // layer の表現（圧縮 blob の digest・mediaType）だけ違うなら diff_ids が同じため展開物は同じ。
         // その場合は今回の descriptor で展開を検証するだけで（公開はしない）成功とする（OCI-1）。
         let mut verify_only = false;
@@ -148,6 +151,16 @@ impl PullSession<'_> {
         }
         self.sync_published_rootfs_dir(&rootfs_dir).map_err(store)
     }
+
+    /// config のリースを登録・永続化してから `rootfs_held` に載せる（登録は冪等。失敗時は何も載せない）。
+    fn hold_rootfs(&self, config: &Digest) -> Result<(), crate::error::OciError> {
+        let mut guard = self.store.lock()?;
+        let before = guard.inventory_portion();
+        guard.acquire_lease(config.clone(), self.id().clone())?;
+        guard.persist_inventory(before)?;
+        self.rootfs_held.borrow_mut().insert(config.clone());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -174,7 +187,10 @@ mod tests {
         use super::super::*;
         use super::fresh_dir;
         use crate::config::parse_image_config_rootfs;
-        use crate::image_management::{ImageStore, RECORD_FILE};
+        use crate::image_management::{
+            BlobReuse, ImageStore, ManifestComposition, PullId, PullPublishRequest, PullSession,
+            RECORD_FILE,
+        };
 
         fn sha256_digest(body: &[u8]) -> Digest {
             let hex: String = Sha256::digest(body)
@@ -261,6 +277,178 @@ mod tests {
             );
             assert_eq!(opened.get(), 1);
             session.abort().expect("abort");
+        }
+
+        /// 1 層の固定のイメージ（層の中身は `b"layer"`）。config・層の blob をキャッシュへ置く。
+        struct Hold {
+            root: crate::test_root::TestRoot,
+            owner: u32,
+            layer: Descriptor,
+            config: Digest,
+            rootfs: ImageRootFs,
+        }
+
+        impl Hold {
+            fn new(tag: &str) -> Self {
+                use std::os::unix::fs::PermissionsExt as _;
+                let root = fresh_dir("fc-oci-unpack", tag);
+                let owner = fs::metadata(&root).expect("meta").uid();
+                let blobs = root.join("blobs").join("sha256");
+                fs::create_dir_all(&blobs).expect("blobs");
+                let layer = Descriptor {
+                    media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                    digest: sha256_digest(b"layer"),
+                    size: 5,
+                    platform: None,
+                };
+                let config = sha256_digest(b"config");
+                for (d, body) in [(&layer.digest, &b"layer"[..]), (&config, &b"config"[..])] {
+                    let p = blobs.join(hex_of(d).expect("hex"));
+                    fs::write(&p, body).expect("blob");
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).expect("chmod");
+                }
+                let rootfs = rootfs_of(&[&layer.digest]);
+                Self {
+                    root,
+                    owner,
+                    layer,
+                    config,
+                    rootfs,
+                }
+            }
+
+            /// `ensure_rootfs` を 1 回呼ぶ（展開器は何もしない）。
+            fn ensure(&self, session: &PullSession<'_>) {
+                self.try_ensure(session, false).expect("ensure");
+            }
+
+            /// `fail` なら展開器が失敗する。
+            fn try_ensure(
+                &self,
+                session: &PullSession<'_>,
+                fail: bool,
+            ) -> Result<(), RootfsRecordError> {
+                let blob = self.root.join("blobs").join("sha256").join("layer-src");
+                fs::write(&blob, b"layer").expect("src");
+                let open_layer = |d: &Descriptor| {
+                    let file =
+                        fs::File::open(&blob).map_err(|_| RootfsRecordError::RecordMissing)?;
+                    VerifiedLayerBlob::from_file(file, &d.digest, d.size, self.owner)
+                        .map_err(RootfsRecordError::Extract)
+                };
+                let steps = RootfsUnpackSteps {
+                    check: &|| Ok(()),
+                    open_layer: &open_layer,
+                    before_unpack: &|| Ok(()),
+                    extract: &|_: &[ImageLayer<'_>], _: &ExtractRoot| {
+                        if fail {
+                            Err(RootfsRecordError::PublishFailed)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                };
+                let options = ExtractOptions::new();
+                let request = RootfsUnpackRequest {
+                    config: &self.config,
+                    layers: std::slice::from_ref(&self.layer),
+                    rootfs: &self.rootfs,
+                    options: &options,
+                    owner: self.owner,
+                };
+                session.ensure_rootfs(request, &steps)
+            }
+
+            fn leases(&self, store: &ImageStore) -> Vec<PullId> {
+                store
+                    .lock()
+                    .expect("lock")
+                    .blob_references(&self.config)
+                    .leases
+            }
+        }
+
+        /// OCI-7・#5395: 同じ config の blob トークンを解放しても、`ensure_rootfs` の保持のリースは残る。
+        /// abort で外れる。
+        #[test]
+        fn oci7_5395_rootfs_hold_survives_blob_token_release() {
+            let h = Hold::new("hold-token");
+            let store = ImageStore::open(&h.root).expect("open");
+            let mut session = store.begin_pull_generated().expect("pull");
+            let id = session.id().clone();
+            let BlobReuse::Leased(token) = session.lease_existing_blob(&h.config).expect("lease")
+            else {
+                panic!("expected Leased");
+            };
+            h.ensure(&session);
+            session.release_leased(token).expect("release");
+            assert_eq!(h.leases(&store), vec![id]);
+            session.abort().expect("abort");
+            assert_eq!(h.leases(&store), Vec::<PullId>::new());
+        }
+
+        /// OCI-7・#5395: `ensure_rootfs` の後の `lease_existing_blob` が Absent でも、保持のリースは残る。
+        #[test]
+        fn oci7_5395_rootfs_hold_survives_absent_reuse() {
+            let h = Hold::new("hold-absent");
+            fs::remove_file(
+                h.root
+                    .join("blobs")
+                    .join("sha256")
+                    .join(hex_of(&h.config).expect("hex")),
+            )
+            .expect("rm config");
+            let store = ImageStore::open(&h.root).expect("open");
+            let mut session = store.begin_pull_generated().expect("pull");
+            let id = session.id().clone();
+            h.ensure(&session);
+            assert_eq!(h.leases(&store), vec![id.clone()]);
+            assert!(matches!(
+                session.lease_existing_blob(&h.config).expect("lease"),
+                BlobReuse::Absent
+            ));
+            assert_eq!(h.leases(&store), vec![id]);
+            session.abort().expect("abort");
+            assert_eq!(h.leases(&store), Vec::<PullId>::new());
+        }
+
+        /// OCI-7・#5395: `ensure_rootfs` が展開の途中で失敗しても保持は残り（余分に残す側）、abort で外れる。
+        #[test]
+        fn oci7_5395_rootfs_hold_kept_after_failed_ensure() {
+            let h = Hold::new("hold-fail");
+            let store = ImageStore::open(&h.root).expect("open");
+            let session = store.begin_pull_generated().expect("pull");
+            let id = session.id().clone();
+            assert_eq!(
+                h.try_ensure(&session, true),
+                Err(RootfsRecordError::PublishFailed)
+            );
+            assert_eq!(h.leases(&store), vec![id]);
+            session.abort().expect("abort");
+            assert_eq!(h.leases(&store), Vec::<PullId>::new());
+        }
+
+        /// OCI-7・#5395: publish は保持のリースも外し、以後は登録済みの manifest が木を守る。
+        #[test]
+        fn oci7_5395_rootfs_hold_released_by_publish() {
+            let h = Hold::new("hold-publish");
+            let store = ImageStore::open(&h.root).expect("open");
+            let mut session = store.begin_pull_generated().expect("pull");
+            for d in [&h.config, &h.layer.digest] {
+                assert!(matches!(
+                    session.lease_existing_blob(d).expect("lease"),
+                    BlobReuse::Leased(_)
+                ));
+            }
+            h.ensure(&session);
+            let manifest = sha256_digest(b"manifest");
+            let composition =
+                ManifestComposition::new(h.config.clone(), vec![h.layer.digest.clone()])
+                    .expect("composition");
+            session
+                .publish(PullPublishRequest::new(manifest, composition))
+                .expect("publish");
+            assert_eq!(h.leases(&store), Vec::<PullId>::new());
         }
     }
 

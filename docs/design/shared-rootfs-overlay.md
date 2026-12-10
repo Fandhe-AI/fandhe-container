@@ -97,6 +97,8 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - **参照との窓**: create が下位層を見つけてからコンテナ参照を記録するまでを、イメージストアのロック（prune と排他）の中で行う
 - **削除**: rootless の下位層は subuid 所有で、実効 uid では消せない。`image rm`・`image prune` から user namespace の中で消す経路（`ImageRootfsPrivilege` の配線。#2315・#2243）が、本方式の前提になる。
   削除は先に回収用の名前へ rename してから行い、途中のクラッシュは孤児の回収で拾う
+- **公開前の保持**: oci の `PullSession::ensure_rootfs` は照合・公開の前に config へこの pull のリースを付け、manifest の登録まで木を守る。
+  同じ config の blob のトークンの解放（`release_leased`・再利用の Absent）では外さず、publish・abort だけが外す（`PullSession` の `rootfs_held`）
 - 変わること: 現行の「core が所有する rootfs を別のコンテナと共有する構成は支援しない」は、下位層については共有が前提になる。消すのはイメージストア側だけにし、コンテナの delete は下位層に触れない
 
 ### rootless の user namespace での overlay

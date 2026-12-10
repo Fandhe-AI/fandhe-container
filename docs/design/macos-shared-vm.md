@@ -122,8 +122,10 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     - 観測（REPAIR-4）: 既存の op ログ（`FANDHE_CONTAINER_OP_LOG`）に、`vm_keeper_ensure`、試行ごとの `vm_keeper_relay.<種類>.<結果>`（結果は `ok`・`mismatch`・`not_sent`・`unknown`・`replied`。応答の照合に外れた試行は `mismatch` の失敗で、`ok` に数えない）、コマンド全体の `start`・`kill` を記録する。要求の本体・ID・文言は記録しない。保持役の側の `vm_keeper_op` の行（上の「2 本目の中継」）はそのまま
     - 期限（REPAIR-5）: 1 回の試行は `ensure_running` の 10 秒と中継の 15 秒が上限で、最大 2 回。配分は実 VM で未計測（#5322）
     - 対象外: `start --audit-policy` は保持役の経路で運べないため `UNIMPLEMENTED`（`start --audit-policy is not supported through the vm keeper yet`）。全プロセス宛ての kill は中継し、plugin-macos が `UNIMPLEMENTED` で断る（いまの `kill` に全プロセス宛ての指定は無い）。create・delete は従来どおり `FAILED_PRECONDITION` で止まる（state・stop は下の「2 本目の 2 本目の記録」で中継する）
-    - 現状の効き方: create と所属の登録は下の「3 本目の記録（create と所属の登録）」で入った（実 VM で未計測）。delete は未配線のため、
-      作ったコンテナの登録と bundle は残り、登録がある間は保持役が止まらない（delete の本で解く）
+    - 現状の効き方: create と所属の登録の手順は下の「3 本目の記録（create と所属の登録）」で入った（実 VM で未計測）が、
+      本番の入口はつないでいない。create の本番の入口は delete の中継と同じ本で開き、それまで本番の create は従来どおり
+      fail-closed で断られる（回収が無いまま開くと、作ったコンテナの登録と bundle が残り、登録が上限 64 件に達すると以後の
+      create も断られ、登録がある間は保持役も止まらないため）
     - 試験: `keeper_relay.rs` の単体試験（`NotSent` の 1 回のやり直し、2 回で止めること、`Unknown`・`Replied` を再送しないこと、起動の確認の失敗で中継しないこと、応答の ID・状態の照合と不一致の `mismatch` の記録、`start --audit-policy` と kill のシグナル・宛先の写像）。偽の起動・中継で回し、実 VM と保持役の実プロセスは使わない
     - CLI からの通し（`keeper_relay.rs` の `tests::keeper_socket`）: 解析した CLI の引数から `run_with` を呼び、`<--root>/@vm-keeper` の socket で待つ偽の保持役へ start・kill を 1 回ずつ通す（届いた種類・ID・シグナル・宛先、終了コード）。`NotSent` は起動（偽の実行ファイル）を挟んだ 1 回のやり直し、`Unknown` は再送しないことも照合する。差し替えるのは plugin の検証（plugin_backend の試験が受け持つ）と保持役の実行ファイルだけ。実行ファイルを起動する試験にしないのは、信頼済みの plugin-macos（許可済みハッシュと ping）を用意する仕組みが cli の試験に無いため。保持役の窓口は unix の UDS のため、Linux の PR の CI でも回す
   - 2 本目の 2 本目の記録（state。MAC-4・CLI-1・REPAIR-4・REPAIR-5。`keeper_relay.rs` の `run_state`）: macOS
@@ -178,6 +180,9 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   - 3 本目の記録（create と所属の登録。MAC-4・CLI-1・SEC-1・REPAIR-4・REPAIR-5。`keeper_relay.rs` の `run_create` と
     `keeper_bundle.rs`）: macOS（cli の `plugin` feature あり）の `create` は、保持役へ所属を登録し、bundle を共有ルート
     `<--root>/@vm-keeper/fandhe-container/vm-default-share/<ID>` へ複製してから、その位置を bundle として create を中継する
+    - 本番の入口: まだつながない。`commands::run_to` の `Command::Create` は従来どおり `create_start::run_create`
+      （macOS では fail-closed）へ振り分け、delete の中継と同じ本で `keeper_relay::run_create` へ向ける（上の「現状の効き方」）。
+      それまで手順は `tests::keeper_socket` の試験からだけ通る
     - 順序: 起動の確認 → 所属の登録 → 置き場所を排他に作る → config.json と rootfs の複製 → 中継。登録を先にするのは、
       同じ ID の create を保持役の登録簿で排他にするため（後の側は `ALREADY_EXISTS` で置き場所に触れない）と、
       複製が猶予 30 秒より長くかかっても参照数で保持役を生かしておくため。上限超えは登録の `RESOURCE_EXHAUSTED`
@@ -204,11 +209,12 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       VM が止まりコンテナを失う。照合は待ち行列へ入れる時点だけで、実行までに解除されても見ない。start・kill・state は
       `Spawn::Yes` のまま（既存のコンテナに作用し、新しい保持役の plugin にはコンテナが無いので `NOT_FOUND` で止まる）。
       新しい状態を作るのは create だけなので、照合と `Spawn::No` は create にだけ入れる
-    - 受ける指定: `--bundle` だけ。ネットワーク系・pasta・起動オプション・`--label` は Linux の create と同じ順で
-      先に検査し（不正は `INVALID_ARGUMENT` が優先）、正しくても保持役へ運べないため `UNIMPLEMENTED`
+    - 受ける指定: `--bundle` だけ。形式の検査（ID・`--label`・bundle のパス → ネットワーク系 → 起動オプション → pasta）を
+      先に行い、形式の不正は運べない指定と組でも `INVALID_ARGUMENT` を返す。`-p` の権限モデルは解決しない（どの解決でも
+      下の判定で断るため）。正しくても保持役へ運べない指定は `UNIMPLEMENTED`
       （`create through the vm keeper does not accept startup options yet`）で、保持役にも共有ルートにも触れない。
-      `--label` を断るのは、plugin-macos の create が annotations をゲストへ渡さず捨てるため。ゲストまで渡すのは範囲外無い bundle は
-      Linux と同じ `NOT_FOUND`
+      `--label` を断るのは、plugin-macos の create が annotations をゲストへ渡さず捨てるため（ゲストまで渡すのは範囲外）。
+      無い bundle は Linux と同じ `NOT_FOUND`
     - パス境界（SEC-1）: `root.path` は相対で `..` を持たず、bundle から rootfs までの各要素は symlink を辿らずに
       ディレクトリであることを確かめる。絶対パス・`readonly` でない root は plugin-macos と同じく `UNIMPLEMENTED`
       （書き込める rootfs の層は別 issue）。config.json は `lstat` で通常ファイルと長さ（core の `CONFIG_MAX_BYTES`）を見てから
@@ -224,12 +230,15 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       config.json は 0644。ゲストからは virtiofs 越しに所有者以外として読まれうるため（実 VM で未確認）
     - 観測（REPAIR-4）: `vm_keeper_ensure`・`vm_keeper_register`・試行ごとの `vm_keeper_relay.create.<結果>`・
       `vm_keeper_create_cleanup.<段>` と、コマンド全体の `create`。要求の本体・ID・パスは記録しない（文言にもパスを入れない）
-    - 後の本: delete（中継の成功を確かめてから登録と bundle を外す。上の「片付けない場合」で残したものもここで片付ける）、state の出力（登録と bundle から埋める）と、偽の
+    - 後の本: delete（中継の成功を確かめてから登録と bundle を外す。上の「片付けない場合」で残したものもここで片付ける）と
+      create の本番の入口を開くこと（同じ本）、state の出力（登録と bundle から埋める）と、偽の
       保持役と実プロセスでの create → start → state → stop → delete の結合試験。start の失敗の後に state の中継で
       突き合わせる案も後の本で扱う
     - 試験: `tests::keeper_socket` の create の通し（登録・配置・中継の成功と置いた物の中身・権限、登録の衝突、置き場所の
       既存、plugin の失敗で残すこと、保持役の `NOT_RELAYED` の 5 つの文言での片付けと片付けの失敗の報告、`Unknown`・照合の外れで
-      残すこと、登録の後に保持役が居なくなったとき中継せず片付けること、`--label` を含む保持役に触れない拒否）と、保持役の
+      残すこと、登録の後に保持役が居なくなったとき中継せず片付けること、`--label` を含む保持役に触れない拒否と、形式の不正が
+      運べない指定と組でも `INVALID_ARGUMENT` になること）。本番の入口が fail-closed のままであることは
+      `crates/cli/tests/binary_entry.rs` の `sec1_create_fails_closed_off_linux` と `setup.rs` の日常コマンドの試験が見ると、保持役の
       `mac4_2281_create_relay_requires_live_registration`（未登録の create を plugin へ渡さない）と
       `keeper_bundle.rs` の単体試験（`root` の形、config.json の symlink と上限、入れ子の root と特殊ファイル、深さの上限、
       共有ルートの形）。実 VM と保持役の実プロセスは使わない

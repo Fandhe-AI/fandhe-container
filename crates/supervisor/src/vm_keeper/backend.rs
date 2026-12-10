@@ -197,7 +197,7 @@ impl VmLifecycle for PluginVm {
             Some(runtime) => runtime.ping(),
             None => Err(TraitError::new(
                 ErrorCode::Unavailable,
-                "backend vm is not running",
+                super::protocol::MSG_BACKEND_NOT_RUNNING,
             )),
         }
     }
@@ -208,7 +208,7 @@ impl VmLifecycle for PluginVm {
             Some(runtime) => runtime.relay(request),
             None => Err(TraitError::new(
                 ErrorCode::Unavailable,
-                "backend vm is not running",
+                super::protocol::MSG_BACKEND_NOT_RUNNING,
             )),
         }
     }

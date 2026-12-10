@@ -99,7 +99,11 @@ pub(super) fn run_state(global: &GlobalArgs, args: &StateArgs) -> CliExit {
 }
 
 /// 本番入口の macOS の `create`（成功時は何も出さない）。手順は [`create_relayed`]。
+///
+/// 回収（delete の中継）が入るまで `commands::run_to` からは呼ばない（登録が溜まり以後の create を断るため。
+/// 設計書「3 本目の記録」）。開くときは `run_to` の `Command::Create` の振り分けをここへ向ける。
 #[cfg(target_os = "macos")]
+#[allow(dead_code, reason = "delete の中継と同じ本で本番の入口へつなぐ")]
 pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
     let r = run(
         global,
@@ -119,21 +123,24 @@ struct CreatePlan {
 
 /// create の要求を検証し、bundle を読む（保持役・共有ルートには触らない）。
 ///
-/// - ネットワーク系・pasta・起動オプションの指定は Linux の create と同じ順で先に検査する（`INVALID_ARGUMENT` が優先）
-/// - 保持役の経路で運べない指定（`--label` を含む起動オプション・`--image`・pasta）は黙って捨てず `UNIMPLEMENTED`。
-///   plugin-macos の create は annotations をゲストへ渡さないため、`--label` も受けない
-/// - ID・bundle は Linux の create と同じ検査（`build_create_request`）を通す
+/// - 形式の不正はすべて `INVALID_ARGUMENT` を先に返す: ID・`--label`・bundle のパス（`build_create_request`）→
+///   ネットワーク系 → 起動オプション → pasta の順
+/// - 保持役の経路で運べない指定（`--label` を含む起動オプション・`--image`・pasta）は黙って捨てず、形式の検査の後で
+///   `UNIMPLEMENTED`。plugin-macos の create は annotations をゲストへ渡さないため、`--label` も受けない
+/// - bundle を読むのは最後（`keeper_bundle::read_source`）
 fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, TraitError> {
-    let named = super::create_network::check_network_options(
-        &args.options.network,
-        super::create_network::resolve_publish_privilege,
-    )?;
+    let req = build_create_request(args)?;
+    // `-p` の権限モデルは解決しない。どの解決でも下の判定で `UNIMPLEMENTED` になり、解決の `UNIMPLEMENTED` が
+    // 起動オプションの形式の不正より先に出るのを避けるため。
+    let named = super::create_network::check_network_options(&args.options.network, || {
+        Ok(super::create_network::PublishPrivilege::Rootless)
+    })?;
+    super::create_options::document_of(&args.options, None)?;
     super::create_pasta::decide(
         global.pasta.as_ref(),
         named.is_some(),
         super::create_pasta::detect_install()?,
     )?;
-    super::create_options::document_of(&args.options, None)?;
     if args.image.is_some() || global.pasta.is_some() || args.options != CreateOptionArgs::default()
     {
         return Err(TraitError::new(
@@ -141,7 +148,6 @@ fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, Tra
             "create through the vm keeper does not accept startup options yet",
         ));
     }
-    let req = build_create_request(args)?;
     let source = keeper_bundle::read_source(req.bundle())?;
     Ok(CreatePlan {
         id: req.id().clone(),
@@ -2201,7 +2207,7 @@ mod tests {
             let b = scene.bundle(&CONFIG.replace("\"rootfs\"", "\"../rootfs\""));
             let b = b.to_str().expect("utf-8");
             let keeper = scene.keeper(Mode::Answer);
-            let cases: [(&[&str], ErrorCode); 4] = [
+            let cases: [(&[&str], ErrorCode); 9] = [
                 (&["create", "--bundle", b, "c1"], ErrorCode::InvalidArgument),
                 (
                     &["create", "--bundle", b, "--ulimit", "bogus", "c1"],
@@ -2214,6 +2220,49 @@ mod tests {
                 (
                     &["create", "--bundle", b, "--label", "a=b", "c1"],
                     ErrorCode::Unimplemented,
+                ),
+                // 形式の不正は運べない指定と組でも INVALID_ARGUMENT（ID・label・bundle・ネットワーク・起動オプション）。
+                (
+                    &[
+                        "create", "--bundle", b, "--label", "=v", "--env", "A=1", "c1",
+                    ],
+                    ErrorCode::InvalidArgument,
+                ),
+                (
+                    &["create", "--bundle", b, "--label", "a=b", "bad/id"],
+                    ErrorCode::InvalidArgument,
+                ),
+                (
+                    &["create", "--bundle", "relative", "--label", "a=b", "c1"],
+                    ErrorCode::InvalidArgument,
+                ),
+                (
+                    &[
+                        "create",
+                        "--bundle",
+                        b,
+                        "--network",
+                        "bridge",
+                        "--env",
+                        "A=1",
+                        "c1",
+                    ],
+                    ErrorCode::InvalidArgument,
+                ),
+                (
+                    &[
+                        "create",
+                        "--bundle",
+                        b,
+                        "--network",
+                        "net1",
+                        "-p",
+                        "8080:80",
+                        "--ulimit",
+                        "bogus",
+                        "c1",
+                    ],
+                    ErrorCode::InvalidArgument,
                 ),
             ];
             for (argv, code) in cases {

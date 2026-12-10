@@ -64,11 +64,30 @@ fn encode_extract_options(options: &ExtractOptions) -> String {
     format!("ownership={ownership}\nspecial-bits={special}\n")
 }
 
-/// 展開記録の settings 部（先頭〜`special-bits=` 行）を組み立てる。
-pub fn record_settings(config: &Digest, options: &ExtractOptions) -> String {
-    let mut settings = format!("fandhe-rootfs-v2\nconfig={}\n", config.as_str());
-    settings.push_str(&encode_extract_options(options));
-    settings
+/// 展開記録の settings 部（先頭〜`special-bits=` 行）。記録への書き込みと照合はこの型を通す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordSettings(String);
+
+impl RecordSettings {
+    /// 展開結果を決める入力（config・所有者の写像・特殊ビット）から settings 部を組み立てる。
+    pub fn new(config: &Digest, options: &ExtractOptions) -> Self {
+        let mut settings = format!("fandhe-rootfs-v2\nconfig={}\n", config.as_str());
+        settings.push_str(&encode_extract_options(options));
+        Self(settings)
+    }
+
+    /// 記録ファイルの先頭に書くバイト列。既存の記録と互換のため、書式は世代を上げずに変えない。
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    /// 記録本文がこの settings 部で始まることを確かめ、残り（`layer=` 行）を返す。
+    ///
+    /// 食い違いは `ownership=` 行が違えば [`RootfsRecordError::IdMappingMismatch`]、それ以外は
+    /// [`RootfsRecordError::SettingsMismatch`]。所有者がずれた rootfs を黙って使わないため、呼び出し側は縮退も再展開もしない。
+    pub fn match_record<'a>(&self, body: &'a [u8]) -> Result<&'a [u8], RootfsRecordError> {
+        match_settings(body, self.as_bytes())
+    }
 }
 
 /// 公開済み rootfs の root が持つべき所有 uid。`ChownMapped`・`ChownInUserNamespace` では写像先（コンテナ uid 0 の
@@ -86,22 +105,16 @@ pub fn expected_root_owner_for(
     }
 }
 
-/// 記録本文が `expected_settings` で始まることを確かめ、残り（`layer=` 行）を返す。
-///
-/// 食い違いは `ownership=` 行が違えば [`RootfsRecordError::IdMappingMismatch`]、それ以外は
-/// [`RootfsRecordError::SettingsMismatch`]。所有者がずれた rootfs を黙って使わないため、呼び出し側は縮退も再展開もしない。
-pub fn match_recorded_settings<'a>(
-    body: &'a [u8],
-    expected_settings: &str,
-) -> Result<&'a [u8], RootfsRecordError> {
-    if let Some(rest) = body.strip_prefix(expected_settings.as_bytes()) {
+/// [`RecordSettings::match_record`] の本体。
+fn match_settings<'a>(body: &'a [u8], expected: &[u8]) -> Result<&'a [u8], RootfsRecordError> {
+    if let Some(rest) = body.strip_prefix(expected) {
         return Ok(rest);
     }
     fn ownership_line(b: &[u8]) -> Option<&[u8]> {
         b.split(|c| *c == b'\n')
             .find(|l| l.starts_with(b"ownership="))
     }
-    if ownership_line(body) != ownership_line(expected_settings.as_bytes()) {
+    if ownership_line(body) != ownership_line(expected) {
         Err(RootfsRecordError::IdMappingMismatch)
     } else {
         Err(RootfsRecordError::SettingsMismatch)
@@ -124,8 +137,8 @@ mod tests {
         let config = Digest::parse(&format!("sha256:{}", "a".repeat(64))).expect("digest");
         let head = format!("fandhe-rootfs-v2\nconfig=sha256:{}\n", "a".repeat(64));
         assert_eq!(
-            record_settings(&config, &ExtractOptions::new()),
-            format!("{head}ownership=keep\nspecial-bits=strip\n")
+            RecordSettings::new(&config, &ExtractOptions::new()).as_bytes(),
+            format!("{head}ownership=keep\nspecial-bits=strip\n").as_bytes()
         );
         let mapped = ExtractOptions::new()
             .with_ownership(OwnershipPolicy::ChownMapped {
@@ -137,11 +150,37 @@ mod tests {
                 gid: r(0, 1001, 2),
             });
         assert_eq!(
-            record_settings(&config, &mapped),
+            RecordSettings::new(&config, &mapped).as_bytes(),
             format!(
                 "{head}ownership=chown-mapped uid=0:300000:1,1:300001:9 gid=0:400000:10\n\
                  special-bits=preserve-if-owner-mapped uid=0:1000:1 gid=0:1001:2\n"
             )
+            .as_bytes()
+        );
+    }
+
+    /// SEC-5・#5395: `match_record` は自分の settings 部で始まる本文の残りを返し、写像の違う記録を拒否する。
+    #[test]
+    fn sec5_5395_match_record_uses_own_settings() {
+        let config = Digest::parse(&format!("sha256:{}", "a".repeat(64))).expect("digest");
+        let keep = RecordSettings::new(&config, &ExtractOptions::new());
+        let body = [keep.as_bytes(), b"layer=x y\n"].concat();
+        assert_eq!(keep.match_record(&body), Ok(&b"layer=x y\n"[..]));
+        let one = IdRange {
+            container_id: 0,
+            host_id: 100_000,
+            count: 1,
+        };
+        let mapped = RecordSettings::new(
+            &config,
+            &ExtractOptions::new().with_ownership(OwnershipPolicy::ChownMapped {
+                uid: IdMap::new(vec![one]).expect("uid"),
+                gid: IdMap::new(vec![one]).expect("gid"),
+            }),
+        );
+        assert_eq!(
+            mapped.match_record(&body),
+            Err(RootfsRecordError::IdMappingMismatch)
         );
     }
 
@@ -244,12 +283,12 @@ mod tests {
         let expected = mk(a, sp);
         let body = format!("{expected}layer=x y\n");
         assert_eq!(
-            match_recorded_settings(body.as_bytes(), &expected),
+            match_settings(body.as_bytes(), expected.as_bytes()),
             Ok(&b"layer=x y\n"[..])
         );
         let c_exp = mk(c, sp);
         let c_body = format!("{c_exp}layer=x y\n");
-        assert!(match_recorded_settings(c_body.as_bytes(), &c_exp).is_ok());
+        assert!(match_settings(c_body.as_bytes(), c_exp.as_bytes()).is_ok());
         let id_cases = [
             mk(&a.replace("0:100000:65536 gid", "0:100001:65536 gid"), sp),
             mk(&a.replace("gid=0:100000:65536", "gid=0:100000:65535"), sp),
@@ -259,7 +298,7 @@ mod tests {
         ];
         for rec in id_cases {
             assert_eq!(
-                match_recorded_settings(rec.as_bytes(), &expected),
+                match_settings(rec.as_bytes(), expected.as_bytes()),
                 Err(RootfsRecordError::IdMappingMismatch),
                 "{rec}"
             );
@@ -267,7 +306,7 @@ mod tests {
         // 記録が写像あり・期待が keep
         let keep = mk("keep", sp);
         assert_eq!(
-            match_recorded_settings(expected.as_bytes(), &keep),
+            match_settings(expected.as_bytes(), keep.as_bytes()),
             Err(RootfsRecordError::IdMappingMismatch)
         );
         // 写像以外（特殊ビット・config・旧ヘッダ）
@@ -278,7 +317,7 @@ mod tests {
         ];
         for rec in others {
             assert_eq!(
-                match_recorded_settings(rec.as_bytes(), &expected),
+                match_settings(rec.as_bytes(), expected.as_bytes()),
                 Err(RootfsRecordError::SettingsMismatch),
                 "{rec}"
             );

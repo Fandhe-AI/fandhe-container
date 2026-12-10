@@ -37,8 +37,7 @@ use fandhe_container_oci::config::{
 };
 use fandhe_container_oci::error::OciErrorCode;
 use fandhe_container_oci::image_management::{
-    ImageStore as OciImageStore, PublishedRootfsEntry, expected_root_owner_for,
-    match_recorded_settings, record_settings,
+    ImageStore as OciImageStore, PublishedRootfsEntry, RecordSettings, expected_root_owner_for,
 };
 use fandhe_container_oci::instrument::{NoopOciOpRecorder, OciOpRecorder};
 use fandhe_container_oci::layer::extract::{
@@ -459,12 +458,13 @@ fn untrusted(message: &'static str) -> CriError {
 /// 展開記録を信頼条件つきで読み、`settings` 部の完全一致を確かめて `layer=` 行を返す。
 fn read_layers(
     entry: &PublishedRootfsEntry,
-    expected_settings: &str,
+    expected_settings: &RecordSettings,
     owner: u32,
 ) -> Result<Vec<RecordedLayer>, CriError> {
     let body = read_entry_record_body(entry, owner).map_err(CriError::from)?;
     // pull と同じ照合点。写像の食い違いは固定文言の FAILED_PRECONDITION（#4799）
-    let rest = match_recorded_settings(&body, expected_settings)
+    let rest = expected_settings
+        .match_record(&body)
         .map_err(|e| CriError::from(PullError::from_record(e)))?;
     let data_loss = || {
         CriError::new(
@@ -906,7 +906,7 @@ impl RootfsSource for ImageRootfsSource {
         let Some(entry) = inspect_published_entry(&published, &id, owner, root_owner)? else {
             return Err(not_cached());
         };
-        let settings = record_settings(&id, opts);
+        let settings = RecordSettings::new(&id, opts);
         let layers = read_layers(&entry, &settings, owner)?;
         let (diff_ids, process) = read_config(&store, owner, &id)?;
         let mut defaults = defaults_from(&process)?;

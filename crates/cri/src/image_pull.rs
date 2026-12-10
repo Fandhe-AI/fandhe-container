@@ -46,8 +46,8 @@ use fandhe_container_oci::config::{ImageRootFs, MAX_CONFIG_BYTES, parse_image_co
 use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::{
     BlobReuse, ImageStore, ManifestComposition, PublishedRootfsDir, PublishedRootfsEntry,
-    PullPublishRequest, PullSession, RootfsRecordError, StagedBlobWriter, TagKey, UnpackDir,
-    expected_root_owner_for, match_recorded_settings, record_settings,
+    PullPublishRequest, PullSession, RecordSettings, RootfsRecordError, StagedBlobWriter, TagKey,
+    UnpackDir, expected_root_owner_for,
 };
 use fandhe_container_oci::instrument::{NoopOciOpRecorder, OciOpRecorder};
 use fandhe_container_oci::layer::extract::{
@@ -895,7 +895,7 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
     /// 展開結果を決める入力（config・所有者と特殊ビットの設定）と、今回の layer の表現を記録にする。
     /// 公開済み rootfs の再利用可否は、この記録が展開時のものと一致するかで決める（#2323・OCI-1・SEC-5）。
     fn unpack_record(&self, manifest: &ImageManifest) -> Result<UnpackRecord, PullError> {
-        let settings = record_settings(&manifest.config.digest, &self.config.extract_options);
+        let settings = RecordSettings::new(&manifest.config.digest, &self.config.extract_options);
         let mut layers = String::new();
         for d in &manifest.layers {
             layers.push_str("layer=");
@@ -1554,7 +1554,7 @@ pub(crate) const RECORD_FILE: &str = "unpack-record";
 /// 展開時の設定の記録。`settings` は展開結果を決める入力（config・所有者・特殊ビット）、`layers` は今回の layer の
 /// 表現（圧縮 blob の digest と mediaType）。
 struct UnpackRecord {
-    settings: String,
+    settings: RecordSettings,
     layers: String,
 }
 
@@ -1664,8 +1664,10 @@ fn check_unpack_record(
     owner: u32,
 ) -> Result<RecordMatch, PullError> {
     let body = read_entry_record_body(entry, owner)?;
-    let rest =
-        match_recorded_settings(&body, &expected.settings).map_err(PullError::from_record)?;
+    let rest = expected
+        .settings
+        .match_record(&body)
+        .map_err(PullError::from_record)?;
     if rest == expected.layers.as_bytes() {
         Ok(RecordMatch::Exact)
     } else {
@@ -1708,7 +1710,7 @@ fn write_unpack_record_with(
         )
     };
     // 読み取り側が拒否する大きさの記録は公開しない（読めない記録を残すと、以後その entry は再利用できない）。
-    if (record.settings.len() + record.layers.len()) as u64 > MAX_RECORD_BYTES {
+    if (record.settings.as_bytes().len() + record.layers.len()) as u64 > MAX_RECORD_BYTES {
         return Err(PullError::new(
             OciErrorCode::ResourceExhausted,
             "image rootfs unpack record exceeds the size limit",
@@ -2313,7 +2315,7 @@ mod tests {
                 },
             });
         let config = Digest::parse(&format!("sha256:{}", "f".repeat(64))).expect("config digest");
-        let settings = record_settings(&config, &options);
+        let settings = RecordSettings::new(&config, &options);
         let longest = LAYER_MEDIA_TYPES
             .iter()
             .map(|e| e.media_type.len())
@@ -2321,7 +2323,7 @@ mod tests {
             .expect("media types");
         // `layer=` + `sha256:<64>` + ' ' + mediaType + '\n'
         let layers_len = MAX_LAYERS * (6 + 71 + 1 + longest + 1);
-        let total = settings.len() + layers_len;
+        let total = settings.as_bytes().len() + layers_len;
         assert!(
             (total as u64) <= MAX_RECORD_BYTES,
             "worst-case record is {total} bytes (limit {MAX_RECORD_BYTES})"
@@ -2336,8 +2338,8 @@ mod tests {
         let dir = fresh_dir("fandhe-cri-record-size", "t");
         let path = dir.join(RECORD_FILE);
         let record = UnpackRecord {
-            settings: "s".repeat(MAX_RECORD_BYTES as usize),
-            layers: "l".to_owned(),
+            settings: test_settings(),
+            layers: "l".repeat(MAX_RECORD_BYTES as usize),
         };
         let err = write_record_at(&path, &record).expect_err("oversized");
         assert_eq!(
@@ -2415,6 +2417,12 @@ mod tests {
         assert!(!target.exists());
     }
 
+    /// 記録の書き込みの試験に使う settings 部（中身は問わない）。
+    fn test_settings() -> RecordSettings {
+        let config = Digest::parse(&format!("sha256:{}", "e".repeat(64))).expect("config digest");
+        RecordSettings::new(&config, &ExtractOptions::new())
+    }
+
     fn record_test_dir(tag: &str) -> crate::test_root::TestRoot {
         fresh_dir("fandhe-cri-record", tag)
     }
@@ -2459,7 +2467,7 @@ mod tests {
         let dir = record_test_dir("partial");
         let path = dir.join(RECORD_FILE);
         let record = UnpackRecord {
-            settings: "settings".to_owned(),
+            settings: test_settings(),
             layers: "layers".to_owned(),
         };
         let err = write_record_at_with(&path, &record, &|f, r| {
@@ -2485,7 +2493,7 @@ mod tests {
         let dir = record_test_dir("sync");
         let path = dir.join(RECORD_FILE);
         let record = UnpackRecord {
-            settings: "settings".to_owned(),
+            settings: test_settings(),
             layers: "layers".to_owned(),
         };
         let err = write_record_at_with(&path, &record, &|f, r| {
@@ -2505,11 +2513,14 @@ mod tests {
         let dir = record_test_dir("ok");
         let path = dir.join(RECORD_FILE);
         let record = UnpackRecord {
-            settings: "settings".to_owned(),
+            settings: test_settings(),
             layers: "layers".to_owned(),
         };
         write_record_at(&path, &record).expect("write");
-        assert_eq!(fs::read(&path).expect("read"), b"settingslayers");
+        assert_eq!(
+            fs::read(&path).expect("read"),
+            [record.settings.as_bytes(), b"layers"].concat()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

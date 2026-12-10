@@ -1045,17 +1045,16 @@ mod imp {
             let mut continued: u32 = 0;
             loop {
                 // listener は非ブロッキング（1 回の accept で戻る）ため、ゲートを長く持たない。
-                match crate::spawn_gate::create_fds(deadline, || self.listener.accept()) {
+                // 期限後は接続を取り出さない（REPAIR-5）。確認はゲートの取得後・accept の直前の 1 か所に置き、
+                // スリープ・ゲート待ちのどちらで期限を越えても取り出さない。取り出してから閉じると、要求を
+                // 書き終えた相手が応答の無い切断を受けるため、期限後に届いた接続は backlog に残す。
+                match crate::spawn_gate::create_fds(deadline, || {
+                    if Instant::now() >= deadline {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    self.listener.accept()
+                }) {
                     Ok((stream, _)) => {
-                        // 期限後に到着した接続は受理せず閉じて Timeout を返す（REPAIR-5。
-                        // 期限直前のポーリング後のスリープ中に到着した接続が成功する経路を塞ぐ）。
-                        // drop で fd を閉じるため相手は切断される。
-                        if Instant::now() >= deadline {
-                            return Err(PluginError::new(
-                                PluginErrorCode::Timeout,
-                                "timed out waiting for a connection",
-                            ));
-                        }
                         // 別 UID（取得不能を含む）は切断して拒否する（PLUG-12・fail-closed）。
                         // drop で fd を閉じるため相手は切断される。
                         // accept 直後・最初の read より前に検証する（TASK-124.1・#292）。
@@ -2410,6 +2409,128 @@ mod tests {
             peer_pid: None,
             socket_path: path.to_path_buf(),
         }
+    }
+
+    /// REPAIR-5・PLUG-12・MAC-4: accept の期限を過ぎてから届いた接続は閉じず、次の accept が受ける。
+    /// 待ちの最後のスリープ中に届いた接続を、取り出してから期限切れで閉じると、要求を書き終えた相手が
+    /// 応答の無い切断を受ける（保持役への中継の結果が不明になる）。期限越えは `abort` の中で作る。
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            all(
+                target_pointer_width = "64",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    #[test]
+    fn repair5_accept_keeps_connection_that_arrives_after_deadline() {
+        use std::io::Write as _;
+        let (l, dir) = audit_listener("late");
+        let path = dir.join("a.sock");
+        let timeout = Duration::from_millis(20);
+        let mut client = None;
+        let mut abort = || {
+            if client.is_none() {
+                let mut c = std::os::unix::net::UnixStream::connect(&path).unwrap();
+                c.write_all(b"x").unwrap();
+                client = Some(c);
+                // abort は accept が始まった後に呼ばれるので、ここから timeout 待てば期限を越える。
+                let until = Instant::now() + timeout;
+                while let Some(left) = until.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(left);
+                }
+            }
+            None
+        };
+        let first = l.inner.accept(
+            timeout,
+            None,
+            &mut abort,
+            &mut crate::audit::NoopPeerAuthObserver,
+        );
+        assert_eq!(
+            first.err().map(|e| e.code()),
+            Some(PluginErrorCode::Timeout)
+        );
+        let client = client.expect("abort connected a client");
+        assert_late_connection_is_served(l, client, &dir);
+    }
+
+    /// 期限切れの後の accept が、期限前から待っていた `client` の接続を受け、相手が EOF を読まないこと。
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            all(
+                target_pointer_width = "64",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    fn assert_late_connection_is_served(
+        l: UdsListener,
+        mut client: std::os::unix::net::UnixStream,
+        dir: &std::path::Path,
+    ) {
+        use std::io::Read as _;
+        let mut s = l
+            .accept(
+                Duration::from_secs(2),
+                &mut crate::audit::NoopPeerAuthObserver,
+            )
+            .expect("the late connection is still queued");
+        s.write_frame(
+            &Frame::new(vec![7]).unwrap(),
+            RpcTimeout::new(Duration::from_secs(2)).unwrap(),
+        )
+        .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            client.read(&mut buf).unwrap(),
+            1,
+            "the client must not see EOF"
+        );
+        drop(l);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// REPAIR-5・PLUG-12・MAC-4: spawn ゲートの取得待ちで期限を越えた場合も、待っていた接続を取り出さない。
+    /// 取得待ちの長さは試験用の口（`delay_next_create_fds_after_gate`）で作る。
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            all(
+                target_pointer_width = "64",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    #[test]
+    fn repair5_accept_keeps_connection_when_gate_wait_crosses_deadline() {
+        use std::io::Write as _;
+        let (l, dir) = audit_listener("gate");
+        let mut client = std::os::unix::net::UnixStream::connect(dir.join("a.sock")).unwrap();
+        client.write_all(b"x").unwrap();
+        let timeout = Duration::from_millis(20);
+        // accept の期限は呼び出しの後に決まるので、余裕を持って越える時刻まで待たせる。
+        crate::spawn_gate::delay_next_create_fds_after_gate(Instant::now() + timeout * 3);
+        let first = l.inner.accept(
+            timeout,
+            None,
+            &mut || None,
+            &mut crate::audit::NoopPeerAuthObserver,
+        );
+        assert_eq!(
+            first.err().map(|e| e.code()),
+            Some(PluginErrorCode::Timeout)
+        );
+        assert_late_connection_is_served(l, client, &dir);
     }
 
     /// #3981・PLUG-1・PLUG-12・REPAIR-4・REPAIR-5・REPAIR-12: 相手が要求を書いてすぐ閉じた接続で

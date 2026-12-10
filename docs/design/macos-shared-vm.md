@@ -98,8 +98,8 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     - 2 本目: CLI の `DetachedLifecycleUnsupported` の経路を、基底 `<--root>/@vm-keeper` の `ensure_running` と中継に切り替える。`RelayError::NotSent` だけを未実行（やり直してよい）とし、`Unknown`・`Replied` は構造化エラーで返して再実行も成功扱いもしない。要求ごとに種類・結果・時間の構造化された 1 行を出し、要求の本体は出さない。300 行を超えるため 2 本に分ける（下の「2 本目の 1 本目の記録」）
       - 2 本目の 1 本目: start・kill だけを中継する
       - 2 本目の 2 本目: state（出力の形への写像）と stop（猶予）を中継する。300 行を超えるため、state を先に
-        出し（下の「2 本目の 2 本目の記録（state）」）、stop の猶予は次の本にする。stop の猶予の照会が state の
-        中継を使うため、この順にする
+        出し（下の「2 本目の 2 本目の記録（state）」）、stop の猶予を次の本にした（下の「2 本目の 2 本目の
+        記録（stop）」）。stop の猶予の照会が state の中継を使うため、この順にする
     - 3 本目: bundle を `vm-default-share/` の下に置く手順と、所属の登録・解除と create・delete の順序。state は
       その記録から `bundle`・`annotations` を埋めて成功にする（いまは `UNIMPLEMENTED`）
   - 中継のスレッド（#5345 の 2 点目。`crates/supervisor/src/vm_keeper/server.rs`）: 受付ループは中継を実行せず、長さ `RELAY_QUEUE_CAP`（4）の待ち行列へ渡して次の接続へ戻る。中継は専用スレッド 1 本が順に 1 件ずつ実行する。VM への操作（死活確認・中継・停止）は 1 つの mutex で直列にし、受付は死活確認に `try_lock` だけを使う（中継の実行中は確かめを飛ばす。その中継の失敗が VM の異常を返す）。このため status・register・unregister は中継の実行中も予算 5 秒の内に応える（結合試験のシナリオ M）
@@ -120,7 +120,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     - 応答の照合: 応答は `status` で、ID が要求と同じで、状態と pid・終了コードの組み合わせが core と同じ形であること。start は `running` だけを受ける。外れたら `INTERNAL`（`the vm keeper relay reply does not match the request`）にし、成功にしない
     - 観測（REPAIR-4）: 既存の op ログ（`FANDHE_CONTAINER_OP_LOG`）に、`vm_keeper_ensure`、試行ごとの `vm_keeper_relay.<種類>.<結果>`（結果は `ok`・`mismatch`・`not_sent`・`unknown`・`replied`。応答の照合に外れた試行は `mismatch` の失敗で、`ok` に数えない）、コマンド全体の `start`・`kill` を記録する。要求の本体・ID・文言は記録しない。保持役の側の `vm_keeper_op` の行（上の「2 本目の中継」）はそのまま
     - 期限（REPAIR-5）: 1 回の試行は `ensure_running` の 10 秒と中継の 15 秒が上限で、最大 2 回。配分は実 VM で未計測（#5322）
-    - 対象外: `start --audit-policy` は保持役の経路で運べないため `UNIMPLEMENTED`（`start --audit-policy is not supported through the vm keeper yet`）。全プロセス宛ての kill は中継し、plugin-macos が `UNIMPLEMENTED` で断る（いまの `kill` に全プロセス宛ての指定は無い）。create・delete・stop は従来どおり `FAILED_PRECONDITION` で止まる（state は下の「2 本目の 2 本目の記録（state）」で中継する）
+    - 対象外: `start --audit-policy` は保持役の経路で運べないため `UNIMPLEMENTED`（`start --audit-policy is not supported through the vm keeper yet`）。全プロセス宛ての kill は中継し、plugin-macos が `UNIMPLEMENTED` で断る（いまの `kill` に全プロセス宛ての指定は無い）。create・delete は従来どおり `FAILED_PRECONDITION` で止まる（state・stop は下の「2 本目の 2 本目の記録」で中継する）
     - 現状の効き方: create を中継しないため、plugin-macos の中にコンテナが無く、本番の start・kill・state は plugin の `NOT_FOUND` を `Replied` で返す。所属の登録も無いため、保持役は猶予 30 秒の後に止まる。どちらも 3 本目で create と登録を入れて解ける
     - 試験: `keeper_relay.rs` の単体試験（`NotSent` の 1 回のやり直し、2 回で止めること、`Unknown`・`Replied` を再送しないこと、起動の確認の失敗で中継しないこと、応答の ID・状態の照合と不一致の `mismatch` の記録、`start --audit-policy` と kill のシグナル・宛先の写像）。偽の起動・中継で回し、実 VM と保持役の実プロセスは使わない
     - CLI からの通し（`keeper_relay.rs` の `tests::keeper_socket`）: 解析した CLI の引数から `run_with` を呼び、`<--root>/@vm-keeper` の socket で待つ偽の保持役へ start・kill を 1 回ずつ通す（届いた種類・ID・シグナル・宛先、終了コード）。`NotSent` は起動（偽の実行ファイル）を挟んだ 1 回のやり直し、`Unknown` は再送しないことも照合する。差し替えるのは plugin の検証（plugin_backend の試験が受け持つ）と保持役の実行ファイルだけ。実行ファイルを起動する試験にしないのは、信頼済みの plugin-macos（許可済みハッシュと ping）を用意する仕組みが cli の試験に無いため。保持役の窓口は unix の UDS のため、Linux の PR の CI でも回す
@@ -147,6 +147,32 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     - 試験: `keeper_relay.rs` の単体試験（応答の 4 つの形の写像と別 ID・表せない組の `INTERNAL`、ID の検査、固定文言）、
       `tests::keeper_socket` の state の通し（照合が通っても `UNIMPLEMENTED`・届いた要求・op ログの 3 行、`Unknown` は
       再送しない）
+  - 2 本目の 2 本目の記録（stop。MAC-4・CLI-1・REPAIR-4・REPAIR-5。`keeper_relay.rs` の `run_stop`）: macOS
+    （cli の `plugin` feature あり）の `stop` は、保持役への kill・state の往復で猶予つきの停止を組む。分け方は core の
+    proxy の stop（`runtime_proxy.rs`）と同じ。plugin の stop RPC は SIGKILL・猶予 0 しか受けないため使わない
+    - 手順: 要求の検証（ID とシグナルは Linux の stop と同じ検査・語彙。未指定は SIGTERM）→ 停止の意図つきの kill を
+      起動の確認つきで中継 → 猶予の間 state を照会し、stopped を見たら成功 → 猶予を過ぎたら意図つきの SIGKILL →
+      SIGKILL の後の待ちの間 state を照会し、stopped にならなければ `TIMEOUT`（`the container did not stop after SIGKILL`）で
+      失敗する。最初の kill の失敗はそのまま返す（停止済みのコンテナは plugin の `FAILED_PRECONDITION`。Linux の stop と同じ）。
+      SIGKILL の `FAILED_PRECONDITION` だけは、直前に止まったとみなして照会へ進む（成功は照会の stopped でだけ決める）
+    - 時間: 猶予 10 秒（Docker の `docker stop` の既定に合わせた暫定値。指定の口 `--time` は Linux の stop と同じく #1545）、
+      SIGKILL の後の待ち 5 秒、照会の間隔 100 ミリ秒（core の proxy の stop と同じ）。照会は期限の内でも少なくとも 1 回行う。
+      全体は各往復の期限（起動の確認 10 秒・中継 15 秒、各 2 試行まで）と猶予・待ちの和で有界。実 VM で未計測（#5322）
+    - 起動しない照会: 照会と SIGKILL は保持役を起動しない（読み取りと、最初の kill が届いた保持役への続き）。途中で保持役が
+      居なくなれば中継は `NotSent` で失敗し、`NotSent` の 1 回のやり直しの後、`UNAVAILABLE`（`the vm keeper is not running`）で
+      返す。保持役の socket の不在の `NOT_FOUND` をコンテナの不在と読ませないため。保持役が去るとゲストの VM も止まり停止を
+      確かめられないので、成功にしない。起動し直して照会しても、新しい VM にはコンテナが無く `NOT_FOUND` になるだけのため
+      起動しない
+    - 失敗の扱い: 2 本目の 1 本目と同じ。`NotSent` だけ 1 回やり直し、`Unknown`・`Replied` は再送しない。照会の失敗
+      （`Unknown`・`Replied`・応答の照合の外れの `INTERNAL`）は SIGKILL へ移らずそのまま返す。停止の失敗・期限切れを
+      成功にしない。終了コードと文言は start・kill と同じ形（op は Linux の stop と同じ `kill`）
+    - 観測（REPAIR-4）: 往復ごとの `vm_keeper_relay.kill.<結果>`・`vm_keeper_relay.state.<結果>` と `vm_keeper_ensure`、
+      コマンド全体の `kill` に加えて、停止の結果を `vm_keeper_stop.<結果>` で 1 件記録する（結果は `stopped_in_grace`・
+      `stopped_after_kill`・`timed_out`・`failed`）。要求の本体・ID・文言は記録しない
+    - 試験: `keeper_relay.rs` の単体試験（stop のシグナル・ID の写像）と `tests::keeper_socket` の stop の通し（猶予の内に
+      止まる、猶予を過ぎて SIGKILL へ移る、SIGKILL の後も止まらず `TIMEOUT`、照会の応答の ID の食い違いで `INTERNAL`、
+      最初の kill の後に保持役が居なくなり `UNAVAILABLE`。届いた要求の列と op ログの行を照合する）。時間は試験で差し替え、
+      期限の内に止まる場面は 30 秒の余裕を持たせる
   - 別 issue: 書き込める rootfs の層、1 MiB を超える出力（#5305）、delete でのコンソールログの消去（#5327）、#5320・#5322・#5323・#5325・#5326・#5329・#5339・#5340・#5342・#5344。中継の期限の配分と、中継の実行中の待ちの長さは実 VM で未計測（#5322）
 
 ## 項目 2: VM 生成後にコンテナ単位の bind mount を届ける方法

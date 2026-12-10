@@ -93,12 +93,14 @@ if not max(mem):
     sys.exit("error: code=sampler_empty message=no processes to sample")
 print(json.dumps({"seconds": time.monotonic() - t0, "samples": len(mem), "pss_peak_kib": max(mem),
     "pss_avg_kib": sum(mem) / len(mem), "cpu_seconds": sum(v - base.get(k, 0) for k, v in last.items()) / os.sysconf("SC_CLK_TCK")}))'
-# sampler_start <kind> <出力>: 裏で採取を始め、初回の採取（CPU の起点）を待つ。sampler_stop で止めて終了コードを確かめる
+# sampler_start <kind> <出力>: 裏で採取を始め、初回の採取（CPU の起点）を待つ。sampler_stop で止めて終了コードを確かめる。
+# 待ちは root 側の timeout が上限 + 15 秒で KILL して打ち切る（採取役が止まっても戻る）
 sampler_start() {
   local k
   rm -f "${work}/sampler.stop" "${work}/sampler.stop.ready"
   # shellcheck disable=SC2024 # 出力は呼び出し元の権限で書く
-  sudo -n python3 -c "${SAMPLER}" "${PROC}" "$1" "${work}/sampler.stop" $((DEADLINE + 60)) >"$2" &
+  sudo -n timeout --kill-after=5 $((DEADLINE + 70)) python3 -c "${SAMPLER}" "${PROC}" "$1" "${work}/sampler.stop" \
+    $((DEADLINE + 60)) >"$2" &
   sampler_pid=$!
   for k in $(seq 1 500); do
     [ ! -e "${work}/sampler.stop.ready" ] || return 0
@@ -375,7 +377,7 @@ for r in $(seq 1 "${RUNS}"); do
     --log "${work}/fandhe.log" -- "${SELF}" --fandhe-all "${work}" "${r}" ||
     { cat "${work}/fandhe.log" >&2; die npm_ci_failed "fandhe npm ci run failed" 1; }
   runs="${r}"
-  if cat "${work}/docker-${r}.res" "${work}/fandhe-${r}.res" | grep -q '^stalled'; then break; fi
+  if grep -q '^stalled' "${work}/docker-${r}.res" "${work}/fandhe-${r}.res"; then break; fi
 done
 
 # side <name> <回>: 1 回の res と mem の集計。10 件で outcome が ok / stalled でなければ失敗

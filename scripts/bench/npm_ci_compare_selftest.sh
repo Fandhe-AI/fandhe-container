@@ -53,14 +53,14 @@ cat >"${stub}/sudo" <<'EOF'
 [ "$1" != -n ] || shift
 exec "$@"
 EOF
-# mkproc <pid> <comm> <argv0> <ppid> <utime> <pss_kib>: 偽の /proc（NPM_CI_COMPARE_PROC_DIR）にプロセスを置く
+# mkproc <pid> <comm> <argv0> <ppid> <utime> <pss_kib>: 偽の /proc（NPM_CI_COMPARE_PROC_DIR）にプロセスを置く。<pss_kib> が - なら Pss 行なし
 cat >"${stub}/mkproc" <<'EOF'
 #!/usr/bin/env bash
 d="${STUB_PROC}/$1"
 mkdir -p "${d}"
 echo "$1 ($2) S $4 0 0 0 0 0 0 0 0 0 $5 0 0 0 0 0 0 0 $1" >"${d}/stat"
 printf '%s\0' "$3" >"${d}/cmdline"
-echo "Pss: $6 kB" >"${d}/smaps_rollup"
+if [ "$6" = - ]; then : >"${d}/smaps_rollup"; else echo "Pss: $6 kB" >"${d}/smaps_rollup"; fi
 EOF
 cat >"${stub}/systemd-run" <<'EOF'
 #!/usr/bin/env bash
@@ -68,7 +68,7 @@ while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 shift
 exec "$@"
 EOF
-# docker: create で ${STUB_STATE}/docker-<cid> を作り、rm -f で消す。番号 STUB_DOCKER_STALL の start は止まる
+# docker: create で ${STUB_STATE}/docker-<cid> を作り、rm -f で消す。番号 STUB_DOCKER_STALL の start は止まる。STUB_DOCKER_NOPSS は Pss 行なし
 cat >"${stub}/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >>"${STUB_LOG}"
@@ -84,7 +84,8 @@ case "$1" in
     [ "${STUB_DOCKER_FAIL:-0}" != "${i}" ] || exit 1
     [ "${STUB_DOCKER_STALL:-0}" != "${i}" ] || exec sleep 30
     [ "${STUB_DOCKER_OOM:-0}" != "${i}" ] || exit 137
-    mkproc $((300 + i)) node /node 101 50 2048
+    p=2048; [ "${STUB_DOCKER_NOPSS:-0}" != "${i}" ] || p=-
+    mkproc $((300 + i)) node /node 101 50 "${p}"
     ;;
   ps) [ ! -e "${STUB_STATE}/docker-${6#id=}" ] || echo "${6#id=}" ;;
   rm) rm -f "${STUB_STATE}/docker-$3"; rm -rf "${STUB_PROC}/$((300 + 10#${3: -2}))" ;;
@@ -240,6 +241,14 @@ if expect_rc 1 docker-oom; then
   has "${case_dir}/stderr" "code=npm_ci_failed message=npm ci in docker container 7 exited with 137" "docker-oom"
   [ ! -e "${out}/summary.md" ] && [ ! -e "${out}/result.json" ] || fail "docker-oom: no summary"
   pass docker-oom
+fi
+
+# 生きているプロセスの PSS が読めなければ採取役の失敗にし、表を出さずに 1（0 として足さない）
+run STUB_DOCKER_NOPSS=4
+if expect_rc 1 sampler-read; then
+  has "${case_dir}/stderr" "code=sampler_read message=no Pss for live pid 304" "sampler-read"
+  [ ! -e "${out}/summary.md" ] || fail "sampler-read: no summary"
+  pass sampler-read
 fi
 
 # 4a. 期限の後に見えた完了は stalled（3 番の最初の state が期限 2 秒を超えて 3 秒かかる。

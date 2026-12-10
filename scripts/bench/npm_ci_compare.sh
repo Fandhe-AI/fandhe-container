@@ -65,11 +65,19 @@ def is_root(comm, argv0):
     if kind == "docker":
         return comm in ("dockerd", "containerd") or comm.startswith("containerd-shim")
     return os.path.basename(argv0) == "fandhe-container-supervisor"
+# 消えた・ゾンビのプロセスは 0。生きているのに読めなければ失敗にする（過小な値を出さない）
 def pss(p):
     try:
-        return next(int(l.split()[1]) for l in open(f"{proc}/{p}/smaps_rollup") if l.startswith("Pss:"))
-    except (OSError, StopIteration):
+        v = next((int(l.split()[1]) for l in open(f"{proc}/{p}/smaps_rollup") if l.startswith("Pss:")), None)
+        if v is None and open(f"{proc}/{p}/stat").read().rsplit(")", 1)[1].split()[0] in ("Z", "X"):
+            v = 0
+    except (FileNotFoundError, ProcessLookupError):
         return 0
+    except OSError as e:
+        sys.exit(f"error: code=sampler_read message=pid {p}: {e.strerror}")
+    if v is None:
+        sys.exit(f"error: code=sampler_read message=no Pss for live pid {p}")
+    return v
 base, last, mem, t0 = None, {}, [], time.monotonic()
 while True:
     ps, kids = procs(), {}

@@ -471,7 +471,7 @@ fn open_blob_readonly(store: &ImageStore, hex: &str) -> Result<File, OciError> {
 /// 進行中の pull 1 件。`PullId` のリース登録とステージング領域を束ねる。
 #[derive(Debug)]
 pub struct PullSession<'a> {
-    store: &'a ImageStore,
+    pub(super) store: &'a ImageStore,
     id: PullId,
     /// このセッション固有の識別子（`LeasedBlob` の発行元照合）。
     session: u64,
@@ -733,7 +733,7 @@ fn map_write_err(e: &std::io::Error) -> OciError {
     }
 }
 
-fn hex_of(digest: &Digest) -> Result<&str, OciError> {
+pub(super) fn hex_of(digest: &Digest) -> Result<&str, OciError> {
     digest
         .as_str()
         .strip_prefix("sha256:")
@@ -860,7 +860,7 @@ impl PullSession<'_> {
 
     /// `staging_dir()` のパスが、`begin_pull` で保持している pull ディレクトリの fd と同じ実体であることを確かめる
     /// （OCI-7・SEC-1）。`unpack/` を含む fd 起点の操作はこの照合に依らずおとりへ届かないため、
-    /// これは差し替えを検出して fail-closed にする検出器である（cri が展開の前と、記録・公開の前に呼ぶ）。
+    /// これは差し替えを検出して fail-closed にする検出器である（[`Self::ensure_rootfs`] が展開の前と、記録・公開の前に呼ぶ）。
     /// 違えば（`staging/<id>` が差し替えられている）`Internal`（`image store root changed after open`）で拒否する。
     /// パス起点の実装（Linux x86_64 / aarch64 以外）は常に通る。
     pub fn check_staging_dir_current(&self) -> Result<(), OciError> {
@@ -876,7 +876,7 @@ impl PullSession<'_> {
 
     /// 展開先の作業領域 `staging/<id>/unpack` を 0700 で新規に作って開く（既存は拒否。OCI-7・SEC-1・CRI-3・#4180）。
     ///
-    /// cri の `ensure_rootfs` が呼ぶ。pull ディレクトリの fd からの `mkdirat` で作り、`O_NOFOLLOW` で開いた
+    /// [`Self::ensure_rootfs`] が呼ぶ。pull ディレクトリの fd からの `mkdirat` で作り、`O_NOFOLLOW` で開いた
     /// [`UnpackDir`] を返す。`staging/<id>` が検査後に差し替えられても、検査済みの実体の中に作る（おとりへ届かない）。
     /// Linux x86_64 / aarch64 以外はパス起点。
     pub fn create_unpack_dir(&self) -> Result<UnpackDir, OciError> {

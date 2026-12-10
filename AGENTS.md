@@ -171,7 +171,7 @@ make concurrent-memory-report OWN_RESULT=<own の結果 JSON> DOCKER_RESULT=<doc
 | コマンド | 対応する CI ジョブ |
 | ---- | ---- |
 | `fmt-check`・`deny` | `rust-ci`（PR は ubuntu のみ・main は ubuntu と arm64 の Linux） |
-| `lint`・`test`（既定 feature） | `platform-ci`（PR は ubuntu・main は 3 OS。`--all-features` 側は ubuntu と arm64 の Linux〔main のみ〕が `rust-ci`、macOS・Windows が main の `platform-ci`。PR の macOS・Windows は `cross-target-check` の型検査〔既定 feature の clippy を含む〕のみ） |
+| `lint`・`test`（既定 feature） | `platform-ci`（PR は ubuntu・main は 3 OS。既定 feature の `test` は PR では回さず main への push と `workflow_dispatch` だけ〔2026-12-09 のオーナー判断。`.claude/rules/ci.md`「x86_64 の ubuntu の leg の分割」〕。`--all-features` 側は ubuntu と arm64 の Linux〔main のみ〕が `rust-ci`、macOS・Windows が main の `platform-ci`。PR の macOS・Windows は `cross-target-check` の型検査〔既定 feature の clippy を含む〕のみ） |
 | `doc`（既定 feature） | `platform-ci`（PR は ubuntu・main は 3 OS。PR の macOS・Windows 向けは `cross-target-check` が `--target` 付きで実行） |
 | `test-integration` | `platform-ci`（PR は ubuntu・main は 3 OS） |
 | `poc-venus-jig-check` | `platform-ci`（PR は ubuntu・main は 3 OS）。PR の macOS 向けは `cross-target-check` が `aarch64-apple-darwin` で check / clippy） |

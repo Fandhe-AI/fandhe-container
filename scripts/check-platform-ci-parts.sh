@@ -20,7 +20,9 @@
 #      どの leg でも実行されなくなることを防ぐ）
 #   5. platform-ci の matrix の include の式に書いたイベントごとの JSON（単一引用符の文字列。workflow_dispatch の分岐
 #      〔入力 legs の選択肢ごと〕の数 + pull_request の 1 つ + push の 1 つちょうど）を 1 つずつ読み、
-#      それぞれの ubuntu-latest の部分の集合が「all だけ」か「all 以外の 4 部分ちょうど」であること。部分名の出現を
+#      それぞれの ubuntu-latest の部分の集合が「all だけ」か「all 以外の 4 部分ちょうど」であること。
+#      ただし pull_request の JSON（dispatch の分岐の直後）は「cargo-test を除く 3 部分ちょうど」とする（部分 cargo-test は
+#      main への push と workflow_dispatch だけで回す。2026-12-09 のオーナー判断）。部分名の出現を
 #      ファイル全体で数えるだけでは、あるイベント（例: pull_request）の JSON から部分が抜けても、別のイベントの
 #      JSON に同じ名前があるため見逃す。JSON が読めないときも失敗にする（jq が必要）
 #
@@ -156,6 +158,14 @@ else
   # 部分名の比較（"all\r" != "all"）が壊れる。jq の出力から CR を除去して LF に正規化する
   # （scripts/check-crash-summary.sh と同じ形）。jq の失敗は pipefail でパイプ全体の失敗として伝わる
   jq_lf() { jq "$@" | tr -d '\r'; }
+  # pull_request の JSON は dispatch の分岐（`github.event_name == 'workflow_dispatch'` の数）の直後に並ぶ
+  n_dispatch="$(printf '%s' "${block}" | { grep -o "github.event_name == 'workflow_dispatch'" || true; } | wc -l | tr -d ' ')"
+  pr_index=$((n_dispatch + 1))
+  want_pr=""
+  for p in $(for q in ${parts}; do echo "${q}"; done | sort); do
+    [ "${p}" = cargo-test ] && continue
+    want_pr="${want_pr:+${want_pr},}${p}"
+  done
   n=0
   while IFS= read -r lit; do
     [ -n "${lit}" ] || continue
@@ -164,7 +174,11 @@ else
       fail "matrix include literal #${n} is not valid JSON with ubuntu-latest entries"
       continue
     fi
-    if [ "${got}" != all ] && [ "${got}" != "${want_split}" ]; then
+    if [ "${n}" -eq "${pr_index}" ]; then
+      if [ "${got}" != "${want_pr}" ]; then
+        fail "matrix include literal #${n} (pull_request): ubuntu-latest parts are '${got}', want '${want_pr}'"
+      fi
+    elif [ "${got}" != all ] && [ "${got}" != "${want_split}" ]; then
       fail "matrix include literal #${n}: ubuntu-latest parts are '${got}', want 'all' or '${want_split}'"
     fi
   done <<EOT
@@ -173,7 +187,6 @@ EOT
   # イベントは workflow_dispatch・pull_request・それ以外（push）。workflow_dispatch は入力 legs の選択肢ごとに分岐を
   # 持つ（2026-12-09）ため、式の中の `github.event_name == 'workflow_dispatch'` の数だけリテラルがあるとする。
   # リテラルの欠落や抽出の途中切れを検出する
-  n_dispatch="$(printf '%s' "${block}" | { grep -o "github.event_name == 'workflow_dispatch'" || true; } | wc -l | tr -d ' ')"
   if [ "${n_dispatch}" -lt 1 ]; then
     fail "platform-ci matrix include has no workflow_dispatch branch"
   fi

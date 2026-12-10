@@ -38,6 +38,7 @@ use fandhe_container_oci::config::{
 use fandhe_container_oci::error::OciErrorCode;
 use fandhe_container_oci::image_management::{
     ImageStore as OciImageStore, PublishedRootfsEntry, RecordSettings, expected_root_owner_for,
+    inspect_published_entry, read_entry_record_body, verify_private_meta,
 };
 use fandhe_container_oci::instrument::{NoopOciOpRecorder, OciOpRecorder};
 use fandhe_container_oci::layer::extract::{
@@ -56,8 +57,7 @@ use super::tree_remover::needs_userns_removal;
 use crate::adapter::ReleaseBudget;
 use crate::error::CriError;
 use crate::image_pull::{
-    DEFAULT_MAX_IMAGE_BYTES, PullConfig, PullError, canonical_reference, inspect_published_entry,
-    read_entry_record_body, verify_cache_root, verify_private_meta,
+    DEFAULT_MAX_IMAGE_BYTES, PullConfig, PullError, canonical_reference, verify_cache_root,
 };
 use crate::image_service::{ImageStore, MAX_IMAGE_FIELD_BYTES};
 use crate::runtime::v1::ImageSpec;
@@ -461,7 +461,7 @@ fn read_layers(
     expected_settings: &RecordSettings,
     owner: u32,
 ) -> Result<Vec<RecordedLayer>, CriError> {
-    let body = read_entry_record_body(entry, owner).map_err(CriError::from)?;
+    let body = read_entry_record_body(entry, owner).map_err(PullError::from_record)?;
     // pull と同じ照合点。写像の食い違いは固定文言の FAILED_PRECONDITION（#4799）
     let rest = expected_settings
         .match_record(&body)
@@ -893,17 +893,19 @@ impl RootfsSource for ImageRootfsSource {
         // （所有者一致・group/other 書き込み不可）を課す（pull の `blobs_dir` と同じ。OCI-7・SEC-1・#4283）。
         for meta in [published.parent_metadata(), published.metadata()] {
             let meta = meta.map_err(|e| CriError::from(PullError::from_store(&e)))?;
-            verify_private_meta(&meta, owner).map_err(CriError::from)?;
+            verify_private_meta(&meta, owner).map_err(PullError::from_record)?;
         }
         let blob_dirs = store
             .cached_blob_dir_metadata()
             .map_err(|e| CriError::from(PullError::from_store(&e)))?
             .ok_or_else(not_cached)?;
         for meta in &blob_dirs {
-            verify_private_meta(meta, owner).map_err(CriError::from)?;
+            verify_private_meta(meta, owner).map_err(PullError::from_record)?;
         }
         // 公開済みエントリは「pull が検証を完了した」印としてだけ見る。展開済み rootfs は開かず、書かない。
-        let Some(entry) = inspect_published_entry(&published, &id, owner, root_owner)? else {
+        let Some(entry) = inspect_published_entry(&published, &id, owner, root_owner)
+            .map_err(PullError::from_record)?
+        else {
             return Err(not_cached());
         };
         let settings = RecordSettings::new(&id, opts);

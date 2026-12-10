@@ -105,7 +105,11 @@ mod pull_recovery;
 pub use pull_recovery::StalePullRecovery;
 
 mod rootfs_record;
-pub use rootfs_record::{RecordSettings, RootfsRecordError, expected_root_owner_for};
+pub use rootfs_record::{
+    MAX_RECORD_BYTES, RECORD_FILE, ROOTFS_SUBDIR, RecordMatch, RecordSettings, RootfsRecordError,
+    UnpackRecord, check_unpack_record, expected_root_owner_for, inspect_published_entry,
+    read_entry_record_body, verify_private_meta, write_unpack_record,
+};
 
 mod tag;
 pub use tag::{ImageTagChange, ImageTagOutcome, ImageTagSource, MAX_TAG_REFS};

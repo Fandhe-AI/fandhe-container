@@ -288,8 +288,9 @@ rootless の user namespace の中での展開（#2382）: `extract.rs` の `cho
 で子を namespace へ入れ、ホストから見た所有者・setuid を照合。`newuidmap` の範囲写像のケース〔#2642〕を含む。`-- --ignored`。docs/verification/real-machine-tests.md）。
 
 PullImage の読み取り（#2534）: cri の `image_pull.rs` の `oci1_sec_config_rewritten_in_place_after_trust_check_is_rejected`
-（config は読んだ本文そのもののハッシュで照合する）・`oci1_unpack_record_worst_case_fits_within_the_limit`・
-`oci1_write_unpack_record_rejects_oversized_record_before_creating_it`、`tests/image_pull.rs` の
+（config は読んだ本文そのもののハッシュで照合する）、oci の `image_management/rootfs_record.rs` の
+`oci1_unpack_record_worst_case_fits_within_the_limit`・`oci1_write_unpack_record_rejects_oversized_record_before_creating_it`、
+cri の `tests/image_pull.rs` の
 `oci1_repair5_pull_rejects_fifo_unpack_record_without_hanging`・`oci1_pull_rejects_oversized_unpack_record_and_keeps_rootfs`・
 `oci1_repair5_pull_deadline_exceeded_during_extraction_is_not_published`。blob の信頼判定は oci の `check_blob_trust` に
 一本化し、`layer.rs` の `oci1_sec_blob_trust_*` で照合する。公開入口 `check_blob_trust(facts, owner: u32)` は所有者の

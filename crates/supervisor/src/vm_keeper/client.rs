@@ -562,13 +562,14 @@ fn open_keeper_log(base: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// 保持役の実行ファイル `exe` を `--base <base>` で、CLI の終了に巻き込まれないよう別プロセスグループで起動する
-/// （stdin / stdout は null。stderr は配置ディレクトリ直下の検証済みログ [`KEEPER_LOG_NAME`] へ追記し、操作別カウント・
-/// レイテンシ・起動失敗理由を CLI の終了後も残す。REPAIR-4。`PATH` 探索・シェルは使わない）。
+/// 保持役の実行ファイル `exe` を `--base <base>`（`capacity` があれば `--capacity <n>` も）で、CLI の終了に巻き込まれない
+/// よう別プロセスグループで起動する（stdin / stdout は null。stderr は配置ディレクトリ直下の検証済みログ [`KEEPER_LOG_NAME`]
+/// へ追記し、操作別カウント・レイテンシ・起動失敗理由を CLI の終了後も残す。REPAIR-4。`PATH` 探索・シェルは使わない）。
 ///
-/// `exe` は絶対パスに限る。相対パス・単なる実行ファイル名は `PATH` 探索で意図しないバイナリを起動しうるため、
-/// 起動前に `InvalidInput` で拒否する。
-pub fn spawn_keeper(exe: &Path, base: &Path) -> io::Result<Child> {
+/// - `exe` は絶対パスに限る。相対パス・単なる実行ファイル名は `PATH` 探索で意図しないバイナリを起動しうるため、
+///   起動前に `InvalidInput` で拒否する
+/// - `capacity` の範囲（1〜64）は保持役の引数の解析が確かめる（範囲外なら保持役が起動に失敗する）
+pub fn spawn_keeper(exe: &Path, base: &Path, capacity: Option<usize>) -> io::Result<Child> {
     use std::os::unix::process::CommandExt;
     if !exe.is_absolute() {
         return Err(io::Error::new(
@@ -577,10 +578,12 @@ pub fn spawn_keeper(exe: &Path, base: &Path) -> io::Result<Child> {
         ));
     }
     let log = open_keeper_log(base)?;
-    Command::new(exe)
-        .arg("--base")
-        .arg(base)
-        .process_group(0)
+    let mut cmd = Command::new(exe);
+    cmd.arg("--base").arg(base);
+    if let Some(n) = capacity {
+        cmd.arg("--capacity").arg(n.to_string());
+    }
+    cmd.process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log))
@@ -605,7 +608,7 @@ mod tests {
     #[test]
     fn spawn_keeper_rejects_non_absolute_exe() {
         for exe in ["fandhe-container-vm-keeper", "./keeper", "bin/keeper"] {
-            let e = spawn_keeper(Path::new(exe), Path::new("/tmp"))
+            let e = spawn_keeper(Path::new(exe), Path::new("/tmp"), None)
                 .expect_err("non-absolute exe must be rejected");
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{exe}");
         }

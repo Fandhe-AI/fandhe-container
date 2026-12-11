@@ -207,7 +207,7 @@ fn state_hash(bytes: &[u8]) -> String {
 }
 
 /// SHA-256 の小文字 hex 64 桁。oci の `Digest::sha256_of`（`sha256:` + 64 桁の不変条件）を使う。
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Digest::sha256_of(bytes);
     let s = digest.as_str();
     s.strip_prefix("sha256:").unwrap_or(s).to_owned()

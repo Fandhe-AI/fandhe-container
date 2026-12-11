@@ -1,5 +1,6 @@
 //! macOS の `create`・`start`・`stop`・`kill`・`state`・`delete` を VM 保持役（`<--root>/@vm-keeper`）へ中継する（設計 4.4 の B。MAC-4・CLI-1）。
 //!
+//! - 経路: `--isolation vm` の ID は vm 用ディレクトリの下の容量 1 の保持役へ（構成は docs/design/macos-isolation-vm.md）
 //! - 手順: 要求の検証 → plugin の検証と死活確認 → 保持役の起動か確認 → 中継 → 応答の ID・種別・状態の照合
 //! - create: 所属の登録 → bundle の配置（`keeper_bundle`）→ 起動しない中継。片付けは作られていないと確かな
 //!   失敗だけで、ほかは bundle と登録を残す（[`create_cleanup`]）
@@ -33,6 +34,7 @@ use fandhe_container_plugin::runtime_rpc::{
     CreateBody, DeleteBody, IdBody, KillBody, RuntimeAnnotations, RuntimeBundle, RuntimeId,
     RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
 };
+use fandhe_container_stack::schema::Isolation;
 use fandhe_container_supervisor::vm_keeper::client::{
     ENSURE_RUNNING_TIMEOUT_DEFAULT, KeeperClient, RELAY_BUDGET, RelayError, spawn_keeper,
 };
@@ -234,11 +236,33 @@ fn delete_vm(
     req: &RuntimeRequest,
     exit_wait: Duration,
 ) -> Result<(), Failed> {
+    remove_vm_when_stopped(
+        keeper,
+        recorder,
+        "vm_keeper_delete_cleanup",
+        exit_wait,
+        || delete_in_keeper(keeper, recorder, id, req, Spawn::No).map(|_| ()),
+    )
+}
+
+/// vm 経路の保持役の終了を待って vm 用ディレクトリを消す（delete と、何も残さなかった create の失敗で共通）。
+///
+/// - 居ない（ロックが取れる）: ロックを持ったまま消す。保持役の起動はロックで断られる
+/// - 居る: `before_wait` の後、`exit_wait` までロックの解放（終了）を待つ。期限切れは `TIMEOUT`
+///   （[`KEEPER_DID_NOT_STOP`]）でディレクトリを残す
+/// - 記録: `<stage>.wait_exit`（待ったときだけ）・`<stage>.remove_vm_dir`
+fn remove_vm_when_stopped(
+    keeper: &Keeper,
+    recorder: &OpRecorder,
+    stage: &str,
+    exit_wait: Duration,
+    before_wait: impl FnOnce() -> Result<(), Failed>,
+) -> Result<(), Failed> {
     let runtime = keeper.runtime_dir()?;
     let held = match KeeperLock::try_acquire(runtime) {
         Ok(lock) => lock,
         Err(e) if e.code() == ErrorCode::FailedPrecondition => {
-            delete_in_keeper(keeper, recorder, id, req, Spawn::No)?;
+            before_wait()?;
             let started = Instant::now();
             let waited = KeeperLock::acquire_within(runtime, exit_wait).map_err(|e| {
                 if e.code() == ErrorCode::Timeout {
@@ -249,7 +273,7 @@ fn delete_vm(
             });
             record(
                 recorder,
-                "vm_keeper_delete_cleanup.wait_exit",
+                &format!("{stage}.wait_exit"),
                 waited.is_ok(),
                 started.elapsed(),
             );
@@ -261,7 +285,7 @@ fn delete_vm(
     let removed = remove_vm_dir(&keeper.base);
     record(
         recorder,
-        "vm_keeper_delete_cleanup.remove_vm_dir",
+        &format!("{stage}.remove_vm_dir"),
         removed.is_ok(),
         started.elapsed(),
     );
@@ -358,6 +382,8 @@ fn delete_in_keeper(
 struct CreatePlan {
     id: ContainerId,
     source: keeper_bundle::Source,
+    /// `--isolation vm`（容量 1 の保持役で作る）か。
+    vm: bool,
 }
 
 /// create の要求を検証し、bundle を読む（保持役・共有ルートには触らない）。
@@ -395,22 +421,61 @@ fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, Tra
     Ok(CreatePlan {
         id: req.id().clone(),
         source,
+        vm: args.isolation == Some(Isolation::Vm),
     })
 }
 
 /// create を保持役へ中継する。順序は 所属の登録 → bundle の配置 → 中継（設計書「3 本目の記録」）。
 ///
-/// - 排他: 起動の確認の前から片付けの後まで [`IdLock`] を持つ
+/// - 排他: 呼び出し元（[`run_with`]）が [`IdLock`] を持つ
 /// - 大文字小文字だけ違う ID の置き場との衝突（IO-5）と登録の失敗は、何も片付けずに返す（他の create の物を消さない）
 /// - 中継は起動しない（`Spawn::No`）。起動し直した保持役は前の世代の登録を `Lost` で読み、Create を
 ///   `MSG_CREATE_NOT_REGISTERED` で断る（vm_keeper の `create_unregistered`）。起こしても VM の起動の費用だけで作れない
 /// - 配置・中継の失敗の片付けは [`create_cleanup`] が判定する
 /// - 記録: 登録を `vm_keeper_register`、複製を `vm_keeper_bundle_copy`（大きさは [`copy_size`]）、片付けを段ごとに
+#[cfg(target_os = "macos")]
 fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> Result<(), Failed> {
-    let _lock =
-        IdLock::acquire(&keeper.locks, plan.id.as_str(), ID_LOCK_WAIT).map_err(Failed::Relay)?;
-    ensure_keeper(keeper, recorder).map_err(Failed::Relay)?;
-    keeper_bundle::check_case_free(keeper.client.share_root(), &plan.id).map_err(Failed::Relay)?;
+    create_with(keeper, recorder, plan, KEEPER_EXIT_WAIT)
+}
+
+/// `create_relayed` の本体（vm 経路の片付けで保持役の終了を待つ上限だけを引数で受ける。試験は短くする）。
+///
+/// この create が作った vm 用ディレクトリは、失敗で何も残さなかったときだけ保持役の終了を待って消す
+/// （段は `vm_keeper_create_cleanup`）。消せなければ元の失敗に添えて残し、delete が片付ける。
+fn create_with(
+    keeper: &Keeper,
+    recorder: &OpRecorder,
+    plan: CreatePlan,
+    exit_wait: Duration,
+) -> Result<(), Failed> {
+    let (failed, clean) = match create_body(keeper, recorder, plan) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if !(keeper.made_vm && clean) {
+        return Err(failed);
+    }
+    match remove_vm_when_stopped(
+        keeper,
+        recorder,
+        "vm_keeper_create_cleanup",
+        exit_wait,
+        || Ok(()),
+    ) {
+        Ok(()) => Err(failed),
+        Err(_) => Err(append(failed, "the vm directory was kept for delete")),
+    }
+}
+
+/// create の中継の手順。失敗は（元の失敗, 何も残さなかったか）で返す。
+fn create_body(
+    keeper: &Keeper,
+    recorder: &OpRecorder,
+    plan: CreatePlan,
+) -> Result<(), (Failed, bool)> {
+    let clean = |e: TraitError| (Failed::Relay(e), true);
+    ensure_keeper(keeper, recorder).map_err(clean)?;
+    keeper_bundle::check_case_free(keeper.client.share_root(), &plan.id).map_err(clean)?;
     let started = Instant::now();
     let registered = keeper
         .client
@@ -422,7 +487,7 @@ fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> R
         registered.is_ok(),
         started.elapsed(),
     );
-    registered.map_err(Failed::Relay)?;
+    registered.map_err(clean)?;
     let dir = match keeper_bundle::create_dir(keeper.client.share_root(), &plan.id) {
         Ok(dir) => dir,
         Err(e) => {
@@ -478,14 +543,14 @@ fn copy_size(bytes: u64) -> &'static str {
 ///
 /// - 記録: 片付けは段ごとに `vm_keeper_create_cleanup.remove`（bundle があるときだけ）・`.unregister`、
 ///   残したら `vm_keeper_create_cleanup.kept.<replied|unsure>`（失敗）
-/// - 戻り値: 元の失敗（code は変えない）。残したものがあれば文言に固定文言で添える
+/// - 戻り値: 元の失敗（code は変えない）と、何も残さなかったか。残したものがあれば文言に固定文言で添える
 fn create_cleanup(
     keeper: &Keeper,
     recorder: &OpRecorder,
     id: &ContainerId,
     dir: Option<&Path>,
     failed: Failed,
-) -> Failed {
+) -> (Failed, bool) {
     if !nothing_created(&failed) {
         let why = if matches!(failed, Failed::Replied(_)) {
             "replied"
@@ -498,9 +563,12 @@ fn create_cleanup(
             false,
             Duration::ZERO,
         );
-        return append(
-            failed,
-            "the bundle and the registration were kept for delete",
+        return (
+            append(
+                failed,
+                "the bundle and the registration were kept for delete",
+            ),
+            false,
         );
     }
     let removed = dir.is_none_or(|d| {
@@ -527,12 +595,15 @@ fn create_cleanup(
         started.elapsed(),
     );
     let left = match (removed, unregistered) {
-        (true, true) => return failed,
+        (true, true) => return (failed, true),
         (false, true) => "the placed bundle",
         (true, false) => "the registration",
         (false, false) => "the placed bundle and the registration",
     };
-    append(failed, &format!("cleanup left {left} behind"))
+    (
+        append(failed, &format!("cleanup left {left} behind")),
+        false,
+    )
 }
 
 /// create の失敗が、VM とコンテナを作っていないと確かか。
@@ -591,8 +662,10 @@ where
 /// `<状態ルート>/@vm-keeper` の既定の保持役。vm 用ディレクトリは置かれた ID と照合し、違えば断る（[`check_vm_id`]）。
 ///
 /// - 排他: ID を持つ要求は `@vm-keeper` を検証してから [`IdLock`] を取り（待ちの上限は `id_lock_wait`）、その後で
-///   経路の判定・ID の照合・vm 用ディレクトリの下の作成をする。vm 経路と delete は `body` の終わりまで持つ
-///   （vm 用ディレクトリの削除と同じ ID の起動を直列にする）。既定の経路のほかの操作は経路を決めたら放す
+///   経路の判定・ID の照合・vm 用ディレクトリの作成をする。vm 経路と create・delete は `body` の終わりまで持つ
+///   （vm 用ディレクトリの作成・削除と同じ ID の操作を直列にする）。既定の経路のほかの操作は経路を決めたら放す
+/// - create: `--isolation vm` は vm 用ディレクトリを作って容量 1 の保持役へ、省略・`shared-vm` は既定の保持役へ。
+///   同じ ID がもう一方の経路に在れば `ALREADY_EXISTS`（[`other_isolation`]）で何も作らない
 #[expect(
     clippy::too_many_arguments,
     reason = "試験が差し替える口を引数で受ける"
@@ -619,7 +692,7 @@ fn run_with<T: RouteId>(
                 .route_id()
                 .map(|id| IdLock::acquire(&locks, id, id_lock_wait))
                 .transpose()?;
-            let vm = match req.route_id() {
+            let mut vm = match req.route_id() {
                 Some(id) => vm_dir(&locks, id)?,
                 None => None,
             };
@@ -627,18 +700,37 @@ fn run_with<T: RouteId>(
             if let (Some(id), Some(dir)) = (req.route_id(), &vm) {
                 check_vm_id(dir, id, op_name == "delete")?;
             }
+            let exe = keeper_exe()?;
+            // 同じ ID を 2 つの経路に作らない（経路を選ぶのは vm 用ディレクトリの有無だけのため）。
+            let mut made_vm = false;
+            match (req.create_vm(), req.route_id(), &vm) {
+                (Some(false), _, Some(_)) => return Err(other_isolation()),
+                (Some(true), Some(id), None) => {
+                    let id = ContainerId::new(id)?;
+                    if keeper_bundle::placed(default_client.share_root(), &id)? {
+                        return Err(other_isolation());
+                    }
+                    vm = Some(make_vm_dir(&locks, id.as_str())?);
+                    made_vm = true;
+                }
+                _ => {}
+            }
             let client = match &vm {
-                Some(dir) => KeeperClient::new(dir)?,
+                Some(dir) => KeeperClient::new(dir).inspect_err(|_| {
+                    if made_vm {
+                        let _ = remove_vm_dir(dir);
+                    }
+                })?,
                 None => default_client,
             };
-            let exe = keeper_exe()?;
-            let id_lock = id_lock.filter(|_| vm.is_some() || op_name == "delete");
+            let id_lock =
+                id_lock.filter(|_| vm.is_some() || matches!(op_name, "delete" | "create"));
             Ok((
                 req,
                 Keeper {
-                    base: vm.clone().unwrap_or_else(|| locks.clone()),
-                    locks,
+                    base: vm.clone().unwrap_or(locks),
                     vm: vm.is_some(),
+                    made_vm,
                     client,
                     exe,
                     _id_lock: id_lock,
@@ -664,7 +756,7 @@ fn single(
 
 /// 同じ ID の create・delete をプロセスをまたいで直列にするロック（`<基準ディレクトリ>/cli-id-locks/<ID>` の flock）。
 ///
-/// - 範囲: create は登録の前から片付けの後まで、ID を持つほかの操作は [`run_with`] の「排他」のとおり。持つのは
+/// - 範囲: [`run_with`] の「排他」のとおり（create・delete と vm 経路は `body` の終わりまで）。持つのは
 ///   1 つだけで、保持役はこのロックを取らないため、待ちは輪にならない（持つ間の保持役との通信はそれぞれ期限つき）
 /// - 信頼: 置き場は `KeeperClient::new` が確かめた 0700 の `@vm-keeper` の下（経路によらない。同じ UID の CLI だけが
 ///   触る）。vm 用ディレクトリの外に置き、delete の削除で消えない
@@ -731,12 +823,12 @@ impl Drop for IdLock {
 
 /// 保持役の窓口（基準ディレクトリ・クライアント・起動に使う実行ファイル）。
 struct Keeper {
-    /// 保持役の基準ディレクトリ（既定の経路は `locks` と同じ、vm 経路は vm 用ディレクトリ）。
+    /// 保持役の基準ディレクトリ（既定の経路は `<状態ルート>/@vm-keeper`、vm 経路は vm 用ディレクトリ）。
     base: PathBuf,
-    /// [`IdLock`] の置き場の基準（経路によらず `<状態ルート>/@vm-keeper`）。
-    locks: PathBuf,
     /// vm 経路（容量 1 の保持役で起動し、delete で vm 用ディレクトリを消す）か。
     vm: bool,
+    /// この create が vm 用ディレクトリを作ったか（何も作らずに失敗したら消す。[`create_with`]）。
+    made_vm: bool,
     client: KeeperClient,
     exe: PathBuf,
     /// 操作の終わりまで持つ [`IdLock`]（[`run_with`] の「排他」）。
@@ -746,6 +838,11 @@ struct Keeper {
 /// 経路を選ぶ ID を要求から取り出す（`None` は既定の経路）。
 trait RouteId {
     fn route_id(&self) -> Option<&str>;
+
+    /// create の経路の指定（`Some(true)` は `--isolation vm`）。create 以外は `None`。
+    fn create_vm(&self) -> Option<bool> {
+        None
+    }
 }
 
 impl RouteId for (RuntimeRequest, Expect) {
@@ -766,10 +863,13 @@ impl RouteId for (ContainerId, RuntimeRequest) {
     }
 }
 
-/// vm の create は入口が `UNIMPLEMENTED` のため既定の経路だけ（MAC-4・#5437）。
 impl RouteId for CreatePlan {
     fn route_id(&self) -> Option<&str> {
-        None
+        Some(self.id.as_str())
+    }
+
+    fn create_vm(&self) -> Option<bool> {
+        Some(self.vm)
     }
 }
 
@@ -834,6 +934,51 @@ fn check_vm_id(dir: &Path, id: &str, missing_ok: bool) -> Result<(), TraitError>
     } else {
         Err(mismatch())
     }
+}
+
+/// `id` の vm 用ディレクトリを 0700 で作り、ID のファイル（0600）を置く。
+///
+/// - 前提: 呼び出し側が ID の [`IdLock`] を持ち、[`vm_dir`] が `None` を返した後
+/// - エラー: 作れない・既に在るは `INTERNAL`。ID のファイルを書けなければ作ったディレクトリを消す
+fn make_vm_dir(locks: &Path, id: &str) -> Result<PathBuf, TraitError> {
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let internal = || TraitError::new(ErrorCode::Internal, "the vm directory could not be created");
+    let digest = super::image_refs::sha256_hex(id.as_bytes());
+    let name = digest.get(..VM_DIR_NAME_LEN).ok_or_else(internal)?;
+    let dirs = locks.parent().ok_or_else(internal)?.join(VM_DIRS_NAME);
+    match std::fs::DirBuilder::new().mode(0o700).create(&dirs) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(internal()),
+    }
+    if !std::fs::symlink_metadata(&dirs).is_ok_and(|m| m.is_dir()) {
+        return Err(internal());
+    }
+    let dir = dirs.join(name);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|_| internal())?;
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(keeper_bundle::O_NOFOLLOW)
+        .open(dir.join(VM_ID_FILE_NAME))
+        .and_then(|mut f| f.write_all(id.as_bytes()));
+    if written.is_err() {
+        let _ = remove_vm_dir(&dir);
+        return Err(internal());
+    }
+    Ok(dir)
+}
+
+/// 同じ ID が既定の経路と `--isolation vm` の経路の一方に在るのに、もう一方で create したときの `ALREADY_EXISTS`。
+fn other_isolation() -> TraitError {
+    TraitError::new(
+        ErrorCode::AlreadyExists,
+        "the container already exists with another isolation mode",
+    )
 }
 
 /// 中継の前に保持役を起動するか。
@@ -2213,7 +2358,23 @@ mod tests {
                 std::fs::read_to_string(self.dir.join("keeper.sh.args")).expect("args")
             }
 
-            /// `id` の vm 用ディレクトリを 0700 で作り、`owner` を ID のファイルに書く（作るのは 3 本目の create）。
+            /// `--isolation vm` の create を別スレッドで走らせ、作られた vm 用ディレクトリに偽の保持役を置いて通す
+            /// （起動役は終了コード 5 で終わり、CLI は保持役の応答を期限まで待つ）。
+            fn vm_create(&self, argv: &[&str], mode: Mode, hold: bool) -> (CliExit, FakeKeeper) {
+                let dir = self.vm_dir_path("c1");
+                std::thread::scope(|s| {
+                    let creating = s.spawn(|| self.run(argv));
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !self.marker().exists() {
+                        assert!(Instant::now() < deadline, "the vm keeper was not spawned");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let keeper = self.vm_keeper(&dir, mode, hold);
+                    (creating.join().expect("create thread"), keeper)
+                })
+            }
+
+            /// `id` の vm 用ディレクトリを 0700 で作り、`owner` を ID のファイルに書く（本番は `--isolation vm` の create が作る）。
             fn vm_dir(&self, id: &str, owner: Option<&str>) -> PathBuf {
                 use std::os::unix::fs::DirBuilderExt as _;
                 let (global, _) = self.global(&[]);
@@ -2251,6 +2412,12 @@ mod tests {
                     locks,
                     lock,
                 )
+            }
+
+            /// `id` の vm 用ディレクトリの位置（作らない）。
+            fn vm_dir_path(&self, id: &str) -> PathBuf {
+                let digest = super::super::super::image_refs::sha256_hex(id.as_bytes());
+                self.dir.join("s").join(VM_DIRS_NAME).join(&digest[..16])
             }
 
             /// 起動役が呼ばれた印（試験の実行ファイルが呼ばれるたびに 1 行足す）。
@@ -2332,16 +2499,10 @@ mod tests {
                     Some("create") => {
                         let a = parse_create(args).expect("create args");
                         let build = || create_plan(&global, &a);
-                        let r = run_with(
-                            &global,
-                            "create",
-                            build,
-                            create_relayed,
-                            backend,
-                            exe,
-                            log,
-                            w,
-                        );
+                        let body = |k: &Keeper, rec: &OpRecorder, plan| {
+                            create_with(k, rec, plan, self.exit_wait)
+                        };
+                        let r = run_with(&global, "create", build, body, backend, exe, log, w);
                         lifecycle_exit(LifecycleOp::Create, r)
                     }
                     other => panic!("unexpected command {other:?}"),
@@ -3759,11 +3920,13 @@ mod tests {
             assert!(!scene.marker().exists(), "no keeper is spawned");
         }
 
-        /// vm 経路の delete は片付けの終わりまで ID のロックを持ち、その間の start は保持役を起こさず `TIMEOUT`
-        /// で返る（MAC-4・#5437）。
+        /// vm 経路の delete は片付けの終わりまで ID のロックを持ち、その間の start・create（両経路）は保持役を
+        /// 起こさず `TIMEOUT` で返る（MAC-4・#5437）。
         #[test]
         fn mac4_5437_vm_start_waits_for_the_delete_to_clean_up() {
             let mut scene = Scene::new("vmlk2");
+            let b = scene.bundle(CONFIG);
+            let b_arg = b.to_str().expect("utf-8");
             scene.exit_wait = Duration::from_secs(30);
             scene.id_wait = Duration::from_millis(500);
             let dir = scene.vm_dir("c1", Some("c1"));
@@ -3786,11 +3949,17 @@ mod tests {
                     assert!(Instant::now() < deadline, "delete did not take the id lock");
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                let exit = scene.run(&["start", "c1"]);
-                let CliExit::Runtime(e) = exit else {
-                    panic!("start during the delete must wait: {exit:?}");
-                };
-                assert_eq!((e.code(), e.message()), (ErrorCode::Timeout, ID_LOCK_BUSY));
+                for argv in [
+                    &["start", "c1"][..],
+                    &["create", "--isolation", "vm", "--bundle", b_arg, "c1"],
+                    &["create", "--bundle", b_arg, "c1"],
+                ] {
+                    let exit = scene.run(argv);
+                    let CliExit::Runtime(e) = exit else {
+                        panic!("{argv:?} during the delete must wait: {exit:?}");
+                    };
+                    assert_eq!((e.code(), e.message()), (ErrorCode::Timeout, ID_LOCK_BUSY));
+                }
                 drop(alive);
                 deleting.join().expect("delete thread")
             });
@@ -3798,7 +3967,11 @@ mod tests {
             assert!(!dir.exists(), "the vm directory is removed");
             assert!(!scene.marker().exists(), "no keeper is spawned");
             let served = vm.finish_all();
-            assert_eq!(served.relays, [delete_body(false)], "start is not relayed");
+            assert_eq!(
+                served.relays,
+                [delete_body(false)],
+                "start and create are not relayed"
+            );
         }
 
         /// vm 経路でも ID のロックの置き場 `@vm-keeper` を既定の経路と同じく確かめ、group が書ける・symlink なら何も
@@ -3851,6 +4024,149 @@ mod tests {
                 );
                 assert!(!lock_dir.exists(), "{tag}: no id lock is created");
             }
+        }
+
+        /// `--isolation vm` の create は vm 用ディレクトリ（0700）と ID のファイル（0600）を作り、容量 1 の保持役を
+        /// 起こして、その共有ルートへ置いた bundle で作る。delete までの各段は ID のロックの下で行う（MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_create_makes_its_dir_and_keeper() {
+            let scene = Scene::new("vmcr1");
+            let b = scene.bundle(CONFIG);
+            let b_arg = b.to_str().expect("utf-8");
+            let argv = ["create", "--isolation", "vm", "--bundle", b_arg, "c1"];
+            let (exit, vm) = scene.vm_create(&argv, Mode::Answer, true);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            let dir = scene.vm_dir_path("c1");
+            assert_eq!(
+                [dir.as_path(), &dir.join(VM_ID_FILE_NAME)].map(mode_of),
+                [0o700, 0o600]
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join(VM_ID_FILE_NAME)).expect("id"),
+                "c1"
+            );
+            let want = format!("--base\n{}\n--capacity\n1\n", dir.display());
+            assert_eq!(scene.spawn_args(), want);
+            assert!(matches!(scene.run(&["start", "c1"]), CliExit::Success));
+            assert!(matches!(scene.run(&["delete", "c1"]), CliExit::Success));
+            assert!(!dir.exists(), "delete removes the vm directory");
+            let share = KeeperClient::new(scene.dir.join("s").join(KEEPER_DIR_NAME).as_path())
+                .expect("client")
+                .share_root()
+                .to_path_buf();
+            assert!(!share.join("c1").exists(), "the default keeper is not used");
+            let served = vm.finish_all();
+            assert_eq!(served.relays.len(), 3, "{:?}", served.relays);
+            assert_eq!(
+                served.registry,
+                [Request::Register(cid("c1")), Request::Unregister(cid("c1"))]
+            );
+            assert_eq!(served.held, [true; 4], "create and delete hold the id lock");
+        }
+
+        /// 同じ ID がもう一方の経路に在れば、create は何も作らず `ALREADY_EXISTS` で断る（MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_create_refuses_the_other_isolation() {
+            let refused = |exit: CliExit| {
+                let CliExit::Runtime(e) = exit else {
+                    panic!("a mixed isolation must be refused: {exit:?}");
+                };
+                assert_eq!(
+                    (e.op(), e.code(), e.message()),
+                    (
+                        LifecycleOp::Create,
+                        ErrorCode::AlreadyExists,
+                        other_isolation().message()
+                    )
+                );
+            };
+            let scene = Scene::new("vmmix1");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            let b_arg = b.to_str().expect("utf-8");
+            let keeper = scene.keeper(Mode::Answer);
+            let exit = scene.run(&["create", "--bundle", b_arg, "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            refused(scene.run(&["create", "--isolation", "vm", "--bundle", b_arg, "c1"]));
+            assert!(!scene.dir.join("s").join(VM_DIRS_NAME).exists());
+            assert!(share.join("c1").is_dir(), "the default container is kept");
+            assert_eq!(keeper.finish_all().registry, [Request::Register(cid("c1"))]);
+
+            let scene = Scene::new("vmmix2");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            let b_arg = b.to_str().expect("utf-8");
+            let dir = scene.vm_dir("c1", Some("c1"));
+            for argv in [
+                &["create", "--bundle", b_arg, "c1"][..],
+                &[
+                    "create",
+                    "--isolation",
+                    "shared-vm",
+                    "--bundle",
+                    b_arg,
+                    "c1",
+                ],
+            ] {
+                refused(scene.run(argv));
+            }
+            assert!(!share.join("c1").exists());
+            assert!(
+                dir.join(VM_ID_FILE_NAME).is_file(),
+                "the vm directory is kept"
+            );
+            assert!(!scene.marker().exists(), "no keeper is spawned");
+        }
+
+        /// vm の create が何も作らずに失敗したら、保持役の終了を確かめて vm 用ディレクトリを消す。plugin の失敗の答え
+        /// （作ったか不確か）なら bundle・登録とともに残し、delete が片付ける（MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_create_failure_removes_only_an_empty_dir() {
+            let scene = Scene::new("vmcr2");
+            let b = scene.bundle(CONFIG);
+            let b_arg = b.to_str().expect("utf-8");
+            let argv = ["create", "--isolation", "vm", "--bundle", b_arg, "c1"];
+            let mode = Mode::CreateRefused {
+                message: MSG_CREATE_NOT_REGISTERED,
+                unregister_fails: false,
+            };
+            let (exit, vm) = scene.vm_create(&argv, mode, true);
+            let CliExit::Runtime(e) = exit else {
+                panic!("a refused create must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (ErrorCode::FailedPrecondition, MSG_CREATE_NOT_REGISTERED)
+            );
+            assert!(
+                !scene.vm_dir_path("c1").exists(),
+                "the vm directory is removed"
+            );
+            // 偽の保持役は登録の解除で終わる（ロックを放す）ので、待たずに消す。
+            let op = "\"vm_keeper_create_cleanup.remove_vm_dir\",1,0,1";
+            assert!(scene.ops().iter().any(|o| o == op));
+            vm.finish_all();
+
+            let scene = Scene::new("vmcr3");
+            let b = scene.bundle(CONFIG);
+            let b_arg = b.to_str().expect("utf-8");
+            let argv = ["create", "--isolation", "vm", "--bundle", b_arg, "c1"];
+            let mode = Mode::CreateRefused {
+                message: "plugin backend call failed with FAILED_PRECONDITION",
+                unregister_fails: false,
+            };
+            let (exit, vm) = scene.vm_create(&argv, mode, true);
+            assert!(!matches!(exit, CliExit::Success), "{exit:?}");
+            let dir = scene.vm_dir_path("c1");
+            assert!(
+                dir.join(VM_ID_FILE_NAME).is_file(),
+                "the vm directory is kept"
+            );
+            assert_eq!(vm.finish_all().registry, [Request::Register(cid("c1"))]);
+            let vm = scene.vm_keeper(&dir, Mode::Answer, true);
+            assert!(matches!(scene.run(&["delete", "c1"]), CliExit::Success));
+            assert!(!dir.exists(), "delete removes the vm directory");
+            assert_eq!(vm.finish_all().registry, [Request::Unregister(cid("c1"))]);
         }
 
         /// vm 用ディレクトリの置き場 `@vm-keeper-vm` が symlink なら辿らずに `INTERNAL` で断り、無ければ既定の経路

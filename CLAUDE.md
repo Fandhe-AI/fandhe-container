@@ -101,6 +101,7 @@ fandhe-container/
 │   │   ├── macos-vm-strategy.md   # macOS の VM 利用方式（既定: 常駐 VM 共用＋軽量プロセス分離／オプション: 1 コンテナ = 1 VM。TASK-66・MAC-4）
 │   │   ├── macos-vm-cold-start-bench.md  # 実 VM の cold start 計測ハーネスの計測区間・分解能・出力（crates/platform-macos/tests/vm_cold_start.rs。実機前提・合否は出さない。TASK-70 準備・#1879・MAC-2。区間はオーナー確認待ち）
 │   │   ├── macos-shared-vm.md     # macOS 既定方式（常駐 VM 共用）の未決事項の設計案（保持役・bind mount・ゲスト内実行・計測対象。TASK-191・#1905・MAC-4。承認待ち #1906）
+│   │   ├── macos-isolation-vm.md  # macOS の `--isolation vm`（1 コンテナ = 1 VM）の構成（vm 用ディレクトリ・容量 1 の保持役・ロックの順・経路の混在の拒否・後始末。#5437・MAC-4・CLI-1）
 │   │   ├── fs-normalization.md   # FS 正規化（NFC/NFD の別表記の衝突を検出して拒否・名前は書き換えない。TASK-21・IO-5）
 │   │   ├── oci-layer-special-bits.md  # レイヤー展開の setuid / setgid / sticky を所有者の写像に合わせて保持する条件（既定は落とす。#1810・OCI-1・SEC-5）と、tar の uid/gid を subuid 範囲へ写像して chown する経路・rootful で特殊ビットを残す条件（#2225）
 │   │   ├── pull-inventory-wiring.md  # pull の結果を ImageStore の在庫へ登録する配線の判断記録（入口は cri の OciImagePuller::pull・手順と順序・孤児リースの分析と fsync・subuid のずれの検出方針・スコープ外。#2539・OCI-1・OCI-7・CRI-3）

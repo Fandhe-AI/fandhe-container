@@ -185,6 +185,17 @@ pub(super) fn remove_placed(share: &Path, id: &ContainerId) -> Result<bool, Trai
     removed.map(|()| true).map_err(|e| removing(&e))
 }
 
+/// 共有ルート `share` に `id` の bundle が置かれているか（名前のバイト一致。共有ルートが無ければ `false`）。
+///
+/// - エラー: 共有ルートの形の違反は `FAILED_PRECONDITION`、読めなければ `INTERNAL`
+pub(super) fn placed(share: &Path, id: &ContainerId) -> Result<bool, TraitError> {
+    match fs::symlink_metadata(share) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        _ => plain_share(share)?,
+    }
+    has_entry(share, id).map_err(|e| placing(&e))
+}
+
 /// 共有ルートに、名前が ID とバイトで完全一致する項目があるか（大文字小文字を区別しない FS でも綴りで比べる）。
 // ponytail: 共有ルートを全件読む（O(コンテナ数)）。数が問題になったら F_GETPATH 等で実名を引く。
 fn has_entry(share: &Path, id: &ContainerId) -> io::Result<bool> {

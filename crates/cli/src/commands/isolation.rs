@@ -1,7 +1,8 @@
 //! `create --isolation` の OS ごとの可否（CLI-1・STACK-1・MAC-4・MVM-1・WIN-1・#2283）。
 //!
 //! - macOS の `shared-vm` は既定（保持役への中継）と同じ経路で受ける
-//! - `vm` はどの OS も未実装（macOS は #5437・Linux は #5438）
+//! - macOS の `vm` は容量 1 の保持役へ中継する（#5437。構成は docs/design/macos-isolation-vm.md）。
+//!   Linux・Windows は未実装（Linux は #5438）
 //! - Linux の `shared-vm` は対象外。ただし Windows ホストからの中継（印 [`WINDOWS_HOST_RELAY_ENV`]）では
 //!   WSL2 の VM が既定なので、既定と同じ意味で受ける（WIN-1・#5439。`up` の子の create は印を継ぐ）
 //!
@@ -31,7 +32,7 @@ fn unwired_with(isolation: Option<Isolation>, windows_relayed: bool) -> Option<C
     let wired = match isolation {
         None => true,
         Some(Isolation::SharedVm) => cfg!(target_os = "macos") || windows_relayed,
-        Some(Isolation::Vm) => false,
+        Some(Isolation::Vm) => cfg!(target_os = "macos"),
     };
     (!wired).then(|| CliError::new(ErrorCode::Unimplemented, MSG_UNIMPLEMENTED))
 }
@@ -40,16 +41,15 @@ fn unwired_with(isolation: Option<Isolation>, windows_relayed: bool) -> Option<C
 mod tests {
     use super::*;
 
-    /// WIN-1・CLI-1・#5439: 中継の印があれば `shared-vm` を受け、`vm` は印があっても `UNIMPLEMENTED`。
+    /// WIN-1・CLI-1・MAC-4・#5439・#5437: 中継の印があれば `shared-vm` を受ける。`vm` は印に依らず
+    /// macOS だけで受ける。
     #[test]
     fn win1_cli1_5439_windows_relay_accepts_shared_vm_only() {
         let code = |iso, relayed| unwired_with(iso, relayed).map(|e| e.code());
+        let vm = (!cfg!(target_os = "macos")).then_some(ErrorCode::Unimplemented);
         for relayed in [false, true] {
             assert_eq!(code(None, relayed), None);
-            assert_eq!(
-                code(Some(Isolation::Vm), relayed),
-                Some(ErrorCode::Unimplemented)
-            );
+            assert_eq!(code(Some(Isolation::Vm), relayed), vm);
         }
         assert_eq!(code(Some(Isolation::SharedVm), true), None);
         let without = (!cfg!(target_os = "macos")).then_some(ErrorCode::Unimplemented);

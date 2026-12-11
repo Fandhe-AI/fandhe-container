@@ -1,5 +1,5 @@
-//! CLI の実行ファイルから保持役の実プロセスを起動・接続し、create→start→state→stop→delete と bind の拒否を
-//! 通す受け入れ試験（MAC-4・CLI-1・#2281）。
+//! CLI の実行ファイルから保持役の実プロセスを起動・接続し、create→start→state→stop→delete・bind の拒否・
+//! `--isolation vm` の一巡と経路の混在の拒否を通す受け入れ試験（MAC-4・CLI-1・#2281・#5437）。
 //!
 //! 試験バイナリ自身が実行ファイル名で 3 役を兼ねる:
 //! - `fandhe-container-vm-keeper`: 保持役。本番の bin と同じ `vm_keeper::run_main` を呼ぶ
@@ -48,13 +48,16 @@ mod mac {
 
     const KEEPER_FILE: &str = "fandhe-container-vm-keeper";
     const PLUGIN_FILE: &str = "fandhe-container-plugin-macos";
-    /// 保持役（置き場の直下）と常駐の plugin（コンソールログの置き場所）が自分の pid を追記するファイル。
+    /// 保持役が自分の pid を追記するファイル（置き場の直下）。
     const PID_FILE: &str = "keeper.pid";
+    /// 常駐の plugin が自分の pid を追記するファイル（置き場の直下。vm 用ディレクトリは delete で消えるため）。
+    const PLUGIN_PID_FILE: &str = "plugin.pid";
     /// 偽のゲストが受けた argv を 1 行ずつ追記するファイル（コンソールログの置き場所の直下）。
     const RELAY_LOG: &str = "relays.log";
-    /// CLI の 1 回の呼び出しの期限。CLI 自身の待ちの最長（ID のロック待ち 60 秒）を超えないように合わせた。通常は
-    /// 保持役の起動の期限 10 秒・stop の猶予 10 秒＋SIGKILL 後 5 秒の内に終わる。
-    const CLI_WITHIN: Duration = Duration::from_secs(60);
+    /// CLI の 1 回の呼び出しの期限。CLI 自身の待ちの最長（vm の delete の保持役の終了待ち 80 秒）より長くし、
+    /// 遅れたときも CLI の `TIMEOUT` の出力を残す。通常は保持役の起動の期限 10 秒・stop の猶予 10 秒＋SIGKILL 後
+    /// 5 秒の内に終わる。
+    const CLI_WITHIN: Duration = Duration::from_secs(100);
     /// 保持役の SIGKILL 後に消えるまで待つ期限。
     const GONE_WITHIN: Duration = Duration::from_secs(10);
     const CONFIG: &str = r#"{"ociVersion":"1.2.0","root":{"path":"rootfs","readonly":true},"process":{"user":{"uid":0,"gid":0},"args":["/bin/true"],"cwd":"/"},"linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"user"}]}}"#;
@@ -65,6 +68,9 @@ mod mac {
 
     /// bind を含む create の stderr（MSG_BIND_UNSUPPORTED は core が code だけにするため CLI まで届かない）。
     const BIND_REJECTED: &str = r#"{"level":"error","event":"oci_runtime_error","op":"create","code":"UNIMPLEMENTED","message":"plugin backend call failed with UNIMPLEMENTED; the bundle and the registration were kept for delete"}"#;
+
+    /// 同じ ID がもう一方の経路に在るときの create の stderr。
+    const OTHER_ISOLATION: &str = r#"{"level":"error","event":"oci_runtime_error","op":"create","code":"ALREADY_EXISTS","message":"the container already exists with another isolation mode"}"#;
 
     /// CLI の実行ファイルが無いときの stderr（固定の文言）。
     const CLI_MISSING: &str = "keeper_acceptance: FAILED: target/<profile>/fandhe-container is missing; run `cargo build -p fandhe-container-cli` first";
@@ -98,12 +104,18 @@ mod mac {
         }
     }
 
-    /// 保持役。`--base <base>` の 2 つ上（試験の置き場）へ pid を追記してから本番の入口を呼ぶ（後片付け用）。
+    /// 状態ルート `<置き場>/s` の配下のパス `p` から試験の置き場を返す。
+    fn fixture_top(p: &Path) -> Option<&Path> {
+        p.ancestors()
+            .find(|a| a.file_name().is_some_and(|n| n == "s"))?
+            .parent()
+    }
+
+    /// 保持役。`--base <base>` から試験の置き場を求めて pid を追記してから本番の入口を呼ぶ（後片付け用）。
     fn keeper_role() -> ExitCode {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
-        if let [flag, base] = args.as_slice()
-            && flag == "--base"
-            && let Some(top) = Path::new(base).parent().and_then(Path::parent)
+        if let Some(i) = args.iter().position(|a| a == "--base")
+            && let Some(top) = args.get(i + 1).and_then(|b| fixture_top(Path::new(b)))
         {
             append_line(&top.join(PID_FILE), &std::process::id().to_string());
         }
@@ -145,7 +157,8 @@ mod mac {
             adapter = adapter.with_shares(shares);
         }
         if let Some(dir) = cfg.console_log_dir() {
-            append_line(&dir.join(PID_FILE), &std::process::id().to_string());
+            let top = fixture_top(dir).expect("console log dir under the state root");
+            append_line(&top.join(PLUGIN_PID_FILE), &std::process::id().to_string());
             let (kernel, initrd) = (dir.join("boot-kernel"), dir.join("boot-initrd"));
             fs::write(&kernel, b"").expect("kernel");
             fs::write(&initrd, b"").expect("initrd");
@@ -431,8 +444,13 @@ mod mac {
         /// 保持役と常駐の plugin の pid。
         fn pids(&self) -> Result<Vec<String>, String> {
             let mut pids = self.keeper_pids()?;
-            pids.extend(read_lines(&self.console_dir().join(PID_FILE))?);
+            pids.extend(self.plugin_pids()?);
             Ok(pids)
+        }
+
+        /// 常駐の plugin の pid（追記順）。
+        fn plugin_pids(&self) -> Result<Vec<String>, String> {
+            read_lines(&self.top.join(PLUGIN_PID_FILE))
         }
 
         fn console_dir(&self) -> PathBuf {
@@ -500,6 +518,12 @@ mod mac {
                     let _ = crate::reap::output_within(&mut kill, Duration::from_secs(5));
                 }
             }
+            Self::wait_gone(pids)
+        }
+
+        /// `pids` が `GONE_WITHIN` の内に消えるのを待ち、消えたと確かめられなかった pid を返す。
+        fn wait_gone(pids: Vec<String>) -> Vec<String> {
+            let ps = Path::new(PS);
             let deadline = Instant::now() + GONE_WITHIN;
             let mut left = pids;
             loop {
@@ -632,5 +656,109 @@ mod mac {
             "processes must be gone after SIGKILL"
         );
         println!("keeper_acceptance: keeper and plugin resident and reclaimed ok");
+        vm_isolation(&fx);
+    }
+
+    /// `--isolation vm` の create が作った vm 用ディレクトリの一覧（`<状態ルート>/@vm-keeper-vm` の直下）。
+    fn vm_dirs(fx: &Fixture) -> Vec<PathBuf> {
+        let root = fx.top.join("s/@vm-keeper-vm");
+        if absent(&root) {
+            return Vec::new();
+        }
+        let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
+            .expect("read @vm-keeper-vm")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        dirs.sort();
+        dirs
+    }
+
+    /// MAC-4・CLI-1・#5437: `--isolation vm` の create は容量 1 の保持役を ID ごとの vm 用ディレクトリに起動し、
+    /// start・state・stop・delete もそこへ中継する。delete は保持役の終了を待って vm 用ディレクトリを消す。
+    /// 同じ ID をもう一方の経路で create すると `ALREADY_EXISTS`（終了コード 4）で断り、何も作らない。
+    fn vm_isolation(fx: &Fixture) {
+        let b = fx.bundle("v1", CONFIG);
+        let b_arg = b.to_str().expect("utf-8");
+        let spawned = fx.keeper_pids().expect("pid files").len();
+        assert_eq!(
+            fx.ok(&["create", "--isolation", "vm", "--bundle", b_arg, "v1"]),
+            ""
+        );
+        let dirs = vm_dirs(fx);
+        let [dir] = dirs.as_slice() else {
+            panic!("one vm directory: {dirs:?}");
+        };
+        assert_eq!(
+            fs::read_to_string(dir.join("container-id")).expect("container-id"),
+            "v1"
+        );
+        let keepers = fx.keeper_pids().expect("pid files");
+        assert_eq!(keepers.len(), spawned + 1, "the vm keeper is spawned once");
+        let vm_keeper = keepers.last().cloned().expect("vm keeper pid");
+        let vm_plugin = fx.plugin_pids().expect("pid files").last().cloned();
+
+        fx.fails(&["create", "--bundle", b_arg, "v1"], 4, OTHER_ISOLATION);
+        let share = dir.join("fandhe-container/vm-default-share");
+        let line = |status: &str| {
+            format!(
+                "{{\"ociVersion\":\"1.3.0\",\"id\":\"v1\",\"status\":\"{status}\",\"bundle\":\"{}\",\"annotations\":{{}}}}\n",
+                share.join("v1").display()
+            )
+        };
+        assert_eq!(fx.ok(&["state", "v1"]), line("created"));
+        assert_eq!(fx.ok(&["start", "v1"]), "");
+        assert_eq!(fx.ok(&["state", "v1"]), line("running"));
+        assert_eq!(fx.ok(&["stop", "v1"]), "");
+        assert_eq!(fx.ok(&["state", "v1"]), line("stopped"));
+        let relays = fs::read_to_string(
+            dir.join("fandhe-container/vm-default-console")
+                .join(RELAY_LOG),
+        )
+        .expect("vm relay log");
+        let root = format!("--root {GUEST_STATE_ROOT}");
+        let want: Vec<String> = [
+            "launch".to_string(),
+            format!("{root} create --bundle {SHARE_ROOT_GUEST_MOUNT} -- v1 => 0"),
+            format!("{root} state -- v1 => 0"),
+            format!("{root} --guest-cgroup start -- v1 => 0"),
+            format!("{root} state -- v1 => 0"),
+            format!("{root} stop --signal 15 -- v1 => 0"),
+            format!("{root} state -- v1 => 0"),
+            format!("{root} state -- v1 => 0"),
+        ]
+        .into();
+        assert_eq!(
+            relays.lines().collect::<Vec<_>>(),
+            want,
+            "{}",
+            fx.diagnostics()
+        );
+
+        assert_eq!(fx.ok(&["delete", "v1"]), "");
+        assert!(absent(dir), "delete must remove the vm directory");
+        let mut gone = vec![vm_keeper];
+        gone.extend(vm_plugin);
+        assert_eq!(
+            Fixture::wait_gone(gone),
+            Vec::<String>::new(),
+            "the capacity 1 keeper and its plugin end with the last delete"
+        );
+        println!("keeper_acceptance: vm isolation lifecycle ok");
+
+        let m = fx.bundle("m1", CONFIG);
+        let m_arg = m.to_str().expect("utf-8");
+        assert_eq!(fx.ok(&["create", "--bundle", m_arg, "m1"]), "");
+        fx.fails(
+            &["create", "--isolation", "vm", "--bundle", m_arg, "m1"],
+            4,
+            OTHER_ISOLATION,
+        );
+        assert_eq!(
+            vm_dirs(fx),
+            Vec::<PathBuf>::new(),
+            "no vm directory is made"
+        );
+        assert_eq!(fx.ok(&["delete", "m1"]), "");
+        println!("keeper_acceptance: mixed isolation refused ok");
     }
 }

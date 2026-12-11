@@ -354,8 +354,8 @@ fn cli1_create_start_usage_errors() {
 }
 
 /// CLI-1・ERR-1・MAC-4・MVM-1・WIN-1（#2283・#5439）: 受けない `--isolation` は状態ルートを作る前に
-/// `UNIMPLEMENTED`（8）、値の誤りは使い方エラー（2）。macOS の `shared-vm` と、Linux で Windows ホストからの
-/// 中継の印がある `shared-vm` は省略時と同じ結果になる（印があっても `vm` は 8）。
+/// `UNIMPLEMENTED`（8）、値の誤りは使い方エラー（2）。macOS の `shared-vm`・`vm` と、Linux で Windows ホストからの
+/// 中継の印がある `shared-vm` は省略時と同じ結果になる（Linux の `vm` は印があっても 8）。
 // Windows のホスト側は中継するだけ（中継の照合は windows_host_relay.rs）。
 #[cfg(unix)]
 #[test]
@@ -373,11 +373,13 @@ fn cli1_err1_2283_create_isolation_through_the_real_entry() {
         let out = run_env(&argv, if relayed { &marker } else { &[] });
         (out, root, root_s)
     };
+    let vm: [(&[&str], bool); 4] = [
+        (&["--isolation", "vm"], false),
+        (&["--isolation=vm"], false),
+        (&["--isolation", "vm"], true),
+        (&["--isolation=vm"], true),
+    ];
     let mut rejected: Vec<(&[&str], i32, &str, bool)> = vec![
-        (&["--isolation", "vm"], 8, UNIMPLEMENTED, false),
-        (&["--isolation=vm"], 8, UNIMPLEMENTED, false),
-        (&["--isolation", "vm"], 8, UNIMPLEMENTED, true),
-        (&["--isolation=vm"], 8, UNIMPLEMENTED, true),
         (&["--isolation", "VM"], 2, USAGE_JSON, false),
         (&["--isolation=shared_vm"], 2, USAGE_JSON, false),
         (
@@ -390,6 +392,7 @@ fn cli1_err1_2283_create_isolation_through_the_real_entry() {
     if !cfg!(target_os = "macos") {
         rejected.push((&["--isolation", "shared-vm"], 8, UNIMPLEMENTED, false));
         rejected.push((&["--isolation=shared-vm"], 8, UNIMPLEMENTED, false));
+        rejected.extend(vm.map(|(iso, relayed)| (iso, 8, UNIMPLEMENTED, relayed)));
     }
     for (i, (iso, code, stderr, relayed)) in rejected.into_iter().enumerate() {
         let (out, root, _) = create(&format!("r{i}"), iso, relayed);
@@ -400,6 +403,7 @@ fn cli1_err1_2283_create_isolation_through_the_real_entry() {
     let mut same: Vec<(&[&str], bool)> = Vec::new();
     if cfg!(target_os = "macos") {
         same.push((&["--isolation", "shared-vm"], false));
+        same.extend(vm);
     }
     if cfg!(target_os = "linux") {
         same.push((&["--isolation", "shared-vm"], true));
@@ -5500,8 +5504,9 @@ fn cli1_5283_state_root_omitted_refused_on_macos_host() {
 }
 
 /// MAC-4（#5437）: vm 用ディレクトリ（`<状態ルート>/@vm-keeper-vm/<ID の sha256 の先頭 16 桁>`）が在っても、
-/// plugin の無い macOS の start・kill・stop・state・delete は plugin の解決で止まり（5）、vm 用ディレクトリに触れない。
-/// vm 経路の選択と後始末は `keeper_relay` の単体試験が偽の保持役で照合する。
+/// plugin の無い macOS の create（`--isolation vm` を含む）・start・kill・stop・state・delete は plugin の解決で
+/// 止まり（5）、vm 用ディレクトリを作らず、在るものに触れない。vm 経路の一巡・経路の混在の拒否・後始末は
+/// `keeper_relay` の単体試験が偽の保持役で照合する。
 #[cfg(target_os = "macos")]
 #[test]
 fn mac4_5437_vm_dir_is_kept_when_plugin_is_missing() {
@@ -5512,8 +5517,37 @@ fn mac4_5437_vm_dir_is_kept_when_plugin_is_missing() {
     std::fs::create_dir_all(&dir).expect("mkdir vm dir");
     std::fs::write(dir.join("container-id"), b"c1").expect("write id");
     let root_s = root.to_str().expect("utf8");
+    let bundle = tmp.0.join("bundle");
+    std::fs::create_dir_all(bundle.join("rootfs")).expect("bundle");
+    std::fs::write(
+        bundle.join("config.json"),
+        r#"{"ociVersion":"1.2.0","root":{"path":"rootfs","readonly":true},"process":{"user":{"uid":0,"gid":0},"args":["/bin/true"],"cwd":"/"},"linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"user"}]}}"#,
+    )
+    .expect("config");
+    let b = bundle.to_str().expect("utf8");
     for args in [
-        &["--root", root_s, "start", "c1"][..],
+        &["--root", root_s, "create", "--bundle", b, "c1"][..],
+        &[
+            "--root",
+            root_s,
+            "create",
+            "--isolation",
+            "vm",
+            "--bundle",
+            b,
+            "c1",
+        ],
+        &[
+            "--root",
+            root_s,
+            "create",
+            "--isolation",
+            "vm",
+            "--bundle",
+            b,
+            "c2",
+        ],
+        &["--root", root_s, "start", "c1"],
         &["--root", root_s, "kill", "c1", "KILL"],
         &["--root", root_s, "stop", "c1"],
         &["--root", root_s, "state", "c1"],
@@ -5532,5 +5566,7 @@ fn mac4_5437_vm_dir_is_kept_when_plugin_is_missing() {
             std::fs::read(dir.join("container-id")).expect("id kept"),
             b"c1"
         );
+        let dirs = std::fs::read_dir(root.join("@vm-keeper-vm")).expect("vm dirs");
+        assert_eq!(dirs.count(), 1, "no vm directory is made: {args:?}");
     }
 }

@@ -234,7 +234,7 @@ make concurrent-memory-report OWN_RESULT=<own の出力> DOCKER_RESULT=<docker �
 - 前提: `RUN_AS` の利用者が `BUNDLE` のテンプレートを読めること。`OUTPUT` は root 所有のディレクトリ配下の新規ファイル（祖先を含む所有者・書き込み権を検査する）。バイナリ（`BIN_DIR`）は symlink でない通常ファイルで、`RUN_AS` の利用者が実行できること（root は直接実行しない）。`--no-new-privs` は付けない（rootless の user namespace の設定が setuid の `newuidmap` / `newgidmap` を使うため）
 - 後始末: 中断（HUP / INT / TERM）・失敗でも、supervisor・スコープ・状態ルート・利用者所有の一時ディレクトリを回収する。利用者の領域に root 所有のファイルがあれば削除せず、スコープや一時ディレクトリが残れば識別子（スコープ名・パス）つきで報告して終了コード 4
 - 実機（root）での実行と検証は未実施。自己テスト（スタブの `setpriv`・疑似 `/proc`）は root 不要で、実機の結果はこの手順書に書かない
-- 後始末は SIGTERM → SIGKILL のまま（CLI の `stop` へは未切り替え。root の本スクリプトからは `RUN_AS` の利用者へ降格して呼ぶ配線が要るため。別 issue）
+- 後始末の第 1 段は、`RUN_AS` の利用者へ降格して呼ぶ CLI の `stop`（期限つき）。stop の失敗・期限切れ・猶予内に終わらない supervisor だけを、記録した pid・起動時刻の照合つきの SIGTERM → SIGKILL で回収する（`stop` に猶予後の SIGKILL が無いため。#1545）。stop で終わったものは委譲スコープの中で CLI の `delete` を呼ぶ（失敗しても状態ルートごと削除する）。stderr の `info: cli-stop: <成功>/<対象> ok`・`info: cli-delete: <成功>/<対象> ok` は CLI の呼び出しが成功した数で、計測値ではない。後始末は試行の結果を記録した後で、計測区間は変わらない
 - 集計の対象は supervisor を根とする子孫全体（コンテナ側プロセスを含む）。コンテナ側プロセスは環境変数を継承しないため、所有の証明は生存中に記録した pid・起動時刻の同一性で行う
 - 出力の読み方・SUP-1（Docker の 80% 以下）の判定は #219 の担当。スクリプトは合否を出さない
 - CI の参考値: `.github/workflows/bench-fio-docker.yml`（`workflow_dispatch` のみ）の `concurrent-memory` job が、ubuntu の GitHub ホステッド runner で own・docker・report を順に回し、PSS とアイドル時の CPU 使用率の中央値と Docker 比を Step Summary と artifact に出す（#5057・#5058）。両側とも静的リンクの `sleep` 1 個だけの同じ rootfs を使う（runner の `sleep` は uutils の multicall で、コンテナ内では起動を拒む）。仮想機の値で #219 の判定には使わない

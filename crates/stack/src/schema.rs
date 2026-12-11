@@ -195,6 +195,37 @@ pub struct Service {
     /// `[services.<name>.deploy]`（STACK-1・TASK-149.4.2・#863。`resources` のみ）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy: Option<Deploy>,
+    /// 分離の方式（CLI-1・STACK-1・#2283）。省くと各 OS の既定。`up` が `create --isolation` へ写し、
+    /// OS ごとに受けるかは CLI が決める。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<Isolation>,
+}
+
+/// 分離の方式（CLI-1・STACK-1・MAC-4・MVM-1・WIN-1・#2283）。CLI の `create --isolation` と同じ綴り。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Isolation {
+    /// 常駐 VM の共用（macOS の既定。MAC-4）。
+    SharedVm,
+    /// 1 コンテナ = 1 VM（macOS は容量 1 の保持役、Linux は MVM-1 の microVM）。
+    Vm,
+}
+
+impl Isolation {
+    /// CLI の引数・TOML の綴り。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedVm => "shared-vm",
+            Self::Vm => "vm",
+        }
+    }
+
+    /// 綴りが完全に一致するときだけ読む（大文字・前後の空白は受けない）。
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::SharedVm, Self::Vm]
+            .into_iter()
+            .find(|v| v.as_str() == s)
+    }
 }
 
 /// `[services.<name>.healthcheck]`（STACK-1・CLI-4・TASK-149.4.2・#863）。
@@ -740,6 +771,27 @@ devices = ["nvidia.com/gpu=0", "nvidia.com/gpu=all"]
         assert!(toml::from_str::<ComposeToml>("[services.web]\nimgae = \"x\"\n").is_err());
     }
 
+    /// STACK-1・CLI-1・#2283: `isolation` は `shared-vm` / `vm` だけを受け、往復で綴りを保つ。キー無しは `None`。
+    #[test]
+    fn stack_1_cli_1_2283_isolation_values() {
+        for (text, want) in [("shared-vm", Isolation::SharedVm), ("vm", Isolation::Vm)] {
+            let doc = format!("[services.s]\nisolation = \"{text}\"\n");
+            let parsed: ComposeToml = toml::from_str(&doc).expect("valid");
+            assert_eq!(parsed.services["s"].isolation, Some(want));
+            assert_eq!(toml::to_string(&parsed).expect("serialize"), doc);
+            assert_eq!(Isolation::parse(text), Some(want));
+            assert_eq!(want.as_str(), text);
+        }
+        for bad in ["shared_vm", "SharedVm", "VM", "", "container", "true"] {
+            let doc = format!("[services.s]\nisolation = \"{bad}\"\n");
+            assert!(toml::from_str::<ComposeToml>(&doc).is_err(), "{bad}");
+            assert_eq!(Isolation::parse(bad), None, "{bad}");
+        }
+        assert!(toml::from_str::<ComposeToml>("[services.s]\nisolation = 1\n").is_err());
+        let none: ComposeToml = toml::from_str("[services.s]\n").expect("valid");
+        assert_eq!(none.services["s"].isolation, None);
+    }
+
     /// STACK-1・TASK-149.3: `command = []` は `Some(vec![])` で保たれ、キー無しは `None`。
     #[test]
     fn stack_1_command_empty_list_is_preserved() {
@@ -933,6 +985,7 @@ nproc = "-1"
                     }),
                 }),
             }),
+            isolation: Some(Isolation::SharedVm),
         };
         let worker = Service {
             image: None,
@@ -967,6 +1020,7 @@ nproc = "-1"
                 start_period: None,
             }),
             deploy: Some(Deploy { resources: None }),
+            isolation: None,
         };
         ComposeToml {
             project: Some(Project {

@@ -75,6 +75,7 @@ mod image;
 mod image_refs;
 mod image_root;
 mod image_unpack;
+mod isolation;
 // macOS の create・start・stop・kill・state・delete の VM 保持役への中継（#2281・MAC-4）。本番の呼び出し元は macOS だけ。試験は unix でも
 // 組み、Linux の PR の CI で回す（保持役の窓口は unix の UDS で、OS 固有の処理は本番入口の側にだけある）。
 #[cfg(all(feature = "plugin", any(target_os = "macos", all(test, unix))))]
@@ -576,12 +577,18 @@ pub fn run_to<I: IntoIterator<Item = OsString>>(args: I, stdout: &mut dyn Write)
     match command {
         #[cfg(all(target_os = "macos", feature = "plugin"))]
         Command::Create => match parse_create(tail) {
-            Ok(a) => keeper_relay::run_create(&global, &a),
+            Ok(a) => match isolation::unwired(a.isolation) {
+                Some(e) => CliExit::Error(e),
+                None => keeper_relay::run_create(&global, &a),
+            },
             Err(_) => usage(),
         },
         #[cfg(not(all(target_os = "macos", feature = "plugin")))]
         Command::Create => match parse_create(tail) {
-            Ok(a) => create_start::run_create(&global, &a),
+            Ok(a) => match isolation::unwired(a.isolation) {
+                Some(e) => CliExit::Error(e),
+                None => create_start::run_create(&global, &a),
+            },
             Err(_) => usage(),
         },
         #[cfg(all(target_os = "macos", feature = "plugin"))]
@@ -1846,6 +1853,25 @@ mod net12_argv_tests {
             assert_ne!(code, Some("INVALID_ARGUMENT"), "{extra:?}: {stderr}");
         } else {
             assert_eq!((exit, code), (8, Some("UNIMPLEMENTED")), "{extra:?}");
+        }
+    }
+
+    /// CLI-1・MAC-4・MVM-1・WIN-1・#2283: 受けない `--isolation` は状態ルートを作る前に `UNIMPLEMENTED`。
+    /// macOS の `shared-vm` は省略時と同じ結果になる。
+    #[test]
+    fn cli1_2283_isolation_unwired_rejected_before_side_effect() {
+        let (exit, code, stderr) = create(&["--isolation", "vm"]);
+        assert_eq!((exit, code), (8, Some("UNIMPLEMENTED")), "{stderr}");
+        assert!(stderr.contains(isolation::MSG_UNIMPLEMENTED), "{stderr}");
+        let (exit, code, stderr) =
+            create_checked(&["--isolation", "shared-vm"], !cfg!(target_os = "macos"));
+        if cfg!(target_os = "macos") {
+            let (d_exit, d_code, _) = create_checked(&[], false);
+            assert_eq!((exit, code), (d_exit, d_code), "{stderr}");
+            assert!(!stderr.contains(isolation::MSG_UNIMPLEMENTED), "{stderr}");
+        } else {
+            assert_eq!((exit, code), (8, Some("UNIMPLEMENTED")), "{stderr}");
+            assert!(stderr.contains(isolation::MSG_UNIMPLEMENTED), "{stderr}");
         }
     }
 

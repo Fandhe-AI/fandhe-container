@@ -132,6 +132,10 @@ impl Preparer<'_> {
             unpack: true,
         };
         create_argv(spec, None, &ctx).map_err(from_args)?;
+        // 1a. 受けない isolation は、イメージの解決（未 pull なら `NOT_FOUND`）より先に断る（#2283）。
+        if let Some(e) = super::super::isolation::unwired(spec.isolation) {
+            return Err(e);
+        }
 
         // 1b. env_files を fd 起点・件数と合計バイト数の上限つき・期限つきの作業スレッドで読む。
         let env_files = read_env_files(self.project_dir, &self.env_budget, &spec.env_files)?;
@@ -244,13 +248,15 @@ fn validate_create_argv(p: &Prepared) -> Result<(), CliError> {
         unpack: true,
     };
     let argv = create_argv(&spec, None, &ctx).map_err(from_args)?;
-    super::super::args::parse_create(argv.into_iter().skip(1).collect()).map_err(|_| {
-        CliError::new(
-            ErrorCode::InvalidArgument,
-            "service options exceed what create accepts",
-        )
-    })?;
-    Ok(())
+    let parsed =
+        super::super::args::parse_create(argv.into_iter().skip(1).collect()).map_err(|_| {
+            CliError::new(
+                ErrorCode::InvalidArgument,
+                "service options exceed what create accepts",
+            )
+        })?;
+    // argv へ写った isolation も create と同じ判定に通す（#2283）。
+    super::super::isolation::unwired(parsed.isolation).map_or(Ok(()), Err)
 }
 
 /// `rels` を順に読む。件数・サービス単位の合計（`ENV_MAX_TOTAL_BYTES`）・プロジェクト全体の合計の上限を、
@@ -513,6 +519,31 @@ mod tests {
         validate_create_argv(&prepared(63)).expect("63 labels");
         let e = validate_create_argv(&prepared(64)).expect_err("64 labels");
         assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    }
+
+    /// CLI-1・STACK-1・#2283: Linux で受けない isolation は、子の create の argv を通しても `UNIMPLEMENTED`。
+    #[test]
+    fn cli1_stack1_2283_validate_create_argv_checks_isolation() {
+        use fandhe_container_stack::cli::up::{ProjectName, ServiceContainerId};
+        use fandhe_container_stack::schema::Isolation;
+        let prepared = |isolation| Prepared {
+            id: ServiceContainerId::derive(&ProjectName::new("p").expect("p"), "s").expect("id"),
+            spec: Service {
+                isolation,
+                ..service()
+            },
+            args: vec![],
+            cwd: "/".to_owned(),
+            image_env: vec![],
+            uid: 0,
+            gid: 0,
+            env_files: vec![],
+        };
+        validate_create_argv(&prepared(None)).expect("default");
+        let e = validate_create_argv(&prepared(Some(Isolation::Vm))).expect_err("vm");
+        assert_eq!(e.code(), ErrorCode::Unimplemented);
+        let e = validate_create_argv(&prepared(Some(Isolation::SharedVm))).expect_err("shared-vm");
+        assert_eq!(e.code(), ErrorCode::Unimplemented);
     }
 
     /// STACK-8・SEC-1: env_files の本文・env のキー・ulimits・shm_size を副作用の前に意味検証する。

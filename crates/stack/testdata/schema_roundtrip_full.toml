@@ -23,6 +23,7 @@ shm_size = "64m"
 tmpfs = ["/run:size=64m"]
 devices = ["nvidia.com/gpu=all"]
 profiles = ["dev", "gpu"]
+isolation = "shared-vm"
 
 [services.web.env]
 MODE = "dummy"

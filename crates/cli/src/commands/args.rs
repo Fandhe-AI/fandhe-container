@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use fandhe_container_stack::schema::Isolation;
 use fandhe_container_supervisor::container_options::env::EnvVar;
 
 /// グローバルオプション（サブコマンドより前）。
@@ -54,6 +55,9 @@ pub(super) struct CreateArgs {
     /// `--ulimit`・`--env`・`--env-file`・`--label`・`--ipc`・`--shm-size`・`--tmpfs`・`--cap-drop`・`--cap-add`・`--read-only`(未検証の文字列。意味検証は `create_options`)と、`--network`・`--add-host`・`--dns`(`options.network`。意味検証は `create_network`。NET-12・#1871)。
     /// SUP-12・CLI-1・#2713)。
     pub(super) options: CreateOptionArgs,
+    /// `--isolation <shared-vm|vm>`（`=` 形も可。1 回まで。省くと各 OS の既定。OS ごとの可否は
+    /// `isolation::unwired`。CLI-1・#2283）。
+    pub(super) isolation: Option<Isolation>,
 }
 
 /// `create` の起動オプションの指定(argv の生の値。件数の上限だけをここで見て、形式の検証は `create_options` が既存の
@@ -367,6 +371,7 @@ pub(super) fn parse_create(args: Vec<OsString>) -> Result<CreateArgs, UsageError
     let mut image_root: Option<PathBuf> = None;
     let mut reference: Option<String> = None;
     let mut unpack = false;
+    let mut isolation = None;
     let mut options = CreateOptionArgs::default();
     let mut positional: Vec<OsString> = Vec::new();
     let mut it = args.into_iter();
@@ -404,6 +409,20 @@ pub(super) fn parse_create(args: Vec<OsString>) -> Result<CreateArgs, UsageError
                 return Err(UsageError);
             }
             options.network.network = Some(value);
+        } else if a == "--isolation" || a.to_str().is_some_and(|s| s.starts_with("--isolation=")) {
+            // spec の表記 `--isolation=<値>` と、他のオプションと同じ空白区切りの両方を受ける。
+            let value = match a.to_str().and_then(|s| s.strip_prefix("--isolation=")) {
+                Some(v) => v.to_owned(),
+                None => it
+                    .next()
+                    .ok_or(UsageError)?
+                    .into_string()
+                    .map_err(|_| UsageError)?,
+            };
+            if isolation.is_some() {
+                return Err(UsageError);
+            }
+            isolation = Some(Isolation::parse(&value).ok_or(UsageError)?);
         } else if a == "--read-only" {
             // 値を取らない(`--read-only=false` は未知のオプション、`--read-only true` は余剰の位置引数で使い方エラー)。
             if options.read_only {
@@ -456,6 +475,7 @@ pub(super) fn parse_create(args: Vec<OsString>) -> Result<CreateArgs, UsageError
         id,
         image,
         options,
+        isolation,
     })
 }
 
@@ -1332,6 +1352,7 @@ mod tests {
         let r = root.to_str().unwrap();
         let d = format!("sha256:{}", "a".repeat(64));
         let expect = Ok(CreateArgs {
+            isolation: None,
             options: CreateOptionArgs::default(),
             bundle: PathBuf::from("/b"),
             id: "c1".into(),
@@ -1487,6 +1508,40 @@ mod tests {
         }
     }
 
+    /// CLI-1・#2283: `--isolation <値>` / `--isolation=<値>` は `shared-vm` / `vm` だけを 1 回まで受ける。省くと `None`（各 OS の既定）。
+    #[test]
+    fn cli1_2283_parse_create_isolation() {
+        let get = |extra: &[&str]| {
+            let mut a = extra.to_vec();
+            a.extend(["--bundle", "/b", "c1"]);
+            parse_create(v(&a)).map(|c| c.isolation)
+        };
+        assert_eq!(get(&[]), Ok(None));
+        assert_eq!(
+            get(&["--isolation", "shared-vm"]),
+            Ok(Some(Isolation::SharedVm))
+        );
+        assert_eq!(get(&["--isolation", "vm"]), Ok(Some(Isolation::Vm)));
+        assert_eq!(get(&["--isolation=vm"]), Ok(Some(Isolation::Vm)));
+        assert_eq!(
+            get(&["--isolation=shared-vm"]),
+            Ok(Some(Isolation::SharedVm))
+        );
+        for bad in [
+            &["--isolation"][..],
+            &["--isolation", "VM"],
+            &["--isolation", "shared_vm"],
+            &["--isolation", ""],
+            &["--isolation="],
+            &["--isolation=", "vm"],
+            &["--isolation=VM"],
+            &["--isolation", "vm", "--isolation", "vm"],
+            &["--isolation=vm", "--isolation", "shared-vm"],
+        ] {
+            assert_eq!(get(bad), Err(UsageError), "{bad:?}");
+        }
+    }
+
     /// NET-12・CLI-1(#1871): ネットワーク関連フラグは生の文字列のまま指定順に集める。
     #[test]
     fn cli1_net12_parse_create_network_options() {
@@ -1591,6 +1646,7 @@ mod tests {
     #[test]
     fn cli1_parse_create_ok() {
         let expect = CreateArgs {
+            isolation: None,
             options: CreateOptionArgs::default(),
             bundle: PathBuf::from("/b"),
             id: "c1".into(),

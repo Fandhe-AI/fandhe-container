@@ -1,0 +1,21 @@
+# 分離の方式の指定（`--isolation`・TOML の `isolation`）
+
+コンテナを動かす分離の方式の選び方と、OS ごとの現状の挙動（#2283・CLI-1・STACK-1・MAC-4・MVM-1・WIN-1・TASK-191）。
+
+## 書き方
+
+- CLI: `create --isolation <shared-vm|vm>`、または `create --isolation=<shared-vm|vm>`。1 回まで
+- TOML: `[services.<name>]` の下の `isolation = "shared-vm"` / `isolation = "vm"`。`up` が子の `create` へ `--isolation` として渡す
+- 省くと各 OS の既定。値は小文字の 2 つだけで、ほかの綴り・重複・値なしは `INVALID_ARGUMENT`（TOML は読み込みで失敗）
+
+## OS ごとの挙動
+
+| OS | 省略（既定） | `shared-vm` | `vm` |
+| -- | ------------ | ----------- | ---- |
+| macOS | 常駐 VM 共用（保持役への中継） | 既定と同じ | `UNIMPLEMENTED`（#5437） |
+| Linux | 通常のコンテナ実行 | `UNIMPLEMENTED`（対象外） | `UNIMPLEMENTED`（MVM-1 の microVM。#5438） |
+| Windows | WSL2 の構成 | `UNIMPLEMENTED`（既定と同じ意味で受けるのは #5439） | `UNIMPLEMENTED` |
+
+- `UNIMPLEMENTED` は終了コード 8・固定文言 `isolation mode is not implemented on this platform`。`create` は状態ルートを作る前に、`up` は最初のサービスを起動する前に返す
+- Windows はホストの cli がゲストの Linux の cli へ中継するため、今は `shared-vm` もゲスト側の判定で `UNIMPLEMENTED` になる
+- `up` は今は Linux（と Windows のゲスト）だけで動く。macOS の `up` は isolation を見る前に `UNIMPLEMENTED`

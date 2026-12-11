@@ -34,9 +34,11 @@ use fandhe_container_plugin::runtime_rpc::{
     RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
 };
 use fandhe_container_supervisor::vm_keeper::client::{
-    ENSURE_RUNNING_TIMEOUT_DEFAULT, KeeperClient, RelayError, spawn_keeper,
+    ENSURE_RUNNING_TIMEOUT_DEFAULT, KeeperClient, RELAY_BUDGET, RelayError, spawn_keeper,
 };
+use fandhe_container_supervisor::vm_keeper::lock::KeeperLock;
 use fandhe_container_supervisor::vm_keeper::protocol::{NOT_RELAYED, Reason, relay_kind};
+use fandhe_container_supervisor::vm_keeper::{KEEPER_IDLE_GRACE, VM_STOP_DEADLINE};
 
 use super::CliExit;
 use super::args::{
@@ -57,13 +59,33 @@ const KEEPER_FILE_NAME: &str = "fandhe-container-vm-keeper";
 const RELAY_ATTEMPTS: u32 = 2;
 /// 保持役の基準ディレクトリの下の、ID ごとのロックの置き場（保持役の使う名前と重ならない）。
 const ID_LOCKS_DIR_NAME: &str = "cli-id-locks";
-/// ID のロックの待ちの上限。相手の delete の有界な所要（中継 2 試行 50 秒 + 解除 5 秒）を覆う。
-/// create の複製は時間で有界でないため、長い複製の間は `TIMEOUT` で返る。
+/// ID のロックの待ちの上限。既定の経路の相手の delete の有界な所要（中継 2 試行 50 秒 + 解除 5 秒）を覆う。
+/// create の複製は時間で有界でなく、vm 経路の delete は保持役の終了の待ち（[`KEEPER_EXIT_WAIT`]）の分だけ長いため、
+/// その間は `TIMEOUT` で返る。
 const ID_LOCK_WAIT: Duration = Duration::from_secs(60);
 /// ID のロックの取り直しの間隔。
 const ID_LOCK_POLL: Duration = Duration::from_millis(5);
 /// ID のロックの待ちの期限切れの文言。
 const ID_LOCK_BUSY: &str = "another create or delete of this container is still in progress";
+
+/// 状態ルートの下の、1 コンテナ = 1 VM の保持役の基準ディレクトリを並べる置き場（`--isolation vm`。#5437）。
+const VM_DIRS_NAME: &str = "@vm-keeper-vm";
+/// vm 用ディレクトリに置く元の ID のファイル名（名前は ID の hash の先頭なので、開くたびに照合する）。
+const VM_ID_FILE_NAME: &str = "container-id";
+/// vm 用ディレクトリの名前に使う ID の sha256 の hex の桁数。
+const VM_DIR_NAME_LEN: usize = 16;
+/// vm 用ディレクトリの ID が要求の ID と合わない・読めないときの文言。
+const VM_ID_MISMATCH: &str = "the vm directory does not belong to this container";
+/// vm 経路の保持役の容量（1 コンテナ = 1 VM）。
+const VM_CAPACITY: usize = 1;
+/// vm 経路の delete が保持役の終了（ロックの解放）を待つ上限。登録の無い保持役の猶予・実行中の中継・VM の停止を覆う。
+const KEEPER_EXIT_WAIT: Duration = Duration::from_secs(
+    KEEPER_IDLE_GRACE.as_secs() + RELAY_BUDGET.as_secs() + VM_STOP_DEADLINE.as_secs() + 5,
+);
+/// [`KEEPER_EXIT_WAIT`] の期限切れの文言（vm 用ディレクトリは残る）。
+const KEEPER_DID_NOT_STOP: &str = "the vm keeper did not stop in time; the vm directory was kept";
+/// vm 用ディレクトリを消せなかったときの文言。
+const VM_DIR_NOT_REMOVED: &str = "the vm directory could not be removed";
 
 /// 中継の後に期待する応答の状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,22 +185,131 @@ fn delete_request(args: &DeleteArgs) -> Result<(ContainerId, RuntimeRequest), Tr
     Ok((req.id().clone(), RuntimeRequest::Delete(body)))
 }
 
-/// delete を起動の確認つきで中継し、plugin がコンテナを持たないと確かめてから bundle を消し、登録を外す。
+/// delete を中継し、plugin がコンテナを持たないと確かめてから bundle を消し、登録を外す。vm 経路は続けて
+/// 保持役の終了を待ち、vm 用ディレクトリを消す（[`delete_vm`]）。
 ///
 /// - 片付けへ進む: 中継の成功か、plugin の `NOT_FOUND`（create の失敗・保持役の入れ替わりで残った物の回収）。
 ///   ほかの失敗（`Unknown`・照合の外れを含む）は何も消さずに返す
-/// - 排他: 同じ ID の create・delete とは [`IdLock`] で直列にする（並行する delete が新しい世代を消さない）
-/// - 順序: bundle → 登録。登録が ID の排他を持つので、bundle が消えるまで同じ ID の create を通さない
-/// - 戻り値: plugin の `NOT_FOUND` で消す物も無ければその `NOT_FOUND`。片付けの失敗はその段のエラーに残した物を添える
-/// - 記録: `vm_keeper_delete_cleanup.<remove|unregister>`、進まなければ `.kept.<relay|replied|unsure>`（失敗）
+/// - 排他: 同じ ID の create・delete とは [`IdLock`] で直列にする（並行する delete が新しい世代を消さない）。
+///   ロックは経路によらず `<状態ルート>/@vm-keeper` の下の 1 つだけを取る
+/// - 戻り値: 既定の経路は、plugin の `NOT_FOUND` で消す物も無ければその `NOT_FOUND`
+#[cfg(target_os = "macos")]
 fn delete_relayed(
     keeper: &Keeper,
     recorder: &OpRecorder,
-    (id, req): (ContainerId, RuntimeRequest),
+    req: (ContainerId, RuntimeRequest),
 ) -> Result<(), Failed> {
-    let _lock = IdLock::acquire(&keeper.base, &id, ID_LOCK_WAIT).map_err(Failed::Relay)?;
+    delete_with(keeper, recorder, req, KEEPER_EXIT_WAIT)
+}
+
+/// [`delete_relayed`] の本体（vm 経路の保持役の終了の待ちの上限だけを引数で受ける。試験は短くする）。
+fn delete_with(
+    keeper: &Keeper,
+    recorder: &OpRecorder,
+    (id, req): (ContainerId, RuntimeRequest),
+    exit_wait: Duration,
+) -> Result<(), Failed> {
+    let _lock = IdLock::acquire(&keeper.locks, &id, ID_LOCK_WAIT).map_err(Failed::Relay)?;
+    if keeper.vm {
+        return delete_vm(keeper, recorder, &id, &req, exit_wait);
+    }
+    match delete_in_keeper(keeper, recorder, &id, &req, Spawn::Yes)? {
+        Some(e) => Err(Failed::Replied(e)),
+        None => Ok(()),
+    }
+}
+
+/// vm 経路の delete。保持役のロックで生死を見て、居れば中継と片付けの後にロックの解放（終了）を待ち、vm 用
+/// ディレクトリを消す。
+///
+/// - 居ない: ロックを持ったままディレクトリを消す（VM も plugin も無い。保持役の起動はロックで断られる）
+/// - 居る: 起動しない中継（`Spawn::No`）→ bundle の削除 → 登録の解除（容量 1 の保持役は VM を止めて終わる）→
+///   [`KEEPER_EXIT_WAIT`] まで待つ。plugin の `NOT_FOUND` は回収として進む
+/// - エラー: 待ちの期限切れは `TIMEOUT`（[`KEEPER_DID_NOT_STOP`]）でディレクトリを残す。もう一度の delete
+///   （`--force` を含む）が、終わった保持役の残りを同じ手順で片付ける
+/// - 記録: 既定の経路の段に加えて `vm_keeper_delete_cleanup.<wait_exit|remove_vm_dir>`
+fn delete_vm(
+    keeper: &Keeper,
+    recorder: &OpRecorder,
+    id: &ContainerId,
+    req: &RuntimeRequest,
+    exit_wait: Duration,
+) -> Result<(), Failed> {
+    let runtime = keeper.runtime_dir()?;
+    let held = match KeeperLock::try_acquire(runtime) {
+        Ok(lock) => lock,
+        Err(e) if e.code() == ErrorCode::FailedPrecondition => {
+            delete_in_keeper(keeper, recorder, id, req, Spawn::No)?;
+            let started = Instant::now();
+            let waited = KeeperLock::acquire_within(runtime, exit_wait).map_err(|e| {
+                if e.code() == ErrorCode::Timeout {
+                    TraitError::new(ErrorCode::Timeout, KEEPER_DID_NOT_STOP)
+                } else {
+                    e
+                }
+            });
+            record(
+                recorder,
+                "vm_keeper_delete_cleanup.wait_exit",
+                waited.is_ok(),
+                started.elapsed(),
+            );
+            waited.map_err(Failed::Relay)?
+        }
+        Err(e) => return Err(Failed::Relay(e)),
+    };
+    let started = Instant::now();
+    let removed = remove_vm_dir(&keeper.base);
+    record(
+        recorder,
+        "vm_keeper_delete_cleanup.remove_vm_dir",
+        removed.is_ok(),
+        started.elapsed(),
+    );
+    drop(held);
+    removed.map_err(Failed::Relay)
+}
+
+/// vm 用ディレクトリを消す。ID のファイルは最後に消し、途中で止まっても次の delete が同じ経路で片付けられるようにする
+/// （ID を消した後の失敗は、delete に限り欠落を許す [`check_vm_id`] で拾う）。
+/// symlink は辿らない（`remove_dir_all` も中の symlink を辿らない）。
+fn remove_vm_dir(dir: &Path) -> Result<(), TraitError> {
+    let failed = || TraitError::new(ErrorCode::Internal, VM_DIR_NOT_REMOVED);
+    for entry in std::fs::read_dir(dir).map_err(|_| failed())? {
+        let entry = entry.map_err(|_| failed())?;
+        if entry.file_name() == VM_ID_FILE_NAME {
+            continue;
+        }
+        let path = entry.path();
+        let removed = match entry.file_type() {
+            Ok(t) if t.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(e) => Err(e),
+        };
+        removed.map_err(|_| failed())?;
+    }
+    match std::fs::remove_file(dir.join(VM_ID_FILE_NAME)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed()),
+        _ => {}
+    }
+    std::fs::remove_dir(dir).map_err(|_| failed())
+}
+
+/// delete の中継と、bundle の削除・登録の解除（既定の経路と vm 経路で共通）。
+///
+/// - 順序: bundle → 登録。登録が ID の排他を持つので、bundle が消えるまで同じ ID の create を通さない
+/// - 戻り値: plugin の `NOT_FOUND` で、消した bundle も外した登録も無ければその `NOT_FOUND`（ほかは `None`）
+/// - エラー: 片付けの失敗はその段のエラーに残した物を添える
+/// - 記録: `vm_keeper_delete_cleanup.<remove|unregister>`、進まなければ `.kept.<relay|replied|unsure>`（失敗）
+fn delete_in_keeper(
+    keeper: &Keeper,
+    recorder: &OpRecorder,
+    id: &ContainerId,
+    req: &RuntimeRequest,
+    spawn: Spawn,
+) -> Result<Option<TraitError>, Failed> {
     let relayed = Instant::now();
-    let missing = match keeper.relay(&req, Expect::Deleted, recorder, Spawn::Yes) {
+    let missing = match keeper.relay(req, Expect::Deleted, recorder, spawn) {
         Ok(_) => None,
         // 保持役自身は `NOT_FOUND` を答えない（`NOT_RELAYED` は別の code）ので、plugin の答え。
         Err(Failed::Replied(e)) if e.code() == ErrorCode::NotFound => Some(e),
@@ -194,7 +325,7 @@ fn delete_relayed(
         }
     };
     let started = Instant::now();
-    let removed = keeper_bundle::remove_placed(keeper.client.share_root(), &id);
+    let removed = keeper_bundle::remove_placed(keeper.client.share_root(), id);
     record(
         recorder,
         "vm_keeper_delete_cleanup.remove",
@@ -203,7 +334,7 @@ fn delete_relayed(
     );
     let removed = removed.map_err(|e| append(Failed::Relay(e), CLEANUP_LEFT_BOTH))?;
     let started = Instant::now();
-    let unregistered = match keeper.client.unregister(&id) {
+    let unregistered = match keeper.client.unregister(id) {
         Ok(r) if r.reason == Reason::NotRegistered => Ok(false),
         Ok(r) => r.into_result().map(|()| true),
         // 登録の解除の `NOT_FOUND` は `NotRegistered` だけで、ここは接続先の socket が無い。
@@ -220,10 +351,7 @@ fn delete_relayed(
     );
     let unregistered =
         unregistered.map_err(|e| append(Failed::Relay(e), CLEANUP_LEFT_REGISTRATION))?;
-    match missing {
-        Some(e) if !removed && !unregistered => Err(Failed::Replied(e)),
-        _ => Ok(()),
-    }
+    Ok(missing.filter(|_| !removed && !unregistered))
 }
 
 /// create の中継の材料（検証済みの ID と、読んだ bundle）。
@@ -280,8 +408,8 @@ fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, Tra
 /// - 配置・中継の失敗の片付けは [`create_cleanup`] が判定する
 /// - 記録: 登録を `vm_keeper_register`、複製を `vm_keeper_bundle_copy`（大きさは [`copy_size`]）、片付けを段ごとに
 fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> Result<(), Failed> {
-    let _lock = IdLock::acquire(&keeper.base, &plan.id, ID_LOCK_WAIT).map_err(Failed::Relay)?;
-    ensure_keeper(&keeper.client, &keeper.exe, &keeper.base, recorder).map_err(Failed::Relay)?;
+    let _lock = IdLock::acquire(&keeper.locks, &plan.id, ID_LOCK_WAIT).map_err(Failed::Relay)?;
+    ensure_keeper(keeper, recorder).map_err(Failed::Relay)?;
     keeper_bundle::check_case_free(keeper.client.share_root(), &plan.id).map_err(Failed::Relay)?;
     let started = Instant::now();
     let registered = keeper
@@ -439,7 +567,10 @@ fn run<T>(
     op_name: &str,
     build: impl FnOnce() -> Result<T, TraitError>,
     body: impl FnOnce(&Keeper, &OpRecorder, T) -> Result<(), Failed>,
-) -> Result<(), Failed> {
+) -> Result<(), Failed>
+where
+    T: RouteId,
+{
     run_with(
         global,
         op_name,
@@ -454,7 +585,10 @@ fn run<T>(
 /// [`run`] の本体。plugin の検証・保持役の実行ファイルの解決・op ログの書き出し先だけを引数で受ける（試験は偽の保持役の
 /// socket で通す。plugin の検証は plugin_backend の試験が受け持つ）。`body` は保持役の窓口と構築済みの要求を受け、
 /// 中継の全体を行う（その失敗がコマンドの失敗）。
-fn run_with<T>(
+///
+/// 経路: 要求の ID の vm 用ディレクトリ（[`vm_dir`]）が在れば、その下の保持役（容量 1）へ中継する。無ければ
+/// `<状態ルート>/@vm-keeper` の既定の保持役。vm 用ディレクトリは置かれた ID と照合し、違えば断る（[`check_vm_id`]）。
+fn run_with<T: RouteId>(
     global: &GlobalArgs,
     op_name: &str,
     build: impl FnOnce() -> Result<T, TraitError>,
@@ -468,10 +602,29 @@ fn run_with<T>(
     let result = build()
         .and_then(|req| {
             check_backend(global)?;
-            let base = keeper_base(global)?;
+            let locks = keeper_base(global)?;
+            let vm = match req.route_id() {
+                Some(id) => vm_dir(&locks, id)?,
+                None => None,
+            };
+            let base = vm.clone().unwrap_or_else(|| locks.clone());
+            // 照合を先にし、他の ID のディレクトリの下に何も作らない。
+            if let Some(id) = req.route_id().filter(|_| vm.is_some()) {
+                check_vm_id(&base, id, op_name == "delete")?;
+            }
             let client = KeeperClient::new(&base)?;
             let exe = keeper_exe()?;
-            Ok((req, Keeper { base, client, exe }))
+            let vm = vm.is_some();
+            Ok((
+                req,
+                Keeper {
+                    base,
+                    locks,
+                    vm,
+                    client,
+                    exe,
+                },
+            ))
         })
         .map_err(Failed::Setup)
         .and_then(|(req, keeper)| body(&keeper, &recorder, req));
@@ -558,9 +711,104 @@ impl Drop for IdLock {
 
 /// 保持役の窓口（基準ディレクトリ・クライアント・起動に使う実行ファイル）。
 struct Keeper {
+    /// 保持役の基準ディレクトリ（既定の経路は `locks` と同じ、vm 経路は vm 用ディレクトリ）。
     base: PathBuf,
+    /// [`IdLock`] の置き場の基準（経路によらず `<状態ルート>/@vm-keeper`）。
+    locks: PathBuf,
+    /// vm 経路（容量 1 の保持役で起動し、delete で vm 用ディレクトリを消す）か。
+    vm: bool,
     client: KeeperClient,
     exe: PathBuf,
+}
+
+/// 経路を選ぶ ID を要求から取り出す（`None` は既定の経路）。
+trait RouteId {
+    fn route_id(&self) -> Option<&str>;
+}
+
+impl RouteId for (RuntimeRequest, Expect) {
+    fn route_id(&self) -> Option<&str> {
+        request_id(&self.0).map(RuntimeId::as_str)
+    }
+}
+
+impl RouteId for (RuntimeId, RuntimeSignal) {
+    fn route_id(&self) -> Option<&str> {
+        Some(self.0.as_str())
+    }
+}
+
+impl RouteId for (ContainerId, RuntimeRequest) {
+    fn route_id(&self) -> Option<&str> {
+        Some(self.0.as_str())
+    }
+}
+
+/// vm の create は入口が `UNIMPLEMENTED` のため既定の経路だけ（MAC-4・#5437）。
+impl RouteId for CreatePlan {
+    fn route_id(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// ID の vm 用ディレクトリ `<状態ルート>/@vm-keeper-vm/<ID の sha256 の先頭 16 桁>`。無ければ `None`。
+///
+/// - 前提: `locks` は [`keeper_base`] の戻り値（親が状態ルート）
+/// - エラー: ディレクトリでない（symlink を含む）・調べられないは `INTERNAL`
+fn vm_dir(locks: &Path, id: &str) -> Result<Option<PathBuf>, TraitError> {
+    let internal = || {
+        TraitError::new(
+            ErrorCode::Internal,
+            "the vm directory could not be inspected",
+        )
+    };
+    let digest = super::image_refs::sha256_hex(id.as_bytes());
+    let name = digest.get(..VM_DIR_NAME_LEN).ok_or_else(internal)?;
+    let dir = locks
+        .parent()
+        .ok_or_else(internal)?
+        .join(VM_DIRS_NAME)
+        .join(name);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => Ok(Some(dir)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(internal()),
+    }
+}
+
+/// vm 用ディレクトリに置かれた ID（`container-id`）が `id` とバイト一致することを確かめる（名前の衝突・取り違えを断る）。
+///
+/// - 前提: `missing_ok` は delete だけ（ID を消した後の rmdir の失敗・作成途中の残りを片付けられるようにする）
+/// - エラー: 不一致・欠落（`missing_ok` でなければ）・通常ファイルでないは `FAILED_PRECONDITION`（[`VM_ID_MISMATCH`]）
+fn check_vm_id(dir: &Path, id: &str, missing_ok: bool) -> Result<(), TraitError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mismatch = || TraitError::new(ErrorCode::FailedPrecondition, VM_ID_MISMATCH);
+    // 非ブロッキング・symlink を辿らない（FIFO 等への差し替えで止まらない。REPAIR-5）。
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(keeper_bundle::O_NONBLOCK | keeper_bundle::O_NOFOLLOW)
+        .open(dir.join(VM_ID_FILE_NAME));
+    let file = match file {
+        Ok(f) => f,
+        Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(mismatch()),
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(mismatch());
+    }
+    let mut got = Vec::new();
+    let limit = u64::try_from(id.len())
+        .map_err(|_| mismatch())?
+        .saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut got)
+        .map_err(|_| mismatch())?;
+    if got == id.as_bytes() {
+        Ok(())
+    } else {
+        Err(mismatch())
+    }
 }
 
 /// 中継の前に保持役を起動するか。
@@ -574,6 +822,16 @@ enum Spawn {
 }
 
 impl Keeper {
+    /// 保持役のロックの置き場（socket と同じディレクトリ）。
+    fn runtime_dir(&self) -> Result<&Path, Failed> {
+        self.client.socket_path().parent().ok_or_else(|| {
+            Failed::Relay(TraitError::new(
+                ErrorCode::Internal,
+                "the vm keeper runtime directory is unknown",
+            ))
+        })
+    }
+
     /// 1 要求を中継し、照合済みの状態を返す（`NotSent` だけ 1 回やり直す。[`relay_with_retry`]）。
     /// 最後の試行で保持役・plugin が失敗を答えたら [`Failed::Replied`]、結果が不明か応答が合わなければ
     /// [`Failed::Unsure`]、ほかの失敗は [`Failed::Relay`]。
@@ -591,7 +849,7 @@ impl Keeper {
             expect,
             recorder,
             || match spawn {
-                Spawn::Yes => ensure_keeper(&self.client, &self.exe, &self.base, recorder),
+                Spawn::Yes => ensure_keeper(self, recorder),
                 Spawn::No => Ok(()),
             },
             |r| {
@@ -941,16 +1199,17 @@ fn keeper_exe() -> Result<PathBuf, TraitError> {
 }
 
 /// 保持役が応答するまで確かめ、いなければ起動する（期限は既定の 10 秒）。結果と所要時間を記録する。
-/// 起動した子は待たずに手放す（保持役は CLI より長く生きる。drop は kill しない）。
-fn ensure_keeper(
-    client: &KeeperClient,
-    exe: &Path,
-    base: &Path,
-    recorder: &OpRecorder,
-) -> Result<(), TraitError> {
+/// 起動した子は待たずに手放す（保持役は CLI より長く生きる。drop は kill しない）。vm 経路は容量 1 で起動する
+/// （最後の登録の解除で VM を止めて終わる）。
+fn ensure_keeper(keeper: &Keeper, recorder: &OpRecorder) -> Result<(), TraitError> {
     let started = Instant::now();
-    let result = client
-        .ensure_running(|| spawn_keeper(exe, base), ENSURE_RUNNING_TIMEOUT_DEFAULT)
+    let capacity = keeper.vm.then_some(VM_CAPACITY);
+    let result = keeper
+        .client
+        .ensure_running(
+            || spawn_keeper(&keeper.exe, &keeper.base, capacity),
+            ENSURE_RUNNING_TIMEOUT_DEFAULT,
+        )
         .map(|_| ());
     record(
         recorder,
@@ -1020,14 +1279,7 @@ fn check_reply(
     expect: Expect,
     resp: RuntimeResponse,
 ) -> Result<ContainerStatus, TraitError> {
-    let want = match req {
-        RuntimeRequest::Create(CreateBody { id, .. })
-        | RuntimeRequest::Start(IdBody { id })
-        | RuntimeRequest::State(IdBody { id })
-        | RuntimeRequest::Kill(KillBody { id, .. })
-        | RuntimeRequest::Delete(DeleteBody { id, .. }) => id,
-        _ => return Err(mismatch()),
-    };
+    let want = request_id(req).ok_or_else(mismatch)?;
     match resp {
         RuntimeResponse::Status(body) if body.id.as_str() == want.as_str() => {
             status_from_body(body, expect).ok_or_else(mismatch)
@@ -1041,6 +1293,18 @@ fn check_reply(
                 .map_err(|_| mismatch())
         }
         _ => Err(mismatch()),
+    }
+}
+
+/// 中継する要求のコンテナ ID（ID を持たない種別は `None`）。
+fn request_id(req: &RuntimeRequest) -> Option<&RuntimeId> {
+    match req {
+        RuntimeRequest::Create(CreateBody { id, .. })
+        | RuntimeRequest::Start(IdBody { id })
+        | RuntimeRequest::State(IdBody { id })
+        | RuntimeRequest::Kill(KillBody { id, .. })
+        | RuntimeRequest::Delete(DeleteBody { id, .. }) => Some(id),
+        _ => None,
     }
 }
 
@@ -1589,14 +1853,21 @@ mod tests {
         }
 
         impl FakeKeeper {
-            /// `base` は CLI の [`IdLock`] の置き場の基準（`keeper_base`）。
-            fn start(socket: PathBuf, marker: PathBuf, mode: Mode, base: PathBuf) -> Self {
+            /// `base` は CLI の [`IdLock`] の置き場の基準（`keeper_base`）。`lock` は保持役のロックで、
+            /// 登録の解除を受けたら放す（容量 1 の保持役の終了の代わり）。
+            fn start(
+                socket: PathBuf,
+                marker: PathBuf,
+                mode: Mode,
+                base: PathBuf,
+                lock: Option<KeeperLock>,
+            ) -> Self {
                 let _ = std::fs::remove_file(&socket);
                 let listener = UdsListener::bind(&socket).expect("bind");
                 let stop = Arc::new(AtomicBool::new(false));
                 let flag = Arc::clone(&stop);
                 let thread = std::thread::spawn(move || {
-                    serve(listener, &socket, &marker, &base, mode, &flag)
+                    serve(listener, &socket, &marker, &base, mode, &flag, lock)
                 });
                 Self {
                     stop,
@@ -1631,6 +1902,7 @@ mod tests {
             base: &Path,
             mode: Mode,
             stop: &AtomicBool,
+            mut lock: Option<KeeperLock>,
         ) -> Served {
             let io = RpcTimeout::new(Duration::from_secs(5)).expect("timeout");
             let mut listener = Some(listener);
@@ -1719,6 +1991,9 @@ mod tests {
                     req @ (Request::Register(_) | Request::Unregister(_)) => {
                         if let Request::Register(id) | Request::Unregister(id) = &req {
                             held.push(probe(id.as_str()));
+                        }
+                        if matches!(req, Request::Unregister(_)) {
+                            drop(lock.take());
                         }
                         let known = match &req {
                             Request::Register(id) => !registered.insert(id.clone()),
@@ -1879,6 +2154,8 @@ mod tests {
             exe: PathBuf,
             /// `stop` の時間（既定は猶予・SIGKILL の後の待ちとも 30 秒、照会の間隔 10 ミリ秒）。
             stop: StopTiming,
+            /// vm 経路の delete が保持役の終了を待つ上限（既定は本番と同じ [`KEEPER_EXIT_WAIT`]）。
+            exit_wait: Duration,
         }
 
         impl Scene {
@@ -1889,8 +2166,8 @@ mod tests {
                     std::process::id()
                 )));
                 let exe = dir.join("keeper.sh");
-                std::fs::write(&exe, "#!/bin/sh\necho x >> \"$0.spawned\"\nexit 5\n")
-                    .expect("script");
+                let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\necho x >> \"$0.spawned\"\nexit 5\n";
+                std::fs::write(&exe, script).expect("script");
                 std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))
                     .expect("chmod");
                 let stop = StopTiming {
@@ -1898,7 +2175,57 @@ mod tests {
                     kill_wait: Duration::from_secs(30),
                     interval: Duration::from_millis(10),
                 };
-                Self { dir, exe, stop }
+                Self {
+                    dir,
+                    exe,
+                    stop,
+                    exit_wait: KEEPER_EXIT_WAIT,
+                }
+            }
+
+            /// 起動役が最後に受けた引数（1 行 1 引数）。
+            fn spawn_args(&self) -> String {
+                std::fs::read_to_string(self.dir.join("keeper.sh.args")).expect("args")
+            }
+
+            /// `id` の vm 用ディレクトリを 0700 で作り、`owner` を ID のファイルに書く（作るのは 3 本目の create）。
+            fn vm_dir(&self, id: &str, owner: Option<&str>) -> PathBuf {
+                use std::os::unix::fs::DirBuilderExt as _;
+                let (global, _) = self.global(&[]);
+                let locks = keeper_base(&global).expect("keeper base");
+                let digest = super::super::super::image_refs::sha256_hex(id.as_bytes());
+                let dir = self.dir.join("s").join(VM_DIRS_NAME).join(&digest[..16]);
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .recursive(true)
+                    .create(&dir)
+                    .expect("vm dir");
+                if let Some(owner) = owner {
+                    std::fs::write(dir.join(VM_ID_FILE_NAME), owner).expect("id file");
+                }
+                assert_eq!(vm_dir(&locks, id).expect("vm dir"), Some(dir.clone()));
+                dir
+            }
+
+            /// vm 用ディレクトリ `dir` の偽の保持役（`hold` なら保持役のロックを持ち、登録の解除で放す）。共有ルートも作る。
+            fn vm_keeper(&self, dir: &Path, mode: Mode, hold: bool) -> FakeKeeper {
+                let (global, _) = self.global(&[]);
+                let locks = keeper_base(&global).expect("keeper base");
+                use std::os::unix::fs::DirBuilderExt as _;
+                let client = KeeperClient::new(dir).expect("client");
+                // 共有ルートは本番の保持役が起動時に作る。
+                let _ = std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(client.share_root());
+                let runtime = client.socket_path().parent().expect("runtime dir");
+                let lock = hold.then(|| KeeperLock::try_acquire(runtime).expect("keeper lock"));
+                FakeKeeper::start(
+                    client.socket_path().to_path_buf(),
+                    self.marker(),
+                    mode,
+                    locks,
+                    lock,
+                )
             }
 
             /// 起動役が呼ばれた印（試験の実行ファイルが呼ばれるたびに 1 行足す）。
@@ -1968,8 +2295,10 @@ mod tests {
                     Some("delete") => {
                         let a = parse_delete(args).expect("delete args");
                         let build = || delete_request(&a);
-                        let r =
-                            run_with(&global, "delete", build, delete_relayed, backend, exe, log);
+                        let body = |k: &Keeper, rec: &OpRecorder, req| {
+                            delete_with(k, rec, req, self.exit_wait)
+                        };
+                        let r = run_with(&global, "delete", build, body, backend, exe, log);
                         lifecycle_exit(LifecycleOp::Delete, r)
                     }
                     Some("create") => {
@@ -2007,6 +2336,7 @@ mod tests {
                     self.marker(),
                     mode,
                     base,
+                    None,
                 )
             }
 
@@ -3169,6 +3499,198 @@ mod tests {
                 "{}",
                 e.message()
             );
+        }
+
+        /// vm 用ディレクトリの名前は ID の sha256 の先頭 16 桁で、状態ルートの `@vm-keeper-vm` の下（MAC-4・#5437）。
+        /// 無ければ既定の経路（`None`）、ディレクトリでない（symlink を含む）なら `INTERNAL`。
+        #[test]
+        fn mac4_5437_vm_dir_is_named_by_id_digest() {
+            let scene = Scene::new("vmname");
+            let (global, _) = scene.global(&[]);
+            let locks = keeper_base(&global).expect("keeper base");
+            assert_eq!(vm_dir(&locks, "c1").expect("absent"), None);
+            let dir = scene.vm_dir("c1", Some("c1"));
+            assert_eq!(
+                dir,
+                scene.dir.join("s/@vm-keeper-vm/d0f631ca1ddba8db"),
+                "sha256(c1) = d0f631ca1ddba8db..."
+            );
+            let other = scene.dir.join("s").join(VM_DIRS_NAME).join("other");
+            std::fs::create_dir(&other).expect("other");
+            let c2 = super::super::super::image_refs::sha256_hex(b"c2");
+            std::os::unix::fs::symlink(&other, other.with_file_name(&c2[..16])).expect("symlink");
+            let e = vm_dir(&locks, "c2").expect_err("symlink");
+            assert_eq!(e.code(), ErrorCode::Internal);
+        }
+
+        /// vm 用ディレクトリがあれば、その下の保持役へ中継し、既定の保持役には触れない（MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_dir_routes_to_its_keeper() {
+            let scene = Scene::new("vmroute");
+            let default = scene.keeper(Mode::Answer);
+            let dir = scene.vm_dir("c1", Some("c1"));
+            let vm = scene.vm_keeper(&dir, Mode::Answer, false);
+            assert!(matches!(scene.run(&["start", "c1"]), CliExit::Success));
+            assert_eq!(
+                vm.finish(),
+                [RuntimeRequest::Start(IdBody { id: rid("c1") })]
+            );
+            assert_eq!(default.finish(), []);
+            assert!(!scene.marker().exists(), "no keeper is spawned");
+        }
+
+        /// vm 経路で保持役を起動するときは容量 1 を渡す。既定の経路は `--capacity` を渡さない（MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_keeper_is_spawned_with_capacity_one() {
+            let scene = Scene::new("vmcap");
+            let dir = scene.vm_dir("c1", Some("c1"));
+            let vm = scene.vm_keeper(&dir, Mode::GoneAtStatus(1), false);
+            assert!(matches!(scene.run(&["kill", "c1"]), CliExit::Success));
+            assert_eq!(vm.finish(), [kill_body(15)]);
+            let want = format!("--base\n{}\n--capacity\n1\n", dir.display());
+            assert_eq!(scene.spawn_args(), want);
+
+            let scene = Scene::new("defcap");
+            let keeper = scene.keeper(Mode::GoneAtStatus(1));
+            assert!(matches!(scene.run(&["kill", "c1"]), CliExit::Success));
+            assert_eq!(keeper.finish(), [kill_body(15)]);
+            let base = scene.dir.join("s").join(KEEPER_DIR_NAME);
+            assert_eq!(scene.spawn_args(), format!("--base\n{}\n", base.display()));
+        }
+
+        /// vm 用ディレクトリの ID が違う・無いなら `FAILED_PRECONDITION` で断り、中継しない（MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_dir_of_another_id_is_refused() {
+            for (tag, owner) in [
+                ("vmother", Some("c2")),
+                ("vmnoid", None),
+                ("vmlong", Some("c1x")),
+            ] {
+                let scene = Scene::new(tag);
+                let dir = scene.vm_dir("c1", owner);
+                let vm = scene.vm_keeper(&dir, Mode::Answer, false);
+                let exit = scene.run(&["kill", "c1"]);
+                let CliExit::Runtime(e) = exit else {
+                    panic!("{tag}: a foreign vm directory must be refused: {exit:?}");
+                };
+                assert_eq!(
+                    (e.op(), e.code(), e.message()),
+                    (
+                        LifecycleOp::Kill,
+                        ErrorCode::FailedPrecondition,
+                        VM_ID_MISMATCH
+                    ),
+                    "{tag}"
+                );
+                assert_eq!(vm.finish(), [], "{tag}");
+                assert!(dir.exists(), "{tag}");
+            }
+        }
+
+        /// 保持役が居なければ、delete は中継せずに vm 用ディレクトリを消す（`@vm-keeper-vm` は残す。MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_delete_without_keeper_removes_the_dir() {
+            let scene = Scene::new("vmdel0");
+            let dir = scene.vm_dir("c1", Some("c1"));
+            std::fs::create_dir_all(dir.join("vm-default-share/c1/rootfs")).expect("leftover");
+            std::fs::write(dir.join("console.log"), "log").expect("leftover");
+            let exit = scene.run(&["delete", "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            assert!(!dir.exists(), "the vm directory is removed");
+            assert!(dir.parent().expect("parent").is_dir());
+            assert!(!scene.marker().exists(), "no keeper is spawned");
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"delete\",1,0,1",
+                    "\"vm_keeper_delete_cleanup.remove_vm_dir\",1,0,1",
+                ]
+            );
+        }
+
+        /// ID のファイルが無い vm 用ディレクトリ（消す途中の rmdir の失敗の残り）は、delete だけが片付ける（MAC-4・#5437）。
+        /// ほかのコマンドは断り、何も作らない。
+        #[test]
+        fn mac4_5437_vm_dir_without_id_is_removed_only_by_delete() {
+            let scene = Scene::new("vmdel3");
+            let dir = scene.vm_dir("c1", None);
+            for op in ["start", "state", "kill"] {
+                let exit = scene.run(&[op, "c1"]);
+                assert!(!matches!(exit, CliExit::Success), "{op}: {exit:?}");
+                let names: Vec<_> = std::fs::read_dir(&dir)
+                    .expect("read vm dir")
+                    .map(|e| e.expect("entry").file_name())
+                    .collect();
+                assert!(names.is_empty(), "{op}: nothing is created: {names:?}");
+            }
+            let exit = scene.run(&["delete", "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            assert!(!dir.exists(), "the vm directory is removed");
+            assert!(!scene.marker().exists(), "no keeper is spawned");
+        }
+
+        /// 保持役が居れば、起動しない中継・登録の解除の後に保持役の終了（ロックの解放）を待ってから消す（MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_delete_waits_for_the_keeper_to_exit() {
+            let scene = Scene::new("vmdel1");
+            let dir = scene.vm_dir("c1", Some("c1"));
+            let vm = scene.vm_keeper(&dir, Mode::Answer, true);
+            let exit = scene.run(&["delete", "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            let served = vm.finish_all();
+            assert_eq!(served.relays, [delete_body(false)]);
+            assert_eq!(served.registry, [Request::Unregister(cid("c1"))]);
+            assert!(!dir.exists(), "the vm directory is removed");
+            assert!(!scene.marker().exists(), "no keeper is spawned");
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"delete\",1,0,1",
+                    "\"vm_keeper_delete_cleanup.remove\",1,0,1",
+                    "\"vm_keeper_delete_cleanup.remove_vm_dir\",1,0,1",
+                    "\"vm_keeper_delete_cleanup.unregister\",1,0,1",
+                    "\"vm_keeper_delete_cleanup.wait_exit\",1,0,1",
+                    "\"vm_keeper_relay.delete.ok\",1,0,1",
+                ]
+            );
+        }
+
+        /// 保持役が期限までに終わらなければ `TIMEOUT` でディレクトリを残し、終わった後の delete（`--force`）が
+        /// 中継せずに片付ける（MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_delete_keeps_the_dir_until_the_keeper_exits() {
+            let mut scene = Scene::new("vmdel2");
+            scene.exit_wait = Duration::from_millis(50);
+            let dir = scene.vm_dir("c1", Some("c1"));
+            let vm = scene.vm_keeper(&dir, Mode::Answer, false);
+            let runtime = KeeperClient::new(&dir)
+                .expect("client")
+                .socket_path()
+                .parent()
+                .expect("runtime")
+                .to_path_buf();
+            let alive = KeeperLock::try_acquire(&runtime).expect("keeper lock");
+            let exit = scene.run(&["delete", "c1"]);
+            let CliExit::Runtime(e) = exit else {
+                panic!("a keeper that did not stop must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.op(), e.code(), e.message()),
+                (LifecycleOp::Delete, ErrorCode::Timeout, KEEPER_DID_NOT_STOP)
+            );
+            assert!(
+                dir.join(VM_ID_FILE_NAME).is_file(),
+                "the vm directory is kept"
+            );
+            let served = vm.finish_all();
+            assert_eq!(served.relays, [delete_body(false)]);
+            assert_eq!(served.registry, [Request::Unregister(cid("c1"))]);
+            drop(alive);
+            let vm = scene.vm_keeper(&dir, Mode::Answer, false);
+            let exit = scene.run(&["delete", "--force", "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            assert!(!dir.exists(), "the second delete removes the vm directory");
+            assert_eq!(vm.finish(), [], "the second delete does not relay");
         }
     }
 }

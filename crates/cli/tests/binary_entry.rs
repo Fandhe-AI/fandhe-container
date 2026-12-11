@@ -5479,3 +5479,39 @@ fn cli1_5283_state_root_omitted_refused_on_macos_host() {
         "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"default state root is not defined on a macOS host by design; pass --root or use the Linux guest path\"}\n",
     );
 }
+
+/// MAC-4（#5437）: vm 用ディレクトリ（`<状態ルート>/@vm-keeper-vm/<ID の sha256 の先頭 16 桁>`）が在っても、
+/// plugin の無い macOS の start・kill・stop・state・delete は plugin の解決で止まり（5）、vm 用ディレクトリに触れない。
+/// vm 経路の選択と後始末は `keeper_relay` の単体試験が偽の保持役で照合する。
+#[cfg(target_os = "macos")]
+#[test]
+fn mac4_5437_vm_dir_is_kept_when_plugin_is_missing() {
+    let tmp = TmpDir::new("vm-dir-noplugin");
+    let root = tmp.0.join("state");
+    // "c1" の sha256 の先頭 16 桁。
+    let dir = root.join("@vm-keeper-vm").join("d0f631ca1ddba8db");
+    std::fs::create_dir_all(&dir).expect("mkdir vm dir");
+    std::fs::write(dir.join("container-id"), b"c1").expect("write id");
+    let root_s = root.to_str().expect("utf8");
+    for args in [
+        &["--root", root_s, "start", "c1"][..],
+        &["--root", root_s, "kill", "c1", "KILL"],
+        &["--root", root_s, "stop", "c1"],
+        &["--root", root_s, "state", "c1"],
+        &["--root", root_s, "delete", "c1"],
+        &["--root", root_s, "delete", "--force", "c1"],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(5), "{args:?} {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("\"message\":\"platform backend plugin is not installed\""),
+            "{args:?} {out:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("container-id")).expect("id kept"),
+            b"c1"
+        );
+    }
+}

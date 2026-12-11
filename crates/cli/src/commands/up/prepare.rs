@@ -521,7 +521,7 @@ mod tests {
         assert_eq!(e.code(), ErrorCode::InvalidArgument);
     }
 
-    /// CLI-1・STACK-1・#2283: Linux で受けない isolation は、子の create の argv を通しても `UNIMPLEMENTED`。
+    /// CLI-1・STACK-1・#2283: 受けない isolation は、子の create の argv を通しても `UNIMPLEMENTED`。
     #[test]
     fn cli1_stack1_2283_validate_create_argv_checks_isolation() {
         use fandhe_container_stack::cli::up::{ProjectName, ServiceContainerId};
@@ -540,10 +540,14 @@ mod tests {
             env_files: vec![],
         };
         validate_create_argv(&prepared(None)).expect("default");
-        let e = validate_create_argv(&prepared(Some(Isolation::Vm))).expect_err("vm");
-        assert_eq!(e.code(), ErrorCode::Unimplemented);
-        let e = validate_create_argv(&prepared(Some(Isolation::SharedVm))).expect_err("shared-vm");
-        assert_eq!(e.code(), ErrorCode::Unimplemented);
+        // macOS は `vm`（#5437）・`shared-vm` とも子の create へ渡す。
+        let want = (!cfg!(target_os = "macos")).then_some(ErrorCode::Unimplemented);
+        for iso in [Isolation::Vm, Isolation::SharedVm] {
+            let got = validate_create_argv(&prepared(Some(iso)))
+                .err()
+                .map(|e| e.code());
+            assert_eq!(got, want, "{iso:?}");
+        }
     }
 
     /// STACK-8・SEC-1: env_files の本文・env のキー・ulimits・shm_size を副作用の前に意味検証する。

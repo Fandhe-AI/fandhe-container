@@ -12,10 +12,11 @@
 
 | OS | 省略（既定） | `shared-vm` | `vm` |
 | -- | ------------ | ----------- | ---- |
-| macOS | 常駐 VM 共用（保持役への中継） | 既定と同じ | `UNIMPLEMENTED`（#5437） |
+| macOS | 常駐 VM 共用（保持役への中継） | 既定と同じ | 1 コンテナ = 1 VM（ID ごとの容量 1 の保持役へ中継。[構成](../design/macos-isolation-vm.md)） |
 | Linux | 通常のコンテナ実行 | `UNIMPLEMENTED`（対象外） | `UNIMPLEMENTED`（MVM-1 の microVM。#5438） |
 | Windows | WSL2 の構成 | 既定と同じ | `UNIMPLEMENTED` |
 
 - `UNIMPLEMENTED` は終了コード 8・固定文言 `isolation mode is not implemented on this platform`。`create` は状態ルートを作る前に、`up` は最初のサービスを起動する前に返す
 - Windows はホストの cli がゲストの Linux の cli へ中継し、ゲストが判定する。補助は `wsl.exe` へ内部用の印 `FANDHE_CONTAINER_INTERNAL_WINDOWS_HOST_RELAY=1` を `WSLENV` で渡し、ゲストは印があるときだけ `shared-vm` を既定と同じ意味で受ける（`create`・`up` とも。#5439・WIN-1）
 - `up` は今は Linux（と Windows のゲスト）だけで動く。macOS の `up` は isolation を見る前に `UNIMPLEMENTED`
+- macOS では同じ ID を `vm` と既定（`shared-vm`）の両方に作れない。もう一方の経路に在れば `create` は `ALREADY_EXISTS`（終了コード 4）

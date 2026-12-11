@@ -1,0 +1,70 @@
+# macOS の `--isolation vm` の構成
+
+MAC-4・CLI-1・STACK-1・TASK-191・#5437。macOS で 1 コンテナ = 1 VM を選ぶ経路の置き場・保持役・ロックの順・後始末の要点。
+既定の経路（常駐 VM 共用）は [macos-shared-vm.md](macos-shared-vm.md)、書き方と OS ごとの挙動は
+[docs/api/isolation.md](../api/isolation.md) を参照。
+
+## 置き場
+
+```text
+<--root>/
+├── @vm-keeper/                         既定の経路の保持役の基準ディレクトリ（0700）
+│   ├── cli-id-locks/<ID>               ID のロック（IdLock。両経路で共有）
+│   └── fandhe-container/…              既定の保持役の socket・共有ルート・ログ
+└── @vm-keeper-vm/                      vm 用ディレクトリの置き場（0700）
+    └── <ID の sha256 の先頭 16 桁>/     vm 用ディレクトリ（0700）
+        ├── container-id                ID（0600。名前の衝突と取り違えの照合に使う）
+        └── fandhe-container/…          容量 1 の保持役の socket・共有ルート・ログ
+```
+
+- 経路は vm 用ディレクトリの有無だけで決まる。在れば `start`・`stop`・`kill`・`state`・`delete` はその保持役へ、無ければ既定の保持役へ中継する
+- vm 用ディレクトリの保持役は容量 1（`--capacity 1`）で起動し、最後の登録の解除で VM を止めて終わる。既定の保持役の参照数 0 の猶予は使わない
+- `container-id` の中身が要求の ID と違えば、そのディレクトリの下に何も作らずに断る
+- `@vm-keeper-vm` と vm 用ディレクトリは symlink を辿らない。保持役の置き場（`fandhe-container`）は既定の経路と同じ検査（`RuntimeDir`）を通す
+
+## create の手順とロックの順
+
+```text
+bundle の検証 → plugin の検証と死活確認
+  → @vm-keeper の検証（経路によらない）
+  → IdLock の取得（最大 60 秒。期限切れは TIMEOUT・終了コード 7）
+  → vm 用ディレクトリの判定 → 経路の混在の照合 → vm 用ディレクトリの作成（vm のときだけ）
+  → 容量 1 の保持役の起動 → 所属の登録 → bundle の配置 → create の中継
+  → IdLock の解放（コマンドの終わり）
+```
+
+- 混在の照合: 同じ ID がもう一方の経路に在れば、create は何も作らずに `ALREADY_EXISTS`（終了コード 4）で断る
+  - `--isolation vm`: 既定の共有ルートに bundle が置かれているか、既定の保持役の所属記録（`vm-keeper-default.members`）に
+    その ID の行が在れば断る。所属記録は保持役を起こさずに読むので、登録だけが残った ID（既定の delete が
+    `cleanup left the registration behind` で終わった後）も保持役が止まっていても見つかる。記録を読めなければ
+    `FAILED_PRECONDITION`（終了コード 5）で断る。登録だけが残った ID は、既定の経路でもう一度 delete して登録を外してから vm で作る
+  - 既定・`--isolation shared-vm`: vm 用ディレクトリが在れば断る
+  - 照合しないもの: 大文字小文字だけ違う ID（#5451）
+- vm の操作（`start`・`stop`・`kill`・`state`・`delete`）と両経路の `create`・`delete` は、同じ IdLock を本体の終わりまで持つ。
+  vm の delete の片付け中に来た create・start は vm 用ディレクトリに触らず `TIMEOUT` で返る
+- 保持役は IdLock を取らないため、待ちは輪にならない。持つ間の保持役との通信はそれぞれ期限つき
+
+## 後始末
+
+| 場面 | 扱い |
+| ---- | ---- |
+| create が何も作らずに失敗した（作られていないと確か） | 保持役の終了を最大 80 秒待ってから vm 用ディレクトリを消す。終わらなければ残し、delete が片付ける |
+| create の失敗が不確か（plugin の失敗の答えなど） | bundle・登録・vm 用ディレクトリを残し、delete が片付ける |
+| delete | 中継と登録の解除の後、保持役の終了（KeeperLock の解放）を最大 80 秒待ってから vm 用ディレクトリを消す |
+| delete の待ちの期限切れ | `TIMEOUT`（終了コード 7）で vm 用ディレクトリを残す。保持役が終わった後の delete が中継せずに消す |
+| 保持役が居ない vm 用ディレクトリ | delete は中継せずに消す。`container-id` が無いディレクトリは delete だけが消す |
+
+- `@vm-keeper-vm` 自体は消さない
+- IdLock のファイルは vm 用ディレクトリの外に置くため、vm 用ディレクトリの削除で消えない
+
+## 範囲外
+
+- macOS の `up`: TOML の `isolation = "vm"` は読み込みと子の `create` への受け渡しまで。macOS の `up` は isolation を見る前に `UNIMPLEMENTED`
+- 同時に立てる VM の数の上限（コンテナごとに VM を持つと数が増える）は決めていない（#5450）
+- 実 VM での所要時間は未計測（保持役の起動・停止の期限は既定の経路と同じ値）
+
+## 試験
+
+- 置き場・経路・ロックの順・混在の照合・後始末: `crates/cli/src/commands/keeper_relay.rs` の `mac4_5437_*`（偽の保持役）
+- CLI の実行ファイルから保持役の実プロセスを通す一巡と混在の拒否: `crates/plugin-macos/tests/keeper_acceptance.rs`
+- 入口の受け付け（macOS 以外の `vm` は `UNIMPLEMENTED`）: `crates/cli/tests/binary_entry.rs`

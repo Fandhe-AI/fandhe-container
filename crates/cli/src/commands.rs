@@ -1856,22 +1856,21 @@ mod net12_argv_tests {
         }
     }
 
-    /// CLI-1・MAC-4・MVM-1・WIN-1・#2283: 受けない `--isolation` は状態ルートを作る前に `UNIMPLEMENTED`。
-    /// macOS の `shared-vm` は省略時と同じ結果になる。
+    /// CLI-1・MAC-4・MVM-1・WIN-1・#2283・#5437: 受けない `--isolation` は状態ルートを作る前に
+    /// `UNIMPLEMENTED`。macOS の `shared-vm`・`vm` は入口を通り、ここ（backend の解決）では省略時と同じ結果になる。
     #[test]
     fn cli1_2283_isolation_unwired_rejected_before_side_effect() {
-        let (exit, code, stderr) = create(&["--isolation", "vm"]);
-        assert_eq!((exit, code), (8, Some("UNIMPLEMENTED")), "{stderr}");
-        assert!(stderr.contains(isolation::MSG_UNIMPLEMENTED), "{stderr}");
-        let (exit, code, stderr) =
-            create_checked(&["--isolation", "shared-vm"], !cfg!(target_os = "macos"));
-        if cfg!(target_os = "macos") {
-            let (d_exit, d_code, _) = create_checked(&[], false);
-            assert_eq!((exit, code), (d_exit, d_code), "{stderr}");
-            assert!(!stderr.contains(isolation::MSG_UNIMPLEMENTED), "{stderr}");
-        } else {
-            assert_eq!((exit, code), (8, Some("UNIMPLEMENTED")), "{stderr}");
-            assert!(stderr.contains(isolation::MSG_UNIMPLEMENTED), "{stderr}");
+        for mode in ["vm", "shared-vm"] {
+            let (exit, code, stderr) =
+                create_checked(&["--isolation", mode], !cfg!(target_os = "macos"));
+            if cfg!(target_os = "macos") {
+                let (d_exit, d_code, _) = create_checked(&[], false);
+                assert_eq!((exit, code), (d_exit, d_code), "{mode}: {stderr}");
+                assert!(!stderr.contains(isolation::MSG_UNIMPLEMENTED), "{stderr}");
+            } else {
+                assert_eq!((exit, code), (8, Some("UNIMPLEMENTED")), "{mode}: {stderr}");
+                assert!(stderr.contains(isolation::MSG_UNIMPLEMENTED), "{stderr}");
+            }
         }
     }
 

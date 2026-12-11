@@ -106,6 +106,37 @@ pub fn load(
     dir: &Path,
     current: Generation,
 ) -> Result<HashMap<ContainerId, Generation>, TraitError> {
+    read(dir, Some(current))
+}
+
+/// [`recorded`] の結果: 所属記録にある ID の行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Membership {
+    /// 行の世代（いまの VM か失われた VM かは問わない）。行が無ければ `None`。
+    pub generation: Option<Generation>,
+}
+
+impl Membership {
+    /// 記録に行が在るか。
+    pub fn is_recorded(&self) -> bool {
+        self.generation.is_some()
+    }
+}
+
+/// 記録にある `id` の行を読む（世代は問わない）。保持役が止まっていても読める。
+///
+/// - 前提: 同じ ID の登録・解除と並ばない（呼び出し元が ID ごとのロックを持つ）。書き込みは rename で置き換わる
+/// - エラー: [`load`] と同じ検査で読めなければ `FAILED_PRECONDITION`
+pub fn recorded(dir: &Path, id: &ContainerId) -> Result<Membership, TraitError> {
+    read(dir, None).map(|m| Membership {
+        generation: m.get(id).copied(),
+    })
+}
+
+fn read(
+    dir: &Path,
+    current: Option<Generation>,
+) -> Result<HashMap<ContainerId, Generation>, TraitError> {
     let path = dir.join(MEMBERS_FILE_NAME);
     let file = match OpenOptions::new()
         .read(true)
@@ -128,7 +159,7 @@ pub fn load(
     parse(&text, current).ok_or_else(unreadable)
 }
 
-fn parse(text: &str, current: Generation) -> Option<HashMap<ContainerId, Generation>> {
+fn parse(text: &str, current: Option<Generation>) -> Option<HashMap<ContainerId, Generation>> {
     if u64::try_from(text.len()).ok()? > MAX_FILE_BYTES || !text.ends_with('\n') {
         return None;
     }
@@ -141,7 +172,7 @@ fn parse(text: &str, current: Generation) -> Option<HashMap<ContainerId, Generat
         let (generation, id) = line.split_once(' ')?;
         let generation = Generation::parse(generation)?;
         let id = ContainerId::new(id).ok()?;
-        if generation == current || out.len() >= MAX_CONTAINERS {
+        if Some(generation) == current || out.len() >= MAX_CONTAINERS {
             return None;
         }
         if out.insert(id, generation).is_some() {
@@ -219,6 +250,38 @@ mod tests {
 
     const G1: Generation = Generation([0x11; GENERATION_LEN]);
     const G2: Generation = Generation([0xab; GENERATION_LEN]);
+
+    #[test]
+    fn mac4_5437_recorded_finds_ids_of_any_generation_without_the_keeper() {
+        let (_g, d) = dir("recorded");
+        let none = Membership { generation: None };
+        assert_eq!(recorded(&d, &id("a")), Ok(none));
+        assert!(!none.is_recorded());
+        let (a, b) = (id("a"), id("b"));
+        store(&d, [(G1, &a), (G2, &b)].into_iter()).expect("store");
+        let found = recorded(&d, &a).expect("a");
+        assert_eq!(
+            found,
+            Membership {
+                generation: Some(G1)
+            }
+        );
+        assert!(found.is_recorded());
+        assert_eq!(
+            recorded(&d, &b),
+            Ok(Membership {
+                generation: Some(G2)
+            })
+        );
+        assert_eq!(recorded(&d, &id("A")), Ok(none));
+        std::fs::set_permissions(
+            d.join(MEMBERS_FILE_NAME),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .expect("chmod");
+        let e = recorded(&d, &a).expect_err("loose mode");
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+    }
 
     #[test]
     fn mac4_2279_store_writes_exact_lines_and_load_reads_them_back() {

@@ -8,7 +8,7 @@
 //! 終了を決めた後（[`Registry::should_exit`] が真を返した後）は新規の登録を受けない（`ShuttingDown`）。
 //! 失われた VM のコンテナ（起動時に読んだ所属記録の行）も上限（既定 [`MAX_CONTAINERS`]）に数える。delete（解除）で記録から
 //! 外れるまで枠を占め、参照数（猶予の判定）には数えない。
-//! 上限 1（オプション方式。[`Registry::with_capacity`]）では、解除で登録簿が空になると猶予を待たずに終了を決める。
+//! 上限 1（オプション方式。`Registry::with_capacity`）では、解除で登録簿が空になると猶予を待たずに終了を決める。
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -79,8 +79,11 @@ impl Registry {
         }
     }
 
-    /// 上限を変える（呼び出し元が 1〜[`MAX_CONTAINERS`] に検証済み。`KeeperConfig::with_capacity`）。
-    pub fn with_capacity(self, capacity: usize) -> Self {
+    /// 上限を変える。
+    ///
+    /// - 前提: `capacity` は 1〜[`MAX_CONTAINERS`]。範囲は `KeeperConfig::with_capacity` が確かめ、その値を渡す
+    ///   `server` だけが呼べるよう可視性を絞る
+    pub(super) fn with_capacity(self, capacity: usize) -> Self {
         Self { capacity, ..self }
     }
 
@@ -153,8 +156,11 @@ impl Registry {
         self.shutting_down
     }
 
-    /// 猶予の残り。参照数が 1 以上なら `None`、猶予を過ぎていれば `Some(ZERO)`。
+    /// 猶予の残り。終了を決めた後と猶予を過ぎた後は `Some(ZERO)`、参照数が 1 以上なら `None`。
     pub fn remaining_grace(&self, now: Instant) -> Option<Duration> {
+        if self.shutting_down {
+            return Some(Duration::ZERO);
+        }
         self.idle_since.map(|since| {
             self.grace
                 .saturating_sub(now.saturating_duration_since(since))
@@ -306,6 +312,20 @@ mod tests {
         r.unregister(&id("a"), t0).expect("unregister");
         assert!(r.should_exit(t0));
         assert_eq!(r.register(id("b")), Err(Reject::ShuttingDown));
+    }
+
+    /// MAC-4・#5448: 終了を決めた後の猶予の残りは 0（上限 1 の最後の解除の直後も満額を返さない）。
+    #[test]
+    fn mac4_5448_remaining_grace_is_zero_once_exit_is_decided() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(GRACE, t0).with_capacity(1);
+        r.register(id("a")).expect("register");
+        r.unregister(&id("a"), t0).expect("unregister");
+        assert_eq!(r.remaining_grace(t0), Some(Duration::ZERO));
+        // 既定の上限でも、猶予切れで終了を決めた後は 0 のまま。
+        let mut d = Registry::new(GRACE, t0);
+        assert!(d.should_exit(t0 + GRACE));
+        assert_eq!(d.remaining_grace(t0 + GRACE), Some(Duration::ZERO));
     }
 
     /// MAC-4・#5437: 上限 1 で失われた VM のコンテナは枠を占め、delete で外すと猶予を待たずに終了を決める。

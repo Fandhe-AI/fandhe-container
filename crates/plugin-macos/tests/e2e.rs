@@ -138,6 +138,8 @@ struct Record {
     stop_timeout: Option<Duration>,
     /// 中継した argv（UTF-8 として空白区切りで連結）。
     relays: Vec<String>,
+    /// `relay` が先頭から返す結果（空なら終了コード 0）。
+    relay_outcomes: VecDeque<Result<ExitStatus, &'static str>>,
 }
 
 /// `MacosBackend` の偽実装。本物の VZ を呼ばず、launch / stop の呼び出しだけを共有記録へ残す。
@@ -197,7 +199,7 @@ impl MacosBackend for TestBackend {
             .unwrap_or(StopPoll::QueryFailed)
     }
 
-    /// ゲストの CLI は常に終了コード 0 で答える。`state` には `stopped` の 1 行を返す。
+    /// ゲストの CLI は `relay_outcomes` が空なら終了コード 0 で答える。`state` には `stopped` の 1 行を返す。
     fn relay(&self, _handle: &u32, _deadline: Duration, argv: &[&[u8]]) -> (RelayReport, Vec<u8>) {
         let line: Vec<String> = argv
             .iter()
@@ -208,9 +210,13 @@ impl MacosBackend for TestBackend {
         } else {
             Vec::new()
         };
-        self.0.lock().expect("lock").relays.push(line.join(" "));
+        let mut r = self.0.lock().expect("lock");
+        r.relays.push(line.join(" "));
         let report = RelayReport {
-            outcome: Ok(ExitStatus::Code(0)),
+            outcome: r
+                .relay_outcomes
+                .pop_front()
+                .unwrap_or(Ok(ExitStatus::Code(0))),
             elapsed: Duration::ZERO,
         };
         (report, stdout)
@@ -555,6 +561,47 @@ fn mac4_plug1_2281_kill_state_delete_relay_over_uds() {
             format!("{r} kill -- c1 9"),
             format!("{r} state -- c1"),
             format!("{r} delete -- c1"),
+        ]
+    );
+}
+
+/// REPAIR-5・MAC-4・#5382: VM の vsock 接続の枠が埋まった中継（`connect-busy`）は RPC 越しに
+/// `RESOURCE_EXHAUSTED` になり、start・delete の失敗の後も VM と登録が残る。回復は `force` の delete。
+#[test]
+fn repair5_mac4_5382_connect_busy_over_uds_keeps_vm_until_force_delete() {
+    let mut h = E2e::start();
+    let b = h.plain("b1");
+    expect_ok(h.call(1, create("c1", &b, Some(3))), 1);
+    h.record.lock().expect("lock").relay_outcomes =
+        VecDeque::from([Err("connect-busy"), Err("connect-busy")]);
+    let busy = (
+        PluginErrorCode::ResourceExhausted,
+        "vsock connection slots of the VM are exhausted; \
+         force-delete and re-create the container to recover"
+            .to_string(),
+    );
+    assert_eq!(expect_err(h.call(2, start("c1")), 2), busy);
+    assert_eq!(expect_err(h.call(3, delete("c1")), 3), busy);
+    assert_eq!(rec_stops(&h), 0);
+    // 登録は `created` のまま残り、枠が空けば同じ VM で start が通る。
+    expect_ok(h.call(4, start("c1")), 4);
+    let force = RuntimeRequest::Delete(fandhe_container_plugin::DeleteBody {
+        id: rid("c1"),
+        force: true,
+    });
+    assert_eq!(expect_ok(h.call(5, force), 5), deleted("c1"));
+    let (o, rec) = h.disconnect();
+    assert_eq!(o.summary.stopped + o.summary.remaining, 0);
+    let rec = rec.lock().expect("lock");
+    assert_eq!(rec.launched.len(), 1);
+    assert_eq!(rec.stops, 1);
+    let r = "--root /run/fandhe-container";
+    assert_eq!(
+        rec.relays[1..],
+        [
+            format!("{r} --guest-cgroup start -- c1"),
+            format!("{r} delete -- c1"),
+            format!("{r} --guest-cgroup start -- c1"),
         ]
     );
 }

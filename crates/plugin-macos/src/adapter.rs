@@ -179,8 +179,10 @@ const MSG_RELAY_TIMEOUT: &str = "guest runtime command did not finish in time";
 const MSG_RELAY_UNAVAILABLE: &str = "guest runtime is unavailable";
 const MSG_RELAY_FAILED: &str = "guest runtime relay failed";
 /// 枠の枯渇の文言。core は plugin の `message` を捨てるため、今は CLI まで届かない（#5435）。
-const MSG_RELAY_SLOTS_EXHAUSTED: &str =
-    "vsock connection slots of the VM are exhausted; delete and re-create the container to recover";
+///
+/// 回復は `force` の delete（中継せずに VM を止める）。枯渇した VM では通常の delete も中継で埋まって失敗する。
+const MSG_RELAY_SLOTS_EXHAUSTED: &str = "vsock connection slots of the VM are exhausted; \
+     force-delete and re-create the container to recover";
 const MSG_MOUNT_TYPE_UNSUPPORTED: &str = "mount type is not supported";
 const MSG_CONFIG_UNREADABLE: &str = "bundle config.json could not be read";
 const MSG_CONFIG_TOO_LARGE: &str = "bundle config.json is too large";
@@ -1143,7 +1145,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// ゲスト内 CLI の `start` を中継する（MAC-4）。
     ///
     /// - 前提: `created`。ほかは `FAILED_PRECONDITION`
-    /// - 失敗: [`relay_not_sent`] の 2 通りだけ `created` のまま残す。ほかの失敗（0 以外の終了コードを含む）は
+    /// - 失敗: [`relay_not_sent`] の 3 通りだけ `created` のまま残す。ほかの失敗（0 以外の終了コードを含む）は
     ///   create の中継の失敗と同じく VM を止めて登録を外し、止まったか分からなければ `LaunchFailed` で残す
     ///   （REPAIR-3）
     fn start(&mut self, body: IdBody, started: Instant) -> Result<RuntimeResponse, PluginError> {
@@ -2980,7 +2982,7 @@ mod tests {
             assert_eq!(f.0.borrow().stopped, vec![1, 2]);
         }
 
-        /// REPAIR-3・MAC-4・#2281: アダプタが送る前に止めたと分かる 2 通り以外の start の中継の失敗は、
+        /// REPAIR-3・MAC-4・#2281: アダプタが送る前に止めたと分かる 3 通り以外の start の中継の失敗は、
         /// 終了コード・シグナル・ゲストの拒否・切断を問わず VM を止めて登録を外し、同じ ID で作り直せる。
         #[test]
         fn repair3_mac4_2281_start_relay_failures_stop_vm() {
@@ -3064,7 +3066,8 @@ mod tests {
                 err_of(a.handle(start("a"))),
                 (
                     PluginErrorCode::ResourceExhausted,
-                    "vsock connection slots of the VM are exhausted; delete and re-create the container to recover"
+                    "vsock connection slots of the VM are exhausted; \
+                     force-delete and re-create the container to recover"
                         .to_string()
                 )
             );

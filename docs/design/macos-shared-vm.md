@@ -509,7 +509,9 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 - 中継での扱い（#5382）: plugin-macos の `adapter` が 100 ms 間隔で 3 回まで接続し直し、それでも埋まっていれば
   `RESOURCE_EXHAUSTED`（記録は `connect-busy`）を返す。VM は止めず、作り直さない
   - 理由: 同じ VM の他のコンテナを巻き込み、枠は同じ VM の停止・再起動では戻らない。
-    コンテナを消して作り直すと新しい VM になり、その VM では枠が空いている
+    コンテナを強制削除（`delete --force`）して作り直すと新しい VM になり、その VM では枠が空いている。
+    通常の `delete` はゲストへ中継するため、枯渇した VM では同じく `RESOURCE_EXHAUSTED` で失敗する。
+    `--force` は中継せずに VM を止めて登録を外す
   - Args は届いていないため、`start` は `created` のまま残る（`relay_not_sent`）
   - 利用者へ作り直しを案内する文言は、core が plugin の `message` を捨てるため CLI まで届かない（#5435）
 - 未決: block の解放を確かめてから枠を戻す作りと、実機で VZ が block を解放するかの確認は #2282

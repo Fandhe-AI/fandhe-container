@@ -143,6 +143,7 @@ pub fn create_argv(
         profiles: _,
         healthcheck,
         deploy,
+        isolation,
     } = spec;
 
     let image = image
@@ -202,6 +203,10 @@ pub fn create_argv(
     for port in ports {
         args.push("--publish".into());
         args.push(port.into());
+    }
+    if let Some(isolation) = isolation {
+        args.push("--isolation".into());
+        args.push(isolation.as_str().into());
     }
     args.push("--bundle".into());
     args.push(ctx.bundle.as_os_str().to_owned());
@@ -330,6 +335,7 @@ mod tests {
         s.ports.push("8080:80".into());
         s.security_opt.push("no-new-privileges:true".into());
         s.stdin_open = Some(false);
+        s.isolation = Some(crate::schema::Isolation::Vm);
         let id = id();
         let bundle = root().join("b");
         let image_root = root();
@@ -360,6 +366,8 @@ mod tests {
             "/run",
             "--publish",
             "8080:80",
+            "--isolation",
+            "vm",
             "--bundle",
             &bundle.to_string_lossy(),
             "--image-root",

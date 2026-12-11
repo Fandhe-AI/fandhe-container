@@ -353,6 +353,49 @@ fn cli1_create_start_usage_errors() {
     }
 }
 
+/// CLI-1・ERR-1・MAC-4・MVM-1（#2283）: 受けない `--isolation` は状態ルートを作る前に `UNIMPLEMENTED`（8）、
+/// 値の誤りは使い方エラー（2）。macOS の `shared-vm` は省略時と同じ結果になる。
+// Windows はゲスト内の cli が判定する（中継の照合は windows_host_relay.rs）。
+#[cfg(unix)]
+#[test]
+fn cli1_err1_2283_create_isolation_through_the_real_entry() {
+    const UNIMPLEMENTED: &str = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNIMPLEMENTED\",\"message\":\"isolation mode is not implemented on this platform\"}\n";
+    let tmp = TmpDir::new("isolation");
+    let create = |tag: &str, iso: &[&str]| {
+        let root = tmp.0.join(tag);
+        let root_s = root.to_str().expect("utf8").to_owned();
+        let mut argv = vec!["--root", &root_s, "create"];
+        argv.extend_from_slice(iso);
+        argv.extend(["--bundle", "/nonexistent-bundle", "c1"]);
+        let out = run(&argv);
+        (out, root, root_s)
+    };
+    let mut rejected: Vec<(&[&str], i32, &str)> = vec![
+        (&["--isolation", "vm"], 8, UNIMPLEMENTED),
+        (&["--isolation=vm"], 8, UNIMPLEMENTED),
+        (&["--isolation", "VM"], 2, USAGE_JSON),
+        (&["--isolation=shared_vm"], 2, USAGE_JSON),
+        (&["--isolation", "vm", "--isolation", "vm"], 2, USAGE_JSON),
+    ];
+    if !cfg!(target_os = "macos") {
+        rejected.push((&["--isolation", "shared-vm"], 8, UNIMPLEMENTED));
+        rejected.push((&["--isolation=shared-vm"], 8, UNIMPLEMENTED));
+    }
+    for (i, (iso, code, stderr)) in rejected.into_iter().enumerate() {
+        let (out, root, _) = create(&format!("r{i}"), iso);
+        assert_failure(&out, code, stderr);
+        assert!(!root.exists(), "state root must not be created: {iso:?}");
+    }
+    if cfg!(target_os = "macos") {
+        let (dflt, _, d_root) = create("default", &[]);
+        let (shared, _, s_root) = create("shared", &["--isolation", "shared-vm"]);
+        let norm = |o: &Output, r: &str| String::from_utf8_lossy(&o.stderr).replace(r, "<root>");
+        assert_eq!(shared.status.code(), dflt.status.code());
+        assert_eq!(norm(&shared, &s_root), norm(&dflt, &d_root));
+        assert_ne!(String::from_utf8_lossy(&shared.stderr), UNIMPLEMENTED);
+    }
+}
+
 /// CLI-1: stop / kill / delete は引数の過不足・未知オプション・`--force` 重複で使い方エラー（2）。
 // Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]

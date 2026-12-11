@@ -91,6 +91,15 @@ mod windows {
         for (args, want) in [
             (&["create"][..], "create\n"),
             (&["image", "ls"][..], "image\nls\n"),
+            // `--isolation` もホストで断らず、ゲスト内の cli が判定する（#2283・#5439）。
+            (
+                &["create", "--isolation=vm", "--bundle", "C:\\b", "c1"][..],
+                "create\n--isolation=vm\n--bundle\nC:\\b\nc1\n",
+            ),
+            (
+                &["create", "--isolation", "shared-vm", "c1"][..],
+                "create\n--isolation\nshared-vm\nc1\n",
+            ),
         ] {
             let out = run(&cli, args, b"");
             assert_eq!(out.status.code(), Some(42), "{args:?}");

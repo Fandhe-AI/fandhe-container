@@ -95,7 +95,7 @@ fn on_console_ctrl(ctrl_type: u32) -> bool {
 
 /// `create` の値を取るオプション（crates/cli の `parse_create`・`repeatable_option` と揃える）。
 /// 値を `--bundle` と取り違えないために使う。
-const CREATE_WITH_VALUE: [&str; 18] = [
+const CREATE_WITH_VALUE: [&str; 19] = [
     "--bundle",
     "--image-root",
     "--image",
@@ -114,6 +114,7 @@ const CREATE_WITH_VALUE: [&str; 18] = [
     "--dns",
     "--publish",
     "-p",
+    "--isolation",
 ];
 
 /// ホストのパスを取る引数の表（サブコマンド・オプション。設計 5 節）。ほかの引数は手を加えずに渡し、
@@ -1020,6 +1021,19 @@ mod tests {
             m.mounts[0].name.as_str(),
             "b-fa8d1540bde9c130824686975a2543dc"
         );
+        // `--isolation` の値を ID と取り違えない（CLI-1・WIN-1・#2283）。
+        let iso = map(&[
+            "--root",
+            "/r",
+            "create",
+            "--isolation",
+            "vm",
+            "--bundle",
+            "C:\\b",
+            "c1",
+        ])
+        .unwrap();
+        assert_eq!(iso.mounts, m.mounts);
         // ID が `--` の後・値を取らないオプションの後でも同じ名前になる。
         let tail = map(&[
             "--root",

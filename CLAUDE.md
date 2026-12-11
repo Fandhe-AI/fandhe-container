@@ -63,6 +63,7 @@ fandhe-container/
 │   │   ├── io-barrier.md          # I/O 共有層の ACK と永続化保証の契約（TASK-17・IO-2）
 │   │   ├── network.md             # `create` の `--network`（none / host）・`--add-host`・`--dns` の書き方・既定が none であること・host の扱い・ユーザー定義名・`-p` の受理条件〔rootless のみ・定義の照合〕と未結線の指定〔`container:`・rootful〕の `UNIMPLEMENTED`（#1873・NET-6・NET-12・SEC-1・CLI-1）
 │   │   ├── port-publish.md        # `create` の `-p` / `--publish`（rootless の pasta のみ）の書き方・rootful の `PortPublish` との差・現状の `UNIMPLEMENTED`（#3200・NET-9・NET-3・CLI-1）
+│   │   ├── isolation.md           # `create --isolation <shared-vm|vm>`・TOML の `isolation` の書き方と OS ごとの既定・`UNIMPLEMENTED`（#2283・CLI-1・STACK-1・MAC-4・MVM-1・WIN-1）
 │   │   ├── id-mappings.md         # config の `linux.uidMappings` / `gidMappings` を受けない（`INVALID_ARGUMENT`・固定文言・空配列は受ける）理由と Docker / runc との差（#4711・#2240・SEC-5・CORE-6）
 │   │   └── bind-mounts.md         # `config.json` の `mounts[]` の bind mount の書き方・受けるオプション・Docker / runc との差（TASK-29 追補・#1915・OCI-4）
 │   ├── design/                    # 設計決定・拡張点・リソース効率目標

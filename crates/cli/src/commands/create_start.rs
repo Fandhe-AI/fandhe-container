@@ -1143,6 +1143,7 @@ mod tests {
 
     fn create_args(bundle: &str, id: &str) -> CreateArgs {
         CreateArgs {
+            isolation: None,
             options: CreateOptionArgs::default(),
             bundle: PathBuf::from(bundle),
             id: id.to_string(),
@@ -1165,6 +1166,7 @@ mod tests {
     fn err2_build_requests_reject_invalid_id() {
         for id in ["a/b", "..", "", "a b"] {
             let e = build_create_request(&CreateArgs {
+                isolation: None,
                 options: CreateOptionArgs::default(),
                 bundle: std::env::temp_dir(),
                 id: id.to_string(),
@@ -1187,6 +1189,7 @@ mod tests {
         // OS ごとに絶対パスの形が違う（Windows は `/abs/b` を絶対と見なさない）ため temp_dir 由来にする。
         let bundle = std::env::temp_dir().join("abs-b");
         let req = build_create_request(&CreateArgs {
+            isolation: None,
             options: CreateOptionArgs::default(),
             bundle: bundle.clone(),
             id: "c1".to_string(),
@@ -1805,6 +1808,7 @@ mod tests {
 
     fn image_args(root: PathBuf, manifest: &str) -> CreateArgs {
         CreateArgs {
+            isolation: None,
             options: CreateOptionArgs::default(),
             bundle: std::env::temp_dir(),
             id: "c1".into(),
@@ -1937,6 +1941,7 @@ mod tests {
             let bundle = make_bundle(&base);
             let rt = runtime(&base);
             let args = CreateArgs {
+                isolation: None,
                 options: CreateOptionArgs::default(),
                 bundle: bundle.clone(),
                 id: "c1".into(),
@@ -1955,6 +1960,7 @@ mod tests {
 
         fn options_args(bundle: &Path, id: &str) -> CreateArgs {
             CreateArgs {
+                isolation: None,
                 options: CreateOptionArgs {
                     ulimits: vec!["nofile=1024:2048".into()],
                     env: vec!["A=1".into()],
@@ -2070,6 +2076,7 @@ mod tests {
             .expect("doc");
             options_store::write_new(&root, &id, &stale).expect("stale");
             let args = CreateArgs {
+                isolation: None,
                 options: CreateOptionArgs::default(),
                 bundle,
                 id: "c1".into(),
@@ -2178,6 +2185,7 @@ mod tests {
             let rt = runtime(&base);
             let image = pending.bind(rt.store.as_ref()).expect("bind");
             let req = build_create_request(&CreateArgs {
+                isolation: None,
                 options: CreateOptionArgs::default(),
                 bundle,
                 id: "c1".into(),
@@ -2231,6 +2239,7 @@ mod tests {
                 .expect("q")
                 .expect("some");
             let req = build_create_request(&CreateArgs {
+                isolation: None,
                 options: CreateOptionArgs::default(),
                 bundle,
                 id: "c1".into(),
@@ -2261,6 +2270,7 @@ mod tests {
             )
             .expect("gate dir");
             let req = build_create_request(&CreateArgs {
+                isolation: None,
                 options: CreateOptionArgs::default(),
                 bundle,
                 id: "c1".into(),
@@ -2305,6 +2315,7 @@ mod tests {
             let rec = create_container(
                 &rt,
                 &build_create_request(&CreateArgs {
+                    isolation: None,
                     options: CreateOptionArgs::default(),
                     bundle,
                     id: "c1".into(),

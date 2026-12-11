@@ -747,9 +747,10 @@ cpu_pids=()
 declare -A cpu_cgs=()
 # docker モードの状態（TASK-50.2）。dk_active は最初のコンテナ起動を試みる直前から 1（on_exit が dk_stop を通す）。
 dk_active=0
-# on_exit（EXIT trap）に入ったら 1。dk_stop が後始末後にシグナル処理を戻してよいかの判定に使う。
+# on_exit（EXIT trap）に入ったら 1。sig_release が後始末後にシグナル処理を戻してよいかの判定に使う。
 in_exit=0
-dk_sig=""
+# sig_hold が保留したシグナルの終了コード（空なら無し）。
+held_sig=""
 dk_cpids=()
 # docker run クライアント（timeout）の起動時刻。dk_cpids と同じ添字（読めなければ空で、シグナルを送らない）。
 dk_cstart=()
@@ -1254,7 +1255,17 @@ ln_cli_stop() { # <猶予秒>
 # 全 launcher を停止・回収する（SIGTERM → 期限内に終了しなければ SIGKILL。launcher にも、launcher の
 # 消滅後に残った子孫にも、起動時刻が一致するもの＝pid 再利用でないものにだけシグナルを送る）。
 # 残存があれば 4 を返す。成功・失敗・シグナルのいずれでも呼ばれる（EXIT trap）。何度呼んでも安全。
+# 実行中の TERM / INT / HUP は保留し、終わってから処理する（途中で exit すると再入した ln_stop が
+# delete の回収と scopes_gone を飛ばすため）。
 ln_stop() {
+  local rc=0
+  sig_hold
+  ln_stop_body || rc=$?
+  sig_release "$rc"
+  return "$rc"
+}
+
+ln_stop_body() {
   local i pid grace desc waited ip cand residual=() del=()
   # launcher を 1 つも登録していなくても、先に起動した収集プロセスは必ず回収する（FIFO の作成失敗や、
   # 収集プロセスの起動中に受けたシグナルで終了する場合。FIFO の open 待ちのまま残さない）。
@@ -1484,6 +1495,24 @@ trap 'on_signal 129' HUP
 spawn_section_end() {
   in_spawn=0
   if [ -n "$pending_sig" ]; then on_signal "$pending_sig"; fi
+}
+
+# 後始末（ln_stop・dk_stop）の間、TERM / INT / HUP を記録だけして保留する（held_sig）。
+sig_hold() {
+  held_sig=""
+  trap 'held_sig=143' TERM
+  trap 'held_sig=130' INT
+  trap 'held_sig=129' HUP
+}
+
+# sig_hold を解く。on_exit の中では呼び出し元の無処理（':'）のまま残す。保留したシグナルは <rc> が 0 の
+# ときだけ処理する（0 以外なら呼び出し元の exit 4 を優先する。シグナルで exit すると 4 が失われる）。
+sig_release() { # <rc>
+  [ "$in_exit" -eq 0 ] || return 0
+  trap 'on_signal 143' TERM
+  trap 'on_signal 130' INT
+  trap 'on_signal 129' HUP
+  if [ -n "$held_sig" ] && [ "$1" -eq 0 ]; then on_signal "$held_sig"; fi
 }
 
 # --- 降格（案 A。own モードだけ）。root で動くのは計測だけで、bundle の複製・create・systemd-run・supervisor の起動は --run-as の
@@ -2290,11 +2319,8 @@ dk_stop() {
   [ "$dk_active" -eq 1 ] || return 0
   # 後始末の途中で TERM / INT / HUP を受けると on_signal 経由の exit で on_exit が走り、dk_active=0 の
   # 状態では dk_stop が no-op になって cidfile・一時ディレクトリが消え、所有コンテナが残る。そのため
-  # 後始末の間はシグナルを記録だけして保留し（dk_sig）、dk_active は削除と残存確認が済むまで 1 のまま保つ。
-  dk_sig=""
-  trap 'dk_sig=143' TERM
-  trap 'dk_sig=130' INT
-  trap 'dk_sig=129' HUP
+  # 後始末の間はシグナルを保留し（sig_hold）、dk_active は削除と残存確認が済むまで 1 のまま保つ。
+  sig_hold
   # 起動中の docker run クライアントを先に終える（終了前の中断でコンテナが作られた後に ID を読むため）。
   # 手順は 1) 自然終了を待つ（作成途中の docker run に cidfile を書かせる）、2) 残ったものへ TERM
   # （timeout が docker CLI へ中継し、--kill-after=5 で SIGKILL する）、3) なお残るものは timeout と
@@ -2390,17 +2416,8 @@ dk_stop() {
   fi
   rm -f -- "$tmpdir"/cid/*.cid "$tmpdir"/cid/*.err 2>/dev/null || true
   dk_active=0
-  # 通常経路（試行間の後始末）ではシグナル処理を元に戻し、保留したシグナルがあれば今処理する
-  # （後始末は完了済みなので on_exit の dk_stop が no-op でも残存しない）。on_exit 内からの呼び出しでは
-  # 呼び出し元が設定した無処理（':'）のまま残す。
-  if [ "$in_exit" -eq 0 ]; then
-    trap 'on_signal 143' TERM
-    trap 'on_signal 130' INT
-    trap 'on_signal 129' HUP
-    # 残存・確認不能（rc=4）のときは終了コード 4 を最優先する。ここでシグナルの終了コードで exit すると、
-    # dk_active が 0 のため on_exit の dk_stop が no-op になり 4 が失われる。呼び出し元が 4 で exit する。
-    if [ -n "$dk_sig" ] && [ "$rc" -eq 0 ]; then on_signal "$dk_sig"; fi
-  fi
+  # 後始末は完了済みなので、保留したシグナルで exit して on_exit の dk_stop が no-op でも残存しない。
+  sig_release "$rc"
   return "$rc"
 }
 

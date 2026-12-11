@@ -139,7 +139,8 @@ stub="$work/bin/fandhe-container-supervisor"
 # スタブ CLI（`--root R create --bundle B <id>` は R/<id>/state.json を作る。`--root R stop|delete <id>` は
 # STUB_CLI_LOG へ「<op> <id> unit=<委譲スコープ>」を記録し、stop はスタブ supervisor へ SIGTERM を送る）とスタブ
 # systemd-run（`--user --scope --quiet -p Delegate=yes -- <cmd...>` を照合して exec する。pid は変わらない）。
-# STUB_STOP / STUB_DELETE: ok（既定）| fail（exit 1）| hang（応答しない。stop のみ）
+# STUB_STOP / STUB_DELETE: ok（既定）| fail（exit 1）| hang（応答しない。stop のみ）| slow（delete のみ。STUB_CGROUP_FS に
+# 委譲スコープの cgroup を作り、delete-begin を記録して 3 秒後に消し delete-end を記録する）
 {
   printf '#!%s\n' "$bash_bin"
   cat <<'STUB'
@@ -150,6 +151,15 @@ if [ "$1" = --root ] && [ "$#" -eq 4 ] && { [ "$3" = stop ] || [ "$3" = delete ]
     kill -TERM "$(cat "$2/$4/sup.pid")" || exit 1
   else
     [ "${STUB_DELETE:-ok}" != fail ] || exit 1
+    if [ "${STUB_DELETE:-ok}" = slow ]; then
+      u="$(id -u)"
+      sc="${STUB_CGROUP_FS:?}/user.slice/user-$u.slice/user@$u.service/app.slice/${STUB_UNIT:?}.scope"
+      mkdir -p "$sc"
+      echo "delete-begin $4" >>"$STUB_CLI_LOG"
+      sleep 3
+      rmdir "$sc"
+      echo "delete-end $4" >>"$STUB_CLI_LOG"
+    fi
     rm -rf -- "${2:?}/$4"
   fi
   exit 0
@@ -608,6 +618,37 @@ for c in "fail:STUB_STOP=fail:cli-stop: 0/2 ok" "hang:STUB_STOP=hang:cli-stop: 0
     *) expect_eq "cli-$name-no-delete" 0 "$(grep -c '^delete ' "$work/cli.log" || true)" ;;
   esac
 done
+
+# --- 11d. 試行間の後始末の delete 待ちに受けたシグナルは保留し、delete の終了とスコープの消滅を待ってから
+#          143 で終わる（REPAIR-5・OCI-6） ---
+: >"$work/cli.log"
+rm -rf "$work/cgfs" "$work/fake"; mkdir -p "$work/fake"
+: >"$out"; : >"$errf"
+STUB_DELETE=slow STUB_CLI_LOG="$work/cli.log" STUB_CGROUP_FS="$work/cgfs" FAKE_PROC="$work/fake" \
+  FANDHE_CONCURRENT_MEMORY_SELFTEST=1 FANDHE_CONCURRENT_MEMORY_SELFTEST_SCOPE_CHECK=on \
+  FANDHE_CONCURRENT_MEMORY_SELFTEST_CGROUP_FS="$work/cgfs" "$bash_bin" "$target" --bin-dir "$work/bin" \
+  --systemd-run "$work/systemd-run" --bundle "$work/bundle" --target own "${ra[@]}" --settle 0 \
+  --proc-root "$work/fake" --count 1 --trials 1 >"$out" 2>"$errf" &
+sig_pid=$!
+for _ in $(seq 1 100); do
+  if grep -q '^delete-begin ' "$work/cli.log"; then break; fi
+  sleep 0.1
+done
+expect_has "held-delete-begun" "$work/cli.log" "delete-begin fc-bench50-1-1"
+kill -TERM "$sig_pid"
+r=0
+wait "$sig_pid" || r=$?
+expect_eq "held-delete-exit143" 143 "$r"
+expect_has "held-delete-finished" "$work/cli.log" "delete-end fc-bench50-1-1"
+expect_eq "held-delete-scope-gone" 0 "$(find "$work/cgfs" -name '*.scope' 2>/dev/null | wc -l)"
+if grep -q "scopes still present" "$errf"; then fail "held-delete-no-scope-error"; else pass "held-delete-no-scope-error"; fi
+expect_eq "held-delete-no-residual" 0 "$(alive_stub_count)"
+# 直しが無いと delete が後に残るので、終わるまで待ってから次へ進む。
+for _ in $(seq 1 50); do
+  if grep -q '^delete-end ' "$work/cli.log"; then break; fi
+  sleep 0.1
+done
+rm_user_kept
 
 # --- 12. 回収不能（selftest 専用フックで SIGKILL を抑止）は exit 4 ---
 STUB_MODE=ignoreterm FANDHE_CONCURRENT_MEMORY_SELFTEST_NOKILL=1 run_fake --count 2 --trials 1 --timeout 1

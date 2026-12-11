@@ -710,7 +710,7 @@ fn run_with<T: RouteId>(
                     let id = ContainerId::new(id)?;
                     // 登録だけが残った ID（既定の delete の片付けの失敗）も既定の経路に在るとみなす。記録を読めなければ断る。
                     if keeper_bundle::placed(default_client.share_root(), &id)?
-                        || default_client.recorded(&id)?
+                        || default_client.recorded(&id)?.is_recorded()
                     {
                         return Err(other_isolation());
                     }

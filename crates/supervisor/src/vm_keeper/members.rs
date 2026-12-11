@@ -109,12 +109,28 @@ pub fn load(
     read(dir, Some(current))
 }
 
-/// 記録に `id` の行が在るか（世代は問わない。いまの VM と失われた VM の両方）。保持役が止まっていても読める。
+/// [`recorded`] の結果: 所属記録にある ID の行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Membership {
+    /// 行の世代（いまの VM か失われた VM かは問わない）。行が無ければ `None`。
+    pub generation: Option<Generation>,
+}
+
+impl Membership {
+    /// 記録に行が在るか。
+    pub fn is_recorded(&self) -> bool {
+        self.generation.is_some()
+    }
+}
+
+/// 記録にある `id` の行を読む（世代は問わない）。保持役が止まっていても読める。
 ///
 /// - 前提: 同じ ID の登録・解除と並ばない（呼び出し元が ID ごとのロックを持つ）。書き込みは rename で置き換わる
 /// - エラー: [`load`] と同じ検査で読めなければ `FAILED_PRECONDITION`
-pub fn recorded(dir: &Path, id: &ContainerId) -> Result<bool, TraitError> {
-    read(dir, None).map(|m| m.contains_key(id))
+pub fn recorded(dir: &Path, id: &ContainerId) -> Result<Membership, TraitError> {
+    read(dir, None).map(|m| Membership {
+        generation: m.get(id).copied(),
+    })
 }
 
 fn read(
@@ -238,12 +254,26 @@ mod tests {
     #[test]
     fn mac4_5437_recorded_finds_ids_of_any_generation_without_the_keeper() {
         let (_g, d) = dir("recorded");
-        assert_eq!(recorded(&d, &id("a")), Ok(false));
+        let none = Membership { generation: None };
+        assert_eq!(recorded(&d, &id("a")), Ok(none));
+        assert!(!none.is_recorded());
         let (a, b) = (id("a"), id("b"));
         store(&d, [(G1, &a), (G2, &b)].into_iter()).expect("store");
-        assert_eq!(recorded(&d, &a), Ok(true));
-        assert_eq!(recorded(&d, &b), Ok(true));
-        assert_eq!(recorded(&d, &id("A")), Ok(false));
+        let found = recorded(&d, &a).expect("a");
+        assert_eq!(
+            found,
+            Membership {
+                generation: Some(G1)
+            }
+        );
+        assert!(found.is_recorded());
+        assert_eq!(
+            recorded(&d, &b),
+            Ok(Membership {
+                generation: Some(G2)
+            })
+        );
+        assert_eq!(recorded(&d, &id("A")), Ok(none));
         std::fs::set_permissions(
             d.join(MEMBERS_FILE_NAME),
             std::fs::Permissions::from_mode(0o644),

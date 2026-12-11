@@ -70,8 +70,8 @@ impl KeeperClient {
         })
     }
 
-    /// 所属記録に `id` の行が在るか（[`super::members::recorded`]。保持役を起動せず、止まっていても読める）。
-    pub fn recorded(&self, id: &ContainerId) -> Result<bool, TraitError> {
+    /// 所属記録にある `id` の行を読む（[`super::members::recorded`]。保持役を起動せず、止まっていても読める）。
+    pub fn recorded(&self, id: &ContainerId) -> Result<super::members::Membership, TraitError> {
         super::members::recorded(&self.dir, id)
     }
 

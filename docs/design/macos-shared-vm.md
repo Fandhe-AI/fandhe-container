@@ -478,6 +478,43 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 | 協調停止（ゲスト内停止 → 電源断 → 強制停止） | 案: 30 秒 | `OpTimeouts::graceful_stop`（`DEFAULT_GRACEFUL_STOP_TIMEOUT`。#2270 で実装、値は承認待ち）。1 コンテナ = 1 VM の plugin は RPC 期限 10 秒に収めるため 5 秒（`PLUGIN_STOP_GRACE`）。ゲスト内の待ちは SIGTERM 3 秒＋SIGKILL 1 秒（`guest-init` の `shutdown`） |
 | 保持役の終了猶予 | 案: 30 秒 | 新規（承認待ち） |
 
+### vsock 接続の待ちの枠（REPAIR-5・MAC-4・#5239）
+
+`Vm::connect_vsock` は期限（既定 10 秒）で必ず戻るが、VZ の `connectToPort` には取消の API が無い。
+ゲストが待ち受けていないと VZ は完了の block を呼ばず、block をいつ解放するかも VZ が決める。
+期限で戻った後も残る資源（VM キューに積んだ closure・VZ が持つ block）を、VM ごとの枠で数えて上限を守る。
+
+- 上限: `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT` = 8 の 1 つだけ。超えた要求は `TooManyInFlight`
+  （構造化エラーの `code` は `vsock.too_many_in_flight`）で即座に断り、VM キューへ積まない
+- 数えるもの: 待ち中の呼び出し・VM キュー上の closure・VZ が持つ block の合計
+- 枠を取る時点: VM キューへ積む前（`Driver::connect_vsock`）。枠は closure へ移し、VZ へ出すときは block へ移す。
+  呼び出し元は枠に触らない。このためキューが滞っても closure は 8 件より多く積み上がらない
+- 枠が返る時点
+  - closure が VZ へ出さずに終わったとき。締め切りを過ぎていれば `Timeout`、VM が実行中でなければ
+    `NotRunning` を返し、どちらも `connectToPort` を呼ばない
+  - VZ が block を呼んだとき（遅れた完了は fd を閉じるだけで、枠は 1 つ返る）
+  - VZ が block を呼ばずに解放したとき
+- 枠が返らない時点
+  - 期限切れ: 呼び出し元は戻るが、block は VZ が持ち続けるため数え続ける
+  - VM の停止・再起動・破棄: block の解放を確かめずに戻すと、停止のたびに上限件数ずつ積み増せるため戻さない
+- 限界: VZ が block を持ち続けると枠は VM が止まっても戻らない。完了しない要求が 8 件溜まると、
+  プロセスを起動し直すまでその VM の `connect_vsock` は `TooManyInFlight` で失敗する
+- 採らなかった案
+  - 期限切れで枠を返し、遅れた完了は fd を閉じるだけにする: 積まれた closure と VZ の block が数の外で増え、
+    上限が効かない
+  - 待ちの枠と VZ へ出した要求の数を別の上限で持つ: 上限が 2 つになり、キューへ積む前に取る枠でないと
+    closure の積み上がりを止められない
+  - 停止・再起動で数を 0 に戻す: 上の「枠が返らない時点」の理由
+- 未決: 保持役が `vsock.too_many_in_flight` をどう扱うか（VM を作り直すか）と、block の解放を確かめてから枠を
+  戻す作りは #5382
+- 試験
+  - 偽の VM（`src/vm/driver_tests.rs` の `repair5_5239_*` 3 件）: キューの滞り・block の保持・遅れた完了と
+    解放で、数と VZ への要求の件数を具体値で照合する。停止・再起動で枠が戻らないことは公開 API から
+    block の保持を作れないため、ここで照合する
+  - 結合試験（`tests/vsock_connect.rs`）: 既定集合（3 OS）1 件が上限 8 と `TooManyInFlight` の表示を照合する。
+    実機の `#[ignore]` 1 件（`repair5_5239_real_vm_timeouts_and_in_flight_limit`）は 9 回の期限切れと停止後の
+    `NotRunning` を見る。手順は `docs/verification/real-machine-tests.md`、実機での実行と記録は #2282
+
 ## Windows の実行構成との比較と PLUG-1 の変化
 
 同じにする点: core・supervisor・CLI はゲスト内で動く。状態はゲスト内に置く（OCI-5 の (4)）。ホストの役割は中継と共有の準備に限る。中継は引数の配列・stdio・終了コードで行いシェルを経由させない。固定の絶対パスで呼び `PATH` を探さない。エラーは固定文言で返す。

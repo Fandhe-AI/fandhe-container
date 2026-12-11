@@ -353,45 +353,64 @@ fn cli1_create_start_usage_errors() {
     }
 }
 
-/// CLI-1・ERR-1・MAC-4・MVM-1（#2283）: 受けない `--isolation` は状態ルートを作る前に `UNIMPLEMENTED`（8）、
-/// 値の誤りは使い方エラー（2）。macOS の `shared-vm` は省略時と同じ結果になる。
-// Windows はゲスト内の cli が判定する（中継の照合は windows_host_relay.rs）。
+/// CLI-1・ERR-1・MAC-4・MVM-1・WIN-1（#2283・#5439）: 受けない `--isolation` は状態ルートを作る前に
+/// `UNIMPLEMENTED`（8）、値の誤りは使い方エラー（2）。macOS の `shared-vm` と、Linux で Windows ホストからの
+/// 中継の印がある `shared-vm` は省略時と同じ結果になる（印があっても `vm` は 8）。
+// Windows のホスト側は中継するだけ（中継の照合は windows_host_relay.rs）。
 #[cfg(unix)]
 #[test]
 fn cli1_err1_2283_create_isolation_through_the_real_entry() {
     const UNIMPLEMENTED: &str = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNIMPLEMENTED\",\"message\":\"isolation mode is not implemented on this platform\"}\n";
+    const RELAY: &str = "FANDHE_CONTAINER_INTERNAL_WINDOWS_HOST_RELAY";
     let tmp = TmpDir::new("isolation");
-    let create = |tag: &str, iso: &[&str]| {
+    let create = |tag: &str, iso: &[&str], relayed: bool| {
         let root = tmp.0.join(tag);
         let root_s = root.to_str().expect("utf8").to_owned();
         let mut argv = vec!["--root", &root_s, "create"];
         argv.extend_from_slice(iso);
         argv.extend(["--bundle", "/nonexistent-bundle", "c1"]);
-        let out = run(&argv);
+        let marker = [(RELAY, std::ffi::OsStr::new("1"))];
+        let out = run_env(&argv, if relayed { &marker } else { &[] });
         (out, root, root_s)
     };
-    let mut rejected: Vec<(&[&str], i32, &str)> = vec![
-        (&["--isolation", "vm"], 8, UNIMPLEMENTED),
-        (&["--isolation=vm"], 8, UNIMPLEMENTED),
-        (&["--isolation", "VM"], 2, USAGE_JSON),
-        (&["--isolation=shared_vm"], 2, USAGE_JSON),
-        (&["--isolation", "vm", "--isolation", "vm"], 2, USAGE_JSON),
+    let mut rejected: Vec<(&[&str], i32, &str, bool)> = vec![
+        (&["--isolation", "vm"], 8, UNIMPLEMENTED, false),
+        (&["--isolation=vm"], 8, UNIMPLEMENTED, false),
+        (&["--isolation", "vm"], 8, UNIMPLEMENTED, true),
+        (&["--isolation=vm"], 8, UNIMPLEMENTED, true),
+        (&["--isolation", "VM"], 2, USAGE_JSON, false),
+        (&["--isolation=shared_vm"], 2, USAGE_JSON, false),
+        (
+            &["--isolation", "vm", "--isolation", "vm"],
+            2,
+            USAGE_JSON,
+            false,
+        ),
     ];
     if !cfg!(target_os = "macos") {
-        rejected.push((&["--isolation", "shared-vm"], 8, UNIMPLEMENTED));
-        rejected.push((&["--isolation=shared-vm"], 8, UNIMPLEMENTED));
+        rejected.push((&["--isolation", "shared-vm"], 8, UNIMPLEMENTED, false));
+        rejected.push((&["--isolation=shared-vm"], 8, UNIMPLEMENTED, false));
     }
-    for (i, (iso, code, stderr)) in rejected.into_iter().enumerate() {
-        let (out, root, _) = create(&format!("r{i}"), iso);
+    for (i, (iso, code, stderr, relayed)) in rejected.into_iter().enumerate() {
+        let (out, root, _) = create(&format!("r{i}"), iso, relayed);
         assert_failure(&out, code, stderr);
         assert!(!root.exists(), "state root must not be created: {iso:?}");
     }
+    // 省略時と同じ結果になる組（macOS は常に、Linux は中継の印があるとき）。
+    let mut same: Vec<(&[&str], bool)> = Vec::new();
     if cfg!(target_os = "macos") {
-        let (dflt, _, d_root) = create("default", &[]);
-        let (shared, _, s_root) = create("shared", &["--isolation", "shared-vm"]);
-        let norm = |o: &Output, r: &str| String::from_utf8_lossy(&o.stderr).replace(r, "<root>");
-        assert_eq!(shared.status.code(), dflt.status.code());
-        assert_eq!(norm(&shared, &s_root), norm(&dflt, &d_root));
+        same.push((&["--isolation", "shared-vm"], false));
+    }
+    if cfg!(target_os = "linux") {
+        same.push((&["--isolation", "shared-vm"], true));
+        same.push((&["--isolation=shared-vm"], true));
+    }
+    let norm = |o: &Output, r: &str| String::from_utf8_lossy(&o.stderr).replace(r, "<root>");
+    for (i, (iso, relayed)) in same.into_iter().enumerate() {
+        let (dflt, _, d_root) = create(&format!("d{i}"), &[], relayed);
+        let (shared, _, s_root) = create(&format!("s{i}"), iso, relayed);
+        assert_eq!(shared.status.code(), dflt.status.code(), "{iso:?}");
+        assert_eq!(norm(&shared, &s_root), norm(&dflt, &d_root), "{iso:?}");
         assert_ne!(String::from_utf8_lossy(&shared.stderr), UNIMPLEMENTED);
     }
 }

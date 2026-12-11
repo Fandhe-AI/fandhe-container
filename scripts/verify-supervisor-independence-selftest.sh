@@ -52,13 +52,13 @@ fail() {
 mkdir -m 0755 "${root}/bin"
 cat >"${root}/bin/fandhe-container" <<'STUB'
 #!/usr/bin/env bash
-if [ "$1" = --root ] && [ "$3" = stop ] && [ "$#" -eq 4 ]; then
+if [ "$1" = --root ] && [ "$3" = stop ] && [ "$4" = --signal ] && [ "$5" = KILL ] && [ "$#" -eq 6 ]; then
   # stop スタブ。呼び出しを記録し、STUB_STOP で挙動を切り替える（ok / fail / ignore / hang）。
-  echo "stop $4" >>"$STUB_DIR/cli.log"
+  echo "stop $6" >>"$STUB_DIR/cli.log"
   case "${STUB_STOP:-ok}" in
     ok)
-      : >"$STUB_DIR/$4.stopped"
-      read -r cp <"$STUB_DIR/$4.cpid" 2>/dev/null && kill -TERM "$cp" 2>/dev/null
+      : >"$STUB_DIR/$6.stopped"
+      read -r cp <"$STUB_DIR/$6.cpid" 2>/dev/null && kill -KILL "$cp" 2>/dev/null
       exit 0 ;;
     fail) echo '{"code":"UNAVAILABLE","message":"stub"}' >&2; exit 9 ;;
     ignore) exit 0 ;;
@@ -66,6 +66,18 @@ if [ "$1" = --root ] && [ "$3" = stop ] && [ "$#" -eq 4 ]; then
       # fork せずに待つ（期限で打ち切られたとき、孤児の子を残さない）。
       mkfifo "$STUB_DIR/hang.$$" && exec 8<>"$STUB_DIR/hang.$$" && read -t 300 -u 8
       exit 0 ;;
+  esac
+  exit 2
+fi
+if [ "$1" = --root ] && [ "$3" = delete ] && [ "$#" -eq 4 ]; then
+  # delete スタブ。systemd-run スタブ経由（委譲スコープの包み込み）で呼ばれたことと stop 済みであることを要求する。
+  # STUB_DELETE で挙動を切り替える（ok / fail / hang）。
+  echo "delete $4 scope=${STUB_IN_SCOPE:-0}" >>"$STUB_DIR/cli.log"
+  [ "${STUB_IN_SCOPE:-0}" = 1 ] && [ -e "$STUB_DIR/$4.stopped" ] || exit 9
+  case "${STUB_DELETE:-ok}" in
+    ok) rm -rf -- "${2:?}/$4"; exit 0 ;;
+    fail) echo '{"code":"FAILED_PRECONDITION","message":"stub"}' >&2; exit 9 ;;
+    hang) mkfifo "$STUB_DIR/dhang.$$" && exec 8<>"$STUB_DIR/dhang.$$" && read -t 300 -u 8; exit 0 ;;
   esac
   exit 2
 fi
@@ -78,7 +90,7 @@ cat >"${root}/systemd-run" <<'STUB'
 #!/usr/bin/env bash
 [ "$1" = --user ] && [ "$2" = --scope ] && [ "$3" = --quiet ] && [ "$4" = -p ] && [ "$5" = Delegate=yes ] && [ "$6" = -- ] || exit 2
 shift 6
-exec "$@"
+STUB_IN_SCOPE=1 exec "$@"
 STUB
 cat >"${root}/bin/fandhe-container-supervisor" <<'STUB'
 #!/usr/bin/env bash
@@ -160,6 +172,7 @@ while :; do
   if [ "$STUB_MODE" = restart ] || [ "$STUB_MODE" = restart_sup_dies ]; then
     sleep 300 &
     c=$!
+    echo "$c" >"$STUB_DIR/$id.cpid"
     if [ "$STUB_MODE" = restart_sup_dies ] && [ "$role" = o ] && [ "$n" = "$STUB_LAST" ]; then
       read -t 0.3 -u 9 || true
       exit 0
@@ -273,6 +286,10 @@ expect_eq "normal: stop calls" "selfsi-1 selfsi-2 selfsi-4 selfsi-5" "$(sed -n '
 expect_eq "normal: create calls" 5 "$(grep -c '^create ' "$(dirname "$OUT")/cli.log")"
 expect_eq "normal: first stop comes after the last create" "stop" "$(sed -n '6p' "$(dirname "$OUT")/cli.log" | cut -d' ' -f1)"
 if grep -q 'info: cli-stop: 4/4 supervisors exited after stop' "$ERR"; then pass "normal: cli-stop info line is 4/4"; else fail "normal: cli-stop info line missing"; fi
+# stop で終わった 4 個だけへ、委譲スコープの包み込みで delete を呼び、状態を消す（OCI-6）。
+expect_eq "normal: delete calls" "selfsi-1 scope=1 selfsi-2 scope=1 selfsi-4 scope=1 selfsi-5 scope=1" \
+  "$(sed -n 's/^delete //p' "$(dirname "$OUT")/cli.log" | tr '\n' ' ' | sed 's/ $//')"
+if grep -q 'info: cli-delete: 4/4 containers deleted after stop' "$ERR"; then pass "normal: cli-delete info line is 4/4"; else fail "normal: cli-delete info line missing"; fi
 
 # 1b. stop が失敗する（UNAVAILABLE 相当）→ fallback の SIGTERM／SIGKILL で回収され、判定は変わらない。
 STUB_STOP=fail run_case normal
@@ -281,12 +298,14 @@ expect_eq "stop_fail: result" pass "$(json_get result "$OUT")"
 expect_eq "stop_fail: supervisors_alive_after_kill" 4 "$(json_get supervisors_alive_after_kill "$OUT")"
 expect_eq "stop_fail: stop calls" 4 "$(grep -c '^stop ' "$(dirname "$OUT")/cli.log")"
 if grep -q 'info: cli-stop: 0/4' "$ERR"; then pass "stop_fail: cli-stop info line is 0/4"; else fail "stop_fail: cli-stop info line missing"; fi
+expect_eq "stop_fail: delete is not called" 0 "$(grep -c '^delete ' "$(dirname "$OUT")/cli.log")"
 
 # 1c. stop が成功を返すが何も止まらない（PID 1 が SIGTERM を捨てる場合の模擬）→ fallback で回収される。
 STUB_STOP=ignore run_case normal
 expect_eq "stop_ignore: exit code" 0 "$RC"
 expect_eq "stop_ignore: result" pass "$(json_get result "$OUT")"
 if grep -q 'info: cli-stop: 0/4' "$ERR"; then pass "stop_ignore: cli-stop info line is 0/4"; else fail "stop_ignore: cli-stop info line missing"; fi
+expect_eq "stop_ignore: delete is not called" 0 "$(grep -c '^delete ' "$(dirname "$OUT")/cli.log")"
 
 # 1d. stop がハングする → 呼び出しごとの期限と段全体の期限で打ち切られ、全体が上限内に終わる。
 hang_t0=$SECONDS
@@ -299,6 +318,23 @@ if [ "$hang_el" -ge 4 ]; then pass "stop_hang: per-call deadline was waited for 
 expect_eq "stop_hang: exit code" 0 "$RC"
 expect_eq "stop_hang: result" pass "$(json_get result "$OUT")"
 if [ "$hang_el" -le 60 ]; then pass "stop_hang: finished within the bound (${hang_el}s <= 60s)"; else fail "stop_hang: took ${hang_el}s"; fi
+
+# 1e. delete が拒否される → 後始末の失敗にせず、状態ルートの削除と回収で終わる。
+STUB_DELETE=fail run_case normal
+expect_eq "delete_fail: exit code" 0 "$RC"
+expect_eq "delete_fail: result" pass "$(json_get result "$OUT")"
+expect_eq "delete_fail: delete calls" 4 "$(grep -c '^delete ' "$(dirname "$OUT")/cli.log")"
+if grep -q 'info: cli-delete: 0/4' "$ERR"; then pass "delete_fail: cli-delete info line is 0/4"; else fail "delete_fail: cli-delete info line missing"; fi
+
+# 1f. delete がハングする → 呼び出しごとと段全体の期限で打ち切られる（最初の delete だけが送られる）。
+hang_t0=$SECONDS
+STUB_DELETE=hang run_case normal --timeout 8
+hang_el=$((SECONDS - hang_t0))
+expect_eq "delete_hang: exit code" 0 "$RC"
+expect_eq "delete_hang: result" pass "$(json_get result "$OUT")"
+expect_eq "delete_hang: the hanging delete was entered" 1 "$(grep -c '^delete ' "$(dirname "$OUT")/cli.log")"
+if grep -q 'info: cli-delete: 0/4' "$ERR"; then pass "delete_hang: cli-delete info line is 0/4"; else fail "delete_hang: cli-delete info line missing"; fi
+if [ "$hang_el" -le 60 ]; then pass "delete_hang: finished within the bound (${hang_el}s <= 60s)"; else fail "delete_hang: took ${hang_el}s"; fi
 
 # 2. 巻き添え死: 対象の kill で他の監視プロセスも死ぬ → 判定不成立。--output は作られない。
 run_case collateral --output "${root}/c2-result.json"
@@ -355,7 +391,10 @@ run_case restart --check-restart
 expect_eq "restart: exit code" 0 "$RC"
 expect_eq "restart: restart_check" pass "$(json_get restart_check "$OUT")"
 expect_eq "restart: restart_confirmed" 4 "$(json_get restart_confirmed "$OUT")"
-expect_eq "restart: stop is not called under --check-restart (SUP-9)" 0 "$(grep -c '^stop ' "$(dirname "$OUT")/cli.log")"
+# 明示 stop の意図（SUP-9）で --restart always でも再起動せず終わり、delete まで進む。
+expect_eq "restart: stop calls under --check-restart" 4 "$(grep -c '^stop ' "$(dirname "$OUT")/cli.log")"
+if grep -q 'info: cli-stop: 4/4' "$ERR"; then pass "restart: cli-stop info line is 4/4"; else fail "restart: cli-stop info line missing"; fi
+if grep -q 'info: cli-delete: 4/4' "$ERR"; then pass "restart: cli-delete info line is 4/4"; else fail "restart: cli-delete info line missing"; fi
 
 # 8. --check-restart: 再起動しないスタブ（現行 supervisor 相当）→ 失敗。
 run_case normal --check-restart --timeout 3

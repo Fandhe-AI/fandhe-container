@@ -37,12 +37,12 @@
 # 複製の失敗時は 2。複製の前に config.json の root.path を検証し、絶対パス・bundle 外へ出る相対パス・外を指す symlink は
 # 2 で拒否する（cp -a は root.path を書き換えず、全コンテナが元の同じ rootfs を共有してしまうため。書き換えはしない）。reflink 対応の FS では複製どうしがデータブロックを共有しうるが、page cache の共有条件は
 # 実行ごとに異なりうる（メモリ比較の前提として記録する）。
-# 後始末の第 1 段: 既定（--check-restart なし・restart ポリシー no）では、生存している監視プロセス（対象を除く）へ
-# CLI の stop（制御チャネル経由。Linux で結線済み・#2059・#2142）を期限付きで送る。対象は SIGKILL 済みで制御チャネルの
-# 相手がいないため stop を呼ばず、記録した pid での回収に任せる。--check-restart では stop の SIGTERM が restart の対象に
-# なる。SUP-9 は #2162・#2440 で実装済みだが、stop 経由への切り替えは未実施のため呼ばない。stop は SIGTERM のみ（猶予後の SIGKILL は #1545 で未実装）で、init が SIGTERM を
-# 捨てうるため、以降の同一性照合つき回収を fallback として必ず残す。stop の成否は後始末の成否に影響しない。
-# 計測の起点（対象への SIGKILL）は変えない。CLI の delete は呼ばない（委譲スコープ外では cgroup 検出に失敗する・#2133）。
+# 後始末の第 1 段（SUP-9・OCI-6・REPAIR-5）: 計測の後（計測区間の外。対象への SIGKILL と判定は変えない）に、生存している
+# 監視プロセス（対象を除く）へ CLI の `stop --signal KILL`（制御チャネル経由）を期限付きで送る。明示 stop の意図が記録
+# されるので --check-restart（--restart always）でも再起動しない。KILL を明示するのは init が SIGTERM を捨てうることと
+# 猶予後の SIGKILL が未実装（#1545）のため。stop で監視プロセスが終わったコンテナには、本番の start と同じ委譲スコープの
+# 包み込みで CLI の delete を期限付きで呼んで状態を消す。対象は制御チャネルの相手がいないため stop も delete も呼ばない。
+# stop・delete の失敗・無反応・ハングは後始末の失敗にせず、以降の同一性照合つき回収と状態ルートの rm -rf を fallback にする。
 # 後始末: 環境変数 FANDHE_BENCH_OWNER に実行ごとの乱数トークンを渡し、/proc/*/environ のトークン一致で孤児化した
 # 子孫も回収する。supervisor は dumpable=0 で environ を読めないため、記録した pid・起動時刻の同一性で追跡して回収する
 # （回収できなければ終了コード 4）。停止は SIGTERM、期限超過で SIGKILL。状態ルート・bundle の複製・FIFO は
@@ -482,17 +482,12 @@ tracked_alive() {
   return 1
 }
 
-# CLI の stop を第 1 段にした後始末（CLI-1・SUP-5）。生存している監視プロセスのうち、対象（SIGKILL 済みで制御
-# チャネルの相手がいない）以外へ `fandhe-container stop <id>` を送り、監視プロセスの終了を待つ。stop は SIGTERM を
-# 渡すだけで猶予後の SIGKILL を持たず（#1545）、PID 1 の init が SIGTERM を捨てる場合もあるため、成否に関わらず
-# 後続の同一性照合つき SIGTERM／SIGKILL を fallback として必ず残す（失敗は後始末の失敗にしない）。--check-restart
-# （--restart always）では stop の SIGTERM が restart の対象になる。SUP-9 は実装済みだが、stop 経由への切り替えは未実施のため呼ばない。
-# 呼び出しごと・段全体に期限を付ける（REPAIR-5）。各 stop の上限・強制終了猶予・終了待機はすべて段全体 deadline の
-# 残り時間で制限し、段全体（既定 30 秒）を超えない。引数は検証済みの id_prefix と連番から配列で組み、出力は捨てる。
+# 後始末の第 1 段（手順と方針は冒頭コメント「後始末の第 1 段」）。呼び出しごと・段全体に期限を付け、stop と delete は
+# 1 つの段の期限（既定 30 秒）を分け合う（外側の timeout の猶予 60 秒に後始末全体を収めるため。REPAIR-5）。
+# 引数は検証済みの id_prefix と連番から配列で組み、出力は捨てる。
 cli_stop_survivors() {
-  local i call_s stage_s deadline total=0 ok=0 sid rem lim
+  local i call_s stage_s deadline total=0 ok=0 del=0 sid rem lim
   local -a stopped=()
-  [ "$check_restart" -eq 0 ] || return 0
   call_s=10
   [ "$timeout_s" -ge "$call_s" ] || call_s="$timeout_s"
   stage_s=30
@@ -508,7 +503,7 @@ cli_stop_survivors() {
     lim="$call_s"
     [ "$rem" -ge "$lim" ] || lim="$rem"
     sid="${id_prefix}-${i}"
-    if timeout --kill-after=2 "$lim" "$cli_bin" --root "$state_root" stop "$sid" </dev/null >/dev/null 2>&1; then
+    if timeout --kill-after=2 "$lim" "$cli_bin" --root "$state_root" stop --signal KILL "$sid" </dev/null >/dev/null 2>&1; then
       stopped+=("$i")
     fi
   done
@@ -518,10 +513,20 @@ cli_stop_survivors() {
     [ "$rem" -ge 0 ] || rem=0
     wait_until "$rem" _stopped_gone "${stopped[@]}" || true
     for i in "${stopped[@]}"; do
-      if ! same_proc_alive "${pids[$i]}" "${pstart[$i]:-}" "$$"; then ok=$((ok + 1)); fi
+      same_proc_alive "${pids[$i]}" "${pstart[$i]:-}" "$$" && continue
+      ok=$((ok + 1))
+      rem=$((deadline - SECONDS - 2))
+      [ "$rem" -ge 1 ] || continue
+      lim="$call_s"
+      [ "$rem" -ge "$lim" ] || lim="$rem"
+      if timeout --kill-after=2 "$lim" "$systemd_run" --user --scope --quiet -p Delegate=yes -- \
+        "$cli_bin" --root "$state_root" delete "${id_prefix}-${i}" </dev/null >/dev/null 2>&1; then
+        del=$((del + 1))
+      fi
     done
   fi
   printf 'info: cli-stop: %d/%d supervisors exited after stop\n' "$ok" "$total" >&2 || true
+  printf 'info: cli-delete: %d/%d containers deleted after stop\n' "$del" "$ok" >&2 || true
 }
 # 引数に渡した index の監視プロセスがすべて消えていれば 0。
 _stopped_gone() {
@@ -532,7 +537,7 @@ _stopped_gone() {
   return 0
 }
 
-# 後始末。子孫を記録 → （CLI の stop）→ launcher へ SIGTERM → 期限超過で SIGKILL → トークン一致の所有プロセスと記録済みの
+# 後始末。子孫を記録 → （CLI の stop と delete）→ launcher へ SIGTERM → 期限超過で SIGKILL → トークン一致の所有プロセスと記録済みの
 # コンテナ側プロセス（孤児を含む）を回収し、残存があるか追跡不能（untracked）なら 1 を返す。EXIT trap から必ず呼ぶ。
 cleanup_procs() {
   local i round

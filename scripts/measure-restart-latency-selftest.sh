@@ -5,7 +5,9 @@
 # 1 つ起動し、kill されたらバックオフ 100ms 後に再起動して state.json とログを更新する。環境変数 STUB_MODE で挙動を切り替える）を生成し、終了コード・
 # 出力 JSON・後始末（スタブ由来プロセスの残存 0）を具体値で照合する。実コンテナ・実ランタイム・root は
 # 使わない（実機での実測と SUP-3 の判定は #491・TASK-160.h1 で人間が行う）。
-# 後始末の delete（OCI-6）: CLI スタブは `--root R delete <id>` も受理し、STUB_DELETE（ok / reject / hang / slow）で
+# 後始末の stop と delete（SUP-9・OCI-6）: CLI スタブは `--root R stop --signal KILL <id>` を受理して supervisor スタブへ
+# 明示 stop を伝え（SIGUSR1。スタブは stopped を記録して終わる）、STUB_STOP（ok / reject / hang / ignore）で失敗・
+# ハング・無反応を注入する。`--root R delete <id>` も受理し、STUB_DELETE（ok / reject / hang / slow）で
 # 拒否・ハング・遅延を注入する。supervisor スタブは `--restart on-failure:N` で再起動回数が N に達した後の終了で stopped を
 # 記録して自分で終わる（実 supervisor の RetriesExhausted 相当）。
 # 呼び出し元は Makefile の `restart-latency-selftest` と CI の bench-regression ジョブ。
@@ -110,6 +112,17 @@ helper_pids+=("$!")
 # 新コンテナ起動までの待ちを順に与える時間制御入力（observed の下限が決定的になる）。
 cat >"${root}/bin/fandhe-container" <<'STUB'
 #!/usr/bin/env bash
+if [ "$1" = --root ] && [ "$3" = stop ] && [ "$4" = --signal ] && [ "$5" = KILL ] && [ "$#" -eq 6 ]; then
+  echo "stop --signal KILL" >>"${STUB_DIR}/stop.calls"
+  case "${STUB_STOP:-ok}" in
+    reject) echo '{"code":"UNAVAILABLE","message":"stub rejected"}' >&2; exit 1 ;;
+    hang) exec sleep 300 ;;
+    ignore) exit 0 ;;
+  esac
+  # 実 CLI は制御チャネルで明示 stop の意図とシグナルを渡す。スタブは supervisor スタブへ SIGUSR1 で伝える。
+  kill -USR1 "$(<"$2/$6/sup.pid")" || exit 1
+  exit 0
+fi
 if [ "$1" = --root ] && [ "$3" = delete ] && [ "$#" -eq 4 ]; then
   # 呼び出しの記録: 呼び出し時点で生存しているスタブ由来プロセス（STUB_DIR/pids）の数。delete は回収の後に呼ばれる契約。
   alive=0
@@ -148,6 +161,7 @@ cat >"${root}/bin/fandhe-container-supervisor" <<'STUB'
 id="${!#}"
 sd="${3}/${id}"
 [ -f "$sd/state.json" ] || exit 2
+echo "$$" >"$sd/sup.pid"
 # 実 supervisor は構造化ログを <root>/@supervisor-logs/<id>.log へ `stderr <JSON>` 形式で残す（#2067・REPAIR-4）。
 # ファイル名は RotatingFileSink と同じ符号化（大文字 X は `_x`、`_` は `__`）にする。
 stem="$(printf '%s' "$id" | sed -e 's/_/__/g' -e 's/\([A-Z]\)/_\1/g' | tr 'A-Z' 'a-z')"
@@ -241,6 +255,14 @@ term_handler() {
   kill "$child" 2>/dev/null
   exit 0
 }
+# 明示 stop（CLI スタブの SIGUSR1）: restart ポリシーを問わず再起動せず、stopped を記録して終わる（SUP-9）。
+stop_handler() {
+  [ -z "$pending" ] || logline "$pending"
+  kill -KILL "$child" ${grand:+"$grand"} 2>/dev/null
+  write_stopped
+  exit 0
+}
+trap stop_handler USR1
 case "$STUB_MODE" in
   late_start | late_two | late_session | late_orphan) trap late_term TERM ;;
   *) trap term_handler TERM ;;
@@ -381,8 +403,9 @@ if run_case normal 0 normal "200000 101000 102000 103000 104000 105000" --trials
   jq_eq normal "$o" '.task' '"TASK-160"'
   jq_eq normal "$o" '[.trials, .warmup, .backoff_ms_assumed, .label, .unit]' '[5,1,100,"selftest","ms"]'
   jq_eq normal "$o" '.observed.samples' '5'
-  # 後始末の正常系は CLI の delete（OCI-6）。delete は 1 回だけ、プロセスの回収の後（生存 0）に呼ばれる。
-  jq_eq normal "$o" '.cleanup' '{"delete":"ok"}'
+  # 後始末の正常系は CLI の stop（KILL を明示）と delete（SUP-9・OCI-6）。delete は 1 回だけ、プロセスの回収の後（生存 0）に呼ばれる。
+  jq_eq normal "$o" '.cleanup' '{"stop":"ok","delete":"ok"}'
+  if [ "$(cat "${root}/d-normal/stop.calls" 2>/dev/null || true)" = "stop --signal KILL" ]; then pass "normal: stop called once with KILL"; else fail "normal: stop.calls got '$(cat "${root}/d-normal/stop.calls" 2>/dev/null || true)', want 'stop --signal KILL'"; fi
   if [ "$(cat "${root}/d-normal/delete.calls" 2>/dev/null || true)" = "delete alive=0" ]; then pass "normal: delete called once after the processes were reclaimed"; else fail "normal: delete.calls got '$(cat "${root}/d-normal/delete.calls" 2>/dev/null || true)', want 'delete alive=0'"; fi
   jq_eq normal "$o" '(.observed.values | length)' '5'
   jq_eq normal "$o" '(.observed.median > 0)' 'true'
@@ -536,18 +559,35 @@ STUB_DELETE=hang run_case del_hang 4 normal "101000 101000" --trials 1 --warmup 
 expect_unpublished del_hang
 if grep -q 'cleanup-failed: delete was rejected (TIMEOUT)' "${root}/del_hang.err"; then pass "del_hang: timeout reported"; else fail "del_hang: timeout line missing"; fi
 reclaim_kept del_hang
-# always: 自然に止まらないので delete は呼ばず、従来どおり回収して成功。skipped を結果に残す
+# always: 明示 stop は再起動されないので stopped になり、delete まで正常系で通る（SUP-9）
 if run_case del_always 0 normal "101000 101000" --trials 1 --warmup 0 --timeout 10 --policy always; then
-  jq_eq del_always "${root}/del_always.out" '.cleanup' '{"delete":"skipped","reason":"state-not-stopped"}'
-  if [ -e "${root}/d-del_always/delete.calls" ]; then fail "del_always: delete must not be called"; else pass "del_always: delete not called"; fi
+  jq_eq del_always "${root}/del_always.out" '.cleanup' '{"stop":"ok","delete":"ok"}'
+  if [ "$(cat "${root}/d-del_always/delete.calls" 2>/dev/null || true)" = "delete alive=0" ]; then pass "del_always: delete called once after the processes were reclaimed"; else fail "del_always: delete.calls got '$(cat "${root}/d-del_always/delete.calls" 2>/dev/null || true)'"; fi
 fi
-# 自然停止を試みない設定（STOP_WAIT_S=0）も skipped
+# 停止を試みない設定（STOP_WAIT_S=0）は stop も delete も呼ばず skipped
 if RESTART_LATENCY_STOP_WAIT_S=0 run_case del_disabled 0 normal "101000 101000" --trials 1 --warmup 0 --timeout 10; then
-  jq_eq del_disabled "${root}/del_disabled.out" '.cleanup' '{"delete":"skipped","reason":"state-not-stopped"}'
+  jq_eq del_disabled "${root}/del_disabled.out" '.cleanup' '{"stop":"skipped","delete":"skipped","reason":"state-not-stopped"}'
+  if [ -e "${root}/d-del_disabled/stop.calls" ]; then fail "del_disabled: stop must not be called"; else pass "del_disabled: stop not called"; fi
+fi
+
+# --- 後始末の stop の失敗・無反応・ハング（REPAIR-5）: on-failure は同一性照合つきの SIGKILL の fallback で stopped にして delete ---
+for m in reject ignore hang; do
+  if STUB_STOP="$m" RESTART_LATENCY_STOP_WAIT_S=4 run_case "stop_${m}" 0 normal "101000 101000" --trials 1 --warmup 0 --timeout 10; then
+    jq_eq "stop_${m}" "${root}/stop_${m}.out" '.cleanup' '{"stop":"fallback","delete":"ok"}'
+    jq_eq "stop_${m}" "${root}/stop_${m}.out" '(.observed.max < 1000)' 'true'
+    if grep -q 'warning: cleanup: cli stop did not stop the container' "${root}/stop_${m}.err"; then pass "stop_${m}: fallback warning"; else fail "stop_${m}: fallback warning missing"; fi
+    if [ "$(cat "${root}/d-stop_${m}/delete.calls" 2>/dev/null || true)" = "delete alive=0" ]; then pass "stop_${m}: delete called after fallback"; else fail "stop_${m}: delete.calls got '$(cat "${root}/d-stop_${m}/delete.calls" 2>/dev/null || true)'"; fi
+  fi
+done
+if grep -q '(exit 124)' "${root}/stop_hang.err"; then pass "stop_hang: stop was cut off by the timeout"; else fail "stop_hang: timeout exit missing"; fi
+# always で stop が効かない: SIGKILL は再起動されるので fallback せず、delete は呼ばずに回収して成功（failed を残す）
+if STUB_STOP=reject run_case stop_always_reject 0 normal "101000 101000" --trials 1 --warmup 0 --timeout 10 --policy always; then
+  jq_eq stop_always_reject "${root}/stop_always_reject.out" '.cleanup' '{"stop":"failed","delete":"skipped","reason":"state-not-stopped"}'
+  if [ -e "${root}/d-stop_always_reject/delete.calls" ]; then fail "stop_always_reject: delete must not be called"; else pass "stop_always_reject: delete not called"; fi
 fi
 # 遅い delete: 後始末の時間は計測値に入らない（delete は値の確定後。REPAIR-8・CORE-10）
 if STUB_DELETE=slow RESTART_LATENCY_DELETE_TIMEOUT_S=10 run_case del_slow 0 normal "101000 101000" --trials 1 --warmup 0 --timeout 10; then
-  jq_eq del_slow "${root}/del_slow.out" '.cleanup' '{"delete":"ok"}'
+  jq_eq del_slow "${root}/del_slow.out" '.cleanup' '{"stop":"ok","delete":"ok"}'
   jq_eq del_slow "${root}/del_slow.out" '(.observed.max < 1000)' 'true'
 fi
 
@@ -791,7 +831,7 @@ if [ -s "${root}/state_root.out" ]; then pass "state_root: result published"; el
 # 後始末の delete が <id>/ を消すので、state.json は残らず「left state entry」の note も出ない（OCI-6）。
 if [ "$(find "${root}/sr" -name state.json | wc -l)" -eq 0 ]; then pass "state_root: delete removed the entry under --state-root"; else fail "state_root: state entry left under --state-root"; fi
 if grep -q 'left state entry' "${root}/state_root.err"; then fail "state_root: left-entry note after a successful delete"; else pass "state_root: no left-entry note after delete"; fi
-jq_eq state_root "${root}/state_root.out" '.cleanup' '{"delete":"ok"}'
+jq_eq state_root "${root}/state_root.out" '.cleanup' '{"stop":"ok","delete":"ok"}'
 
 # 大文字と '_' を含む --id-prefix でも、符号化されたログのファイル名から副系列を読める（REPAIR-4・IO-5）
 run_case id_prefix_enc 0 normal "101000 101000" --trials 1 --warmup 0 --timeout 10 --id-prefix Foo_bar || true

@@ -200,12 +200,21 @@ tar のコンテナ内 ID をそのまま `chown` する（namespace の中で�
 - rootless の user namespace へ入って `ImageRootfsUnpacker::unpack` を呼ぶ core 側の配線（子プロセス方式。tokio の
   マルチスレッドの pull 経路ではプロセス内で入れない）と、subuid 所有の rootfs の削除経路（#2315・#482）。
   `PreserveIfOwnerMapped` の rootless 経路（`chown` しない 1 行の写像）は従来どおり
-- macOS・Windows・Linux の他アーキテクチャでの、展開と公開の `remove_extracted_tree` のディレクトリ fd 起点の解決（#2598 で
-  広げないと決めた）。パス起点のままで、確認から使用までの TOCTOU と、木の中に残ったマウントの中身の削除を防げない。理由:
-  特殊ビットの保持は Linux 限定で SEC-5 の TOCTOU は Linux 固有／macOS・Windows の本番経路は cli の `non_linux_failure` が先に
-  fail-closed にしホストでの展開に届かない／Linux の他アーキテクチャは展開が `Unimplemented` で展開物が無く、削除も空の木を
-  消すだけ／macOS の `openat` 系・Windows のハンドル起点操作は新しい FFI 宣言・libc 照合（Windows はオーナー判断）が要る。
-  ゲストが共有ディレクトリへ書き込みうる設計（`macos-shared-vm.md`）になれば優先度が上がる
+- macOS・Windows・Linux の他アーキテクチャでの、展開と公開の `remove_extracted_tree`・`ExtractRoot` の `child_names` /
+  `unlink_child_file` のディレクトリ fd 起点の解決（#2598 で広げないと決め、#2657 で macOS 既定方式〔#1906〕の後も変えない
+  と確かめた）。パス起点のままで、確認から使用までの TOCTOU と、木の中に残ったマウントの中身の削除を防げない。理由:
+  - 特殊ビットの保持は Linux 限定で、SEC-5 の TOCTOU は Linux 固有
+  - macOS ホストはこれらに届かない。cli の `image` は `non_linux_failure` が先に止め、保持役の経路の `create` は `--image` を
+    `UNIMPLEMENTED` にする。plugin-cri（`SpecBundleProvider`・pull の利用者）は状態ルートの既定の解決が macOS で
+    `FailedPrecondition` になり起動しない（[macos-state-root.md](./macos-state-root.md)）
+  - ゲストへ見せるホストの木は読み取り専用の共有ルートだけで、ホストがそこへ置く・消すのは cli の `keeper_bundle`（oci の展開・
+    削除を使わない。[macos-shared-vm.md](./macos-shared-vm.md)）
+  - Windows の本番経路も `non_linux_failure` と plugin-cri の非 unix の `Unimplemented` で届かない（下記「Windows ホストでの
+    非 unix 分岐」）。ハンドル起点の操作の要否と方式はオーナー判断
+  - Linux の他アーキテクチャは展開が `Unimplemented` で展開物が無く、削除も空の木を消すだけ
+  - macOS の `openat` 系は新しい FFI 宣言・libc 照合が要る
+  - 優先度が上がる条件: macOS のホストがイメージを展開して共有へ置く経路（ゲスト内の pull を採らない場合）、または
+    書き込める rootfs の層を共有に置く変更
 - 本番の呼び出し元の配線（#2534・#2792）: plugin-cri の `extract_identity` が start と同じ権限モデルの解決から
   `ExtractOptions` を選び、pull と create へ 1 回の解決結果を渡す（失敗は縮退せず fail-closed）。対応表は
   `Keep` + `Strip`（`RootlessSingleId` だけ #4805 で `Keep` + `PreserveIfOwnerMapped`（コンテナの 0 → 展開プロセスの euid / egid）、

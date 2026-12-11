@@ -66,7 +66,7 @@ const ID_LOCK_WAIT: Duration = Duration::from_secs(60);
 /// ID のロックの取り直しの間隔。
 const ID_LOCK_POLL: Duration = Duration::from_millis(5);
 /// ID のロックの待ちの期限切れの文言。
-const ID_LOCK_BUSY: &str = "another create or delete of this container is still in progress";
+const ID_LOCK_BUSY: &str = "another operation on this container is still in progress";
 
 /// 状態ルートの下の、1 コンテナ = 1 VM の保持役の基準ディレクトリを並べる置き場（`--isolation vm`。#5437）。
 const VM_DIRS_NAME: &str = "@vm-keeper-vm";
@@ -190,8 +190,8 @@ fn delete_request(args: &DeleteArgs) -> Result<(ContainerId, RuntimeRequest), Tr
 ///
 /// - 片付けへ進む: 中継の成功か、plugin の `NOT_FOUND`（create の失敗・保持役の入れ替わりで残った物の回収）。
 ///   ほかの失敗（`Unknown`・照合の外れを含む）は何も消さずに返す
-/// - 排他: 同じ ID の create・delete とは [`IdLock`] で直列にする（並行する delete が新しい世代を消さない）。
-///   ロックは経路によらず `<状態ルート>/@vm-keeper` の下の 1 つだけを取る
+/// - 排他: 同じ ID の操作とは [`IdLock`] で直列にする（並行する delete が新しい世代を消さない。取るのは [`run_with`]）。
+///   ロックは経路によらず `<状態ルート>/@vm-keeper` の下の 1 つだけ
 /// - 戻り値: 既定の経路は、plugin の `NOT_FOUND` で消す物も無ければその `NOT_FOUND`
 #[cfg(target_os = "macos")]
 fn delete_relayed(
@@ -209,7 +209,6 @@ fn delete_with(
     (id, req): (ContainerId, RuntimeRequest),
     exit_wait: Duration,
 ) -> Result<(), Failed> {
-    let _lock = IdLock::acquire(&keeper.locks, &id, ID_LOCK_WAIT).map_err(Failed::Relay)?;
     if keeper.vm {
         return delete_vm(keeper, recorder, &id, &req, exit_wait);
     }
@@ -408,7 +407,8 @@ fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, Tra
 /// - 配置・中継の失敗の片付けは [`create_cleanup`] が判定する
 /// - 記録: 登録を `vm_keeper_register`、複製を `vm_keeper_bundle_copy`（大きさは [`copy_size`]）、片付けを段ごとに
 fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> Result<(), Failed> {
-    let _lock = IdLock::acquire(&keeper.locks, &plan.id, ID_LOCK_WAIT).map_err(Failed::Relay)?;
+    let _lock =
+        IdLock::acquire(&keeper.locks, plan.id.as_str(), ID_LOCK_WAIT).map_err(Failed::Relay)?;
     ensure_keeper(keeper, recorder).map_err(Failed::Relay)?;
     keeper_bundle::check_case_free(keeper.client.share_root(), &plan.id).map_err(Failed::Relay)?;
     let started = Instant::now();
@@ -579,6 +579,7 @@ where
         super::plugin_backend::check_backend,
         keeper_exe,
         std::env::var_os(super::create_start::OP_LOG_ENV).as_deref(),
+        ID_LOCK_WAIT,
     )
 }
 
@@ -588,6 +589,14 @@ where
 ///
 /// 経路: 要求の ID の vm 用ディレクトリ（[`vm_dir`]）が在れば、その下の保持役（容量 1）へ中継する。無ければ
 /// `<状態ルート>/@vm-keeper` の既定の保持役。vm 用ディレクトリは置かれた ID と照合し、違えば断る（[`check_vm_id`]）。
+///
+/// - 排他: ID を持つ要求は `@vm-keeper` を検証してから [`IdLock`] を取り（待ちの上限は `id_lock_wait`）、その後で
+///   経路の判定・ID の照合・vm 用ディレクトリの下の作成をする。vm 経路と delete は `body` の終わりまで持つ
+///   （vm 用ディレクトリの削除と同じ ID の起動を直列にする）。既定の経路のほかの操作は経路を決めたら放す
+#[expect(
+    clippy::too_many_arguments,
+    reason = "試験が差し替える口を引数で受ける"
+)]
 fn run_with<T: RouteId>(
     global: &GlobalArgs,
     op_name: &str,
@@ -596,6 +605,7 @@ fn run_with<T: RouteId>(
     check_backend: impl FnOnce(&GlobalArgs) -> Result<(), TraitError>,
     keeper_exe: impl FnOnce() -> Result<PathBuf, TraitError>,
     op_log: Option<&std::ffi::OsStr>,
+    id_lock_wait: Duration,
 ) -> Result<(), Failed> {
     let started = Instant::now();
     let recorder = OpRecorder::new();
@@ -603,26 +613,35 @@ fn run_with<T: RouteId>(
         .and_then(|req| {
             check_backend(global)?;
             let locks = keeper_base(global)?;
+            // [`IdLock`] の置き場（自 UID の所有・group / other が書けない・symlink でない）を経路によらず確かめる。
+            let default_client = KeeperClient::new(&locks)?;
+            let id_lock = req
+                .route_id()
+                .map(|id| IdLock::acquire(&locks, id, id_lock_wait))
+                .transpose()?;
             let vm = match req.route_id() {
                 Some(id) => vm_dir(&locks, id)?,
                 None => None,
             };
-            let base = vm.clone().unwrap_or_else(|| locks.clone());
             // 照合を先にし、他の ID のディレクトリの下に何も作らない。
-            if let Some(id) = req.route_id().filter(|_| vm.is_some()) {
-                check_vm_id(&base, id, op_name == "delete")?;
+            if let (Some(id), Some(dir)) = (req.route_id(), &vm) {
+                check_vm_id(dir, id, op_name == "delete")?;
             }
-            let client = KeeperClient::new(&base)?;
+            let client = match &vm {
+                Some(dir) => KeeperClient::new(dir)?,
+                None => default_client,
+            };
             let exe = keeper_exe()?;
-            let vm = vm.is_some();
+            let id_lock = id_lock.filter(|_| vm.is_some() || op_name == "delete");
             Ok((
                 req,
                 Keeper {
-                    base,
+                    base: vm.clone().unwrap_or_else(|| locks.clone()),
                     locks,
-                    vm,
+                    vm: vm.is_some(),
                     client,
                     exe,
+                    _id_lock: id_lock,
                 },
             ))
         })
@@ -645,9 +664,10 @@ fn single(
 
 /// 同じ ID の create・delete をプロセスをまたいで直列にするロック（`<基準ディレクトリ>/cli-id-locks/<ID>` の flock）。
 ///
-/// - 範囲: create は登録の前から片付けの後まで、delete は中継の前から登録の解除の後まで持つ。持つのは 1 つだけで、
-///   保持役はこのロックを取らないため、待ちは輪にならない（持つ間の保持役との通信はそれぞれ期限つき）
-/// - 信頼: 置き場は `KeeperClient::new` が確かめた 0700 の基準ディレクトリの下（同じ UID の CLI だけが触る）
+/// - 範囲: create は登録の前から片付けの後まで、ID を持つほかの操作は [`run_with`] の「排他」のとおり。持つのは
+///   1 つだけで、保持役はこのロックを取らないため、待ちは輪にならない（持つ間の保持役との通信はそれぞれ期限つき）
+/// - 信頼: 置き場は `KeeperClient::new` が確かめた 0700 の `@vm-keeper` の下（経路によらない。同じ UID の CLI だけが
+///   触る）。vm 用ディレクトリの外に置き、delete の削除で消えない
 /// - 解放: drop で明示 unlock。プロセスの終了でもカーネルが外す。起動役の子は exec で fd（O_CLOEXEC）を閉じる
 /// - 大文字小文字だけが違う ID は、区別しない FS では同じファイルを共有する（直列が増えるだけ）
 // ponytail: ロックファイルは消さない（ID ごとに 0 バイトが残る）。消すなら unlink 後に取り直したファイルとの照合が要る。
@@ -657,7 +677,7 @@ impl IdLock {
     /// `wait` まで取得を繰り返す。
     ///
     /// - エラー: 期限切れは `TIMEOUT`（[`ID_LOCK_BUSY`]）。置き場を作れない・開けない・種別の違いは `INTERNAL`
-    fn acquire(base: &Path, id: &ContainerId, wait: Duration) -> Result<Self, TraitError> {
+    fn acquire(base: &Path, id: &str, wait: Duration) -> Result<Self, TraitError> {
         use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
         let internal = || {
             TraitError::new(
@@ -682,7 +702,7 @@ impl IdLock {
             .truncate(false)
             .mode(0o600)
             .custom_flags(keeper_bundle::O_NONBLOCK | keeper_bundle::O_NOFOLLOW)
-            .open(dir.join(id.as_str()))
+            .open(dir.join(id))
             .map_err(|_| internal())?;
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             return Err(internal());
@@ -719,6 +739,8 @@ struct Keeper {
     vm: bool,
     client: KeeperClient,
     exe: PathBuf,
+    /// 操作の終わりまで持つ [`IdLock`]（[`run_with`] の「排他」）。
+    _id_lock: Option<IdLock>,
 }
 
 /// 経路を選ぶ ID を要求から取り出す（`None` は既定の経路）。
@@ -753,8 +775,8 @@ impl RouteId for CreatePlan {
 
 /// ID の vm 用ディレクトリ `<状態ルート>/@vm-keeper-vm/<ID の sha256 の先頭 16 桁>`。無ければ `None`。
 ///
-/// - 前提: `locks` は [`keeper_base`] の戻り値（親が状態ルート）
-/// - エラー: ディレクトリでない（symlink を含む）・調べられないは `INTERNAL`
+/// - 前提: `locks` は [`keeper_base`] の戻り値（親が状態ルート）。呼び出し側が ID の [`IdLock`] を持つ
+/// - エラー: 置き場・vm 用ディレクトリがディレクトリでない（symlink を含む）・調べられないは `INTERNAL`
 fn vm_dir(locks: &Path, id: &str) -> Result<Option<PathBuf>, TraitError> {
     let internal = || {
         TraitError::new(
@@ -764,11 +786,14 @@ fn vm_dir(locks: &Path, id: &str) -> Result<Option<PathBuf>, TraitError> {
     };
     let digest = super::image_refs::sha256_hex(id.as_bytes());
     let name = digest.get(..VM_DIR_NAME_LEN).ok_or_else(internal)?;
-    let dir = locks
-        .parent()
-        .ok_or_else(internal)?
-        .join(VM_DIRS_NAME)
-        .join(name);
+    let dirs = locks.parent().ok_or_else(internal)?.join(VM_DIRS_NAME);
+    // 置き場も symlink を辿らない（差し替え先の下の vm 用ディレクトリを使わない）。
+    match std::fs::symlink_metadata(&dirs) {
+        Ok(m) if m.is_dir() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(internal()),
+    }
+    let dir = dirs.join(name);
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => Ok(Some(dir)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1913,10 +1938,7 @@ mod tests {
             let mut registered = std::collections::HashSet::new();
             let mut held = Vec::new();
             // 同じ ID のロックを待ち 0 で試し、取れなければ（`TIMEOUT`）握られている。
-            let probe = |id: &str| {
-                let id = ContainerId::new(id).expect("id");
-                matches!(IdLock::acquire(base, &id, Duration::ZERO), Err(e) if e.code() == ErrorCode::Timeout)
-            };
+            let probe = |id: &str| matches!(IdLock::acquire(base, id, Duration::ZERO), Err(e) if e.code() == ErrorCode::Timeout);
             while !stop.load(Ordering::SeqCst) {
                 let Some(l) = listener.as_ref() else {
                     if !gone_for_good && marker.exists() {
@@ -2156,6 +2178,8 @@ mod tests {
             stop: StopTiming,
             /// vm 経路の delete が保持役の終了を待つ上限（既定は本番と同じ [`KEEPER_EXIT_WAIT`]）。
             exit_wait: Duration,
+            /// [`IdLock`] の待ちの上限（既定は本番と同じ [`ID_LOCK_WAIT`]）。
+            id_wait: Duration,
         }
 
         impl Scene {
@@ -2180,6 +2204,7 @@ mod tests {
                     exe,
                     stop,
                     exit_wait: KEEPER_EXIT_WAIT,
+                    id_wait: ID_LOCK_WAIT,
                 }
             }
 
@@ -2261,11 +2286,13 @@ mod tests {
                 let none = |_| Ok(());
                 let log = self.op_log();
                 let log = Some(log.as_os_str());
+                let w = self.id_wait;
                 let exit = match cmd.to_str() {
                     Some("start") => {
                         let a = parse_start(args).expect("start args");
                         let build = || start_request(&a);
-                        let r = run_with(&global, "start", build, single(none), backend, exe, log);
+                        let r =
+                            run_with(&global, "start", build, single(none), backend, exe, log, w);
                         lifecycle_exit(LifecycleOp::Start, r)
                     }
                     Some("stop") => {
@@ -2274,13 +2301,14 @@ mod tests {
                         let body = |k: &Keeper, rec: &OpRecorder, req| {
                             stop_relayed(k, rec, req, self.stop)
                         };
-                        let r = run_with(&global, "kill", build, body, backend, exe, log);
+                        let r = run_with(&global, "kill", build, body, backend, exe, log, w);
                         lifecycle_exit(LifecycleOp::Kill, r)
                     }
                     Some("kill") => {
                         let a = parse_kill(args).expect("kill args");
                         let build = || kill_request(&a);
-                        let r = run_with(&global, "kill", build, single(none), backend, exe, log);
+                        let r =
+                            run_with(&global, "kill", build, single(none), backend, exe, log, w);
                         lifecycle_exit(LifecycleOp::Kill, r)
                     }
                     Some("state") => {
@@ -2289,7 +2317,7 @@ mod tests {
                         let body = |k: &Keeper, rec: &OpRecorder, req| {
                             state_relayed(k, rec, req, &mut out)
                         };
-                        let r = run_with(&global, "state", build, body, backend, exe, log);
+                        let r = run_with(&global, "state", build, body, backend, exe, log, w);
                         state_exit(r)
                     }
                     Some("delete") => {
@@ -2298,14 +2326,22 @@ mod tests {
                         let body = |k: &Keeper, rec: &OpRecorder, req| {
                             delete_with(k, rec, req, self.exit_wait)
                         };
-                        let r = run_with(&global, "delete", build, body, backend, exe, log);
+                        let r = run_with(&global, "delete", build, body, backend, exe, log, w);
                         lifecycle_exit(LifecycleOp::Delete, r)
                     }
                     Some("create") => {
                         let a = parse_create(args).expect("create args");
                         let build = || create_plan(&global, &a);
-                        let r =
-                            run_with(&global, "create", build, create_relayed, backend, exe, log);
+                        let r = run_with(
+                            &global,
+                            "create",
+                            build,
+                            create_relayed,
+                            backend,
+                            exe,
+                            log,
+                            w,
+                        );
                         lifecycle_exit(LifecycleOp::Create, r)
                     }
                     other => panic!("unexpected command {other:?}"),
@@ -3181,19 +3217,19 @@ mod tests {
             )));
             let base = dir.join("b");
             std::fs::create_dir(&base).expect("base");
-            let held = IdLock::acquire(&base, &cid("c1"), Duration::ZERO).expect("first");
-            let busy = IdLock::acquire(&base, &cid("c1"), Duration::ZERO).map(|_| ());
+            let held = IdLock::acquire(&base, "c1", Duration::ZERO).expect("first");
+            let busy = IdLock::acquire(&base, "c1", Duration::ZERO).map(|_| ());
             assert!(
                 matches!(&busy, Err(e) if (e.code(), e.message()) == (ErrorCode::Timeout, ID_LOCK_BUSY)),
                 "{busy:?}"
             );
-            IdLock::acquire(&base, &cid("c2"), Duration::ZERO).expect("another id");
+            IdLock::acquire(&base, "c2", Duration::ZERO).expect("another id");
             let (tx, rx) = std::sync::mpsc::channel();
             let waiter = {
                 let base = base.clone();
                 std::thread::spawn(move || {
                     tx.send(()).expect("send");
-                    IdLock::acquire(&base, &cid("c1"), ID_LOCK_WAIT).map(|_| ())
+                    IdLock::acquire(&base, "c1", ID_LOCK_WAIT).map(|_| ())
                 })
             };
             rx.recv().expect("waiter started");
@@ -3208,7 +3244,7 @@ mod tests {
                 .status()
                 .expect("mkfifo");
             assert!(made.success());
-            let e = IdLock::acquire(&base, &cid("c3"), ID_LOCK_WAIT)
+            let e = IdLock::acquire(&base, "c3", ID_LOCK_WAIT)
                 .map(|_| ())
                 .expect_err("fifo");
             assert_eq!(e.code(), ErrorCode::Internal);
@@ -3216,7 +3252,7 @@ mod tests {
             std::fs::write(&target, "keep").expect("target");
             std::os::unix::fs::symlink(&target, base.join(ID_LOCKS_DIR_NAME).join("c4"))
                 .expect("symlink");
-            let e = IdLock::acquire(&base, &cid("c4"), ID_LOCK_WAIT)
+            let e = IdLock::acquire(&base, "c4", ID_LOCK_WAIT)
                 .map(|_| ())
                 .expect_err("symlink");
             assert_eq!(e.code(), ErrorCode::Internal);
@@ -3691,6 +3727,152 @@ mod tests {
             assert!(matches!(exit, CliExit::Success), "{exit:?}");
             assert!(!dir.exists(), "the second delete removes the vm directory");
             assert_eq!(vm.finish(), [], "the second delete does not relay");
+        }
+
+        /// ID のロックを他が持つ間は、vm 経路の操作が経路の判定・vm 用ディレクトリの下の作成より前に `TIMEOUT` で
+        /// 返る（並行する delete・start が片付け中のディレクトリに触らない。MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_ops_take_the_id_lock_before_the_vm_dir() {
+            let mut scene = Scene::new("vmlk1");
+            scene.id_wait = Duration::from_millis(50);
+            let dir = scene.vm_dir("c1", Some("c1"));
+            let (global, _) = scene.global(&[]);
+            let locks = keeper_base(&global).expect("keeper base");
+            let held = IdLock::acquire(&locks, "c1", Duration::ZERO).expect("id lock");
+            for argv in [
+                &["kill", "c1", "KILL"][..],
+                &["start", "c1"],
+                &["delete", "c1"],
+            ] {
+                let exit = scene.run(argv);
+                let CliExit::Runtime(e) = exit else {
+                    panic!("{argv:?} must wait for the id lock: {exit:?}");
+                };
+                assert_eq!((e.code(), e.message()), (ErrorCode::Timeout, ID_LOCK_BUSY));
+            }
+            drop(held);
+            let names: Vec<_> = std::fs::read_dir(&dir)
+                .expect("vm dir")
+                .map(|e| e.expect("entry").file_name())
+                .collect();
+            assert_eq!(names, [VM_ID_FILE_NAME], "nothing is created in the vm dir");
+            assert!(!scene.marker().exists(), "no keeper is spawned");
+        }
+
+        /// vm 経路の delete は片付けの終わりまで ID のロックを持ち、その間の start は保持役を起こさず `TIMEOUT`
+        /// で返る（MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_start_waits_for_the_delete_to_clean_up() {
+            let mut scene = Scene::new("vmlk2");
+            scene.exit_wait = Duration::from_secs(30);
+            scene.id_wait = Duration::from_millis(500);
+            let dir = scene.vm_dir("c1", Some("c1"));
+            let vm = scene.vm_keeper(&dir, Mode::Answer, false);
+            let runtime = KeeperClient::new(&dir)
+                .expect("client")
+                .socket_path()
+                .parent()
+                .expect("runtime")
+                .to_path_buf();
+            let alive = KeeperLock::try_acquire(&runtime).expect("keeper lock");
+            let (global, _) = scene.global(&[]);
+            let locks = keeper_base(&global).expect("keeper base");
+            let scene = &scene;
+            let deleted = std::thread::scope(|s| {
+                let deleting = s.spawn(|| scene.run(&["delete", "c1"]));
+                // delete が ID のロックを取る（保持役の終了の待ちに入る）まで待つ。
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while IdLock::acquire(&locks, "c1", Duration::ZERO).is_ok() {
+                    assert!(Instant::now() < deadline, "delete did not take the id lock");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let exit = scene.run(&["start", "c1"]);
+                let CliExit::Runtime(e) = exit else {
+                    panic!("start during the delete must wait: {exit:?}");
+                };
+                assert_eq!((e.code(), e.message()), (ErrorCode::Timeout, ID_LOCK_BUSY));
+                drop(alive);
+                deleting.join().expect("delete thread")
+            });
+            assert!(matches!(deleted, CliExit::Success), "{deleted:?}");
+            assert!(!dir.exists(), "the vm directory is removed");
+            assert!(!scene.marker().exists(), "no keeper is spawned");
+            let served = vm.finish_all();
+            assert_eq!(served.relays, [delete_body(false)], "start is not relayed");
+        }
+
+        /// vm 経路でも ID のロックの置き場 `@vm-keeper` を既定の経路と同じく確かめ、group が書ける・symlink なら何も
+        /// 触らずに断る（MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_route_checks_the_id_lock_dir() {
+            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+            let cases = [
+                (
+                    "vmlk3",
+                    false,
+                    "vm keeper transport: runtime directory base must not be writable by group or other",
+                ),
+                (
+                    "vmlk4",
+                    true,
+                    "vm keeper transport: runtime directory base is not a plain directory",
+                ),
+            ];
+            for (tag, symlink, message) in cases {
+                let scene = Scene::new(tag);
+                let dir = scene.vm_dir("c1", Some("c1"));
+                let locks = scene.dir.join("s").join(KEEPER_DIR_NAME);
+                let lock_dir = if symlink {
+                    let real = scene.dir.join("real-keeper");
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&real)
+                        .expect("real dir");
+                    std::fs::remove_dir_all(&locks).expect("remove");
+                    std::os::unix::fs::symlink(&real, &locks).expect("symlink");
+                    real.join(ID_LOCKS_DIR_NAME)
+                } else {
+                    std::fs::set_permissions(&locks, std::fs::Permissions::from_mode(0o770))
+                        .expect("chmod");
+                    locks.join(ID_LOCKS_DIR_NAME)
+                };
+                let exit = scene.run(&["delete", "c1"]);
+                let CliExit::Runtime(e) = exit else {
+                    panic!("{tag}: an unsafe @vm-keeper must be refused: {exit:?}");
+                };
+                assert_eq!(
+                    (e.code(), e.message()),
+                    (ErrorCode::PermissionDenied, message),
+                    "{tag}"
+                );
+                assert!(
+                    dir.join(VM_ID_FILE_NAME).is_file(),
+                    "{tag}: the vm dir is kept"
+                );
+                assert!(!lock_dir.exists(), "{tag}: no id lock is created");
+            }
+        }
+
+        /// vm 用ディレクトリの置き場 `@vm-keeper-vm` が symlink なら辿らずに `INTERNAL` で断り、無ければ既定の経路
+        /// （MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_dirs_symlink_is_refused() {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let scene = Scene::new("vmlk5");
+            let (global, _) = scene.global(&[]);
+            let locks = keeper_base(&global).expect("keeper base");
+            assert_eq!(vm_dir(&locks, "c1").expect("no vm dirs"), None);
+            let real = scene.dir.join("real-vm");
+            let digest = super::super::super::image_refs::sha256_hex(b"c1");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(real.join(&digest[..16]))
+                .expect("real vm dir");
+            std::os::unix::fs::symlink(&real, scene.dir.join("s").join(VM_DIRS_NAME))
+                .expect("symlink");
+            let e = vm_dir(&locks, "c1").expect_err("a symlinked @vm-keeper-vm");
+            assert_eq!(e.code(), ErrorCode::Internal);
         }
     }
 }

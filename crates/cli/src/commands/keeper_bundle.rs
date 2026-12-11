@@ -110,9 +110,31 @@ pub(super) fn create_dir(share: &Path, id: &ContainerId) -> Result<PathBuf, Trai
     }
 }
 
+/// 共有ルートに、ID と大文字小文字だけが違う名前の項目が無いことを確かめる（IO-5。登録の前に呼ぶ）。
+///
+/// macOS の既定の APFS は大文字小文字を区別せず、`web` があると `<share>/Web` はそれに当たる。ID は ASCII だけ
+/// （`ContainerId`）なので `eq_ignore_ascii_case` で FS の同一視と揃う。綴りまで同じ項目は [`create_dir`] に任せる。
+/// - エラー: 当たれば `ALREADY_EXISTS`、共有ルートの形の違反は `FAILED_PRECONDITION`、読めなければ `INTERNAL`
+pub(super) fn check_case_free(share: &Path, id: &ContainerId) -> Result<(), TraitError> {
+    plain_share(share)?;
+    let id = id.as_str().as_bytes();
+    for entry in fs::read_dir(share).map_err(|e| placing(&e))? {
+        let name = entry.map_err(|e| placing(&e))?.file_name();
+        let name = name.as_encoded_bytes();
+        if name != id && name.eq_ignore_ascii_case(id) {
+            return Err(TraitError::new(
+                ErrorCode::AlreadyExists,
+                "a bundle for a container id differing only in case is already in the vm share",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// [`create_dir`] で作った `dir` へ config.json と rootfs を写し、最後に `dir` を 0755 にする。
 /// 失敗しても `dir` は消さない（片付けは呼び出し側。置いた物と登録を同じ順で外すため）。
-pub(super) fn fill(dir: &Path, src: &Source) -> Result<(), TraitError> {
+/// 戻り値は rootfs の通常ファイルの合計バイト（計測用。config.json は含まない）。
+pub(super) fn fill(dir: &Path, src: &Source) -> Result<u64, TraitError> {
     let mut config = new_file(&dir.join("config.json"))?;
     config
         .write_all(&src.config)
@@ -132,7 +154,8 @@ pub(super) fn fill(dir: &Path, src: &Source) -> Result<(), TraitError> {
     let mut budget = Budget::default();
     copy_dir(&src.rootfs, &to, 0, &mut budget)?;
     set_mode(&to, dir_mode(&top))?;
-    set_mode(dir, 0o755)
+    set_mode(dir, 0o755)?;
+    Ok(budget.bytes)
 }
 
 /// 置いた bundle を消す（片付け）。
@@ -318,10 +341,15 @@ fn reading(e: &io::Error) -> TraitError {
     )
 }
 
-/// 複製先への書き込みの失敗（パスは文言に入れない）。
+/// 複製先への書き込みの失敗（パスは文言に入れない）。容量・quota の不足は呼び出し側が区別できるよう
+/// `RESOURCE_EXHAUSTED`、ほかは `INTERNAL`。
 fn placing(e: &io::Error) -> TraitError {
+    let code = match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => ErrorCode::ResourceExhausted,
+        _ => ErrorCode::Internal,
+    };
     TraitError::new(
-        ErrorCode::Internal,
+        code,
         format!(
             "the bundle could not be placed in the vm share: {}",
             e.kind()
@@ -452,7 +480,8 @@ mod tests {
         DirBuilder::new().mode(0o700).create(&share).expect("share");
         let id = ContainerId::new("c1").expect("id");
         let placed = create_dir(&share, &id).expect("dir");
-        fill(&placed, &read_source(&b).expect("source")).expect("fill");
+        let bytes = fill(&placed, &read_source(&b).expect("source")).expect("fill");
+        assert_eq!(bytes, 1, "the rootfs bytes copied");
         let mode = |p: &Path| fs::symlink_metadata(p).expect("lstat").mode() & 0o7777;
         assert_eq!([mode(&placed), mode(&placed.join("a"))], [0o755, 0o755]);
         let hostname = fs::read_to_string(placed.join("a/rootfs/etc/hostname")).expect("copy");
@@ -483,7 +512,7 @@ mod tests {
             let placed = create_dir(&share, &id).expect("dir");
             let r = fill(&placed, &read_source(&b).expect("source"));
             match ok {
-                true => r.expect("within the depth limit"),
+                true => assert_eq!(r.expect("within the depth limit"), 0),
                 false => assert_eq!(code(r), ErrorCode::ResourceExhausted),
             }
         }
@@ -543,6 +572,35 @@ mod tests {
         }
         assert!(remove_placed(&share, &id("web")).expect("exact"));
         assert!(fs::symlink_metadata(&placed).is_err());
+    }
+
+    /// 大文字小文字だけが違う項目があれば、FS が区別するかに関わらず `ALREADY_EXISTS`。綴りまで同じ項目と
+    /// 別の名前は通す（IO-5・MAC-4）。
+    #[test]
+    fn io5_mac4_5412_case_variant_is_refused_before_placing() {
+        let dir = scratch("casefree");
+        let share = dir.join("share");
+        fs::create_dir(&share).expect("share");
+        let id = |s| ContainerId::new(s).expect("id");
+        create_dir(&share, &id("web")).expect("web");
+        assert_eq!(
+            code(check_case_free(&share, &id("Web"))),
+            ErrorCode::AlreadyExists
+        );
+        check_case_free(&share, &id("web")).expect("exact name is left to create_dir");
+        check_case_free(&share, &id("webs")).expect("another name");
+    }
+
+    /// 容量・quota の不足は `RESOURCE_EXHAUSTED`、ほかの書き込みの失敗は `INTERNAL`（MAC-4・REPAIR-4）。
+    #[test]
+    fn mac4_5412_out_of_space_is_resource_exhausted() {
+        for (kind, want) in [
+            (io::ErrorKind::StorageFull, ErrorCode::ResourceExhausted),
+            (io::ErrorKind::QuotaExceeded, ErrorCode::ResourceExhausted),
+            (io::ErrorKind::PermissionDenied, ErrorCode::Internal),
+        ] {
+            assert_eq!(placing(&io::Error::from(kind)).code(), want, "{kind:?}");
+        }
     }
 
     /// `O_NONBLOCK`・`O_NOFOLLOW` の写しが libc と一致する（sys の外の uapi 定数の照合。coding-rust.md）。

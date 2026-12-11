@@ -7,7 +7,7 @@
 //!   create が残した物もここで回収する
 //! - 再送: 要求を受けていないと確かな `RelayError::NotSent` だけ、起動の確認から 1 回やり直す。`Unknown`・`Replied` は再送しない
 //! - 計測（REPAIR-4）: 起動の確認は `vm_keeper_ensure`、中継は試行ごとに `vm_keeper_relay.<種類>.<結果>`、
-//!   create は `vm_keeper_register`・`vm_keeper_create_cleanup.<段>`、delete は `vm_keeper_delete_cleanup.<段>`、
+//!   create は `vm_keeper_register`・`vm_keeper_bundle_copy[.<大きさ>]`・`vm_keeper_create_cleanup.<段>`、delete は `vm_keeper_delete_cleanup.<段>`、
 //!   state は `vm_keeper_membership`、stop は `vm_keeper_stop.<結果>`、コマンド全体を 1 件。
 //!   照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
 //! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒、最大 2 試行。登録・解除・state の所属の照会は各 5 秒。stop は猶予と SIGKILL の後の
@@ -274,14 +274,15 @@ fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, Tra
 /// create を保持役へ中継する。順序は 所属の登録 → bundle の配置 → 中継（設計書「3 本目の記録」）。
 ///
 /// - 排他: 起動の確認の前から片付けの後まで [`IdLock`] を持つ
-/// - 登録の失敗（衝突・不明を含む）は何も片付けずに返す（他の create の登録・bundle を消さない）
-/// - 中継は起動しない（`Spawn::No`）。登録の後に保持役が入れ替わったら、登録の無い保持役へ Create を通さない
-///   （居なければ `NotSent`、別の CLI が起こした保持役なら登録の照合で断られる）
+/// - 大文字小文字だけ違う ID の置き場との衝突（IO-5）と登録の失敗は、何も片付けずに返す（他の create の物を消さない）
+/// - 中継は起動しない（`Spawn::No`）。起動し直した保持役は前の世代の登録を `Lost` で読み、Create を
+///   `MSG_CREATE_NOT_REGISTERED` で断る（vm_keeper の `create_unregistered`）。起こしても VM の起動の費用だけで作れない
 /// - 配置・中継の失敗の片付けは [`create_cleanup`] が判定する
-/// - 記録: 登録を `vm_keeper_register`、片付けを段ごとに
+/// - 記録: 登録を `vm_keeper_register`、複製を `vm_keeper_bundle_copy`（大きさは [`copy_size`]）、片付けを段ごとに
 fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> Result<(), Failed> {
     let _lock = IdLock::acquire(&keeper.base, &plan.id, ID_LOCK_WAIT).map_err(Failed::Relay)?;
     ensure_keeper(&keeper.client, &keeper.exe, &keeper.base, recorder).map_err(Failed::Relay)?;
+    keeper_bundle::check_case_free(keeper.client.share_root(), &plan.id).map_err(Failed::Relay)?;
     let started = Instant::now();
     let registered = keeper
         .client
@@ -306,24 +307,41 @@ fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> R
             ));
         }
     };
-    let relayed = keeper_bundle::fill(&dir, &plan.source)
-        .map_err(Failed::Relay)
-        .and_then(|()| {
-            let bundle = dir
-                .to_str()
-                .and_then(|p| RuntimeBundle::new(p).ok())
-                .ok_or_else(|| Failed::Relay(unencodable()))?;
-            let req = RuntimeRequest::Create(CreateBody {
-                id: runtime_id(plan.id.as_str()).map_err(Failed::Relay)?,
-                bundle,
-                annotations: RuntimeAnnotations::default(),
-                instance: None,
-            });
-            keeper.relay(&req, Expect::Created, recorder, Spawn::No)
+    let started = Instant::now();
+    let filled = keeper_bundle::fill(&dir, &plan.source);
+    let copied = started.elapsed();
+    record(recorder, "vm_keeper_bundle_copy", filled.is_ok(), copied);
+    if let Ok(bytes) = filled {
+        record(recorder, copy_size(bytes), true, copied);
+    }
+    let relayed = filled.map_err(Failed::Relay).and_then(|_| {
+        let bundle = dir
+            .to_str()
+            .and_then(|p| RuntimeBundle::new(p).ok())
+            .ok_or_else(|| Failed::Relay(unencodable()))?;
+        let req = RuntimeRequest::Create(CreateBody {
+            id: runtime_id(plan.id.as_str()).map_err(Failed::Relay)?,
+            bundle,
+            annotations: RuntimeAnnotations::default(),
+            instance: None,
         });
+        keeper.relay(&req, Expect::Created, recorder, Spawn::No)
+    });
     match relayed {
         Ok(_) => Ok(()),
         Err(e) => Err(create_cleanup(keeper, recorder, &plan.id, Some(&dir), e)),
+    }
+}
+
+/// 複製した大きさの区分の op 名（op_stats は件数と時間しか持たないため、大きさは区分ごとの件数で見る）。
+fn copy_size(bytes: u64) -> &'static str {
+    const MIB: u64 = 1 << 20;
+    match bytes {
+        b if b <= MIB => "vm_keeper_bundle_copy.le_1mib",
+        b if b <= 16 * MIB => "vm_keeper_bundle_copy.le_16mib",
+        b if b <= 256 * MIB => "vm_keeper_bundle_copy.le_256mib",
+        b if b <= 4096 * MIB => "vm_keeper_bundle_copy.le_4gib",
+        _ => "vm_keeper_bundle_copy.gt_4gib",
     }
 }
 
@@ -550,7 +568,8 @@ struct Keeper {
 enum Spawn {
     /// 起動の確認（いなければ起動）をしてから中継する。
     Yes,
-    /// 起動しない。保持役が居なければ `NotSent` の失敗になる（stop の照会と SIGKILL）。
+    /// 起動しない。保持役が居なければ `NotSent` の失敗になる（create・state・stop の照会と SIGKILL）。
+    /// start・kill・delete は `Yes`: 新しい保持役は Create 以外を登録で断らず、plugin の答え（無ければ `NOT_FOUND`）を返す。
     No,
 }
 
@@ -1098,6 +1117,24 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// 複製の大きさの区分は上端を含む（MAC-4・REPAIR-4）。
+    #[test]
+    fn mac4_5412_copy_size_buckets() {
+        const MIB: u64 = 1 << 20;
+        let got = [0, MIB, MIB + 1, 256 * MIB, 4096 * MIB, 4096 * MIB + 1].map(copy_size);
+        assert_eq!(
+            got.map(|n| n.trim_start_matches("vm_keeper_bundle_copy.")),
+            [
+                "le_1mib",
+                "le_1mib",
+                "le_16mib",
+                "le_256mib",
+                "le_4gib",
+                "gt_4gib"
+            ]
+        );
     }
 
     /// `NotSent` だけ起動の確認から 1 回やり直し、2 回目の成功で `Ok` になる（MAC-4・REPAIR-5）。
@@ -2378,6 +2415,8 @@ mod tests {
                 scene.ops(),
                 [
                     "\"create\",1,0,1",
+                    "\"vm_keeper_bundle_copy\",1,0,1",
+                    "\"vm_keeper_bundle_copy.le_1mib\",1,0,1",
                     "\"vm_keeper_ensure\",1,0,1",
                     "\"vm_keeper_register\",1,0,1",
                     "\"vm_keeper_relay.create.ok\",1,0,1",
@@ -2404,6 +2443,27 @@ mod tests {
                 (e.op(), e.code()),
                 (LifecycleOp::Create, ErrorCode::AlreadyExists)
             );
+        }
+
+        /// 共有ルートに大文字小文字だけ違う置き場（`web`）があれば、`Web` の create は登録の前に `ALREADY_EXISTS`
+        /// で止まり、`web` に触れない（IO-5・MAC-4）。
+        #[test]
+        fn io5_mac4_5412_create_case_variant_is_refused_before_register() {
+            let scene = Scene::new("crcase");
+            let share = scene.share();
+            std::fs::create_dir(share.join("web")).expect("web");
+            std::fs::write(share.join("web/keep"), "x").expect("keep");
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::Answer);
+            let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "Web"]);
+            let served = keeper.finish_all();
+            assert!(served.relays.is_empty(), "{:?}", served.relays);
+            assert!(served.registry.is_empty(), "{:?}", served.registry);
+            assert!(share.join("web/keep").exists(), "web is kept");
+            let CliExit::Runtime(e) = exit else {
+                panic!("a case variant must fail: {exit:?}");
+            };
+            assert_eq!(e.code(), ErrorCode::AlreadyExists);
         }
 
         /// 置き先が既にあれば、それを消さずに登録だけ外して `ALREADY_EXISTS`（中継しない）。
@@ -2463,6 +2523,8 @@ mod tests {
                 scene.ops(),
                 [
                     "\"create\",0,1,1",
+                    "\"vm_keeper_bundle_copy\",1,0,1",
+                    "\"vm_keeper_bundle_copy.le_1mib\",1,0,1",
                     "\"vm_keeper_create_cleanup.kept.replied\",0,1,1",
                     "\"vm_keeper_ensure\",1,0,1",
                     "\"vm_keeper_register\",1,0,1",
@@ -2503,6 +2565,8 @@ mod tests {
                     scene.ops(),
                     [
                         "\"create\",0,1,1",
+                        "\"vm_keeper_bundle_copy\",1,0,1",
+                        "\"vm_keeper_bundle_copy.le_1mib\",1,0,1",
                         "\"vm_keeper_create_cleanup.remove\",1,0,1",
                         "\"vm_keeper_create_cleanup.unregister\",1,0,1",
                         "\"vm_keeper_ensure\",1,0,1",
@@ -2549,6 +2613,8 @@ mod tests {
                 scene.ops(),
                 [
                     "\"create\",0,1,1",
+                    "\"vm_keeper_bundle_copy\",1,0,1",
+                    "\"vm_keeper_bundle_copy.le_1mib\",1,0,1",
                     "\"vm_keeper_create_cleanup.remove\",1,0,1",
                     "\"vm_keeper_create_cleanup.unregister\",0,1,1",
                     "\"vm_keeper_ensure\",1,0,1",
@@ -2761,6 +2827,8 @@ mod tests {
                 scene.ops(),
                 [
                     "\"create\",1,0,1",
+                    "\"vm_keeper_bundle_copy\",1,0,1",
+                    "\"vm_keeper_bundle_copy.le_1mib\",1,0,1",
                     "\"vm_keeper_ensure\",1,0,1",
                     "\"vm_keeper_register\",1,0,1",
                     "\"vm_keeper_relay.create.ok\",1,0,1",

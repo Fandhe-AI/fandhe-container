@@ -215,6 +215,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       保持役が居なければ `NotSent` が 2 回続いて `UNAVAILABLE`（`the vm keeper is not running`）になり、片付けへ進む。
       別の CLI が起こした新しい保持役へ届いた場合は、保持役が待ち行列へ入れる時点で所属が生きた登録か照合し、
       無ければ plugin へ渡さず `FAILED_PRECONDITION`（`the container is not registered with this vm keeper`）で断る。
+      このため create で保持役を起こし直しても作れず、VM の起動の費用だけがかかる（`Spawn::No` の根拠）。
       新しい保持役は前の世代の所属を失ったものとして読み、参照数に入れないため、そこで create を通すと猶予の後に
       VM が止まりコンテナを失う。照合は待ち行列へ入れる時点だけで、実行までに解除されても見ない。start・kill は
       `Spawn::Yes` のまま（既存のコンテナに作用し、新しい保持役の plugin にはコンテナが無いので `NOT_FOUND` で止まる）。
@@ -234,18 +235,21 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       symlink は辿らず symlink として写し（ゲストの中で解決される）、FIFO・ソケット・デバイスは `INVALID_ARGUMENT` で断る。
       通常ファイルも開いた後に dev・ino を照合し、`lstat` の長さだけ写す
     - 上限（REPAIR-5）: 項目数 2^20・合計 32 GiB・深さ 128 を確保と複製の前に確かめ、超えたら `RESOURCE_EXHAUSTED`。
-      値は仮で実 VM で未計測（#5322）
+      値は仮で実 VM で未計測（#5322）。複製先の容量・quota の不足（ENOSPC・EDQUOT）も `RESOURCE_EXHAUSTED`、ほかの
+      書き込みの失敗は `INTERNAL`
     - TOCTOU の前提: 複製元は利用者自身の入力で、CLI は利用者の権限（非特権）で読む。複製先は保持役が 0700 で作る
       RuntimeDir の下で、置き場所は 0700 で排他に作り、その下では新規作成だけを行う。同じ利用者のほかのプロセスとの競合は
       守らない（同じ権限で同じことができるため）
     - 権限: 置いた物の所有者は利用者のまま、setuid・setgid・sticky は落とす。置き場所と途中のディレクトリは 0755、
       config.json は 0644。ゲストからは virtiofs 越しに所有者以外として読まれうるため（実 VM で未確認）
-    - 観測（REPAIR-4）: `vm_keeper_ensure`・`vm_keeper_register`・試行ごとの `vm_keeper_relay.create.<結果>`・
-      `vm_keeper_create_cleanup.<段>` と、コマンド全体の `create`。要求の本体・ID・パスは記録しない（文言にもパスを入れない）
+    - 観測（REPAIR-4）: `vm_keeper_ensure`・`vm_keeper_register`・複製の時間と成否の `vm_keeper_bundle_copy`・
+      試行ごとの `vm_keeper_relay.create.<結果>`・`vm_keeper_create_cleanup.<段>` と、コマンド全体の `create`。
+      複製した大きさ（rootfs の通常ファイルの合計）は、op_stats が件数と時間しか持たないため、成功ごとに区分の op
+      `vm_keeper_bundle_copy.<le_1mib|le_16mib|le_256mib|le_4gib|gt_4gib>` へ同じ時間で記録する。要求の本体・ID・パスは記録しない（文言にもパスを入れない）
     - 後の本: start の失敗の後に state の中継で突き合わせる案は、core 側の扱いと合わせて後の本で扱う
     - 試験: `tests::keeper_socket` の create の通し（登録・配置・中継の成功と置いた物の中身・権限、登録の衝突、置き場所の
       既存、plugin の失敗で残すこと、保持役の `NOT_RELAYED` の 5 つの文言での片付けと片付けの失敗の報告、`Unknown`・照合の外れで
-      残すこと、登録の後に保持役が居なくなったとき中継せず片付けること、`--label` を含む保持役に触れない拒否と、形式の不正が
+      残すこと、登録の後に保持役が居なくなったとき中継せず片付けること、大文字小文字だけ違う置き場があると登録の前に断ること、`--label` を含む保持役に触れない拒否と、形式の不正が
       運べない指定と組でも `INVALID_ARGUMENT` になること）。本番の入口が保持役の経路へ向くことは
       `crates/cli/tests/binary_entry.rs` の `sec1_create_fails_closed_off_linux` と `setup.rs` の日常コマンドの試験が見ると、保持役の
       `mac4_2281_create_relay_requires_live_registration`（未登録の create を plugin へ渡さない）と
@@ -283,8 +287,9 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       書き込める層を共有に置く変更では、削除の件数と期限を見直す
     - 名前の照合（IO-5・#5412）: 共有ルートは macOS の既定の APFS（大文字小文字を区別しない）に載るため、`delete Web` の
       `<共有ルート>/Web` は `web` の bundle にも当たる。そこで消す前に `read_dir(<共有ルート>)` の項目名と ID をバイトで
-      照合し、完全一致の項目が無ければ消さない（APFS は作ったときの綴りを保つ）。create 側は置き場所の排他作成が、大文字
-      小文字だけ違う既存の置き場所に `ALREADY_EXISTS` を返して触れない（上の「片付け」で登録だけ外す）。名前を符号化する案は
+      照合し、完全一致の項目が無ければ消さない（APFS は作ったときの綴りを保つ）。create 側は登録の前に共有ルートの項目名を
+      読み、ID と ASCII の大文字小文字だけ違う項目があれば `ALREADY_EXISTS` で断る（FS が区別するかに関わらず、登録も
+      配置もしない）。置き場所の排他作成は、その後に並行して置かれた場合の最後の砦として残す。名前を符号化する案は
       採らない（大文字を区別できる ASCII の符号化は最長 510 バイトになり NAME_MAX の 255 バイトを超える）。置き場所の名前は
       `<ID>` のままなので、#5404 の形で置いた bundle の移し替えは要らない（本番の入口はこの本で開いたので、本番で置いた物は無い）。
       保持役の登録簿・plugin・ゲストは大文字小文字を区別するので変えない

@@ -605,7 +605,8 @@ pub fn run(
     log("info", "vm keeper started");
 
     let pid = std::process::id();
-    let mut registry = Registry::with_lost(config.idle_grace(), Instant::now(), lost);
+    let mut registry = Registry::with_lost(config.idle_grace(), Instant::now(), lost)
+        .with_capacity(config.capacity());
     let mut observer = JsonLinesPeerAuthObserver::new();
     // peer 拒否の連続回数と待ち。解除は合格した接続の受理だけ（待ち切れでは解除しない。#2438 と同じ）。
     let mut peer_reject = PeerRejectBackoff::default();

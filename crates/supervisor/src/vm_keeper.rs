@@ -16,7 +16,8 @@
 //!   見ない。応答の種類・ID・状態は core の中継が検査し、外れたら plugin との接続を閉じて `INTERNAL` にする。
 //!   CLI の切り替え（`DetachedLifecycleUnsupported` の解除）は #2281 ③-3（docs/design/macos-shared-vm.md）。
 //! - 上限（64）は失われた VM のコンテナも数え、超過は `RESOURCE_EXHAUSTED`。所属記録と VM 喪失時の `UNAVAILABLE` は
-//!   `members`・`protocol`。オプション方式（容量 1）は #2283。
+//!   `members`・`protocol`。オプション方式（1 コンテナ = 1 VM）は容量 1 の保持役で、解除で空になると猶予なしに終わる
+//!   （[`KeeperConfig::with_capacity`]・#5437）。
 //!
 //! # 契約
 //! - 排他の正はロックの保持者だけ。ロックは保持役自身が取る（承認済みの文言「CLI が取り保持役が継承」からの差分。std の
@@ -68,6 +69,7 @@ pub const RELAY_QUEUE_CAP: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeeperConfig {
     idle_grace: Duration,
+    capacity: usize,
 }
 
 impl KeeperConfig {
@@ -79,20 +81,43 @@ impl KeeperConfig {
                 "vm keeper idle grace must be within 1ms and the approved maximum",
             ));
         }
-        Ok(Self { idle_grace })
+        Ok(Self {
+            idle_grace,
+            capacity: registry::MAX_CONTAINERS,
+        })
+    }
+
+    /// VM に入れるコンテナ数の上限を変える（既定は [`registry::MAX_CONTAINERS`]）。
+    ///
+    /// - 1: オプション方式（1 コンテナ = 1 VM。MAC-4・#5437）。解除で登録簿が空になると猶予なしに VM を止めて終わる
+    /// - エラー: 0 と [`registry::MAX_CONTAINERS`] 超は `InvalidArgument`
+    pub fn with_capacity(self, capacity: usize) -> Result<Self, TraitError> {
+        if !(1..=registry::MAX_CONTAINERS).contains(&capacity) {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "vm keeper capacity must be within 1 and the approved maximum",
+            ));
+        }
+        Ok(Self { capacity, ..self })
     }
 
     /// 猶予。
     pub fn idle_grace(&self) -> Duration {
         self.idle_grace
     }
+
+    /// コンテナ数の上限。
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
 }
 
 impl Default for KeeperConfig {
-    /// 承認済みの猶予 [`KEEPER_IDLE_GRACE`]。
+    /// 承認済みの猶予 [`KEEPER_IDLE_GRACE`] と上限 [`registry::MAX_CONTAINERS`]。
     fn default() -> Self {
         Self {
             idle_grace: KEEPER_IDLE_GRACE,
+            capacity: registry::MAX_CONTAINERS,
         }
     }
 }
@@ -158,7 +183,7 @@ pub(crate) fn code_from_plugin(code: PluginErrorCode) -> ErrorCode {
     }
 }
 
-/// bin の入口の本体。引数は `--base <絶対パス>` だけ（環境変数・既定パスは使わない。ロックと socket は配下の
+/// bin の入口の本体。引数は `--base <絶対パス> [--capacity <1..=64>]`（環境変数・既定パスは使わない。ロックと socket は配下の
 /// `fandhe-container` に置く）。成功は終了コード 0、失敗は構造化エラーを回転ログ（差し込む前の失敗は stderr）へ出して非 0
 /// （ロックを取れなかった場合は `FAILED_PRECONDITION`。猶予後の VM の停止の失敗も、op `start` の失敗として出す）。
 pub fn run_main(args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -166,15 +191,15 @@ pub fn run_main(args: impl Iterator<Item = OsString>) -> ExitCode {
     #[cfg(target_os = "linux")]
     let _ = crate::sys::close_fds_from(3);
     let result = ensure_stdio_open()
-        .and_then(|()| parse_base(args))
-        .and_then(|base| {
+        .and_then(|()| parse_args(args))
+        .and_then(|(base, config)| {
             let dir =
                 fandhe_container_plugin::RuntimeDir::ensure_under(&base).map_err(from_plugin)?;
             // 稼働中の stderr（操作別カウント・レイテンシ）は回転する上限つきログへ向ける（REPAIR-4）。
             // 起動前のログは出さない（起動前の失敗は `run` のエラーとして下で書く）。
             install_keeper_log(dir.path())?;
             let mut vm = PluginVm::new(dir.path());
-            run(&KeeperConfig::default(), &base, &mut vm)
+            run(&config, &base, &mut vm)
         });
     emit_pending_child_cleanup();
     match result {
@@ -241,15 +266,30 @@ fn ensure_stdio_open() -> Result<(), TraitError> {
     Ok(())
 }
 
-fn parse_base(mut args: impl Iterator<Item = OsString>) -> Result<PathBuf, TraitError> {
+/// `--base <パス>` に続く任意の `--capacity <数>` を読む。順と回数は固定（ほかは `InvalidArgument`）。
+fn parse_args(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<(PathBuf, KeeperConfig), TraitError> {
     let bad = || {
         TraitError::new(
             ErrorCode::InvalidArgument,
-            "usage: fandhe-container-vm-keeper --base <absolute path>",
+            "usage: fandhe-container-vm-keeper --base <absolute path> [--capacity <n>]",
         )
     };
+    let base = match (args.next(), args.next()) {
+        (Some(flag), Some(path)) if flag == "--base" => PathBuf::from(path),
+        _ => return Err(bad()),
+    };
+    let config = KeeperConfig::default();
     match (args.next(), args.next(), args.next()) {
-        (Some(flag), Some(path), None) if flag == "--base" => Ok(PathBuf::from(path)),
+        (None, _, _) => Ok((base, config)),
+        (Some(flag), Some(n), None) if flag == "--capacity" => {
+            let n = n
+                .to_str()
+                .and_then(|n| n.parse::<usize>().ok())
+                .ok_or_else(bad)?;
+            Ok((base, config.with_capacity(n)?))
+        }
         _ => Err(bad()),
     }
 }
@@ -270,19 +310,48 @@ mod tests {
         );
     }
 
+    /// MAC-4・#5437: 既定の上限は 64 のまま。容量は 1〜64 だけを受け、猶予は保つ。
     #[test]
-    fn mac4_parse_base_accepts_only_exact_usage() {
-        let ok = parse_base(["--base", "/x"].iter().map(OsString::from));
-        assert_eq!(ok.expect("ok"), PathBuf::from("/x"));
+    fn mac4_5437_config_capacity_bounds_and_default() {
+        assert_eq!(KeeperConfig::default().capacity(), 64);
+        let grace = Duration::from_millis(5);
+        let c = KeeperConfig::new(grace).expect("config");
+        assert_eq!(c.capacity(), 64);
+        let one = c.with_capacity(1).expect("capacity 1");
+        assert_eq!((one.capacity(), one.idle_grace()), (1, grace));
+        assert_eq!(c.with_capacity(64).expect("64").capacity(), 64);
+        for n in [0, 65] {
+            let e = c.with_capacity(n).expect_err("out of range");
+            assert_eq!(e.code(), ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn mac4_parse_args_accepts_only_exact_usage() {
+        let parse = |a: &[&str]| parse_args(a.iter().map(OsString::from));
+        let (base, config) = parse(&["--base", "/x"]).expect("ok");
+        assert_eq!(
+            (base, config),
+            (PathBuf::from("/x"), KeeperConfig::default())
+        );
+        let (base, config) = parse(&["--base", "/x", "--capacity", "1"]).expect("ok");
+        assert_eq!((base, config.capacity()), (PathBuf::from("/x"), 1));
+        assert_eq!(config.idle_grace(), KEEPER_IDLE_GRACE);
         for args in [
             vec![],
             vec!["--base"],
             vec!["/x"],
             vec!["--base", "/x", "extra"],
             vec!["--other", "/x"],
+            vec!["--capacity", "1", "--base", "/x"],
+            vec!["--base", "/x", "--capacity"],
+            vec!["--base", "/x", "--capacity", "0"],
+            vec!["--base", "/x", "--capacity", "65"],
+            vec!["--base", "/x", "--capacity", "x"],
+            vec!["--base", "/x", "--capacity", "1", "--capacity", "1"],
         ] {
-            let e = parse_base(args.iter().map(OsString::from)).expect_err("usage");
-            assert_eq!(e.code(), ErrorCode::InvalidArgument);
+            let e = parse(&args).expect_err("usage");
+            assert_eq!(e.code(), ErrorCode::InvalidArgument, "{args:?}");
         }
     }
 }

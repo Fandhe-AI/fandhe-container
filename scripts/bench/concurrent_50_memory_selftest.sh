@@ -35,6 +35,7 @@
 #     時間待ちに頼らず決定的に再現する）。STUB_MID_DIR に同期用のファイルを置く
 #   STUB_DEEP=1: 疑似 /proc に MAX_DEPTH（16）を超える深さの子孫チェーンを書く
 #   STUB_DIE_I: i 番目（1 始まり）のコンテナは即終了する
+#   STUB_CLI_LOG・STUB_STOP・STUB_DELETE: スタブ CLI の stop・delete の記録と挙動（スタブ CLI の定義の注記）
 #   STUB_PSS_BY_TRIAL: 試行ごとの子の Pss（kB。カンマ区切り。疑似 /proc 使用時のみ）
 #   STUB_LAUNCHER_PSS: launcher 自身の Pss（既定 100）
 #   STUB_NO_SMAPS=1: smaps_rollup を書かない（読めない値の模擬）
@@ -135,11 +136,34 @@ reclaim_kept() { # <名前>
 mkdir -p "$work/bundle/rootfs" "$work/fake" "$work/bin"
 echo '{}' >"$work/bundle/config.json"
 stub="$work/bin/fandhe-container-supervisor"
-# スタブ CLI（`--root R create --bundle B <id>` だけを受理し、R/<id>/state.json を作る）とスタブ systemd-run
-# （`--user --scope --quiet -p Delegate=yes -- <cmd...>` を照合して exec する。pid は変わらない）。
+# スタブ CLI（`--root R create --bundle B <id>` は R/<id>/state.json を作る。`--root R stop|delete <id>` は
+# STUB_CLI_LOG へ「<op> <id> unit=<委譲スコープ>」を記録し、stop はスタブ supervisor へ SIGTERM を送る）とスタブ
+# systemd-run（`--user --scope --quiet -p Delegate=yes -- <cmd...>` を照合して exec する。pid は変わらない）。
+# STUB_STOP / STUB_DELETE: ok（既定）| fail（exit 1）| hang（応答しない。stop のみ）| slow（delete のみ。STUB_CGROUP_FS に
+# 委譲スコープの cgroup を作り、delete-begin を記録して 3 秒後に消し delete-end を記録する）
 {
   printf '#!%s\n' "$bash_bin"
   cat <<'STUB'
+if [ "$1" = --root ] && [ "$#" -eq 4 ] && { [ "$3" = stop ] || [ "$3" = delete ]; }; then
+  [ -z "${STUB_CLI_LOG:-}" ] || echo "$3 $4 unit=${STUB_UNIT:-none}" >>"$STUB_CLI_LOG"
+  if [ "$3" = stop ]; then
+    case "${STUB_STOP:-ok}" in fail) exit 1 ;; hang) exec sleep 300 ;; esac
+    kill -TERM "$(cat "$2/$4/sup.pid")" || exit 1
+  else
+    [ "${STUB_DELETE:-ok}" != fail ] || exit 1
+    if [ "${STUB_DELETE:-ok}" = slow ]; then
+      u="$(id -u)"
+      sc="${STUB_CGROUP_FS:?}/user.slice/user-$u.slice/user@$u.service/app.slice/${STUB_UNIT:?}.scope"
+      mkdir -p "$sc"
+      echo "delete-begin $4" >>"$STUB_CLI_LOG"
+      sleep 3
+      rmdir "$sc"
+      echo "delete-end $4" >>"$STUB_CLI_LOG"
+    fi
+    rm -rf -- "${2:?}/$4"
+  fi
+  exit 0
+fi
 [ "$1" = --root ] && [ "$3" = create ] && [ "$4" = --bundle ] && [ "$#" -eq 6 ] || exit 2
 [ -f "$5/config.json" ] && [ -d "$5/rootfs" ] || exit 2
 [ "${STUB_CREATE_FAIL:-}" != "$6" ] || exit 5
@@ -199,6 +223,7 @@ export FANDHE_CONCURRENT_MEMORY_SELFTEST_SCOPE_CHECK=off
 [ "$1" = start ] && [ "$2" = --root ] && [ "$#" -eq 4 ] || exit 2
 id="${!#}"
 [ -f "$3/$id/state.json" ] || exit 2
+echo "$$" >"$3/$id/sup.pid"
 [ -z "${STUB_STATE_LOG:-}" ] || echo "$3" >>"$STUB_STATE_LOG"
 if [ ! -p /dev/stdout ]; then echo "FCSUP1 ERR INVALID_ARGUMENT 2 stdout is not a fifo"; exit 2; fi
 rest="${id#*-}"; rest="${rest#*-}"      # <trial>-<i>
@@ -562,6 +587,68 @@ STUB_MODE=ignoreterm run_fake --count 2 --trials 1 --timeout 2
 expect_eq "ignoreterm-exit0" 0 "$rc"
 expect_eq "ignoreterm-no-residual" 0 "$(alive_stub_count)"
 expect_eq "ignoreterm-no-orphan-child" 0 "$(orphan_sleep_count)"
+
+# --- 11b. 後始末は CLI の stop を先に使い、自分から終わったスロットだけ委譲スコープで delete する（SUP-9・OCI-6） ---
+: >"$work/cli.log"
+STUB_CLI_LOG="$work/cli.log" run_fake --count 2 --trials 2
+expect_eq "cli-stop-exit0" 0 "$rc"
+expect_eq "cli-stop-calls" "stop fc-bench50-1-1 unit=none,stop fc-bench50-1-2 unit=none,stop fc-bench50-2-1 unit=none,stop fc-bench50-2-2 unit=none" \
+  "$(grep '^stop ' "$work/cli.log" | sort | paste -sd, -)"
+expect_eq "cli-delete-calls" "delete fc-bench50-1-1,delete fc-bench50-1-2,delete fc-bench50-2-1,delete fc-bench50-2-2" \
+  "$(sed -n 's/^delete fc-bench50-\([12]\)-\([12]\) unit=fc-bench-[A-Za-z0-9]*-\1-\2-d$/delete fc-bench50-\1-\2/p' "$work/cli.log" | sort | paste -sd, -)"
+expect_has "cli-stop-info" "$errf" "info: cli-stop: 2/2 ok"
+expect_has "cli-delete-info" "$errf" "info: cli-delete: 2/2 ok"
+expect_eq "cli-stop-no-residual" 0 "$(alive_stub_count)"
+
+# --- 11c. stop の失敗・ハング・stop を受けても終わらない supervisor は、照合つきの fallback で回収する（REPAIR-5）。
+#          delete は stop で終わったスロットだけで、delete の失敗は後始末の失敗にしない ---
+for c in "fail:STUB_STOP=fail:cli-stop: 0/2 ok" "hang:STUB_STOP=hang:cli-stop: 0/2 ok" \
+  "noexit:STUB_MODE=ignoreterm:cli-stop: 2/2 ok" "delete-fail:STUB_DELETE=fail:cli-delete: 0/2 ok"; do
+  : >"$work/cli.log"
+  IFS=: read -r name envset info <<<"$c"
+  export "${envset?}"
+  STUB_CLI_LOG="$work/cli.log" run_fake --count 2 --trials 1 --timeout 2
+  unset "${envset%%=*}"
+  expect_eq "cli-$name-exit0" 0 "$rc"
+  expect_has "cli-$name-info" "$errf" "info: $info"
+  expect_eq "cli-$name-no-residual" 0 "$(alive_stub_count)"
+  expect_eq "cli-$name-no-orphan-child" 0 "$(orphan_sleep_count)"
+  case "$name" in
+    delete-fail) expect_eq "cli-$name-delete-tried" 2 "$(grep -c '^delete ' "$work/cli.log" || true)" ;;
+    *) expect_eq "cli-$name-no-delete" 0 "$(grep -c '^delete ' "$work/cli.log" || true)" ;;
+  esac
+done
+
+# --- 11d. 試行間の後始末の delete 待ちに受けたシグナルは保留し、delete の終了とスコープの消滅を待ってから
+#          143 で終わる（REPAIR-5・OCI-6） ---
+: >"$work/cli.log"
+rm -rf "$work/cgfs" "$work/fake"; mkdir -p "$work/fake"
+: >"$out"; : >"$errf"
+STUB_DELETE=slow STUB_CLI_LOG="$work/cli.log" STUB_CGROUP_FS="$work/cgfs" FAKE_PROC="$work/fake" \
+  FANDHE_CONCURRENT_MEMORY_SELFTEST=1 FANDHE_CONCURRENT_MEMORY_SELFTEST_SCOPE_CHECK=on \
+  FANDHE_CONCURRENT_MEMORY_SELFTEST_CGROUP_FS="$work/cgfs" "$bash_bin" "$target" --bin-dir "$work/bin" \
+  --systemd-run "$work/systemd-run" --bundle "$work/bundle" --target own "${ra[@]}" --settle 0 \
+  --proc-root "$work/fake" --count 1 --trials 1 >"$out" 2>"$errf" &
+sig_pid=$!
+for _ in $(seq 1 100); do
+  if grep -q '^delete-begin ' "$work/cli.log"; then break; fi
+  sleep 0.1
+done
+expect_has "held-delete-begun" "$work/cli.log" "delete-begin fc-bench50-1-1"
+kill -TERM "$sig_pid"
+r=0
+wait "$sig_pid" || r=$?
+expect_eq "held-delete-exit143" 143 "$r"
+expect_has "held-delete-finished" "$work/cli.log" "delete-end fc-bench50-1-1"
+expect_eq "held-delete-scope-gone" 0 "$(find "$work/cgfs" -name '*.scope' 2>/dev/null | wc -l)"
+if grep -q "scopes still present" "$errf"; then fail "held-delete-no-scope-error"; else pass "held-delete-no-scope-error"; fi
+expect_eq "held-delete-no-residual" 0 "$(alive_stub_count)"
+# 直しが無いと delete が後に残るので、終わるまで待ってから次へ進む。
+for _ in $(seq 1 50); do
+  if grep -q '^delete-end ' "$work/cli.log"; then break; fi
+  sleep 0.1
+done
+rm_user_kept
 
 # --- 12. 回収不能（selftest 専用フックで SIGKILL を抑止）は exit 4 ---
 STUB_MODE=ignoreterm FANDHE_CONCURRENT_MEMORY_SELFTEST_NOKILL=1 run_fake --count 2 --trials 1 --timeout 1

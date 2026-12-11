@@ -87,9 +87,12 @@
 #     LOG_MAX_KIB KiB 以内に出すこと（それより後の `FCSUP1 OK` は記録されず、起動未完了として失敗になる）。
 #     収集プロセスは launcher の子孫ではないので PSS・RSS の集計には入らない（参考値の
 #     mem_available_delta_kb には、コンテナごとに 2 プロセス程度の分が含まれる）。
-#   - 停止: 直接の子へ SIGTERM、期限内に終了しなければ SIGKILL。supervisor に SIGTERM のハンドラは無くコンテナを
-#     止めないため（CLI の stop は結線済み〔#2059〕だが SIGTERM のみで猶予後の SIGKILL が無く〔#1545〕、root の本スクリプトからは降格して呼ぶ配線が要るため未切り替え。別 issue）、記録済みの子孫（record_tree）へ起動時刻を照合して SIGKILL を送り回収する
-#     （CLI の delete は呼ばない。状態ルート・bundle の複製は mktemp の一時ディレクトリごと削除する）。シグナルは、起動直後に記録した起動時刻（/proc/<pid>/stat の 22 番目）と親 pid が
+#   - 停止: まず降格した CLI の stop（SIGTERM のみ）を送り、受理された supervisor が猶予内に終わるのを待つ。stop の
+#     失敗・期限切れ（ハング）・猶予内に終わらない場合だけ、直接の子へ SIGTERM、期限内に終了しなければ SIGKILL を送り、
+#     記録済みの子孫（record_tree）へ起動時刻を照合して SIGKILL する（stop に猶予後の SIGKILL が無い〔#1545〕ため残す）。
+#     stop で自分から終わったスロットは、回収を確かめた後に委譲スコープの中で CLI の delete を呼ぶ（失敗は後始末の失敗に
+#     しない。状態ルート・bundle の複製は従来どおり降格した rm -rf が消す）。後始末は試行の結果を記録した後で、計測区間は
+#     変えない（SUP-9・OCI-6・REPAIR-5）。シグナルは、起動直後に記録した起動時刻（/proc/<pid>/stat の 22 番目）と親 pid が
 #     一致する場合にだけ送る（launcher の終了後に pid が再利用されても無関係なプロセスへ送らない）。
 #     launcher が先に死んで子孫が再親化（孤児化）しても回収できるよう、起動時に環境変数
 #     FANDHE_BENCH_OWNER=<実行ごとの乱数トークン> を launcher へ渡し、後始末では /proc/*/environ の
@@ -721,6 +724,8 @@ cpids=()
 cstart=()
 snaps=()
 known=()
+STOPPED=() # ln_cli_stop が埋める delete の対象（CLI の stop で自分から終わったスロット）
+CLI_OK=()  # ln_cli が埋める成功したスロット
 # 報告された init を記録できないまま後始末へ入った場合に 1 にする（追跡不能。後始末の成功とは判定せず、
 # 一時ディレクトリも削除しない）。
 untracked=0
@@ -742,9 +747,10 @@ cpu_pids=()
 declare -A cpu_cgs=()
 # docker モードの状態（TASK-50.2）。dk_active は最初のコンテナ起動を試みる直前から 1（on_exit が dk_stop を通す）。
 dk_active=0
-# on_exit（EXIT trap）に入ったら 1。dk_stop が後始末後にシグナル処理を戻してよいかの判定に使う。
+# on_exit（EXIT trap）に入ったら 1。sig_release が後始末後にシグナル処理を戻してよいかの判定に使う。
 in_exit=0
-dk_sig=""
+# sig_hold が保留したシグナルの終了コード（空なら無し）。
+held_sig=""
 dk_cpids=()
 # docker run クライアント（timeout）の起動時刻。dk_cpids と同じ添字（読めなければ空で、シグナルを送らない）。
 dk_cstart=()
@@ -1184,11 +1190,83 @@ init_in_known() { # <i> <init pid>
   return 1
 }
 
+# CLI の <stop|delete> を、引数のスロットごとに降格して並列に呼ぶ（SUP-9・OCI-6）。成功したスロットを CLI_OK へ入れる。
+# - 1 回の上限は min(--timeout, 10) 秒。失敗・期限切れは呼び出し元の fallback に任せ、ここでは失敗にしない（REPAIR-5）
+# - delete は委譲スコープの中で呼ぶ（外からは cgroup の検出に失敗しうる。crates/cli の run_delete の doc）
+ln_cli() { # <stop|delete> <スロット番号>...
+  local op="$1" i lim rc
+  local -a jp=() js=() pre=()
+  shift
+  CLI_OK=()
+  lim="$timeout_s"
+  [ "$lim" -le 10 ] || lim=10
+  for i in "$@"; do
+    pre=()
+    [ "$op" = stop ] || pre=("$systemd_run" --user --scope --quiet --collect "--unit=$(scope_unit "$i")-d" -p Delegate=yes --)
+    (
+      close_extra_fds
+      build_demote
+      exec timeout --kill-after=2 "$lim" "${DEM[@]}" "${pre[@]}" "$cli_bin" --root "$user_tmp/state" "$op" "${id_prefix}-${t}-$((i + 1))" </dev/null >/dev/null 2>&1
+    ) &
+    jp+=("$!")
+    js+=("$i")
+  done
+  for i in "${!jp[@]}"; do
+    # trap を置いたシグナルで wait は子の終了前に戻るため、子が残っていれば待ち直す
+    while :; do
+      rc=0
+      wait "${jp[i]}" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        CLI_OK+=("${js[i]}")
+        break
+      fi
+      if [ "$rc" -le 128 ] || ! kill -0 "${jp[i]}" 2>/dev/null; then break; fi
+    done
+  done
+  printf 'info: cli-%s: %d/%d ok\n' "$op" "${#CLI_OK[@]}" "$#" >&2 || true
+}
+
+# 生存中の launcher へ CLI の stop を送り、受理されたものが自分から終わるのを <猶予> 秒まで待つ。終わったスロットを
+# STOPPED（delete の対象）へ入れる。stop は SIGTERM を渡すだけで猶予後の SIGKILL が無い（#1545）ため、残ったものは
+# 呼び出し元の照合つき SIGTERM・SIGKILL が回収する。
+ln_cli_stop() { # <猶予秒>
+  local i waited=0
+  local -a live=()
+  STOPPED=()
+  for i in "${!pids[@]}"; do
+    if ln_alive "$i"; then live+=("$i"); fi
+  done
+  [ "${#live[@]}" -gt 0 ] || return 0
+  ln_cli stop "${live[@]}"
+  while [ "$waited" -lt "$(($1 * 5))" ]; do
+    live=()
+    for i in "${CLI_OK[@]}"; do
+      if ln_alive "$i"; then live+=("$i"); fi
+    done
+    [ "${#live[@]}" -gt 0 ] || break
+    sleep "$POLL_INTERVAL"
+    waited=$((waited + 1))
+  done
+  for i in "${CLI_OK[@]}"; do
+    ln_alive "$i" || STOPPED+=("$i")
+  done
+}
+
 # 全 launcher を停止・回収する（SIGTERM → 期限内に終了しなければ SIGKILL。launcher にも、launcher の
 # 消滅後に残った子孫にも、起動時刻が一致するもの＝pid 再利用でないものにだけシグナルを送る）。
 # 残存があれば 4 を返す。成功・失敗・シグナルのいずれでも呼ばれる（EXIT trap）。何度呼んでも安全。
+# 実行中の TERM / INT / HUP は保留し、終わってから処理する（途中で exit すると再入した ln_stop が
+# delete の回収と scopes_gone を飛ばすため）。
 ln_stop() {
-  local i pid grace desc waited ip cand residual=()
+  local rc=0
+  sig_hold
+  ln_stop_body || rc=$?
+  sig_release "$rc"
+  return "$rc"
+}
+
+ln_stop_body() {
+  local i pid grace desc waited ip cand residual=() del=()
   # launcher を 1 つも登録していなくても、先に起動した収集プロセスは必ず回収する（FIFO の作成失敗や、
   # 収集プロセスの起動中に受けたシグナルで終了する場合。FIFO の open 待ちのまま残さない）。
   # 起動区間へ入った後（need_sweep=1）は pids が空でも以降の処理を省略せず、所有トークンでの走査・
@@ -1211,6 +1289,8 @@ ln_stop() {
     ip="$(ln_init_pid "$i")"
     if ! init_in_known "$i" "$ip"; then untracked_cand="${untracked_cand}${i}:${ip} "; fi
   done
+  # 第 1 段は CLI の stop。止まった launcher は以降のシグナルの対象にならない（sig_same_proc が生存を照合する）。
+  ln_cli_stop "$grace"
   for i in "${!pids[@]}"; do
     sig_same_proc TERM "${pids[i]}" "${pstart[i]:-}" "$$"
   done
@@ -1289,6 +1369,8 @@ ln_stop() {
   done
   untracked_cand=" "
   owned_pids=" "
+  del=("${STOPPED[@]}")
+  STOPPED=()
   pids=()
   pstart=()
   snaps=()
@@ -1308,6 +1390,9 @@ ln_stop() {
     keep_tmpdir=1
     return 4
   fi
+  # 回収を確かめた後に、stop で自分から終わったスロットだけ delete する。失敗は後始末の失敗にしない
+  # （状態は呼び出し元の降格した rm -rf が消し、スコープの残りは scopes_gone が見る）。
+  [ "${#del[@]}" -eq 0 ] || ln_cli delete "${del[@]}"
   scopes_gone || return 4
   return 0
 }
@@ -1362,7 +1447,7 @@ save_failure_log() {
 
 # 終了時の後始末（EXIT trap）。後始末の途中で TERM / INT / HUP を再度受けても中断しないよう、最初に
 # 3 つのシグナルを無処理（':'）へ切り替える（idle_memory_supervised.sh の cleanup と同じ方式。
-# ln_stop は最大 20 秒ほど待つため、Ctrl+C の連打や外側 timeout の再送で launcher を残さない）。
+# ln_stop は最大 1 分ほど待つため、Ctrl+C の連打や外側 timeout の再送で launcher を残さない）。
 on_exit() {
   local rc=$?
   in_exit=1
@@ -1410,6 +1495,24 @@ trap 'on_signal 129' HUP
 spawn_section_end() {
   in_spawn=0
   if [ -n "$pending_sig" ]; then on_signal "$pending_sig"; fi
+}
+
+# 後始末（ln_stop・dk_stop）の間、TERM / INT / HUP を記録だけして保留する（held_sig）。
+sig_hold() {
+  held_sig=""
+  trap 'held_sig=143' TERM
+  trap 'held_sig=130' INT
+  trap 'held_sig=129' HUP
+}
+
+# sig_hold を解く。on_exit の中では呼び出し元の無処理（':'）のまま残す。保留したシグナルは <rc> が 0 の
+# ときだけ処理する（0 以外なら呼び出し元の exit 4 を優先する。シグナルで exit すると 4 が失われる）。
+sig_release() { # <rc>
+  [ "$in_exit" -eq 0 ] || return 0
+  trap 'on_signal 143' TERM
+  trap 'on_signal 130' INT
+  trap 'on_signal 129' HUP
+  if [ -n "$held_sig" ] && [ "$1" -eq 0 ]; then on_signal "$held_sig"; fi
 }
 
 # --- 降格（案 A。own モードだけ）。root で動くのは計測だけで、bundle の複製・create・systemd-run・supervisor の起動は --run-as の
@@ -2216,11 +2319,8 @@ dk_stop() {
   [ "$dk_active" -eq 1 ] || return 0
   # 後始末の途中で TERM / INT / HUP を受けると on_signal 経由の exit で on_exit が走り、dk_active=0 の
   # 状態では dk_stop が no-op になって cidfile・一時ディレクトリが消え、所有コンテナが残る。そのため
-  # 後始末の間はシグナルを記録だけして保留し（dk_sig）、dk_active は削除と残存確認が済むまで 1 のまま保つ。
-  dk_sig=""
-  trap 'dk_sig=143' TERM
-  trap 'dk_sig=130' INT
-  trap 'dk_sig=129' HUP
+  # 後始末の間はシグナルを保留し（sig_hold）、dk_active は削除と残存確認が済むまで 1 のまま保つ。
+  sig_hold
   # 起動中の docker run クライアントを先に終える（終了前の中断でコンテナが作られた後に ID を読むため）。
   # 手順は 1) 自然終了を待つ（作成途中の docker run に cidfile を書かせる）、2) 残ったものへ TERM
   # （timeout が docker CLI へ中継し、--kill-after=5 で SIGKILL する）、3) なお残るものは timeout と
@@ -2316,17 +2416,8 @@ dk_stop() {
   fi
   rm -f -- "$tmpdir"/cid/*.cid "$tmpdir"/cid/*.err 2>/dev/null || true
   dk_active=0
-  # 通常経路（試行間の後始末）ではシグナル処理を元に戻し、保留したシグナルがあれば今処理する
-  # （後始末は完了済みなので on_exit の dk_stop が no-op でも残存しない）。on_exit 内からの呼び出しでは
-  # 呼び出し元が設定した無処理（':'）のまま残す。
-  if [ "$in_exit" -eq 0 ]; then
-    trap 'on_signal 143' TERM
-    trap 'on_signal 130' INT
-    trap 'on_signal 129' HUP
-    # 残存・確認不能（rc=4）のときは終了コード 4 を最優先する。ここでシグナルの終了コードで exit すると、
-    # dk_active が 0 のため on_exit の dk_stop が no-op になり 4 が失われる。呼び出し元が 4 で exit する。
-    if [ -n "$dk_sig" ] && [ "$rc" -eq 0 ]; then on_signal "$dk_sig"; fi
-  fi
+  # 後始末は完了済みなので、保留したシグナルで exit して on_exit の dk_stop が no-op でも残存しない。
+  sig_release "$rc"
   return "$rc"
 }
 

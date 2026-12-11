@@ -54,8 +54,11 @@
 #     （docs/verification/supervisor-measurement-runbook.md）の手順で書ける（create → systemd-run --user
 #     --scope --quiet -p Delegate=yes -- fandhe-container-supervisor start --root <R> <id> →
 #     `FCSUP1 OK <pid>` を期限付きで受け、supervisor と init の pid・起動時刻を記録して復帰）。down は
-#     CLI の stop が未結線（#2059）のため、記録した pid と起動時刻の一致を確かめてから SIGKILL を送り
-#     状態ルートを削除する形になる。init を記録できず回収を証明できなければ非ゼロで返す（SUP-5）。
+#     CLI の stop を先に呼び、期限内に止まらない・stop が失敗した場合だけ、記録した pid と起動時刻の一致を
+#     確かめてから SIGKILL を送る（stop は SIGTERM のみで猶予後の SIGKILL が無い。#1545）。止まったものは
+#     委譲スコープの中で CLI の delete を呼び、状態ルートを削除する。down は supervised と after の間に
+#     呼ぶので、計測区間（before・supervised・after）は変わらない。init を記録できず回収を証明できなければ
+#     非ゼロで返す（SUP-5）。
 #   - ただし本スクリプトは root で動かす必要があり（pid 1 の exe を読むため。supervisor は dumpable=0）、
 #     一方 supervisor は rootful 起動を拒否する（SEC-5）。両立には driver 内で対象の利用者へ降格して
 #     起動する特権の橋渡しが要る。方式は #2090 で案 A に決定済みだが実装（#2099）は未了のため、実機で

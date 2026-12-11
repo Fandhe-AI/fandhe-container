@@ -6,6 +6,7 @@
 //! - 待ち: 「ゲストへ渡す期限 + [`REPLY_MARGIN`]」を 1 つの期限にし、読み書きは毎回残り時間だけ待つ。
 //!   1 バイトずつ送られても期限は延びない（REPAIR-5）
 //! - 出力: stdout・stderr はそれぞれ [`MAX_OUTPUT`] まで。超えたら読むのをやめて `OutputTooLarge`
+//!   （途中までは返さない。逐次に渡す口は logs・exec・attach を中継に足すときに入れる。#5305）
 //! - 結果: `Exit` は [`RelayOutput`]、それ以外は [`RelayError`]（`code()` は記録用の固定語彙。REPAIR-4）
 //! - 計装: 本モジュールは記録しない。[`run`] はすべての終了経路で結果と経過時間を持つ [`RelayRun`] を返し、
 //!   記録は配線する呼び出し元（adapter の op sink など）が行う（REPAIR-4）

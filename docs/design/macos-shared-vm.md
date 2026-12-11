@@ -398,6 +398,9 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   送るのは `Args` と `StdinEof` だけで、標準入力の中継は exec・attach の中継で足す。
   ホストの期限は「ゲストへ渡す期限 + 3 秒（`REPLY_MARGIN`。ゲストの書きかけの完了 0.5 秒・停止の確認 1 秒・最後のフレームの書き込み 1 秒の和に余裕 0.5 秒）」の 1 つで、
   読み書きは毎回残り時間だけ待つ。stdout・stderr はそれぞれ 1 MiB（`MAX_OUTPUT`）まで受け、超えたら読むのをやめて失敗にする。
+  大きな出力の扱い（#5305）: 今中継する 6 操作の出力は小さい（stdout は state の 1 行 JSON だけ、stderr はアダプタが捨てる数行）ため、
+  上限は 1 MiB のままにする。超えても途中までは返さない（切れた JSON を誤って読ませない）。上限を超えうる logs・exec・attach を
+  中継に足すときに、受けたフレームを呼び出し元へ逐次に渡す口を入れる。ゲストは既にフレームごとに送るため、ゲスト側の約束は変えない。
   引数の件数・符号化後の長さは借用のまま上限（`MAX_ARGS`・`MAX_PAYLOAD`）と照らし、通ってから複製する。
   計装はモジュール内で記録せず、どの終了経路でも結果と経過時間を持つ `RelayRun` を返し、記録は配線する呼び出し元が行う（REPAIR-4）。
   アダプタへの配線（#2281）: create（VM の起動の後）と start を中継する。期限は操作ごとの予算 9 秒（`OP_BUDGET`）から
@@ -438,7 +441,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   macOS の CLI は操作を保持役へ中継する（項目 1 の「#2281 ③ の記録」）
 - rootfs とイメージ: 推奨は、イメージとコンテナの rootfs をゲスト側の永続ディスク（virtio-blk のデータディスク）に置くこと。bundle をホストで作る経路（#1869 4.3 の (a)）では共有ルート経由でゲストへ渡す。MVP は「共有ルート経由の bundle」とし、ゲスト内の pull（VZ の NAT のネットワークと feature 追加が要る）は後続とする（判断事項）
 - 状態ファイル: ゲスト内の `/run/fandhe-container/<id>/state.json`（OCI-5 の (1)。上記の非特権ユーザーが書ける `/run` 配下の所有で用意する）。ホストに置くのは項目 1 の所属記録だけ
-- ログ: コンテナと supervisor のログはゲスト内に置く（SUP-7 の回転規則）。ホストの `logs` はゲスト内の CLI を中継して読む。hvc0 のコンソールログは guest-init の診断専用
+- ログ: コンテナと supervisor のログはゲスト内に置く（SUP-7 の回転規則）。ホストの `logs` はゲスト内の CLI を中継して読む（1 MiB を超える出力の扱いは「中継のホスト側」の #5305 の決め）。hvc0 のコンソールログは guest-init の診断専用
 - ゲスト向けバイナリ: core・supervisor・CLI を `aarch64-unknown-linux-musl` の静的リンクでビルドし、`scripts/build-guest-initrd.sh` で initrd に入れる（またはデータディスクに置く。サイズで判断）。梱包は `scripts/build-guest-initrd.sh --with-runtime`（#2275）で実装済みで、固定パスは `/usr/libexec/fandhe-container/`（root 所有・0755。CLI と supervisor は同じディレクトリ。launcher は入れない）。サイズと実リンクの状況は [guest-initrd-size.md](measurements/guest-initrd-size.md)。musl で型検査しているのは guest-init だけなので、`cross-target-check` に CLI・supervisor の musl 型検査を足す
 - guest-init（#1823・#1875）に足すもの: 子の `waitpid` ループと孤児の回収、協調停止（ホストの停止要求 → ゲスト内のコンテナ停止 → `sync` → `reboot(RB_POWER_OFF)`。期限を過ぎたらホストが VZ の強制停止へ切り替える）、子を動かす前の fd 起点の mount（#2080 の P2-4。`openat`＋`O_NOFOLLOW` → `/proc/self/fd`、または `open_tree` / `move_mount`）、vsock の受け口とゲスト内 CLI の起動（#2273 で実装済み）、doc の「TASK-115 で未実装」の記述の修正。#1823 の決定（workspace のメンバー crate・musl・arm64 のみ）は変えない
 - 協調停止を先行させるか: 協調停止と回収は 1 コンテナ = 1 VM の現状でも書き込みの損失を減らすので、共用 VM の実装より先に着手できる順序にする。ただし #1906 への依存は付ける

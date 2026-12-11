@@ -4,7 +4,7 @@
 //! - 実機試験（`#[ignore]`・macOS 限定）: 完了しない要求で枠が上限で止まり、停止と再起動の後の結果を
 //!   公開入口で確かめる。実機の担当は #2282
 //! - 締め切り後にキューで実行された要求を VZ へ出さないこと、停止・再起動で枠が戻らず上限で固定のエラーが続くこと
-//!   （#5382 までの限界）は、公開 API から VZ の block の保持を作れないため、偽の VM を差し込む
+//!   （限界）は、公開 API から VZ の block の保持を作れないため、偽の VM を差し込む
 //!   `src/vm/driver_tests.rs` の試験で照合する
 
 use fandhe_container_platform_macos::vsock::{MAX_VSOCK_CONNECTS_IN_FLIGHT, VsockConnectError};

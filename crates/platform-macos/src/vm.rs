@@ -687,7 +687,7 @@ pub(crate) struct Core {
     drop_requested: bool,
     /// 破棄時の停止を要求した回数（`DROP_STOP_MAX_ATTEMPTS` で打ち切る）。
     drop_stop_attempts: u32,
-    /// vsock 接続の枠。停止・再起動・破棄でも戻さない（限界と #5382 は `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT`）。
+    /// vsock 接続の枠。停止・再起動・破棄でも戻さない（限界は `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT`）。
     vsock_in_flight: crate::vsock::InFlight,
 }
 
@@ -1150,7 +1150,7 @@ mod mac {
         /// - 上限: 枠は `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT` 件まで（超えたら `TooManyInFlight`）。VZ が完了を
         ///   返さない要求も数え、遅れた完了・block の解放で戻る。締め切り後の要求は VZ へ出さない
         /// - 限界: 枠は停止・再起動でも戻らない。完了しない要求が上限まで溜まると、プロセスを起動し直すまで
-        ///   `TooManyInFlight` が続く（block の解放を確かめてから戻す作りは #5382）
+        ///   `TooManyInFlight` が続く（実機での block の解放の確認は #2282）
         /// - 記録（REPAIR-4）: 終了経路ごとに結果と所要時間を構造化ログ 1 行で stderr へ出す（`vsock::connect_log_line`）
         pub fn connect_vsock(
             &self,

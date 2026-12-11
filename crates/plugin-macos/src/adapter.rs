@@ -36,7 +36,9 @@ use fandhe_container_platform_macos::error::{GuestMountError, PlatformError, VmE
 use fandhe_container_platform_macos::virtiofs::{
     SharedDirectoryPath, VirtiofsIoError, VirtiofsShareSpec, VirtiofsSharesSpec,
 };
-use fandhe_container_platform_macos::vm::GRACEFUL_POLL_INTERVAL;
+use fandhe_container_platform_macos::vm::{GRACEFUL_POLL_INTERVAL, MIN_OP_TIMEOUT};
+#[cfg(any(target_os = "macos", test))]
+use fandhe_container_platform_macos::vsock::VsockConnectError;
 use fandhe_container_plugin::{
     CreateBody, DeleteBody, IdBody, KillBody, PluginError, PluginErrorCode, RuntimeId,
     RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeState, StatusBody, StopBody,
@@ -145,6 +147,20 @@ const _: () = assert!(
 const RELAY_CONNECT_FAILED: &str = "connect-failed";
 /// 中継の記録の語彙: 予算が残らず中継しなかった。
 const RELAY_NO_TIME: &str = "no-time";
+/// 中継の記録の語彙: VM の vsock 接続の枠が埋まったまま空かなかった（`vsock.too_many_in_flight`）。
+const RELAY_CONNECT_BUSY: &str = "connect-busy";
+/// 枠が埋まっていたときの再試行の回数（初回を除く。REPAIR-5・#5382）。
+///
+/// 遅れた完了で枠が返る分を拾うため数回だけ待つ。VM は止めない・作り直さない（同じ VM のコンテナを巻き込み、
+/// 枠は同じ VM の停止・再起動では戻らない）。待ちの合計は [`RELAY_CONNECT_TIMEOUT`] の内に収める。
+pub const RELAY_BUSY_RETRIES: u32 = 3;
+/// 枠が埋まっていたときの再試行の間隔。3 回で 300 ms 待ち、接続の期限に 700 ms を残す。
+pub const RELAY_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+// 再試行の待ちの後も、接続に platform-macos の最短の期限が残る。
+const _: () = assert!(
+    RELAY_BUSY_RETRY_INTERVAL.as_millis() * RELAY_BUSY_RETRIES as u128 + MIN_OP_TIMEOUT.as_millis()
+        <= RELAY_CONNECT_TIMEOUT.as_millis()
+);
 
 const MSG_UNSUPPORTED_HOST: &str = "Virtualization.framework is only available on macOS";
 const MSG_CONFIG_REJECTED: &str = "VM configuration was rejected";
@@ -162,6 +178,9 @@ const MSG_GUEST_COMMAND_FAILED: &str = "guest runtime command failed";
 const MSG_RELAY_TIMEOUT: &str = "guest runtime command did not finish in time";
 const MSG_RELAY_UNAVAILABLE: &str = "guest runtime is unavailable";
 const MSG_RELAY_FAILED: &str = "guest runtime relay failed";
+/// 枠の枯渇の文言。core は plugin の `message` を捨てるため、今は CLI まで届かない（#5435）。
+const MSG_RELAY_SLOTS_EXHAUSTED: &str =
+    "vsock connection slots of the VM are exhausted; delete and re-create the container to recover";
 const MSG_MOUNT_TYPE_UNSUPPORTED: &str = "mount type is not supported";
 const MSG_CONFIG_UNREADABLE: &str = "bundle config.json could not be read";
 const MSG_CONFIG_TOO_LARGE: &str = "bundle config.json is too large";
@@ -413,8 +432,9 @@ impl MacosBackend for PlatformBackend {
     ) -> (RelayReport, Vec<u8>) {
         use fandhe_container_platform_macos::vsock::VsockPort;
         let started = Instant::now();
-        let conn = VsockPort::try_new(GUEST_RELAY_PORT)
-            .and_then(|port| handle.connect_vsock(port, RELAY_CONNECT_TIMEOUT));
+        let conn = VsockPort::try_new(GUEST_RELAY_PORT).and_then(|port| {
+            connect_retrying_busy(|t| handle.connect_vsock(port, t), std::thread::sleep)
+        });
         let (outcome, stdout) = match conn {
             Ok(stream) => {
                 let conn = std::os::unix::net::UnixStream::from(stream.into_owned_fd());
@@ -422,7 +442,7 @@ impl MacosBackend for PlatformBackend {
                     report_from_run(crate::relay_client::run(&conn, deadline, argv));
                 (report.outcome, stdout)
             }
-            Err(_) => (Err(RELAY_CONNECT_FAILED), Vec::new()),
+            Err(e) => (Err(connect_failure(&e)), Vec::new()),
         };
         let report = RelayReport {
             outcome,
@@ -468,6 +488,37 @@ impl MacosBackend for PlatformBackend {
         _argv: &[&[u8]],
     ) -> (RelayReport, Vec<u8>) {
         match *handle {}
+    }
+}
+
+/// 枠が埋まっている（`TooManyInFlight`）間だけ [`RELAY_BUSY_RETRIES`] 回まで待って接続し直す（REPAIR-5・#5382）。
+///
+/// - `connect` には接続の期限を渡す。[`RELAY_CONNECT_TIMEOUT`] から待った分を引いた値
+/// - ほかの失敗・成功はそのまま返す。最後まで埋まっていれば `TooManyInFlight`
+#[cfg(any(target_os = "macos", test))]
+fn connect_retrying_busy<T>(
+    mut connect: impl FnMut(Duration) -> Result<T, VsockConnectError>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, VsockConnectError> {
+    let mut waited = Duration::ZERO;
+    for _ in 0..RELAY_BUSY_RETRIES {
+        match connect(RELAY_CONNECT_TIMEOUT.saturating_sub(waited)) {
+            Err(VsockConnectError::TooManyInFlight { .. }) => {
+                sleep(RELAY_BUSY_RETRY_INTERVAL);
+                waited = waited.saturating_add(RELAY_BUSY_RETRY_INTERVAL);
+            }
+            other => return other,
+        }
+    }
+    connect(RELAY_CONNECT_TIMEOUT.saturating_sub(waited))
+}
+
+/// 接続の失敗を中継の記録の語彙へ写す（枠の枯渇だけを分ける）。
+#[cfg(any(target_os = "macos", test))]
+fn connect_failure(e: &VsockConnectError) -> &'static str {
+    match e {
+        VsockConnectError::TooManyInFlight { .. } => RELAY_CONNECT_BUSY,
+        _ => RELAY_CONNECT_FAILED,
     }
 }
 
@@ -1443,12 +1494,15 @@ fn relay_within<B: MacosBackend>(
 
 /// 中継の失敗のうち、アダプタが Args を送る前に止めたと分かるもの（REPAIR-3）。
 ///
-/// - `no-time`: [`relay_within`] が予算の残りなしで返す。`connect-failed`: [`PlatformBackend`] の relay が
-///   接続できずに返す。接続が無いので Args は届かず、guest-init は Args を 1 枚読み切るまで CLI を起動しない
+/// - `no-time`: [`relay_within`] が予算の残りなしで返す。`connect-failed`・`connect-busy`: [`PlatformBackend`] の
+///   relay が接続できずに返す。接続が無いので Args は届かず、guest-init は Args を 1 枚読み切るまで CLI を起動しない
 /// - 0 以外の終了コードは含めない。ゲストの start は回収に失敗しても元のコードを保ち、ホストはゲストの文言を
 ///   見ないため、回収できたかをコードから見分けられない。`invalid-request` も根拠を持たないため含めない
 fn relay_not_sent(outcome: Result<ExitStatus, &'static str>) -> bool {
-    matches!(outcome, Err(RELAY_NO_TIME | RELAY_CONNECT_FAILED))
+    matches!(
+        outcome,
+        Err(RELAY_NO_TIME | RELAY_CONNECT_FAILED | RELAY_CONNECT_BUSY)
+    )
 }
 
 /// ゲストの終了コード 1〜10 を ERR-2 の語彙へ戻す表（添字 = 終了コード - 1）。
@@ -1483,6 +1537,10 @@ fn relay_to_plugin(outcome: Result<ExitStatus, &'static str>) -> Result<(), Plug
         Err("closed" | "io" | "rejected-spawn" | RELAY_CONNECT_FAILED) => {
             (PluginErrorCode::Unavailable, MSG_RELAY_UNAVAILABLE)
         }
+        Err(RELAY_CONNECT_BUSY) => (
+            PluginErrorCode::ResourceExhausted,
+            MSG_RELAY_SLOTS_EXHAUSTED,
+        ),
         Err(_) => (PluginErrorCode::Internal, MSG_RELAY_FAILED),
     };
     Err(PluginError::new(code, msg))
@@ -2990,6 +3048,88 @@ mod tests {
             );
             assert!(f.0.borrow().stopped.is_empty());
             ok(&mut a, start("a"));
+        }
+
+        /// REPAIR-5・MAC-4・#5382: 枠の枯渇（`connect-busy`）は Args が届いていないため VM を止めず `created` の
+        /// まま残し、`RESOURCE_EXHAUSTED` と作り直しを促す固定文言を返す。
+        #[test]
+        fn repair5_mac4_5382_start_connect_busy_keeps_vm() {
+            let fx = fixture("startbusy");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            f.0.borrow_mut()
+                .relay_replies
+                .push_back(Err("connect-busy"));
+            assert_eq!(
+                err_of(a.handle(start("a"))),
+                (
+                    PluginErrorCode::ResourceExhausted,
+                    "vsock connection slots of the VM are exhausted; delete and re-create the container to recover"
+                        .to_string()
+                )
+            );
+            assert!(f.0.borrow().stopped.is_empty());
+            ok(&mut a, start("a"));
+        }
+
+        /// REPAIR-5・MAC-4・#5382: 枠の枯渇だけを `connect-busy` に分け、ほかの接続の失敗は `connect-failed`。
+        #[test]
+        fn repair5_mac4_5382_connect_failure_vocabulary() {
+            assert_eq!(
+                connect_failure(&VsockConnectError::TooManyInFlight { limit: 8 }),
+                "connect-busy"
+            );
+            assert_eq!(
+                connect_failure(&VsockConnectError::NotRunning),
+                "connect-failed"
+            );
+        }
+
+        /// REPAIR-5・#5382: 枠が埋まっている間だけ 100 ms 間隔で 3 回まで接続し直し、期限から待った分を引く。
+        #[test]
+        fn repair5_5382_busy_retries_then_connects() {
+            let busy = || Err(VsockConnectError::TooManyInFlight { limit: 8 });
+            let mut timeouts = Vec::new();
+            let mut slept = Vec::new();
+            let mut replies = vec![busy(), busy(), Ok(7_u8)].into_iter();
+            let r = connect_retrying_busy(
+                |t| {
+                    timeouts.push(t.as_millis());
+                    replies.next().expect("reply")
+                },
+                |d| slept.push(d.as_millis()),
+            );
+            assert_eq!(r, Ok(7));
+            assert_eq!(timeouts, vec![1000, 900, 800]);
+            assert_eq!(slept, vec![100, 100]);
+        }
+
+        /// REPAIR-5・#5382: 最後まで埋まっていれば 4 回目の `TooManyInFlight` を返す。ほかの失敗は再試行しない。
+        #[test]
+        fn repair5_5382_busy_retries_are_bounded() {
+            let mut timeouts = Vec::new();
+            let mut slept = 0;
+            let r: Result<(), _> = connect_retrying_busy(
+                |t| {
+                    timeouts.push(t.as_millis());
+                    Err(VsockConnectError::TooManyInFlight { limit: 8 })
+                },
+                |_| slept += 1,
+            );
+            assert_eq!(r, Err(VsockConnectError::TooManyInFlight { limit: 8 }));
+            assert_eq!(timeouts, vec![1000, 900, 800, 700]);
+            assert_eq!(slept, 3);
+
+            let mut calls = 0;
+            let r: Result<(), _> = connect_retrying_busy(
+                |_| {
+                    calls += 1;
+                    Err(VsockConnectError::NotRunning)
+                },
+                |_| panic!("must not wait"),
+            );
+            assert_eq!(r, Err(VsockConnectError::NotRunning));
+            assert_eq!(calls, 1);
         }
 
         /// ERR-2・MAC-4・#2281: ゲストの終了コード 1〜10 は ERR-2 の語彙へ戻り、表の外は INTERNAL。

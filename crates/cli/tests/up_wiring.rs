@@ -234,6 +234,37 @@ fn oci7_4638_missing_image_is_not_found_without_side_effects() {
     d.assert_no_side_effects();
 }
 
+/// STACK-1・CLI-1・ERR-1・MVM-1・#2283: Linux で受けない TOML の `isolation` は、イメージの解決（未 pull なら
+/// `NOT_FOUND`）より前に `UNIMPLEMENTED`（8）で断る。値の誤りは TOML の解析で `INVALID_ARGUMENT`（2）。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack1_cli1_2283_toml_isolation_is_rejected_before_any_side_effect() {
+    for value in ["vm", "shared-vm"] {
+        let d = Dirs::new("isolation");
+        let toml = d.write_toml(&format!(
+            "[services.web]\nimage = \"example/none:1\"\nisolation = \"{value}\"\n"
+        ));
+        let (exit, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+        assert_eq!(exit, 8, "{value}: {stderr}");
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            code_line(
+                "UNIMPLEMENTED",
+                "isolation mode is not implemented on this platform"
+            ),
+            "{value}"
+        );
+        d.assert_no_side_effects();
+    }
+    let d = Dirs::new("isolation-bad");
+    let toml = d.write_toml("[services.web]\nimage = \"example/none:1\"\nisolation = \"VM\"\n");
+    let (exit, _, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    assert_eq!(exit, 2, "{stderr}");
+    assert!(stderr.contains("\"code\":\"INVALID_ARGUMENT\""), "{stderr}");
+    d.assert_no_side_effects();
+}
+
 /// STACK-8・#4630・#4638: プロジェクト名は flag ＞ TOML ＞ ディレクトリ名で決まり、不正な値は正規化せずに拒否する。
 /// ディレクトリ名が規則に反し他の段が無ければ `INVALID_ARGUMENT`。flag があればディレクトリ名は見ない。
 #[cfg(target_os = "linux")]

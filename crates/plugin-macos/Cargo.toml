@@ -35,12 +35,23 @@ fandhe-container-io = { path = "../io" }
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
 
+# 保持役の受け入れ試験（tests/keeper_acceptance.rs。MAC-4・CLI-1・#2281）が、試験バイナリを保持役として本番の
+# `vm_keeper::run_main` で動かすための workspace 内 path 依存（外部クレートの追加ではない。試験は macOS 限定）。
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+fandhe-container-supervisor = { path = "../supervisor", features = ["vm-keeper"] }
+
 [[bin]]
 name = "fandhe-container-plugin-macos"
 path = "src/main.rs"
 # lib と bin の rustdoc 出力名の衝突を避ける。
 doc = false
 bench = false
+
+# CLI の実行ファイルから保持役の実プロセスを通す受け入れ試験（MAC-4・CLI-1・#2281）。試験バイナリ自身を
+# 保持役・plugin として写すため単一 main。
+[[test]]
+name = "keeper_acceptance"
+harness = false
 
 # workspace の lint 設定を継承する（ルート Cargo.toml の [workspace.lints]。#1138）。
 [lints]

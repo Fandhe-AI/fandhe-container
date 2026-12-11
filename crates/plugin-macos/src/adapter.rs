@@ -12,8 +12,7 @@
 //!   操作を中継する（MAC-4・#2281）。VM を止めて登録を外すのは delete だけ。`Ping`（TASK-115.5）は `Pong`
 //! - 中継の失敗の扱いは操作ごとに決め、ホストの登録とゲストの状態をずらさない（docs/design/macos-shared-vm.md）
 //! - bundle は共有ルート（[`MacosRuntimeAdapter::with_shares`]）の配下に限り、VM へは bundle のディレクトリだけを共有する（SEC-4）
-//! - 保持役は `--share-root`・`--console-log-dir` つきで plugin を常駐させる。CLI から保持役への中継は未配線で、それまで
-//!   本番の CLI の create は `FAILED_PRECONDITION` で断られる（#2281）
+//! - 保持役は `--share-root`・`--console-log-dir` つきで plugin を常駐させ、macOS の CLI の操作を中継する（MAC-4）
 //! - VM の寿命は本アダプタが持つ（1 コンテナ = 1 VM。保持役との起動契約は後続）
 //! - エラーは `to_plugin_error` が唯一の変換箇所。要求由来の値は固定文言にして反射しない（ERR-1）
 //! - ファイルシステムに触れる処理は作業スレッドへ隔離して期限つきで待つ。期限超過は `TIMEOUT`、作業枠が
@@ -1334,7 +1333,7 @@ fn launch_unconfirmed() -> PluginError {
 ///   見えるのも launch の走査（`SHARE_SCAN_TIMEOUT`）も bundle の下に限る
 /// - 戻り値のパス: 共有ルートのゲスト側マウント先そのもの（bundle がそこへマウントされる）
 /// - エラー: 配下に無い・共有ルートにマウント先が無い・bundle を共有にできない（`INVALID_ARGUMENT`。固定文言）
-/// - bind ソースの書き換え（#2281 の最後の本）では、bind ソースを含む共有を足す必要がある
+/// - bind ソースの書き換え（#5006）では、bind ソースを含む共有を足す必要がある
 fn bundle_share(
     shares: &VirtiofsSharesSpec,
     bundle: &Path,
@@ -1567,7 +1566,7 @@ fn build_spec(
 /// - Error `UNIMPLEMENTED`（`bind mounts are not supported on macOS yet`）: `type` が `bind`、または `options` に `bind` / `rbind`
 /// - Error `UNIMPLEMENTED`（`mount type is not supported`）: それ以外の `type`・`type` なし
 /// - 理由: bind のソースをゲスト側のパスへ書き換える経路が未実装（REPAIR-3・MAC-4）。ホストのパスのまま
-///   中継するとゲストに無いパスを指す。書き換えと受理の試験は共用 VM の最後の本（#2281）で入れる
+///   中継するとゲストに無いパスを指す。書き換えと受理の試験は #5006 で入れる
 /// - `root`: 無ければ `INVALID_ARGUMENT`。`readonly` が true でなければ・`path` が絶対なら `UNIMPLEMENTED`、
 ///   `..` を含めば `INVALID_ARGUMENT`。共有ルートは読み取り専用で、書き込み層と `path` の書き換えの方式は
 ///   未決（#2281 の範囲外。別 issue）。相対の `path` はゲストで bundle からの相対として共有の中で解決される

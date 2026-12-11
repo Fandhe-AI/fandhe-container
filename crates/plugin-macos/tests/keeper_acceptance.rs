@@ -274,12 +274,22 @@ mod mac {
         fs::set_permissions(to, fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 
-    fn read_lines(p: &Path) -> Vec<String> {
-        fs::read_to_string(p)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect()
+    /// ファイルの行。無ければ空、読めなければ `Err`（pid の読み落としを「消えた」と数えないため）。
+    fn read_lines(p: &Path) -> Result<Vec<String>, String> {
+        match fs::read_to_string(p) {
+            Ok(s) => Ok(s.lines().map(str::to_string).collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("read {}: {e}", p.display())),
+        }
+    }
+
+    /// `p` が無いと確かめられたときだけ `true`（読めない・権限の失敗を「無い」と数えない）。
+    fn absent(p: &Path) -> bool {
+        match fs::symlink_metadata(p) {
+            Ok(_) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => panic!("stat {}: {e}", p.display()),
+        }
     }
 
     /// `line` をファイルへ 1 行追記する。
@@ -414,15 +424,15 @@ mod mac {
         }
 
         /// 保持役の pid（追記順）。
-        fn keeper_pids(&self) -> Vec<String> {
+        fn keeper_pids(&self) -> Result<Vec<String>, String> {
             read_lines(&self.top.join(PID_FILE))
         }
 
         /// 保持役と常駐の plugin の pid。
-        fn pids(&self) -> Vec<String> {
-            let mut pids = self.keeper_pids();
-            pids.extend(read_lines(&self.console_dir().join(PID_FILE)));
-            pids
+        fn pids(&self) -> Result<Vec<String>, String> {
+            let mut pids = self.keeper_pids()?;
+            pids.extend(read_lines(&self.console_dir().join(PID_FILE))?);
+            Ok(pids)
         }
 
         fn console_dir(&self) -> PathBuf {
@@ -430,16 +440,47 @@ mod mac {
         }
     }
 
+    const PS: &str = "/bin/ps";
+
     /// `pid` が試験の写した実行ファイル（保持役・plugin）のプロセスなら `true`（pid の再利用で他を止めないため）。
-    /// `ps` を期限内に実行できなければ `Err`（消えたとは数えない）。
-    fn is_ours(pid: &str) -> Result<bool, String> {
-        let mut ps = Command::new("/bin/ps");
-        ps.args(["-p", pid, "-o", "comm="]);
-        let out = crate::reap::output_within(&mut ps, Duration::from_secs(5))
+    /// - `Ok(false)`: 終了コード 0 で別の実行ファイル、または終了コード 1 で出力が空（macOS の ps の「該当なし」）
+    /// - `Err`: 期限切れ・それ以外の終了・stderr あり（照会の失敗。消えたとは数えない。REPAIR-12）
+    fn is_ours(ps: &Path, pid: &str) -> Result<bool, String> {
+        let mut cmd = Command::new(ps);
+        cmd.args(["-p", pid, "-o", "comm="]);
+        let out = crate::reap::output_within(&mut cmd, Duration::from_secs(5))
             .map_err(|e| format!("ps -p {pid}: {e}"))?;
         let comm = String::from_utf8_lossy(&out.stdout);
         let comm = comm.trim_end();
-        Ok(comm.ends_with(KEEPER_FILE) || comm.ends_with(PLUGIN_FILE))
+        match out.status.code() {
+            Some(0) if out.stderr.is_empty() => {
+                Ok(comm.ends_with(KEEPER_FILE) || comm.ends_with(PLUGIN_FILE))
+            }
+            Some(1) if comm.is_empty() && out.stderr.is_empty() => Ok(false),
+            _ => Err(format!(
+                "ps -p {pid}: {:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            )),
+        }
+    }
+
+    /// REPAIR-12: 偽の ps で、照会の失敗（stderr あり・想定外の終了コード）を `Err`、該当なしだけを
+    /// `Ok(false)` に分けることを確かめる。
+    fn check_ps_classification(dir: &Path) {
+        let cases: [(&str, &str, Result<bool, ()>); 4] = [
+            ("ps-gone", "exit 1", Ok(false)),
+            ("ps-fail", "echo 'ps: boom' >&2; exit 1", Err(())),
+            ("ps-code", "exit 2", Err(())),
+            ("ps-ours", &format!("echo /x/{KEEPER_FILE}"), Ok(true)),
+        ];
+        for (name, body, want) in cases {
+            let ps = dir.join(name);
+            fs::write(&ps, format!("#!/bin/sh\n{body}\n")).expect("fake ps");
+            fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).expect("chmod");
+            assert_eq!(is_ours(&ps, "1").map_err(|_| ()), want, "{name}");
+        }
+        println!("keeper_acceptance: ps failure is not counted as gone ok");
     }
 
     impl Fixture {
@@ -447,9 +488,13 @@ mod mac {
         /// （`ps` の失敗は残りに数え、理由を stderr へ出す）。保持役は CLI が切り離して起動するため親の子ではなく、
         /// 試験が止めないと残る。
         fn stop_processes(&self) -> Vec<String> {
-            let pids = self.pids();
+            let pids = match self.pids() {
+                Ok(pids) => pids,
+                Err(e) => return vec![format!("<pid files unreadable: {e}>")],
+            };
+            let ps = Path::new(PS);
             for pid in &pids {
-                if is_ours(pid) == Ok(true) {
+                if is_ours(ps, pid) == Ok(true) {
                     let mut kill = Command::new("/bin/kill");
                     kill.args(["-KILL", pid]);
                     let _ = crate::reap::output_within(&mut kill, Duration::from_secs(5));
@@ -460,7 +505,7 @@ mod mac {
             loop {
                 let mut errors = Vec::new();
                 left.retain(|p| {
-                    is_ours(p).unwrap_or_else(|e| {
+                    is_ours(ps, p).unwrap_or_else(|e| {
                         errors.push(e);
                         true
                     })
@@ -496,6 +541,7 @@ mod mac {
     /// bind を含む create は launch の前に `UNIMPLEMENTED`（終了コード 8）で断られ、ゲストへ何も届かない。
     fn parent(cli: &Path) {
         let fx = Fixture::new(cli);
+        check_ps_classification(&fx.top);
         let b = fx.bundle("c1", CONFIG);
         let share = fx.keeper_dir().join("vm-default-share");
         let line = |status: &str| {
@@ -516,7 +562,7 @@ mod mac {
         assert_eq!(fx.ok(&["delete", "c1"]), "");
         fx.fails(&["state", "c1"], 3, NOT_FOUND);
         assert!(
-            !share.join("c1").exists(),
+            absent(&share.join("c1")),
             "delete must remove the placed bundle"
         );
         println!("keeper_acceptance: lifecycle through the keeper process ok");
@@ -536,13 +582,17 @@ mod mac {
         fx.fails(&["state", "b1"], 3, NOT_FOUND);
         assert_eq!(fx.ok(&["delete", "b1"]), "");
         assert!(
-            !share.join("b1").exists(),
+            absent(&share.join("b1")),
             "delete must remove the kept bundle"
         );
         fx.fails(&["state", "b1"], 3, NOT_FOUND);
         println!("keeper_acceptance: bind mount create rejected ok");
 
-        assert_eq!(fx.keeper_pids().len(), 1, "the keeper must be spawned once");
+        assert_eq!(
+            fx.keeper_pids().map(|p| p.len()),
+            Ok(1),
+            "the keeper must be spawned once"
+        );
         let relays = fs::read_to_string(fx.console_dir().join(RELAY_LOG)).expect("relay log");
         let root = format!("--root {GUEST_STATE_ROOT}");
         let want: Vec<String> = [
@@ -567,10 +617,14 @@ mod mac {
 
         // 保持役は CLI の呼び出しをまたいで常駐し、plugin もその子として生きている。停止は試験の後始末で、
         // 保持役の参照数 0 の猶予での自発的な終了はここでは確かめない（crates/supervisor/tests/vm_keeper.rs）。
-        let pids = fx.pids();
+        let pids = fx.pids().expect("pid files");
         assert_eq!(pids.len(), 2, "one keeper and one resident plugin");
         for pid in &pids {
-            assert_eq!(is_ours(pid), Ok(true), "pid {pid} must still be resident");
+            assert_eq!(
+                is_ours(Path::new(PS), pid),
+                Ok(true),
+                "pid {pid} must still be resident"
+            );
         }
         assert_eq!(
             fx.stop_processes(),

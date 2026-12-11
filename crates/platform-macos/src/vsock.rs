@@ -353,6 +353,37 @@ mod tests {
         assert_eq!(in_flight.count(), 0);
     }
 
+    /// MAC-4・REPAIR-5・#5389: 上限の 4 倍のスレッドが同時に取っても、取れるのはちょうど上限の 8 件。
+    #[test]
+    fn mac4_5389_in_flight_limit_under_concurrent_acquire() {
+        const THREADS: usize = MAX_VSOCK_CONNECTS_IN_FLIGHT * 4;
+        let in_flight = InFlight::default();
+        let start = std::sync::Barrier::new(THREADS);
+        let results: Vec<Result<Permit, VsockConnectError>> = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        in_flight.try_acquire()
+                    })
+                })
+                .collect();
+            calls.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        let (ok, busy): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+        assert_eq!(ok.len(), 8);
+        assert_eq!(busy.len(), THREADS - 8);
+        for e in &busy {
+            assert_eq!(
+                e.as_ref().map(|_| ()),
+                Err(&VsockConnectError::TooManyInFlight { limit: 8 })
+            );
+        }
+        assert_eq!(in_flight.count(), 8);
+        drop(ok);
+        assert_eq!(in_flight.count(), 0);
+    }
+
     /// MAC-4・REPAIR-5: 届いた結果はそのまま返し、送り手が消えたら `CallbackLost`、届かなければ `Timeout`。
     #[test]
     fn mac4_2272_await_outcomes() {

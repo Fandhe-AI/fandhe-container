@@ -665,7 +665,8 @@ where
 ///   経路の判定・ID の照合・vm 用ディレクトリの作成をする。vm 経路と create・delete は `body` の終わりまで持つ
 ///   （vm 用ディレクトリの作成・削除と同じ ID の操作を直列にする）。既定の経路のほかの操作は経路を決めたら放す
 /// - create: `--isolation vm` は vm 用ディレクトリを作って容量 1 の保持役へ、省略・`shared-vm` は既定の保持役へ。
-///   同じ ID がもう一方の経路に在れば `ALREADY_EXISTS`（[`other_isolation`]）で何も作らない
+///   同じ ID がもう一方の経路に在れば `ALREADY_EXISTS`（[`other_isolation`]）で何も作らない。既定の経路は bundle と
+///   所属記録（保持役を起動せずに読む）のどちらかに在れば在るとみなす
 #[expect(
     clippy::too_many_arguments,
     reason = "試験が差し替える口を引数で受ける"
@@ -707,7 +708,10 @@ fn run_with<T: RouteId>(
                 (Some(false), _, Some(_)) => return Err(other_isolation()),
                 (Some(true), Some(id), None) => {
                     let id = ContainerId::new(id)?;
-                    if keeper_bundle::placed(default_client.share_root(), &id)? {
+                    // 登録だけが残った ID（既定の delete の片付けの失敗）も既定の経路に在るとみなす。記録を読めなければ断る。
+                    if keeper_bundle::placed(default_client.share_root(), &id)?
+                        || default_client.recorded(&id)?
+                    {
                         return Err(other_isolation());
                     }
                     vm = Some(make_vm_dir(&locks, id.as_str())?);
@@ -4115,6 +4119,47 @@ mod tests {
                 dir.join(VM_ID_FILE_NAME).is_file(),
                 "the vm directory is kept"
             );
+            assert!(!scene.marker().exists(), "no keeper is spawned");
+        }
+
+        /// 既定の保持役の所属記録に登録だけが残った ID（bundle は無い）への vm の create は、保持役を起こさず
+        /// `ALREADY_EXISTS` で断る。記録を読めなければ `FAILED_PRECONDITION` で断る（MAC-4・#5437）。
+        #[test]
+        fn mac4_5437_vm_create_refuses_an_id_left_registered_by_default() {
+            use fandhe_container_supervisor::vm_keeper::members::{self, Generation};
+            use std::os::unix::fs::PermissionsExt as _;
+            let scene = Scene::new("vmmix3");
+            let record = scene.share().parent().expect("keeper dir").to_path_buf();
+            let generation = Generation::random().expect("generation");
+            members::store(&record, [(generation, &cid("c1"))].into_iter()).expect("store");
+            let b = scene.bundle(CONFIG);
+            let b_arg = b.to_str().expect("utf-8");
+            let argv = ["create", "--isolation", "vm", "--bundle", b_arg, "c1"];
+            let CliExit::Runtime(e) = scene.run(&argv) else {
+                panic!("an id left registered must be refused");
+            };
+            assert_eq!(
+                (e.op(), e.code(), e.message()),
+                (
+                    LifecycleOp::Create,
+                    ErrorCode::AlreadyExists,
+                    other_isolation().message()
+                )
+            );
+            assert!(!scene.dir.join("s").join(VM_DIRS_NAME).exists());
+            assert!(!scene.marker().exists(), "no keeper is spawned");
+
+            let file = std::fs::read_dir(&record)
+                .expect("keeper dir")
+                .map(|e| e.expect("entry").path())
+                .find(|p| p.extension().is_some_and(|x| x == "members"))
+                .expect("members file");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+            let CliExit::Runtime(e) = scene.run(&argv) else {
+                panic!("an unreadable record must be refused");
+            };
+            assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+            assert!(!scene.dir.join("s").join(VM_DIRS_NAME).exists());
             assert!(!scene.marker().exists(), "no keeper is spawned");
         }
 

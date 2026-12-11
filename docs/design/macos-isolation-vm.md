@@ -34,10 +34,12 @@ bundle の検証 → plugin の検証と死活確認
 ```
 
 - 混在の照合: 同じ ID がもう一方の経路に在れば、create は何も作らずに `ALREADY_EXISTS`（終了コード 4）で断る
-  - `--isolation vm`: 既定の共有ルートに bundle が置かれていれば断る
+  - `--isolation vm`: 既定の共有ルートに bundle が置かれているか、既定の保持役の所属記録（`vm-keeper-default.members`）に
+    その ID の行が在れば断る。所属記録は保持役を起こさずに読むので、登録だけが残った ID（既定の delete が
+    `cleanup left the registration behind` で終わった後）も保持役が止まっていても見つかる。記録を読めなければ
+    `FAILED_PRECONDITION`（終了コード 5）で断る。登録だけが残った ID は、既定の経路でもう一度 delete して登録を外してから vm で作る
   - 既定・`--isolation shared-vm`: vm 用ディレクトリが在れば断る
-  - 照合しないもの: 既定の保持役に登録だけが残った ID（既定の delete が `cleanup left the registration behind` で
-    終わった後）と、大文字小文字だけ違う ID。前者は既定の経路でもう一度 delete して登録を外してから vm で作る（#5451）
+  - 照合しないもの: 大文字小文字だけ違う ID（#5451）
 - vm の操作（`start`・`stop`・`kill`・`state`・`delete`）と両経路の `create`・`delete` は、同じ IdLock を本体の終わりまで持つ。
   vm の delete の片付け中に来た create・start は vm 用ディレクトリに触らず `TIMEOUT` で返る
 - 保持役は IdLock を取らないため、待ちは輪にならない。持つ間の保持役との通信はそれぞれ期限つき

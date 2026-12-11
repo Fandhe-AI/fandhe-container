@@ -675,7 +675,8 @@ mod mac {
 
     /// MAC-4・CLI-1・#5437: `--isolation vm` の create は容量 1 の保持役を ID ごとの vm 用ディレクトリに起動し、
     /// start・state・stop・delete もそこへ中継する。delete は保持役の終了を待って vm 用ディレクトリを消す。
-    /// 同じ ID をもう一方の経路で create すると `ALREADY_EXISTS`（終了コード 4）で断り、何も作らない。
+    /// 同じ ID をもう一方の経路で create すると `ALREADY_EXISTS`（終了コード 4）で断り、何も作らない。既定の保持役に
+    /// 登録だけが残った ID（bundle は無い）も同じ。
     fn vm_isolation(fx: &Fixture) {
         let b = fx.bundle("v1", CONFIG);
         let b_arg = b.to_str().expect("utf-8");
@@ -744,6 +745,31 @@ mod mac {
             "the capacity 1 keeper and its plugin end with the last delete"
         );
         println!("keeper_acceptance: vm isolation lifecycle ok");
+
+        // 既定の delete が bundle を消した後に登録の解除で失敗した状態（登録だけが残る）を、保持役の SIGKILL と
+        // bundle の削除で作る。止まった保持役の所属記録から読み、vm の create を断る。
+        let r = fx.bundle("r1", CONFIG);
+        let r_arg = r.to_str().expect("utf-8");
+        assert_eq!(fx.ok(&["create", "--bundle", r_arg, "r1"]), "");
+        assert_eq!(fx.stop_processes(), Vec::<String>::new());
+        fs::remove_dir_all(fx.keeper_dir().join("vm-default-share/r1")).expect("remove bundle");
+        let spawned = fx.keeper_pids().expect("pid files").len();
+        fx.fails(
+            &["create", "--isolation", "vm", "--bundle", r_arg, "r1"],
+            4,
+            OTHER_ISOLATION,
+        );
+        assert_eq!(
+            vm_dirs(fx),
+            Vec::<PathBuf>::new(),
+            "no vm directory is made"
+        );
+        assert_eq!(
+            fx.keeper_pids().expect("pid files").len(),
+            spawned,
+            "no keeper is spawned"
+        );
+        println!("keeper_acceptance: id left registered refused ok");
 
         let m = fx.bundle("m1", CONFIG);
         let m_arg = m.to_str().expect("utf-8");

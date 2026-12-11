@@ -54,6 +54,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub struct KeeperClient {
     socket: PathBuf,
     share: PathBuf,
+    dir: PathBuf,
 }
 
 impl KeeperClient {
@@ -62,7 +63,16 @@ impl KeeperClient {
         let dir = RuntimeDir::ensure_under(base).map_err(from_plugin)?;
         let socket = dir.socket_path(SOCKET_NAME).map_err(from_plugin)?;
         let share = dir.path().join(super::backend::SHARE_DIR_NAME);
-        Ok(Self { socket, share })
+        Ok(Self {
+            socket,
+            share,
+            dir: dir.path().to_path_buf(),
+        })
+    }
+
+    /// 所属記録に `id` の行が在るか（[`super::members::recorded`]。保持役を起動せず、止まっていても読める）。
+    pub fn recorded(&self, id: &ContainerId) -> Result<bool, TraitError> {
+        super::members::recorded(&self.dir, id)
     }
 
     /// plugin-macos へ渡す共有ルート（保持役が起動時に 0700 で作る。中身の検証は使う側が行う）。

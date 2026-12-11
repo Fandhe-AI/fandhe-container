@@ -106,6 +106,21 @@ pub fn load(
     dir: &Path,
     current: Generation,
 ) -> Result<HashMap<ContainerId, Generation>, TraitError> {
+    read(dir, Some(current))
+}
+
+/// 記録に `id` の行が在るか（世代は問わない。いまの VM と失われた VM の両方）。保持役が止まっていても読める。
+///
+/// - 前提: 同じ ID の登録・解除と並ばない（呼び出し元が ID ごとのロックを持つ）。書き込みは rename で置き換わる
+/// - エラー: [`load`] と同じ検査で読めなければ `FAILED_PRECONDITION`
+pub fn recorded(dir: &Path, id: &ContainerId) -> Result<bool, TraitError> {
+    read(dir, None).map(|m| m.contains_key(id))
+}
+
+fn read(
+    dir: &Path,
+    current: Option<Generation>,
+) -> Result<HashMap<ContainerId, Generation>, TraitError> {
     let path = dir.join(MEMBERS_FILE_NAME);
     let file = match OpenOptions::new()
         .read(true)
@@ -128,7 +143,7 @@ pub fn load(
     parse(&text, current).ok_or_else(unreadable)
 }
 
-fn parse(text: &str, current: Generation) -> Option<HashMap<ContainerId, Generation>> {
+fn parse(text: &str, current: Option<Generation>) -> Option<HashMap<ContainerId, Generation>> {
     if u64::try_from(text.len()).ok()? > MAX_FILE_BYTES || !text.ends_with('\n') {
         return None;
     }
@@ -141,7 +156,7 @@ fn parse(text: &str, current: Generation) -> Option<HashMap<ContainerId, Generat
         let (generation, id) = line.split_once(' ')?;
         let generation = Generation::parse(generation)?;
         let id = ContainerId::new(id).ok()?;
-        if generation == current || out.len() >= MAX_CONTAINERS {
+        if Some(generation) == current || out.len() >= MAX_CONTAINERS {
             return None;
         }
         if out.insert(id, generation).is_some() {
@@ -219,6 +234,24 @@ mod tests {
 
     const G1: Generation = Generation([0x11; GENERATION_LEN]);
     const G2: Generation = Generation([0xab; GENERATION_LEN]);
+
+    #[test]
+    fn mac4_5437_recorded_finds_ids_of_any_generation_without_the_keeper() {
+        let (_g, d) = dir("recorded");
+        assert_eq!(recorded(&d, &id("a")), Ok(false));
+        let (a, b) = (id("a"), id("b"));
+        store(&d, [(G1, &a), (G2, &b)].into_iter()).expect("store");
+        assert_eq!(recorded(&d, &a), Ok(true));
+        assert_eq!(recorded(&d, &b), Ok(true));
+        assert_eq!(recorded(&d, &id("A")), Ok(false));
+        std::fs::set_permissions(
+            d.join(MEMBERS_FILE_NAME),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .expect("chmod");
+        let e = recorded(&d, &a).expect_err("loose mode");
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+    }
 
     #[test]
     fn mac4_2279_store_writes_exact_lines_and_load_reads_them_back() {

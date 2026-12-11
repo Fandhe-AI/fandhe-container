@@ -687,8 +687,6 @@ pub(crate) struct Core {
     drop_requested: bool,
     /// 破棄時の停止を要求した回数（`DROP_STOP_MAX_ATTEMPTS` で打ち切る）。
     drop_stop_attempts: u32,
-    /// vsock 接続の枠。停止・再起動・破棄でも戻さない（限界は `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT`）。
-    vsock_in_flight: crate::vsock::InFlight,
 }
 
 // macOS 限定の `Vm` だけが使う内部項目。他 OS ではテストからのみ参照されるため、この項目に限り dead_code を許容する。
@@ -700,13 +698,7 @@ impl Core {
             sink,
             drop_requested: false,
             drop_stop_attempts: 0,
-            vsock_in_flight: crate::vsock::InFlight::default(),
         }
-    }
-
-    /// vsock 接続の枠の数え役（`Driver` と共有する）。
-    pub(crate) fn vsock_in_flight(&self) -> crate::vsock::InFlight {
-        self.vsock_in_flight.clone()
     }
 
     /// VM キュー上で要求を受け付ける。`allowed` は `canStart` / `canStop`、`actual` は VZ の実状態。

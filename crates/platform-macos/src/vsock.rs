@@ -11,8 +11,9 @@
 //!   中継の側（plugin-macos の `adapter`）は数回だけ再試行して `RESOURCE_EXHAUSTED` を返し、VM は止めない。
 //! - 実機で未確認（REPAIR-3）: 待ち受けなしのときに完了の block が解放されるか・接続 fd の意味論は #2282 で記録する。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::vm::{MAX_OP_TIMEOUT, MIN_OP_TIMEOUT};
@@ -156,23 +157,18 @@ pub(crate) fn validate_timeout(timeout: Duration) -> Result<(), VsockConnectErro
     })
 }
 
-/// 待ちの枠を数える（VM ごとに 1 つ。`Core` が持ち、`Driver` が複製を持つ）。
+/// 待ちの枠を数える（VM ごとに 1 つ。`Driver` が作り、`Permit` が複製を持つ）。
 // macOS 限定の `Vm::connect_vsock` だけが枠を取る。他 OS ではテストからのみ参照されるため、この項目に限り dead_code を許容する。
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) struct InFlight(Arc<Mutex<usize>>);
+pub(crate) struct InFlight(Arc<AtomicUsize>);
 
 /// 待ちの枠 1 つ。キューへ積む closure、続けて VZ へ渡す完了の block が持ち、drop で枠を返す。
 // macOS 限定の `Vm::connect_vsock` だけが使う内部項目。他 OS ではテストからのみ参照されるため、この項目に限り dead_code を許容する。
 #[derive(Debug)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct Permit {
-    counter: Arc<Mutex<usize>>,
-}
-
-fn lock_count(m: &Mutex<usize>) -> std::sync::MutexGuard<'_, usize> {
-    // 毒化しても数は壊れないため、中身をそのまま使う（VZ の block 内で panic させない）。
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    counter: Arc<AtomicUsize>,
 }
 
 // macOS 限定の `Vm::connect_vsock` だけが使う内部項目。他 OS ではテストからのみ参照されるため、この項目に限り dead_code を許容する。
@@ -180,13 +176,21 @@ fn lock_count(m: &Mutex<usize>) -> std::sync::MutexGuard<'_, usize> {
 impl InFlight {
     /// 上限未満なら枠を取る。上限なら `TooManyInFlight`。
     pub(crate) fn try_acquire(&self) -> Result<Permit, VsockConnectError> {
-        let mut c = lock_count(&self.0);
-        if *c >= MAX_VSOCK_CONNECTS_IN_FLIGHT {
-            return Err(VsockConnectError::TooManyInFlight {
-                limit: MAX_VSOCK_CONNECTS_IN_FLIGHT,
-            });
+        let mut c = self.0.load(Ordering::Acquire);
+        loop {
+            if c >= MAX_VSOCK_CONNECTS_IN_FLIGHT {
+                return Err(VsockConnectError::TooManyInFlight {
+                    limit: MAX_VSOCK_CONNECTS_IN_FLIGHT,
+                });
+            }
+            match self
+                .0
+                .compare_exchange_weak(c, c + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(now) => c = now,
+            }
         }
-        *c += 1;
         Ok(Permit {
             counter: Arc::clone(&self.0),
         })
@@ -194,14 +198,14 @@ impl InFlight {
 
     #[cfg(test)]
     pub(crate) fn count(&self) -> usize {
-        *lock_count(&self.0)
+        self.0.load(Ordering::Acquire)
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut c = lock_count(&self.counter);
-        *c = c.saturating_sub(1);
+        // 取った枠だけを返すため 0 からは減らない。
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -350,6 +354,37 @@ mod tests {
         drop(again);
         assert_eq!(in_flight.count(), 7);
         drop(permits);
+        assert_eq!(in_flight.count(), 0);
+    }
+
+    /// MAC-4・REPAIR-5・#5389: 上限の 4 倍のスレッドが同時に取っても、取れるのはちょうど上限の 8 件。
+    #[test]
+    fn mac4_5389_in_flight_limit_under_concurrent_acquire() {
+        const THREADS: usize = MAX_VSOCK_CONNECTS_IN_FLIGHT * 4;
+        let in_flight = InFlight::default();
+        let start = std::sync::Barrier::new(THREADS);
+        let results: Vec<Result<Permit, VsockConnectError>> = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        in_flight.try_acquire()
+                    })
+                })
+                .collect();
+            calls.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        let (ok, busy): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+        assert_eq!(ok.len(), 8);
+        assert_eq!(busy.len(), THREADS - 8);
+        for e in &busy {
+            assert_eq!(
+                e.as_ref().map(|_| ()),
+                Err(&VsockConnectError::TooManyInFlight { limit: 8 })
+            );
+        }
+        assert_eq!(in_flight.count(), 8);
+        drop(ok);
         assert_eq!(in_flight.count(), 0);
     }
 

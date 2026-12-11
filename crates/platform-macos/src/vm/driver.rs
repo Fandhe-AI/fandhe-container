@@ -119,6 +119,8 @@ pub(crate) struct Driver {
     host: Box<dyn VmQueue>,
     core: Arc<Mutex<Core>>,
     timeouts: OpTimeouts,
+    /// vsock 接続の枠。`Driver` は VM ごとに 1 つのため、停止・再起動・破棄でも戻さない
+    /// （限界は `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT`）。
     vsock_in_flight: vsock::InFlight,
 }
 
@@ -131,12 +133,11 @@ impl Driver {
         core: Arc<Mutex<Core>>,
         timeouts: OpTimeouts,
     ) -> Driver {
-        let vsock_in_flight = lock(&core).vsock_in_flight();
         Driver {
             host,
             core,
             timeouts,
-            vsock_in_flight,
+            vsock_in_flight: vsock::InFlight::default(),
         }
     }
 

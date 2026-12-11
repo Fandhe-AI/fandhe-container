@@ -107,6 +107,11 @@ impl Dirs {
 
     /// `up` を実行し (終了コード, stdout, stderr) を返す。
     fn up(&self, file: &Path, extra: &[&str]) -> (i32, String, String) {
+        self.up_env(file, extra, &[])
+    }
+
+    /// [`Dirs::up`] に環境変数 `envs` を足して起動する。
+    fn up_env(&self, file: &Path, extra: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
         let out = output_bounded(
             Command::new(env!("CARGO_BIN_EXE_fandhe-container"))
                 .arg("--root")
@@ -116,7 +121,8 @@ impl Dirs {
                 .arg(file)
                 .arg("--image-root")
                 .arg(&self.images)
-                .args(extra),
+                .args(extra)
+                .envs(envs.iter().copied()),
         );
         (
             out.status.code().unwrap_or(-1),
@@ -234,8 +240,9 @@ fn oci7_4638_missing_image_is_not_found_without_side_effects() {
     d.assert_no_side_effects();
 }
 
-/// STACK-1・CLI-1・ERR-1・MVM-1・#2283: Linux で受けない TOML の `isolation` は、イメージの解決（未 pull なら
-/// `NOT_FOUND`）より前に `UNIMPLEMENTED`（8）で断る。値の誤りは TOML の解析で `INVALID_ARGUMENT`（2）。
+/// STACK-1・CLI-1・ERR-1・MVM-1・WIN-1・#2283・#5439: Linux で受けない TOML の `isolation` は、イメージの解決
+/// （未 pull なら `NOT_FOUND`）より前に `UNIMPLEMENTED`（8）で断る。Windows ホストからの中継の印があれば
+/// `shared-vm` は省略時と同じく解決まで進む。値の誤りは TOML の解析で `INVALID_ARGUMENT`（2）。
 #[cfg(target_os = "linux")]
 #[test]
 fn stack1_cli1_2283_toml_isolation_is_rejected_before_any_side_effect() {
@@ -254,6 +261,25 @@ fn stack1_cli1_2283_toml_isolation_is_rejected_before_any_side_effect() {
                 "isolation mode is not implemented on this platform"
             ),
             "{value}"
+        );
+        d.assert_no_side_effects();
+    }
+    // WIN-1・#5439: Windows ホストからの中継の印があれば `shared-vm` は省略時と同じ段（イメージの解決の
+    // `NOT_FOUND`）まで進み、`vm` は印があっても 8。
+    for (value, exit_want, code) in [("shared-vm", 3, "NOT_FOUND"), ("vm", 8, "UNIMPLEMENTED")] {
+        let d = Dirs::new("isolation-relayed");
+        let toml = d.write_toml(&format!(
+            "[services.web]\nimage = \"example/none:1\"\nisolation = \"{value}\"\n"
+        ));
+        let (exit, _, stderr) = d.up_env(
+            &toml,
+            &["--project-name", "shop"],
+            &[("FANDHE_CONTAINER_INTERNAL_WINDOWS_HOST_RELAY", "1")],
+        );
+        assert_eq!(exit, exit_want, "{value}: {stderr}");
+        assert!(
+            stderr.contains(&format!("\"code\":\"{code}\"")),
+            "{value}: {stderr}"
         );
         d.assert_no_side_effects();
     }

@@ -38,7 +38,7 @@ pub use owner_lock::{
     MSG_OWNER_LOCK_BUSY, OWNER_LOCK_TIMEOUT, OwnerLock, lock_owner, lock_owner_with_recorder,
 };
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -280,6 +280,23 @@ impl<'a> RelayInterrupt<'a> {
 /// `CreateProcessW` のコマンドラインの上限（終端の NUL を含む UTF-16 の文字数）。
 const MAX_COMMAND_LINE: usize = 32767;
 
+/// ゲストの cli へ「Windows ホストからの中継」と知らせる内部用の印（値は `1`。WIN-1・#5439）。
+///
+/// 読み手は crates/cli の `commands/isolation.rs`（`shared-vm` を既定と同じ意味で受ける）。権限の判断には使わない。
+pub const WINDOWS_HOST_RELAY_ENV: &str = "FANDHE_CONTAINER_INTERNAL_WINDOWS_HOST_RELAY";
+
+/// 印を足した `WSLENV`。既存の値は前に残す（`/u`: Win32 から WSL を起動するときだけ渡す）。
+fn relay_wslenv(existing: Option<&OsStr>) -> OsString {
+    let mut v = OsString::new();
+    if let Some(e) = existing.filter(|e| !e.is_empty()) {
+        v.push(e);
+        v.push(":");
+    }
+    v.push(WINDOWS_HOST_RELAY_ENV);
+    v.push("/u");
+    v
+}
+
 /// ゲストへ中継する引数を検証し、`&str` の列で返す（WIN-1・ERR-1）。
 ///
 /// - 受けるのは空でない ASCII の可視文字（0x21〜0x7E）のうち `"` を除いたものだけ
@@ -363,6 +380,7 @@ fn quoted_arg_len(a: &str) -> usize {
 /// - エラー: 引数・コマンドライン長・`timeout`（1ms〜[`MAX_RELAY_TIMEOUT`]）の不正は `INVALID_ARGUMENT`、
 ///   期限切れは子孫を回収して `TIMEOUT`
 /// - 割り込みの猶予は持たない（[`exec_in_guest_with_recorder`] で [`RelayInterrupt`] を渡す）
+/// - ゲストへ [`WINDOWS_HOST_RELAY_ENV`] を `WSLENV` 経由で渡す
 pub fn exec_in_guest(
     distro: &DistroName,
     guest_exe: &str,
@@ -433,7 +451,12 @@ pub(crate) fn exec_in_guest_with_program(
     let mut argv = vec!["-d", distro.as_str(), "--exec", guest_exe];
     argv.extend(args);
     check_command_line(program, &argv)?;
-    run::run_inherit(program, &argv, timeout, interrupt)
+    let wslenv = relay_wslenv(std::env::var_os("WSLENV").as_deref());
+    let envs = [
+        (OsStr::new(WINDOWS_HOST_RELAY_ENV), OsStr::new("1")),
+        (OsStr::new("WSLENV"), wslenv.as_os_str()),
+    ];
+    run::run_inherit(program, &argv, &envs, timeout, interrupt)
 }
 
 /// [`query_guest`] の stdout・stderr の上限バイト数（REPAIR-5）。
@@ -787,6 +810,18 @@ pub fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WIN-1・#5439: 印は既存の `WSLENV` の後ろに `/u` つきで足す。空・未設定なら印だけ。
+    #[test]
+    fn win1_5439_relay_wslenv_keeps_existing_entries() {
+        let mark = format!("{WINDOWS_HOST_RELAY_ENV}/u");
+        assert_eq!(relay_wslenv(None), OsString::from(&mark));
+        assert_eq!(relay_wslenv(Some(OsStr::new(""))), OsString::from(&mark));
+        assert_eq!(
+            relay_wslenv(Some(OsStr::new("FOO/p:BAR"))),
+            OsString::from(format!("FOO/p:BAR:{mark}"))
+        );
+    }
 
     /// WIN-1・ERR-1: 引用符・バックスラッシュ・空白・空の引数は std のエスケープ後の長さで数える。
     #[test]

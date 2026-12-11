@@ -9,6 +9,7 @@
 //! 割り当ててから再開する（[`ProcessTree`]）。これで `wsl.exe` が先に終了した後もパイプを継承した
 //! 子孫を終了でき、読み取りスレッドは EOF で必ず終わる（REPAIR-5）。
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -372,7 +373,7 @@ fn run_capture_in(
     }
 }
 
-/// `program` を `args` で起動し、標準入出力を継承したまま終了を待つ（起動役の中継。WIN-1・REPAIR-5）。
+/// `program` を `args` で起動し、標準入出力と環境を継承したまま（`envs` は足す）終了を待つ（起動役の中継。WIN-1・REPAIR-5）。
 ///
 /// - 戻り値: 子の終了コード（Windows 以外でシグナルによる終了は `None`）
 /// - エラー: 期限が表せない `timeout` は起動せず `INVALID_ARGUMENT`。過ぎたら子孫ごと終了・回収して `TIMEOUT`
@@ -382,6 +383,7 @@ fn run_capture_in(
 pub(super) fn run_inherit(
     program: &Path,
     args: &[&str],
+    envs: &[(&OsStr, &OsStr)],
     timeout: Duration,
     interrupt: Option<super::RelayInterrupt<'_>>,
 ) -> Result<Option<i32>, Wsl2Error> {
@@ -392,7 +394,7 @@ pub(super) fn run_inherit(
         ));
     };
     let mut cmd = Command::new(program);
-    cmd.args(args);
+    cmd.args(args).envs(envs.iter().copied());
     ProcessTree::prepare(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| spawn_error(&e))?;
     let tree = match ProcessTree::attach(&child) {
@@ -614,8 +616,14 @@ mod tests {
     /// REPAIR-5: `Instant` に足せない期限は起動せずに `INVALID_ARGUMENT`（panic しない）。
     #[test]
     fn repair5_4674_run_inherit_rejects_unrepresentable_timeout() {
-        let e =
-            run_inherit(Path::new("/nonexistent/wsl.exe"), &[], Duration::MAX, None).unwrap_err();
+        let e = run_inherit(
+            Path::new("/nonexistent/wsl.exe"),
+            &[],
+            &[],
+            Duration::MAX,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument);
     }
 }

@@ -27,7 +27,8 @@ use fandhe_container_platform_windows::wsl2::test_support::{
 };
 use fandhe_container_platform_windows::wsl2::{
     DistroName, GuestOutput, LaunchRequest, MAX_RELAY_TIMEOUT, MSG_OWNER_LOCK_BUSY, MountError,
-    MountName, OwnerId, RelayInterrupt, Wsl2Error, Wsl2ErrorCode, Wsl2Status, wsl_exe_path,
+    MountName, OwnerId, RelayInterrupt, WINDOWS_HOST_RELAY_ENV, Wsl2Error, Wsl2ErrorCode,
+    Wsl2Status, wsl_exe_path,
 };
 use fandhe_container_platform_windows::wslconfig::{self, WslConfig};
 use fandhe_container_plugin_windows::{
@@ -156,6 +157,13 @@ fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
             ExitCode::SUCCESS
         }
         ["exit", n] => ExitCode::from(n.parse::<u8>().expect("exit code")),
+        // 中継が wsl.exe へ渡した印と `WSLENV` を写す（#5439）。
+        ["env"] => {
+            for k in [WINDOWS_HOST_RELAY_ENV, "WSLENV"] {
+                println!("{k}={}", std::env::var(k).unwrap_or_default());
+            }
+            ExitCode::SUCCESS
+        }
         // 共有の場面: 受けた引数を写し、`guest-exit` の終了コード（無ければ 0）で終わる（`--root` は写さない）。
         [sub @ ("create" | "delete"), items @ ..] | ["--root", _, sub @ "delete", items @ ..] => {
             println!("{sub}");
@@ -601,6 +609,29 @@ fn driver() {
     );
     assert!(!r.stderr.contains("hello") && !r.stderr.contains("%PATH%"));
     println!("relay: argument round trip ok");
+
+    // ゲストの cli への印（WIN-1・#5439）。既存の `WSLENV` は消さず後ろに足す。
+    for (tag, before, want) in [
+        ("env-none", None, String::new()),
+        ("env-kept", Some("FOO/p:BAR"), "FOO/p:BAR:".to_owned()),
+    ] {
+        let mut cmd = runner_cmd(&fake, "10000", &["env"]);
+        cmd.env_remove(WINDOWS_HOST_RELAY_ENV);
+        match before {
+            Some(v) => cmd.env("WSLENV", v),
+            None => cmd.env_remove("WSLENV"),
+        };
+        let r = run_child(&mut cmd, &root, tag, "");
+        assert_eq!(
+            (r.code, r.stdout),
+            (
+                Some(0),
+                format!("{WINDOWS_HOST_RELAY_ENV}=1\nWSLENV={want}{WINDOWS_HOST_RELAY_ENV}/u\n")
+            ),
+            "{tag}"
+        );
+    }
+    println!("relay: guest marker in WSLENV ok");
 
     // ゲストの終了コードの写し（ERR-2）。表の最大の期限でも同じ。0 以外でも中継は成功として記録する。
     for (code, timeout) in [(0, "10000"), (3, "10000"), (255, "10000"), (3, "max")] {

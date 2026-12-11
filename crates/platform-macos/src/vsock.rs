@@ -8,7 +8,7 @@
 //!   待ちの枠（[`MAX_VSOCK_CONNECTS_IN_FLIGHT`]）で数え続け、無制限には溜めない。
 //! - 限界: 枠は VM の停止・再起動でも戻さない（VZ が持つ block の解放を確かめられないため）。完了しない要求が
 //!   上限まで溜まると、プロセスを起動し直すまでその VM の vsock 接続は `TooManyInFlight` で失敗する。
-//!   解放を確かめてから枠を戻す作りは #5382。
+//!   中継の側（plugin-macos の `adapter`）は数回だけ再試行して `RESOURCE_EXHAUSTED` を返し、VM は止めない。
 //! - 実機で未確認（REPAIR-3）: 待ち受けなしのときに完了の block が解放されるか・接続 fd の意味論は #2282 で記録する。
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -25,7 +25,7 @@ pub const DEFAULT_VSOCK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 数えるのは、待ち中の呼び出し・VM キューに積まれた要求の closure・VZ が持つ完了の block の合計。
 /// 枠は closure が VZ へ出さずに終わるか、block が呼ばれるか解放されると返る。期限切れでは返さない。
 /// VM の停止・再起動・破棄でも戻さない（block の解放を確かめずに戻すと、停止のたびに上限件数ずつ積み増せる）。
-/// 完了しない要求が上限まで溜まると、プロセスを起動し直すまで `TooManyInFlight` が続く（解放の確認は #5382）。
+/// 完了しない要求が上限まで溜まると、プロセスを起動し直すまで `TooManyInFlight` が続く（解放の確認は #2282）。
 pub const MAX_VSOCK_CONNECTS_IN_FLIGHT: usize = 8;
 
 /// 予約値 `VMADDR_PORT_ANY`（接続先に使えない）。
@@ -68,7 +68,7 @@ pub enum VsockConnectError {
     NotRunning,
     /// 枠（[`MAX_VSOCK_CONNECTS_IN_FLIGHT`]）が尽きている。VZ が完了を返さない要求も数える。
     /// 取消の API が無いため、VM の停止・再起動でも戻らない。戻るのは遅れた完了か block の解放、
-    /// またはプロセスの起動し直し（解放の確認は #5382）。
+    /// またはプロセスの起動し直し（解放の確認は #2282）。
     TooManyInFlight { limit: usize },
     /// 期限内に完了しなかった（ゲストが待ち受けていない場合を含む）。
     Timeout { port: u32, after: Duration },

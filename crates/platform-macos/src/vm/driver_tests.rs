@@ -372,7 +372,7 @@ mod vsock {
     }
 
     /// REPAIR-5・MAC-4・ERR-1・#5239: VZ が完了を返さない要求は期限切れの後も枠を持ち、上限で `TooManyInFlight`。
-    /// 停止・再起動でも枠は戻らず、同じ固定のエラーが続く（block の解放を確かめずに戻さない。#5382）。
+    /// 停止・再起動でも枠は戻らず、同じ固定のエラーが続く（block の解放を確かめずに戻さない。#2282）。
     /// 溜まった block が解放されて初めて接続できる。
     #[test]
     fn repair5_5239_driver_vsock_held_blocks_keep_slots_across_stop_and_restart() {

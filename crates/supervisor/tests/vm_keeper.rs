@@ -3,7 +3,8 @@
 //! 保持役の本体は unix の共通実装で、PR の CI（ubuntu）でも回せるよう、試験バイナリ自身を `--vm-keeper-child` で再実行して
 //! 子（保持役）の役にする（VM の起動・停止を印のファイルへ記録する偽の `VmLifecycle`。`<印>.nostart` があれば起動に、
 //! `<印>.lose` があれば死活確認に、`<印>.stopfail` があれば停止に失敗する。`<印>.withlog` があれば子は本番と同じく
-//! 回転ログを差し込んでから、`<印>.presink` があれば stderr の sink を使ってから `run` を呼ぶ）。
+//! 回転ログを差し込んでから、`<印>.presink` があれば stderr の sink を使ってから `run` を呼ぶ。`<印>.single` があれば
+//! 容量 1 で動く）。
 //! macOS では main の `platform-ci` で回る。
 //! 実機（macOS）での「CLI 終了後も保持役が生き続ける」確認は #2282（人間担当）。
 //!
@@ -28,6 +29,8 @@
 //!   起動役の要求は実行しない（`abandoned`。#2281・#5345）
 //! - N: 中継の実行中に猶予が過ぎると、待ち行列の中継は実行せず `UNAVAILABLE` を返し、実行中の 1 件が終わってから VM を
 //!   止める（#2281）
+//! - O: 容量 1 の保持役が 2 個目の登録を `CapacityExceeded` で断り、最後の解除で猶予を待たずに VM を 1 回止めて終わる
+//!   （socket 削除・ロック解放。#5437）
 //!
 //! 全体の watchdog（別スレッド）が期限を超えたら `WATCHDOG EXPIRED` と終了コード 124 で失敗する。
 
@@ -190,7 +193,10 @@ mod unix {
         let Some(grace) = grace_ms.parse::<u64>().ok().map(Duration::from_millis) else {
             return ExitCode::from(2);
         };
-        let config = match KeeperConfig::new(grace) {
+        let single = Path::new(marker).with_extension("single").exists();
+        let config = match KeeperConfig::new(grace)
+            .and_then(|c| if single { c.with_capacity(1) } else { Ok(c) })
+        {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("vm_keeper child: {e}");
@@ -531,6 +537,43 @@ mod unix {
         let stops = std::fs::read_to_string(&marker).map_err(|e| format!("marker: {e}"))?;
         check(stops == "start\nstop\n", || format!("vm marker {stops:?}"))?;
         println!("vm_keeper: idle grace exit stops vm once and releases socket and lock");
+        Ok(())
+    }
+
+    fn scenario_o() -> Res {
+        let s = scratch("o");
+        let marker = s.join("marker");
+        File::create(marker.with_extension("single")).map_err(|e| e.to_string())?;
+        let dir = runtime_dir(&s)?;
+        let mut k = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k")?;
+        let client = KeeperClient::new(&s).map_err(te)?;
+        let pid = wait_ready(&client, Duration::from_secs(10))?;
+        let r = client.register(&id("c1")?).map_err(te)?;
+        check(
+            (r.reason, r.refcount, r.keeper_pid) == (Reason::Ok, 1, pid),
+            || format!("register c1 -> {r:?}"),
+        )?;
+        let r = client.register(&id("c2")?).map_err(te)?;
+        check(
+            (r.reason, r.refcount) == (Reason::CapacityExceeded, 1),
+            || format!("second register -> {r:?}"),
+        )?;
+        let r = client.unregister(&id("c1")?).map_err(te)?;
+        check((r.reason, r.refcount) == (Reason::Ok, 0), || {
+            format!("unregister c1 -> {r:?}")
+        })?;
+        // 猶予（20 秒）の半分より前に終わる。
+        let st = wait_exit(&mut k.child, Duration::from_millis(DEFAULT_GRACE_MS / 2))?;
+        check(st.code() == Some(0), || {
+            format!("exit {st:?}, stderr {:?}", k.stderr_text())
+        })?;
+        check(!dir.join(SOCKET_FILE).exists(), || {
+            "socket must be removed".into()
+        })?;
+        KeeperLock::try_acquire(&dir).map_err(te)?;
+        let stops = std::fs::read_to_string(&marker).map_err(|e| format!("marker: {e}"))?;
+        check(stops == "start\nstop\n", || format!("vm marker {stops:?}"))?;
+        println!("vm_keeper: capacity one keeper stops vm on last unregister without grace");
         Ok(())
     }
 
@@ -1052,7 +1095,7 @@ mod unix {
             eprintln!("WATCHDOG EXPIRED: vm_keeper did not finish within {WATCHDOG:?}");
             std::process::exit(124);
         });
-        let scenarios: [(&str, Scenario); 14] = [
+        let scenarios: [(&str, Scenario); 15] = [
             ("A", scenario_a),
             ("B", scenario_b),
             ("C", scenario_c),
@@ -1067,6 +1110,7 @@ mod unix {
             ("L", scenario_l),
             ("M", scenario_m),
             ("N", scenario_n),
+            ("O", scenario_o),
         ];
         for (name, f) in scenarios {
             if let Err(e) = f() {

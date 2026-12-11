@@ -6,8 +6,9 @@
 //!
 //! 猶予は「参照数が 0 になった時点（起動直後を含む）から `grace` 経過」で、その間に登録が来れば取り消す。
 //! 終了を決めた後（[`Registry::should_exit`] が真を返した後）は新規の登録を受けない（`ShuttingDown`）。
-//! 失われた VM のコンテナ（起動時に読んだ所属記録の行）も上限 [`MAX_CONTAINERS`] に数える。delete（解除）で記録から
+//! 失われた VM のコンテナ（起動時に読んだ所属記録の行）も上限（既定 [`MAX_CONTAINERS`]）に数える。delete（解除）で記録から
 //! 外れるまで枠を占め、参照数（猶予の判定）には数えない。
+//! 上限 1（オプション方式。[`Registry::with_capacity`]）では、解除で登録簿が空になると猶予を待たずに終了を決める。
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -50,6 +51,7 @@ pub struct Registry {
     /// 失われた VM のコンテナ（ID → 所属していた世代）。
     lost: HashMap<ContainerId, Generation>,
     grace: Duration,
+    capacity: usize,
     /// 参照数が 0 になった時刻。参照数が 1 以上なら `None`。
     idle_since: Option<Instant>,
     shutting_down: bool,
@@ -71,9 +73,15 @@ impl Registry {
             ids: HashSet::new(),
             lost,
             grace,
+            capacity: MAX_CONTAINERS,
             idle_since: Some(start),
             shutting_down: false,
         }
+    }
+
+    /// 上限を変える（呼び出し元が 1〜[`MAX_CONTAINERS`] に検証済み。`KeeperConfig::with_capacity`）。
+    pub fn with_capacity(self, capacity: usize) -> Self {
+        Self { capacity, ..self }
     }
 
     /// 現在の参照数。
@@ -89,7 +97,7 @@ impl Registry {
         if self.ids.contains(&id) || self.lost.contains_key(&id) {
             return Err(Reject::AlreadyRegistered);
         }
-        if self.ids.len() + self.lost.len() >= MAX_CONTAINERS {
+        if self.ids.len() + self.lost.len() >= self.capacity {
             return Err(Reject::CapacityExceeded);
         }
         self.ids.insert(id);
@@ -98,16 +106,17 @@ impl Registry {
     }
 
     /// 登録を外す。失われた VM のコンテナは記録から外すだけ。参照数が 0 になったら `now` から猶予を数える。
+    /// 上限 1 では、外して登録簿が空になれば終了を決める（1 コンテナ = 1 VM の VM はコンテナと一緒に止める）。
     pub fn unregister(&mut self, id: &ContainerId, now: Instant) -> Result<(), Reject> {
-        if !self.ids.remove(id) {
-            return self
-                .lost
-                .remove(id)
-                .map(|_| ())
-                .ok_or(Reject::NotRegistered);
+        if self.ids.remove(id) {
+            if self.ids.is_empty() {
+                self.idle_since = Some(now);
+            }
+        } else if self.lost.remove(id).is_none() {
+            return Err(Reject::NotRegistered);
         }
-        if self.ids.is_empty() {
-            self.idle_since = Some(now);
+        if self.capacity == 1 && self.ids.is_empty() && self.lost.is_empty() {
+            self.shutting_down = true;
         }
         Ok(())
     }
@@ -282,5 +291,43 @@ mod tests {
         // 失われた VM のコンテナだけなら猶予で終わる（参照数に数えない）。
         let mut idle = Registry::with_lost(GRACE, t0, lost_of(&["l2"]));
         assert!(idle.should_exit(t0 + GRACE));
+    }
+
+    /// MAC-4・#5437: 上限 1 は 2 個目を断り、解除で空になると猶予を待たずに終了を決める。起動直後の猶予は保つ。
+    #[test]
+    fn mac4_5437_capacity_one_exits_on_last_unregister() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(GRACE, t0).with_capacity(1);
+        assert!(!r.should_exit(t0 + Duration::from_secs(29)));
+        r.register(id("a")).expect("register");
+        assert_eq!(r.register(id("b")), Err(Reject::CapacityExceeded));
+        assert_eq!(r.unregister(&id("zzz"), t0), Err(Reject::NotRegistered));
+        assert!(!r.should_exit(t0 + Duration::from_secs(3600)));
+        r.unregister(&id("a"), t0).expect("unregister");
+        assert!(r.should_exit(t0));
+        assert_eq!(r.register(id("b")), Err(Reject::ShuttingDown));
+    }
+
+    /// MAC-4・#5437: 上限 1 で失われた VM のコンテナは枠を占め、delete で外すと猶予を待たずに終了を決める。
+    #[test]
+    fn mac4_5437_capacity_one_lost_container_holds_slot_until_deleted() {
+        let t0 = Instant::now();
+        let mut r = Registry::with_lost(GRACE, t0, lost_of(&["l1"])).with_capacity(1);
+        assert_eq!(r.register(id("a")), Err(Reject::CapacityExceeded));
+        assert!(!r.should_exit(t0));
+        r.unregister(&id("l1"), t0).expect("delete lost");
+        assert!(r.should_exit(t0));
+    }
+
+    /// MAC-4・#5437: 既定の上限（64）では最後の解除の後も猶予を待つ（オプション方式の即時終了が既定へ漏れない）。
+    #[test]
+    fn mac4_5437_default_capacity_keeps_grace_after_last_unregister() {
+        let t0 = Instant::now();
+        let mut r = Registry::with_lost(GRACE, t0, lost_of(&["l1"]));
+        r.register(id("a")).expect("register");
+        r.unregister(&id("a"), t0).expect("unregister");
+        r.unregister(&id("l1"), t0).expect("delete lost");
+        assert!(!r.should_exit(t0 + Duration::from_secs(29)));
+        assert!(r.should_exit(t0 + GRACE));
     }
 }

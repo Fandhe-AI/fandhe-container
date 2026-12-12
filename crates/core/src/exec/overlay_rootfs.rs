@@ -55,7 +55,12 @@ fn mount_overlay_rootfs_verified(
     for p in [rootfs, layers.lower, layers.upper, layers.work] {
         validate_rootfs_path(p)?;
     }
-    let pin = |p: &Path| pin_rootfs(p).map(|pinned| pinned.dir);
+    // pin_rootfs は既定の段（MountProc）で返すので、この段へ付け替える（ERR-1・SEC-4）。
+    let pin = |p: &Path| {
+        pin_rootfs(p)
+            .map(|pinned| pinned.dir)
+            .map_err(|e| e.at_stage(STAGE))
+    };
     let lower = pin(layers.lower)?;
     let upper = pin(layers.upper)?;
     let work = pin(layers.work)?;
@@ -271,6 +276,25 @@ mod tests {
             noexec: false,
         };
         check_mounted_top(true, OVERLAY, flags(all), none).unwrap();
+    }
+
+    /// ERR-1・SEC-4: 層や rootfs を固定できない失敗は PrepareRootfs の段で返す（MountProc にしない）。
+    #[test]
+    fn err1_5395_pin_failure_is_reported_at_prepare_rootfs() {
+        let missing = Path::new("/nonexistent-5395");
+        // 検査を通る実在のディレクトリ（`/` は host root として先に拒否される）。
+        let dir = Path::new("/tmp");
+        for (rootfs, lower) in [(dir, missing), (missing, dir)] {
+            let layers = OverlayLayerPaths {
+                lower,
+                upper: dir,
+                work: dir,
+            };
+            let err = mount_overlay_rootfs_verified(rootfs, &layers).unwrap_err();
+            assert_eq!(err.stage, IsolationStage::PrepareRootfs, "{err:?}");
+            let v = err.violation.as_ref().expect("violation record");
+            assert_eq!(v.reason.as_str(), "rootfs_missing");
+        }
     }
 
     /// CORE-1: establish の証跡と一致しない呼び出し（PID 1 でない）は、層を開く前に拒否する。

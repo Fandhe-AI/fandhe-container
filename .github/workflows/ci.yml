@@ -2124,8 +2124,9 @@ jobs:
             --select '^(test [A-Za-z0-9_:]+ \.\.\. |ok: sec1_2823)' --min 2 --summary
 
       # sec1_5395_overlay_rootfs_real（`crates/core/src/exec/overlay_rootfs.rs` の lib 内試験。OCI-2・SEC-1・SEC-5・#5395）:
-      # 共有下位層の overlay を rootfs へ組み立て、nosuid・noexec が lower と upper の OR になること・copy-up・upper が overlayfs
-      # 上のときと work に中身があるときの拒否を、非特権 user + mount namespace の実マウントで確かめる。上で緩和した sysctl と
+      # 共有下位層の overlay を rootfs へ組み立て、nosuid・noexec が lower と upper の OR になること・copy-up・xattr の試し書きの
+      # 属性が残らないこと・upper が overlayfs 上・work に中身あり・upper が user.* xattr 非対応（ramfs）のときの拒否を、
+      # 非特権 user + mount namespace の実マウントで確かめる。上で緩和した sysctl と
       # sec1_2536 のステップのビルドを使い回す。結果行と内側の成功行を check-success-lines.sh が試験ソースから導出して照合する。
       - name: sec1_5395_overlay_rootfs_real の実行（実機前提テスト・--ignored。OCI-2・SEC-1・SEC-5・#5395）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'

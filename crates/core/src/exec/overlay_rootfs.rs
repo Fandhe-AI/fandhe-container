@@ -5,13 +5,11 @@
 //! 組み立て後の rootfs は `prepare_rootfs` が通常どおり自己 bind・`nodev`・procfs を載せる。
 //!
 //! 残る穴（REPAIR-3）:
-//! - upper の FS に `user.*` xattr が無いと、カーネルは警告だけで overlay を作る（opaque・redirect が使えず、下位層にある
-//!   ディレクトリの削除と作り直しが壊れる）。事前検査には xattr の syscall のラッパーが要り、本モジュールでは入れていない
 //! - `index=off` のため、同じ upper・work を使う生きた overlay があってもカーネルは警告だけで通す。restart で前の
 //!   overlay の superblock が残っている窓（ns の fd・渡された fd・切り離したマウント）は呼び出し側が閉じる
 //!   （docs/design/shared-rootfs-overlay.md「restart の窓」）
 
-use std::ffi::OsString;
+use std::ffi::{CStr, OsString};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::path::Path;
 
@@ -67,6 +65,7 @@ fn mount_overlay_rootfs_verified(
     let target = pin(rootfs)?;
 
     check_upper_fs(sys::fs_type(upper.as_fd()).map_err(|e| sys_err(e, "fstatfs(upper)"))?)?;
+    check_upper_user_xattr(&upper)?;
     check_work_entries(&dir_entry_names(&work)?)?;
     let flags = overlay_flags(
         sys::mount_flags(lower.as_fd()).map_err(|e| sys_err(e, "fstatfs(lower)"))?,
@@ -112,6 +111,32 @@ fn check_upper_fs(upper_fs_type: i64) -> Result<(), ExecError> {
         ));
     }
     Ok(())
+}
+
+/// upper の試し書きに使う属性名（書けたら直後に消す。消せなければエラーで返す）。
+const XATTR_PROBE: &CStr = c"user.fandhe.overlay-probe";
+
+/// upper の FS が `user.*` xattr を書けることを試し書きで確かめる（work は同じ FS なので upper で足りる）。
+/// 非対応でもカーネルは警告だけで rw の overlay を作り、opaque・redirect が効かず下位層のディレクトリの
+/// 削除と作り直しが壊れるため、マウントの前に拒む（`userxattr`。OCI-2・SEC-5）。
+fn check_upper_user_xattr(upper: &OwnedFd) -> Result<(), ExecError> {
+    // pin の fd は O_PATH で xattr を書けないので、同じ inode を開き直す（ディレクトリは pin_rootfs が確認済み）。
+    let dir =
+        sys::reopen_pinned_read_nonblock(upper.as_fd()).map_err(|e| sys_err(e, "open(upper)"))?;
+    sys::set_user_xattr(dir.as_fd(), XATTR_PROBE, b"1").map_err(xattr_probe_error)?;
+    // set は原子的で、失敗なら何も残らない。ここで消せなければ残るので、成功扱いにせずエラーで返す。
+    sys::remove_user_xattr(dir.as_fd(), XATTR_PROBE)
+        .map_err(|e| sys_err(e, "fremovexattr(upper probe)"))
+}
+
+/// 試し書きの失敗の写し。非対応（`EOPNOTSUPP`）は理由の分かる `FailedPrecondition`、ほかは errno のまま。
+fn xattr_probe_error(e: sys::SysError) -> ExecError {
+    if e == sys::SysError::Os(sys::EOPNOTSUPP) {
+        return precondition(
+            "the overlay upper filesystem does not support user.* extended attributes",
+        );
+    }
+    sys_err(e, "fsetxattr(upper probe)")
 }
 
 /// work は空か、前回の overlay が作った `work` だけを持つこと（カーネルが作り直す）。ほかの中身は、
@@ -297,6 +322,49 @@ mod tests {
         }
     }
 
+    /// OCI-2: xattr の試し書きの非対応は理由の分かる FailedPrecondition、ほかの errno はそのまま写す。
+    #[test]
+    fn oci2_5395_xattr_probe_error_mapping() {
+        let err = xattr_probe_error(sys::SysError::Os(sys::EOPNOTSUPP));
+        assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
+        assert_eq!(err.stage, IsolationStage::PrepareRootfs);
+        assert_eq!(
+            err.message,
+            "the overlay upper filesystem does not support user.* extended attributes"
+        );
+        let err = xattr_probe_error(sys::SysError::Os(sys::EACCES));
+        assert_eq!(err.code, ErrorCode::PermissionDenied, "{err:?}");
+        assert!(
+            err.message.starts_with("fsetxattr(upper probe) failed"),
+            "{err:?}"
+        );
+    }
+
+    /// OCI-2・SEC-5: 対応する FS では試し書きが通り、属性は残らない。`user.` 以外の名前はラッパーが拒む。
+    /// 一時領域の FS が `user.*` xattr に対応すること（ext4・Linux 6.6 以降の tmpfs）を前提にする。
+    #[test]
+    fn oci2_5395_upper_xattr_probe_leaves_no_attribute() {
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-overlay-xattr",
+            std::time::Duration::from_secs(10),
+        );
+        let pinned = pin_rootfs(scratch.path()).unwrap().dir;
+        check_upper_user_xattr(&pinned).unwrap();
+        let dir = sys::reopen_pinned_read_nonblock(pinned.as_fd()).unwrap();
+        assert_eq!(
+            sys::remove_user_xattr(dir.as_fd(), XATTR_PROBE),
+            Err(sys::SysError::Os(libc::ENODATA))
+        );
+        assert_eq!(
+            sys::set_user_xattr(dir.as_fd(), c"trusted.fandhe-probe", b"1"),
+            Err(sys::SysError::Os(sys::EINVAL))
+        );
+        assert_eq!(
+            sys::remove_user_xattr(dir.as_fd(), c"security.fandhe-probe"),
+            Err(sys::SysError::Os(sys::EINVAL))
+        );
+    }
+
     /// CORE-1: establish の証跡と一致しない呼び出し（PID 1 でない）は、層を開く前に拒否する。
     #[test]
     fn core1_5395_overlay_rejects_caller_that_is_not_pid1() {
@@ -333,7 +401,7 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
-    #[ignore = "real-machine test: needs Linux 5.11+, util-linux unshare and unprivileged user namespaces. OCI-2/SEC-1/SEC-5"]
+    #[ignore = "real-machine test: needs Linux 6.6+ (user xattrs on tmpfs), util-linux unshare and mount, and unprivileged user namespaces. OCI-2/SEC-1/SEC-5"]
     fn sec1_5395_overlay_rootfs_real() {
         const INNER_ENV: &str = "FANDHE_OVERLAY_ROOTFS_INNER";
         if std::env::var_os(INNER_ENV).is_some() {
@@ -393,7 +461,7 @@ mod tests {
             "inner overlay rootfs test did not run"
         );
         println!(
-            "ok: sec1_5395_overlay_rootfs_real noexec from lower, copy-up, upper on overlayfs and dirty work rejected"
+            "ok: sec1_5395_overlay_rootfs_real noexec from lower, copy-up, xattr probe removed, upper on overlayfs, dirty work and upper without user xattr rejected"
         );
     }
 
@@ -453,6 +521,12 @@ mod tests {
             std::fs::read_to_string(lower_fs.join("a")).unwrap(),
             "lower"
         );
+        // 試し書きの属性は upper に残らない。
+        let upper_rd = sys::reopen_pinned_read_nonblock(open(&upper).as_fd()).unwrap();
+        assert_eq!(
+            sys::remove_user_xattr(upper_rd.as_fd(), XATTR_PROBE),
+            Err(sys::SysError::Os(libc::ENODATA))
+        );
 
         // B: upper が overlayfs（A の rootfs）の中なら、マウントの前に拒否する。
         let (upper_b, work_b, root_b) = (mk("root/up"), mk("root/wk"), mk("root_b"));
@@ -483,6 +557,34 @@ mod tests {
         assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
         assert_ne!(
             sys::fs_type(open(&root_c).as_fd()).unwrap(),
+            sys::OVERLAYFS_SUPER_MAGIC
+        );
+
+        // D: upper の FS が user.* xattr に非対応（ramfs）なら、マウントの前に明示エラーで拒否する。
+        let (ram, root_d) = (mk("ramfs"), mk("root_d"));
+        let st = std::process::Command::new("mount")
+            .args(["-t", "ramfs", "ramfs"])
+            .arg(&ram)
+            .status()
+            .expect("spawn mount (util-linux required)");
+        assert!(st.success(), "mount ramfs: {st:?}");
+        let (upper_d, work_d) = (mk("ramfs/upper"), mk("ramfs/work"));
+        let err = mount_overlay_rootfs_verified(
+            &root_d,
+            &OverlayLayerPaths {
+                lower: &lower_fs,
+                upper: &upper_d,
+                work: &work_d,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
+        assert!(
+            err.message.contains("user.* extended attributes"),
+            "{err:?}"
+        );
+        assert_ne!(
+            sys::fs_type(open(&root_d).as_fd()).unwrap(),
             sys::OVERLAYFS_SUPER_MAGIC
         );
 

@@ -912,8 +912,17 @@ mod imp {
     /// pull ディレクトリの子を消すために使う（OCI-7・SEC-1・#2694）。下降は 1 コンポーネントずつ
     /// `RESOLVE_NO_SYMLINKS` で開き、深さと走査回数に上限がある（`remove_at` を参照）。
     pub(crate) fn remove_name_tree(dirfd: BorrowedFd<'_>, name: &OsStr) -> Result<(), OciError> {
+        remove_name_tree_checked(dirfd, name, &|| Ok(()))
+    }
+
+    /// `remove_name_tree` に確認点 `check`（期限。エントリ 1 件を消す前に呼ぶ）を足した版。`Err` ならそこで止まる。
+    pub(crate) fn remove_name_tree_checked(
+        dirfd: BorrowedFd<'_>,
+        name: &OsStr,
+        check: &dyn Fn() -> Result<(), OciError>,
+    ) -> Result<(), OciError> {
         let mut buf = vec![0u8; DIRENT_BUF_LEN];
-        remove_at(at::openat2, dirfd, name, 0, &mut buf, &|| Ok(()))
+        remove_at(at::openat2, dirfd, name, 0, &mut buf, check)
     }
 
     /// 所有者の rwx が欠けるディレクトリは権限を戻す（中身を消せるように）。
@@ -1506,14 +1515,14 @@ mod imp {
 }
 
 pub use imp::ExtractRoot;
+pub(super) use imp::{
+    AnchorHooks, AnchoredRoot, map_at_err, remove_path_tree, remove_path_tree_checked,
+};
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(crate) use imp::remove_name_tree;
-pub(super) use imp::{
-    AnchorHooks, AnchoredRoot, map_at_err, remove_path_tree, remove_path_tree_checked,
-};
+pub(crate) use imp::{remove_name_tree, remove_name_tree_checked};
 #[cfg(all(
     test,
     target_os = "linux",

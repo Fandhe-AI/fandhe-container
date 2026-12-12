@@ -77,6 +77,8 @@ pub mod pod_network;
 #[cfg(unix)]
 pub mod record_readoption;
 #[cfg(unix)]
+pub mod rootfs_reclaim;
+#[cfg(unix)]
 pub mod server;
 pub mod shim;
 #[cfg(unix)]

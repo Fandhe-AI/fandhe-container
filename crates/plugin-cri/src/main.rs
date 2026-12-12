@@ -253,6 +253,8 @@ fn serve(
             );
         }
     }
+    // 参照の無い展開済み rootfs の回収は、起動前の関門をすべて通った後に受付と並行で走らせる（OCI-7・SEC-5・#5395）。
+    let rootfs_reclaim = backends.startup_rootfs_reclaim_job();
     if let Some(code) = stop_at_startup_boundary() {
         return code;
     }
@@ -429,6 +431,9 @@ fn serve(
     let audit = None;
     let op_stats_sink_for_loop = op_stats_sink.clone();
     let result = rt.block_on(async {
+        if let Some(job) = rootfs_reclaim {
+            drop(tokio::task::spawn_blocking(job));
+        }
         // 前回までに残ったコンテナログを 1 回だけ回収する（サーブの開始は待たせない。監査 relay は作成済みで、単一スレッド前提を壊さない。#2760）。
         drop(tokio::task::spawn_blocking(move || {
             // コンテナログ → supervisor ログの順に、1 つの期限の枠を共有して走査する（#4342）。

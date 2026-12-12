@@ -645,6 +645,15 @@ mod imp {
             crate::layer::remove_name_tree(self.0.as_fd(), OsStr::new(name))
         }
 
+        /// `remove_child_tree` に確認点 `check`（エントリ 1 件を消す前に呼ぶ）を足した版。
+        pub(crate) fn remove_child_tree_checked(
+            &self,
+            name: &str,
+            check: &dyn Fn() -> Result<(), OciError>,
+        ) -> Result<(), OciError> {
+            crate::layer::remove_name_tree_checked(self.0.as_fd(), OsStr::new(name), check)
+        }
+
         /// 直下の名前を 1 件ずつ返す（`.` と `..` は除く）。呼ぶたびに新しい open file description を開く
         /// （dup はファイル位置を共有し、2 回目以降の走査が空になる）。件数の上限判定は呼び出し側が行う。
         pub(crate) fn entries(&self) -> io::Result<Entries> {
@@ -1113,6 +1122,15 @@ mod imp {
         /// 直下の名前を木ごと消す（symlink は辿らず、ディレクトリ以外は `remove_file`。無ければ成功）。
         pub(crate) fn remove_child_tree(&self, name: &str) -> Result<(), OciError> {
             crate::whiteout::remove_tree_nofollow(&self.0.join(name))
+        }
+
+        /// `remove_child_tree` に確認点 `check`（エントリ 1 件を消す前に呼ぶ）を足した版。
+        pub(crate) fn remove_child_tree_checked(
+            &self,
+            name: &str,
+            check: &dyn Fn() -> Result<(), OciError>,
+        ) -> Result<(), OciError> {
+            crate::whiteout::remove_tree_nofollow_checked(&self.0.join(name), check)
         }
 
         /// 直下の名前を 1 件ずつ返す（`.` と `..` は除く）。

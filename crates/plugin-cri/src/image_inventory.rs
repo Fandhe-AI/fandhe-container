@@ -12,7 +12,9 @@
 //!   rename 後のディレクトリ fsync の失敗は永続側が新しい内容なので、メモリも揃えたうえで `Io` を返す。`commit_with` の doc）
 //! - `remove` は対象の image ID を参照するコンテナがあれば `ImageStoreError::InUse` を返し記録を外さない
 //!   （`register_container_ref` と同じ `@lock` の下で原子的。タグだけの参照は数えず、確定前の参照は数える）。
-//!   該当が無ければファイルを書かない（冪等）。blob・rootfs には触れない（回収は #471 系）
+//!   該当が無ければファイルを書かない（冪等）。blob には触れない（回収は #471 系）
+//! - 記録を外せたら、排他区間の外で参照の無い展開済み rootfs を回収する（[`PersistentImageStore::with_rootfs_reclaim`]。
+//!   展開設定が未確定なら回収しない。失敗はログだけで `remove` の結果は変えない。[`crate::rootfs_reclaim`]。#5395）
 //! - `InUse` のときは [`PersistentImageStore::with_ref_reconcile`] で渡した状態ストアで参照を照合し、状態が無いと確かめた
 //!   参照を外せたら 1 回だけ再試行する（排他区間の外。`crate::image_refs::reconcile_refs`）
 //!
@@ -35,8 +37,8 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use fandhe_container_core::traits::StateStore;
 use fandhe_container_cri::error::CriError;
@@ -47,6 +49,7 @@ use fandhe_container_cri::image_service::{
 use fandhe_container_oci::image_management::ImageStore as OciImageStore;
 use fandhe_container_oci::image_management::{ContainerRefId, ReferenceTable};
 use fandhe_container_oci::instrument::OciOpRecorder;
+use fandhe_container_oci::layer::extract::ExtractOptions;
 use fandhe_container_oci::reference::Digest;
 
 /// 記録ファイル名（oci の `blobs/`・`staging/` の走査と `STALE_TMP_PREFIXES` に当たらないよう `@` で始める）。
@@ -70,6 +73,8 @@ pub struct PersistentImageStore {
     view: Mutex<View>,
     /// `RemoveImage` の拒否時に参照を照合する状態ストア（`None` なら照合しない）。
     state: Option<Arc<dyn StateStore>>,
+    /// `remove` の後の rootfs の回収に使う展開設定（`None` なら回収しない）。
+    rootfs_reclaim: Option<Arc<OnceLock<ExtractOptions>>>,
 }
 
 impl std::fmt::Debug for PersistentImageStore {
@@ -115,6 +120,7 @@ impl PersistentImageStore {
             oci,
             view: Mutex::new(view),
             state: None,
+            rootfs_reclaim: None,
         })
     }
 
@@ -125,6 +131,33 @@ impl PersistentImageStore {
     pub fn with_ref_reconcile(mut self, state: Arc<dyn StateStore>) -> Self {
         self.state = Some(state);
         self
+    }
+
+    /// `remove` で記録を外せたとき、参照の無い展開済み rootfs を回収するようにする（OCI-7・SEC-5・#5395）。
+    ///
+    /// `options` は pull・create と同じ展開設定（範囲写像なら user namespace の helper で消す）。満たされる前は回収しない。
+    #[must_use]
+    pub fn with_rootfs_reclaim(mut self, options: Arc<OnceLock<ExtractOptions>>) -> Self {
+        self.rootfs_reclaim = Some(options);
+        self
+    }
+
+    /// 記録を外せた後の回収（排他区間の外。結果はログだけ）。
+    fn reclaim_after(
+        &self,
+        r: Result<RemoveOutcome, ImageStoreError>,
+    ) -> Result<RemoveOutcome, ImageStoreError> {
+        if let (Ok(RemoveOutcome::Removed { .. }), Some(opts)) =
+            (&r, self.rootfs_reclaim.as_ref().and_then(|o| o.get()))
+        {
+            crate::rootfs_reclaim::reclaim_and_log(
+                &self.oci,
+                opts,
+                crate::rootfs_reclaim::REMOVE_IMAGE_RECLAIM_BUDGET,
+                "remove_image",
+            );
+        }
+        r
     }
 
     fn ready(&self) -> Result<Arc<InMemoryImageStore>, ImageStoreError> {
@@ -149,7 +182,7 @@ impl ImageStore for PersistentImageStore {
     }
 
     fn remove(&self, reference: &str) -> Result<RemoveOutcome, ImageStoreError> {
-        self.remove_with(reference, None, PRODUCTION_OPS)
+        self.reclaim_after(self.remove_with(reference, None, PRODUCTION_OPS))
     }
 
     fn remove_resolving(
@@ -157,7 +190,7 @@ impl ImageStore for PersistentImageStore {
         reference: &str,
         canonical: Option<&str>,
     ) -> Result<RemoveOutcome, ImageStoreError> {
-        self.remove_with(reference, canonical, PRODUCTION_OPS)
+        self.reclaim_after(self.remove_with(reference, canonical, PRODUCTION_OPS))
     }
 }
 

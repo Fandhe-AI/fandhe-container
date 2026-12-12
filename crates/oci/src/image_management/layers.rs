@@ -287,3 +287,106 @@ impl ImageStore {
         parse_image_config_rootfs(&body)
     }
 }
+
+// `ImageStore` は非 unix で開けない（#4333）ため unix に限る。
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::io::Write as _;
+
+    use sha2::{Digest as _, Sha256};
+
+    use super::*;
+    use crate::image_management::{ManifestComposition, PullPublishRequest};
+
+    const TAR: &str = "application/vnd.oci.image.layer.v1.tar";
+    const TAR_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+
+    fn sha(body: &[u8]) -> Digest {
+        let hex: String = Sha256::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Digest::parse(&format!("sha256:{hex}")).expect("digest")
+    }
+
+    /// 2 層（3 バイトの tar・5 バイトの tar+gzip）と diff_ids の config を pull の経路で登録し、manifest を返す。
+    fn seed(store: &ImageStore, diff_ids: &[Digest]) -> Digest {
+        let ids: Vec<String> = diff_ids
+            .iter()
+            .map(|d| format!("\"{}\"", d.as_str()))
+            .collect();
+        let config = format!(
+            r#"{{"rootfs":{{"type":"layers","diff_ids":[{}]}}}}"#,
+            ids.join(",")
+        );
+        let mut s = store.begin_pull_generated().expect("pull");
+        for body in [config.as_bytes(), b"abc", b"defgh"] {
+            let d = sha(body);
+            let mut w = s.open_staged_blob(&d).expect("writer");
+            w.write_all(body).expect("write");
+            w.commit().expect("commit");
+            s.verify_staged_blob(&d, 1 << 20).expect("verify");
+        }
+        let comp =
+            ManifestComposition::new(sha(config.as_bytes()), vec![sha(b"abc"), sha(b"defgh")])
+                .expect("comp")
+                .with_layer_media_types(vec![TAR.to_owned(), TAR_GZIP.to_owned()])
+                .expect("media types");
+        let manifest = sha(b"manifest");
+        s.publish(PullPublishRequest::new(manifest.clone(), comp))
+            .expect("publish");
+        manifest
+    }
+
+    /// OCI-7・OCI-1・#5395: descriptor は manifest の並びで digest・mediaType・blob の大きさを持ち、
+    /// `rootfs()` の diff_ids と同じ位置で対応する。
+    #[test]
+    fn oci7_oci1_5395_layer_descriptors_match_inventory_order_and_sizes() {
+        let root = crate::test_root::test_root("fc-oci-layers", "desc");
+        let store = ImageStore::open(&root).expect("open");
+        let diff_ids = vec![sha(b"diff-0"), sha(b"diff-1")];
+        let layers = store
+            .image_layers(&seed(&store, &diff_ids))
+            .expect("layers");
+        let got = store.layer_descriptors(&layers).expect("descriptors");
+        let want = vec![
+            Descriptor {
+                media_type: TAR.to_owned(),
+                digest: sha(b"abc"),
+                size: 3,
+                platform: None,
+            },
+            Descriptor {
+                media_type: TAR_GZIP.to_owned(),
+                digest: sha(b"defgh"),
+                size: 5,
+                platform: None,
+            },
+        ];
+        assert_eq!(got, want);
+        assert_eq!(layers.rootfs().diff_ids(), diff_ids.as_slice());
+    }
+
+    /// OCI-7・#5395: 在庫にある層の blob が消えていれば `NotFound` で、descriptor 列を返さない。
+    #[test]
+    fn oci7_5395_layer_descriptors_missing_blob_is_not_found() {
+        let root = crate::test_root::test_root("fc-oci-layers", "missing");
+        let store = ImageStore::open(&root).expect("open");
+        let layers = store
+            .image_layers(&seed(&store, &[sha(b"diff-0"), sha(b"diff-1")]))
+            .expect("layers");
+        fs::remove_file(layers.layers()[1].blob_path()).expect("remove blob");
+        let e = store.layer_descriptors(&layers).unwrap_err();
+        assert_eq!(e.code(), OciErrorCode::NotFound);
+    }
+
+    /// OCI-7・#5395: 在庫に無い manifest は `NotFound` で、descriptor の入力（層の一覧）を作らない。
+    #[test]
+    fn oci7_5395_image_layers_unknown_manifest_is_not_found() {
+        let root = crate::test_root::test_root("fc-oci-layers", "unknown");
+        let store = ImageStore::open(&root).expect("open");
+        let e = store.image_layers(&sha(b"absent")).unwrap_err();
+        assert_eq!(e.code(), OciErrorCode::NotFound);
+    }
+}

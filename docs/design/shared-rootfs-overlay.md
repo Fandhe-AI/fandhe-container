@@ -126,7 +126,8 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - 上位層のファイルシステムは `user.*` の xattr と d_type を要る。上位層が overlay の上にある（入れ子）場合は、カーネルの `EINVAL` の前に `fstatfs` で見て明示エラーにする。
   状態ルートが tmpfs なら上位層の書き込みはメモリに載る（見積もりの外）
 - `user.*` の xattr が無い FS でも、カーネルは警告だけで overlay を作る（opaque・redirect が使えず、下位層にあるディレクトリの削除と作り直しが壊れる）。
-  そこでマウントの前に、上位層の fd へ `user.*` の属性を試し書きして消し（`fsetxattr`・`fremovexattr`）、非対応（`EOPNOTSUPP`）なら `FailedPrecondition` の明示エラーで拒む。
+  そこでマウントの前に、上位層の fd へ `user.*` の属性を作成だけ（`XATTR_CREATE`）で試し書きして消し（`fsetxattr`・`fremovexattr`）、非対応（`EOPNOTSUPP`）なら `FailedPrecondition` の明示エラーで拒む。
+  同名の属性が既にあれば（`EEXIST`）触らずに合格とする（保存できる証拠で、自分が作った属性だけを消す）。
   作業ディレクトリは上位層と同じ FS なので上位層だけ試す。消せなかった場合もエラーで返す。tmpfs の `user.*` の xattr は Linux 6.6 以降
 - 新マウント API での overlay の `fsconfig` のキー・値の扱い、上の版数は、実装の PR で一次情報（カーネルの `Documentation/filesystems/overlayfs.rst` とソース）を commit 指定で確かめて記録する
 

@@ -2738,6 +2738,9 @@ pub(crate) fn open_tree_clone_host_sysfs(src: &VerifiedHostSysfsFd) -> Result<Ow
 /// tmpfs の `statfs.f_type`（include/uapi/linux/magic.h の `TMPFS_MAGIC`。アーキテクチャ非依存）。
 pub(crate) const TMPFS_MAGIC: i64 = 0x0102_1994;
 
+/// `fsetxattr(2)` の作成だけのフラグ（include/uapi/linux/xattr.h の `XATTR_CREATE`。アーキテクチャ非依存）。
+const XATTR_CREATE: i32 = 1;
+
 /// overlayfs の `statfs.f_type`（include/uapi/linux/magic.h の `OVERLAYFS_SUPER_MAGIC`。アーキテクチャ非依存）。
 pub(crate) const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
 
@@ -5362,10 +5365,12 @@ pub(crate) fn mount_flags(fd: BorrowedFd<'_>) -> Result<MountFlags, SysError> {
     statfs_of(fd).map(|buf| MountFlags(buf.f_flags))
 }
 
-/// 開いた `fd` へ `user.*` xattr `name` を `value` で書く（作成か置き換え）。overlay の upper の試し書きに使う（OCI-2）。
+/// 開いた `fd` へ `user.*` xattr `name` を `value` で新しく作る（`XATTR_CREATE`。既存の属性は置き換えない）。
+/// overlay の upper の試し書きに使う（OCI-2）。
 /// - 前提: `fd` は `O_PATH` でない（`O_PATH` は `EBADF`）
-/// - エラー: `name` が `user.` で始まらなければ `EINVAL`（呼び出さない）。FS が非対応なら `Os(EOPNOTSUPP)`
-pub(crate) fn set_user_xattr(
+/// - エラー: `name` が `user.` で始まらなければ `EINVAL`（呼び出さない）。既にあれば `Os(EEXIST)`（触らない）。
+///   FS が非対応なら `Os(EOPNOTSUPP)`
+pub(crate) fn create_user_xattr(
     fd: BorrowedFd<'_>,
     name: &CStr,
     value: &[u8],
@@ -5379,7 +5384,7 @@ pub(crate) fn set_user_xattr(
             name.as_ptr(),
             value.as_ptr().cast(),
             value.len(),
-            0,
+            XATTR_CREATE,
         )
     };
     if rc == -1 { Err(last_error()) } else { Ok(()) }
@@ -6064,6 +6069,7 @@ mod libc_abi {
 
     const _: () = {
         libc_const_eq!(super::AT_FDCWD, i32, libc::AT_FDCWD, c_int);
+        libc_const_eq!(super::XATTR_CREATE, i32, libc::XATTR_CREATE, c_int);
         libc_const_eq!(super::TMPFS_MAGIC, i64, libc::TMPFS_MAGIC, c_long);
         libc_const_eq!(
             super::OVERLAYFS_SUPER_MAGIC,

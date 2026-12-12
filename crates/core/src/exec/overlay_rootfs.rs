@@ -113,18 +113,24 @@ fn check_upper_fs(upper_fs_type: i64) -> Result<(), ExecError> {
     Ok(())
 }
 
-/// upper の試し書きに使う属性名（書けたら直後に消す。消せなければエラーで返す）。
+/// upper の試し書きに使う属性名（自分が作ったときだけ直後に消す。消せなければエラーで返す）。
 const XATTR_PROBE: &CStr = c"user.fandhe.overlay-probe";
 
 /// upper の FS が `user.*` xattr を書けることを試し書きで確かめる（work は同じ FS なので upper で足りる）。
 /// 非対応でもカーネルは警告だけで rw の overlay を作り、opaque・redirect が効かず下位層のディレクトリの
 /// 削除と作り直しが壊れるため、マウントの前に拒む（`userxattr`。OCI-2・SEC-5）。
+/// - 同名の属性が既にある（`EEXIST`）: 触らず（消さず）合格にする。FS が `user.*` を保存できる証拠で、
+///   前回の検査が消す前に止まった残りでも、毎回の失敗にしない。他者の属性を消さないため、作成だけで書く
 fn check_upper_user_xattr(upper: &OwnedFd) -> Result<(), ExecError> {
     // pin の fd は O_PATH で xattr を書けないので、同じ inode を開き直す（ディレクトリは pin_rootfs が確認済み）。
     let dir =
         sys::reopen_pinned_read_nonblock(upper.as_fd()).map_err(|e| sys_err(e, "open(upper)"))?;
-    sys::set_user_xattr(dir.as_fd(), XATTR_PROBE, b"1").map_err(xattr_probe_error)?;
-    // set は原子的で、失敗なら何も残らない。ここで消せなければ残るので、成功扱いにせずエラーで返す。
+    match sys::create_user_xattr(dir.as_fd(), XATTR_PROBE, b"1") {
+        Ok(()) => {}
+        Err(sys::SysError::Os(sys::EEXIST)) => return Ok(()),
+        Err(e) => return Err(xattr_probe_error(e)),
+    }
+    // 作成は原子的で、失敗なら何も残らない。ここで消せなければ残るので、成功扱いにせずエラーで返す。
     sys::remove_user_xattr(dir.as_fd(), XATTR_PROBE)
         .map_err(|e| sys_err(e, "fremovexattr(upper probe)"))
 }
@@ -356,12 +362,35 @@ mod tests {
             Err(sys::SysError::Os(libc::ENODATA))
         );
         assert_eq!(
-            sys::set_user_xattr(dir.as_fd(), c"trusted.fandhe-probe", b"1"),
+            sys::create_user_xattr(dir.as_fd(), c"trusted.fandhe-probe", b"1"),
             Err(sys::SysError::Os(sys::EINVAL))
         );
         assert_eq!(
             sys::remove_user_xattr(dir.as_fd(), c"security.fandhe-probe"),
             Err(sys::SysError::Os(sys::EINVAL))
+        );
+    }
+
+    /// OCI-2・SEC-5: 同名の属性が既にあれば、検査は合格し、その属性を上書きも削除もしない。
+    #[test]
+    fn oci2_5395_upper_xattr_probe_keeps_existing_attribute() {
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-overlay-xattr-existing",
+            std::time::Duration::from_secs(10),
+        );
+        let pinned = pin_rootfs(scratch.path()).unwrap().dir;
+        let dir = sys::reopen_pinned_read_nonblock(pinned.as_fd()).unwrap();
+        sys::create_user_xattr(dir.as_fd(), XATTR_PROBE, b"other").unwrap();
+        check_upper_user_xattr(&pinned).unwrap();
+        // 作成だけのため、残っていれば 2 回目の作成は EEXIST、消せば 1 回で消える（置き換え・削除の否定）。
+        assert_eq!(
+            sys::create_user_xattr(dir.as_fd(), XATTR_PROBE, b"1"),
+            Err(sys::SysError::Os(sys::EEXIST))
+        );
+        assert_eq!(sys::remove_user_xattr(dir.as_fd(), XATTR_PROBE), Ok(()));
+        assert_eq!(
+            sys::remove_user_xattr(dir.as_fd(), XATTR_PROBE),
+            Err(sys::SysError::Os(libc::ENODATA))
         );
     }
 

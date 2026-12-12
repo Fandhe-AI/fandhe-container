@@ -116,6 +116,7 @@ mod masked_paths;
 mod netns_sync;
 mod no_new_privs;
 mod overlay_layers;
+mod overlay_rootfs;
 mod path_lookup;
 mod path_masks;
 mod pod_shm;

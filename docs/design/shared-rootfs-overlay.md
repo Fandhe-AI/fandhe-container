@@ -40,14 +40,14 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 
 | 要素 | 内容 |
 | ---- | ---- |
-| 下位層（lower） | 既存の展開器（core の `ImageRootfsUnpacker`）が作った木を、イメージストア配下に 1 つだけ置く。whiteout は展開時に今までどおり適用済みで、下位層は平らな木 |
-| 下位層のキー | manifest の digest・所有者の写像（oci の `OwnershipPolicy`・rootless の subuid 範囲）・特殊ビットの方針（[oci-layer-special-bits.md](oci-layer-special-bits.md)）・展開形式の世代番号。展開器を直したら世代を上げ、旧い木を新しいコンテナに使わない |
+| 下位層（lower） | 既存の展開器（core の `ImageRootfsUnpacker`）が作った木を、CRI と同じ置き場 `<イメージストア>/rootfs/sha256/<config-hex>/rootfs/` に 1 つだけ置く（oci の `PullSession::ensure_rootfs`）。whiteout は展開時に今までどおり適用済みで、下位層は平らな木 |
+| 下位層のキー | 名前は config の digest。展開結果を決めるほかの入力（書式の世代・所有者の写像〔oci の `OwnershipPolicy`・rootless の subuid 範囲〕・特殊ビットの方針〔[oci-layer-special-bits.md](oci-layer-special-bits.md)〕）は同じエントリの `unpack-record` に固定書式で書き、使う側が自分の設定と照合する（食い違いは拒否。`rootfs_record.rs`）。展開器を直したら世代を上げ、旧い木を新しいコンテナに使わない |
 | 上位層（upper）・workdir | コンテナごとに bundle 配下へ、同じファイルシステム上の互いに別の部分木として空で作る。所有は core（下の「所有と削除」） |
 | 組み立ての場所 | コンテナの mount namespace の中（`MountIsolation::establish` の後・`prepare_rootfs` の前）。ホストの mount namespace にはマウントを残さない。プロセスが消えれば外れるので、ホスト側の unmount もクラッシュ後の掃除も要らない |
 | 組み立ての手順 | 新マウント API（`fsopen("overlay")` → `fsconfig` → `fsmount` → `move_mount`）。tmpfs と同じ形（`sys::mount_tmpfs_on`） |
 | 層の渡し方 | 下位層・上位層・workdir は固定済みの `O_PATH` fd を `/proc/thread-self/fd/<n>` の文字列で渡す。文字列は整数から作り、利用者の文字列を含めない（`,`・`:` の注入が無い） |
 | 固定のオプション | `redirect_dir=nofollow`・`metacopy=off`・`index=off`・`xino=off`・`nfs_export=off` を値つきで渡し、モジュールパラメータや Kconfig の既定に頼らない（`redirect_dir=off` は Kconfig によって追従が残るため `nofollow`）。`userxattr` は常に付ける（入れ子の user namespace で動く rootful も `trusted.*` を書けないため）。組み合わせの受理は実装の PR で確かめる |
-| マウントの属性 | `fsmount` の attr で最初から `nodev` を付ける。overlay は新しい superblock で、下層の `nosuid`・`noexec` を引き継がない見込み（未確認）。現行の自己 bind と意味を揃えるため、上位層の FS の `fstatfs` の `ST_NOSUID`・`ST_NOEXEC` を attr へ写す |
+| マウントの属性 | `fsmount` の attr で最初から `nodev` を付ける。overlay は新しい superblock で、層のマウントの `nosuid`・`noexec` を引き継がない（実機試験 `sec1_5395_overlay_rootfs_real` で確認）。そこで lower と upper の `fstatfs` の `ST_NOSUID`・`ST_NOEXEC` の OR を attr へ写す（どちらか一方の層の属性も落とさない。core の `exec/overlay_rootfs.rs`） |
 | 有効化 | 既定は無効の opt-in（D3）。使えない環境では明示エラーにし、黙って展開の経路へ戻さない |
 
 ## 安全の見直し
@@ -123,9 +123,17 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - 非特権の user namespace での overlay のマウントと `userxattr` は Linux 5.11 以降。
   本リポは Landlock ABI 6（Linux 6.12 以降。CORE-5）を前提にしているので、新しいカーネルの下限は生じない見込み
 - 下位層は呼び出し元の写像の中の所有者（rootless では展開器が subuid へ写した木）でなければならない。写像が違うコンテナとは共有しない（キーに写像を含める）
-- 上位層のファイルシステムは `user.*` の xattr と d_type を要る。状態ルートが overlay の上にある（入れ子）場合など要件を満たさなければ、マウントの失敗を明示エラーにする。
+- 上位層のファイルシステムは `user.*` の xattr と d_type を要る。上位層が overlay の上にある（入れ子）場合は、カーネルの `EINVAL` の前に `fstatfs` で見て明示エラーにする。
   状態ルートが tmpfs なら上位層の書き込みはメモリに載る（見積もりの外）
+- 残る穴: `user.*` の xattr が無い FS では、カーネルは警告だけで overlay を作る（opaque・redirect が使えず、下位層にあるディレクトリの削除と作り直しが壊れる）。
+  事前検査には xattr の syscall が要り、既存の依存に安全な関数が無いため未実装（新しい `unsafe` の要否は利用者の判断待ち）
 - 新マウント API での overlay の `fsconfig` のキー・値の扱い、上の版数は、実装の PR で一次情報（カーネルの `Documentation/filesystems/overlayfs.rst` とソース）を commit 指定で確かめて記録する
+
+### restart の窓（`index=off`）
+
+- `index=off` では、同じ upper・work を使う生きた overlay があってもカーネルは警告（`ovl_report_in_use`）だけで `EBUSY` にしない。2 つのマウントが同じ upper を書くと結果は未定義
+- restart で組み立て直す前に、前のインスタンスの mount namespace が消えていることを呼び出し側が確かめる（コンテナの cgroup が空・setns した exec や保持された ns の fd が残っていない）。組み立て関数自身は確かめない
+- work は組み立てのたびに空か、カーネルが作る `work/` だけであることを確かめる（ほかの中身は別用途のディレクトリを渡した誤りとして拒否）
 
 ### 下位層を壊されたときの影響
 

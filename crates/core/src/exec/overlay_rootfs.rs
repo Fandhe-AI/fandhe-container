@@ -1,0 +1,456 @@
+//! 共有下位層の overlay を rootfs のパスへ組み立てる（OCI-2・SEC-1・SEC-5・#5395）。
+//!
+//! 呼び出し順は `MountIsolation::establish` → [`mount_overlay_rootfs`] → `prepare_rootfs` → `pivot_root`（同じスレッド）。
+//! 層の fd はすべてここで開く（establish の前に開いた fd は別の mount namespace のマウントを指し、overlay が `EINVAL` で拒む）。
+//! 組み立て後の rootfs は `prepare_rootfs` が通常どおり自己 bind・`nodev`・procfs を載せる。
+//!
+//! 残る穴（REPAIR-3）:
+//! - upper の FS に `user.*` xattr が無いと、カーネルは警告だけで overlay を作る（opaque・redirect が使えず、下位層にある
+//!   ディレクトリの削除と作り直しが壊れる）。事前検査には xattr の syscall のラッパーが要り、本モジュールでは入れていない
+//! - `index=off` のため、同じ upper・work を使う生きた overlay があってもカーネルは警告だけで通す。restart で前の
+//!   インスタンスの mount namespace が残っている窓は呼び出し側が閉じる（docs/design/shared-rootfs-overlay.md「restart の窓」）
+
+use std::ffi::OsString;
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::path::Path;
+
+use crate::sys::{self, MountFlags, OverlayLayers, OverlayMountFlags};
+use crate::traits::types::ErrorCode;
+
+use super::rootfs::validate_rootfs_path;
+use super::{ExecError, IsolationStage, MountIsolation, fd_mount_id, pin_rootfs};
+
+const STAGE: IsolationStage = IsolationStage::PrepareRootfs;
+
+/// overlay の 3 層の絶対パス。work は upper と同じ FS 上の専用ディレクトリ（ほかの overlay と共有しない）。
+pub(crate) struct OverlayLayerPaths<'a> {
+    pub(crate) lower: &'a Path,
+    pub(crate) upper: &'a Path,
+    pub(crate) work: &'a Path,
+}
+
+/// `rootfs`（空のディレクトリ）の上へ、`layers` の overlay を載せる。
+///
+/// - 前提: `isolation` を作ったスレッドで、`prepare_rootfs` の前に呼ぶ。`/` は establish で再帰 private 済み
+/// - 前提: lower は展開済みの木で、書き換えない。upper・work は呼び出し側が所有者・権限を決めて作ったもの
+/// - 戻り値: なし。続けて同じ `rootfs` を `prepare_rootfs` に渡す
+/// - エラー: 層の検査の不一致は `FailedPrecondition`（マウントの前）。syscall の失敗は errno のまま返し縮退しない。
+///   接続の後に失敗した場合はマウントが残る（プロセスごと破棄する契約。`crate::exec` のモジュール doc）
+#[allow(dead_code)] // 呼び出し側（start の配線）は #5395 の後続で足し、そのとき外す。
+pub(crate) fn mount_overlay_rootfs(
+    isolation: &MountIsolation,
+    rootfs: &Path,
+    layers: &OverlayLayerPaths<'_>,
+) -> Result<(), ExecError> {
+    isolation.verify_caller(STAGE)?;
+    mount_overlay_rootfs_verified(rootfs, layers)
+}
+
+/// [`mount_overlay_rootfs`] の証跡検証後の本体（実機前提の試験が直接呼ぶ）。
+fn mount_overlay_rootfs_verified(
+    rootfs: &Path,
+    layers: &OverlayLayerPaths<'_>,
+) -> Result<(), ExecError> {
+    for p in [rootfs, layers.lower, layers.upper, layers.work] {
+        validate_rootfs_path(p)?;
+    }
+    let pin = |p: &Path| pin_rootfs(p).map(|pinned| pinned.dir);
+    let lower = pin(layers.lower)?;
+    let upper = pin(layers.upper)?;
+    let work = pin(layers.work)?;
+    let target = pin(rootfs)?;
+
+    check_upper_fs(sys::fs_type(upper.as_fd()).map_err(|e| sys_err(e, "fstatfs(upper)"))?)?;
+    check_work_entries(&dir_entry_names(&work)?)?;
+    let flags = overlay_flags(
+        sys::mount_flags(lower.as_fd()).map_err(|e| sys_err(e, "fstatfs(lower)"))?,
+        sys::mount_flags(upper.as_fd()).map_err(|e| sys_err(e, "fstatfs(upper)"))?,
+    )?;
+    let before_mnt_id = fd_mount_id(&target, STAGE)?;
+
+    let mnt = sys::new_detached_overlay(
+        &OverlayLayers {
+            lower: lower.as_fd(),
+            upper: upper.as_fd(),
+            work: work.as_fd(),
+        },
+        flags,
+    )
+    .map_err(|e| sys_err(e, "fsmount(overlay)"))?;
+    sys::move_mount_empty_path(mnt.as_fd(), target.as_fd())
+        .map_err(|e| sys_err(e, "move_mount(overlay)"))?;
+
+    // 名前から開き直し、載せた overlay に着地したことと属性を確かめる（prepare_rootfs も同じ名前で開く）。
+    let top = pin(rootfs)?;
+    check_mounted_top(
+        fd_mount_id(&top, STAGE)? != before_mnt_id,
+        sys::fs_type(top.as_fd()).map_err(|e| sys_err(e, "fstatfs(rootfs)"))?,
+        sys::mount_flags(top.as_fd()).map_err(|e| sys_err(e, "fstatfs(rootfs)"))?,
+        flags,
+    )
+}
+
+fn sys_err(e: sys::SysError, what: &str) -> ExecError {
+    ExecError::from_sys(e, STAGE, what)
+}
+
+fn precondition(msg: &str) -> ExecError {
+    ExecError::new(ErrorCode::FailedPrecondition, STAGE, msg)
+}
+
+/// upper が overlayfs 上なら拒否する（カーネルは `EINVAL` を返すだけで理由が分からないため、先に明示する）。
+fn check_upper_fs(upper_fs_type: i64) -> Result<(), ExecError> {
+    if upper_fs_type == sys::OVERLAYFS_SUPER_MAGIC {
+        return Err(precondition(
+            "the overlay upper directory is on overlayfs, which cannot be an upper layer",
+        ));
+    }
+    Ok(())
+}
+
+/// work は空か、前回の overlay が作った `work` だけを持つこと（カーネルが作り直す）。ほかの中身は、
+/// 別用途のディレクトリを渡した誤りとして拒否する（カーネルは `work/` 以外を消さないが共有の兆候）。
+fn check_work_entries(names: &[OsString]) -> Result<(), ExecError> {
+    if names.iter().any(|n| n != "work") {
+        return Err(precondition(
+            "the overlay work directory must be empty or hold only the kernel's work entry",
+        ));
+    }
+    Ok(())
+}
+
+/// work の直下の名前（最初の 2 件まで。`check_work_entries` の判定にはそれで足りる）。
+fn dir_entry_names(dir: &OwnedFd) -> Result<Vec<OsString>, ExecError> {
+    let read = |_| precondition("cannot read the overlay work directory");
+    let entries =
+        std::fs::read_dir(format!("/proc/thread-self/fd/{}", dir.as_raw_fd())).map_err(read)?;
+    let mut names = Vec::new();
+    for entry in entries.take(2) {
+        names.push(entry.map_err(read)?.file_name());
+    }
+    Ok(names)
+}
+
+/// overlay の `nosuid`・`noexec` は lower と upper の OR（層のマウントの属性は overlay に引き継がれない。SEC-1）。
+fn overlay_flags(lower: MountFlags, upper: MountFlags) -> Result<OverlayMountFlags, ExecError> {
+    if !lower.is_valid() || !upper.is_valid() {
+        return Err(precondition(
+            "cannot trust the mount flags of the overlay layers",
+        ));
+    }
+    Ok(OverlayMountFlags {
+        nosuid: lower.is_nosuid() || upper.is_nosuid(),
+        noexec: lower.is_noexec() || upper.is_noexec(),
+    })
+}
+
+/// 接続後の事後条件: 新しいマウントに着地し、overlayfs で、`nodev` と求めた `nosuid`・`noexec` を持つ。
+fn check_mounted_top(
+    new_mount: bool,
+    fs_type: i64,
+    flags: MountFlags,
+    want: OverlayMountFlags,
+) -> Result<(), ExecError> {
+    let attrs_ok = flags.is_valid()
+        && flags.is_nodev()
+        && (!want.nosuid || flags.is_nosuid())
+        && (!want.noexec || flags.is_noexec());
+    if !new_mount || fs_type != sys::OVERLAYFS_SUPER_MAGIC || !attrs_ok {
+        return Err(precondition(
+            "the rootfs is not the expected overlay mount after move_mount",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID: i64 = 0x20;
+    const NODEV: i64 = 0x4;
+    const NOEXEC: i64 = 0x8;
+    const NOSUID: i64 = 0x2;
+    const OVERLAY: i64 = 0x794c_7630;
+
+    fn flags(bits: i64) -> MountFlags {
+        MountFlags::from_bits(bits)
+    }
+
+    /// SEC-1: overlay の nosuid・noexec は lower と upper の OR（片方だけの属性も落とさない）。
+    #[test]
+    fn sec1_5395_overlay_flags_are_lower_or_upper() {
+        let cases = [
+            (VALID, VALID, false, false),
+            (VALID | NOEXEC, VALID, false, true),
+            (VALID, VALID | NOEXEC, false, true),
+            (VALID | NOSUID, VALID, true, false),
+            (VALID, VALID | NOSUID | NOEXEC, true, true),
+        ];
+        for (lower, upper, nosuid, noexec) in cases {
+            let got = overlay_flags(flags(lower), flags(upper)).unwrap();
+            assert_eq!(
+                (got.nosuid, got.noexec),
+                (nosuid, noexec),
+                "{lower:#x} {upper:#x}"
+            );
+        }
+    }
+
+    /// SEC-1: ST_VALID の無い値からは属性を決めない（fail-closed）。
+    #[test]
+    fn sec1_5395_overlay_flags_reject_invalid_statfs() {
+        for (lower, upper) in [(NOEXEC, VALID), (VALID, NOSUID)] {
+            let err = overlay_flags(flags(lower), flags(upper)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::FailedPrecondition);
+        }
+    }
+
+    /// OCI-2: upper が overlayfs 上なら、カーネルの EINVAL の前に明示のエラーで拒否する。
+    #[test]
+    fn oci2_5395_upper_on_overlayfs_is_rejected() {
+        let err = check_upper_fs(OVERLAY).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition);
+        assert!(err.message.contains("upper"), "{}", err.message);
+        // tmpfs（0x01021994）・ext4（0xef53）は通す。
+        check_upper_fs(0x0102_1994).unwrap();
+        check_upper_fs(0xef53).unwrap();
+    }
+
+    /// OCI-2: work は空か、カーネルの `work` だけ。ほかの中身は共有の兆候として拒否する。
+    #[test]
+    fn oci2_5395_work_must_be_empty_or_kernel_work() {
+        let names = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        check_work_entries(&names(&[])).unwrap();
+        check_work_entries(&names(&["work"])).unwrap();
+        for bad in [&["x"][..], &["work", "index"], &["index"]] {
+            let err = check_work_entries(&names(bad)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::FailedPrecondition, "{bad:?}");
+        }
+    }
+
+    /// SEC-1: 接続後の rootfs は新しいマウントの overlayfs で、nodev と求めた属性を持つ。
+    #[test]
+    fn sec1_5395_mounted_top_postcondition() {
+        let want = OverlayMountFlags {
+            nosuid: true,
+            noexec: true,
+        };
+        let all = VALID | NODEV | NOSUID | NOEXEC;
+        check_mounted_top(true, OVERLAY, flags(all), want).unwrap();
+        let bad = [
+            (false, OVERLAY, all),          // マウントが変わっていない
+            (true, 0xef53, all),            // overlay でない
+            (true, OVERLAY, all & !NODEV),  // nodev が無い
+            (true, OVERLAY, all & !NOSUID), // nosuid が落ちた
+            (true, OVERLAY, all & !NOEXEC), // noexec が落ちた
+            (true, OVERLAY, all & !VALID),  // statfs を信用できない
+        ];
+        for (new_mount, fs, bits) in bad {
+            let err = check_mounted_top(new_mount, fs, flags(bits), want).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::FailedPrecondition,
+                "{new_mount} {fs:#x} {bits:#x}"
+            );
+        }
+        // 求めていない属性が付いていても通す（層より強い分には安全側）。
+        let none = OverlayMountFlags {
+            nosuid: false,
+            noexec: false,
+        };
+        check_mounted_top(true, OVERLAY, flags(all), none).unwrap();
+    }
+
+    /// CORE-1: establish の証跡と一致しない呼び出し（PID 1 でない）は、層を開く前に拒否する。
+    #[test]
+    fn core1_5395_overlay_rejects_caller_that_is_not_pid1() {
+        let iso = MountIsolation {
+            mnt_ns: super::super::thread_ns_link("mnt").unwrap(),
+            pid_ns: super::super::thread_ns_link("pid").unwrap(),
+            init_pid_ns: super::super::InitPidNamespace::Own,
+            host_slave_clones: Default::default(),
+            _not_send: std::marker::PhantomData,
+        };
+        let p = Path::new("/nonexistent-5395");
+        let layers = OverlayLayerPaths {
+            lower: p,
+            upper: p,
+            work: p,
+        };
+        let err = mount_overlay_rootfs(&iso, p, &layers).unwrap_err();
+        assert_eq!(err.stage, IsolationStage::PrepareRootfs);
+        let v = err.violation.as_ref().expect("violation record");
+        assert_eq!(
+            (v.kind.as_str(), v.reason.as_str()),
+            ("evidence_mismatch", "evidence_caller_not_pid1")
+        );
+    }
+
+    /// 外側から内側へ作業ディレクトリを渡す環境変数名（試験専用）。
+    const DIR_ENV: &str = "FANDHE_OVERLAY_ROOTFS_DIR";
+
+    /// OCI-2・SEC-1・SEC-5: 新しい user + mount namespace の中で overlay を rootfs に組み立て、
+    /// 属性の OR・読み書き・upper の overlayfs と work の中身の拒否を実マウントで照合する。
+    /// 前提: 一時ディレクトリが overlayfs 上に無いこと。ホストのマウントは変えない。
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    #[ignore = "real-machine test: needs Linux 5.11+, util-linux unshare and unprivileged user namespaces. OCI-2/SEC-1/SEC-5"]
+    fn sec1_5395_overlay_rootfs_real() {
+        const INNER_ENV: &str = "FANDHE_OVERLAY_ROOTFS_INNER";
+        if std::env::var_os(INNER_ENV).is_some() {
+            overlay_rootfs_real_inner();
+            return;
+        }
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-overlay-rootfs",
+            std::time::Duration::from_secs(10),
+        );
+        let mut child = std::process::Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "private",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "exec::overlay_rootfs::tests::sec1_5395_overlay_rootfs_real",
+                "--ignored",
+                "--no-capture",
+                "--test-threads=1",
+            ])
+            .env(INNER_ENV, "1")
+            .env(DIR_ENV, scratch.path())
+            .spawn()
+            .expect("spawn unshare (util-linux required)");
+        // 相手の終了待ちには必ず期限を設ける（REPAIR-5）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                // 回収も期限つき（SIGKILL 後の 5 秒）。
+                for _ in 0..100 {
+                    if child.try_wait().unwrap().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                panic!("inner overlay rootfs test timed out after 60s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(
+            status.success(),
+            "inner overlay rootfs test failed: {status:?}"
+        );
+        // 内側が 0 件実行で終わっても成功にしない。
+        assert!(
+            scratch.path().join("inner-ok").exists(),
+            "inner overlay rootfs test did not run"
+        );
+        println!(
+            "ok: sec1_5395_overlay_rootfs_real noexec from lower, copy-up, upper on overlayfs and dirty work rejected"
+        );
+    }
+
+    /// [`sec1_5395_overlay_rootfs_real`] の内側（新しい user + mount namespace の中）。
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn overlay_rootfs_real_inner() {
+        use std::ffi::CString;
+        let parent = std::path::PathBuf::from(std::env::var_os(DIR_ENV).expect("dir env"));
+        let mk = |n: &str| {
+            let p = parent.join(n);
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        };
+        let open = |p: &Path| {
+            sys::open_dir_path_nofollow(None, &CString::new(p.to_str().unwrap()).unwrap()).unwrap()
+        };
+        let tmpfs = |p: &Path, exec: bool| {
+            sys::mount_tmpfs_on(
+                open(p).as_fd(),
+                sys::TmpfsCreate {
+                    mode: 0o755,
+                    size: Some(16 << 20),
+                    flags: sys::TmpfsMountFlags {
+                        read_only: false,
+                        exec,
+                    },
+                },
+            )
+            .unwrap()
+        };
+        // A: lower は noexec の tmpfs、upper・work は exec の tmpfs。overlay は noexec（OR）かつ nosuid。
+        let (lower_fs, upper_fs) = (mk("lower"), mk("upperfs"));
+        drop(tmpfs(&lower_fs, false));
+        drop(tmpfs(&upper_fs, true));
+        std::fs::write(lower_fs.join("a"), "lower").unwrap();
+        let (upper, work, root) = (mk("upperfs/upper"), mk("upperfs/work"), mk("root"));
+        let layers = OverlayLayerPaths {
+            lower: &lower_fs,
+            upper: &upper,
+            work: &work,
+        };
+        mount_overlay_rootfs_verified(&root, &layers).unwrap();
+        let top = open(&root);
+        assert_eq!(
+            sys::fs_type(top.as_fd()).unwrap(),
+            sys::OVERLAYFS_SUPER_MAGIC
+        );
+        let f = sys::mount_flags(top.as_fd()).unwrap();
+        assert!(f.is_noexec() && f.is_nosuid() && f.is_nodev(), "{f:?}");
+        assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "lower");
+        std::fs::write(root.join("a"), "changed").unwrap();
+        assert_eq!(std::fs::read_to_string(upper.join("a")).unwrap(), "changed");
+        assert_eq!(
+            std::fs::read_to_string(lower_fs.join("a")).unwrap(),
+            "lower"
+        );
+
+        // B: upper が overlayfs（A の rootfs）の中なら、マウントの前に拒否する。
+        let (upper_b, work_b, root_b) = (mk("root/up"), mk("root/wk"), mk("root_b"));
+        let err = mount_overlay_rootfs_verified(
+            &root_b,
+            &OverlayLayerPaths {
+                lower: &lower_fs,
+                upper: &upper_b,
+                work: &work_b,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
+        assert!(err.message.contains("upper"), "{err:?}");
+
+        // C: work に別の中身があればマウントの前に拒否し、宛先は overlay にならない。
+        let (upper_c, work_c, root_c) = (mk("upperfs/upper_c"), mk("upperfs/work_c"), mk("root_c"));
+        std::fs::write(work_c.join("stray"), "x").unwrap();
+        let err = mount_overlay_rootfs_verified(
+            &root_c,
+            &OverlayLayerPaths {
+                lower: &lower_fs,
+                upper: &upper_c,
+                work: &work_c,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
+        assert_ne!(
+            sys::fs_type(open(&root_c).as_fd()).unwrap(),
+            sys::OVERLAYFS_SUPER_MAGIC
+        );
+
+        std::fs::write(parent.join("inner-ok"), "").unwrap();
+    }
+}

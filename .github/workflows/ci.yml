@@ -2123,6 +2123,25 @@ jobs:
             --libtest-ignored --libtest-module "${m}" \
             --select '^(test [A-Za-z0-9_:]+ \.\.\. |ok: sec1_2823)' --min 2 --summary
 
+      # sec1_5395_overlay_rootfs_real（`crates/core/src/exec/overlay_rootfs.rs` の lib 内試験。OCI-2・SEC-1・SEC-5・#5395）:
+      # 共有下位層の overlay を rootfs へ組み立て、nosuid・noexec が lower と upper の OR になること・copy-up・upper が overlayfs
+      # 上のときと work に中身があるときの拒否を、非特権 user + mount namespace の実マウントで確かめる。上で緩和した sysctl と
+      # sec1_2536 のステップのビルドを使い回す。結果行と内側の成功行を check-success-lines.sh が試験ソースから導出して照合する。
+      - name: sec1_5395_overlay_rootfs_real の実行（実機前提テスト・--ignored。OCI-2・SEC-1・SEC-5・#5395）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/sec1_5395_overlay_rootfs.log"
+          scripts/run-with-deadline.sh --name sec1_5395_overlay_rootfs --deadline 240 --log "${log}" -- \
+            cargo test -p fandhe-container-core --lib \
+              -- --ignored sec1_5395_overlay_rootfs_real --no-capture
+          m='exec::overlay_rootfs::tests'
+          scripts/check-success-lines.sh --name sec1_5395_overlay_rootfs_real \
+            --src crates/core/src/exec/overlay_rootfs.rs --log "${log}" \
+            --libtest-ignored --libtest-module "${m}" \
+            --select '^(test [A-Za-z0-9_:]+ \.\.\. |ok: sec1_5395)' --min 2 --summary
+
       # net3_2872_real_holder_net_join_identity_and_ownership（`crates/core/src/oci_runtime/namespace_join.rs` の lib 内
       # `#[ignore]` 試験 1 件。CORE-3・SEC-5・NET-3・SEC-4・#2872・#2875）: 保持役の代わりの `unshare --user --map-root-user --ipc --net`
       # の ns で `NamespaceJoin::pin` を実機照合する。同じ起動で pid の join（CRI-2・CORE-3・SEC-5・#4809。`--pid --fork` の保持役の

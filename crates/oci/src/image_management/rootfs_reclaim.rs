@@ -59,6 +59,21 @@ impl ReclaimEntry<'_> {
         self.dir.remove_child_tree(ROOTFS_SUBDIR)
     }
 
+    /// [`ReclaimEntry::remove_rootfs`] に期限を足した版（REPAIR-5）。期限を過ぎたら次の 1 件を消す前に `Timeout`
+    /// で止まり、消した分は残る（エントリは `reclaim/` に残り、次の回収が続きから消す）。
+    pub fn remove_rootfs_until(&self, deadline: std::time::Instant) -> Result<(), OciError> {
+        self.dir.remove_child_tree_checked(ROOTFS_SUBDIR, &|| {
+            if std::time::Instant::now() >= deadline {
+                Err(OciError::new(
+                    OciErrorCode::Timeout,
+                    "rootfs removal exceeded its deadline",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     /// エントリのディレクトリの fd（Linux x86_64 / aarch64 のみ）。木が他 uid（subuid）所有で
     /// [`ReclaimEntry::remove_rootfs`] が消せないとき、呼び出し側が user namespace の helper へ親として渡す
     /// （固定名 `rootfs` を消す。SEC-5）。
@@ -447,6 +462,28 @@ mod tests {
                     (OciOpOutcome::Success, None),
                 ]
             );
+        }
+
+        /// REPAIR-5・#5395: 期限切れの削除は `Timeout` で止まり木を残す。次の回収が続きから消す。
+        #[test]
+        fn repair5_5395_reclaim_tree_removal_stops_at_deadline() {
+            let (root, store, sha) = setup("deadline");
+            tree(&sha, 0xf3);
+            let left = root.join("rootfs").join("reclaim").join(hex(0xf3));
+            let expired = std::time::Instant::now();
+            let out = store
+                .reclaim_unused_rootfs(&mut |e: &ReclaimEntry<'_>| e.remove_rootfs_until(expired))
+                .expect("reclaim");
+            assert_eq!(out.detached, vec![hex(0xf3)]);
+            assert_eq!(out.failed, vec![(hex(0xf3), OciErrorCode::Timeout)]);
+            assert!(left.join("rootfs").join("etc").join("f").is_file());
+
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let out = store
+                .reclaim_unused_rootfs(&mut |e: &ReclaimEntry<'_>| e.remove_rootfs_until(later))
+                .expect("reclaim");
+            assert_eq!((out.removed, out.failed), (vec![hex(0xf3)], vec![]));
+            assert!(!left.exists());
         }
 
         /// SEC-1・#5395: open 後に root が差し替わっていれば、`sha256/` が無く `reclaim/` だけの経路でも何も消さない。

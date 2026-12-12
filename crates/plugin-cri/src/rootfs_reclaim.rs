@@ -50,7 +50,7 @@ fn reclaim_dispatch(
         if in_userns {
             userns(e, deadline)
         } else {
-            e.remove_rootfs()
+            e.remove_rootfs_until(deadline)
         }
     })
 }
@@ -131,7 +131,7 @@ fn remove_in_userns(_: &ReclaimEntry<'_>, _: Instant) -> Result<(), OciError> {
 
 /// 結果の構造化ログ 1 行（`event: rootfs_reclaim`。件数と最初の失敗の code だけで、パス・hex は含めない）。
 /// 何もしなかったときは `None`。
-pub fn outcome_line(trigger: &str, r: &Result<RootfsReclaim, OciError>) -> Option<String> {
+pub(crate) fn outcome_line(trigger: &str, r: &Result<RootfsReclaim, OciError>) -> Option<String> {
     match r {
         Err(e) => Some(format!(
             "{{\"level\":\"warn\",\"event\":\"rootfs_reclaim\",\"trigger\":\"{trigger}\",\"error\":\"{}\"}}",
@@ -156,7 +156,7 @@ pub fn outcome_line(trigger: &str, r: &Result<RootfsReclaim, OciError>) -> Optio
 }
 
 /// 回収して結果を stderr の構造化ログへ出す（呼び出し元の結果は変えない）。
-pub fn reclaim_and_log(
+pub(crate) fn reclaim_and_log(
     store: &OciImageStore,
     options: &ExtractOptions,
     budget: Duration,

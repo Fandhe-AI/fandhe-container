@@ -29,7 +29,7 @@ pub use rootfs_read::{read_rootfs_file, read_rootfs_file_in};
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(crate) use anchored::remove_name_tree;
+pub(crate) use anchored::{remove_name_tree, remove_name_tree_checked};
 
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};

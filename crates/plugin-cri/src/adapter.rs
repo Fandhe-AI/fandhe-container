@@ -508,40 +508,33 @@ impl CriPluginBackends {
         )
     }
 
-    /// 起動時に 1 回、参照の無い展開済み rootfs を別スレッドで回収する（受付を待たせない。OCI-7・SEC-5・#5395）。
+    /// 起動時に 1 回だけ走らせる、参照の無い展開済み rootfs の回収（OCI-7・SEC-5・#5395）。
     ///
-    /// `prepare_extract_options` の後に呼ぶ。展開設定が未確定・注入で組んだときは何もしない。結果と失敗はログだけで、
-    /// 残りは次の回収が拾う（[`crate::rootfs_reclaim`]）。
+    /// - 前提: `prepare_extract_options` の後に組み、起動前の関門をすべて通ってから受付と並行に走らせる
+    /// - 戻り値: 展開設定が未確定・注入で組んだときは `None`
+    /// - 結果と失敗はログだけで、残りは次の回収が拾う（[`crate::rootfs_reclaim`]）
     #[cfg(unix)]
-    pub fn spawn_startup_rootfs_reclaim(&self) {
+    pub fn startup_rootfs_reclaim_job(&self) -> Option<impl FnOnce() + Send + 'static> {
         let (Some(root), Some(options)) = (&self.state_root, self.extract_options.get().cloned())
         else {
-            return;
+            return None;
         };
         let images_root = root.join(CRI_IMAGE_STORE_SUBDIR);
         let oci = self.oci_adapter();
-        let spawned = std::thread::Builder::new()
-            .name("rootfs-reclaim".to_owned())
-            .spawn(move || {
-                let r = fandhe_container_oci::image_management::ImageStore::open(&images_root)
-                    .map(|store| store.with_recorder(oci))
-                    .and_then(|store| {
-                        crate::rootfs_reclaim::reclaim_unused_rootfs(
-                            &store,
-                            &options,
-                            crate::rootfs_reclaim::STARTUP_RECLAIM_BUDGET,
-                        )
-                    });
-                if let Some(line) = crate::rootfs_reclaim::outcome_line("startup", &r) {
-                    let _ = crate::telemetry::stderr_sink().submit(line);
-                }
-            });
-        if spawned.is_err() {
-            let _ = crate::telemetry::stderr_sink().submit(
-                r#"{"level":"warn","event":"rootfs_reclaim","trigger":"startup","error":"SPAWN_FAILED"}"#
-                    .to_owned(),
-            );
-        }
+        Some(move || {
+            let r = fandhe_container_oci::image_management::ImageStore::open(&images_root)
+                .map(|store| store.with_recorder(oci))
+                .and_then(|store| {
+                    crate::rootfs_reclaim::reclaim_unused_rootfs(
+                        &store,
+                        &options,
+                        crate::rootfs_reclaim::STARTUP_RECLAIM_BUDGET,
+                    )
+                });
+            if let Some(line) = crate::rootfs_reclaim::outcome_line("startup", &r) {
+                let _ = crate::telemetry::stderr_sink().submit(line);
+            }
+        })
     }
 
     /// `ImageService` と bundle 供給が共有する在庫。

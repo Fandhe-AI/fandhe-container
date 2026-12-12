@@ -47,7 +47,7 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 | 組み立ての手順 | 新マウント API（`fsopen("overlay")` → `fsconfig` → `fsmount` → `move_mount`）。tmpfs と同じ形（`sys::mount_tmpfs_on`） |
 | 層の渡し方 | 下位層・上位層・workdir は固定済みの `O_PATH` fd を `/proc/thread-self/fd/<n>` の文字列で渡す。文字列は整数から作り、利用者の文字列を含めない（`,`・`:` の注入が無い） |
 | 固定のオプション | `redirect_dir=nofollow`・`metacopy=off`・`index=off`・`xino=off`・`nfs_export=off` を値つきで渡し、モジュールパラメータや Kconfig の既定に頼らない（`redirect_dir=off` は Kconfig によって追従が残るため `nofollow`）。`userxattr` は常に付ける（入れ子の user namespace で動く rootful も `trusted.*` を書けないため）。組み合わせの受理は実装の PR で確かめる |
-| マウントの属性 | `fsmount` の attr で最初から `nodev` を付ける。overlay は新しい superblock で、層のマウントの `nosuid`・`noexec` を引き継がない（実機試験 `sec1_5395_overlay_rootfs_real` で確認）。そこで lower と upper の `fstatfs` の `ST_NOSUID`・`ST_NOEXEC` の OR を attr へ写す（どちらか一方の層の属性も落とさない。core の `exec/overlay_rootfs.rs`） |
+| マウントの属性 | `fsmount` の attr で最初から `nodev` を付ける。overlay のマウントの属性は自分の vfsmount の flag だけで決まり、層のマウントの `nosuid`・`noexec` は見ない（exec の検査も overlay のマウントの flag を見る）。そこで lower と upper の `fstatfs` の `ST_NOSUID`・`ST_NOEXEC` の OR を attr へ写す（どちらか一方の層の属性も落とさない。core の `exec/overlay_rootfs.rs`） |
 | 有効化 | 既定は無効の opt-in（D3）。使えない環境では明示エラーにし、黙って展開の経路へ戻さない |
 
 ## 安全の見直し
@@ -132,7 +132,9 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 ### restart の窓（`index=off`）
 
 - `index=off` では、同じ upper・work を使う生きた overlay があってもカーネルは警告（`ovl_report_in_use`）だけで `EBUSY` にしない。2 つのマウントが同じ upper を書くと結果は未定義
-- restart で組み立て直す前に、前のインスタンスの mount namespace が消えていることを呼び出し側が確かめる（コンテナの cgroup が空・setns した exec や保持された ns の fd が残っていない）。組み立て関数自身は確かめない
+- restart で組み立て直す前に、前の overlay の superblock が消えていることを呼び出し側が確かめる。superblock は mount namespace ではなく最後の参照で消える。
+  コンテナの cgroup が空で ns が消えても、overlay 上のファイルの fd（SCM_RIGHTS で外へ渡されたものなど）や `open_tree` で切り離したマウントが残れば生きている。組み立て関数自身は確かめない
+- この残余（外へ渡された fd）を確かめきる手立ては今は無い。排他が要るなら、`index=on` が `userxattr` と一緒に受理されるかを一次情報で確かめて後続の本で判断する
 - work は組み立てのたびに空か、カーネルが作る `work/` だけであることを確かめる（ほかの中身は別用途のディレクトリを渡した誤りとして拒否）
 
 ### 下位層を壊されたときの影響

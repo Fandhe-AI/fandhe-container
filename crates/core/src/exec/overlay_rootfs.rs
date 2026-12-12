@@ -8,7 +8,8 @@
 //! - upper の FS に `user.*` xattr が無いと、カーネルは警告だけで overlay を作る（opaque・redirect が使えず、下位層にある
 //!   ディレクトリの削除と作り直しが壊れる）。事前検査には xattr の syscall のラッパーが要り、本モジュールでは入れていない
 //! - `index=off` のため、同じ upper・work を使う生きた overlay があってもカーネルは警告だけで通す。restart で前の
-//!   インスタンスの mount namespace が残っている窓は呼び出し側が閉じる（docs/design/shared-rootfs-overlay.md「restart の窓」）
+//!   overlay の superblock が残っている窓（ns の fd・渡された fd・切り離したマウント）は呼び出し側が閉じる
+//!   （docs/design/shared-rootfs-overlay.md「restart の窓」）
 
 use std::ffi::OsString;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
@@ -66,7 +67,6 @@ fn mount_overlay_rootfs_verified(
         sys::mount_flags(lower.as_fd()).map_err(|e| sys_err(e, "fstatfs(lower)"))?,
         sys::mount_flags(upper.as_fd()).map_err(|e| sys_err(e, "fstatfs(upper)"))?,
     )?;
-    let before_mnt_id = fd_mount_id(&target, STAGE)?;
 
     let mnt = sys::new_detached_overlay(
         &OverlayLayers {
@@ -80,10 +80,11 @@ fn mount_overlay_rootfs_verified(
     sys::move_mount_empty_path(mnt.as_fd(), target.as_fd())
         .map_err(|e| sys_err(e, "move_mount(overlay)"))?;
 
-    // 名前から開き直し、載せた overlay に着地したことと属性を確かめる（prepare_rootfs も同じ名前で開く）。
+    // 名前から開き直し、載せた overlay（fsmount の fd と同じマウント）に着地したことと属性を確かめる
+    // （prepare_rootfs も同じ名前で開く）。
     let top = pin(rootfs)?;
     check_mounted_top(
-        fd_mount_id(&top, STAGE)? != before_mnt_id,
+        fd_mount_id(&top, STAGE)? == fd_mount_id(&mnt, STAGE)?,
         sys::fs_type(top.as_fd()).map_err(|e| sys_err(e, "fstatfs(rootfs)"))?,
         sys::mount_flags(top.as_fd()).map_err(|e| sys_err(e, "fstatfs(rootfs)"))?,
         flags,
@@ -144,9 +145,10 @@ fn overlay_flags(lower: MountFlags, upper: MountFlags) -> Result<OverlayMountFla
     })
 }
 
-/// 接続後の事後条件: 新しいマウントに着地し、overlayfs で、`nodev` と求めた `nosuid`・`noexec` を持つ。
+/// 接続後の事後条件: 作った overlay に着地し、`nodev` と求めた `nosuid`・`noexec` を持ち、読み取り専用でない。
+/// work の中に `work/` を作れないと、カーネルはエラーを返さず読み取り専用の overlay を作るため、ここで拒否する。
 fn check_mounted_top(
-    new_mount: bool,
+    landed: bool,
     fs_type: i64,
     flags: MountFlags,
     want: OverlayMountFlags,
@@ -155,7 +157,12 @@ fn check_mounted_top(
         && flags.is_nodev()
         && (!want.nosuid || flags.is_nosuid())
         && (!want.noexec || flags.is_noexec());
-    if !new_mount || fs_type != sys::OVERLAYFS_SUPER_MAGIC || !attrs_ok {
+    if flags.is_valid() && flags.is_read_only() {
+        return Err(precondition(
+            "the overlay is read-only; the kernel could not create its work entry in the work directory",
+        ));
+    }
+    if !landed || fs_type != sys::OVERLAYFS_SUPER_MAGIC || !attrs_ok {
         return Err(precondition(
             "the rootfs is not the expected overlay mount after move_mount",
         ));
@@ -172,6 +179,7 @@ mod tests {
     const NOEXEC: i64 = 0x8;
     const NOSUID: i64 = 0x2;
     const OVERLAY: i64 = 0x794c_7630;
+    const RDONLY: i64 = 0x1;
 
     fn flags(bits: i64) -> MountFlags {
         MountFlags::from_bits(bits)
@@ -239,21 +247,24 @@ mod tests {
         let all = VALID | NODEV | NOSUID | NOEXEC;
         check_mounted_top(true, OVERLAY, flags(all), want).unwrap();
         let bad = [
-            (false, OVERLAY, all),          // マウントが変わっていない
+            (false, OVERLAY, all),          // 作った overlay に着地していない
             (true, 0xef53, all),            // overlay でない
             (true, OVERLAY, all & !NODEV),  // nodev が無い
             (true, OVERLAY, all & !NOSUID), // nosuid が落ちた
             (true, OVERLAY, all & !NOEXEC), // noexec が落ちた
             (true, OVERLAY, all & !VALID),  // statfs を信用できない
+            (true, OVERLAY, all | RDONLY),  // work を作れず読み取り専用になった
         ];
-        for (new_mount, fs, bits) in bad {
-            let err = check_mounted_top(new_mount, fs, flags(bits), want).unwrap_err();
+        for (landed, fs, bits) in bad {
+            let err = check_mounted_top(landed, fs, flags(bits), want).unwrap_err();
             assert_eq!(
                 err.code,
                 ErrorCode::FailedPrecondition,
-                "{new_mount} {fs:#x} {bits:#x}"
+                "{landed} {fs:#x} {bits:#x}"
             );
         }
+        let ro = check_mounted_top(true, OVERLAY, flags(all | RDONLY), want).unwrap_err();
+        assert!(ro.message.contains("read-only"), "{}", ro.message);
         // 求めていない属性が付いていても通す（層より強い分には安全側）。
         let none = OverlayMountFlags {
             nosuid: false,

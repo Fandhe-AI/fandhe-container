@@ -16,7 +16,7 @@ use super::ImageStore;
 use super::MAX_CACHE_SCAN_ENTRIES;
 use super::pull::hex_of;
 use super::root_handle::{SubDir, SubDirError};
-use super::rootfs_record::ROOTFS_SUBDIR;
+use super::rootfs_record::{RECORD_FILE, ROOTFS_SUBDIR};
 use super::store::open_named_lock_file;
 use crate::error::{OciError, OciErrorCode};
 use crate::flock_release::ExplicitUnlockFile;
@@ -119,6 +119,7 @@ impl ImageStore {
     ///   在庫に無い manifest を指すコンテナ参照が残る間は何も外さず、`reclaim/` の残骸だけを消す
     /// - 直列: `@reclaim-lock` を取れなければ何もせず `busy` を立てて返す。`@lock` を持ったまま呼ばない
     /// - 守り: 名前の付け替えは排他区間で行い、削除は `reclaim/` の下だけ。symlink を辿らず、ディレクトリ以外は動かさない
+    ///   （`reclaim/` 直下の symlink・ファイルは名前だけ消す）。木を消す前に `unpack-record` を外して sync する
     ///   （Linux x86_64 / aarch64 は fd 起点でマウントも越えない。他はパス起点で、同じ uid の差し替えまでは防がない）
     /// - `remove_rootfs`: 各エントリの `rootfs/` を消す注入口。既定は [`ReclaimEntry::remove_rootfs`]。
     ///   `@reclaim-lock` を持ったまま呼ぶので、期限は注入側が持つ（止まると以後の回収は `busy` になる。REPAIR-5）
@@ -218,12 +219,23 @@ impl ImageStore {
             .map_err(|_| reclaim_err("failed to sync the rootfs directory"))?;
         for hex in hex_names(&reclaim)? {
             let result = match reclaim.open_subdir(&hex) {
-                Ok(Some(dir)) => remove_rootfs(&ReclaimEntry {
-                    hex: &hex,
-                    dir: &dir,
-                })
-                .and_then(|()| reclaim.remove_child_tree(&hex)),
+                // 記録を先に消して永続化する。消しかけの木が公開先へ戻っても ensure_rootfs が拒否する（RecordMissing）。
+                Ok(Some(dir)) => dir
+                    .remove_child_tree(RECORD_FILE)
+                    .and_then(|()| {
+                        dir.sync()
+                            .map_err(|_| reclaim_err("failed to sync the reclaimed entry"))
+                    })
+                    .and_then(|()| {
+                        remove_rootfs(&ReclaimEntry {
+                            hex: &hex,
+                            dir: &dir,
+                        })
+                    })
+                    .and_then(|()| reclaim.remove_child_tree(&hex)),
                 Ok(None) => continue,
+                // symlink・ファイルは辿らず名前だけ消す（残すと毎回 failed に残り続ける）。
+                Err(SubDirError::NotPlain) => reclaim.remove_child_tree(&hex),
                 Err(e) => Err(open_err(e)),
             };
             match result {
@@ -355,6 +367,8 @@ mod tests {
                 ]
             );
             assert!(residue.join("rootfs").join("etc").join("f").is_file());
+            // 記録は消す前に外れている（消しかけの木を ensure_rootfs が使わない）。
+            assert!(!residue.join("unpack-record").exists());
             assert!(same_name.is_dir());
 
             let out = reclaim(&store);
@@ -452,6 +466,7 @@ mod tests {
         }
 
         /// SEC-1・#5395: symlink・ファイル・hex でない名前は辿らず動かさない（置き場の外を消さない）。
+        /// `reclaim/` 内の symlink は名前だけ消し、毎回 `failed` に残り続けない。
         #[test]
         fn sec1_5395_reclaim_does_not_follow_symlinks_or_touch_foreign_names() {
             let (root, store, sha) = setup("foreign");
@@ -465,12 +480,15 @@ mod tests {
             let reclaim_dir = root.join("rootfs").join("reclaim");
             fs::create_dir_all(&reclaim_dir).expect("reclaim");
             symlink(&outside, reclaim_dir.join(hex(0xd3))).expect("symlink in reclaim");
+            fs::write(reclaim_dir.join(hex(0xd4)), b"f").expect("file in reclaim");
 
             let out = reclaim(&store);
             assert_eq!(out.detached, Vec::<String>::new());
-            assert_eq!(out.removed, Vec::<String>::new());
-            assert_eq!(out.failed.len(), 1);
+            assert_eq!(out.removed, vec![hex(0xd3), hex(0xd4)]);
+            assert_eq!(out.failed, vec![]);
             assert!(outside.join("keep").is_file());
+            assert!(fs::symlink_metadata(reclaim_dir.join(hex(0xd3))).is_err());
+            assert!(fs::symlink_metadata(reclaim_dir.join(hex(0xd4))).is_err());
             assert!(
                 fs::symlink_metadata(sha.join(hex(0xd1)))
                     .expect("link")

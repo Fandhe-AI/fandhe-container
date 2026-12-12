@@ -428,6 +428,56 @@ mod tests {
             assert_eq!(h.leases(&store), Vec::<PullId>::new());
         }
 
+        /// OCI-7・SEC-5・#5395: `ensure_rootfs` が公開した木は、保持のリースがある間は回収で残り、
+        /// abort の後の回収で記録ごと消える。
+        #[test]
+        fn oci7_5395_reclaim_keeps_held_tree_until_abort() {
+            use crate::image_management::{ReclaimEntry, RootfsReclaim};
+            let h = Hold::new("hold-reclaim");
+            let store = ImageStore::open(&h.root).expect("open");
+            let session = store.begin_pull_generated().expect("pull");
+            h.ensure(&session);
+            let entry = h
+                .root
+                .join("rootfs")
+                .join("sha256")
+                .join(hex_of(&h.config).expect("hex"));
+            let mut rm = |e: &ReclaimEntry<'_>| e.remove_rootfs();
+            let out = store.reclaim_unused_rootfs(&mut rm).expect("reclaim");
+            assert_eq!(out, RootfsReclaim::default());
+            assert!(entry.join(RECORD_FILE).is_file());
+            session.abort().expect("abort");
+            let out = store.reclaim_unused_rootfs(&mut rm).expect("reclaim");
+            let hex = vec![hex_of(&h.config).expect("hex").to_owned()];
+            assert_eq!(
+                out,
+                RootfsReclaim {
+                    detached: hex.clone(),
+                    removed: hex,
+                    ..RootfsReclaim::default()
+                }
+            );
+            assert!(!entry.exists());
+        }
+
+        /// OCI-7・SEC-5・#5395: 記録の無い公開済みの木（回収が記録を外した後に戻ったもの）は使わず拒否する。
+        #[test]
+        fn oci7_5395_published_tree_without_record_is_refused() {
+            let h = Hold::new("no-record");
+            let store = ImageStore::open(&h.root).expect("open");
+            let session = store.begin_pull_generated().expect("pull");
+            h.ensure(&session);
+            let entry = h
+                .root
+                .join("rootfs")
+                .join("sha256")
+                .join(hex_of(&h.config).expect("hex"));
+            fs::remove_file(entry.join(RECORD_FILE)).expect("remove record");
+            // 展開器は呼ばれれば PublishFailed を返す。RecordMissing なら展開の前に拒否している。
+            let err = h.try_ensure(&session, true).expect_err("refused");
+            assert!(matches!(err, RootfsRecordError::RecordMissing), "{err:?}");
+        }
+
         /// OCI-7・#5395: publish は保持のリースも外し、以後は登録済みの manifest が木を守る。
         #[test]
         fn oci7_5395_rootfs_hold_released_by_publish() {

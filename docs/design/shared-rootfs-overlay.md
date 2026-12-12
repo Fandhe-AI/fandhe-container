@@ -100,6 +100,8 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - **公開前の保持**: oci の `PullSession::ensure_rootfs` は照合・公開の前に config へこの pull のリースを付け、manifest の登録まで木を守る。
   同じ config の blob のトークンの解放（`release_leased`・再利用の Absent）では外さず、publish・abort だけが外す（`PullSession` の `rootfs_held`）
 - **回収の手順**（oci の `ImageStore::reclaim_unused_rootfs`）: `rootfs/sha256/<config-hex>` は、登録済み manifest の config か pull のリースがある config なら生きている
+  - コンテナ参照（CRI・CLI とも create から delete まで保つ）の木は manifest の config として生きている。参照のある manifest は在庫から外せず（`remove_manifest`・削除ジャーナルの再実行が拒否）、在庫に無い manifest への参照が残る間は何も外さないため。
+    参照は config を持たないので、この不変条件を外すなら参照に config を記録してから回収の live に足す
   - 直列: 回収の全体を root 直下の `@reclaim-lock` の排他で 1 本ずつにする。取れなければ何もせずに返し、次の回収で拾う。
     ロックの順は `@reclaim-lock` ＞ `@lock`（`@lock` を持ったまま取らない）
   - 名前を外す: ストアのロックの中で、生きていないディレクトリだけを `rootfs/reclaim/<hex>` へ rename する。symlink・ファイル・hex でない名前は動かさない。

@@ -2,6 +2,7 @@
 //!
 //! 公開 API だけを通し、次を照合する。
 //! - manifest と pull のリースが木を守り、どちらも外れた後の回収で木が消える
+//! - コンテナ参照のある木は image rm（実行中・停止中＋force）の後も残り、参照を外して消した後に消える
 //! - 別プロセスの回収の間は待たずに `busy` で返し、そのプロセスが落ちた後の回収が残骸ごと片付ける
 //!
 //! 待ちにはすべて期限を置く（REPAIR-5）。
@@ -18,8 +19,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fandhe_container_oci::image_management::{
-    BlobReuse, ImageRmOptions, ImageRmTarget, ImageStore, ManifestComposition, PullId,
-    PullPublishRequest, ReclaimEntry, RootfsReclaim, StoppedContainers,
+    BlobReuse, ContainerRefId, ImageRmKind, ImageRmOptions, ImageRmTarget, ImageStore,
+    ManifestComposition, PullId, PullPublishRequest, ReclaimEntry, RootfsReclaim,
+    StoppedContainers,
 };
 use fandhe_container_oci::reference::Digest;
 use sha2::{Digest as _, Sha256};
@@ -118,6 +120,66 @@ fn oci7_5395_reclaim_keeps_trees_until_manifest_and_lease_are_gone() {
             .count(),
         0
     );
+}
+
+/// OCI-7・SEC-5・#5395: 走っているコンテナが下位層に使う木は、image rm の拒否・停止中の `--force`
+/// （タグだけ外す）の後の回収でも残り、参照を外して image rm した後の回収で消える。
+/// 回収はコンテナ参照を manifest の config として守る（rootfs_reclaim.rs の live の計算）ため、その前提の回帰試験。
+#[test]
+fn oci7_sec5_5395_reclaim_keeps_trees_referenced_by_containers() {
+    let root = test_root::test_root("fc-oci-reclaim-it", "container");
+    let store = ImageStore::open(&root).expect("open");
+    let cfg = sha_of(b"config-c");
+    let layer = sha_of(b"layer-c");
+    let manifest = sha_of(b"manifest-c");
+    let mut s = store
+        .begin_pull(PullId::new("it-c").expect("id"))
+        .expect("begin");
+    for (d, data) in [(&cfg, &b"config-c"[..]), (&layer, &b"layer-c"[..])] {
+        let mut w = s.open_staged_blob(d).expect("writer");
+        std::io::Write::write_all(&mut w, data).expect("write");
+        w.commit().expect("commit");
+        s.verify_staged_blob(d, 1024).expect("verify");
+    }
+    let comp = ManifestComposition::new(cfg.clone(), vec![layer]).expect("comp");
+    s.publish(PullPublishRequest::new(manifest.clone(), comp))
+        .expect("publish");
+    let kept = tree(&root, &hex(&cfg));
+    let id = ContainerRefId::new("c-1").expect("id");
+    store.register_container_ref(&id, &manifest).expect("ref");
+    store.bind_container_ref(&id).expect("bind");
+    let rm = |opts: &ImageRmOptions, stopped: &StoppedContainers| {
+        store.lock().expect("lock").execute_image_rm(
+            store.root(),
+            &ImageRmTarget::Manifest(manifest.clone()),
+            opts,
+            stopped,
+        )
+    };
+
+    // 実行中: force でも拒否し、回収は何も外さない。
+    rm(&ImageRmOptions::force(), &StoppedContainers::new()).expect_err("in use");
+    assert_eq!(reclaim(&store), RootfsReclaim::default());
+    assert!(kept.join("rootfs").join("etc").join("f").is_file());
+
+    // 停止中＋force: タグだけ外し manifest は残るため、回収の後も木は残る。
+    let mut stopped = StoppedContainers::new();
+    stopped.insert(id.clone());
+    let out = rm(&ImageRmOptions::force(), &stopped).expect("untag");
+    assert_eq!(out.kind, ImageRmKind::UntagOnly);
+    assert_eq!(reclaim(&store), RootfsReclaim::default());
+    assert!(kept.join("unpack-record").is_file());
+
+    // 参照を外して消すと、次の回収で木が消える。
+    store.release_container_ref(&id).expect("release");
+    let out = rm(&ImageRmOptions::default(), &StoppedContainers::new()).expect("rm");
+    assert_eq!(out.kind, ImageRmKind::Deleted);
+    let out = reclaim(&store);
+    assert_eq!(
+        (out.detached, out.removed, out.failed),
+        (vec![hex(&cfg)], vec![hex(&cfg)], vec![])
+    );
+    assert!(!kept.exists());
 }
 
 const CHILD_TEST: &str = "oci7_5395_reclaim_child_stops_mid_removal";

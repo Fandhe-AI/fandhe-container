@@ -26,10 +26,11 @@ use std::io::Read as _;
 use std::path::PathBuf;
 
 use super::{IMAGE_STORE_BLOB_DIR, ImageStore};
-use crate::config::{MAX_CONFIG_BYTES, parse_image_config_rootfs};
+use crate::config::{ImageRootFs, MAX_CONFIG_BYTES, parse_image_config_rootfs};
 use crate::error::{OciError, OciErrorCode};
 use crate::instrument::{NoopOciOpRecorder, OciOpRecorder};
 use crate::layer::{BlobFileFacts, VerifiedLayerBlob, check_blob_trust, verify_bytes_digest};
+use crate::manifest::Descriptor;
 use crate::reference::Digest;
 
 fn err(code: OciErrorCode, msg: &'static str) -> OciError {
@@ -76,6 +77,7 @@ pub struct StoredImageLayers {
     manifest: Digest,
     config: Digest,
     layers: Vec<StoredImageLayer>,
+    rootfs: ImageRootFs,
 }
 
 impl StoredImageLayers {
@@ -92,6 +94,11 @@ impl StoredImageLayers {
     /// 下位から順のレイヤー。
     pub fn layers(&self) -> &[StoredImageLayer] {
         &self.layers
+    }
+
+    /// 検証済み config の `rootfs`（[`super::PullSession::ensure_rootfs`] の入力）。
+    pub fn rootfs(&self) -> &ImageRootFs {
+        &self.rootfs
     }
 }
 
@@ -123,7 +130,8 @@ impl ImageStore {
                 "too many layers in the image",
             ));
         }
-        let diff_ids = self.read_config_diff_ids(composition.config())?;
+        let rootfs = self.read_config_rootfs(composition.config())?;
+        let diff_ids = rootfs.diff_ids();
         if layers.len() != media_types.len() || layers.len() != diff_ids.len() {
             return Err(err(
                 OciErrorCode::DataLoss,
@@ -133,7 +141,7 @@ impl ImageStore {
         let out = layers
             .iter()
             .zip(media_types)
-            .zip(&diff_ids)
+            .zip(diff_ids)
             .map(|((digest, media_type), diff_id)| {
                 let hex = digest
                     .as_str()
@@ -154,7 +162,37 @@ impl ImageStore {
             manifest: manifest.clone(),
             config: composition.config().clone(),
             layers: out,
+            rootfs,
         })
+    }
+
+    /// `layers` を [`super::PullSession::ensure_rootfs`] へ渡す descriptor 列にする（#5395・OCI-7・OCI-1）。
+    ///
+    /// 在庫は layer の size を持たないため、各 blob を fd 起点で開いた fstat の大きさを size にする。
+    /// - 前提: size は参考値で、内容は `ensure_rootfs` の `open_layer`（[`ImageStore::open_verified_layer`]）が
+    ///   開き直したハンドルの digest で照合する。ここでは検証しない
+    /// - エラー: blob が無ければ `NotFound`、fstat に失敗すれば `DataLoss`
+    pub fn layer_descriptors(
+        &self,
+        layers: &StoredImageLayers,
+    ) -> Result<Vec<Descriptor>, OciError> {
+        layers
+            .layers()
+            .iter()
+            .map(|l| {
+                let size = self
+                    .open_cached_blob(l.digest())?
+                    .metadata()
+                    .map_err(|_| err(OciErrorCode::DataLoss, "layer blob could not be inspected"))?
+                    .len();
+                Ok(Descriptor {
+                    media_type: l.media_type().to_owned(),
+                    digest: l.digest().clone(),
+                    size,
+                    platform: None,
+                })
+            })
+            .collect()
     }
 
     /// レイヤーの blob を検査済み root の fd 起点で開き、同じハンドルで信頼条件・digest・サイズを確かめて返す
@@ -243,10 +281,9 @@ impl ImageStore {
         crate::config::parse_image_config_process(&body)
     }
 
-    /// config blob を読み、`diff_ids` を解析する。
-    fn read_config_diff_ids(&self, config: &Digest) -> Result<Vec<Digest>, OciError> {
+    /// config blob を読み、`rootfs` を解析する。
+    fn read_config_rootfs(&self, config: &Digest) -> Result<ImageRootFs, OciError> {
         let body = self.read_verified_config_body(config)?;
-        let rootfs = parse_image_config_rootfs(&body)?;
-        Ok(rootfs.diff_ids().to_vec())
+        parse_image_config_rootfs(&body)
     }
 }

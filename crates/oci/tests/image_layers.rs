@@ -335,3 +335,102 @@ mod proc_fd {
         assert!(ExtractRoot::open_existing_dir(Path::new(&dlink)).is_err());
     }
 }
+
+/// OCI-7・OCI-1・#5395: 在庫から引いた descriptor 列と `rootfs` をそのまま `ensure_rootfs` へ渡すと、
+/// 各 blob が digest で検証され、manifest の並び・mediaType・diff_id・blob の大きさで展開段へ届く。
+#[test]
+fn oci7_oci1_5395_layer_descriptors_feed_ensure_rootfs() {
+    use fandhe_container_oci::image_management::{
+        RootfsRecordError, RootfsUnpackRequest, RootfsUnpackSteps,
+    };
+    use fandhe_container_oci::layer::VerifiedLayerBlob;
+    use fandhe_container_oci::layer::extract::{ExtractOptions, ExtractRoot, ImageLayer};
+    use fandhe_container_oci::manifest::Descriptor;
+    use std::cell::RefCell;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let root = Root::new("descriptors");
+    let store = ImageStore::open(root.path()).expect("open");
+    let f = seed(&store, "d-1", Some(vec![TAR, TAR, TAR_GZIP]), None);
+    let got = store.image_layers(&f.manifest).expect("layers");
+    assert_eq!(got.rootfs().diff_ids(), f.diff_ids.as_slice());
+    let descs = store.layer_descriptors(&got).expect("descriptors");
+    let expect: Vec<(String, Digest, u64)> = f
+        .layers
+        .iter()
+        .zip([TAR, TAR, TAR_GZIP])
+        .map(|(d, t)| {
+            let len = fs::metadata(root.blob(d)).expect("blob meta").len();
+            (t.to_owned(), d.clone(), len)
+        })
+        .collect();
+    let actual: Vec<(String, Digest, u64)> = descs
+        .iter()
+        .map(|d| (d.media_type.clone(), d.digest.clone(), d.size))
+        .collect();
+    assert_eq!(actual, expect);
+
+    let owner = fs::metadata(root.path()).expect("meta").uid();
+    let seen = RefCell::new(Vec::new());
+    let open_layer = |d: &Descriptor| {
+        let file = store
+            .open_cached_blob(&d.digest)
+            .map_err(RootfsRecordError::Extract)?;
+        VerifiedLayerBlob::from_file(file, &d.digest, d.size, owner)
+            .map_err(RootfsRecordError::Extract)
+    };
+    let extract = |layers: &[ImageLayer<'_>], _: &ExtractRoot| {
+        seen.borrow_mut().extend(
+            layers
+                .iter()
+                .map(|l| (l.media_type.to_owned(), l.diff_id.clone(), l.blob.size())),
+        );
+        Ok(())
+    };
+    let steps = RootfsUnpackSteps::<RootfsRecordError> {
+        check: &|| Ok(()),
+        open_layer: &open_layer,
+        before_unpack: &|| Ok(()),
+        extract: &extract,
+    };
+    let options = ExtractOptions::new();
+    let session = store.begin_pull_generated().expect("pull");
+    session
+        .ensure_rootfs(
+            RootfsUnpackRequest {
+                config: got.config(),
+                layers: &descs,
+                rootfs: got.rootfs(),
+                options: &options,
+                owner,
+            },
+            &steps,
+        )
+        .expect("ensure_rootfs");
+    let want: Vec<(String, Digest, u64)> = expect
+        .iter()
+        .zip(&f.diff_ids)
+        .map(|((t, _, len), id)| (t.clone(), id.clone(), *len))
+        .collect();
+    assert_eq!(*seen.borrow(), want);
+    assert!(
+        root.path()
+            .join("rootfs")
+            .join("sha256")
+            .join(hex(&f.config))
+            .join("rootfs")
+            .is_dir()
+    );
+}
+
+/// OCI-7・#5395: blob が消えた layer は descriptor にできず NotFound。
+#[test]
+fn oci7_5395_layer_descriptors_missing_blob_is_not_found() {
+    let root = Root::new("descriptors-missing");
+    let store = ImageStore::open(root.path()).expect("open");
+    let f = seed(&store, "d-2", Some(vec![TAR, TAR, TAR_GZIP]), None);
+    let got = store.image_layers(&f.manifest).expect("layers");
+    fs::remove_file(root.blob(&f.layers[1])).expect("rm blob");
+    let e = store.layer_descriptors(&got).expect_err("missing");
+    assert_eq!(e.code(), OciErrorCode::NotFound);
+}

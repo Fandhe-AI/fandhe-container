@@ -187,6 +187,9 @@ impl ImageStore {
         let sha256 = rootfs.open_subdir("sha256").map_err(open_err)?;
         if let Some(sha256) = &sha256 {
             let guard = self.lock()?;
+            // コンテナ参照の木は manifest の config として live に入る。参照のある manifest は在庫から外せず
+            // （remove_manifest・ジャーナルの再実行が拒否）、在庫に無い manifest への参照が残れば何も外さない。
+            // 参照は config を持たないため、それ以上は足せない。計算と rename は参照の登録と同じ `@lock` の中。
             if !guard.has_unresolved_container_refs() {
                 let live: BTreeSet<&str> = guard
                     .manifests()

@@ -233,7 +233,7 @@ fn prepare_rootfs_verified(rootfs: &Path) -> Result<PreparedRootfs, ExecError> {
 
 /// rootfs 指定の形式検証（副作用なし）。相対パス・NUL・`..`・`/` そのもの（ホスト root）を
 /// 違反記録付きで拒否する。
-fn validate_rootfs_path(rootfs: &Path) -> Result<(), ExecError> {
+pub(super) fn validate_rootfs_path(rootfs: &Path) -> Result<(), ExecError> {
     let violation = |r: ViolationReason| {
         ExecError::from_violation_at(r, Some(rootfs), IsolationStage::PrepareRootfs)
     };

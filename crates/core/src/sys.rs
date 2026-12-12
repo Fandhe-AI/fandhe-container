@@ -1965,6 +1965,17 @@ unsafe extern "C" {
     // SAFETY（宣言そのものの妥当性）: `int fstatfs(int fd, struct statfs *buf)`。構造体は下の
     // [`StatFs`]（arch 別に個別定義）で、カーネルが書く 120 バイトを確保する。
     fn fstatfs(fd: i32, buf: *mut StatFs) -> i32;
+    // SAFETY（宣言そのものの妥当性）: `int fsetxattr(int fd, const char *name, const void *value, size_t size,
+    // int flags)`（glibc 2.3+ / musl。LP64 で `size_t` は usize）。user.* xattr の書き込みに使う（OCI-2・SEC-5）。
+    fn fsetxattr(
+        fd: i32,
+        name: *const core::ffi::c_char,
+        value: *const core::ffi::c_void,
+        size: usize,
+        flags: i32,
+    ) -> i32;
+    // SAFETY（宣言そのものの妥当性）: `int fremovexattr(int fd, const char *name)`。
+    fn fremovexattr(fd: i32, name: *const core::ffi::c_char) -> i32;
     // SAFETY（宣言そのものの妥当性）: `int socket(int domain, int type, int protocol)`。
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     // SAFETY（宣言そのものの妥当性）: `ssize_t sendto(int fd, const void *buf, size_t len, int flags,
@@ -2727,9 +2738,10 @@ pub(crate) fn open_tree_clone_host_sysfs(src: &VerifiedHostSysfsFd) -> Result<Ow
 /// tmpfs の `statfs.f_type`（include/uapi/linux/magic.h の `TMPFS_MAGIC`。アーキテクチャ非依存）。
 pub(crate) const TMPFS_MAGIC: i64 = 0x0102_1994;
 
+/// `fsetxattr(2)` の作成だけのフラグ（include/uapi/linux/xattr.h の `XATTR_CREATE`。アーキテクチャ非依存）。
+const XATTR_CREATE: i32 = 1;
+
 /// overlayfs の `statfs.f_type`（include/uapi/linux/magic.h の `OVERLAYFS_SUPER_MAGIC`。アーキテクチャ非依存）。
-// 呼び出し側（start での組み立て）は #5395 の後続で配線する。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
 
 /// procfs の `statfs.f_type`（include/uapi/linux/magic.h の `PROC_SUPER_MAGIC`。アーキテクチャ非依存）。
@@ -3084,7 +3096,6 @@ fn create_tmpfs_mount(params: &TmpfsParams) -> Result<OwnedFd, SysError> {
 }
 
 /// [`new_detached_overlay`] の 3 層。いずれも呼び出し側が検証して固定した O_PATH のディレクトリ fd。
-#[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線する。
 pub(crate) struct OverlayLayers<'a> {
     pub(crate) lower: BorrowedFd<'a>,
     pub(crate) upper: BorrowedFd<'a>,
@@ -3094,7 +3105,6 @@ pub(crate) struct OverlayLayers<'a> {
 /// [`new_detached_overlay`] に渡せるフラグ。可変なのは nosuid・noexec の 2 値だけで、`nodev` は常に付ける
 /// （任意のビットを渡せない型にして SEC-1 の fail-closed を保つ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // 呼び出し側は #5395 の後続で配線する。
 pub(crate) struct OverlayMountFlags {
     pub(crate) nosuid: bool,
     pub(crate) noexec: bool,
@@ -3102,7 +3112,6 @@ pub(crate) struct OverlayMountFlags {
 
 impl OverlayMountFlags {
     /// `fsmount(2)` の `attr_flags` 値（`MOUNT_ATTR_NODEV` は固定）。
-    #[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
     pub(crate) fn attr_bits(self) -> u32 {
         let mut f = consts::MOUNT_ATTR_NODEV;
         if self.nosuid {
@@ -3122,7 +3131,6 @@ impl OverlayMountFlags {
 /// Documentation/filesystems/overlayfs.rst で確認した。層の名前は `kern_path(LOOKUP_FOLLOW)` で magic link が fd の
 /// 実体へ解決される。`userxattr` は非特権 user namespace で必須で、`redirect_dir` は `nofollow`・`metacopy` は
 /// `off` でないと `EINVAL` になる。設計は docs/design/shared-rootfs-overlay.md。
-#[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
 fn overlay_fsconfig_params(
     lower: RawFd,
     upper: RawFd,
@@ -3156,7 +3164,6 @@ fn overlay_fsconfig_params(
 /// - 前提: `flags` は lower・upper 両方の `ST_NOSUID`・`ST_NOEXEC` の OR（層のマウントの値は引き継がれない）
 /// - 戻り値: 未接続のマウントの fd。接続は [`move_mount_empty_path`]。閉じればカーネルが破棄する
 /// - エラー: `ENOSYS` は [`SysError::Unsupported`]、ほかは各 syscall の errno（縮退しない）
-#[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
 pub(crate) fn new_detached_overlay(
     layers: &OverlayLayers<'_>,
     flags: OverlayMountFlags,
@@ -5358,6 +5365,51 @@ pub(crate) fn mount_flags(fd: BorrowedFd<'_>) -> Result<MountFlags, SysError> {
     statfs_of(fd).map(|buf| MountFlags(buf.f_flags))
 }
 
+/// 開いた `fd` へ `user.*` xattr `name` を `value` で新しく作る（`XATTR_CREATE`。既存の属性は置き換えない）。
+/// overlay の upper の試し書きに使う（OCI-2）。
+/// - 前提: `fd` は `O_PATH` でない（`O_PATH` は `EBADF`）
+/// - エラー: `name` が `user.` で始まらなければ `EINVAL`（呼び出さない）。既にあれば `Os(EEXIST)`（触らない）。
+///   FS が非対応なら `Os(EOPNOTSUPP)`
+pub(crate) fn create_user_xattr(
+    fd: BorrowedFd<'_>,
+    name: &CStr,
+    value: &[u8],
+) -> Result<(), SysError> {
+    check_user_xattr_name(name)?;
+    // SAFETY: `name` は NUL 終端の借用で呼び出しの間生存する。`value` のポインタと長さは同じ slice から取り、
+    // カーネルはその範囲だけを読む（空の slice でも長さ 0 で読まない）。`fd` は生存中の `BorrowedFd`。
+    let rc = unsafe {
+        fsetxattr(
+            fd.as_raw_fd(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            XATTR_CREATE,
+        )
+    };
+    if rc == -1 { Err(last_error()) } else { Ok(()) }
+}
+
+/// 開いた `fd` から `user.*` xattr `name` を消す。
+/// - エラー: `name` が `user.` で始まらなければ `EINVAL`（呼び出さない）。属性が無ければ `Os(ENODATA)`
+pub(crate) fn remove_user_xattr(fd: BorrowedFd<'_>, name: &CStr) -> Result<(), SysError> {
+    check_user_xattr_name(name)?;
+    // SAFETY: `name` は NUL 終端の借用で呼び出しの間生存する。`fd` は生存中の `BorrowedFd`。
+    let rc = unsafe { fremovexattr(fd.as_raw_fd(), name.as_ptr()) };
+    if rc == -1 { Err(last_error()) } else { Ok(()) }
+}
+
+/// xattr ラッパーの共通の前検査（対応 arch と `user.` 名前空間に限る。`trusted.*`・`security.*` は書かせない）。
+fn check_user_xattr_name(name: &CStr) -> Result<(), SysError> {
+    if !consts::SUPPORTED {
+        return Err(SysError::Unsupported);
+    }
+    if !name.to_bytes().starts_with(b"user.") {
+        return Err(SysError::Os(consts::EINVAL));
+    }
+    Ok(())
+}
+
 /// `fstatfs(2)` の本体（[`fs_type`]・[`mount_flags`] が共有する）。
 fn statfs_of(fd: BorrowedFd<'_>) -> Result<StatFs, SysError> {
     if !consts::SUPPORTED {
@@ -6017,6 +6069,7 @@ mod libc_abi {
 
     const _: () = {
         libc_const_eq!(super::AT_FDCWD, i32, libc::AT_FDCWD, c_int);
+        libc_const_eq!(super::XATTR_CREATE, i32, libc::XATTR_CREATE, c_int);
         libc_const_eq!(super::TMPFS_MAGIC, i64, libc::TMPFS_MAGIC, c_long);
         libc_const_eq!(
             super::OVERLAYFS_SUPER_MAGIC,
@@ -6278,6 +6331,16 @@ mod libc_abi {
         unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int,
         super::unlinkat,
         libc::unlinkat
+    );
+    fn_type_eq!(
+        unsafe extern "C" fn(c_int, *const c_char, *const c_void, libc::size_t, c_int) -> c_int,
+        super::fsetxattr,
+        libc::fsetxattr
+    );
+    fn_type_eq!(
+        unsafe extern "C" fn(c_int, *const c_char) -> c_int,
+        super::fremovexattr,
+        libc::fremovexattr
     );
     fn_type_eq!(
         unsafe extern "C" fn(c_int, c_int, c_int) -> c_int,

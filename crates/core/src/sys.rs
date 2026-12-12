@@ -2728,8 +2728,6 @@ pub(crate) fn open_tree_clone_host_sysfs(src: &VerifiedHostSysfsFd) -> Result<Ow
 pub(crate) const TMPFS_MAGIC: i64 = 0x0102_1994;
 
 /// overlayfs の `statfs.f_type`（include/uapi/linux/magic.h の `OVERLAYFS_SUPER_MAGIC`。アーキテクチャ非依存）。
-// 呼び出し側（start での組み立て）は #5395 の後続で配線する。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
 
 /// procfs の `statfs.f_type`（include/uapi/linux/magic.h の `PROC_SUPER_MAGIC`。アーキテクチャ非依存）。
@@ -3084,7 +3082,6 @@ fn create_tmpfs_mount(params: &TmpfsParams) -> Result<OwnedFd, SysError> {
 }
 
 /// [`new_detached_overlay`] の 3 層。いずれも呼び出し側が検証して固定した O_PATH のディレクトリ fd。
-#[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線する。
 pub(crate) struct OverlayLayers<'a> {
     pub(crate) lower: BorrowedFd<'a>,
     pub(crate) upper: BorrowedFd<'a>,
@@ -3094,7 +3091,6 @@ pub(crate) struct OverlayLayers<'a> {
 /// [`new_detached_overlay`] に渡せるフラグ。可変なのは nosuid・noexec の 2 値だけで、`nodev` は常に付ける
 /// （任意のビットを渡せない型にして SEC-1 の fail-closed を保つ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // 呼び出し側は #5395 の後続で配線する。
 pub(crate) struct OverlayMountFlags {
     pub(crate) nosuid: bool,
     pub(crate) noexec: bool,
@@ -3102,7 +3098,6 @@ pub(crate) struct OverlayMountFlags {
 
 impl OverlayMountFlags {
     /// `fsmount(2)` の `attr_flags` 値（`MOUNT_ATTR_NODEV` は固定）。
-    #[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
     pub(crate) fn attr_bits(self) -> u32 {
         let mut f = consts::MOUNT_ATTR_NODEV;
         if self.nosuid {
@@ -3122,7 +3117,6 @@ impl OverlayMountFlags {
 /// Documentation/filesystems/overlayfs.rst で確認した。層の名前は `kern_path(LOOKUP_FOLLOW)` で magic link が fd の
 /// 実体へ解決される。`userxattr` は非特権 user namespace で必須で、`redirect_dir` は `nofollow`・`metacopy` は
 /// `off` でないと `EINVAL` になる。設計は docs/design/shared-rootfs-overlay.md。
-#[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
 fn overlay_fsconfig_params(
     lower: RawFd,
     upper: RawFd,
@@ -3156,7 +3150,6 @@ fn overlay_fsconfig_params(
 /// - 前提: `flags` は lower・upper 両方の `ST_NOSUID`・`ST_NOEXEC` の OR（層のマウントの値は引き継がれない）
 /// - 戻り値: 未接続のマウントの fd。接続は [`move_mount_empty_path`]。閉じればカーネルが破棄する
 /// - エラー: `ENOSYS` は [`SysError::Unsupported`]、ほかは各 syscall の errno（縮退しない）
-#[allow(dead_code)] // 呼び出し側（start での組み立て）は #5395 の後続で配線し、そのとき外す。
 pub(crate) fn new_detached_overlay(
     layers: &OverlayLayers<'_>,
     flags: OverlayMountFlags,

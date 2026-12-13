@@ -5320,8 +5320,8 @@ fn has_flag(bits: i64, mask: i64) -> bool {
 }
 
 impl MountFlags {
-    /// 生の `f_flags` から作る（単体テストが境界値を組み立てる用）。
-    #[cfg(test)]
+    /// 生の `f_flags` から作る（試験が境界値を組み立てる用）。
+    #[cfg(any(test, feature = "exec-test-support"))]
     pub(crate) const fn from_bits(bits: i64) -> Self {
         Self(bits)
     }

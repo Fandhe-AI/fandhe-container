@@ -229,6 +229,67 @@ fn check_mounted_top(
     Ok(())
 }
 
+/// 試験専用: overlay の 7 つの拒否を本番の検査関数で作る（並びは `ViolationReason::ROOTFS_OVERLAY_REASONS`。SEC-4）。
+///
+/// - 前提: `scratch` は空の書き込める絶対パスのディレクトリ。すり替えはその配下の実ディレクトリで作る
+/// - 戻り値: 各検査の結果（`Ok` は拒否されなかったこと。判定は呼び出し側）
+/// - エラー: 準備（ディレクトリの作成・固定）の失敗
+#[cfg(any(test, feature = "exec-test-support"))]
+pub(super) fn overlay_rejections_for_test(
+    scratch: &Path,
+) -> Result<Vec<Result<(), ExecError>>, ExecError> {
+    const VALID: i64 = 0x20;
+    const NODEV: i64 = 0x4;
+    const RDONLY: i64 = 0x1;
+    let flags = MountFlags::from_bits;
+    let dir = |name: &str| {
+        let p = scratch.join(name);
+        std::fs::create_dir(&p)
+            .map_err(|e| ExecError::from_io(&e, STAGE, "create a test layer"))?;
+        Ok::<_, ExecError>(p)
+    };
+    let (lower, upper, work, rootfs, other) = (
+        dir("lower")?,
+        dir("upper")?,
+        dir("work")?,
+        dir("rootfs")?,
+        dir("other")?,
+    );
+    let pin = |p: &Path| pin_rootfs(p).map(|pinned| pinned.dir);
+    // 検証の後に lower を別の実ディレクトリへ差し替えた状態（固定した fd と開き直した実体が食い違う）。
+    let (swapped, upper_fd, work_fd, target) =
+        (pin(&other)?, pin(&upper)?, pin(&work)?, pin(&rootfs)?);
+    let swap = mount_overlay_rootfs_verified(
+        &rootfs,
+        &OverlayLayerPaths {
+            lower: &lower,
+            upper: &upper,
+            work: &work,
+        },
+        &OverlayPins {
+            lower: swapped.as_fd(),
+            upper: upper_fd.as_fd(),
+            work: work_fd.as_fd(),
+            target: target.as_fd(),
+        },
+    );
+    let want = OverlayMountFlags {
+        nosuid: false,
+        noexec: false,
+    };
+    let top = VALID | NODEV;
+    let magic = sys::OVERLAYFS_SUPER_MAGIC;
+    Ok(vec![
+        swap.map(drop),
+        check_upper_fs(magic),
+        Err(xattr_probe_error(sys::SysError::Os(sys::EOPNOTSUPP))),
+        check_work_entries(&[OsString::from("x")]),
+        overlay_flags(flags(0), flags(VALID)).map(drop),
+        check_mounted_top(true, magic, flags(top | RDONLY), want),
+        check_mounted_top(false, magic, flags(top), want),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -790,50 +851,11 @@ mod tests {
             "fandhe-overlay-audit",
             std::time::Duration::from_secs(10),
         );
-        let dir = |name: &str| {
-            let p = scratch.path().join(name);
-            std::fs::create_dir(&p).unwrap();
-            p
-        };
-        let (lower, upper, work, rootfs, other) = (
-            dir("lower"),
-            dir("upper"),
-            dir("work"),
-            dir("rootfs"),
-            dir("other"),
-        );
-        let pin = |p: &Path| pin_rootfs(p).unwrap().dir;
-        let (swapped, upper_fd, work_fd, target) =
-            (pin(&other), pin(&upper), pin(&work), pin(&rootfs));
-        let swap = mount_overlay_rootfs_verified(
-            &rootfs,
-            &OverlayLayerPaths {
-                lower: &lower,
-                upper: &upper,
-                work: &work,
-            },
-            &OverlayPins {
-                lower: swapped.as_fd(),
-                upper: upper_fd.as_fd(),
-                work: work_fd.as_fd(),
-                target: target.as_fd(),
-            },
-        )
-        .unwrap_err();
-        let want = OverlayMountFlags {
-            nosuid: false,
-            noexec: false,
-        };
-        let top = VALID | NODEV;
-        let errors = [
-            swap,
-            check_upper_fs(OVERLAY).unwrap_err(),
-            xattr_probe_error(sys::SysError::Os(sys::EOPNOTSUPP)),
-            check_work_entries(&[OsString::from("x")]).unwrap_err(),
-            overlay_flags(flags(0), flags(VALID)).unwrap_err(),
-            check_mounted_top(true, OVERLAY, flags(top | RDONLY), want).unwrap_err(),
-            check_mounted_top(false, OVERLAY, flags(top), want).unwrap_err(),
-        ];
+        let errors: Vec<ExecError> = overlay_rejections_for_test(scratch.path())
+            .expect("prepare")
+            .into_iter()
+            .map(|r| r.expect_err("rejected"))
+            .collect();
 
         let id = ContainerId::new("c1").expect("id");
         let mut seen = Vec::new();

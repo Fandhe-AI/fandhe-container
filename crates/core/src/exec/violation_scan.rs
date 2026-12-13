@@ -20,6 +20,11 @@
 //! supervisor の `load_exec_bundle` が目印つきの `TraitError` にして `err` 行へ載せる。`launch.rs` は pin 以外のコードも
 //! 含むため、そこに `ViolationReason::` を足すと照合に混ざる（足すなら一覧との関係を決めること）。start の経路は
 //! launch.rs ではなく `oci_runtime/start.rs` の `pin_rootfs_audited` が `RootfsPinError::violation` を launcher の拒否の記録先へ記録する。
+//!
+//! # overlay の組み立て（`ROOTFS_OVERLAY_REASONS`）
+//!
+//! `overlay_rootfs.rs` の拒否は launch の子の状態 pipe で親へ運ばれ、理由つきだけが記録される。本体に
+//! 理由なしの拒否（`ExecError::new(`・`ErrorCode::`）が無いことと、名指す理由が一覧と一致することを照合する（OCI-2・#5395）。
 
 use std::collections::BTreeSet;
 
@@ -30,6 +35,22 @@ use super::ViolationReason;
 /// `mod tests` 以降・コメント行・`EXEC_CHILD_VIOLATIONS` 自身の定義は数えない。拾いすぎは「失敗して判断を
 /// 迫る」側に倒れるため許容する。
 pub(super) fn violation_names(src: &str) -> BTreeSet<String> {
+    let kept = code_body(src);
+    const PREFIX: &str = "ViolationReason::";
+    kept.match_indices(PREFIX)
+        .filter_map(|(at, _)| {
+            let rest = kept.get(at + PREFIX.len()..)?;
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            (!name.is_empty()).then_some(name)
+        })
+        .collect()
+}
+
+/// 照合に使う本体（`mod tests` 以降・コメント行・`EXEC_CHILD_VIOLATIONS` の定義を除く）。
+fn code_body(src: &str) -> String {
     let body = src
         .split("\n#[cfg(test)]\nmod tests {")
         .next()
@@ -53,17 +74,7 @@ pub(super) fn violation_names(src: &str) -> BTreeSet<String> {
         kept.push_str(line);
         kept.push('\n');
     }
-    const PREFIX: &str = "ViolationReason::";
-    kept.match_indices(PREFIX)
-        .filter_map(|(at, _)| {
-            let rest = kept.get(at + PREFIX.len()..)?;
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            (!name.is_empty()).then_some(name)
-        })
-        .collect()
+    kept
 }
 
 /// 抽出した名前と一覧の差分 `(missing, stale)`。`missing` はコードにあって一覧に無い名前、`stale` は逆。
@@ -146,4 +157,45 @@ fn sec4_sup6_exec_worker_scan_detects_omission() {
     let (missing, stale) = violation_list_gaps(&found, &ViolationReason::EXEC_TARGET_REASONS);
     assert_eq!(missing, ["RootfsIsHostRoot"]);
     assert!(!stale.is_empty());
+}
+
+/// 理由なしの拒否の書き方（コードを直に決める）。overlay の組み立ての本体に現れてはならない。
+const REASONLESS_REJECTIONS: [&str; 2] = ["ExecError::new(", "ErrorCode::"];
+
+/// overlay の本体の理由なしの拒否（`REASONLESS_REJECTIONS` の現れ）を返す。
+fn reasonless_rejections(src: &str) -> Vec<&'static str> {
+    let body = code_body(src);
+    REASONLESS_REJECTIONS
+        .into_iter()
+        .filter(|pat| body.contains(pat))
+        .collect()
+}
+
+/// OCI-2・SEC-4・#5395: overlay の組み立ての拒否は全部理由つき（親の監査へ届く）。本体に理由なしの拒否が無く、
+/// 本体が名指す理由は `ROOTFS_OVERLAY_REASONS` と一致する（パスの検証・固定の理由は `rootfs.rs` 側が作る）。
+#[test]
+fn sec4_5395_overlay_rootfs_rejections_all_carry_reasons() {
+    let src = include_str!("overlay_rootfs.rs");
+    assert_eq!(reasonless_rejections(src), Vec::<&str>::new());
+    let (missing, stale) = violation_list_gaps(
+        &violation_names(src),
+        &ViolationReason::ROOTFS_OVERLAY_REASONS,
+    );
+    assert_eq!(
+        (missing, stale),
+        (Vec::<String>::new(), Vec::<String>::new())
+    );
+}
+
+/// 上の照合が理由なしの拒否を検出する根拠（合成ソース。コメントと試験の中は数えない）。
+#[test]
+fn sec4_5395_overlay_rootfs_scan_detects_reasonless_rejection() {
+    let bad = "fn f() -> ExecError {\n    ExecError::new(ErrorCode::FailedPrecondition, STAGE, \"x\")\n}\n";
+    assert_eq!(
+        reasonless_rejections(bad),
+        ["ExecError::new(", "ErrorCode::"]
+    );
+    let ok =
+        "// ExecError::new(\nfn f() {}\n#[cfg(test)]\nmod tests {\n    ErrorCode::Internal\n}\n";
+    assert_eq!(reasonless_rejections(ok), Vec::<&str>::new());
 }

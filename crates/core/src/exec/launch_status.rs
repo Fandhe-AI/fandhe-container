@@ -1117,6 +1117,52 @@ pub fn relay_landlock_failure_for_test(
     resolve_exec_phase_status(status, LaunchAudit { sink, container })
 }
 
+/// 結合試験専用: overlay の 7 つの拒否（`overlay_rootfs` の本番の検査関数で作る）を、段 `prepare_rootfs` の
+/// 子の符号化・状態 pipe・親の復号と記録まで本番と同じ関数で往復させる（SEC-4・OCI-2・#5395）。通常の利用者は呼ばない。
+///
+/// - 前提: `scratch` は空の書き込める絶対パスのディレクトリ（すり替えの再現に使う）
+/// - 戻り値: 拒否ごとの親の結果（並びは `ViolationReason::ROOTFS_OVERLAY_REASONS`）
+/// - エラー: 準備の失敗か、拒否されるはずの検査が通ったとき
+#[doc(hidden)]
+#[cfg(feature = "exec-test-support")]
+pub fn relay_rootfs_overlay_rejections_for_test(
+    scratch: &std::path::Path,
+    sink: &dyn AuditSink,
+    container: Option<&ContainerId>,
+) -> Result<Vec<AuditedRejection<ExecError>>, ExecError> {
+    let mut out = Vec::new();
+    for checked in super::overlay_rootfs::overlay_rejections_for_test(scratch)? {
+        let Err(error) = checked else {
+            return Err(ExecError::new(
+                ErrorCode::Internal,
+                IsolationStage::PrepareRootfs,
+                "an overlay check unexpectedly passed",
+            ));
+        };
+        let io = |e: std::io::Error| ExecError::from_io(&e, IsolationStage::Spawn, "test pipe");
+        let (r, w) = std::io::pipe().map_err(io)?;
+        let w = std::fs::File::from(std::os::fd::OwnedFd::from(w));
+        let r = std::fs::File::from(std::os::fd::OwnedFd::from(r));
+        report_failure(
+            &w,
+            &PrePivotFailure::from_exec_error(PrePivotStep::PrepareRootfs, &error),
+        )?;
+        drop(w);
+        let status = read_pre_pivot_status(&r, Duration::from_secs(5));
+        match resolve_pre_pivot_status(status, LaunchAudit { sink, container }) {
+            Ok(()) => {
+                return Err(ExecError::new(
+                    ErrorCode::Internal,
+                    IsolationStage::PrepareRootfs,
+                    "the parent accepted a rejected overlay",
+                ));
+            }
+            Err(rejection) => out.push(*rejection),
+        }
+    }
+    Ok(out)
+}
+
 /// 単体テスト専用: 子の失敗 `error`（段 `step`）を、子の符号化・状態 pipe・親の復号と記録まで本番と同じ関数で
 /// 往復させる（SEC-4・#2013）。`path_masks` / `masked_paths` の適用失敗が、実際の `ExecError` から親の監査記録まで
 /// 届くことを具体値で照合するために使う。

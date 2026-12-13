@@ -220,6 +220,10 @@ pub use launch_status::relay_landlock_failure_for_test;
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use launch_status::relay_mount_binds_failure_for_test;
+/// 結合試験 `tests/rootfs_overlay_audit.rs` 専用の再公開（SEC-4・OCI-2・#5395。通常の利用者は呼ばない）。
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub use launch_status::relay_rootfs_overlay_rejections_for_test;
 /// netns の素性の照合（NET-6・SEC-1）。launcher と `launch_intermediate` が使う crate 内の再公開。
 pub(crate) use netns_sync::{NetnsExpectation, NetnsHandover, NetnsIdentity, NetnsSyncRequest};
 pub(crate) use pod_shm::PodShmSetup;

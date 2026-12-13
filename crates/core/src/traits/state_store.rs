@@ -484,7 +484,7 @@ const MAX_IMAGE_ROOTFS_PATH_BYTES: usize = 4096;
 /// 1 要素以上の Normal 要素だけで、NUL・非 UTF-8・予約された展開先の接頭辞の要素・4096 バイト超を拒む。
 /// エラーは「must be relative」などの述部（呼び出し側が主語を付ける）。
 fn normalize_bundle_relative(path: &Path) -> Result<PathBuf, &'static str> {
-    if path.is_absolute() {
+    if path.is_absolute() || path.has_root() {
         return Err("must be relative");
     }
     let mut count = 0usize;
@@ -1630,9 +1630,12 @@ mod tests {
         let id = ContainerId::new("c").unwrap();
         let rec = store
             .create(
-                &CreateStateRequest::new(ContainerStatus::created(id.clone(), None), "/b".into())
-                    .unwrap()
-                    .with_rootfs_overlay(ov.clone()),
+                &CreateStateRequest::new(
+                    ContainerStatus::created(id.clone(), None),
+                    sample_bundle(),
+                )
+                .unwrap()
+                .with_rootfs_overlay(ov.clone()),
             )
             .unwrap();
         assert_eq!(rec.rootfs_overlay(), Some(&ov));

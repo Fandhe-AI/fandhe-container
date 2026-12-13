@@ -39,11 +39,20 @@ pub(crate) struct OverlayPins<'a> {
     pub(crate) target: BorrowedFd<'a>,
 }
 
+/// 載せた overlay の fd の組（どちらも establish の後の mount namespace で開いた O_PATH）。
+#[derive(Debug)]
+pub(crate) struct MountedOverlay {
+    /// overlay の top。`prepare_rootfs` の後の実体の照合（`verify_pinned`）の基準にする。
+    pub(crate) top: OwnedFd,
+    /// overlay に覆われた宛先。mnt_id は namespace ごとに違うため、bind の段の照合はこの fd で行う（#5395）。
+    pub(crate) covered: OwnedFd,
+}
+
 /// `rootfs`（空のディレクトリ）の上へ、`layers` の overlay を載せる。
 ///
 /// - 前提: `isolation` を作ったスレッドで、`prepare_rootfs` の前に呼ぶ。`/` は establish で再帰 private 済み
 /// - 前提: lower は展開済みの木で、書き換えない。upper・work は呼び出し側が所有者・権限を決めて作ったもの
-/// - 戻り値: 載せた overlay の top を固定した fd。`prepare_rootfs` の後の実体の照合（`verify_pinned`）の基準にする
+/// - 戻り値: 載せた overlay の top と覆われた宛先の fd（[`MountedOverlay`]）
 /// - エラー: 検査の拒否は理由つき（`ViolationReason::ROOTFS_OVERLAY_REASONS`。すり替えは `PermissionDenied`）。
 ///   syscall の失敗は errno のまま返し縮退しない。
 ///   接続の後に失敗した場合はマウントが残る（プロセスごと破棄する契約。`crate::exec` のモジュール doc）
@@ -52,7 +61,7 @@ pub(crate) fn mount_overlay_rootfs(
     rootfs: &Path,
     layers: &OverlayLayerPaths<'_>,
     pins: &OverlayPins<'_>,
-) -> Result<OwnedFd, ExecError> {
+) -> Result<MountedOverlay, ExecError> {
     isolation.verify_caller(STAGE)?;
     mount_overlay_rootfs_verified(rootfs, layers, pins)
 }
@@ -62,7 +71,7 @@ fn mount_overlay_rootfs_verified(
     rootfs: &Path,
     layers: &OverlayLayerPaths<'_>,
     pins: &OverlayPins<'_>,
-) -> Result<OwnedFd, ExecError> {
+) -> Result<MountedOverlay, ExecError> {
     for p in [rootfs, layers.lower, layers.upper, layers.work] {
         validate_rootfs_path(p)?;
     }
@@ -116,7 +125,10 @@ fn mount_overlay_rootfs_verified(
         sys::mount_flags(top.as_fd()).map_err(|e| sys_err(e, "fstatfs(rootfs)"))?,
         flags,
     )?;
-    Ok(top)
+    Ok(MountedOverlay {
+        top,
+        covered: target,
+    })
 }
 
 /// fd の `(st_dev, st_ino)`（mount namespace をまたいでも同じ実体なら一致する）。
@@ -665,7 +677,9 @@ mod tests {
             work: &work,
         };
         let fds = pin_all(&lower_fs, &upper, &work, &root);
-        let top = mount_overlay_rootfs_verified(&root, &layers, &pins(&fds)).unwrap();
+        let top = mount_overlay_rootfs_verified(&root, &layers, &pins(&fds))
+            .unwrap()
+            .top;
         assert_eq!(
             fd_identity(top.as_fd()).unwrap(),
             fd_identity(open(&root).as_fd()).unwrap()

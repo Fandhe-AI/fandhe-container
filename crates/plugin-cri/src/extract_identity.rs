@@ -313,6 +313,53 @@ mod tests {
         );
     }
 
+    /// SEC-5・OCI-1: 範囲写像の解決の失敗は区分（uid 0 は `PERMISSION_DENIED`）を保ち、文言は固定にする。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec5_oci1_5395_subordinate_resolution_failure_keeps_code_with_fixed_message() {
+        use fandhe_container_core::exec::IsolationPrivilege as P;
+        use fandhe_container_core::oci_runtime::SubordinateIdSource;
+        use fandhe_container_cri::error::CriErrorCode;
+        let dir =
+            std::env::temp_dir().join(format!("extract-identity-5395-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (su, sg) = (dir.join("subuid"), dir.join("subgid"));
+        std::fs::write(&su, "alice:100000:65536\n").expect("subuid");
+        std::fs::write(&sg, "alice:100000:65536\n").expect("subgid");
+        let source =
+            SubordinateIdSource::with_id_files(Some("alice".to_owned()), &su, &sg).expect("source");
+        let err = identity_from_privilege(P::RootlessSubordinateIds, Some(&source), 0, 0)
+            .expect_err("uid 0 is rejected");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(err.code(), CriErrorCode::PermissionDenied);
+        assert_eq!(
+            err.message(),
+            "failed to resolve the id mapping for image extraction"
+        );
+    }
+
+    /// SEC-5・CRI-2: 解決が 1 対 1 なら、自プロセスの実効 uid / gid を写像先にする。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec5_cri2_5395_resolve_single_id_uses_effective_ids() {
+        use fandhe_container_core::exec::IsolationPrivilege as P;
+        use std::os::unix::fs::MetadataExt as _;
+        // 新しく作ったファイルの所有者は実効 uid / gid（一時ディレクトリに setgid が無い前提）。
+        let probe =
+            std::env::temp_dir().join(format!("extract-identity-5395-ids-{}", std::process::id()));
+        std::fs::write(&probe, b"").expect("probe");
+        let meta = std::fs::metadata(&probe).expect("stat");
+        let _ = std::fs::remove_file(&probe);
+        let got = resolve_with(|| Ok((P::RootlessSingleId, None))).expect("single");
+        assert_eq!(
+            got,
+            ExtractIdentity::RootlessSingleId {
+                uid: meta.uid(),
+                gid: meta.gid()
+            }
+        );
+    }
+
     /// SEC-5・CRI-2・#4764: 解決の rootful 拒否は start と同じ区分・文言のまま返し、他の失敗は区分だけ保って固定文言にする。
     #[cfg(target_os = "linux")]
     #[test]

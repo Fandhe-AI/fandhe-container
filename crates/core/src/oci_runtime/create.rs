@@ -46,7 +46,8 @@ use crate::audit_log::AuditSink;
 use crate::observability::{OpName, OpRecorder};
 use crate::traits::{
     ContainerId, ContainerStatus, CreateRequest, CreateStateRequest, ErrorCode, GetStateRequest,
-    ImageRootfsOwnership, ImageRootfsRecord, StateRecord, StateStore, TraitError,
+    ImageRootfsOwnership, ImageRootfsRecord, RootfsOverlayRecord, StateRecord, StateStore,
+    TraitError,
 };
 
 /// bundle 直下の設定ファイル名（OCI Runtime Spec）。
@@ -141,7 +142,7 @@ fn create_inner(
     // delete が core の作った rootfs を消している間の create を排他する（検証より前に取る。OCI-7）。
     let _guard = lock_for_create(req.bundle())?;
     validate_bundle_audited(req.bundle(), audit)?;
-    create_state(store, req, None)
+    create_state(store, req, None, None)
 }
 
 /// delete が rootfs の後始末を終えるまで保持する bundle の所有ロックを、create 側が取る（OCI-7）。
@@ -169,17 +170,21 @@ fn lock_for_create(bundle: &Path) -> Result<Option<BundleLock>, TraitError> {
 }
 
 /// 状態を作る。`image_rootfs` は core が作って公開した rootfs の記録（展開器つきの create だけが渡す。
-/// 利用者が用意した rootfs には付けず、delete は触れない。OCI-7）。
+/// 利用者が用意した rootfs には付けず、delete は触れない。OCI-7）。`rootfs_overlay` は契約 17 の記録。
 fn create_state(
     store: &dyn StateStore,
     req: &CreateRequest,
     image_rootfs: Option<ImageRootfsRecord>,
+    rootfs_overlay: Option<&RootfsOverlayRecord>,
 ) -> Result<StateRecord, TraitError> {
     let status = ContainerStatus::created(req.id().clone(), None);
     let mut state_req = CreateStateRequest::new(status, req.bundle().to_path_buf())?
         .with_annotations(req.annotations().clone());
     if let Some(r) = image_rootfs {
         state_req = state_req.with_image_rootfs(r);
+    }
+    if let Some(r) = rootfs_overlay {
+        state_req = state_req.with_rootfs_overlay(r.clone());
     }
     store.create(&state_req)
 }
@@ -268,6 +273,13 @@ fn create_with_image_inner(
     req: &CreateRequest,
     audit: Option<ConfigAudit<'_>>,
 ) -> Result<StateRecord, TraitError> {
+    // overlay は展開済みの下位層を使うので、bundle へ展開する展開器とは両立しない（参照の登録より前に拒む）。
+    if image.rootfs_overlay().is_some() && image.unpacker().is_some() {
+        return Err(TraitError::new(
+            ErrorCode::InvalidArgument,
+            "rootfs overlay cannot be combined with an unpacker",
+        ));
+    }
     let register_name = OpName::new(IMAGE_REF_REGISTER_OP_NAME)?;
     let registration = recorder.record_op(&register_name, || {
         image.refs().register(req.id(), image.manifest())
@@ -339,7 +351,7 @@ fn create_with_image_inner(
             }
         },
     };
-    let created_state = create_state(store, req, image_rootfs);
+    let created_state = create_state(store, req, image_rootfs, image.rootfs_overlay());
     drop(guard);
     drop(held_rootfs);
     match created_state {
@@ -760,6 +772,9 @@ mod tests {
                 StateRecord::new(req.status().clone(), req.bundle().to_path_buf(), revision)?;
             if let Some(a) = req.annotations() {
                 record = record.with_annotations(a.clone());
+            }
+            if let Some(o) = req.rootfs_overlay() {
+                record = record.with_rootfs_overlay(o.clone());
             }
             records.insert(req.id().clone(), record.clone());
             Ok(record)
@@ -1316,6 +1331,88 @@ mod tests {
         );
     }
 
+    fn overlay() -> RootfsOverlayRecord {
+        RootfsOverlayRecord::new(
+            PathBuf::from("/images/rootfs/sha256/ab/rootfs"),
+            PathBuf::from("upper"),
+            PathBuf::from("work"),
+        )
+        .expect("overlay")
+    }
+
+    /// OCI-2(#5395): overlay は 登録 → 状態作成 → 確定 の順で状態へ記録される。
+    #[test]
+    fn oci2_5395_create_records_rootfs_overlay_after_register() {
+        let b = ready_bundle("ov-record");
+        let (store, refs, log) = fixture(None, Ok(ImageRefRegistration::Registered), None);
+        let ov = overlay();
+        let manifest = ImageManifestDigest::new(MANIFEST).expect("digest");
+        let record = create_with_image(
+            &store,
+            &OpRecorder::new(),
+            ContainerImage::new(&refs, &manifest).with_rootfs_overlay(&ov),
+            &b.request("c1"),
+        )
+        .expect("create");
+        assert_eq!(record.rootfs_overlay(), Some(&ov));
+        assert_eq!(
+            log_of(&log),
+            vec!["refs.register", "store.create", "refs.bind"]
+        );
+    }
+
+    /// OCI-2(#5395): overlay つきの状態作成が `AlreadyExists` で失敗したら、参照を外し記録も残さない。
+    #[test]
+    fn oci2_5395_overlay_state_create_failure_releases_ref() {
+        let b = ready_bundle("ov-exists");
+        let (store, refs, log) = fixture(
+            Some(ErrorCode::AlreadyExists),
+            Ok(ImageRefRegistration::Registered),
+            None,
+        );
+        let ov = overlay();
+        let manifest = ImageManifestDigest::new(MANIFEST).expect("digest");
+        let err = create_with_image(
+            &store,
+            &OpRecorder::new(),
+            ContainerImage::new(&refs, &manifest).with_rootfs_overlay(&ov),
+            &b.request("c1"),
+        )
+        .expect_err("must fail");
+        assert_eq!(err.code(), ErrorCode::AlreadyExists);
+        assert_eq!(
+            log_of(&log),
+            vec!["refs.register", "store.create", "refs.release"]
+        );
+        assert_eq!(store.inner.len(), 0);
+    }
+
+    /// OCI-2(#5395): overlay と展開器の併用は、参照の登録より前に `InvalidArgument` で拒む。
+    #[test]
+    fn oci2_5395_overlay_with_unpacker_rejected_before_register() {
+        let b = config_bundle("ov-unpack");
+        let (store, refs, log) = fixture(None, Ok(ImageRefRegistration::Registered), None);
+        let unpacker = LoggingUnpacker::new(&log, UnpackMode::Ok);
+        let ov = overlay();
+        let manifest = ImageManifestDigest::new(MANIFEST).expect("digest");
+        let err = create_with_image(
+            &store,
+            &OpRecorder::new(),
+            ContainerImage::new(&refs, &manifest)
+                .with_unpacker(&unpacker)
+                .with_rootfs_overlay(&ov),
+            &b.request("c1"),
+        )
+        .expect_err("must reject");
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            "rootfs overlay cannot be combined with an unpacker"
+        );
+        assert_eq!(log_of(&log), Vec::<&str>::new());
+        assert_eq!(store.inner.len(), 0);
+    }
+
     /// OCI-7: 登録が失敗したら状態は作らず、エラーはそのまま返る。
     #[test]
     fn oci7_create_register_failure_writes_no_state() {
@@ -1634,7 +1731,7 @@ mod tests {
     fn oci7_unpack_skipped_when_state_exists() {
         let b = config_bundle("unpack-stateexists");
         let (store, refs, log) = fixture(None, Ok(ImageRefRegistration::Registered), None);
-        create_state(&store.inner, &b.request("c1"), None).expect("pre-existing");
+        create_state(&store.inner, &b.request("c1"), None, None).expect("pre-existing");
         let unpacker = LoggingUnpacker::new(&log, UnpackMode::Ok);
         let err = run_unpacking(&store, &refs, &unpacker, &OpRecorder::new(), &b).expect_err("x");
         assert_eq!(err.code(), ErrorCode::AlreadyExists);

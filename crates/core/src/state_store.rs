@@ -119,8 +119,8 @@ use crate::traits::{
     Annotations, CgroupPlacement, CgroupScope, ContainerId, ContainerInstance, ContainerState,
     ContainerStatus, CreateStateRequest, DeleteStateRequest, DeleteStateResponse, ErrorCode,
     ExitTime, ExplicitStop, GetStateRequest, HealthStatus, ImageRootfsOwnership, ImageRootfsRecord,
-    ListStateRequest, StateList, StateListCursor, StateRecord, StateRevision, StateStore,
-    SupervisionState, TerminationReason, TraitError, UpdateStateRequest,
+    ListStateRequest, RootfsOverlayRecord, StateList, StateListCursor, StateRecord, StateRevision,
+    StateStore, SupervisionState, TerminationReason, TraitError, UpdateStateRequest,
 };
 
 /// 各コンテナの状態ファイル名（OCI-5）。
@@ -249,6 +249,14 @@ fn handoff_wait(last_release: Option<Instant>, now: Instant, deadline: Instant) 
 
 /// `state.json` に書く OCI Runtime Spec のバージョン。
 const OCI_VERSION: &str = "1.2.0";
+
+/// overlay の rootfs（契約 17）を持つ記録だけが書く `ociVersion`（古いバイナリが読めない印。#5395）。
+///
+/// 欄を足しただけでは、未知のキーを無視する古いバイナリが overlay なしで start してしまう。古いバイナリは
+/// [`OCI_VERSION`] 以外を「unsupported ociVersion」の `Internal` で拒むため、start も書き戻しも起きない
+/// （代償: 古いバイナリの list は全件で、delete もこの記録で失敗する。古いバイナリで purge しない）。
+/// 欄を持たない記録は従来どおり [`OCI_VERSION`] で書く。
+const OCI_VERSION_ROOTFS_OVERLAY: &str = "1.2.0+fandhe.rootfs-overlay";
 
 /// `find_corrupted` が返す最大件数（無制限確保の防止）。
 pub const MAX_CORRUPTED_REPORT: usize = 256;
@@ -1116,6 +1124,9 @@ impl StateStore for FileStateStore {
         if let Some(r) = req.image_rootfs() {
             record = record.with_image_rootfs(r.clone());
         }
+        if let Some(r) = req.rootfs_overlay() {
+            record = record.with_rootfs_overlay(r.clone());
+        }
         self.write_record(&record)?;
         Ok(record)
     }
@@ -1197,6 +1208,9 @@ impl StateStore for FileStateStore {
         // 消すと delete が rootfs を消さなくなる。OCI-7）。
         if let Some(r) = existing.image_rootfs() {
             record = record.with_image_rootfs(r.clone());
+        }
+        if let Some(r) = existing.rootfs_overlay() {
+            record = record.with_rootfs_overlay(r.clone());
         }
         // 明示 stop の記録は `Stopped` のレコードでだけ有効（トレイト契約 14。SUP-9・SUP-3）。
         // `Stopped` では指定があれば置き換え、なければ引き継ぐ。それ以外の status へは持ち越さず（次のクラッシュで
@@ -1921,6 +1935,10 @@ struct StateDto {
     /// core が作った rootfs の記録（OCI-7・OCI-5）。キー欠落は `None`（利用者が用意した rootfs）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_rootfs: Option<ImageRootfsDto>,
+    /// overlay の rootfs の記録（契約 17。#5395）。`ociVersion` が [`OCI_VERSION_ROOTFS_OVERLAY`] のときだけ必須で、
+    /// それ以外の版で現れたら破損。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rootfs_overlay: Option<RootfsOverlayDto>,
     /// 明示 stop の記録（SUP-9・SUP-3。契約 14）。`stopped` のときだけ `true` を許し、キー欠落は `false`
     /// （導入前の版が書いた state.json は未記録として読む）。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1944,6 +1962,14 @@ struct ImageRootfsDto {
     /// 木の所有者の種別。`"subordinate"` のみ（キー欠落はホストの ID）。不明な値は破損（SEC-5）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ownership: Option<String>,
+}
+
+/// `state.json` の overlay の rootfs の記録（`rootfsOverlay`）。読み込み側は [`RootfsOverlayRecord::new`] で検証する。
+#[derive(Debug, Serialize, Deserialize)]
+struct RootfsOverlayDto {
+    lower: String,
+    upper: String,
+    work: String,
 }
 
 /// `state.json` の launch 時の分離の記録（`launchIsolation`）。
@@ -2394,8 +2420,31 @@ impl StateDto {
     fn from_record(record: &StateRecord) -> Result<Self, TraitError> {
         let bundle = check_bundle(record.bundle())?.to_owned();
         let status = record.status();
+        let rootfs_overlay = match record.rootfs_overlay() {
+            None => None,
+            Some(r) => {
+                let text = |p: &Path| {
+                    p.to_str().map(str::to_owned).ok_or_else(|| {
+                        err(
+                            ErrorCode::InvalidArgument,
+                            "rootfs overlay path is not UTF-8",
+                        )
+                    })
+                };
+                Some(RootfsOverlayDto {
+                    lower: text(r.lower())?,
+                    upper: text(r.upper())?,
+                    work: text(r.work())?,
+                })
+            }
+        };
         Ok(Self {
-            oci_version: OCI_VERSION.to_owned(),
+            oci_version: if rootfs_overlay.is_some() {
+                OCI_VERSION_ROOTFS_OVERLAY
+            } else {
+                OCI_VERSION
+            }
+            .to_owned(),
             id: status.id().as_str().to_owned(),
             status: status.state().as_str().to_owned(),
             pid: status.pid().map(NonZeroU32::get),
@@ -2442,6 +2491,7 @@ impl StateDto {
                     },
                 }),
             },
+            rootfs_overlay,
             explicit_stop: record.explicit_stop() == ExplicitStop::Recorded,
         })
     }
@@ -2452,8 +2502,11 @@ impl StateDto {
     /// `update` で書き戻せないレコードを健全扱いにしないため。回復は `purge_corrupted`）。
     fn into_record(self, dir_id: &ContainerId) -> Result<StateRecord, TraitError> {
         let corrupted = || internal("state file is inconsistent");
-        if self.oci_version != OCI_VERSION {
-            return Err(internal("state file has an unsupported ociVersion"));
+        // 印の版と overlay の欄は必ず対で現れる（片方だけは破損。古い版が欄を無視して起動しないための印）。
+        match (self.oci_version.as_str(), self.rootfs_overlay.is_some()) {
+            (OCI_VERSION, false) | (OCI_VERSION_ROOTFS_OVERLAY, true) => {}
+            (OCI_VERSION, true) | (OCI_VERSION_ROOTFS_OVERLAY, false) => return Err(corrupted()),
+            _ => return Err(internal("state file has an unsupported ociVersion")),
         }
         if check_bundle(Path::new(&self.bundle)).is_err() {
             return Err(corrupted());
@@ -2585,6 +2638,13 @@ impl StateDto {
         };
         let record = match image_rootfs {
             Some(r) => record.with_image_rootfs(r),
+            None => record,
+        };
+        let record = match self.rootfs_overlay {
+            Some(dto) => record.with_rootfs_overlay(
+                RootfsOverlayRecord::new(dto.lower.into(), dto.upper.into(), dto.work.into())
+                    .map_err(|_| corrupted())?,
+            ),
             None => record,
         };
         let record = if self.explicit_stop {
@@ -6005,6 +6065,91 @@ mod tests {
         let err = store.get(&GetStateRequest::new(cid("a"))).unwrap_err();
         assert_eq!(err.code().as_str(), "INTERNAL");
         assert_eq!(err.message(), "state file has an unsupported ociVersion");
+    }
+
+    fn overlay_rec() -> RootfsOverlayRecord {
+        RootfsOverlayRecord::new(
+            PathBuf::from("/store/rootfs/sha256/ab/rootfs"),
+            PathBuf::from("overlay/upper"),
+            PathBuf::from("overlay/work"),
+        )
+        .unwrap()
+    }
+
+    /// OCI-2・OCI-5・#5395: overlay の記録は印の `ociVersion` と `rootfsOverlay` で書かれ（具体値で照合）、update で
+    /// 引き継がれ、再オープン後も同じ値で読める（契約 17）。印は従来の版（"1.2.0" 以外を拒む古い読み手）と異なる。
+    #[test]
+    fn oci2_oci5_5395_rootfs_overlay_persists_with_marker_version() {
+        let t = TmpDir::new("overlay");
+        let store = t.open();
+        let req = CreateStateRequest::new(ContainerStatus::created(cid("web"), None), bundle())
+            .unwrap()
+            .with_rootfs_overlay(overlay_rec());
+        let rec = store.create(&req).unwrap();
+        assert_eq!(rec.rootfs_overlay(), Some(&overlay_rec()));
+        let json = read_json(&t, "web");
+        assert_eq!(json["ociVersion"], "1.2.0+fandhe.rootfs-overlay");
+        assert_ne!(json["ociVersion"], OCI_VERSION);
+        assert_eq!(
+            json["rootfsOverlay"],
+            serde_json::json!({
+                "lower": "/store/rootfs/sha256/ab/rootfs",
+                "upper": "overlay/upper",
+                "work": "overlay/work"
+            })
+        );
+        let updated = store
+            .update(&UpdateStateRequest::new(
+                ContainerStatus::stopped(cid("web"), Some(0)),
+                rec.revision(),
+            ))
+            .unwrap();
+        assert_eq!(updated.rootfs_overlay(), Some(&overlay_rec()));
+        let got = t.open().get(&GetStateRequest::new(cid("web"))).unwrap();
+        assert_eq!(got.rootfs_overlay(), Some(&overlay_rec()));
+        assert_eq!(
+            read_json(&t, "web")["ociVersion"],
+            "1.2.0+fandhe.rootfs-overlay"
+        );
+    }
+
+    /// OCI-5・#5395: overlay なしの記録は従来の版で書き `rootfsOverlay` を持たない。欄の無い既存の記録は `None`。
+    #[test]
+    fn oci5_5395_absent_rootfs_overlay_keeps_legacy_version() {
+        let t = TmpDir::new("overlaynone");
+        let store = t.open();
+        create(&store, "plain");
+        let json = read_json(&t, "plain");
+        assert_eq!(json["ociVersion"], "1.2.0");
+        assert!(json.get("rootfsOverlay").is_none());
+        let got = store.get(&GetStateRequest::new(cid("plain"))).unwrap();
+        assert_eq!(got.rootfs_overlay(), None);
+    }
+
+    /// OCI-5・#5395: 印の版と `rootfsOverlay` の片方だけ・欄の中身の不正は破損（`Internal`）として読む。
+    #[test]
+    fn oci5_5395_rootfs_overlay_marker_mismatch_is_corrupted() {
+        let t = TmpDir::new("overlaybad");
+        let store = t.open();
+        create(&store, "a");
+        let file = t.path().join("a").join("state.json");
+        let ov = r#""rootfsOverlay":{"lower":"/l","upper":"u","work":"w"}"#;
+        let cases = [
+            (format!(r#"{{"ociVersion":"1.2.0",{ov},"id":"a","status":"created","bundle":"/b","revision":0}}"#), "state file is inconsistent"),
+            (r#"{"ociVersion":"1.2.0+fandhe.rootfs-overlay","id":"a","status":"created","bundle":"/b","revision":0}"#.to_owned(), "state file is inconsistent"),
+            (r#"{"ociVersion":"1.2.0+fandhe.rootfs-overlay","rootfsOverlay":{"lower":"l","upper":"u","work":"w"},"id":"a","status":"created","bundle":"/b","revision":0}"#.to_owned(), "state file is inconsistent"),
+            (r#"{"ociVersion":"1.2.0+fandhe.rootfs-overlay","rootfsOverlay":{"lower":"/l","upper":"u","work":"u/w"},"id":"a","status":"created","bundle":"/b","revision":0}"#.to_owned(), "state file is inconsistent"),
+            (format!(r#"{{"ociVersion":"1.3.0",{ov},"id":"a","status":"created","bundle":"/b","revision":0}}"#), "state file has an unsupported ociVersion"),
+        ];
+        for (body, want) in cases {
+            fs::write(&file, &body).unwrap();
+            let err = store.get(&GetStateRequest::new(cid("a"))).unwrap_err();
+            assert_eq!(
+                (err.code().as_str(), err.message()),
+                ("INTERNAL", want),
+                "{body}"
+            );
+        }
     }
 
     /// REPAIR-5: プロセス内ミューテックスの待機も有限時間で打ち切る。

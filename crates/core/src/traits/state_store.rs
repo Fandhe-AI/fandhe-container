@@ -16,7 +16,7 @@
 //! 項目の doc に書く（plugin 実装も同じ規則で `get` / `list` へ往復させる）。8: [`StateRecord::cgroup`]・
 //! 9: [`StateRecord::supervision`]・10: [`StateRecord::annotations`]・11: [`StateRecord::rlimits`]・
 //! 12: [`StateRecord::launch_isolation`]・13: [`StateRecord::image_rootfs`]・14: [`StateRecord::explicit_stop`]・
-//! 15: [`StateRecord::status`]・16: [`StateRecord::instance`]。
+//! 15: [`StateRecord::status`]・16: [`StateRecord::instance`]・17: [`StateRecord::rootfs_overlay`]。
 //!
 //! シグネチャは人間のアーキテクチャレビュー（#19・TASK-4.h1）前の暫定版であり、
 //! 「確認済み」の確定仕様ではない。`StateRevision` による楽観的排他は特に、
@@ -479,6 +479,40 @@ pub(crate) const IMAGE_ROOTFS_STAGING_PREFIX: &str = ".fandhe-unpack-";
 /// 記録する bundle 相対経路の最大バイト数（Linux の `PATH_MAX` と同程度。無制限の確保を避ける）。
 const MAX_IMAGE_ROOTFS_PATH_BYTES: usize = 4096;
 
+/// bundle 相対の経路を検証し、Normal 要素だけで組み直して返す（契約 13・17 の経路の共通規則）。
+///
+/// 1 要素以上の Normal 要素だけで、NUL・非 UTF-8・予約された展開先の接頭辞の要素・4096 バイト超を拒む。
+/// エラーは「must be relative」などの述部（呼び出し側が主語を付ける）。
+fn normalize_bundle_relative(path: &Path) -> Result<PathBuf, &'static str> {
+    if path.is_absolute() {
+        return Err("must be relative");
+    }
+    let mut count = 0usize;
+    for c in path.components() {
+        let std::path::Component::Normal(part) = c else {
+            return Err("must contain only normal components");
+        };
+        let Some(text) = part.to_str() else {
+            return Err("must be valid UTF-8");
+        };
+        if text.contains('\0') {
+            return Err("must not contain NUL");
+        }
+        if text.starts_with(IMAGE_ROOTFS_STAGING_PREFIX) {
+            return Err("must not use a reserved name");
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err("must not be empty");
+    }
+    if path.as_os_str().len() > MAX_IMAGE_ROOTFS_PATH_BYTES {
+        return Err("is too long");
+    }
+    // `components()` は途中の `.` と重複した区切りを読み飛ばすので、Normal 要素だけで組み直す（`a/./b` は `a/b`）。
+    Ok(path.components().collect())
+}
+
 /// core が `create_with_image` で作って公開した rootfs の記録（契約 13。OCI-7・OCI-5）。
 ///
 /// delete が「core が作った rootfs だけを、作ったときと同じ実体であることを確かめて」消すための印で、
@@ -522,35 +556,9 @@ impl ImageRootfsRecord {
     /// 経路は 1 要素以上の Normal 要素だけで、NUL・非 UTF-8・予約された展開先の接頭辞の要素・
     /// 4096 バイト超を含められない。違反は [`ErrorCode::InvalidArgument`]。
     pub fn new(relative_path: PathBuf, dev: u64, ino: u64) -> Result<Self, TraitError> {
-        let bad = |m: &'static str| TraitError::new(ErrorCode::InvalidArgument, m);
-        if relative_path.is_absolute() {
-            return Err(bad("image rootfs path must be relative"));
-        }
-        let mut count = 0usize;
-        for c in relative_path.components() {
-            let std::path::Component::Normal(part) = c else {
-                return Err(bad("image rootfs path must contain only normal components"));
-            };
-            let Some(text) = part.to_str() else {
-                return Err(bad("image rootfs path must be valid UTF-8"));
-            };
-            if text.contains('\0') {
-                return Err(bad("image rootfs path must not contain NUL"));
-            }
-            if text.starts_with(IMAGE_ROOTFS_STAGING_PREFIX) {
-                return Err(bad("image rootfs path must not use a reserved name"));
-            }
-            count += 1;
-        }
-        if count == 0 {
-            return Err(bad("image rootfs path must not be empty"));
-        }
-        if relative_path.as_os_str().len() > MAX_IMAGE_ROOTFS_PATH_BYTES {
-            return Err(bad("image rootfs path is too long"));
-        }
-        // `components()` は途中の `.` と重複した区切りを読み飛ばすので、検証した Normal 要素だけで組み直して
-        // 保持する（`a/./b` は `a/b` として記録・永続化する）。
-        let relative_path: PathBuf = relative_path.components().collect();
+        let relative_path = normalize_bundle_relative(&relative_path).map_err(|m| {
+            TraitError::new(ErrorCode::InvalidArgument, format!("image rootfs path {m}"))
+        })?;
         Ok(Self {
             relative_path,
             dev,
@@ -612,6 +620,91 @@ impl std::fmt::Debug for ImageRootfsRecord {
         f.debug_struct("ImageRootfsRecord").finish_non_exhaustive()
     }
 }
+
+/// 共有下位層の overlay で組む rootfs の記録（契約 17。OCI-2・OCI-7・#5395）。
+///
+/// - lower: イメージストアの展開済みの木（絶対パス）。コンテナの参照が manifest を守る間は回収されない
+/// - upper・work: コンテナごとの書き込み層（bundle 相対。[`ImageRootfsRecord::new`] と同じ経路の規則）
+/// - 不変条件: upper と work は別の経路で、どちらも他方の祖先でない（overlay が同じ木を二重に使わない）
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RootfsOverlayRecord {
+    lower: PathBuf,
+    upper: PathBuf,
+    work: PathBuf,
+}
+
+impl RootfsOverlayRecord {
+    /// 3 層の経路から作る。違反は [`ErrorCode::InvalidArgument`]。
+    ///
+    /// lower は絶対パスで、ルートの後は Normal 要素だけ（UTF-8・NUL なし・4096 バイト以下）。
+    pub fn new(lower: PathBuf, upper: PathBuf, work: PathBuf) -> Result<Self, TraitError> {
+        let bad = |m: String| TraitError::new(ErrorCode::InvalidArgument, m);
+        let lower =
+            normalize_absolute(&lower).map_err(|m| bad(format!("overlay lower path {m}")))?;
+        let upper = normalize_bundle_relative(&upper)
+            .map_err(|m| bad(format!("overlay upper path {m}")))?;
+        let work =
+            normalize_bundle_relative(&work).map_err(|m| bad(format!("overlay work path {m}")))?;
+        if upper.starts_with(&work) || work.starts_with(&upper) {
+            return Err(bad(
+                "overlay upper and work paths must not overlap".to_owned()
+            ));
+        }
+        Ok(Self { lower, upper, work })
+    }
+
+    /// 下位層（展開済みの木）の絶対パス。
+    pub fn lower(&self) -> &Path {
+        &self.lower
+    }
+
+    /// upper の bundle 相対の経路。
+    pub fn upper(&self) -> &Path {
+        &self.upper
+    }
+
+    /// work の bundle 相対の経路。
+    pub fn work(&self) -> &Path {
+        &self.work
+    }
+}
+
+/// 経路をログに出さない（[`ImageRootfsRecord`] と同じ方針）。
+impl std::fmt::Debug for RootfsOverlayRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RootfsOverlayRecord")
+            .finish_non_exhaustive()
+    }
+}
+
+/// 絶対パスを検証し、ルートと Normal 要素だけで組み直して返す（UTF-8・NUL なし・4096 バイト以下）。
+fn normalize_absolute(path: &Path) -> Result<PathBuf, &'static str> {
+    let mut parts = path.components();
+    if parts.next() != Some(std::path::Component::RootDir) {
+        return Err("must be absolute");
+    }
+    let mut out = PathBuf::from("/");
+    for c in parts {
+        let std::path::Component::Normal(part) = c else {
+            return Err("must contain only normal components");
+        };
+        let Some(text) = part.to_str() else {
+            return Err("must be valid UTF-8");
+        };
+        if text.contains('\0') {
+            return Err("must not contain NUL");
+        }
+        out.push(part);
+    }
+    if out.parent().is_none() {
+        return Err("must not be the root");
+    }
+    if out.as_os_str().len() > MAX_IMAGE_ROOTFS_PATH_BYTES {
+        return Err("is too long");
+    }
+    Ok(out)
+}
 /// コンテナ状態のレコード（[`StateStore`] が保持・返却する単位）。
 ///
 /// 真偽値やフラットな文字列ではなく、将来の拡張に備えて構造化された型にする
@@ -639,6 +732,8 @@ pub struct StateRecord {
     launch_isolation: Option<LaunchIsolationRecord>,
     /// core が作った rootfs の記録（契約 13。OCI-7・OCI-5）。
     image_rootfs: Option<ImageRootfsRecord>,
+    /// 共有下位層の overlay で組む rootfs の記録（契約 17。OCI-2・#5395）。
+    rootfs_overlay: Option<RootfsOverlayRecord>,
     /// 明示 stop の記録（契約 14。SUP-9・SUP-3・SUP-8）。`Stopped` のときだけ有効。
     explicit_stop: ExplicitStop,
     /// インスタンス識別子（契約 16。CRI-5・SEC-1）。ストアが create で割り当てる。
@@ -703,6 +798,7 @@ impl StateRecord {
             rlimits: None,
             launch_isolation: None,
             image_rootfs: None,
+            rootfs_overlay: None,
             explicit_stop: ExplicitStop::NotRecorded,
             instance: None,
         })
@@ -764,6 +860,22 @@ impl StateRecord {
     /// [`ImageRootfsRecord::new`] が検証する（設計は `docs/design/image-rootfs-lifetime.md`）。
     pub fn image_rootfs(&self) -> Option<&ImageRootfsRecord> {
         self.image_rootfs.as_ref()
+    }
+
+    /// overlay の rootfs の記録を設定する（[`Self::rootfs_overlay`]）。ストア実装が create・update・読み込みで使う。
+    #[must_use]
+    pub fn with_rootfs_overlay(mut self, rootfs_overlay: RootfsOverlayRecord) -> Self {
+        self.rootfs_overlay = Some(rootfs_overlay);
+        self
+    }
+
+    /// overlay の rootfs の記録を返す（契約 17）。`None` は bundle の rootfs をそのまま使う（従来どおり）。
+    ///
+    /// `create` は [`CreateStateRequest::with_rootfs_overlay`] の指定があればその値、なければ `None` で記録する。
+    /// `update` は常に既存の値を引き継ぐ（作成後は変えない）。`Some` の記録を start は組み立てるまで拒否する
+    /// （`Unimplemented`。overlay なしで起動しない）。`get` / `list` で返す。plugin 実装も同じく往復させる。
+    pub fn rootfs_overlay(&self) -> Option<&RootfsOverlayRecord> {
+        self.rootfs_overlay.as_ref()
     }
 
     /// launch 時の分離の記録を設定する（[`Self::launch_isolation`]）。ストア実装が create・update・読み込みで使う。
@@ -938,6 +1050,7 @@ pub struct CreateStateRequest {
     rlimits: Option<Rlimits>,
     launch_isolation: Option<LaunchIsolationRecord>,
     image_rootfs: Option<ImageRootfsRecord>,
+    rootfs_overlay: Option<RootfsOverlayRecord>,
 }
 
 impl CreateStateRequest {
@@ -960,7 +1073,20 @@ impl CreateStateRequest {
             rlimits: None,
             launch_isolation: None,
             image_rootfs: None,
+            rootfs_overlay: None,
         })
+    }
+
+    /// 記録する overlay の rootfs を指定する（OCI-2・#5395。契約 17）。未指定なら記録しない。
+    #[must_use]
+    pub fn with_rootfs_overlay(mut self, rootfs_overlay: RootfsOverlayRecord) -> Self {
+        self.rootfs_overlay = Some(rootfs_overlay);
+        self
+    }
+
+    /// 指定された overlay の rootfs の記録を返す（未指定なら `None`）。
+    pub fn rootfs_overlay(&self) -> Option<&RootfsOverlayRecord> {
+        self.rootfs_overlay.as_ref()
     }
 
     /// 記録する「core が作った rootfs」を指定する（OCI-7・OCI-5。契約 13）。未指定なら記録しない。
@@ -1442,6 +1568,83 @@ mod tests {
         assert_eq!(ExplicitStop::Recorded.as_str(), "recorded");
     }
 
+    /// OCI-2・#5395: overlay の記録の経路の検証（契約 17）。拒否は文言まで具体値で照合する。
+    #[test]
+    fn oci2_5395_rootfs_overlay_record_validates_paths() {
+        let mk = |l: &str, u: &str, w: &str| {
+            RootfsOverlayRecord::new(PathBuf::from(l), PathBuf::from(u), PathBuf::from(w))
+        };
+        let ok = mk("/s/./rootfs", "ov/./upper", "ov/work").unwrap();
+        assert_eq!(
+            (ok.lower(), ok.upper(), ok.work()),
+            (
+                Path::new("/s/rootfs"),
+                Path::new("ov/upper"),
+                Path::new("ov/work")
+            )
+        );
+        assert_eq!(format!("{ok:?}"), "RootfsOverlayRecord { .. }");
+        let cases = [
+            (
+                mk("s/rootfs", "u", "w"),
+                "overlay lower path must be absolute",
+            ),
+            (mk("/", "u", "w"), "overlay lower path must not be the root"),
+            (
+                mk("/s/../x", "u", "w"),
+                "overlay lower path must contain only normal components",
+            ),
+            (mk("/s", "/u", "w"), "overlay upper path must be relative"),
+            (
+                mk("/s", "u", "../w"),
+                "overlay work path must contain only normal components",
+            ),
+            (
+                mk("/s", "u", ".fandhe-unpack-x"),
+                "overlay work path must not use a reserved name",
+            ),
+            (
+                mk("/s", "ov", "ov/work"),
+                "overlay upper and work paths must not overlap",
+            ),
+            (
+                mk("/s", "ov/upper", "ov"),
+                "overlay upper and work paths must not overlap",
+            ),
+            (
+                mk("/s", "ov", "ov"),
+                "overlay upper and work paths must not overlap",
+            ),
+        ];
+        for (got, want) in cases {
+            let e = got.unwrap_err();
+            assert_eq!((e.code(), e.message()), (ErrorCode::InvalidArgument, want));
+        }
+    }
+
+    /// OCI-5・#5395: StubStateStore も overlay の記録を create で受け、update で引き継ぐ（契約 17）。
+    #[test]
+    fn oci5_5395_stub_store_keeps_rootfs_overlay() {
+        let store = StubStateStore::new();
+        let ov = RootfsOverlayRecord::new("/s/r".into(), "u".into(), "w".into()).unwrap();
+        let id = ContainerId::new("c").unwrap();
+        let rec = store
+            .create(
+                &CreateStateRequest::new(ContainerStatus::created(id.clone(), None), "/b".into())
+                    .unwrap()
+                    .with_rootfs_overlay(ov.clone()),
+            )
+            .unwrap();
+        assert_eq!(rec.rootfs_overlay(), Some(&ov));
+        let up = store
+            .update(&UpdateStateRequest::new(
+                ContainerStatus::stopped(id, Some(0)),
+                rec.revision(),
+            ))
+            .unwrap();
+        assert_eq!(up.rootfs_overlay(), Some(&ov));
+    }
+
     /// [`StubStateStore::list`] の有界選択で使う比較用ラッパー。`StateRecord` 自体は
     /// 状態・revision も含むため `Ord` を持たず、id のみで全順序を与える。
     struct HeapEntry(StateRecord);
@@ -1532,6 +1735,9 @@ mod tests {
             if let Some(r) = req.image_rootfs() {
                 record = record.with_image_rootfs(r.clone());
             }
+            if let Some(r) = req.rootfs_overlay() {
+                record = record.with_rootfs_overlay(r.clone());
+            }
             records.insert(req.id().clone(), record.clone());
             Ok(record)
         }
@@ -1602,6 +1808,9 @@ mod tests {
             // 契約 13: core が作った rootfs の記録は update で変えずに引き継ぐ。
             if let Some(r) = current.image_rootfs() {
                 updated = updated.with_image_rootfs(r.clone());
+            }
+            if let Some(r) = current.rootfs_overlay() {
+                updated = updated.with_rootfs_overlay(r.clone());
             }
             records.insert(req.id().clone(), updated.clone());
             Ok(updated)

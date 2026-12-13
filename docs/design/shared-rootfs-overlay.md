@@ -203,7 +203,15 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - 古いバイナリは未知のキーを無視するが、`ociVersion` が `1.2.0` 以外の記録を `unsupported ociVersion` で拒む（core の `state_store.rs` の読み込みで確認）。
   このため overlay の記録を overlay なしとして start・書き戻しすることは無い。代わりに古いバイナリの `list` は全件で、`delete` もこの記録で失敗する。
   古いバイナリの案内どおりに purge すると参照が外れ下位層が回収の対象になるため、新しいバイナリへ戻してから扱う
-- start の組み立てが入るまで、start は overlay の記録を `Unimplemented` で拒む。upper・work と `root.path` の重なりの検査は start のマウントの前に行う
+- start は overlay の記録から 3 層を 1 要素ずつリンク非追従で開いて固定し、launch の仕様へ載せる。upper・work と `root.path` の重なりの検査は start のマウントの前に行う
+- 次の 2 つは overlay との併用を、予約と launch の前に拒む（後続の本で外す）
+  - `mounts[]` の bind（暗黙の `/proc`・`/dev` 系を除く）: `InvalidArgument`・監査の理由 `rootfs_overlay_with_bind_mounts`。
+    bind の先の検証は rootfs の下段（空のディレクトリ）を見ており、overlay の top で解決する配線が無いため。
+    拒んでいる間は、コンテナの書き込みをホストから見る手段が上位層の読み取りだけになる
+  - restart（supervisor の restart ポリシーが `No` 以外・再 launch）: `FailedPrecondition`。
+    前の overlay の superblock が残ったまま同じ upper・work を使い回す安全性を確かめていないため（上の「restart の窓」）。ポリシーは start の入口で拒み、最初の終了の後に失敗させない。
+    監査の記録は無く、エラーのメッセージだけを返す
+- exec は pivot 後の `/` の (dev, ino) を root の識別子として記録し、それと照合する（rootfs のディレクトリの識別子は overlay の下段で、top と違うため）
 
 ## 判断事項
 
@@ -223,4 +231,7 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 5. bind の元の拒否対象への層の追加と、自分で載せた overlay の逆方向の照合（core）
 6. delete での上位層・workdir の削除（core。rootless の決定 C の経路）
 7. opt-in の配線（cli）と、比較スクリプトの切り替え・再計測（scripts）
-8. 実機前提の試験（rootless の user namespace での overlay・copy-up が下位層を変えないこと・restart でのハードリンク）
+8. 実機前提の試験（rootless の user namespace での overlay・copy-up が下位層を変えないこと・restart でのハードリンク）。
+   start までは `production_launcher` のシナリオ OV（`create_with_image` の overlay を本番の launcher で rootless に start し、
+   記録の root が `/proc/<pid>/root` と一致してホストの rootfs ディレクトリと違うこと・`/` が overlay・書き込みが上位層に入り下位層が変わらないこと）。
+   exec の通し（supervisor の `run_command_with_pidfd`）と、実 start の後の delete での上位層・workdir の削除（単位 6）は後続

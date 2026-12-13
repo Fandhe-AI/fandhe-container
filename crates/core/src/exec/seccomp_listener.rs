@@ -447,7 +447,7 @@ pub(crate) fn receive_listener(
     expected_pid: u32,
     deadline: Instant,
 ) -> Result<SeccompListener, ExecError> {
-    receive_listener_or_closed(sock, expected_pid, deadline).map_err(|f| f.error)
+    receive_listener_or_closed(sock, expected_pid, deadline, || Ok(())).map_err(|f| f.error)
 }
 
 /// [`receive_listener_or_closed`] の失敗。`error` は `receive_listener` が返すものと同じ。
@@ -460,24 +460,30 @@ pub(crate) struct ListenerReceiveFailure {
 }
 
 /// `receive_listener` に、EOF（送り手が閉じた）かどうかを添えた版（launch の親が使う）。
+///
+/// `before_ack` は検証済みの listener を受け取った後・ACK の前に 1 回呼ぶ。送り手は ACK を待っているため、この間は
+/// 子が生きていることが確か。`Err` なら ACK を返さず、その `ExecError` で失敗する（`sender_closed` は `false`）。
 pub(crate) fn receive_listener_or_closed(
     sock: BorrowedFd<'_>,
     expected_pid: u32,
     deadline: Instant,
+    before_ack: impl FnOnce() -> Result<(), ExecError>,
 ) -> Result<SeccompListener, Box<ListenerReceiveFailure>> {
-    receive_listener_classified(sock, expected_pid, deadline).map_err(|failure| match failure {
-        ReceiveFailure::SenderClosed => Box::new(ListenerReceiveFailure {
-            error: ExecError::new(
-                ErrorCode::Internal,
-                IsolationStage::Seccomp,
-                SENDER_CLOSED_MESSAGE,
-            ),
-            sender_closed: true,
-        }),
-        ReceiveFailure::Failed(e) => Box::new(ListenerReceiveFailure {
-            error: e,
-            sender_closed: false,
-        }),
+    receive_listener_classified(sock, expected_pid, deadline, before_ack).map_err(|failure| {
+        match failure {
+            ReceiveFailure::SenderClosed => Box::new(ListenerReceiveFailure {
+                error: ExecError::new(
+                    ErrorCode::Internal,
+                    IsolationStage::Seccomp,
+                    SENDER_CLOSED_MESSAGE,
+                ),
+                sender_closed: true,
+            }),
+            ReceiveFailure::Failed(e) => Box::new(ListenerReceiveFailure {
+                error: e,
+                sender_closed: false,
+            }),
+        }
     })
 }
 
@@ -543,6 +549,7 @@ fn receive_listener_classified(
     sock: BorrowedFd<'_>,
     expected_pid: u32,
     deadline: Instant,
+    before_ack: impl FnOnce() -> Result<(), ExecError>,
 ) -> Result<SeccompListener, ReceiveFailure> {
     const STAGE: IsolationStage = IsolationStage::Seccomp;
     let failed = |e: ExecError| ReceiveFailure::Failed(e);
@@ -559,6 +566,7 @@ fn receive_listener_classified(
     }
     let fd = validate(received, expected_pid)
         .map_err(|why| failed(ExecError::new(ErrorCode::Internal, STAGE, why)))?;
+    before_ack().map_err(failed)?;
     // 設定の失敗で ACK を返さない(子が exec へ進んだまま listener だけ捨てられるのを防ぐ。fail-closed)。
     ack_after_nonblocking(
         || {
@@ -671,7 +679,7 @@ impl ExecListenerReceiver {
     ///
     /// worker の終了を待つ **前** に呼ぶこと（worker は ACK を待つため、先に終了を待つと相互待ちになる）。
     pub fn receive(self, worker: &ContainerChild, deadline: Instant) -> ListenerReceipt {
-        match receive_listener_classified(self.0.as_fd(), worker.pid(), deadline) {
+        match receive_listener_classified(self.0.as_fd(), worker.pid(), deadline, || Ok(())) {
             Ok(listener) => ListenerReceipt::Received(listener),
             Err(ReceiveFailure::SenderClosed) => ListenerReceipt::SenderClosed,
             Err(ReceiveFailure::Failed(e)) if e.code == ErrorCode::Timeout => {

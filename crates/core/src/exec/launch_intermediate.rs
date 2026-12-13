@@ -745,20 +745,25 @@ fn proc_mountinfo(pid: u32) -> Option<String> {
 }
 
 /// PID 1 が返した pivot 後の `/` の識別子を、PID 1 の mountinfo で照合する（OCI-2・SEC-1・SEC-4・SUP-6・#5467）。
-/// - 戻り値: 照合済みの識別子（launcher が分離の記録の root に使う）
-/// - エラー: 行の欠落・形式違反・期限切れは記録なし。mountinfo が読めない・合わないときは `rootfs_moved` で監査に 1 件
+/// - 前提: PID 1 が生きている区間（listener の ACK 待ち）で呼ぶ。先に終わった PID 1 の mountinfo は読めない
+/// - エラー: mountinfo が読めないのは系のエラーで記録なし。内容が合わないときだけ `rootfs_moved` で監査に 1 件
 ///
 /// `rootfs_moved` を流用するのは、pivot 後の `/` が想定の rootfs でないという同じ意味のため（理由の語彙は増やさない）。
 fn verify_reported_root(
-    reported: Result<RootIdentity, PrePivotStatusError>,
+    root: RootIdentity,
     pid1: u32,
     mountinfo_of: MountinfoOf,
     audit: LaunchAudit<'_>,
-) -> Result<RootIdentity, Box<AuditedRejection<ExecError>>> {
-    let root =
-        reported.map_err(|e| Box::new(AuditedRejection::not_applicable(e.to_exec_error())))?;
-    if mountinfo_of(pid1).is_some_and(|info| verify_overlay_root(&info, root)) {
-        return Ok(root);
+) -> Result<(), Box<AuditedRejection<ExecError>>> {
+    let Some(info) = mountinfo_of(pid1) else {
+        return Err(Box::new(AuditedRejection::not_applicable(ExecError::new(
+            ErrorCode::Internal,
+            IsolationStage::Spawn,
+            "cannot read the mountinfo of the container init",
+        ))));
+    };
+    if verify_overlay_root(&info, root) {
+        return Ok(());
     }
     let reason = super::ViolationReason::RootfsMoved;
     Err(Box::new(super::record_launch_mount_rejection_at(
@@ -768,6 +773,31 @@ fn verify_reported_root(
         audit.container,
         audit.sink,
     )))
+}
+
+/// 結合試験 `tests/rootfs_overlay_mount.rs` 専用: 状態 pipe の `P`・識別子のブロック（Mount 由来のルールなし）・`T` を
+/// 本番と同じ関数で読み、[`verify_reported_root`] で `pid1` の mountinfo と照合する（OCI-2・SEC-1・#5467）。
+/// - 前提: `pid1` は生きている（照合の間は終わらない）
+/// - 戻り値: 照合済みの `/` の識別子（launcher が分離の記録の root に使う値）
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub fn receive_overlay_root_for_test(
+    status: &std::fs::File,
+    pid1: u32,
+    sink: &dyn crate::audit_log::AuditSink,
+    timeout: Duration,
+) -> Result<RootIdentity, Box<AuditedRejection<ExecError>>> {
+    let audit = LaunchAudit {
+        sink,
+        container: None,
+    };
+    let unaudited =
+        |e: PrePivotStatusError| Box::new(AuditedRejection::not_applicable(e.to_exec_error()));
+    resolve_pre_pivot_status(read_pre_pivot_status_leaving_tail(status, timeout), audit)?;
+    read_mount_identity_block(status, &[], timeout).map_err(unaudited)?;
+    let root = read_root_identity_line(status, timeout).map_err(unaudited)?;
+    verify_reported_root(root, pid1, proc_mountinfo, audit)?;
+    Ok(root)
 }
 
 /// 起動に成功した PID 1 のハンドルと、PID 1 から受け取った seccomp の listener(SEC-4・#2024)。
@@ -804,7 +834,8 @@ pub(crate) struct LaunchedChild {
 /// （`launch_status` の `L`/`M`。ルール位置が `expected_mounts` と完全一致すること。#3201）を読み切り、そのあと PID 1 から
 /// seccomp の listener を期限つきで受け取って検証し(EOF・期限切れ・検証の不一致は PID 1 を回収して起動失敗。
 /// fail-closed)、ACK を返す。`None` は受け渡しの無い試験用の立て替え PID 1 のためだけに使い、本番の入口は常に `Some`。
-/// `overlay_root` が `Some` なら識別子のブロックの直後に `/` の識別子を読んで照合する（[`verify_reported_root`]。#5467）。
+/// `overlay_root` が `Some` なら識別子のブロックの直後に `/` の識別子を読み、listener の ACK の前に照合する
+/// （[`verify_reported_root`]。#5467）。
 // 理由: 注入点(スレッド判定・中間プロセス・listener の有無)と、期限・監査・識別子・警告の出力先は独立に差し替える値で、
 // 束ねる型を作ると試験側の組み立てが増えるだけのため引数のまま渡す。
 #[allow(clippy::too_many_arguments)]
@@ -1019,17 +1050,21 @@ fn launch_via_intermediate(
     // `P` の直後の識別子のブロックは、listener を受け取る前に読み切る(PID 1 は `P` の後に先にこれを書く。#3201)。
     // 欠落・形式違反・期限切れは listener を受け取らず PID 1 を回収する(記録できない識別子で走らせない。fail-closed)。
     let mut mount_identities = Vec::new();
-    let mut root_identity = None;
+    let mut reported_root = None;
     let status = match (status, listener_handoff) {
         (Ok(PrePivotStatus::Ready), Some(expected)) => {
             match read_mount_identity_block(&status_r, expected, remaining()) {
                 Ok(ids) => {
                     mount_identities = ids;
                     if let Some(mountinfo_of) = overlay_root {
-                        let reported = read_root_identity_line(&status_r, remaining());
-                        match verify_reported_root(reported, pid1.get(), mountinfo_of, audit) {
-                            Ok(root) => root_identity = Some(root),
-                            Err(rejection) => return Err(kill_pid1_failure(child, *rejection)),
+                        match read_root_identity_line(&status_r, remaining()) {
+                            Ok(root) => reported_root = Some((root, mountinfo_of)),
+                            Err(e) => {
+                                return Err(kill_pid1_failure(
+                                    child,
+                                    AuditedRejection::not_applicable(e.to_exec_error()),
+                                ));
+                            }
                         }
                     }
                     Ok(PrePivotStatus::Ready)
@@ -1044,6 +1079,7 @@ fn launch_via_intermediate(
         }
         (other, _) => other,
     };
+    let mut root_rejection = None;
     match resolve_pre_pivot_status(status, audit) {
         Ok(()) if listener_handoff.is_none() => Ok(LaunchedChild {
             child,
@@ -1052,7 +1088,17 @@ fn launch_via_intermediate(
             root_identity: None,
             pty_master: None,
         }),
-        Ok(()) => match receive_listener_or_closed(parent_end.as_fd(), pid1.get(), deadline) {
+        Ok(()) => match receive_listener_or_closed(parent_end.as_fd(), pid1.get(), deadline, || {
+            // PID 1 が ACK を待つ間に照合する（先に終わった PID 1 の mountinfo を読まない。#5467）。
+            let Some((root, mountinfo_of)) = reported_root else {
+                return Ok(());
+            };
+            verify_reported_root(root, pid1.get(), mountinfo_of, audit).map_err(|rejection| {
+                let error = rejection.error.clone();
+                root_rejection = Some(rejection);
+                error
+            })
+        }) {
             // listener を受け取って ACK を返した後に、PID 1 が書く exec 前の 2 行目(`R`/`E`)を読む(SEC-4・#2624)。
             // 順序の根拠: PID 1 は ACK を待ってからエントリポイントの検証へ進み、C は上の `P` の判定より前に listener を
             // 受け取らない。したがって 2 行目は `P` を読み終えた後にしか書かれず、2 行が 1 回の `read` に混ざらない。
@@ -1092,7 +1138,7 @@ fn launch_via_intermediate(
                             child,
                             listener: Some(listener),
                             mount_identities,
-                            root_identity,
+                            root_identity: reported_root.map(|(root, _)| root),
                             pty_master,
                         })
                     }
@@ -1105,7 +1151,12 @@ fn launch_via_intermediate(
             // 元の `ExecError` を記録なしで返す(拒否は覆さない。期限は入口の単一期限の残り)。
             Err(f) => Err(kill_pid1_failure(
                 child,
-                landlock_rejection_after_sender_closed(&f, &status_r, remaining(), audit),
+                match root_rejection.take() {
+                    Some(rejection) => *rejection,
+                    None => {
+                        landlock_rejection_after_sender_closed(&f, &status_r, remaining(), audit)
+                    }
+                },
             )),
         },
         Err(rejection) => Err(kill_pid1_failure(child, *rejection)),
@@ -2283,6 +2334,11 @@ mod tests {
         OverlayRootGood,
         /// 上と同じだが dev が食い違う `T` 行を書く（`rootfs_moved` で拒否・監査 1 件）。
         OverlayRootMismatch,
+        /// 合う `T` 行を書いた後、`Good` と同じに進むが mountinfo が読めない（[`gone_mountinfo`]。系のエラー・記録なし）。
+        OverlayRootUnreadable,
+        /// 合う `T` 行を書いた後、listener を送らずに `LandlockViolation` と同じ `E landlock` を書いて先に終わる。
+        /// mountinfo は [`gone_mountinfo`]（終わった PID 1 の再現。Landlock の監査が残り `rootfs_moved` は出ない）。
+        OverlayRootThenLandlock,
         /// 端末つき起動: listener を送って ACK を待ち、pty の master（試験用にホストの devpts で作ったもの）を pty の端へ
         /// 送ってから `R` を書く（PID 1 の終端と同じ順。CRI-6・SEC-1・#4070）。
         PtyGood,
@@ -2307,6 +2363,11 @@ mod tests {
     /// 偽の PID 1 の mountinfo（overlay の `/` が 1 本。dev は 0:66）。偽の PID 1 は pivot しないため固定で返す。
     fn fake_overlay_mountinfo(_pid: u32) -> Option<String> {
         Some("100 90 0:66 / / rw,relatime - overlay overlay rw\n".to_owned())
+    }
+
+    /// 終わった PID 1 の mountinfo（読めない）。
+    fn gone_mountinfo(_pid: u32) -> Option<String> {
+        None
     }
 
     /// `MountIdentitiesGood` が書く識別子(位置 1・3)。
@@ -2384,7 +2445,9 @@ mod tests {
                         let _ = report_mount_identities(s, &entries);
                     }
                     let overlay_minor = match mode {
-                        Handoff::OverlayRootGood => Some(66),
+                        Handoff::OverlayRootGood
+                        | Handoff::OverlayRootUnreadable
+                        | Handoff::OverlayRootThenLandlock => Some(66),
                         Handoff::OverlayRootMismatch => Some(67),
                         _ => None,
                     };
@@ -2450,7 +2513,8 @@ mod tests {
                         | Handoff::MountIdentitiesGood
                         | Handoff::MountIdentitiesWrongRule
                         | Handoff::OverlayRootGood
-                        | Handoff::OverlayRootMismatch => {
+                        | Handoff::OverlayRootMismatch
+                        | Handoff::OverlayRootUnreadable => {
                             match sender.hand_over(child_listener(), Duration::from_secs(10)) {
                                 Ok(()) => {
                                     let _ = report_exec_ready(s);
@@ -2526,7 +2590,7 @@ mod tests {
                             0
                         }
                         Handoff::NoSend | Handoff::WrongSender => 0,
-                        Handoff::LandlockViolation => {
+                        Handoff::LandlockViolation | Handoff::OverlayRootThenLandlock => {
                             let _ = report_exec_failure(
                                 s,
                                 ExecPhaseStep::Landlock,
@@ -2585,11 +2649,15 @@ mod tests {
                 Handoff::MountIdentitiesGood | Handoff::MountIdentitiesWrongRule => &[1, 3],
                 _ => &[],
             }),
-            matches!(
-                mode,
-                Handoff::OverlayRootGood | Handoff::OverlayRootMismatch
-            )
-            .then_some(fake_overlay_mountinfo as MountinfoOf),
+            match mode {
+                Handoff::OverlayRootGood | Handoff::OverlayRootMismatch => {
+                    Some(fake_overlay_mountinfo as MountinfoOf)
+                }
+                Handoff::OverlayRootUnreadable | Handoff::OverlayRootThenLandlock => {
+                    Some(gone_mountinfo as MountinfoOf)
+                }
+                _ => None,
+            },
             None,
             mode.terminal(),
             &subreaper,
@@ -2797,6 +2865,33 @@ mod tests {
 
         let (result, _, _) = run_handoff(Handoff::Good, Duration::from_secs(20));
         assert_eq!(result.expect("launch must succeed").root_identity, None);
+    }
+
+    /// OCI-2・SEC-4・#5467: 照合は listener の ACK の前に行う。`T` の後に Landlock 段で先に終わった PID 1 は、
+    /// 読めない mountinfo を `rootfs_moved` にせず、`E landlock` の監査が 1 件だけ残る。ACK 待ちの PID 1 の
+    /// mountinfo が読めないのは系のエラーで、記録なしに起動失敗（fail-closed）。
+    #[test]
+    fn oci2_5467_root_check_runs_before_ack_and_keeps_landlock_audit() {
+        let _serial = serialize_forks();
+        let (result, _, pid1, records) =
+            run_handoff_audited(Handoff::OverlayRootThenLandlock, Duration::from_secs(20));
+        let failure = result.expect_err("must fail");
+        assert_eq!(failure.rejection.error.stage, IsolationStage::Landlock);
+        assert!(gone(pid1));
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].reason().map(|r| r.as_str()),
+            Some("landlock_mount_not_root")
+        );
+
+        let (result, _, pid1, records) =
+            run_handoff_audited(Handoff::OverlayRootUnreadable, Duration::from_secs(20));
+        let failure = result.expect_err("must fail");
+        assert_eq!(failure.rejection.error.code, ErrorCode::Internal);
+        assert_eq!(failure.rejection.error.stage, IsolationStage::Spawn);
+        assert!(failure.unreaped.is_empty());
+        assert!(gone(pid1));
+        assert!(records.is_empty());
     }
 
     /// SEC-4・#2024: PID 1 が載せた実 listener を C が受け取り、種別・close-on-exec を満たす。PID 1 は ACK を

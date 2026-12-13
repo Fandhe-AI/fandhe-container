@@ -4048,6 +4048,7 @@ where
 /// 結合試験 `tests/rootfs_overlay_mount.rs` 専用（OCI-2・SEC-1・#5395）。fork の前に `rootfs`（空の宛先）と 3 層を
 /// 固定し、子は本番と同じ順（establish → overlay → `prepare_rootfs` → top との `verify_pinned` → pivot）で組んでから
 /// `probe` を実行する。制限適用証跡の例外・契約は [`spawn_container_probe`] と同じ（REPAIR-3）。
+/// `status` を渡すと本番と同じく `P`・識別子のブロック・pivot 後の `/` の `T` を書く（#5467）。
 #[cfg(feature = "escape-probe")]
 #[doc(hidden)]
 pub fn spawn_container_probe_with_rootfs_overlay<F>(
@@ -4055,6 +4056,7 @@ pub fn spawn_container_probe_with_rootfs_overlay<F>(
     stages: StagePipeline,
     devices: DevptsGidSource<'_>,
     [lower, upper, work]: [&Path; 3],
+    status: Option<&std::fs::File>,
     probe: F,
 ) -> Result<ContainerChild, ExecError>
 where
@@ -4083,7 +4085,7 @@ where
                     work: work_fd.as_fd(),
                 }),
                 config_paths: ConfigPaths::NONE,
-                status: None,
+                status,
                 joined_pid_ns: None,
                 pod_shm: None,
             };

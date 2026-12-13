@@ -207,7 +207,7 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - `mounts[]` の bind（暗黙の `/proc`・`/dev` 系を除く）は overlay と併用できる
   - start: 固定した lower・upper・work と同一・祖先・子孫の元（symlink 経由を含む）を `ForbiddenSource` で拒み、
     層を固定時の鎖を持つ保護ルートとして bind の集合へ載せる
-  - 適用の段: rootfs が「覆われた宛先の上の overlay とその自己 bind」であることを mountinfo と mnt_id で照合してから、
+  - 適用の段（`exec::bind_mounts::mount_binds_over`・照合は `check_overlay_root`）: rootfs が「覆われた宛先の上の overlay とその自己 bind」であることを mountinfo と mnt_id で照合してから、
     宛先を overlay の top から 1 要素ずつリンク非追従で解決する（無い先は上位層に作る）。照合できない・食い違うときは `FailedPrecondition`。
     mnt_id は mount namespace ごとに違うので、照合には establish の後に開いた `move_mount` の宛先の fd を使う
   - `..` の鎖は覆われた宛先を飛ばすため、その (dev, ino) を rootfs の鎖に足し、そこを元にする bind も拒む

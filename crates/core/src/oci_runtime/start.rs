@@ -1027,7 +1027,8 @@ fn build_spec_with_swap(
         None => None,
     };
     // bind mount の検証は予約と fork の前に終える（失敗してもプロセスのいない Running を残さない。#1915）。
-    // overlay では固定した層も保護ルートに載せる。宛先は適用の段が overlay の top で解決する（OCI-2・SEC-1・#5395）。
+    // overlay では固定した層も保護ルートに載せる。宛先は適用の段の `exec::bind_mounts::mount_binds_over` が
+    // overlay の top と照合して解決し（`check_overlay_root`）、照合できなければ `FailedPrecondition` で拒む（OCI-2・SEC-1・#5395）。
     let overlay_layers = overlay_pinned.as_ref().map(|(_, pins)| pins);
     let bind_mounts = validate_bind_mounts(
         &config,

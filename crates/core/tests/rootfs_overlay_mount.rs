@@ -3,7 +3,7 @@
 //! - 流れ: 親が lower（`proc/`・`dev/`・`marker`）・upper・work・空の rootfs を作って分離し、
 //!   `spawn_container_probe_with_rootfs_overlay` で establish → overlay → `prepare_rootfs` → top との `verify_pinned` →
 //!   pivot まで通す。子は pivot 後の `/` へ新規作成と既存ファイルの追記を行い、親が upper と lower を照合する
-//! - 前提: 非特権 user namespace と `userxattr` の overlay（Linux 5.11 以降）、upper が overlayfs でないこと。
+//! - 前提: 非特権 user namespace と `userxattr` の overlay と `mount_setattr(2)`（Linux 5.12 以降）、upper が overlayfs でないこと。
 //!   GitHub ホステッド runner で保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）
 
 #[cfg(not(target_os = "linux"))]

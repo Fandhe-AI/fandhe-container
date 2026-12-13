@@ -1,7 +1,7 @@
 //! overlay の rootfs の記録（契約 17）の結合試験（OCI-2・OCI-5・#5395）。
 //!
 //! 公開 API（`create_with_image`・`ContainerImage::with_rootfs_overlay`・`start`・実 `FileStateStore`）だけを
-//! crate の外から呼ぶ。記録と印の版、展開器との併用の拒否、既定の不変、start の拒否を具体値で確かめる。
+//! crate の外から呼ぶ。記録と印の版、展開器との併用の拒否、既定の不変、start の層の固定と拒否を具体値で確かめる。
 //! `FileStateStore` は Linux 限定のため本ファイルも Linux のみ（root 不要）。
 
 #![cfg(target_os = "linux")]
@@ -58,7 +58,9 @@ impl Sandbox {
                 "ociVersion": "1.2.0",
                 "root": {"path": "rootfs"},
                 "process": {"user": {"uid": 0, "gid": 0}, "args": ["/bin/true"], "cwd": "/"},
-                "linux": {"namespaces": [{"type": "pid"}, {"type": "mount"}, {"type": "user"}]}
+                "linux": {"namespaces": [
+                    {"type": "pid"}, {"type": "mount"}, {"type": "user"}, {"type": "ipc"}, {"type": "uts"}
+                ]}
             }))
             .expect("ser"),
         )
@@ -152,22 +154,54 @@ impl ImageRootfsUnpacker for CountingUnpacker {
     }
 }
 
-/// launch の回数だけ数えて失敗する launcher（start が launch まで進まないことの観測用）。
+/// launch の回数と、渡された仕様が overlay を持つ回数を数えて失敗する launcher。
 #[derive(Default)]
-struct CountingLauncher(AtomicUsize);
+struct CountingLauncher {
+    launches: AtomicUsize,
+    with_overlay: AtomicUsize,
+}
 
 impl ProcessLauncher for CountingLauncher {
     fn launch(
         &self,
-        _spec: &LaunchSpec,
+        spec: &LaunchSpec,
         _timeout: Duration,
     ) -> Result<Box<dyn LaunchedProcess>, TraitError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Err(TraitError::new(ErrorCode::Internal, "must not launch"))
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        if spec.rootfs_overlay().is_some() {
+            self.with_overlay.fetch_add(1, Ordering::SeqCst);
+        }
+        Err(TraitError::new(ErrorCode::Internal, "observed launch"))
     }
     fn confirm_no_process(&self, _id: &ContainerId, _timeout: Duration) -> Result<(), TraitError> {
         Ok(())
     }
+}
+
+/// `c1` を start し、launcher の観測（launch の回数・overlay つきの回数）とエラーを返す。
+/// start の予約はプロセス内で ID ごとに 1 つのため、同じ ID "c1" を使う試験どうしは直列にする。
+fn start_c1(store: &FileStateStore) -> (usize, usize, TraitError) {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let launcher = Arc::new(CountingLauncher::default());
+    let dyn_launcher: Arc<dyn ProcessLauncher> = launcher.clone();
+    let err = match start(
+        store,
+        &OpRecorder::new(),
+        &dyn_launcher,
+        &StartRequest::new(ContainerId::new("c1").expect("id")),
+        &StartTimeouts::default(),
+    ) {
+        Ok(_) => panic!("the counting launcher always fails"),
+        Err(e) => TraitError::new(e.code(), e.message()),
+    };
+    (
+        launcher.launches.load(Ordering::SeqCst),
+        launcher.with_overlay.load(Ordering::SeqCst),
+        err,
+    )
 }
 
 fn overlay() -> RootfsOverlayRecord {
@@ -264,42 +298,86 @@ fn oci2_5395_overlay_with_unpacker_is_rejected_before_register() {
     assert_eq!(missing.code(), ErrorCode::NotFound);
 }
 
-/// OCI-2(#5395): start は overlay の記録を launch の前に `Unimplemented` で拒み、状態は Created のまま残る。
+/// OCI-2・SEC-1(#5395): overlay の記録は 3 層を固定した仕様で launch まで進む。
 #[test]
-fn oci2_5395_start_rejects_rootfs_overlay_record() {
+fn oci2_5395_start_launches_with_pinned_overlay() {
     let sb = Sandbox::new();
     let store = sb.store();
-    let refs = Refs::default();
-    let ov = overlay();
+    let lower = sb.dir.join("lower");
+    std::fs::create_dir_all(&lower).expect("lower");
+    let ov = RootfsOverlayRecord::new(lower, PathBuf::from("upper"), PathBuf::from("work"))
+        .expect("overlay");
     let m = manifest();
     create_with_image(
         &store,
         &OpRecorder::new(),
-        ContainerImage::new(&refs, &m).with_rootfs_overlay(&ov),
+        ContainerImage::new(&Refs::default(), &m).with_rootfs_overlay(&ov),
         &sb.request(),
     )
     .expect("create");
-    let launcher = Arc::new(CountingLauncher::default());
-    let dyn_launcher: Arc<dyn ProcessLauncher> = launcher.clone();
-    let err = match start(
+    let (launches, with_overlay, err) = start_c1(&store);
+    assert_eq!((launches, with_overlay), (1, 1), "{err:?}");
+}
+
+/// OCI-2・SEC-1(#5395): 下位層が無い・rootfs と重なる overlay の記録は launch の前に拒み、状態は Created のまま残る。
+#[test]
+fn oci2_5395_start_rejects_missing_or_overlapping_lower() {
+    for (lower, want) in [
+        (
+            None,
+            "rootfs overlay layer must be a directory reachable without symlinks",
+        ),
+        (
+            Some("bundle/rootfs"),
+            "rootfs overlay layers must not overlap",
+        ),
+    ] {
+        let sb = Sandbox::new();
+        let store = sb.store();
+        let ov = match lower {
+            None => overlay(),
+            Some(rel) => RootfsOverlayRecord::new(
+                sb.dir.join(rel),
+                PathBuf::from("upper"),
+                PathBuf::from("work"),
+            )
+            .expect("overlay"),
+        };
+        let m = manifest();
+        create_with_image(
+            &store,
+            &OpRecorder::new(),
+            ContainerImage::new(&Refs::default(), &m).with_rootfs_overlay(&ov),
+            &sb.request(),
+        )
+        .expect("create");
+        let (launches, _, err) = start_c1(&store);
+        assert_eq!(
+            (err.code(), err.message()),
+            (ErrorCode::InvalidArgument, want)
+        );
+        assert_eq!(launches, 0);
+        let got = store
+            .get(&GetStateRequest::new(ContainerId::new("c1").expect("id")))
+            .expect("get");
+        assert_eq!(got.status().state(), ContainerState::Created);
+        assert_eq!(got.revision().value(), 0);
+    }
+}
+
+/// OCI-2・OCI-5(#5395): overlay の無い記録は従来どおり overlay なしの仕様で launch まで進む。
+#[test]
+fn oci5_5395_start_without_overlay_launches_plain_rootfs() {
+    let sb = Sandbox::new();
+    let store = sb.store();
+    let m = manifest();
+    create_with_image(
         &store,
         &OpRecorder::new(),
-        &dyn_launcher,
-        &StartRequest::new(ContainerId::new("c1").expect("id")),
-        &StartTimeouts::default(),
-    ) {
-        Ok(_) => panic!("must reject"),
-        Err(e) => e,
-    };
-    assert_eq!(err.code(), ErrorCode::Unimplemented);
-    assert_eq!(
-        err.message(),
-        "rootfs overlay is not supported by start yet"
-    );
-    assert_eq!(launcher.0.load(Ordering::SeqCst), 0);
-    let got = store
-        .get(&GetStateRequest::new(ContainerId::new("c1").expect("id")))
-        .expect("get");
-    assert_eq!(got.status().state(), ContainerState::Created);
-    assert_eq!(got.revision().value(), 0);
+        ContainerImage::new(&Refs::default(), &m),
+        &sb.request(),
+    )
+    .expect("create");
+    let (launches, with_overlay, err) = start_c1(&store);
+    assert_eq!((launches, with_overlay), (1, 0), "{err:?}");
 }

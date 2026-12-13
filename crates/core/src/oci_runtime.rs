@@ -42,6 +42,7 @@ mod network_mode;
 #[cfg(target_os = "linux")]
 pub(crate) mod pod_holder;
 mod resources;
+mod rootfs_overlay_pin;
 mod start;
 mod sysfs_mount;
 mod working_dir;

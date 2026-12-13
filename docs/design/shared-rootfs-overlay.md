@@ -203,7 +203,14 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - 古いバイナリは未知のキーを無視するが、`ociVersion` が `1.2.0` 以外の記録を `unsupported ociVersion` で拒む（core の `state_store.rs` の読み込みで確認）。
   このため overlay の記録を overlay なしとして start・書き戻しすることは無い。代わりに古いバイナリの `list` は全件で、`delete` もこの記録で失敗する。
   古いバイナリの案内どおりに purge すると参照が外れ下位層が回収の対象になるため、新しいバイナリへ戻してから扱う
-- start の組み立てが入るまで、start は overlay の記録を `Unimplemented` で拒む。upper・work と `root.path` の重なりの検査は start のマウントの前に行う
+- start は記録の 3 層を fork の前に固定する（`oci_runtime/rootfs_overlay_pin.rs`）。lower は `/` から、upper・work は bundle から
+  1 要素ずつリンク非追従で開き、`..` を辿った `(st_dev, st_ino)` で、層どうし・`root.path` との重なりと bundle の外への逸脱を拒む
+- 子は mount namespace を作った後に絶対パスから開き直し、固定した fd と `(st_dev, st_ino)` が一致しなければマウントせずに失敗する。
+  bind の別名で見せた重なりは `..` では見えず、カーネルの overlay の重なり検査に任せる
+- 残余（start の検査の外）:
+  - `mounts[]` の bind の元が 3 層の別名（root が置いた別名 bind 越し）なら見えない。rootfs・bundle の mountinfo の照合に 3 層は入っていない
+  - lower はイメージストアの配下に限らない。所有者しか書けない状態ルートの記録を信頼する前提
+  - restart は同じ fd で組み直し、前の overlay の superblock が消えたかは確かめない（上の「restart の窓」。確認は単位 5）
 
 ## 判断事項
 

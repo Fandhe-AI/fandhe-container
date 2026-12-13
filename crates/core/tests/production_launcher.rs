@@ -8,7 +8,7 @@
 //! # シナリオ
 //! - 起動: A（正常）・B（失敗で何も残さない）・C（複数スレッドは拒否）・dropped-handle・
 //!   P・R（entrypoint の解決）・S・X（entrypoint の拒否）
-//! - mount: D・DV・U（bind）・E・F・G・H（bind の拒否）・Y（読み取り専用 rootfs）・S（起動オプション）・V（sysctls）
+//! - mount: D・DV・U（bind）・E・F・G・H（bind の拒否）・Y（読み取り専用 rootfs）・OV（overlay の rootfs）・S（起動オプション）・V（sysctls）
 //! - 実行後の制限: J・T（capability）・K（seccomp の SIGSYS）・Q（`exit_signal` の記録）
 //! - namespace・端末・入力: W・W-net・W-shm・W-uts（pod への join）・N・Z・A-attach・pinned-netns（ネットワーク）・pty-init・STDIN
 //! - 範囲写像（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ。`uidmap`・subuid / subgid の自ユーザー行・`USER` が要る）:
@@ -123,9 +123,11 @@ mod linux {
     };
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{
-        AttachableNamespaces, LaunchIpcMode, LaunchNetworkMode, LaunchOptions, LaunchStdinMode,
-        NetnsAttachHook, PodShmSource, ProcessExit, ProcessLauncher, ProductionLauncher,
-        StartTimeouts, SubordinateIdSource, create, start,
+        AttachableNamespaces, ContainerImage, ContainerImageRefs, ImageManifestDigest,
+        ImageRefGeneration, ImageRefRegistration, ImageRefRelease, LaunchIpcMode,
+        LaunchNetworkMode, LaunchOptions, LaunchStdinMode, NetnsAttachHook, PodShmSource,
+        ProcessExit, ProcessLauncher, ProductionLauncher, StartTimeouts, SubordinateIdSource,
+        create, create_with_image, start,
     };
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::tmpfs::{TmpfsMountSet, TmpfsMountSpec};
@@ -1297,6 +1299,7 @@ mod linux {
         scenario_h_state_root_moved_after_start(&env, tag);
         scenario_s_launch_options(&env, tag);
         scenario_y_readonly_root(&env, tag);
+        scenario_ov_rootfs_overlay(&env, tag);
         scenario_n_network_loopback(&env, tag, false);
         scenario_z_network_host_netns_sync(&env, tag);
         scenario_attachable_network(&env, tag, false);
@@ -2195,6 +2198,134 @@ mod linux {
         assert!(
             children_of_self().is_empty(),
             "no child may remain after terminate"
+        );
+    }
+
+    /// シナリオ OV で使う `ContainerImageRefs`（参照の登録は常に成功する。在庫は本試験の対象外）。
+    struct OvRefs;
+
+    impl ContainerImageRefs for OvRefs {
+        fn register(
+            &self,
+            _id: &ContainerId,
+            _manifest: &ImageManifestDigest,
+        ) -> Result<ImageRefRegistration, TraitError> {
+            Ok(ImageRefRegistration::Registered)
+        }
+        fn release(&self, _id: &ContainerId) -> Result<ImageRefRelease, TraitError> {
+            Ok(ImageRefRelease::Released)
+        }
+        fn bind(&self, _id: &ContainerId) -> Result<ImageRefGeneration, TraitError> {
+            Ok(ImageRefGeneration::from_raw(1))
+        }
+        fn registration(
+            &self,
+            _id: &ContainerId,
+        ) -> Result<Option<ImageRefGeneration>, TraitError> {
+            Ok(None)
+        }
+        fn release_if(
+            &self,
+            _id: &ContainerId,
+            _expected: ImageRefGeneration,
+        ) -> Result<ImageRefRelease, TraitError> {
+            Ok(ImageRefRelease::NotRegistered)
+        }
+    }
+
+    /// シナリオ OV（共有下位層の overlay の rootfs。OCI-2・SEC-1・#5395）: `with_bundle_rootfs_overlay` で create した
+    /// コンテナを本番 launcher で start し、コンテナ内の新規作成・既存ファイルへの書き込み・mkdir が成功して
+    /// upper にだけ現れ（既存ファイルは copy-up）、lower とホストから見た `root.path` が変わらないことを照合する。
+    fn scenario_ov_rootfs_overlay(env: &Env, tag: u32) {
+        let lower = Bundle::new("ov-lower");
+        let ld = make_rootfs(&lower.rootfs(), true);
+        std::fs::write(lower.rootfs().join(RO_MARKER_FILE), RO_MARKER_CONTENT).expect("marker");
+        let bundle = Bundle::new("ov");
+        write_config(&bundle, &ld, &["--with-readonly-root"], json!([]));
+        let id = ContainerId::new(format!("plov{tag}")).expect("id");
+        let manifest = ImageManifestDigest::new(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .expect("digest");
+        let lower_root = lower.rootfs();
+        create_with_image(
+            &env.store,
+            &env.recorder,
+            ContainerImage::new(&OvRefs, &manifest).with_bundle_rootfs_overlay(&lower_root),
+            &CreateRequest::new(id.clone(), bundle.dir.clone()).expect("absolute bundle"),
+        )
+        .unwrap_or_else(|e| panic!("create with overlay: {:?} {}", e.code(), e.message()));
+        let upper = bundle.dir.join(".fandhe-overlay").join("upper");
+
+        wait_single_thread();
+        let started = start(
+            &env.store,
+            &env.recorder,
+            &env.launcher,
+            &StartRequest::new(id.clone()),
+            &timeouts(),
+        )
+        .unwrap_or_else(|e| panic!("start failed: {:?} {}", e.code(), e.message()));
+        let pid = started.process().pid();
+        let mut reader_slot: Option<(mpsc::Receiver<String>, std::thread::JoinHandle<()>)> = None;
+        let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_eq!(started.record().status().state(), ContainerState::Running);
+            let output = started.process().take_output().expect("container output");
+            let stdout = output.stdout.expect("container stdout");
+            reader_slot = Some(spawn_reader(stdout));
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
+            for key in ["RO_CREATE", "RO_WRITE", "RO_MKDIR"] {
+                assert_eq!(value_of(&lines, key), "ok", "{key}: {lines:?}");
+            }
+            assert!(
+                upper.join("ro-probe-new").is_file(),
+                "create lands in upper"
+            );
+            assert!(upper.join("ro-dir").is_dir(), "mkdir lands in upper");
+            assert_eq!(
+                std::fs::read_to_string(upper.join(RO_MARKER_FILE)).expect("copied-up marker"),
+                RO_MARKER_CONTENT
+            );
+            assert!(!lower.rootfs().join("ro-probe-new").exists());
+            assert!(!lower.rootfs().join("ro-dir").exists());
+            assert_eq!(
+                std::fs::read_to_string(lower.rootfs().join(RO_MARKER_FILE)).expect("marker"),
+                RO_MARKER_CONTENT
+            );
+            let host_view: Vec<_> = std::fs::read_dir(bundle.rootfs())
+                .expect("read root.path")
+                .collect();
+            assert!(host_view.is_empty(), "root.path stays empty on the host");
+            println!(
+                "production_launcher: rootfs overlay put writes in upper, lower unchanged (scenario=OV)"
+            );
+        }));
+        let (_record, process) = started.into_parts();
+        let terminated = process.terminate(timeout());
+        if let Err(p) = verified {
+            if let Err(e) = &terminated {
+                eprintln!(
+                    "production_launcher: terminate after failed verification also failed: {e:?}"
+                );
+            }
+            std::panic::resume_unwind(p);
+        }
+        terminated.expect("terminate");
+        let (rx, reader) = reader_slot.take().expect("reader slot");
+        assert!(
+            eventually(|| !Path::new(&format!("/proc/{pid}")).exists()),
+            "/proc/{pid} must disappear after terminate"
+        );
+        reader.join().expect("join reader");
+        drop(rx);
+        assert!(
+            children_of_self().is_empty(),
+            "no child may remain after terminate"
+        );
+        // カーネルは work/work をモード 0 で作るため、bundle の削除の前に開ける。
+        let _ = std::fs::set_permissions(
+            bundle.dir.join(".fandhe-overlay").join("work").join("work"),
+            std::fs::Permissions::from_mode(0o700),
         );
     }
 

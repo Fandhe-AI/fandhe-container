@@ -2691,7 +2691,16 @@ impl LaunchOps for RealOps {
             sysfs: input.sysfs,
             sysctls: input.sysctls,
             pinned_rootfs: Some(input.spec.rootfs_dir().as_fd()),
-            rootfs_overlay: None,
+            // 共有下位層の overlay（start が固定・検査した 3 層。OCI-2・SEC-1・#5395）。
+            rootfs_overlay: input.spec.rootfs_overlay().map(|o| {
+                let ([lower, upper, work], [lower_fd, upper_fd, work_fd]) = (o.paths(), o.fds());
+                crate::exec::RootfsOverlaySetup {
+                    layers: crate::exec::OverlayLayerPaths { lower, upper, work },
+                    lower: lower_fd,
+                    upper: upper_fd,
+                    work: work_fd,
+                }
+            }),
             config_paths: ConfigPaths {
                 readonly: input.spec.config().readonly_paths(),
                 masked: input.spec.config().masked_paths(),

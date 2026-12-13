@@ -92,8 +92,8 @@ mod imp {
     /// 作ったディレクトリ（作成順）。drop は何も消さない（残す側。消すのは [`Self::rollback`] だけ）。
     pub(in crate::oci_runtime) struct BundleOverlayDirs {
         created: Vec<Created>,
-        /// 印を作りかけた `.fandhe-overlay` の fd（巻き戻しで印を消す）。
-        marked: Option<OwnedFd>,
+        /// 印を排他作成できた `.fandhe-overlay` の fd と印の実体（巻き戻しはこの実体のときだけ印を消す）。
+        marked: Option<(OwnedFd, (u64, u64))>,
         owner: Option<RootfsOverlayOwner>,
     }
 
@@ -143,9 +143,11 @@ mod imp {
             let (upper, work) = (upper.identity, work.identity);
             let token = new_owner_token()?;
             let owner = RootfsOverlayOwner::new(token, upper, work)?;
-            // 書き込みの失敗でも作りかけの印を巻き戻しが消せるよう、先に fd を残す。
-            let dir = self.marked.insert(pinned);
-            write_owner_file(dir.as_fd(), owner.token())?;
+            let file = create_owner_file(pinned.as_fd())?;
+            // 書き込みの失敗でも作りかけの印を巻き戻しが消せるよう、作れた実体を先に残す。
+            let id = file.metadata().map_err(|_| marker_error())?;
+            self.marked = Some((pinned, (id.dev(), id.ino())));
+            write_owner_token(file, owner.token())?;
             self.owner = Some(owner);
             Ok(())
         }
@@ -194,7 +196,9 @@ mod imp {
 
         /// 作った逆順に、作った実体のままのものだけを消す（中身があれば `rmdir` が失敗し、残す）。
         pub(in crate::oci_runtime) fn rollback(self) {
-            if let (Some(dir), Ok(name)) = (&self.marked, c_name(OWNER_FILE)) {
+            if let (Some((dir, id)), Ok(name)) = (&self.marked, c_name(OWNER_FILE))
+                && owner_file_identity(dir.as_fd()) == Some(*id)
+            {
                 let _ = sys::remove_file_at(dir.as_fd(), &name);
             }
             for c in self.created.iter().rev() {
@@ -205,28 +209,41 @@ mod imp {
         }
     }
 
-    /// 固定した `.fandhe-overlay` の直下へ印を新規作成する（リンク非追従・0400・同期書き込み）。
-    fn write_owner_file(dir: BorrowedFd<'_>, token: &str) -> Result<(), TraitError> {
-        use std::io::Write;
+    fn owner_file_path(dir: BorrowedFd<'_>) -> String {
         use std::os::fd::AsRawFd;
+        format!("/proc/self/fd/{}/{OWNER_FILE}", dir.as_raw_fd())
+    }
+
+    /// 固定した `.fandhe-overlay` の直下へ印を排他作成する（リンク非追従・0400）。
+    fn create_owner_file(dir: BorrowedFd<'_>) -> Result<std::fs::File, TraitError> {
         use std::os::unix::fs::OpenOptionsExt;
-        let path = format!("/proc/self/fd/{}/{OWNER_FILE}", dir.as_raw_fd());
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o400)
             .custom_flags(sys::O_NOFOLLOW)
-            .open(path)
-            .and_then(|mut f| {
-                f.write_all(format!("{token}\n").as_bytes())
-                    .and_then(|()| f.sync_all())
-            })
-            .map_err(|_| {
-                TraitError::new(
-                    ErrorCode::Internal,
-                    "failed to write rootfs overlay owner marker",
-                )
-            })
+            .open(owner_file_path(dir))
+            .map_err(|_| marker_error())
+    }
+
+    fn write_owner_token(mut file: std::fs::File, token: &str) -> Result<(), TraitError> {
+        use std::io::Write;
+        file.write_all(format!("{token}\n").as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| marker_error())
+    }
+
+    /// 印の名前が今指す実体（リンクは辿らない）。
+    fn owner_file_identity(dir: BorrowedFd<'_>) -> Option<(u64, u64)> {
+        let m = std::fs::symlink_metadata(owner_file_path(dir)).ok()?;
+        m.is_file().then(|| (m.dev(), m.ino()))
+    }
+
+    fn marker_error() -> TraitError {
+        TraitError::new(
+            ErrorCode::Internal,
+            "failed to write rootfs overlay owner marker",
+        )
     }
 
     fn c_name(s: &str) -> Result<CString, TraitError> {
@@ -260,6 +277,38 @@ mod imp {
             ErrorCode::InvalidArgument,
             "rootfs overlay directories changed while preparing",
         )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// SEC-1: 巻き戻しは排他作成できた印の実体だけを消し、同じ名前の別の実体は残す。
+        #[test]
+        fn sec1_5395_rollback_removes_only_created_marker() {
+            let dir = std::env::temp_dir().join(format!("bo-mark-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).expect("dir");
+            let open = || {
+                sys::open_dir_path_nofollow(None, &c_name(dir.to_str().unwrap()).unwrap()).unwrap()
+            };
+            let marker = dir.join(OWNER_FILE);
+            std::fs::write(&marker, b"other\n").expect("other");
+            let other = std::fs::metadata(&marker).unwrap();
+            let rollback = |id| {
+                let dirs = BundleOverlayDirs {
+                    created: Vec::new(),
+                    marked: Some((open(), id)),
+                    owner: None,
+                };
+                dirs.rollback();
+            };
+            rollback((other.dev(), other.ino() + 1));
+            assert_eq!(std::fs::read(&marker).expect("kept"), b"other\n");
+            rollback((other.dev(), other.ino()));
+            assert!(!marker.exists());
+            std::fs::remove_dir(&dir).expect("cleanup");
+        }
     }
 }
 

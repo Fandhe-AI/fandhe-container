@@ -268,8 +268,9 @@ pub use process::{spawn_container, spawn_container_with_stages};
 #[doc(hidden)]
 pub use process::{
     spawn_container_probe, spawn_container_probe_with_config_paths,
-    spawn_container_probe_with_devices, spawn_container_probe_with_seccomp_listener,
-    spawn_container_probe_with_sysfs, spawn_container_probe_with_tmpfs_and_config_paths,
+    spawn_container_probe_with_devices, spawn_container_probe_with_rootfs_overlay,
+    spawn_container_probe_with_seccomp_listener, spawn_container_probe_with_sysfs,
+    spawn_container_probe_with_tmpfs_and_config_paths,
 };
 /// exec の pty の型（SUP-6・SEC-1・CRI-6）。契約はモジュール doc。
 pub use pty::{ExecPtyReceiver, ExecPtySender, PtyMaster, PtyReceipt, PtySlave, WindowSize};

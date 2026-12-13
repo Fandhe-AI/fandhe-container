@@ -127,6 +127,7 @@ use super::launch_status::{
     report_exec_returned, report_failure, report_mount_identities, report_ready,
 };
 use super::masked_paths;
+use super::overlay_rootfs::{OverlayLayerPaths, OverlayPins, mount_overlay_rootfs};
 use super::path_lookup::{self, CandidateKind};
 use super::path_masks;
 use super::pty::{self, ExecPtySender, WindowSize};
@@ -2800,6 +2801,11 @@ pub(crate) struct PrePivotSetup<'a> {
     /// 検証済みの rootfs を固定した fd。あれば `prepare_rootfs` の後、パスから辿り直した実体が同じ
     /// `(st_dev, st_ino)` であることを確かめる（検証後の差し替え対策）。
     pub(crate) pinned_rootfs: Option<BorrowedFd<'a>>,
+    /// 共有下位層の overlay（OCI-2・#5395）。あれば establish の後・`prepare_rootfs` の前に `pinned_rootfs` の宛先へ
+    /// 載せ、`verify_pinned` の基準を載せた top に替える。`pinned_rootfs` が無ければ組まずに拒否する。
+    /// 未配線: 本番の構築元（launcher）はまだ常に `None` を渡し、start は overlay の記録を拒む（配線は #5395 の単位 4c-3）。
+    /// 実マウントでの照合は `tests/rootfs_overlay_mount.rs`。
+    pub(crate) rootfs_overlay: Option<RootfsOverlaySetup<'a>>,
     /// pivot 前段の結果を親へ返す状態 pipe の書き込み側（#1815。`launch_status` の形式）。あれば `run_child_then` が
     /// 成功（`P`）または失敗（`F ...`）を 1 行書く。`None` なら何も返さない（従来どおり）。子はここ以外で sink に
     /// 触らない。終端（`run_child`）は同じ pipe に exec 前の 2 行目（`R`/`E`。entrypoint 系の違反を親の監査へ届ける。
@@ -2816,6 +2822,15 @@ pub(crate) struct PrePivotSetup<'a> {
     /// pod の pid ns へ参加した init のときだけ `Some`（launch が `NamespaceJoin` に固定した素性。#4812）。`establish` が
     /// PID 1 の代わりに `/proc/thread-self/ns/pid` の素性の一致を求める。
     pub(crate) joined_pid_ns: Option<crate::exec::PidNsIdentity>,
+}
+
+/// [`PrePivotSetup::rootfs_overlay`]: 層のパスと、呼び出し側が検証時に固定した層の fd。
+#[derive(Clone, Copy)]
+pub(crate) struct RootfsOverlaySetup<'a> {
+    pub(crate) layers: OverlayLayerPaths<'a>,
+    pub(crate) lower: BorrowedFd<'a>,
+    pub(crate) upper: BorrowedFd<'a>,
+    pub(crate) work: BorrowedFd<'a>,
 }
 
 /// config の `linux.readonlyPaths` / `maskedPaths`（検証済み）。固定集合に**追加**されるだけで、外す・緩める
@@ -2862,6 +2877,14 @@ trait PrePivotOps {
         prepared: &Self::Prepared,
         pinned: BorrowedFd<'_>,
     ) -> Result<(), ExecError>;
+    /// overlay を `rootfs` へ載せ、top を固定した fd を返す（#5395）。establish の後・`prepare_rootfs` の前。
+    fn mount_overlay(
+        &self,
+        isolation: &Self::Isolation,
+        rootfs: &Path,
+        layers: &OverlayLayerPaths<'_>,
+        pins: &OverlayPins<'_>,
+    ) -> Result<OwnedFd, ExecError>;
     /// namespaced な sysctl の適用（#2670）。`verify_pinned` の直後・`mount_sysfs` の前（`/proc/sys` が読み取り専用になる前）。
     fn apply_sysctls(
         &self,
@@ -3061,6 +3084,16 @@ impl PrePivotOps for RealPrePivotOps {
             Ok((meta.dev(), meta.ino()))
         };
         check_rootfs_identity(identity(pinned)?, identity(prepared.new_root())?)
+    }
+
+    fn mount_overlay(
+        &self,
+        isolation: &MountIsolation,
+        rootfs: &Path,
+        layers: &OverlayLayerPaths<'_>,
+        pins: &OverlayPins<'_>,
+    ) -> Result<OwnedFd, ExecError> {
+        mount_overlay_rootfs(isolation, rootfs, layers, pins)
     }
 
     fn apply_sysctls(
@@ -3375,7 +3408,7 @@ fn run_pre_pivot<O: PrePivotOps>(
 
 /// pivot までの前段を固定順で実行する（TASK-29 追補・#1715。CORE-1）。順序はここだけが決める:
 ///
-/// `establish` → `prepare_rootfs` → （固定した rootfs との照合）→ `apply_sysctls`（指定時。#2670）→ `mount_sysfs`（指定時）→ `create_default_devices` →
+/// `establish` → （overlay の組み立て。指定時。#5395）→ `prepare_rootfs` → （固定した rootfs との照合）→ `apply_sysctls`（指定時。#2670）→ `mount_sysfs`（指定時）→ `create_default_devices` →
 /// `mount_tmpfs`（指定時）→ `inject_files`（指定時）→ `mount_etc_files`（指定時）→ `mount_binds`（指定時）→ `readonly_paths`（常時）→
 /// `masked_paths`（`setup` 指定時）→ `pivot_root`。
 ///
@@ -3449,6 +3482,28 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
             setup.as_ref().and_then(|s| s.joined_pid_ns),
         )
         .map_err(StepError::at(S::Establish))?;
+    let overlay_top = match setup.and_then(|s| s.rootfs_overlay.map(|o| (o, s.pinned_rootfs))) {
+        Some((overlay, Some(target))) => {
+            let pins = OverlayPins {
+                lower: overlay.lower,
+                upper: overlay.upper,
+                work: overlay.work,
+                target,
+            };
+            Some(
+                ops.mount_overlay(&isolation, rootfs, &overlay.layers, &pins)
+                    .map_err(StepError::at(S::PrepareRootfs))?,
+            )
+        }
+        Some((_, None)) => {
+            return Err(StepError::at(S::PrepareRootfs)(ExecError::new(
+                ErrorCode::Internal,
+                IsolationStage::PrepareRootfs,
+                "rootfs overlay requires the pinned rootfs",
+            )));
+        }
+        None => None,
+    };
     let prepared = ops
         .prepare_rootfs(&isolation, rootfs)
         .map_err(StepError::at(S::PrepareRootfs))?;
@@ -3457,9 +3512,13 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
     let config_paths = setup.map_or(ConfigPaths::NONE, |s| s.config_paths);
     if let Some(setup) = setup {
         if let Some(pinned) = setup.pinned_rootfs {
+            // overlay なら、照合の基準は載せた top（空の宛先は mount_overlay が照合済み）。
+            let pinned = overlay_top.as_ref().map_or(pinned, |top| top.as_fd());
             ops.verify_pinned(&prepared, pinned)
                 .map_err(StepError::at(S::VerifyPinned))?;
         }
+        // top の fd を pivot の前に閉じる（ホスト側の木への参照を子に残さない）。
+        drop(overlay_top);
         if let Some(plan) = setup.sysctls {
             ops.apply_sysctls(&isolation, &prepared, plan)
                 .map_err(StepError::at(S::ApplySysctls))?;
@@ -3868,6 +3927,7 @@ where
                 binds: None,
                 sysfs: None,
                 pinned_rootfs: None,
+                rootfs_overlay: None,
                 config_paths: ConfigPaths {
                     readonly: &readonly,
                     masked: &masked,
@@ -3932,6 +3992,75 @@ where
                 working_dir: None,
                 root_readonly: false,
                 pinned_rootfs: None,
+                rootfs_overlay: None,
+                config_paths: ConfigPaths::NONE,
+                status: None,
+                joined_pid_ns: None,
+                pod_shm: None,
+            };
+            let result = run_child_then(
+                rootfs,
+                Some(setup),
+                stages,
+                false,
+                |isolation, _report, _evidence, _pty| {
+                    isolation.verify_caller(IsolationStage::Exec)?;
+                    probe();
+                    Ok(())
+                },
+            );
+            match result {
+                Ok(()) => 0,
+                Err(err) => {
+                    let _ = writeln!(std::io::stderr(), "fandhe-container: {err}");
+                    exit_code_for(&err)
+                }
+            }
+        },
+        EXIT_SETUP_FAILED,
+    )
+    .map_err(|e| ExecError::from_sys(e, IsolationStage::Spawn, "fork"))?;
+    Ok(ContainerChild::new(pid))
+}
+
+/// [`spawn_container_probe_with_devices`] に共有下位層の overlay（[`PrePivotSetup::rootfs_overlay`]）を足した版。
+/// 結合試験 `tests/rootfs_overlay_mount.rs` 専用（OCI-2・SEC-1・#5395）。fork の前に `rootfs`（空の宛先）と 3 層を
+/// 固定し、子は本番と同じ順（establish → overlay → `prepare_rootfs` → top との `verify_pinned` → pivot）で組んでから
+/// `probe` を実行する。制限適用証跡の例外・契約は [`spawn_container_probe`] と同じ（REPAIR-3）。
+#[cfg(feature = "escape-probe")]
+#[doc(hidden)]
+pub fn spawn_container_probe_with_rootfs_overlay<F>(
+    rootfs: &Path,
+    stages: StagePipeline,
+    devices: DevptsGidSource<'_>,
+    [lower, upper, work]: [&Path; 3],
+    probe: F,
+) -> Result<ContainerChild, ExecError>
+where
+    F: FnOnce(),
+{
+    let pin = |p: &Path| super::pin_rootfs(p).map(|pinned| pinned.dir);
+    let (target_fd, lower_fd, upper_fd, work_fd) =
+        (pin(rootfs)?, pin(lower)?, pin(upper)?, pin(work)?);
+    let pid = sys::fork_single_threaded(
+        move || {
+            let setup = PrePivotSetup {
+                sysctls: None,
+                devices,
+                tmpfs: None,
+                inject: None,
+                etc_files: None,
+                binds: None,
+                sysfs: None,
+                working_dir: None,
+                root_readonly: false,
+                pinned_rootfs: Some(target_fd.as_fd()),
+                rootfs_overlay: Some(RootfsOverlaySetup {
+                    layers: OverlayLayerPaths { lower, upper, work },
+                    lower: lower_fd.as_fd(),
+                    upper: upper_fd.as_fd(),
+                    work: work_fd.as_fd(),
+                }),
                 config_paths: ConfigPaths::NONE,
                 status: None,
                 joined_pid_ns: None,
@@ -4109,6 +4238,7 @@ pub fn spawn_container_with_stages_and_devices(
                 binds: None,
                 sysfs: None,
                 pinned_rootfs: None,
+                rootfs_overlay: None,
                 config_paths: ConfigPaths::NONE,
                 status: None,
                 working_dir: None,
@@ -7581,6 +7711,11 @@ mod tests {
                 IsolationStage::PrepareRootfs,
                 "injected failure",
             ),
+            "mount_overlay" => ExecError::new(
+                ErrorCode::ResourceExhausted,
+                IsolationStage::PrepareRootfs,
+                "injected failure",
+            ),
             "mount_tmpfs" => ExecError::new(
                 ErrorCode::NotFound,
                 IsolationStage::MountTmpfs,
@@ -7645,6 +7780,8 @@ mod tests {
     thread_local! {
         /// `masked_paths` 段が受けた sysfs の証跡の有無（#2014。呼び出し順の記録とは別に持つ）。
         static SYSFS_PROOF_SEEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// `verify_pinned` 段が受けた基準の fd の `(st_dev, st_ino)`（#5395）。
+        static VERIFY_PINNED_SEEN: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
         /// `console` 段が受けた `owner`(#4071)。
         static CONSOLE_OWNER_SEEN: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
     }
@@ -7675,8 +7812,19 @@ mod tests {
         fn prepare_rootfs(&self, _: &(), _: &Path) -> Result<(), ExecError> {
             self.step("prepare_rootfs")
         }
-        fn verify_pinned(&self, _: &(), _: BorrowedFd<'_>) -> Result<(), ExecError> {
+        fn verify_pinned(&self, _: &(), pinned: BorrowedFd<'_>) -> Result<(), ExecError> {
+            VERIFY_PINNED_SEEN.set(Some(test_identity(pinned)));
             self.step("verify_pinned")
+        }
+        fn mount_overlay(
+            &self,
+            _: &(),
+            _: &Path,
+            _: &OverlayLayerPaths<'_>,
+            _: &OverlayPins<'_>,
+        ) -> Result<OwnedFd, ExecError> {
+            self.step("mount_overlay")?;
+            Ok(std::fs::File::open("/dev").unwrap().into())
         }
         fn apply_sysctls(&self, _: &(), _: &(), _: &SysctlPlan<'_>) -> Result<(), ExecError> {
             self.step("apply_sysctls")
@@ -7808,6 +7956,7 @@ mod tests {
                 binds: Some(&binds),
                 sysfs: Some(&sysfs),
                 pinned_rootfs: Some(pinned.as_fd()),
+                rootfs_overlay: None,
                 config_paths: ConfigPaths::NONE,
                 status: None,
                 working_dir: None,
@@ -7837,6 +7986,90 @@ mod tests {
         );
     }
 
+    fn test_identity(fd: BorrowedFd<'_>) -> (u64, u64) {
+        let meta = std::fs::File::from(fd.try_clone_to_owned().unwrap())
+            .metadata()
+            .unwrap();
+        (meta.dev(), meta.ino())
+    }
+
+    /// OCI-2・SEC-1(#5395): overlay は establish の後・`prepare_rootfs` の前に組み、`verify_pinned` は空の宛先ではなく
+    /// 載せた top（偽の段は `/dev` を返す）と照合する。宛先の固定が無い指定は組まずに `prepare_rootfs` の段で拒む。
+    #[test]
+    fn oci2_5395_overlay_mounts_before_prepare_and_verifies_top() {
+        let pinned = std::fs::File::open("/").unwrap();
+        let p = Path::new("/layer");
+        let overlay = RootfsOverlaySetup {
+            layers: OverlayLayerPaths {
+                lower: p,
+                upper: p,
+                work: p,
+            },
+            lower: pinned.as_fd(),
+            upper: pinned.as_fd(),
+            work: pinned.as_fd(),
+        };
+        let setup = |pinned_rootfs| PrePivotSetup {
+            sysctls: None,
+            devices: DevptsGidSource::Rootful,
+            tmpfs: None,
+            pod_shm: None,
+            inject: None,
+            etc_files: None,
+            binds: None,
+            sysfs: None,
+            pinned_rootfs,
+            rootfs_overlay: Some(overlay),
+            config_paths: ConfigPaths::NONE,
+            status: None,
+            working_dir: None,
+            root_readonly: false,
+            joined_pid_ns: None,
+        };
+        let _ = take_calls();
+        VERIFY_PINNED_SEEN.set(None);
+        run_pre_pivot(
+            &RecordingOps { fail_at: None },
+            Path::new("/rootfs"),
+            Some(setup(Some(pinned.as_fd()))),
+        )
+        .unwrap();
+        assert_eq!(
+            take_calls()[..4],
+            [
+                "establish",
+                "mount_overlay",
+                "prepare_rootfs",
+                "verify_pinned"
+            ]
+        );
+        let dev = std::fs::File::open("/dev").unwrap();
+        assert_eq!(VERIFY_PINNED_SEEN.get(), Some(test_identity(dev.as_fd())));
+
+        let err = run_pre_pivot(
+            &RecordingOps { fail_at: None },
+            Path::new("/rootfs"),
+            Some(setup(None)),
+        )
+        .unwrap_err();
+        assert_eq!(take_calls(), ["establish"]);
+        assert_eq!(err.step, PrePivotStep::PrepareRootfs);
+        assert_eq!(err.error.code, ErrorCode::Internal);
+
+        // overlay の失敗は縮退せず PrepareRootfs の段で返り、後続の段は呼ばれない。
+        let err = run_pre_pivot(
+            &RecordingOps {
+                fail_at: Some("mount_overlay"),
+            },
+            Path::new("/rootfs"),
+            Some(setup(Some(pinned.as_fd()))),
+        )
+        .unwrap_err();
+        assert_eq!(take_calls(), ["establish", "mount_overlay"]);
+        assert_eq!(err.step, PrePivotStep::PrepareRootfs);
+        assert_eq!(err.error.code, ErrorCode::ResourceExhausted);
+    }
+
     /// CRI-2・CORE-3・SEC-1(#4822): pod の共有 `/dev/shm` の段は `create_default_devices` の後・`mount_tmpfs` の前に 1 回だけ呼ばれ、
     /// 指定なしでは呼ばれない。失敗は既存の段 `mount_tmpfs` で返り（新しい段を足さない）、後続の段は呼ばれない。
     #[test]
@@ -7853,6 +8086,7 @@ mod tests {
             binds: None,
             sysfs: None,
             pinned_rootfs: None,
+            rootfs_overlay: None,
             config_paths: ConfigPaths::NONE,
             status: None,
             working_dir: None,
@@ -7928,6 +8162,7 @@ mod tests {
                 binds: None,
                 sysfs: None,
                 pinned_rootfs: None,
+                rootfs_overlay: None,
                 config_paths: ConfigPaths::NONE,
                 status: None,
                 working_dir: None,
@@ -7966,6 +8201,7 @@ mod tests {
                 binds: Some(&binds),
                 sysfs: None,
                 pinned_rootfs: None,
+                rootfs_overlay: None,
                 config_paths: ConfigPaths::NONE,
                 status: None,
                 working_dir: None,
@@ -8010,6 +8246,7 @@ mod tests {
             binds: None,
             sysfs: None,
             pinned_rootfs: None,
+            rootfs_overlay: None,
             config_paths: ConfigPaths::NONE,
             status: None,
             working_dir: Some(&wd),
@@ -8092,6 +8329,7 @@ mod tests {
                 binds: None,
                 sysfs: None,
                 pinned_rootfs: Some(pinned.as_fd()),
+                rootfs_overlay: None,
                 config_paths: ConfigPaths::NONE,
                 status: None,
                 working_dir: None,
@@ -8144,6 +8382,7 @@ mod tests {
                     binds: None,
                     sysfs: spec,
                     pinned_rootfs: None,
+                    rootfs_overlay: None,
                     config_paths: ConfigPaths::NONE,
                     status: None,
                     working_dir: None,
@@ -8174,6 +8413,7 @@ mod tests {
                 binds: None,
                 sysfs: None,
                 pinned_rootfs: None,
+                rootfs_overlay: None,
                 config_paths: ConfigPaths::NONE,
                 status: None,
                 working_dir: None,
@@ -8218,6 +8458,7 @@ mod tests {
             binds: None,
             sysfs: None,
             pinned_rootfs: None,
+            rootfs_overlay: None,
             config_paths: ConfigPaths::NONE,
             status: None,
             working_dir: wd,
@@ -8281,6 +8522,7 @@ mod tests {
             binds: None,
             sysfs: None,
             pinned_rootfs: None,
+            rootfs_overlay: None,
             config_paths: ConfigPaths::NONE,
             status: None,
             working_dir: Some(app),
@@ -8361,6 +8603,7 @@ mod tests {
             binds: None,
             sysfs: None,
             pinned_rootfs: None,
+            rootfs_overlay: None,
             config_paths: ConfigPaths::NONE,
             status: None,
             working_dir: None,
@@ -8431,6 +8674,7 @@ mod tests {
                 binds: None,
                 sysfs: None,
                 pinned_rootfs: None,
+                rootfs_overlay: None,
                 config_paths: ConfigPaths::NONE,
                 status: None,
                 working_dir: None,
@@ -8468,6 +8712,7 @@ mod tests {
                 binds: Some(&binds),
                 sysfs: None,
                 pinned_rootfs: None,
+                rootfs_overlay: None,
                 config_paths: ConfigPaths::NONE,
                 status: None,
                 working_dir: None,
@@ -8547,6 +8792,7 @@ mod tests {
                     binds: Some(&binds),
                     sysfs: None,
                     pinned_rootfs: None,
+                    rootfs_overlay: None,
                     config_paths: ConfigPaths {
                         readonly: cfg.readonly_paths(),
                         masked: cfg.masked_paths(),
@@ -8649,6 +8895,7 @@ mod tests {
                     binds: Some(&binds),
                     sysfs: None,
                     pinned_rootfs: Some(pinned.as_fd()),
+                    rootfs_overlay: None,
                     config_paths: ConfigPaths::NONE,
                     status: None,
                     working_dir: Some(&wd),

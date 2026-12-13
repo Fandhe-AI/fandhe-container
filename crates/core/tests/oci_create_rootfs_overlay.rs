@@ -2,7 +2,7 @@
 //!
 //! 公開 API（`create_with_image`・`ContainerImage::with_rootfs_overlay`・`start`・実 `FileStateStore`）だけを
 //! crate の外から呼ぶ。記録と印の版、展開器との併用の拒否、既定の不変、start の拒否を具体値で確かめる。
-//! start の拒否は層の固定の結果（`Unimplemented` / 理由つきの `InvalidArgument`）と監査の記録で確かめる。
+//! start の拒否は層の固定と bind との併用の結果（理由つきの `InvalidArgument`）と監査の記録で確かめる。
 //! `FileStateStore` は Linux 限定のため本ファイルも Linux のみ（root 不要）。
 
 #![cfg(target_os = "linux")]
@@ -360,17 +360,18 @@ fn good_layers(sb: &Sandbox) -> PathBuf {
     lower
 }
 
-/// OCI-2(#5395): 層の固定に通った overlay は、launcher への配線までの間 `Unimplemented` で拒む（監査なし）。
+/// OCI-2・SEC-1・SEC-4(#5395): 層の固定に通った overlay でも、bind mount との併用は launch の前に
+/// `InvalidArgument` で拒み、理由 `rootfs_overlay_with_bind_mounts` を監査へ 1 件記録する。
 #[test]
-fn oci2_5395_start_rejects_rootfs_overlay_record() {
+fn oci2_sec4_5395_start_rejects_rootfs_overlay_with_bind_mounts() {
     let sb = Sandbox::new();
     let lower = good_layers(&sb);
     assert_eq!(
         start_with_overlay(&sb, "ov-ok", &lower),
         (
-            ErrorCode::Unimplemented,
-            "rootfs overlay is not supported by start yet".to_owned(),
-            Vec::<String>::new()
+            ErrorCode::InvalidArgument,
+            "bind mounts cannot be combined with a rootfs overlay yet".to_owned(),
+            vec!["rootfs_overlay_with_bind_mounts".to_owned()]
         )
     );
 }

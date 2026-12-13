@@ -423,12 +423,12 @@ impl ProcessLauncher for CountingLauncher {
     }
 }
 
-/// OCI-2・OCI-5・#5395: overlay の記録を core の start は起動せずに `UNIMPLEMENTED` で拒む（launch は 0 回）。
+/// OCI-2・OCI-5・#5395: overlay の記録つきのコンテナを core の start は launch まで進める（Linux）。
 ///
-/// - 前提: config は start の namespace の検査を通し、層は実在する（Linux では層の固定に通った後の拒否を見る）
-/// - 固定で弾かれる場合は core の `oci_create_rootfs_overlay` が持つ
+/// - 前提: config は start の namespace の検査を通し、層は実在して固定に通る
+/// - 非 Linux は層を固定できず `UNIMPLEMENTED` で拒む（launch は 0 回）。固定で弾かれる場合は core の `oci_create_rootfs_overlay`
 #[test]
-fn oci2_oci5_5395_start_rejects_overlay_record_without_launch() {
+fn oci2_oci5_5395_start_reaches_launch_with_overlay_record() {
     let env = Env::new("start");
     let seeded = seed(&env.images, "p1");
     let bundle = env.base.bundle("b", "rootfs");
@@ -449,14 +449,21 @@ fn oci2_oci5_5395_start_rejects_overlay_record_without_launch() {
         &StartRequest::new(id("c1")),
         &StartTimeouts::default(),
     )
-    .expect_err("start must refuse");
-    assert_eq!(err.code(), ErrorCode::Unimplemented, "{err:?}");
+    .expect_err("the counting launcher refuses");
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        err.message(),
-        "rootfs overlay is not supported by start yet"
-    );
-    assert_eq!(counting.0.load(Ordering::SeqCst), 0);
+    {
+        assert_eq!(
+            (err.code(), err.message()),
+            (ErrorCode::Internal, "launch is not expected"),
+            "{err:?}"
+        );
+        assert_eq!(counting.0.load(Ordering::SeqCst), 1);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(err.code(), ErrorCode::Unimplemented, "{err:?}");
+        assert_eq!(counting.0.load(Ordering::SeqCst), 0);
+    }
 }
 
 /// OCI-2・#5395: core より前の失敗（層の blob の検証）では bundle に何も作らない。

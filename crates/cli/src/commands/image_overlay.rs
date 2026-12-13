@@ -7,7 +7,7 @@
 //! CLI と CRI が同じ木に命中する。
 //!
 //! 未実装（実装済みを装わない。REPAIR-3）:
-//! - start は overlay の記録を `UNIMPLEMENTED` で拒む（mount の配線は後続）
+//! - start は overlay と bind mount の併用を `INVALID_ARGUMENT` で拒む（併用は後続）
 //! - 範囲写像で未展開の木は `FAILED_PRECONDITION`（user namespace の中の展開は #482）
 //! - delete は upper・work・空の rootfs を消さない（同じ bundle での作り直しは `ALREADY_EXISTS`）
 

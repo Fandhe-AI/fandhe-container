@@ -876,7 +876,7 @@ fn build_spec(
 
 /// `build_spec`（試験用の薄い入口）の本体。start の本番経路（`claim_inner_with_swap`）が呼ぶ。
 /// `pin_swap` は rootfs の固定の直前に呼ぶ試験専用の差し込み（本番は `None`。#2623）。
-/// `overlay` は状態に記録した overlay の 3 層（OCI-2・#5395。[`reject_rootfs_overlay_after_pin`]）。
+/// `overlay` は状態に記録した overlay の 3 層（OCI-2・#5395。固定して仕様へ載せる。bind との併用は拒む）。
 ///
 /// 拒否と適用（SEC-1・SEC-5・CORE-5・REPAIR-3。`linux` の指定の拒否は `reject_unsupported_linux`）:
 /// - 適用済み: `process.cwd`（pivot 直後に fd 起点で適用）と、`process.user` の uid・gid・`additionalGids`（launcher が user namespace
@@ -1012,15 +1012,30 @@ fn build_spec_with_swap(
         ));
     }
     // overlay は rootfs と層を bind の検証より前に固定し、層の拒否も理由つきで監査へ届ける（OCI-2・SEC-4・#5395）。
-    if let Some(overlay) = overlay {
-        if let Some(swap) = pin_swap {
-            swap();
+    let mut pin_swap = pin_swap;
+    let overlay_pinned = match overlay {
+        Some(overlay) => {
+            if let Some(swap) = pin_swap.take() {
+                swap();
+            }
+            let rootfs_dir = pin_rootfs_audited(bundle, &rootfs, id, launcher)?;
+            let pins = super::rootfs_overlay_pin::pin_rootfs_overlay(bundle, &rootfs_dir, overlay)
+                .map_err(|err| audit_rootfs_pin_error(err, id, launcher))?;
+            Some((rootfs_dir, pins))
         }
-        let rootfs_dir = pin_rootfs_audited(bundle, &rootfs, id, launcher)?;
-        return reject_rootfs_overlay_after_pin(bundle, &rootfs_dir, overlay, id, launcher);
-    }
+        None => None,
+    };
     // bind mount の検証は予約と fork の前に終える（失敗してもプロセスのいない Running を残さない。#1915）。
-    let bind_mounts = validate_bind_mounts(&config, bundle, &rootfs, state_root, id, launcher)?;
+    // overlay では元の照合が rootfs の下段を見てしまうため、字句の変換だけで併用を先に拒む（OCI-2・SEC-4・#5395）。
+    let bind_mounts = if overlay_pinned.is_some() {
+        let set = parse_bind_mounts(&config, id, launcher)?;
+        if !set.is_empty() {
+            return Err(reject_rootfs_overlay_with_bind_mounts(id, launcher));
+        }
+        set
+    } else {
+        validate_bind_mounts(&config, bundle, &rootfs, state_root, id, launcher)?
+    };
     // `/sys` の sysfs（#2020）。拒否は bind と同じく launcher の監査 sink へ記録する（記録の成否は結果を変えない）。
     let sysfs = SysfsMountSpec::from_mounts(config.mounts()).map_err(|err| {
         let (code, message) = (err.code(), err.message());
@@ -1031,12 +1046,15 @@ fn build_spec_with_swap(
     })?;
     // 検査済みの rootfs を、`/` から祖先を含む全要素を symlink 非追従で辿って fd で固定する（SEC-1）。
     // 以後の使用はこの fd に限るため、検査後に祖先や rootfs を差し替えても固定した実体は変わらない。
-    // 試験専用の差し込み（検証後の差し替えの再現。本番は `None`。#2623）。
+    // 試験専用の差し込み（検証後の差し替えの再現。本番は `None`。#2623）。overlay は固定済み。
     if let Some(swap) = pin_swap {
         swap();
     }
     // 違反の理由（`RootfsPinError::violation`）は launcher の拒否の記録先へ記録する。
-    let rootfs_dir = pin_rootfs_audited(bundle, &rootfs, id, launcher)?;
+    let (rootfs_dir, overlay_pins) = match overlay_pinned {
+        Some((dir, pins)) => (dir, Some(pins)),
+        None => (pin_rootfs_audited(bundle, &rootfs, id, launcher)?, None),
+    };
     // pod の user・ipc namespace への join（`linux.namespaces[].path`）。path を 1 回だけ開いて fd へ固定し、
     // 所有者・種別・親子関係を fork の前に検証する（失敗してもプロセスのいない Running を残さない。#2674）。
     let namespace_join = pin_namespace_join_audited(join_paths, id, launcher)?;
@@ -1073,7 +1091,8 @@ fn build_spec_with_swap(
     .with_pinned_netns(pinned_netns)
     .with_network(network, network_mode)
     .with_state_root(state_root.map(Path::to_path_buf))
-    .with_terminal(terminal))
+    .with_terminal(terminal)
+    .with_rootfs_overlay(overlay_pins))
 }
 
 /// pod の namespace join を固定し、素性検査の結果（受理と拒否）を launcher の拒否の記録先へ記録する
@@ -1205,23 +1224,30 @@ fn pin_rootfs_audited(
     RootfsDir::pin(bundle, rootfs).map_err(|err| audit_rootfs_pin_error(err, id, launcher))
 }
 
-/// overlay の 3 層を固定して配置を検査し（`rootfs_overlay_pin`）、通っても `Unimplemented` で拒む（OCI-2・SEC-1・#5395）。
+/// overlay の rootfs と bind mount（暗黙の `/proc`・`/dev` 系を除く）の併用を `InvalidArgument` で拒み、理由を監査へ記録する。
 ///
-/// - 戻り値: 常に `Err`。層の拒否は `InvalidArgument`（理由を監査へ記録）、通ったら `Unimplemented`
-/// - 理由: launcher へ層を渡す配線（#5395 の C2）までは、空の rootfs で起動しないよう fail-closed で拒む
-fn reject_rootfs_overlay_after_pin(
-    bundle: &Path,
-    rootfs: &RootfsDir,
-    overlay: &RootfsOverlayRecord,
+/// 併用は未対応（bind の先を overlay の top で解決する配線が無い。OCI-2・SEC-1・#5395）。非 Linux は rootfs の固定が先に
+/// `Unimplemented` で拒むためここへ来ないが、理由型が Linux 限定なので記録は Linux だけで行う。
+fn reject_rootfs_overlay_with_bind_mounts(
     id: &ContainerId,
     launcher: &dyn ProcessLauncher,
-) -> Result<LaunchSpec, TraitError> {
-    super::rootfs_overlay_pin::pin_rootfs_overlay(bundle, rootfs, overlay)
-        .map_err(|err| audit_rootfs_pin_error(err, id, launcher))?;
-    Err(TraitError::new(
-        ErrorCode::Unimplemented,
-        "rootfs overlay is not supported by start yet",
-    ))
+) -> TraitError {
+    let error = TraitError::new(
+        ErrorCode::InvalidArgument,
+        "bind mounts cannot be combined with a rootfs overlay yet",
+    );
+    #[cfg(target_os = "linux")]
+    let error = audit_rootfs_pin_error(
+        RootfsPinError::with_violation(
+            error,
+            Some(crate::exec::ViolationReason::RootfsOverlayWithBindMounts),
+        ),
+        id,
+        launcher,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let _ = (id, launcher);
+    error
 }
 
 /// 固定の失敗の理由を launcher の拒否の記録先へ層 `mount` で記録し、拒否の `TraitError` を返す（SEC-4）。
@@ -1241,6 +1267,35 @@ fn audit_rootfs_pin_error(
     #[cfg(not(target_os = "linux"))]
     let _ = (id, launcher);
     err.into_error()
+}
+
+/// `mounts[]` の暗黙の供給済み項目を照合して読み飛ばし、残りを bind mount の集合へ字句で変換する（ホストの実体は見ない）。
+/// 拒否は launcher の監査 sink へ記録する（記録の成否で拒否は覆さない。OCI-4・SEC-4）。
+fn parse_bind_mounts(
+    config: &OciConfig,
+    id: &ContainerId,
+    launcher: &dyn ProcessLauncher,
+) -> Result<BindMountSet, TraitError> {
+    let accepted = check_implicit_mounts(config.mounts(), launcher.implicit_mount_supply())
+        .map_err(|err| {
+            if let Some(sink) = launcher.rejection_audit_sink() {
+                let path = config
+                    .mounts()
+                    .get(err.index())
+                    .map(|m| m.mount_destination().as_path());
+                // 記録の成否は拒否の結果を変えない。
+                let _ = crate::audit_log::record_mount_rejection(err, path, Some(id), sink);
+            }
+            err.to_trait_error()
+        })?;
+    BindMountSet::from_mounts_accepting(config.mounts(), &accepted).map_err(|err| {
+        let (code, message) = (err.code(), err.message());
+        if let Some(sink) = launcher.rejection_audit_sink() {
+            // 記録の成否は拒否の結果を変えない。
+            let _ = audit_bind_mount_error(err, config.mounts(), Some(id), sink);
+        }
+        TraitError::new(code, message)
+    })
 }
 
 /// `mounts[]` を検証済みの bind mount 集合へ変換する（TASK-29 追補・OCI-4・CORE-5・SEC-1・SEC-4）。
@@ -1280,19 +1335,7 @@ fn validate_bind_mounts(
     };
     // 暗黙の供給済み項目（`/proc`・`/dev` 系）を bind の検証より先に許可表で照合し、受けた項目は何もせず読み飛ばす
     // （config の値で載せ直さない）。供給を示さない launcher では何も受けず拒否する。
-    let accepted = check_implicit_mounts(config.mounts(), launcher.implicit_mount_supply())
-        .map_err(|err| {
-            if let Some(sink) = launcher.rejection_audit_sink() {
-                let path = config
-                    .mounts()
-                    .get(err.index())
-                    .map(|m| m.mount_destination().as_path());
-                // 記録の成否は拒否の結果を変えない。
-                let _ = crate::audit_log::record_mount_rejection(err, path, Some(id), sink);
-            }
-            err.to_trait_error()
-        })?;
-    let set = BindMountSet::from_mounts_accepting(config.mounts(), &accepted).map_err(reject)?;
+    let set = parse_bind_mounts(config, id, launcher)?;
     if set.is_empty() {
         return Ok(set);
     }
@@ -2289,21 +2332,49 @@ mod tests {
         b.parent().expect("parent").join("lower")
     }
 
-    /// OCI-2(#5395): 層の固定に通った overlay は、配線までの間 `Unimplemented` で拒む（監査なし・launch なし・Created のまま）。
+    /// OCI-2(#5395): 層の固定に通った overlay は、固定した 3 層を launch の仕様へ載せて起動する（監査なし）。
     #[cfg(target_os = "linux")]
     #[test]
-    fn oci2_5395_start_rejects_rootfs_overlay_after_pin() {
-        for (name, with_bind) in [("ov-start", false), ("ov-start-bind", true)] {
-            assert_eq!(
-                start_overlay_rejected(name, good_layers, with_bind),
-                (
-                    ErrorCode::Unimplemented,
-                    "rootfs overlay is not supported by start yet".to_owned(),
-                    Vec::<String>::new()
-                ),
-                "{name}"
-            );
-        }
+    fn oci2_5395_start_launches_with_pinned_rootfs_overlay() {
+        let name = "ov-start";
+        let (b, store) = created(name);
+        std::fs::create_dir_all(b.dir.parent().expect("parent").join("lower")).expect("lower");
+        let lower = good_layers(&b.dir);
+        with_overlay(&store, name, &lower);
+        let launcher = RecordingLauncher::new(false);
+        let sink = Arc::new(crate::audit_log::mount::tests::VecSink::new(false));
+        assert!(launcher.audit.set(Arc::clone(&sink)).is_ok());
+        let rec = run(&store, &launcher, name).expect("start");
+        assert_eq!(rec.status().state(), ContainerState::Running);
+        assert!(sink.snapshot().is_empty());
+        let specs = launcher.specs.lock().expect("lock");
+        let [spec] = specs.as_slice() else {
+            panic!("launch calls: {}", specs.len());
+        };
+        let pins = spec.rootfs_overlay().expect("overlay pins");
+        assert_eq!(
+            pins.paths(),
+            [
+                lower.as_path(),
+                &b.dir.join("ov/upper"),
+                &b.dir.join("ov/work")
+            ]
+        );
+    }
+
+    /// OCI-2・SEC-1・SEC-4(#5395): overlay と bind mount の併用は、層を固定した後・予約と launch の前に
+    /// `InvalidArgument` で拒み、理由 `rootfs_overlay_with_bind_mounts` を 1 件だけ監査へ記録する。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oci2_sec4_5395_start_rejects_rootfs_overlay_with_bind_mounts() {
+        assert_eq!(
+            start_overlay_rejected("ov-start-bind", good_layers, true),
+            (
+                ErrorCode::InvalidArgument,
+                "bind mounts cannot be combined with a rootfs overlay yet".to_owned(),
+                vec!["rootfs_overlay_with_bind_mounts".to_owned()]
+            )
+        );
     }
 
     /// OCI-2・SEC-1・SEC-4(#5395): 層が symlink・ぶら下がりリンク・重なり・不在なら、bind の有無によらず

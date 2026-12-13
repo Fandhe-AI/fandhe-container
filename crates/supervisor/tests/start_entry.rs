@@ -28,9 +28,9 @@ use fandhe_container_core::oci_runtime::{
     ProcessLauncher, RecordedCgroupOutcome, StartTimeouts, create, exit_code_for,
 };
 use fandhe_container_core::traits::{
-    CgroupScope, ContainerId, ContainerState, ContainerStatus, CreateRequest, ErrorCode,
-    GetStateRequest, RootfsOverlayRecord, StartRequest, StateRecord, StateRevision, StateStore,
-    TraitError, UpdateStateRequest,
+    CgroupScope, ContainerId, ContainerState, ContainerStatus, CreateRequest, CreateStateRequest,
+    ErrorCode, GetStateRequest, RootfsOverlayRecord, StartRequest, StateRecord, StateRevision,
+    StateStore, TraitError, UpdateStateRequest,
 };
 use fandhe_container_supervisor::log_pipeline::CaptureHub;
 use fandhe_container_supervisor::logs::{LogSink, QueuedLogSink, StreamKind};
@@ -391,6 +391,8 @@ struct FakeDeps {
     pasta_logs: Option<Arc<PastaLogBuffer>>,
     /// `stdin_option` の答え（argv の `--stdin`。#4074）。
     stdin: Option<StdinOption>,
+    /// `restart_policy` の答え（argv の `--restart`。#5395）。
+    restart: RestartPolicy,
 }
 
 impl FakeDeps {
@@ -409,6 +411,10 @@ impl FakeDeps {
 impl StartDeps for FakeDeps {
     fn stdin_option(&self) -> Option<StdinOption> {
         self.stdin
+    }
+
+    fn restart_policy(&self) -> RestartPolicy {
+        self.restart
     }
 
     fn check_launcher_available(&self) -> Result<(), TraitError> {
@@ -544,6 +550,7 @@ fn deps(calls: &Calls, launcher: FakeLauncher) -> (FakeDeps, Arc<FakeLauncher>) 
             options_error: None,
             pasta_logs: None,
             stdin: None,
+            restart: RestartPolicy::No,
         },
         launcher,
     )
@@ -1140,6 +1147,61 @@ fn sup3_oci2_5395_overlay_relaunch_is_refused_before_capture_quiesce() {
     assert_eq!(relaunch(plain, &control).expect("plain relaunch"), 4242);
     assert_eq!(l.launches(), 2);
     assert_eq!(control.0.load(Ordering::SeqCst), 3);
+}
+
+/// OCI-2・SUP-3(#5395): overlay の記録と `No` 以外の restart ポリシーの併用は、launcher の確認より前に
+/// `FailedPrecondition` で拒み、状態を Created のまま残す。`No` なら同じ記録で launch まで進む。
+#[test]
+fn oci2_sup3_5395_overlay_with_restart_policy_is_refused_before_side_effects() {
+    let env = Env::new("ov-restart");
+    for dir in ["bundle/ov/upper", "bundle/ov/work", "lower"] {
+        std::fs::create_dir_all(env.base.join(dir)).unwrap();
+    }
+    let record =
+        RootfsOverlayRecord::new(env.base.join("lower"), "ov/upper".into(), "ov/work".into())
+            .unwrap();
+    let create = |id: &str| {
+        let req = CreateStateRequest::new(
+            ContainerStatus::created(cid(id), None),
+            env.base.join("bundle"),
+        )
+        .unwrap()
+        .with_rootfs_overlay(record.clone());
+        env.store.create(&req).unwrap();
+    };
+    create(&env.id);
+    let calls = new_calls();
+    let (mut d, l) = deps(&calls, FakeLauncher::new(&calls));
+    d.restart = RestartPolicy::Always;
+    let mut out = Vec::new();
+    let code = start_with(&env, d, &env.id, &short_timeouts(), &mut out)
+        .err()
+        .expect("must fail");
+    assert_eq!(code, exit_code_for(ErrorCode::FailedPrecondition));
+    match report_of(&out) {
+        StartReport::Failed { code, message, .. } => {
+            assert_eq!(code, ErrorCode::FailedPrecondition);
+            assert_eq!(
+                message.as_str(),
+                "a restart policy cannot be combined with a rootfs overlay yet"
+            );
+        }
+        other => panic!("unexpected report: {other:?}"),
+    }
+    assert!(calls_of(&calls).is_empty());
+    assert_eq!(l.launches(), 0);
+    assert_eq!(
+        env.record(&env.id).status().state(),
+        ContainerState::Created
+    );
+
+    let plain = format!("{}-no", env.id);
+    create(&plain);
+    let calls = new_calls();
+    let (d, l) = deps(&calls, FakeLauncher::new(&calls));
+    let _running = start_with(&env, d, &plain, &short_timeouts(), &mut Vec::new())
+        .expect("no restart policy starts");
+    assert_eq!(l.launches(), 1);
 }
 
 /// 書き込みが戻らない書き手。
@@ -1769,10 +1831,7 @@ struct FlakyStoppedStore {
 }
 
 impl StateStore for FlakyStoppedStore {
-    fn create(
-        &self,
-        req: &fandhe_container_core::traits::CreateStateRequest,
-    ) -> Result<StateRecord, TraitError> {
+    fn create(&self, req: &CreateStateRequest) -> Result<StateRecord, TraitError> {
         self.inner.create(req)
     }
     fn update(&self, req: &UpdateStateRequest) -> Result<StateRecord, TraitError> {

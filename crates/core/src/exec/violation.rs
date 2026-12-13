@@ -337,6 +337,8 @@ pub enum ViolationReason {
     RootfsOverlayLayersOverlap,
     /// start が固定した overlay の upper・work が bundle の配下にない（OCI-2・SEC-1・#5395）。
     RootfsOverlayLayerOutsideBundle,
+    /// start が overlay の rootfs と bind mount の併用を拒んだ（併用は未対応。OCI-2・SEC-1・#5395）。
+    RootfsOverlayWithBindMounts,
 }
 
 impl ViolationReason {
@@ -483,7 +485,7 @@ impl ViolationReason {
     ///
     /// 手書きの理由リストを別に持たず、種別（[`Self::kind`]）で絞って使う（[`Self::from_launch_token`]）。
     /// 足し忘れは単体テスト（`ALL` の件数が `as_str` の分岐数と一致すること）が検出する。
-    pub(super) const ALL: [ViolationReason; 80] = [
+    pub(super) const ALL: [ViolationReason; 81] = [
         Self::NoNamespaces,
         Self::HostnameWithoutUts,
         Self::PidWithoutMount,
@@ -564,6 +566,7 @@ impl ViolationReason {
         Self::RootfsOverlayTopMismatch,
         Self::RootfsOverlayLayersOverlap,
         Self::RootfsOverlayLayerOutsideBundle,
+        Self::RootfsOverlayWithBindMounts,
     ];
 
     /// overlay の組み立て（`overlay_rootfs`）が返す理由の全一覧。中継の閉じた表（`audit_log::control_relay`）が含むこと
@@ -790,6 +793,7 @@ impl ViolationReason {
             Self::RootfsOverlayTopMismatch => "rootfs_overlay_top_mismatch",
             Self::RootfsOverlayLayersOverlap => "rootfs_overlay_layers_overlap",
             Self::RootfsOverlayLayerOutsideBundle => "rootfs_overlay_layer_outside_bundle",
+            Self::RootfsOverlayWithBindMounts => "rootfs_overlay_with_bind_mounts",
         }
     }
 
@@ -850,7 +854,8 @@ impl ViolationReason {
             | Self::RootfsOverlayReadOnly
             | Self::RootfsOverlayTopMismatch
             | Self::RootfsOverlayLayersOverlap
-            | Self::RootfsOverlayLayerOutsideBundle => ViolationKind::RootfsPivot,
+            | Self::RootfsOverlayLayerOutsideBundle
+            | Self::RootfsOverlayWithBindMounts => ViolationKind::RootfsPivot,
             Self::EntrypointIsRuntimeBinary
             | Self::StdioNullNotNullDevice
             | Self::EntrypointInterpreterIsRuntimeBinary
@@ -921,7 +926,8 @@ impl ViolationReason {
             | Self::RootfsOverlayReadOnly
             | Self::RootfsOverlayTopMismatch
             | Self::RootfsOverlayLayersOverlap
-            | Self::RootfsOverlayLayerOutsideBundle => "OCI-2",
+            | Self::RootfsOverlayLayerOutsideBundle
+            | Self::RootfsOverlayWithBindMounts => "OCI-2",
             Self::ExecTargetNotNestedPid1
             | Self::ExecTargetSharesPidNamespace
             | Self::ExecTargetSharesMountNamespace
@@ -1010,9 +1016,9 @@ impl ViolationReason {
             | Self::RootfsOverlayLayerFlagsUntrusted
             | Self::RootfsOverlayReadOnly
             | Self::RootfsOverlayTopMismatch => ErrorCode::FailedPrecondition,
-            Self::RootfsOverlayLayersOverlap | Self::RootfsOverlayLayerOutsideBundle => {
-                ErrorCode::InvalidArgument
-            }
+            Self::RootfsOverlayLayersOverlap
+            | Self::RootfsOverlayLayerOutsideBundle
+            | Self::RootfsOverlayWithBindMounts => ErrorCode::InvalidArgument,
             Self::EntrypointIsRuntimeBinary
             | Self::StdioNullNotNullDevice
             | Self::EntrypointInterpreterIsRuntimeBinary
@@ -1241,6 +1247,9 @@ impl ViolationReason {
             Self::RootfsOverlayLayersOverlap => "rootfs overlay layers must not overlap",
             Self::RootfsOverlayLayerOutsideBundle => {
                 "rootfs overlay upper and work must be inside the bundle"
+            }
+            Self::RootfsOverlayWithBindMounts => {
+                "bind mounts cannot be combined with a rootfs overlay yet"
             }
         }
     }

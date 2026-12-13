@@ -722,4 +722,52 @@ mod tests {
 
         std::fs::write(parent.join("inner-ok"), "").unwrap();
     }
+
+    /// SEC-1・OCI-2: 名前から開き直した層が固定した層と違えば、マウントの前に `PermissionDenied` で拒む。
+    #[test]
+    fn sec1_5395_pins_mismatch_is_rejected_before_mount() {
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-overlay-pins",
+            std::time::Duration::from_secs(10),
+        );
+        let dir = |name: &str| {
+            let p = scratch.path().join(name);
+            std::fs::create_dir(&p).unwrap();
+            p
+        };
+        let (lower, upper, work, rootfs, other) = (
+            dir("lower"),
+            dir("upper"),
+            dir("work"),
+            dir("rootfs"),
+            dir("other"),
+        );
+        let pin = |p: &Path| pin_rootfs(p).unwrap().dir;
+        let fds = [pin(&lower), pin(&upper), pin(&work), pin(&rootfs)];
+        let swapped = pin(&other);
+        let layers = OverlayLayerPaths {
+            lower: &lower,
+            upper: &upper,
+            work: &work,
+        };
+        for i in 0..fds.len() {
+            let fd = |j: usize| {
+                if i == j {
+                    swapped.as_fd()
+                } else {
+                    fds[j].as_fd()
+                }
+            };
+            let pins = OverlayPins {
+                lower: fd(0),
+                upper: fd(1),
+                work: fd(2),
+                target: fd(3),
+            };
+            let err = mount_overlay_rootfs_verified(&rootfs, &layers, &pins).unwrap_err();
+            assert_eq!(err.code, ErrorCode::PermissionDenied, "layer {i}");
+            assert_eq!(err.message, "rootfs overlay layer changed after validation");
+        }
+        assert_eq!(std::fs::read_dir(&upper).unwrap().count(), 0);
+    }
 }

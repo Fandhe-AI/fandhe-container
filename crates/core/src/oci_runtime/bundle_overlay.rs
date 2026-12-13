@@ -11,6 +11,7 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+use super::image_rootfs::{ImageRootfsPrivilege, RecordedRootfsRemoval};
 use super::launch::BundleLock;
 use crate::traits::{ErrorCode, RootfsOverlayOwner, RootfsOverlayRecord, TraitError};
 
@@ -41,6 +42,37 @@ pub(super) fn overlay_plan<'p>(
 
 #[cfg(target_os = "linux")]
 pub(super) use imp::BundleOverlayDirs;
+
+/// delete で overlay のコンテナの rootfs・upper・work を消す（OCI-2・SEC-1・#5395）。
+///
+/// - 前提: `lock` を後始末の終わりまで保持し、コンテナのプロセスは無い（delete が cgroup と状態を消した後）
+/// - 順序: config の `root.path`（名前 1 つ）を `rmdir` → upper・work の木 → 空の `.fandhe-overlay`
+/// - rootfs が空でない・マウントポイント・symlink なら何も消さず `FailedPrecondition`（fail-closed）
+/// - 消すのはロックした bundle の fd の下だけ。lower が bundle の下に解決されるなら何も消さない
+/// - 戻り値: 1 つでも消せば `Removed`、どれも無ければ `NotPresent`
+#[cfg(target_os = "linux")]
+pub(super) fn remove_overlay_dirs(
+    lock: &BundleLock,
+    rec: &RootfsOverlayRecord,
+    privilege: &ImageRootfsPrivilege,
+    deadline: Option<std::time::Instant>,
+) -> Result<RecordedRootfsRemoval, TraitError> {
+    imp::remove_overlay_dirs(lock, rec, privilege, deadline)
+}
+
+/// Linux 以外は bundle のロックを取れず、ここへ来ない（来ても消さない）。
+#[cfg(not(target_os = "linux"))]
+pub(super) fn remove_overlay_dirs(
+    _lock: &BundleLock,
+    _rec: &RootfsOverlayRecord,
+    _privilege: &ImageRootfsPrivilege,
+    _deadline: Option<std::time::Instant>,
+) -> Result<RecordedRootfsRemoval, TraitError> {
+    Err(TraitError::new(
+        ErrorCode::Unimplemented,
+        "rootfs overlay requires Linux",
+    ))
+}
 
 /// Linux 以外は bundle を fd で固定できないため作らない（`create` が `Unimplemented`。fail-closed）。
 #[cfg(not(target_os = "linux"))]
@@ -76,12 +108,81 @@ mod imp {
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
-    use super::{BundleLock, ErrorCode, OVERLAY_DIR, RootfsOverlayOwner, TraitError};
-    use crate::oci_runtime::image_rootfs::new_owner_token;
+    use super::{
+        BundleLock, ErrorCode, ImageRootfsPrivilege, OVERLAY_DIR, RecordedRootfsRemoval,
+        RootfsOverlayOwner, RootfsOverlayRecord, TraitError, overlay_plan,
+    };
+    use crate::oci_runtime::config::load_config;
+    use crate::oci_runtime::image_rootfs::{new_owner_token, remove_bundle_relative_tree_until};
     use crate::sys::{self, SysError};
 
     /// `.fandhe-overlay` の直下の印のファイル名（中身はトークン 1 行。0400）。
     pub(in crate::oci_runtime) const OWNER_FILE: &str = ".fandhe-overlay-owner";
+
+    pub(super) fn remove_overlay_dirs(
+        lock: &BundleLock,
+        rec: &RootfsOverlayRecord,
+        privilege: &ImageRootfsPrivilege,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<RecordedRootfsRemoval, TraitError> {
+        use std::os::fd::AsRawFd;
+        let bundle = lock.dir_fd();
+        // config はロックした実体の下を読む（bundle の経路の差し替えを辿らない）。
+        let config_path = format!("/proc/self/fd/{}/config.json", bundle.as_raw_fd());
+        let config = load_config(Path::new(&config_path)).map_err(|_| {
+            TraitError::new(
+                ErrorCode::InvalidArgument,
+                "bundle config is unreadable; rootfs overlay directories were kept",
+            )
+        })?;
+        let (name, _) = overlay_plan(config.root().path(), rec.lower())?;
+        // lower が bundle の下に解決されるなら、upper・work の木が共有の木を含みうるので何も消さない。
+        let bundle_real = std::fs::read_link(format!("/proc/self/fd/{}", bundle.as_raw_fd()))
+            .map_err(|_| kept("bundle path is unreadable"))?;
+        match std::fs::canonicalize(rec.lower()) {
+            Ok(l) if !l.starts_with(&bundle_real) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(kept("overlay lower is inside the bundle or unresolvable")),
+        }
+        let mut removed = false;
+        // rmdir は symlink を辿らず、空でない・マウントポイントなら失敗する。ここで止め、upper・work に触れない。
+        match sys::remove_dir_at(bundle, &c_os(name)?) {
+            Ok(()) => removed = true,
+            Err(SysError::Os(n)) if n == sys::ENOENT => {}
+            Err(_) => return Err(kept("overlay rootfs is not an empty directory")),
+        }
+        for layer in [rec.upper(), rec.work()] {
+            match remove_bundle_relative_tree_until(bundle, layer, privilege, deadline)? {
+                RecordedRootfsRemoval::Removed => removed = true,
+                RecordedRootfsRemoval::NotPresent => {}
+            }
+        }
+        let in_overlay_dir = |p: &Path| p.parent() == Some(Path::new(OVERLAY_DIR));
+        if in_overlay_dir(rec.upper()) && in_overlay_dir(rec.work()) {
+            match sys::remove_dir_at(bundle, &c_name(OVERLAY_DIR)?) {
+                Ok(()) => removed = true,
+                Err(SysError::Os(n)) if n == sys::ENOENT => {}
+                Err(_) => return Err(kept("overlay directory is not empty")),
+            }
+        }
+        Ok(if removed {
+            RecordedRootfsRemoval::Removed
+        } else {
+            RecordedRootfsRemoval::NotPresent
+        })
+    }
+
+    fn c_os(s: &OsStr) -> Result<CString, TraitError> {
+        CString::new(s.as_bytes())
+            .map_err(|_| TraitError::new(ErrorCode::InvalidArgument, "root.path contains NUL"))
+    }
+
+    fn kept(what: &str) -> TraitError {
+        TraitError::new(
+            ErrorCode::FailedPrecondition,
+            format!("{what}; rootfs overlay directories were kept"),
+        )
+    }
 
     /// 作った 1 件（親の fd・名前・作成直後の実体）。
     struct Created {

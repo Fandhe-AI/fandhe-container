@@ -735,6 +735,22 @@ pub(super) fn remove_recorded_rootfs_until(
     imp::remove_recorded(bundle, rec, privilege, deadline)
 }
 
+/// bundle 相対の木（overlay の upper・work）を消す（OCI-2・SEC-1・#5395）。
+///
+/// - 前提: `bundle` はロック済みの bundle の実体の fd。`rel` は Normal 要素だけ（`RootfsOverlayRecord` の規則）
+/// - 中間の要素は辿らず（symlink・ディレクトリでないものは拒否）、末尾はその場で開いた実体を消す
+/// - 木の消し方は記録の rootfs と同じ（マウントを跨がず、末尾がマウントポイントなら拒否。`work/work` の mode 0 も補って消す）
+/// - 戻り値: 末尾か中間が無ければ `NotPresent`
+#[cfg(target_os = "linux")]
+pub(super) fn remove_bundle_relative_tree_until(
+    bundle: std::os::fd::BorrowedFd<'_>,
+    rel: &Path,
+    privilege: &ImageRootfsPrivilege,
+    deadline: Option<std::time::Instant>,
+) -> Result<RecordedRootfsRemoval, TraitError> {
+    imp::remove_relative_tree(bundle, rel, privilege, deadline)
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     //! Linux: 親ディレクトリの fd を保持して fd 相対・リンク非追従で作成・後始末する。
@@ -2552,6 +2568,51 @@ mod imp {
             };
         }
         // 空の経路は `ImageRootfsRecord::new` が拒否済みで到達しない。
+        Err(refuse())
+    }
+
+    pub(super) fn remove_relative_tree(
+        bundle: BorrowedFd<'_>,
+        rel: &Path,
+        privilege: &ImageRootfsPrivilege,
+        deadline: Option<Instant>,
+    ) -> Result<RecordedRootfsRemoval, TraitError> {
+        let mut cur: Option<OwnedFd> = None;
+        let mut parts = rel.iter().peekable();
+        while let Some(part) = parts.next() {
+            let name = cstr(part)?;
+            let parent = cur.as_ref().map_or(bundle, |f| f.as_fd());
+            if parts.peek().is_none() {
+                let identity = match sys::open_dir_path_nofollow(Some(parent), &name) {
+                    Ok(fd) => match fstat(fd.as_fd()) {
+                        Ok((dev, ino, true, _)) => (dev, ino),
+                        _ => return Err(refuse()),
+                    },
+                    Err(SysError::Os(n)) if n == sys::ENOENT => {
+                        return Ok(RecordedRootfsRemoval::NotPresent);
+                    }
+                    Err(_) => return Err(refuse()),
+                };
+                return remove_tree_priv_until(
+                    privilege,
+                    parent,
+                    &name,
+                    identity,
+                    Owner::Unchecked,
+                    deadline,
+                );
+            }
+            let next = match open_dir(parent, &name) {
+                Ok(fd) => fd,
+                Err(e) if e.code() == ErrorCode::NotFound => {
+                    return Ok(RecordedRootfsRemoval::NotPresent);
+                }
+                Err(e) if e.code() == ErrorCode::InvalidArgument => return Err(refuse()),
+                Err(e) => return Err(e),
+            };
+            cur = Some(next);
+        }
+        // 空の経路は `RootfsOverlayRecord::new` が拒否済みで到達しない。
         Err(refuse())
     }
 

@@ -89,8 +89,13 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 
 ### 所有と削除（[image-rootfs-lifetime.md](image-rootfs-lifetime.md) の見直し）
 
-- **コンテナが所有するもの**: 上位層・workdir・マウント先の空のディレクトリ。delete の消し方（固定した fd・(dev, ino) と印のトークンの照合・fail-closed・冪等）と、rootless の subuid 所有の木の削除（決定 C）をそのまま当てる。
-  workdir の中にカーネルが作る mode 0 の `work/` も、現行の削除の手順（権限を補ってから消す）で扱う
+- **コンテナが所有するもの**: 上位層・workdir・マウント先の空のディレクトリ。delete が状態削除の後に、bundle の所有ロックを持ったまま消す（単位 6。実装は core の `bundle_overlay::remove_overlay_dirs`）。
+  - 範囲: ロック済みの bundle の fd から、記録の upper・work（bundle 相対・`Normal` 要素だけ）と config の `root.path` をリンク非追従で辿る。lower と bundle の外には触れない
+  - 順序: 空の rootfs を `rmdir` → upper・work の木 → 両方の親が `.fandhe-overlay` ならその空のディレクトリ。木の消し方は記録の rootfs と同じ（権限を補う・マウントを跨がない・rootless の決定 C）。
+    workdir の中にカーネルが作る mode 0 の `work/` もこの手順で消える
+  - 止まる条件（fail-closed）: rootfs が空でない・マウントポイント（overlay が載ったまま）・symlink なら何も消さない。upper・work・途中の要素が symlink かマウントポイントなら消さない。
+    どれも `FailedPrecondition` で、delete の結果は rootfs の後始末が `Kept`（状態は消えている）。監査は op ログ `image_rootfs_remove` の失敗で残す
+  - 制約: CLI の delete は既定の権限（ホストの実効 ID）で消すため、範囲写像のコンテナが upper に subuid 所有の物を残すと `Kept` になる
 - **作成世代の証跡**（`RootfsOverlayOwner`。core の `with_bundle_rootfs_overlay` の経路だけ）: create は upper・work を作った後に
   `.fandhe-overlay/.fandhe-overlay-owner`（中身はトークン 1 行・0400・リンク非追従の排他作成・sync）を書き、トークンと upper・work の
   (dev, ino) を state.json の `rootfsOverlay.owner` に記録する。印は upper・work の外に置き、コンテナから見えない
@@ -246,4 +251,5 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
    start までは `production_launcher` のシナリオ OV（`create_with_image` の overlay を本番の launcher で rootless に start し、
    記録の root が `/proc/<pid>/root` と一致してホストの rootfs ディレクトリと違うこと・`/` が overlay・書き込みが上位層に入り下位層が変わらないこと）。
    exec の通しは `exec_subordinate_e2e` のシナリオ OV（範囲写像の rootless で start し、`run_command_with_pidfd` の exec が
-   記録の overlay の root と同じ `/` を見て下位層のファイルを読むこと）。実 start の後の delete での上位層・workdir の削除（単位 6）は後続
+   記録の overlay の root と同じ `/` を見て下位層のファイルを読むこと）。単位 6 の delete は結合試験（`crates/core/tests/oci_create_rootfs_overlay.rs`）で照合済み。
+   実 start の後（overlay を umount した後）の delete を実機で通す場面は後続

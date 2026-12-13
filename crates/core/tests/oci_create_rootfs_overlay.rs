@@ -16,16 +16,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fandhe_container_core::audit_log::{AuditEvent, AuditLayer, AuditRecord, AuditSink};
-use fandhe_container_core::observability::OpRecorder;
+use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::oci_runtime::{
-    ContainerImage, ContainerImageRefs, ImageManifestDigest, ImageRefGeneration,
-    ImageRefRegistration, ImageRefRelease, ImageRootfsUnpacked, ImageRootfsUnpacker, LaunchSpec,
-    LaunchedProcess, ProcessLauncher, StartTimeouts, create_with_image, start,
+    CgroupRemoval, ContainerCgroupRemover, ContainerImage, ContainerImageRefs, ImageManifestDigest,
+    ImageRefGeneration, ImageRefRegistration, ImageRefRelease, ImageRootfsUnpacked,
+    ImageRootfsUnpacker, LaunchSpec, LaunchedProcess, ProcessLauncher, StartTimeouts,
+    create_with_image, delete_releasing_image_ref, start,
 };
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
-    ContainerId, ContainerState, CreateRequest, ErrorCode, GetStateRequest, RootfsOverlayRecord,
-    StartRequest, StateStore, TraitError,
+    CgroupScope, CleanupOutcome, ContainerId, ContainerState, CreateRequest, DeleteRequest,
+    ErrorCode, GetStateRequest, RootfsOverlayRecord, StartRequest, StateRevision, StateStore,
+    TraitError,
 };
 use serde_json::{Value, json};
 
@@ -532,4 +534,212 @@ fn oci2_sec4_5395_start_audits_unreachable_overlay_layer_with_bind() {
             vec!["path_symlink_or_not_directory".to_owned()]
         )
     );
+}
+
+/// cgroup を持たない（Created のまま delete する）試験用の除去器。呼ばれたら失敗にする。
+struct NoCgroup;
+
+impl ContainerCgroupRemover for NoCgroup {
+    fn scope(&self) -> Result<CgroupScope, TraitError> {
+        CgroupScope::new("/user.slice/user-1000.slice/a.scope")
+    }
+    fn remove(
+        &self,
+        _id: &ContainerId,
+        _instance: StateRevision,
+    ) -> Result<CgroupRemoval, TraitError> {
+        Err(TraitError::new(
+            ErrorCode::Internal,
+            "cgroup must not be touched",
+        ))
+    }
+}
+
+/// bundle の外に目印つきの lower を置き、CLI と同じ形（core が bundle を準備する）で create する。
+fn create_bundle_overlay(sb: &Sandbox, rec: &OpRecorder) -> PathBuf {
+    let bundle = sb.dir.join("bundle");
+    for d in ["rootfs", "upper", "work"] {
+        std::fs::remove_dir(bundle.join(d)).expect("clear bundle dirs");
+    }
+    let lower = sb.dir.join("lower");
+    std::fs::create_dir_all(lower.join("etc")).expect("lower");
+    std::fs::write(lower.join("etc").join("marker"), b"lower").expect("marker");
+    let (refs, m) = (Refs::default(), manifest());
+    create_with_image(
+        &sb.store(),
+        rec,
+        ContainerImage::new(&refs, &m).with_bundle_rootfs_overlay(&lower),
+        &sb.request(),
+    )
+    .expect("create");
+    lower
+}
+
+/// upper に入れ子の中身、work にカーネルが作る mode 0 の `work/work` を模して置く。
+fn fill_layers(upper: &Path, work: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(upper.join("a").join("b")).expect("upper dirs");
+    std::fs::write(upper.join("a").join("b").join("f"), b"x").expect("upper file");
+    let ww = work.join("work");
+    std::fs::create_dir(&ww).expect("work/work");
+    std::fs::set_permissions(&ww, std::fs::Permissions::from_mode(0o0)).expect("chmod 0");
+}
+
+fn delete_c1(sb: &Sandbox, rec: &OpRecorder) -> CleanupOutcome {
+    delete_releasing_image_ref(
+        &sb.store(),
+        rec,
+        &NoCgroup,
+        &Refs::default(),
+        &DeleteRequest::new(ContainerId::new("c1").expect("id")),
+    )
+    .expect("delete")
+    .image_rootfs()
+}
+
+fn remove_counts(rec: &OpRecorder) -> (u64, u64) {
+    let name = OpName::new("image_rootfs_remove").expect("name");
+    rec.snapshot_op(&name)
+        .map_or((0, 0), |s| (s.success(), s.failure()))
+}
+
+const KEPT: CleanupOutcome = CleanupOutcome::Kept {
+    code: ErrorCode::FailedPrecondition,
+};
+
+/// OCI-2・SEC-1(#5395): CLI の形の overlay を delete すると、rootfs・upper・work・`.fandhe-overlay` が消え、
+/// config.json と bundle の外の lower は残る（mode 0 の `work/work` も消える）。
+#[test]
+fn oci2_sec1_5395_delete_removes_bundle_overlay_dirs_and_keeps_lower() {
+    let sb = Sandbox::new();
+    let rec = OpRecorder::new();
+    let lower = create_bundle_overlay(&sb, &rec);
+    let bundle = sb.dir.join("bundle");
+    let ov = bundle.join(".fandhe-overlay");
+    fill_layers(&ov.join("upper"), &ov.join("work"));
+    assert_eq!(delete_c1(&sb, &rec), CleanupOutcome::Removed);
+    assert!(!bundle.join("rootfs").exists());
+    assert!(!ov.exists());
+    assert!(bundle.join("config.json").is_file());
+    assert_eq!(
+        std::fs::read(lower.join("etc").join("marker")).expect("lower kept"),
+        b"lower"
+    );
+    assert_eq!(remove_counts(&rec), (1, 0));
+}
+
+/// OCI-2・SEC-1(#5395): 呼び出し側が用意した形（bundle 直下の upper・work）も delete で消え、lower は残る。
+#[test]
+fn oci2_sec1_5395_delete_removes_caller_overlay_dirs() {
+    let sb = Sandbox::new();
+    let bundle = sb.dir.join("bundle");
+    let lower = sb.dir.join("lower");
+    std::fs::create_dir_all(&lower).expect("lower");
+    std::fs::write(lower.join("marker"), b"lower").expect("marker");
+    let (refs, m, ov) = (Refs::default(), manifest(), overlay_at(&lower));
+    let rec = OpRecorder::new();
+    create_with_image(
+        &sb.store(),
+        &rec,
+        ContainerImage::new(&refs, &m).with_rootfs_overlay(&ov),
+        &sb.request(),
+    )
+    .expect("create");
+    fill_layers(&bundle.join("upper"), &bundle.join("work"));
+    assert_eq!(delete_c1(&sb, &rec), CleanupOutcome::Removed);
+    for d in ["rootfs", "upper", "work"] {
+        assert!(!bundle.join(d).exists(), "{d} must be removed");
+    }
+    assert!(lower.join("marker").is_file());
+    assert_eq!(remove_counts(&rec), (1, 0));
+}
+
+/// OCI-2・SEC-1(#5395): rootfs が空でないときは何も消さず `Kept{FailedPrecondition}` で止め、失敗を記録する。
+#[test]
+fn oci2_sec1_5395_delete_keeps_overlay_when_rootfs_not_empty() {
+    let sb = Sandbox::new();
+    let rec = OpRecorder::new();
+    create_bundle_overlay(&sb, &rec);
+    let bundle = sb.dir.join("bundle");
+    std::fs::write(bundle.join("rootfs").join("leftover"), b"x").expect("leftover");
+    assert_eq!(delete_c1(&sb, &rec), KEPT);
+    assert!(bundle.join("rootfs").join("leftover").is_file());
+    assert!(bundle.join(".fandhe-overlay").join("upper").is_dir());
+    assert!(bundle.join(".fandhe-overlay").join("work").is_dir());
+    assert_eq!(remove_counts(&rec), (0, 1));
+}
+
+/// 外を指す symlink の置き先（中身の目印つき）を作り、その経路を返す。
+fn outside_dir(sb: &Sandbox, name: &str) -> PathBuf {
+    let out = sb.dir.join(name);
+    std::fs::create_dir_all(&out).expect("outside");
+    std::fs::write(out.join("keep"), b"outside").expect("outside file");
+    out
+}
+
+/// OCI-2・SEC-1(#5395): rootfs が bundle の外を指す symlink なら辿らずに止め、外の中身と upper・work を残す。
+#[test]
+fn oci2_sec1_5395_delete_keeps_overlay_when_rootfs_is_symlink() {
+    let sb = Sandbox::new();
+    let rec = OpRecorder::new();
+    create_bundle_overlay(&sb, &rec);
+    let bundle = sb.dir.join("bundle");
+    let out = outside_dir(&sb, "outside");
+    std::fs::remove_dir(bundle.join("rootfs")).expect("rm rootfs");
+    std::os::unix::fs::symlink(&out, bundle.join("rootfs")).expect("link");
+    assert_eq!(delete_c1(&sb, &rec), KEPT);
+    assert!(out.join("keep").is_file());
+    assert!(bundle.join(".fandhe-overlay").join("upper").is_dir());
+    assert_eq!(remove_counts(&rec), (0, 1));
+}
+
+/// OCI-2・SEC-1(#5395): upper が外を指す symlink、`.fandhe-overlay` 自体が symlink のときも辿らずに止め、
+/// 外の中身を消さない。
+#[test]
+fn oci2_sec1_5395_delete_does_not_follow_symlinked_overlay_dirs() {
+    let sb = Sandbox::new();
+    let rec = OpRecorder::new();
+    create_bundle_overlay(&sb, &rec);
+    let ov = sb.dir.join("bundle").join(".fandhe-overlay");
+    let out = outside_dir(&sb, "outside");
+    std::fs::remove_dir(ov.join("upper")).expect("rm upper");
+    std::os::unix::fs::symlink(&out, ov.join("upper")).expect("link upper");
+    assert_eq!(delete_c1(&sb, &rec), KEPT);
+    assert!(out.join("keep").is_file());
+    assert_eq!(remove_counts(&rec), (0, 1));
+
+    let sb = Sandbox::new();
+    let rec = OpRecorder::new();
+    create_bundle_overlay(&sb, &rec);
+    let ov = sb.dir.join("bundle").join(".fandhe-overlay");
+    let moved = sb.dir.join("moved-overlay");
+    std::fs::rename(&ov, &moved).expect("move overlay dir");
+    std::os::unix::fs::symlink(&moved, &ov).expect("link overlay dir");
+    assert_eq!(delete_c1(&sb, &rec), KEPT);
+    assert!(moved.join("upper").is_dir());
+    assert!(moved.join("work").is_dir());
+    assert_eq!(remove_counts(&rec), (0, 1));
+}
+
+/// OCI-2・SEC-1(#5395): lower が bundle の upper の下に解決されるなら何も消さず止め、lower の中身を残す。
+#[test]
+fn oci2_sec1_5395_delete_keeps_overlay_when_lower_is_inside_bundle() {
+    let sb = Sandbox::new();
+    let bundle = sb.dir.join("bundle");
+    let lower = bundle.join("upper").join("shared");
+    std::fs::create_dir_all(&lower).expect("lower");
+    std::fs::write(lower.join("marker"), b"lower").expect("marker");
+    let (refs, m, ov) = (Refs::default(), manifest(), overlay_at(&lower));
+    let rec = OpRecorder::new();
+    create_with_image(
+        &sb.store(),
+        &rec,
+        ContainerImage::new(&refs, &m).with_rootfs_overlay(&ov),
+        &sb.request(),
+    )
+    .expect("create");
+    assert_eq!(delete_c1(&sb, &rec), KEPT);
+    assert!(lower.join("marker").is_file());
+    assert!(bundle.join("rootfs").is_dir());
+    assert_eq!(remove_counts(&rec), (0, 1));
 }

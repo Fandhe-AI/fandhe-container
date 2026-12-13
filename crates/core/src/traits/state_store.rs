@@ -626,12 +626,57 @@ impl std::fmt::Debug for ImageRootfsRecord {
 /// - lower: イメージストアの展開済みの木（絶対パス）。コンテナの参照が manifest を守る間は回収されない
 /// - upper・work: コンテナごとの書き込み層（bundle 相対。[`ImageRootfsRecord::new`] と同じ経路の規則）
 /// - 不変条件: upper と work は別の経路で、どちらも他方の祖先でない（overlay が同じ木を二重に使わない）
+/// - 所有の証跡（[`Self::with_owner`]）: core が bundle へ作った層だけが持つ。無い記録の層を delete は消さない
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RootfsOverlayRecord {
     lower: PathBuf,
     upper: PathBuf,
     work: PathBuf,
+    owner: Option<RootfsOverlayOwner>,
+}
+
+/// core が作った upper・work の作成世代の証跡（トークンと作成時の (dev, ino)。OCI-2・SEC-1・#5395）。
+///
+/// トークンは upper・work の親（core の予約名のディレクトリ）の直下の印のファイルにも書く。delete は印のトークンと
+/// 各層の (dev, ino) が記録と一致するときだけ消す（inode の再利用・差し替えで別の木を消さない）。
+#[derive(Clone, PartialEq, Eq)]
+pub struct RootfsOverlayOwner {
+    token: String,
+    upper: (u64, u64),
+    work: (u64, u64),
+}
+
+impl RootfsOverlayOwner {
+    /// トークン（小文字 16 進 32 文字）と upper・work の (dev, ino) から作る。形式違反は `InvalidArgument`。
+    pub fn new(token: String, upper: (u64, u64), work: (u64, u64)) -> Result<Self, TraitError> {
+        if token.len() != 32
+            || !token
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "overlay owner token must be 32 lowercase hex digits",
+            ));
+        }
+        Ok(Self { token, upper, work })
+    }
+
+    /// 印のファイルと照合するトークン。
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// 作成時の upper の (dev, ino)。
+    pub fn upper_identity(&self) -> (u64, u64) {
+        self.upper
+    }
+
+    /// 作成時の work の (dev, ino)。
+    pub fn work_identity(&self) -> (u64, u64) {
+        self.work
+    }
 }
 
 impl RootfsOverlayRecord {
@@ -651,7 +696,23 @@ impl RootfsOverlayRecord {
                 "overlay upper and work paths must not overlap".to_owned()
             ));
         }
-        Ok(Self { lower, upper, work })
+        Ok(Self {
+            lower,
+            upper,
+            work,
+            owner: None,
+        })
+    }
+
+    /// 所有の証跡を付ける（core が bundle へ層を作ったときだけ）。
+    pub fn with_owner(mut self, owner: RootfsOverlayOwner) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    /// 所有の証跡。`None` は利用者が用意した層か、証跡を導入する前の記録（delete は層を残す。fail-closed）。
+    pub fn owner(&self) -> Option<&RootfsOverlayOwner> {
+        self.owner.as_ref()
     }
 
     /// 下位層（展開済みの木）の絶対パス。
@@ -667,6 +728,13 @@ impl RootfsOverlayRecord {
     /// work の bundle 相対の経路。
     pub fn work(&self) -> &Path {
         &self.work
+    }
+}
+
+/// トークンと ino をログに出さない（[`ImageRootfsRecord`] と同じ方針）。
+impl std::fmt::Debug for RootfsOverlayOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RootfsOverlayOwner").finish_non_exhaustive()
     }
 }
 
@@ -1566,6 +1634,34 @@ mod tests {
     fn sup9_2601_explicit_stop_vocabulary() {
         assert_eq!(ExplicitStop::NotRecorded.as_str(), "not_recorded");
         assert_eq!(ExplicitStop::Recorded.as_str(), "recorded");
+    }
+
+    /// SEC-1・#5395: 所有の証跡のトークンは小文字 16 進 32 文字だけを受ける。拒否は文言まで具体値で照合する。
+    #[test]
+    fn sec1_5395_rootfs_overlay_owner_token_format() {
+        let ok = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            RootfsOverlayOwner::new(ok.to_owned(), (1, 2), (3, 4))
+                .map(|o| (o.upper_identity(), o.work_identity()))
+                .unwrap(),
+            ((1, 2), (3, 4))
+        );
+        for bad in [
+            "",
+            "0123456789ABCDEF0123456789abcdef",
+            &ok[1..],
+            &format!("{ok}0"),
+        ] {
+            let err = RootfsOverlayOwner::new(bad.to_owned(), (1, 2), (3, 4)).unwrap_err();
+            assert_eq!(
+                (err.code(), err.message()),
+                (
+                    ErrorCode::InvalidArgument,
+                    "overlay owner token must be 32 lowercase hex digits"
+                ),
+                "{bad}"
+            );
+        }
     }
 
     /// OCI-2・#5395: overlay の記録の経路の検証（契約 17）。拒否は文言まで具体値で照合する。

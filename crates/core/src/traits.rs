@@ -39,8 +39,8 @@ pub use state_store::{
     CgroupPlacement, CgroupPlacementAbsence, CgroupScope, CreateStateRequest, DeleteStateRequest,
     DeleteStateResponse, ExplicitStop, GetStateRequest, HealthStatus, ImageRootfsOwnership,
     ImageRootfsRecord, LaunchIsolationUpdate, ListStateRequest, MAX_CGROUP_SCOPE_BYTES,
-    MAX_CURSOR_LEN, MAX_PAGE_SIZE, RootfsOverlayRecord, StateList, StateListCursor, StateRecord,
-    StateRevision, StateStore, SupervisionState, UpdateStateRequest,
+    MAX_CURSOR_LEN, MAX_PAGE_SIZE, RootfsOverlayOwner, RootfsOverlayRecord, StateList,
+    StateListCursor, StateRecord, StateRevision, StateStore, SupervisionState, UpdateStateRequest,
 };
 pub use types::{ContainerId, ErrorCode, ErrorDetail, TRAIT_ERROR_MESSAGE_MAX_BYTES, TraitError};
 pub use volume_provider::{

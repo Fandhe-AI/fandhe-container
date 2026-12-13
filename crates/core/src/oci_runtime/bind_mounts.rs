@@ -316,6 +316,9 @@ pub struct BindMountSet {
     protected: Vec<ProtectedFsRoot>,
     /// start が許可表で受けた暗黙の供給済み項目の位置。Landlock の規則生成がこの位置の項目にルールを作らない。
     implicit: AcceptedImplicitMounts,
+    /// rootfs の overlay の 3 層（ホストの正規化済みパスと、start が固定した inode の鎖。自身が先頭）。
+    /// 適用の段が元との同一・祖先・子孫を毎回照合する（OCI-2・SEC-1）。
+    overlay_layers: Vec<(String, Vec<(u64, u64)>)>,
 }
 
 /// 保護対象のファイルシステム内の実体（mountinfo の `major:minor` と FS 内パス。bind mount の別名は同じ値になる）。
@@ -477,6 +480,18 @@ impl BindMountSet {
         &self.protected
     }
 
+    /// start の段が固定した overlay の 3 層を持たせる（パスと inode の鎖。OCI-2・SEC-1）。
+    pub(crate) fn with_overlay_layers(mut self, layers: Vec<(String, Vec<(u64, u64)>)>) -> Self {
+        self.overlay_layers = layers;
+        self
+    }
+
+    /// 適用の段が照合する overlay の 3 層。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn overlay_layers(&self) -> &[(String, Vec<(u64, u64)>)] {
+        &self.overlay_layers
+    }
+
     /// `mounts[]` を検証して bind の集合へ変換する。1 件でも拒否されれば全体を拒否する（fail-closed）。
     ///
     /// 件数は確保前に検証する。処理順は種類 → オプション → マウント元 → マウント先 → 先行 bind との関係。
@@ -548,6 +563,7 @@ impl BindMountSet {
             mounts: out,
             protected: Vec::new(),
             implicit: accepted.clone(),
+            overlay_layers: Vec::new(),
         })
     }
 

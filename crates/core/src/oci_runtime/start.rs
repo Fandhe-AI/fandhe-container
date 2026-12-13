@@ -37,7 +37,7 @@ use super::error::{LifecycleOp, OciRuntimeError};
 use super::implicit_mounts::check_implicit_mounts;
 use super::launch::{
     BundleLock, LaunchMode, LaunchSpec, LaunchedProcess, NoProcessEvidence, ProcessLauncher,
-    RecordedCgroupOutcome, RootfsDir, StartTimeouts,
+    RecordedCgroupOutcome, RootfsDir, RootfsPinError, StartTimeouts,
 };
 use super::mountinfo_identity::{
     FsIdentity, MountinfoReadError, dir_identity_chain, fs_identity, mounts_under, parse_mountinfo,
@@ -1033,7 +1033,8 @@ fn build_spec_with_swap(
     let rootfs_dir = pin_rootfs_audited(bundle, &rootfs, id, launcher)?;
     let rootfs_overlay = overlay
         .map(|o| pin_rootfs_overlay(bundle, &rootfs_dir, o))
-        .transpose()?;
+        .transpose()
+        .map_err(|err| audit_rootfs_pin_error(err, id, launcher))?;
     // pod の user・ipc namespace への join（`linux.namespaces[].path`）。path を 1 回だけ開いて fd へ固定し、
     // 所有者・種別・親子関係を fork の前に検証する（失敗してもプロセスのいない Running を残さない。#2674）。
     let namespace_join = pin_namespace_join_audited(join_paths, id, launcher)?;
@@ -1200,18 +1201,26 @@ fn pin_rootfs_audited(
     id: &ContainerId,
     launcher: &dyn ProcessLauncher,
 ) -> Result<RootfsDir, TraitError> {
-    RootfsDir::pin(bundle, rootfs).map_err(|err| {
-        #[cfg(target_os = "linux")]
-        if let (Some(event), Some(sink)) = (
-            err.violation().and_then(|r| r.exec_worker_audit_event()),
-            launcher.rejection_audit_sink(),
-        ) {
-            let _ = crate::audit_log::mount::deliver(event, Some(id), sink);
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (id, launcher);
-        err.into_error()
-    })
+    RootfsDir::pin(bundle, rootfs).map_err(|err| audit_rootfs_pin_error(err, id, launcher))
+}
+
+/// rootfs・overlay の層の固定の失敗のうち違反の理由を持つものを、launcher の拒否の記録先へ層 `mount`・
+/// パスなしで 1 件記録し、`TraitError` を返す（SEC-4。記録の成否で拒否は覆さない）。
+fn audit_rootfs_pin_error(
+    err: RootfsPinError,
+    id: &ContainerId,
+    launcher: &dyn ProcessLauncher,
+) -> TraitError {
+    #[cfg(target_os = "linux")]
+    if let (Some(event), Some(sink)) = (
+        err.violation().and_then(|r| r.exec_worker_audit_event()),
+        launcher.rejection_audit_sink(),
+    ) {
+        let _ = crate::audit_log::mount::deliver(event, Some(id), sink);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (id, launcher);
+    err.into_error()
 }
 
 /// `mounts[]` を検証済みの bind mount 集合へ変換する（TASK-29 追補・OCI-4・CORE-5・SEC-1・SEC-4）。
@@ -1278,7 +1287,8 @@ fn validate_bind_mounts(
     set.check_against_host_paths(&[rootfs_lex.as_str(), bundle_lex.as_str()])
         .map_err(reject)?;
     // overlay の 3 層は、元が同一・祖先・子孫のいずれでも拒否する（共有の下位層と upper・work を書き換えさせない。
-    // 字句比較と `canonicalize` の実体の比較。bind の別名は扱わない。OCI-2・SEC-1）。
+    // ここは字句と `canonicalize` の実体の比較。bind の別名は、固定した鎖で適用の段が inode で照合する。OCI-2・SEC-1）。
+    let mut overlay_layers = Vec::new();
     if let Some(o) = overlay {
         let layers = [
             o.lower().to_path_buf(),
@@ -1305,6 +1315,15 @@ fn validate_bind_mounts(
                 .and_then(|p| lexical_abs(&p))
         })
         .map_err(reject)?;
+        for path in real {
+            let Some(chain) = dir_identity_chain(path) else {
+                return Err(TraitError::new(
+                    ErrorCode::FailedPrecondition,
+                    "the rootfs overlay layers cannot be pinned, so bind mounts cannot be checked",
+                ));
+            };
+            overlay_layers.push((path.to_owned(), chain));
+        }
     }
     let Some(state_root) = state_root else {
         return Err(TraitError::new(
@@ -1415,7 +1434,9 @@ fn validate_bind_mounts(
     })
     .map_err(reject)?;
     // 検査済みの実体を集合に持たせる。適用の段（restart を含む毎回）が、固定した元に対して再照合する。
-    let set = set.with_protected_roots(roots);
+    let set = set
+        .with_protected_roots(roots)
+        .with_overlay_layers(overlay_layers);
     set.check_against_protected_paths(config.readonly_paths(), config.masked_paths())
         .map_err(reject)?;
     Ok(set)
@@ -2266,13 +2287,49 @@ mod tests {
         );
     }
 
+    /// SUP-3・OCI-2(#5395): overlay の仕様は restart の再 launch を `FailedPrecondition` で拒み、overlay なしは受ける。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sup3_oci2_5395_overlay_spec_refuses_relaunch() {
+        let relaunch = |name: &str, overlay: bool| {
+            let (b, store) = created(name);
+            if overlay {
+                let lower = b.dir.parent().expect("parent").join("lower");
+                for d in [lower.clone(), b.dir.join("ov/upper"), b.dir.join("ov/work")] {
+                    std::fs::create_dir_all(d).expect("dir");
+                }
+                with_overlay(&store, name, &lower);
+            }
+            let launcher = RecordingLauncher::new(false);
+            run(&store, &launcher, name).expect("start");
+            let specs = launcher.specs.lock().unwrap_or_else(|e| e.into_inner());
+            let spec = specs.first().expect("spec");
+            spec.check_relaunch()
+                .map_err(|e| (e.code(), e.message().to_owned()))
+        };
+        assert_eq!(
+            relaunch("ov-relaunch", true),
+            Err((
+                ErrorCode::FailedPrecondition,
+                "restart of a container with a rootfs overlay is not supported".to_owned()
+            ))
+        );
+        assert_eq!(relaunch("plain-relaunch", false), Ok(()));
+    }
+
     /// OCI-2・SEC-1(#5395): 層が symlink・重なり・不在なら予約・launch の前に拒み、状態は Created のまま残る。
     #[cfg(target_os = "linux")]
     #[test]
     fn oci2_5395_start_rejects_tampered_overlay_layers() {
         let symlink = "rootfs overlay layer must be a directory reachable without symlinks";
         let overlap = "rootfs overlay layers must not overlap";
-        type Case = (&'static str, fn(&Path) -> PathBuf, &'static str);
+        // 名前・準備・文言・監査の理由（重なりは理由なしで記録しない）。
+        type Case = (
+            &'static str,
+            fn(&Path) -> PathBuf,
+            &'static str,
+            Option<&'static str>,
+        );
         let cases: [Case; 3] = [
             (
                 "ov-sym",
@@ -2283,6 +2340,7 @@ mod tests {
                     b.parent().expect("parent").join("lower")
                 },
                 symlink,
+                Some("path_symlink_or_not_directory"),
             ),
             (
                 "ov-lower-rootfs",
@@ -2292,16 +2350,45 @@ mod tests {
                     b.join("rootfs")
                 },
                 overlap,
+                None,
             ),
-            ("ov-missing", |b| b.join("no-such-lower"), symlink),
+            (
+                "ov-missing",
+                |b| b.join("no-such-lower"),
+                symlink,
+                Some("path_missing"),
+            ),
         ];
-        for (name, prepare, want) in cases {
+        for (name, prepare, want, reason) in cases {
             let (b, store) = created(name);
             std::fs::create_dir_all(b.dir.parent().expect("parent").join("lower")).expect("lower");
             let lower = prepare(&b.dir);
             let id = with_overlay(&store, name, &lower);
             let launcher = RecordingLauncher::new(false);
+            let sink = Arc::new(crate::audit_log::mount::tests::VecSink::new(false));
+            assert!(launcher.audit.set(Arc::clone(&sink)).is_ok());
             let err = run(&store, &launcher, name).expect_err(name);
+            let recs = sink.snapshot();
+            let got_reasons: Vec<_> = recs
+                .iter()
+                .map(|r| match r.event() {
+                    crate::audit_log::AuditEvent::Mount {
+                        path: None,
+                        reason: Some(r),
+                    } => r.as_str(),
+                    other => panic!("unexpected event: {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                got_reasons,
+                reason.into_iter().collect::<Vec<_>>(),
+                "{name}"
+            );
+            assert!(
+                recs.iter()
+                    .all(|r| r.container_id().map(|c| c.as_str()) == Some(name)),
+                "{name}"
+            );
             assert_eq!(
                 (err.code(), err.message()),
                 (ErrorCode::InvalidArgument, want),
@@ -2311,6 +2398,90 @@ mod tests {
             let got = store.get(&GetStateRequest::new(id)).expect("stored");
             assert_eq!(got.status().state(), ContainerState::Created, "{name}");
         }
+    }
+
+    /// OCI-2・SEC-1(#5395): bind の元が overlay の層の同一・祖先・子孫・symlink 経由なら拒否し、兄弟は受けて
+    /// 3 層の固定した鎖を bind の集合へ載せる。状態ルートは bundle の兄弟にして、層の照合だけが効くようにする。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oci2_sec1_5395_bind_sources_overlapping_overlay_layers_are_rejected() {
+        let name = "ov-bind";
+        let (b, _store) = created(name);
+        let state = Bundle::new(&format!("{name}-state"));
+        let layers = b.dir.parent().expect("parent").join("layers");
+        let lower = layers.join("lower");
+        for d in [
+            lower.join("sub"),
+            layers.join("other"),
+            b.dir.join("ov/upper"),
+            b.dir.join("ov/work"),
+        ] {
+            std::fs::create_dir_all(d).expect("dir");
+        }
+        std::fs::write(b.dir.join("ov/upper/file"), b"u").expect("upper/file");
+        let link = b.dir.parent().expect("parent").join("link");
+        std::os::unix::fs::symlink(&lower, &link).expect("link");
+        let ov = crate::traits::RootfsOverlayRecord::new(
+            lower.clone(),
+            PathBuf::from("ov/upper"),
+            PathBuf::from("ov/work"),
+        )
+        .expect("overlay");
+        let id = ContainerId::new(name).expect("id");
+        let launcher = RecordingLauncher::new(false);
+        let spec_with = |src: &Path| {
+            b.write_config(&with_mounts(json!([bind_json(
+                "/mnt",
+                src.to_str().expect("utf8"),
+                &["bind"]
+            )])));
+            build_spec_with_swap(
+                &b.dir,
+                &id,
+                launcher.as_ref(),
+                Some(state.dir.as_path()),
+                Some(&ov),
+                None,
+            )
+        };
+        for (what, src) in [
+            ("lower", lower.clone()),
+            ("upper", b.dir.join("ov/upper")),
+            ("work", b.dir.join("ov/work")),
+            ("ancestor", layers.clone()),
+            ("descendant dir", lower.join("sub")),
+            ("descendant file", b.dir.join("ov/upper/file")),
+            ("symlink", link.clone()),
+        ] {
+            let err = spec_with(&src).expect_err(what);
+            assert_eq!(
+                (err.code(), err.message()),
+                (
+                    ErrorCode::InvalidArgument,
+                    "mounts[0]: bind mount source is a forbidden host path"
+                ),
+                "{what}"
+            );
+        }
+        let spec = spec_with(&layers.join("other")).expect("a sibling of the layers is accepted");
+        let got: Vec<_> = spec
+            .bind_mounts()
+            .overlay_layers()
+            .iter()
+            .map(|(p, chain)| (p.clone(), chain.len()))
+            .collect();
+        let want_path = |p: &Path| std::fs::canonicalize(p).expect("canonical");
+        assert_eq!(
+            got.iter()
+                .map(|(p, _)| PathBuf::from(p))
+                .collect::<Vec<_>>(),
+            vec![
+                want_path(&lower),
+                want_path(&b.dir.join("ov/upper")),
+                want_path(&b.dir.join("ov/work"))
+            ]
+        );
+        assert!(got.iter().all(|(_, n)| *n >= 2), "{got:?}");
     }
 
     /// CRI-2・CORE-3・SEC-1(#4820): 要求に pid の TARGET があり launcher に無ければ、予約・launch の前に拒否する。

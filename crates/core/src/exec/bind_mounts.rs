@@ -648,6 +648,10 @@ struct Ctx<'a> {
     /// 状態ルートの記録したホスト側パスを適用の段で辿り直した鎖（#2129）。固定した実体と先頭が一致しない・辿れない
     /// （start の後に移動・改名・差し替えがあった）場合は `None` で、元の判定の後に `FAILED_PRECONDITION` にする。
     fresh_state_chains: Option<Vec<Vec<(u64, u64)>>>,
+    /// start の段が固定した overlay の 3 層の鎖（自身が先頭。OCI-2・SEC-1）。
+    overlay_chains: Vec<&'a [(u64, u64)]>,
+    /// overlay の層の記録したパスを適用の段で辿り直した鎖。先頭が固定した実体と違う・辿れないなら `None`（fail-closed）。
+    fresh_overlay_chains: Option<Vec<Vec<(u64, u64)>>>,
     /// start の段が検査した保護対象（状態ストアのルート）の実体。空なら照合しない。
     protected: &'a [ProtectedFsRoot],
     deps: &'a BindDeps<'a>,
@@ -678,12 +682,15 @@ fn mount_binds_at(
         ));
     }
     let fresh_state_chains = resolve_fresh_state_chains(protected);
+    let layers = set.overlay_layers();
     let ctx = Ctx {
         root,
         host_root: root_display(root),
         rootfs_ids: rootfs_identity_chain(root)?,
         state_chains,
         fresh_state_chains,
+        overlay_chains: layers.iter().map(|(_, c)| c.as_slice()).collect(),
+        fresh_overlay_chains: resolve_fresh_chains(layers.iter().map(|(p, c)| (p.as_str(), c))),
         protected,
         deps,
     };
@@ -731,6 +738,22 @@ fn resolve_fresh_state_chains(protected: &[ProtectedFsRoot]) -> Option<Vec<Vec<(
         fresh_all.push(fresh);
     }
     Some(fresh_all)
+}
+
+/// 記録したパスを `/` から辿り直した鎖。1 つでも辿れない・先頭が固定した実体と違えば `None`（fail-closed）。
+fn resolve_fresh_chains<'a>(
+    pinned: impl Iterator<Item = (&'a str, &'a Vec<(u64, u64)>)>,
+) -> Option<Vec<Vec<(u64, u64)>>> {
+    pinned
+        .map(|(path, chain)| {
+            dir_identity_chain(path).filter(|fresh| fresh.first() == chain.first())
+        })
+        .collect()
+}
+
+/// 元が鎖の先頭（保護する層）と同一・祖先・子孫か。`src_dirs` は元の祖先の実体（`pin_source` が記録する）。
+fn source_overlaps_chain(src: (u64, u64), src_dirs: &[(u64, u64)], chain: &[(u64, u64)]) -> bool {
+    chain.contains(&src) || chain.first().is_some_and(|first| src_dirs.contains(first))
 }
 
 /// 末尾の要素の添字（空なら 0。`Applied::new` は空を作り得るが、`apply_one` が先に拒否する）。
@@ -799,6 +822,23 @@ fn apply_one(
         judge_source_inodes(src.dev_ino(), &dir_ids, &ctx.rootfs_ids, &fresh_chains)
     {
         return Err(violation(spec, reason));
+    }
+    // overlay の 3 層と同一・祖先・子孫の元を、固定した鎖と辿り直した鎖の両方で拒否する。層を bind した別名も
+    // 同じ inode になるため拒否される（OCI-2・SEC-1）。理由は rootfs を含む元と同じ。
+    let Some(fresh_layers) = &ctx.fresh_overlay_chains else {
+        return Err(failed(
+            spec,
+            "the rootfs overlay layers moved after start, so bind mount sources cannot be checked",
+        ));
+    };
+    if ctx
+        .overlay_chains
+        .iter()
+        .copied()
+        .chain(fresh_layers.iter().map(Vec::as_slice))
+        .any(|chain| source_overlaps_chain(src.dev_ino(), &dir_ids, chain))
+    {
+        return Err(violation(spec, ViolationReason::BindSourceContainsRootfs));
     }
     // 保護対象が overlayfs の上にあるとき、その層（下層 FS 上の実パス）を経由した別名を、宛先に何かを作る前に塞ぐ
     // （逆方向の照合。#2317・SEC-1）。mountinfo は 1 回だけ読み、続く mountinfo の照合にも使い回す。
@@ -2904,6 +2944,58 @@ mod tests {
         r.expect("a sibling of the state root is applied");
     }
 
+    /// OCI-2・SEC-1(#5395): overlay の 3 層の同一・祖先・配下と、層を bind した別名（同じ inode）を元にした bind を
+    /// 適用の段が inode の鎖で拒否する。兄弟は受け、start の後に層が動けば `FAILED_PRECONDITION` にする。
+    #[test]
+    fn oci2_sec1_5395_overlay_layers_are_rejected_at_apply() {
+        let fx = fx();
+        for d in ["lower/sub", "upper", "work", "sibling"] {
+            std::fs::create_dir_all(fx.src.join(d)).expect("dir");
+        }
+        std::fs::write(fx.src.join("upper/file"), b"u").expect("upper/file");
+        let layers = || {
+            ["lower", "upper", "work"]
+                .map(|d| {
+                    let path = fx.src(d);
+                    let chain = dir_identity_chain(&path).expect("chain");
+                    (path, chain)
+                })
+                .to_vec()
+        };
+        for (what, src) in [
+            ("lower", fx.src("lower")),
+            ("upper", fx.src("upper")),
+            ("work", fx.src("work")),
+            ("ancestor", fx.src.to_str().expect("utf8").to_owned()),
+            ("descendant dir", fx.src("lower/sub")),
+            ("descendant file", fx.src("upper/file")),
+        ] {
+            let set = one("/mnt/d", &src, &[]).with_overlay_layers(layers());
+            let (r, _log) = run(&fx, &set, &Knobs::default());
+            assert_eq!(
+                reason_of(&r.expect_err(what)),
+                Some(ViolationReason::BindSourceContainsRootfs),
+                "{what}"
+            );
+        }
+        let set = one("/mnt/d", &fx.src("sibling"), &[]).with_overlay_layers(layers());
+        let (r, _log) = run(&fx, &set, &Knobs::default());
+        r.expect("a sibling of the overlay layers is applied");
+        let pinned = layers();
+        std::fs::rename(fx.src.join("lower"), fx.src.join("moved")).expect("rename");
+        let set = one("/mnt/d", &fx.src("sibling"), &[]).with_overlay_layers(pinned);
+        let (r, _log) = run(&fx, &set, &Knobs::default());
+        let err = r.expect_err("moved layer");
+        assert_eq!(
+            (
+                err.code,
+                err.message
+                    .contains("rootfs overlay layers moved after start")
+            ),
+            (ErrorCode::FailedPrecondition, true)
+        );
+    }
+
     /// SEC-1（#2066）: start の後に状態ルートが改名されても、固定した inode の鎖で拒否する（mountinfo の保存パスは古くなる）。
     #[test]
     fn sec1_renamed_state_root_is_still_rejected_at_apply() {
@@ -4671,6 +4763,8 @@ mod tests {
             rootfs_ids: Vec::new(),
             state_chains: Vec::new(),
             fresh_state_chains: Some(Vec::new()),
+            overlay_chains: Vec::new(),
+            fresh_overlay_chains: Some(Vec::new()),
             protected: &[],
             deps: &deps,
         };
@@ -4712,6 +4806,8 @@ mod tests {
             rootfs_ids: Vec::new(),
             state_chains: Vec::new(),
             fresh_state_chains: Some(Vec::new()),
+            overlay_chains: Vec::new(),
+            fresh_overlay_chains: Some(Vec::new()),
             protected: &[],
             deps: &deps,
         };
@@ -5514,7 +5610,8 @@ mod tests {
     /// ホストのマウントは変えない。内側は (a) start が記録する dev（mountinfo の `major:minor`）が overlay の行の dev と一致する、
     /// (b) それが `st_dev` から求めた `major:minor` と一致する、(c) 層（lower 2・upper・work）が過不足なく解決される、
     /// (d) 層を元にすると `BindSourceReachesStateRoot`、(e) rootfs 側は `BindSourceContainsRootfs`、
-    /// (f) mountinfo に無い dev は `FAILED_PRECONDITION` になる、ことを具体値で照合する。
+    /// (f) mountinfo に無い dev は `FAILED_PRECONDITION` になる、(g) overlay の層を別名で bind した元は
+    /// `BindSourceContainsRootfs` になる（OCI-2・#5395）、ことを具体値で照合する。
     #[cfg(all(
         target_os = "linux",
         target_pointer_width = "64",
@@ -5747,6 +5844,25 @@ mod tests {
             assert_eq!(err.code, ErrorCode::FailedPrecondition, "{case}");
             assert!(err.message.contains("protected root"), "{}", err.message);
             assert_rejected_before_target(&fx, &log, "ghost");
+        }
+
+        // (g) OCI-2・SEC-1（#5395）: overlay の層を別名で bind した元も、固定した inode の鎖で拒否する。
+        let layer = mkdir(&base.join("alias-src/lower"));
+        mkdir(&Path::new(&layer).join("sub"));
+        let alias = mkdir(&base.join("alias"));
+        mount(&["--bind", &layer, &alias]);
+        let chain = dir_identity_chain(&layer).expect("layer chain");
+        let fx = fx();
+        for src in [alias.clone(), format!("{alias}/sub")] {
+            let set =
+                one("/mnt/d", &src, &[]).with_overlay_layers(vec![(layer.clone(), chain.clone())]);
+            let (r, log) = run(&fx, &set, &Knobs::default());
+            assert_eq!(
+                reason_of(&r.expect_err("alias of an overlay layer")),
+                Some(ViolationReason::BindSourceContainsRootfs),
+                "{src}"
+            );
+            assert_rejected_before_target(&fx, &log, "alias");
         }
     }
 }

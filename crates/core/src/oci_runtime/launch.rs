@@ -163,7 +163,7 @@ pub struct RootfsPinError {
 }
 
 impl RootfsPinError {
-    fn without_violation(error: TraitError) -> Self {
+    pub(super) fn without_violation(error: TraitError) -> Self {
         Self {
             error,
             #[cfg(target_os = "linux")]
@@ -186,6 +186,23 @@ impl RootfsPinError {
     /// 違反の情報を捨てて `TraitError` だけを取り出す。
     pub fn into_error(self) -> TraitError {
         self.error
+    }
+}
+
+impl RootfsPinError {
+    /// 違反の理由を伴う拒否（overlay の層の固定が使う。理由は `path_*` の 2 つに限る）。
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_violation(
+        error: TraitError,
+        violation: Option<crate::exec::ViolationReason>,
+    ) -> Self {
+        Self { error, violation }
+    }
+}
+
+impl From<TraitError> for RootfsPinError {
+    fn from(error: TraitError) -> Self {
+        Self::without_violation(error)
     }
 }
 
@@ -516,7 +533,8 @@ pub struct LaunchSpec {
     /// 有無と照合する(転送漏れによる黙った縮退を拒否する。CRI-2・CORE-3・SEC-1・SEC-5・#4822)。
     pinned_pod_shm: Option<PinnedPodShm>,
     /// overlay の 3 層の固定（記録に overlay があるときだけ。start が配置を検査済み）。本番 launcher が init の
-    /// pivot 前段で rootfs へ overlay を組む（OCI-2・SEC-1・#5395）。
+    /// pivot 前段で rootfs へ overlay を組む（OCI-2・SEC-1・#5395）。restart は `check_relaunch` で、exec は root の
+    /// 識別子の不一致で拒否のまま（SUP-6・#5467）。
     rootfs_overlay: Option<RootfsOverlayPins>,
     /// start が起動オプションと config を突き合わせた network の実効の扱い(NET-6・SEC-1・#3058)。
     network: EffectiveNetwork,
@@ -581,9 +599,23 @@ impl LaunchSpec {
         self
     }
 
-    /// overlay の 3 層（無ければ通常の rootfs）。restart の再 launch でも同じ fd を使う（OCI-2・#5395）。
+    /// overlay の 3 層（無ければ通常の rootfs。OCI-2・#5395）。
     pub fn rootfs_overlay(&self) -> Option<&RootfsOverlayPins> {
         self.rootfs_overlay.as_ref()
+    }
+
+    /// この仕様で restart の再 launch をしてよいか（SUP-3・OCI-2）。
+    ///
+    /// overlay の仕様は `FailedPrecondition` で拒む（fail-closed）。前の superblock が残ったまま同じ upper・work を
+    /// 使い回す安全性を確かめていないため。restart の経路（supervisor の再 launch）が launch の前に呼ぶ。
+    pub fn check_relaunch(&self) -> Result<(), TraitError> {
+        match self.rootfs_overlay {
+            Some(_) => Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "restart of a container with a rootfs overlay is not supported",
+            )),
+            None => Ok(()),
+        }
     }
 
     /// `process.terminal` を載せる(`start` だけが呼ぶ。launcher が opt-in 済みのときにだけ真が届く。CRI-6・#4070)。

@@ -1,6 +1,7 @@
 //! overlay の rootfs の 3 層を start で固定し、層どうしの重なりと bundle の外への逸脱を拒否する（OCI-2・SEC-1・#5395）。
 //!
 //! - 固定: lower は `/` から、upper・work は bundle から、1 要素ずつリンク非追従で開く（`exec::open_dir_beneath`）
+//! - 監査: 層の経路の symlink・不在は理由（`path_*`）を `RootfsPinError` で運び、start が記録する
 //! - 重なり: 固定した fd から `..` を辿った祖先の `(st_dev, st_ino)` で判定する（字面ではなく実体）
 //! - 残り: lower を bind の別名で別の場所に見せた重なりは `..` では見えない。カーネルの overlay の重なり検査が
 //!   最後の砦になる
@@ -14,12 +15,12 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-use super::launch::RootfsDir;
+use super::launch::{RootfsDir, RootfsPinError};
 use crate::traits::{ErrorCode, RootfsOverlayRecord, TraitError};
 
 /// 固定した overlay の 3 層（fd と、子が establish の後に開き直す絶対パス）。Linux 以外では作れない。
 ///
-/// clone は fd を共有する（restart の再 launch でも同じ実体を使う）。同一性は fd の同一性。
+/// clone は fd を共有する。同一性は fd の同一性。restart の再 launch は `LaunchSpec::check_relaunch` が拒む。
 #[derive(Debug, Clone)]
 pub struct RootfsOverlayPins {
     #[cfg(target_os = "linux")]
@@ -70,14 +71,15 @@ impl RootfsOverlayPins {
 /// `record` の 3 層を固定し、`rootfs`（固定済みの宛先）と合わせて配置を検査する。
 ///
 /// - 前提: `bundle` は絶対パスで、`rootfs` は同じ bundle から固定したもの
-/// - エラー: 層の経路に symlink・非ディレクトリ・不在があれば `InvalidArgument`、重なり・bundle の外は
-///   `InvalidArgument`、I/O の失敗は `Internal`。Linux 以外は `Unimplemented`
+/// - エラー: 層の経路に symlink・非ディレクトリ・不在があれば `InvalidArgument`（理由つき）、重なり・
+///   bundle の外は `InvalidArgument`、I/O の失敗は `Internal`。Linux 以外は `Unimplemented`
 #[cfg(target_os = "linux")]
 pub(super) fn pin_rootfs_overlay(
     bundle: &Path,
     rootfs: &RootfsDir,
     record: &RootfsOverlayRecord,
-) -> Result<RootfsOverlayPins, TraitError> {
+) -> Result<RootfsOverlayPins, RootfsPinError> {
+    use crate::exec::ViolationReason;
     use std::ffi::OsStr;
     use std::path::Component;
 
@@ -93,15 +95,23 @@ pub(super) fn pin_rootfs_overlay(
             .collect()
     }
     let open = |base: &Path, rel: &[&OsStr]| {
-        crate::exec::open_dir_beneath(base, rel).map_err(|e| match e.violation {
-            Some(_) => {
-                invalid("rootfs overlay layer must be a directory reachable without symlinks")
+        crate::exec::open_dir_beneath(base, rel).map_err(|e| {
+            let error =
+                invalid("rootfs overlay layer must be a directory reachable without symlinks");
+            match e.violation.as_ref().map(|v| v.reason) {
+                // 明示の列挙にする（`exec/violation_scan.rs` がソースから理由名を照合する）。`base` 自体の
+                // 理由（`rootfs_*`）は層を rootfs と誤読させるため運ばない。
+                Some(
+                    reason @ (ViolationReason::PathSymlinkOrNotDirectory
+                    | ViolationReason::PathMissing),
+                ) => RootfsPinError::with_violation(error, Some(reason)),
+                Some(_) => error.into(),
+                None => internal().into(),
             }
-            None => internal(),
         })
     };
     let bundle_fd = open(bundle, &[])?;
-    let lower = open(record.lower(), &[])?;
+    let lower = open(Path::new("/"), &names(lower_rel(record.lower())?)?)?;
     let upper = open(bundle, &names(record.upper())?)?;
     let work = open(bundle, &names(record.work())?)?;
     let layout = Layout {
@@ -122,17 +132,25 @@ pub(super) fn pin_rootfs_overlay(
     })
 }
 
+/// lower（絶対パス）の `/` からの相対。理由（`path_*`）を `/` 起点で取るために使う。
+#[cfg(target_os = "linux")]
+fn lower_rel(lower: &Path) -> Result<&Path, TraitError> {
+    lower
+        .strip_prefix("/")
+        .map_err(|_| invalid("rootfs overlay lower must be an absolute path"))
+}
+
 /// Linux 以外は層を fd で固定できないため起動しない（fail-closed）。
 #[cfg(not(target_os = "linux"))]
 pub(super) fn pin_rootfs_overlay(
     _bundle: &Path,
     _rootfs: &RootfsDir,
     _record: &RootfsOverlayRecord,
-) -> Result<RootfsOverlayPins, TraitError> {
-    Err(TraitError::new(
+) -> Result<RootfsOverlayPins, RootfsPinError> {
+    Err(RootfsPinError::without_violation(TraitError::new(
         ErrorCode::Unimplemented,
         "rootfs overlay requires Linux",
-    ))
+    )))
 }
 
 #[cfg(any(target_os = "linux", test))]

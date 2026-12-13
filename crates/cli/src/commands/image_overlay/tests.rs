@@ -2,7 +2,7 @@
 //!
 //! 本物の `ImageStore`（pull の公開経路で種入れ）・`FileStateStore`・`StoreImageRefs` と core の `create_with_image`
 //! を通す。参照を登録する順（リースの間と参照の登録後は回収が木を消さない）と、CRI と同じ設定での命中を固定する。
-//! Windows は `ImageStore` を開けないため unix だけ。
+//! bundle の overlay は core が Linux でだけ作る（他 OS は `UNIMPLEMENTED`）ため Linux だけ。
 
 // image_unpack の試験も同じ fixture を読む（試験ごとの写しでよく、使わない部品もある）。
 #[allow(dead_code, clippy::duplicate_mod)]
@@ -41,7 +41,6 @@ use image_fixture::{Entry, SeededImage, seed_image, tar_of};
 /// 一意な一時ディレクトリ（Drop で削除）。
 struct TmpDir(
     PathBuf,
-    #[cfg(target_os = "linux")]
     #[allow(dead_code)] // 保持が目的（drop で親を消す）
     crate::scratch_root::ScratchDir,
 );
@@ -51,20 +50,14 @@ impl TmpDir {
         use std::os::unix::fs::PermissionsExt;
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
         let scratch =
             crate::scratch_root::ScratchDir::new("fc-cli-overlay", Duration::from_secs(10));
-        #[cfg(target_os = "linux")]
-        let base = scratch.path().to_path_buf();
-        #[cfg(not(target_os = "linux"))]
-        let base = std::env::temp_dir();
-        let p = base.join(format!("fc-cli-overlay-{tag}-{}-{n}", std::process::id()));
+        let p = scratch
+            .path()
+            .join(format!("fc-cli-overlay-{tag}-{}-{n}", std::process::id()));
         std::fs::create_dir(&p).expect("mkdir");
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-        #[cfg(target_os = "linux")]
-        return Self(p, scratch);
-        #[cfg(not(target_os = "linux"))]
-        Self(p)
+        Self(p, scratch)
     }
 
     fn images(&self) -> ImageStore {
@@ -176,7 +169,7 @@ impl Env {
         }
     }
 
-    /// 本番と同じ閉包（overlay の記録つきで core の `create_with_image`）で作る。`mid` は登録の直後に呼ぶ。
+    /// 本番と同じ閉包（`with_bundle_rootfs_overlay` で core の `create_with_image`）で作る。`mid` は登録の直後に呼ぶ。
     fn create(
         &self,
         cid: &str,
@@ -187,24 +180,17 @@ impl Env {
     ) -> Result<fandhe_container_core::traits::StateRecord, TraitError> {
         let refs = StoreImageRefs::new(&self.images, &self.scope);
         let req = CreateRequest::new(id(cid), bundle.to_path_buf()).expect("req");
-        run_overlay_create(
-            &self.images,
-            manifest,
-            bundle,
-            &self.recorder,
-            options,
-            |overlay| {
-                let r = create_with_image_audited(
-                    &self.state,
-                    &self.recorder,
-                    ContainerImage::new(&refs, manifest).with_rootfs_overlay(overlay),
-                    &req,
-                    &self.audit,
-                );
-                mid();
-                r
-            },
-        )
+        run_overlay_create(&self.images, manifest, &self.recorder, options, |lower| {
+            let r = create_with_image_audited(
+                &self.state,
+                &self.recorder,
+                ContainerImage::new(&refs, manifest).with_bundle_rootfs_overlay(lower),
+                &req,
+                &self.audit,
+            );
+            mid();
+            r
+        })
         .map_err(|e| TraitError::new(e.code(), e.message()))
     }
 }
@@ -260,16 +246,15 @@ fn oci7_5395_lease_then_container_ref_keep_tree_across_reclaim() {
     let err = run_overlay_create(
         &env.images,
         &manifest,
-        &bundle,
         &env.recorder,
         &single_id_options(&env.base),
-        |overlay| {
+        |tree| {
             prune_and_reclaim(&env.images);
             in_window.set(lower.join("app.txt").exists());
             create_with_image_audited(
                 &env.state,
                 &env.recorder,
-                ContainerImage::new(&refs, &manifest).with_rootfs_overlay(overlay),
+                ContainerImage::new(&refs, &manifest).with_bundle_rootfs_overlay(tree),
                 &req,
                 &env.audit,
             )
@@ -359,8 +344,7 @@ fn oci2_oci7_5395_second_create_and_cri_inputs_hit_published_tree() {
     assert_eq!((opened.get(), extracted.get()), (0, 0));
 }
 
-/// OCI-2・SEC-5・#5395: 別の設定で展開済みの木は `FAILED_PRECONDITION` で拒み、作った bundle のディレクトリを戻し、
-/// 状態を作らない。
+/// OCI-2・SEC-5・#5395: 別の設定で展開済みの木は `FAILED_PRECONDITION` で拒み、bundle に何も作らず、状態を作らない。
 #[test]
 fn oci2_sec5_5395_settings_mismatch_is_rejected_and_rolled_back() {
     let env = Env::new("mismatch");
@@ -467,28 +451,11 @@ fn oci2_oci5_5395_start_rejects_overlay_record_without_launch() {
     assert_eq!(counting.0.load(Ordering::SeqCst), 0);
 }
 
-/// OCI-2・#5395: core より前の失敗（層の blob の検証）は区分に関わらず作ったディレクトリを戻す。core の `INTERNAL` は
-/// 状態が残りうるので戻さない。
+/// OCI-2・#5395: core より前の失敗（層の blob の検証）では bundle に何も作らない。
 #[test]
-fn oci2_5395_rollback_before_core_and_keep_after_core_internal() {
+fn oci2_5395_failure_before_core_leaves_bundle_untouched() {
     let env = Env::new("rollback");
-    let seeded = seed(&env.images, "p1");
-    let manifest = manifest_of(&seeded);
     let options = single_id_options(&env.base);
-
-    let b1 = env.base.bundle("b1", "rootfs");
-    let err = run_overlay_create(&env.images, &manifest, &b1, &env.recorder, &options, |_| {
-        Err(
-            fandhe_container_core::oci_runtime::OciRuntimeError::from_trait_error(
-                fandhe_container_core::oci_runtime::LifecycleOp::Create,
-                TraitError::new(ErrorCode::Internal, "injected"),
-            ),
-        )
-    })
-    .expect_err("injected");
-    assert_eq!(err.code(), ErrorCode::Internal);
-    assert!(b1.join(".fandhe-overlay/upper").is_dir());
-    assert!(b1.join("rootfs").is_dir());
 
     // 未展開の別イメージの層の blob を壊す（検証が core より前で失敗する）。
     let fresh = seed_image(

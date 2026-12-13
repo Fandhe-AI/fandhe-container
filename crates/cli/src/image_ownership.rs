@@ -12,7 +12,7 @@
 //! 初期 user namespace で `CAP_CHOWN` を持つプロセス（典型はホスト root）が展開するため、`/proc/self` の euid を
 //! 使うと root になってしまう。このため uid / gid は引数で受け、`/proc/self` を読まない。
 //!
-//! 呼び出し元: `create --rootfs-overlay`（`commands::image_overlay`）が [`to_oci_map`] で範囲写像を oci へ渡す（範囲写像の
+//! 呼び出し元: `create --rootfs-overlay`（`commands::image_overlay`）が `to_oci_map` で範囲写像を oci へ渡す（範囲写像の
 //! 展開そのものは #482 で未配線のため、未展開なら拒否される）。`create --unpack`（`image_unpack`）は所有者を `Keep` で
 //! 展開し、この変換を使わない。start との食い違いは `tests/image_ownership_parity.rs` が照合する。
 //!

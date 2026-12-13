@@ -1,6 +1,7 @@
 //! `create --image ... --rootfs-overlay` の rootfs を、共有下位層の木と bundle の upper・work で用意する（OCI-2・OCI-7・#5395）。
 //!
-//! 手順は [`run_overlay_create`]。参照の登録（core の create）を pull セッションを閉じる前に行い、回収
+//! 手順は [`run_overlay_create`]。bundle の空の rootfs と upper・work は core が bundle のロックの中で作る。
+//! 参照の登録（core の create）を pull セッションを閉じる前に行い、回収
 //! （`reclaim_unused_rootfs`）が使用中の木を消さない順にする（`docs/design/shared-rootfs-overlay.md`）。
 //! 展開設定は cri と同じ解決（supervisor の `extract_credentials` と oci の `extract_options_for`）から作り、
 //! CLI と CRI が同じ木に命中する。
@@ -11,15 +12,13 @@
 //! - delete は upper・work・空の rootfs を消さない（同じ bundle での作り直しは `ALREADY_EXISTS`）
 
 use std::cell::Cell;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use fandhe_container_core::observability::OpRecorder;
-use fandhe_container_core::oci_runtime::{
-    ImageManifestDigest, LifecycleOp, OciRuntimeError, load_config,
-};
-use fandhe_container_core::traits::{ErrorCode, RootfsOverlayRecord, StateRecord, TraitError};
+use fandhe_container_core::oci_runtime::{ImageManifestDigest, LifecycleOp, OciRuntimeError};
+use fandhe_container_core::traits::{ErrorCode, StateRecord, TraitError};
 use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::{
     ImageStore, ROOTFS_SUBDIR, RootfsRecordError, RootfsUnpackRequest, RootfsUnpackSteps,
@@ -37,9 +36,6 @@ use super::create_start::record_pre_core_failure;
 use super::image::{Stage, map_code, trait_failure};
 use super::image_unpack::{MAX_IMAGE_BYTES, UNPACK_DEADLINE};
 use super::oci_recorder::CliOciRecorder;
-
-/// bundle の中の upper・work の親（`root.path` と重ねない予約名）。
-const OVERLAY_DIR: &str = ".fandhe-overlay";
 
 /// start と同じ権限モデルの解決から展開設定を作る（cri の `resolve_extract_identity` と同じ対応表）。
 ///
@@ -77,140 +73,37 @@ fn linux_identity() -> Result<ExtractIdentity, TraitError> {
     }
 }
 
-/// 共有下位層の木を用意し、overlay の記録つきで `create` を呼ぶ。
+/// 共有下位層の木を用意し、その絶対パスを渡して `create` を呼ぶ。
 ///
-/// - 順序: bundle の準備 → pull セッション → `ensure_rootfs`（リースで木を守る）→ `create`（参照の登録）→ セッションを閉じる
-/// - 前提: `create` は渡した記録で core の `create_with_image` を呼ぶ（呼び出し元が create ゲートの共有を持つ）
-/// - エラー: `create` より前の失敗は作った空のディレクトリを戻す。`create` の `INTERNAL`・`TIMEOUT` は状態が残りうるので残す
+/// - 順序: pull セッション → `ensure_rootfs`（リースで木を守る）→ `create`（参照の登録）→ セッションを閉じる
+/// - 前提: `create` は core の `with_bundle_rootfs_overlay` で呼ぶ（bundle のディレクトリの作成・巻き戻しは
+///   core が bundle のロックの中で行う。呼び出し元が create ゲートの共有を持つ）
+/// - エラー: `create` より前の失敗では bundle に何も作らない
 pub(super) fn run_overlay_create(
     store: &ImageStore,
     manifest: &ImageManifestDigest,
-    bundle: &Path,
     recorder: &Arc<OpRecorder>,
     options: &ExtractOptions,
-    create: impl FnOnce(&RootfsOverlayRecord) -> Result<StateRecord, OciRuntimeError>,
+    create: impl FnOnce(&Path) -> Result<StateRecord, OciRuntimeError>,
 ) -> Result<StateRecord, OciRuntimeError> {
     let started = Instant::now();
     let pre_core = |e: TraitError| {
         record_pre_core_failure(recorder, "create", started);
         OciRuntimeError::from_trait_error(LifecycleOp::Create, e)
     };
-    let dirs = OverlayDirs::prepare(bundle).map_err(pre_core)?;
     let oci_recorder = CliOciRecorder::new(Arc::clone(recorder));
-    let reached_core = Cell::new(false);
-    let result = (|| {
-        let owner = store
-            .root_owner()
-            .map_err(|e| pre_core(trait_failure(&e, Stage::Unpack)))?;
-        let session = store
-            .begin_pull_generated()
-            .map_err(|e| pre_core(trait_failure(&e, Stage::Unpack)))?;
-        let created = ensure_lower(store, &session, manifest, options, owner, &oci_recorder)
-            .map_err(|StepError(e)| pre_core(e))
-            .and_then(|lower| dirs.record(lower).map_err(pre_core))
-            .and_then(|overlay| {
-                reached_core.set(true);
-                create(&overlay)
-            });
-        // 参照の登録の後に閉じる。閉じられなくてもリースが残るだけで木は守られる側に倒れる（回収は次の pull の復旧）。
-        let _ = session.abort();
-        created
-    })();
-    if let Err(e) = &result
-        && (!reached_core.get() || !matches!(e.code(), ErrorCode::Internal | ErrorCode::Timeout))
-    {
-        dirs.rollback();
-    }
-    result
-}
-
-/// create が作った bundle の空ディレクトリ（`root.path`・upper・work とその親）。
-struct OverlayDirs {
-    rootfs: PathBuf,
-    parent: PathBuf,
-    upper: PathBuf,
-    work: PathBuf,
-}
-
-impl OverlayDirs {
-    /// config の `root.path` を確かめ、空の rootfs と `.fandhe-overlay/{upper,work}` を排他作成する。
-    ///
-    /// `root.path` は bundle 直下の名前 1 つに限る（upper・work と重ならないことを字面で保てるため）。
-    fn prepare(bundle: &Path) -> Result<Self, TraitError> {
-        let config = load_config(&bundle.join("config.json"))
-            .map_err(|e| TraitError::new(e.code(), format!("config.json: {}", e.message())))?;
-        let mut parts = config.root().path().components();
-        let name = match (parts.next(), parts.next()) {
-            (Some(Component::Normal(n)), None) if n != OVERLAY_DIR => n.to_owned(),
-            _ => {
-                return Err(TraitError::new(
-                    ErrorCode::InvalidArgument,
-                    "rootfs overlay requires root.path to be a single directory name in the bundle",
-                ));
-            }
-        };
-        let dirs = Self {
-            rootfs: bundle.join(name),
-            parent: bundle.join(OVERLAY_DIR),
-            upper: bundle.join(OVERLAY_DIR).join("upper"),
-            work: bundle.join(OVERLAY_DIR).join("work"),
-        };
-        let exists = |e: std::io::Error| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                TraitError::new(
-                    ErrorCode::AlreadyExists,
-                    "rootfs overlay directories already exist in the bundle",
-                )
-            } else {
-                TraitError::new(
-                    ErrorCode::Internal,
-                    "failed to create rootfs overlay directories",
-                )
-            }
-        };
-        // 作れた分だけ戻せるよう、作った順の逆に消す（他人のディレクトリは create_dir が拒むので触れない）。
-        let steps = [
-            (&dirs.rootfs, 0o755),
-            (&dirs.parent, 0o700),
-            (&dirs.upper, 0o755),
-            (&dirs.work, 0o700),
-        ];
-        for (i, (path, mode)) in steps.iter().enumerate() {
-            if let Err(e) = make_dir(path, *mode) {
-                for (done, _) in steps.iter().take(i).rev() {
-                    let _ = std::fs::remove_dir(done);
-                }
-                return Err(exists(e));
-            }
-        }
-        Ok(dirs)
-    }
-
-    /// 下位層の絶対パスと bundle 相対の upper・work から状態の記録を作る。
-    fn record(&self, lower: PathBuf) -> Result<RootfsOverlayRecord, TraitError> {
-        let rel = |leaf: &str| Path::new(OVERLAY_DIR).join(leaf);
-        RootfsOverlayRecord::new(lower, rel("upper"), rel("work"))
-    }
-
-    /// 作ったディレクトリを空のときだけ消す（中身があれば `remove_dir` が失敗し、残す）。
-    fn rollback(&self) {
-        for p in [&self.work, &self.upper, &self.parent, &self.rootfs] {
-            let _ = std::fs::remove_dir(p);
-        }
-    }
-}
-
-fn make_dir(path: &Path, mode: u32) -> std::io::Result<()> {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(mode);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    builder.create(path)
+    let owner = store
+        .root_owner()
+        .map_err(|e| pre_core(trait_failure(&e, Stage::Unpack)))?;
+    let session = store
+        .begin_pull_generated()
+        .map_err(|e| pre_core(trait_failure(&e, Stage::Unpack)))?;
+    let created = ensure_lower(store, &session, manifest, options, owner, &oci_recorder)
+        .map_err(|StepError(e)| pre_core(e))
+        .and_then(|lower| create(&lower));
+    // 参照の登録の後に閉じる。閉じられなくてもリースが残るだけで木は守られる側に倒れる（回収は次の pull の復旧）。
+    let _ = session.abort();
+    created
 }
 
 /// `ensure_rootfs` の段のエラー（`From<RootfsRecordError>` を cli の側で持つための包み）。
@@ -347,5 +240,5 @@ fn ensure_lower(
         .join(ROOTFS_SUBDIR))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

@@ -31,6 +31,7 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use super::bundle_overlay::{BundleOverlayDirs, overlay_plan};
 use super::cgroup_requirement::check_cgroups_path;
 use super::config::{OciConfig, OciConfigError, load_config};
 use super::error::{LifecycleOp, OciRuntimeError};
@@ -274,10 +275,24 @@ fn create_with_image_inner(
     audit: Option<ConfigAudit<'_>>,
 ) -> Result<StateRecord, TraitError> {
     // overlay は展開済みの下位層を使うので、bundle へ展開する展開器とは両立しない（参照の登録より前に拒む）。
-    if image.rootfs_overlay().is_some() && image.unpacker().is_some() {
+    let bundle_overlay = image.bundle_overlay_lower();
+    if (image.rootfs_overlay().is_some() || bundle_overlay.is_some()) && image.unpacker().is_some()
+    {
         return Err(TraitError::new(
             ErrorCode::InvalidArgument,
             "rootfs overlay cannot be combined with an unpacker",
+        ));
+    }
+    if image.rootfs_overlay().is_some() && bundle_overlay.is_some() {
+        return Err(TraitError::new(
+            ErrorCode::InvalidArgument,
+            "rootfs overlay record cannot be combined with a bundle rootfs overlay",
+        ));
+    }
+    if bundle_overlay.is_some() && !cfg!(target_os = "linux") {
+        return Err(TraitError::new(
+            ErrorCode::Unimplemented,
+            "rootfs overlay requires Linux",
         ));
     }
     let register_name = OpName::new(IMAGE_REF_REGISTER_OP_NAME)?;
@@ -301,6 +316,8 @@ fn create_with_image_inner(
     // 生きている create を、孤児の回収（`reap_published_orphan`）が「持ち主あり」と見分けられるようにする
     // （`flock` は inode に掛かり、公開の改名の後も残る。OCI-7）。
     let mut held_rootfs: Option<CreatedRootfs> = None;
+    // core が bundle へ作った overlay のディレクトリと記録（`with_bundle_rootfs_overlay` のときだけ）。
+    let mut prepared: Option<(BundleOverlayDirs, RootfsOverlayRecord)> = None;
     let image_rootfs = match image.unpacker() {
         None => {
             match lock_for_create(req.bundle()) {
@@ -310,9 +327,22 @@ fn create_with_image_inner(
                     return Err(e);
                 }
             }
-            if let Err(e) = validate_bundle_audited(req.bundle(), audit) {
-                rollback_image_ref(recorder, image, req);
-                return Err(e);
+            let checked = match bundle_overlay {
+                None => validate_bundle_audited(req.bundle(), audit).map(|_| None),
+                Some(lower) => prepare_bundle_overlay(
+                    early_guard.as_ref().and_then(Option::as_ref),
+                    req.bundle(),
+                    lower,
+                    audit,
+                )
+                .map(Some),
+            };
+            match checked {
+                Ok(p) => prepared = p,
+                Err(e) => {
+                    rollback_image_ref(recorder, image, req);
+                    return Err(e);
+                }
             }
             None
         }
@@ -351,7 +381,22 @@ fn create_with_image_inner(
             }
         },
     };
-    let created_state = create_state(store, req, image_rootfs, image.rootfs_overlay());
+    let (overlay_dirs, prepared_overlay) = match prepared {
+        Some((d, r)) => (Some(d), Some(r)),
+        None => (None, None),
+    };
+    let overlay = prepared_overlay.as_ref().or(image.rootfs_overlay());
+    let created_state = create_state(store, req, image_rootfs, overlay);
+    // 状態が書かれていないと断定できる失敗では、作った overlay のディレクトリをロックを持ったまま戻す。
+    if let Err(e) = &created_state
+        && matches!(
+            e.code(),
+            ErrorCode::AlreadyExists | ErrorCode::InvalidArgument
+        )
+        && let Some(dirs) = overlay_dirs
+    {
+        dirs.rollback();
+    }
     drop(guard);
     drop(held_rootfs);
     match created_state {
@@ -484,6 +529,38 @@ fn unpack_rootfs(
         }
         Ok(_) => Err(invalid("root.path changed while unpacking")),
         Err(e) => Err(e),
+    }
+}
+
+/// overlay の rootfs を bundle へ用意する（OCI-2・SEC-1・SEC-4。`with_bundle_rootfs_overlay`）。
+///
+/// - 前提: `lock` は呼び出し元が状態作成・巻き戻しまで保持する bundle のロック（無ければ `Unimplemented`）
+/// - 順序: 監査つきの config 検証 → 記録の組み立て → ディレクトリの作成 → rootfs の検査と実体の照合
+/// - エラー: 作成の後の失敗は作ったものを戻してから返す
+fn prepare_bundle_overlay(
+    lock: Option<&BundleLock>,
+    bundle: &Path,
+    lower: &Path,
+    audit: Option<ConfigAudit<'_>>,
+) -> Result<(BundleOverlayDirs, RootfsOverlayRecord), TraitError> {
+    let lock = lock.ok_or_else(|| {
+        TraitError::new(ErrorCode::Unimplemented, "rootfs overlay requires Linux")
+    })?;
+    let config = validate_config(bundle, audit)?;
+    let (name, record) = overlay_plan(config.root().path(), lower)?;
+    let dirs = BundleOverlayDirs::create(lock, name)?;
+    match check_rootfs(bundle, config.root().path()) {
+        Ok(rootfs) if dirs.is_rootfs(&rootfs) => Ok((dirs, record)),
+        Ok(_) => {
+            dirs.rollback();
+            Err(invalid(
+                "root.path changed while preparing the rootfs overlay",
+            ))
+        }
+        Err(e) => {
+            dirs.rollback();
+            Err(e)
+        }
     }
 }
 
@@ -1411,6 +1488,208 @@ mod tests {
         );
         assert_eq!(log_of(&log), Vec::<&str>::new());
         assert_eq!(store.inner.len(), 0);
+    }
+
+    /// core が bundle へ作る overlay の rootfs（`with_bundle_rootfs_overlay`。OCI-2・SEC-1・SEC-4・#5395）。
+    #[cfg(target_os = "linux")]
+    mod bundle_overlay {
+        use super::*;
+        use crate::audit_log::{AuditEvent, mount::tests::VecSink};
+
+        const LOWER: &str = "/images/rootfs/sha256/ab/rootfs";
+
+        /// `create` の中（ロック保持中・ディレクトリ作成済み）で `hook` を呼び、`code` で失敗する `StateStore`。
+        struct HookStore {
+            inner: MemStateStore,
+            hook: Box<dyn Fn() + Send + Sync>,
+            code: Option<ErrorCode>,
+        }
+
+        impl StateStore for HookStore {
+            fn create(&self, req: &CreateStateRequest) -> Result<StateRecord, TraitError> {
+                (self.hook)();
+                match self.code {
+                    Some(c) => Err(TraitError::new(c, "injected")),
+                    None => self.inner.create(req),
+                }
+            }
+            fn update(&self, req: &UpdateStateRequest) -> Result<StateRecord, TraitError> {
+                self.inner.update(req)
+            }
+            fn get(&self, req: &GetStateRequest) -> Result<StateRecord, TraitError> {
+                self.inner.get(req)
+            }
+            fn list(&self, req: &ListStateRequest) -> Result<StateList, TraitError> {
+                self.inner.list(req)
+            }
+            fn delete(&self, req: &DeleteStateRequest) -> Result<DeleteStateResponse, TraitError> {
+                self.inner.delete(req)
+            }
+        }
+
+        fn hook_store(
+            code: Option<ErrorCode>,
+            hook: impl Fn() + Send + Sync + 'static,
+        ) -> HookStore {
+            HookStore {
+                inner: MemStateStore::new(),
+                hook: Box::new(hook),
+                code,
+            }
+        }
+
+        fn run(store: &dyn StateStore, b: &Bundle) -> Result<StateRecord, OciRuntimeError> {
+            let (_, refs, _) = fixture(None, Ok(ImageRefRegistration::Registered), None);
+            let manifest = ImageManifestDigest::new(MANIFEST).expect("digest");
+            create_with_image(
+                store,
+                &OpRecorder::new(),
+                ContainerImage::new(&refs, &manifest).with_bundle_rootfs_overlay(Path::new(LOWER)),
+                &b.request("c1"),
+            )
+        }
+
+        fn exists(p: &Path) -> bool {
+            std::fs::symlink_metadata(p).is_ok()
+        }
+
+        /// OCI-2: 空の rootfs と `.fandhe-overlay/{upper,work}` を作り、記録は予約名の下の相対パス。
+        #[test]
+        fn oci2_5395_bundle_overlay_creates_dirs_and_records() {
+            let b = config_bundle("bo-ok");
+            let store = MemStateStore::new();
+            let record = run(&store, &b).expect("create");
+            let ov = record.rootfs_overlay().expect("overlay");
+            assert_eq!(ov.lower(), Path::new(LOWER));
+            assert_eq!(ov.upper(), Path::new(".fandhe-overlay/upper"));
+            assert_eq!(ov.work(), Path::new(".fandhe-overlay/work"));
+            assert_eq!(std::fs::read_dir(b.dir.join("rootfs")).unwrap().count(), 0);
+            assert!(b.dir.join(".fandhe-overlay/upper").is_dir());
+            assert!(b.dir.join(".fandhe-overlay/work").is_dir());
+        }
+
+        /// OCI-2: 既存の rootfs は `AlreadyExists` で拒み、利用者の rootfs を消さない。
+        #[test]
+        fn oci2_5395_bundle_overlay_rejects_existing_rootfs() {
+            let b = ready_bundle("bo-exists");
+            std::fs::write(b.dir.join("rootfs/keep"), b"x").expect("keep");
+            let err = run(&MemStateStore::new(), &b).expect_err("must fail");
+            assert_eq!(err.code(), ErrorCode::AlreadyExists);
+            assert!(b.dir.join("rootfs/keep").is_file());
+            assert!(!exists(&b.dir.join(".fandhe-overlay")));
+        }
+
+        /// SEC-1: 巻き戻しの前に rootfs・`.fandhe-overlay` を bundle 外への symlink へ差し替えても、外を消さない。
+        /// 作った実体（退避先）の空の upper・work だけを消す。
+        #[test]
+        fn sec1_5395_bundle_overlay_rollback_ignores_symlink_swap() {
+            let b = config_bundle("bo-swap");
+            let outside = b.dir.parent().expect("parent").join("outside");
+            for d in ["", "upper", "work", "root"] {
+                std::fs::create_dir_all(outside.join(d)).expect("outside");
+            }
+            let dir = b.dir.clone();
+            let out = outside.clone();
+            let store = hook_store(Some(ErrorCode::AlreadyExists), move || {
+                std::fs::rename(dir.join(".fandhe-overlay"), dir.join("moved")).expect("mv");
+                std::os::unix::fs::symlink(&out, dir.join(".fandhe-overlay")).expect("ln");
+                std::fs::rename(dir.join("rootfs"), dir.join("moved-rootfs")).expect("mv");
+                std::os::unix::fs::symlink(out.join("root"), dir.join("rootfs")).expect("ln");
+            });
+            let err = run(&store, &b).expect_err("must fail");
+            assert_eq!(err.code(), ErrorCode::AlreadyExists);
+            for d in ["upper", "work", "root"] {
+                assert!(
+                    outside.join(d).is_dir(),
+                    "{d} outside the bundle must survive"
+                );
+            }
+            // 退避した作成物のうち、実体を保った upper・work は消え、差し替えられた名前は残る。
+            assert!(!exists(&b.dir.join("moved/upper")));
+            assert!(!exists(&b.dir.join("moved/work")));
+            assert!(b.dir.join("moved").is_dir());
+            assert!(b.dir.join("moved-rootfs").is_dir());
+        }
+
+        /// SEC-4: `mounts[].destination` の違反は監査へ 1 件残し、ディレクトリを作らない。
+        #[test]
+        fn sec4_5395_bundle_overlay_records_destination_rejection() {
+            let b = Bundle::new("bo-audit");
+            let mut cfg = valid_config();
+            cfg["mounts"] = json!([{
+                "destination": "/../..", "type": "bind", "source": "/srv/x", "options": ["bind", "rw"]
+            }]);
+            b.write_config(&cfg);
+            let (store, refs, log) = fixture(None, Ok(ImageRefRegistration::Registered), None);
+            let manifest = ImageManifestDigest::new(MANIFEST).expect("digest");
+            let sink = VecSink::new(false);
+            let err = create_with_image_audited(
+                &store,
+                &OpRecorder::new(),
+                ContainerImage::new(&refs, &manifest).with_bundle_rootfs_overlay(Path::new(LOWER)),
+                &b.request("c1"),
+                &sink,
+            )
+            .expect_err("must fail");
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            let recs = sink.snapshot();
+            assert_eq!(recs.len(), 1);
+            assert!(matches!(
+                recs[0].event(),
+                AuditEvent::Mount {
+                    path: None,
+                    reason: None
+                }
+            ));
+            assert_eq!(log_of(&log), vec!["refs.register", "refs.release"]);
+            assert!(!exists(&b.dir.join("rootfs")));
+            assert!(!exists(&b.dir.join(".fandhe-overlay")));
+        }
+
+        /// OCI-7: 準備から状態作成まで bundle を排他し、その間の通常の create は `FailedPrecondition`。
+        /// 状態作成が `AlreadyExists` なら作ったディレクトリを戻す。
+        #[test]
+        fn oci7_5395_bundle_overlay_excludes_concurrent_create() {
+            let b = config_bundle("bo-race");
+            let seen: Arc<Mutex<Option<Option<ErrorCode>>>> = Arc::new(Mutex::new(None));
+            let (dir, seen2) = (b.dir.clone(), Arc::clone(&seen));
+            let store = hook_store(Some(ErrorCode::AlreadyExists), move || {
+                let req = CreateRequest::new(ContainerId::new("c2").expect("id"), dir.clone())
+                    .expect("req");
+                let r = create(&MemStateStore::new(), &OpRecorder::new(), &req);
+                *seen2.lock().unwrap() = Some(r.err().map(|e| e.code()));
+            });
+            let err = run(&store, &b).expect_err("must fail");
+            assert_eq!(err.code(), ErrorCode::AlreadyExists);
+            assert_eq!(
+                *seen.lock().unwrap(),
+                Some(Some(ErrorCode::FailedPrecondition))
+            );
+            assert!(!exists(&b.dir.join("rootfs")));
+            assert!(!exists(&b.dir.join(".fandhe-overlay")));
+        }
+
+        /// OCI-7: 他が bundle のロックを持つ間は何も作らず `FailedPrecondition`。
+        #[test]
+        fn oci7_5395_bundle_overlay_rejects_under_held_lock() {
+            let b = config_bundle("bo-held");
+            let _held = BundleLock::acquire_resolved(&b.dir).expect("lock");
+            let err = run(&MemStateStore::new(), &b).expect_err("must fail");
+            assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+            assert!(!exists(&b.dir.join("rootfs")));
+            assert!(!exists(&b.dir.join(".fandhe-overlay")));
+        }
+
+        /// OCI-2: 状態が書かれたか断定できない失敗（`Internal`）では、作ったディレクトリを残す。
+        #[test]
+        fn oci2_5395_bundle_overlay_keeps_dirs_on_internal() {
+            let b = config_bundle("bo-internal");
+            let store = hook_store(Some(ErrorCode::Internal), || {});
+            let err = run(&store, &b).expect_err("must fail");
+            assert_eq!(err.code(), ErrorCode::Internal);
+            assert!(b.dir.join("rootfs").is_dir());
+            assert!(b.dir.join(".fandhe-overlay/work").is_dir());
+        }
     }
 
     /// OCI-7: 登録が失敗したら状態は作らず、エラーはそのまま返る。

@@ -137,14 +137,13 @@ pub(super) fn create_container_with_image(
         return image_overlay::run_overlay_create(
             &image.store,
             &image.manifest,
-            req.bundle(),
             &rt.recorder,
             &options,
-            |overlay| {
+            |lower| {
                 create_with_image_audited(
                     rt.store.as_ref(),
                     &rt.recorder,
-                    ContainerImage::new(&refs, &image.manifest).with_rootfs_overlay(overlay),
+                    ContainerImage::new(&refs, &image.manifest).with_bundle_rootfs_overlay(lower),
                     req,
                     rt.audit.as_ref(),
                 )

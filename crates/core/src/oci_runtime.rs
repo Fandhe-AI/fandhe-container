@@ -20,6 +20,7 @@
 //!   start 経路は `build_spec` が launcher の拒否の記録先へ記録する。Linux 以外の start は rootfs を固定できず `Unimplemented` で拒否（fail-closed）
 
 mod bind_mounts;
+mod bundle_overlay;
 mod cgroup_requirement;
 mod config;
 mod create;

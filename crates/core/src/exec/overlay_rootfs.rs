@@ -10,7 +10,7 @@
 //!   （docs/design/shared-rootfs-overlay.md「restart の窓」）
 
 use std::ffi::{CStr, OsString};
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 use crate::sys::{self, MountFlags, OverlayLayers, OverlayMountFlags};
@@ -22,34 +22,49 @@ use super::{ExecError, IsolationStage, MountIsolation, fd_mount_id, pin_rootfs};
 const STAGE: IsolationStage = IsolationStage::PrepareRootfs;
 
 /// overlay の 3 層の絶対パス。work は upper と同じ FS 上の専用ディレクトリ（ほかの overlay と共有しない）。
+#[derive(Clone, Copy)]
 pub(crate) struct OverlayLayerPaths<'a> {
     pub(crate) lower: &'a Path,
     pub(crate) upper: &'a Path,
     pub(crate) work: &'a Path,
 }
 
+/// 呼び出し側が検証の時点で固定した層と rootfs（空の宛先）の fd。
+///
+/// establish の後にパスから開き直した実体と `(st_dev, st_ino)` を照合し、検証後の差し替えを拒む
+/// （fd そのものは establish の前の mount namespace を指すため、overlay へは渡せない）。
+#[derive(Clone, Copy)]
+pub(crate) struct OverlayPins<'a> {
+    pub(crate) lower: BorrowedFd<'a>,
+    pub(crate) upper: BorrowedFd<'a>,
+    pub(crate) work: BorrowedFd<'a>,
+    pub(crate) target: BorrowedFd<'a>,
+}
+
 /// `rootfs`（空のディレクトリ）の上へ、`layers` の overlay を載せる。
 ///
 /// - 前提: `isolation` を作ったスレッドで、`prepare_rootfs` の前に呼ぶ。`/` は establish で再帰 private 済み
 /// - 前提: lower は展開済みの木で、書き換えない。upper・work は呼び出し側が所有者・権限を決めて作ったもの
-/// - 戻り値: なし。続けて同じ `rootfs` を `prepare_rootfs` に渡す
-/// - エラー: 層の検査の不一致は `FailedPrecondition`（マウントの前）。syscall の失敗は errno のまま返し縮退しない。
+/// - 戻り値: 載せた overlay の top を固定した fd。`prepare_rootfs` の後の実体の照合（`verify_pinned`）の基準にする
+/// - エラー: 層の検査の不一致は `FailedPrecondition`、`pins` との素性の不一致は `PermissionDenied`（どちらもマウントの前）。
+///   syscall の失敗は errno のまま返し縮退しない。
 ///   接続の後に失敗した場合はマウントが残る（プロセスごと破棄する契約。`crate::exec` のモジュール doc）
-#[allow(dead_code)] // 呼び出し側（start の配線）は #5395 の後続で足し、そのとき外す。
 pub(crate) fn mount_overlay_rootfs(
     isolation: &MountIsolation,
     rootfs: &Path,
     layers: &OverlayLayerPaths<'_>,
-) -> Result<(), ExecError> {
+    pins: &OverlayPins<'_>,
+) -> Result<OwnedFd, ExecError> {
     isolation.verify_caller(STAGE)?;
-    mount_overlay_rootfs_verified(rootfs, layers)
+    mount_overlay_rootfs_verified(rootfs, layers, pins)
 }
 
 /// [`mount_overlay_rootfs`] の証跡検証後の本体（実機前提の試験が直接呼ぶ）。
 fn mount_overlay_rootfs_verified(
     rootfs: &Path,
     layers: &OverlayLayerPaths<'_>,
-) -> Result<(), ExecError> {
+    pins: &OverlayPins<'_>,
+) -> Result<OwnedFd, ExecError> {
     for p in [rootfs, layers.lower, layers.upper, layers.work] {
         validate_rootfs_path(p)?;
     }
@@ -63,6 +78,20 @@ fn mount_overlay_rootfs_verified(
     let upper = pin(layers.upper)?;
     let work = pin(layers.work)?;
     let target = pin(rootfs)?;
+    for (opened, pinned) in [
+        (&lower, pins.lower),
+        (&upper, pins.upper),
+        (&work, pins.work),
+        (&target, pins.target),
+    ] {
+        if fd_identity(opened.as_fd())? != fd_identity(pinned)? {
+            return Err(ExecError::new(
+                ErrorCode::PermissionDenied,
+                STAGE,
+                "rootfs overlay layer changed after validation",
+            ));
+        }
+    }
 
     check_upper_fs(sys::fs_type(upper.as_fd()).map_err(|e| sys_err(e, "fstatfs(upper)"))?)?;
     check_upper_user_xattr(&upper)?;
@@ -92,7 +121,18 @@ fn mount_overlay_rootfs_verified(
         sys::fs_type(top.as_fd()).map_err(|e| sys_err(e, "fstatfs(rootfs)"))?,
         sys::mount_flags(top.as_fd()).map_err(|e| sys_err(e, "fstatfs(rootfs)"))?,
         flags,
-    )
+    )?;
+    Ok(top)
+}
+
+/// fd の `(st_dev, st_ino)`（mount namespace をまたいでも同じ実体なら一致する）。
+fn fd_identity(fd: BorrowedFd<'_>) -> Result<(u64, u64), ExecError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let io = |e: std::io::Error| ExecError::from_io(&e, STAGE, "fstat(overlay layer)");
+    let meta = std::fs::File::from(fd.try_clone_to_owned().map_err(io)?)
+        .metadata()
+        .map_err(io)?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 fn sys_err(e: sys::SysError, what: &str) -> ExecError {
@@ -321,7 +361,14 @@ mod tests {
                 upper: dir,
                 work: dir,
             };
-            let err = mount_overlay_rootfs_verified(rootfs, &layers).unwrap_err();
+            let tmp = std::fs::File::open(dir).unwrap();
+            let pins = OverlayPins {
+                lower: tmp.as_fd(),
+                upper: tmp.as_fd(),
+                work: tmp.as_fd(),
+                target: tmp.as_fd(),
+            };
+            let err = mount_overlay_rootfs_verified(rootfs, &layers, &pins).unwrap_err();
             assert_eq!(err.stage, IsolationStage::PrepareRootfs, "{err:?}");
             let v = err.violation.as_ref().expect("violation record");
             assert_eq!(v.reason.as_str(), "rootfs_missing");
@@ -410,7 +457,14 @@ mod tests {
             upper: p,
             work: p,
         };
-        let err = mount_overlay_rootfs(&iso, p, &layers).unwrap_err();
+        let root = std::fs::File::open("/").unwrap();
+        let pins = OverlayPins {
+            lower: root.as_fd(),
+            upper: root.as_fd(),
+            work: root.as_fd(),
+            target: root.as_fd(),
+        };
+        let err = mount_overlay_rootfs(&iso, p, &layers, &pins).unwrap_err();
         assert_eq!(err.stage, IsolationStage::PrepareRootfs);
         let v = err.violation.as_ref().expect("violation record");
         assert_eq!(
@@ -510,6 +564,16 @@ mod tests {
         let open = |p: &Path| {
             sys::open_dir_path_nofollow(None, &CString::new(p.to_str().unwrap()).unwrap()).unwrap()
         };
+        // 層と宛先を固定した fd（本番は fork の前に呼び出し側が固定する）。
+        let pin_all = |l: &Path, u: &Path, w: &Path, r: &Path| [open(l), open(u), open(w), open(r)];
+        fn pins(f: &[OwnedFd; 4]) -> OverlayPins<'_> {
+            OverlayPins {
+                lower: f[0].as_fd(),
+                upper: f[1].as_fd(),
+                work: f[2].as_fd(),
+                target: f[3].as_fd(),
+            }
+        }
         let tmpfs = |p: &Path, exec: bool| {
             sys::mount_tmpfs_on(
                 open(p).as_fd(),
@@ -535,8 +599,12 @@ mod tests {
             upper: &upper,
             work: &work,
         };
-        mount_overlay_rootfs_verified(&root, &layers).unwrap();
-        let top = open(&root);
+        let fds = pin_all(&lower_fs, &upper, &work, &root);
+        let top = mount_overlay_rootfs_verified(&root, &layers, &pins(&fds)).unwrap();
+        assert_eq!(
+            fd_identity(top.as_fd()).unwrap(),
+            fd_identity(open(&root).as_fd()).unwrap()
+        );
         assert_eq!(
             sys::fs_type(top.as_fd()).unwrap(),
             sys::OVERLAYFS_SUPER_MAGIC
@@ -566,6 +634,7 @@ mod tests {
                 upper: &upper_b,
                 work: &work_b,
             },
+            &pins(&pin_all(&lower_fs, &upper_b, &work_b, &root_b)),
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
@@ -581,6 +650,7 @@ mod tests {
                 upper: &upper_c,
                 work: &work_c,
             },
+            &pins(&pin_all(&lower_fs, &upper_c, &work_c, &root_c)),
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
@@ -605,6 +675,7 @@ mod tests {
                 upper: &upper_d,
                 work: &work_d,
             },
+            &pins(&pin_all(&lower_fs, &upper_d, &work_d, &root_d)),
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
@@ -616,6 +687,38 @@ mod tests {
             sys::fs_type(open(&root_d).as_fd()).unwrap(),
             sys::OVERLAYFS_SUPER_MAGIC
         );
+
+        // E: 固定した層・宛先のどれか 1 つでも開き直した実体と違えば（検証後の差し替え）、マウントの前に拒否する。
+        let stray = mk("upperfs/stray");
+        for slot in 0..4 {
+            let (upper_e, work_e, root_e) = (
+                mk(&format!("upperfs/upper_e{slot}")),
+                mk(&format!("upperfs/work_e{slot}")),
+                mk(&format!("root_e{slot}")),
+            );
+            let mut fds = pin_all(&lower_fs, &upper_e, &work_e, &root_e);
+            fds[slot] = open(&stray);
+            let err = mount_overlay_rootfs_verified(
+                &root_e,
+                &OverlayLayerPaths {
+                    lower: &lower_fs,
+                    upper: &upper_e,
+                    work: &work_e,
+                },
+                &pins(&fds),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::PermissionDenied,
+                "slot {slot}: {err:?}"
+            );
+            assert_eq!(err.message, "rootfs overlay layer changed after validation");
+            assert_ne!(
+                sys::fs_type(open(&root_e).as_fd()).unwrap(),
+                sys::OVERLAYFS_SUPER_MAGIC
+            );
+        }
 
         std::fs::write(parent.join("inner-ok"), "").unwrap();
     }

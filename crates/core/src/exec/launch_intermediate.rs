@@ -1663,6 +1663,7 @@ mod tests {
             sysfs: None,
             sysctls: Some(&plan),
             pinned_rootfs: None,
+            rootfs_overlay: None,
             status: None,
             working_dir: None,
             root_readonly: true,

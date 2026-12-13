@@ -2691,6 +2691,7 @@ impl LaunchOps for RealOps {
             sysfs: input.sysfs,
             sysctls: input.sysctls,
             pinned_rootfs: Some(input.spec.rootfs_dir().as_fd()),
+            rootfs_overlay: None,
             config_paths: ConfigPaths {
                 readonly: input.spec.config().readonly_paths(),
                 masked: input.spec.config().masked_paths(),

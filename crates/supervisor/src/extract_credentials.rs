@@ -2,7 +2,7 @@
 //!
 //! 分担: 本モジュールは権限モデルの解決（[`crate::start_entry::resolve_self_launch_privilege`]）と、実効 uid / gid・
 //! 範囲写像（core の `IdMapSet`）の解決までを担う。oci の `IdMap` への変換と展開設定の対応表
-//! （oci の `layer::extract_identity`）は呼び出し元（cli・plugin-cri）が行う。supervisor は oci に依存しない。
+//! （oci の `layer::extract_identity`）は呼び出し元（plugin-cri）が行う。supervisor は oci に依存しない。
 //! 解決の失敗は既定値へ縮退させず、元の区分を保った固定の英語の文言で返す（パス・ユーザー名・errno を含めない）。
 
 use fandhe_container_core::exec::IsolationPrivilege;
@@ -101,8 +101,13 @@ impl ExtractInputs {
     ///
     /// - エラー: 範囲写像の入力元が無い・未対応の権限モデルは `FAILED_PRECONDITION`。範囲写像の解決の失敗は
     ///   区分を保って [`ID_MAP_FAILED_MESSAGE`]。1 対 1 へ縮退しない（start も同じ前提で拒否する）
+    /// - 前提: フィールドは公開のため、解決を経ない値の実効 ID 0 もここで拒否する（SEC-5）
     pub fn into_credentials(self) -> Result<ExtractCredentials, TraitError> {
         match self.privilege {
+            // 範囲写像の側は resolve_id_maps が 0 を拒否する。
+            IsolationPrivilege::RootlessSingleId if self.euid == 0 || self.egid == 0 => Err(
+                TraitError::new(ErrorCode::PermissionDenied, ROOTFUL_REFUSED_MESSAGE),
+            ),
             IsolationPrivilege::RootlessSingleId => Ok(ExtractCredentials::RootlessSingleId {
                 uid: self.euid,
                 gid: self.egid,
@@ -182,6 +187,18 @@ mod tests {
                 gid: maps.gid().clone(),
             }
         );
+        for (euid, egid) in [(0, 1001), (1000, 0)] {
+            let zero = ExtractInputs {
+                privilege: P::RootlessSingleId,
+                source: None,
+                euid,
+                egid,
+            }
+            .into_credentials()
+            .expect_err("effective id 0 is rejected");
+            assert_eq!(zero.code(), ErrorCode::PermissionDenied);
+            assert_eq!(zero.message(), ROOTFUL_REFUSED_MESSAGE);
+        }
         let none = inputs(P::RootlessSubordinateIds, None, 1000)
             .into_credentials()
             .expect_err("no source");

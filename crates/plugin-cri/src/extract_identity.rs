@@ -5,7 +5,7 @@
 //! 展開の設定がずれると、cri の unpack-record 照合が `FAILED_PRECONDITION` で拒否するため、出所を 1 つにする。
 //!
 //! 解決は supervisor の `extract_credentials`、対応表は oci の `layer::extract_identity` にあり、本モジュールは
-//! 写像を oci の `IdMap` へ移して `CriError` にするだけ（cli も同じ部品を使う）。解決の失敗は縮退させない。
+//! 写像を oci の `IdMap` へ移して `CriError` にするだけ（cli からも同じ部品を使えるよう分けてある）。解決の失敗は縮退させない。
 //! 範囲写像の行の特殊ビットは、create が 0700 の bundle を祖先として helper へ渡して保持する（pull は根自身の 0700 で判定）。
 //! subuid のずれの照合は cri 側（#4799）。
 

@@ -1,7 +1,7 @@
 //! 展開する側の権限モデルから rootfs の展開設定（`ExtractOptions`）を選ぶ対応表（SEC-5・OCI-1・CRI-2）。
 //!
 //! 分担: 権限モデルの解決（start と同じ関数）と範囲写像の解決は supervisor の `extract_credentials` が担い、
-//! core の `IdMapSet` から [`IdMap`] への変換は呼び出し元（cli・plugin-cri の `to_oci_map`）が行う。
+//! core の `IdMapSet` から [`IdMap`] への変換は呼び出し元（plugin-cri の `to_oci_map`）が行う。
 //! oci は core・supervisor に依存しないため、本モジュールは oci の型だけで書ける写像の値と対応表に限る。
 //! pull と create で同じ値を使わないと、unpack-record の照合が `FAILED_PRECONDITION` で拒否する。
 

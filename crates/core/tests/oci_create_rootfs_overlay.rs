@@ -2,6 +2,7 @@
 //!
 //! 公開 API（`create_with_image`・`ContainerImage::with_rootfs_overlay`・`start`・実 `FileStateStore`）だけを
 //! crate の外から呼ぶ。記録と印の版、展開器との併用の拒否、既定の不変、start の拒否を具体値で確かめる。
+//! start の拒否は層の固定の結果（`Unimplemented` / 理由つきの `InvalidArgument`）と監査の記録で確かめる。
 //! `FileStateStore` は Linux 限定のため本ファイルも Linux のみ（root 不要）。
 
 #![cfg(target_os = "linux")]
@@ -14,6 +15,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use fandhe_container_core::audit_log::{AuditEvent, AuditLayer, AuditRecord, AuditSink};
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::oci_runtime::{
     ContainerImage, ContainerImageRefs, ImageManifestDigest, ImageRefGeneration,
@@ -152,9 +154,23 @@ impl ImageRootfsUnpacker for CountingUnpacker {
     }
 }
 
-/// launch の回数だけ数えて失敗する launcher（start が launch まで進まないことの観測用）。
+/// 記録を貯める監査 sink。
 #[derive(Default)]
-struct CountingLauncher(AtomicUsize);
+struct VecSink(Mutex<Vec<AuditRecord>>);
+
+impl AuditSink for VecSink {
+    fn record(&self, record: &AuditRecord) -> Result<(), TraitError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record.clone());
+        Ok(())
+    }
+}
+
+/// launch の回数だけ数えて失敗する launcher（start が launch まで進まないことの観測用）。拒否は `VecSink` へ記録する。
+#[derive(Default)]
+struct CountingLauncher(AtomicUsize, VecSink);
 
 impl ProcessLauncher for CountingLauncher {
     fn launch(
@@ -168,11 +184,18 @@ impl ProcessLauncher for CountingLauncher {
     fn confirm_no_process(&self, _id: &ContainerId, _timeout: Duration) -> Result<(), TraitError> {
         Ok(())
     }
+    fn rejection_audit_sink(&self) -> Option<&dyn AuditSink> {
+        Some(&self.1)
+    }
 }
 
 fn overlay() -> RootfsOverlayRecord {
+    overlay_at(Path::new(LOWER))
+}
+
+fn overlay_at(lower: &Path) -> RootfsOverlayRecord {
     RootfsOverlayRecord::new(
-        PathBuf::from(LOWER),
+        lower.to_path_buf(),
         PathBuf::from("upper"),
         PathBuf::from("work"),
     )
@@ -264,42 +287,117 @@ fn oci2_5395_overlay_with_unpacker_is_rejected_before_register() {
     assert_eq!(missing.code(), ErrorCode::NotFound);
 }
 
-/// OCI-2(#5395): start は overlay の記録を launch の前に `Unimplemented` で拒み、状態は Created のまま残る。
-#[test]
-fn oci2_5395_start_rejects_rootfs_overlay_record() {
-    let sb = Sandbox::new();
+/// overlay つきで create し、config に bind を足してから start する。エラーと監査の理由を返し、launch に進まず Created のまま残ることも確かめる。
+fn start_with_overlay(sb: &Sandbox, name: &str, lower: &Path) -> (ErrorCode, String, Vec<String>) {
+    // 起動の予約はプロセス内で ID ごとのため、並列の試験どうしで ID を分ける。
+    let id = ContainerId::new(name).expect("id");
     let store = sb.store();
     let refs = Refs::default();
-    let ov = overlay();
+    let ov = overlay_at(lower);
     let m = manifest();
     create_with_image(
         &store,
         &OpRecorder::new(),
         ContainerImage::new(&refs, &m).with_rootfs_overlay(&ov),
-        &sb.request(),
+        &CreateRequest::new(id.clone(), sb.dir.join("bundle")).expect("request"),
     )
     .expect("create");
+    let bundle = sb.dir.join("bundle");
+    let src = sb.dir.join("bind-src");
+    std::fs::create_dir_all(&src).expect("bind src");
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(bundle.join("config.json")).expect("read config"))
+            .expect("parse config");
+    config["hostname"] = json!("box");
+    config["linux"]["namespaces"] = json!([
+        {"type": "pid"}, {"type": "mount"}, {"type": "user"}, {"type": "uts"}, {"type": "ipc"}
+    ]);
+    config["mounts"] =
+        json!([{"destination": "/mnt", "type": "bind", "source": src, "options": ["bind"]}]);
+    std::fs::write(
+        bundle.join("config.json"),
+        serde_json::to_vec(&config).expect("ser"),
+    )
+    .expect("config");
     let launcher = Arc::new(CountingLauncher::default());
     let dyn_launcher: Arc<dyn ProcessLauncher> = launcher.clone();
     let err = match start(
         &store,
         &OpRecorder::new(),
         &dyn_launcher,
-        &StartRequest::new(ContainerId::new("c1").expect("id")),
+        &StartRequest::new(id.clone()),
         &StartTimeouts::default(),
     ) {
         Ok(_) => panic!("must reject"),
         Err(e) => e,
     };
-    assert_eq!(err.code(), ErrorCode::Unimplemented);
-    assert_eq!(
-        err.message(),
-        "rootfs overlay is not supported by start yet"
-    );
     assert_eq!(launcher.0.load(Ordering::SeqCst), 0);
-    let got = store
-        .get(&GetStateRequest::new(ContainerId::new("c1").expect("id")))
-        .expect("get");
+    let got = store.get(&GetStateRequest::new(id.clone())).expect("get");
     assert_eq!(got.status().state(), ContainerState::Created);
     assert_eq!(got.revision().value(), 0);
+    let records = launcher.1.0.lock().unwrap_or_else(|e| e.into_inner());
+    let reasons = records
+        .iter()
+        .map(|r| {
+            assert_eq!(r.layer(), AuditLayer::Mount);
+            assert_eq!(r.container_id(), Some(&id));
+            match r.event() {
+                AuditEvent::Mount {
+                    path: None,
+                    reason: Some(reason),
+                } => reason.as_str().to_owned(),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        })
+        .collect();
+    (err.code(), err.message().to_owned(), reasons)
+}
+
+/// 正しい配置の層（lower は bundle の兄弟、upper・work は bundle の中）を作り、lower を返す。
+fn good_layers(sb: &Sandbox) -> PathBuf {
+    let lower = sb.dir.join("lower");
+    std::fs::create_dir_all(&lower).expect("lower");
+    lower
+}
+
+/// OCI-2(#5395): 層の固定に通った overlay は、launcher への配線までの間 `Unimplemented` で拒む（監査なし）。
+#[test]
+fn oci2_5395_start_rejects_rootfs_overlay_record() {
+    let sb = Sandbox::new();
+    let lower = good_layers(&sb);
+    assert_eq!(
+        start_with_overlay(&sb, "ov-ok", &lower),
+        (
+            ErrorCode::Unimplemented,
+            "rootfs overlay is not supported by start yet".to_owned(),
+            Vec::<String>::new()
+        )
+    );
+}
+
+/// OCI-2・SEC-4(#5395): bind があっても、lower の不在・ぶら下がりリンクは bind の検証より前に
+/// `InvalidArgument` で拒み、理由を監査へ 1 件記録する。
+#[test]
+fn oci2_sec4_5395_start_audits_unreachable_overlay_layer_with_bind() {
+    let symlink = "rootfs overlay layer must be a directory reachable without symlinks";
+    let missing = Sandbox::new();
+    assert_eq!(
+        start_with_overlay(&missing, "ov-missing", &missing.dir.join("no-such-lower")),
+        (
+            ErrorCode::InvalidArgument,
+            symlink.to_owned(),
+            vec!["path_missing".to_owned()]
+        )
+    );
+    let dangling = Sandbox::new();
+    let link = dangling.dir.join("lower-link");
+    std::os::unix::fs::symlink(dangling.dir.join("no-such"), &link).expect("link");
+    assert_eq!(
+        start_with_overlay(&dangling, "ov-dangling", &link),
+        (
+            ErrorCode::InvalidArgument,
+            symlink.to_owned(),
+            vec!["path_symlink_or_not_directory".to_owned()]
+        )
+    );
 }

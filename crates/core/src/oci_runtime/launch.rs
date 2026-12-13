@@ -162,7 +162,7 @@ pub struct RootfsPinError {
 }
 
 impl RootfsPinError {
-    fn without_violation(error: TraitError) -> Self {
+    pub(super) fn without_violation(error: TraitError) -> Self {
         Self {
             error,
             #[cfg(target_os = "linux")]
@@ -185,6 +185,23 @@ impl RootfsPinError {
     /// 違反の情報を捨てて `TraitError` だけを取り出す。
     pub fn into_error(self) -> TraitError {
         self.error
+    }
+}
+
+impl RootfsPinError {
+    /// 違反の理由を伴う拒否（overlay の層の固定が使う）。
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_violation(
+        error: TraitError,
+        violation: Option<crate::exec::ViolationReason>,
+    ) -> Self {
+        Self { error, violation }
+    }
+}
+
+impl From<TraitError> for RootfsPinError {
+    fn from(error: TraitError) -> Self {
+        Self::without_violation(error)
     }
 }
 

@@ -37,7 +37,7 @@ use super::error::{LifecycleOp, OciRuntimeError};
 use super::implicit_mounts::check_implicit_mounts;
 use super::launch::{
     BundleLock, LaunchMode, LaunchSpec, LaunchedProcess, NoProcessEvidence, ProcessLauncher,
-    RecordedCgroupOutcome, RootfsDir, StartTimeouts,
+    RecordedCgroupOutcome, RootfsDir, RootfsPinError, StartTimeouts,
 };
 use super::mountinfo_identity::{
     FsIdentity, MountinfoReadError, dir_identity_chain, fs_identity, mounts_under, parse_mountinfo,
@@ -51,8 +51,8 @@ use crate::logging::{LogEvent, LogLevel, LogLine, LogLineError, encode_json_line
 use crate::observability::{OpName, OpRecorder};
 use crate::sysctl::SysctlNamespace;
 use crate::traits::{
-    ContainerId, ContainerState, ContainerStatus, ErrorCode, GetStateRequest, StartRequest,
-    StateRecord, StateStore, TraitError, UpdateStateRequest,
+    ContainerId, ContainerState, ContainerStatus, ErrorCode, GetStateRequest, RootfsOverlayRecord,
+    StartRequest, StateRecord, StateStore, TraitError, UpdateStateRequest,
 };
 
 /// [`OpRecorder`] に記録する操作名（REPAIR-4）。
@@ -619,19 +619,12 @@ fn claim_inner_with_swap(
             },
         ));
     }
-    // overlay の rootfs を組む段は未配線（OCI-2・#5395）。空の rootfs で起動しないよう、Running への更新と launch の前に拒む。
-    if record.rootfs_overlay().is_some() {
-        return Err(TraitError::new(
-            ErrorCode::Unimplemented,
-            "rootfs overlay is not supported by start yet",
-        ));
-    }
-
     let spec = build_spec_with_swap(
         record.bundle(),
         req.id(),
         launcher,
         store.host_state_root(),
+        record.rootfs_overlay(),
         pin_swap,
     )?;
 
@@ -878,11 +871,12 @@ fn build_spec(
     launcher: &dyn ProcessLauncher,
     state_root: Option<&Path>,
 ) -> Result<LaunchSpec, TraitError> {
-    build_spec_with_swap(bundle, id, launcher, state_root, None)
+    build_spec_with_swap(bundle, id, launcher, state_root, None, None)
 }
 
 /// `build_spec`（試験用の薄い入口）の本体。start の本番経路（`claim_inner_with_swap`）が呼ぶ。
 /// `pin_swap` は rootfs の固定の直前に呼ぶ試験専用の差し込み（本番は `None`。#2623）。
+/// `overlay` は状態に記録した overlay の 3 層（OCI-2・#5395。[`reject_rootfs_overlay_after_pin`]）。
 ///
 /// 拒否と適用（SEC-1・SEC-5・CORE-5・REPAIR-3。`linux` の指定の拒否は `reject_unsupported_linux`）:
 /// - 適用済み: `process.cwd`（pivot 直後に fd 起点で適用）と、`process.user` の uid・gid・`additionalGids`（launcher が user namespace
@@ -907,6 +901,7 @@ fn build_spec_with_swap(
     id: &ContainerId,
     launcher: &dyn ProcessLauncher,
     state_root: Option<&Path>,
+    overlay: Option<&RootfsOverlayRecord>,
     pin_swap: Option<&mut dyn FnMut()>,
 ) -> Result<LaunchSpec, TraitError> {
     // destination の拒否は launcher の拒否の記録先へ残す（TOCTOU の再検証。#2594・SEC-4・OCI-4）。手順 5 の
@@ -1015,6 +1010,14 @@ fn build_spec_with_swap(
             ErrorCode::InvalidArgument,
             "the UTS namespace is required",
         ));
+    }
+    // overlay は rootfs と層を bind の検証より前に固定し、層の拒否も理由つきで監査へ届ける（OCI-2・SEC-4・#5395）。
+    if let Some(overlay) = overlay {
+        if let Some(swap) = pin_swap {
+            swap();
+        }
+        let rootfs_dir = pin_rootfs_audited(bundle, &rootfs, id, launcher)?;
+        return reject_rootfs_overlay_after_pin(bundle, &rootfs_dir, overlay, id, launcher);
     }
     // bind mount の検証は予約と fork の前に終える（失敗してもプロセスのいない Running を残さない。#1915）。
     let bind_mounts = validate_bind_mounts(&config, bundle, &rootfs, state_root, id, launcher)?;
@@ -1199,18 +1202,45 @@ fn pin_rootfs_audited(
     id: &ContainerId,
     launcher: &dyn ProcessLauncher,
 ) -> Result<RootfsDir, TraitError> {
-    RootfsDir::pin(bundle, rootfs).map_err(|err| {
-        #[cfg(target_os = "linux")]
-        if let (Some(event), Some(sink)) = (
-            err.violation().and_then(|r| r.exec_worker_audit_event()),
-            launcher.rejection_audit_sink(),
-        ) {
-            let _ = crate::audit_log::mount::deliver(event, Some(id), sink);
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (id, launcher);
-        err.into_error()
-    })
+    RootfsDir::pin(bundle, rootfs).map_err(|err| audit_rootfs_pin_error(err, id, launcher))
+}
+
+/// overlay の 3 層を固定して配置を検査し（`rootfs_overlay_pin`）、通っても `Unimplemented` で拒む（OCI-2・SEC-1・#5395）。
+///
+/// - 戻り値: 常に `Err`。層の拒否は `InvalidArgument`（理由を監査へ記録）、通ったら `Unimplemented`
+/// - 理由: launcher へ層を渡す配線（#5395 の C2）までは、空の rootfs で起動しないよう fail-closed で拒む
+fn reject_rootfs_overlay_after_pin(
+    bundle: &Path,
+    rootfs: &RootfsDir,
+    overlay: &RootfsOverlayRecord,
+    id: &ContainerId,
+    launcher: &dyn ProcessLauncher,
+) -> Result<LaunchSpec, TraitError> {
+    super::rootfs_overlay_pin::pin_rootfs_overlay(bundle, rootfs, overlay)
+        .map_err(|err| audit_rootfs_pin_error(err, id, launcher))?;
+    Err(TraitError::new(
+        ErrorCode::Unimplemented,
+        "rootfs overlay is not supported by start yet",
+    ))
+}
+
+/// 固定の失敗の理由を launcher の拒否の記録先へ層 `mount` で記録し、拒否の `TraitError` を返す（SEC-4）。
+/// 記録の成否で拒否は変えない。
+fn audit_rootfs_pin_error(
+    err: RootfsPinError,
+    id: &ContainerId,
+    launcher: &dyn ProcessLauncher,
+) -> TraitError {
+    #[cfg(target_os = "linux")]
+    if let (Some(event), Some(sink)) = (
+        err.violation().and_then(|r| r.launch_mount_audit_event()),
+        launcher.rejection_audit_sink(),
+    ) {
+        let _ = crate::audit_log::mount::deliver(event, Some(id), sink);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (id, launcher);
+    err.into_error()
 }
 
 /// `mounts[]` を検証済みの bind mount 集合へ変換する（TASK-29 追補・OCI-4・CORE-5・SEC-1・SEC-4）。
@@ -2191,33 +2221,165 @@ mod tests {
         })
     }
 
-    /// OCI-2(#5395): overlay の記録は予約・launch の前に `Unimplemented` で拒み、状態は Created のまま残る。
-    #[test]
-    fn oci2_5395_start_rejects_rootfs_overlay_record() {
-        let name = "ov-start";
-        let (_b, store) = created(name);
+    /// overlay の記録を `name` のコンテナへ足す（lower は与えたパス、upper・work は bundle 直下）。
+    #[cfg(target_os = "linux")]
+    fn with_overlay(store: &MemStateStore, name: &str, lower: &Path) -> ContainerId {
         let id = ContainerId::new(name).expect("id");
-        {
-            let mut records = store.records.lock().unwrap_or_else(|e| e.into_inner());
-            let cur = records.get(&id).expect("created").clone();
-            let ov = crate::traits::RootfsOverlayRecord::new(
-                PathBuf::from("/images/rootfs/sha256/ab/rootfs"),
-                PathBuf::from("upper"),
-                PathBuf::from("work"),
-            )
-            .expect("overlay");
-            records.insert(id.clone(), cur.with_rootfs_overlay(ov));
+        let mut records = store.records.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = records.get(&id).expect("created").clone();
+        let ov = crate::traits::RootfsOverlayRecord::new(
+            lower.to_path_buf(),
+            PathBuf::from("ov/upper"),
+            PathBuf::from("ov/work"),
+        )
+        .expect("overlay");
+        records.insert(id.clone(), cur.with_rootfs_overlay(ov));
+        id
+    }
+
+    /// overlay つきで start し、エラーと監査の理由（層 `mount`・path なし）を返す。予約・launch に進まず Created のまま残ることも確かめる。
+    #[cfg(target_os = "linux")]
+    fn start_overlay_rejected(
+        name: &str,
+        prepare: fn(&Path) -> PathBuf,
+        with_bind: bool,
+    ) -> (ErrorCode, String, Vec<String>) {
+        let (b, store) = created(name);
+        let parent = b.dir.parent().expect("parent");
+        std::fs::create_dir_all(parent.join("lower")).expect("lower");
+        if with_bind {
+            let src = parent.join(format!("{name}-src"));
+            std::fs::create_dir_all(&src).expect("src");
+            let mut cfg = valid_config();
+            cfg["mounts"] = json!([{"destination": "/mnt", "type": "bind", "source": src, "options": ["bind"]}]);
+            b.write_config(&cfg);
         }
+        let id = with_overlay(&store, name, &prepare(&b.dir));
         let launcher = RecordingLauncher::new(false);
-        let err = run(&store, &launcher, name).expect_err("must fail");
-        assert_eq!(err.code(), ErrorCode::Unimplemented);
-        assert_eq!(
-            err.message(),
-            "rootfs overlay is not supported by start yet"
+        let sink = Arc::new(crate::audit_log::mount::tests::VecSink::new(false));
+        assert!(launcher.audit.set(Arc::clone(&sink)).is_ok());
+        let err = run(&store, &launcher, name).expect_err(name);
+        let recs = sink.snapshot();
+        assert!(
+            recs.iter()
+                .all(|r| r.container_id().map(|c| c.as_str()) == Some(name)),
+            "{name}"
         );
-        assert_eq!(launcher.calls(), 0);
+        let reasons = recs
+            .iter()
+            .map(|r| match r.event() {
+                crate::audit_log::AuditEvent::Mount {
+                    path: None,
+                    reason: Some(r),
+                } => r.as_str().to_owned(),
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect();
+        assert_eq!(launcher.calls(), 0, "{name}");
         let got = store.get(&GetStateRequest::new(id)).expect("stored");
-        assert_eq!(got.status().state(), ContainerState::Created);
+        assert_eq!(got.status().state(), ContainerState::Created, "{name}");
+        (err.code(), err.message().to_owned(), reasons)
+    }
+
+    /// 正しい配置（lower は bundle の兄弟、upper・work は bundle の中）を作り、lower を返す。
+    #[cfg(target_os = "linux")]
+    fn good_layers(b: &Path) -> PathBuf {
+        std::fs::create_dir_all(b.join("ov/upper")).expect("upper");
+        std::fs::create_dir_all(b.join("ov/work")).expect("work");
+        b.parent().expect("parent").join("lower")
+    }
+
+    /// OCI-2(#5395): 層の固定に通った overlay は、配線までの間 `Unimplemented` で拒む（監査なし・launch なし・Created のまま）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oci2_5395_start_rejects_rootfs_overlay_after_pin() {
+        for (name, with_bind) in [("ov-start", false), ("ov-start-bind", true)] {
+            assert_eq!(
+                start_overlay_rejected(name, good_layers, with_bind),
+                (
+                    ErrorCode::Unimplemented,
+                    "rootfs overlay is not supported by start yet".to_owned(),
+                    Vec::<String>::new()
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    /// OCI-2・SEC-1・SEC-4(#5395): 層が symlink・ぶら下がりリンク・重なり・不在なら、bind の有無によらず
+    /// 予約・launch の前に `InvalidArgument` で拒み、理由を 1 件だけ監査へ記録する。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oci2_5395_start_rejects_tampered_overlay_layers() {
+        let symlink = "rootfs overlay layer must be a directory reachable without symlinks";
+        let overlap = "rootfs overlay layers must not overlap";
+        type Case = (
+            &'static str,
+            fn(&Path) -> PathBuf,
+            &'static str,
+            &'static str,
+        );
+        let cases: [Case; 4] = [
+            (
+                "ov-sym",
+                |b| {
+                    let lower = good_layers(b);
+                    std::fs::remove_dir(b.join("ov/upper")).expect("rm upper");
+                    std::fs::create_dir_all(b.join("real")).expect("real");
+                    std::os::unix::fs::symlink(b.join("real"), b.join("ov/upper")).expect("link");
+                    lower
+                },
+                symlink,
+                "path_symlink_or_not_directory",
+            ),
+            (
+                "ov-dangling",
+                |b| {
+                    good_layers(b);
+                    let link = b.parent().expect("parent").join("dangling");
+                    std::os::unix::fs::symlink(b.join("no-such"), &link).expect("link");
+                    link
+                },
+                symlink,
+                "path_symlink_or_not_directory",
+            ),
+            (
+                "ov-missing",
+                |b| {
+                    good_layers(b);
+                    b.join("no-such-lower")
+                },
+                symlink,
+                "path_missing",
+            ),
+            (
+                "ov-lower-rootfs",
+                |b| {
+                    good_layers(b);
+                    b.join("rootfs")
+                },
+                overlap,
+                "rootfs_overlay_layers_overlap",
+            ),
+        ];
+        for (name, prepare, want, reason) in cases {
+            for with_bind in [false, true] {
+                let label = format!("{name}-{with_bind}");
+                assert_eq!(
+                    start_overlay_rejected(
+                        if with_bind { &label } else { name },
+                        prepare,
+                        with_bind
+                    ),
+                    (
+                        ErrorCode::InvalidArgument,
+                        want.to_owned(),
+                        vec![reason.to_owned()]
+                    ),
+                    "{label}"
+                );
+            }
+        }
     }
 
     /// CRI-2・CORE-3・SEC-1(#4820): 要求に pid の TARGET があり launcher に無ければ、予約・launch の前に拒否する。

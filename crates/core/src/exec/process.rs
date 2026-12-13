@@ -2803,8 +2803,8 @@ pub(crate) struct PrePivotSetup<'a> {
     pub(crate) pinned_rootfs: Option<BorrowedFd<'a>>,
     /// 共有下位層の overlay（OCI-2・#5395）。あれば establish の後・`prepare_rootfs` の前に `pinned_rootfs` の宛先へ
     /// 載せ、`verify_pinned` の基準を載せた top に替える。`pinned_rootfs` が無ければ組まずに拒否する。
-    /// 未配線: 本番の構築元（launcher）はまだ常に `None` を渡し、start は overlay の記録を拒む。値を渡す配線と、
-    /// 実 launch で書き込みが upper に入ることの結合試験は start の配線（#5395 の単位 4c-3）で入れる。
+    /// 未配線: 本番の構築元（launcher）はまだ常に `None` を渡し、start は overlay の記録を拒む（配線は #5395 の単位 4c-3）。
+    /// 実マウントでの照合は `tests/rootfs_overlay_mount.rs`。
     pub(crate) rootfs_overlay: Option<RootfsOverlaySetup<'a>>,
     /// pivot 前段の結果を親へ返す状態 pipe の書き込み側（#1815。`launch_status` の形式）。あれば `run_child_then` が
     /// 成功（`P`）または失敗（`F ...`）を 1 行書く。`None` なら何も返さない（従来どおり）。子はここ以外で sink に
@@ -3993,6 +3993,74 @@ where
                 root_readonly: false,
                 pinned_rootfs: None,
                 rootfs_overlay: None,
+                config_paths: ConfigPaths::NONE,
+                status: None,
+                joined_pid_ns: None,
+                pod_shm: None,
+            };
+            let result = run_child_then(
+                rootfs,
+                Some(setup),
+                stages,
+                false,
+                |isolation, _report, _evidence, _pty| {
+                    isolation.verify_caller(IsolationStage::Exec)?;
+                    probe();
+                    Ok(())
+                },
+            );
+            match result {
+                Ok(()) => 0,
+                Err(err) => {
+                    let _ = writeln!(std::io::stderr(), "fandhe-container: {err}");
+                    exit_code_for(&err)
+                }
+            }
+        },
+        EXIT_SETUP_FAILED,
+    )
+    .map_err(|e| ExecError::from_sys(e, IsolationStage::Spawn, "fork"))?;
+    Ok(ContainerChild::new(pid))
+}
+
+/// [`spawn_container_probe_with_devices`] に共有下位層の overlay（[`PrePivotSetup::rootfs_overlay`]）を足した版。
+/// 結合試験 `tests/rootfs_overlay_mount.rs` 専用（OCI-2・SEC-1・#5395）。fork の前に `rootfs`（空の宛先）と 3 層を
+/// 固定し、子は本番と同じ順（establish → overlay → `prepare_rootfs` → top との `verify_pinned` → pivot）で組んでから
+/// `probe` を実行する。制限適用証跡の例外・契約は [`spawn_container_probe`] と同じ（REPAIR-3）。
+#[cfg(feature = "escape-probe")]
+#[doc(hidden)]
+pub fn spawn_container_probe_with_rootfs_overlay<F>(
+    rootfs: &Path,
+    stages: StagePipeline,
+    devices: DevptsGidSource<'_>,
+    [lower, upper, work]: [&Path; 3],
+    probe: F,
+) -> Result<ContainerChild, ExecError>
+where
+    F: FnOnce(),
+{
+    let pin = |p: &Path| super::pin_rootfs(p).map(|pinned| pinned.dir);
+    let (target_fd, lower_fd, upper_fd, work_fd) =
+        (pin(rootfs)?, pin(lower)?, pin(upper)?, pin(work)?);
+    let pid = sys::fork_single_threaded(
+        move || {
+            let setup = PrePivotSetup {
+                sysctls: None,
+                devices,
+                tmpfs: None,
+                inject: None,
+                etc_files: None,
+                binds: None,
+                sysfs: None,
+                working_dir: None,
+                root_readonly: false,
+                pinned_rootfs: Some(target_fd.as_fd()),
+                rootfs_overlay: Some(RootfsOverlaySetup {
+                    layers: OverlayLayerPaths { lower, upper, work },
+                    lower: lower_fd.as_fd(),
+                    upper: upper_fd.as_fd(),
+                    work: work_fd.as_fd(),
+                }),
                 config_paths: ConfigPaths::NONE,
                 status: None,
                 joined_pid_ns: None,

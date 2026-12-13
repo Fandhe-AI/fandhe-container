@@ -31,6 +31,8 @@ pub fn resolve_extract_identity() -> Result<ExtractIdentity, CriError> {
 
 /// [`resolve_extract_identity`] の `/proc/self/status` の内容だけを差し替えた版（試験専用 feature
 /// `rootful-test-support`。uid 0 の拒否 SEC-5 を非 root で通すため）。
+/// - 前提: 呼ぶ supervisor の入口は `start-status-test-support` の下にある。`crates/plugin-cri/Cargo.toml` の
+///   `rootful-test-support` がその feature を有効にするため、feature の統一に頼らず単独のビルドでも解決する
 #[cfg(all(target_os = "linux", feature = "rootful-test-support"))]
 pub fn resolve_extract_identity_with_status(
     status_text: &str,

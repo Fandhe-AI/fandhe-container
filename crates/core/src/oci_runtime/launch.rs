@@ -594,7 +594,7 @@ impl LaunchSpec {
 
     /// 固定済みの overlay の 3 層を載せる（`start` と launcher の試験が呼ぶ。#5395）。
     #[cfg_attr(
-        not(all(test, target_os = "linux")),
+        not(any(all(test, target_os = "linux"), feature = "exec-test-support")),
         expect(
             dead_code,
             reason = "start が overlay を載せるのは 4c-3 の次の PR（#5395）"
@@ -603,6 +603,23 @@ impl LaunchSpec {
     pub(super) fn with_rootfs_overlay(mut self, pins: Option<RootfsOverlayPins>) -> Self {
         self.rootfs_overlay = pins;
         self
+    }
+
+    /// 試験専用: `bundle` 配下の upper・work と `record` の lower を固定して載せる（SUP-3・OCI-2・#5395）。
+    ///
+    /// supervisor の restart の試験が overlay の仕様を作る差し込み口。`exec-test-support` の下だけにあり、
+    /// この feature のリリースビルドは lib.rs の `compile_error!` が止める。固定の規則と失敗は start と同じで、
+    /// Linux 以外は `Unimplemented`。
+    #[cfg(feature = "exec-test-support")]
+    #[doc(hidden)]
+    pub fn with_rootfs_overlay_for_test(
+        self,
+        bundle: &Path,
+        record: &crate::traits::RootfsOverlayRecord,
+    ) -> Result<Self, TraitError> {
+        let pins = super::rootfs_overlay_pin::pin_rootfs_overlay(bundle, &self.rootfs_dir, record)
+            .map_err(RootfsPinError::into_error)?;
+        Ok(self.with_rootfs_overlay(Some(pins)))
     }
 
     /// overlay の 3 層（無ければ通常の rootfs。OCI-2・#5395）。

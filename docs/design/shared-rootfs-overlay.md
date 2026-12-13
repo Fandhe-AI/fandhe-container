@@ -207,7 +207,9 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - 次の 2 つは overlay との併用を、予約と launch の前に拒む（後続の本で外す）
   - `mounts[]` の bind（暗黙の `/proc`・`/dev` 系を除く）: `InvalidArgument`・監査の理由 `rootfs_overlay_with_bind_mounts`。
     bind の先の検証は rootfs の下段（空のディレクトリ）を見ており、overlay の top で解決する配線が無いため。
-    拒んでいる間は、コンテナの書き込みをホストから見る手段が上位層の読み取りだけになる
+    拒んでいる間は、コンテナの書き込みをホストから見る手段が上位層の読み取りだけになる。
+    拒否の前に元の検査は通す。固定した lower・upper・work と同一・祖先・子孫の元（symlink 経由を含む）は
+    `ForbiddenSource` で拒み、層は固定時の鎖を持つ保護ルートとして bind の集合へ載る（適用の段の照合は後続の本）
   - restart（supervisor の restart ポリシーが `No` 以外・再 launch）: `FailedPrecondition`。
     前の overlay の superblock が残ったまま同じ upper・work を使い回す安全性を確かめていないため（上の「restart の窓」）。ポリシーは start の入口で拒み、最初の終了の後に失敗させない。
     監査の記録は無く、エラーのメッセージだけを返す

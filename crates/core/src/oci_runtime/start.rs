@@ -45,6 +45,7 @@ use super::mountinfo_identity::{
 };
 use super::namespace_join::{NamespaceJoin, NetnsJoinTarget, PinnedNetnsJoin};
 use super::network_mode::{EffectiveNetwork, reconcile_network};
+use super::rootfs_overlay_pin::RootfsOverlayPins;
 use super::sysfs_mount::{SysfsMountSpec, audit_sysfs_mount_error};
 use super::working_dir::ContainerWorkingDir;
 use crate::logging::{LogEvent, LogLevel, LogLine, LogLineError, encode_json_line};
@@ -1026,16 +1027,20 @@ fn build_spec_with_swap(
         None => None,
     };
     // bind mount の検証は予約と fork の前に終える（失敗してもプロセスのいない Running を残さない。#1915）。
-    // overlay では元の照合が rootfs の下段を見てしまうため、字句の変換だけで併用を先に拒む（OCI-2・SEC-4・#5395）。
-    let bind_mounts = if overlay_pinned.is_some() {
-        let set = parse_bind_mounts(&config, id, launcher)?;
-        if !set.is_empty() {
-            return Err(reject_rootfs_overlay_with_bind_mounts(id, launcher));
-        }
-        set
-    } else {
-        validate_bind_mounts(&config, bundle, &rootfs, state_root, id, launcher)?
-    };
+    // overlay では固定した層も保護して検証してから、適用の段が未対応の併用を拒む（OCI-2・SEC-4・#5395）。
+    let overlay_layers = overlay_pinned.as_ref().map(|(_, pins)| pins);
+    let bind_mounts = validate_bind_mounts(
+        &config,
+        bundle,
+        &rootfs,
+        state_root,
+        overlay_layers,
+        id,
+        launcher,
+    )?;
+    if overlay_layers.is_some() && !bind_mounts.is_empty() {
+        return Err(reject_rootfs_overlay_with_bind_mounts(id, launcher));
+    }
     // `/sys` の sysfs（#2020）。拒否は bind と同じく launcher の監査 sink へ記録する（記録の成否は結果を変えない）。
     let sysfs = SysfsMountSpec::from_mounts(config.mounts()).map_err(|err| {
         let (code, message) = (err.code(), err.message());
@@ -1317,11 +1322,15 @@ fn parse_bind_mounts(
 /// 暗黙の供給済み項目（A-2）を受けるのは、launcher が `ProcessLauncher::implicit_mount_supply` で供給を示す場合のみ（launch の
 /// Landlock の規則生成も読み飛ばす）。許可表に無い種類（`/dev/mqueue`・`/sys/fs/cgroup`・tmpfs 等）は拒否する。
 /// `ro` の bind は root が書き込み可能でも受ける（Landlock のルール生成へ検証済みの集合を渡す）。
+///
+/// `overlay` の固定済みの層（lower・upper・work）は状態ルートと同じく、元が同一・祖先・子孫なら拒み、実体と鎖を
+/// 集合へ載せる（OCI-2・SEC-1・#5395）。層のパスは symlink を含まない固定時の値で、`canonicalize` しない。
 fn validate_bind_mounts(
     config: &OciConfig,
     bundle: &Path,
     rootfs: &Path,
     state_root: Option<&Path>,
+    overlay: Option<&RootfsOverlayPins>,
     id: &ContainerId,
     launcher: &dyn ProcessLauncher,
 ) -> Result<BindMountSet, TraitError> {
@@ -1366,10 +1375,30 @@ fn validate_bind_mounts(
             "the state store root cannot be compared with bind mount sources",
         ));
     };
-    set.check_against_protected_trees(&[state_lex.as_str()])
+    // overlay の層の絶対パス（固定時の値。symlink を含まないため字句と実体の両方の照合に使う）。
+    let layers = overlay.map(RootfsOverlayPins::layer_identities);
+    let mut layer_paths = Vec::with_capacity(3);
+    for (path, _, _) in layers.iter().flatten() {
+        let Some(lex) = lexical_abs(path) else {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "the rootfs overlay layers cannot be compared with bind mount sources",
+            ));
+        };
+        layer_paths.push(lex);
+    }
+    let trees = |first: &str| -> Vec<String> {
+        std::iter::once(first.to_owned())
+            .chain(layer_paths.iter().cloned())
+            .collect()
+    };
+    let lex_trees = trees(&state_lex);
+    set.check_against_protected_trees(&lex_trees.iter().map(String::as_str).collect::<Vec<_>>())
         .map_err(reject)?;
-    // symlink 経由で状態ルートへ到達する元を、実体のパスで検出する（存在しない元は適用の段が拒否する）。
-    set.check_resolved_sources_against_protected_trees(&[state_real.as_str()], |src| {
+    // symlink 経由で状態ルート・層へ到達する元を、実体のパスで検出する（存在しない元は適用の段が拒否する）。
+    let real_trees = trees(&state_real);
+    let real_trees: Vec<&str> = real_trees.iter().map(String::as_str).collect();
+    set.check_resolved_sources_against_protected_trees(&real_trees, |src| {
         std::fs::canonicalize(src)
             .ok()
             .and_then(|p| lexical_abs(&p))
@@ -1436,6 +1465,21 @@ fn validate_bind_mounts(
         ));
         contained.push(identity);
     }
+    // 層は固定した fd の mount ID で実体を求め、固定時の鎖を付けて保護する。求められなければ fail-closed。
+    let mut layer_ids = Vec::with_capacity(3);
+    for ((_, chain, mnt), real) in layers.iter().flatten().zip(&layer_paths) {
+        let Some(identity) = mnt.and_then(|mnt| fs_identity(&mounts, mnt, real)) else {
+            return Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "the rootfs overlay layers are not found in mountinfo",
+            ));
+        };
+        roots.push(
+            ProtectedFsRoot::new(identity.dev.clone(), identity.path.clone(), false)
+                .with_inode_chain(real.clone(), chain.to_vec()),
+        );
+        layer_ids.push(identity);
+    }
     set.check_sources_with(|spec| {
         let Some(real) = std::fs::canonicalize(spec.source())
             .ok()
@@ -1451,6 +1495,9 @@ fn validate_bind_mounts(
         // 状態ルート自身と配下の子マウントのいずれかに到達する元は拒否する（適用の段と同じ照合を fork 前に行う）。
         // 元のマウントを特定できないときは fail-closed（到達するものとして拒否）。
         source_reaches_protected(&mounts, mnt, &real, spec.recursive(), &state_id, &children)
+            || layer_ids.iter().any(|layer| {
+                source_reaches_protected(&mounts, mnt, &real, spec.recursive(), layer, &[])
+            })
             || contained.iter().any(|target| {
                 source_contains(&mounts, mnt, &real, spec.recursive(), target).unwrap_or(true)
             })
@@ -2287,9 +2334,12 @@ mod tests {
         prepare: fn(&Path) -> PathBuf,
         with_bind: bool,
     ) -> (ErrorCode, String, Vec<String>) {
-        let (b, store) = created(name);
+        let (b, mut store) = created(name);
         let parent = b.dir.parent().expect("parent");
         std::fs::create_dir_all(parent.join("lower")).expect("lower");
+        // 既定の状態ルート（`temp_dir()`）は scratch の祖先で、元が状態ルートの検査で拒まれるため兄弟へ替える。
+        store.state_root = parent.join("state");
+        std::fs::create_dir_all(&store.state_root).expect("state");
         if with_bind {
             let src = parent.join(format!("{name}-src"));
             std::fs::create_dir_all(&src).expect("src");
@@ -2374,6 +2424,90 @@ mod tests {
                 "bind mounts cannot be combined with a rootfs overlay yet".to_owned(),
                 vec!["rootfs_overlay_with_bind_mounts".to_owned()]
             )
+        );
+    }
+
+    /// OCI-2・SEC-1(#5395): 固定した 3 層は、層のパスと固定時の鎖を持つ保護ルートとして bind の集合へ載る
+    /// （適用の段が inode と mountinfo で照合する。containment ではなく同一・祖先・子孫を拒む形）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oci2_sec1_5395_validate_bind_mounts_carries_overlay_layers() {
+        use std::os::unix::fs::MetadataExt;
+        let name = "ov-validate";
+        let (b, _store) = created(name);
+        let parent = b.dir.parent().expect("parent");
+        let lower = good_layers(&b.dir);
+        let (src, state) = (
+            parent.join("ov-validate-src"),
+            parent.join("ov-validate-state"),
+        );
+        for d in [&lower, &src, &state] {
+            std::fs::create_dir_all(d).expect("dir");
+        }
+        let mut cfg = valid_config();
+        cfg["mounts"] =
+            json!([{"destination": "/mnt", "type": "bind", "source": src, "options": ["bind"]}]);
+        b.write_config(&cfg);
+        let bytes = std::fs::read(b.dir.join("config.json")).expect("read");
+        let config = super::super::config::parse_config_bytes(&bytes).expect("parse");
+        let id = ContainerId::new(name).expect("id");
+        let launcher = RecordingLauncher::new(false);
+        let rootfs = b.dir.join("rootfs");
+        let rootfs_dir =
+            pin_rootfs_audited(&b.dir, &rootfs, &id, launcher.as_ref()).expect("rootfs");
+        let record = crate::traits::RootfsOverlayRecord::new(
+            lower.clone(),
+            PathBuf::from("ov/upper"),
+            PathBuf::from("ov/work"),
+        )
+        .expect("overlay");
+        let pins =
+            super::super::rootfs_overlay_pin::pin_rootfs_overlay(&b.dir, &rootfs_dir, &record)
+                .expect("pins");
+        let set = validate_bind_mounts(
+            &config,
+            &b.dir,
+            &rootfs,
+            Some(&state),
+            Some(&pins),
+            &id,
+            launcher.as_ref(),
+        )
+        .expect("validate");
+        let mountinfo =
+            read_mountinfo_bounded("/proc/thread-self/mountinfo").expect("read mountinfo");
+        let mounts = parse_mountinfo(&mountinfo).expect("parse mountinfo");
+        let layers: Vec<_> = set
+            .protected_roots()
+            .iter()
+            // 先頭は状態ルート（鎖つき）、rootfs・bundle は鎖を持たない containment。
+            .skip(1)
+            .filter(|r| r.chain_path().is_some())
+            .map(|r| {
+                let path = PathBuf::from(r.chain_path().expect("path"));
+                let meta = std::fs::metadata(&path).expect("meta");
+                // 鎖と実体は、固定した fd ではなくパスから求め直した値と一致する（取り違えの検出）。
+                let (chain, mnt) =
+                    super::super::mountinfo_identity::dir_identity_chain_with_mnt_id(
+                        r.chain_path().expect("path"),
+                    )
+                    .expect("chain");
+                assert_eq!(r.inode_chain(), chain.as_slice(), "{path:?}");
+                assert_eq!(chain.first(), Some(&(meta.dev(), meta.ino())), "{path:?}");
+                let identity =
+                    fs_identity(&mounts, mnt, r.chain_path().expect("path")).expect("identity");
+                assert_eq!(
+                    (r.dev(), r.path()),
+                    (identity.dev.as_str(), identity.path.as_str())
+                );
+                assert!(!r.has_hard_linked_files(), "{path:?}");
+                assert!(!r.is_containment_only(), "{path:?}");
+                path
+            })
+            .collect();
+        assert_eq!(
+            layers,
+            [lower, b.dir.join("ov/upper"), b.dir.join("ov/work")]
         );
     }
 

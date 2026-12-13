@@ -75,7 +75,7 @@ impl TmpDir {
         std::fs::write(
             b.join("config.json"),
             format!(
-                r#"{{"ociVersion":"1.2.0","root":{{"path":"{root_path}"}},"process":{{"user":{{"uid":0,"gid":0}},"args":["/bin/echo","it"],"cwd":"/"}},"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"user"}}]}}}}"#
+                r#"{{"ociVersion":"1.2.0","root":{{"path":"{root_path}"}},"process":{{"user":{{"uid":0,"gid":0}},"args":["/bin/echo","it"],"cwd":"/"}},"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"user"}},{{"type":"ipc"}},{{"type":"uts"}}]}}}}"#
             ),
         )
         .expect("config");
@@ -410,12 +410,11 @@ fn oci2_5395_invalid_root_path_and_existing_rootfs_are_rejected() {
 struct CountingLauncher(AtomicUsize);
 
 impl ProcessLauncher for CountingLauncher {
-    fn launch(
-        &self,
-        _s: &LaunchSpec,
-        _t: Duration,
-    ) -> Result<Box<dyn LaunchedProcess>, TraitError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+    fn launch(&self, s: &LaunchSpec, _t: Duration) -> Result<Box<dyn LaunchedProcess>, TraitError> {
+        // overlay の層の固定が載った launch だけを数える。
+        if s.rootfs_overlay().is_some() {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
         Err(TraitError::new(
             ErrorCode::Internal,
             "launch is not expected",
@@ -423,9 +422,9 @@ impl ProcessLauncher for CountingLauncher {
     }
 }
 
-/// OCI-2・OCI-5・#5395: overlay の記録を core の start は起動せずに `UNIMPLEMENTED` で拒む（launch は 0 回）。
+/// OCI-2・OCI-5・#5395: overlay の記録は core の start が層を固定して launch へ渡す（固定つきの launch が 1 回）。
 #[test]
-fn oci2_oci5_5395_start_rejects_overlay_record_without_launch() {
+fn oci2_oci5_5395_start_passes_pinned_overlay_to_launch() {
     let env = Env::new("start");
     let seeded = seed(&env.images, "p1");
     let bundle = env.base.bundle("b", "rootfs");
@@ -446,9 +445,9 @@ fn oci2_oci5_5395_start_rejects_overlay_record_without_launch() {
         &StartRequest::new(id("c1")),
         &StartTimeouts::default(),
     )
-    .expect_err("start must refuse");
-    assert_eq!(err.code(), ErrorCode::Unimplemented);
-    assert_eq!(counting.0.load(Ordering::SeqCst), 0);
+    .expect_err("the counting launcher fails");
+    assert_eq!(err.code(), ErrorCode::Internal, "{err:?}");
+    assert_eq!(counting.0.load(Ordering::SeqCst), 1);
 }
 
 /// OCI-2・#5395: core より前の失敗（層の blob の検証）では bundle に何も作らない。

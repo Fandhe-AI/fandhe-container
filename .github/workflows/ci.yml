@@ -2606,7 +2606,8 @@ jobs:
           }
           code='[A-Z][A-Za-z]+'
           # 二者択一（rslave-bind・p2/r3/r4 の start refused）と root 専用の行は select に入れない。
-          # --min は導出件数の見込み（A 31〔W-net を #2875、W-shm を #4822、DV の 2 行を #4888、W-uts を #4609、OV を #5395 で追加。実測は CI の --summary で確認〕・
+          # --min は導出件数の見込み（A 31〔W-net を #2875、W-shm を #4822、DV の 2 行を #4888、W-uts を #4609、
+          # OV を #5395 で追加。実測は CI の --summary で確認〕・
           # B 9・C 2・D 2・E 1）で、select の書き損じによる取りこぼしを防ぐ。
           # 定数の出典は production_launcher.rs の const（HOSTNAME・BIND_DEST・LO_TMPFS_DEST・WANT・EXIT_CODE）と scenario_k の配列。
           # A: 位置プレースホルダの無い行（最終行・正常系・説明行）。rslave-bind は到達だけを --require で照合する

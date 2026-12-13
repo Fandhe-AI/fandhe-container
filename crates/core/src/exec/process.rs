@@ -115,6 +115,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::audit_log::AuditedRejection;
+use crate::launch_isolation::RootIdentity;
 use crate::rlimits::{Rlimit, Rlimits};
 use crate::sys::{self, SealedReadOnlyCopy, Signal, SysError};
 use crate::traits::types::ErrorCode;
@@ -125,6 +126,7 @@ use super::interpreter::reject_runtime_interpreter;
 use super::launch_status::{
     ExecPhaseStep, PrePivotFailure, PrePivotStep, report_exec_failure, report_exec_ready,
     report_exec_returned, report_failure, report_mount_identities, report_ready,
+    report_root_identity,
 };
 use super::masked_paths;
 use super::overlay_rootfs::{OverlayLayerPaths, OverlayPins, mount_overlay_rootfs};
@@ -3631,6 +3633,7 @@ fn run_child_then<T>(
     ) -> Result<T, ExecError>,
 ) -> Result<T, ExecError> {
     let status = setup.and_then(|s| s.status);
+    let overlay_root = setup.is_some_and(|s| s.rootfs_overlay.is_some());
     let ops = RealPrePivotOps::default();
     // 端末つき起動なら、ステージ列の前(pre-stage)に init の pty を割り当てて `/dev/console` へ bind する(#4071)。
     let console = terminal_console.then(|| ConsoleRequest {
@@ -3666,6 +3669,10 @@ fn run_child_then<T>(
     // 重ねられたマウントを検出する元。SEC-1・SEC-4・#3201）。書けなければ先へ進まない（fail-closed）。
     if let Some(status) = status {
         report_mount_identities(status, &stages.mount_identity_report())?;
+        // overlay の rootfs は pivot 後の `/` の識別子も返す（exec の root の照合の元。親が mountinfo で照合する。#5467）。
+        if overlay_root {
+            report_root_identity(status, pivoted_root_identity()?)?;
+        }
     }
     let mut terminal_ran = false;
     let result = stages.run_then(|_stage_report, _capability_report, evidence| {
@@ -3683,6 +3690,20 @@ fn run_child_then<T>(
         report_exec_failure_best_effort(status, ExecPhaseStep::Landlock, err);
     }
     result
+}
+
+/// pivot 後の `/` の `(st_dev, st_ino)`（OCI-2・SUP-6・#5467）。調べられなければ失敗（fail-closed）。
+fn pivoted_root_identity() -> Result<RootIdentity, ExecError> {
+    sys::open_dir_path_follow(c"/")
+        .ok()
+        .and_then(|fd| RootIdentity::of_dir_fd(fd.as_fd()))
+        .ok_or_else(|| {
+            ExecError::new(
+                ErrorCode::Internal,
+                IsolationStage::Spawn,
+                "cannot inspect the pivoted root",
+            )
+        })
 }
 
 /// 結合試験専用: exec の代わりに任意の攻撃プローブを実行する子を fork する（SEC-2・TASK-42.1・#199）。
@@ -4027,6 +4048,7 @@ where
 /// 結合試験 `tests/rootfs_overlay_mount.rs` 専用（OCI-2・SEC-1・#5395）。fork の前に `rootfs`（空の宛先）と 3 層を
 /// 固定し、子は本番と同じ順（establish → overlay → `prepare_rootfs` → top との `verify_pinned` → pivot）で組んでから
 /// `probe` を実行する。制限適用証跡の例外・契約は [`spawn_container_probe`] と同じ（REPAIR-3）。
+/// `status` を渡すと本番と同じく `P`・識別子のブロック・pivot 後の `/` の `T` を書く（#5467）。
 #[cfg(feature = "escape-probe")]
 #[doc(hidden)]
 pub fn spawn_container_probe_with_rootfs_overlay<F>(
@@ -4034,6 +4056,7 @@ pub fn spawn_container_probe_with_rootfs_overlay<F>(
     stages: StagePipeline,
     devices: DevptsGidSource<'_>,
     [lower, upper, work]: [&Path; 3],
+    status: Option<&std::fs::File>,
     probe: F,
 ) -> Result<ContainerChild, ExecError>
 where
@@ -4062,7 +4085,7 @@ where
                     work: work_fd.as_fd(),
                 }),
                 config_paths: ConfigPaths::NONE,
-                status: None,
+                status,
                 joined_pid_ns: None,
                 pod_shm: None,
             };

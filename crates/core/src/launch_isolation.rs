@@ -776,6 +776,14 @@ impl LaunchIsolationRecord {
         self.root
     }
 
+    /// `/` の識別子を差し替える（OCI-2・SUP-6）。overlay の rootfs で、起動後に照合済みの pivot 後の `/` を
+    /// launcher が渡す（照合は `exec::launch_status::verify_overlay_root`）。
+    #[must_use]
+    pub fn with_root(mut self, root: RootIdentity) -> Self {
+        self.root = root;
+        self
+    }
+
     /// 適用した Landlock の記録。
     pub fn landlock(&self) -> &RecordedLandlock {
         &self.landlock

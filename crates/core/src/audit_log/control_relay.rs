@@ -94,14 +94,23 @@ const TAG_MOUNT_REASON: u8 = 0x85;
 /// 理由つき mount の枠の固定の追加部の長さ（理由の添字 1 ＋ `MOUNT_EXTRA_LEN`）。
 const MOUNT_REASON_EXTRA_LEN: usize = 1 + MOUNT_EXTRA_LEN;
 
-/// 理由つき mount で運べる理由（枠の添字）の閉じた表（Linux。理由の型が Linux 限定の exec にある）。start の作業スレッド（複数スレッド）が出す
-/// rootfs の固定（`RootfsDir::pin`）の検証後の差し替えの 2 理由だけ（SEC-4・SEC-1・#2623）。
+/// 理由つき mount で運べる理由（枠の添字）の閉じた表（Linux。理由の型が Linux 限定の exec にある）。
+/// - 先頭 2 つ: start の作業スレッド（複数スレッド）が出す rootfs の固定（`RootfsDir::pin`）の検証後の差し替え（SEC-4・SEC-1・#2623）
+/// - 続く 7 つ: overlay の組み立ての拒否（`ViolationReason::ROOTFS_OVERLAY_REASONS`。OCI-2・SEC-4・#5395）
+///
 /// 理由トークンは静的文字列の開いた語彙のため、復号側はこの表から静的トークンを引き直す。
-/// 増やすときは表と試験を同時に更新する。
+/// 添字が枠に載るので、並びを変えず末尾に足す。増やすときは表と試験を同時に更新する。
 #[cfg(target_os = "linux")]
-const MOUNT_REASONS: [crate::exec::ViolationReason; 2] = [
+const MOUNT_REASONS: [crate::exec::ViolationReason; 9] = [
     crate::exec::ViolationReason::PathSymlinkOrNotDirectory,
     crate::exec::ViolationReason::PathMissing,
+    crate::exec::ViolationReason::RootfsOverlayLayerChanged,
+    crate::exec::ViolationReason::RootfsOverlayUpperOnOverlayfs,
+    crate::exec::ViolationReason::RootfsOverlayUpperNoUserXattr,
+    crate::exec::ViolationReason::RootfsOverlayWorkNotEmpty,
+    crate::exec::ViolationReason::RootfsOverlayLayerFlagsUntrusted,
+    crate::exec::ViolationReason::RootfsOverlayReadOnly,
+    crate::exec::ViolationReason::RootfsOverlayTopMismatch,
 ];
 
 /// plugin_peer で運べる拒否理由（枠の添字）。`Unknown` も運ぶ（落とさず記録する）。
@@ -1394,12 +1403,14 @@ mod tests {
         assert!(decode(&frame).is_some());
     }
 
-    /// 表の一貫性: 各理由は exec worker の写像でパスなしの理由つき Mount になる（start の記録と同じ写像）。
+    /// 表の一貫性: 各理由はマウント層の写像（launch の記録と同じ）でパスなしの理由つき Mount になる。
+    /// rootfs の固定の 2 理由は start の記録（exec worker の写像）とも一致し、overlay の理由は全部が表にある。
     #[test]
     #[cfg(target_os = "linux")]
-    fn sec4_2623_reason_table_matches_exec_worker_mapping() {
+    fn sec4_2623_reason_table_matches_mount_layer_mapping() {
+        use crate::exec::ViolationReason as R;
         for r in MOUNT_REASONS {
-            match r.exec_worker_audit_event() {
+            match r.launch_mount_audit_event() {
                 Some(AuditEvent::Mount {
                     path: None,
                     reason: Some(x),
@@ -1407,6 +1418,10 @@ mod tests {
                 other => panic!("unexpected: {other:?}"),
             }
         }
+        for r in [R::PathSymlinkOrNotDirectory, R::PathMissing] {
+            assert_eq!(r.exec_worker_audit_event(), r.launch_mount_audit_event());
+        }
+        assert_eq!(MOUNT_REASONS[2..], R::ROOTFS_OVERLAY_REASONS);
     }
 
     fn seccomp_sample(nr: i32, arch: u32, id: Option<&str>) -> AuditRecord {

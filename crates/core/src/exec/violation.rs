@@ -319,6 +319,20 @@ pub enum ViolationReason {
     /// pod の `/dev/shm` の素性・tmpfs 種別・属性が固定時と食い違う（段 `mount_tmpfs` の pod shm の複製と載せた後の再照合。
     /// 末尾に足す。CRI-2・CORE-3・SEC-1・SEC-4・#4822）。
     PodShmIdentityMismatch,
+    /// overlay の層か宛先が、検証で固定した fd と素性（`(st_dev, st_ino)`）で食い違う（検証後のすり替え。OCI-2・SEC-4・#5395）。
+    RootfsOverlayLayerChanged,
+    /// overlay の upper が overlayfs 上にある（OCI-2・SEC-4・#5395）。
+    RootfsOverlayUpperOnOverlayfs,
+    /// overlay の upper の FS が `user.*` xattr を書けない（OCI-2・SEC-4・#5395）。
+    RootfsOverlayUpperNoUserXattr,
+    /// overlay の work が空でも、カーネルの `work` だけでもない（OCI-2・SEC-4・#5395）。
+    RootfsOverlayWorkNotEmpty,
+    /// overlay の lower・upper のマウント属性を信頼できない（OCI-2・SEC-4・#5395）。
+    RootfsOverlayLayerFlagsUntrusted,
+    /// 載せた overlay が読み取り専用になった（work に `work/` を作れなかった。OCI-2・SEC-4・#5395）。
+    RootfsOverlayReadOnly,
+    /// 載せた後の rootfs が、作った overlay でないか、求めた属性を持たない（OCI-2・SEC-4・#5395）。
+    RootfsOverlayTopMismatch,
 }
 
 impl ViolationReason {
@@ -465,7 +479,7 @@ impl ViolationReason {
     ///
     /// 手書きの理由リストを別に持たず、種別（[`Self::kind`]）で絞って使う（[`Self::from_launch_token`]）。
     /// 足し忘れは単体テスト（`ALL` の件数が `as_str` の分岐数と一致すること）が検出する。
-    pub(super) const ALL: [ViolationReason; 71] = [
+    pub(super) const ALL: [ViolationReason; 78] = [
         Self::NoNamespaces,
         Self::HostnameWithoutUts,
         Self::PidWithoutMount,
@@ -537,6 +551,26 @@ impl ViolationReason {
         Self::NetnsIdentityMismatch,
         Self::NetnsHandoffInvalid,
         Self::PodShmIdentityMismatch,
+        Self::RootfsOverlayLayerChanged,
+        Self::RootfsOverlayUpperOnOverlayfs,
+        Self::RootfsOverlayUpperNoUserXattr,
+        Self::RootfsOverlayWorkNotEmpty,
+        Self::RootfsOverlayLayerFlagsUntrusted,
+        Self::RootfsOverlayReadOnly,
+        Self::RootfsOverlayTopMismatch,
+    ];
+
+    /// overlay の組み立て（`overlay_rootfs`）が返す理由の全一覧。中継の閉じた表（`audit_log::control_relay`）が含むこと
+    /// を試験で照合する（OCI-2・SEC-4・#5395）。
+    #[cfg(test)]
+    pub(crate) const ROOTFS_OVERLAY_REASONS: [Self; 7] = [
+        Self::RootfsOverlayLayerChanged,
+        Self::RootfsOverlayUpperOnOverlayfs,
+        Self::RootfsOverlayUpperNoUserXattr,
+        Self::RootfsOverlayWorkNotEmpty,
+        Self::RootfsOverlayLayerFlagsUntrusted,
+        Self::RootfsOverlayReadOnly,
+        Self::RootfsOverlayTopMismatch,
     ];
 
     /// pivot 前段の子が状態 pipe で運んだ理由コード `token` から理由を引き直す（許可リスト照合。SEC-4・#1815）。
@@ -567,7 +601,7 @@ impl ViolationReason {
     /// 加えて、bind mount の段（`MountBinds`）が user namespace 由来で拒否した 2 理由
     /// （[`Self::MOUNT_BINDS_USER_NAMESPACE_REASONS`]。SEC-5・#2072）も同じ形で写す。共有の写像
     /// （`mount_layer_audit_event`）は広げないため、`plan()` 時点の拒否や worker の経路の記録は変わらない。
-    pub(super) fn launch_mount_audit_event(self) -> Option<AuditEvent> {
+    pub(crate) fn launch_mount_audit_event(self) -> Option<AuditEvent> {
         if let Some(event) = self.mount_layer_audit_event(None) {
             return Some(event);
         }
@@ -741,6 +775,13 @@ impl ViolationReason {
             Self::NetnsIdentityMismatch => "netns_identity_mismatch",
             Self::NetnsHandoffInvalid => "netns_handoff_invalid",
             Self::PodShmIdentityMismatch => "pod_shm_identity_mismatch",
+            Self::RootfsOverlayLayerChanged => "rootfs_overlay_layer_changed",
+            Self::RootfsOverlayUpperOnOverlayfs => "rootfs_overlay_upper_on_overlayfs",
+            Self::RootfsOverlayUpperNoUserXattr => "rootfs_overlay_upper_no_user_xattr",
+            Self::RootfsOverlayWorkNotEmpty => "rootfs_overlay_work_not_empty",
+            Self::RootfsOverlayLayerFlagsUntrusted => "rootfs_overlay_layer_flags_untrusted",
+            Self::RootfsOverlayReadOnly => "rootfs_overlay_read_only",
+            Self::RootfsOverlayTopMismatch => "rootfs_overlay_top_mismatch",
         }
     }
 
@@ -792,7 +833,14 @@ impl ViolationReason {
             Self::RootfsIsHostRoot
             | Self::RootfsMoved
             | Self::RootfsHasSubmounts
-            | Self::RootfsHasExternalHardlink => ViolationKind::RootfsPivot,
+            | Self::RootfsHasExternalHardlink
+            | Self::RootfsOverlayLayerChanged
+            | Self::RootfsOverlayUpperOnOverlayfs
+            | Self::RootfsOverlayUpperNoUserXattr
+            | Self::RootfsOverlayWorkNotEmpty
+            | Self::RootfsOverlayLayerFlagsUntrusted
+            | Self::RootfsOverlayReadOnly
+            | Self::RootfsOverlayTopMismatch => ViolationKind::RootfsPivot,
             Self::EntrypointIsRuntimeBinary
             | Self::StdioNullNotNullDevice
             | Self::EntrypointInterpreterIsRuntimeBinary
@@ -855,6 +903,13 @@ impl ViolationReason {
             | Self::SysfsApplyFailed => "SEC-2",
             Self::NetnsIdentityMismatch | Self::NetnsHandoffInvalid => "NET-6",
             Self::PodShmIdentityMismatch => "CRI-2",
+            Self::RootfsOverlayLayerChanged
+            | Self::RootfsOverlayUpperOnOverlayfs
+            | Self::RootfsOverlayUpperNoUserXattr
+            | Self::RootfsOverlayWorkNotEmpty
+            | Self::RootfsOverlayLayerFlagsUntrusted
+            | Self::RootfsOverlayReadOnly
+            | Self::RootfsOverlayTopMismatch => "OCI-2",
             Self::ExecTargetNotNestedPid1
             | Self::ExecTargetSharesPidNamespace
             | Self::ExecTargetSharesMountNamespace
@@ -936,6 +991,13 @@ impl ViolationReason {
             | Self::NetnsIdentityMismatch
             | Self::NetnsHandoffInvalid => ErrorCode::FailedPrecondition,
             Self::PodShmIdentityMismatch => ErrorCode::PermissionDenied,
+            Self::RootfsOverlayLayerChanged => ErrorCode::PermissionDenied,
+            Self::RootfsOverlayUpperOnOverlayfs
+            | Self::RootfsOverlayUpperNoUserXattr
+            | Self::RootfsOverlayWorkNotEmpty
+            | Self::RootfsOverlayLayerFlagsUntrusted
+            | Self::RootfsOverlayReadOnly
+            | Self::RootfsOverlayTopMismatch => ErrorCode::FailedPrecondition,
             Self::EntrypointIsRuntimeBinary
             | Self::StdioNullNotNullDevice
             | Self::EntrypointInterpreterIsRuntimeBinary
@@ -1141,6 +1203,25 @@ impl ViolationReason {
             }
             Self::PodShmIdentityMismatch => {
                 "the pod /dev/shm does not match the tmpfs recorded when the pod was prepared"
+            }
+            Self::RootfsOverlayLayerChanged => "rootfs overlay layer changed after validation",
+            Self::RootfsOverlayUpperOnOverlayfs => {
+                "the overlay upper directory is on overlayfs, which cannot be an upper layer"
+            }
+            Self::RootfsOverlayUpperNoUserXattr => {
+                "the overlay upper filesystem does not support user.* extended attributes"
+            }
+            Self::RootfsOverlayWorkNotEmpty => {
+                "the overlay work directory must be empty or hold only the kernel's work entry"
+            }
+            Self::RootfsOverlayLayerFlagsUntrusted => {
+                "cannot trust the mount flags of the overlay layers"
+            }
+            Self::RootfsOverlayReadOnly => {
+                "the overlay is read-only; the kernel could not create its work entry in the work directory"
+            }
+            Self::RootfsOverlayTopMismatch => {
+                "the rootfs is not the expected overlay mount after move_mount"
             }
         }
     }

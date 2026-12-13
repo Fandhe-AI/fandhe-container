@@ -13,11 +13,9 @@ use std::ffi::{CStr, OsString};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::path::Path;
 
-use crate::sys::{self, MountFlags, OverlayLayers, OverlayMountFlags};
-use crate::traits::types::ErrorCode;
-
 use super::rootfs::validate_rootfs_path;
-use super::{ExecError, IsolationStage, MountIsolation, fd_mount_id, pin_rootfs};
+use super::{ExecError, IsolationStage, MountIsolation, ViolationReason, fd_mount_id, pin_rootfs};
+use crate::sys::{self, MountFlags, OverlayLayers, OverlayMountFlags};
 
 const STAGE: IsolationStage = IsolationStage::PrepareRootfs;
 
@@ -46,7 +44,7 @@ pub(crate) struct OverlayPins<'a> {
 /// - 前提: `isolation` を作ったスレッドで、`prepare_rootfs` の前に呼ぶ。`/` は establish で再帰 private 済み
 /// - 前提: lower は展開済みの木で、書き換えない。upper・work は呼び出し側が所有者・権限を決めて作ったもの
 /// - 戻り値: 載せた overlay の top を固定した fd。`prepare_rootfs` の後の実体の照合（`verify_pinned`）の基準にする
-/// - エラー: 層の検査の不一致は `FailedPrecondition`、`pins` との素性の不一致は `PermissionDenied`（どちらもマウントの前）。
+/// - エラー: 検査の拒否は理由つき（`ViolationReason::ROOTFS_OVERLAY_REASONS`。すり替えは `PermissionDenied`）。
 ///   syscall の失敗は errno のまま返し縮退しない。
 ///   接続の後に失敗した場合はマウントが残る（プロセスごと破棄する契約。`crate::exec` のモジュール doc）
 pub(crate) fn mount_overlay_rootfs(
@@ -85,11 +83,7 @@ fn mount_overlay_rootfs_verified(
         (&target, pins.target),
     ] {
         if fd_identity(opened.as_fd())? != fd_identity(pinned)? {
-            return Err(ExecError::new(
-                ErrorCode::PermissionDenied,
-                STAGE,
-                "rootfs overlay layer changed after validation",
-            ));
+            return Err(rejected(ViolationReason::RootfsOverlayLayerChanged));
         }
     }
 
@@ -139,16 +133,15 @@ fn sys_err(e: sys::SysError, what: &str) -> ExecError {
     ExecError::from_sys(e, STAGE, what)
 }
 
-fn precondition(msg: &str) -> ExecError {
-    ExecError::new(ErrorCode::FailedPrecondition, STAGE, msg)
+/// 検査の拒否。理由つきにして、子の状態 pipe から親の監査へ届ける（`launch_status::launch_violation`。SEC-4）。
+fn rejected(reason: ViolationReason) -> ExecError {
+    ExecError::from_violation_at(reason, None, STAGE)
 }
 
 /// upper が overlayfs 上なら拒否する（カーネルは `EINVAL` を返すだけで理由が分からないため、先に明示する）。
 fn check_upper_fs(upper_fs_type: i64) -> Result<(), ExecError> {
     if upper_fs_type == sys::OVERLAYFS_SUPER_MAGIC {
-        return Err(precondition(
-            "the overlay upper directory is on overlayfs, which cannot be an upper layer",
-        ));
+        return Err(rejected(ViolationReason::RootfsOverlayUpperOnOverlayfs));
     }
     Ok(())
 }
@@ -175,12 +168,10 @@ fn check_upper_user_xattr(upper: &OwnedFd) -> Result<(), ExecError> {
         .map_err(|e| sys_err(e, "fremovexattr(upper probe)"))
 }
 
-/// 試し書きの失敗の写し。非対応（`EOPNOTSUPP`）は理由の分かる `FailedPrecondition`、ほかは errno のまま。
+/// 試し書きの失敗の写し。非対応（`EOPNOTSUPP`）は理由つきの拒否、ほかは errno のまま。
 fn xattr_probe_error(e: sys::SysError) -> ExecError {
     if e == sys::SysError::Os(sys::EOPNOTSUPP) {
-        return precondition(
-            "the overlay upper filesystem does not support user.* extended attributes",
-        );
+        return rejected(ViolationReason::RootfsOverlayUpperNoUserXattr);
     }
     sys_err(e, "fsetxattr(upper probe)")
 }
@@ -189,16 +180,14 @@ fn xattr_probe_error(e: sys::SysError) -> ExecError {
 /// 別用途のディレクトリを渡した誤りとして拒否する（カーネルは `work/` 以外を消さないが共有の兆候）。
 fn check_work_entries(names: &[OsString]) -> Result<(), ExecError> {
     if names.iter().any(|n| n != "work") {
-        return Err(precondition(
-            "the overlay work directory must be empty or hold only the kernel's work entry",
-        ));
+        return Err(rejected(ViolationReason::RootfsOverlayWorkNotEmpty));
     }
     Ok(())
 }
 
 /// work の直下の名前（最初の 2 件まで。`check_work_entries` の判定にはそれで足りる）。
 fn dir_entry_names(dir: &OwnedFd) -> Result<Vec<OsString>, ExecError> {
-    let read = |_| precondition("cannot read the overlay work directory");
+    let read = |e: std::io::Error| ExecError::from_io(&e, STAGE, "readdir(overlay work)");
     let entries =
         std::fs::read_dir(format!("/proc/thread-self/fd/{}", dir.as_raw_fd())).map_err(read)?;
     let mut names = Vec::new();
@@ -211,9 +200,7 @@ fn dir_entry_names(dir: &OwnedFd) -> Result<Vec<OsString>, ExecError> {
 /// overlay の `nosuid`・`noexec` は lower と upper の OR（層のマウントの属性は overlay に引き継がれない。SEC-1）。
 fn overlay_flags(lower: MountFlags, upper: MountFlags) -> Result<OverlayMountFlags, ExecError> {
     if !lower.is_valid() || !upper.is_valid() {
-        return Err(precondition(
-            "cannot trust the mount flags of the overlay layers",
-        ));
+        return Err(rejected(ViolationReason::RootfsOverlayLayerFlagsUntrusted));
     }
     Ok(OverlayMountFlags {
         nosuid: lower.is_nosuid() || upper.is_nosuid(),
@@ -234,14 +221,10 @@ fn check_mounted_top(
         && (!want.nosuid || flags.is_nosuid())
         && (!want.noexec || flags.is_noexec());
     if flags.is_valid() && flags.is_read_only() {
-        return Err(precondition(
-            "the overlay is read-only; the kernel could not create its work entry in the work directory",
-        ));
+        return Err(rejected(ViolationReason::RootfsOverlayReadOnly));
     }
     if !landed || fs_type != sys::OVERLAYFS_SUPER_MAGIC || !attrs_ok {
-        return Err(precondition(
-            "the rootfs is not the expected overlay mount after move_mount",
-        ));
+        return Err(rejected(ViolationReason::RootfsOverlayTopMismatch));
     }
     Ok(())
 }
@@ -249,6 +232,12 @@ fn check_mounted_top(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::traits::types::ErrorCode;
+
+    /// 拒否の理由コード（理由なしなら `None`。親の監査へ届くかの判定に使う）。
+    fn reason(err: &ExecError) -> Option<&'static str> {
+        err.violation.as_ref().map(|v| v.reason.as_str())
+    }
 
     const VALID: i64 = 0x20;
     const NODEV: i64 = 0x4;
@@ -287,6 +276,7 @@ mod tests {
         for (lower, upper) in [(NOEXEC, VALID), (VALID, NOSUID)] {
             let err = overlay_flags(flags(lower), flags(upper)).unwrap_err();
             assert_eq!(err.code, ErrorCode::FailedPrecondition);
+            assert_eq!(reason(&err), Some("rootfs_overlay_layer_flags_untrusted"));
         }
     }
 
@@ -295,6 +285,7 @@ mod tests {
     fn oci2_5395_upper_on_overlayfs_is_rejected() {
         let err = check_upper_fs(OVERLAY).unwrap_err();
         assert_eq!(err.code, ErrorCode::FailedPrecondition);
+        assert_eq!(reason(&err), Some("rootfs_overlay_upper_on_overlayfs"));
         assert!(err.message.contains("upper"), "{}", err.message);
         // tmpfs（0x01021994）・ext4（0xef53）は通す。
         check_upper_fs(0x0102_1994).unwrap();
@@ -310,6 +301,7 @@ mod tests {
         for bad in [&["x"][..], &["work", "index"], &["index"]] {
             let err = check_work_entries(&names(bad)).unwrap_err();
             assert_eq!(err.code, ErrorCode::FailedPrecondition, "{bad:?}");
+            assert_eq!(reason(&err), Some("rootfs_overlay_work_not_empty"));
         }
     }
 
@@ -336,6 +328,16 @@ mod tests {
             assert_eq!(
                 err.code,
                 ErrorCode::FailedPrecondition,
+                "{landed} {fs:#x} {bits:#x}"
+            );
+            let want_reason = if bits & RDONLY != 0 {
+                "rootfs_overlay_read_only"
+            } else {
+                "rootfs_overlay_top_mismatch"
+            };
+            assert_eq!(
+                reason(&err),
+                Some(want_reason),
                 "{landed} {fs:#x} {bits:#x}"
             );
         }
@@ -380,6 +382,7 @@ mod tests {
     fn oci2_5395_xattr_probe_error_mapping() {
         let err = xattr_probe_error(sys::SysError::Os(sys::EOPNOTSUPP));
         assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
+        assert_eq!(reason(&err), Some("rootfs_overlay_upper_no_user_xattr"));
         assert_eq!(err.stage, IsolationStage::PrepareRootfs);
         assert_eq!(
             err.message,
@@ -391,6 +394,7 @@ mod tests {
             err.message.starts_with("fsetxattr(upper probe) failed"),
             "{err:?}"
         );
+        assert_eq!(reason(&err), None);
     }
 
     /// OCI-2・SEC-5: 対応する FS では試し書きが通り、属性は残らない。`user.` 以外の名前はラッパーが拒む。
@@ -714,6 +718,7 @@ mod tests {
                 "slot {slot}: {err:?}"
             );
             assert_eq!(err.message, "rootfs overlay layer changed after validation");
+            assert_eq!(reason(&err), Some("rootfs_overlay_layer_changed"));
             assert_ne!(
                 sys::fs_type(open(&root_e).as_fd()).unwrap(),
                 sys::OVERLAYFS_SUPER_MAGIC
@@ -767,7 +772,104 @@ mod tests {
             let err = mount_overlay_rootfs_verified(&rootfs, &layers, &pins).unwrap_err();
             assert_eq!(err.code, ErrorCode::PermissionDenied, "layer {i}");
             assert_eq!(err.message, "rootfs overlay layer changed after validation");
+            assert_eq!(reason(&err), Some("rootfs_overlay_layer_changed"));
         }
         assert_eq!(std::fs::read_dir(&upper).unwrap().count(), 0);
+    }
+
+    /// SEC-4・OCI-2: overlay の拒否は全理由とも、子の状態 pipe の往復を経て親で層 `mount` の記録 1 件
+    /// （パスなし・段 `prepare_rootfs`）になる。理由なしの拒否は記録されない（`NotApplicable`）ため、この照合で塞ぐ。
+    #[test]
+    fn sec4_5395_overlay_rejections_reach_the_parent_audit() {
+        use crate::audit_log::mount::tests::VecSink;
+        use crate::audit_log::{AuditDelivery, AuditLayer};
+        use crate::exec::launch_status::{LaunchAudit, PrePivotStep, relay_failure_for_test};
+        use crate::traits::ContainerId;
+
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-overlay-audit",
+            std::time::Duration::from_secs(10),
+        );
+        let dir = |name: &str| {
+            let p = scratch.path().join(name);
+            std::fs::create_dir(&p).unwrap();
+            p
+        };
+        let (lower, upper, work, rootfs, other) = (
+            dir("lower"),
+            dir("upper"),
+            dir("work"),
+            dir("rootfs"),
+            dir("other"),
+        );
+        let pin = |p: &Path| pin_rootfs(p).unwrap().dir;
+        let (swapped, upper_fd, work_fd, target) =
+            (pin(&other), pin(&upper), pin(&work), pin(&rootfs));
+        let swap = mount_overlay_rootfs_verified(
+            &rootfs,
+            &OverlayLayerPaths {
+                lower: &lower,
+                upper: &upper,
+                work: &work,
+            },
+            &OverlayPins {
+                lower: swapped.as_fd(),
+                upper: upper_fd.as_fd(),
+                work: work_fd.as_fd(),
+                target: target.as_fd(),
+            },
+        )
+        .unwrap_err();
+        let want = OverlayMountFlags {
+            nosuid: false,
+            noexec: false,
+        };
+        let top = VALID | NODEV;
+        let errors = [
+            swap,
+            check_upper_fs(OVERLAY).unwrap_err(),
+            xattr_probe_error(sys::SysError::Os(sys::EOPNOTSUPP)),
+            check_work_entries(&[OsString::from("x")]).unwrap_err(),
+            overlay_flags(flags(0), flags(VALID)).unwrap_err(),
+            check_mounted_top(true, OVERLAY, flags(top | RDONLY), want).unwrap_err(),
+            check_mounted_top(false, OVERLAY, flags(top), want).unwrap_err(),
+        ];
+
+        let id = ContainerId::new("c1").expect("id");
+        let mut seen = Vec::new();
+        for err in &errors {
+            let sink = VecSink::new(false);
+            let out = relay_failure_for_test(
+                PrePivotStep::PrepareRootfs,
+                err,
+                LaunchAudit {
+                    sink: &sink,
+                    container: Some(&id),
+                },
+            )
+            .expect_err("rejected");
+            assert_eq!(out.delivery, AuditDelivery::Recorded, "{err:?}");
+            assert_eq!(
+                (out.error.code, &out.error.message),
+                (err.code, &err.message)
+            );
+            let recs = sink.snapshot();
+            assert_eq!(recs.len(), 1, "{err:?}");
+            assert_eq!(recs[0].layer(), AuditLayer::Mount);
+            assert_eq!(recs[0].path(), None);
+            assert_eq!(recs[0].container_id().map(ContainerId::as_str), Some("c1"));
+            assert_eq!(recs[0].stage().map(|s| s.as_str()), Some("prepare_rootfs"));
+            seen.push(
+                recs[0]
+                    .reason()
+                    .map(|r| r.as_str().to_string())
+                    .expect("reason"),
+            );
+        }
+        let all: Vec<String> = ViolationReason::ROOTFS_OVERLAY_REASONS
+            .iter()
+            .map(|r| r.as_str().to_string())
+            .collect();
+        assert_eq!(seen, all);
     }
 }

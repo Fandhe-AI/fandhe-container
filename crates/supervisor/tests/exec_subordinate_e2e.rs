@@ -50,6 +50,9 @@
 //! - シナリオ B（写像の外の拒否。fail-closed の対照）: 同じコンテナの bundle の `config.json` を、写像の外の uid へ書き換えて
 //!   （exec は呼び出しごとに bundle を読み直す）exec し、`InvalidArgument` で拒否されること・コマンドが起動していないこと
 //!   （出力ファイルが作られない）を照合する。照合後は config を元へ戻す
+//! - シナリオ OV（overlay の rootfs への exec。OCI-2・SEC-1・#5395）: 別のコンテナを `create_with_image` の
+//!   `with_bundle_rootfs_overlay` で作って start し、exec したコマンドが overlay の top を `/` に見ていることを照合する
+//!   （照合の中身は `scenario_ov` の doc）。`--exec-probe-root <出力先名>` がその exec されるコマンドの役
 //!
 //! # 必要環境
 //! - 非特権ユーザー（root は範囲写像の launcher が `PermissionDenied`〔SEC-5〕で拒否することだけを照合し、成功行は
@@ -114,6 +117,8 @@ fn main() {
     } else if args.iter().any(|a| a == "--ignored-worker") {
         precondition::self_check();
         linux::run_worker();
+    } else if let Some(pos) = args.iter().position(|a| a == "--exec-probe-root") {
+        linux::exec_probe_root(args.get(pos + 1).map(String::as_str));
     } else if let Some(pos) = args.iter().position(|a| a == "--exec-probe") {
         linux::exec_probe(args.get(pos + 1).map(String::as_str));
     } else if args.iter().any(|a| a == "--ignored") {
@@ -182,7 +187,9 @@ mod linux {
     use fandhe_container_core::launch_isolation::RecordedTarget;
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{
-        ProcessLauncher, ProductionLauncher, StartTimeouts, SubordinateIdSource, create, start,
+        ContainerImage, ContainerImageRefs, ImageManifestDigest, ImageRefGeneration,
+        ImageRefRegistration, ImageRefRelease, ProcessLauncher, ProductionLauncher, StartTimeouts,
+        SubordinateIdSource, create, create_with_image, start,
     };
     use fandhe_container_core::rootless::{SubIdOwner, load_subordinate_ids};
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
@@ -205,6 +212,10 @@ mod linux {
     const STATUS_FILE_A: &str = "exec-status";
     const STATUS_FILE_B: &str = "exec-status-b";
     const STATUS_FILE_C: &str = "exec-status-c";
+    /// シナリオ OV の観測値の出力先と、lower にだけ置く目印（overlay の top を見ていれば読める）。
+    const STATUS_FILE_OV: &str = "exec-status-ov";
+    const OV_MARKER_FILE: &str = "ov-marker";
+    const OV_MARKER_CONTENT: &str = "from lower";
     /// 前提とする util-linux のコマンド（シナリオ C のマウントの重ね合わせに使う）。
     const NSENTER: &str = "/usr/bin/nsenter";
     const MOUNT: &str = "/usr/bin/mount";
@@ -252,7 +263,7 @@ mod linux {
     /// 終了コード 1 で終わる（待ちが解けない場合に `cargo test --workspace` を止めない。REPAIR-5・#3485）。
     const DEFAULT_PATH_LIMIT: Duration = Duration::from_secs(120);
     /// 段の名前の固定一覧（注入の許可リストを兼ねる）。
-    const STAGES: [&str; 16] = [
+    const STAGES: [&str; 20] = [
         "preconditions",
         "scratch-and-bundle",
         "create",
@@ -268,6 +279,10 @@ mod linux {
         "wait-proc-gone",
         "wait-no-children",
         "remove-cgroup",
+        "ov-bundle",
+        "ov-start",
+        "exec-ov",
+        "ov-terminate",
         "cleanup",
     ];
     /// 期限切れで終わるときの終了コード（`timeout(1)` と同じ値）。
@@ -350,7 +365,7 @@ mod linux {
                 seen += 1;
             }
         }
-        assert!(seen >= 16, "expected to find every stage, found {seen}");
+        assert!(seen >= 20, "expected to find every stage, found {seen}");
         assert!(!hang_is_valid("bogus"));
         assert!(!hang_is_valid(""));
         assert!(
@@ -873,6 +888,66 @@ mod linux {
         }
     }
 
+    /// シナリオ OV で exec されるコマンド。自分の `/` の `dev:ino` と `/ov-marker` の内容（無ければ `MISSING`）を
+    /// `/data/<name>` へ 2 行で書く。
+    pub fn exec_probe_root(name: Option<&str>) {
+        let Some(name) = name.filter(|n| !n.is_empty() && !n.contains('/')) else {
+            std::process::exit(2);
+        };
+        let Ok(root) = std::fs::metadata("/") else {
+            std::process::exit(3);
+        };
+        let marker = std::fs::read_to_string(format!("/{OV_MARKER_FILE}"))
+            .unwrap_or_else(|_| "MISSING".to_owned());
+        let path = format!("{DATA_DEST}/{name}");
+        let out = format!("root={}:{}\nmarker={marker}\n", root.dev(), root.ino());
+        if std::fs::write(&path, out).is_err() {
+            std::process::exit(4);
+        }
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+    }
+
+    /// overlay の rootfs で create したコンテナの `ContainerImageRefs` の代役（参照の登録・解除は常に成功）。
+    struct OvRefs;
+
+    impl ContainerImageRefs for OvRefs {
+        fn register(
+            &self,
+            _id: &ContainerId,
+            _manifest: &ImageManifestDigest,
+        ) -> Result<ImageRefRegistration, TraitError> {
+            Ok(ImageRefRegistration::Registered)
+        }
+        fn release(&self, _id: &ContainerId) -> Result<ImageRefRelease, TraitError> {
+            Ok(ImageRefRelease::Released)
+        }
+        fn bind(&self, _id: &ContainerId) -> Result<ImageRefGeneration, TraitError> {
+            Ok(ImageRefGeneration::from_raw(1))
+        }
+        fn registration(
+            &self,
+            _id: &ContainerId,
+        ) -> Result<Option<ImageRefGeneration>, TraitError> {
+            Ok(Some(ImageRefGeneration::from_raw(1)))
+        }
+        fn release_if(
+            &self,
+            _id: &ContainerId,
+            _expected: ImageRefGeneration,
+        ) -> Result<ImageRefRelease, TraitError> {
+            Ok(ImageRefRelease::Released)
+        }
+    }
+
+    /// カーネルが作る overlay の `work/work`（モード 0）を drop で開け、一時領域の削除を通す。
+    struct OpenWorkOnDrop(PathBuf);
+
+    impl Drop for OpenWorkOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
     /// 監査レコードをメモリへ追記するだけの sink（件数と、シナリオ C では記録の中身を照合する）。
     struct MemSink(std::sync::Mutex<Vec<AuditRecord>>);
 
@@ -1075,49 +1150,52 @@ mod linux {
         std::fs::write(&config_path, &config_a).expect("write config.json");
 
         let recorder = OpRecorder::new();
-        let create_req =
-            CreateRequest::new(id.clone(), bundle_dir.clone()).expect("absolute bundle");
-        begin("create");
-        create(&store, &recorder, &create_req).expect("create");
-        begin("cgroup-chain");
-
-        // 本番と同じ cgroup の連鎖（record_scope → create_cgroup → apply_limits → into_join）。配置が状態記録へ
-        // 載らないと exec が拒否する。
-        let observed = store
-            .get(&GetStateRequest::new(id.clone()))
-            .expect("get created state");
-        let (container_cgroup, _first_join, _rec, _report) = delegated
-            .record_scope(&store, &observed)
-            .and_then(|r| r.create_cgroup())
-            .and_then(|p| {
-                p.apply_limits(
+        with_container(
+            &store,
+            &recorder,
+            &delegated,
+            &id,
+            &bundle_dir,
+            None,
+            |cgroup| {
+                scenarios(
+                    &store,
                     &recorder,
-                    &CgroupLimitPlan::for_privilege(IsolationPrivilege::RootlessSubordinateIds),
-                )
-            })
-            .and_then(|l| l.into_join())
-            .unwrap_or_else(|e| panic!("cgroup start chain failed: {e:?}"))
-            .into_parts();
-        let container_cgroup = Arc::new(container_cgroup);
+                    &id,
+                    cgroup,
+                    &hostdata,
+                    &config_path,
+                    (&ld, &config_a),
+                );
+            },
+        );
 
-        // 後始末は成否に関わらず行う（panic でも cgroup と一時領域を残さない）。
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scenarios(
-                &store,
-                &recorder,
-                &id,
-                &container_cgroup,
-                &hostdata,
-                &config_path,
-                (&ld, &config_a),
-            );
-        }));
-        begin("remove-cgroup");
-        let removed = delegated.remove_child(&container_cgroup);
-        if let Err(p) = result {
-            std::panic::resume_unwind(p);
-        }
-        removed.expect("remove container cgroup");
+        // シナリオ OV: 別のコンテナを overlay の rootfs で作る。lower は bundle の外（イメージストアの展開済みの木に
+        // 相当）に置き、bundle の rootfs・upper・work は create が作る。`/data` の bind 元は bundle の兄弟で、
+        // overlay の層と重ならない（重なる元は start が `ForbiddenSource` で拒む）。
+        begin("ov-bundle");
+        let ov_id = ContainerId::new(format!("eseov{tag}")).expect("ov container id");
+        let ov_lower = work.dir.join("ov-image").join("lower");
+        let ov_bundle = work.dir.join("ov-bundle");
+        let ov_hostdata = work.dir.join("ov-hostdata");
+        std::fs::create_dir_all(&ov_lower).expect("create ov lower");
+        std::fs::create_dir(&ov_bundle).expect("create ov bundle");
+        std::fs::create_dir(&ov_hostdata).expect("create ov hostdata");
+        std::fs::set_permissions(&ov_hostdata, std::fs::Permissions::from_mode(0o777))
+            .expect("chmod ov hostdata");
+        let ov_ld = rootfs::make_rootfs(&ov_lower, rootfs::ProcDir::Create);
+        std::fs::write(ov_lower.join(OV_MARKER_FILE), OV_MARKER_CONTENT).expect("write marker");
+        let ov_config = config_text(&ov_ld, &ov_hostdata, USER_UID, USER_GID, &ADDITIONAL_GIDS);
+        std::fs::write(ov_bundle.join("config.json"), &ov_config).expect("write ov config");
+        with_container(
+            &store,
+            &recorder,
+            &delegated,
+            &ov_id,
+            &ov_bundle,
+            Some(&ov_lower),
+            |cgroup| scenario_ov(&store, &recorder, &ov_id, cgroup, &ov_bundle, &ov_hostdata),
+        );
         begin("cleanup");
         drop(work);
         finish();
@@ -1188,10 +1266,197 @@ mod linux {
             .join(",")
     }
 
-    // 理由: 試験の各シナリオが共有する固定の環境（状態ストア・記録器・ID・cgroup・ホスト側ディレクトリ・
-    // config のパスと内容）を、1 回きりの試験専用の関数へそのまま渡す。まとめるだけの構造体は
-    // 読み手に余計な間接を足すため、引数を並べたまま clippy の引数数の警告だけを抑止する。
-    #[allow(clippy::too_many_arguments)]
+    /// コンテナを create し、本番と同じ cgroup の連鎖（record_scope → create_cgroup → apply_limits → into_join）で
+    /// 配置を記録してから `body` を呼ぶ。配置が記録に無いと exec が拒否する。
+    /// - `lower` が `Some` なら `create_with_image` で bundle の rootfs を overlay にする（rootfs・upper・work は create が作る）
+    /// - 子 cgroup の削除は `body` の成否に関わらず行う
+    fn with_container(
+        store: &FileStateStore,
+        recorder: &OpRecorder,
+        delegated: &fandhe_container_core::cgroups::DelegatedCgroup,
+        id: &ContainerId,
+        bundle_dir: &Path,
+        lower: Option<&Path>,
+        body: impl FnOnce(&Arc<fandhe_container_core::cgroups::ContainerCgroup>),
+    ) {
+        let create_req =
+            CreateRequest::new(id.clone(), bundle_dir.to_path_buf()).expect("absolute bundle");
+        begin("create");
+        match lower {
+            None => create(store, recorder, &create_req).expect("create"),
+            Some(lower) => {
+                let manifest = ImageManifestDigest::new(
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                )
+                .expect("digest");
+                create_with_image(
+                    store,
+                    recorder,
+                    ContainerImage::new(&OvRefs, &manifest).with_bundle_rootfs_overlay(lower),
+                    &create_req,
+                )
+                .unwrap_or_else(|e| panic!("create_with_image: {:?} {}", e.code(), e.message()))
+            }
+        };
+        begin("cgroup-chain");
+        let observed = store
+            .get(&GetStateRequest::new(id.clone()))
+            .expect("get created state");
+        let (container_cgroup, _first_join, _rec, _report) = delegated
+            .record_scope(store, &observed)
+            .and_then(|r| r.create_cgroup())
+            .and_then(|p| {
+                p.apply_limits(
+                    recorder,
+                    &CgroupLimitPlan::for_privilege(IsolationPrivilege::RootlessSubordinateIds),
+                )
+            })
+            .and_then(|l| l.into_join())
+            .unwrap_or_else(|e| panic!("cgroup start chain failed: {e:?}"))
+            .into_parts();
+        let container_cgroup = Arc::new(container_cgroup);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            body(&container_cgroup);
+        }));
+        begin("remove-cgroup");
+        let removed = delegated.remove_child(&container_cgroup);
+        if let Err(p) = result {
+            std::panic::resume_unwind(p);
+        }
+        removed.expect("remove container cgroup");
+    }
+
+    /// シナリオ OV（OCI-2・SEC-1・#5395）: overlay の rootfs で start したコンテナへ `run_command_with_pidfd` で exec する。
+    /// - exec したコマンドの `/` の `dev:ino` が、記録の root（exec が参加後に照合する値）と `stat(/proc/<pid>/root)` に一致し、
+    ///   ホスト側の空の rootfs ディレクトリとは違う（通常の rootfs に落ちていれば一致してしまう）
+    /// - lower にだけ置いた目印をコマンドが読める（ホスト側の rootfs は空のまま）。pid1 の mountinfo の `/` は overlay 1 行
+    /// - 前提: `/data` の bind 元は bundle の兄弟で、overlay の層と重ならない。delete（upper・work の削除）は照合しない
+    fn scenario_ov(
+        store: &FileStateStore,
+        recorder: &OpRecorder,
+        id: &ContainerId,
+        container_cgroup: &Arc<fandhe_container_core::cgroups::ContainerCgroup>,
+        bundle_dir: &Path,
+        hostdata: &Path,
+    ) {
+        let overlay = store
+            .get(&GetStateRequest::new(id.clone()))
+            .expect("get created state")
+            .rootfs_overlay()
+            .cloned()
+            .expect("rootfs overlay recorded");
+        let _open_work = OpenWorkOnDrop(bundle_dir.join(overlay.work()).join("work"));
+        let host_rootfs = bundle_dir.join("rootfs");
+        let launcher: Arc<dyn ProcessLauncher> =
+            Arc::new(build_launcher(Some(Arc::clone(container_cgroup))).expect("build launcher"));
+
+        begin("ov-start");
+        wait_single_thread();
+        let started = start(
+            store,
+            recorder,
+            &launcher,
+            &StartRequest::new(id.clone()),
+            &timeouts(),
+        )
+        .unwrap_or_else(|e| panic!("ov start failed: {:?} {}", e.code(), e.message()));
+        let pid = started.process().pid();
+        let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_ready(hostdata);
+            let record: StateRecord = store
+                .get(&GetStateRequest::new(id.clone()))
+                .expect("get running state");
+            assert_eq!(record.status().state(), ContainerState::Running);
+            let root = record
+                .launch_isolation()
+                .expect("launch_isolation recorded")
+                .root();
+            let recorded = (root.dev(), root.ino());
+            let pid1_root = std::fs::metadata(format!("/proc/{pid}/root")).expect("pid1 root");
+            assert_eq!(recorded, (pid1_root.dev(), pid1_root.ino()));
+            let host = std::fs::metadata(&host_rootfs).expect("host rootfs");
+            assert_ne!(
+                recorded,
+                (host.dev(), host.ino()),
+                "recorded root must be the overlay, not the host rootfs directory"
+            );
+            let root_types: Vec<String> = mountinfo_entries(pid.get(), "/")
+                .into_iter()
+                .map(|(_, _, t)| t)
+                .collect();
+            assert_eq!(
+                root_types,
+                ["overlay"],
+                "pid1 `/` must be one overlay mount"
+            );
+            let pidfd = started
+                .process()
+                .launch_pidfd()
+                .expect("the launch pidfd must be held");
+
+            begin("exec-ov");
+            let sink = MemSink(std::sync::Mutex::new(Vec::new()));
+            wait_single_thread();
+            let request =
+                ExecRequest::new("/probe", ["/probe", "--exec-probe-root", STATUS_FILE_OV])
+                    .expect("exec request");
+            let outcome = run_command_with_pidfd(&record, pidfd, &request, timeout(), &sink)
+                .unwrap_or_else(|r| {
+                    panic!("ov exec failed: {:?} {}", r.error.code(), r.error.message())
+                });
+            assert_eq!(
+                outcome.outcome.exit,
+                ExecExit::Command(ChildExit::Exited(0))
+            );
+            assert_eq!(
+                sink.count(),
+                0,
+                "a successful exec must record no audit entry"
+            );
+            let text = std::fs::read_to_string(hostdata.join(STATUS_FILE_OV))
+                .expect("ov exec status written by the command");
+            assert_eq!(
+                text,
+                format!(
+                    "root={}:{}\nmarker={OV_MARKER_CONTENT}\n",
+                    recorded.0, recorded.1
+                ),
+                "exec must see the overlay top as `/`"
+            );
+            assert_eq!(
+                std::fs::read_dir(&host_rootfs)
+                    .expect("read host rootfs")
+                    .count(),
+                0,
+                "host-side rootfs must stay empty"
+            );
+            println!(
+                "exec_subordinate_e2e: scenario=exec-overlay-rootfs exit=0 root matches the recorded overlay root and /proc/<pid>/root, marker read from lower, host rootfs empty"
+            );
+        }));
+        let (_record, process) = started.into_parts();
+        begin("ov-terminate");
+        let terminated = process.terminate(timeout());
+        if let Err(p) = verified {
+            if let Err(e) = &terminated {
+                eprintln!(
+                    "exec_subordinate_e2e: ov terminate after failed verification also failed: {e:?}"
+                );
+            }
+            std::panic::resume_unwind(p);
+        }
+        terminated.expect("terminate");
+        assert!(
+            eventually(|| !Path::new(&format!("/proc/{pid}")).exists()),
+            "/proc/{pid} must disappear after terminate"
+        );
+        assert!(
+            eventually(|| children_of_self().is_empty()),
+            "no child may remain after terminate"
+        );
+    }
+
     fn scenarios(
         store: &FileStateStore,
         recorder: &OpRecorder,

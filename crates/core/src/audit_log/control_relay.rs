@@ -98,7 +98,7 @@ const MOUNT_REASON_EXTRA_LEN: usize = 1 + MOUNT_EXTRA_LEN;
 /// - 先頭 2 つ: start の作業スレッド（複数スレッド）が出す rootfs の固定（`RootfsDir::pin`）の検証後の差し替え（SEC-4・SEC-1・#2623）
 /// - 続く 7 つ: overlay の組み立ての拒否（`ViolationReason::ROOTFS_OVERLAY_REASONS`。OCI-2・SEC-4・#5395）
 /// - 続く 2 つ: start が固定した overlay の層の配置の拒否（`oci_runtime::rootfs_overlay_pin`。OCI-2・SEC-1・#5395）
-/// - 続く 1 つ: start による overlay と bind mount の併用の拒否（`oci_runtime::start`。OCI-2・SEC-1・#5395）
+/// - 続く 1 つ: overlay と bind mount の併用の拒否（現在は出さない。添字を保つため残す。OCI-2・SEC-1・#5395）
 ///
 /// 理由トークンは静的文字列の開いた語彙のため、復号側はこの表から静的トークンを引き直す。
 /// 添字が枠に載るので、並びを変えず末尾に足す。増やすときは表と試験を同時に更新する。

@@ -2,7 +2,7 @@
 //!
 //! 公開 API（`create_with_image`・`ContainerImage::with_rootfs_overlay`・`start`・実 `FileStateStore`）だけを
 //! crate の外から呼ぶ。記録と印の版、展開器との併用の拒否、既定の不変、start の拒否を具体値で確かめる。
-//! start の拒否は層の固定・層へ届く bind の元・bind との併用の結果（`InvalidArgument`）と監査の記録で確かめる。
+//! start の拒否は層の固定・層へ届く bind の元の結果（`InvalidArgument`）と監査の記録で、bind との併用は launch へ進むことで確かめる。
 //! `FileStateStore` は Linux 限定のため本ファイルも Linux のみ（root 不要）。
 
 #![cfg(target_os = "linux")]
@@ -288,7 +288,7 @@ fn oci2_5395_overlay_with_unpacker_is_rejected_before_register() {
 }
 
 /// overlay つきで create し、元が `src` の bind を config に足してから start する。エラーと監査の記録（理由、
-/// 理由の無い記録は `path:<宛先>`）を返し、launch に進まず Created のまま残ることも確かめる。
+/// 理由の無い記録は `path:<宛先>`）を返し、拒否なら launch に進まず Created のまま残ることも確かめる。
 fn start_with_overlay(
     sb: &Sandbox,
     name: &str,
@@ -335,6 +335,19 @@ fn start_with_overlay(
         Ok(_) => panic!("must reject"),
         Err(e) => e,
     };
+    if err.message() == "must not launch" {
+        // 検証を通った併用は launch へ進む（呼び出し元が launch の回数と記録の無さを見る）。
+        assert_eq!(launcher.0.load(Ordering::SeqCst), 1);
+        assert!(
+            launcher
+                .1
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        return (err.code(), err.message().to_owned(), Vec::new());
+    }
     assert_eq!(launcher.0.load(Ordering::SeqCst), 0);
     let got = store.get(&GetStateRequest::new(id.clone())).expect("get");
     assert_eq!(got.status().state(), ContainerState::Created);
@@ -376,7 +389,7 @@ fn sibling_src(sb: &Sandbox) -> PathBuf {
 }
 
 /// OCI-2・SEC-1・SEC-4(#5395): 元が overlay の層（lower・upper・work）と同一・祖先・子孫、または symlink で
-/// 層へ届くなら、併用の拒否より前に `ForbiddenSource` で拒み、宛先つきの記録を監査へ 1 件残す。
+/// 層へ届くなら、launch の前に `ForbiddenSource` で拒み、宛先つきの記録を監査へ 1 件残す。
 #[test]
 fn oci2_sec1_5395_start_rejects_bind_source_reaching_overlay_layers() {
     type Case = (&'static str, fn(&Path) -> PathBuf);
@@ -417,18 +430,18 @@ fn oci2_sec1_5395_start_rejects_bind_source_reaching_overlay_layers() {
     }
 }
 
-/// OCI-2・SEC-1・SEC-4(#5395): 層の固定に通った overlay でも、bind mount との併用は launch の前に
-/// `InvalidArgument` で拒み、理由 `rootfs_overlay_with_bind_mounts` を監査へ 1 件記録する。
+/// OCI-2・SEC-1(#5395): 層と重ならない bind と overlay の併用は、拒否も監査の記録も無く launch へ進む
+/// （launcher が失敗を返すので `Internal`・`must not launch`）。
 #[test]
-fn oci2_sec4_5395_start_rejects_rootfs_overlay_with_bind_mounts() {
+fn oci2_sec1_5395_start_launches_rootfs_overlay_with_bind_mounts() {
     let sb = Sandbox::new();
     let lower = good_layers(&sb);
     assert_eq!(
         start_with_overlay(&sb, "ov-ok", &lower, &sibling_src(&sb)),
         (
-            ErrorCode::InvalidArgument,
-            "bind mounts cannot be combined with a rootfs overlay yet".to_owned(),
-            vec!["rootfs_overlay_with_bind_mounts".to_owned()]
+            ErrorCode::Internal,
+            "must not launch".to_owned(),
+            Vec::new()
         )
     );
 }

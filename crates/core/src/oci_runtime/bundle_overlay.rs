@@ -5,7 +5,8 @@
 //!   symlink へ差し替えられても bundle の外を作らない・消さない）
 //! - 巻き戻しは作った実体（dev・ino）と一致し、空のものだけを消す
 //! - 作成世代の証跡: `.fandhe-overlay` の直下に印（トークン）を置き、トークンと upper・work の (dev, ino) を記録へ
-//!   載せる（`RootfsOverlayOwner`）。delete はこれと照合できた層だけを消す。印は upper・work の外でコンテナから見えない
+//!   載せる（`RootfsOverlayOwner`）。印は upper・work の外でコンテナから見えない
+//! - delete はまだ層を消さない（単位 6・未実装）。入れる削除は、この証跡と照合できた層だけを消す
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};

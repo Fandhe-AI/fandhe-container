@@ -621,7 +621,7 @@ mod tests {
             "inner overlay rootfs test did not run"
         );
         println!(
-            "ok: sec1_5395_overlay_rootfs_real noexec from lower, copy-up, xattr probe removed, upper on overlayfs, dirty work and upper without user xattr rejected"
+            "ok: sec1_5395_overlay_rootfs_real noexec from lower, copy-up, xattr probe removed, upper on overlayfs, dirty work and upper without user xattr rejected, delete kept while mounted or across a bind mount and removed after umount"
         );
     }
 
@@ -799,6 +799,110 @@ mod tests {
                 sys::OVERLAYFS_SUPER_MAGIC
             );
         }
+
+        // F: delete の後始末（#5395 の単位 6）。overlay が載ったままの rootfs では何も消さずに止め、
+        // umount の後はカーネルが作った `work/work` を含めて rootfs・upper・work を消し、lower は残す。
+        let bundle_f = mk("upperfs/bundle_f");
+        std::fs::write(
+            bundle_f.join("config.json"),
+            r#"{"ociVersion":"1.2.0","root":{"path":"rootfs"},"process":{"user":{"uid":0,"gid":0},"args":["/bin/true"],"cwd":"/"}}"#,
+        )
+        .unwrap();
+        let (upper_f, work_f, root_f) = (
+            mk("upperfs/bundle_f/.fandhe-overlay/upper"),
+            mk("upperfs/bundle_f/.fandhe-overlay/work"),
+            mk("upperfs/bundle_f/rootfs"),
+        );
+        // create と同じ証跡（印のトークンと upper・work の (dev, ino)）を `ov` に置き、記録へ載せる。
+        let owned = |ov: &Path| {
+            use std::os::unix::fs::MetadataExt as _;
+            const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+            std::fs::write(ov.join(".fandhe-overlay-owner"), format!("{TOKEN}\n")).unwrap();
+            let id = |leaf: &str| {
+                let m = std::fs::metadata(ov.join(leaf)).unwrap();
+                (m.dev(), m.ino())
+            };
+            let owner =
+                crate::traits::RootfsOverlayOwner::new(TOKEN.to_owned(), id("upper"), id("work"))
+                    .unwrap();
+            crate::traits::RootfsOverlayRecord::new(
+                lower_fs.clone(),
+                ".fandhe-overlay/upper".into(),
+                ".fandhe-overlay/work".into(),
+            )
+            .unwrap()
+            .with_owner(owner)
+        };
+        let rec_f = owned(&bundle_f.join(".fandhe-overlay"));
+        let layers_f = OverlayLayerPaths {
+            lower: &lower_fs,
+            upper: &upper_f,
+            work: &work_f,
+        };
+        let fds = pin_all(&lower_fs, &upper_f, &work_f, &root_f);
+        drop(mount_overlay_rootfs_verified(&root_f, &layers_f, &pins(&fds)).unwrap());
+        drop(fds);
+        std::fs::write(root_f.join("f"), "x").unwrap();
+        let err = crate::oci_runtime::remove_overlay_dirs_in(&bundle_f, &rec_f).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{err:?}");
+        assert!(
+            upper_f.join("f").is_file(),
+            "upper must be kept while mounted"
+        );
+        assert!(
+            work_f.join("work").exists(),
+            "kernel work dir must be kept while mounted"
+        );
+        let st = std::process::Command::new("umount")
+            .arg(&root_f)
+            .status()
+            .expect("spawn umount (util-linux required)");
+        assert!(st.success(), "umount overlay: {st:?}");
+        assert!(crate::oci_runtime::remove_overlay_dirs_in(&bundle_f, &rec_f).unwrap());
+        for p in [
+            &root_f,
+            &upper_f,
+            &work_f,
+            &bundle_f.join(".fandhe-overlay"),
+        ] {
+            assert!(
+                std::fs::symlink_metadata(p).is_err(),
+                "{p:?} must be removed"
+            );
+        }
+        assert!(bundle_f.join("config.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(lower_fs.join("a")).unwrap(),
+            "lower"
+        );
+
+        // F2: `.fandhe-overlay` が bundle の外の木の bind mount なら、upper・work を消さずに止める。
+        let bundle_g = mk("upperfs/bundle_g");
+        std::fs::copy(bundle_f.join("config.json"), bundle_g.join("config.json")).unwrap();
+        mk("upperfs/bundle_g/rootfs");
+        let outside = mk("upperfs/outside/upper");
+        mk("upperfs/outside/work");
+        std::fs::write(outside.join("keep"), "outside").unwrap();
+        // 証跡は外の木に合わせ、照合を通した先の「中間の要素が別マウント」で止まることを見る。
+        let rec_g = owned(&parent.join("upperfs/outside"));
+        let ov_g = mk("upperfs/bundle_g/.fandhe-overlay");
+        let st = std::process::Command::new("mount")
+            .arg("--bind")
+            .arg(parent.join("upperfs/outside"))
+            .arg(&ov_g)
+            .status()
+            .expect("spawn mount (util-linux required)");
+        assert!(st.success(), "bind mount: {st:?}");
+        let err = crate::oci_runtime::remove_overlay_dirs_in(&bundle_g, &rec_g).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{err:?}");
+        assert!(
+            std::fs::symlink_metadata(bundle_g.join("rootfs")).is_err(),
+            "the owner check must pass and stop at the layer removal"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("keep")).unwrap(),
+            "outside"
+        );
 
         std::fs::write(parent.join("inner-ok"), "").unwrap();
     }

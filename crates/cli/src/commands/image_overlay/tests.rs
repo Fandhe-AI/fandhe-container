@@ -75,7 +75,7 @@ impl TmpDir {
         std::fs::write(
             b.join("config.json"),
             format!(
-                r#"{{"ociVersion":"1.2.0","root":{{"path":"{root_path}"}},"process":{{"user":{{"uid":0,"gid":0}},"args":["/bin/echo","it"],"cwd":"/"}},"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"user"}}]}}}}"#
+                r#"{{"ociVersion":"1.2.0","root":{{"path":"{root_path}"}},"process":{{"user":{{"uid":0,"gid":0}},"args":["/bin/echo","it"],"cwd":"/"}},"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"ipc"}},{{"type":"uts"}},{{"type":"user"}}]}}}}"#
             ),
         )
         .expect("config");
@@ -424,6 +424,9 @@ impl ProcessLauncher for CountingLauncher {
 }
 
 /// OCI-2・OCI-5・#5395: overlay の記録を core の start は起動せずに `UNIMPLEMENTED` で拒む（launch は 0 回）。
+///
+/// - 前提: config は start の namespace の検査を通し、層は実在する（Linux では層の固定に通った後の拒否を見る）
+/// - 固定で弾かれる場合は core の `oci_create_rootfs_overlay` が持つ
 #[test]
 fn oci2_oci5_5395_start_rejects_overlay_record_without_launch() {
     let env = Env::new("start");
@@ -447,7 +450,12 @@ fn oci2_oci5_5395_start_rejects_overlay_record_without_launch() {
         &StartTimeouts::default(),
     )
     .expect_err("start must refuse");
-    assert_eq!(err.code(), ErrorCode::Unimplemented);
+    assert_eq!(err.code(), ErrorCode::Unimplemented, "{err:?}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        err.message(),
+        "rootfs overlay is not supported by start yet"
+    );
     assert_eq!(counting.0.load(Ordering::SeqCst), 0);
 }
 

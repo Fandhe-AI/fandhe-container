@@ -32,6 +32,9 @@ pub(crate) struct RootfsOverlayPins {
     fds: [Arc<OwnedFd>; 3],
     #[cfg(target_os = "linux")]
     paths: [PathBuf; 3],
+    /// 固定時に fd から `..` を辿った鎖（先頭が層、末尾が `/`）。bind の元の照合が使う。
+    #[cfg(target_os = "linux")]
+    chains: [Ancestry; 3],
     /// Linux 以外では構築できないことを型で表す。
     #[cfg(not(target_os = "linux"))]
     never: std::convert::Infallible,
@@ -68,6 +71,28 @@ impl RootfsOverlayPins {
     pub(crate) fn fds(&self) -> [BorrowedFd<'_>; 3] {
         let [lower, upper, work] = &self.fds;
         [lower.as_fd(), upper.as_fd(), work.as_fd()]
+    }
+}
+
+/// bind の元の照合に使う層の実体（絶対パス・固定時の鎖・固定した fd の mount ID）。
+pub(crate) type LayerIdentity<'a> = (&'a Path, &'a [(u64, u64)], Option<u64>);
+
+impl RootfsOverlayPins {
+    /// lower・upper・work の実体。mount ID を読めない層は `None` を持つ（呼び出し側が fail-closed にする）。
+    /// Linux 以外では値が無い（`never`）。
+    pub(crate) fn layer_identities(&self) -> [LayerIdentity<'_>; 3] {
+        #[cfg(target_os = "linux")]
+        {
+            let mnt =
+                |i: usize| super::mountinfo_identity::read_fd_mnt_id(self.fds[i].as_fd()).ok();
+            let [lower, upper, work] = self.paths();
+            let [cl, cu, cw] = &self.chains;
+            [(lower, cl, mnt(0)), (upper, cu, mnt(1)), (work, cw, mnt(2))]
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match self.never {}
+        }
     }
 }
 
@@ -131,6 +156,12 @@ pub(super) fn pin_rootfs_overlay(
         };
         RootfsPinError::with_violation(invalid(e.message()), Some(reason))
     })?;
+    let Layout {
+        lower: lower_chain,
+        upper: upper_chain,
+        work: work_chain,
+        ..
+    } = layout;
     Ok(RootfsOverlayPins {
         fds: [Arc::new(lower), Arc::new(upper), Arc::new(work)],
         paths: [
@@ -138,6 +169,7 @@ pub(super) fn pin_rootfs_overlay(
             bundle.join(record.upper()),
             bundle.join(record.work()),
         ],
+        chains: [lower_chain, upper_chain, work_chain],
     })
 }
 

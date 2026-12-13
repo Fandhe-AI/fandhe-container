@@ -2,7 +2,7 @@
 //!
 //! 公開 API（`create_with_image`・`ContainerImage::with_rootfs_overlay`・`start`・実 `FileStateStore`）だけを
 //! crate の外から呼ぶ。記録と印の版、展開器との併用の拒否、既定の不変、start の拒否を具体値で確かめる。
-//! start の拒否は層の固定と bind との併用の結果（理由つきの `InvalidArgument`）と監査の記録で確かめる。
+//! start の拒否は層の固定・層へ届く bind の元・bind との併用の結果（`InvalidArgument`）と監査の記録で確かめる。
 //! `FileStateStore` は Linux 限定のため本ファイルも Linux のみ（root 不要）。
 
 #![cfg(target_os = "linux")]
@@ -287,8 +287,14 @@ fn oci2_5395_overlay_with_unpacker_is_rejected_before_register() {
     assert_eq!(missing.code(), ErrorCode::NotFound);
 }
 
-/// overlay つきで create し、config に bind を足してから start する。エラーと監査の理由を返し、launch に進まず Created のまま残ることも確かめる。
-fn start_with_overlay(sb: &Sandbox, name: &str, lower: &Path) -> (ErrorCode, String, Vec<String>) {
+/// overlay つきで create し、元が `src` の bind を config に足してから start する。エラーと監査の記録（理由、
+/// 理由の無い記録は `path:<宛先>`）を返し、launch に進まず Created のまま残ることも確かめる。
+fn start_with_overlay(
+    sb: &Sandbox,
+    name: &str,
+    lower: &Path,
+    src: &Path,
+) -> (ErrorCode, String, Vec<String>) {
     // 起動の予約はプロセス内で ID ごとのため、並列の試験どうしで ID を分ける。
     let id = ContainerId::new(name).expect("id");
     let store = sb.store();
@@ -303,8 +309,6 @@ fn start_with_overlay(sb: &Sandbox, name: &str, lower: &Path) -> (ErrorCode, Str
     )
     .expect("create");
     let bundle = sb.dir.join("bundle");
-    let src = sb.dir.join("bind-src");
-    std::fs::create_dir_all(&src).expect("bind src");
     let mut config: Value =
         serde_json::from_slice(&std::fs::read(bundle.join("config.json")).expect("read config"))
             .expect("parse config");
@@ -346,6 +350,10 @@ fn start_with_overlay(sb: &Sandbox, name: &str, lower: &Path) -> (ErrorCode, Str
                     path: None,
                     reason: Some(reason),
                 } => reason.as_str().to_owned(),
+                AuditEvent::Mount {
+                    path: Some(path),
+                    reason: None,
+                } => format!("path:{}", path.as_path().display()),
                 other => panic!("unexpected event: {other:?}"),
             }
         })
@@ -360,6 +368,55 @@ fn good_layers(sb: &Sandbox) -> PathBuf {
     lower
 }
 
+/// どの層とも重ならない bind の元（sandbox 直下の兄弟）を作って返す。
+fn sibling_src(sb: &Sandbox) -> PathBuf {
+    let src = sb.dir.join("bind-src");
+    std::fs::create_dir_all(&src).expect("bind src");
+    src
+}
+
+/// OCI-2・SEC-1・SEC-4(#5395): 元が overlay の層（lower・upper・work）と同一・祖先・子孫、または symlink で
+/// 層へ届くなら、併用の拒否より前に `ForbiddenSource` で拒み、宛先つきの記録を監査へ 1 件残す。
+#[test]
+fn oci2_sec1_5395_start_rejects_bind_source_reaching_overlay_layers() {
+    type Case = (&'static str, fn(&Path) -> PathBuf);
+    let cases: [Case; 6] = [
+        ("ov-src-lower", |d| d.join("lower")),
+        ("ov-src-lower-child", |d| {
+            let child = d.join("lower/sub");
+            std::fs::create_dir_all(&child).expect("child");
+            child
+        }),
+        ("ov-src-upper", |d| d.join("bundle/upper")),
+        ("ov-src-work", |d| d.join("bundle/work")),
+        ("ov-src-lower-parent", |d| d.join("lower")),
+        ("ov-src-link", |d| {
+            let link = d.join("upper-link");
+            std::os::unix::fs::symlink(d.join("bundle/upper"), &link).expect("link");
+            link
+        }),
+    ];
+    for (name, src) in cases {
+        let sb = Sandbox::new();
+        let lower = if name == "ov-src-lower-parent" {
+            let lower = sb.dir.join("lower/deep");
+            std::fs::create_dir_all(&lower).expect("deep lower");
+            lower
+        } else {
+            good_layers(&sb)
+        };
+        assert_eq!(
+            start_with_overlay(&sb, name, &lower, &src(&sb.dir)),
+            (
+                ErrorCode::InvalidArgument,
+                "mounts[0]: bind mount source is a forbidden host path".to_owned(),
+                vec!["path:/mnt".to_owned()]
+            ),
+            "{name}"
+        );
+    }
+}
+
 /// OCI-2・SEC-1・SEC-4(#5395): 層の固定に通った overlay でも、bind mount との併用は launch の前に
 /// `InvalidArgument` で拒み、理由 `rootfs_overlay_with_bind_mounts` を監査へ 1 件記録する。
 #[test]
@@ -367,7 +424,7 @@ fn oci2_sec4_5395_start_rejects_rootfs_overlay_with_bind_mounts() {
     let sb = Sandbox::new();
     let lower = good_layers(&sb);
     assert_eq!(
-        start_with_overlay(&sb, "ov-ok", &lower),
+        start_with_overlay(&sb, "ov-ok", &lower, &sibling_src(&sb)),
         (
             ErrorCode::InvalidArgument,
             "bind mounts cannot be combined with a rootfs overlay yet".to_owned(),
@@ -383,7 +440,12 @@ fn oci2_sec4_5395_start_audits_unreachable_overlay_layer_with_bind() {
     let symlink = "rootfs overlay layer must be a directory reachable without symlinks";
     let missing = Sandbox::new();
     assert_eq!(
-        start_with_overlay(&missing, "ov-missing", &missing.dir.join("no-such-lower")),
+        start_with_overlay(
+            &missing,
+            "ov-missing",
+            &missing.dir.join("no-such-lower"),
+            &sibling_src(&missing)
+        ),
         (
             ErrorCode::InvalidArgument,
             symlink.to_owned(),
@@ -394,7 +456,7 @@ fn oci2_sec4_5395_start_audits_unreachable_overlay_layer_with_bind() {
     let link = dangling.dir.join("lower-link");
     std::os::unix::fs::symlink(dangling.dir.join("no-such"), &link).expect("link");
     assert_eq!(
-        start_with_overlay(&dangling, "ov-dangling", &link),
+        start_with_overlay(&dangling, "ov-dangling", &link, &sibling_src(&dangling)),
         (
             ErrorCode::InvalidArgument,
             symlink.to_owned(),

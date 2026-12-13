@@ -87,8 +87,8 @@ use crate::traits::types::ErrorCode;
 use super::launch_status::{
     ExecPhaseOutcome, ExecPhaseStep, LaunchAudit, PrePivotStatus, PrePivotStatusError,
     read_exec_phase_until_close, read_line_bounded, read_mount_identity_block,
-    read_pre_pivot_status, read_pre_pivot_status_leaving_tail, resolve_exec_phase_status,
-    resolve_pre_pivot_status,
+    read_pre_pivot_status, read_pre_pivot_status_leaving_tail, read_root_identity_line,
+    resolve_exec_phase_status, resolve_pre_pivot_status, verify_overlay_root,
 };
 use super::netns_sync::{
     AttachCheck, NETNS_SYNC_ACK_TIMEOUT, NetnsCheck, NetnsHandover, NetnsSyncRequest,
@@ -107,7 +107,7 @@ use super::{
     ChildSubreaper, ExecError, IsolationPlan, IsolationStage, StagePipeline,
     SubordinateIsolationPlan, isolate, isolate_rootless_subordinate_no_flush,
 };
-use crate::launch_isolation::RecordedMountIdentity;
+use crate::launch_isolation::{RecordedMountIdentity, RootIdentity};
 use crate::oci_runtime::NetnsAttachHook;
 
 /// 報告行の最大バイト数(LF を含む)。最長の行(`R FAILED_PRECONDITION isolate\n` 約 30 バイト)より大きい固定上限。
@@ -683,6 +683,10 @@ pub(crate) fn spawn_container_via_intermediate(
     };
     // 子が状態 pipe で返す識別子のブロックの期待列（Mount 由来のルールの位置）。fork の前に ruleset から計算する（#3201）。
     let expected_mounts = stages.mount_rule_positions();
+    let overlay_root = setup
+        .rootfs_overlay
+        .is_some()
+        .then_some(proc_mountinfo as MountinfoOf);
     launch_via_intermediate(
         sys::self_is_single_threaded,
         |status, report, gate_r, listener_end, netns_end, pty_end| {
@@ -706,6 +710,7 @@ pub(crate) fn spawn_container_via_intermediate(
             intermediate_body(&mut ops)
         },
         Some(&expected_mounts),
+        overlay_root,
         netns,
         terminal,
         subreaper,
@@ -728,6 +733,43 @@ fn with_status<'a>(setup: PrePivotSetup<'a>, status: &'a std::fs::File) -> PrePi
     }
 }
 
+/// PID 1 の mountinfo を読む関数（本番は [`proc_mountinfo`]。試験は固定の本文を返す）。
+type MountinfoOf = fn(u32) -> Option<String>;
+
+/// `/proc/<pid>/mountinfo` を上限つきで読む。PID 1 は C が回収するまで pid を保つ（subreaper）。
+fn proc_mountinfo(pid: u32) -> Option<String> {
+    crate::oci_runtime::mountinfo_identity::read_mountinfo_bounded(&format!(
+        "/proc/{pid}/mountinfo"
+    ))
+    .ok()
+}
+
+/// PID 1 が返した pivot 後の `/` の識別子を、PID 1 の mountinfo で照合する（OCI-2・SEC-1・SEC-4・SUP-6・#5467）。
+/// - 戻り値: 照合済みの識別子（launcher が分離の記録の root に使う）
+/// - エラー: 行の欠落・形式違反・期限切れは記録なし。mountinfo が読めない・合わないときは `rootfs_moved` で監査に 1 件
+///
+/// `rootfs_moved` を流用するのは、pivot 後の `/` が想定の rootfs でないという同じ意味のため（理由の語彙は増やさない）。
+fn verify_reported_root(
+    reported: Result<RootIdentity, PrePivotStatusError>,
+    pid1: u32,
+    mountinfo_of: MountinfoOf,
+    audit: LaunchAudit<'_>,
+) -> Result<RootIdentity, Box<AuditedRejection<ExecError>>> {
+    let root =
+        reported.map_err(|e| Box::new(AuditedRejection::not_applicable(e.to_exec_error())))?;
+    if mountinfo_of(pid1).is_some_and(|info| verify_overlay_root(&info, root)) {
+        return Ok(root);
+    }
+    let reason = super::ViolationReason::RootfsMoved;
+    Err(Box::new(super::record_launch_mount_rejection_at(
+        ExecError::from_violation_at(reason, None, IsolationStage::Spawn),
+        reason,
+        Some(IsolationStage::Spawn),
+        audit.container,
+        audit.sink,
+    )))
+}
+
 /// 起動に成功した PID 1 のハンドルと、PID 1 から受け取った seccomp の listener(SEC-4・#2024)。
 #[derive(Debug)]
 pub(crate) struct LaunchedChild {
@@ -740,6 +782,8 @@ pub(crate) struct LaunchedChild {
     /// 計算した期待列と完全一致を確認済み）。launcher が分離の記録へ添える（SEC-1・SEC-4・#3201）。受け渡し無しの
     /// 試験用経路は空。
     pub(crate) mount_identities: Vec<(usize, RecordedMountIdentity)>,
+    /// overlay の rootfs で照合済みの pivot 後の `/` の識別子（OCI-2・SUP-6・#5467）。overlay なしの起動は `None`。
+    pub(crate) root_identity: Option<RootIdentity>,
     /// 端末つき起動(`IntermediateSpec::terminal`)で PID 1 から受け取り検証した pty の master(CRI-6・SEC-1・#4070)。
     /// 端末を要求した起動では必ず `Some`(受け取れなければ起動失敗)。要求しない起動は `None`。
     pub(crate) pty_master: Option<PtyMaster>,
@@ -760,6 +804,7 @@ pub(crate) struct LaunchedChild {
 /// （`launch_status` の `L`/`M`。ルール位置が `expected_mounts` と完全一致すること。#3201）を読み切り、そのあと PID 1 から
 /// seccomp の listener を期限つきで受け取って検証し(EOF・期限切れ・検証の不一致は PID 1 を回収して起動失敗。
 /// fail-closed)、ACK を返す。`None` は受け渡しの無い試験用の立て替え PID 1 のためだけに使い、本番の入口は常に `Some`。
+/// `overlay_root` が `Some` なら識別子のブロックの直後に `/` の識別子を読んで照合する（[`verify_reported_root`]。#5467）。
 // 理由: 注入点(スレッド判定・中間プロセス・listener の有無)と、期限・監査・識別子・警告の出力先は独立に差し替える値で、
 // 束ねる型を作ると試験側の組み立てが増えるだけのため引数のまま渡す。
 #[allow(clippy::too_many_arguments)]
@@ -774,6 +819,7 @@ fn launch_via_intermediate(
         Option<&OwnedFd>,
     ) -> i32,
     listener_handoff: Option<&[usize]>,
+    overlay_root: Option<MountinfoOf>,
     netns: Option<NetnsCheck<'_>>,
     terminal: bool,
     subreaper: &ChildSubreaper,
@@ -973,11 +1019,19 @@ fn launch_via_intermediate(
     // `P` の直後の識別子のブロックは、listener を受け取る前に読み切る(PID 1 は `P` の後に先にこれを書く。#3201)。
     // 欠落・形式違反・期限切れは listener を受け取らず PID 1 を回収する(記録できない識別子で走らせない。fail-closed)。
     let mut mount_identities = Vec::new();
+    let mut root_identity = None;
     let status = match (status, listener_handoff) {
         (Ok(PrePivotStatus::Ready), Some(expected)) => {
             match read_mount_identity_block(&status_r, expected, remaining()) {
                 Ok(ids) => {
                     mount_identities = ids;
+                    if let Some(mountinfo_of) = overlay_root {
+                        let reported = read_root_identity_line(&status_r, remaining());
+                        match verify_reported_root(reported, pid1.get(), mountinfo_of, audit) {
+                            Ok(root) => root_identity = Some(root),
+                            Err(rejection) => return Err(kill_pid1_failure(child, *rejection)),
+                        }
+                    }
                     Ok(PrePivotStatus::Ready)
                 }
                 Err(e) => {
@@ -995,6 +1049,7 @@ fn launch_via_intermediate(
             child,
             listener: None,
             mount_identities: Vec::new(),
+            root_identity: None,
             pty_master: None,
         }),
         Ok(()) => match receive_listener_or_closed(parent_end.as_fd(), pid1.get(), deadline) {
@@ -1037,6 +1092,7 @@ fn launch_via_intermediate(
                             child,
                             listener: Some(listener),
                             mount_identities,
+                            root_identity,
                             pty_master,
                         })
                     }
@@ -1681,6 +1737,7 @@ mod tests {
     use crate::exec::launch_status::{
         ExecPhaseStep, PrePivotFailure, PrePivotStep, report_exec_failure, report_exec_ready,
         report_exec_returned, report_failure, report_mount_identities, report_ready,
+        report_root_identity,
     };
     use crate::exec::process::ChildExit;
     use crate::traits::{ContainerId, TraitError};
@@ -2165,6 +2222,7 @@ mod tests {
             },
             None,
             None,
+            None,
             false,
             &subreaper,
             audit,
@@ -2220,6 +2278,11 @@ mod tests {
         MountIdentitiesGood,
         /// 上と同じだが、2 本目のルール位置が期待(3)と食い違う 4 を書く(`Malformed`。listener は受け取らない)。
         MountIdentitiesWrongRule,
+        /// overlay の rootfs: 空のブロックの後に [`fake_overlay_mountinfo`] と dev が合う `T` 行を書き、`Good` と同じに
+        /// 進む（OCI-2・SUP-6・#5467）。
+        OverlayRootGood,
+        /// 上と同じだが dev が食い違う `T` 行を書く（`rootfs_moved` で拒否・監査 1 件）。
+        OverlayRootMismatch,
         /// 端末つき起動: listener を送って ACK を待ち、pty の master（試験用にホストの devpts で作ったもの）を pty の端へ
         /// 送ってから `R` を書く（PID 1 の終端と同じ順。CRI-6・SEC-1・#4070）。
         PtyGood,
@@ -2239,6 +2302,11 @@ mod tests {
                 Self::PtyGood | Self::PtyNonMaster | Self::PtyNeverSends | Self::PtyFailure
             )
         }
+    }
+
+    /// 偽の PID 1 の mountinfo（overlay の `/` が 1 本。dev は 0:66）。偽の PID 1 は pivot しないため固定で返す。
+    fn fake_overlay_mountinfo(_pid: u32) -> Option<String> {
+        Some("100 90 0:66 / / rw,relatime - overlay overlay rw\n".to_owned())
     }
 
     /// `MountIdentitiesGood` が書く識別子(位置 1・3)。
@@ -2315,6 +2383,15 @@ mod tests {
                     if let Some(entries) = block {
                         let _ = report_mount_identities(s, &entries);
                     }
+                    let overlay_minor = match mode {
+                        Handoff::OverlayRootGood => Some(66),
+                        Handoff::OverlayRootMismatch => Some(67),
+                        _ => None,
+                    };
+                    if let Some(minor) = overlay_minor {
+                        let root = RootIdentity::new(sys::makedev(0, minor), 2);
+                        let _ = report_root_identity(s, root);
+                    }
                     let sender = ListenerSender::new(end);
                     match mode {
                         Handoff::PtyGood
@@ -2371,7 +2448,9 @@ mod tests {
                         }
                         Handoff::Good
                         | Handoff::MountIdentitiesGood
-                        | Handoff::MountIdentitiesWrongRule => {
+                        | Handoff::MountIdentitiesWrongRule
+                        | Handoff::OverlayRootGood
+                        | Handoff::OverlayRootMismatch => {
                             match sender.hand_over(child_listener(), Duration::from_secs(10)) {
                                 Ok(()) => {
                                     let _ = report_exec_ready(s);
@@ -2506,6 +2585,11 @@ mod tests {
                 Handoff::MountIdentitiesGood | Handoff::MountIdentitiesWrongRule => &[1, 3],
                 _ => &[],
             }),
+            matches!(
+                mode,
+                Handoff::OverlayRootGood | Handoff::OverlayRootMismatch
+            )
+            .then_some(fake_overlay_mountinfo as MountinfoOf),
             None,
             mode.terminal(),
             &subreaper,
@@ -2682,6 +2766,37 @@ mod tests {
         assert!(failure.unreaped.is_empty());
         assert!(gone(pid1));
         assert!(records.is_empty());
+    }
+
+    /// OCI-2・SEC-1・SEC-4・SUP-6・#5467: overlay の rootfs では子が返した pivot 後の `/` の識別子を mountinfo の
+    /// overlay の dev と照合し、合えば `root_identity` に載せる。合わなければ PID 1 を回収し `rootfs_moved` で
+    /// 監査に 1 件残して起動失敗にする（fail-closed）。overlay なしの起動は `None`（記録は従来の値のまま）。
+    #[test]
+    fn oci2_5467_overlay_root_identity_is_verified_against_mountinfo() {
+        let _serial = serialize_forks();
+        let (result, _, _) = run_handoff(Handoff::OverlayRootGood, Duration::from_secs(20));
+        let launched = result.expect("launch must succeed");
+        assert_eq!(
+            launched.root_identity,
+            Some(RootIdentity::new(sys::makedev(0, 66), 2))
+        );
+        assert!(launched.listener.is_some());
+
+        let (result, _, pid1, records) =
+            run_handoff_audited(Handoff::OverlayRootMismatch, Duration::from_secs(20));
+        let failure = result.expect_err("must fail");
+        assert_eq!(failure.rejection.error.code, ErrorCode::FailedPrecondition);
+        assert!(failure.unreaped.is_empty());
+        assert!(gone(pid1));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].layer(), crate::audit_log::AuditLayer::Mount);
+        assert_eq!(
+            records[0].reason().map(|r| r.as_str()),
+            Some("rootfs_moved")
+        );
+
+        let (result, _, _) = run_handoff(Handoff::Good, Duration::from_secs(20));
+        assert_eq!(result.expect("launch must succeed").root_identity, None);
     }
 
     /// SEC-4・#2024: PID 1 が載せた実 listener を C が受け取り、種別・close-on-exec を満たす。PID 1 は ACK を
@@ -3376,6 +3491,7 @@ mod tests {
                 0
             },
             None,
+            None,
             Some(check),
             false,
             &subreaper,
@@ -3974,6 +4090,7 @@ mod tests {
             },
             None,
             None,
+            None,
             false,
             &_subreaper,
             audit,
@@ -4225,6 +4342,7 @@ mod tests {
         let result = launch_via_intermediate(
             || false,
             |_, _, _, _, _, _| panic!("the intermediate must not run"),
+            None,
             None,
             None,
             false,

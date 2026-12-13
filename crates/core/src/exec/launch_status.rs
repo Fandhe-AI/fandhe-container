@@ -65,7 +65,7 @@ use std::os::fd::AsFd as _;
 use std::time::{Duration, Instant};
 
 use crate::audit_log::{AuditSink, AuditedRejection};
-use crate::launch_isolation::RecordedMountIdentity;
+use crate::launch_isolation::{RecordedMountIdentity, RootIdentity};
 use crate::sys::{self, SysError};
 use crate::traits::ContainerId;
 use crate::traits::types::ErrorCode;
@@ -441,6 +441,62 @@ pub(super) fn report_mount_identities(
     (&*status)
         .write_all(block.as_bytes())
         .map_err(|e| ExecError::from_io(&e, IsolationStage::Spawn, "report the mount identities"))
+}
+
+/// 子側: overlay の rootfs で、pivot 後の `/` の識別子の行 `T <dev> <ino>` を書く（OCI-2・SUP-6・#5467）。
+///
+/// [`report_mount_identities`] の直後に書く。書けなければ先へ進まない（fail-closed）。
+pub(super) fn report_root_identity(
+    status: &std::fs::File,
+    root: RootIdentity,
+) -> Result<(), ExecError> {
+    let line = format!("T {} {}\n", root.dev(), root.ino());
+    (&*status)
+        .write_all(line.as_bytes())
+        .map_err(|e| ExecError::from_io(&e, IsolationStage::Spawn, "report the root identity"))
+}
+
+/// 親側: [`report_root_identity`] の行を期限つきで厳格に復号する（REPAIR-2・REPAIR-5）。
+///
+/// 子は untrusted なので、値は [`verify_overlay_root`] で照合してから使う。1 バイトずつ LF まで読む。
+pub(super) fn read_root_identity_line(
+    status: &std::fs::File,
+    timeout: Duration,
+) -> Result<RootIdentity, PrePivotStatusError> {
+    let bad = PrePivotStatusError::Malformed;
+    let (buf, end) = read_line_inner::<PRE_PIVOT_STATUS_MAX_BYTES>(status, timeout, true)?;
+    let text = std::str::from_utf8(buf.get(..end).unwrap_or(&[])).map_err(|_| bad)?;
+    let fields: Vec<&str> = text.strip_suffix('\n').ok_or(bad)?.split(' ').collect();
+    let ["T", dev, ino] = fields.as_slice() else {
+        return Err(bad);
+    };
+    Ok(RootIdentity::new(
+        parse_canonical_u64(dev).ok_or(bad)?,
+        parse_canonical_u64(ino).ok_or(bad)?,
+    ))
+}
+
+/// 報告された `/` が PID 1 の root の overlay の superblock の上にあるかを、PID 1 の mountinfo で照合する
+/// （OCI-2・SEC-1・SUP-6・#5467）。
+/// - 受ける条件: mount point がちょうど `/` の行が 1 本だけ・その fstype が `overlay`・`maj:min` が `root.dev()` と一致
+/// - mountinfo は対象 task の root からの相対で、カーネルが出す（子の申告ではない）
+/// - ino は mountinfo に無く照合しない。dev を overlay に縛るので、偽の ino は exec が拒否される側に倒れるだけ
+pub(super) fn verify_overlay_root(mountinfo: &str, root: RootIdentity) -> bool {
+    let mut roots = mountinfo
+        .lines()
+        .filter(|l| l.split(' ').nth(4) == Some("/"));
+    let (Some(line), None) = (roots.next(), roots.next()) else {
+        return false;
+    };
+    let fstype = line
+        .split_once(" - ")
+        .and_then(|(_, rest)| rest.split(' ').next());
+    let dev = line
+        .split(' ')
+        .nth(2)
+        .and_then(|d| d.split_once(':'))
+        .and_then(|(maj, min)| Some(sys::makedev(maj.parse().ok()?, min.parse().ok()?)));
+    fstype == Some("overlay") && dev == Some(root.dev())
 }
 
 /// 先頭 0 の無い 10 進の `u64`（`"0"` は可）。符号・空白・空文字・桁あふれは `None`。
@@ -1321,6 +1377,64 @@ mod tests {
         assert!(read_mount_identity_block(&r, &[1], Duration::from_secs(5)).is_err());
         let r = pipe_with(b"");
         assert!(read_mount_identity_block(&r, &[], Duration::from_secs(5)).is_err());
+    }
+
+    /// OCI-2・SUP-6・REPAIR-2・#5467: `T` 行は具体値で往復し、書式の違反は `Malformed`、EOF は失敗になる。
+    #[test]
+    fn oci2_5467_root_identity_line_roundtrips_and_rejects_malformed() {
+        let (r, w) = std::io::pipe().unwrap();
+        let w = std::fs::File::from(std::os::fd::OwnedFd::from(w));
+        report_root_identity(&w, RootIdentity::new(66, 2)).unwrap();
+        drop(w);
+        let r = std::fs::File::from(std::os::fd::OwnedFd::from(r));
+        let got = read_root_identity_line(&r, Duration::from_secs(5)).unwrap();
+        assert_eq!((got.dev(), got.ino()), (66, 2));
+
+        for bytes in [
+            &b"T 66\n"[..],
+            b"T 66 2 0\n",
+            b"T 066 2\n",
+            b"T  66 2\n",
+            b"M 66 2\n",
+            b"T 66 -2\n",
+            b"T 66 99999999999999999999\n",
+            b"P\n",
+        ] {
+            assert_eq!(
+                read_root_identity_line(&pipe_with(bytes), Duration::from_secs(5)).map(|_| ()),
+                Err(PrePivotStatusError::Malformed),
+                "{:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        assert!(read_root_identity_line(&pipe_with(b"T 66 2"), Duration::from_secs(5)).is_err());
+        assert!(read_root_identity_line(&pipe_with(b""), Duration::from_secs(5)).is_err());
+    }
+
+    /// OCI-2・SEC-1・SUP-6・#5467: `/` の行が 1 本だけ・overlay・`maj:min` が報告の dev と一致のときだけ受ける。
+    #[test]
+    fn oci2_5467_verify_overlay_root_requires_single_overlay_root_with_same_dev() {
+        let overlay = "100 90 0:66 / / rw,relatime - overlay overlay rw,lowerdir=/l\n\
+                       101 100 0:5 / /proc rw - proc proc rw\n";
+        let dev = crate::sys::makedev(0, 66);
+        assert!(verify_overlay_root(overlay, RootIdentity::new(dev, 1)));
+        // ino は照合しない（dev だけで縛る）。
+        assert!(verify_overlay_root(overlay, RootIdentity::new(dev, 999)));
+        // dev の不一致・overlay でない・`/` が無い・`/` が 2 本・解析できない dev は拒否する。
+        assert!(!verify_overlay_root(
+            overlay,
+            RootIdentity::new(crate::sys::makedev(0, 67), 1)
+        ));
+        let ext4 = "100 90 0:66 / / rw - ext4 /dev/sda1 rw\n";
+        assert!(!verify_overlay_root(ext4, RootIdentity::new(dev, 1)));
+        let no_root = "101 100 0:66 / /proc rw - overlay overlay rw\n";
+        assert!(!verify_overlay_root(no_root, RootIdentity::new(dev, 1)));
+        let stacked = "100 90 0:66 / / rw - overlay overlay rw\n\
+                       102 100 0:66 / / rw - overlay overlay rw\n";
+        assert!(!verify_overlay_root(stacked, RootIdentity::new(dev, 1)));
+        let bad_dev = "100 90 0-66 / / rw - overlay overlay rw\n";
+        assert!(!verify_overlay_root(bad_dev, RootIdentity::new(dev, 1)));
+        assert!(!verify_overlay_root("", RootIdentity::new(dev, 1)));
     }
 
     /// 段の一覧は全 variant を網羅する（`ErrorCode` は types.rs の試験）（足し忘れの検出。REPAIR-2）。

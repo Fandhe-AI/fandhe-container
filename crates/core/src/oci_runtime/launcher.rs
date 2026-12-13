@@ -1217,6 +1217,9 @@ struct Spawned {
     /// 子が返した Mount 由来のルールの launch 時の識別子(`(ルール位置, 識別子)`。SEC-1・SEC-4・#3201)。本番の入口は
     /// 必ず `Some`(空もあり得る)。`None` は識別子を持たない偽の launcher だけで、分離の記録は識別子なしのまま残る。
     mount_identities: Option<Vec<(usize, crate::launch_isolation::RecordedMountIdentity)>>,
+    /// overlay の rootfs で照合済みの pivot 後の `/` の識別子（OCI-2・SUP-6・#5467）。`Some` なら分離の記録の root を
+    /// 差し替える。overlay なしは `None` で、fork 前に rootfs の fd から取った値のまま。
+    root_identity: Option<crate::launch_isolation::RootIdentity>,
     /// PID 1 から受け取った init の pty の master(端末つき起動の本番の入口は必ず `Some`。CRI-6・SEC-1・#4070)。
     pty_master: Option<crate::exec::PtyMaster>,
 }
@@ -2026,6 +2029,7 @@ impl Inner {
             stdin,
             listener,
             mount_identities,
+            root_identity,
             pty_master,
         } = spawned;
         // pid 0 は実在する子ではない(`kill(0)` は自プロセスグループへ届くため、触らずに拒否する)。
@@ -2055,6 +2059,10 @@ impl Inner {
                     ));
                 }
             },
+            None => isolation_record,
+        };
+        let isolation_record = match root_identity {
+            Some(root) => isolation_record.with_root(root),
             None => isolation_record,
         };
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
@@ -2731,6 +2739,7 @@ impl LaunchOps for RealOps {
             stdin,
             listener: launched.listener,
             mount_identities: Some(launched.mount_identities),
+            root_identity: launched.root_identity,
             pty_master: launched.pty_master,
         })
     }
@@ -2897,6 +2906,8 @@ mod tests {
         warnings: Arc<Mutex<Vec<String>>>,
         /// 成功する spawn が試験用の pty の master を返すか(端末つき起動の模擬。CRI-6・#4070)。
         give_pty_master: bool,
+        /// 成功する spawn が返す照合済みの `/` の識別子（overlay の模擬。#5467）。
+        give_root_identity: Option<crate::launch_isolation::RootIdentity>,
     }
 
     impl FakeOps {
@@ -2922,6 +2933,7 @@ mod tests {
                 probe: crate::audit_log::KernelAuditProbe::all_clear(),
                 warnings: Arc::new(Mutex::new(Vec::new())),
                 give_pty_master: false,
+                give_root_identity: None,
             }
         }
     }
@@ -3062,6 +3074,7 @@ mod tests {
                 stdin,
                 listener: None,
                 mount_identities: None,
+                root_identity: self.give_root_identity,
                 pty_master: self.give_pty_master.then(|| {
                     crate::exec::open_host_pty_for_test(crate::exec::WindowSize::new(0, 0))
                         .expect("host pty")
@@ -6118,6 +6131,20 @@ mod tests {
             "stdin pipe cannot be combined with a terminal; write to the pty master instead"
         );
         assert!(!ev.lock().unwrap().iter().any(|e| e.starts_with("spawn")));
+    }
+
+    /// OCI-2・SUP-6・#5467: spawn が照合済みの `/` の識別子を返したら、分離の記録の root はその値になる
+    /// （返さなければ rootfs の fd の値のまま。`sup6_launch_isolation_is_recorded_from_the_same_ruleset`）。
+    #[test]
+    fn oci2_5467_launch_records_the_verified_overlay_root() {
+        let root = crate::launch_isolation::RootIdentity::new(0x42, 7);
+        let ev = events();
+        let mut ops = FakeOps::new(&ev);
+        ops.give_root_identity = Some(root);
+        let l = launcher(ops, rootless(), None);
+        let spec = spec_for("overlay-root", serde_json::json!({}));
+        let p = l.launch(&spec, Duration::from_secs(1)).expect("launch");
+        assert_eq!(p.launch_isolation().expect("record").root(), root);
     }
 
     /// CRI-6(#4070): opt-in 済みの launcher は子が返した pty の master をハンドルに持たせ、1 回だけ取り出せる。

@@ -204,17 +204,18 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   このため overlay の記録を overlay なしとして start・書き戻しすることは無い。代わりに古いバイナリの `list` は全件で、`delete` もこの記録で失敗する。
   古いバイナリの案内どおりに purge すると参照が外れ下位層が回収の対象になるため、新しいバイナリへ戻してから扱う
 - start は overlay の記録から 3 層を 1 要素ずつリンク非追従で開いて固定し、launch の仕様へ載せる。upper・work と `root.path` の重なりの検査は start のマウントの前に行う
-- 次の 2 つは overlay との併用を、予約と launch の前に拒む
-  - `mounts[]` の bind（暗黙の `/proc`・`/dev` 系を除く）: `InvalidArgument`・監査の理由 `rootfs_overlay_with_bind_mounts`。
-    この start の拒否は #5481 で外す。拒んでいる間は、コンテナの書き込みをホストから見る手段が上位層の読み取りだけになる。
-    拒否の前に元の検査は通す。固定した lower・upper・work と同一・祖先・子孫の元（symlink 経由を含む）は
-    `ForbiddenSource` で拒み、層は固定時の鎖を持つ保護ルートとして bind の集合へ載る
-    - 適用の段の照合は実装済み（`exec::bind_mounts::mount_binds_over`・照合は `check_overlay_root`）。
-      rootfs が「覆われた宛先の上の overlay とその自己 bind」であることを mountinfo と mnt_id で照合してから、宛先を overlay の top から解決する。
-      照合できない・食い違うときは `FailedPrecondition`。試験は実機前提の `tests/rootfs_overlay_mount.rs` と `exec/bind_mounts.rs` の単体試験
-  - restart（supervisor の restart ポリシーが `No` 以外・再 launch）: `FailedPrecondition`（後続の本で外す）。
-    前の overlay の superblock が残ったまま同じ upper・work を使い回す安全性を確かめていないため（上の「restart の窓」）。ポリシーは start の入口で拒み、最初の終了の後に失敗させない。
-    監査の記録は無く、エラーのメッセージだけを返す
+- `mounts[]` の bind（暗黙の `/proc`・`/dev` 系を除く）は overlay と併用できる
+  - start: 固定した lower・upper・work と同一・祖先・子孫の元（symlink 経由を含む）を `ForbiddenSource` で拒み、
+    層を固定時の鎖を持つ保護ルートとして bind の集合へ載せる
+  - 適用の段: rootfs が「覆われた宛先の上の overlay とその自己 bind」であることを mountinfo と mnt_id で照合してから、
+    宛先を overlay の top から 1 要素ずつリンク非追従で解決する（無い先は上位層に作る）。照合できない・食い違うときは `FailedPrecondition`。
+    mnt_id は mount namespace ごとに違うので、照合には establish の後に開いた `move_mount` の宛先の fd を使う
+  - `..` の鎖は覆われた宛先を飛ばすため、その (dev, ino) を rootfs の鎖に足し、そこを元にする bind も拒む
+  - 監査の理由 `rootfs_overlay_with_bind_mounts` は出さないが、記録の語彙として残す
+  - 照合の試験は実機前提の `tests/rootfs_overlay_mount.rs` と `exec/bind_mounts.rs` の単体試験
+- restart（supervisor の restart ポリシーが `No` 以外・再 launch）は overlay との併用を、予約と launch の前に `FailedPrecondition` で拒む（後続の本で外す）。
+  前の overlay の superblock が残ったまま同じ upper・work を使い回す安全性を確かめていないため（上の「restart の窓」）。ポリシーは start の入口で拒み、最初の終了の後に失敗させない。
+  監査の記録は無く、エラーのメッセージだけを返す
 - exec は pivot 後の `/` の (dev, ino) を root の識別子として記録し、それと照合する（rootfs のディレクトリの識別子は overlay の下段で、top と違うため）
 
 ## 判断事項

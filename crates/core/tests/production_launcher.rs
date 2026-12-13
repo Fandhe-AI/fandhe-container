@@ -2160,7 +2160,7 @@ mod linux {
     /// - 記録の root（exec が参加後の `/` と比べる値。#5471）が `stat(/proc/<pid>/root)` と一致し、ホスト側の空の rootfs とは違う
     ///   （通常の rootfs に落ちていれば一致してしまう）。`/proc/<pid>/mountinfo` の `/` は 1 行だけで種別が overlay
     /// - コンテナ内の追記と新規作成が upper に現れ、lower とホスト側の rootfs は変わらない
-    /// - 観測を bind でなく upper 経由にするのは、overlay と bind mount の併用を start が拒むため（`rootfs_overlay_with_bind_mounts`）
+    /// - `/data` の bind（両層に無い先）は overlay の top に載り、書き込みがホスト側の元に現れ、宛先は upper に作られる
     /// - exec の本番入口は supervisor にあるため、exec 自体の照合は supervisor 側の試験に任せる
     fn scenario_ov_rootfs_overlay(env: &Env, tag: u32) {
         // lower は bundle の外（イメージストアの展開済みの木に相当）に置く。
@@ -2169,7 +2169,14 @@ mod linux {
         let ld = make_rootfs(&lower, true);
         std::fs::write(lower.join(OV_MARKER_FILE), OV_MARKER_CONTENT).expect("write lower marker");
         let bundle = Bundle::new("ov");
-        write_config(&bundle, &ld, &["--with-overlay"], json!([]));
+        let src = Bundle::new("ov-src");
+        let mounts = json!([{
+            "destination": BIND_DEST,
+            "type": "bind",
+            "source": src.dir.to_str().expect("utf8 source path"),
+            "options": ["bind", "rw"]
+        }]);
+        write_config(&bundle, &ld, &["--with-overlay", "--with-bind"], mounts);
         let id = ContainerId::new(format!("plov{tag}")).expect("id");
         let manifest = ImageManifestDigest::new(
             "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -2243,6 +2250,11 @@ mod linux {
             reader_slot = Some(spawn_reader(stdout));
             let lines = collect_probe(&reader_slot, &started, output.stderr);
             assert_eq!(value_of(&lines, "OVERLAY_WRITE"), "ok");
+            assert_eq!(value_of(&lines, "BIND_WRITE"), "ok");
+            assert!(
+                value_of(&lines, "BIND_OPTS").split(',').any(|o| o == "rw"),
+                "bind must be mounted rw on the overlay top"
+            );
             let read =
                 |p: PathBuf| std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p:?}: {e}"));
             assert_eq!(read(upper.join(OV_NEW_FILE)), OV_NEW_CONTENT);
@@ -2251,6 +2263,11 @@ mod linux {
                 format!("{OV_MARKER_CONTENT}{OV_APPENDED}")
             );
             assert_eq!(read(lower.join(OV_MARKER_FILE)), OV_MARKER_CONTENT);
+            assert_eq!(read(src.dir.join(BIND_FILE)), BIND_CONTENT);
+            assert!(
+                upper.join(BIND_DEST.trim_start_matches('/')).is_dir(),
+                "bind destination must be created in upper"
+            );
             assert!(
                 !lower.join(OV_NEW_FILE).exists(),
                 "lower must stay unchanged"
@@ -2263,7 +2280,7 @@ mod linux {
                 "host-side rootfs must stay empty"
             );
             println!(
-                "production_launcher: rootfs overlay start recorded the pivoted root, overlay at /, writes in upper, lower unchanged"
+                "production_launcher: rootfs overlay start recorded the pivoted root, overlay at /, writes in upper, lower unchanged, bind on the top"
             );
         }));
 

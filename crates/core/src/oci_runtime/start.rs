@@ -877,7 +877,7 @@ fn build_spec(
 
 /// `build_spec`（試験用の薄い入口）の本体。start の本番経路（`claim_inner_with_swap`）が呼ぶ。
 /// `pin_swap` は rootfs の固定の直前に呼ぶ試験専用の差し込み（本番は `None`。#2623）。
-/// `overlay` は状態に記録した overlay の 3 層（OCI-2・#5395。固定して仕様へ載せる。bind との併用は拒む）。
+/// `overlay` は状態に記録した overlay の 3 層（OCI-2・#5395。固定して仕様へ載せる）。
 ///
 /// 拒否と適用（SEC-1・SEC-5・CORE-5・REPAIR-3。`linux` の指定の拒否は `reject_unsupported_linux`）:
 /// - 適用済み: `process.cwd`（pivot 直後に fd 起点で適用）と、`process.user` の uid・gid・`additionalGids`（launcher が user namespace
@@ -1027,7 +1027,7 @@ fn build_spec_with_swap(
         None => None,
     };
     // bind mount の検証は予約と fork の前に終える（失敗してもプロセスのいない Running を残さない。#1915）。
-    // overlay では固定した層も保護して検証してから、適用の段が未対応の併用を拒む（OCI-2・SEC-4・#5395）。
+    // overlay では固定した層も保護ルートに載せる。宛先は適用の段が overlay の top で解決する（OCI-2・SEC-1・#5395）。
     let overlay_layers = overlay_pinned.as_ref().map(|(_, pins)| pins);
     let bind_mounts = validate_bind_mounts(
         &config,
@@ -1038,9 +1038,6 @@ fn build_spec_with_swap(
         id,
         launcher,
     )?;
-    if overlay_layers.is_some() && !bind_mounts.is_empty() {
-        return Err(reject_rootfs_overlay_with_bind_mounts(id, launcher));
-    }
     // `/sys` の sysfs（#2020）。拒否は bind と同じく launcher の監査 sink へ記録する（記録の成否は結果を変えない）。
     let sysfs = SysfsMountSpec::from_mounts(config.mounts()).map_err(|err| {
         let (code, message) = (err.code(), err.message());
@@ -1227,32 +1224,6 @@ fn pin_rootfs_audited(
     launcher: &dyn ProcessLauncher,
 ) -> Result<RootfsDir, TraitError> {
     RootfsDir::pin(bundle, rootfs).map_err(|err| audit_rootfs_pin_error(err, id, launcher))
-}
-
-/// overlay の rootfs と bind mount（暗黙の `/proc`・`/dev` 系を除く）の併用を `InvalidArgument` で拒み、理由を監査へ記録する。
-///
-/// 併用は未対応（bind の先を overlay の top で解決する配線が無い。OCI-2・SEC-1・#5395）。非 Linux は rootfs の固定が先に
-/// `Unimplemented` で拒むためここへ来ないが、理由型が Linux 限定なので記録は Linux だけで行う。
-fn reject_rootfs_overlay_with_bind_mounts(
-    id: &ContainerId,
-    launcher: &dyn ProcessLauncher,
-) -> TraitError {
-    let error = TraitError::new(
-        ErrorCode::InvalidArgument,
-        "bind mounts cannot be combined with a rootfs overlay yet",
-    );
-    #[cfg(target_os = "linux")]
-    let error = audit_rootfs_pin_error(
-        RootfsPinError::with_violation(
-            error,
-            Some(crate::exec::ViolationReason::RootfsOverlayWithBindMounts),
-        ),
-        id,
-        launcher,
-    );
-    #[cfg(not(target_os = "linux"))]
-    let _ = (id, launcher);
-    error
 }
 
 /// 固定の失敗の理由を launcher の拒否の記録先へ層 `mount` で記録し、拒否の `TraitError` を返す（SEC-4）。
@@ -2412,18 +2383,43 @@ mod tests {
         );
     }
 
-    /// OCI-2・SEC-1・SEC-4(#5395): overlay と bind mount の併用は、層を固定した後・予約と launch の前に
-    /// `InvalidArgument` で拒み、理由 `rootfs_overlay_with_bind_mounts` を 1 件だけ監査へ記録する。
+    /// OCI-2・SEC-1(#5395): overlay と bind mount の併用は、固定した 3 層と bind の集合を同じ launch の仕様へ載せて
+    /// 起動する（監査なし）。層が保護ルートに載ることは `..._validate_bind_mounts_carries_overlay_layers` が見る。
     #[cfg(target_os = "linux")]
     #[test]
-    fn oci2_sec4_5395_start_rejects_rootfs_overlay_with_bind_mounts() {
+    fn oci2_sec1_5395_start_launches_rootfs_overlay_with_bind_mounts() {
+        let name = "ov-start-bind";
+        let (b, mut store) = created(name);
+        let parent = b.dir.parent().expect("parent");
+        std::fs::create_dir_all(parent.join("lower")).expect("lower");
+        store.state_root = parent.join("state");
+        std::fs::create_dir_all(&store.state_root).expect("state");
+        let src = parent.join(format!("{name}-src"));
+        std::fs::create_dir_all(&src).expect("src");
+        let mut cfg = valid_config();
+        cfg["mounts"] =
+            json!([{"destination": "/mnt", "type": "bind", "source": src, "options": ["bind"]}]);
+        b.write_config(&cfg);
+        let lower = good_layers(&b.dir);
+        with_overlay(&store, name, &lower);
+        let launcher = RecordingLauncher::new(false);
+        let sink = Arc::new(crate::audit_log::mount::tests::VecSink::new(false));
+        assert!(launcher.audit.set(Arc::clone(&sink)).is_ok());
+        let rec = run(&store, &launcher, name).expect("start");
+        assert_eq!(rec.status().state(), ContainerState::Running);
+        assert!(sink.snapshot().is_empty());
+        let specs = launcher.specs.lock().expect("lock");
+        let [spec] = specs.as_slice() else {
+            panic!("launch calls: {}", specs.len());
+        };
+        assert!(spec.rootfs_overlay().is_some());
         assert_eq!(
-            start_overlay_rejected("ov-start-bind", good_layers, true),
-            (
-                ErrorCode::InvalidArgument,
-                "bind mounts cannot be combined with a rootfs overlay yet".to_owned(),
-                vec!["rootfs_overlay_with_bind_mounts".to_owned()]
-            )
+            spec.bind_mounts()
+                .mounts()
+                .iter()
+                .map(|m| (m.destination().as_str(), m.source_path()))
+                .collect::<Vec<_>>(),
+            [("/mnt", src.as_path())]
         );
     }
 

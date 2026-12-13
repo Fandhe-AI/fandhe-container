@@ -337,7 +337,7 @@ pub enum ViolationReason {
     RootfsOverlayLayersOverlap,
     /// start が固定した overlay の upper・work が bundle の配下にない（OCI-2・SEC-1・#5395）。
     RootfsOverlayLayerOutsideBundle,
-    /// start が overlay の rootfs と bind mount の併用を拒んだ（併用は未対応。OCI-2・SEC-1・#5395）。
+    /// overlay の rootfs と bind mount の併用の拒否。現在は出さない（記録の語彙と中継の枠を保つため残す。OCI-2・#5395）。
     RootfsOverlayWithBindMounts,
 }
 

@@ -41,6 +41,7 @@ use super::namespace_join::{
     NamespaceJoin, NetnsJoinTarget, PinnedNetnsJoin, PinnedPidTarget, PinnedPodShm, PodShmSource,
 };
 use super::network_mode::{EffectiveNetwork, LaunchNetworkMode};
+use super::rootfs_overlay_pin::RootfsOverlayPins;
 use super::sysfs_mount::SysfsMountSpec;
 use super::working_dir::ContainerWorkingDir;
 use crate::traits::{CgroupPlacement, ContainerId, ErrorCode, Signal, TraitError};
@@ -531,6 +532,9 @@ pub struct LaunchSpec {
     /// fd に固定し検証済み。無ければ `None`。本番 launcher が init の pivot 前段へ渡し、launcher 自身の起動オプションの
     /// 有無と照合する(転送漏れによる黙った縮退を拒否する。CRI-2・CORE-3・SEC-1・SEC-5・#4822)。
     pinned_pod_shm: Option<PinnedPodShm>,
+    /// overlay の 3 層の固定（記録に overlay があるときだけ。start が配置を検査済み）。本番 launcher が init の
+    /// pivot 前段で rootfs へ overlay を組む（OCI-2・SEC-1・#5395）。restart の再 launch は `check_relaunch` が拒む。
+    rootfs_overlay: Option<RootfsOverlayPins>,
     /// start が起動オプションと config を突き合わせた network の実効の扱い(NET-6・SEC-1・#3058)。
     network: EffectiveNetwork,
     /// 突き合わせに使ったモード(launcher が自身のモードと照合し、転送漏れによる縮退を拒否する)。
@@ -580,10 +584,44 @@ impl LaunchSpec {
             namespace_join: None,
             pinned_netns: None,
             pinned_pod_shm: None,
+            rootfs_overlay: None,
             network: EffectiveNetwork::HostShared,
             network_mode: LaunchNetworkMode::FromConfig,
             state_root: None,
             terminal: false,
+        }
+    }
+
+    /// 固定済みの overlay の 3 層を載せる（`start` と launcher の試験が呼ぶ。#5395）。
+    #[cfg_attr(
+        not(all(test, target_os = "linux")),
+        expect(
+            dead_code,
+            reason = "start が overlay を載せるのは 4c-3 の次の PR（#5395）"
+        )
+    )]
+    pub(super) fn with_rootfs_overlay(mut self, pins: Option<RootfsOverlayPins>) -> Self {
+        self.rootfs_overlay = pins;
+        self
+    }
+
+    /// overlay の 3 層（無ければ通常の rootfs。OCI-2・#5395）。
+    pub(crate) fn rootfs_overlay(&self) -> Option<&RootfsOverlayPins> {
+        self.rootfs_overlay.as_ref()
+    }
+
+    /// この仕様で restart の再 launch をしてよいか（SUP-3・OCI-2）。
+    ///
+    /// overlay の仕様は `FailedPrecondition` で拒む（fail-closed）。前の overlay の superblock が残ったまま同じ
+    /// upper・work を使い回す安全性を確かめていないため（`index=off`。docs/design/shared-rootfs-overlay.md）。
+    /// restart の経路（supervisor の再 launch）が launch の前に呼ぶ。
+    pub fn check_relaunch(&self) -> Result<(), TraitError> {
+        match self.rootfs_overlay() {
+            Some(_) => Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "restart of a container with a rootfs overlay is not supported",
+            )),
+            None => Ok(()),
         }
     }
 

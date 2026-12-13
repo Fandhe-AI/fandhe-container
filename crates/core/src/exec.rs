@@ -230,6 +230,7 @@ pub use launch_status::relay_mount_binds_failure_for_test;
 pub use launch_status::relay_rootfs_overlay_rejections_for_test;
 /// netns の素性の照合（NET-6・SEC-1）。launcher と `launch_intermediate` が使う crate 内の再公開。
 pub(crate) use netns_sync::{NetnsExpectation, NetnsHandover, NetnsIdentity, NetnsSyncRequest};
+pub(crate) use overlay_rootfs::OverlayLayerPaths;
 pub(crate) use pod_shm::PodShmSetup;
 /// 試験専用の再公開（`oci_runtime::namespace_join` の実機前提試験が本番の複製の関数を直接呼ぶ）。
 #[cfg(test)]
@@ -248,7 +249,7 @@ pub use process::{
     EXIT_EXEC_NOT_FOUND, EXIT_SETUP_FAILED, Entrypoint, ExecChildStep, ExecExit,
     LaunchPidfdUnavailable, SignalDelivery, exec_entrypoint,
 };
-pub(crate) use process::{ConfigPaths, PrePivotSetup, PreparedLaunchFailure};
+pub(crate) use process::{ConfigPaths, PrePivotSetup, PreparedLaunchFailure, RootfsOverlaySetup};
 /// 結合試験 `tests/exec_child_setup.rs` 専用の再公開（SUP-6・TASK-163 追補。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(all(feature = "exec-test-support", not(test)))]
 #[doc(hidden)]

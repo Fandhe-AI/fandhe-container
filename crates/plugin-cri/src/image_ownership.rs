@@ -2,8 +2,8 @@
 //! （SEC-5・CORE-6・OCI-1・REPAIR-1・#4798。判断は #4777 の判断事項 2）。
 //!
 //! # 役割
-//! plugin-cri の本番の展開（helper 入口 H1・ずれの照合 H5 が使う部品）が cli に依存せずに、cli の
-//! `crates/cli/src/image_ownership.rs` と同じ変換を使うための複製。core の `IdMapSet`（範囲写像は
+//! cli の `crates/cli/src/image_ownership.rs` と同じ変換の複製（一致は fixture で担保する）。本番の展開が使うのは
+//! `to_oci_map` だけで、[`extract_ownership_for`] の利用者は fixture の照合だけ。core の `IdMapSet`（範囲写像は
 //! `resolve_id_maps`、1 対 1 は `single_id_mapping`）を oci の `IdMap` へ移し（oci は core に依存しない）、
 //! `ExtractChownMode` で `ChownMapped` / `ChownInUserNamespace` を選ぶ。passwd からの所有者解決
 //! （cli の `resolve_extract_ownership`）は呼び出し元が出てから足す。
@@ -13,7 +13,7 @@
 //! （`tests/image_ownership_fixture.rs`。cli 側も同じ照合ドライバを取り込む）。片方だけ直すと落ちる。
 //!
 //! # 呼び出し元
-//! `extract_identity`（#4801）。エラー文言は固定の英語で、パス・ユーザー名・errno を含めない。
+//! `to_oci_map` は `extract_identity`・`userns_helper` が使う。エラー文言は固定の英語で、パス・ユーザー名・errno を含めない。
 
 use fandhe_container_core::oci_runtime::SubordinateIdSource;
 use fandhe_container_core::rootless::{IdMapSet, single_id_mapping};

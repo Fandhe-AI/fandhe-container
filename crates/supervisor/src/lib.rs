@@ -59,6 +59,8 @@ mod deadline_read;
 mod deadline_store;
 #[cfg(target_os = "linux")]
 pub mod exec;
+#[cfg(target_os = "linux")]
+pub mod extract_credentials;
 mod flock_release;
 pub mod health;
 pub mod healthcheck;

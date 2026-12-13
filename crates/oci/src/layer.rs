@@ -20,6 +20,7 @@
 
 mod anchored;
 pub mod extract;
+pub mod extract_identity;
 pub mod idmap;
 mod rootfs_read;
 

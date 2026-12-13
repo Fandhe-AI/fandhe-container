@@ -49,6 +49,7 @@ pub(super) use imp::BundleOverlayDirs;
 /// - 照合: 記録の証跡（印のトークンと upper・work の (dev, ino)）と合わなければ何も消さない。証跡の無い記録も同じ
 /// - 順序: config の `root.path`（名前 1 つ）を `rmdir` → upper・work の木 → 印 → 空の `.fandhe-overlay`
 /// - rootfs が空でない・マウントポイント・symlink、lower が bundle の下なら何も消さず `FailedPrecondition`
+/// - rootfs の `rmdir` の後に木の削除で止まる（途中のマウント・権限）と、一部が消えた状態で `Kept` になる
 /// - 戻り値: 1 つでも消せば `Removed`、どれも無ければ `NotPresent`
 #[cfg(target_os = "linux")]
 pub(super) fn remove_overlay_dirs(
@@ -242,9 +243,10 @@ mod imp {
     fn read_owner_token(dir: BorrowedFd<'_>) -> Option<String> {
         use std::io::Read;
         use std::os::unix::fs::OpenOptionsExt;
+        // FIFO に差し替えられても open で止まらないよう非ブロッキングで開く（REPAIR-5）。
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(sys::O_NOFOLLOW)
+            .custom_flags(sys::nofollow_nonblock_open_flags()?)
             .open(owner_file_path(dir))
             .ok()?;
         if !file.metadata().ok()?.is_file() {

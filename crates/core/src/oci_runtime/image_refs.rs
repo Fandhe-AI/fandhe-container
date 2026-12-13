@@ -147,6 +147,7 @@ pub struct ContainerImage<'a> {
     /// core が作る rootfs の木を消す権限（既定はホストの実効 ID）。
     rootfs_privilege: &'a ImageRootfsPrivilege,
     rootfs_overlay: Option<&'a RootfsOverlayRecord>,
+    bundle_overlay_lower: Option<&'a std::path::Path>,
 }
 
 impl<'a> ContainerImage<'a> {
@@ -158,6 +159,7 @@ impl<'a> ContainerImage<'a> {
             unpacker: None,
             rootfs_privilege: &HOST_PRIVILEGE,
             rootfs_overlay: None,
+            bundle_overlay_lower: None,
         }
     }
 
@@ -186,6 +188,21 @@ impl<'a> ContainerImage<'a> {
     pub fn with_rootfs_overlay(mut self, overlay: &'a RootfsOverlayRecord) -> Self {
         self.rootfs_overlay = Some(overlay);
         self
+    }
+
+    /// [`Self::with_rootfs_overlay`] の bundle の準備を core に任せる形（CLI の `create --rootfs-overlay`。OCI-2・#5395）。
+    ///
+    /// - 動作: create が bundle のロックの下で空の rootfs（`root.path`）と `.fandhe-overlay/{upper,work}` を作り、記録する
+    /// - 前提: `root.path` は bundle 直下の名前 1 つ。lower は [`Self::with_rootfs_overlay`] と同じ
+    /// - エラー: 既存のディレクトリは `AlreadyExists`。Linux 以外は `Unimplemented`。展開器・記録つきの overlay との併用は `InvalidArgument`
+    /// - 巻き戻し: 状態が書かれていないと断定できる失敗では作ったものを消す。`Internal`・`Timeout` では残す
+    pub fn with_bundle_rootfs_overlay(mut self, lower: &'a std::path::Path) -> Self {
+        self.bundle_overlay_lower = Some(lower);
+        self
+    }
+
+    pub(super) fn bundle_overlay_lower(&self) -> Option<&'a std::path::Path> {
+        self.bundle_overlay_lower
     }
 
     pub(super) fn rootfs_overlay(&self) -> Option<&'a RootfsOverlayRecord> {

@@ -450,6 +450,13 @@ impl BundleLock {
         }
     }
 
+    /// ロックを掛けた bundle の実体の fd（fd 相対で bundle の中を操作する起点）。
+    #[cfg(target_os = "linux")]
+    pub(super) fn dir_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self._file.as_fd()
+    }
+
     /// Linux 以外では所有ロックを取れないため拒否する（fail-closed）。
     #[cfg(not(target_os = "linux"))]
     pub(super) fn acquire_resolved(bundle: &Path) -> Result<Self, TraitError> {

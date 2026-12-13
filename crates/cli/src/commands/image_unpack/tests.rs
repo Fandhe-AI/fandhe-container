@@ -135,6 +135,7 @@ fn create_image(
         scope: state_scope(rt.store.as_ref()).expect("scope"),
         legacy_scope: None,
         unpack: true,
+        rootfs_overlay: false,
     }
 }
 

@@ -1,0 +1,483 @@
+//! `run_overlay_create` の試験（OCI-2・OCI-7・OCI-5・SEC-5・#5395）。
+//!
+//! 本物の `ImageStore`（pull の公開経路で種入れ）・`FileStateStore`・`StoreImageRefs` と core の `create_with_image`
+//! を通す。参照を登録する順（リースの間と参照の登録後は回収が木を消さない）と、CRI と同じ設定での命中を固定する。
+//! bundle の overlay は core が Linux でだけ作る（他 OS は `UNIMPLEMENTED`）ため Linux だけ。
+
+// image_unpack の試験も同じ fixture を読む（試験ごとの写しでよく、使わない部品もある）。
+#[allow(dead_code, clippy::duplicate_mod)]
+#[path = "../../../tests/support/image_fixture.rs"]
+mod image_fixture;
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use fandhe_container_core::audit_log::FileAuditSink;
+use fandhe_container_core::observability::{OpName, OpRecorder};
+use fandhe_container_core::oci_runtime::{
+    ContainerImage, ImageManifestDigest, LaunchSpec, LaunchedProcess, ProcessLauncher,
+    StartTimeouts, create_with_image_audited, start,
+};
+use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+use fandhe_container_core::traits::{
+    ContainerId, CreateRequest, ErrorCode, GetStateRequest, StartRequest, StateStore, TraitError,
+};
+use fandhe_container_oci::image_management::{
+    ImageStore, ReclaimEntry, RootfsRecordError, RootfsUnpackRequest, RootfsUnpackSteps,
+};
+use fandhe_container_oci::layer::VerifiedLayerBlob;
+use fandhe_container_oci::layer::extract::{ExtractOptions, ExtractRoot, ImageLayer};
+use fandhe_container_oci::layer::extract_identity::{ExtractIdentity, extract_options_for};
+use fandhe_container_oci::manifest::Descriptor;
+use fandhe_container_oci::reference::Digest;
+
+use super::run_overlay_create;
+use crate::commands::image_refs::{StoreImageRefs, state_scope};
+use image_fixture::{Entry, SeededImage, seed_image, tar_of};
+
+/// 一意な一時ディレクトリ（Drop で削除）。
+struct TmpDir(
+    PathBuf,
+    #[allow(dead_code)] // 保持が目的（drop で親を消す）
+    crate::scratch_root::ScratchDir,
+);
+
+impl TmpDir {
+    fn new(tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let scratch =
+            crate::scratch_root::ScratchDir::new("fc-cli-overlay", Duration::from_secs(10));
+        let p = scratch
+            .path()
+            .join(format!("fc-cli-overlay-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir(&p).expect("mkdir");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        Self(p, scratch)
+    }
+
+    fn images(&self) -> ImageStore {
+        use std::os::unix::fs::PermissionsExt;
+        let root = self.0.join("images");
+        std::fs::create_dir_all(root.join("blobs").join("sha256")).expect("images");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        ImageStore::open(&root).expect("open images")
+    }
+
+    /// `rootfs/` の無い bundle（`root.path` は `root_path`）。
+    fn bundle(&self, name: &str, root_path: &str) -> PathBuf {
+        let b = self.0.join(name);
+        std::fs::create_dir_all(&b).expect("bundle");
+        std::fs::write(
+            b.join("config.json"),
+            format!(
+                r#"{{"ociVersion":"1.2.0","root":{{"path":"{root_path}"}},"process":{{"user":{{"uid":0,"gid":0}},"args":["/bin/echo","it"],"cwd":"/"}},"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"user"}}]}}}}"#
+            ),
+        )
+        .expect("config");
+        b
+    }
+
+    fn state(&self) -> FileStateStore {
+        let root = StateRoot::from_override(self.0.join("state")).expect("root");
+        FileStateStore::open(root).expect("open state")
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn seed(images: &ImageStore, pull: &str) -> SeededImage {
+    let tars = [
+        tar_of(&[Entry::File("etc-os", b"lower")]),
+        tar_of(&[Entry::File("app.txt", b"app")]),
+    ];
+    seed_image(images, pull, &tars, None, true)
+}
+
+fn manifest_of(s: &SeededImage) -> ImageManifestDigest {
+    ImageManifestDigest::new(s.manifest.as_str()).expect("manifest")
+}
+
+/// 実行ユーザーの 1 対 1 の写像の設定（cri の rootless の単一 id と同じ対応表）。
+fn single_id_options(base: &TmpDir) -> ExtractOptions {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(&base.0).expect("meta");
+    extract_options_for(&ExtractIdentity::RootlessSingleId {
+        uid: m.uid(),
+        gid: m.gid(),
+    })
+}
+
+fn tree(images: &ImageStore, s: &SeededImage) -> PathBuf {
+    let hex = s.config.as_str().strip_prefix("sha256:").expect("hex");
+    images.root().join("rootfs/sha256").join(hex).join("rootfs")
+}
+
+fn id(s: &str) -> ContainerId {
+    ContainerId::new(s).expect("id")
+}
+
+/// 参照の無い manifest を消し、参照もリースも無い木を回収する（`image prune` と回収の組）。
+fn prune_and_reclaim(images: &ImageStore) {
+    images
+        .lock()
+        .expect("lock")
+        .execute_image_prune(images.root())
+        .expect("prune");
+    images
+        .reclaim_unused_rootfs(&mut |e: &ReclaimEntry<'_>| e.remove_rootfs())
+        .expect("reclaim");
+}
+
+fn ops(rec: &OpRecorder, name: &str) -> u64 {
+    rec.snapshot_op(&OpName::new(name).expect("name"))
+        .map_or(0, |o| o.success())
+}
+
+/// 作成の一式（ストア・記録先・監査）。
+struct Env {
+    base: TmpDir,
+    images: ImageStore,
+    state: FileStateStore,
+    audit: FileAuditSink,
+    recorder: Arc<OpRecorder>,
+    scope: String,
+}
+
+impl Env {
+    fn new(tag: &str) -> Self {
+        let base = TmpDir::new(tag);
+        let images = base.images();
+        let state = base.state();
+        let audit = FileAuditSink::in_state_store(&state);
+        let scope = state_scope(&state).expect("scope");
+        Self {
+            base,
+            images,
+            state,
+            audit,
+            recorder: Arc::new(OpRecorder::new()),
+            scope,
+        }
+    }
+
+    /// 本番と同じ閉包（`with_bundle_rootfs_overlay` で core の `create_with_image`）で作る。`mid` は登録の直後に呼ぶ。
+    fn create(
+        &self,
+        cid: &str,
+        bundle: &Path,
+        manifest: &ImageManifestDigest,
+        options: &ExtractOptions,
+        mid: impl FnOnce(),
+    ) -> Result<fandhe_container_core::traits::StateRecord, TraitError> {
+        let refs = StoreImageRefs::new(&self.images, &self.scope);
+        let req = CreateRequest::new(id(cid), bundle.to_path_buf()).expect("req");
+        run_overlay_create(&self.images, manifest, &self.recorder, options, |lower| {
+            let r = create_with_image_audited(
+                &self.state,
+                &self.recorder,
+                ContainerImage::new(&refs, manifest).with_bundle_rootfs_overlay(lower),
+                &req,
+                &self.audit,
+            );
+            mid();
+            r
+        })
+        .map_err(|e| TraitError::new(e.code(), e.message()))
+    }
+}
+
+/// OCI-2・OCI-7・#5395: 木・空の rootfs・upper・work ができ、状態に overlay の記録（lower は絶対パス）が残る。
+#[test]
+fn oci2_oci7_5395_overlay_create_records_tree_and_bundle_dirs() {
+    let env = Env::new("ok");
+    let seeded = seed(&env.images, "p1");
+    let bundle = env.base.bundle("b", "rootfs");
+    let rec = env
+        .create(
+            "c1",
+            &bundle,
+            &manifest_of(&seeded),
+            &single_id_options(&env.base),
+            || {},
+        )
+        .expect("create");
+
+    let lower = tree(&env.images, &seeded);
+    assert_eq!(std::fs::read(lower.join("etc-os")).expect("os"), b"lower");
+    assert_eq!(std::fs::read(lower.join("app.txt")).expect("app"), b"app");
+    let overlay = rec.rootfs_overlay().expect("overlay record");
+    assert_eq!(overlay.lower(), lower.as_path());
+    assert_eq!(overlay.upper(), Path::new(".fandhe-overlay/upper"));
+    assert_eq!(overlay.work(), Path::new(".fandhe-overlay/work"));
+    for d in ["rootfs", ".fandhe-overlay/upper", ".fandhe-overlay/work"] {
+        let p = bundle.join(d);
+        assert!(p.is_dir(), "{d} is a directory");
+        assert_eq!(std::fs::read_dir(&p).expect("read").count(), 0, "{d} empty");
+    }
+    let got = env
+        .state
+        .get(&GetStateRequest::new(id("c1")))
+        .expect("state");
+    assert_eq!(got.rootfs_overlay(), Some(overlay));
+}
+
+/// OCI-7・#5395（順序）: 参照を登録する前はリース、登録後は参照が木を守る。リースだけの窓で manifest を消して回収
+/// しても木は残り、リースが外れた後の回収では消える（対照）。登録後の回収とセッション後の回収では残る。
+#[test]
+fn oci7_5395_lease_then_container_ref_keep_tree_across_reclaim() {
+    // 窓（リースだけ）: 登録の前に prune で manifest を消し回収する。登録は manifest が無く失敗する。
+    let env = Env::new("lease");
+    let seeded = seed(&env.images, "p1");
+    let lower = tree(&env.images, &seeded);
+    let bundle = env.base.bundle("b", "rootfs");
+    let manifest = manifest_of(&seeded);
+    let refs = StoreImageRefs::new(&env.images, &env.scope);
+    let req = CreateRequest::new(id("c1"), bundle.clone()).expect("req");
+    let in_window = Cell::new(false);
+    let err = run_overlay_create(
+        &env.images,
+        &manifest,
+        &env.recorder,
+        &single_id_options(&env.base),
+        |tree| {
+            prune_and_reclaim(&env.images);
+            in_window.set(lower.join("app.txt").exists());
+            create_with_image_audited(
+                &env.state,
+                &env.recorder,
+                ContainerImage::new(&refs, &manifest).with_bundle_rootfs_overlay(tree),
+                &req,
+                &env.audit,
+            )
+        },
+    )
+    .expect_err("manifest was pruned");
+    assert_eq!(err.code(), ErrorCode::NotFound);
+    assert!(in_window.get(), "the pull lease keeps the tree");
+    prune_and_reclaim(&env.images);
+    assert!(!lower.exists(), "without the lease the tree is reclaimed");
+
+    // 登録後: 閉包の中（セッション中）と、セッションを閉じた後の回収で残る。
+    let env = Env::new("ref");
+    let seeded = seed(&env.images, "p1");
+    let lower = tree(&env.images, &seeded);
+    let bundle = env.base.bundle("b", "rootfs");
+    let after_register = Cell::new(false);
+    env.create(
+        "c1",
+        &bundle,
+        &manifest_of(&seeded),
+        &single_id_options(&env.base),
+        || {
+            prune_and_reclaim(&env.images);
+            after_register.set(lower.join("app.txt").exists());
+        },
+    )
+    .expect("create");
+    assert!(after_register.get());
+    prune_and_reclaim(&env.images);
+    assert_eq!(std::fs::read(lower.join("app.txt")).expect("app"), b"app");
+}
+
+/// OCI-2・OCI-7・#5395（CRI の命中）: 同じ設定の 2 個目の create と cri と同じ入力の `ensure_rootfs` は展開しない。
+#[test]
+fn oci2_oci7_5395_second_create_and_cri_inputs_hit_published_tree() {
+    let env = Env::new("hit");
+    let seeded = seed(&env.images, "p1");
+    let options = single_id_options(&env.base);
+    let manifest = manifest_of(&seeded);
+    let b1 = env.base.bundle("b1", "rootfs");
+    env.create("c1", &b1, &manifest, &options, || {})
+        .expect("first");
+    assert_eq!(ops(&env.recorder, "oci.blob.verify"), 2);
+    let b2 = env.base.bundle("b2", "rootfs");
+    env.create("c2", &b2, &manifest, &options, || {})
+        .expect("second");
+    assert_eq!(
+        ops(&env.recorder, "oci.blob.verify"),
+        2,
+        "the second create opens no layer"
+    );
+
+    // cri の `ensure_rootfs` と同じ入力（owner は store root の所有者・同じ設定）。
+    let digest = Digest::parse(manifest.as_str()).expect("digest");
+    let layers = env.images.image_layers(&digest).expect("layers");
+    let descriptors = env.images.layer_descriptors(&layers).expect("descriptors");
+    let session = env.images.begin_pull_generated().expect("session");
+    let opened = Cell::new(0u32);
+    let extracted = Cell::new(0u32);
+    let open_layer = |_: &Descriptor| -> Result<VerifiedLayerBlob, RootfsRecordError> {
+        opened.set(opened.get() + 1);
+        Err(RootfsRecordError::PublishFailed)
+    };
+    let extract = |_: &[ImageLayer<'_>], _: &ExtractRoot| -> Result<(), RootfsRecordError> {
+        extracted.set(extracted.get() + 1);
+        Ok(())
+    };
+    session
+        .ensure_rootfs(
+            RootfsUnpackRequest {
+                config: layers.config(),
+                layers: &descriptors,
+                rootfs: layers.rootfs(),
+                options: &options,
+                owner: env.images.root_owner().expect("owner"),
+            },
+            &RootfsUnpackSteps::<RootfsRecordError> {
+                check: &|| Ok(()),
+                open_layer: &open_layer,
+                before_unpack: &|| Ok(()),
+                extract: &extract,
+            },
+        )
+        .expect("hit");
+    let _ = session.abort();
+    assert_eq!((opened.get(), extracted.get()), (0, 0));
+}
+
+/// OCI-2・SEC-5・#5395: 別の設定で展開済みの木は `FAILED_PRECONDITION` で拒み、bundle に何も作らず、状態を作らない。
+#[test]
+fn oci2_sec5_5395_settings_mismatch_is_rejected_and_rolled_back() {
+    let env = Env::new("mismatch");
+    let seeded = seed(&env.images, "p1");
+    let manifest = manifest_of(&seeded);
+    let b1 = env.base.bundle("b1", "rootfs");
+    env.create("c1", &b1, &manifest, &ExtractOptions::new(), || {})
+        .expect("first");
+    let b2 = env.base.bundle("b2", "rootfs");
+    let err = env
+        .create("c2", &b2, &manifest, &single_id_options(&env.base), || {
+            panic!("create must not be called")
+        })
+        .expect_err("mismatch");
+    assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+    assert_eq!(
+        err.message(),
+        "image rootfs cache entry was unpacked with different settings"
+    );
+    let mut left: Vec<String> = std::fs::read_dir(&b2)
+        .expect("read")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["config.json"]);
+    assert_eq!(
+        env.state
+            .get(&GetStateRequest::new(id("c2")))
+            .expect_err("no state")
+            .code(),
+        ErrorCode::NotFound
+    );
+}
+
+/// OCI-2・#5395: `root.path` が bundle 直下の名前 1 つでなければ `INVALID_ARGUMENT`、既存の rootfs は
+/// `ALREADY_EXISTS` で、既存のディレクトリと中身を消さない。
+#[test]
+fn oci2_5395_invalid_root_path_and_existing_rootfs_are_rejected() {
+    let env = Env::new("bad");
+    let seeded = seed(&env.images, "p1");
+    let manifest = manifest_of(&seeded);
+    let options = single_id_options(&env.base);
+    for (n, path) in [("b1", "a/b"), ("b2", "/abs"), ("b3", ".fandhe-overlay")] {
+        let b = env.base.bundle(n, path);
+        let err = env
+            .create(n, &b, &manifest, &options, || {})
+            .expect_err("bad root.path");
+        assert_eq!(err.code(), ErrorCode::InvalidArgument, "{path}");
+        assert_eq!(std::fs::read_dir(&b).expect("read").count(), 1, "{path}");
+    }
+    let b = env.base.bundle("b4", "rootfs");
+    std::fs::create_dir(b.join("rootfs")).expect("rootfs");
+    std::fs::write(b.join("rootfs/keep"), b"keep").expect("keep");
+    let err = env
+        .create("c4", &b, &manifest, &options, || {})
+        .expect_err("exists");
+    assert_eq!(err.code(), ErrorCode::AlreadyExists);
+    assert_eq!(std::fs::read(b.join("rootfs/keep")).expect("keep"), b"keep");
+    assert!(!b.join(".fandhe-overlay").exists());
+}
+
+/// 呼ばれた回数を数え、起動しない launcher。
+struct CountingLauncher(AtomicUsize);
+
+impl ProcessLauncher for CountingLauncher {
+    fn launch(
+        &self,
+        _s: &LaunchSpec,
+        _t: Duration,
+    ) -> Result<Box<dyn LaunchedProcess>, TraitError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(TraitError::new(
+            ErrorCode::Internal,
+            "launch is not expected",
+        ))
+    }
+}
+
+/// OCI-2・OCI-5・#5395: overlay の記録を core の start は起動せずに `UNIMPLEMENTED` で拒む（launch は 0 回）。
+#[test]
+fn oci2_oci5_5395_start_rejects_overlay_record_without_launch() {
+    let env = Env::new("start");
+    let seeded = seed(&env.images, "p1");
+    let bundle = env.base.bundle("b", "rootfs");
+    env.create(
+        "c1",
+        &bundle,
+        &manifest_of(&seeded),
+        &single_id_options(&env.base),
+        || {},
+    )
+    .expect("create");
+    let counting = Arc::new(CountingLauncher(AtomicUsize::new(0)));
+    let launcher: Arc<dyn ProcessLauncher> = counting.clone();
+    let err = start(
+        &env.state,
+        &env.recorder,
+        &launcher,
+        &StartRequest::new(id("c1")),
+        &StartTimeouts::default(),
+    )
+    .expect_err("start must refuse");
+    assert_eq!(err.code(), ErrorCode::Unimplemented);
+    assert_eq!(counting.0.load(Ordering::SeqCst), 0);
+}
+
+/// OCI-2・#5395: core より前の失敗（層の blob の検証）では bundle に何も作らない。
+#[test]
+fn oci2_5395_failure_before_core_leaves_bundle_untouched() {
+    let env = Env::new("rollback");
+    let options = single_id_options(&env.base);
+
+    // 未展開の別イメージの層の blob を壊す（検証が core より前で失敗する）。
+    let fresh = seed_image(
+        &env.images,
+        "p2",
+        &[tar_of(&[Entry::File("other", b"other")])],
+        None,
+        true,
+    );
+    let hex = fresh.layers[0]
+        .as_str()
+        .strip_prefix("sha256:")
+        .expect("hex");
+    let blob = env.images.root().join("blobs/sha256").join(hex);
+    let len = std::fs::metadata(&blob).expect("blob").len();
+    std::fs::write(&blob, vec![0u8; usize::try_from(len).expect("len")]).expect("corrupt");
+    let b2 = env.base.bundle("b2", "rootfs");
+    let err = env
+        .create("c2", &b2, &manifest_of(&fresh), &options, || {
+            panic!("create must not be called")
+        })
+        .expect_err("corrupt layer");
+    assert_eq!(err.code(), ErrorCode::Internal, "{err:?}");
+    assert_eq!(std::fs::read_dir(&b2).expect("read").count(), 1);
+}

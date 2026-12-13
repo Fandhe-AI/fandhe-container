@@ -651,6 +651,136 @@ fn oci7_oci1_2377_create_unpack_through_the_real_entry() {
     );
 }
 
+/// OCI-2・OCI-7・CLI-1・#5395: 実バイナリの `create --rootfs-overlay` は `--unpack` と排他で、成功なら bundle に
+/// 空の rootfs・upper・work を作り overlay の記録を残す（2 個目は展開済みの木を使う）。範囲写像（展開は #482 で
+/// 未配線）と rootful は拒否し、状態も bundle の残骸も残さない。どの権限モデルになるかは実行環境で決まる。
+#[cfg(target_os = "linux")]
+#[test]
+fn oci2_oci7_5395_create_rootfs_overlay_through_the_real_entry() {
+    use fandhe_container_oci::image_management::ImageStore;
+
+    let tmp = TmpDir::new("overlay");
+    let images_dir = tmp.0.join("images");
+    std::fs::create_dir_all(images_dir.join("blobs").join("sha256")).expect("images");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&images_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+    }
+    let seeded = {
+        let store = ImageStore::open(&images_dir).expect("open images");
+        image_fixture::seed_image(
+            &store,
+            "overlay-1",
+            &image_fixture::three_layer_tars(),
+            None,
+            true,
+        )
+    };
+    let manifest = seeded.manifest.as_str().to_owned();
+    let root = tmp.0.join("state");
+    let root_s = root.to_str().expect("utf8").to_owned();
+    let images_s = images_dir.to_str().expect("utf8").to_owned();
+    let config = r#"{"ociVersion":"1.2.0","root":{"path":"rootfs"},"process":{"user":{"uid":0,"gid":0},"args":["/bin/echo","it"],"cwd":"/"},"linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"user"},{"type":"uts"},{"type":"ipc"}]}}"#;
+    let bundle_of = |name: &str| {
+        let b = tmp.0.join(name);
+        std::fs::create_dir(&b).expect("bundle");
+        std::fs::write(b.join("config.json"), config).expect("config");
+        b
+    };
+    let create = |bundle: &std::path::Path, id: &str, extra: &[&str]| {
+        let mut args = vec![
+            "--root",
+            &root_s,
+            "create",
+            "--image-root",
+            &images_s,
+            "--image",
+            &manifest,
+            "--rootfs-overlay",
+        ];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--bundle", bundle.to_str().expect("utf8"), id]);
+        run(&args)
+    };
+    let entries = |dir: &std::path::Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // `--unpack` との組は解析で拒否する（何も作らない）。
+    let b0 = bundle_of("b0");
+    let out = create(&b0, "c0", &["--unpack"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(entries(&b0), ["config.json"]);
+
+    let b1 = bundle_of("b1");
+    let out = create(&b1, "c1", &[]);
+    if out.status.code() == Some(0) {
+        assert!(out.stdout.is_empty());
+        assert_eq!(entries(&b1), [".fandhe-overlay", "config.json", "rootfs"]);
+        assert_eq!(entries(&b1.join(".fandhe-overlay")), ["upper", "work"]);
+        assert!(entries(&b1.join("rootfs")).is_empty());
+        let hex = seeded.config.as_str().strip_prefix("sha256:").expect("hex");
+        let lower = images_dir.join("rootfs/sha256").join(hex).join("rootfs");
+        assert_eq!(std::fs::read(lower.join("etc/os")).expect("os"), b"upper");
+        assert!(!lower.join("old/gone.txt").exists());
+        let state = std::fs::read_to_string(root.join("c1/state.json")).expect("state");
+        assert!(
+            state.contains("\"ociVersion\":\"1.2.0+fandhe.rootfs-overlay\""),
+            "{state}"
+        );
+        assert!(
+            state.contains(&format!("\"lower\":\"{}\"", lower.display())),
+            "{state}"
+        );
+        // 2 個目は同じ木を使う（作り直さない）。
+        let before = std::fs::metadata(&lower)
+            .expect("lower")
+            .modified()
+            .expect("mtime");
+        let b2 = bundle_of("b2");
+        let out = create(&b2, "c2", &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let after = std::fs::metadata(&lower)
+            .expect("lower")
+            .modified()
+            .expect("mtime");
+        assert_eq!(before, after);
+    } else {
+        let (op, code) = op_and_code(&out);
+        let message = match code.as_str() {
+            "FAILED_PRECONDITION" => "subordinate-owned layer extraction is not available",
+            "PERMISSION_DENIED" => fandhe_container_core::oci_runtime::ROOTFUL_REFUSED_MESSAGE,
+            other => panic!(
+                "unexpected code {other}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        };
+        assert_eq!(op, "create");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            code_json("create", &code, message)
+        );
+        assert_eq!(entries(&b1), ["config.json"]);
+        assert!(!root.join("c1").exists());
+    }
+}
+
 /// OCI-7・ERR-1・SEC-1・#4698: 実バイナリの `image rm` の使用中エラーが参照中のコンテナ ID を載せる。
 /// ID は先頭 5 件（超えた分は件数）、1 件 64 バイトまでで、`code`・終了コード（5）は変えない。
 /// 参照は別の状態ルートの scope で登録する（照合で外れず拒否が残る）。制御文字の無害化は単体試験で見る。

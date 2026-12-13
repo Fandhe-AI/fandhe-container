@@ -3,7 +3,7 @@
 //! `commands::run` が先頭のグローバルオプション（`--root`・`--plugin-path-search`・`--pasta-path`・`--pasta-path-search`。順不同）とサブコマンド名の後ろを渡して呼ぶ純粋関数群。
 //! ファイルシステムにも環境にも触れず、値の意味検証（絶対パス・ID の文字種）は core の型
 //! （`ContainerId`・`CreateRequest`・`StateRoot`）に委ねる（検査の二重実装を避ける。SEC-1）。
-//! 構文は runc 互換: `fandhe-container [--root <dir>] create [--image-root <dir> --image <sha256:digest|name[:tag]> [--unpack]] --bundle <dir> <id>` / `... start [--audit-policy <best-effort|strict>] <id>` / `... stop [--signal <名前|番号>] <id>` / `... kill <id> [<signal>]` / `... inspect <id>` / `... state <id>` / `... delete [--force] [--image-root <dir>] <id>` / `... list` / `... logs [--follow] [--tail <N>] [--stream <stdout|stderr>] [--escape] <id>`。
+//! 構文は runc 互換: `fandhe-container [--root <dir>] create [--image-root <dir> --image <sha256:digest|name[:tag]> [--unpack|--rootfs-overlay]] --bundle <dir> <id>` / `... start [--audit-policy <best-effort|strict>] <id>` / `... stop [--signal <名前|番号>] <id>` / `... kill <id> [<signal>]` / `... inspect <id>` / `... state <id>` / `... delete [--force] [--image-root <dir>] <id>` / `... list` / `... logs [--follow] [--tail <N>] [--stream <stdout|stderr>] [--escape] <id>`。
 //! `exec`（SUP-6・#2626）は `... exec [--env KEY=VALUE]... [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
 //! イメージ管理（#2221）は `image ls [--image-root <dir>]` / `image rm [--force] [--image-root <dir>] <ref>` / `image tag [--image-root <dir>] <source> <target>` / `image prune [--image-root <dir>]`（#2384）/ `system df [--image-root <dir>]` / `system state-root`（`--image-root` は任意の絶対パス。省略時の既定は `image_root` module）。
 //! ユーザー定義ネットワーク（#3066・NET-6）は `network create <name>` / `network rm <name>` / `network ls`（オプションなし）。
@@ -122,6 +122,9 @@ pub(super) struct CreateImageArgs {
     /// `--unpack`: イメージのレイヤーを bundle の rootfs へ展開する（opt-in。省略時は bundle の rootfs が展開済みの前提。
     /// 既存の rootfs があると `ALREADY_EXISTS`。OCI-7・OCI-1・#2377）。
     pub(super) unpack: bool,
+    /// `--rootfs-overlay`: 共有下位層の木を作り、bundle の rootfs を overlay として記録する（opt-in・`--unpack` と排他。
+    /// start は当面この記録を `UNIMPLEMENTED` で拒む。OCI-2・OCI-7・#5395）。
+    pub(super) rootfs_overlay: bool,
 }
 
 /// `start` の引数。
@@ -371,6 +374,7 @@ pub(super) fn parse_create(args: Vec<OsString>) -> Result<CreateArgs, UsageError
     let mut image_root: Option<PathBuf> = None;
     let mut reference: Option<String> = None;
     let mut unpack = false;
+    let mut rootfs_overlay = false;
     let mut isolation = None;
     let mut options = CreateOptionArgs::default();
     let mut positional: Vec<OsString> = Vec::new();
@@ -385,6 +389,11 @@ pub(super) fn parse_create(args: Vec<OsString>) -> Result<CreateArgs, UsageError
                 return Err(UsageError);
             }
             unpack = true;
+        } else if a == "--rootfs-overlay" {
+            if rootfs_overlay {
+                return Err(UsageError);
+            }
+            rootfs_overlay = true;
         } else if let Some(kind) = repeatable_option(&a) {
             let value = it.next().ok_or(UsageError)?;
             push_option(&mut options, kind, value)?;
@@ -455,7 +464,8 @@ pub(super) fn parse_create(args: Vec<OsString>) -> Result<CreateArgs, UsageError
     }
     let id = single_id(positional)?;
     let image = match (image_root, reference) {
-        (None, None) if unpack => return Err(UsageError),
+        _ if unpack && rootfs_overlay => return Err(UsageError),
+        (None, None) if unpack || rootfs_overlay => return Err(UsageError),
         (None, None) => None,
         (Some(image_root), Some(reference)) => {
             // 相対パスは作業ディレクトリ依存で 3 OS の挙動がぶれるため拒否する（`parse_image_options` と同じ）。
@@ -466,6 +476,7 @@ pub(super) fn parse_create(args: Vec<OsString>) -> Result<CreateArgs, UsageError
                 image_root,
                 reference,
                 unpack,
+                rootfs_overlay,
             })
         }
         _ => return Err(UsageError),
@@ -1297,6 +1308,7 @@ mod tests {
                 image_root: root.clone(),
                 reference: d.clone(),
                 unpack: true,
+                rootfs_overlay: false,
             })
         );
         // 位置は順不同（末尾でもよい）。
@@ -1345,6 +1357,51 @@ mod tests {
         }
     }
 
+    /// OCI-2・OCI-7・CLI-1・#5395: `--rootfs-overlay` はイメージ指定があるときだけ受け、`--unpack` と排他で、重複は使い方エラー。
+    #[test]
+    fn oci2_oci7_5395_parse_create_rootfs_overlay_option() {
+        let root = std::env::temp_dir();
+        let r = root.to_str().unwrap();
+        let d = format!("sha256:{}", "a".repeat(64));
+        let ok = parse_create(v(&[
+            "--image-root",
+            r,
+            "--image",
+            &d,
+            "--rootfs-overlay",
+            "--bundle",
+            "/b",
+            "c1",
+        ]))
+        .expect("overlay with image");
+        assert_eq!(
+            ok.image,
+            Some(CreateImageArgs {
+                image_root: root.clone(),
+                reference: d.clone(),
+                unpack: false,
+                rootfs_overlay: true,
+            })
+        );
+        let img = ["--image-root", r, "--image", &d, "--bundle", "/b"];
+        let with = |extra: &[&str]| {
+            let mut a: Vec<&str> = img.to_vec();
+            a.extend_from_slice(extra);
+            v(&a)
+        };
+        for bad in [
+            v(&["--rootfs-overlay", "--bundle", "/b", "c1"]),
+            v(&["--rootfs-overlay", "--bundle", "/b", "--image", &d, "c1"]),
+            v(&["--rootfs-overlay", "--unpack", "--bundle", "/b", "c1"]),
+            with(&["--rootfs-overlay", "--unpack", "c1"]),
+            with(&["--unpack", "--rootfs-overlay", "c1"]),
+            with(&["--rootfs-overlay", "--rootfs-overlay", "c1"]),
+            with(&["--rootfs-overlay=true", "c1"]),
+        ] {
+            assert_eq!(parse_create(bad.clone()), Err(UsageError), "{bad:?}");
+        }
+    }
+
     /// OCI-7・CLI-1: create の `--image-root` と `--image` は両方そろったときだけ受け、順不同・各 1 回。
     #[test]
     fn oci7_parse_create_image_options() {
@@ -1360,6 +1417,7 @@ mod tests {
                 image_root: root.clone(),
                 reference: d.clone(),
                 unpack: false,
+                rootfs_overlay: false,
             }),
         });
         assert_eq!(

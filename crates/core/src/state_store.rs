@@ -119,8 +119,9 @@ use crate::traits::{
     Annotations, CgroupPlacement, CgroupScope, ContainerId, ContainerInstance, ContainerState,
     ContainerStatus, CreateStateRequest, DeleteStateRequest, DeleteStateResponse, ErrorCode,
     ExitTime, ExplicitStop, GetStateRequest, HealthStatus, ImageRootfsOwnership, ImageRootfsRecord,
-    ListStateRequest, RootfsOverlayRecord, StateList, StateListCursor, StateRecord, StateRevision,
-    StateStore, SupervisionState, TerminationReason, TraitError, UpdateStateRequest,
+    ListStateRequest, RootfsOverlayOwner, RootfsOverlayRecord, StateList, StateListCursor,
+    StateRecord, StateRevision, StateStore, SupervisionState, TerminationReason, TraitError,
+    UpdateStateRequest,
 };
 
 /// 各コンテナの状態ファイル名（OCI-5）。
@@ -1970,6 +1971,23 @@ struct RootfsOverlayDto {
     lower: String,
     upper: String,
     work: String,
+    /// core が作った層の所有の証跡。キー欠落（利用者が用意した層・導入前の記録）は `None` で、delete は層を残す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<RootfsOverlayOwnerDto>,
+}
+
+/// `rootfsOverlay.owner`。`{"token":"<16 進 32 文字>","upper":{"dev":N,"ino":N},"work":{"dev":N,"ino":N}}`。
+#[derive(Debug, Serialize, Deserialize)]
+struct RootfsOverlayOwnerDto {
+    token: String,
+    upper: DevInoDto,
+    work: DevInoDto,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DevInoDto {
+    dev: u64,
+    ino: u64,
 }
 
 /// `state.json` の launch 時の分離の記録（`launchIsolation`）。
@@ -2431,10 +2449,16 @@ impl StateDto {
                         )
                     })
                 };
+                let id = |(dev, ino): (u64, u64)| DevInoDto { dev, ino };
                 Some(RootfsOverlayDto {
                     lower: text(r.lower())?,
                     upper: text(r.upper())?,
                     work: text(r.work())?,
+                    owner: r.owner().map(|o| RootfsOverlayOwnerDto {
+                        token: o.token().to_owned(),
+                        upper: id(o.upper_identity()),
+                        work: id(o.work_identity()),
+                    }),
                 })
             }
         };
@@ -2641,10 +2665,23 @@ impl StateDto {
             None => record,
         };
         let record = match self.rootfs_overlay {
-            Some(dto) => record.with_rootfs_overlay(
-                RootfsOverlayRecord::new(dto.lower.into(), dto.upper.into(), dto.work.into())
-                    .map_err(|_| corrupted())?,
-            ),
+            Some(dto) => {
+                let ov =
+                    RootfsOverlayRecord::new(dto.lower.into(), dto.upper.into(), dto.work.into())
+                        .map_err(|_| corrupted())?;
+                let ov = match dto.owner {
+                    None => ov,
+                    Some(o) => ov.with_owner(
+                        RootfsOverlayOwner::new(
+                            o.token,
+                            (o.upper.dev, o.upper.ino),
+                            (o.work.dev, o.work.ino),
+                        )
+                        .map_err(|_| corrupted())?,
+                    ),
+                };
+                record.with_rootfs_overlay(ov)
+            }
             None => record,
         };
         let record = if self.explicit_stop {
@@ -6113,6 +6150,45 @@ mod tests {
         );
     }
 
+    /// OCI-2・SEC-1・#5395: 所有の証跡は `rootfsOverlay.owner` に具体値で書かれ、update と再オープンの後も同じ値で
+    /// 読める。欄の無い記録は証跡なし（`None`）として読む。
+    #[test]
+    fn oci2_sec1_5395_rootfs_overlay_owner_persists() {
+        let t = TmpDir::new("overlayowner");
+        let store = t.open();
+        let token = "0123456789abcdef0123456789abcdef";
+        let ov = overlay_rec()
+            .with_owner(RootfsOverlayOwner::new(token.to_owned(), (1, 2), (3, 4)).unwrap());
+        let req = CreateStateRequest::new(ContainerStatus::created(cid("web"), None), bundle())
+            .unwrap()
+            .with_rootfs_overlay(ov.clone());
+        let rec = store.create(&req).unwrap();
+        assert_eq!(
+            read_json(&t, "web")["rootfsOverlay"]["owner"],
+            serde_json::json!({
+                "token": token,
+                "upper": {"dev": 1, "ino": 2},
+                "work": {"dev": 3, "ino": 4}
+            })
+        );
+        store
+            .update(&UpdateStateRequest::new(
+                ContainerStatus::stopped(cid("web"), Some(0)),
+                rec.revision(),
+            ))
+            .unwrap();
+        let got = t.open().get(&GetStateRequest::new(cid("web"))).unwrap();
+        let owner = got
+            .rootfs_overlay()
+            .and_then(RootfsOverlayRecord::owner)
+            .unwrap();
+        assert_eq!(
+            (owner.token(), owner.upper_identity(), owner.work_identity()),
+            (token, (1, 2), (3, 4))
+        );
+        assert_eq!(overlay_rec().owner(), None);
+    }
+
     /// OCI-5・#5395: overlay なしの記録は従来の版で書き `rootfsOverlay` を持たない。欄の無い既存の記録は `None`。
     #[test]
     fn oci5_5395_absent_rootfs_overlay_keeps_legacy_version() {
@@ -6139,6 +6215,7 @@ mod tests {
             (r#"{"ociVersion":"1.2.0+fandhe.rootfs-overlay","id":"a","status":"created","bundle":"/b","revision":0}"#.to_owned(), "state file is inconsistent"),
             (r#"{"ociVersion":"1.2.0+fandhe.rootfs-overlay","rootfsOverlay":{"lower":"l","upper":"u","work":"w"},"id":"a","status":"created","bundle":"/b","revision":0}"#.to_owned(), "state file is inconsistent"),
             (r#"{"ociVersion":"1.2.0+fandhe.rootfs-overlay","rootfsOverlay":{"lower":"/l","upper":"u","work":"u/w"},"id":"a","status":"created","bundle":"/b","revision":0}"#.to_owned(), "state file is inconsistent"),
+            (r#"{"ociVersion":"1.2.0+fandhe.rootfs-overlay","rootfsOverlay":{"lower":"/l","upper":"u","work":"w","owner":{"token":"ABC","upper":{"dev":1,"ino":2},"work":{"dev":3,"ino":4}}},"id":"a","status":"created","bundle":"/b","revision":0}"#.to_owned(), "state file is inconsistent"),
             (format!(r#"{{"ociVersion":"1.3.0",{ov},"id":"a","status":"created","bundle":"/b","revision":0}}"#), "state file has an unsupported ociVersion"),
         ];
         for (body, want) in cases {

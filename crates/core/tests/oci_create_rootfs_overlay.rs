@@ -223,6 +223,7 @@ fn oci2_oci5_5395_create_with_image_records_rootfs_overlay() {
     .expect("create");
     assert_eq!(record.status().state(), ContainerState::Created);
     assert_eq!(record.rootfs_overlay(), Some(&ov));
+    assert_eq!(ov.owner(), None);
     assert_eq!(refs.calls(), vec!["register", "bind"]);
     let state = sb.state_json();
     assert_eq!(state["ociVersion"], "1.2.0+fandhe.rootfs-overlay");
@@ -234,6 +235,61 @@ fn oci2_oci5_5395_create_with_image_records_rootfs_overlay() {
         .get(&GetStateRequest::new(ContainerId::new("c1").expect("id")))
         .expect("get");
     assert_eq!(got.rootfs_overlay(), Some(&ov));
+}
+
+/// OCI-2・SEC-1(#5395): core が bundle へ作った層は、印のトークンと upper・work の (dev, ino) を
+/// `rootfsOverlay.owner` に書き、再オープンの読み戻しも一致する。呼び出し側の記録（上の試験）は証跡を持たない。
+#[test]
+fn oci2_sec1_5395_bundle_overlay_records_owner_marker() {
+    use std::os::unix::fs::MetadataExt;
+    let sb = Sandbox::new();
+    let bundle = sb.dir.join("bundle");
+    for d in ["rootfs", "upper", "work"] {
+        std::fs::remove_dir(bundle.join(d)).expect("rm");
+    }
+    let refs = Refs::default();
+    let m = manifest();
+    let record = create_with_image(
+        &sb.store(),
+        &OpRecorder::new(),
+        ContainerImage::new(&refs, &m).with_bundle_rootfs_overlay(Path::new(LOWER)),
+        &sb.request(),
+    )
+    .expect("create");
+    let owner = record
+        .rootfs_overlay()
+        .and_then(|o| o.owner())
+        .expect("owner")
+        .clone();
+    let marker = bundle.join(".fandhe-overlay/.fandhe-overlay-owner");
+    assert_eq!(
+        std::fs::read_to_string(&marker).expect("marker"),
+        format!("{}\n", owner.token())
+    );
+    assert_eq!(std::fs::metadata(&marker).unwrap().mode() & 0o7777, 0o400);
+    let id = |p: &str| {
+        let md = std::fs::metadata(bundle.join(p)).unwrap();
+        (md.dev(), md.ino())
+    };
+    let (up, wk) = (id(".fandhe-overlay/upper"), id(".fandhe-overlay/work"));
+    assert_eq!((owner.upper_identity(), owner.work_identity()), (up, wk));
+    let state = sb.state_json();
+    assert_eq!(
+        state["rootfsOverlay"],
+        json!({
+            "lower": LOWER, "upper": ".fandhe-overlay/upper", "work": ".fandhe-overlay/work",
+            "owner": {
+                "token": owner.token(),
+                "upper": {"dev": up.0, "ino": up.1},
+                "work": {"dev": wk.0, "ino": wk.1}
+            }
+        })
+    );
+    let got = sb
+        .store()
+        .get(&GetStateRequest::new(ContainerId::new("c1").expect("id")))
+        .expect("get");
+    assert_eq!(got.rootfs_overlay().and_then(|o| o.owner()), Some(&owner));
 }
 
 /// OCI-5(#5395): overlay なしの create は従来どおり `1.2.0` で書き、overlay の欄を持たない。

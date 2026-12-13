@@ -562,6 +562,12 @@ pub(super) fn reap_published_orphan(
     outcome
 }
 
+/// 作成世代の所有トークン（OS の乱数 128 bit・小文字 16 進 32 文字）を作る。overlay の層の印も使う。
+#[cfg(target_os = "linux")]
+pub(super) fn new_owner_token() -> Result<String, TraitError> {
+    imp::new_token()
+}
+
 /// 状態ルートの識別子（印 v3 の 3 行目。OCI-5）。
 ///
 /// `store.host_state_root()` の絶対パスのバイト列の SHA-256 の先頭 128 bit を小文字 16 進 32 文字にしたもの。
@@ -817,7 +823,7 @@ mod imp {
     }
 
     /// OS の乱数から 128 bit のトークンを作り、小文字 16 進 32 文字にする。
-    fn new_token() -> Result<String, TraitError> {
+    pub(super) fn new_token() -> Result<String, TraitError> {
         use std::io::Read;
         let mut buf = [0u8; 16];
         File::open("/dev/urandom")

@@ -91,6 +91,12 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 
 - **コンテナが所有するもの**: 上位層・workdir・マウント先の空のディレクトリ。delete の消し方（固定した fd・(dev, ino) と印のトークンの照合・fail-closed・冪等）と、rootless の subuid 所有の木の削除（決定 C）をそのまま当てる。
   workdir の中にカーネルが作る mode 0 の `work/` も、現行の削除の手順（権限を補ってから消す）で扱う
+- **作成世代の証跡**（`RootfsOverlayOwner`。core の `with_bundle_rootfs_overlay` の経路だけ）: create は upper・work を作った後に
+  `.fandhe-overlay/.fandhe-overlay-owner`（中身はトークン 1 行・0400・リンク非追従の排他作成・sync）を書き、トークンと upper・work の
+  (dev, ino) を state.json の `rootfsOverlay.owner` に記録する。印は upper・work の外に置き、コンテナから見えない
+  - delete での削除（単位 6）は未実装で、現状の delete は層に触れない。入れる削除は、この記録と印・実体を照合できた層だけを消す。`owner` の無い記録（呼び出し側が用意した層・証跡を導入する前の記録・
+    `owner` を知らない旧いバイナリが書き直した記録）は照合できないので消さずに fail-closed で残す
+  - 作成の巻き戻しは、`.fandhe-overlay` を消す前に印を消す
 - **イメージストアが所有するもの**: 共有の下位層。寿命はイメージと同じで、OCI-7 のコンテナ参照（[container-ref-reconcile.md](container-ref-reconcile.md)）がある間は `image rm`・`image prune` で消さない
 - **作るときの排他と永続**: 既存の公開の手順（予約名のラッパーの中で展開 → `renameat2(RENAME_NOREPLACE)` で公開・`flock`）を使い、負けた側は勝った側の木を使う。
   公開の前に木を sync し、完了の印を最後に書く。印の無い木は使わず、孤児の回収（決定 A・H）で消す

@@ -550,7 +550,14 @@ fn prepare_bundle_overlay(
     let (name, record) = overlay_plan(config.root().path(), lower)?;
     let dirs = BundleOverlayDirs::create(lock, name)?;
     match check_rootfs(bundle, config.root().path()) {
-        Ok(rootfs) if dirs.is_rootfs(&rootfs) => Ok((dirs, record)),
+        Ok(rootfs) if dirs.is_rootfs(&rootfs) => {
+            // 証跡が無い記録は delete が層を残す（fail-closed）。成功した作成では常に付く。
+            let record = match dirs.owner() {
+                Some(o) => record.with_owner(o.clone()),
+                None => record,
+            };
+            Ok((dirs, record))
+        }
         Ok(_) => {
             dirs.rollback();
             Err(invalid(
@@ -1566,6 +1573,19 @@ mod tests {
             assert_eq!(std::fs::read_dir(b.dir.join("rootfs")).unwrap().count(), 0);
             assert!(b.dir.join(".fandhe-overlay/upper").is_dir());
             assert!(b.dir.join(".fandhe-overlay/work").is_dir());
+            // SEC-1: 印のトークンと upper・work の (dev, ino) が記録の証跡に一致する。
+            use std::os::unix::fs::MetadataExt;
+            let owner = ov.owner().expect("owner");
+            let marker = b.dir.join(".fandhe-overlay/.fandhe-overlay-owner");
+            let text = std::fs::read_to_string(&marker).expect("marker");
+            assert_eq!(text, format!("{}\n", owner.token()));
+            assert_eq!(std::fs::metadata(&marker).unwrap().mode() & 0o7777, 0o400);
+            let id = |p: &str| {
+                let m = std::fs::metadata(b.dir.join(p)).unwrap();
+                (m.dev(), m.ino())
+            };
+            assert_eq!(owner.upper_identity(), id(".fandhe-overlay/upper"));
+            assert_eq!(owner.work_identity(), id(".fandhe-overlay/work"));
         }
 
         /// OCI-2: 既存の rootfs は `AlreadyExists` で拒み、利用者の rootfs を消さない。

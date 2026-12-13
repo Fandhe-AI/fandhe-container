@@ -738,17 +738,19 @@ pub(super) fn remove_recorded_rootfs_until(
 /// bundle 相対の木（overlay の upper・work）を消す（OCI-2・SEC-1・#5395）。
 ///
 /// - 前提: `bundle` はロック済みの bundle の実体の fd。`rel` は Normal 要素だけ（`RootfsOverlayRecord` の規則）
-/// - 中間の要素は辿らず（symlink・ディレクトリでないものは拒否）、末尾はその場で開いた実体を消す
+/// - 中間の要素は辿らず（symlink・ディレクトリでないものは拒否）、末尾はその場で開いた実体が `expected`
+///   （作成時の (dev, ino)）のときだけ消す。違えば何も消さず `FailedPrecondition`
 /// - 木の消し方は記録の rootfs と同じ（マウントを跨がず、末尾がマウントポイントなら拒否。`work/work` の mode 0 も補って消す）
 /// - 戻り値: 末尾か中間が無ければ `NotPresent`
 #[cfg(target_os = "linux")]
 pub(super) fn remove_bundle_relative_tree_until(
     bundle: std::os::fd::BorrowedFd<'_>,
     rel: &Path,
+    expected: (u64, u64),
     privilege: &ImageRootfsPrivilege,
     deadline: Option<std::time::Instant>,
 ) -> Result<RecordedRootfsRemoval, TraitError> {
-    imp::remove_relative_tree(bundle, rel, privilege, deadline)
+    imp::remove_relative_tree(bundle, rel, expected, privilege, deadline)
 }
 
 #[cfg(target_os = "linux")]
@@ -2574,6 +2576,7 @@ mod imp {
     pub(super) fn remove_relative_tree(
         bundle: BorrowedFd<'_>,
         rel: &Path,
+        expected: (u64, u64),
         privilege: &ImageRootfsPrivilege,
         deadline: Option<Instant>,
     ) -> Result<RecordedRootfsRemoval, TraitError> {
@@ -2588,7 +2591,7 @@ mod imp {
             if parts.peek().is_none() {
                 let identity = match sys::open_dir_path_nofollow(Some(parent), &name) {
                     Ok(fd) => match fstat(fd.as_fd()) {
-                        Ok((dev, ino, true, _)) => (dev, ino),
+                        Ok((dev, ino, true, _)) if (dev, ino) == expected => expected,
                         _ => return Err(refuse()),
                     },
                     Err(SysError::Os(n)) if n == sys::ENOENT => {

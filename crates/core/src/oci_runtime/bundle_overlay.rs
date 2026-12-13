@@ -60,6 +60,17 @@ pub(super) fn remove_overlay_dirs(
     imp::remove_overlay_dirs(lock, rec, privilege, deadline)
 }
 
+/// 試験用: bundle をロックして [`remove_overlay_dirs`] を呼ぶ。戻り値は 1 つでも消したか。
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn remove_overlay_dirs_in(
+    bundle: &Path,
+    rec: &RootfsOverlayRecord,
+) -> Result<bool, TraitError> {
+    let lock = BundleLock::acquire_resolved(bundle)?;
+    let r = remove_overlay_dirs(&lock, rec, &ImageRootfsPrivilege::HostEffectiveIds, None)?;
+    Ok(matches!(r, RecordedRootfsRemoval::Removed))
+}
+
 /// Linux 以外は bundle のロックを取れず、ここへ来ない（来ても消さない）。
 #[cfg(not(target_os = "linux"))]
 pub(super) fn remove_overlay_dirs(
@@ -151,6 +162,8 @@ mod imp {
             Err(SysError::Os(n)) if n == sys::ENOENT => {}
             Err(_) => return Err(kept("overlay rootfs is not an empty directory")),
         }
+        // upper・work の実体は記録と照合しない。`.fandhe-overlay` は core の予約名で、消すのは bundle と同じ
+        // マウントの中だけのため、差し替えられた木も bundle に書ける者が bundle の中へ置いたものに限られる。
         for layer in [rec.upper(), rec.work()] {
             match remove_bundle_relative_tree_until(bundle, layer, privilege, deadline)? {
                 RecordedRootfsRemoval::Removed => removed = true,
@@ -436,5 +449,79 @@ mod tests {
                 .code(),
             ErrorCode::InvalidArgument
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bundle_with_overlay(
+        lower_in_bundle: bool,
+    ) -> (crate::scratch_root::ScratchDir, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (scratch, dir) = crate::test_support::scratch_child("fandhe-overlay-rm", "t");
+        let bundle = dir.join("bundle");
+        let lower = if lower_in_bundle {
+            bundle.join(".fandhe-overlay/upper/shared")
+        } else {
+            dir.join("lower")
+        };
+        for d in [
+            "rootfs",
+            ".fandhe-overlay/upper/etc",
+            ".fandhe-overlay/work/work",
+        ] {
+            std::fs::create_dir_all(bundle.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::write(lower.join("marker"), "lower").unwrap();
+        std::fs::write(bundle.join(".fandhe-overlay/upper/etc/f"), "x").unwrap();
+        // カーネルが作る work/work はモード 0。
+        let work_work = bundle.join(".fandhe-overlay/work/work");
+        std::fs::set_permissions(&work_work, std::fs::Permissions::from_mode(0o0)).unwrap();
+        std::fs::write(
+            bundle.join("config.json"),
+            r#"{"ociVersion":"1.2.0","root":{"path":"rootfs"},"process":{"user":{"uid":0,"gid":0},"args":["/bin/true"],"cwd":"/"}}"#,
+        )
+        .unwrap();
+        (scratch, bundle, lower)
+    }
+
+    /// OCI-2・SEC-1: 空の rootfs と upper・work（モード 0 の work/work を含む）を消し、lower と config は残す。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oci2_sec1_5395_remove_overlay_dirs_removes_layers_and_keeps_lower() {
+        let (_s, bundle, lower) = bundle_with_overlay(false);
+        let (_, rec) = overlay_plan(Path::new("rootfs"), &lower).unwrap();
+        assert!(remove_overlay_dirs_in(&bundle, &rec).unwrap());
+        for p in ["rootfs", ".fandhe-overlay"] {
+            assert!(
+                std::fs::symlink_metadata(bundle.join(p)).is_err(),
+                "{p} must be removed"
+            );
+        }
+        assert!(bundle.join("config.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(lower.join("marker")).unwrap(),
+            "lower"
+        );
+        // 2 回目は何も無い。
+        assert!(!remove_overlay_dirs_in(&bundle, &rec).unwrap());
+    }
+
+    /// SEC-1: lower が bundle の下に解決されるなら何も消さず `FailedPrecondition`。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec1_5395_remove_overlay_dirs_keeps_all_when_lower_is_inside_bundle() {
+        let (_s, bundle, lower) = bundle_with_overlay(true);
+        let (_, rec) = overlay_plan(Path::new("rootfs"), &lower).unwrap();
+        let e = remove_overlay_dirs_in(&bundle, &rec).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition, "{e:?}");
+        assert!(bundle.join("rootfs").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(lower.join("marker")).unwrap(),
+            "lower"
+        );
+        // 後始末の guard が消せるよう work/work のモードを戻す。
+        use std::os::unix::fs::PermissionsExt as _;
+        let ww = bundle.join(".fandhe-overlay/work/work");
+        std::fs::set_permissions(ww, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

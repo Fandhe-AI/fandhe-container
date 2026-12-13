@@ -2577,6 +2577,9 @@ mod imp {
         privilege: &ImageRootfsPrivilege,
         deadline: Option<Instant>,
     ) -> Result<RecordedRootfsRemoval, TraitError> {
+        // 中間の要素も bundle と同じマウントに限る（bind mount で bundle の外の木へ渡らない。末尾は
+        // `remove_tree_priv_until` が親と照合する）。
+        let bundle_mnt = mount_id(bundle).ok_or_else(refuse)?;
         let mut cur: Option<OwnedFd> = None;
         let mut parts = rel.iter().peekable();
         while let Some(part) = parts.next() {
@@ -2610,6 +2613,9 @@ mod imp {
                 Err(e) if e.code() == ErrorCode::InvalidArgument => return Err(refuse()),
                 Err(e) => return Err(e),
             };
+            if mount_id(next.as_fd()) != Some(bundle_mnt) {
+                return Err(refuse());
+            }
             cur = Some(next);
         }
         // 空の経路は `RootfsOverlayRecord::new` が拒否済みで到達しない。

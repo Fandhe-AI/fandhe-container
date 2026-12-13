@@ -1,0 +1,286 @@
+//! overlay の rootfs の 3 層を start で固定し、層どうしの重なりと bundle の外への逸脱を拒否する（OCI-2・SEC-1・#5395）。
+//!
+//! - 固定: lower は `/` から、upper・work は bundle から、1 要素ずつリンク非追従で開く（`exec::open_dir_beneath`）
+//! - 監査: 層の経路の symlink・不在（`path_*`）と配置の拒否（`rootfs_overlay_*`）の理由を `RootfsPinError` で
+//!   運び、start が記録する
+//! - 重なり: 固定した fd から `..` を辿った祖先の `(st_dev, st_ino)` で判定する（字面ではなく実体）
+//! - 残り: lower を bind の別名で別の場所に見せた重なりは `..` では見えない。カーネルの overlay の重なり検査が
+//!   最後の砦になる
+
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+use super::launch::{RootfsDir, RootfsPinError};
+use crate::traits::{ErrorCode, RootfsOverlayRecord, TraitError};
+
+/// 固定した overlay の 3 層（lower・upper・work の fd と、子が開き直す絶対パス）。Linux 以外では作れない。
+#[derive(Debug)]
+#[cfg_attr(
+    target_os = "linux",
+    expect(dead_code, reason = "C2 で LaunchSpec へ載せるまで読まない（#5395）")
+)]
+pub(super) struct RootfsOverlayPins {
+    #[cfg(target_os = "linux")]
+    fds: [OwnedFd; 3],
+    #[cfg(target_os = "linux")]
+    paths: [PathBuf; 3],
+}
+
+/// `record` の 3 層を固定し、`rootfs`（固定済みの宛先）と合わせて配置を検査する。
+///
+/// - 前提: `bundle` は絶対パスで、`rootfs` は同じ bundle から固定したもの
+/// - エラー: 層の経路に symlink・非ディレクトリ・不在があれば `InvalidArgument`（理由つき）、重なり・
+///   bundle の外は `InvalidArgument`、I/O の失敗は `Internal`。Linux 以外は `Unimplemented`
+#[cfg(target_os = "linux")]
+pub(super) fn pin_rootfs_overlay(
+    bundle: &Path,
+    rootfs: &RootfsDir,
+    record: &RootfsOverlayRecord,
+) -> Result<RootfsOverlayPins, RootfsPinError> {
+    use crate::exec::ViolationReason;
+    use std::ffi::OsStr;
+    use std::path::Component;
+
+    // 記録は Normal 要素だけに正規化済み。それ以外が来たら落とさず拒む。
+    fn names(rel: &Path) -> Result<Vec<&OsStr>, TraitError> {
+        rel.components()
+            .map(|c| match c {
+                Component::Normal(n) => Ok(n),
+                _ => Err(invalid(
+                    "rootfs overlay upper and work must be inside the bundle",
+                )),
+            })
+            .collect()
+    }
+    let open = |base: &Path, rel: &[&OsStr]| {
+        crate::exec::open_dir_beneath(base, rel).map_err(|e| {
+            let error =
+                invalid("rootfs overlay layer must be a directory reachable without symlinks");
+            match e.violation.as_ref().map(|v| v.reason) {
+                // 運ぶのは `MOUNT_REASONS`（control_relay）にある 2 理由だけ。`base` 自体の理由（`rootfs_*`）は
+                // 層を rootfs と誤読させるため運ばない。
+                Some(
+                    reason @ (ViolationReason::PathSymlinkOrNotDirectory
+                    | ViolationReason::PathMissing),
+                ) => RootfsPinError::with_violation(error, Some(reason)),
+                Some(_) => error.into(),
+                None => TraitError::new(e.code, "failed to pin the rootfs overlay layers").into(),
+            }
+        })
+    };
+    let bundle_fd = open(bundle, &[])?;
+    let lower = open(Path::new("/"), &names(lower_rel(record.lower())?)?)?;
+    let upper = open(bundle, &names(record.upper())?)?;
+    let work = open(bundle, &names(record.work())?)?;
+    let layout = Layout {
+        bundle: identity(bundle_fd.as_fd())?,
+        lower: ancestry(lower.as_fd())?,
+        upper: ancestry(upper.as_fd())?,
+        work: ancestry(work.as_fd())?,
+        rootfs: ancestry(rootfs.as_fd())?,
+    };
+    layout.check().map_err(|e| {
+        let reason = match e {
+            LayoutError::Overlap => ViolationReason::RootfsOverlayLayersOverlap,
+            LayoutError::Outside => ViolationReason::RootfsOverlayLayerOutsideBundle,
+        };
+        RootfsPinError::with_violation(invalid(e.message()), Some(reason))
+    })?;
+    Ok(RootfsOverlayPins {
+        fds: [lower, upper, work],
+        paths: [
+            record.lower().to_path_buf(),
+            bundle.join(record.upper()),
+            bundle.join(record.work()),
+        ],
+    })
+}
+
+/// lower（絶対パス）の `/` からの相対。理由（`path_*`）を `/` 起点で取るために使う。
+#[cfg(target_os = "linux")]
+fn lower_rel(lower: &Path) -> Result<&Path, TraitError> {
+    lower
+        .strip_prefix("/")
+        .map_err(|_| invalid("rootfs overlay lower must be an absolute path"))
+}
+
+/// Linux 以外は層を fd で固定できないため起動しない（fail-closed）。
+#[cfg(not(target_os = "linux"))]
+pub(super) fn pin_rootfs_overlay(
+    _bundle: &Path,
+    _rootfs: &RootfsDir,
+    _record: &RootfsOverlayRecord,
+) -> Result<RootfsOverlayPins, RootfsPinError> {
+    Err(RootfsPinError::without_violation(TraitError::new(
+        ErrorCode::Unimplemented,
+        "rootfs overlay requires Linux",
+    )))
+}
+
+#[cfg(any(target_os = "linux", test))]
+type Identity = (u64, u64);
+
+/// 自分から `/` までの実体（先頭が自分）。
+#[cfg(any(target_os = "linux", test))]
+type Ancestry = Vec<Identity>;
+
+/// 配置の検査の入力（I/O なし）。
+#[cfg(any(target_os = "linux", test))]
+struct Layout {
+    bundle: Identity,
+    lower: Ancestry,
+    upper: Ancestry,
+    work: Ancestry,
+    rootfs: Ancestry,
+}
+
+/// 配置の拒否の種類（start が監査の理由へ写す）。
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutError {
+    Overlap,
+    Outside,
+}
+
+#[cfg(target_os = "linux")]
+impl LayoutError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Overlap => "rootfs overlay layers must not overlap",
+            Self::Outside => "rootfs overlay upper and work must be inside the bundle",
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Layout {
+    /// どの 2 層も同じでも祖先と子孫でもなく、upper・work が bundle の真下の木にあること。
+    fn check(&self) -> Result<(), LayoutError> {
+        let layers = [&self.lower, &self.upper, &self.work, &self.rootfs];
+        for (i, a) in layers.iter().enumerate() {
+            for (j, b) in layers.iter().enumerate() {
+                if i != j && a.first().is_some_and(|id| b.contains(id)) {
+                    return Err(LayoutError::Overlap);
+                }
+            }
+        }
+        for chain in [&self.upper, &self.work] {
+            let inside = chain.iter().skip(1).any(|id| *id == self.bundle);
+            if !inside {
+                return Err(LayoutError::Outside);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 祖先を辿る上限（PATH_MAX の要素数を超える深さは拒否する）。
+#[cfg(target_os = "linux")]
+const MAX_DEPTH: usize = 4096;
+
+/// `fd` から `..` をリンク非追従で辿り、`/`（`..` が自分を指す）までの実体を集める。
+#[cfg(target_os = "linux")]
+fn ancestry(fd: BorrowedFd<'_>) -> Result<Ancestry, TraitError> {
+    let mut chain = vec![identity(fd)?];
+    let mut cur = crate::sys::open_dir_path_nofollow(Some(fd), c"..").map_err(|_| internal())?;
+    while chain.len() <= MAX_DEPTH {
+        let id = identity(cur.as_fd())?;
+        if chain.last() == Some(&id) {
+            return Ok(chain);
+        }
+        chain.push(id);
+        cur =
+            crate::sys::open_dir_path_nofollow(Some(cur.as_fd()), c"..").map_err(|_| internal())?;
+    }
+    Err(invalid("rootfs overlay layer path is too deep"))
+}
+
+#[cfg(target_os = "linux")]
+fn identity(fd: BorrowedFd<'_>) -> Result<Identity, TraitError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = std::fs::File::from(fd.try_clone_to_owned().map_err(|_| internal())?);
+    let m = file.metadata().map_err(|_| internal())?;
+    Ok((m.dev(), m.ino()))
+}
+
+#[cfg(target_os = "linux")]
+fn invalid(message: &'static str) -> TraitError {
+    TraitError::new(ErrorCode::InvalidArgument, message)
+}
+
+#[cfg(target_os = "linux")]
+fn internal() -> TraitError {
+    TraitError::new(
+        ErrorCode::Internal,
+        "failed to pin the rootfs overlay layers",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `/`=1, bundle=2, rootfs=3, upper の親=4, upper=5, work=6, lower=10 の正しい配置。
+    fn good() -> Layout {
+        Layout {
+            bundle: (0, 2),
+            lower: vec![(0, 10), (0, 1)],
+            upper: vec![(0, 5), (0, 4), (0, 2), (0, 1)],
+            work: vec![(0, 6), (0, 4), (0, 2), (0, 1)],
+            rootfs: vec![(0, 3), (0, 2), (0, 1)],
+        }
+    }
+
+    fn message(layout: &Layout) -> Option<LayoutError> {
+        layout.check().err()
+    }
+
+    const OVERLAP: LayoutError = LayoutError::Overlap;
+    const OUTSIDE: LayoutError = LayoutError::Outside;
+
+    type Case = (&'static str, fn(&mut Layout), LayoutError);
+
+    /// OCI-2・SEC-1: 重ならず upper・work が bundle 内なら受ける。
+    #[test]
+    fn oci2_5395_layout_accepts_disjoint_layers() {
+        assert_eq!(message(&good()), None);
+    }
+
+    /// OCI-2・SEC-1: 同じ実体・祖先と子孫・bundle の外・bundle そのものを拒否する。
+    #[test]
+    fn oci2_5395_layout_rejects_overlap_and_escape() {
+        let cases: [Case; 6] = [
+            ("upper is rootfs", |l| l.upper = l.rootfs.clone(), OVERLAP),
+            (
+                "rootfs inside upper",
+                |l| l.rootfs = vec![(0, 7), (0, 5), (0, 4), (0, 2), (0, 1)],
+                OVERLAP,
+            ),
+            (
+                "lower inside upper",
+                |l| l.lower = vec![(0, 8), (0, 5), (0, 4), (0, 2), (0, 1)],
+                OVERLAP,
+            ),
+            (
+                "work is lower ancestor",
+                |l| l.lower = vec![(0, 10), (0, 6), (0, 4), (0, 2), (0, 1)],
+                OVERLAP,
+            ),
+            (
+                "upper outside bundle",
+                |l| l.upper = vec![(0, 5), (0, 1)],
+                OUTSIDE,
+            ),
+            ("work is bundle", |l| l.work = vec![(0, 2), (0, 1)], OVERLAP),
+        ];
+        for (name, mutate, want) in cases {
+            let mut l = good();
+            mutate(&mut l);
+            assert_eq!(message(&l), Some(want), "{name}");
+        }
+    }
+}

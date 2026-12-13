@@ -17,7 +17,7 @@
 //! バックエンド plugin（macOS 等）の経路は未配線（REPAIR-3）。
 
 use super::image_rootfs::{HOST_PRIVILEGE, ImageRootfsPrivilege, ImageRootfsUnpacker};
-use crate::traits::{ContainerId, ErrorCode, TraitError};
+use crate::traits::{ContainerId, ErrorCode, RootfsOverlayRecord, TraitError};
 
 /// manifest digest の文字列の長さ（`sha256:` ＋ 64 桁）。
 const MANIFEST_DIGEST_LEN: usize = 7 + 64;
@@ -146,6 +146,7 @@ pub struct ContainerImage<'a> {
     unpacker: Option<&'a dyn ImageRootfsUnpacker>,
     /// core が作る rootfs の木を消す権限（既定はホストの実効 ID）。
     rootfs_privilege: &'a ImageRootfsPrivilege,
+    rootfs_overlay: Option<&'a RootfsOverlayRecord>,
 }
 
 impl<'a> ContainerImage<'a> {
@@ -156,6 +157,7 @@ impl<'a> ContainerImage<'a> {
             manifest,
             unpacker: None,
             rootfs_privilege: &HOST_PRIVILEGE,
+            rootfs_overlay: None,
         }
     }
 
@@ -174,6 +176,20 @@ impl<'a> ContainerImage<'a> {
     pub fn with_unpacker(mut self, unpacker: &'a dyn ImageRootfsUnpacker) -> Self {
         self.unpacker = Some(unpacker);
         self
+    }
+
+    /// 共有下位層の overlay で rootfs を組むことを状態へ記録する（契約 17。OCI-2・#5395）。
+    ///
+    /// - 前提: lower は `manifest` の config の展開済みの木（`ensure_rootfs` の戻り値）。参照が守るのはこの対応だけ
+    /// - 前提: 参照の登録（create の最初）まで呼び出し側が下位層を回収から守り、upper・work と空の rootfs を作っておく
+    /// - エラー: 展開器（[`Self::with_unpacker`]）との併用は create が `InvalidArgument` で拒む
+    pub fn with_rootfs_overlay(mut self, overlay: &'a RootfsOverlayRecord) -> Self {
+        self.rootfs_overlay = Some(overlay);
+        self
+    }
+
+    pub(super) fn rootfs_overlay(&self) -> Option<&'a RootfsOverlayRecord> {
+        self.rootfs_overlay
     }
 
     pub(super) fn rootfs_privilege(&self) -> &'a ImageRootfsPrivilege {

@@ -619,6 +619,13 @@ fn claim_inner_with_swap(
             },
         ));
     }
+    // overlay の rootfs を組む段は未配線（OCI-2・#5395）。空の rootfs で起動しないよう、Running への更新と launch の前に拒む。
+    if record.rootfs_overlay().is_some() {
+        return Err(TraitError::new(
+            ErrorCode::Unimplemented,
+            "rootfs overlay is not supported by start yet",
+        ));
+    }
 
     let spec = build_spec_with_swap(
         record.bundle(),
@@ -2182,6 +2189,35 @@ mod tests {
                 {"type": "ipc"}
             ]}
         })
+    }
+
+    /// OCI-2(#5395): overlay の記録は予約・launch の前に `Unimplemented` で拒み、状態は Created のまま残る。
+    #[test]
+    fn oci2_5395_start_rejects_rootfs_overlay_record() {
+        let name = "ov-start";
+        let (_b, store) = created(name);
+        let id = ContainerId::new(name).expect("id");
+        {
+            let mut records = store.records.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = records.get(&id).expect("created").clone();
+            let ov = crate::traits::RootfsOverlayRecord::new(
+                PathBuf::from("/images/rootfs/sha256/ab/rootfs"),
+                PathBuf::from("upper"),
+                PathBuf::from("work"),
+            )
+            .expect("overlay");
+            records.insert(id.clone(), cur.with_rootfs_overlay(ov));
+        }
+        let launcher = RecordingLauncher::new(false);
+        let err = run(&store, &launcher, name).expect_err("must fail");
+        assert_eq!(err.code(), ErrorCode::Unimplemented);
+        assert_eq!(
+            err.message(),
+            "rootfs overlay is not supported by start yet"
+        );
+        assert_eq!(launcher.calls(), 0);
+        let got = store.get(&GetStateRequest::new(id)).expect("stored");
+        assert_eq!(got.status().state(), ContainerState::Created);
     }
 
     /// CRI-2・CORE-3・SEC-1(#4820): 要求に pid の TARGET があり launcher に無ければ、予約・launch の前に拒否する。

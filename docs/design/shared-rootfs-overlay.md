@@ -196,6 +196,15 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 ここに **「同じイメージのコンテナ間でページキャッシュを共有できないことによるメモリ（Pss_File）が問題になったとき」** を足す。
 [#5395](https://github.com/Fandhe-AI/fandhe-container/issues/5395) の数値（Pss_File の差 約 500 MiB・山は Docker の 1.1〜1.3 倍）が、この条件に当たるかの判断材料になる。
 
+### 状態の記録（契約 17）
+
+- `state.json` に `rootfsOverlay`（`lower` は絶対パス、`upper`・`work` は bundle からの相対パス）を足す。欄の無い記録は overlay なしとして読む
+- 欄を持つ記録だけ `ociVersion` を `1.2.0+fandhe.rootfs-overlay` で書く。版と欄の有無が食い違う記録は破損として扱う
+- 古いバイナリは未知のキーを無視するが、`ociVersion` が `1.2.0` 以外の記録を `unsupported ociVersion` で拒む（core の `state_store.rs` の読み込みで確認）。
+  このため overlay の記録を overlay なしとして start・書き戻しすることは無い。代わりに古いバイナリの `list` は全件で、`delete` もこの記録で失敗する。
+  古いバイナリの案内どおりに purge すると参照が外れ下位層が回収の対象になるため、新しいバイナリへ戻してから扱う
+- start の組み立てが入るまで、start は overlay の記録を `Unimplemented` で拒む。upper・work と `root.path` の重なりの検査は start のマウントの前に行う
+
 ## 判断事項
 
 | ID | 内容 | 推奨 |

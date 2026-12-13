@@ -72,6 +72,7 @@ mod create_pasta;
 mod create_start;
 mod exec;
 mod image;
+mod image_overlay;
 mod image_refs;
 mod image_root;
 mod image_unpack;

@@ -13,7 +13,7 @@
 //! - rootless の user namespace の中での展開（`OwnershipPolicy::ChownInUserNamespace`）と `ImageRootfsPrivilege::SubordinateIds` の配線は
 //!   未実装（#482・#2792）。subuid 範囲の写像が要るイメージ（root 以外の所有者を持つ層）を、
 //!   イメージ由来の所有者のまま展開する経路は無い
-//! - overlay の下位層による展開の省略は未実装（`mount(2)` の `unsafe` が要る。create ごとに展開のコストがかかる）
+//! - 展開の省略（共有下位層の overlay）は `create --rootfs-overlay`（`image_overlay`）の側。本展開器は create ごとに展開する
 //! - 置き場所は暫定。#2315 の判断（`docs/design/image-store-adapter-placement.md` の論点 2。オーナー承認待ち）が出たら、
 //!   `image_refs::StoreImageRefs` と同じくこの module をそのまま移せる
 //! - CRI・plugin 経由の create への配線は #2791

@@ -30,6 +30,7 @@ use super::CliExit;
 use super::args::{CreateArgs, GlobalArgs, StartArgs};
 use super::create_options;
 use super::image::{Stage, open_image_store_for_lifecycle, trait_failure};
+use super::image_overlay;
 use super::image_refs::{
     StoreImageRefs, attach_image_root, classify_create_image, legacy_scope, resolve_create_image,
     state_scope,
@@ -71,6 +72,8 @@ pub(super) struct CreateImage {
     pub(super) legacy_scope: Option<String>,
     /// `--unpack`: 本番の展開器（`image_unpack::StoreImageRootfsUnpacker`）を付けて bundle の rootfs へ展開する。
     pub(super) unpack: bool,
+    /// `--rootfs-overlay`: 共有下位層の木と bundle の upper・work で rootfs を用意する（`image_overlay`。OCI-2）。
+    pub(super) rootfs_overlay: bool,
 }
 
 /// 状態ストアを開く前の段階のイメージつき create の入力（`scope` が未確定）。
@@ -85,6 +88,8 @@ pub(super) struct PendingImage {
     pub(super) root_override: Option<std::path::PathBuf>,
     /// `--unpack`（`CreateImage::unpack` へ引き継ぐ）。
     pub(super) unpack: bool,
+    /// `--rootfs-overlay`（`CreateImage::rootfs_overlay` へ引き継ぐ）。
+    pub(super) rootfs_overlay: bool,
 }
 
 impl PendingImage {
@@ -97,6 +102,7 @@ impl PendingImage {
             store: self.store,
             manifest: self.manifest,
             unpack: self.unpack,
+            rootfs_overlay: self.rootfs_overlay,
         })
     }
 }
@@ -105,8 +111,8 @@ impl PendingImage {
 ///
 /// 参照の登録・確定・失敗時の巻き戻しは core が行う。展開器は `--unpack` のときだけ付ける（本番の展開器は
 /// `image_unpack::StoreImageRootfsUnpacker`）。付けないときは bundle の rootfs が展開済みの前提で、展開器を付けると既存の
-/// rootfs は core が `ALREADY_EXISTS` で拒否する。`_pass`（create ゲートの共有）を要求し、未確定参照の回収側が進行中の
-/// create を見分けられない呼び出しを型で防ぐ。
+/// rootfs は core が `ALREADY_EXISTS` で拒否する。`--rootfs-overlay` は `image_overlay::run_overlay_create` へ渡す。
+/// `_pass`（create ゲートの共有）を要求し、未確定参照の回収側が進行中の create を見分けられない呼び出しを型で防ぐ。
 ///
 /// `--image-root <abs> --image <sha256:digest|name[:tag]>` つきの `create` は core の `create_with_image` でイメージ参照（OCI-7）
 /// を `image_refs::StoreImageRefs` に登録・確定する。レイヤーの展開は `--unpack` のときだけ行う（opt-in。
@@ -122,6 +128,29 @@ pub(super) fn create_container_with_image(
     _pass: &ContainerCreatePass<'_>,
 ) -> Result<StateRecord, OciRuntimeError> {
     let refs = StoreImageRefs::new(&image.store, &image.scope);
+    if image.rootfs_overlay {
+        let started = Instant::now();
+        let options = image_overlay::resolve_extract_options().map_err(|e| {
+            record_pre_core_failure(&rt.recorder, "create", started);
+            OciRuntimeError::from_trait_error(LifecycleOp::Create, e)
+        })?;
+        return image_overlay::run_overlay_create(
+            &image.store,
+            &image.manifest,
+            req.bundle(),
+            &rt.recorder,
+            &options,
+            |overlay| {
+                create_with_image_audited(
+                    rt.store.as_ref(),
+                    &rt.recorder,
+                    ContainerImage::new(&refs, &image.manifest).with_rootfs_overlay(overlay),
+                    req,
+                    rt.audit.as_ref(),
+                )
+            },
+        );
+    }
     let unpacker = StoreImageRootfsUnpacker::new(&image.store, &rt.recorder);
     let container_image = ContainerImage::new(&refs, &image.manifest);
     let container_image = if image.unpack {
@@ -207,6 +236,7 @@ fn build_create(
                 manifest,
                 root_override: global.root.clone(),
                 unpack: i.unpack,
+                rootfs_overlay: i.rootfs_overlay,
             })
         }
     };
@@ -1816,6 +1846,7 @@ mod tests {
                 image_root: root,
                 reference: manifest.into(),
                 unpack: false,
+                rootfs_overlay: false,
             }),
         }
     }
@@ -2223,6 +2254,7 @@ mod tests {
                 scope: "scope".into(),
                 legacy_scope: None,
                 unpack: false,
+                rootfs_overlay: false,
             }
         }
 

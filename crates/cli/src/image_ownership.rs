@@ -12,9 +12,9 @@
 //! 初期 user namespace で `CAP_CHOWN` を持つプロセス（典型はホスト root）が展開するため、`/proc/self` の euid を
 //! 使うと root になってしまう。このため uid / gid は引数で受け、`/proc/self` を読まない。
 //!
-//! 未配線（REPAIR-3）: 本番の呼び出し元はまだ無い。create 経路の展開器（`image_unpack`。#2377）は所有者を `Keep`
-//! で展開し、この変換を使わない。rootless の user namespace へ入る配線（#482・#2792）と rootful の start の判断（#2241）
-//! が済んでから配線する。今は start との食い違いを `tests/image_ownership_parity.rs` が照合する。
+//! 呼び出し元: `create --rootfs-overlay`（`commands::image_overlay`）が [`to_oci_map`] で範囲写像を oci へ渡す（範囲写像の
+//! 展開そのものは #482 で未配線のため、未展開なら拒否される）。`create --unpack`（`image_unpack`）は所有者を `Keep` で
+//! 展開し、この変換を使わない。start との食い違いは `tests/image_ownership_parity.rs` が照合する。
 //!
 //! plugin-cri は cli に依存しないため `crates/plugin-cri/src/image_ownership.rs` に同じ変換を持ち、共有 fixture
 //! `crates/core/testdata/image_ownership_cases.txt` で照合する（`tests/image_ownership_fixture.rs`）。
@@ -93,7 +93,7 @@ fn subordinate_sets(
 
 /// core の検証済み写像を oci の `IdMap` へ移す。oci の検証は core より厳しい（ホスト範囲が `u32::MAX` を含む写像を
 /// 拒否する）ため失敗しうる。失敗は oci の code を写し、`unwrap` しない。
-fn to_oci_map(set: &IdMapSet) -> Result<IdMap, TraitError> {
+pub(crate) fn to_oci_map(set: &IdMapSet) -> Result<IdMap, TraitError> {
     let lines = set
         .entries()
         .iter()

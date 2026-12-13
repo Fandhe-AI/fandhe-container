@@ -2679,7 +2679,7 @@ jobs:
               "${ESE_BIN}" --ignored
           scripts/check-success-lines.sh --name exec_subordinate_e2e \
             --src crates/supervisor/tests/exec_subordinate_e2e.rs --log "${log}" \
-            --select '^exec_subordinate_e2e: (scenario=|create, start and exec)' --subst root=false --min 5 \
+            --select '^exec_subordinate_e2e: (scenario=|create, start and exec)' --subst root=false --min 6 \
             --forbid 'exec_subordinate_e2e: ignored' --forbid 'not verified' --forbid 'not applicable' \
             --forbid 'PRECONDITION FAILED' --forbid 'root=true' --summary
 

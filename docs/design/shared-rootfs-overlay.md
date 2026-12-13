@@ -239,4 +239,5 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 8. 実機前提の試験（rootless の user namespace での overlay・copy-up が下位層を変えないこと・restart でのハードリンク）。
    start までは `production_launcher` のシナリオ OV（`create_with_image` の overlay を本番の launcher で rootless に start し、
    記録の root が `/proc/<pid>/root` と一致してホストの rootfs ディレクトリと違うこと・`/` が overlay・書き込みが上位層に入り下位層が変わらないこと）。
-   exec の通し（supervisor の `run_command_with_pidfd`）と、実 start の後の delete での上位層・workdir の削除（単位 6）は後続
+   exec の通しは `exec_subordinate_e2e` のシナリオ OV（範囲写像の rootless で start し、`run_command_with_pidfd` の exec が
+   記録の overlay の root と同じ `/` を見て下位層のファイルを読むこと）。実 start の後の delete での上位層・workdir の削除（単位 6）は後続

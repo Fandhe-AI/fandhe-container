@@ -1220,7 +1220,7 @@ fn pin_rootfs_audited(
 
 /// overlay の rootfs と bind mount（暗黙の `/proc`・`/dev` 系を除く）の併用を `InvalidArgument` で拒み、理由を監査へ記録する。
 ///
-/// 併用は未対応（bind の先を overlay の top で解決する配線が無い。OCI-2・SEC-1・#5395）。非 Linux は層の固定が先に
+/// 併用は未対応（bind の先を overlay の top で解決する配線が無い。OCI-2・SEC-1・#5395）。非 Linux は rootfs の固定が先に
 /// `Unimplemented` で拒むためここへ来ないが、理由型が Linux 限定なので記録は Linux だけで行う。
 fn reject_rootfs_overlay_with_bind_mounts(
     id: &ContainerId,

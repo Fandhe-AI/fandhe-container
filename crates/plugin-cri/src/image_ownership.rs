@@ -13,7 +13,7 @@
 //! （`tests/image_ownership_fixture.rs`。cli 側も同じ照合ドライバを取り込む）。片方だけ直すと落ちる。
 //!
 //! # 呼び出し元
-//! `extract_identity`（#4801）。エラー文言は固定の英語で、パス・ユーザー名・errno を含めない。
+//! なし（本番の展開は supervisor の `extract_credentials` と `to_oci_map` を使う。#5395）。エラー文言は固定の英語で、パス・ユーザー名・errno を含めない。
 
 use fandhe_container_core::oci_runtime::SubordinateIdSource;
 use fandhe_container_core::rootless::{IdMapSet, single_id_mapping};

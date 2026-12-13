@@ -208,9 +208,11 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   1 要素ずつリンク非追従で開き、`..` を辿った `(st_dev, st_ino)` で、層どうし・`root.path` との重なりと bundle の外への逸脱を拒む
 - 子は mount namespace を作った後に絶対パスから開き直し、固定した fd と `(st_dev, st_ino)` が一致しなければマウントせずに失敗する。
   bind の別名で見せた重なりは `..` では見えず、カーネルの overlay の重なり検査に任せる
-- 層の固定で見つけた symlink・不在は、rootfs の固定と同じ形でコンテナ ID つきの監査へ送る（SEC-4）。重なり・bundle の外は理由なしで返す
+- 層の固定で見つけた symlink・不在と、重なり・bundle の外（`rootfs_overlay_layers_overlap`・`rootfs_overlay_layer_outside_bundle`）は、
+  rootfs の固定と同じ形でコンテナ ID つきの監査へ送る（SEC-4）
 - `mounts[]` の bind の元は、start が字句と `canonicalize` で 3 層の同一・祖先・子孫を拒み、3 層の inode の鎖を bind の集合へ載せる。
-  適用の段は鎖を辿り直して元と照合し、別名の bind 越しの元も `BindSourceContainsRootfs` で拒む（`exec/bind_mounts.rs`）
+  適用の段は鎖を辿り直して元と照合し、別名の bind 越しの元も `BindSourceContainsRootfs` で拒む（`exec/bind_mounts.rs`）。
+  層の配下を別名で bind した元は鎖に当たらないため、mountinfo の (dev, path) で層の同一・祖先・子孫を照合し直す
 - 拒否のまま（fail-closed）の操作:
   - restart: `LaunchSpec::check_relaunch` が `FAILED_PRECONDITION` を返す。superblock の残存とハードリンクの検査は
     [#5468](https://github.com/Fandhe-AI/fandhe-container/issues/5468)（単位 5）

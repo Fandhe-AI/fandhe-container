@@ -1,7 +1,8 @@
 //! overlay の rootfs の 3 層を start で固定し、層どうしの重なりと bundle の外への逸脱を拒否する（OCI-2・SEC-1・#5395）。
 //!
 //! - 固定: lower は `/` から、upper・work は bundle から、1 要素ずつリンク非追従で開く（`exec::open_dir_beneath`）
-//! - 監査: 層の経路の symlink・不在は理由（`path_*`）を `RootfsPinError` で運び、start が記録する
+//! - 監査: 層の経路の symlink・不在（`path_*`）と配置の拒否（`rootfs_overlay_*`）の理由を `RootfsPinError` で
+//!   運び、start が記録する
 //! - 重なり: 固定した fd から `..` を辿った祖先の `(st_dev, st_ino)` で判定する（字面ではなく実体）
 //! - 残り: lower を bind の別名で別の場所に見せた重なりは `..` では見えない。カーネルの overlay の重なり検査が
 //!   最後の砦になる
@@ -121,7 +122,13 @@ pub(super) fn pin_rootfs_overlay(
         work: ancestry(work.as_fd())?,
         rootfs: ancestry(rootfs.as_fd())?,
     };
-    layout.check()?;
+    layout.check().map_err(|e| {
+        let reason = match e {
+            LayoutError::Overlap => ViolationReason::RootfsOverlayLayersOverlap,
+            LayoutError::Outside => ViolationReason::RootfsOverlayLayerOutsideBundle,
+        };
+        RootfsPinError::with_violation(invalid(e.message()), Some(reason))
+    })?;
     Ok(RootfsOverlayPins {
         fds: [Arc::new(lower), Arc::new(upper), Arc::new(work)],
         paths: [
@@ -170,24 +177,40 @@ struct Layout {
     rootfs: Ancestry,
 }
 
+/// 配置の拒否の種類（start が監査の理由へ写す）。
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutError {
+    Overlap,
+    Outside,
+}
+
+#[cfg(target_os = "linux")]
+impl LayoutError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Overlap => "rootfs overlay layers must not overlap",
+            Self::Outside => "rootfs overlay upper and work must be inside the bundle",
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 impl Layout {
     /// どの 2 層も同じでも祖先と子孫でもなく、upper・work が bundle の真下の木にあること。
-    fn check(&self) -> Result<(), TraitError> {
+    fn check(&self) -> Result<(), LayoutError> {
         let layers = [&self.lower, &self.upper, &self.work, &self.rootfs];
         for (i, a) in layers.iter().enumerate() {
             for (j, b) in layers.iter().enumerate() {
                 if i != j && a.first().is_some_and(|id| b.contains(id)) {
-                    return Err(invalid("rootfs overlay layers must not overlap"));
+                    return Err(LayoutError::Overlap);
                 }
             }
         }
         for chain in [&self.upper, &self.work] {
             let inside = chain.iter().skip(1).any(|id| *id == self.bundle);
             if !inside {
-                return Err(invalid(
-                    "rootfs overlay upper and work must be inside the bundle",
-                ));
+                return Err(LayoutError::Outside);
             }
         }
         Ok(())
@@ -223,7 +246,7 @@ fn identity(fd: BorrowedFd<'_>) -> Result<Identity, TraitError> {
     Ok((m.dev(), m.ino()))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn invalid(message: &'static str) -> TraitError {
     TraitError::new(ErrorCode::InvalidArgument, message)
 }
@@ -251,18 +274,14 @@ mod tests {
         }
     }
 
-    fn message(layout: &Layout) -> Option<&str> {
-        layout.check().err().map(|e| match e.message() {
-            OVERLAP => OVERLAP,
-            OUTSIDE => OUTSIDE,
-            _ => "unexpected",
-        })
+    fn message(layout: &Layout) -> Option<LayoutError> {
+        layout.check().err()
     }
 
-    const OVERLAP: &str = "rootfs overlay layers must not overlap";
-    const OUTSIDE: &str = "rootfs overlay upper and work must be inside the bundle";
+    const OVERLAP: LayoutError = LayoutError::Overlap;
+    const OUTSIDE: LayoutError = LayoutError::Outside;
 
-    type Case = (&'static str, fn(&mut Layout), &'static str);
+    type Case = (&'static str, fn(&mut Layout), LayoutError);
 
     /// OCI-2・SEC-1: 重ならず upper・work が bundle 内なら受ける。
     #[test]

@@ -1213,7 +1213,8 @@ fn audit_rootfs_pin_error(
 ) -> TraitError {
     #[cfg(target_os = "linux")]
     if let (Some(event), Some(sink)) = (
-        err.violation().and_then(|r| r.exec_worker_audit_event()),
+        err.violation()
+            .and_then(|r| r.mount_layer_audit_event(None)),
         launcher.rejection_audit_sink(),
     ) {
         let _ = crate::audit_log::mount::deliver(event, Some(id), sink);
@@ -2323,7 +2324,7 @@ mod tests {
     fn oci2_5395_start_rejects_tampered_overlay_layers() {
         let symlink = "rootfs overlay layer must be a directory reachable without symlinks";
         let overlap = "rootfs overlay layers must not overlap";
-        // 名前・準備・文言・監査の理由（重なりは理由なしで記録しない）。
+        // 名前・準備・文言・監査の理由。
         type Case = (
             &'static str,
             fn(&Path) -> PathBuf,
@@ -2350,7 +2351,7 @@ mod tests {
                     b.join("rootfs")
                 },
                 overlap,
-                None,
+                Some("rootfs_overlay_layers_overlap"),
             ),
             (
                 "ov-missing",

@@ -95,13 +95,15 @@ const TAG_MOUNT_REASON: u8 = 0x85;
 const MOUNT_REASON_EXTRA_LEN: usize = 1 + MOUNT_EXTRA_LEN;
 
 /// 理由つき mount で運べる理由（枠の添字）の閉じた表（Linux。理由の型が Linux 限定の exec にある）。start の作業スレッド（複数スレッド）が出す
-/// rootfs の固定（`RootfsDir::pin`）の検証後の差し替えの 2 理由だけ（SEC-4・SEC-1・#2623）。
+/// rootfs の固定（`RootfsDir::pin`）の検証後の差し替えの 2 理由と、overlay の層の配置の拒否の 2 理由（OCI-2・#5395）だけ（SEC-4・SEC-1・#2623）。
 /// 理由トークンは静的文字列の開いた語彙のため、復号側はこの表から静的トークンを引き直す。
-/// 増やすときは表と試験を同時に更新する。
+/// 添字が枠に載るため、足すときは末尾へ足し、表と試験を同時に更新する。
 #[cfg(target_os = "linux")]
-const MOUNT_REASONS: [crate::exec::ViolationReason; 2] = [
+const MOUNT_REASONS: [crate::exec::ViolationReason; 4] = [
     crate::exec::ViolationReason::PathSymlinkOrNotDirectory,
     crate::exec::ViolationReason::PathMissing,
+    crate::exec::ViolationReason::RootfsOverlayLayersOverlap,
+    crate::exec::ViolationReason::RootfsOverlayLayerOutsideBundle,
 ];
 
 /// plugin_peer で運べる拒否理由（枠の添字）。`Unknown` も運ぶ（落とさず記録する）。
@@ -1394,12 +1396,12 @@ mod tests {
         assert!(decode(&frame).is_some());
     }
 
-    /// 表の一貫性: 各理由は exec worker の写像でパスなしの理由つき Mount になる（start の記録と同じ写像）。
+    /// 表の一貫性: 各理由はマウント層の写像でパスなしの理由つき Mount になる（start の記録と同じ写像）。
     #[test]
     #[cfg(target_os = "linux")]
-    fn sec4_2623_reason_table_matches_exec_worker_mapping() {
+    fn sec4_2623_reason_table_matches_mount_layer_mapping() {
         for r in MOUNT_REASONS {
-            match r.exec_worker_audit_event() {
+            match r.mount_layer_audit_event(None) {
                 Some(AuditEvent::Mount {
                     path: None,
                     reason: Some(x),

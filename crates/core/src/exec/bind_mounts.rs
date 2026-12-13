@@ -252,6 +252,7 @@ fn mount_binds_checked(
         umount: &umount_fd,
         source_fs_type: &|src| sys::fs_type(src.as_fd()),
         state_identity: &fresh_state_identity,
+        layer_identity: &fresh_layer_identity,
         before_attach,
     };
     mount_binds_at(prepared.new_root(), set, &deps)
@@ -314,6 +315,8 @@ struct BindDeps<'a> {
     /// 状態ルートの (dev, path) を適用の時点の mountinfo から作り直す（記録した `chain_path` を辿り直し、fd の `mnt_id` で行を引く。
     /// 作り直せなければ `None`。start の後の下層の改名で FS 内パスが変わっても追従するため。SEC-1・#2166）。
     state_identity: &'a dyn Fn(&ProtectedFsRoot, &[MountRow]) -> Option<FsIdentity>,
+    /// overlay の層（記録した絶対パス）の (dev, path) を適用の時点の mountinfo から引く。引けなければ `None`（OCI-2・SEC-1）。
+    layer_identity: &'a dyn Fn(&str, &[MountRow]) -> Option<FsIdentity>,
     /// 移動検査の後・付け替えの直前に呼ぶ（本番は空。結合試験専用の入口だけが差し込む）。
     before_attach: &'a dyn Fn(),
 }
@@ -650,6 +653,8 @@ struct Ctx<'a> {
     fresh_state_chains: Option<Vec<Vec<(u64, u64)>>>,
     /// start の段が固定した overlay の 3 層の鎖（自身が先頭。OCI-2・SEC-1）。
     overlay_chains: Vec<&'a [(u64, u64)]>,
+    /// overlay の 3 層の記録した絶対パス（mountinfo の照合用）。
+    overlay_paths: Vec<&'a str>,
     /// overlay の層の記録したパスを適用の段で辿り直した鎖。先頭が固定した実体と違う・辿れないなら `None`（fail-closed）。
     fresh_overlay_chains: Option<Vec<Vec<(u64, u64)>>>,
     /// start の段が検査した保護対象（状態ストアのルート）の実体。空なら照合しない。
@@ -690,6 +695,7 @@ fn mount_binds_at(
         state_chains,
         fresh_state_chains,
         overlay_chains: layers.iter().map(|(_, c)| c.as_slice()).collect(),
+        overlay_paths: layers.iter().map(|(p, _)| p.as_str()).collect(),
         fresh_overlay_chains: resolve_fresh_chains(layers.iter().map(|(p, c)| (p.as_str(), c))),
         protected,
         deps,
@@ -839,6 +845,12 @@ fn apply_one(
         .any(|chain| source_overlaps_chain(src.dev_ino(), &dir_ids, chain))
     {
         return Err(violation(spec, ViolationReason::BindSourceContainsRootfs));
+    }
+    // 層の配下を別の場所へ bind した別名（inode の鎖に層が入らない）と、`rbind` の子マウントの別名を mountinfo の
+    // (dev, path) で拒否する。
+    if !ctx.overlay_paths.is_empty() {
+        let info = (deps.mountinfo)()?;
+        check_source_not_overlay_layer(ctx, spec, &src, &info)?;
     }
     // 保護対象が overlayfs の上にあるとき、その層（下層 FS 上の実パス）を経由した別名を、宛先に何かを作る前に塞ぐ
     // （逆方向の照合。#2317・SEC-1）。mountinfo は 1 回だけ読み、続く mountinfo の照合にも使い回す。
@@ -1418,6 +1430,44 @@ fn check_place_not_protected(
         }
     }
     Ok(())
+}
+
+/// 固定した元（`rbind` なら公開される子マウントも）が overlay の層と同一・祖先・子孫の実体でないことを mountinfo の
+/// `(dev, path)` で照合する（OCI-2・SEC-1）。層や元の位置を特定できなければ `FAILED_PRECONDITION`（fail-closed）。
+fn check_source_not_overlay_layer(
+    ctx: &Ctx<'_>,
+    spec: &BindMountSpec,
+    src: &VerifiedBindSourceFd,
+    info: &str,
+) -> Result<(), ExecError> {
+    let mounts = parse_mountinfo(info)
+        .ok_or_else(|| failed(spec, "malformed or oversized /proc/thread-self/mountinfo"))?;
+    let real = (ctx.deps.source_path)(src)?;
+    let mnt_id = (ctx.deps.source_mnt_id)(src)?;
+    for path in &ctx.overlay_paths {
+        let Some(layer) = (ctx.deps.layer_identity)(path, &mounts) else {
+            return Err(failed(
+                spec,
+                "the rootfs overlay layers cannot be located in mountinfo",
+            ));
+        };
+        match source_reaches(&mounts, mnt_id, &real, spec.recursive(), &layer) {
+            Some(false) => {}
+            Some(true) => return Err(violation(spec, ViolationReason::BindSourceContainsRootfs)),
+            None => {
+                return Err(failed(
+                    spec,
+                    "the pinned bind mount source cannot be located in mountinfo",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// overlay の層の (dev, path) を適用の時点の mountinfo で引く本番の実装（パスを開き直し、fd の `mnt_id` で行を引く）。
+fn fresh_layer_identity(path: &str, mounts: &[MountRow]) -> Option<FsIdentity> {
+    fs_identity(mounts, path_mount_id(path)?, path)
 }
 
 /// 状態ルートの (dev, path) を適用の時点の mountinfo で作り直す本番の実装（記録した `chain_path` を開き直し、fd の `mnt_id` で行を引く）。
@@ -2645,6 +2695,10 @@ mod tests {
         source_fs_type: Option<Result<i64, SysError>>,
         /// 状態ルートの (dev, path) の作り直しを差し替える（`None` は記録した値をそのまま返す。#2166）。
         state_identity: Option<fn(&ProtectedFsRoot) -> Option<FsIdentity>>,
+        /// overlay の層の (dev, path) を差し替える（`None` は dev `0:1`・記録したパスそのまま）。
+        layer_identity: Option<fn(&str) -> Option<FsIdentity>>,
+        /// 真なら mountinfo・元の `mnt_id`・層の (dev, path) を本番と同じく実の値で引く（実マウントの試験）。
+        real_identity: bool,
     }
 
     fn bits(read_only: bool, noexec: bool) -> i64 {
@@ -2757,6 +2811,10 @@ mod tests {
             },
             mountinfo: &|| {
                 push("mountinfo".into());
+                if k.real_identity {
+                    return Ok(std::fs::read_to_string("/proc/thread-self/mountinfo")
+                        .expect("read mountinfo"));
+                }
                 let (ro, ne) = attrs.get();
                 let info = k
                     .mountinfo
@@ -2768,7 +2826,13 @@ mod tests {
                     with_protected_dev_rows(&info, set.protected_roots())
                 })
             },
-            source_mnt_id: &|_| Ok(1),
+            source_mnt_id: &|src| {
+                if k.real_identity {
+                    pinned_source_mnt_id(src)
+                } else {
+                    Ok(1)
+                }
+            },
             source_path: &|src| {
                 let path =
                     std::fs::read_link(format!("/proc/thread-self/fd/{}", src.as_fd().as_raw_fd()))
@@ -2794,6 +2858,14 @@ mod tests {
                 None => Some(FsIdentity {
                     dev: p.dev().to_owned(),
                     path: p.path().to_owned(),
+                }),
+            },
+            layer_identity: &|path, mounts| match k.layer_identity {
+                _ if k.real_identity => fresh_layer_identity(path, mounts),
+                Some(f) => f(path),
+                None => Some(FsIdentity {
+                    dev: "0:1".to_owned(),
+                    path: path.to_owned(),
                 }),
             },
             before_attach: &|| push("before_attach".into()),
@@ -2945,7 +3017,8 @@ mod tests {
     }
 
     /// OCI-2・SEC-1(#5395): overlay の 3 層の同一・祖先・配下と、層を bind した別名（同じ inode）を元にした bind を
-    /// 適用の段が inode の鎖で拒否する。兄弟は受け、start の後に層が動けば `FAILED_PRECONDITION` にする。
+    /// 適用の段が inode の鎖で、層の配下の別名を mountinfo の (dev, path) で拒否する。兄弟は受け、start の後に層が動く・
+    /// 層を mountinfo で引けなければ `FAILED_PRECONDITION` にする。
     #[test]
     fn oci2_sec1_5395_overlay_layers_are_rejected_at_apply() {
         let fx = fx();
@@ -2978,9 +3051,54 @@ mod tests {
                 "{what}"
             );
         }
+        // 元の属するマウント（ID 1）を `/` に置いた mountinfo。層の (dev, path) との照合に使う。
+        let info = || {
+            format!(
+                "1 0 0:1 / / rw - tmpfs none rw\n{}",
+                ideal_mountinfo(200, false, false)
+            )
+        };
+        let k = Knobs {
+            mountinfo: Some(info()),
+            ..Knobs::default()
+        };
         let set = one("/mnt/d", &fx.src("sibling"), &[]).with_overlay_layers(layers());
-        let (r, _log) = run(&fx, &set, &Knobs::default());
+        let (r, _log) = run(&fx, &set, &k);
         r.expect("a sibling of the overlay layers is applied");
+        // 層の配下を別名で bind した元は inode の鎖に層が入らない。mountinfo の (dev, path) で拒否する。
+        let k = Knobs {
+            mountinfo: Some(info()),
+            layer_identity: Some(|p| {
+                Some(FsIdentity {
+                    dev: "0:1".to_owned(),
+                    path: p
+                        .strip_suffix("/lower")
+                        .map_or_else(|| p.to_owned(), |base| format!("{base}/sibling/x")),
+                })
+            }),
+            ..Knobs::default()
+        };
+        let set = one("/mnt/d", &fx.src("sibling"), &[]).with_overlay_layers(layers());
+        let (r, _log) = run(&fx, &set, &k);
+        assert_eq!(
+            reason_of(&r.expect_err("alias of a layer descendant")),
+            Some(ViolationReason::BindSourceContainsRootfs)
+        );
+        let k = Knobs {
+            mountinfo: Some(info()),
+            layer_identity: Some(|_| None),
+            ..Knobs::default()
+        };
+        let set = one("/mnt/d", &fx.src("sibling"), &[]).with_overlay_layers(layers());
+        let (r, _log) = run(&fx, &set, &k);
+        let err = r.expect_err("layer not in mountinfo");
+        assert_eq!(
+            (
+                err.code,
+                err.message.contains("overlay layers cannot be located")
+            ),
+            (ErrorCode::FailedPrecondition, true)
+        );
         let pinned = layers();
         std::fs::rename(fx.src.join("lower"), fx.src.join("moved")).expect("rename");
         let set = one("/mnt/d", &fx.src("sibling"), &[]).with_overlay_layers(pinned);
@@ -4755,6 +4873,7 @@ mod tests {
             umount: &|_| Ok(()),
             source_fs_type: &|_| Ok(0),
             state_identity: &|_, _| None,
+            layer_identity: &|_, _| None,
             before_attach: &|| {},
         };
         let ctx = Ctx {
@@ -4764,6 +4883,7 @@ mod tests {
             state_chains: Vec::new(),
             fresh_state_chains: Some(Vec::new()),
             overlay_chains: Vec::new(),
+            overlay_paths: Vec::new(),
             fresh_overlay_chains: Some(Vec::new()),
             protected: &[],
             deps: &deps,
@@ -4798,6 +4918,7 @@ mod tests {
             umount: &|_| Ok(()),
             source_fs_type: &|_| Ok(0),
             state_identity: &|_, _| None,
+            layer_identity: &|_, _| None,
             before_attach: &|| {},
         };
         let ctx = Ctx {
@@ -4807,6 +4928,7 @@ mod tests {
             state_chains: Vec::new(),
             fresh_state_chains: Some(Vec::new()),
             overlay_chains: Vec::new(),
+            overlay_paths: Vec::new(),
             fresh_overlay_chains: Some(Vec::new()),
             protected: &[],
             deps: &deps,
@@ -5611,6 +5733,7 @@ mod tests {
     /// (b) それが `st_dev` から求めた `major:minor` と一致する、(c) 層（lower 2・upper・work）が過不足なく解決される、
     /// (d) 層を元にすると `BindSourceReachesStateRoot`、(e) rootfs 側は `BindSourceContainsRootfs`、
     /// (f) mountinfo に無い dev は `FAILED_PRECONDITION` になる、(g) overlay の層を別名で bind した元は
+    /// `BindSourceContainsRootfs` になる（OCI-2・#5395）、(h) 層の配下を別名で bind した元は実の mountinfo の照合で
     /// `BindSourceContainsRootfs` になる（OCI-2・#5395）、ことを具体値で照合する。
     #[cfg(all(
         target_os = "linux",
@@ -5863,6 +5986,28 @@ mod tests {
                 "{src}"
             );
             assert_rejected_before_target(&fx, &log, "alias");
+        }
+
+        // (h) OCI-2・SEC-1（#5395）: 層の配下（lower/sub）を別名で bind した元は inode の鎖に当たらず、
+        // 実の mountinfo の (dev, path) の照合で拒否する。
+        let sub_alias = mkdir(&base.join("sub-alias"));
+        mount(&["--bind", &format!("{layer}/sub"), &sub_alias]);
+        mkdir(&Path::new(&sub_alias).join("deep"));
+        let knobs = Knobs {
+            real_identity: true,
+            ..Knobs::default()
+        };
+        for src in [sub_alias.clone(), format!("{sub_alias}/deep")] {
+            let set =
+                one("/mnt/d", &src, &[]).with_overlay_layers(vec![(layer.clone(), chain.clone())]);
+            let (r, log) = run(&fx, &set, &knobs);
+            assert_eq!(
+                reason_of(&r.expect_err("alias under an overlay layer")),
+                Some(ViolationReason::BindSourceContainsRootfs),
+                "{src}"
+            );
+            assert!(log.iter().any(|l| l == "mountinfo"), "{src}: {log:?}");
+            assert_rejected_before_target(&fx, &log, "sub alias");
         }
     }
 }

@@ -229,6 +229,10 @@ pub enum ViolationReason {
     /// rootfs 内のファイルが rootfs の外にもハードリンクを持つ（外部 inode を共有する）。pivot 後の
     /// 書き込みが rootfs 外のファイルを書き換えるため拒否する。
     RootfsHasExternalHardlink,
+    /// overlay の層（lower・upper・work）が互いに、または rootfs と同一・祖先・子孫の関係にある（OCI-2・SEC-1・#5395）。
+    RootfsOverlayLayersOverlap,
+    /// overlay の upper・work が bundle の配下にない（OCI-2・SEC-1・#5395）。
+    RootfsOverlayLayerOutsideBundle,
     /// エントリポイントがランタイム自身の実行ファイル（`/proc/self/exe`）と同一の inode
     /// （CVE-2019-5736 型の多層防御。TASK-27.4.1）。
     EntrypointIsRuntimeBinary,
@@ -465,7 +469,7 @@ impl ViolationReason {
     ///
     /// 手書きの理由リストを別に持たず、種別（[`Self::kind`]）で絞って使う（[`Self::from_launch_token`]）。
     /// 足し忘れは単体テスト（`ALL` の件数が `as_str` の分岐数と一致すること）が検出する。
-    pub(super) const ALL: [ViolationReason; 71] = [
+    pub(super) const ALL: [ViolationReason; 73] = [
         Self::NoNamespaces,
         Self::HostnameWithoutUts,
         Self::PidWithoutMount,
@@ -511,6 +515,8 @@ impl ViolationReason {
         Self::RootfsMoved,
         Self::RootfsHasSubmounts,
         Self::RootfsHasExternalHardlink,
+        Self::RootfsOverlayLayersOverlap,
+        Self::RootfsOverlayLayerOutsideBundle,
         Self::EntrypointIsRuntimeBinary,
         Self::StdioNullNotNullDevice,
         Self::EntrypointInterpreterIsRuntimeBinary,
@@ -623,7 +629,7 @@ impl ViolationReason {
     ///
     /// [`IsolationViolation::mount_audit_event`]（パスあり/なし）と worker の経路
     /// （[`Self::exec_worker_audit_event`]。パスなし）が共有する写像の唯一の実装。
-    fn mount_layer_audit_event(self, path: Option<AuditPath>) -> Option<AuditEvent> {
+    pub(crate) fn mount_layer_audit_event(self, path: Option<AuditPath>) -> Option<AuditEvent> {
         match self.kind() {
             ViolationKind::MountTarget
             | ViolationKind::SharedPropagation
@@ -709,6 +715,8 @@ impl ViolationReason {
             Self::RootfsMoved => "rootfs_moved",
             Self::RootfsHasSubmounts => "rootfs_has_submounts",
             Self::RootfsHasExternalHardlink => "rootfs_has_external_hardlink",
+            Self::RootfsOverlayLayersOverlap => "rootfs_overlay_layers_overlap",
+            Self::RootfsOverlayLayerOutsideBundle => "rootfs_overlay_layer_outside_bundle",
             Self::EntrypointIsRuntimeBinary => "entrypoint_is_runtime_binary",
             Self::StdioNullNotNullDevice => "stdio_null_not_null_device",
             Self::EntrypointInterpreterIsRuntimeBinary => {
@@ -792,7 +800,9 @@ impl ViolationReason {
             Self::RootfsIsHostRoot
             | Self::RootfsMoved
             | Self::RootfsHasSubmounts
-            | Self::RootfsHasExternalHardlink => ViolationKind::RootfsPivot,
+            | Self::RootfsHasExternalHardlink
+            | Self::RootfsOverlayLayersOverlap
+            | Self::RootfsOverlayLayerOutsideBundle => ViolationKind::RootfsPivot,
             Self::EntrypointIsRuntimeBinary
             | Self::StdioNullNotNullDevice
             | Self::EntrypointInterpreterIsRuntimeBinary
@@ -846,7 +856,9 @@ impl ViolationReason {
             | Self::BindSourceContainsRootfs
             | Self::BindSourceReachesStateRoot
             | Self::BindSourcePseudoFs
-            | Self::BindTargetKindMismatch => "SEC-1",
+            | Self::BindTargetKindMismatch
+            | Self::RootfsOverlayLayersOverlap
+            | Self::RootfsOverlayLayerOutsideBundle => "SEC-1",
             Self::LandlockMountIdentityMismatch
             | Self::LandlockMountNotRoot
             | Self::LandlockMountNotReadOnly => "CORE-5",
@@ -890,6 +902,8 @@ impl ViolationReason {
             | Self::BindSourceReachesStateRoot
             | Self::BindSourcePseudoFs
             | Self::BindTargetKindMismatch
+            | Self::RootfsOverlayLayersOverlap
+            | Self::RootfsOverlayLayerOutsideBundle
             | Self::RootfsIsHostRoot => ErrorCode::InvalidArgument,
             Self::BindSourceNotAccessible => ErrorCode::PermissionDenied,
             Self::HostRootIdentityMapping
@@ -1070,6 +1084,10 @@ impl ViolationReason {
             }
             Self::RootfsHasExternalHardlink => {
                 "rootfs contains a file hard-linked to an inode outside the rootfs"
+            }
+            Self::RootfsOverlayLayersOverlap => "rootfs overlay layers must not overlap",
+            Self::RootfsOverlayLayerOutsideBundle => {
+                "rootfs overlay upper and work must be inside the bundle"
             }
             Self::EntrypointIsRuntimeBinary => {
                 "the entrypoint is the runtime's own executable; refusing to exec it"

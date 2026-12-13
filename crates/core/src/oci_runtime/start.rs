@@ -1026,10 +1026,16 @@ fn build_spec_with_swap(
         None => None,
     };
     // bind mount の検証は予約と fork の前に終える（失敗してもプロセスのいない Running を残さない。#1915）。
-    let bind_mounts = validate_bind_mounts(&config, bundle, &rootfs, state_root, id, launcher)?;
-    if overlay_pinned.is_some() && !bind_mounts.is_empty() {
-        return Err(reject_rootfs_overlay_with_bind_mounts(id, launcher));
-    }
+    // overlay では元の照合が rootfs の下段を見てしまうため、字句の変換だけで併用を先に拒む（OCI-2・SEC-4・#5395）。
+    let bind_mounts = if overlay_pinned.is_some() {
+        let set = parse_bind_mounts(&config, id, launcher)?;
+        if !set.is_empty() {
+            return Err(reject_rootfs_overlay_with_bind_mounts(id, launcher));
+        }
+        set
+    } else {
+        validate_bind_mounts(&config, bundle, &rootfs, state_root, id, launcher)?
+    };
     // `/sys` の sysfs（#2020）。拒否は bind と同じく launcher の監査 sink へ記録する（記録の成否は結果を変えない）。
     let sysfs = SysfsMountSpec::from_mounts(config.mounts()).map_err(|err| {
         let (code, message) = (err.code(), err.message());
@@ -1263,6 +1269,35 @@ fn audit_rootfs_pin_error(
     err.into_error()
 }
 
+/// `mounts[]` の暗黙の供給済み項目を照合して読み飛ばし、残りを bind mount の集合へ字句で変換する（ホストの実体は見ない）。
+/// 拒否は launcher の監査 sink へ記録する（記録の成否で拒否は覆さない。OCI-4・SEC-4）。
+fn parse_bind_mounts(
+    config: &OciConfig,
+    id: &ContainerId,
+    launcher: &dyn ProcessLauncher,
+) -> Result<BindMountSet, TraitError> {
+    let accepted = check_implicit_mounts(config.mounts(), launcher.implicit_mount_supply())
+        .map_err(|err| {
+            if let Some(sink) = launcher.rejection_audit_sink() {
+                let path = config
+                    .mounts()
+                    .get(err.index())
+                    .map(|m| m.mount_destination().as_path());
+                // 記録の成否は拒否の結果を変えない。
+                let _ = crate::audit_log::record_mount_rejection(err, path, Some(id), sink);
+            }
+            err.to_trait_error()
+        })?;
+    BindMountSet::from_mounts_accepting(config.mounts(), &accepted).map_err(|err| {
+        let (code, message) = (err.code(), err.message());
+        if let Some(sink) = launcher.rejection_audit_sink() {
+            // 記録の成否は拒否の結果を変えない。
+            let _ = audit_bind_mount_error(err, config.mounts(), Some(id), sink);
+        }
+        TraitError::new(code, message)
+    })
+}
+
 /// `mounts[]` を検証済みの bind mount 集合へ変換する（TASK-29 追補・OCI-4・CORE-5・SEC-1・SEC-4）。
 ///
 /// 先に暗黙の供給済み項目（`/proc`・`/dev`・`/dev/pts`・`/dev/shm`）を launcher の供給
@@ -1300,19 +1335,7 @@ fn validate_bind_mounts(
     };
     // 暗黙の供給済み項目（`/proc`・`/dev` 系）を bind の検証より先に許可表で照合し、受けた項目は何もせず読み飛ばす
     // （config の値で載せ直さない）。供給を示さない launcher では何も受けず拒否する。
-    let accepted = check_implicit_mounts(config.mounts(), launcher.implicit_mount_supply())
-        .map_err(|err| {
-            if let Some(sink) = launcher.rejection_audit_sink() {
-                let path = config
-                    .mounts()
-                    .get(err.index())
-                    .map(|m| m.mount_destination().as_path());
-                // 記録の成否は拒否の結果を変えない。
-                let _ = crate::audit_log::record_mount_rejection(err, path, Some(id), sink);
-            }
-            err.to_trait_error()
-        })?;
-    let set = BindMountSet::from_mounts_accepting(config.mounts(), &accepted).map_err(reject)?;
+    let set = parse_bind_mounts(config, id, launcher)?;
     if set.is_empty() {
         return Ok(set);
     }

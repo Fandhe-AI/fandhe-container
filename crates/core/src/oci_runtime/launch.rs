@@ -593,13 +593,6 @@ impl LaunchSpec {
     }
 
     /// 固定済みの overlay の 3 層を載せる（`start` と launcher の試験が呼ぶ。#5395）。
-    #[cfg_attr(
-        not(any(all(test, target_os = "linux"), feature = "exec-test-support")),
-        expect(
-            dead_code,
-            reason = "start が overlay を載せるのは 4c-3 の次の PR（#5395）"
-        )
-    )]
     pub(super) fn with_rootfs_overlay(mut self, pins: Option<RootfsOverlayPins>) -> Self {
         self.rootfs_overlay = pins;
         self

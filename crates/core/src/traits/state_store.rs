@@ -872,8 +872,8 @@ impl StateRecord {
     /// overlay の rootfs の記録を返す（契約 17）。`None` は bundle の rootfs をそのまま使う（従来どおり）。
     ///
     /// `create` は [`CreateStateRequest::with_rootfs_overlay`] の指定があればその値、なければ `None` で記録する。
-    /// `update` は常に既存の値を引き継ぐ（作成後は変えない）。`Some` の記録を start は組み立てるまで拒否する
-    /// （`Unimplemented`。overlay なしで起動しない）。`get` / `list` で返す。plugin 実装も同じく往復させる。
+    /// `update` は常に既存の値を引き継ぐ（作成後は変えない）。`Some` の記録は start が層を固定して overlay で起動する
+    /// （OCI-2・#5395）。`get` / `list` で返す。plugin 実装も同じく往復させる。
     pub fn rootfs_overlay(&self) -> Option<&RootfsOverlayRecord> {
         self.rootfs_overlay.as_ref()
     }

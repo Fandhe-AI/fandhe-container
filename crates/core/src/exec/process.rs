@@ -2805,7 +2805,6 @@ pub(crate) struct PrePivotSetup<'a> {
     pub(crate) pinned_rootfs: Option<BorrowedFd<'a>>,
     /// 共有下位層の overlay（OCI-2・#5395）。あれば establish の後・`prepare_rootfs` の前に `pinned_rootfs` の宛先へ
     /// 載せ、`verify_pinned` の基準を載せた top に替える。`pinned_rootfs` が無ければ組まずに拒否する。
-    /// 未配線: 本番の構築元（launcher）はまだ常に `None` を渡し、start は overlay の記録を拒む（配線は #5395 の単位 4c-3）。
     /// 実マウントでの照合は `tests/rootfs_overlay_mount.rs`。
     pub(crate) rootfs_overlay: Option<RootfsOverlaySetup<'a>>,
     /// pivot 前段の結果を親へ返す状態 pipe の書き込み側（#1815。`launch_status` の形式）。あれば `run_child_then` が

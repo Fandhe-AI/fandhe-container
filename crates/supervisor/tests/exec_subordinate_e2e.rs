@@ -1187,10 +1187,15 @@ mod linux {
         std::fs::write(ov_lower.join(OV_MARKER_FILE), OV_MARKER_CONTENT).expect("write marker");
         let ov_config = config_text(&ov_ld, &ov_hostdata, USER_UID, USER_GID, &ADDITIONAL_GIDS);
         std::fs::write(ov_bundle.join("config.json"), &ov_config).expect("write ov config");
+        // 1 つ目の start で自プロセスと watchdog は退避リーフ（fc-runtime）へ移ったまま残る。
+        // 同じスコープを退避済みの検出口で開き直す（本番の supervisor の pre_evacuated と同じ経路）。
+        let delegated_ov = fandhe_container_core::cgroups::DelegatedCgroup::detect_pre_evacuated()
+            .unwrap_or_else(|e| panic!("detect pre-evacuated scope: {e:?}"))
+            .with_companions(&[watchdog_pid()]);
         with_container(
             &store,
             &recorder,
-            &delegated,
+            &delegated_ov,
             &ov_id,
             &ov_bundle,
             Some(&ov_lower),

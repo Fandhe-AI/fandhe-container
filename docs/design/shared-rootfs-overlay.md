@@ -135,6 +135,7 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 
 ### restart の窓（`index=off`）
 
+- 現状の restart は `LaunchSpec::check_relaunch` が `FAILED_PRECONDITION` で拒む。下の確認は単位 5（#5468）で入れる
 - `index=off` では、同じ upper・work を使う生きた overlay があってもカーネルは警告（`ovl_report_in_use`）だけで `EBUSY` にしない。2 つのマウントが同じ upper を書くと結果は未定義
 - restart で組み立て直す前に、前の overlay の superblock が消えていることを呼び出し側が確かめる。superblock は mount namespace ではなく最後の参照で消える。
   コンテナの cgroup が空で ns が消えても、overlay 上のファイルの fd（SCM_RIGHTS で外へ渡されたものなど）や `open_tree` で切り離したマウントが残れば生きている。組み立て関数自身は確かめない
@@ -207,10 +208,15 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   1 要素ずつリンク非追従で開き、`..` を辿った `(st_dev, st_ino)` で、層どうし・`root.path` との重なりと bundle の外への逸脱を拒む
 - 子は mount namespace を作った後に絶対パスから開き直し、固定した fd と `(st_dev, st_ino)` が一致しなければマウントせずに失敗する。
   bind の別名で見せた重なりは `..` では見えず、カーネルの overlay の重なり検査に任せる
-- 残余（start の検査の外）:
-  - `mounts[]` の bind の元が 3 層の別名（root が置いた別名 bind 越し）なら見えない。rootfs・bundle の mountinfo の照合に 3 層は入っていない
-  - lower はイメージストアの配下に限らない。所有者しか書けない状態ルートの記録を信頼する前提
-  - restart は同じ fd で組み直し、前の overlay の superblock が消えたかは確かめない（上の「restart の窓」。確認は単位 5）
+- 層の固定で見つけた symlink・不在は、rootfs の固定と同じ形でコンテナ ID つきの監査へ送る（SEC-4）。重なり・bundle の外は理由なしで返す
+- `mounts[]` の bind の元は、start が字句と `canonicalize` で 3 層の同一・祖先・子孫を拒み、3 層の inode の鎖を bind の集合へ載せる。
+  適用の段は鎖を辿り直して元と照合し、別名の bind 越しの元も `BindSourceContainsRootfs` で拒む（`exec/bind_mounts.rs`）
+- 拒否のまま（fail-closed）の操作:
+  - restart: `LaunchSpec::check_relaunch` が `FAILED_PRECONDITION` を返す。superblock の残存とハードリンクの検査は
+    [#5468](https://github.com/Fandhe-AI/fandhe-container/issues/5468)（単位 5）
+  - exec: `launch_isolation` の root が pivot 前の空の宛先の識別子のため、`exec_root_not_container_rootfs` で拒否される。
+    pivot 後の `/` から取る直しは [#5467](https://github.com/Fandhe-AI/fandhe-container/issues/5467)（SUP-6）
+- 残余: lower はイメージストアの配下に限らない。所有者しか書けない状態ルートの記録を信頼する前提
 
 ## 判断事項
 

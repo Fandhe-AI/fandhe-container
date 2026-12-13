@@ -29,11 +29,13 @@ use fandhe_container_core::oci_runtime::{
 };
 use fandhe_container_core::traits::{
     CgroupScope, ContainerId, ContainerState, ContainerStatus, CreateRequest, ErrorCode,
-    GetStateRequest, StartRequest, StateRecord, StateRevision, StateStore, TraitError,
-    UpdateStateRequest,
+    GetStateRequest, RootfsOverlayRecord, StartRequest, StateRecord, StateRevision, StateStore,
+    TraitError, UpdateStateRequest,
 };
+use fandhe_container_supervisor::log_pipeline::CaptureHub;
+use fandhe_container_supervisor::logs::{LogSink, QueuedLogSink, StreamKind};
 use fandhe_container_supervisor::pasta_attach::PastaLogBuffer;
-use fandhe_container_supervisor::restart::RestartPolicy;
+use fandhe_container_supervisor::restart::{LauncherRelauncher, Relauncher, RestartPolicy};
 use fandhe_container_supervisor::run::StopToken;
 use fandhe_container_supervisor::start_contract::{StartReport, StdinOption, result_deadline};
 use fandhe_container_supervisor::start_entry::{
@@ -1075,6 +1077,69 @@ fn sup3_launcher_relauncher_uses_same_launcher_and_spec() {
     );
     assert_eq!(specs[0].args(), ["/bin/echo", "it"]);
     assert!(Path::new(specs[0].rootfs()).ends_with("bundle/rootfs"));
+}
+
+/// 書き手の列挙（捕捉ハブが書き手を締め切る・再開するたびに呼ばれる）の回数を数える sink。
+#[derive(Default)]
+struct WriterVisits(AtomicUsize);
+
+impl LogSink for WriterVisits {
+    fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+        Ok(())
+    }
+    fn writers(&self, _: &mut dyn FnMut(&QueuedLogSink)) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// SUP-3・OCI-2（#5395）: overlay の rootfs の仕様では、relaunch は捕捉を畳む前に `FailedPrecondition` で拒み、
+/// 内側の launcher を呼ばない。対照の overlay なしの仕様では、同じ sink で書き手の締め切りと再開（計 3 回）が見える。
+#[test]
+fn sup3_oci2_5395_overlay_relaunch_is_refused_before_capture_quiesce() {
+    let env = Env::new("relaunch-ov");
+    env.create(&env.id);
+    let calls = new_calls();
+    let (d, l) = deps(&calls, FakeLauncher::new(&calls));
+    let _running =
+        start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new()).expect("started");
+    let plain = l.specs.lock().unwrap_or_else(|e| e.into_inner())[0].clone();
+    let bundle = env.base.join("bundle");
+    for dir in [
+        bundle.join("ov/upper"),
+        bundle.join("ov/work"),
+        env.base.join("lower"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let record =
+        RootfsOverlayRecord::new(env.base.join("lower"), "ov/upper".into(), "ov/work".into())
+            .unwrap();
+    let overlay = plain
+        .clone()
+        .with_rootfs_overlay_for_test(&bundle, &record)
+        .expect("overlay spec");
+    let relaunch = |spec: LaunchSpec, sink: &Arc<WriterVisits>| {
+        let inner: Arc<dyn ProcessLauncher> = l.clone();
+        LauncherRelauncher::new(inner, spec)
+            .with_capture(Arc::new(CaptureHub::new(sink.clone())))
+            .relaunch(Duration::from_secs(5))
+            .map(|p| p.pid().get())
+    };
+
+    let sink = Arc::new(WriterVisits::default());
+    let err = relaunch(overlay, &sink).expect_err("overlay relaunch is refused");
+    assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+    assert_eq!(
+        err.message(),
+        "restart of a container with a rootfs overlay is not supported"
+    );
+    assert_eq!(l.launches(), 1);
+    assert_eq!(sink.0.load(Ordering::SeqCst), 0);
+
+    let control = Arc::new(WriterVisits::default());
+    assert_eq!(relaunch(plain, &control).expect("plain relaunch"), 4242);
+    assert_eq!(l.launches(), 2);
+    assert_eq!(control.0.load(Ordering::SeqCst), 3);
 }
 
 /// 書き込みが戻らない書き手。

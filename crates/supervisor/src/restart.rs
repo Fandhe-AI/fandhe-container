@@ -1773,6 +1773,8 @@ impl Relauncher for LauncherRelauncher {
     }
 
     fn relaunch(&self, timeout: Duration) -> Result<Box<dyn LaunchedProcess>, TraitError> {
+        // 再 launch できない仕様（overlay の rootfs）は、捕捉を畳む前に拒む（fail-closed。SUP-3・OCI-2）。
+        self.spec.check_relaunch()?;
         let deadline = Instant::now().checked_add(timeout);
         let remaining_now =
             || deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));

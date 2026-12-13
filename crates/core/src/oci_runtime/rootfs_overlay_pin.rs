@@ -6,10 +6,15 @@
 //! - 重なり: 固定した fd から `..` を辿った祖先の `(st_dev, st_ino)` で判定する（字面ではなく実体）
 //! - 残り: lower を bind の別名で別の場所に見せた重なりは `..` では見えない。カーネルの overlay の重なり検査が
 //!   最後の砦になる
+//! - 判定後の rename: `Layout::check` はやり直さない。子が establish の後に各層を絶対パスからリンク非追従で開き直し、
+//!   `(st_dev, st_ino)` が固定と一致した fd だけを fsconfig へ渡す（`exec::overlay_rootfs`）。symlink の無い固定の
+//!   文字列で親は 1 つのため、同じパスに同じ inode があれば祖先の関係は固定時と変わらない
 
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -18,16 +23,52 @@ use super::launch::{RootfsDir, RootfsPinError};
 use crate::traits::{ErrorCode, RootfsOverlayRecord, TraitError};
 
 /// 固定した overlay の 3 層（lower・upper・work の fd と、子が開き直す絶対パス）。Linux 以外では作れない。
-#[derive(Debug)]
-#[cfg_attr(
-    target_os = "linux",
-    expect(dead_code, reason = "C2 で LaunchSpec へ載せるまで読まない（#5395）")
-)]
-pub(super) struct RootfsOverlayPins {
+///
+/// - clone は fd を共有し、同一性（`PartialEq`）は fd の同一性で見る（`RootfsDir` と同じ）
+/// - fd は establish 前の mount namespace のもので overlay に渡せない。子は開き直して照合する（モジュール doc）
+#[derive(Debug, Clone)]
+pub(crate) struct RootfsOverlayPins {
     #[cfg(target_os = "linux")]
-    fds: [OwnedFd; 3],
+    fds: [Arc<OwnedFd>; 3],
     #[cfg(target_os = "linux")]
     paths: [PathBuf; 3],
+    /// Linux 以外では構築できないことを型で表す。
+    #[cfg(not(target_os = "linux"))]
+    never: std::convert::Infallible,
+}
+
+impl PartialEq for RootfsOverlayPins {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.fds
+                .iter()
+                .zip(&other.fds)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = other;
+            match self.never {}
+        }
+    }
+}
+
+impl Eq for RootfsOverlayPins {}
+
+#[cfg(target_os = "linux")]
+impl RootfsOverlayPins {
+    /// lower・upper・work の絶対パス（upper・work は bundle を前置した値）。
+    pub(crate) fn paths(&self) -> [&Path; 3] {
+        let [lower, upper, work] = &self.paths;
+        [lower, upper, work]
+    }
+
+    /// lower・upper・work の固定した fd（O_PATH）。
+    pub(crate) fn fds(&self) -> [BorrowedFd<'_>; 3] {
+        let [lower, upper, work] = &self.fds;
+        [lower.as_fd(), upper.as_fd(), work.as_fd()]
+    }
 }
 
 /// `record` の 3 層を固定し、`rootfs`（固定済みの宛先）と合わせて配置を検査する。
@@ -91,7 +132,7 @@ pub(super) fn pin_rootfs_overlay(
         RootfsPinError::with_violation(invalid(e.message()), Some(reason))
     })?;
     Ok(RootfsOverlayPins {
-        fds: [lower, upper, work],
+        fds: [Arc::new(lower), Arc::new(upper), Arc::new(work)],
         paths: [
             record.lower().to_path_buf(),
             bundle.join(record.upper()),

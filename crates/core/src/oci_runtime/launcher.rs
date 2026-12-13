@@ -96,6 +96,12 @@ pub(super) const LEDGER_MAX_ENTRIES: usize = 64;
 pub(super) const UNCONFIRMED_SUFFIX: &str =
     "; removal of the launched processes could not be confirmed";
 
+/// overlay の launch が `/` の識別子を返さないときの拒否の文言の前半（OCI-2・#5467）。
+/// [`ProcessLauncher::launch`] は `reject_child_with` 経由で返し、末尾に ` and was terminated`（回収済み）か
+/// [`UNCONFIRMED_SUFFIX`] が付く。
+#[cfg(target_os = "linux")]
+const OVERLAY_NO_ROOT_IDENTITY: &str = "the rootfs overlay launch did not report the root identity";
+
 /// 成功した launch の直後の検査で拒否した子(pidfd 無し)を回収する待ちの固定上限(REPAIR-5)。
 #[cfg(target_os = "linux")]
 const POST_SPAWN_REAP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2061,9 +2067,20 @@ impl Inner {
             },
             None => isolation_record,
         };
-        let isolation_record = match root_identity {
-            Some(root) => isolation_record.with_root(root),
-            None => isolation_record,
+        // overlay の rootfs は pivot 後の `/` の識別子が要る（fork 前の rootfs の fd の値は overlay の下の空の宛先を
+        // 指し、exec の照合を常に外す）。返らなければ記録を作らず PID 1 を回収して拒否する（fail-closed。#5467）。
+        let isolation_record = match (root_identity, spec.rootfs_overlay()) {
+            (Some(root), _) => isolation_record.with_root(root),
+            (None, None) => isolation_record,
+            (None, Some(_)) => {
+                // 文言は reject_child_with が後ろへ " and was terminated" などを足した形で返る。
+                return Err(self.reject_child_with(
+                    id,
+                    child,
+                    ErrorCode::Internal,
+                    OVERLAY_NO_ROOT_IDENTITY,
+                ));
+            }
         };
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
         // ハンドルの terminate が成功した（PID 1 の消滅を回収で確かめた）ら、同じ世代の Handed を Clean へ進める。
@@ -2699,7 +2716,17 @@ impl LaunchOps for RealOps {
             sysfs: input.sysfs,
             sysctls: input.sysctls,
             pinned_rootfs: Some(input.spec.rootfs_dir().as_fd()),
-            rootfs_overlay: None,
+            // 共有下位層の overlay（start が固定・検査した 3 層。子が establish の後に開き直して照合する。OCI-2・#5395）。
+            // RealOps は Linux 限定で、`paths`・`fds` も Linux 限定の impl にある（非 Linux はこの経路をビルドしない）。
+            rootfs_overlay: input.spec.rootfs_overlay().map(|o| {
+                let ([lower, upper, work], [lower_fd, upper_fd, work_fd]) = (o.paths(), o.fds());
+                crate::exec::RootfsOverlaySetup {
+                    layers: crate::exec::OverlayLayerPaths { lower, upper, work },
+                    lower: lower_fd,
+                    upper: upper_fd,
+                    work: work_fd,
+                }
+            }),
             config_paths: ConfigPaths {
                 readonly: input.spec.config().readonly_paths(),
                 masked: input.spec.config().masked_paths(),
@@ -6142,9 +6169,99 @@ mod tests {
         let mut ops = FakeOps::new(&ev);
         ops.give_root_identity = Some(root);
         let l = launcher(ops, rootless(), None);
-        let spec = spec_for("overlay-root", serde_json::json!({}));
+        let spec = spec_for("overlay-root", serde_json::json!({}))
+            .with_rootfs_overlay(Some(overlay_pins("root")));
         let p = l.launch(&spec, Duration::from_secs(1)).expect("launch");
         assert_eq!(p.launch_isolation().expect("record").root(), root);
+    }
+
+    /// OCI-2・SUP-6(#5467): overlay の仕様で spawn が `/` の識別子を返さなければ、fork 前の rootfs の fd の値で
+    /// 記録せず、PID 1 を回収して `Internal` で拒否する（fail-closed）。
+    #[test]
+    fn oci2_5467_overlay_launch_without_root_identity_is_refused() {
+        let ev = events();
+        let l = launcher(FakeOps::new(&ev), rootless(), None);
+        let spec = spec_for("overlay-no-root", serde_json::json!({}))
+            .with_rootfs_overlay(Some(overlay_pins("no-root")));
+        let err = l
+            .launch(&spec, Duration::from_secs(1))
+            .err()
+            .expect("refused");
+        // reject_child_with が前半の文言へ回収済みの接尾辞を足す。
+        assert_eq!(
+            err.message(),
+            "the rootfs overlay launch did not report the root identity and was terminated"
+        );
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                ErrorCode::Internal,
+                format!("{OVERLAY_NO_ROOT_IDENTITY} and was terminated").as_str()
+            )
+        );
+    }
+
+    /// SUP-3・OCI-2(#5395): overlay の仕様は restart の再 launch を `FailedPrecondition` で拒み、overlay なしは受ける。
+    #[test]
+    fn sup3_oci2_5395_overlay_spec_refuses_relaunch() {
+        let plain = spec_for("relaunch-plain", serde_json::json!({}));
+        assert_eq!(plain.check_relaunch(), Ok(()));
+        let overlay = plain.with_rootfs_overlay(Some(overlay_pins("relaunch")));
+        let err = overlay.check_relaunch().expect_err("refused");
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                ErrorCode::FailedPrecondition,
+                "restart of a container with a rootfs overlay is not supported"
+            )
+        );
+    }
+
+    /// OCI-2(#5395): 固定した 3 層は絶対パス（upper・work は bundle を前置）と、それぞれの実体の fd を返す。
+    #[test]
+    fn oci2_5395_overlay_pins_expose_paths_and_fds() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (_scratch, dir) = crate::test_support::scratch_child("fandhe-launcher-ov-paths", "d");
+        let pins = overlay_pins_in(&dir);
+        let want = [
+            dir.join("lower"),
+            dir.join("b/ov/upper"),
+            dir.join("b/ov/work"),
+        ];
+        assert_eq!(pins.paths(), [&*want[0], &*want[1], &*want[2]]);
+        for (fd, path) in pins.fds().into_iter().zip(&want) {
+            let pinned = std::fs::File::from(fd.try_clone_to_owned().unwrap())
+                .metadata()
+                .unwrap();
+            let actual = std::fs::metadata(path).unwrap();
+            assert_eq!((pinned.dev(), pinned.ino()), (actual.dev(), actual.ino()));
+        }
+        assert_eq!(pins.clone(), pins);
+        assert_ne!(overlay_pins_in(&dir), pins);
+    }
+
+    /// overlay の 3 層を一時ディレクトリで固定する（lower は bundle の外、upper・work は bundle の中。#5395）。
+    fn overlay_pins(name: &str) -> super::super::rootfs_overlay_pin::RootfsOverlayPins {
+        let (_scratch, dir) =
+            crate::test_support::scratch_child(&format!("fandhe-launcher-ov-{name}"), "d");
+        overlay_pins_in(&dir)
+    }
+
+    fn overlay_pins_in(dir: &Path) -> super::super::rootfs_overlay_pin::RootfsOverlayPins {
+        let bundle = dir.join("b");
+        for d in ["b/rootfs", "b/ov/upper", "b/ov/work", "lower"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let rootfs =
+            super::super::launch::RootfsDir::pin(&bundle, &bundle.join("rootfs")).expect("pin");
+        let record = crate::traits::RootfsOverlayRecord::new(
+            dir.join("lower"),
+            "ov/upper".into(),
+            "ov/work".into(),
+        )
+        .expect("record");
+        super::super::rootfs_overlay_pin::pin_rootfs_overlay(&bundle, &rootfs, &record)
+            .expect("pins")
     }
 
     /// CRI-6(#4070): opt-in 済みの launcher は子が返した pty の master をハンドルに持たせ、1 回だけ取り出せる。

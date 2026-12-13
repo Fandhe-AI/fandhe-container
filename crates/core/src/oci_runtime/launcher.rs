@@ -96,6 +96,12 @@ pub(super) const LEDGER_MAX_ENTRIES: usize = 64;
 pub(super) const UNCONFIRMED_SUFFIX: &str =
     "; removal of the launched processes could not be confirmed";
 
+/// overlay の launch が `/` の識別子を返さないときの拒否の文言の前半（OCI-2・#5467）。
+/// [`ProcessLauncher::launch`] は `reject_child_with` 経由で返し、末尾に ` and was terminated`（回収済み）か
+/// [`UNCONFIRMED_SUFFIX`] が付く。
+#[cfg(target_os = "linux")]
+const OVERLAY_NO_ROOT_IDENTITY: &str = "the rootfs overlay launch did not report the root identity";
+
 /// 成功した launch の直後の検査で拒否した子(pidfd 無し)を回収する待ちの固定上限(REPAIR-5)。
 #[cfg(target_os = "linux")]
 const POST_SPAWN_REAP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2067,11 +2073,12 @@ impl Inner {
             (Some(root), _) => isolation_record.with_root(root),
             (None, None) => isolation_record,
             (None, Some(_)) => {
+                // 文言は reject_child_with が後ろへ " and was terminated" などを足した形で返る。
                 return Err(self.reject_child_with(
                     id,
                     child,
                     ErrorCode::Internal,
-                    "the rootfs overlay launch did not report the root identity",
+                    OVERLAY_NO_ROOT_IDENTITY,
                 ));
             }
         };
@@ -2710,6 +2717,7 @@ impl LaunchOps for RealOps {
             sysctls: input.sysctls,
             pinned_rootfs: Some(input.spec.rootfs_dir().as_fd()),
             // 共有下位層の overlay（start が固定・検査した 3 層。子が establish の後に開き直して照合する。OCI-2・#5395）。
+            // RealOps は Linux 限定で、`paths`・`fds` も Linux 限定の impl にある（非 Linux はこの経路をビルドしない）。
             rootfs_overlay: input.spec.rootfs_overlay().map(|o| {
                 let ([lower, upper, work], [lower_fd, upper_fd, work_fd]) = (o.paths(), o.fds());
                 crate::exec::RootfsOverlaySetup {
@@ -6179,11 +6187,16 @@ mod tests {
             .launch(&spec, Duration::from_secs(1))
             .err()
             .expect("refused");
+        // reject_child_with が前半の文言へ回収済みの接尾辞を足す。
+        assert_eq!(
+            err.message(),
+            "the rootfs overlay launch did not report the root identity and was terminated"
+        );
         assert_eq!(
             (err.code(), err.message()),
             (
                 ErrorCode::Internal,
-                "the rootfs overlay launch did not report the root identity and was terminated"
+                format!("{OVERLAY_NO_ROOT_IDENTITY} and was terminated").as_str()
             )
         );
     }

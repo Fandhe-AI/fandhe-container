@@ -608,8 +608,8 @@ impl LaunchSpec {
     /// 試験専用: `bundle` 配下の upper・work と `record` の lower を固定して載せる（SUP-3・OCI-2・#5395）。
     ///
     /// supervisor の restart の試験が overlay の仕様を作る差し込み口。`exec-test-support` の下だけにあり、
-    /// この feature のリリースビルドは lib.rs の `compile_error!` が止める。固定の規則と失敗は start と同じで、
-    /// Linux 以外は `Unimplemented`。
+    /// この feature のリリースビルドは lib.rs の `compile_error!` が止める。固定の規則と失敗は start と同じ。
+    /// - cfg: `pin_rootfs_overlay` は Linux 版と、`Unimplemented` を返す `not(target_os = "linux")` 版の両方がある
     #[cfg(feature = "exec-test-support")]
     #[doc(hidden)]
     pub fn with_rootfs_overlay_for_test(

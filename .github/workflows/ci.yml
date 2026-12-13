@@ -1664,7 +1664,8 @@ jobs:
 
       # rootfs_overlay_mount（`crates/core/tests/rootfs_overlay_mount.rs`。OCI-2・SEC-1・#5395）: 共有下位層の overlay を
       # pivot の前段（establish → overlay → prepare_rootfs → top との verify_pinned）で実マウントし、書き込みが upper に入り
-      # lower が変わらないことを照合する（rootless のみ・harness = false）。tmpfs_mount と同じ前提・同じ形で、新しい
+      # lower が変わらないこと、overlay の top に載せる bind の通る場面・拒む場面 3 つを照合する（rootless のみ・
+      # harness = false）。tmpfs_mount と同じ前提・同じ形で、新しい
       # check-run・sudo・permissions は追加しない。
       - name: rootfs_overlay_mount のビルド（実行タイムアウトの時間枠を消費しないよう分離）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
@@ -1679,7 +1680,7 @@ jobs:
           scripts/run-with-deadline.sh --name rootfs_overlay_mount --deadline 240 --log "${log}" -- \
             cargo test -p fandhe-container-core --test rootfs_overlay_mount -- --ignored
           scripts/check-success-lines.sh --name rootfs_overlay_mount --src crates/core/tests/rootfs_overlay_mount.rs \
-            --log "${log}" --select '^rootfs_overlay_mount: writes land' \
+            --log "${log}" --select '^rootfs_overlay_mount: (writes land|bind over overlay)' --min 4 \
             --forbid 'rootfs_overlay_mount: ignored' --forbid 'not applicable' --forbid 'root=true' --summary
 
       # exec_child_setup の `--ignored` の場面（`crates/core/tests/exec_child_setup.rs`。SUP-6・SEC-1・

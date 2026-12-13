@@ -205,7 +205,29 @@ pub fn mount_binds(
     devices: Option<&DeviceReport>,
     set: &BindMountSet,
 ) -> Result<BindMountReport, ExecError> {
-    mount_binds_checked(isolation, prepared, devices, set, &|| {})
+    mount_binds_checked(isolation, prepared, devices, set, None, &|| {})
+}
+
+/// overlay の rootfs に bind を載せるときの照合の基準（OCI-2・SEC-1・#5395）。
+#[derive(Clone, Copy)]
+pub(crate) struct OverlayRootBase<'a> {
+    /// `mount_overlay_rootfs` が返した top（overlay のマウントの根）。
+    pub(crate) top: BorrowedFd<'a>,
+    /// overlay に覆われた宛先（`mount_overlay_rootfs` が今の mount namespace で開き直したもの。mnt_id の照合に使う）。
+    /// - 前提: `move_mount` の宛先に使った fd そのもの（呼び出し元は `run_pre_pivot` の 1 か所）
+    pub(crate) covered: BorrowedFd<'a>,
+}
+
+/// [`mount_binds`] の overlay 対応版。`overlay` が `Some` なら、適用の前に rootfs が overlay の top の自己 bind であることを
+/// 照合し（[`check_overlay_root`]）、覆われた宛先を rootfs の実体として元の判定に足す。照合の失敗は `FailedPrecondition`。
+pub(crate) fn mount_binds_over(
+    isolation: &MountIsolation,
+    prepared: &PreparedRootfs,
+    devices: Option<&DeviceReport>,
+    set: &BindMountSet,
+    overlay: Option<OverlayRootBase<'_>>,
+) -> Result<BindMountReport, ExecError> {
+    mount_binds_checked(isolation, prepared, devices, set, overlay, &|| {})
 }
 
 /// 結合試験専用: [`mount_binds`] と同じ検査・マウントを行い、各件の「移動検査の後・付け替えの直前」で `hook` を呼ぶ
@@ -220,7 +242,7 @@ pub fn mount_binds_with_attach_hook(
     set: &BindMountSet,
     hook: AttachHook<'_>,
 ) -> Result<BindMountReport, ExecError> {
-    mount_binds_checked(isolation, prepared, devices, set, hook)
+    mount_binds_checked(isolation, prepared, devices, set, None, hook)
 }
 
 /// [`mount_binds`] の証跡検証・user namespace の確認と、本番の差し込み点の組み立て。
@@ -229,6 +251,7 @@ fn mount_binds_checked(
     prepared: &PreparedRootfs,
     devices: Option<&DeviceReport>,
     set: &BindMountSet,
+    overlay: Option<OverlayRootBase<'_>>,
     before_attach: &dyn Fn(),
 ) -> Result<BindMountReport, ExecError> {
     isolation.verify_caller(STAGE)?;
@@ -237,6 +260,9 @@ fn mount_binds_checked(
         return Ok(BindMountReport { mounts: Vec::new() });
     }
     check_user_namespace()?;
+    let covered = overlay
+        .map(|base| check_overlay_root(prepared.new_root(), base))
+        .transpose()?;
     let deps = BindDeps {
         is_shared: &|dir| mount_is_shared(dir, STAGE),
         still_at: &fd_still_at,
@@ -254,7 +280,102 @@ fn mount_binds_checked(
         state_identity: &fresh_state_identity,
         before_attach,
     };
-    mount_binds_at(prepared.new_root(), set, &deps)
+    mount_binds_at(prepared.new_root(), set, &deps, covered)
+}
+
+/// rootfs（`prepare_rootfs` の自己 bind の根）が overlay の top の上に載っていることを照合し、覆われた宛先の
+/// `(st_dev, st_ino)` を返す（OCI-2・SEC-1・#5395）。
+///
+/// overlay では rootfs の祖先の鎖（`..` を辿る）が覆われた宛先を飛ばすため、呼び出し側が鎖に足す
+/// （bundle の別名や、overlay の前に複製した rslave の元が覆われた宛先を指す bind を inode でも拒む）。
+/// 食い違い・読めないは `FailedPrecondition`。
+fn check_overlay_root(
+    root: BorrowedFd<'_>,
+    base: OverlayRootBase<'_>,
+) -> Result<(u64, u64), ExecError> {
+    use crate::oci_runtime::mountinfo_identity::read_fd_mnt_id;
+    let id = |fd: BorrowedFd<'_>| {
+        fstat_fd(fd)
+            .map(|st| (st.dev, st.ino))
+            .map_err(|e| ExecError::from_sys(e, STAGE, "fstat(rootfs overlay)"))
+    };
+    let mnt = |fd: BorrowedFd<'_>| {
+        read_fd_mnt_id(fd).map_err(|_| mountinfo_failed("cannot read mnt_id of the rootfs overlay"))
+    };
+    let fs_type =
+        sys::fs_type(root).map_err(|e| ExecError::from_sys(e, STAGE, "fstatfs(rootfs)"))?;
+    let info = read_thread_mountinfo(STAGE)?;
+    let rows = parse_mountinfo(&info)
+        .ok_or_else(|| mountinfo_failed("malformed /proc/thread-self/mountinfo"))?;
+    let host_root = root_display(root);
+    let observed = OverlayRootObserved {
+        root: id(root)?,
+        top: id(base.top)?,
+        covered: id(base.covered)?,
+        root_fs_type: fs_type,
+        root_mnt: mnt(root)?,
+        top_mnt: mnt(base.top)?,
+        covered_mnt: mnt(base.covered)?,
+        host_root: host_root.to_str().unwrap_or(""),
+    };
+    judge_overlay_root(&observed, &rows).map_err(mountinfo_failed)?;
+    Ok(observed.covered)
+}
+
+/// [`judge_overlay_root`] の入力（観測した値）。
+struct OverlayRootObserved<'a> {
+    root: (u64, u64),
+    top: (u64, u64),
+    covered: (u64, u64),
+    root_fs_type: i64,
+    root_mnt: u64,
+    top_mnt: u64,
+    /// 覆われた宛先を含むマウント（宛先そのものはマウントとは限らない）。
+    covered_mnt: u64,
+    /// rootfs のホスト側パス（`/proc/thread-self/fd/N` のリンク先）。
+    host_root: &'a str,
+}
+
+/// overlay の rootfs の照合（純関数）。積み方は「覆われた宛先を含むマウント ← overlay（top）← 自己 bind（root）」で、
+/// 後の 2 つはマウント先が `host_root`。親は dev でなく mnt_id で照合する（btrfs は `st_dev` と mountinfo の dev が違う）。
+fn judge_overlay_root(o: &OverlayRootObserved<'_>, rows: &[MountRow]) -> Result<(), &'static str> {
+    let row = |id: u64| {
+        let mut it = rows.iter().filter(|r| r.id == id);
+        match (it.next(), it.next()) {
+            (Some(r), None) => Ok(r),
+            _ => Err("no unique mountinfo entry for the rootfs overlay"),
+        }
+    };
+    let dev = |d: u64| {
+        let (major, minor) = dev_major_minor(d);
+        format!("{major}:{minor}")
+    };
+    if o.root != o.top || o.root_fs_type != sys::OVERLAYFS_SUPER_MAGIC {
+        return Err("the rootfs is not the pinned overlay top");
+    }
+    if o.covered == o.top || o.host_root.is_empty() {
+        return Err("the rootfs overlay does not cover the pinned rootfs");
+    }
+    let bind = row(o.root_mnt)?;
+    let overlay = row(o.top_mnt)?;
+    if bind.parent != overlay.id || bind.point != o.host_root || bind.root != "/" {
+        return Err("the rootfs mount is not the self bind of the overlay");
+    }
+    if overlay.point != o.host_root || overlay.root != "/" || overlay.dev != dev(o.top.0) {
+        return Err("the overlay mount is not at the rootfs path");
+    }
+    if overlay.parent != o.covered_mnt {
+        return Err("the overlay is not mounted over the pinned rootfs");
+    }
+    Ok(())
+}
+
+/// `st_dev` の `(major, minor)`（glibc の `gnu_dev_major` / `gnu_dev_minor` と同じ式。mountinfo の `major:minor` との照合用）。
+fn dev_major_minor(dev: u64) -> (u64, u64) {
+    (
+        ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff),
+        (dev & 0xff) | ((dev >> 12) & !0xff),
+    )
 }
 
 /// `/dev/` 配下の宛先（許可リストの 2 つ。#4888）を載せる順序の検査（`check_dev_order` の bind 版。副作用は持たない）。
@@ -654,10 +775,13 @@ struct Ctx<'a> {
 }
 
 /// [`mount_binds`] の本体。`root` は rootfs（新しい mount top）の fd。
+///
+/// `covered` は overlay に覆われた宛先の実体で、rootfs の鎖に足す（[`check_overlay_root`]）。
 fn mount_binds_at(
     root: BorrowedFd<'_>,
     set: &BindMountSet,
     deps: &BindDeps<'_>,
+    covered: Option<(u64, u64)>,
 ) -> Result<BindMountReport, ExecError> {
     if set.is_empty() {
         return Ok(BindMountReport { mounts: Vec::new() });
@@ -678,10 +802,12 @@ fn mount_binds_at(
         ));
     }
     let fresh_state_chains = resolve_fresh_state_chains(protected);
+    let mut rootfs_ids = rootfs_identity_chain(root)?;
+    rootfs_ids.extend(covered);
     let ctx = Ctx {
         root,
         host_root: root_display(root),
-        rootfs_ids: rootfs_identity_chain(root)?,
+        rootfs_ids,
         state_chains,
         fresh_state_chains,
         protected,
@@ -2605,6 +2731,8 @@ mod tests {
         source_fs_type: Option<Result<i64, SysError>>,
         /// 状態ルートの (dev, path) の作り直しを差し替える（`None` は記録した値をそのまま返す。#2166）。
         state_identity: Option<fn(&ProtectedFsRoot) -> Option<FsIdentity>>,
+        /// overlay に覆われた宛先の実体（`mount_binds_at` の `covered`）。
+        covered: Option<(u64, u64)>,
     }
 
     fn bits(read_only: bool, noexec: bool) -> i64 {
@@ -2759,7 +2887,7 @@ mod tests {
             before_attach: &|| push("before_attach".into()),
         };
         let root = fx.rootfs_fd();
-        let result = mount_binds_at(root.as_fd(), set, &deps);
+        let result = mount_binds_at(root.as_fd(), set, &deps, k.covered);
         (result, log.into_inner())
     }
 
@@ -2856,6 +2984,88 @@ mod tests {
         // 無関係な元。dev が違えば inode が同じでも別の実体。
         assert_eq!(judge((7, 600), &[(7, 2), (7, 599)]), None);
         assert_eq!(judge((8, 300), &[(8, 2)]), None);
+    }
+
+    /// OCI-2・SEC-1・#5395: overlay に覆われた宛先（rootfs の鎖から外れる）を `covered` で鎖に足すと、それを元にする bind は
+    /// `BindSourceContainsRootfs` で拒まれ、宛先には何も作られない。足さなければ通る（足すことに意味がある対照）。
+    #[test]
+    fn oci2_sec1_5395_covered_rootfs_source_rejected_at_apply() {
+        let fx = fx();
+        let covered = fx.src.join("dir");
+        let st = fstat_fd(fx_dir_fd(&covered).as_fd()).expect("fstat covered");
+        let set = one("/mnt/c", &fx.src("dir"), &[]);
+        let (r, log) = run(
+            &fx,
+            &set,
+            &Knobs {
+                covered: Some((st.dev, st.ino)),
+                ..Knobs::default()
+            },
+        );
+        assert_eq!(
+            reason_of(&r.expect_err("covered rootfs as source")),
+            Some(ViolationReason::BindSourceContainsRootfs)
+        );
+        assert!(!log.iter().any(|l| l.starts_with("attach")), "{log:?}");
+        assert!(!fx.rootfs.join("mnt").exists());
+        let (r, log) = run(&fx, &set, &Knobs::default());
+        r.unwrap_or_else(|e| panic!("control without covered: {e}; log: {log:?}"));
+    }
+
+    fn fx_dir_fd(p: &Path) -> OwnedFd {
+        let c = CString::new(p.as_os_str().as_bytes()).expect("cstring");
+        sys::open_dir_path_nofollow(None, &c).expect("open dir")
+    }
+
+    /// overlay の rootfs の照合が通る観測値（覆われた宛先はマウント 1 の中、overlay は 0:50、マウント先は `/b/rootfs`）。
+    fn overlay_observed() -> OverlayRootObserved<'static> {
+        OverlayRootObserved {
+            root: (50, 2),
+            top: (50, 2),
+            covered: (0x801, 77),
+            root_fs_type: sys::OVERLAYFS_SUPER_MAGIC,
+            root_mnt: 30,
+            top_mnt: 20,
+            covered_mnt: 1,
+            host_root: "/b/rootfs",
+        }
+    }
+
+    const OVERLAY_ROWS: &str = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+        20 1 0:50 / /b/rootfs rw - overlay overlay rw\n\
+        30 20 0:50 / /b/rootfs rw,nodev - overlay overlay rw\n";
+
+    /// OCI-2・SEC-1・#5395: 「覆われた宛先のマウント ← overlay（top）← 自己 bind（root）」が揃えば通り、
+    /// どれか 1 つが食い違えば拒む（fail-closed）。
+    #[test]
+    fn oci2_sec1_5395_judge_overlay_root_requires_self_bind_over_overlay_over_covered() {
+        let rows = parse_mountinfo(OVERLAY_ROWS).expect("rows");
+        assert_eq!(judge_overlay_root(&overlay_observed(), &rows), Ok(()));
+        type Change = fn(&mut OverlayRootObserved<'static>);
+        let cases: [(&str, Change); 8] = [
+            ("root is not top", |o| o.root = (50, 3)),
+            ("not overlay", |o| o.root_fs_type = 0x0102_1994),
+            ("covered is top", |o| o.covered = o.top),
+            ("path differs", |o| o.host_root = "/b/other"),
+            ("unknown root mount", |o| o.root_mnt = 99),
+            ("bind not on top", |o| o.top_mnt = 1),
+            ("top dev differs", |o| {
+                o.top = (51, 2);
+                o.root = (51, 2);
+            }),
+            ("covered mount differs", |o| o.covered_mnt = 30),
+        ];
+        for (what, change) in cases {
+            let mut o = overlay_observed();
+            change(&mut o);
+            assert!(judge_overlay_root(&o, &rows).is_err(), "{what}");
+        }
+        // overlay の行が重複していれば拒む。
+        let dup = parse_mountinfo(&format!(
+            "{OVERLAY_ROWS}20 1 0:50 / /b/rootfs rw - overlay overlay rw\n"
+        ))
+        .expect("rows");
+        assert!(judge_overlay_root(&overlay_observed(), &dup).is_err());
     }
 
     /// SEC-1・SEC-4（#2066）: 実ファイルで、状態ルートの同一・祖先・配下（ディレクトリ・通常ファイル）を inode の層が拒否する。
@@ -5475,14 +5685,6 @@ mod tests {
         assert_eq!(err.code, ErrorCode::FailedPrecondition);
         assert!(err.message.contains("oversized"), "{}", err.message);
         assert_rejected_before_target(&fx, &log, "oversized");
-    }
-
-    /// glibc の `gnu_dev_major` / `gnu_dev_minor` と同じ式（`st_dev` から mountinfo の `major:minor` を求める試験用）。
-    fn dev_major_minor(dev: u64) -> (u64, u64) {
-        (
-            ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff),
-            (dev & 0xff) | ((dev >> 12) & !0xff),
-        )
     }
 
     #[test]

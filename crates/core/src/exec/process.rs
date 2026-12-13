@@ -120,6 +120,7 @@ use crate::rlimits::{Rlimit, Rlimits};
 use crate::sys::{self, SealedReadOnlyCopy, Signal, SysError};
 use crate::traits::types::ErrorCode;
 
+use super::bind_mounts::OverlayRootBase;
 use super::devices::{NullNodeSource, create_default_devices_with_null_source};
 use super::entrypoint_mode::EntrypointExecMode;
 use super::interpreter::reject_runtime_interpreter;
@@ -129,7 +130,7 @@ use super::launch_status::{
     report_root_identity,
 };
 use super::masked_paths;
-use super::overlay_rootfs::{OverlayLayerPaths, OverlayPins, mount_overlay_rootfs};
+use super::overlay_rootfs::{MountedOverlay, OverlayLayerPaths, OverlayPins, mount_overlay_rootfs};
 use super::path_lookup::{self, CandidateKind};
 use super::path_masks;
 use super::pty::{self, ExecPtySender, WindowSize};
@@ -2878,14 +2879,14 @@ trait PrePivotOps {
         prepared: &Self::Prepared,
         pinned: BorrowedFd<'_>,
     ) -> Result<(), ExecError>;
-    /// overlay を `rootfs` へ載せ、top を固定した fd を返す（#5395）。establish の後・`prepare_rootfs` の前。
+    /// overlay を `rootfs` へ載せ、top と覆われた宛先の fd を返す（#5395）。establish の後・`prepare_rootfs` の前。
     fn mount_overlay(
         &self,
         isolation: &Self::Isolation,
         rootfs: &Path,
         layers: &OverlayLayerPaths<'_>,
         pins: &OverlayPins<'_>,
-    ) -> Result<OwnedFd, ExecError>;
+    ) -> Result<MountedOverlay, ExecError>;
     /// namespaced な sysctl の適用（#2670）。`verify_pinned` の直後・`mount_sysfs` の前（`/proc/sys` が読み取り専用になる前）。
     fn apply_sysctls(
         &self,
@@ -2936,12 +2937,14 @@ trait PrePivotOps {
     ) -> Result<(), ExecError>;
     /// 検証済みの bind mount の適用。`/dev` 自身は宛先にできないが、許可リストの `/dev/termination-log`・`/dev/shm`（#4888）は
     /// 受けるため、`mount_tmpfs` と同じく `/dev` の作成順の証跡（`Devices`）を受ける（`/dev/` 配下の宛先があるときだけ照合する）。
+    /// `overlay` は overlay の rootfs のときの top と覆われた宛先（`mount_overlay` の後だけ `Some`。#5395）。
     fn mount_binds(
         &self,
         isolation: &Self::Isolation,
         prepared: &Self::Prepared,
         devices: &Self::Devices,
         set: &BindMountSet,
+        overlay: Option<OverlayRootBase<'_>>,
     ) -> Result<(), ExecError>;
     fn apply_readonly_paths(
         &self,
@@ -3093,7 +3096,7 @@ impl PrePivotOps for RealPrePivotOps {
         rootfs: &Path,
         layers: &OverlayLayerPaths<'_>,
         pins: &OverlayPins<'_>,
-    ) -> Result<OwnedFd, ExecError> {
+    ) -> Result<MountedOverlay, ExecError> {
         mount_overlay_rootfs(isolation, rootfs, layers, pins)
     }
 
@@ -3219,8 +3222,15 @@ impl PrePivotOps for RealPrePivotOps {
         prepared: &PreparedRootfs,
         devices: &DeviceSet,
         set: &BindMountSet,
+        overlay: Option<OverlayRootBase<'_>>,
     ) -> Result<(), ExecError> {
-        let report = super::mount_binds(isolation, prepared, Some(&devices.report), set)?;
+        let report = super::bind_mounts::mount_binds_over(
+            isolation,
+            prepared,
+            Some(&devices.report),
+            set,
+            overlay,
+        )?;
         for outcome in &report.mounts {
             self.record(
                 prepared,
@@ -3514,12 +3524,10 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
     if let Some(setup) = setup {
         if let Some(pinned) = setup.pinned_rootfs {
             // overlay なら、照合の基準は載せた top（空の宛先は mount_overlay が照合済み）。
-            let pinned = overlay_top.as_ref().map_or(pinned, |top| top.as_fd());
+            let pinned = overlay_top.as_ref().map_or(pinned, |o| o.top.as_fd());
             ops.verify_pinned(&prepared, pinned)
                 .map_err(StepError::at(S::VerifyPinned))?;
         }
-        // top の fd を pivot の前に閉じる（ホスト側の木への参照を子に残さない）。
-        drop(overlay_top);
         if let Some(plan) = setup.sysctls {
             ops.apply_sysctls(&isolation, &prepared, plan)
                 .map_err(StepError::at(S::ApplySysctls))?;
@@ -3561,9 +3569,16 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
         if let Some(set) = setup.binds {
             check_bind_overlaps(set, setup.tmpfs, setup.inject, setup.config_paths)
                 .map_err(StepError::at(S::MountBinds))?;
-            ops.mount_binds(&isolation, &prepared, &created, set)
+            // overlay なら、bind の段は top と覆われた宛先で rootfs の積み方を照合する（#5395）。
+            let base = overlay_top.as_ref().map(|o| OverlayRootBase {
+                top: o.top.as_fd(),
+                covered: o.covered.as_fd(),
+            });
+            ops.mount_binds(&isolation, &prepared, &created, set, base)
                 .map_err(StepError::at(S::MountBinds))?;
         }
+        // top と覆われた宛先の fd を pivot の前に閉じる（ホスト側の木への参照を子に残さない）。
+        drop(overlay_top);
         devices = Some(created);
     }
     // `setup` の有無によらず常に適用する（外す入口を作らない。SEC-2・#1850）。
@@ -4048,6 +4063,7 @@ where
 /// 固定し、子は本番と同じ順（establish → overlay → `prepare_rootfs` → top との `verify_pinned` → pivot）で組んでから
 /// `probe` を実行する。制限適用証跡の例外・契約は [`spawn_container_probe`] と同じ（REPAIR-3）。
 /// `status` を渡すと本番と同じく `P`・識別子のブロック・pivot 後の `/` の `T` を書く（#5467）。
+/// `binds` は本番と同じく overlay の top の上で適用の段が載せる。
 #[cfg(feature = "escape-probe")]
 #[doc(hidden)]
 pub fn spawn_container_probe_with_rootfs_overlay<F>(
@@ -4055,6 +4071,7 @@ pub fn spawn_container_probe_with_rootfs_overlay<F>(
     stages: StagePipeline,
     devices: DevptsGidSource<'_>,
     [lower, upper, work]: [&Path; 3],
+    binds: Option<&BindMountSet>,
     status: Option<&std::fs::File>,
     probe: F,
 ) -> Result<ContainerChild, ExecError>
@@ -4072,7 +4089,7 @@ where
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
-                binds: None,
+                binds,
                 sysfs: None,
                 working_dir: None,
                 root_readonly: false,
@@ -7804,6 +7821,8 @@ mod tests {
         static SYSFS_PROOF_SEEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// `verify_pinned` 段が受けた基準の fd の `(st_dev, st_ino)`（#5395）。
         static VERIFY_PINNED_SEEN: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+        /// `mount_binds` 段が overlay の基準を受けたか（#5395）。
+        static MOUNT_BINDS_OVERLAY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// `console` 段が受けた `owner`(#4071)。
         static CONSOLE_OWNER_SEEN: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
     }
@@ -7844,9 +7863,13 @@ mod tests {
             _: &Path,
             _: &OverlayLayerPaths<'_>,
             _: &OverlayPins<'_>,
-        ) -> Result<OwnedFd, ExecError> {
+        ) -> Result<MountedOverlay, ExecError> {
             self.step("mount_overlay")?;
-            Ok(std::fs::File::open("/dev").unwrap().into())
+            let open = || std::fs::File::open("/dev").unwrap().into();
+            Ok(MountedOverlay {
+                top: open(),
+                covered: open(),
+            })
         }
         fn apply_sysctls(&self, _: &(), _: &(), _: &SysctlPlan<'_>) -> Result<(), ExecError> {
             self.step("apply_sysctls")
@@ -7880,7 +7903,15 @@ mod tests {
         fn mount_etc_files(&self, _: &(), _: &(), _: &EtcFileMounts) -> Result<(), ExecError> {
             self.step("etc_files")
         }
-        fn mount_binds(&self, _: &(), _: &(), _: &(), _: &BindMountSet) -> Result<(), ExecError> {
+        fn mount_binds(
+            &self,
+            _: &(),
+            _: &(),
+            _: &(),
+            _: &BindMountSet,
+            overlay: Option<OverlayRootBase<'_>>,
+        ) -> Result<(), ExecError> {
+            MOUNT_BINDS_OVERLAY.set(Some(overlay.is_some()));
             self.step("mount_binds")
         }
         fn apply_readonly_paths(
@@ -7966,6 +7997,7 @@ mod tests {
             false,
         );
         let _ = take_calls();
+        MOUNT_BINDS_OVERLAY.set(None);
         run_pre_pivot(
             &RecordingOps { fail_at: None },
             Path::new("/rootfs"),
@@ -8006,6 +8038,8 @@ mod tests {
                 "pivot_root",
             ]
         );
+        // overlay でなければ bind の段は rootfs の積み方を照合しない。
+        assert_eq!(MOUNT_BINDS_OVERLAY.get(), Some(false));
     }
 
     fn test_identity(fd: BorrowedFd<'_>) -> (u64, u64) {
@@ -8016,7 +8050,8 @@ mod tests {
     }
 
     /// OCI-2・SEC-1(#5395): overlay は establish の後・`prepare_rootfs` の前に組み、`verify_pinned` は空の宛先ではなく
-    /// 載せた top（偽の段は `/dev` を返す）と照合する。宛先の固定が無い指定は組まずに `prepare_rootfs` の段で拒む。
+    /// 載せた top（偽の段は `/dev` を返す）と照合し、`mount_binds` へ overlay の基準を渡す。宛先の固定が無い指定は
+    /// 組まずに `prepare_rootfs` の段で拒む。
     #[test]
     fn oci2_5395_overlay_mounts_before_prepare_and_verifies_top() {
         let pinned = std::fs::File::open("/").unwrap();
@@ -8031,6 +8066,7 @@ mod tests {
             upper: pinned.as_fd(),
             work: pinned.as_fd(),
         };
+        let binds = test_binds("/mnt");
         let setup = |pinned_rootfs| PrePivotSetup {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
@@ -8038,7 +8074,7 @@ mod tests {
             pod_shm: None,
             inject: None,
             etc_files: None,
-            binds: None,
+            binds: Some(&binds),
             sysfs: None,
             pinned_rootfs,
             rootfs_overlay: Some(overlay),
@@ -8050,6 +8086,7 @@ mod tests {
         };
         let _ = take_calls();
         VERIFY_PINNED_SEEN.set(None);
+        MOUNT_BINDS_OVERLAY.set(None);
         run_pre_pivot(
             &RecordingOps { fail_at: None },
             Path::new("/rootfs"),
@@ -8067,6 +8104,8 @@ mod tests {
         );
         let dev = std::fs::File::open("/dev").unwrap();
         assert_eq!(VERIFY_PINNED_SEEN.get(), Some(test_identity(dev.as_fd())));
+        // bind の段は top と覆われた宛先を受け取る。
+        assert_eq!(MOUNT_BINDS_OVERLAY.get(), Some(true));
 
         let err = run_pre_pivot(
             &RecordingOps { fail_at: None },

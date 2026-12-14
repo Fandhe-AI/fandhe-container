@@ -1818,7 +1818,7 @@ fn write_proc_self(name: &str, content: &str, stage: IsolationStage) -> Result<(
 /// `gid_map` → （`Mount`）`/` を再帰 private 化 → （`Uts` かつ hostname）`sethostname`。
 /// 契約はモジュール doc（シングルスレッド・PID 1 は次の子・失敗時はプロセス破棄）を参照。
 ///
-/// 呼び出し元が non-dumpable なら、`/proc/self/{setgroups,uid_map,gid_map}` が root 所有になり自分では
+/// 呼び出し元が non-dumpable（または判定できない）なら、`/proc/self/{setgroups,uid_map,gid_map}` が root 所有になり自分では
 /// 書けない（`EACCES`）。そのときは範囲写像と同じ holder 経路で同じ 1 行を Direct で書く（呼び出し元は
 /// non-dumpable のまま。契約は [`isolate_rootless_subordinate`]。CORE-6・SEC-5）。
 pub fn isolate(plan: &IsolationPlan) -> Result<IsolationReport, ExecError> {
@@ -1840,7 +1840,8 @@ fn isolate_with(plan: &IsolationPlan, caller: MapperCaller) -> Result<IsolationR
             None,
         ));
     }
-    if matches!(sys::is_dumpable(), Ok(false)) {
+    // 判定できないときも holder 経路へ倒す（holder 経路は dumpable の呼び出し元でも同じ結果になる）。
+    if !matches!(sys::is_dumpable(), Ok(true)) {
         let single = |m: IdMapping| IdMapSet::new(vec![m]).map_err(ExecError::from_rootless);
         let via_holder = SubordinateIsolationPlan {
             namespaces: plan.namespaces,

@@ -14,9 +14,9 @@
 //! - `network`・`netns_join`・`pod_shm`・`pid_target`: start が config と突き合わせ、fork 前に fd へ固定して検証する(NET-1・NET-6・CRI-2・CORE-3・SEC-1・SEC-5・D7・D12)
 //!
 //! 未実装・残余(REPAIR-3): CLI から supervisor への受け渡しは状態ルート配下の 0600 の文書(`container_options::document`)で行い、
-//! stack の `up` からの結線は TASK-155 の後続。範囲写像の経路では ID 写像の holder が中間プロセスのメモリを継承し dumpable になる。
-//! 注入内容は `InjectedContent::from_file` の封印 memfd なら holder に継承されず、`from_bytes` の内容は launcher が範囲写像
-//! (`RootlessSubordinateIds`)との併用を起動前に拒否する。CLI → supervisor の結線では secret を fd で渡す必要がある(未設計)。
+//! stack の `up` からの結線は TASK-155 の後続。rootless の経路では ID 写像の holder が中間プロセスのメモリを継承し dumpable になる。
+//! 注入内容は `InjectedContent::from_file` の封印 memfd なら holder に継承されず、`from_bytes` の内容は launcher が rootless
+//! (`RootlessSubordinateIds`・`RootlessSingleId`)との併用を起動前に拒否する。CLI → supervisor の結線では secret を fd で渡す必要がある(未設計)。
 
 use crate::capabilities::CapabilitySet;
 use crate::dev_mounts::ImplicitDevMounts;

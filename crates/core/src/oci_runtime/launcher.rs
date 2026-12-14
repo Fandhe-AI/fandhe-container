@@ -4965,6 +4965,17 @@ mod tests {
 
     /// [`options_sealed`] の宛先を指定する版。
     fn options_sealed_at(dest: &str, bytes: &[u8]) -> LaunchOptions {
+        options_sealed_with(&[], true, dest, bytes, LaunchIpcMode::Private)
+    }
+
+    /// [`options_with`] の注入 1 件を封印 memfd にした版(rootless は呼び出し元メモリの注入を拒否するため)。
+    fn options_sealed_with(
+        tmpfs_dests: &[&str],
+        shm: bool,
+        dest: &str,
+        bytes: &[u8],
+        ipc: LaunchIpcMode,
+    ) -> LaunchOptions {
         use crate::injected_files::{InjectedContent, InjectedFileMode, InjectedFileSpec};
         use std::io::Write as _;
         let (_scratch, dir) = crate::test_support::scratch_child("fandhe-sealed-opts", "d");
@@ -4979,8 +4990,15 @@ mod tests {
         set.push(InjectedFileSpec::new(dest, content, InjectedFileMode::DEFAULT).expect("file"))
             .expect("push");
         let mut tmpfs = TmpfsMountSet::new();
-        tmpfs.ensure_default_dev_shm().expect("shm");
-        LaunchOptions::new(tmpfs, set, LaunchIpcMode::Private).expect("options")
+        if shm {
+            tmpfs.ensure_default_dev_shm().expect("shm");
+        }
+        for d in tmpfs_dests {
+            tmpfs
+                .push(crate::tmpfs::TmpfsMountSpec::new(d, None).expect("spec"))
+                .expect("push");
+        }
+        LaunchOptions::new(tmpfs, set, ipc).expect("options")
     }
 
     /// SUP-12・CORE-5(#2625): 起動オプション未指定は既定(`/dev/shm` のみ・注入なし・IPC あり・All)。
@@ -5014,10 +5032,11 @@ mod tests {
             Arc::clone(&ops.seen_implicit),
         );
         let mut l = launcher(ops, rootless(), None);
-        l.inner.launch_options = Some(options_with(
+        l.inner.launch_options = Some(options_sealed_with(
             &["/run"],
             false,
-            &[("/etc/secret-token", b"v")],
+            "/etc/secret-token",
+            b"v",
             LaunchIpcMode::Host,
         ));
         for _ in 0..2 {
@@ -6473,15 +6492,7 @@ mod tests {
                 "/run/cache",
                 options_with(&["/run"], true, &[], LaunchIpcMode::Private),
             ),
-            (
-                "/run/secrets",
-                options_with(
-                    &[],
-                    true,
-                    &[("/run/secrets/db", b"v")],
-                    LaunchIpcMode::Private,
-                ),
-            ),
+            ("/run/secrets", options_sealed_at("/run/secrets/db", b"v")),
         ];
         for (i, (dest, options)) in cases.into_iter().enumerate() {
             let spec = spec_with_mounts(

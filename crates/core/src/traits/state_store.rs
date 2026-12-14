@@ -638,8 +638,8 @@ pub struct RootfsOverlayRecord {
 
 /// core が作った upper・work の作成世代の証跡（トークンと作成時の (dev, ino)。OCI-2・SEC-1・#5395）。
 ///
-/// トークンは upper・work の親（core の予約名のディレクトリ）の直下の印のファイルにも書く。delete での層の削除
-/// （単位 6・未実装）は、印のトークンと各層の (dev, ino) が記録と一致するときだけ消す（inode の再利用・差し替えで別の木を消さない）。
+/// トークンは upper・work の親（core の予約名のディレクトリ）の直下の印のファイルにも書く。delete は印のトークンと
+/// 各層の (dev, ino) が記録と一致するときだけ消す（inode の再利用・差し替えで別の木を消さない）。
 #[derive(Clone, PartialEq, Eq)]
 pub struct RootfsOverlayOwner {
     token: String,

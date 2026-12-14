@@ -8,7 +8,9 @@
 //!
 //! 未実装（実装済みを装わない。REPAIR-3）:
 //! - 範囲写像で未展開の木は `FAILED_PRECONDITION`（user namespace の中の展開は #482）
-//! - delete は upper・work・空の rootfs を消さない（同じ bundle での作り直しは `ALREADY_EXISTS`）
+//!
+//! delete は upper・work・空の rootfs を消す（core の `remove_overlay_dirs`）。CLI の delete は既定の権限
+//! （ホストの実効 ID）で消すため、範囲写像のコンテナが upper に subuid 所有の物を残すと消さずに残す。
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};

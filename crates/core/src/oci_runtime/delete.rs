@@ -24,6 +24,7 @@
 //!   不一致の再試行の `get` は `Err` で終わる経路にだけ足される。plugin-cri はこの値を `PLUGIN_RUNTIME_TIMEOUT`
 //!   の内訳に使う（`docs/design/container-log-removal-wait.md`）
 
+use super::bundle_overlay::remove_overlay_dirs;
 use super::error::{LifecycleOp, OciRuntimeError};
 use super::image_refs::{ContainerImageRefs, ImageRefRelease};
 use super::image_rootfs::{
@@ -198,8 +199,8 @@ impl DeleteOptions {
 /// エラーメッセージは固定文言のみで、pid・パス・errno を含めない。
 ///
 /// 到達範囲（REPAIR-3）:
-/// - 解放するのは cgroup と `StateStore` のレコード、および core が作った rootfs（記録がある場合だけ）。bundle
-///   自体と利用者が用意した rootfs は消さない。OCI-7 の参照解除は [`delete_releasing_image_ref`] が担う（TASK-183.8.1）
+/// - 解放するのは cgroup と `StateStore` のレコード、および core が作った rootfs か overlay の upper・work・空の
+///   rootfs（記録がある場合だけ）。bundle 自体・利用者が用意した rootfs・overlay の lower は消さない。OCI-7 の参照解除は [`delete_releasing_image_ref`] が担う（TASK-183.8.1）
 /// - 本番の呼び出し元が `DelegatedCgroup::detect` で得たスコープを渡す結線と、
 ///   本番の create がスコープを記録する結線（`oci_runtime::create` は記録しない）は未実装（TASK-29 / TASK-157 系）
 pub fn delete(
@@ -223,6 +224,8 @@ pub fn delete(
 ///   末尾の (dev, ino) が記録と一致するときだけ消す。symlink・ディレクトリでないもの・差し替えは `FailedPrecondition`
 ///   で何も消さない。既に無ければ成功扱い
 /// - 失敗の扱いと所有ロックは `remove_core_created_rootfs`、設計と制約は `docs/design/image-rootfs-lifetime.md`
+/// - overlay の記録（[`StateRecord::rootfs_overlay`]）があるコンテナは、同じ段・同じロックで upper・work・空の rootfs
+///   を消す（OCI-2・#5395）。消す範囲と止まる条件は `bundle_overlay::remove_overlay_dirs`
 pub fn delete_with_options(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -362,13 +365,13 @@ fn delete_inner(
     ensure_before_deadline(options.deadline, "cgroup and state removal")?;
     let record = store.get(&GetStateRequest::new(req.id().clone()))?;
     check_deletable(&record, req.force())?;
-    // core が作った rootfs を持つコンテナは、状態削除から rootfs の後始末の完了まで bundle の所有ロックを保持する
+    // core が作った rootfs か overlay の記録を持つコンテナは、状態削除から rootfs の後始末の完了まで bundle の所有ロックを保持する
     // （状態削除でストアのロックが外れた後に、同じ bundle を採用する create・start が成功して新しいコンテナの
     // rootfs を消すのを防ぐ。create・start も同じロックを取る。OCI-7）。ロックは bundle が指す実体に取り、symlink 経由の
     // 表記でも同じ実体なら排他する。
     // 他の delete・start が保持中なら何も変えず `FailedPrecondition` で再試行を促す。それ以外の理由（Linux 以外等）で
     // 取れなければ、状態は消すが rootfs は残す（排他なしで消さない。fail-closed）。
-    let rootfs_lock = if record.image_rootfs().is_some() {
+    let rootfs_lock = if record.image_rootfs().is_some() || record.rootfs_overlay().is_some() {
         match BundleLock::acquire_resolved(record.bundle()) {
             Err(e) if e.code() == ErrorCode::FailedPrecondition => return Err(e),
             other => Some(other),
@@ -440,7 +443,9 @@ fn delete_inner(
 
 /// 状態削除の成功後に、core が `create_with_image` で作った rootfs を消す（OCI-7・OCI-5）。
 ///
-/// 記録（[`StateRecord::image_rootfs`]）が無いレコード（利用者が用意した rootfs）では何もせず [`CleanupOutcome::NotApplicable`]
+/// overlay の記録（[`StateRecord::rootfs_overlay`]）なら、bundle の下の rootfs・upper・work だけを消し lower に触れない
+/// （範囲と止まる条件は `bundle_overlay::remove_overlay_dirs`。OCI-2・#5395）。
+/// どちらの記録も無いレコード（利用者が用意した rootfs）では何もせず [`CleanupOutcome::NotApplicable`]
 /// を返す。失敗は delete を `Err` にせず（状態は既に消えており、エラーを返すと再実行が `NotFound` になる。
 /// `image_ref_release` と同じ考え方）、操作名 `image_rootfs_remove` で `recorder` に記録して木を残す。残った木があると
 /// 同じ bundle の次の `create_with_image` は `AlreadyExists` になるため、手動で消す（`docs/design/image-rootfs-lifetime.md`）。
@@ -460,9 +465,10 @@ fn remove_core_created_rootfs(
     privilege: &ImageRootfsPrivilege,
     deadline: Option<Instant>,
 ) -> CleanupOutcome {
-    let Some(rec) = record.image_rootfs() else {
+    let (image, overlay) = (record.image_rootfs(), record.rootfs_overlay());
+    if image.is_none() && overlay.is_none() {
         return CleanupOutcome::NotApplicable;
-    };
+    }
     let Ok(name) = OpName::new(IMAGE_ROOTFS_REMOVE_OP_NAME) else {
         // 操作名を作れない（定数のため通常起きない）場合は、消さずに残したことを分類つきで返す。
         return CleanupOutcome::Kept {
@@ -470,7 +476,13 @@ fn remove_core_created_rootfs(
         };
     };
     let result = recorder.record_op(&name, || match lock {
-        Some(Ok(_held)) => remove_recorded_rootfs_until(record.bundle(), rec, privilege, deadline),
+        Some(Ok(held)) => match (image, overlay) {
+            (Some(rec), _) => {
+                remove_recorded_rootfs_until(record.bundle(), rec, privilege, deadline)
+            }
+            (None, Some(rec)) => remove_overlay_dirs(held, rec, privilege, deadline),
+            (None, None) => Ok(RecordedRootfsRemoval::NotPresent),
+        },
         Some(Err(e)) if e.code() == ErrorCode::NotFound => Ok(RecordedRootfsRemoval::NotPresent),
         Some(Err(e)) => Err(TraitError::new(
             e.code(),

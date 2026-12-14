@@ -307,9 +307,16 @@ mod linux {
                 "the caller became dumpable while mapping (owner uids seen: {observed:?}, samples: {samples})"
             );
         }
-        println!(
-            "unshare_isolation: {mode} isolation kept the caller non-dumpable (samples={samples})"
-        );
+        // 成功行は ci.yml の check-success-lines が試験ソースの literal から導くため、mode ごとに literal で書く。
+        if mode == "--single-non-dumpable" {
+            println!(
+                "unshare_isolation: single-id isolation kept the caller non-dumpable (samples={samples})"
+            );
+        } else {
+            println!(
+                "unshare_isolation: subordinate isolation kept the caller non-dumpable (samples={samples})"
+            );
+        }
     }
 
     /// 子: non-dumpable のまま分離し、結果を具体値で照合する。`single` は `isolate`（単一 ID）、偽は範囲写像経路

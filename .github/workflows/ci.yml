@@ -1571,8 +1571,8 @@ jobs:
           # 期待行は試験ソースから導出して双方向に照合する（#2825・REPAIR-12）。
           scripts/check-success-lines.sh --name unshare_isolation --src crates/core/tests/unshare_isolation.rs \
             --log "${log}" \
-            --select '^unshare_isolation: (full isolation verified|subordinate isolation kept)' \
-            --subst is_root=false --subst-re 'samples=[0-9]+' --min 2 \
+            --select '^unshare_isolation: (full isolation verified|subordinate isolation kept|single-id isolation kept)' \
+            --subst is_root=false --subst-re 'samples=[0-9]+' --min 3 \
             --forbid 'unshare_isolation: ignored' --forbid 'not applicable' --forbid 'root=true' --summary
 
       # exec_setns_join（`crates/supervisor/tests/exec_setns_join.rs`。SUP-6・TASK-163.1・#500）:

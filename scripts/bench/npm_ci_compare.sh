@@ -190,9 +190,9 @@ fandhe_all() {
     lowers="$(for i in $(seq 1 "${COUNT}"); do jq -r '.rootfsOverlay.lower // ""' "${root}/${idp}-${i}/state.json" ||
       echo "unreadable:${i}"; done | sort -u)"
     t=bad
-    if [ "$(wc -l <<<"${lowers}")" = 1 ]; then
+    if [ -n "${lowers}" ] && [ "$(wc -l <<<"${lowers}")" = 1 ]; then
       # <images>/rootfs/sha256/<名前>/rootfs だけを通す（名前に / を含めない）
-      t="$(readlink -f -- "${lowers}")" pre="$(readlink -f "${work}/images")/rootfs/sha256/"
+      t="$(readlink -f -- "${lowers}" 2>/dev/null || true)" pre="$(readlink -f "${work}/images")/rootfs/sha256/"
       h="${t#"${pre}"}" && h="${h%/rootfs}"
       case "${h}" in "" | */*) t=bad ;; *) [ "${t}" = "${pre}${h}/rootfs" ] && t=ok || t=bad ;; esac
     fi

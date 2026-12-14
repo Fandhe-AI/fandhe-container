@@ -632,10 +632,11 @@ fn check_tmpfs_against_readonly_paths(
     Ok(())
 }
 
-/// 範囲写像(`RootlessSubordinateIds`)と、呼び出し元のメモリにある注入内容の併用を拒否する(fail-closed)。
+/// rootless(`RootlessSubordinateIds`・`RootlessSingleId`)と、呼び出し元のメモリにある注入内容の併用を拒否する(fail-closed)。
 ///
-/// 範囲写像の ID 写像 holder は中間プロセスのメモリを fork で継承し、`run_userns_holder` で dumpable になるため、
-/// Yama=0 では同一 UID の別プロセスから継承したメモリを読める。注入内容が封印 memfd
+/// ID 写像の holder は中間プロセスのメモリを fork で継承し、`run_userns_holder` で dumpable になるため、
+/// Yama=0 では同一 UID の別プロセスから継承したメモリを読める(単一 ID も、non-dumpable の I は holder 経由で
+/// 写像を書く。`exec::isolate`)。注入内容が封印 memfd
 /// (`InjectedContent::from_file`)にあれば内容はユーザー空間のメモリに載らず holder も fd を持たないので通す。
 /// `InjectedContent::from_bytes` の内容(呼び出し元のヒープに残る)だけを拒否する(#2628・SEC-1・SEC-5・CORE-6・
 /// SUP-12。方式は `docs/design/rootless-id-map-holder.md`)。`build` と launch の両方で呼ぶ(builder の呼び出し順で迂回させない)。
@@ -644,16 +645,18 @@ fn refuse_inject_with_subordinate(
     privilege: IsolationPrivilege,
     options: &LaunchOptions,
 ) -> Result<(), TraitError> {
-    if privilege == IsolationPrivilege::RootlessSubordinateIds
-        && options
-            .inject()
-            .files()
-            .iter()
-            .any(|f| f.content().is_caller_memory())
+    if matches!(
+        privilege,
+        IsolationPrivilege::RootlessSubordinateIds | IsolationPrivilege::RootlessSingleId
+    ) && options
+        .inject()
+        .files()
+        .iter()
+        .any(|f| f.content().is_caller_memory())
     {
         return Err(TraitError::new(
             ErrorCode::InvalidArgument,
-            "injected file content held in process memory cannot be combined with the subordinate id privilege model",
+            "injected file content held in process memory cannot be combined with a rootless privilege model",
         ));
     }
     Ok(())
@@ -1768,7 +1771,7 @@ impl Inner {
                 "stdin pipe cannot be combined with a terminal; write to the pty master instead",
             ));
         }
-        // 範囲写像の holder は fork でメモリを継承し dumpable になるため、呼び出し元のメモリにある注入内容は拒否する(#2628)。
+        // ID 写像の holder は fork でメモリを継承し dumpable になるため、呼び出し元のメモリにある注入内容は拒否する(#2628)。
         refuse_inject_with_subordinate(self.privilege, options)?;
         // 実効の tmpfs 集合を 1 回だけ確定する(Landlock の暗黙規則・利用者 tmpfs・bind との重なりの検査・子へ渡す集合は、
         // すべてこの集合から導く。#4888・CRI-2・OCI-4・SEC-1・CORE-5)。`/dev/shm` を bind mount で受ける起動(許可リストの宛先。
@@ -4957,6 +4960,11 @@ mod tests {
 
     /// 封印 memfd の注入内容 1 件だけを持つ起動オプション(#2628)。
     fn options_sealed(bytes: &[u8]) -> LaunchOptions {
+        options_sealed_at("/etc/secret-token", bytes)
+    }
+
+    /// [`options_sealed`] の宛先を指定する版。
+    fn options_sealed_at(dest: &str, bytes: &[u8]) -> LaunchOptions {
         use crate::injected_files::{InjectedContent, InjectedFileMode, InjectedFileSpec};
         use std::io::Write as _;
         let (_scratch, dir) = crate::test_support::scratch_child("fandhe-sealed-opts", "d");
@@ -4968,11 +4976,8 @@ mod tests {
         let content = InjectedContent::from_file(&file).expect("sealed");
         assert!(!content.is_caller_memory());
         let mut set = InjectedFileSet::new();
-        set.push(
-            InjectedFileSpec::new("/etc/secret-token", content, InjectedFileMode::DEFAULT)
-                .expect("file"),
-        )
-        .expect("push");
+        set.push(InjectedFileSpec::new(dest, content, InjectedFileMode::DEFAULT).expect("file"))
+            .expect("push");
         let mut tmpfs = TmpfsMountSet::new();
         tmpfs.ensure_default_dev_shm().expect("shm");
         LaunchOptions::new(tmpfs, set, LaunchIpcMode::Private).expect("options")
@@ -6582,7 +6587,8 @@ mod tests {
             ),
             (
                 "inject",
-                options_with(&[], true, &[("/data/sec/db", b"v")], LaunchIpcMode::Private),
+                // rootless はメモリ上の注入内容を先に拒否するため、readonly の検査へ届く封印 memfd にする。
+                options_sealed_at("/data/sec/db", b"v"),
             ),
         ];
         for (name, options) in rejected {
@@ -6642,7 +6648,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
         assert_eq!(
             err.message(),
-            "injected file content held in process memory cannot be combined with the subordinate id privilege model"
+            "injected file content held in process memory cannot be combined with a rootless privilege model"
         );
         assert!(
             !ev.lock()
@@ -6732,8 +6738,8 @@ mod tests {
         p.terminate(Duration::from_secs(5)).expect("terminate");
     }
 
-    /// SEC-1・CORE-6(#2628): 判定関数は範囲写像 + 呼び出し元のメモリの注入内容だけを拒否し、注入なしの範囲写像・
-    /// 封印 memfd の注入・単一 ID + 注入は通す。
+    /// SEC-1・CORE-6(#2628・#5395): 判定関数は rootless + 呼び出し元のメモリの注入内容を拒否し、注入なし・
+    /// 封印 memfd の注入は通す。単一 ID も holder を経るため同じく拒否する。
     #[test]
     fn sec1_refuse_inject_with_subordinate_only_rejects_the_combination() {
         let with = options_with(&[], true, &[("/etc/t", b"v")], LaunchIpcMode::Private);
@@ -6752,7 +6758,10 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            refuse_inject_with_subordinate(IsolationPrivilege::RootlessSingleId, &with).is_ok()
+            refuse_inject_with_subordinate(IsolationPrivilege::RootlessSingleId, &with).is_err()
+        );
+        assert!(
+            refuse_inject_with_subordinate(IsolationPrivilege::RootlessSingleId, &sealed).is_ok()
         );
     }
 

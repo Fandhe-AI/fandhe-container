@@ -123,7 +123,7 @@ pub(super) struct CreateImageArgs {
     /// 既存の rootfs があると `ALREADY_EXISTS`。OCI-7・OCI-1・#2377）。
     pub(super) unpack: bool,
     /// `--rootfs-overlay`: 共有下位層の木を作り、bundle の rootfs を overlay として記録する（opt-in・`--unpack` と排他。
-    /// start は当面この記録を `UNIMPLEMENTED` で拒む。OCI-2・OCI-7・#5395）。
+    /// start が overlay をマウントし、delete が upper・work・空の rootfs を消す。OCI-2・OCI-7・#5395）。
     pub(super) rootfs_overlay: bool,
 }
 

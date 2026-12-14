@@ -3,9 +3,9 @@
 同じイメージから作ったコンテナが、展開済みのイメージの木を overlay の下位層として共有し、
 ファイル由来のページ（Pss_File）を 1 組にする設計案（#5395・#4655。OCI-2・CORE-8・CORE-9・SEC-1・OCI-4・IO-5・SEC-5・OCI-7）。
 
-> **位置づけ**: 状態は **オーナー承認待ち**。本書は決定ではなく判断材料である。
-> 採否（D1）と `unsafe` の承認（D2）が出るまで、コードも `unsafe` も入れず、
-> 現行のコンテナごとの展開（[image-rootfs-lifetime.md](image-rootfs-lifetime.md)）を保つ。
+> **位置づけ**: `unsafe` の個別承認（D2）は 2026-12-10 に出た（[PR #5396 のコメント](https://github.com/Fandhe-AI/fandhe-container/pull/5396#issuecomment-7577581762)）。
+> 本方式は既定で無効の opt-in（`create --image ... --rootfs-overlay`。D3）として入っており、
+> 既定の経路はコンテナごとの展開（[image-rootfs-lifetime.md](image-rootfs-lifetime.md)）のまま。既定の見直しは再計測の後に判断する。
 
 ## 困りごと
 
@@ -32,7 +32,13 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   コンテナごとに残るのは上位層（書いた分だけ）と workdir。npm ci 10 並列では rootfs の複製で約 1.4 GiB の dirty が溜まっていた（#5395）
 - **起動時間**: 2 個目以降の create は展開（木の複製）を省ける。start には overlay の組み立て（syscall 数回）が加わる。
   ハードリンクの走査は下位層では公開時の 1 回になり、start ごとの走査は上位層だけになる（下の「ハードリンクの検査」）。いずれも未計測
-- **計測の前提**: 比較スクリプトは rootfs を自分で複製しているため、効果を測るにはスクリプトを共有の経路へ切り替える必要がある
+- **計測の前提**: 比較スクリプト（`scripts/bench/npm_ci_compare.sh`）は `NPM_CI_COMPARE_ROOTFS` で fandhe の rootfs の道を選ぶ。
+  `copy`（既定）はコンテナごとに複製し、`overlay` は同じ木を 1 層のイメージとして入れて 10 件で 1 つの下位層を共有する
+  （CLI に取り込みの手段が無いため、試験用の `crates/oci/examples/seed_rootfs_image.rs` で入れる。#5495）。
+  10 件の state の `rootfsOverlay.lower` が 1 つでなければ計測は失敗する
+  - CI の計測は単一 ID（1 対 1）で行う。計測の job の中だけ自分の subuid・subgid の行を外し、複製と overlay を同じ条件で並べる。
+    上の表の値（#5383）は範囲写像・複製の道で、条件が違う参考値として summary.md に並べる
+  - 範囲写像の CLI の overlay は未対応（未展開の下位層の展開を `FAILED_PRECONDITION` で拒む。#5494）
 
 ## 方式（案）
 
@@ -167,7 +173,7 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - **情報の漏れ**: 同じページを共有するので、ページキャッシュの状態を使う副チャネル（どのファイルを読んだかの推測）がコンテナ間に生じうる。
   rootless では下位層の所有者がコンテナ内の root なので、`mincore` などで常駐ページを直接見られる。Docker と同じ水準として受け入れるかは D1 で判断する
 
-## `unsafe` の範囲（D2・承認待ち）
+## `unsafe` の範囲（D2・2026-12-10 承認）
 
 - 必要な syscall は `fsopen`・`fsconfig`・`fsmount`・`move_mount` で、番号・定数・FFI 宣言は `crates/core/src/sys.rs` に既にある（tmpfs 用。#1472）。`mount(2)` の旧 API は使わない
 - 新しく要るのは、`sys.rs` の中の overlay 用の作成関数（tmpfs の `create_tmpfs_mount` と同じ形の `unsafe` ブロック数個）と、`OVERLAYFS_SUPER_MAGIC` の定数（`libc` と照合する）。
@@ -241,7 +247,7 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 | D3 | 既定の有効・無効 | 既定は無効（opt-in）。使えない環境は明示エラー |
 | D4 | #4655 の再検討の条件にメモリを足すか | 足す |
 
-## 実装の単位（承認後の見込み）
+## 実装の単位
 
 1. `sys.rs` の overlay 作成関数と定数の照合（D2 の承認後）
 2. rootless の `image rm`・`image prune` の user namespace での削除（#2315・#2243。本方式の前提）
@@ -249,7 +255,8 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 4. start での組み立て・固定 fd の差し替えと事後検証・fd を残さないこと（core）。サブマウント・ハードリンクの検査の分割
 5. bind の元の拒否対象への層の追加と、自分で載せた overlay の逆方向の照合（core）
 6. delete での上位層・workdir の削除（core。rootless の決定 C の経路）
-7. opt-in の配線（cli）と、比較スクリプトの切り替え・再計測（scripts）
+7. opt-in の配線（cli）と、比較スクリプトの切り替え・再計測（scripts）。切り替えは上の「計測の前提」。
+   再計測は `bench-fio-docker.yml` を入力 `npm-rootfs=both`・`npm-single-id=true` で dispatch する
 8. 実機前提の試験（rootless の user namespace での overlay・copy-up が下位層を変えないこと・restart でのハードリンク）。
    start までは `production_launcher` のシナリオ OV（`create_with_image` の overlay を本番の launcher で rootless に start し、
    記録の root が `/proc/<pid>/root` と一致してホストの rootfs ディレクトリと違うこと・`/` が overlay・書き込みが上位層に入り下位層が変わらないこと）。

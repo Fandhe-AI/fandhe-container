@@ -1817,7 +1817,20 @@ fn write_proc_self(name: &str, content: &str, stage: IsolationStage) -> Result<(
 /// 処理順: 実行 ID の再検証 → `unshare` を全フラグで 1 回 → `setgroups` deny・`uid_map`・
 /// `gid_map` → （`Mount`）`/` を再帰 private 化 → （`Uts` かつ hostname）`sethostname`。
 /// 契約はモジュール doc（シングルスレッド・PID 1 は次の子・失敗時はプロセス破棄）を参照。
+///
+/// 呼び出し元が non-dumpable なら、`/proc/self/{setgroups,uid_map,gid_map}` が root 所有になり自分では
+/// 書けない（`EACCES`）。そのときは範囲写像と同じ holder 経路で同じ 1 行を Direct で書く（呼び出し元は
+/// non-dumpable のまま。契約は [`isolate_rootless_subordinate`]。CORE-6・SEC-5）。
 pub fn isolate(plan: &IsolationPlan) -> Result<IsolationReport, ExecError> {
+    isolate_with(plan, MapperCaller::Standalone)
+}
+
+/// [`isolate`] の本番 launcher の中間プロセス I 用（holder 経路の fork で stdio を flush しない）。
+pub(crate) fn isolate_no_flush(plan: &IsolationPlan) -> Result<IsolationReport, ExecError> {
+    isolate_with(plan, MapperCaller::Launcher)
+}
+
+fn isolate_with(plan: &IsolationPlan, caller: MapperCaller) -> Result<IsolationReport, ExecError> {
     // unshare 後の euid / egid は overflow id になるため、先に取得する。計画作成後に
     // setuid 等で ID が変わっていれば写像がずれるため、副作用の前に拒否する。
     let (euid, egid) = (sys::effective_uid(), sys::effective_gid());
@@ -1827,12 +1840,28 @@ pub fn isolate(plan: &IsolationPlan) -> Result<IsolationReport, ExecError> {
             None,
         ));
     }
-    unshare_and_configure(
-        plan.namespaces,
-        plan.hostname.as_ref(),
-        Some((plan.uid_mapping, plan.gid_mapping)),
-        plan.root_propagation,
-    )?;
+    if matches!(sys::is_dumpable(), Ok(false)) {
+        let single = |m: IdMapping| IdMapSet::new(vec![m]).map_err(ExecError::from_rootless);
+        let via_holder = SubordinateIsolationPlan {
+            namespaces: plan.namespaces,
+            hostname: plan.hostname.clone(),
+            uid: single(plan.uid_mapping)?,
+            gid: single(plan.gid_mapping)?,
+            writer: IdMapWriter::Direct,
+            timeout: rootless::DEFAULT_HELPER_TIMEOUT,
+            euid,
+            egid,
+            root_propagation: plan.root_propagation,
+        };
+        isolate_rootless_subordinate_with(&via_holder, caller)?;
+    } else {
+        unshare_and_configure(
+            plan.namespaces,
+            plan.hostname.as_ref(),
+            Some((plan.uid_mapping, plan.gid_mapping)),
+            plan.root_propagation,
+        )?;
+    }
     Ok(IsolationReport {
         privilege: IsolationPrivilege::RootlessSingleId,
         namespaces: plan.namespaces,

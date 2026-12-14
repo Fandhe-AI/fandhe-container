@@ -5,10 +5,14 @@
 # - 両側とも同じ rootfs（ホストの node・npm・共有ライブラリ・resolv.conf・/app）。各コンテナは自分の /app に書き、
 #   キャッシュも /app/.npm（共有しない）。network は両側ともホストのもの（--network host。fandhe の create は省略すると
 #   none〔lo だけ〕になり registry の名前解決ができない。docs/api/network.md）
+# - fandhe の rootfs の道は NPM_CI_COMPARE_ROOTFS（copy〔既定〕/ overlay / both）。copy はコンテナごとに rootfs を
+#   複製し、overlay は同じ木を 1 層のイメージとしてストアへ入れ（examples の seed_rootfs_image）、
+#   `create --image ... --rootfs-overlay` で 10 件が同じ下位層を共有する。10 件の state の rootfsOverlay.lower が
+#   1 つでなければ失敗。overlay は単一 ID のときだけ（範囲写像の CLI の overlay は未対応・#5494）
 # - 10 件を create してから（時間に含めない）10 件の start を同時に投げる。Docker は start -a の戻り、fandhe は
-#   state の pid が /proc から消えたとき（POLL 秒ごと）。全体は最初の start から最後の終了まで。Docker、fandhe の順に
-#   RUNS 回測り（止まったものが出たらその回で打ち切る）、中央値を出す。Docker の 10 件は fandhe の前に消す。
-#   期限の後に見えた完了・残り時間で切った照会は止まった件数に数える
+#   state の pid が /proc から消えたとき（POLL 秒ごと）。全体は最初の start から最後の終了まで。Docker、fandhe の
+#   道（copy、overlay の順）を RUNS 回測り（止まったものが出たらその回で打ち切る）、中央値を出す。Docker の 10 件は
+#   fandhe の前に消す。期限の後に見えた完了・残り時間で切った照会は止まった件数に数える
 # - start から終了までの間、SAMPLER が 0.1 秒ごとに PSS の合計と utime+stime を採る（root。sudo -n）。集合は
 #   concurrent_memory_vs_docker.sh と同じ（Docker は dockerd・containerd・shim の子孫、fandhe は supervisor の子孫）。
 #   CPU は採取の初回からの増分で、最後の採取の後に終わったプロセスの分は数えない
@@ -16,7 +20,7 @@
 #   10 件そろわないときは表を出さずに 1（0 件で緑にしない）
 # - 前提は fio_bind_compare.sh と同じ（加えて node・npm）。欠ければ 3。AppArmor の緩和は呼び出し側
 # 使い方: npm_ci_compare.sh <cli-dir> <work-dir>（存在しない絶対パス） <out-dir>（result.json・summary.md）
-# 内部用: npm_ci_compare.sh --fandhe-all <work-dir> <回>（委譲スコープの中で 10 件を測る）
+# 内部用: npm_ci_compare.sh --fandhe-all <work-dir> <回> <copy|overlay>（委譲スコープの中で 10 件を測る）
 # 終了コード: 0 成功 / 1 計測の失敗・止まったものあり / 2 使い方の誤り / 3 前提の欠如 / 4 後始末の失敗（143 は中断）
 # 後始末は fio_bind_compare.sh と同じ形（印のものだけ消し、確かめられなければ 4 で <work-dir> を残す）
 # 自己テスト: scripts/bench/npm_ci_compare_selftest.sh
@@ -37,6 +41,12 @@ CLI_TIMEOUT="${NPM_CI_COMPARE_CLI_TIMEOUT:-60}"
 POLL=0.02
 int_in_range "${DEADLINE}" 1 1800 || { err_code usage "NPM_CI_COMPARE_DEADLINE must be 1..1800"; exit 2; }
 int_in_range "${CLI_TIMEOUT}" 1 600 || { err_code usage "NPM_CI_COMPARE_CLI_TIMEOUT must be 1..600"; exit 2; }
+case "${NPM_CI_COMPARE_ROOTFS:=copy}" in
+  copy) PATHS=copy ;;
+  overlay) PATHS=overlay ;;
+  both) PATHS="copy overlay" ;;
+  *) err_code usage "NPM_CI_COMPARE_ROOTFS must be copy, overlay or both"; exit 2 ;;
+esac
 NPM_ARGS='["/node","/npm/bin/npm-cli.js","ci","--ignore-scripts","--no-audit","--no-fund",
   "--no-update-notifier","--cache=/app/.npm","--loglevel=warn"]'
 
@@ -125,9 +135,15 @@ fandhe_gone() {
   [ "${rc}" = 3 ] && [ "$(jq -R -r 'fromjson? | .code? // empty' "${work}/reclaim.err" | head -n 1)" = NOT_FOUND ]
 }
 
-# fandhe_reclaim <i>: 印があれば、running なら KILL して止まるのを待つ → delete → 無いことを確かめて印を下ろす。だめなら 1
+# side_of <copy|overlay>: 結果・印のファイル名の接頭辞（side）とコンテナ ID の接頭辞（idp）を決める
+side_of() {
+  if [ "$1" = overlay ]; then side=overlay idp=npmov; else side=fandhe idp=npm; fi
+}
+
+# fandhe_reclaim <id> <印>: 印があれば、running なら KILL して止まるのを待つ → delete → 無いことを確かめて印を下ろす。
+# だめなら 1。overlay の upper・work は delete が rootfsOverlay.owner と一致するときだけ消す
 fandhe_reclaim() {
-  local id="npm-$1" mark="${work}/fandhe-$1.owned" k=0
+  local id="$1" mark="$2" k=0
   [ -e "${mark}" ] || return 0
   if ! fandhe_gone "${id}"; then
     if [ "$(jq -r '.status? // empty' "${work}/reclaim.out" 2>/dev/null)" = running ]; then
@@ -142,33 +158,59 @@ fandhe_reclaim() {
     lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" delete "${id}" >/dev/null 2>&1 || true
     fandhe_gone "${id}" || { err_code cleanup_failed "fandhe container ${id} may remain (state root ${root})"; return 1; }
   fi
+  # delete は成功しても upper・work を残しうる（所有の印が合わないとき）
+  case "${id}" in npmov-*)
+    [ ! -e "${work}/bundle-overlay-${id#npmov-}/.fandhe-overlay" ] ||
+      { err_code cleanup_failed "overlay layers of ${id} remain"; return 1; } ;;
+  esac
   rm -f "${mark}"
 }
 
-# fandhe_all <回>: 委譲スコープの中で 10 件を測る。結果は ${work}/fandhe-<回>.res に「outcome t0 t1」を
-# 1 行ずつ（stalled の t1 は -）、採取は ${work}/fandhe-<回>.mem
+# fandhe_all <回>: 委譲スコープの中で 10 件を測る（side_of 済み）。結果は ${work}/<side>-<回>.res に「outcome t0 t1」を
+# 1 行ずつ（stalled の t1 は -）、採取は ${work}/<side>-<回>.mem
 fandhe_all() {
-  local i pids=() pid=() gone=() t0=() t1=() pending code failed=0 left wait_s rc state status t
+  local i b pids=() pid=() gone=() t0=() t1=() pending code failed=0 left wait_s rc state status t lowers pre h
   local dl_ns=$((DEADLINE * 1000000000))
   for i in $(seq 1 "${COUNT}"); do
-    rm -rf "${work}/bundle-${i}"
-    mkdir "${work}/bundle-${i}"
-    cp -a "${work}/rootfs" "${work}/bundle-${i}/rootfs"
-    cp "${work}/config.json" "${work}/bundle-${i}/config.json"
-    : >"${work}/fandhe-${i}.owned"
-    lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" create --network host --bundle "${work}/bundle-${i}" "npm-${i}"
+    b="${work}/bundle-${side}-${i}"
+    rm -rf "${b}"
+    mkdir "${b}"
+    cp "${work}/config.json" "${b}/config.json"
+    : >"${work}/${side}-${i}.owned"
+    if [ "${side}" = overlay ]; then
+      lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" create --image-root "${work}/images" \
+        --image "$(cat "${work}/image.digest")" --rootfs-overlay --network host --bundle "${b}" "${idp}-${i}"
+    else
+      cp -a "${work}/rootfs" "${b}/rootfs"
+      lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" create --network host --bundle "${b}" "${idp}-${i}"
+    fi
   done
-  sampler_start fandhe "${work}/fandhe-$1.mem"
+  if [ "${side}" = overlay ]; then
+    # 10 件が同じ下位層（ストアの展開済みの木）を指すことを state の記録で確かめる
+    lowers="$(for i in $(seq 1 "${COUNT}"); do jq -r '.rootfsOverlay.lower // ""' "${root}/${idp}-${i}/state.json" ||
+      echo "unreadable:${i}"; done | sort -u)"
+    t=bad
+    if [ -n "${lowers}" ] && [ "$(wc -l <<<"${lowers}")" = 1 ]; then
+      # <images>/rootfs/sha256/<名前>/rootfs だけを通す（名前に / を含めない）
+      t="$(readlink -f -- "${lowers}" 2>/dev/null || true)" pre="$(readlink -f "${work}/images")/rootfs/sha256/"
+      h="${t#"${pre}"}" && h="${h%/rootfs}"
+      case "${h}" in "" | */*) t=bad ;; *) [ "${t}" = "${pre}${h}/rootfs" ] && t=ok || t=bad ;; esac
+    fi
+    [ "${t}" = ok ] || die overlay_lower "overlay containers do not share one lower: $(tr '\n' ' ' <<<"${lowers}")" 1
+    printf '%s\n' "${lowers}" >"${work}/overlay.lower"
+  fi
+  sync # 準備の書き戻しを採取に持ち越さない
+  sampler_start fandhe "${work}/${side}-$1.mem"
   for i in $(seq 1 "${COUNT}"); do
     t0[i]="$(now_ns)"
-    lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" start "npm-${i}" &
+    lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" start "${idp}-${i}" &
     pids[i]=$!
   done
   # 起動中のものを残して回収に入らないよう、全部を待ってから失敗を判定する
   for i in $(seq 1 "${COUNT}"); do
     wait "${pids[i]}" || { [ "${failed}" != 0 ] || failed="${i}"; }
   done
-  [ "${failed}" = 0 ] || die start_failed "fandhe start npm-${failed} failed" 1
+  [ "${failed}" = 0 ] || die start_failed "fandhe start ${idp}-${failed} failed" 1
   pending="$(seq 1 "${COUNT}")"
   while [ -n "${pending}" ]; do
     local next=""
@@ -186,13 +228,13 @@ fandhe_all() {
       wait_s=$(((left + 999999999) / 1000000000))
       [ "${wait_s}" -le "${CLI_TIMEOUT}" ] || wait_s="${CLI_TIMEOUT}"
       rc=0
-      state="$(lim "${wait_s}" "${cli}" --root "${root}" state "npm-${i}")" || rc=$?
+      state="$(lim "${wait_s}" "${cli}" --root "${root}" state "${idp}-${i}")" || rc=$?
       if [ "${rc}" = 124 ] || [ "${rc}" = 137 ]; then
-        [ $(($(now_ns) - t0[i])) -ge "${dl_ns}" ] || die state_failed "fandhe state npm-${i} timed out" 1
+        [ $(($(now_ns) - t0[i])) -ge "${dl_ns}" ] || die state_failed "fandhe state ${idp}-${i} timed out" 1
         t1[i]=-
         continue
       fi
-      [ "${rc}" = 0 ] || die state_failed "fandhe state npm-${i} exited with ${rc}" 1
+      [ "${rc}" = 0 ] || die state_failed "fandhe state ${idp}-${i} exited with ${rc}" 1
       status="$(jq -r .status <<<"${state}")"
       if [ "${status}" = stopped ]; then
         [ -n "${t}" ] || t="$(now_ns)"
@@ -209,22 +251,23 @@ fandhe_all() {
   for i in $(seq 1 "${COUNT}"); do
     [ "${t1[i]}" != - ] || continue
     # 終了コードは state（OCI の形）に無く、inspect にある
-    code="$(lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" inspect "npm-${i}" | jq -r .exitCode)"
+    code="$(lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" inspect "${idp}-${i}" | jq -r .exitCode)"
     if [ "${code}" != 0 ]; then
-      lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" logs "npm-${i}" >&2 || true
-      die npm_ci_failed "npm ci in fandhe container npm-${i} exited with ${code}" 1
+      lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" logs "${idp}-${i}" >&2 || true
+      die npm_ci_failed "npm ci in fandhe container ${idp}-${i} exited with ${code}" 1
     fi
   done
   for i in $(seq 1 "${COUNT}"); do
     if [ "${t1[i]}" = - ]; then echo "stalled ${t0[i]} -"; else echo "ok ${t0[i]} ${t1[i]}"; fi
-  done >"${work}/fandhe-$1.res"
+  done >"${work}/${side}-$1.res"
 }
 
 if [ "${1:-}" = --fandhe-all ]; then
-  [ "$#" -eq 3 ] || die usage "--fandhe-all <work-dir> <run>" 2
+  case "$#:${4:-}" in 4:copy | 4:overlay) ;; *) die usage "--fandhe-all <work-dir> <run> <copy|overlay>" 2 ;; esac
   work="$2" cli="$2/bin/fandhe-container" root="$2/state"
+  side_of "$4"
   # 後始末の間は INT・TERM を無視し、回収と確認を打ち切らせない
-  trap 'trap "" INT TERM; : >"${work}/sampler.stop"; f=0; for i in $(seq 1 "${COUNT}"); do fandhe_reclaim "${i}" || f=1; done; [ "${f}" = 0 ] || exit 4' EXIT
+  trap 'trap "" INT TERM; : >"${work}/sampler.stop"; f=0; for i in $(seq 1 "${COUNT}"); do fandhe_reclaim "${idp}-${i}" "${work}/${side}-${i}.owned" || f=1; done; [ "${f}" = 0 ] || exit 4' EXIT
   trap 'exit 143' INT TERM
   fandhe_all "$3"
   exit 0
@@ -242,14 +285,31 @@ ETC="${NPM_CI_COMPARE_ETC_DIR:-/etc}"
 for c in node npm jq docker ldd timeout systemd-run systemctl python3; do
   command -v "${c}" >/dev/null 2>&1 || die precondition "${c} is required" 3
 done
-# rootless の範囲写像・委譲スコープ・Landlock の前提（fio_bind_compare.sh と同じ判定）
+# rootless の ID の写し方（supervisor の id_model と同じ表）・委譲スコープ・Landlock の前提。subuid・subgid の両方に
+# 自分の行があれば範囲写像（setuid の newuidmap・newgidmap が要る）、両方に無ければ単一 ID、片方だけは拒否
 user="$(id -un)"
-for f in "${SBIN}/newuidmap" "${SBIN}/newgidmap"; do
-  [ -u "${f}" ] || die precondition "setuid ${f}" 3
-done
+n=0
 for f in "${ETC}/subuid" "${ETC}/subgid"; do
-  grep -q "^${user}:" "${f}" || die precondition "${f} entry" 3
+  ! grep -Eq "^(${user}|$(id -u)):" "${f}" 2>/dev/null || n=$((n + 1))
 done
+case "${n}" in
+  2) id_model=subordinate ;;
+  0) id_model=single ;;
+  *) die precondition "${ETC}/subuid and ${ETC}/subgid must both have or both lack an entry for ${user}" 3 ;;
+esac
+if [ "${id_model}" = subordinate ]; then
+  for f in "${SBIN}/newuidmap" "${SBIN}/newgidmap"; do
+    [ -u "${f}" ] || die precondition "setuid ${f}" 3
+  done
+fi
+case "${PATHS}" in
+  *overlay*)
+    [ "${id_model}" = single ] ||
+      die precondition "the overlay path needs the single-ID model (no subuid/subgid entry; #5494)" 3
+    seed="${NPM_CI_COMPARE_SEED_BIN:-${cli_dir}/examples/seed_rootfs_image}"
+    [ -x "${seed}" ] || die precondition "${seed} is missing" 3
+    ;;
+esac
 [ -r "${ETC}/resolv.conf" ] || die precondition "${ETC}/resolv.conf" 3
 [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/systemd/private" ] || die precondition "systemd user manager private socket" 3
 manager="$(lim "${CLI_TIMEOUT}" systemctl --user is-system-running || true)"
@@ -298,7 +358,8 @@ main_cleanup() {
   [ ! -d "${work}" ] || : >"${work}/sampler.stop"
   for i in $(seq 1 "${COUNT}"); do
     docker_reclaim "${i}" || failed=1
-    fandhe_reclaim "${i}" || failed=1
+    fandhe_reclaim "npm-${i}" "${work}/fandhe-${i}.owned" || failed=1
+    fandhe_reclaim "npmov-${i}" "${work}/overlay-${i}.owned" || failed=1
   done
   if [ "${imported}" = 1 ] && ! lim "${CLI_TIMEOUT}" docker rmi "${image}" >/dev/null 2>&1; then
     err_code cleanup_failed "docker image ${image} may remain"
@@ -343,6 +404,15 @@ jq -n -c --argjson args "${NPM_ARGS}" '{
 tar -C "${rootfs}" -c . | lim "${CLI_TIMEOUT}" docker import - "${image}" >/dev/null ||
   die npm_ci_failed "docker import failed" 1
 imported=1
+if [ -n "${seed:-}" ]; then
+  # 所有者を 0 にして入れる。展開は写像される所有者（コンテナの 0）の特殊ビットだけを残すため、/tmp の 1777 が複製の道と揃う
+  tar --numeric-owner --owner=0 --group=0 -C "${rootfs}" -cf "${work}/rootfs.tar" .
+  mkdir -m 0700 "${work}/images"
+  digest="$(lim "${CLI_TIMEOUT}" "${seed}" "${work}/images" "${work}/rootfs.tar")" ||
+    die npm_ci_failed "seeding the image store failed" 1
+  [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || die npm_ci_failed "unexpected digest from the seed tool" 1
+  echo "${digest}" >"${work}/image.digest"
+fi
 
 cmd=()
 while IFS= read -r a; do cmd+=("${a}"); done < <(jq -r '.[]' <<<"${NPM_ARGS}")
@@ -353,6 +423,7 @@ for r in $(seq 1 "${RUNS}"); do
       --network host --user "$(id -u):$(id -g)" -e HOME=/app -w /app "${image}" "${cmd[@]}" >/dev/null ||
       die npm_ci_failed "docker create failed (${i})" 1
   done
+  sync
   sampler_start docker "${work}/docker-${r}.mem"
   dpids=()
   for i in $(seq 1 "${COUNT}"); do
@@ -381,11 +452,16 @@ for r in $(seq 1 "${RUNS}"); do
   for i in $(seq 1 "${COUNT}"); do
     docker_reclaim "${i}" || exit 4
   done
-  "${SCRIPTS}/run-in-user-scope.sh" --name npm_ci_compare --deadline $((DEADLINE + 20 * CLI_TIMEOUT)) \
-    --log "${work}/fandhe.log" -- "${SELF}" --fandhe-all "${work}" "${r}" ||
-    { cat "${work}/fandhe.log" >&2; die npm_ci_failed "fandhe npm ci run failed" 1; }
+  res=("${work}/docker-${r}.res")
+  for p in ${PATHS}; do
+    side_of "${p}"
+    "${SCRIPTS}/run-in-user-scope.sh" --name "npm_ci_compare_${p}" --deadline $((DEADLINE + 20 * CLI_TIMEOUT)) \
+      --log "${work}/${side}.log" -- "${SELF}" --fandhe-all "${work}" "${r}" "${p}" ||
+      { cat "${work}/${side}.log" >&2; die npm_ci_failed "fandhe (${p}) npm ci run failed" 1; }
+    res+=("${work}/${side}-${r}.res")
+  done
   runs="${r}"
-  if grep -q '^stalled' "${work}/docker-${r}.res" "${work}/fandhe-${r}.res"; then break; fi
+  if grep -q '^stalled' "${res[@]}"; then break; fi
 done
 
 # side <name> <回>: 1 回の res と mem の集計。10 件で outcome が ok / stalled でなければ失敗
@@ -411,31 +487,45 @@ agg() {
      memory_peak_mib: (map(.pss_peak_kib / 1024) | med), memory_avg_mib: (map(.pss_avg_kib / 1024) | med),
      cpu_seconds: (map(.cpu_seconds) | med), cpu_percent: (map(.cpu_seconds / .seconds * 100) | med)}'
 }
-docker_json="$(agg docker)"
-fandhe_json="$(agg fandhe)"
-jq -n --argjson docker "${docker_json}" --argjson fandhe "${fandhe_json}" --argjson count "${COUNT}" \
-  --argjson deadline "${DEADLINE}" --arg node "$(node --version)" --arg npm "$(npm --version)" '{
-    node: $node, npm: $npm, count: $count, deadline_seconds: $deadline, docker: $docker, fandhe: $fandhe}' \
+docker_json="$(agg docker)" fandhe_json=null overlay_json=null lower=""
+case "${PATHS}" in copy*) fandhe_json="$(agg fandhe)" ;; esac
+case "${PATHS}" in *overlay) overlay_json="$(agg overlay)" lower="$(cat "${work}/overlay.lower")" ;; esac
+jq -n --argjson docker "${docker_json}" --argjson fandhe "${fandhe_json}" --argjson overlay "${overlay_json}" \
+  --argjson count "${COUNT}" --argjson deadline "${DEADLINE}" --arg node "$(node --version)" --arg npm "$(npm --version)" \
+  --arg paths "${PATHS}" --arg id_model "${id_model}" --arg lower "${lower}" '{
+    node: $node, npm: $npm, count: $count, deadline_seconds: $deadline, rootfs_paths: ($paths | split(" ")),
+    id_model: $id_model, docker: $docker, fandhe: $fandhe, fandhe_overlay: $overlay,
+    overlay_lower: (if $lower == "" then null else $lower end)} | with_entries(select(.value != null))' \
   >"${out}/result.json"
 
 jq -r 'def r: if . == null then "-" else . * 100 | round / 100 end;
-  def row($k; $label): "| \($label) | \(.docker[$k] | r) | \(.fandhe[$k] | r) | " +
-    (if .docker[$k] and .fandhe[$k] and .docker[$k] != 0 then .fandhe[$k] / .docker[$k] * 1000 | round / 1000 else "-" end
-     | tostring) + " |";
+  . as $o | [["fandhe", "copy"], ["fandhe_overlay", "overlay"]] | map(select($o[.[0]])) as $sides | $o
+  | def row($k; $label): "| \($label) | \(.docker[$k] | r) | " + ($sides | map(. as [$s] | "\($o[$s][$k] | r) | " +
+      (if $o.docker[$k] and $o[$s][$k] and $o.docker[$k] != 0 then $o[$s][$k] / $o.docker[$k] * 1000 | round / 1000
+       else "-" end | tostring) + " |") | join(" "));
   "## npm ci in \(.count) containers at once: fandhe vs Docker", "",
   "Reference values on a CI virtual machine (GitHub-hosted ubuntu runner); no pass/fail. Median of \(.docker.runs | length) runs",
-  "(Docker first, then fandhe, each run). node \(.node), npm \(.npm); express 4.22.3 (73 packages, lockfile),",
-  "`npm ci --ignore-scripts` with a per-container cache.", "",
-  "| | Docker | fandhe | fandhe / Docker |", "| ---- | ---- | ---- | ---- |",
+  "(Docker first, then each fandhe root filesystem path, each run). node \(.node), npm \(.npm); express 4.22.3",
+  "(73 packages, lockfile), `npm ci --ignore-scripts` with a per-container cache. Rootless ID model: \(.id_model).", "",
+  "| | Docker | " + ($sides | map("fandhe (\(.[1])) | fandhe (\(.[1])) / Docker |") | join(" ")),
+  "| ---- | ---- |" + ($sides | map(" ---- | ---- |") | join("")),
   row("total_seconds"; "All containers done (s)"), row("memory_peak_mib"; "Memory peak (MiB)"),
   row("memory_avg_mib"; "Memory average (MiB)"), row("cpu_seconds"; "CPU time (s)"),
   row("cpu_percent"; "CPU average (% of one core)"),
-  "| Stalled (over \(.deadline_seconds) s, all runs) | \(.docker.stalled) | \(.fandhe.stalled) | |", "",
+  "| Stalled (over \(.deadline_seconds) s, all runs) | \(.docker.stalled) | " +
+    ($sides | map(. as [$s] | "\($o[$s].stalled) | |") | join(" ")), "",
+  "Root filesystem: copy = a copy of the rootfs directory per container; overlay = `create --image ... --rootfs-overlay`",
+  "over one image-store tree shared as the lower layer" +
+    (if .overlay_lower then " (all \(.count) containers recorded `\(.overlay_lower)`)." else "." end),
   "Time: first start to last exit (Docker: `start -a` returns; fandhe: the init pid leaves /proc, checked every 20 ms).",
   "Memory and CPU: sampled every 0.1 s from start to the last exit; PSS sum and utime+stime growth of dockerd, " +
-    "containerd and shim descendants (Docker) or supervisor descendants (fandhe)."
+    "containerd and shim descendants (Docker) or supervisor descendants (fandhe).", "",
+  "### Earlier runs (reference only; different conditions)", "",
+  "Range-mapped (subordinate) IDs and the copy path, before the overlay option (#5383, #5395).", "",
+  "| Run | Docker peak (MiB) | fandhe (copy) peak (MiB) |", "| ---- | ---- | ---- |",
+  "| 48483813665 | 1018 | 1123 |", "| 48484352920 | 1008 | 1340 |"
   ' "${out}/result.json" >"${out}/summary.md"
 cat "${out}/summary.md"
-if [ "$(jq '.docker.stalled + .fandhe.stalled' "${out}/result.json")" != 0 ]; then
+if [ "$(jq '[.docker, .fandhe, .fandhe_overlay | values | .stalled] | add' "${out}/result.json")" != 0 ]; then
   die stalled "some containers did not finish within ${DEADLINE}s" 1
 fi

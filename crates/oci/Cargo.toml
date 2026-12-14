@@ -70,3 +70,8 @@ harness = false
 name = "staged_blob_owner"
 path = "tests/staged_blob_owner.rs"
 harness = false
+
+# 計測用の種入れ（#5395）。`cargo test -p fandhe-container-oci` で中の試験も回す。
+[[example]]
+name = "seed_rootfs_image"
+test = true

@@ -1,3 +1,11 @@
+---
+paths:
+  - "**/Cargo.toml"
+  - "**/Cargo.lock"
+  - "deny.toml"
+  - "docs/design/from-scratch-policy.md"
+---
+
 # 依存管理規約（リポ固有）
 
 ## 原則

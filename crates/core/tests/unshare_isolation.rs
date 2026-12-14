@@ -12,6 +12,9 @@
 //!   namespace の変化・子プロセス 0 件・呼び出し後も non-dumpable であることを照合する。親（子の祖先）は、
 //!   子の実行中に `/proc/<子>` の所有者 uid を繰り返し標本し、全件が 0（non-dumpable のプロセスは root 所有に見える）
 //!   であることを照合する。窓があれば所有者が子の uid に変わり、標本で検出できる
+//! - non-dumpable の呼び出し元の単一 ID 写像（CORE-6・SEC-5・#5395）: 同じ子を `--single-non-dumpable` でも起動し、
+//!   `exec::isolate`（`RootlessSingleId`）が holder 経路で分離できることを同じ項目で照合する（supervisor・中間
+//!   プロセスは non-dumpable で、自分の `/proc/self/uid_map` 等を書けない）
 //! - 前提: root もしくは非特権 user namespace を許可するホスト（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` 等では
 //!   `PermissionDenied`）。`-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。CI では `platform-ci`（ubuntu-latest）
 //!   が AppArmor の制限を緩めた上で `--ignored` 付きで実行する。分離の拒否を含むあらゆる失敗を失敗として扱い、
@@ -34,9 +37,12 @@ fn main() {
 fn main() {
     // `#[ignore]` 相当: `-- --ignored` を付けたときだけ実行する（`--all-features` を含む
     // 既定の `cargo test --workspace` では実行されない）。子は `--child` で再入する。
-    if std::env::args()
-        .any(|a| a == "--ignored" || a == "--child" || a == "--subordinate-non-dumpable")
-    {
+    if std::env::args().any(|a| {
+        a == "--ignored"
+            || a == "--child"
+            || a == "--subordinate-non-dumpable"
+            || a == "--single-non-dumpable"
+    }) {
         linux::run();
     } else {
         println!(
@@ -78,7 +84,9 @@ mod linux {
         if std::env::args().any(|a| a == "--child") {
             child();
         } else if std::env::args().any(|a| a == "--subordinate-non-dumpable") {
-            subordinate_non_dumpable_child();
+            subordinate_non_dumpable_child(false);
+        } else if std::env::args().any(|a| a == "--single-non-dumpable") {
+            subordinate_non_dumpable_child(true);
         } else {
             parent();
         }
@@ -114,7 +122,8 @@ mod linux {
                 "host root identity mapping must be rejected"
             );
         } else {
-            subordinate_non_dumpable_dispatch();
+            subordinate_non_dumpable_dispatch("--subordinate-non-dumpable");
+            subordinate_non_dumpable_dispatch("--single-non-dumpable");
         }
 
         let host_before = read_hostname();
@@ -218,8 +227,9 @@ mod linux {
             .ino()
     }
 
-    /// 親: 子を `--subordinate-non-dumpable` で起動し、実行中の `/proc/<子>` の所有者 uid を標本する。
-    fn subordinate_non_dumpable_dispatch() {
+    /// 親: 子を `mode`（`--subordinate-non-dumpable` か `--single-non-dumpable`）で起動し、実行中の `/proc/<子>` の
+    /// 所有者 uid を標本する。
+    fn subordinate_non_dumpable_dispatch(mode: &str) {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
         // 共有 /tmp の予測できる名前へ create せず、排他作成の ScratchDir の子へ create_new する。
@@ -234,7 +244,7 @@ mod linux {
             .open(&log)
             .expect("create log");
         let mut child = Command::new(std::env::current_exe().expect("current_exe"))
-            .arg("--subordinate-non-dumpable")
+            .arg(mode)
             .stdin(Stdio::piped())
             .stdout(file.try_clone().expect("clone log"))
             .stderr(file)
@@ -284,7 +294,7 @@ mod linux {
             std::thread::sleep(Duration::from_micros(200));
         };
         let out = std::fs::read_to_string(&log).unwrap_or_default();
-        assert_eq!(status.code(), Some(0), "subordinate child failed\n{out}");
+        assert_eq!(status.code(), Some(0), "{mode} child failed\n{out}");
         if !out.lines().any(|l| l == "owner sampling supported") {
             println!(
                 "unshare_isolation: /proc owner does not reflect non-dumpable on this kernel; \
@@ -297,13 +307,21 @@ mod linux {
                 "the caller became dumpable while mapping (owner uids seen: {observed:?}, samples: {samples})"
             );
         }
-        println!(
-            "unshare_isolation: subordinate isolation kept the caller non-dumpable (samples={samples})"
-        );
+        // 成功行は ci.yml の check-success-lines が試験ソースの literal から導くため、mode ごとに literal で書く。
+        if mode == "--single-non-dumpable" {
+            println!(
+                "unshare_isolation: single-id isolation kept the caller non-dumpable (samples={samples})"
+            );
+        } else {
+            println!(
+                "unshare_isolation: subordinate isolation kept the caller non-dumpable (samples={samples})"
+            );
+        }
     }
 
-    /// 子: non-dumpable のまま範囲写像経路（Direct）で分離し、結果を具体値で照合する。
-    fn subordinate_non_dumpable_child() {
+    /// 子: non-dumpable のまま分離し、結果を具体値で照合する。`single` は `isolate`（単一 ID）、偽は範囲写像経路
+    /// （Direct）の `isolate_rootless_subordinate`。
+    fn subordinate_non_dumpable_child(single: bool) {
         use std::io::{Read as _, Write as _};
 
         use fandhe_container_core::exec::{
@@ -341,19 +359,24 @@ mod linux {
             namespaces: NamespaceSet::empty().with(Namespace::User),
             hostname: None,
         };
-        let plan = plan_rootless_subordinate(
-            &config,
-            single_id_mapping(uid).expect("uid mapping"),
-            single_id_mapping(gid).expect("gid mapping"),
-            IdMapWriter::Direct,
-            timeout(),
-        )
-        .expect("plan");
-        let report = isolate_rootless_subordinate(&plan).expect("isolate rootless subordinate");
-        assert_eq!(
-            report.isolation.privilege,
-            IsolationPrivilege::RootlessSubordinateIds
-        );
+        if single {
+            let report = isolate(&plan(&config).expect("plan")).expect("isolate single id");
+            assert_eq!(report.privilege, IsolationPrivilege::RootlessSingleId);
+        } else {
+            let plan = plan_rootless_subordinate(
+                &config,
+                single_id_mapping(uid).expect("uid mapping"),
+                single_id_mapping(gid).expect("gid mapping"),
+                IdMapWriter::Direct,
+                timeout(),
+            )
+            .expect("plan");
+            let report = isolate_rootless_subordinate(&plan).expect("isolate rootless subordinate");
+            assert_eq!(
+                report.isolation.privilege,
+                IsolationPrivilege::RootlessSubordinateIds
+            );
+        }
 
         assert_eq!(real_uid(), 0, "uid inside the user namespace");
         let map = |name: &str| {

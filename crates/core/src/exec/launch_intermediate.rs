@@ -105,7 +105,7 @@ use super::seccomp_listener::{
 };
 use super::{
     ChildSubreaper, ExecError, IsolationPlan, IsolationStage, StagePipeline,
-    SubordinateIsolationPlan, isolate, isolate_rootless_subordinate_no_flush,
+    SubordinateIsolationPlan, isolate_no_flush, isolate_rootless_subordinate_no_flush,
 };
 use crate::launch_isolation::{RecordedMountIdentity, RootIdentity};
 use crate::oci_runtime::NetnsAttachHook;
@@ -449,7 +449,7 @@ struct RealIntermediateOps<'a> {
 
 impl IntermediateOps for RealIntermediateOps<'_> {
     fn isolate(&mut self) -> Result<(), ExecError> {
-        // 範囲写像では holder(user namespace を作って保持する使い捨てプロセス。I は終始 non-dumpable のまま
+        // 範囲写像と単一 ID(I は non-dumpable のため。`isolate`)では holder(user namespace を作って保持する使い捨てプロセス。I は終始 non-dumpable のまま
         // holder の namespace へ参加する。#2374)と mapper を I の子として fork する。どちらも識別子を継承させ、起動の期限切れで C が I だけを
         // 殺した場合や、範囲写像の失敗で I が mapper を残して `R` を報告した場合に、再親付けされた mapper を
         // `rescan_unreported_init` が見つけて helper ごと回収できるようにする(CORE-2)。設定できなければ mapper を
@@ -474,7 +474,7 @@ impl IntermediateOps for RealIntermediateOps<'_> {
             return super::isolate_join(self.plan, join);
         }
         match self.plan {
-            IntermediatePlan::SingleId(plan) => isolate(plan).map(|_| ()),
+            IntermediatePlan::SingleId(plan) => isolate_no_flush(plan).map(|_| ()),
             // mapper の fork は flush しない版(I は C の stdio バッファを複製した子。#2009)。
             IntermediatePlan::Subordinate(plan) => {
                 isolate_rootless_subordinate_no_flush(plan).map(|_| ())

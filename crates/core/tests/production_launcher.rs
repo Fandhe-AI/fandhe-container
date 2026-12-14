@@ -2019,13 +2019,22 @@ mod linux {
         tmpfs
             .push(TmpfsMountSpec::new(LO_TMPFS_DEST, None).expect("tmpfs spec"))
             .expect("push tmpfs");
+        // 単一 ID の rootless も呼び出し元のメモリの注入を拒否するため、封印 memfd にする(#5395)。
+        let host_dir = scratch_root().join(format!("fandhe-plt-s-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&host_dir);
+        std::fs::create_dir_all(&host_dir).expect("host dir");
+        let host_file = host_dir.join("secret");
+        std::fs::write(&host_file, LO_SECRET_CONTENT).expect("write host secret");
+        let file = std::fs::File::open(&host_file).expect("open host secret");
+        let content = InjectedContent::from_file(&file).expect("sealed content");
+        drop(file);
+        let _ = std::fs::remove_dir_all(&host_dir);
         let mut inject = InjectedFileSet::new();
         inject
             .push(
                 InjectedFileSpec::new(
                     LO_SECRET_PATH,
-                    InjectedContent::from_bytes(LO_SECRET_CONTENT.as_bytes().to_vec())
-                        .expect("content"),
+                    content,
                     InjectedFileMode::new(LO_SECRET_MODE).expect("mode"),
                 )
                 .expect("inject spec"),

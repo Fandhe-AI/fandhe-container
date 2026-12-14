@@ -6,6 +6,8 @@
 #   期限の後に見えた完了も止まった件数。Docker の分は fandhe を測る前に回収する。pid が分かれば state を照会しない
 # - state の失敗は表を出さずに 1・start の失敗は全部の start を待ってから回収する
 # - 非 0 の終了・Docker の失敗は表を出さずに 1・回収できないときの 4・前提の欠如（3）・使い方の誤り（2）
+# - overlay の道（NPM_CI_COMPARE_ROOTFS=overlay / both）: 単一 ID でだけ受け、シードの digest で 10 件を
+#   --rootfs-overlay で create し、10 件の下位層が 1 つでなければ 1。表と JSON に測った道を出す
 # 実測は .github/workflows/bench-fio-docker.yml（dispatch）で行う。
 # 前提: Linux（timeout・setsid・date +%N）・jq・python3。呼び出し元は Makefile の `npm-ci-compare-selftest` と
 # ci.yml の `bench-regression`。fail-closed。
@@ -37,6 +39,11 @@ chmod 0700 "${xdg}"
 for f in newuidmap newgidmap; do : >"${sbin}/${f}"; chmod 4755 "${sbin}/${f}"; done
 for f in subuid subgid; do echo "$(id -un):100000:65536" >"${etc}/${f}"; done
 echo "nameserver 127.0.0.53" >"${etc}/resolv.conf"
+# 単一 ID（subuid・subgid に行が無い）と、片方だけ行がある構成
+mkdir "${tmp}/etc1" "${tmp}/etc-mixed"
+for d in etc1 etc-mixed; do cp "${etc}/resolv.conf" "${tmp}/${d}/"; : >"${tmp}/${d}/subgid"; done
+: >"${tmp}/etc1/subuid"
+cp "${etc}/subuid" "${tmp}/etc-mixed/subuid"
 : >"${tmp}/libstub.so"
 
 printf '#!/usr/bin/env bash\necho v22.0.0\n' >"${stub}/node"
@@ -94,7 +101,8 @@ EOF
 # fandhe CLI: 状態は <root>/<id>.status。番号 STUB_FANDHE_STALL は running のまま、STUB_FANDHE_EXIT は終了コード 1。
 # STUB_FANDHE_START_FAIL は start が失敗、STUB_FANDHE_START_SLOW は start が 1 秒かかる（終わりに start-done を記録）。
 # STUB_FANDHE_STATE_FAIL は state が失敗、STUB_FANDHE_STATE_SLOW は最初の state だけ 3 秒かかる。
-# STUB_RUNNING_PID があれば running の state に pid として出す
+# STUB_RUNNING_PID があれば running の state に pid として出す。--rootfs-overlay の create は <root>/<id>/state.json に
+# rootfsOverlay.lower を書く（番号 STUB_OVERLAY_SPLIT だけ別の木）
 cat >"${cli}/fandhe-container" <<'EOF'
 #!/usr/bin/env bash
 echo "fandhe $*" >>"${STUB_LOG}"
@@ -102,14 +110,28 @@ root="$2"; shift 2
 case "$1" in
   create)
     shift
-    while [ "${1#--}" != "$1" ]; do [ "$1" = --bundle ] && bundle="$2"; shift 2; done
+    ov=""
+    while [ "${1#--}" != "$1" ]; do
+      case "$1" in
+        --bundle) bundle="$2"; shift 2 ;;
+        --image-root) images="$2"; shift 2 ;;
+        --rootfs-overlay) ov=1; shift ;;
+        *) shift 2 ;;
+      esac
+    done
     jq -c .process.args "${bundle}/config.json" >>"${STUB_STATE}/fandhe-args"; echo created >"${root}/$1.status"
+    if [ -n "${ov}" ]; then
+      h=aa; [ "${1##*-}" != "${STUB_OVERLAY_SPLIT:-0}" ] || h=bb
+      mkdir -p "${root}/$1" "${images}/rootfs/sha256/${h}"
+      jq -n -c --arg l "${images}/rootfs/sha256/${h}/rootfs" '{rootfsOverlay: {lower: $l, upper: "u", work: "w"}}' \
+        >"${root}/$1/state.json"
+    fi
     ;;
   start)
     [ "$2" != "npm-${STUB_FANDHE_START_FAIL:-0}" ] || exit 1
     [ "$2" != "npm-${STUB_FANDHE_START_SLOW:-0}" ] || sleep 1
     if [ "$2" = "npm-${STUB_FANDHE_STALL:-0}" ]; then s=running; else s=stopped; fi; echo "${s}" >"${root}/$2.status"
-    mkproc $((400 + ${2#npm-})) node /node 200 30 1024
+    mkproc $((400 + ${2##*-})) node /node 200 30 1024
     echo "fandhe start-done $2" >>"${STUB_LOG}"
     ;;
   state)
@@ -130,12 +152,23 @@ case "$1" in
     fi
     ;;
   kill) echo stopped >"${root}/$2.status" ;;
-  delete) [ "${STUB_FANDHE_DELETE_FAIL:-0}" = 0 ] || exit 1; rm -f "${root}/$2".*; rm -rf "${STUB_PROC}/$((400 + ${2#npm-}))" ;;
+  delete)
+    [ "${STUB_FANDHE_DELETE_FAIL:-0}" = 0 ] || exit 1
+    rm -rf "${root}/$2".* "${root}/$2" "${STUB_PROC}/$((400 + ${2##*-}))"
+    ;;
   inspect) if [ "$2" = "npm-${STUB_FANDHE_EXIT:-0}" ]; then echo '{"exitCode":1}'; else echo '{"exitCode":0}'; fi ;;
   logs) echo "stub npm log" ;;
 esac
 EOF
 : >"${cli}/fandhe-container-supervisor"
+# シード: 引数を記録し、固定の digest を出す
+cat >"${tmp}/seed" <<'EOF'
+#!/usr/bin/env bash
+echo "seed $*" >>"${STUB_LOG}"
+[ -d "$1" ] && [ -s "$2" ] || exit 1
+echo "sha256:$(printf '%064d' 7)"
+EOF
+chmod +x "${tmp}/seed"
 chmod +x "${stub}"/* "${cli}"/* "${tmp}/npmpkg/bin/npm-cli.js"
 
 n=0
@@ -152,7 +185,7 @@ run() {
   STUB_PROC="${STUB_PROC}" "${stub}/mkproc" 200 fandhe-containe /w/bin/fandhe-container-supervisor 1 7 500
   rc=0
   env PATH="${stub}:${PATH}" XDG_RUNTIME_DIR="${xdg}" STUB_LOG="${log}" STUB_STATE="${case_dir}" \
-    STUB_PROC="${STUB_PROC}" NPM_CI_COMPARE_PROC_DIR="${STUB_PROC}" \
+    STUB_PROC="${STUB_PROC}" NPM_CI_COMPARE_PROC_DIR="${STUB_PROC}" NPM_CI_COMPARE_SEED_BIN="${tmp}/seed" \
     USER="$(id -un)" NPM_CI_COMPARE_SBIN_DIR="${sbin}" NPM_CI_COMPARE_ETC_DIR="${etc}" "$@" \
     setsid bash "${target}" "${cli}" "${work}" "${out}" >"${case_dir}/stdout" 2>"${case_dir}/stderr" || rc=$?
 }
@@ -288,6 +321,59 @@ if expect_rc 4 keep; then
   [ -e "${work}/fandhe-1.owned" ] && [ -e "${work}/state/npm-1.status" ] || fail "keep: state kept"
   pass keep
 fi
+
+# 7. 両方の道（単一 ID）: 表に copy と overlay の列、JSON に道・ID の写し方・共有の下位層。overlay の 10 件は
+# シードの digest と --rootfs-overlay で create し、10 件とも同じ下位層。両方の道の 30 件ずつを回収する
+run NPM_CI_COMPARE_ROOTFS=both NPM_CI_COMPARE_ETC_DIR="${tmp}/etc1"
+if expect_rc 0 both; then
+  has "${out}/summary.md" "| | Docker | fandhe (copy) | fandhe (copy) / Docker | fandhe (overlay) | fandhe (overlay) / Docker |" both
+  has "${out}/summary.md" "| Memory peak (MiB) | 21.07 | 10.49 | 0.498 | 10.49 | 0.498 |" both
+  has "${out}/summary.md" "| Stalled (over 300 s, all runs) | 0 | 0 | | 0 | |" both
+  has "${out}/summary.md" "Rootless ID model: single." both
+  has "${out}/summary.md" "| 48483813665 | 1018 | 1123 |" both
+  jq -e --arg l "${work}/images/rootfs/sha256/aa/rootfs" '.rootfs_paths == ["copy", "overlay"]
+    and .id_model == "single" and .overlay_lower == $l and (.fandhe_overlay.runs | length) == 3
+    and [.fandhe_overlay.runs[].pss_peak_kib] == [10740, 10740, 10740]' "${out}/result.json" >/dev/null ||
+    fail "both: json"
+  [ "$(grep -c "^fandhe .* create --image-root ${work}/images --image sha256:0\{63\}7 --rootfs-overlay --network host --bundle ${work}/bundle-overlay-[0-9]* npmov-[0-9]*$" "${log}")" = 30 ] ||
+    fail "both: overlay create x30"
+  [ "$(grep -c '^fandhe .* create --network host --bundle .*/bundle-fandhe-[0-9]* npm-[0-9]*$' "${log}")" = 30 ] ||
+    fail "both: copy create x30"
+  [ "$(grep -c "^seed ${work}/images ${work}/rootfs.tar$" "${log}")" = 1 ] || fail "both: seed once"
+  [ "$(grep -c '^fandhe .* delete npmov-' "${log}")" = 30 ] || fail "both: overlay delete x30"
+  all_reclaimed both 30
+  pass both
+fi
+
+# 8. overlay だけ: JSON に copy の側が無い。10 件の下位層が分かれれば表を出さずに 1 で、両側を回収する
+run NPM_CI_COMPARE_ROOTFS=overlay NPM_CI_COMPARE_ETC_DIR="${tmp}/etc1"
+if expect_rc 0 overlay; then
+  jq -e '.rootfs_paths == ["overlay"] and has("fandhe") == false and .fandhe_overlay.stalled == 0' \
+    "${out}/result.json" >/dev/null || fail "overlay: json"
+  has "${out}/summary.md" "| Memory peak (MiB) | 21.07 | 10.49 | 0.498 |" overlay
+  lacks "${log}" " delete npm-" overlay
+  pass overlay
+fi
+run NPM_CI_COMPARE_ROOTFS=overlay NPM_CI_COMPARE_ETC_DIR="${tmp}/etc1" STUB_OVERLAY_SPLIT=4
+if expect_rc 1 overlay-split; then
+  has "${case_dir}/stderr" "code=overlay_lower message=overlay containers do not share one lower" overlay-split
+  [ ! -e "${out}/summary.md" ] || fail "overlay-split: no summary"
+  lacks "${log}" " start npmov-" overlay-split
+  [ "$(grep -c '^fandhe .* delete npmov-' "${log}")" = 10 ] || fail "overlay-split: overlay delete x10"
+  [ ! -e "${work}" ] || fail "overlay-split: work-dir removed"
+  pass overlay-split
+fi
+
+# 9. overlay は範囲写像では前提の欠如（3）。subuid・subgid の片方だけに行があるのも 3。道の名前の誤りは 2
+run NPM_CI_COMPARE_ROOTFS=overlay
+if expect_rc 3 overlay-subordinate; then
+  has "${case_dir}/stderr" "the overlay path needs the single-ID model" overlay-subordinate
+  pass overlay-subordinate
+fi
+run NPM_CI_COMPARE_ETC_DIR="${tmp}/etc-mixed"
+if expect_rc 3 mixed-ids; then has "${case_dir}/stderr" "must both have or both lack" mixed-ids; pass mixed-ids; fi
+run NPM_CI_COMPARE_ROOTFS=lower
+if expect_rc 2 bad-path; then has "${case_dir}/stderr" "NPM_CI_COMPARE_ROOTFS must be" bad-path; pass bad-path; fi
 
 # 6. 前提の欠如（Docker の daemon）は 3、相対の work-dir は 2
 run STUB_DOCKER_INFO_RC=1

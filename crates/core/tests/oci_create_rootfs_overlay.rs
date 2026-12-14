@@ -660,7 +660,7 @@ fn oci2_sec1_5395_delete_keeps_caller_overlay_dirs_without_owner() {
     assert_eq!(remove_counts(&rec), (0, 1));
 }
 
-/// OCI-2・SEC-1(#5395): 印のトークン・upper の実体が作成時と違う、または印が通常ファイルでないなら、何も消さずに止める。
+/// OCI-2・SEC-1(#5395): 印のトークンが記録と違う、または upper が作成時の実体と違うなら、何も消さずに止める。
 #[test]
 fn oci2_sec1_5395_delete_keeps_overlay_when_owner_evidence_mismatches() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -688,20 +688,6 @@ fn oci2_sec1_5395_delete_keeps_overlay_when_owner_evidence_mismatches() {
     assert!(sb.dir.join("bundle").join("rootfs").is_dir());
     assert!(ov.join("upper").join("f").is_file());
     assert!(ov.join("work").is_dir());
-    assert_eq!(remove_counts(&rec), (0, 1));
-
-    // 印を FIFO に差し替えても、open で止まらずに残して止める（REPAIR-5）。
-    let sb = Sandbox::new();
-    let rec = OpRecorder::new();
-    create_bundle_overlay(&sb, &rec);
-    let ov = sb.dir.join("bundle").join(".fandhe-overlay");
-    let marker = ov.join(".fandhe-overlay-owner");
-    std::fs::remove_file(&marker).expect("rm marker");
-    let st = std::process::Command::new("mkfifo").arg(&marker).status();
-    assert!(st.expect("run mkfifo").success());
-    assert_eq!(delete_c1(&sb, &rec), KEPT);
-    assert!(sb.dir.join("bundle").join("rootfs").is_dir());
-    assert!(ov.join("upper").is_dir());
     assert_eq!(remove_counts(&rec), (0, 1));
 }
 

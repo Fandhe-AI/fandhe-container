@@ -1,3 +1,16 @@
+---
+paths:
+  - "**/Cargo.toml"
+  - "**/Cargo.lock"
+  - "deny.toml"
+  - "about.toml"
+  - "about.hbs"
+  - "NOTICE"
+  - "LICENSE-*"
+  - "scripts/generate-third-party-licenses*"
+  - ".github/workflows/release.yml"
+---
+
 # ライセンス規約（リポ固有。OSS 系ビヘイビア）
 
 ## 本体ライセンス

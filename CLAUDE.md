@@ -72,49 +72,11 @@ main セッションはオーケストレーションに徹し、調査・実装
 
 ## Sub-agents
 
-| カテゴリ | subagent_type | model | 役割 |
-| -------- | ------------- | ----- | ---- |
-| research | explorer | sonnet | コードベース・spec 横断調査 |
-| research | reference-researcher | sonnet | 外部仕様・依存候補クレートの調査 |
-| implement | io-builder | sonnet | io crate（I/O 共有層・フラッシュバリア・FS 正規化） |
-| implement | runtime-builder | sonnet | core・supervisor crate（分離・cgroups・seccomp/Landlock・監視プロセス） |
-| implement | oci-cri-builder | sonnet | oci・cri crate・plugin-cri（イメージ・ライフサイクル・CRI） |
-| implement | platform-builder | sonnet | macOS / Windows / microVM の platform・plugin crate |
-| implement | gpu-builder | sonnet | gpu crate（CDI・`/dev/dxg`・Venus） |
-| implement | net-builder | sonnet | net crate（netlink・nftables・bridge/veth/netns・DNS） |
-| implement | plugin-builder | sonnet | plugin crate・plugin-mcp（境界機構・信頼性検証・MCP） |
-| implement | cli-stack-builder | sonnet | cli・stack・compose-convert crate（統一 CLI・TOML スキーマ・compose 変換） |
-| implement | infra-builder | sonnet | workspace・3 OS CI・5 段階ゲート・deny・Makefile・Dockerfile・scripts・benches |
-| testing | test-runner | sonnet | cargo test / clippy 実行と失敗解析（実機前提テストの区別を含む） |
-| quality | reviewer | sonnet | 設計原則・AI 自己補修性・フルスクラッチ方針・規約準拠のレビュー |
-| quality | security-auditor | sonnet | 分離・plugin 信頼境界・外部入力・unsafe/FFI・OWASP 監査 |
-| quality | linter | haiku | rustfmt / clippy / cargo deny / lint-docs 等の機械的確認 |
-| docs | docs-writer | haiku | README・CLAUDE.md・AGENTS.md・docs/design・.claude/ 更新 |
+subagent の定義は `.claude/agents/<カテゴリ>/`、対象パスとの対応・model は [delegation-impl](.claude/rules/delegation-impl.md) と [delegation](.claude/rules/delegation.md) を参照。
 
 ## Rules
 
-「読み込み」が「常時」のものは起動時に読まれる。それ以外は frontmatter の `paths:` に合うファイルを読む・編集したときに読まれる（[Claude Code の path-specific rules](https://code.claude.com/docs/en/memory)）。
-
-| ファイル | 内容 | 読み込み |
-| -------- | ---- | -------- |
-| [delegation.md](.claude/rules/delegation.md) | 調査フェーズの委譲原則・パスベース切り替え・model 配分 | 常時 |
-| [delegation-impl.md](.claude/rules/delegation-impl.md) | 実装フェーズの委譲マッピング・標準フロー・着手条件（明示指示・人間担当タスク・root 権限） | 常時 |
-| [security.md](.claude/rules/security.md) | 秘密情報・コンテナ分離・plugin 境界・OWASP Top 10 | 常時 |
-| [japanese-style.md](.claude/rules/japanese-style.md) | 日本語出力スタイル | 常時 |
-| [conventional-commits.md](.claude/rules/conventional-commits.md) | Conventional Commits 詳細規約（type/scope 一覧） | 常時 |
-| [out-of-scope-tracking.md](.claude/rules/out-of-scope-tracking.md) | スコープ外事項の Issue 追跡フロー | 常時 |
-| [spec-reference.md](.claude/rules/spec-reference.md) | **リポ固有**: spec（SSOT）の参照・ID 併記・編集禁止 | 常時 |
-| [ci.md](.claude/rules/ci.md) | **リポ固有**: ローカルゲート（変更範囲に限った確認。全体は CI）・5 段階 CI ゲートと 3 OS CI の要点・実機前提テストの扱い・ワークフロー変更時の注意 | 常時 |
-| [pr-scope.md](.claude/rules/pr-scope.md) | **リポ固有**: PR の大きさの指針（レビュアーが一度で判断できる大きさ。行数・時間は目安） | 常時 |
-| [coding-rust.md](.claude/rules/coding-rust.md) | Rust 規約（crate / plugin 境界・型設計・外部入力・タイムアウト・unsafe/syscall・クロスプラットフォーム・テスト） | `*.rs`・`Cargo.toml` |
-| [code-comment-style.md](.claude/rules/code-comment-style.md) | コメント規約（役割・契約・理由を短く。経緯は書かない） | ソースコード・スクリプト |
-| [dependency-policy.md](.claude/rules/dependency-policy.md) | **リポ固有**: フルスクラッチ・禁止クレート・`=x.y.z` 固定・ユーザー承認制 | `Cargo.toml`・`Cargo.lock`・`deny.toml` |
-| [licensing.md](.claude/rules/licensing.md) | **リポ固有**: 中核 Apache-2.0 単独・補助 crate の選択肢・コピーレフト禁止・外部の資産を写すときの帰属 | `Cargo.toml`・`deny.toml`・`about.*`・`NOTICE`・`LICENSE-*` ほか |
-| [ci-pipeline.md](.claude/rules/ci-pipeline.md) | **リポ固有**: CI のジョブ・ステップの詳細（実機前提のステップ・委譲スコープ・watchdog・bench-regression・3 OS / arm64 / leg の分割・クロス型検査） | `.github/`・`scripts/`・`benches/`・`.cargo/`・`docs/verification/`・`Makefile` ほか |
-| [repo-structure.md](.claude/rules/repo-structure.md) | **リポ固有**: scripts・benches・guest・poc・docs の配下の一覧 | `scripts/`・`benches/`・`guest/`・`poc/`・`docs/`・`.cargo/` |
-| [makefile.md](.claude/rules/makefile.md) | **リポ固有**: Makefile は薄い入口・実体は scripts/・ターゲット追加時の手順・スクリプト規約 | `Makefile`・`scripts/` |
-| [github-actions.md](.claude/rules/github-actions.md) | **リポ固有**: runner 方針（public は GitHub ホステッド。軽量の job は `gha-light-public` 可）・必須チェック名・発火条件・ジョブ追加チェックリスト・所要時間 | `.github/workflows/` |
-| [git-hooks.md](.claude/rules/git-hooks.md) | **リポ固有**: lefthook の時間予算・CI との役割分担（CI と重複する検査をフックに置かない） | `lefthook.yml` ほか |
+運用ルールは `.claude/rules/*.md`。frontmatter に `paths:` が無いものは起動時に常時読まれ、あるものは合うファイルを読む・編集したときに読まれる（[Claude Code の path-specific rules](https://code.claude.com/docs/en/memory)）。一覧は `ls .claude/rules`。
 
 ## Current Skills
 
@@ -126,7 +88,7 @@ main セッションはオーケストレーションに徹し、調査・実装
 
 ## Conventions
 
-- **ローカル検証**: 変更範囲に限った軽量な確認に留める。`make fmt` で整形し、変更した crate の `cargo clippy -p <パッケージ名> --all-targets -- -D warnings`・`cargo test -p <パッケージ名>` を通してからコミットする（共有の型・公開トレイト・`Cargo.toml`・feature・`cfg` を変えたら `cargo check --workspace --all-targets` も。試験用 feature を持つ crate は `cargo clippy -p <パッケージ名> --lib --bins -- -D warnings` も）。ワークスペース全体の検証は CI がマージゲートとして担い、`make ci` は任意（[ci](.claude/rules/ci.md)「ローカルゲート」）。ビルド・テストは `docs/spec` 抜きで成立させる
+- **ローカル検証**: 変更範囲に限った軽量な確認に留める（手順は [ci](.claude/rules/ci.md)「ローカルゲート」。ワークスペース全体は CI が担う）。ビルド・テストは `docs/spec` 抜きで成立させる
 - **日本語**: やりとり・報告・コミット説明文・コード内コメントは日本語（プログラム出力文字列は英語）
 - **Conventional Commits**: `--no-verify` 禁止
 - **セキュリティレビュー**: PR 作成前に OWASP Top 10＋コンテナ分離・plugin 信頼境界を確認
@@ -134,7 +96,6 @@ main セッションはオーケストレーションに徹し、調査・実装
 - **spec 参照**: `docs/spec` の内容を引用・要約する際は TASK-n・ビヘイビア ID（`<PREFIX>-<N>`）・MS-n を併記する。`docs/spec` は本リポから編集しない
 - **implement-issue-tree**: `.claude/workflows/implement-issue-tree.js`（相対 symlink）を named workflow として利用できる
 
-## hooks（settings.json）
+## hooks
 
-- **SessionStart**: 日本語・委譲・Conventional Commits・`--no-verify` 禁止・spec 参照（ID 併記）・依存承認制とフルスクラッチ・実装着手条件・root 権限コマンドのリマインダーを表示
-- **PostToolUse**（Edit|Write）: `*.rs` 編集後に rustfmt で自動整形。edition はルート `Cargo.toml` から取得し（未作成時は 2024）、jq / rustfmt 未導入時は何もしない。整形失敗で作業を止めない
+SessionStart のリマインダーと PostToolUse の rustfmt 整形は `.claude/settings.json` を参照。

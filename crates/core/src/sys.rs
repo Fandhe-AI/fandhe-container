@@ -4385,6 +4385,16 @@ pub(crate) fn fork_single_threaded_with_no_flush<F: FnOnce() -> i32>(
     fork_checked(is_single_threaded, child, panic_exit, false)
 }
 
+/// 呼び出しプロセスを `code` で直ちに終える（`_exit(2)`。REPAIR-5・SUP-8・#5519）。
+///
+/// stdout / stderr のバッファを flush せず、atexit・デストラクタも実行しない。`--init` の PID 1 が、引き継いだ
+/// バッファを満杯の pipe・pty へ書き出して止まらないよう・コンテナへ流さないように使う。
+pub(crate) fn exit_without_flush(code: i32) -> ! {
+    // SAFETY: 引数は値渡しの整数のみ。noreturn で呼び出し元へ戻らず、メモリ・ロック・Rust のランタイムに触れない
+    // （libc との型の照合は `libc_abi` の `_exit` の行）。
+    unsafe { _exit(code) }
+}
+
 /// fork の共通本体。`flush_stdio` が真のときだけ fork 前に stdout / stderr を flush する。
 fn fork_checked<F: FnOnce() -> i32>(
     is_single_threaded: impl FnOnce() -> bool,

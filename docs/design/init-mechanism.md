@@ -107,7 +107,9 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
    エントリポイントを exec する。fork に失敗すれば `R` は書かれず、親は未起動と判定する
 2. PID 1 は fork の後に `SIGCHLD` をブロックし、`waitpid(-1, WNOHANG)` で回収を回す（namespace の init なので回収の対象は
    コンテナ内の子孫だけ）。シグナルの転送は #512
-3. 子が終われば、その終了コード（シグナル死は `128 + n`）で PID 1 も `process::exit` で終わる
+3. 子が終われば、その終了コード（シグナル死は `128 + n`）で PID 1 も `_exit` で終わる
+4. fork と終了のどちらでも、supervisor から引き継いだ stdout のバッファを flush しない。flush すると満杯の pipe・pty で
+   止まり、端末の付け替え後はホストの出力がコンテナへ流れる（REPAIR-5・SEC-1・#5519）
 
 ### 回収の要約
 

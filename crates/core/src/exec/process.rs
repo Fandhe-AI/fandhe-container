@@ -2801,8 +2801,8 @@ fn run_child(
 /// `--init`（方式 B）の PID 1。exec せずに子を fork し、子が `exec` でエントリポイントを実行する（SUP-8）。
 ///
 /// - 前提: 全段（seccomp・Landlock を含む）を通した後に呼ぶ。init も子と同じ制限の下に残る
-/// - 戻らない: init は `init_reaper::run_as_init` の終了コードで `process::exit` する。`close_range` で閉じた fd の
-///   所有者（段のフック等）を呼び出し元へ戻って drop させない（二重 close になる）
+/// - 戻らない: init は `init_reaper::run_as_init` の終了コードで `_exit` する（stdout を flush しない）。`close_range` で
+///   閉じた fd の所有者（段のフック等）を呼び出し元へ戻って drop させない（二重 close になる）
 /// - エラー: fork までの失敗。子は無く `R` も書かれないので、親は未起動と判定する
 /// - non-dumpable は fork の前に掛ける（子が exec した後のコンテナのコードが init へ ptrace する窓を作らない）
 /// - `report`: 回収の要約の送り先。close-on-exec なので子のエントリポイントへは渡らない
@@ -2816,7 +2816,9 @@ fn fork_init_then(
     // pid namespace を共有する起動（PID 1 でない）でも、子の孤児をこの init へ再親付けさせる。
     sys::set_child_subreaper(true)
         .map_err(|e| ExecError::from_sys(e, STAGE, "prctl(PR_SET_CHILD_SUBREAPER)"))?;
-    let child = sys::fork_single_threaded(
+    // 引き継いだ stdout のバッファを flush しない（満杯の pipe・pty で止まり、端末の付け替え後はホストの出力が
+    // コンテナへ流れる。REPAIR-5・SEC-1）。子は exec するのでバッファを書き出さない。
+    let child = sys::fork_single_threaded_no_flush(
         || match exec() {
             Ok(never) => match never {},
             Err(err) => {
@@ -2827,8 +2829,27 @@ fn fork_init_then(
         EXIT_SETUP_FAILED,
     )
     .map_err(|e| ExecError::from_sys(e, STAGE, "fork"))?;
-    // 子の fork の前に flush 済みで、Rust 側の出力の残りは無い（`exit` が親の出力を二重に書かない）。
-    std::process::exit(super::init_reaper::run_as_init(child, report))
+    // 終了でも引き継いだバッファを flush しない（fork と同じ理由）。
+    sys::exit_without_flush(super::init_reaper::run_as_init(child, report))
+}
+
+/// 結合試験 `tests/init_reaper.rs` 専用: 要約の送り先なしで [`fork_init_then`] を通し、子は `program` を `args` で exec する
+/// （REPAIR-5・SUP-8・#5519）。init は主の子の終わり方で終了し、戻るのは fork までの失敗だけ。
+#[cfg(feature = "exec-test-support")]
+pub fn fork_init_exec_for_test(program: &str, args: &[&str]) -> ExecError {
+    use std::os::unix::process::CommandExt as _;
+    let failed = fork_init_then(None, || {
+        let err = std::process::Command::new(program).args(args).exec();
+        Err(ExecError::new(
+            ErrorCode::NotFound,
+            IsolationStage::Exec,
+            format!("exec failed: {err}"),
+        ))
+    });
+    match failed {
+        Ok(never) => match never {},
+        Err(err) => err,
+    }
 }
 
 /// pivot 前に rootfs へ載せるものの指定（TASK-29 追補・#1715。CORE-1・CORE-5・SEC-1）。

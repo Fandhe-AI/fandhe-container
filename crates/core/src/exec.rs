@@ -250,6 +250,10 @@ pub(crate) use pod_shm::PodShmSetup;
 /// 試験専用の再公開（`oci_runtime::namespace_join` の実機前提試験が本番の複製の関数を直接呼ぶ）。
 #[cfg(test)]
 pub(crate) use pod_shm::clone_from_holder;
+/// 結合試験 `tests/init_reaper.rs` 専用の再公開（REPAIR-5・SUP-8。通常の利用者は呼ばない。詳細は定義側）。
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub use process::fork_init_exec_for_test;
 /// 結合試験 `tests/fork_exec_isolation.rs` 専用の再公開（CORE-5・SEC-1・REPAIR-12。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]

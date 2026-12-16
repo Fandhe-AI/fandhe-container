@@ -8,6 +8,9 @@
 //! - 中間プロセスの終了後、孫の ppid が自プロセスになり、`wait_timeout` が `Exited(7)` を返す
 //! - 対照の無関係な子は、孫の回収の後でも自分の終了コード 9 で回収できる（`waitpid(-1)` で奪っていない）
 //!
+//! 加えて、`--init` の PID 1 が、引き継いだ stdout のバッファを満杯の pipe へ書き出そうとして止まらないことを照合する
+//! （fork と終了の両方。REPAIR-5・SUP-8・#5519）。fork は単一スレッドの呼び出し元を要るので、この独自 `main` に置く。
+//!
 //! subreaper はプロセス全体の属性なので、`harness = false` の単一スレッド `main` で動かす。
 //! root・実コンテナは不要。subreaper 未設定の対照は、init の構成（systemd --user 等が subreaper の場合がある）に
 //! 依存して不安定になるため置かない。
@@ -27,10 +30,17 @@ mod linux {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::num::NonZeroU32;
     use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use fandhe_container_core::exec::{ChildExit, ChildSubreaper, ContainerChild, IsolationStage};
+    use fandhe_container_core::exec::{
+        ChildExit, ChildSubreaper, ContainerChild, IsolationStage, fork_init_exec_for_test,
+    };
+
+    /// init の主の子（`/bin/sh`）の終了コード。init はこれで終わる。
+    const INIT_MAIN_EXIT: i32 = 7;
 
     /// 各待ちの期限（REPAIR-5）。超過したら対象を kill して試験を失敗させる。
     const IO_DEADLINE: Duration = Duration::from_secs(30);
@@ -74,7 +84,11 @@ mod linux {
             intermediate();
             return;
         }
+        if std::env::args().any(|a| a == "--init-full-pipe") {
+            init_with_full_stdout();
+        }
         parent();
+        rep5_5519_init_does_not_flush_into_full_stdout();
         println!("child_subreaper: ok");
     }
 
@@ -180,5 +194,64 @@ mod linux {
 
         // C: 無関係な子は奪われていない。
         assert_eq!(wait_deadline(&mut unrelated, "unrelated").code(), Some(9));
+    }
+
+    /// `--init` の PID 1 の役: 改行なしの出力を stdout のバッファに残し、合図（stdin の 1 バイト）の後に init になる。
+    /// stdout は試験が満杯にした pipe。init は主の子の終了コードで終わり、fork までの失敗なら abort する（flush しない）。
+    fn init_with_full_stdout() -> ! {
+        print!("unflushed");
+        let mut go = [0u8; 1];
+        std::io::stdin().read_exact(&mut go).expect("read go");
+        let err = fork_init_exec_for_test("/bin/sh", &["-c", "exit 7"]);
+        eprintln!("fork_init_exec_for_test failed: {err}");
+        std::process::abort();
+    }
+
+    /// REPAIR-5・SUP-8（#5519）: stdout が読み手の止まった満杯の pipe でも、init は fork と終了で引き継いだバッファを
+    /// 書き出そうとせず、主の子の終了コードで期限内に終わる。修正前は fork 前か終了時の flush で止まり、期限で落ちる。
+    fn rep5_5519_init_does_not_flush_into_full_stdout() {
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut init = Command::new(&exe)
+            .arg("--init-full-pipe")
+            .stdin(Stdio::piped())
+            .stdout(writer.try_clone().expect("dup pipe writer"))
+            .spawn()
+            .expect("spawn init role");
+
+        // pipe を満杯にする。書けた量が 300ms 増えなければ、書き手は満杯で止まっている。
+        let written = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&written);
+        let filler = std::thread::spawn(move || {
+            let chunk = [b'x'; 4096];
+            while writer.write_all(&chunk).is_ok() {
+                counter.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+            }
+        });
+        let fill_deadline = Instant::now() + IO_DEADLINE;
+        let (mut last, mut stable_since) = (0, Instant::now());
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let now = written.load(Ordering::SeqCst);
+            if now != last {
+                (last, stable_since) = (now, Instant::now());
+            } else if now > 0 && stable_since.elapsed() >= Duration::from_millis(300) {
+                break;
+            }
+            if Instant::now() >= fill_deadline {
+                kill_and_reap_bounded(&mut init);
+                panic!("the stdout pipe did not fill within {IO_DEADLINE:?}");
+            }
+        }
+
+        let mut go = init.stdin.take().expect("init stdin");
+        go.write_all(b"g").expect("send go");
+        drop(go);
+        let status = wait_deadline(&mut init, "init with a full stdout pipe");
+        assert_eq!(status.code(), Some(INIT_MAIN_EXIT), "{status}");
+
+        // 読み端を閉じると、満杯で止まっていた書き手は EPIPE で抜ける。
+        drop(reader);
+        filler.join().expect("join filler");
     }
 }

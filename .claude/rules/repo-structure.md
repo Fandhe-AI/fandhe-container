@@ -118,6 +118,7 @@ fandhe-container/
 │   │   ├── image-rootfs-lifetime.md  # イメージ由来 rootfs（core が create_with_image で作ったもの）の所有・delete での削除・失敗時の扱い（#2378・OCI-7・OCI-5）
 │   │   ├── shared-rootfs-overlay.md  # 同じイメージのコンテナ間で展開済みの木を overlay の下位層として共有する設計（見積もり・安全の見直し・unsafe の範囲〔D2 は 2026-12-10 承認〕・採らない案・計測の前提。既定は無効の opt-in。#5395・#4655・OCI-2・CORE-9・SEC-1）
 │   │   ├── exec-without-supervisor.md  # supervisor 不在時（孤児化・再起動後）の exec の方式（起動時の同一性の証跡と re-adopt での pidfd の取り直し）の判断記録（#2688・SUP-4・SUP-6・SUP-8・SEC-1。オーナー承認待ち）
+│   │   ├── init-mechanism.md      # init 相当機構（ゾンビ回収・シグナル転送・孤児の re-adopt / 終了）の方式の比較と採用案（supervisor 内蔵＋自前の最小 init の opt-in。孤児の既定は終了〔supervisor 不在の間は止めない〕。#510・TASK-165・SUP-8。D1〜D4 は 2026-12-16 窓口の決定）
 │   │   ├── mount-propagation.md   # mount の propagation（rslave を受け rshared を受けない理由・事前複製の方式・却下案・rshared の緩和点・残余。#2669・CRI-2・OCI-4・SEC-1）
 │   │   ├── cri-status-rpc.md      # CRI の Status・Version・UpdateRuntimeConfig RPC（#2896 を併記。RuntimeReady・NetworkReady の判定材料と待ちが無い設計・runtime_handlers・features・verbose で info を出さない方針・kubelet / containerd の一次情報・本番で NetworkReady=false になる帰結・死活確認を足さない判断と再評価条件。#2830・#2897・CRI-1・CRI-2・PLUG-1・PLUG-4・REPAIR-3・REPAIR-5）
 │   │   ├── cri-streaming-server.md  # CRI ストリーミングサーバー基盤と URL 発行（POD の PortForward の helper 方式の設計は #3766）（loopback 既定・外部は opt-in・トークン 32 バイト単回使用・TTL 60 秒・接続の上限と期限・SPDY/3.1 は #680〜#682・本番 backend の設計〔Exec の helper と kind 6/7 の再利用・Attach の段階方式・PortForward の NODE / POD。#3752〕。TASK-63.1・#679・#678・CRI-6・REPAIR-5）

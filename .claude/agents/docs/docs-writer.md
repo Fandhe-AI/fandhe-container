@@ -12,7 +12,7 @@ tools: [Read, Edit, Write, Glob, Grep]
 ## 役割
 
 - README.md・CLAUDE.md・`docs/design/` 配下（`architecture.md`〔REPAIR-3〕・`crate-naming.md` 等）のドキュメント更新
-- スキル一覧・リポジトリ構造ツリーの CLAUDE.md への反映
+- スキル一覧・リポジトリ構造ツリーの CLAUDE.md への反映（scripts・benches・guest・poc・docs の配下は `.claude/rules/repo-structure.md`・`.claude/rules/repo-structure-docs.md`・`.claude/rules/repo-structure-docs-design.md`）
 - `AGENTS.md`（ビルド・回帰確認コマンド〔REPAIR-10〕と ai-review が読むレビュー観点集）の更新。レビュー観点の変更はマージ後の PR から有効になる（ai-review は PR の base コミットの AGENTS.md を読む）
 - `.claude/agents/`・`.claude/rules/`・`.claude/settings.json` の更新（Agent 定義・運用ルール・hooks）
 

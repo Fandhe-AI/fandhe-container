@@ -14,7 +14,7 @@ Rust でフルスクラッチ開発する軽量なコンテナ実行基盤の実
 
 「（予定）」は spec のタスク定義に基づく計画上の配置で、まだ存在しない。crate の短縮名は [crate-naming.md](docs/design/crate-naming.md)（TASK-1・REPAIR-1）で確定済み。
 
-scripts・benches・guest・poc・docs の配下の一覧（各ファイルの役割・関係する issue）は [repo-structure](.claude/rules/repo-structure.md) にある（それらのディレクトリのファイルを読む・編集すると読み込まれる）。
+scripts・benches・guest・poc・docs の配下の一覧（各ファイルの役割・関係する issue）は [repo-structure](.claude/rules/repo-structure.md)（docs の配下は [repo-structure-docs](.claude/rules/repo-structure-docs.md)・`docs/design/` の配下は [repo-structure-docs-design](.claude/rules/repo-structure-docs-design.md)）にある（それらのディレクトリのファイルを読む・編集すると読み込まれる）。
 
 ```text
 fandhe-container/
@@ -55,7 +55,7 @@ fandhe-container/
 ├── benches/                       # crate をまたぐベンチ回帰（fandhe-container-benches）
 ├── guest/                         # macOS ゲストのカーネル（kernel/）・subid helper（subid/）のビルド素材
 ├── poc/                           # 製品外の PoC パッケージ（ルート workspace の外）
-├── docs/                          # architecture.md・api/・design/・setup/・verification/・spec/（submodule）
+├── docs/                          # architecture.md・api/・design/・setup/・verification/・rules/・spec/（submodule）
 ├── .github/workflows/             # ai-review・update-external・ci（稼働）/ release（crates.io 公開。Fandhe-AI/actions の crates-release.yml を @latest で呼ぶ。公開対象が無く起動しても失敗する）
 ├── .agents/skills/                # npx skills add の導入実体
 └── .claude/

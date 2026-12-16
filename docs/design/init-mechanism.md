@@ -122,7 +122,11 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
   結合試験 `crates/core/tests/init_reaper.rs` で照合する）。閉じた fd の所有者を drop させないよう、init は呼び出し元へ戻らない
 - **同じ制限を掛ける**: 全段の後に fork するので、init にも子と同じ seccomp / Landlock が掛かる
 - **fork の前に掛ける**: `PR_SET_DUMPABLE` を 0 にするのと `PR_SET_CHILD_SUBREAPER` は fork の前に掛ける。子の exec 後に
-  コンテナのコードが init へ届く窓を作らず、pid namespace を共有する起動（init が PID 1 でない）でも孤児を init へ寄せる
+  コンテナのコードが init へ届く窓を作らない
+- **新しい pid ns に限る**: 既存の pid ns へ参加する起動（pod の共有・TARGET）では init が PID 1 にならず、init の終了後も
+  子孫が残る。launch が fork の前に `InvalidArgument` で断る
+- **端末つき起動**: pty の master の送信と slave の付け替えは fork の前に PID 1 で済ませる。受信側は送り手を PID 1 と
+  照合し、子は master を継承せず slave の fd 0〜2 だけを持つ（CRI-6・SEC-1）
 
 ### B の帰結
 

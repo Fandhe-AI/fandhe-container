@@ -2759,14 +2759,40 @@ fn run_child(
                 }
             };
             let pivot_mnt_id = report.new_root_mnt_id;
-            let exec = move || {
-                exec_entrypoint_verified_reporting(pivot_mnt_id, entry, nulling, status, terminal)
-            };
-            if init_process {
-                fork_init_then(exec)
-            } else {
-                exec()
+            if !init_process {
+                return exec_entrypoint_verified_reporting(
+                    pivot_mnt_id,
+                    entry,
+                    nulling,
+                    status,
+                    terminal,
+                );
             }
+            // --init の端末つき起動: 受信側は master の送り手を PID 1 と照合するため、送信と slave の付け替えを
+            // fork の前に PID 1 で済ませる。子は master を継承せず、付け替え後の fd 0〜2 だけを持つ（CRI-6・SEC-1）。
+            let nulling = match terminal {
+                None => nulling,
+                Some((sender, init)) => {
+                    let attached = verify_pivot_root(pivot_mnt_id)
+                        .map_err(|e| (ExecPhaseStep::VerifyRoot, Box::new(e)))
+                        .and_then(|()| {
+                            attach_launch_pty(sender, init)
+                                .map_err(|e| (ExecPhaseStep::Pty, Box::new(e)))
+                        });
+                    match attached {
+                        Ok(n) => n,
+                        Err((step, err)) => {
+                            if let Some(status) = status {
+                                report_exec_failure_best_effort(status, step, &err);
+                            }
+                            return Err(*err);
+                        }
+                    }
+                }
+            };
+            fork_init_then(move || {
+                exec_entrypoint_verified_reporting(pivot_mnt_id, entry, nulling, status, None)
+            })
         },
     )
 }

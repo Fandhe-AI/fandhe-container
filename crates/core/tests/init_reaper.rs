@@ -94,6 +94,14 @@ fn state(pid: u32) -> Option<char> {
     stat.rsplit_once(") ")?.1.chars().next()
 }
 
+/// `/proc/<pid>/status` の `PPid`。プロセスが無ければ `None`。
+fn parent(pid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("PPid:")?.trim().parse().ok())
+}
+
 /// `pid` の状態が `want`（`None` は消えた）になるまで、10 秒の期限で待つ。
 fn wait_state(pid: u32, want: Option<char>) {
     let until = Instant::now() + Duration::from_secs(10);
@@ -193,6 +201,10 @@ fn fds_above_stdio() -> Vec<u32> {
     reason = "子の回収は試験対象の waitpid(-1) のループが行う"
 )]
 fn init_closes_fds_and_reaps() {
+    let me = std::process::id();
+    // 孫を起こす前に subreaper にする（子が居ないので no_child で返る）。孤児が外の init へ行くと、外が回収しても通ってしまう。
+    let no_child = reap_as_init_for_test(me, Duration::ZERO).unwrap_err();
+    assert!(no_child.contains(r#""outcome":"no_child","#), "{no_child}");
     let held = fs::File::open(std::env::current_exe().expect("current_exe")).expect("open");
     let mut mid = self_as(INIT_TEST_NAME, "mid")
         .stdin(Stdio::piped())
@@ -212,6 +224,8 @@ fn init_closes_fds_and_reaps() {
         .and_then(|p| p.parse().ok())
         .unwrap_or_else(|| panic!("orphan pid not printed: {printed}"));
     wait_state(mid.id(), Some('Z'));
+    // 孤児の親は自分。以降に孤児が消えれば、回収したのは自分の回収ループに限られる。
+    assert_eq!(parent(orphan), Some(me));
     let mut main = self_as(INIT_TEST_NAME, "main")
         .stdin(Stdio::piped())
         .spawn()
@@ -227,7 +241,7 @@ fn init_closes_fds_and_reaps() {
     assert_eq!(after.len(), 1, "{after:?}");
     std::mem::forget((held, orphan_in, main_in));
     // 主の子の後に終わった孤児も回収し切ると子は残らない。
-    let rest = reap_as_init_for_test(std::process::id(), Duration::from_secs(10)).unwrap_err();
+    let rest = reap_as_init_for_test(me, Duration::from_secs(10)).unwrap_err();
     assert!(rest.contains(r#""outcome":"no_child","#), "{rest}");
     assert_eq!(state(orphan), None);
     assert_eq!(state(mid.id()), None);

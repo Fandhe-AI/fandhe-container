@@ -1771,6 +1771,20 @@ impl Inner {
                 "stdin pipe cannot be combined with a terminal; write to the pty master instead",
             ));
         }
+        // `--init` は新しい pid ns の PID 1 であることに頼る（init の終了でカーネルが残りの子孫を止める）。既存の pid ns
+        // （TARGET・pod の共有）へ参加すると PID 1 にならず、init の終了後も子孫が残るため fork の前に断る（SUP-8・SEC-1）。
+        #[cfg(target_os = "linux")]
+        if options.init()
+            && spec
+                .namespace_join()
+                .and_then(|j| j.pid_identity())
+                .is_some()
+        {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "init cannot be combined with joining an existing pid namespace",
+            ));
+        }
         // ID 写像の holder は fork でメモリを継承し dumpable になるため、呼び出し元のメモリにある注入内容は拒否する(#2628)。
         refuse_inject_with_subordinate(self.privilege, options)?;
         // 実効の tmpfs 集合を 1 回だけ確定する(Landlock の暗黙規則・利用者 tmpfs・bind との重なりの検査・子へ渡す集合は、
@@ -5922,6 +5936,33 @@ mod tests {
             let err = l.launch(&spec, Duration::from_secs(1)).err().expect(name);
             assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{name}");
             assert_eq!(err.message(), message, "{name}");
+            assert!(!ev.lock().unwrap().iter().any(|e| e.starts_with("spawn")));
+        }
+        let _ = live.kill();
+        let _ = live.wait();
+    }
+
+    /// SUP-8・SEC-1: `--init` と既存の pid ns への参加（pod の共有・TARGET）の併用は spawn の前に `InvalidArgument`。
+    #[test]
+    fn sup8_511_init_with_joined_pid_namespace_is_refused_before_spawn() {
+        let (mut live, live_fd) = pid_target_child(false);
+        let join =
+            || super::super::NamespaceJoin::for_test_with_pid(null_fd(), null_fd(), null_fd());
+        let base = || options_with(&[], true, &[], LaunchIpcMode::Private).with_init(true);
+        let target = super::super::PinnedPidTarget::for_test(live_fd, null_fd(), null_identity());
+        for (name, options) in [("pod", base()), ("target", base().with_pid_target(target))] {
+            let spec =
+                spec_for("init-pid-join", serde_json::json!({})).with_namespace_join(Some(join()));
+            let ev = events();
+            let mut l = launcher(FakeOps::new(&ev), rootless(), None);
+            l.inner.launch_options = Some(options);
+            let err = l.launch(&spec, Duration::from_secs(1)).err().expect(name);
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{name}");
+            assert_eq!(
+                err.message(),
+                "init cannot be combined with joining an existing pid namespace",
+                "{name}"
+            );
             assert!(!ev.lock().unwrap().iter().any(|e| e.starts_with("spawn")));
         }
         let _ = live.kill();

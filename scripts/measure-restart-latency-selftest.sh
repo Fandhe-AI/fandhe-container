@@ -420,18 +420,16 @@ if run_case normal 0 normal "200000 101000 102000 103000 104000 105000" --trials
   if grep -qF "$root" "$o"; then fail "normal: output contains a path"; else pass "normal: output has no paths"; fi
 fi
 
-# --- observed 系列の具体値: 時間制御入力（kill 検知後の待ち 0.1〜0.3 秒）で下限が決まる。warmup 3 秒は除外される ---
-# observed >= バックオフ 100ms + delay。実時計の上限は runner の負荷で伸びるため見ない（集計の論理と下限だけを照合する）。
-# 例外は warmup の除外: 試行（名目 200〜400ms）と warmup（>= 3100ms）を 3000ms で分ける（負荷で 2.6 秒伸びるまで揺れない）。
-STUB_DELAY="3 0.1 0.15 0.2 0.25 0.3"
+# --- observed 系列の下限: 時間制御入力（kill 検知後の待ち 0.1〜0.3 秒）で下限が決まる ---
+# observed >= バックオフ 100ms + delay。実時計の上限は runner の負荷で伸びるので見ない。数値の正しさ（上限を含む）と
+# warmup の除外は、下の observed_fake（注入した時計で決まった値）で照合する。
+STUB_DELAY="0.8 0.1 0.15 0.2 0.25 0.3"
 if run_case observed_vals 0 normal "109000 101000 102000 103000 104000 105000" --trials 5 --warmup 1 --timeout 20; then
   o="${root}/observed_vals.out"
   jq_eq observed_vals "$o" '.observed.samples' '5'
   # shellcheck disable=SC2016 # jq の変数（シェル展開させない）
-  jq_eq observed_vals "$o" '(.observed.values | sort) as $v | [$v[0] >= 200, $v[1] >= 250, $v[2] >= 300, $v[3] >= 350, $v[4] >= 400, $v[4] < 3000]' '[true,true,true,true,true,true]'
-  # 集計の論理: values は昇順・中央値は 3 番目・p95（ceil(5*95/100)-1）は 5 番目・min / max は両端。
-  # shellcheck disable=SC2016 # jq の変数（シェル展開させない）
-  jq_eq observed_vals "$o" '.observed as $o | [$o.values == ($o.values | sort), $o.median == $o.values[2], $o.p95 == $o.values[4], $o.min == $o.values[0], $o.max == $o.values[4]]' '[true,true,true,true,true]'
+  jq_eq observed_vals "$o" '(.observed.values | sort) as $v | [$v[0] >= 200, $v[1] >= 250, $v[2] >= 300, $v[3] >= 350, $v[4] >= 400]' '[true,true,true,true,true]'
+  jq_eq observed_vals "$o" '[.observed.median >= 300, .observed.p95 >= 400, .observed.min >= 200]' '[true,true,true]'
 fi
 STUB_DELAY=""
 
@@ -460,6 +458,31 @@ for step in 1000000 -1000000; do
   if grep -qF "clock changed during trial 1" "${root}/clock_step_${step}.err"; then pass "clock_step_${step}: reported"; else fail "clock_step_${step}: message missing"; fi
   if [ -s "${root}/clock_step_${step}.out" ]; then fail "clock_step_${step}: result published"; else pass "clock_step_${step}: no result published"; fi
 done
+
+# --- observed 系列の具体値: 試行ループの時計を決まった値に差し替え、集計を具体の数値で照合する（実時計に頼らない）---
+# 試行 i の now_us は w0・t0 が基準値、t1・w1 が基準値 + FAKE_D_US の i 番目。up_cs は w0 から w1 の間だけ
+# 直前の now_us から導き、壁時計と単調時計の照合を通す（ループの外は実時計のまま）。warmup は 9000ms で除外を見る。
+cat >"${root}/fake_clock.bash" <<'FAKE'
+FAKE_K=0
+read -r -a FAKE_D <<<"$FAKE_D_US"
+now_us() {
+  local i=$((FAKE_K / 4)) p=$((FAKE_K % 4))
+  FAKE_K=$((FAKE_K + 1))
+  REPLY_US=$((1000000000000 + i * 100000000))
+  [ "$p" -lt 2 ] || REPLY_US=$((REPLY_US + FAKE_D[i]))
+}
+up_cs() {
+  if [ $((FAKE_K % 4)) -ne 0 ]; then REPLY_CS=$((REPLY_US / 10000)); return; fi
+  local up; read -r up _ </proc/uptime; up="${up/[.,]/}"; REPLY_CS=$((10#$up))
+}
+FAKE
+BASH_ENV="${root}/clock.bash" CLOCK_AT='vals=()' CLOCK_DO=". '${root}/fake_clock.bash'" CLOCK_LOG="${root}/observed_fake.hit" \
+  FAKE_D_US="9000000 303000 201000 405000 252000 354000" \
+  run_case observed_fake 0 normal "109000 101000 102000 103000 104000 105000" --trials 5 --warmup 1 --timeout 20 || true
+if [ -s "${root}/observed_fake.hit" ]; then pass "observed_fake: injected"; else fail "observed_fake: not injected"; fi
+o="${root}/observed_fake.out"
+jq_eq observed_fake "$o" '.observed | [.samples, .values, .median, .p95, .min, .max, .mean]' '[5,[201,252,303,354,405],303,405,201,405,303]'
+jq_eq observed_fake "$o" '.observed_minus_backoff | [.samples, .median, .p95, .min, .max]' '[5,203,305,101,305]'
 
 # state.json の pid が launcher の孫プロセスでも同一性確認が成立する（祖先の起動時刻と取り違えない）
 run_case deep 0 deep "101000 101000" --trials 2 --warmup 0 --timeout 10 || true

@@ -1799,6 +1799,15 @@ impl Relauncher for LauncherRelauncher {
         // 単一スレッドで launch する区間。stderr の専用スレッドは最後に止める（上の quiesce の報告が stderr へ出るため）。
         // ガードは launch の戻りで（成否・早期 return を問わず）stderr を再開する。
         let _resume = if self.single_thread {
+            // 起動時の孤児の走査のスレッドも終わらせてから launch する（D3・SUP-8）。
+            if !crate::init::join_startup_scan(
+                remaining_now().min(crate::init::STARTUP_SCAN_JOIN_LIMIT),
+            ) {
+                return Err(TraitError::new(
+                    ErrorCode::Timeout,
+                    "the startup orphan scan did not finish before relaunch",
+                ));
+            }
             let remaining =
                 deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
             crate::stderr_sink::quiesce_stderr(remaining.min(crate::thread_settle::SETTLE_LIMIT))

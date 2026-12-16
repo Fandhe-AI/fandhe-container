@@ -15,7 +15,7 @@ TASK-165.1・#510・SUP-8・SUP-5・SUP-9・CORE-1・SEC-1・PoC-17（発見事�
 | シグナル | `kill` / `stop` は制御チャネルで supervisor へ渡し、supervisor が PID 1 へ送る。転送の層は無い | `crates/supervisor/src/control/target.rs` |
 | 猶予停止 | 明示 stop の意図の記録は済み（#2568）。stop-signal → 猶予 → 最後の手段（既定 SIGKILL）の部品 `stop_with_grace` は済み（#517）。CLI の stop への写像は無い | `crates/supervisor/src/restart.rs`・`crates/cli/src/commands/stop_delete.rs`（#1545） |
 | 再開の判定 | 純粋関数 `evaluate_resume` は済み。呼ぶ側（re-adopt 本体）は無い | `crates/supervisor/src/restart.rs` |
-| 孤児の検知・終了 | 判定 `detect_orphan`（#513）と終了 `terminate_orphan`（#514）は済み。CLI の `stop` が制御チャネルに届かないときに終了を呼ぶ。supervisor の起動時の走査への配線と re-adopt（#5508）は無い | `crates/supervisor/src/init.rs`・`crates/cli/src/commands/stop_delete.rs` |
+| 孤児の検知・終了 | 判定 `detect_orphan`（#513）と終了 `terminate_orphan`（#514）は済み。CLI の `stop` が制御チャネルに届かないときに終了を呼ぶ。supervisor の起動時の走査は、最初の監視権の取得（`supervisor_pid` の記録）の後に専用スレッドで回す（#5510。start の報告と監視を待たせない。期限 2 秒）。re-adopt（#5508）は無い | `crates/supervisor/src/init.rs`・`crates/cli/src/commands/stop_delete.rs` |
 | 孤児の間の exec | 拒否を保つ。pidfd の取り直しの方式は判断待ち | `docs/design/exec-without-supervisor.md`（#2688） |
 
 ## 方式を縛るカーネルの事実

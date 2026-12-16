@@ -167,8 +167,7 @@ pub struct OrphanScanReport {
 /// - 対象: `supervisor_pid` が残る記録のうち `own`（自分が監視するコンテナ）以外。各件は [`terminate_orphan`]
 ///   （[`OrphanTrigger::StartupScan`]）で、判定できないものは止めない
 /// - 1 件の失敗で止めず、件数と所要時間を 1 行 1 JSON で stderr へ出す。一覧の失敗・期限切れは `Err` で、それまでの件数も返す
-/// - スレッドは作らない（呼び出し元は restart の再 launch の単一スレッドの前提を持つ）
-/// - 未配線: supervisor の起動経路からはまだ呼ばない（監視権の記録の後に回す配線は #5510。REPAIR-3）
+/// - 呼び出し元のスレッドで回す。supervisor は監視権の取得の後に専用スレッドで回す（`arm_startup_scan`）
 pub fn scan_orphans(
     store: &dyn StateStore,
     state_root: &Path,
@@ -313,6 +312,84 @@ fn settle_absent(before: &StateRecord, after: &StateRecord) -> Result<OrphanChec
         Some(supervisor_pid) => Ok(OrphanCheck::Orphaned { supervisor_pid }),
         None => Ok(OrphanCheck::NotSupervised),
     }
+}
+
+/// 起動時の走査のスレッドの終わりを待つ上限（走査の期限 [`SCAN_BUDGET`] に、期限の確認の後の 1 件ぶんの余裕を足す）。
+pub(crate) const STARTUP_SCAN_JOIN_LIMIT: Duration =
+    SCAN_BUDGET.saturating_add(Duration::from_secs(1));
+
+/// 起動時の走査の受け渡し（入口が arm → 監視権の取得の後に start → 再 launch・終了の前に join）。
+enum StartupScan {
+    Idle,
+    Armed(ContainerId, Box<dyn FnOnce() + Send>),
+    Running(std::thread::JoinHandle<()>),
+}
+
+static STARTUP_SCAN: std::sync::Mutex<StartupScan> = std::sync::Mutex::new(StartupScan::Idle);
+
+fn startup_scan() -> std::sync::MutexGuard<'static, StartupScan> {
+    STARTUP_SCAN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 起動時の走査（`task`）を、`own` の監視権の取得の後に専用スレッドで 1 回だけ回すよう預ける（D3・SUP-8）。
+///
+/// - `supervisor_pid` の記録の前に走査すると、その間に SIGKILL されたとき記録が残らず孤児と判定できないため後に回す
+/// - スレッドは restart の再 launch（`Threads: 1` が要る）と supervisor の終了の前に [`join_startup_scan`] で待つ
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn arm_startup_scan(own: ContainerId, task: Box<dyn FnOnce() + Send>) {
+    *startup_scan() = StartupScan::Armed(own, task);
+}
+
+/// `id` の監視権を取った直後に呼ぶ。`id` で預けた走査があればスレッドを起こす（無ければ・2 回目以降は何もしない）。
+/// 起こせなければ 1 行 1 JSON で報告し、監視は続ける（走査は次の起動か CLI の `stop` が補う）。
+pub(crate) fn start_startup_scan(id: &ContainerId) {
+    let mut slot = startup_scan();
+    *slot = match std::mem::replace(&mut *slot, StartupScan::Idle) {
+        StartupScan::Armed(own, task) if own == *id => match std::thread::Builder::new()
+            .name("fandhe-orphan-scan".into())
+            .spawn(task)
+        {
+            Ok(handle) => StartupScan::Running(handle),
+            Err(_) => {
+                let e = TraitError::new(ErrorCode::Internal, "spawn failed");
+                emit(&log_line("startup_scan", Err(&e), Duration::ZERO));
+                StartupScan::Idle
+            }
+        },
+        other => other,
+    };
+}
+
+/// 起動時の走査のスレッドの終わりを `limit` まで待つ。起こしていなければすぐ `true`。
+/// 期限内に終わらなければ `false`（スレッドは残し、次の呼び出しで待てる）。panic は 1 行 1 JSON で報告して `true`。
+pub(crate) fn join_startup_scan(limit: Duration) -> bool {
+    let started = Instant::now();
+    let handle = {
+        let mut slot = startup_scan();
+        match std::mem::replace(&mut *slot, StartupScan::Idle) {
+            StartupScan::Running(handle) => handle,
+            other => {
+                *slot = other;
+                return true;
+            }
+        }
+    };
+    while !handle.is_finished() {
+        if started.elapsed() >= limit {
+            *startup_scan() = StartupScan::Running(handle);
+            let e = TraitError::new(ErrorCode::Timeout, "join timed out");
+            emit(&log_line("startup_scan", Err(&e), started.elapsed()));
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if handle.join().is_err() {
+        let e = TraitError::new(ErrorCode::Internal, "panicked");
+        emit(&log_line("startup_scan", Err(&e), started.elapsed()));
+    }
+    true
 }
 
 #[cfg(test)]

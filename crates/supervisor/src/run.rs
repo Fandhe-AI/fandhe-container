@@ -620,6 +620,9 @@ fn monitor_after_claim(
         };
     }
 
+    // 起動時の孤児の走査は監視権の記録の後に別スレッドで回す（入口が預けたときだけ。D3・SUP-8）。
+    crate::init::start_startup_scan(state.id());
+
     // 周期実行の起動。起動できなくても監視は続け、`Unhealthy` を記録して補う（healthcheck の不調でコンテナを止めない。
     // `Healthy` を装わない fail-closed）。
     let mut worker: Option<HealthWorker> = None;
@@ -1415,6 +1418,42 @@ mod tests {
         assert_eq!(record.status().pid(), Some(pid(42)));
         assert_eq!(record.supervisor_pid(), None);
         assert_eq!(p.waits(), 0);
+    }
+
+    /// SUP-8・D3（#5510）: 預けた起動時の走査は、監視権の取得（`supervisor_pid` の記録）の後に別スレッドで起き、
+    /// 監視を止めずに走り、終わりを待てる。ID は他の試験と分ける（預け先はプロセスで 1 つ）。
+    #[test]
+    fn sup8_5510_startup_scan_runs_after_claim_without_blocking_monitor() {
+        let id = ContainerId::new("scan5510").unwrap();
+        let store = store_with(
+            ContainerStatus::running(id.clone(), Some(pid(42))),
+            SupervisionState::default(),
+            0,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let seen = Arc::clone(&store);
+        crate::init::arm_startup_scan(
+            id.clone(),
+            Box::new(move || {
+                let _ = tx.send(seen.rec.lock().unwrap().supervisor_pid());
+            }),
+        );
+        let mut s = SupervisedState::attach(store.clone(), id).unwrap();
+        let p = FakeProc::alive();
+        let stop = StopToken::new();
+        std::thread::scope(|scope| {
+            let monitored = scope.spawn(|| monitor(&mut s, &p, &MonitorConfig::default(), &stop));
+            // 監視が回っている間に走査が記録を見る（監視が待たないので、戻る前に届く）。
+            let recorded = rx.recv_timeout(Duration::from_secs(10));
+            stop.request_stop();
+            assert_eq!(recorded, Ok(Some(pid(std::process::id()))));
+            let out = monitored.join().unwrap().unwrap();
+            assert!(
+                matches!(out, MonitorOutcome::StopRequested { .. }),
+                "{out:?}"
+            );
+        });
+        assert!(crate::init::join_startup_scan(Duration::from_secs(10)));
     }
 
     /// TASK-157.4: Created / Stopped / pid 不一致は FailedPrecondition で wait は呼ばれない。

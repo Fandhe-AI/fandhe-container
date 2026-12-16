@@ -1,18 +1,22 @@
 //! init（PID 1）の回収の要約をホスト側へ渡す 1 行の形式と、その読み書き（SUP-8・REPAIR-4・TASK-165.2）。
 //!
 //! - init はコンテナの stdout / stderr に書かないので、要約は専用の通り道（[`report_channel`]）へ 1 行だけ送る
-//! - 行: `I <outcome> <others> <elapsed_us> <errno|->` と LF。ホストは init の回収の後に期限つきで読む
+//! - 行: `I <outcome> <others> <elapsed_us> <errno|->` と LF。ホストは init の回収の後に、init の端が閉じる（EOF）まで
+//!   期限つきで読み、全体がこの 1 行ちょうどのときだけ受ける
 //! - 信頼境界: init はコンテナの制限下で動くので、読んだ行は untrusted。上限を超える行・知らない形・正準でない
 //!   数字は拒否し、届かなかった場合も含めて 1 行の構造化ログに残す（fail-closed）
 //! - スタブ（REPAIR-3）: init・launch への配線（端の受け渡しと `close_range` の例外）はまだ無い（#5512 が使う）
 
+use std::io::Read as _;
 use std::os::fd::{AsFd as _, OwnedFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::init_reaper::{ReapFailure, ReapFailureKind, Reaped};
-use super::launch_status::{PrePivotStatusError, read_line_bounded};
 use super::{ExecError, IsolationStage};
 use crate::sys::{self, SysError};
+
+/// [`read_report`] の期限の上限。
+const READ_WITHIN_MAX: Duration = Duration::from_secs(600);
 
 /// 1 行の上限（LF を含む）。最長の `I unsupported <u32::MAX> <u64::MAX> <i32::MAX>` と LF でも 58 バイト。
 #[cfg_attr(
@@ -147,26 +151,27 @@ impl ReapSummary {
     }
 }
 
-/// 要約の通り道を作る。戻り値は `(ホストの端, init の端)`（`AF_UNIX` の `SOCK_SEQPACKET`。close-on-exec・fd 3 以上）。
+/// 要約の通り道を作る。戻り値は `(ホストの端, init の端)`（`AF_UNIX` の `SOCK_STREAM`。close-on-exec・fd 3 以上）。
 ///
 /// - pipe でなく socket にするのは、init の送信で `SIGPIPE` を出さないため（PID 1 は `SIGPIPE` を既定に戻していることがある）
+/// - stream にするのは、`read` の 0 を EOF だけにするため（`SOCK_SEQPACKET` は長さ 0 のパケットと EOF を区別できない）
 /// - 前提: ホストは fork の後に init の端を閉じる（持ち続けると、init が送らずに死んでも EOF を観測できない）
 #[cfg_attr(
     not(any(test, feature = "exec-test-support")),
     allow(dead_code, reason = "init と launch への配線は #5512")
 )]
 pub(crate) fn report_channel() -> Result<(std::fs::File, OwnedFd), ExecError> {
-    let (host, init) = sys::seccomp_notify::unix_seqpacket_pair().map_err(|e| {
-        ExecError::from_sys(
-            e,
+    let (host, init) = std::os::unix::net::UnixStream::pair().map_err(|e| {
+        ExecError::from_io(
+            &e,
             IsolationStage::Spawn,
             "create the init report socketpair",
         )
     })?;
-    let host = super::process::keep_above_stdio(host)?;
+    let host = super::process::keep_above_stdio(OwnedFd::from(host))?;
     Ok((
         std::fs::File::from(host),
-        super::process::keep_above_stdio(init)?,
+        super::process::keep_above_stdio(OwnedFd::from(init))?,
     ))
 }
 
@@ -185,7 +190,7 @@ pub(crate) fn write_report(
     let line = ReapSummary::of(result).encode();
     match sys::send_nonblocking_unix(chan.as_fd(), line.as_bytes())? {
         n if n == line.len() => Ok(()),
-        // `SOCK_SEQPACKET` は 1 回の送信を分割しないので通常は来ない。
+        // 空の送信バッファへの 1 行（64 バイト未満）は分割されないので通常は来ない。
         _ => Err(SysError::Os(sys::EAGAIN)),
     }
 }
@@ -202,7 +207,7 @@ pub(crate) enum HostReport {
     Missing,
     /// 期限内に行が完成しなかった（REPAIR-5）。
     Timeout,
-    /// 形式違反・上限超過・途中で切れた行・行の後ろの余分なバイト。
+    /// 形式違反・上限超過・途中で切れた行・EOF までに届いた行の後ろの余り。
     Malformed,
     /// poll / read の失敗。
     Io,
@@ -230,26 +235,46 @@ impl HostReport {
 
 /// ホスト側: [`report_channel`] のホストの端 `chan` から init の要約を `within` の期限で読む。
 ///
-/// - 前提: init を回収した後に呼ぶ（生きている間は行がまだ無く、`Timeout` になり得る）
+/// - 前提: init を回収した後に呼ぶ（init の端が閉じるまで待つので、生きている間は `Timeout` になる）
+/// - 受けるのは EOF までの全体が 1 行ちょうどのときだけ。期限（上限 [`READ_WITHIN_MAX`]）は全体で 1 つ
 /// - 戻り値: 失敗も [`HostReport`] の値で返す。記録は呼び出し側が [`HostReport::log_line`] で残す
 #[cfg_attr(
     not(any(test, feature = "exec-test-support")),
     allow(dead_code, reason = "init と launch への配線は #5512")
 )]
 pub(crate) fn read_report(chan: &std::fs::File, within: Duration) -> HostReport {
-    match read_line_bounded::<LINE_MAX>(chan, within) {
-        Ok((buf, end)) => buf
-            .get(..end)
-            .and_then(ReapSummary::decode)
-            .map_or(HostReport::Malformed, HostReport::Reported),
-        Err(PrePivotStatusError::ClosedBeforeReport) => HostReport::Missing,
-        Err(PrePivotStatusError::Timeout) => HostReport::Timeout,
-        Err(
-            PrePivotStatusError::Truncated
-            | PrePivotStatusError::TooLong
-            | PrePivotStatusError::Malformed,
-        ) => HostReport::Malformed,
-        Err(PrePivotStatusError::Io) => HostReport::Io,
+    let deadline = Instant::now() + within.min(READ_WITHIN_MAX);
+    // 1 バイト余分に持ち、上限ちょうどの行と上限超過を区別する。
+    let mut buf = [0u8; LINE_MAX + 1];
+    let mut filled = 0usize;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let millis = i32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+        match sys::poll_readable(chan.as_fd(), millis) {
+            Ok(true) => {}
+            Ok(false) if Instant::now() >= deadline => return HostReport::Timeout,
+            Ok(false) => continue,
+            Err(SysError::Os(e)) if e == sys::EINTR => continue,
+            Err(_) => return HostReport::Io,
+        }
+        let Some(rest) = buf.get_mut(filled..) else {
+            return HostReport::Malformed;
+        };
+        match (&mut &*chan).read(rest) {
+            Ok(0) if filled == 0 => return HostReport::Missing,
+            Ok(0) => {
+                return buf
+                    .get(..filled)
+                    .and_then(ReapSummary::decode)
+                    .map_or(HostReport::Malformed, HostReport::Reported);
+            }
+            Ok(n) => filled = filled.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return HostReport::Io,
+        }
+        if filled > LINE_MAX {
+            return HostReport::Malformed;
+        }
     }
 }
 
@@ -363,7 +388,7 @@ mod tests {
         assert_eq!(ReapSummary::decode(b"I ok 2 \xff -\n"), None);
     }
 
-    /// REPAIR-5（#5516）: 期限内に行が完成しなければ `Timeout`、切れた行・上限超過・2 行目は `Malformed`。
+    /// REPAIR-5（#5516）: 期限内に EOF が来なければ `Timeout`、切れた行・上限超過・2 行目は `Malformed`。
     /// 届いた・届かなかった場合の記録の 1 行は結合試験 `tests/init_report.rs` が照合する。
     #[test]
     fn repair5_5516_host_read_is_bounded() {
@@ -377,7 +402,7 @@ mod tests {
         let malformed: [&[u8]; 3] = [
             b"I ok 2",
             b"I ok 2 1500 -\nI ok 2 1500 -\n",
-            &[b'1'; LINE_MAX],
+            &[b'1'; LINE_MAX + 1],
         ];
         for bytes in malformed {
             let (host, mut init) = chan();
@@ -386,6 +411,49 @@ mod tests {
             let got = read_report(&host, Duration::from_secs(5));
             assert_eq!(got, HostReport::Malformed, "{bytes:?}");
         }
+    }
+
+    /// SUP-8（#5516）: 要約は init の端が閉じるまでの全体で 1 行ちょうど。正しい行の後に別の送信で届いた余りは
+    /// `Malformed`、閉じないまま期限が来たら正しい行が届いていても `Timeout`（後続を確かめずに受けない）。
+    #[test]
+    fn sup8_5516_host_rejects_data_after_the_line() {
+        let (host, init) = report_channel().expect("channel");
+        let mut init = std::fs::File::from(init);
+        init.write_all(b"I ok 2 1500 -\n").expect("send");
+        init.write_all(b"x").expect("send");
+        drop(init);
+        assert_eq!(
+            read_report(&host, Duration::from_secs(5)),
+            HostReport::Malformed
+        );
+
+        // 上限を超える余りが続く行（読み手のバッファで切れる長さ）も、行の前半だけで受けない。
+        let (host, init) = report_channel().expect("channel");
+        let mut init = std::fs::File::from(init);
+        init.write_all(b"I ok 2 1500 -\n").expect("send");
+        init.write_all(&[b'x'; LINE_MAX]).expect("send");
+        drop(init);
+        assert_eq!(
+            read_report(&host, Duration::from_secs(5)),
+            HostReport::Malformed
+        );
+
+        // 1 行が送信の境目で分かれても、EOF までの全体が 1 行ちょうどなら受ける。
+        let (host, init) = report_channel().expect("channel");
+        let mut init = std::fs::File::from(init);
+        init.write_all(b"I ok 2").expect("send");
+        init.write_all(b" 1500 -\n").expect("send");
+        drop(init);
+        assert_eq!(
+            read_report(&host, Duration::from_secs(5)).log_line(),
+            r#"{"event":"init_reap","outcome":"ok","others":2,"elapsed_us":1500,"errno":null}"#
+        );
+
+        let (host, init) = report_channel().expect("channel");
+        let mut init = std::fs::File::from(init);
+        init.write_all(b"I ok 2 1500 -\n").expect("send");
+        let got = read_report(&host, Duration::from_millis(50));
+        assert_eq!(got, HostReport::Timeout);
     }
 
     /// SUP-8（#5516）: ホストの端が閉じていれば、init の送信は待たずに `EPIPE` を返す。

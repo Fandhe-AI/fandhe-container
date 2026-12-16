@@ -92,7 +92,8 @@ mod linux {
             init_with_waiting_main();
         }
         if std::env::args().any(|a| a == "--wait-stdin") {
-            // 主の子: SIGTERM のハンドラを持たず、stdin の EOF（試験が書き端を閉じる）まで待つ。
+            // 主の子: SIGTERM のハンドラを持たず、起動を 1 行知らせて stdin の EOF（試験が書き端を閉じる）まで待つ。
+            println!("main ready");
             let _ = std::io::stdin().read_to_end(&mut Vec::new());
             std::process::exit(0);
         }
@@ -225,38 +226,67 @@ mod linux {
         std::process::abort();
     }
 
-    /// `/proc/<pid>/status` の `SigBlk`（ブロック中のシグナルのビット列）。読めなければ `None`。
-    fn blocked_signals(pid: u32) -> Option<u64> {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        let hex = status.lines().find_map(|l| l.strip_prefix("SigBlk:"))?;
-        u64::from_str_radix(hex.trim(), 16).ok()
+    /// init がシグナルをブロック済みか（`/proc/<pid>/status`）。主の子の起動を見た後に呼ぶ。
+    ///
+    /// - `SigBlk` に SIGTERM が立つ: 回収ループの待ちの外でブロック中
+    /// - `State` が `S`: 待ちの中。`rt_sigtimedwait` の間はカーネルが待つ集合を `SigBlk` から外して見せる（保留は続く）。
+    ///   fork の後の init がブロックより前に眠る呼び出しは無いので、主の子の起動後の `S` は待ちの中に限る
+    fn init_is_waiting(pid: u32) -> bool {
+        const SIGTERM_BIT: u64 = 1 << 14;
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            return false;
+        };
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(str::trim)
+        };
+        let blocked = field("SigBlk:")
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .is_some_and(|b| b & SIGTERM_BIT != 0);
+        blocked || field("State:").is_some_and(|st| st.starts_with('S'))
     }
 
     /// SUP-8（#512）: init が受けた SIGTERM は、ハンドラの無い主の子へ届き、init は `128 + 15` で終わる。
     /// SIGTERM を送るのは init がブロックした後（ブロック前のものは init 自身を止める）。転送が無ければ、init は
-    /// SIGTERM をブロックせず期限で落ちる。主の子は stdin の EOF でも終わるので、失敗しても残らない。
+    /// SIGTERM で死にコードを持たない。主の子は stdin の EOF でも終わるので、失敗しても残らない。
     fn sup8_512_init_forwards_sigterm_to_main() {
-        const SIGTERM_BIT: u64 = 1 << 14;
         let exe = std::env::current_exe().expect("current_exe");
         let mut init = Command::new(&exe)
             .arg("--init-forward")
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .expect("spawn init role");
         let hold = init.stdin.take().expect("init stdin");
+        let stdout = init.stdout.take().expect("init stdout");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let res = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(IO_DEADLINE) {
+            Ok(Ok(line)) if line == "main ready\n" => {}
+            other => {
+                kill_and_reap_bounded(&mut init);
+                panic!("main child did not start within {IO_DEADLINE:?}: {other:?}");
+            }
+        }
         let until = Instant::now() + IO_DEADLINE;
-        while blocked_signals(init.id()).is_none_or(|b| b & SIGTERM_BIT == 0) {
+        while !init_is_waiting(init.id()) {
             if Instant::now() >= until {
                 kill_and_reap_bounded(&mut init);
-                panic!("init did not block SIGTERM within {IO_DEADLINE:?}");
+                panic!("init did not enter its wait within {IO_DEADLINE:?}");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let sent = Command::new("sh")
+        let mut kill = Command::new("sh")
             .args(["-c", "kill -TERM \"$1\"", "sh", &init.id().to_string()])
-            .status()
-            .expect("run kill");
+            .spawn()
+            .expect("spawn kill");
+        let sent = wait_deadline(&mut kill, "kill -TERM");
         assert!(sent.success(), "kill -TERM failed: {sent}");
         let status = wait_deadline(&mut init, "init after SIGTERM");
         drop(hold);

@@ -545,19 +545,31 @@ mod linux {
         Ok(generation)
     }
 
-    /// `/proc/<pid>/status` の `SigCgt` に SIGTERM のビットが立つまで待つ（登録前に TERM を送ると PID 1 では捨てられる）。
-    fn wait_sigterm_handler(pid: u32, what: &str) -> Result<(), String> {
-        wait_sigterm_bit(pid, "SigCgt:", what)
+    /// `--init` の PID 1 がシグナルをブロック済みになるまで待つ（ブロック前の TERM は namespace の init では捨てられる）。
+    /// プローブの `PROBE_PID` を見た後に呼ぶ。`SigBlk` に SIGTERM が立つ（待ちの外）か、`State` が `S`（待ちの中。
+    /// `rt_sigtimedwait` の間はカーネルが待つ集合を `SigBlk` から外して見せる）。fork の後の init がブロックより前に
+    /// 眠る呼び出しは無いので、子の起動後の `S` は待ちの中に限る。
+    fn wait_init_blocking(pid: u32) -> Result<(), String> {
+        wait_until(STATE_TIMEOUT, "init to block signals", || {
+            let Ok(t) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+                return false;
+            };
+            let field = |name: &str| t.lines().find_map(|l| l.strip_prefix(name)).map(str::trim);
+            field("SigBlk:")
+                .and_then(|v| u64::from_str_radix(v, 16).ok())
+                .is_some_and(|m| m & SIGTERM_CAUGHT_BIT != 0)
+                || field("State:").is_some_and(|st| st.starts_with('S'))
+        })
     }
 
-    /// `/proc/<pid>/status` の `field`（`SigCgt:`・`SigBlk:`）に SIGTERM のビットが立つまで待つ。
-    fn wait_sigterm_bit(pid: u32, field: &str, what: &str) -> Result<(), String> {
+    /// `/proc/<pid>/status` の `SigCgt` に SIGTERM のビットが立つまで待つ（登録前に TERM を送ると PID 1 では捨てられる）。
+    fn wait_sigterm_handler(pid: u32, what: &str) -> Result<(), String> {
         wait_until(STATE_TIMEOUT, what, || {
             fs::read_to_string(format!("/proc/{pid}/status"))
                 .ok()
                 .and_then(|t| {
                     t.lines()
-                        .find_map(|l| l.strip_prefix(field))
+                        .find_map(|l| l.strip_prefix("SigCgt:"))
                         .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
                 })
                 .is_some_and(|m| m & SIGTERM_CAUGHT_BIT != 0)
@@ -1386,7 +1398,6 @@ mod linux {
         expect_ok(&out, "start (init)")?;
         let out = run_cli(&cli, &["--root", &root_s, "list"], CLI_TIMEOUT)?;
         let init_pid = parse_running_list(&out, &init_id_s)?;
-        wait_sigterm_bit(init_pid, "SigBlk:", "init to block SIGTERM")?;
         let mut last_logs = String::new();
         wait_until(
             STATE_TIMEOUT,
@@ -1408,6 +1419,7 @@ mod linux {
             },
         )
         .map_err(|e| format!("{e}; last logs: {last_logs:?}"))?;
+        wait_init_blocking(init_pid)?;
         let out = run_cli(&cli, &["--root", &root_s, "stop", &init_id_s], CLI_TIMEOUT)?;
         expect_ok(&out, "stop (init)")?;
         let want = format!("ID\tSTATUS\tPID\n{init_id_s}\tstopped\t-\n");

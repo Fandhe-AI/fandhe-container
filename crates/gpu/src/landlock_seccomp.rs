@@ -3,7 +3,11 @@
 //! - 入力: [`resolve_device_nodes`](crate::cdi_apply::resolve_device_nodes) が検証した deviceNodes（`/dev/` 配下の正規形）
 //! - 出力: gpu 独自の型（[`GpuLandlockRules`]）。gpu は core に依存しないため、core の `LandlockRuleset` への写しと
 //!   適用は後の本が担う（写し先の前提は [`GpuLandlockRules`] の doc）
-//! - 未実装（REPAIR-3）: moby 既定 seccomp プロファイル（TASK-128.2・128.3）、`/proc` の最小書き込み許可（TASK-128.4）
+//! - moby 既定 seccomp プロファイルの移植データは [`moby_default`]（TASK-128.2。帰属は同ファイルの先頭）
+//! - 未実装（REPAIR-3）: 移植データの選別・syscall 番号への解決・cBPF の生成（TASK-128.3）、
+//!   `/proc` の最小書き込み許可（TASK-128.4）
+
+pub mod moby_default;
 
 use crate::cdi_apply::{DeviceNodeKind, ResolvedDeviceNode};
 

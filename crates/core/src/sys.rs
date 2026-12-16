@@ -418,6 +418,7 @@ macro_rules! libc_consts_checks {
             );
             libc_const_eq!(CLOSE_RANGE_CLOEXEC, i64, c_uint);
             libc_const_eq!(WNOHANG, i32, c_int);
+            libc_const_eq!(SIG_BLOCK, i32, c_int);
             libc_const_eq!(SIGKILL, i32, c_int);
             libc_const_eq!(SIGPIPE, i32, c_int);
             libc_const_eq!(SIGINT, i32, c_int);
@@ -677,6 +678,11 @@ mod consts {
     // arch/x86/entry/syscalls/syscall_64.tbl の `pidfd_send_signal`（424）・`pidfd_open`（434）。
     pub const SYS_PIDFD_SEND_SIGNAL: ArchSysNo = ArchSysNo::new(424);
     pub const SYS_PIDFD_OPEN: ArchSysNo = ArchSysNo::new(434);
+    // arch/x86/entry/syscalls/syscall_64.tbl の `rt_sigprocmask`（14）・`rt_sigtimedwait`（128）。
+    pub const SYS_RT_SIGPROCMASK: ArchSysNo = ArchSysNo::new(14);
+    pub const SYS_RT_SIGTIMEDWAIT: ArchSysNo = ArchSysNo::new(128);
+    // include/uapi/asm-generic/signal-defs.h の `SIG_BLOCK`（x86_64 は上書きしない）。
+    pub const SIG_BLOCK: i32 = 0;
     // include/uapi/linux/close_range.h の `CLOSE_RANGE_CLOEXEC`（`1U << 2`）。
     pub const CLOSE_RANGE_CLOEXEC: i64 = 4;
     // include/uapi/linux/wait.h の `WNOHANG`。
@@ -686,7 +692,7 @@ mod consts {
     pub const SIGPIPE: i32 = 13;
     // include/uapi/asm-generic/signal.h の `SIGINT`（停止シグナルを無視する helper の構築口が使う。#3300）。
     pub const SIGINT: i32 = 2;
-    // arch/x86/include/uapi/asm/signal.h の `SIGCHLD`（結合試験の `set_child_signal_ignored_for_test` だけが使う）。
+    // arch/x86/include/uapi/asm/signal.h の `SIGCHLD`（`block_child_signal` と結合試験が使う）。
     #[cfg_attr(not(feature = "exec-test-support"), allow(dead_code))]
     pub const SIGCHLD: i32 = 17;
     // include/uapi/asm-generic/signal.h の `SIGTERM`（x86_64 は上書きしない。結合試験の
@@ -987,7 +993,7 @@ mod consts {
     ///
     /// 値の読み出しは既存の `ArchSysNo::get` と試験専用の `SyscallNumber::raw` だけを使い、
     /// 型の保証（対応外 arch では番号を取り出せない）は変えない。名前は小文字化で `libc` の
-    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。30 件すべて照合）。
+    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。32 件すべて照合）。
     /// 対象外: 対応外 arch の `consts` と `seccomp_notify` の対応外側は `ArchSysNo::UNSUPPORTED` で
     /// 番号を持たず、照合する値が無い（#1619）。x32・ILP32 は `target_pointer_width = "64"` の cfg で
     /// 対応外（`libc` の x32 の番号は `__X32_SYSCALL_BIT` 付きで別物）。
@@ -1016,6 +1022,8 @@ mod consts {
             assert!(nr(super::SYS_MOUNT_SETATTR) == libc::SYS_mount_setattr);
             assert!(nr(super::SYS_PIDFD_SEND_SIGNAL) == libc::SYS_pidfd_send_signal);
             assert!(nr(super::SYS_PIDFD_OPEN) == libc::SYS_pidfd_open);
+            assert!(nr(super::SYS_RT_SIGPROCMASK) == libc::SYS_rt_sigprocmask);
+            assert!(nr(super::SYS_RT_SIGTIMEDWAIT) == libc::SYS_rt_sigtimedwait);
             assert!(nr(super::SYS_EXECVEAT) == libc::SYS_execveat);
             assert!(nr(super::SYS_RENAMEAT2) == libc::SYS_renameat2);
             assert!(nr(super::SYS_MEMFD_CREATE) == libc::SYS_memfd_create);
@@ -1117,6 +1125,11 @@ mod consts {
     // asm-generic の表。x86_64 と値が同じでも流用せず個別に定義する）。
     pub const SYS_PIDFD_SEND_SIGNAL: ArchSysNo = ArchSysNo::new(424);
     pub const SYS_PIDFD_OPEN: ArchSysNo = ArchSysNo::new(434);
+    // include/uapi/asm-generic/unistd.h の `__NR_rt_sigprocmask`（135）・`__NR_rt_sigtimedwait`（137）。
+    pub const SYS_RT_SIGPROCMASK: ArchSysNo = ArchSysNo::new(135);
+    pub const SYS_RT_SIGTIMEDWAIT: ArchSysNo = ArchSysNo::new(137);
+    // include/uapi/asm-generic/signal-defs.h の `SIG_BLOCK`。
+    pub const SIG_BLOCK: i32 = 0;
     // include/uapi/linux/close_range.h の `CLOSE_RANGE_CLOEXEC`（`1U << 2`）。
     pub const CLOSE_RANGE_CLOEXEC: i64 = 4;
     // include/uapi/linux/wait.h の `WNOHANG`。
@@ -1126,7 +1139,7 @@ mod consts {
     pub const SIGPIPE: i32 = 13;
     // include/uapi/asm-generic/signal.h の `SIGINT`（停止シグナルを無視する helper の構築口が使う。#3300）。
     pub const SIGINT: i32 = 2;
-    // include/uapi/asm-generic/signal.h の `SIGCHLD`（結合試験の `set_child_signal_ignored_for_test` だけが使う）。
+    // include/uapi/asm-generic/signal.h の `SIGCHLD`（`block_child_signal` と結合試験が使う）。
     #[cfg_attr(not(feature = "exec-test-support"), allow(dead_code))]
     pub const SIGCHLD: i32 = 17;
     // include/uapi/asm-generic/signal.h の `SIGTERM`（arm64 は上書きしない。結合試験の
@@ -1427,7 +1440,7 @@ mod consts {
     ///
     /// 値の読み出しは既存の `ArchSysNo::get` と試験専用の `SyscallNumber::raw` だけを使い、
     /// 型の保証（対応外 arch では番号を取り出せない）は変えない。名前は小文字化で `libc` の
-    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。30 件すべて照合）。
+    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。32 件すべて照合）。
     /// 対象外: 対応外 arch の `consts` と `seccomp_notify` の対応外側は `ArchSysNo::UNSUPPORTED` で
     /// 番号を持たず、照合する値が無い（#1619）。x32・ILP32 は `target_pointer_width = "64"` の cfg で
     /// 対応外（`libc` の x32 の番号は `__X32_SYSCALL_BIT` 付きで別物）。
@@ -1456,6 +1469,8 @@ mod consts {
             assert!(nr(super::SYS_MOUNT_SETATTR) == libc::SYS_mount_setattr);
             assert!(nr(super::SYS_PIDFD_SEND_SIGNAL) == libc::SYS_pidfd_send_signal);
             assert!(nr(super::SYS_PIDFD_OPEN) == libc::SYS_pidfd_open);
+            assert!(nr(super::SYS_RT_SIGPROCMASK) == libc::SYS_rt_sigprocmask);
+            assert!(nr(super::SYS_RT_SIGTIMEDWAIT) == libc::SYS_rt_sigtimedwait);
             assert!(nr(super::SYS_EXECVEAT) == libc::SYS_execveat);
             assert!(nr(super::SYS_RENAMEAT2) == libc::SYS_renameat2);
             assert!(nr(super::SYS_MEMFD_CREATE) == libc::SYS_memfd_create);
@@ -1543,6 +1558,9 @@ mod consts {
     pub const MOUNT_SETATTR_AT_RECURSIVE: u32 = 0;
     pub const SYS_PIDFD_SEND_SIGNAL: ArchSysNo = ArchSysNo::UNSUPPORTED;
     pub const SYS_PIDFD_OPEN: ArchSysNo = ArchSysNo::UNSUPPORTED;
+    pub const SYS_RT_SIGPROCMASK: ArchSysNo = ArchSysNo::UNSUPPORTED;
+    pub const SYS_RT_SIGTIMEDWAIT: ArchSysNo = ArchSysNo::UNSUPPORTED;
+    pub const SIG_BLOCK: i32 = 0;
     pub const CLOSE_RANGE_CLOEXEC: i64 = 0;
     pub const WNOHANG: i32 = 0;
     pub const SIGKILL: i32 = 0;
@@ -5913,6 +5931,112 @@ pub(crate) fn wait_pid_nohang(pid: u32) -> Result<Option<i32>, SysError> {
     }
 }
 
+/// 終わった子を 1 つ `waitpid(-1, WNOHANG)` で回収する（B の PID 1 の回収ループ専用。SUP-8・#511）。
+///
+/// - 戻り値: 回収できれば `(pid, wait status)`、生きている子しか居なければ `Ok(None)`
+/// - エラー: `ECHILD`（子が居ない）・`EINTR` も `Os` のまま返し、分類は呼び出し側が行う
+/// - 前提: 呼び出しプロセスの子をすべて回収してよい文脈（コンテナの PID 1）でだけ呼ぶ
+pub(crate) fn wait_any_nohang() -> Result<Option<(std::num::NonZeroU32, i32)>, SysError> {
+    if !consts::SUPPORTED {
+        return Err(SysError::Unsupported);
+    }
+    let mut status: i32 = 0;
+    // SAFETY: `status` は呼び出しの間生存するスタック上の i32 への有効な書き込み先。pid の -1 は
+    // 「自分の子のどれか」で、他プロセスの子は対象にならない。
+    let rc = unsafe { waitpid(-1, &mut status, consts::WNOHANG) };
+    match rc {
+        -1 => Err(last_error()),
+        0 => Ok(None),
+        r => u32::try_from(r)
+            .ok()
+            .and_then(std::num::NonZeroU32::new)
+            .map(|pid| Some((pid, status)))
+            .ok_or(SysError::Os(EINVAL)),
+    }
+}
+
+/// `rt_sigprocmask` / `rt_sigtimedwait` に渡すカーネルの sigset（x86_64・aarch64 は 64 bit）。
+type KernelSigset = u64;
+
+/// `SIGCHLD` だけを含むカーネルの sigset。
+fn child_signal_set() -> Result<KernelSigset, SysError> {
+    u32::try_from(consts::SIGCHLD - 1)
+        .ok()
+        .and_then(|bit| 1u64.checked_shl(bit))
+        .ok_or(SysError::Os(EINVAL))
+}
+
+/// 呼び出しスレッドで `SIGCHLD` をブロックする（`rt_sigprocmask(SIG_BLOCK)`。SUP-8・#511）。
+///
+/// ブロック中の `SIGCHLD` は捨てられずに保留され、[`wait_child_signal`] で受け取れる。
+/// 解除は提供しない（B の PID 1 は生存期間にわたってブロックしたままにする）。
+pub(crate) fn block_child_signal() -> Result<(), SysError> {
+    if !consts::SUPPORTED {
+        return Err(SysError::Unsupported);
+    }
+    let nr = consts::SYS_RT_SIGPROCMASK.get()?;
+    let set = child_signal_set()?;
+    let size =
+        i64::try_from(core::mem::size_of::<KernelSigset>()).map_err(|_| SysError::Os(EINVAL))?;
+    // SAFETY: `set` は呼び出しの間生存するスタック上の sigset で、カーネルは読むだけ。旧マスクの書き込み先は
+    // NULL（受け取らない）。sigsetsize はカーネルの sigset の大きさ（8）と一致させる。効果は呼び出しスレッドの
+    // シグナルマスクへの `SIGCHLD` の追加だけで、メモリには触れない。
+    let rc = unsafe {
+        ffi_syscall!(
+            nr,
+            i64::from(consts::SIG_BLOCK),
+            &raw const set,
+            core::ptr::null_mut::<KernelSigset>(),
+            size
+        )
+    };
+    if rc < 0 { Err(last_error()) } else { Ok(()) }
+}
+
+/// `rt_sigtimedwait` に渡す `struct __kernel_timespec`（LP64 で `tv_sec`・`tv_nsec` とも 64 bit）。
+#[repr(C)]
+struct KernelTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+/// 保留中の `SIGCHLD` を最大 `within` だけ待って取り出す（`rt_sigtimedwait`。SUP-8・#511）。
+///
+/// - 前提: 呼び出しスレッドで [`block_child_signal`] 済み（ブロックしていないと保留されず受け取れない）
+/// - 戻り値: 受け取れば `Ok(true)`、期限切れ（`EAGAIN`）なら `Ok(false)`
+/// - エラー: `EINTR` は `Os(EINTR)` のまま返す（呼び出し側が再試行する）
+pub(crate) fn wait_child_signal(within: std::time::Duration) -> Result<bool, SysError> {
+    if !consts::SUPPORTED {
+        return Err(SysError::Unsupported);
+    }
+    let nr = consts::SYS_RT_SIGTIMEDWAIT.get()?;
+    let set = child_signal_set()?;
+    let size =
+        i64::try_from(core::mem::size_of::<KernelSigset>()).map_err(|_| SysError::Os(EINVAL))?;
+    let timeout = KernelTimespec {
+        tv_sec: i64::try_from(within.as_secs()).map_err(|_| SysError::Os(EINVAL))?,
+        tv_nsec: i64::from(within.subsec_nanos()),
+    };
+    // SAFETY: `set` と `timeout` は呼び出しの間生存するスタック上の値で、カーネルは読むだけ。siginfo の
+    // 書き込み先は NULL（受け取らない。rt_sigtimedwait(2) は NULL を許す）。sigsetsize は 8。
+    let rc = unsafe {
+        ffi_syscall!(
+            nr,
+            &raw const set,
+            core::ptr::null_mut::<u8>(),
+            &raw const timeout,
+            size
+        )
+    };
+    if rc >= 0 {
+        return Ok(true);
+    }
+    match last_error() {
+        SysError::Os(e) if e == consts::EAGAIN => Ok(false),
+        other => Err(other),
+    }
+}
+
 /// 子 `pid` へシグナルを送る。`pid` は正であることを確認してから渡す。
 ///
 /// 回収済みの pid は別プロセスへ再利用され得るため、呼び出し側は `pid` が未回収の自分の子で
@@ -6088,6 +6212,13 @@ mod libc_abi {
             libc::PIDFD_SIGNAL_PROCESS_GROUP,
             c_uint
         );
+    };
+    // `rt_sigtimedwait` に渡す `KernelTimespec` の配置（LP64 の `timespec` と同じ）。
+    const _: () = {
+        use core::mem::{offset_of, size_of};
+        assert!(size_of::<super::KernelTimespec>() == size_of::<libc::timespec>());
+        assert!(offset_of!(super::KernelTimespec, tv_sec) == offset_of!(libc::timespec, tv_sec));
+        assert!(offset_of!(super::KernelTimespec, tv_nsec) == offset_of!(libc::timespec, tv_nsec));
     };
     // `renameat2` の関数内ローカル定数 `RENAME_NOREPLACE`(u32)。宣言の値 `1` と `libc` を比べる。
     const _: () = assert!(libc::RENAME_NOREPLACE == 1);

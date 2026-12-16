@@ -1098,6 +1098,8 @@ pub struct ContainerChildProcess {
     seccomp_listener: std::sync::Mutex<Option<crate::exec::SeccompListener>>,
     /// `take_pty_master` で 1 回だけ取り出す init の pty の master(端末つき起動だけ。CRI-6・#4070)。
     pty_master: std::sync::Mutex<Option<crate::exec::PtyMaster>>,
+    /// init の回収の要約のホストの端(`--init` の起動だけ)。回収を初めて見たときに 1 回だけ読んで記録する(SUP-8)。
+    init_report: std::sync::Mutex<Option<std::fs::File>>,
     /// `terminate` が成功（回収を確かめられた）したときに 1 回呼ぶ通知。本番 launcher が起動台帳へ回収の
     /// 証跡を引き継ぐために付ける（CORE-2）。
     reap_notice: Option<ReapNotice>,
@@ -1192,6 +1194,7 @@ impl ContainerChildProcess {
             stdin: std::sync::Mutex::new(None),
             seccomp_listener: std::sync::Mutex::new(None),
             pty_master: std::sync::Mutex::new(None),
+            init_report: std::sync::Mutex::new(None),
             reap_notice: None,
             drop_notice: None,
             launch_isolation: None,
@@ -1336,6 +1339,29 @@ impl ContainerChildProcess {
         self
     }
 
+    /// init の回収の要約のホストの端を持たせる(`--init` の起動だけ `Some`。SUP-8)。
+    #[must_use]
+    pub(crate) fn with_init_report(self, chan: Option<std::fs::File>) -> Self {
+        *self
+            .init_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = chan;
+        self
+    }
+
+    /// PID 1 を回収した後に、init の要約を 1 回だけ読んで診断ログへ出す(SUP-8・REPAIR-4)。
+    /// 回収の前に読むと init の端が開いたままで期限切れになるため、回収を確かめた経路だけが呼ぶ。
+    fn log_init_report_once(&self) {
+        let chan = self
+            .init_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(chan) = chan {
+            crate::exec::log_host_report(&chan);
+        }
+    }
+
     /// 包んでいる子のハンドル（終了待ち `wait_timeout` 等に使う）。
     pub fn child(&self) -> &crate::exec::ContainerChild {
         &self.child
@@ -1398,6 +1424,9 @@ impl LaunchedProcess for ContainerChildProcess {
             .child
             .wait_for_exit(timeout)
             .map_err(|e| TraitError::new(e.code, "failed to wait for the container process"))?;
+        if exit.is_some() {
+            self.log_init_report_once();
+        }
         match exit {
             None => Ok(None),
             Some(ChildExit::Exited(code)) => Ok(Some(ProcessExit::Exited(code))),
@@ -1413,6 +1442,7 @@ impl LaunchedProcess for ContainerChildProcess {
             .child
             .kill_and_reap(timeout)
             .map_err(|e| TraitError::new(e.code, "failed to terminate the container process"))?;
+        self.log_init_report_once();
         self.record_exit_signal_once(exit);
         if let Some(notice) = &self.reap_notice {
             (notice.0)();

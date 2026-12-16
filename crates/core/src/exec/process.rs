@@ -2711,7 +2711,7 @@ pub(super) fn child_main(
 fn run_child(
     rootfs: &Path,
     entry: &Entrypoint,
-    stages: StagePipeline,
+    mut stages: StagePipeline,
     setup: Option<PrePivotSetup<'_>>,
     nulling: StdioNulling,
     pty: Option<ExecPtySender>,
@@ -2719,6 +2719,7 @@ fn run_child(
     // 状態 pipe は pivot 前段の報告（`P`/`F`）に続き、終端でも exec 前の 2 行目（`R`/`E`）に使う（#2624）。
     let status = setup.and_then(|s| s.status);
     let init_process = stages.init_process();
+    let init_report = stages.take_init_report();
     // 端末つき起動なら、`run_child_then` が pre-stage で pty を割り当て `/dev/console` へ bind する(#4071)。
     let terminal_console = pty.is_some();
     run_child_then(
@@ -2790,7 +2791,7 @@ fn run_child(
                     }
                 }
             };
-            fork_init_then(move || {
+            fork_init_then(init_report, move || {
                 exec_entrypoint_verified_reporting(pivot_mnt_id, entry, nulling, status, None)
             })
         },
@@ -2804,7 +2805,9 @@ fn run_child(
 ///   所有者（段のフック等）を呼び出し元へ戻って drop させない（二重 close になる）
 /// - エラー: fork までの失敗。子は無く `R` も書かれないので、親は未起動と判定する
 /// - non-dumpable は fork の前に掛ける（子が exec した後のコンテナのコードが init へ ptrace する窓を作らない）
+/// - `report`: 回収の要約の送り先。close-on-exec なので子のエントリポイントへは渡らない
 fn fork_init_then(
+    report: Option<OwnedFd>,
     exec: impl FnOnce() -> Result<Infallible, ExecError>,
 ) -> Result<Infallible, ExecError> {
     const STAGE: IsolationStage = IsolationStage::Spawn;
@@ -2825,7 +2828,7 @@ fn fork_init_then(
     )
     .map_err(|e| ExecError::from_sys(e, STAGE, "fork"))?;
     // 子の fork の前に flush 済みで、Rust 側の出力の残りは無い（`exit` が親の出力を二重に書かない）。
-    std::process::exit(super::init_reaper::run_as_init(child))
+    std::process::exit(super::init_reaper::run_as_init(child, report))
 }
 
 /// pivot 前に rootfs へ載せるものの指定（TASK-29 追補・#1715。CORE-1・CORE-5・SEC-1）。

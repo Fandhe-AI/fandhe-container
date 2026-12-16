@@ -12,9 +12,14 @@ use std::io::{Read as _, Write as _};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use fandhe_container_core::exec::{reap_as_init_for_test, run_as_init_for_test};
+use fandhe_container_core::exec::{
+    init_report_channel_for_test, read_init_report_for_test, reap_as_init_for_test,
+    run_as_init_for_test,
+};
 
 const ROLE_ENV: &str = "FANDHE_INIT_REAPER_ROLE";
+/// 要約の読み手（役割 `report_reader`）が結果の 1 行を書くファイル。
+const REPORT_OUT_ENV: &str = "FANDHE_INIT_REAPER_REPORT_OUT";
 const TEST_NAME: &str = "sup8_511_reaps_orphans_and_main_child_as_init";
 const INIT_TEST_NAME: &str = "sup8_511_init_closes_fds_reaps_and_exits_with_main_code";
 /// 主の子の終了コード。
@@ -40,12 +45,13 @@ fn sup8_511_reaps_orphans_and_main_child_as_init() {
     }
 }
 
-/// SUP-8: `--init` の PID 1 の fork 後の本体は fd 3 以上を閉じ、孤児と主の子を回収して、主の子の終了コードを返す。
-/// 主の子と孤児は stdin の pipe の EOF で終わる（書き端は init が閉じる fd の中にある）。
+/// SUP-8: `--init` の PID 1 の fork 後の本体は要約の端以外の fd 3 以上を閉じ、孤児と主の子を回収して、主の子の
+/// 終了コードを返し、要約（`ok`）を 1 行送る。主の子と孤児は stdin の pipe の EOF で終わる（書き端は init が閉じる fd の中）。
 #[test]
 fn sup8_511_init_closes_fds_reaps_and_exits_with_main_code() {
     match std::env::var(ROLE_ENV).as_deref() {
         Ok("isolated") => init_closes_fds_and_reaps(),
+        Ok("report_reader") => read_report_to_file(),
         Ok("main") => exit_on_stdin_eof(MAIN_EXIT),
         Ok("orphan") => exit_on_stdin_eof(ORPHAN_EXIT),
         Ok("mid") => spawn_orphan_and_exit(),
@@ -85,6 +91,21 @@ fn spawn_orphan_and_exit() -> ! {
     let mut out = std::io::stdout();
     writeln!(out, "orphan_pid={}", orphan.id()).expect("write orphan pid");
     out.flush().expect("flush");
+    std::process::exit(0);
+}
+
+/// stdin（要約のホストの端）から要約を読み、構造化ログの 1 行を [`REPORT_OUT_ENV`] のファイルへ書いて終わる。
+fn read_report_to_file() -> ! {
+    use std::os::fd::AsFd as _;
+    let host = fs::File::from(
+        std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("dup stdin"),
+    );
+    let line = read_init_report_for_test(&host, Duration::from_secs(30));
+    let out = std::env::var(REPORT_OUT_ENV).expect("report out path");
+    fs::write(out, line).expect("write report line");
     std::process::exit(0);
 }
 
@@ -231,12 +252,21 @@ fn init_closes_fds_and_reaps() {
         .spawn()
         .expect("spawn main");
     let main_in = main.stdin.take().expect("main stdin");
-    // 開いた file・2 本の pipe の書き端・読むための 1 本。
+    // 要約のホストの端は別プロセス（読み手）だけが持つ（init は自分の fd 3 以上を閉じるため）。
+    let (host, init_end) = init_report_channel_for_test().expect("init report channel");
+    let out = std::env::temp_dir().join(format!("fandhe-init-report-{me}"));
+    let _reader = self_as(INIT_TEST_NAME, "report_reader")
+        .env(REPORT_OUT_ENV, &out)
+        .stdin(Stdio::from(host))
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn report reader");
+    // 開いた file・2 本の pipe の書き端・要約の init の端・読むための 1 本。
     let before = fds_above_stdio();
-    assert!(before.len() >= 4, "{before:?}");
+    assert!(before.len() >= 5, "{before:?}");
 
-    assert_eq!(run_as_init_for_test(main.id()), MAIN_EXIT);
-    // 読むための 1 本だけが 3 以上に残る（0〜2 は残す）。
+    assert_eq!(run_as_init_for_test(main.id(), Some(init_end)), MAIN_EXIT);
+    // 読むための 1 本だけが 3 以上に残る（0〜2 は残す。要約の端は送った後に閉じる）。
     let after = fds_above_stdio();
     assert_eq!(after.len(), 1, "{after:?}");
     std::mem::forget((held, orphan_in, main_in));
@@ -245,4 +275,11 @@ fn init_closes_fds_and_reaps() {
     assert!(rest.contains(r#""outcome":"no_child","#), "{rest}");
     assert_eq!(state(orphan), None);
     assert_eq!(state(mid.id()), None);
+    // 読み手も回収済み（上の no_child）なので、要約の行は書き終わっている。
+    let line = fs::read_to_string(&out).expect("read report line");
+    let _ = fs::remove_file(&out);
+    assert!(
+        line.starts_with(r#"{"event":"init_reap","outcome":"ok","others":"#),
+        "{line}"
+    );
 }

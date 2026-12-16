@@ -5,7 +5,8 @@
 //!   期限つきで読み、全体がこの 1 行ちょうどのときだけ受ける
 //! - 信頼境界: init はコンテナの制限下で動くので、読んだ行は untrusted。上限を超える行・知らない形・正準でない
 //!   数字は拒否し、届かなかった場合も含めて 1 行の構造化ログに残す（fail-closed）
-//! - スタブ（REPAIR-3）: init・launch への配線（端の受け渡しと `close_range` の例外）はまだ無い（#5512 が使う）
+//! - 配線: C が fork の前に通り道を作り、init の端を I 経由で PID 1 へ渡す（`launch_intermediate.rs`）。PID 1 は
+//!   `close_range` で端だけを残し（`init_reaper::run_as_init`）、ホストは回収の後に [`log_host_report`] で記録する
 
 use std::io::Read as _;
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -18,11 +19,10 @@ use crate::sys::{self, SysError};
 /// [`read_report`] の期限の上限。
 const READ_WITHIN_MAX: Duration = Duration::from_secs(600);
 
+/// [`log_host_report`] の読み取りの期限。
+const HOST_READ_WITHIN: Duration = Duration::from_secs(1);
+
 /// 1 行の上限（LF を含む）。最長の `I unsupported <u32::MAX> <u64::MAX> <i32::MAX>` と LF でも 58 バイト。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    allow(dead_code, reason = "init と launch への配線は #5512")
-)]
 const LINE_MAX: usize = 64;
 
 /// 回収ループの結果の種類（構造化ログの `outcome`）。
@@ -35,10 +35,6 @@ pub(crate) enum ReapOutcome {
     Unsupported,
 }
 
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    allow(dead_code, reason = "init と launch への配線は #5512")
-)]
 impl ReapOutcome {
     const ALL: [Self; 5] = [
         Self::Ok,
@@ -70,10 +66,6 @@ pub(crate) struct ReapSummary {
     pub(crate) errno: Option<i32>,
 }
 
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    allow(dead_code, reason = "init と launch への配線は #5512")
-)]
 impl ReapSummary {
     /// 回収ループの結果から作る。
     pub(crate) fn of(result: &Result<Reaped, ReapFailure>) -> Self {
@@ -156,10 +148,6 @@ impl ReapSummary {
 /// - pipe でなく socket にするのは、init の送信で `SIGPIPE` を出さないため（PID 1 は `SIGPIPE` を既定に戻していることがある）
 /// - stream にするのは、`read` の 0 を EOF だけにするため（`SOCK_SEQPACKET` は長さ 0 のパケットと EOF を区別できない）
 /// - 前提: ホストは fork の後に init の端を閉じる（持ち続けると、init が送らずに死んでも EOF を観測できない）
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    allow(dead_code, reason = "init と launch への配線は #5512")
-)]
 pub(crate) fn report_channel() -> Result<(std::fs::File, OwnedFd), ExecError> {
     let (host, init) = std::os::unix::net::UnixStream::pair().map_err(|e| {
         ExecError::from_io(
@@ -179,10 +167,6 @@ pub(crate) fn report_channel() -> Result<(std::fs::File, OwnedFd), ExecError> {
 ///
 /// - 待たず（`MSG_DONTWAIT`）、ホストが閉じていても `SIGPIPE` を出さない（`MSG_NOSIGNAL`）
 /// - エラー: 送信の失敗。init の終了コードは変えないこと（ホストは届かなかった要約を `report_missing` で記録する）
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    allow(dead_code, reason = "init と launch への配線は #5512")
-)]
 pub(crate) fn write_report(
     chan: OwnedFd,
     result: &Result<Reaped, ReapFailure>,
@@ -196,10 +180,6 @@ pub(crate) fn write_report(
 }
 
 /// ホスト側で init の要約を読んだ結果。`Reported` 以外も記録の対象（fail-closed）。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    allow(dead_code, reason = "init と launch への配線は #5512")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostReport {
     Reported(ReapSummary),
@@ -213,10 +193,6 @@ pub(crate) enum HostReport {
     Io,
 }
 
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    allow(dead_code, reason = "init と launch への配線は #5512")
-)]
 impl HostReport {
     /// 構造化ログの 1 行（JSON）。届かなかったときは `outcome` を `report_*` にし、数は `null` にする。
     pub(crate) fn log_line(&self) -> String {
@@ -238,10 +214,6 @@ impl HostReport {
 /// - 前提: init を回収した後に呼ぶ（init の端が閉じるまで待つので、生きている間は `Timeout` になる）
 /// - 受けるのは EOF までの全体が 1 行ちょうどのときだけ。期限（上限 [`READ_WITHIN_MAX`]）は全体で 1 つ
 /// - 戻り値: 失敗も [`HostReport`] の値で返す。記録は呼び出し側が [`HostReport::log_line`] で残す
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    allow(dead_code, reason = "init と launch への配線は #5512")
-)]
 pub(crate) fn read_report(chan: &std::fs::File, within: Duration) -> HostReport {
     let deadline = Instant::now() + within.min(READ_WITHIN_MAX);
     // 1 バイト余分に持ち、上限ちょうどの行と上限超過を区別する。
@@ -276,6 +248,12 @@ pub(crate) fn read_report(chan: &std::fs::File, within: Duration) -> HostReport 
             return HostReport::Malformed;
         }
     }
+}
+
+/// ホストが PID 1 の回収の後に要約の期限内に読み、結果を診断ログ（`emit_diagnostic_line`）へ 1 行出す。
+/// 回収後は init の端が全部閉じているので、期限は届いた行の読み残しと異常系の上限に過ぎない。
+pub(crate) fn log_host_report(chan: &std::fs::File) {
+    let _ = super::emit_diagnostic_line(&read_report(chan, HOST_READ_WITHIN).log_line());
 }
 
 /// 結合試験 `tests/init_report.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。[`report_channel`] を作る。

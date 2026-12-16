@@ -445,6 +445,8 @@ struct RealIntermediateOps<'a> {
     netns_handover: NetnsHandover,
     /// init の pty の master を C へ渡す socketpair の子の端(端末つき起動だけ `Some`。PID 1 は複製を使う。CRI-6・#4070)。
     pty_end: Option<&'a OwnedFd>,
+    /// init の回収の要約の init の端(`--init` の起動だけ `Some`。PID 1 は複製を使い、I の分は I の終了で閉じる。SUP-8)。
+    init_end: Option<&'a OwnedFd>,
 }
 
 impl IntermediateOps for RealIntermediateOps<'_> {
@@ -498,7 +500,18 @@ impl IntermediateOps for RealIntermediateOps<'_> {
             ExecError::from_io(&e, IsolationStage::Spawn, "duplicate the listener socket")
         })?)
         .with_delivery(delivery);
-        let stages = stages.with_listener_sender(sender);
+        let mut stages = stages.with_listener_sender(sender);
+        // 要約の送り口。複製できなければ PID 1 を作らずに失敗させる(要約の欠落を作らない。SUP-8)。
+        if let Some(end) = self.init_end {
+            let end = end.try_clone().map_err(|e| {
+                ExecError::from_io(
+                    &e,
+                    IsolationStage::Spawn,
+                    "duplicate the init report socket",
+                )
+            })?;
+            stages = stages.with_init_report(end);
+        }
         // netns の同期点の口。複製できなければ PID 1 を作らずに失敗させる(同期点を飛ばして走らせない。fail-closed。#3206)。
         let netns_handover = self.netns_handover;
         let netns_sender = self
@@ -683,13 +696,14 @@ pub(crate) fn spawn_container_via_intermediate(
     };
     // 子が状態 pipe で返す識別子のブロックの期待列（Mount 由来のルールの位置）。fork の前に ruleset から計算する（#3201）。
     let expected_mounts = stages.mount_rule_positions();
+    let init_process = stages.init_process();
     let overlay_root = setup
         .rootfs_overlay
         .is_some()
         .then_some(proc_mountinfo as MountinfoOf);
     launch_via_intermediate(
         sys::self_is_single_threaded,
-        |status, report, gate_r, listener_end, netns_end, pty_end| {
+        |status, report, gate_r, listener_end, netns_end, pty_end, init_end| {
             let mut ops = RealIntermediateOps {
                 plan,
                 join,
@@ -706,6 +720,7 @@ pub(crate) fn spawn_container_via_intermediate(
                 netns_end,
                 netns_handover,
                 pty_end,
+                init_end,
             };
             intermediate_body(&mut ops)
         },
@@ -713,6 +728,7 @@ pub(crate) fn spawn_container_via_intermediate(
         overlay_root,
         netns,
         terminal,
+        init_process,
         subreaper,
         audit,
         timeout,
@@ -817,6 +833,8 @@ pub(crate) struct LaunchedChild {
     /// 端末つき起動(`IntermediateSpec::terminal`)で PID 1 から受け取り検証した pty の master(CRI-6・SEC-1・#4070)。
     /// 端末を要求した起動では必ず `Some`(受け取れなければ起動失敗)。要求しない起動は `None`。
     pub(crate) pty_master: Option<PtyMaster>,
+    /// init の回収の要約のホストの端（`--init` の起動だけ `Some`。PID 1 の回収の後に `init_report::read_report` で読む。SUP-8）。
+    pub(crate) init_report: Option<std::fs::File>,
 }
 
 /// [`spawn_container_via_intermediate`] の本体。中間プロセスの動作(`intermediate`)と fork 前のスレッド数判定を
@@ -848,11 +866,13 @@ fn launch_via_intermediate(
         &OwnedFd,
         Option<&OwnedFd>,
         Option<&OwnedFd>,
+        Option<&OwnedFd>,
     ) -> i32,
     listener_handoff: Option<&[usize]>,
     overlay_root: Option<MountinfoOf>,
     netns: Option<NetnsCheck<'_>>,
     terminal: bool,
+    init_report: bool,
     subreaper: &ChildSubreaper,
     audit: LaunchAudit<'_>,
     timeout: Duration,
@@ -890,6 +910,16 @@ fn launch_via_intermediate(
         Some((parent, child)) => (Some(parent), Some(child)),
         None => (None, None),
     };
+    // init の回収の要約の通り道（`--init` の起動だけ。SUP-8）。ホストの端は I へ渡さない。
+    let (init_host, init_end) = match init_report {
+        true => {
+            let (host, end) = super::init_report::report_channel().map_err(not_started)?;
+            (Some(host), Some(end))
+        }
+        false => (None, None),
+    };
+    let init_host_fd = init_host.as_ref().map(|f| f.as_raw_fd());
+    let init_end_ref = init_end.as_ref();
     let (status_ref, report_ref) = (&status_w, &report_w);
     let (gate_r_ref, child_end_ref, netns_child_ref) = (&gate_r, &child_end, netns_child.as_ref());
     let pty_child_ref = pty_child.as_ref();
@@ -927,6 +957,12 @@ fn launch_via_intermediate(
             {
                 return EXIT_SETUP_FAILED;
             }
+            // 要約のホストの端も閉じる(init が自分宛てに書けない・ホストが読む口を I と PID 1 が持たない)。
+            if let Some(fd) = init_host_fd
+                && close_inherited(fd).is_err()
+            {
+                return EXIT_SETUP_FAILED;
+            }
             intermediate(
                 status_ref,
                 report_ref,
@@ -934,6 +970,7 @@ fn launch_via_intermediate(
                 child_end_ref,
                 netns_child_ref,
                 pty_child_ref,
+                init_end_ref,
             )
         },
         EXIT_SETUP_FAILED,
@@ -949,6 +986,8 @@ fn launch_via_intermediate(
     drop(child_end);
     drop(netns_child);
     drop(pty_child);
+    // init の端も同じ。持ち続けると、init が送らずに死んでも要約の読み取りが EOF にならず期限切れになる(SUP-8)。
+    drop(init_end);
     let intermediate_child = ContainerChild::spawned(intermediate_pid);
 
     let report = read_line_bounded::<REPORT_MAX_BYTES>(&report_r, remaining())
@@ -1087,6 +1126,7 @@ fn launch_via_intermediate(
             mount_identities: Vec::new(),
             root_identity: None,
             pty_master: None,
+            init_report: init_host,
         }),
         Ok(()) => match receive_listener_or_closed(parent_end.as_fd(), pid1.get(), deadline, || {
             // PID 1 が ACK を待つ間に照合する（先に終わった PID 1 の mountinfo を読まない。#5467）。
@@ -1140,6 +1180,7 @@ fn launch_via_intermediate(
                             mount_identities,
                             root_identity: reported_root.map(|(root, _)| root),
                             pty_master,
+                            init_report: init_host,
                         })
                     }
                     Err(rejection) => Err(kill_pid1_failure(child, *rejection)),
@@ -2174,7 +2215,7 @@ mod tests {
         let tag = LaunchTag::fresh();
         let result = launch_via_intermediate(
             || true,
-            |status, report, gate_r, _listener_end, _netns_end, _pty_end| {
+            |status, report, gate_r, _listener_end, _netns_end, _pty_end, _init_end| {
                 match behavior {
                     Behavior::Ready => {
                         let pid1 = fork_stand_in(status, &pid_write, |s| {
@@ -2274,6 +2315,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             false,
             &subreaper,
             audit,
@@ -2422,7 +2464,7 @@ mod tests {
         let started = Instant::now();
         let result = launch_via_intermediate(
             || true,
-            |status, report, gate_r, listener_end, _netns_end, pty_end| {
+            |status, report, gate_r, listener_end, _netns_end, pty_end, _init_end| {
                 let end = listener_end.try_clone().expect("dup");
                 let pty_end = pty_end.map(|e| e.try_clone().expect("dup"));
                 let pid1 = fork_stand_in(status, &pid_write, move |s| {
@@ -2660,6 +2702,7 @@ mod tests {
             },
             None,
             mode.terminal(),
+            false,
             &subreaper,
             audit,
             timeout,
@@ -3056,6 +3099,94 @@ mod tests {
         let (result, _, _) = run_handoff(Handoff::Good, Duration::from_secs(20));
         let launched = result.expect("launch must succeed");
         assert!(launched.pty_master.is_none());
+    }
+
+    /// SUP-8（#5512）: `--init` の起動で、代役の I・PID 1 が init の端を持ち、C は fork の後に自分の端を閉じる。
+    /// PID 1 の回収の後、送ったなら要約が、送らずに死んだなら `Missing` が、期限を待たずに読める
+    /// （C か I が端を持ち続けると EOF にならず `Timeout` になる）。
+    #[test]
+    fn sup8_5512_host_reads_init_report_after_reaping_pid1() {
+        use super::super::init_reaper::{ReapFailure, Reaped};
+        use super::super::init_report::{HostReport, ReapOutcome, read_report, write_report};
+        let _serial = serialize_forks();
+        for send in [true, false] {
+            let subreaper = ChildSubreaper::enable().expect("subreaper");
+            let (_pid_read, pid_write) = std::io::pipe().unwrap();
+            let pid_write = std::fs::File::from(std::os::fd::OwnedFd::from(pid_write));
+            let sink = VecSink(Mutex::new(Vec::new()));
+            let audit = LaunchAudit {
+                sink: &sink,
+                container: None,
+            };
+            let (out_tx, _out_rx) = UnixStream::pair().unwrap();
+            let result = launch_via_intermediate(
+                || true,
+                |status, report, gate_r, _listener_end, _netns_end, _pty_end, init_end| {
+                    // 本番の I と同じく、PID 1 へは複製を渡し、I の分は I の終了で閉じる。
+                    let Some(end) = init_end.and_then(|e| e.try_clone().ok()) else {
+                        return EXIT_SETUP_FAILED;
+                    };
+                    let pid1 = fork_stand_in(status, &pid_write, move |s| {
+                        if await_start_gate(gate_r, Duration::from_secs(10)).is_err() {
+                            return EXIT_SETUP_FAILED;
+                        }
+                        let _ = report_ready(s);
+                        if send {
+                            let done: Result<Reaped, ReapFailure> = Ok(Reaped {
+                                main_status: 0,
+                                others: 2,
+                                elapsed: Duration::from_micros(9),
+                            });
+                            let _ = write_report(end, &done);
+                        }
+                        0
+                    });
+                    send_report(report, &IntermediateReport::Pid1(pid(pid1)));
+                    0
+                },
+                None,
+                None,
+                None,
+                false,
+                true,
+                &subreaper,
+                audit,
+                Duration::from_secs(20),
+                &LaunchTag::fresh(),
+                (crate::legacy_tiocsti::LegacyTiocsti::Absent, out_tx.as_fd()),
+            );
+            let launched = result.expect("launch must succeed");
+            let host = launched.init_report.expect("host end of the init report");
+            assert!(
+                launched
+                    .child
+                    .wait_for_exit(Duration::from_secs(20))
+                    .expect("wait")
+                    .is_some()
+            );
+            let started = Instant::now();
+            let got = read_report(&host, Duration::from_secs(10));
+            assert!(started.elapsed() < Duration::from_secs(5), "send={send}");
+            let want = match send {
+                true => HostReport::Reported(super::super::init_report::ReapSummary {
+                    outcome: ReapOutcome::Ok,
+                    others: 2,
+                    elapsed_us: 9,
+                    errno: None,
+                }),
+                false => HostReport::Missing,
+            };
+            assert_eq!(got, want, "send={send}");
+        }
+    }
+
+    /// SUP-8（#5512）: `--init` でない起動は要約の通り道を作らない。
+    #[test]
+    fn sup8_5512_launch_without_init_carries_no_init_report() {
+        let _serial = serialize_forks();
+        let (result, _, _) = run_handoff(Handoff::Good, Duration::from_secs(20));
+        let launched = result.expect("launch must succeed");
+        assert!(launched.init_report.is_none());
     }
 
     /// CRI-6・SEC-1・#4070: master でない fd（`/dev/null`）は拒否され、PID 1 は回収される。
@@ -3557,7 +3688,7 @@ mod tests {
         let tag = LaunchTag::fresh();
         let result = launch_via_intermediate(
             || true,
-            |status, report, gate_r, _listener_end, netns_end, _pty_end| {
+            |status, report, gate_r, _listener_end, netns_end, _pty_end, _init_end| {
                 let end = netns_end.expect("netns end").try_clone().expect("dup");
                 let pid1 = fork_stand_in(status, &pid_write, move |s| {
                     if await_start_gate(gate_r, Duration::from_secs(10)).is_err() {
@@ -3588,6 +3719,7 @@ mod tests {
             None,
             None,
             Some(check),
+            false,
             false,
             &subreaper,
             audit,
@@ -4166,7 +4298,7 @@ mod tests {
         let started = Instant::now();
         let result = launch_via_intermediate(
             || true,
-            |status, _report, gate_r, _listener_end, _netns_end, _pty_end| {
+            |status, _report, gate_r, _listener_end, _netns_end, _pty_end, _init_end| {
                 let _ = sys::fork_single_threaded_with_no_flush(
                     || true,
                     || {
@@ -4186,6 +4318,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             false,
             &_subreaper,
             audit,
@@ -4436,10 +4569,11 @@ mod tests {
         let (out_tx, _out_rx) = UnixStream::pair().unwrap();
         let result = launch_via_intermediate(
             || false,
-            |_, _, _, _, _, _| panic!("the intermediate must not run"),
+            |_, _, _, _, _, _, _| panic!("the intermediate must not run"),
             None,
             None,
             None,
+            false,
             false,
             &subreaper,
             audit,

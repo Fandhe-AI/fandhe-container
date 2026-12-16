@@ -361,6 +361,8 @@ pub struct StagePipeline {
     seccomp_delivery: crate::seccomp::ErrnoDelivery,
     /// `--init`(方式 B)。真なら全段の後、PID 1 は exec せず子を fork して回収役に残る(SUP-8。既定 false)。
     init_process: bool,
+    /// init の回収の要約の送り先（`init_report::report_channel` の init の端。`init_process` の起動だけ。SUP-8）。
+    init_report: Option<std::os::fd::OwnedFd>,
 }
 
 impl Default for StagePipeline {
@@ -410,6 +412,7 @@ impl StagePipeline {
             listener_sender: None,
             seccomp_delivery: crate::seccomp::ErrnoDelivery::Errno,
             init_process: false,
+            init_report: None,
         }
     }
 
@@ -422,6 +425,17 @@ impl StagePipeline {
     /// 自前の最小 init にするか。
     pub(crate) fn init_process(&self) -> bool {
         self.init_process
+    }
+
+    /// init の回収の要約の送り先を持たせる(中間プロセスが PID 1 の fork の前に呼ぶ。SUP-8)。
+    pub(crate) fn with_init_report(mut self, end: std::os::fd::OwnedFd) -> Self {
+        self.init_report = Some(end);
+        self
+    }
+
+    /// init の回収の要約の送り先を取り出す(PID 1 が fork の前に 1 回だけ呼ぶ)。
+    pub(crate) fn take_init_report(&mut self) -> Option<std::os::fd::OwnedFd> {
+        self.init_report.take()
     }
 
     /// ERRNO 側の拒否の届け方を設定する(本番 launcher だけが呼ぶ。送り手があるときだけ効く。SEC-4)。

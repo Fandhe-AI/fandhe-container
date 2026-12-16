@@ -1231,6 +1231,8 @@ struct Spawned {
     root_identity: Option<crate::launch_isolation::RootIdentity>,
     /// PID 1 から受け取った init の pty の master(端末つき起動の本番の入口は必ず `Some`。CRI-6・SEC-1・#4070)。
     pty_master: Option<crate::exec::PtyMaster>,
+    /// init の回収の要約のホストの端(`--init` の本番の入口だけ `Some`。SUP-8)。
+    init_report: Option<std::fs::File>,
 }
 
 /// コンテナ ID ごとの起動結果(起動台帳の 1 件。CORE-2・REPAIR-5)。
@@ -2057,6 +2059,7 @@ impl Inner {
             mount_identities,
             root_identity,
             pty_master,
+            init_report,
         } = spawned;
         // pid 0 は実在する子ではない(`kill(0)` は自プロセスグループへ届くため、触らずに拒否する)。
         if child.pid() == 0 {
@@ -2115,6 +2118,7 @@ impl Inner {
             .with_stdin(stdin)
             .with_seccomp_listener(listener)
             .with_pty_master(pty_master)
+            .with_init_report(init_report)
             .with_launch_isolation(isolation_record)
             .with_launch_rlimits(launch_rlimits)
             .with_exit_audit(self.exit_audit_sink(), id.clone())
@@ -2788,6 +2792,7 @@ impl LaunchOps for RealOps {
             mount_identities: Some(launched.mount_identities),
             root_identity: launched.root_identity,
             pty_master: launched.pty_master,
+            init_report: launched.init_report,
         })
     }
 
@@ -3127,6 +3132,7 @@ mod tests {
                         .expect("host pty")
                         .0
                 }),
+                init_report: None,
             })
         }
 

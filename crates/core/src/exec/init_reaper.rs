@@ -6,11 +6,13 @@
 //!   マスクが exec を越えて子のエントリポイントへ引き継がれる）
 //! - `waitpid(-1, WNOHANG)` を尽きるまで回し、主の子以外（再親付けされた孤児）も回収する
 //! - 主の子を回収したらすぐ返す。残る子孫は PID 1 の終了でカーネルが止めて回収する（pid_namespaces(7)）
+//! - 回収の要約は `init_report` の道でホストへ 1 回だけ送る（成功・失敗とも。終了コードは変えない）
 //! - 未実装（REPAIR-3）: シグナルの転送と supervisor の分類の更新は #512。それまで init への `SIGTERM` は init を止め、
 //!   子はカーネルの `SIGKILL` で止まる
 
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use super::process::{ChildExit, EXIT_SETUP_FAILED};
@@ -133,12 +135,22 @@ pub(crate) fn log_line(result: &Result<Reaped, ReapFailure>) -> String {
 
 /// `--init` の PID 1 の fork 後の本体。主の子 `main` が終わるまで回収し、その終了コードを返す（SUP-8）。
 ///
-/// - 手順: fd 3 以上を `close_range` で閉じる（状態 pipe・listener の端・ホストの dirfd を残さない。CVE-2024-21626 型）
-///   → `SIGCHLD` をブロック → [`reap_until_main_exits`] を `Timeout` のたびに呼び直す
+/// - 手順: `report` 以外の fd 3 以上を `close_range` で閉じる（状態 pipe・listener の端・ホストの dirfd を残さない。
+///   CVE-2024-21626 型）→ `SIGCHLD` をブロック → [`reap_until_main_exits`] を `Timeout` のたびに呼び直す
 /// - 戻り値: [`exit_code_of`]。手順の失敗は stderr に [`LOG_PREFIX`] つきの 1 行を書き、主の子を `SIGKILL` して
 ///   [`EXIT_SETUP_FAILED`]（fail-closed。子を見張りの無いまま残さない）
+/// - `report`: 成功・失敗のどちらでも終わりに要約を 1 回送る（`init_report::write_report`）。送れなくても終了コードは変えない
 /// - fd 0〜2 は閉じない（失敗の行の書き先）。`close_range` の成功は範囲の全 fd が閉じたことをカーネルが保証する
-pub(crate) fn run_as_init(main: u32) -> i32 {
+pub(crate) fn run_as_init(main: u32, report: Option<OwnedFd>) -> i32 {
+    let (code, result) = reap_as_init(main, report.as_ref().map(AsFd::as_fd));
+    if let Some(chan) = report {
+        let _ = super::init_report::write_report(chan, &result);
+    }
+    code
+}
+
+/// [`run_as_init`] の回収の部分。戻り値は終了コードと、要約に載せる全体の結果（回収数・所要時間は通算）。
+fn reap_as_init(main: u32, keep: Option<BorrowedFd<'_>>) -> (i32, Result<Reaped, ReapFailure>) {
     let start = Instant::now();
     let failed = |kind, others| ReapFailure {
         kind,
@@ -151,7 +163,11 @@ pub(crate) fn run_as_init(main: u32) -> i32 {
             failed(ReapFailureKind::Sys(SysError::Os(sys::EINVAL)), 0),
         );
     };
-    if let Err(e) = sys::close_fds_from(3) {
+    let closed = match keep {
+        Some(keep) => sys::close_fds_from_except(3, keep),
+        None => sys::close_fds_from(3),
+    };
+    if let Err(e) = closed {
         return fail_init(Some(main), failed(ReapFailureKind::Sys(e), 0));
     }
     let blocked = match ChildSignalBlocked::block() {
@@ -161,7 +177,14 @@ pub(crate) fn run_as_init(main: u32) -> i32 {
     let mut others = 0u32;
     loop {
         match reap_until_main_exits(main, WAIT_SLICE, &blocked) {
-            Ok(r) => return exit_code_of(r.main_status),
+            Ok(r) => {
+                let total = Reaped {
+                    others: others.saturating_add(r.others),
+                    elapsed: start.elapsed(),
+                    ..r
+                };
+                return (exit_code_of(r.main_status), Ok(total));
+            }
             Err(f) if f.kind == ReapFailureKind::Timeout => {
                 others = others.saturating_add(f.others)
             }
@@ -176,14 +199,15 @@ pub(crate) fn run_as_init(main: u32) -> i32 {
     }
 }
 
-/// init の失敗を stderr へ 1 行書き、回収していない主の子 `kill` があれば `SIGKILL` して [`EXIT_SETUP_FAILED`] を返す。
-fn fail_init(kill: Option<NonZeroU32>, failure: ReapFailure) -> i32 {
+/// init の失敗を stderr へ 1 行書き、回収していない主の子 `kill` があれば `SIGKILL` する。
+/// 戻り値は [`EXIT_SETUP_FAILED`] と、要約に載せる失敗。
+fn fail_init(kill: Option<NonZeroU32>, failure: ReapFailure) -> (i32, Result<Reaped, ReapFailure>) {
     use std::io::Write as _;
     if let Some(pid) = kill {
         let _ = sys::kill_pid(pid.get(), sys::Signal::Kill);
     }
     let _ = writeln!(std::io::stderr(), "{LOG_PREFIX}{}", log_line(&Err(failure)));
-    EXIT_SETUP_FAILED
+    (EXIT_SETUP_FAILED, Err(failure))
 }
 
 /// 主の子の生の wait status を init の終了コードにする（純関数）。正常終了はその値、シグナル死は `128 + n`、
@@ -197,13 +221,13 @@ pub(crate) fn exit_code_of(status: i32) -> i32 {
 }
 
 /// 結合試験 `tests/init_reaper.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。
-/// 呼び出しプロセスを subreaper にして [`run_as_init`] を呼ぶ（fd 3 以上を閉じる。隔離した試験プロセスでだけ呼ぶ）。
+/// 呼び出しプロセスを subreaper にして [`run_as_init`] を呼ぶ（`report` 以外の fd 3 以上を閉じる。隔離した試験プロセスでだけ呼ぶ）。
 #[cfg(feature = "exec-test-support")]
-pub fn run_as_init_for_test(main: u32) -> i32 {
+pub fn run_as_init_for_test(main: u32, report: Option<OwnedFd>) -> i32 {
     if sys::set_child_subreaper(true).is_err() {
         return EXIT_SETUP_FAILED;
     }
-    run_as_init(main)
+    run_as_init(main, report)
 }
 
 /// 結合試験 `tests/init_reaper.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。

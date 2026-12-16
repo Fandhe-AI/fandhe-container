@@ -3,6 +3,8 @@
 //! supervisor 役（テストバイナリの再実行）が本物の `ControlListener` で制御ソケットを bind し、記録に自分の pid を書く。
 //! その supervisor 役を SIGKILL し、ソケットの残骸と `supervisor_pid` が残った状態を `detect_orphan` が孤児と判定することを、
 //! kill の前（`Supervised`）と記録を外した後（`NotSupervised`）と並べて照合する。root 不要で既定のテスト集合で動く。
+//! 起動時の走査 `scan_orphans` が自分と監視中と判定できないものを止めないことも照合する（実際に止めるのは
+//! `supervisor_bin_real` のシナリオ L）。
 #![cfg(target_os = "linux")]
 
 use std::num::NonZeroU32;
@@ -17,7 +19,9 @@ use fandhe_container_core::traits::{
     TraitError,
 };
 use fandhe_container_supervisor::control::listener::{ControlListener, effective_uid};
-use fandhe_container_supervisor::init::{OrphanCheck, detect_orphan};
+use fandhe_container_supervisor::init::{
+    OrphanCheck, OrphanScanReport, detect_orphan, scan_orphans,
+};
 use fandhe_container_supervisor::state::{SupervisedState, open_default_store};
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -100,17 +104,22 @@ fn detect_until(
 
 /// 記録を作り、`supervisor_pid` に自 pid を書いた（監視中と記録された）ストアを返す。
 fn supervised_store(root: &TempRoot) -> Arc<dyn StateStore> {
-    let id = ContainerId::new(ID).unwrap();
     let store = open_default_store(Some(root.0.clone())).unwrap();
+    add_supervised(&store, root, ID);
+    store
+}
+
+/// `id` の記録を作り、`supervisor_pid` に自 pid を書く。
+fn add_supervised(store: &Arc<dyn StateStore>, root: &TempRoot, id: &str) {
+    let id = ContainerId::new(id).unwrap();
     let req = CreateStateRequest::new(ContainerStatus::created(id.clone(), None), root.0.clone())
         .unwrap();
     store.create(&req).unwrap();
     let pid = NonZeroU32::new(std::process::id()).unwrap();
-    SupervisedState::attach(Arc::clone(&store), id)
+    SupervisedState::attach(Arc::clone(store), id)
         .unwrap()
         .write_supervision(SupervisionState::new(Some(pid), None, 0))
         .unwrap();
-    store
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -207,4 +216,59 @@ fn sup8_513_killed_supervisor_is_detected_as_orphan() {
         .write_supervision(SupervisionState::new(None, None, 0))
         .unwrap();
     assert_eq!(detect(&store, &root.0), OrphanCheck::NotSupervised);
+}
+
+/// SUP-8・REPAIR-4: 起動時の走査は自分（`own`）を見ず、監視中は残し、止める手立て（scope の記録）の無い孤児は
+/// 失敗に数えて止めない。どれも記録を変えない。
+#[test]
+fn sup8_5510_scan_skips_own_and_keeps_what_it_cannot_stop() {
+    let root = TempRoot::new("scan");
+    let store = supervised_store(&root);
+    add_supervised(&store, &root, "own");
+    add_supervised(&store, &root, "live");
+    let _live = ControlListener::bind(&root.0, &ContainerId::new("live").unwrap()).unwrap();
+    let before: Vec<_> = ["orphan", "own", "live"]
+        .map(|id| record(&store, id))
+        .into();
+
+    let (report, result) = scan_orphans(
+        store.as_ref(),
+        &root.0,
+        &ContainerId::new("own").unwrap(),
+        Instant::now() + LIMIT,
+    );
+    result.unwrap();
+    let mut want = OrphanScanReport::default();
+    want.kept = 1;
+    want.failed = 1;
+    assert_eq!(report, want);
+    let after: Vec<_> = ["orphan", "own", "live"]
+        .map(|id| record(&store, id))
+        .into();
+    assert_eq!(after, before);
+}
+
+/// REPAIR-5: 期限を過ぎた走査は判定に入らず `Timeout` と `truncated` を返す。
+#[test]
+fn repair5_5510_expired_scan_is_timeout() {
+    let root = TempRoot::new("scan-deadline");
+    let store = supervised_store(&root);
+    let (report, result) = scan_orphans(
+        store.as_ref(),
+        &root.0,
+        &ContainerId::new("own").unwrap(),
+        Instant::now(),
+    );
+    assert_eq!(result.unwrap_err().code(), ErrorCode::Timeout);
+    let mut want = OrphanScanReport::default();
+    want.truncated = true;
+    assert_eq!(report, want);
+}
+
+fn record(store: &Arc<dyn StateStore>, id: &str) -> fandhe_container_core::traits::StateRecord {
+    store
+        .get(&fandhe_container_core::traits::GetStateRequest::new(
+            ContainerId::new(id).unwrap(),
+        ))
+        .unwrap()
 }

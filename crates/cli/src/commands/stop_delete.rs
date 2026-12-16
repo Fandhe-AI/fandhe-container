@@ -64,7 +64,7 @@ use fandhe_container_supervisor::control::{
     CancelOutcome, PendingRestartCanceller, production_restart_canceller, production_signaler,
     production_stop_signaler,
 };
-use fandhe_container_supervisor::init::{OrphanTermination, terminate_orphan};
+use fandhe_container_supervisor::init::{OrphanTermination, OrphanTrigger, terminate_orphan};
 use fandhe_container_supervisor::logs::{CONTAINER_LOG_LOCK_WAIT, CONTAINER_LOG_REMOVE_TIMEOUT};
 use fandhe_container_supervisor::supervisor_log::{
     SUPERVISOR_LOG_REMOVE_TIMEOUT, run_log_removal_bounded,
@@ -308,7 +308,7 @@ fn stop_orphan_after(
         return Err(err);
     };
     let deadline = Instant::now() + KillTimeout::default().get();
-    match terminate_orphan(store, root, id, deadline) {
+    match terminate_orphan(store, root, id, deadline, OrphanTrigger::ExplicitStop) {
         Ok(OrphanTermination::Terminated { .. }) => {
             record_kill(recorder, true, started);
             Ok(())

@@ -25,6 +25,7 @@
 //! - I: pid namespace の TARGET（CRI-2・CORE-3・SEC-1・SEC-5・#4819）
 //! - J: `--init` の下の restart ポリシーの適用（SUP-9・SUP-8・SUP-3・#518）
 //! - K: supervisor の SIGKILL で孤児になったコンテナの継続と、`terminate_orphan` での終了（SUP-8・SUP-5・SUP-9・#515）
+//! - L: 次の supervisor の起動時の走査が孤児を止め、監視中のコンテナは止めない（SUP-8・SUP-9・REPAIR-4・#5510）
 //!
 //! # 必要環境
 //! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否する。CORE-5）
@@ -822,6 +823,7 @@ mod linux {
         scenario_i_pid_target();
         scenario_j_restart_under_init();
         scenario_k_orphan_continues_then_terminates();
+        scenario_l_startup_scan_terminates_orphan();
         println!(
             "supervisor_bin_real: start reported OK, NSpid ends with 1, monitor recorded Stopped({PROBE_EXIT}), logs captured, seccomp denial recorded once; failed start left no process; restart relaunched on the calling thread with restart_count 1 and both launches captured and audited; SIGTERM via the control channel recorded Stopped({TERM_HANDLER_EXIT}) and the stopped container was deleted; ESC-03 mount denied via the SeccompNotifyHub and recorded once"
         );
@@ -1504,9 +1506,14 @@ mod linux {
         }
     }
 
-    /// supervisor の構造化ログ（bin の入口が `<状態ルート>/@supervisor-logs/<id>.log*` へ差し替える。#2067）のうち、
-    /// `pid_shared_kill_all` の行（1 行 1 JSON）だけを取り出す。
+    /// supervisor の構造化ログのうち、`pid_shared_kill_all` の行（1 行 1 JSON）だけを取り出す。
     fn kill_all_lines(env: &Env, id: &str) -> Vec<String> {
+        log_lines(env, id, r#""event":"pid_shared_kill_all""#)
+    }
+
+    /// supervisor の構造化ログ（bin の入口が `<状態ルート>/@supervisor-logs/<id>.log*` へ差し替える。#2067）のうち、
+    /// `needle` を含む行だけを取り出す。
+    fn log_lines(env: &Env, id: &str, needle: &str) -> Vec<String> {
         let dir = env
             .root()
             .join(fandhe_container_supervisor::supervisor_log::SUPERVISOR_LOG_DIR_NAME);
@@ -1524,7 +1531,7 @@ mod linux {
                 std::fs::read_to_string(e.path())
                     .unwrap_or_default()
                     .lines()
-                    .filter(|l| l.contains(r#""event":"pid_shared_kill_all""#))
+                    .filter(|l| l.contains(needle))
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
             })
@@ -1934,7 +1941,7 @@ mod linux {
     /// `Stopped`（終了コードなし・`supervisor_pid` なし）にする。re-adopt（#5508）は扱わない。
     fn scenario_k_orphan_continues_then_terminates() {
         use fandhe_container_supervisor::init::{
-            OrphanCheck, OrphanTermination, detect_orphan, terminate_orphan,
+            OrphanCheck, OrphanTermination, OrphanTrigger, detect_orphan, terminate_orphan,
         };
         use std::os::unix::process::ExitStatusExt as _;
 
@@ -1988,8 +1995,14 @@ mod linux {
         assert_eq!(env.record(&id).status().state(), ContainerState::Running);
 
         // 終了: CLI の stop と同じ入口。止めるのは記録済みの scope の中の PID 1 だけ。
-        let done = terminate_orphan(env.store.as_ref(), &env.root(), &cid(&id), deadline())
-            .unwrap_or_else(|e| panic!("terminate_orphan failed: {e:?}"));
+        let done = terminate_orphan(
+            env.store.as_ref(),
+            &env.root(),
+            &cid(&id),
+            deadline(),
+            OrphanTrigger::ExplicitStop,
+        )
+        .unwrap_or_else(|e| panic!("terminate_orphan failed: {e:?}"));
         assert_eq!(done, OrphanTermination::Terminated { killed: Some(1) });
         assert!(no_probe_remains(), "no probe process may remain");
         let rec = env.record(&id);
@@ -2000,6 +2013,124 @@ mod linux {
         assert_eq!(detect(), OrphanCheck::NotSupervised);
         println!(
             "supervisor_bin_real: scenario=K ok (orphan: after SIGKILL of the supervisor the container kept running and was detected as orphaned; terminate_orphan killed 1 process via cgroup.kill and recorded an explicit Stopped without an exit code)"
+        );
+    }
+
+    /// `id` の判定。
+    fn orphan_check(
+        env: &Env,
+        id: &str,
+    ) -> Result<
+        fandhe_container_supervisor::init::OrphanCheck,
+        fandhe_container_core::traits::TraitError,
+    > {
+        let deadline = Instant::now() + HANDLER_WAIT;
+        fandhe_container_supervisor::init::detect_orphan(
+            env.store.as_ref(),
+            &env.root(),
+            &cid(id),
+            deadline,
+        )
+    }
+
+    /// 制御ソケットの bind と記録の更新は OK 報告より後に起こり得るので、`Supervised` になるまで期限つきで待つ。
+    fn wait_supervised(env: &Env, id: &str) {
+        let bound_by = Instant::now() + HANDLER_WAIT;
+        loop {
+            let seen = orphan_check(env, id);
+            if matches!(
+                seen,
+                Ok(fandhe_container_supervisor::init::OrphanCheck::Supervised)
+            ) {
+                return;
+            }
+            assert!(Instant::now() < bound_by, "never supervised: {seen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// supervisor だけを SIGKILL して孤児を作る（シナリオ K と同じ）。監視中になるのを待ってから kill し、回収する。
+    fn orphan_by_sigkill(env: &Env, id: &str, sup: &mut Supervisor) {
+        use std::os::unix::process::ExitStatusExt as _;
+        wait_supervised(env, id);
+        sup.child.kill().expect("SIGKILL the supervisor");
+        reap_bounded(&mut sup.child, Duration::from_secs(10));
+        let status = sup.child.try_wait().expect("try_wait");
+        assert_eq!(status.and_then(|s| s.signal()), Some(9), "{status:?}");
+        let seen = orphan_check(env, id);
+        assert!(
+            matches!(
+                seen,
+                Ok(fandhe_container_supervisor::init::OrphanCheck::Orphaned { .. })
+            ),
+            "the container must be orphaned: {seen:?}"
+        );
+    }
+
+    /// シナリオ L: 起動時の走査での孤児の終了（D3・SUP-8・SUP-9・REPAIR-4。#5510）。
+    ///
+    /// A・B を起動し、A の supervisor だけを SIGKILL して孤児にする。C の supervisor の起動時の走査は A を `cgroup.kill` で止めて
+    /// `Stopped`（終了コードなし・明示 stop は記録しない。unless-stopped の再開を妨げない）にし、監視中の B と自分の C は止めない。
+    /// 走査の 1 行 1 JSON（`scan_orphans`）の件数で、B を判定した後であることを確かめる。最後に B・C を制御チャネルで止める。
+    fn scenario_l_startup_scan_terminates_orphan() {
+        let env = Env::new("l", true, Probe::Term);
+        let ids = ["a", "b", "c"].map(|n| format!("sbl{n}{}", std::process::id()));
+        let [a, b, c] = &ids;
+        for id in &ids {
+            env.create(id);
+        }
+        let start = |id: &str| {
+            let sup = spawn_supervisor(&env, id, None);
+            match sup.report() {
+                StartReport::Started { pid } => wait_sigterm_handler(pid.get()),
+                other => panic!("expected OK, got {other:?}"),
+            }
+            sup
+        };
+        let mut sup_a = start(a);
+        let mut sup_b = start(b);
+        orphan_by_sigkill(&env, a, &mut sup_a);
+        // B の supervisor が監視中と記録されてから C を起動する（走査が B を見て残すことを照合するため）。
+        wait_supervised(&env, b);
+        assert_eq!(probe_processes(), 2, "A and B must be running");
+
+        let mut sup_c = start(c);
+        let needle = r#""operation":"scan_orphans""#;
+        let bound_by = Instant::now() + HANDLER_WAIT;
+        let line = loop {
+            if let Some(l) = log_lines(&env, c, needle).pop() {
+                break l;
+            }
+            assert!(Instant::now() < bound_by, "no scan_orphans line from C");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            line.contains(
+                r#""result":"ok","code":"","terminated":1,"kept":1,"failed":0,"truncated":false"#
+            ),
+            "{line}"
+        );
+        let rec = env.record(a);
+        assert_eq!(rec.status().state(), ContainerState::Stopped);
+        assert_eq!(rec.status().exit_code(), None);
+        assert_eq!(rec.supervisor_pid(), None);
+        assert_eq!(rec.explicit_stop(), ExplicitStop::NotRecorded);
+        for id in [b, c] {
+            assert_eq!(
+                env.record(id).status().state(),
+                ContainerState::Running,
+                "{id}"
+            );
+        }
+        assert_eq!(probe_processes(), 2, "only B and C may run");
+
+        for (id, sup) in [(b, &mut sup_b), (c, &mut sup_c)] {
+            send_term(&env, id, ControlSignaler::for_stop(env.root()));
+            assert_eq!(sup.exit_code(), 0, "{id}");
+        }
+        assert!(no_probe_remains(), "no probe process may remain");
+        println!(
+            "supervisor_bin_real: scenario=L ok (startup scan: the next supervisor terminated the orphan via cgroup.kill and recorded Stopped without an explicit stop; the supervised container and itself kept running)"
         );
     }
 

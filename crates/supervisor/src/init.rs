@@ -3,7 +3,7 @@
 //! 孤児は「記録に `supervisor_pid` が残っているのに、制御ソケットに listen 側が居ない」コンテナ。supervisor は正常に
 //! 終わるとき `supervisor_pid` を `None` に戻すので、残っていれば異常終了（SIGKILL 等）したと分かる。
 //! 記録の pid へはシグナルを送らず、生存の判定にも使わない（pid 再利用。SEC-1）。
-//! 既定のポリシーは終了で、止めるのは呼び出し元が明示したときだけ（[`terminate_orphan`]。孤児になっただけでは止めない）。
+//! 既定のポリシーは終了で、止めるのは CLI の `stop` と supervisor の起動時の走査（[`scan_orphans`]）だけ（孤児になっただけでは止めない）。
 //! re-adopt は PID 1 の同一性の証跡が要り、まだ無い。方式とポリシーは `docs/design/init-mechanism.md`（D3）。
 
 use std::num::NonZeroU32;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_core::traits::{
     ContainerId, ContainerState, ContainerStatus, ErrorCode, ExplicitStop, GetStateRequest,
-    StateRecord, StateStore, SupervisionState, TraitError, UpdateStateRequest,
+    ListStateRequest, StateRecord, StateStore, SupervisionState, TraitError, UpdateStateRequest,
 };
 
 use crate::control::client::ListenerProbe;
@@ -65,10 +65,20 @@ pub enum OrphanTermination {
     },
 }
 
-/// コンテナ `id` が孤児なら終わらせる（D3 の既定ポリシー。CLI の `stop` などの明示の契機から呼ぶ。SUP-8）。
+/// [`terminate_orphan`] を呼んだ契機。明示 stop を記録するかを決める（SUP-9）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OrphanTrigger {
+    /// CLI の `stop`。明示 stop として記録する（unless-stopped で再開させない）。
+    ExplicitStop,
+    /// supervisor の起動時の走査（[`scan_orphans`]）。利用者は止めていないので明示 stop は記録しない（既存の値は保つ）。
+    StartupScan,
+}
+
+/// コンテナ `id` が孤児なら終わらせる（D3 の既定ポリシー。CLI の `stop` と起動時の走査から呼ぶ。SUP-8）。
 ///
 /// - 手順: [`detect_orphan`] と同じ判定 → 記録済みの scope の `fc-<id>@<instance>` へ `cgroup.kill` → 空を待つ → 記録を `Stopped`
-/// - 明示 stop として記録する（`ExplicitStop::Recorded`。unless-stopped で再開させない。SUP-9）
+/// - 明示 stop の記録は `trigger` で決める（[`OrphanTrigger`]。SUP-9）
 /// - stop-signal と猶予は省く。PID 1 の同一性の証跡（`docs/design/exec-without-supervisor.md` 案 (iii)）が無く、宛先を
 ///   確かめられないため。記録の pid へ `kill(2)` は送らない（SEC-1）。止めるのは検証済みの cgroup の中だけ
 /// - エラー: 判定のエラーはそのまま。scope の記録が無ければ `FailedPrecondition`（プロセスが居ないと確かめられない）。
@@ -80,9 +90,10 @@ pub fn terminate_orphan(
     state_root: &Path,
     id: &ContainerId,
     deadline: Instant,
+    trigger: OrphanTrigger,
 ) -> Result<OrphanTermination, TraitError> {
     let started = Instant::now();
-    let result = terminate(store, state_root, id, deadline);
+    let result = terminate(store, state_root, id, deadline, trigger);
     let outcome = result.as_ref().map(|t| match t {
         OrphanTermination::NotOrphaned(c) => check_word(*c),
         OrphanTermination::Terminated { .. } => "terminated",
@@ -96,6 +107,7 @@ fn terminate(
     state_root: &Path,
     id: &ContainerId,
     deadline: Instant,
+    trigger: OrphanTrigger,
 ) -> Result<OrphanTermination, TraitError> {
     let (check, record) = detect(store, state_root, id, deadline)?;
     if !matches!(check, OrphanCheck::Orphaned { .. }) {
@@ -108,25 +120,109 @@ fn terminate(
         )
     })?;
     let (_, killed) = crate::pid_share::kill_all(id, placement, deadline)?;
-    store.update(&stopped_request(&record))?;
+    store.update(&stopped_request(&record, trigger))?;
     Ok(OrphanTermination::Terminated { killed })
 }
 
-/// 止めた孤児の記録の更新。`Stopped` 済みならその状態（終了コード）を保ち、監視者を外して明示 stop を残す。
-fn stopped_request(record: &StateRecord) -> UpdateStateRequest {
+/// 止めた孤児の記録の更新。`Stopped` 済みならその状態（終了コード）を保ち、監視者を外す。明示 stop は `trigger` しだい。
+fn stopped_request(record: &StateRecord, trigger: OrphanTrigger) -> UpdateStateRequest {
     let status = record.status();
     let next = if status.state() == ContainerState::Stopped {
         status.clone()
     } else {
         ContainerStatus::stopped(status.id().clone(), None)
     };
-    UpdateStateRequest::new(next, record.revision())
-        .with_supervision(SupervisionState::new(
-            None,
-            record.health(),
-            record.restart_count(),
-        ))
-        .with_explicit_stop(ExplicitStop::Recorded)
+    let req = UpdateStateRequest::new(next, record.revision()).with_supervision(
+        SupervisionState::new(None, record.health(), record.restart_count()),
+    );
+    match trigger {
+        OrphanTrigger::ExplicitStop => req.with_explicit_stop(ExplicitStop::Recorded),
+        OrphanTrigger::StartupScan => req,
+    }
+}
+
+/// 起動時の走査で見る記録の上限（REPAIR-5）。超えた分は見ない（`truncated`）。
+pub const MAX_SCAN_RECORDS: usize = 4096;
+/// 起動時の走査の全体の期限（REPAIR-5）。孤児 1 件の判定に不在の再試行の窓（約 0.5 秒）がかかるので、1 回で止められる
+/// 孤児は数件まで。残りは次の起動か CLI の `stop` が止める。
+pub const SCAN_BUDGET: Duration = Duration::from_secs(2);
+const SCAN_PAGE_SIZE: NonZeroU32 = NonZeroU32::new(256).unwrap();
+
+/// [`scan_orphans`] の件数（ID は含めない）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OrphanScanReport {
+    /// 止めた孤児の数。
+    pub terminated: u32,
+    /// 判定して止めなかった数（監視中・監視者なし）。
+    pub kept: u32,
+    /// 判定・終了に失敗した数（止めていない。各 ID の結果は [`terminate_orphan`] のログ）。
+    pub failed: u32,
+    /// 上限（[`MAX_SCAN_RECORDS`]）か期限で、見ていない記録が残った。
+    pub truncated: bool,
+}
+
+/// 状態ルートの記録を一覧し、孤児を終わらせる（supervisor の起動時の走査。D3・SUP-8・REPAIR-4・REPAIR-5）。
+///
+/// - 対象: `supervisor_pid` が残る記録のうち `own`（自分が監視するコンテナ）以外。各件は [`terminate_orphan`]
+///   （[`OrphanTrigger::StartupScan`]）で、判定できないものは止めない
+/// - 1 件の失敗で止めず、件数と所要時間を 1 行 1 JSON で stderr へ出す。一覧の失敗・期限切れは `Err` で、それまでの件数も返す
+/// - スレッドは作らない（呼び出し元は restart の再 launch の単一スレッドの前提を持つ）
+pub fn scan_orphans(
+    store: &dyn StateStore,
+    state_root: &Path,
+    own: &ContainerId,
+    deadline: Instant,
+) -> (OrphanScanReport, Result<(), TraitError>) {
+    let started = Instant::now();
+    let mut report = OrphanScanReport::default();
+    let result = scan(store, state_root, own, deadline, &mut report);
+    emit(&scan_log_line(
+        &report,
+        result.as_ref().err(),
+        started.elapsed(),
+    ));
+    (report, result)
+}
+
+fn scan(
+    store: &dyn StateStore,
+    state_root: &Path,
+    own: &ContainerId,
+    deadline: Instant,
+    report: &mut OrphanScanReport,
+) -> Result<(), TraitError> {
+    let mut req = ListStateRequest::new(SCAN_PAGE_SIZE)?;
+    let mut seen = 0usize;
+    loop {
+        check_scan_deadline(deadline, report)?;
+        let page = store.list(&req)?;
+        let next = page.next_cursor().cloned();
+        for record in page.into_records() {
+            if seen >= MAX_SCAN_RECORDS {
+                report.truncated = true;
+                return Ok(());
+            }
+            seen += 1;
+            let id = record.status().id();
+            if id == own || record.supervisor_pid().is_none() {
+                continue;
+            }
+            check_scan_deadline(deadline, report)?;
+            let slot =
+                match terminate_orphan(store, state_root, id, deadline, OrphanTrigger::StartupScan)
+                {
+                    Ok(OrphanTermination::Terminated { .. }) => &mut report.terminated,
+                    Ok(_) => &mut report.kept,
+                    Err(_) => &mut report.failed,
+                };
+            *slot = slot.saturating_add(1);
+        }
+        match next {
+            Some(cursor) => req = ListStateRequest::new(SCAN_PAGE_SIZE)?.with_cursor(cursor),
+            None => return Ok(()),
+        }
+    }
 }
 
 /// 判定。`Orphaned` のときの記録は接続の後に読み直したもの（終了の更新の CAS に使う）。
@@ -170,6 +266,30 @@ fn log_line(operation: &str, outcome: Result<&str, &TraitError>, elapsed: Durati
     };
     format!(
         "{{\"component\":\"supervisor.init\",\"operation\":\"{operation}\",\"result\":\"{outcome}\",\"code\":\"{code}\",\"elapsed_us\":{}}}\n",
+        elapsed.as_micros()
+    )
+}
+
+fn check_scan_deadline(deadline: Instant, report: &mut OrphanScanReport) -> Result<(), TraitError> {
+    if Instant::now() < deadline {
+        return Ok(());
+    }
+    report.truncated = true;
+    Err(TraitError::new(
+        ErrorCode::Timeout,
+        "the orphan scan did not finish within the deadline",
+    ))
+}
+
+/// 走査の 1 行（件数・固定語彙・数値だけ）。
+fn scan_log_line(report: &OrphanScanReport, err: Option<&TraitError>, elapsed: Duration) -> String {
+    let (result, code) = err.map_or(("ok", ""), |e| ("error", e.code().as_str()));
+    format!(
+        "{{\"component\":\"supervisor.init\",\"operation\":\"scan_orphans\",\"result\":\"{result}\",\"code\":\"{code}\",\"terminated\":{},\"kept\":{},\"failed\":{},\"truncated\":{},\"elapsed_us\":{}}}\n",
+        report.terminated,
+        report.kept,
+        report.failed,
+        report.truncated,
         elapsed.as_micros()
     )
 }
@@ -246,10 +366,10 @@ mod tests {
     #[test]
     fn sup8_514_terminated_running_orphan_becomes_stopped_without_exit_code() {
         let id = ContainerId::new("c1").unwrap();
-        let req = stopped_request(&with_status(ContainerStatus::running(
-            id.clone(),
-            NonZeroU32::new(7),
-        )));
+        let req = stopped_request(
+            &with_status(ContainerStatus::running(id.clone(), NonZeroU32::new(7))),
+            OrphanTrigger::ExplicitStop,
+        );
         assert_eq!(req.status(), &ContainerStatus::stopped(id, None));
         assert_eq!(req.expected_revision(), StateRevision::from_raw(9));
         assert_eq!(
@@ -263,9 +383,44 @@ mod tests {
     #[test]
     fn sup8_514_already_stopped_orphan_keeps_its_exit_code() {
         let id = ContainerId::new("c1").unwrap();
-        let req = stopped_request(&with_status(ContainerStatus::stopped(id.clone(), Some(3))));
+        let req = stopped_request(
+            &with_status(ContainerStatus::stopped(id.clone(), Some(3))),
+            OrphanTrigger::ExplicitStop,
+        );
         assert_eq!(req.status(), &ContainerStatus::stopped(id, Some(3)));
         assert_eq!(req.explicit_stop(), Some(ExplicitStop::Recorded));
+    }
+
+    /// SUP-9: 起動時の走査で止めた孤児は明示 stop を記録しない（未指定の update は既存の値を保つ。unless-stopped を妨げない）。
+    #[test]
+    fn sup9_5510_startup_scan_does_not_record_explicit_stop() {
+        let id = ContainerId::new("c1").unwrap();
+        let req = stopped_request(
+            &with_status(ContainerStatus::running(id.clone(), NonZeroU32::new(7))),
+            OrphanTrigger::StartupScan,
+        );
+        assert_eq!(req.status(), &ContainerStatus::stopped(id, None));
+        assert_eq!(
+            req.supervision(),
+            Some(SupervisionState::new(None, None, 2))
+        );
+        assert_eq!(req.explicit_stop(), None);
+    }
+
+    /// REPAIR-4: 走査の結果は件数だけの 1 行 1 JSON（ID・pid は出さない）。
+    #[test]
+    fn repair4_5510_scan_log_line() {
+        let report = OrphanScanReport {
+            terminated: 1,
+            kept: 2,
+            truncated: true,
+            ..OrphanScanReport::default()
+        };
+        let e = TraitError::new(ErrorCode::Timeout, "x");
+        assert_eq!(
+            scan_log_line(&report, Some(&e), Duration::from_micros(9)),
+            "{\"component\":\"supervisor.init\",\"operation\":\"scan_orphans\",\"result\":\"error\",\"code\":\"TIMEOUT\",\"terminated\":1,\"kept\":2,\"failed\":0,\"truncated\":true,\"elapsed_us\":9}\n"
+        );
     }
 
     /// REPAIR-4: 終了の結果も同じ形の 1 行 1 JSON で出す。

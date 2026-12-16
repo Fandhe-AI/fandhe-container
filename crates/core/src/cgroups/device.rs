@@ -406,7 +406,7 @@ pub struct DeviceProgram {
 impl DeviceProgram {
     /// 許可リストから組み立てる。上限超過は `InvalidArgument`（`BuildDeviceProgram` 段）。
     pub fn from_allow_list(list: &DeviceAllowList) -> Result<Self, CgroupError> {
-        build_device_program(list.rules())
+        build_device_program(list.rules(), &[])
     }
 
     /// OCI 既定の許可リストの後ろに `extra` を足して組み立てる（GPU-4・TASK-129.2）。
@@ -415,13 +415,9 @@ impl DeviceProgram {
     /// 既定拒否を変えない。上限超過は `InvalidArgument`（`BuildDeviceProgram` 段）で、呼び出し側は起動しない
     /// （fail-closed）。OCI 既定が 55 命令、[`DeviceRule::exact`] が 1 件 6 命令のため、命令数からは `extra` は 673 件まで。
     /// verifier の探索量の上限に先に当たるかは実機で未確認（ロードの失敗も fail-closed）。
+    /// `extra` は複製せず、命令数を確かめてから上限内の分だけ確保する。
     pub fn with_extra_rules(extra: &[DeviceRule]) -> Result<Self, CgroupError> {
-        let rules: Vec<DeviceRule> = OCI_DEFAULT_DEVICE_RULES
-            .iter()
-            .chain(extra)
-            .copied()
-            .collect();
-        build_device_program(&rules)
+        build_device_program(&OCI_DEFAULT_DEVICE_RULES, extra)
     }
 
     /// 命令列。
@@ -457,18 +453,22 @@ fn build_error(message: String) -> CgroupError {
     )
 }
 
-/// 前置き（6 命令）・規則・既定拒否の末尾（2 命令）を組み立てる。
+/// 前置き（6 命令）・規則（`base` の後ろに `extra`）・既定拒否の末尾（2 命令）を組み立てる。
 ///
 /// 命令列のレイアウト: `r1` は `struct bpf_cgroup_dev_ctx`（`u32 access_type`〔`(ACC << 16) | DEV`〕・`u32 major`・`u32 minor`）を指す。
 /// 前置きで種別・アクセス・major・minor を `r2`〜`r5` へ読み、規則ごとに「種別一致・許可外アクセスビット無し・major
 /// 一致・（全範囲でなければ）minor 一致」で `r0 = 1; exit`、不一致は次の規則へ前方ジャンプする。末尾は
 /// `r0 = 0; exit`（既定拒否）。許可外アクセスは `deny_mask`（`0xFFFF & !allowed`）との `JSET` で判定するため、
 /// 未知のアクセスビットも拒否側に倒れる（fail-closed）。
-fn build_device_program(rules: &[DeviceRule]) -> Result<DeviceProgram, CgroupError> {
+fn build_device_program(
+    base: &[DeviceRule],
+    extra: &[DeviceRule],
+) -> Result<DeviceProgram, CgroupError> {
     const PRELUDE: usize = 6;
     const TAIL: usize = 2;
+    let rules = || base.iter().chain(extra);
     let mut total = PRELUDE + TAIL;
-    for r in rules {
+    for r in rules() {
         total = total.saturating_add(r.insn_len());
     }
     if total > DEVICE_PROGRAM_MAX_INSNS {
@@ -496,7 +496,7 @@ fn build_device_program(rules: &[DeviceRule]) -> Result<DeviceProgram, CgroupErr
     p.push(EbpfInstruction::ldx_mem_w(r4, r1, CTX_OFF_MAJOR));
     p.push(EbpfInstruction::ldx_mem_w(r5, r1, CTX_OFF_MINOR));
 
-    for rule in rules {
+    for rule in rules() {
         let len = rule.insn_len();
         // i 番目の分岐から次の規則の先頭までの前方ジャンプ量。
         let off = |i: usize| -> Result<i16, CgroupError> {
@@ -762,7 +762,9 @@ mod tests {
             DeviceAccess::READ.union(DeviceAccess::WRITE),
         );
         assert!(!rule.access().contains(DeviceAccess::MKNOD));
-        let p = build_device_program(&[rule]).expect("builds").to_le_bytes();
+        let p = build_device_program(&[rule], &[])
+            .expect("builds")
+            .to_le_bytes();
         assert_eq!(run(&p, ctx(C, RD, 1, 3)), 1);
         assert_eq!(run(&p, ctx(C, WR, 1, 3)), 1);
         assert_eq!(run(&p, ctx(C, RD | WR, 1, 3)), 1);
@@ -773,7 +775,9 @@ mod tests {
     #[test]
     fn sec1_task32_rule_minor_any() {
         let rule = DeviceRule::new(DeviceType::Char, 200, DeviceMinor::Any, DeviceAccess::RWM);
-        let p = build_device_program(&[rule]).expect("builds").to_le_bytes();
+        let p = build_device_program(&[rule], &[])
+            .expect("builds")
+            .to_le_bytes();
         assert_eq!(run(&p, ctx(C, RD, 200, 0)), 1);
         assert_eq!(run(&p, ctx(C, RD, 200, 1_048_575)), 1);
         assert_eq!(run(&p, ctx(C, RD, 201, 0)), 0);
@@ -782,7 +786,7 @@ mod tests {
 
     #[test]
     fn sec1_task32_empty_rules_deny_all() {
-        let p = build_device_program(&[]).expect("builds");
+        let p = build_device_program(&[], &[]).expect("builds");
         assert_eq!(p.len(), 8);
         assert_eq!(run(&p.to_le_bytes(), ctx(C, RD, 1, 3)), 0);
     }
@@ -795,9 +799,10 @@ mod tests {
             DeviceMinor::Exact(3),
             DeviceAccess::RWM,
         );
-        let ok = build_device_program(&vec![rule; 681]).expect("4094 instructions fit");
+        let ok = build_device_program(&vec![rule; 681], &[]).expect("4094 instructions fit");
         assert_eq!(ok.len(), 4094);
-        let err = build_device_program(&vec![rule; 682]).expect_err("4100 instructions exceed");
+        let err =
+            build_device_program(&vec![rule; 682], &[]).expect_err("4100 instructions exceed");
         assert_eq!(err.code, ErrorCode::InvalidArgument);
         assert_eq!(err.step, CgroupStep::BuildDeviceProgram);
         assert_eq!(
@@ -899,6 +904,13 @@ mod tests {
         assert_eq!(
             err.message,
             "device cgroup program needs 4099 instructions, exceeding the limit of 4096"
+        );
+        // 巨大な入力も確保の前に拒否する（件数を数えるだけで、規則は複製しない）。
+        let huge = vec![rule; 1_000_000];
+        let err = DeviceProgram::with_extra_rules(&huge).expect_err("exceeds the limit");
+        assert_eq!(
+            err.message,
+            "device cgroup program needs 6000055 instructions, exceeding the limit of 4096"
         );
     }
 

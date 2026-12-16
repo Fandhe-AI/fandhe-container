@@ -37,7 +37,7 @@
 ジョブ・ステップの構成（実機前提のステップ・委譲スコープ・watchdog・bench-regression など）の詳細は
 [ci-pipeline](ci-pipeline.md) の同名の節にある（実機前提のステップ・委譲スコープは [ci-real-machine-steps](ci-real-machine-steps.md)）。
 `.github/`・`scripts/`・`benches/`・`.cargo/`・`docs/verification/`・`Makefile` などを読む・編集すると読み込まれる
-（ci-real-machine-steps は `.github/`・`docs/verification/` と、そこに書いたスクリプトだけ）。
+（ci-real-machine-steps の索引から分けた各ファイルは、本文が名指しする workflow・スクリプト・docs・試験のファイルだけ）。
 
 ## 3 OS CI（macOS・Windows・Linux 一級対応）
 

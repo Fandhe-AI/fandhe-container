@@ -11,7 +11,7 @@
 //! <kind> <len>\n<len バイトの UTF-8>\n     (繰り返し)
 //! ```
 //!
-//! `kind` は閉じた語彙 `ulimit`・`env`・`ipc`・`shm-size`・`tmpfs`・`cap-drop`・`cap-add`・`read-only`・`network`・`add-host`・`dns`・`pasta`・
+//! `kind` は閉じた語彙 `ulimit`・`env`・`ipc`・`shm-size`・`tmpfs`・`cap-drop`・`cap-add`・`read-only`・`init`・`network`・`add-host`・`dns`・`pasta`・
 //! `publish`・`health-cmd`・`health-interval`・`health-timeout`・`health-start-period`・`health-retries`(+ 作成世代の `gen`)。
 //! `len` は 10 進(先頭 0 と `+` は不可)。中身は Docker 構文の生の文字列で、復号のたびに既存のパーサ([`Ulimit::parse`] 等)へ通し直す
 //! (未信頼の入力。値の改行を許すため長さ接頭辞にする)。符号化と復号を同じ型に置き、壊れた文書を作れないようにする(REPAIR-2)。
@@ -20,6 +20,7 @@
 //! - `cap-add`(CLI-1・SEC-1): 名前の上限は `cap-drop` と同じ。復号のたびに `cap-drop` と組で `resolve_add_drop` に通す
 //!   (既定外・`ALL` は `PermissionDenied`、同名・未知名は `InvalidArgument`)。
 //! - `read-only`(CLI-1・SUP-12): 本体は固定値 `true` だけ(`false` や空・重複は拒否。`--read-only` は狭める方向だけ)。
+//! - `init`(SUP-8・CLI-1): 本体は固定値 `true` だけ(`false` や空・重複は拒否。無ければ PID 1 はエントリポイントのまま)。
 //! - `network`・`add-host`・`dns`(NET-6・NET-12・D4): `network` は 1 レコード(64 バイト以下)、`add-host` は 256 件以下(1 件 299 バイト以下)、
 //!   `dns` は 32 件以下(1 件 45 バイト以下)。復号のたびに net のパーサで再検証し、`network` が無ければ `LaunchNetworkMode::FromConfig`。
 //! - `pasta`(NET-9・PLUG-11・rootless-network.md 12.4): 本文 4096 バイト以下・重複は拒否。ユーザー定義名の `network` のときだけ置ける(違えば `InvalidArgument`)。
@@ -74,8 +75,8 @@ const CAP_DROP_RECORD_MAX: usize = MAX_DROP_NAME_BYTES;
 pub const GENERATION_MAX: usize = 64;
 /// 作成世代の記録(`gen <len>\n<値>\n`)の最大バイト数(後から足す分を、全体の上限の検査で確保する)。
 const GENERATION_RECORD_RESERVE: usize = 4 + 1 + 2 + 1 + GENERATION_MAX + 1;
-/// `read-only` の本文の最大バイト数(固定値 `true` の 4)。
-const READ_ONLY_RECORD_MAX: usize = 4;
+/// `read-only`・`init` の本文の最大バイト数(固定値 `true` の 4)。
+const FLAG_RECORD_MAX: usize = 4;
 /// `network` の本文の最大バイト数(net のネットワーク名の上限。D4)。
 const NETWORK_RECORD_MAX: usize = NAME_MAX_LEN;
 /// `add-host` 1 件の最大バイト数(net の `MAX_ADD_HOST_LEN`。D4)。
@@ -113,6 +114,8 @@ pub struct ContainerOptionsDocument {
     cap_add: Vec<String>,
     /// `--read-only`(true のとき `root.readonly` を実効的に true にする)。
     read_only: bool,
+    /// `--init`(true のとき PID 1 を自前の最小 init にする。SUP-8)。
+    init: bool,
     /// `--network` の生の文字列(構築時に net のパーサで検証済み。NET-6)。
     network: Option<String>,
     /// `--add-host` の生の文字列(`<host>:<ip>`。検証済み。NET-12)。
@@ -154,6 +157,7 @@ impl std::fmt::Debug for ContainerOptionsDocument {
             .field("cap_drop", &self.cap_drop)
             .field("cap_add", &self.cap_add)
             .field("read_only", &self.read_only)
+            .field("init", &self.init)
             .field("network", &self.network)
             .field("add_hosts", &self.add_hosts)
             .field("dns", &self.dns)
@@ -197,6 +201,7 @@ impl ContainerOptionsDocument {
             cap_drop: Vec::new(),
             cap_add: Vec::new(),
             read_only: false,
+            init: false,
             network: None,
             add_hosts: Vec::new(),
             dns: Vec::new(),
@@ -287,6 +292,15 @@ impl ContainerOptionsDocument {
     /// 含む)で再検査する。create が書けても start の読み取りが拒否する文書を作らない(REPAIR-2)。
     pub fn with_read_only(mut self, read_only: bool) -> Result<Self, TraitError> {
         self.read_only = read_only;
+        if self.encode().len() + GENERATION_RECORD_RESERVE > OPTIONS_DOC_MAX_BYTES {
+            return Err(invalid("options document is too large"));
+        }
+        Ok(self)
+    }
+
+    /// `--init` を持たせる(SUP-8・CLI-1)。false は「指定なし」。文書全体の上限は `with_read_only` と同じ基準で再検査する。
+    pub fn with_init(mut self, init: bool) -> Result<Self, TraitError> {
+        self.init = init;
         if self.encode().len() + GENERATION_RECORD_RESERVE > OPTIONS_DOC_MAX_BYTES {
             return Err(invalid("options document is too large"));
         }
@@ -453,6 +467,11 @@ impl ContainerOptionsDocument {
         self.read_only
     }
 
+    /// `--init` が指定されたか。
+    pub fn init(&self) -> bool {
+        self.init
+    }
+
     /// `--cap-drop` の生の名前。
     pub fn cap_drop(&self) -> &[String] {
         &self.cap_drop
@@ -495,6 +514,7 @@ impl ContainerOptionsDocument {
             && self.cap_drop.is_empty()
             && self.cap_add.is_empty()
             && !self.read_only
+            && !self.init
             && self.network.is_none()
             && self.add_hosts.is_empty()
             && self.dns.is_empty()
@@ -552,6 +572,7 @@ impl ContainerOptionsDocument {
             .with_cap_drop(cap_drop)
             .with_cap_add(cap_add)
             .with_read_only(self.read_only)
+            .with_init(self.init)
             .with_network(network);
         self.check_pasta_network()?;
         if let Some(def) = self.healthcheck()? {
@@ -607,6 +628,9 @@ impl ContainerOptionsDocument {
         if self.read_only {
             put("read-only", "true");
         }
+        if self.init {
+            put("init", "true");
+        }
         if let Some(s) = &self.network {
             put("network", s);
         }
@@ -656,6 +680,7 @@ impl ContainerOptionsDocument {
         let mut cap_drop: Vec<String> = Vec::new();
         let mut cap_add: Vec<String> = Vec::new();
         let mut read_only = false;
+        let mut init = false;
         let mut network: Option<String> = None;
         let (mut add_hosts, mut dns): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         let mut publish: Vec<String> = Vec::new();
@@ -695,7 +720,7 @@ impl ContainerOptionsDocument {
                 "shm-size" => SHM_RECORD_MAX,
                 "tmpfs" => TMPFS_RECORD_MAX,
                 "cap-drop" | "cap-add" => CAP_DROP_RECORD_MAX,
-                "read-only" => READ_ONLY_RECORD_MAX,
+                "read-only" | "init" => FLAG_RECORD_MAX,
                 "network" => NETWORK_RECORD_MAX,
                 "add-host" => ADD_HOST_RECORD_MAX,
                 "dns" => DNS_RECORD_MAX,
@@ -726,6 +751,14 @@ impl ContainerOptionsDocument {
                         return Err(invalid("a read-only record is invalid"));
                     }
                     if std::mem::replace(&mut read_only, true) {
+                        return Err(invalid("an options record is duplicated"));
+                    }
+                }
+                "init" => {
+                    if text != "true" {
+                        return Err(invalid("an init record is invalid"));
+                    }
+                    if std::mem::replace(&mut init, true) {
                         return Err(invalid("an options record is duplicated"));
                     }
                 }
@@ -798,6 +831,7 @@ impl ContainerOptionsDocument {
             .with_cap_drop(cap_drop)?
             .with_cap_add(cap_add)?
             .with_read_only(read_only)?
+            .with_init(init)?
             .with_network(network, add_hosts, dns)?
             .with_pasta(pasta)?
             .with_publish(publish)?
@@ -1161,6 +1195,48 @@ tmpfs 14\n/run:rw,noexec\n";
         let dup =
             ContainerOptionsDocument::decode(b"FCOPT1\nread-only 4\ntrue\nread-only 4\ntrue\n")
                 .expect_err("dup");
+        assert_eq!(dup.message(), "an options record is duplicated");
+    }
+
+    /// SUP-8・CLI-1: `init` は符号化の具体値・往復・変換後の `launch_options` が一致し、旧形式は false。
+    /// 本体が `true` 以外・空・重複は固定文言で拒否する(知らない値を「指定なし」に倒さない)。
+    #[test]
+    fn sup8_options_document_init_round_trip() {
+        let d = ContainerOptionsDocument::default()
+            .with_init(true)
+            .expect("init");
+        assert!(!d.is_empty());
+        let bytes = d.encode();
+        assert_eq!(bytes, b"FCOPT1\ninit 4\ntrue\n".to_vec());
+        let back = ContainerOptionsDocument::decode(&bytes).expect("decode");
+        assert_eq!(back, d);
+        assert!(back.init());
+        let opts = back.to_container_options().expect("opts");
+        assert!(opts.init());
+        assert!(opts.launch_options().expect("launch").init());
+        let old = ContainerOptionsDocument::decode(b"FCOPT1\nipc 7\nprivate\n").expect("old");
+        assert!(!old.init());
+        assert!(
+            !old.to_container_options()
+                .expect("opts")
+                .launch_options()
+                .expect("launch")
+                .init()
+        );
+        for bad in [
+            &b"FCOPT1\ninit 0\n\n"[..],
+            b"FCOPT1\ninit 1\n1\n",
+            b"FCOPT1\ninit 4\nTrue\n",
+        ] {
+            let e = ContainerOptionsDocument::decode(bad).expect_err("rejected");
+            assert_eq!(e.code(), ErrorCode::InvalidArgument);
+            assert_eq!(e.message(), "an init record is invalid");
+        }
+        // `false` は本文の上限(4 バイト)を超えるので、中身を見る前に長さで拒否する。
+        let long = ContainerOptionsDocument::decode(b"FCOPT1\ninit 5\nfalse\n").expect_err("long");
+        assert_eq!(long.message(), "an options record is too long");
+        let dup = ContainerOptionsDocument::decode(b"FCOPT1\ninit 4\ntrue\ninit 4\ntrue\n")
+            .expect_err("dup");
         assert_eq!(dup.message(), "an options record is duplicated");
     }
 

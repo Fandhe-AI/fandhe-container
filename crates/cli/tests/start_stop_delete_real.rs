@@ -169,6 +169,13 @@ mod linux {
     const SIGTERM_CAUGHT_BIT: u64 = 1 << 14;
     /// `state` の `ociVersion` の期待値（リテラル）。supervisor の `OCI_STATE_VERSION` と二重に照合する。
     const OCI_STATE_VERSION_LITERAL: &str = "1.3.0";
+    /// `--init`（SUP-8・CLI-1）を付けないコンテナでの `PROBE_PID <pid> <ppid>`。プローブが pid namespace の PID 1
+    /// （親は namespace の外なので 0）であること。
+    const PROBE_PID_LINE: &str = "stdout PROBE_PID 1 0";
+    /// `create --init` のコンテナでの `PROBE_PID`。プローブは自前の init（PID 1）が fork した PID 2。
+    const INIT_PROBE_PID_LINE: &str = "stdout PROBE_PID 2 1";
+    /// PID 1 でないプローブ（`--init` の下）がすぐに終わるときの終了コード。init がこの値で終わり記録に残る（SUP-8）。
+    const INIT_CHILD_EXIT: i32 = 7;
     /// `kill` に渡すシグナル。TERM はプローブのハンドラが終了コード 43 で終わるため、init への到達が終了コードで分かる。
     const KILL_SIGNAL: &str = "TERM";
 
@@ -177,12 +184,24 @@ mod linux {
     /// 親は `READY_TERM` を待つ。最大 60 秒（`PROBE_LIFETIME`）で終了コード 8 になる。
     /// PID 1 は `SIG_DFL` のシグナルを受けないため、ハンドラ無しでは SIGTERM が捨てられ、
     /// 寿命切れを停止と取り違える（REPAIR-3）。
+    /// PID 1 でなければ（`--init` の下）`PROBE_PID` だけを出して [`INIT_CHILD_EXIT`] で終わる。init へのシグナル転送は
+    /// #512 の範囲で、`stop` の SIGTERM はプローブへ届かないため、待たずに自ら終わる。
     pub fn probe() -> ! {
         let mut out = std::io::stdout();
         if let Err(e) = fandhe_container_core::exec::exit_on_sigterm_for_test() {
             let _ = writeln!(out, "TERM_HANDLER_FAILED {e}");
             let _ = out.flush();
             std::process::exit(9);
+        }
+        let pid = std::process::id();
+        let _ = writeln!(
+            out,
+            "PROBE_PID {pid} {}",
+            std::os::unix::process::parent_id()
+        );
+        if pid != 1 {
+            let _ = out.flush();
+            std::process::exit(INIT_CHILD_EXIT);
         }
         let _ = writeln!(out, "OPT_NOFILE {}", read_nofile());
         let _ = writeln!(out, "OPT_ENV {}", read_probe_env());
@@ -302,6 +321,9 @@ mod linux {
                 );
                 println!(
                     "start_stop_delete_real: cli start rejected config id mappings with exit 2 INVALID_ARGUMENT and the fixed message; state stayed created without pid; no process remained; delete left no state dir"
+                );
+                println!(
+                    "start_stop_delete_real: create --init ran the probe as PID 2 under the init (PID 1); the init ended with the child's exit code 7; delete left no state dir"
                 );
                 println!(
                     "start_stop_delete_real: scenario ok scope_present_before_delete={scope_present}"
@@ -834,11 +856,12 @@ mod linux {
         let mut last_logs = String::new();
         let logs_ok = wait_until(
             STATE_TIMEOUT,
-            "logs to contain the probe lines (READY_TERM, OPT_NOFILE, OPT_ENV, OPT_ROOT_RO, OPT_CAP)",
+            "logs to contain the probe lines (READY_TERM, PROBE_PID, OPT_NOFILE, OPT_ENV, OPT_ROOT_RO, OPT_CAP)",
             || match run_cli(&cli, &["--root", &root_s, "logs", &id_s], CLI_TIMEOUT) {
                 Ok(o) if o.code == Some(0) => {
                     let has = |want: &str| o.stdout.lines().any(|l| l == want);
                     let found = has("stdout READY_TERM")
+                        && has(PROBE_PID_LINE)
                         && has(OPT_NOFILE_LINE)
                         && has(OPT_ENV_LINE)
                         && has(OPT_ROOT_RO_LINE)
@@ -1321,6 +1344,75 @@ mod linux {
         expect(
             !root.join(&map_id_s).exists(),
             "state dir remains after delete (id mappings)",
+        )?;
+        cleanup.armed = false;
+        // start は bundle の config を読み直すため、後の手順が写像つきの config で拒否されないよう戻す。
+        fs::write(&config_path, &config).map_err(|e| format!("restore config: {e}"))?;
+
+        // 16. `create --init` の一連（SUP-8・CLI-1）。CLI の `--init` が supervisor 経由で launch に届けば、プローブは
+        // 自前の init（PID 1）の子の PID 2 になり、すぐ `INIT_CHILD_EXIT` で終わる。init はその値で終わり、記録に残る。
+        let init_id_s = format!("ssd{}init", std::process::id());
+        cleanup.id = init_id_s.clone();
+        let out = run_cli(
+            &cli,
+            &[
+                "--root", &root_s, "create", "--init", "--bundle", bundle_s, &init_id_s,
+            ],
+            CLI_TIMEOUT,
+        )?;
+        expect_ok(&out, "create (init)")?;
+        cleanup.armed = true;
+        let out = run_cli(
+            &cli,
+            &["--root", &root_s, "start", &init_id_s],
+            START_TIMEOUT,
+        )?;
+        expect_ok(&out, "start (init)")?;
+        let want = format!("ID\tSTATUS\tPID\n{init_id_s}\tstopped\t-\n");
+        wait_until(STATE_TIMEOUT, "list to report stopped (init)", || {
+            run_cli(&cli, &["--root", &root_s, "list"], CLI_TIMEOUT)
+                .is_ok_and(|o| o.code == Some(0) && o.stdout == want)
+        })?;
+        let init_cid =
+            ContainerId::new(init_id_s.clone()).map_err(|e| format!("id (init): {e:?}"))?;
+        let rec = get_record(&open_store(&root)?, &init_cid)?;
+        if rec.status().exit_code() != Some(INIT_CHILD_EXIT) {
+            return Err(format!(
+                "exit code under --init: want {INIT_CHILD_EXIT}, got {:?}",
+                rec.status().exit_code()
+            ));
+        }
+        let mut last_logs = String::new();
+        wait_until(
+            STATE_TIMEOUT,
+            "logs to contain PROBE_PID 2 1 (init)",
+            || match run_cli(&cli, &["--root", &root_s, "logs", &init_id_s], CLI_TIMEOUT) {
+                Ok(o) if o.code == Some(0) => {
+                    let found = o.stdout.lines().any(|l| l == INIT_PROBE_PID_LINE);
+                    last_logs = o.stdout;
+                    found
+                }
+                Ok(o) => {
+                    last_logs = format!("exit {:?} stderr={:?}", o.code, o.stderr);
+                    false
+                }
+                Err(e) => {
+                    last_logs = e;
+                    false
+                }
+            },
+        )
+        .map_err(|e| format!("{e}; last logs: {last_logs:?}"))?;
+        wait_supervisor_exit(&sup_needle, &root_needle, "the init supervisor to exit")?;
+        let out = run_cli(
+            &cli,
+            &["--root", &root_s, "delete", &init_id_s],
+            CLI_TIMEOUT,
+        )?;
+        expect_ok(&out, "delete (init)")?;
+        expect(
+            !root.join(&init_id_s).exists(),
+            "state dir remains after delete (init)",
         )?;
         cleanup.armed = false;
         Ok(scope_present)

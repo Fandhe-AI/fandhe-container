@@ -10,6 +10,7 @@
 //!   [`ContainerOptions::injected_files`] が core の注入仕様型へ変換し、`exec::inject_files` が専用 tmpfs へ書いて read-only 化する。
 //! - `--ipc`（TASK-169.3）は [`ipc`] の [`IpcMode`]。`--ipc=host` と `--shm-size` の併用は拒否する（TASK-169.5.2）。
 //! - `--cap-drop` / `--cap-add`（CLI-1・SEC-1）は core の `parse_drop_list` / `resolve_add_drop` で検証済みの集合。`--read-only`（CLI-1・SUP-12）は狭める方向のみ。
+//!   `--init`（SUP-8）は core の `LaunchOptions::with_init` へ写し、PID 1 を自前の最小 init にする。
 //! - `--network` / `--add-host` / `--dns`（NET-6・NET-12）は [`network`]。net で再検証し、add-host / dns は start の手順 4b で生成して bind する。
 //! - healthcheck の定義（SUP-4・TASK-161）は文書の kind `health-*`。supervisor の入口が `HealthWiring` を組む。CLI の書き手は後続。
 //!
@@ -112,6 +113,8 @@ pub struct ContainerOptions {
     cap_add: CapabilitySet,
     /// `--read-only`(true なら `root.readonly` を実効的に true にする。狭める方向のみ。CLI-1・SUP-12)。
     read_only: bool,
+    /// `--init`(true なら PID 1 を自前の最小 init にする。SUP-8)。
+    init: bool,
     /// `--network`・`--add-host`・`--dns`(net で再検証済み。NET-6・NET-12)。
     network: NetworkOptions,
     /// 起動時の再検証を通した pasta のバイナリ(`pasta` の記録があるときだけ。exec に使えるのはこれだけ。NET-9)。
@@ -154,6 +157,18 @@ impl ContainerOptions {
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
+    }
+
+    /// `--init` を設定する(SUP-8)。false は「指定なし」(PID 1 はエントリポイントのまま)。
+    #[must_use]
+    pub fn with_init(mut self, init: bool) -> Self {
+        self.init = init;
+        self
+    }
+
+    /// `--init` が指定されたか。
+    pub fn init(&self) -> bool {
+        self.init
     }
 
     /// `--network`・`--add-host`・`--dns` の検証済みの組を設定する(NET-6・NET-12)。
@@ -319,6 +334,7 @@ impl ContainerOptions {
             .with_capability_drop(self.cap_drop)
             .with_capability_add(self.cap_add)
             .with_root_readonly(self.read_only)
+            .with_init(self.init)
             .with_network(network_mode)
             .with_etc_files(self.network.etc_file_selection())
     }

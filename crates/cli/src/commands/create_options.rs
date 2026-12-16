@@ -1,5 +1,5 @@
 //! `create` の起動オプション(`--ulimit`・`--env`・`--env-file`・`--label`・`--ipc`・`--shm-size`・`--tmpfs`・`--cap-drop`・`--cap-add`・
-//! `--read-only`)の意味検証と、supervisor へ渡す文書・状態記録へ書く label の組み立て(SUP-12・CLI-1・SEC-1)。
+//! `--read-only`・`--init`)の意味検証と、supervisor へ渡す文書・状態記録へ書く label の組み立て(SUP-12・CLI-1・SEC-1)。
 //!
 //! `args::parse_create` が集めた生の文字列([`CreateOptionArgs`])を、`create_start::run_create` の要求構築で検証する。
 //! 形式の判定は supervisor の既存パーサ(`Ulimit`・`EnvVar`・`IpcMode`・`ShmSize`・`TmpfsOption`・`Label`)を唯一の判定とし、
@@ -56,6 +56,7 @@ pub(super) fn document_of(
     .with_cap_drop(options.cap_drop.clone())
     .and_then(|doc| doc.with_cap_add(options.cap_add.clone()))
     .and_then(|doc| doc.with_read_only(options.read_only))
+    .and_then(|doc| doc.with_init(options.init))
     .and_then(|doc| match pasta {
         // Linux は常に `network` を書く。`--network` の省略は `none`(SEC-1 の「既定で閉じる」。D4)。
         // これが既定を `none` に変える唯一の箇所。非 Linux は `create_network` が指定を `UNIMPLEMENTED` で止める。
@@ -301,6 +302,17 @@ mod tests {
         let doc = document_of(&a, None).expect("doc");
         assert!(!doc.is_empty());
         assert!(doc.read_only());
+    }
+
+    /// SUP-8・CLI-1: `--init` は文書の `init` になり、指定が無ければ false のまま。
+    #[test]
+    fn sup8_create_options_init() {
+        let mut a = CreateOptionArgs::default();
+        assert!(!document_of(&a, None).expect("doc").init());
+        a.init = true;
+        let doc = document_of(&a, None).expect("doc");
+        assert!(!doc.is_empty());
+        assert!(doc.init());
     }
 
     /// CLI-1・SEC-1: `--cap-drop` は文書の cap-drop になり、未知名は固定文言の `InvalidArgument` で拒否する。

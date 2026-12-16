@@ -1,4 +1,4 @@
-//! 自前の最小 init のゾンビ回収ループの結合試験（SUP-8・TASK-165.2・REPAIR-5）。Linux のみ。
+//! 自前の最小 init（`--init`）の回収ループと fork 後の本体の結合試験（SUP-8・TASK-165.2・REPAIR-5）。Linux のみ。
 //!
 //! `waitpid(-1)` は同じプロセスの他の試験の子も回収するので、この試験だけを別プロセスで再実行して照合する。
 //! 子・孫も同じ試験バイナリを役割の環境変数つきで再実行して作り、`/bin/sh` の挙動に頼らない。
@@ -12,10 +12,11 @@ use std::io::{Read as _, Write as _};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use fandhe_container_core::exec::reap_as_init_for_test;
+use fandhe_container_core::exec::{reap_as_init_for_test, run_as_init_for_test};
 
 const ROLE_ENV: &str = "FANDHE_INIT_REAPER_ROLE";
 const TEST_NAME: &str = "sup8_511_reaps_orphans_and_main_child_as_init";
+const INIT_TEST_NAME: &str = "sup8_511_init_closes_fds_reaps_and_exits_with_main_code";
 /// 主の子の終了コード。
 const MAIN_EXIT: i32 = 3;
 /// 孫（中間の子の終了後に subreaper の自分へ再親付けされる孤児）の終了コード。
@@ -31,17 +32,38 @@ fn sup8_511_reaps_orphans_and_main_child_as_init() {
         Ok("orphan") => exit_on_stdin_eof(ORPHAN_EXIT),
         Ok("mid") => spawn_orphan_and_exit(),
         _ => {
-            let status = reap::run_within(&mut self_as("isolated"), Duration::from_secs(60))
-                .expect("isolated run finishes within 60s");
+            let status =
+                reap::run_within(&mut self_as(TEST_NAME, "isolated"), Duration::from_secs(60))
+                    .expect("isolated run finishes within 60s");
             assert_eq!(status.code(), Some(0), "isolated run failed: {status}");
         }
     }
 }
 
-/// この試験だけを、役割 `role` の別プロセスとして実行するコマンド。
-fn self_as(role: &str) -> Command {
+/// SUP-8: `--init` の PID 1 の fork 後の本体は fd 3 以上を閉じ、孤児と主の子を回収して、主の子の終了コードを返す。
+/// 主の子と孤児は stdin の pipe の EOF で終わる（書き端は init が閉じる fd の中にある）。
+#[test]
+fn sup8_511_init_closes_fds_reaps_and_exits_with_main_code() {
+    match std::env::var(ROLE_ENV).as_deref() {
+        Ok("isolated") => init_closes_fds_and_reaps(),
+        Ok("main") => exit_on_stdin_eof(MAIN_EXIT),
+        Ok("orphan") => exit_on_stdin_eof(ORPHAN_EXIT),
+        Ok("mid") => spawn_orphan_and_exit(),
+        _ => {
+            let status = reap::run_within(
+                &mut self_as(INIT_TEST_NAME, "isolated"),
+                Duration::from_secs(60),
+            )
+            .expect("isolated run finishes within 60s");
+            assert_eq!(status.code(), Some(0), "isolated run failed: {status}");
+        }
+    }
+}
+
+/// 試験 `test` だけを、役割 `role` の別プロセスとして実行するコマンド。
+fn self_as(test: &str, role: &str) -> Command {
     let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
-    cmd.args(["--exact", TEST_NAME, "--no-capture", "--test-threads=1"])
+    cmd.args(["--exact", test, "--no-capture", "--test-threads=1"])
         .env(ROLE_ENV, role);
     cmd
 }
@@ -55,7 +77,8 @@ fn exit_on_stdin_eof(code: i32) -> ! {
 
 /// 孤児になる孫を起こして pid を 1 行書き、孫を待たずに終わる。孫は stdin（試験の pipe）を受け継ぐ。
 fn spawn_orphan_and_exit() -> ! {
-    let orphan = self_as("orphan")
+    let test = std::env::args().nth(2).expect("test name");
+    let orphan = self_as(&test, "orphan")
         .stdout(Stdio::null())
         .spawn()
         .expect("spawn orphan");
@@ -93,7 +116,7 @@ fn checks_as_init() {
         "{no_child}"
     );
 
-    let mut main = self_as("main")
+    let mut main = self_as(TEST_NAME, "main")
         .stdin(Stdio::piped())
         .spawn()
         .expect("spawn main");
@@ -105,7 +128,7 @@ fn checks_as_init() {
     );
 
     // 中間が終わってゾンビになってから孫の stdin を閉じるので、孫は必ず中間の後に終わり自分へ再親付けされる。
-    let mut mid = self_as("mid")
+    let mut mid = self_as(TEST_NAME, "mid")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -151,4 +174,61 @@ fn checks_as_init() {
         none_left.contains(r#""outcome":"no_child","others":0,"#),
         "{none_left}"
     );
+}
+
+/// 3 以上の開いている fd の番号（`/proc/self/fd` を読むための 1 本を含む）。
+fn fds_above_stdio() -> Vec<u32> {
+    let mut fds: Vec<u32> = fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|&fd| fd >= 3)
+        .collect();
+    fds.sort_unstable();
+    fds
+}
+
+/// `--init` の本体の照合（隔離したプロセスで。fd 3 以上を閉じるので、閉じられる fd の所有者は drop しない）。
+#[expect(
+    clippy::zombie_processes,
+    reason = "子の回収は試験対象の waitpid(-1) のループが行う"
+)]
+fn init_closes_fds_and_reaps() {
+    let held = fs::File::open(std::env::current_exe().expect("current_exe")).expect("open");
+    let mut mid = self_as(INIT_TEST_NAME, "mid")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mid");
+    let orphan_in = mid.stdin.take().expect("mid stdin");
+    let mut printed = String::new();
+    mid.stdout
+        .take()
+        .expect("mid stdout")
+        .read_to_string(&mut printed)
+        .expect("read orphan pid");
+    let orphan: u32 = printed
+        .lines()
+        .find_map(|l| l.split_once("orphan_pid=").map(|(_, p)| p))
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("orphan pid not printed: {printed}"));
+    wait_state(mid.id(), Some('Z'));
+    let mut main = self_as(INIT_TEST_NAME, "main")
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn main");
+    let main_in = main.stdin.take().expect("main stdin");
+    // 開いた file・2 本の pipe の書き端・読むための 1 本。
+    let before = fds_above_stdio();
+    assert!(before.len() >= 4, "{before:?}");
+
+    assert_eq!(run_as_init_for_test(main.id()), MAIN_EXIT);
+    // 読むための 1 本だけが 3 以上に残る（0〜2 は残す）。
+    let after = fds_above_stdio();
+    assert_eq!(after.len(), 1, "{after:?}");
+    std::mem::forget((held, orphan_in, main_in));
+    // 主の子の後に終わった孤児も回収し切ると子は残らない。
+    let rest = reap_as_init_for_test(std::process::id(), Duration::from_secs(10)).unwrap_err();
+    assert!(rest.contains(r#""outcome":"no_child","#), "{rest}");
+    assert_eq!(state(orphan), None);
+    assert_eq!(state(mid.id()), None);
 }

@@ -1,15 +1,19 @@
 //! 自前の最小 init（方式 B）のゾンビ回収ループ（SUP-8・TASK-165.2）。設計: `docs/design/init-mechanism.md`。
 //!
-//! - 前提: 呼ぶのは単一スレッドのコンテナの PID 1。子を fork する前に [`ChildSignalBlocked::block`] で `SIGCHLD` を
-//!   ブロックしておく（`SIG_DFL` の `SIGCHLD` は無視されて保留されず、待てないため）
+//! - 入口: `--init` の PID 1 が fork の後に [`run_as_init`] を呼ぶ（fork までは `process.rs` の `fork_init_then`）
+//! - `SIGCHLD` は fork の後にブロックする。ブロック前に終わった子の `SIGCHLD` は捨てられるが、回収ループは待つ前に
+//!   必ず `waitpid(-1, WNOHANG)` で走査し、[`RESCAN`] ごとにも走査し直すので取りこぼさない（fork の前にブロックすると
+//!   マスクが exec を越えて子のエントリポイントへ引き継がれる）
 //! - `waitpid(-1, WNOHANG)` を尽きるまで回し、主の子以外（再親付けされた孤児）も回収する
 //! - 主の子を回収したらすぐ返す。残る子孫は PID 1 の終了でカーネルが止めて回収する（pid_namespaces(7)）
-//! - スタブ: `--init` の受け付け・PID 1 の fork・封じ込めへの配線はまだ無い（REPAIR-3。次の本で launch から呼ぶ）
+//! - 未実装（REPAIR-3）: シグナルの転送と supervisor の分類の更新は #512。それまで init への `SIGTERM` は init を止め、
+//!   子はカーネルの `SIGKILL` で止まる
 
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
+use super::process::{ChildExit, EXIT_SETUP_FAILED};
 use crate::sys::{self, SysError};
 
 /// `SIGCHLD` を取りこぼしても回収を回す間隔。
@@ -17,22 +21,20 @@ use crate::sys::{self, SysError};
 // （試験など。シグナルが別スレッドへ届いて捨てられる）の保険。#512 の転送でシグナルの集合を広げても変えない。
 const RESCAN: Duration = Duration::from_millis(50);
 
+/// 回収ループの 1 回の期限。主の子の生存期間に上限は無いので、`Timeout` なら呼び直して待ち続ける。
+const WAIT_SLICE: Duration = Duration::from_secs(60);
+
+/// init の失敗の行の接頭辞（stderr へ 1 行。成功は終了コードだけで伝える）。
+const LOG_PREFIX: &str = "fandhe-container-init: ";
+
 /// 呼び出しスレッドで `SIGCHLD` をブロック済みであることの証跡。モジュール外から作れない。
 /// シグナルマスクはスレッドごとなので、`!Send`・`!Sync` にして別スレッドへ渡せなくする。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    allow(dead_code, reason = "launch への配線は #511 の次の本")
-)]
 pub(crate) struct ChildSignalBlocked {
     _same_thread: PhantomData<*const ()>,
 }
 
 impl ChildSignalBlocked {
-    /// `SIGCHLD` をブロックする。失敗したら `Err`（呼び出し側は fork へ進まない。fail-closed）。
-    #[cfg_attr(
-        not(any(test, feature = "exec-test-support")),
-        allow(dead_code, reason = "launch への配線は #511 の次の本")
-    )]
+    /// `SIGCHLD` をブロックする。失敗したら `Err`（呼び出し側は回収を始めない。fail-closed）。
     pub(crate) fn block() -> Result<Self, SysError> {
         sys::block_child_signal()?;
         Ok(Self {
@@ -75,10 +77,6 @@ pub(crate) struct ReapFailure {
 /// - 戻り値: 主の子を回収したら [`Reaped`]
 /// - エラー: 期限切れは `Timeout`、`ECHILD` は `NoChild`、ほかは `Sys`。`EINTR` は再試行する
 /// - 期限: 回収・再試行の 1 回ごとにも見る（孤児が絶えず終わっても期限を越えない）
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    allow(dead_code, reason = "launch への配線は #511 の次の本")
-)]
 pub(crate) fn reap_until_main_exits(
     main: NonZeroU32,
     within: Duration,
@@ -129,12 +127,83 @@ pub(crate) fn reap_until_main_exits(
 }
 
 /// 回収ループの結果の構造化ログ 1 行（REPAIR-4）。書き出し先は呼び出し側が選ぶ（コンテナの stdout / stderr へは書かない）。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    allow(dead_code, reason = "launch への配線は #511 の次の本")
-)]
 pub(crate) fn log_line(result: &Result<Reaped, ReapFailure>) -> String {
     super::init_report::ReapSummary::of(result).json()
+}
+
+/// `--init` の PID 1 の fork 後の本体。主の子 `main` が終わるまで回収し、その終了コードを返す（SUP-8）。
+///
+/// - 手順: fd 3 以上を `close_range` で閉じる（状態 pipe・listener の端・ホストの dirfd を残さない。CVE-2024-21626 型）
+///   → `SIGCHLD` をブロック → [`reap_until_main_exits`] を `Timeout` のたびに呼び直す
+/// - 戻り値: [`exit_code_of`]。手順の失敗は stderr に [`LOG_PREFIX`] つきの 1 行を書き、主の子を `SIGKILL` して
+///   [`EXIT_SETUP_FAILED`]（fail-closed。子を見張りの無いまま残さない）
+/// - fd 0〜2 は閉じない（失敗の行の書き先）。`close_range` の成功は範囲の全 fd が閉じたことをカーネルが保証する
+pub(crate) fn run_as_init(main: u32) -> i32 {
+    let start = Instant::now();
+    let failed = |kind, others| ReapFailure {
+        kind,
+        others,
+        elapsed: start.elapsed(),
+    };
+    let Some(main) = NonZeroU32::new(main) else {
+        return fail_init(
+            None,
+            failed(ReapFailureKind::Sys(SysError::Os(sys::EINVAL)), 0),
+        );
+    };
+    if let Err(e) = sys::close_fds_from(3) {
+        return fail_init(Some(main), failed(ReapFailureKind::Sys(e), 0));
+    }
+    let blocked = match ChildSignalBlocked::block() {
+        Ok(b) => b,
+        Err(e) => return fail_init(Some(main), failed(ReapFailureKind::Sys(e), 0)),
+    };
+    let mut others = 0u32;
+    loop {
+        match reap_until_main_exits(main, WAIT_SLICE, &blocked) {
+            Ok(r) => return exit_code_of(r.main_status),
+            Err(f) if f.kind == ReapFailureKind::Timeout => {
+                others = others.saturating_add(f.others)
+            }
+            // `NoChild` は主の子が自分の子でない。その pid へは送らない（別のプロセスかもしれない）。
+            Err(f) if f.kind == ReapFailureKind::NoChild => {
+                return fail_init(None, failed(f.kind, others.saturating_add(f.others)));
+            }
+            Err(f) => {
+                return fail_init(Some(main), failed(f.kind, others.saturating_add(f.others)));
+            }
+        }
+    }
+}
+
+/// init の失敗を stderr へ 1 行書き、回収していない主の子 `kill` があれば `SIGKILL` して [`EXIT_SETUP_FAILED`] を返す。
+fn fail_init(kill: Option<NonZeroU32>, failure: ReapFailure) -> i32 {
+    use std::io::Write as _;
+    if let Some(pid) = kill {
+        let _ = sys::kill_pid(pid.get(), sys::Signal::Kill);
+    }
+    let _ = writeln!(std::io::stderr(), "{LOG_PREFIX}{}", log_line(&Err(failure)));
+    EXIT_SETUP_FAILED
+}
+
+/// 主の子の生の wait status を init の終了コードにする（純関数）。正常終了はその値、シグナル死は `128 + n`、
+/// どちらでもない（停止・再開。`WUNTRACED` を渡さないので通常は来ない）は [`EXIT_SETUP_FAILED`]。
+pub(crate) fn exit_code_of(status: i32) -> i32 {
+    match super::process::decode_wait_status(status) {
+        Some(ChildExit::Exited(code)) => code,
+        Some(ChildExit::Signaled(n)) => n.saturating_add(128),
+        None => EXIT_SETUP_FAILED,
+    }
+}
+
+/// 結合試験 `tests/init_reaper.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。
+/// 呼び出しプロセスを subreaper にして [`run_as_init`] を呼ぶ（fd 3 以上を閉じる。隔離した試験プロセスでだけ呼ぶ）。
+#[cfg(feature = "exec-test-support")]
+pub fn run_as_init_for_test(main: u32) -> i32 {
+    if sys::set_child_subreaper(true).is_err() {
+        return EXIT_SETUP_FAILED;
+    }
+    run_as_init(main)
 }
 
 /// 結合試験 `tests/init_reaper.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。
@@ -162,6 +231,19 @@ pub fn reap_as_init_for_test(main: u32, within: Duration) -> Result<(i32, u32), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SUP-8（#511）: init の終了コードは主の子の正常終了の値、シグナル死は 128+n、停止は 125。
+    #[test]
+    fn sup8_511_exit_code_maps_exit_and_signal() {
+        assert_eq!(exit_code_of(0), 0);
+        assert_eq!(exit_code_of(3 << 8), 3);
+        assert_eq!(exit_code_of(255 << 8), 255);
+        assert_eq!(exit_code_of(9), 137);
+        // SIGTERM で core dump の印つき。
+        assert_eq!(exit_code_of(15 | 0x80), 143);
+        // SIGSTOP で停止（`WUNTRACED` を渡さないので通常は来ない）。
+        assert_eq!(exit_code_of(0x137f), 125);
+    }
 
     /// REPAIR-4（#511）: 全経路の結果・回収数・所要時間を 1 行の JSON で出す。
     #[test]

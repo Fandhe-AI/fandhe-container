@@ -11,6 +11,7 @@
 //! - `stdin`: `Pipe` のときだけ launcher の spawn が pipe を作り、読み取り側を init の fd 0、書き込み側を `LaunchedProcess::take_stdin` で返す(SUP-7・CRI-6・SEC-1)
 //! - `rlimits`・`env`・`capability_drop`・`capability_add`・`root_readonly`: launch の段と分離の記録へ同じ値を渡す。
 //!   capability と read-only は許可集合を広げる経路にならない(CLI-1・SEC-1)
+//! - `init`: PID 1 を exec せず子を fork する自前の最小 init にする(`--init`。SUP-8)
 //! - `network`・`netns_join`・`pod_shm`・`pid_target`: start が config と突き合わせ、fork 前に fd へ固定して検証する(NET-1・NET-6・CRI-2・CORE-3・SEC-1・SEC-5・D7・D12)
 //!
 //! 未実装・残余(REPAIR-3): CLI から supervisor への受け渡しは状態ルート配下の 0600 の文書(`container_options::document`)で行い、
@@ -72,6 +73,8 @@ pub struct LaunchOptions {
     capability_add: CapabilitySet,
     /// `--read-only`(true なら config の値によらず root を読み取り専用にする。false なら config に従う)。
     root_readonly: bool,
+    /// `--init`(true なら PID 1 を自前の最小 init にする。既定 false。SUP-8)。
+    init: bool,
     /// network namespace の扱い(既定 `FromConfig`。NET-6・SEC-1)。
     network: LaunchNetworkMode,
     /// `network` が `JoinPinned` のときの参加先(それ以外では必ず `None`。モードと対で設定し、食い違いを内部に残さない。
@@ -101,6 +104,7 @@ impl std::fmt::Debug for LaunchOptions {
             .field("capability_drop", &self.capability_drop)
             .field("capability_add", &self.capability_add)
             .field("root_readonly", &self.root_readonly)
+            .field("init", &self.init)
             .field("network", &self.network)
             .field("netns_join", &self.netns_join)
             .field("etc_files", &self.etc_files)
@@ -161,6 +165,7 @@ impl LaunchOptions {
             capability_drop: CapabilitySet::empty(),
             capability_add: CapabilitySet::empty(),
             root_readonly: false,
+            init: false,
             network: LaunchNetworkMode::FromConfig,
             netns_join: None,
             etc_files: EtcFileSelection::default(),
@@ -238,6 +243,15 @@ impl LaunchOptions {
     #[must_use]
     pub fn with_root_readonly(mut self, root_readonly: bool) -> Self {
         self.root_readonly = root_readonly;
+        self
+    }
+
+    /// `--init` を持たせる(SUP-8)。true なら PID 1 は全段の後に exec せず子を fork し、子がエントリポイントを exec する。
+    /// PID 1 は孤児を回収し、主の子の終了コード(シグナル死は 128+n)で終わる。手順は `exec/init_reaper.rs`。
+    /// 未実装(REPAIR-3): CLI の `--init` から supervisor 経由でここへ渡す結線は #511 の次の本。シグナル転送は #512。
+    #[must_use]
+    pub fn with_init(mut self, init: bool) -> Self {
+        self.init = init;
         self
     }
 
@@ -331,6 +345,11 @@ impl LaunchOptions {
     /// `--read-only` が指定されたか(config の値との OR は launcher が取る)。
     pub fn root_readonly(&self) -> bool {
         self.root_readonly
+    }
+
+    /// `--init` が指定されたか。
+    pub fn init(&self) -> bool {
+        self.init
     }
 
     /// init の stdin の扱い。

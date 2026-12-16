@@ -1916,6 +1916,9 @@ impl Inner {
         stages = stages
             .with_rlimits(launch_rlimits.clone())
             .map_err(|e| to_trait_error(&e))?;
+        if options.init() {
+            stages = stages.with_init_process();
+        }
         let merged_env = options.merged_env(spec.env());
         let entry = entrypoint_of(spec, &merged_env)?;
         let isolation = isolation_config_of(spec, options.ipc())?;
@@ -3420,6 +3423,23 @@ mod tests {
 
     fn rootless() -> IsolationPrivilege {
         IsolationPrivilege::RootlessSingleId
+    }
+
+    /// SUP-8(#511): `--init` の指定だけがステージ列を自前の最小 init にする(既定は exec する PID 1 のまま)。
+    #[test]
+    fn sup8_511_init_option_reaches_the_pipeline() {
+        for init in [false, true] {
+            let spec = spec_for("init", serde_json::json!({}));
+            let ev = events();
+            let mut l = launcher(FakeOps::new(&ev), rootless(), None);
+            l.inner.launch_options =
+                Some(options_with(&[], true, &[], LaunchIpcMode::Private).with_init(init));
+            let p = l.launch(&spec, Duration::from_secs(1)).expect("launch");
+            p.terminate(Duration::from_secs(5)).expect("terminate");
+            let log = ev.lock().unwrap().clone();
+            let spawn = log.iter().find(|e| e.starts_with("spawn ")).expect("spawn");
+            assert!(spawn.contains(&format!("init_process: {init}")), "{spawn}");
+        }
     }
 
     /// CORE-5・SEC-1: 順序は 単一スレッド確認 → Landlock → spawn で、ステージ列に Landlock の ruleset が必ず入る。

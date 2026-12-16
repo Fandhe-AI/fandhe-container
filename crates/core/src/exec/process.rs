@@ -422,7 +422,7 @@ pub enum ChildExit {
 
 /// `waitpid` の status を解釈する（純関数）。stopped / continued は `None`（WUNTRACED を渡さない
 /// ため通常は到達せず、呼び出し側が fail-closed でエラーにする）。
-fn decode_wait_status(status: i32) -> Option<ChildExit> {
+pub(super) fn decode_wait_status(status: i32) -> Option<ChildExit> {
     let low = status & 0x7f;
     if low == 0 {
         Some(ChildExit::Exited((status >> 8) & 0xff))
@@ -2718,6 +2718,7 @@ fn run_child(
 ) -> Result<Infallible, ExecError> {
     // 状態 pipe は pivot 前段の報告（`P`/`F`）に続き、終端でも exec 前の 2 行目（`R`/`E`）に使う（#2624）。
     let status = setup.and_then(|s| s.status);
+    let init_process = stages.init_process();
     // 端末つき起動なら、`run_child_then` が pre-stage で pty を割り当て `/dev/console` へ bind する(#4071)。
     let terminal_console = pty.is_some();
     run_child_then(
@@ -2757,15 +2758,48 @@ fn run_child(
                     return Err(err);
                 }
             };
-            exec_entrypoint_verified_reporting(
-                report.new_root_mnt_id,
-                entry,
-                nulling,
-                status,
-                terminal,
-            )
+            let pivot_mnt_id = report.new_root_mnt_id;
+            let exec = move || {
+                exec_entrypoint_verified_reporting(pivot_mnt_id, entry, nulling, status, terminal)
+            };
+            if init_process {
+                fork_init_then(exec)
+            } else {
+                exec()
+            }
         },
     )
+}
+
+/// `--init`（方式 B）の PID 1。exec せずに子を fork し、子が `exec` でエントリポイントを実行する（SUP-8）。
+///
+/// - 前提: 全段（seccomp・Landlock を含む）を通した後に呼ぶ。init も子と同じ制限の下に残る
+/// - 戻らない: init は `init_reaper::run_as_init` の終了コードで `process::exit` する。`close_range` で閉じた fd の
+///   所有者（段のフック等）を呼び出し元へ戻って drop させない（二重 close になる）
+/// - エラー: fork までの失敗。子は無く `R` も書かれないので、親は未起動と判定する
+/// - non-dumpable は fork の前に掛ける（子が exec した後のコンテナのコードが init へ ptrace する窓を作らない）
+fn fork_init_then(
+    exec: impl FnOnce() -> Result<Infallible, ExecError>,
+) -> Result<Infallible, ExecError> {
+    const STAGE: IsolationStage = IsolationStage::Spawn;
+    detach_session()?;
+    sys::set_non_dumpable().map_err(|e| ExecError::from_sys(e, STAGE, "prctl(PR_SET_DUMPABLE)"))?;
+    // pid namespace を共有する起動（PID 1 でない）でも、子の孤児をこの init へ再親付けさせる。
+    sys::set_child_subreaper(true)
+        .map_err(|e| ExecError::from_sys(e, STAGE, "prctl(PR_SET_CHILD_SUBREAPER)"))?;
+    let child = sys::fork_single_threaded(
+        || match exec() {
+            Ok(never) => match never {},
+            Err(err) => {
+                let _ = writeln!(std::io::stderr(), "fandhe-container: {err}");
+                exit_code_for(&err)
+            }
+        },
+        EXIT_SETUP_FAILED,
+    )
+    .map_err(|e| ExecError::from_sys(e, STAGE, "fork"))?;
+    // 子の fork の前に flush 済みで、Rust 側の出力の残りは無い（`exit` が親の出力を二重に書かない）。
+    std::process::exit(super::init_reaper::run_as_init(child))
 }
 
 /// pivot 前に rootfs へ載せるものの指定（TASK-29 追補・#1715。CORE-1・CORE-5・SEC-1）。

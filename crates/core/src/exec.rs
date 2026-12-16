@@ -191,7 +191,7 @@ pub use exec_command::{
 /// 結合試験 `tests/init_reaper.rs` 専用の再公開（SUP-8・TASK-165.2。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
-pub use init_reaper::reap_as_init_for_test;
+pub use init_reaper::{reap_as_init_for_test, run_as_init_for_test};
 /// 結合試験 `tests/init_report.rs` 専用の再公開（SUP-8・TASK-165.2。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]

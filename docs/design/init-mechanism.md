@@ -80,6 +80,14 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 証跡は #2688 の判断に従う。spec の SUP-5（孤児化しても稼働は継続する）・SUP-8（再監視下に戻る、または明示的に終了する）
 の文言と D3 は食い違わない。
 
+決定（2026-12-16 窓口の決定。#511 の 2 本目）:
+
+- `SIGCHLD` は fork の後に PID 1 側でブロックし、新しい `unsafe` を足さない。fork の前にブロックするとマスクが exec を
+  越えてエントリポイントへ漏れ、子で戻すには新しい `unsafe` が要る。fork の後のブロックでも取りこぼさないのは、待つ前に
+  `WNOHANG` で走査し、さらに 50ms ごとに走査し直すため。#512 で子のマスクの復元が要るなら、その本で承認を取る
+- 終了コードの最小の写像（正常終了はその値、シグナル死は `128 + n`）は #511 に入れ、supervisor の分類の更新は #512 に残す。
+  PID 1 のログは失敗のときだけ、stderr へ英語 1 行（行頭に `fandhe-container-init:` と空白 1 つ）で出す。成功は終了コードだけで伝える
+
 ### `cgroup.kill` が無いカーネル
 
 `cgroup.kill` は Linux 5.14 以降（v5.14 `kernel/cgroup/cgroup.c` の `cgroup_kill_write`）。core の `kill` と exec は 5.14 未満を
@@ -90,14 +98,15 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 
 ## B の設計
 
-### 動き（たたき台）
+### 動き
 
-1. PID 1 は段（namespace・rootfs・capability）を終えた後に fork する。子は残りの段（Landlock・seccomp・listener の受け渡し）を
-   通してエントリポイントを exec する
-2. PID 1 はシグナルを `sigprocmask` でブロックし、`sigtimedwait` で期限つきに受ける（事実 2）。`SIGCHLD` なら
-   `waitpid(-1, WNOHANG)` を尽きるまで回す（namespace の init なので回収の対象はコンテナ内の子孫だけ）。それ以外の
-   シグナルは子のプロセスグループへ転送する
-3. 子が終われば、その終了コード（シグナル死は `128 + n`）で PID 1 も終わる
+実装は `crates/core/src/exec/process.rs` の `fork_init_then` と `crates/core/src/exec/init_reaper.rs` の `run_as_init`。
+
+1. PID 1 は全段（namespace・rootfs・capability・Landlock・seccomp）を通した後に fork する。子は状態 pipe へ `R` を書いて
+   エントリポイントを exec する。fork に失敗すれば `R` は書かれず、親は未起動と判定する
+2. PID 1 は fork の後に `SIGCHLD` をブロックし、`waitpid(-1, WNOHANG)` で回収を回す（namespace の init なので回収の対象は
+   コンテナ内の子孫だけ）。シグナルの転送は #512
+3. 子が終われば、その終了コード（シグナル死は `128 + n`）で PID 1 も `process::exit` で終わる
 
 ### B の封じ込め
 
@@ -109,9 +118,11 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 - **runtime の fd を閉じる**: PID 1 は状態 pipe・seccomp listener の端・ホストの dirfd（rootfs・cgroup・状態ルート）を
   持っている。漏れた fd は `/proc/<pid>/fd` や継承でコンテナからホストへ届く（CVE-2024-21626 型）。init は子を fork した
   後、0〜2 を除く fd を `close_range`（Linux 5.9 以降）で閉じ、子は exec の前に自分の受け渡し用の fd を閉じるか
-  close-on-exec にする。閉じた後に `/proc/self/fd` が 0〜2 だけであることを照合する
-- **同じ制限を掛ける**: init にも子と同じ seccomp / Landlock を掛ける（使う syscall は `rt_sigtimedwait`・`wait4`・`kill`・
-  `exit_group` 程度で、許可の一覧と実装時に照合する）
+  close-on-exec にする。実行時の `/proc/self/fd` の照合はせず、`close_range` の成功を拠り所にする（0〜2 だけが残ることは
+  結合試験 `crates/core/tests/init_reaper.rs` で照合する）。閉じた fd の所有者を drop させないよう、init は呼び出し元へ戻らない
+- **同じ制限を掛ける**: 全段の後に fork するので、init にも子と同じ seccomp / Landlock が掛かる
+- **fork の前に掛ける**: `PR_SET_DUMPABLE` を 0 にするのと `PR_SET_CHILD_SUBREAPER` は fork の前に掛ける。子の exec 後に
+  コンテナのコードが init へ届く窓を作らず、pid namespace を共有する起動（init が PID 1 でない）でも孤児を init へ寄せる
 
 ### B の帰結
 
@@ -140,6 +151,6 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 | 1 | #517 | 猶予停止（stop-signal → 猶予 → SIGKILL）。B と独立で、A の上で先に進められる。D3 の終了の手順も使う | supervisor ＋ 試験で 1 本 |
 | 2 | #513 | 孤児の検知（制御ソケットの不在と記録の照合。CLI と supervisor の起動時の走査で判定する） | 1 本 |
 | 3 | #514・#5508 | 終了ポリシー（D3 の契機と手順。#514）。re-adopt は #2688 の判断の後の別の本（#5508） | 1 本＋re-adopt 1〜2 本 |
-| 4 | #511 | B の回収ループ（`--init` の受け付け・PID 1 の fork・封じ込め・回収）。回収ループの部品（`crates/core/src/exec/init_reaper.rs`）が 1 本目で、配線と封じ込めは 2 本目 | core で 2 本 |
+| 4 | #511 | B の回収ループ（`--init` の受け付け・PID 1 の fork・封じ込め・回収）。回収ループの部品（`crates/core/src/exec/init_reaper.rs`）が 1 本目、core の fork・封じ込め・配線（`LaunchOptions::with_init`）が 2 本目、CLI の `--init` と supervisor への受け渡しが 3 本目 | core で 2 本・cli と supervisor で 1 本 |
 | 5 | #512 | B のシグナル転送と終了コードの写像（supervisor の分類の更新を含む） | 1 本 |
 | 6 | #515・#518 | 結合試験（孤児化からの終了・re-adopt、猶予停止と restart） | 各 1 本。一部は実機前提 |

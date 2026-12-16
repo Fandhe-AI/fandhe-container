@@ -359,6 +359,8 @@ pub struct StagePipeline {
     listener_sender: Option<ListenerSender>,
     /// 送り手に載せる ERRNO 側の拒否の届け方(SEC-4。既定 `Errno`)。
     seccomp_delivery: crate::seccomp::ErrnoDelivery,
+    /// `--init`(方式 B)。真なら全段の後、PID 1 は exec せず子を fork して回収役に残る(SUP-8。既定 false)。
+    init_process: bool,
 }
 
 impl Default for StagePipeline {
@@ -389,6 +391,7 @@ impl fmt::Debug for StagePipeline {
             }
             d.field(kind.as_str(), &registered);
         }
+        d.field("init_process", &self.init_process);
         d.finish()
     }
 }
@@ -406,7 +409,19 @@ impl StagePipeline {
             capabilities: ContainerCapabilities::oci_default(),
             listener_sender: None,
             seccomp_delivery: crate::seccomp::ErrnoDelivery::Errno,
+            init_process: false,
         }
+    }
+
+    /// PID 1 を自前の最小 init にする(`--init`。本番 launcher だけが呼ぶ。SUP-8)。
+    pub(crate) fn with_init_process(mut self) -> Self {
+        self.init_process = true;
+        self
+    }
+
+    /// 自前の最小 init にするか。
+    pub(crate) fn init_process(&self) -> bool {
+        self.init_process
     }
 
     /// ERRNO 側の拒否の届け方を設定する(本番 launcher だけが呼ぶ。送り手があるときだけ効く。SEC-4)。

@@ -107,6 +107,7 @@ mod diagnostic;
 mod entrypoint_mode;
 mod etc_mounts;
 mod exec_command;
+mod init_reaper;
 mod inject;
 mod interpreter;
 mod landlock;

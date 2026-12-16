@@ -85,7 +85,7 @@ fandhe-container/
 │   │   ├── cdi-non-gpu-generalization.md  # 非 GPU デバイスの CDI spec 一般化の机上検証・GPU 固有前提の洗い出し・#571 向け PoC 手順（TASK-132・GPU-9〔検討中〕。判断は #571）
 │   │   ├── cri-devices-cdi.md     # CRI の devices・CDI の受け入れ方針の判断記録（#2673・CRI-2・GPU-1・SEC-1。オーナー判断待ち。判断が出るまで `UNIMPLEMENTED`）
 │   │   ├── cdi-rootless-device-nodes.md  # rootless での CDI deviceNodes をホストのノードの bind で供給する方式の設計・判断シート（#2986・GPU-2・GPU-4・CORE-6・SEC-5。オーナー承認待ち）
-│   │   ├── gpu-rootfs-overlay.md  # 読み取り専用 rootfs と CDI の createContainer hook の両立の設計・判断シート（hook の書き込み先の一覧・順序の契約〔案 A〕・#568・#569 への引き継ぎ。#567・TASK-131.1・GPU-8・CORE-5。オーナー承認待ち）
+│   │   ├── gpu-rootfs-overlay.md  # 読み取り専用 rootfs と CDI の createContainer hook の両立の設計・判断シート（hook の書き込み先の一覧・順序の契約〔案 A〕・#568・#569 への引き継ぎ。#567・TASK-131.1・GPU-8・CORE-5。D1 案 A・D2 は 2026-12-17 にオーナー承認済み）
 │   │   ├── config-id-mappings.md  # config の linux.uidMappings / gidMappings を受けるかの判断記録（#2240・SEC-5・CORE-6。拒否の維持で決定済み〔2026-11-13・案 A〕）
 │   │   ├── windows-state-store-acl.md  # Windows の FileStateStore の所有者 SID 照合・保護 DACL の実装方式（windows-sys / 自前宣言 / 恒久拒否）の判断記録（#2428・#4332・OCI-5・SEC-4。案 C〔Windows ホストは恒久拒否〕で決定）
 │   │   ├── oci-mounts-implicit-entries.md  # mounts[] の bind・sysfs 以外（暗黙に供給済みの /proc・/dev 系・tmpfs 等）を受けるかの判断記録（#2347・TASK-29 追補・OCI-4・SEC-1。2026-11-13 に A-2 で決定・任意宛先の tmpfs〔B〕は見送り。実装は #4713〜#4718）

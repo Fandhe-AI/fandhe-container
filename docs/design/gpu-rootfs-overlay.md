@@ -3,7 +3,7 @@
 読み取り専用 rootfs（OCI の `root.readonly=true`）で、CDI の `createContainer` hook（symlink の作成・ldcache の更新など、
 rootfs へ書き込む）を成功させる方法を決める（GPU-8・TASK-131.1・#567。親は #566・TASK-131・MS-10）。
 
-> **位置づけ**: D1・D2 は **オーナー承認待ち**（#567 の受け入れ条件「CORE-5 との調整案をユーザーへ報告し承認を得る」）。
+> **位置づけ**: D1 案 A・D2 の推奨は **オーナー承認済み**（2026-12-17、[#567 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/567#issuecomment-7785463119)。#567 の受け入れ条件「CORE-5 との調整案をユーザーへ報告し承認を得る」）。
 > 本書の時点で製品コードは変えていない。
 
 - 対象ビヘイビア: GPU-8。関連: CORE-5・SEC-1・SEC-2・GPU-2・GPU-3・OCI-4
@@ -80,7 +80,7 @@ rootfs の外へ出ない形で開く。
 
 ## 判断事項
 
-### D1: 読み取り専用 rootfs で hook を成功させる方法（オーナー承認待ち）
+### D1: 読み取り専用 rootfs で hook を成功させる方法（オーナー承認済み。2026-12-17、#567 のコメント）
 
 | 案 | 内容 | 評価 |
 | ---- | ---- | ---- |
@@ -91,7 +91,7 @@ rootfs の外へ出ない形で開く。
 案 A は GPU-8 の「期待」（hook が成功する）を満たすが、手段の書き方（overlay/tmpfs を別に用意）と違う。
 GPU-8 と CORE-5 の文言の調整が要るかは spec リポ側の判断として報告する（本書は spec を書き換えない）。
 
-### D2: hook の時点で rootfs が書けないとき（オーナー承認待ち）
+### D2: hook の時点で rootfs が書けないとき（オーナー承認済み。2026-12-17、#567 のコメント）
 
 bundle の rootfs が読み取り専用のマウント上にある構成では、案 A でも hook は `EROFS` で失敗する。
 
@@ -124,7 +124,7 @@ bundle の rootfs が読み取り専用のマウント上にある構成では�
 - GPU-8・CORE-5 の spec の文言の変更（spec リポ側）
 - hook を core の起動経路へ配線すること（#2774 側。本書は配線の位置の要件だけを決める）
 
-## #568・#569 への引き継ぎ（D1 案 A・D2 推奨が承認された場合）
+## #568・#569 への引き継ぎ（D1 案 A・D2 推奨の承認済みの内容）
 
 - **配線の位置の要件**（配線する issue が守る）: hook の段は `run_pre_pivot_with_console` の `mount_binds` の後・`readonly_paths` の前に
   置く。CDI の `deviceNodes`・`mounts` の適用より後（`update-application-profile` がコンテナの `/dev` の GPU を数えるため。runc の順序とも揃う）。`make_root_read_only` は pivot の後のまま動かさない

@@ -168,6 +168,7 @@ pub struct OrphanScanReport {
 ///   （[`OrphanTrigger::StartupScan`]）で、判定できないものは止めない
 /// - 1 件の失敗で止めず、件数と所要時間を 1 行 1 JSON で stderr へ出す。一覧の失敗・期限切れは `Err` で、それまでの件数も返す
 /// - スレッドは作らない（呼び出し元は restart の再 launch の単一スレッドの前提を持つ）
+/// - 未配線: supervisor の起動経路からはまだ呼ばない（監視権の記録の後に回す配線は #5510。REPAIR-3）
 pub fn scan_orphans(
     store: &dyn StateStore,
     state_root: &Path,

@@ -3,8 +3,8 @@
 //! supervisor 役（テストバイナリの再実行）が本物の `ControlListener` で制御ソケットを bind し、記録に自分の pid を書く。
 //! その supervisor 役を SIGKILL し、ソケットの残骸と `supervisor_pid` が残った状態を `detect_orphan` が孤児と判定することを、
 //! kill の前（`Supervised`）と記録を外した後（`NotSupervised`）と並べて照合する。root 不要で既定のテスト集合で動く。
-//! 起動時の走査 `scan_orphans` が自分と監視中と判定できないものを止めないことも照合する（実際に止めるのは
-//! `supervisor_bin_real` のシナリオ L）。
+//! 起動時の走査 `scan_orphans` が自分と監視中と判定できないものを止めないことも照合する（supervisor の起動経路からの
+//! 呼び出しと、実バイナリで孤児を止める照合はまだ無い。#5510）。
 #![cfg(target_os = "linux")]
 
 use std::num::NonZeroU32;

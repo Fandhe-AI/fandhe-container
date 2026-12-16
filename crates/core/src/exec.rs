@@ -108,6 +108,7 @@ mod entrypoint_mode;
 mod etc_mounts;
 mod exec_command;
 mod init_reaper;
+mod init_report;
 mod inject;
 mod interpreter;
 mod landlock;
@@ -191,6 +192,12 @@ pub use exec_command::{
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use init_reaper::reap_as_init_for_test;
+/// 結合試験 `tests/init_report.rs` 専用の再公開（SUP-8・TASK-165.2。通常の利用者は呼ばない。詳細は定義側）。
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub use init_report::{
+    init_report_channel_for_test, read_init_report_for_test, write_init_report_for_test,
+};
 pub use inject::{InjectReport, InjectedDirectoryOutcome, InjectedFileOutcome, inject_files};
 pub use landlock::launch_isolation_from_bundle;
 /// 結合試験 `tests/landlock.rs` 専用の再公開（CORE-5・TASK-39.5。通常の利用者は呼ばない。詳細は定義側）。

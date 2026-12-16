@@ -1767,6 +1767,20 @@ impl LaunchedProcess for UnconfirmedLaunch {
     }
 }
 
+/// 単一スレッドの再 launch の前に、起動時の孤児の走査のスレッドの終わりを待つ（D3・SUP-8）。
+/// 待ちは `remaining` と [`crate::init::STARTUP_SCAN_JOIN_LIMIT`] の短い方まで。
+/// 期限内に終わらなければ `Timeout`（呼び出し元は launch しない。fail-closed。REPAIR-5）。
+fn await_startup_scan(remaining: Duration) -> Result<(), TraitError> {
+    if crate::init::join_startup_scan(remaining.min(crate::init::STARTUP_SCAN_JOIN_LIMIT)) {
+        Ok(())
+    } else {
+        Err(TraitError::new(
+            ErrorCode::Timeout,
+            "the startup orphan scan did not finish before relaunch",
+        ))
+    }
+}
+
 impl Relauncher for LauncherRelauncher {
     /// 内側の launcher の時間上限の守り方を転送する（転送しないと `SelfBounded` が `CallerBounded` へ降格し、
     /// 単一スレッドを要求する本番 launcher が別スレッドから呼ばれて拒否される。#1816・#2043）。
@@ -1799,6 +1813,7 @@ impl Relauncher for LauncherRelauncher {
         // 単一スレッドで launch する区間。stderr の専用スレッドは最後に止める（上の quiesce の報告が stderr へ出るため）。
         // ガードは launch の戻りで（成否・早期 return を問わず）stderr を再開する。
         let _resume = if self.single_thread {
+            await_startup_scan(remaining_now())?;
             let remaining =
                 deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
             crate::stderr_sink::quiesce_stderr(remaining.min(crate::thread_settle::SETTLE_LIMIT))
@@ -2050,6 +2065,53 @@ mod tests {
             Duration::from_micros(1_500_500)
         );
         assert_eq!(writer_settle_budget(Duration::ZERO), Duration::ZERO);
+    }
+
+    /// SUP-8・REPAIR-5・#5510: 再 launch の前の走査待ち。走査が済めば `Ok`（launch へ進む）。期限内に済まなければ
+    /// `Timeout`（`relaunch` は `?` で launch の前に戻る）で、走査のスレッドは残り、後の待ちで回収できる。
+    #[test]
+    fn sup8_5510_relaunch_waits_startup_scan_and_times_out_fail_closed() {
+        let _serial = crate::init::STARTUP_SCAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let id = ContainerId::new("scan5510relaunch").expect("id");
+
+        // 走査が済む場合: 走査の終わりを待ってから Ok を返す。
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        crate::init::arm_startup_scan(
+            id.clone(),
+            Box::new(move || {
+                let _ = done_tx.send(());
+            }),
+        );
+        crate::init::start_startup_scan(&id);
+        assert_eq!(
+            await_startup_scan(Duration::from_secs(10)).map_err(|e| e.code()),
+            Ok(())
+        );
+        assert_eq!(done_rx.try_recv(), Ok(()));
+
+        // 期限切れの場合: 解放されるまで戻らない走査では Timeout を返す。
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        crate::init::arm_startup_scan(
+            id.clone(),
+            Box::new(move || {
+                let _ = release_rx.recv();
+            }),
+        );
+        crate::init::start_startup_scan(&id);
+        let e = await_startup_scan(Duration::from_millis(50)).expect_err("scan still running");
+        assert_eq!(e.code(), ErrorCode::Timeout);
+        assert_eq!(
+            e.message(),
+            "the startup orphan scan did not finish before relaunch"
+        );
+        // 残したスレッドは、解放の後の待ちで回収できる。
+        release_tx.send(()).expect("release");
+        assert_eq!(
+            await_startup_scan(Duration::from_secs(10)).map_err(|e| e.code()),
+            Ok(())
+        );
     }
 
     /// 行を受けるたびに数を知らせる記録先（書き手の進みの同期点）。

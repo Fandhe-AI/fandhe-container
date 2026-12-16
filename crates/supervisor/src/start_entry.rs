@@ -4273,6 +4273,15 @@ mod linux {
             Some(exec_reclaimer),
             args.stdin,
         );
+        // 起動時の孤児の走査（D3・SUP-8）。監視権の記録の後に別スレッドで回る。結果は `scan_orphans` が 1 行 1 JSON で出す。
+        let (scan_store, scan_root, own) = (Arc::clone(&store), args.root.clone(), args.id.clone());
+        crate::init::arm_startup_scan(
+            args.id.clone(),
+            Box::new(move || {
+                let deadline = Instant::now() + crate::init::SCAN_BUDGET;
+                let _ = crate::init::scan_orphans(scan_store.as_ref(), &scan_root, &own, deadline);
+            }),
+        );
         let code = run_supervised_with_health(
             store,
             args.id,
@@ -4282,6 +4291,8 @@ mod linux {
             &stop,
             health_wiring,
         );
+        // 走査のスレッドを待ってから終える（期限切れ・panic は `join_startup_scan` が報告する）。
+        let _ = crate::init::join_startup_scan(crate::init::STARTUP_SCAN_JOIN_LIMIT);
         // 制御チャネルの作成に失敗していたら、回収に成功しても非 0 で終える（SUP-1）。
         let code = control.exit_code(code);
         // サーバスレッドを止めてからソケットを消す（RAII）。

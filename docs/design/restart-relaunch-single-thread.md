@@ -37,8 +37,9 @@ core の本番 launcher（`ProductionLauncher`、`LaunchMode::SelfBounded`）は
   | `fandhe-terminate`（`LateOrphans`） | 失敗・停止経路だけ。変更なし |
   | `healthcheck-*` | 参加者に足さない（#2953 で結線済み）。周期実行のスレッド `healthcheck-periodic`（と probe の一時スレッド `healthcheck-probe`）は monitor の 1 回の呼び出しの間だけ回り、monitor が戻る前に期限（3 秒）つきで止めて join する。再 launch は monitor が戻った後なので居ない。期限内に止まらず残ったスレッドは `thread_settle` が検出して `RelaunchFailed`（fail-closed）。setns を伴う exec 自体は別プロセスの exec 専用 helper（`healthcheck-exec-helper.md`） |
   | `control-reopen-log` | 参加者に足さない（#4652）。CRI の `ReopenContainerLog` の開き直しを行う一時スレッド（同時に 1 本。使用中は `Busy`）。開き直しの枠はコンテナが `Active` のときだけ取れるため、終了から再 launch までに新しく生まれない。終了の前から走っている開き直しは `mark_exited` が待たないが、確定の関門が終了の後の確定を拒否して終わる。ログの FS が止まり `openat` などの中で残ったスレッドは `thread_settle` が検出して `RelaunchFailed`（fail-closed。修正前に accept スレッドが同じ止まり方で pause に失敗していたのと同じ結果）。`PausableServer::pause` の停止対象には入れていない |
+  | `fandhe-orphan-scan` | 起動時の孤児の走査（#5510・SUP-8）。最初の監視権の取得の後に 1 回だけ起きる。再 launch は stderr の quiesce の前に期限（走査の期限 2 秒＋1 秒）つきで join し、終わらなければ launch せず失敗にする（fail-closed） |
 
-- 順序: 制御チャネルの停止（外側の `ControlledRelauncher`）→ 捕捉・seccomp の quiesce → stderr の quiesce（最後。上の quiesce の報告が
+- 順序: 制御チャネルの停止（外側の `ControlledRelauncher`）→ 捕捉・seccomp の quiesce → 起動時の走査の join → stderr の quiesce（最後。上の quiesce の報告が
   stderr へ出るため）→ スレッド数が 1 に落ち着くまでの有界の待ち（`thread_settle`、上限 1 秒）→ `launcher.launch(残り時間)` →
   stderr の再開（RAII）→ 新プロセスの出力・listener の attach → 制御チャネルの再開。
 - 止められない（期限内に落ち着かない）ときは launch せずに失敗にする（fail-closed）。core の `Threads: 1` の検査は弱めない・迂回しない。

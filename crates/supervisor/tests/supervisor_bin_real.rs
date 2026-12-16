@@ -2067,6 +2067,19 @@ mod linux {
         );
     }
 
+    /// `id` の supervisor の起動時の走査の 1 行（`scan_orphans`）が出るまで待って返す。
+    fn wait_scan_line(env: &Env, id: &str) -> String {
+        let needle = r#""operation":"scan_orphans""#;
+        let bound_by = Instant::now() + HANDLER_WAIT;
+        loop {
+            if let Some(l) = log_lines(env, id, needle).pop() {
+                return l;
+            }
+            assert!(Instant::now() < bound_by, "no scan_orphans line from {id}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// シナリオ L: 起動時の走査での孤児の終了（D3・SUP-8・SUP-9・REPAIR-4。#5510）。
     ///
     /// A・B を起動し、A の supervisor だけを SIGKILL して孤児にする。C の supervisor の起動時の走査は A を `cgroup.kill` で止めて
@@ -2089,21 +2102,15 @@ mod linux {
         };
         let mut sup_a = start(a);
         let mut sup_b = start(b);
+        // B の起動時の走査が終わってから A を孤児にする（走査は start の報告の後に走るので、先に kill すると B が A を止める）。
+        wait_scan_line(&env, b);
         orphan_by_sigkill(&env, a, &mut sup_a);
         // B の supervisor が監視中と記録されてから C を起動する（走査が B を見て残すことを照合するため）。
         wait_supervised(&env, b);
         assert_eq!(probe_processes(), 2, "A and B must be running");
 
         let mut sup_c = start(c);
-        let needle = r#""operation":"scan_orphans""#;
-        let bound_by = Instant::now() + HANDLER_WAIT;
-        let line = loop {
-            if let Some(l) = log_lines(&env, c, needle).pop() {
-                break l;
-            }
-            assert!(Instant::now() < bound_by, "no scan_orphans line from C");
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let line = wait_scan_line(&env, c);
         assert!(
             line.contains(
                 r#""result":"ok","code":"","terminated":1,"kept":1,"failed":0,"truncated":false"#

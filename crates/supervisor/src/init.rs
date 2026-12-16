@@ -196,7 +196,10 @@ fn scan(
     let mut seen = 0usize;
     loop {
         check_scan_deadline(deadline, report)?;
-        let page = store.list(&req)?;
+        // ロック待ちと全件の検証にも期限を効かせ、超えたら見ていない記録が残ったとする。
+        let page = store.list_until(&req, deadline).inspect_err(|e| {
+            report.truncated |= e.code() == ErrorCode::Timeout;
+        })?;
         let next = page.next_cursor().cloned();
         for record in page.into_records() {
             if seen >= MAX_SCAN_RECORDS {

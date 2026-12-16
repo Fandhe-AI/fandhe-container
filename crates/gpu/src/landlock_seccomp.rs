@@ -1,4 +1,4 @@
-//! GPU 付きコンテナ向けの Landlock ルール生成（GPU-3・TASK-128.1）。syscall は行わない純粋関数。
+//! GPU 付きコンテナ向けの Landlock ルール生成（GPU-3・TASK-128.1・MS-10）。syscall は行わない純粋関数。
 //!
 //! - 入力: [`resolve_device_nodes`](crate::cdi_apply::resolve_device_nodes) が検証した deviceNodes（`/dev/` 配下の正規形）
 //! - 出力: gpu 独自の型（[`GpuLandlockRules`]）。gpu は core に依存しないため、core の `LandlockRuleset` への写しと

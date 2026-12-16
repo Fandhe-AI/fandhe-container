@@ -1934,7 +1934,7 @@ mod linux {
     /// `Stopped`（終了コードなし・`supervisor_pid` なし）にする。re-adopt（#5508）は扱わない。
     fn scenario_k_orphan_continues_then_terminates() {
         use fandhe_container_supervisor::init::{
-            OrphanCheck, OrphanTermination, detect_orphan, terminate_orphan,
+            OrphanCheck, OrphanTermination, OrphanTrigger, detect_orphan, terminate_orphan,
         };
         use std::os::unix::process::ExitStatusExt as _;
 
@@ -1988,8 +1988,14 @@ mod linux {
         assert_eq!(env.record(&id).status().state(), ContainerState::Running);
 
         // 終了: CLI の stop と同じ入口。止めるのは記録済みの scope の中の PID 1 だけ。
-        let done = terminate_orphan(env.store.as_ref(), &env.root(), &cid(&id), deadline())
-            .unwrap_or_else(|e| panic!("terminate_orphan failed: {e:?}"));
+        let done = terminate_orphan(
+            env.store.as_ref(),
+            &env.root(),
+            &cid(&id),
+            deadline(),
+            OrphanTrigger::ExplicitStop,
+        )
+        .unwrap_or_else(|e| panic!("terminate_orphan failed: {e:?}"));
         assert_eq!(done, OrphanTermination::Terminated { killed: Some(1) });
         assert!(no_probe_remains(), "no probe process may remain");
         let rec = env.record(&id);

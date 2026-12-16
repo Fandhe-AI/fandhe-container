@@ -24,6 +24,7 @@
 //!   （`--orphan-child`）を作ってから終わる・止まる
 //! - I: pid namespace の TARGET（CRI-2・CORE-3・SEC-1・SEC-5・#4819）
 //! - J: `--init` の下の restart ポリシーの適用（SUP-9・SUP-8・SUP-3・#518）
+//! - K: supervisor の SIGKILL で孤児になったコンテナの継続と、`terminate_orphan` での終了（SUP-8・SUP-5・SUP-9・#515）
 //!
 //! # 必要環境
 //! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否する。CORE-5）
@@ -820,6 +821,7 @@ mod linux {
         scenario_h_pid_shared_kill_all_failure();
         scenario_i_pid_target();
         scenario_j_restart_under_init();
+        scenario_k_orphan_continues_then_terminates();
         println!(
             "supervisor_bin_real: start reported OK, NSpid ends with 1, monitor recorded Stopped({PROBE_EXIT}), logs captured, seccomp denial recorded once; failed start left no process; restart relaunched on the calling thread with restart_count 1 and both launches captured and audited; SIGTERM via the control channel recorded Stopped({TERM_HANDLER_EXIT}) and the stopped container was deleted; ESC-03 mount denied via the SeccompNotifyHub and recorded once"
         );
@@ -1921,6 +1923,83 @@ mod linux {
         assert!(no_probe_remains(), "no probe process may remain");
         println!(
             "supervisor_bin_real: scenario=J ok (init: an unrequested SIGTERM was forwarded to PID 2 and restart always relaunched under a new init; an explicit stop recorded Stopped({TERM_HANDLER_EXIT}) with restart_count 1)"
+        );
+    }
+
+    /// シナリオ K: 孤児になったコンテナの継続と、明示の契機での終了（SUP-8・SUP-5・SUP-9・SEC-1。#515）。
+    ///
+    /// supervisor だけを SIGKILL する（TASK-162 の独立性シナリオ）。PID 1 は生き続け、`detect_orphan` は `Orphaned` と判定する
+    /// （孤児になっただけでは止めない。`docs/design/init-mechanism.md` の D3）。CLI の `stop` が制御チャネルの
+    /// `UNAVAILABLE` で呼ぶ `terminate_orphan` は、記録済みの scope へ `cgroup.kill` を書いて 1 件止め、記録を明示 stop 済みの
+    /// `Stopped`（終了コードなし・`supervisor_pid` なし）にする。re-adopt（#5508）は扱わない。
+    fn scenario_k_orphan_continues_then_terminates() {
+        use fandhe_container_supervisor::init::{
+            OrphanCheck, OrphanTermination, detect_orphan, terminate_orphan,
+        };
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let env = Env::new("k", true, Probe::Term);
+        let id = format!("sbk{}", std::process::id());
+        env.create(&id);
+        let mut sup = spawn_supervisor(&env, &id, None);
+        let pid = match sup.report() {
+            StartReport::Started { pid } => pid.get(),
+            other => panic!("expected OK, got {other:?}"),
+        };
+        wait_sigterm_handler(pid);
+        let deadline = || Instant::now() + Duration::from_secs(30);
+        let try_detect = || detect_orphan(env.store.as_ref(), &env.root(), &cid(&id), deadline());
+        let detect = || try_detect().expect("detect_orphan");
+        // 制御ソケットの bind と記録の更新は OK 報告より後に起こり得るので、`Supervised` になるまで期限つきで待つ。
+        let bound_by = deadline();
+        loop {
+            let seen = try_detect();
+            if matches!(seen, Ok(OrphanCheck::Supervised)) {
+                break;
+            }
+            assert!(Instant::now() < bound_by, "never supervised: {seen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let sup_pid = sup.child.id();
+        assert_eq!(
+            env.record(&id).supervisor_pid().map(|p| p.get()),
+            Some(sup_pid),
+            "systemd-run --scope must exec the supervisor in place"
+        );
+
+        sup.child.kill().expect("SIGKILL the supervisor");
+        reap_bounded(&mut sup.child, Duration::from_secs(10));
+        let status = sup.child.try_wait().expect("try_wait");
+        assert_eq!(status.and_then(|s| s.signal()), Some(9), "{status:?}");
+
+        // 継続: supervisor の回収の後も PID 1 は同じプローブのまま動き、記録は Running のまま孤児と判定される。
+        assert_eq!(
+            detect(),
+            OrphanCheck::Orphaned {
+                supervisor_pid: std::num::NonZeroU32::new(sup_pid).expect("non-zero pid"),
+            }
+        );
+        let state = status_field(&format!("/proc/{pid}/status"), "State:");
+        assert!(
+            state.as_deref().is_some_and(|s| s.starts_with(['R', 'S'])),
+            "the orphaned PID 1 must keep running: {state:?}"
+        );
+        assert_eq!(probe_processes(), 1, "only the orphaned probe may run");
+        assert_eq!(env.record(&id).status().state(), ContainerState::Running);
+
+        // 終了: CLI の stop と同じ入口。止めるのは記録済みの scope の中の PID 1 だけ。
+        let done = terminate_orphan(env.store.as_ref(), &env.root(), &cid(&id), deadline())
+            .unwrap_or_else(|e| panic!("terminate_orphan failed: {e:?}"));
+        assert_eq!(done, OrphanTermination::Terminated { killed: Some(1) });
+        assert!(no_probe_remains(), "no probe process may remain");
+        let rec = env.record(&id);
+        assert_eq!(rec.status().state(), ContainerState::Stopped);
+        assert_eq!(rec.status().exit_code(), None);
+        assert_eq!(rec.supervisor_pid(), None);
+        assert_eq!(rec.explicit_stop(), ExplicitStop::Recorded);
+        assert_eq!(detect(), OrphanCheck::NotSupervised);
+        println!(
+            "supervisor_bin_real: scenario=K ok (orphan: after SIGKILL of the supervisor the container kept running and was detected as orphaned; terminate_orphan killed 1 process via cgroup.kill and recorded an explicit Stopped without an exit code)"
         );
     }
 

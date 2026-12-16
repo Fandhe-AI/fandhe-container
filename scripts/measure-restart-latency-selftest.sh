@@ -420,18 +420,18 @@ if run_case normal 0 normal "200000 101000 102000 103000 104000 105000" --trials
   if grep -qF "$root" "$o"; then fail "normal: output contains a path"; else pass "normal: output has no paths"; fi
 fi
 
-# --- observed 系列の具体値: 時間制御入力（kill 検知後の待ち 0.1〜0.3 秒）で下限が決まる。warmup 0.8 秒は除外される ---
-# observed >= バックオフ 100ms + delay（上限はポーリング・fork の余裕 0.2 秒）。
-# 試行値（昇順）の期待下限 [200,250,300,350,400]ms・中央値 300..500ms・p95（5 番目）400..650ms・warmup 除外なら最大 < 800ms。
-STUB_DELAY="0.8 0.1 0.15 0.2 0.25 0.3"
+# --- observed 系列の具体値: 時間制御入力（kill 検知後の待ち 0.1〜0.3 秒）で下限が決まる。warmup 3 秒は除外される ---
+# observed >= バックオフ 100ms + delay。実時計の上限は runner の負荷で伸びるため見ない（集計の論理と下限だけを照合する）。
+# 例外は warmup の除外: 試行（名目 200〜400ms）と warmup（>= 3100ms）を 3000ms で分ける（負荷で 2.6 秒伸びるまで揺れない）。
+STUB_DELAY="3 0.1 0.15 0.2 0.25 0.3"
 if run_case observed_vals 0 normal "109000 101000 102000 103000 104000 105000" --trials 5 --warmup 1 --timeout 20; then
   o="${root}/observed_vals.out"
   jq_eq observed_vals "$o" '.observed.samples' '5'
   # shellcheck disable=SC2016 # jq の変数（シェル展開させない）
-  jq_eq observed_vals "$o" '(.observed.values | sort) as $v | [$v[0] >= 200, $v[1] >= 250, $v[2] >= 300, $v[3] >= 350, $v[4] >= 400, $v[4] < 800]' '[true,true,true,true,true,true]'
-  jq_eq observed_vals "$o" '[.observed.median >= 300, .observed.median <= 500]' '[true,true]'
-  jq_eq observed_vals "$o" '[.observed.p95 >= 400, .observed.p95 <= 650, .observed.p95 == .observed.max]' '[true,true,true]'
-  jq_eq observed_vals "$o" '[.observed.min >= 200, .observed.max < 800]' '[true,true]'
+  jq_eq observed_vals "$o" '(.observed.values | sort) as $v | [$v[0] >= 200, $v[1] >= 250, $v[2] >= 300, $v[3] >= 350, $v[4] >= 400, $v[4] < 3000]' '[true,true,true,true,true,true]'
+  # 集計の論理: values は昇順・中央値は 3 番目・p95（ceil(5*95/100)-1）は 5 番目・min / max は両端。
+  # shellcheck disable=SC2016 # jq の変数（シェル展開させない）
+  jq_eq observed_vals "$o" '.observed as $o | [$o.values == ($o.values | sort), $o.median == $o.values[2], $o.p95 == $o.values[4], $o.min == $o.values[0], $o.max == $o.values[4]]' '[true,true,true,true,true]'
 fi
 STUB_DELAY=""
 

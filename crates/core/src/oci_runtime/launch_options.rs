@@ -248,8 +248,9 @@ impl LaunchOptions {
 
     /// `--init` を持たせる(SUP-8)。true なら PID 1 は全段の後に exec せず子を fork し、子がエントリポイントを exec する。
     /// PID 1 は孤児を回収し、主の子の終了コード(シグナル死は 128+n)で終わる。手順は `exec/init_reaper.rs`。
+    /// 回収の要約は init_report の道でホストへ渡り、PID 1 を回収した後に診断ログへ 1 回出る(主の子の SIGSYS は監査記録も残す)。
     /// 既存の pid ns への参加(pod の共有・`pid_target`)との併用は launch が `InvalidArgument` で断る(PID 1 にならないため)。
-    /// 未実装(REPAIR-3): CLI の `--init` から supervisor 経由でここへ渡す結線は #511 の次の本。シグナル転送は #512。
+    /// CLI の `create --init` は supervisor の起動オプション文書を経てここへ true を渡す。シグナルの転送は持たない(#512)。
     #[must_use]
     pub fn with_init(mut self, init: bool) -> Self {
         self.init = init;

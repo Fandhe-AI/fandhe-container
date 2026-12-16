@@ -1247,48 +1247,19 @@ impl StateStore for FileStateStore {
     /// [`FileStateStore::purge_corrupted`]）。そのため全レコードを読んで検証するが、保持するのは
     /// page + 1 件に限る（ストア全体の件数に比例したメモリを確保しない）。
     fn list(&self, req: &ListStateRequest) -> Result<StateList, TraitError> {
-        let after = match req.cursor() {
-            Some(c) => Some(ContainerId::new(c.as_str())?),
-            None => None,
-        };
         let _guard = self.lock()?;
-        let page = req.page_size().get() as usize;
-        let mut smallest: BinaryHeap<ById> = BinaryHeap::with_capacity(page.saturating_add(1));
-        let entries =
-            fs::read_dir(&self.root).map_err(|_| internal("failed to read the state root"))?;
-        for entry in entries {
-            let entry = entry.map_err(|_| internal("failed to read the state root"))?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let Ok(id) = ContainerId::new(name.as_str()) else {
-                continue;
-            };
-            // 内容まで検証してから（カーソルより前のレコードも含む）ページ対象かを判定する。
-            let Some(record) = self.read_record(&id)? else {
-                continue;
-            };
-            if let Some(a) = &after
-                && id.as_str() <= a.as_str()
-            {
-                continue;
-            }
-            smallest.push(ById(record));
-            if smallest.len() > page.saturating_add(1) {
-                smallest.pop();
-            }
-        }
-        let mut selected: Vec<ById> = smallest.into_vec();
-        selected.sort();
-        // 上の有界選択は「小さい方から page + 1 件」を残すため、超過分は最後の 1 件。
-        let has_more = selected.len() > page;
-        selected.truncate(page);
-        let records: Vec<StateRecord> = selected.into_iter().map(|r| r.0).collect();
-        let next_cursor = match (has_more, records.last()) {
-            (true, Some(l)) => Some(StateListCursor::from_raw(l.id().as_str().to_owned())?),
-            _ => None,
-        };
-        Ok(StateList::new(records, next_cursor))
+        self.list_locked(req, None)
+    }
+
+    /// 期限つきの一覧。ロックの待ちを `deadline`（既定の上限 [`STATE_LOCK_TIMEOUT`] のうち早い方）で打ち切り、
+    /// 記録を 1 件読むごとと読み終えた後にも期限を確かめる。過ぎていれば [`ErrorCode::Timeout`]（REPAIR-5）。
+    fn list_until(
+        &self,
+        req: &ListStateRequest,
+        deadline: Instant,
+    ) -> Result<StateList, TraitError> {
+        let _guard = self.lock_until(deadline.min(Instant::now() + STATE_LOCK_TIMEOUT))?;
+        self.list_locked(req, Some(deadline))
     }
 
     /// 楽観的排他付きの削除。revision を照合できない破損レコードは削除せず元のエラーを返す
@@ -1315,6 +1286,70 @@ impl StateStore for FileStateStore {
         }
         self.delete_locked(req, Some(deadline), || {})
     }
+}
+
+impl FileStateStore {
+    /// ロックを保持した状態での一覧の本体（`list`・`list_until` が共有する）。`deadline` は 1 件ごとと読み終えた後に確かめる。
+    fn list_locked(
+        &self,
+        req: &ListStateRequest,
+        deadline: Option<Instant>,
+    ) -> Result<StateList, TraitError> {
+        let after = match req.cursor() {
+            Some(c) => Some(ContainerId::new(c.as_str())?),
+            None => None,
+        };
+        let page = req.page_size().get() as usize;
+        let mut smallest: BinaryHeap<ById> = BinaryHeap::with_capacity(page.saturating_add(1));
+        let entries =
+            fs::read_dir(&self.root).map_err(|_| internal("failed to read the state root"))?;
+        for entry in entries {
+            let entry = entry.map_err(|_| internal("failed to read the state root"))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(id) = ContainerId::new(name.as_str()) else {
+                continue;
+            };
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(list_timeout());
+            }
+            // 内容まで検証してから（カーソルより前のレコードも含む）ページ対象かを判定する。
+            let Some(record) = self.read_record(&id)? else {
+                continue;
+            };
+            if let Some(a) = &after
+                && id.as_str() <= a.as_str()
+            {
+                continue;
+            }
+            smallest.push(ById(record));
+            if smallest.len() > page.saturating_add(1) {
+                smallest.pop();
+            }
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(list_timeout());
+        }
+        let mut selected: Vec<ById> = smallest.into_vec();
+        selected.sort();
+        // 上の有界選択は「小さい方から page + 1 件」を残すため、超過分は最後の 1 件。
+        let has_more = selected.len() > page;
+        selected.truncate(page);
+        let records: Vec<StateRecord> = selected.into_iter().map(|r| r.0).collect();
+        let next_cursor = match (has_more, records.last()) {
+            (true, Some(l)) => Some(StateListCursor::from_raw(l.id().as_str().to_owned())?),
+            _ => None,
+        };
+        Ok(StateList::new(records, next_cursor))
+    }
+}
+
+fn list_timeout() -> TraitError {
+    err(
+        ErrorCode::Timeout,
+        "deadline passed while listing the container states",
+    )
 }
 
 impl FileStateStore {
@@ -6294,6 +6329,37 @@ mod tests {
             .delete_until(&req, Instant::now() + Duration::from_secs(30))
             .unwrap();
         assert!(!t.path().join("a").exists());
+    }
+
+    /// REPAIR-5: `list_until` はロック待ちを呼び出し元の期限（既定の 5 秒より短い 300 ms）で打ち切り、
+    /// ロックを取れても期限が過ぎていれば一覧を返さず `Timeout`。期限内なら一覧を返す。
+    #[test]
+    fn repair5_5510_list_until_honors_caller_deadline() {
+        let t = TmpDir::new("list-until");
+        let store = t.open();
+        create(&store, "a");
+        let req = ListStateRequest::new(NonZeroU32::new(10).unwrap()).unwrap();
+        let held = store.process_lock.lock().unwrap();
+        let started = Instant::now();
+        let e = store
+            .list_until(&req, started + Duration::from_millis(300))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(e.message(), "timed out waiting for the state lock");
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        drop(held);
+
+        let e = store.list_until(&req, Instant::now()).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Timeout);
+        assert_eq!(
+            e.message(),
+            "deadline passed while listing the container states"
+        );
+        let page = store
+            .list_until(&req, Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(page.records().len(), 1);
     }
 
     /// REPAIR-5・CRI-5・OCI-6: 入口の確認とロック取得の後、レコードの読み取り・照合が遅くて期限が

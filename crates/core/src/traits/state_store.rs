@@ -107,6 +107,26 @@ pub trait StateStore: Send + Sync {
     /// 対応: OCI-5・CRI-7。
     fn list(&self, req: &ListStateRequest) -> Result<StateList, TraitError>;
 
+    /// [`StateStore::list`] に、呼び出し元の絶対期限を渡すもの（REPAIR-5）。
+    ///
+    /// 期限までにロックを取れない、または記録の読み取り中・読み終えた後に期限が過ぎていた場合は
+    /// [`ErrorCode::Timeout`] を返す実装が望ましい。既定の実装は [`StateStore::list`] へ委譲し、
+    /// 返す前に期限だけを確かめる（読み取り中の打ち切りは `FileStateStore` など個別に上書きした実装だけ）。
+    fn list_until(
+        &self,
+        req: &ListStateRequest,
+        deadline: std::time::Instant,
+    ) -> Result<StateList, TraitError> {
+        let page = self.list(req)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(TraitError::new(
+                ErrorCode::Timeout,
+                "deadline passed while listing the container states",
+            ));
+        }
+        Ok(page)
+    }
+
     /// コンテナ状態を削除する（楽観的排他）。
     ///
     /// 前提: 対象レコードが存在すること。存在しなければ [`ErrorCode::NotFound`] を返す。

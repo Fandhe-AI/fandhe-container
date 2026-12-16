@@ -165,7 +165,7 @@ mod linux {
     /// `--read-only`（CLI-1・SUP-12・CORE-5）: プローブが rootfs 直下への新規作成の errno を `OPT_ROOT_RO <errno>` として出し、
     /// 親が本行と `inspect` の `"rootReadonly":true` を照合する。
     const OPT_ROOT_RO_LINE: &str = "stdout OPT_ROOT_RO 30";
-    /// `/proc/<pid>/status` の `SigCgt` で SIGTERM（15）に当たるビット（1 << 14）。
+    /// `/proc/<pid>/status` の `SigCgt`・`SigBlk` で SIGTERM（15）に当たるビット（1 << 14）。
     const SIGTERM_CAUGHT_BIT: u64 = 1 << 14;
     /// `state` の `ociVersion` の期待値（リテラル）。supervisor の `OCI_STATE_VERSION` と二重に照合する。
     const OCI_STATE_VERSION_LITERAL: &str = "1.3.0";
@@ -174,8 +174,9 @@ mod linux {
     const PROBE_PID_LINE: &str = "stdout PROBE_PID 1 0";
     /// `create --init` のコンテナでの `PROBE_PID`。プローブは自前の init（PID 1）が fork した PID 2。
     const INIT_PROBE_PID_LINE: &str = "stdout PROBE_PID 2 1";
-    /// PID 1 でないプローブ（`--init` の下）がすぐに終わるときの終了コード。init がこの値で終わり記録に残る（SUP-8）。
-    const INIT_CHILD_EXIT: i32 = 7;
+    /// `--init` の下で `stop` した後の終了コード。init が転送した SIGTERM でハンドラの無いプローブが死に、
+    /// `128 + 15` が記録に残る（SUP-8・#512）。転送されなければ猶予の後の SIGKILL で 137 になる。
+    const INIT_STOP_EXIT: i32 = 128 + 15;
     /// `kill` に渡すシグナル。TERM はプローブのハンドラが終了コード 43 で終わるため、init への到達が終了コードで分かる。
     const KILL_SIGNAL: &str = "TERM";
 
@@ -184,25 +185,34 @@ mod linux {
     /// 親は `READY_TERM` を待つ。最大 60 秒（`PROBE_LIFETIME`）で終了コード 8 になる。
     /// PID 1 は `SIG_DFL` のシグナルを受けないため、ハンドラ無しでは SIGTERM が捨てられ、
     /// 寿命切れを停止と取り違える（REPAIR-3）。
-    /// PID 1 でなければ（`--init` の下）`PROBE_PID` だけを出して [`INIT_CHILD_EXIT`] で終わる。init へのシグナル転送は
-    /// #512 の範囲で、`stop` の SIGTERM はプローブへ届かないため、待たずに自ら終わる。
+    /// PID 1 でなければ（`--init` の下）ハンドラを登録せずに `PROBE_PID` だけを出して待つ（init が転送する `stop` の
+    /// SIGTERM で死ぬ。[`INIT_STOP_EXIT`]）。
     pub fn probe() -> ! {
         let mut out = std::io::stdout();
+        let pid = std::process::id();
+        if pid != 1 {
+            let _ = writeln!(
+                out,
+                "PROBE_PID {pid} {}",
+                std::os::unix::process::parent_id()
+            );
+            let _ = out.flush();
+            let deadline = Instant::now() + PROBE_LIFETIME;
+            while Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+            }
+            std::process::exit(8);
+        }
         if let Err(e) = fandhe_container_core::exec::exit_on_sigterm_for_test() {
             let _ = writeln!(out, "TERM_HANDLER_FAILED {e}");
             let _ = out.flush();
             std::process::exit(9);
         }
-        let pid = std::process::id();
         let _ = writeln!(
             out,
             "PROBE_PID {pid} {}",
             std::os::unix::process::parent_id()
         );
-        if pid != 1 {
-            let _ = out.flush();
-            std::process::exit(INIT_CHILD_EXIT);
-        }
         let _ = writeln!(out, "OPT_NOFILE {}", read_nofile());
         let _ = writeln!(out, "OPT_ENV {}", read_probe_env());
         for key in CAP_KEYS {
@@ -533,6 +543,23 @@ mod linux {
             &format!("generation is not 32 lowercase hex digits: {generation:?}"),
         )?;
         Ok(generation)
+    }
+
+    /// `--init` の PID 1 がシグナルをブロック済みになるまで待つ（ブロック前の TERM は namespace の init では捨てられる）。
+    /// プローブの `PROBE_PID` を見た後に呼ぶ。`SigBlk` に SIGTERM が立つ（待ちの外）か、`State` が `S`（待ちの中。
+    /// `rt_sigtimedwait` の間はカーネルが待つ集合を `SigBlk` から外して見せる）。fork の後の init がブロックより前に
+    /// 眠る呼び出しは無いので、子の起動後の `S` は待ちの中に限る。
+    fn wait_init_blocking(pid: u32) -> Result<(), String> {
+        wait_until(STATE_TIMEOUT, "init to block signals", || {
+            let Ok(t) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+                return false;
+            };
+            let field = |name: &str| t.lines().find_map(|l| l.strip_prefix(name)).map(str::trim);
+            field("SigBlk:")
+                .and_then(|v| u64::from_str_radix(v, 16).ok())
+                .is_some_and(|m| m & SIGTERM_CAUGHT_BIT != 0)
+                || field("State:").is_some_and(|st| st.starts_with('S'))
+        })
     }
 
     /// `/proc/<pid>/status` の `SigCgt` に SIGTERM のビットが立つまで待つ（登録前に TERM を送ると PID 1 では捨てられる）。
@@ -1349,8 +1376,9 @@ mod linux {
         // start は bundle の config を読み直すため、後の手順が写像つきの config で拒否されないよう戻す。
         fs::write(&config_path, &config).map_err(|e| format!("restore config: {e}"))?;
 
-        // 16. `create --init` の一連（SUP-8・CLI-1）。CLI の `--init` が supervisor 経由で launch に届けば、プローブは
-        // 自前の init（PID 1）の子の PID 2 になり、すぐ `INIT_CHILD_EXIT` で終わる。init はその値で終わり、記録に残る。
+        // 16. `create --init` の一連（SUP-8・CLI-1・#512）。CLI の `--init` が supervisor 経由で launch に届けば、プローブは
+        // 自前の init（PID 1）の子の PID 2 になる。init が SIGTERM をブロックした後の `stop` は、init からハンドラの無い
+        // プローブへ転送されて `INIT_STOP_EXIT` で終わり、記録に残る。
         let init_id_s = format!("ssd{}init", std::process::id());
         cleanup.id = init_id_s.clone();
         let out = run_cli(
@@ -1368,20 +1396,8 @@ mod linux {
             START_TIMEOUT,
         )?;
         expect_ok(&out, "start (init)")?;
-        let want = format!("ID\tSTATUS\tPID\n{init_id_s}\tstopped\t-\n");
-        wait_until(STATE_TIMEOUT, "list to report stopped (init)", || {
-            run_cli(&cli, &["--root", &root_s, "list"], CLI_TIMEOUT)
-                .is_ok_and(|o| o.code == Some(0) && o.stdout == want)
-        })?;
-        let init_cid =
-            ContainerId::new(init_id_s.clone()).map_err(|e| format!("id (init): {e:?}"))?;
-        let rec = get_record(&open_store(&root)?, &init_cid)?;
-        if rec.status().exit_code() != Some(INIT_CHILD_EXIT) {
-            return Err(format!(
-                "exit code under --init: want {INIT_CHILD_EXIT}, got {:?}",
-                rec.status().exit_code()
-            ));
-        }
+        let out = run_cli(&cli, &["--root", &root_s, "list"], CLI_TIMEOUT)?;
+        let init_pid = parse_running_list(&out, &init_id_s)?;
         let mut last_logs = String::new();
         wait_until(
             STATE_TIMEOUT,
@@ -1403,6 +1419,23 @@ mod linux {
             },
         )
         .map_err(|e| format!("{e}; last logs: {last_logs:?}"))?;
+        wait_init_blocking(init_pid)?;
+        let out = run_cli(&cli, &["--root", &root_s, "stop", &init_id_s], CLI_TIMEOUT)?;
+        expect_ok(&out, "stop (init)")?;
+        let want = format!("ID\tSTATUS\tPID\n{init_id_s}\tstopped\t-\n");
+        wait_until(STATE_TIMEOUT, "list to report stopped (init)", || {
+            run_cli(&cli, &["--root", &root_s, "list"], CLI_TIMEOUT)
+                .is_ok_and(|o| o.code == Some(0) && o.stdout == want)
+        })?;
+        let init_cid =
+            ContainerId::new(init_id_s.clone()).map_err(|e| format!("id (init): {e:?}"))?;
+        let rec = get_record(&open_store(&root)?, &init_cid)?;
+        if rec.status().exit_code() != Some(INIT_STOP_EXIT) {
+            return Err(format!(
+                "exit code after stop under --init: want {INIT_STOP_EXIT}, got {:?}",
+                rec.status().exit_code()
+            ));
+        }
         wait_supervisor_exit(&sup_needle, &root_needle, "the init supervisor to exit")?;
         let out = run_cli(
             &cli,

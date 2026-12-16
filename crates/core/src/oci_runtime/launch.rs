@@ -1100,6 +1100,8 @@ pub struct ContainerChildProcess {
     pty_master: std::sync::Mutex<Option<crate::exec::PtyMaster>>,
     /// init の回収の要約のホストの端(`--init` の起動だけ)。回収を初めて見たときに 1 回だけ読んで記録する(SUP-8)。
     init_report: std::sync::Mutex<Option<std::fs::File>>,
+    /// 読んだ要約の主の子の終わり方。2 回目以降の `wait` も同じ分類を返すために持つ(SUP-8)。
+    init_main: std::sync::OnceLock<Option<crate::exec::ChildExit>>,
     /// `terminate` が成功（回収を確かめられた）したときに 1 回呼ぶ通知。本番 launcher が起動台帳へ回収の
     /// 証跡を引き継ぐために付ける（CORE-2）。
     reap_notice: Option<ReapNotice>,
@@ -1195,6 +1197,7 @@ impl ContainerChildProcess {
             seccomp_listener: std::sync::Mutex::new(None),
             pty_master: std::sync::Mutex::new(None),
             init_report: std::sync::Mutex::new(None),
+            init_main: std::sync::OnceLock::new(),
             reap_notice: None,
             drop_notice: None,
             launch_isolation: None,
@@ -1353,20 +1356,47 @@ impl ContainerChildProcess {
     /// 回収の前に読むと init の端が開いたままで期限切れになるため、回収を確かめた経路だけが呼ぶ。
     /// 要約の主の子が SIGSYS で終わっていれば、`--init` なしと同じ補助の監査記録を残す(init の終了コード
     /// `128 + 31` からは `exit(159)` と区別できないため。SEC-4)。要約は init だけが書ける(non-dumpable)。
-    fn log_init_report_once(&self) {
-        let chan = self
-            .init_report
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(main) = chan.and_then(|chan| crate::exec::log_host_report(&chan)) {
-            self.record_exit_signal_once(main);
-        }
+    /// 戻り値は要約の主の子の終わり方([`init_exit_as_main`] へ渡す)。`--init` でない・届かなければ `None`。
+    /// 2 回目以降は読まずに 1 回目の値を返す。
+    fn log_init_report_once(&self) -> Option<crate::exec::ChildExit> {
+        *self.init_main.get_or_init(|| {
+            let chan = self
+                .init_report
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let main = chan.and_then(|chan| crate::exec::log_host_report(&chan));
+            if let Some(main) = main {
+                self.record_exit_signal_once(main);
+            }
+            main
+        })
     }
 
     /// 包んでいる子のハンドル（終了待ち `wait_timeout` 等に使う）。
     pub fn child(&self) -> &crate::exec::ContainerChild {
         &self.child
+    }
+}
+
+/// `--init` の PID 1 の終わり方を、要約の主の子の終わり方で読み替える(純関数。SUP-8・SUP-3)。
+///
+/// - init の `exit(128 + n)` と要約の主の子の `Signaled(n)` が合うときだけ `Signaled(n)` にする。`--init` なしと
+///   同じ分類(restart の `Signaled`)と記録になり、子の `exit(143)` は `Exited(143)` のまま区別できる
+/// - 要約が無い・合わないときは init の終わり方のまま(推測で読み替えない)。要約は non-dumpable の init だけが書ける
+#[cfg(target_os = "linux")]
+fn init_exit_as_main(
+    init: crate::exec::ChildExit,
+    main: Option<crate::exec::ChildExit>,
+) -> crate::exec::ChildExit {
+    use crate::exec::ChildExit;
+    match (init, main) {
+        (ChildExit::Exited(code), Some(ChildExit::Signaled(n)))
+            if n.checked_add(128) == Some(code) =>
+        {
+            ChildExit::Signaled(n)
+        }
+        _ => init,
     }
 }
 
@@ -1426,9 +1456,7 @@ impl LaunchedProcess for ContainerChildProcess {
             .child
             .wait_for_exit(timeout)
             .map_err(|e| TraitError::new(e.code, "failed to wait for the container process"))?;
-        if exit.is_some() {
-            self.log_init_report_once();
-        }
+        let exit = exit.map(|init| init_exit_as_main(init, self.log_init_report_once()));
         match exit {
             None => Ok(None),
             Some(ChildExit::Exited(code)) => Ok(Some(ProcessExit::Exited(code))),
@@ -1444,7 +1472,7 @@ impl LaunchedProcess for ContainerChildProcess {
             .child
             .kill_and_reap(timeout)
             .map_err(|e| TraitError::new(e.code, "failed to terminate the container process"))?;
-        self.log_init_report_once();
+        let _ = self.log_init_report_once();
         self.record_exit_signal_once(exit);
         if let Some(notice) = &self.reap_notice {
             (notice.0)();
@@ -2172,6 +2200,37 @@ mod tests {
         );
     }
 
+    /// SUP-8・SUP-3（#512）: `--init` の `exit(128 + n)` は、要約の主の子が `Signaled(n)` のときだけシグナル死になる。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sup8_512_init_exit_reads_main_signal_from_report() {
+        use crate::exec::ChildExit::{Exited, Signaled};
+        assert_eq!(
+            init_exit_as_main(Exited(143), Some(Signaled(15))),
+            Signaled(15)
+        );
+        assert_eq!(
+            init_exit_as_main(Exited(159), Some(Signaled(31))),
+            Signaled(31)
+        );
+        // 子の exit(143) はそのまま。要約が無い・食い違うときも読み替えない。
+        assert_eq!(
+            init_exit_as_main(Exited(143), Some(Exited(143))),
+            Exited(143)
+        );
+        assert_eq!(init_exit_as_main(Exited(143), None), Exited(143));
+        assert_eq!(
+            init_exit_as_main(Exited(137), Some(Signaled(15))),
+            Exited(137)
+        );
+        // init 自身のシグナル死（SIGKILL）はそのまま。
+        assert_eq!(
+            init_exit_as_main(Signaled(9), Some(Signaled(15))),
+            Signaled(9)
+        );
+        assert_eq!(init_exit_as_main(Exited(0), Some(Exited(0))), Exited(0));
+    }
+
     /// SEC-4・ESC-06・#2004: テスト用の記録先。`fail` なら常に `Err`。`pid` は spawn 済みの子。
     #[cfg(target_os = "linux")]
     fn audit_wrap(
@@ -2337,28 +2396,26 @@ mod tests {
         assert_eq!(sink.snapshot().len(), 1);
     }
 
-    /// SEC-4・SUP-8（#5512）: `--init` では init が `128 + 31` で終わり、終了状態から SIGSYS は分からない。
-    /// 要約の主の子が SIGSYS なら `exit_signal` を 1 件残し、`exit(159)` の要約では残さない。
+    /// SEC-4・SUP-8（#5512・#512）: `--init` では init が `128 + 31` で終わり、終了状態から SIGSYS は分からない。
+    /// 要約の主の子が SIGSYS なら `Signaled(31)` を返して `exit_signal` を 1 件だけ残し、`exit(159)` の要約では
+    /// `Exited(159)` のまま残さない。2 回目の `wait` も同じ値を返す。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec4_5512_init_report_sigsys_records_exit_signal() {
         use std::io::Write as _;
         let t = Duration::from_secs(10);
-        for (line, want) in [
-            (&b"I ok 0 1 - s31\n"[..], 1usize),
-            (b"I ok 0 1 - x159\n", 0),
+        for (line, want, exit) in [
+            (&b"I ok 0 1 - s31\n"[..], 1usize, ProcessExit::Signaled(31)),
+            (b"I ok 0 1 - x159\n", 0, ProcessExit::Exited(159)),
         ] {
             let (host, init) = crate::exec::report_channel().expect("channel");
             std::fs::File::from(init).write_all(line).expect("send");
             let (process, sink, pid) = exit_audit_process("exit 159", false);
             let process = process.with_init_report(Some(host));
-            assert_eq!(
-                process.wait(t).expect("wait"),
-                Some(ProcessExit::Exited(159))
-            );
+            assert_eq!(process.wait(t).expect("wait"), Some(exit));
             assert_eq!(
                 process.wait(Duration::ZERO).expect("wait again"),
-                Some(ProcessExit::Exited(159))
+                Some(exit)
             );
             process.terminate(t).expect("terminate after reap");
             let records = sink.snapshot();

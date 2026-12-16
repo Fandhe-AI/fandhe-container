@@ -1,7 +1,7 @@
 //! CDI `deviceNodes` から cgroup v2 のデバイス許可リスト（`BPF_CGROUP_DEVICE` 用）を作る（TASK-129.1・GPU-4・MS-10）。
 //!
-//! gpu は core に依存しない（依存の追加は承認事項）ため、許可リストは gpu の独自の型で返す。core の
-//! `cgroups::device::DeviceRule` への写しと cgroup へのアタッチは TASK-129.3（#562）で行う。
+//! 許可リストは gpu の独自の型で返し、Linux では [`to_core_device_rules`] で core の `DeviceRule` へ写す。
+//! cgroup へ付けるのは core の `ContainerCgroup::apply_device_policy_with_extra_rules`（TASK-129.3）。
 //!
 //! 規則にするノード（出典: cncf-tags/container-device-interface v1.1.1 の `pkg/cdi/container-edits.go` L113-121、
 //! runc v1.2.4 の `specconv/spec_linux.go` `stringToCgroupDeviceRune`・`cgroups/devices/devicefilter.go` `appendRule`）:
@@ -12,9 +12,9 @@
 //! - `permissions` は省略・空なら `rwm`、`none` なら権限なし。権限なしは既定で拒否の許可リストに何も足さないので
 //!   出力から除く（上流は空アクセスの規則を足すが効果は同じ）
 //!
-//! 同じ major:minor の重複はまとめない（許可は和集合）。core の組み立て（`DeviceProgram::with_extra_rules`）には
-//! 命令数の上限から来る件数の上限（値は core の doc）があり、超えると `InvalidArgument` で起動しない（fail-closed）。
-//! `CDI_APPLY_MAX_DEVICE_NODES` はその件数より大きいため、上限に届くことがある。
+//! core の組み立て（`DeviceProgram::with_extra_rules`）には命令数の上限から来る件数の上限（値は core の doc）があり、
+//! 超えると `InvalidArgument` で起動しない（fail-closed）。`CDI_APPLY_MAX_DEVICE_NODES` はその件数より大きいため、
+//! [`to_core_device_rules`] が完全に同じ規則を 1 件にまとめてから渡す。
 
 use crate::cdi_apply::{CdiApplyError, CdiApplyErrorCode, DeviceNodeKind, ResolvedDeviceNode};
 
@@ -131,6 +131,48 @@ pub fn device_allow_list(nodes: &[ResolvedDeviceNode]) -> Vec<CgroupDeviceRule> 
         .collect()
 }
 
+/// 許可リストを core の `DeviceRule` へ写す（GPU-4・TASK-129.3）。種別・major・minor・access が同じ規則は 1 件にまとめる。
+///
+/// - エラー: 写せない規則（major 12 ビット・minor 20 ビットを超える番号、空の access）は捨てずに `InvalidArgument`
+/// - access の違う同じデバイスはまとめない（和を取ると `rw` の open を新たに許し、許可を広げるため）
+/// - 既定で閉じたデバイス（例: `c 5:1`）も CDI spec が挙げれば許す。spec の書き手は root と同格に扱う（mounts・hooks
+///   で同等以上のことができる）。spec の置き場所の所有者の検査は配線側の要件（`docs/design/cri-devices-cdi.md`）。
+///   GPU の major は動的に割り当てられる（nvidia-uvm・`/dev/dxg`）ため、major での絞り込みはしない
+#[cfg(target_os = "linux")]
+pub fn to_core_device_rules(
+    rules: &[CgroupDeviceRule],
+) -> Result<Vec<fandhe_container_core::cgroups::DeviceRule>, CdiApplyError> {
+    use fandhe_container_core::cgroups::{DeviceAccess, DeviceRule, DeviceType};
+    let invalid = |m: &'static str| CdiApplyError::new(CdiApplyErrorCode::InvalidArgument, m);
+    // ponytail: O(n²) の重複検査。入力は CDI_APPLY_MAX_DEVICE_NODES 件以下。
+    let mut out: Vec<DeviceRule> = Vec::with_capacity(rules.len());
+    for r in rules {
+        let ty = match r.ty {
+            CgroupDeviceType::Char => DeviceType::Char,
+            CgroupDeviceType::Block => DeviceType::Block,
+        };
+        let access = [
+            (CgroupDeviceAccess::MKNOD, DeviceAccess::MKNOD),
+            (CgroupDeviceAccess::READ, DeviceAccess::READ),
+            (CgroupDeviceAccess::WRITE, DeviceAccess::WRITE),
+        ]
+        .into_iter()
+        .filter(|(g, _)| r.access.0 & g.0 != 0)
+        .map(|(_, c)| c)
+        .reduce(DeviceAccess::union)
+        .ok_or_else(|| invalid("cgroup device rule has no access"))?;
+        if r.access.0 & !CgroupDeviceAccess::RWM.0 != 0 {
+            return Err(invalid("cgroup device rule has unknown access bits"));
+        }
+        let rule = DeviceRule::exact(ty, r.major, r.minor, access)
+            .ok_or_else(|| invalid("cgroup device rule major/minor out of range"))?;
+        if !out.contains(&rule) {
+            out.push(rule);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +234,57 @@ mod tests {
             .map(|r| (r.major(), r.minor(), r.access()))
             .collect();
         assert_eq!(got, [(242, 3, CgroupDeviceAccess::WRITE)]);
+    }
+
+    /// GPU-4・TASK-129.3・SEC-1: core へ写すとき、同じ規則は 1 件にまとめ、access の違う同じデバイスは別に残す。
+    /// 写せない規則（範囲外の番号・空や未知の access）は捨てずに `InvalidArgument`。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu4_to_core_rules_dedup_and_reject() {
+        use fandhe_container_core::cgroups::{DeviceMinor::Exact, DeviceProgram, DeviceType};
+        let rule = |ty, major, minor, access| CgroupDeviceRule {
+            ty,
+            major,
+            minor,
+            access: CgroupDeviceAccess(access),
+        };
+        let (c, b) = (CgroupDeviceType::Char, CgroupDeviceType::Block);
+        let rules = [
+            rule(c, 195, 255, 7),
+            rule(c, 510, 0, 2),
+            rule(c, 195, 255, 7),
+            rule(c, 510, 0, 4),
+            rule(b, 8, 16, 3),
+        ];
+        let got: Vec<_> = to_core_device_rules(&rules)
+            .unwrap()
+            .iter()
+            .map(|r| (r.ty(), r.major(), r.minor(), r.access().bits()))
+            .collect();
+        use DeviceType::{Block, Char};
+        let want = [
+            (Char, 195, Exact(255), 7),
+            (Char, 510, Exact(0), 2),
+            (Char, 510, Exact(0), 4),
+            (Block, 8, Exact(16), 3),
+        ];
+        assert_eq!(got, want);
+
+        // 1024 件の同じ規則は 1 件になり、core の組み立ての上限（673 件）に当たらない。
+        let core = to_core_device_rules(&vec![rule(c, 195, 0, 7); 1024]).unwrap();
+        assert_eq!(core.len(), 1);
+        assert!(DeviceProgram::with_extra_rules(&core).is_ok());
+
+        for bad in [
+            rule(c, 1 << 12, 0, 7),
+            rule(c, 1, 1 << 20, 7),
+            rule(c, 1, 3, 0),
+            rule(c, 1, 3, 8 | 2),
+        ] {
+            let e = to_core_device_rules(&[rule(c, 1, 3, 7), bad]).unwrap_err();
+            assert_eq!(e.code(), CdiApplyErrorCode::InvalidArgument, "{bad:?}");
+        }
+        assert!(to_core_device_rules(&[rule(c, 4095, (1 << 20) - 1, 7)]).is_ok());
     }
 
     /// GPU-4・SEC-1: 解析を通らない不正な permissions は解決の段で拒否する。

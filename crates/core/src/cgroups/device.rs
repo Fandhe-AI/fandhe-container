@@ -6,7 +6,8 @@
 //! ロードのラッパー（`sys::bpf`）とアタッチ・事後検証（`device_policy` サブモジュール）は実装済みで、start
 //! の連鎖の制限の段（`apply_limits`）から supervisor の `prepare_cgroup` 経由で使う。実機の verifier
 //! 照合の試験（`tests/device_cgroup_layers.rs`）はあるが、実機での実行と記録は人間担当（#1621）。GPU の CDI `deviceNodes`
-//! を足す組み立て（[`DeviceProgram::with_extra_rules`]。GPU-4・TASK-129.2）はあるが、アタッチへの配線は #562 で未実装（REPAIR-3）。
+//! を足す組み立て（[`DeviceProgram::with_extra_rules`]。GPU-4・TASK-129.2）は `device_policy` の
+//! `apply_device_policy_with_extra_rules` が付ける（TASK-129.3）。
 //!
 //! # 一次情報
 //! 構造体・定数は `/usr/include/linux/{bpf.h,bpf_common.h}` による。`UNIX98_PTY_SLAVE_MAJOR`（136）は `linux/major.h` による。pty の minor
@@ -414,7 +415,7 @@ impl DeviceProgram {
     /// 規則は一致で許可して終わり、不一致で次へ進むだけなので、`extra` は許可を足すのみで既定の規則と末尾の
     /// 既定拒否を変えない。上限超過は `InvalidArgument`（`BuildDeviceProgram` 段）で、呼び出し側は起動しない
     /// （fail-closed）。OCI 既定が 55 命令、[`DeviceRule::exact`] が 1 件 6 命令のため、命令数からは `extra` は 673 件まで。
-    /// verifier の探索量の上限に先に当たるかは実機で未確認（ロードの失敗も fail-closed）。
+    /// major がすべて違う 673 件を Linux 7.2（aarch64）の verifier が受理することは gpu の `cgroup_device_attach_root` で確かめた。
     /// `extra` は複製せず、命令数を確かめてから上限内の分だけ確保する。
     pub fn with_extra_rules(extra: &[DeviceRule]) -> Result<Self, CgroupError> {
         build_device_program(&OCI_DEFAULT_DEVICE_RULES, extra)

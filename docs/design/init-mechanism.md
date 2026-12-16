@@ -13,7 +13,7 @@ TASK-165.1・#510・SUP-8・SUP-5・SUP-9・CORE-1・SEC-1・PoC-17（発見事�
 | コンテナの PID 1 | 中間プロセスが `unshare(CLONE_NEWPID)` の後に fork した子が、段を終えてエントリポイントを直接 exec する。間に init は無い | `crates/core/src/exec/launch_intermediate.rs` |
 | ゾンビ回収 | supervisor は child subreaper で、回収するのはコンテナの PID 1 だけ。コンテナ内の孤児は PID 1 の責務 | `crates/core/src/exec/subreaper.rs` |
 | シグナル | `kill` / `stop` は制御チャネルで supervisor へ渡し、supervisor が PID 1 へ送る。転送の層は無い | `crates/supervisor/src/control/target.rs` |
-| 猶予停止 | 明示 stop の意図の記録は済み（#2568）。猶予後の SIGKILL は無い | `crates/cli/src/commands/stop_delete.rs`（#1545・#517） |
+| 猶予停止 | 明示 stop の意図の記録は済み（#2568）。stop-signal → 猶予 → 最後の手段（既定 SIGKILL）の部品 `stop_with_grace` は済み（#517）。CLI の stop への写像は無い | `crates/supervisor/src/restart.rs`・`crates/cli/src/commands/stop_delete.rs`（#1545） |
 | 再開の判定 | 純粋関数 `evaluate_resume` は済み。呼ぶ側（re-adopt 本体）は無い | `crates/supervisor/src/restart.rs` |
 | 孤児の検知 | 無い。制御ソケットに繋がらないとき CLI は `Unavailable` で拒否する（exec は縮退しない） | `crates/supervisor/src/control/client.rs` |
 | 孤児の間の exec | 拒否を保つ。pidfd の取り直しの方式は判断待ち | `docs/design/exec-without-supervisor.md`（#2688） |

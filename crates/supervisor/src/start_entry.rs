@@ -4273,14 +4273,6 @@ mod linux {
             Some(exec_reclaimer),
             args.stdin,
         );
-        // 起動時の孤児の走査（D3・SUP-8）。監視の前に入口スレッドで期限つきで行う（restart の再 launch が単一スレッドを
-        // 要るのでスレッドを作らない）。結果は `scan_orphans` が 1 行 1 JSON で出し、失敗しても自分の監視は続ける。
-        let _ = crate::init::scan_orphans(
-            store.as_ref(),
-            &args.root,
-            &args.id,
-            Instant::now() + crate::init::SCAN_BUDGET,
-        );
         let code = run_supervised_with_health(
             store,
             args.id,

@@ -1,6 +1,6 @@
 //! CDI `deviceNodes` から cgroup v2 のデバイス許可リスト（`BPF_CGROUP_DEVICE` 用）を作る（TASK-129.1・GPU-4・MS-10）。
 //!
-//! 許可リストは gpu の独自の型で返し、Linux では [`to_core_device_rules`] で core の `DeviceRule` へ写す。
+//! 許可リストは gpu の独自の型で返し、Linux では `to_core_device_rules` で core の `DeviceRule` へ写す。
 //! cgroup へ付けるのは core の `ContainerCgroup::apply_device_policy_with_extra_rules`（TASK-129.3）。
 //!
 //! 規則にするノード（出典: cncf-tags/container-device-interface v1.1.1 の `pkg/cdi/container-edits.go` L113-121、
@@ -14,7 +14,7 @@
 //!
 //! core の組み立て（`DeviceProgram::with_extra_rules`）には命令数の上限から来る件数の上限（値は core の doc）があり、
 //! 超えると `InvalidArgument` で起動しない（fail-closed）。`CDI_APPLY_MAX_DEVICE_NODES` はその件数より大きいため、
-//! [`to_core_device_rules`] が完全に同じ規則を 1 件にまとめてから渡す。
+//! `to_core_device_rules` が完全に同じ規則を 1 件にまとめてから渡す。
 
 use crate::cdi_apply::{CdiApplyError, CdiApplyErrorCode, DeviceNodeKind, ResolvedDeviceNode};
 
@@ -144,7 +144,7 @@ pub fn to_core_device_rules(
 ) -> Result<Vec<fandhe_container_core::cgroups::DeviceRule>, CdiApplyError> {
     use fandhe_container_core::cgroups::{DeviceAccess, DeviceRule, DeviceType};
     let invalid = |m: &'static str| CdiApplyError::new(CdiApplyErrorCode::InvalidArgument, m);
-    // ponytail: O(n²) の重複検査。入力は CDI_APPLY_MAX_DEVICE_NODES 件以下。
+    // 重複検査は O(n²)。入力は CDI_APPLY_MAX_DEVICE_NODES 件以下なので足りる。
     let mut out: Vec<DeviceRule> = Vec::with_capacity(rules.len());
     for r in rules {
         let ty = match r.ty {

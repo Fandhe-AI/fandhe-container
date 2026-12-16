@@ -139,6 +139,7 @@ impl ContainerCgroup {
     ///
     /// 順は OCI 既定 → `extra` → 既定で拒否（[`DeviceProgram::with_extra_rules`]）。`extra` が上限を超えれば
     /// `InvalidArgument` でロードせずに失敗する。契約・記録の操作名は [`Self::apply_default_device_policy`] と同じ。
+    /// `Rootless` では `extra` を使わず `NotApplied` を返す（GPU の規則も付かない）。
     pub fn apply_device_policy_with_extra_rules(
         &self,
         recorder: &OpRecorder,

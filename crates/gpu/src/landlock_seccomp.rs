@@ -1,8 +1,8 @@
 //! GPU 付きコンテナ向けの Landlock ルール生成（GPU-3・TASK-128.1・MS-10）。syscall は行わない純粋関数。
 //!
 //! - 入力: [`resolve_device_nodes`](crate::cdi_apply::resolve_device_nodes) が検証した deviceNodes（`/dev/` 配下の正規形）
-//! - 出力: gpu 独自の型（[`GpuLandlockRules`]）。gpu は core に依存しないため、core の `LandlockRuleset` への写しと
-//!   適用は後の本が担う（写し先の前提は [`GpuLandlockRules`] の doc）
+//! - 出力: gpu 独自の型（[`GpuLandlockRules`]）。core の `LandlockRuleset` への写しと適用は
+//!   後の本が担う（写し先の前提は [`GpuLandlockRules`] の doc）
 //! - moby 既定 seccomp プロファイルの移植データは [`moby_default`]（TASK-128.2。帰属は同ファイルの先頭）
 //! - syscall 名から x86_64・aarch64 の番号への解決は [`syscall_nr`]（TASK-128.3。出典は同ファイルの先頭）
 //! - 規則の選別と cBPF の組み立ては [`seccomp_filter`]（TASK-128.3）

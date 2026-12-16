@@ -841,7 +841,7 @@ impl CdiSpecReadSample {
 
 /// [`read_cdi_spec_file_with_recorder`] の計測先（REPAIR-4）。
 ///
-/// 上位 crate が core の `OpRecorder` 等へ写すアダプタを実装する（gpu は core に依存しない）。
+/// 上位 crate が core の `OpRecorder` 等へ写すアダプタを実装する（非 Linux では gpu は core に依存しない）。
 /// 成功・open 失敗・種別拒否・read 失敗・UTF-8 失敗・解析失敗のすべてで 1 回だけ呼ばれる。
 pub trait CdiSpecReadRecorder {
     /// 1 回の読み込み結果を記録する。

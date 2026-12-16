@@ -106,7 +106,7 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 - 候補 (i): core の `sys` と `exec::devices` に、gpu が作れる「検証済みのノードの要求」（core 所有の型）を受ける安全な入口を置く
 - 候補 (ii): gpu の `sys` に `open_tree`・`move_mount` を重複して実装する
 - 推奨は「`unsafe` を重複させない」ことまで。最終判断は「CDI の適用を core の起動経路へ配線する設計」（#2774 の前提。未起票・オーナー判断待ち）に従う
-- gpu は core に依存しない現在の向きを保つ。PLUG-1・REPAIR-1 の観点で、境界をまたぐ型は下位 crate か core 所有にする
+- 依存の向きは gpu → core（Linux のみ。#562 で追加）のまま、core → gpu は張らない。PLUG-1・REPAIR-1 の観点で、境界をまたぐ型は下位 crate か core 所有にする
 
 ## 分離の論拠（GPU-4・SEC-5・SEC-1）
 

@@ -146,6 +146,7 @@ flowchart LR
     compose_convert["compose-convert"] -->|確定| stack
     supervisor -->|確定| core
     supervisor -->|確定| net
+    gpu -->|確定 Linux のみ #562| core
     plugin_cri["plugin-cri"] -->|確定| cri
     plugin_cri -->|確定| net
     plugin_cri -->|確定| supervisor
@@ -205,6 +206,7 @@ flowchart LR
 | `plugin-cri` → `supervisor` | `CoreLifecycleRuntime` の `start`・`kill`・`stop` と `delete` の cgroup remover を CLI と同じ本番経路へ結線する（`supervisor::start_client`〔supervisor の bin の委譲 scope 起動と結果の受信〕・`control::production_signaler` / `production_stop_signaler`〔制御チャネル経由。stop の意図は SUP-9〕・`cgroup_remover`・`supervisor_log::remove_guarded_bounded_waiting`〔#2964。コンテナログと共有する期限つきの待ち〕・`logs`〔コンテナログの削除と起動時の回収〕・`container_options::store`。CLI の private 実装を複製せず移設して共有した。#2434・CRI-2・PLUG-1・SUP-1・SUP-9・REPAIR-1。workspace 内 path 依存で外部クレートの追加なし。辺は一方向で、supervisor は core にのみ依存するため循環しない。supervisor が core を既定 feature〔`plugin`〕で引くため、`-p fandhe-container-plugin-cri` のビルドでは feature 統合で core の `plugin` feature が有効になる。PLUG-4 の core 不変性の判定は core 単体のビルドで行うため影響しない） | 確定 |
 | `plugin-cri` の bin `containerd-shim-fandhe-container-v2` → `cri`（`shim_v2::bootstrap`）・`core` | 本番の `ContainerRuntime`（`CoreLifecycleRuntime`）が plugin-cri にしか無く、cri から plugin-cri への辺は `crates/cri/tests/dependency_direction.rs` が禁じるため、shim v2 の起動バイナリの置き場所は plugin-cri とした（辺は新設せず、plugin-cri → cri・core の既存の辺の内側。core は変えない。PLUG-4）。cri は引数解析・start / delete / serve の手順・ttrpc サーバーという共有部品だけを持つ。判断・却下案・残りは [shim-v2-production-binary.md](design/shim-v2-production-binary.md)（#3684・CRI-5・CRI-7・PLUG-1・TASK-62.6） | 確定 |
 | `plugin-cri` → `net` | `NetworkPlugin` の実装（`netsetup`）が TASK-139 の統合 API（`create_network`・`attach_container`・`delete_network`）を呼ぶ（CRI-7・PLUG-1・NET-1〜NET-3・TASK-114.4・#460・MS-4。workspace 内 path 依存で外部クレートの追加なし。`net` は依存を持たない core 側ライブラリで、辺は一方向）。DNS ヘルパーの起動・停止（NET-5・NET-7）は未実装 | 確定 |
+| `gpu` →(Linux のみ) `core` | CDI `deviceNodes` の cgroup device の許可リストを core の `DeviceRule` へ写し、`apply_device_policy_with_extra_rules` で付ける（GPU-4・TASK-129.3・#562）。`default-features = false`・workspace 内 path 依存で外部クレートの追加なし。core は gpu に依存しないため循環しない | 確定 |
 | `gpu` の GPU-1〜4 以外を含む辺 | GPU-5・7・8 は境界表に明示判定なし、GPU-9 は「検討中」（`api-gpu.md`） | 未確定 |
 | macOS Venus（GPU-6）関連の辺 | 成果物は `plugin-macos` 側に置く定義のみが確定しており、依存の詳細な方向は未確定 | 未確定 |
 

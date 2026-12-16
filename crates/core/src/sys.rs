@@ -692,7 +692,7 @@ mod consts {
     pub const SIGPIPE: i32 = 13;
     // include/uapi/asm-generic/signal.h の `SIGINT`（停止シグナルを無視する helper の構築口が使う。#3300）。
     pub const SIGINT: i32 = 2;
-    // arch/x86/include/uapi/asm/signal.h の `SIGCHLD`（`block_child_signal` と結合試験が使う）。
+    // arch/x86/include/uapi/asm/signal.h の `SIGCHLD`（`wait_init_signal` と結合試験が使う）。
     #[cfg_attr(not(feature = "exec-test-support"), allow(dead_code))]
     pub const SIGCHLD: i32 = 17;
     // include/uapi/asm-generic/signal.h の `SIGTERM`（x86_64 は上書きしない。結合試験の
@@ -1139,7 +1139,7 @@ mod consts {
     pub const SIGPIPE: i32 = 13;
     // include/uapi/asm-generic/signal.h の `SIGINT`（停止シグナルを無視する helper の構築口が使う。#3300）。
     pub const SIGINT: i32 = 2;
-    // include/uapi/asm-generic/signal.h の `SIGCHLD`（`block_child_signal` と結合試験が使う）。
+    // include/uapi/asm-generic/signal.h の `SIGCHLD`（`wait_init_signal` と結合試験が使う）。
     #[cfg_attr(not(feature = "exec-test-support"), allow(dead_code))]
     pub const SIGCHLD: i32 = 17;
     // include/uapi/asm-generic/signal.h の `SIGTERM`（arm64 は上書きしない。結合試験の
@@ -5968,29 +5968,34 @@ pub(crate) fn wait_any_nohang() -> Result<Option<(std::num::NonZeroU32, i32)>, S
 /// `rt_sigprocmask` / `rt_sigtimedwait` に渡すカーネルの sigset（x86_64・aarch64 は 64 bit）。
 type KernelSigset = u64;
 
-/// `SIGCHLD` だけを含むカーネルの sigset。
-fn child_signal_set() -> Result<KernelSigset, SysError> {
-    u32::try_from(consts::SIGCHLD - 1)
+/// B の PID 1 がブロックして待つシグナルの集合: 1〜64 のうち `SIGPIPE` 以外（SUP-8・#512）。
+///
+/// - `SIGPIPE` は PID 1 自身の書き込み（要約の端）で起こり得るので外す（主の子へ転送しない）
+/// - `SIGKILL`・`SIGSTOP` のビットはカーネルが落とす（ブロックも待ちもできない）
+fn init_signal_set() -> Result<KernelSigset, SysError> {
+    u32::try_from(consts::SIGPIPE - 1)
         .ok()
         .and_then(|bit| 1u64.checked_shl(bit))
+        .map(|pipe| !pipe)
         .ok_or(SysError::Os(EINVAL))
 }
 
-/// 呼び出しスレッドで `SIGCHLD` をブロックする（`rt_sigprocmask(SIG_BLOCK)`。SUP-8・#511）。
+/// 呼び出しスレッドで [`init_signal_set`] をブロックする（`rt_sigprocmask(SIG_BLOCK)`。SUP-8・#511・#512）。
 ///
-/// ブロック中の `SIGCHLD` は捨てられずに保留され、[`wait_child_signal`] で受け取れる。
+/// ブロック中のシグナルは捨てられずに保留され、[`wait_init_signal`] で受け取れる。namespace の init でも、
+/// ブロックしたシグナルはハンドラが無くても保留される（v6.15 `kernel/signal.c` の `sig_ignored`）。
 /// 解除は提供しない（B の PID 1 は生存期間にわたってブロックしたままにする）。
-pub(crate) fn block_child_signal() -> Result<(), SysError> {
+pub(crate) fn block_init_signals() -> Result<(), SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
     }
     let nr = consts::SYS_RT_SIGPROCMASK.get()?;
-    let set = child_signal_set()?;
+    let set = init_signal_set()?;
     let size =
         i64::try_from(core::mem::size_of::<KernelSigset>()).map_err(|_| SysError::Os(EINVAL))?;
     // SAFETY: `set` は呼び出しの間生存するスタック上の sigset で、カーネルは読むだけ。旧マスクの書き込み先は
     // NULL（受け取らない）。sigsetsize はカーネルの sigset の大きさ（8）と一致させる。効果は呼び出しスレッドの
-    // シグナルマスクへの `SIGCHLD` の追加だけで、メモリには触れない。
+    // シグナルマスクへの `set` の追加だけで、メモリには触れない。
     let rc = unsafe {
         ffi_syscall!(
             nr,
@@ -6010,17 +6015,28 @@ struct KernelTimespec {
     tv_nsec: i64,
 }
 
-/// 保留中の `SIGCHLD` を最大 `within` だけ待って取り出す（`rt_sigtimedwait`。SUP-8・#511）。
+/// [`wait_init_signal`] が取り出したシグナル（生の番号の分類を crate 外へ出さない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitSignal {
+    /// `SIGCHLD`（子の終了。回収ループを回す）。
+    Child,
+    /// それ以外の 1〜64 の番号（主の子へ転送する。[`Signal::Number`] へそのまま渡せる）。
+    Forward(std::num::NonZeroU8),
+}
+
+/// 保留中の [`init_signal_set`] のシグナルを最大 `within` だけ待って 1 つ取り出す（`rt_sigtimedwait`。SUP-8・#512）。
 ///
-/// - 前提: 呼び出しスレッドで [`block_child_signal`] 済み（ブロックしていないと保留されず受け取れない）
-/// - 戻り値: 受け取れば `Ok(true)`、期限切れ（`EAGAIN`）なら `Ok(false)`
-/// - エラー: `EINTR` は `Os(EINTR)` のまま返す（呼び出し側が再試行する）
-pub(crate) fn wait_child_signal(within: std::time::Duration) -> Result<bool, SysError> {
+/// - 前提: 呼び出しスレッドで [`block_init_signals`] 済み（ブロックしていないと保留されず受け取れない）
+/// - 戻り値: 受け取れば `Some`、期限切れ（`EAGAIN`）なら `None`
+/// - エラー: `EINTR` は `Os(EINTR)` のまま返す（呼び出し側が再試行する）。1〜64 以外の戻り値は `EINVAL`
+pub(crate) fn wait_init_signal(
+    within: std::time::Duration,
+) -> Result<Option<InitSignal>, SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
     }
     let nr = consts::SYS_RT_SIGTIMEDWAIT.get()?;
-    let set = child_signal_set()?;
+    let set = init_signal_set()?;
     let size =
         i64::try_from(core::mem::size_of::<KernelSigset>()).map_err(|_| SysError::Os(EINVAL))?;
     let timeout = KernelTimespec {
@@ -6038,12 +6054,21 @@ pub(crate) fn wait_child_signal(within: std::time::Duration) -> Result<bool, Sys
             size
         )
     };
-    if rc >= 0 {
-        return Ok(true);
+    if rc < 0 {
+        return match last_error() {
+            SysError::Os(e) if e == consts::EAGAIN => Ok(None),
+            other => Err(other),
+        };
     }
-    match last_error() {
-        SysError::Os(e) if e == consts::EAGAIN => Ok(false),
-        other => Err(other),
+    init_signal_of(rc).map(Some)
+}
+
+/// `rt_sigtimedwait` の戻り値（シグナル番号）の分類（純関数）。1〜64 以外は `EINVAL`。
+fn init_signal_of(rc: i64) -> Result<InitSignal, SysError> {
+    match u8::try_from(rc).ok().and_then(std::num::NonZeroU8::new) {
+        Some(n) if i32::from(n.get()) == consts::SIGCHLD => Ok(InitSignal::Child),
+        Some(n) if n.get() <= 64 => Ok(InitSignal::Forward(n)),
+        _ => Err(SysError::Os(EINVAL)),
     }
 }
 
@@ -10047,6 +10072,20 @@ mod tests {
             (ESRCH, EINTR, E2BIG, ENOEXEC, EBADF, ENOSYS),
             (3, 4, 7, 8, 9, 38)
         );
+    }
+
+    /// SUP-8（#512）: init が待つ集合は SIGPIPE（13）だけを外し、取り出した番号は SIGCHLD（17）と転送に分かれる。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sup8_512_init_signal_set_and_classification() {
+        assert_eq!(init_signal_set(), Ok(!(1u64 << 12)));
+        let n = |v| std::num::NonZeroU8::new(v).expect("non-zero");
+        assert_eq!(init_signal_of(17), Ok(InitSignal::Child));
+        assert_eq!(init_signal_of(15), Ok(InitSignal::Forward(n(15))));
+        assert_eq!(init_signal_of(64), Ok(InitSignal::Forward(n(64))));
+        for bad in [0, 65, 256, -1] {
+            assert_eq!(init_signal_of(bad), Err(SysError::Os(EINVAL)), "{bad}");
+        }
     }
 
     /// CORE-1（TASK-27.4.1）: `Threads:` が 1 のときだけ fork を許す（それ以外・解釈不能は拒否）。

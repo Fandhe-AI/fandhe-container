@@ -65,7 +65,7 @@ TASK-165.1・#510・SUP-8・SUP-5・SUP-9・CORE-1・SEC-1・PoC-17（発見事�
 | # | 論点 | 決定 | 理由・帰結 |
 | - | ---- | ---- | ---------- |
 | D1 | 方式 | A ＋ B。C は採らない | A だけではゾンビ回収と TERM の到達がカーネルの仕様上できない（事実 1・2）。B は新しい依存なしでその 2 点を埋め、C の配布・ライセンスの運用を持ち込まない |
-| D2 | B の既定 | 無効（`--init` 相当の opt-in。Docker・runc と同じ） | 有効にすると PID 1 を前提とするイメージが動かず、終了コードの分類が変わる（子の `exit(143)` と SIGTERM による死が区別できなくなり、restart の分類 SUP-3 の `Signaled` が `Failure` になる。下記「B の帰結」） |
+| D2 | B の既定 | 無効（`--init` 相当の opt-in。Docker・runc と同じ） | 有効にすると PID 1 を前提とするイメージが動かず、終了コードの分類が変わる（子の `exit(143)` と SIGTERM による死は回収の要約が届かないと区別できず、restart の分類 SUP-3 の `Signaled` が `Failure` になる。下記「B の帰結」） |
 | D3 | 孤児の既定ポリシー | 終了。ただし supervisor が居ない間は止めない | 止める契機は、supervisor の起動時の走査か CLI での検知の時点に限る。孤児になっただけでは何もしないので、SUP-5 の稼働継続（`scripts/verify-supervisor-independence.sh` の判定 (d)）を損なわない。SUP-8 の「明示的に終了する」はこの契機で満たす |
 | D3 | 終了の手順 | stop-signal → 猶予 → `cgroup.kill`（#517 の部品を使う。SIGKILL だけにしない） | `cgroup.kill` は記録済みの scope を検証してから書く（記録 pid へ `kill(2)` を送らない。SEC-1）。stop-signal の宛先の同一性は #2688（`docs/design/exec-without-supervisor.md` 案 (iii)）の照合に従い、照合できないときの扱いは #514 の計画で決める |
 | D4 | re-adopt 後の終了の扱い | 終了コードを取れないときだけ異常終了として `evaluate_resume` に渡す | 6.15 以降で終了前に pidfd を開いていれば終了コードを読める（事実 3）。取れたときはその値で通常の分類に乗せる |
@@ -84,8 +84,8 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 
 - `SIGCHLD` は fork の後に PID 1 側でブロックし、新しい `unsafe` を足さない。fork の前にブロックするとマスクが exec を
   越えてエントリポイントへ漏れ、子で戻すには新しい `unsafe` が要る。fork の後のブロックでも取りこぼさないのは、待つ前に
-  `WNOHANG` で走査し、さらに 50ms ごとに走査し直すため。#512 で子のマスクの復元が要るなら、その本で承認を取る
-- 終了コードの最小の写像（正常終了はその値、シグナル死は `128 + n`）は #511 に入れ、supervisor の分類の更新は #512 に残す。
+  `WNOHANG` で走査し、さらに 50ms ごとに走査し直すため。転送するシグナルも同じ理由で fork の後にブロックする
+- 終了コードの写像は、PID 1 では正常終了はその値、シグナル死は `128 + n` とし、ホストで要約により読み替える（下記「B の帰結」）。
   PID 1 は stderr へ書かない（読み手の止まった pipe や pty で書き込みが止まり、init が終われなくなるため）。
   失敗を含む回収の要約（成否・回収した孤児の数・経過・主の子の終わり方）は、下の「回収の要約」の道でホストへ渡す
 
@@ -105,8 +105,11 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 
 1. PID 1 は全段（namespace・rootfs・capability・Landlock・seccomp）を通した後に fork する。子は状態 pipe へ `R` を書いて
    エントリポイントを exec する。fork に失敗すれば `R` は書かれず、親は未起動と判定する
-2. PID 1 は fork の後に `SIGCHLD` をブロックし、`waitpid(-1, WNOHANG)` で回収を回す（namespace の init なので回収の対象は
-   コンテナ内の子孫だけ）。シグナルの転送は #512
+2. PID 1 は fork の後に `SIGCHLD` と転送するシグナル（1〜64 のうち `SIGPIPE` 以外）をブロックし、`waitpid(-1, WNOHANG)` で
+   回収を回す（namespace の init なので回収の対象はコンテナ内の子孫だけ）。ブロックしたシグナルはハンドラが無くても
+   保留される（v6.15 `kernel/signal.c` の `sig_ignored`）ので、`rt_sigtimedwait` で受けて主の子へ `kill(2)` で送る（#512）。
+   主の子を回収した後に届いたものは捨てる。fork からブロックまでの間に届いたものは捨てられ、止める道は猶予の後の
+   SIGKILL で終わる。転送の失敗は回収の失敗と同じく主の子を `SIGKILL` して要約で報告する
 3. 子が終われば、その終了コード（シグナル死は `128 + n`）で PID 1 も `_exit` で終わる
 4. fork と終了のどちらでも、supervisor から引き継いだ stdout のバッファを flush しない。flush すると満杯の pipe・pty で
    止まり、端末の付け替え後はホストの出力がコンテナへ流れる（REPAIR-5・SEC-1・#5519）
@@ -149,9 +152,13 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 
 ### B の帰結
 
-- 子の `exit(143)` と SIGTERM による死が、supervisor からは同じ「`143` で終了」に見える。restart の分類（SUP-3）は
-  `Signaled` が `Failure` になる。`on-failure` の再起動の判定は今は両者が同じ枝だが、シグナル死を見る判定
-  （明示 stop との照合・OOM による SIGKILL の識別）は区別を失う。D2 で既定を無効にした理由の 1 つ
+- 子の `exit(143)` と SIGTERM による死は、init の終了コードではどちらも `143` になる。ホストは要約の主の子の終わり方で
+  読み替え、init の `exit(128 + n)` と要約の `s<n>` が合うときだけ `Signaled(n)` として supervisor へ返す（#512。
+  `crates/core/src/oci_runtime/launch.rs` の `init_exit_as_main`）。restart の分類（SUP-3）と記録は `--init` なしと同じになる。
+  要約が届かないときは `Exited(128 + n)` のままで、シグナル死を見る判定（明示 stop との照合・OOM による SIGKILL の識別）は
+  区別を失う。D2 で既定を無効にした理由の 1 つ
+- 端末から送られるシグナル（`SIGINT` など）は、前景のプロセスグループの init と主の子の両方へ届き、init の転送で主の子は
+  2 回受け得る（主の子を別のプロセスグループに分けていない）
 - exec（`setns`）で入ったプロセスの孤児も init が回収する（D と違ってゾンビが溜まらない）
 
 ## 実機で確かめること（#499 と合わせて）

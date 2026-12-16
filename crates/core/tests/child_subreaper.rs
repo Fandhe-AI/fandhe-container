@@ -10,6 +10,7 @@
 //!
 //! 加えて、`--init` の PID 1 が、引き継いだ stdout のバッファを満杯の pipe へ書き出そうとして止まらないことを照合する
 //! （fork と終了の両方。REPAIR-5・SUP-8・#5519）。fork は単一スレッドの呼び出し元を要るので、この独自 `main` に置く。
+//! init が受けた SIGTERM を、ハンドラの無い主の子へ転送して `128 + 15` で終わることも照合する（SUP-8・#512）。
 //!
 //! subreaper はプロセス全体の属性なので、`harness = false` の単一スレッド `main` で動かす。
 //! root・実コンテナは不要。subreaper 未設定の対照は、init の構成（systemd --user 等が subreaper の場合がある）に
@@ -87,8 +88,17 @@ mod linux {
         if std::env::args().any(|a| a == "--init-full-pipe") {
             init_with_full_stdout();
         }
+        if std::env::args().any(|a| a == "--init-forward") {
+            init_with_waiting_main();
+        }
+        if std::env::args().any(|a| a == "--wait-stdin") {
+            // 主の子: SIGTERM のハンドラを持たず、stdin の EOF（試験が書き端を閉じる）まで待つ。
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            std::process::exit(0);
+        }
         parent();
         rep5_5519_init_does_not_flush_into_full_stdout();
+        sup8_512_init_forwards_sigterm_to_main();
         println!("child_subreaper: ok");
     }
 
@@ -205,6 +215,52 @@ mod linux {
         let err = fork_init_exec_for_test("/bin/sh", &["-c", "exit 7"]);
         eprintln!("fork_init_exec_for_test failed: {err}");
         std::process::abort();
+    }
+
+    /// `--init` の PID 1 の役: 主の子に自分を `--wait-stdin` で exec させる。fork までの失敗なら abort する。
+    fn init_with_waiting_main() -> ! {
+        let exe = std::env::current_exe().expect("current_exe");
+        let err = fork_init_exec_for_test(exe.to_str().expect("utf-8 exe path"), &["--wait-stdin"]);
+        eprintln!("fork_init_exec_for_test failed: {err}");
+        std::process::abort();
+    }
+
+    /// `/proc/<pid>/status` の `SigBlk`（ブロック中のシグナルのビット列）。読めなければ `None`。
+    fn blocked_signals(pid: u32) -> Option<u64> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let hex = status.lines().find_map(|l| l.strip_prefix("SigBlk:"))?;
+        u64::from_str_radix(hex.trim(), 16).ok()
+    }
+
+    /// SUP-8（#512）: init が受けた SIGTERM は、ハンドラの無い主の子へ届き、init は `128 + 15` で終わる。
+    /// SIGTERM を送るのは init がブロックした後（ブロック前のものは init 自身を止める）。転送が無ければ、init は
+    /// SIGTERM をブロックせず期限で落ちる。主の子は stdin の EOF でも終わるので、失敗しても残らない。
+    fn sup8_512_init_forwards_sigterm_to_main() {
+        const SIGTERM_BIT: u64 = 1 << 14;
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut init = Command::new(&exe)
+            .arg("--init-forward")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn init role");
+        let hold = init.stdin.take().expect("init stdin");
+        let until = Instant::now() + IO_DEADLINE;
+        while blocked_signals(init.id()).is_none_or(|b| b & SIGTERM_BIT == 0) {
+            if Instant::now() >= until {
+                kill_and_reap_bounded(&mut init);
+                panic!("init did not block SIGTERM within {IO_DEADLINE:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = Command::new("sh")
+            .args(["-c", "kill -TERM \"$1\"", "sh", &init.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(sent.success(), "kill -TERM failed: {sent}");
+        let status = wait_deadline(&mut init, "init after SIGTERM");
+        drop(hold);
+        assert_eq!(status.code(), Some(128 + 15), "{status}");
     }
 
     /// REPAIR-5・SUP-8（#5519）: stdout が読み手の止まった満杯の pipe でも、init は fork と終了で引き継いだバッファを

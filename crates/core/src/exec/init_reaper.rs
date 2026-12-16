@@ -1,14 +1,16 @@
-//! 自前の最小 init（方式 B）のゾンビ回収ループ（SUP-8・TASK-165.2）。設計: `docs/design/init-mechanism.md`。
+//! 自前の最小 init（方式 B）のゾンビ回収ループとシグナル転送（SUP-8・TASK-165.2・TASK-165.3）。
+//! 設計: `docs/design/init-mechanism.md`。
 //!
 //! - 入口: `--init` の PID 1 が fork の後に [`run_as_init`] を呼ぶ（fork までは `process.rs` の `fork_init_then`）
-//! - `SIGCHLD` は fork の後にブロックする。ブロック前に終わった子の `SIGCHLD` は捨てられるが、回収ループは待つ前に
-//!   必ず `waitpid(-1, WNOHANG)` で走査し、[`RESCAN`] ごとにも走査し直すので取りこぼさない（fork の前にブロックすると
-//!   マスクが exec を越えて子のエントリポイントへ引き継がれる）
+//! - `SIGCHLD` と転送するシグナル（`sys::block_init_signals` の集合）は fork の後にブロックする（fork の前にブロック
+//!   すると、マスクが exec を越えて子のエントリポイントへ引き継がれる）。ブロック前に終わった子は、待つ前の
+//!   `waitpid(-1, WNOHANG)` と [`RESCAN`] ごとの走査で取りこぼさない
+//! - 前提: fork からブロックまでに PID 1 へ届いたシグナルは、ハンドラの無い namespace の init として捨てられる。
+//!   止める道（stop-signal → 猶予 → SIGKILL）は猶予の後の SIGKILL で終わる
+//! - 受けたシグナルは主の子へ転送する。主の子を回収した後に届いたものは捨てる（PID 1 はすぐ終わる）
 //! - `waitpid(-1, WNOHANG)` を尽きるまで回し、主の子以外（再親付けされた孤児）も回収する
 //! - 主の子を回収したらすぐ返す。残る子孫は PID 1 の終了でカーネルが止めて回収する（pid_namespaces(7)）
 //! - 回収の要約は `init_report` の道でホストへ 1 回だけ送る（成功・失敗とも。終了コードは変えない）
-//! - 未実装（REPAIR-3）: シグナルの転送と supervisor の分類の更新は #512。それまで init への `SIGTERM` は init を止め、
-//!   子はカーネルの `SIGKILL` で止まる
 
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -20,22 +22,22 @@ use crate::sys::{self, SysError};
 
 /// `SIGCHLD` を取りこぼしても回収を回す間隔。
 // 上限: 単一スレッドの PID 1 では `SIGCHLD` で即座に起きるので、この間隔は多スレッドの呼び出し元
-// （試験など。シグナルが別スレッドへ届いて捨てられる）の保険。#512 の転送でシグナルの集合を広げても変えない。
+// （試験など。シグナルが別スレッドへ届いて捨てられる）の保険。
 const RESCAN: Duration = Duration::from_millis(50);
 
 /// 回収ループの 1 回の期限。主の子の生存期間に上限は無いので、`Timeout` なら呼び直して待ち続ける。
 const WAIT_SLICE: Duration = Duration::from_secs(60);
 
-/// 呼び出しスレッドで `SIGCHLD` をブロック済みであることの証跡。モジュール外から作れない。
+/// 呼び出しスレッドで `SIGCHLD` と転送するシグナルをブロック済みであることの証跡。モジュール外から作れない。
 /// シグナルマスクはスレッドごとなので、`!Send`・`!Sync` にして別スレッドへ渡せなくする。
-pub(crate) struct ChildSignalBlocked {
+pub(crate) struct InitSignalsBlocked {
     _same_thread: PhantomData<*const ()>,
 }
 
-impl ChildSignalBlocked {
-    /// `SIGCHLD` をブロックする。失敗したら `Err`（呼び出し側は回収を始めない。fail-closed）。
+impl InitSignalsBlocked {
+    /// シグナルをブロックする。失敗したら `Err`（呼び出し側は回収を始めない。fail-closed）。
     pub(crate) fn block() -> Result<Self, SysError> {
-        sys::block_child_signal()?;
+        sys::block_init_signals()?;
         Ok(Self {
             _same_thread: PhantomData,
         })
@@ -45,7 +47,7 @@ impl ChildSignalBlocked {
 /// 主の子を回収できたときの結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Reaped {
-    /// 主の子の生の wait status（終了コードへの写像は呼び出し側。#512）。
+    /// 主の子の生の wait status（終了コードへの写像は [`exit_code_of`]）。
     pub(crate) main_status: i32,
     /// 主の子より前に回収した、主の子以外の子の数。
     pub(crate) others: u32,
@@ -71,15 +73,16 @@ pub(crate) struct ReapFailure {
     pub(crate) elapsed: Duration,
 }
 
-/// 主の子 `main` が終わるまで、終わった子を回収し続ける。
+/// 主の子 `main` が終わるまで、終わった子を回収し、受けたシグナルを主の子へ転送し続ける。
 ///
 /// - 戻り値: 主の子を回収したら [`Reaped`]
-/// - エラー: 期限切れは `Timeout`、`ECHILD` は `NoChild`、ほかは `Sys`。`EINTR` は再試行する
+/// - エラー: 期限切れは `Timeout`、`ECHILD` は `NoChild`、転送の失敗を含むほかは `Sys`。`EINTR` は再試行する
 /// - 期限: 回収・再試行の 1 回ごとにも見る（孤児が絶えず終わっても期限を越えない）
+/// - 転送先の `main` は未回収の自分の子なので、pid は再利用されていない（終わっていてもゾンビへの送信は無害）
 pub(crate) fn reap_until_main_exits(
     main: NonZeroU32,
     within: Duration,
-    _blocked: &ChildSignalBlocked,
+    _blocked: &InitSignalsBlocked,
 ) -> Result<Reaped, ReapFailure> {
     let start = Instant::now();
     let mut others = 0u32;
@@ -117,8 +120,13 @@ pub(crate) fn reap_until_main_exits(
         if left.is_zero() {
             return Err(fail(ReapFailureKind::Timeout, others));
         }
-        match sys::wait_child_signal(left.min(RESCAN)) {
-            Ok(_) => {}
+        match sys::wait_init_signal(left.min(RESCAN)) {
+            Ok(Some(sys::InitSignal::Forward(n))) => {
+                if let Err(e) = sys::kill_pid(main.get(), sys::Signal::Number(n)) {
+                    return Err(fail(ReapFailureKind::Sys(e), others));
+                }
+            }
+            Ok(Some(sys::InitSignal::Child) | None) => {}
             Err(SysError::Os(e)) if e == sys::EINTR => {}
             Err(e) => return Err(fail(ReapFailureKind::Sys(e), others)),
         }
@@ -133,8 +141,9 @@ pub(crate) fn log_line(result: &Result<Reaped, ReapFailure>) -> String {
 
 /// `--init` の PID 1 の fork 後の本体。主の子 `main` が終わるまで回収し、その終了コードを返す（SUP-8）。
 ///
-/// - 手順: `report` 以外の fd 3 以上を `close_range` で閉じる（状態 pipe・listener の端・ホストの dirfd を残さない。
-///   CVE-2024-21626 型）→ `SIGCHLD` をブロック → [`reap_until_main_exits`] を `Timeout` のたびに呼び直す
+/// - 手順: シグナルをブロック（fork からの窓を狭めるため最初に）→ `report` 以外の fd 3 以上を `close_range` で閉じる
+///   （状態 pipe・listener の端・ホストの dirfd を残さない。CVE-2024-21626 型）→ [`reap_until_main_exits`] を
+///   `Timeout` のたびに呼び直す
 /// - 戻り値: [`exit_code_of`]。手順の失敗は主の子を `SIGKILL` して [`EXIT_SETUP_FAILED`]（fail-closed。子を見張りの
 ///   無いまま残さない）
 /// - `report`: 成功・失敗のどちらでも終わりに要約を 1 回送る（`init_report::write_report`）。送れなくても終了コードは変えない
@@ -162,6 +171,10 @@ fn reap_as_init(main: u32, keep: Option<BorrowedFd<'_>>) -> (i32, Result<Reaped,
             failed(ReapFailureKind::Sys(SysError::Os(sys::EINVAL)), 0),
         );
     };
+    let blocked = match InitSignalsBlocked::block() {
+        Ok(b) => b,
+        Err(e) => return fail_init(Some(main), failed(ReapFailureKind::Sys(e), 0)),
+    };
     let closed = match keep {
         Some(keep) => sys::close_fds_from_except(3, keep),
         None => sys::close_fds_from(3),
@@ -169,10 +182,6 @@ fn reap_as_init(main: u32, keep: Option<BorrowedFd<'_>>) -> (i32, Result<Reaped,
     if let Err(e) = closed {
         return fail_init(Some(main), failed(ReapFailureKind::Sys(e), 0));
     }
-    let blocked = match ChildSignalBlocked::block() {
-        Ok(b) => b,
-        Err(e) => return fail_init(Some(main), failed(ReapFailureKind::Sys(e), 0)),
-    };
     let mut others = 0u32;
     loop {
         match reap_until_main_exits(main, WAIT_SLICE, &blocked) {
@@ -227,7 +236,7 @@ pub fn run_as_init_for_test(main: u32, report: Option<OwnedFd>) -> i32 {
 }
 
 /// 結合試験 `tests/init_reaper.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。
-/// 呼び出しスレッドを subreaper にして `SIGCHLD` をブロックし、[`reap_until_main_exits`] を呼ぶ。
+/// 呼び出しスレッドを subreaper にしてシグナルをブロックし、[`reap_until_main_exits`] を呼ぶ。
 /// - 戻り値: 主の子の生の wait status と、ほかに回収した子の数
 /// - エラー: 失敗の [`log_line`]
 #[cfg(feature = "exec-test-support")]
@@ -240,7 +249,7 @@ pub fn reap_as_init_for_test(main: u32, within: Duration) -> Result<(i32, u32), 
         }))
     };
     sys::set_child_subreaper(true).map_err(fail)?;
-    let blocked = ChildSignalBlocked::block().map_err(fail)?;
+    let blocked = InitSignalsBlocked::block().map_err(fail)?;
     let main = NonZeroU32::new(main).ok_or_else(|| fail(SysError::Os(sys::EINVAL)))?;
     match reap_until_main_exits(main, within, &blocked) {
         Ok(r) => Ok((r.main_status, r.others)),

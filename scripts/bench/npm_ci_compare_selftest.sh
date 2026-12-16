@@ -6,6 +6,7 @@
 #   期限の後に見えた完了も止まった件数。Docker の分は fandhe を測る前に回収する。pid が分かれば state を照会しない
 # - state の失敗は表を出さずに 1・start の失敗は全部の start を待ってから回収する
 # - 非 0 の終了・Docker の失敗は表を出さずに 1・回収できないときの 4・前提の欠如（3）・使い方の誤り（2）
+# - Docker Engine・containerd・runc の版と storage driver を表と JSON に出し、欠ければ測らずに 3（#5529）
 # - overlay の道（NPM_CI_COMPARE_ROOTFS=overlay / both）: 単一 ID でだけ受け、シードの digest で 10 件を
 #   --rootfs-overlay で create し、10 件の下位層が 1 つでなければ 1。表と JSON に測った道を出す
 # 実測は .github/workflows/bench-fio-docker.yml（dispatch）で行う。
@@ -80,7 +81,10 @@ cat >"${stub}/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >>"${STUB_LOG}"
 case "$1" in
-  info) exit "${STUB_DOCKER_INFO_RC:-0}" ;;
+  info) [ "$2" != --format ] || echo overlay2; exit "${STUB_DOCKER_INFO_RC:-0}" ;;
+  version)
+    r=',{"Name":"runc","Version":"1.5.3"}'; [ -z "${STUB_DOCKER_NORUNC:-}" ] || r=
+    echo '{"Components":[{"Name":"Engine","Version":"29.10.2"},{"Name":"containerd","Version":"v2.4.3"}'"${r}]}" ;;
   import) cat >/dev/null ;;
   create)
     i="${5##*-}" cid="$(printf '%062d%02d' 0 "${5##*-}")"
@@ -213,10 +217,13 @@ if expect_rc 0 ok; then
   has "${out}/summary.md" "| CPU time (s) | 5 | 3 | 0.6 |" "ok"
   has "${out}/summary.md" "| Memory average (MiB) |" "ok"
   has "${out}/summary.md" "| CPU average (% of one core) |" "ok"
+  has "${out}/summary.md" "Docker Engine 29.10.2 (containerd v2.4.3, runc 1.5.3," "ok"
+  has "${out}/summary.md" "storage driver overlay2)." "ok"
   [ "$(jq -r '[.count, (.docker.runs | length), (.fandhe.runs[2].outcomes | length)] | @csv' "${out}/result.json")" = 10,3,10 ] ||
     fail "ok: count 10 x3 runs"
   jq -e '[.docker.runs[].pss_peak_kib, .fandhe.runs[].pss_peak_kib] == [21580, 21580, 21580, 10740, 10740, 10740]
-    and .fandhe.total_seconds > 0 and .node == "v22.0.0" and .npm == "10.0.0"' "${out}/result.json" >/dev/null ||
+    and .fandhe.total_seconds > 0 and .node == "v22.0.0" and .npm == "10.0.0" and .docker_versions == {engine: "29.10.2",
+    containerd: "v2.4.3", runc: "1.5.3", storage_driver: "overlay2"}' "${out}/result.json" >/dev/null ||
     fail "ok: peaks, total and versions"
   [ "$(grep -c '^docker create .*--network host .*/npm/bin/npm-cli.js ci --ignore-scripts' "${log}")" = 30 ] ||
     fail "ok: docker create x30 with --ignore-scripts"
@@ -378,6 +385,13 @@ if expect_rc 2 bad-path; then has "${case_dir}/stderr" "NPM_CI_COMPARE_ROOTFS mu
 # 6. 前提の欠如（Docker の daemon）は 3、相対の work-dir は 2
 run STUB_DOCKER_INFO_RC=1
 if expect_rc 3 no-docker; then has "${case_dir}/stderr" "docker daemon is not reachable" no-docker; pass no-docker; fi
+# 版が欠ければ測らずに 3（#5529）
+run STUB_DOCKER_NORUNC=1
+if expect_rc 3 no-runc; then
+  has "${case_dir}/stderr" "runc or storage driver version is missing" no-runc
+  lacks "${log}" "docker create" no-runc
+  pass no-runc
+fi
 f0="${failures}" rc=0
 bash "${target}" "${cli}" relative "${tmp}/o" >/dev/null 2>&1 || rc=$?
 if [ "${rc}" = 2 ]; then pass usage; else fail "usage: rc=${rc} want 2"; fi

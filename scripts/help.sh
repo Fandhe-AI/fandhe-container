@@ -133,6 +133,8 @@ cat <<'EOF'
                                         fio の fandhe / Docker 比較スクリプトの自己テスト（IO-8・REPAIR-12。Linux。実 Docker・fio 不要）
   npm-ci-compare-selftest             scripts/with-tools.sh jq scripts/bench/npm_ci_compare_selftest.sh
                                         npm ci 10 並列の fandhe / Docker 比較スクリプトの自己テスト（REPAIR-12。Linux。実 Docker・npm 不要）
+  docker-latest-selftest              scripts/bench/docker_latest_selftest.sh
+                                        Docker を最新の安定版へ入れ替えるスクリプトの install の自己テスト（REPAIR-12。Linux。実の apt・Docker 不要）
   startup-latency-selftest            scripts/with-tools.sh jq scripts/bench/startup_latency_selftest.sh
                                         起動時間計測スクリプトの自己テスト（REPAIR-12。実ランタイム不要）
   net-setup-timing-selftest           scripts/with-tools.sh jq scripts/bench/net_setup_timing_selftest.sh

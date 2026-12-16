@@ -191,6 +191,9 @@ jobs:
           NPM_CI_COMPARE_ROOTFS: ${{ inputs.npm-rootfs || 'copy' }}
         run: |
           set -euo pipefail
+          # 計測の前に写し、失敗した回の artifact にも版を残す
+          mkdir -p "${OUT_DIR}"
+          cp "${RUNNER_TEMP}/docker-versions.json" "${OUT_DIR}/"
           rc=0
           USER="$(id -un)" scripts/bench/npm_ci_compare.sh target/release "${WORK_DIR}" "${OUT_DIR}" || rc=$?
           if [ -f "${OUT_DIR}/summary.md" ]; then cat "${OUT_DIR}/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi

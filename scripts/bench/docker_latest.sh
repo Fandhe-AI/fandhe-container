@@ -8,6 +8,7 @@
 #     候補がそのリポジトリのものでない・入った版や動いている Engine が候補と違うときは 1（古い版のまま測らない）
 #   docker_latest.sh versions  動いている daemon の Engine・containerd・runc の版と storage driver を 1 行の JSON で出す
 # 終了コード: 0 成功 / 1 失敗 / 2 使い方の誤り / 3 前提の欠如
+# 自己テスト: scripts/bench/docker_latest_selftest.sh（install の経路。`make docker-latest-selftest`）
 set -euo pipefail
 # shellcheck source=../lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib.sh"
@@ -19,6 +20,8 @@ REPO=https://download.docker.com/linux/ubuntu
 # docs.docker.com の手順の鍵（Docker Release (CE deb)）の主鍵の指紋
 FPR=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 PKGS=(docker-ce docker-ce-cli containerd.io)
+# 鍵・apt のソース・os-release を置く /etc。自己テストが一時ディレクトリへ差し替える
+ETC="${DOCKER_LATEST_ETC_DIR:-/etc}"
 
 versions() {
   local server driver
@@ -33,7 +36,7 @@ versions() {
 
 install_latest() {
   [ "$(id -u)" = 0 ] || die precondition "must run as root" 3
-  local tmp key=/etc/apt/keyrings/docker-bench.asc codename arch p c got want
+  local tmp key="${ETC}/apt/keyrings/docker-bench.asc" codename arch p c got want
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" EXIT
@@ -43,19 +46,24 @@ install_latest() {
   [ "${got}" = "${FPR}" ] || die install "unexpected signing key: ${got}" 1
   install -D -m 0644 "${tmp}/key.asc" "${key}"
   # runner が入れた同じリポジトリの定義（別の鍵の指定）は Signed-By の衝突になるため外す
-  grep -lrs --null download.docker.com /etc/apt/sources.list.d | xargs -0 -r rm -f
-  codename="$(. /etc/os-release && echo "${UBUNTU_CODENAME:-${VERSION_CODENAME}}")"
+  # 一致なし（1）は進め、読めない（2 以上）ときだけ止まる
+  { grep -lrs --null download.docker.com "${ETC}/apt/sources.list.d" || [ "$?" = 1 ]; } | xargs -0 -r rm -f ||
+    die install "cannot inspect ${ETC}/apt/sources.list.d" 1
+  # shellcheck disable=SC1091
+  codename="$(. "${ETC}/os-release" && echo "${UBUNTU_CODENAME:-${VERSION_CODENAME}}")"
   arch="$(dpkg --print-architecture)"
   printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: stable\nArchitectures: %s\nSigned-By: %s\n' \
-    "${REPO}" "${codename}" "${arch}" "${key}" >/etc/apt/sources.list.d/docker-bench.sources
+    "${REPO}" "${codename}" "${arch}" "${key}" >"${ETC}/apt/sources.list.d/docker-bench.sources"
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq || die install "apt-get update failed" 1
+  # 索引の取得に失敗しても古い索引のまま 0 で終わらないよう、取得の失敗を誤りにする
+  apt-get update -qq -o APT::Update::Error-Mode=any || die install "apt-get update failed" 1
   local spec=()
   for p in "${PKGS[@]}"; do
     c="$(apt-cache policy "${p}" | awk '$1 == "Candidate:" { print $2 }')"
     # 候補が配布元の索引にあること（取得に失敗して手元の版が候補になったまま進まない）
-    apt-cache madison "${p}" | awk -F' [|] ' -v v="${c}" -v r="${REPO}" '$2 == v && index($3, r " ") == 1 { f = 1 }
-      END { exit !f }' || die install "${p} ${c} is not from ${REPO}" 1
+    # madison は版の列を右詰めにするため、列の前後の空白を取ってから比べる
+    apt-cache madison "${p}" | awk -F'|' -v v="${c}" -v r="${REPO}" '{ gsub(/^[ \t]+|[ \t]+$/, "", $2)
+      gsub(/^[ \t]+/, "", $3) } $2 == v && index($3, r " ") == 1 { f = 1 } END { exit !f }' || die install "${p} ${c} is not from ${REPO}" 1
     spec+=("${p}=${c}")
   done
   apt-mark unhold "${PKGS[@]}" >/dev/null

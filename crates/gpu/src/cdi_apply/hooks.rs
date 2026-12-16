@@ -190,6 +190,26 @@ struct MountEntry {
     parent: u64,
     mount_point: String,
     fstype: String,
+    /// [`mount_read_only`] の結果（`None` は判定不能）。
+    read_only: Option<bool>,
+}
+
+/// マウントが読み取り専用か（GPU-8・#568）。`mount_opts` は mountinfo の 6 列目（vfsmount の `MNT_READONLY`）、
+/// `super_opts` は最後の列（superblock の `SB_RDONLY`）で、どちらかが `ro` なら真（`statfs` の `ST_RDONLY` と同じ）。
+/// - 戻り値: 両方が `rw` なら `Some(false)`。どちらかに `ro`・`rw` の語が無い・列が無いなら `None`（判定不能）
+fn mount_read_only(mount_opts: &str, super_opts: Option<&str>) -> Option<bool> {
+    let flag = |opts: &str| {
+        opts.split(',').find_map(|o| match o {
+            "ro" => Some(true),
+            "rw" => Some(false),
+            _ => None,
+        })
+    };
+    match (flag(mount_opts), super_opts.and_then(flag)) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
 }
 
 /// mountinfo の 8 進エスケープ（`\040` 等）を復号する。不正は `None`。
@@ -222,6 +242,7 @@ fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
         parent: f.get(1)?.parse().ok()?,
         mount_point: unescape_mount_point(f.get(4)?)?,
         fstype: (*f.get(sep + 1)?).to_string(),
+        read_only: mount_read_only(f.get(5)?, f.get(sep + 3).copied()),
     })
 }
 
@@ -231,6 +252,9 @@ fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
 ///
 /// 順序の制約は PoC-14 の poc14-x86-host で判明したもので、`nvidia-cdi-hook create-symlinks` は rootfs が自己 bind され
 /// `/proc` が見える状態でないと失敗する。
+///
+/// 自己 bind が読み取り専用・判定不能なら、hook が途中まで書いて `EROFS` で落ちる前に `FailedPrecondition` で拒否する
+/// （GPU-8。hook は書ける rootfs に書き、`/` の読み取り専用化は pivot の後。docs/design/gpu-rootfs-overlay.md の D2）。
 pub fn check_hook_stage_mountinfo(rootfs: &str, mountinfo: &str) -> Result<(), CdiApplyError> {
     if mountinfo.len() > CDI_HOOK_MAX_MOUNTINFO_BYTES {
         return Err(e(Code::ResourceExhausted, "mountinfo is too large"));
@@ -257,6 +281,21 @@ pub fn check_hook_stage_mountinfo(rootfs: &str, mountinfo: &str) -> Result<(), C
             "rootfs is not self-bind mounted",
         ));
     };
+    match root_entry.read_only {
+        Some(false) => {}
+        Some(true) => {
+            return Err(e(
+                Code::FailedPrecondition,
+                "rootfs is mounted read-only before hooks",
+            ));
+        }
+        None => {
+            return Err(e(
+                Code::FailedPrecondition,
+                "rootfs writability cannot be determined",
+            ));
+        }
+    }
     match last(&proc_path) {
         Some(p) if p.fstype == "proc" => {
             if p.parent != root_entry.id {
@@ -462,6 +501,54 @@ mod tests {
             check_hook_stage_mountinfo("/run/my c/rootfs", &[HOST, b, p].join("\n")),
             Ok(())
         );
+    }
+
+    /// GPU-8: 自己 bind のマウントか superblock のどちらかが ro なら、hook の前に FailedPrecondition。
+    #[test]
+    fn stage_read_only_rootfs() {
+        let mnt_ro = "30 20 8:1 /run/c/rootfs /run/c/rootfs ro,relatime - ext4 /dev/sda1 rw";
+        let sb_ro = "30 20 8:1 /run/c/rootfs /run/c/rootfs rw,relatime - squashfs /dev/loop0 ro";
+        for bind in [mnt_ro, sb_ro] {
+            let err = check_hook_stage_mountinfo(ROOT, &[HOST, bind, PROC].join("\n")).unwrap_err();
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            assert_eq!(err.message(), "rootfs is mounted read-only before hooks");
+        }
+        // ホストの `/` が ro でも、自己 bind が rw なら通る（見るのは rootfs の行だけ）。
+        let host_ro = "20 1 8:1 / / ro - ext4 /dev/sda1 ro";
+        assert_eq!(
+            check_hook_stage_mountinfo(ROOT, &[host_ro, BIND, PROC].join("\n")),
+            Ok(())
+        );
+    }
+
+    /// GPU-8: 自己 bind の ro / rw が読めない（super options の列が無い・語が無い）なら判定不能で拒否する。
+    #[test]
+    fn stage_read_only_undeterminable() {
+        let no_super = "30 20 8:1 /run/c/rootfs /run/c/rootfs rw - ext4 /dev/sda1";
+        let no_word = "30 20 8:1 /run/c/rootfs /run/c/rootfs relatime - ext4 /dev/sda1 rw";
+        for bind in [no_super, no_word] {
+            let err = check_hook_stage_mountinfo(ROOT, &[HOST, bind, PROC].join("\n")).unwrap_err();
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            assert_eq!(err.message(), "rootfs writability cannot be determined");
+        }
+    }
+
+    /// GPU-8: ro / rw の判定の具体値。
+    #[test]
+    fn mount_read_only_values() {
+        let cases: [(&str, Option<&str>, Option<bool>); 8] = [
+            ("rw,relatime", Some("rw"), Some(false)),
+            ("rw,nosuid,nodev", Some("rw,seclabel"), Some(false)),
+            ("ro,relatime", Some("rw"), Some(true)),
+            ("rw", Some("ro"), Some(true)),
+            ("ro", None, Some(true)),
+            ("rw", None, None),
+            ("relatime", Some("rw"), None),
+            ("rwx,rox", Some("rw"), None),
+        ];
+        for (m, s, want) in cases {
+            assert_eq!(mount_read_only(m, s), want, "{m} / {s:?}");
+        }
     }
 
     /// 形式不正は Internal。

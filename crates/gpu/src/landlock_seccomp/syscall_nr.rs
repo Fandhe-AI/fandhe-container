@@ -48,7 +48,7 @@ impl Arch {
         }
     }
 
-    /// syscall 名の番号。このアーキに無い名前は `None`。
+    /// syscall 名の番号。表は moby の `RULES` に出る名前だけを持ち、それ以外とこのアーキに無い名前は `None`。
     pub fn syscall_nr(self, name: &str) -> Option<u32> {
         let table = self.table();
         table

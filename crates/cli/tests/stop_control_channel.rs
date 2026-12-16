@@ -29,8 +29,8 @@ use fandhe_container_core::oci_runtime::{
 };
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
-    CgroupScope, ContainerId, ContainerState, ContainerStatus, GetStateRequest, Signal,
-    StartRequest, StateStore, SupervisionState, TraitError, UpdateStateRequest,
+    CgroupScope, ContainerId, ContainerState, ContainerStatus, ExplicitStop, GetStateRequest,
+    Signal, StartRequest, StateStore, SupervisionState, TraitError, UpdateStateRequest,
 };
 use fandhe_container_supervisor::control::listener::{ControlListener, effective_uid};
 use fandhe_container_supervisor::control::observe::ControlObserver;
@@ -555,8 +555,8 @@ fn orphan(env: &Env, scope: Option<&str>) {
     drop(std::os::unix::net::UnixListener::bind(sock).unwrap());
 }
 
-/// SUP-8・CLI-1: 孤児の stop は記録済みの scope で終わらせて成功し、記録を `Stopped`（監視者なし）にする。
-/// scope が無いのはプロセスが居ないことの証跡（cgroup v2 は空でないと消せない）。
+/// SUP-8・SUP-9・CLI-1: 孤児の stop は記録済みの scope で終わらせて成功し、記録を明示 stop 済みの `Stopped`（監視者なし）
+/// にする。scope が無いのはプロセスが居ないことの証跡（cgroup v2 は空でないと消せない）。
 #[test]
 fn sup8_514_stop_terminates_orphan_and_records_stopped() {
     let env = running_container("stoporphan", 4242);
@@ -569,6 +569,30 @@ fn sup8_514_stop_terminates_orphan_and_records_stopped() {
     assert_eq!(rec.status().state(), ContainerState::Stopped);
     assert_eq!(rec.status().exit_code(), None);
     assert_eq!(rec.supervisor_pid(), None);
+    assert_eq!(rec.explicit_stop(), ExplicitStop::Recorded);
+}
+
+/// SUP-8・SUP-9: バックオフ中に supervisor が落ちた `Stopped` の孤児も、取り消しの相手が居ないので終わらせて成功し、
+/// 終了コードを保ったまま明示 stop を記録する（`container is not running` で止まらない）。
+#[test]
+fn sup8_514_stop_terminates_stopped_orphan_in_backoff() {
+    let env = running_container("stopbackofforphan", 4242);
+    let store = open_store(&env);
+    let rec = store.get(&GetStateRequest::new(env.id.clone())).unwrap();
+    store
+        .update(&UpdateStateRequest::new(
+            ContainerStatus::stopped(env.id.clone(), Some(3)),
+            rec.revision(),
+        ))
+        .unwrap();
+    orphan(&env, Some("/fc-cli-it-absent.slice/none.scope"));
+    let (code, out, err) = stop(&env);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    let rec = store.get(&GetStateRequest::new(env.id.clone())).unwrap();
+    assert_eq!(rec.status().state(), ContainerState::Stopped);
+    assert_eq!(rec.status().exit_code(), Some(3));
+    assert_eq!(rec.supervisor_pid(), None);
+    assert_eq!(rec.explicit_stop(), ExplicitStop::Recorded);
 }
 
 /// SUP-8・SEC-1・ERR-2: scope の記録が無い孤児は止めずに FAILED_PRECONDITION（5）。記録の pid へ kill(2) で縮退しない。

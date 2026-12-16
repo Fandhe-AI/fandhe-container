@@ -72,7 +72,9 @@ TASK-165.1・#510・SUP-8・SUP-5・SUP-9・CORE-1・SEC-1・PoC-17（発見事�
 
 決定（#514。照合できないとき）: PID 1 の同一性の証跡（exec-without-supervisor.md 案 (iii)）はまだ無いので、孤児の終了は
 stop-signal と猶予を省き、記録済みの scope の `fc-<id>@<instance>` へ `cgroup.kill` を書いて空を待つ（記録 pid へは送らない）。
-scope の記録が無い孤児は止めずに `FailedPrecondition`。証跡が入れば、照合を通った PID 1 へ `stop_with_grace` で stop-signal を送る。
+scope の記録が無い孤児は止めずに `FailedPrecondition`。止めた記録は明示 stop 済み（unless-stopped で再開しない。SUP-9）。
+CLI の `stop` は、制御チャネルが `UNAVAILABLE` のときと、`Stopped` の記録で取り消しの相手が居ないとき（バックオフ中に落ちた）に呼ぶ。
+証跡が入れば、照合を通った PID 1 へ `stop_with_grace` で stop-signal を送る。
 
 re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に限って `evaluate_resume` で判定する。PID 1 の同一性の
 証跡は #2688 の判断に従う。spec の SUP-5（孤児化しても稼働は継続する）・SUP-8（再監視下に戻る、または明示的に終了する）

@@ -11,8 +11,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::traits::{
-    ContainerId, ContainerState, ContainerStatus, ErrorCode, GetStateRequest, StateRecord,
-    StateStore, SupervisionState, TraitError, UpdateStateRequest,
+    ContainerId, ContainerState, ContainerStatus, ErrorCode, ExplicitStop, GetStateRequest,
+    StateRecord, StateStore, SupervisionState, TraitError, UpdateStateRequest,
 };
 
 use crate::control::client::ListenerProbe;
@@ -58,7 +58,7 @@ pub fn detect_orphan(
 pub enum OrphanTermination {
     /// 孤児ではなかった（判定をそのまま返す）。何も止めず、記録も変えない。
     NotOrphaned(OrphanCheck),
-    /// 記録済みの scope のコンテナ cgroup を空にし、記録を `Stopped`（`supervisor_pid` なし）にした。
+    /// 記録済みの scope のコンテナ cgroup を空にし、記録を明示 stop 済みの `Stopped`（`supervisor_pid` なし）にした。
     Terminated {
         /// `cgroup.kill` の直前にコンテナ cgroup に居たプロセスの数（無い・空なら 0。読めなければ `None`）。
         killed: Option<u32>,
@@ -68,6 +68,7 @@ pub enum OrphanTermination {
 /// コンテナ `id` が孤児なら終わらせる（D3 の既定ポリシー。CLI の `stop` などの明示の契機から呼ぶ。SUP-8）。
 ///
 /// - 手順: [`detect_orphan`] と同じ判定 → 記録済みの scope の `fc-<id>@<instance>` へ `cgroup.kill` → 空を待つ → 記録を `Stopped`
+/// - 明示 stop として記録する（`ExplicitStop::Recorded`。unless-stopped で再開させない。SUP-9）
 /// - stop-signal と猶予は省く。PID 1 の同一性の証跡（`docs/design/exec-without-supervisor.md` 案 (iii)）が無く、宛先を
 ///   確かめられないため。記録の pid へ `kill(2)` は送らない（SEC-1）。止めるのは検証済みの cgroup の中だけ
 /// - エラー: 判定のエラーはそのまま。scope の記録が無ければ `FailedPrecondition`（プロセスが居ないと確かめられない）。
@@ -111,7 +112,7 @@ fn terminate(
     Ok(OrphanTermination::Terminated { killed })
 }
 
-/// 止めた孤児の記録の更新。`Stopped` 済みならその状態（終了コード）を保ち、監視者だけを外す。
+/// 止めた孤児の記録の更新。`Stopped` 済みならその状態（終了コード）を保ち、監視者を外して明示 stop を残す。
 fn stopped_request(record: &StateRecord) -> UpdateStateRequest {
     let status = record.status();
     let next = if status.state() == ContainerState::Stopped {
@@ -119,11 +120,13 @@ fn stopped_request(record: &StateRecord) -> UpdateStateRequest {
     } else {
         ContainerStatus::stopped(status.id().clone(), None)
     };
-    UpdateStateRequest::new(next, record.revision()).with_supervision(SupervisionState::new(
-        None,
-        record.health(),
-        record.restart_count(),
-    ))
+    UpdateStateRequest::new(next, record.revision())
+        .with_supervision(SupervisionState::new(
+            None,
+            record.health(),
+            record.restart_count(),
+        ))
+        .with_explicit_stop(ExplicitStop::Recorded)
 }
 
 /// 判定。`Orphaned` のときの記録は接続の後に読み直したもの（終了の更新の CAS に使う）。
@@ -238,7 +241,8 @@ mod tests {
         .with_supervision(SupervisionState::new(NonZeroU32::new(42), None, 2))
     }
 
-    /// SUP-8: 止めた孤児は終了コードなしの `Stopped` にし、監視者を外す（再起動の回数は保つ）。CAS は判定時の revision。
+    /// SUP-8・SUP-9: 止めた孤児は終了コードなしの明示 stop 済み `Stopped` にし、監視者を外す（再起動の回数は保つ）。
+    /// CAS は判定時の revision。
     #[test]
     fn sup8_514_terminated_running_orphan_becomes_stopped_without_exit_code() {
         let id = ContainerId::new("c1").unwrap();
@@ -252,6 +256,7 @@ mod tests {
             req.supervision(),
             Some(SupervisionState::new(None, None, 2))
         );
+        assert_eq!(req.explicit_stop(), Some(ExplicitStop::Recorded));
     }
 
     /// SUP-8: `Stopped` 済みの孤児（バックオフ中に supervisor が落ちた）は終了コードを保つ。
@@ -260,6 +265,7 @@ mod tests {
         let id = ContainerId::new("c1").unwrap();
         let req = stopped_request(&with_status(ContainerStatus::stopped(id.clone(), Some(3))));
         assert_eq!(req.status(), &ContainerStatus::stopped(id, Some(3)));
+        assert_eq!(req.explicit_stop(), Some(ExplicitStop::Recorded));
     }
 
     /// REPAIR-4: 終了の結果も同じ形の 1 行 1 JSON で出す。

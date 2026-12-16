@@ -134,24 +134,7 @@ pub(crate) fn reap_until_main_exits(
     allow(dead_code, reason = "launch への配線は #511 の次の本")
 )]
 pub(crate) fn log_line(result: &Result<Reaped, ReapFailure>) -> String {
-    let (outcome, others, elapsed, errno) = match result {
-        Ok(r) => ("ok", r.others, r.elapsed, None),
-        Err(f) => {
-            let (outcome, errno) = match f.kind {
-                ReapFailureKind::Timeout => ("timeout", None),
-                ReapFailureKind::NoChild => ("no_child", None),
-                ReapFailureKind::Sys(SysError::Os(e)) => ("error", Some(e)),
-                ReapFailureKind::Sys(SysError::Unsupported) => ("unsupported", None),
-                ReapFailureKind::Sys(SysError::MultiThreaded) => ("error", None),
-            };
-            (outcome, f.others, f.elapsed, errno)
-        }
-    };
-    let errno = errno.map_or_else(|| "null".to_owned(), |e| e.to_string());
-    format!(
-        "{{\"event\":\"init_reap\",\"outcome\":\"{outcome}\",\"others\":{others},\"elapsed_us\":{},\"errno\":{errno}}}",
-        elapsed.as_micros()
-    )
+    super::init_report::ReapSummary::of(result).json()
 }
 
 /// 結合試験 `tests/init_reaper.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。

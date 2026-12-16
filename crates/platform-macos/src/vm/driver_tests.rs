@@ -335,11 +335,12 @@ mod vsock {
             v.held.pop().unwrap()
         };
         let (late, mut peer) = UnixStream::pair().unwrap();
+        // 相手の端が閉じた後の setsockopt は macOS で EINVAL になるため、閉じうる処理を投入する前に設定する。
+        peer.set_read_timeout(Some(WAIT)).unwrap();
         h.fake
             .queue
             .send(Box::new(move |_| handler(Ok(late.into()))))
             .unwrap();
-        peer.set_read_timeout(Some(WAIT)).unwrap();
         let mut buf = [0u8; 1];
         assert_eq!(peer.read(&mut buf).unwrap(), 0);
     }
@@ -441,6 +442,7 @@ mod vsock {
             .connect_vsock(port(5006), DEFAULT_VSOCK_CONNECT_TIMEOUT)
             .unwrap();
         assert_eq!(stream.port(), port(5006));
+        // 結果を受け取った時点で、成功した要求の枠は返っている。
         assert_eq!(h.driver.vsock_in_flight.count(), 6);
     }
 

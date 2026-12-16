@@ -176,8 +176,9 @@ impl Driver {
             vm.vsock_connect(
                 raw,
                 Box::new(move |res| {
-                    // block の呼び出しか解放で枠を返す。
-                    let _permit = permit;
+                    // block の呼び出しか解放で枠を返す。呼び出しでは結果を渡す前に返し、
+                    // 受け取った呼び出し元がすぐ次を要求しても枠が残って見えないようにする。
+                    let permit = permit;
                     let res = res.map_err(|f| match f {
                         VsockFailure::NoDevice => VsockConnectError::NoSocketDevice,
                         VsockFailure::Failed((domain, code)) => VsockConnectError::ConnectFailed {
@@ -189,6 +190,7 @@ impl Driver {
                             VsockConnectError::InvalidDescriptor { port: raw }
                         }
                     });
+                    drop(permit);
                     // 期限後なら受け手は無く、fd はここで drop されて閉じる。
                     let _ = tx.try_send(res);
                 }),

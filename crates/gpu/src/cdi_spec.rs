@@ -242,7 +242,7 @@ pub struct CdiDevice {
 }
 
 /// OCI spec への編集内容（本層は保持のみ）。適用は `cdi_apply` が担い、deviceNodes・mounts・`createContainer`
-/// フック・env は実装済み（TASK-127.1〜127.4）。cgroup device の `permissions` は TASK-129、core の実行フローへの
+/// フック・env は実装済み（TASK-127.1〜127.4）。cgroup device の `permissions` は許可リストの生成まで（`cgroup_device`。TASK-129.1）、core の実行フローへの
 /// 配線は未実装（REPAIR-3）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -311,7 +311,7 @@ pub struct DeviceNode {
     #[serde(default)]
     pub file_mode: Option<u32>,
     /// cgroup device の権限。省略・空文字・`none`、または `r` `w` `m` だけの文字列を受ける。
-    /// 省略・空は `rwm`、`none` は権限なしの意味で、反映は TASK-129.1（#560）。
+    /// 省略・空は `rwm`、`none` は権限なしの意味で、許可リストへの反映は `cgroup_device`（TASK-129.1）。
     #[serde(default)]
     pub permissions: Option<String>,
     /// 所有 UID。
@@ -738,7 +738,7 @@ fn has_invalid_permissions(edits: &ContainerEdits) -> bool {
 ///   （`pkg/cdi/container-edits.go` L46-47, L331-355）。`none` は v1.1.1 で入ったが版の要件は無い
 ///   （`SPEC.md` L37）ので `cdiVersion` に関係なく受ける。意味（省略・空は `rwm`、`none` は権限なし。
 ///   `type` が `b` `c` のときだけ cgroup の規則になる。同 L113-121、`SPEC.md` L143）の反映は
-///   TASK-129.1（#560）で、ここは値の形だけを見る。
+///   `cgroup_device`（TASK-129.1）で、ここは値の形だけを見る。
 /// - `SPEC.md`（L195-204, L213-215）の文章（name segment 63 文字以下・prefix 253 文字以下・デバイス名に `:` なし）は
 ///   上流のコードが強制していない、または食い違う。コードに従い、長さの上限は足さず、
 ///   デバイス名の中間の `:` は受ける。

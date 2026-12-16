@@ -276,7 +276,13 @@ fn handle_request(
         Ok(()) if hello.is_err() => return Some((ControlReason::Internal, RequestOp::Signal)),
         Ok(()) => {}
         // 1 バイトも送らずに閉じた接続は生存の確認（`client::probe_listener`。孤児の検知。SUP-8）。失敗に数えない。
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+        // Hello を読み残して閉じられると Linux の read は EOF でなく `ECONNRESET` を返すので、両方を probe とみなす。
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) =>
+        {
             log_control_event("control_probe", None);
             return None;
         }

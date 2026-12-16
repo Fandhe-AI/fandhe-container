@@ -340,7 +340,7 @@ fn serve_as_same_uid(server_side: UnixStream, observer: &Arc<ControlObserver>) {
 }
 
 /// SUP-8・REPAIR-4: 1 バイトも送らずに閉じた接続（孤児の走査の probe）は失敗に数えない。Hello の書き込みが相手の切断で
-/// 失敗する順（先に閉じる）と、Hello の後に閉じる順の両方で照合する。
+/// 失敗する順（先に閉じる）・Hello を読み切って閉じる順・Hello を読み残して閉じる順（Linux の read は `ECONNRESET`）で照合する。
 #[test]
 fn sup8_5510_silent_close_is_a_probe_not_a_failure() {
     let observer = Arc::new(ControlObserver::new(None, None));
@@ -358,6 +358,20 @@ fn sup8_5510_silent_close_is_a_probe_not_a_failure() {
         .unwrap();
     let mut hello = [0u8; HEADER_LEN];
     client.read_exact(&mut hello).unwrap();
+    drop(client);
+    serving.join().unwrap();
+
+    // 1 バイトだけ読めば Hello は書き込み済み。残りを受信キューに残したまま閉じる。
+    let (mut client, server_side) = UnixStream::pair().unwrap();
+    let serving = std::thread::spawn({
+        let observer = Arc::clone(&observer);
+        move || serve_as_same_uid(server_side, &observer)
+    });
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut first = [0u8; 1];
+    client.read_exact(&mut first).unwrap();
     drop(client);
     serving.join().unwrap();
 

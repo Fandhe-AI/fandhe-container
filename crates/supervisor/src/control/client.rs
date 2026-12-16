@@ -332,7 +332,8 @@ impl ProcessSignaler for ControlSignaler {
 /// - 戻り値: 接続でき、相手が同じ実効 uid なら `Ok`
 /// - エラー: 居ない（ソケットが無い・残骸だけ）は `Unavailable`、backlog 満杯のまま期限切れは `Timeout`、
 ///   別 uid の相手は `PermissionDenied`。非 Linux は `Unimplemented`
-/// - 副作用: 相手の supervisor は要求の無い接続として 1 件を拒否に数える
+/// - 副作用: 相手の supervisor は要求の無い接続を `Malformed` の拒否としてログと失敗数に数える。今は呼び出し元が無く、
+///   CLI・起動時の走査へ配線するとき（#514）に扱いを決める
 pub(crate) fn probe_listener(
     state_root: &std::path::Path,
     id: &ContainerId,

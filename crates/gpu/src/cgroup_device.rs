@@ -12,7 +12,9 @@
 //! - `permissions` は省略・空なら `rwm`、`none` なら権限なし。権限なしは既定で拒否の許可リストに何も足さないので
 //!   出力から除く（上流は空アクセスの規則を足すが効果は同じ）
 //!
-//! 同じ major:minor の重複はまとめない（許可は和集合。件数は `CDI_APPLY_MAX_DEVICE_NODES` で抑えられる）。
+//! 同じ major:minor の重複はまとめない（許可は和集合）。core の組み立て（`DeviceProgram::with_extra_rules`）には
+//! 命令数の上限から来る件数の上限（値は core の doc）があり、超えると `InvalidArgument` で起動しない（fail-closed）。
+//! `CDI_APPLY_MAX_DEVICE_NODES` はその件数より大きいため、上限に届くことがある。
 
 use crate::cdi_apply::{CdiApplyError, CdiApplyErrorCode, DeviceNodeKind, ResolvedDeviceNode};
 

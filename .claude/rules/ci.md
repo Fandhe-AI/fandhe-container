@@ -22,17 +22,8 @@
 
 ### 任意（CI の失敗の再現・リリース前の手元確認）
 
-ワークスペース全体を手元で確認したいときは次を使う。ローカル必須ではない。
+ワークスペース全体を手元で確認するとき（CI の失敗の再現・リリース前。`make fmt-check`・`make lint`・`make test`・`make doc`・`make ci`）は `docs/rules/ci/workspace-full-check.md` を読む。
 
-```bash
-make fmt-check   # cargo fmt --all --check
-make lint        # cargo clippy --workspace --all-targets -- -D warnings
-make test        # cargo test --workspace
-make doc         # RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-make ci          # 上記 + lint-docs + deny を一括実行
-```
-
-- Cargo.toml・メンバー crate が未作成の間、cargo 系ターゲットは scripts/targets/ 側で skip される（Cargo.toml・メンバー crate の有無の判定。`scripts/lib.sh` の `skip_unless_workspace`）
 - git hooks（lefthook）はこれらを実行しない（CI と重複するため。[git-hooks](git-hooks.md)）。上記の変更範囲の確認は手動で行う
 
 ## CI の構成（REPAIR-7 の 5 段階ゲート）
@@ -44,8 +35,9 @@ make ci          # 上記 + lint-docs + deny を一括実行
 5. セキュリティチェック（`cargo deny`・禁止 API / 禁止クレート検査。REPAIR-9・MVM-4）
 
 ジョブ・ステップの構成（実機前提のステップ・委譲スコープ・watchdog・bench-regression など）の詳細は
-[ci-pipeline](ci-pipeline.md) の同名の節にある。`.github/`・`scripts/`・`benches/`・`.cargo/`・
-`docs/verification/`・`Makefile` などを読む・編集すると読み込まれる。
+[ci-pipeline](ci-pipeline.md) の同名の節にある（実機前提のステップ・委譲スコープは [ci-real-machine-steps](ci-real-machine-steps.md)）。
+`.github/`・`scripts/`・`benches/`・`.cargo/`・`docs/verification/`・`Makefile` などを読む・編集すると読み込まれる
+（ci-real-machine-steps の索引から分けた各ファイルは、本文が名指しする workflow・スクリプト・docs・試験のファイルだけ）。
 
 ## 3 OS CI（macOS・Windows・Linux 一級対応）
 

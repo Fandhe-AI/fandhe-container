@@ -1997,6 +1997,7 @@ mod tests {
                     labels: vec!["tier=web".into()],
                     cap_drop: vec!["chown".into(), "CAP_NET_RAW".into()],
                     read_only: true,
+                    init: true,
                     ..CreateOptionArgs::default()
                 },
                 bundle: bundle.to_path_buf(),
@@ -2040,6 +2041,8 @@ mod tests {
             assert_eq!(written.cap_drop(), ["chown", "CAP_NET_RAW"]);
             // `--read-only` も文書に載る(CLI-1・SUP-12)。
             assert!(written.read_only());
+            // `--init` も文書に載る(SUP-8)。
+            assert!(written.init());
             let before = std::fs::read(&path).expect("bytes");
             let e = create_with_options(&rt, &req, None, &doc).expect_err("dup");
             assert_eq!(e.code(), ErrorCode::AlreadyExists);

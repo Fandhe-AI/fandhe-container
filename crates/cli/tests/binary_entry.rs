@@ -345,6 +345,10 @@ fn cli1_create_start_usage_errors() {
         ],
         &["create", "--read-only=true", "--bundle", "/b", "c1"],
         &["create", "--read-only", "true", "--bundle", "/b", "c1"],
+        // `--init` も値を取らず 1 回まで(SUP-8・CLI-1)。
+        &["create", "--init", "--init", "--bundle", "/b", "c1"],
+        &["create", "--init=true", "--bundle", "/b", "c1"],
+        &["create", "--init", "true", "--bundle", "/b", "c1"],
         &["start"],
         &["start", "a", "b"],
         &["--root"],

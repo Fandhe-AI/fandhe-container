@@ -84,6 +84,8 @@ pub(super) struct CreateOptionArgs {
     pub(super) cap_add: Vec<String>,
     /// `--read-only`(値を取らないフラグ。1 回まで。`root.readonly` と OR で効く。CLI-1・SUP-12・#2828)。
     pub(super) read_only: bool,
+    /// `--init`(値を取らないフラグ。1 回まで。PID 1 を自前の最小 init にする。SUP-8・CLI-1)。
+    pub(super) init: bool,
     /// `--network`・`--add-host`・`--dns`(未検証の文字列。意味検証は `create_network`。NET-12・CLI-1・#1871)。
     pub(super) network: CreateNetworkArgs,
 }
@@ -438,6 +440,12 @@ pub(super) fn parse_create(args: Vec<OsString>) -> Result<CreateArgs, UsageError
                 return Err(UsageError);
             }
             options.read_only = true;
+        } else if a == "--init" {
+            // `--read-only` と同じく値を取らない(`--init=true` は未知のオプション、`--init true` は余剰の位置引数)。
+            if options.init {
+                return Err(UsageError);
+            }
+            options.init = true;
         } else if a == "--bundle" {
             let value = it.next().ok_or(UsageError)?;
             if bundle.is_some() {
@@ -1540,6 +1548,7 @@ mod tests {
                 cap_drop: Vec::new(),
                 cap_add: Vec::new(),
                 read_only: false,
+                init: false,
                 network: CreateNetworkArgs::default(),
             }
         );
@@ -1561,6 +1570,27 @@ mod tests {
             v(&["--read-only=true", "--bundle", "/b", "c1"]),
             v(&["--read-only=false", "--bundle", "/b", "c1"]),
             v(&["--read-only", "true", "--bundle", "/b", "c1"]),
+        ] {
+            assert!(parse_create(bad).is_err());
+        }
+    }
+
+    /// SUP-8・CLI-1: `create --init` は値を取らないフラグで、指定の有無が `init` になる。
+    /// 重複・`--init=true`・`--init true`(余剰の位置引数)は使い方エラー。
+    #[test]
+    fn sup8_parse_create_init() {
+        let a = parse_create(v(&["--init", "--bundle", "/b", "c1"])).expect("parsed");
+        assert!(a.options.init);
+        assert_eq!(a.id, "c1");
+        let a = parse_create(v(&["--bundle", "/b", "c1", "--init"])).expect("parsed");
+        assert!(a.options.init);
+        let a = parse_create(v(&["--bundle", "/b", "c1"])).expect("parsed");
+        assert!(!a.options.init);
+        for bad in [
+            v(&["--init", "--init", "--bundle", "/b", "c1"]),
+            v(&["--init=true", "--bundle", "/b", "c1"]),
+            v(&["--init=false", "--bundle", "/b", "c1"]),
+            v(&["--init", "true", "--bundle", "/b", "c1"]),
         ] {
             assert!(parse_create(bad).is_err());
         }

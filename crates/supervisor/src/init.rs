@@ -327,6 +327,10 @@ enum StartupScan {
 
 static STARTUP_SCAN: std::sync::Mutex<StartupScan> = std::sync::Mutex::new(StartupScan::Idle);
 
+/// 預け先（[`STARTUP_SCAN`]）を使う試験を直列にする（預け先はプロセスで 1 つのため）。
+#[cfg(test)]
+pub(crate) static STARTUP_SCAN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn startup_scan() -> std::sync::MutexGuard<'static, StartupScan> {
     STARTUP_SCAN
         .lock()
@@ -337,6 +341,7 @@ fn startup_scan() -> std::sync::MutexGuard<'static, StartupScan> {
 ///
 /// - `supervisor_pid` の記録の前に走査すると、その間に SIGKILL されたとき記録が残らず孤児と判定できないため後に回す
 /// - スレッドは restart の再 launch（`Threads: 1` が要る）と supervisor の終了の前に [`join_startup_scan`] で待つ
+// 預けるのは Linux の起動入口（start_entry）だけで、非 Linux のビルドでは試験以外から呼ばれないため。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn arm_startup_scan(own: ContainerId, task: Box<dyn FnOnce() + Send>) {
     *startup_scan() = StartupScan::Armed(own, task);

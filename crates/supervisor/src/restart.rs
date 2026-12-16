@@ -1970,6 +1970,8 @@ pub fn sigkill_last_resort(
 /// - 戻り値: 猶予内なら `Exited`、最後の手段の後なら `Forced`（終了状態は回収した値）
 /// - エラー: `grace` が [`MAX_STOP_GRACE`] 超えは何も送らず `InvalidArgument`。送信・待ちの失敗はそのまま返し
 ///   段を進めない。最後の手段の後 [`FORCED_STOP_WAIT`] で終わらなければ `Timeout`
+/// - 送信（stop-signal・最後の手段）が `FailedPrecondition` でも、既に終わって回収済みなら `Exited` を返す
+///   （猶予切れの直後に終わった子は、本番の `signal` が回収して `FailedPrecondition` を返すため）
 /// - `last_resort` は既定で [`sigkill_last_resort`]。孤児の終了（docs/design/init-mechanism.md の D3）は
 ///   `cgroup.kill` に差し替える。引数は対象と送信の期限
 pub fn stop_with_grace<F>(
@@ -1987,11 +1989,17 @@ where
             "stop grace period is too long",
         ));
     }
-    target.signal(stop_signal, send_deadline()?)?;
+    let sent = target.signal(stop_signal, send_deadline()?);
+    if let Some(exit) = exited_if_refused(target, sent)? {
+        return Ok(GraceStopOutcome::Exited(exit));
+    }
     if let Some(exit) = target.wait(grace)? {
         return Ok(GraceStopOutcome::Exited(exit));
     }
-    last_resort(target, send_deadline()?)?;
+    let forced = last_resort(target, send_deadline()?);
+    if let Some(exit) = exited_if_refused(target, forced)? {
+        return Ok(GraceStopOutcome::Exited(exit));
+    }
     target.wait(FORCED_STOP_WAIT)?.map_or_else(
         || {
             Err(TraitError::new(
@@ -2001,6 +2009,22 @@ where
         },
         |exit| Ok(GraceStopOutcome::Forced(exit)),
     )
+}
+
+/// 送信の結果が `FailedPrecondition` なら、回収済みの終了状態を待たずに読んで返す（読めなければ元のエラー）。
+/// それ以外の失敗はそのまま返し、成功は `None`。
+fn exited_if_refused(
+    target: &dyn LaunchedProcess,
+    sent: Result<(), TraitError>,
+) -> Result<Option<ProcessExit>, TraitError> {
+    match sent {
+        Ok(()) => Ok(None),
+        Err(e) if e.code() == ErrorCode::FailedPrecondition => match target.wait(Duration::ZERO) {
+            Ok(Some(exit)) => Ok(Some(exit)),
+            _ => Err(e),
+        },
+        Err(e) => Err(e),
+    }
 }
 
 /// シグナル送信の絶対期限（今から [`STOP_SIGNAL_SEND_BUDGET`]）。
@@ -5068,6 +5092,8 @@ mod tests {
         /// stop-signal から終了までの時間。`None` は stop-signal を無視する。
         exits_after: Option<Duration>,
         killed: Mutex<bool>,
+        /// 送信の時点で既に終わっていた（送信が回収して `FailedPrecondition` を返す）ときの終了状態。
+        exited: Mutex<Option<ProcessExit>>,
         log: Mutex<Vec<String>>,
     }
 
@@ -5076,6 +5102,7 @@ mod tests {
             Self {
                 exits_after,
                 killed: Mutex::new(false),
+                exited: Mutex::new(None),
                 log: Mutex::new(Vec::new()),
             }
         }
@@ -5090,6 +5117,9 @@ mod tests {
         }
         fn wait(&self, timeout: Duration) -> Result<Option<ProcessExit>, TraitError> {
             self.log.lock().unwrap().push(format!("wait {timeout:?}"));
+            if let Some(exit) = *self.exited.lock().unwrap() {
+                return Ok(Some(exit));
+            }
             if *self.killed.lock().unwrap() {
                 return Ok(Some(ProcessExit::Signaled(9)));
             }
@@ -5106,6 +5136,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("signal {}", signal.as_u8()));
+            if self.exited.lock().unwrap().is_some() {
+                return Err(TraitError::new(ErrorCode::FailedPrecondition, "exited"));
+            }
             if signal == Signal::SIGKILL {
                 *self.killed.lock().unwrap() = true;
             }
@@ -5165,5 +5198,49 @@ mod tests {
         let out = stop_with_grace(&p, Signal::SIGTERM, grace, sigkill_last_resort);
         assert_eq!(out.unwrap_err().code(), ErrorCode::InvalidArgument);
         assert!(p.log().is_empty());
+    }
+
+    /// SUP-9・TASK-166.1: 猶予切れの直後に終わり、SIGKILL が `FailedPrecondition` で返っても `Exited` を返す。
+    #[test]
+    fn sup9_task166_1_exit_right_after_grace_is_not_an_error() {
+        let p = GraceProc::new(None);
+        let out = stop_with_grace(&p, Signal::SIGTERM, Duration::from_secs(10), |t, d| {
+            *p.exited.lock().unwrap() = Some(ProcessExit::Exited(0));
+            sigkill_last_resort(t, d)
+        });
+        assert_eq!(
+            out.unwrap(),
+            GraceStopOutcome::Exited(ProcessExit::Exited(0))
+        );
+        assert_eq!(p.log(), ["signal 15", "wait 10s", "signal 9", "wait 0ns"]);
+    }
+
+    /// SUP-9・TASK-166.1: stop-signal の前に終わっていたら、猶予を待たずに `Exited` を返す。
+    #[test]
+    fn sup9_task166_1_already_exited_before_stop_signal() {
+        let p = GraceProc::new(None);
+        *p.exited.lock().unwrap() = Some(ProcessExit::Signaled(2));
+        let out = stop_with_grace(
+            &p,
+            Signal::SIGTERM,
+            Duration::from_secs(10),
+            sigkill_last_resort,
+        );
+        assert_eq!(
+            out.unwrap(),
+            GraceStopOutcome::Exited(ProcessExit::Signaled(2))
+        );
+        assert_eq!(p.log(), ["signal 15", "wait 0ns"]);
+    }
+
+    /// SUP-9・TASK-166.1: `FailedPrecondition` でも終了状態を読めなければ、元のエラーを返す。
+    #[test]
+    fn sup9_task166_1_refused_without_exit_keeps_the_error() {
+        let p = GraceProc::new(None);
+        let out = stop_with_grace(&p, Signal::SIGTERM, Duration::from_secs(1), |_, _| {
+            Err(TraitError::new(ErrorCode::FailedPrecondition, "gone"))
+        });
+        assert_eq!(out.unwrap_err().code(), ErrorCode::FailedPrecondition);
+        assert_eq!(p.log(), ["signal 15", "wait 1s", "wait 0ns"]);
     }
 }

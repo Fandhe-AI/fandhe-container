@@ -95,8 +95,11 @@ GPU-8 と CORE-5 の文言の調整が要るかは spec リポ側の判断とし
 
 bundle の rootfs が読み取り専用のマウント上にある構成では、案 A でも hook は `EROFS` で失敗する。
 
-- **推奨**: 最初の hook を走らせる前に rootfs のマウントの `ST_RDONLY` を `fstatfs(2)` で確かめ、立っていれば
+- **推奨**: 最初の hook を走らせる前に rootfs の自己 bind が読み取り専用かを確かめ、読み取り専用か判定できなければ
   `FailedPrecondition`（固定の英語の文言・パスを載せない）で拒否する。hook が途中まで書いてから失敗する事態を避ける
+- 手段: hook の段の検証が既に読む `/proc/thread-self/mountinfo` の自己 bind の行で、マウントの options（6 列目。`MNT_READONLY`）か
+  super options（最後の列。`SB_RDONLY`）のどちらかが `ro` なら読み取り専用とみなす（`fstatfs(2)` の `ST_RDONLY` と同じ範囲）。
+  `fstatfs(2)` は gpu の `sys` に新しい `unsafe` が要るため採らない（2026-12-17、#568 で決定）
 - 採らない: その構成のときだけ overlay を被せる。需要が見えておらず、案 B と同じ判断が要る。要る利用者が出たら D1 の案 B と合わせて決め直す
 
 ## 脅威と前提
@@ -128,9 +131,9 @@ bundle の rootfs が読み取り専用のマウント上にある構成では�
 
 - **配線の位置の要件**（配線する issue が守る）: hook の段は `run_pre_pivot_with_console` の `mount_binds` の後・`readonly_paths` の前に
   置く。CDI の `deviceNodes`・`mounts` の適用より後（`update-application-profile` がコンテナの `/dev` の GPU を数えるため。runc の順序とも揃う）。`make_root_read_only` は pivot の後のまま動かさない
-- **#568**（`crates/gpu`）: D2 の事前検査。`run_create_container_hooks_with_recorder` の最初の hook の前で rootfs の `fstatfs(2)` を見て、
-  `ST_RDONLY` なら `FailedPrecondition`。`ST_VALID` の無い値は判定不能として拒否する。フラグの判定は純関数に分け、単体試験で具体値を
-  照合できるようにする。`statfs` のラッパーは gpu の `sys` に置き、core の `sys::mount_flags` の形に揃える。overlay/tmpfs のマウントは
+- **#568**（`crates/gpu`）: D2 の事前検査。`check_hook_stage_mountinfo`（`verify_hook_stage` と、最初の hook の前の再検証が呼ぶ）で
+  自己 bind の行の `ro` を見て `FailedPrecondition`。`ro`・`rw` の語や列が無い行は判定不能として拒否する。判定は純関数に分け、
+  単体試験で具体値を照合する。overlay/tmpfs のマウントは
   作らないので、issue の題と「対象パス以外は読み取り専用のまま」の受け入れ条件は、「pivot 後の `/` が読み取り専用で、hook の書き込みが
   rootfs に残る」へ書き換える
 - **#569**: (1) 既定の集合: 偽の hook（PoC-14 の 6 件と同じパスへ書くスクリプト）が書ける rootfs で全件成功し、読み取り専用と判定した

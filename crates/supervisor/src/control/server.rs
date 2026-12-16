@@ -178,6 +178,14 @@ pub(super) fn read_exact_until(
     Ok(())
 }
 
+/// 書き込みの失敗が相手の切断によるものか（`EPIPE`・`ECONNRESET`）。
+fn peer_closed(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
+}
+
 fn respond(stream: &mut UnixStream, reason: ControlReason) -> ControlReason {
     if reason != ControlReason::Ok {
         log_control_event("control_request_rejected", Some(reason.name()));
@@ -239,6 +247,7 @@ pub fn serve_connection_with_guards(
 /// 検証済みの接続の 1 要求を処理し、最終的な理由と要求の種類を返す
 /// （`Ok` が成功。応答を書けなかった場合も処理結果を返す。種類は計測の操作名を分けるため）。
 /// CRI ログの開き直し（kind 10）が受理されたときは専用スレッドへ接続ごと渡し、応答と計測はそのスレッドが行うので `None`。
+/// 1 バイトも送らずに閉じた接続（probe）も計測しないので `None`。
 fn handle_request(
     mut stream: UnixStream,
     peer_pid: u32,
@@ -254,13 +263,37 @@ fn handle_request(
     {
         return Some((ControlReason::Internal, RequestOp::Signal));
     }
-    if stream.write_all(&encode_hello()).is_err() {
+    // Hello の書き込みが相手の切断で失敗しても、先に 1 バイトも来ていないかを読んで確かめる（probe の判定）。
+    let hello = stream.write_all(&encode_hello());
+    if hello.as_ref().is_err_and(|e| !peer_closed(e)) {
         return Some((ControlReason::Internal, RequestOp::Signal));
     }
     let read_deadline = Instant::now() + config.read_deadline;
 
     let mut header = [0u8; HEADER_LEN];
-    if read_exact_until(&mut stream, &mut header, read_deadline).is_err() {
+    let (first, rest) = header.split_at_mut(1);
+    match read_exact_until(&mut stream, first, read_deadline) {
+        Ok(()) if hello.is_err() => return Some((ControlReason::Internal, RequestOp::Signal)),
+        Ok(()) => {}
+        // 1 バイトも送らずに閉じた接続は生存の確認（`client::probe_listener`。孤児の検知。SUP-8）。失敗に数えない。
+        // Hello を読み残して閉じられると Linux の read は EOF でなく `ECONNRESET` を返すので、両方を probe とみなす。
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            log_control_event("control_probe", None);
+            return None;
+        }
+        Err(_) => {
+            return Some((
+                respond(&mut stream, ControlReason::Malformed),
+                RequestOp::Signal,
+            ));
+        }
+    }
+    if read_exact_until(&mut stream, rest, read_deadline).is_err() {
         return Some((
             respond(&mut stream, ControlReason::Malformed),
             RequestOp::Signal,

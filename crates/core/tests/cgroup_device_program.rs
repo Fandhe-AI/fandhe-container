@@ -17,7 +17,7 @@
 
 use fandhe_container_core::cgroups::{
     DEVICE_PROGRAM_MAX_INSNS, DeviceAccess, DeviceAllowList, DeviceMinor, DeviceProgram,
-    DeviceType, EbpfOpcode,
+    DeviceRule, DeviceType, EbpfOpcode,
 };
 
 const CHAR: u32 = 2;
@@ -174,4 +174,38 @@ fn sec1_task32_default_program_denies() {
             "dev={dev} acc={acc} {major}:{minor}"
         );
     }
+}
+
+/// GPU-4: 公開 API で足した GPU の規則（`DeviceRule::exact`・`DeviceProgram::with_extra_rules`）が許可を足すだけで、
+/// OCI 既定の許可と既定拒否を変えず、上限を超える件数は拒否される。
+#[test]
+fn gpu4_task129_extra_rules_public_api() {
+    let gpu = DeviceRule::exact(DeviceType::Char, 195, 0, DeviceAccess::RWM).expect("in range");
+    let p = DeviceProgram::with_extra_rules(&[gpu]).expect("builds");
+    assert_eq!(p.len(), 61);
+    assert_eq!(eval(&p, ctx(CHAR, READ | WRITE, 195, 0)), 1);
+    assert_eq!(eval(&p, ctx(CHAR, READ, 1, 3)), 1);
+    for (dev, acc, major, minor) in [
+        (CHAR, READ, 195, 1),
+        (BLOCK, READ, 195, 0),
+        (CHAR, READ, 5, 1),
+        (CHAR, 8, 195, 0),
+    ] {
+        assert_eq!(
+            eval(&p, ctx(dev, acc, major, minor)),
+            0,
+            "dev={dev} acc={acc} {major}:{minor}"
+        );
+    }
+    assert_eq!(
+        DeviceRule::exact(DeviceType::Char, 4096, 0, DeviceAccess::RWM),
+        None
+    );
+    let max = DeviceProgram::with_extra_rules(&vec![gpu; 673]).expect("673 rules fit");
+    assert_eq!(max.len(), 4093);
+    let err = DeviceProgram::with_extra_rules(&vec![gpu; 674]).expect_err("exceeds the limit");
+    assert_eq!(
+        err.message,
+        "device cgroup program needs 4099 instructions, exceeding the limit of 4096"
+    );
 }

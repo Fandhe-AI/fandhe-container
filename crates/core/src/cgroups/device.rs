@@ -6,7 +6,7 @@
 //! ロードのラッパー（`sys::bpf`）とアタッチ・事後検証（`device_policy` サブモジュール）は実装済みで、start
 //! の連鎖の制限の段（`apply_limits`）から supervisor の `prepare_cgroup` 経由で使う。実機の verifier
 //! 照合の試験（`tests/device_cgroup_layers.rs`）はあるが、実機での実行と記録は人間担当（#1621）。GPU の CDI `deviceNodes`
-//! の追加入口（TASK-129・GPU-4・#561・#562）は未実装（REPAIR-3）。
+//! を足す組み立て（[`DeviceProgram::with_extra_rules`]。GPU-4・TASK-129.2）はあるが、アタッチへの配線は #562 で未実装（REPAIR-3）。
 //!
 //! # 一次情報
 //! 構造体・定数は `/usr/include/linux/{bpf.h,bpf_common.h}` による。`UNIX98_PTY_SLAVE_MAJOR`（136）は `linux/major.h` による。pty の minor
@@ -17,8 +17,9 @@
 //! # 設計上の制約
 //! - 命令は列挙 opcode と 0〜10 のレジスタ newtype からしか作れない（REPAIR-2）。seccomp の cBPF
 //!   型とは形式が違うため流用しない
-//! - 規則の構築子は非公開で、許可リストの公開構築は固定表の [`DeviceAllowList::oci_default`] だけ。利用者・外部入力から
-//!   major / minor を受け取る経路は作らない。任意 major の全範囲は表現できない
+//! - 許可リストの公開構築は固定表の [`DeviceAllowList::oci_default`] だけ。外部の入力から major / minor を受け取る道は、
+//!   検証済みの CDI の解決（gpu の `resolve_device_nodes`）を通ったものを [`DeviceRule::exact`] に渡すものだけ
+//!   （2026-12-17 窓口の決定。GPU-4）。`exact` は minor の完全一致だけで、全範囲（ワイルドカード）は作れない
 //! - 命令数は checked 演算で数え、`BPF_MAXINSNS` 以下であることを確かめてから確保する
 
 #[cfg(not(target_endian = "little"))]
@@ -42,6 +43,11 @@ pub const DEVICE_PROGRAM_LICENSE: &CStr = c"Apache-2.0";
 const DEVCG_DEV_BLOCK: u32 = 1;
 /// `BPF_DEVCG_DEV_CHAR`。
 const DEVCG_DEV_CHAR: u32 = 2;
+/// [`DeviceRule::exact`] が受ける major の上限。カーネル内の `dev_t` は major 12 ビット・minor 20 ビット
+/// （`include/linux/kdev_t.h` の `MINORBITS`）で、これを超える番号のデバイスは存在しない。
+const DEVICE_MAJOR_MAX: u32 = (1 << 12) - 1;
+/// [`DeviceRule::exact`] が受ける minor の上限（20 ビット）。
+const DEVICE_MINOR_MAX: u32 = (1 << 20) - 1;
 /// `ctx.access_type` の下位 16 ビット（デバイス種別）のマスク。
 const DEVCG_TYPE_MASK: i32 = 0xFFFF;
 /// `ctx.access_type` のアクセス部の右シフト量。
@@ -287,7 +293,7 @@ pub enum DeviceMinor {
     Any,
 }
 
-/// 許可規則 1 件。構築子は非公開（固定表とテストだけが作る）。
+/// 許可規則 1 件。公開の構築子は [`DeviceRule::exact`] だけ（全範囲の規則は固定表とテストだけが作る）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceRule {
     ty: DeviceType,
@@ -304,6 +310,23 @@ impl DeviceRule {
             minor,
             access,
         }
+    }
+
+    /// 1 つのデバイス（major:minor の完全一致）を許す規則を作る（GPU-4・TASK-129.2）。
+    ///
+    /// - 前提: major / minor は検証済みの CDI の解決（gpu の `resolve_device_nodes`）を通ったもの
+    /// - 戻り値: major が 12 ビット・minor が 20 ビットに収まらなければ `None`（カーネルに存在しえない番号）
+    /// - `access` は [`DeviceAccess`] の定数の和なので `rwm` の中に限られ、空にならない
+    pub const fn exact(
+        ty: DeviceType,
+        major: u32,
+        minor: u32,
+        access: DeviceAccess,
+    ) -> Option<Self> {
+        if major > DEVICE_MAJOR_MAX || minor > DEVICE_MINOR_MAX {
+            return None;
+        }
+        Some(Self::new(ty, major, DeviceMinor::Exact(minor), access))
     }
 
     /// 種別。
@@ -383,7 +406,18 @@ pub struct DeviceProgram {
 impl DeviceProgram {
     /// 許可リストから組み立てる。上限超過は `InvalidArgument`（`BuildDeviceProgram` 段）。
     pub fn from_allow_list(list: &DeviceAllowList) -> Result<Self, CgroupError> {
-        build_device_program(list.rules())
+        build_device_program(list.rules(), &[])
+    }
+
+    /// OCI 既定の許可リストの後ろに `extra` を足して組み立てる（GPU-4・TASK-129.2）。
+    ///
+    /// 規則は一致で許可して終わり、不一致で次へ進むだけなので、`extra` は許可を足すのみで既定の規則と末尾の
+    /// 既定拒否を変えない。上限超過は `InvalidArgument`（`BuildDeviceProgram` 段）で、呼び出し側は起動しない
+    /// （fail-closed）。OCI 既定が 55 命令、[`DeviceRule::exact`] が 1 件 6 命令のため、命令数からは `extra` は 673 件まで。
+    /// verifier の探索量の上限に先に当たるかは実機で未確認（ロードの失敗も fail-closed）。
+    /// `extra` は複製せず、命令数を確かめてから上限内の分だけ確保する。
+    pub fn with_extra_rules(extra: &[DeviceRule]) -> Result<Self, CgroupError> {
+        build_device_program(&OCI_DEFAULT_DEVICE_RULES, extra)
     }
 
     /// 命令列。
@@ -419,18 +453,22 @@ fn build_error(message: String) -> CgroupError {
     )
 }
 
-/// 前置き（6 命令）・規則・既定拒否の末尾（2 命令）を組み立てる。
+/// 前置き（6 命令）・規則（`base` の後ろに `extra`）・既定拒否の末尾（2 命令）を組み立てる。
 ///
 /// 命令列のレイアウト: `r1` は `struct bpf_cgroup_dev_ctx`（`u32 access_type`〔`(ACC << 16) | DEV`〕・`u32 major`・`u32 minor`）を指す。
 /// 前置きで種別・アクセス・major・minor を `r2`〜`r5` へ読み、規則ごとに「種別一致・許可外アクセスビット無し・major
 /// 一致・（全範囲でなければ）minor 一致」で `r0 = 1; exit`、不一致は次の規則へ前方ジャンプする。末尾は
 /// `r0 = 0; exit`（既定拒否）。許可外アクセスは `deny_mask`（`0xFFFF & !allowed`）との `JSET` で判定するため、
 /// 未知のアクセスビットも拒否側に倒れる（fail-closed）。
-fn build_device_program(rules: &[DeviceRule]) -> Result<DeviceProgram, CgroupError> {
+fn build_device_program(
+    base: &[DeviceRule],
+    extra: &[DeviceRule],
+) -> Result<DeviceProgram, CgroupError> {
     const PRELUDE: usize = 6;
     const TAIL: usize = 2;
+    let rules = || base.iter().chain(extra);
     let mut total = PRELUDE + TAIL;
-    for r in rules {
+    for r in rules() {
         total = total.saturating_add(r.insn_len());
     }
     if total > DEVICE_PROGRAM_MAX_INSNS {
@@ -458,7 +496,7 @@ fn build_device_program(rules: &[DeviceRule]) -> Result<DeviceProgram, CgroupErr
     p.push(EbpfInstruction::ldx_mem_w(r4, r1, CTX_OFF_MAJOR));
     p.push(EbpfInstruction::ldx_mem_w(r5, r1, CTX_OFF_MINOR));
 
-    for rule in rules {
+    for rule in rules() {
         let len = rule.insn_len();
         // i 番目の分岐から次の規則の先頭までの前方ジャンプ量。
         let off = |i: usize| -> Result<i16, CgroupError> {
@@ -724,7 +762,9 @@ mod tests {
             DeviceAccess::READ.union(DeviceAccess::WRITE),
         );
         assert!(!rule.access().contains(DeviceAccess::MKNOD));
-        let p = build_device_program(&[rule]).expect("builds").to_le_bytes();
+        let p = build_device_program(&[rule], &[])
+            .expect("builds")
+            .to_le_bytes();
         assert_eq!(run(&p, ctx(C, RD, 1, 3)), 1);
         assert_eq!(run(&p, ctx(C, WR, 1, 3)), 1);
         assert_eq!(run(&p, ctx(C, RD | WR, 1, 3)), 1);
@@ -735,7 +775,9 @@ mod tests {
     #[test]
     fn sec1_task32_rule_minor_any() {
         let rule = DeviceRule::new(DeviceType::Char, 200, DeviceMinor::Any, DeviceAccess::RWM);
-        let p = build_device_program(&[rule]).expect("builds").to_le_bytes();
+        let p = build_device_program(&[rule], &[])
+            .expect("builds")
+            .to_le_bytes();
         assert_eq!(run(&p, ctx(C, RD, 200, 0)), 1);
         assert_eq!(run(&p, ctx(C, RD, 200, 1_048_575)), 1);
         assert_eq!(run(&p, ctx(C, RD, 201, 0)), 0);
@@ -744,7 +786,7 @@ mod tests {
 
     #[test]
     fn sec1_task32_empty_rules_deny_all() {
-        let p = build_device_program(&[]).expect("builds");
+        let p = build_device_program(&[], &[]).expect("builds");
         assert_eq!(p.len(), 8);
         assert_eq!(run(&p.to_le_bytes(), ctx(C, RD, 1, 3)), 0);
     }
@@ -757,14 +799,118 @@ mod tests {
             DeviceMinor::Exact(3),
             DeviceAccess::RWM,
         );
-        let ok = build_device_program(&vec![rule; 681]).expect("4094 instructions fit");
+        let ok = build_device_program(&vec![rule; 681], &[]).expect("4094 instructions fit");
         assert_eq!(ok.len(), 4094);
-        let err = build_device_program(&vec![rule; 682]).expect_err("4100 instructions exceed");
+        let err =
+            build_device_program(&vec![rule; 682], &[]).expect_err("4100 instructions exceed");
         assert_eq!(err.code, ErrorCode::InvalidArgument);
         assert_eq!(err.step, CgroupStep::BuildDeviceProgram);
         assert_eq!(
             err.message,
             "device cgroup program needs 4100 instructions, exceeding the limit of 4096"
+        );
+    }
+
+    fn gpu_rule(major: u32, minor: u32, access: DeviceAccess) -> DeviceRule {
+        DeviceRule::exact(DeviceType::Char, major, minor, access).expect("in range")
+    }
+
+    #[test]
+    fn gpu4_exact_rule_range() {
+        let max = DeviceRule::exact(DeviceType::Block, 4095, 1_048_575, DeviceAccess::READ)
+            .expect("max fits");
+        assert_eq!(
+            (max.ty(), max.major(), max.minor(), max.access()),
+            (
+                DeviceType::Block,
+                4095,
+                DeviceMinor::Exact(1_048_575),
+                DeviceAccess::READ
+            )
+        );
+        assert_eq!(
+            DeviceRule::exact(DeviceType::Char, 4096, 0, DeviceAccess::RWM),
+            None
+        );
+        assert_eq!(
+            DeviceRule::exact(DeviceType::Char, 195, 1 << 20, DeviceAccess::RWM),
+            None
+        );
+    }
+
+    #[test]
+    fn gpu4_extra_rules_keep_default_prefix_and_tail() {
+        let default = DeviceProgram::from_allow_list(&DeviceAllowList::oci_default())
+            .expect("default builds");
+        let extra = [gpu_rule(195, 0, DeviceAccess::RWM)];
+        let p = DeviceProgram::with_extra_rules(&extra).expect("builds");
+        assert_eq!(p.len(), 55 + 6);
+        let d = default.instructions();
+        let (head, tail) = d.split_at(d.len() - 2);
+        assert_eq!(&p.instructions()[..head.len()], head);
+        assert_eq!(&p.instructions()[p.len() - 2..], tail);
+        assert_eq!(
+            DeviceProgram::with_extra_rules(&[]).expect("builds"),
+            default
+        );
+    }
+
+    #[test]
+    fn gpu4_extra_rules_allow_and_deny() {
+        let rw = DeviceAccess::READ.union(DeviceAccess::WRITE);
+        let extra = [
+            gpu_rule(195, 0, rw),
+            gpu_rule(195, 255, DeviceAccess::RWM),
+            gpu_rule(4095, 1_048_575, DeviceAccess::READ),
+        ];
+        let p = DeviceProgram::with_extra_rules(&extra)
+            .expect("builds")
+            .to_le_bytes();
+        assert_eq!(run(&p, ctx(C, RD | WR, 195, 0)), 1);
+        assert_eq!(run(&p, ctx(C, MK, 195, 255)), 1);
+        assert_eq!(run(&p, ctx(C, RD, 4095, 1_048_575)), 1);
+        // OCI 既定の許可は残る。
+        assert_eq!(run(&p, ctx(C, RD, 1, 3)), 1);
+        assert_eq!(run(&p, ctx(C, RD, 136, 7)), 1);
+        // GPU の規則の外・許可外アクセス・種別違い・既定で閉じたデバイスは拒否のまま。
+        for (dev, acc, maj, min) in [
+            (C, MK, 195, 0),
+            (C, RD, 195, 1),
+            (B, RD, 195, 0),
+            (C, 8, 195, 255),
+            (C, WR, 4095, 1_048_575),
+            (C, RD, 4095, 1_048_574),
+            (C, RD, 5, 1),
+            (C, RD, 10, 200),
+            (B, RD, 8, 0),
+        ] {
+            assert_eq!(
+                run(&p, ctx(dev, acc, maj, min)),
+                0,
+                "{dev} {acc} {maj}:{min}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu4_extra_rules_limit() {
+        let rule = gpu_rule(195, 0, DeviceAccess::RWM);
+        let ok = DeviceProgram::with_extra_rules(&vec![rule; 673]).expect("4093 instructions fit");
+        assert_eq!(ok.len(), 4093);
+        let err = DeviceProgram::with_extra_rules(&vec![rule; 674])
+            .expect_err("4099 instructions exceed");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert_eq!(err.step, CgroupStep::BuildDeviceProgram);
+        assert_eq!(
+            err.message,
+            "device cgroup program needs 4099 instructions, exceeding the limit of 4096"
+        );
+        // 巨大な入力も確保の前に拒否する（件数を数えるだけで、規則は複製しない）。
+        let huge = vec![rule; 1_000_000];
+        let err = DeviceProgram::with_extra_rules(&huge).expect_err("exceeds the limit");
+        assert_eq!(
+            err.message,
+            "device cgroup program needs 6000055 instructions, exceeding the limit of 4096"
         );
     }
 

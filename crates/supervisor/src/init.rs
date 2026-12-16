@@ -120,7 +120,7 @@ fn terminate(
         )
     })?;
     let (_, killed) = crate::pid_share::kill_all(id, placement, deadline)?;
-    store.update(&stopped_request(&record, trigger))?;
+    store.update_until(&stopped_request(&record, trigger), deadline)?;
     Ok(OrphanTermination::Terminated { killed })
 }
 
@@ -192,39 +192,42 @@ fn scan(
     deadline: Instant,
     report: &mut OrphanScanReport,
 ) -> Result<(), TraitError> {
-    let mut req = ListStateRequest::new(SCAN_PAGE_SIZE)?;
+    let mut next = Some(ListStateRequest::new(SCAN_PAGE_SIZE)?);
+    let mut page = Vec::new().into_iter();
     let mut seen = 0usize;
     loop {
+        // 期限の確認はここだけ: 一覧の取得・各記録の処理の前と、最後の記録の処理の後（完了の報告の前）。
         check_scan_deadline(deadline, report)?;
-        // ロック待ちと全件の検証にも期限を効かせ、超えたら見ていない記録が残ったとする。
-        let page = store.list_until(&req, deadline).inspect_err(|e| {
-            report.truncated |= e.code() == ErrorCode::Timeout;
-        })?;
-        let next = page.next_cursor().cloned();
-        for record in page.into_records() {
-            if seen >= MAX_SCAN_RECORDS {
-                report.truncated = true;
+        let Some(record) = page.next() else {
+            let Some(req) = next.take() else {
                 return Ok(());
+            };
+            // ロック待ちと全件の検証にも期限を効かせ、超えたら見ていない記録が残ったとする。
+            let list = store.list_until(&req, deadline).inspect_err(|e| {
+                report.truncated |= e.code() == ErrorCode::Timeout;
+            })?;
+            if let Some(cursor) = list.next_cursor().cloned() {
+                next = Some(ListStateRequest::new(SCAN_PAGE_SIZE)?.with_cursor(cursor));
             }
-            seen += 1;
-            let id = record.status().id();
-            if id == own || record.supervisor_pid().is_none() {
-                continue;
-            }
-            check_scan_deadline(deadline, report)?;
-            let slot =
-                match terminate_orphan(store, state_root, id, deadline, OrphanTrigger::StartupScan)
-                {
-                    Ok(OrphanTermination::Terminated { .. }) => &mut report.terminated,
-                    Ok(_) => &mut report.kept,
-                    Err(_) => &mut report.failed,
-                };
-            *slot = slot.saturating_add(1);
+            page = list.into_records().into_iter();
+            continue;
+        };
+        if seen >= MAX_SCAN_RECORDS {
+            report.truncated = true;
+            return Ok(());
         }
-        match next {
-            Some(cursor) => req = ListStateRequest::new(SCAN_PAGE_SIZE)?.with_cursor(cursor),
-            None => return Ok(()),
+        seen += 1;
+        let id = record.status().id();
+        if id == own || record.supervisor_pid().is_none() {
+            continue;
         }
+        let slot =
+            match terminate_orphan(store, state_root, id, deadline, OrphanTrigger::StartupScan) {
+                Ok(OrphanTermination::Terminated { .. }) => &mut report.terminated,
+                Ok(_) => &mut report.kept,
+                Err(_) => &mut report.failed,
+            };
+        *slot = slot.saturating_add(1);
     }
 }
 
@@ -235,14 +238,14 @@ fn detect(
     id: &ContainerId,
     deadline: Instant,
 ) -> Result<(OrphanCheck, StateRecord), TraitError> {
-    let before = store.get(&GetStateRequest::new(id.clone()))?;
+    let before = store.get_until(&GetStateRequest::new(id.clone()), deadline)?;
     if before.supervisor_pid().is_none() {
         return Ok((OrphanCheck::NotSupervised, before));
     }
     match crate::control::client::probe_listener(state_root, id, deadline)? {
         ListenerProbe::Present => Ok((OrphanCheck::Supervised, before)),
         ListenerProbe::Absent => {
-            let after = store.get(&GetStateRequest::new(id.clone()))?;
+            let after = store.get_until(&GetStateRequest::new(id.clone()), deadline)?;
             Ok((settle_absent(&before, &after)?, after))
         }
     }

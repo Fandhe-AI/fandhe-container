@@ -265,6 +265,25 @@ fn repair5_5510_expired_scan_is_timeout() {
     assert_eq!(report, want);
 }
 
+/// REPAIR-5: 最後の記録の判定が期限を使い切ったら、完了と報告せず `Timeout` と `truncated` を返す。
+/// 不在の判定は 500 ms の再試行の窓を要るので、300 ms の期限ではその前に切れる。
+#[test]
+fn repair5_5510_deadline_spent_on_last_record_is_timeout() {
+    let root = TempRoot::new("scan-last-deadline");
+    let store = supervised_store(&root);
+    let (report, result) = scan_orphans(
+        store.as_ref(),
+        &root.0,
+        &ContainerId::new("own").unwrap(),
+        Instant::now() + Duration::from_millis(300),
+    );
+    assert_eq!(result.unwrap_err().code(), ErrorCode::Timeout);
+    let mut want = OrphanScanReport::default();
+    want.failed = 1;
+    want.truncated = true;
+    assert_eq!(report, want);
+}
+
 fn record(store: &Arc<dyn StateStore>, id: &str) -> fandhe_container_core::traits::StateRecord {
     store
         .get(&fandhe_container_core::traits::GetStateRequest::new(

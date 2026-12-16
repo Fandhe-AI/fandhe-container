@@ -5,11 +5,8 @@
 //! - `waitpid(-1, WNOHANG)` を尽きるまで回し、主の子以外（再親付けされた孤児）も回収する
 //! - 主の子を回収したらすぐ返す。残る子孫は PID 1 の終了でカーネルが止めて回収する（pid_namespaces(7)）
 //! - スタブ: `--init` の受け付け・PID 1 の fork・封じ込めへの配線はまだ無い（REPAIR-3。次の本で launch から呼ぶ）
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "launch への配線は #511 の次の本")
-)]
 
+use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
@@ -21,13 +18,26 @@ use crate::sys::{self, SysError};
 const RESCAN: Duration = Duration::from_millis(50);
 
 /// 呼び出しスレッドで `SIGCHLD` をブロック済みであることの証跡。モジュール外から作れない。
-pub(crate) struct ChildSignalBlocked(());
+/// シグナルマスクはスレッドごとなので、`!Send`・`!Sync` にして別スレッドへ渡せなくする。
+#[cfg_attr(
+    not(any(test, feature = "exec-test-support")),
+    allow(dead_code, reason = "launch への配線は #511 の次の本")
+)]
+pub(crate) struct ChildSignalBlocked {
+    _same_thread: PhantomData<*const ()>,
+}
 
 impl ChildSignalBlocked {
     /// `SIGCHLD` をブロックする。失敗したら `Err`（呼び出し側は fork へ進まない。fail-closed）。
+    #[cfg_attr(
+        not(any(test, feature = "exec-test-support")),
+        allow(dead_code, reason = "launch への配線は #511 の次の本")
+    )]
     pub(crate) fn block() -> Result<Self, SysError> {
         sys::block_child_signal()?;
-        Ok(Self(()))
+        Ok(Self {
+            _same_thread: PhantomData,
+        })
     }
 }
 
@@ -64,7 +74,11 @@ pub(crate) struct ReapFailure {
 ///
 /// - 戻り値: 主の子を回収したら [`Reaped`]
 /// - エラー: 期限切れは `Timeout`、`ECHILD` は `NoChild`、ほかは `Sys`。`EINTR` は再試行する
-/// - 前提: `blocked` と同じスレッドで呼ぶ（シグナルマスクはスレッドごと）
+/// - 期限: 回収・再試行の 1 回ごとにも見る（孤児が絶えず終わっても期限を越えない）
+#[cfg_attr(
+    not(any(test, feature = "exec-test-support")),
+    allow(dead_code, reason = "launch への配線は #511 の次の本")
+)]
 pub(crate) fn reap_until_main_exits(
     main: NonZeroU32,
     within: Duration,
@@ -98,6 +112,9 @@ pub(crate) fn reap_until_main_exits(
                 }
                 Err(e) => return Err(fail(ReapFailureKind::Sys(e), others)),
             }
+            if Instant::now() >= deadline {
+                return Err(fail(ReapFailureKind::Timeout, others));
+            }
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -112,6 +129,10 @@ pub(crate) fn reap_until_main_exits(
 }
 
 /// 回収ループの結果の構造化ログ 1 行（REPAIR-4）。書き出し先は呼び出し側が選ぶ（コンテナの stdout / stderr へは書かない）。
+#[cfg_attr(
+    not(any(test, feature = "exec-test-support")),
+    allow(dead_code, reason = "launch への配線は #511 の次の本")
+)]
 pub(crate) fn log_line(result: &Result<Reaped, ReapFailure>) -> String {
     let (outcome, others, elapsed, errno) = match result {
         Ok(r) => ("ok", r.others, r.elapsed, None),
@@ -133,98 +154,31 @@ pub(crate) fn log_line(result: &Result<Reaped, ReapFailure>) -> String {
     )
 }
 
+/// 結合試験 `tests/init_reaper.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。
+/// 呼び出しスレッドを subreaper にして `SIGCHLD` をブロックし、[`reap_until_main_exits`] を呼ぶ。
+/// - 戻り値: 主の子の生の wait status と、ほかに回収した子の数
+/// - エラー: 失敗の [`log_line`]
+#[cfg(feature = "exec-test-support")]
+pub fn reap_as_init_for_test(main: u32, within: Duration) -> Result<(i32, u32), String> {
+    let fail = |e| {
+        log_line(&Err(ReapFailure {
+            kind: ReapFailureKind::Sys(e),
+            others: 0,
+            elapsed: Duration::ZERO,
+        }))
+    };
+    sys::set_child_subreaper(true).map_err(fail)?;
+    let blocked = ChildSignalBlocked::block().map_err(fail)?;
+    let main = NonZeroU32::new(main).ok_or_else(|| fail(SysError::Os(sys::EINVAL)))?;
+    match reap_until_main_exits(main, within, &blocked) {
+        Ok(r) => Ok((r.main_status, r.others)),
+        failed => Err(log_line(&failed)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read as _;
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-
-    const CHILD_ENV: &str = "FANDHE_INIT_REAPER_CHILD";
-
-    /// SUP-8（TASK-165.2・#511）: 孤児のゾンビと主の子を回収し、子が 1 つも残らない。期限切れは `Timeout`、
-    /// 子が居なければ `NoChild`。`waitpid(-1)` は他の試験の子も回収するので、1 試験だけの別プロセスで照合する。
-    #[test]
-    fn sup8_511_reaps_orphan_zombies_until_main_exits() {
-        if std::env::var_os(CHILD_ENV).is_some() {
-            checks_in_isolated_process();
-            return;
-        }
-        let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
-        cmd.args([
-            "--exact",
-            "exec::init_reaper::tests::sup8_511_reaps_orphan_zombies_until_main_exits",
-            "--no-capture",
-            "--test-threads=1",
-        ])
-        .env(CHILD_ENV, "1");
-        let out = crate::test_support::run_bounded(cmd, Duration::from_secs(60))
-            .expect("isolated child exits within 60s");
-        assert!(
-            out.status.success(),
-            "stdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    #[expect(
-        clippy::zombie_processes,
-        reason = "子の回収は試験対象の waitpid(-1) のループが行う"
-    )]
-    fn checks_in_isolated_process() {
-        sys::set_child_subreaper(true).expect("PR_SET_CHILD_SUBREAPER");
-        let blocked = ChildSignalBlocked::block().expect("block SIGCHLD");
-        let me = NonZeroU32::new(std::process::id()).expect("pid");
-        let none = reap_until_main_exits(me, Duration::from_secs(5), &blocked).unwrap_err();
-        assert_eq!((none.kind, none.others), (ReapFailureKind::NoChild, 0));
-
-        // 主の子は、試験が書き端を持つ stdin の EOF まで終わらない。
-        let mut main = Command::new("sh")
-            .args(["-c", "read _; exit 3"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .expect("spawn main");
-        let main_pid = NonZeroU32::new(main.id()).expect("main pid");
-        let main_in = main.stdin.take().expect("main stdin");
-        let timeout =
-            reap_until_main_exits(main_pid, Duration::from_millis(100), &blocked).unwrap_err();
-        assert_eq!(
-            (timeout.kind, timeout.others),
-            (ReapFailureKind::Timeout, 0)
-        );
-
-        // 中間の sh が背景の子を残して終わり、子は subreaper の自分へ再親付けされてゾンビになる。
-        let mut mid = Command::new("sh")
-            .args(["-c", "(exit 5) & echo $!"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn intermediate");
-        let mid_pid = mid.id();
-        let mut printed = String::new();
-        mid.stdout
-            .take()
-            .expect("stdout")
-            .read_to_string(&mut printed)
-            .expect("read orphan pid");
-        let orphan: u32 = printed.trim().parse().expect("orphan pid");
-
-        // 中間と孤児が回収されて /proc から消えたら（ゾンビの間は残る）、主の子を終わらせる。
-        let watcher = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let alive = |p: u32| Path::new(&format!("/proc/{p}")).exists();
-            while (alive(mid_pid) || alive(orphan)) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            drop(main_in);
-        });
-        let reaped = reap_until_main_exits(main_pid, Duration::from_secs(20), &blocked)
-            .expect("main reaped");
-        watcher.join().expect("watcher");
-        assert_eq!((reaped.main_status, reaped.others), (3 << 8, 2));
-        assert_eq!(sys::wait_any_nohang(), Err(SysError::Os(sys::ECHILD)));
-        assert!(!Path::new(&format!("/proc/{orphan}")).exists());
-    }
 
     /// REPAIR-4（#511）: 全経路の結果・回収数・所要時間を 1 行の JSON で出す。
     #[test]

@@ -322,13 +322,58 @@ fn sec4_peer_uid_mismatch_is_recorded_to_the_audit_sink() {
     assert_eq!(rec.container_id().unwrap().as_str(), "audited");
 }
 
+/// 検証済みの同じ uid の相手として 1 接続を処理する。
+fn serve_as_same_uid(server_side: UnixStream, observer: &Arc<ControlObserver>) {
+    let euid = effective_uid().unwrap();
+    serve_connection(
+        server_side,
+        PeerCred {
+            pid: 1,
+            uid: euid,
+            gid: 0,
+        },
+        euid,
+        &SignalSlot::new(),
+        &ServeConfig::default(),
+        observer,
+    );
+}
+
+/// SUP-8・REPAIR-4: 1 バイトも送らずに閉じた接続（孤児の走査の probe）は失敗に数えない。Hello の書き込みが相手の切断で
+/// 失敗する順（先に閉じる）と、Hello の後に閉じる順の両方で照合する。
+#[test]
+fn sup8_5510_silent_close_is_a_probe_not_a_failure() {
+    let observer = Arc::new(ControlObserver::new(None, None));
+    let (client, server_side) = UnixStream::pair().unwrap();
+    drop(client);
+    serve_as_same_uid(server_side, &observer);
+
+    let (mut client, server_side) = UnixStream::pair().unwrap();
+    let serving = std::thread::spawn({
+        let observer = Arc::clone(&observer);
+        move || serve_as_same_uid(server_side, &observer)
+    });
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut hello = [0u8; HEADER_LEN];
+    client.read_exact(&mut hello).unwrap();
+    drop(client);
+    serving.join().unwrap();
+
+    let name = OpName::new("control_signal").unwrap();
+    let counted = observer.recorder().snapshot_op(&name);
+    assert_eq!(counted.map(|s| (s.success(), s.failure())), None);
+}
+
 /// REPAIR-4: 要求の成功・失敗件数とレイテンシが `OpRecorder` に集計される。
 #[test]
 fn repair4_requests_are_counted_with_latency() {
     let euid = effective_uid().unwrap();
     let observer = Arc::new(ControlObserver::new(None, None));
-    // 不正な要求（EOF）は失敗として数える。
-    let (client, server_side) = UnixStream::pair().unwrap();
+    // 不正な要求（ヘッダの途中で EOF）は失敗として数える。
+    let (mut client, server_side) = UnixStream::pair().unwrap();
+    client.write_all(b"F").unwrap();
     drop(client);
     serve_connection(
         server_side,

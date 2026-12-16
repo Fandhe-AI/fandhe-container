@@ -15,7 +15,7 @@ TASK-165.1・#510・SUP-8・SUP-5・SUP-9・CORE-1・SEC-1・PoC-17（発見事�
 | シグナル | `kill` / `stop` は制御チャネルで supervisor へ渡し、supervisor が PID 1 へ送る。転送の層は無い | `crates/supervisor/src/control/target.rs` |
 | 猶予停止 | 明示 stop の意図の記録は済み（#2568）。stop-signal → 猶予 → 最後の手段（既定 SIGKILL）の部品 `stop_with_grace` は済み（#517）。CLI の stop への写像は無い | `crates/supervisor/src/restart.rs`・`crates/cli/src/commands/stop_delete.rs`（#1545） |
 | 再開の判定 | 純粋関数 `evaluate_resume` は済み。呼ぶ側（re-adopt 本体）は無い | `crates/supervisor/src/restart.rs` |
-| 孤児の検知 | 判定の部品 `detect_orphan` は済み（#513）。CLI・supervisor の起動時の走査への配線は #514 | `crates/supervisor/src/init.rs` |
+| 孤児の検知・終了 | 判定 `detect_orphan`（#513）と終了 `terminate_orphan`（#514）は済み。CLI の `stop` が制御チャネルに届かないときに終了を呼ぶ。supervisor の起動時の走査への配線と re-adopt（#5508）は無い | `crates/supervisor/src/init.rs`・`crates/cli/src/commands/stop_delete.rs` |
 | 孤児の間の exec | 拒否を保つ。pidfd の取り直しの方式は判断待ち | `docs/design/exec-without-supervisor.md`（#2688） |
 
 ## 方式を縛るカーネルの事実
@@ -69,6 +69,10 @@ TASK-165.1・#510・SUP-8・SUP-5・SUP-9・CORE-1・SEC-1・PoC-17（発見事�
 | D3 | 孤児の既定ポリシー | 終了。ただし supervisor が居ない間は止めない | 止める契機は、supervisor の起動時の走査か CLI での検知の時点に限る。孤児になっただけでは何もしないので、SUP-5 の稼働継続（`scripts/verify-supervisor-independence.sh` の判定 (d)）を損なわない。SUP-8 の「明示的に終了する」はこの契機で満たす |
 | D3 | 終了の手順 | stop-signal → 猶予 → `cgroup.kill`（#517 の部品を使う。SIGKILL だけにしない） | `cgroup.kill` は記録済みの scope を検証してから書く（記録 pid へ `kill(2)` を送らない。SEC-1）。stop-signal の宛先の同一性は #2688（`docs/design/exec-without-supervisor.md` 案 (iii)）の照合に従い、照合できないときの扱いは #514 の計画で決める |
 | D4 | re-adopt 後の終了の扱い | 終了コードを取れないときだけ異常終了として `evaluate_resume` に渡す | 6.15 以降で終了前に pidfd を開いていれば終了コードを読める（事実 3）。取れたときはその値で通常の分類に乗せる |
+
+決定（#514。照合できないとき）: PID 1 の同一性の証跡（exec-without-supervisor.md 案 (iii)）はまだ無いので、孤児の終了は
+stop-signal と猶予を省き、記録済みの scope の `fc-<id>@<instance>` へ `cgroup.kill` を書いて空を待つ（記録 pid へは送らない）。
+scope の記録が無い孤児は止めずに `FailedPrecondition`。証跡が入れば、照合を通った PID 1 へ `stop_with_grace` で stop-signal を送る。
 
 re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に限って `evaluate_resume` で判定する。PID 1 の同一性の
 証跡は #2688 の判断に従う。spec の SUP-5（孤児化しても稼働は継続する）・SUP-8（再監視下に戻る、または明示的に終了する）
@@ -133,7 +137,7 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 | -- | ----- | ---- | ------ |
 | 1 | #517 | 猶予停止（stop-signal → 猶予 → SIGKILL）。B と独立で、A の上で先に進められる。D3 の終了の手順も使う | supervisor ＋ 試験で 1 本 |
 | 2 | #513 | 孤児の検知（制御ソケットの不在と記録の照合。CLI と supervisor の起動時の走査で判定する） | 1 本 |
-| 3 | #514 | 終了ポリシー（D3 の契機と手順）。re-adopt は #2688 の後の別の本 | 1 本＋re-adopt 1〜2 本 |
+| 3 | #514・#5508 | 終了ポリシー（D3 の契機と手順。#514）。re-adopt は #2688 の判断の後の別の本（#5508） | 1 本＋re-adopt 1〜2 本 |
 | 4 | #511 | B の回収ループ（`--init` の受け付け・PID 1 の fork・封じ込め・回収） | core で 1〜2 本 |
 | 5 | #512 | B のシグナル転送と終了コードの写像（supervisor の分類の更新を含む） | 1 本 |
 | 6 | #515・#518 | 結合試験（孤児化からの終了・re-adopt、猶予停止と restart） | 各 1 本。一部は実機前提 |

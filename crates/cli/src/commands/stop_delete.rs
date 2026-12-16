@@ -64,6 +64,7 @@ use fandhe_container_supervisor::control::{
     CancelOutcome, PendingRestartCanceller, production_restart_canceller, production_signaler,
     production_stop_signaler,
 };
+use fandhe_container_supervisor::init::{OrphanTermination, terminate_orphan};
 use fandhe_container_supervisor::logs::{CONTAINER_LOG_LOCK_WAIT, CONTAINER_LOG_REMOVE_TIMEOUT};
 use fandhe_container_supervisor::supervisor_log::{
     SUPERVISOR_LOG_REMOVE_TIMEOUT, run_log_removal_bounded,
@@ -267,11 +268,36 @@ pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
         canceller.as_ref(),
         &req,
         &KillTimeout::default(),
-    );
+    )
+    .or_else(|e| stop_orphan_after(rt.store.as_ref(), req.id(), e));
     export_ops(&rt.recorder, std::env::var_os(OP_LOG_ENV).as_deref());
     match result {
         Ok(_) => CliExit::Success,
         Err(e) => CliExit::Runtime(e),
+    }
+}
+
+/// supervisor に届かなかった stop（`UNAVAILABLE`）で、孤児なら終わらせる（D3 の既定ポリシー。SUP-8）。
+///
+/// 止め方と拒否の条件は supervisor の `init::terminate_orphan`（猶予なしの `cgroup.kill`。記録の pid へは送らない）。
+/// 孤児でなければ元の `err` を返し、判定・終了の失敗はそのエラーを返す（不在と決められなければ止めない）。
+/// 制御チャネルが使えたときは呼ばないので、生きている supervisor に要求なしの接続を送るのは競合の窓だけ。
+fn stop_orphan_after(
+    store: &dyn StateStore,
+    id: &ContainerId,
+    err: OciRuntimeError,
+) -> Result<(), OciRuntimeError> {
+    if err.code() != ErrorCode::Unavailable {
+        return Err(err);
+    }
+    let Some(root) = store.host_state_root() else {
+        return Err(err);
+    };
+    let deadline = Instant::now() + KillTimeout::default().get();
+    match terminate_orphan(store, root, id, deadline) {
+        Ok(OrphanTermination::Terminated { .. }) => Ok(()),
+        Ok(_) => Err(err),
+        Err(e) => Err(OciRuntimeError::from_trait_error(LifecycleOp::Kill, e)),
     }
 }
 

@@ -345,8 +345,8 @@ pub(crate) enum ListenerProbe {
 /// - 戻り値: 不在と言えるのは `ENOENT`・`ECONNREFUSED` が再試行の窓の終わりまで続いたときの `Absent` だけ
 /// - エラー: 期限切れは `Timeout`、別 uid の相手は `PermissionDenied`。状態ディレクトリの検証・それ以外の OS エラー・
 ///   資格情報の取得の失敗も `Err`（不在と決めない。fail-closed）。非 Linux は `Unimplemented`
-/// - 副作用: 相手の supervisor は要求の無い接続を `Malformed` の拒否としてログと失敗数に数える。今は呼び出し元が無く、
-///   CLI・起動時の走査へ配線するとき（#514）に扱いを決める
+/// - 副作用: 相手の supervisor は要求の無い接続を `Malformed` の拒否としてログと失敗数に数える。呼び出し元（CLI の `stop`）は
+///   制御チャネルに届かなかったときだけ呼ぶので、生きている相手に当たるのは競合の窓だけ
 pub(crate) fn probe_listener(
     state_root: &std::path::Path,
     id: &ContainerId,

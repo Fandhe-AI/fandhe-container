@@ -19,6 +19,7 @@
 # - 期限（DEADLINE 秒）を超えたものは止まった件数に数え、表と JSON を出して 1。非 0 の終了・start と state の失敗・
 #   10 件そろわないときは表を出さずに 1（0 件で緑にしない）
 # - 前提は fio_bind_compare.sh と同じ（加えて node・npm）。欠ければ 3。AppArmor の緩和は呼び出し側
+# - Docker の版（docker_latest.sh versions。Engine・containerd・runc・storage driver）を表と JSON に出す。取れなければ 3
 # 使い方: npm_ci_compare.sh <cli-dir> <work-dir>（存在しない絶対パス） <out-dir>（result.json・summary.md）
 # 内部用: npm_ci_compare.sh --fandhe-all <work-dir> <回> <copy|overlay>（委譲スコープの中で 10 件を測る）
 # 終了コード: 0 成功 / 1 計測の失敗・止まったものあり / 2 使い方の誤り / 3 前提の欠如 / 4 後始末の失敗（143 は中断）
@@ -322,6 +323,7 @@ done
 npm_cli="$(readlink -f "$(command -v npm)")"
 [ "$(basename "${npm_cli}")" = npm-cli.js ] || die precondition "npm must resolve to npm/bin/npm-cli.js" 3
 lim "${CLI_TIMEOUT}" docker info >/dev/null 2>&1 || die precondition "docker daemon is not reachable" 3
+docker_versions="$("${SCRIPTS}/bench/docker_latest.sh" versions)" || die precondition "docker versions" 3
 sudo -n true 2>/dev/null || die precondition "passwordless sudo (for the resource sampler)" 3
 
 # image の tag・コンテナ名は実行ごとに一意にし、同じ daemon の他の資源に触れない
@@ -492,8 +494,10 @@ case "${PATHS}" in copy*) fandhe_json="$(agg fandhe)" ;; esac
 case "${PATHS}" in *overlay) overlay_json="$(agg overlay)" lower="$(cat "${work}/overlay.lower")" ;; esac
 jq -n --argjson docker "${docker_json}" --argjson fandhe "${fandhe_json}" --argjson overlay "${overlay_json}" \
   --argjson count "${COUNT}" --argjson deadline "${DEADLINE}" --arg node "$(node --version)" --arg npm "$(npm --version)" \
+  --argjson docker_versions "${docker_versions}" \
   --arg paths "${PATHS}" --arg id_model "${id_model}" --arg lower "${lower}" '{
-    node: $node, npm: $npm, count: $count, deadline_seconds: $deadline, rootfs_paths: ($paths | split(" ")),
+    node: $node, npm: $npm, docker_versions: $docker_versions, count: $count, deadline_seconds: $deadline,
+    rootfs_paths: ($paths | split(" ")),
     id_model: $id_model, docker: $docker, fandhe: $fandhe, fandhe_overlay: $overlay,
     overlay_lower: (if $lower == "" then null else $lower end)} | with_entries(select(.value != null))' \
   >"${out}/result.json"
@@ -506,7 +510,9 @@ jq -r 'def r: if . == null then "-" else . * 100 | round / 100 end;
   "## npm ci in \(.count) containers at once: fandhe vs Docker", "",
   "Reference values on a CI virtual machine (GitHub-hosted ubuntu runner); no pass/fail. Median of \(.docker.runs | length) runs",
   "(Docker first, then each fandhe root filesystem path, each run). node \(.node), npm \(.npm); express 4.22.3",
-  "(73 packages, lockfile), `npm ci --ignore-scripts` with a per-container cache. Rootless ID model: \(.id_model).", "",
+  "(73 packages, lockfile), `npm ci --ignore-scripts` with a per-container cache. Rootless ID model: \(.id_model).",
+  "Docker Engine \(.docker_versions.engine) (containerd \(.docker_versions.containerd), runc \(.docker_versions.runc),",
+  "storage driver \(.docker_versions.storage_driver)).", "",
   "| | Docker | " + ($sides | map("fandhe (\(.[1])) | fandhe (\(.[1])) / Docker |") | join(" ")),
   "| ---- | ---- |" + ($sides | map(" ---- | ---- |") | join("")),
   row("total_seconds"; "All containers done (s)"), row("memory_peak_mib"; "Memory peak (MiB)"),

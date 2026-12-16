@@ -1133,7 +1133,16 @@ impl StateStore for FileStateStore {
     }
 
     fn update(&self, req: &UpdateStateRequest) -> Result<StateRecord, TraitError> {
-        let mut guard = self.lock()?;
+        self.update_until(req, Instant::now() + STATE_LOCK_TIMEOUT)
+    }
+
+    /// ロックの待ちだけを `deadline`（既定の上限 [`STATE_LOCK_TIMEOUT`] のうち早い方）で打ち切る。取った後は `update` と同じ。
+    fn update_until(
+        &self,
+        req: &UpdateStateRequest,
+        deadline: Instant,
+    ) -> Result<StateRecord, TraitError> {
+        let mut guard = self.lock_until(deadline.min(Instant::now() + STATE_LOCK_TIMEOUT))?;
         let existing = self
             .read_record(req.id())?
             .ok_or_else(|| err(ErrorCode::NotFound, "container state not found"))?;
@@ -1233,7 +1242,16 @@ impl StateStore for FileStateStore {
     }
 
     fn get(&self, req: &GetStateRequest) -> Result<StateRecord, TraitError> {
-        let _guard = self.lock()?;
+        self.get_until(req, Instant::now() + STATE_LOCK_TIMEOUT)
+    }
+
+    /// ロックの待ちだけを `deadline`（既定の上限 [`STATE_LOCK_TIMEOUT`] のうち早い方）で打ち切る。
+    fn get_until(
+        &self,
+        req: &GetStateRequest,
+        deadline: Instant,
+    ) -> Result<StateRecord, TraitError> {
+        let _guard = self.lock_until(deadline.min(Instant::now() + STATE_LOCK_TIMEOUT))?;
         self.read_record(req.id())?
             .ok_or_else(|| err(ErrorCode::NotFound, "container state not found"))
     }
@@ -6329,6 +6347,38 @@ mod tests {
             .delete_until(&req, Instant::now() + Duration::from_secs(30))
             .unwrap();
         assert!(!t.path().join("a").exists());
+    }
+
+    /// REPAIR-5: `get_until`・`update_until` はロック待ちを呼び出し元の期限（既定の 5 秒より短い 300 ms）で打ち切り、
+    /// 記録を変えずに `Timeout`。ロックが空いていれば期限が過ぎていても読み書きする。
+    #[test]
+    fn repair5_5510_get_and_update_until_bound_the_lock_wait() {
+        let t = TmpDir::new("get-update-until");
+        let store = t.open();
+        let rec = create(&store, "a");
+        let get = GetStateRequest::new(cid("a"));
+        let update = UpdateStateRequest::new(rec.status().clone(), rec.revision());
+        let held = store.process_lock.lock().unwrap();
+        for i in 0..2 {
+            let started = Instant::now();
+            let deadline = started + Duration::from_millis(300);
+            let e = if i == 0 {
+                store.get_until(&get, deadline).unwrap_err()
+            } else {
+                store.update_until(&update, deadline).unwrap_err()
+            };
+            let elapsed = started.elapsed();
+            assert_eq!(e.message(), "timed out waiting for the state lock");
+            assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        }
+        drop(held);
+        assert_eq!(
+            store.get_until(&get, Instant::now()).unwrap().revision(),
+            rec.revision()
+        );
+        let updated = store.update_until(&update, Instant::now()).unwrap();
+        assert_ne!(updated.revision(), rec.revision());
     }
 
     /// REPAIR-5: `list_until` はロック待ちを呼び出し元の期限（既定の 5 秒より短い 300 ms）で打ち切り、

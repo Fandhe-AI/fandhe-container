@@ -107,6 +107,32 @@ pub trait StateStore: Send + Sync {
     /// 対応: OCI-5・CRI-7。
     fn list(&self, req: &ListStateRequest) -> Result<StateList, TraitError>;
 
+    /// [`StateStore::get`] の状態ロックの待ちを、呼び出し元の絶対期限で打ち切るもの（REPAIR-5）。
+    ///
+    /// 期限までにロックを取れなければ [`ErrorCode::Timeout`] を返す実装が望ましい。既定の実装は期限を見ずに
+    /// [`StateStore::get`] へ委譲する（期限を尊重するのは `FileStateStore` など個別に上書きした実装だけ）。
+    fn get_until(
+        &self,
+        req: &GetStateRequest,
+        deadline: std::time::Instant,
+    ) -> Result<StateRecord, TraitError> {
+        let _ = deadline;
+        self.get(req)
+    }
+
+    /// [`StateStore::update`] の状態ロックの待ちを、呼び出し元の絶対期限で打ち切るもの（REPAIR-5）。
+    ///
+    /// 期限までにロックを取れなければ記録を変えずに [`ErrorCode::Timeout`] を返す実装が望ましい。ロックを取った後は
+    /// 期限を見ずに `update` と同じく更新する。既定の実装は期限を見ずに [`StateStore::update`] へ委譲する。
+    fn update_until(
+        &self,
+        req: &UpdateStateRequest,
+        deadline: std::time::Instant,
+    ) -> Result<StateRecord, TraitError> {
+        let _ = deadline;
+        self.update(req)
+    }
+
     /// [`StateStore::list`] に、呼び出し元の絶対期限を渡すもの（REPAIR-5）。
     ///
     /// 期限までにロックを取れない、または記録の読み取り中・読み終えた後に期限が過ぎていた場合は

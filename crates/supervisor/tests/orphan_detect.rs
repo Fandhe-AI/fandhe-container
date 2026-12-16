@@ -20,11 +20,23 @@ use fandhe_container_supervisor::control::listener::{ControlListener, effective_
 use fandhe_container_supervisor::init::{OrphanCheck, detect_orphan};
 use fandhe_container_supervisor::state::{SupervisedState, open_default_store};
 
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
 const ENV_ROOT: &str = "FANDHE_SUP_ORPHAN_ROOT";
 const ID: &str = "orphan";
 const READY: &str = "listener-ready";
 /// 待ちの上限（role の起動・検知の接続）。
 const LIMIT: Duration = Duration::from_secs(10);
+
+/// supervisor 役の子。途中の panic でも drop で kill して期限つきで回収する。
+struct Role(std::process::Child);
+
+impl Drop for Role {
+    fn drop(&mut self) {
+        reap::reap_on_drop(&mut self.0);
+    }
+}
 
 /// 0700 の一時ルート（drop で削除）。
 struct TempRoot(PathBuf);
@@ -161,15 +173,17 @@ fn sup8_513_killed_supervisor_is_detected_as_orphan() {
     store.create(&req).unwrap();
     assert_eq!(detect(&store, &root.0), OrphanCheck::NotSupervised);
 
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "child_supervisor_role", "--test-threads=1"])
-        .env(ENV_ROOT, &root.0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let pid = NonZeroU32::new(child.id()).unwrap();
+    let mut role = Role(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child_supervisor_role", "--test-threads=1"])
+            .env(ENV_ROOT, &root.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = NonZeroU32::new(role.0.id()).unwrap();
     wait_for(&root.0.join(READY));
     let mut state = SupervisedState::attach(Arc::clone(&store), id.clone()).unwrap();
     state
@@ -177,8 +191,7 @@ fn sup8_513_killed_supervisor_is_detected_as_orphan() {
         .unwrap();
     assert_eq!(detect(&store, &root.0), OrphanCheck::Supervised);
 
-    child.kill().unwrap();
-    child.wait().unwrap();
+    reap::reap(&mut role.0, reap::reap_within()).unwrap();
     // SIGKILL では listener の drop が走らず、ソケットの残骸が残る（空振りの合格を防ぐ）。
     assert!(root.0.join(ID).join("supervisor.sock").exists());
     assert_eq!(

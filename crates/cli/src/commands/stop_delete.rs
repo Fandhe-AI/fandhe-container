@@ -64,6 +64,7 @@ use fandhe_container_supervisor::control::{
     CancelOutcome, PendingRestartCanceller, production_restart_canceller, production_signaler,
     production_stop_signaler,
 };
+use fandhe_container_supervisor::init::{OrphanTermination, terminate_orphan};
 use fandhe_container_supervisor::logs::{CONTAINER_LOG_LOCK_WAIT, CONTAINER_LOG_REMOVE_TIMEOUT};
 use fandhe_container_supervisor::supervisor_log::{
     SUPERVISOR_LOG_REMOVE_TIMEOUT, run_log_removal_bounded,
@@ -128,6 +129,7 @@ pub(super) fn stop_container(
 ///   拒否する）の前に、supervisor の制御チャネルへ保留中の再起動の取り消しを依頼する。取り消せたら成功。
 ///   届く supervisor が無ければ core の `kill` に任せて `container is not running` で失敗する。取り消しの時点で新しい
 ///   プロセスが動いていたら、期限内に記録を読み直して通常の stop をやり直す。
+/// - supervisor に届かなかったとき（`UNAVAILABLE`、または取り消しの相手が居ない）は [`stop_orphan_after`] で孤児を終わらせる。
 pub(super) fn stop_or_cancel_restart(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -136,13 +138,17 @@ pub(super) fn stop_or_cancel_restart(
     req: &KillRequest,
     timeout: &KillTimeout,
 ) -> Result<(), OciRuntimeError> {
+    let started = Instant::now();
+    let orphan =
+        |e, no_supervisor| stop_orphan_after(store, recorder, req.id(), e, no_supervisor, started);
     let stopped = store
         .get(&GetStateRequest::new(req.id().clone()))
         .is_ok_and(|rec| rec.status().state() == ContainerState::Stopped);
     if !stopped {
-        return stop_container(store, recorder, signaler, req, timeout).map(drop);
+        return stop_container(store, recorder, signaler, req, timeout)
+            .map(drop)
+            .or_else(|e| orphan(e, false));
     }
-    let started = Instant::now();
     let deadline = started + timeout.get();
     match cancel_until(store, canceller, req.id(), deadline) {
         // 取り消せた、または取り消しの試行自体が失敗した: ここで終わる。op `kill` として記録する。
@@ -154,10 +160,14 @@ pub(super) fn stop_or_cancel_restart(
             record_kill(recorder, false, started);
             Err(OciRuntimeError::from_trait_error(LifecycleOp::Kill, e))
         }
-        // 届く supervisor が無い、または新しいプロセスが動いている: 通常の stop へ。
-        Ok(CancelFlow::Fallback) => {
-            stop_container(store, recorder, signaler, req, timeout).map(drop)
-        }
+        // 新しいプロセスが動いている: 通常の stop へ。
+        Ok(CancelFlow::Fallback) => stop_container(store, recorder, signaler, req, timeout)
+            .map(drop)
+            .or_else(|e| orphan(e, false)),
+        // 届く supervisor が無い: 通常の stop（`Stopped` は拒否される）の後、孤児なら終わらせる。
+        Ok(CancelFlow::NoSupervisor) => stop_container(store, recorder, signaler, req, timeout)
+            .map(drop)
+            .or_else(|e| orphan(e, true)),
     }
 }
 
@@ -165,8 +175,10 @@ pub(super) fn stop_or_cancel_restart(
 enum CancelFlow {
     /// 保留中の再起動を取り消した。
     Cancelled,
-    /// 取り消せない（届く supervisor が無い・記録が `Stopped` でなくなった）。通常の `kill` へ進む。
+    /// 記録が `Stopped` でなくなった。通常の `kill` へ進む。
     Fallback,
+    /// 届く supervisor が無い。通常の `kill` の後、孤児かを判定する。
+    NoSupervisor,
 }
 
 /// op `kill` の結果を記録する（記録できなくても stop の結果は変えない）。
@@ -207,7 +219,7 @@ fn cancel_until(
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            _ => return Ok(CancelFlow::Fallback),
+            _ => return Ok(CancelFlow::NoSupervisor),
         }
     }
 }
@@ -272,6 +284,37 @@ pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
     match result {
         Ok(_) => CliExit::Success,
         Err(e) => CliExit::Runtime(e),
+    }
+}
+
+/// supervisor に届かなかった stop（`UNAVAILABLE`、または `no_supervisor`）で、孤児なら終わらせる（D3 の既定ポリシー。SUP-8）。
+///
+/// 止め方と拒否の条件は supervisor の `init::terminate_orphan`（猶予なしの `cgroup.kill`。記録の pid へは送らない）。
+/// 孤児でなければ元の `err` を返し、判定・終了の失敗はそのエラーを返す（不在と決められなければ止めない）。
+/// 終わらせたら op `kill` の成功を記録する。制御チャネルが使えたときは呼ばないので、生きている supervisor に要求なしの
+/// 接続を送るのは競合の窓だけ。
+fn stop_orphan_after(
+    store: &dyn StateStore,
+    recorder: &OpRecorder,
+    id: &ContainerId,
+    err: OciRuntimeError,
+    no_supervisor: bool,
+    started: Instant,
+) -> Result<(), OciRuntimeError> {
+    if !no_supervisor && err.code() != ErrorCode::Unavailable {
+        return Err(err);
+    }
+    let Some(root) = store.host_state_root() else {
+        return Err(err);
+    };
+    let deadline = Instant::now() + KillTimeout::default().get();
+    match terminate_orphan(store, root, id, deadline) {
+        Ok(OrphanTermination::Terminated { .. }) => {
+            record_kill(recorder, true, started);
+            Ok(())
+        }
+        Ok(_) => Err(err),
+        Err(e) => Err(OciRuntimeError::from_trait_error(LifecycleOp::Kill, e)),
     }
 }
 

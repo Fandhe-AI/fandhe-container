@@ -22,7 +22,6 @@
 use fandhe_container_core::traits::{CgroupPlacement, ContainerId, ErrorCode, TraitError};
 
 /// kill-all で cgroup が空になるのを待つ上限（REPAIR-5）。
-#[cfg(target_os = "linux")]
 const KILL_ALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 記録した配置のコンテナ cgroup を kill-all し、結果を構造化ログに 1 行出す（失敗も `Err` で返す）。
@@ -47,7 +46,7 @@ pub(crate) fn kill_remaining(
         emit(&kill_all_line("no_cgroup", Some(0), None));
         return Ok(());
     };
-    match kill_all(id, placement) {
+    match kill_all(id, placement, std::time::Instant::now() + KILL_ALL_LIMIT) {
         Ok((outcome, killed)) => {
             emit(&kill_all_line(outcome, killed, None));
             Ok(())
@@ -59,13 +58,15 @@ pub(crate) fn kill_remaining(
     }
 }
 
+/// 記録した配置のコンテナ cgroup を `cgroup.kill` で止め、`deadline` まで空を待つ。戻り値は結果の固定語彙と止めた件数。
+/// 孤児の終了（`crate::init`）も使う。
 #[cfg(target_os = "linux")]
-fn kill_all(
+pub(crate) fn kill_all(
     id: &ContainerId,
     placement: &CgroupPlacement,
+    deadline: std::time::Instant,
 ) -> Result<(&'static str, Option<u32>), TraitError> {
     use fandhe_container_core::cgroups::{RecordedCgroupOutcome, kill_all_in_recorded};
-    let deadline = std::time::Instant::now() + KILL_ALL_LIMIT;
     let report = kill_all_in_recorded(id, placement, deadline).map_err(|e| {
         TraitError::new(
             e.code,
@@ -80,11 +81,12 @@ fn kill_all(
     Ok((outcome, report.killed))
 }
 
-/// pid の共有は Linux だけ（core の `shares_pod_pid_namespace` は他 OS で常に偽）。
+/// cgroup v2 は Linux だけ（pid の共有も core の `shares_pod_pid_namespace` が他 OS で常に偽）。
 #[cfg(not(target_os = "linux"))]
-fn kill_all(
+pub(crate) fn kill_all(
     _id: &ContainerId,
     _placement: &CgroupPlacement,
+    _deadline: std::time::Instant,
 ) -> Result<(&'static str, Option<u32>), TraitError> {
     Err(TraitError::new(
         ErrorCode::Unimplemented,

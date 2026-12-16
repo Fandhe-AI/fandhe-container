@@ -29,8 +29,8 @@ use fandhe_container_core::oci_runtime::{
 };
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
-    ContainerId, ContainerStatus, GetStateRequest, Signal, StartRequest, StateStore, TraitError,
-    UpdateStateRequest,
+    CgroupScope, ContainerId, ContainerState, ContainerStatus, ExplicitStop, GetStateRequest,
+    Signal, StartRequest, StateStore, SupervisionState, TraitError, UpdateStateRequest,
 };
 use fandhe_container_supervisor::control::listener::{ControlListener, effective_uid};
 use fandhe_container_supervisor::control::observe::ControlObserver;
@@ -537,6 +537,91 @@ fn sec1_err2_stop_without_supervisor_is_unavailable_and_does_not_kill() {
         )
     );
     assert!(alive, "stop must not fall back to kill(2)");
+}
+
+/// 記録に supervisor の pid（`supervisor_pid`。自 pid）と、あれば cgroup の scope を書き、制御ソケットの残骸を置く
+/// （supervisor が SIGKILL された孤児に相当。SUP-8）。
+fn orphan(env: &Env, scope: Option<&str>) {
+    let store = open_store(env);
+    let rec = store.get(&GetStateRequest::new(env.id.clone())).unwrap();
+    let mut req = UpdateStateRequest::new(rec.status().clone(), rec.revision()).with_supervision(
+        SupervisionState::new(NonZeroU32::new(std::process::id()), None, 0),
+    );
+    if let Some(scope) = scope {
+        req = req.with_cgroup_scope(CgroupScope::new(scope).unwrap());
+    }
+    store.update(&req).unwrap();
+    let sock = env.root.join(env.id.as_str()).join("supervisor.sock");
+    drop(std::os::unix::net::UnixListener::bind(sock).unwrap());
+}
+
+/// SUP-8・SUP-9・CLI-1: 孤児の stop は記録済みの scope で終わらせて成功し、記録を明示 stop 済みの `Stopped`（監視者なし）
+/// にする。scope が無いのはプロセスが居ないことの証跡（cgroup v2 は空でないと消せない）。
+#[test]
+fn sup8_514_stop_terminates_orphan_and_records_stopped() {
+    let env = running_container("stoporphan", 4242);
+    orphan(&env, Some("/fc-cli-it-absent.slice/none.scope"));
+    let (code, out, err) = stop(&env);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    let rec = open_store(&env)
+        .get(&GetStateRequest::new(env.id.clone()))
+        .unwrap();
+    assert_eq!(rec.status().state(), ContainerState::Stopped);
+    assert_eq!(rec.status().exit_code(), None);
+    assert_eq!(rec.supervisor_pid(), None);
+    assert_eq!(rec.explicit_stop(), ExplicitStop::Recorded);
+}
+
+/// SUP-8・SUP-9: バックオフ中に supervisor が落ちた `Stopped` の孤児も、取り消しの相手が居ないので終わらせて成功し、
+/// 終了コードを保ったまま明示 stop を記録する（`container is not running` で止まらない）。
+#[test]
+fn sup8_514_stop_terminates_stopped_orphan_in_backoff() {
+    let env = running_container("stopbackofforphan", 4242);
+    let store = open_store(&env);
+    let rec = store.get(&GetStateRequest::new(env.id.clone())).unwrap();
+    store
+        .update(&UpdateStateRequest::new(
+            ContainerStatus::stopped(env.id.clone(), Some(3)),
+            rec.revision(),
+        ))
+        .unwrap();
+    orphan(&env, Some("/fc-cli-it-absent.slice/none.scope"));
+    let (code, out, err) = stop(&env);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    let rec = store.get(&GetStateRequest::new(env.id.clone())).unwrap();
+    assert_eq!(rec.status().state(), ContainerState::Stopped);
+    assert_eq!(rec.status().exit_code(), Some(3));
+    assert_eq!(rec.supervisor_pid(), None);
+    assert_eq!(rec.explicit_stop(), ExplicitStop::Recorded);
+}
+
+/// SUP-8・SEC-1・ERR-2: scope の記録が無い孤児は止めずに FAILED_PRECONDITION（5）。記録の pid へ kill(2) で縮退しない。
+#[test]
+fn sup8_sec1_514_stop_orphan_without_scope_fails_closed() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let env = running_container("stoporphannoscope", child.id());
+    orphan(&env, None);
+    let (code, _out, err) = stop(&env);
+    let alive = child.try_wait().unwrap().is_none();
+    if let Err(e) = reap::reap(&mut child, reap::reap_within()) {
+        panic!("{e}");
+    }
+    assert_eq!(code, 5);
+    assert_eq!(
+        err,
+        err_line(
+            "FAILED_PRECONDITION",
+            "the orphaned container has no recorded cgroup to stop"
+        )
+    );
+    assert!(alive, "stop must not fall back to kill(2)");
+    let rec = open_store(&env)
+        .get(&GetStateRequest::new(env.id.clone()))
+        .unwrap();
+    assert_eq!(rec.status().state(), ContainerState::Running);
 }
 
 /// SEC-1・ERR-2: pid 不一致は FAILED_PRECONDITION（5）で、シグナルは送られない。

@@ -1,17 +1,18 @@
-//! 孤児コンテナの検知（SUP-8・TASK-165.4）。
+//! 孤児コンテナの検知と終了（SUP-8・TASK-165.4・TASK-165.5）。
 //!
 //! 孤児は「記録に `supervisor_pid` が残っているのに、制御ソケットに listen 側が居ない」コンテナ。supervisor は正常に
 //! 終わるとき `supervisor_pid` を `None` に戻すので、残っていれば異常終了（SIGKILL 等）したと分かる。
 //! 記録の pid へはシグナルを送らず、生存の判定にも使わない（pid 再利用。SEC-1）。
-//! コンテナのプロセスが残っているかは見ない。終了の手順（#514）が記録済みの scope で確かめる。
-//! 方式と既定のポリシーは `docs/design/init-mechanism.md`（D3）。
+//! 既定のポリシーは終了で、止めるのは呼び出し元が明示したときだけ（[`terminate_orphan`]。孤児になっただけでは止めない）。
+//! re-adopt は PID 1 の同一性の証跡が要り、まだ無い。方式とポリシーは `docs/design/init-mechanism.md`（D3）。
 
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::traits::{
-    ContainerId, ErrorCode, GetStateRequest, StateRecord, StateStore, TraitError,
+    ContainerId, ContainerState, ContainerStatus, ErrorCode, ExplicitStop, GetStateRequest,
+    StateRecord, StateStore, SupervisionState, TraitError, UpdateStateRequest,
 };
 
 use crate::control::client::ListenerProbe;
@@ -45,41 +46,130 @@ pub fn detect_orphan(
     deadline: Instant,
 ) -> Result<OrphanCheck, TraitError> {
     let started = Instant::now();
-    let result = detect(store, state_root, id, deadline);
-    // 満杯・書き込み失敗でも判定は返す（ログの欠落は許す。REPAIR-5）。
-    let _ = crate::stderr_sink::stderr().emit(log_line(&result, started.elapsed()).into_bytes());
+    let result = detect(store, state_root, id, deadline).map(|(check, _)| check);
+    let outcome = result.as_ref().map(|c| check_word(*c));
+    emit(&log_line("detect_orphan", outcome, started.elapsed()));
     result
 }
 
+/// [`terminate_orphan`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OrphanTermination {
+    /// 孤児ではなかった（判定をそのまま返す）。何も止めず、記録も変えない。
+    NotOrphaned(OrphanCheck),
+    /// 記録済みの scope のコンテナ cgroup を空にし、記録を明示 stop 済みの `Stopped`（`supervisor_pid` なし）にした。
+    Terminated {
+        /// `cgroup.kill` の直前にコンテナ cgroup に居たプロセスの数（無い・空なら 0。読めなければ `None`）。
+        killed: Option<u32>,
+    },
+}
+
+/// コンテナ `id` が孤児なら終わらせる（D3 の既定ポリシー。CLI の `stop` などの明示の契機から呼ぶ。SUP-8）。
+///
+/// - 手順: [`detect_orphan`] と同じ判定 → 記録済みの scope の `fc-<id>@<instance>` へ `cgroup.kill` → 空を待つ → 記録を `Stopped`
+/// - 明示 stop として記録する（`ExplicitStop::Recorded`。unless-stopped で再開させない。SUP-9）
+/// - stop-signal と猶予は省く。PID 1 の同一性の証跡（`docs/design/exec-without-supervisor.md` 案 (iii)）が無く、宛先を
+///   確かめられないため。記録の pid へ `kill(2)` は送らない（SEC-1）。止めるのは検証済みの cgroup の中だけ
+/// - エラー: 判定のエラーはそのまま。scope の記録が無ければ `FailedPrecondition`（プロセスが居ないと確かめられない）。
+///   kill・待ちの失敗（`cgroup.kill` の無いカーネルは `Unimplemented`、期限切れは `Timeout`）は記録を変えずに返す。
+///   止めた後に記録が書き換わっていたら `FailedPrecondition`。終了コードは分からないので記録しない
+/// - 副作用: 結果と所要時間を 1 行 1 JSON で stderr へ出す（REPAIR-4）
+pub fn terminate_orphan(
+    store: &dyn StateStore,
+    state_root: &Path,
+    id: &ContainerId,
+    deadline: Instant,
+) -> Result<OrphanTermination, TraitError> {
+    let started = Instant::now();
+    let result = terminate(store, state_root, id, deadline);
+    let outcome = result.as_ref().map(|t| match t {
+        OrphanTermination::NotOrphaned(c) => check_word(*c),
+        OrphanTermination::Terminated { .. } => "terminated",
+    });
+    emit(&log_line("terminate_orphan", outcome, started.elapsed()));
+    result
+}
+
+fn terminate(
+    store: &dyn StateStore,
+    state_root: &Path,
+    id: &ContainerId,
+    deadline: Instant,
+) -> Result<OrphanTermination, TraitError> {
+    let (check, record) = detect(store, state_root, id, deadline)?;
+    if !matches!(check, OrphanCheck::Orphaned { .. }) {
+        return Ok(OrphanTermination::NotOrphaned(check));
+    }
+    let placement = record.cgroup().ok_or_else(|| {
+        TraitError::new(
+            ErrorCode::FailedPrecondition,
+            "the orphaned container has no recorded cgroup to stop",
+        )
+    })?;
+    let (_, killed) = crate::pid_share::kill_all(id, placement, deadline)?;
+    store.update(&stopped_request(&record))?;
+    Ok(OrphanTermination::Terminated { killed })
+}
+
+/// 止めた孤児の記録の更新。`Stopped` 済みならその状態（終了コード）を保ち、監視者を外して明示 stop を残す。
+fn stopped_request(record: &StateRecord) -> UpdateStateRequest {
+    let status = record.status();
+    let next = if status.state() == ContainerState::Stopped {
+        status.clone()
+    } else {
+        ContainerStatus::stopped(status.id().clone(), None)
+    };
+    UpdateStateRequest::new(next, record.revision())
+        .with_supervision(SupervisionState::new(
+            None,
+            record.health(),
+            record.restart_count(),
+        ))
+        .with_explicit_stop(ExplicitStop::Recorded)
+}
+
+/// 判定。`Orphaned` のときの記録は接続の後に読み直したもの（終了の更新の CAS に使う）。
 fn detect(
     store: &dyn StateStore,
     state_root: &Path,
     id: &ContainerId,
     deadline: Instant,
-) -> Result<OrphanCheck, TraitError> {
+) -> Result<(OrphanCheck, StateRecord), TraitError> {
     let before = store.get(&GetStateRequest::new(id.clone()))?;
     if before.supervisor_pid().is_none() {
-        return Ok(OrphanCheck::NotSupervised);
+        return Ok((OrphanCheck::NotSupervised, before));
     }
     match crate::control::client::probe_listener(state_root, id, deadline)? {
-        ListenerProbe::Present => Ok(OrphanCheck::Supervised),
+        ListenerProbe::Present => Ok((OrphanCheck::Supervised, before)),
         ListenerProbe::Absent => {
             let after = store.get(&GetStateRequest::new(id.clone()))?;
-            settle_absent(&before, &after)
+            Ok((settle_absent(&before, &after)?, after))
         }
     }
 }
 
-/// 判定 1 件の構造化ログ（値は固定語彙と数値だけ。id・pid は出さない）。
-fn log_line(result: &Result<OrphanCheck, TraitError>, elapsed: Duration) -> String {
-    let (outcome, code) = match result {
-        Ok(OrphanCheck::NotSupervised) => ("not_supervised", ""),
-        Ok(OrphanCheck::Supervised) => ("supervised", ""),
-        Ok(OrphanCheck::Orphaned { .. }) => ("orphaned", ""),
+fn check_word(check: OrphanCheck) -> &'static str {
+    match check {
+        OrphanCheck::NotSupervised => "not_supervised",
+        OrphanCheck::Supervised => "supervised",
+        OrphanCheck::Orphaned { .. } => "orphaned",
+    }
+}
+
+/// 満杯・書き込み失敗でも結果は返す（ログの欠落は許す。REPAIR-5）。
+fn emit(line: &str) {
+    let _ = crate::stderr_sink::stderr().emit(line.as_bytes().to_vec());
+}
+
+/// 1 件の構造化ログ（値は固定語彙と数値だけ。id・pid は出さない）。
+fn log_line(operation: &str, outcome: Result<&str, &TraitError>, elapsed: Duration) -> String {
+    let (outcome, code) = match outcome {
+        Ok(word) => (word, ""),
         Err(e) => ("error", e.code().as_str()),
     };
     format!(
-        "{{\"component\":\"supervisor.init\",\"operation\":\"detect_orphan\",\"result\":\"{outcome}\",\"code\":\"{code}\",\"elapsed_us\":{}}}\n",
+        "{{\"component\":\"supervisor.init\",\"operation\":\"{operation}\",\"result\":\"{outcome}\",\"code\":\"{code}\",\"elapsed_us\":{}}}\n",
         elapsed.as_micros()
     )
 }
@@ -141,6 +231,56 @@ mod tests {
         );
     }
 
+    fn with_status(status: ContainerStatus) -> StateRecord {
+        StateRecord::new(
+            status,
+            std::env::temp_dir().join("b"),
+            StateRevision::from_raw(9),
+        )
+        .unwrap()
+        .with_supervision(SupervisionState::new(NonZeroU32::new(42), None, 2))
+    }
+
+    /// SUP-8・SUP-9: 止めた孤児は終了コードなしの明示 stop 済み `Stopped` にし、監視者を外す（再起動の回数は保つ）。
+    /// CAS は判定時の revision。
+    #[test]
+    fn sup8_514_terminated_running_orphan_becomes_stopped_without_exit_code() {
+        let id = ContainerId::new("c1").unwrap();
+        let req = stopped_request(&with_status(ContainerStatus::running(
+            id.clone(),
+            NonZeroU32::new(7),
+        )));
+        assert_eq!(req.status(), &ContainerStatus::stopped(id, None));
+        assert_eq!(req.expected_revision(), StateRevision::from_raw(9));
+        assert_eq!(
+            req.supervision(),
+            Some(SupervisionState::new(None, None, 2))
+        );
+        assert_eq!(req.explicit_stop(), Some(ExplicitStop::Recorded));
+    }
+
+    /// SUP-8: `Stopped` 済みの孤児（バックオフ中に supervisor が落ちた）は終了コードを保つ。
+    #[test]
+    fn sup8_514_already_stopped_orphan_keeps_its_exit_code() {
+        let id = ContainerId::new("c1").unwrap();
+        let req = stopped_request(&with_status(ContainerStatus::stopped(id.clone(), Some(3))));
+        assert_eq!(req.status(), &ContainerStatus::stopped(id, Some(3)));
+        assert_eq!(req.explicit_stop(), Some(ExplicitStop::Recorded));
+    }
+
+    /// REPAIR-4: 終了の結果も同じ形の 1 行 1 JSON で出す。
+    #[test]
+    fn repair4_514_terminate_log_line() {
+        assert_eq!(
+            log_line(
+                "terminate_orphan",
+                Ok("terminated"),
+                Duration::from_micros(5)
+            ),
+            "{\"component\":\"supervisor.init\",\"operation\":\"terminate_orphan\",\"result\":\"terminated\",\"code\":\"\",\"elapsed_us\":5}\n"
+        );
+    }
+
     /// REPAIR-4: 早期 return・エラーを含む結果ごとに、固定語彙の 1 行 1 JSON を出す。
     #[test]
     fn repair4_513_log_line_has_outcome_code_and_elapsed() {
@@ -164,7 +304,7 @@ mod tests {
         ];
         for (result, outcome, code) in cases {
             assert_eq!(
-                log_line(&result, us),
+                log_line("detect_orphan", result.as_ref().map(|c| check_word(*c)), us),
                 format!(
                     "{{\"component\":\"supervisor.init\",\"operation\":\"detect_orphan\",\"result\":\"{outcome}\",\"code\":\"{code}\",\"elapsed_us\":1234}}\n"
                 )

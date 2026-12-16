@@ -23,6 +23,7 @@
 //!   `/proc/<pid>/ns/*` を path で入れる（cri の `PodNamespacePaths` と同じ形。#4815 の pod-init の代わり）。プローブは孤児になる子
 //!   （`--orphan-child`）を作ってから終わる・止まる
 //! - I: pid namespace の TARGET（CRI-2・CORE-3・SEC-1・SEC-5・#4819）
+//! - J: `--init` の下の restart ポリシーの適用（SUP-9・SUP-8・SUP-3・#518）
 //!
 //! # 必要環境
 //! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否する。CORE-5）

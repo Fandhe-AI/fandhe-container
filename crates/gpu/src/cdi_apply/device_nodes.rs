@@ -21,6 +21,7 @@
 
 use super::{CdiApplyError, CdiApplyErrorCode as Code};
 use crate::cdi_spec::DeviceNode;
+use crate::cgroup_device::{CgroupDeviceAccess, parse_permissions};
 
 /// 1 回の適用で受けるデバイスノード数の上限（実際の nvidia.yaml は 7 件前後。無制限確保を避ける）。
 pub const CDI_APPLY_MAX_DEVICE_NODES: usize = 1024;
@@ -58,6 +59,7 @@ pub struct ResolvedDeviceNode {
     mode: u32,
     uid: Option<u32>,
     gid: Option<u32>,
+    cgroup_access: Option<CgroupDeviceAccess>,
 }
 
 impl ResolvedDeviceNode {
@@ -88,6 +90,11 @@ impl ResolvedDeviceNode {
     /// 所有 GID（`None` は chown しない）。
     pub fn gid(&self) -> Option<u32> {
         self.gid
+    }
+    /// cgroup device の許可（`permissions` を解いた値）。`type` が `u`・`p` のときは規則にしないので `None`
+    /// （`crate::cgroup_device` の doc 参照。GPU-4）。
+    pub fn cgroup_access(&self) -> Option<CgroupDeviceAccess> {
+        self.cgroup_access
     }
 }
 
@@ -327,6 +334,7 @@ fn resolve_one(
             "device node gid must not be 4294967295 (reserved as -1 by chown)",
         ));
     }
+    let access = parse_permissions(n.permissions.as_deref())?;
     let host_path = match n.host_path.as_deref() {
         None | Some("") => n.path.as_str(),
         Some(h) => {
@@ -436,7 +444,23 @@ fn resolve_one(
         mode: n.file_mode.or(host_mode).unwrap_or(DEFAULT_MODE),
         uid: n.uid,
         gid: n.gid,
+        // 上流は `type` が `b` `c` のときだけ規則にする（`u` は char で作るが規則にしない）。
+        cgroup_access: (kind != DeviceNodeKind::Fifo && n.r#type.as_deref() != Some("u"))
+            .then_some(access),
     })
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_device_nodes_with_lookup_error(
+    nodes: &[DeviceNode],
+) -> Result<Vec<ResolvedDeviceNode>, CdiApplyError> {
+    struct NoHost;
+    impl HostDeviceLookup for NoHost {
+        fn lstat(&self, _: &str) -> Result<HostStat, Code> {
+            Err(Code::NotFound)
+        }
+    }
+    resolve_device_nodes_with(nodes, &NoHost)
 }
 
 /// `deviceNodes` を検証し、欠けた値をホストの `lstat` で補う。ホストの `/dev` を読むので

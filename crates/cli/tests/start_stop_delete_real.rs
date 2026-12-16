@@ -1346,6 +1346,8 @@ mod linux {
             "state dir remains after delete (id mappings)",
         )?;
         cleanup.armed = false;
+        // start は bundle の config を読み直すため、後の手順が写像つきの config で拒否されないよう戻す。
+        fs::write(&config_path, &config).map_err(|e| format!("restore config: {e}"))?;
 
         // 16. `create --init` の一連（SUP-8・CLI-1）。CLI の `--init` が supervisor 経由で launch に届けば、プローブは
         // 自前の init（PID 1）の子の PID 2 になり、すぐ `INIT_CHILD_EXIT` で終わる。init はその値で終わり、記録に残る。

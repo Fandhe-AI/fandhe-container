@@ -16,6 +16,10 @@ Rust でフルスクラッチ開発する軽量なコンテナ実行基盤の実
 
 scripts・benches・guest・poc・docs の配下の一覧（各ファイルの役割・関係する issue）は [repo-structure](.claude/rules/repo-structure.md)（docs の配下は [repo-structure-docs](.claude/rules/repo-structure-docs.md)・`docs/design/` の配下は [repo-structure-docs-design](.claude/rules/repo-structure-docs-design.md)）にある（それらのディレクトリのファイルを読む・編集すると読み込まれる）。
 
+<!-- update-docs:tree-details .claude/rules/repo-structure.md .cargo scripts benches guest poc -->
+<!-- update-docs:tree-details .claude/rules/repo-structure-docs.md docs -->
+<!-- update-docs:tree-details .claude/rules/repo-structure-docs-design.md docs -->
+
 ```text
 fandhe-container/
 ├── CLAUDE.md                      # Claude 運用方針（本ファイル）

@@ -66,6 +66,7 @@ pub mod health;
 pub mod healthcheck;
 #[cfg(any(target_os = "linux", test))]
 pub mod id_model;
+pub mod init;
 pub mod inspect;
 pub mod launcher;
 #[cfg(any(target_os = "linux", test))]

@@ -327,6 +327,31 @@ impl ProcessSignaler for ControlSignaler {
     }
 }
 
+/// 制御ソケットに listen 側が居るかを確かめる（要求は送らずに閉じる。孤児の検知 `crate::init`。SUP-8）。
+///
+/// - 戻り値: 接続でき、相手が同じ実効 uid なら `Ok`
+/// - エラー: 居ない（ソケットが無い・残骸だけ）は `Unavailable`、backlog 満杯のまま期限切れは `Timeout`、
+///   別 uid の相手は `PermissionDenied`。非 Linux は `Unimplemented`
+/// - 副作用: 相手の supervisor は要求の無い接続として 1 件を拒否に数える
+pub(crate) fn probe_listener(
+    state_root: &std::path::Path,
+    id: &ContainerId,
+    deadline: Instant,
+) -> Result<(), TraitError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::probe_listener(state_root, id, deadline)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state_root, id, deadline);
+        Err(TraitError::new(
+            fandhe_container_core::traits::ErrorCode::Unimplemented,
+            "the supervisor control channel requires Linux",
+        ))
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "exec-test-support"))]
 #[doc(hidden)]
 pub use linux::{RawResponseForTest, recv_response_raw_for_test};
@@ -553,6 +578,29 @@ mod linux {
                 .unwrap_or_else(unavailable)),
             other => Err(other.to_error().unwrap_or_else(unavailable)),
         }
+    }
+
+    /// [`super::probe_listener`] の本体。状態ディレクトリの検証と接続の再試行は要求の送信と同じ経路を通す。
+    pub(super) fn probe_listener(
+        state_root: &Path,
+        id: &ContainerId,
+        deadline: Instant,
+    ) -> Result<(), TraitError> {
+        let euid = effective_uid()?;
+        let dir = open_state_dir(state_root, id, euid)?;
+        let path = path_via_fd(&dir, CONTROL_SOCKET_NAME);
+        let stream = connect_with_retry_window(&path, deadline, CONNECT_RETRY_WINDOW, &|| false)?;
+        let cred = crate::sys::peer_credentials(stream.as_fd()).map_err(|e| {
+            crate::control::os_errno::record(&e);
+            unavailable()
+        })?;
+        if !peer_allowed(cred.uid, euid) {
+            return Err(TraitError::new(
+                ErrorCode::PermissionDenied,
+                "the supervisor control channel peer is not trusted",
+            ));
+        }
+        Ok(())
     }
 
     /// 期限と取り消しつきの接続。再試行窓は通常 [`CONNECT_RETRY_WINDOW`]。終了の購読は窓を 0 にする（状態が `Running` と分かっていて、

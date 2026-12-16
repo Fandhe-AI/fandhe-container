@@ -55,6 +55,21 @@ fn last_frame(h: &mut UnixStream) -> Frame {
     }
 }
 
+/// 要求（`Args` と `StdinEof`）を送る。ゲストは `Args` だけで断って閉じることがあるので、`StdinEof` は
+/// 閉じた接続への書き込みの失敗を許す（ホストの `plugin-macos::relay_client::run` と同じ契約）。
+fn send_request(h: &mut UnixStream, args: &Frame) {
+    frame::write_frame(h, args).unwrap();
+    if let Err(e) = frame::write_frame(h, &Frame::StdinEof) {
+        assert!(
+            matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ),
+            "{e:?}"
+        );
+    }
+}
+
 /// 中継が閉じた接続のホスト側は、フレームを受けずに EOF を読む。
 fn assert_closed_without_frame(mut h: UnixStream) {
     h.set_read_timeout(Some(LIMIT)).unwrap();
@@ -115,8 +130,7 @@ fn mac4_5278_admitted_then_stop_does_not_spawn() {
     h.set_read_timeout(Some(LIMIT)).unwrap();
     assert_eq!(g.admit(guest, HOST_CID, Instant::now()), Ok(()));
     g.stop();
-    frame::write_frame(&mut h, &args("true")).unwrap();
-    frame::write_frame(&mut h, &Frame::StdinEof).unwrap();
+    send_request(&mut h, &args("true"));
     assert_eq!(last_frame(&mut h), Frame::Reject(RejectReason::Spawn));
     let v = wait_lines(&lines, 1);
     assert_eq!(v.len(), 1, "{v:?}");
@@ -187,8 +201,7 @@ fn mac4_5278_lines_are_written_outside_table_lock() {
     let (mut h, guest) = UnixStream::pair().unwrap();
     h.set_read_timeout(Some(LIMIT)).unwrap();
     assert_eq!(g.admit(guest, HOST_CID, Instant::now()), Ok(()));
-    frame::write_frame(&mut h, &args("true")).unwrap();
-    frame::write_frame(&mut h, &Frame::StdinEof).unwrap();
+    send_request(&mut h, &args("true"));
     assert_eq!(last_frame(&mut h), Frame::Reject(RejectReason::Spawn));
     let v = wait_lines(&lines, 2);
     assert_eq!(v.len(), 2, "{v:?}");
@@ -250,8 +263,7 @@ fn mac4_2273_stop_waits_for_inflight_spawn() {
     let (mut h, guest) = UnixStream::pair().unwrap();
     h.set_read_timeout(Some(LIMIT)).unwrap();
     assert_eq!(g.admit(guest, HOST_CID, Instant::now()), Ok(()));
-    frame::write_frame(&mut h, &args("true")).unwrap();
-    frame::write_frame(&mut h, &Frame::StdinEof).unwrap();
+    send_request(&mut h, &args("true"));
     assert_eq!(last_frame(&mut h), Frame::Reject(RejectReason::Spawn));
     assert_eq!(*RACE_SEEN.lock().unwrap(), Some("stop-blocked"));
     let stopper = RACE_STOPPER.lock().unwrap().take().unwrap();
@@ -295,8 +307,7 @@ fn mac4_2273_deadline_starts_after_accept() {
         deadline_ms: 500,
         argv: vec![b"-c".to_vec(), b"true".to_vec()],
     };
-    frame::write_frame(&mut h, &short).unwrap();
-    frame::write_frame(&mut h, &Frame::StdinEof).unwrap();
+    send_request(&mut h, &short);
     assert_eq!(last_frame(&mut h), Frame::Reject(RejectReason::Spawn));
     g.stop();
     assert!(looper.join().unwrap());

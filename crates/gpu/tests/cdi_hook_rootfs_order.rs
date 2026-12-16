@@ -10,6 +10,10 @@
 #[path = "../../oci/tests/support/test_root.rs"]
 mod test_root;
 
+// 子の待ちを期限つきにする（期限切れは kill して回収し失敗。REPAIR-5）。
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
@@ -59,19 +63,22 @@ fn reexec_in_mount_ns(name: &str) -> Option<PathBuf> {
     let t = test_root::test_root_at(
         std::env::temp_dir().join(format!("fandhe-gpu8-{}", std::process::id())),
     );
-    let st = Command::new("unshare")
-        .args(["--mount", "--propagation", "private", "--"])
-        .arg(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--ignored", "--nocapture"])
-        .env(ENV_INNER, &*t)
-        .status()
-        .expect("spawn unshare");
+    let st = reap::run_within(
+        Command::new("unshare")
+            .args(["--mount", "--propagation", "private", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--ignored", "--nocapture"])
+            .env(ENV_INNER, &*t),
+        reap::reap_within(),
+    )
+    .unwrap_or_else(|e| panic!("inner {name}: {e}"));
     assert!(st.success(), "inner {name} failed: {st}");
     None
 }
 
 fn mount(args: &[&str]) {
-    let st = Command::new("mount").args(args).status().expect("mount");
+    let st = reap::run_within(Command::new("mount").args(args), reap::reap_within())
+        .unwrap_or_else(|e| panic!("mount {args:?}: {e}"));
     assert!(st.success(), "mount {args:?} failed: {st}");
 }
 

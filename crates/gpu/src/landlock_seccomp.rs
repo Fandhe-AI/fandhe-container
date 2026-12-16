@@ -4,10 +4,11 @@
 //! - 出力: gpu 独自の型（[`GpuLandlockRules`]）。gpu は core に依存しないため、core の `LandlockRuleset` への写しと
 //!   適用は後の本が担う（写し先の前提は [`GpuLandlockRules`] の doc）
 //! - moby 既定 seccomp プロファイルの移植データは [`moby_default`]（TASK-128.2。帰属は同ファイルの先頭）
-//! - 未実装（REPAIR-3）: 移植データの選別・syscall 番号への解決・cBPF の生成（TASK-128.3）、
-//!   `/proc` の最小書き込み許可（TASK-128.4）
+//! - syscall 名から x86_64・aarch64 の番号への解決は [`syscall_nr`]（TASK-128.3。出典は同ファイルの先頭）
+//! - 未実装（REPAIR-3）: 移植データの選別・cBPF の生成（TASK-128.3）、`/proc` の最小書き込み許可（TASK-128.4）
 
 pub mod moby_default;
+pub mod syscall_nr;
 
 use crate::cdi_apply::{DeviceNodeKind, ResolvedDeviceNode};
 

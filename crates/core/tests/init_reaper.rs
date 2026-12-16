@@ -151,12 +151,17 @@ fn state(pid: u32) -> Option<char> {
     stat.rsplit_once(") ")?.1.chars().next()
 }
 
-/// `/proc/<pid>/status` の `PPid`。プロセスが無ければ `None`。
-fn parent(pid: u32) -> Option<u32> {
+/// `/proc/<pid>/status` の `key` の行の値。プロセスが無ければ `None`。
+fn status_field(pid: u32, key: &str) -> Option<u32> {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     status
         .lines()
-        .find_map(|l| l.strip_prefix("PPid:")?.trim().parse().ok())
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':')?.trim().parse().ok())
+}
+
+/// `/proc/<pid>/status` の `PPid`。プロセスが無ければ `None`。
+fn parent(pid: u32) -> Option<u32> {
+    status_field(pid, "PPid")
 }
 
 /// `pid` の状態が `want`（`None` は消えた）になるまで、10 秒の期限で待つ。
@@ -164,6 +169,17 @@ fn wait_state(pid: u32, want: Option<char>) {
     let until = Instant::now() + Duration::from_secs(10);
     while state(pid) != want {
         assert!(Instant::now() < until, "pid {pid} did not reach {want:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// 中間の子 `pid` の全スレッドが終わる（回収できるゾンビになる）まで、10 秒の期限で待つ。
+/// 主スレッドは孫を起こしたスレッドより先に `Z` になりうる。孫の再親付けはそのスレッドの終了時なので、
+/// `Threads` が 1 に減るまで待たないと孫の親はまだ中間の子のまま。
+fn wait_all_threads_exited(pid: u32) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while state(pid) != Some('Z') || status_field(pid, "Threads") != Some(1) {
+        assert!(Instant::now() < until, "pid {pid} did not exit all threads");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -210,7 +226,7 @@ fn checks_as_init() {
         .find_map(|l| l.split_once("orphan_pid=").map(|(_, p)| p))
         .and_then(|p| p.parse().ok())
         .unwrap_or_else(|| panic!("orphan pid not printed: {printed}"));
-    wait_state(mid.id(), Some('Z'));
+    wait_all_threads_exited(mid.id());
     drop(orphan_in);
     wait_state(orphan, Some('Z'));
 
@@ -280,7 +296,7 @@ fn init_closes_fds_and_reaps() {
         .find_map(|l| l.split_once("orphan_pid=").map(|(_, p)| p))
         .and_then(|p| p.parse().ok())
         .unwrap_or_else(|| panic!("orphan pid not printed: {printed}"));
-    wait_state(mid.id(), Some('Z'));
+    wait_all_threads_exited(mid.id());
     // 孤児の親は自分。以降に孤児が消えれば、回収したのは自分の回収ループに限られる。
     assert_eq!(parent(orphan), Some(me));
     let mut main = self_as(INIT_TEST_NAME, "main")

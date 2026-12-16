@@ -382,3 +382,9 @@
     FANDHE_CONTAINER_GPU_TEST_ROOTFS=<rootfs 雛形> FANDHE_CONTAINER_GPU_TEST_WORKLOAD=/opt/fandhe/cuda-matmul \
     <試験バイナリ> --ignored --exact gpu2_cuda_workload_five_trials_with_namespace_isolation --no-capture
   ```
+
+- CDI hook と読み取り専用 rootfs の順番の root 前提試験（GPU-8・TASK-131.3・#569。`crates/gpu/tests/cdi_hook_rootfs_order.rs` の `gpu8_hooks_write_before_rootfs_becomes_read_only`・`gpu8_read_only_rootfs_is_rejected_before_any_hook`）: 自分を `unshare --mount` の下で再実行し、自己 bind と `<rootfs>/proc` を組んだ rootfs で、PoC-14 の 7 hook と同じパスへ書く `/bin/sh -c` の stub が全件成功し、その後に自己 bind を `remount,bind,ro` すると hook の書き込みが残ったまま rootfs への書き込みが `EROFS` になること（D1 案 A）と、hook の時点で自己 bind が読み取り専用なら証跡の発行も最初の hook の前の再検証も `FailedPrecondition` で断り hook を 1 件も走らせないこと（D2）を照合する（設計は `docs/design/gpu-rootfs-overlay.md`）。必要環境は root と util-linux の `unshare`・`mount`（GPU は不要）。root でないと `this test must run as root` で落ちる。CI の `platform-ci` は root の分岐を回さず、実機の実行は人間担当（`cdi_device_nodes_root` と同じ扱い）。成功行は `gpu8_hooks_write_before_rootfs_becomes_read_only: ok` と `gpu8_read_only_rootfs_is_rejected_before_any_hook: ok`。core への配線（#2774）の後は core の経路へ移し、本物の `nvidia-cdi-hook` での確認は `cuda_workload` に `root.readonly=true` の場合を足して行う:
+
+  ```bash
+  sudo -E cargo test -p fandhe-container-gpu --test cdi_hook_rootfs_order -- --ignored
+  ```

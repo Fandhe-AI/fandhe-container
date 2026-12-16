@@ -7,7 +7,7 @@ paths:
 
 [CLAUDE.md](../../CLAUDE.md)「Repository Structure」の木のうち、`docs/design/` の配下の詳細。ほかの `docs/` の配下は
 [repo-structure-docs](repo-structure-docs.md)、`.cargo/`・`scripts/`・`benches/`・`guest/`・`poc/` の配下は
-[repo-structure](repo-structure.md) にある。ほかの部分は CLAUDE.md にある。新しいファイルを足したらここに追記する。
+[repo-structure](repo-structure.md) にある。`crates/` の配下は [repo-structure-crates](repo-structure-crates.md)、ほかの部分は CLAUDE.md にある。新しいファイルを足したらここに追記する。
 
 ```text
 fandhe-container/

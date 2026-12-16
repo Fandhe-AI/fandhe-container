@@ -149,7 +149,7 @@ libc = { version = "=0.2.189", default-features = false }
 # - 別 workspace の `poc/venus-decoder/jig` には効かない（profile は各 workspace のルートでのみ有効）
 # CI の `rust-ci`（reusable `rust-base-ci`）の target キャッシュの key は Cargo.toml を含まないため、
 # 本設定を変えたときは main の `fandhe-container-Linux-{clippy,test}-v4-*` を削除して保存し直させる
-# （.claude/rules/github-actions.md「キャッシュ方針」）。
+# （.claude/rules/github-actions-cache.md「キャッシュ方針」）。
 [profile.dev]
 debug = "line-tables-only"
 

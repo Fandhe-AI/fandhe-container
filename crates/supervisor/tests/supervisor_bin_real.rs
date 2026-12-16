@@ -23,6 +23,7 @@
 //!   `/proc/<pid>/ns/*` を path で入れる（cri の `PodNamespacePaths` と同じ形。#4815 の pod-init の代わり）。プローブは孤児になる子
 //!   （`--orphan-child`）を作ってから終わる・止まる
 //! - I: pid namespace の TARGET（CRI-2・CORE-3・SEC-1・SEC-5・#4819）
+//! - J: `--init` の下の restart ポリシーの適用（SUP-9・SUP-8・SUP-3・#518）
 //!
 //! # 必要環境
 //! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否する。CORE-5）
@@ -152,9 +153,11 @@ mod linux {
         KillTimeout, ProcessSignaler, create, delete, exit_code_for, kill,
     };
     use fandhe_container_core::traits::{
-        ContainerId, ContainerState, CreateRequest, DeleteRequest, ErrorCode, GetStateRequest,
-        KillRequest, Signal, StateRecord, StateStore,
+        Annotations, ContainerId, ContainerState, CreateRequest, DeleteRequest, ErrorCode,
+        ExplicitStop, GetStateRequest, KillRequest, Signal, StateRecord, StateStore,
     };
+    use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
+    use fandhe_container_supervisor::container_options::store::{GENERATION_ANNOTATION, write_new};
     use fandhe_container_supervisor::control::ControlSignaler;
     use fandhe_container_supervisor::start_contract::StartReport;
     use fandhe_container_supervisor::state::open_default_store;
@@ -816,6 +819,7 @@ mod linux {
         scenario_g_pid_shared_stop();
         scenario_h_pid_shared_kill_all_failure();
         scenario_i_pid_target();
+        scenario_j_restart_under_init();
         println!(
             "supervisor_bin_real: start reported OK, NSpid ends with 1, monitor recorded Stopped({PROBE_EXIT}), logs captured, seccomp denial recorded once; failed start left no process; restart relaunched on the calling thread with restart_count 1 and both launches captured and audited; SIGTERM via the control channel recorded Stopped({TERM_HANDLER_EXIT}) and the stopped container was deleted; ESC-03 mount denied via the SeccompNotifyHub and recorded once"
         );
@@ -1794,6 +1798,129 @@ mod linux {
         }
         println!(
             "supervisor_bin_real: scenario=I ok (pid target: the joiner init lived in the target pid namespace as a non-PID-1 process and recorded its identity; a missing target and a not-running target were refused with fixed messages)"
+        );
+    }
+
+    /// `--init` の PID 1 の唯一の子（PID 2 のプローブ）を返す。子の TERM ハンドラと init のブロックを待ってから返す（SUP-8）。
+    /// init の待ちの判定は `start_stop_delete_real.rs` の `wait_init_blocking` と同じ（`rt_sigtimedwait` の間は `SigBlk` に出ない）。
+    fn wait_init_ready(init: u32) -> u32 {
+        let deadline = Instant::now() + HANDLER_WAIT;
+        let child = loop {
+            let kids = std::fs::read_to_string(format!("/proc/{init}/task/{init}/children"))
+                .unwrap_or_default();
+            if let [one] = kids.split_whitespace().collect::<Vec<_>>()[..] {
+                break one.parse::<u32>().expect("child pid");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "init {init} has no single child: {kids:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let nspid = |pid: u32| status_field(&format!("/proc/{pid}/status"), "NSpid:");
+        assert!(
+            nspid(init).is_some_and(|v| v.ends_with("\t1")),
+            "init: {:?}",
+            nspid(init)
+        );
+        assert!(
+            nspid(child).is_some_and(|v| v.ends_with("\t2")),
+            "child: {:?}",
+            nspid(child)
+        );
+        wait_sigterm_handler(child);
+        while !(status_field(&format!("/proc/{init}/status"), "SigBlk:")
+            .and_then(|v| u64::from_str_radix(&v, 16).ok())
+            .is_some_and(|m| m & SIGTERM_CAUGHT_BIT != 0)
+            || status_field(&format!("/proc/{init}/status"), "State:")
+                .is_some_and(|s| s.starts_with('S')))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "init {init} did not block signals"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child
+    }
+
+    /// core の `kill`（SIGTERM）を制御チャネルへ送る。
+    fn send_term(env: &Env, id: &str, signaler: ControlSignaler) {
+        let signaler: Arc<dyn ProcessSignaler> = Arc::new(signaler);
+        kill(
+            env.store.as_ref(),
+            &OpRecorder::new(),
+            &signaler,
+            &KillRequest::new(cid(id), Signal::SIGTERM),
+            &KillTimeout::default(),
+        )
+        .unwrap_or_else(|e| panic!("kill(SIGTERM) via the control channel failed: {e:?}"));
+    }
+
+    /// シナリオ J: `--init` の下での restart ポリシーの適用（SUP-9・SUP-8・SUP-3。#518）。
+    ///
+    /// 起動オプション文書と状態記録の世代を CLI の `create --init` と同じ形で書き、`--restart always` で起動する。意図なしの
+    /// SIGTERM は init が PID 2 へ転送し、ハンドラの 43 で終わって再 launch され、再 launch も init を持つ。明示 stop
+    /// （`for_stop`）の SIGTERM では再 launch せず Stopped(43)・restart_count 1・明示 stop の記録で終わる。
+    /// 前提: 猶予の後の SIGKILL（`stop_with_grace`）は CLI の stop に未結線（#1545）のため、ここでは突かない。
+    fn scenario_j_restart_under_init() {
+        let env = Env::new("j", true, Probe::Term);
+        let id = format!("sbj{}", std::process::id());
+        let generation = "sbj518";
+        let doc = ContainerOptionsDocument::new(vec![], vec![], None, None, vec![])
+            .and_then(|d| d.with_init(true))
+            .and_then(|d| d.with_generation(generation.to_owned()))
+            .expect("options document");
+        write_new(&env.root(), &cid(&id), &doc).expect("write the options document");
+        let ann = Annotations::new([(GENERATION_ANNOTATION.to_owned(), generation.to_owned())])
+            .expect("annotations");
+        let req = CreateRequest::new(cid(&id), env.dir.join("bundle"))
+            .expect("create request")
+            .with_annotations(ann);
+        create(env.store.as_ref(), &OpRecorder::new(), &req).expect("create");
+
+        let mut sup = spawn_supervisor(&env, &id, Some("always"));
+        let first_init = match sup.report() {
+            StartReport::Started { pid } => pid.get(),
+            other => panic!("expected OK, got {other:?}"),
+        };
+        let first_child = wait_init_ready(first_init);
+        send_term(&env, &id, ControlSignaler::new(env.root()));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let second_init = loop {
+            let rec = env.record(&id);
+            if rec.restart_count() == 1
+                && rec.status().state() == ContainerState::Running
+                && let Some(pid) = rec.status().pid()
+                && pid.get() != first_init
+            {
+                break pid.get();
+            }
+            assert!(Instant::now() < deadline, "no relaunch: {:?}", rec.status());
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let second_child = wait_init_ready(second_init);
+        send_term(&env, &id, ControlSignaler::for_stop(env.root()));
+
+        assert_eq!(
+            sup.exit_code(),
+            0,
+            "an explicit stop must end the restart loop"
+        );
+        let rec = env.record(&id);
+        assert_eq!(rec.status().state(), ContainerState::Stopped);
+        assert_eq!(rec.status().exit_code(), Some(TERM_HANDLER_EXIT));
+        assert_eq!(rec.restart_count(), 1);
+        assert_eq!(rec.explicit_stop(), ExplicitStop::Recorded);
+        for pid in [first_init, first_child, second_init, second_child] {
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "pid {pid} must be reaped"
+            );
+        }
+        assert!(no_probe_remains(), "no probe process may remain");
+        println!(
+            "supervisor_bin_real: scenario=J ok (init: an unrequested SIGTERM was forwarded to PID 2 and restart always relaunched under a new init; an explicit stop recorded Stopped({TERM_HANDLER_EXIT}) with restart_count 1)"
         );
     }
 

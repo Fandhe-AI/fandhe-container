@@ -26,9 +26,6 @@ const RESCAN: Duration = Duration::from_millis(50);
 /// 回収ループの 1 回の期限。主の子の生存期間に上限は無いので、`Timeout` なら呼び直して待ち続ける。
 const WAIT_SLICE: Duration = Duration::from_secs(60);
 
-/// init の失敗の行の接頭辞（stderr へ 1 行。成功は終了コードだけで伝える）。
-const LOG_PREFIX: &str = "fandhe-container-init: ";
-
 /// 呼び出しスレッドで `SIGCHLD` をブロック済みであることの証跡。モジュール外から作れない。
 /// シグナルマスクはスレッドごとなので、`!Send`・`!Sync` にして別スレッドへ渡せなくする。
 pub(crate) struct ChildSignalBlocked {
@@ -128,7 +125,8 @@ pub(crate) fn reap_until_main_exits(
     }
 }
 
-/// 回収ループの結果の構造化ログ 1 行（REPAIR-4）。書き出し先は呼び出し側が選ぶ（コンテナの stdout / stderr へは書かない）。
+/// 回収ループの結果の構造化ログ 1 行（REPAIR-4）。試験の入口の戻り値に使う（本番の記録はホストの `log_host_report`）。
+#[cfg(any(test, feature = "exec-test-support"))]
 pub(crate) fn log_line(result: &Result<Reaped, ReapFailure>) -> String {
     super::init_report::ReapSummary::of(result).json()
 }
@@ -137,10 +135,11 @@ pub(crate) fn log_line(result: &Result<Reaped, ReapFailure>) -> String {
 ///
 /// - 手順: `report` 以外の fd 3 以上を `close_range` で閉じる（状態 pipe・listener の端・ホストの dirfd を残さない。
 ///   CVE-2024-21626 型）→ `SIGCHLD` をブロック → [`reap_until_main_exits`] を `Timeout` のたびに呼び直す
-/// - 戻り値: [`exit_code_of`]。手順の失敗は stderr に [`LOG_PREFIX`] つきの 1 行を書き、主の子を `SIGKILL` して
-///   [`EXIT_SETUP_FAILED`]（fail-closed。子を見張りの無いまま残さない）
+/// - 戻り値: [`exit_code_of`]。手順の失敗は主の子を `SIGKILL` して [`EXIT_SETUP_FAILED`]（fail-closed。子を見張りの
+///   無いまま残さない）
 /// - `report`: 成功・失敗のどちらでも終わりに要約を 1 回送る（`init_report::write_report`）。送れなくても終了コードは変えない
-/// - fd 0〜2 は閉じない（失敗の行の書き先）。`close_range` の成功は範囲の全 fd が閉じたことをカーネルが保証する
+/// - stderr へは書かない。読み手の止まった pipe / pty で init が止まり、終われなくなるため（失敗は要約でホストへ届く）
+/// - fd 0〜2 は閉じない。`close_range` の成功は範囲の全 fd が閉じたことをカーネルが保証する
 pub(crate) fn run_as_init(main: u32, report: Option<OwnedFd>) -> i32 {
     let (code, result) = reap_as_init(main, report.as_ref().map(AsFd::as_fd));
     if let Some(chan) = report {
@@ -199,14 +198,11 @@ fn reap_as_init(main: u32, keep: Option<BorrowedFd<'_>>) -> (i32, Result<Reaped,
     }
 }
 
-/// init の失敗を stderr へ 1 行書き、回収していない主の子 `kill` があれば `SIGKILL` する。
-/// 戻り値は [`EXIT_SETUP_FAILED`] と、要約に載せる失敗。
+/// 回収していない主の子 `kill` があれば `SIGKILL` する。戻り値は [`EXIT_SETUP_FAILED`] と、要約に載せる失敗。
 fn fail_init(kill: Option<NonZeroU32>, failure: ReapFailure) -> (i32, Result<Reaped, ReapFailure>) {
-    use std::io::Write as _;
     if let Some(pid) = kill {
         let _ = sys::kill_pid(pid.get(), sys::Signal::Kill);
     }
-    let _ = writeln!(std::io::stderr(), "{LOG_PREFIX}{}", log_line(&Err(failure)));
     (EXIT_SETUP_FAILED, Err(failure))
 }
 
@@ -286,23 +282,32 @@ mod tests {
         };
         assert_eq!(
             log_line(&ok),
-            r#"{"event":"init_reap","outcome":"ok","others":2,"elapsed_us":1500,"errno":null}"#
+            r#"{"event":"init_reap","outcome":"ok","others":2,"elapsed_us":1500,"errno":null,"main_exit":0,"main_signal":null}"#
+        );
+        let sigsys = Ok(Reaped {
+            main_status: 31,
+            others: 0,
+            elapsed: Duration::from_micros(1),
+        });
+        assert_eq!(
+            log_line(&sigsys),
+            r#"{"event":"init_reap","outcome":"ok","others":0,"elapsed_us":1,"errno":null,"main_exit":null,"main_signal":31}"#
         );
         assert_eq!(
             log_line(&fail(ReapFailureKind::Timeout)),
-            r#"{"event":"init_reap","outcome":"timeout","others":1,"elapsed_us":7,"errno":null}"#
+            r#"{"event":"init_reap","outcome":"timeout","others":1,"elapsed_us":7,"errno":null,"main_exit":null,"main_signal":null}"#
         );
         assert_eq!(
             log_line(&fail(ReapFailureKind::NoChild)),
-            r#"{"event":"init_reap","outcome":"no_child","others":1,"elapsed_us":7,"errno":null}"#
+            r#"{"event":"init_reap","outcome":"no_child","others":1,"elapsed_us":7,"errno":null,"main_exit":null,"main_signal":null}"#
         );
         assert_eq!(
             log_line(&fail(ReapFailureKind::Sys(SysError::Os(sys::EINVAL)))),
-            r#"{"event":"init_reap","outcome":"error","others":1,"elapsed_us":7,"errno":22}"#
+            r#"{"event":"init_reap","outcome":"error","others":1,"elapsed_us":7,"errno":22,"main_exit":null,"main_signal":null}"#
         );
         assert_eq!(
             log_line(&fail(ReapFailureKind::Sys(SysError::Unsupported))),
-            r#"{"event":"init_reap","outcome":"unsupported","others":1,"elapsed_us":7,"errno":null}"#
+            r#"{"event":"init_reap","outcome":"unsupported","others":1,"elapsed_us":7,"errno":null,"main_exit":null,"main_signal":null}"#
         );
     }
 }

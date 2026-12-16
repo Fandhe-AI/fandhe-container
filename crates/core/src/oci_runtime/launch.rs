@@ -1351,14 +1351,16 @@ impl ContainerChildProcess {
 
     /// PID 1 を回収した後に、init の要約を 1 回だけ読んで診断ログへ出す(SUP-8・REPAIR-4)。
     /// 回収の前に読むと init の端が開いたままで期限切れになるため、回収を確かめた経路だけが呼ぶ。
+    /// 要約の主の子が SIGSYS で終わっていれば、`--init` なしと同じ補助の監査記録を残す(init の終了コード
+    /// `128 + 31` からは `exit(159)` と区別できないため。SEC-4)。要約は init だけが書ける(non-dumpable)。
     fn log_init_report_once(&self) {
         let chan = self
             .init_report
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(chan) = chan {
-            crate::exec::log_host_report(&chan);
+        if let Some(main) = chan.and_then(|chan| crate::exec::log_host_report(&chan)) {
+            self.record_exit_signal_once(main);
         }
     }
 
@@ -2333,6 +2335,40 @@ mod tests {
         // SIGSYS が先に確定した後の terminate も数えない（terminate が先に SIGKILL を送る競合を避けるため後段）。
         let _ = process.terminate(t);
         assert_eq!(sink.snapshot().len(), 1);
+    }
+
+    /// SEC-4・SUP-8（#5512）: `--init` では init が `128 + 31` で終わり、終了状態から SIGSYS は分からない。
+    /// 要約の主の子が SIGSYS なら `exit_signal` を 1 件残し、`exit(159)` の要約では残さない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec4_5512_init_report_sigsys_records_exit_signal() {
+        use std::io::Write as _;
+        let t = Duration::from_secs(10);
+        for (line, want) in [
+            (&b"I ok 0 1 - s31\n"[..], 1usize),
+            (b"I ok 0 1 - x159\n", 0),
+        ] {
+            let (host, init) = crate::exec::report_channel().expect("channel");
+            std::fs::File::from(init).write_all(line).expect("send");
+            let (process, sink, pid) = exit_audit_process("exit 159", false);
+            let process = process.with_init_report(Some(host));
+            assert_eq!(
+                process.wait(t).expect("wait"),
+                Some(ProcessExit::Exited(159))
+            );
+            assert_eq!(
+                process.wait(Duration::ZERO).expect("wait again"),
+                Some(ProcessExit::Exited(159))
+            );
+            process.terminate(t).expect("terminate after reap");
+            let records = sink.snapshot();
+            assert_eq!(records.len(), want, "{line:?}");
+            if let Some(r) = records.first() {
+                assert_eq!(r.layer().as_str(), "exit_signal");
+                assert_eq!(r.exit_signal().map(|s| s.get()), Some(31));
+                assert_eq!(r.target_pid().map(|p| p.get()), Some(pid));
+            }
+        }
     }
 
     /// SEC-4・#2004: SIGSYS 以外の終了（SIGKILL・通常終了）では記録しない。

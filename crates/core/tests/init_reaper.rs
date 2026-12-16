@@ -66,6 +66,42 @@ fn sup8_511_init_closes_fds_reaps_and_exits_with_main_code() {
     }
 }
 
+/// SUP-8・REPAIR-5（#5512）: init の失敗は stderr へ書かず（読み手の止まった pipe / pty で止まらない）、要約だけで
+/// ホストへ届く。終了コードは 125 のまま。失敗は主の子の pid が 0（`EINVAL`）で起こす。
+#[test]
+fn sup8_5512_init_failure_reports_without_stderr() {
+    const NAME: &str = "sup8_5512_init_failure_reports_without_stderr";
+    if std::env::var(ROLE_ENV).as_deref() == Ok("fail_init") {
+        use std::os::fd::AsFd as _;
+        let end = std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("dup stdin");
+        std::process::exit(run_as_init_for_test(0, Some(end)));
+    }
+    let (host, init_end) = init_report_channel_for_test().expect("init report channel");
+    let err_path = std::env::temp_dir().join(format!("fandhe-init-stderr-{}", std::process::id()));
+    let err_file = fs::File::create(&err_path).expect("create stderr file");
+    let status = reap::run_within(
+        self_as(NAME, "fail_init")
+            .stdin(Stdio::from(init_end))
+            .stdout(Stdio::null())
+            .stderr(err_file),
+        Duration::from_secs(60),
+    )
+    .expect("failing init finishes within 60s");
+    let stderr = fs::read_to_string(&err_path).expect("read stderr");
+    let _ = fs::remove_file(&err_path);
+    assert_eq!(status.code(), Some(125), "{status}");
+    assert_eq!(stderr, "");
+    let line = read_init_report_for_test(&host, Duration::from_secs(10));
+    assert!(
+        line.starts_with(r#"{"event":"init_reap","outcome":"error","others":0,"elapsed_us":"#)
+            && line.ends_with(r#","errno":22,"main_exit":null,"main_signal":null}"#),
+        "{line}"
+    );
+}
+
 /// 試験 `test` だけを、役割 `role` の別プロセスとして実行するコマンド。
 fn self_as(test: &str, role: &str) -> Command {
     let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));

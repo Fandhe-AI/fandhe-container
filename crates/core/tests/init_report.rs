@@ -32,7 +32,7 @@ fn sup8_5516_host_reads_init_report_after_writer_exits() {
             Duration::from_micros(1500)
         )),
         Ok("garbage") => File::from(stdin_end())
-            .write_all(b"I ok 02 1500 -\n")
+            .write_all(b"I ok 02 1500 - x0\n")
             .expect("send garbage"),
         Ok("silent") => {}
         _ => host_checks(),
@@ -69,20 +69,20 @@ fn read_after_writer(role: &str) -> String {
 fn host_checks() {
     assert_eq!(
         read_after_writer("report"),
-        r#"{"event":"init_reap","outcome":"ok","others":2,"elapsed_us":1500,"errno":null}"#
+        r#"{"event":"init_reap","outcome":"ok","others":2,"elapsed_us":1500,"errno":null,"main_exit":0,"main_signal":null}"#
     );
     assert_eq!(
         read_after_writer("silent"),
-        r#"{"event":"init_reap","outcome":"report_missing","others":null,"elapsed_us":null,"errno":null}"#
+        r#"{"event":"init_reap","outcome":"report_missing","others":null,"elapsed_us":null,"errno":null,"main_exit":null,"main_signal":null}"#
     );
     assert_eq!(
         read_after_writer("garbage"),
-        r#"{"event":"init_reap","outcome":"report_malformed","others":null,"elapsed_us":null,"errno":null}"#
+        r#"{"event":"init_reap","outcome":"report_malformed","others":null,"elapsed_us":null,"errno":null,"main_exit":null,"main_signal":null}"#
     );
     // init の端が開いたまま（init 以外が持ち続けた）なら期限で切り上げる。
     let (host, _init) = init_report_channel_for_test().expect("channel");
     assert_eq!(
         read_init_report_for_test(&host, Duration::from_millis(50)),
-        r#"{"event":"init_reap","outcome":"report_timeout","others":null,"elapsed_us":null,"errno":null}"#
+        r#"{"event":"init_reap","outcome":"report_timeout","others":null,"elapsed_us":null,"errno":null,"main_exit":null,"main_signal":null}"#
     );
 }

@@ -3173,6 +3173,7 @@ mod tests {
                     others: 2,
                     elapsed_us: 9,
                     errno: None,
+                    main: Some(super::super::ChildExit::Exited(0)),
                 }),
                 false => HostReport::Missing,
             };

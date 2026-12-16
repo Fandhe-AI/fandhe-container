@@ -11,7 +11,7 @@
 //! - mount: D・DV・U（bind）・E・F・G・H（bind の拒否）・Y（読み取り専用 rootfs）・OV（overlay の rootfs）・
 //!   S（起動オプション）・V（sysctls）
 //! - 実行後の制限: J・T（capability）・K（seccomp の SIGSYS）・Q（`exit_signal` の記録）
-//! - namespace・端末・入力: W・W-net・W-shm・W-uts（pod への join）・N・Z・A-attach・pinned-netns（ネットワーク）・pty-init・STDIN
+//! - namespace・端末・入力: W・W-net・W-shm・W-uts（pod への join）・N・Z・A-attach・pinned-netns（ネットワーク）・pty-init・pty-init-with-init・STDIN
 //! - 範囲写像（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ。`uidmap`・subuid / subgid の自ユーザー行・`USER` が要る）:
 //!   I・S・補助グループ・N・A-attach。root 実行では launch の拒否（状態 Created・子なし）だけを照合する（SEC-5）
 //!
@@ -1322,7 +1322,8 @@ mod linux {
         scenario_n_network_loopback(&env, tag, false);
         scenario_z_network_host_netns_sync(&env, tag);
         scenario_attachable_network(&env, tag, false);
-        scenario_pty_init(&env, tag);
+        scenario_pty_init(&env, tag, false);
+        scenario_pty_init(&env, tag, true);
         if subordinate_requested() {
             scenario_n_network_loopback(&env, tag, true);
             scenario_attachable_network(&env, tag, true);
@@ -3541,16 +3542,23 @@ mod linux {
     /// N は master の `fdinfo` の `tty-index` と一致する。あわせて `/dev/console` が同じ slave（`136:N`）
     /// の bind マウントで所有者が 0 であること（OCI-4・CORE-2。割り当てと bind は制限の適用の前〔pre-stage〕）
     /// を照合する。terminal 無効で `/dev/console` を作らないことは単体試験が担う。
-    fn scenario_pty_init(env: &Env, tag: u32) {
+    /// `init` が真なら `--init`（SUP-8）: master は PID 1 が送り、workload は PID 1 の子でセッションリーダーになる。
+    fn scenario_pty_init(env: &Env, tag: u32, init: bool) {
+        let mut tmpfs = TmpfsMountSet::new();
+        tmpfs.ensure_default_dev_shm().expect("default dev shm");
+        let options = LaunchOptions::new(tmpfs, InjectedFileSet::new(), LaunchIpcMode::Private)
+            .expect("launch options")
+            .with_init(init);
         let launcher: Arc<dyn ProcessLauncher> = Arc::new(
             ProductionLauncher::builder()
                 .privilege(IsolationPrivilege::RootlessSingleId)
                 .audit_sink(Arc::new(MemSink(std::sync::Mutex::new(Vec::new()))))
+                .launch_options(options)
                 .with_terminal_support()
                 .build()
                 .expect("build launcher with terminal support"),
         );
-        let bundle = Bundle::new("tty");
+        let bundle = Bundle::new(if init { "tty-init" } else { "tty" });
         let ld = make_rootfs(&bundle.rootfs(), true);
         write_config(&bundle, &ld, &["--tty-report"], json!([]));
         let path = bundle.dir.join("config.json");
@@ -3558,7 +3566,8 @@ mod linux {
             serde_json::from_slice(&std::fs::read(&path).expect("read config")).expect("json");
         config["process"]["terminal"] = json!(true);
         std::fs::write(&path, serde_json::to_vec(&config).expect("serialize")).expect("write");
-        let id = ContainerId::new(format!("pltty{tag}")).expect("id");
+        let id =
+            ContainerId::new(format!("pltty{}{tag}", if init { "i" } else { "" })).expect("id");
         do_create(env, &bundle, &id);
 
         wait_single_thread();
@@ -3612,10 +3621,14 @@ mod linux {
                 format!("{want},{want},{want}"),
                 "fd 0-2 must be the same pty slave of the master"
             );
+            // `--init` では workload は PID 1 の子で、自分のセッションのリーダー。
+            let session = value_of(&lines, "TTY_SESSION");
+            let (sid, pid) = session.split_once(" PID ").expect("TTY_SESSION");
+            assert_eq!(sid, pid, "the workload is the session leader: {session}");
             assert_eq!(
-                value_of(&lines, "TTY_SESSION"),
-                "1 PID 1",
-                "init is the session leader"
+                pid == "1",
+                !init,
+                "PID 1 runs the workload only without --init: {session}"
             );
             assert_eq!(value_of(&lines, "TTY_CTTY_MATCHES_FD0"), "true");
             // terminal 有効では pivot 後の `/dev/console` が同じ slave の bind(OCI-4・CORE-2)。
@@ -3635,9 +3648,15 @@ mod linux {
             children_of_self().is_empty(),
             "no child may remain after terminate"
         );
-        println!(
-            "production_launcher: init pty allocated from the container devpts and master handed over (scenario=pty-init)"
-        );
+        if init {
+            println!(
+                "production_launcher: init pty handed over by the --init PID 1 and the workload leads its session (scenario=pty-init-with-init)"
+            );
+        } else {
+            println!(
+                "production_launcher: init pty allocated from the container devpts and master handed over (scenario=pty-init)"
+            );
+        }
     }
 
     /// シナリオ N(NET-6・CORE-6・SEC-1): `Loopback` モードの起動で、コンテナがホストと別の netns に入り、

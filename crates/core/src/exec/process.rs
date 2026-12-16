@@ -422,7 +422,7 @@ pub enum ChildExit {
 
 /// `waitpid` の status を解釈する（純関数）。stopped / continued は `None`（WUNTRACED を渡さない
 /// ため通常は到達せず、呼び出し側が fail-closed でエラーにする）。
-fn decode_wait_status(status: i32) -> Option<ChildExit> {
+pub(super) fn decode_wait_status(status: i32) -> Option<ChildExit> {
     let low = status & 0x7f;
     if low == 0 {
         Some(ChildExit::Exited((status >> 8) & 0xff))
@@ -2711,13 +2711,15 @@ pub(super) fn child_main(
 fn run_child(
     rootfs: &Path,
     entry: &Entrypoint,
-    stages: StagePipeline,
+    mut stages: StagePipeline,
     setup: Option<PrePivotSetup<'_>>,
     nulling: StdioNulling,
     pty: Option<ExecPtySender>,
 ) -> Result<Infallible, ExecError> {
     // 状態 pipe は pivot 前段の報告（`P`/`F`）に続き、終端でも exec 前の 2 行目（`R`/`E`）に使う（#2624）。
     let status = setup.and_then(|s| s.status);
+    let init_process = stages.init_process();
+    let init_report = stages.take_init_report();
     // 端末つき起動なら、`run_child_then` が pre-stage で pty を割り当て `/dev/console` へ bind する(#4071)。
     let terminal_console = pty.is_some();
     run_child_then(
@@ -2757,15 +2759,97 @@ fn run_child(
                     return Err(err);
                 }
             };
-            exec_entrypoint_verified_reporting(
-                report.new_root_mnt_id,
-                entry,
-                nulling,
-                status,
-                terminal,
-            )
+            let pivot_mnt_id = report.new_root_mnt_id;
+            if !init_process {
+                return exec_entrypoint_verified_reporting(
+                    pivot_mnt_id,
+                    entry,
+                    nulling,
+                    status,
+                    terminal,
+                );
+            }
+            // --init の端末つき起動: 受信側は master の送り手を PID 1 と照合するため、送信と slave の付け替えを
+            // fork の前に PID 1 で済ませる。子は master を継承せず、付け替え後の fd 0〜2 だけを持つ（CRI-6・SEC-1）。
+            let nulling = match terminal {
+                None => nulling,
+                Some((sender, init)) => {
+                    let attached = verify_pivot_root(pivot_mnt_id)
+                        .map_err(|e| (ExecPhaseStep::VerifyRoot, Box::new(e)))
+                        .and_then(|()| {
+                            attach_launch_pty(sender, init)
+                                .map_err(|e| (ExecPhaseStep::Pty, Box::new(e)))
+                        });
+                    match attached {
+                        Ok(n) => n,
+                        Err((step, err)) => {
+                            if let Some(status) = status {
+                                report_exec_failure_best_effort(status, step, &err);
+                            }
+                            return Err(*err);
+                        }
+                    }
+                }
+            };
+            fork_init_then(init_report, move || {
+                exec_entrypoint_verified_reporting(pivot_mnt_id, entry, nulling, status, None)
+            })
         },
     )
+}
+
+/// `--init`（方式 B）の PID 1。exec せずに子を fork し、子が `exec` でエントリポイントを実行する（SUP-8）。
+///
+/// - 前提: 全段（seccomp・Landlock を含む）を通した後に呼ぶ。init も子と同じ制限の下に残る
+/// - 戻らない: init は `init_reaper::run_as_init` の終了コードで `_exit` する（stdout を flush しない）。`close_range` で
+///   閉じた fd の所有者（段のフック等）を呼び出し元へ戻って drop させない（二重 close になる）
+/// - エラー: fork までの失敗。子は無く `R` も書かれないので、親は未起動と判定する
+/// - non-dumpable は fork の前に掛ける（子が exec した後のコンテナのコードが init へ ptrace する窓を作らない）
+/// - `report`: 回収の要約の送り先。close-on-exec なので子のエントリポイントへは渡らない
+fn fork_init_then(
+    report: Option<OwnedFd>,
+    exec: impl FnOnce() -> Result<Infallible, ExecError>,
+) -> Result<Infallible, ExecError> {
+    const STAGE: IsolationStage = IsolationStage::Spawn;
+    detach_session()?;
+    sys::set_non_dumpable().map_err(|e| ExecError::from_sys(e, STAGE, "prctl(PR_SET_DUMPABLE)"))?;
+    // pid namespace を共有する起動（PID 1 でない）でも、子の孤児をこの init へ再親付けさせる。
+    sys::set_child_subreaper(true)
+        .map_err(|e| ExecError::from_sys(e, STAGE, "prctl(PR_SET_CHILD_SUBREAPER)"))?;
+    // 引き継いだ stdout のバッファを flush しない（満杯の pipe・pty で止まり、端末の付け替え後はホストの出力が
+    // コンテナへ流れる。REPAIR-5・SEC-1）。子は exec するのでバッファを書き出さない。
+    let child = sys::fork_single_threaded_no_flush(
+        || match exec() {
+            Ok(never) => match never {},
+            Err(err) => {
+                let _ = writeln!(std::io::stderr(), "fandhe-container: {err}");
+                exit_code_for(&err)
+            }
+        },
+        EXIT_SETUP_FAILED,
+    )
+    .map_err(|e| ExecError::from_sys(e, STAGE, "fork"))?;
+    // 終了でも引き継いだバッファを flush しない（fork と同じ理由）。
+    sys::exit_without_flush(super::init_reaper::run_as_init(child, report))
+}
+
+/// 結合試験 `tests/init_reaper.rs` 専用: 要約の送り先なしで [`fork_init_then`] を通し、子は `program` を `args` で exec する
+/// （REPAIR-5・SUP-8・#5519）。init は主の子の終わり方で終了し、戻るのは fork までの失敗だけ。
+#[cfg(feature = "exec-test-support")]
+pub fn fork_init_exec_for_test(program: &str, args: &[&str]) -> ExecError {
+    use std::os::unix::process::CommandExt as _;
+    let failed = fork_init_then(None, || {
+        let err = std::process::Command::new(program).args(args).exec();
+        Err(ExecError::new(
+            ErrorCode::NotFound,
+            IsolationStage::Exec,
+            format!("exec failed: {err}"),
+        ))
+    });
+    match failed {
+        Ok(never) => match never {},
+        Err(err) => err,
+    }
 }
 
 /// pivot 前に rootfs へ載せるものの指定（TASK-29 追補・#1715。CORE-1・CORE-5・SEC-1）。

@@ -80,6 +80,15 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 証跡は #2688 の判断に従う。spec の SUP-5（孤児化しても稼働は継続する）・SUP-8（再監視下に戻る、または明示的に終了する）
 の文言と D3 は食い違わない。
 
+決定（2026-12-16 窓口の決定。#511 の 2 本目）:
+
+- `SIGCHLD` は fork の後に PID 1 側でブロックし、新しい `unsafe` を足さない。fork の前にブロックするとマスクが exec を
+  越えてエントリポイントへ漏れ、子で戻すには新しい `unsafe` が要る。fork の後のブロックでも取りこぼさないのは、待つ前に
+  `WNOHANG` で走査し、さらに 50ms ごとに走査し直すため。#512 で子のマスクの復元が要るなら、その本で承認を取る
+- 終了コードの最小の写像（正常終了はその値、シグナル死は `128 + n`）は #511 に入れ、supervisor の分類の更新は #512 に残す。
+  PID 1 は stderr へ書かない（読み手の止まった pipe や pty で書き込みが止まり、init が終われなくなるため）。
+  失敗を含む回収の要約（成否・回収した孤児の数・経過・主の子の終わり方）は、下の「回収の要約」の道でホストへ渡す
+
 ### `cgroup.kill` が無いカーネル
 
 `cgroup.kill` は Linux 5.14 以降（v5.14 `kernel/cgroup/cgroup.c` の `cgroup_kill_write`）。core の `kill` と exec は 5.14 未満を
@@ -90,14 +99,33 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 
 ## B の設計
 
-### 動き（たたき台）
+### 動き
 
-1. PID 1 は段（namespace・rootfs・capability）を終えた後に fork する。子は残りの段（Landlock・seccomp・listener の受け渡し）を
-   通してエントリポイントを exec する
-2. PID 1 はシグナルを `sigprocmask` でブロックし、`sigtimedwait` で期限つきに受ける（事実 2）。`SIGCHLD` なら
-   `waitpid(-1, WNOHANG)` を尽きるまで回す（namespace の init なので回収の対象はコンテナ内の子孫だけ）。それ以外の
-   シグナルは子のプロセスグループへ転送する
-3. 子が終われば、その終了コード（シグナル死は `128 + n`）で PID 1 も終わる
+実装は `crates/core/src/exec/process.rs` の `fork_init_then` と `crates/core/src/exec/init_reaper.rs` の `run_as_init`。
+
+1. PID 1 は全段（namespace・rootfs・capability・Landlock・seccomp）を通した後に fork する。子は状態 pipe へ `R` を書いて
+   エントリポイントを exec する。fork に失敗すれば `R` は書かれず、親は未起動と判定する
+2. PID 1 は fork の後に `SIGCHLD` をブロックし、`waitpid(-1, WNOHANG)` で回収を回す（namespace の init なので回収の対象は
+   コンテナ内の子孫だけ）。シグナルの転送は #512
+3. 子が終われば、その終了コード（シグナル死は `128 + n`）で PID 1 も `_exit` で終わる
+4. fork と終了のどちらでも、supervisor から引き継いだ stdout のバッファを flush しない。flush すると満杯の pipe・pty で
+   止まり、端末の付け替え後はホストの出力がコンテナへ流れる（REPAIR-5・SEC-1・#5519）
+
+### 回収の要約
+
+実装は `crates/core/src/exec/init_report.rs`。
+
+- supervisor（C）は中間プロセス（I）を fork する前に AF_UNIX の SOCK_STREAM の組を作り、init 側の端を I 経由で PID 1 へ渡す。
+  C と I は fork の後に自分の写しの init 側を閉じる。どちらかが持ち続けると、報告せずに死んだ init でも EOF が来ず、
+  読みは期限切れで終わるため
+- PID 1 は fd 3 以上を閉じるときに init 側の端だけを残す（close-on-exec なのでエントリポイントへは渡らない）。
+  回収ループの終わりに、成功・失敗のどちらでも要約を 1 行だけ書く。書けなくても終了コードは変えない
+- 行は `I <outcome> <others> <elapsed_us> <errno|-> <main|->` と LF。`main` は主の子の終わり方で、exit は `x<code>`
+  （0〜255）、シグナルは `s<n>`（1〜127）。回収できたとき（`ok`）だけ持つ
+- ホストは PID 1 を回収した後に要約を読み（期限 1 秒）、`{"event":"init_reap",...}` の 1 行を診断ログへ出す。
+  報告が無い・壊れている・期限切れも同じ形の 1 行で出す
+- 主の子が SIGSYS で終わった要約なら、ホストは `--init` なしと同じ補助の監査記録（`exit_signal`）を残す。init の終了
+  コード `128 + 31` では `exit(159)` と区別できないため。要約の端は non-dumpable の init だけが持つ
 
 ### B の封じ込め
 
@@ -109,9 +137,15 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 - **runtime の fd を閉じる**: PID 1 は状態 pipe・seccomp listener の端・ホストの dirfd（rootfs・cgroup・状態ルート）を
   持っている。漏れた fd は `/proc/<pid>/fd` や継承でコンテナからホストへ届く（CVE-2024-21626 型）。init は子を fork した
   後、0〜2 を除く fd を `close_range`（Linux 5.9 以降）で閉じ、子は exec の前に自分の受け渡し用の fd を閉じるか
-  close-on-exec にする。閉じた後に `/proc/self/fd` が 0〜2 だけであることを照合する
-- **同じ制限を掛ける**: init にも子と同じ seccomp / Landlock を掛ける（使う syscall は `rt_sigtimedwait`・`wait4`・`kill`・
-  `exit_group` 程度で、許可の一覧と実装時に照合する）
+  close-on-exec にする。実行時の `/proc/self/fd` の照合はせず、`close_range` の成功を拠り所にする（0〜2 だけが残ることは
+  結合試験 `crates/core/tests/init_reaper.rs` で照合する）。閉じた fd の所有者を drop させないよう、init は呼び出し元へ戻らない
+- **同じ制限を掛ける**: 全段の後に fork するので、init にも子と同じ seccomp / Landlock が掛かる
+- **fork の前に掛ける**: `PR_SET_DUMPABLE` を 0 にするのと `PR_SET_CHILD_SUBREAPER` は fork の前に掛ける。子の exec 後に
+  コンテナのコードが init へ届く窓を作らない
+- **新しい pid ns に限る**: 既存の pid ns へ参加する起動（pod の共有・TARGET）では init が PID 1 にならず、init の終了後も
+  子孫が残る。launch が fork の前に `InvalidArgument` で断る
+- **端末つき起動**: pty の master の送信と slave の付け替えは fork の前に PID 1 で済ませる。受信側は送り手を PID 1 と
+  照合し、子は master を継承せず slave の fd 0〜2 だけを持つ（CRI-6・SEC-1）
 
 ### B の帰結
 
@@ -140,6 +174,6 @@ re-adopt は終了ポリシーの後に回し、`always` / `unless-stopped` に�
 | 1 | #517 | 猶予停止（stop-signal → 猶予 → SIGKILL）。B と独立で、A の上で先に進められる。D3 の終了の手順も使う | supervisor ＋ 試験で 1 本 |
 | 2 | #513 | 孤児の検知（制御ソケットの不在と記録の照合。CLI と supervisor の起動時の走査で判定する） | 1 本 |
 | 3 | #514・#5508 | 終了ポリシー（D3 の契機と手順。#514）。re-adopt は #2688 の判断の後の別の本（#5508） | 1 本＋re-adopt 1〜2 本 |
-| 4 | #511 | B の回収ループ（`--init` の受け付け・PID 1 の fork・封じ込め・回収）。回収ループの部品（`crates/core/src/exec/init_reaper.rs`）が 1 本目で、配線と封じ込めは 2 本目 | core で 2 本 |
+| 4 | #511 | B の回収ループ（`--init` の受け付け・PID 1 の fork・封じ込め・回収）。回収ループの部品（`crates/core/src/exec/init_reaper.rs`）が 1 本目、core の fork・封じ込め・配線（`LaunchOptions::with_init`）が 2 本目、CLI の `--init` と supervisor への受け渡しが 3 本目 | core で 2 本・cli と supervisor で 1 本 |
 | 5 | #512 | B のシグナル転送と終了コードの写像（supervisor の分類の更新を含む） | 1 本 |
 | 6 | #515・#518 | 結合試験（孤児化からの終了・re-adopt、猶予停止と restart） | 各 1 本。一部は実機前提 |

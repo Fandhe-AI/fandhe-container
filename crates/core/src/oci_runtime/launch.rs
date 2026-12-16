@@ -1098,6 +1098,8 @@ pub struct ContainerChildProcess {
     seccomp_listener: std::sync::Mutex<Option<crate::exec::SeccompListener>>,
     /// `take_pty_master` で 1 回だけ取り出す init の pty の master(端末つき起動だけ。CRI-6・#4070)。
     pty_master: std::sync::Mutex<Option<crate::exec::PtyMaster>>,
+    /// init の回収の要約のホストの端(`--init` の起動だけ)。回収を初めて見たときに 1 回だけ読んで記録する(SUP-8)。
+    init_report: std::sync::Mutex<Option<std::fs::File>>,
     /// `terminate` が成功（回収を確かめられた）したときに 1 回呼ぶ通知。本番 launcher が起動台帳へ回収の
     /// 証跡を引き継ぐために付ける（CORE-2）。
     reap_notice: Option<ReapNotice>,
@@ -1192,6 +1194,7 @@ impl ContainerChildProcess {
             stdin: std::sync::Mutex::new(None),
             seccomp_listener: std::sync::Mutex::new(None),
             pty_master: std::sync::Mutex::new(None),
+            init_report: std::sync::Mutex::new(None),
             reap_notice: None,
             drop_notice: None,
             launch_isolation: None,
@@ -1336,6 +1339,31 @@ impl ContainerChildProcess {
         self
     }
 
+    /// init の回収の要約のホストの端を持たせる(`--init` の起動だけ `Some`。SUP-8)。
+    #[must_use]
+    pub(crate) fn with_init_report(self, chan: Option<std::fs::File>) -> Self {
+        *self
+            .init_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = chan;
+        self
+    }
+
+    /// PID 1 を回収した後に、init の要約を 1 回だけ読んで診断ログへ出す(SUP-8・REPAIR-4)。
+    /// 回収の前に読むと init の端が開いたままで期限切れになるため、回収を確かめた経路だけが呼ぶ。
+    /// 要約の主の子が SIGSYS で終わっていれば、`--init` なしと同じ補助の監査記録を残す(init の終了コード
+    /// `128 + 31` からは `exit(159)` と区別できないため。SEC-4)。要約は init だけが書ける(non-dumpable)。
+    fn log_init_report_once(&self) {
+        let chan = self
+            .init_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(main) = chan.and_then(|chan| crate::exec::log_host_report(&chan)) {
+            self.record_exit_signal_once(main);
+        }
+    }
+
     /// 包んでいる子のハンドル（終了待ち `wait_timeout` 等に使う）。
     pub fn child(&self) -> &crate::exec::ContainerChild {
         &self.child
@@ -1398,6 +1426,9 @@ impl LaunchedProcess for ContainerChildProcess {
             .child
             .wait_for_exit(timeout)
             .map_err(|e| TraitError::new(e.code, "failed to wait for the container process"))?;
+        if exit.is_some() {
+            self.log_init_report_once();
+        }
         match exit {
             None => Ok(None),
             Some(ChildExit::Exited(code)) => Ok(Some(ProcessExit::Exited(code))),
@@ -1413,6 +1444,7 @@ impl LaunchedProcess for ContainerChildProcess {
             .child
             .kill_and_reap(timeout)
             .map_err(|e| TraitError::new(e.code, "failed to terminate the container process"))?;
+        self.log_init_report_once();
         self.record_exit_signal_once(exit);
         if let Some(notice) = &self.reap_notice {
             (notice.0)();
@@ -2303,6 +2335,40 @@ mod tests {
         // SIGSYS が先に確定した後の terminate も数えない（terminate が先に SIGKILL を送る競合を避けるため後段）。
         let _ = process.terminate(t);
         assert_eq!(sink.snapshot().len(), 1);
+    }
+
+    /// SEC-4・SUP-8（#5512）: `--init` では init が `128 + 31` で終わり、終了状態から SIGSYS は分からない。
+    /// 要約の主の子が SIGSYS なら `exit_signal` を 1 件残し、`exit(159)` の要約では残さない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec4_5512_init_report_sigsys_records_exit_signal() {
+        use std::io::Write as _;
+        let t = Duration::from_secs(10);
+        for (line, want) in [
+            (&b"I ok 0 1 - s31\n"[..], 1usize),
+            (b"I ok 0 1 - x159\n", 0),
+        ] {
+            let (host, init) = crate::exec::report_channel().expect("channel");
+            std::fs::File::from(init).write_all(line).expect("send");
+            let (process, sink, pid) = exit_audit_process("exit 159", false);
+            let process = process.with_init_report(Some(host));
+            assert_eq!(
+                process.wait(t).expect("wait"),
+                Some(ProcessExit::Exited(159))
+            );
+            assert_eq!(
+                process.wait(Duration::ZERO).expect("wait again"),
+                Some(ProcessExit::Exited(159))
+            );
+            process.terminate(t).expect("terminate after reap");
+            let records = sink.snapshot();
+            assert_eq!(records.len(), want, "{line:?}");
+            if let Some(r) = records.first() {
+                assert_eq!(r.layer().as_str(), "exit_signal");
+                assert_eq!(r.exit_signal().map(|s| s.get()), Some(31));
+                assert_eq!(r.target_pid().map(|p| p.get()), Some(pid));
+            }
+        }
     }
 
     /// SEC-4・#2004: SIGSYS 以外の終了（SIGKILL・通常終了）では記録しない。

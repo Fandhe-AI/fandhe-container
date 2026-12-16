@@ -1231,6 +1231,8 @@ struct Spawned {
     root_identity: Option<crate::launch_isolation::RootIdentity>,
     /// PID 1 から受け取った init の pty の master(端末つき起動の本番の入口は必ず `Some`。CRI-6・SEC-1・#4070)。
     pty_master: Option<crate::exec::PtyMaster>,
+    /// init の回収の要約のホストの端(`--init` の本番の入口だけ `Some`。SUP-8)。
+    init_report: Option<std::fs::File>,
 }
 
 /// コンテナ ID ごとの起動結果(起動台帳の 1 件。CORE-2・REPAIR-5)。
@@ -1771,6 +1773,20 @@ impl Inner {
                 "stdin pipe cannot be combined with a terminal; write to the pty master instead",
             ));
         }
+        // `--init` は新しい pid ns の PID 1 であることに頼る（init の終了でカーネルが残りの子孫を止める）。既存の pid ns
+        // （TARGET・pod の共有）へ参加すると PID 1 にならず、init の終了後も子孫が残るため fork の前に断る（SUP-8・SEC-1）。
+        #[cfg(target_os = "linux")]
+        if options.init()
+            && spec
+                .namespace_join()
+                .and_then(|j| j.pid_identity())
+                .is_some()
+        {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "init cannot be combined with joining an existing pid namespace",
+            ));
+        }
         // ID 写像の holder は fork でメモリを継承し dumpable になるため、呼び出し元のメモリにある注入内容は拒否する(#2628)。
         refuse_inject_with_subordinate(self.privilege, options)?;
         // 実効の tmpfs 集合を 1 回だけ確定する(Landlock の暗黙規則・利用者 tmpfs・bind との重なりの検査・子へ渡す集合は、
@@ -1916,6 +1932,9 @@ impl Inner {
         stages = stages
             .with_rlimits(launch_rlimits.clone())
             .map_err(|e| to_trait_error(&e))?;
+        if options.init() {
+            stages = stages.with_init_process();
+        }
         let merged_env = options.merged_env(spec.env());
         let entry = entrypoint_of(spec, &merged_env)?;
         let isolation = isolation_config_of(spec, options.ipc())?;
@@ -2040,6 +2059,7 @@ impl Inner {
             mount_identities,
             root_identity,
             pty_master,
+            init_report,
         } = spawned;
         // pid 0 は実在する子ではない(`kill(0)` は自プロセスグループへ届くため、触らずに拒否する)。
         if child.pid() == 0 {
@@ -2098,6 +2118,7 @@ impl Inner {
             .with_stdin(stdin)
             .with_seccomp_listener(listener)
             .with_pty_master(pty_master)
+            .with_init_report(init_report)
             .with_launch_isolation(isolation_record)
             .with_launch_rlimits(launch_rlimits)
             .with_exit_audit(self.exit_audit_sink(), id.clone())
@@ -2771,6 +2792,7 @@ impl LaunchOps for RealOps {
             mount_identities: Some(launched.mount_identities),
             root_identity: launched.root_identity,
             pty_master: launched.pty_master,
+            init_report: launched.init_report,
         })
     }
 
@@ -3110,6 +3132,7 @@ mod tests {
                         .expect("host pty")
                         .0
                 }),
+                init_report: None,
             })
         }
 
@@ -3420,6 +3443,23 @@ mod tests {
 
     fn rootless() -> IsolationPrivilege {
         IsolationPrivilege::RootlessSingleId
+    }
+
+    /// SUP-8(#511): `--init` の指定だけがステージ列を自前の最小 init にする(既定は exec する PID 1 のまま)。
+    #[test]
+    fn sup8_511_init_option_reaches_the_pipeline() {
+        for init in [false, true] {
+            let spec = spec_for("init", serde_json::json!({}));
+            let ev = events();
+            let mut l = launcher(FakeOps::new(&ev), rootless(), None);
+            l.inner.launch_options =
+                Some(options_with(&[], true, &[], LaunchIpcMode::Private).with_init(init));
+            let p = l.launch(&spec, Duration::from_secs(1)).expect("launch");
+            p.terminate(Duration::from_secs(5)).expect("terminate");
+            let log = ev.lock().unwrap().clone();
+            let spawn = log.iter().find(|e| e.starts_with("spawn ")).expect("spawn");
+            assert!(spawn.contains(&format!("init_process: {init}")), "{spawn}");
+        }
     }
 
     /// CORE-5・SEC-1: 順序は 単一スレッド確認 → Landlock → spawn で、ステージ列に Landlock の ruleset が必ず入る。
@@ -5902,6 +5942,33 @@ mod tests {
             let err = l.launch(&spec, Duration::from_secs(1)).err().expect(name);
             assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{name}");
             assert_eq!(err.message(), message, "{name}");
+            assert!(!ev.lock().unwrap().iter().any(|e| e.starts_with("spawn")));
+        }
+        let _ = live.kill();
+        let _ = live.wait();
+    }
+
+    /// SUP-8・SEC-1: `--init` と既存の pid ns への参加（pod の共有・TARGET）の併用は spawn の前に `InvalidArgument`。
+    #[test]
+    fn sup8_511_init_with_joined_pid_namespace_is_refused_before_spawn() {
+        let (mut live, live_fd) = pid_target_child(false);
+        let join =
+            || super::super::NamespaceJoin::for_test_with_pid(null_fd(), null_fd(), null_fd());
+        let base = || options_with(&[], true, &[], LaunchIpcMode::Private).with_init(true);
+        let target = super::super::PinnedPidTarget::for_test(live_fd, null_fd(), null_identity());
+        for (name, options) in [("pod", base()), ("target", base().with_pid_target(target))] {
+            let spec =
+                spec_for("init-pid-join", serde_json::json!({})).with_namespace_join(Some(join()));
+            let ev = events();
+            let mut l = launcher(FakeOps::new(&ev), rootless(), None);
+            l.inner.launch_options = Some(options);
+            let err = l.launch(&spec, Duration::from_secs(1)).err().expect(name);
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{name}");
+            assert_eq!(
+                err.message(),
+                "init cannot be combined with joining an existing pid namespace",
+                "{name}"
+            );
             assert!(!ev.lock().unwrap().iter().any(|e| e.starts_with("spawn")));
         }
         let _ = live.kill();

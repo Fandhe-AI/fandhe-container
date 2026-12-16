@@ -6,15 +6,17 @@
 #![cfg(target_os = "linux")]
 
 use std::num::NonZeroU32;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::traits::{
-    ContainerId, ContainerStatus, CreateStateRequest, StateStore, SupervisionState,
+    ContainerId, ContainerStatus, CreateStateRequest, ErrorCode, StateStore, SupervisionState,
+    TraitError,
 };
-use fandhe_container_supervisor::control::listener::ControlListener;
+use fandhe_container_supervisor::control::listener::{ControlListener, effective_uid};
 use fandhe_container_supervisor::init::{OrphanCheck, detect_orphan};
 use fandhe_container_supervisor::state::{SupervisedState, open_default_store};
 
@@ -28,9 +30,9 @@ const LIMIT: Duration = Duration::from_secs(10);
 struct TempRoot(PathBuf);
 
 impl TempRoot {
-    fn new() -> Self {
+    fn new(tag: &str) -> Self {
         use std::os::unix::fs::DirBuilderExt as _;
-        let p = std::env::temp_dir().join(format!("fc-orphan-it-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("fc-orphan-it-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
         Self(p)
@@ -68,14 +70,90 @@ fn wait_for(path: &Path) {
 }
 
 fn detect(store: &Arc<dyn StateStore>, root: &Path) -> OrphanCheck {
+    detect_until(store, root, Instant::now() + LIMIT).unwrap()
+}
+
+fn detect_until(
+    store: &Arc<dyn StateStore>,
+    root: &Path,
+    deadline: Instant,
+) -> Result<OrphanCheck, TraitError> {
+    detect_orphan(
+        store.as_ref(),
+        root,
+        &ContainerId::new(ID).unwrap(),
+        deadline,
+    )
+}
+
+/// 記録を作り、`supervisor_pid` に自 pid を書いた（監視中と記録された）ストアを返す。
+fn supervised_store(root: &TempRoot) -> Arc<dyn StateStore> {
     let id = ContainerId::new(ID).unwrap();
-    detect_orphan(store.as_ref(), root, &id, Instant::now() + LIMIT).unwrap()
+    let store = open_default_store(Some(root.0.clone())).unwrap();
+    let req = CreateStateRequest::new(ContainerStatus::created(id.clone(), None), root.0.clone())
+        .unwrap();
+    store.create(&req).unwrap();
+    let pid = NonZeroU32::new(std::process::id()).unwrap();
+    SupervisedState::attach(Arc::clone(&store), id)
+        .unwrap()
+        .write_supervision(SupervisionState::new(Some(pid), None, 0))
+        .unwrap();
+    store
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// SUP-8: 不在（`ENOENT`・`ECONNREFUSED`）以外の失敗は孤児と決めずに `Err` で返す（fail-closed）。
+#[test]
+fn sup8_513_unverifiable_channel_is_not_orphaned() {
+    // listen 中のソケットに書き込み権が無い（`EACCES`）。
+    let root = TempRoot::new("eacces");
+    let store = supervised_store(&root);
+    let sock = root.0.join(ID).join("supervisor.sock");
+    let _live = UnixListener::bind(&sock).unwrap();
+    set_mode(&sock, 0o000);
+    let result = detect_until(&store, &root.0, Instant::now() + LIMIT);
+    if effective_uid().unwrap() == 0 {
+        // root は権限の検査を受けずに接続でき、listen 中の相手を見つける。
+        assert_eq!(result.unwrap(), OrphanCheck::Supervised);
+    } else {
+        let e = result.unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Internal);
+        assert_eq!(
+            e.message(),
+            "the supervisor control channel could not be probed"
+        );
+    }
+}
+
+/// SUP-8・REPAIR-5: 期限切れは不在と取り違えず `Timeout`（開始時に過ぎている・再試行の窓より先に期限が来る）。
+#[test]
+fn sup8_repair5_513_deadline_is_timeout_not_orphan() {
+    let root = TempRoot::new("deadline");
+    let store = supervised_store(&root);
+    let e = detect_until(&store, &root.0, Instant::now()).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Timeout);
+
+    // 残骸のソケット（`ECONNREFUSED`）。期限 100ms は再試行の窓 500ms より短い。
+    drop(UnixListener::bind(root.0.join(ID).join("supervisor.sock")).unwrap());
+    let e = detect_until(&store, &root.0, Instant::now() + Duration::from_millis(100)).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Timeout);
+    // 窓より長い期限なら同じ残骸を不在と判定する（上の Timeout が環境の不具合でないことの対照）。
+    assert_eq!(
+        detect(&store, &root.0),
+        OrphanCheck::Orphaned {
+            supervisor_pid: NonZeroU32::new(std::process::id()).unwrap()
+        }
+    );
 }
 
 /// SUP-8・SUP-5: supervisor の SIGKILL 後、残ったソケットと `supervisor_pid` から孤児と判定する。
 #[test]
 fn sup8_513_killed_supervisor_is_detected_as_orphan() {
-    let root = TempRoot::new();
+    let root = TempRoot::new("kill");
     let id = ContainerId::new(ID).unwrap();
     let store = open_default_store(Some(root.0.clone())).unwrap();
     let req = CreateStateRequest::new(ContainerStatus::created(id.clone(), None), root.0.clone())

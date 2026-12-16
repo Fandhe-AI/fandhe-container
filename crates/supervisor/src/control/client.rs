@@ -327,18 +327,31 @@ impl ProcessSignaler for ControlSignaler {
     }
 }
 
+/// [`probe_listener`] の結果（SUP-8）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "non-Linux probe always returns Unimplemented")
+)]
+pub(crate) enum ListenerProbe {
+    /// 接続でき、相手が同じ実効 uid だった。
+    Present,
+    /// 再試行の窓を通して `ENOENT`・`ECONNREFUSED` だけが返った（ソケットが無い・残骸だけ）。
+    Absent,
+}
+
 /// 制御ソケットに listen 側が居るかを確かめる（要求は送らずに閉じる。孤児の検知 `crate::init`。SUP-8）。
 ///
-/// - 戻り値: 接続でき、相手が同じ実効 uid なら `Ok`
-/// - エラー: 居ない（ソケットが無い・残骸だけ）は `Unavailable`、backlog 満杯のまま期限切れは `Timeout`、
-///   別 uid の相手は `PermissionDenied`。非 Linux は `Unimplemented`
+/// - 戻り値: 不在と言えるのは `ENOENT`・`ECONNREFUSED` が再試行の窓の終わりまで続いたときの `Absent` だけ
+/// - エラー: 期限切れは `Timeout`、別 uid の相手は `PermissionDenied`。状態ディレクトリの検証・それ以外の OS エラー・
+///   資格情報の取得の失敗も `Err`（不在と決めない。fail-closed）。非 Linux は `Unimplemented`
 /// - 副作用: 相手の supervisor は要求の無い接続を `Malformed` の拒否としてログと失敗数に数える。今は呼び出し元が無く、
 ///   CLI・起動時の走査へ配線するとき（#514）に扱いを決める
 pub(crate) fn probe_listener(
     state_root: &std::path::Path,
     id: &ContainerId,
     deadline: Instant,
-) -> Result<(), TraitError> {
+) -> Result<ListenerProbe, TraitError> {
     #[cfg(target_os = "linux")]
     {
         linux::probe_listener(state_root, id, deadline)
@@ -581,19 +594,58 @@ mod linux {
         }
     }
 
-    /// [`super::probe_listener`] の本体。状態ディレクトリの検証と接続の再試行は要求の送信と同じ経路を通す。
+    /// [`super::probe_listener`] の本体。状態ディレクトリの検証は要求の送信と同じ。接続の再試行は不在と期限切れを
+    /// 分けるため [`connect_with_retry_window`] を使わずに持つ（あちらは窓の終わりを期限より先に `Unavailable` にする）。
     pub(super) fn probe_listener(
         state_root: &Path,
         id: &ContainerId,
         deadline: Instant,
-    ) -> Result<(), TraitError> {
+    ) -> Result<super::ListenerProbe, TraitError> {
+        if Instant::now() >= deadline {
+            return Err(timeout());
+        }
         let euid = effective_uid()?;
         let dir = open_state_dir(state_root, id, euid)?;
+        if Instant::now() >= deadline {
+            return Err(timeout());
+        }
         let path = path_via_fd(&dir, CONTROL_SOCKET_NAME);
-        let stream = connect_with_retry_window(&path, deadline, CONNECT_RETRY_WINDOW, &|| false)?;
+        let retry_until = deadline.min(Instant::now() + CONNECT_RETRY_WINDOW);
+        let stream = loop {
+            let interval = match crate::sys::connect_unix_nonblocking(&path) {
+                Ok(s) => break s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(timeout());
+                    }
+                    if now >= retry_until {
+                        return Ok(super::ListenerProbe::Absent);
+                    }
+                    CONNECT_RETRY_INTERVAL
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(timeout());
+                    }
+                    CONNECT_BACKLOG_INTERVAL
+                }
+                Err(e) => {
+                    crate::control::os_errno::record(&e);
+                    return Err(probe_failed());
+                }
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(interval.min(remaining));
+        };
         let cred = crate::sys::peer_credentials(stream.as_fd()).map_err(|e| {
             crate::control::os_errno::record(&e);
-            unavailable()
+            probe_failed()
         })?;
         if !peer_allowed(cred.uid, euid) {
             return Err(TraitError::new(
@@ -601,7 +653,15 @@ mod linux {
                 "the supervisor control channel peer is not trusted",
             ));
         }
-        Ok(())
+        Ok(super::ListenerProbe::Present)
+    }
+
+    /// 不在とも生存とも言えない接続の失敗（`Unavailable` と分けて、不在と取り違えられないようにする）。
+    fn probe_failed() -> TraitError {
+        TraitError::new(
+            ErrorCode::Internal,
+            "the supervisor control channel could not be probed",
+        )
     }
 
     /// 期限と取り消しつきの接続。再試行窓は通常 [`CONNECT_RETRY_WINDOW`]。終了の購読は窓を 0 にする（状態が `Running` と分かっていて、

@@ -7,8 +7,8 @@
 //! コンテナ内で exec されるプロセスの環境変数である。上流との対応は `apply_cdi_env` の doc を参照。
 //!
 //! # 呼び出し文脈
-//! core の実行層が config.json の `process.env` を base として本関数へ渡し、戻りの列を `process.env` へ戻して
-//! exec する想定。配線は #2774、実機 GPU での確認は #552。`--env` と CDI env の優先順位も #2774 で決める。
+//! 起動の経路の合成は core の `LaunchOptions::merged_env` が行う（`process.env` → CDI の env → `--env`。順の理由は
+//! `docs/design/cri-devices-cdi.md`）。本関数は上流と同じ合成の参照実装で、実機 GPU での確認（#552）が使う。
 //!
 //! # 判断と残余
 //! - `LD_PRELOAD` 等のキー名の許可リストは設けない（上流に規則が無い）。CDI spec 自体の信頼は読み込み側

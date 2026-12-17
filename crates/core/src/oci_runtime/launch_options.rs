@@ -67,6 +67,8 @@ pub struct LaunchOptions {
     rlimits: Rlimits,
     /// `--env` の上書き(`KEY=VALUE`。`with_env` で検証済み)。
     env: Vec<String>,
+    /// CDI の `containerEdits.env`(`with_cdi_env` で検証済み。`--env` より先に重ねる。GPU-2)。
+    cdi_env: Vec<String>,
     /// `--cap-drop` の集合(config.json 由来の許可集合から除く。空なら何もしない)。
     capability_drop: CapabilitySet,
     /// `--cap-add` の集合(drop の後に戻す。core の `resolve_add_drop` で既定の部分集合と検証済み)。
@@ -104,6 +106,7 @@ impl std::fmt::Debug for LaunchOptions {
             .field("ipc", &self.ipc)
             .field("rlimits", &self.rlimits)
             .field("env_count", &self.env.len())
+            .field("cdi_env_count", &self.cdi_env.len())
             .field("capability_drop", &self.capability_drop)
             .field("capability_add", &self.capability_add)
             .field("root_readonly", &self.root_readonly)
@@ -118,6 +121,13 @@ impl std::fmt::Debug for LaunchOptions {
         d.field("cdi_device_node_count", &self.cdi_device_nodes.len());
         d.finish()
     }
+}
+
+/// `KEY=VALUE`(キー非空)・NUL なし・長さの上限以内か。
+fn env_entry_valid(entry: &str) -> bool {
+    entry.len() <= CONFIG_MAX_STRING_BYTES
+        && !entry.contains('\0')
+        && entry.split_once('=').is_some_and(|(k, _)| !k.is_empty())
 }
 
 fn invalid(message: &'static str) -> TraitError {
@@ -167,6 +177,7 @@ impl LaunchOptions {
             ipc,
             rlimits: Rlimits::default(),
             env: Vec::new(),
+            cdi_env: Vec::new(),
             capability_drop: CapabilitySet::empty(),
             capability_add: CapabilitySet::empty(),
             root_readonly: false,
@@ -347,15 +358,23 @@ impl LaunchOptions {
         if env.len() > CONFIG_MAX_ENV {
             return Err(invalid("too many environment overrides"));
         }
-        for entry in &env {
-            let valid = entry.len() <= CONFIG_MAX_STRING_BYTES
-                && !entry.contains('\0')
-                && entry.split_once('=').is_some_and(|(k, _)| !k.is_empty());
-            if !valid {
-                return Err(invalid("an environment override is malformed"));
-            }
+        if !env.iter().all(|e| env_entry_valid(e)) {
+            return Err(invalid("an environment override is malformed"));
         }
         self.env = env;
+        Ok(self)
+    }
+
+    /// CDI の `containerEdits.env` を持たせる(GPU-2)。[`Self::merged_env`] が `process.env` の後・`--env` の前に重ねる。
+    ///
+    /// - 前提: gpu の集計で同じキーの値の食い違いは拒否済み。core は件数・形式を [`Self::with_env`] と同じ規則で再検証する
+    /// - エラー: 件数超過・形式違反は固定文言(キー・値を含まない。A09)の `InvalidArgument`
+    /// - 未対応(REPAIR-3): exec・healthcheck の env には載らない(保存する起動オプションの文書に CDI の env が無い)
+    pub fn with_cdi_env(mut self, env: Vec<String>) -> Result<Self, TraitError> {
+        if env.len() > CONFIG_MAX_ENV || !env.iter().all(|e| env_entry_valid(e)) {
+            return Err(invalid("invalid CDI env"));
+        }
+        self.cdi_env = env;
         Ok(self)
     }
 
@@ -444,15 +463,16 @@ impl LaunchOptions {
         self.capability_add
     }
 
-    /// `process.env`(`base`)へ上書きを重ねた env。既存のキーはその位置で値を置き換え、新しいキーは末尾へ足す
-    /// (`--env` の後勝ち・初出位置の保持。`base` 側に同じキーが複数あれば最初の位置を置き換え、残りは落とす)。
+    /// `process.env`(`base`)へ CDI の env、続けて `--env` を重ねた env(同じキーは `--env` が勝つ)。既存のキーはその位置で
+    /// 値を置き換え、新しいキーは末尾へ足す(後勝ち・初出位置の保持。`base` 側に同じキーが複数あれば最初の位置を置き換え、
+    /// 残りは落とす)。
     pub fn merged_env(&self, base: &[String]) -> Vec<String> {
         // キー部分(`=` より前。`=` が無ければ全体)。スライスの添字は使わない。
         fn key_of(s: &str) -> &str {
             s.split_once('=').map_or(s, |(k, _)| k)
         }
         let mut out: Vec<String> = base.to_vec();
-        for over in &self.env {
+        for over in self.cdi_env.iter().chain(&self.env) {
             let k = key_of(over);
             match out.iter().position(|e| key_of(e) == k) {
                 Some(i) => {
@@ -807,6 +827,45 @@ mod tests {
             .with_env(many)
             .expect_err("rejected");
         assert_eq!(err.message(), "too many environment overrides");
+    }
+
+    /// GPU-2・SUP-12: CDI の env は `process.env` を上書きし、同じキーの `--env` がさらに上書きする(設定の順に依らない)。
+    #[test]
+    fn gpu2_cdi_env_is_overridden_by_user_env() {
+        let base = vec!["PATH=/bin".to_owned(), "A=1".to_owned()];
+        let cdi = vec!["A=cdi".to_owned(), "B=cdi".to_owned(), "C=cdi".to_owned()];
+        let user = vec!["B=user".to_owned()];
+        let d = || LaunchOptions::try_default().expect("d");
+        let cdi_first = d()
+            .with_cdi_env(cdi.clone())
+            .unwrap()
+            .with_env(user.clone())
+            .unwrap();
+        let user_first = d().with_env(user).unwrap().with_cdi_env(cdi).unwrap();
+        let want = vec!["PATH=/bin", "A=cdi", "B=user", "C=cdi"];
+        assert_eq!(cdi_first.merged_env(&base), want);
+        assert_eq!(user_first.merged_env(&base), want);
+        assert!(format!("{cdi_first:?}").contains("cdi_env_count: 3"));
+    }
+
+    /// GPU-2・A09: 不正な CDI の env は固定文言で拒否する(キー・値を含めない)。
+    #[test]
+    fn gpu2_with_cdi_env_rejects_malformed() {
+        let many = vec!["A=1".to_owned(); CONFIG_MAX_ENV + 1];
+        for bad in [
+            vec!["NOEQ".to_owned()],
+            vec!["=v".to_owned()],
+            vec!["K=\0".to_owned()],
+            many,
+            vec![format!("K={}", "v".repeat(CONFIG_MAX_STRING_BYTES))],
+        ] {
+            let err = LaunchOptions::try_default()
+                .expect("d")
+                .with_cdi_env(bad)
+                .expect_err("rejected");
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            assert_eq!(err.message(), "invalid CDI env");
+        }
     }
 
     /// SUP-12: Host と /dev/shm の組み合わせは拒否する。

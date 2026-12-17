@@ -42,7 +42,14 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 配線の現状（#2774）:
 
 - 済み: supervisor の `cdi_start` が名前を解決し、`deviceNodes` の cgroup の追加規則を core の `CgroupLimitPlan` へ載せる。
-  未対応の edits（mounts・hooks・env・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
+  未対応の edits（mounts・hooks・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
+- 済み: env。`CdiStartPlan::apply_to_launch_options` が core の `LaunchOptions::with_cdi_env` へ載せ、`merged_env` が
+  config.json の `process.env` → CDI の env → 利用者の `--env` の順に重ねる（同じキーは後が勝つ）。理由: CDI の env は
+  デバイスの既定値で、上流の CDI も `process.env` の上に重ねる。利用者が明示した値はデバイスの既定より優先する（Docker の
+  `--env` がイメージの `ENV` を上書きするのと同じ向き）。形式・件数は core が再検証し、`message` は固定文言（キー・値を含まない）。
+  exec・healthcheck の env には載らない（後続）
+- 拒否のまま: hooks。spec が指定するホストのバイナリを動かすため、実行の配線と信頼の前提（下の「受け入れの前に」）が
+  揃うまで `Unimplemented` で拒否し、黙って落とさない（`message` に名前・パスを含まない）
 - 済み: rootless の `deviceNodes` を `CdiStartPlan::apply_to_launch_options` が core の `LaunchOptions` へ検証済みの要求として載せ、
   init が pivot の前にホストの `/dev` のノードと照合して bind する（major / minor は期待値。外から受けた値で作らない）。
   bind したノードと中間ディレクトリの識別子は Landlock の記録（`MountedBy::CdiDeviceNode`・`CdiDeviceDir`）に残す。
@@ -51,8 +58,8 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   `LaunchOptions::with_cdi_device_nodes` が `InvalidArgument`、rootless 以外の権限モデルとの組は launch の冒頭が
   fork の前に `FailedPrecondition` で拒否する（init まで遅らせない）。Landlock の記録の上限（`MAX_MOUNTED_TARGETS`）は
   各段の上限の合算にした（CDI はノードの上限 × 深さの上限。入力の段で数え直さずに済み、合算も数千件で確保の上限として足りる）
-- 後続: start の組み立て（`ProductionStartDeps::prepare_cgroup`・`build_launcher`）への接続、mounts、hooks と env
-  （`--env` との優先順位を決める）、seccomp、start の入力（CLI の `FCOPT1`・CRI の `cdi_devices`）への接続
+- 後続: start の組み立て（`ProductionStartDeps::prepare_cgroup`・`build_launcher`）への接続、mounts、hooks、
+  exec・healthcheck の env への CDI の env の反映（launch と揃える。#2713 の契約）、seccomp、start の入力（CLI の `FCOPT1`・CRI の `cdi_devices`）への接続
 - 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、
   user namespace の中の `mknod` は `EPERM` になる。ノードはホストのノードの bind で供給する
   （[cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)。2026-12-17 オーナー承認済み・#3000）

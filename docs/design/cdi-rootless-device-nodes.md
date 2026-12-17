@@ -15,7 +15,7 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 
 | 項目 | 場所と識別子 |
 | ---- | ------------ |
-| gpu の mknod | `crates/gpu/src/cdi_apply/device_nodes.rs` の `create_device_nodes`。モジュール doc に rootless の bind は未実装、`EPERM` は `PermissionDenied` のまま返すと明記 |
+| gpu の mknod | `crates/gpu/src/cdi_apply/device_nodes.rs` の `create_device_nodes`。`EPERM` は `PermissionDenied` のまま返す。rootless の振り分けは `crates/gpu/src/cdi_apply/supply.rs` の `device_node_supply`（#5549。本番の起動経路へは未接続） |
 | core の固定 6 種 | `crates/core/src/sys.rs` の `HostDeviceNode`（列挙子 6 つの固定表）・`verify_device_node_fd`（`rdev == makedev(固定表の値)` のみ照合）・`VerifiedDeviceNodeFd`・`open_tree_clone` |
 | core の供給方式の選択 | `crates/core/src/exec/devices.rs` の `DeviceSupply::BindFromHost`（`DevptsGidSource::Rootless` の申告で決まる）・`bind_host_devices`・`bind_one`・`roll_back_dev` |
 | `mounts[]` の bind の種別拒否 | `crates/core/src/exec/bind_mounts.rs` の `pin_source` → `sys::verify_bind_source_fd` → `BindSourceError::NotDirOrRegular` → `ViolationReason::BindSourceUnsupportedType`（試験 `sec1_source_unsupported_type_is_rejected`） |

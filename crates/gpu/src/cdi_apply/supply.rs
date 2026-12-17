@@ -4,7 +4,9 @@
 //! - 申告は core の [`DevptsGidSource`]。呼び出し側は core の `/dev` の作成に渡すのと同じ値を渡す
 //! - `mknodat` の `EPERM` を見て bind へ切り替えない（`create_device_nodes` は `PermissionDenied` を返す）
 //! - bind 側では種別・`permissions`・`fileMode`・`uid`・`gid`・マウントの照合（Q2〜Q5）をここでせず、core の
-//!   `create_default_devices_with_cdi` の検証型の結果をそのまま返させる。そのため値を補わず spec の指定を写す
+//!   `create_default_devices_with_cdi` の検証型の結果をそのまま返させる。`fileMode`・`uid`・`gid`・`permissions` は
+//!   spec の指定を補わずに写す。種別・major・minor は解決済みの値（spec の省略はホストの `lstat` で補ってある）
+//! - 本番の起動経路からは未接続（#2774・REPAIR-3）
 
 use super::{DeviceNodeKind, ResolvedDeviceNode};
 use fandhe_container_core::exec::{CdiDeviceNodeSpec, CdiNodeKind, DevptsGidSource};

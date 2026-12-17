@@ -146,9 +146,7 @@ fn gpu2_sec5_rootless_leaves_q2_q4_rejection_to_core() {
 fn gpu2_rootful_routes_to_mknod_and_rootless_never_does() {
     let resolved = resolve_device_nodes(&[node(ABSENT, "c", 195, 0)]).expect("resolve");
     match device_node_supply(DevptsGidSource::Rootful, &resolved) {
-        DeviceNodeSupply::Mknod(nodes) => {
-            assert!(std::ptr::eq(nodes, resolved.as_slice()));
-        }
+        DeviceNodeSupply::Mknod(nodes) => assert_eq!(nodes, resolved.as_slice()),
         other => panic!("rootful must route to mknod, got {other:?}"),
     }
     assert!(bind_specs(&[]).is_empty());

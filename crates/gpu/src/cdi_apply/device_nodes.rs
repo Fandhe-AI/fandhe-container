@@ -9,7 +9,7 @@
 //!    `mknodat` する。名前から開き直した fd ではなく、マウント時に得たルート fd を渡す。
 //! 4. `pivot_root`。1 プロセス 1 回、`MountIsolation::establish` と同じスレッドで呼ぶ。
 //!
-//! rootless では 3 の代わりに core の `create_default_devices_with_cdi` がホストのノードを bind する。どちらにするかは
+//! rootless では 2 と 3 の代わりに core の `create_default_devices_with_cdi` がホストのノードを bind する。どちらにするかは
 //! `device_node_supply` が申告で決め、`mknodat` の `EPERM` は `PermissionDenied` のまま返す（bind へ縮退しない）。
 //! 上記の core の実行フローへの配線は未実装（#2774・REPAIR-3）。
 //!

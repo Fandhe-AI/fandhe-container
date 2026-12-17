@@ -689,6 +689,19 @@ fn check_cdi_devices(devices: &[CdiDevice]) -> Result<(), CriError> {
     Ok(())
 }
 
+/// 利用者の annotations が cri の予約キー（image-id・cdi-devices）を持てば `annotations is invalid` で拒否する（GPU-2・SEC-1）。
+///
+/// 予約キーは cri の adapter だけが `CreateRequest` に付ける。利用者の値と区別できなくなる指定を入口で断つ。
+fn check_reserved_annotations(annotations: &BTreeMap<String, String>) -> Result<(), CriError> {
+    if [CRI_IMAGE_ID_ANNOTATION, CRI_CDI_DEVICES_ANNOTATION]
+        .iter()
+        .any(|k| annotations.contains_key(*k))
+    {
+        return Err(invalid("annotations"));
+    }
+    Ok(())
+}
+
 /// `additionalGids` 1 件あたりの JSON の大きさの見積もり（10 桁 + 区切り）。
 const ADDITIONAL_GID_JSON_BYTES: usize = 11;
 
@@ -1546,12 +1559,7 @@ fn build_inner(
         return Err(unsupported("devices"));
     }
     check_cdi_devices(&container.cdi_devices)?;
-    if [CRI_IMAGE_ID_ANNOTATION, CRI_CDI_DEVICES_ANNOTATION]
-        .iter()
-        .any(|k| container.annotations.contains_key(*k))
-    {
-        return Err(invalid("annotations"));
-    }
+    check_reserved_annotations(&container.annotations)?;
     // stop_signal は config.json に出さない（OCI の config に欄が無い）。停止時に StopRequest で運ぶため、
     // ここでは値域だけを検証する（未知の値は INVALID_ARGUMENT。CRI-2・#2668）。
     crate::stop_signal::linux_stop_signal(container.stop_signal)?;
@@ -1846,6 +1854,85 @@ mod tests {
 
     use super::*;
     use crate::error::CriErrorCode;
+
+    fn cdi(names: &[&str]) -> Vec<CdiDevice> {
+        names
+            .iter()
+            .map(|n| CdiDevice {
+                name: (*n).to_owned(),
+            })
+            .collect()
+    }
+
+    fn cdi_err(names: &[&str]) -> (CriErrorCode, String) {
+        let e = check_cdi_devices(&cdi(names)).expect_err("must reject");
+        (e.code(), e.message().to_owned())
+    }
+
+    /// `cdi_devices` の入口の境界（件数 128・1 件 256 バイト・形・`,`・重複）を具体値で照合する（GPU-2・CRI-2・SEC-1）。
+    #[test]
+    fn gpu2_cri2_check_cdi_devices_bounds() {
+        let rejected = (
+            CriErrorCode::InvalidArgument,
+            "cdi_devices is invalid".to_owned(),
+        );
+        assert!(check_cdi_devices(&[]).is_ok());
+        assert!(check_cdi_devices(&cdi(&["nvidia.com/gpu=0", "vendor.example/class=all"])).is_ok());
+
+        // 件数: 128 件は通り、129 件は拒否。
+        let names: Vec<String> = (0..129).map(|i| format!("v.example/c=d{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert!(check_cdi_devices(&cdi(&refs[..128])).is_ok());
+        assert_eq!(cdi_err(&refs), rejected);
+
+        // 長さ: 256 バイトは通り、257 バイトは拒否。
+        let prefix = "v.example/c=";
+        let at_max = format!("{prefix}{}", "a".repeat(256 - prefix.len()));
+        let over = format!("{prefix}{}", "a".repeat(257 - prefix.len()));
+        assert_eq!(at_max.len(), 256);
+        assert!(check_cdi_devices(&cdi(&[&at_max])).is_ok());
+        assert_eq!(cdi_err(&[&over]), rejected);
+
+        // 形・文字・区切り・重複。
+        for bad in [
+            "",
+            "nvidia.com",
+            "nvidia.com/gpu",
+            "/gpu=0",
+            "nvidia.com/=0",
+            "nvidia.com/gpu=",
+            "nvidia.com/gpu=0,1",
+            "nvidia.com/gpu=0 1",
+            "nvidia.com/gpu=\u{e9}",
+        ] {
+            assert_eq!(cdi_err(&[bad]), rejected, "{bad:?}");
+        }
+        assert_eq!(cdi_err(&["nvidia.com/gpu=0", "nvidia.com/gpu=0"]), rejected);
+    }
+
+    /// 利用者の annotations の予約キーだけを拒否し、似た名前や通常のキーは通す（GPU-2・SEC-1）。
+    #[test]
+    fn gpu2_sec1_check_reserved_annotations() {
+        for key in [CRI_IMAGE_ID_ANNOTATION, CRI_CDI_DEVICES_ANNOTATION] {
+            let map = BTreeMap::from([(key.to_owned(), "x".to_owned())]);
+            let e = check_reserved_annotations(&map).expect_err(key);
+            assert_eq!(e.code(), CriErrorCode::InvalidArgument);
+            assert_eq!(e.message(), "annotations is invalid");
+        }
+        let ok = BTreeMap::from([
+            (
+                "io.fandhe.container.cri.cdi-devices2".to_owned(),
+                "x".to_owned(),
+            ),
+            (
+                "io.fandhe.container.cri.image-id.extra".to_owned(),
+                "x".to_owned(),
+            ),
+            ("example.com/note".to_owned(), "x".to_owned()),
+        ]);
+        assert!(check_reserved_annotations(&ok).is_ok());
+        assert!(check_reserved_annotations(&BTreeMap::new()).is_ok());
+    }
 
     /// `ResolvedImage::with_tag` の再検証（CRI-2・OCI-1・REPAIR-12。#2901）。
     #[test]

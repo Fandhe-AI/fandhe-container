@@ -7,7 +7,10 @@
 use fandhe_container_core::cgroups::{
     CgroupLimitPlan, DeviceAccess, DevicePolicyMode, DeviceRule, DeviceType,
 };
+use fandhe_container_core::exec::DevptsGidSource;
 use fandhe_container_core::observability::{OpName, OpRecorder};
+use fandhe_container_core::oci_runtime::LaunchOptions;
+use fandhe_container_core::rootless::single_id_mapping;
 use fandhe_container_core::traits::ErrorCode;
 use fandhe_container_gpu::cdi_edits::{AggregatedEdits, aggregate_container_edits};
 use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
@@ -102,4 +105,78 @@ fn cri2_repair4_2774_malformed_name_is_rejected_and_recorded() {
         recorder.snapshot_op(&OpName::new(CDI_SPEC_READ_OP).unwrap()),
         None
     );
+}
+
+/// `char` だけの spec（rootless の bind の要求として受け付けられる形。ホストに無いパスで完全指定）。
+const CHAR_NODES: &str = r#"
+cdiVersion: "0.7.0"
+kind: example.com/gpu
+devices:
+  - name: "0"
+    containerEdits:
+      deviceNodes:
+        - {path: /dev/gpu0, type: c, major: 195, minor: 0, fileMode: 0o666}
+        - {path: /dev/fc-gpu/ctl, type: c, major: 195, minor: 255, permissions: rw}
+"#;
+
+/// gpu の `device_node_supply` から core の検証までを通した結果（rootless の申告）。
+fn apply_rootless(spec: &str) -> Result<LaunchOptions, fandhe_container_core::traits::TraitError> {
+    let map = single_id_mapping(1000).expect("single id mapping");
+    let plan = CdiStartPlan::from_edits(&edits(spec)).unwrap();
+    plan.apply_to_launch_options(
+        LaunchOptions::try_default().unwrap(),
+        DevptsGidSource::Rootless(&map),
+    )
+}
+
+/// GPU-2・CORE-6・SEC-5・#2774: rootless では gpu が解決したノードが core の検証を通って起動オプションに載る
+/// （ホストのノードとの照合は init が pivot 前に行うため、ここではホストに無いパスでも受け付ける）。
+#[test]
+fn gpu2_core6_2774_rootless_char_nodes_reach_launch_options() {
+    let options = apply_rootless(CHAR_NODES).expect("rootless char nodes");
+    assert!(format!("{options:?}").contains("cdi_device_node_count: 2"));
+    assert_ne!(options, LaunchOptions::try_default().unwrap());
+}
+
+/// GPU-2・SEC-5・#2774: core の検証の拒否（Q2 の FIFO・既定の名前との衝突）は `InvalidArgument` のまま返り、
+/// `message` はパスを含まない固定文言（CRI へ返しうる。A09）。
+#[test]
+fn gpu2_sec5_2774_invalid_nodes_are_rejected_by_core() {
+    let fifo = apply_rootless(NODES_ONLY).unwrap_err();
+    assert_eq!(fifo.code(), ErrorCode::InvalidArgument);
+    let reserved = apply_rootless(&CHAR_NODES.replace("/dev/gpu0", "/dev/pts/9")).unwrap_err();
+    assert_eq!(reserved.code(), ErrorCode::InvalidArgument);
+    for err in [&fifo, &reserved] {
+        assert_eq!(err.message(), "invalid CDI device nodes");
+        assert!(!err.message().contains("/dev"), "{}", err.message());
+    }
+}
+
+/// GPU-2・#2774: rootful の申告は `mknod` の配線が無いため `Unimplemented`。ノードが無ければ起動オプションを変えない。
+#[test]
+fn gpu2_2774_rootful_is_unimplemented_and_empty_is_unchanged() {
+    let plan = CdiStartPlan::from_edits(&edits(CHAR_NODES)).unwrap();
+    let err = plan
+        .apply_to_launch_options(
+            LaunchOptions::try_default().unwrap(),
+            DevptsGidSource::Rootful,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unimplemented);
+
+    let no_nodes = CHAR_NODES
+        .split("      deviceNodes:")
+        .next()
+        .unwrap()
+        .to_owned()
+        + "      env: []\n";
+    let empty = CdiStartPlan::from_edits(&edits(&no_nodes)).unwrap();
+    let map = single_id_mapping(1000).expect("single id mapping");
+    let options = empty
+        .apply_to_launch_options(
+            LaunchOptions::try_default().unwrap(),
+            DevptsGidSource::Rootless(&map),
+        )
+        .unwrap();
+    assert_eq!(options, LaunchOptions::try_default().unwrap());
 }

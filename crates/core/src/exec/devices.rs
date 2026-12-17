@@ -422,7 +422,7 @@ pub fn create_default_devices(
     prepared: &PreparedRootfs,
     gid_source: DevptsGidSource<'_>,
 ) -> Result<DeviceReport, ExecError> {
-    create_default_devices_with_null_source(isolation, prepared, gid_source)
+    create_default_devices_with_null_source(isolation, prepared, gid_source, &[])
         .map(|(report, _)| report)
 }
 
@@ -477,6 +477,15 @@ fn cdi_requests(
     if device_supply(source) != DeviceSupply::BindFromHost {
         return Err(rootful_cdi_error());
     }
+    validate_cdi_specs(specs)
+}
+
+/// CDI の要求の全件の検証（件数・各要求・既定の名前との衝突・重複・入れ子。純粋関数）。
+/// 起動オプション（`LaunchOptions::with_cdi_device_nodes`）も同じ規則で検証する。
+/// rootful の拒否は呼び出し側か `/dev` の作成（`populate_dev`）が担う。
+pub(crate) fn validate_cdi_specs(
+    specs: &[CdiDeviceNodeSpec<'_>],
+) -> Result<Vec<CdiDeviceNodeRequest>, ExecError> {
     if specs.len() > MAX_CDI_NODES {
         return Err(ExecError::new(
             ErrorCode::InvalidArgument,
@@ -603,18 +612,20 @@ pub(super) struct NullNodeSource(pub(super) sys::VerifiedDeviceNodeFd);
 
 /// [`create_default_devices`] と同じ処理に加え、検証済みの `/dev/null` の fd を返す（`run_pre_pivot` の
 /// `masked_paths` 段が使う。公開 API のシグネチャは変えない）。
+///
+/// `cdi` は起動オプションが [`validate_cdi_specs`] で検証済みの CDI の要求（空なら基本 6 種だけ。GPU-2・CORE-6）。
 pub(super) fn create_default_devices_with_null_source(
     isolation: &MountIsolation,
     prepared: &PreparedRootfs,
     gid_source: DevptsGidSource<'_>,
+    cdi: &[CdiDeviceNodeRequest],
 ) -> Result<(DeviceReport, NullNodeSource), ExecError> {
     isolation.verify_caller(STAGE)?;
-    // 本番の起動経路は CDI のノードを未接続で常に空（入力の接続と Landlock への記録は #2774 の後続。GPU-2・REPAIR-3）
     create_default_devices_at_with_null(
         prepared.new_root(),
         &|dir| mount_is_shared(dir, STAGE),
         gid_source,
-        &[],
+        cdi,
     )
 }
 

@@ -1211,6 +1211,8 @@ struct SpawnInput<'a> {
     /// init の stdin の扱い(`LaunchOptions::stdin`。`Pipe` のときだけ spawn が stdin の pipe を作る。launch のたびに
     /// 新しい pipe で、restart の再 launch も同じ。SUP-7・CRI-6・SEC-1・#4069)。
     stdin: LaunchStdinMode,
+    /// rootless でホストから bind する CDI のデバイスノード(`LaunchOptions::cdi_device_nodes`。空なら載せない。GPU-2・CORE-6)。
+    cdi_nodes: &'a [crate::sys::cdi_device_node::CdiDeviceNodeRequest],
 }
 
 /// 起動した PID 1 と、stdout / stderr の読み取り側(と、`Pipe` のときの stdin の書き込み側)。
@@ -2048,6 +2050,7 @@ impl Inner {
                 netns_sync,
                 netns_attach: self.netns_attach_hook.as_deref(),
                 stdin: options.stdin(),
+                cdi_nodes: options.cdi_device_nodes(),
             })
             .map_err(|failure| self.absorb_failure(id, *failure))?;
         let Spawned {
@@ -2728,6 +2731,7 @@ impl LaunchOps for RealOps {
         };
         let setup = PrePivotSetup {
             devices: crate::exec::DevptsGidSource::Rootless(gid_map),
+            cdi_nodes: input.cdi_nodes,
             tmpfs: Some(input.tmpfs),
             // pod の共有 `/dev/shm`(固定済みの保持役の mount namespace の fd と期待する tmpfs の素性。CRI-2・#4822)。
             pod_shm: input
@@ -2943,6 +2947,8 @@ mod tests {
         seen_options: Arc<Mutex<Vec<SeenOptions>>>,
         /// spawn に渡った stdin の扱い(launch ごとに 1 件。#4069)。
         seen_stdin: Arc<Mutex<Vec<LaunchStdinMode>>>,
+        /// spawn に渡った CDI のノードの宛先列(launch ごとに 1 件。GPU-2)。
+        seen_cdi: Arc<Mutex<Vec<Vec<String>>>>,
         /// spawn に渡った entrypoint の env(launch ごとに 1 件。#2713)。
         seen_env: Arc<Mutex<Vec<Vec<String>>>>,
         /// `landlock_ruleset` に渡った暗黙マウントの含め方(launch ごとに 1 件)。
@@ -2977,6 +2983,7 @@ mod tests {
                 seen: Arc::new(Mutex::new(Vec::new())),
                 seen_options: Arc::new(Mutex::new(Vec::new())),
                 seen_stdin: Arc::new(Mutex::new(Vec::new())),
+                seen_cdi: Arc::new(Mutex::new(Vec::new())),
                 seen_env: Arc::new(Mutex::new(Vec::new())),
                 seen_implicit: Arc::new(Mutex::new(Vec::new())),
                 fail_root_identity: false,
@@ -3052,6 +3059,13 @@ mod tests {
                     .collect(),
             ));
             self.seen_stdin.lock().unwrap().push(input.stdin);
+            self.seen_cdi.lock().unwrap().push(
+                input
+                    .cdi_nodes
+                    .iter()
+                    .map(|n| n.path().to_owned())
+                    .collect(),
+            );
             self.seen_env
                 .lock()
                 .unwrap()
@@ -6483,6 +6497,48 @@ mod tests {
             .count();
         assert_eq!(tmpfs_rules, 0);
         p.terminate(Duration::from_secs(5)).expect("terminate");
+    }
+
+    /// GPU-2・CORE-6: 起動オプションの CDI のノードは要求の順のまま launch ごとに spawn へ渡る(再 launch も同じ)。既定は空。
+    #[test]
+    fn gpu2_core6_launch_passes_cdi_nodes_to_spawn() {
+        let spec = spec_for("cdi-opt", serde_json::json!({}));
+        let ops = FakeOps::new(&events());
+        let seen = Arc::clone(&ops.seen_cdi);
+        let mut l = launcher(ops, rootless(), None);
+        l.launch(&spec, Duration::from_secs(1))
+            .expect("default")
+            .terminate(Duration::from_secs(5))
+            .expect("terminate");
+
+        let node = |path| crate::exec::CdiDeviceNodeSpec {
+            path,
+            host_path: path,
+            kind: crate::exec::CdiNodeKind::Char,
+            major: 195,
+            minor: 0,
+            file_mode: None,
+            uid: None,
+            gid: None,
+            permissions: None,
+        };
+        l.inner.launch_options = Some(
+            LaunchOptions::try_default()
+                .expect("default")
+                .with_cdi_device_nodes(&[node("/dev/fc-b"), node("/dev/dri/fc-a")])
+                .expect("cdi"),
+        );
+        for _ in 0..2 {
+            l.launch(&spec, Duration::from_secs(1))
+                .expect("cdi launch")
+                .terminate(Duration::from_secs(5))
+                .expect("terminate");
+        }
+        let want = vec!["/dev/fc-b".to_owned(), "/dev/dri/fc-a".to_owned()];
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![vec![], want.clone(), want]
+        );
     }
 
     /// SUP-7・CRI-6(#4069): 既定の launch は spawn に `Null` を渡し `take_stdin` が `None`。`Pipe` の launch は

@@ -182,12 +182,12 @@ pub use device_probe::{PtySlaveProbe, make_char_device_for_test, open_pty_slave_
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use devices::check_cdi_device_node_requests_for_test;
-pub(crate) use devices::devpts_gid;
 pub use devices::{
     CdiDeviceNodeOutcome, DeviceLinkOutcome, DeviceLinkStatus, DeviceNodeOutcome, DeviceNodeStatus,
     DeviceReport, DevptsDirStatus, DevptsGidSource, DevptsOutcome, create_default_devices,
     create_default_devices_with_cdi,
 };
+pub(crate) use devices::{devpts_gid, validate_cdi_specs};
 /// 待たない診断ログ出力の再公開（止まった stderr で呼び出し側を止めない）。
 pub use diagnostic::{
     DiagnosticDelivery, DiagnosticDropReason, MAX_DIAGNOSTIC_LINE, emit_diagnostic_line,

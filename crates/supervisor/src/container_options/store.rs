@@ -544,7 +544,8 @@ impl PreparedOptions {
 /// - 前提: `doc` は [`bind_generation`] の戻り値。`id_absent` は状態ストアにその ID の記録が無いときだけ `true`
 ///   (確認できないときは `false`)を返す。ロック保持中に 1 回だけ評価する
 /// - 戻り値: core の create が終わるまで保持する [`PreparedOptions`]。ロックが同じ ID の並行 create / delete を直列化する
-/// - エラー: `id_absent` が `false` なら `AlreadyExists`(既存コンテナの文書は触らない)。ロック待ちが `lock_wait` を
+/// - エラー: 空でないのに世代が無い文書は `InvalidArgument`(記録と照合できず、start が黙って既定値で動くため)。
+///   `id_absent` が `false` なら `AlreadyExists`(既存コンテナの文書は触らない)。ロック待ちが `lock_wait` を
 ///   超えたら `Timeout`。Linux 以外は `Unimplemented`
 ///
 /// 文書の I/O(fsync を含む)は止まりうるので、呼び出し側が期限つきの作業スレッドで包む(REPAIR-5)。
@@ -555,6 +556,12 @@ pub fn prepare_create(
     id_absent: impl FnOnce() -> bool,
     lock_wait: std::time::Duration,
 ) -> Result<PreparedOptions, TraitError> {
+    if !doc.is_empty() && doc.generation().is_none() {
+        return Err(err(
+            ErrorCode::InvalidArgument,
+            "the container options document has no generation",
+        ));
+    }
     let lock = acquire_lock(root, id, lock_wait)?;
     // 記録の不在を core の create に任せると、確認の後に並行 delete が記録を消したとき、世代つきの新しい記録に
     // 対応する文書が無い(または前の世代の文書が残る)まま create が成功してしまう(SEC-1)。

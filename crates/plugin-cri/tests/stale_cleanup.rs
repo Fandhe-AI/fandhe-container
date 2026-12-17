@@ -1,4 +1,4 @@
-//! `CreateContainer` の前の残りログ回収・起動オプション文書の掃除・plugin 起動時のログ走査の結合試験
+//! `CreateContainer` の前の残りログ回収・起動オプション文書の掃除と CDI の書き込み・plugin 起動時のログ走査の結合試験
 //! （#2760・CRI-2・SUP-7・SUP-12・REPAIR-4）。
 //!
 //! 状態ルート（一時ディレクトリ）の実ファイルに対して `CoreLifecycleRuntime` を動かす。root 不要。Linux 限定
@@ -523,4 +523,53 @@ fn sup7_cri2_4342_zero_budget_marks_both_sweeps_timed_out() {
     let (c, s) = sweep_leftover_logs_at_startup(&store, &recorder, Duration::ZERO);
     assert!(c.expect("container").timed_out);
     assert!(s.expect("supervisor").timed_out);
+}
+
+fn cdi_request(bundle: PathBuf, names: &str) -> CreateRequest {
+    let annotations = fandhe_container_core::traits::Annotations::new([(
+        fandhe_container_cri::adapter::CRI_CDI_DEVICES_ANNOTATION.to_owned(),
+        names.to_owned(),
+    )])
+    .expect("annotations");
+    CreateRequest::new(cid("c1"), bundle)
+        .expect("req")
+        .with_annotations(annotations)
+}
+
+/// GPU-2・SUP-12・#2774: 解決できない CDI の名前は core の create に入らず失敗し、状態の記録も文書も残さない（fail-closed）。
+#[test]
+fn gpu2_sup12_create_with_unresolvable_cdi_device_leaves_nothing() {
+    let dir = tmp_dir("create-cdi-missing");
+    let bundle = make_bundle(&dir);
+    let (store, root) = open_store(&dir);
+    let (rt, recorder) = runtime(&store);
+    let e = rt
+        .create(&cdi_request(bundle, "fandhe.invalid/none=0"))
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotFound);
+    assert_eq!(counts(&recorder, "supervisor.cdi_plan"), Some((0, 1)));
+    assert!(!options_store::options_path(&root, &cid("c1")).exists());
+    let got = store.get(&fandhe_container_core::traits::GetStateRequest::new(cid(
+        "c1",
+    )));
+    assert_eq!(got.unwrap_err().code(), ErrorCode::NotFound);
+}
+
+/// GPU-2・SEC-1・#2774: 文書の上限を超える件数・重複は spec を読む前に `InvalidArgument`。
+#[test]
+fn gpu2_sec1_create_rejects_cdi_names_over_document_limits_before_resolving() {
+    let dir = tmp_dir("create-cdi-limits");
+    let bundle = make_bundle(&dir);
+    let (store, _root) = open_store(&dir);
+    let (rt, recorder) = runtime(&store);
+    let too_many: Vec<String> = (0..=128).map(|i| format!("v/c=d{i}")).collect();
+    for names in [
+        too_many.join(","),
+        "v/c=d,v/c=d".to_owned(),
+        "v/c=d,".to_owned(),
+    ] {
+        let e = rt.create(&cdi_request(bundle.clone(), &names)).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    }
+    assert_eq!(counts(&recorder, "supervisor.cdi_plan"), None);
 }

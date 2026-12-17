@@ -2072,6 +2072,11 @@ mod tests {
             create_options::document_of(&args, None).expect("doc")
         }
 
+        /// 世代つきの文書(`prepare_create` は世代の無い文書を拒否する)。
+        fn bound_doc() -> ContainerOptionsDocument {
+            env_doc().with_generation("g1".into()).expect("generation")
+        }
+
         /// SUP-12・REPAIR-3: 準備した文書は ID 単位のロックを持ち、手放すまで同じ ID の create / delete はロックを取れない。
         #[test]
         fn sup12_prepared_options_hold_the_id_lock() {
@@ -2079,7 +2084,7 @@ mod tests {
             let rt = runtime(&base);
             let root = rt.store.host_state_root().expect("root").to_path_buf();
             let id = ContainerId::new("c1").expect("id");
-            let prepared = prepare_options_file(&rt, &id, &env_doc())
+            let prepared = prepare_options_file(&rt, &id, &bound_doc())
                 .expect("prepare")
                 .expect("state root");
             let e = options_store::acquire_lock(&root, &id, Duration::ZERO).expect_err("held");
@@ -2095,14 +2100,14 @@ mod tests {
             let rt = runtime(&base);
             let root = rt.store.host_state_root().expect("root").to_path_buf();
             let id = ContainerId::new("c1").expect("id");
-            let prepared = prepare_options_file(&rt, &id, &env_doc())
+            let prepared = prepare_options_file(&rt, &id, &bound_doc())
                 .expect("prepare")
                 .expect("state root");
             let path = options_store::options_path(&root, &id);
             // 元の inode を別名で生かしたまま差し替える(解放された inode 番号の再利用で同一と見なされないようにする)。
             std::fs::hard_link(&path, base.0.join("keep-old-inode")).expect("link");
             std::fs::remove_file(&path).expect("unlink");
-            options_store::write_new(&root, &id, &env_doc()).expect("replace");
+            options_store::write_new(&root, &id, &bound_doc()).expect("replace");
             rollback_options(prepared).expect("rollback");
             assert!(path.exists(), "a replaced document must not be removed");
             let lock_file = options_store::options_dir(&root)

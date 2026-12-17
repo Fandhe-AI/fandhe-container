@@ -377,6 +377,21 @@ fn sup12_2774_prepare_create_refuses_recorded_id_and_keeps_document() {
     assert_eq!(fs::read(options_path(t.path(), &id)).unwrap(), before);
 }
 
+/// 空でないのに世代の無い文書は、ロックも書き込みもせず `INVALID_ARGUMENT`（SEC-1。start が照合できないため）。
+#[test]
+fn sup12_sec1_2774_prepare_create_rejects_document_without_generation() {
+    let t = TmpDir::new();
+    let id = ContainerId::new("web").unwrap();
+    let e = prepare_create(t.path(), &id, &doc(None), || true, Duration::from_secs(1)).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert_eq!(
+        e.message(),
+        "the container options document has no generation"
+    );
+    assert!(!options_path(t.path(), &id).exists());
+    drop(acquire_lock(t.path(), &id, Duration::ZERO).unwrap());
+}
+
 /// 記録の無い残骸は空の指定でも消す。巻き戻しは自分が書いた文書とロックファイルを消す。
 #[test]
 fn sup12_2774_prepare_create_clears_leftover_and_rollback_removes_own() {

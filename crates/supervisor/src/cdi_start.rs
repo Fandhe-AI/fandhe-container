@@ -8,7 +8,8 @@
 //!   rootless のノードの bind の要求・env（[`CdiStartPlan::apply_to_launch_options`]。ノードの照合は core の init が
 //!   pivot 前に行う。env は利用者の `--env` が同じキーを上書きする）
 //! - 呼び出し元: start の `ProductionStartDeps`（起動オプション文書の `cdi-device` の名前を解決し、cgroup の計画と
-//!   launcher の起動オプションへ載せる）。文書の書き手（CRI の `cdi_devices`）と mounts は #2774 の後続（REPAIR-3）
+//!   launcher の起動オプションへ載せる）と、create の書き手（plugin-cri。[`CdiStartPlan::env`] を記録する）。mounts は #2774 の
+//!   後続（REPAIR-3）
 //! - 未対応の edits（mounts・hooks・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
 //!   （要求したものを黙って落として起動しない。fail-closed。hooks はホストのプログラムを動かすため受け付けない）
 //!
@@ -125,6 +126,11 @@ impl CdiStartPlan {
     /// OCI 既定に足す device cgroup の規則。
     pub fn device_rules(&self) -> &[DeviceRule] {
         &self.device_rules
+    }
+
+    /// 解決した CDI の env（`KEY=VALUE`。spec の順）。create の書き手が文書の `cdi-env` へ記録する。
+    pub fn env(&self) -> Vec<String> {
+        self.env.iter().cloned().collect()
     }
 
     /// create の時点で記録した CDI の env と、解決し直した env が同じかを確かめる（GPU-2・SUP-12）。

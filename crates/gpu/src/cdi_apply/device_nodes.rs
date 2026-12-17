@@ -9,8 +9,9 @@
 //!    `mknodat` する。名前から開き直した fd ではなく、マウント時に得たルート fd を渡す。
 //! 4. `pivot_root`。1 プロセス 1 回、`MountIsolation::establish` と同じスレッドで呼ぶ。
 //!
-//! 上記の core の実行フローへの配線は未実装（REPAIR-3）。rootless でホストのノードを bind する入口は core の
-//! `create_default_devices_with_cdi` にあるが、ここからの振り分けは未実装。`EPERM` は `PermissionDenied` のまま返す（fail-closed）。
+//! rootless では 3 の代わりに core の `create_default_devices_with_cdi` がホストのノードを bind する。どちらにするかは
+//! `device_node_supply` が申告で決め、`mknodat` の `EPERM` は `PermissionDenied` のまま返す（bind へ縮退しない）。
+//! 上記の core の実行フローへの配線は未実装（#2774・REPAIR-3）。
 //!
 //! # 上流 CDI 参照実装との意図的な差（厳しくする方向。fail-closed）
 //! - path は `/dev/` 配下だけ受ける（rootfs の自己 bind は `nodev` のため `/dev` の外のノードは開けない）
@@ -53,12 +54,16 @@ pub enum DeviceNodeKind {
 #[non_exhaustive]
 pub struct ResolvedDeviceNode {
     path: Vec<String>,
+    container_path: String,
+    host_path: String,
     kind: DeviceNodeKind,
     major: u32,
     minor: u32,
     mode: u32,
+    file_mode: Option<u32>,
     uid: Option<u32>,
     gid: Option<u32>,
+    permissions: Option<String>,
     cgroup_access: Option<CgroupDeviceAccess>,
 }
 
@@ -79,9 +84,21 @@ impl ResolvedDeviceNode {
     pub fn minor(&self) -> u32 {
         self.minor
     }
-    /// 権限ビット（0o777 以下）。
+    /// 検証済みのコンテナ内 path（`/dev/` を含む）。
+    pub fn container_path(&self) -> &str {
+        &self.container_path
+    }
+    /// ホスト側 path（`hostPath` の省略・空は `path` と同じ）。絶対・NUL なしだけを検証済み。
+    pub fn host_path(&self) -> &str {
+        &self.host_path
+    }
+    /// 権限ビット（0o777 以下）。spec の `fileMode`、無ければホストの値か既定で補った値。
     pub fn mode(&self) -> u32 {
         self.mode
+    }
+    /// spec が指定した `fileMode`（補っていない値。rootless でホストの値と照合する。Q3）。
+    pub fn file_mode(&self) -> Option<u32> {
+        self.file_mode
     }
     /// 所有 UID（`None` は chown しない）。
     pub fn uid(&self) -> Option<u32> {
@@ -90,6 +107,10 @@ impl ResolvedDeviceNode {
     /// 所有 GID（`None` は chown しない）。
     pub fn gid(&self) -> Option<u32> {
         self.gid
+    }
+    /// spec の `permissions`（検証済みの生の値）。省略と空文字は同じ `rwm` の意味なので `None` に揃える。
+    pub fn permissions(&self) -> Option<&str> {
+        self.permissions.as_deref()
     }
     /// cgroup device の許可（`permissions` を解いた値）。`type` が `u`・`p` のときは規則にしないので `None`
     /// （`crate::cgroup_device` の doc 参照。GPU-4）。
@@ -438,12 +459,16 @@ fn resolve_one(
     }
     Ok(ResolvedDeviceNode {
         path,
+        container_path: n.path.clone(),
+        host_path: host_path.to_owned(),
         kind,
         major,
         minor,
         mode: n.file_mode.or(host_mode).unwrap_or(DEFAULT_MODE),
+        file_mode: n.file_mode,
         uid: n.uid,
         gid: n.gid,
+        permissions: n.permissions.clone().filter(|p| !p.is_empty()),
         // 上流は `type` が `b` `c` のときだけ規則にする（`u` は char で作るが規則にしない）。
         cgroup_access: (kind != DeviceNodeKind::Fifo && n.r#type.as_deref() != Some("u"))
             .then_some(access),
@@ -1126,6 +1151,39 @@ mod tests {
 
     fn one(n: DeviceNode, f: &Fake) -> Result<ResolvedDeviceNode, CdiApplyError> {
         resolve_device_nodes_with(&[n], f).map(|mut v| v.remove(0))
+    }
+
+    /// GPU-2・SEC-5: rootless の照合（Q3・Q4）に渡す値を補わずに持つ。`hostPath` の省略・空は `path`、
+    /// `fileMode` は spec の指定だけ（`mode` はホストで補う）、`permissions` の空は省略と同じ `None`。
+    #[test]
+    fn gpu2_sec5_resolved_keeps_spec_values_for_rootless_check() {
+        let mut f = Fake(HashMap::new());
+        f.0.insert("/dev/nvidia0", host(HostKind::Char, 195, 0, 0o620));
+        f.0.insert("/dev/real0", host(HostKind::Char, 226, 0, 0o660));
+        let r = one(node("/dev/nvidia0"), &f).unwrap();
+        assert_eq!(
+            (r.container_path(), r.host_path(), r.mode(), r.file_mode()),
+            ("/dev/nvidia0", "/dev/nvidia0", 0o620, None)
+        );
+        assert_eq!(r.permissions(), None);
+
+        let mut n = node("/dev/dri/card0");
+        n.host_path = Some("/dev/real0".to_owned());
+        n.file_mode = Some(0o600);
+        n.permissions = Some(String::new());
+        let r = one(n, &f).unwrap();
+        assert_eq!(
+            (r.container_path(), r.host_path(), r.mode(), r.file_mode()),
+            ("/dev/dri/card0", "/dev/real0", 0o600, Some(0o600))
+        );
+        assert_eq!(r.permissions(), None);
+
+        let mut n = node("/dev/nvidia0");
+        n.host_path = Some(String::new());
+        n.permissions = Some("none".to_owned());
+        let r = one(n, &f).unwrap();
+        assert_eq!(r.host_path(), "/dev/nvidia0");
+        assert_eq!(r.permissions(), Some("none"));
     }
 
     /// GPU-2: dev_t の符号化は glibc と同じ配置で、往復する。

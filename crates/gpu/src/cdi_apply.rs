@@ -10,13 +10,15 @@
 //! # 呼び出し文脈
 //! 呼び出し元は core の実行層（PLUG-1 の区分で CDI の適用は core 側）を想定する。ホストの `/dev` を
 //! 読む `resolve_device_nodes` を `pivot_root` の前に呼び、コンテナの `/dev` のマウントのルート fd に
-//! 対して `create_device_nodes` を呼ぶ。
+//! 対して `create_device_nodes` を呼ぶ。rootless では `device_node_supply` が core の bind の入口へ振り分ける。
 
 pub mod env;
 pub mod hooks;
 pub mod mounts;
 
 mod device_nodes;
+#[cfg(target_os = "linux")]
+mod supply;
 
 /// 試験用: ホストの lookup がいつも失敗する解決（完全指定のノードだけが通る。ホストの状態に依らない）。
 #[cfg(test)]
@@ -29,6 +31,8 @@ pub use device_nodes::{
     DeviceNodeCreateRecorder, DeviceNodeCreateSample, DeviceNodeOutcome, DeviceNodeReport,
     DeviceNodeStatus, create_device_nodes, create_device_nodes_with_recorder,
 };
+#[cfg(target_os = "linux")]
+pub use supply::{DeviceNodeSupply, device_node_supply};
 
 use std::fmt;
 

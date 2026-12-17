@@ -15,15 +15,16 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 
 | 項目 | 場所と識別子 |
 | ---- | ------------ |
-| gpu の mknod | `crates/gpu/src/cdi_apply/device_nodes.rs` の `create_device_nodes`。モジュール doc に rootless の bind は未実装、`EPERM` は `PermissionDenied` のまま返すと明記 |
+| gpu の mknod | `crates/gpu/src/cdi_apply/device_nodes.rs` の `create_device_nodes`。`EPERM` は `PermissionDenied` のまま返す。rootless の振り分けは `crates/gpu/src/cdi_apply/supply.rs` の `device_node_supply`（#5549。本番の起動経路へは未接続） |
 | core の固定 6 種 | `crates/core/src/sys.rs` の `HostDeviceNode`（列挙子 6 つの固定表）・`verify_device_node_fd`（`rdev == makedev(固定表の値)` のみ照合）・`VerifiedDeviceNodeFd`・`open_tree_clone` |
 | core の供給方式の選択 | `crates/core/src/exec/devices.rs` の `DeviceSupply::BindFromHost`（`DevptsGidSource::Rootless` の申告で決まる）・`bind_host_devices`・`bind_one`・`roll_back_dev` |
+| gpu から core への受け渡し | gpu の `device_node_supply` が同じ申告で `DeviceNodeSupply::BindFromHost`（core の `CdiDeviceNodeSpec` の列）を返し、呼び出し側がそれを core の `create_default_devices_with_cdi` へ渡す（#5549。本番の起動経路へは未接続） |
 | `mounts[]` の bind の種別拒否 | `crates/core/src/exec/bind_mounts.rs` の `pin_source` → `sys::verify_bind_source_fd` → `BindSourceError::NotDirOrRegular` → `ViolationReason::BindSourceUnsupportedType`（試験 `sec1_source_unsupported_type_is_rejected`） |
 | `mounts[]` の bind の `nodev` | `crates/core/src/oci_runtime/bind_mounts.rs` の `parse_options`（`nosuid`・`nodev` は常に付与され外せない。#1910） |
 | 違反記録 | `crates/core/src/exec/violation.rs` の `ViolationReason::HostDeviceNodeUnexpected`（`host_device_node_unexpected`）。CDI 用は `CdiDeviceNodeUnexpected`（`cdi_device_node_unexpected`。#5547） |
 | CDI の検証型と照合 | `crates/core/src/sys/cdi_device_node.rs` の `CdiDeviceNodeRequest`・`open_verified_cdi_host_node`・`VerifiedCdiDeviceNodeFd`・`open_tree_clone_cdi`（#5547） |
 | CDI の bind の入口 | `crates/core/src/exec/devices.rs` の `create_default_devices_with_cdi`・`cdi_requests`・`bind_cdi_node`（#5548。下位ディレクトリは `ensure_cdi_dirs` が作り、後始末で消す。本番の起動経路へは未接続） |
-| gpu の依存 | `crates/gpu/Cargo.toml` は serde と serde-saphyr のみ。core は gpu に依存しない。`open_tree` / `move_mount` のラッパーは core の `sys` にだけある |
+| gpu の依存 | `crates/gpu/Cargo.toml` の外部 crate は serde と serde-saphyr のみ。gpu は Linux だけで core に一方向に依存する（#5537。cgroup の規則の写しと `device_node_supply` が core の型を使う）。core は gpu に依存しない。`open_tree` / `move_mount` のラッパーは core の `sys` にだけある |
 
 ### カーネル（Linux v6.12 の原文で確認。#5547）
 

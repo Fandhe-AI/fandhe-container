@@ -526,8 +526,13 @@ pub fn launch_env_for(
     let recorded = record.annotations().get(GENERATION_ANNOTATION);
     let doc = read(root, record.status().id())?;
     Ok(select_document(doc, recorded)?
-        .map(|d| d.cdi_env().iter().chain(d.env()).cloned().collect())
+        .map(|d| launch_env_of(&d))
         .unwrap_or_default())
+}
+
+/// 採用した文書の env 上書きを `cdi-env` → `env` の順に並べる([`launch_env_for`] の合成部分)。
+fn launch_env_of(doc: &ContainerOptionsDocument) -> Vec<String> {
+    doc.cdi_env().iter().chain(doc.env()).cloned().collect()
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -560,6 +565,20 @@ mod tests {
             vec![],
         )
         .expect("doc")
+    }
+
+    /// GPU-2・SUP-12・#2774: exec 用の env は記録した `cdi-env` → `--env` の順。同じキーも両方残し、
+    /// exec が前から後勝ちで重ねて `--env` が勝つ(launch の `merged_env` と同じ向き)。
+    #[test]
+    fn gpu2_sup12_2774_launch_env_orders_cdi_env_before_user_env() {
+        assert_eq!(launch_env_of(&doc()), ["A=1"]);
+        let with_cdi = doc()
+            .with_cdi(
+                vec!["example.com/gpu=0".into()],
+                vec!["GPU_VISIBLE=0".into(), "A=cdi".into()],
+            )
+            .expect("cdi");
+        assert_eq!(launch_env_of(&with_cdi), ["GPU_VISIBLE=0", "A=cdi", "A=1"]);
     }
 
     /// SUP-12・SEC-1: 0600 のファイルが 0700 のディレクトリに作られ、読み戻せる。無ければ `None`。

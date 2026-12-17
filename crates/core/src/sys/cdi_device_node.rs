@@ -6,7 +6,8 @@
 //! - [`open_verified_cdi_host_node`]: ホストの `/dev` の fd 起点で辿り、`S_IFCHR`・`rdev`・指定された
 //!   `fileMode`・`uid`・`gid`（Q3）・mount ID（Q5）を同じ fd で照合する
 //! - [`open_tree_clone_cdi`]: 照合済みの fd だけを複製する。`unsafe` は親の `open_tree_raw` を使い、ここに持たない（Q7）
-//! - 起動経路（`crate::exec::devices`）へは未配線で、入口の 4 関数は配線まで試験からだけ呼ばれる（REPAIR-3）
+//! - 呼び出し側は `crate::exec::devices` の `create_default_devices_with_cdi`（基本 6 種の bind と同じ順序・後始末）。
+//!   本番の起動経路へは未接続（GPU-2・REPAIR-3）
 
 use super::{EINVAL, SysError, consts, makedev, open_dir_path_nofollow, open_path_nofollow_at};
 use std::ffi::CString;
@@ -21,15 +22,7 @@ const MAX_DEPTH: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CdiNodeKind {
     Char,
-    #[cfg_attr(
-        not(any(test, feature = "exec-test-support")),
-        expect(dead_code, reason = "拒否する種別。gpu からの変換（#5548）まで未構築")
-    )]
     Block,
-    #[cfg_attr(
-        not(any(test, feature = "exec-test-support")),
-        expect(dead_code, reason = "拒否する種別。gpu からの変換（#5548）まで未構築")
-    )]
     Fifo,
 }
 
@@ -52,6 +45,8 @@ pub struct CdiDeviceNodeSpec<'a> {
 pub(crate) struct CdiDeviceNodeRequest {
     path: String,
     host_path: String,
+    major: u32,
+    minor: u32,
     rdev: u64,
     file_mode: Option<u32>,
     uid: Option<u32>,
@@ -110,10 +105,6 @@ pub enum CdiDeviceNodeError {
 
 impl CdiDeviceNodeRequest {
     /// 種別・`permissions`・2 つのパスを検証する。major/minor の範囲はホストの `rdev` との照合で決まる。
-    #[cfg_attr(
-        not(any(test, feature = "exec-test-support")),
-        expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
-    )]
     pub(crate) fn new(spec: &CdiDeviceNodeSpec<'_>) -> Result<Self, CdiDeviceNodeError> {
         if spec.kind != CdiNodeKind::Char {
             return Err(CdiDeviceNodeError::NotCharKind);
@@ -132,6 +123,8 @@ impl CdiDeviceNodeRequest {
         Ok(Self {
             path: spec.path.to_owned(),
             host_path: spec.host_path.to_owned(),
+            major: spec.major,
+            minor: spec.minor,
             rdev: makedev(spec.major, spec.minor),
             file_mode: spec.file_mode,
             uid: spec.uid,
@@ -140,12 +133,18 @@ impl CdiDeviceNodeRequest {
     }
 
     /// コンテナ内のパス（`/dev/` 配下）。検証済みのため違反記録に載せてよい（Q6）。
-    #[cfg_attr(
-        not(any(test, feature = "exec-test-support")),
-        expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
-    )]
     pub(crate) fn path(&self) -> &str {
         &self.path
+    }
+
+    /// [`Self::path`] から `/dev/` を除いた値（空でなく、要素は字句検証済み）。
+    pub(crate) fn dev_relative_path(&self) -> &str {
+        self.path.strip_prefix("/dev/").unwrap_or_default()
+    }
+
+    /// 要求された `(major, minor)`。
+    pub(crate) fn device_number(&self) -> (u32, u32) {
+        (self.major, self.minor)
     }
 }
 
@@ -169,17 +168,20 @@ fn is_valid_dev_path(path: &str) -> bool {
 #[derive(Debug)]
 pub(crate) struct VerifiedCdiDeviceNodeFd(OwnedFd);
 
+impl std::os::fd::AsFd for VerifiedCdiDeviceNodeFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
 /// ホストの `/dev`（`host_dev`）の fd 起点で `req` のホストのノードを辿り、照合した fd を返す。
 ///
 /// - 前提: `host_dev` は呼び出し側がホストの `/dev` を開いた fd。`host_dev` もノードも同じ mount namespace の中
 ///   （`unshare(CLONE_NEWNS)` の後・`pivot_root` の前）で開く（mount ID は namespace ごとに振り直される）
 /// - 辿り: 途中は `O_DIRECTORY|O_NOFOLLOW`（symlink は `ENOTDIR`）、末尾は `O_PATH|O_NOFOLLOW`
-/// - 照合: `uid`・`gid` は呼び出しスレッドの user namespace から見た値（写像外は overflow uid）と比べる
+/// - 照合: `uid`・`gid` は呼び出しスレッドの user namespace から見た値（写像外は overflow uid）と比べる。
+///   CDI の `uid`・`gid` はコンテナ内から見た所有者で、bind したノードがコンテナに見せる値もこれと同じため
 /// - エラー: 照合の不一致は bind せずに拒否する（呼び出し側が違反として記録する。SEC-4）
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
-)]
 pub(crate) fn open_verified_cdi_host_node(
     host_dev: BorrowedFd<'_>,
     req: &CdiDeviceNodeRequest,
@@ -213,10 +215,6 @@ pub(crate) fn open_verified_cdi_host_node(
 }
 
 /// 照合済みのノードを、切り離したマウントとして複製する（非再帰）。呼び出し順・フラグの前提は [`super::open_tree_clone`] と同じ。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
-)]
 pub(crate) fn open_tree_clone_cdi(node: &VerifiedCdiDeviceNodeFd) -> Result<OwnedFd, SysError> {
     super::open_tree_clone_raw(node.0.as_raw_fd())
 }

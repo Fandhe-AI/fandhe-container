@@ -13,6 +13,10 @@
 //! - 非 root: 非特権 user namespace では `mknod(2)` が `EPERM` になるため、ホストの `/dev/<名前>` を `open_tree(2)` + `move_mount(2)` で
 //!   `dev` の tmpfs 上の空ファイルへ bind する（#1660。6 種すべてが `BoundFromHost`）。6 種の種別・`rdev`、`/dev/null` と
 //!   `/dev/zero` の読み書き、mountinfo のマウントポイント 6 件、devpts に `gid=` が無いこと
+//! - CDI の `deviceNodes`（`create_default_devices_with_cdi`。GPU-2・CORE-6・SEC-5・SEC-4）: 非 root はホストの `/dev/null` を
+//!   `/dev/cdi-null` として bind して種別・`rdev`・書き込みを照合する。その前に、既定の名前との衝突は `dev` を作らずに
+//!   `InvalidArgument`、`rdev` の不一致は `cdi_device_node_unexpected` の違反つきで拒否されて `dev` が片付くことを照合する。
+//!   root は CDI の要求を `FailedPrecondition` で拒否する
 //! - rootfs の自己 bind の `nodev`（SEC-1・CORE-1）: root は `dev` の外の偽ノード `opt/fake-null`（c 1:3）・`root/fake-zero`（c 1:5）が
 //!   `EACCES`（13）で開けず（Landlock は適用しないので `nodev` 由来。ホスト側で開けることを自己検証し、一時領域が
 //!   `nodev` だと空振りするため開けなければ panic）、mountinfo の `/` に `nodev` があり `/dev` に無い。親は子の終了後に
@@ -54,11 +58,13 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use fandhe_container_core::exec::{
-        DeviceLinkStatus, DeviceNodeStatus, DevptsDirStatus, DevptsGidSource, IsolationConfig,
-        MountIsolation, Namespace, NamespaceSet, create_default_devices, isolate,
+        CdiDeviceNodeSpec, CdiNodeKind, DeviceLinkStatus, DeviceNodeStatus, DevptsDirStatus,
+        DevptsGidSource, IsolationConfig, MountIsolation, Namespace, NamespaceSet, ViolationReason,
+        create_default_devices, create_default_devices_with_cdi, isolate,
         isolate_rootful_host_root, pivot_root, plan, plan_rootful_host_root, prepare_rootfs,
     };
     use fandhe_container_core::rootless::single_id_mapping;
+    use fandhe_container_core::traits::ErrorCode;
 
     /// 期待する `(name, major, minor)`。OCI Runtime Spec の default devices（モードは全て 0666）。
     const EXPECTED: [(&str, u64, u64); 6] = [
@@ -69,6 +75,21 @@ mod linux {
         ("urandom", 1, 9),
         ("tty", 5, 0),
     ];
+
+    /// ホストの `/dev/null`（c 1:`minor`）を `path` として要求する CDI の `deviceNodes` の 1 件。
+    fn cdi_null(path: &str, minor: u32) -> CdiDeviceNodeSpec<'_> {
+        CdiDeviceNodeSpec {
+            path,
+            host_path: "/dev/null",
+            kind: CdiNodeKind::Char,
+            major: 1,
+            minor,
+            file_mode: None,
+            uid: None,
+            gid: None,
+            permissions: Some("rwm"),
+        }
+    }
 
     /// ホスト側 rootfs の `dev/null` に置く偽ノード（通常ファイル）の内容。
     const FAKE_NULL: &[u8] = b"fake-null";
@@ -328,8 +349,28 @@ mod linux {
                 .expect("single id mapping");
             DevptsGidSource::Rootless(&gid_map)
         };
-        // 1 回だけ呼ぶ（同じ PreparedRootfs への 2 回目は tmpfs が重なるため契約外）。
-        let first = create_default_devices(&isolation, &prepared, source).expect("create devices");
+        // 成功するのは 1 回だけ（同じ PreparedRootfs への 2 回目は tmpfs が重なるため契約外）。拒否は後始末済み。
+        let cdi = [cdi_null("/dev/cdi-null", 3)];
+        let first = if rootful {
+            let err = create_default_devices_with_cdi(&isolation, &prepared, source, &cdi)
+                .expect_err("rootful CDI binds");
+            assert_eq!(err.code, ErrorCode::FailedPrecondition, "{}", err.message);
+            create_default_devices(&isolation, &prepared, source).expect("create devices")
+        } else {
+            verify_cdi_rejections(&isolation, &prepared, source, rootfs);
+            let first = create_default_devices_with_cdi(&isolation, &prepared, source, &cdi)
+                .expect("create devices with CDI");
+            let bound: Vec<_> = first
+                .cdi_nodes
+                .iter()
+                .map(|n| (n.path.as_str(), n.major, n.minor, n.status))
+                .collect();
+            assert_eq!(
+                bound,
+                [("/dev/cdi-null", 1, 3, DeviceNodeStatus::BoundFromHost)]
+            );
+            first
+        };
         assert_eq!(first.nodes.len(), 6);
         let expected_status = if rootful {
             DeviceNodeStatus::Created
@@ -391,6 +432,7 @@ mod linux {
         }
         if !rootful {
             verify_bound_nodes(&mountinfo);
+            verify_cdi_null(&mountinfo);
         }
         for (name, target) in [
             ("fd", "/proc/self/fd"),
@@ -486,6 +528,56 @@ mod linux {
                 .any(|o| o == "nodev"),
             "rootless / must be nodev"
         );
+    }
+
+    /// CDI の要求の拒否（GPU-2・SEC-1・SEC-4）: 既定の名前との衝突は何も作らず、ホストのノードとの `rdev` の
+    /// 不一致は検証済みのパスで違反を記録し、載せた `/dev` を片付ける（rootfs の `dev` は残らない）。
+    fn verify_cdi_rejections(
+        isolation: &MountIsolation,
+        prepared: &fandhe_container_core::exec::PreparedRootfs,
+        source: DevptsGidSource<'_>,
+        rootfs: &Path,
+    ) {
+        let err = create_default_devices_with_cdi(
+            isolation,
+            prepared,
+            source,
+            &[cdi_null("/dev/null", 3)],
+        )
+        .expect_err("reserved name");
+        assert_eq!(err.code, ErrorCode::InvalidArgument, "{}", err.message);
+        assert!(!rootfs.join("dev").exists(), "no dev after a request error");
+
+        let err = create_default_devices_with_cdi(
+            isolation,
+            prepared,
+            source,
+            &[cdi_null("/dev/cdi-null", 5)],
+        )
+        .expect_err("rdev mismatch");
+        let v = err.violation.expect("violation record");
+        assert_eq!(v.reason, ViolationReason::CdiDeviceNodeUnexpected);
+        assert_eq!(
+            v.audit_path().map(|p| p.as_path()),
+            Some(Path::new("/dev/cdi-null"))
+        );
+        assert!(
+            !rootfs.join("dev").exists(),
+            "dev rolled back after a mismatch"
+        );
+    }
+
+    /// pivot 後の `/dev/cdi-null`: ホストの `/dev/null` の bind で、書き込めて、マウントポイントが 1 件（GPU-2・CORE-6）。
+    fn verify_cdi_null(mountinfo: &str) {
+        let meta = std::fs::symlink_metadata("/dev/cdi-null").expect("stat /dev/cdi-null");
+        assert!(meta.file_type().is_char_device());
+        assert_eq!(meta.rdev(), makedev(1, 3));
+        std::fs::write("/dev/cdi-null", b"x").expect("write /dev/cdi-null");
+        let points = mountinfo
+            .lines()
+            .filter(|l| l.split_whitespace().nth(4) == Some("/dev/cdi-null"))
+            .count();
+        assert_eq!(points, 1, "exactly one bind mount at /dev/cdi-null");
     }
 
     /// rootless の bind で供給したノードの実使用と、bind が 6 件ちょうどであることの照合（#1660。CORE-6・SEC-5）。

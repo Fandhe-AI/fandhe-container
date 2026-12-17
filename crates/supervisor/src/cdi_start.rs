@@ -21,6 +21,8 @@ use fandhe_container_core::exec::DevptsGidSource;
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::LaunchOptions;
 use fandhe_container_core::traits::{ErrorCode, TraitError};
+
+use crate::container_options::ContainerOptions;
 // gpu は supervisor の Linux 限定の既存の依存（gpu -> core も既存。依存の向きは cri-devices-cdi.md 案 B）。
 use fandhe_container_gpu::cdi_apply::{
     CdiApplyError, DeviceNodeSupply, ResolvedDeviceNode, device_node_supply, resolve_device_nodes,
@@ -71,6 +73,32 @@ impl CdiStartPlan {
             started,
         );
         result
+    }
+
+    /// 起動オプションの CDI の要求を start のために解決する（GPU-2・SUP-12・#2774）。
+    ///
+    /// - 戻り値: 名前が無ければ `None`（spec を読まない）
+    /// - エラー: 記録した `cdi-env` があれば spec を読む前に `Unimplemented`（固定文言）。exec・healthcheck の env
+    ///   （`store::launch_env_for`）に載せる配線が無く、launch と食い違うため。#2774 の 2 本目で載せたら外す
+    /// - エラー: 解決の失敗は [`Self::resolve_with_recorder`] の分類。解決した env が記録（空）と違えば
+    ///   `FailedPrecondition`（[`Self::check_recorded_env`]）
+    pub fn resolve_for_start(
+        options: &ContainerOptions,
+        recorder: &OpRecorder,
+    ) -> Result<Option<Self>, TraitError> {
+        if options.cdi_devices().is_empty() {
+            return Ok(None);
+        }
+        if !options.cdi_env().entries().is_empty() {
+            return Err(TraitError::new(
+                ErrorCode::Unimplemented,
+                "CDI env is not applied to exec and healthcheck yet",
+            ));
+        }
+        let names: Vec<&str> = options.cdi_devices().iter().map(String::as_str).collect();
+        let plan = Self::resolve_with_recorder(&names, recorder)?;
+        plan.check_recorded_env(options.cdi_env().entries())?;
+        Ok(Some(plan))
     }
 
     /// 集計済みの edits から計画を作る。`deviceNodes` の欠けた値はホストの `lstat` で補う。

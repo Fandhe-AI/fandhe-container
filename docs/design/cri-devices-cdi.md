@@ -61,7 +61,9 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 - 済み: start の入力。起動オプション文書（`FCOPT1`）の `cdi-device`（名前）・`cdi-env`（create の時点で解決した env）を
   `ProductionStartDeps::prepare_cgroup` が cgroup を作る前に解決し直し、cgroup の計画へ載せる。`build_launcher` が
   tmpfs・注入・pid の TARGET を決めた後に起動オプションへ載せる。解決し直した env が記録と違えば `FailedPrecondition`
-  （spec が create の後に書き換わったとき、launch と exec の env を食い違わせない）
+  （spec が create の後に書き換わったとき、launch と exec の env を食い違わせない）。記録した `cdi-env` が空でない起動は、
+  exec・healthcheck の env（`store::launch_env_for`）に載せる配線が揃うまで spec を読む前に `Unimplemented` で拒否する
+  （`CdiStartPlan::resolve_for_start`。#2774 の 2 本目で載せたら外す）
 - 後続: 文書の書き手（CRI の `cdi_devices`）、mounts、hooks、exec・healthcheck の env への記録した env の反映
   （launch と揃える。#2713 の契約）、seccomp
 - 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、

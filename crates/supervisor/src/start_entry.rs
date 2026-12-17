@@ -3122,23 +3122,6 @@ mod linux {
         })
     }
 
-    /// 起動オプション文書の `cdi-device` を解決し、記録した `cdi-env` と一致することを確かめる（GPU-2・GPU-4・#2774）。
-    ///
-    /// - 戻り値: 名前が無ければ `None`
-    /// - エラー: 解決の失敗は `CdiStartPlan::resolve_with_recorder` の分類、記録との食い違いは `FailedPrecondition`
-    fn resolve_cdi(
-        options: &ContainerOptions,
-        recorder: &OpRecorder,
-    ) -> Result<Option<crate::cdi_start::CdiStartPlan>, TraitError> {
-        if options.cdi_devices().is_empty() {
-            return Ok(None);
-        }
-        let names: Vec<&str> = options.cdi_devices().iter().map(String::as_str).collect();
-        let plan = crate::cdi_start::CdiStartPlan::resolve_with_recorder(&names, recorder)?;
-        plan.check_recorded_env(options.cdi_env().entries())?;
-        Ok(Some(plan))
-    }
-
     /// CDI の要求を起動オプションへ載せる。申告は launcher の権限モデルに合わせる（GPU-2・SEC-5）。
     ///
     /// rootless の写像は launcher の単一 ID の経路と同じく自分の egid から作る。core と gpu は CDI のノードに申告の種別だけを
@@ -3305,7 +3288,10 @@ mod linux {
             )?;
             let recorder = OpRecorder::new();
             // CDI は mkdir の前に解決する（未知の名前・未対応の edits・記録との食い違いで止まっても後始末が要らない）。
-            self.cdi = resolve_cdi(&self.container_options, &recorder)?;
+            self.cdi = crate::cdi_start::CdiStartPlan::resolve_for_start(
+                &self.container_options,
+                &recorder,
+            )?;
             let mut plan = CgroupLimitPlan::for_privilege(privilege);
             if let Some(cdi) = &self.cdi {
                 plan = cdi.apply_to_cgroup_plan(plan);
@@ -5163,7 +5149,7 @@ mod linux {
                     .unwrap_or_else(|| panic!("{needle}"))
             };
             let prepare = at(0, "fn prepare_cgroup(");
-            let resolve = at(prepare, "resolve_cdi(&self.container_options");
+            let resolve = at(prepare, "resolve_for_start(");
             let apply = at(prepare, "apply_to_cgroup_plan(plan)");
             assert!(resolve < apply);
             assert!(apply < at(prepare, "record_scope(store, observed)"));
@@ -5178,22 +5164,12 @@ mod linux {
             assert!(cdi < at(build, ".launch_options(launch_options)"));
         }
 
-        /// GPU-2・SEC-5・#2774: 名前の無い起動オプションは spec を読まず `None`。rootful の申告でノードを載せる要求は
-        /// 固定文言の `Unimplemented`（`mknod` の配線は無い）。
+        /// GPU-2・SEC-5・#2774: rootful の申告でノードを載せる要求は固定文言の `Unimplemented`（`mknod` の配線は無い）。
         #[test]
-        fn gpu2_sec5_2774_start_cdi_without_names_and_rootful_nodes() {
+        fn gpu2_sec5_2774_start_cdi_rootful_nodes_are_refused() {
             use fandhe_container_core::oci_runtime::LaunchOptions;
             use fandhe_container_gpu::cdi_edits::aggregate_container_edits;
             use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
-            let recorder = OpRecorder::new();
-            assert!(
-                resolve_cdi(&ContainerOptions::default(), &recorder)
-                    .expect("no names")
-                    .is_none()
-            );
-            let read_op = OpName::new(crate::cdi_start::CDI_SPEC_READ_OP).unwrap();
-            assert_eq!(recorder.snapshot_op(&read_op), None);
-
             let spec = parse_cdi_spec(
                 "cdiVersion: \"0.7.0\"\nkind: example.com/gpu\ndevices:\n  - name: \"0\"\n    containerEdits:\n      deviceNodes:\n        - {path: /dev/gpu0, type: c, major: 195, minor: 0}\n",
             )

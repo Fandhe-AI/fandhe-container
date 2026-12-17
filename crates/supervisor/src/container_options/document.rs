@@ -435,7 +435,8 @@ impl ContainerOptionsDocument {
     /// - 名前: 1〜[`CDI_DEVICE_RECORD_MAX`] バイトの ASCII の図形文字で `/` の後に `=` を含む形だけを見る(文法の全体は
     ///   start で gpu が解決のときに検証する)。[`CDI_DEVICE_MAX_RECORDS`] 件以下・重複なし
     /// - env: `KEY=VALUE`([`EnvVar::parse`])で [`CDI_ENV_MAX_RECORDS`] 件・合計 [`CDI_ENV_MAX_TOTAL_BYTES`] 以下。名前が空なら
-    ///   env も空でなければならない。start は解決し直した env がこれと一致しなければ起動しない(exec の env を launch と揃えるため)
+    ///   env も空でなければならない。start は解決し直した env がこれと一致しなければ起動しない(exec の env を launch と揃えるため)。
+    ///   空でない env は exec・healthcheck に載る配線が揃うまで start が拒否する(`CdiStartPlan::resolve_for_start`)
     /// - エラー: 固定文言の `InvalidArgument`(名前・値を含まない)
     pub fn with_cdi(mut self, devices: Vec<String>, env: Vec<String>) -> Result<Self, TraitError> {
         check_cdi_records(&devices, &env)?;

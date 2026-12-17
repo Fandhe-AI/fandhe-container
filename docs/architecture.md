@@ -147,6 +147,7 @@ flowchart LR
     supervisor -->|確定| core
     supervisor -->|確定| net
     gpu -->|確定 Linux のみ #562| core
+    supervisor -->|確定 Linux のみ #2774| gpu
     plugin_cri["plugin-cri"] -->|確定| cri
     plugin_cri -->|確定| net
     plugin_cri -->|確定| supervisor
@@ -207,6 +208,7 @@ flowchart LR
 | `plugin-cri` の bin `containerd-shim-fandhe-container-v2` → `cri`（`shim_v2::bootstrap`）・`core` | 本番の `ContainerRuntime`（`CoreLifecycleRuntime`）が plugin-cri にしか無く、cri から plugin-cri への辺は `crates/cri/tests/dependency_direction.rs` が禁じるため、shim v2 の起動バイナリの置き場所は plugin-cri とした（辺は新設せず、plugin-cri → cri・core の既存の辺の内側。core は変えない。PLUG-4）。cri は引数解析・start / delete / serve の手順・ttrpc サーバーという共有部品だけを持つ。判断・却下案・残りは [shim-v2-production-binary.md](design/shim-v2-production-binary.md)（#3684・CRI-5・CRI-7・PLUG-1・TASK-62.6） | 確定 |
 | `plugin-cri` → `net` | `NetworkPlugin` の実装（`netsetup`）が TASK-139 の統合 API（`create_network`・`attach_container`・`delete_network`）を呼ぶ（CRI-7・PLUG-1・NET-1〜NET-3・TASK-114.4・#460・MS-4。workspace 内 path 依存で外部クレートの追加なし。`net` は依存を持たない core 側ライブラリで、辺は一方向）。DNS ヘルパーの起動・停止（NET-5・NET-7）は未実装 | 確定 |
 | `gpu` →(Linux のみ) `core` | CDI `deviceNodes` の cgroup device の許可リストを core の `DeviceRule` へ写し、`apply_device_policy_with_extra_rules` で付ける（GPU-4・TASK-129.3・#562）。`default-features = false`・workspace 内 path 依存で外部クレートの追加なし。core は gpu に依存しないため循環しない | 確定 |
+| `supervisor` →(Linux のみ) `gpu` | CDI の完全修飾名を gpu で解決し、`deviceNodes` の cgroup device の許可を `CgroupLimitPlan::with_extra_device_rules` へ載せる（`cdi_start`。GPU-1・GPU-4・#2774）。workspace 内 path 依存で外部クレートの追加なし。gpu は supervisor に依存しないため循環しない（`cri-devices-cdi.md` 案 B） | 確定 |
 | `gpu` の GPU-1〜4 以外を含む辺 | GPU-5・7・8 は境界表に明示判定なし、GPU-9 は「検討中」（`api-gpu.md`） | 未確定 |
 | macOS Venus（GPU-6）関連の辺 | 成果物は `plugin-macos` 側に置く定義のみが確定しており、依存の詳細な方向は未確定 | 未確定 |
 

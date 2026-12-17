@@ -44,6 +44,7 @@
 # #3065 で fandhe-container-net への workspace 内 path 依存（supervisor -> net の一方向。network-wiring.md D5）を追加した（外部クレートの追加なし）。
 # #3198 で netns holder の起動・回収（src/netns_holder.rs）と bin の振り分けを追加した（依存は不変）。
 # #1940 で rootless の pasta 構成の結線（src/pasta_attach.rs。holder → pasta の起動・コンテナの寿命への連動）を追加した（依存は不変）。
+# #2774 で fandhe-container-gpu への workspace 内 path 依存（supervisor -> gpu の一方向。Linux のみ。cri-devices-cdi.md 案 B）を追加した（外部クレートの追加なし）。
 # 外部クレート（crates.io）の追加は =x.y.z 完全固定・ユーザー承認制（.claude/rules/dependency-policy.md）。
 
 [package]
@@ -102,6 +103,11 @@ fandhe-container-net = { path = "../net" }
 # Windows では依存を解決しない（未使用依存の警告を出さない）。
 [target.'cfg(unix)'.dependencies]
 fandhe-container-plugin = { workspace = true, optional = true }
+
+# CDI の名前を解決して起動の計画（core の型）へ写す（src/cdi_start.rs。GPU-1・GPU-4・#2774）。gpu の core への依存が Linux
+# 限定のため Linux だけで引く（gpu は core を default-features = false で引くので、core の `plugin` は再有効化されない）。
+[target.'cfg(target_os = "linux")'.dependencies]
+fandhe-container-gpu = { path = "../gpu" }
 
 [features]
 exec-test-support = ["fandhe-container-core/exec-test-support"]

@@ -2,7 +2,7 @@
 
 CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissions}`）と `ContainerConfig.cdi_devices`（`CDIDevice{name}`）を受け入れるかの判断材料を整理する（CRI-2・GPU-1）。
 
-> **位置づけ**: 状態は **オーナー判断待ち**（[#2673](https://github.com/Fandhe-AI/fandhe-container/issues/2673)）。本書は決定ではなく判断材料である。判断が出るまで cri は `UNIMPLEMENTED` のまま拒否する（分離を緩めない）。本書の時点で受け入れた項目は 1 つも無い。
+> **位置づけ**: 案 B（下記。配線の境界は案 Y）を 2026-12-17 に採用した（窓口の判断）。それに伴う依存の拡大（supervisor → gpu で `serde-saphyr` が推移で入る）は 2026-12-17 に利用者が承認した（[記録コメント](https://github.com/Fandhe-AI/fandhe-container/pull/5546#issuecomment-7792754889)）。配線は [#2774](https://github.com/Fandhe-AI/fandhe-container/issues/2774) で進め、start の入力に接続するまで cri は `devices`・`cdi_devices` を `UNIMPLEMENTED` のまま拒否する（分離を緩めない）。案 C（一般デバイス）は未決（#2673）。
 
 - 対象ビヘイビア: CRI-2・GPU-1。関連: GPU-2・GPU-3・GPU-4・GPU-8・GPU-9・OCI-4・SEC-1・PLUG-11
 - タスク: TASK-114 追補・TASK-56。関連: #541・#60・#2606（受け入れ順序は [cri-config-acceptance.md](cri-config-acceptance.md) の順 11）
@@ -11,7 +11,7 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 
 - cri: `crates/cri/src/bundle/spec.rs` が `devices` の非空を `devices is not supported`、`cdi_devices` の非空を `cdi_devices is not supported`（どちらも固定文言。値を含めない）の `UNIMPLEMENTED` で拒否する。両方あるときは先に評価する `devices` の文言になる
 - core: `linux.devices` は `UnappliedField::LinuxDevices`、`linux.resources.devices` は `UnappliedField::LinuxResourcesDevices` として create / start が拒否する。`exec/devices.rs` が作るのは OCI 既定の 6 デバイスだけ。`DeviceAllowList`（`cgroups/device.rs`）は封印され、公開の構築は固定表の `oci_default()` だけ（外部入力から major / minor を受ける経路は設計上作らない）
-- gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路への配線は未実装（#2774）
+- gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路への配線は途中（下の「配線の現状」。#2774）
 - 試験: `crates/cri/tests/bundle_spec.rs` の `cri2_gpu1_devices_and_cdi_devices_are_rejected_with_fixed_message` が code・固定文言・値の非混入・評価順を具体値で照合する
 
 ## 依存の連鎖
@@ -38,6 +38,16 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 `cdi_devices` を gpu の適用へ配線する。名前から spec を引く解決は gpu（`cdi_resolve`）に置く。
 
 配線の境界（#2774）: create / start を組み立てる crate（supervisor か cli）が gpu に依存し、core には gpu が core の型へ写したデータを受ける口だけを足す（依存は gpu → core の一方向のまま）。config.json の `linux.devices`・`linux.resources.devices` は `UnappliedField` のまま拒否する（CLI など CDI 以外の経路から外部の major / minor を入れない。core の device cgroup の許可リストの方針と同じ）。
+
+配線の現状（#2774）:
+
+- 済み: supervisor の `cdi_start` が名前を解決し、`deviceNodes` の cgroup の追加規則を core の `CgroupLimitPlan` へ載せる。
+  未対応の edits（mounts・hooks・env・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
+- 後続: start の組み立て（`ProductionStartDeps::prepare_cgroup`）への接続、ノードの作成と mounts、hooks と env（`--env` との優先順位を決める）、Landlock・seccomp、
+  start の入力（CLI の `FCOPT1`・CRI の `cdi_devices`）への接続
+- 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、
+  user namespace の中の `mknod` は `EPERM` になる。ノードはホストのノードの bind で供給する
+  （[cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)。2026-12-17 オーナー承認済み・#3000）。その配線は後続
 
 ### C. 一般デバイスの `devices[]` も受け入れる
 

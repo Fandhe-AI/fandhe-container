@@ -1,0 +1,105 @@
+//! CDI の起動の計画（`cdi_start`）の公開 API 経由の照合（GPU-1・GPU-2・GPU-4・CRI-2・REPAIR-4・#2774）。
+//!
+//! spec の解析・集計は gpu の公開 API で行い、計画の中身・cgroup の計画への載せ方・拒否・計測を具体値で確かめる。
+//! spec ディレクトリの走査（root 所有が前提）は gpu の `cdi_resolve` の試験が受け持つ。Linux のみ。
+#![cfg(target_os = "linux")]
+
+use fandhe_container_core::cgroups::{
+    CgroupLimitPlan, DeviceAccess, DevicePolicyMode, DeviceRule, DeviceType,
+};
+use fandhe_container_core::observability::{OpName, OpRecorder};
+use fandhe_container_core::traits::ErrorCode;
+use fandhe_container_gpu::cdi_edits::{AggregatedEdits, aggregate_container_edits};
+use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
+use fandhe_container_supervisor::cdi_start::{CDI_PLAN_OP, CDI_SPEC_READ_OP, CdiStartPlan};
+
+/// `deviceNodes` だけの spec（type・major・minor・fileMode を全部書くので、ホストの `lstat` を使わない）。
+const NODES_ONLY: &str = r#"
+cdiVersion: "0.7.0"
+kind: example.com/gpu
+devices:
+  - name: "0"
+    containerEdits:
+      deviceNodes:
+        - {path: /dev/gpu0, type: c, major: 195, minor: 0, fileMode: 0o666}
+        - {path: /dev/gpuctl, type: c, major: 195, minor: 255, fileMode: 0o666, permissions: rw}
+        - {path: /dev/gpufifo, type: p, major: 0, minor: 0, fileMode: 0o600}
+"#;
+
+fn edits(spec: &str) -> AggregatedEdits {
+    aggregate_container_edits(&parse_cdi_spec(spec).unwrap(), &["0"]).unwrap()
+}
+
+fn rule(minor: u32, access: DeviceAccess) -> DeviceRule {
+    DeviceRule::exact(DeviceType::Char, 195, minor, access).unwrap()
+}
+
+/// GPU-4・#2774: `deviceNodes` の c は permissions どおりの規則になり（省略は rwm）、FIFO は規則にしない。
+/// 規則は cgroup の計画の追加規則へそのまま載り、計画のほかの値は変えない。
+#[test]
+fn gpu4_2774_device_nodes_become_cgroup_plan_rules() {
+    let plan = CdiStartPlan::from_edits(&edits(NODES_ONLY)).unwrap();
+    assert_eq!(plan.device_nodes().len(), 3);
+    let rw = DeviceAccess::READ.union(DeviceAccess::WRITE);
+    let want = [rule(0, DeviceAccess::RWM), rule(255, rw)];
+    assert_eq!(plan.device_rules(), want);
+
+    let cgroup = plan.apply_to_cgroup_plan(CgroupLimitPlan::new(DevicePolicyMode::Rootful));
+    assert_eq!(cgroup.extra_device_rules, want);
+    assert_eq!(cgroup.device_policy, DevicePolicyMode::Rootful);
+    assert_eq!(cgroup.resources, None);
+}
+
+/// GPU-1・REPAIR-3・#2774: まだ適用しない edits（mounts・env・hooks・additionalGids・intelRdt）を含む要求は
+/// `Unimplemented` で拒否する。
+#[test]
+fn gpu1_2774_unwired_edits_are_rejected() {
+    let extras = [
+        "      mounts: [{hostPath: /usr/lib/libgpu.so, containerPath: /usr/lib/libgpu.so}]",
+        "      env: [GPU_VISIBLE=0]",
+        "      hooks: [{hookName: createContainer, path: /usr/bin/gpu-hook}]",
+        "      additionalGids: [44]",
+        "      intelRdt: {closID: gpu}",
+    ];
+    for extra in extras {
+        let spec = format!("{NODES_ONLY}{extra}\n");
+        let err = CdiStartPlan::from_edits(&edits(&spec)).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unimplemented, "{extra}");
+        assert_eq!(
+            err.message(),
+            "CDI mounts, hooks, env, additionalGids and intelRdt are not applied yet"
+        );
+    }
+}
+
+/// GPU-2・#2774: ノードの検証の失敗は gpu の分類と固定文言のまま返す（`/dev` の外のパス）。
+#[test]
+fn gpu2_2774_invalid_device_node_keeps_gpu_code() {
+    let spec = NODES_ONLY.replace("/dev/gpu0", "/etc/gpu0");
+    let err = CdiStartPlan::from_edits(&edits(&spec)).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert_eq!(err.message(), "device node path must be under /dev/");
+}
+
+/// CRI-2・GPU-1・REPAIR-4・#2774: 形式の違う名前は spec を読む前に `InvalidArgument`（名前を文言に含めない）。
+/// 計画作りの失敗は 1 件として記録され、spec は読まない。
+#[test]
+fn cri2_repair4_2774_malformed_name_is_rejected_and_recorded() {
+    let recorder = OpRecorder::new();
+    let err = CdiStartPlan::resolve_with_recorder(&["no-equals-sign"], &recorder).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        "CDI device name is not a fully qualified vendor/class=name"
+    );
+
+    let plan = recorder
+        .snapshot_op(&OpName::new(CDI_PLAN_OP).unwrap())
+        .unwrap();
+    assert_eq!((plan.success(), plan.failure()), (0, 1));
+    assert!(plan.latency().is_some());
+    assert_eq!(
+        recorder.snapshot_op(&OpName::new(CDI_SPEC_READ_OP).unwrap()),
+        None
+    );
+}

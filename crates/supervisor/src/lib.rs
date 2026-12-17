@@ -51,6 +51,8 @@ compile_error!(
 pub mod attach_io;
 #[cfg(target_os = "linux")]
 pub mod audit_relay;
+#[cfg(target_os = "linux")]
+pub mod cdi_start;
 pub mod cgroup_remover;
 pub mod container_options;
 pub mod control;

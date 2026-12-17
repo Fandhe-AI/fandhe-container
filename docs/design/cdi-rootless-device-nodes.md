@@ -134,6 +134,11 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
   拒否一覧と許可リストの合成は別の設計で、ここでは採らない
 - ioctl の可否は Landlock の `IOCTL_DEV` が担う。`/dev` の tmpfs は `nodev` を付けないため `/dev` の規則が `IOCTL_DEV` を持ち、
   `/dev` の下に bind したノードにも及ぶ（`crates/core/src/landlock/rules.rs` の `implicit_rights`）
+- ノードごとの Landlock の規則（`RuleOrigin` の種類の追加）は作らない。Landlock は祖先の権利を子で狭められず、`/dev` の規則が
+  既に `READ`・`WRITE`・`IOCTL_DEV` を持つため権利は変わらず、効くのはマウントの識別子の照合だけになる。作るには exec の再適用の
+  ために `state.json` の `launch_isolation` の `RecordedTarget` の形式を変え、ファイルへの規則の shadowed 判定
+  （`WriteRestrictionShadowed`）を作り替える必要がある。識別子の照合が要る場面が出てから扱う（識別子の記録は `MountedBy::CdiDeviceNode`・
+  `CdiDeviceDir` で既に残している）
 
 ## 監査と観測（SEC-4・REPAIR-4）
 

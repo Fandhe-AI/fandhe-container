@@ -28,7 +28,7 @@
 //!   マウント ID は restart で変わるが、restart は Running(新 pid) の更新で記録を新しい識別子へ置き換える（契約 12）
 //! - 読み取り専用の記録（`MountedTarget::read_only`）は bind の段の事後検証済みの値だけを持ち、exec
 //!   の再適用も永続化した値で照合する
-//! - 注入（`Inject`）・管理ルートの `/etc` ファイル（`EtcFile`）の宛先には Landlock のルールが無く、
+//! - 注入（`Inject`）・管理ルートの `/etc` ファイル（`EtcFile`）・CDI のノードと中間ディレクトリ（`CdiDevice*`）の宛先には Landlock のルールが無く、
 //!   識別子の記録だけを残す。照合の対象は暗黙の `/dev` 系 3 本・bind・利用者 tmpfs のルールだけ
 //! - `STATX_MNT_ID_UNIQUE`（64 ビット・再利用されない ID）は使わない。`mnt_id` の再利用による取り違えは
 //!   `(st_dev, st_ino)` の照合で防げており、一意性は restart をまたいで残らないため永続化した記録の強化にもならない。
@@ -68,6 +68,10 @@ pub(crate) enum MountedBy {
     /// ファイルの bind mount はアクセス時のパス探索がマウント点（rootfs 側の `/etc/hosts`）を経て rootfs の root ルールへ届くため、
     /// 実効の権利は root と同じで、`/sys` の sysfs（`build_path_rules_with_dev` の `/sys` の項）と同じ理由で個別のルールを要さない。
     EtcFile,
+    /// rootless でホストから bind した CDI のデバイスノード（識別子の記録のみ。ルールは `/dev` の項が担う。GPU-2・CORE-6）。
+    CdiDeviceNode,
+    /// CDI のノードのために `/dev` の tmpfs の中へ作った中間ディレクトリ（マウントではない。識別子の記録のみ。GPU-2）。
+    CdiDeviceDir,
     /// bind mount の段。`index` は `mounts[]` 内の位置（`RuleOrigin::Mount` と同じ番号）。
     Bind {
         /// `mounts[]` 内の位置。

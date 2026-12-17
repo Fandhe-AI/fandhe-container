@@ -90,13 +90,16 @@ pub struct LaunchOptions {
     /// pid namespace の TARGET(対象コンテナの pid ns の fd と launch pidfd。supervisor が fork の前に解決して固定する。既定 `None`。
     /// CRI-2・CORE-3・SEC-1・SEC-5)。`start` が config の path なしの pid の参加先として使う。
     pid_target: Option<PinnedPidTarget>,
+    /// rootless で bind する CDI のデバイスノード(`with_cdi_device_nodes` で検証済み。既定は空。GPU-2・CORE-6・SEC-5)。
+    #[cfg(target_os = "linux")]
+    cdi_device_nodes: Vec<crate::sys::cdi_device_node::CdiDeviceNodeRequest>,
 }
 
 /// `env` の値(秘密を含みうる)を出さず、件数だけを出す(SEC-1。`InjectedContent` の `Debug` も長さだけを出す)。
 impl std::fmt::Debug for LaunchOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LaunchOptions")
-            .field("tmpfs", &self.tmpfs)
+        let mut d = f.debug_struct("LaunchOptions");
+        d.field("tmpfs", &self.tmpfs)
             .field("inject", &self.inject)
             .field("ipc", &self.ipc)
             .field("rlimits", &self.rlimits)
@@ -110,8 +113,10 @@ impl std::fmt::Debug for LaunchOptions {
             .field("etc_files", &self.etc_files)
             .field("stdin", &self.stdin)
             .field("pod_shm", &self.pod_shm)
-            .field("pid_target", &self.pid_target)
-            .finish()
+            .field("pid_target", &self.pid_target);
+        #[cfg(target_os = "linux")]
+        d.field("cdi_device_node_count", &self.cdi_device_nodes.len());
+        d.finish()
     }
 }
 
@@ -172,7 +177,25 @@ impl LaunchOptions {
             stdin: LaunchStdinMode::Null,
             pod_shm: None,
             pid_target: None,
+            #[cfg(target_os = "linux")]
+            cdi_device_nodes: Vec::new(),
         })
+    }
+
+    /// rootless でホストのノードの bind で供給する CDI のデバイスノードを持たせる(GPU-2・CORE-6・SEC-5)。
+    ///
+    /// - 前提: `nodes` は gpu の `device_node_supply` が `BindFromHost` で返した値。major / minor は期待値で、
+    ///   init が pivot 前にホストの `/dev` のノードと照合する(`create_default_devices_with_cdi` と同じ規則)
+    /// - エラー: 件数・種別・`permissions`・パス・既定の名前との衝突・重複・入れ子は `InvalidArgument`。
+    ///   rootful の起動での拒否(`FailedPrecondition`)は `/dev` の作成が行う
+    #[cfg(target_os = "linux")]
+    pub fn with_cdi_device_nodes(
+        mut self,
+        nodes: &[crate::exec::CdiDeviceNodeSpec<'_>],
+    ) -> Result<Self, TraitError> {
+        self.cdi_device_nodes = crate::exec::validate_cdi_specs(nodes)
+            .map_err(|e| TraitError::new(e.code, e.message))?;
+        Ok(self)
     }
 
     /// pod で共有する `/dev/shm` の元を持たせる(CRI-2・CORE-3・SEC-1・SEC-5)。
@@ -369,6 +392,12 @@ impl LaunchOptions {
         self.pid_target.as_ref()
     }
 
+    /// 検証済みの CDI のデバイスノードの要求(無ければ空)。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cdi_device_nodes(&self) -> &[crate::sys::cdi_device_node::CdiDeviceNodeRequest] {
+        &self.cdi_device_nodes
+    }
+
     /// network namespace の扱い。
     pub fn network(&self) -> LaunchNetworkMode {
         self.network
@@ -466,6 +495,76 @@ mod tests {
         let opts = opts.with_network(LaunchNetworkMode::Host);
         assert_eq!(opts.network(), LaunchNetworkMode::Host);
         assert_eq!(opts.netns_join(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cdi_spec(path: &str) -> crate::exec::CdiDeviceNodeSpec<'_> {
+        crate::exec::CdiDeviceNodeSpec {
+            path,
+            host_path: path,
+            kind: crate::exec::CdiNodeKind::Char,
+            major: 195,
+            minor: 0,
+            file_mode: None,
+            uid: None,
+            gid: None,
+            permissions: Some("rw"),
+        }
+    }
+
+    /// GPU-2・CORE-6: CDI のノードの既定は空。`with_cdi_device_nodes` は要求の順のまま検証済みの形で持ち、空の指定は既定と同じ。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu2_cdi_device_nodes_default_to_empty_and_keep_order() {
+        let opts = LaunchOptions::try_default().expect("default");
+        assert!(opts.cdi_device_nodes().is_empty());
+        assert_eq!(
+            opts.clone().with_cdi_device_nodes(&[]).expect("empty"),
+            opts
+        );
+        let opts = opts
+            .with_cdi_device_nodes(&[cdi_spec("/dev/fc-b"), cdi_spec("/dev/dri/fc-a")])
+            .expect("nodes");
+        let paths: Vec<&str> = opts.cdi_device_nodes().iter().map(|n| n.path()).collect();
+        assert_eq!(paths, ["/dev/fc-b", "/dev/dri/fc-a"]);
+        assert!(format!("{opts:?}").contains("cdi_device_node_count: 2"));
+    }
+
+    /// GPU-2・SEC-5: 要求の誤り（種別・`permissions`・既定の名前・重複・入れ子・件数）は `InvalidArgument` で、既定のまま残らない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu2_sec5_cdi_device_nodes_reject_invalid_requests() {
+        let block = crate::exec::CdiDeviceNodeSpec {
+            kind: crate::exec::CdiNodeKind::Block,
+            ..cdi_spec("/dev/fc-blk")
+        };
+        let read_only = crate::exec::CdiDeviceNodeSpec {
+            permissions: Some("r"),
+            ..cdi_spec("/dev/fc-ro")
+        };
+        let many: Vec<String> = (0..129).map(|i| format!("/dev/fc-{i}")).collect();
+        let many: Vec<_> = many.iter().map(|p| cdi_spec(p)).collect();
+        let cases: [(&str, Vec<crate::exec::CdiDeviceNodeSpec<'_>>); 6] = [
+            ("block", vec![block]),
+            ("read-only", vec![read_only]),
+            ("reserved", vec![cdi_spec("/dev/null")]),
+            (
+                "duplicate",
+                vec![cdi_spec("/dev/fc-a"), cdi_spec("/dev/fc-a")],
+            ),
+            (
+                "nested",
+                vec![cdi_spec("/dev/fc-a"), cdi_spec("/dev/fc-a/b")],
+            ),
+            ("too many", many),
+        ];
+        for (name, nodes) in cases {
+            let err = LaunchOptions::try_default()
+                .expect("default")
+                .with_cdi_device_nodes(&nodes)
+                .expect_err(name);
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{name}");
+        }
     }
 
     fn pod_shm_source() -> PodShmSource {

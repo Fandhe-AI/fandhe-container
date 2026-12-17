@@ -117,6 +117,7 @@ use std::time::{Duration, Instant};
 use crate::audit_log::AuditedRejection;
 use crate::launch_isolation::RootIdentity;
 use crate::rlimits::{Rlimit, Rlimits};
+use crate::sys::cdi_device_node::CdiDeviceNodeRequest;
 use crate::sys::{self, SealedReadOnlyCopy, Signal, SysError};
 use crate::traits::types::ErrorCode;
 
@@ -2863,6 +2864,9 @@ pub(crate) struct PrePivotSetup<'a> {
     pub(crate) config_paths: ConfigPaths<'a>,
     /// 専用 `/dev` の devpts の `gid=` の決定元。
     pub(crate) devices: DevptsGidSource<'a>,
+    /// 専用 `/dev` へホストのノードの bind で載せる CDI のデバイスノード（`LaunchOptions` で検証済み。空なら載せない。
+    /// GPU-2・CORE-6・SEC-5）。rootful では `create_default_devices` が拒否する。
+    pub(crate) cdi_nodes: &'a [CdiDeviceNodeRequest],
     /// `/dev` の後に載せる tmpfs（無ければ載せない）。
     pub(crate) tmpfs: Option<&'a TmpfsMountSet>,
     /// pod で共有する `/dev/shm`（保持役の mount namespace の tmpfs の複製。あれば `create_default_devices` の後・`tmpfs` の前に
@@ -2990,6 +2994,7 @@ trait PrePivotOps {
         isolation: &Self::Isolation,
         prepared: &Self::Prepared,
         source: DevptsGidSource<'_>,
+        cdi: &[CdiDeviceNodeRequest],
     ) -> Result<Self::Devices, ExecError>;
     fn mount_tmpfs(
         &self,
@@ -3066,6 +3071,18 @@ trait PrePivotOps {
         pivoted: &Self::Pivoted,
         owner: Option<u32>,
     ) -> Result<(), ExecError>;
+}
+
+/// CDI のノードの宛先（`/dev/dri/card0` など）から、`/dev` の下に作った中間ディレクトリを重複なく浅い順に返す。
+/// - 前提: `nodes` は `/dev/` で始まる検証済みのパス（先頭 2 つの `/` は `/dev` までなので飛ばす）
+fn cdi_intermediate_dirs<'p>(nodes: &[&'p str]) -> Vec<&'p str> {
+    let mut dirs: Vec<&str> = nodes
+        .iter()
+        .flat_map(|p| p.match_indices('/').skip(2).filter_map(|(i, _)| p.get(..i)))
+        .collect();
+    dirs.sort_by_key(|d| (d.matches('/').count(), *d));
+    dirs.dedup();
+    dirs
 }
 
 /// `create_default_devices` の結果と、検証済みの `/dev/null`（`masked_paths` 段の複製元。SEC-2・#1851）。
@@ -3209,13 +3226,35 @@ impl PrePivotOps for RealPrePivotOps {
         isolation: &MountIsolation,
         prepared: &PreparedRootfs,
         source: DevptsGidSource<'_>,
+        cdi: &[CdiDeviceNodeRequest],
     ) -> Result<DeviceSet, ExecError> {
-        let (report, null) = create_default_devices_with_null_source(isolation, prepared, source)?;
+        let (report, null) =
+            create_default_devices_with_null_source(isolation, prepared, source, cdi)?;
         for mount in [ImplicitDevMount::Dev, ImplicitDevMount::DevPts] {
             self.record(
                 prepared,
                 MountedBy::DefaultDevices(mount),
                 mount.destination(),
+                false,
+                IsolationStage::CreateDevices,
+            )?;
+        }
+        // CDI: 作った中間ディレクトリ（浅い順）→ bind したノードの順に、識別子だけを記録する（ルールは `/dev` の項が担う）。
+        let nodes: Vec<&str> = report.cdi_nodes.iter().map(|n| n.path.as_str()).collect();
+        for dir in cdi_intermediate_dirs(&nodes) {
+            self.record(
+                prepared,
+                MountedBy::CdiDeviceDir,
+                dir,
+                false,
+                IsolationStage::CreateDevices,
+            )?;
+        }
+        for node in nodes {
+            self.record(
+                prepared,
+                MountedBy::CdiDeviceNode,
+                node,
                 false,
                 IsolationStage::CreateDevices,
             )?;
@@ -3623,7 +3662,7 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
             );
         }
         let created = ops
-            .create_default_devices(&isolation, &prepared, setup.devices)
+            .create_default_devices(&isolation, &prepared, setup.devices, setup.cdi_nodes)
             .map_err(StepError::at(S::CreateDefaultDevices))?;
         // pod の共有 `/dev/shm` は `/dev` の tmpfs の上に載せるため `create_default_devices` の後。tmpfs の集合には
         // この `/dev/shm` が入っていない（launcher が除く）ので、`mount_tmpfs` の前でも後でも重ならない（#4822）。
@@ -4040,6 +4079,7 @@ where
             let setup = PrePivotSetup {
                 sysctls: None,
                 devices,
+                cdi_nodes: &[],
                 tmpfs,
                 inject: None,
                 etc_files: None,
@@ -4103,6 +4143,7 @@ where
             let setup = PrePivotSetup {
                 sysctls: None,
                 devices,
+                cdi_nodes: &[],
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -4170,6 +4211,7 @@ where
             let setup = PrePivotSetup {
                 sysctls: None,
                 devices,
+                cdi_nodes: &[],
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -4355,6 +4397,7 @@ pub fn spawn_container_with_stages_and_devices(
             Some(PrePivotSetup {
                 sysctls: None,
                 devices,
+                cdi_nodes: &[],
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -7966,7 +8009,11 @@ mod tests {
             _: &(),
             _: &(),
             _: DevptsGidSource<'_>,
+            cdi: &[CdiDeviceNodeRequest],
         ) -> Result<(), ExecError> {
+            for node in cdi {
+                record(format!("cdi {}", node.path()));
+            }
             self.step("create_default_devices")
         }
         fn mount_tmpfs(&self, _: &(), _: &(), _: &(), _: &TmpfsMountSet) -> Result<(), ExecError> {
@@ -8058,6 +8105,72 @@ mod tests {
         BindMountSet::from_mounts(cfg.mounts()).expect("bind set")
     }
 
+    /// GPU-2・CORE-6: `PrePivotSetup::cdi_nodes` は要求の順のまま `create_default_devices` へ渡る（他の段へは渡らない）。
+    #[test]
+    fn gpu2_run_pre_pivot_passes_cdi_nodes_to_create_default_devices() {
+        let spec = |path| crate::exec::CdiDeviceNodeSpec {
+            path,
+            host_path: path,
+            kind: crate::exec::CdiNodeKind::Char,
+            major: 1,
+            minor: 3,
+            file_mode: None,
+            uid: None,
+            gid: None,
+            permissions: None,
+        };
+        let cdi = crate::exec::validate_cdi_specs(&[spec("/dev/fc-b"), spec("/dev/dri/fc-a")])
+            .expect("valid CDI nodes");
+        let _ = take_calls();
+        run_pre_pivot(
+            &RecordingOps { fail_at: None },
+            Path::new("/rootfs"),
+            Some(PrePivotSetup {
+                sysctls: None,
+                devices: DevptsGidSource::Rootful,
+                cdi_nodes: &cdi,
+                tmpfs: None,
+                inject: None,
+                etc_files: None,
+                binds: None,
+                sysfs: None,
+                pinned_rootfs: None,
+                rootfs_overlay: None,
+                config_paths: ConfigPaths::NONE,
+                status: None,
+                working_dir: None,
+                root_readonly: false,
+                joined_pid_ns: None,
+                pod_shm: None,
+            }),
+        )
+        .unwrap();
+        let calls = take_calls();
+        let at = calls
+            .iter()
+            .position(|c| c == "create_default_devices")
+            .unwrap();
+        assert_eq!(
+            calls.get(at - 2..=at).unwrap(),
+            [
+                "cdi /dev/fc-b",
+                "cdi /dev/dri/fc-a",
+                "create_default_devices"
+            ]
+        );
+        assert_eq!(calls.iter().filter(|c| c.starts_with("cdi ")).count(), 2);
+    }
+
+    /// GPU-2: Landlock へ記録する CDI の中間ディレクトリは、`/dev` 直下を除き重複なく浅い順に並ぶ。
+    #[test]
+    fn gpu2_cdi_intermediate_dirs_are_unique_and_shallow_first() {
+        assert_eq!(
+            cdi_intermediate_dirs(&["/dev/fuse", "/dev/a/b/c", "/dev/dri/card0", "/dev/a/x"]),
+            ["/dev/a", "/dev/dri", "/dev/a/b"]
+        );
+        assert!(cdi_intermediate_dirs(&["/dev/null2"]).is_empty());
+    }
+
     /// CORE-1・CORE-5（TASK-29 追補・#1715）: pivot 前の段は
     /// `establish` → `prepare_rootfs` → `verify_pinned` → `mount_sysfs` → `create_default_devices` → `mount_tmpfs` →
     /// `inject_files` → `mount_binds` → `readonly_paths` → `masked_paths` → `pivot_root` の固定順で呼ばれる（#1914）。
@@ -8088,6 +8201,7 @@ mod tests {
             Some(PrePivotSetup {
                 sysctls: Some(&sysctl_plan),
                 devices: DevptsGidSource::Rootful,
+                cdi_nodes: &[],
                 tmpfs: Some(&tmpfs),
                 inject: Some(&inject),
                 etc_files: Some(&etc_mounts),
@@ -8154,6 +8268,7 @@ mod tests {
         let setup = |pinned_rootfs| PrePivotSetup {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
+            cdi_nodes: &[],
             tmpfs: None,
             pod_shm: None,
             inject: None,
@@ -8224,6 +8339,7 @@ mod tests {
         let setup = |with_shm: bool| PrePivotSetup {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
+            cdi_nodes: &[],
             tmpfs: Some(&tmpfs),
             pod_shm: with_shm.then(|| crate::exec::PodShmSetup::new(ns.as_fd(), (48, 2))),
             inject: None,
@@ -8300,6 +8416,7 @@ mod tests {
             let setup = PrePivotSetup {
                 sysctls: None,
                 devices: DevptsGidSource::Rootful,
+                cdi_nodes: &[],
                 tmpfs: Some(&tmpfs),
                 pod_shm: Some(crate::exec::PodShmSetup::new(ns.as_fd(), (48, 2))),
                 inject: None,
@@ -8339,6 +8456,7 @@ mod tests {
             let setup = PrePivotSetup {
                 sysctls: None,
                 devices: DevptsGidSource::Rootful,
+                cdi_nodes: &[],
                 tmpfs: Some(&tmpfs),
                 pod_shm: Some(crate::exec::PodShmSetup::new(ns.as_fd(), (48, 2))),
                 inject: None,
@@ -8385,6 +8503,7 @@ mod tests {
         let setup = || PrePivotSetup {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
+            cdi_nodes: &[],
             tmpfs: None,
             inject: None,
             etc_files: None,
@@ -8468,6 +8587,7 @@ mod tests {
             Some(PrePivotSetup {
                 sysctls: Some(&plan),
                 devices: DevptsGidSource::Rootful,
+                cdi_nodes: &[],
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -8521,6 +8641,7 @@ mod tests {
                 Some(PrePivotSetup {
                     sysctls: None,
                     devices: DevptsGidSource::Rootful,
+                    cdi_nodes: &[],
                     tmpfs: None,
                     inject: None,
                     etc_files: None,
@@ -8552,6 +8673,7 @@ mod tests {
             Some(PrePivotSetup {
                 sysctls: None,
                 devices: DevptsGidSource::Rootful,
+                cdi_nodes: &[],
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -8597,6 +8719,7 @@ mod tests {
         let setup = |wd: Option<&'static ContainerWorkingDir>| PrePivotSetup {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
+            cdi_nodes: &[],
             tmpfs: None,
             inject: None,
             etc_files: None,
@@ -8661,6 +8784,7 @@ mod tests {
         let setup = |ro: bool| PrePivotSetup {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
+            cdi_nodes: &[],
             tmpfs: None,
             inject: None,
             etc_files: None,
@@ -8742,6 +8866,7 @@ mod tests {
         let setup = || PrePivotSetup {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
+            cdi_nodes: &[],
             tmpfs: None,
             inject: None,
             etc_files: None,
@@ -8813,6 +8938,7 @@ mod tests {
             Some(PrePivotSetup {
                 sysctls: None,
                 devices: DevptsGidSource::Rootful,
+                cdi_nodes: &[],
                 tmpfs: Some(&tmpfs),
                 inject: None,
                 etc_files: None,
@@ -8851,6 +8977,7 @@ mod tests {
             Some(PrePivotSetup {
                 sysctls: None,
                 devices: DevptsGidSource::Rootful,
+                cdi_nodes: &[],
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -8931,6 +9058,7 @@ mod tests {
                 Some(PrePivotSetup {
                     sysctls: None,
                     devices: DevptsGidSource::Rootful,
+                    cdi_nodes: &[],
                     tmpfs: Some(&tmpfs),
                     inject: Some(&inject),
                     etc_files: None,
@@ -9034,6 +9162,7 @@ mod tests {
                 Some(PrePivotSetup {
                     sysctls: None,
                     devices: DevptsGidSource::Rootful,
+                    cdi_nodes: &[],
                     tmpfs: Some(&tmpfs),
                     inject: Some(&inject),
                     etc_files: Some(&etc_mounts),

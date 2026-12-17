@@ -43,11 +43,15 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 
 - 済み: supervisor の `cdi_start` が名前を解決し、`deviceNodes` の cgroup の追加規則を core の `CgroupLimitPlan` へ載せる。
   未対応の edits（mounts・hooks・env・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
-- 後続: start の組み立て（`ProductionStartDeps::prepare_cgroup`）への接続、ノードの作成と mounts、hooks と env（`--env` との優先順位を決める）、Landlock・seccomp、
-  start の入力（CLI の `FCOPT1`・CRI の `cdi_devices`）への接続
+- 済み: rootless の `deviceNodes` を `CdiStartPlan::apply_to_launch_options` が core の `LaunchOptions` へ検証済みの要求として載せ、
+  init が pivot の前にホストの `/dev` のノードと照合して bind する（major / minor は期待値。外から受けた値で作らない）。
+  bind したノードと中間ディレクトリの識別子は Landlock の記録（`MountedBy::CdiDeviceNode`・`CdiDeviceDir`）に残す。
+  rootful の申告は `Unimplemented`
+- 後続: start の組み立て（`ProductionStartDeps::prepare_cgroup`・`build_launcher`）への接続、mounts、hooks と env
+  （`--env` との優先順位を決める）、seccomp、start の入力（CLI の `FCOPT1`・CRI の `cdi_devices`）への接続
 - 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、
   user namespace の中の `mknod` は `EPERM` になる。ノードはホストのノードの bind で供給する
-  （[cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)。2026-12-17 オーナー承認済み・#3000）。その配線は後続
+  （[cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)。2026-12-17 オーナー承認済み・#3000）
 
 ### C. 一般デバイスの `devices[]` も受け入れる
 

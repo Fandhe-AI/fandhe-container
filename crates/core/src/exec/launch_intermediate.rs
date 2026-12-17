@@ -1804,6 +1804,7 @@ mod tests {
         let setup = PrePivotSetup {
             config_paths: crate::exec::ConfigPaths::NONE,
             devices: crate::exec::DevptsGidSource::Rootful,
+            cdi_nodes: &[],
             tmpfs: None,
             inject: None,
             etc_files: None,

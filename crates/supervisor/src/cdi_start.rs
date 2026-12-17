@@ -4,8 +4,9 @@
 //! core の [`CgroupLimitPlan`] へ載せる。core は gpu に依存しない（依存は supervisor → gpu → core の一方向。
 //! `docs/design/cri-devices-cdi.md` 案 B の配線の境界）。
 //!
-//! - 適用済み: device cgroup の追加規則（[`CdiStartPlan::apply_to_cgroup_plan`]。rootless では core が付けない）
-//! - 未配線（REPAIR-3）: ノードの作成・mounts・hooks・env と、start への受け渡し（`ProductionStartDeps`）は #2774 の後続。
+//! - 適用済み: device cgroup の追加規則（[`CdiStartPlan::apply_to_cgroup_plan`]。rootless では core が付けない）と、
+//!   rootless のノードの bind の要求（[`CdiStartPlan::apply_to_launch_options`]。照合は core の init が pivot 前に行う）
+//! - 未配線（REPAIR-3）: 名前の入力（`FCOPT1`・CRI の `cdi_devices`）・mounts・hooks・env は #2774 の後続。
 //!   それまで起動の経路から本モジュールを呼ぶ箇所は無い
 //! - 未対応の edits（mounts・hooks・env・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
 //!   （要求したものを黙って落として起動しない。fail-closed）
@@ -15,9 +16,14 @@
 use std::time::Instant;
 
 use fandhe_container_core::cgroups::{CgroupLimitPlan, DeviceRule};
+use fandhe_container_core::exec::DevptsGidSource;
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
+use fandhe_container_core::oci_runtime::LaunchOptions;
 use fandhe_container_core::traits::{ErrorCode, TraitError};
-use fandhe_container_gpu::cdi_apply::{CdiApplyError, ResolvedDeviceNode, resolve_device_nodes};
+// gpu は supervisor の Linux 限定の既存の依存（gpu -> core も既存。依存の向きは cri-devices-cdi.md 案 B）。
+use fandhe_container_gpu::cdi_apply::{
+    CdiApplyError, DeviceNodeSupply, ResolvedDeviceNode, device_node_supply, resolve_device_nodes,
+};
 use fandhe_container_gpu::cdi_edits::AggregatedEdits;
 use fandhe_container_gpu::cdi_resolve::resolve_cdi_devices_with_recorder;
 use fandhe_container_gpu::cdi_spec::{CdiSpecError, CdiSpecReadRecorder, CdiSpecReadSample};
@@ -100,6 +106,27 @@ impl CdiStartPlan {
     #[must_use]
     pub fn apply_to_cgroup_plan(&self, plan: CgroupLimitPlan) -> CgroupLimitPlan {
         plan.with_extra_device_rules(self.device_rules.clone())
+    }
+
+    /// 起動オプションに `deviceNodes` の bind の要求を載せる（GPU-2・CORE-6・SEC-5）。ノードが無ければ `options` のまま。
+    ///
+    /// - 前提: `source` は launcher が `/dev` の作成に渡すのと同じ申告（本番は rootless のみ。#2241）
+    /// - エラー: rootful の申告は `Unimplemented`（`mknod` の配線は無い）。要求の誤りは core の検証のまま `InvalidArgument`
+    pub fn apply_to_launch_options(
+        &self,
+        options: LaunchOptions,
+        source: DevptsGidSource<'_>,
+    ) -> Result<LaunchOptions, TraitError> {
+        if self.device_nodes.is_empty() {
+            return Ok(options);
+        }
+        match device_node_supply(source, &self.device_nodes) {
+            DeviceNodeSupply::BindFromHost(specs) => options.with_cdi_device_nodes(&specs),
+            _ => Err(TraitError::new(
+                ErrorCode::Unimplemented,
+                "CDI device nodes are supported only for rootless starts",
+            )),
+        }
     }
 }
 

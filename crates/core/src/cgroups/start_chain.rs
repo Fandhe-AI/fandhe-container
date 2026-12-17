@@ -27,7 +27,7 @@
 use super::{
     AppliedMemoryLimits, BlkioWeightTarget, CgroupError, CgroupJoin, CgroupName, CgroupStep,
     ContainerCgroup, ControllerSet, CpuMax, DelegatedCgroup, DevicePolicyMode, DevicePolicyOutcome,
-    Evacuated, IoMax, PidsMax, ResourceLimitPlan,
+    DeviceRule, Evacuated, IoMax, PidsMax, ResourceLimitPlan,
 };
 use crate::exec::IsolationPrivilege;
 use crate::observability::OpRecorder;
@@ -313,8 +313,8 @@ impl CgroupPrepared<'_> {
         self.delegated
     }
 
-    /// `plan` に従って制限を設定する（段 3）。デバイス許可プログラム（rootful では適用、rootless では
-    /// `NotApplied(Rootless)` を結果として返す。SEC-1）の後、`plan` に資源制限があれば必要な controller を
+    /// `plan` に従って制限を設定する（段 3）。デバイス許可プログラム（OCI 既定に `plan` の追加規則を足したもの。rootful では
+    /// 適用、rootless では `NotApplied(Rootless)` を結果として返す。SEC-1・GPU-4）の後、`plan` に資源制限があれば必要な controller を
     /// 有効化して memory → cpu → pids → blkio weight → io.max（デバイス順）の順に書く。
     /// 失敗しても巻き戻さない（delete が回収する）。
     ///
@@ -328,9 +328,11 @@ impl CgroupPrepared<'_> {
         recorder: &OpRecorder,
         plan: &CgroupLimitPlan,
     ) -> Result<CgroupLimited, CgroupError> {
-        let device_policy = self
-            .cgroup
-            .apply_default_device_policy(recorder, plan.device_policy)?;
+        let device_policy = self.cgroup.apply_device_policy_with_extra_rules(
+            recorder,
+            plan.device_policy,
+            &plan.extra_device_rules,
+        )?;
         let resources = match &plan.resources {
             Some(resources) => Some(self.apply_resources(recorder, resources)?),
             None => None,
@@ -386,6 +388,8 @@ pub struct CgroupLimitPlan {
     pub device_policy: DevicePolicyMode,
     /// 資源制限（memory・cpu・pids・blockIO）。`None` なら controller の有効化もしない。
     pub resources: Option<ResourceLimitPlan>,
+    /// OCI 既定に足すデバイスの許可（CDI の `deviceNodes` を gpu が写したもの。GPU-4）。空なら OCI 既定だけ。
+    pub extra_device_rules: Vec<DeviceRule>,
 }
 
 impl CgroupLimitPlan {
@@ -394,7 +398,19 @@ impl CgroupLimitPlan {
         Self {
             device_policy,
             resources: None,
+            extra_device_rules: Vec::new(),
         }
+    }
+
+    /// OCI 既定の許可リストに足す規則を載せる（GPU-4・#2774）。
+    ///
+    /// - 前提: 規則は gpu の `to_core_device_rules` が CDI の `deviceNodes` から写したもの（外部の major / minor を直に入れない）
+    /// - 順は OCI 既定 → `rules` → 既定で拒否。件数の上限超過は `apply_limits` が `InvalidArgument` で止める
+    /// - `Rootless` では device cgroup 自体を付けないため、規則も効かない（`NotApplied(Rootless)`）
+    #[must_use]
+    pub fn with_extra_device_rules(mut self, rules: Vec<DeviceRule>) -> Self {
+        self.extra_device_rules = rules;
+        self
     }
 
     /// 資源制限の計画を載せる。`linux.resources` の指定が無い config では呼ばない。
@@ -550,6 +566,54 @@ mod tests {
                 &CreateStateRequest::new(ContainerStatus::created(cid(id), None), bundle).unwrap(),
             )
             .unwrap()
+    }
+
+    /// GPU-4・#2774: 計画の追加規則が `apply_limits` のデバイス許可プログラムに入る。既定の計画は追加なしで、
+    /// 上限（673 件）を超える追加は `bpf(2)` の前に `InvalidArgument` で止まる（試験ビルドの bpf は dry-run）。
+    #[test]
+    fn gpu4_2774_apply_limits_passes_extra_device_rules() {
+        use crate::cgroups::{DeviceAccess, DeviceType, Evacuated};
+        let t = TmpDir::new("extra");
+        let delegated = delegated_for_test(&t.0);
+        let store = open_store(&t.0);
+        let record = create(&store, "gpu");
+        let prepared = || CgroupPrepared {
+            delegated: &delegated,
+            cgroup: ContainerCgroup::from_dir_for_test(
+                CgroupName::new(&cid("gpu")).unwrap(),
+                OwnedFd::from(std::fs::File::open(&t.0).unwrap()),
+            ),
+            evacuated: Evacuated {
+                parent: delegated.path.clone(),
+                parent_id: (0, 0),
+            },
+            record: record.clone(),
+        };
+        let rule = DeviceRule::exact(DeviceType::Char, 195, 0, DeviceAccess::RWM).unwrap();
+        let plan = CgroupLimitPlan::new(DevicePolicyMode::Rootful);
+        assert_eq!(plan.extra_device_rules, []);
+
+        let ok = prepared()
+            .apply_limits(
+                &OpRecorder::new(),
+                &plan.clone().with_extra_device_rules(vec![rule]),
+            )
+            .unwrap();
+        let DevicePolicyOutcome::Applied(applied) = &ok.report.device_policy else {
+            panic!("{:?}", ok.report.device_policy);
+        };
+        assert_eq!((applied.prog_id(), applied.attach_flags()), (42, 0));
+
+        let err = prepared()
+            .apply_limits(
+                &OpRecorder::new(),
+                &plan.with_extra_device_rules(vec![rule; 674]),
+            )
+            .unwrap_err();
+        assert_eq!(
+            (err.code, err.step),
+            (ErrorCode::InvalidArgument, CgroupStep::BuildDeviceProgram)
+        );
     }
 
     /// CORE-3・OCI-6・TASK-32: Created のレコードに追記すると、配置は (スコープ, create の revision) で、

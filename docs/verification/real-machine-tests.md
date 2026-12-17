@@ -357,6 +357,13 @@
   sudo -E cargo test -p fandhe-container-gpu --test cdi_device_nodes_root -- --ignored
   ```
 
+- CDI の許可リストを cgroup に付ける root 前提試験（GPU-4・TASK-129.3・#562。`crates/gpu/tests/cgroup_device_attach_root.rs` の `gpu4_task129_attached_allow_list_denies_unlisted_device`）: CDI で許した c 1:11 は cgroup の外と同じ結果で開け、`permissions: none` の c 10:200 は `EPERM`、`/dev/null` は開けることと、major がすべて違う 673 件（上限ちょうど）を verifier が受理することを照合する。必要環境は `cgroup_device_policy_rootful` と同じで、`TMPDIR` は nodev でないマウントにする。実機の実行は人間担当（#1621 と同じ扱い）:
+
+  ```bash
+  cargo test -p fandhe-container-gpu --test cgroup_device_attach_root --no-run
+  sudo systemd-run --scope -p Delegate=yes -E TMPDIR=/var/tmp <実行ファイル> --ignored
+  ```
+
 - CDI `createContainer` フックの namespace 前提の実機前提試験 2 件（GPU-2・REPAIR-2・SEC-1・TASK-127.3・#549。`crates/gpu/src/cdi_apply/hooks/run.rs` の lib 内 `#[ignore]` 試験）。必要環境は、非特権の user namespace と mount namespace を作れること（root は不要。ubuntu では AppArmor の `kernel.apparmor_restrict_unprivileged_userns` の緩和が要る）と `unshare`・`mount` コマンド。CI では `platform-ci`（ubuntu のみ）が AppArmor 緩和の後、`sec1_2823_*` の直後に、外側を `unshare -r -m` で包んだ 1 回の起動（`--exact` に 2 件を並べる）で実行し、`scripts/check-success-lines.sh --libtest-ignored --libtest-module cdi_apply::hooks::run::tests` で 2 件の `ok` 行と `2 passed` を照合する（#2987。`2 passed` を照合するため CI は 1 回にまとめる）。手元・実機では次の 2 コマンドで個別に実行できる:
   - `cdi_apply::hooks::run::tests::stage_recheck_fails_after_unshare_in_thread`: 呼び出しスレッドだけ `unshare(CLONE_NEWNS)` すると、移す前に発行した `CdiHookStage` の再検証がそのスレッドで `FailedPrecondition` になり、元のスレッドでは通ること（証跡が `/proc/thread-self` の mount namespace に結び付くこと）を確認する。この試験は自分では namespace を作らないため、`unshare` の下で実行する。成功行は `test cdi_apply::hooks::run::tests::stage_recheck_fails_after_unshare_in_thread ... ok`
   - `cdi_apply::hooks::run::tests::bundle_remove_refuses_bind_mount_boundary`: bundle 内へ既存ディレクトリを bind mount すると、削除がマウント境界の中へ入らず元のファイルを消さずに失敗する（`bundle_cleanup_failed` 相当）ことを確認する。試験が自分自身を `unshare -r -m` の下で再実行する（内側は環境変数 `FANDHE_GPU_NS_INNER=1`）ため、外側は通常の実行でよい。成功行は `test cdi_apply::hooks::run::tests::bundle_remove_refuses_bind_mount_boundary ... ok`

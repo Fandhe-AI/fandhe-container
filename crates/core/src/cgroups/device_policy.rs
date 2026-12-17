@@ -7,7 +7,7 @@
 //!
 //! - 呼び出し元: start 経路。`IsolationPrivilege` からの [`DevicePolicyMode`] の決定（`From` 実装）と
 //!   `cgroups::CgroupPrepared::apply_limits` の制限の段を経て、supervisor の `prepare_cgroup` が呼ぶ。GPU の `deviceNodes`
-//!   を足したプログラムでの再利用（#562）は未実装で、内部の `apply_device_policy_at` に別の `DeviceProgram` を渡す形で行う
+//!   を足す入口は [`ContainerCgroup::apply_device_policy_with_extra_rules`]（GPU-4。start 経路への配線は #2774）
 //! - コンテナのプロセスが cgroup に入る（`CgroupJoin` 段）**前**に、cgroup を作った runtime 側のプロセスから呼ぶ。
 //!   コンテナ側の seccomp は `bpf` を拒否するため、子プロセスからは呼べない
 //! - 失敗は fail-closed で `Err`。途中で失敗しても付いたプログラムを外す後始末はしない（外すには `BPF_PROG_DETACH` の
@@ -28,7 +28,7 @@
 use std::os::fd::BorrowedFd;
 
 use super::{
-    CgroupError, CgroupStep, ContainerCgroup, DeviceAllowList, DeviceProgram, record_cgroup_op,
+    CgroupError, CgroupStep, ContainerCgroup, DeviceProgram, DeviceRule, record_cgroup_op,
 };
 use crate::exec::IsolationPrivilege;
 use crate::observability::OpRecorder;
@@ -132,7 +132,21 @@ impl ContainerCgroup {
         recorder: &OpRecorder,
         mode: DevicePolicyMode,
     ) -> Result<DevicePolicyOutcome, CgroupError> {
-        apply_device_policy_recorded(self.as_fd(), recorder, mode, sys::effective_uid())
+        self.apply_device_policy_with_extra_rules(recorder, mode, &[])
+    }
+
+    /// [`Self::apply_default_device_policy`] の許可リストに `extra`（GPU の CDI `deviceNodes` の規則）を足して付ける（GPU-4・TASK-129.3）。
+    ///
+    /// 順は OCI 既定 → `extra` → 既定で拒否（[`DeviceProgram::with_extra_rules`]）。`extra` が上限を超えれば
+    /// `InvalidArgument` でロードせずに失敗する。契約・記録の操作名は [`Self::apply_default_device_policy`] と同じ。
+    /// `Rootless` では `extra` を使わず `NotApplied` を返す（GPU の規則も付かない）。
+    pub fn apply_device_policy_with_extra_rules(
+        &self,
+        recorder: &OpRecorder,
+        mode: DevicePolicyMode,
+        extra: &[DeviceRule],
+    ) -> Result<DevicePolicyOutcome, CgroupError> {
+        apply_device_policy_recorded(self.as_fd(), recorder, mode, sys::effective_uid(), extra)
     }
 }
 
@@ -142,6 +156,7 @@ fn apply_device_policy_recorded(
     recorder: &OpRecorder,
     mode: DevicePolicyMode,
     euid: u32,
+    extra: &[DeviceRule],
 ) -> Result<DevicePolicyOutcome, CgroupError> {
     record_cgroup_op(
         recorder,
@@ -152,7 +167,7 @@ fn apply_device_policy_recorded(
             if mode == DevicePolicyMode::Rootless {
                 return rootless_outcome(euid);
             }
-            let program = DeviceProgram::from_allow_list(&DeviceAllowList::oci_default())?;
+            let program = DeviceProgram::with_extra_rules(extra)?;
             apply_device_policy_at(dir, mode, euid, &program)
         },
     )
@@ -171,7 +186,7 @@ fn rootless_outcome(euid: u32) -> Result<DevicePolicyOutcome, CgroupError> {
     ))
 }
 
-/// `program` を `cgroup` に付ける本体。GPU の許可リスト追加（#562）が別の `DeviceProgram` を渡して再利用する。
+/// `program` を `cgroup` に付ける本体。
 ///
 /// 付けたプログラムは子孫の cgroup（exec 用の `exec-*`）にも効く。attach flags は 0 固定のため、
 /// 子孫で上書きも追加もできない（子孫へのアタッチは `EPERM`）。`BPF_PROG_ATTACH` を使い `BPF_LINK_CREATE` は使わないため、
@@ -583,7 +598,9 @@ mod tests {
 
     use super::dry_run::{BpfCall, BpfScript, install, take_calls};
     use super::*;
-    use crate::cgroups::{CGROUP_VERIFIER_LOG_MAX_BYTES, CgroupName};
+    use crate::cgroups::{
+        CGROUP_VERIFIER_LOG_MAX_BYTES, CgroupName, DeviceAccess, DeviceAllowList, DeviceType,
+    };
     use crate::observability::OpName;
     use crate::traits::ContainerId;
     use std::collections::VecDeque;
@@ -618,7 +635,7 @@ mod tests {
     fn run(mode: DevicePolicyMode, euid: u32) -> (Result<DevicePolicyOutcome, CgroupError>, i32) {
         let d = dir();
         let fd = d.as_raw_fd();
-        let r = apply_device_policy_recorded(d.as_fd(), &OpRecorder::new(), mode, euid);
+        let r = apply_device_policy_recorded(d.as_fd(), &OpRecorder::new(), mode, euid, &[]);
         (r, fd)
     }
 
@@ -661,6 +678,38 @@ mod tests {
             panic!("expected Applied, got {r:?}");
         };
         assert_eq!((applied.prog_id(), applied.attach_flags()), (42, 0));
+    }
+
+    /// GPU-4・TASK-129.3: `extra` は 1 件 6 命令で既定の後ろに入ってロードされ、上限（673 件）を超えると
+    /// `bpf(2)` を 1 回も呼ばずに `InvalidArgument` で止まる。
+    #[test]
+    fn gpu4_task129_extra_rules_are_loaded_and_bounded() {
+        let rule =
+            |minor| DeviceRule::exact(DeviceType::Char, 195, minor, DeviceAccess::RWM).unwrap();
+        let extra = [rule(0), rule(255)];
+        let d = dir();
+        let rec = OpRecorder::new();
+
+        let _g = install(BpfScript::default());
+        let r = apply_device_policy_recorded(d.as_fd(), &rec, DevicePolicyMode::Rootful, 0, &extra);
+        assert!(matches!(r, Ok(DevicePolicyOutcome::Applied(_))), "{r:?}");
+        let loads: Vec<_> = take_calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                BpfCall::Load { insn_cnt, .. } => Some(insn_cnt),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads, [insn_count() + 12]);
+
+        let too_many = vec![rule(0); 674];
+        let r =
+            apply_device_policy_recorded(d.as_fd(), &rec, DevicePolicyMode::Rootful, 0, &too_many);
+        assert_eq!(
+            err_of(r),
+            (ErrorCode::InvalidArgument, CgroupStep::BuildDeviceProgram)
+        );
+        assert_eq!(take_calls(), []);
     }
 
     /// SEC-1・TASK-32: 事後問い合わせが想定外なら成功扱いにしない。
@@ -1005,7 +1054,13 @@ mod tests {
             let _g = install(script);
             let rec = OpRecorder::new();
             let d = dir();
-            drop(apply_device_policy_recorded(d.as_fd(), &rec, mode, euid));
+            drop(apply_device_policy_recorded(
+                d.as_fd(),
+                &rec,
+                mode,
+                euid,
+                &[],
+            ));
             let stats = rec.snapshot_op(&name).expect("recorded");
             assert_eq!((stats.success(), stats.failure()), want, "{label}");
             assert!(

@@ -19,6 +19,11 @@ workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 
+# cgroup device の許可リストを core の `DeviceRule` へ写して付ける（GPU-4・TASK-129.3）。workspace 内の一方向依存
+# （gpu -> core）。core の cgroups は Linux 限定のため Linux だけで依存する。外部 crate は増えない。
+[target.'cfg(target_os = "linux")'.dependencies]
+fandhe-container-core = { path = "../core", default-features = false }
+
 # 自前 FFI 宣言（`src/sys.rs`）と libc のコンパイル時照合（`libc_abi`。#2989・#3290・#1318・MVM-4・REPAIR-12。
 # 方式は docs/design/ffi-libc-check.md）。dev-dependencies のみで製品コードの依存には入れない。sys は Linux 限定。
 [target.'cfg(target_os = "linux")'.dev-dependencies]

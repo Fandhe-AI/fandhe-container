@@ -81,10 +81,20 @@ fn remaining(deadline: Instant) -> Duration {
         .min(options_store::OPTIONS_REMOVE_TIMEOUT)
 }
 
+/// 期限つきの作業スレッドで文書の I/O を行う（REPAIR-5）。
+///
+/// 期限切れは `Timeout`、枠の満杯は `ResourceExhausted`。`run_bounded_waiting` は期限 0 も `Busy` で返すため、
+/// 期限が尽きていれば呼ばずに `Timeout` を返す（ERR-2）。
 fn run_io<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, TraitError> + Send + 'static,
     timeout: Duration,
 ) -> Result<T, TraitError> {
+    if timeout.is_zero() {
+        return Err(TraitError::new(
+            ErrorCode::Timeout,
+            "container options file I/O deadline has passed",
+        ));
+    }
     match run_bounded_waiting(job, timeout) {
         Ok(result) => result,
         Err(BoundedFailure::Busy) => Err(TraitError::new(
@@ -150,6 +160,19 @@ mod tests {
         );
         rollback(prepared, deadline).unwrap();
         assert!(options_store::read(&root, &id).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 期限切れは枠の満杯と区別して `Timeout` を返し、文書もロックファイルも作らない（REPAIR-5・ERR-2）。
+    #[test]
+    fn repair5_write_after_deadline_is_timeout_and_writes_nothing() {
+        let root = tmp();
+        let doc = ContainerOptionsDocument::default()
+            .with_cdi(vec!["vendor.example/gpu=0".into()], vec![])
+            .unwrap();
+        let e = write(&root, &req(&root), &doc, || true, Instant::now()).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Timeout);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

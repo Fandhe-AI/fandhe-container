@@ -11,7 +11,7 @@
 //! - 未対応の edits（mounts・hooks・env・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
 //!   （要求したものを黙って落として起動しない。fail-closed）
 //!
-//! エラーの `message` は gpu の固定文言のままで、名前・パス・env の値を含まない（CRI へ返しうる。A09）。
+//! エラーの `message` は gpu・core の固定文言のままで、名前・パス・env の値を含まない（CRI へ返しうる。A09）。
 
 use std::time::Instant;
 
@@ -111,7 +111,8 @@ impl CdiStartPlan {
     /// 起動オプションに `deviceNodes` の bind の要求を載せる（GPU-2・CORE-6・SEC-5）。ノードが無ければ `options` のまま。
     ///
     /// - 前提: `source` は launcher が `/dev` の作成に渡すのと同じ申告（本番は rootless のみ。#2241）
-    /// - エラー: rootful の申告は `Unimplemented`（`mknod` の配線は無い）。要求の誤りは core の検証のまま `InvalidArgument`
+    /// - エラー: rootful の申告は `Unimplemented`（`mknod` の配線は無い）。要求の誤りは core の検証のまま `InvalidArgument` で、
+    ///   `message` は core の固定文言（パスを含まない。A09）
     pub fn apply_to_launch_options(
         &self,
         options: LaunchOptions,

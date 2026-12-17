@@ -188,13 +188,14 @@ impl LaunchOptions {
     ///   init が pivot 前にホストの `/dev` のノードと照合する(`create_default_devices_with_cdi` と同じ規則)
     /// - エラー: 件数・種別・`permissions`・パス・既定の名前との衝突・重複・入れ子は `InvalidArgument`。
     ///   rootful の起動での拒否(`FailedPrecondition`)は `/dev` の作成が行う
+    /// - `message` は固定文言で、パスを含まない(CRI へ返しうる。A09)。パスは init の違反記録にだけ残る
     #[cfg(target_os = "linux")]
     pub fn with_cdi_device_nodes(
         mut self,
         nodes: &[crate::exec::CdiDeviceNodeSpec<'_>],
     ) -> Result<Self, TraitError> {
         self.cdi_device_nodes = crate::exec::validate_cdi_specs(nodes)
-            .map_err(|e| TraitError::new(e.code, e.message))?;
+            .map_err(|e| TraitError::new(e.code, "invalid CDI device nodes"))?;
         Ok(self)
     }
 
@@ -564,6 +565,8 @@ mod tests {
                 .with_cdi_device_nodes(&nodes)
                 .expect_err(name);
             assert_eq!(err.code(), ErrorCode::InvalidArgument, "{name}");
+            // A09: パスを含まない固定文言(CRI へ返しうる)。
+            assert_eq!(err.message(), "invalid CDI device nodes", "{name}");
         }
     }
 

@@ -138,13 +138,18 @@ fn gpu2_core6_2774_rootless_char_nodes_reach_launch_options() {
     assert_ne!(options, LaunchOptions::try_default().unwrap());
 }
 
-/// GPU-2・SEC-5・#2774: core の検証の拒否（Q2 の FIFO・既定の名前との衝突）は `InvalidArgument` のまま返る。
+/// GPU-2・SEC-5・#2774: core の検証の拒否（Q2 の FIFO・既定の名前との衝突）は `InvalidArgument` のまま返り、
+/// `message` はパスを含まない固定文言（CRI へ返しうる。A09）。
 #[test]
 fn gpu2_sec5_2774_invalid_nodes_are_rejected_by_core() {
     let fifo = apply_rootless(NODES_ONLY).unwrap_err();
     assert_eq!(fifo.code(), ErrorCode::InvalidArgument);
     let reserved = apply_rootless(&CHAR_NODES.replace("/dev/gpu0", "/dev/pts/9")).unwrap_err();
     assert_eq!(reserved.code(), ErrorCode::InvalidArgument);
+    for err in [&fifo, &reserved] {
+        assert_eq!(err.message(), "invalid CDI device nodes");
+        assert!(!err.message().contains("/dev"), "{}", err.message());
+    }
 }
 
 /// GPU-2・#2774: rootful の申告は `mknod` の配線が無いため `Unimplemented`。ノードが無ければ起動オプションを変えない。

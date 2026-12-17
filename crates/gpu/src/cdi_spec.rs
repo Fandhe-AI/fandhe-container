@@ -72,18 +72,21 @@ pub enum CdiSpecErrorCode {
     Internal,
     /// 仕様上は有効だが本実装がまだ適用できない編集（現状は `netDevices`。#2445・REPAIR-3）。
     Unimplemented,
+    /// spec ディレクトリが信頼できない（所有者・書き込み権。`cdi_resolve`）。
+    PermissionDenied,
 }
 
 impl CdiSpecErrorCode {
     /// 全 variant の一覧（宣言順）。`from_name` の唯一の出所（REPAIR-1・ERR-1）。
     ///
     /// variant を足したら単体試験（`ordinal` の網羅 match と件数）が検出する。
-    pub const ALL: [CdiSpecErrorCode; 5] = [
+    pub const ALL: [CdiSpecErrorCode; 6] = [
         CdiSpecErrorCode::InvalidArgument,
         CdiSpecErrorCode::ResourceExhausted,
         CdiSpecErrorCode::NotFound,
         CdiSpecErrorCode::Internal,
         CdiSpecErrorCode::Unimplemented,
+        CdiSpecErrorCode::PermissionDenied,
     ];
 
     /// `as_str` の逆写像。完全一致だけを受ける（大文字小文字の畳み込み・空白の除去をしない）。
@@ -102,6 +105,7 @@ impl CdiSpecErrorCode {
             Self::NotFound => "NOT_FOUND",
             Self::Internal => "INTERNAL",
             Self::Unimplemented => "UNIMPLEMENTED",
+            Self::PermissionDenied => "PERMISSION_DENIED",
         }
     }
 }
@@ -684,13 +688,13 @@ fn is_valid_vendor_or_class(s: &str) -> bool {
 }
 
 /// `vendor/class` 形式（最初の `/` で分ける）。
-fn is_valid_kind(kind: &str) -> bool {
+pub(crate) fn is_valid_kind(kind: &str) -> bool {
     kind.split_once('/')
         .is_some_and(|(v, c)| is_valid_vendor_or_class(v) && is_valid_vendor_or_class(c))
 }
 
 /// デバイス名の規則（上流 `ValidateDeviceName`）。
-fn is_valid_device_name(s: &str) -> bool {
+pub(crate) fn is_valid_device_name(s: &str) -> bool {
     let b = s.as_bytes();
     let (Some(first), Some(last)) = (b.first(), b.last()) else {
         return false;
@@ -849,7 +853,7 @@ pub trait CdiSpecReadRecorder {
 }
 
 /// 何も記録しない記録先。
-struct NoopRecorder;
+pub(crate) struct NoopRecorder;
 
 impl CdiSpecReadRecorder for NoopRecorder {
     fn record(&self, _sample: CdiSpecReadSample) {}
@@ -1037,7 +1041,7 @@ fn open_regular_file(path: &Path) -> Result<std::fs::File, CdiSpecError> {
 /// ファイルから [`CdiSpec`] を読む（上限付き）。計測は行わない。
 ///
 /// 通常ファイル以外（FIFO・デバイス等）は `InvalidArgument`。ディレクトリ走査・所有者検証は
-/// 行わない（後続タスク）。計測が要る呼び出し側は [`read_cdi_spec_file_with_recorder`] を使う。
+/// `crate::cdi_resolve` が行う。計測が要る呼び出し側は [`read_cdi_spec_file_with_recorder`] を使う。
 pub fn read_cdi_spec_file(path: &Path) -> Result<CdiSpec, CdiSpecError> {
     read_cdi_spec_file_with_recorder(path, &NoopRecorder)
 }
@@ -1092,6 +1096,7 @@ mod tests {
             CdiSpecErrorCode::NotFound => 2,
             CdiSpecErrorCode::Internal => 3,
             CdiSpecErrorCode::Unimplemented => 4,
+            CdiSpecErrorCode::PermissionDenied => 5,
         }
     }
 
@@ -1101,9 +1106,9 @@ mod tests {
         for (i, c) in CdiSpecErrorCode::ALL.into_iter().enumerate() {
             assert_eq!(ordinal(c), i);
         }
-        assert_eq!(CdiSpecErrorCode::ALL.len(), 5);
+        assert_eq!(CdiSpecErrorCode::ALL.len(), 6);
         let set: std::collections::HashSet<_> = CdiSpecErrorCode::ALL.into_iter().collect();
-        assert_eq!(set.len(), 5);
+        assert_eq!(set.len(), 6);
     }
 
     /// ERR-1: ワイヤーへ出す code 名は固定（変えると互換が壊れる）。`from_name` は完全一致の逆写像。
@@ -1115,6 +1120,7 @@ mod tests {
             (CdiSpecErrorCode::NotFound, "NOT_FOUND"),
             (CdiSpecErrorCode::Internal, "INTERNAL"),
             (CdiSpecErrorCode::Unimplemented, "UNIMPLEMENTED"),
+            (CdiSpecErrorCode::PermissionDenied, "PERMISSION_DENIED"),
         ];
         assert_eq!(table.len(), CdiSpecErrorCode::ALL.len());
         for (i, (code, name)) in table.into_iter().enumerate() {

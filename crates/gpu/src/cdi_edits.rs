@@ -277,7 +277,7 @@ impl<'a> CdiDeviceRequest<'a> {
 /// O((R + D) log R + N log N) 回の比較で、二乗時間の処理を持たない（D は参照された distinct な spec の
 /// デバイス数の総和）。各デバイスの edits と各 spec のトップレベル edits は高々 1 回しか連結しない
 /// （要求の重複は畳む）ため、出力の要素数は呼び出し側がすでに保持している spec の要素数を超えない。
-fn validate_request_limits<'n>(
+pub(crate) fn validate_request_limits<'n>(
     count: usize,
     mut names: impl Iterator<Item = &'n str>,
 ) -> Result<(), CdiSpecError> {

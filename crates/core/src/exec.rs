@@ -418,6 +418,51 @@ pub fn path_violation_error_for_test(reason: ViolationReason, subject: &Path) ->
     ExecError::from_violation(reason, Some(subject))
 }
 
+/// 結合試験 `tests/cdi_device_node_request.rs` 専用の入口: CDI のノードを `host_dev` 起点で辿って照合し、
+/// 通れば非再帰の複製を作る（CORE-6・SEC-5・SEC-4。通常の利用者は呼ばない）。
+/// - 戻り値: 内側の `Result` が複製の結果（root 以外は `EPERM`）
+/// - エラー: ホストのノードの不一致には `cdi_device_node_unexpected` の違反（対象は検証済みの `path`）を添える。
+///   要求の誤り・システムエラーには添えない
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub fn open_cdi_host_node_for_test(
+    spec: &sys::cdi_device_node::CdiDeviceNodeSpec<'_>,
+    host_dev: std::os::fd::BorrowedFd<'_>,
+) -> Result<
+    std::io::Result<OwnedFd>,
+    (
+        sys::cdi_device_node::CdiDeviceNodeError,
+        Option<Box<IsolationViolation>>,
+    ),
+> {
+    use sys::cdi_device_node::{CdiDeviceNodeError as E, CdiDeviceNodeRequest};
+    let req = CdiDeviceNodeRequest::new(spec).map_err(|e| (e, None))?;
+    let node = sys::cdi_device_node::open_verified_cdi_host_node(host_dev, &req).map_err(|e| {
+        let unexpected = matches!(
+            e,
+            E::NotCharDevice { .. }
+                | E::UnexpectedRdev { .. }
+                | E::ModeMismatch { .. }
+                | E::UidMismatch { .. }
+                | E::GidMismatch { .. }
+                | E::MountMismatch { .. }
+        );
+        let v = unexpected.then(|| {
+            Box::new(IsolationViolation::new(
+                ViolationReason::CdiDeviceNodeUnexpected,
+                Some(Path::new(req.path())),
+            ))
+        });
+        (e, v)
+    })?;
+    Ok(
+        sys::cdi_device_node::open_tree_clone_cdi(&node).map_err(|e| match e {
+            SysError::Os(n) => std::io::Error::from_raw_os_error(n),
+            _ => std::io::ErrorKind::Unsupported.into(),
+        }),
+    )
+}
+
 /// 結合試験 `tests/unshare_isolation.rs` 専用の入口: 呼び出しプロセスを non-dumpable にする
 /// (`PR_SET_DUMPABLE` = 0。`isolate_rootless_subordinate` が呼び出しプロセスを dumpable にしないことの確認用。
 /// CORE-6・SEC-5。通常の利用者は呼ばない)。`exec-test-support` feature を付けたビルドにだけ存在する。

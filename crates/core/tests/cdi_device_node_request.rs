@@ -1,14 +1,16 @@
 //! rootless の CDI デバイスノードの要求の検証と、ホストのノードとの照合の結合試験（CORE-6・SEC-5・GPU-2）。
 //!
-//! 入口は `exec-test-support` の `exec::check_cdi_device_node_for_test`。ホストの `/dev/null`・`/dev/stdin` の実値で照合する。
+//! 入口は `exec-test-support` の `exec::check_cdi_device_node_for_test`（照合の判定）と
+//! `exec::open_cdi_host_node_for_test`（ホストの `/dev` の fd 起点の探索・照合・複製）。実ノードの実値で照合する。
 #![cfg(target_os = "linux")]
 
 use fandhe_container_core::exec::{
-    CdiDeviceNodeError as E, CdiDeviceNodeSpec, CdiNodeKind,
-    check_cdi_device_node_for_test as check,
+    CdiDeviceNodeError as E, CdiDeviceNodeSpec, CdiNodeKind, IsolationViolation, ViolationKind,
+    ViolationReason, check_cdi_device_node_for_test as check, open_cdi_host_node_for_test as open,
 };
-use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt as _;
+use std::fs::{File, Metadata};
+use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 
 const DEV_MNT: u64 = 7;
 
@@ -131,4 +133,121 @@ fn core6_sec5_host_node_mismatch_is_rejected_with_actual_values() {
         check(&null_spec(), &stdin, DEV_MNT, DEV_MNT),
         Err(E::NotCharDevice { mode: stdin.mode() })
     );
+}
+
+fn mnt_id(f: &File) -> u64 {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()))
+        .expect("read fdinfo");
+    let line = info.lines().find_map(|l| l.strip_prefix("mnt_id:"));
+    line.expect("mnt_id in fdinfo")
+        .trim()
+        .parse()
+        .expect("mnt_id")
+}
+
+fn has_cap_sys_admin() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").expect("read status");
+    let eff = status.lines().find_map(|l| l.strip_prefix("CapEff:"));
+    let eff = u64::from_str_radix(eff.expect("CapEff").trim(), 16).expect("CapEff hex");
+    eff & (1 << 21) != 0
+}
+
+/// 違反の理由・種別・ビヘイビア ID・対象（検証済みのコンテナ内のパス）を照合する（SEC-4・Q6）。
+fn assert_unexpected(v: Option<Box<IsolationViolation>>, path: &str) {
+    let v = v.expect("violation for a host node mismatch");
+    assert_eq!(v.reason, ViolationReason::CdiDeviceNodeUnexpected);
+    assert_eq!(v.reason.as_str(), "cdi_device_node_unexpected");
+    assert_eq!(v.kind, ViolationKind::MountTarget);
+    assert_eq!(v.behavior_id, "SEC-5");
+    assert_eq!(v.subject.as_ref().map(|s| s.as_str()), Some(path));
+}
+
+/// CORE-6・SEC-5（Q3・Q5）: ホストの `/dev` の fd 起点で `/dev/null` を辿って照合し、複製は
+/// root なら `1:3` の文字デバイス、root 以外は `EPERM` になる。`fileMode` 違いは複製の前に拒否する。
+#[test]
+fn core6_sec5_host_null_is_verified_and_cloned_from_dev_fd() {
+    let dev = File::open("/dev").expect("open /dev");
+
+    let mut s = null_spec();
+    s.file_mode = Some(0o600);
+    let (e, v) = open(&s, dev.as_fd()).expect_err("fileMode 0o600 must be rejected");
+    assert_eq!(
+        e,
+        E::ModeMismatch {
+            actual: 0o666,
+            expected: 0o600
+        }
+    );
+    assert_unexpected(v, "/dev/null");
+
+    s.file_mode = Some(0o666);
+    let clone = open(&s, dev.as_fd()).expect("verify /dev/null");
+    match (has_cap_sys_admin(), clone) {
+        (true, Ok(fd)) => {
+            let m = File::from(fd).metadata().expect("fstat clone");
+            assert!(m.file_type().is_char_device(), "clone is not a char device");
+            assert_eq!(m.rdev(), 0x103);
+        }
+        (false, Err(err)) => assert_eq!(err.raw_os_error(), Some(1)), // EPERM
+        (root, other) => panic!("CAP_SYS_ADMIN={root}: unexpected clone result: {other:?}"),
+    }
+}
+
+/// CORE-6・SEC-5・SEC-4（Q3・Q6）: `rdev`・種別（末尾の symlink）・マウント（devpts）の違いを
+/// 実値つきで拒否し、`cdi_device_node_unexpected` の違反を添える。
+#[test]
+fn core6_sec5_host_walk_rejects_rdev_kind_and_mount_with_violation() {
+    let dev = File::open("/dev").expect("open /dev");
+
+    let mut s = null_spec();
+    s.minor = 5;
+    let (e, v) = open(&s, dev.as_fd()).expect_err("minor 5 must be rejected");
+    assert_eq!(
+        e,
+        E::UnexpectedRdev {
+            actual: 0x103,
+            expected: 0x105
+        }
+    );
+    assert_unexpected(v, "/dev/null");
+
+    let mut s = null_spec();
+    s.host_path = "/dev/stdin";
+    let (e, v) = open(&s, dev.as_fd()).expect_err("symlink must be rejected");
+    assert_eq!(
+        e,
+        E::NotCharDevice {
+            mode: lstat("/dev/stdin").mode()
+        }
+    );
+    assert_eq!(lstat("/dev/stdin").mode() & 0o170_000, 0o120_000);
+    assert_unexpected(v, "/dev/null");
+
+    let pts = File::open("/dev/pts").expect("open /dev/pts");
+    let (pts_mnt, dev_mnt) = (mnt_id(&pts), mnt_id(&dev));
+    assert_ne!(pts_mnt, dev_mnt, "/dev/pts must be a separate mount");
+    let mut s = null_spec();
+    (s.path, s.host_path, s.major, s.minor) = ("/dev/ptmx", "/dev/pts/ptmx", 5, 2);
+    let (e, v) = open(&s, dev.as_fd()).expect_err("devpts node must be rejected");
+    assert_eq!(
+        e,
+        E::MountMismatch {
+            actual: pts_mnt,
+            expected: dev_mnt
+        }
+    );
+    assert_unexpected(v, "/dev/ptmx");
+
+    // 要求の誤り・システムエラー（不在）は違反にしない。
+    let mut s = null_spec();
+    s.kind = CdiNodeKind::Block;
+    assert_eq!(
+        open(&s, dev.as_fd()).map(|_| ()),
+        Err((E::NotCharKind, None))
+    );
+    let mut s = null_spec();
+    s.host_path = "/dev/no-such-node";
+    let (e, v) = open(&s, dev.as_fd()).expect_err("missing node must be rejected");
+    assert_eq!(format!("{e:?}"), "Sys(Os(2))"); // ENOENT
+    assert_eq!(v, None);
 }

@@ -1,12 +1,16 @@
-//! rootless の CDI `deviceNodes` をホストのノードの bind で供給するための、要求の検証型と照合の判定
-//! （方式 A・判断 Q2〜Q6。`docs/design/cdi-rootless-device-nodes.md`。CORE-6・SEC-5・SEC-1・GPU-2）。
+//! rootless の CDI `deviceNodes` をホストのノードの bind で供給するための、要求の検証型とホストのノードの照合
+//! （方式 A・判断 Q2〜Q7。`docs/design/cdi-rootless-device-nodes.md`。CORE-6・SEC-5・SEC-1・GPU-2）。
 //!
 //! - [`CdiDeviceNodeRequest`]: 文字デバイスに限り（Q2）、`rw` を含まない `permissions` を拒む（Q4）。
 //!   パスは字句検証と長さ上限を通した値だけを持ち、違反記録へそのまま載せてよい（Q6）
-//! - `check_node`: ホストのノードの `fstat` の値と mount ID を要求と照合する（種別・`rdev`・Q3・Q5）
-//! - 起動経路（`crate::exec::devices`）へは未配線で、配線まで試験からだけ呼ばれる（REPAIR-3）
+//! - [`open_verified_cdi_host_node`]: ホストの `/dev` の fd 起点で辿り、`S_IFCHR`・`rdev`・指定された
+//!   `fileMode`・`uid`・`gid`（Q3）・mount ID（Q5）を同じ fd で照合する
+//! - [`open_tree_clone_cdi`]: 照合済みの fd だけを複製する。`unsafe` は親の `open_tree_raw` を使い、ここに持たない（Q7）
+//! - 起動経路（`crate::exec::devices`）へは未配線で、入口の 4 関数は配線まで試験からだけ呼ばれる（REPAIR-3）
 
-use super::makedev;
+use super::{EINVAL, SysError, consts, makedev, open_dir_path_nofollow, open_path_nofollow_at};
+use std::ffi::CString;
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 
 /// パス全体（`/dev/` を含む）の最大バイト数。違反記録に載せる値の上限を兼ねる（Q6）。
 const MAX_PATH_BYTES: usize = 255;
@@ -56,6 +60,13 @@ pub(crate) struct CdiDeviceNodeRequest {
 
 /// 要求の検証と照合の拒否理由（照合した実値を持つ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "exec-test-support",
+    expect(
+        private_interfaces,
+        reason = "crate の外へ出すのは試験専用の入口だけで、`Sys` の SysError は公開しない"
+    )
+)]
 pub enum CdiDeviceNodeError {
     /// 文字デバイス以外の要求（Q2）。
     NotCharKind,
@@ -91,6 +102,10 @@ pub enum CdiDeviceNodeError {
         actual: u64,
         expected: u64,
     },
+    /// fdinfo の `mnt_id` を読めない。
+    MountIdUnreadable,
+    /// 辿り（途中の symlink・非ディレクトリは `ENOTDIR`）・`fstat` の失敗、または対応外アーキテクチャ。
+    Sys(SysError),
 }
 
 impl CdiDeviceNodeRequest {
@@ -149,6 +164,63 @@ fn is_valid_dev_path(path: &str) -> bool {
         && depth <= MAX_DEPTH
 }
 
+/// [`open_tree_clone_cdi`] へ渡せる、[`open_verified_cdi_host_node`] が照合したホストのノードの fd。
+/// 照合した fd そのものを持ち、パスを開き直さない（検証と複製の対象は同じ inode。TOCTOU なし）。
+#[derive(Debug)]
+pub(crate) struct VerifiedCdiDeviceNodeFd(OwnedFd);
+
+/// ホストの `/dev`（`host_dev`）の fd 起点で `req` のホストのノードを辿り、照合した fd を返す。
+///
+/// - 前提: `host_dev` は呼び出し側がホストの `/dev` を開いた fd。`host_dev` もノードも同じ mount namespace の中
+///   （`unshare(CLONE_NEWNS)` の後・`pivot_root` の前）で開く（mount ID は namespace ごとに振り直される）
+/// - 辿り: 途中は `O_DIRECTORY|O_NOFOLLOW`（symlink は `ENOTDIR`）、末尾は `O_PATH|O_NOFOLLOW`
+/// - 照合: `uid`・`gid` は呼び出しスレッドの user namespace から見た値（写像外は overflow uid）と比べる
+/// - エラー: 照合の不一致は bind せずに拒否する（呼び出し側が違反として記録する。SEC-4）
+#[cfg_attr(
+    not(any(test, feature = "exec-test-support")),
+    expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
+)]
+pub(crate) fn open_verified_cdi_host_node(
+    host_dev: BorrowedFd<'_>,
+    req: &CdiDeviceNodeRequest,
+) -> Result<VerifiedCdiDeviceNodeFd, CdiDeviceNodeError> {
+    if !consts::SUPPORTED {
+        return Err(CdiDeviceNodeError::Sys(SysError::Unsupported));
+    }
+    let expected_mnt = mnt_id(host_dev)?;
+    let rest = req.host_path.strip_prefix("/dev/").unwrap_or_default();
+    let mut parts = rest.split('/').peekable();
+    let mut dir: Option<OwnedFd> = None;
+    let node = loop {
+        let name = CString::new(parts.next().unwrap_or_default())
+            .map_err(|_| CdiDeviceNodeError::Sys(SysError::Os(EINVAL)))?;
+        let parent = dir.as_ref().map_or(host_dev, |d| d.as_fd());
+        if parts.peek().is_none() {
+            break open_path_nofollow_at(parent, &name).map_err(CdiDeviceNodeError::Sys)?;
+        }
+        dir = Some(open_dir_path_nofollow(Some(parent), &name).map_err(CdiDeviceNodeError::Sys)?);
+    };
+    let meta = std::fs::File::from(node.try_clone().map_err(io_err)?)
+        .metadata()
+        .map_err(io_err)?;
+    check_node(
+        &NodeMeta::from(&meta),
+        mnt_id(node.as_fd())?,
+        req,
+        expected_mnt,
+    )?;
+    Ok(VerifiedCdiDeviceNodeFd(node))
+}
+
+/// 照合済みのノードを、切り離したマウントとして複製する（非再帰）。呼び出し順・フラグの前提は [`super::open_tree_clone`] と同じ。
+#[cfg_attr(
+    not(any(test, feature = "exec-test-support")),
+    expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
+)]
+pub(crate) fn open_tree_clone_cdi(node: &VerifiedCdiDeviceNodeFd) -> Result<OwnedFd, SysError> {
+    super::open_tree_clone_raw(node.0.as_raw_fd())
+}
+
 /// 照合に使う `fstat` の値（試験で実ノードなしに不一致を作るため分けている）。
 #[derive(Debug, Clone, Copy)]
 struct NodeMeta {
@@ -187,10 +259,6 @@ pub fn check_cdi_device_node_for_test(
 }
 
 /// `fstat` の値 `m` とノードの mount ID `actual_mnt` を、要求とホストの `/dev` の mount ID `expected_mnt` に照合する。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
-)]
 fn check_node(
     m: &NodeMeta,
     actual_mnt: u64,
@@ -234,12 +302,22 @@ fn check_node(
     Ok(())
 }
 
+fn mnt_id(fd: BorrowedFd<'_>) -> Result<u64, CdiDeviceNodeError> {
+    crate::oci_runtime::mountinfo_identity::read_fd_mnt_id(fd)
+        .map_err(|_| CdiDeviceNodeError::MountIdUnreadable)
+}
+
+fn io_err(e: std::io::Error) -> CdiDeviceNodeError {
+    CdiDeviceNodeError::Sys(SysError::Os(e.raw_os_error().unwrap_or(EINVAL)))
+}
+
 #[cfg(all(
     test,
     target_pointer_width = "64",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod tests {
+    use super::super::{ENOENT, ENOTDIR, EPERM, cap_get_thread};
     use super::*;
 
     fn spec(path: &str) -> CdiDeviceNodeSpec<'_> {
@@ -258,6 +336,10 @@ mod tests {
 
     fn req(s: &CdiDeviceNodeSpec<'_>) -> CdiDeviceNodeRequest {
         CdiDeviceNodeRequest::new(s).expect("valid request")
+    }
+
+    fn host_dev() -> OwnedFd {
+        open_dir_path_nofollow(None, c"/dev").expect("open /dev")
     }
 
     /// GPU-2・SEC-1（Q2・Q4）: 文字デバイス以外と、`rw` を欠く・`rwm` 以外を含む `permissions` を拒む。
@@ -428,6 +510,96 @@ mod tests {
             Err(CdiDeviceNodeError::MountMismatch {
                 actual: 8,
                 expected: 7
+            })
+        );
+    }
+
+    /// CORE-6・SEC-5: 実ホストの `/dev/null` は照合を通り、複製は `CAP_SYS_ADMIN` の有無に従う。
+    #[test]
+    fn core6_sec5_host_null_is_verified_and_cloned() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        let dev = host_dev();
+        // 前提: /dev/null が /dev と同じマウント上にある（ノードを個別に bind した環境では成り立たない）。
+        let null = open_path_nofollow_at(dev.as_fd(), c"null").expect("open /dev/null");
+        assert_eq!(
+            mnt_id(null.as_fd()),
+            mnt_id(dev.as_fd()),
+            "/dev/null is a separate mount"
+        );
+
+        let mut s = spec("/dev/null");
+        s.file_mode = Some(0o600);
+        assert_eq!(
+            open_verified_cdi_host_node(dev.as_fd(), &req(&s)).err(),
+            Some(CdiDeviceNodeError::ModeMismatch {
+                actual: 0o666,
+                expected: 0o600
+            })
+        );
+        s.file_mode = Some(0o666);
+        let node = open_verified_cdi_host_node(dev.as_fd(), &req(&s)).expect("verify /dev/null");
+
+        const CAP_SYS_ADMIN_BIT: u32 = 1 << 21;
+        let privileged = cap_get_thread().expect("capget").effective[0] & CAP_SYS_ADMIN_BIT != 0;
+        match (privileged, open_tree_clone_cdi(&node)) {
+            (_, Err(SysError::Unsupported)) => {}
+            (true, Ok(clone)) => {
+                let m = std::fs::File::from(clone).metadata().expect("fstat clone");
+                assert!(m.file_type().is_char_device(), "clone is not a char device");
+                assert_eq!(m.rdev(), 0x103);
+            }
+            (false, Err(err)) => assert_eq!(err, SysError::Os(EPERM)),
+            (p, other) => panic!("privileged={p}: unexpected result: {other:?}"),
+        }
+    }
+
+    /// CORE-6・SEC-5・SEC-1: 実ホストで、`rdev` の不一致・末尾の symlink・途中の symlink・不在・
+    /// 別マウント（devpts の `/dev/pts/ptmx`）を拒む。
+    #[test]
+    fn core6_sec5_host_walk_rejects_mismatch_symlink_and_other_mount() {
+        let dev = host_dev();
+        let verify = |s: CdiDeviceNodeSpec<'_>| {
+            open_verified_cdi_host_node(dev.as_fd(), &req(&s)).map(|_| ())
+        };
+        assert_eq!(
+            verify(CdiDeviceNodeSpec {
+                minor: 5,
+                ..spec("/dev/null")
+            }),
+            Err(CdiDeviceNodeError::UnexpectedRdev {
+                actual: 0x103,
+                expected: 0x105
+            })
+        );
+        match verify(spec("/dev/stdin")) {
+            Err(CdiDeviceNodeError::NotCharDevice { mode }) => {
+                assert_eq!(mode & 0o170_000, 0o120_000)
+            }
+            other => panic!("/dev/stdin: {other:?}"),
+        }
+        assert_eq!(
+            verify(spec("/dev/fd/0")),
+            Err(CdiDeviceNodeError::Sys(SysError::Os(ENOTDIR)))
+        );
+        assert_eq!(
+            verify(spec("/dev/no-such-node")),
+            Err(CdiDeviceNodeError::Sys(SysError::Os(ENOENT)))
+        );
+        let pts = open_dir_path_nofollow(None, c"/dev/pts").expect("open /dev/pts");
+        let (dev_mnt, pts_mnt) = (mnt_id(dev.as_fd()).unwrap(), mnt_id(pts.as_fd()).unwrap());
+        assert_ne!(
+            dev_mnt, pts_mnt,
+            "precondition: /dev/pts is a separate mount"
+        );
+        assert_eq!(
+            verify(CdiDeviceNodeSpec {
+                major: 5,
+                minor: 2,
+                ..spec("/dev/pts/ptmx")
+            }),
+            Err(CdiDeviceNodeError::MountMismatch {
+                actual: pts_mnt,
+                expected: dev_mnt
             })
         );
     }

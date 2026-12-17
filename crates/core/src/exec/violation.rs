@@ -217,6 +217,10 @@ pub enum ViolationReason {
     /// （symlink・通常ファイル・ディレクトリ、または `rdev` が固定表と違う）。bind せずに拒否する
     /// （TASK-29 追補・#1660。CORE-6・SEC-5）。
     HostDeviceNodeUnexpected,
+    /// rootless の CDI デバイスノードの bind 元（ホストの `/dev` 配下）が要求と食い違う（種別・`rdev`・`fileMode`・
+    /// `uid`・`gid`・ホストの `/dev` と同じマウントか）。bind せずに拒否する。記録するパスは要求の検証済みの値だけ
+    /// （`docs/design/cdi-rootless-device-nodes.md` の Q6。CORE-6・SEC-5・GPU-2）。
+    CdiDeviceNodeUnexpected,
     /// rootfs が `/`（ホスト root）そのもの。ホスト root への pivot は無意味かつ危険なため拒否する。
     RootfsIsHostRoot,
     /// rootfs が shared propagation 上にある（pivot_root は EINVAL になり、bind もホストへ伝播し得る）。
@@ -485,7 +489,7 @@ impl ViolationReason {
     ///
     /// 手書きの理由リストを別に持たず、種別（[`Self::kind`]）で絞って使う（[`Self::from_launch_token`]）。
     /// 足し忘れは単体テスト（`ALL` の件数が `as_str` の分岐数と一致すること）が検出する。
-    pub(super) const ALL: [ViolationReason; 81] = [
+    pub(super) const ALL: [ViolationReason; 82] = [
         Self::NoNamespaces,
         Self::HostnameWithoutUts,
         Self::PidWithoutMount,
@@ -526,6 +530,7 @@ impl ViolationReason {
         Self::LandlockMountNotRoot,
         Self::LandlockMountNotReadOnly,
         Self::HostDeviceNodeUnexpected,
+        Self::CdiDeviceNodeUnexpected,
         Self::RootfsIsHostRoot,
         Self::RootfsOnSharedMount,
         Self::RootfsMoved,
@@ -747,6 +752,7 @@ impl ViolationReason {
             Self::LandlockMountNotRoot => "landlock_mount_not_root",
             Self::LandlockMountNotReadOnly => "landlock_mount_not_read_only",
             Self::HostDeviceNodeUnexpected => "host_device_node_unexpected",
+            Self::CdiDeviceNodeUnexpected => "cdi_device_node_unexpected",
             Self::RootfsIsHostRoot => "rootfs_is_host_root",
             Self::RootfsOnSharedMount => "rootfs_on_shared_mount",
             Self::RootfsMoved => "rootfs_moved",
@@ -838,7 +844,8 @@ impl ViolationReason {
             | Self::LandlockMountIdentityMismatch
             | Self::LandlockMountNotRoot
             | Self::LandlockMountNotReadOnly
-            | Self::HostDeviceNodeUnexpected => ViolationKind::MountTarget,
+            | Self::HostDeviceNodeUnexpected
+            | Self::CdiDeviceNodeUnexpected => ViolationKind::MountTarget,
             Self::TargetOnSharedMount | Self::RootfsOnSharedMount => {
                 ViolationKind::SharedPropagation
             }
@@ -890,7 +897,8 @@ impl ViolationReason {
             Self::UserNamespaceRequired
             | Self::HostRootIdentityMapping
             | Self::IdentityChanged
-            | Self::HostDeviceNodeUnexpected => "SEC-5",
+            | Self::HostDeviceNodeUnexpected
+            | Self::CdiDeviceNodeUnexpected => "SEC-5",
             Self::ExecTargetCgroupMismatch
             | Self::StdioNullNotNullDevice
             | Self::EntrypointInterpreterIsRuntimeBinary
@@ -981,6 +989,7 @@ impl ViolationReason {
             | Self::TargetOnSharedMount
             | Self::TargetMoved
             | Self::HostDeviceNodeUnexpected
+            | Self::CdiDeviceNodeUnexpected
             | Self::LandlockMountIdentityMismatch
             | Self::LandlockMountNotRoot
             | Self::LandlockMountNotReadOnly
@@ -1142,6 +1151,9 @@ impl ViolationReason {
             }
             Self::HostDeviceNodeUnexpected => {
                 "host device node is not the expected character device; refusing to bind it"
+            }
+            Self::CdiDeviceNodeUnexpected => {
+                "host device node does not match the CDI device node request; refusing to bind it"
             }
             Self::RootfsIsHostRoot => "rootfs must not be the host root '/'",
             Self::RootfsOnSharedMount => {
@@ -1970,6 +1982,11 @@ mod tests {
                 MountTarget,
             ),
             (
+                ViolationReason::CdiDeviceNodeUnexpected,
+                "cdi_device_node_unexpected",
+                MountTarget,
+            ),
+            (
                 ViolationReason::TargetOnSharedMount,
                 "target_on_shared_mount",
                 SharedPropagation,
@@ -1996,7 +2013,7 @@ mod tests {
                 RootfsPivot,
             ),
         ];
-        assert_eq!(table.len(), 17);
+        assert_eq!(table.len(), 18);
         for (reason, token, kind) in table {
             assert_eq!(reason.kind(), kind, "{reason:?}");
             assert_eq!(reason.as_str(), token, "{reason:?}");
@@ -2049,6 +2066,29 @@ mod tests {
             Some(AuditEvent::Mount {
                 path: Some(AuditPath::new(Path::new("/dev/null"))),
                 reason: Some(AuditReason::new("host_device_node_unexpected")),
+            })
+        );
+        assert_eq!(v.exec_audit_event(), None);
+    }
+
+    /// CORE-6・SEC-5・SEC-4・GPU-2（Q6）: CDI のデバイスノードの不一致の理由の具体値と、検証済みのパスつきの写像。
+    #[test]
+    fn core6_sec5_gpu2_cdi_device_node_unexpected_metadata_is_exact() {
+        let r = ViolationReason::CdiDeviceNodeUnexpected;
+        assert_eq!(r.as_str(), "cdi_device_node_unexpected");
+        assert_eq!(r.kind().as_str(), "mount_target");
+        assert_eq!(r.behavior_id(), "SEC-5");
+        assert_eq!(r.error_code(), ErrorCode::FailedPrecondition);
+        assert_eq!(
+            r.message(),
+            "host device node does not match the CDI device node request; refusing to bind it"
+        );
+        let v = IsolationViolation::new(r, Some(Path::new("/dev/nvidia0")));
+        assert_eq!(
+            v.mount_audit_event(),
+            Some(AuditEvent::Mount {
+                path: Some(AuditPath::new(Path::new("/dev/nvidia0"))),
+                reason: Some(AuditReason::new("cdi_device_node_unexpected")),
             })
         );
         assert_eq!(v.exec_audit_event(), None);

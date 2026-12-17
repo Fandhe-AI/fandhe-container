@@ -507,6 +507,7 @@ name = "fandhe-container-supervisor"
 version = "0.0.0"
 dependencies = [
  "fandhe-container-core",
+ "fandhe-container-gpu",
  "fandhe-container-net",
  "fandhe-container-plugin",
  "fandhe-container-supervisor",

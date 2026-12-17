@@ -78,6 +78,7 @@ pub enum DevBindSourceKind {
 /// `/dev/shm` は暗黙の tmpfs を載せない代わりに受ける（containerd v2.4.2 と同じ。launcher が実効集合を決める）。
 /// pod の共有 `/dev/shm` との併用は launcher が `OverlapsTmpfs` で拒否する。
 /// CRI の `check_mount_set`（cri crate）も本関数を呼び、手書き bundle（CLI・stack）と同じ 2 宛先だけを通す。
+/// 宛先を足すときは、CDI のノードが bind に覆われないよう `exec::devices` の予約名にも足す。
 pub fn dev_bind_allowlist_kind(normalized_destination: &str) -> Option<DevBindSourceKind> {
     match normalized_destination {
         "/dev/termination-log" => Some(DevBindSourceKind::RegularFile),

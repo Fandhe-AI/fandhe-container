@@ -92,6 +92,9 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 - コンテナ内の path は `/dev/` 配下だけ（gpu の `parse_dev_path` が既にそうしている）
 - core が載せた `/dev` の tmpfs のルート fd 起点で、途中のディレクトリを `O_NOFOLLOW` で辿るか作る
 - 末端はモード 0 の空ファイルを `O_CREAT|O_EXCL|O_NOFOLLOW` で作る。`EEXIST` は拒否し、基本 6 種との衝突も拒否する。作成時の fd と同じ inode であることを照合する
+- 後の段のマウントが `/dev/<先頭の要素>` と重なる要求は拒否する。重なると後の段がノードか中間ディレクトリを覆い、黙ってノードが見えなくなる。
+  `mounts[]` の bind の許可リスト（`/dev/termination-log`・`/dev/shm`）と devpts・`/dev/mqueue`・`/dev/console` は予約名
+  （`exec::devices` の `RESERVED_DEV_NAMES`）で、tmpfs・注入ディレクトリは `LaunchOptions::with_cdi_device_nodes` で拒否する
 
 ### 元
 
@@ -122,6 +125,20 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
   - イメージ同梱のノードは `/dev` の tmpfs で隠れ、rootfs の `nodev`（#1676）で開けない
   - 新しい `mknod` は Landlock（`MAKE_CHAR`・`MAKE_BLOCK` を許さない）と init user namespace の `CAP_MKNOD` の要件で止まる
 - ioctl の制限は GPU-3（TASK-128・#553）の担当。rootless で device cgroup が効かない制約の文書化は #563（TASK-129.4）を参照し、本書で重複して書かない
+
+## seccomp（GPU-3・CORE-5）
+
+- CDI のノードを供給する起動でも、seccomp は core の拒否一覧（`crates/core/src/seccomp.rs` の `DeniedSyscall`）のままにする。
+  一覧は `openat`・`ioctl` を含まず、ノードの open と ioctl を塞がない（試験 `gpu3_device_node_syscalls_not_denied`）
+- gpu の moby 既定プロファイル（`crates/gpu/src/landlock_seccomp/moby_default.rs`。許可リスト方式）は core の起動経路で使わない。
+  拒否一覧と許可リストの合成は別の設計で、ここでは採らない
+- ioctl の可否は Landlock の `IOCTL_DEV` が担う。`/dev` の tmpfs は `nodev` を付けないため `/dev` の規則が `IOCTL_DEV` を持ち、
+  `/dev` の下に bind したノードにも及ぶ（`crates/core/src/landlock/rules.rs` の `implicit_rights`）
+- ノードごとの Landlock の規則（`RuleOrigin` の種類の追加）は作らない。Landlock は祖先の権利を子で狭められず、`/dev` の規則が
+  既に `READ`・`WRITE`・`IOCTL_DEV` を持つため権利は変わらず、効くのはマウントの識別子の照合だけになる。作るには exec の再適用の
+  ために `state.json` の `launch_isolation` の `RecordedTarget` の形式を変え、ファイルへの規則の shadowed 判定
+  （`WriteRestrictionShadowed`）を作り替える必要がある。識別子の照合が要る場面が出てから扱う（識別子の記録は `MountedBy::CdiDeviceNode`・
+  `CdiDeviceDir` で既に残している）
 
 ## 監査と観測（SEC-4・REPAIR-4）
 

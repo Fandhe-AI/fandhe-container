@@ -1203,6 +1203,34 @@ mod tests {
         }
     }
 
+    /// GPU-3・GPU-2: CDI のデバイスノードを開いて操作する `openat`・`ioctl` を禁止していない。ioctl の制限は Landlock の
+    /// `IOCTL_DEV` が担い、gpu の moby 既定プロファイル（許可リスト方式）は core の起動経路で使わない
+    /// （`docs/design/cdi-rootless-device-nodes.md`「seccomp」）。番号は x86_64 = 257・16、aarch64 = 56・29。
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn gpu3_device_node_syscalls_not_denied() {
+        #[cfg(target_arch = "x86_64")]
+        let (openat, ioctl) = (257_u32, 16_u32);
+        #[cfg(target_arch = "aarch64")]
+        let (openat, ioctl) = (56_u32, 29_u32);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert_eq!(
+            (i64::from(openat), i64::from(ioctl)),
+            (libc::SYS_openat, libc::SYS_ioctl)
+        );
+        let t = native();
+        for (d, n) in t.entries() {
+            assert!(
+                ![openat, ioctl].contains(&n.get()),
+                "{} is denied",
+                d.name()
+            );
+        }
+    }
+
     /// io_uring 3 件の番号を libc と照合する（CORE-5・SEC-1・MAC-4。libc は dev-dependency。Linux の gnu のみ）。
     #[cfg(all(
         target_os = "linux",

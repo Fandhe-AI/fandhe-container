@@ -384,7 +384,11 @@ pub struct CdiDeviceNodeOutcome {
 pub(crate) const MAX_CDI_NODES: usize = 128;
 
 /// CDI のノードの宛先の先頭の要素に使えない `dev` 直下の名前のうち、固定表に無いもの（devpts と、後の段が載せる宛先）。
-const RESERVED_DEV_NAMES: [&str; 5] = ["ptmx", "pts", "shm", "mqueue", "console"];
+///
+/// 後の段の宛先には `mounts[]` の bind の許可リスト（`oci_runtime::dev_bind_allowlist_kind`）を含める。重なると bind が
+/// ノードを覆い、黙って見えなくなる（GPU-2・CORE-5）。
+const RESERVED_DEV_NAMES: [&str; 6] =
+    ["ptmx", "pts", "shm", "mqueue", "console", "termination-log"];
 
 /// マウントのルートを指す fd の識別情報（`st_dev`・`st_ino`）。tmpfs は instance ごとに別の `st_dev` を持つため、
 /// 同じ値の `dev` は同じ tmpfs のルートを指す。
@@ -3912,6 +3916,19 @@ mod tests {
             }
         }
         take_calls();
+    }
+
+    /// GPU-2・CORE-5: `mounts[]` の bind の許可リストの宛先（`/dev` 直下）は CDI のノードの予約名に含まれる。
+    #[test]
+    fn gpu2_core5_bind_allowlist_destinations_are_reserved() {
+        for name in ["termination-log", "shm"] {
+            let dest = format!("/dev/{name}");
+            assert!(
+                crate::oci_runtime::dev_bind_allowlist_kind(&dest).is_some(),
+                "{dest}"
+            );
+            assert!(RESERVED_DEV_NAMES.contains(&name), "{dest}");
+        }
     }
 
     /// GPU-2・SEC-4（Q6）: ホストのノードの不一致は bind せず、検証済みのコンテナ側パスで違反を記録し、

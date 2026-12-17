@@ -257,7 +257,8 @@ fn core6_sec5_host_walk_rejects_rdev_kind_and_mount_with_violation() {
 }
 
 /// GPU-2・SEC-1: 要求の一覧は、`/dev` の下位ディレクトリの宛先を受け、先頭の要素が既定の名前（`/dev/pts/x`・
-/// `/dev/shm/x`・`/dev/fd/x`・`/dev/null/x`）のものと、ノード同士の入れ子を `InvalidArgument` で拒否する。
+/// `/dev/shm/x`・`/dev/fd/x`・`/dev/null/x`）か bind の許可リストの宛先（`/dev/termination-log`）のものと、ノード同士の
+/// 入れ子を `InvalidArgument` で拒否する。
 #[test]
 fn gpu2_sec1_request_list_accepts_subdirs_and_rejects_reserved_and_nested() {
     let map = single_id_mapping(1000).expect("single id mapping");
@@ -280,7 +281,13 @@ fn gpu2_sec1_request_list_accepts_subdirs_and_rejects_reserved_and_nested() {
         check_requests(rootless, &specs).expect("accepted"),
         accepted
     );
-    for path in ["/dev/pts/x", "/dev/shm/x", "/dev/fd/x", "/dev/null/x"] {
+    for path in [
+        "/dev/pts/x",
+        "/dev/shm/x",
+        "/dev/fd/x",
+        "/dev/null/x",
+        "/dev/termination-log",
+    ] {
         let err = check_requests(rootless, &[at(path)]).expect_err(path);
         assert_eq!(
             (err.code, err.message.as_str()),

@@ -577,7 +577,7 @@ mod tests {
         assert!(format!("{opts:?}").contains("cdi_device_node_count: 2"));
     }
 
-    /// GPU-2・SEC-5: 要求の誤り（種別・`permissions`・既定の名前・重複・入れ子・件数）は `InvalidArgument` で、既定のまま残らない。
+    /// GPU-2・SEC-5: 要求の誤り（種別・`permissions`・既定の名前・bind の許可リストの宛先・重複・入れ子・件数）は `InvalidArgument` で、既定のまま残らない。
     #[cfg(target_os = "linux")]
     #[test]
     fn gpu2_sec5_cdi_device_nodes_reject_invalid_requests() {
@@ -591,10 +591,12 @@ mod tests {
         };
         let many: Vec<String> = (0..129).map(|i| format!("/dev/fc-{i}")).collect();
         let many: Vec<_> = many.iter().map(|p| cdi_spec(p)).collect();
-        let cases: [(&str, Vec<crate::exec::CdiDeviceNodeSpec<'_>>); 6] = [
+        let cases: [(&str, Vec<crate::exec::CdiDeviceNodeSpec<'_>>); 7] = [
             ("block", vec![block]),
             ("read-only", vec![read_only]),
             ("reserved", vec![cdi_spec("/dev/null")]),
+            // `mounts[]` の bind の許可リストの宛先（bind の段が覆う）。
+            ("bind allowlist", vec![cdi_spec("/dev/termination-log")]),
             (
                 "duplicate",
                 vec![cdi_spec("/dev/fc-a"), cdi_spec("/dev/fc-a")],

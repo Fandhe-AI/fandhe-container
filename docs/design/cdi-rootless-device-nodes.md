@@ -92,6 +92,9 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 - コンテナ内の path は `/dev/` 配下だけ（gpu の `parse_dev_path` が既にそうしている）
 - core が載せた `/dev` の tmpfs のルート fd 起点で、途中のディレクトリを `O_NOFOLLOW` で辿るか作る
 - 末端はモード 0 の空ファイルを `O_CREAT|O_EXCL|O_NOFOLLOW` で作る。`EEXIST` は拒否し、基本 6 種との衝突も拒否する。作成時の fd と同じ inode であることを照合する
+- 後の段のマウントが `/dev/<先頭の要素>` と重なる要求は拒否する。重なると後の段がノードか中間ディレクトリを覆い、黙ってノードが見えなくなる。
+  `mounts[]` の bind の許可リスト（`/dev/termination-log`・`/dev/shm`）と devpts・`/dev/mqueue`・`/dev/console` は予約名
+  （`exec::devices` の `RESERVED_DEV_NAMES`）で、tmpfs・注入ディレクトリは `LaunchOptions::with_cdi_device_nodes` で拒否する
 
 ### 元
 

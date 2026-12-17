@@ -47,7 +47,7 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   config.json の `process.env` → CDI の env → 利用者の `--env` の順に重ねる（同じキーは後が勝つ）。理由: CDI の env は
   デバイスの既定値で、上流の CDI も `process.env` の上に重ねる。利用者が明示した値はデバイスの既定より優先する（Docker の
   `--env` がイメージの `ENV` を上書きするのと同じ向き）。形式・件数は core が再検証し、`message` は固定文言（キー・値を含まない）。
-  exec・healthcheck の env には載らない（後続）
+  exec・healthcheck にも同じ順で載る（`store::launch_env_for` が記録した `cdi-env` → `--env` の順で返す。#2713 の契約）
 - 拒否のまま: hooks。spec が指定するホストのバイナリを動かすため、実行の配線と信頼の前提（下の「受け入れの前に」）が
   揃うまで `Unimplemented` で拒否し、黙って落とさない（`message` に名前・パスを含まない）
 - 済み: rootless の `deviceNodes` を `CdiStartPlan::apply_to_launch_options` が core の `LaunchOptions` へ検証済みの要求として載せ、
@@ -61,11 +61,8 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 - 済み: start の入力。起動オプション文書（`FCOPT1`）の `cdi-device`（名前）・`cdi-env`（create の時点で解決した env）を
   `ProductionStartDeps::prepare_cgroup` が cgroup を作る前に解決し直し、cgroup の計画へ載せる。`build_launcher` が
   tmpfs・注入・pid の TARGET を決めた後に起動オプションへ載せる。解決し直した env が記録と違えば `FailedPrecondition`
-  （spec が create の後に書き換わったとき、launch と exec の env を食い違わせない）。記録した `cdi-env` が空でない起動は、
-  exec・healthcheck の env（`store::launch_env_for`）に載せる配線が揃うまで spec を読む前に `Unimplemented` で拒否する
-  （`CdiStartPlan::resolve_for_start`。#2774 の 2 本目で載せたら外す）
-- 後続: 文書の書き手（CRI の `cdi_devices`）、mounts、hooks、exec・healthcheck の env への記録した env の反映
-  （launch と揃える。#2713 の契約）、seccomp
+  （spec が create の後に書き換わったとき、launch と exec の env を食い違わせない）
+- 後続: 文書の書き手（CRI の `cdi_devices`）、mounts、hooks、seccomp
 - 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、
   user namespace の中の `mknod` は `EPERM` になる。ノードはホストのノードの bind で供給する
   （[cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)。2026-12-17 オーナー承認済み・#3000）

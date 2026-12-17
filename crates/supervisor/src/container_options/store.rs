@@ -513,6 +513,9 @@ pub fn select_document(
 
 /// 状態記録と照合した、launch 時の env 上書き(`KEY=VALUE`)を返す。無い・別世代の文書なら空(SUP-12)。
 ///
+/// 順は記録した CDI の env(`cdi-env`)→ `--env`(`env`)。exec は前から後勝ちで重ねるため、launch の
+/// `LaunchOptions::merged_env` と同じ値になる(同じキーは `--env` が勝つ。GPU-2・#2774)。
+///
 /// exec(healthcheck を含む)が launch と同じ env を使うための入口(`exec::run_command_with_pidfd_env` の
 /// `launch_env`)。文書の I/O は止まりうるため、呼び出し側は期限つきの作業スレッドで包む(REPAIR-5)。
 /// ただし単一スレッドを要する呼び出し元(CLI の exec・healthcheck の exec 専用 helper)は包まず、外側のプロセスの期限に任せる。
@@ -523,7 +526,7 @@ pub fn launch_env_for(
     let recorded = record.annotations().get(GENERATION_ANNOTATION);
     let doc = read(root, record.status().id())?;
     Ok(select_document(doc, recorded)?
-        .map(|d| d.env().to_vec())
+        .map(|d| d.cdi_env().iter().chain(d.env()).cloned().collect())
         .unwrap_or_default())
 }
 

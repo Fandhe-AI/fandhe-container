@@ -78,22 +78,14 @@ impl CdiStartPlan {
     /// 起動オプションの CDI の要求を start のために解決する（GPU-2・SUP-12・#2774）。
     ///
     /// - 戻り値: 名前が無ければ `None`（spec を読まない）
-    /// - エラー: 記録した `cdi-env` があれば spec を読む前に `Unimplemented`（固定文言）。exec・healthcheck の env
-    ///   （`store::launch_env_for`）に載せる配線が無く、launch と食い違うため。#2774 の 2 本目で載せたら外す
-    /// - エラー: 解決の失敗は [`Self::resolve_with_recorder`] の分類。解決した env が記録（空）と違えば
-    ///   `FailedPrecondition`（[`Self::check_recorded_env`]）
+    /// - エラー: 解決の失敗は [`Self::resolve_with_recorder`] の分類。解決した env が記録した `cdi-env`
+    ///   （exec・healthcheck が `store::launch_env_for` で使う値）と違えば `FailedPrecondition`（[`Self::check_recorded_env`]）
     pub fn resolve_for_start(
         options: &ContainerOptions,
         recorder: &OpRecorder,
     ) -> Result<Option<Self>, TraitError> {
         if options.cdi_devices().is_empty() {
             return Ok(None);
-        }
-        if !options.cdi_env().entries().is_empty() {
-            return Err(TraitError::new(
-                ErrorCode::Unimplemented,
-                "CDI env is not applied to exec and healthcheck yet",
-            ));
         }
         let names: Vec<&str> = options.cdi_devices().iter().map(String::as_str).collect();
         let plan = Self::resolve_with_recorder(&names, recorder)?;
@@ -137,8 +129,8 @@ impl CdiStartPlan {
 
     /// create の時点で記録した CDI の env と、解決し直した env が同じかを確かめる（GPU-2・SUP-12）。
     ///
-    /// 記録した env は exec・healthcheck へも渡す前提のため（配線は #2774 の後続）、spec が create の後に
-    /// 書き換わって食い違ったまま起動すると launch と exec の env が揃わない。
+    /// 記録した env は exec・healthcheck が使う（`store::launch_env_for`）ため、spec が create の後に書き換わって
+    /// 食い違ったまま起動すると launch と exec の env が揃わない。
     /// - エラー: 件数・順・値のどれかが違えば `FailedPrecondition`（固定文言。キー・値を含まない。A09）
     pub fn check_recorded_env(&self, recorded: &[String]) -> Result<(), TraitError> {
         if self.env.iter().eq(recorded.iter()) {

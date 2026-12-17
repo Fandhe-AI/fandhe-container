@@ -5,6 +5,10 @@
 use std::num::NonZeroU32;
 
 use fandhe_container_core::oci_runtime::{self, NamespaceKind};
+use fandhe_container_cri::adapter::{
+    CRI_CDI_DEVICE_NAME_MAX, CRI_CDI_DEVICES_ANNOTATION, CRI_CDI_DEVICES_MAX,
+    CRI_IMAGE_ID_ANNOTATION,
+};
 use fandhe_container_cri::bundle::spec::{
     MAX_ADDITIONAL_GIDS, MAX_ARGS, MAX_CONFIG_BYTES, MAX_ENV, MAX_HOSTNAME_BYTES, MAX_MOUNTS,
     MAX_PATH_BYTES, MAX_PROTECTED_PATHS, MAX_STRING_BYTES,
@@ -276,10 +280,10 @@ fn cri2_core4_cgroup_parent_is_rejected_with_fixed_message() {
         .expect("empty cgroup_parent is accepted");
 }
 
-/// CRI-2・GPU-1（#2673）: `devices` / `cdi_devices` は判断が出るまで `UNIMPLEMENTED`。固定文言で、値を message に含めない。
-/// 両方指定は先に評価する `devices` の文言。空は拒否しない。
+/// CRI-2・GPU-1（#2673）: `devices` は判断が出るまで `UNIMPLEMENTED`（GPU-9 が検討中）。固定文言で、値を message に含めない。
+/// `cdi_devices` と両方指定なら `devices` の文言。空は拒否しない。
 #[test]
-fn cri2_gpu1_devices_and_cdi_devices_are_rejected_with_fixed_message() {
+fn cri2_gpu1_devices_are_rejected_with_fixed_message() {
     let long = "a".repeat(4097);
     let dev = |path: &str, perms: &str| Device {
         container_path: path.into(),
@@ -304,30 +308,83 @@ fn cri2_gpu1_devices_and_cdi_devices_are_rejected_with_fixed_message() {
         assert_eq!(e.code(), CriErrorCode::Unimplemented);
         assert_eq!(e.message(), "devices is not supported");
     }
-    for (name, leak) in [
-        ("nvidia.com/gpu=all", "nvidia"),
-        ("vendor.example/class=dev0", "dev0"),
-        (long.as_str(), "aaaa"),
-    ] {
-        let mut c = ctr();
-        c.cdi_devices = vec![CdiDevice { name: name.into() }];
-        let p = pod();
-        let e = build_runtime_config(&p, &c, &ImageDefaults::default()).unwrap_err();
-        assert_eq!(e.code(), CriErrorCode::Unimplemented);
-        assert_eq!(e.message(), "cdi_devices is not supported");
-        assert!(!e.message().contains(leak), "{}", e.message());
-        let e = validate_config(&p, &c).unwrap_err();
-        assert_eq!(e.message(), "cdi_devices is not supported");
-    }
     let mut c = ctr();
     c.devices = vec![dev("/dev/nvidia0", "rwm")];
-    c.cdi_devices = vec![CdiDevice {
-        name: "nvidia.com/gpu=all".into(),
-    }];
+    c.cdi_devices = vec![cdi("nvidia.com/gpu=all")];
     let e = build_runtime_config(&pod(), &c, &ImageDefaults::default()).unwrap_err();
     assert_eq!(e.message(), "devices is not supported");
     build_runtime_config(&pod(), &ctr(), &ImageDefaults::default())
         .expect("empty devices and cdi_devices are accepted");
+}
+
+fn cdi(name: &str) -> CdiDevice {
+    CdiDevice { name: name.into() }
+}
+
+/// GPU-2・CRI-2・SEC-1（#2774）: `cdi_devices` は supervisor の文書と同じ上限（128 件・1 件 256 バイト）で検証して受け入れる。
+/// 違反（件数・長さ・形・`,`・重複）は値を含めない `INVALID_ARGUMENT`。config.json には何も足さない。
+#[test]
+fn gpu2_cri2_cdi_devices_are_validated_at_the_entry() {
+    let p = pod();
+    let accept = |names: Vec<CdiDevice>| {
+        let mut c = ctr();
+        c.cdi_devices = names;
+        let with = build_runtime_config(&p, &c, &ImageDefaults::default()).expect("accepted");
+        validate_config(&p, &c).expect("accepted");
+        let plain = build_runtime_config(&p, &ctr(), &ImageDefaults::default()).unwrap();
+        assert_eq!(with.as_bytes(), plain.as_bytes());
+    };
+    accept(vec![
+        cdi("nvidia.com/gpu=all"),
+        cdi("vendor.example/class=dev0"),
+    ]);
+    let max_name = format!("v/c={}", "d".repeat(CRI_CDI_DEVICE_NAME_MAX - 4));
+    accept(vec![cdi(&max_name)]);
+    accept(
+        (0..CRI_CDI_DEVICES_MAX)
+            .map(|i| cdi(&format!("v/c=d{i}")))
+            .collect(),
+    );
+
+    let too_long = format!("v/c={}", "d".repeat(CRI_CDI_DEVICE_NAME_MAX - 3));
+    let rejected = [
+        vec![cdi("no-slash=x")],
+        vec![cdi("v/no-equals")],
+        vec![cdi("/c=d")],
+        vec![cdi("v/=d")],
+        vec![cdi("v/c=")],
+        vec![cdi("v/c=a,v/c=b")],
+        vec![cdi("v/c=d e")],
+        vec![cdi("v/c=d\u{1}")],
+        vec![cdi("v/c=\u{e9}")],
+        vec![cdi(&too_long)],
+        vec![cdi("v/c=d"), cdi("v/c=d")],
+        (0..=CRI_CDI_DEVICES_MAX)
+            .map(|i| cdi(&format!("v/c=d{i}")))
+            .collect(),
+    ];
+    for names in rejected {
+        let mut c = ctr();
+        c.cdi_devices = names;
+        let e = build_runtime_config(&p, &c, &ImageDefaults::default()).unwrap_err();
+        assert_eq!(e.code(), CriErrorCode::InvalidArgument);
+        assert_eq!(e.message(), "cdi_devices is invalid");
+        let e = validate_config(&p, &c).unwrap_err();
+        assert_eq!(e.message(), "cdi_devices is invalid");
+    }
+}
+
+/// GPU-2・SEC-1（#2774）: 利用者の annotations が実行層への予約キーを持てば `INVALID_ARGUMENT`（値を含めない）。
+#[test]
+fn gpu2_sec1_reserved_annotation_keys_are_rejected() {
+    for key in [CRI_CDI_DEVICES_ANNOTATION, CRI_IMAGE_ID_ANNOTATION] {
+        let mut c = ctr();
+        c.annotations
+            .insert(key.into(), "vendor.example/gpu=0".into());
+        let e = build_runtime_config(&pod(), &c, &ImageDefaults::default()).unwrap_err();
+        assert_eq!(e.code(), CriErrorCode::InvalidArgument, "{key}");
+        assert_eq!(e.message(), "annotations is invalid");
+    }
 }
 
 #[test]
@@ -1682,9 +1739,6 @@ fn rejection_table_is_unimplemented() {
     };
     add("devices", &|_, c| {
         c.devices = vec![fandhe_container_cri::runtime::v1::Device::default()];
-    });
-    add("cdi", &|_, c| {
-        c.cdi_devices = vec![fandhe_container_cri::runtime::v1::CdiDevice::default()];
     });
     add("windows ctr", &|_, c| {
         c.windows = Some(Default::default());

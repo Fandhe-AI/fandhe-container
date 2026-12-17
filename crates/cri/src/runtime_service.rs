@@ -3650,10 +3650,13 @@ impl CriRuntimeService {
                 }
                 // 以後は実行層に資源が残りうる。確定失敗または削除完了を確認できた場合だけ解放する（fail-closed）。
                 guard.mark_dispatched();
-                let status = match adapter.create_with_image_id(
+                let cdi_devices: Vec<String> =
+                    config.cdi_devices.iter().map(|d| d.name.clone()).collect();
+                let status = match adapter.create_with_image_and_cdi(
                     &id,
                     bundle.path().to_path_buf(),
                     bundle.image().map(ResolvedImage::id_str),
+                    &cdi_devices,
                 ) {
                     Ok(status) => status,
                     Err(status) => {

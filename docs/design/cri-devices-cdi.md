@@ -2,17 +2,23 @@
 
 CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissions}`）と `ContainerConfig.cdi_devices`（`CDIDevice{name}`）を受け入れるかの判断材料を整理する（CRI-2・GPU-1）。
 
-> **位置づけ**: 案 B（下記。配線の境界は案 Y）を 2026-12-17 に採用した（窓口の判断）。それに伴う依存の拡大（supervisor → gpu で `serde-saphyr` が推移で入る）は 2026-12-17 に利用者が承認した（[記録コメント](https://github.com/Fandhe-AI/fandhe-container/pull/5546#issuecomment-7792754889)）。配線は [#2774](https://github.com/Fandhe-AI/fandhe-container/issues/2774) で進め、start の入力に接続するまで cri は `devices`・`cdi_devices` を `UNIMPLEMENTED` のまま拒否する（分離を緩めない）。案 C（一般デバイス）は未決（#2673）。
+> **位置づけ**: 案 B（下記。配線の境界は案 Y）を 2026-12-17 に採用した（窓口の判断）。それに伴う依存の拡大（supervisor → gpu で `serde-saphyr` が推移で入る）は 2026-12-17 に利用者が承認した（[記録コメント](https://github.com/Fandhe-AI/fandhe-container/pull/5546#issuecomment-7792754889)）。配線は [#2774](https://github.com/Fandhe-AI/fandhe-container/issues/2774) で進め、cri は `cdi_devices` を受け入れ、`devices` は `UNIMPLEMENTED` のまま拒否する（分離を緩めない）。案 C（一般デバイス）は未決（#2673）。
 
 - 対象ビヘイビア: CRI-2・GPU-1。関連: GPU-2・GPU-3・GPU-4・GPU-8・GPU-9・OCI-4・SEC-1・PLUG-11
 - タスク: TASK-114 追補・TASK-56。関連: #541・#60・#2606（受け入れ順序は [cri-config-acceptance.md](cri-config-acceptance.md) の順 11）
 
 ## 現状
 
-- cri: `crates/cri/src/bundle/spec.rs` が `devices` の非空を `devices is not supported`、`cdi_devices` の非空を `cdi_devices is not supported`（どちらも固定文言。値を含めない）の `UNIMPLEMENTED` で拒否する。両方あるときは先に評価する `devices` の文言になる
+- cri: `crates/cri/src/bundle/spec.rs` が `devices` の非空を `devices is not supported`（固定文言。値を含めない）の `UNIMPLEMENTED` で拒否する。両方あるときは `devices` の文言になる。
+  `cdi_devices` は supervisor の文書と同じ上限（128 件・1 件 256 バイト）・形（`vendor/class=name` の ASCII 図形文字で `,` を含まない）・重複を検証し、
+  違反は `cdi_devices is invalid` の `INVALID_ARGUMENT`。名前は予約注釈 `io.fandhe.container.cri.cdi-devices`（`,` 連結）で `CreateRequest` に載せる。
+  注釈の合計の上限（core の 4 KiB）を超える要求は `INVALID_ARGUMENT`。利用者の annotations が予約キーを持てば `annotations is invalid`
+- plugin-cri: create が予約注釈の名前を解決し、起動オプション文書へ `cdi-device`・`cdi-env`・世代を書く（`cdi_options.rs`）。
+  ID 単位のロックを core の create が終わるまで持ち、失敗したら書いた文書を消す。解決・書き込みに失敗したら core の create に入らない
 - core: `linux.devices` は `UnappliedField::LinuxDevices`、`linux.resources.devices` は `UnappliedField::LinuxResourcesDevices` として create / start が拒否する。`exec/devices.rs` が作るのは OCI 既定の 6 デバイスだけ。`DeviceAllowList`（`cgroups/device.rs`）は封印され、公開の構築は固定表の `oci_default()` だけ（外部入力から major / minor を受ける経路は設計上作らない）
 - gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路への配線は途中（下の「配線の現状」。#2774）
-- 試験: `crates/cri/tests/bundle_spec.rs` の `cri2_gpu1_devices_and_cdi_devices_are_rejected_with_fixed_message` が code・固定文言・値の非混入・評価順を具体値で照合する
+- 試験: `crates/cri/tests/bundle_spec.rs` の `cri2_gpu1_devices_are_rejected_with_fixed_message`・`gpu2_cri2_cdi_devices_are_validated_at_the_entry`、
+  `crates/plugin-cri/tests/stale_cleanup.rs` の `gpu2_*`
 
 ## 依存の連鎖
 
@@ -62,11 +68,8 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   `ProductionStartDeps::prepare_cgroup` が cgroup を作る前に解決し直し、cgroup の計画へ載せる。`build_launcher` が
   tmpfs・注入・pid の TARGET を決めた後に起動オプションへ載せる。解決し直した env が記録と違えば `FailedPrecondition`
   （spec が create の後に書き換わったとき、launch と exec の env を食い違わせない）
-- 準備済み（未接続）: 文書の書き手。plugin-cri の create が予約注釈 `CRI_CDI_DEVICES_ANNOTATION` の名前を解決して
-  `cdi-device`・`cdi-env`・世代を書く（`crates/plugin-cri/src/cdi_options.rs`）。cri はまだこの注釈を付けない。
-  CreateContainer の `cdi_devices` は bundle 変換で `UNIMPLEMENTED` のまま拒否され、この経路には届かない（fail-closed）。
-  配線は後続の PR で行う
-- 後続: cri からの配線（上の注釈を付ける）、mounts、hooks、seccomp
+- 済み: 文書の書き手（CRI の `cdi_devices`。上の「現状」の plugin-cri）
+- 後続: mounts、hooks、seccomp。CRI の `devices[]`（#5566）と CLI の `--device`（#5567）は GPU-9 の確定待ち
 - 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、
   user namespace の中の `mknod` は `EPERM` になる。ノードはホストのノードの bind で供給する
   （[cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)。2026-12-17 オーナー承認済み・#3000）

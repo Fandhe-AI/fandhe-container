@@ -34,7 +34,7 @@
 //!   復号のたびに `HealthcheckDefinition::parse` と `HealthcheckSchedule::from_definition` に通し直し、`health-cmd` が無い文書と
 //!   timeout が 60 秒を超える定義は拒否する。CLI の `create` が書く処理は後続(未実装。書き手が無い間は本番の経路は動かない。REPAIR-3)。
 //! - `cdi-device`・`cdi-env`(GPU-2・CRI-2・#2774): CDI の完全修飾名と、create の時点で解決した CDI の env。詳細は
-//!   [`ContainerOptionsDocument::with_cdi`]。書き手は未接続(REPAIR-3)。
+//!   [`ContainerOptionsDocument::with_cdi`]。書き手は plugin-cri の create(CRI の `cdi_devices`)。
 //!
 //! 外部入力として、ファイル全体・レコード数・1 レコードの長さを確保の前に上限と照合する。
 //! エラーは固定の英語文言で値を含めず、`Debug` は env の値を伏せる。

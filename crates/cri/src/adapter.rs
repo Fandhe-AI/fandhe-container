@@ -167,9 +167,7 @@ pub const CRI_IMAGE_ID_ANNOTATION: &str = "io.fandhe.container.cri.image-id";
 ///
 /// 値は名前を `,` で連結したもの。実行層（plugin-cri）は値を信頼せず、起動オプション文書の上限と形で検証し直す。
 /// 名前の合計は core の annotations の合計の上限（`ANNOTATIONS_MAX_TOTAL_BYTES`）にも収まる必要があり、超えれば `INVALID_ARGUMENT`。
-///
-/// 未接続（REPAIR-3）: cri はまだこの注釈を付けない。CreateContainer の `cdi_devices` は bundle 変換で `UNIMPLEMENTED` の
-/// まま拒否され、plugin-cri の書き手には届かない（fail-closed）。配線は後続の PR で行う。
+/// 利用者の annotations がこのキーを持てば bundle 変換が `INVALID_ARGUMENT` で拒否する（cri だけが付ける）。
 pub const CRI_CDI_DEVICES_ANNOTATION: &str = "io.fandhe.container.cri.cdi-devices";
 /// `cdi_devices` の最大件数（supervisor の起動オプション文書の `CDI_DEVICE_MAX_RECORDS` と同じ。plugin-cri の試験で照合）。
 pub const CRI_CDI_DEVICES_MAX: usize = 128;
@@ -1007,11 +1005,30 @@ impl RuntimeAdapter {
         bundle: PathBuf,
         image_id: Option<&str>,
     ) -> Result<RuntimeContainerStatus, CriError> {
+        self.create_with_image_and_cdi(id, bundle, image_id, &[])
+    }
+
+    /// [`Self::create_with_image_id`] に CDI の完全修飾名を添えて作成する（GPU-2・CRI-2・#2774）。
+    ///
+    /// - 前提: `cdi_devices` は `bundle::spec` が検証済み（件数・長さ・形・重複・`,` を含まない）
+    /// - 名前は予約キー [`CRI_CDI_DEVICES_ANNOTATION`] で渡す。空なら付けない。実行層が起動オプション文書へ記録する
+    pub fn create_with_image_and_cdi(
+        &self,
+        id: &str,
+        bundle: PathBuf,
+        image_id: Option<&str>,
+        cdi_devices: &[String],
+    ) -> Result<RuntimeContainerStatus, CriError> {
         let mut req = CreateRequest::new(Self::id(id)?, bundle).map_err(|e| CriError::from(&e))?;
+        let mut entries = Vec::new();
         if let Some(image_id) = image_id {
-            let annotations =
-                Annotations::new([(CRI_IMAGE_ID_ANNOTATION.to_owned(), image_id.to_owned())])
-                    .map_err(|e| CriError::from(&e))?;
+            entries.push((CRI_IMAGE_ID_ANNOTATION.to_owned(), image_id.to_owned()));
+        }
+        if !cdi_devices.is_empty() {
+            entries.push((CRI_CDI_DEVICES_ANNOTATION.to_owned(), cdi_devices.join(",")));
+        }
+        if !entries.is_empty() {
+            let annotations = Annotations::new(entries).map_err(|e| CriError::from(&e))?;
             req = req.with_annotations(annotations);
         }
         Self::finish(id, self.runtime.create(&req))

@@ -731,17 +731,8 @@ pub(super) fn export_ops(recorder: &OpRecorder, path: Option<&std::ffi::OsStr>) 
 }
 
 /// 起動オプション文書の I/O(ロック取得・書き込み・巻き戻し)を作業スレッドで待つ上限(REPAIR-5)。
+/// ロックの待ち(`options_store::OPTIONS_LOCK_WAIT`)はこれより短く、期限切れを作業スレッド側でも検知する。
 const OPTIONS_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// ID 単位のロックの取得を待つ上限(`OPTIONS_IO_TIMEOUT` より短くし、期限切れを作業スレッド側でも検知する)。
-const OPTIONS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
-
-/// 書いた起動オプション文書と、create の間保持する ID 単位のロック(SUP-12)。
-struct PreparedOptions {
-    lock: options_store::OptionsLock,
-    root: std::path::PathBuf,
-    /// 書かなかった(指定が空・既存の状態がある)ときは `None`。
-    written: Option<options_store::WrittenOptions>,
-}
 
 /// 起動オプション文書の I/O を期限つきの作業スレッドで行う（枠の満杯は期限内で待つ）。
 ///
@@ -764,23 +755,16 @@ pub(super) fn run_options_io<T: Send + 'static>(
     }
 }
 
-/// 起動オプション文書を書く前の整理と書き込み(SUP-12)。ロックと書いた文書の識別(巻き戻し用)を返す。
+/// 起動オプション文書を書く前の整理と書き込み(`options_store::prepare_create`。SUP-12)を期限つきで行う。
 ///
-/// ID 単位のロック(`options_store::acquire_lock`)を取り、core の create が終わるまで保持する。同じ ID の並行 `create` /
-/// `delete` が、状態の不在確認と文書の掃除・書き込みの間に割り込んで他方の文書を消すのを防ぐ。
-/// ロック取得・掃除・書き込み(fsync を含む)は作業スレッドで期限つきに待つ(REPAIR-5。応答しない FUSE・ネットワーク FS
-/// で create が止まらない)。期限切れの作業スレッドは CLI の終了で消え、後から文書が残っても状態が無いので次の create /
-/// delete が掃除する(別の世代の文書は、掃除がロックと状態の不在確認の下で行われるため消えない)。
-///
-/// - 同じ ID の状態が既にある(または確認できない)なら `ALREADY_EXISTS` で拒否する(既存コンテナの文書は触らない)
-/// - 状態が無いのに文書が残っている(前のコンテナの残骸)なら先に消す。指定が空でもこの掃除は行う
-/// - 指定が空なら書かない(文書が無ければ supervisor は既定値で動く)
-/// - 状態ルートを持たない backend(非 Linux の plugin 経路)で指定があれば `UNIMPLEMENTED`(黙って捨てない)
+/// 状態の不在はロック保持中に `stop_delete::id_is_still_deleted` で確かめる(あれば `ALREADY_EXISTS`)。
+/// 期限切れの作業スレッドは CLI の終了で消え、後から文書が残っても状態が無いので次の create / delete が掃除する。
+/// 状態ルートを持たない backend(非 Linux の plugin 経路)で指定があれば `UNIMPLEMENTED`(黙って捨てない)。
 fn prepare_options_file(
     rt: &Runtime,
     id: &ContainerId,
     document: &ContainerOptionsDocument,
-) -> Result<Option<PreparedOptions>, TraitError> {
+) -> Result<Option<options_store::PreparedOptions>, TraitError> {
     let Some(root) = rt.store.host_state_root() else {
         if document.is_empty() {
             return Ok(None);
@@ -791,80 +775,37 @@ fn prepare_options_file(
         ));
     };
     let root = root.to_path_buf();
-    let job_root = root.clone();
     let id = id.clone();
     let document = document.clone();
-    let prepared = run_options_io(move || -> Result<_, TraitError> {
-        let lock = options_store::acquire_lock(&job_root, &id, OPTIONS_LOCK_WAIT)?;
-        // 同じ ID の状態が既にある(または確認できない)なら拒否する。ここで見送って core の create に任せると、
-        // 確認の後に並行 delete が状態を消したとき、世代注釈つきの新しい記録に対応する文書が無い(または前の世代の
-        // 文書が残る)状態で create が成功してしまう(SUP-12・SEC-1)。
-        if !super::stop_delete::id_is_still_deleted(&job_root, &id) {
-            return Err(TraitError::new(
-                fandhe_container_core::traits::ErrorCode::AlreadyExists,
-                "the container already exists or its state cannot be checked",
-            ));
-        }
-        options_store::remove(&job_root, &id)?;
-        if document.is_empty() {
-            return Ok((lock, None));
-        }
-        let written = options_store::write_new(&job_root, &id, &document)?;
-        Ok((lock, Some(written)))
-    })?;
-    let (lock, written) = prepared;
-    Ok(Some(PreparedOptions {
-        lock,
-        root,
-        written,
-    }))
+    run_options_io(move || {
+        options_store::prepare_create(
+            &root,
+            &id,
+            &document,
+            || super::stop_delete::id_is_still_deleted(&root, &id),
+            options_store::OPTIONS_LOCK_WAIT,
+        )
+    })
+    .map(Some)
 }
 
-/// 空でない文書に作成世代を付け、同じ値を `req` の annotations(`GENERATION_ANNOTATION`)にも足す(SEC-1)。
+/// 空でない文書に作成世代を付ける(`options_store::bind_generation`。SEC-1)。
 ///
-/// 文書が空、または状態ルートを持たない backend(文書を書かない経路)では何も変えない。利用者の label が予約キーを
-/// 持っていても、ここで足す値が後勝ちで置き換える。
+/// 状態ルートを持たない backend(文書を書かない経路)では何も変えない。
 fn bind_generation(
     rt: &Runtime,
     req: &CreateRequest,
     document: &ContainerOptionsDocument,
 ) -> Result<(CreateRequest, ContainerOptionsDocument), TraitError> {
-    if document.is_empty() || rt.store.host_state_root().is_none() {
+    if rt.store.host_state_root().is_none() {
         return Ok((req.clone(), document.clone()));
     }
-    let generation = options_store::new_generation()?;
-    let entries = req
-        .annotations()
-        .iter()
-        .filter(|(k, _)| *k != options_store::GENERATION_ANNOTATION)
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .chain(std::iter::once((
-            options_store::GENERATION_ANNOTATION.to_owned(),
-            generation.clone(),
-        )));
-    let annotations = fandhe_container_core::traits::Annotations::new(entries)?;
-    Ok((
-        req.clone().with_annotations(annotations),
-        document.clone().with_generation(generation)?,
-    ))
+    options_store::bind_generation(req, document)
 }
 
-/// create が失敗したときの巻き戻し。自分が作った inode だけを消し、ロックファイルも消す(期限つき)。
-fn rollback_options(prepared: PreparedOptions, id: &ContainerId) -> Result<(), TraitError> {
-    let PreparedOptions {
-        lock,
-        root,
-        written,
-    } = prepared;
-    let id = id.clone();
-    run_options_io(move || -> Result<(), TraitError> {
-        let result = match &written {
-            Some(w) => options_store::remove_if_same(&root, &id, w),
-            None => Ok(()),
-        };
-        lock.remove_lock_file();
-        result
-    })
+/// create が失敗したときの巻き戻し(`PreparedOptions::rollback`)を期限つきで行う。
+fn rollback_options(prepared: options_store::PreparedOptions) -> Result<(), TraitError> {
+    run_options_io(move || prepared.rollback())
 }
 
 /// 起動オプション文書を core の create の前に書き、create が失敗したら自分が作った inode だけを消す(SUP-12)。
@@ -902,7 +843,7 @@ fn create_with_options(
     };
     if let Some(prepared) = prepared
         && r.is_err()
-        && let Err(e) = rollback_options(prepared, req.id())
+        && let Err(e) = rollback_options(prepared)
     {
         emit_warning_bounded(
             options_removal_warning(&e),
@@ -2121,6 +2062,88 @@ mod tests {
             assert!(doc.is_empty());
             create_with_options(&rt, &req, None, &doc).expect("create");
             assert!(!options_store::options_path(&root, &id).exists());
+        }
+
+        fn env_doc() -> ContainerOptionsDocument {
+            let args = CreateOptionArgs {
+                env: vec!["A=1".into()],
+                ..CreateOptionArgs::default()
+            };
+            create_options::document_of(&args, None).expect("doc")
+        }
+
+        /// SUP-12・REPAIR-3: 準備した文書は ID 単位のロックを持ち、手放すまで同じ ID の create / delete はロックを取れない。
+        #[test]
+        fn sup12_prepared_options_hold_the_id_lock() {
+            let base = TmpDir::new("optslock");
+            let rt = runtime(&base);
+            let root = rt.store.host_state_root().expect("root").to_path_buf();
+            let id = ContainerId::new("c1").expect("id");
+            let prepared = prepare_options_file(&rt, &id, &env_doc())
+                .expect("prepare")
+                .expect("state root");
+            let e = options_store::acquire_lock(&root, &id, Duration::ZERO).expect_err("held");
+            assert_eq!(e.code(), ErrorCode::Timeout);
+            drop(prepared);
+            options_store::acquire_lock(&root, &id, Duration::ZERO).expect("released");
+        }
+
+        /// SUP-12: 巻き戻しは自分が書いた inode だけを消す。差し替わった文書は残し、ロックファイルは消す。
+        #[test]
+        fn sup12_rollback_keeps_replaced_document_and_removes_lock_file() {
+            let base = TmpDir::new("optsswap");
+            let rt = runtime(&base);
+            let root = rt.store.host_state_root().expect("root").to_path_buf();
+            let id = ContainerId::new("c1").expect("id");
+            let prepared = prepare_options_file(&rt, &id, &env_doc())
+                .expect("prepare")
+                .expect("state root");
+            let path = options_store::options_path(&root, &id);
+            // 元の inode を別名で生かしたまま差し替える(解放された inode 番号の再利用で同一と見なされないようにする)。
+            std::fs::hard_link(&path, base.0.join("keep-old-inode")).expect("link");
+            std::fs::remove_file(&path).expect("unlink");
+            options_store::write_new(&root, &id, &env_doc()).expect("replace");
+            rollback_options(prepared).expect("rollback");
+            assert!(path.exists(), "a replaced document must not be removed");
+            let lock_file = options_store::options_dir(&root)
+                .join(options_store::LOCKS_DIR_NAME)
+                .join("c1");
+            assert!(!lock_file.exists());
+        }
+
+        /// SEC-1: 世代は利用者の label の予約キーを後勝ちで置き換え、文書と記録へ同じ値で入る。空の文書には付けない。
+        #[test]
+        fn sec1_bind_generation_overrides_reserved_label() {
+            let base = TmpDir::new("optsgen");
+            let rt = runtime(&base);
+            let req = build_create_request(&options_args(&base.0, "c1")).expect("req");
+            let forged = fandhe_container_core::traits::Annotations::new([
+                (
+                    options_store::GENERATION_ANNOTATION.to_owned(),
+                    "forged".to_owned(),
+                ),
+                ("tier".to_owned(), "web".to_owned()),
+            ])
+            .expect("annotations");
+            let req = req.with_annotations(forged);
+            let (bound, doc) = bind_generation(&rt, &req, &env_doc()).expect("bind");
+            let generation = bound
+                .annotations()
+                .get(options_store::GENERATION_ANNOTATION)
+                .expect("generation");
+            assert_eq!(generation.len(), 32);
+            assert_ne!(generation, "forged");
+            assert_eq!(doc.generation(), Some(generation));
+            assert_eq!(bound.annotations().get("tier"), Some("web"));
+
+            let plain = build_create_request(&options_args(&base.0, "c2")).expect("req");
+            let empty = ContainerOptionsDocument::default();
+            let (same, doc) = bind_generation(&rt, &plain, &empty).expect("bind");
+            assert_eq!(
+                same.annotations().get(options_store::GENERATION_ANNOTATION),
+                None
+            );
+            assert_eq!(doc.generation(), None);
         }
 
         const IMG_DIGEST_2: &str =

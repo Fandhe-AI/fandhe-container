@@ -8171,6 +8171,35 @@ mod tests {
         assert!(cdi_intermediate_dirs(&["/dev/null2"]).is_empty());
     }
 
+    /// GPU-2・CORE-5: 検証を通る最悪の CDI の要求（上限件数・最大の深さ・中間ディレクトリを共有しない）の記録の件数は、
+    /// `MAX_MOUNTED_TARGETS` が CDI に割いた件数（ノードの上限 × 深さの上限）ちょうど。
+    #[test]
+    fn gpu2_core5_worst_case_cdi_records_fit_mounted_targets() {
+        use crate::exec::MAX_CDI_NODES;
+        use crate::sys::cdi_device_node::MAX_DEPTH;
+        let paths: Vec<String> = (0..MAX_CDI_NODES)
+            .map(|i| format!("/dev/c{i}{}", "/d".repeat(MAX_DEPTH - 1)))
+            .collect();
+        let specs: Vec<_> = paths
+            .iter()
+            .map(|p| crate::exec::CdiDeviceNodeSpec {
+                path: p,
+                host_path: "/dev/fc-host",
+                kind: crate::exec::CdiNodeKind::Char,
+                major: 195,
+                minor: 0,
+                file_mode: None,
+                uid: None,
+                gid: None,
+                permissions: None,
+            })
+            .collect();
+        let accepted = crate::exec::validate_cdi_specs(&specs).expect("worst case is accepted");
+        let nodes: Vec<&str> = accepted.iter().map(|r| r.path()).collect();
+        let records = cdi_intermediate_dirs(&nodes).len() + nodes.len();
+        assert_eq!(records, MAX_CDI_NODES * MAX_DEPTH);
+    }
+
     /// CORE-1・CORE-5（TASK-29 追補・#1715）: pivot 前の段は
     /// `establish` → `prepare_rootfs` → `verify_pinned` → `mount_sysfs` → `create_default_devices` → `mount_tmpfs` →
     /// `inject_files` → `mount_binds` → `readonly_paths` → `masked_paths` → `pivot_root` の固定順で呼ばれる（#1914）。

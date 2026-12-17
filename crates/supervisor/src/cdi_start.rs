@@ -110,9 +110,10 @@ impl CdiStartPlan {
 
     /// 起動オプションに `deviceNodes` の bind の要求を載せる（GPU-2・CORE-6・SEC-5）。ノードが無ければ `options` のまま。
     ///
-    /// - 前提: `source` は launcher が `/dev` の作成に渡すのと同じ申告（本番は rootless のみ。#2241）
-    /// - エラー: rootful の申告は `Unimplemented`（`mknod` の配線は無い）。要求の誤りは core の検証のまま `InvalidArgument` で、
-    ///   `message` は core の固定文言（パスを含まない。A09）
+    /// - 申告: 同じ `source` を gpu の振り分けと core の検証へ渡す。launcher の申告（rootless のみ。#2241）との食い違いは
+    ///   core が拒否する（`LaunchOptions::with_cdi_device_nodes`・launch の冒頭）
+    /// - エラー: rootful の申告は `Unimplemented`（`mknod` の配線は無い）。要求の誤り・tmpfs との重なりは core の検証のまま
+    ///   `InvalidArgument` で、`message` は core の固定文言（パスを含まない。A09）
     pub fn apply_to_launch_options(
         &self,
         options: LaunchOptions,
@@ -122,7 +123,7 @@ impl CdiStartPlan {
             return Ok(options);
         }
         match device_node_supply(source, &self.device_nodes) {
-            DeviceNodeSupply::BindFromHost(specs) => options.with_cdi_device_nodes(&specs),
+            DeviceNodeSupply::BindFromHost(specs) => options.with_cdi_device_nodes(&specs, source),
             _ => Err(TraitError::new(
                 ErrorCode::Unimplemented,
                 "CDI device nodes are supported only for rootless starts",

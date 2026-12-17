@@ -184,18 +184,38 @@ impl LaunchOptions {
 
     /// rootless でホストのノードの bind で供給する CDI のデバイスノードを持たせる(GPU-2・CORE-6・SEC-5)。
     ///
-    /// - 前提: `nodes` は gpu の `device_node_supply` が `BindFromHost` で返した値。major / minor は期待値で、
+    /// - 前提: `nodes` は gpu の `device_node_supply` が `source` で `BindFromHost` を返した値。major / minor は期待値で、
     ///   init が pivot 前にホストの `/dev` のノードと照合する(`create_default_devices_with_cdi` と同じ規則)
-    /// - エラー: 件数・種別・`permissions`・パス・既定の名前との衝突・重複・入れ子は `InvalidArgument`。
-    ///   rootful の起動での拒否(`FailedPrecondition`)は `/dev` の作成が行う
-    /// - `message` は固定文言で、パスを含まない(CRI へ返しうる。A09)。パスは init の違反記録にだけ残る
+    /// - 申告: launcher の spawn は常に `Rootless` を申告し、ほかの申告は食い違いとして拒否する
+    /// - エラー: 申告の食い違い・要求の誤り(件数・種別・`permissions`・パス・既定の名前・重複・入れ子)・宛先か中間
+    ///   ディレクトリと tmpfs・注入ディレクトリの重なりは、固定文言(パスを含まない。A09)の `InvalidArgument`
     #[cfg(target_os = "linux")]
     pub fn with_cdi_device_nodes(
         mut self,
         nodes: &[crate::exec::CdiDeviceNodeSpec<'_>],
+        source: crate::exec::DevptsGidSource<'_>,
     ) -> Result<Self, TraitError> {
-        self.cdi_device_nodes = crate::exec::validate_cdi_specs(nodes)
+        let invalid_nodes = || invalid("invalid CDI device nodes");
+        if !nodes.is_empty() && !matches!(source, crate::exec::DevptsGidSource::Rootless(_)) {
+            return Err(invalid_nodes());
+        }
+        let requests = crate::exec::validate_cdi_specs(nodes)
             .map_err(|e| TraitError::new(e.code, "invalid CDI device nodes"))?;
+        // `/dev/<先頭の要素>` と重なる tmpfs・注入ディレクトリは、ノードか作った中間ディレクトリを覆う(段は devices の後)。
+        let dirs = self
+            .tmpfs
+            .mounts()
+            .iter()
+            .map(|m| m.destination.as_str())
+            .chain(self.inject.files().iter().map(|f| f.parent()));
+        for r in &requests {
+            let first = r.dev_relative_path().split('/').next().unwrap_or_default();
+            let top = format!("/dev/{first}");
+            if dirs.clone().any(|d| overlaps(d, &top)) {
+                return Err(invalid_nodes());
+            }
+        }
+        self.cdi_device_nodes = requests;
         Ok(self)
     }
 
@@ -513,19 +533,25 @@ mod tests {
         }
     }
 
+    /// rootless の申告（launcher の spawn と同じ単一 ID の写像）で CDI のノードを載せる。
+    #[cfg(target_os = "linux")]
+    fn with_cdi(
+        opts: LaunchOptions,
+        nodes: &[crate::exec::CdiDeviceNodeSpec<'_>],
+    ) -> Result<LaunchOptions, TraitError> {
+        let map = crate::rootless::single_id_mapping(1000).expect("map");
+        opts.with_cdi_device_nodes(nodes, crate::exec::DevptsGidSource::Rootless(&map))
+    }
+
     /// GPU-2・CORE-6: CDI のノードの既定は空。`with_cdi_device_nodes` は要求の順のまま検証済みの形で持ち、空の指定は既定と同じ。
     #[cfg(target_os = "linux")]
     #[test]
     fn gpu2_cdi_device_nodes_default_to_empty_and_keep_order() {
         let opts = LaunchOptions::try_default().expect("default");
         assert!(opts.cdi_device_nodes().is_empty());
-        assert_eq!(
-            opts.clone().with_cdi_device_nodes(&[]).expect("empty"),
-            opts
-        );
-        let opts = opts
-            .with_cdi_device_nodes(&[cdi_spec("/dev/fc-b"), cdi_spec("/dev/dri/fc-a")])
-            .expect("nodes");
+        assert_eq!(with_cdi(opts.clone(), &[]).expect("empty"), opts);
+        let opts =
+            with_cdi(opts, &[cdi_spec("/dev/fc-b"), cdi_spec("/dev/dri/fc-a")]).expect("nodes");
         let paths: Vec<&str> = opts.cdi_device_nodes().iter().map(|n| n.path()).collect();
         assert_eq!(paths, ["/dev/fc-b", "/dev/dri/fc-a"]);
         assert!(format!("{opts:?}").contains("cdi_device_node_count: 2"));
@@ -560,14 +586,72 @@ mod tests {
             ("too many", many),
         ];
         for (name, nodes) in cases {
-            let err = LaunchOptions::try_default()
-                .expect("default")
-                .with_cdi_device_nodes(&nodes)
-                .expect_err(name);
+            let err =
+                with_cdi(LaunchOptions::try_default().expect("default"), &nodes).expect_err(name);
             assert_eq!(err.code(), ErrorCode::InvalidArgument, "{name}");
             // A09: パスを含まない固定文言(CRI へ返しうる)。
             assert_eq!(err.message(), "invalid CDI device nodes", "{name}");
         }
+    }
+
+    /// GPU-2・SEC-5: launcher の spawn と食い違う `Rootful` の申告は `InvalidArgument`。ノードが無ければ申告を問わない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu2_sec5_cdi_device_nodes_reject_rootful_declaration() {
+        let rootful = crate::exec::DevptsGidSource::Rootful;
+        let opts = LaunchOptions::try_default().expect("default");
+        assert_eq!(
+            opts.clone()
+                .with_cdi_device_nodes(&[], rootful)
+                .expect("empty"),
+            opts
+        );
+        let err = opts
+            .with_cdi_device_nodes(&[cdi_spec("/dev/fc-a")], rootful)
+            .expect_err("rootful");
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert_eq!(err.message(), "invalid CDI device nodes");
+    }
+
+    /// GPU-2・CORE-5: ノードか中間ディレクトリを覆う tmpfs・注入ディレクトリ（同一・祖先・子孫）は `InvalidArgument`。
+    /// 先頭の要素が違う宛先とは重ならない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu2_core5_cdi_device_nodes_reject_overlap_with_tmpfs_and_inject() {
+        let node = [cdi_spec("/dev/dri/card0")];
+        for dest in ["/dev/dri", "/dev/dri/card0", "/dev/dri/by-path"] {
+            let opts = LaunchOptions::new(
+                set_of(&[DEV_SHM_PATH, dest]),
+                InjectedFileSet::new(),
+                LaunchIpcMode::Private,
+            )
+            .expect("opts");
+            let err = with_cdi(opts, &node).expect_err(dest);
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{dest}");
+            assert_eq!(err.message(), "invalid CDI device nodes", "{dest}");
+        }
+        let inject = LaunchOptions::new(
+            set_of(&[DEV_SHM_PATH]),
+            secret("/dev/dri/x/key", b"k"),
+            LaunchIpcMode::Private,
+        )
+        .expect("inject");
+        let err = with_cdi(inject, &node).expect_err("inject");
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert_eq!(err.message(), "invalid CDI device nodes");
+        let apart = LaunchOptions::new(
+            set_of(&[DEV_SHM_PATH, "/dev/drm"]),
+            secret("/run/s/key", b"k"),
+            LaunchIpcMode::Private,
+        )
+        .expect("apart");
+        assert_eq!(
+            with_cdi(apart, &node)
+                .expect("apart")
+                .cdi_device_nodes()
+                .len(),
+            1
+        );
     }
 
     fn pod_shm_source() -> PodShmSource {

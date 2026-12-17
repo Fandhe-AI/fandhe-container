@@ -47,6 +47,10 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   init が pivot の前にホストの `/dev` のノードと照合して bind する（major / minor は期待値。外から受けた値で作らない）。
   bind したノードと中間ディレクトリの識別子は Landlock の記録（`MountedBy::CdiDeviceNode`・`CdiDeviceDir`）に残す。
   rootful の申告は `Unimplemented`
+- 済み: 起動の前の拒否。ノードか中間ディレクトリを覆う `--tmpfs`・注入ディレクトリと、`Rootful` の申告は
+  `LaunchOptions::with_cdi_device_nodes` が `InvalidArgument`、rootless 以外の権限モデルとの組は launch の冒頭が
+  fork の前に `FailedPrecondition` で拒否する（init まで遅らせない）。Landlock の記録の上限（`MAX_MOUNTED_TARGETS`）は
+  各段の上限の合算にした（CDI はノードの上限 × 深さの上限。入力の段で数え直さずに済み、合算も数千件で確保の上限として足りる）
 - 後続: start の組み立て（`ProductionStartDeps::prepare_cgroup`・`build_launcher`）への接続、mounts、hooks と env
   （`--env` との優先順位を決める）、seccomp、start の入力（CLI の `FCOPT1`・CRI の `cdi_devices`）への接続
 - 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、

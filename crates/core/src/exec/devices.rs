@@ -381,7 +381,7 @@ pub struct CdiDeviceNodeOutcome {
 }
 
 /// CDI の `deviceNodes` の件数の上限（要求の検証の前に確かめ、無制限の確保を防ぐ）。
-const MAX_CDI_NODES: usize = 128;
+pub(crate) const MAX_CDI_NODES: usize = 128;
 
 /// CDI のノードの宛先の先頭の要素に使えない `dev` 直下の名前のうち、固定表に無いもの（devpts と、後の段が載せる宛先）。
 const RESERVED_DEV_NAMES: [&str; 5] = ["ptmx", "pts", "shm", "mqueue", "console"];
@@ -546,12 +546,12 @@ pub(crate) fn validate_cdi_specs(
         .collect()
 }
 
+/// rootless 以外で CDI のノードを求めたときの固定文言(`/dev` の作成と launcher の launch の冒頭が共有する)。
+pub(crate) const ROOTFUL_CDI_MESSAGE: &str =
+    "CDI device nodes are bound from the host only in rootless mode";
+
 fn rootful_cdi_error() -> ExecError {
-    ExecError::new(
-        ErrorCode::FailedPrecondition,
-        STAGE,
-        "CDI device nodes are bound from the host only in rootless mode",
-    )
+    ExecError::new(ErrorCode::FailedPrecondition, STAGE, ROOTFUL_CDI_MESSAGE)
 }
 
 /// CDI の要求・照合の失敗をエラーにする。`path` は検証済みの [`CdiDeviceNodeRequest::path`]（要求の誤りでは使わない）。

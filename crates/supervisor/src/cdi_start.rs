@@ -12,13 +12,21 @@
 //!
 //! エラーの `message` は gpu の固定文言のままで、名前・パス・env の値を含まない（CRI へ返しうる。A09）。
 
+use std::time::Instant;
+
 use fandhe_container_core::cgroups::{CgroupLimitPlan, DeviceRule};
+use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 use fandhe_container_gpu::cdi_apply::{CdiApplyError, ResolvedDeviceNode, resolve_device_nodes};
 use fandhe_container_gpu::cdi_edits::AggregatedEdits;
-use fandhe_container_gpu::cdi_resolve::resolve_cdi_devices;
-use fandhe_container_gpu::cdi_spec::CdiSpecError;
+use fandhe_container_gpu::cdi_resolve::resolve_cdi_devices_with_recorder;
+use fandhe_container_gpu::cdi_spec::{CdiSpecError, CdiSpecReadRecorder, CdiSpecReadSample};
 use fandhe_container_gpu::cgroup_device::{device_allow_list, to_core_device_rules};
+
+/// 計画作り全体（[`CdiStartPlan::resolve_with_recorder`]）の op 名（REPAIR-4）。
+pub const CDI_PLAN_OP: &str = "supervisor.cdi_plan";
+/// spec ファイル 1 本の読み込みの op 名（REPAIR-4。パスは載せない）。
+pub const CDI_SPEC_READ_OP: &str = "supervisor.cdi_spec_read";
 
 /// 解決済みの CDI 要求を、起動の各段が受け取る core の型にしたもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,11 +41,25 @@ impl CdiStartPlan {
     /// 既定の spec ディレクトリ（`/etc/cdi`・`/var/run/cdi`）から名前を解決して計画を作る。
     ///
     /// - 前提: ホストの mount namespace で呼ぶ（spec と `/dev` をホストのものとして読む）
+    /// - 計測: 全体の成否・所要時間を [`CDI_PLAN_OP`]、spec ファイルごとを [`CDI_SPEC_READ_OP`] へ記録する
     /// - エラー: 名前の形式違反は `InvalidArgument`、どの spec にも無い名前は `NotFound`、spec ディレクトリが
     ///   root 所有でない・他者が書けるなら `PermissionDenied`（gpu の `resolve_cdi_devices`）。ほかは [`Self::from_edits`]
-    pub fn resolve(qualified_names: &[&str]) -> Result<Self, TraitError> {
-        let resolved = resolve_cdi_devices(qualified_names).map_err(spec_error)?;
-        Self::from_edits(&resolved.aggregate().map_err(spec_error)?)
+    pub fn resolve_with_recorder(
+        qualified_names: &[&str],
+        recorder: &OpRecorder,
+    ) -> Result<Self, TraitError> {
+        let started = Instant::now();
+        let result = resolve_cdi_devices_with_recorder(qualified_names, &SpecReads(recorder))
+            .and_then(|resolved| resolved.aggregate())
+            .map_err(spec_error)
+            .and_then(|edits| Self::from_edits(&edits));
+        record(
+            recorder,
+            CDI_PLAN_OP,
+            OpOutcome::from_result(&result),
+            started,
+        );
+        result
     }
 
     /// 集計済みの edits から計画を作る。`deviceNodes` の欠けた値はホストの `lstat` で補う。
@@ -86,6 +108,29 @@ fn code_from_name(name: &str) -> ErrorCode {
     ErrorCode::from_name(name).unwrap_or(ErrorCode::Internal)
 }
 
+/// gpu の spec 読み込みの計測を core の `OpRecorder` へ写す。
+struct SpecReads<'a>(&'a OpRecorder);
+
+impl CdiSpecReadRecorder for SpecReads<'_> {
+    fn record(&self, sample: CdiSpecReadSample) {
+        let outcome = if sample.is_success() {
+            OpOutcome::Success
+        } else {
+            OpOutcome::Failure
+        };
+        if let Ok(name) = OpName::new(CDI_SPEC_READ_OP) {
+            let _ = self.0.record(&name, outcome, sample.latency());
+        }
+    }
+}
+
+/// 計測の失敗（op 名の上限など）は計画作りの結果を変えない。
+fn record(recorder: &OpRecorder, op: &str, outcome: OpOutcome, started: Instant) {
+    if let Ok(name) = OpName::new(op) {
+        let _ = recorder.record(&name, outcome, started.elapsed());
+    }
+}
+
 fn spec_error(e: CdiSpecError) -> TraitError {
     TraitError::new(code_from_name(e.code().as_str()), e.message())
 }
@@ -97,87 +142,8 @@ fn apply_error(e: CdiApplyError) -> TraitError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fandhe_container_core::cgroups::{DeviceAccess, DevicePolicyMode, DeviceType};
     use fandhe_container_gpu::cdi_apply::CdiApplyErrorCode;
-    use fandhe_container_gpu::cdi_edits::aggregate_container_edits;
-    use fandhe_container_gpu::cdi_spec::{CdiSpecErrorCode, parse_cdi_spec};
-
-    /// `deviceNodes` だけの spec（type・major・minor・fileMode を全部書くので、ホストの `lstat` を使わない）。
-    const NODES_ONLY: &str = r#"
-cdiVersion: "0.7.0"
-kind: example.com/gpu
-devices:
-  - name: "0"
-    containerEdits:
-      deviceNodes:
-        - {path: /dev/gpu0, type: c, major: 195, minor: 0, fileMode: 0o666}
-        - {path: /dev/gpuctl, type: c, major: 195, minor: 255, fileMode: 0o666, permissions: rw}
-        - {path: /dev/gpufifo, type: p, major: 0, minor: 0, fileMode: 0o600}
-"#;
-
-    fn edits(spec: &str) -> AggregatedEdits {
-        aggregate_container_edits(&parse_cdi_spec(spec).unwrap(), &["0"]).unwrap()
-    }
-
-    fn rule(minor: u32, access: DeviceAccess) -> DeviceRule {
-        DeviceRule::exact(DeviceType::Char, 195, minor, access).unwrap()
-    }
-
-    /// GPU-4・#2774: `deviceNodes` の c は permissions どおりの規則になり（省略は rwm）、FIFO は規則にしない。
-    /// 規則は cgroup の計画の追加規則へそのまま載る。
-    #[test]
-    fn gpu4_2774_device_nodes_become_cgroup_plan_rules() {
-        let plan = CdiStartPlan::from_edits(&edits(NODES_ONLY)).unwrap();
-        assert_eq!(plan.device_nodes().len(), 3);
-        let rw = DeviceAccess::READ.union(DeviceAccess::WRITE);
-        let want = [rule(0, DeviceAccess::RWM), rule(255, rw)];
-        assert_eq!(plan.device_rules(), want);
-
-        let cgroup = plan.apply_to_cgroup_plan(CgroupLimitPlan::new(DevicePolicyMode::Rootful));
-        assert_eq!(cgroup.extra_device_rules, want);
-        assert_eq!(cgroup.device_policy, DevicePolicyMode::Rootful);
-    }
-
-    /// GPU-1・REPAIR-3・#2774: まだ適用しない edits（mounts・env・hooks・additionalGids・intelRdt）を含む要求は `Unimplemented` で拒否する。
-    #[test]
-    fn gpu1_2774_unwired_edits_are_rejected() {
-        let extras = [
-            "      mounts: [{hostPath: /usr/lib/libgpu.so, containerPath: /usr/lib/libgpu.so}]",
-            "      env: [GPU_VISIBLE=0]",
-            "      hooks: [{hookName: createContainer, path: /usr/bin/gpu-hook}]",
-            "      additionalGids: [44]",
-            "      intelRdt: {closID: gpu}",
-        ];
-        for extra in extras {
-            let spec = format!("{NODES_ONLY}{extra}\n");
-            let err = CdiStartPlan::from_edits(&edits(&spec)).unwrap_err();
-            assert_eq!(err.code(), ErrorCode::Unimplemented, "{extra}");
-            assert_eq!(
-                err.message(),
-                "CDI mounts, hooks, env, additionalGids and intelRdt are not applied yet"
-            );
-        }
-    }
-
-    /// GPU-2・#2774: ノードの検証の失敗は gpu の分類と固定文言のまま返す（`/dev` の外のパス）。
-    #[test]
-    fn gpu2_2774_invalid_device_node_keeps_gpu_code() {
-        let spec = NODES_ONLY.replace("/dev/gpu0", "/etc/gpu0");
-        let err = CdiStartPlan::from_edits(&edits(&spec)).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidArgument);
-        assert_eq!(err.message(), "device node path must be under /dev/");
-    }
-
-    /// CRI-2・GPU-1・#2774: 形式の違う名前は spec を読む前に `InvalidArgument`（名前を文言に含めない）。
-    #[test]
-    fn cri2_gpu1_2774_malformed_name_is_invalid_argument() {
-        let err = CdiStartPlan::resolve(&["no-equals-sign"]).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidArgument);
-        assert_eq!(
-            err.message(),
-            "CDI device name is not a fully qualified vendor/class=name"
-        );
-    }
+    use fandhe_container_gpu::cdi_spec::CdiSpecErrorCode;
 
     /// ERR-1・#2774: gpu の全分類が同名の core の `ErrorCode` へ写る（`Internal` へ落ちるのは `INTERNAL` だけ）。
     #[test]

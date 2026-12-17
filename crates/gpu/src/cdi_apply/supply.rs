@@ -8,6 +8,8 @@
 //!   spec の指定を補わずに写す。種別・major・minor は解決済みの値（spec の省略はホストの `lstat` で補ってある）
 //! - 本番の起動経路からは未接続（#2774・REPAIR-3）
 
+// core への依存は crates/gpu/Cargo.toml の Linux 限定の既存の依存（#5537。gpu -> core の一方向）を使う。
+// 本モジュールのために Cargo.toml は変えていない。
 use super::{DeviceNodeKind, ResolvedDeviceNode};
 use fandhe_container_core::exec::{CdiDeviceNodeSpec, CdiNodeKind, DevptsGidSource};
 

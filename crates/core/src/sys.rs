@@ -604,6 +604,7 @@ macro_rules! libc_consts_checks {
 }
 
 pub(crate) mod bpf;
+pub(crate) mod cdi_device_node;
 pub(crate) mod seccomp_notify;
 
 /// アーキテクチャごとの clone / mount / open 定数。値が同一でも arch ごとに個別定義する。

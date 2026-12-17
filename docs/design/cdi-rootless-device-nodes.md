@@ -20,7 +20,8 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 | core の供給方式の選択 | `crates/core/src/exec/devices.rs` の `DeviceSupply::BindFromHost`（`DevptsGidSource::Rootless` の申告で決まる）・`bind_host_devices`・`bind_one`・`roll_back_dev` |
 | `mounts[]` の bind の種別拒否 | `crates/core/src/exec/bind_mounts.rs` の `pin_source` → `sys::verify_bind_source_fd` → `BindSourceError::NotDirOrRegular` → `ViolationReason::BindSourceUnsupportedType`（試験 `sec1_source_unsupported_type_is_rejected`） |
 | `mounts[]` の bind の `nodev` | `crates/core/src/oci_runtime/bind_mounts.rs` の `parse_options`（`nosuid`・`nodev` は常に付与され外せない。#1910） |
-| 違反記録 | `crates/core/src/exec/violation.rs` の `ViolationReason::HostDeviceNodeUnexpected`（`host_device_node_unexpected`） |
+| 違反記録 | `crates/core/src/exec/violation.rs` の `ViolationReason::HostDeviceNodeUnexpected`（`host_device_node_unexpected`）。CDI 用は `CdiDeviceNodeUnexpected`（`cdi_device_node_unexpected`。#5547） |
+| CDI の検証型と照合 | `crates/core/src/sys/cdi_device_node.rs` の `CdiDeviceNodeRequest`・`open_verified_cdi_host_node`・`VerifiedCdiDeviceNodeFd`・`open_tree_clone_cdi`（#5547。起動経路への配線は #5548） |
 | gpu の依存 | `crates/gpu/Cargo.toml` は serde と serde-saphyr のみ。core は gpu に依存しない。`open_tree` / `move_mount` のラッパーは core の `sys` にだけある |
 
 ### カーネル（Linux v6.12 の原文で確認。#5547）
@@ -51,7 +52,7 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 
 ### #1660 は広げるのではなく、第 2 の検証型を作る
 
-`HostDeviceNode` は 6 列挙子の固定表で、`open_tree_clone` は `VerifiedDeviceNodeFd` しか受けない。doc も「CDI の deviceNodes は別責務で、ここへ列挙子を足して受け付けない」とする。したがって「#1660 を広げる」とは列挙子を足すことではなく、期待する `(種別, rdev)` を受ける別の検証型（仮称 `VerifiedCdiDeviceNodeFd`）を core の `sys` に作ることを意味する。
+`HostDeviceNode` は 6 列挙子の固定表で、`open_tree_clone` は `VerifiedDeviceNodeFd` しか受けない。doc も「CDI の deviceNodes は別責務で、ここへ列挙子を足して受け付けない」とする。したがって「#1660 を広げる」とは列挙子を足すことではなく、期待する `(種別, rdev)` を受ける別の検証型（`VerifiedCdiDeviceNodeFd`）を core の `sys` に作ることを意味する。
 
 このとき fail-closed の根拠は「固定表に無い値は表現できない」から「gpu の `resolve_device_nodes` とホストの照合を通った値に由来する」へ移る。信頼境界が core の型から CDI spec の出所の検査へ動くことが、この設計の要点である。
 

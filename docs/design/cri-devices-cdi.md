@@ -58,8 +58,12 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   `LaunchOptions::with_cdi_device_nodes` が `InvalidArgument`、rootless 以外の権限モデルとの組は launch の冒頭が
   fork の前に `FailedPrecondition` で拒否する（init まで遅らせない）。Landlock の記録の上限（`MAX_MOUNTED_TARGETS`）は
   各段の上限の合算にした（CDI はノードの上限 × 深さの上限。入力の段で数え直さずに済み、合算も数千件で確保の上限として足りる）
-- 後続: start の組み立て（`ProductionStartDeps::prepare_cgroup`・`build_launcher`）への接続、mounts、hooks、
-  exec・healthcheck の env への CDI の env の反映（launch と揃える。#2713 の契約）、seccomp、start の入力（CLI の `FCOPT1`・CRI の `cdi_devices`）への接続
+- 済み: start の入力。起動オプション文書（`FCOPT1`）の `cdi-device`（名前）・`cdi-env`（create の時点で解決した env）を
+  `ProductionStartDeps::prepare_cgroup` が cgroup を作る前に解決し直し、cgroup の計画へ載せる。`build_launcher` が
+  tmpfs・注入・pid の TARGET を決めた後に起動オプションへ載せる。解決し直した env が記録と違えば `FailedPrecondition`
+  （spec が create の後に書き換わったとき、launch と exec の env を食い違わせない）
+- 後続: 文書の書き手（CRI の `cdi_devices`）、mounts、hooks、exec・healthcheck の env への記録した env の反映
+  （launch と揃える。#2713 の契約）、seccomp
 - 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、
   user namespace の中の `mknod` は `EPERM` になる。ノードはホストのノードの bind で供給する
   （[cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)。2026-12-17 オーナー承認済み・#3000）

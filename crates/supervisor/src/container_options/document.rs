@@ -12,7 +12,8 @@
 //! ```
 //!
 //! `kind` は閉じた語彙 `ulimit`・`env`・`ipc`・`shm-size`・`tmpfs`・`cap-drop`・`cap-add`・`read-only`・`init`・`network`・`add-host`・`dns`・`pasta`・
-//! `publish`・`health-cmd`・`health-interval`・`health-timeout`・`health-start-period`・`health-retries`(+ 作成世代の `gen`)。
+//! `publish`・`health-cmd`・`health-interval`・`health-timeout`・`health-start-period`・`health-retries`・`cdi-device`・`cdi-env`
+//! (+ 作成世代の `gen`)。
 //! `len` は 10 進(先頭 0 と `+` は不可)。中身は Docker 構文の生の文字列で、復号のたびに既存のパーサ([`Ulimit::parse`] 等)へ通し直す
 //! (未信頼の入力。値の改行を許すため長さ接頭辞にする)。符号化と復号を同じ型に置き、壊れた文書を作れないようにする(REPAIR-2)。
 //! kind を足しても版は上げない(未知の kind は旧 supervisor が拒否する。fail-closed)。
@@ -32,6 +33,8 @@
 //!   `health-interval`・`health-timeout`・`health-start-period` は Docker 構文の時間文字列、`health-retries` は 10 進の整数文字列で、それぞれ 1 件まで。
 //!   復号のたびに `HealthcheckDefinition::parse` と `HealthcheckSchedule::from_definition` に通し直し、`health-cmd` が無い文書と
 //!   timeout が 60 秒を超える定義は拒否する。CLI の `create` が書く処理は後続(未実装。書き手が無い間は本番の経路は動かない。REPAIR-3)。
+//! - `cdi-device`・`cdi-env`(GPU-2・CRI-2・#2774): CDI の完全修飾名と、create の時点で解決した CDI の env。詳細は
+//!   [`ContainerOptionsDocument::with_cdi`]。書き手は未接続(REPAIR-3)。
 //!
 //! 外部入力として、ファイル全体・レコード数・1 レコードの長さを確保の前に上限と照合する。
 //! エラーは固定の英語文言で値を含めず、`Debug` は env の値を伏せる。
@@ -50,7 +53,7 @@ use crate::healthcheck::{
 use super::env::{ENV_MAX_ENTRIES, ENV_MAX_ENTRY_BYTES, ENV_MAX_TOTAL_BYTES, EnvSet, EnvVar};
 use super::mounts::{MountOptions, ShmSize, TmpfsOption};
 use super::network::{NetworkOptions, NetworkSelection};
-use super::{ContainerOptions, IpcMode, Ulimit};
+use super::{CdiEnv, ContainerOptions, IpcMode, Ulimit};
 use fandhe_container_net::add_host_dns::resolv_conf::MAX_DNS_SERVERS;
 use fandhe_container_net::add_host_dns::{MAX_ADD_HOST_ENTRIES, MAX_ADD_HOST_LEN, MAX_IP_TEXT_LEN};
 use fandhe_container_net::network::{MAX_PORT_PUBLISHES, NAME_MAX_LEN};
@@ -61,7 +64,8 @@ use fandhe_container_net::pasta::record::{PASTA_RECORD_MAX_BYTES, PastaRecord};
 pub const OPTIONS_DOC_MAGIC: &[u8] = b"FCOPT1\n";
 
 /// 文書全体の最大バイト数(env の合計上限に、ulimit・tmpfs・見出し行の余裕を足した値)。
-pub const OPTIONS_DOC_MAX_BYTES: usize = ENV_MAX_TOTAL_BYTES + 256 * 1024 + HEALTH_DOC_RESERVE;
+pub const OPTIONS_DOC_MAX_BYTES: usize =
+    ENV_MAX_TOTAL_BYTES + 256 * 1024 + HEALTH_DOC_RESERVE + CDI_DOC_RESERVE;
 
 /// `--ulimit` の最大件数(rlimit の種別は 16 種で、重複は拒否される)。
 pub const OPTIONS_MAX_ULIMITS: usize = 16;
@@ -93,6 +97,18 @@ const HEADER_LINE_MAX: usize = 32;
 const HEALTH_DOC_RESERVE: usize = MAX_COMMAND_BYTES + 16 * 1024;
 /// `health-retries` の本文の最大バイト数(i64 の 10 進桁数に収まる)。
 const HEALTH_RETRIES_RECORD_MAX: usize = 20;
+/// `cdi-device` の最大件数(gpu の要求の上限 `CDI_EDITS_MAX_REQUESTED_DEVICES` 以下。Linux の試験で照合)。
+pub const CDI_DEVICE_MAX_RECORDS: usize = 128;
+/// `cdi-device` 1 件の最大バイト数(gpu の `CDI_EDITS_MAX_DEVICE_NAME_BYTES` と同じ。Linux の試験で照合)。
+pub const CDI_DEVICE_RECORD_MAX: usize = 256;
+/// `cdi-env` の最大件数。
+pub const CDI_ENV_MAX_RECORDS: usize = 256;
+/// `cdi-env` の本文の合計の最大バイト数。
+pub const CDI_ENV_MAX_TOTAL_BYTES: usize = 64 * 1024;
+/// CDI の kind 群が文書に足す上限の余裕(本文の上限 + 1 件ごとの見出しと改行)。
+const CDI_DOC_RESERVE: usize = CDI_DEVICE_MAX_RECORDS * CDI_DEVICE_RECORD_MAX
+    + CDI_ENV_MAX_TOTAL_BYTES
+    + (CDI_DEVICE_MAX_RECORDS + CDI_ENV_MAX_RECORDS) * (HEADER_LINE_MAX + 2);
 /// `len` の最大桁数(`OPTIONS_DOC_MAX_BYTES` は 7 桁に収まる)。
 const LEN_DIGITS_MAX: usize = 7;
 
@@ -136,6 +152,10 @@ pub struct ContainerOptionsDocument {
     health_start_period: Option<String>,
     /// healthcheck の retries(10 進の整数文字列。検証済み)。
     health_retries: Option<String>,
+    /// CDI の完全修飾名(`vendor/class=name`。形だけ検証済み。GPU-2)。
+    cdi_devices: Vec<String>,
+    /// create の時点で解決した CDI の env(`KEY=VALUE`)。値は `Debug` に出さない。
+    cdi_env: Vec<String>,
     /// 作成世代の識別子(状態記録の annotations と照合する。別の世代の残骸を適用しないため)。
     generation: Option<String>,
 }
@@ -168,6 +188,8 @@ impl std::fmt::Debug for ContainerOptionsDocument {
             .field("health_timeout", &self.health_timeout)
             .field("health_start_period", &self.health_start_period)
             .field("health_retries", &self.health_retries)
+            .field("cdi_devices", &self.cdi_devices)
+            .field("cdi_env_count", &self.cdi_env.len())
             .field("generation", &self.generation)
             .finish()
     }
@@ -212,6 +234,8 @@ impl ContainerOptionsDocument {
             health_timeout: None,
             health_start_period: None,
             health_retries: None,
+            cdi_devices: Vec::new(),
+            cdi_env: Vec::new(),
             generation: None,
         };
         doc.check_record_lengths()?;
@@ -406,6 +430,33 @@ impl ContainerOptionsDocument {
         Ok(self)
     }
 
+    /// CDI の完全修飾名と、create の時点で解決した CDI の env を持たせる(GPU-2・CRI-2・#2774)。
+    ///
+    /// - 名前: 1〜[`CDI_DEVICE_RECORD_MAX`] バイトの ASCII の図形文字で `/` の後に `=` を含む形だけを見る(文法の全体は
+    ///   start で gpu が解決のときに検証する)。[`CDI_DEVICE_MAX_RECORDS`] 件以下・重複なし
+    /// - env: `KEY=VALUE`([`EnvVar::parse`])で [`CDI_ENV_MAX_RECORDS`] 件・合計 [`CDI_ENV_MAX_TOTAL_BYTES`] 以下。名前が空なら
+    ///   env も空でなければならない。start は解決し直した env がこれと一致しなければ起動しない(exec の env を launch と揃えるため)
+    /// - エラー: 固定文言の `InvalidArgument`(名前・値を含まない)
+    pub fn with_cdi(mut self, devices: Vec<String>, env: Vec<String>) -> Result<Self, TraitError> {
+        check_cdi_records(&devices, &env)?;
+        self.cdi_devices = devices;
+        self.cdi_env = env;
+        if self.encode().len() + GENERATION_RECORD_RESERVE > OPTIONS_DOC_MAX_BYTES {
+            return Err(invalid("options document is too large"));
+        }
+        Ok(self)
+    }
+
+    /// CDI の完全修飾名(形だけ検証済み)。
+    pub fn cdi_devices(&self) -> &[String] {
+        &self.cdi_devices
+    }
+
+    /// create の時点で解決した CDI の env(`KEY=VALUE`)。
+    pub fn cdi_env(&self) -> &[String] {
+        &self.cdi_env
+    }
+
     /// 検証済みの healthcheck の定義(`health-cmd` が無ければ `None`)。
     pub fn healthcheck(&self) -> Result<Option<HealthcheckDefinition>, TraitError> {
         HealthRecords {
@@ -525,6 +576,8 @@ impl ContainerOptionsDocument {
             && self.health_timeout.is_none()
             && self.health_start_period.is_none()
             && self.health_retries.is_none()
+            && self.cdi_devices.is_empty()
+            && self.cdi_env.is_empty()
     }
 
     /// 検証済みの [`ContainerOptions`] へ変換する(label・secrets・configs は含まない)。
@@ -578,6 +631,8 @@ impl ContainerOptionsDocument {
         if let Some(def) = self.healthcheck()? {
             options = options.with_healthcheck(def);
         }
+        check_cdi_records(&self.cdi_devices, &self.cdi_env)?;
+        options = options.with_cdi(self.cdi_devices.clone(), CdiEnv::new(self.cdi_env.clone()));
         // 矛盾する指定(ファイルを読まない検査)をここで拒否する。
         options.tmpfs_set()?;
         Ok(options)
@@ -661,6 +716,12 @@ impl ContainerOptionsDocument {
         if let Some(s) = &self.health_retries {
             put("health-retries", s);
         }
+        for s in &self.cdi_devices {
+            put("cdi-device", s);
+        }
+        for s in &self.cdi_env {
+            put("cdi-env", s);
+        }
         if let Some(s) = &self.generation {
             put("gen", s);
         }
@@ -687,6 +748,7 @@ impl ContainerOptionsDocument {
         let (mut ipc, mut shm_size): (Option<String>, Option<String>) = (None, None);
         let mut pasta: Option<String> = None;
         let mut generation: Option<String> = None;
+        let (mut cdi_devices, mut cdi_env): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         let mut health = HealthRecords::default();
         let mut health_cmd_bytes: usize = 0;
         // 全体の上限があるため、レコード数は `new` の件数検査と合わせて有限。
@@ -731,6 +793,8 @@ impl ContainerOptionsDocument {
                     MAX_DURATION_TEXT_BYTES
                 }
                 "health-retries" => HEALTH_RETRIES_RECORD_MAX,
+                "cdi-device" => CDI_DEVICE_RECORD_MAX,
+                "cdi-env" => ENV_MAX_ENTRY_BYTES,
                 "gen" => GENERATION_MAX,
                 _ => return Err(invalid("options record has an unknown kind")),
             };
@@ -765,6 +829,8 @@ impl ContainerOptionsDocument {
                 "add-host" => add_hosts.push(text),
                 "dns" => dns.push(text),
                 "publish" => publish.push(text),
+                "cdi-device" => cdi_devices.push(text),
+                "cdi-env" => cdi_env.push(text),
                 "network" => {
                     if network.replace(text).is_some() {
                         return Err(invalid("an options record is duplicated"));
@@ -820,6 +886,8 @@ impl ContainerOptionsDocument {
                 || dns.len() > MAX_DNS_SERVERS
                 || publish.len() > MAX_PORT_PUBLISHES
                 || health.cmd.len() > MAX_COMMAND_ARGS
+                || cdi_devices.len() > CDI_DEVICE_MAX_RECORDS
+                || cdi_env.len() > CDI_ENV_MAX_RECORDS
             {
                 return Err(invalid("too many options records"));
             }
@@ -835,7 +903,8 @@ impl ContainerOptionsDocument {
             .with_network(network, add_hosts, dns)?
             .with_pasta(pasta)?
             .with_publish(publish)?
-            .with_health_records(health)?;
+            .with_health_records(health)?
+            .with_cdi(cdi_devices, cdi_env)?;
         match generation {
             Some(g) => doc.with_generation(g),
             None => Ok(doc),
@@ -906,6 +975,45 @@ impl HealthRecords {
         HealthcheckSchedule::from_definition(&def)?;
         Ok(Some(def))
     }
+}
+
+/// `cdi-device`・`cdi-env` の件数・長さ・形・重複を検証する([`ContainerOptionsDocument::with_cdi`] の規則)。
+fn check_cdi_records(devices: &[String], env: &[String]) -> Result<(), TraitError> {
+    if devices.len() > CDI_DEVICE_MAX_RECORDS || env.len() > CDI_ENV_MAX_RECORDS {
+        return Err(invalid("too many cdi records"));
+    }
+    if devices.iter().any(|d| !is_cdi_name_shape(d)) {
+        return Err(invalid("a cdi-device record is invalid"));
+    }
+    if devices
+        .iter()
+        .enumerate()
+        .any(|(i, d)| devices.get(..i).is_some_and(|seen| seen.contains(d)))
+    {
+        return Err(invalid("an options record is duplicated"));
+    }
+    if env.iter().map(String::len).sum::<usize>() > CDI_ENV_MAX_TOTAL_BYTES {
+        return Err(invalid("an options record is too long"));
+    }
+    if env.iter().any(|e| EnvVar::parse(e).is_err()) {
+        return Err(invalid("a cdi-env record is invalid"));
+    }
+    if devices.is_empty() && !env.is_empty() {
+        return Err(invalid("a cdi-env record requires a cdi-device record"));
+    }
+    Ok(())
+}
+
+/// CDI の完全修飾名の形(`<vendor>/<class>=<name>`。空白・制御文字・非 ASCII を含まない)。
+fn is_cdi_name_shape(name: &str) -> bool {
+    let shaped = name
+        .split_once('/')
+        .and_then(|(vendor, rest)| {
+            rest.split_once('=')
+                .map(|(class, dev)| (vendor, class, dev))
+        })
+        .is_some_and(|(v, c, d)| !v.is_empty() && !c.is_empty() && !d.is_empty());
+    shaped && name.len() <= CDI_DEVICE_RECORD_MAX && name.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// `<kind> <len>` を分ける。`len` は数字だけ・先頭 0 不可(`0` 自体は可)・桁数上限つき。
@@ -1872,5 +1980,188 @@ tmpfs 14\n/run:rw,noexec\n";
             .with_healthcheck(&raw)
             .expect("health");
         assert!(!format!("{d:?}").contains("secret-token-xyz"));
+    }
+
+    fn cdi_doc() -> ContainerOptionsDocument {
+        ContainerOptionsDocument::default()
+            .with_cdi(
+                vec!["example.com/gpu=0".into(), "example.com/gpu=1".into()],
+                vec!["GPU_VISIBLE=0,1".into()],
+            )
+            .expect("cdi")
+    }
+
+    /// GPU-2・#2774: `cdi-device`・`cdi-env` は符号化の具体値・往復・変換後の値が一致し、空の文書ではなくなる。
+    #[test]
+    fn gpu2_2774_cdi_records_round_trip() {
+        let d = cdi_doc();
+        assert!(!d.is_empty());
+        assert_eq!(
+            d.encode(),
+            b"FCOPT1\ncdi-device 17\nexample.com/gpu=0\ncdi-device 17\nexample.com/gpu=1\n\
+              cdi-env 15\nGPU_VISIBLE=0,1\n"
+                .to_vec()
+        );
+        let back = ContainerOptionsDocument::decode(&d.encode()).expect("decode");
+        assert_eq!(back, d);
+        assert_eq!(
+            back.cdi_devices(),
+            ["example.com/gpu=0", "example.com/gpu=1"]
+        );
+        assert_eq!(back.cdi_env(), ["GPU_VISIBLE=0,1"]);
+        let options = back.to_container_options().expect("options");
+        assert_eq!(
+            options.cdi_devices(),
+            ["example.com/gpu=0", "example.com/gpu=1"]
+        );
+        assert_eq!(options.cdi_env().entries(), ["GPU_VISIBLE=0,1"]);
+        // 名前だけ(env の無い spec)も置ける。
+        let names_only = ContainerOptionsDocument::default()
+            .with_cdi(vec!["example.com/gpu=all".into()], Vec::new())
+            .expect("names only");
+        assert_eq!(
+            ContainerOptionsDocument::decode(&names_only.encode()).expect("decode"),
+            names_only
+        );
+    }
+
+    /// GPU-2・A09・#2774: 形の違う名前・重複・件数と長さの超過・env の形式違反・名前の無い env を、構築と復号の両方で
+    /// 固定文言の `InvalidArgument` で拒否する(名前・値を含まない)。
+    #[test]
+    fn gpu2_2774_cdi_records_reject_malformed() {
+        let long = format!("v/c={}", "a".repeat(CDI_DEVICE_RECORD_MAX - 3));
+        let many: Vec<String> = (0..=CDI_DEVICE_MAX_RECORDS)
+            .map(|i| format!("v/c={i}"))
+            .collect();
+        let many_env: Vec<String> = (0..=CDI_ENV_MAX_RECORDS)
+            .map(|i| format!("K{i}=v"))
+            .collect();
+        let big_env: Vec<String> = (0..CDI_ENV_MAX_RECORDS)
+            .map(|i| format!("K{i}={}", "v".repeat(300)))
+            .collect();
+        let cases: [(Vec<String>, Vec<String>, &str); 13] = [
+            (
+                vec!["gpu=0".into()],
+                vec![],
+                "a cdi-device record is invalid",
+            ),
+            (vec!["v/c".into()], vec![], "a cdi-device record is invalid"),
+            (
+                vec!["/c=0".into()],
+                vec![],
+                "a cdi-device record is invalid",
+            ),
+            (
+                vec!["v/=0".into()],
+                vec![],
+                "a cdi-device record is invalid",
+            ),
+            (
+                vec!["v/c=".into()],
+                vec![],
+                "a cdi-device record is invalid",
+            ),
+            (
+                vec!["v/c=a b".into()],
+                vec![],
+                "a cdi-device record is invalid",
+            ),
+            (
+                vec!["v/c=ü".into()],
+                vec![],
+                "a cdi-device record is invalid",
+            ),
+            (vec![long], vec![], "a cdi-device record is invalid"),
+            (
+                vec!["v/c=0".into(), "v/c=0".into()],
+                vec![],
+                "an options record is duplicated",
+            ),
+            (many, vec![], "too many cdi records"),
+            (vec!["v/c=0".into()], many_env, "too many cdi records"),
+            (
+                vec!["v/c=0".into()],
+                big_env,
+                "an options record is too long",
+            ),
+            (
+                vec![],
+                vec!["K=v".into()],
+                "a cdi-env record requires a cdi-device record",
+            ),
+        ];
+        for (devices, env, message) in cases {
+            let e = ContainerOptionsDocument::default()
+                .with_cdi(devices.clone(), env)
+                .unwrap_err();
+            assert_eq!(e.code(), ErrorCode::InvalidArgument, "{devices:?}");
+            assert_eq!(e.message(), message, "{devices:?}");
+        }
+        for env in ["NOEQ", "=v", "K=a\0b"] {
+            let e = ContainerOptionsDocument::default()
+                .with_cdi(vec!["v/c=0".into()], vec![env.into()])
+                .unwrap_err();
+            assert_eq!(e.message(), "a cdi-env record is invalid");
+        }
+        // 復号も同じ関門を通る。
+        let bad: [&[u8]; 3] = [
+            b"FCOPT1\ncdi-device 5\ngpu=0\n",
+            b"FCOPT1\ncdi-device 5\nv/c=0\ncdi-device 5\nv/c=0\n",
+            b"FCOPT1\ncdi-env 3\nK=v\n",
+        ];
+        for b in bad {
+            assert_eq!(decode_err(b).code(), ErrorCode::InvalidArgument);
+        }
+        let mut too_long = b"FCOPT1\ncdi-device 257\n".to_vec();
+        too_long.extend_from_slice(format!("v/c={}\n", "a".repeat(253)).as_bytes());
+        assert_eq!(
+            decode_err(&too_long).message(),
+            "an options record is too long"
+        );
+    }
+
+    /// GPU-2・A09・#2774: `Debug` は CDI の env の値を出さず件数だけを出す。上限いっぱいの CDI の記録も、
+    /// 作成世代を足して読み取りの上限に収まり往復する。
+    #[test]
+    fn gpu2_2774_cdi_debug_redacts_env_and_fits_the_size_limit() {
+        let d = ContainerOptionsDocument::default()
+            .with_cdi(vec!["v/c=0".into()], vec!["TOKEN=secret-value-xyz".into()])
+            .expect("cdi");
+        let debug = format!("{d:?}");
+        assert!(!debug.contains("secret-value-xyz"), "{debug}");
+        assert!(debug.contains("cdi_env_count: 1"), "{debug}");
+
+        let devices: Vec<String> = (0..CDI_DEVICE_MAX_RECORDS)
+            .map(|i| format!("v/c={i:0>width$}", width = CDI_DEVICE_RECORD_MAX - 4))
+            .collect();
+        let per = CDI_ENV_MAX_TOTAL_BYTES / CDI_ENV_MAX_RECORDS;
+        let env: Vec<String> = (0..CDI_ENV_MAX_RECORDS)
+            .map(|i| format!("K{i:0>4}={}", "v".repeat(per - 6)))
+            .collect();
+        assert_eq!(
+            env.iter().map(String::len).sum::<usize>(),
+            CDI_ENV_MAX_TOTAL_BYTES
+        );
+        let full = ContainerOptionsDocument::default()
+            .with_cdi(devices, env)
+            .expect("full cdi")
+            .with_generation("g1".into())
+            .expect("generation");
+        assert!(full.encode().len() <= OPTIONS_DOC_MAX_BYTES);
+        assert_eq!(
+            ContainerOptionsDocument::decode(&full.encode()).expect("decode"),
+            full
+        );
+    }
+
+    /// GPU-2・#2774: 文書の上限は gpu の要求の上限を超えない(超えると create で書けても start の解決が拒否する)。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu2_2774_cdi_limits_fit_gpu_limits() {
+        use fandhe_container_gpu::cdi_edits::{
+            CDI_EDITS_MAX_DEVICE_NAME_BYTES, CDI_EDITS_MAX_REQUESTED_DEVICES,
+        };
+        const { assert!(CDI_DEVICE_MAX_RECORDS <= CDI_EDITS_MAX_REQUESTED_DEVICES) };
+        assert_eq!(CDI_DEVICE_RECORD_MAX, CDI_EDITS_MAX_DEVICE_NAME_BYTES);
     }
 }

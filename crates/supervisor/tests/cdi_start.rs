@@ -261,3 +261,28 @@ fn gpu2_core5_2774_nodes_overlapping_tmpfs_are_rejected() {
     let apart = with_tmpfs("/dev/fc-other").expect("apart");
     assert!(format!("{apart:?}").contains("cdi_device_node_count: 2"));
 }
+
+/// GPU-2・SUP-12・A09・#2774: create の時点で記録した env と解決し直した env が件数・順・値まで同じなら通り、
+/// 違えば固定文言の `FailedPrecondition`（キー・値を含まない）。
+#[test]
+fn gpu2_sup12_2774_recorded_env_must_match() {
+    let spec = format!("{CHAR_NODES}      env: [GPU_VISIBLE=0, GPU_MODE=cdi]\n");
+    let plan = CdiStartPlan::from_edits(&edits(&spec)).unwrap();
+    let rec = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    plan.check_recorded_env(&rec(&["GPU_VISIBLE=0", "GPU_MODE=cdi"]))
+        .expect("same env");
+    for recorded in [
+        rec(&["GPU_MODE=cdi", "GPU_VISIBLE=0"]),
+        rec(&["GPU_VISIBLE=0"]),
+        rec(&["GPU_VISIBLE=0", "GPU_MODE=cdi", "EXTRA=1"]),
+        rec(&["GPU_VISIBLE=1", "GPU_MODE=cdi"]),
+        rec(&[]),
+    ] {
+        let err = plan.check_recorded_env(&recorded).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{recorded:?}");
+        assert_eq!(
+            err.message(),
+            "CDI env differs from the one recorded at create"
+        );
+    }
+}

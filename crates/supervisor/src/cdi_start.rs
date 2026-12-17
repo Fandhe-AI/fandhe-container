@@ -7,8 +7,8 @@
 //! - 適用済み: device cgroup の追加規則（[`CdiStartPlan::apply_to_cgroup_plan`]。rootless では core が付けない）と、
 //!   rootless のノードの bind の要求・env（[`CdiStartPlan::apply_to_launch_options`]。ノードの照合は core の init が
 //!   pivot 前に行う。env は利用者の `--env` が同じキーを上書きする）
-//! - 未配線（REPAIR-3）: 名前の入力（`FCOPT1`・CRI の `cdi_devices`）・mounts は #2774 の後続。
-//!   それまで起動の経路から本モジュールを呼ぶ箇所は無い
+//! - 呼び出し元: start の `ProductionStartDeps`（起動オプション文書の `cdi-device` の名前を解決し、cgroup の計画と
+//!   launcher の起動オプションへ載せる）。文書の書き手（CRI の `cdi_devices`）と mounts は #2774 の後続（REPAIR-3）
 //! - 未対応の edits（mounts・hooks・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
 //!   （要求したものを黙って落として起動しない。fail-closed。hooks はホストのプログラムを動かすため受け付けない）
 //!
@@ -105,6 +105,22 @@ impl CdiStartPlan {
     /// OCI 既定に足す device cgroup の規則。
     pub fn device_rules(&self) -> &[DeviceRule] {
         &self.device_rules
+    }
+
+    /// create の時点で記録した CDI の env と、解決し直した env が同じかを確かめる（GPU-2・SUP-12）。
+    ///
+    /// 記録した env は exec・healthcheck へも渡す前提のため（配線は #2774 の後続）、spec が create の後に
+    /// 書き換わって食い違ったまま起動すると launch と exec の env が揃わない。
+    /// - エラー: 件数・順・値のどれかが違えば `FailedPrecondition`（固定文言。キー・値を含まない。A09）
+    pub fn check_recorded_env(&self, recorded: &[String]) -> Result<(), TraitError> {
+        if self.env.iter().eq(recorded.iter()) {
+            Ok(())
+        } else {
+            Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "CDI env differs from the one recorded at create",
+            ))
+        }
     }
 
     /// cgroup の制限の計画に device cgroup の追加規則を載せる（GPU-4）。`plan` の既存の追加規則は置き換える。

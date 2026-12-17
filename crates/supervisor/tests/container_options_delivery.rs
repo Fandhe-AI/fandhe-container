@@ -238,3 +238,31 @@ fn net6_delivery_named_network_maps_to_attachable_on_linux() {
     #[cfg(not(target_os = "linux"))]
     assert_eq!(got.unwrap_err().code(), ErrorCode::Unimplemented);
 }
+
+/// GPU-2・SUP-12・#2774: 文書の `cdi-device`・`cdi-env` は保存・読み取り・世代照合を通って、start が解決する
+/// 名前と照合する env として `ContainerOptions` に届く（launch の env には混ぜない。exec との配線は後続）。
+#[test]
+fn gpu2_sup12_2774_delivery_cdi_records_reach_container_options() {
+    let t = TmpDir::new();
+    let id = ContainerId::new("gpu").unwrap();
+    let rec = record(t.path(), &id, Some("g1"));
+    let names = vec![
+        "example.com/gpu=0".to_owned(),
+        "example.com/gpu=1".to_owned(),
+    ];
+    let env = vec!["GPU_VISIBLE=0,1".to_owned()];
+    let d = doc(Some("g1"))
+        .with_cdi(names.clone(), env.clone())
+        .unwrap();
+    write_new(t.path(), &id, &d).unwrap();
+    let picked = select_document(read(t.path(), &id).unwrap(), Some("g1"))
+        .unwrap()
+        .expect("adopted");
+    let options = picked.to_container_options().unwrap();
+    assert_eq!(options.cdi_devices(), names.as_slice());
+    assert_eq!(options.cdi_env().entries(), env.as_slice());
+    assert_eq!(
+        launch_env_for(t.path(), &rec).unwrap(),
+        vec!["TOKEN=dummy-value".to_owned()]
+    );
+}

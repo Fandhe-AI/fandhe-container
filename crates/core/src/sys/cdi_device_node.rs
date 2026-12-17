@@ -15,15 +15,15 @@ const MAX_DEPTH: usize = 8;
 
 /// CDI の `type`。rootless では [`CdiNodeKind::Char`]（`c`・`u`）だけを受ける（Q2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CdiNodeKind {
+pub enum CdiNodeKind {
     Char,
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "exec-test-support")),
         expect(dead_code, reason = "拒否する種別。gpu からの変換（#5548）まで未構築")
     )]
     Block,
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "exec-test-support")),
         expect(dead_code, reason = "拒否する種別。gpu からの変換（#5548）まで未構築")
     )]
     Fifo,
@@ -31,16 +31,16 @@ pub(crate) enum CdiNodeKind {
 
 /// [`CdiDeviceNodeRequest::new`] の入力（gpu の `resolve_device_nodes` を通った値。省略された `hostPath` は `path` を渡す）。
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CdiDeviceNodeSpec<'a> {
-    pub(crate) path: &'a str,
-    pub(crate) host_path: &'a str,
-    pub(crate) kind: CdiNodeKind,
-    pub(crate) major: u32,
-    pub(crate) minor: u32,
-    pub(crate) file_mode: Option<u32>,
-    pub(crate) uid: Option<u32>,
-    pub(crate) gid: Option<u32>,
-    pub(crate) permissions: Option<&'a str>,
+pub struct CdiDeviceNodeSpec<'a> {
+    pub path: &'a str,
+    pub host_path: &'a str,
+    pub kind: CdiNodeKind,
+    pub major: u32,
+    pub minor: u32,
+    pub file_mode: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub permissions: Option<&'a str>,
 }
 
 /// 検証済みのノードの要求。[`CdiDeviceNodeRequest::new`] だけが作る。
@@ -56,7 +56,7 @@ pub(crate) struct CdiDeviceNodeRequest {
 
 /// 要求の検証と照合の拒否理由（照合した実値を持つ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CdiDeviceNodeError {
+pub enum CdiDeviceNodeError {
     /// 文字デバイス以外の要求（Q2）。
     NotCharKind,
     /// `permissions` が `r`・`w`・`m` 以外を含む、空、または `r` か `w` を欠く（Q4）。
@@ -96,7 +96,7 @@ pub(crate) enum CdiDeviceNodeError {
 impl CdiDeviceNodeRequest {
     /// 種別・`permissions`・2 つのパスを検証する。major/minor の範囲はホストの `rdev` との照合で決まる。
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "exec-test-support")),
         expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
     )]
     pub(crate) fn new(spec: &CdiDeviceNodeSpec<'_>) -> Result<Self, CdiDeviceNodeError> {
@@ -126,7 +126,7 @@ impl CdiDeviceNodeRequest {
 
     /// コンテナ内のパス（`/dev/` 配下）。検証済みのため違反記録に載せてよい（Q6）。
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "exec-test-support")),
         expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
     )]
     pub(crate) fn path(&self) -> &str {
@@ -159,9 +159,36 @@ struct NodeMeta {
     gid: u32,
 }
 
+impl From<&std::fs::Metadata> for NodeMeta {
+    fn from(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        Self {
+            is_char: m.file_type().is_char_device(),
+            mode: m.mode(),
+            rdev: m.rdev(),
+            uid: m.uid(),
+            gid: m.gid(),
+        }
+    }
+}
+
+/// 結合試験 `tests/cdi_device_node_request.rs` 専用の入口（CORE-6・SEC-5。通常の利用者は呼ばない）。
+/// `spec` を検証し、`node`（`symlink_metadata` の値）と mount ID を照合する。通れば検証済みのコンテナ側パスを返す。
+#[cfg(feature = "exec-test-support")]
+pub fn check_cdi_device_node_for_test(
+    spec: &CdiDeviceNodeSpec<'_>,
+    node: &std::fs::Metadata,
+    node_mnt: u64,
+    dev_mnt: u64,
+) -> Result<String, CdiDeviceNodeError> {
+    let req = CdiDeviceNodeRequest::new(spec)?;
+    check_node(&NodeMeta::from(node), node_mnt, &req, dev_mnt)?;
+    Ok(req.path().to_owned())
+}
+
 /// `fstat` の値 `m` とノードの mount ID `actual_mnt` を、要求とホストの `/dev` の mount ID `expected_mnt` に照合する。
 #[cfg_attr(
-    not(test),
+    not(any(test, feature = "exec-test-support")),
     expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
 )]
 fn check_node(

@@ -140,6 +140,13 @@ mod violation;
 #[cfg(test)]
 mod violation_scan;
 
+/// 結合試験 `tests/cdi_device_node_request.rs` 専用の再公開（CORE-6・SEC-5。通常の利用者は呼ばない。詳細は定義側）。
+/// `exec-test-support` feature を付けたビルドにだけ存在する。
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub use crate::sys::cdi_device_node::{
+    CdiDeviceNodeError, CdiDeviceNodeSpec, CdiNodeKind, check_cdi_device_node_for_test,
+};
 /// 結合試験専用の再公開（TASK-29 追補。通常の利用者は呼ばない。詳細は定義側）。
 /// `exec-test-support` feature を付けたビルドにだけ存在する。
 #[cfg(feature = "exec-test-support")]

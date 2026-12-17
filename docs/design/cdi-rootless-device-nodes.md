@@ -15,7 +15,7 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 
 | 項目 | 場所と識別子 |
 | ---- | ------------ |
-| gpu の mknod | `crates/gpu/src/cdi_apply/device_nodes.rs` の `create_device_nodes`。`EPERM` は `PermissionDenied` のまま返す。rootless の振り分けは `crates/gpu/src/cdi_apply/supply.rs` の `device_node_supply`（#5549。起動オプションへは supervisor の `CdiStartPlan::apply_to_launch_options` が載せる。名前の入力は未接続・#2774） |
+| gpu の mknod | `crates/gpu/src/cdi_apply/device_nodes.rs` の `create_device_nodes`。`EPERM` は `PermissionDenied` のまま返す。rootless の振り分けは `crates/gpu/src/cdi_apply/supply.rs` の `device_node_supply`（#5549。起動オプションへは supervisor の `CdiStartPlan::apply_to_launch_options` が載せる。名前の入力は CRI の `cdi_devices`・#2774） |
 | core の固定 6 種 | `crates/core/src/sys.rs` の `HostDeviceNode`（列挙子 6 つの固定表）・`verify_device_node_fd`（`rdev == makedev(固定表の値)` のみ照合）・`VerifiedDeviceNodeFd`・`open_tree_clone` |
 | core の供給方式の選択 | `crates/core/src/exec/devices.rs` の `DeviceSupply::BindFromHost`（`DevptsGidSource::Rootless` の申告で決まる）・`bind_host_devices`・`bind_one`・`roll_back_dev` |
 | gpu から core への受け渡し | gpu の `device_node_supply` が同じ申告で `DeviceNodeSupply::BindFromHost`（core の `CdiDeviceNodeSpec` の列）を返し、呼び出し側がそれを core の `create_default_devices_with_cdi` と同じ規則の検証（`LaunchOptions::with_cdi_device_nodes`）へ渡す（#5549・#2774） |

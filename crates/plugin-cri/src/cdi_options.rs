@@ -4,8 +4,8 @@
 //! 解決し直して記録した env と照合する（`CdiStartPlan::resolve_for_start`）。書けなければ core の create に入らない
 //! （要求したデバイスを黙って落とさない。fail-closed）。
 //!
-//! 未接続の準備実装（REPAIR-3）: cri はまだこの注釈を付けない。CreateContainer の `cdi_devices` は bundle 変換で
-//! `Unimplemented` のまま拒否され、この経路には届かない（fail-closed）。配線は後続の PR で行う。
+//! 注釈は cri の CreateContainer が検証済みの `cdi_devices` から付ける（利用者の annotations の同じキーは cri が拒否する）。
+//! ここでも値を信頼せず、文書の上限と形で検証し直す。
 
 use std::path::Path;
 use std::time::{Duration, Instant};

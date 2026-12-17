@@ -25,9 +25,10 @@
 //!   containerd より厳しい側を保つ（#2812 のオーナー判断・案 A）。propagation の BIDIRECTIONAL・未知の値は `UNIMPLEMENTED`
 //! - 実効 uid が 0 のコンテナにはイメージ由来の補助グループを付けない（CORE-6）。sysctls は IPC 系だけ受け、`net.*` は ipc と network が
 //!   どちらも `POD` の構成だけ（network が `NODE` は `INVALID_ARGUMENT`、それ以外は `UNIMPLEMENTED`。NET-3・SEC-1）
-//! - `cgroup_parent`・`devices`・`cdi_devices` はオーナー判断待ちで `UNIMPLEMENTED`（`docs/design/cri-cgroup-parent.md`・CORE-4・GPU-1）
+//! - `cgroup_parent`・`devices` はオーナー判断待ちで `UNIMPLEMENTED`（`docs/design/cri-cgroup-parent.md`・CORE-4・GPU-1）。
+//!   `cdi_devices` は検証して受け入れ、予約注釈（`CRI_CDI_DEVICES_ANNOTATION`）の利用者の指定は `INVALID_ARGUMENT`（GPU-2）
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 
 use serde::Serialize;
@@ -42,10 +43,14 @@ use fandhe_container_core::traits::ContainerLogPath;
 use fandhe_container_core::traits::ErrorCode;
 
 use super::resolv_conf;
+use crate::adapter::{
+    CRI_CDI_DEVICE_NAME_MAX, CRI_CDI_DEVICES_ANNOTATION, CRI_CDI_DEVICES_MAX,
+    CRI_IMAGE_ID_ANNOTATION,
+};
 use crate::error::{CriError, CriErrorCode};
 use crate::runtime::v1::{
-    ContainerConfig, Int64Value, LinuxContainerResources, Mount, MountPropagation, NamespaceMode,
-    NamespaceOption, PodSandboxConfig, SecurityProfile, SupplementalGroupsPolicy,
+    CdiDevice, ContainerConfig, Int64Value, LinuxContainerResources, Mount, MountPropagation,
+    NamespaceMode, NamespaceOption, PodSandboxConfig, SecurityProfile, SupplementalGroupsPolicy,
     security_profile::ProfileType,
 };
 
@@ -659,6 +664,29 @@ fn unsupported(field: &'static str) -> CriError {
 
 fn invalid(field: &'static str) -> CriError {
     CriError::invalid_argument(format!("{field} is invalid"))
+}
+
+/// `cdi_devices` を検証する（GPU-2・CRI-2・SEC-1）。上限は supervisor の起動オプション文書と同じ（外からの入力の入口）。
+///
+/// 名前は `<vendor>/<class>=<name>` の ASCII 図形文字で、予約注釈の区切りの `,` を含まない。違反は値を含めない
+/// `INVALID_ARGUMENT`（件数・長さ・形・重複のどれでも同じ文言）。
+fn check_cdi_devices(devices: &[CdiDevice]) -> Result<(), CriError> {
+    if devices.len() > CRI_CDI_DEVICES_MAX {
+        return Err(invalid("cdi_devices"));
+    }
+    let mut seen = HashSet::new();
+    for name in devices.iter().map(|d| d.name.as_str()) {
+        let shaped = name.split_once('/').is_some_and(|(vendor, rest)| {
+            rest.split_once('=').is_some_and(|(class, dev)| {
+                !vendor.is_empty() && !class.is_empty() && !dev.is_empty()
+            })
+        });
+        let chars_ok = name.bytes().all(|b| b.is_ascii_graphic() && b != b',');
+        if !shaped || !chars_ok || name.len() > CRI_CDI_DEVICE_NAME_MAX || !seen.insert(name) {
+            return Err(invalid("cdi_devices"));
+        }
+    }
+    Ok(())
 }
 
 /// `additionalGids` 1 件あたりの JSON の大きさの見積もり（10 桁 + 区切り）。
@@ -1512,14 +1540,17 @@ fn build_inner(
     // tty は `process.terminal` へ写し、stdin / stdin_once は OCI に欄が無いため config.json には出さない
     // （記録に残り、StartContainer が `StdinMode` で supervisor へ運ぶ。#4076）。attach 時の整合検査は
     // `runtime_service::attach_impl`（D7。#4078）が担う。
-    // devices・cdi_devices は core の `linux.devices` の適用・device cgroup の許可リスト・gpu の CDI 適用が揃うまで
-    // 拒否する。受けて値を捨てると、要求したデバイスが黙って無いコンテナが起動するため（一般デバイスは GPU-9 が
-    // 検討中）。docs/design/cri-devices-cdi.md・#2673（CRI-2・GPU-1）。
+    // devices は拒否する。受けて値を捨てると、要求したデバイスが黙って無いコンテナが起動するため（一般デバイスは
+    // GPU-9 が検討中）。cdi_devices は検証して実行層へ予約注釈で渡す。docs/design/cri-devices-cdi.md（CRI-2・GPU-1・GPU-2）。
     if !container.devices.is_empty() {
         return Err(unsupported("devices"));
     }
-    if !container.cdi_devices.is_empty() {
-        return Err(unsupported("cdi_devices"));
+    check_cdi_devices(&container.cdi_devices)?;
+    if [CRI_IMAGE_ID_ANNOTATION, CRI_CDI_DEVICES_ANNOTATION]
+        .iter()
+        .any(|k| container.annotations.contains_key(*k))
+    {
+        return Err(invalid("annotations"));
     }
     // stop_signal は config.json に出さない（OCI の config に欄が無い）。停止時に StopRequest で運ぶため、
     // ここでは値域だけを検証する（未知の値は INVALID_ARGUMENT。CRI-2・#2668）。

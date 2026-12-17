@@ -383,7 +383,7 @@ pub struct CdiDeviceNodeOutcome {
 /// CDI の `deviceNodes` の件数の上限（要求の検証の前に確かめ、無制限の確保を防ぐ）。
 const MAX_CDI_NODES: usize = 128;
 
-/// CDI のノードの宛先に使えない `dev` 直下の名前のうち、固定表に無いもの（devpts と、後の段が載せる宛先）。
+/// CDI のノードの宛先の先頭の要素に使えない `dev` 直下の名前のうち、固定表に無いもの（devpts と、後の段が載せる宛先）。
 const RESERVED_DEV_NAMES: [&str; 5] = ["ptmx", "pts", "shm", "mqueue", "console"];
 
 /// マウントのルートを指す fd の識別情報（`st_dev`・`st_ino`）。tmpfs は instance ごとに別の `st_dev` を持つため、
@@ -431,9 +431,11 @@ pub fn create_default_devices(
 ///
 /// - 前提: `gid_source` が [`DevptsGidSource::Rootless`]。`cdi_nodes` は gpu の `resolve_device_nodes` を通った値
 /// - 順序: 基本 6 種の bind の直後に、同じホストの `/dev` の fd で 1 件ずつ照合 → 空ファイル → 複製 → 接続 → 再確認
-/// - エラー: 要求の誤り（件数・種別・`permissions`・パス・既定の名前や要求同士の重複）は何も載せずに `InvalidArgument`、
-///   rootful は `FailedPrecondition`、`/dev` 直下でない宛先は `Unimplemented`（中間ディレクトリの作成は後続。REPAIR-3）。照合の不一致は
-///   `cdi_device_node_unexpected` の違反つき（`cdi_node_error`）。後始末は基本 6 種の bind と同じ
+/// - 宛先: `/dev` の下位ディレクトリ（`/dev/dri/card0` など）は、tmpfs のルート fd 起点で 1 要素ずつ作る
+///   （`O_NOFOLLOW` で開き直し、symlink を辿らない）。既にある名前は、この呼び出しが作ったディレクトリだけを使う
+/// - エラー: 要求の誤り（件数・種別・`permissions`・パス・先頭の要素が既定の名前・要求同士の重複や入れ子）は何も載せずに
+///   `InvalidArgument`、rootful は `FailedPrecondition`。照合の不一致は `cdi_device_node_unexpected` の違反つき
+///   （`cdi_node_error`）。後始末は bind を逆順に外し、この呼び出しが作った空ディレクトリを逆順に消す
 pub fn create_default_devices_with_cdi(
     isolation: &MountIsolation,
     prepared: &PreparedRootfs,
@@ -449,6 +451,19 @@ pub fn create_default_devices_with_cdi(
         &cdi,
     )
     .map(|(report, _)| report)
+}
+
+/// 結合試験 `tests/cdi_device_node_request.rs` 専用の入口（GPU-2・SEC-1。通常の利用者は呼ばない）。
+/// `cdi_nodes` を [`create_default_devices_with_cdi`] がマウントの前に行うのと同じ規則で検証する（何も作らない）。
+/// - 戻り値: 検証済みのコンテナ側パス（要求の順）
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub fn check_cdi_device_node_requests_for_test(
+    gid_source: DevptsGidSource<'_>,
+    cdi_nodes: &[CdiDeviceNodeSpec<'_>],
+) -> Result<Vec<String>, ExecError> {
+    let requests = cdi_requests(gid_source, cdi_nodes)?;
+    Ok(requests.iter().map(|r| r.path().to_owned()).collect())
 }
 
 /// CDI の要求を検証する（純粋関数。マウントの前に全件を確かめる）。
@@ -479,15 +494,10 @@ fn cdi_requests(
         .map(|spec| {
             let req = CdiDeviceNodeRequest::new(spec).map_err(|e| cdi_node_error(e, ""))?;
             let name = req.dev_relative_path();
-            if name.contains('/') {
-                return Err(ExecError::new(
-                    ErrorCode::Unimplemented,
-                    STAGE,
-                    "CDI device nodes below a subdirectory of /dev are not supported yet",
-                ));
-            }
-            if RESERVED_DEV_NAMES.contains(&name)
-                || reserved.clone().any(|r| r.to_bytes() == name.as_bytes())
+            // `/dev/pts/x`・`/dev/fd/x` のように、既定のエントリの下へ置く要求も拒否する。
+            let first = name.split('/').next().unwrap_or(name);
+            if RESERVED_DEV_NAMES.contains(&first)
+                || reserved.clone().any(|r| r.to_bytes() == first.as_bytes())
             {
                 return Err(ExecError::new(
                     ErrorCode::InvalidArgument,
@@ -503,6 +513,22 @@ fn cdi_requests(
                     ErrorCode::InvalidArgument,
                     STAGE,
                     format!("the CDI device node {} is requested twice", req.path()),
+                ));
+            }
+            // ノードの下に別のノードを置く要求（`/dev/a` と `/dev/a/b`）は、ディレクトリとノードが同じ名前になる。
+            let nested = |outer: &str, inner: &str| {
+                inner
+                    .strip_prefix(outer)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            };
+            if seen.iter().any(|n| nested(n, name) || nested(name, n)) {
+                return Err(ExecError::new(
+                    ErrorCode::InvalidArgument,
+                    STAGE,
+                    format!(
+                        "the CDI device node {} is nested with another CDI device node",
+                        req.path()
+                    ),
                 ));
             }
             seen.push(name.to_owned());
@@ -603,11 +629,27 @@ struct DevState {
     pts: PtsState,
     /// rootless 経路でこの呼び出しが加えたデバイスノードの bind の記録（作成順。後始末は逆順に外す。#1660）。
     binds: Vec<BoundNode>,
+    /// CDI のノードの宛先のためにこの呼び出しが作ったディレクトリ（作成順。後始末は bind を外した後に逆順に消す）。
+    dirs: Vec<CreatedDir>,
+}
+
+/// CDI のノードの宛先のためにこの呼び出しの `mkdirat` が作った 1 ディレクトリ（[`roll_back_dev`] が使う。GPU-2）。
+struct CreatedDir {
+    /// `dev` からの相対パス（検証済みの CDI のパスの先頭部分。後続の要求が同じディレクトリを使うための照合に使う）。
+    path: String,
+    /// 親の [`DevState::dirs`] の添字（`None` は `/dev` の tmpfs のルート）。
+    parent: Option<usize>,
+    /// 親の中の名前（1 要素）。
+    name: CString,
+    /// 作成直後に `O_PATH|O_DIRECTORY|O_NOFOLLOW` で開いた fd。子の作成の起点と、後始末の同一 inode の照合に使う。
+    fd: OwnedFd,
 }
 
 /// rootless 経路の 1 ノードの bind でこの呼び出しが加えた変更の記録（失敗時の [`roll_back_dev`] が使う。#1660）。
 struct BoundNode {
-    /// `dev` 直下の名前（基本 6 種の固定表の名前か、検証済みの CDI のノードの名前）。
+    /// 置いたディレクトリ（[`DevState::dirs`] の添字。`None` は `/dev` の tmpfs のルート）。
+    dir: Option<usize>,
+    /// ディレクトリの中の名前（基本 6 種の固定表の名前か、検証済みの CDI のノードの末端の名前）。
     name: CString,
     /// この呼び出しの `O_EXCL` 作成が成功して得た空ファイルを指す fd（作成直後に保持する）。後始末で名前が今も
     /// 同じ inode を指すか（dev・ino）を確かめる識別情報として使う（差し替え対策）。
@@ -673,6 +715,7 @@ fn create_default_devices_at_with_null(
         mounted: None,
         pts: PtsState::default(),
         binds: Vec::new(),
+        dirs: Vec::new(),
     };
     let gid = devpts_gid(gid_source);
     let supply = device_supply(gid_source);
@@ -746,7 +789,7 @@ fn populate_dev(
             }
         }
         DeviceSupply::BindFromHost => {
-            cdi_nodes = bind_host_devices(mount, cdi, &mut state.binds)?;
+            cdi_nodes = bind_host_devices(mount, cdi, &mut state.binds, &mut state.dirs)?;
             for d in &DEFAULT_DEVICES {
                 nodes.push(node_outcome(d, DeviceNodeStatus::BoundFromHost));
             }
@@ -854,6 +897,7 @@ fn bind_host_devices(
     mount: BorrowedFd<'_>,
     cdi: &[CdiDeviceNodeRequest],
     binds: &mut Vec<BoundNode>,
+    dirs: &mut Vec<CreatedDir>,
 ) -> Result<Vec<CdiDeviceNodeOutcome>, ExecError> {
     let host_dev =
         open_host_dev_syscall().map_err(|e| ExecError::from_sys(e, STAGE, "open(host /dev)"))?;
@@ -861,7 +905,7 @@ fn bind_host_devices(
         bind_one(host_dev.as_fd(), mount, d, binds)?;
     }
     cdi.iter()
-        .map(|req| bind_cdi_node(host_dev.as_fd(), mount, req, binds))
+        .map(|req| bind_cdi_node(host_dev.as_fd(), mount, req, binds, dirs))
         .collect()
 }
 
@@ -877,31 +921,49 @@ fn bind_one(
     let host_fd = open_host_node_syscall(host_dev, d)
         .map_err(|e| ExecError::from_sys(e, STAGE, &format!("openat(host /dev/{name})")))?;
     let verified = verify_host_node(host_fd, d).map_err(|e| host_node_error(e, d))?;
-    attach_bind(mount, d.name, (d.major, d.minor), binds, || {
+    let at = BindAt {
+        dir: mount,
+        dir_index: None,
+        name: d.name,
+        shown: &name,
+    };
+    attach_bind(at, (d.major, d.minor), binds, || {
         open_tree_syscall(&verified, d.name)
     })
 }
 
-/// CDI の 1 ノードの bind: ホストの `/dev` の fd 起点で辿って照合（Q2〜Q5）→ [`attach_bind`]。
-/// 照合した fd を複製し、パスを開き直さない。
+/// CDI の 1 ノードの bind: ホストの `/dev` の fd 起点で辿って照合（Q2〜Q5）→ 宛先の親ディレクトリ
+/// （[`ensure_cdi_dirs`]）→ [`attach_bind`]。照合した fd を複製し、パスを開き直さない。
 fn bind_cdi_node(
     host_dev: BorrowedFd<'_>,
     mount: BorrowedFd<'_>,
     req: &CdiDeviceNodeRequest,
     binds: &mut Vec<BoundNode>,
+    dirs: &mut Vec<CreatedDir>,
 ) -> Result<CdiDeviceNodeOutcome, ExecError> {
     let verified =
         verify_cdi_host_node(host_dev, req).map_err(|e| cdi_node_error(e, req.path()))?;
-    // 字句検証で印字可能な ASCII に限っているため NUL は含まない。
-    let name = CString::new(req.dev_relative_path()).map_err(|_| {
-        ExecError::new(
-            ErrorCode::Internal,
-            STAGE,
-            "the CDI device node name has a NUL",
-        )
-    })?;
+    let rel = req.dev_relative_path();
+    let (dir_index, leaf) = ensure_cdi_dirs(mount, rel, dirs)?;
+    let name = cdi_name(leaf)?;
+    let dir = match dir_index {
+        Some(i) => dirs.get(i).map(|d| d.fd.as_fd()).ok_or_else(|| {
+            ExecError::new(
+                ErrorCode::Internal,
+                STAGE,
+                "the CDI directory record is missing",
+            )
+        })?,
+        None => mount,
+    };
     let (major, minor) = req.device_number();
-    attach_bind(mount, &name, (major, minor), binds, || {
+    let at = BindAt {
+        dir,
+        dir_index,
+        name: &name,
+        shown: rel,
+    };
+    attach_bind(at, (major, minor), binds, || {
         open_tree_cdi_syscall(&verified, &name)
     })?;
     Ok(CdiDeviceNodeOutcome {
@@ -912,18 +974,137 @@ fn bind_cdi_node(
     })
 }
 
+/// 字句検証済みの要素を `CString` にする（印字可能な ASCII に限っているため NUL は含まない）。
+fn cdi_name(component: &str) -> Result<CString, ExecError> {
+    CString::new(component).map_err(|_| {
+        ExecError::new(
+            ErrorCode::Internal,
+            STAGE,
+            "the CDI device node name has a NUL",
+        )
+    })
+}
+
+/// `rel`（`dev` からの相対パス）の親ディレクトリを、tmpfs のルート `mount` から 1 要素ずつ用意する（GPU-2・SEC-1）。
+///
+/// - 戻り値: 親の [`DevState::dirs`] の添字（`/dev` 直下なら `None`）と末端の名前
+/// - 既にこの呼び出しが作ったディレクトリは記録の fd から辿る（名前から開き直さない）。それ以外の既存の名前は
+///   `EEXIST` を受け入れずに拒否する（`cdi_requests` が既定の名前と入れ子を先に拒否するため、通常は起きない）
+/// - 作ったディレクトリは `O_PATH|O_DIRECTORY|O_NOFOLLOW` で開き直して `dirs` に記録する（symlink を辿らない）
+fn ensure_cdi_dirs<'r>(
+    mount: BorrowedFd<'_>,
+    rel: &'r str,
+    dirs: &mut Vec<CreatedDir>,
+) -> Result<(Option<usize>, &'r str), ExecError> {
+    let Some((parents, leaf)) = rel.rsplit_once('/') else {
+        return Ok((None, rel));
+    };
+    let mut parent: Option<usize> = None;
+    let mut end = 0;
+    for component in parents.split('/') {
+        end += component.len();
+        let path = parents.get(..end).unwrap_or(parents);
+        end += 1;
+        if let Some(i) = dirs.iter().position(|d| d.path == path) {
+            parent = Some(i);
+            continue;
+        }
+        let at = match parent {
+            Some(i) => dirs.get(i).map(|d| d.fd.as_fd()).ok_or_else(|| {
+                ExecError::new(
+                    ErrorCode::Internal,
+                    STAGE,
+                    "the CDI directory record is missing",
+                )
+            })?,
+            None => mount,
+        };
+        let name = cdi_name(component)?;
+        match mkdir_cdi_dir(at, &name, path) {
+            Ok(()) => {}
+            Err(SysError::Os(sys::EEXIST)) => {
+                return Err(ExecError::new(
+                    ErrorCode::FailedPrecondition,
+                    STAGE,
+                    format!("the CDI device node directory dev/{path} already exists"),
+                ));
+            }
+            Err(e) => {
+                return Err(ExecError::from_sys(
+                    e,
+                    STAGE,
+                    &format!("mkdirat(dev/{path})"),
+                ));
+            }
+        }
+        let fd = match sys::open_dir_path_nofollow(Some(at), &name) {
+            Ok(fd) => fd,
+            Err(e) => {
+                // 識別用の fd が無く後始末に渡せないため、作った空ディレクトリだけをここで消す（`mount_pts` と同じ）。
+                let _ = sys::remove_dir_at(at, &name);
+                return Err(ExecError::from_sys(
+                    e,
+                    STAGE,
+                    &format!("openat(dev/{path})"),
+                ));
+            }
+        };
+        // `mkdirat` のモードは umask で削られるため、記録した後に 0755 へ固定する（失敗は後始末が消す）。
+        dirs.push(CreatedDir {
+            path: path.to_owned(),
+            parent,
+            name,
+            fd,
+        });
+        parent = Some(dirs.len() - 1);
+        if let Some(d) = dirs.last() {
+            sys::chmod_pinned(d.fd.as_fd(), CDI_DIR_MODE)
+                .map_err(|e| ExecError::from_sys(e, STAGE, &format!("chmod(dev/{path})")))?;
+        }
+    }
+    Ok((parent, leaf))
+}
+
+/// CDI のノードの宛先の中間ディレクトリのモード（中のノードを誰でも辿れるように。ノード自体の権限はホストのまま）。
+const CDI_DIR_MODE: u32 = 0o755;
+
+/// CDI のノードの宛先の親ディレクトリを 0755 で作る。`cfg(test)` でも実ファイルシステムに作り、作成の事実を記録する。
+fn mkdir_cdi_dir(at: BorrowedFd<'_>, name: &CStr, path: &str) -> Result<(), SysError> {
+    #[cfg(test)]
+    tests::EVENTS.with(|e| {
+        e.borrow_mut().push(tests::Event::MkdirCdi {
+            path: path.to_owned(),
+        })
+    });
+    #[cfg(not(test))]
+    let _ = path;
+    sys::mkdir_at(at, name, CDI_DIR_MODE)
+}
+
+/// [`attach_bind`] の宛先（置くディレクトリの fd と記録用の添字、その中の名前、エラー文言に使う `dev` からのパス）。
+struct BindAt<'a> {
+    dir: BorrowedFd<'a>,
+    dir_index: Option<usize>,
+    name: &'a CStr,
+    shown: &'a str,
+}
+
 /// 検証済みのノードを載せる: 空ファイルを作って固定 → `tree` で複製 → 接続 → 再確認。
 /// 変更は作成の直後から `binds` に記録し、どこで失敗しても [`roll_back_dev`] が外せる。
 fn attach_bind(
-    mount: BorrowedFd<'_>,
-    name: &CStr,
+    at: BindAt<'_>,
     device: (u32, u32),
     binds: &mut Vec<BoundNode>,
     tree: impl FnOnce() -> Result<OwnedFd, SysError>,
 ) -> Result<(), ExecError> {
-    let shown = name.to_string_lossy();
+    let BindAt {
+        dir,
+        dir_index,
+        name,
+        shown,
+    } = at;
     // 空ファイルを `O_EXCL` で作り、作成の fd を識別情報として直ちに記録する。
-    let created = match create_bind_target(mount, name) {
+    let created = match create_bind_target(dir, name) {
         Ok(fd) => fd,
         Err(SysError::Os(sys::EEXIST)) => {
             return Err(ExecError::new(
@@ -941,11 +1122,12 @@ fn attach_bind(
         }
     };
     binds.push(BoundNode {
+        dir: dir_index,
         name: name.to_owned(),
         target: Some(created),
         mounted: None,
     });
-    let target = sys::open_path_nofollow(mount, name)
+    let target = sys::open_path_nofollow(dir, name)
         .map_err(|e| ExecError::from_sys(e, STAGE, &format!("openat(bind target dev/{shown})")))?;
     // 作成と開き直しの間の差し替えを同一 inode の照合で塞ぐ。
     let same = binds
@@ -962,17 +1144,17 @@ fn attach_bind(
     }
 
     // 複製して空ファイルの上へ載せる。接続に成功してから fd を記録する。
-    let tree = tree().map_err(|e| bind_api_error(e, "open_tree", &shown))?;
+    let tree = tree().map_err(|e| bind_api_error(e, "open_tree", shown))?;
     move_mount_syscall(tree.as_fd(), target.as_fd(), name)
-        .map_err(|e| bind_api_error(e, "move_mount", &shown))?;
+        .map_err(|e| bind_api_error(e, "move_mount", shown))?;
     let Some(record) = binds.last_mut() else {
         return Ok(());
     };
     let own = &*record.mounted.insert(tree);
 
     // 載せた後に名前を開き直し、文字デバイス・`rdev`・自分のマウントであることを再確認する。
-    let observed = observe_bound_node(mount, name, device, own)?;
-    check_bound_node(observed, name, device)
+    let observed = observe_bound_node(dir, name, shown, device, own)?;
+    check_bound_node(observed, shown, device)
 }
 
 /// ホストのノードの種別と `rdev` の照合は `sys::verify_device_node_fd`（fd の `fstat`）で行う。
@@ -1085,10 +1267,9 @@ struct BoundObservation {
 /// `FailedPrecondition` で拒否する（rootful の [`check_created_node`] と同じ扱い。名前の差し替えの兆候）。
 fn check_bound_node(
     o: BoundObservation,
-    name: &CStr,
+    name: &str,
     (major, minor): (u32, u32),
 ) -> Result<(), ExecError> {
-    let name = name.to_string_lossy();
     if !o.is_char || o.rdev != sys::makedev(major, minor) {
         return Err(ExecError::new(
             ErrorCode::FailedPrecondition,
@@ -1114,18 +1295,14 @@ fn fd_identity(fd: &OwnedFd) -> Option<(u64, u64)> {
 
 #[cfg(not(test))]
 fn observe_bound_node(
-    mount: BorrowedFd<'_>,
+    dir: BorrowedFd<'_>,
     name: &CStr,
+    shown: &str,
     _device: (u32, u32),
     own: &OwnedFd,
 ) -> Result<BoundObservation, ExecError> {
-    let after = sys::open_path_nofollow(mount, name).map_err(|e| {
-        ExecError::from_sys(
-            e,
-            STAGE,
-            &format!("openat(bound dev/{})", name.to_string_lossy()),
-        )
-    })?;
+    let after = sys::open_path_nofollow(dir, name)
+        .map_err(|e| ExecError::from_sys(e, STAGE, &format!("openat(bound dev/{shown})")))?;
     let meta = std::fs::File::from(
         after
             .try_clone()
@@ -1145,8 +1322,9 @@ fn observe_bound_node(
 /// `rdev` 一致・自分のマウント」を観測したことにし、`OBSERVE_BOUND_SCRIPT` で異常値を差し込める。
 #[cfg(test)]
 fn observe_bound_node(
-    _mount: BorrowedFd<'_>,
+    _dir: BorrowedFd<'_>,
     name: &CStr,
+    _shown: &str,
     (major, minor): (u32, u32),
     _own: &OwnedFd,
 ) -> Result<BoundObservation, ExecError> {
@@ -1456,8 +1634,8 @@ fn dev_mount_error(e: SysError) -> ExecError {
     ExecError::from_sys(e, STAGE, "mount(tmpfs on /dev)")
 }
 
-/// 失敗時の後始末（最善努力）。新しく作ったものから順に、devpts のマウント → `ptmx` → `pts` → `/dev` の
-/// tmpfs → `dev` を片付ける。
+/// 失敗時の後始末（最善努力）。新しく作ったものから順に、devpts のマウント → `ptmx` → `pts` → bind →
+/// CDI の宛先のディレクトリ → `/dev` の tmpfs → `dev` を片付ける。
 ///
 /// 外すのは付け替え時に得た自分のマウントの fd が指すマウントだけで、名前から開き直した先は外さない。
 /// `unlinkat(AT_REMOVEDIR)` は空ディレクトリしか消さないため既存の内容は壊さない。`ptmx` は自分が作り、かつ
@@ -1488,6 +1666,10 @@ fn roll_back_dev(root: BorrowedFd<'_>, state: &DevState) {
         }
         // rootless の bind は作成の逆順に外し、外した後に名前が自分の作った空ファイルのままのときだけ消す
         // （外せなかった場合、名前はデバイスを指すため同一 inode にならず消さない）。
+        let dir_of = move |i: Option<usize>| {
+            i.and_then(|i| state.dirs.get(i))
+                .map_or(mount.as_fd(), |d| d.fd.as_fd())
+        };
         for b in state.binds.iter().rev() {
             if let Some(m) = &b.mounted
                 && let Ok(target) = CString::new(format!("/proc/thread-self/fd/{}", m.as_raw_fd()))
@@ -1495,11 +1677,21 @@ fn roll_back_dev(root: BorrowedFd<'_>, state: &DevState) {
                 let _ = umount_dev_syscall(&target);
             }
             if let Some(created) = &b.target
-                && name_is_same_inode(mount.as_fd(), &b.name, created, |d, n| {
+                && name_is_same_inode(dir_of(b.dir), &b.name, created, |d, n| {
                     sys::open_path_nofollow(d, n)
                 })
             {
-                remove_bind_target(mount, &b.name);
+                remove_bind_target(dir_of(b.dir), &b.name);
+            }
+        }
+        // CDI の宛先のために作ったディレクトリは、bind をすべて外した後に深い方（作成の逆順）から消す。
+        // 名前が作成時と同じ inode を指すときだけ消し、`AT_REMOVEDIR` は空でなければ消さない。
+        for d in state.dirs.iter().rev() {
+            let parent = dir_of(d.parent);
+            if name_is_same_inode(parent, &d.name, &d.fd, |p, n| {
+                sys::open_dir_path_nofollow(Some(p), n)
+            }) {
+                remove_cdi_dir(parent, &d.name, &d.path);
             }
         }
         if let Ok(target) = CString::new(format!("/proc/thread-self/fd/{}", mount.as_raw_fd())) {
@@ -1534,15 +1726,29 @@ fn name_is_same_inode(
 
 /// 後始末で、この呼び出しが作った空ファイルを消す（同一 inode と確認済みの名前だけ。`remove_file` は
 /// 最後の要素を辿らない）。`cfg(test)` では順序の照合のため削除の事実を記録する。
-fn remove_bind_target(mount: &OwnedFd, name: &CStr) {
+fn remove_bind_target(dir: BorrowedFd<'_>, name: &CStr) {
     #[cfg(test)]
     tests::EVENTS.with(|e| {
         e.borrow_mut().push(tests::Event::RemoveBindTarget {
             name: name.to_string_lossy().into_owned(),
         })
     });
-    let path = fd_magic_path(mount.as_raw_fd()).join(name.to_string_lossy().as_ref());
+    let path = fd_magic_path(dir.as_raw_fd()).join(name.to_string_lossy().as_ref());
     let _ = std::fs::remove_file(path);
+}
+
+/// 後始末で、CDI の宛先のためにこの呼び出しが作った空ディレクトリを消す（同一 inode と確認済みの名前だけ）。
+/// `cfg(test)` では順序の照合のため削除の事実を記録する。
+fn remove_cdi_dir(parent: BorrowedFd<'_>, name: &CStr, path: &str) {
+    #[cfg(test)]
+    tests::EVENTS.with(|e| {
+        e.borrow_mut().push(tests::Event::RemoveCdiDir {
+            path: path.to_owned(),
+        })
+    });
+    #[cfg(not(test))]
+    let _ = path;
+    let _ = sys::remove_dir_at(parent, name);
 }
 
 /// マウントのルート fd の magic link を起点に symlink 1 本を作る。`symlink(2)` は最終要素を辿らないため、
@@ -1961,6 +2167,10 @@ mod tests {
         RecheckBound { name: String },
         /// 後始末でこの呼び出しが作った空ファイルを消した。
         RemoveBindTarget { name: String },
+        /// rootless 経路: CDI のノードの宛先の親ディレクトリを作った（`dev` からのパス）。
+        MkdirCdi { path: String },
+        /// 後始末で CDI の宛先のためにこの呼び出しが作った空ディレクトリを消した（`dev` からのパス）。
+        RemoveCdiDir { path: String },
     }
 
     thread_local! {
@@ -2479,6 +2689,7 @@ mod tests {
             mounted: None,
             pts: PtsState::default(),
             binds: Vec::new(),
+            dirs: Vec::new(),
         };
         std::fs::rename(t.0.join("dev"), t.0.join("dev-moved")).unwrap();
         std::fs::create_dir(t.0.join("dev")).unwrap();
@@ -2499,6 +2710,7 @@ mod tests {
             mounted: None,
             pts: PtsState::default(),
             binds: Vec::new(),
+            dirs: Vec::new(),
         };
         roll_back_dev(root.as_fd(), &state);
         assert!(!t.0.join("dev").exists());
@@ -2922,6 +3134,7 @@ mod tests {
                     ptmx_created: true,
                 },
                 binds: Vec::new(),
+                dirs: Vec::new(),
             };
             roll_back_dev(root.as_fd(), &state);
             assert!(!t.0.join("dev/pts").exists());
@@ -3129,6 +3342,8 @@ mod tests {
                 Event::MoveMount { name } => Some(format!("move-mount {name}")),
                 Event::RecheckBound { name } => Some(format!("recheck {name}")),
                 Event::RemoveBindTarget { name } => Some(format!("remove {name}")),
+                Event::MkdirCdi { path } => Some(format!("mkdir {path}")),
+                Event::RemoveCdiDir { path } => Some(format!("rmdir {path}")),
                 _ => None,
             })
             .collect()
@@ -3480,7 +3695,7 @@ mod tests {
             assert!(!t.0.join("dev").exists());
             take_calls();
         }
-        assert!(check_bound_node(ok, c"null", (1, 3)).is_ok());
+        assert!(check_bound_node(ok, "null", (1, 3)).is_ok());
     }
 
     /// 後始末は、名前が差し替えられていたら（作った空ファイルと別 inode）消さない。
@@ -3499,10 +3714,12 @@ mod tests {
             mounted: Some(dev),
             pts: PtsState::default(),
             binds: vec![BoundNode {
+                dir: None,
                 name: DEFAULT_DEVICES[0].name.to_owned(),
                 target: Some(created),
                 mounted: None,
             }],
+            dirs: Vec::new(),
         };
         roll_back_dev(root.as_fd(), &state);
         assert_eq!(std::fs::read(t.0.join("dev/null")).unwrap(), b"other");
@@ -3638,9 +3855,15 @@ mod tests {
             ),
             (
                 false,
-                vec![cdi_null("/dev/dri/card0")],
-                ErrorCode::Unimplemented,
-                "CDI device nodes below a subdirectory of /dev are not supported yet",
+                vec![cdi_null("/dev/dri"), cdi_null("/dev/dri/card0")],
+                ErrorCode::InvalidArgument,
+                "the CDI device node /dev/dri/card0 is nested with another CDI device node",
+            ),
+            (
+                false,
+                vec![cdi_null("/dev/dri/card0"), cdi_null("/dev/dri")],
+                ErrorCode::InvalidArgument,
+                "the CDI device node /dev/dri is nested with another CDI device node",
             ),
             (
                 false,
@@ -3663,16 +3886,19 @@ mod tests {
             .map(|d| d.name.to_str().unwrap())
             .chain(DEFAULT_LINKS.iter().map(|l| l.name.to_str().unwrap()))
             .chain(RESERVED_DEV_NAMES);
+        // 既定の名前そのものも、その下（先頭の要素が既定の名前）も拒否する。
         for name in names {
-            let path = format!("/dev/{name}");
-            let t = Tmp::new("cdi-reserved");
-            let err = run_cdi_at(open_root(&t.0).as_fd(), false, &[cdi_null(&path)]).unwrap_err();
-            assert_eq!(err.code, ErrorCode::InvalidArgument);
-            assert_eq!(
-                err.message,
-                format!("the CDI device node {path} collides with a default /dev entry")
-            );
-            assert!(take_events().is_empty(), "{name}");
+            for path in [format!("/dev/{name}"), format!("/dev/{name}/x")] {
+                let t = Tmp::new("cdi-reserved");
+                let err =
+                    run_cdi_at(open_root(&t.0).as_fd(), false, &[cdi_null(&path)]).unwrap_err();
+                assert_eq!(err.code, ErrorCode::InvalidArgument);
+                assert_eq!(
+                    err.message,
+                    format!("the CDI device node {path} collides with a default /dev entry")
+                );
+                assert!(take_events().is_empty(), "{path}");
+            }
         }
         take_calls();
     }
@@ -3771,5 +3997,157 @@ mod tests {
             assert_eq!((err.code, err.message.as_str()), (code, message));
             assert!(err.violation.is_none());
         }
+    }
+
+    /// GPU-2・CORE-6: 下位ディレクトリの宛先は親から 1 要素ずつ作り、同じ呼び出しが作ったディレクトリは作り直さずに使う。
+    #[test]
+    fn gpu2_core6_cdi_nodes_below_subdirectories_are_bound() {
+        take_calls();
+        let t = Tmp::new("cdi-subdir");
+        let specs = [
+            cdi_null("/dev/cdi/a/null1"),
+            cdi_null("/dev/cdi/a/null2"),
+            cdi_null("/dev/cdi/b"),
+        ];
+        let report = run_cdi_at(open_root(&t.0).as_fd(), false, &specs).unwrap();
+        let trace = bind_trace(&take_events());
+        assert_eq!(
+            trace[36..],
+            [
+                "verify cdi/a/null1",
+                "mkdir cdi",
+                "mkdir cdi/a",
+                "create null1",
+                "open-tree null1",
+                "move-mount null1",
+                "recheck null1",
+                "verify cdi/a/null2",
+                "create null2",
+                "open-tree null2",
+                "move-mount null2",
+                "recheck null2",
+                "verify cdi/b",
+                "create b",
+                "open-tree b",
+                "move-mount b",
+                "recheck b",
+            ]
+        );
+        let paths: Vec<_> = report.cdi_nodes.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["/dev/cdi/a/null1", "/dev/cdi/a/null2", "/dev/cdi/b"]
+        );
+        let a = std::fs::symlink_metadata(t.0.join("dev/cdi/a")).unwrap();
+        assert!(a.is_dir());
+        assert_eq!(a.mode() & 0o7777, 0o755);
+        assert!(t.0.join("dev/cdi/a/null2").is_file());
+        take_calls();
+    }
+
+    /// CORE-1・GPU-2: 下位ディレクトリの宛先の途中で失敗したら、bind をすべて外してから、この呼び出しが作った
+    /// ディレクトリを深い方から消す。
+    #[test]
+    fn gpu2_core1_cdi_subdir_failure_removes_created_dirs_in_reverse() {
+        take_calls();
+        let t = Tmp::new("cdi-subdir-midway");
+        MOVE_MOUNT_SCRIPT.with(|s| {
+            let mut v = vec![Ok(()); 7];
+            v.push(Err(SysError::Os(sys::EINVAL)));
+            *s.borrow_mut() = v;
+        });
+        let specs = [cdi_null("/dev/cdi/a/null1"), cdi_null("/dev/cdi/b/null2")];
+        let err = run_cdi_at(open_root(&t.0).as_fd(), false, &specs).unwrap_err();
+        assert!(
+            err.message
+                .starts_with("move_mount(dev/cdi/b/null2) failed"),
+            "{}",
+            err.message
+        );
+        let trace = bind_trace(&take_events());
+        assert_eq!(
+            trace[trace.len() - 11..],
+            [
+                "remove null2",
+                "remove null1",
+                "remove tty",
+                "remove urandom",
+                "remove random",
+                "remove full",
+                "remove zero",
+                "remove null",
+                "rmdir cdi/b",
+                "rmdir cdi/a",
+                "rmdir cdi",
+            ]
+        );
+        assert!(!t.0.join("dev").exists());
+        take_calls();
+    }
+
+    /// SEC-1・GPU-2: 宛先の途中の名前が既にあれば、symlink を辿らず、既存のディレクトリも使わずに拒否する。
+    #[test]
+    fn gpu2_sec1_cdi_existing_subdir_or_symlink_is_rejected() {
+        let outside = Tmp::new("cdi-outside");
+        for existing in ["symlink", "dir"] {
+            take_calls();
+            let t = Tmp::new("cdi-existing");
+            std::fs::create_dir(t.0.join("dev")).unwrap();
+            if existing == "symlink" {
+                std::os::unix::fs::symlink(&outside.0, t.0.join("dev/cdi")).unwrap();
+            } else {
+                std::fs::create_dir(t.0.join("dev/cdi")).unwrap();
+            }
+            let err = run_cdi_at(
+                open_root(&t.0).as_fd(),
+                false,
+                &[cdi_null("/dev/cdi/cdi-null")],
+            )
+            .unwrap_err();
+            assert_eq!(
+                (err.code, err.message.as_str()),
+                (
+                    ErrorCode::FailedPrecondition,
+                    "the CDI device node directory dev/cdi already exists"
+                ),
+                "{existing}"
+            );
+            let trace = bind_trace(&take_events());
+            assert!(!trace.iter().any(|e| e == "create cdi-null"), "{existing}");
+            assert!(!trace.iter().any(|e| e.starts_with("rmdir")), "{existing}");
+            assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
+            let kept = std::fs::symlink_metadata(t.0.join("dev/cdi")).unwrap();
+            assert_eq!(kept.file_type().is_symlink(), existing == "symlink");
+        }
+        take_calls();
+    }
+
+    /// CORE-1・GPU-2: 後始末は、作成時と別の inode に差し替えられたディレクトリを消さない。
+    #[test]
+    fn gpu2_core1_cdi_dir_rollback_keeps_replaced_dir() {
+        let t = Tmp::new("cdi-dir-swap");
+        let root = open_root(&t.0);
+        std::fs::create_dir_all(t.0.join("dev/cdi")).unwrap();
+        let dev = sys::open_dir_path_nofollow(Some(root.as_fd()), c"dev").unwrap();
+        let created = sys::open_dir_path_nofollow(Some(dev.as_fd()), c"cdi").unwrap();
+        std::fs::rename(t.0.join("dev/cdi"), t.0.join("moved")).unwrap();
+        std::fs::create_dir(t.0.join("dev/cdi")).unwrap();
+        let state = DevState {
+            created_dev: None,
+            mounted: Some(dev),
+            pts: PtsState::default(),
+            binds: Vec::new(),
+            dirs: vec![CreatedDir {
+                path: "cdi".to_owned(),
+                parent: None,
+                name: c"cdi".to_owned(),
+                fd: created,
+            }],
+        };
+        take_calls();
+        roll_back_dev(root.as_fd(), &state);
+        assert!(t.0.join("dev/cdi").is_dir());
+        assert!(!bind_trace(&take_events()).iter().any(|e| e == "rmdir cdi"));
+        take_calls();
     }
 }

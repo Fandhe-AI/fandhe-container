@@ -121,6 +121,34 @@ pub struct ContainerOptions {
     pasta: Option<PastaBinary>,
     /// healthcheck の定義(検証済み。無ければ周期実行を起動しない。SUP-4・TASK-161)。
     healthcheck: Option<HealthcheckDefinition>,
+    /// CDI の完全修飾名(形だけ検証済み。start が gpu で解決する。GPU-2・#2774)。
+    cdi_devices: Vec<String>,
+    /// create の時点で解決した CDI の env。
+    cdi_env: CdiEnv,
+}
+
+/// create の時点で解決した CDI の env(`KEY=VALUE`。`Debug` は件数だけを出す)。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CdiEnv(Vec<String>);
+
+impl CdiEnv {
+    /// 検証済みの `KEY=VALUE` の列から作る(検証は文書の `with_cdi`)。
+    pub fn new(entries: Vec<String>) -> Self {
+        Self(entries)
+    }
+
+    /// `KEY=VALUE` の列(記録した順)。
+    pub fn entries(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for CdiEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CdiEnv")
+            .field("count", &self.0.len())
+            .finish()
+    }
 }
 
 impl ContainerOptions {
@@ -200,6 +228,24 @@ impl ContainerOptions {
     pub fn with_healthcheck(mut self, definition: HealthcheckDefinition) -> Self {
         self.healthcheck = Some(definition);
         self
+    }
+
+    /// CDI の完全修飾名と、create の時点で解決した CDI の env を持たせる(GPU-2・#2774)。
+    #[must_use]
+    pub fn with_cdi(mut self, devices: Vec<String>, env: CdiEnv) -> Self {
+        self.cdi_devices = devices;
+        self.cdi_env = env;
+        self
+    }
+
+    /// CDI の完全修飾名(無ければ空)。
+    pub fn cdi_devices(&self) -> &[String] {
+        &self.cdi_devices
+    }
+
+    /// create の時点で解決した CDI の env。
+    pub fn cdi_env(&self) -> &CdiEnv {
+        &self.cdi_env
     }
 
     /// healthcheck の定義(無ければ `None`。周期実行は起動せず `health` も書かない)。

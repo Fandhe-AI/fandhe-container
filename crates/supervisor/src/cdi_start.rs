@@ -7,8 +7,8 @@
 //! - 適用済み: device cgroup の追加規則（[`CdiStartPlan::apply_to_cgroup_plan`]。rootless では core が付けない）と、
 //!   rootless のノードの bind の要求・env（[`CdiStartPlan::apply_to_launch_options`]。ノードの照合は core の init が
 //!   pivot 前に行う。env は利用者の `--env` が同じキーを上書きする）
-//! - 未配線（REPAIR-3）: 名前の入力（`FCOPT1`・CRI の `cdi_devices`）・mounts は #2774 の後続。
-//!   それまで起動の経路から本モジュールを呼ぶ箇所は無い
+//! - 呼び出し元: start の `ProductionStartDeps`（起動オプション文書の `cdi-device` の名前を解決し、cgroup の計画と
+//!   launcher の起動オプションへ載せる）。文書の書き手（CRI の `cdi_devices`）と mounts は #2774 の後続（REPAIR-3）
 //! - 未対応の edits（mounts・hooks・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
 //!   （要求したものを黙って落として起動しない。fail-closed。hooks はホストのプログラムを動かすため受け付けない）
 //!
@@ -21,6 +21,8 @@ use fandhe_container_core::exec::DevptsGidSource;
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::LaunchOptions;
 use fandhe_container_core::traits::{ErrorCode, TraitError};
+
+use crate::container_options::ContainerOptions;
 // gpu は supervisor の Linux 限定の既存の依存（gpu -> core も既存。依存の向きは cri-devices-cdi.md 案 B）。
 use fandhe_container_gpu::cdi_apply::{
     CdiApplyError, DeviceNodeSupply, ResolvedDeviceNode, device_node_supply, resolve_device_nodes,
@@ -73,6 +75,32 @@ impl CdiStartPlan {
         result
     }
 
+    /// 起動オプションの CDI の要求を start のために解決する（GPU-2・SUP-12・#2774）。
+    ///
+    /// - 戻り値: 名前が無ければ `None`（spec を読まない）
+    /// - エラー: 記録した `cdi-env` があれば spec を読む前に `Unimplemented`（固定文言）。exec・healthcheck の env
+    ///   （`store::launch_env_for`）に載せる配線が無く、launch と食い違うため。#2774 の 2 本目で載せたら外す
+    /// - エラー: 解決の失敗は [`Self::resolve_with_recorder`] の分類。解決した env が記録（空）と違えば
+    ///   `FailedPrecondition`（[`Self::check_recorded_env`]）
+    pub fn resolve_for_start(
+        options: &ContainerOptions,
+        recorder: &OpRecorder,
+    ) -> Result<Option<Self>, TraitError> {
+        if options.cdi_devices().is_empty() {
+            return Ok(None);
+        }
+        if !options.cdi_env().entries().is_empty() {
+            return Err(TraitError::new(
+                ErrorCode::Unimplemented,
+                "CDI env is not applied to exec and healthcheck yet",
+            ));
+        }
+        let names: Vec<&str> = options.cdi_devices().iter().map(String::as_str).collect();
+        let plan = Self::resolve_with_recorder(&names, recorder)?;
+        plan.check_recorded_env(options.cdi_env().entries())?;
+        Ok(Some(plan))
+    }
+
     /// 集計済みの edits から計画を作る。`deviceNodes` の欠けた値はホストの `lstat` で補う。
     ///
     /// - エラー: 未対応の edits を含めば `Unimplemented`。ノードの検証・規則への写しの失敗は gpu の分類のまま
@@ -105,6 +133,22 @@ impl CdiStartPlan {
     /// OCI 既定に足す device cgroup の規則。
     pub fn device_rules(&self) -> &[DeviceRule] {
         &self.device_rules
+    }
+
+    /// create の時点で記録した CDI の env と、解決し直した env が同じかを確かめる（GPU-2・SUP-12）。
+    ///
+    /// 記録した env は exec・healthcheck へも渡す前提のため（配線は #2774 の後続）、spec が create の後に
+    /// 書き換わって食い違ったまま起動すると launch と exec の env が揃わない。
+    /// - エラー: 件数・順・値のどれかが違えば `FailedPrecondition`（固定文言。キー・値を含まない。A09）
+    pub fn check_recorded_env(&self, recorded: &[String]) -> Result<(), TraitError> {
+        if self.env.iter().eq(recorded.iter()) {
+            Ok(())
+        } else {
+            Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "CDI env differs from the one recorded at create",
+            ))
+        }
     }
 
     /// cgroup の制限の計画に device cgroup の追加規則を載せる（GPU-4）。`plan` の既存の追加規則は置き換える。

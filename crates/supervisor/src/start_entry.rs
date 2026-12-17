@@ -2632,6 +2632,8 @@ mod linux {
         netns_baseline: Option<fandhe_container_net::network_mode::host::NsId>,
         /// 手順 4b で `@container-etc/<id>` を作ったか(`release_network` が消す対象の有無)。
         etc_created: Option<ContainerId>,
+        /// 手順 5 で起動オプション文書の `cdi-device` を解決した計画([`resolve_cdi`]。手順 7 が起動オプションへ載せる。#2774)。
+        cdi: Option<crate::cdi_start::CdiStartPlan>,
     }
 
     /// 決めた権限モデルと、範囲写像のときの入力元（#2243・CORE-6）。
@@ -2789,6 +2791,7 @@ mod linux {
                 pasta_prepare_attempted: false,
                 netns_baseline: None,
                 etc_created: None,
+                cdi: None,
             }
         }
 
@@ -3119,6 +3122,37 @@ mod linux {
         })
     }
 
+    /// CDI の要求を起動オプションへ載せる。申告は launcher の権限モデルに合わせる（GPU-2・SEC-5）。
+    ///
+    /// rootless の写像は launcher の単一 ID の経路と同じく自分の egid から作る。core と gpu は CDI のノードに申告の種別だけを
+    /// 使い、写像の中身は使わない。rootful でノードを要求すると `apply_to_launch_options` が `Unimplemented` で拒否する。
+    fn apply_cdi(
+        cdi: &crate::cdi_start::CdiStartPlan,
+        options: fandhe_container_core::oci_runtime::LaunchOptions,
+        privilege: &IsolationPrivilege,
+    ) -> Result<fandhe_container_core::oci_runtime::LaunchOptions, TraitError> {
+        use fandhe_container_core::exec::DevptsGidSource;
+        if matches!(privilege, IsolationPrivilege::RootfulHostRoot) {
+            return cdi.apply_to_launch_options(options, DevptsGidSource::Rootful);
+        }
+        let egid = crate::privilege::parse_proc_status(&read_self_status()?)
+            .map_err(|_| {
+                TraitError::new(
+                    ErrorCode::FailedPrecondition,
+                    "process status is unreadable",
+                )
+            })?
+            .gid
+            .effective;
+        let map = fandhe_container_core::rootless::single_id_mapping(egid).map_err(|_| {
+            TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "failed to build the gid mapping",
+            )
+        })?;
+        cdi.apply_to_launch_options(options, DevptsGidSource::Rootless(&map))
+    }
+
     /// 対象の launch pidfd の受け取りに使う時間の上限（接続・Hello・要求・応答。`start` の結果期限の準備枠に収まる値。#4819）。
     const PID_TARGET_OBTAIN_BUDGET: Duration = Duration::from_secs(2);
 
@@ -3252,7 +3286,16 @@ mod linux {
                 observed.status().id(),
                 self.rejection_audit.as_ref(),
             )?;
+            let recorder = OpRecorder::new();
+            // CDI は mkdir の前に解決する（未知の名前・未対応の edits・記録との食い違いで止まっても後始末が要らない）。
+            self.cdi = crate::cdi_start::CdiStartPlan::resolve_for_start(
+                &self.container_options,
+                &recorder,
+            )?;
             let mut plan = CgroupLimitPlan::for_privilege(privilege);
+            if let Some(cdi) = &self.cdi {
+                plan = cdi.apply_to_cgroup_plan(plan);
+            }
             if let Some(limits) = &resources {
                 let resource_plan = ResourceLimitPlan::try_from(limits).map_err(|e| {
                     TraitError::new(
@@ -3262,7 +3305,6 @@ mod linux {
                 })?;
                 plan = plan.with_resources(resource_plan);
             }
-            let recorder = OpRecorder::new();
             let recorded = if observed.cgroup().is_some() {
                 delegated.resume_recorded_scope(store, observed)
             } else {
@@ -3404,6 +3446,11 @@ mod linux {
                         target,
                     )?)
                 }
+                None => launch_options,
+            };
+            // CDI のノードの bind と env。tmpfs・注入との重なりを core が検査するため、それらを決めた後に載せる（#2774）。
+            let launch_options = match &self.cdi {
+                Some(cdi) => apply_cdi(cdi, launch_options, &self.privilege.clone()?.privilege)?,
                 None => launch_options,
             };
             // rootless のユーザー定義名(Attachable)のときだけ、exec 前の同期点で holder と pasta を結線する(#1940)。
@@ -5087,6 +5134,59 @@ mod linux {
                 .map(|p| p + call)
                 .expect("call end");
             assert!(production[call..end].contains("audit.as_ref(),"));
+        }
+
+        /// GPU-2・GPU-4・#2774: CDI は cgroup を作る前に解決して計画へ載せ、起動オプションへは tmpfs・注入・pid の
+        /// TARGET を決めた後に載せる。実際の `prepare_cgroup` は委譲 cgroup が要り CI で回せないため、順はソースで固定する。
+        #[test]
+        fn gpu2_2774_start_wires_cdi_before_cgroup_and_after_launch_mounts() {
+            let src = include_str!("start_entry.rs");
+            let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+            let at = |from: usize, needle: &str| {
+                production[from..]
+                    .find(needle)
+                    .map(|p| p + from)
+                    .unwrap_or_else(|| panic!("{needle}"))
+            };
+            let prepare = at(0, "fn prepare_cgroup(");
+            let resolve = at(prepare, "resolve_for_start(");
+            let apply = at(prepare, "apply_to_cgroup_plan(plan)");
+            assert!(resolve < apply);
+            assert!(apply < at(prepare, "record_scope(store, observed)"));
+            assert!(apply < at(prepare, ".apply_limits(&recorder, &plan)"));
+            let build = at(
+                0,
+                "fn build_launcher(&mut self) -> Result<Arc<dyn ProcessLauncher>, TraitError> {",
+            );
+            let cdi = at(build, "apply_cdi(cdi, launch_options");
+            assert!(at(build, "apply_pod_shm(launch_options") < cdi);
+            assert!(at(build, "resolve_pid_target(") < cdi);
+            assert!(cdi < at(build, ".launch_options(launch_options)"));
+        }
+
+        /// GPU-2・SEC-5・#2774: rootful の申告でノードを載せる要求は固定文言の `Unimplemented`（`mknod` の配線は無い）。
+        #[test]
+        fn gpu2_sec5_2774_start_cdi_rootful_nodes_are_refused() {
+            use fandhe_container_core::oci_runtime::LaunchOptions;
+            use fandhe_container_gpu::cdi_edits::aggregate_container_edits;
+            use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
+            let spec = parse_cdi_spec(
+                "cdiVersion: \"0.7.0\"\nkind: example.com/gpu\ndevices:\n  - name: \"0\"\n    containerEdits:\n      deviceNodes:\n        - {path: /dev/gpu0, type: c, major: 195, minor: 0}\n",
+            )
+            .unwrap();
+            let edits = aggregate_container_edits(&spec, &["0"]).unwrap();
+            let plan = crate::cdi_start::CdiStartPlan::from_edits(&edits).unwrap();
+            let e = apply_cdi(
+                &plan,
+                LaunchOptions::try_default().unwrap(),
+                &IsolationPrivilege::RootfulHostRoot,
+            )
+            .unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Unimplemented);
+            assert_eq!(
+                e.message(),
+                "CDI device nodes are supported only for rootless starts"
+            );
         }
 
         /// SEC-4・#2027: 確実な層の記録先を作れなければ `FailedPrecondition` の固定文言で起動を拒否し、作れていれば

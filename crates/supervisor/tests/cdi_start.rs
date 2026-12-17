@@ -15,6 +15,7 @@ use fandhe_container_core::traits::ErrorCode;
 use fandhe_container_gpu::cdi_edits::{AggregatedEdits, aggregate_container_edits};
 use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
 use fandhe_container_supervisor::cdi_start::{CDI_PLAN_OP, CDI_SPEC_READ_OP, CdiStartPlan};
+use fandhe_container_supervisor::container_options::{CdiEnv, ContainerOptions};
 
 /// `deviceNodes` だけの spec（type・major・minor・fileMode を全部書くので、ホストの `lstat` を使わない）。
 const NODES_ONLY: &str = r#"
@@ -260,4 +261,55 @@ fn gpu2_core5_2774_nodes_overlapping_tmpfs_are_rejected() {
     }
     let apart = with_tmpfs("/dev/fc-other").expect("apart");
     assert!(format!("{apart:?}").contains("cdi_device_node_count: 2"));
+}
+
+/// GPU-2・SUP-12・A09・#2774: create の時点で記録した env と解決し直した env が件数・順・値まで同じなら通り、
+/// 違えば固定文言の `FailedPrecondition`（キー・値を含まない）。
+#[test]
+fn gpu2_sup12_2774_recorded_env_must_match() {
+    let spec = format!("{CHAR_NODES}      env: [GPU_VISIBLE=0, GPU_MODE=cdi]\n");
+    let plan = CdiStartPlan::from_edits(&edits(&spec)).unwrap();
+    let rec = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    plan.check_recorded_env(&rec(&["GPU_VISIBLE=0", "GPU_MODE=cdi"]))
+        .expect("same env");
+    for recorded in [
+        rec(&["GPU_MODE=cdi", "GPU_VISIBLE=0"]),
+        rec(&["GPU_VISIBLE=0"]),
+        rec(&["GPU_VISIBLE=0", "GPU_MODE=cdi", "EXTRA=1"]),
+        rec(&["GPU_VISIBLE=1", "GPU_MODE=cdi"]),
+        rec(&[]),
+    ] {
+        let err = plan.check_recorded_env(&recorded).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{recorded:?}");
+        assert_eq!(
+            err.message(),
+            "CDI env differs from the one recorded at create"
+        );
+    }
+}
+
+/// GPU-2・SUP-12・A09・#2774: start の解決は、名前が無ければ spec を読まず `None`。記録した `cdi-env` があれば
+/// spec を読む前に固定文言の `Unimplemented`（exec・healthcheck の env に載せる配線が揃うまで。#2774 の 2 本目で外す）。
+#[test]
+fn gpu2_sup12_2774_start_refuses_recorded_cdi_env_until_exec_is_wired() {
+    let recorder = OpRecorder::new();
+    let none = CdiStartPlan::resolve_for_start(&ContainerOptions::default(), &recorder);
+    assert_eq!(none.expect("no names"), None);
+    let options = ContainerOptions::default().with_cdi(
+        vec!["example.com/gpu=0".to_owned()],
+        CdiEnv::new(vec!["GPU_VISIBLE=0".to_owned()]),
+    );
+    let err = CdiStartPlan::resolve_for_start(&options, &recorder).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unimplemented);
+    assert_eq!(
+        err.message(),
+        "CDI env is not applied to exec and healthcheck yet"
+    );
+    for op in [CDI_PLAN_OP, CDI_SPEC_READ_OP] {
+        assert_eq!(
+            recorder.snapshot_op(&OpName::new(op).unwrap()),
+            None,
+            "{op}"
+        );
+    }
 }

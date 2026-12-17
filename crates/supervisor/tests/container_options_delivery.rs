@@ -240,7 +240,7 @@ fn net6_delivery_named_network_maps_to_attachable_on_linux() {
 }
 
 /// GPU-2・SUP-12・#2774: 文書の `cdi-device`・`cdi-env` は保存・読み取り・世代照合を通って、start が解決する
-/// 名前と照合する env として `ContainerOptions` に届く（launch の env には混ぜない。exec との配線は後続）。
+/// 名前と照合する env として `ContainerOptions` に届き、exec 用の env では `--env` の前に並ぶ。
 #[test]
 fn gpu2_sup12_2774_delivery_cdi_records_reach_container_options() {
     let t = TmpDir::new();
@@ -263,6 +263,49 @@ fn gpu2_sup12_2774_delivery_cdi_records_reach_container_options() {
     assert_eq!(options.cdi_env().entries(), env.as_slice());
     assert_eq!(
         launch_env_for(t.path(), &rec).unwrap(),
-        vec!["TOKEN=dummy-value".to_owned()]
+        vec!["GPU_VISIBLE=0,1".to_owned(), "TOKEN=dummy-value".to_owned()]
     );
+}
+
+/// GPU-2・SUP-12・#2713・#2774: exec・stream_exec・healthcheck が使う `launch_env_for` の env を exec と同じ手順
+/// （`process.env` に前から `with_var` で後勝ち。`exec::run_in_child_cgroup`）で重ねると、launch の
+/// `LaunchOptions::merged_env`（`process.env` → CDI の env → `--env`）と同じ値になる。同じキーは `--env` が勝つ。
+#[test]
+fn gpu2_sup12_2774_exec_env_matches_launch_with_cdi_env() {
+    use fandhe_container_core::exec::ContainerEnv;
+    use fandhe_container_core::oci_runtime::LaunchOptions;
+
+    let t = TmpDir::new();
+    let id = ContainerId::new("gpu-exec").unwrap();
+    let rec = record(t.path(), &id, Some("g1"));
+    let cdi_env = vec!["GPU_VISIBLE=0".to_owned(), "TOKEN=from-cdi".to_owned()];
+    let d = doc(Some("g1"))
+        .with_cdi(vec!["example.com/gpu=0".to_owned()], cdi_env.clone())
+        .unwrap();
+    write_new(t.path(), &id, &d).unwrap();
+    let launch_env = launch_env_for(t.path(), &rec).unwrap();
+    assert_eq!(
+        launch_env,
+        ["GPU_VISIBLE=0", "TOKEN=from-cdi", "TOKEN=dummy-value"]
+    );
+
+    let process_env = ["PATH=/usr/bin".to_owned(), "GPU_VISIBLE=image".to_owned()];
+    let mut exec_env = ContainerEnv::empty();
+    for entry in process_env.iter().chain(&launch_env) {
+        let (k, v) = entry.split_once('=').unwrap();
+        exec_env = exec_env.with_var(k, v).unwrap();
+    }
+    let exec_env: Vec<String> = exec_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let launch = LaunchOptions::try_default()
+        .unwrap()
+        .with_cdi_env(cdi_env)
+        .unwrap()
+        .with_env(d.env().to_vec())
+        .unwrap()
+        .merged_env(&process_env);
+    assert_eq!(
+        exec_env,
+        ["PATH=/usr/bin", "GPU_VISIBLE=0", "TOKEN=dummy-value"]
+    );
+    assert_eq!(exec_env, launch);
 }

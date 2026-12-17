@@ -369,7 +369,7 @@ impl LaunchOptions {
     ///
     /// - 前提: gpu の集計で同じキーの値の食い違いは拒否済み。core は件数・形式を [`Self::with_env`] と同じ規則で再検証する
     /// - エラー: 件数超過・形式違反は固定文言(キー・値を含まない。A09)の `InvalidArgument`
-    /// - 未対応(REPAIR-3): exec・healthcheck の env には載らない(保存する起動オプションの文書に CDI の env が無い)
+    /// - exec・healthcheck: supervisor が起動オプションの文書に記録した同じ env を `--env` の前に重ねる(SUP-12・#2713)
     pub fn with_cdi_env(mut self, env: Vec<String>) -> Result<Self, TraitError> {
         if env.len() > CONFIG_MAX_ENV || !env.iter().all(|e| env_entry_valid(e)) {
             return Err(invalid("invalid CDI env"));

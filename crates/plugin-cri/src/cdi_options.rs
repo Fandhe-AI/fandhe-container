@@ -3,6 +3,9 @@
 //! cri が予約注釈 `CRI_CDI_DEVICES_ANNOTATION` で渡した名前を create の時点で解決し、env を記録する。start は同じ名前を
 //! 解決し直して記録した env と照合する（`CdiStartPlan::resolve_for_start`）。書けなければ core の create に入らない
 //! （要求したデバイスを黙って落とさない。fail-closed）。
+//!
+//! 未接続の準備実装（REPAIR-3）: cri はまだこの注釈を付けない。CreateContainer の `cdi_devices` は bundle 変換で
+//! `Unimplemented` のまま拒否され、この経路には届かない（fail-closed）。配線は後続の PR で行う。
 
 use std::path::Path;
 use std::time::{Duration, Instant};

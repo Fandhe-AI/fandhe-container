@@ -62,7 +62,11 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   `ProductionStartDeps::prepare_cgroup` が cgroup を作る前に解決し直し、cgroup の計画へ載せる。`build_launcher` が
   tmpfs・注入・pid の TARGET を決めた後に起動オプションへ載せる。解決し直した env が記録と違えば `FailedPrecondition`
   （spec が create の後に書き換わったとき、launch と exec の env を食い違わせない）
-- 後続: 文書の書き手（CRI の `cdi_devices`）、mounts、hooks、seccomp
+- 準備済み（未接続）: 文書の書き手。plugin-cri の create が予約注釈 `CRI_CDI_DEVICES_ANNOTATION` の名前を解決して
+  `cdi-device`・`cdi-env`・世代を書く（`crates/plugin-cri/src/cdi_options.rs`）。cri はまだこの注釈を付けない。
+  CreateContainer の `cdi_devices` は bundle 変換で `UNIMPLEMENTED` のまま拒否され、この経路には届かない（fail-closed）。
+  配線は後続の PR で行う
+- 後続: cri からの配線（上の注釈を付ける）、mounts、hooks、seccomp
 - 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、
   user namespace の中の `mknod` は `EPERM` になる。ノードはホストのノードの bind で供給する
   （[cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)。2026-12-17 オーナー承認済み・#3000）

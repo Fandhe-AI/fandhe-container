@@ -23,15 +23,18 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 | 違反記録 | `crates/core/src/exec/violation.rs` の `ViolationReason::HostDeviceNodeUnexpected`（`host_device_node_unexpected`） |
 | gpu の依存 | `crates/gpu/Cargo.toml` は serde と serde-saphyr のみ。core は gpu に依存しない。`open_tree` / `move_mount` のラッパーは core の `sys` にだけある |
 
-### カーネル（Linux v6.12 を想定。本書では原文を未確認）
+### カーネル（Linux v6.12 の原文で確認。#5547）
 
-以下は既知の挙動に基づく前提で、**原文での確認は未了**（実装 issue の最初の作業として確認する）。
+`v6.12` のタグの原文で確かめた（2026-12-17）。
 
-- `fs/namei.c` の `may_open_dev`: マウントの `MNT_NODEV` または superblock の `SB_I_NODEV` があるとデバイスノードを open できない
-- `fs/super.c` の `alloc_super`: user namespace が所有する superblock には `SB_I_NODEV` が付く（ユーザー namespace 内で作ったマウントのデバイスは開けない）
-- `vfs_mknod`: 文字・ブロックデバイスの作成は init user namespace の `CAP_MKNOD` を要する（user namespace 内の root では `EPERM`）
-- `fs/namespace.c` の `__do_loopback`: 複製元のマウントが呼び出し元の mount namespace に属すること（`check_mnt`）を要する
-- 読み取り専用マウントはデバイスファイルの書き込み open を止めない（書き込み拒否の対象は通常ファイル・ディレクトリ・symlink）
+- `fs/namei.c` の `may_open_dev`: マウントの `MNT_NODEV` か superblock の `SB_I_NODEV` があると、`may_open` が文字・ブロックデバイスの open を `EACCES` で拒む
+- `fs/super.c` の `alloc_super`: `s_user_ns` が init user namespace でない superblock には `SB_I_NODEV` が付く（user namespace の中で作ったマウントのノードは開けない）
+- `fs/namei.c` の `vfs_mknod`: 文字・ブロックデバイス（whiteout を除く）の作成は `capable(CAP_MKNOD)`（init user namespace の権限）を要し、無ければ `EPERM`
+- `fs/namespace.c` の `open_tree`: `OPEN_TREE_CLONE` は `may_mount()`（呼び出し元の mount namespace を所有する user namespace の `CAP_SYS_ADMIN`）を要し、無ければ `EPERM`。`AT_RECURSIVE` は `OPEN_TREE_CLONE` が無いと `EINVAL`
+- `fs/namespace.c` の `__do_loopback`: 複製元のマウントが unbindable でないこと（`IS_MNT_UNBINDABLE`）、呼び出し元の mount namespace に属すること（`check_mnt`）と、非再帰の複製では複製する dentry の配下に `MNT_LOCKED` の子マウントが無いこと（`has_locked_children`）を要し、満たさなければ `EINVAL`。複製（`clone_mnt`）は元の `mnt_flags`（`MNT_LOCK_*` を含む）を引き継ぎ、ルートの `MNT_LOCKED` だけを外す
+- `fs/namespace.c` の `do_move_mount`: 接続先が呼び出し元の mount namespace に属すること、未接続の複製は匿名の namespace のルートであること、元と接続先のディレクトリかどうかが一致すること（ファイルにはファイルを載せる）を要し、満たさなければ `EINVAL`。`move_mount` も `may_mount()` を要する
+- mount ID: `fs/proc/fd.c` の fdinfo の `mnt_id` は `real_mount(file->f_path.mnt)->mnt_id`（fd が開かれたときのマウント）。`mnt_alloc_id` はマウントごとに ID を割り当て、`unshare(CLONE_NEWNS)` の複製でも新しい ID になり、外れた ID は再利用される。よって照合する 2 つの fd は同じ mount namespace の中（`unshare` の後）で開き、照合の間は両方を保持する
+- 読み取り専用はデバイスの書き込み open を止めない: `sb_permission` が `EROFS` で拒むのは通常ファイル・ディレクトリ・symlink だけで、`fs/open.c` の `do_dentry_open` は `special_file` に書き込みの権利（`file_get_write_access`）を取らない
 
 ### spec
 
@@ -77,7 +80,7 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 - **対象**: `resolve_device_nodes` を通った `ResolvedDeviceNode` に由来する値だけ。CDI spec のディレクトリは root 所有で他者が書けないこと（PLUG-11 と同型。[cri-devices-cdi.md](cri-devices-cdi.md)）を前提とする。spec の読み込み経路は TASK-127 の別の子の担当
 - **種別**: 文字デバイス（`c` / `u`）に限る。ブロック（`b`）は生のディスクへ届きうる。FIFO（`p`）は検証の前提（バインド元が文字デバイス 1 個）が成り立たない。どちらも rootless では拒否のまま。nvidia の CDI spec はすべて文字デバイスで実用上困らない
 - **`fileMode`・`uid`・`gid`**: rootless では適用しない（ホストの inode の chmod・chown はしない。`devices.rs` のモード補正をしない方針と同じ）。ホストの値と食い違った指定の扱いは判断シート Q3
-- **`permissions`（`rwm`）**: device cgroup が無いと効かない。読み取り専用の bind でも書き込みの open は止まらない（前提、未確認）。`rw` を含まない指定の扱いは判断シート Q4
+- **`permissions`（`rwm`）**: device cgroup が無いと効かない。読み取り専用の bind でも書き込みの open は止まらない（v6.12 の原文で確認。上の「カーネル」）。`rw` を含まない指定の扱いは判断シート Q4
 
 ## 宛先と元の検証
 

@@ -433,7 +433,7 @@ pub fn create_default_devices(
 /// - 順序: 基本 6 種の bind の直後に、同じホストの `/dev` の fd で 1 件ずつ照合 → 空ファイル → 複製 → 接続 → 再確認
 /// - エラー: 要求の誤り（件数・種別・`permissions`・パス・既定の名前や要求同士の重複）は何も載せずに `InvalidArgument`、
 ///   rootful は `FailedPrecondition`、`/dev` 直下でない宛先は `Unimplemented`（中間ディレクトリの作成は後続。REPAIR-3）。照合の不一致は
-///   `cdi_device_node_unexpected` の違反つき（[`cdi_node_error`]）。後始末は基本 6 種の bind と同じ
+///   `cdi_device_node_unexpected` の違反つき（`cdi_node_error`）。後始末は基本 6 種の bind と同じ
 pub fn create_default_devices_with_cdi(
     isolation: &MountIsolation,
     prepared: &PreparedRootfs,

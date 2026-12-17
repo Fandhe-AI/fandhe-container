@@ -26,7 +26,7 @@ pub enum CdiNodeKind {
     Fifo,
 }
 
-/// [`CdiDeviceNodeRequest::new`] の入力（gpu の `resolve_device_nodes` を通った値。省略された `hostPath` は `path` を渡す）。
+/// `CdiDeviceNodeRequest::new` の入力（gpu の `resolve_device_nodes` を通った値。省略された `hostPath` は `path` を渡す）。
 #[derive(Debug, Clone, Copy)]
 pub struct CdiDeviceNodeSpec<'a> {
     pub path: &'a str,

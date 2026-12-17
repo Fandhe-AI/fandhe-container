@@ -177,6 +177,11 @@ pub use container_env::{ContainerEnv, ExecCommand};
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use device_probe::{PtySlaveProbe, make_char_device_for_test, open_pty_slave_for_test};
+/// 結合試験 `tests/cdi_device_node_request.rs` 専用の再公開（GPU-2・SEC-1。通常の利用者は呼ばない。詳細は定義側）。
+/// `exec-test-support` feature を付けたビルドにだけ存在する。
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub use devices::check_cdi_device_node_requests_for_test;
 pub(crate) use devices::devpts_gid;
 pub use devices::{
     CdiDeviceNodeOutcome, DeviceLinkOutcome, DeviceLinkStatus, DeviceNodeOutcome, DeviceNodeStatus,

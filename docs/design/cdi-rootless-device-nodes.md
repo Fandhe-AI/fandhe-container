@@ -22,7 +22,7 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 | `mounts[]` の bind の `nodev` | `crates/core/src/oci_runtime/bind_mounts.rs` の `parse_options`（`nosuid`・`nodev` は常に付与され外せない。#1910） |
 | 違反記録 | `crates/core/src/exec/violation.rs` の `ViolationReason::HostDeviceNodeUnexpected`（`host_device_node_unexpected`）。CDI 用は `CdiDeviceNodeUnexpected`（`cdi_device_node_unexpected`。#5547） |
 | CDI の検証型と照合 | `crates/core/src/sys/cdi_device_node.rs` の `CdiDeviceNodeRequest`・`open_verified_cdi_host_node`・`VerifiedCdiDeviceNodeFd`・`open_tree_clone_cdi`（#5547） |
-| CDI の bind の入口 | `crates/core/src/exec/devices.rs` の `create_default_devices_with_cdi`・`cdi_requests`・`bind_cdi_node`（#5548。`/dev` 直下のみ・下位ディレクトリは `Unimplemented`。本番の起動経路へは未接続） |
+| CDI の bind の入口 | `crates/core/src/exec/devices.rs` の `create_default_devices_with_cdi`・`cdi_requests`・`bind_cdi_node`（#5548。下位ディレクトリは `ensure_cdi_dirs` が作り、後始末で消す。本番の起動経路へは未接続） |
 | gpu の依存 | `crates/gpu/Cargo.toml` は serde と serde-saphyr のみ。core は gpu に依存しない。`open_tree` / `move_mount` のラッパーは core の `sys` にだけある |
 
 ### カーネル（Linux v6.12 の原文で確認。#5547）

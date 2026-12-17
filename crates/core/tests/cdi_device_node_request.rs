@@ -2,12 +2,16 @@
 //!
 //! 入口は `exec-test-support` の `exec::check_cdi_device_node_for_test`（照合の判定）と
 //! `exec::open_cdi_host_node_for_test`（ホストの `/dev` の fd 起点の探索・照合・複製）。実ノードの実値で照合する。
+//! 要求の一覧の検証（既定の名前・入れ子・下位ディレクトリ）は `exec::check_cdi_device_node_requests_for_test`。
 #![cfg(target_os = "linux")]
 
 use fandhe_container_core::exec::{
-    CdiDeviceNodeError as E, CdiDeviceNodeSpec, CdiNodeKind, IsolationViolation, ViolationKind,
-    ViolationReason, check_cdi_device_node_for_test as check, open_cdi_host_node_for_test as open,
+    CdiDeviceNodeError as E, CdiDeviceNodeSpec, CdiNodeKind, DevptsGidSource, IsolationViolation,
+    ViolationKind, ViolationReason, check_cdi_device_node_for_test as check,
+    check_cdi_device_node_requests_for_test as check_requests, open_cdi_host_node_for_test as open,
 };
+use fandhe_container_core::rootless::single_id_mapping;
+use fandhe_container_core::traits::ErrorCode;
 use std::fs::{File, Metadata};
 use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
@@ -250,4 +254,53 @@ fn core6_sec5_host_walk_rejects_rdev_kind_and_mount_with_violation() {
     let (e, v) = open(&s, dev.as_fd()).expect_err("missing node must be rejected");
     assert_eq!(format!("{e:?}"), "Sys(Os(2))"); // ENOENT
     assert_eq!(v, None);
+}
+
+/// GPU-2・SEC-1: 要求の一覧は、`/dev` の下位ディレクトリの宛先を受け、先頭の要素が既定の名前（`/dev/pts/x`・
+/// `/dev/shm/x`・`/dev/fd/x`・`/dev/null/x`）のものと、ノード同士の入れ子を `InvalidArgument` で拒否する。
+#[test]
+fn gpu2_sec1_request_list_accepts_subdirs_and_rejects_reserved_and_nested() {
+    let map = single_id_mapping(1000).expect("single id mapping");
+    let rootless = DevptsGidSource::Rootless(&map);
+    let at = |path| CdiDeviceNodeSpec {
+        path,
+        ..null_spec()
+    };
+    // 前方一致でも `/` の境界で分かれていなければ入れ子ではない（`nvidia1` と `nvidia10`、`dri/card1` と `dri/card10`）。
+    let accepted = [
+        "/dev/nvidia1",
+        "/dev/nvidia10",
+        "/dev/ttyS0",
+        "/dev/dri/card1",
+        "/dev/dri/card10",
+        "/dev/dri/renderD128",
+    ];
+    let specs: Vec<_> = accepted.iter().map(|p| at(p)).collect();
+    assert_eq!(
+        check_requests(rootless, &specs).expect("accepted"),
+        accepted
+    );
+    for path in ["/dev/pts/x", "/dev/shm/x", "/dev/fd/x", "/dev/null/x"] {
+        let err = check_requests(rootless, &[at(path)]).expect_err(path);
+        assert_eq!(
+            (err.code, err.message.as_str()),
+            (
+                ErrorCode::InvalidArgument,
+                format!("the CDI device node {path} collides with a default /dev entry").as_str()
+            )
+        );
+        assert!(err.violation.is_none(), "{path}");
+    }
+    let err =
+        check_requests(rootless, &[at("/dev/dri"), at("/dev/dri/card0")]).expect_err("nested");
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        (
+            ErrorCode::InvalidArgument,
+            "the CDI device node /dev/dri/card0 is nested with another CDI device node"
+        )
+    );
+    let err =
+        check_requests(DevptsGidSource::Rootful, &[at("/dev/dri/card0")]).expect_err("rootful");
+    assert_eq!(err.code, ErrorCode::FailedPrecondition);
 }

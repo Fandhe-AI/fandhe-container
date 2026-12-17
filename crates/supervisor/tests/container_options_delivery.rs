@@ -4,6 +4,7 @@
 //! 実コンテナは起動しない。実ストア（`open_default_store`）の状態記録と実ファイルの文書を使い、
 //! 保存（`store::write_new`）→ 読み取り（`store::read`）→ 世代照合（`select_document`）→ 変換
 //! （`to_container_options`・`launch_env_for`）を通す。世代不一致と文書欠落の拒否を具体値で確認する。
+//! 書き手の入口（`bind_generation`・`prepare_create`・`PreparedOptions::rollback`。#2774）も同じ実ストアで照合する。
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -11,13 +12,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use std::time::Duration;
+
 use fandhe_container_core::traits::{
-    Annotations, ContainerId, ContainerStatus, CreateStateRequest, ErrorCode, GetStateRequest,
-    StateRecord,
+    Annotations, ContainerId, ContainerStatus, CreateRequest, CreateStateRequest, ErrorCode,
+    GetStateRequest, StateRecord,
 };
 use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
 use fandhe_container_supervisor::container_options::store::{
-    GENERATION_ANNOTATION, launch_env_for, options_path, read, select_document, write_new,
+    GENERATION_ANNOTATION, LOCKS_DIR_NAME, acquire_lock, bind_generation, launch_env_for,
+    options_dir, options_path, prepare_create, read, select_document, write_new,
 };
 use fandhe_container_supervisor::state::open_default_store;
 
@@ -308,4 +312,102 @@ fn gpu2_sup12_2774_exec_env_matches_launch_with_cdi_env() {
         ["PATH=/usr/bin", "GPU_VISIBLE=0", "TOKEN=dummy-value"]
     );
     assert_eq!(exec_env, launch);
+}
+
+/// 状態ストアにその ID の記録が無いか（書き手の `id_absent` の本番相当）。
+fn id_absent(root: &Path, id: &ContainerId) -> bool {
+    let store = open_default_store(Some(root.to_path_buf())).unwrap();
+    matches!(store.get(&GetStateRequest::new(id.clone())), Err(e) if e.code() == ErrorCode::NotFound)
+}
+
+/// 書き手の入口: 世代を付けて書いた文書は、同じ世代の記録を持つ start に採用される。書いた後もロックを保持する。
+#[test]
+fn sup12_sec1_2774_prepare_create_writes_bound_document_and_holds_lock() {
+    let t = TmpDir::new();
+    let id = ContainerId::new("web").unwrap();
+    // 本番と同じく、文書より先に状態ストアを開く（空でないルートは初期化されない）。
+    assert!(id_absent(t.path(), &id));
+    let req = CreateRequest::new(id.clone(), t.path().join("bundle")).unwrap();
+    let (req, bound) = bind_generation(&req, &doc(None)).unwrap();
+    let generation = req.annotations().get(GENERATION_ANNOTATION).unwrap();
+    assert_eq!(bound.generation(), Some(generation));
+
+    let prepared = prepare_create(
+        t.path(),
+        &id,
+        &bound,
+        || id_absent(t.path(), &id),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let e = acquire_lock(t.path(), &id, Duration::ZERO).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Timeout);
+    drop(prepared);
+    drop(acquire_lock(t.path(), &id, Duration::ZERO).unwrap());
+
+    let rec = record(t.path(), &id, Some(generation));
+    assert_eq!(
+        launch_env_for(t.path(), &rec).unwrap(),
+        ["TOKEN=dummy-value"]
+    );
+}
+
+/// 記録がある ID には書かず `ALREADY_EXISTS`。既存の文書は変えない。
+#[test]
+fn sup12_2774_prepare_create_refuses_recorded_id_and_keeps_document() {
+    let t = TmpDir::new();
+    let id = ContainerId::new("web").unwrap();
+    assert!(id_absent(t.path(), &id));
+    write_new(t.path(), &id, &doc(Some("old"))).unwrap();
+    let before = fs::read(options_path(t.path(), &id)).unwrap();
+    record(t.path(), &id, Some("old"));
+    let e = prepare_create(
+        t.path(),
+        &id,
+        &doc(Some("new")),
+        || id_absent(t.path(), &id),
+        Duration::from_secs(1),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::AlreadyExists);
+    assert_eq!(
+        e.message(),
+        "the container already exists or its state cannot be checked"
+    );
+    assert_eq!(fs::read(options_path(t.path(), &id)).unwrap(), before);
+}
+
+/// 記録の無い残骸は空の指定でも消す。巻き戻しは自分が書いた文書とロックファイルを消す。
+#[test]
+fn sup12_2774_prepare_create_clears_leftover_and_rollback_removes_own() {
+    let t = TmpDir::new();
+    let id = ContainerId::new("web").unwrap();
+    let path = options_path(t.path(), &id);
+    let lock_file = options_dir(t.path()).join(LOCKS_DIR_NAME).join("web");
+    write_new(t.path(), &id, &doc(Some("old"))).unwrap();
+    let empty = ContainerOptionsDocument::default();
+    // `id_absent` はロック保持中に評価される。
+    let held = || {
+        acquire_lock(t.path(), &id, Duration::ZERO)
+            .unwrap_err()
+            .code()
+            == ErrorCode::Timeout
+    };
+    let prepared = prepare_create(t.path(), &id, &empty, held, Duration::from_secs(1)).unwrap();
+    assert!(!path.exists());
+    prepared.rollback().unwrap();
+    assert!(!lock_file.exists());
+
+    let prepared = prepare_create(
+        t.path(),
+        &id,
+        &doc(Some("g")),
+        || true,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(path.exists());
+    prepared.rollback().unwrap();
+    assert!(!path.exists());
+    assert!(!lock_file.exists());
 }

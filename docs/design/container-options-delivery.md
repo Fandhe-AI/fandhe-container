@@ -16,7 +16,7 @@ SUP-12・CLI-1・CLI-4・SEC-1・REPAIR-2・REPAIR-3・REPAIR-5（#2713。#2625�
 
 | 役割 | 担当 |
 | ---- | ---- |
-| 書く | CLI の `create`（core の create より前。失敗したら inode を照合して巻き戻す） |
+| 書く | CLI の `create`（core の create より前。失敗したら inode を照合して巻き戻す）。入口は supervisor の `store::bind_generation`（世代の付与）・`store::prepare_create`（ロック・記録の不在の確認・残骸の掃除・書き込み）・`PreparedOptions::rollback`（巻き戻し）で、期限つきの作業スレッドで包むのは呼び出し側（#2774） |
 | 読む | supervisor の `start`（`start_entry` の手順 2c。期限つきの作業スレッド） |
 | 消す | CLI の `delete`（成功の後。同じ ID が再作成されていなければ。失敗は警告 1 行のみ）。plugin-cri の `create`（core の create の前。状態の記録が無い ID の残骸）と `delete`（core の delete の成功の後。記録が無くなった ID の文書。#2760） |
 

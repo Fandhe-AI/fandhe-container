@@ -478,6 +478,106 @@ pub fn remove_stale_bounded(
 /// 名前空間で分ける。
 pub const GENERATION_ANNOTATION: &str = "io.fandhe.container.options-generation";
 
+/// 空でない文書に作成世代を付け、同じ値を `req` の annotations([`GENERATION_ANNOTATION`])にも入れる(SEC-1)。
+///
+/// 空の文書は書かないので何も変えない。`req` が予約キーを持っていても、ここで入れる値が置き換える。
+/// 文書の書き手(CLI の `create` 等)は、この戻り値を [`prepare_create`] と core の create の両方へ渡す。
+pub fn bind_generation(
+    req: &fandhe_container_core::traits::CreateRequest,
+    doc: &ContainerOptionsDocument,
+) -> Result<
+    (
+        fandhe_container_core::traits::CreateRequest,
+        ContainerOptionsDocument,
+    ),
+    TraitError,
+> {
+    if doc.is_empty() {
+        return Ok((req.clone(), doc.clone()));
+    }
+    let generation = new_generation()?;
+    let entries = req
+        .annotations()
+        .iter()
+        .filter(|(k, _)| *k != GENERATION_ANNOTATION)
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .chain(std::iter::once((
+            GENERATION_ANNOTATION.to_owned(),
+            generation.clone(),
+        )));
+    let annotations = fandhe_container_core::traits::Annotations::new(entries)?;
+    Ok((
+        req.clone().with_annotations(annotations),
+        doc.clone().with_generation(generation)?,
+    ))
+}
+
+/// [`prepare_create`] が返す、core の create の間保持する ID 単位のロックと書いた文書(SUP-12)。
+///
+/// create が成功したら drop する(ロックだけ外れ、文書は残る)。失敗したら [`PreparedOptions::rollback`] を呼ぶ。
+#[derive(Debug)]
+#[must_use = "dropping it releases the lock before the core create"]
+pub struct PreparedOptions {
+    lock: OptionsLock,
+    root: PathBuf,
+    id: ContainerId,
+    /// 書かなかった(文書が空)ときは `None`。
+    written: Option<WrittenOptions>,
+}
+
+impl PreparedOptions {
+    /// create の失敗時の巻き戻し。自分が書いた inode だけを消し(差し替わった文書は残す)、ロックファイルも消す。
+    ///
+    /// 文書の I/O は止まりうるので、呼び出し側が期限つきの作業スレッドで包む(REPAIR-5)。
+    pub fn rollback(self) -> Result<(), TraitError> {
+        let result = match &self.written {
+            Some(w) => remove_if_same(&self.root, &self.id, w),
+            None => Ok(()),
+        };
+        self.lock.remove_lock_file();
+        result
+    }
+}
+
+/// core の create の前に、ID 単位のロックの下で前の残骸を消し、空でない文書を書く(SUP-12・SEC-1)。
+///
+/// - 前提: `doc` は [`bind_generation`] の戻り値。`id_absent` は状態ストアにその ID の記録が無いときだけ `true`
+///   (確認できないときは `false`)を返す。ロック保持中に 1 回だけ評価する
+/// - 戻り値: core の create が終わるまで保持する [`PreparedOptions`]。ロックが同じ ID の並行 create / delete を直列化する
+/// - エラー: `id_absent` が `false` なら `AlreadyExists`(既存コンテナの文書は触らない)。ロック待ちが `lock_wait` を
+///   超えたら `Timeout`。Linux 以外は `Unimplemented`
+///
+/// 文書の I/O(fsync を含む)は止まりうるので、呼び出し側が期限つきの作業スレッドで包む(REPAIR-5)。
+pub fn prepare_create(
+    root: &Path,
+    id: &ContainerId,
+    doc: &ContainerOptionsDocument,
+    id_absent: impl FnOnce() -> bool,
+    lock_wait: std::time::Duration,
+) -> Result<PreparedOptions, TraitError> {
+    let lock = acquire_lock(root, id, lock_wait)?;
+    // 記録の不在を core の create に任せると、確認の後に並行 delete が記録を消したとき、世代つきの新しい記録に
+    // 対応する文書が無い(または前の世代の文書が残る)まま create が成功してしまう(SEC-1)。
+    if !id_absent() {
+        return Err(err(
+            ErrorCode::AlreadyExists,
+            "the container already exists or its state cannot be checked",
+        ));
+    }
+    remove(root, id)?;
+    let written = if doc.is_empty() {
+        None
+    } else {
+        Some(write_new(root, id, doc)?)
+    };
+    Ok(PreparedOptions {
+        lock,
+        root: root.to_path_buf(),
+        id: id.clone(),
+        written,
+    })
+}
+
 /// 読んだ文書を、状態記録が持つ作成世代と照合して採否を決める(純関数。SUP-12・SEC-1)。
 ///
 /// - 文書あり・世代が記録と一致: 採用する

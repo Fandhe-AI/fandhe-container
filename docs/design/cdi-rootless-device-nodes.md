@@ -126,6 +126,15 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
   - 新しい `mknod` は Landlock（`MAKE_CHAR`・`MAKE_BLOCK` を許さない）と init user namespace の `CAP_MKNOD` の要件で止まる
 - ioctl の制限は GPU-3（TASK-128・#553）の担当。rootless で device cgroup が効かない制約の文書化は #563（TASK-129.4）を参照し、本書で重複して書かない
 
+## seccomp（GPU-3・CORE-5）
+
+- CDI のノードを供給する起動でも、seccomp は core の拒否一覧（`crates/core/src/seccomp.rs` の `DeniedSyscall`）のままにする。
+  一覧は `openat`・`ioctl` を含まず、ノードの open と ioctl を塞がない（試験 `gpu3_device_node_syscalls_not_denied`）
+- gpu の moby 既定プロファイル（`crates/gpu/src/landlock_seccomp/moby_default.rs`。許可リスト方式）は core の起動経路で使わない。
+  拒否一覧と許可リストの合成は別の設計で、ここでは採らない
+- ioctl の可否は Landlock の `IOCTL_DEV` が担う。`/dev` の tmpfs は `nodev` を付けないため `/dev` の規則が `IOCTL_DEV` を持ち、
+  `/dev` の下に bind したノードにも及ぶ（`crates/core/src/landlock/rules.rs` の `implicit_rights`）
+
 ## 監査と観測（SEC-4・REPAIR-4）
 
 - 照合に失敗したら bind せずに拒否し、違反記録を残す。理由は CDI 専用のものを新設する（Q6 の決定。既存の `host_device_node_unexpected` は再利用しない）

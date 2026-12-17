@@ -53,14 +53,14 @@ fn gpu4_2774_device_nodes_become_cgroup_plan_rules() {
     assert_eq!(cgroup.resources, None);
 }
 
-/// GPU-1・REPAIR-3・#2774: まだ適用しない edits（mounts・env・hooks・additionalGids・intelRdt）を含む要求は
-/// `Unimplemented` で拒否する。
+/// GPU-1・REPAIR-3・A09・#2774: まだ適用しない edits（mounts・hooks・additionalGids・intelRdt）を含む要求は
+/// `Unimplemented` で拒否する（hooks を黙って落とさない）。`message` は固定文言で名前・パスを含まない。
 #[test]
 fn gpu1_2774_unwired_edits_are_rejected() {
     let extras = [
         "      mounts: [{hostPath: /usr/lib/libgpu.so, containerPath: /usr/lib/libgpu.so}]",
-        "      env: [GPU_VISIBLE=0]",
         "      hooks: [{hookName: createContainer, path: /usr/bin/gpu-hook}]",
+        "      hooks: [{hookName: startContainer, path: /usr/bin/gpu-hook, args: [gpu-hook, x]}]",
         "      additionalGids: [44]",
         "      intelRdt: {closID: gpu}",
     ];
@@ -70,9 +70,63 @@ fn gpu1_2774_unwired_edits_are_rejected() {
         assert_eq!(err.code(), ErrorCode::Unimplemented, "{extra}");
         assert_eq!(
             err.message(),
-            "CDI mounts, hooks, env, additionalGids and intelRdt are not applied yet"
+            "CDI mounts, hooks, additionalGids and intelRdt are not applied yet"
         );
+        assert!(!err.message().contains('/'), "{}", err.message());
     }
+}
+
+/// GPU-2・SUP-12・#2774: CDI の env は `process.env` を上書きし、同じキーの `--env` がさらに上書きする
+/// （`--env` を先に設定しても同じ）。ノードと一緒に載る。
+#[test]
+fn gpu2_2774_cdi_env_is_overridden_by_user_env() {
+    let spec = format!("{CHAR_NODES}      env: [GPU_VISIBLE=0, GPU_MODE=cdi]\n");
+    let map = single_id_mapping(1000).expect("single id mapping");
+    let plan = CdiStartPlan::from_edits(&edits(&spec)).unwrap();
+    let user = LaunchOptions::try_default()
+        .unwrap()
+        .with_env(vec!["GPU_MODE=user".to_owned()])
+        .unwrap();
+    let options = plan
+        .apply_to_launch_options(user, DevptsGidSource::Rootless(&map))
+        .unwrap();
+    let base = ["PATH=/bin".to_owned(), "GPU_VISIBLE=all".to_owned()];
+    assert_eq!(
+        options.merged_env(&base),
+        ["PATH=/bin", "GPU_VISIBLE=0", "GPU_MODE=user"]
+    );
+    let debug = format!("{options:?}");
+    assert!(debug.contains("cdi_env_count: 2"), "{debug}");
+    assert!(debug.contains("cdi_device_node_count: 2"), "{debug}");
+    assert!(!debug.contains("GPU_MODE"), "{debug}");
+    assert!(!format!("{plan:?}").contains("GPU_VISIBLE"));
+}
+
+/// GPU-2・#2774: ノードの無い env だけの計画は、申告（rootless・rootful）に依らず env だけを載せる。
+#[test]
+fn gpu2_2774_env_only_plan_is_applied_for_any_declaration() {
+    let spec = "cdiVersion: \"0.7.0\"\nkind: example.com/gpu\ndevices:\n  - name: \"0\"\n    containerEdits:\n      env: [GPU_VISIBLE=0]\n";
+    let plan = CdiStartPlan::from_edits(&edits(spec)).unwrap();
+    let map = single_id_mapping(1000).expect("single id mapping");
+    for source in [DevptsGidSource::Rootless(&map), DevptsGidSource::Rootful] {
+        let options = plan
+            .apply_to_launch_options(LaunchOptions::try_default().unwrap(), source)
+            .unwrap();
+        assert_eq!(
+            options.merged_env(&["GPU_VISIBLE=all".to_owned()]),
+            ["GPU_VISIBLE=0"]
+        );
+        assert!(format!("{options:?}").contains("cdi_device_node_count: 0"));
+    }
+}
+
+/// GPU-2・A09・#2774: 形式の誤った CDI の env は core が固定文言の `InvalidArgument` で拒否する（値を含まない）。
+#[test]
+fn gpu2_2774_malformed_cdi_env_is_rejected_by_core() {
+    let spec = format!("{CHAR_NODES}      env: [\"=SECRET_VALUE\"]\n");
+    let err = apply_rootless(&spec).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert_eq!(err.message(), "invalid CDI env");
 }
 
 /// GPU-2・#2774: ノードの検証の失敗は gpu の分類と固定文言のまま返す（`/dev` の外のパス）。

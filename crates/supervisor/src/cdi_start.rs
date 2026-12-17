@@ -5,11 +5,12 @@
 //! `docs/design/cri-devices-cdi.md` 案 B の配線の境界）。
 //!
 //! - 適用済み: device cgroup の追加規則（[`CdiStartPlan::apply_to_cgroup_plan`]。rootless では core が付けない）と、
-//!   rootless のノードの bind の要求（[`CdiStartPlan::apply_to_launch_options`]。照合は core の init が pivot 前に行う）
-//! - 未配線（REPAIR-3）: 名前の入力（`FCOPT1`・CRI の `cdi_devices`）・mounts・hooks・env は #2774 の後続。
+//!   rootless のノードの bind の要求・env（[`CdiStartPlan::apply_to_launch_options`]。ノードの照合は core の init が
+//!   pivot 前に行う。env は利用者の `--env` が同じキーを上書きする）
+//! - 未配線（REPAIR-3）: 名前の入力（`FCOPT1`・CRI の `cdi_devices`）・mounts は #2774 の後続。
 //!   それまで起動の経路から本モジュールを呼ぶ箇所は無い
-//! - 未対応の edits（mounts・hooks・env・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
-//!   （要求したものを黙って落として起動しない。fail-closed）
+//! - 未対応の edits（mounts・hooks・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
+//!   （要求したものを黙って落として起動しない。fail-closed。hooks はホストのプログラムを動かすため受け付けない）
 //!
 //! エラーの `message` は gpu・core の固定文言のままで、名前・パス・env の値を含まない（CRI へ返しうる。A09）。
 
@@ -26,7 +27,9 @@ use fandhe_container_gpu::cdi_apply::{
 };
 use fandhe_container_gpu::cdi_edits::AggregatedEdits;
 use fandhe_container_gpu::cdi_resolve::resolve_cdi_devices_with_recorder;
-use fandhe_container_gpu::cdi_spec::{CdiSpecError, CdiSpecReadRecorder, CdiSpecReadSample};
+use fandhe_container_gpu::cdi_spec::{
+    CdiSpecError, CdiSpecReadRecorder, CdiSpecReadSample, EnvList,
+};
 use fandhe_container_gpu::cgroup_device::{device_allow_list, to_core_device_rules};
 
 /// 計画作り全体（[`CdiStartPlan::resolve_with_recorder`]）の op 名（REPAIR-4）。
@@ -41,6 +44,8 @@ pub struct CdiStartPlan {
     device_nodes: Vec<ResolvedDeviceNode>,
     /// OCI 既定に足す device cgroup の規則。
     device_rules: Vec<DeviceRule>,
+    /// CDI の env（`Debug` は件数だけを出す）。
+    env: EnvList,
 }
 
 impl CdiStartPlan {
@@ -74,13 +79,12 @@ impl CdiStartPlan {
     pub fn from_edits(edits: &AggregatedEdits) -> Result<Self, TraitError> {
         if !edits.mounts().is_empty()
             || !edits.hooks().is_empty()
-            || !edits.env().is_empty()
             || !edits.additional_gids().is_empty()
             || edits.intel_rdt().is_some()
         {
             return Err(TraitError::new(
                 ErrorCode::Unimplemented,
-                "CDI mounts, hooks, env, additionalGids and intelRdt are not applied yet",
+                "CDI mounts, hooks, additionalGids and intelRdt are not applied yet",
             ));
         }
         let device_nodes = resolve_device_nodes(edits.device_nodes()).map_err(apply_error)?;
@@ -89,6 +93,7 @@ impl CdiStartPlan {
         Ok(Self {
             device_nodes,
             device_rules,
+            env: edits.env().clone(),
         })
     }
 
@@ -108,17 +113,22 @@ impl CdiStartPlan {
         plan.with_extra_device_rules(self.device_rules.clone())
     }
 
-    /// 起動オプションに `deviceNodes` の bind の要求を載せる（GPU-2・CORE-6・SEC-5）。ノードが無ければ `options` のまま。
+    /// 起動オプションに CDI の env と `deviceNodes` の bind の要求を載せる（GPU-2・CORE-6・SEC-5）。
     ///
+    /// - env: `process.env` の後・`--env` の前に重なる（core の `LaunchOptions::merged_env`）。申告に依らない
+    /// - 空: env もノードも無ければ `options` のまま
     /// - 申告: 同じ `source` を gpu の振り分けと core の検証へ渡す。launcher の申告（rootless のみ。#2241）との食い違いは
     ///   core が拒否する（`LaunchOptions::with_cdi_device_nodes`・launch の冒頭）
-    /// - エラー: rootful の申告は `Unimplemented`（`mknod` の配線は無い）。要求の誤り・tmpfs との重なりは core の検証のまま
-    ///   `InvalidArgument` で、`message` は core の固定文言（パスを含まない。A09）
+    /// - エラー: rootful の申告は `Unimplemented`（`mknod` の配線は無い）。env・要求の誤り・tmpfs との重なりは core の検証の
+    ///   まま `InvalidArgument` で、`message` は core の固定文言（パス・キー・値を含まない。A09）
     pub fn apply_to_launch_options(
         &self,
-        options: LaunchOptions,
+        mut options: LaunchOptions,
         source: DevptsGidSource<'_>,
     ) -> Result<LaunchOptions, TraitError> {
+        if !self.env.is_empty() {
+            options = options.with_cdi_env(self.env.iter().cloned().collect())?;
+        }
         if self.device_nodes.is_empty() {
             return Ok(options);
         }

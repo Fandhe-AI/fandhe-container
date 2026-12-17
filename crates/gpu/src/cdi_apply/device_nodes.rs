@@ -9,8 +9,8 @@
 //!    `mknodat` する。名前から開き直した fd ではなく、マウント時に得たルート fd を渡す。
 //! 4. `pivot_root`。1 プロセス 1 回、`MountIsolation::establish` と同じスレッドで呼ぶ。
 //!
-//! 上記の core の実行フローへの配線は未実装（REPAIR-3）。rootless（`mknod` が `EPERM`）でホストのノードを
-//! bind する経路も未実装で、`EPERM` は `PermissionDenied` のまま返し、黙って別経路へ縮退しない（fail-closed）。
+//! 上記の core の実行フローへの配線は未実装（REPAIR-3）。rootless でホストのノードを bind する入口は core の
+//! `create_default_devices_with_cdi` にあるが、ここからの振り分けは未実装。`EPERM` は `PermissionDenied` のまま返す（fail-closed）。
 //!
 //! # 上流 CDI 参照実装との意図的な差（厳しくする方向。fail-closed）
 //! - path は `/dev/` 配下だけ受ける（rootfs の自己 bind は `nodev` のため `/dev` の外のノードは開けない）

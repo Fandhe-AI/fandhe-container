@@ -144,9 +144,9 @@ mod violation_scan;
 /// `exec-test-support` feature を付けたビルドにだけ存在する。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
-pub use crate::sys::cdi_device_node::{
-    CdiDeviceNodeError, CdiDeviceNodeSpec, CdiNodeKind, check_cdi_device_node_for_test,
-};
+pub use crate::sys::cdi_device_node::{CdiDeviceNodeError, check_cdi_device_node_for_test};
+/// [`create_default_devices_with_cdi`] の入力（rootless の CDI `deviceNodes`。GPU-2・CORE-6）。
+pub use crate::sys::cdi_device_node::{CdiDeviceNodeSpec, CdiNodeKind};
 /// 結合試験専用の再公開（TASK-29 追補。通常の利用者は呼ばない。詳細は定義側）。
 /// `exec-test-support` feature を付けたビルドにだけ存在する。
 #[cfg(feature = "exec-test-support")]
@@ -179,8 +179,9 @@ pub use container_env::{ContainerEnv, ExecCommand};
 pub use device_probe::{PtySlaveProbe, make_char_device_for_test, open_pty_slave_for_test};
 pub(crate) use devices::devpts_gid;
 pub use devices::{
-    DeviceLinkOutcome, DeviceLinkStatus, DeviceNodeOutcome, DeviceNodeStatus, DeviceReport,
-    DevptsDirStatus, DevptsGidSource, DevptsOutcome, create_default_devices,
+    CdiDeviceNodeOutcome, DeviceLinkOutcome, DeviceLinkStatus, DeviceNodeOutcome, DeviceNodeStatus,
+    DeviceReport, DevptsDirStatus, DevptsGidSource, DevptsOutcome, create_default_devices,
+    create_default_devices_with_cdi,
 };
 /// 待たない診断ログ出力の再公開（止まった stderr で呼び出し側を止めない）。
 pub use diagnostic::{

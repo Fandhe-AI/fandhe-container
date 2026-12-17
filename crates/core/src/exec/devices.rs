@@ -57,7 +57,7 @@
 //!   別の参照先・通常ファイル・ディレクトリ・デバイスノードは上書きも unlink もせず `FailedPrecondition`（段
 //!   `CreateDevices`）で拒否する。
 //! - 供給方式は [`DevptsGidSource`] の申告で決める。`Rootful` は `mknodat(2)`、`Rootless` はホストのノードの
-//!   bind（CORE-6・SEC-5。固定表の 6 名だけ。詳細は `bind_host_devices`）。`mknod` の `EPERM`
+//!   bind（CORE-6・SEC-5。固定表の 6 名と検証済みの CDI のノード。詳細は `bind_host_devices`）。`mknod` の `EPERM`
 //!   を見て経路を切り替えない。rootful の `EPERM` は `PermissionDenied`（段 `CreateDevices`）のまま拒否し、rootless の bind
 //!   へ縮退しない。
 //! - `/dev/pts`: `pts` を 0755 で作り、`O_PATH|O_NOFOLLOW|O_DIRECTORY` で固定した fd にだけ devpts
@@ -109,6 +109,9 @@ use std::path::{Path, PathBuf};
 
 use crate::dev_mounts::ImplicitDevMount;
 use crate::rootless::IdMapSet;
+use crate::sys::cdi_device_node::{
+    CdiDeviceNodeError, CdiDeviceNodeRequest, CdiDeviceNodeSpec, VerifiedCdiDeviceNodeFd,
+};
 use crate::sys::{self, SysError};
 use crate::traits::types::ErrorCode;
 
@@ -355,11 +358,33 @@ pub struct DeviceReport {
     pub links: Vec<DeviceLinkOutcome>,
     /// `/dev/pts` の devpts と `/dev/ptmx` の結果（#1656）。
     pub devpts: DevptsOutcome,
+    /// rootless でホストから bind した CDI の `deviceNodes`（要求の順。[`create_default_devices_with_cdi`]）。
+    pub cdi_nodes: Vec<CdiDeviceNodeOutcome>,
     /// 載せた `/dev` の tmpfs のルートの識別情報。`mount_tmpfs` が `/dev` 配下の宛先（`/dev/shm` 等）を載せる前に、
     /// rootfs の `dev` が今もこのマウントであることを確かめる証跡に使う（SUP-12・CORE-1）。
     /// crate の外からは読めず、`DeviceReport` 自体も `non_exhaustive` のため crate の外では作れない。
     pub(super) dev_mount: DevMountIdentity,
 }
+
+/// [`create_default_devices_with_cdi`] が bind した CDI の 1 ノードの結果（GPU-2・CORE-6）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CdiDeviceNodeOutcome {
+    /// コンテナ内のパス（字句検証済み）。
+    pub path: String,
+    /// 主デバイス番号（ホストのノードと照合済み）。
+    pub major: u32,
+    /// 副デバイス番号（ホストのノードと照合済み）。
+    pub minor: u32,
+    /// 常に [`DeviceNodeStatus::BoundFromHost`]（モード・所有者はホストのノードのまま）。
+    pub status: DeviceNodeStatus,
+}
+
+/// CDI の `deviceNodes` の件数の上限（要求の検証の前に確かめ、無制限の確保を防ぐ）。
+const MAX_CDI_NODES: usize = 128;
+
+/// CDI のノードの宛先に使えない `dev` 直下の名前のうち、固定表に無いもの（devpts と、後の段が載せる宛先）。
+const RESERVED_DEV_NAMES: [&str; 5] = ["ptmx", "pts", "shm", "mqueue", "console"];
 
 /// マウントのルートを指す fd の識別情報（`st_dev`・`st_ino`）。tmpfs は instance ごとに別の `st_dev` を持つため、
 /// 同じ値の `dev` は同じ tmpfs のルートを指す。
@@ -401,6 +426,146 @@ pub fn create_default_devices(
         .map(|(report, _)| report)
 }
 
+/// [`create_default_devices`] に加え、rootless で CDI の `deviceNodes` をホストのノードの bind で供給する
+/// （方式 A。`docs/design/cdi-rootless-device-nodes.md`。CORE-6・SEC-5・GPU-2）。
+///
+/// - 前提: `gid_source` が [`DevptsGidSource::Rootless`]。`cdi_nodes` は gpu の `resolve_device_nodes` を通った値
+/// - 順序: 基本 6 種の bind の直後に、同じホストの `/dev` の fd で 1 件ずつ照合 → 空ファイル → 複製 → 接続 → 再確認
+/// - エラー: 要求の誤り（件数・種別・`permissions`・パス・既定の名前や要求同士の重複）は何も載せずに `InvalidArgument`、
+///   rootful は `FailedPrecondition`、`/dev` 直下でない宛先は `Unimplemented`（中間ディレクトリの作成は後続。REPAIR-3）。照合の不一致は
+///   `cdi_device_node_unexpected` の違反つき（`cdi_node_error`）。後始末は基本 6 種の bind と同じ
+pub fn create_default_devices_with_cdi(
+    isolation: &MountIsolation,
+    prepared: &PreparedRootfs,
+    gid_source: DevptsGidSource<'_>,
+    cdi_nodes: &[CdiDeviceNodeSpec<'_>],
+) -> Result<DeviceReport, ExecError> {
+    isolation.verify_caller(STAGE)?;
+    let cdi = cdi_requests(gid_source, cdi_nodes)?;
+    create_default_devices_at_with_null(
+        prepared.new_root(),
+        &|dir| mount_is_shared(dir, STAGE),
+        gid_source,
+        &cdi,
+    )
+    .map(|(report, _)| report)
+}
+
+/// CDI の要求を検証する（純粋関数。マウントの前に全件を確かめる）。
+fn cdi_requests(
+    source: DevptsGidSource<'_>,
+    specs: &[CdiDeviceNodeSpec<'_>],
+) -> Result<Vec<CdiDeviceNodeRequest>, ExecError> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if device_supply(source) != DeviceSupply::BindFromHost {
+        return Err(rootful_cdi_error());
+    }
+    if specs.len() > MAX_CDI_NODES {
+        return Err(ExecError::new(
+            ErrorCode::InvalidArgument,
+            STAGE,
+            format!("too many CDI device nodes (at most {MAX_CDI_NODES})"),
+        ));
+    }
+    let reserved = DEFAULT_DEVICES
+        .iter()
+        .map(|d| d.name)
+        .chain(DEFAULT_LINKS.iter().map(|l| l.name));
+    let mut seen: Vec<String> = Vec::with_capacity(specs.len());
+    specs
+        .iter()
+        .map(|spec| {
+            let req = CdiDeviceNodeRequest::new(spec).map_err(|e| cdi_node_error(e, ""))?;
+            let name = req.dev_relative_path();
+            if name.contains('/') {
+                return Err(ExecError::new(
+                    ErrorCode::Unimplemented,
+                    STAGE,
+                    "CDI device nodes below a subdirectory of /dev are not supported yet",
+                ));
+            }
+            if RESERVED_DEV_NAMES.contains(&name)
+                || reserved.clone().any(|r| r.to_bytes() == name.as_bytes())
+            {
+                return Err(ExecError::new(
+                    ErrorCode::InvalidArgument,
+                    STAGE,
+                    format!(
+                        "the CDI device node {} collides with a default /dev entry",
+                        req.path()
+                    ),
+                ));
+            }
+            if seen.iter().any(|n| n == name) {
+                return Err(ExecError::new(
+                    ErrorCode::InvalidArgument,
+                    STAGE,
+                    format!("the CDI device node {} is requested twice", req.path()),
+                ));
+            }
+            seen.push(name.to_owned());
+            Ok(req)
+        })
+        .collect()
+}
+
+fn rootful_cdi_error() -> ExecError {
+    ExecError::new(
+        ErrorCode::FailedPrecondition,
+        STAGE,
+        "CDI device nodes are bound from the host only in rootless mode",
+    )
+}
+
+/// CDI の要求・照合の失敗をエラーにする。`path` は検証済みの [`CdiDeviceNodeRequest::path`]（要求の誤りでは使わない）。
+///
+/// ホストのノードの不一致だけを違反として記録する。辿りの OS エラー（不在・途中の symlink の `ENOTDIR` 等）は
+/// 違反にしない: ホストの `/dev` は root 所有の devtmpfs で、コンテナ内のプロセスからは変えられないため。
+fn cdi_node_error(e: CdiDeviceNodeError, path: &str) -> ExecError {
+    use CdiDeviceNodeError as E;
+    let invalid = |what: &str| {
+        ExecError::new(
+            ErrorCode::InvalidArgument,
+            STAGE,
+            format!("the CDI device node request is invalid: {what}"),
+        )
+    };
+    match e {
+        E::NotCharKind => invalid("only character devices can be bound in rootless mode"),
+        E::PermissionsNotReadWrite => invalid("permissions must be rw or rwm"),
+        E::InvalidPath { host: false } => invalid("path"),
+        E::InvalidPath { host: true } => invalid("hostPath"),
+        E::NotCharDevice { .. }
+        | E::UnexpectedRdev { .. }
+        | E::ModeMismatch { .. }
+        | E::UidMismatch { .. }
+        | E::GidMismatch { .. }
+        | E::MountMismatch { .. } => ExecError::from_violation_at(
+            ViolationReason::CdiDeviceNodeUnexpected,
+            Some(Path::new(path)),
+            STAGE,
+        ),
+        E::MountIdUnreadable => ExecError::new(
+            ErrorCode::FailedPrecondition,
+            STAGE,
+            "the mount ID of the host CDI device node is unreadable",
+        ),
+        E::Sys(SysError::Unsupported) => ExecError::new(
+            ErrorCode::Unimplemented,
+            STAGE,
+            "the rootless device bind is not supported on this platform",
+        ),
+        E::Sys(SysError::Os(sys::ENOENT)) => ExecError::new(
+            ErrorCode::NotFound,
+            STAGE,
+            format!("the host node for the CDI device node {path} does not exist"),
+        ),
+        E::Sys(e) => ExecError::from_sys(e, STAGE, &format!("openat(host node for {path})")),
+    }
+}
+
 /// 検証済みの `/dev/null`（載せた `/dev` の tmpfs の上のノードを、`O_PATH|O_NOFOLLOW` で fd 起点に開いて `fstat` で
 /// 文字デバイス 1:3 と確かめた fd）。`masked_paths` 段がファイルを覆う（`/dev/null` を載せる）ときの複製元になる
 /// （SEC-2・TASK-29 追補・#1851）。
@@ -418,10 +583,12 @@ pub(super) fn create_default_devices_with_null_source(
     gid_source: DevptsGidSource<'_>,
 ) -> Result<(DeviceReport, NullNodeSource), ExecError> {
     isolation.verify_caller(STAGE)?;
+    // 本番の起動経路は CDI のノードを未接続で常に空（入力の接続と Landlock への記録は #2774 の後続。GPU-2・REPAIR-3）
     create_default_devices_at_with_null(
         prepared.new_root(),
         &|dir| mount_is_shared(dir, STAGE),
         gid_source,
+        &[],
     )
 }
 
@@ -440,7 +607,8 @@ struct DevState {
 
 /// rootless 経路の 1 ノードの bind でこの呼び出しが加えた変更の記録（失敗時の [`roll_back_dev`] が使う。#1660）。
 struct BoundNode {
-    device: &'static DefaultDevice,
+    /// `dev` 直下の名前（基本 6 種の固定表の名前か、検証済みの CDI のノードの名前）。
+    name: CString,
     /// この呼び出しの `O_EXCL` 作成が成功して得た空ファイルを指す fd（作成直後に保持する）。後始末で名前が今も
     /// 同じ inode を指すか（dev・ino）を確かめる識別情報として使う（差し替え対策）。
     target: Option<OwnedFd>,
@@ -489,7 +657,7 @@ fn create_default_devices_at(
     is_shared: &dyn Fn(&OwnedFd) -> Result<bool, ExecError>,
     gid_source: DevptsGidSource<'_>,
 ) -> Result<DeviceReport, ExecError> {
-    create_default_devices_at_with_null(root, is_shared, gid_source).map(|(report, _)| report)
+    create_default_devices_at_with_null(root, is_shared, gid_source, &[]).map(|(report, _)| report)
 }
 
 /// [`create_default_devices_at`] に検証済みの `/dev/null` の fd を返させた版（本体）。
@@ -497,6 +665,7 @@ fn create_default_devices_at_with_null(
     root: BorrowedFd<'_>,
     is_shared: &dyn Fn(&OwnedFd) -> Result<bool, ExecError>,
     gid_source: DevptsGidSource<'_>,
+    cdi: &[CdiDeviceNodeRequest],
 ) -> Result<(DeviceReport, NullNodeSource), ExecError> {
     let rootfs = root_display(root);
     let mut state = DevState {
@@ -507,7 +676,7 @@ fn create_default_devices_at_with_null(
     };
     let gid = devpts_gid(gid_source);
     let supply = device_supply(gid_source);
-    let result = populate_dev(root, &rootfs, is_shared, gid, supply, &mut state);
+    let result = populate_dev(root, &rootfs, is_shared, gid, supply, cdi, &mut state);
     if result.is_err() {
         roll_back_dev(root, &state);
     }
@@ -521,6 +690,7 @@ fn populate_dev(
     is_shared: &dyn Fn(&OwnedFd) -> Result<bool, ExecError>,
     gid: sys::DevptsGid,
     supply: DeviceSupply,
+    cdi: &[CdiDeviceNodeRequest],
     state: &mut DevState,
 ) -> Result<(DeviceReport, NullNodeSource), ExecError> {
     let (opened, created) = open_dev_dir(root, rootfs)?;
@@ -548,8 +718,12 @@ fn populate_dev(
 
     let mount = mount_fd.as_fd();
     let mut nodes = Vec::with_capacity(DEFAULT_DEVICES.len());
+    let mut cdi_nodes = Vec::new();
     match supply {
         DeviceSupply::Mknod => {
+            if !cdi.is_empty() {
+                return Err(rootful_cdi_error());
+            }
             for d in &DEFAULT_DEVICES {
                 let status = match mknod_syscall(mount, d) {
                     Ok(()) => {
@@ -572,7 +746,7 @@ fn populate_dev(
             }
         }
         DeviceSupply::BindFromHost => {
-            bind_host_devices(mount, &mut state.binds)?;
+            cdi_nodes = bind_host_devices(mount, cdi, &mut state.binds)?;
             for d in &DEFAULT_DEVICES {
                 nodes.push(node_outcome(d, DeviceNodeStatus::BoundFromHost));
             }
@@ -594,6 +768,7 @@ fn populate_dev(
             nodes,
             links,
             devpts,
+            cdi_nodes,
             dev_mount,
         },
         null,
@@ -655,8 +830,8 @@ fn host_node_path(d: &DefaultDevice) -> PathBuf {
 ///
 /// ホストの `/dev` は `MountIsolation::establish` の `unshare(CLONE_NEWNS)` の後・`pivot_root` の前に開く（`open_tree` の `check_mnt`
 /// が、fd のマウントが呼び出しスレッドの mount namespace に属することを要求するため。`sys::open_tree_clone` の doc）。
-/// bind 元は固定表の名前だけで、任意のパス・major/minor を受け付ける経路は作らない（CDI の deviceNodes は
-/// TASK-127 の別経路）。`open_tree`・`move_mount` は seccomp の適用前に呼ぶ（既定の拒否集合に含まれるため）。
+/// bind 元は固定表の名前と、`CdiDeviceNodeRequest` で検証した CDI のノードだけ（照合は sys の
+/// `open_verified_cdi_host_node`）。`open_tree`・`move_mount` は seccomp の適用前に呼ぶ（既定の拒否集合に含まれるため）。
 ///
 /// 6 種それぞれについて、(1) ホストの `/dev` の fd 起点で `<名前>` を `O_PATH|O_NOFOLLOW` で開き、(2) その fd の `fstat`
 /// で文字デバイスと `rdev`（固定表の major/minor）を確かめ（不一致は `host_device_node_unexpected` の違反記録付きで
@@ -673,17 +848,24 @@ fn host_node_path(d: &DefaultDevice) -> PathBuf {
 /// 相当で開けないと考えられる一方、bind はホストの devtmpfs の superblock を保つため開けるはずだが、
 /// カーネルのソース（`may_open_dev`・`alloc_super`）での確認は本実装では行っておらず、実機での `/dev/null`
 /// への書き込みと `/dev/zero` の読み出しの結合試験（`default_devices`）が裏付ける（未確認）。
-fn bind_host_devices(mount: BorrowedFd<'_>, binds: &mut Vec<BoundNode>) -> Result<(), ExecError> {
+///
+/// 続けて同じホストの `/dev` の fd で CDI のノード（`cdi`）を [`bind_cdi_node`] で bind する（GPU-2）。
+fn bind_host_devices(
+    mount: BorrowedFd<'_>,
+    cdi: &[CdiDeviceNodeRequest],
+    binds: &mut Vec<BoundNode>,
+) -> Result<Vec<CdiDeviceNodeOutcome>, ExecError> {
     let host_dev =
         open_host_dev_syscall().map_err(|e| ExecError::from_sys(e, STAGE, "open(host /dev)"))?;
     for d in &DEFAULT_DEVICES {
         bind_one(host_dev.as_fd(), mount, d, binds)?;
     }
-    Ok(())
+    cdi.iter()
+        .map(|req| bind_cdi_node(host_dev.as_fd(), mount, req, binds))
+        .collect()
 }
 
-/// 1 ノードの bind: ホストのノードを開いて検証 → 空ファイルを作って固定 → 複製 → 接続 → 再確認。
-/// 変更は作成の直後から `binds` に記録し、どこで失敗しても [`roll_back_dev`] が外せる。
+/// 1 ノードの bind: ホストのノードを開いて検証 → [`attach_bind`]。
 fn bind_one(
     host_dev: BorrowedFd<'_>,
     mount: BorrowedFd<'_>,
@@ -695,32 +877,76 @@ fn bind_one(
     let host_fd = open_host_node_syscall(host_dev, d)
         .map_err(|e| ExecError::from_sys(e, STAGE, &format!("openat(host /dev/{name})")))?;
     let verified = verify_host_node(host_fd, d).map_err(|e| host_node_error(e, d))?;
+    attach_bind(mount, d.name, (d.major, d.minor), binds, || {
+        open_tree_syscall(&verified, d.name)
+    })
+}
 
+/// CDI の 1 ノードの bind: ホストの `/dev` の fd 起点で辿って照合（Q2〜Q5）→ [`attach_bind`]。
+/// 照合した fd を複製し、パスを開き直さない。
+fn bind_cdi_node(
+    host_dev: BorrowedFd<'_>,
+    mount: BorrowedFd<'_>,
+    req: &CdiDeviceNodeRequest,
+    binds: &mut Vec<BoundNode>,
+) -> Result<CdiDeviceNodeOutcome, ExecError> {
+    let verified =
+        verify_cdi_host_node(host_dev, req).map_err(|e| cdi_node_error(e, req.path()))?;
+    // 字句検証で印字可能な ASCII に限っているため NUL は含まない。
+    let name = CString::new(req.dev_relative_path()).map_err(|_| {
+        ExecError::new(
+            ErrorCode::Internal,
+            STAGE,
+            "the CDI device node name has a NUL",
+        )
+    })?;
+    let (major, minor) = req.device_number();
+    attach_bind(mount, &name, (major, minor), binds, || {
+        open_tree_cdi_syscall(&verified, &name)
+    })?;
+    Ok(CdiDeviceNodeOutcome {
+        path: req.path().to_owned(),
+        major,
+        minor,
+        status: DeviceNodeStatus::BoundFromHost,
+    })
+}
+
+/// 検証済みのノードを載せる: 空ファイルを作って固定 → `tree` で複製 → 接続 → 再確認。
+/// 変更は作成の直後から `binds` に記録し、どこで失敗しても [`roll_back_dev`] が外せる。
+fn attach_bind(
+    mount: BorrowedFd<'_>,
+    name: &CStr,
+    device: (u32, u32),
+    binds: &mut Vec<BoundNode>,
+    tree: impl FnOnce() -> Result<OwnedFd, SysError>,
+) -> Result<(), ExecError> {
+    let shown = name.to_string_lossy();
     // 空ファイルを `O_EXCL` で作り、作成の fd を識別情報として直ちに記録する。
-    let created = match create_bind_target(mount, d) {
+    let created = match create_bind_target(mount, name) {
         Ok(fd) => fd,
         Err(SysError::Os(sys::EEXIST)) => {
             return Err(ExecError::new(
                 ErrorCode::FailedPrecondition,
                 STAGE,
-                format!("the bind target dev/{name} already exists"),
+                format!("the bind target dev/{shown} already exists"),
             ));
         }
         Err(e) => {
             return Err(ExecError::from_sys(
                 e,
                 STAGE,
-                &format!("openat(create dev/{name})"),
+                &format!("openat(create dev/{shown})"),
             ));
         }
     };
     binds.push(BoundNode {
-        device: d,
+        name: name.to_owned(),
         target: Some(created),
         mounted: None,
     });
-    let target = sys::open_path_nofollow(mount, d.name)
-        .map_err(|e| ExecError::from_sys(e, STAGE, &format!("openat(bind target dev/{name})")))?;
+    let target = sys::open_path_nofollow(mount, name)
+        .map_err(|e| ExecError::from_sys(e, STAGE, &format!("openat(bind target dev/{shown})")))?;
     // 作成と開き直しの間の差し替えを同一 inode の照合で塞ぐ。
     let same = binds
         .last()
@@ -731,23 +957,22 @@ fn bind_one(
         return Err(ExecError::new(
             ErrorCode::FailedPrecondition,
             STAGE,
-            format!("the bind target dev/{name} was replaced right after creation"),
+            format!("the bind target dev/{shown} was replaced right after creation"),
         ));
     }
 
     // 複製して空ファイルの上へ載せる。接続に成功してから fd を記録する。
-    let tree =
-        open_tree_syscall(&verified, d).map_err(|e| bind_api_error(e, "open_tree", &name))?;
-    move_mount_syscall(tree.as_fd(), target.as_fd(), d)
-        .map_err(|e| bind_api_error(e, "move_mount", &name))?;
+    let tree = tree().map_err(|e| bind_api_error(e, "open_tree", &shown))?;
+    move_mount_syscall(tree.as_fd(), target.as_fd(), name)
+        .map_err(|e| bind_api_error(e, "move_mount", &shown))?;
     let Some(record) = binds.last_mut() else {
         return Ok(());
     };
     let own = &*record.mounted.insert(tree);
 
     // 載せた後に名前を開き直し、文字デバイス・`rdev`・自分のマウントであることを再確認する。
-    let observed = observe_bound_node(mount, d, own)?;
-    check_bound_node(observed, d)
+    let observed = observe_bound_node(mount, name, device, own)?;
+    check_bound_node(observed, name, device)
 }
 
 /// ホストのノードの種別と `rdev` の照合は `sys::verify_device_node_fd`（fd の `fstat`）で行う。
@@ -783,6 +1008,28 @@ fn verify_host_node(
         return Err(e);
     }
     sys::verify_device_node_fd(fd, d.node)
+}
+
+#[cfg(not(test))]
+fn verify_cdi_host_node(
+    host_dev: BorrowedFd<'_>,
+    req: &CdiDeviceNodeRequest,
+) -> Result<VerifiedCdiDeviceNodeFd, CdiDeviceNodeError> {
+    sys::cdi_device_node::open_verified_cdi_host_node(host_dev, req)
+}
+
+/// dry-run でも照合は実際に行う（`HOST_DEV_SCRIPT` が無ければ実 `/dev`）。照合の事実だけを記録する。
+#[cfg(test)]
+fn verify_cdi_host_node(
+    host_dev: BorrowedFd<'_>,
+    req: &CdiDeviceNodeRequest,
+) -> Result<VerifiedCdiDeviceNodeFd, CdiDeviceNodeError> {
+    tests::EVENTS.with(|e| {
+        e.borrow_mut().push(tests::Event::VerifyHostNode {
+            name: req.dev_relative_path().to_owned(),
+        })
+    });
+    sys::cdi_device_node::open_verified_cdi_host_node(host_dev, req)
 }
 
 /// ホスト側ノードの検証失敗をエラーにする。文字デバイスでない・`rdev` 違いは bind 元の不正として違反記録つきで
@@ -836,16 +1083,17 @@ struct BoundObservation {
 
 /// bind 後の再確認（純粋関数）。文字デバイス・`rdev` 一致・自分のマウントのときだけ通る。違反記録なしの
 /// `FailedPrecondition` で拒否する（rootful の [`check_created_node`] と同じ扱い。名前の差し替えの兆候）。
-fn check_bound_node(o: BoundObservation, d: &DefaultDevice) -> Result<(), ExecError> {
-    let name = d.name.to_string_lossy();
-    if !o.is_char || o.rdev != sys::makedev(d.major, d.minor) {
+fn check_bound_node(
+    o: BoundObservation,
+    name: &CStr,
+    (major, minor): (u32, u32),
+) -> Result<(), ExecError> {
+    let name = name.to_string_lossy();
+    if !o.is_char || o.rdev != sys::makedev(major, minor) {
         return Err(ExecError::new(
             ErrorCode::FailedPrecondition,
             STAGE,
-            format!(
-                "the bound device node {name} does not match {}:{} after bind",
-                d.major, d.minor
-            ),
+            format!("the bound device node {name} does not match {major}:{minor} after bind"),
         ));
     }
     if o.after_mnt_id != o.own_mnt_id {
@@ -867,12 +1115,17 @@ fn fd_identity(fd: &OwnedFd) -> Option<(u64, u64)> {
 #[cfg(not(test))]
 fn observe_bound_node(
     mount: BorrowedFd<'_>,
-    d: &DefaultDevice,
+    name: &CStr,
+    _device: (u32, u32),
     own: &OwnedFd,
 ) -> Result<BoundObservation, ExecError> {
-    let name = d.name.to_string_lossy();
-    let after = sys::open_path_nofollow(mount, d.name)
-        .map_err(|e| ExecError::from_sys(e, STAGE, &format!("openat(bound dev/{name})")))?;
+    let after = sys::open_path_nofollow(mount, name).map_err(|e| {
+        ExecError::from_sys(
+            e,
+            STAGE,
+            &format!("openat(bound dev/{})", name.to_string_lossy()),
+        )
+    })?;
     let meta = std::fs::File::from(
         after
             .try_clone()
@@ -893,12 +1146,13 @@ fn observe_bound_node(
 #[cfg(test)]
 fn observe_bound_node(
     _mount: BorrowedFd<'_>,
-    d: &DefaultDevice,
+    name: &CStr,
+    (major, minor): (u32, u32),
     _own: &OwnedFd,
 ) -> Result<BoundObservation, ExecError> {
     tests::EVENTS.with(|e| {
         e.borrow_mut().push(tests::Event::RecheckBound {
-            name: d.name.to_string_lossy().into_owned(),
+            name: name.to_string_lossy().into_owned(),
         })
     });
     let scripted = tests::OBSERVE_BOUND_SCRIPT.with(|s| {
@@ -911,7 +1165,7 @@ fn observe_bound_node(
     });
     Ok(scripted.unwrap_or(BoundObservation {
         is_char: true,
-        rdev: sys::makedev(d.major, d.minor),
+        rdev: sys::makedev(major, minor),
         own_mnt_id: 2,
         after_mnt_id: 2,
     }))
@@ -954,31 +1208,33 @@ fn open_host_node_syscall(
 
 /// bind 先の空ファイルをモード 0・`O_EXCL|O_NOFOLLOW` で作る。`cfg(test)` でも実ファイルシステム
 /// （一時ディレクトリ）に作り、順序の照合のため作成の事実を記録する。
-fn create_bind_target(mount: BorrowedFd<'_>, d: &DefaultDevice) -> Result<OwnedFd, SysError> {
+fn create_bind_target(mount: BorrowedFd<'_>, name: &CStr) -> Result<OwnedFd, SysError> {
     #[cfg(test)]
     tests::EVENTS.with(|e| {
         e.borrow_mut().push(tests::Event::CreateBindTarget {
-            name: d.name.to_string_lossy().into_owned(),
+            name: name.to_string_lossy().into_owned(),
         })
     });
-    sys::create_file_excl_at(mount, d.name, 0)
+    sys::create_file_excl_at(mount, name, 0)
 }
 
 #[cfg(not(test))]
-fn open_tree_syscall(
-    node: &sys::VerifiedDeviceNodeFd,
-    _d: &DefaultDevice,
-) -> Result<OwnedFd, SysError> {
+fn open_tree_syscall(node: &sys::VerifiedDeviceNodeFd, _name: &CStr) -> Result<OwnedFd, SysError> {
     sys::open_tree_clone(node)
+}
+
+#[cfg(not(test))]
+fn open_tree_cdi_syscall(
+    node: &VerifiedCdiDeviceNodeFd,
+    _name: &CStr,
+) -> Result<OwnedFd, SysError> {
+    sys::cdi_device_node::open_tree_clone_cdi(node)
 }
 
 /// dry-run: 新マウント API を呼ばず、複製の代わりに検証済みの fd の複製を返す。`OPEN_TREE_SCRIPT` に積んだ失敗を
 /// 先頭から返せる。
 #[cfg(test)]
-fn open_tree_syscall(
-    node: &sys::VerifiedDeviceNodeFd,
-    d: &DefaultDevice,
-) -> Result<OwnedFd, SysError> {
+fn open_tree_syscall(node: &impl std::os::fd::AsFd, name: &CStr) -> Result<OwnedFd, SysError> {
     let scripted = tests::OPEN_TREE_SCRIPT.with(|s| {
         let mut s = s.borrow_mut();
         if s.is_empty() {
@@ -989,22 +1245,26 @@ fn open_tree_syscall(
     });
     tests::EVENTS.with(|e| {
         e.borrow_mut().push(tests::Event::OpenTree {
-            name: d.name.to_string_lossy().into_owned(),
+            name: name.to_string_lossy().into_owned(),
         })
     });
     if let Some(Err(e)) = scripted {
         return Err(e);
     }
-    std::os::fd::AsFd::as_fd(node)
+    node.as_fd()
         .try_clone_to_owned()
         .map_err(|_| SysError::Os(sys::EBADF))
 }
+
+/// dry-run は基本 6 種と同じ（照合済みの fd の複製を返す）。
+#[cfg(test)]
+use open_tree_syscall as open_tree_cdi_syscall;
 
 #[cfg(not(test))]
 fn move_mount_syscall(
     from: BorrowedFd<'_>,
     to: BorrowedFd<'_>,
-    _d: &DefaultDevice,
+    _name: &CStr,
 ) -> Result<(), SysError> {
     sys::move_mount_empty_path(from, to)
 }
@@ -1014,11 +1274,11 @@ fn move_mount_syscall(
 fn move_mount_syscall(
     _from: BorrowedFd<'_>,
     _to: BorrowedFd<'_>,
-    d: &DefaultDevice,
+    name: &CStr,
 ) -> Result<(), SysError> {
     tests::EVENTS.with(|e| {
         e.borrow_mut().push(tests::Event::MoveMount {
-            name: d.name.to_string_lossy().into_owned(),
+            name: name.to_string_lossy().into_owned(),
         })
     });
     let scripted = tests::MOVE_MOUNT_SCRIPT.with(|s| {
@@ -1235,11 +1495,11 @@ fn roll_back_dev(root: BorrowedFd<'_>, state: &DevState) {
                 let _ = umount_dev_syscall(&target);
             }
             if let Some(created) = &b.target
-                && name_is_same_inode(mount.as_fd(), b.device.name, created, |d, n| {
+                && name_is_same_inode(mount.as_fd(), &b.name, created, |d, n| {
                     sys::open_path_nofollow(d, n)
                 })
             {
-                remove_bind_target(mount, b.device);
+                remove_bind_target(mount, &b.name);
             }
         }
         if let Ok(target) = CString::new(format!("/proc/thread-self/fd/{}", mount.as_raw_fd())) {
@@ -1274,14 +1534,14 @@ fn name_is_same_inode(
 
 /// 後始末で、この呼び出しが作った空ファイルを消す（同一 inode と確認済みの名前だけ。`remove_file` は
 /// 最後の要素を辿らない）。`cfg(test)` では順序の照合のため削除の事実を記録する。
-fn remove_bind_target(mount: &OwnedFd, d: &DefaultDevice) {
+fn remove_bind_target(mount: &OwnedFd, name: &CStr) {
     #[cfg(test)]
     tests::EVENTS.with(|e| {
         e.borrow_mut().push(tests::Event::RemoveBindTarget {
-            name: d.name.to_string_lossy().into_owned(),
+            name: name.to_string_lossy().into_owned(),
         })
     });
-    let path = fd_magic_path(mount.as_raw_fd()).join(d.name.to_string_lossy().as_ref());
+    let path = fd_magic_path(mount.as_raw_fd()).join(name.to_string_lossy().as_ref());
     let _ = std::fs::remove_file(path);
 }
 
@@ -3220,7 +3480,7 @@ mod tests {
             assert!(!t.0.join("dev").exists());
             take_calls();
         }
-        assert!(check_bound_node(ok, &DEFAULT_DEVICES[0]).is_ok());
+        assert!(check_bound_node(ok, c"null", (1, 3)).is_ok());
     }
 
     /// 後始末は、名前が差し替えられていたら（作った空ファイルと別 inode）消さない。
@@ -3239,7 +3499,7 @@ mod tests {
             mounted: Some(dev),
             pts: PtsState::default(),
             binds: vec![BoundNode {
-                device: &DEFAULT_DEVICES[0],
+                name: DEFAULT_DEVICES[0].name.to_owned(),
                 target: Some(created),
                 mounted: None,
             }],
@@ -3266,5 +3526,250 @@ mod tests {
             vec![(1, 3), (1, 5), (1, 7), (1, 8), (1, 9), (5, 0)]
         );
         assert_eq!(defaults, allowed);
+    }
+
+    // ---- rootless 経路: CDI の deviceNodes の bind（方式 A。GPU-2・CORE-6・SEC-5）----
+
+    /// ホストの `/dev/null`（c 1:3）を `/dev/cdi-null` として要求する。
+    fn cdi_null(path: &str) -> CdiDeviceNodeSpec<'_> {
+        CdiDeviceNodeSpec {
+            path,
+            host_path: "/dev/null",
+            kind: crate::sys::cdi_device_node::CdiNodeKind::Char,
+            major: 1,
+            minor: 3,
+            file_mode: None,
+            uid: None,
+            gid: None,
+            permissions: Some("rwm"),
+        }
+    }
+
+    /// [`create_default_devices_with_cdi`] の証跡検証の後の本体（rootless は単一 ID 写像）。
+    fn run_cdi_at(
+        root: BorrowedFd<'_>,
+        rootful: bool,
+        specs: &[CdiDeviceNodeSpec<'_>],
+    ) -> Result<DeviceReport, ExecError> {
+        let map = crate::rootless::single_id_mapping(1000).unwrap();
+        let source = if rootful {
+            DevptsGidSource::Rootful
+        } else {
+            DevptsGidSource::Rootless(&map)
+        };
+        let cdi = cdi_requests(source, specs)?;
+        create_default_devices_at_with_null(root, &|_| Ok(false), source, &cdi).map(|(r, _)| r)
+    }
+
+    /// GPU-2・CORE-6: CDI のノードは基本 6 種の後に、照合 → 空ファイル → 複製 → 接続 → 再確認の順で bind する。
+    #[test]
+    fn gpu2_core6_cdi_node_is_bound_after_default_nodes() {
+        take_calls();
+        let t = Tmp::new("cdi-order");
+        let report =
+            run_cdi_at(open_root(&t.0).as_fd(), false, &[cdi_null("/dev/cdi-null")]).unwrap();
+        let trace = bind_trace(&take_events());
+        assert_eq!(trace.len(), 6 * 6 + 5);
+        assert_eq!(
+            trace[36..],
+            [
+                "verify cdi-null",
+                "create cdi-null",
+                "open-tree cdi-null",
+                "move-mount cdi-null",
+                "recheck cdi-null",
+            ]
+        );
+        assert_eq!(
+            report.cdi_nodes,
+            vec![CdiDeviceNodeOutcome {
+                path: "/dev/cdi-null".to_owned(),
+                major: 1,
+                minor: 3,
+                status: DeviceNodeStatus::BoundFromHost,
+            }]
+        );
+        assert_eq!(report.nodes.len(), 6);
+        take_calls();
+    }
+
+    /// GPU-2・SEC-1（Q2・Q4）: 要求の誤り・rootful・入れ子・既定の名前との衝突は、何もマウントせずに拒否する。
+    #[test]
+    fn gpu2_sec1_cdi_request_errors_are_rejected_before_mount() {
+        let block = CdiDeviceNodeSpec {
+            kind: crate::sys::cdi_device_node::CdiNodeKind::Block,
+            ..cdi_null("/dev/sda")
+        };
+        let ro = CdiDeviceNodeSpec {
+            permissions: Some("r"),
+            ..cdi_null("/dev/cdi-null")
+        };
+        let too_many = vec![cdi_null("/dev/cdi-null"); MAX_CDI_NODES + 1];
+        let cases: Vec<(bool, Vec<CdiDeviceNodeSpec<'_>>, ErrorCode, &str)> = vec![
+            (
+                true,
+                vec![cdi_null("/dev/cdi-null")],
+                ErrorCode::FailedPrecondition,
+                "CDI device nodes are bound from the host only in rootless mode",
+            ),
+            (
+                false,
+                too_many,
+                ErrorCode::InvalidArgument,
+                "too many CDI device nodes (at most 128)",
+            ),
+            (
+                false,
+                vec![block],
+                ErrorCode::InvalidArgument,
+                "the CDI device node request is invalid: only character devices can be bound in rootless mode",
+            ),
+            (
+                false,
+                vec![ro],
+                ErrorCode::InvalidArgument,
+                "the CDI device node request is invalid: permissions must be rw or rwm",
+            ),
+            (
+                false,
+                vec![cdi_null("/dev/../null")],
+                ErrorCode::InvalidArgument,
+                "the CDI device node request is invalid: path",
+            ),
+            (
+                false,
+                vec![cdi_null("/dev/dri/card0")],
+                ErrorCode::Unimplemented,
+                "CDI device nodes below a subdirectory of /dev are not supported yet",
+            ),
+            (
+                false,
+                vec![cdi_null("/dev/cdi-null"), cdi_null("/dev/cdi-null")],
+                ErrorCode::InvalidArgument,
+                "the CDI device node /dev/cdi-null is requested twice",
+            ),
+        ];
+        for (rootful, specs, code, message) in cases {
+            take_calls();
+            let t = Tmp::new("cdi-request");
+            let err = run_cdi_at(open_root(&t.0).as_fd(), rootful, &specs).unwrap_err();
+            assert_eq!((err.code, err.message.as_str()), (code, message));
+            assert!(err.violation.is_none());
+            assert!(take_events().is_empty(), "{message}");
+            assert!(!t.0.join("dev").exists());
+        }
+        let names = DEFAULT_DEVICES
+            .iter()
+            .map(|d| d.name.to_str().unwrap())
+            .chain(DEFAULT_LINKS.iter().map(|l| l.name.to_str().unwrap()))
+            .chain(RESERVED_DEV_NAMES);
+        for name in names {
+            let path = format!("/dev/{name}");
+            let t = Tmp::new("cdi-reserved");
+            let err = run_cdi_at(open_root(&t.0).as_fd(), false, &[cdi_null(&path)]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            assert_eq!(
+                err.message,
+                format!("the CDI device node {path} collides with a default /dev entry")
+            );
+            assert!(take_events().is_empty(), "{name}");
+        }
+        take_calls();
+    }
+
+    /// GPU-2・SEC-4（Q6）: ホストのノードの不一致は bind せず、検証済みのコンテナ側パスで違反を記録し、
+    /// 基本 6 種の bind も逆順に片付ける。
+    #[test]
+    fn gpu2_sec4_cdi_host_mismatch_is_a_violation_and_rolls_back() {
+        take_calls();
+        let t = Tmp::new("cdi-mismatch");
+        let spec = CdiDeviceNodeSpec {
+            minor: 5,
+            ..cdi_null("/dev/cdi-null")
+        };
+        let err = run_cdi_at(open_root(&t.0).as_fd(), false, &[spec]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition);
+        assert_eq!(err.stage, IsolationStage::CreateDevices);
+        let v = err.violation.as_ref().expect("violation record");
+        assert_eq!(v.reason, ViolationReason::CdiDeviceNodeUnexpected);
+        assert_eq!(
+            v.audit_path().map(|p| p.as_path()),
+            Some(Path::new("/dev/cdi-null"))
+        );
+        let trace = bind_trace(&take_events());
+        assert_eq!(trace[36], "verify cdi-null");
+        assert_eq!(trace[37], "remove tty");
+        assert!(!trace.iter().any(|e| e == "create cdi-null"));
+        assert!(!t.0.join("dev").exists());
+        take_calls();
+    }
+
+    /// CORE-1・GPU-2: 2 件目の CDI のノードの `move_mount` が失敗したら、その空ファイルから載せ済みの 1 件目・
+    /// 基本 6 種まで逆順に片付ける。
+    #[test]
+    fn gpu2_core1_cdi_bind_failure_rolls_back_in_reverse() {
+        take_calls();
+        let t = Tmp::new("cdi-midway");
+        MOVE_MOUNT_SCRIPT.with(|s| {
+            let mut v = vec![Ok(()); 7];
+            v.push(Err(SysError::Os(sys::EINVAL)));
+            *s.borrow_mut() = v;
+        });
+        let specs = [cdi_null("/dev/cdi-a"), cdi_null("/dev/cdi-b")];
+        let err = run_cdi_at(open_root(&t.0).as_fd(), false, &specs).unwrap_err();
+        assert!(
+            err.message.starts_with("move_mount(dev/cdi-b) failed"),
+            "{}",
+            err.message
+        );
+        let trace = bind_trace(&take_events());
+        assert_eq!(
+            trace[trace.len() - 8..],
+            [
+                "remove cdi-b",
+                "remove cdi-a",
+                "remove tty",
+                "remove urandom",
+                "remove random",
+                "remove full",
+                "remove zero",
+                "remove null"
+            ]
+        );
+        assert!(!t.0.join("dev").exists());
+        take_calls();
+    }
+
+    /// 照合以外の失敗の写し方: 不在は `NotFound`、mount ID を読めないのは `FailedPrecondition`、未対応は
+    /// `Unimplemented`。いずれも違反にしない。
+    #[test]
+    fn gpu2_cdi_node_error_mapping_is_exact() {
+        let cases = [
+            (
+                CdiDeviceNodeError::Sys(SysError::Os(sys::ENOENT)),
+                ErrorCode::NotFound,
+                "the host node for the CDI device node /dev/x does not exist",
+            ),
+            (
+                CdiDeviceNodeError::MountIdUnreadable,
+                ErrorCode::FailedPrecondition,
+                "the mount ID of the host CDI device node is unreadable",
+            ),
+            (
+                CdiDeviceNodeError::Sys(SysError::Unsupported),
+                ErrorCode::Unimplemented,
+                "the rootless device bind is not supported on this platform",
+            ),
+            (
+                CdiDeviceNodeError::InvalidPath { host: true },
+                ErrorCode::InvalidArgument,
+                "the CDI device node request is invalid: hostPath",
+            ),
+        ];
+        for (e, code, message) in cases {
+            let err = cdi_node_error(e, "/dev/x");
+            assert_eq!((err.code, err.message.as_str()), (code, message));
+            assert!(err.violation.is_none());
+        }
     }
 }

@@ -58,6 +58,8 @@ compile_error!(
 pub mod adapter;
 #[cfg(target_os = "linux")]
 pub mod audit_relay;
+#[cfg(target_os = "linux")]
+mod cdi_options;
 #[cfg(unix)]
 pub mod extract_identity;
 mod flock_release;

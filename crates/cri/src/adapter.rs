@@ -163,6 +163,19 @@ impl From<&ContainerStatus> for RuntimeContainerStatus {
 /// `CreateRequest` からしか入らず、CRI 利用者の annotations や config.json の値は混ざらない。
 pub const CRI_IMAGE_ID_ANNOTATION: &str = "io.fandhe.container.cri.image-id";
 
+/// CRI の `cdi_devices` の完全修飾名を実行層へ渡す `CreateRequest` の annotations の予約キー（GPU-2・CRI-2・#2774）。
+///
+/// 値は名前を `,` で連結したもの。実行層（plugin-cri）は値を信頼せず、起動オプション文書の上限と形で検証し直す。
+/// 名前の合計は core の annotations の合計の上限（`ANNOTATIONS_MAX_TOTAL_BYTES`）にも収まる必要があり、超えれば `INVALID_ARGUMENT`。
+///
+/// 未接続（REPAIR-3）: cri はまだこの注釈を付けない。CreateContainer の `cdi_devices` は bundle 変換で `UNIMPLEMENTED` の
+/// まま拒否され、plugin-cri の書き手には届かない（fail-closed）。配線は後続の PR で行う。
+pub const CRI_CDI_DEVICES_ANNOTATION: &str = "io.fandhe.container.cri.cdi-devices";
+/// `cdi_devices` の最大件数（supervisor の起動オプション文書の `CDI_DEVICE_MAX_RECORDS` と同じ。plugin-cri の試験で照合）。
+pub const CRI_CDI_DEVICES_MAX: usize = 128;
+/// CDI の名前 1 件の最大バイト数（supervisor の `CDI_DEVICE_RECORD_MAX` と同じ。plugin-cri の試験で照合）。
+pub const CRI_CDI_DEVICE_NAME_MAX: usize = 256;
+
 /// delete の後始末 1 件の結果を CRI 側の語彙へ写した値（core の `CleanupOutcome` を写す。
 /// OCI-7・CRI-2・SUP-7・REPAIR-4・#2633）。
 ///

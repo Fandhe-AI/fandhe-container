@@ -43,6 +43,8 @@ use fandhe_container_core::traits::{
     PortMapping, PublishPortRequest, StartRequest, StateRecord, StateRequest, StateStore,
     StopRequest, TraitError,
 };
+#[cfg(not(target_os = "linux"))]
+use fandhe_container_cri::adapter::CRI_CDI_DEVICES_ANNOTATION;
 #[cfg(unix)]
 use fandhe_container_cri::adapter::CRI_IMAGE_ID_ANNOTATION;
 use fandhe_container_cri::adapter::{
@@ -2220,12 +2222,13 @@ fn launch_unavailable() -> TraitError {
     TraitError::new(ErrorCode::Unimplemented, MSG_LAUNCH_UNAVAILABLE)
 }
 
-impl ContainerRuntime for CoreLifecycleRuntime {
-    fn create(&self, req: &CreateRequest) -> Result<ContainerStatus, TraitError> {
-        // create 全体の絶対期限（`PLUGIN_RUNTIME_TIMEOUT` 未満。REPAIR-5）。イメージ参照の排他待ちはここからの残りで割り当てる。
-        #[cfg(unix)]
-        let deadline = Instant::now() + PLUGIN_RUNTIME_TIMEOUT;
-        self.reclaim_before_create(req.id())?;
+impl CoreLifecycleRuntime {
+    /// core の create（イメージ参照つきなら在庫の登録も）。`deadline` は create 全体の絶対期限（REPAIR-5）。
+    fn create_core(
+        &self,
+        req: &CreateRequest,
+        #[cfg(unix)] deadline: Instant,
+    ) -> Result<ContainerStatus, TraitError> {
         #[cfg(unix)]
         if let (Some(root), Some(image_id)) = (
             self.image_store_root.as_deref(),
@@ -2244,6 +2247,45 @@ impl ContainerRuntime for CoreLifecycleRuntime {
         created
             .map(|r| status_with_instance(&r))
             .map_err(to_trait_error)
+    }
+}
+
+impl ContainerRuntime for CoreLifecycleRuntime {
+    fn create(&self, req: &CreateRequest) -> Result<ContainerStatus, TraitError> {
+        // create 全体の絶対期限（`PLUGIN_RUNTIME_TIMEOUT` 未満。REPAIR-5）。イメージ参照の排他待ちはここからの残りで割り当てる。
+        #[cfg(unix)]
+        let deadline = Instant::now() + PLUGIN_RUNTIME_TIMEOUT;
+        self.reclaim_before_create(req.id())?;
+        // CRI の cdi_devices を文書へ書き、core の create が終わるまでロックを持つ。失敗したら書いた文書を消す（GPU-2・SUP-12）。
+        #[cfg(target_os = "linux")]
+        {
+            let store = Arc::clone(&self.store);
+            let id = req.id().clone();
+            let root = self.store.host_state_root();
+            let id_absent = move || Self::id_is_absent(&store, &id);
+            if let Some((bound, prepared)) =
+                crate::cdi_options::prepare(root, &self.recorder, req, id_absent, deadline)?
+            {
+                let created = self.create_core(&bound, deadline);
+                if created.is_err() {
+                    // 巻き戻しの失敗は元のエラーを優先する。残った文書は記録が無いので次の create / delete が掃除する。
+                    let _ = crate::cdi_options::rollback(prepared, deadline);
+                }
+                return created;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if req.annotations().get(CRI_CDI_DEVICES_ANNOTATION).is_some() {
+            return Err(TraitError::new(
+                ErrorCode::Unimplemented,
+                "cdi devices are not supported on this platform",
+            ));
+        }
+        self.create_core(
+            req,
+            #[cfg(unix)]
+            deadline,
+        )
     }
 
     #[cfg(target_os = "linux")]

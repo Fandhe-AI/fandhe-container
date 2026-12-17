@@ -2,7 +2,7 @@
 
 rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` をコンテナの `/dev` へ供給する方式を整理する。core の rootless の基本デバイス 6 種の供給（`open_tree(2)` + `move_mount(2)`、#1659・#1660）を CDI のノードへ広げられるか、広げるなら何を条件にするかを判断材料にまとめる。
 
-> **位置づけ**: 状態は **オーナー承認待ち**（[#2986](https://github.com/Fandhe-AI/fandhe-container/issues/2986)）。本書は決定ではなく判断材料である。承認が出るまで、`crates/gpu` の `create_device_nodes` は rootless の `mknod` の `EPERM` を `PermissionDenied` で返す現状を保つ（fail-closed）。本書の時点で製品コードは 1 行も変えておらず、承認を得たものも無い。
+> **位置づけ**: 状態は **オーナー承認済み**（2026-12-17、[#3000 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/3000#issuecomment-7792746214)）。判断シート Q1〜Q7 はすべて推奨どおり決定した（元の検討は [#2986](https://github.com/Fandhe-AI/fandhe-container/issues/2986)）。実装は分割案の issue で進め、実装が入るまで `crates/gpu` の `create_device_nodes` は rootless の `mknod` の `EPERM` を `PermissionDenied` で返す現状を保つ（fail-closed）。spec 側で rootless の CDI 供給を GPU-2 の範囲に入れるかは spec リポの課題で、本承認では決めていない。
 
 - 対象ビヘイビア: GPU-2・GPU-4・CORE-6・SEC-5・SEC-1・SEC-4。関連: GPU-3・OCI-4・PLUG-1・PLUG-11・REPAIR-3・REPAIR-4
 - タスク: TASK-127 追補・TASK-129。関連 issue: #1659・#1660・#1676・#2979（TASK-127.1 の `deviceNodes` の mknod）・#563（TASK-129.4）・#553（TASK-128）・#2774・#2241
@@ -105,7 +105,7 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 
 - 候補 (i): core の `sys` と `exec::devices` に、gpu が作れる「検証済みのノードの要求」（core 所有の型）を受ける安全な入口を置く
 - 候補 (ii): gpu の `sys` に `open_tree`・`move_mount` を重複して実装する
-- 推奨は「`unsafe` を重複させない」ことまで。最終判断は「CDI の適用を core の起動経路へ配線する設計」（#2774 の前提。未起票・オーナー判断待ち）に従う
+- 推奨は「`unsafe` を重複させない」ことまで。最終判断は「CDI の適用を core の起動経路へ配線する設計」（#2774）に従う（Q7 の決定）
 - 依存の向きは gpu → core（Linux のみ。#562 で追加）のまま、core → gpu は張らない。PLUG-1・REPAIR-1 の観点で、境界をまたぐ型は下位 crate か core 所有にする
 
 ## 分離の論拠（GPU-4・SEC-5・SEC-1）
@@ -119,8 +119,8 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 
 ## 監査と観測（SEC-4・REPAIR-4）
 
-- 照合に失敗したら bind せずに拒否し、違反記録を残す。理由は既存の `host_device_node_unexpected` の再利用か CDI 専用の理由の新設かを Q6 で決める
-- 記録するパスは、spec 由来の値をそのまま載せず、長さ上限と字句検証を通した値に限る案を推奨する（gpu のエラー文言が固定でパスを含めない方針、OWASP A09 と揃える）
+- 照合に失敗したら bind せずに拒否し、違反記録を残す。理由は CDI 専用のものを新設する（Q6 の決定。既存の `host_device_node_unexpected` は再利用しない）
+- 記録するパスは、spec 由来の値をそのまま載せず、長さ上限と字句検証を通した値に限る（Q6 の決定。gpu のエラー文言が固定でパスを含めない方針、OWASP A09 と揃える）
 - 成功の結果は core の `DeviceNodeStatus::BoundFromHost` に相当する状態と観測値で報告する
 
 ## 残余（REPAIR-3）
@@ -134,19 +134,19 @@ rootless（非特権 user namespace）で、検証済みの CDI `deviceNodes` �
 
 ## 判断シート（オーナー承認事項）
 
-番号で答えられる形にする。推奨を併記する。
+番号で答えられる形にする。推奨を併記する。2026-12-17 にオーナーが全問を推奨どおり承認した（「決定」の列。記録は #3000 のコメント）。
 
-| Q | 問い | 推奨 |
-| - | ---- | ---- |
-| Q1 | 方式 A か B か | A（承認されなければ B のまま） |
-| Q2 | 文字デバイスに限るか | 限る |
-| Q3 | `fileMode`・`uid`・`gid` がホストの値と食い違うとき拒否か報告のみか | 拒否 |
-| Q4 | `rw` を含まない `permissions` を rootless で拒否するか | 拒否 |
-| Q5 | ホストのノードのマウントがホストの `/dev` と同じマウント（devtmpfs）であることを mount ID で照合するか | 照合する |
-| Q6 | 違反の理由を再利用するか新設するか。記録するパスの扱い | 新設し、検証済みの値だけ記録 |
-| Q7 | 置き場所は #2774 の配線の設計に委ねるか | 委ねる（`unsafe` の重複だけ避ける） |
+| Q | 問い | 推奨 | 決定 |
+| - | ---- | ---- | ---- |
+| Q1 | 方式 A か B か | A（承認されなければ B のまま） | 推奨どおり |
+| Q2 | 文字デバイスに限るか | 限る | 推奨どおり |
+| Q3 | `fileMode`・`uid`・`gid` がホストの値と食い違うとき拒否か報告のみか | 拒否 | 推奨どおり |
+| Q4 | `rw` を含まない `permissions` を rootless で拒否するか | 拒否 | 推奨どおり |
+| Q5 | ホストのノードのマウントがホストの `/dev` と同じマウント（devtmpfs）であることを mount ID で照合するか | 照合する | 推奨どおり |
+| Q6 | 違反の理由を再利用するか新設するか。記録するパスの扱い | 新設し、検証済みの値だけ記録 | 推奨どおり |
+| Q7 | 置き場所は #2774 の配線の設計に委ねるか | 委ねる（`unsafe` の重複だけ避ける） | 推奨どおり |
 
-### 承認後に起票する実装 issue の分割案（起票は承認後）
+### 実装 issue の分割案
 
 | # | 内容 | 粒度 | 依存・ID |
 | - | ---- | ---- | -------- |

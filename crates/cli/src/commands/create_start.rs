@@ -2123,6 +2123,86 @@ mod tests {
             assert!(!options_store::options_path(&root, &id).exists());
         }
 
+        fn env_doc() -> ContainerOptionsDocument {
+            let args = CreateOptionArgs {
+                env: vec!["A=1".into()],
+                ..CreateOptionArgs::default()
+            };
+            create_options::document_of(&args, None).expect("doc")
+        }
+
+        /// SUP-12・REPAIR-3: 準備した文書は ID 単位のロックを持ち、手放すまで同じ ID の create / delete はロックを取れない。
+        #[test]
+        fn sup12_prepared_options_hold_the_id_lock() {
+            let base = TmpDir::new("optslock");
+            let rt = runtime(&base);
+            let root = rt.store.host_state_root().expect("root").to_path_buf();
+            let id = ContainerId::new("c1").expect("id");
+            let prepared = prepare_options_file(&rt, &id, &env_doc())
+                .expect("prepare")
+                .expect("state root");
+            let e = options_store::acquire_lock(&root, &id, Duration::ZERO).expect_err("held");
+            assert_eq!(e.code(), ErrorCode::Timeout);
+            drop(prepared);
+            options_store::acquire_lock(&root, &id, Duration::ZERO).expect("released");
+        }
+
+        /// SUP-12: 巻き戻しは自分が書いた inode だけを消す。差し替わった文書は残し、ロックファイルは消す。
+        #[test]
+        fn sup12_rollback_keeps_replaced_document_and_removes_lock_file() {
+            let base = TmpDir::new("optsswap");
+            let rt = runtime(&base);
+            let root = rt.store.host_state_root().expect("root").to_path_buf();
+            let id = ContainerId::new("c1").expect("id");
+            let prepared = prepare_options_file(&rt, &id, &env_doc())
+                .expect("prepare")
+                .expect("state root");
+            let path = options_store::options_path(&root, &id);
+            std::fs::remove_file(&path).expect("unlink");
+            options_store::write_new(&root, &id, &env_doc()).expect("replace");
+            rollback_options(prepared, &id).expect("rollback");
+            assert!(path.exists(), "a replaced document must not be removed");
+            let lock_file = options_store::options_dir(&root)
+                .join(options_store::LOCKS_DIR_NAME)
+                .join("c1");
+            assert!(!lock_file.exists());
+        }
+
+        /// SEC-1: 世代は利用者の label の予約キーを後勝ちで置き換え、文書と記録へ同じ値で入る。空の文書には付けない。
+        #[test]
+        fn sec1_bind_generation_overrides_reserved_label() {
+            let base = TmpDir::new("optsgen");
+            let rt = runtime(&base);
+            let req = build_create_request(&options_args(&base.0, "c1")).expect("req");
+            let forged = fandhe_container_core::traits::Annotations::new([
+                (
+                    options_store::GENERATION_ANNOTATION.to_owned(),
+                    "forged".to_owned(),
+                ),
+                ("tier".to_owned(), "web".to_owned()),
+            ])
+            .expect("annotations");
+            let req = req.with_annotations(forged);
+            let (bound, doc) = bind_generation(&rt, &req, &env_doc()).expect("bind");
+            let generation = bound
+                .annotations()
+                .get(options_store::GENERATION_ANNOTATION)
+                .expect("generation");
+            assert_eq!(generation.len(), 32);
+            assert_ne!(generation, "forged");
+            assert_eq!(doc.generation(), Some(generation));
+            assert_eq!(bound.annotations().get("tier"), Some("web"));
+
+            let plain = build_create_request(&options_args(&base.0, "c2")).expect("req");
+            let empty = ContainerOptionsDocument::default();
+            let (same, doc) = bind_generation(&rt, &plain, &empty).expect("bind");
+            assert_eq!(
+                same.annotations().get(options_store::GENERATION_ANNOTATION),
+                None
+            );
+            assert_eq!(doc.generation(), None);
+        }
+
         const IMG_DIGEST_2: &str =
             "sha256:b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
 

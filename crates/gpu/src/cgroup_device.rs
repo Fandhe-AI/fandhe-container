@@ -133,7 +133,8 @@ pub fn device_allow_list(nodes: &[ResolvedDeviceNode]) -> Vec<CgroupDeviceRule> 
 
 /// 許可リストを core の `DeviceRule` へ写す（GPU-4・TASK-129.3）。種別・major・minor・access が同じ規則は 1 件にまとめる。
 ///
-/// - エラー: 写せない規則（major 12 ビット・minor 20 ビットを超える番号、空の access）は捨てずに `InvalidArgument`
+/// - エラー: 写せない規則（major 12 ビット・minor 20 ビットを超える番号、空の access）は捨てずに `InvalidArgument`。
+///   件数が `CDI_APPLY_MAX_DEVICE_NODES` を超えるときも `InvalidArgument`
 /// - access の違う同じデバイスはまとめない（和を取ると `rw` の open を新たに許し、許可を広げるため）
 /// - 既定で閉じたデバイス（例: `c 5:1`）も CDI spec が挙げれば許す。spec の書き手は root と同格に扱う（mounts・hooks
 ///   で同等以上のことができる）。spec の置き場所の所有者の検査は配線側の要件（`docs/design/cri-devices-cdi.md`）。
@@ -142,9 +143,13 @@ pub fn device_allow_list(nodes: &[ResolvedDeviceNode]) -> Vec<CgroupDeviceRule> 
 pub fn to_core_device_rules(
     rules: &[CgroupDeviceRule],
 ) -> Result<Vec<fandhe_container_core::cgroups::DeviceRule>, CdiApplyError> {
+    use crate::cdi_apply::CDI_APPLY_MAX_DEVICE_NODES;
     use fandhe_container_core::cgroups::{DeviceAccess, DeviceRule, DeviceType};
     let invalid = |m: &'static str| CdiApplyError::new(CdiApplyErrorCode::InvalidArgument, m);
-    // 重複検査は O(n²)。入力は CDI_APPLY_MAX_DEVICE_NODES 件以下なので足りる。
+    // 重複検査は O(n²)。確保と走査の前に件数を CDI_APPLY_MAX_DEVICE_NODES 件以下に抑える（公開関数で呼び手を問わない）。
+    if rules.len() > CDI_APPLY_MAX_DEVICE_NODES {
+        return Err(invalid("too many cgroup device rules"));
+    }
     let mut out: Vec<DeviceRule> = Vec::with_capacity(rules.len());
     for r in rules {
         let ty = match r.ty {
@@ -274,6 +279,13 @@ mod tests {
         let core = to_core_device_rules(&vec![rule(c, 195, 0, 7); 1024]).unwrap();
         assert_eq!(core.len(), 1);
         assert!(DeviceProgram::with_extra_rules(&core).is_ok());
+        // 上限を超える件数は、まとめる前の確保・二乗走査に入る前に断る。
+        let e = to_core_device_rules(&vec![
+            rule(c, 195, 0, 7);
+            crate::cdi_apply::CDI_APPLY_MAX_DEVICE_NODES + 1
+        ])
+        .unwrap_err();
+        assert_eq!(e.code(), CdiApplyErrorCode::InvalidArgument);
 
         for bad in [
             rule(c, 1 << 12, 0, 7),

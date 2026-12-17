@@ -70,7 +70,7 @@ youki・Cloud Hypervisor・Firecracker・rust-vmm（およびその organization
 | `http` | =1.5.0 | UDS 上の tonic の接続（#454。cri / plugin の gRPC 面のみ） | #425 |
 | `tonic-prost-build` | =0.14.6 | build 時のみ: cri-api の `.proto` からのコード生成（CRI-3。default-features 無効・`transport`） | #425 |
 | `protox` | =0.9.1 | build 時のみ: 純 Rust の `.proto` 解析（`protoc` 不要。#670 の Task API メッセージの生成にも使う） | #425・#670 |
-| `serde-saphyr` | =1.3.0 | YAML（CDI spec・compose.yaml。GPU-1・STACK-3。直接の依存は crates/gpu と crates/compose-convert のみで core には入れない。gpu 経由で supervisor・cli・plugin-cri の Linux バイナリに推移で入る〔#2774。利用者の承認待ち〕。default-features 無効・`deserialize`。`from_str_with_options` で `Budget` を用途ごとに明示・`duplicate_keys: Error`・compose は `strict_booleans: true`） | #540 |
+| `serde-saphyr` | =1.3.0 | YAML（CDI spec・compose.yaml。GPU-1・STACK-3。直接の依存は crates/gpu と crates/compose-convert のみで core には入れない。gpu 経由で supervisor・cli・plugin-cri の Linux バイナリに推移で入る〔#2774。承認済み（2026-12-17、[記録コメント](https://github.com/Fandhe-AI/fandhe-container/pull/5546#issuecomment-7792754889)）〕。default-features 無効・`deserialize`。`from_str_with_options` で `Budget` を用途ごとに明示・`duplicate_keys: Error`・compose は `strict_booleans: true`） | #540 |
 | `toml` | =1.1.8 | 独自 TOML スタック定義の parse / serialize（STACK-1・CLI-4。default-features 無効・`std`/`serde`/`parse`/`display`、`unbounded` は無効。crates.io 上の版は `1.1.8+spec-1.1.0`。配置は crates/stack〔#583 で追加〕、必要なら crates/compose-convert） | #582 |
 
 版は承認時点の値。`Cargo.toml` への追加時に新版がある場合は PR で再確認する。objc2 系は `default-features = false` で必要な feature だけを列挙し、AppKit（`objc2-app-kit`）を引き込まない。

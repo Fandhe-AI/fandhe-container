@@ -39,8 +39,22 @@ use crate::dev_mounts::ImplicitDevMount;
 
 use super::rules::RuleOrigin;
 
-/// 記録できるマウントの上限（無制限確保を避ける。`/dev` 系 2 ＋ tmpfs ＋ 注入 ＋ bind の各上限に十分な余裕を持つ値）。
-pub(crate) const MAX_MOUNTED_TARGETS: usize = 1024;
+/// 記録できるマウントの上限。各段が記録しうる件数の上限の合算で、入力の検証を通った起動は上限で落ちない。
+///
+/// 入力の段で事前に数えて拒否せず、上限を合算に合わせた: 各段の件数は入力の検証が既に抑えており、合算は確保の
+/// 上限として十分小さい（数千件）。段の上限を変えれば本値も追従する。`push` の上限検査は多重防御として残す（GPU-2・CORE-5）。
+/// - CDI: ノード 1 件につき、ノードと作った中間ディレクトリで高々 `/dev` からの深さの件数（`/dev/a/…/h` は 7 ＋ 1）
+pub(crate) const MAX_MOUNTED_TARGETS: usize =
+    // 専用 `/dev` の段（`/dev` と `/dev/pts`）
+    2
+    + crate::exec::MAX_CDI_NODES * crate::sys::cdi_device_node::MAX_DEPTH
+    + crate::tmpfs::TMPFS_MAX_MOUNTS
+    // pod の共有 `/dev/shm`（既定の `/dev/shm` の tmpfs の代わりだが、数え分けずに足す）
+    + 1
+    // 注入ディレクトリはファイルの親ディレクトリで、ファイルの件数を超えない
+    + crate::injected_files::INJECTED_MAX_FILES
+    + crate::etc_files::EtcFileKind::ALL.len()
+    + crate::oci_runtime::CONFIG_MAX_MOUNTS;
 
 /// マウントのルートの識別子（`/proc/thread-self/fdinfo/N` の `mnt_id` と、`fstat` の `st_dev`・`st_ino`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +227,12 @@ pub(crate) enum MountCheck<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GPU-2・CORE-5: 上限は各段の上限の合算（`/dev` 2・CDI 128×8・tmpfs 64・pod の `/dev/shm` 1・注入 64・`/etc` 2・bind 1024）。
+    #[test]
+    fn gpu2_core5_max_mounted_targets_is_the_sum_of_stage_limits() {
+        assert_eq!(MAX_MOUNTED_TARGETS, 2 + 128 * 8 + 64 + 1 + 64 + 2 + 1024);
+    }
 
     const ID: MountIdentity = MountIdentity {
         mnt_id: 1,

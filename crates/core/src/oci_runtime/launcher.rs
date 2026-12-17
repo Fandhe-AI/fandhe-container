@@ -433,8 +433,34 @@ impl ProductionLauncherBuilder {
     }
 }
 
+/// CDI のデバイスノードと権限モデルの組を launch の冒頭(fork の前・副作用なし)で検査する(GPU-2・CORE-6・SEC-5)。
+///
+/// 起動オプションのノードは rootless の申告で検証済み(`LaunchOptions::with_cdi_device_nodes`)で、spawn も常に
+/// rootless を申告する。rootless 以外の権限モデルとの組は、rootful の恒久拒否(#2241)より前に `FailedPrecondition` で拒否し、
+/// rootful を許す日にも init(`/dev` の作成)まで遅らせない。
+#[cfg(target_os = "linux")]
+fn check_cdi_privilege(
+    privilege: IsolationPrivilege,
+    options: Option<&LaunchOptions>,
+) -> Result<(), TraitError> {
+    let has_nodes = options.is_some_and(|o| !o.cdi_device_nodes().is_empty());
+    if has_nodes
+        && !matches!(
+            privilege,
+            IsolationPrivilege::RootlessSingleId | IsolationPrivilege::RootlessSubordinateIds
+        )
+    {
+        return Err(TraitError::new(
+            ErrorCode::FailedPrecondition,
+            crate::exec::ROOTFUL_CDI_MESSAGE,
+        ));
+    }
+    Ok(())
+}
+
 /// `RootfulHostRoot` の恒久拒否(#2241 の決定 D1 A・D2 A。SEC-5)。`build` の先頭と `launch` の先頭、
 /// ペアリング検査の rootful 分岐が同じ code・固定文言(値を含まない)で返す。監査(SEC-4)には記録しない。
+/// 例外: CDI のノードがある `launch` は、先に [`check_cdi_privilege`] が `FailedPrecondition` で返す。
 #[cfg(target_os = "linux")]
 fn rootful_refused() -> TraitError {
     TraitError::new(ErrorCode::PermissionDenied, super::ROOTFUL_REFUSED_MESSAGE)
@@ -1616,6 +1642,7 @@ impl Inner {
         timeout: Duration,
     ) -> Result<Box<dyn LaunchedProcess>, TraitError> {
         self.left_process.store(false, Ordering::SeqCst);
+        check_cdi_privilege(self.privilege, self.launch_options.as_ref())?;
         self.check_privilege()?;
         // 端末つきの spec は opt-in 済みの launcher だけが受ける。`start` が `supports_terminal` で先に断るが、ラッパーの
         // 転送漏れ・別経路から届いた spec を fork の前（副作用なし）に断る多重防御（fail-closed。CRI-6・SEC-1・#4070）。
@@ -6522,10 +6549,14 @@ mod tests {
             gid: None,
             permissions: None,
         };
+        let map = crate::rootless::single_id_mapping(1000).expect("map");
         l.inner.launch_options = Some(
             LaunchOptions::try_default()
                 .expect("default")
-                .with_cdi_device_nodes(&[node("/dev/fc-b"), node("/dev/dri/fc-a")])
+                .with_cdi_device_nodes(
+                    &[node("/dev/fc-b"), node("/dev/dri/fc-a")],
+                    crate::exec::DevptsGidSource::Rootless(&map),
+                )
                 .expect("cdi"),
         );
         for _ in 0..2 {
@@ -6539,6 +6570,87 @@ mod tests {
             seen.lock().unwrap().clone(),
             vec![vec![], want.clone(), want]
         );
+    }
+
+    /// GPU-2・SEC-5: CDI のノードがあれば rootless の 2 種だけを通し、ノードが無ければ権限モデルを問わない。
+    #[test]
+    fn gpu2_sec5_cdi_privilege_pairing() {
+        let map = crate::rootless::single_id_mapping(1000).expect("map");
+        let node = crate::exec::CdiDeviceNodeSpec {
+            path: "/dev/fc-a",
+            host_path: "/dev/fc-a",
+            kind: crate::exec::CdiNodeKind::Char,
+            major: 195,
+            minor: 0,
+            file_mode: None,
+            uid: None,
+            gid: None,
+            permissions: None,
+        };
+        let plain = LaunchOptions::try_default().expect("default");
+        let cdi = plain
+            .clone()
+            .with_cdi_device_nodes(&[node], crate::exec::DevptsGidSource::Rootless(&map))
+            .expect("cdi");
+        for privilege in [
+            IsolationPrivilege::RootlessSingleId,
+            IsolationPrivilege::RootlessSubordinateIds,
+            IsolationPrivilege::RootfulHostRoot,
+        ] {
+            assert!(check_cdi_privilege(privilege, None).is_ok());
+            assert!(check_cdi_privilege(privilege, Some(&plain)).is_ok());
+            let with_nodes = check_cdi_privilege(privilege, Some(&cdi)).map_err(|e| e.code());
+            let want = if privilege == IsolationPrivilege::RootfulHostRoot {
+                Err(ErrorCode::FailedPrecondition)
+            } else {
+                Ok(())
+            };
+            assert_eq!(with_nodes, want, "{privilege:?}");
+        }
+    }
+
+    /// GPU-2・CORE-6・SEC-5: rootless 以外の権限モデルで CDI のノードがあれば、launch の冒頭で spawn の前に
+    /// `FailedPrecondition`(rootful の恒久拒否の `PermissionDenied` より先)。ノードが無ければ従来どおりの拒否。
+    #[test]
+    fn gpu2_sec5_rootful_launch_with_cdi_nodes_fails_before_spawn() {
+        let spec = spec_for("cdi-rootful", serde_json::json!({}));
+        let ops = FakeOps::new(&events());
+        let seen = Arc::clone(&ops.seen_cdi);
+        let mut l = launcher(ops, IsolationPrivilege::RootfulHostRoot, None);
+        let plain = l
+            .launch(&spec, Duration::from_secs(1))
+            .err()
+            .expect("rootful");
+        assert_eq!(plain.code(), ErrorCode::PermissionDenied);
+
+        let map = crate::rootless::single_id_mapping(1000).expect("map");
+        let node = crate::exec::CdiDeviceNodeSpec {
+            path: "/dev/fc-a",
+            host_path: "/dev/fc-a",
+            kind: crate::exec::CdiNodeKind::Char,
+            major: 195,
+            minor: 0,
+            file_mode: None,
+            uid: None,
+            gid: None,
+            permissions: None,
+        };
+        l.inner.launch_options = Some(
+            LaunchOptions::try_default()
+                .expect("default")
+                .with_cdi_device_nodes(&[node], crate::exec::DevptsGidSource::Rootless(&map))
+                .expect("cdi"),
+        );
+        let err = l
+            .launch(&spec, Duration::from_secs(1))
+            .err()
+            .expect("rootful cdi");
+        assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+        assert_eq!(
+            err.message(),
+            "CDI device nodes are bound from the host only in rootless mode"
+        );
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     /// SUP-7・CRI-6(#4069): 既定の launch は spawn に `Null` を渡し `take_stdin` が `None`。`Pipe` の launch は

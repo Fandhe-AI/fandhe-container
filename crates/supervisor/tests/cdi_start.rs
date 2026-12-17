@@ -180,3 +180,30 @@ fn gpu2_2774_rootful_is_unimplemented_and_empty_is_unchanged() {
         .unwrap();
     assert_eq!(options, LaunchOptions::try_default().unwrap());
 }
+
+/// GPU-2・CORE-5・#2774: ノードか中間ディレクトリを覆う `--tmpfs` は、起動オプションへ載せる段で `InvalidArgument`
+/// （`message` は core の固定文言でパスを含まない。A09）。重ならない tmpfs とは載る。
+#[test]
+fn gpu2_core5_2774_nodes_overlapping_tmpfs_are_rejected() {
+    use fandhe_container_core::injected_files::InjectedFileSet;
+    use fandhe_container_core::oci_runtime::LaunchIpcMode;
+    use fandhe_container_core::tmpfs::{TmpfsMountSet, TmpfsMountSpec};
+    let map = single_id_mapping(1000).expect("single id mapping");
+    let plan = CdiStartPlan::from_edits(&edits(CHAR_NODES)).unwrap();
+    let with_tmpfs = |dest: &str| {
+        let mut tmpfs = TmpfsMountSet::new();
+        for d in ["/dev/shm", dest] {
+            tmpfs.push(TmpfsMountSpec::new(d, None).unwrap()).unwrap();
+        }
+        let options =
+            LaunchOptions::new(tmpfs, InjectedFileSet::new(), LaunchIpcMode::Private).unwrap();
+        plan.apply_to_launch_options(options, DevptsGidSource::Rootless(&map))
+    };
+    for dest in ["/dev/fc-gpu", "/dev/fc-gpu/sub", "/dev/gpu0"] {
+        let err = with_tmpfs(dest).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument, "{dest}");
+        assert_eq!(err.message(), "invalid CDI device nodes", "{dest}");
+    }
+    let apart = with_tmpfs("/dev/fc-other").expect("apart");
+    assert!(format!("{apart:?}").contains("cdi_device_node_count: 2"));
+}

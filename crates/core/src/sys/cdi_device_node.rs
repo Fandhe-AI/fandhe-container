@@ -16,7 +16,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 /// パス全体（`/dev/` を含む）の最大バイト数。違反記録に載せる値の上限を兼ねる（Q6）。
 const MAX_PATH_BYTES: usize = 255;
 /// `/dev` からの最大の深さ。
-const MAX_DEPTH: usize = 8;
+pub(crate) const MAX_DEPTH: usize = 8;
 
 /// CDI の `type`。rootless では [`CdiNodeKind::Char`]（`c`・`u`）だけを受ける（Q2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

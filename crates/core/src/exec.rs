@@ -187,7 +187,7 @@ pub use devices::{
     DeviceReport, DevptsDirStatus, DevptsGidSource, DevptsOutcome, create_default_devices,
     create_default_devices_with_cdi,
 };
-pub(crate) use devices::{devpts_gid, validate_cdi_specs};
+pub(crate) use devices::{MAX_CDI_NODES, ROOTFUL_CDI_MESSAGE, devpts_gid, validate_cdi_specs};
 /// 待たない診断ログ出力の再公開（止まった stderr で呼び出し側を止めない）。
 pub use diagnostic::{
     DiagnosticDelivery, DiagnosticDropReason, MAX_DIAGNOSTIC_LINE, emit_diagnostic_line,

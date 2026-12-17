@@ -11,7 +11,7 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 
 - cri: `crates/cri/src/bundle/spec.rs` が `devices` の非空を `devices is not supported`、`cdi_devices` の非空を `cdi_devices is not supported`（どちらも固定文言。値を含めない）の `UNIMPLEMENTED` で拒否する。両方あるときは先に評価する `devices` の文言になる
 - core: `linux.devices` は `UnappliedField::LinuxDevices`、`linux.resources.devices` は `UnappliedField::LinuxResourcesDevices` として create / start が拒否する。`exec/devices.rs` が作るのは OCI 既定の 6 デバイスだけ。`DeviceAllowList`（`cgroups/device.rs`）は封印され、公開の構築は固定表の `oci_default()` だけ（外部入力から major / minor を受ける経路は設計上作らない）
-- gpu: 実装済みは CDI spec の解析・集計・usr-merge 正規化（TASK-126）まで。適用（TASK-127・#546）、Landlock の `IOCTL_DEV`・seccomp（TASK-128・#553）、`BPF_CGROUP_DEVICE`（TASK-129・#559）、読み取り専用 rootfs と hook の両立（TASK-131・#566）は未実装。名前（`vendor/class=name`）から spec を引く解決と `/var/run/cdi` の走査も未実装
+- gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路への配線は未実装（#2774）
 - 試験: `crates/cri/tests/bundle_spec.rs` の `cri2_gpu1_devices_and_cdi_devices_are_rejected_with_fixed_message` が code・固定文言・値の非混入・評価順を具体値で照合する
 
 ## 依存の連鎖
@@ -35,7 +35,9 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 
 ### B. TASK-127・129・128 の完了後に CDI だけ受け入れる
 
-`cdi_devices` を gpu の適用へ配線する。名前から spec を引く解決の置き場所（cri か gpu か）は未決。
+`cdi_devices` を gpu の適用へ配線する。名前から spec を引く解決は gpu（`cdi_resolve`）に置く。
+
+配線の境界（#2774）: create / start を組み立てる crate（supervisor か cli）が gpu に依存し、core には gpu が core の型へ写したデータを受ける口だけを足す（依存は gpu → core の一方向のまま）。config.json の `linux.devices`・`linux.resources.devices` は `UnappliedField` のまま拒否する（CLI など CDI 以外の経路から外部の major / minor を入れない。core の device cgroup の許可リストの方針と同じ）。
 
 ### C. 一般デバイスの `devices[]` も受け入れる
 

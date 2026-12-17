@@ -177,7 +177,7 @@ pub(crate) struct VerifiedCdiDeviceNodeFd(OwnedFd);
 /// - 照合: `uid`・`gid` は呼び出しスレッドの user namespace から見た値（写像外は overflow uid）と比べる
 /// - エラー: 照合の不一致は bind せずに拒否する（呼び出し側が違反として記録する。SEC-4）
 #[cfg_attr(
-    not(test),
+    not(any(test, feature = "exec-test-support")),
     expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
 )]
 pub(crate) fn open_verified_cdi_host_node(
@@ -214,7 +214,7 @@ pub(crate) fn open_verified_cdi_host_node(
 
 /// 照合済みのノードを、切り離したマウントとして複製する（非再帰）。呼び出し順・フラグの前提は [`super::open_tree_clone`] と同じ。
 #[cfg_attr(
-    not(test),
+    not(any(test, feature = "exec-test-support")),
     expect(dead_code, reason = "exec::devices への配線（#5548）まで未使用")
 )]
 pub(crate) fn open_tree_clone_cdi(node: &VerifiedCdiDeviceNodeFd) -> Result<OwnedFd, SysError> {

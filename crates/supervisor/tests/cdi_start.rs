@@ -364,17 +364,23 @@ fn gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage() {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut log, &mut text).unwrap();
         assert!(st.success(), "inner failed: {st}\n{text}");
+        // 所要時間の値は揺れるため、キーの前までを照合し、値は u64 として読めることだけを確かめる。
+        const LATENCY_KEY: &str = ",\"latency_us\":";
         let got: Vec<&str> = text
             .lines()
-            .filter(|l| l.starts_with(r#"{"event":"cdi_hook_run""#))
-            .map(|l| l.split(r#","latency_us":"#).next().unwrap())
+            .filter(|l| l.starts_with("{\"event\":\"cdi_hook_run\""))
+            .map(|l| {
+                let (head, value) = l.split_once(LATENCY_KEY).expect(l);
+                let us = value.strip_suffix('}').expect(l);
+                assert!(us.parse::<u64>().is_ok(), "{l}");
+                head
+            })
             .collect();
         let ok = r#""outcome":"success""#;
         let failed = r#""outcome":"failure","code":"FAILED_PRECONDITION""#;
         let want = [(0, ok), (1, ok), (0, failed)]
             .map(|(i, o)| format!(r#"{{"event":"cdi_hook_run","index":{i},{o}"#));
         assert_eq!(got, want, "{text}");
-        assert!(text.contains(r#""latency_us":"#), "{text}");
         return;
     };
     let t = Path::new(&t);

@@ -1367,6 +1367,11 @@ impl ProcessLauncher for PastaAttachingLauncher {
         self.inner.implicit_mount_supply()
     }
 
+    /// CDI の mounts を内側へ転送する（転送しないと start が足さず、本番 launcher が `FailedPrecondition` で拒否する。GPU-2）。
+    fn cdi_mounts(&self) -> &[fandhe_container_core::oci_runtime::OciMount] {
+        self.inner.cdi_mounts()
+    }
+
     /// 端末つき起動の opt-in を内側へ転送する（転送しないと `false` へ縮退し、端末つきの起動が拒否される。
     /// CRI-6・SEC-1・#4070）。supervisor 自身の opt-in と master の保持は #4074。
     fn supports_terminal(&self) -> bool {

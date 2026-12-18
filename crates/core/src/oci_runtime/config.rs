@@ -1235,6 +1235,23 @@ impl OciMount {
         }
     }
 
+    /// 起動オプションで足す bind の 1 件を作る（CDI の mounts。GPU-2・SEC-1）。
+    ///
+    /// start が `config.json` の `mounts[]` の後ろへ足し、種類・オプション・元・宛先を同じ規則で検証する（`OciConfig::with_appended_mounts`）。
+    /// - エラー: 宛先が `mounts[].destination` の字句規則に反すれば `InvalidArgument`（固定文言。値を含まない）
+    pub fn bind(
+        destination: &str,
+        source: &Path,
+        options: Vec<String>,
+    ) -> Result<Self, OciConfigError> {
+        Ok(Self {
+            destination: MountDestination::parse(destination)?,
+            fs_type: Some("bind".to_owned()),
+            source: Some(source.to_path_buf()),
+            options,
+        })
+    }
+
     /// 検証済みのマウント先型。
     pub fn mount_destination(&self) -> &MountDestination {
         &self.destination
@@ -1440,6 +1457,23 @@ impl OciConfig {
     /// `mounts`。
     pub fn mounts(&self) -> &[OciMount] {
         &self.mounts
+    }
+
+    /// 起動オプションの bind（CDI の mounts）を `mounts[]` の後ろへ足す（GPU-2・SEC-1）。start が検証の前に呼び、以後の検査・
+    /// 監査・Landlock の規則は `config.json` の項目と同じに扱う。
+    /// - エラー: 合計が [`CONFIG_MAX_MOUNTS`] を超えれば `ResourceExhausted`
+    pub(crate) fn with_appended_mounts(
+        mut self,
+        extra: &[OciMount],
+    ) -> Result<Self, crate::traits::TraitError> {
+        if self.mounts.len().saturating_add(extra.len()) > CONFIG_MAX_MOUNTS {
+            return Err(crate::traits::TraitError::new(
+                ErrorCode::ResourceExhausted,
+                "config.json mounts and launch option mounts exceed the mount limit",
+            ));
+        }
+        self.mounts.extend_from_slice(extra);
+        Ok(self)
     }
 
     /// `linux.namespaces`。
@@ -3130,6 +3164,25 @@ mod tests {
                 limit: 340
             }
         );
+    }
+
+    /// GPU-2: 起動オプションの bind は `mounts[]` の後ろへ足され、合計が上限を超えれば `ResourceExhausted`。
+    #[test]
+    fn gpu2_with_appended_mounts_appends_within_the_limit() {
+        let mut v = base();
+        v["mounts"] =
+            json!([{"destination": "/a", "type": "bind", "source": "/a", "options": ["bind"]}]);
+        let extra = OciMount::bind("/b", Path::new("/b"), vec!["bind".into()]).expect("mount");
+        let c = parse(&v)
+            .expect("config")
+            .with_appended_mounts(std::slice::from_ref(&extra))
+            .expect("appended");
+        let dests: Vec<&Path> = c.mounts().iter().map(OciMount::destination).collect();
+        assert_eq!(dests, [Path::new("/a"), Path::new("/b")]);
+        assert_eq!(c.mounts().get(1), Some(&extra));
+        let full = vec![extra; CONFIG_MAX_MOUNTS];
+        let err = c.with_appended_mounts(&full).expect_err("over the limit");
+        assert_eq!(err.code(), ErrorCode::ResourceExhausted);
     }
 
     /// 上限件数を超えた要素は型として組み立てずに件数超過で拒否する（OCI-4）。

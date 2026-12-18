@@ -896,7 +896,8 @@ fn build_spec(
 ///   `process.cwd` 起点で解決。`..` は拒否〕）。解決は exec 側の担当。コンテナパスはホスト OS 非依存に文字列で
 ///   判定する（Windows でも `/bin/echo` を受理する。3 OS 一級対応）
 /// - `mounts[]`: bind（`validate_bind_mounts`）・`/sys` の sysfs（`SysfsMountSpec`。読み取り専用で供給する）・暗黙の
-///   供給済み項目だけを受け、他の種類（config.json の tmpfs を含む）は拒否する
+///   供給済み項目だけを受け、他の種類（config.json の tmpfs を含む）は拒否する。launcher の CDI の mounts（`ProcessLauncher::cdi_mounts`）は
+///   後ろへ足して同じ検査で受ける
 fn build_spec_with_swap(
     bundle: &Path,
     id: &ContainerId,
@@ -911,6 +912,9 @@ fn build_spec_with_swap(
         .rejection_audit_sink()
         .map(|sink| ConfigAudit { id, sink });
     let (config, rootfs) = validate_bundle_audited(bundle, audit)?;
+    // 起動オプションの CDI の mounts は `mounts[]` の後ろへ足し、以後の検査・監査・Landlock の規則を config の bind と同じにする
+    // (GPU-2・SEC-1)。
+    let config = config.with_appended_mounts(launcher.cdi_mounts())?;
     let process = config.process().ok_or_else(|| {
         TraitError::new(
             ErrorCode::InvalidArgument,
@@ -1968,6 +1972,8 @@ mod tests {
         pid_target: std::sync::OnceLock<super::super::PinnedPidTarget>,
         /// `implicit_mount_supply` が返す供給(未設定なら `None`。#4717)。
         implicit: std::sync::OnceLock<super::super::ImplicitSupply>,
+        /// `cdi_mounts` が返す CDI の mounts(未設定なら空。GPU-2)。
+        cdi_mounts: std::sync::OnceLock<Vec<super::super::OciMount>>,
     }
 
     impl RecordingLauncher {
@@ -1995,6 +2001,7 @@ mod tests {
                 pod_shm: std::sync::OnceLock::new(),
                 pid_target: std::sync::OnceLock::new(),
                 implicit: std::sync::OnceLock::new(),
+                cdi_mounts: std::sync::OnceLock::new(),
             })
         }
 
@@ -2090,6 +2097,10 @@ mod tests {
 
         fn implicit_mount_supply(&self) -> Option<super::super::ImplicitSupply> {
             self.implicit.get().copied()
+        }
+
+        fn cdi_mounts(&self) -> &[super::super::OciMount] {
+            self.cdi_mounts.get().map_or(&[], Vec::as_slice)
         }
 
         fn rejection_audit_sink(&self) -> Option<&dyn crate::audit_log::AuditSink> {
@@ -3760,6 +3771,68 @@ mod tests {
         assert_eq!(
             err.message(),
             "mounts[0]: bind mount source is a forbidden host path"
+        );
+    }
+
+    /// GPU-2・SEC-1: launcher の CDI の mounts は `mounts[]` の後ろに足され、config の bind と同じ検査を受ける
+    /// (状態ルートの配下を元にすると、足した位置の添字で拒否する)。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu2_start_appends_launcher_cdi_mounts_after_config_mounts() {
+        let name = "cdi-mounts";
+        let (b, _store) = created(name);
+        let state = Bundle::new(&format!("{name}-state"));
+        let data = b.dir.join("data");
+        let cdi = b.dir.join("cdi");
+        std::fs::create_dir(&data).expect("data");
+        std::fs::create_dir(&cdi).expect("cdi");
+        let data_s = data.to_str().expect("utf8").to_owned();
+        let cdi_s = cdi.to_str().expect("utf8").to_owned();
+        b.write_config(&with_mounts(json!([bind_json(
+            "/data",
+            &data_s,
+            &["bind"]
+        )])));
+        let id = ContainerId::new(name).expect("id");
+        let mount = |src: &Path| {
+            super::super::OciMount::bind("/cdi", src, vec!["bind".into(), "ro".into()])
+                .expect("cdi mount")
+        };
+        let launcher = RecordingLauncher::new(false);
+        launcher.cdi_mounts.set(vec![mount(&cdi)]).expect("set");
+        let spec = build_spec(&b.dir, &id, launcher.as_ref(), Some(state.dir.as_path()))
+            .expect("cdi mounts are accepted");
+        let got: Vec<_> = spec
+            .bind_mounts()
+            .mounts()
+            .iter()
+            .map(|m| {
+                (
+                    m.index(),
+                    m.destination().as_str().to_owned(),
+                    m.source().to_owned(),
+                    m.read_only(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, "/data".to_owned(), data_s, false),
+                (1, "/cdi".to_owned(), cdi_s, true)
+            ]
+        );
+
+        let ctr = state.dir.join("ctr");
+        std::fs::create_dir(&ctr).expect("ctr");
+        let launcher = RecordingLauncher::new(false);
+        launcher.cdi_mounts.set(vec![mount(&ctr)]).expect("set");
+        let err = build_spec(&b.dir, &id, launcher.as_ref(), Some(state.dir.as_path()))
+            .expect_err("state root descendant is rejected");
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            "mounts[1]: bind mount source is a forbidden host path"
         );
     }
 

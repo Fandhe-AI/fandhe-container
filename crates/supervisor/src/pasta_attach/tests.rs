@@ -724,8 +724,14 @@ fn net9_launcher_forwards_mode_methods_to_inner() {
             fandhe_container_core::oci_runtime::LaunchOptions::try_default().expect("options");
         fandhe_container_core::oci_runtime::ImplicitSupply::for_launch(&opts, true)
     }
-    struct Inner(fandhe_container_core::oci_runtime::PodShmSource);
+    struct Inner(
+        fandhe_container_core::oci_runtime::PodShmSource,
+        Vec<fandhe_container_core::oci_runtime::OciMount>,
+    );
     impl ProcessLauncher for Inner {
+        fn cdi_mounts(&self) -> &[fandhe_container_core::oci_runtime::OciMount] {
+            &self.1
+        }
         fn launch_mode(&self) -> fandhe_container_core::oci_runtime::LaunchMode {
             fandhe_container_core::oci_runtime::LaunchMode::SelfBounded
         }
@@ -760,7 +766,17 @@ fn net9_launcher_forwards_mode_methods_to_inner() {
         2,
     )
     .expect("source");
-    let wrapped = w.wrap(Arc::new(Inner(source.clone())));
+    let cdi = vec![
+        fandhe_container_core::oci_runtime::OciMount::bind(
+            "/usr/lib/cdi.so",
+            std::path::Path::new("/usr/lib/cdi.so"),
+            vec!["bind".into(), "ro".into()],
+        )
+        .expect("cdi mount"),
+    ];
+    let wrapped = w.wrap(Arc::new(Inner(source.clone(), cdi.clone())));
+    // 転送しないと既定の空へ縮退し、本番 launcher が CDI の mounts の欠けで起動を拒否する(GPU-2・SEC-1)。
+    assert_eq!(wrapped.cdi_mounts(), cdi.as_slice());
     // 転送しないと既定の `None` へ縮退し、pod の共有 `/dev/shm` が外れて本番 launcher が起動を拒否する(CRI-2・#4822)。
     assert_eq!(wrapped.pod_shm_source(), Some(&source));
     // 転送しないと既定の `None` へ縮退し、start が runc の標準的な config を拒否する(OCI-4・SEC-1・#4717)。

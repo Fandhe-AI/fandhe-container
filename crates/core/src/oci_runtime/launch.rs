@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use super::bind_mounts::BindMountSet;
 use super::cgroup_requirement::CgroupRequirement;
-use super::config::{NamespaceKind, OciConfig};
+use super::config::{NamespaceKind, OciConfig, OciMount};
 use super::namespace_join::{
     NamespaceJoin, NetnsJoinTarget, PinnedNetnsJoin, PinnedPidTarget, PinnedPodShm, PodShmSource,
 };
@@ -1609,6 +1609,14 @@ pub trait ProcessLauncher: Send + Sync {
     /// 必ず内側へ転送すること（転送しないと runc 既定の config が拒否される。拒否側へ倒れるので安全だが、起動できない）。
     fn implicit_mount_supply(&self) -> Option<super::ImplicitSupply> {
         None
+    }
+
+    /// 起動オプションの CDI の mounts（GPU-2・SEC-1）。start が `mounts[]` の後ろへ足し、`config.json` の bind と同じ検査で受ける。
+    ///
+    /// 既定は空。ラッパー実装は必ず内側へ転送すること（転送しないと start が足さず、本番 launcher は自身の起動オプションと
+    /// spec の食い違いを `FailedPrecondition` で拒否する。拒否側へ倒れるので安全だが、起動できない）。
+    fn cdi_mounts(&self) -> &[OciMount] {
+        &[]
     }
 
     /// 起動オプションの pid namespace の TARGET(固定済みの対象の pid ns と launch pidfd。CRI-2・CORE-3・SEC-1・SEC-5・#4819)。

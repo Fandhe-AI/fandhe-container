@@ -154,6 +154,7 @@ mod linux {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    use fandhe_container_core::audit_log::AuditSink;
     use fandhe_container_core::cgroups::DelegatedCgroup;
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{
@@ -165,9 +166,11 @@ mod linux {
         ExplicitStop, GetStateRequest, KillRequest, Signal, StartRequest, StateRecord, StateStore,
         TraitError,
     };
+    use fandhe_container_supervisor::audit_relay::open_control_audit_relay;
     use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
     use fandhe_container_supervisor::container_options::store::{GENERATION_ANNOTATION, write_new};
     use fandhe_container_supervisor::control::ControlSignaler;
+    use fandhe_container_supervisor::seccomp_notify::{NotifyConfig, SeccompNotifyHub};
     use fandhe_container_supervisor::start_contract::StartReport;
     use fandhe_container_supervisor::start_entry::{ProductionStartDeps, run_start};
     use fandhe_container_supervisor::state::open_default_store;
@@ -197,8 +200,8 @@ mod linux {
     /// ハンドラ登録の待ちの上限（REPAIR-5）。
     const HANDLER_WAIT: Duration = Duration::from_secs(30);
 
-    /// シナリオ M の launch の期限（子の起動には足り、待ちは短い）。
-    const HOOK_LAUNCH_TIMEOUT: Duration = Duration::from_secs(3);
+    /// シナリオ M の launch の期限（混んだ runner でも、期限の前に子を見つけられる長さ）。
+    const HOOK_LAUNCH_TIMEOUT: Duration = Duration::from_secs(8);
 
     /// コンテナ内で動く SIGTERM 用プローブ（シナリオ D）。SIGTERM のハンドラ（`_exit(43)` のみ）を登録してから
     /// `READY_TERM` を出し、SIGTERM を待つ（寿命の上限 60 秒を過ぎたら終了コード 8）。`kcmp` は呼ばない（シナリオ A の
@@ -417,7 +420,15 @@ mod linux {
             StartTimeouts::DEFAULT_CONFIRM,
         )
         .expect("timeouts");
+        // 監査の記録先と seccomp の応答ハブが無い start は拒否される（SEC-4）。本番の入口と同じ部品を渡す。
+        let relay = open_control_audit_relay(Some(root.clone())).expect("open the audit relay");
+        let helper = relay.pid();
+        let audit: Arc<dyn AuditSink> = Arc::new(relay);
+        let hub = SeccompNotifyHub::new(Arc::clone(&audit), id.clone(), NotifyConfig::default());
         let deps = ProductionStartDeps::new(root)
+            .with_companions(vec![helper])
+            .with_exit_audit_sink(audit)
+            .with_seccomp_hub(Arc::new(hub))
             .with_pre_pivot_hook_for_test(Arc::new(HangingHook(orphan_token_arg())));
         let outcome = run_start(
             Box::new(deps),
@@ -1132,6 +1143,8 @@ mod linux {
             .join(placement.scope().as_str().trim_start_matches('/'));
         let leftover = container_cgroup_leftover(&scope_dir, &id);
         assert!(!leftover, "the container cgroup must be removed");
+        // pid を共有しない起動の後始末は kill-all を通さない（#5573 の対照）。
+        assert_eq!(kill_all_lines(&env, &id), Vec::<String>::new());
         println!("supervisor_bin_real: scenario=B ok code={}", code.as_str());
     }
 
@@ -2421,6 +2434,9 @@ mod linux {
             .stderr(std::fs::File::create(&log).expect("create the log file"));
         let mut sup = spawn_reporting(cmd.arg(&id));
         // 処理が起動した子が pod の pid ns に居ることを、期限が切れる前に確かめる（空振りの成功を防ぐ）。
+        if wait_orphans(1, Duration::from_secs(30)).is_empty() {
+            panic!("the hook never ran: {:?}", sup.report());
+        }
         shared_orphan(&pod);
         match sup.report() {
             StartReport::Failed { code, .. } => assert_eq!(code, ErrorCode::Timeout),

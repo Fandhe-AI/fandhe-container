@@ -95,11 +95,13 @@ GPU-9 の確定とオーナー判断が要る。
   - spec の出所: `/etc/cdi`・`/var/run/cdi` が root 所有で他ユーザーが書けない（gpu の `cdi_resolve` の所有者の検査。
     PLUG-11 と同型）。満たさなければ名前の解決で `PermissionDenied`
   - 実行ファイルの信頼: start がホストの mount namespace で、user namespace に入る前に `open_hook_executables` で検査する。
-    通常ファイル・実行ビットあり・group / other が書けない・所有者が root か supervisor の uid・祖先も同じ条件・スクリプト
-    （`#!`）でない。検査した実体の fd を保持し、その fd から exec する（パスの再解決による差し替えを防ぐ）。
-    不合格は `PermissionDenied` で拒否する（緩めない。namespace の中で見える overflow uid を信用しない）
+    supervisor が読める通常ファイル・実行ビットあり・group / other が書けない・所有者が root か supervisor の uid・
+    スクリプト（`#!`）でない。祖先のディレクトリは所有者が同じ条件で group / other が書けない（sticky は可）。
+    最終要素の symlink は辿り、開いた実体と正規化先の同一性を確かめる。検査した実体の fd を保持し、その fd から exec する
+    （パスの再解決による差し替えを防ぐ）。不合格と読めない（`EACCES`）は `PermissionDenied` で拒否する（緩めない。
+    namespace の中で見える overflow uid を信用しない）
   - 監査（SEC-4）: 実行ファイルの信頼の不合格は、拒否の前に監査へ 1 件残す（層 `plugin_trust`・理由 `cdi_hook_untrusted`・
-    hook のパス・コンテナ ID。記録の成否は拒否を変えない）。存在しない（`NotFound`）・定義の誤り（`InvalidArgument`）は
+    hook のパス・コンテナ ID。`EACCES` も信頼を確かめられないので含める。記録の成否は拒否を変えない）。存在しない（`NotFound`）・定義の誤り（`InvalidArgument`）は
     信頼の違反でないので記録しない。hook の実行の失敗（非ゼロの終了・時間切れ）は分離の違反でないので監査に入れず、
     start の失敗として返し、gpu の `CdiHookRunRecorder` で op の計測に残す（REPAIR-4）
   - 実行の権限: rootless の start だけで受ける（本番の start は rootless だけ。#2241）。hook はコンテナの init の子として、

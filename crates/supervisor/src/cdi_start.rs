@@ -9,11 +9,8 @@
 //!   pivot 前に行う。env は利用者の `--env` が同じキーを上書きする）と mounts の bind（core が `mounts[]` の後ろへ足す）
 //! - 呼び出し元: start の `ProductionStartDeps`（起動オプション文書の `cdi-device` の名前を解決し、cgroup の計画と
 //!   launcher の起動オプションへ載せる）と、create の書き手（plugin-cri。[`CdiStartPlan::env`] を記録する）
-//! - hooks: 計画は検証済みの `createContainer` hook を持ち、start が実行ファイルの信頼を検査する
-//!   （[`CdiStartPlan::open_hook_executables`]）。実行の配線（core の pre-pivot の段）は #5573 の後続で、それまで start は
-//!   検査に通っても `Unimplemented` で拒否する（REPAIR-3。前提は `docs/design/cri-devices-cdi.md`）
-//! - 未対応の edits（`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
-//!   （要求したものを黙って落として起動しない。fail-closed）
+//! - hooks は検証して計画に持ち、start が実行ファイルの信頼を検査する（[`CdiStartPlan::open_hook_executables`]）。
+//!   実行の配線までは検査に通っても `Unimplemented`。`additionalGids`・`intelRdt` も `Unimplemented`（黙って落とさない）
 //!
 //! エラーの `message` は gpu・core の固定文言のままで、名前・パス・env の値を含まない（CRI へ返しうる。A09）。
 
@@ -258,13 +255,20 @@ impl CdiStartPlan {
     /// - 空: env も mounts もノードも無ければ `options` のまま
     /// - 申告: 同じ `source` を gpu の振り分けと core の検証へ渡す。launcher の申告（rootless のみ。#2241）との食い違いは
     ///   core が拒否する（`LaunchOptions::with_cdi_device_nodes`・launch の冒頭）
-    /// - エラー: rootful の申告は `Unimplemented`（`mknod` の配線は無い）。env・要求の誤り・tmpfs との重なりは core の検証の
+    /// - エラー: hooks を持つ計画・rootful の申告は `Unimplemented`（`mknod` の配線は無い）。env・要求の誤り・tmpfs との重なりは core の検証の
     ///   まま `InvalidArgument` で、`message` は core の固定文言（パス・キー・値を含まない。A09）
     pub fn apply_to_launch_options(
         &self,
         mut options: LaunchOptions,
         source: DevptsGidSource<'_>,
     ) -> Result<LaunchOptions, TraitError> {
+        if !self.hooks.is_empty() {
+            // 実行の配線は #5573 の後続。hook を落として起動しない（REPAIR-3）。
+            return Err(TraitError::new(
+                ErrorCode::Unimplemented,
+                "CDI hooks are not run yet",
+            ));
+        }
         if !self.env.is_empty() {
             options = options.with_cdi_env(self.env.iter().cloned().collect())?;
         }

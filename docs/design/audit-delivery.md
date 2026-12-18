@@ -163,7 +163,7 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 | plugin 信頼検証（`AuditLayer::PluginTrust`） | `verify_candidate_audited` | CLI の plugin バックエンド（macOS・Windows の本番経路）に配線済み（#2013）。記録先は `FileAuditSink::open_in_state_root`。作れないときは `SinkFailed`（黙って捨てない。拒否は覆らない）。Windows ホストは `FileStateStore` が恒久拒否（#2428 の案 C・#4332）で記録先を作れず `SinkFailed`。core の入口 `plugin_backend::open_backend_runtime`（#4684）も `ScopedAllowlists::verify_audited` 経由で同じく記録する | #4684（closed） |
 | CLI・healthcheck | - | CLI は plugin 信頼検証の記録先を配線済み（#2013）。healthcheck は exec 専用 helper が `FileAuditSink` を直接使う（#2441。monitor への結線は #2953 で実装済み。`@audit.log` は 16 MiB の上限を超えると書かずに `size_limit_exceeded` で代替経路へ回す）、CLI の exec コマンドは `default_audit_sink` の sink を `run_command_with_pidfd_env` へ渡す（#2626。作れなければ exec しない） | 同じ理由の連続の抑制とローテーションは未実装 |
 | DNS ヘルパーの制御 UDS の認証・照合の失敗（ヘルパー側・送り手側・掃除経路の 7 語彙。NET-5・PLUG-12） | net の `append_control_audit`（ネットワークのディレクトリの `dns.audit`。0600・`O_APPEND`・64 KiB 上限） | core の `@audit.log` へは中継しない（#3552 の案 A・#3573。net は core に依存しない・DNS ヘルパーは rootful の bridge 専用で D13 が承認待ち。再評価条件は D13 の承認後に net の監査 sink のトレイトで中継する案 C。詳細は `network-wiring.md`） | - |
-| コンテナ ID の付与 | `AuditRecord::container_id` | mount・exec_target・entrypoint・pasta_verify（#3330）は付与済み。plugin_trust は付与しない（検証はコンテナを特定する前にバックエンドを解決するために走り、特定のコンテナに属さないため。#2013）。seccomp は #2025 で付与済み、landlock は未配線 | #1618（closed。型のみ）。seccomp は #2025（実装済み） |
+| コンテナ ID の付与 | `AuditRecord::container_id` | mount・exec_target・entrypoint・pasta_verify（#3330）は付与済み。plugin 検証の plugin_trust は付与しない（検証はコンテナを特定する前にバックエンドを解決するために走り、特定のコンテナに属さないため。#2013）。CDI の hook の plugin_trust（`cdi_hook_untrusted`）は付与する（#5573）。seccomp は #2025 で付与済み、landlock は未配線 | #1618（closed。型のみ）。seccomp は #2025（実装済み） |
 
 監査ログ・可観測性・エラー出力の統一は #653（TASK-98.2。open）が担う。本書は配送経路に限り、レコード形式の統一とは分ける。着手時に `git grep` と issue 検索で最新の状態を確かめる。
 
@@ -200,7 +200,8 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
   | `Mount`（理由なし） | 運ぶ | start の bind・sysfs の拒否（作業スレッド。複数スレッド） | relay（`rejection_audit_sink`） |
   | `Mount`（閉じた表の理由つき。rootfs の固定の 2 理由） | 運ぶ（#2623。理由は表の添字で運び、復号側が表の静的トークンへ戻す） | start の作業スレッド（`rejection_audit_sink`） | relay |
   | `Mount`（それ以外の理由つき） | 運ばない（理由の静的トークンは開いた語彙で、復号側で閉じた表へ戻せない） | launch・create・exec の拒否（単一スレッド） | `FileAuditSink` |
-  | `Landlock`・`PluginTrust`・`ExecTarget`・`Entrypoint` | 運ばない | 単一スレッドの段（launch の pre-pivot・exec の親・plugin 検証） | `FileAuditSink` またはカーネル監査 |
+  | `PluginTrust`（理由 `cdi_hook_untrusted` のみ） | 運ぶ（#5573。理由は 1 つなので添字を持たない） | start の CDI の hook の検査（複数スレッド） | relay（`rejection_audit_sink`） |
+  | `Landlock`・`PluginTrust`（それ以外）・`ExecTarget`・`Entrypoint` | 運ばない | 単一スレッドの段（launch の pre-pivot・exec の親・plugin 検証） | `FileAuditSink` またはカーネル監査 |
   | `AuditCoverageDegraded` | 運ばない | launcher の launch（入口スレッド。単一スレッド）。`start_entry_audit_record_failed.rs` が照合済み。restart の再 launch は supervisor が常駐スレッドを止めて監視スレッドで直接呼ぶ（#2043。止められなければ launch しない） | `FileAuditSink`（`audit_sink`） |
 
 - **supervisor の exec コマンド（#2236 で実装）**: exec worker が回収したコマンドの終了状態を pipe の 1 行で返す際に、コマンドの PID も載せる（`ExecOutcome::command_pid`。worker は `pid_for_children` だけをコンテナの PID namespace へ移すため、worker・親と同じ PID namespace の値）。親（単一スレッドの exec 専用プロセス）が、コマンドが SIGSYS で終了した（`Signaled(31)`）ときだけ層 `exit_signal` を 1 件記録し、結果は `AuditedOutcome::exit_audit` で返す（違反の記録の `audit` とは別の欄）

@@ -186,6 +186,34 @@ fn gpu2_sec4_5573_hook_executables_are_checked_and_audited() {
         .unwrap();
     assert_eq!(exes.len(), 1);
     assert_eq!(sink.records.lock().unwrap().len(), 1);
+    // 検査に通る hook でも、実行の配線までは起動オプションへ進めない。
+    let map = single_id_mapping(1000).expect("single id mapping");
+    let err = plan(Path::new("/usr/bin/true"))
+        .apply_to_launch_options(
+            LaunchOptions::try_default().unwrap(),
+            DevptsGidSource::Rootless(&map),
+        )
+        .unwrap_err();
+    assert_eq!(
+        (err.code(), err.message()),
+        (ErrorCode::Unimplemented, "CDI hooks are not run yet")
+    );
+    // 2 件目が不合格なら 2 件目のパスを記録する。
+    let spec = format!(
+        "{NODES_ONLY}      hooks: [{{hookName: createContainer, path: /usr/bin/true, args: [t]}}, \
+         {{hookName: createContainer, path: {}, args: [w]}}]\n",
+        writable.display()
+    );
+    let two = CdiStartPlan::from_edits(&edits(&spec)).unwrap();
+    assert_eq!(
+        two.open_hook_executables(Some((&id, &sink)))
+            .unwrap_err()
+            .code(),
+        ErrorCode::PermissionDenied
+    );
+    let recs = sink.records.lock().unwrap().clone();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs.last().unwrap().path(), Some(writable.as_path()));
     let none = CdiStartPlan::from_edits(&edits(NODES_ONLY)).unwrap();
     assert!(none.hooks().is_empty());
     assert!(

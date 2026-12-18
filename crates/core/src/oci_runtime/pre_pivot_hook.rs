@@ -12,9 +12,12 @@ use crate::traits::types::TraitError;
 /// - 前提: init（コンテナの user・mount・pid ほかの namespace の中。ホストの root ではない）の単一スレッドから、
 ///   ワークロードの seccomp・Landlock より前に、launch のたびに 1 回呼ばれる（restart の再 launch を含む）。
 ///   スレッドを作らない。実装が持つ fd は fork で init へ受け継がれ、exec の前に init が閉じる
+/// - cgroup: 参加の源（`cgroup_join_source`）がある起動では、init は先にコンテナの cgroup へ入る。実装が起こす子も
+///   その中に生まれ、資源の上限が掛かる。参加に失敗したら呼ばれない（CORE-3）
 /// - `rootfs`: init の mount namespace から見た rootfs のパス（自己 bind・proc・bind mount を載せ終えた状態）
 /// - エラー: `code` だけが親へ届き、`message` は core の固定文言（段 `cdi_hooks`）に置き換わる。`pivot_root` へ進まない
-/// - 時間: launch の期限を越えると、親が init を kill する（pid namespace ごと子も止まる。REPAIR-5）
+/// - 時間: launch の期限を越えると、親が init を kill する（init が PID 1 なら子も止まる。REPAIR-5）。pod の pid
+///   namespace を共有すると子は残るため、supervisor が start の失敗の後始末でコンテナの cgroup ごと止める
 pub trait PrePivotHook: Send + Sync {
     /// 処理を行う。
     fn run(&self, rootfs: &Path) -> Result<(), TraitError>;

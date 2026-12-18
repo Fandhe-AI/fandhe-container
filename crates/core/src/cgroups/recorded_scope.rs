@@ -158,7 +158,7 @@ pub struct RecordedKillAll {
 /// （CRI-2・SUP-1・CORE-4・REPAIR-5）。
 ///
 /// pod の pid ns を共有するコンテナでは、init が終わっても子孫は pod の PID 1 へ付け替わって残るため、supervisor が
-/// init の終了時と停止時に呼ぶ（containerd の shim の `ShouldKillAllOnExit` と同じ扱い）。止める前に数えた件数を返す。
+/// init の終了時・停止時・start の失敗の後始末で呼ぶ（containerd の shim の `ShouldKillAllOnExit` と同じ扱い）。止める前に数えた件数を返す。
 /// 待ちの規則・エラーは [`ensure_no_process_in_recorded`] と同じ。
 pub fn kill_all_in_recorded(
     id: &ContainerId,

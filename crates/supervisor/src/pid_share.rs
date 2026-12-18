@@ -4,15 +4,18 @@
 //!
 //! pid を共有すると、コンテナの init が終わっても子孫は pod の PID 1（保持役の pod-init）へ付け替わって残り、
 //! 「init の終了で pid ns ごと回収される」前提が崩れる（設計 `docs/design/pod-namespace-holder.md`「pid の共有」の
-//! 「停止と終了」・#4607 の O4）。そこで supervisor は次の 2 か所で、記録した配置のコンテナ cgroup へ `cgroup.kill` を
+//! 「停止と終了」・#4607 の O4）。そこで supervisor は次の 3 か所で、記録した配置のコンテナ cgroup へ `cgroup.kill` を
 //! 書き、空になるのを [`KILL_ALL_LIMIT`] まで待つ（core の `cgroups::kill_all_in_recorded`）。
 //!
 //! 1. 監視ループが init の終了を観測した直後・終了を記録する前（`run::monitor_after_claim`。containerd の shim が
 //!    init の終了を公開する前に全プロセスを止めるのと同じ順）
 //! 2. 起動後に起動ハンドルを回収したすべての経路（報告前の attach-io・seccomp の失敗、停止・監視の失敗・出力の捕捉や
 //!    seccomp の受け渡しの失敗・再起動の失敗。`start_entry::kill_after_dispose`）
+//! 3. start の失敗（launch の期限切れを含む）の後始末で、予約の解放と init の回収を試みた後・cgroup を消す前
+//!    （`start_entry::release_after_failure`。init が起動した子〔CDI の hook 等〕が残り得る。
+//!    hook の子も、init が hook の直前にコンテナの cgroup へ入るため対象に含まれる）
 //!
-//! 対象かどうかは core の start の結果（`StartedContainer::shares_pod_pid_namespace`。config の pid の path）で決まり、
+//! 対象かどうかは core の start の結果（`StartedContainer::shares_pod_pid_namespace`。失敗時は `ClaimedStart::shared_pid_cgroup`）で決まり、
 //! 対象でないコンテナの停止・終了の挙動は変えない。
 //!
 //! containerd v2.1.0 の一次情報: `cmd/containerd-shim-runc-v2/runc/util.go` の `ShouldKillAllOnExit`（31〜47 行。
@@ -22,7 +25,7 @@
 use fandhe_container_core::traits::{CgroupPlacement, ContainerId, ErrorCode, TraitError};
 
 /// kill-all で cgroup が空になるのを待つ上限（REPAIR-5）。
-const KILL_ALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const KILL_ALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 記録した配置のコンテナ cgroup を kill-all し、結果を構造化ログに 1 行出す（失敗も `Err` で返す）。
 ///

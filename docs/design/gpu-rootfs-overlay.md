@@ -70,7 +70,7 @@ rootfs の外へ出ない形で開く。
 
 | 段 | 場所 | rootfs の状態 |
 | ---- | ---- | ---- |
-| `prepare_rootfs` → `create_default_devices`（`/dev` の tmpfs）→ `mount_tmpfs` → `inject_files` → `mount_etc_files` → `mount_binds` → `cdi_hooks`（#5573）→ `readonly_paths` → `masked_paths` → `pivot_root` | `crates/core/src/exec/process.rs` の `run_pre_pivot_with_console` の doc | 書ける |
+| `prepare_rootfs` → `create_default_devices`（`/dev` の tmpfs）→ `mount_tmpfs` → `inject_files` → `mount_etc_files` → `mount_binds` → cgroup 参加（hook があるときだけ。hook の子にも資源の上限が掛かる）→ `cdi_hooks`（#5573）→ `readonly_paths` → `masked_paths` → `pivot_root` | `crates/core/src/exec/process.rs` の `run_pre_pivot_with_console` の doc | 書ける |
 | `make_root_read_only`（`mount_setattr(MOUNT_ATTR_RDONLY)` を `/` へ非再帰で） | `crates/core/src/exec.rs` | pivot の後に `/` だけ読み取り専用 |
 | CDI hook の実行 | `crates/gpu/src/cdi_apply/hooks.rs`（core の段 `cdi_hooks` から supervisor の `cdi_start` が注入して呼ぶ。#5573） | — |
 

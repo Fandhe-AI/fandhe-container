@@ -1321,7 +1321,20 @@ mod linux {
 
         // 後始末は成否に関わらず行う（panic でも cgroup と一時領域を残さない）。
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scenarios(root, &container, &expected_cgroup, tag);
+            // 参加が必ず失敗する源（シナリオ CDI-H）: 作って消した cgroup の fd。
+            let gone_id = ContainerId::new(format!("pl{tag}gone")).expect("container id");
+            let gone_name = CgroupName::new(&gone_id).expect("cgroup name");
+            let gone_dir = Path::new("/sys/fs/cgroup")
+                .join(delegated.path().trim_start_matches('/'))
+                .join(gone_name.as_str());
+            std::fs::create_dir(&gone_dir).expect("create the cgroup to remove");
+            let gone = delegated
+                .open_child(&gone_name)
+                .expect("open the cgroup to remove")
+                .expect("the cgroup to remove exists");
+            delegated.remove_child(&gone).expect("remove the cgroup");
+            let gone = Arc::new(gone);
+            scenarios(root, &container, &gone, &expected_cgroup, tag);
         }));
         let removed = delegated.remove_child(&container);
         scratch_root::remove_scratch_root();
@@ -1341,7 +1354,13 @@ mod linux {
         }
     }
 
-    fn scenarios(root: bool, container: &Arc<ContainerCgroup>, expected_cgroup: &str, tag: u32) {
+    fn scenarios(
+        root: bool,
+        container: &Arc<ContainerCgroup>,
+        gone: &Arc<ContainerCgroup>,
+        expected_cgroup: &str,
+        tag: u32,
+    ) {
         let state_dir = Bundle::new("state");
         let store = FileStateStore::open(
             StateRoot::from_override(state_dir.dir.join("state")).expect("state root"),
@@ -1396,7 +1415,7 @@ mod linux {
         scenario_y_readonly_root(&env, tag);
         scenario_cdi_device_node(&env, tag);
         scenario_cdi_mount(&env, tag);
-        scenario_cdi_pre_pivot_hook(&env, tag);
+        scenario_cdi_pre_pivot_hook(&env, container, gone, expected_cgroup, tag);
         scenario_ov_rootfs_overlay(&env, tag);
         scenario_n_network_loopback(&env, tag, false);
         scenario_z_network_host_netns_sync(&env, tag);
@@ -2648,7 +2667,7 @@ mod linux {
         );
     }
 
-    /// シナリオ CDI-H の試験用 hook。`Mark` は init が見た rootfs に印を書き、`Fail` は失敗を返し、`Hang` は戻らない。
+    /// シナリオ CDI-H の試験用 hook。`Mark` は init が見た rootfs に印と、起こした子の `/proc/self/cgroup` を書き、`Fail` は失敗を返し、`Hang` は戻らない。
     enum TestHook {
         Mark,
         Fail,
@@ -2659,8 +2678,14 @@ mod linux {
         fn run(&self, rootfs: &Path) -> Result<(), TraitError> {
             match self {
                 Self::Mark => {
+                    let failed = |_| TraitError::new(ErrorCode::Internal, "mark failed");
                     std::fs::write(rootfs.join("cdi-hook-ran"), std::process::id().to_string())
-                        .map_err(|_| TraitError::new(ErrorCode::Internal, "mark failed"))
+                        .map_err(failed)?;
+                    let child = std::process::Command::new("/bin/cat")
+                        .arg("/proc/self/cgroup")
+                        .output()
+                        .map_err(failed)?;
+                    std::fs::write(rootfs.join("cdi-hook-cgroup"), child.stdout).map_err(failed)
                 }
                 Self::Fail => Err(TraitError::new(
                     ErrorCode::FailedPrecondition,
@@ -2675,26 +2700,39 @@ mod linux {
 
     /// シナリオ CDI-H（GPU-2・SEC-5・REPAIR-5・#5573）: builder で注入した pivot 前の hook が本番 launcher の rootless start で
     /// コンテナの子（launch の親と別の pid）として rootfs を見て走ること、失敗は段 `cdi_hooks` の固定文言と `code` で返って
-    /// 子が残らないこと、戻らない hook は launch の期限で `Timeout` になり子が残らないことを照合する。
-    fn scenario_cdi_pre_pivot_hook(env: &Env, tag: u32) {
-        let launcher_with = |hook: TestHook| -> Arc<dyn ProcessLauncher> {
-            Arc::new(
-                ProductionLauncher::builder()
-                    .privilege(IsolationPrivilege::RootlessSingleId)
-                    .audit_sink(Arc::new(MemSink(std::sync::Mutex::new(Vec::new()))))
-                    .pre_pivot_hook(Arc::new(hook))
-                    .build()
-                    .expect("build launcher with a pre-pivot hook"),
-            )
-        };
-        let run = |name: &str, hook: TestHook, timeouts: &StartTimeouts| {
+    /// 子が残らないこと、戻らない hook は launch の期限で `Timeout` になり子が残らないことを照合する。hook の子がコンテナの cgroup に居ることと、
+    /// cgroup への参加が失敗したら hook が走らず段 `cgroup_join` で拒否されることも照合する（CORE-3）。
+    fn scenario_cdi_pre_pivot_hook(
+        env: &Env,
+        container: &Arc<ContainerCgroup>,
+        gone: &Arc<ContainerCgroup>,
+        expected_cgroup: &str,
+        tag: u32,
+    ) {
+        let launcher_with =
+            |hook: TestHook, cgroup: &Arc<ContainerCgroup>| -> Arc<dyn ProcessLauncher> {
+                let cgroup = Arc::clone(cgroup);
+                Arc::new(
+                    ProductionLauncher::builder()
+                        .privilege(IsolationPrivilege::RootlessSingleId)
+                        .audit_sink(Arc::new(MemSink(std::sync::Mutex::new(Vec::new()))))
+                        .cgroup_join_source(move || cgroup.join_hook())
+                        .pre_pivot_hook(Arc::new(hook))
+                        .build()
+                        .expect("build launcher with a pre-pivot hook"),
+                )
+            };
+        let run = |name: &str,
+                   hook: TestHook,
+                   cgroup: &Arc<ContainerCgroup>,
+                   timeouts: &StartTimeouts| {
             let bundle = Bundle::new(name);
             let ld = make_rootfs(&bundle.rootfs(), true);
             write_config(&bundle, &ld, &[], json!([]));
             let id = ContainerId::new(format!("pl{name}{tag}")).expect("id");
             do_create(env, &bundle, &id);
             wait_single_thread();
-            let launcher = launcher_with(hook);
+            let launcher = launcher_with(hook, cgroup);
             let started = start(
                 &env.store,
                 &env.recorder,
@@ -2705,10 +2743,11 @@ mod linux {
             (bundle, id, started)
         };
 
-        let (bundle, _id, started) = run("cdih", TestHook::Mark, &timeouts());
+        let (bundle, _id, started) = run("cdih", TestHook::Mark, container, &timeouts());
         let started =
             started.unwrap_or_else(|e| panic!("start failed: {:?} {}", e.code(), e.message()));
         let mark = std::fs::read_to_string(bundle.rootfs().join("cdi-hook-ran"));
+        let child_cgroup = std::fs::read_to_string(bundle.rootfs().join("cdi-hook-cgroup"));
         let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let pid = mark.as_deref().expect("the hook must mark the rootfs");
             assert_ne!(
@@ -2716,10 +2755,18 @@ mod linux {
                 std::process::id().to_string(),
                 "the hook must run in the container child"
             );
+            assert_eq!(
+                child_cgroup
+                    .as_deref()
+                    .expect("the hook must record its child's cgroup")
+                    .trim(),
+                expected_cgroup,
+                "the child of the hook must be born in the container cgroup"
+            );
         }));
         finish_started(started, verified);
 
-        let (_b, id, started) = run("cdihf", TestHook::Fail, &timeouts());
+        let (_b, id, started) = run("cdihf", TestHook::Fail, container, &timeouts());
         let Err(err) = started else {
             panic!("a failing hook must refuse the start")
         };
@@ -2742,7 +2789,7 @@ mod linux {
 
         let short = StartTimeouts::new(Duration::from_secs(2), timeout(), timeout())
             .expect("short launch timeout");
-        let (_b, id, started) = run("cdihh", TestHook::Hang, &short);
+        let (_b, id, started) = run("cdihh", TestHook::Hang, container, &short);
         let Err(err) = started else {
             panic!("a hanging hook must time out")
         };
@@ -2751,6 +2798,25 @@ mod linux {
         assert!(
             eventually(|| children_of_self().is_empty()),
             "no child may remain after a hung hook"
+        );
+
+        let (bundle, id, started) = run("cdihj", TestHook::Mark, gone, &timeouts());
+        let Err(err) = started else {
+            panic!("a failed cgroup join must refuse the start")
+        };
+        assert_eq!(err.code(), ErrorCode::NotFound, "{}", err.message());
+        assert_eq!(
+            err.message(),
+            "container launch failed in the cgroup_join stage"
+        );
+        assert!(
+            !bundle.rootfs().join("cdi-hook-ran").exists(),
+            "the hook must not run after a failed cgroup join"
+        );
+        assert_eq!(state_of(&env.store, &id), ContainerState::Created);
+        assert!(
+            eventually(|| children_of_self().is_empty()),
+            "no child may remain after a failed cgroup join"
         );
         println!(
             "production_launcher: pre-pivot hook ran in the child, failure and hang were refused (scenario=CDI-H)"

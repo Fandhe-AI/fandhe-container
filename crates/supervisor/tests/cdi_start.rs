@@ -338,6 +338,7 @@ fn gpu2_sec5_5573_pre_pivot_hook_refuses_an_unprepared_stage() {
 
 /// GPU-2・SEC-5・#5573: 自己 bind と `<rootfs>/proc` を組んだ pivot 前の段で、hook が spec の順に実際に走り、stdin の
 /// state にコンテナ ID とホストから見た pid が載る。失敗した hook の後は走らせず、gpu の分類と固定文言を返す。
+/// hook ごとの成否・分類・所要時間は init の診断ログ（fd 2 の AF_UNIX socket）へ 1 行ずつ出る。
 ///
 /// 失敗を返した後に pivot へ進まないことは core の CDI-H（`production_launcher`）が照合する。
 /// 実行ファイルと作業ディレクトリの信頼の検査がホストの所有者を見るため root で走らせる（`unshare --mount` の下）。
@@ -349,16 +350,31 @@ fn gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage() {
     const NAME: &str = "gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage";
     let Some(t) = std::env::var_os(INNER) else {
         let scratch = scratch_root::ScratchDir::new("fc-sup-cdi-hookrun", Duration::from_secs(60));
-        let st = reap::run_within(
-            std::process::Command::new("unshare")
-                .args(["--mount", "--propagation", "private", "--"])
-                .arg(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--ignored", "--nocapture"])
-                .env(INNER, scratch.path()),
-            reap::reap_within(),
-        )
-        .unwrap_or_else(|e| panic!("inner: {e}"));
-        assert!(st.success(), "inner failed: {st}");
+        // 内側の fd 2 を AF_UNIX の socket にし、init の診断ログの出口（REPAIR-4）へ出た hook の計測を読む。
+        let (mut log, inner_stderr) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut cmd = std::process::Command::new("unshare");
+        cmd.args(["--mount", "--propagation", "private", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--ignored", "--nocapture"])
+            .env(INNER, scratch.path())
+            .stderr(std::os::fd::OwnedFd::from(inner_stderr));
+        let st = reap::run_within(&mut cmd, reap::reap_within())
+            .unwrap_or_else(|e| panic!("inner: {e}"));
+        drop(cmd);
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut log, &mut text).unwrap();
+        assert!(st.success(), "inner failed: {st}\n{text}");
+        let got: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with(r#"{"event":"cdi_hook_run""#))
+            .map(|l| l.split(r#","latency_us":"#).next().unwrap())
+            .collect();
+        let ok = r#""outcome":"success""#;
+        let failed = r#""outcome":"failure","code":"FAILED_PRECONDITION""#;
+        let want = [(0, ok), (1, ok), (0, failed)]
+            .map(|(i, o)| format!(r#"{{"event":"cdi_hook_run","index":{i},{o}"#));
+        assert_eq!(got, want, "{text}");
+        assert!(text.contains(r#""latency_us":"#), "{text}");
         return;
     };
     let t = Path::new(&t);

@@ -23,7 +23,7 @@ use fandhe_container_core::audit_log::{
     AuditEvent, AuditRecord, AuditSink, AuditTimestamp, current_pid,
 };
 use fandhe_container_core::cgroups::{CgroupLimitPlan, DeviceRule};
-use fandhe_container_core::exec::{DevptsGidSource, ViolationReason};
+use fandhe_container_core::exec::{DevptsGidSource, ViolationReason, emit_diagnostic_line};
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::{
     LaunchOptions, OciConfig, OciMount, PrePivotHook, RootfsDir, RootfsPinError, load_config,
@@ -417,21 +417,32 @@ impl PrePivotHook for CdiHookRunner {
             Some(&self.exes),
             &state,
             &self.work,
-            &NoHookRecord,
+            &HookLog,
         )
         .map(drop)
         .map_err(|e| apply_error(e.error))
     }
 }
 
-/// 未実装: hook ごとの成否・所要時間は捨てる（REPAIR-3・REPAIR-4）。
+/// hook ごとの成否・失敗の分類・所要時間を init の診断ログ（core の `emit_diagnostic_line`）へ 1 行ずつ出す（REPAIR-4）。
 ///
-/// init の中の計測は supervisor の `OpRecorder` へ届かない。親へ戻す経路（init → launch の親）は #5573 の別の本で足す。
-/// 失敗の分類だけは段 `cdi_hooks` の `code` と固定文言で親へ届く。
-struct NoHookRecord;
+/// init の中の計測は supervisor の `OpRecorder` へ届かないため、親へ戻さずログで残す。出口は fd 2 が AF_UNIX の
+/// socket のときだけ書き、待たない（REPAIR-5）。固定語彙と数値だけで、パス・argv・stderr は載せない（A09）。
+struct HookLog;
 
-impl CdiHookRunRecorder for NoHookRecord {
-    fn record(&self, _sample: CdiHookRunSample) {}
+impl CdiHookRunRecorder for HookLog {
+    fn record(&self, sample: CdiHookRunSample) {
+        let code = sample.error_code.map(CdiApplyErrorCode::as_str);
+        let _ = emit_diagnostic_line(&hook_log_line(sample.index, code, sample.latency));
+    }
+}
+
+fn hook_log_line(index: usize, code: Option<&str>, latency: std::time::Duration) -> String {
+    let outcome = code.map_or(r#""outcome":"success""#.to_string(), |c| {
+        format!(r#""outcome":"failure","code":"{c}""#)
+    });
+    let us = latency.as_micros();
+    format!(r#"{{"event":"cdi_hook_run","index":{index},{outcome},"latency_us":{us}}}"#)
 }
 
 /// gpu の分類名を core の `ErrorCode` へ写す。gpu の名前はすべて core にある。無ければ `Internal`（試験が全件を照合する）。
@@ -475,6 +486,20 @@ mod tests {
     use super::*;
     use fandhe_container_gpu::cdi_apply::CdiApplyErrorCode;
     use fandhe_container_gpu::cdi_spec::CdiSpecErrorCode;
+
+    /// REPAIR-4・GPU-2・#5573: hook の計測の 1 行は固定語彙と数値だけで、成功と失敗の分類を区別する。
+    #[test]
+    fn repair4_5573_hook_log_line() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(
+            hook_log_line(0, None, ms(12)),
+            r#"{"event":"cdi_hook_run","index":0,"outcome":"success","latency_us":12000}"#
+        );
+        assert_eq!(
+            hook_log_line(1, Some("FAILED_PRECONDITION"), ms(3)),
+            r#"{"event":"cdi_hook_run","index":1,"outcome":"failure","code":"FAILED_PRECONDITION","latency_us":3000}"#
+        );
+    }
 
     /// ERR-1・#2774: gpu の全分類が同名の core の `ErrorCode` へ写る（`Internal` へ落ちるのは `INTERNAL` だけ）。
     #[test]

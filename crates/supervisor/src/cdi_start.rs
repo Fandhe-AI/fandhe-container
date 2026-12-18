@@ -6,29 +6,33 @@
 //!
 //! - 適用済み: device cgroup の追加規則（[`CdiStartPlan::apply_to_cgroup_plan`]。rootless では core が付けない）と、
 //!   rootless のノードの bind の要求・env（[`CdiStartPlan::apply_to_launch_options`]。ノードの照合は core の init が
-//!   pivot 前に行う。env は利用者の `--env` が同じキーを上書きする）
+//!   pivot 前に行う。env は利用者の `--env` が同じキーを上書きする）と mounts の bind（core が `mounts[]` の後ろへ足す）
 //! - 呼び出し元: start の `ProductionStartDeps`（起動オプション文書の `cdi-device` の名前を解決し、cgroup の計画と
-//!   launcher の起動オプションへ載せる）と、create の書き手（plugin-cri。[`CdiStartPlan::env`] を記録する）。mounts・hooks は #5573
+//!   launcher の起動オプションへ載せる）と、create の書き手（plugin-cri。[`CdiStartPlan::env`] を記録する）。hooks は #5573
 //!   （REPAIR-3）
-//! - 未対応の edits（mounts・hooks・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
+//! - 未対応の edits（hooks・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
 //!   （要求したものを黙って落として起動しない。fail-closed。hooks はホストのプログラムを動かすため受け付けない）
 //!
 //! エラーの `message` は gpu・core の固定文言のままで、名前・パス・env の値を含まない（CRI へ返しうる。A09）。
 
+use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::time::Instant;
 
 use fandhe_container_core::cgroups::{CgroupLimitPlan, DeviceRule};
 use fandhe_container_core::exec::DevptsGidSource;
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
-use fandhe_container_core::oci_runtime::LaunchOptions;
+use fandhe_container_core::oci_runtime::{LaunchOptions, OciMount, load_config, pin_bundle_rootfs};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
 use crate::container_options::ContainerOptions;
 // gpu は supervisor の Linux 限定の既存の依存（gpu -> core も既存。依存の向きは cri-devices-cdi.md 案 B）。
+use fandhe_container_gpu::cdi_apply::mounts::cdi_bind_mounts;
 use fandhe_container_gpu::cdi_apply::{
     CdiApplyError, DeviceNodeSupply, ResolvedDeviceNode, device_node_supply, resolve_device_nodes,
 };
 use fandhe_container_gpu::cdi_edits::AggregatedEdits;
+use fandhe_container_gpu::cdi_paths::{PathLayouts, detect_usr_merge_layout};
 use fandhe_container_gpu::cdi_resolve::resolve_cdi_devices_with_recorder;
 use fandhe_container_gpu::cdi_spec::{
     CdiSpecError, CdiSpecReadRecorder, CdiSpecReadSample, EnvList,
@@ -49,6 +53,8 @@ pub struct CdiStartPlan {
     device_rules: Vec<DeviceRule>,
     /// CDI の env（`Debug` は件数だけを出す）。
     env: EnvList,
+    /// CDI の mounts（bind だけ。集計順。core の `LaunchOptions::with_cdi_mounts` へ渡す）。
+    mounts: Vec<OciMount>,
 }
 
 impl CdiStartPlan {
@@ -62,9 +68,23 @@ impl CdiStartPlan {
         qualified_names: &[&str],
         recorder: &OpRecorder,
     ) -> Result<Self, TraitError> {
+        Self::resolve_with_layouts(qualified_names, &PathLayouts::default(), recorder)
+    }
+
+    /// [`Self::resolve_with_recorder`] に、集計の前の usr-merge の正規化（`layouts`）を足したもの（GPU-1・GPU-2）。
+    ///
+    /// 既定の `PathLayouts`（両方 split）は何も書き換えない。start は [`Self::resolve_for_start`] が検出した値を渡す。
+    pub fn resolve_with_layouts(
+        qualified_names: &[&str],
+        layouts: &PathLayouts,
+        recorder: &OpRecorder,
+    ) -> Result<Self, TraitError> {
         let started = Instant::now();
         let result = resolve_cdi_devices_with_recorder(qualified_names, &SpecReads(recorder))
-            .and_then(|resolved| resolved.aggregate())
+            .and_then(|mut resolved| {
+                resolved.normalize_paths(layouts);
+                resolved.aggregate()
+            })
             .map_err(spec_error)
             .and_then(|edits| Self::from_edits(&edits));
         record(
@@ -78,36 +98,47 @@ impl CdiStartPlan {
 
     /// 起動オプションの CDI の要求を start のために解決する（GPU-2・SUP-12・#2774）。
     ///
-    /// - 戻り値: 名前が無ければ `None`（spec を読まない）
+    /// - 戻り値: 名前が無ければ `None`（spec も bundle も読まない）
+    /// - usr-merge: `hostPath` は `/`、`containerPath` は bundle の `root.path` で検出して正規化する（[`usr_merge_layouts`]）
     /// - エラー: 解決の失敗は [`Self::resolve_with_recorder`] の分類。解決した env が記録した `cdi-env`
     ///   （exec・healthcheck が `store::launch_env_for` で使う値）と違えば `FailedPrecondition`（[`Self::check_recorded_env`]）
     pub fn resolve_for_start(
         options: &ContainerOptions,
+        bundle: &Path,
         recorder: &OpRecorder,
     ) -> Result<Option<Self>, TraitError> {
         if options.cdi_devices().is_empty() {
             return Ok(None);
         }
         let names: Vec<&str> = options.cdi_devices().iter().map(String::as_str).collect();
-        let plan = Self::resolve_with_recorder(&names, recorder)?;
+        let layouts = usr_merge_layouts(Path::new("/"), bundle)?;
+        let plan = Self::resolve_with_layouts(&names, &layouts, recorder)?;
         plan.check_recorded_env(options.cdi_env().entries())?;
         Ok(Some(plan))
     }
 
     /// 集計済みの edits から計画を作る。`deviceNodes` の欠けた値はホストの `lstat` で補う。
     ///
-    /// - エラー: 未対応の edits を含めば `Unimplemented`。ノードの検証・規則への写しの失敗は gpu の分類のまま
+    /// - エラー: 未対応の edits を含めば `Unimplemented`。ノード・mounts の検証・規則への写しの失敗は gpu の分類のまま
     pub fn from_edits(edits: &AggregatedEdits) -> Result<Self, TraitError> {
-        if !edits.mounts().is_empty()
-            || !edits.hooks().is_empty()
+        if !edits.hooks().is_empty()
             || !edits.additional_gids().is_empty()
             || edits.intel_rdt().is_some()
         {
             return Err(TraitError::new(
                 ErrorCode::Unimplemented,
-                "CDI mounts, hooks, additionalGids and intelRdt are not applied yet",
+                "CDI hooks, additionalGids and intelRdt are not applied yet",
             ));
         }
+        let mounts = cdi_bind_mounts(edits)
+            .map_err(spec_error)?
+            .iter()
+            .map(|m| {
+                let options = m.oci_options().into_iter().map(String::from).collect();
+                OciMount::bind(m.destination(), Path::new(m.source()), options)
+                    .map_err(|e| TraitError::new(e.code(), e.message()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let device_nodes = resolve_device_nodes(edits.device_nodes()).map_err(apply_error)?;
         let device_rules =
             to_core_device_rules(&device_allow_list(&device_nodes)).map_err(apply_error)?;
@@ -115,7 +146,13 @@ impl CdiStartPlan {
             device_nodes,
             device_rules,
             env: edits.env().clone(),
+            mounts,
         })
+    }
+
+    /// CDI の mounts（core の bind の 1 件ずつ。集計順）。
+    pub fn mounts(&self) -> &[OciMount] {
+        &self.mounts
     }
 
     /// ホストで補った `deviceNodes`。
@@ -158,7 +195,8 @@ impl CdiStartPlan {
     /// 起動オプションに CDI の env と `deviceNodes` の bind の要求を載せる（GPU-2・CORE-6・SEC-5）。
     ///
     /// - env: `process.env` の後・`--env` の前に重なる（core の `LaunchOptions::merged_env`）。申告に依らない
-    /// - 空: env もノードも無ければ `options` のまま
+    /// - mounts: `LaunchOptions::with_cdi_mounts` へ渡す（bind 以外は作らない。検証は core の `BindMountSet`）
+    /// - 空: env も mounts もノードも無ければ `options` のまま
     /// - 申告: 同じ `source` を gpu の振り分けと core の検証へ渡す。launcher の申告（rootless のみ。#2241）との食い違いは
     ///   core が拒否する（`LaunchOptions::with_cdi_device_nodes`・launch の冒頭）
     /// - エラー: rootful の申告は `Unimplemented`（`mknod` の配線は無い）。env・要求の誤り・tmpfs との重なりは core の検証の
@@ -171,6 +209,9 @@ impl CdiStartPlan {
         if !self.env.is_empty() {
             options = options.with_cdi_env(self.env.iter().cloned().collect())?;
         }
+        if !self.mounts.is_empty() {
+            options = options.with_cdi_mounts(self.mounts.clone())?;
+        }
         if self.device_nodes.is_empty() {
             return Ok(options);
         }
@@ -182,6 +223,22 @@ impl CdiStartPlan {
             )),
         }
     }
+}
+
+/// usr-merge のレイアウトを、`hostPath` 用はホストの `host_root`、`containerPath` 用は bundle の `root.path` で検出する（GPU-1・GPU-2）。
+///
+/// - 前提: ホストの mount namespace で呼ぶ。rootfs は core の start と同じ固定（`pin_bundle_rootfs`）を経て fd 越しに見る
+/// - 残余: overlay の rootfs（`--rootfs-overlay`）は start がコンテナの namespace で組むため、ここでは空のディレクトリが
+///   見えて split になる。usr-merge のイメージで `/lib/...` の `containerPath` は core が symlink として拒否する（安全側）
+/// - エラー: config・rootfs の固定の失敗は core の固定文言、検出の I/O 失敗は `Internal`
+pub fn usr_merge_layouts(host_root: &Path, bundle: &Path) -> Result<PathLayouts, TraitError> {
+    let host = detect_usr_merge_layout(host_root).map_err(spec_error)?;
+    let config = load_config(&bundle.join("config.json"))
+        .map_err(|e| TraitError::new(e.code(), e.message()))?;
+    let rootfs = pin_bundle_rootfs(bundle, &config)?;
+    let fd_path = format!("/proc/self/fd/{}", rootfs.as_fd().as_raw_fd());
+    let container = detect_usr_merge_layout(Path::new(&fd_path)).map_err(spec_error)?;
+    Ok(PathLayouts::new(host, container))
 }
 
 /// gpu の分類名を core の `ErrorCode` へ写す。gpu の名前はすべて core にある。無ければ `Internal`（試験が全件を照合する）。

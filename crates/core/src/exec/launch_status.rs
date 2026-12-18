@@ -108,6 +108,9 @@ pub(super) enum PrePivotStep {
     /// `ViolationReason::MOUNT_BINDS_USER_NAMESPACE_REASONS`）は、この段に限って許可リストに入り、
     /// 親へ届いて層 `mount` に記録される（#2072）。他の段では `Malformed`。
     MountBinds,
+    /// CDI の `createContainer` hook の実行（注入時のみ。`mount_binds` の後・`readonly_paths` の前。違反記録は運ばない。
+    /// GPU-2・#5573）。
+    CdiHooks,
     /// 読み取り専用にするパスの固定集合の適用（`setup` の有無によらず常に走る。#1850）。
     ReadonlyPaths,
     /// 覆うパスの固定集合の適用（`setup` 指定時のみ。検証済みの `/dev/null` が要るため。#1851）。
@@ -124,7 +127,7 @@ pub(super) enum PrePivotStep {
 }
 
 impl PrePivotStep {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Establish,
         Self::PrepareRootfs,
         Self::VerifyPinned,
@@ -141,6 +144,7 @@ impl PrePivotStep {
         Self::RootReadOnly,
         Self::WorkingDir,
         Self::Console,
+        Self::CdiHooks,
     ];
 
     /// 段名（ワイヤー上のトークン。単体テストの `RecordingOps` の段名と一致させる）。
@@ -162,6 +166,7 @@ impl PrePivotStep {
             Self::RootReadOnly => "root_readonly",
             Self::WorkingDir => "working_dir",
             Self::Console => "console",
+            Self::CdiHooks => "cdi_hooks",
         }
     }
 
@@ -188,6 +193,8 @@ impl PrePivotStep {
             Self::WorkingDir => IsolationStage::WorkingDir,
             // 専用 `/dev` への供給の一部のため、`/dev` の作成と同じ段へ写す。
             Self::Console => IsolationStage::CreateDevices,
+            // hook は rootfs を pivot の前に整える段のため、rootfs の準備と同じ段へ写す。
+            Self::CdiHooks => IsolationStage::PrepareRootfs,
         }
     }
 }
@@ -1310,6 +1317,7 @@ fn step_ordinal(step: PrePivotStep) -> usize {
         PrePivotStep::RootReadOnly => 13,
         PrePivotStep::WorkingDir => 14,
         PrePivotStep::Console => 15,
+        PrePivotStep::CdiHooks => 16,
     }
 }
 
@@ -1489,7 +1497,7 @@ mod tests {
         for (i, s) in PrePivotStep::ALL.into_iter().enumerate() {
             assert_eq!(step_ordinal(s), i);
         }
-        assert_eq!(PrePivotStep::ALL.len(), 16);
+        assert_eq!(PrePivotStep::ALL.len(), 17);
     }
 
     /// exec の子の段（`ExecChildStep`）と launch の段のトークンは重ならない（取り違えの検出。SUP-6・#2822）。

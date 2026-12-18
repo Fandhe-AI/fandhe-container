@@ -43,6 +43,8 @@ mod netns_attach;
 mod network_mode;
 #[cfg(target_os = "linux")]
 pub(crate) mod pod_holder;
+#[cfg(target_os = "linux")]
+mod pre_pivot_hook;
 mod resources;
 mod rootfs_overlay_pin;
 mod start;
@@ -157,6 +159,8 @@ pub use pod_holder::{
     NamespaceIdentity, PodHolderNamespaces, PodHolderWake, PodInit, PodRoot, PodRootAttrs, PodShm,
     create_pod_root, establish_pod_namespaces, mount_pod_shm, root_entry_count, spawn_pod_init,
 };
+#[cfg(target_os = "linux")]
+pub use pre_pivot_hook::PrePivotHook;
 pub use resources::{ByteLimit, CgroupsPath, IoThrottle, LinuxResourceLimits};
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]

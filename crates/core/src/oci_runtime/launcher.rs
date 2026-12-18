@@ -161,6 +161,9 @@ pub struct ProductionLauncherBuilder {
     /// `Attachable` の起動で同期点の中で呼ぶ準備処理(NET-9・CORE-6・#1939)。
     #[cfg(target_os = "linux")]
     netns_attach_hook: Option<Arc<dyn super::NetnsAttachHook>>,
+    /// init が pivot 前の段で呼ぶ処理(CDI の hook。GPU-2・#5573)。
+    #[cfg(target_os = "linux")]
+    pre_pivot_hook: Option<Arc<dyn super::PrePivotHook>>,
     /// 端末つき起動(`process.terminal: true`)の opt-in(CRI-6・SEC-1・CORE-5・#4070)。既定は偽。
     #[cfg(target_os = "linux")]
     terminal_support: bool,
@@ -319,6 +322,15 @@ impl ProductionLauncherBuilder {
         self
     }
 
+    /// init が pivot 前の段（`mount_binds` の後・`readonly_paths` の前）で呼ぶ処理（CDI の `createContainer` hook。GPU-2・#5573）。
+    ///
+    /// restart の再 launch でも同じ処理を launch のたびに呼ぶ。契約は [`super::PrePivotHook`] を参照。
+    #[must_use]
+    pub fn pre_pivot_hook(mut self, hook: Arc<dyn super::PrePivotHook>) -> Self {
+        self.pre_pivot_hook = Some(hook);
+        self
+    }
+
     /// 端末つき起動(`process.terminal: true`)を受ける opt-in(CRI-6・SEC-1・CORE-5・#4070)。
     ///
     /// 有効にすると、`start` が `process.terminal: true` を拒否せず、PID 1 がコンテナの devpts から pty を割り当てて
@@ -415,6 +427,7 @@ impl ProductionLauncherBuilder {
             inner.audit_policy = self.audit_policy;
             inner.exit_audit_sink = self.exit_audit_sink;
             inner.netns_attach_hook = self.netns_attach_hook;
+            inner.pre_pivot_hook = self.pre_pivot_hook;
             inner.terminal_support = self.terminal_support;
             inner.rejection_audit_sink = self.rejection_audit_sink;
             #[cfg(feature = "exec-test-support")]
@@ -1254,6 +1267,8 @@ struct SpawnInput<'a> {
     stdin: LaunchStdinMode,
     /// rootless でホストから bind する CDI のデバイスノード(`LaunchOptions::cdi_device_nodes`。空なら載せない。GPU-2・CORE-6)。
     cdi_nodes: &'a [crate::sys::cdi_device_node::CdiDeviceNodeRequest],
+    /// pivot 前の段で init が呼ぶ処理(`ProductionLauncherBuilder::pre_pivot_hook`。GPU-2・#5573)。
+    pre_pivot_hook: Option<&'a dyn super::PrePivotHook>,
 }
 
 /// 起動した PID 1 と、stdout / stderr の読み取り側(と、`Pipe` のときの stdin の書き込み側)。
@@ -1572,6 +1587,8 @@ struct Inner {
     audit_policy: crate::audit_log::AuditCoveragePolicy,
     /// `Attachable` の同期点で呼ぶ準備処理(`ProductionLauncherBuilder::netns_attach_hook`。NET-9・#1939)。
     netns_attach_hook: Option<Arc<dyn super::NetnsAttachHook>>,
+    /// pivot 前の段で init が呼ぶ処理(`ProductionLauncherBuilder::pre_pivot_hook`。GPU-2・#5573)。
+    pre_pivot_hook: Option<Arc<dyn super::PrePivotHook>>,
     /// 端末つき起動の opt-in(`ProductionLauncherBuilder::with_terminal_support`。CRI-6・#4070)。
     terminal_support: bool,
     /// 試験用の netns 基準の差し替え(`ProductionLauncherBuilder::netns_baseline_override_for_test`。#3206)。
@@ -1608,6 +1625,7 @@ impl Inner {
             seccomp_delivery: crate::seccomp::ErrnoDelivery::Errno,
             audit_policy: crate::audit_log::AuditCoveragePolicy::BestEffort,
             netns_attach_hook: None,
+            pre_pivot_hook: None,
             terminal_support: false,
             #[cfg(feature = "exec-test-support")]
             netns_baseline_override: None,
@@ -2101,6 +2119,7 @@ impl Inner {
                 netns_attach: self.netns_attach_hook.as_deref(),
                 stdin: options.stdin(),
                 cdi_nodes: options.cdi_device_nodes(),
+                pre_pivot_hook: self.pre_pivot_hook.as_deref(),
             })
             .map_err(|failure| self.absorb_failure(id, *failure))?;
         let Spawned {
@@ -2782,6 +2801,7 @@ impl LaunchOps for RealOps {
         let setup = PrePivotSetup {
             devices: crate::exec::DevptsGidSource::Rootless(gid_map),
             cdi_nodes: input.cdi_nodes,
+            pre_pivot_hook: input.pre_pivot_hook,
             tmpfs: Some(input.tmpfs),
             // pod の共有 `/dev/shm`(固定済みの保持役の mount namespace の fd と期待する tmpfs の素性。CRI-2・#4822)。
             pod_shm: input

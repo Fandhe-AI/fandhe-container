@@ -2867,6 +2867,8 @@ pub(crate) struct PrePivotSetup<'a> {
     /// 専用 `/dev` へホストのノードの bind で載せる CDI のデバイスノード（`LaunchOptions` で検証済み。空なら載せない。
     /// GPU-2・CORE-6・SEC-5）。rootful では `create_default_devices` が拒否する。
     pub(crate) cdi_nodes: &'a [CdiDeviceNodeRequest],
+    /// `mount_binds` の後・`readonly_paths` の前に呼ぶ処理（CDI の `createContainer` hook。無ければ呼ばない。GPU-2・#5573）。
+    pub(crate) pre_pivot_hook: Option<&'a dyn crate::oci_runtime::PrePivotHook>,
     /// `/dev` の後に載せる tmpfs（無ければ載せない）。
     pub(crate) tmpfs: Option<&'a TmpfsMountSet>,
     /// pod で共有する `/dev/shm`（保持役の mount namespace の tmpfs の複製。あれば `create_default_devices` の後・`tmpfs` の前に
@@ -3543,8 +3545,8 @@ fn run_pre_pivot<O: PrePivotOps>(
 /// pivot までの前段を固定順で実行する（TASK-29 追補・#1715。CORE-1）。順序はここだけが決める:
 ///
 /// `establish` → （overlay の組み立て。指定時。#5395）→ `prepare_rootfs` → （固定した rootfs との照合）→ `apply_sysctls`（指定時。#2670）→ `mount_sysfs`（指定時）→ `create_default_devices` →
-/// `mount_tmpfs`（指定時）→ `inject_files`（指定時）→ `mount_etc_files`（指定時）→ `mount_binds`（指定時）→ `readonly_paths`（常時）→
-/// `masked_paths`（`setup` 指定時）→ `pivot_root`。
+/// `mount_tmpfs`（指定時）→ `inject_files`（指定時）→ `mount_etc_files`（指定時）→ `mount_binds`（指定時）→ `cdi_hooks`（指定時）→
+/// `readonly_paths`（常時）→ `masked_paths`（`setup` 指定時）→ `pivot_root`。
 ///
 /// # bind mount の段の位置（#1914・TASK-29 追補。CORE-1・CORE-5・SEC-1・SEC-2）
 ///
@@ -3699,6 +3701,12 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
             });
             ops.mount_binds(&isolation, &prepared, &created, set, base)
                 .map_err(StepError::at(S::MountBinds))?;
+        }
+        // hook は CDI の mounts・ノードを載せた後で、読み取り専用化・pivot の前に走る（gpu-rootfs-overlay.md の順序の契約）。
+        if let Some(hook) = setup.pre_pivot_hook {
+            hook.run(rootfs)
+                .map_err(|e| ExecError::new(e.code(), IsolationStage::PrepareRootfs, e.message()))
+                .map_err(StepError::at(S::CdiHooks))?;
         }
         // top と覆われた宛先の fd を pivot の前に閉じる（ホスト側の木への参照を子に残さない）。
         drop(overlay_top);
@@ -4080,6 +4088,7 @@ where
                 sysctls: None,
                 devices,
                 cdi_nodes: &[],
+                pre_pivot_hook: None,
                 tmpfs,
                 inject: None,
                 etc_files: None,
@@ -4144,6 +4153,7 @@ where
                 sysctls: None,
                 devices,
                 cdi_nodes: &[],
+                pre_pivot_hook: None,
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -4212,6 +4222,7 @@ where
                 sysctls: None,
                 devices,
                 cdi_nodes: &[],
+                pre_pivot_hook: None,
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -4398,6 +4409,7 @@ pub fn spawn_container_with_stages_and_devices(
                 sysctls: None,
                 devices,
                 cdi_nodes: &[],
+                pre_pivot_hook: None,
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -8129,6 +8141,7 @@ mod tests {
                 sysctls: None,
                 devices: DevptsGidSource::Rootful,
                 cdi_nodes: &cdi,
+                pre_pivot_hook: None,
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -8202,7 +8215,7 @@ mod tests {
 
     /// CORE-1・CORE-5（TASK-29 追補・#1715）: pivot 前の段は
     /// `establish` → `prepare_rootfs` → `verify_pinned` → `mount_sysfs` → `create_default_devices` → `mount_tmpfs` →
-    /// `inject_files` → `mount_binds` → `readonly_paths` → `masked_paths` → `pivot_root` の固定順で呼ばれる（#1914）。
+    /// `inject_files` → `mount_binds` → `cdi_hooks` → `readonly_paths` → `masked_paths` → `pivot_root` の固定順で呼ばれる（#1914）。
     /// procfs のマウント（`prepare_rootfs`）が保護の段より前であることの照合を兼ねる（#2005・SEC-2）。
     #[test]
     fn core1_run_pre_pivot_order_is_fixed() {
@@ -8224,6 +8237,7 @@ mod tests {
         );
         let _ = take_calls();
         MOUNT_BINDS_OVERLAY.set(None);
+        let hook = RecordingHook(None);
         run_pre_pivot(
             &RecordingOps { fail_at: None },
             Path::new("/rootfs"),
@@ -8231,6 +8245,7 @@ mod tests {
                 sysctls: Some(&sysctl_plan),
                 devices: DevptsGidSource::Rootful,
                 cdi_nodes: &[],
+                pre_pivot_hook: Some(&hook),
                 tmpfs: Some(&tmpfs),
                 inject: Some(&inject),
                 etc_files: Some(&etc_mounts),
@@ -8260,6 +8275,7 @@ mod tests {
                 "inject_files",
                 "etc_files",
                 "mount_binds",
+                "cdi_hooks:/rootfs",
                 "readonly_paths",
                 "masked_paths",
                 "pivot_root",
@@ -8267,6 +8283,63 @@ mod tests {
         );
         // overlay でなければ bind の段は rootfs の積み方を照合しない。
         assert_eq!(MOUNT_BINDS_OVERLAY.get(), Some(false));
+    }
+
+    /// 段の順序の試験用の hook。呼ばれたら rootfs つきで記録し、`Some(code)` ならその分類で失敗する。
+    struct RecordingHook(Option<ErrorCode>);
+
+    impl crate::oci_runtime::PrePivotHook for RecordingHook {
+        fn run(&self, rootfs: &Path) -> Result<(), crate::traits::TraitError> {
+            record(format!("cdi_hooks:{}", rootfs.display()));
+            self.0.map_or(Ok(()), |code| {
+                Err(crate::traits::TraitError::new(code, "hook failed"))
+            })
+        }
+    }
+
+    /// GPU-2・#5573: hook の失敗は段 `cdi_hooks` で止まり、分類を保ったまま `readonly_paths`・`pivot_root` へ進まない
+    /// （fail-closed）。段は rootfs の準備へ写す。
+    #[test]
+    fn gpu2_5573_pre_pivot_hook_failure_stops_before_readonly_paths() {
+        let hook = RecordingHook(Some(ErrorCode::FailedPrecondition));
+        let _ = take_calls();
+        let failed = run_pre_pivot(
+            &RecordingOps { fail_at: None },
+            Path::new("/rootfs"),
+            Some(PrePivotSetup {
+                sysctls: None,
+                devices: DevptsGidSource::Rootful,
+                cdi_nodes: &[],
+                pre_pivot_hook: Some(&hook),
+                tmpfs: None,
+                pod_shm: None,
+                inject: None,
+                etc_files: None,
+                binds: None,
+                sysfs: None,
+                pinned_rootfs: None,
+                rootfs_overlay: None,
+                config_paths: ConfigPaths::NONE,
+                status: None,
+                working_dir: None,
+                root_readonly: false,
+                joined_pid_ns: None,
+            }),
+        )
+        .map(|_| ())
+        .expect_err("hook failure");
+        assert_eq!(failed.step, PrePivotStep::CdiHooks);
+        assert_eq!(failed.error.code, ErrorCode::FailedPrecondition);
+        assert_eq!(failed.error.stage, IsolationStage::PrepareRootfs);
+        assert_eq!(
+            take_calls(),
+            [
+                "establish",
+                "prepare_rootfs",
+                "create_default_devices",
+                "cdi_hooks:/rootfs",
+            ]
+        );
     }
 
     fn test_identity(fd: BorrowedFd<'_>) -> (u64, u64) {
@@ -8298,6 +8371,7 @@ mod tests {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
             cdi_nodes: &[],
+            pre_pivot_hook: None,
             tmpfs: None,
             pod_shm: None,
             inject: None,
@@ -8369,6 +8443,7 @@ mod tests {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
             cdi_nodes: &[],
+            pre_pivot_hook: None,
             tmpfs: Some(&tmpfs),
             pod_shm: with_shm.then(|| crate::exec::PodShmSetup::new(ns.as_fd(), (48, 2))),
             inject: None,
@@ -8446,6 +8521,7 @@ mod tests {
                 sysctls: None,
                 devices: DevptsGidSource::Rootful,
                 cdi_nodes: &[],
+                pre_pivot_hook: None,
                 tmpfs: Some(&tmpfs),
                 pod_shm: Some(crate::exec::PodShmSetup::new(ns.as_fd(), (48, 2))),
                 inject: None,
@@ -8486,6 +8562,7 @@ mod tests {
                 sysctls: None,
                 devices: DevptsGidSource::Rootful,
                 cdi_nodes: &[],
+                pre_pivot_hook: None,
                 tmpfs: Some(&tmpfs),
                 pod_shm: Some(crate::exec::PodShmSetup::new(ns.as_fd(), (48, 2))),
                 inject: None,
@@ -8533,6 +8610,7 @@ mod tests {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
             cdi_nodes: &[],
+            pre_pivot_hook: None,
             tmpfs: None,
             inject: None,
             etc_files: None,
@@ -8617,6 +8695,7 @@ mod tests {
                 sysctls: Some(&plan),
                 devices: DevptsGidSource::Rootful,
                 cdi_nodes: &[],
+                pre_pivot_hook: None,
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -8671,6 +8750,7 @@ mod tests {
                     sysctls: None,
                     devices: DevptsGidSource::Rootful,
                     cdi_nodes: &[],
+                    pre_pivot_hook: None,
                     tmpfs: None,
                     inject: None,
                     etc_files: None,
@@ -8703,6 +8783,7 @@ mod tests {
                 sysctls: None,
                 devices: DevptsGidSource::Rootful,
                 cdi_nodes: &[],
+                pre_pivot_hook: None,
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -8749,6 +8830,7 @@ mod tests {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
             cdi_nodes: &[],
+            pre_pivot_hook: None,
             tmpfs: None,
             inject: None,
             etc_files: None,
@@ -8814,6 +8896,7 @@ mod tests {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
             cdi_nodes: &[],
+            pre_pivot_hook: None,
             tmpfs: None,
             inject: None,
             etc_files: None,
@@ -8896,6 +8979,7 @@ mod tests {
             sysctls: None,
             devices: DevptsGidSource::Rootful,
             cdi_nodes: &[],
+            pre_pivot_hook: None,
             tmpfs: None,
             inject: None,
             etc_files: None,
@@ -8968,6 +9052,7 @@ mod tests {
                 sysctls: None,
                 devices: DevptsGidSource::Rootful,
                 cdi_nodes: &[],
+                pre_pivot_hook: None,
                 tmpfs: Some(&tmpfs),
                 inject: None,
                 etc_files: None,
@@ -9007,6 +9092,7 @@ mod tests {
                 sysctls: None,
                 devices: DevptsGidSource::Rootful,
                 cdi_nodes: &[],
+                pre_pivot_hook: None,
                 tmpfs: None,
                 inject: None,
                 etc_files: None,
@@ -9088,6 +9174,7 @@ mod tests {
                     sysctls: None,
                     devices: DevptsGidSource::Rootful,
                     cdi_nodes: &[],
+                    pre_pivot_hook: None,
                     tmpfs: Some(&tmpfs),
                     inject: Some(&inject),
                     etc_files: None,
@@ -9192,6 +9279,7 @@ mod tests {
                     sysctls: None,
                     devices: DevptsGidSource::Rootful,
                     cdi_nodes: &[],
+                    pre_pivot_hook: None,
                     tmpfs: Some(&tmpfs),
                     inject: Some(&inject),
                     etc_files: Some(&etc_mounts),

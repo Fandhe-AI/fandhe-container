@@ -13,7 +13,7 @@ use fandhe_container_core::cgroups::{
 };
 use fandhe_container_core::exec::DevptsGidSource;
 use fandhe_container_core::observability::{OpName, OpRecorder};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -67,26 +67,132 @@ fn gpu4_2774_device_nodes_become_cgroup_plan_rules() {
     assert_eq!(cgroup.resources, None);
 }
 
-/// GPU-1・REPAIR-3・A09・#2774: まだ適用しない edits（hooks・additionalGids・intelRdt）を含む要求は
-/// `Unimplemented` で拒否する（hooks を黙って落とさない）。`message` は固定文言で名前・パスを含まない。
+/// GPU-1・REPAIR-3・A09・#2774: まだ適用しない edits（additionalGids・intelRdt）を含む要求は `Unimplemented` で拒否する。
+/// hooks は gpu の検証の分類で拒否する（`createContainer` 以外は `Unimplemented`）。`message` は固定文言で名前・パスを含まない。
 #[test]
 fn gpu1_2774_unwired_edits_are_rejected() {
-    let extras = [
-        "      hooks: [{hookName: createContainer, path: /usr/bin/gpu-hook}]",
-        "      hooks: [{hookName: startContainer, path: /usr/bin/gpu-hook, args: [gpu-hook, x]}]",
-        "      additionalGids: [44]",
-        "      intelRdt: {closID: gpu}",
+    let cases = [
+        (
+            "      additionalGids: [44]",
+            ErrorCode::Unimplemented,
+            "CDI additionalGids and intelRdt are not applied yet",
+        ),
+        (
+            "      intelRdt: {closID: gpu}",
+            ErrorCode::Unimplemented,
+            "CDI additionalGids and intelRdt are not applied yet",
+        ),
+        (
+            "      hooks: [{hookName: startContainer, path: /usr/bin/gpu-hook, args: [gpu-hook, x]}]",
+            ErrorCode::Unimplemented,
+            "CDI hook name is not supported (only createContainer)",
+        ),
+        (
+            "      hooks: [{hookName: createContainer, path: /usr/bin/gpu-hook}]",
+            ErrorCode::InvalidArgument,
+            "CDI hook args must not be empty",
+        ),
+        (
+            "      hooks: [{hookName: createContainer, path: usr/bin/gpu-hook, args: [gpu-hook]}]",
+            ErrorCode::InvalidArgument,
+            "CDI hook path must be a normalized absolute path",
+        ),
     ];
-    for extra in extras {
+    for (extra, code, message) in cases {
         let spec = format!("{NODES_ONLY}{extra}\n");
         let err = CdiStartPlan::from_edits(&edits(&spec)).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::Unimplemented, "{extra}");
-        assert_eq!(
-            err.message(),
-            "CDI hooks, additionalGids and intelRdt are not applied yet"
-        );
-        assert!(!err.message().contains('/'), "{}", err.message());
+        assert_eq!((err.code(), err.message()), (code, message), "{extra}");
     }
+}
+
+/// GPU-2・SEC-4・OWASP A08・#5573: 検証した `createContainer` hook は計画に載り、start の前に実行ファイルを
+/// 呼び出し元の資格情報で検査する。信頼できない実行ファイルは層 `plugin_trust`・理由 `cdi_hook_untrusted`・
+/// パスとコンテナ ID つきの 1 件を記録してから `PermissionDenied`。存在しないものは記録せず `NotFound`。
+#[test]
+fn gpu2_sec4_5573_hook_executables_are_checked_and_audited() {
+    let scratch = scratch_root::ScratchDir::new("fc-sup-cdi-hooktrust", Duration::from_secs(10));
+    let writable = scratch.path().join("writable-hook");
+    std::fs::write(&writable, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let missing = scratch.path().join("missing-hook");
+    let plan = |path: &Path| {
+        let spec = format!(
+            "{NODES_ONLY}      hooks: [{{hookName: createContainer, path: {}, args: [hook, a], timeout: 5}}]\n",
+            path.display()
+        );
+        CdiStartPlan::from_edits(&edits(&spec)).unwrap()
+    };
+    let id = ContainerId::new("c1").unwrap();
+    let sink = VecSink {
+        records: Mutex::new(Vec::new()),
+        fail: false,
+    };
+
+    let p = plan(&writable);
+    let hook = p.hooks().first().unwrap();
+    assert_eq!(
+        (
+            p.hooks().len(),
+            hook.path(),
+            hook.args(),
+            hook.timeout_secs()
+        ),
+        (
+            1,
+            writable.to_str().unwrap(),
+            &["hook".to_string(), "a".to_string()][..],
+            5
+        )
+    );
+    let err = p.open_hook_executables(Some((&id, &sink))).unwrap_err();
+    assert_eq!(
+        (err.code(), err.message()),
+        (
+            ErrorCode::PermissionDenied,
+            "hook executable is not a safe regular file"
+        )
+    );
+    let recs = sink.records.lock().unwrap().clone();
+    assert_eq!(recs.len(), 1);
+    let rec = recs.first().unwrap();
+    assert_eq!(rec.layer(), AuditLayer::PluginTrust);
+    assert_eq!(rec.reason().map(|r| r.as_str()), Some("cdi_hook_untrusted"));
+    assert_eq!(rec.path(), Some(writable.as_path()));
+    assert_eq!(rec.container_id().map(|c| c.as_str()), Some("c1"));
+
+    // 記録先が無い・記録に失敗しても同じ拒否。
+    let failing = VecSink {
+        records: Mutex::new(Vec::new()),
+        fail: true,
+    };
+    for audit in [None, Some((&id, &failing as &dyn AuditSink))] {
+        let err = plan(&writable).open_hook_executables(audit).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PermissionDenied);
+    }
+
+    let err = plan(&missing)
+        .open_hook_executables(Some((&id, &sink)))
+        .unwrap_err();
+    assert_eq!(
+        (err.code(), err.message()),
+        (ErrorCode::NotFound, "hook executable not found")
+    );
+    assert_eq!(sink.records.lock().unwrap().len(), 1);
+
+    // root 所有の実行ファイルは通り、検査した fd を返す。hook が無ければ何も開かない。
+    let exes = plan(Path::new("/usr/bin/true"))
+        .open_hook_executables(Some((&id, &sink)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(exes.len(), 1);
+    assert_eq!(sink.records.lock().unwrap().len(), 1);
+    let none = CdiStartPlan::from_edits(&edits(NODES_ONLY)).unwrap();
+    assert!(none.hooks().is_empty());
+    assert!(
+        none.open_hook_executables(Some((&id, &sink)))
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// GPU-2・SEC-1・#5573: CDI の mounts は core の bind（`nosuid`・`nodev` は常に付く）として起動オプションに載る。

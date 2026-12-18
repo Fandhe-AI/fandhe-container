@@ -8,10 +8,12 @@
 //!   rootless のノードの bind の要求・env（[`CdiStartPlan::apply_to_launch_options`]。ノードの照合は core の init が
 //!   pivot 前に行う。env は利用者の `--env` が同じキーを上書きする）と mounts の bind（core が `mounts[]` の後ろへ足す）
 //! - 呼び出し元: start の `ProductionStartDeps`（起動オプション文書の `cdi-device` の名前を解決し、cgroup の計画と
-//!   launcher の起動オプションへ載せる）と、create の書き手（plugin-cri。[`CdiStartPlan::env`] を記録する）。hooks は #5573
-//!   （REPAIR-3）
-//! - 未対応の edits（hooks・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
-//!   （要求したものを黙って落として起動しない。fail-closed。hooks はホストのプログラムを動かすため受け付けない）
+//!   launcher の起動オプションへ載せる）と、create の書き手（plugin-cri。[`CdiStartPlan::env`] を記録する）
+//! - hooks: 計画は検証済みの `createContainer` hook を持ち、start が実行ファイルの信頼を検査する
+//!   （[`CdiStartPlan::open_hook_executables`]）。実行の配線（core の pre-pivot の段）は #5573 の後続で、それまで start は
+//!   検査に通っても `Unimplemented` で拒否する（REPAIR-3。前提は `docs/design/cri-devices-cdi.md`）
+//! - 未対応の edits（`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
+//!   （要求したものを黙って落として起動しない。fail-closed）
 //!
 //! エラーの `message` は gpu・core の固定文言のままで、名前・パス・env の値を含まない（CRI へ返しうる。A09）。
 
@@ -19,7 +21,9 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Instant;
 
-use fandhe_container_core::audit_log::{AuditRecord, AuditSink, AuditTimestamp, current_pid};
+use fandhe_container_core::audit_log::{
+    AuditEvent, AuditRecord, AuditSink, AuditTimestamp, current_pid,
+};
 use fandhe_container_core::cgroups::{CgroupLimitPlan, DeviceRule};
 use fandhe_container_core::exec::{DevptsGidSource, ViolationReason};
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
@@ -31,9 +35,13 @@ use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 
 use crate::container_options::ContainerOptions;
 // gpu は supervisor の Linux 限定の既存の依存（gpu -> core も既存。依存の向きは cri-devices-cdi.md 案 B）。
+use fandhe_container_gpu::cdi_apply::hooks::{
+    CdiCreateContainerHook, CdiHookExecutables, validate_create_container_hooks,
+};
 use fandhe_container_gpu::cdi_apply::mounts::cdi_bind_mounts;
 use fandhe_container_gpu::cdi_apply::{
-    CdiApplyError, DeviceNodeSupply, ResolvedDeviceNode, device_node_supply, resolve_device_nodes,
+    CdiApplyError, CdiApplyErrorCode, DeviceNodeSupply, ResolvedDeviceNode, device_node_supply,
+    resolve_device_nodes,
 };
 use fandhe_container_gpu::cdi_edits::AggregatedEdits;
 use fandhe_container_gpu::cdi_paths::{PathLayouts, detect_usr_merge_layout};
@@ -59,6 +67,8 @@ pub struct CdiStartPlan {
     env: EnvList,
     /// CDI の mounts（bind だけ。集計順。core の `LaunchOptions::with_cdi_mounts` へ渡す）。
     mounts: Vec<OciMount>,
+    /// 検証済みの `createContainer` hook（集計順 = 実行順）。
+    hooks: Vec<CdiCreateContainerHook>,
 }
 
 impl CdiStartPlan {
@@ -120,22 +130,28 @@ impl CdiStartPlan {
         let layouts = usr_merge_layouts(Path::new("/"), bundle, audit)?;
         let plan = Self::resolve_with_layouts(&names, &layouts, recorder)?;
         plan.check_recorded_env(options.cdi_env().entries())?;
+        if plan.open_hook_executables(audit)?.is_some() {
+            // 実行の配線は #5573 の後続。信頼の検査に通っても走らせずに拒否する（REPAIR-3）。
+            return Err(TraitError::new(
+                ErrorCode::Unimplemented,
+                "CDI hooks are not run yet",
+            ));
+        }
         Ok(Some(plan))
     }
 
     /// 集計済みの edits から計画を作る。`deviceNodes` の欠けた値はホストの `lstat` で補う。
     ///
-    /// - エラー: 未対応の edits を含めば `Unimplemented`。ノード・mounts の検証・規則への写しの失敗は gpu の分類のまま
+    /// - エラー: `additionalGids`・`intelRdt` を含めば `Unimplemented`。hooks・ノード・mounts の検証・規則への写しの失敗は
+    ///   gpu の分類のまま（`createContainer` 以外の hook は `Unimplemented`）
     pub fn from_edits(edits: &AggregatedEdits) -> Result<Self, TraitError> {
-        if !edits.hooks().is_empty()
-            || !edits.additional_gids().is_empty()
-            || edits.intel_rdt().is_some()
-        {
+        if !edits.additional_gids().is_empty() || edits.intel_rdt().is_some() {
             return Err(TraitError::new(
                 ErrorCode::Unimplemented,
-                "CDI hooks, additionalGids and intelRdt are not applied yet",
+                "CDI additionalGids and intelRdt are not applied yet",
             ));
         }
+        let hooks = validate_create_container_hooks(edits.hooks()).map_err(apply_error)?;
         let mounts = cdi_bind_mounts(edits)
             .map_err(spec_error)?
             .iter()
@@ -153,7 +169,44 @@ impl CdiStartPlan {
             device_rules,
             env: edits.env().clone(),
             mounts,
+            hooks,
         })
+    }
+
+    /// 検証済みの `createContainer` hook（実行順）。
+    pub fn hooks(&self) -> &[CdiCreateContainerHook] {
+        &self.hooks
+    }
+
+    /// hook の実行ファイルを呼び出したプロセスの資格情報で検査して開く（GPU-2・SEC-4・OWASP A08）。
+    ///
+    /// - 前提: ホストの mount namespace で、user namespace に入る前に呼ぶ（中ではホスト root の所有が overflow uid に見える）
+    /// - 戻り値: hook が無ければ `None`。あれば検査した実体の fd（実行はこの fd から。差し替えを防ぐ）
+    /// - 監査: 信頼の検査に通らない（`PermissionDenied`）ときだけ、`audit` へ hook のパスつきで 1 件残してから拒否する
+    ///   （[`AuditEvent::cdi_hook_untrusted`]。記録の成否は拒否を変えない）。存在しない（`NotFound`）は記録しない
+    /// - エラー: gpu の分類と固定文言（パスを含まない。A09）
+    ///
+    /// [`AuditEvent::cdi_hook_untrusted`]: fandhe_container_core::audit_log::AuditEvent::cdi_hook_untrusted
+    pub fn open_hook_executables(
+        &self,
+        audit: Option<(&ContainerId, &dyn AuditSink)>,
+    ) -> Result<Option<CdiHookExecutables>, TraitError> {
+        if self.hooks.is_empty() {
+            return Ok(None);
+        }
+        fandhe_container_gpu::cdi_apply::hooks::open_hook_executables(&self.hooks)
+            .map(Some)
+            .map_err(|e| {
+                if e.error.code() == CdiApplyErrorCode::PermissionDenied
+                    && let Some(hook) = self.hooks.get(e.index)
+                {
+                    record_audit(
+                        AuditEvent::cdi_hook_untrusted(Path::new(hook.path())),
+                        audit,
+                    );
+                }
+                apply_error(e.error)
+            })
     }
 
     /// CDI の mounts（core の bind の 1 件ずつ。集計順）。
@@ -283,15 +336,22 @@ fn audit_pin_violation(
     err: RootfsPinError,
     audit: Option<(&ContainerId, &dyn AuditSink)>,
 ) -> TraitError {
-    let event = err
+    if let Some(event) = err
         .violation()
-        .and_then(ViolationReason::exec_worker_audit_event);
-    if let (Some((id, sink)), Some(event)) = (audit, event)
+        .and_then(ViolationReason::exec_worker_audit_event)
+    {
+        record_audit(event, audit);
+    }
+    err.into_error()
+}
+
+/// `audit` があれば、コンテナ ID つきで 1 件記録する。記録の失敗は呼び出し元の拒否を変えない（SEC-4）。
+fn record_audit(event: AuditEvent, audit: Option<(&ContainerId, &dyn AuditSink)>) {
+    if let Some((id, sink)) = audit
         && let (Ok(ts), Ok(pid)) = (AuditTimestamp::now(), current_pid())
     {
         let _ = sink.record(&AuditRecord::new(ts, pid, event).with_container_id(id.clone()));
     }
-    err.into_error()
 }
 
 /// gpu の分類名を core の `ErrorCode` へ写す。gpu の名前はすべて core にある。無ければ `Internal`（試験が全件を照合する）。

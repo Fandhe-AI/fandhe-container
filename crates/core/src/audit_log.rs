@@ -867,6 +867,16 @@ impl PluginPeerRejection {
 }
 
 impl AuditEvent {
+    /// CDI の `createContainer` hook の実行ファイルが信頼の検査に通らなかった記録（SEC-4・GPU-2・#5573）。
+    ///
+    /// 層は `PluginTrust`（ホストの実行ファイルの所有者・権限の検査で、PLUG-11 と同型）、理由は `cdi_hook_untrusted`。
+    pub fn cdi_hook_untrusted(path: &Path) -> Self {
+        AuditEvent::PluginTrust {
+            path: AuditPath::new(path),
+            reason: AuditReason::new("cdi_hook_untrusted"),
+        }
+    }
+
     /// 対応するレイヤーを返す。
     pub fn layer(&self) -> AuditLayer {
         match self {

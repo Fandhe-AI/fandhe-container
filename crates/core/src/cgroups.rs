@@ -918,7 +918,8 @@ impl ContainerCgroup {
 ///
 /// [`ContainerCgroup::join_hook`] が親で作り、`exec::StagePipeline` の `CgroupJoin` 段へ登録する。
 /// 検証済みの O_PATH ディレクトリ fd（`O_CLOEXEC`）だけを保持し、パス文字列では再解決しない
-/// （pivot 後はホストの `/sys/fs/cgroup` が見えないため。symlink・TOCTOU 対策）。
+/// （pivot 後はホストの `/sys/fs/cgroup` が見えないため。symlink・TOCTOU 対策）。fd が指す cgroup は pivot の前後で
+/// 変わらないので、pivot の前の hook がある起動では hook の直前に呼ばれる（#5573）。
 /// 契約: fork 後の子でのみ `CgroupJoin::join_current_process` が呼ばれる。親で呼ぶと runtime 自身が
 /// コンテナ cgroup へ移るため `pub(crate)` に留める。cgroup namespace（`CLONE_NEWCGROUP`）導入時は
 /// 親で `cgroup.procs` を書き込み用に事前 open する方式へ切り替える（未導入のため現状は不要）。
@@ -951,7 +952,7 @@ fn verify_joined(pid: u32, text: &str) -> Result<(), CgroupError> {
 impl CgroupJoin {
     /// 自プロセスの TGID を `cgroup.procs` へ書き、読み戻して参加を確認する。
     ///
-    /// 呼び出し元: `exec::stages` の `CgroupJoin` 段（fork 後・pivot 後・capability 削減前の子）。
+    /// 呼び出し元: `exec::stages` の `CgroupJoin` 段（fork 後・capability 削減前の子。pivot 後、hook がある起動では hook の直前）。
     /// カーネルは書き手の PID namespace で解決するため、新 PID ns の PID 1 でも自分自身を指す。
     pub(crate) fn join_current_process(&mut self) -> Result<(), CgroupError> {
         let step = CgroupStep::JoinContainer;

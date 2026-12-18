@@ -9,6 +9,9 @@
 //! cgroup 参加 -> rlimit 適用 -> capability 削減 -> PR_SET_NO_NEW_PRIVS -> Landlock -> seccomp -> exec
 //! ```
 //!
+//! pivot の前の hook（`oci_runtime::PrePivotHook`）がある起動だけは、cgroup 参加を hook の直前に済ませる
+//! （[`StagePipeline::join_cgroup_before_hook`]。hook の子もコンテナの cgroup に入れるため）。
+//!
 //! cgroup 参加の実体は `crate::cgroups::CgroupJoin`（TASK-32.4。[`StageHook`] 実装済みで、`ContainerCgroup::join_hook` が返すものを
 //! 呼び出し側が `with_hook(StageKind::CgroupJoin, ..)` で登録する）。Landlock は [`StagePipeline::with_landlock`]（TASK-39.4）で core の
 //! 適用処理を差し込む（rootless: TASK-40）。`Rlimits`（`exec/rlimits.rs`。SUP-12・TASK-169.1。`with_rlimits` で渡した集合を
@@ -281,7 +284,7 @@ impl StageKind {
 
 /// 1 段ぶんの制限適用フック。
 ///
-/// 子プロセス（pivot 後）で 1 回だけ呼ばれる。状態を持てるよう `&mut self`。失敗は
+/// 子プロセス（pivot 後。hook がある起動の cgroup 参加だけは pivot 前）で 1 回だけ呼ばれる。状態を持てるよう `&mut self`。失敗は
 /// [`ExecError`] で返す（段はパイプラインが付け替える）。`FnMut() -> Result<(), ExecError>` の
 /// クロージャもそのままフックとして使える。
 pub trait StageHook {
@@ -295,7 +298,7 @@ impl<F: FnMut() -> Result<(), ExecError>> StageHook for F {
     }
 }
 
-/// cgroup 参加（TASK-32.4）。fork 後の子（pivot 後・capability 削減前）でのみ呼ばれる契約。
+/// cgroup 参加（TASK-32.4）。fork 後の子（capability 削減前）でのみ呼ばれる契約。
 impl StageHook for crate::cgroups::CgroupJoin {
     fn apply(&mut self) -> Result<(), ExecError> {
         self.join_current_process().map_err(ExecError::from_cgroup)
@@ -363,6 +366,8 @@ pub struct StagePipeline {
     init_process: bool,
     /// init の回収の要約の送り先（`init_report::report_channel` の init の端。`init_process` の起動だけ。SUP-8）。
     init_report: Option<std::os::fd::OwnedFd>,
+    /// cgroup 参加を hook の前に済ませたか（[`StagePipeline::join_cgroup_before_hook`]）。
+    cgroup_joined: bool,
 }
 
 impl Default for StagePipeline {
@@ -413,7 +418,24 @@ impl StagePipeline {
             seccomp_delivery: crate::seccomp::ErrnoDelivery::Errno,
             init_process: false,
             init_report: None,
+            cgroup_joined: false,
         }
+    }
+
+    /// cgroup 参加の段を、pivot の前の hook の直前に済ませる（CORE-3・GPU-2・#5573）。
+    ///
+    /// - 前提: fork 後の子から、hook がある起動でだけ呼ぶ（`run_child_then`）。未登録なら何もしない
+    /// - フックは取り出して使い切る（`run_then` は二重に参加せず、段は `Applied` と報告する）
+    /// - エラー: 段 `CgroupJoin` の `ExecError`（`run_then` での失敗と同じ）。呼び出し側は hook を走らせない
+    pub(crate) fn join_cgroup_before_hook(&mut self) -> Result<(), ExecError> {
+        let kind = StageKind::CgroupJoin;
+        let Some(mut hook) = self.hooks.get_mut(kind.index()).and_then(Option::take) else {
+            return Ok(());
+        };
+        hook.apply()
+            .map_err(|e| e.at_stage(kind.isolation_stage()))?;
+        self.cgroup_joined = true;
+        Ok(())
     }
 
     /// PID 1 を自前の最小 init にする(`--init`。本番 launcher だけが呼ぶ。SUP-8)。
@@ -714,6 +736,7 @@ impl StagePipeline {
                         continue;
                     }
                 }
+                StageKind::CgroupJoin if self.cgroup_joined => {}
                 StageKind::CgroupJoin => {
                     let Some(Some(hook)) = self.hooks.get_mut(idx) else {
                         continue;
@@ -1245,6 +1268,56 @@ mod tests {
                 "exec"
             ]
         );
+    }
+
+    /// CORE-3・GPU-2・#5573: hook の前に済ませた参加は `run_then` で繰り返さず、残りの段の順序は変わらない。
+    #[test]
+    fn core3_5573_cgroup_join_before_hook_runs_once_and_is_reported() {
+        take();
+        let mut p = all_hooks_reversed();
+        p.join_cgroup_before_hook().unwrap();
+        rec("hook");
+        let report = p.run_then(|r, _, _| Ok(r.clone())).unwrap();
+        assert_eq!(
+            take(),
+            [
+                "cgroup_join",
+                "hook",
+                "rlimits",
+                "capability_drop",
+                "no_new_privs",
+                "landlock",
+                "seccomp"
+            ]
+        );
+        assert_eq!(report.status(StageKind::CgroupJoin), StageStatus::Applied);
+    }
+
+    /// CORE-3・#5573: 参加の源が無い起動では何もせず、段は `Skipped` のまま。失敗は `run_then` と同じ段・分類で返る。
+    #[test]
+    fn core3_5573_cgroup_join_before_hook_without_source_and_on_failure() {
+        let mut none = StagePipeline::new();
+        none.join_cgroup_before_hook().unwrap();
+        let report = none.run_then(|r, _, _| Ok(r.clone())).unwrap();
+        assert_eq!(report.status(StageKind::CgroupJoin), StageStatus::Skipped);
+
+        let failing = || {
+            StagePipeline::new()
+                .with_hook(StageKind::CgroupJoin, || {
+                    Err(ExecError::new(
+                        ErrorCode::PermissionDenied,
+                        IsolationStage::Validate,
+                        "join refused",
+                    ))
+                })
+                .unwrap()
+        };
+        let early = failing().join_cgroup_before_hook().unwrap_err();
+        let late = failing().run_then(exec_ok).unwrap_err();
+        for err in [early, late] {
+            assert_eq!(err.code, ErrorCode::PermissionDenied);
+            assert_eq!(err.stage, IsolationStage::CgroupJoin);
+        }
     }
 
     /// CORE-5・TASK-38.3・MS-2（受け入れ条件）: seccomp は Landlock の直後・exec の直前に走る。

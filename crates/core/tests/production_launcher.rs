@@ -2729,11 +2729,10 @@ mod linux {
             "{}",
             err.message()
         );
-        assert!(
-            err.message().contains("pre-pivot step 'cdi_hooks' failed")
-                && !err.message().contains("hook said no"),
-            "{}",
-            err.message()
+        // 親へは段名だけの固定文言が届く（hook の文言を載せない）。
+        assert_eq!(
+            err.message(),
+            "container launch failed in the prepare_rootfs stage"
         );
         assert_eq!(state_of(&env.store, &id), ContainerState::Created);
         assert!(

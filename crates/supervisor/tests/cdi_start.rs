@@ -186,17 +186,25 @@ fn gpu2_sec4_5573_hook_executables_are_checked_and_audited() {
         .unwrap();
     assert_eq!(exes.len(), 1);
     assert_eq!(sink.records.lock().unwrap().len(), 1);
-    // 検査に通る hook でも、実行の配線までは起動オプションへ進めない。
-    let map = single_id_mapping(1000).expect("single id mapping");
-    let err = plan(Path::new("/usr/bin/true"))
+    // hook つきの計画は rootless なら起動オプションへ進み、rootful は拒否する。
+    let hooked = format!(
+        "{CHAR_NODES}      hooks: [{{hookName: createContainer, path: /usr/bin/true, args: [t]}}]\n"
+    );
+    let options = apply_rootless(&hooked).expect("rootless hooks");
+    assert!(format!("{options:?}").contains("cdi_device_node_count: 2"));
+    let err = CdiStartPlan::from_edits(&edits(&hooked))
+        .unwrap()
         .apply_to_launch_options(
             LaunchOptions::try_default().unwrap(),
-            DevptsGidSource::Rootless(&map),
+            DevptsGidSource::Rootful,
         )
         .unwrap_err();
     assert_eq!(
         (err.code(), err.message()),
-        (ErrorCode::Unimplemented, "CDI hooks are not run yet")
+        (
+            ErrorCode::Unimplemented,
+            "CDI hooks are not run for a rootful launch"
+        )
     );
     // 2 件目が不合格なら 2 件目のパスを記録する。
     let spec = format!(
@@ -220,6 +228,58 @@ fn gpu2_sec4_5573_hook_executables_are_checked_and_audited() {
         none.open_hook_executables(Some((&id, &sink)))
             .unwrap()
             .is_none()
+    );
+}
+
+/// GPU-2・SEC-5・#5573: hook つきの計画は init の pivot 前に走らせる処理を返し、作業ディレクトリを
+/// state root 直下に 0700 で作る。hook が無ければ何も作らない。信頼できない作業ディレクトリは拒否する。
+#[test]
+fn gpu2_sec5_5573_pre_pivot_hook_prepares_the_work_dir() {
+    use fandhe_container_supervisor::cdi_start::CDI_HOOK_WORK_DIR_NAME;
+    let scratch = scratch_root::ScratchDir::new("fc-sup-cdi-hookwork", Duration::from_secs(10));
+    let id = ContainerId::new("c1").unwrap();
+    let spec = format!(
+        "{NODES_ONLY}      hooks: [{{hookName: createContainer, path: /usr/bin/true, args: [t]}}]\n"
+    );
+    let with_hooks = CdiStartPlan::from_edits(&edits(&spec)).unwrap();
+    let none = CdiStartPlan::from_edits(&edits(NODES_ONLY)).unwrap();
+
+    let empty_root = scratch.path().join("empty");
+    std::fs::create_dir(&empty_root).unwrap();
+    assert!(
+        none.pre_pivot_hook(&id, &empty_root, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read_dir(&empty_root).unwrap().count(), 0);
+
+    let root = scratch.path().join("state");
+    std::fs::create_dir(&root).unwrap();
+    assert!(
+        with_hooks
+            .pre_pivot_hook(&id, &root, None)
+            .unwrap()
+            .is_some()
+    );
+    let work = root.join(CDI_HOOK_WORK_DIR_NAME);
+    let mode = std::fs::metadata(&work).unwrap().permissions().mode() & 0o7777;
+    assert_eq!((CDI_HOOK_WORK_DIR_NAME, mode), ("@cdi-hooks", 0o700));
+    // 既にあれば使い回す。
+    assert!(
+        with_hooks
+            .pre_pivot_hook(&id, &root, None)
+            .unwrap()
+            .is_some()
+    );
+
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let err = with_hooks.pre_pivot_hook(&id, &root, None).err().unwrap();
+    assert_eq!(
+        (err.code(), err.message()),
+        (
+            ErrorCode::PermissionDenied,
+            "work_dir is not a trusted directory"
+        )
     );
 }
 

@@ -2634,6 +2634,8 @@ mod linux {
         etc_created: Option<ContainerId>,
         /// 手順 5 で起動オプション文書の `cdi-device` を解決した計画([`resolve_cdi`]。手順 7 が起動オプションへ載せる。#2774)。
         cdi: Option<crate::cdi_start::CdiStartPlan>,
+        /// `cdi` の hook を init の pivot 前の段で走らせる処理(手順 5 で実行ファイルを検査して開く。手順 7 が launcher へ渡す。#5573)。
+        cdi_hook: Option<Arc<dyn fandhe_container_core::oci_runtime::PrePivotHook>>,
     }
 
     /// 決めた権限モデルと、範囲写像のときの入力元（#2243・CORE-6）。
@@ -2792,6 +2794,7 @@ mod linux {
                 netns_baseline: None,
                 etc_created: None,
                 cdi: None,
+                cdi_hook: None,
             }
         }
 
@@ -3296,6 +3299,19 @@ mod linux {
                     .map(|s| (observed.status().id(), s.as_ref())),
                 &recorder,
             )?;
+            // hook の実行ファイルの検査も user namespace に入る前のここで行い、検査した fd を launch まで持つ（#5573）。
+            // rootful は開かずに進め、`apply_cdi` が hook つきの計画を拒否する。
+            self.cdi_hook = match &self.cdi {
+                Some(cdi) if !matches!(privilege, IsolationPrivilege::RootfulHostRoot) => cdi
+                    .pre_pivot_hook(
+                        observed.status().id(),
+                        store.host_state_root().unwrap_or(&self.root),
+                        self.rejection_audit
+                            .as_ref()
+                            .map(|s| (observed.status().id(), s.as_ref())),
+                    )?,
+                _ => None,
+            };
             let mut plan = CgroupLimitPlan::for_privilege(privilege);
             if let Some(cdi) = &self.cdi {
                 plan = cdi.apply_to_cgroup_plan(plan);
@@ -3463,6 +3479,10 @@ mod linux {
             self.pasta = wiring.clone();
             let builder = match &wiring {
                 Some(w) => builder.netns_attach_hook(w.hook()),
+                None => builder,
+            };
+            let builder = match &self.cdi_hook {
+                Some(hook) => builder.pre_pivot_hook(Arc::clone(hook)),
                 None => builder,
             };
             let launcher = builder
@@ -5140,7 +5160,7 @@ mod linux {
             assert!(production[call..end].contains("audit.as_ref(),"));
         }
 
-        /// GPU-2・GPU-4・#2774: CDI は cgroup を作る前に解決して計画へ載せ、起動オプションへは tmpfs・注入・pid の
+        /// GPU-2・GPU-4・#2774・#5573: CDI は cgroup を作る前に解決して計画へ載せ（hook も開き）、起動オプションへは tmpfs・注入・pid の
         /// TARGET を決めた後に載せる。実際の `prepare_cgroup` は委譲 cgroup が要り CI で回せないため、順はソースで固定する。
         #[test]
         fn gpu2_2774_start_wires_cdi_before_cgroup_and_after_launch_mounts() {
@@ -5166,6 +5186,11 @@ mod linux {
             assert!(at(build, "apply_pod_shm(launch_options") < cdi);
             assert!(at(build, "resolve_pid_target(") < cdi);
             assert!(cdi < at(build, ".launch_options(launch_options)"));
+            // hook は解決の後・cgroup の前に開き、launcher へ渡す（落とすと hook を走らせずに起動する。#5573）。
+            let hook = at(prepare, ".pre_pivot_hook(");
+            assert!(resolve < hook && hook < at(prepare, "record_scope(store, observed)"));
+            let inject = at(build, "builder.pre_pivot_hook(Arc::clone(hook))");
+            assert!(inject < at(build, ".launch_options(launch_options)"));
         }
 
         /// GPU-2・SEC-5・#2774: rootful の申告でノードを載せる要求は固定文言の `Unimplemented`（`mknod` の配線は無い）。

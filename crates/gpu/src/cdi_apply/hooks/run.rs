@@ -1,6 +1,6 @@
 //! `createContainer` フックの前提状態ゲートと実行（Linux 限定。TASK-127.3・GPU-2）。
 //!
-//! 呼び出し元は core の pre-pivot 段（配線は #5573）。検証済みフック（`validate_create_container_hooks`）と
+//! 呼び出し元は core の pre-pivot 段（supervisor の `cdi_start` が注入）。検証済みフック（`validate_create_container_hooks`）と
 //! `verify_hook_stage` の証跡を受け、各フックを直列に host 側プロセスとして起動する。
 //! `unsafe` は `crate::sys` の fcntl ラッパー（pipe の
 //! non-blocking 化）に限る。stdin / stderr はスレッド無しで回し（REPAIR-5）、実行ファイルは所有者と祖先経路を

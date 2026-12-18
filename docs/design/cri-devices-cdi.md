@@ -16,7 +16,7 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 - plugin-cri: create が予約注釈の名前を解決し、起動オプション文書へ `cdi-device`・`cdi-env`・世代を書く（`cdi_options.rs`）。
   ID 単位のロックを core の create が終わるまで持ち、失敗したら書いた文書を消す。解決・書き込みに失敗したら core の create に入らない
 - core: `linux.devices` は `UnappliedField::LinuxDevices`、`linux.resources.devices` は `UnappliedField::LinuxResourcesDevices` として create / start が拒否する。`exec/devices.rs` が作るのは OCI 既定の 6 デバイスだけ。`DeviceAllowList`（`cgroups/device.rs`）は封印され、公開の構築は固定表の `oci_default()` だけ（外部入力から major / minor を受ける経路は設計上作らない）
-- gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路へ配線したのは名前の解決・`deviceNodes`（rootless）・env・mounts まで（下の「配線の現状」。hooks は検証と信頼の検査まで。実行は #5573）
+- gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路へ配線したのは名前の解決・`deviceNodes`（rootless）・env・mounts・hooks（rootless）まで（下の「配線の現状」）
 - 試験: `crates/cri/tests/bundle_spec.rs` の `cri2_gpu1_devices_are_rejected_with_fixed_message`・`gpu2_cri2_cdi_devices_are_validated_at_the_entry`、
   `crates/plugin-cri/tests/stale_cleanup.rs` の `gpu2_*`
 
@@ -59,11 +59,12 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   デバイスの既定値で、上流の CDI も `process.env` の上に重ねる。利用者が明示した値はデバイスの既定より優先する（Docker の
   `--env` がイメージの `ENV` を上書きするのと同じ向き）。形式・件数は core が再検証し、`message` は固定文言（キー・値を含まない）。
   exec・healthcheck にも同じ順で載る（`store::launch_env_for` が記録した `cdi-env` → `--env` の順で返す。#2713 の契約）
-- 途中: hooks（#5573）。`CdiStartPlan::from_edits` が gpu の `validate_create_container_hooks` で検証して計画に持ち
-  （`createContainer` 以外は `Unimplemented`）、start の `resolve_for_start` がホストの資格情報で実行ファイルを検査する
-  （`open_hook_executables`。不合格の監査は下の「受け入れの前に」）。実行の配線が入るまでは、検査に通っても
-  `Unimplemented`（`CDI hooks are not run yet`）で拒否し、黙って落とさない。create（plugin-cri）は hooks を含む spec でも
-  env を記録して通り、start で拒否される
+- 済み: hooks（#5573）。`CdiStartPlan::from_edits` が gpu の `validate_create_container_hooks` で検証して計画に持ち
+  （`createContainer` 以外は `Unimplemented`）、start が cgroup を作る前に `CdiStartPlan::pre_pivot_hook` でホストの
+  資格情報のまま実行ファイルと作業ディレクトリ（状態ルート直下の `@cdi-hooks`。0700）を検査して fd で持つ（不合格の
+  監査は下の「受け入れの前に」）。core の init が pivot の前（`mount_binds` の後・`readonly_paths` の前。
+  [gpu-rootfs-overlay](gpu-rootfs-overlay.md) の順序の契約）で検査済みの fd から実行する（段 `cdi_hooks`）。
+  rootful は `Unimplemented`。残余: 各 hook の計測は init の中で取るため supervisor の `OpRecorder` へ届かない
 - 済み: rootless の `deviceNodes` を `CdiStartPlan::apply_to_launch_options` が core の `LaunchOptions` へ検証済みの要求として載せ、
   init が pivot の前にホストの `/dev` のノードと照合して bind する（major / minor は期待値。外から受けた値で作らない）。
   bind したノードと中間ディレクトリの識別子は Landlock の記録（`MountedBy::CdiDeviceNode`・`CdiDeviceDir`）に残す。
@@ -77,7 +78,7 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   tmpfs・注入・pid の TARGET を決めた後に起動オプションへ載せる。解決し直した env が記録と違えば `FailedPrecondition`
   （spec が create の後に書き換わったとき、launch と exec の env を食い違わせない）
 - 済み: 文書の書き手（CRI の `cdi_devices`。上の「現状」の plugin-cri）
-- 後続: hooks（#5573）、seccomp・`/proc` の Landlock の規則（#557）。CRI の `devices[]`（#5566）と CLI の `--device`（#5567）は GPU-9 の確定待ち
+- 後続: seccomp・`/proc` の Landlock の規則（#557）。CRI の `devices[]`（#5566）と CLI の `--device`（#5567）は GPU-9 の確定待ち
 - 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、
   user namespace の中の `mknod` は `EPERM` になる。ノードはホストのノードの bind で供給する
   （[cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)。2026-12-17 オーナー承認済み・#3000）

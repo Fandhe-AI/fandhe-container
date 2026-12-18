@@ -58,7 +58,7 @@
 //! 行と同じトークンで運ぶ共有の段（[`LAUNCH_SHARED_EXEC_CHILD_STEPS`]）で、`parent_lifetime`・`cgroup_join`・`report_ready`・
 //! `execveat` は `E` 行では受けない。launch だけの段は `verify_caller`・`restriction_evidence`・`verify_root`・`landlock`（Landlock
 //! 段の照合の違反 3 理由を運ぶ）・`pty`（端末つき起動の init の pty の失敗）の 5 つ。`F <step>` の段に
-//! 対応する exec の段は無い。
+//! 対応する exec の段は、`hook_cgroup_join`（exec の `cgroup_join`）のほかに無い。
 
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsFd as _;
@@ -108,6 +108,9 @@ pub(super) enum PrePivotStep {
     /// `ViolationReason::MOUNT_BINDS_USER_NAMESPACE_REASONS`）は、この段に限って許可リストに入り、
     /// 親へ届いて層 `mount` に記録される（#2072）。他の段では `Malformed`。
     MountBinds,
+    /// hook の前の cgroup 参加（hook の注入時のみ。参加の源が無ければ何もしない。exec の段 `cgroup_join` と別のトークンにする。
+    /// CORE-3・GPU-2・#5573）。
+    HookCgroupJoin,
     /// CDI の `createContainer` hook の実行（注入時のみ。`mount_binds` の後・`readonly_paths` の前。違反記録は運ばない。
     /// GPU-2・#5573）。
     CdiHooks,
@@ -127,7 +130,7 @@ pub(super) enum PrePivotStep {
 }
 
 impl PrePivotStep {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Establish,
         Self::PrepareRootfs,
         Self::VerifyPinned,
@@ -145,6 +148,7 @@ impl PrePivotStep {
         Self::WorkingDir,
         Self::Console,
         Self::CdiHooks,
+        Self::HookCgroupJoin,
     ];
 
     /// 段名（ワイヤー上のトークン。単体テストの `RecordingOps` の段名と一致させる）。
@@ -167,6 +171,7 @@ impl PrePivotStep {
             Self::WorkingDir => "working_dir",
             Self::Console => "console",
             Self::CdiHooks => "cdi_hooks",
+            Self::HookCgroupJoin => "hook_cgroup_join",
         }
     }
 
@@ -195,6 +200,7 @@ impl PrePivotStep {
             Self::Console => IsolationStage::CreateDevices,
             // hook は rootfs を pivot の前に整える段のため、rootfs の準備と同じ段へ写す。
             Self::CdiHooks => IsolationStage::PrepareRootfs,
+            Self::HookCgroupJoin => IsolationStage::CgroupJoin,
         }
     }
 }
@@ -1318,6 +1324,7 @@ fn step_ordinal(step: PrePivotStep) -> usize {
         PrePivotStep::WorkingDir => 14,
         PrePivotStep::Console => 15,
         PrePivotStep::CdiHooks => 16,
+        PrePivotStep::HookCgroupJoin => 17,
     }
 }
 
@@ -1497,7 +1504,7 @@ mod tests {
         for (i, s) in PrePivotStep::ALL.into_iter().enumerate() {
             assert_eq!(step_ordinal(s), i);
         }
-        assert_eq!(PrePivotStep::ALL.len(), 17);
+        assert_eq!(PrePivotStep::ALL.len(), 18);
     }
 
     /// exec の子の段（`ExecChildStep`）と launch の段のトークンは重ならない（取り違えの検出。SUP-6・#2822）。

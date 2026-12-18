@@ -211,7 +211,13 @@ impl CdiStartPlan {
     ///   作業ディレクトリ（`state_root` 直下の [`CDI_HOOK_WORK_DIR_NAME`]。無ければ 0700 で作る）を検査した fd で持つ
     /// - 戻り値: hook が無ければ `None`
     /// - エラー: 検査の失敗は [`Self::open_hook_executables`] と gpu の分類（固定文言。A09）
-    /// - 時間: hook の実効の上限は launch の期限。超えると init ごと止まり、作業ディレクトリに hook の bundle が残りうる
+    /// - 時間: 待ちは二重に有限（REPAIR-5）。hook 1 件の期限は gpu が持ち（spec の `timeout`。省略時は
+    ///   `CDI_HOOK_DEFAULT_TIMEOUT_SECS` の 30 秒）、過ぎると gpu がその hook を kill して `Timeout` を返す。launch 全体の期限
+    ///   （`StartTimeouts::DEFAULT_LAUNCH` の 10 秒、restart は `DEFAULT_RELAUNCH_TIMEOUT` の 10 秒）を先に過ぎると、親が
+    ///   init を kill し（core の `ContainerChild::kill_and_reap`）、起動は `Timeout` で失敗する
+    /// - 期限切れで残る物: 作業ディレクトリの hook の bundle は残りうる。hook の子は、init が PID 1 なら一緒に止まる。pod の
+    ///   pid namespace を共有する起動では止まらないが、init が hook の直前に入ったコンテナの cgroup に居るため、start の
+    ///   失敗の後始末（`start_entry::release_after_failure`）が kill-all で止める
     pub fn pre_pivot_hook(
         &self,
         id: &ContainerId,
@@ -411,6 +417,8 @@ impl PrePivotHook for CdiHookRunner {
             .and_then(|p| p.to_str()?.parse().ok())
             .ok_or_else(|| TraitError::new(ErrorCode::Internal, "failed to read the host pid"))?;
         let state = CdiHookState::new(&self.id, pid).map_err(apply_error)?;
+        // この待ちは無期限ではない: hook ごとに gpu の期限（`CDI_HOOK_DEFAULT_TIMEOUT_SECS` か spec の `timeout`）で kill して戻り、
+        // 全体は launch の期限（`StartTimeouts::launch`）で親が init を kill する（`CdiStartPlan::pre_pivot_hook` の「時間」）。
         run_create_container_hooks_with_recorder(
             &stage,
             &self.hooks,

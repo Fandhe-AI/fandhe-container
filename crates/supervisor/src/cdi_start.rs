@@ -424,7 +424,10 @@ impl PrePivotHook for CdiHookRunner {
     }
 }
 
-/// init の中の計測は supervisor の `OpRecorder` へ届かないため捨てる（失敗の分類は段 `cdi_hooks` で親へ届く。REPAIR-3）。
+/// 未実装: hook ごとの成否・所要時間は捨てる（REPAIR-3・REPAIR-4）。
+///
+/// init の中の計測は supervisor の `OpRecorder` へ届かない。親へ戻す経路（init → launch の親）は #5573 の別の本で足す。
+/// 失敗の分類だけは段 `cdi_hooks` の `code` と固定文言で親へ届く。
 struct NoHookRecord;
 
 impl CdiHookRunRecorder for NoHookRecord {

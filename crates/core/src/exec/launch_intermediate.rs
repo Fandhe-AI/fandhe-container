@@ -1805,6 +1805,7 @@ mod tests {
             config_paths: crate::exec::ConfigPaths::NONE,
             devices: crate::exec::DevptsGidSource::Rootful,
             cdi_nodes: &[],
+            pre_pivot_hook: None,
             tmpfs: None,
             inject: None,
             etc_files: None,

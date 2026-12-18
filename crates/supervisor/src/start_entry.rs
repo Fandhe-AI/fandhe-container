@@ -51,6 +51,8 @@
 //!   - 予約（Running・pid なし）が残る（呼び出し境界の期限超過や、回収を確かめられなかった launch の失敗）:
 //!     `recover_interrupted_start` を約 50ms 刻みで再試行して Created へ戻し、`take_unreaped_processes` で
 //!     引き取ったハンドルを terminate する。戻せたら cgroup を消し、戻せなければ cgroup を消さない。
+//!   - pod の pid namespace を共有する起動では、init を回収しても init が起動した子が残り得る。cgroup を消す前に
+//!     その cgroup だけを kill-all する（[`crate::pid_share`]）。
 //! - 手順 3〜7 の期限超過、または手順 8 の見込みが残らない: `TIMEOUT`（[`DEADLINE_EXCEEDED_MESSAGE`]）を報告する
 //!   （ERR-3 の「期限内に完了しない操作」。2b・2c の期限超過と揃える。#3557）。
 //!   launch はしない。作業スレッドが後から準備を終えたら、launch せずに作った cgroup を消す。
@@ -1091,11 +1093,13 @@ enum Cleanup {
     /// 未回収のハンドルを terminate してから cgroup を消す）。
     ///
     /// 第 3 要素は期限で打ち切った状態 I/O の完了待ちと、遅れて成功した記録の受け渡し口。遅れた Running・pid ありの
-    /// 記録は、子の回収を確かめてから照合して Created へ戻す（CORE-2・REPAIR-5）。
+    /// 記録は、子の回収を確かめてから照合して Created へ戻す（CORE-2・REPAIR-5）。第 4 要素は
+    /// [`ClaimedStart::shared_pid_cgroup`]（[`release_after_failure`]）。
     AfterFailure(
         Arc<dyn ProcessLauncher>,
         Vec<Box<dyn LaunchedProcess>>,
         Arc<LateWrites>,
+        Option<CgroupPlacement>,
     ),
     /// launch しなかった準備済みの起動権の予約を、報告の後に Created へ戻す（`StateStore` の更新は報告を
     /// 止め得るため報告の前に行わない。REPAIR-5）。戻せたら cgroup を消し、戻せなければ消さない。
@@ -1359,14 +1363,36 @@ where
 
 /// 失敗後の後始末（遅れた書き込みの完了待ち・修復・確認・terminate・cgroup の削除）を期限つきで行う上限。
 ///
-/// 内側の待ち（`wait_settled`・`recover_after_timeout`・`settle_failed_start`・`terminate_retrying`）の各上限の
+/// 内側の待ち（`wait_settled`・`recover_after_timeout`・`settle_failed_start`・`terminate_retrying`・kill-all）の各上限の
 /// 合計に余裕を足す。超えたら確かめられない扱いにし、cgroup を残して失敗終了する（REPAIR-5）。
 fn after_failure_limit(timeouts: &StartTimeouts) -> Duration {
     let step = timeouts
         .terminate()
         .saturating_add(timeouts.confirm())
         .saturating_add(LAUNCHER_REPLY_GRACE.saturating_mul(2));
-    crate::start_contract::result_deadline(timeouts).saturating_add(step.saturating_mul(3))
+    crate::start_contract::result_deadline(timeouts)
+        .saturating_add(step.saturating_mul(3))
+        .saturating_add(crate::pid_share::KILL_ALL_LIMIT)
+}
+
+/// `start` の失敗の後始末の最後の段。`settled`（予約の解放と init の回収）を確かめられたときだけ `release` で cgroup を消す。
+///
+/// - `shared`（pod の pid namespace を共有する起動の配置）があれば、init の回収の後もそこに残る子を先に `kill` で止める。
+///   `settled` でなくても止め、止めきれなければ cgroup を残す（CRI-2・CORE-2・CORE-4・REPAIR-5）
+/// - 前提: start ごとに cgroup のスコープが新しい（CLI・plugin-cri）。予約の解放の後に走るため、同じスコープで再 start
+///   する構成（`--guest-cgroup`。pid の共有は未配線）へ広げるなら、作った cgroup との同一性の照合が要る
+fn release_after_failure(
+    settled: bool,
+    shared: Option<&CgroupPlacement>,
+    kill: impl FnOnce(&CgroupPlacement) -> bool,
+    release: impl FnOnce() -> bool,
+) -> bool {
+    let killed = shared.is_none_or(kill);
+    if !settled {
+        // 予約か子が残り得る。cgroup は消さない（子が入っている可能性がある）。
+        log_event("start_cleanup_unconfirmed", Some(ErrorCode::Internal));
+    }
+    settled && killed && release()
 }
 
 /// 報告の後の後始末。確かめられたら `true`（確かめられなければ cgroup は消さない。CORE-1・CORE-2）。
@@ -1409,30 +1435,30 @@ fn cleanup_after_report(
             }
             confirmed
         }
-        Cleanup::AfterFailure(launcher, pending, late) => {
+        Cleanup::AfterFailure(launcher, pending, late, shared) => {
             let (store, id, timeouts_owned) = (Arc::clone(store), id.clone(), *timeouts);
             let confirmed = run_bounded(
                 "supervisor-cleanup",
                 after_failure_limit(timeouts),
                 move || {
-                    if settle_after_late_writes(
+                    let settled = settle_after_late_writes(
                         store.as_ref(),
                         &launcher,
                         &id,
                         &timeouts_owned,
                         pending,
                         &late,
-                    ) {
+                    );
+                    let kill = |p: &CgroupPlacement| {
+                        crate::pid_share::kill_remaining(&id, Some(p)).is_ok()
+                    };
+                    release_after_failure(settled, shared.as_ref(), kill, || {
                         // cgroup の削除の失敗も後始末の失敗として返す（終了コードを INTERNAL にする。CORE-3）。
                         // 手順 4b の生成ファイル（`@container-etc/<id>`）はここでは消さない。起動権の予約はこの時点で
                         // 解放済みで、並行する delete → 同じ ID の create / start が作った別世代の bind 元を消し得るため
                         // （CORE-2・CORE-3・SEC-1）。残りは delete か次の start の準備（予約を握って作り直す）が消す。
                         release_cgroup_logged(deps.as_mut())
-                    } else {
-                        // 予約か子が残り得る。cgroup は消さない（子が入っている可能性がある）。
-                        log_event("start_cleanup_unconfirmed", Some(ErrorCode::Internal));
-                        false
-                    }
+                    })
                 },
             );
             if !confirmed {
@@ -1636,6 +1662,7 @@ fn launch_prepared(
     });
     let bounded = DeadlineStore::new(Arc::clone(store_arc), until);
     let late = bounded.late_writes();
+    let shared = claimed.shared_pid_cgroup().cloned();
     // 8（予約は作業スレッドで済ませてある。ここは launcher の呼び出しと Running の記録だけ）
     match launch_claimed(&bounded, recorder, &launcher, *claimed, timeouts) {
         Ok(started) => {
@@ -1707,7 +1734,7 @@ fn launch_prepared(
         // 報告の後に状態と core の予約の解放を確かめてから cgroup を消す（CORE-1・CORE-2・CORE-3）。
         Err(e) => Attempt::Failed {
             error: e,
-            cleanup: Cleanup::AfterFailure(launcher, take_unreaped_processes(), late),
+            cleanup: Cleanup::AfterFailure(launcher, take_unreaped_processes(), late, shared),
         },
     }
 }
@@ -6588,6 +6615,35 @@ mod tests {
             exit_code_for(ErrorCode::Internal).get()
         );
         assert_eq!(killed_code(true, 7), 7);
+    }
+
+    /// CRI-2・CORE-2・REPAIR-5・#5573: start の失敗の後始末は、pid を共有する起動だけ kill-all を通す。回収を
+    /// 確かめられなくても止め、cgroup を消すのは回収と kill-all の両方が済んだときだけ。
+    #[test]
+    fn cri2_5573_release_after_failure_requires_settle_and_kill_all() {
+        let placement = CgroupPlacement::new(
+            fandhe_container_core::traits::CgroupScope::new("/fandhe-no-such-scope").unwrap(),
+            StateRevision::from_raw(1),
+        );
+        // 戻り値は（結果, 止めた回数, 消した回数）。
+        let run = |settled, shared, kill_ok| {
+            let (mut kills, mut releases) = (0, 0);
+            let kill = |p: &CgroupPlacement| {
+                assert_eq!(p, &placement);
+                kills += 1;
+                kill_ok
+            };
+            let ok = release_after_failure(settled, shared, kill, || {
+                releases += 1;
+                true
+            });
+            (ok, kills, releases)
+        };
+        assert_eq!(run(true, Some(&placement), true), (true, 1, 1));
+        assert_eq!(run(true, Some(&placement), false), (false, 1, 0));
+        assert_eq!(run(false, Some(&placement), true), (false, 1, 0));
+        assert_eq!(run(true, None, false), (true, 0, 1));
+        assert_eq!(run(false, None, true), (false, 0, 0));
     }
 
     /// SUP-1・CORE-2・REPAIR-5: 待ちの期限を過ぎてから terminate が成功しても、もう 1 回分の期限内なら回収済みの pid

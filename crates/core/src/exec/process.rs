@@ -3704,6 +3704,8 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
         }
         // hook は CDI の mounts・ノードを載せた後で、読み取り専用化・pivot の前に走る（gpu-rootfs-overlay.md の順序の契約）。
         if let Some(hook) = setup.pre_pivot_hook {
+            // hook の子へ init の fd を渡さない（`Command` は CLOEXEC でない fd を閉じない）。exec の前の印付けと同じ範囲。
+            mark_fds_cloexec().map_err(StepError::at(S::CdiHooks))?;
             hook.run(rootfs)
                 .map_err(|e| ExecError::new(e.code(), IsolationStage::PrepareRootfs, e.message()))
                 .map_err(StepError::at(S::CdiHooks))?;
@@ -8275,6 +8277,7 @@ mod tests {
                 "inject_files",
                 "etc_files",
                 "mount_binds",
+                "close_range(3)",
                 "cdi_hooks:/rootfs",
                 "readonly_paths",
                 "masked_paths",
@@ -8337,6 +8340,7 @@ mod tests {
                 "establish",
                 "prepare_rootfs",
                 "create_default_devices",
+                "close_range(3)",
                 "cdi_hooks:/rootfs",
             ]
         );

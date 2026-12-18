@@ -392,7 +392,7 @@ pub enum AuditLayer {
     Landlock,
     /// マウント検証 / API（SEC-4）。
     Mount,
-    /// plugin 信頼検証（所有者・モード・ハッシュ。PLUG-11・SEC-4・TASK-122.5）。
+    /// plugin・CDI の hook の実行ファイルの信頼検証（所有者・モード・ハッシュ。PLUG-11・SEC-4・GPU-2）。
     PluginTrust,
     /// plugin の gRPC サーバー（plugin-cri）が受付時の peer credential 照合で接続を拒否した記録
     /// （別 uid・資格情報を確かめられない接続。SEC-4・PLUG-12・#2484）。
@@ -473,9 +473,9 @@ pub enum AuditEvent {
         /// 違反の理由コード（静的トークン。[`AuditReason`] 参照）。API 層の拒否では `None`。
         reason: Option<AuditReason>,
     },
-    /// plugin 信頼検証の拒否（PLUG-11・TASK-122.5）。パスと拒否理由は必須。
+    /// plugin・CDI の hook の信頼検証の拒否（PLUG-11・GPU-2）。パスと拒否理由は必須。
     PluginTrust {
-        /// 拒否された plugin ファイルまたは探索先ディレクトリのパス。
+        /// 拒否された plugin ファイル・探索先ディレクトリ・hook の実行ファイルのパス。
         path: AuditPath,
         /// 拒否理由トークン（静的トークン。[`AuditReason`] 参照）。
         reason: AuditReason,
@@ -867,6 +867,16 @@ impl PluginPeerRejection {
 }
 
 impl AuditEvent {
+    /// CDI の `createContainer` hook の実行ファイルが信頼の検査に通らなかった記録（SEC-4・GPU-2・#5573）。
+    ///
+    /// 層は `PluginTrust`（ホストの実行ファイルの所有者・権限の検査で、PLUG-11 と同型）、理由は `cdi_hook_untrusted`。
+    pub fn cdi_hook_untrusted(path: &Path) -> Self {
+        AuditEvent::PluginTrust {
+            path: AuditPath::new(path),
+            reason: AuditReason::new("cdi_hook_untrusted"),
+        }
+    }
+
     /// 対応するレイヤーを返す。
     pub fn layer(&self) -> AuditLayer {
         match self {

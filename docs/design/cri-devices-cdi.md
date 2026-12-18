@@ -16,7 +16,7 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 - plugin-cri: create が予約注釈の名前を解決し、起動オプション文書へ `cdi-device`・`cdi-env`・世代を書く（`cdi_options.rs`）。
   ID 単位のロックを core の create が終わるまで持ち、失敗したら書いた文書を消す。解決・書き込みに失敗したら core の create に入らない
 - core: `linux.devices` は `UnappliedField::LinuxDevices`、`linux.resources.devices` は `UnappliedField::LinuxResourcesDevices` として create / start が拒否する。`exec/devices.rs` が作るのは OCI 既定の 6 デバイスだけ。`DeviceAllowList`（`cgroups/device.rs`）は封印され、公開の構築は固定表の `oci_default()` だけ（外部入力から major / minor を受ける経路は設計上作らない）
-- gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路へ配線したのは名前の解決・`deviceNodes`（rootless）・env・mounts まで（下の「配線の現状」。hooks は #5573）
+- gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路へ配線したのは名前の解決・`deviceNodes`（rootless）・env・mounts まで（下の「配線の現状」。hooks は検証と信頼の検査まで。実行は #5573）
 - 試験: `crates/cri/tests/bundle_spec.rs` の `cri2_gpu1_devices_are_rejected_with_fixed_message`・`gpu2_cri2_cdi_devices_are_validated_at_the_entry`、
   `crates/plugin-cri/tests/stale_cleanup.rs` の `gpu2_*`
 
@@ -48,7 +48,7 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 配線の現状（#2774）:
 
 - 済み: supervisor の `cdi_start` が名前を解決し、`deviceNodes` の cgroup の追加規則を core の `CgroupLimitPlan` へ載せる。
-  未対応の edits（hooks・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
+  未対応の edits（`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する（別 issue で扱う）
 - 済み: mounts（#5573）。`cdi_start` が gpu の `cdi_bind_mounts` で bind に写し、core の `LaunchOptions::with_cdi_mounts` へ載せる
   （start が `mounts[]` の後ろへ足し、config の bind と同じ検査で受ける）。集計の前に usr-merge を正規化する。`hostPath` は
   ホストの `/`、`containerPath` は bundle の `root.path`（core の start と同じ固定の fd 越し）で検出する（`usr_merge_layouts`）。
@@ -59,8 +59,11 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   デバイスの既定値で、上流の CDI も `process.env` の上に重ねる。利用者が明示した値はデバイスの既定より優先する（Docker の
   `--env` がイメージの `ENV` を上書きするのと同じ向き）。形式・件数は core が再検証し、`message` は固定文言（キー・値を含まない）。
   exec・healthcheck にも同じ順で載る（`store::launch_env_for` が記録した `cdi-env` → `--env` の順で返す。#2713 の契約）
-- 拒否のまま: hooks。spec が指定するホストのバイナリを動かすため、実行の配線と信頼の前提（下の「受け入れの前に」）が
-  揃うまで `Unimplemented` で拒否し、黙って落とさない（`message` に名前・パスを含まない）
+- 途中: hooks（#5573）。`CdiStartPlan::from_edits` が gpu の `validate_create_container_hooks` で検証して計画に持ち
+  （`createContainer` 以外は `Unimplemented`）、start の `resolve_for_start` がホストの資格情報で実行ファイルを検査する
+  （`open_hook_executables`。不合格の監査は下の「受け入れの前に」）。実行の配線が入るまでは、検査に通っても
+  `Unimplemented`（`CDI hooks are not run yet`）で拒否し、黙って落とさない。create（plugin-cri）は hooks を含む spec でも
+  env を記録して通り、start で拒否される
 - 済み: rootless の `deviceNodes` を `CdiStartPlan::apply_to_launch_options` が core の `LaunchOptions` へ検証済みの要求として載せ、
   init が pivot の前にホストの `/dev` のノードと照合して bind する（major / minor は期待値。外から受けた値で作らない）。
   bind したノードと中間ディレクトリの識別子は Landlock の記録（`MountedBy::CdiDeviceNode`・`CdiDeviceDir`）に残す。
@@ -88,7 +91,26 @@ GPU-9 の確定とオーナー判断が要る。
 - device cgroup（TASK-129）無しに `devices[]` を受けない
 - rootless では device cgroup が効かない（GPU-4）。mknod の `EPERM` を黙ってホストの bind に縮退させない。[dev-default-mounts.md](dev-default-mounts.md)・`DeviceSupply::BindFromHost` と整合をとる。rootless の CDI `deviceNodes` をホストのノードの bind で供給する方式は [cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)（#2986。2026-12-17 にオーナー承認済み、#3000）
 - CDI spec ディレクトリは root 所有で他ユーザーが書けないことを検査する（PLUG-11 と同型）
-- CDI hook は spec が指定するホスト側のバイナリを実行する。完全性（OWASP A08）のため、hook のパスの信頼を前提にする
+- CDI hook は spec が指定するホスト側のバイナリを実行する（OWASP A08）。hook の実行は次をすべて満たすときだけ受ける（#5573）
+  - spec の出所: `/etc/cdi`・`/var/run/cdi` が root 所有で他ユーザーが書けない（gpu の `cdi_resolve` の所有者の検査。
+    PLUG-11 と同型）。満たさなければ名前の解決で `PermissionDenied`
+  - 実行ファイルの信頼: start がホストの mount namespace で、user namespace に入る前に `open_hook_executables` で検査する。
+    supervisor が読める通常ファイル・実行ビットあり・group / other が書けない・所有者が root か supervisor の uid・
+    スクリプト（`#!`）でない。祖先のディレクトリは所有者が同じ条件で group / other が書けない（sticky は可）。
+    最終要素の symlink は辿り、開いた実体と正規化先の同一性を確かめる。検査した実体の fd を保持し、その fd から exec する
+    （パスの再解決による差し替えを防ぐ）。不合格と読めない（`EACCES`）は `PermissionDenied` で拒否する（緩めない。
+    namespace の中で見える overflow uid を信用しない）
+  - 監査（SEC-4）: 実行ファイルの信頼の不合格は、拒否の前に監査へ 1 件残す（層 `plugin_trust`・理由 `cdi_hook_untrusted`・
+    hook のパス・コンテナ ID。`EACCES` も信頼を確かめられないので含める。記録の成否は拒否を変えない）。存在しない（`NotFound`）・定義の誤り（`InvalidArgument`）は
+    信頼の違反でないので記録しない。hook の実行の失敗（非ゼロの終了・時間切れ）は分離の違反でないので監査に入れず、
+    start の失敗として返し、gpu の `CdiHookRunRecorder` で op の計測に残す（REPAIR-4）
+  - 実行の権限: rootless の start だけで受ける（本番の start は rootless だけ。#2241）。hook はコンテナの init の子として、
+    init と同じ namespace（user・mount ほか）の中で、コンテナの uid 0（ホストでは写像先の非特権 uid。SEC-5）として走る。ホストの root では走らない。rootful の申告では `Unimplemented` で拒否する
+  - 実行の位置と環境: core の pre-pivot の段の `mount_binds` の後・`readonly_paths` の前（[gpu-rootfs-overlay.md](gpu-rootfs-overlay.md)
+    の順序の契約）。ワークロードの seccomp・Landlock より前に走る。env は hook の指定分だけでホストの env を継承しない。
+    時間切れ（既定 30 秒・上限 300 秒）で kill して回収する。最初の失敗で中止し、`pivot_root` へ進まない（fail-closed）
+  - 満たせない間: 上の条件のどれかを確かめられない構成（rootful・hook の bundle を置く作業ディレクトリが信頼できない等）では
+    hooks を含む要求を `Unimplemented` か `PermissionDenied` で拒否し、hook を落として起動しない
 - `host_path` は文字・ブロックデバイスであることを、symlink を辿らない fd 起点の stat で検証し、major / minor は stat の値を正とする
 - `permissions` は `rwm` の部分集合であることを検証する
 

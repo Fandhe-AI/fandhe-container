@@ -12,7 +12,7 @@
 //!   が固定）。拒否せず落とすのは記録そのものを失わないため（fail-closed）
 //! - 運べる記録は閉じた集合: PluginPeer・ControlPeer・Seccomp・ExitSignal・Mount（理由なし、または閉じた表 `MOUNT_REASONS` の理由つき）・
 //!   PastaVerify（`PASTA_VERIFY_REJECTIONS`）・PodNamespaceJoin（`PodNamespaceJoinOutcome::ALL`）・NetnsJoin（`NetnsJoinOutcome::ALL`）・
-//!   ExecTarget（`ViolationReason::EXEC_TARGET_REASONS`）。
+//!   ExecTarget（`ViolationReason::EXEC_TARGET_REASONS`）・PluginTrust（理由 `cdi_hook_untrusted` のみ）。
 //!   理由つきの `Mount`・`PodNamespaceJoin`・`NetnsJoin`・`ExecTarget` は Linux だけが運び、macOS では壊れた枠として `InvalidArgument` で捨てる。
 //!   他の層と表に無い理由も `InvalidArgument`。理由トークンは静的文字列の開いた語彙で、復号側が閉じた表へ戻せるものだけを運ぶ
 //!   （それ以外の理由つきの記録は単一スレッドの launch が `FileAuditSink` へ直接出す）。時刻・PID・コンテナ ID・理由トークン
@@ -157,12 +157,19 @@ const TAG_EXEC_TARGET: u8 = 0x89;
 /// exec_target の枠だけが持つ追加部の長さ（理由の添字 1）。
 const EXEC_TARGET_EXTRA_LEN: usize = 1;
 
+/// CDI の hook の実行ファイルの信頼の拒否（`AuditEvent::cdi_hook_untrusted`。SEC-4・GPU-2・#5573）の記録を示す先頭バイト。
+/// 理由は `cdi_hook_untrusted` だけなので添字を持たず、コンテナ ID の後に mount と同じ追加部とパス本体が付く。
+/// supervisor の start（複数スレッド）が出す。
+const TAG_PLUGIN_TRUST: u8 = 0x8A;
+/// plugin_trust で運べる唯一の理由トークン。
+const PLUGIN_TRUST_REASON: &str = "cdi_hook_untrusted";
+
 /// 先頭バイトから、コンテナ ID の後ろに続く追加部の長さを返す（`serve` の読み取り量を 1 か所で決める）。
 const fn extra_len(tag: u8) -> usize {
     match tag {
         TAG_SECCOMP => SECCOMP_EXTRA_LEN,
         TAG_EXIT_SIGNAL => EXIT_SIGNAL_EXTRA_LEN,
-        TAG_MOUNT => MOUNT_EXTRA_LEN,
+        TAG_MOUNT | TAG_PLUGIN_TRUST => MOUNT_EXTRA_LEN,
         TAG_PLUGIN_PEER => PLUGIN_PEER_EXTRA_LEN,
         TAG_MOUNT_REASON => MOUNT_REASON_EXTRA_LEN,
         TAG_PASTA_VERIFY => PASTA_VERIFY_EXTRA_LEN,
@@ -188,7 +195,10 @@ fn err(code: ErrorCode, message: &'static str) -> TraitError {
 fn encode(record: &AuditRecord) -> Result<Vec<u8>, TraitError> {
     let (tag, extra, exit_signal) = match record.event() {
         AuditEvent::Mount { path, reason: None } => {
-            return encode_mount(record, path.as_ref());
+            return encode_mount(record, TAG_MOUNT, path.as_ref());
+        }
+        AuditEvent::PluginTrust { path, reason } if reason.as_str() == PLUGIN_TRUST_REASON => {
+            return encode_mount(record, TAG_PLUGIN_TRUST, Some(path));
         }
         #[cfg(target_os = "linux")]
         AuditEvent::Mount {
@@ -291,7 +301,7 @@ fn encode(record: &AuditRecord) -> Result<Vec<u8>, TraitError> {
         _ => {
             return Err(err(
                 ErrorCode::InvalidArgument,
-                "the audit relay only carries control channel, plugin peer, pasta verify, seccomp, exit signal, mount, pod namespace join, netns join and exec target records",
+                "the audit relay only carries control channel, plugin peer, pasta verify, seccomp, exit signal, mount, pod namespace join, netns join, exec target and cdi hook trust records",
             ));
         }
     };
@@ -428,11 +438,15 @@ impl MountHeader {
     }
 }
 
-/// 理由なしの `Mount` を枠へ符号化する（#2481）。パスは生バイトのまま運ぶ。
-fn encode_mount(record: &AuditRecord, path: Option<&AuditPath>) -> Result<Vec<u8>, TraitError> {
+/// 理由なしの `Mount`（#2481）と plugin_trust を `tag` の枠へ符号化する。パスは生バイトのまま運ぶ。
+fn encode_mount(
+    record: &AuditRecord,
+    tag: u8,
+    path: Option<&AuditPath>,
+) -> Result<Vec<u8>, TraitError> {
     let (header, bytes) = MountHeader::for_path(path)?;
     let mut frame = Vec::with_capacity(FIXED_LEN + MOUNT_EXTRA_LEN + bytes.len());
-    push_head(&mut frame, TAG_MOUNT, record)?;
+    push_head(&mut frame, tag, record)?;
     frame.extend_from_slice(&header.to_bytes());
     frame.extend_from_slice(bytes);
     Ok(frame)
@@ -591,6 +605,21 @@ fn decode(frame: &[u8]) -> Option<AuditRecord> {
     }
     let (id, event) = if tag == TAG_MOUNT {
         decode_mount(rest, id_len)?
+    } else if tag == TAG_PLUGIN_TRUST {
+        let (id, event) = decode_mount(rest, id_len)?;
+        let AuditEvent::Mount {
+            path: Some(path), ..
+        } = event
+        else {
+            return None;
+        };
+        (
+            id,
+            AuditEvent::PluginTrust {
+                path,
+                reason: super::AuditReason::new(PLUGIN_TRUST_REASON),
+            },
+        )
     } else if tag == TAG_PLUGIN_PEER {
         decode_plugin_peer(rest, id_len)?
     } else if tag == TAG_PASTA_VERIFY {
@@ -658,7 +687,7 @@ fn serve(mut stream: UnixStream, sink: &FileAuditSink) -> i32 {
             return 1;
         }
         let header_offset = match head.first() {
-            Some(&TAG_MOUNT) => Some(0),
+            Some(&TAG_MOUNT | &TAG_PLUGIN_TRUST) => Some(0),
             // plugin_peer は追加部の先頭に理由の添字 1 バイトがあり、MountHeader はその後ろ。
             Some(&TAG_PLUGIN_PEER | &TAG_MOUNT_REASON) => Some(1),
             _ => None,
@@ -1211,13 +1240,17 @@ mod tests {
         }
     }
 
-    /// SEC-4: まだ運ばない層（Landlock・PluginTrust・AuditCoverageDegraded）は拒否する。
+    /// SEC-4: まだ運ばない層（Landlock・`cdi_hook_untrusted` 以外の PluginTrust・AuditCoverageDegraded）は拒否する。
     #[test]
     fn sec4_other_layers_are_rejected() {
         for event in [
             AuditEvent::Landlock {
                 path: AuditPath::new("/x"),
                 syscall: None,
+            },
+            AuditEvent::PluginTrust {
+                path: AuditPath::new("/p"),
+                reason: super::super::AuditReason::new("hash_mismatch"),
             },
             AuditEvent::AuditCoverageDegraded {
                 seccomp_kill: None,
@@ -1860,6 +1893,26 @@ mod tests {
         };
         assert!(path.is_truncated());
         assert_eq!(path.original_len(), AUDIT_PATH_MAX_BYTES + 11);
+    }
+
+    /// SEC-4・GPU-2・#5573: CDI の hook の信頼の拒否はパス・コンテナ ID が往復で一致し、パスなしの枠は記録にしない。
+    #[test]
+    fn sec4_5573_cdi_hook_untrusted_frame_round_trips() {
+        let rec = AuditRecord::new(
+            AuditTimestamp::from_unix_duration(Duration::new(1_700_000_000, 5)),
+            AuditPid::new(4242).unwrap(),
+            AuditEvent::cdi_hook_untrusted(std::path::Path::new("/usr/bin/hook")),
+        )
+        .with_container_id(ContainerId::new("c1").unwrap());
+        let frame = encode(&rec).unwrap();
+        assert_eq!(frame[0], TAG_PLUGIN_TRUST);
+        let back = decode(&frame).unwrap();
+        assert_eq!(back.event(), rec.event());
+        assert_eq!(back.container_id().map(ContainerId::as_str), Some("c1"));
+        assert_eq!(back.reason().unwrap().as_str(), "cdi_hook_untrusted");
+        let mut absent = frame;
+        absent[FIXED_LEN + 2] = 0;
+        assert!(decode(&absent).is_none());
     }
 
     /// REPAIR-2・#2484: plugin_peer の壊れた枠（未知の理由添字・パスなし・本体の不足と余り）は記録にしない。

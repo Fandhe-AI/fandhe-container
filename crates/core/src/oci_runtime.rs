@@ -45,6 +45,8 @@ mod network_mode;
 pub(crate) mod pod_holder;
 #[cfg(target_os = "linux")]
 mod pre_pivot_hook;
+#[cfg(target_os = "linux")]
+mod pre_pivot_report;
 mod resources;
 mod rootfs_overlay_pin;
 mod start;
@@ -161,6 +163,8 @@ pub use pod_holder::{
 };
 #[cfg(target_os = "linux")]
 pub use pre_pivot_hook::PrePivotHook;
+#[cfg(target_os = "linux")]
+pub use pre_pivot_report::{PRE_PIVOT_HOOK_OP, PRE_PIVOT_REPORT_DROPPED_OP, PrePivotReport};
 pub use resources::{ByteLimit, CgroupsPath, IoThrottle, LinuxResourceLimits};
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]

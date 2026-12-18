@@ -164,6 +164,9 @@ pub struct ProductionLauncherBuilder {
     /// init が pivot 前の段で呼ぶ処理(CDI の hook。GPU-2・#5573)。
     #[cfg(target_os = "linux")]
     pre_pivot_hook: Option<Arc<dyn super::PrePivotHook>>,
+    /// 上の処理の計測を起動元へ返す口(REPAIR-4・#5573)。
+    #[cfg(target_os = "linux")]
+    pre_pivot_report: Option<Arc<super::PrePivotReport>>,
     /// 端末つき起動(`process.terminal: true`)の opt-in(CRI-6・SEC-1・CORE-5・#4070)。既定は偽。
     #[cfg(target_os = "linux")]
     terminal_support: bool,
@@ -331,6 +334,13 @@ impl ProductionLauncherBuilder {
         self
     }
 
+    /// `pre_pivot_hook` の計測を、launch のたびに（失敗・期限切れでも）起動元へ写す口。hook の実装と同じものを渡す（REPAIR-4・#5573）。
+    #[must_use]
+    pub fn pre_pivot_report(mut self, report: Arc<super::PrePivotReport>) -> Self {
+        self.pre_pivot_report = Some(report);
+        self
+    }
+
     /// 端末つき起動(`process.terminal: true`)を受ける opt-in(CRI-6・SEC-1・CORE-5・#4070)。
     ///
     /// 有効にすると、`start` が `process.terminal: true` を拒否せず、PID 1 がコンテナの devpts から pty を割り当てて
@@ -428,6 +438,7 @@ impl ProductionLauncherBuilder {
             inner.exit_audit_sink = self.exit_audit_sink;
             inner.netns_attach_hook = self.netns_attach_hook;
             inner.pre_pivot_hook = self.pre_pivot_hook;
+            inner.pre_pivot_report = self.pre_pivot_report;
             inner.terminal_support = self.terminal_support;
             inner.rejection_audit_sink = self.rejection_audit_sink;
             #[cfg(feature = "exec-test-support")]
@@ -1589,6 +1600,8 @@ struct Inner {
     netns_attach_hook: Option<Arc<dyn super::NetnsAttachHook>>,
     /// pivot 前の段で init が呼ぶ処理(`ProductionLauncherBuilder::pre_pivot_hook`。GPU-2・#5573)。
     pre_pivot_hook: Option<Arc<dyn super::PrePivotHook>>,
+    /// `pre_pivot_hook` の計測を写す口(`ProductionLauncherBuilder::pre_pivot_report`。REPAIR-4・#5573)。
+    pre_pivot_report: Option<Arc<super::PrePivotReport>>,
     /// 端末つき起動の opt-in(`ProductionLauncherBuilder::with_terminal_support`。CRI-6・#4070)。
     terminal_support: bool,
     /// 試験用の netns 基準の差し替え(`ProductionLauncherBuilder::netns_baseline_override_for_test`。#3206)。
@@ -1626,6 +1639,7 @@ impl Inner {
             audit_policy: crate::audit_log::AuditCoveragePolicy::BestEffort,
             netns_attach_hook: None,
             pre_pivot_hook: None,
+            pre_pivot_report: None,
             terminal_support: false,
             #[cfg(feature = "exec-test-support")]
             netns_baseline_override: None,
@@ -2098,6 +2112,10 @@ impl Inner {
                 "the attachable network mode has no attach hook",
             ));
         }
+        // 単一スレッドを確かめた後なので、開いてから読むまでに別の launch は割り込まない(pipe は launch ごとに別)。
+        if let Some(report) = &self.pre_pivot_report {
+            report.begin();
+        }
         let spawned = self
             .ops
             .spawn(SpawnInput {
@@ -2121,7 +2139,11 @@ impl Inner {
                 cdi_nodes: options.cdi_device_nodes(),
                 pre_pivot_hook: self.pre_pivot_hook.as_deref(),
             })
-            .map_err(|failure| self.absorb_failure(id, *failure))?;
+            .map_err(|failure| self.absorb_failure(id, *failure));
+        if let Some(report) = &self.pre_pivot_report {
+            report.collect();
+        }
+        let spawned = spawned?;
         let Spawned {
             child,
             stdout,

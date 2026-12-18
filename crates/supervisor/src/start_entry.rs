@@ -2614,6 +2614,9 @@ mod linux {
         pid_target: Option<ContainerId>,
         /// argv の `--restart`（`with_restart_policy`。手順 3 の overlay との併用の拒否だけが読む。#5395）。
         restart: RestartPolicy,
+        /// 試験が init の pivot 前の段へ差し込む処理（[`Self::with_pre_pivot_hook_for_test`]）。
+        #[cfg(feature = "exec-test-support")]
+        test_pre_pivot_hook: Option<Arc<dyn fandhe_container_core::oci_runtime::PrePivotHook>>,
         /// 起動オプション文書の読み込みの失敗(`with_container_options_error`)。手順 4 が返して cgroup にも launch にも触れずに
         /// 止める(壊れた文書を既定値で黙って読み替えない。fail-closed。SUP-12・SEC-1・#2713)。
         container_options_error: Option<TraitError>,
@@ -2783,6 +2786,8 @@ mod linux {
                 pod_shm: None,
                 pid_target: None,
                 restart: RestartPolicy::No,
+                #[cfg(feature = "exec-test-support")]
+                test_pre_pivot_hook: None,
                 container_options_error: None,
                 options_generation: None,
                 pasta_target: None,
@@ -2793,6 +2798,19 @@ mod linux {
                 etc_created: None,
                 cdi: None,
             }
+        }
+
+        /// 試験専用: init の pivot 前の段で `hook` を呼ぶ launcher を作らせる（実機の `supervisor_bin_real` が、外部の子を
+        /// 起動したまま launch の期限が切れる起動を作る。REPAIR-5）。
+        #[cfg(feature = "exec-test-support")]
+        #[doc(hidden)]
+        #[must_use]
+        pub fn with_pre_pivot_hook_for_test(
+            mut self,
+            hook: Arc<dyn fandhe_container_core::oci_runtime::PrePivotHook>,
+        ) -> Self {
+            self.test_pre_pivot_hook = Some(hook);
+            self
         }
 
         /// pasta 構成の結線に使うコンテナ ID と状態ルート(ストアの検査済みの `host_state_root()` を優先したもの)を渡す
@@ -3410,6 +3428,11 @@ mod linux {
             };
             let source = Arc::clone(&held.cgroup);
             let builder = self.launcher_builder(true)?.audit_sink(Arc::clone(audit));
+            #[cfg(feature = "exec-test-support")]
+            let builder = match &self.test_pre_pivot_hook {
+                Some(hook) => builder.pre_pivot_hook(Arc::clone(hook)),
+                None => builder,
+            };
             let builder = match &self.exit_audit {
                 Some(sink) => builder.exit_audit_sink(Arc::clone(sink)),
                 None => builder,

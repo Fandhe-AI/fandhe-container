@@ -5,7 +5,7 @@
 //! という実行順序の前提状態の検証、(c) フックの起動と結果の報告だけを担う。マウント・アンマウントは行わない
 //! （自己 bind と `/proc` は core の `exec::prepare_rootfs` が行う。順序の根拠は `check_hook_stage_mountinfo`）。
 //!
-//! # 呼び出し文脈（配線は #2774）
+//! # 呼び出し文脈（配線は #5573）
 //! core の pre-pivot 段で `prepare_rootfs` の後・`pivot_root` の前に、`verify_hook_stage` で証跡
 //! `CdiHookStage` を得て `run_create_container_hooks` を呼ぶ（いずれも Linux のみ）。失敗したら `pivot_root` へ
 //! 進まない（fail-closed）。順序を呼び出し側の申告ではなく実際の mountinfo で検証し、通過時だけ証跡を発行するため、

@@ -10,12 +10,12 @@
 //! （同一 link は一意件数に畳み、usr-merge の rootfs では link 側を実位置へ正規化）と照合する。検証器は
 //! `tests/support/symlink_coverage_check.rs`（層 A の `tests/symlink_coverage.rs` と共有）。窓の取り方は
 //! `WindowRecorder`、合否の規則は `gpu2_cuda_workload_five_trials_with_namespace_isolation` の doc を参照。
-//! core の経路（#2774）へ移すときは層 B の照合も同じ経路へ移す。
+//! core の経路（#5573）へ移すときは層 B の照合も同じ経路へ移す。
 //!
 //! # 未実装の宣言（REPAIR-3）
-//! core の pre-pivot 段への CDI 適用の配線は #2774 で未実装のため、本試験は製品の create / start 経路を通らない。
+//! core の pre-pivot 段への CDI 適用の配線は未実装（#5573）のため、本試験は製品の create / start 経路を通らない。
 //! 試験コードが `unshare(1)`・`mount(8)`・`pivot_root(8)` で core の `prepare_rootfs` 相当の順序を自分で組み立て、
-//! gpu crate の公開 API（`cdi_apply::*`）だけを検証する（core の配線の検証ではない。#2774 の完了後は
+//! gpu crate の公開 API（`cdi_apply::*`）だけを検証する（core の配線の検証ではない。#5573 の完了後は
 //! core の経路で駆動する形へ移す）。`unsafe` と依存を足さないため、特権操作は外部コマンドで行う。
 //! 実行構造は `gpu2_cuda_workload_five_trials_with_namespace_isolation` の doc を参照。
 //!

@@ -11,7 +11,7 @@
 //!
 //! rootless では 2 と 3 の代わりに core の `create_default_devices_with_cdi` がホストのノードを bind する。どちらにするかは
 //! `device_node_supply` が申告で決め、`mknodat` の `EPERM` は `PermissionDenied` のまま返す（bind へ縮退しない）。
-//! 上記の core の実行フローへの配線は未実装（#2774・REPAIR-3）。
+//! rootful の 1〜3 は core の実行フローへ配線していない（rootful の申告は supervisor が `Unimplemented` で拒否する。REPAIR-3）。
 //!
 //! # 上流 CDI 参照実装との意図的な差（厳しくする方向。fail-closed）
 //! - path は `/dev/` 配下だけ受ける（rootfs の自己 bind は `nodev` のため `/dev` の外のノードは開けない）

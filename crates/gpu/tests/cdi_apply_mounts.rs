@@ -2,7 +2,7 @@
 //!
 //! PoC-14 の fixture を `parse_cdi_spec` → `normalize_cdi_spec_paths` → `aggregate_container_edits`
 //! → `cdi_bind_mounts` の公開 API だけで通し、件数・オプション・宛先を具体値で照合する。
-//! 実 namespace の mountinfo での反映確認は配線（#2774）と実機試験（#552）の範囲。
+//! 実 namespace の mountinfo での反映確認は配線（#5573）と実機試験（#552）の範囲。
 
 use std::collections::BTreeSet;
 

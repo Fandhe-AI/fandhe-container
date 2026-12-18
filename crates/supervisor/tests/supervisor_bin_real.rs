@@ -155,7 +155,7 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use fandhe_container_core::audit_log::AuditSink;
-    use fandhe_container_core::cgroups::DelegatedCgroup;
+    use fandhe_container_core::cgroups::{CgroupName, DelegatedCgroup};
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{
         KillTimeout, PrePivotHook, ProcessSignaler, StartTimeouts, create, delete, exit_code_for,
@@ -2407,7 +2407,8 @@ mod linux {
     /// シナリオ M: pid を共有する起動が、init の pivot 前の処理が子を起動したまま launch の期限切れで失敗したとき、後始末が
     /// その子を止めて cgroup を消す（CRI-2・SUP-1・CORE-2・CORE-4・REPAIR-5・#5573）。
     ///
-    /// - init は pod の PID 1 ではないため、親が init を kill しても子は pod の PID 1 へ付け替わって残る
+    /// - init は pod の PID 1 ではないため、親が init を kill しても子は pod の PID 1 へ付け替わって残る。init は処理の直前に
+    ///   コンテナの cgroup へ入るので、子もその中に居る
     /// - 報告と終了コードは元の `TIMEOUT` のまま（後始末の失敗の INTERNAL ではない）で、状態は Created へ戻る
     /// - 同じ pod の別コンテナの init と pod の PID 1 は生きたまま（止める相手は自分の cgroup の中だけ）
     fn scenario_m_pid_shared_failed_start() {
@@ -2443,8 +2444,15 @@ mod linux {
             other => panic!("expected ERR, got {other:?}"),
         }
         let exit_code = sup.exit_code();
-        let left = orphan_pids();
-        for pid in &left {
+        // 残った子の cgroup は、kill する前に読む（失敗の文言で、止める対象の cgroup の外に居たのかを見分ける）。
+        let left: Vec<(u32, String)> = orphan_pids()
+            .into_iter()
+            .map(|pid| {
+                let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
+                (pid, cgroup.unwrap_or_else(|e| e.to_string()))
+            })
+            .collect();
+        for (pid, _) in &left {
             // 照合が失敗しても、試験が作った子を残さない。
             let _ = Command::new("kill")
                 .args(["-KILL", &pid.to_string()])
@@ -2452,10 +2460,15 @@ mod linux {
         }
         let text = std::fs::read_to_string(&log).expect("read the log file");
         eprint!("{text}");
-        assert_eq!(
-            left,
-            Vec::<u32>::new(),
-            "the child of the hook must be gone"
+        let rec = env.record(&id);
+        let placement = rec.cgroup().expect("the scope stays recorded");
+        assert!(
+            left.is_empty(),
+            "the child of the hook must be gone: left={left:?}, recorded cgroup={}/{}",
+            placement.scope().as_str(),
+            CgroupName::for_instance(&cid(&id), placement.instance())
+                .expect("cgroup name")
+                .as_str()
         );
         assert_eq!(
             exit_code,
@@ -2470,10 +2483,8 @@ mod linux {
             matches!(kill_all[..], [l] if l.contains(r#""outcome":"killed","killed":1,"#)),
             "kill-all must report one killed process: {kill_all:?}"
         );
-        let rec = env.record(&id);
         assert_eq!(rec.status().state(), ContainerState::Created);
         assert!(rec.status().pid().is_none());
-        let placement = rec.cgroup().expect("the scope stays recorded");
         let scope_dir = PathBuf::from("/sys/fs/cgroup")
             .join(placement.scope().as_str().trim_start_matches('/'));
         assert!(

@@ -52,7 +52,7 @@
 //!     `recover_interrupted_start` を約 50ms 刻みで再試行して Created へ戻し、`take_unreaped_processes` で
 //!     引き取ったハンドルを terminate する。戻せたら cgroup を消し、戻せなければ cgroup を消さない。
 //!   - pod の pid namespace を共有する起動では、init を回収しても init が起動した子が残り得る。cgroup を消す前に
-//!     その cgroup だけを kill-all する（[`crate::pid_share`]）。
+//!     その cgroup だけを kill-all する（`crate::pid_share`）。
 //! - 手順 3〜7 の期限超過、または手順 8 の見込みが残らない: `TIMEOUT`（[`DEADLINE_EXCEEDED_MESSAGE`]）を報告する
 //!   （ERR-3 の「期限内に完了しない操作」。2b・2c の期限超過と揃える。#3557）。
 //!   launch はしない。作業スレッドが後から準備を終えたら、launch せずに作った cgroup を消す。
@@ -1379,6 +1379,8 @@ fn after_failure_limit(timeouts: &StartTimeouts) -> Duration {
 ///
 /// - `shared`（pod の pid namespace を共有する起動の配置）があれば、init の回収の後もそこに残る子を先に `kill` で止める。
 ///   `settled` でなくても止め、止めきれなければ cgroup を残す（CRI-2・CORE-2・CORE-4・REPAIR-5）
+/// - 前提: init が起動した子はこの配置の中に居る。core は pivot 前の hook の直前に init をコンテナの cgroup へ入れ、入れなければ
+///   hook を走らせない（`PrePivotHook` の契約）
 /// - 前提: start ごとに cgroup のスコープが新しい（CLI・plugin-cri）。予約の解放の後に走るため、同じスコープで再 start
 ///   する構成（`--guest-cgroup`。pid の共有は未配線）へ広げるなら、作った cgroup との同一性の照合が要る
 fn release_after_failure(

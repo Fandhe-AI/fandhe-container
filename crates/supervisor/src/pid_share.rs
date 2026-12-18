@@ -12,7 +12,8 @@
 //! 2. 起動後に起動ハンドルを回収したすべての経路（報告前の attach-io・seccomp の失敗、停止・監視の失敗・出力の捕捉や
 //!    seccomp の受け渡しの失敗・再起動の失敗。`start_entry::kill_after_dispose`）
 //! 3. start の失敗（launch の期限切れを含む）の後始末で、予約の解放と init の回収を試みた後・cgroup を消す前
-//!    （`start_entry::release_after_failure`。init が起動した子〔CDI の hook 等〕が残り得る）
+//!    （`start_entry::release_after_failure`。init が起動した子〔CDI の hook 等〕が残り得る。
+//!    hook の子も、init が hook の直前にコンテナの cgroup へ入るため対象に含まれる）
 //!
 //! 対象かどうかは core の start の結果（`StartedContainer::shares_pod_pid_namespace`。失敗時は `ClaimedStart::shared_pid_cgroup`）で決まり、
 //! 対象でないコンテナの停止・終了の挙動は変えない。

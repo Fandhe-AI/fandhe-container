@@ -2,7 +2,7 @@
 
 CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissions}`）と `ContainerConfig.cdi_devices`（`CDIDevice{name}`）を受け入れるかの判断材料を整理する（CRI-2・GPU-1）。
 
-> **位置づけ**: 案 B（下記。配線の境界は案 Y）を 2026-12-17 に採用した（窓口の判断）。それに伴う依存の拡大（supervisor → gpu で `serde-saphyr` が推移で入る）は 2026-12-17 に利用者が承認した（[記録コメント](https://github.com/Fandhe-AI/fandhe-container/pull/5546#issuecomment-7792754889)）。配線は [#2774](https://github.com/Fandhe-AI/fandhe-container/issues/2774) で進め、cri は `cdi_devices` を受け入れ、`devices` は `UNIMPLEMENTED` のまま拒否する（分離を緩めない）。案 C（一般デバイス）は未決（#2673）。
+> **位置づけ**: 案 B（下記。配線の境界は案 Y）を 2026-12-17 に採用した（窓口の判断）。それに伴う依存の拡大（supervisor → gpu で `serde-saphyr` が推移で入る）は 2026-12-17 に利用者が承認した（[記録コメント](https://github.com/Fandhe-AI/fandhe-container/pull/5546#issuecomment-7792754889)）。配線は [#2774](https://github.com/Fandhe-AI/fandhe-container/issues/2774) で行い、cri は `cdi_devices` を受け入れ、`devices` は `UNIMPLEMENTED` のまま拒否する（分離を緩めない）。案 C（一般デバイス）は未決（#2673）。
 
 - 対象ビヘイビア: CRI-2・GPU-1。関連: GPU-2・GPU-3・GPU-4・GPU-8・GPU-9・OCI-4・SEC-1・PLUG-11
 - タスク: TASK-114 追補・TASK-56。関連: #541・#60・#2606（受け入れ順序は [cri-config-acceptance.md](cri-config-acceptance.md) の順 11）
@@ -16,20 +16,20 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 - plugin-cri: create が予約注釈の名前を解決し、起動オプション文書へ `cdi-device`・`cdi-env`・世代を書く（`cdi_options.rs`）。
   ID 単位のロックを core の create が終わるまで持ち、失敗したら書いた文書を消す。解決・書き込みに失敗したら core の create に入らない
 - core: `linux.devices` は `UnappliedField::LinuxDevices`、`linux.resources.devices` は `UnappliedField::LinuxResourcesDevices` として create / start が拒否する。`exec/devices.rs` が作るのは OCI 既定の 6 デバイスだけ。`DeviceAllowList`（`cgroups/device.rs`）は封印され、公開の構築は固定表の `oci_default()` だけ（外部入力から major / minor を受ける経路は設計上作らない）
-- gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路への配線は途中（下の「配線の現状」。#2774）
+- gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路へ配線したのは名前の解決・`deviceNodes`（rootless）・env まで（下の「配線の現状」。mounts・hooks は #5573）
 - 試験: `crates/cri/tests/bundle_spec.rs` の `cri2_gpu1_devices_are_rejected_with_fixed_message`・`gpu2_cri2_cdi_devices_are_validated_at_the_entry`、
   `crates/plugin-cri/tests/stale_cleanup.rs` の `gpu2_*`
 
 ## 依存の連鎖
 
-受け入れは次の順に進む。どれも本 PR の範囲外で、既存の open issue が担う。
+受け入れは次の順に進める（1〜5 は適用の部品、6 が配線。GPU-3 の `/proc` の規則は #557 に残る）。
 
 1. GPU-1（解析・集計。済み）
 2. GPU-2（TASK-127・#546。mknod・bind・hook のホスト側実行）
 3. GPU-4（TASK-129・#559。device cgroup の許可リスト）
 4. GPU-3（TASK-128・#553。Landlock・seccomp）
 5. GPU-8（TASK-131・#566）
-6. cri の配線（CRI-2。上記の完了後に起票する）
+6. cri の配線（CRI-2・#2774。`cdi_devices` だけ。CDI の mounts・hooks の配線は #5573）
 
 一般デバイスの `devices[]` は GPU-9 にかかり、spec 側で **検討中**のため確定扱いしない。確定は spec リポ側の課題である。core の `linux.devices` の解釈には OCI-4、権限の拡張の扱いには SEC-1 を併記する。
 
@@ -69,7 +69,7 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   tmpfs・注入・pid の TARGET を決めた後に起動オプションへ載せる。解決し直した env が記録と違えば `FailedPrecondition`
   （spec が create の後に書き換わったとき、launch と exec の env を食い違わせない）
 - 済み: 文書の書き手（CRI の `cdi_devices`。上の「現状」の plugin-cri）
-- 後続: mounts、hooks、seccomp。CRI の `devices[]`（#5566）と CLI の `--device`（#5567）は GPU-9 の確定待ち
+- 後続: mounts・hooks（#5573）、seccomp・`/proc` の Landlock の規則（#557）。CRI の `devices[]`（#5566）と CLI の `--device`（#5567）は GPU-9 の確定待ち
 - 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、
   user namespace の中の `mknod` は `EPERM` になる。ノードはホストのノードの bind で供給する
   （[cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)。2026-12-17 オーナー承認済み・#3000）

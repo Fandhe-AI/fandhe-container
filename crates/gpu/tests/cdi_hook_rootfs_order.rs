@@ -1,7 +1,7 @@
 //! hook が書ける rootfs で走り、その後に rootfs が読み取り専用になる順番の root 前提の結合試験（GPU-8・TASK-131.3）。
 //!
 //! 順番の約束（D1 案 A）と、hook の時点で書けない rootfs を hook の前に断ること（D2）を、実のマウントで確かめる
-//! （docs/design/gpu-rootfs-overlay.md）。core への配線（#2774）が済むまでは試験が `unshare --mount` の下で
+//! （docs/design/gpu-rootfs-overlay.md）。core への配線（#5573）が済むまでは試験が `unshare --mount` の下で
 //! 自己 bind と `<rootfs>/proc` を組み、pivot 後の `make_root_read_only` の代わりに自己 bind を `remount,bind,ro` する。
 //! hook は PoC-14 の 7 件と同じパスへ書く `/bin/sh -c` の stub。本物の `nvidia-cdi-hook` での確認は `cuda_workload.rs`。
 //! 実行: `docs/verification/real-machine-tests.md` の `cdi_hook_rootfs_order`。

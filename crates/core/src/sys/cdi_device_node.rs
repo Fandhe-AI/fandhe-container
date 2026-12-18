@@ -7,7 +7,7 @@
 //!   `fileMode`・`uid`・`gid`（Q3）・mount ID（Q5）を同じ fd で照合する
 //! - [`open_tree_clone_cdi`]: 照合済みの fd だけを複製する。`unsafe` は親の `open_tree_raw` を使い、ここに持たない（Q7）
 //! - 呼び出し側は `crate::exec::devices`（基本 6 種の bind と同じ順序・後始末）。本番の起動では `LaunchOptions` が
-//!   持つ要求を、init が pivot の前に照合する。名前の入力（`FCOPT1`・CRI）は未接続（#2774・GPU-2・REPAIR-3）
+//!   持つ要求を、init が pivot の前に照合する
 
 use super::{EINVAL, SysError, consts, makedev, open_dir_path_nofollow, open_path_nofollow_at};
 use std::ffi::CString;

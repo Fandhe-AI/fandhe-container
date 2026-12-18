@@ -7,7 +7,7 @@ rootfs へ書き込む）を成功させる方法を決める（GPU-8・TASK-131
 > 本書の時点で製品コードは変えていない。
 
 - 対象ビヘイビア: GPU-8。関連: CORE-5・SEC-1・SEC-2・GPU-2・GPU-3・OCI-4
-- 後続: #568（TASK-131.2 実装）・#569（TASK-131.3 試験）。hook を core の起動経路へ配線する issue は #2774（CRI 側の配線）
+- 後続: #568（TASK-131.2 実装）・#569（TASK-131.3 試験）。hook を core の起動経路へ配線する issue は #5573（#2774 の後続）
 - 関連文書: [shared-rootfs-overlay.md](shared-rootfs-overlay.md)・[image-rootfs-lifetime.md](image-rootfs-lifetime.md)・[dev-default-mounts.md](dev-default-mounts.md)
 - 確認日: 2026-12-17（`origin/main` 3bb2ed10 のソースと、下に挙げる外部のソースで確認）
 
@@ -125,7 +125,7 @@ bundle の rootfs が読み取り専用のマウント上にある構成では�
 - 読み取り専用の媒体上の rootfs を overlay で書けるようにすること（D2）
 - hook が作ったマウントの読み取り専用化（上の「残余」）
 - GPU-8・CORE-5 の spec の文言の変更（spec リポ側）
-- hook を core の起動経路へ配線すること（#2774 側。本書は配線の位置の要件だけを決める）
+- hook を core の起動経路へ配線すること（#5573。本書は配線の位置の要件だけを決める）
 
 ## #568・#569 への引き継ぎ（D1 案 A・D2 推奨の承認済みの内容）
 

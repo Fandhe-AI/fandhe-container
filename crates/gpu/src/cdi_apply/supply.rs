@@ -6,7 +6,7 @@
 //! - bind 側では種別・`permissions`・`fileMode`・`uid`・`gid`・マウントの照合（Q2〜Q5）をここでせず、core の
 //!   `create_default_devices_with_cdi` の検証型の結果をそのまま返させる。`fileMode`・`uid`・`gid`・`permissions` は
 //!   spec の指定を補わずに写す。種別・major・minor は解決済みの値（spec の省略はホストの `lstat` で補ってある）
-//! - 起動オプションへは supervisor の `CdiStartPlan::apply_to_launch_options` が載せる。名前の入力は未接続（#2774・REPAIR-3）
+//! - 起動オプションへは supervisor の `CdiStartPlan::apply_to_launch_options` が載せる
 
 // core への依存は crates/gpu/Cargo.toml の Linux 限定の既存の依存（#5537。gpu -> core の一方向）を使う。
 // 本モジュールのために Cargo.toml は変えていない。

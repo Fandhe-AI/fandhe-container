@@ -10,7 +10,7 @@
 //!
 //! どの優先度でも同じ名前を 2 つの spec が持てば、その名前は `InvalidArgument` で拒否する（上流と同じ）。
 //!
-//! 呼び出し元は supervisor の `cdi_start`（start の入力への接続は #2774 の後続）。unix 限定（CDI は Linux のコンテナ向け）。
+//! 呼び出し元は supervisor の `cdi_start`。unix 限定（CDI は Linux のコンテナ向け）。
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;

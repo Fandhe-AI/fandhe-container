@@ -3019,6 +3019,8 @@ mod tests {
         seen_stdin: Arc<Mutex<Vec<LaunchStdinMode>>>,
         /// spawn に渡った CDI のノードの宛先列(launch ごとに 1 件。GPU-2)。
         seen_cdi: Arc<Mutex<Vec<Vec<String>>>>,
+        /// spawn に pivot 前の hook が渡ったか(launch ごとに 1 件。GPU-2)。
+        seen_hook: Arc<Mutex<Vec<bool>>>,
         /// spawn に渡った entrypoint の env(launch ごとに 1 件。#2713)。
         seen_env: Arc<Mutex<Vec<Vec<String>>>>,
         /// `landlock_ruleset` に渡った暗黙マウントの含め方(launch ごとに 1 件)。
@@ -3054,6 +3056,7 @@ mod tests {
                 seen_options: Arc::new(Mutex::new(Vec::new())),
                 seen_stdin: Arc::new(Mutex::new(Vec::new())),
                 seen_cdi: Arc::new(Mutex::new(Vec::new())),
+                seen_hook: Arc::new(Mutex::new(Vec::new())),
                 seen_env: Arc::new(Mutex::new(Vec::new())),
                 seen_implicit: Arc::new(Mutex::new(Vec::new())),
                 fail_root_identity: false,
@@ -3129,6 +3132,10 @@ mod tests {
                     .collect(),
             ));
             self.seen_stdin.lock().unwrap().push(input.stdin);
+            self.seen_hook
+                .lock()
+                .unwrap()
+                .push(input.pre_pivot_hook.is_some());
             self.seen_cdi.lock().unwrap().push(
                 input
                     .cdi_nodes
@@ -6654,6 +6661,42 @@ mod tests {
             seen.lock().unwrap().clone(),
             vec![vec![], want.clone(), want]
         );
+    }
+
+    struct NoopPrePivotHook;
+
+    impl super::super::PrePivotHook for NoopPrePivotHook {
+        fn run(&self, _rootfs: &std::path::Path) -> Result<(), TraitError> {
+            Ok(())
+        }
+    }
+
+    /// GPU-2・#5573: builder で注入した pivot 前の hook は launch ごとに spawn へ渡る(再 launch も同じ)。未指定なら渡らない。
+    #[test]
+    fn gpu2_5573_launch_passes_pre_pivot_hook_to_spawn() {
+        let spec = spec_for("cdi-hook", serde_json::json!({}));
+        let ops = FakeOps::new(&events());
+        let seen = Arc::clone(&ops.seen_hook);
+        let mut l = launcher(ops, rootless(), None);
+        l.launch(&spec, Duration::from_secs(1))
+            .expect("no hook")
+            .terminate(Duration::from_secs(5))
+            .expect("terminate");
+        l.inner.pre_pivot_hook = Some(Arc::new(NoopPrePivotHook));
+        for _ in 0..2 {
+            l.launch(&spec, Duration::from_secs(1))
+                .expect("hook launch")
+                .terminate(Duration::from_secs(5))
+                .expect("terminate");
+        }
+        assert_eq!(seen.lock().unwrap().clone(), vec![false, true, true]);
+        let built = ProductionLauncher::builder()
+            .pre_pivot_hook(Arc::new(NoopPrePivotHook))
+            .privilege(IsolationPrivilege::RootlessSingleId)
+            .audit_sink(Arc::new(NullSink))
+            .build()
+            .expect("build");
+        assert!(built.inner.pre_pivot_hook.is_some());
     }
 
     /// GPU-2・SEC-5: CDI のノードがあれば rootless の 2 種だけを通し、ノードが無ければ権限モデルを問わない。

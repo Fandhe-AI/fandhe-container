@@ -7,6 +7,7 @@
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
+use fandhe_container_core::audit_log::{AuditLayer, AuditRecord, AuditSink};
 use fandhe_container_core::cgroups::{
     CgroupLimitPlan, DeviceAccess, DevicePolicyMode, DeviceRule, DeviceType,
 };
@@ -14,16 +15,18 @@ use fandhe_container_core::exec::DevptsGidSource;
 use fandhe_container_core::observability::{OpName, OpRecorder};
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use fandhe_container_core::oci_runtime::{LaunchOptions, OciMount};
 use fandhe_container_core::rootless::single_id_mapping;
-use fandhe_container_core::traits::ErrorCode;
+use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 use fandhe_container_gpu::cdi_edits::{AggregatedEdits, aggregate_container_edits};
 use fandhe_container_gpu::cdi_paths::{PathLayouts, UsrMergeLayout, UsrMergedDir};
 use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
 use fandhe_container_supervisor::cdi_start::{
     CDI_PLAN_OP, CDI_SPEC_READ_OP, CdiStartPlan, usr_merge_layouts,
+    usr_merge_layouts_with_swap_for_test,
 };
 use fandhe_container_supervisor::container_options::ContainerOptions;
 
@@ -173,7 +176,7 @@ fn gpu2_5573_usr_merge_layouts_detect_host_and_bundle_rootfs() {
         br#"{"ociVersion":"1.2.0","root":{"path":"rootfs"}}"#,
     )
     .unwrap();
-    let layouts = usr_merge_layouts(&host, &bundle).unwrap();
+    let layouts = usr_merge_layouts(&host, &bundle, None).unwrap();
     let expected = PathLayouts::new(
         UsrMergeLayout::split().with(UsrMergedDir::Lib),
         UsrMergeLayout::split().with(UsrMergedDir::Sbin),
@@ -182,9 +185,90 @@ fn gpu2_5573_usr_merge_layouts_detect_host_and_bundle_rootfs() {
     // rootfs が symlink なら core の固定と同じく拒否する（パスを含まない固定文言）。
     std::fs::rename(&rootfs, bundle.join("real")).unwrap();
     symlink("real", &rootfs).unwrap();
-    let err = usr_merge_layouts(&host, &bundle).unwrap_err();
+    let err = usr_merge_layouts(&host, &bundle, None).unwrap_err();
     assert!(!err.message().contains("bundle"), "{}", err.message());
     assert_ne!(err.code(), ErrorCode::Internal);
+}
+
+/// メモリ上の監査の記録先。`fail` なら記録に失敗する。
+struct VecSink {
+    records: Mutex<Vec<AuditRecord>>,
+    fail: bool,
+}
+
+impl AuditSink for VecSink {
+    fn record(&self, record: &AuditRecord) -> Result<(), TraitError> {
+        if self.fail {
+            return Err(TraitError::new(ErrorCode::Internal, "sink failed"));
+        }
+        self.records.lock().unwrap().push(record.clone());
+        Ok(())
+    }
+}
+
+/// SEC-4・GPU-2・#5573: 検証後に rootfs を差し替えると、usr-merge の検出の固定で拒否し、層 `mount`・理由コードつき・
+/// コンテナ ID つきの 1 件を記録する。記録の失敗でも同じ拒否を返す。監査先が無ければ記録せず同じ拒否。
+#[test]
+fn sec4_5573_rootfs_swap_after_validation_is_audited_before_rejection() {
+    let scratch = scratch_root::ScratchDir::new("fc-sup-cdi-pinaudit", Duration::from_secs(10));
+    let host = scratch.path().join("host");
+    std::fs::create_dir(&host).unwrap();
+    let id = ContainerId::new("c1").unwrap();
+    for (name, to_symlink, reason) in [
+        ("symlink", true, "path_symlink_or_not_directory"),
+        ("missing", false, "path_missing"),
+    ] {
+        for fail in [false, true] {
+            let bundle = scratch.path().join(format!("{name}-{fail}"));
+            std::fs::create_dir_all(bundle.join("rootfs")).unwrap();
+            std::fs::write(
+                bundle.join("config.json"),
+                br#"{"ociVersion":"1.2.0","root":{"path":"rootfs"}}"#,
+            )
+            .unwrap();
+            let swap = || {
+                std::fs::remove_dir(bundle.join("rootfs")).unwrap();
+                if to_symlink {
+                    symlink("/", bundle.join("rootfs")).unwrap();
+                }
+            };
+            let sink = VecSink {
+                records: Mutex::new(Vec::new()),
+                fail,
+            };
+            let err =
+                usr_merge_layouts_with_swap_for_test(&host, &bundle, Some((&id, &sink)), swap)
+                    .unwrap_err();
+            assert_eq!(
+                (err.code(), err.message()),
+                (
+                    ErrorCode::PermissionDenied,
+                    "rootfs changed after validation"
+                ),
+                "{reason}"
+            );
+            let recs = sink.records.lock().unwrap().clone();
+            assert_eq!(recs.len(), usize::from(!fail), "{reason}");
+            if let Some(rec) = recs.first() {
+                assert_eq!(rec.layer(), AuditLayer::Mount);
+                assert_eq!(rec.reason().map(|r| r.as_str()), Some(reason));
+                assert_eq!(rec.path(), None);
+                assert_eq!(rec.container_id().map(|c| c.as_str()), Some("c1"));
+            }
+        }
+    }
+    let bundle = scratch.path().join("no-audit");
+    std::fs::create_dir_all(bundle.join("rootfs")).unwrap();
+    std::fs::write(
+        bundle.join("config.json"),
+        br#"{"ociVersion":"1.2.0","root":{"path":"rootfs"}}"#,
+    )
+    .unwrap();
+    let err = usr_merge_layouts_with_swap_for_test(&host, &bundle, None, || {
+        std::fs::remove_dir(bundle.join("rootfs")).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(err.message(), "rootfs changed after validation");
 }
 
 /// GPU-2・SUP-12・#2774: CDI の env は `process.env` を上書きし、同じキーの `--env` がさらに上書きする
@@ -404,7 +488,8 @@ fn gpu2_sup12_2774_start_without_names_reads_no_spec() {
     let recorder = OpRecorder::new();
     // bundle も読まない（無いパスでも `None`）。
     let missing = Path::new("/nonexistent-fandhe-bundle");
-    let none = CdiStartPlan::resolve_for_start(&ContainerOptions::default(), missing, &recorder);
+    let none =
+        CdiStartPlan::resolve_for_start(&ContainerOptions::default(), missing, None, &recorder);
     assert_eq!(none.expect("no names"), None);
     for op in [CDI_PLAN_OP, CDI_SPEC_READ_OP] {
         assert_eq!(

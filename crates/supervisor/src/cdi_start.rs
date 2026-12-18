@@ -19,11 +19,15 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Instant;
 
+use fandhe_container_core::audit_log::{AuditRecord, AuditSink, AuditTimestamp, current_pid};
 use fandhe_container_core::cgroups::{CgroupLimitPlan, DeviceRule};
-use fandhe_container_core::exec::DevptsGidSource;
+use fandhe_container_core::exec::{DevptsGidSource, ViolationReason};
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
-use fandhe_container_core::oci_runtime::{LaunchOptions, OciMount, load_config, pin_bundle_rootfs};
-use fandhe_container_core::traits::{ErrorCode, TraitError};
+use fandhe_container_core::oci_runtime::{
+    LaunchOptions, OciConfig, OciMount, RootfsDir, RootfsPinError, load_config,
+    pin_bundle_rootfs_audited,
+};
+use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 
 use crate::container_options::ContainerOptions;
 // gpu は supervisor の Linux 限定の既存の依存（gpu -> core も既存。依存の向きは cri-devices-cdi.md 案 B）。
@@ -99,19 +103,21 @@ impl CdiStartPlan {
     /// 起動オプションの CDI の要求を start のために解決する（GPU-2・SUP-12・#2774）。
     ///
     /// - 戻り値: 名前が無ければ `None`（spec も bundle も読まない）
-    /// - usr-merge: `hostPath` は `/`、`containerPath` は bundle の `root.path` で検出して正規化する（[`usr_merge_layouts`]）
+    /// - usr-merge: `hostPath` は `/`、`containerPath` は bundle の `root.path` で検出して正規化する（[`usr_merge_layouts`]。
+    ///   rootfs の差し替えの違反は `audit` へ記録してから拒否する）
     /// - エラー: 解決の失敗は [`Self::resolve_with_recorder`] の分類。解決した env が記録した `cdi-env`
     ///   （exec・healthcheck が `store::launch_env_for` で使う値）と違えば `FailedPrecondition`（[`Self::check_recorded_env`]）
     pub fn resolve_for_start(
         options: &ContainerOptions,
         bundle: &Path,
+        audit: Option<(&ContainerId, &dyn AuditSink)>,
         recorder: &OpRecorder,
     ) -> Result<Option<Self>, TraitError> {
         if options.cdi_devices().is_empty() {
             return Ok(None);
         }
         let names: Vec<&str> = options.cdi_devices().iter().map(String::as_str).collect();
-        let layouts = usr_merge_layouts(Path::new("/"), bundle)?;
+        let layouts = usr_merge_layouts(Path::new("/"), bundle, audit)?;
         let plan = Self::resolve_with_layouts(&names, &layouts, recorder)?;
         plan.check_recorded_env(options.cdi_env().entries())?;
         Ok(Some(plan))
@@ -227,18 +233,65 @@ impl CdiStartPlan {
 
 /// usr-merge のレイアウトを、`hostPath` 用はホストの `host_root`、`containerPath` 用は bundle の `root.path` で検出する（GPU-1・GPU-2）。
 ///
-/// - 前提: ホストの mount namespace で呼ぶ。rootfs は core の start と同じ固定（`pin_bundle_rootfs`）を経て fd 越しに見る
+/// - 前提: ホストの mount namespace で呼ぶ。rootfs は core の start と同じ固定（`pin_bundle_rootfs_audited`）を経て fd 越しに見る
+/// - 監査: 検証後の rootfs の差し替え（`RootfsPinError::violation`）は、`audit` があれば mount 層へ記録してから拒否する
+///   （SEC-4。start ではここが最初に固定する点。記録の成否は拒否を変えない）
 /// - 残余: overlay の rootfs（`--rootfs-overlay`）は start がコンテナの namespace で組むため、ここでは空のディレクトリが
 ///   見えて split になる。usr-merge のイメージで `/lib/...` の `containerPath` は core が symlink として拒否する（安全側）
 /// - エラー: config・rootfs の固定の失敗は core の固定文言、検出の I/O 失敗は `Internal`
-pub fn usr_merge_layouts(host_root: &Path, bundle: &Path) -> Result<PathLayouts, TraitError> {
+pub fn usr_merge_layouts(
+    host_root: &Path,
+    bundle: &Path,
+    audit: Option<(&ContainerId, &dyn AuditSink)>,
+) -> Result<PathLayouts, TraitError> {
+    usr_merge_layouts_with(host_root, bundle, audit, pin_bundle_rootfs_audited)
+}
+
+/// 試験専用: [`usr_merge_layouts`] の rootfs の検証と固定の間で `swap` を呼ぶ（検証後の差し替えの再現。SEC-4）。
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub fn usr_merge_layouts_with_swap_for_test(
+    host_root: &Path,
+    bundle: &Path,
+    audit: Option<(&ContainerId, &dyn AuditSink)>,
+    swap: impl FnOnce(),
+) -> Result<PathLayouts, TraitError> {
+    usr_merge_layouts_with(host_root, bundle, audit, |b, c| {
+        fandhe_container_core::oci_runtime::pin_bundle_rootfs_with_swap_for_test(b, c, swap)
+    })
+}
+
+fn usr_merge_layouts_with(
+    host_root: &Path,
+    bundle: &Path,
+    audit: Option<(&ContainerId, &dyn AuditSink)>,
+    pin: impl FnOnce(&Path, &OciConfig) -> Result<RootfsDir, RootfsPinError>,
+) -> Result<PathLayouts, TraitError> {
     let host = detect_usr_merge_layout(host_root).map_err(spec_error)?;
     let config = load_config(&bundle.join("config.json"))
         .map_err(|e| TraitError::new(e.code(), e.message()))?;
-    let rootfs = pin_bundle_rootfs(bundle, &config)?;
+    let rootfs = pin(bundle, &config).map_err(|e| audit_pin_violation(e, audit))?;
     let fd_path = format!("/proc/self/fd/{}", rootfs.as_fd().as_raw_fd());
     let container = detect_usr_merge_layout(Path::new(&fd_path)).map_err(spec_error)?;
     Ok(PathLayouts::new(host, container))
+}
+
+/// rootfs の固定の違反を mount 層の監査へ 1 件記録し、元のエラーを返す（SEC-4）。
+///
+/// 違反を運ばない失敗（検証前の拒否・I/O エラー）は記録しない。記録の失敗は拒否を変えない（通知は sink 側の責務）。
+fn audit_pin_violation(
+    err: RootfsPinError,
+    audit: Option<(&ContainerId, &dyn AuditSink)>,
+) -> TraitError {
+    let event = err
+        .violation()
+        .and_then(ViolationReason::exec_worker_audit_event);
+    if let (Some((id, sink)), Some(event)) = (audit, event)
+        && let (Ok(ts), Ok(pid)) = (AuditTimestamp::now(), current_pid())
+    {
+        let _ = sink.record(&AuditRecord::new(ts, pid, event).with_container_id(id.clone()));
+    }
+    err.into_error()
 }
 
 /// gpu の分類名を core の `ErrorCode` へ写す。gpu の名前はすべて core にある。無ければ `Internal`（試験が全件を照合する）。

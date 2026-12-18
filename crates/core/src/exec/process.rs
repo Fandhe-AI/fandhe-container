@@ -3702,6 +3702,8 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
             ops.mount_binds(&isolation, &prepared, &created, set, base)
                 .map_err(StepError::at(S::MountBinds))?;
         }
+        // top と覆われた宛先の fd を hook と pivot の前に閉じる（ホスト側の木への参照を hook の子にも残さない）。
+        drop(overlay_top);
         // hook は CDI の mounts・ノードを載せた後で、読み取り専用化・pivot の前に走る（gpu-rootfs-overlay.md の順序の契約）。
         if let Some(hook) = setup.pre_pivot_hook {
             // hook の子へ init の fd を渡さない（`Command` は CLOEXEC でない fd を閉じない）。exec の前の印付けと同じ範囲。
@@ -3710,8 +3712,6 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
                 .map_err(|e| ExecError::new(e.code(), IsolationStage::PrepareRootfs, e.message()))
                 .map_err(StepError::at(S::CdiHooks))?;
         }
-        // top と覆われた宛先の fd を pivot の前に閉じる（ホスト側の木への参照を子に残さない）。
-        drop(overlay_top);
         devices = Some(created);
     }
     // `setup` の有無によらず常に適用する（外す入口を作らない。SEC-2・#1850）。

@@ -166,6 +166,10 @@ mod linux {
     const LO_TMPFS_DEST: &str = "/run";
     /// シナリオ CDI（GPU-2・CORE-6・SEC-5）: ホストの `/dev/null` を bind して置く CDI のノードのコンテナ内パス。
     const CDI_NODE_PATH: &str = "/dev/cdi-null";
+    /// シナリオ CDI-M（GPU-2・SEC-1）: 起動オプションの CDI の mount のコンテナ内パスと、元に置くファイルの名前・内容。
+    const CDI_MOUNT_PATH: &str = "/cdi-lib";
+    const CDI_MOUNT_FILE: &str = "libcdi.so";
+    const CDI_MOUNT_CONTENT: &str = "cdi-mount-content\n";
     /// シナリオ Y（読み取り専用 rootfs）: 試験が rootfs に先に置く既存ファイル・内容と、rw の bind に書く内容。
     const RO_MARKER_FILE: &str = "ro-marker";
     const RO_MARKER_CONTENT: &str = "ro-marker-original\n";
@@ -715,6 +719,36 @@ mod linux {
         }
         // シナリオ CDI: ノードの種別と rdev・宛先のマウント数・`O_RDWR` での書き込みと開き直し。ioctl は std で
         // 確かめられないため open と write まで。
+        // シナリオ CDI-M: CDI の mount の実 namespace での属性（mountinfo の per-mount options のうち ro/rw・nosuid・nodev・
+        // noexec を決まった順で）と、元に置いたファイルの内容。
+        if std::env::args().any(|a| a == "--with-cdi-mount") {
+            let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            let opts: Vec<String> = info
+                .lines()
+                .filter(|l| l.split_whitespace().nth(4) == Some(CDI_MOUNT_PATH))
+                .map(|l| {
+                    let have: Vec<&str> = l
+                        .split_whitespace()
+                        .nth(5)
+                        .unwrap_or("")
+                        .split(',')
+                        .collect();
+                    ["ro", "rw", "nosuid", "nodev", "noexec"]
+                        .into_iter()
+                        .filter(|o| have.contains(o))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect();
+            emit(format!("CDI_MOUNT_OPTS {}", opts.join(";")));
+            emit(format!(
+                "CDI_MOUNT_READ {}",
+                std::fs::read_to_string(format!("{CDI_MOUNT_PATH}/{CDI_MOUNT_FILE}")).map_or_else(
+                    |e| format!("error:{:?}", e.kind()),
+                    |c| c.trim_end().to_owned()
+                )
+            ));
+        }
         if std::env::args().any(|a| a == "--with-cdi-node") {
             emit(format!(
                 "CDI_NODE {}",
@@ -1361,6 +1395,7 @@ mod linux {
         scenario_s_launch_options(&env, tag);
         scenario_y_readonly_root(&env, tag);
         scenario_cdi_device_node(&env, tag);
+        scenario_cdi_mount(&env, tag);
         scenario_ov_rootfs_overlay(&env, tag);
         scenario_n_network_loopback(&env, tag, false);
         scenario_z_network_host_netns_sync(&env, tag);
@@ -2525,6 +2560,80 @@ mod linux {
             assert_eq!(value_of(&lines, "CDI_REOPEN"), "0", "{lines:?}");
             println!(
                 "production_launcher: launch options bound a CDI device node from the host (scenario=CDI path=/dev/cdi-null c 1:3 rdwr=ok reopen=ok)"
+            );
+        }));
+        finish_started(started, verified);
+        if let Some((rx, reader)) = reader_slot.take() {
+            reader.join().expect("join reader");
+            drop(rx);
+        }
+        assert!(
+            eventually(|| children_of_self().is_empty()),
+            "no child may remain after terminate"
+        );
+    }
+
+    /// シナリオ CDI-M(GPU-2・SEC-1・#5573): 起動オプションの CDI の mount(`ro`・`nosuid`・`nodev`・`noexec`)が、本番 launcher の
+    /// rootless start で `mounts[]` の後ろへ足されて bind され、実 namespace の mountinfo に同じ属性で 1 つだけ現れ、元の内容が
+    /// 読めることを照合する(#548 の受け入れ条件「各マウントオプションが期待どおり反映される」の実適用側)。
+    fn scenario_cdi_mount(env: &Env, tag: u32) {
+        let bundle = Bundle::new("cdim");
+        let src = bundle.dir.join("cdi-src");
+        std::fs::create_dir(&src).expect("cdi source dir");
+        std::fs::write(src.join(CDI_MOUNT_FILE), CDI_MOUNT_CONTENT).expect("cdi source file");
+        let mount = fandhe_container_core::oci_runtime::OciMount::bind(
+            CDI_MOUNT_PATH,
+            &src,
+            ["bind", "ro", "nosuid", "nodev", "noexec", "private"]
+                .map(str::to_owned)
+                .to_vec(),
+        )
+        .expect("cdi mount");
+        let options = LaunchOptions::try_default()
+            .expect("default launch options")
+            .with_cdi_mounts(vec![mount])
+            .expect("cdi mounts");
+        let launcher: Arc<dyn ProcessLauncher> = Arc::new(
+            ProductionLauncher::builder()
+                .privilege(IsolationPrivilege::RootlessSingleId)
+                .audit_sink(Arc::new(MemSink(std::sync::Mutex::new(Vec::new()))))
+                .launch_options(options)
+                .build()
+                .expect("build launcher with cdi mounts"),
+        );
+        let ld = make_rootfs(&bundle.rootfs(), true);
+        write_config(&bundle, &ld, &["--with-cdi-mount"], json!([]));
+        let id = ContainerId::new(format!("plcdim{tag}")).expect("id");
+        do_create(env, &bundle, &id);
+
+        wait_single_thread();
+        let started = start(
+            &env.store,
+            &env.recorder,
+            &launcher,
+            &StartRequest::new(id.clone()),
+            &timeouts(),
+        )
+        .unwrap_or_else(|e| panic!("start failed: {:?} {}", e.code(), e.message()));
+        let mut reader_slot: Option<(mpsc::Receiver<String>, std::thread::JoinHandle<()>)> = None;
+        let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_eq!(started.record().status().state(), ContainerState::Running);
+            let output = started.process().take_output().expect("container output");
+            let stdout = output.stdout.expect("container stdout");
+            reader_slot = Some(spawn_reader(stdout));
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
+            assert_eq!(
+                value_of(&lines, "CDI_MOUNT_OPTS"),
+                "ro,nosuid,nodev,noexec",
+                "{lines:?}"
+            );
+            assert_eq!(
+                value_of(&lines, "CDI_MOUNT_READ"),
+                CDI_MOUNT_CONTENT.trim_end(),
+                "{lines:?}"
+            );
+            println!(
+                "production_launcher: launch options bound a CDI mount (scenario=CDI-M path=/cdi-lib opts=ro,nosuid,nodev,noexec read=ok)"
             );
         }));
         finish_started(started, verified);

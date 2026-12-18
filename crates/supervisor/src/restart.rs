@@ -1485,6 +1485,11 @@ impl ProcessLauncher for SpecCapturingLauncher {
         self.inner.implicit_mount_supply()
     }
 
+    /// CDI の mounts を内側へ転送する（転送しないと start が足さず、本番 launcher が `FailedPrecondition` で拒否する。GPU-2）。
+    fn cdi_mounts(&self) -> &[fandhe_container_core::oci_runtime::OciMount] {
+        self.inner.cdi_mounts()
+    }
+
     /// 内側の launcher の監査 sink を転送する(転送しないと既定の `None` になり、start の設定検証での拒否が
     /// 本番で監査に記録されず黙って落ちる。SEC-4・#1915)。
     fn rejection_audit_sink(&self) -> Option<&dyn fandhe_container_core::audit_log::AuditSink> {
@@ -2553,6 +2558,38 @@ mod tests {
         assert_eq!(wrapped.implicit_mount_supply(), Some(supply));
         let plain = SpecCapturingLauncher::new(Arc::new(SelfBoundedFake));
         assert_eq!(plain.implicit_mount_supply(), None);
+    }
+
+    struct CdiMountsFake(Vec<fandhe_container_core::oci_runtime::OciMount>);
+
+    impl ProcessLauncher for CdiMountsFake {
+        fn launch(
+            &self,
+            _spec: &LaunchSpec,
+            _timeout: Duration,
+        ) -> Result<Box<dyn LaunchedProcess>, TraitError> {
+            Err(TraitError::new(ErrorCode::Unimplemented, "unused"))
+        }
+
+        fn cdi_mounts(&self) -> &[fandhe_container_core::oci_runtime::OciMount] {
+            &self.0
+        }
+    }
+
+    /// GPU-2・SEC-1: `SpecCapturingLauncher` は内側の CDI の mounts を転送する(転送しないと restart の再 launch で本番
+    /// launcher が欠けを `FailedPrecondition` で拒否する)。内側が持たなければ空のまま。
+    #[test]
+    fn gpu2_spec_capturing_launcher_forwards_cdi_mounts() {
+        let mount = fandhe_container_core::oci_runtime::OciMount::bind(
+            "/usr/lib/cdi.so",
+            std::path::Path::new("/usr/lib/cdi.so"),
+            vec!["bind".into(), "ro".into()],
+        )
+        .expect("cdi mount");
+        let wrapped = SpecCapturingLauncher::new(Arc::new(CdiMountsFake(vec![mount.clone()])));
+        assert_eq!(wrapped.cdi_mounts(), std::slice::from_ref(&mount));
+        let plain = SpecCapturingLauncher::new(Arc::new(SelfBoundedFake));
+        assert!(plain.cdi_mounts().is_empty());
     }
 
     use fandhe_container_core::traits::ContainerState;

@@ -1,8 +1,8 @@
 //! CDI `mounts` を core が受理できる検証済みの bind mount 指定へ変換する（TASK-127.2・GPU-2・MS-10）。
 //!
 //! 呼び出し元: 適用層（TASK-127 の配線。#5573）が [`crate::cdi_edits::AggregatedEdits::mounts`] の結果を
-//! [`cdi_bind_mounts`] に渡し、得た [`CdiBindMount`] を OCI `config.json` の `mounts[]`
-//! （`destination`・`source`・`type`・`options`）へ合流させる。実際の bind mount は core の既存経路
+//! [`cdi_bind_mounts`] に渡し、得た [`CdiBindMount`] を core の `LaunchOptions::with_cdi_mounts` へ渡す（start が
+//! `config.json` の `mounts[]` の後ろへ足す）。実際の bind mount は core の既存経路
 //! （`BindMountSet::from_mounts` → `mount_binds`）が行い、symlink・疑似 FS・状態ルートとの重なりなど
 //! 実体の検査もそちらが担う。本層は FS に触れない純粋関数で、3 OS でビルドできる（CLI-1）。
 //!
@@ -21,7 +21,8 @@
 //!    で避ける。それ以外の symlink を含む宛先は core の適用の段（契約 3・`path_symlink_or_not_directory`）が
 //!    拒否する（#1910 の項目 5）。固定する試験は `tests/cdi_mount_destination_links.rs`（GPU-1・GPU-2・SEC-1）。
 //!    検出を呼ぶ配線（どの rootfs を渡すか）は #5573 の範囲。
-//! 5. `mounts[]` への合流と実 namespace の mountinfo での確認は #5573・#552 の範囲。
+//! 5. 本層から core への受け渡し（supervisor の `cdi_start`）は #5573 の範囲。core 側の合流と実 namespace の mountinfo での
+//!    確認は core の `tests/production_launcher.rs` のシナリオ CDI-M。
 
 use crate::cdi_edits::AggregatedEdits;
 use crate::cdi_spec::{CdiSpecError, CdiSpecErrorCode, Mount};

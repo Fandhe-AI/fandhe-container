@@ -994,6 +994,21 @@ impl ProcessLauncher for ProductionLauncher {
         }
     }
 
+    /// 起動オプションの CDI の mounts(start が `mounts[]` の後ろへ足す。GPU-2・SEC-1)。`launch_options` から取る。
+    fn cdi_mounts(&self) -> &[super::config::OciMount] {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .launch_options
+                .as_ref()
+                .map_or(&[], LaunchOptions::cdi_mounts)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match self.never {}
+        }
+    }
+
     /// 起動オプションの pid namespace の TARGET(start が参加先の fd として使う。CRI-2・CORE-3・SEC-1・SEC-5・#4819)。
     /// `network_mode` と同じ `launch_options` から取る。
     fn pid_target(&self) -> Option<&super::PinnedPidTarget> {
@@ -1792,6 +1807,14 @@ impl Inner {
                 ));
             }
             target.ensure_alive()?;
+        }
+        // CDI の mounts: start は `mounts[]` の末尾へ足す。末尾が起動オプションと一致しなければ、ラッパーが `cdi_mounts` を
+        // 転送せず start が足していない。要求した mount を黙って落として起動しない(GPU-2・SEC-1。fail-closed)。
+        if !spec.config().mounts().ends_with(options.cdi_mounts()) {
+            return Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "the launch spec does not carry the CDI mounts of the launch options",
+            ));
         }
         // 端末つき起動と stdin Pipe の併用は拒否する。pty 割り当て後に fd 0 が slave へ置き換わるため、取り出した書き込み端は
         // 接続先のない pipe になり EPIPE で init に届かない。fork の前(副作用なし)に断る(CRI-6・SUP-7・SEC-1)。
@@ -5913,6 +5936,47 @@ mod tests {
             "the launch spec was pinned with a different pod shm identity"
         );
         assert!(!ev.lock().unwrap().iter().any(|e| e.starts_with("spawn")));
+    }
+
+    /// GPU-2・SEC-1: 起動オプションの CDI の mounts が spec の `mounts[]` の末尾に無ければ(ラッパーが転送せず start が足して
+    /// いない)、spawn の前に `FailedPrecondition`。同じ指定が末尾にあれば spawn まで進む。
+    #[test]
+    fn gpu2_cdi_mounts_missing_from_spec_are_refused_before_spawn() {
+        let cdi = super::super::config::OciMount::bind(
+            "/opt/cdi",
+            std::path::Path::new("/usr/lib/cdi"),
+            vec!["bind".into(), "ro".into()],
+        )
+        .expect("cdi mount");
+        let options = options_with(&[], true, &[], LaunchIpcMode::Private)
+            .with_cdi_mounts(vec![cdi])
+            .expect("options");
+        let ev = events();
+        let mut l = launcher(FakeOps::new(&ev), rootless(), None);
+        l.inner.launch_options = Some(options);
+        let err = l
+            .launch(
+                &spec_for("cdi-missing", serde_json::json!({})),
+                Duration::from_secs(1),
+            )
+            .err()
+            .expect("refused");
+        assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+        assert_eq!(
+            err.message(),
+            "the launch spec does not carry the CDI mounts of the launch options"
+        );
+        assert!(!ev.lock().unwrap().iter().any(|e| e.starts_with("spawn")));
+
+        let carried = spec_with_mounts(
+            "cdi-carried",
+            serde_json::json!({}),
+            serde_json::json!([{"destination": "/opt/cdi", "type": "bind",
+                                "source": "/usr/lib/cdi", "options": ["bind", "ro"]}]),
+        );
+        l.launch(&carried, Duration::from_secs(1))
+            .expect("launched");
+        assert!(ev.lock().unwrap().iter().any(|e| e.starts_with("spawn")));
     }
 
     /// 対象の代わりの実プロセス（pidfd の生死だけを使う。#4819）。

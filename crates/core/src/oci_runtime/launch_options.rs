@@ -23,9 +23,11 @@ use crate::capabilities::CapabilitySet;
 use crate::dev_mounts::ImplicitDevMounts;
 use crate::etc_files::{EtcFileSelection, check_etc_overlaps};
 use crate::injected_files::{InjectedFileSet, overlaps};
-use crate::oci_runtime::config::{CONFIG_MAX_ENV, CONFIG_MAX_STRING_BYTES};
+use crate::oci_runtime::bind_mounts::BindMountSet;
+use crate::oci_runtime::config::{CONFIG_MAX_ENV, CONFIG_MAX_STRING_BYTES, OciMount};
 use crate::oci_runtime::namespace_join::{NetnsJoinTarget, PinnedPidTarget, PodShmSource};
 use crate::oci_runtime::network_mode::LaunchNetworkMode;
+use crate::oci_runtime::sysfs_mount::OciMountKind;
 use crate::rlimits::Rlimits;
 use crate::tmpfs::{DEV_SHM_PATH, TmpfsMountSet};
 use crate::traits::types::{ErrorCode, TraitError};
@@ -92,6 +94,8 @@ pub struct LaunchOptions {
     /// pid namespace の TARGET(対象コンテナの pid ns の fd と launch pidfd。supervisor が fork の前に解決して固定する。既定 `None`。
     /// CRI-2・CORE-3・SEC-1・SEC-5)。`start` が config の path なしの pid の参加先として使う。
     pid_target: Option<PinnedPidTarget>,
+    /// CDI の mounts(`with_cdi_mounts` で検証済み。既定は空。start が `mounts[]` の後ろへ足す。GPU-2・SEC-1)。
+    cdi_mounts: Vec<OciMount>,
     /// rootless で bind する CDI のデバイスノード(`with_cdi_device_nodes` で検証済み。既定は空。GPU-2・CORE-6・SEC-5)。
     #[cfg(target_os = "linux")]
     cdi_device_nodes: Vec<crate::sys::cdi_device_node::CdiDeviceNodeRequest>,
@@ -116,7 +120,8 @@ impl std::fmt::Debug for LaunchOptions {
             .field("etc_files", &self.etc_files)
             .field("stdin", &self.stdin)
             .field("pod_shm", &self.pod_shm)
-            .field("pid_target", &self.pid_target);
+            .field("pid_target", &self.pid_target)
+            .field("cdi_mount_count", &self.cdi_mounts.len());
         #[cfg(target_os = "linux")]
         d.field("cdi_device_node_count", &self.cdi_device_nodes.len());
         d.finish()
@@ -188,9 +193,36 @@ impl LaunchOptions {
             stdin: LaunchStdinMode::Null,
             pod_shm: None,
             pid_target: None,
+            cdi_mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             cdi_device_nodes: Vec::new(),
         })
+    }
+
+    /// CDI の mounts を持たせる(GPU-2・SEC-1)。start が `mounts[]` の後ろへ足し、`config.json` の bind と同じ検査で受ける。
+    ///
+    /// - 前提: launcher のラッパーは `ProcessLauncher::cdi_mounts` を内側へ転送する。本番 launcher は spec の `mounts[]` の
+    ///   末尾がこの mounts と一致しなければ launch を拒否する(黙って落とさない)
+    /// - エラー: bind 以外の要素は `Unimplemented`(`BindMountSet` が読み飛ばす sysfs を start の sysfs の受理へ素通しさせない)。
+    ///   bind として受けられない指定(オプション・元・宛先・重複・入れ子)は `BindMountSet::from_mounts` の分類
+    pub fn with_cdi_mounts(mut self, mounts: Vec<OciMount>) -> Result<Self, TraitError> {
+        if mounts
+            .iter()
+            .any(|m| OciMountKind::of(m) != OciMountKind::Bind)
+        {
+            return Err(TraitError::new(
+                ErrorCode::Unimplemented,
+                "CDI mounts other than bind are not supported",
+            ));
+        }
+        BindMountSet::from_mounts(&mounts).map_err(|e| TraitError::new(e.code(), e.message()))?;
+        self.cdi_mounts = mounts;
+        Ok(self)
+    }
+
+    /// CDI の mounts(無ければ空)。
+    pub fn cdi_mounts(&self) -> &[OciMount] {
+        &self.cdi_mounts
     }
 
     /// rootless でホストのノードの bind で供給する CDI のデバイスノードを持たせる(GPU-2・CORE-6・SEC-5)。
@@ -511,6 +543,83 @@ mod tests {
     use super::*;
     use crate::injected_files::{InjectedContent, InjectedFileMode, InjectedFileSpec};
     use crate::tmpfs::{TmpfsMountSpec, TmpfsSize};
+
+    /// GPU-2・SEC-1: `with_cdi_mounts` は bind として受けられる指定だけを持ち、`config.json` の bind と同じ分類で拒否する。
+    #[test]
+    fn gpu2_with_cdi_mounts_validates_as_bind() {
+        let m = |dest: &str, opts: &[&str]| {
+            OciMount::bind(
+                dest,
+                std::path::Path::new("/usr/lib/x"),
+                opts.iter().map(|o| (*o).to_owned()).collect(),
+            )
+            .expect("mount")
+        };
+        let base = LaunchOptions::try_default().expect("default");
+        assert!(base.cdi_mounts().is_empty());
+        let ok = vec![m(
+            "/usr/lib/x",
+            &["bind", "ro", "nosuid", "nodev", "noexec"],
+        )];
+        let opts = base.clone().with_cdi_mounts(ok.clone()).expect("accepted");
+        assert_eq!(opts.cdi_mounts(), ok.as_slice());
+        assert!(format!("{opts:?}").contains("cdi_mount_count: 1"));
+        let cases = [
+            (
+                vec![m("/a", &["bind", "suid"])],
+                "mounts[0]: mount option lifts a mandatory restriction",
+            ),
+            (
+                vec![m("/dev/x", &["bind"])],
+                "mounts[0]: bind mount destination is reserved (/proc, /sys or /dev)",
+            ),
+            (
+                vec![m("/a", &["bind"]), m("/a/b", &["bind"])],
+                "mounts[1]: nested bind mount destinations",
+            ),
+        ];
+        for (mounts, message) in cases {
+            let err = base.clone().with_cdi_mounts(mounts).expect_err(message);
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{message}");
+            assert_eq!(err.message(), message);
+        }
+        assert_eq!(
+            OciMount::bind("/a/../..", std::path::Path::new("/x"), Vec::new())
+                .expect_err("destination")
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    /// GPU-2・SEC-1: bind 以外(`BindMountSet` が読み飛ばす sysfs を含む)の CDI の mounts は `Unimplemented` で拒否する。
+    #[test]
+    fn gpu2_with_cdi_mounts_rejects_non_bind_kinds() {
+        let config = crate::oci_runtime::config::parse_config_bytes(
+            serde_json::json!({
+                "ociVersion": "1.2.0",
+                "root": {"path": "rootfs"},
+                "mounts": [
+                    {"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["ro"]},
+                    {"destination": "/t", "type": "tmpfs", "source": "tmpfs", "options": []},
+                ],
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .expect("config");
+        let base = LaunchOptions::try_default().expect("default");
+        for m in config.mounts() {
+            let err = base
+                .clone()
+                .with_cdi_mounts(vec![m.clone()])
+                .expect_err("non-bind is rejected");
+            assert_eq!(err.code(), ErrorCode::Unimplemented);
+            assert_eq!(
+                err.message(),
+                "CDI mounts other than bind are not supported"
+            );
+        }
+    }
 
     /// NET-6: network の既定は `FromConfig`、`with_network` で往復し、`Debug` に出る。
     #[test]

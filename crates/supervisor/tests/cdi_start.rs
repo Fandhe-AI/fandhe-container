@@ -7,6 +7,10 @@
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
+// 子の待ちを期限つきにする（REPAIR-5）。
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
 use fandhe_container_core::audit_log::{AuditLayer, AuditRecord, AuditSink};
 use fandhe_container_core::cgroups::{
     CgroupLimitPlan, DeviceAccess, DevicePolicyMode, DeviceRule, DeviceType,
@@ -281,6 +285,132 @@ fn gpu2_sec5_5573_pre_pivot_hook_prepares_the_work_dir() {
             "work_dir is not a trusted directory"
         )
     );
+}
+
+/// `NODES_ONLY` に createContainer hook を足した計画。`hooks` は YAML の flow 形式の 1 件ずつ。
+fn hooked_plan(hooks: &[String]) -> CdiStartPlan {
+    let spec = format!("{NODES_ONLY}      hooks: [{}]\n", hooks.join(", "));
+    CdiStartPlan::from_edits(&edits(&spec)).unwrap()
+}
+
+fn hook(path: &str, args: &[&str]) -> String {
+    format!("{{hookName: createContainer, path: {path}, args: {args:?}}}")
+}
+
+/// GPU-2・SEC-5・#5573: pivot 前の処理は rootfs の段（自己 bind・proc・pivot 前）を確かめてから hook を走らせる。
+/// 段が整っていなければ gpu の固定文言のまま断り、hook を 1 件も走らせない（root 不要）。
+#[test]
+fn gpu2_sec5_5573_pre_pivot_hook_refuses_an_unprepared_stage() {
+    let scratch = scratch_root::ScratchDir::new("fc-sup-cdi-hookstage", Duration::from_secs(10));
+    let marker = scratch.path().join("ran");
+    let marker = marker.to_str().unwrap();
+    let plan = hooked_plan(&[hook("/usr/bin/touch", &["touch", marker])]);
+    let id = ContainerId::new("c1").unwrap();
+    let runner = plan
+        .pre_pivot_hook(&id, scratch.path(), None)
+        .unwrap()
+        .expect("hooks give a pre-pivot hook");
+    let rootfs = scratch.path().join("rootfs");
+    std::fs::create_dir(&rootfs).unwrap();
+    let cases = [
+        (
+            rootfs.as_path(),
+            ErrorCode::FailedPrecondition,
+            "rootfs is not self-bind mounted",
+        ),
+        (
+            Path::new("/"),
+            ErrorCode::FailedPrecondition,
+            "rootfs is the host root (already pivoted or not separated)",
+        ),
+        (
+            Path::new("relative/rootfs"),
+            ErrorCode::InvalidArgument,
+            "rootfs must be an existing absolute path",
+        ),
+    ];
+    for (path, code, message) in cases {
+        let err = runner.run(path).unwrap_err();
+        assert_eq!((err.code(), err.message()), (code, message), "{path:?}");
+    }
+    assert!(!Path::new(marker).exists(), "no hook may run");
+}
+
+/// GPU-2・SEC-5・#5573: 自己 bind と `<rootfs>/proc` を組んだ pivot 前の段で、hook が spec の順に実際に走り、stdin の
+/// state にコンテナ ID とホストから見た pid が載る。失敗した hook の後は走らせず、gpu の分類と固定文言を返す。
+///
+/// 失敗を返した後に pivot へ進まないことは core の CDI-H（`production_launcher`）が照合する。
+/// 実行ファイルと作業ディレクトリの信頼の検査がホストの所有者を見るため root で走らせる（`unshare --mount` の下）。
+/// 実行: `docs/verification/real-machine-tests.md` の `cdi_start` の root 前提試験。
+#[test]
+#[ignore = "requires root and mount(8) / unshare(1). GPU-2"]
+fn gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage() {
+    const INNER: &str = "FANDHE_SUP_CDI_HOOK_INNER";
+    const NAME: &str = "gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage";
+    let Some(t) = std::env::var_os(INNER) else {
+        let scratch = scratch_root::ScratchDir::new("fc-sup-cdi-hookrun", Duration::from_secs(60));
+        let st = reap::run_within(
+            std::process::Command::new("unshare")
+                .args(["--mount", "--propagation", "private", "--"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--ignored", "--nocapture"])
+                .env(INNER, scratch.path()),
+            reap::reap_within(),
+        )
+        .unwrap_or_else(|e| panic!("inner: {e}"));
+        assert!(st.success(), "inner failed: {st}");
+        return;
+    };
+    let t = Path::new(&t);
+    let rootfs = t.join("rootfs");
+    std::fs::create_dir_all(rootfs.join("proc")).unwrap();
+    let r = rootfs.to_str().unwrap();
+    for args in [
+        vec!["--bind", r, r],
+        vec!["-t", "proc", "proc", &format!("{r}/proc")],
+    ] {
+        let st = reap::run_within(
+            std::process::Command::new("mount").args(&args),
+            reap::reap_within(),
+        )
+        .unwrap();
+        assert!(st.success(), "mount {args:?}: {st}");
+    }
+    let id = ContainerId::new("c1").unwrap();
+    let path = |name: &str| t.join(name).to_str().unwrap().to_string();
+    let (state, second, after) = (path("state.json"), path("second"), path("after"));
+
+    let ok = hooked_plan(&[
+        hook("/usr/bin/tee", &["tee", &state]),
+        hook("/usr/bin/touch", &["touch", &second]),
+    ]);
+    let runner = ok.pre_pivot_hook(&id, t, None).unwrap().unwrap();
+    runner.run(&rootfs).unwrap();
+    let got = std::fs::read_to_string(&state).unwrap();
+    let pid = std::process::id();
+    assert!(
+        got.contains(&format!(
+            "\"id\":\"c1\",\"status\":\"creating\",\"pid\":{pid},"
+        )),
+        "{got}"
+    );
+    assert!(Path::new(&second).exists(), "the second hook must run");
+
+    let failing = hooked_plan(&[
+        hook("/usr/bin/false", &["false"]),
+        hook("/usr/bin/touch", &["touch", &after]),
+    ]);
+    let runner = failing.pre_pivot_hook(&id, t, None).unwrap().unwrap();
+    let err = runner.run(&rootfs).unwrap_err();
+    assert_eq!(
+        (err.code(), err.message()),
+        (ErrorCode::FailedPrecondition, "hook exited with failure")
+    );
+    assert!(
+        !Path::new(&after).exists(),
+        "no hook may run after a failure"
+    );
+    println!("{NAME}: ok");
 }
 
 /// GPU-2・SEC-1・#5573: CDI の mounts は core の bind（`nosuid`・`nodev` は常に付く）として起動オプションに載る。

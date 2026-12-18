@@ -127,8 +127,8 @@ mod linux {
         AttachableNamespaces, ContainerImage, ContainerImageRefs, ImageManifestDigest,
         ImageRefGeneration, ImageRefRegistration, ImageRefRelease, LaunchIpcMode,
         LaunchNetworkMode, LaunchOptions, LaunchStdinMode, NetnsAttachHook, PodShmSource,
-        ProcessExit, ProcessLauncher, ProductionLauncher, StartTimeouts, SubordinateIdSource,
-        create, create_with_image, start,
+        PrePivotHook, ProcessExit, ProcessLauncher, ProductionLauncher, StartTimeouts,
+        SubordinateIdSource, create, create_with_image, start,
     };
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::tmpfs::{TmpfsMountSet, TmpfsMountSpec};
@@ -1396,6 +1396,7 @@ mod linux {
         scenario_y_readonly_root(&env, tag);
         scenario_cdi_device_node(&env, tag);
         scenario_cdi_mount(&env, tag);
+        scenario_cdi_pre_pivot_hook(&env, tag);
         scenario_ov_rootfs_overlay(&env, tag);
         scenario_n_network_loopback(&env, tag, false);
         scenario_z_network_host_netns_sync(&env, tag);
@@ -2644,6 +2645,116 @@ mod linux {
         assert!(
             eventually(|| children_of_self().is_empty()),
             "no child may remain after terminate"
+        );
+    }
+
+    /// シナリオ CDI-H の試験用 hook。`Mark` は init が見た rootfs に印を書き、`Fail` は失敗を返し、`Hang` は戻らない。
+    enum TestHook {
+        Mark,
+        Fail,
+        Hang,
+    }
+
+    impl PrePivotHook for TestHook {
+        fn run(&self, rootfs: &Path) -> Result<(), TraitError> {
+            match self {
+                Self::Mark => {
+                    std::fs::write(rootfs.join("cdi-hook-ran"), std::process::id().to_string())
+                        .map_err(|_| TraitError::new(ErrorCode::Internal, "mark failed"))
+                }
+                Self::Fail => Err(TraitError::new(
+                    ErrorCode::FailedPrecondition,
+                    "hook said no",
+                )),
+                Self::Hang => loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                },
+            }
+        }
+    }
+
+    /// シナリオ CDI-H（GPU-2・SEC-5・REPAIR-5・#5573）: builder で注入した pivot 前の hook が本番 launcher の rootless start で
+    /// コンテナの子（launch の親と別の pid）として rootfs を見て走ること、失敗は段 `cdi_hooks` の固定文言と `code` で返って
+    /// 子が残らないこと、戻らない hook は launch の期限で `Timeout` になり子が残らないことを照合する。
+    fn scenario_cdi_pre_pivot_hook(env: &Env, tag: u32) {
+        let launcher_with = |hook: TestHook| -> Arc<dyn ProcessLauncher> {
+            Arc::new(
+                ProductionLauncher::builder()
+                    .privilege(IsolationPrivilege::RootlessSingleId)
+                    .audit_sink(Arc::new(MemSink(std::sync::Mutex::new(Vec::new()))))
+                    .pre_pivot_hook(Arc::new(hook))
+                    .build()
+                    .expect("build launcher with a pre-pivot hook"),
+            )
+        };
+        let run = |name: &str, hook: TestHook, timeouts: &StartTimeouts| {
+            let bundle = Bundle::new(name);
+            let ld = make_rootfs(&bundle.rootfs(), true);
+            write_config(&bundle, &ld, &[], json!([]));
+            let id = ContainerId::new(format!("pl{name}{tag}")).expect("id");
+            do_create(env, &bundle, &id);
+            wait_single_thread();
+            let launcher = launcher_with(hook);
+            let started = start(
+                &env.store,
+                &env.recorder,
+                &launcher,
+                &StartRequest::new(id.clone()),
+                timeouts,
+            );
+            (bundle, id, started)
+        };
+
+        let (bundle, _id, started) = run("cdih", TestHook::Mark, &timeouts());
+        let started =
+            started.unwrap_or_else(|e| panic!("start failed: {:?} {}", e.code(), e.message()));
+        let mark = std::fs::read_to_string(bundle.rootfs().join("cdi-hook-ran"));
+        let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let pid = mark.as_deref().expect("the hook must mark the rootfs");
+            assert_ne!(
+                pid,
+                std::process::id().to_string(),
+                "the hook must run in the container child"
+            );
+        }));
+        finish_started(started, verified);
+
+        let (_b, id, started) = run("cdihf", TestHook::Fail, &timeouts());
+        let Err(err) = started else {
+            panic!("a failing hook must refuse the start")
+        };
+        assert_eq!(
+            err.code(),
+            ErrorCode::FailedPrecondition,
+            "{}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("pre-pivot step 'cdi_hooks' failed")
+                && !err.message().contains("hook said no"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(state_of(&env.store, &id), ContainerState::Created);
+        assert!(
+            eventually(|| children_of_self().is_empty()),
+            "no child may remain after a failed hook"
+        );
+
+        let short = StartTimeouts::new(Duration::from_secs(2), timeout(), timeout())
+            .expect("short launch timeout");
+        let (_b, id, started) = run("cdihh", TestHook::Hang, &short);
+        let Err(err) = started else {
+            panic!("a hanging hook must time out")
+        };
+        assert_eq!(err.code(), ErrorCode::Timeout, "{}", err.message());
+        assert_eq!(state_of(&env.store, &id), ContainerState::Created);
+        assert!(
+            eventually(|| children_of_self().is_empty()),
+            "no child may remain after a hung hook"
+        );
+        println!(
+            "production_launcher: pre-pivot hook ran in the child, failure and hang were refused (scenario=CDI-H)"
         );
     }
 

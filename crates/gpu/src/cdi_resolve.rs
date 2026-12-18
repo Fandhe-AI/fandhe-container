@@ -19,6 +19,7 @@ use crate::cdi_edits::{
     AggregatedEdits, CdiDeviceRequest, aggregate_container_edits_across_specs,
     validate_request_limits,
 };
+use crate::cdi_paths::{PathLayouts, normalize_cdi_spec_paths};
 use crate::cdi_spec::{
     CdiSpec, CdiSpecError, CdiSpecErrorCode, CdiSpecReadRecorder, NoopRecorder,
     is_valid_device_name, is_valid_kind, read_cdi_spec_file_with_recorder,
@@ -39,6 +40,15 @@ pub struct ResolvedCdiDevices {
 }
 
 impl ResolvedCdiDevices {
+    /// 解決した spec のパスを usr-merge で正規化する（`cdi_paths::normalize_cdi_spec_paths`。GPU-1）。
+    ///
+    /// [`Self::aggregate`] の前に呼ぶ（重複の畳み込みと衝突の検出を正規化後のパスで働かせる）。
+    pub fn normalize_paths(&mut self, layouts: &PathLayouts) {
+        for spec in &mut self.specs {
+            normalize_cdi_spec_paths(spec, layouts);
+        }
+    }
+
     /// 要求順に edits を集計する（`cdi_edits::aggregate_container_edits_across_specs`）。
     pub fn aggregate(&self) -> Result<AggregatedEdits, CdiSpecError> {
         let mut requests = Vec::with_capacity(self.picks.len());
@@ -314,6 +324,34 @@ mod tests {
         assert_eq!(
             *rec.0.lock().unwrap(),
             [Some(CdiSpecErrorCode::InvalidArgument), None]
+        );
+    }
+
+    /// GPU-1・GPU-2・#5573: 集計の前の正規化は `hostPath` をホスト、`containerPath` をコンテナのレイアウトで書き換える。
+    #[test]
+    fn gpu2_5573_normalize_paths_uses_host_and_container_layouts() {
+        use crate::cdi_paths::UsrMergeLayout;
+        let root = crate::test_root::test_root("fandhe-cdi-resolve", "usr-merge");
+        let spec = "cdiVersion: '0.5.0'\nkind: nvidia.com/gpu\ndevices:\n\
+            - name: '0'\n  containerEdits:\n    mounts:\n\
+            \x20     - {hostPath: /lib/libx.so, containerPath: /lib/libx.so, options: [ro, bind]}\n";
+        let d = spec_dir(&root, "etc", &[("n.yaml", spec)]);
+        let paths = |layouts: PathLayouts| {
+            let mut r =
+                resolve_in(&[&d], &["nvidia.com/gpu=0"], my_uid(&root), &NoopRecorder).unwrap();
+            r.normalize_paths(&layouts);
+            let edits = r.aggregate().unwrap();
+            let m = edits.mounts().first().unwrap();
+            (m.host_path.clone(), m.container_path.clone())
+        };
+        let (merged, split) = (UsrMergeLayout::merged(), UsrMergeLayout::split());
+        assert_eq!(
+            paths(PathLayouts::new(merged, split)),
+            ("/usr/lib/libx.so".to_owned(), "/lib/libx.so".to_owned())
+        );
+        assert_eq!(
+            paths(PathLayouts::new(split, merged)),
+            ("/lib/libx.so".to_owned(), "/usr/lib/libx.so".to_owned())
         );
     }
 

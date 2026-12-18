@@ -3290,6 +3290,10 @@ mod linux {
             // CDI は mkdir の前に解決する（未知の名前・未対応の edits・記録との食い違いで止まっても後始末が要らない）。
             self.cdi = crate::cdi_start::CdiStartPlan::resolve_for_start(
                 &self.container_options,
+                observed.bundle(),
+                self.rejection_audit
+                    .as_ref()
+                    .map(|s| (observed.status().id(), s.as_ref())),
                 &recorder,
             )?;
             let mut plan = CgroupLimitPlan::for_privilege(privilege);

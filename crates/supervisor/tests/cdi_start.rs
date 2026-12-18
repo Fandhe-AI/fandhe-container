@@ -4,17 +4,30 @@
 //! spec ディレクトリの走査（root 所有が前提）は gpu の `cdi_resolve` の試験が受け持つ。Linux のみ。
 #![cfg(target_os = "linux")]
 
+#[path = "../../core/tests/support/scratch_root.rs"]
+mod scratch_root;
+
+use fandhe_container_core::audit_log::{AuditLayer, AuditRecord, AuditSink};
 use fandhe_container_core::cgroups::{
     CgroupLimitPlan, DeviceAccess, DevicePolicyMode, DeviceRule, DeviceType,
 };
 use fandhe_container_core::exec::DevptsGidSource;
 use fandhe_container_core::observability::{OpName, OpRecorder};
-use fandhe_container_core::oci_runtime::LaunchOptions;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use fandhe_container_core::oci_runtime::{LaunchOptions, OciMount};
 use fandhe_container_core::rootless::single_id_mapping;
-use fandhe_container_core::traits::ErrorCode;
+use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 use fandhe_container_gpu::cdi_edits::{AggregatedEdits, aggregate_container_edits};
+use fandhe_container_gpu::cdi_paths::{PathLayouts, UsrMergeLayout, UsrMergedDir};
 use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
-use fandhe_container_supervisor::cdi_start::{CDI_PLAN_OP, CDI_SPEC_READ_OP, CdiStartPlan};
+use fandhe_container_supervisor::cdi_start::{
+    CDI_PLAN_OP, CDI_SPEC_READ_OP, CdiStartPlan, usr_merge_layouts,
+    usr_merge_layouts_with_swap_for_test,
+};
 use fandhe_container_supervisor::container_options::ContainerOptions;
 
 /// `deviceNodes` だけの spec（type・major・minor・fileMode を全部書くので、ホストの `lstat` を使わない）。
@@ -54,12 +67,11 @@ fn gpu4_2774_device_nodes_become_cgroup_plan_rules() {
     assert_eq!(cgroup.resources, None);
 }
 
-/// GPU-1・REPAIR-3・A09・#2774: まだ適用しない edits（mounts・hooks・additionalGids・intelRdt）を含む要求は
+/// GPU-1・REPAIR-3・A09・#2774: まだ適用しない edits（hooks・additionalGids・intelRdt）を含む要求は
 /// `Unimplemented` で拒否する（hooks を黙って落とさない）。`message` は固定文言で名前・パスを含まない。
 #[test]
 fn gpu1_2774_unwired_edits_are_rejected() {
     let extras = [
-        "      mounts: [{hostPath: /usr/lib/libgpu.so, containerPath: /usr/lib/libgpu.so}]",
         "      hooks: [{hookName: createContainer, path: /usr/bin/gpu-hook}]",
         "      hooks: [{hookName: startContainer, path: /usr/bin/gpu-hook, args: [gpu-hook, x]}]",
         "      additionalGids: [44]",
@@ -71,10 +83,192 @@ fn gpu1_2774_unwired_edits_are_rejected() {
         assert_eq!(err.code(), ErrorCode::Unimplemented, "{extra}");
         assert_eq!(
             err.message(),
-            "CDI mounts, hooks, additionalGids and intelRdt are not applied yet"
+            "CDI hooks, additionalGids and intelRdt are not applied yet"
         );
         assert!(!err.message().contains('/'), "{}", err.message());
     }
+}
+
+/// GPU-2・SEC-1・#5573: CDI の mounts は core の bind（`nosuid`・`nodev` は常に付く）として起動オプションに載る。
+#[test]
+fn gpu2_sec1_5573_mounts_reach_launch_options_as_binds() {
+    let spec = format!(
+        "{CHAR_NODES}      mounts:\n\
+         \x20       - {{hostPath: /usr/lib/libgpu.so, containerPath: /usr/lib/libgpu.so, options: [ro, bind, noexec]}}\n\
+         \x20       - {{hostPath: /opt/gpu, containerPath: /opt/gpu, options: [rbind, rslave]}}\n"
+    );
+    let plan = CdiStartPlan::from_edits(&edits(&spec)).unwrap();
+    let opts = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let expected = vec![
+        OciMount::bind(
+            "/usr/lib/libgpu.so",
+            Path::new("/usr/lib/libgpu.so"),
+            opts(&["bind", "ro", "nosuid", "nodev", "noexec", "private"]),
+        )
+        .unwrap(),
+        OciMount::bind(
+            "/opt/gpu",
+            Path::new("/opt/gpu"),
+            opts(&["rbind", "rw", "nosuid", "nodev", "exec", "rslave"]),
+        )
+        .unwrap(),
+    ];
+    assert_eq!(plan.mounts(), expected.as_slice());
+    let applied = apply_rootless(&spec).unwrap();
+    assert_eq!(applied.cdi_mounts(), expected.as_slice());
+}
+
+/// GPU-2・SEC-1・A09・#5573: 受けられない mounts は gpu・core の分類と固定文言で拒否する（パスを含まない）。
+#[test]
+fn gpu2_sec1_5573_invalid_mounts_are_rejected() {
+    let cases = [
+        (
+            "{hostPath: /dev/x, containerPath: /x, type: tmpfs}",
+            ErrorCode::Unimplemented,
+            "CDI mount type is not supported",
+        ),
+        (
+            "{hostPath: /x, containerPath: /x, options: [bind, suid]}",
+            ErrorCode::InvalidArgument,
+            "CDI mount option lifts a restriction",
+        ),
+        (
+            "{hostPath: /x, containerPath: /dev/x, options: [bind]}",
+            ErrorCode::InvalidArgument,
+            "CDI mount containerPath must not be under /proc, /sys or /dev",
+        ),
+    ];
+    for (m, code, message) in cases {
+        let spec = format!("{NODES_ONLY}      mounts: [{m}]\n");
+        let err = CdiStartPlan::from_edits(&edits(&spec)).unwrap_err();
+        assert_eq!((err.code(), err.message()), (code, message), "{m}");
+    }
+    // 宛先の入れ子は core の `BindMountSet` が起動オプションの段で拒否する。
+    let nested = format!(
+        "{CHAR_NODES}      mounts: [{{hostPath: /a, containerPath: /opt/a, options: [bind]}}, \
+         {{hostPath: /b, containerPath: /opt/a/b, options: [bind]}}]\n"
+    );
+    let err = apply_rootless(&nested).unwrap_err();
+    assert_eq!(
+        (err.code(), err.message()),
+        (
+            ErrorCode::InvalidArgument,
+            "mounts[1]: nested bind mount destinations"
+        )
+    );
+}
+
+/// GPU-1・GPU-2・#5573: usr-merge はホスト側を `host_root`、コンテナ側を bundle の `root.path` で別々に検出する。
+#[test]
+fn gpu2_5573_usr_merge_layouts_detect_host_and_bundle_rootfs() {
+    let scratch = scratch_root::ScratchDir::new("fc-sup-cdi-usrmerge", Duration::from_secs(10));
+    let host = scratch.path().join("host");
+    let bundle = scratch.path().join("bundle");
+    let rootfs = bundle.join("rootfs");
+    std::fs::create_dir_all(host.join("usr/lib")).unwrap();
+    std::fs::create_dir_all(rootfs.join("usr/sbin")).unwrap();
+    std::fs::create_dir(host.join("bin")).unwrap();
+    symlink("usr/lib", host.join("lib")).unwrap();
+    symlink("/usr/sbin", rootfs.join("sbin")).unwrap();
+    symlink("usr/other", rootfs.join("lib")).unwrap();
+    std::fs::write(
+        bundle.join("config.json"),
+        br#"{"ociVersion":"1.2.0","root":{"path":"rootfs"}}"#,
+    )
+    .unwrap();
+    let layouts = usr_merge_layouts(&host, &bundle, None).unwrap();
+    let expected = PathLayouts::new(
+        UsrMergeLayout::split().with(UsrMergedDir::Lib),
+        UsrMergeLayout::split().with(UsrMergedDir::Sbin),
+    );
+    assert_eq!(layouts, expected);
+    // rootfs が symlink なら core の固定と同じく拒否する（パスを含まない固定文言）。
+    std::fs::rename(&rootfs, bundle.join("real")).unwrap();
+    symlink("real", &rootfs).unwrap();
+    let err = usr_merge_layouts(&host, &bundle, None).unwrap_err();
+    assert!(!err.message().contains("bundle"), "{}", err.message());
+    assert_ne!(err.code(), ErrorCode::Internal);
+}
+
+/// メモリ上の監査の記録先。`fail` なら記録に失敗する。
+struct VecSink {
+    records: Mutex<Vec<AuditRecord>>,
+    fail: bool,
+}
+
+impl AuditSink for VecSink {
+    fn record(&self, record: &AuditRecord) -> Result<(), TraitError> {
+        if self.fail {
+            return Err(TraitError::new(ErrorCode::Internal, "sink failed"));
+        }
+        self.records.lock().unwrap().push(record.clone());
+        Ok(())
+    }
+}
+
+/// SEC-4・GPU-2・#5573: 検証後に rootfs を差し替えると、usr-merge の検出の固定で拒否し、層 `mount`・理由コードつき・
+/// コンテナ ID つきの 1 件を記録する。記録の失敗でも同じ拒否を返す。監査先が無ければ記録せず同じ拒否。
+#[test]
+fn sec4_5573_rootfs_swap_after_validation_is_audited_before_rejection() {
+    let scratch = scratch_root::ScratchDir::new("fc-sup-cdi-pinaudit", Duration::from_secs(10));
+    let host = scratch.path().join("host");
+    std::fs::create_dir(&host).unwrap();
+    let id = ContainerId::new("c1").unwrap();
+    for (name, to_symlink, reason) in [
+        ("symlink", true, "path_symlink_or_not_directory"),
+        ("missing", false, "path_missing"),
+    ] {
+        for fail in [false, true] {
+            let bundle = scratch.path().join(format!("{name}-{fail}"));
+            std::fs::create_dir_all(bundle.join("rootfs")).unwrap();
+            std::fs::write(
+                bundle.join("config.json"),
+                br#"{"ociVersion":"1.2.0","root":{"path":"rootfs"}}"#,
+            )
+            .unwrap();
+            let swap = || {
+                std::fs::remove_dir(bundle.join("rootfs")).unwrap();
+                if to_symlink {
+                    symlink("/", bundle.join("rootfs")).unwrap();
+                }
+            };
+            let sink = VecSink {
+                records: Mutex::new(Vec::new()),
+                fail,
+            };
+            let err =
+                usr_merge_layouts_with_swap_for_test(&host, &bundle, Some((&id, &sink)), swap)
+                    .unwrap_err();
+            assert_eq!(
+                (err.code(), err.message()),
+                (
+                    ErrorCode::PermissionDenied,
+                    "rootfs changed after validation"
+                ),
+                "{reason}"
+            );
+            let recs = sink.records.lock().unwrap().clone();
+            assert_eq!(recs.len(), usize::from(!fail), "{reason}");
+            if let Some(rec) = recs.first() {
+                assert_eq!(rec.layer(), AuditLayer::Mount);
+                assert_eq!(rec.reason().map(|r| r.as_str()), Some(reason));
+                assert_eq!(rec.path(), None);
+                assert_eq!(rec.container_id().map(|c| c.as_str()), Some("c1"));
+            }
+        }
+    }
+    let bundle = scratch.path().join("no-audit");
+    std::fs::create_dir_all(bundle.join("rootfs")).unwrap();
+    std::fs::write(
+        bundle.join("config.json"),
+        br#"{"ociVersion":"1.2.0","root":{"path":"rootfs"}}"#,
+    )
+    .unwrap();
+    let err = usr_merge_layouts_with_swap_for_test(&host, &bundle, None, || {
+        std::fs::remove_dir(bundle.join("rootfs")).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(err.message(), "rootfs changed after validation");
 }
 
 /// GPU-2・SUP-12・#2774: CDI の env は `process.env` を上書きし、同じキーの `--env` がさらに上書きする
@@ -292,7 +486,10 @@ fn gpu2_sup12_2774_recorded_env_must_match() {
 #[test]
 fn gpu2_sup12_2774_start_without_names_reads_no_spec() {
     let recorder = OpRecorder::new();
-    let none = CdiStartPlan::resolve_for_start(&ContainerOptions::default(), &recorder);
+    // bundle も読まない（無いパスでも `None`）。
+    let missing = Path::new("/nonexistent-fandhe-bundle");
+    let none =
+        CdiStartPlan::resolve_for_start(&ContainerOptions::default(), missing, None, &recorder);
     assert_eq!(none.expect("no names"), None);
     for op in [CDI_PLAN_OP, CDI_SPEC_READ_OP] {
         assert_eq!(

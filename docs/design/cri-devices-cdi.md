@@ -16,7 +16,7 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 - plugin-cri: create が予約注釈の名前を解決し、起動オプション文書へ `cdi-device`・`cdi-env`・世代を書く（`cdi_options.rs`）。
   ID 単位のロックを core の create が終わるまで持ち、失敗したら書いた文書を消す。解決・書き込みに失敗したら core の create に入らない
 - core: `linux.devices` は `UnappliedField::LinuxDevices`、`linux.resources.devices` は `UnappliedField::LinuxResourcesDevices` として create / start が拒否する。`exec/devices.rs` が作るのは OCI 既定の 6 デバイスだけ。`DeviceAllowList`（`cgroups/device.rs`）は封印され、公開の構築は固定表の `oci_default()` だけ（外部入力から major / minor を受ける経路は設計上作らない）
-- gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路へ配線したのは名前の解決・`deviceNodes`（rootless）・env まで（下の「配線の現状」。mounts・hooks は #5573）
+- gpu: CDI spec の解析・集計・usr-merge 正規化（TASK-126）、適用の部品（TASK-127・128・129・131）、名前（`vendor/class=name`）から spec を引く解決と `/etc/cdi`・`/var/run/cdi` の走査・所有者の検査（`cdi_resolve`）は実装済み。起動の経路へ配線したのは名前の解決・`deviceNodes`（rootless）・env・mounts まで（下の「配線の現状」。hooks は #5573）
 - 試験: `crates/cri/tests/bundle_spec.rs` の `cri2_gpu1_devices_are_rejected_with_fixed_message`・`gpu2_cri2_cdi_devices_are_validated_at_the_entry`、
   `crates/plugin-cri/tests/stale_cleanup.rs` の `gpu2_*`
 
@@ -48,7 +48,12 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 配線の現状（#2774）:
 
 - 済み: supervisor の `cdi_start` が名前を解決し、`deviceNodes` の cgroup の追加規則を core の `CgroupLimitPlan` へ載せる。
-  未対応の edits（mounts・hooks・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
+  未対応の edits（hooks・`additionalGids`・`intelRdt`）を含む要求は `Unimplemented` で拒否する
+- 済み: mounts（#5573）。`cdi_start` が gpu の `cdi_bind_mounts` で bind に写し、core の `LaunchOptions::with_cdi_mounts` へ載せる
+  （start が `mounts[]` の後ろへ足し、config の bind と同じ検査で受ける）。集計の前に usr-merge を正規化する。`hostPath` は
+  ホストの `/`、`containerPath` は bundle の `root.path`（core の start と同じ固定の fd 越し）で検出する（`usr_merge_layouts`）。
+  残余: `--rootfs-overlay` の rootfs は start がコンテナの namespace で組むため検出の時点では空で split になり、usr-merge の
+  イメージで `/lib/...` の `containerPath` は core が symlink として拒否する（安全側。起動できない）
 - 済み: env。`CdiStartPlan::apply_to_launch_options` が core の `LaunchOptions::with_cdi_env` へ載せ、`merged_env` が
   config.json の `process.env` → CDI の env → 利用者の `--env` の順に重ねる（同じキーは後が勝つ）。理由: CDI の env は
   デバイスの既定値で、上流の CDI も `process.env` の上に重ねる。利用者が明示した値はデバイスの既定より優先する（Docker の
@@ -69,7 +74,7 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   tmpfs・注入・pid の TARGET を決めた後に起動オプションへ載せる。解決し直した env が記録と違えば `FailedPrecondition`
   （spec が create の後に書き換わったとき、launch と exec の env を食い違わせない）
 - 済み: 文書の書き手（CRI の `cdi_devices`。上の「現状」の plugin-cri）
-- 後続: mounts・hooks（#5573）、seccomp・`/proc` の Landlock の規則（#557）。CRI の `devices[]`（#5566）と CLI の `--device`（#5567）は GPU-9 の確定待ち
+- 後続: hooks（#5573）、seccomp・`/proc` の Landlock の規則（#557）。CRI の `devices[]`（#5566）と CLI の `--device`（#5567）は GPU-9 の確定待ち
 - 前提: 本番の start は rootless だけ（#2241）。rootless では device cgroup を付けず（`NotApplied(Rootless)`）、
   user namespace の中の `mknod` は `EPERM` になる。ノードはホストのノードの bind で供給する
   （[cdi-rootless-device-nodes.md](cdi-rootless-device-nodes.md)。2026-12-17 オーナー承認済み・#3000）

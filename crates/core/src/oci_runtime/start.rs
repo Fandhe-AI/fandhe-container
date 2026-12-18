@@ -480,6 +480,16 @@ pub struct ClaimedStart {
 }
 
 impl ClaimedStart {
+    /// pod の pid namespace を共有する起動（[`LaunchSpec::shares_pod_pid_namespace`]）なら、記録済みの cgroup の配置。
+    ///
+    /// 共有では init を回収しても子孫が cgroup に残り得る。呼び出し元は launch の前に控え、失敗の後始末で
+    /// この配置だけを kill-all する（CRI-2・CORE-2・CORE-4）。共有しない・配置の記録が無いなら `None`。
+    pub fn shared_pid_cgroup(&self) -> Option<&crate::traits::CgroupPlacement> {
+        self.claimed
+            .cgroup()
+            .filter(|_| self.spec.shares_pod_pid_namespace())
+    }
+
     /// launch せずに予約を Created へ戻す。戻せなければ `Internal`（予約は残り、回復が要る）。
     pub fn release(self, store: &dyn StateStore) -> Result<(), OciRuntimeError> {
         let Self {

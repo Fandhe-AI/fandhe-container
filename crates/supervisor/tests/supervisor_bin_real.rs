@@ -1,7 +1,7 @@
 //! supervisor の bin から core の本番 launcher を経て `monitor` まで通す実機シナリオ
 //! （TASK-157 追補・#1819・SUP-1・SUP-3・SUP-7・CORE-1・CORE-2・CORE-3・CORE-5・SEC-1・REPAIR-3・REPAIR-12）。
 //!
-//! `harness = false` の単一 `main` で、同じ実行ファイルが 3 つの役を持つ。
+//! `harness = false` の単一 `main` で、同じ実行ファイルが 4 つの役を持つ。
 //! - 親（既定）: `-- --ignored` のときだけ実機シナリオを動かす（それ以外は案内を出して成功。既定のテスト集合に
 //!   実機前提を混ぜないため）。
 //! - コンテナ内のプローブ（`--container-probe`）: 禁止 syscall（`kcmp`）を 1 回呼んで `KCMP_ERRNO=<errno>` と `READY` を出し、約 2 秒待って
@@ -10,6 +10,8 @@
 //! - delete の補助役（`--delete-helper --root <root> <id>`）: `systemd-run --user --scope` の委譲 cgroup の中で本番の
 //!   `DelegatedCgroup::detect()` を remover にして core の `delete` を呼び、`DELETE_RESULT <OK|コード>` を 1 行出す
 //!   （端末のセッション scope は root 所有で検出に失敗するため、試験プロセス自身では delete できない）。
+//! - 失敗する start の役（`--hook-start --root <root> --orphan-token <値> <id>`）: 同じ包み込みの中で supervisor の `run_start` を、
+//!   init の pivot 前に子を起動して戻らない処理と短い launch の期限で呼ぶ（シナリオ M。`hook_start` の doc）。
 //!
 //! # シナリオ（各シナリオの照合は各関数の doc）
 //! - A: 正常起動 → 監視 → 記録。uid_map・gid_map の選択規則と seccomp の通知経路（SEC-4）も照合する
@@ -26,6 +28,7 @@
 //! - J: `--init` の下の restart ポリシーの適用（SUP-9・SUP-8・SUP-3・#518）
 //! - K: supervisor の SIGKILL で孤児になったコンテナの継続と、`terminate_orphan` での終了（SUP-8・SUP-5・SUP-9・#515）
 //! - L: 次の supervisor の起動時の走査が孤児を止め、監視中のコンテナは止めない（SUP-8・SUP-9・REPAIR-4・#5510）
+//! - M: pid を共有する起動が launch の期限切れで失敗したときの後始末（CRI-2・SUP-1・CORE-2・CORE-4・REPAIR-5・#5573）
 //!
 //! # 必要環境
 //! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否する。CORE-5）
@@ -99,6 +102,8 @@ fn main() {
         }
     } else if has("--delete-helper") {
         linux::delete_helper();
+    } else if has("--hook-start") {
+        linux::hook_start();
     } else {
         // 前提欠如の分類の自己照合（既定のテスト集合でも常に走る。#2788・REPAIR-12）。
         linux::self_check_precondition();
@@ -149,19 +154,25 @@ mod linux {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use fandhe_container_core::cgroups::DelegatedCgroup;
+    use fandhe_container_core::audit_log::AuditSink;
+    use fandhe_container_core::cgroups::{CgroupName, DelegatedCgroup};
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{
-        KillTimeout, ProcessSignaler, create, delete, exit_code_for, kill,
+        KillTimeout, PrePivotHook, ProcessSignaler, StartTimeouts, create, delete, exit_code_for,
+        kill,
     };
     use fandhe_container_core::traits::{
         Annotations, ContainerId, ContainerState, CreateRequest, DeleteRequest, ErrorCode,
-        ExplicitStop, GetStateRequest, KillRequest, Signal, StateRecord, StateStore,
+        ExplicitStop, GetStateRequest, KillRequest, Signal, StartRequest, StateRecord, StateStore,
+        TraitError,
     };
+    use fandhe_container_supervisor::audit_relay::open_control_audit_relay;
     use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
     use fandhe_container_supervisor::container_options::store::{GENERATION_ANNOTATION, write_new};
     use fandhe_container_supervisor::control::ControlSignaler;
+    use fandhe_container_supervisor::seccomp_notify::{NotifyConfig, SeccompNotifyHub};
     use fandhe_container_supervisor::start_contract::StartReport;
+    use fandhe_container_supervisor::start_entry::{ProductionStartDeps, run_start};
     use fandhe_container_supervisor::state::open_default_store;
     use fandhe_container_supervisor::stream_exec::channel::{
         HelperMessage, StdioSend, recv_from_helper, send_stdio_handover,
@@ -188,6 +199,9 @@ mod linux {
     const SIGTERM_CAUGHT_BIT: u64 = 1 << 14;
     /// ハンドラ登録の待ちの上限（REPAIR-5）。
     const HANDLER_WAIT: Duration = Duration::from_secs(30);
+
+    /// シナリオ M の launch の期限（混んだ runner でも、期限の前に子を見つけられる長さ）。
+    const HOOK_LAUNCH_TIMEOUT: Duration = Duration::from_secs(8);
 
     /// コンテナ内で動く SIGTERM 用プローブ（シナリオ D）。SIGTERM のハンドラ（`_exit(43)` のみ）を登録してから
     /// `READY_TERM` を出し、SIGTERM を待つ（寿命の上限 60 秒を過ぎたら終了コード 8）。`kcmp` は呼ばない（シナリオ A の
@@ -368,6 +382,65 @@ mod linux {
                 std::process::exit(i32::from(e.exit_code().get()));
             }
         }
+    }
+
+    /// init の pivot 前に子を 1 つ起動し、その終了を待って戻らない処理（シナリオ M。#5573 の hook の代わり）。
+    struct HangingHook(String);
+
+    impl PrePivotHook for HangingHook {
+        fn run(&self, _rootfs: &Path) -> Result<(), TraitError> {
+            let failed = |_| TraitError::new(ErrorCode::Internal, "the test hook failed");
+            Command::new("/proc/self/exe")
+                .args(["--container-probe", "--orphan-child", &self.0])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .and_then(|mut child| child.wait())
+                .map(|_| ())
+                .map_err(failed)
+        }
+    }
+
+    /// 失敗する start の役（シナリオ M）。本番の `run_start`・`ProductionStartDeps` に [`HangingHook`] と launch の期限
+    /// `HOOK_LAUNCH_TIMEOUT` を渡し、報告を stdout へ、構造化ログを stderr へ出して、`run_start` の終了コードで終わる。
+    pub fn hook_start() {
+        let args: Vec<String> = std::env::args().collect();
+        let root = args
+            .windows(2)
+            .find(|w| w[0] == "--root")
+            .map(|w| PathBuf::from(&w[1]))
+            .expect("--root");
+        let id = cid(args.last().expect("<id>"));
+        let store: Arc<dyn StateStore> =
+            open_default_store(Some(root.clone())).expect("open the state store");
+        let timeouts = StartTimeouts::new(
+            HOOK_LAUNCH_TIMEOUT,
+            StartTimeouts::DEFAULT_TERMINATE,
+            StartTimeouts::DEFAULT_CONFIRM,
+        )
+        .expect("timeouts");
+        // 監査の記録先と seccomp の応答ハブが無い start は拒否される（SEC-4）。本番の入口と同じ部品を渡す。
+        let relay = open_control_audit_relay(Some(root.clone())).expect("open the audit relay");
+        let helper = relay.pid();
+        let audit: Arc<dyn AuditSink> = Arc::new(relay);
+        let hub = SeccompNotifyHub::new(Arc::clone(&audit), id.clone(), NotifyConfig::default());
+        let deps = ProductionStartDeps::new(root)
+            .with_companions(vec![helper])
+            .with_exit_audit_sink(audit)
+            .with_seccomp_hub(Arc::new(hub))
+            .with_pre_pivot_hook_for_test(Arc::new(HangingHook(orphan_token_arg())));
+        let outcome = run_start(
+            Box::new(deps),
+            &store,
+            &Arc::new(OpRecorder::new()),
+            &StartRequest::new(id),
+            &timeouts,
+            &mut std::io::stdout(),
+        );
+        // 構造化ログは常駐の書き手が出すため、終わる前に書き終わりを待つ。
+        fandhe_container_supervisor::stderr_sink::flush_stderr(Duration::from_secs(5));
+        std::process::exit(outcome.map_or_else(|code| i32::from(code.get()), |_| 0));
     }
 
     /// 拒否される syscall 番号（アーキテクチャごとに別。流用しない）。kcmp は x86_64 = 312 / aarch64 = 272、
@@ -714,12 +787,15 @@ mod linux {
         if let Some(policy) = restart {
             cmd.args(["--restart", policy]);
         }
-        cmd.args(extra);
+        cmd.args(extra).stderr(Stdio::inherit());
+        spawn_reporting(cmd.arg(id))
+    }
+
+    /// 結果の 1 行を stdout に出す `cmd` を起動する（stderr は呼び出し側が決める）。
+    fn spawn_reporting(cmd: &mut Command) -> Supervisor {
         let mut child = cmd
-            .arg(id)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn systemd-run (is `systemd-run --user` available?)");
         let stdout = child.stdout.take().expect("piped stdout");
@@ -824,6 +900,7 @@ mod linux {
         scenario_j_restart_under_init();
         scenario_k_orphan_continues_then_terminates();
         scenario_l_startup_scan_terminates_orphan();
+        scenario_m_pid_shared_failed_start();
         println!(
             "supervisor_bin_real: start reported OK, NSpid ends with 1, monitor recorded Stopped({PROBE_EXIT}), logs captured, seccomp denial recorded once; failed start left no process; restart relaunched on the calling thread with restart_count 1 and both launches captured and audited; SIGTERM via the control channel recorded Stopped({TERM_HANDLER_EXIT}) and the stopped container was deleted; ESC-03 mount denied via the SeccompNotifyHub and recorded once"
         );
@@ -1066,6 +1143,8 @@ mod linux {
             .join(placement.scope().as_str().trim_start_matches('/'));
         let leftover = container_cgroup_leftover(&scope_dir, &id);
         assert!(!leftover, "the container cgroup must be removed");
+        // pid を共有しない起動の後始末は kill-all を通さない（#5573 の対照）。
+        assert_eq!(kill_all_lines(&env, &id), Vec::<String>::new());
         println!("supervisor_bin_real: scenario=B ok code={}", code.as_str());
     }
 
@@ -2323,6 +2402,119 @@ mod linux {
         assert!(no_probe_remains(), "no probe process may remain");
         verify_seccomp_audit(&env, &id, "MOUNT_ERRNO=1", MOUNT_NR, "mount");
         println!("supervisor_bin_real: scenario=E ok pid={pid}");
+    }
+
+    /// シナリオ M: pid を共有する起動が、init の pivot 前の処理が子を起動したまま launch の期限切れで失敗したとき、後始末が
+    /// その子を止めて cgroup を消す（CRI-2・SUP-1・CORE-2・CORE-4・REPAIR-5・#5573）。
+    ///
+    /// - init は pod の PID 1 ではないため、親が init を kill しても子は pod の PID 1 へ付け替わって残る。init は処理の直前に
+    ///   コンテナの cgroup へ入るので、子もその中に居る
+    /// - 報告と終了コードは元の `TIMEOUT` のまま（後始末の失敗の INTERNAL ではない）で、状態は Created へ戻る
+    /// - 同じ pod の別コンテナの init と pod の PID 1 は生きたまま（止める相手は自分の cgroup の中だけ）
+    fn scenario_m_pid_shared_failed_start() {
+        let pod = Pod::new();
+        let sibling_env = Env::with_pod("m0", true, Probe::Term, Some(&pod));
+        let sibling_id = format!("sbm0{}", std::process::id());
+        sibling_env.create(&sibling_id);
+        let mut sibling = spawn_supervisor(&sibling_env, &sibling_id, None);
+        let sibling_pid = match sibling.report() {
+            StartReport::Started { pid } => pid.get(),
+            other => panic!("expected OK, got {other:?}"),
+        };
+        wait_sigterm_handler(sibling_pid);
+
+        let env = Env::with_pod("m1", true, Probe::Exit7, Some(&pod));
+        let id = format!("sbm1{}", std::process::id());
+        env.create(&id);
+        let log = env.dir.join("hook-start.log");
+        let mut cmd = Command::new("systemd-run");
+        cmd.args(fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS)
+            .arg(std::env::current_exe().expect("current_exe"))
+            .args(["--hook-start", "--orphan-token", run_token(), "--root"])
+            .arg(env.root())
+            .stderr(std::fs::File::create(&log).expect("create the log file"));
+        let mut sup = spawn_reporting(cmd.arg(&id));
+        // 処理が起動した子が pod の pid ns に居ることを、期限が切れる前に確かめる（空振りの成功を防ぐ）。
+        if wait_orphans(1, Duration::from_secs(30)).is_empty() {
+            panic!("the hook never ran: {:?}", sup.report());
+        }
+        shared_orphan(&pod);
+        match sup.report() {
+            StartReport::Failed { code, .. } => assert_eq!(code, ErrorCode::Timeout),
+            other => panic!("expected ERR, got {other:?}"),
+        }
+        let exit_code = sup.exit_code();
+        // 残った子の cgroup は、kill する前に読む（失敗の文言で、止める対象の cgroup の外に居たのかを見分ける）。
+        let left: Vec<(u32, String)> = orphan_pids()
+            .into_iter()
+            .map(|pid| {
+                let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
+                (pid, cgroup.unwrap_or_else(|e| e.to_string()))
+            })
+            .collect();
+        for (pid, _) in &left {
+            // 照合が失敗しても、試験が作った子を残さない。
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
+        let text = std::fs::read_to_string(&log).expect("read the log file");
+        eprint!("{text}");
+        let rec = env.record(&id);
+        let placement = rec.cgroup().expect("the scope stays recorded");
+        assert!(
+            left.is_empty(),
+            "the child of the hook must be gone: left={left:?}, recorded cgroup={}/{}",
+            placement.scope().as_str(),
+            CgroupName::for_instance(&cid(&id), placement.instance())
+                .expect("cgroup name")
+                .as_str()
+        );
+        assert_eq!(
+            exit_code,
+            i32::from(exit_code_for(ErrorCode::Timeout).get()),
+            "a clean cleanup must keep the exit code of the original error"
+        );
+        let kill_all: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains(r#""event":"pid_shared_kill_all""#))
+            .collect();
+        assert!(
+            matches!(kill_all[..], [l] if l.contains(r#""outcome":"killed","killed":1,"#)),
+            "kill-all must report one killed process: {kill_all:?}"
+        );
+        assert_eq!(rec.status().state(), ContainerState::Created);
+        assert!(rec.status().pid().is_none());
+        let scope_dir = PathBuf::from("/sys/fs/cgroup")
+            .join(placement.scope().as_str().trim_start_matches('/'));
+        assert!(
+            !container_cgroup_leftover(&scope_dir, &id),
+            "the container cgroup must be removed"
+        );
+
+        // 同じ pod の別コンテナと pod の PID 1 には届いていない。
+        assert_eq!(
+            sibling_env.record(&sibling_id).status().state(),
+            ContainerState::Running
+        );
+        assert_eq!(
+            ns_link(&format!("/proc/{sibling_pid}/ns/pid")),
+            pod.pid_ns(),
+            "the sibling init must still run in the pod pid namespace"
+        );
+        send_term(
+            &sibling_env,
+            &sibling_id,
+            ControlSignaler::for_stop(sibling_env.root()),
+        );
+        assert_eq!(sibling.exit_code(), 0, "monitor must finish cleanly");
+        assert_eq!(
+            sibling_env.record(&sibling_id).status().exit_code(),
+            Some(TERM_HANDLER_EXIT)
+        );
+        println!(
+            "supervisor_bin_real: scenario=M ok (pid shared: a start that timed out with a running child killed it in its own cgroup and kept TIMEOUT; the sibling container kept running)"
+        );
     }
 
     /// スコープ配下に `id` を含む子 cgroup が残っているかを返す。

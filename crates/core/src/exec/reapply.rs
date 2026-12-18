@@ -23,7 +23,7 @@
 //!   [`reapply_restrictions`] → [`ExecRestrictionReport::into_complete`] → `spawn_exec_command`（fork →
 //!   `close_range` → execve）。制限は fork / execve を越えて継承されるため「適用 → fork → execve」の順にする。
 //!   namespace 参加を cgroup 参加より先に置くのは launch 経路と同じ相対順である（launch は namespace 分離と
-//!   `pivot_root` の後にステージ列の先頭で cgroup へ参加する。`StageKind::ORDER`）。cgroup 参加は事前に開いた
+//!   `pivot_root` の後にステージ列の先頭で cgroup へ参加する。pivot 前の hook がある起動では hook の直前。`StageKind::ORDER`）。cgroup 参加は事前に開いた
 //!   fd だけで完結するため `setns` の後でも成立し、どちらも制限の適用より前に終わる
 //! - 内部の適用順は rlimit → capability 削減 → `PR_SET_NO_NEW_PRIVS` → Landlock → seccomp で固定
 //!   （`StageKind::ORDER` の相対順と同じ。rlimit は capability 削減の後だと hard の引き上げができず、seccomp の

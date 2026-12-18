@@ -1449,12 +1449,12 @@ fn do_execve(entry: &Entrypoint, _exe: &ExecutableFd) -> SysError {
 /// | exec の段 | launch での対応 |
 /// | --------- | --------------- |
 /// | `parent_lifetime` | 対応なし（launch の PID 1 は親死亡シグナルで縛らない） |
-/// | `cgroup_join` | 対応なし（launch の cgroup 参加は `StagePipeline` の段で、状態 pipe の対象外） |
+/// | `cgroup_join` | 対応なし（launch の cgroup 参加は `StagePipeline` の段で、状態 pipe の対象外。hook の前の参加だけは `F hook_cgroup_join`） |
 /// | `close_fds` から `stdio_null` | 同じ `prepare_exec_child` の手順。launch では `E <step> <CODE> <reason>` の行で同じトークンを運ぶ（#2895。`deferred_rlimit` は launch が持ち越しの `RLIMIT_FSIZE` を持たないため実際には届かない） |
 /// | `report_ready` | `R` を書けない場合（専用の行は無い。書けなければ `execveat` へ進まない） |
 /// | `execveat` | `X <CODE>`（`R` の後だけ。errno の写像は同じ `exec_errno_to_code`） |
 ///
-/// launch の `F <step>`（`PrePivotStep` の 14 段）に対応する exec の段は無い（exec は pivot しない）。
+/// launch の `F <step>`（`PrePivotStep`）に対応する exec の段は、`hook_cgroup_join` のほかに無い（exec は pivot しない）。
 /// worker 側の段（`SetNs`・`CgroupJoin`・`Rlimits`・`CapabilityDrop`・`NoNewPrivs`・`Landlock`・`Seccomp`。fork の前）の
 /// 失敗は supervisor の `err` 行の `TraitError`（`exec stage <段名>: <message>`。段名は `IsolationStage::as_str`）で届き、`SetupFailed` には載らない。
 /// launch の `E` 行は、この語彙のうち上表の `close_fds` から `stdio_null` の 11 段だけを受け（それ以外は親が
@@ -3539,14 +3539,20 @@ fn run_pre_pivot<O: PrePivotOps>(
     rootfs: &Path,
     setup: Option<PrePivotSetup<'_>>,
 ) -> Result<(O::Isolation, O::Pivoted), Box<StepError>> {
-    run_pre_pivot_with_console(ops, rootfs, setup, None)
+    run_pre_pivot_with_console(ops, rootfs, setup, None, || {
+        tests::record("cgroup_join".to_owned());
+        Ok(())
+    })
 }
 
 /// pivot までの前段を固定順で実行する（TASK-29 追補・#1715。CORE-1）。順序はここだけが決める:
 ///
 /// `establish` → （overlay の組み立て。指定時。#5395）→ `prepare_rootfs` → （固定した rootfs との照合）→ `apply_sysctls`（指定時。#2670）→ `mount_sysfs`（指定時）→ `create_default_devices` →
-/// `mount_tmpfs`（指定時）→ `inject_files`（指定時）→ `mount_etc_files`（指定時）→ `mount_binds`（指定時）→ `cdi_hooks`（指定時）→
-/// `readonly_paths`（常時）→ `masked_paths`（`setup` 指定時）→ `pivot_root`。
+/// `mount_tmpfs`（指定時）→ `inject_files`（指定時）→ `mount_etc_files`（指定時）→ `mount_binds`（指定時）→
+/// cgroup 参加（hook の指定時）→ `cdi_hooks`（指定時）→ `readonly_paths`（常時）→ `masked_paths`（`setup` 指定時）→ `pivot_root`。
+///
+/// `join_cgroup` は hook の直前に 1 回だけ呼ぶ（hook の子をコンテナの cgroup と資源の上限の中に置く。CORE-3・#5573）。
+/// 失敗したら hook を走らせない。hook が無ければ呼ばず、参加はステージ列の `CgroupJoin` 段のまま。
 ///
 /// # bind mount の段の位置（#1914・TASK-29 追補。CORE-1・CORE-5・SEC-1・SEC-2）
 ///
@@ -3610,6 +3616,7 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
     rootfs: &Path,
     setup: Option<PrePivotSetup<'_>>,
     console: Option<ConsoleRequest>,
+    join_cgroup: impl FnOnce() -> Result<(), ExecError>,
 ) -> Result<(O::Isolation, O::Pivoted), Box<StepError>> {
     use PrePivotStep as S;
     let isolation = ops
@@ -3706,6 +3713,7 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
         drop(overlay_top);
         // hook は CDI の mounts・ノードを載せた後で、読み取り専用化・pivot の前に走る（gpu-rootfs-overlay.md の順序の契約）。
         if let Some(hook) = setup.pre_pivot_hook {
+            join_cgroup().map_err(StepError::at(S::HookCgroupJoin))?;
             // hook の子へ init の fd を渡さない（`Command` は CLOEXEC でない fd を閉じない）。exec の前の印付けと同じ範囲。
             mark_fds_cloexec().map_err(StepError::at(S::CdiHooks))?;
             hook.run(rootfs)
@@ -3770,7 +3778,7 @@ impl StepError {
 fn run_child_then<T>(
     rootfs: &Path,
     setup: Option<PrePivotSetup<'_>>,
-    stages: StagePipeline,
+    mut stages: StagePipeline,
     terminal_console: bool,
     terminal: impl FnOnce(
         &MountIsolation,
@@ -3787,7 +3795,9 @@ fn run_child_then<T>(
         owner: stages.process_owner_uid(),
     });
     let (isolation, report) = match (
-        run_pre_pivot_with_console(&ops, rootfs, setup, console),
+        run_pre_pivot_with_console(&ops, rootfs, setup, console, || {
+            stages.join_cgroup_before_hook()
+        }),
         status,
     ) {
         (Ok(done), None) => done,
@@ -8217,7 +8227,7 @@ mod tests {
 
     /// CORE-1・CORE-5（TASK-29 追補・#1715）: pivot 前の段は
     /// `establish` → `prepare_rootfs` → `verify_pinned` → `mount_sysfs` → `create_default_devices` → `mount_tmpfs` →
-    /// `inject_files` → `mount_binds` → `cdi_hooks` → `readonly_paths` → `masked_paths` → `pivot_root` の固定順で呼ばれる（#1914）。
+    /// `inject_files` → `mount_binds` → cgroup 参加 → `cdi_hooks` → `readonly_paths` → `masked_paths` → `pivot_root` の固定順で呼ばれる（#1914）。
     /// procfs のマウント（`prepare_rootfs`）が保護の段より前であることの照合を兼ねる（#2005・SEC-2）。
     #[test]
     fn core1_run_pre_pivot_order_is_fixed() {
@@ -8277,6 +8287,7 @@ mod tests {
                 "inject_files",
                 "etc_files",
                 "mount_binds",
+                "cgroup_join",
                 "close_range(3)",
                 "cdi_hooks:/rootfs",
                 "readonly_paths",
@@ -8340,9 +8351,54 @@ mod tests {
                 "establish",
                 "prepare_rootfs",
                 "create_default_devices",
+                "cgroup_join",
                 "close_range(3)",
                 "cdi_hooks:/rootfs",
             ]
+        );
+    }
+
+    /// CORE-3・GPU-2・#5573: hook の前の cgroup 参加が失敗したら hook を走らせず、分類を保って段 `hook_cgroup_join` で止まる。
+    #[test]
+    fn core3_5573_cgroup_join_failure_runs_no_hook() {
+        let hook = RecordingHook(None);
+        let setup = PrePivotSetup {
+            sysctls: None,
+            devices: DevptsGidSource::Rootful,
+            cdi_nodes: &[],
+            pre_pivot_hook: Some(&hook),
+            tmpfs: None,
+            pod_shm: None,
+            inject: None,
+            etc_files: None,
+            binds: None,
+            sysfs: None,
+            pinned_rootfs: None,
+            rootfs_overlay: None,
+            config_paths: ConfigPaths::NONE,
+            status: None,
+            working_dir: None,
+            root_readonly: false,
+            joined_pid_ns: None,
+        };
+        let ops = RecordingOps { fail_at: None };
+        let _ = take_calls();
+        let failed =
+            run_pre_pivot_with_console(&ops, Path::new("/rootfs"), Some(setup), None, || {
+                Err(ExecError::new(
+                    ErrorCode::PermissionDenied,
+                    IsolationStage::CgroupJoin,
+                    "join refused",
+                ))
+            })
+            .map(|_| ())
+            .expect_err("join failure");
+        assert_eq!(failed.step, PrePivotStep::HookCgroupJoin);
+        assert_eq!(failed.error.code, ErrorCode::PermissionDenied);
+        assert_eq!(failed.step.stage(), IsolationStage::CgroupJoin);
+        assert_eq!(
+            take_calls(),
+            ["establish", "prepare_rootfs", "create_default_devices"]
         );
     }
 
@@ -8638,6 +8694,7 @@ mod tests {
             Path::new("/rootfs"),
             Some(setup()),
             Some(ConsoleRequest { owner: Some(1000) }),
+            || Ok(()),
         )
         .unwrap();
         let calls = take_calls();
@@ -8654,6 +8711,7 @@ mod tests {
             Path::new("/rootfs"),
             Some(setup()),
             None,
+            || Ok(()),
         )
         .unwrap();
         let calls = take_calls();
@@ -8673,6 +8731,7 @@ mod tests {
             Path::new("/rootfs"),
             None,
             Some(ConsoleRequest { owner: None }),
+            || Ok(()),
         )
         .map(|_| ())
         .unwrap_err();

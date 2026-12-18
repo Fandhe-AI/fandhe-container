@@ -27,6 +27,7 @@ use crate::oci_runtime::bind_mounts::BindMountSet;
 use crate::oci_runtime::config::{CONFIG_MAX_ENV, CONFIG_MAX_STRING_BYTES, OciMount};
 use crate::oci_runtime::namespace_join::{NetnsJoinTarget, PinnedPidTarget, PodShmSource};
 use crate::oci_runtime::network_mode::LaunchNetworkMode;
+use crate::oci_runtime::sysfs_mount::OciMountKind;
 use crate::rlimits::Rlimits;
 use crate::tmpfs::{DEV_SHM_PATH, TmpfsMountSet};
 use crate::traits::types::{ErrorCode, TraitError};
@@ -200,10 +201,20 @@ impl LaunchOptions {
 
     /// CDI の mounts を持たせる(GPU-2・SEC-1)。start が `mounts[]` の後ろへ足し、`config.json` の bind と同じ検査で受ける。
     ///
-    /// - 前提: launcher のラッパーは `ProcessLauncher::cdi_mounts` を内側へ転送する。本番 launcher は spec の bind に
-    ///   同じ元と宛先が無ければ launch を拒否する(黙って落とさない)
-    /// - エラー: bind として受けられない指定(種類・オプション・元・宛先・重複・入れ子)は `BindMountSet::from_mounts` の分類
+    /// - 前提: launcher のラッパーは `ProcessLauncher::cdi_mounts` を内側へ転送する。本番 launcher は spec の `mounts[]` の
+    ///   末尾がこの mounts と一致しなければ launch を拒否する(黙って落とさない)
+    /// - エラー: bind 以外の要素は `Unimplemented`(`BindMountSet` が読み飛ばす sysfs を start の sysfs の受理へ素通しさせない)。
+    ///   bind として受けられない指定(オプション・元・宛先・重複・入れ子)は `BindMountSet::from_mounts` の分類
     pub fn with_cdi_mounts(mut self, mounts: Vec<OciMount>) -> Result<Self, TraitError> {
+        if mounts
+            .iter()
+            .any(|m| OciMountKind::of(m) != OciMountKind::Bind)
+        {
+            return Err(TraitError::new(
+                ErrorCode::Unimplemented,
+                "CDI mounts other than bind are not supported",
+            ));
+        }
         BindMountSet::from_mounts(&mounts).map_err(|e| TraitError::new(e.code(), e.message()))?;
         self.cdi_mounts = mounts;
         Ok(self)
@@ -578,6 +589,36 @@ mod tests {
                 .code(),
             ErrorCode::InvalidArgument
         );
+    }
+
+    /// GPU-2・SEC-1: bind 以外(`BindMountSet` が読み飛ばす sysfs を含む)の CDI の mounts は `Unimplemented` で拒否する。
+    #[test]
+    fn gpu2_with_cdi_mounts_rejects_non_bind_kinds() {
+        let config = crate::oci_runtime::config::parse_config_bytes(
+            serde_json::json!({
+                "ociVersion": "1.2.0",
+                "root": {"path": "rootfs"},
+                "mounts": [
+                    {"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["ro"]},
+                    {"destination": "/t", "type": "tmpfs", "source": "tmpfs", "options": []},
+                ],
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .expect("config");
+        let base = LaunchOptions::try_default().expect("default");
+        for m in config.mounts() {
+            let err = base
+                .clone()
+                .with_cdi_mounts(vec![m.clone()])
+                .expect_err("non-bind is rejected");
+            assert_eq!(err.code(), ErrorCode::Unimplemented);
+            assert_eq!(
+                err.message(),
+                "CDI mounts other than bind are not supported"
+            );
+        }
     }
 
     /// NET-6: network の既定は `FromConfig`、`with_network` で往復し、`Debug` に出る。

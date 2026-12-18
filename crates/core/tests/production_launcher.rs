@@ -115,7 +115,7 @@ mod linux {
     use fandhe_container_core::capabilities::OCI_DEFAULT_CAPABILITIES;
     use fandhe_container_core::cgroups::{CgroupName, ContainerCgroup};
     use fandhe_container_core::exec::{
-        EscapeSyscallProbe, IsolationPrivilege, ProbeOutcome, SeccompProbeRecord,
+        DevptsGidSource, EscapeSyscallProbe, IsolationPrivilege, ProbeOutcome, SeccompProbeRecord,
         escape_probe_mount, probe_denied_syscalls_for_test, probe_escape_syscall,
         probe_kcmp_self_for_test,
     };
@@ -164,6 +164,8 @@ mod linux {
     const LO_SECRET_MODE: u32 = 0o440;
     /// シナリオ S で指定する tmpfs のコンテナ内パス。
     const LO_TMPFS_DEST: &str = "/run";
+    /// シナリオ CDI（GPU-2・CORE-6・SEC-5）: ホストの `/dev/null` を bind して置く CDI のノードのコンテナ内パス。
+    const CDI_NODE_PATH: &str = "/dev/cdi-null";
     /// シナリオ Y（読み取り専用 rootfs）: 試験が rootfs に先に置く既存ファイル・内容と、rw の bind に書く内容。
     const RO_MARKER_FILE: &str = "ro-marker";
     const RO_MARKER_CONTENT: &str = "ro-marker-original\n";
@@ -710,6 +712,46 @@ mod linux {
                 |m| format!("{:o}", m.permissions().mode() & 0o777),
             );
             emit(format!("LO_SECRET_MODE {mode}"));
+        }
+        // シナリオ CDI: ノードの種別と rdev・宛先のマウント数・`O_RDWR` での書き込みと開き直し。ioctl は std で
+        // 確かめられないため open と write まで。
+        if std::env::args().any(|a| a == "--with-cdi-node") {
+            emit(format!(
+                "CDI_NODE {}",
+                std::fs::metadata(CDI_NODE_PATH).map_or_else(
+                    |e| format!("error:{:?}", e.kind()),
+                    |m| if m.file_type().is_char_device() {
+                        format!("c {}:{}", dev_major(m.rdev()), dev_minor(m.rdev()))
+                    } else {
+                        "not-char".to_string()
+                    }
+                )
+            ));
+            let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            let mounts = info
+                .lines()
+                .filter(|l| l.split_whitespace().nth(4) == Some(CDI_NODE_PATH))
+                .count();
+            emit(format!("CDI_MOUNTS {mounts}"));
+            let open_rw = || {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(CDI_NODE_PATH)
+            };
+            emit(format!(
+                "CDI_RDWR {}",
+                open_rw()
+                    .and_then(|mut f| f.write_all(b"x"))
+                    .map_or_else(|e| format!("error:{:?}", e.kind()), |()| "ok".to_string())
+            ));
+            // `/dev/null` の読み出しは常に 0 バイト(EOF)。
+            emit(format!(
+                "CDI_REOPEN {}",
+                open_rw()
+                    .and_then(|mut f| f.write_all(b"y").and_then(|()| f.read(&mut [0u8; 8])))
+                    .map_or_else(|e| format!("error:{:?}", e.kind()), |n| n.to_string())
+            ));
         }
         // シナリオ W-shm（pod で共有する `/dev/shm`）: A が書いた内容が見えること・自分の書き込みが通ること（Landlock の
         // 暗黙規則と載せたマウントの整合）・`/dev/shm` のマウントの種別と属性。
@@ -1318,6 +1360,7 @@ mod linux {
         scenario_h_state_root_moved_after_start(&env, tag);
         scenario_s_launch_options(&env, tag);
         scenario_y_readonly_root(&env, tag);
+        scenario_cdi_device_node(&env, tag);
         scenario_ov_rootfs_overlay(&env, tag);
         scenario_n_network_loopback(&env, tag, false);
         scenario_z_network_host_netns_sync(&env, tag);
@@ -2421,6 +2464,76 @@ mod linux {
         drop(rx);
         assert!(
             children_of_self().is_empty(),
+            "no child may remain after terminate"
+        );
+    }
+
+    /// シナリオ CDI(GPU-2・CORE-6・SEC-5・#2774): 起動オプションの CDI のノード(ホストの `/dev/null` = `c 1:3` を
+    /// `/dev/cdi-null` へ)が、本番 launcher の rootless start で bind され、コンテナ内で `O_RDWR` の書き込みと開き直しが
+    /// 通ることを照合する。GPU を要さない。宛先のマウントが 1 つあることで mknod でなく bind で置かれたことを確かめる。
+    fn scenario_cdi_device_node(env: &Env, tag: u32) {
+        let node = fandhe_container_core::exec::CdiDeviceNodeSpec {
+            path: CDI_NODE_PATH,
+            host_path: "/dev/null",
+            kind: fandhe_container_core::exec::CdiNodeKind::Char,
+            major: 1,
+            minor: 3,
+            file_mode: None,
+            uid: None,
+            gid: None,
+            permissions: Some("rw"),
+        };
+        let gid_map = fandhe_container_core::rootless::single_id_mapping(own_ids().1)
+            .expect("single id mapping");
+        let options = LaunchOptions::try_default()
+            .expect("default launch options")
+            .with_cdi_device_nodes(&[node], DevptsGidSource::Rootless(&gid_map))
+            .expect("cdi device nodes");
+        let launcher: Arc<dyn ProcessLauncher> = Arc::new(
+            ProductionLauncher::builder()
+                .privilege(IsolationPrivilege::RootlessSingleId)
+                .audit_sink(Arc::new(MemSink(std::sync::Mutex::new(Vec::new()))))
+                .launch_options(options)
+                .build()
+                .expect("build launcher with cdi device nodes"),
+        );
+        let bundle = Bundle::new("cdi");
+        let ld = make_rootfs(&bundle.rootfs(), true);
+        write_config(&bundle, &ld, &["--with-cdi-node"], json!([]));
+        let id = ContainerId::new(format!("plcdi{tag}")).expect("id");
+        do_create(env, &bundle, &id);
+
+        wait_single_thread();
+        let started = start(
+            &env.store,
+            &env.recorder,
+            &launcher,
+            &StartRequest::new(id.clone()),
+            &timeouts(),
+        )
+        .unwrap_or_else(|e| panic!("start failed: {:?} {}", e.code(), e.message()));
+        let mut reader_slot: Option<(mpsc::Receiver<String>, std::thread::JoinHandle<()>)> = None;
+        let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_eq!(started.record().status().state(), ContainerState::Running);
+            let output = started.process().take_output().expect("container output");
+            let stdout = output.stdout.expect("container stdout");
+            reader_slot = Some(spawn_reader(stdout));
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
+            assert_eq!(value_of(&lines, "CDI_NODE"), "c 1:3", "{lines:?}");
+            assert_eq!(value_of(&lines, "CDI_MOUNTS"), "1", "{lines:?}");
+            assert_eq!(value_of(&lines, "CDI_RDWR"), "ok", "{lines:?}");
+            assert_eq!(value_of(&lines, "CDI_REOPEN"), "0", "{lines:?}");
+            println!(
+                "production_launcher: launch options bound a CDI device node from the host (scenario=CDI path=/dev/cdi-null c 1:3 rdwr=ok reopen=ok)"
+            );
+        }));
+        finish_started(started, verified);
+        if let Some((rx, reader)) = reader_slot.take() {
+            reader.join().expect("join reader");
+            drop(rx);
+        }
+        assert!(
+            eventually(|| children_of_self().is_empty()),
             "no child may remain after terminate"
         );
     }

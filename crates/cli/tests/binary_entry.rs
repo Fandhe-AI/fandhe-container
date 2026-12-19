@@ -732,7 +732,11 @@ fn oci2_oci7_5395_create_rootfs_overlay_through_the_real_entry() {
     if out.status.code() == Some(0) {
         assert!(out.stdout.is_empty());
         assert_eq!(entries(&b1), [".fandhe-overlay", "config.json", "rootfs"]);
-        assert_eq!(entries(&b1.join(".fandhe-overlay")), ["upper", "work"]);
+        // `.fandhe-overlay-owner` は製品が置く所有の印（core の `bundle_overlay` の `OWNER_FILE`）。
+        assert_eq!(
+            entries(&b1.join(".fandhe-overlay")),
+            [".fandhe-overlay-owner", "upper", "work"]
+        );
         assert!(entries(&b1.join("rootfs")).is_empty());
         let hex = seeded.config.as_str().strip_prefix("sha256:").expect("hex");
         let lower = images_dir.join("rootfs/sha256").join(hex).join("rootfs");
@@ -3805,6 +3809,24 @@ fn doctor_reports_id_mapping_diagnostics_through_the_real_entry() {
             "id_map_helpers",
             "newgidmap_untrusted",
         ),
+        (
+            "warning",
+            "ID_MAP_HELPER_KERNEL_UNSUPPORTED",
+            "id_map_kernel",
+            "kernel_below_6_9",
+        ),
+        (
+            "warning",
+            "ID_MAP_HELPER_KERNEL_UNSUPPORTED",
+            "id_map_kernel",
+            "group_signal_unavailable",
+        ),
+        (
+            "warning",
+            "ID_MAP_HELPER_PIDFD_UNAVAILABLE",
+            "id_map_kernel",
+            "pidfd_unavailable",
+        ),
     ];
     let out = run(&["doctor"]);
     let stdout = String::from_utf8(out.stdout).expect("utf8");
@@ -3842,15 +3864,42 @@ fn doctor_reports_id_mapping_diagnostics_through_the_real_entry() {
     if !doctor_has_warning(&stdout) {
         assert_ne!(code, 3, "{stdout}");
     }
-    // 出力順: ID 写像の行は他の診断の行の後ろに並ぶ。
-    let all_lines: Vec<&str> = stdout.lines().collect();
-    let first_idmap = all_lines.iter().position(|l| is_idmap(l));
-    let last_other = all_lines
-        .iter()
-        .rposition(|l| !is_idmap(l) && l.starts_with("{\"severity\""));
-    if let (Some(f), Some(o)) = (first_idmap, last_other) {
-        assert!(o < f, "{stdout}");
-    }
+    // 出力順は NET-10・CORE-3・ID 写像・ランチャー・Landlock（`doctor::run` の doc）。どの診断にも属さない行は落とす。
+    let section = |l: &str| {
+        let has = |key: &str, values: &[&str]| {
+            values
+                .iter()
+                .any(|v| l.contains(&format!("\"{key}\":\"{v}\"")))
+        };
+        if has(
+            "code",
+            &["BRIDGE_FORWARD_DROP_RISK", "DIAGNOSIS_INCONCLUSIVE"],
+        ) {
+            0
+        } else if has("check", &["systemd_run", "user_manager", "cgroup"])
+            || has(
+                "code",
+                &[
+                    "USER_SCOPE_CHECK_SKIPPED_AS_ROOT",
+                    "USER_SCOPE_INCONCLUSIVE",
+                ],
+            )
+        {
+            1
+        } else if is_idmap(l) {
+            2
+        } else if has("check", &["launcher"]) {
+            3
+        } else if has("check", &["landlock"]) {
+            4
+        } else {
+            panic!("unknown doctor line: {l}")
+        }
+    };
+    let sections: Vec<i32> = stdout.lines().map(section).collect();
+    assert!(sections.is_sorted(), "{sections:?}\n{stdout}");
+    // ランチャーと Landlock の行は必ず出るので、ID 写像の行との前後が実際に照合される。
+    assert!(sections.ends_with(&[3, 4]), "{sections:?}\n{stdout}");
 }
 
 /// OCI-7・ERR-1・ERR-2・#2315: Linux で、不正な在庫・ストアルート・digest での create は core に入る前に

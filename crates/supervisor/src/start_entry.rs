@@ -126,6 +126,12 @@ const RECOVER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 ///
 /// 呼ばれる順は [`run_start`] の doc の手順 4〜7 と §後始末のとおり。
 pub trait StartDeps {
+    /// 手順 3 の前に、起動の計測の記録器（[`start_metrics_line`] が出すもの）を渡す。launcher の中の計測（CDI の hook）を
+    /// 同じ行に載せる実装だけが上書きする（REPAIR-4・GPU-2）。
+    fn use_recorder(&mut self, recorder: &Arc<OpRecorder>) {
+        let _ = recorder;
+    }
+
     /// 手順 4: 本番 launcher を作れるかの事前確認（副作用なし）。使えなければ `Unimplemented` 等で fail-closed。
     fn check_launcher_available(&self) -> Result<(), TraitError>;
 
@@ -760,7 +766,7 @@ fn launch_after_prepare(
     outcome: PrepareOutcome,
     (worker_exited, worker_tid): (bool, Option<NonZeroU32>),
     store: &Arc<dyn StateStore>,
-    recorder: &OpRecorder,
+    recorder: &Arc<OpRecorder>,
     timeouts: &StartTimeouts,
     deadline: Option<Instant>,
 ) -> Attempt {
@@ -1040,6 +1046,11 @@ fn report(out: &mut dyn Write, report: &StartReport) {
 /// `{"component":"supervisor","event":"start_metrics","ops":[{"op":"supervisor.start","success":1,"failure":0,
 /// "p95_us":120,"max_us":150}],"dropped_records":0}` の形（標本が無ければ `p95_us`・`max_us` は `null`）。
 pub fn start_metrics_line(recorder: &OpRecorder) -> String {
+    metrics_line("start_metrics", recorder)
+}
+
+/// [`start_metrics_line`] の形で、`event` の名前だけを変えた 1 行（`event` は固定語彙）。
+pub(crate) fn metrics_line(event: &str, recorder: &OpRecorder) -> String {
     let ops: Vec<String> = recorder
         .snapshot()
         .iter()
@@ -1061,7 +1072,7 @@ pub fn start_metrics_line(recorder: &OpRecorder) -> String {
         })
         .collect();
     format!(
-        "{{\"component\":\"supervisor\",\"event\":\"start_metrics\",\"ops\":[{}],\"dropped_records\":{}}}\n",
+        "{{\"component\":\"supervisor\",\"event\":\"{event}\",\"ops\":[{}],\"dropped_records\":{}}}\n",
         ops.join(","),
         recorder.dropped_records()
     )
@@ -1480,10 +1491,11 @@ fn cleanup_after_report(
 fn prepare_start(
     deps: &mut dyn StartDeps,
     store_arc: &Arc<dyn StateStore>,
-    recorder: &OpRecorder,
+    recorder: &Arc<OpRecorder>,
     req: &StartRequest,
     timeouts: &StartTimeouts,
 ) -> PrepareOutcome {
+    deps.use_recorder(recorder);
     let fail = |e: TraitError, cleanup: Cleanup| PrepareOutcome::Failed {
         error: op_err(e),
         cleanup,
@@ -1635,7 +1647,7 @@ fn prepare_start(
 fn launch_prepared(
     prepared: Prepared,
     store_arc: &Arc<dyn StateStore>,
-    recorder: &OpRecorder,
+    recorder: &Arc<OpRecorder>,
     timeouts: &StartTimeouts,
     deadline: Option<Instant>,
 ) -> Attempt {
@@ -1701,7 +1713,8 @@ fn launch_prepared(
             };
             let relauncher: Arc<dyn Relauncher> = match captured {
                 Some(spec) => {
-                    let mut relauncher = LauncherRelauncher::new(inner, spec);
+                    let mut relauncher =
+                        LauncherRelauncher::new(inner, spec).with_metrics(Arc::clone(recorder));
                     #[cfg(target_os = "linux")]
                     {
                         relauncher = relauncher.with_stdin_expected(stdin_expected);
@@ -2497,8 +2510,8 @@ mod linux {
     use fandhe_container_core::exec::IsolationPrivilege;
     use fandhe_container_core::landlock::detect_landlock_abi;
     use fandhe_container_core::oci_runtime::{
-        LinuxResourceLimits, ProductionLauncher, ProductionLauncherBuilder, RecoveredStart,
-        SubordinateIdSource, load_resource_limits, load_resource_limits_audited,
+        LinuxResourceLimits, PrePivotReport, ProductionLauncher, ProductionLauncherBuilder,
+        RecoveredStart, SubordinateIdSource, load_resource_limits, load_resource_limits_audited,
         recover_interrupted_start_reported,
     };
     use fandhe_container_core::traits::{ContainerLogPath, ErrorDetail};
@@ -2666,6 +2679,13 @@ mod linux {
         etc_created: Option<ContainerId>,
         /// 手順 5 で起動オプション文書の `cdi-device` を解決した計画([`resolve_cdi`]。手順 7 が起動オプションへ載せる。#2774)。
         cdi: Option<crate::cdi_start::CdiStartPlan>,
+        /// `cdi` の hook を init の pivot 前の段で走らせる処理(手順 5 で実行ファイルを検査して開く。手順 7 が launcher へ渡す。#5573)。
+        cdi_hook: Option<Arc<dyn fandhe_container_core::oci_runtime::PrePivotHook>>,
+        /// hook の計測を start の記録器へ返す口（`use_recorder` が作り直す）。`cdi_hook` と launcher に同じものを渡す（REPAIR-4）。
+        pre_pivot_report: Arc<PrePivotReport>,
+        /// 手順 5 で名前の解決の代わりに使う計画（[`Self::with_cdi_plan_for_test`]）。
+        #[cfg(feature = "exec-test-support")]
+        test_cdi: Option<crate::cdi_start::CdiStartPlan>,
     }
 
     /// 決めた権限モデルと、範囲写像のときの入力元（#2243・CORE-6）。
@@ -2826,6 +2846,10 @@ mod linux {
                 netns_baseline: None,
                 etc_created: None,
                 cdi: None,
+                cdi_hook: None,
+                pre_pivot_report: Arc::new(PrePivotReport::new(Arc::new(OpRecorder::new()))),
+                #[cfg(feature = "exec-test-support")]
+                test_cdi: None,
             }
         }
 
@@ -2839,6 +2863,15 @@ mod linux {
             hook: Arc<dyn fandhe_container_core::oci_runtime::PrePivotHook>,
         ) -> Self {
             self.test_pre_pivot_hook = Some(hook);
+            self
+        }
+
+        /// 試験専用: 手順 5 の CDI の名前の解決（spec の置き場所は root 所有が前提）を `plan` で代える。以降は本番の経路のまま。
+        #[cfg(feature = "exec-test-support")]
+        #[doc(hidden)]
+        #[must_use]
+        pub fn with_cdi_plan_for_test(mut self, plan: crate::cdi_start::CdiStartPlan) -> Self {
+            self.test_cdi = Some(plan);
             self
         }
 
@@ -3237,6 +3270,10 @@ mod linux {
     }
 
     impl StartDeps for ProductionStartDeps {
+        fn use_recorder(&mut self, recorder: &Arc<OpRecorder>) {
+            self.pre_pivot_report = Arc::new(PrePivotReport::new(Arc::clone(recorder)));
+        }
+
         fn seccomp_hub(&self) -> Option<Arc<SeccompNotifyHub>> {
             self.seccomp.clone()
         }
@@ -3343,6 +3380,24 @@ mod linux {
                     .map(|s| (observed.status().id(), s.as_ref())),
                 &recorder,
             )?;
+            #[cfg(feature = "exec-test-support")]
+            if let Some(plan) = self.test_cdi.take() {
+                self.cdi = Some(plan);
+            }
+            // hook の実行ファイルの検査も user namespace に入る前のここで行い、検査した fd を launch まで持つ（#5573）。
+            // rootful は開かずに進め、`apply_cdi` が hook つきの計画を拒否する。
+            self.cdi_hook = match &self.cdi {
+                Some(cdi) if !matches!(privilege, IsolationPrivilege::RootfulHostRoot) => cdi
+                    .pre_pivot_hook(
+                        observed.status().id(),
+                        store.host_state_root().unwrap_or(&self.root),
+                        self.rejection_audit
+                            .as_ref()
+                            .map(|s| (observed.status().id(), s.as_ref())),
+                        &self.pre_pivot_report,
+                    )?,
+                _ => None,
+            };
             let mut plan = CgroupLimitPlan::for_privilege(privilege);
             if let Some(cdi) = &self.cdi {
                 plan = cdi.apply_to_cgroup_plan(plan);
@@ -3515,6 +3570,13 @@ mod linux {
             self.pasta = wiring.clone();
             let builder = match &wiring {
                 Some(w) => builder.netns_attach_hook(w.hook()),
+                None => builder,
+            };
+            let builder = match &self.cdi_hook {
+                Some(hook) => {
+                    let builder = builder.pre_pivot_hook(Arc::clone(hook));
+                    builder.pre_pivot_report(Arc::clone(&self.pre_pivot_report))
+                }
                 None => builder,
             };
             let launcher = builder
@@ -5192,7 +5254,7 @@ mod linux {
             assert!(production[call..end].contains("audit.as_ref(),"));
         }
 
-        /// GPU-2・GPU-4・#2774: CDI は cgroup を作る前に解決して計画へ載せ、起動オプションへは tmpfs・注入・pid の
+        /// GPU-2・GPU-4・#2774・#5573: CDI は cgroup を作る前に解決して計画へ載せ（hook も開き）、起動オプションへは tmpfs・注入・pid の
         /// TARGET を決めた後に載せる。実際の `prepare_cgroup` は委譲 cgroup が要り CI で回せないため、順はソースで固定する。
         #[test]
         fn gpu2_2774_start_wires_cdi_before_cgroup_and_after_launch_mounts() {
@@ -5218,6 +5280,11 @@ mod linux {
             assert!(at(build, "apply_pod_shm(launch_options") < cdi);
             assert!(at(build, "resolve_pid_target(") < cdi);
             assert!(cdi < at(build, ".launch_options(launch_options)"));
+            // hook は解決の後・cgroup の前に開き、launcher へ渡す（落とすと hook を走らせずに起動する。#5573）。
+            let hook = at(prepare, ".pre_pivot_hook(");
+            assert!(resolve < hook && hook < at(prepare, "record_scope(store, observed)"));
+            let inject = at(build, "builder.pre_pivot_hook(Arc::clone(hook))");
+            assert!(inject < at(build, ".launch_options(launch_options)"));
         }
 
         /// GPU-2・SEC-5・#2774: rootful の申告でノードを載せる要求は固定文言の `Unimplemented`（`mknod` の配線は無い）。

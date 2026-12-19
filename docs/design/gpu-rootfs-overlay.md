@@ -72,7 +72,7 @@ rootfs の外へ出ない形で開く。
 | ---- | ---- | ---- |
 | `prepare_rootfs` → `create_default_devices`（`/dev` の tmpfs）→ `mount_tmpfs` → `inject_files` → `mount_etc_files` → `mount_binds` → cgroup 参加（hook があるときだけ。hook の子にも資源の上限が掛かる）→ `cdi_hooks`（#5573）→ `readonly_paths` → `masked_paths` → `pivot_root` | `crates/core/src/exec/process.rs` の `run_pre_pivot_with_console` の doc | 書ける |
 | `make_root_read_only`（`mount_setattr(MOUNT_ATTR_RDONLY)` を `/` へ非再帰で） | `crates/core/src/exec.rs` | pivot の後に `/` だけ読み取り専用 |
-| CDI hook の実行 | `crates/gpu/src/cdi_apply/hooks.rs`（`prepare_rootfs` の後・`pivot_root` の前。core への配線は未了） | — |
+| CDI hook の実行 | `crates/gpu/src/cdi_apply/hooks.rs`（core の段 `cdi_hooks` から supervisor の `cdi_start` が注入して呼ぶ。#5573） | — |
 
 既定の rootfs はコンテナごとに展開した木（[image-rootfs-lifetime.md](image-rootfs-lifetime.md)）、opt-in の `--rootfs-overlay` では
 コンテナごとの upper を持つ overlay（[shared-rootfs-overlay.md](shared-rootfs-overlay.md)）。どちらでも hook の書き込みは

@@ -1,7 +1,7 @@
 //! init が pivot の前に呼ぶ、呼び出し側の処理の口（CDI の `createContainer` hook。GPU-2・SEC-5）。
 //!
 //! core は gpu を知らない（`core → gpu` の依存を足さない）。実装を持つ supervisor が
-//! `ProductionLauncherBuilder::pre_pivot_hook` で注入する（供給元の supervisor の配線はまだ無い。#5573）。段の位置は `exec::process` の `run_pre_pivot_with_console`。
+//! `ProductionLauncherBuilder::pre_pivot_hook` で注入する（`cdi_start`）。段の位置は `exec::process` の `run_pre_pivot_with_console`。
 
 use std::path::Path;
 

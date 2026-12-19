@@ -9,13 +9,14 @@
 //!   pivot 前に行う。env は利用者の `--env` が同じキーを上書きする）と mounts の bind（core が `mounts[]` の後ろへ足す）
 //! - 呼び出し元: start の `ProductionStartDeps`（起動オプション文書の `cdi-device` の名前を解決し、cgroup の計画と
 //!   launcher の起動オプションへ載せる）と、create の書き手（plugin-cri。[`CdiStartPlan::env`] を記録する）
-//! - hooks は検証して計画に持ち、start が実行ファイルの信頼を検査する（[`CdiStartPlan::open_hook_executables`]）。
-//!   実行の配線までは検査に通っても `Unimplemented`。`additionalGids`・`intelRdt` も `Unimplemented`（黙って落とさない）
+//! - hooks は検証して計画に持ち、start が実行ファイルの信頼を検査して、init の pivot 前の段で走らせる
+//!   （[`CdiStartPlan::pre_pivot_hook`]）。`additionalGids`・`intelRdt` は `Unimplemented`（黙って落とさない）
 //!
 //! エラーの `message` は gpu・core の固定文言のままで、名前・パス・env の値を含まない（CRI へ返しうる。A09）。
 
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use fandhe_container_core::audit_log::{
@@ -25,15 +26,17 @@ use fandhe_container_core::cgroups::{CgroupLimitPlan, DeviceRule};
 use fandhe_container_core::exec::{DevptsGidSource, ViolationReason};
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::{
-    LaunchOptions, OciConfig, OciMount, RootfsDir, RootfsPinError, load_config,
-    pin_bundle_rootfs_audited,
+    LaunchOptions, OciConfig, OciMount, PrePivotHook, PrePivotReport, RootfsDir, RootfsPinError,
+    load_config, pin_bundle_rootfs_audited,
 };
 use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 
 use crate::container_options::ContainerOptions;
 // gpu は supervisor の Linux 限定の既存の依存（gpu -> core も既存。依存の向きは cri-devices-cdi.md 案 B）。
 use fandhe_container_gpu::cdi_apply::hooks::{
-    CdiCreateContainerHook, CdiHookExecutables, validate_create_container_hooks,
+    CdiCreateContainerHook, CdiHookExecutables, CdiHookRunRecorder, CdiHookRunSample, CdiHookState,
+    CdiHookWorkDir, open_hook_work_dir, run_create_container_hooks_with_recorder,
+    validate_create_container_hooks, verify_hook_stage,
 };
 use fandhe_container_gpu::cdi_apply::mounts::cdi_bind_mounts;
 use fandhe_container_gpu::cdi_apply::{
@@ -52,6 +55,9 @@ use fandhe_container_gpu::cgroup_device::{device_allow_list, to_core_device_rule
 pub const CDI_PLAN_OP: &str = "supervisor.cdi_plan";
 /// spec ファイル 1 本の読み込みの op 名（REPAIR-4。パスは載せない）。
 pub const CDI_SPEC_READ_OP: &str = "supervisor.cdi_spec_read";
+/// hook の bundle を作る作業ディレクトリの名前（状態ルート直下。`@` 始まりはストアのメタデータの名前空間で、コンテナ ID と
+/// 衝突しない）。
+pub const CDI_HOOK_WORK_DIR_NAME: &str = "@cdi-hooks";
 
 /// 解決済みの CDI 要求を、起動の各段が受け取る core の型にしたもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,13 +133,6 @@ impl CdiStartPlan {
         let layouts = usr_merge_layouts(Path::new("/"), bundle, audit)?;
         let plan = Self::resolve_with_layouts(&names, &layouts, recorder)?;
         plan.check_recorded_env(options.cdi_env().entries())?;
-        if plan.open_hook_executables(audit)?.is_some() {
-            // 実行の配線は #5573 の後続。信頼の検査に通っても走らせずに拒否する（REPAIR-3）。
-            return Err(TraitError::new(
-                ErrorCode::Unimplemented,
-                "CDI hooks are not run yet",
-            ));
-        }
         Ok(Some(plan))
     }
 
@@ -206,6 +205,52 @@ impl CdiStartPlan {
             })
     }
 
+    /// hook を init の pivot 前の段で走らせる処理を作る（core の `ProductionLauncherBuilder::pre_pivot_hook` へ渡す。GPU-2・SEC-5）。
+    ///
+    /// - 前提: [`Self::open_hook_executables`] と同じ（ホストの資格情報で、user namespace に入る前）。実行ファイルと
+    ///   作業ディレクトリ（`state_root` 直下の [`CDI_HOOK_WORK_DIR_NAME`]。無ければ 0700 で作る）を検査した fd で持つ
+    /// - 戻り値: hook が無ければ `None`
+    /// - エラー: 検査の失敗は [`Self::open_hook_executables`] と gpu の分類（固定文言。A09）
+    /// - 時間: 待ちは二重に有限（REPAIR-5）。hook 1 件の期限は gpu が持ち（spec の `timeout`。省略時は
+    ///   `CDI_HOOK_DEFAULT_TIMEOUT_SECS` の 30 秒）、過ぎると gpu がその hook を kill して `Timeout` を返す。launch 全体の期限
+    ///   （`StartTimeouts::DEFAULT_LAUNCH` の 10 秒、restart は `DEFAULT_RELAUNCH_TIMEOUT` の 10 秒）を先に過ぎると、親が
+    ///   init を kill し（core の `ContainerChild::kill_and_reap`）、起動は `Timeout` で失敗する
+    /// - 期限切れで残る物: 作業ディレクトリの hook の bundle は残りうる。hook の子は、init が PID 1 なら一緒に止まる。pod の
+    ///   pid namespace を共有する起動では止まらないが、init が hook の直前に入ったコンテナの cgroup に居るため、start の
+    ///   失敗の後始末（`start_entry::release_after_failure`）が kill-all で止める
+    /// - 計測: 終わった hook の成否・分類・所要時間を `report` へ渡す（REPAIR-4）。launcher にも同じ `report` を渡すと、supervisor が
+    ///   start は `start_metrics`、再 launch は `restart_metrics` の行の op `pre_pivot_hook` に出す。launch の期限で init ごと止めた
+    ///   hook の分は出ない（start の行には `supervisor.start` の失敗が残る）
+    pub fn pre_pivot_hook(
+        &self,
+        id: &ContainerId,
+        state_root: &Path,
+        audit: Option<(&ContainerId, &dyn AuditSink)>,
+        report: &Arc<PrePivotReport>,
+    ) -> Result<Option<Arc<dyn PrePivotHook>>, TraitError> {
+        let Some(exes) = self.open_hook_executables(audit)? else {
+            return Ok(None);
+        };
+        let dir = state_root.join(CDI_HOOK_WORK_DIR_NAME);
+        if let Err(e) =
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+                .create(&dir)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(TraitError::new(
+                ErrorCode::Internal,
+                "failed to create the CDI hook work directory",
+            ));
+        }
+        Ok(Some(Arc::new(CdiHookRunner {
+            hooks: self.hooks.clone(),
+            exes,
+            work: open_hook_work_dir(&dir).map_err(apply_error)?,
+            id: id.as_str().to_string(),
+            report: Arc::clone(report),
+        })))
+    }
+
     /// CDI の mounts（core の bind の 1 件ずつ。集計順）。
     pub fn mounts(&self) -> &[OciMount] {
         &self.mounts
@@ -255,18 +300,18 @@ impl CdiStartPlan {
     /// - 空: env も mounts もノードも無ければ `options` のまま
     /// - 申告: 同じ `source` を gpu の振り分けと core の検証へ渡す。launcher の申告（rootless のみ。#2241）との食い違いは
     ///   core が拒否する（`LaunchOptions::with_cdi_device_nodes`・launch の冒頭）
-    /// - エラー: hooks を持つ計画・rootful の申告は `Unimplemented`（`mknod` の配線は無い）。env・要求の誤り・tmpfs との重なりは core の検証の
-    ///   まま `InvalidArgument` で、`message` は core の固定文言（パス・キー・値を含まない。A09）
+    /// - エラー: rootful の申告は、hooks を持つ計画（hook はコンテナの uid 0 として走らせる前提。SEC-5）とノード（`mknod` の
+    ///   配線は無い）で `Unimplemented`。env・要求の誤り・tmpfs との重なりは core の検証のまま `InvalidArgument` で、
+    ///   `message` は core の固定文言（パス・キー・値を含まない。A09）
     pub fn apply_to_launch_options(
         &self,
         mut options: LaunchOptions,
         source: DevptsGidSource<'_>,
     ) -> Result<LaunchOptions, TraitError> {
-        if !self.hooks.is_empty() {
-            // 実行の配線は #5573 の後続。hook を落として起動しない（REPAIR-3）。
+        if !self.hooks.is_empty() && matches!(source, DevptsGidSource::Rootful) {
             return Err(TraitError::new(
                 ErrorCode::Unimplemented,
-                "CDI hooks are not run yet",
+                "CDI hooks are not run for a rootful launch",
             ));
         }
         if !self.env.is_empty() {
@@ -355,6 +400,51 @@ fn record_audit(event: AuditEvent, audit: Option<(&ContainerId, &dyn AuditSink)>
         && let (Ok(ts), Ok(pid)) = (AuditTimestamp::now(), current_pid())
     {
         let _ = sink.record(&AuditRecord::new(ts, pid, event).with_container_id(id.clone()));
+    }
+}
+
+/// init の pivot 前の段で hook を直列に走らせる（core の [`PrePivotHook`]。GPU-2・SEC-5）。
+///
+/// 実行ファイルと作業ディレクトリは、ホストで検査した fd から使う（パスを解決し直さない。OWASP A08）。
+struct CdiHookRunner {
+    hooks: Vec<CdiCreateContainerHook>,
+    exes: CdiHookExecutables,
+    work: CdiHookWorkDir,
+    id: String,
+    report: Arc<PrePivotReport>,
+}
+
+impl PrePivotHook for CdiHookRunner {
+    fn run(&self, rootfs: &Path) -> Result<(), TraitError> {
+        let stage = verify_hook_stage(rootfs).map_err(apply_error)?;
+        // pid ns の中の getpid は 1 のため、pivot 前に見えるホストの procfs から自分の pid を引く（gpu の `CdiHookState`）。
+        let pid = std::fs::read_link("/proc/self")
+            .ok()
+            .and_then(|p| p.to_str()?.parse().ok())
+            .ok_or_else(|| TraitError::new(ErrorCode::Internal, "failed to read the host pid"))?;
+        let state = CdiHookState::new(&self.id, pid).map_err(apply_error)?;
+        // この待ちは無期限ではない: hook ごとに gpu の期限（`CDI_HOOK_DEFAULT_TIMEOUT_SECS` か spec の `timeout`）で kill して戻り、
+        // 全体は launch の期限（`StartTimeouts::launch`）で親が init を kill する（`CdiStartPlan::pre_pivot_hook` の「時間」）。
+        run_create_container_hooks_with_recorder(
+            &stage,
+            &self.hooks,
+            Some(&self.exes),
+            &state,
+            &self.work,
+            &HookRuns(&self.report),
+        )
+        .map(drop)
+        .map_err(|e| apply_error(e.error))
+    }
+}
+
+/// hook ごとの成否・失敗の分類・所要時間を、起動元の記録器へ返す口へ写す（REPAIR-4。パス・argv・stderr は渡さない。A09）。
+struct HookRuns<'a>(&'a PrePivotReport);
+
+impl CdiHookRunRecorder for HookRuns<'_> {
+    fn record(&self, sample: CdiHookRunSample) {
+        let code = sample.error_code.map(|c| code_from_name(c.as_str()));
+        self.0.record(code, sample.latency);
     }
 }
 

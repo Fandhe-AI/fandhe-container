@@ -34,6 +34,7 @@ pub use layer_extractor::SubordinateLayerExtractor;
 pub use provider::{
     BundleDir, BundleListing, RootfsSource, SpecBundleProvider, UserResolveRequest,
 };
+pub(crate) use spec::check_device_requests;
 pub use spec::{
     AppliedUser, BundleFiles, ImageDefaults, PodNamespacePaths, ResolvedImage, RuntimeConfigJson,
     build_runtime_config, build_runtime_config_with_files,

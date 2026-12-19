@@ -51,7 +51,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tonic::codegen::tokio_stream::Empty;
 use tonic::{Request, Response, Status};
 
-use crate::bundle::{AppliedUser, ResolvedImage, resolve_log_path};
+use crate::bundle::{AppliedUser, ResolvedImage, check_device_requests, resolve_log_path};
 use crate::error::{CriError, CriErrorCode};
 use fandhe_container_core::traits::{
     ContainerId, ContainerLogPath, PodShmSource, StdinMode, TraitError,
@@ -3450,6 +3450,10 @@ impl CriRuntimeService {
             &sandbox.config,
             config.config(),
         )?;
+        // デバイスの要求は、記録の書き込みとイメージ展開の前に決定的に拒否する（GPU-2・CRI-2・SEC-1・#5570）。
+        if let Some(binding) = self.runtime.as_ref().filter(|_| in_flight) {
+            check_device_requests(config.config(), binding.adapter.annotation_reserve())?;
+        }
         // CRI ログの書き先は実行層接続時だけ結合して保持する（検証は bundle の供給元と同じ関数。#2671）。
         let resolved_log_path = if in_flight {
             resolve_log_path(&sandbox.config, config.config())?

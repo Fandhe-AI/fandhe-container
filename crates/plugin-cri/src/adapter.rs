@@ -630,12 +630,21 @@ impl CriPluginBackends {
     /// 実行層の呼び出しの待ち上限は [`PLUGIN_RUNTIME_TIMEOUT`] にする（CRI の既定 10 秒では supervisor の起動の受信期限
     /// 〔約 58.9 秒〕より先に結果不明へ倒れるため。REPAIR-5）。
     pub fn runtime_service(&self, bundles: Arc<dyn BundleProvider>) -> CriRuntimeService {
+        let adapter = RuntimeAdapter::new(Arc::clone(&self.runtime));
+        // 本番の create が足す注釈の分を、cri の入口の `cdi_devices` の上限から引く（GPU-2・#5570）。
+        #[cfg(target_os = "linux")]
+        let adapter = match &self.state_root {
+            Some(root) => adapter.with_annotation_reserve(crate::cdi_options::annotation_reserve(
+                &root.join(CRI_IMAGE_STORE_SUBDIR),
+            )),
+            None => adapter,
+        };
         let service = CriRuntimeService::with_recorder(Arc::new(CoreCriRecorder::new(
             Arc::clone(&self.recorder),
             Arc::clone(&self.oci_recorder),
         )))
         .with_runtime_timeout(PLUGIN_RUNTIME_TIMEOUT)
-        .with_runtime(RuntimeAdapter::new(Arc::clone(&self.runtime)), bundles);
+        .with_runtime(adapter, bundles);
         let service = match &self.pod_holder {
             Some(p) => service.with_pod_holder(Arc::clone(p)),
             None => service,
@@ -4252,6 +4261,63 @@ mod tests {
             call(production.runtime_service(bundles)).await,
             tonic::Code::NotFound
         );
+    }
+
+    /// GPU-2・CRI-2（#5570）: 状態ルートのある本番相当の構成は、create が足す注釈の分を引いて `cdi_devices` を入口で拒否する。
+    /// 同じ要求が注入で組んだ構成（引かない）と、少ない名前の本番相当では供給元（`UNIMPLEMENTED`）まで進む。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn gpu2_cri2_5570_annotation_reserve_is_wired_with_state_root() {
+        use fandhe_container_cri::runtime::v1::{
+            self, runtime_service_server::RuntimeService as _,
+        };
+        let injected = backends_for_pod_holder();
+        let mut production = backends_for_pod_holder();
+        production.state_root = Some(PathBuf::from("/nonexistent-state-root"));
+        // 16 件で 3,986 バイト（キーを含む）: 単独では core の上限 4,096 に収まり、足す注釈の分（200 バイト強）を加えると超える。
+        for (backends, count, expected) in [
+            (&production, 16, tonic::Code::InvalidArgument),
+            (&production, 1, tonic::Code::Unimplemented),
+            (&injected, 16, tonic::Code::Unimplemented),
+        ] {
+            let svc = backends.runtime_service(Arc::new(UnimplementedBundleProvider));
+            let sandbox = v1::RunPodSandboxRequest {
+                config: Some(v1::PodSandboxConfig {
+                    metadata: Some(v1::PodSandboxMetadata {
+                        name: "pod".into(),
+                        uid: "uid".into(),
+                        namespace: "ns".into(),
+                        attempt: 0,
+                    }),
+                    ..Default::default()
+                }),
+                runtime_handler: String::new(),
+            };
+            let sandbox = svc.run_pod_sandbox(tonic::Request::new(sandbox)).await;
+            let config = v1::ContainerConfig {
+                metadata: Some(v1::ContainerMetadata {
+                    name: "c".into(),
+                    attempt: 0,
+                }),
+                image: Some(v1::ImageSpec {
+                    image: "busybox:1.36".into(),
+                    ..Default::default()
+                }),
+                cdi_devices: (0..count)
+                    .map(|i| v1::CdiDevice {
+                        name: format!("v/c={i:0>242}"),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let create = v1::CreateContainerRequest {
+                pod_sandbox_id: sandbox.expect("sandbox").into_inner().pod_sandbox_id,
+                config: Some(config),
+                sandbox_config: None,
+            };
+            let e = svc.create_container(tonic::Request::new(create)).await;
+            assert_eq!(e.expect_err("rejected").code(), expected, "{count}");
+        }
     }
 
     /// 保持役を差さない状態の backends（注入の試験用）。

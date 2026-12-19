@@ -381,9 +381,20 @@ fn gpu2_sec1_reserved_annotation_keys_are_rejected() {
         let mut c = ctr();
         c.annotations
             .insert(key.into(), "vendor.example/gpu=0".into());
-        let e = build_runtime_config(&pod(), &c, &ImageDefaults::default()).unwrap_err();
-        assert_eq!(e.code(), CriErrorCode::InvalidArgument, "{key}");
-        assert_eq!(e.message(), "annotations is invalid");
+        for e in [
+            build_runtime_config(&pod(), &c, &ImageDefaults::default()).unwrap_err(),
+            validate_config(&pod(), &c).unwrap_err(),
+        ] {
+            assert_eq!(e.code(), CriErrorCode::InvalidArgument, "{key}");
+            assert_eq!(e.message(), "annotations is invalid");
+        }
+    }
+    // 対照: 隣のキーと普通の注釈は通る。
+    for key in ["io.fandhe.container.cri.cdi-devices2", "example.com/note"] {
+        let mut c = ctr();
+        c.annotations.insert(key.into(), "x".into());
+        build_runtime_config(&pod(), &c, &ImageDefaults::default()).expect(key);
+        validate_config(&pod(), &c).expect(key);
     }
 }
 

@@ -128,7 +128,7 @@ fn last_error() -> SysError {
 }
 
 /// 名前が 1 要素であることを確認する（複数要素は途中の symlink を辿るため入口で拒否）。
-fn check_single_component(name: &CStr) -> Result<(), SysError> {
+pub(crate) fn check_single_component(name: &CStr) -> Result<(), SysError> {
     let b = name.to_bytes();
     if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') {
         return Err(SysError::Os(22)); // EINVAL

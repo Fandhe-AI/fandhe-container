@@ -457,12 +457,14 @@ pub fn remove_stale_bounded(
             if !guard() {
                 return Ok(());
             }
-            // 片方の失敗でもう片方を残さない。
-            let removed = remove(&root, &id);
+            // 片方が失敗しても、もう片方を必ず試す。
+            let options_removed = remove(&root, &id);
             #[cfg(target_os = "linux")]
-            let removed = removed.and(crate::cdi_start::remove_hook_work_dirs(&root, &id));
+            let hooks_removed = crate::cdi_start::remove_hook_work_dirs(&root, &id);
+            #[cfg(not(target_os = "linux"))]
+            let hooks_removed = Ok(());
             lock.remove_lock_file();
-            removed
+            options_removed.and(hooks_removed)
         },
         timeout,
     )

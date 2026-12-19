@@ -429,7 +429,7 @@ impl CdiHookOwnedDir {
 impl CdiHookWorkDir {
     /// `<owner>/<一意名>` を 0700 で作る。一意名は排他作成で、既にある物は使わない。
     ///
-    /// - 前提: `owner` はパス区切りを含まない 1 要素（呼び出し側はコンテナ ID を渡す）
+    /// - `owner` が 1 要素でない名前（空・`.`・`..`・`/` 入り）なら、何も開かずに `Internal` で断る
     /// - エラー: `owner` が自分所有・0700 相当のディレクトリでなければ `PermissionDenied`
     pub fn create_owned(&self, owner: &str) -> Result<CdiHookOwnedDir, CdiApplyError> {
         let failed = || e(Code::Internal, "failed to create the hook work directory");
@@ -439,6 +439,8 @@ impl CdiHookWorkDir {
                 "hook work directory is not a private directory",
             )
         };
+        let owner_name = CString::new(owner).map_err(|_| failed())?;
+        sys::check_single_component(&owner_name).map_err(|_| failed())?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -448,7 +450,7 @@ impl CdiHookWorkDir {
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
         let path = self.path.join(owner).join(&leaf);
-        let owner = CString::new(owner).map_err(|_| failed())?;
+        let owner = owner_name;
         let name = CString::new(leaf).map_err(|_| failed())?;
         let base = self.fd.try_clone().map_err(|_| failed())?;
         for _ in 0..OWNED_DIR_ATTEMPTS {
@@ -483,9 +485,11 @@ impl CdiHookWorkDir {
     /// `owner` の場所を、起動が残した物ごと全部消す（無ければ成功）。
     ///
     /// - 前提: `owner` を使う起動がもう無いことを、呼び出し側が確かめている
+    /// - `owner` が 1 要素でない名前（空・`.`・`..`・`/` 入り）なら、何も開かずに `Internal` で断る
     /// - エラー: symlink・自分所有でない物・別のマウントは、中へ入らず消さずに `Internal`
     pub fn remove_owner(&self, owner: &str) -> Result<(), CdiApplyError> {
         let owner = CString::new(owner).map_err(|_| remove_failed())?;
+        sys::check_single_component(&owner).map_err(|_| remove_failed())?;
         remove_private_dir(&self.fd, &owner).map_err(|_| remove_failed())
     }
 }
@@ -1954,9 +1958,29 @@ mod tests {
         }
         assert!(t.work().join("link").is_symlink());
         assert!(loose.join("keep").exists() && other.dir().path.exists());
+
+        // 名前の先をどれも自分所有の 0700 にし、権限の検査では止まらない形で断ることを確かめる。
+        let private = fs::Permissions::from_mode(0o700);
+        fs::set_permissions(&t.0, private.clone()).unwrap();
+        let keeps = [t.0.clone(), t.0.join("outside"), t.work().join("b/x")].map(|dir| {
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, private.clone()).unwrap();
+            fs::write(dir.join("keep"), "x").unwrap();
+            dir.join("keep")
+        });
+        let count = |dir: &Path| fs::read_dir(dir).unwrap().count();
+        let before = (count(&t.0), count(&t.work()));
         for name in ["", ".", "..", "b/x", "../outside"] {
-            assert!(base.create_owned(name).is_err(), "{name:?}");
-            assert!(base.remove_owner(name).is_err(), "{name:?}");
+            let err = base.create_owned(name).unwrap_err();
+            assert_eq!(err.code(), Code::Internal, "{name:?}");
+            assert_eq!(err.message(), "failed to create the hook work directory");
+            let err = base.remove_owner(name).unwrap_err();
+            assert_eq!(err.code(), Code::Internal, "{name:?}");
+            assert_eq!(err.message(), "failed to remove the hook work directory");
+            for keep in &keeps {
+                assert_eq!(fs::read(keep).unwrap(), b"x", "{name:?}");
+            }
+            assert_eq!((count(&t.0), count(&t.work())), before, "{name:?}");
         }
     }
 

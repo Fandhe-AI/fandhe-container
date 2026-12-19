@@ -392,7 +392,7 @@
     <試験バイナリ> --cuda-workload
   ```
 
-- supervisor の pivot 前の CDI hook の root 前提試験（GPU-2・SEC-5・#5573。`crates/supervisor/tests/cdi_start.rs` の `gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage`）: 自分を `unshare --mount` の下で再実行し、自己 bind と `<rootfs>/proc` を組んだ rootfs で、`CdiStartPlan::pre_pivot_hook` が返す処理の `run` が hook を spec の順に実行し、stdin の state にコンテナ ID とホストから見た pid が載ることと、失敗した hook の後を走らせず `FailedPrecondition`・`hook exited with failure` を返すことを照合する。失敗の後に pivot へ進まないことは core の `production_launcher` のシナリオ CDI-H が受け持つ。必要環境は root と util-linux の `unshare`・`mount`。CI は回さず、実機の実行は人間担当（`cdi_device_nodes_root` と同じ扱い）。成功行は `gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage: ok`:
+- supervisor の pivot 前の CDI hook の root 前提試験（GPU-2・SEC-5・#5573。`crates/supervisor/tests/cdi_start.rs` の `gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage`）: 自分を `unshare --mount` の下で再実行し、自己 bind と `<rootfs>/proc` を組んだ rootfs で、`CdiStartPlan::open_pre_pivot_hook` が返す処理の `run` が hook を spec の順に実行し、stdin の state にコンテナ ID とホストから見た pid が載ることと、失敗した hook の後を走らせず `FailedPrecondition`・`hook exited with failure` を返すことを照合する。失敗の後に pivot へ進まないことは core の `production_launcher` のシナリオ CDI-H が受け持つ。必要環境は root と util-linux の `unshare`・`mount`。CI は回さず、実機の実行は人間担当（`cdi_device_nodes_root` と同じ扱い）。成功行は `gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage: ok`:
 
   ```bash
   sudo -E cargo test -p fandhe-container-supervisor --test cdi_start -- --ignored

@@ -251,7 +251,7 @@ fn gpu2_sec5_5573_pre_pivot_hook_prepares_the_work_dir() {
     let empty_root = scratch.path().join("empty");
     std::fs::create_dir(&empty_root).unwrap();
     assert!(
-        none.pre_pivot_hook(&id, &empty_root, None, &report())
+        none.open_pre_pivot_hook(&id, &empty_root, None, &report())
             .unwrap()
             .is_none()
     );
@@ -261,28 +261,29 @@ fn gpu2_sec5_5573_pre_pivot_hook_prepares_the_work_dir() {
     std::fs::create_dir(&root).unwrap();
     // 作業場所の信頼の検査は group / other の書き込みを拒否する。umask に依らせない。
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(
-        with_hooks
-            .pre_pivot_hook(&id, &root, None, &report())
-            .unwrap()
-            .is_some()
-    );
+    let (_, first) = with_hooks
+        .open_pre_pivot_hook(&id, &root, None, &report())
+        .unwrap()
+        .expect("hooks give a pre-pivot hook");
     let work = root.join(CDI_HOOK_WORK_DIR_NAME);
     let mode = std::fs::metadata(&work).unwrap().permissions().mode() & 0o7777;
     assert_eq!((CDI_HOOK_WORK_DIR_NAME, mode), ("@cdi-hooks", 0o700));
     // 既にあれば使い、この起動の場所は ID の下に分ける。
-    assert!(
-        with_hooks
-            .pre_pivot_hook(&id, &root, None, &report())
-            .unwrap()
-            .is_some()
-    );
+    let (_, second) = with_hooks
+        .open_pre_pivot_hook(&id, &root, None, &report())
+        .unwrap()
+        .expect("hooks give a pre-pivot hook");
     assert_eq!(std::fs::read_dir(&work).unwrap().count(), 1);
     assert_eq!(std::fs::read_dir(work.join("c1")).unwrap().count(), 2);
+    // 受け取った回収口は自分の場所だけを消し、最後の 1 件で ID のディレクトリも消える。
+    first.remove().unwrap();
+    assert_eq!(std::fs::read_dir(work.join("c1")).unwrap().count(), 1);
+    second.remove().unwrap();
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
 
     std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o777)).unwrap();
     let err = with_hooks
-        .pre_pivot_hook(&id, &root, None, &report())
+        .open_pre_pivot_hook(&id, &root, None, &report())
         .err()
         .unwrap();
     assert_eq!(
@@ -318,8 +319,8 @@ fn gpu2_sec5_5573_pre_pivot_hook_refuses_an_unprepared_stage() {
     let marker = marker.to_str().unwrap();
     let plan = hooked_plan(&[hook("/usr/bin/touch", &["touch", marker])]);
     let id = ContainerId::new("c1").unwrap();
-    let runner = plan
-        .pre_pivot_hook(&id, scratch.path(), None, &report())
+    let (runner, work) = plan
+        .open_pre_pivot_hook(&id, scratch.path(), None, &report())
         .unwrap()
         .expect("hooks give a pre-pivot hook");
     let rootfs = scratch.path().join("rootfs");
@@ -346,6 +347,7 @@ fn gpu2_sec5_5573_pre_pivot_hook_refuses_an_unprepared_stage() {
         assert_eq!((err.code(), err.message()), (code, message), "{path:?}");
     }
     assert!(!Path::new(marker).exists(), "no hook may run");
+    work.remove().unwrap();
 }
 
 /// GPU-2・SEC-5・#5573: 自己 bind と `<rootfs>/proc` を組んだ pivot 前の段で、hook が spec の順に実際に走り、stdin の
@@ -395,7 +397,10 @@ fn gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage() {
         hook("/usr/bin/tee", &["tee", &state]),
         hook("/usr/bin/touch", &["touch", &second]),
     ]);
-    let runner = ok.pre_pivot_hook(&id, t, None, &report()).unwrap().unwrap();
+    let (runner, work) = ok
+        .open_pre_pivot_hook(&id, t, None, &report())
+        .unwrap()
+        .unwrap();
     runner.run(&rootfs).unwrap();
     let got = std::fs::read_to_string(&state).unwrap();
     let pid = std::process::id();
@@ -406,13 +411,14 @@ fn gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage() {
         "{got}"
     );
     assert!(Path::new(&second).exists(), "the second hook must run");
+    work.remove().unwrap();
 
     let failing = hooked_plan(&[
         hook("/usr/bin/false", &["false"]),
         hook("/usr/bin/touch", &["touch", &after]),
     ]);
-    let runner = failing
-        .pre_pivot_hook(&id, t, None, &report())
+    let (runner, work) = failing
+        .open_pre_pivot_hook(&id, t, None, &report())
         .unwrap()
         .unwrap();
     let err = runner.run(&rootfs).unwrap_err();
@@ -424,6 +430,7 @@ fn gpu2_sec5_5573_pre_pivot_hook_runs_hooks_in_the_stage() {
         !Path::new(&after).exists(),
         "no hook may run after a failure"
     );
+    work.remove().unwrap();
     println!("{NAME}: ok");
 }
 

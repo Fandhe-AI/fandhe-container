@@ -99,7 +99,7 @@
 //! - 実機（user namespace・実マウント）での確認は #1916。
 
 use std::cell::RefCell;
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::io::Read as _;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -1679,10 +1679,11 @@ fn pin_target(
                         fd
                     }
                     Ok(None) => reopen_created(spec, kind, parent, &c_leaf, state)?,
-                    Err((what, detail)) => {
+                    Err(e) => {
+                        let what = e.what;
                         return Err(failed(
                             spec,
-                            &format!("mkdirat(bind mount target) {what}: {detail}"),
+                            &format!("mkdirat(bind mount target) {what}: {}", e.detail()),
                         ));
                     }
                 }
@@ -1736,10 +1737,11 @@ fn open_parents_recording(
                             super::open_error(e, true, Path::new("/"), parents).at_stage(STAGE),
                         )
                     })?,
-                    Err((what, detail)) => {
+                    Err(e) => {
+                        let what = e.what;
                         return Err(failed(
                             spec,
-                            &format!("mkdirat(bind mount target) {what}: {detail}"),
+                            &format!("mkdirat(bind mount target) {what}: {}", e.detail()),
                         ));
                     }
                 }
@@ -2336,11 +2338,57 @@ fn join_detail(detail: String, extra: Option<String>) -> String {
     }
 }
 
-/// `create_dir_proven` の結果（作った fd と `(dev, ino)`、既存なら `None`、失敗は段名と詳細）。
+/// `create_dir_proven` の失敗。段名・元の原因と、片付けられなかったものの詳細。
+#[derive(Debug)]
+pub(super) struct CreateDirError {
+    pub(super) what: &'static str,
+    /// 元の errno（検証に通らなかった・後始末だけが失敗したときは `None`）。
+    pub(super) errno: Option<SysError>,
+    cause: String,
+    leftover: Option<String>,
+}
+
+impl CreateDirError {
+    fn os(what: &'static str, errno: SysError, leftover: Option<String>) -> Self {
+        Self {
+            what,
+            errno: Some(errno),
+            cause: super::describe(errno),
+            leftover,
+        }
+    }
+
+    fn other(what: &'static str, cause: &str, leftover: Option<String>) -> Self {
+        Self {
+            what,
+            errno: None,
+            cause: cause.to_owned(),
+            leftover,
+        }
+    }
+
+    /// 元のエラー文（消し残しがあれば併記）。
+    pub(super) fn detail(self) -> String {
+        join_detail(self.cause, self.leftover)
+    }
+
+    /// FS・カーネルが `RENAME_NOREPLACE` に対応しないために配置できず、何も残していないか。
+    /// 名前は検証済みの 1 要素なので、`EINVAL` は FS の未対応を表す（`sys::rename_noreplace_at`）。
+    pub(super) fn place_unsupported(&self) -> bool {
+        self.what == "rename"
+            && self.leftover.is_none()
+            && matches!(
+                self.errno,
+                Some(SysError::Os(sys::EINVAL | sys::ENOSYS | sys::EOPNOTSUPP))
+            )
+    }
+}
+
+/// `create_dir_proven` の結果（作った fd と `(dev, ino)`、既存なら `None`）。
 ///
 /// 3 つ目はステージングディレクトリを消せなかったときの詳細。配置は済んでいるため `Ok` で返し、呼び出し側が
-/// 配置した実体を `created_dirs` / `created_dir_ids` へ記録してからエラー扱いにする（記録しないと後始末が回収できない）。
-type CreateProven = Result<Option<(OwnedFd, (u64, u64), Option<String>)>, (&'static str, String)>;
+/// 配置した実体を記録してからエラー扱いにする（記録しないと後始末が回収できない）。
+type CreateProven = Result<Option<(OwnedFd, (u64, u64), Option<String>)>, CreateDirError>;
 
 /// `parent` 配下に新しいディレクトリ `name` を作り、自分が作った実体であることを証明した fd と `(dev, ino)` を返す。
 /// 既に `name` がある（競合を含む）ときは `Ok(None)`（何も作らない）。
@@ -2352,7 +2400,7 @@ type CreateProven = Result<Option<(OwnedFd, (u64, u64), Option<String>)>, (&'sta
 /// (3) `RENAME_NOREPLACE` の `renameat2` で `name` へ原子的に移す（inode は変わらない）。
 /// 記録する実体は常に自分が作ったものになる。ステージングディレクトリは成否に関わらず空にして消し、
 /// 削除の失敗はエラーに併記する（SEC-1・REPAIR-4）。
-fn create_dir_proven(parent: BorrowedFd<'_>, name: &CString) -> CreateProven {
+pub(super) fn create_dir_proven(parent: BorrowedFd<'_>, name: &CString) -> CreateProven {
     let errno = |e: SysError| super::describe(e);
     let seq = QUARANTINE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -2362,9 +2410,10 @@ fn create_dir_proven(parent: BorrowedFd<'_>, name: &CString) -> CreateProven {
         ".fandhe-stage-{}-{seq}-{nanos:08x}",
         std::process::id()
     ))
-    .map_err(|_| ("mkdir", "invalid staging name".to_owned()))?;
-    let inner = CString::new("new").map_err(|_| ("mkdir", "invalid staging name".to_owned()))?;
-    sys::mkdir_at(parent, &stage, QUARANTINE_MODE).map_err(|e| ("mkdir", errno(e)))?;
+    .map_err(|_| CreateDirError::other("mkdir", "invalid staging name", None))?;
+    let inner = c"new";
+    sys::mkdir_at(parent, &stage, QUARANTINE_MODE)
+        .map_err(|e| CreateDirError::os("mkdir", e, None))?;
     let drop_stage = || -> Option<String> {
         sys::remove_dir_at(parent, &stage).err().map(|e| {
             format!(
@@ -2375,7 +2424,7 @@ fn create_dir_proven(parent: BorrowedFd<'_>, name: &CString) -> CreateProven {
     };
     let sdir = match sys::open_dir_path_nofollow(Some(parent), &stage) {
         Ok(fd) => fd,
-        Err(e) => return Err(("open", join_detail(errno(e), drop_stage()))),
+        Err(e) => return Err(CreateDirError::os("open", e, drop_stage())),
     };
     match fstat_fd(sdir.as_fd()) {
         Ok(st)
@@ -2383,21 +2432,18 @@ fn create_dir_proven(parent: BorrowedFd<'_>, name: &CString) -> CreateProven {
                 && st.uid == sys::effective_uid()
                 && st.mode & 0o777 == QUARANTINE_MODE => {}
         Ok(_) => {
-            return Err((
+            return Err(CreateDirError::other(
                 "verify",
-                join_detail(
-                    "the staging directory is not private to this process; left in place"
-                        .to_owned(),
-                    drop_stage(),
-                ),
+                "the staging directory is not private to this process; left in place",
+                drop_stage(),
             ));
         }
-        Err(e) => return Err(("verify", join_detail(errno(e), drop_stage()))),
+        Err(e) => return Err(CreateDirError::os("verify", e, drop_stage())),
     }
     // ステージング内の `new`（作っていれば）とステージング自体を消し、失敗を元のエラーへ併記する。
     let unstage = |made: bool| -> Option<String> {
         let first = if made {
-            sys::remove_dir_at(sdir.as_fd(), &inner)
+            sys::remove_dir_at(sdir.as_fd(), inner)
                 .err()
                 .map(|e| format!("removing the staged directory failed: {}", errno(e)))
         } else {
@@ -2409,29 +2455,49 @@ fn create_dir_proven(parent: BorrowedFd<'_>, name: &CString) -> CreateProven {
             (Some(a), Some(b)) => Some(format!("{a}; {b}")),
         }
     };
-    if let Err(e) = sys::mkdir_at(sdir.as_fd(), &inner, DIR_MODE) {
-        return Err(("mkdir", join_detail(errno(e), unstage(false))));
+    if let Err(e) = sys::mkdir_at(sdir.as_fd(), inner, DIR_MODE) {
+        return Err(CreateDirError::os("mkdir", e, unstage(false)));
     }
-    let fd = match sys::open_dir_path_nofollow(Some(sdir.as_fd()), &inner) {
+    let fd = match sys::open_dir_path_nofollow(Some(sdir.as_fd()), inner) {
         Ok(fd) => fd,
-        Err(e) => return Err(("open", join_detail(errno(e), unstage(true)))),
+        Err(e) => return Err(CreateDirError::os("open", e, unstage(true))),
     };
     if let Err(e) = fix_dir_mode(fd.as_fd()) {
-        return Err(("chmod", join_detail(errno(e), unstage(true))));
+        return Err(CreateDirError::os("chmod", e, unstage(true)));
     }
     let id = match fstat_fd(fd.as_fd()) {
         Ok(st) => (st.dev, st.ino),
-        Err(e) => return Err(("verify", join_detail(errno(e), unstage(true)))),
+        Err(e) => return Err(CreateDirError::os("verify", e, unstage(true))),
     };
-    match sys::rename_noreplace_at(sdir.as_fd(), &inner, parent, name) {
+    match place_noreplace(sdir.as_fd(), inner, parent, name) {
         Ok(()) => Ok(Some((fd, id, drop_stage()))),
         // 既に同名がある。作った分は捨てて、既存を使わせる。
         Err(SysError::Os(sys::EEXIST)) => match unstage(true) {
             None => Ok(None),
-            Some(x) => Err(("rmdir", x)),
+            Some(x) => Err(CreateDirError::other("rmdir", &x, None)),
         },
-        Err(e) => Err(("rename", join_detail(errno(e), unstage(true)))),
+        Err(e) => Err(CreateDirError::os("rename", e, unstage(true))),
     }
+}
+
+/// ステージングの中の `staged` を、既存を上書きせずに `parent` の `name` へ移す。試験だけが失敗と差し替えを挟める。
+fn place_noreplace(
+    stage: BorrowedFd<'_>,
+    staged: &CStr,
+    parent: BorrowedFd<'_>,
+    name: &CStr,
+) -> Result<(), SysError> {
+    #[cfg(test)]
+    {
+        super::tmpfs::tests::race("before place");
+        if let Some(e) = super::tmpfs::tests::RENAME_FAIL.with(|f| f.get()) {
+            return Err(e);
+        }
+    }
+    sys::rename_noreplace_at(stage, staged, parent, name)?;
+    #[cfg(test)]
+    super::tmpfs::tests::race("created");
+    Ok(())
 }
 
 /// rootfs とその祖先の `(st_dev, st_ino)`（先頭が rootfs 自身）。`..` を `O_NOFOLLOW` で辿り、同じ位置に戻ったら
@@ -4813,10 +4879,8 @@ mod tests {
         let root = fx.rootfs_fd();
         CHMOD_FAIL.with(|f| f.set(Some(SysError::Os(sys::EPERM))));
         let err = create_dir_proven(root.as_fd(), &c"made".to_owned()).expect_err("chmod fails");
-        assert_eq!(
-            err,
-            ("chmod", "Operation not permitted (os error 1)".to_owned())
-        );
+        assert_eq!(err.what, "chmod");
+        assert_eq!(err.detail(), "Operation not permitted (os error 1)");
         let left: Vec<_> = std::fs::read_dir(&fx.rootfs)
             .expect("read_dir")
             .map(|e| e.expect("entry").file_name())

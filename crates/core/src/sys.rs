@@ -5074,16 +5074,15 @@ pub(crate) fn open_path_nofollow_at(
 /// `EINVAL` は 2 つの原因で返る。(a) 名前が 1 要素でない（上記。syscall 前に拒否）、(b) 改名先の FS が
 /// `RENAME_NOREPLACE` を持たない（カーネルの返り値）。(b) でも `rename(2)` の上書き改名へは縮退しない
 /// （fail-closed）。呼び出し側では、`remove_verified` は `rename` の失敗を報告して要素を残し、`create_dir_proven` は
-/// ステージングを片付けたうえで `rename` の失敗を報告する。`renameat2` を持たないカーネル（3.15 未満）の
-/// `ENOSYS` は `SysError::Os(ENOSYS)` のまま返る。
+/// ステージングを片付けたうえで `rename` の失敗を報告する。bind mount はそのまま拒否し、tmpfs・ファイル注入の
+/// マウント先だけは `EINVAL`・`ENOSYS`・`EOPNOTSUPP` を未対応と見て `mkdirat` に戻す（mode は固定しない）。`renameat2` を
+/// 持たないカーネル（3.15 未満）の `ENOSYS` は `SysError::Os(ENOSYS)` のまま返る。
 ///
-/// (a)・(b) を別のエラーに分けない理由（#2131）: (a) は呼び出し側のプログラミングの誤りで、syscall 前に拒否され
-/// 単体テストで固定される（本番の呼び出し元は生成した名前・検証済みの名前しか渡さない）。(b) は環境の要因で、
-/// 上の 2 つの呼び出し側はどちらの原因でも同じく fail-closed に倒し、`EINVAL` では分岐しない（分岐するのは
-/// `ENOENT`・`EEXIST` だけ）。原因は errno のまま報告される。`SysError` は crate 全体で網羅 `match` されており、
-/// variant の追加は影響が広い。呼び出し側が原因ごとに扱いを変える必要が出た時点で追加する。
-/// #2165 で再確認した結果も同じで、見送った。`RENAME_NOREPLACE` は本関数内の固定値で外からフラグを渡す経路は無い。
-/// 再検討するのは、`EINVAL` で扱いを変える呼び出し側が現れたとき、フラグを外から渡す API を足すとき（SEC-1・OCI-4）。
+/// (a)・(b) を別のエラーに分けない理由（#2131・#2165）: (a) は呼び出し側のプログラミングの誤りで、syscall 前に拒否され
+/// 単体テストで固定される（本番の呼び出し元は生成した名前・検証済みの名前しか渡さない）。このため `EINVAL` で分岐する
+/// `create_dir_proven` の呼び出し側に届くのは (b) だけで、仮に (a) が届いても、戻した先の `mkdir_at` が同じ検証で拒否する。
+/// `SysError` は crate 全体で網羅 `match` されており、variant の追加は影響が広い。再検討するのは、検証していない名前を
+/// 渡す呼び出し側が現れたとき、フラグを外から渡す API を足すとき（`RENAME_NOREPLACE` は本関数内の固定値。SEC-1・OCI-4）。
 ///
 /// libc の `renameat2` ではなく `syscall(2)` で発行する。Rust 同梱の musl の `libc.a` にラッパーが無く、
 /// `aarch64-unknown-linux-musl` でリンクできないため（#4773・MAC-4）。

@@ -47,6 +47,7 @@ mod temp_rootfs;
 #[cfg(target_os = "linux")]
 mod linux {
     use crate::temp_rootfs;
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -113,6 +114,10 @@ mod linux {
         // 差し替えシナリオ用: 検査後に改名される既存のマウント先。
         temp_rootfs::create_dir_chain(&base, &["swap"]);
         std::os::unix::fs::symlink("outside", base.join("link")).expect("create rootfs/link");
+        // mode の照合用: 自動作成する親の、既にある親。0755 とも umask 0077 の結果とも違う mode にする。
+        temp_rootfs::create_dir_chain(&base, &["pre"]);
+        std::fs::set_permissions(base.join("pre"), std::fs::Permissions::from_mode(0o711))
+            .expect("chmod rootfs/pre");
         Rootfs(base)
     }
 
@@ -146,10 +151,13 @@ mod linux {
         }
     }
 
-    /// 自身を `--child <rootfs>` で起動する。分離後の最初の子なので新しい PID namespace の PID 1 になる。
+    /// 自身を `--child <rootfs>` で umask 0077 にして起動する。分離後の最初の子なので新しい PID namespace の PID 1 になる。
     fn run_child(rootfs: &Path, rootful: bool) {
         let exe = std::env::current_exe().expect("current_exe");
-        let mut child = Command::new(exe)
+        // umask はプロセス全体に効くため、子だけを 0077 で起動する（`exec` で置き換わるので PID 1 のまま）。
+        let mut child = Command::new("sh")
+            .args(["-c", "umask 077; exec \"$0\" \"$@\""])
+            .arg(exe)
             .arg("--child")
             .arg(rootfs)
             .arg(if rootful { "--rootful" } else { "--rootless" })
@@ -280,8 +288,9 @@ mod linux {
     /// 3. 順序の証跡: `/dev` 配下の宛先（既定の `/dev/shm`）を含む集合を `create_default_devices` の結果なしで `mount_tmpfs`
     ///    に渡すと、`failed_precondition` で拒否され `dev/shm` も作られないこと
     /// 4. 成功経路: `/dev/shm`（未指定の既定 64 MiB。`ensure_default_dev_shm`）・`/scratch`（128 KiB）・`/roexec`（`ro,exec`・64 KiB）・
-    ///    `/nosize`（サイズ未指定）を適用 → `pivot_root` の後、rootfs の自己 bind の `/` に `nodev`
-    ///    が付いていること（`PivotReport::rootfs_nodev` と mountinfo。rootful・rootless とも常に付与）、`/proc/self/mountinfo` で 4
+    ///    `/nosize`（サイズ未指定）・`/pre/a/b`（既にある `pre` の下）を適用 → 子の umask は 0077 でも、作った親とマウント先は
+    ///    0755 で、既にあった `pre` は 0711 のままなこと → `pivot_root` の後、rootfs の自己 bind の `/` に `nodev`
+    ///    が付いていること（`PivotReport::rootfs_nodev` と mountinfo。rootful・rootless とも常に付与）、`/proc/self/mountinfo` で 5
     ///    件が fstype `tmpfs`・`nosuid,nodev` で存在し、`noexec` / `ro` が指定どおりであること、サイズ指定の 3
     ///    件が指定サイズであること、サイズ未指定の件に `size=` が出ないこと（カーネル既定のまま）、
     ///    マウント先の `stat` のモードが 1777 であること
@@ -295,7 +304,14 @@ mod linux {
             1,
             "child must be PID 1 of the new PID namespace"
         );
+        let status = std::fs::read_to_string("/proc/thread-self/status").expect("read status");
+        assert!(
+            status.lines().any(|l| l == "Umask:\t0077"),
+            "the child must run with umask 0077"
+        );
         let isolation = MountIsolation::establish().expect("establish mount isolation");
+        // rootfs の自己 bind より前に開いた fd からは、後で載るマウントに覆われない下の実体が見える。
+        let under = std::fs::File::open(rootfs).expect("open the underlying rootfs");
         let prepared = prepare_rootfs(&isolation, rootfs).expect("prepare rootfs");
         rollback_scenario(&isolation, &prepared, rootfs);
         swap_scenario(&isolation, &prepared, rootfs);
@@ -311,6 +327,8 @@ mod linux {
         set.push(roexec).expect("push roexec");
         set.push(TmpfsMountSpec::new("/nosize", None).expect("nosize spec"))
             .expect("push nosize");
+        set.push(TmpfsMountSpec::new("/pre/a/b", None).expect("nested spec"))
+            .expect("push nested");
         // `/dev/shm` は指定せず、既定 64 MiB が集合の先頭へ足されることを使う。
         assert_eq!(
             set.ensure_default_dev_shm().expect("default shm"),
@@ -348,8 +366,27 @@ mod linux {
                 ("/scratch", Some(131_072), false, false),
                 ("/roexec", Some(65_536), true, true),
                 ("/nosize", None, false, false),
+                ("/pre/a/b", None, false, false),
             ]
         );
+        for (rel, want) in [
+            ("pre", 0o711),
+            ("pre/a", 0o755),
+            ("pre/a/b", 0o755),
+            ("scratch", 0o755),
+            ("roexec", 0o755),
+            ("nosize", 0o755),
+            ("dev/shm", 0o755),
+        ] {
+            let path = format!("/proc/thread-self/fd/{}/{rel}", under.as_raw_fd());
+            let mode = std::fs::metadata(&path)
+                .unwrap_or_else(|e| panic!("stat the underlying {rel}: {e}"))
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, want, "the underlying {rel} under umask 0077");
+        }
+        drop(under);
 
         let report = pivot_root(&isolation, prepared).expect("pivot_root");
 
@@ -373,6 +410,7 @@ mod linux {
             ("/scratch", Some("size=128k"), false, true),
             ("/roexec", Some("size=64k"), true, false),
             ("/nosize", None, false, true),
+            ("/pre/a/b", None, false, true),
         ] {
             let (_, opts, fstype, sup) = info
                 .lines()

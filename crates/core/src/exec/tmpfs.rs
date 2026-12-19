@@ -71,6 +71,7 @@ use crate::sys::{self, SysError};
 use crate::tmpfs::{TmpfsMountSet, TmpfsMountSpec};
 use crate::traits::types::ErrorCode;
 
+use super::bind_mounts::create_dir_proven;
 use super::devices::DevMountIdentity;
 use super::{
     DeviceReport, ExecError, IsolationStage, MountIsolation, PreparedRootfs, ViolationReason,
@@ -451,13 +452,61 @@ pub(super) fn fix_dir_mode(dir: BorrowedFd<'_>) -> Result<(), SysError> {
     sys::chmod_pinned(dir, DIR_MODE)
 }
 
+/// `parent` に無いディレクトリ `name` を作り、自分が作ったときだけ `record` を呼ぶ（SUP-12・SEC-1）。
+///
+/// 自分の実体と証明できた fd は `Some`（mode は umask に依らず [`DIR_MODE`]。[`create_dir_proven`]）。競合で先に作られたら `None`。
+/// `renameat2` の `RENAME_NOREPLACE` に未対応の FS だけは `mkdirat` に戻して `None` を返す。開き直した実体を自分のものと
+/// 証明できず、差し替えられた別のディレクトリを緩めうるため、mode は固定しない（umask で削られたまま残る。0077 なら 0700）。
+fn create_component(
+    parent: BorrowedFd<'_>,
+    name: &CString,
+    record: impl FnOnce(),
+) -> Result<Option<OwnedFd>, ExecError> {
+    let e = match create_dir_proven(parent, name) {
+        Ok(Some((fd, _, leftover))) => {
+            // 消し残しをエラーにする前に記録する（配置済みの実体を後始末が消せるように）。
+            record();
+            return match leftover {
+                None => Ok(Some(fd)),
+                Some(detail) => Err(ExecError::new(
+                    ErrorCode::FailedPrecondition,
+                    STAGE,
+                    format!("rmdir(mount target) failed: {detail}"),
+                )),
+            };
+        }
+        Ok(None) => return Ok(None),
+        Err(e) => e,
+    };
+    if e.place_unsupported() {
+        match sys::mkdir_at(parent, name, DIR_MODE) {
+            Ok(()) => record(),
+            Err(SysError::Os(sys::EEXIST)) => {}
+            Err(e) => return Err(ExecError::from_sys(e, STAGE, "mkdirat(mount target)")),
+        }
+        #[cfg(test)]
+        tests::race("created");
+        return Ok(None);
+    }
+    let what = match e.what {
+        "mkdir" => "mkdirat",
+        other => other,
+    };
+    let code = e.errno.map_or(ErrorCode::FailedPrecondition, |errno| {
+        ExecError::from_sys(errno, STAGE, what).code
+    });
+    Err(ExecError::new(
+        code,
+        STAGE,
+        format!("{what}(mount target) failed: {}", e.detail()),
+    ))
+}
+
 /// `root` から `names` を 1 要素ずつ `O_PATH|O_DIRECTORY|O_NOFOLLOW` で開く。
 ///
-/// - `created` が `Some`: 無い要素を作って開き直し、`mkdirat` が成功した要素の添字を追記してから mode を 0755 に
-///   固定する。失敗しても作った分は残り、呼び出し側が添字で消す。既存・競合で先に作られた要素の mode は変えない
+/// - `created` が `Some`: 無い要素を [`create_component`] で作り、作った要素の添字を追記する。失敗しても作った分は
+///   残り、呼び出し側が添字で消す。既存・競合で先に作られた要素は追記せず、mode も変えない
 /// - `created` が `None`: 作らずに `path_missing` の違反記録付きで拒否する（事後検証・後始末。副作用を持たせない）
-/// - 残余: 作成と開き直しの間に親へ書ける者（rootfs を共有する別コンテナなど）が改名で差し替えると、同じ親の中の
-///   別のディレクトリが 0755 になりうる。`create_dir_proven` の手順は `renameat2` 未対応の FS で tmpfs を拒むため使わない
 pub(super) fn open_chain(
     root: BorrowedFd<'_>,
     rootfs: &std::path::Path,
@@ -474,29 +523,17 @@ pub(super) fn open_chain(
         let next = match sys::open_dir_path_nofollow(Some(parent), &c) {
             Ok(fd) => fd,
             Err(SysError::Os(sys::ENOENT)) if created.is_some() => {
-                #[cfg(test)]
-                if tests::MKDIR_RACE.with(|f| f.take()) {
-                    sys::mkdir_at(parent, &c, 0o700).expect("racer mkdir");
-                }
-                let made = match sys::mkdir_at(parent, &c, DIR_MODE) {
-                    Ok(()) => {
-                        // mode の固定に失敗しても後始末が消せるよう、先に記録する。
-                        if let Some(list) = created.as_deref_mut() {
-                            list.push(index);
-                        }
-                        true
+                let record = || {
+                    if let Some(list) = created.as_deref_mut() {
+                        list.push(index);
                     }
-                    Err(SysError::Os(sys::EEXIST)) => false,
-                    Err(e) => return Err(ExecError::from_sys(e, STAGE, "mkdirat(mount target)")),
                 };
-                // 競合で先に作られた場合も、開き直しで種別（symlink・非ディレクトリ）を検証する。
-                let fd = sys::open_dir_path_nofollow(Some(parent), &c)
-                    .map_err(|e| open_error(e, true, rootfs, names).at_stage(STAGE))?;
-                if made {
-                    fix_dir_mode(fd.as_fd())
-                        .map_err(|e| ExecError::from_sys(e, STAGE, "chmod(mount target)"))?;
+                match create_component(parent, &c, record)? {
+                    Some(fd) => fd,
+                    // 名前で開き直して種別（symlink・非ディレクトリ）を検証する。自分の実体とは限らないので mode は触らない。
+                    None => sys::open_dir_path_nofollow(Some(parent), &c)
+                        .map_err(|e| open_error(e, true, rootfs, names).at_stage(STAGE))?,
                 }
-                fd
             }
             Err(e) => return Err(open_error(e, true, rootfs, names).at_stage(STAGE)),
         };
@@ -727,9 +764,31 @@ pub(super) mod tests {
     }
 
     thread_local! {
-        /// 真なら、次の `open_chain` の `mkdirat` の直前に、他者が同じ名前を 0700 で作る（1 回で消える）。
-        pub(in crate::exec) static MKDIR_RACE: std::cell::Cell<bool> =
-            const { std::cell::Cell::new(false) };
+        /// `create_dir_proven` の配置（`renameat2`）に返させる失敗（未対応の FS の注入用。`None` に戻すまで続く）。
+        pub(in crate::exec) static RENAME_FAIL: std::cell::Cell<Option<SysError>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    type Racer = (&'static str, Box<dyn FnOnce()>);
+    thread_local! {
+        /// 指定した時点で 1 回だけ動く、親へ書ける他者の操作。
+        static RACER: std::cell::RefCell<Option<Racer>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// 時点 `at` を待つ他者がいれば動かす。`before place` は配置の直前、`created` は名前が現れた直後。
+    pub(in crate::exec) fn race(at: &str) {
+        let racer = RACER.with(|r| r.borrow_mut().take_if(|(when, _)| *when == at));
+        if let Some((_, act)) = racer {
+            act();
+        }
+    }
+
+    fn set_racer(at: &'static str, act: impl FnOnce() + 'static) {
+        RACER.with(|r| *r.borrow_mut() = Some((at, Box::new(act))));
+    }
+
+    fn racer_ran() -> bool {
+        RACER.with(|r| r.borrow().is_none())
     }
 
     /// 試験 `name` を umask 0077 の子プロセスで実行し直す。親では子の成功を確かめて `true`、子の中では `false`。
@@ -1317,12 +1376,126 @@ pub(super) mod tests {
         let tmp = Tmp::new("mkdirrace");
         let fd = tmp.fd();
         let mut created = Vec::new();
-        MKDIR_RACE.with(|f| f.set(true));
+        let theirs = tmp.0.join("theirs");
+        set_racer("before place", move || {
+            std::fs::create_dir(&theirs).expect("racer mkdir");
+            set_mode(&theirs, 0o700);
+        });
         let names = [OsStr::new("theirs"), OsStr::new("ours")];
         open_chain(fd.as_fd(), &tmp.0, &names, Some(&mut created)).expect("open");
+        assert!(racer_ran());
         assert_eq!(created, vec![1]);
         assert_eq!(mode_of(&tmp.0.join("theirs")), 0o700);
         assert_eq!(mode_of(&tmp.0.join("theirs/ours")), 0o755);
+        assert_eq!(entries(&tmp.0), ["theirs"]);
+    }
+
+    /// `dir` の中の名前（並べ替え済み。ステージングの消し残しもここに出る）。
+    fn entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// SEC-1: 作った直後に、親へ書ける者が同じ名前へ別の 0700 のディレクトリを置いても、その mode は変えない。
+    /// `renameat2` に未対応の FS で `mkdirat` に戻したときも同じ。
+    #[test]
+    fn sec1_5613_swapped_in_dir_keeps_its_mode() {
+        for (rename_fail, ours) in [(None, 0o755), (Some(SysError::Os(sys::EINVAL)), 0o700)] {
+            let tmp = Tmp::new("swap");
+            let root = tmp.0.clone();
+            std::fs::create_dir(root.join("victim")).expect("victim");
+            set_mode(&root.join("victim"), 0o700);
+            let victim_ino = ino_of(&root.join("victim"));
+            set_racer("created", {
+                let root = root.clone();
+                move || {
+                    // 戻した経路では自分の実体も 0700 にし、mode を固定しないことが見えるようにする。
+                    if ours == 0o700 {
+                        set_mode(&root.join("d"), ours);
+                    }
+                    std::fs::rename(root.join("d"), root.join("moved")).expect("move away");
+                    std::fs::rename(root.join("victim"), root.join("d")).expect("swap in");
+                }
+            });
+            let fd = tmp.fd();
+            let mut created = Vec::new();
+            RENAME_FAIL.with(|f| f.set(rename_fail));
+            let opened = open_chain(fd.as_fd(), &root, &[OsStr::new("d")], Some(&mut created));
+            RENAME_FAIL.with(|f| f.set(None));
+            opened.expect("open");
+            assert!(racer_ran(), "{rename_fail:?}");
+            assert_eq!(created, vec![0], "{rename_fail:?}");
+            assert_eq!(ino_of(&root.join("d")), victim_ino);
+            assert_eq!(mode_of(&root.join("d")), 0o700, "{rename_fail:?}");
+            assert_eq!(mode_of(&root.join("moved")), ours, "{rename_fail:?}");
+            assert_eq!(entries(&root), ["d", "moved"]);
+        }
+    }
+
+    fn ino_of(path: &std::path::Path) -> u64 {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path).expect("metadata").ino()
+    }
+
+    /// SUP-12・SEC-1: `renameat2` に未対応の FS でも起動は通り、作ったものの mode は umask で削られたまま変えない。
+    /// 作った分は記録され、後始末で消える。
+    #[test]
+    fn sup12_sec1_5613_unsupported_rename_falls_back_without_chmod() {
+        if reran_with_umask_077(
+            "exec::tmpfs::tests::sup12_sec1_5613_unsupported_rename_falls_back_without_chmod",
+        ) {
+            return;
+        }
+        for errno in [sys::EINVAL, sys::ENOSYS, sys::EOPNOTSUPP] {
+            let tmp = Tmp::new("norename");
+            let pre = tmp.0.join("pre");
+            std::fs::create_dir(&pre).expect("pre");
+            set_mode(&pre, 0o711);
+            symlink(&pre, tmp.0.join("link")).expect("symlink");
+            let fd = tmp.fd();
+            RENAME_FAIL.with(|f| f.set(Some(SysError::Os(errno))));
+            let mounted =
+                mount_tmpfs_at(fd.as_fd(), &set(&[("/pre/a/b", None)]), &not_shared, &|| {});
+            let failed = mount_tmpfs_at(
+                fd.as_fd(),
+                &set(&[("/gone/x", None), ("/link/x", None)]),
+                &not_shared,
+                &|| {},
+            );
+            RENAME_FAIL.with(|f| f.set(None));
+            mounted.expect("mount");
+            assert_eq!(mode_of(&pre), 0o711);
+            assert_eq!(mode_of(&pre.join("a")), 0o700, "errno {errno}");
+            assert_eq!(mode_of(&pre.join("a/b")), 0o700, "errno {errno}");
+            assert_eq!(entries(&pre), ["a"]);
+            assert_eq!(entries(&pre.join("a")), ["b"]);
+            failed.expect_err("second entry");
+            assert_eq!(entries(&tmp.0), ["link", "pre"], "errno {errno}");
+        }
+    }
+
+    /// SEC-1・REPAIR-4: 未対応と分からない配置の失敗は `mkdirat` に戻さずに返し、何も残さない。
+    #[test]
+    fn sec1_repair4_5613_other_rename_failure_is_returned() {
+        let tmp = Tmp::new("renamefail");
+        let fd = tmp.fd();
+        let mut created = Vec::new();
+        RENAME_FAIL.with(|f| f.set(Some(SysError::Os(sys::EPERM))));
+        let opened = open_chain(fd.as_fd(), &tmp.0, &[OsStr::new("d")], Some(&mut created));
+        RENAME_FAIL.with(|f| f.set(None));
+        let err = opened.expect_err("rename fails");
+        assert_eq!(err.stage, IsolationStage::MountTmpfs);
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_eq!(
+            err.message,
+            "rename(mount target) failed: Operation not permitted (os error 1)"
+        );
+        assert_eq!(created, Vec::<usize>::new());
+        assert_eq!(entries(&tmp.0), Vec::<String>::new());
     }
 
     /// SEC-1・REPAIR-4: mode の固定に失敗したら、作ったディレクトリだけを消し、既存のものは mode も中身も残す。

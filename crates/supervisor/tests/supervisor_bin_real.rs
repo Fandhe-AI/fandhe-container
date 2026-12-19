@@ -520,7 +520,7 @@ mod linux {
     }
 
     /// hook つきの start の役（シナリオ M）。本番の `run_start`・`ProductionStartDeps` に launch の期限 `HOOK_LAUNCH_TIMEOUT` と、
-    /// `--cdi-spec <YAML>` があればその CDI の計画（usr-merge の検出と正規化は本番の `resolve_for_start` と同じ順）、無ければ
+    /// `--cdi-spec <path>` があればそのファイルの CDI の計画（usr-merge の検出と正規化は本番の `resolve_for_start` と同じ順）、無ければ
     /// [`HangingHook`] を渡す。報告を stdout へ、構造化ログを stderr へ出す。
     ///
     /// `--cdi-devices` は CDI のデバイス名（カンマ区切り。既定は `0`）、`--copies <dir>` は [`interleave_copies`] を使う指定。
@@ -554,12 +554,13 @@ mod linux {
             .with_exit_audit_sink(audit)
             .with_seccomp_hub(Arc::new(hub));
         let deps = match value("--cdi-spec") {
-            Some(text) => {
+            Some(path) => {
+                let text = read_text_capped(path, CDI_SPEC_MAX_INPUT_BYTES).expect("read the spec");
                 let record = store
                     .get(&GetStateRequest::new(id.clone()))
                     .expect("get state");
                 let devices = value("--cdi-devices").unwrap_or("0");
-                let (mut spec, mut edits) = cdi_edits(text, devices, record.bundle());
+                let (mut spec, mut edits) = cdi_edits(&text, devices, record.bundle());
                 if let Some(copies) = copies {
                     let rootfs = record.bundle().join("rootfs");
                     let hooks = interleave_copies(edits.hooks(), &rootfs, copies);
@@ -591,6 +592,17 @@ mod linux {
         // 構造化ログは常駐の書き手が出すため、終わる前に書き終わりを待つ。
         fandhe_container_supervisor::stderr_sink::flush_stderr(Duration::from_secs(5));
         std::process::exit(i32::from(code));
+    }
+
+    /// `FANDHE_CONTAINER_GPU_TEST_CDI_DEVICES` の値から空の要素を除く。1 件も残らなければ `PRECONDITION:` の `Err`。
+    fn cuda_devices(value: &str) -> Result<String, String> {
+        let names: Vec<&str> = value.split(',').filter(|n| !n.trim().is_empty()).collect();
+        if names.is_empty() {
+            return Err(format!(
+                "PRECONDITION: FANDHE_CONTAINER_GPU_TEST_CDI_DEVICES names no device: {value:?}"
+            ));
+        }
+        Ok(names.join(","))
     }
 
     fn aggregate(spec: &CdiSpec, devices: &str) -> AggregatedEdits {
@@ -788,6 +800,11 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         assert_eq!(read_capped(SIX_BYTES, 6).as_deref(), Ok(&b"Linux\n"[..]));
         assert!(read_capped(SIX_BYTES, 5).is_err(), "over the cap");
         assert!(read_capped("/dev/null", 5).is_err(), "not a regular file");
+        assert_eq!(cuda_devices(",0,,1,").as_deref(), Ok("0,1"));
+        for empty in ["", ",", " , "] {
+            let e = cuda_devices(empty).expect_err("no device");
+            assert!(e.starts_with("PRECONDITION: "), "{e}");
+        }
     }
 
     fn status_field(path: &str, key: &str) -> Option<String> {
@@ -2939,12 +2956,16 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
     }
 
     /// [`cdi_start`] の起動だけを行う。`extra` は `--hook-start` の追加の引数。戻り値は起動した役と、構造化ログのパス。
+    /// spec はファイルで渡す（Linux は引数 1 つを 128 KiB までに制限し、超えると `E2BIG` になる）。
     fn spawn_cdi_start(env: &Env, id: &str, spec: &str, extra: &[&str]) -> (Supervisor, PathBuf) {
         let log = env.dir.join("hook-start.log");
+        let spec_path = env.dir.join("cdi-spec.yaml");
+        std::fs::write(&spec_path, spec).expect("write the CDI spec");
         let mut cmd = Command::new("systemd-run");
         cmd.args(fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS)
             .arg(std::env::current_exe().expect("current_exe"))
-            .args(["--hook-start", "--cdi-spec", spec])
+            .args(["--hook-start", "--cdi-spec"])
+            .arg(&spec_path)
             .args(extra)
             .arg("--root")
             .arg(env.root())
@@ -3384,6 +3405,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             );
             value
         };
+        let devices = cuda_devices(&var("CDI_DEVICES")).unwrap_or_else(|e| panic!("{e}"));
         let (spec_path, template, workload) = (
             path_var("CDI_SPEC", true),
             path_var("ROOTFS", true),
@@ -3402,7 +3424,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         }
         let case = CudaCase {
             spec,
-            devices: var("CDI_DEVICES"),
+            devices,
             template: Some(PathBuf::from(template)),
             workload,
             n: 1024,
@@ -3473,9 +3495,11 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
                 "{{hookName: createContainer, path: '@ROOTFS@/probe', env: ['FC_STANDIN=@ROOTFS@'], args: [nvidia-cdi-hook, create-symlinks, {links}]}}"
             )
         };
+        // 引数 1 つの上限（128 KiB）を超える spec でも起動できることを、意味の無いコメントの行で確かめる（#5592）。
+        let padding = format!("# {}\n", "x".repeat(1021)).repeat(192);
         let case = CudaCase {
             spec: format!(
-                "cdiVersion: \"0.7.0\"\nkind: example.com/gpu\ndevices:\n  - name: \"0\"\n    containerEdits:\n      \
+                "{padding}cdiVersion: \"0.7.0\"\nkind: example.com/gpu\ndevices:\n  - name: \"0\"\n    containerEdits:\n      \
                  deviceNodes: [{{path: /dev/fc-null, hostPath: /dev/null}}]\ncontainerEdits:\n  env: [FC_STANDIN=1]\n  \
                  mounts: [{{hostPath: {}, containerPath: /bin/sh, options: [ro, nosuid, nodev, bind]}}]\n  hooks:\n    \
                  - {}\n    - {{hookName: createContainer, path: /bin/ln, args: [ln, -s, x, '@ROOTFS@/usr/lib/fc/other.so']}}\n    - {}\n",

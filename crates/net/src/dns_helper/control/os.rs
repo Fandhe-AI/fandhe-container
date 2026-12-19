@@ -838,8 +838,18 @@ mod tests {
 
     fn serve(tag: &str, expected_uid: u32, reload_result: NetErrorCode) -> Served {
         let sock = Sock::new(tag);
+        let listener = UnixListener::bind(&sock.0).expect("bind");
+        serve_on(sock, listener, expected_uid, reload_result)
+    }
+
+    /// [`serve`] の、bind 済みの listener から始める版（サーバーが動く前に届いた接続を作る試験向け）。
+    fn serve_on(
+        sock: Sock,
+        listener: UnixListener,
+        expected_uid: u32,
+        reload_result: NetErrorCode,
+    ) -> Served {
         let path = sock.0.clone();
-        let listener = UnixListener::bind(&path).expect("bind");
         let server = ControlServer::new(listener, expected_uid).expect("server");
         let stop = Arc::new(AtomicBool::new(false));
         let reloads = Arc::new(AtomicUsize::new(0));
@@ -864,7 +874,7 @@ mod tests {
         }
     }
 
-    /// 読み取りの結果が切断（EOF 以外では接続リセット・破損パイプ）か。`WouldBlock`・`TimedOut` は含めない。
+    /// 読み書きの結果が切断（EOF 以外では接続リセット・破損パイプ）か。`WouldBlock`・`TimedOut` は含めない。
     fn is_disconnect(e: &io::Error) -> bool {
         matches!(
             e.kind(),
@@ -872,30 +882,40 @@ mod tests {
         )
     }
 
-    /// PLUG-12・NET-5・#3071: 別 uid の接続は、フレームを読まずに切断される（`Loaded` も `Error` も返らず、
-    /// 再読込は走らない）。
-    #[test]
-    fn plug12_3071_wrong_uid_is_dropped_without_reading() {
-        let me = sys::effective_uid();
-        let s = serve("uid", me.wrapping_add(1), NetErrorCode::Internal);
-        let c = connect(&s.path);
-        let mut w = &c;
-        ControlFrame::encode(ControlMessage::Reload(gen_(1)))
-            .write_to(&mut w)
-            .expect("write");
+    /// 切断されるまで待つ（EOF か接続リセット）。1 バイトでも届けば落とす。
+    fn expect_dropped(c: &UnixStream) {
         c.set_read_timeout(Some(Duration::from_secs(2))).expect("t");
-        let mut buf = [0u8; 1];
-        let mut r = &c;
-        // 読み取りは EOF（0 バイト）か ECONNRESET。いずれにせよフレームは返らない。
-        match r.read(&mut buf) {
+        let mut r = c;
+        match r.read(&mut [0u8; 1]) {
             Ok(0) => {}
             Err(e) if is_disconnect(&e) => {}
             Ok(n) => panic!("unexpected {n} bytes"),
             Err(e) => panic!("read was not a disconnect: {e:?}"),
         }
-        assert_eq!(s.reloads.load(Ordering::SeqCst), 0);
+    }
+
+    /// PLUG-12・NET-5・#3071・#5593: 別 uid の接続は、フレームを読まずに切断される（`Loaded` も `Error` も返らず、
+    /// 再読込は走らない）。サーバーが閉じるのが相手の書き込みより後でも先でも同じ。
+    #[test]
+    fn plug12_3071_wrong_uid_is_dropped_without_reading() {
+        let wrong_uid = sys::effective_uid().wrapping_add(1);
+        let reload = ControlFrame::encode(ControlMessage::Reload(gen_(1)));
+        // 後に閉じる: 書き終えてからサーバーを動かす。
+        let sock = Sock::new("uid");
+        let listener = UnixListener::bind(&sock.0).expect("bind");
+        let c = connect(&sock.0);
+        reload.write_to(&mut &c).expect("write before the drop");
+        let s = serve_on(sock, listener, wrong_uid, NetErrorCode::Internal);
+        expect_dropped(&c);
+        // 先に閉じる: 切断を見てから書く。書き込みの失敗は切断だけを受ける。
+        let c = connect(&s.path);
+        expect_dropped(&c);
+        let e = reload.write_to(&mut &c).expect_err("write after the drop");
+        assert!(is_disconnect(&e), "write was not a disconnect: {e:?}");
+
         s.stop.store(true, Ordering::SeqCst);
         join_within(s.join).expect("run");
+        assert_eq!(s.reloads.load(Ordering::SeqCst), 0);
     }
 
     /// NET-5・#3071: 正しい uid の `Reload` は `Loaded` を同じ世代で返し、失敗は `Error` で返す。`Stop` で止まる。

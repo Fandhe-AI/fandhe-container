@@ -2834,7 +2834,7 @@ fn fork_init_then(
     sys::exit_without_flush(super::init_reaper::run_as_init(child, report))
 }
 
-/// 結合試験 `tests/init_reaper.rs` 専用: 要約の送り先なしで [`fork_init_then`] を通し、子は `program` を `args` で exec する
+/// 結合試験 `tests/init_reaper.rs` 専用: 要約の送り先なしで `fork_init_then` を通し、子は `program` を `args` で exec する
 /// （REPAIR-5・SUP-8・#5519）。init は主の子の終わり方で終了し、戻るのは fork までの失敗だけ。
 #[cfg(feature = "exec-test-support")]
 pub fn fork_init_exec_for_test(program: &str, args: &[&str]) -> ExecError {

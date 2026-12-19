@@ -317,14 +317,14 @@ pub(crate) fn log_host_report(chan: &std::fs::File) -> Option<ChildExit> {
     report.main_exit()
 }
 
-/// 結合試験 `tests/init_report.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。[`report_channel`] を作る。
+/// 結合試験 `tests/init_report.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。`report_channel` を作る。
 #[cfg(feature = "exec-test-support")]
 pub fn init_report_channel_for_test() -> Result<(std::fs::File, OwnedFd), String> {
     report_channel().map_err(|e| e.to_string())
 }
 
 /// 結合試験 `tests/init_report.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。
-/// 主の子を回収できた結果（`others`・`elapsed`）の要約を [`write_report`] で送る。
+/// 主の子を回収できた結果（`others`・`elapsed`）の要約を `write_report` で送る。
 #[cfg(feature = "exec-test-support")]
 pub fn write_init_report_for_test(chan: OwnedFd, others: u32, elapsed: Duration) -> bool {
     let reaped = Reaped {
@@ -335,7 +335,7 @@ pub fn write_init_report_for_test(chan: OwnedFd, others: u32, elapsed: Duration)
     write_report(chan, &Ok(reaped)).is_ok()
 }
 
-/// 結合試験 `tests/init_report.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。[`read_report`] の構造化ログの 1 行。
+/// 結合試験 `tests/init_report.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。`read_report` の構造化ログの 1 行。
 #[cfg(feature = "exec-test-support")]
 pub fn read_init_report_for_test(chan: &std::fs::File, within: Duration) -> String {
     read_report(chan, within).log_line()

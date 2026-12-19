@@ -184,7 +184,7 @@ pub(crate) fn kill_group_with(
 
 /// プロセスグループ `pgid` の全員へ SIGKILL を送る。この補助は `unsafe` を持たないため、`kill(2)` の直接
 /// 呼び出しの代わりに OS 同梱の `kill` を環境空・絶対パス・期限つき（10 秒）で起動する。引数形式は
-/// `group_kill_arg_forms` が OS ごとに決める（Linux は `--` つきの 1 形式だけ。#3505）。
+/// `group_kill_arg_forms` が OS ごとに決める（Linux は `-KILL -- -<pgid>` の 1 形式だけ。#3505・#5594）。
 /// 存在しない実行ファイル（NotFound）は試行から外す。成功・`No such process`（ESRCH）は `Ok`（ESRCH を
 /// 受けたら別の形式・別の実行ファイルを試さない）。EPERM は
 /// `kill_group_with` の契約（直接の子を回収済みなら 20 ms 間隔・合計 2 秒の有界な再試行、続けば `Err`）。
@@ -214,7 +214,10 @@ fn kill_group(pgid: u32, child_reaped: bool) -> Result<(), String> {
 
 /// プロセスグループ `pgid` へ SIGKILL を送る `kill(1)` の引数形式（試す順。REPAIR-5・#3505）。
 ///
-/// - Linux: `-s KILL -- -<pgid>` の 1 形式だけ。`--` なしの `-s KILL -<pgid>` は使わない。ubuntu-24.04 の
+/// - pgid が 0・1: 空（自分のグループや全プロセスを撃つ引数を作らない）。
+/// - Linux: `-KILL -- -<pgid>` の 1 形式だけ。`-s KILL -- -<pgid>` は使わない。procps-ng 4.0 の `kill` は pgid が
+///   93 以下だと `-<pgid>` をシグナルの指定と取り違え、何も送らずに終わる（#5594。送り先は使い捨てのコンテナの
+///   strace で procps-ng 4.0.2・4.0.4 と util-linux 2.42 を確認）。`--` なしの `-s KILL -<pgid>` も使わない。ubuntu-24.04 の
 ///   procps-ng（`2:4.0.4-4ubuntu3.3`）の `kill` は `--` なしの負の数の先頭 1 桁だけを pid として扱い、
 ///   `-s KILL -12706` を `kill(-1, SIGKILL)` として発行する（同じ uid の全プロセスを止め、GitHub Actions の
 ///   ランナーでは hosted-compute-agent ごと消えて VM が回収される。#3505 で auditd の記録と展開した同版の
@@ -224,12 +227,24 @@ fn kill_group(pgid: u32, child_reaped: bool) -> Result<(), String> {
 #[cfg(unix)]
 #[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub(crate) fn group_kill_arg_forms(pgid: u32) -> Vec<Vec<String>> {
+    group_signal_arg_forms("KILL", pgid)
+}
+
+/// [`group_kill_arg_forms`] の本体。シグナルを送らない `0` で、実物の `kill` の引数の解釈を試験できるように分ける。
+#[cfg(unix)]
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
+pub(crate) fn group_signal_arg_forms(signal: &str, pgid: u32) -> Vec<Vec<String>> {
+    if pgid <= 1 {
+        return Vec::new();
+    }
     let target = format!("-{pgid}");
-    let dashed = ["-s", "KILL", "--", &target].map(String::from).to_vec();
     if cfg!(target_os = "linux") {
-        vec![dashed]
+        vec![vec![format!("-{signal}"), "--".to_string(), target]]
     } else {
-        vec![dashed, ["-s", "KILL", &target].map(String::from).to_vec()]
+        vec![
+            ["-s", signal, "--", &target].map(String::from).to_vec(),
+            ["-s", signal, &target].map(String::from).to_vec(),
+        ]
     }
 }
 
@@ -777,7 +792,8 @@ fn kill_group_or_report(pgid: u32) {
 /// stdout・stderr は pipe ではなく一時ファイルへ向けて、終了後にファイルから読む。pipe の EOF を待たないため、
 /// 子の終了後に孫が出力先を持ち続けても戻る（その孫が後で書いた分は取り込まない）。読み手スレッドも立てない
 /// ので、fork・`unshare`・`setns` を後に控えた単一スレッド前提の段でも使える。
-/// 期限切れは `<program> did not finish within <within>` で、子を kill して回収してから返す。
+/// 期限切れは `<program> did not finish within <within>` で、子を kill して回収してから返す。グループの停止に
+/// 失敗したら、その理由を `; ` でつないで末尾に足す（孫が残っている可能性がある。#5594）。
 ///
 /// 保存量の上限（各 `OUTPUT_CAP` = 1 MiB。REPAIR-5・REPAIR-12）: 待ちループ（5 ms 間隔）で出力ファイルの
 /// 大きさを監視し、超えたら子を kill・回収してファイルを切り詰めて消し、`<program> stdout exceeded ...` の
@@ -828,13 +844,19 @@ pub(crate) fn output_within_mode(
                 Ok(()) => e,
                 Err(k) => format!("{e}; {k}"),
             };
-            if e.contains("did not exit within") {
-                Err(format!("{program} did not finish within {within:?}"))
-            } else if e.starts_with("try_wait ") {
-                Err(format!("{program}: {e}"))
-            } else {
-                Err(format!("{program} {e}"))
-            }
+            Err(output_wait_err(&program, child.id(), within, &e))
         }
+    }
+}
+
+/// [`output_within`] の待ちの失敗 `e` を、呼び出し側に見せる文言にする。期限切れは言い換え、後ろに続く停止の失敗は残す。
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
+pub(crate) fn output_wait_err(program: &str, pid: u32, within: Duration, e: &str) -> String {
+    if let Some(rest) = e.strip_prefix(&format!("child {pid} did not exit within {within:?}")) {
+        format!("{program} did not finish within {within:?}{rest}")
+    } else if e.starts_with("try_wait ") {
+        format!("{program}: {e}")
+    } else {
+        format!("{program} {e}")
     }
 }

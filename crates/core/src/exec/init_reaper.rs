@@ -226,7 +226,7 @@ pub(crate) fn exit_code_of(status: i32) -> i32 {
 }
 
 /// 結合試験 `tests/init_reaper.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。
-/// 呼び出しプロセスを subreaper にして [`run_as_init`] を呼ぶ（`report` 以外の fd 3 以上を閉じる。隔離した試験プロセスでだけ呼ぶ）。
+/// 呼び出しプロセスを subreaper にして `run_as_init` を呼ぶ（`report` 以外の fd 3 以上を閉じる。隔離した試験プロセスでだけ呼ぶ）。
 #[cfg(feature = "exec-test-support")]
 pub fn run_as_init_for_test(main: u32, report: Option<OwnedFd>) -> i32 {
     if sys::set_child_subreaper(true).is_err() {
@@ -236,9 +236,9 @@ pub fn run_as_init_for_test(main: u32, report: Option<OwnedFd>) -> i32 {
 }
 
 /// 結合試験 `tests/init_reaper.rs` 専用の入口（SUP-8。通常の利用者は呼ばない）。
-/// 呼び出しスレッドを subreaper にしてシグナルをブロックし、[`reap_until_main_exits`] を呼ぶ。
+/// 呼び出しスレッドを subreaper にしてシグナルをブロックし、`reap_until_main_exits` を呼ぶ。
 /// - 戻り値: 主の子の生の wait status と、ほかに回収した子の数
-/// - エラー: 失敗の [`log_line`]
+/// - エラー: 失敗の `log_line`
 #[cfg(feature = "exec-test-support")]
 pub fn reap_as_init_for_test(main: u32, within: Duration) -> Result<(i32, u32), String> {
     let fail = |e| {

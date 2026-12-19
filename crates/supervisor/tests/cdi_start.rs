@@ -259,6 +259,8 @@ fn gpu2_sec5_5573_pre_pivot_hook_prepares_the_work_dir() {
 
     let root = scratch.path().join("state");
     std::fs::create_dir(&root).unwrap();
+    // 作業場所の信頼の検査は group / other の書き込みを拒否する。umask に依らせない。
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         with_hooks
             .pre_pivot_hook(&id, &root, None, &report())

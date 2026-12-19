@@ -154,7 +154,6 @@ mod rootfs;
 mod scratch_root;
 
 // CUDA ワークロードの判定と create-symlinks の層 B の検証器は gpu の試験と共有する（REPAIR-1・GPU-2）。
-// `harness = false` では取り込んだ単体試験が動かず、その補助関数が未使用になるので `dead_code` を許す。
 #[cfg(all(
     target_os = "linux",
     all(
@@ -162,9 +161,8 @@ mod scratch_root;
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-#[allow(dead_code)]
-#[path = "../../gpu/tests/cuda_workload.rs"]
-mod cuda_workload;
+#[path = "../../gpu/tests/support/cuda_check.rs"]
+mod cuda_check;
 
 #[cfg(all(
     target_os = "linux",
@@ -184,10 +182,11 @@ mod symlink_coverage_check;
     )
 ))]
 mod linux {
+    use std::cell::OnceCell;
     use std::io::{BufRead as _, Read as _, Write as _};
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Command, Output, Stdio};
     use std::sync::Arc;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -230,7 +229,7 @@ mod linux {
     use fandhe_container_supervisor::stream_exec::helper::{StreamExecArgs, stream_exec_command};
     use fandhe_container_supervisor::stream_exec::wire::{StdioMask, StreamExecOutcome};
 
-    use super::cuda_workload::{
+    use super::cuda_check::{
         MAX_REL_ERR, NsIdent, check_isolation, cpu_reference_rows, f32s_to_le, gen_matrix,
         le_to_f32s, max_rel_err, parse_mountinfo, sample_rows,
     };
@@ -597,15 +596,20 @@ mod linux {
         (spec, edits)
     }
 
+    /// rootfs（`$1`）の構造を `$2` へ写す。`-x` で rootfs の上のマウント（/proc・CDI の bind）へは入らない。`/dev` は別の tmpfs だが
+    /// hook が symlink を作る（`/dev/dri/by-path`）ので、ディレクトリと symlink だけを足す（デバイスは写さない）。
+    const COPY_ROOTFS: &str = r#"set -e; cp -dRx --attributes-only "$1" "$2"; cd "$1"
+find dev -xdev -type d -exec sh -c 'cd "$0" && mkdir -p "$@"' "$2" {} +
+find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
+
     /// 最初の hook の前と各 hook の後に、rootfs の構造（ディレクトリと symlink。ファイルは空）を `<copies>/<番号>` へ写す hook を
     /// 挟む。本番の経路の hook の間の状態を、起動の後で層 B の検証器に見せるため（GPU-2・REPAIR-12）。
     fn interleave_copies(hooks: &[Hook], rootfs: &Path, copies: &Path) -> Vec<Hook> {
         let path = |p: PathBuf| p.into_os_string().into_string().expect("UTF-8");
         let copy = |n: usize| Hook {
             hook_name: "createContainer".to_owned(),
-            path: "/bin/cp".to_owned(),
-            // `-x`: rootfs の上のマウント（/proc・/dev・CDI の bind）へは入らない。
-            args: ["cp", "-dRx", "--attributes-only"]
+            path: "/bin/sh".to_owned(),
+            args: ["sh", "-c", COPY_ROOTFS, "sh"]
                 .map(str::to_owned)
                 .into_iter()
                 .chain([path(rootfs.into()), path(copies.join(n.to_string()))])
@@ -944,6 +948,47 @@ mod linux {
     struct Supervisor {
         child: Child,
         report: mpsc::Receiver<Vec<u8>>,
+        /// 報告を受けた時点の委譲 scope（[`delegated_scope`]）。supervisor が先に終わっても、残ったコンテナを止められるように持つ。
+        scope: OnceCell<PathBuf>,
+    }
+
+    /// 照合の失敗で巻き戻るとき、委譲 scope の中（supervisor・コンテナ・補助の子）を止めて回収する（REPAIR-5・SUP-5）。
+    /// `Env` より後に作るので、作業場所が消えるのは回収の後になる。正常な経路では各シナリオが終了を照合するので何もしない。
+    impl Drop for Supervisor {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                return;
+            }
+            let scope = self.scope.take();
+            let scope = scope.or_else(|| delegated_scope(self.child.id()));
+            if let Some(scope) = &scope {
+                let _ = std::fs::write(scope.join("cgroup.kill"), "1");
+            }
+            reap_bounded(&mut self.child, Duration::ZERO);
+            let populated = |scope: &PathBuf| {
+                std::fs::read_to_string(scope.join("cgroup.events"))
+                    .is_ok_and(|e| e.contains("populated 1"))
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while scope.as_ref().is_some_and(populated) {
+                if Instant::now() >= deadline {
+                    eprintln!("supervisor_bin_real: {scope:?} is still populated after the kill");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// `pid` が居る systemd の scope の cgroup。まだ試験プロセスと同じ scope に居る（移る前の）ときは `None`。
+    fn delegated_scope(pid: u32) -> Option<PathBuf> {
+        let scope_of = |pid: &str| {
+            let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+            let path = text.lines().find_map(|l| l.strip_prefix("0::/"))?;
+            let is_scope = |p: &&Path| p.extension().is_some_and(|e| e == "scope");
+            Some(Path::new("/sys/fs/cgroup").join(Path::new(path).ancestors().find(is_scope)?))
+        };
+        scope_of(&pid.to_string()).filter(|s| scope_of("self").as_ref() != Some(s))
     }
 
     /// bin を非特権ユーザーに委譲された新しい cgroup スコープで起動する（CLI の契約と同じ argv・stdout は pipe）。
@@ -986,7 +1031,11 @@ mod linux {
             let _ = (&mut reader).take(LINE_MAX).read_until(b'\n', &mut line);
             let _ = tx.send(line);
         });
-        Supervisor { child, report }
+        Supervisor {
+            child,
+            report,
+            scope: OnceCell::new(),
+        }
     }
 
     impl Supervisor {
@@ -996,6 +1045,9 @@ mod linux {
                 .report
                 .recv_timeout(REPORT_TIMEOUT)
                 .expect("the supervisor must report within the deadline");
+            if let Some(scope) = delegated_scope(self.child.id()) {
+                let _ = self.scope.set(scope);
+            }
             StartReport::decode(&line)
                 .unwrap_or_else(|e| panic!("invalid report {line:?}: {}", e.message()))
         }
@@ -1760,6 +1812,22 @@ mod linux {
                 child.id()
             );
         }
+    }
+
+    /// `cmd` を `limit` まで待って出力を返す。超えたら止めて回収し、失敗した終了と同じく試験を落とす（REPAIR-5）。
+    fn run_bounded(cmd: &mut Command, limit: Duration) -> Output {
+        let cmd = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+        reap_bounded(&mut child, limit);
+        let reaped = child.try_wait().expect("try_wait");
+        assert!(reaped.is_some(), "{cmd:?} was not reaped");
+        let out = child.wait_with_output().expect("read the output");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{cmd:?}: {}: {stderr}", out.status);
+        out
     }
 
     /// 孤児の数が `want` になるまで期限つきで待ち、最後の観測を返す。
@@ -2846,12 +2914,12 @@ mod linux {
             std::fs::set_permissions(root.join(path), mode).expect("chmod");
         }
         let enter = r#"mount --rbind /proc "$1/proc" && exec chroot "$1" /probe --cdi-resolve"#;
-        let out = Command::new("unshare")
+        let mut unshare = Command::new("unshare");
+        unshare
             .args(["-r", "-m", "--", "/bin/sh", "-c", enter, "sh"])
             .arg(&root)
-            .env("LD_LIBRARY_PATH", ld)
-            .output()
-            .expect("run unshare");
+            .env("LD_LIBRARY_PATH", ld);
+        let out = run_bounded(&mut unshare, REPORT_TIMEOUT);
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
             "/usr/lib/a /lib/a\n/sbin/b /usr/sbin/b\n",
@@ -3014,9 +3082,9 @@ mod linux {
         let rootfs = bundle.join("rootfs");
         if let Some(template) = &case.template {
             std::fs::remove_dir_all(&rootfs).expect("remove the probe rootfs");
-            let mut cp = Command::new("timeout");
-            cp.args(["600", "cp", "-a", "--"]).args([template, &rootfs]);
-            assert!(cp.status().expect("run cp").success(), "copy the template");
+            let mut cp = Command::new("cp");
+            cp.args(["-a", "--"]).args([template, &rootfs]);
+            run_bounded(&mut cp, Duration::from_secs(600));
         } else {
             usr_merge_rootfs(&rootfs);
             // hook の実行ファイルと祖先は group / other が書けると拒否される。umask に依らせない。
@@ -3043,8 +3111,7 @@ mod linux {
         std::fs::write(io.join("a.f32"), f32s_to_le(&a)).expect("write a");
         std::fs::write(io.join("b.f32"), f32s_to_le(&b)).expect("write b");
         let fifo = io.join("go");
-        let made = Command::new("mkfifo").arg(&fifo).status();
-        assert!(made.expect("run mkfifo").success(), "mkfifo");
+        run_bounded(Command::new("mkfifo").arg(&fifo), REPORT_TIMEOUT);
         // 両方向で開くので、相手を待たずに開けて、コンテナが読む前に書ける。
         let mut go = std::fs::OpenOptions::new()
             .read(true)
@@ -3291,7 +3358,8 @@ mod linux {
     /// シナリオ O: CUDA の実機の試行（[`cuda_trial`]）を、GPU の無い環境で代役を使って読み書き可・読み取り専用の rootfs で 1 回ずつ
     /// 通す（GPU-1・GPU-2・GPU-8・#5573）。GPU・本物の `nvidia-cdi-hook` の動作は照合しない。
     ///
-    /// 2 件目の hook は同じ親に別の symlink を作る（`update-ldcache` の役）。3 件目は先行の link を重ねて挙げず、`/lib` 側の表記で作る。
+    /// 2 件目の hook は同じ親に別の symlink を作る（`update-ldcache` の役）。3 件目は先行の link を重ねて挙げず、`/lib` 側の表記と、
+    /// rootfs とは別の tmpfs の `/dev` の下に作る。最後に、照合の失敗でコンテナと supervisor が残らないことを見る。
     fn scenario_o_cuda_trial_with_stand_ins() {
         let sh = std::fs::canonicalize("/bin/sh").expect("resolve /bin/sh");
         let hook = |links: &str| {
@@ -3309,7 +3377,9 @@ mod linux {
                 hook(
                     "--link, 'libcuda.so.1::/usr/lib/fc/libcuda.so', --link, '../a.so.1::/usr/lib/fc/gbm/a.so'"
                 ),
-                hook("--link, 'libnv.so.1::/lib/fc/libnv.so'"),
+                hook(
+                    "--link, 'libnv.so.1::/lib/fc/libnv.so', --link, '../card1::/dev/dri/by-path/pci-0000:01:00.0-card'"
+                ),
             ),
             devices: "0".to_owned(),
             template: None,
@@ -3324,12 +3394,33 @@ mod linux {
                     links.verified_hooks,
                     links.created_symlinks
                 ),
-                ("stand-in", 2, 3)
+                ("stand-in", 2, 4)
             );
         }
+        failed_check_leaves_no_process();
         println!(
             "supervisor_bin_real: scenario=O ok (the CUDA trial ran with stand-ins for the GPU workload and nvidia-cdi-hook on a writable and a read-only rootfs: namespaces isolated, CDI mounts, device node and env applied, every create-symlinks link matched, product verified; no GPU was used)"
         );
+    }
+
+    /// 起動の後の照合が落ちて巻き戻っても、SIGTERM を待つコンテナと supervisor が残らない（REPAIR-5・SUP-5）。
+    fn failed_check_leaves_no_process() {
+        let env = Env::new("unwind", true, Probe::Term);
+        let id = format!("sbunwind{}", std::process::id());
+        env.create(&id);
+        let sup = spawn_supervisor(&env, &id, None);
+        let sup_pid = sup.child.id();
+        let StartReport::Started { pid } = sup.report() else {
+            panic!("the supervisor must start");
+        };
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _sup = sup;
+            // panic の表示を出さずに巻き戻す。
+            std::panic::resume_unwind(Box::new(()));
+        }));
+        assert!(unwound.is_err());
+        let left = [sup_pid, pid.get()].map(|p| Path::new(&format!("/proc/{p}")).exists());
+        assert_eq!(left, [false, false], "supervisor, container");
     }
 
     /// rootfs の `/lib`・`/lib64` を `usr/` の下へ移して symlink にする（usr-merge のイメージの形）。

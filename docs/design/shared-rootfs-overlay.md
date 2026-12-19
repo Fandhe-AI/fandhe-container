@@ -102,11 +102,12 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
     workdir の中にカーネルが作る mode 0 の `work/` もこの手順で消える
   - 止まる条件（fail-closed）: 証跡が無い・印のトークンが違う・upper・work が作成時の実体と違う・lower が bundle の中に解決される、rootfs が空でない・マウントポイント（overlay が載ったまま）・symlink なら何も消さない。
     upper・work・途中の要素が symlink かマウントポイントなら消さない。どれも `FailedPrecondition` で、delete の結果は rootfs の後始末が `Kept`（状態は消えている）。監査は op ログ `image_rootfs_remove` の失敗で残す
-    upper・work の木の削除は rootfs の `rmdir` の後のため、そこで止まる（途中のマウント・権限）と、一部が消えた状態で `Kept` になる
+    upper・work の木の削除は rootfs の `rmdir` の後のため、そこで止まる（途中のマウント・権限）と、一部が消えた状態で `Kept` になる。
+    期限（REPAIR-5）は入口と最初の削除の直前で確かめ、過ぎていれば何も消さず `Timeout`。木の削除中に過ぎると、一部が消えた状態で `Timeout` になる
   - 残り: 印を消してから `.fandhe-overlay` を `rmdir` するまでに落ちると、空の `.fandhe-overlay` が残り、同じ bundle の次の create は `AlreadyExists` になる（手動で消す）
   - 制約: CLI の delete は既定の権限（ホストの実効 ID）で消すため、範囲写像のコンテナが upper に subuid 所有の物を残すと `Kept` になる
 - **作成世代の証跡**（`RootfsOverlayOwner`。core の `with_bundle_rootfs_overlay` の経路だけ）: create は upper・work を作った後に
-  `.fandhe-overlay/.fandhe-overlay-owner`（中身はトークン 1 行・umask に依らず 0400・リンク非追従の排他作成・ファイルと親ディレクトリを sync）を書き、トークンと upper・work の
+  `.fandhe-overlay/.fandhe-overlay-owner`（中身はトークン 1 行・umask に依らず 0400・リンク非追従の排他作成・ファイルと親ディレクトリを sync。`.fandhe-overlay` も umask に依らず 0700）を書き、トークンと upper・work の
   (dev, ino) を state.json の `rootfsOverlay.owner` に記録する。印は upper・work の外に置き、コンテナから見えない
   - delete（単位 6）はこの記録と印・実体を照合できた層だけを消す。`owner` の無い記録（呼び出し側が用意した層・証跡を導入する前の記録・
     `owner` を知らない旧いバイナリが書き直した記録）は照合できないので消さずに fail-closed で残す

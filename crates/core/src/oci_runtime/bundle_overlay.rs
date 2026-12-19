@@ -329,10 +329,8 @@ mod imp {
             self.make(bundle, &rootfs, 0o755)?;
             self.make(bundle, &parent, 0o700)?;
             // 作った実体を fd で固定し、upper・work はその fd から作る（名前の差し替えを辿らない）。
-            let pinned = sys::open_dir_path_nofollow(Some(bundle), &parent).map_err(internal)?;
-            if self.created.last().map(|c| c.identity) != Some(fd_identity(pinned.as_fd())?) {
-                return Err(changed());
-            }
+            let id = self.created.last().map(|c| c.identity);
+            let pinned = pin_created(bundle, &parent, id, 0o700)?;
             self.make(pinned.as_fd(), &c_name("upper")?, 0o755)?;
             self.make(pinned.as_fd(), &c_name("work")?, 0o700)?;
             let (Some(upper), Some(work)) = (self.created.get(2), self.created.get(3)) else {
@@ -408,6 +406,23 @@ mod imp {
         }
     }
 
+    /// 作ったディレクトリ `name` をリンク非追従で固定し、mode を umask に依らず `mode` にする。umask が所有者の
+    /// 読み取りを落とすと、[`sync_dir`] が開き直せず一般ユーザーの create が失敗するため。`created`（作成時の
+    /// 実体）と違えば、mode を変えずに拒否する（自分が作ったものだけを、名前でなく固定した実体で変える。SEC-1）。
+    fn pin_created(
+        parent: BorrowedFd<'_>,
+        name: &CStr,
+        created: Option<(u64, u64)>,
+        mode: u32,
+    ) -> Result<OwnedFd, TraitError> {
+        let pinned = sys::open_dir_path_nofollow(Some(parent), name).map_err(internal)?;
+        if created != Some(fd_identity(pinned.as_fd())?) {
+            return Err(changed());
+        }
+        sys::chmod_pinned(pinned.as_fd(), mode).map_err(internal)?;
+        Ok(pinned)
+    }
+
     /// 固定した `.fandhe-overlay` の直下へ印を排他作成する（リンク非追従）。mode は umask を受けるので、
     /// [`write_owner_token`] が 0400 に固定する。
     fn create_owner_file(dir: BorrowedFd<'_>) -> Result<std::fs::File, TraitError> {
@@ -435,7 +450,7 @@ mod imp {
             .map_err(|_| marker_error())
     }
 
-    /// 印の名前が今指す実体（リンクは辿らない）。
+    /// 印の名前が今指す実体（リンクは辿らない）。`O_PATH` で開くので、FIFO でも止まらない。
     fn owner_file_identity(dir: BorrowedFd<'_>) -> Option<(u64, u64)> {
         let fd = sys::open_path_nofollow_at(dir, &c_name(OWNER_FILE).ok()?).ok()?;
         let m = std::fs::File::from(fd).metadata().ok()?;
@@ -497,6 +512,31 @@ mod imp {
             write_owner_token(std::fs::File::from(file), "token").expect("write");
             let mode = std::fs::metadata(dir.join(OWNER_FILE)).unwrap().mode();
             assert_eq!(mode & 0o7777, 0o400);
+        }
+
+        /// OCI-2・SEC-1: umask で読み取りを削られた `.fandhe-overlay`（0300）でも、固定した実体の mode を 0700 に
+        /// 戻して sync まで通る。作成時と違う実体の mode は変えない（umask は変えず、削られた後の mode で確かめる。
+        /// root は権限の確かめを受けないので、sync の失敗は一般ユーザーでだけ見える）。
+        #[test]
+        fn oci2_5489_created_dir_mode_is_fixed_before_sync() {
+            use std::os::unix::fs::PermissionsExt;
+            let (_s, dir) = crate::test_support::scratch_child("bo-dirmode", "t");
+            let sub = dir.join("d");
+            std::fs::create_dir(&sub).expect("dir");
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o300)).expect("0300");
+            let stat = || std::fs::metadata(&sub).unwrap();
+            let (dev, ino) = (stat().dev(), stat().ino());
+            let parent =
+                sys::open_dir_path_nofollow(None, &c_name(dir.to_str().unwrap()).unwrap()).unwrap();
+            let pin = |id| pin_created(parent.as_fd(), c"d", Some(id), 0o700);
+
+            let err = pin((dev, ino + 1)).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            assert_eq!(stat().mode() & 0o7777, 0o300);
+
+            let pinned = pin((dev, ino)).expect("pin");
+            sync_dir(pinned.as_fd()).expect("sync");
+            assert_eq!(stat().mode() & 0o7777, 0o700);
         }
 
         /// SEC-1: 巻き戻しは排他作成できた印の実体だけを消し、同じ名前の別の実体は残す。

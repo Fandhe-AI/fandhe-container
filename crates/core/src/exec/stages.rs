@@ -425,15 +425,20 @@ impl StagePipeline {
     /// cgroup 参加の段を、pivot の前の hook の直前に済ませる（CORE-3・GPU-2・#5573）。
     ///
     /// - 前提: fork 後の子から、hook がある起動でだけ呼ぶ（`run_child_then`）。未登録なら何もしない
-    /// - フックは取り出して使い切る（`run_then` は二重に参加せず、段は `Applied` と報告する）
+    /// - 成功したら登録を外す（`run_then` は二重に参加せず、段は `Applied` と報告する）
+    /// - 失敗したら登録を残す（続けて `run_then` を呼んでも段は `Skipped` にならず、もう一度参加を試みる）
     /// - エラー: 段 `CgroupJoin` の `ExecError`（`run_then` での失敗と同じ）。呼び出し側は hook を走らせない
     pub(crate) fn join_cgroup_before_hook(&mut self) -> Result<(), ExecError> {
         let kind = StageKind::CgroupJoin;
-        let Some(mut hook) = self.hooks.get_mut(kind.index()).and_then(Option::take) else {
+        let Some(slot) = self.hooks.get_mut(kind.index()) else {
+            return Ok(());
+        };
+        let Some(hook) = slot.as_mut() else {
             return Ok(());
         };
         hook.apply()
             .map_err(|e| e.at_stage(kind.isolation_stage()))?;
+        *slot = None;
         self.cgroup_joined = true;
         Ok(())
     }
@@ -1318,6 +1323,27 @@ mod tests {
             assert_eq!(err.code, ErrorCode::PermissionDenied);
             assert_eq!(err.stage, IsolationStage::CgroupJoin);
         }
+    }
+
+    /// CORE-3・#5584: hook の前の参加に失敗した後で `run_then` を呼んでも、参加の段は `Skipped` にならず、参加の失敗で止まる。
+    #[test]
+    fn core3_5584_failed_cgroup_join_is_not_skipped_by_run_then() {
+        let mut p = StagePipeline::new()
+            .with_hook(StageKind::CgroupJoin, || {
+                rec("cgroup_join");
+                Err(ExecError::new(
+                    ErrorCode::PermissionDenied,
+                    IsolationStage::Validate,
+                    "join refused",
+                ))
+            })
+            .unwrap();
+        take();
+        p.join_cgroup_before_hook().unwrap_err();
+        let err = p.run_then(exec_ok).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_eq!(err.stage, IsolationStage::CgroupJoin);
+        assert_eq!(take(), ["cgroup_join", "cgroup_join"]);
     }
 
     /// CORE-5・TASK-38.3・MS-2（受け入れ条件）: seccomp は Landlock の直後・exec の直前に走る。

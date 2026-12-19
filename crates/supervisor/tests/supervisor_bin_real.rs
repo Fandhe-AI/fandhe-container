@@ -357,21 +357,27 @@ mod linux {
     /// 再 launch されないよう終了コード 0 で終わる。
     pub fn cdi_rootfs_probe() {
         let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        for f in info.lines().map(|l| l.split(' ').collect::<Vec<_>>()) {
+        for line in info.lines() {
+            let mut f = line.split(' ').skip(4);
+            let (Some(target), Some(options)) = (f.next(), f.next()) else {
+                println!("MALFORMED mountinfo line {line:?}");
+                continue;
+            };
             // `/` の nosuid・nodev はホスト側のマウントから引き継ぐため、ro / rw だけを出す。
-            let known: &[&str] = match f[4] {
+            let known: &[&str] = match target {
                 "/" => &["ro", "rw"],
                 p if p.ends_with("/os-release") => &["ro", "rw", "nosuid", "nodev", "noexec"],
                 _ => continue,
             };
-            let opts: Vec<&str> = f[5].split(',').filter(|o| known.contains(o)).collect();
-            println!("MOUNT {} {}", f[4], opts.join(","));
+            let opts: Vec<&str> = options.split(',').filter(|o| known.contains(o)).collect();
+            println!("MOUNT {target} {}", opts.join(","));
         }
         for path in [
             "/lib",
             "/usr/lib/x86_64-linux-gnu/gbm/nvidia-drm_gbm.so",
             "/usr/lib/x86_64-linux-gnu/libcuda.so",
             "/usr/lib/x86_64-linux-gnu/vdpau/libvdpau_nvidia.so",
+            "/dev/dri/by-path/pci-0000:01:00.0-card",
         ] {
             println!("LINK {path} {:?}", std::fs::read_link(path).ok());
         }
@@ -2752,6 +2758,7 @@ mod linux {
                 r#"stdout LINK /usr/lib/x86_64-linux-gnu/gbm/nvidia-drm_gbm.so Some("../libnvidia-allocator.so.1")"#,
                 r#"stdout LINK /usr/lib/x86_64-linux-gnu/libcuda.so Some("libcuda.so.1")"#,
                 r#"stdout LINK /usr/lib/x86_64-linux-gnu/vdpau/libvdpau_nvidia.so Some("libvdpau_nvidia.so.1")"#,
+                r#"stdout LINK /dev/dri/by-path/pci-0000:01:00.0-card Some("../card1")"#,
                 r#"stdout FILE /etc/ld.so.conf.d/00-nvcr-1.conf Some("/usr/lib/x86_64-linux-gnu\n")"#,
                 r#"stdout FILE /run/nvidia-ctk-hooku2/nvct-params Some("ModifyDeviceFiles: 0\n")"#,
                 r#"stdout FILE /etc/nvidia/nvidia-application-profiles-rc.d/10-container.conf Some("{}\n")"#,

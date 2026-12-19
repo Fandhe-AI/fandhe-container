@@ -1,7 +1,7 @@
 // GPU-2（TASK-127.6・#552）の CUDA ワークロード参照実装。FP32 の行列積 C = A x B を GPU で計算する。
 //
-// 呼び出し元: crates/gpu/tests/cuda_workload.rs の内側（新しい PID / mount / UTS / IPC namespace に入り、
-// CDI の deviceNodes・mounts・hooks・env を当てて pivot_root した後の PID 1）が、本バイナリを起動する。
+// 呼び出し元: crates/supervisor/tests/supervisor_bin_real.rs の `--cuda-workload` が起動したコンテナ（CDI を当てた rootfs）の
+// PID 1（/bin/sh）が、本バイナリを起動する。
 // 契約:
 //   argv   = <n> <a_path> <b_path> <c_path>   n は 64 の倍数（64..=8192）
 //   入出力 = 行優先・リトルエンディアンの raw f32（n * n 要素）。入力は長さが n * n * 4 と一致すること

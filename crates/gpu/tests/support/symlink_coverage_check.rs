@@ -1,7 +1,7 @@
 //! `create-symlinks` フックの全リンク網羅検証器（TASK-127.5・GPU-2・MS-10・REPAIR-12。#4589）。
 //!
 //! `tests/symlink_coverage.rs`（層 A。既定の集合。フックの役を `symlink(2)` が務める）と
-//! `tests/cuda_workload.rs`（層 B。実機前提。本物の `nvidia-cdi-hook` を走らせる）の両方が
+//! supervisor の `tests/supervisor_bin_real.rs`（層 B。実機の役は本物の `nvidia-cdi-hook` を走らせる）の両方が
 //! `#[path]` で取り込む。検証器を 1 か所に置き、両層が同じ判定基準（欠落・向き先違い・余分・既存・
 //! 不正な親を 1 件でも不合格）で照合する。
 //!
@@ -140,7 +140,7 @@ pub struct SymlinkCoverageReport {
 }
 
 impl SymlinkCoverageReport {
-    // 層 A（tests/symlink_coverage.rs）だけが使う。層 B（tests/cuda_workload.rs）は LayerBReport を使うため、
+    // 層 A（tests/symlink_coverage.rs）だけが使う。層 B（supervisor_bin_real）は LayerBReport を使うため、
     // そちらの取り込みでは未使用になる（項目単位で許可する）。
     #[allow(dead_code)]
     pub fn is_pass(&self) -> bool {
@@ -148,7 +148,7 @@ impl SymlinkCoverageReport {
     }
 
     /// 不合格なら全件を並べて panic する（どのリンクが落ちたかを 1 回で分かるようにする。REPAIR-4）。
-    // 層 A（tests/symlink_coverage.rs）だけが使う。層 B（tests/cuda_workload.rs）は LayerBReport を使うため、
+    // 層 A（tests/symlink_coverage.rs）だけが使う。層 B（supervisor_bin_real）は LayerBReport を使うため、
     // そちらの取り込みでは未使用になる（項目単位で許可する）。
     #[allow(dead_code)]
     pub fn assert_pass(&self) {
@@ -458,7 +458,7 @@ struct WindowState {
 /// 実フック実行の途中経過から、`create-symlinks` フックごとの窓で前後のスナップショットを採って照合する。
 ///
 /// 呼び出し契約: `begin()` を実行前に 1 回、`on_hook_done(i, ..)` を添字 0, 1, 2, … の順に 1 回ずつ
-/// （`run_create_container_hooks_with_recorder` の recorder が各試行の終了後・次の起動前に同期で呼ぶ）。
+/// （各フックの終了後・次の起動前の rootfs を見せて呼ぶ。recorder からの同期の呼び出しか、その時点の写しの差し替え）。
 pub struct HookWindowCoverage {
     rootfs: PathBuf,
     per_hook: Vec<Option<Expected>>,

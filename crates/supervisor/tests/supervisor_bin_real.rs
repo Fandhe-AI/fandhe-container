@@ -1,7 +1,7 @@
 //! supervisor の bin から core の本番 launcher を経て `monitor` まで通す実機シナリオ
 //! （TASK-157 追補・#1819・SUP-1・SUP-3・SUP-7・CORE-1・CORE-2・CORE-3・CORE-5・SEC-1・REPAIR-3・REPAIR-12）。
 //!
-//! `harness = false` の単一 `main` で、同じ実行ファイルが 4 つの役を持つ。
+//! `harness = false` の単一 `main` で、同じ実行ファイルが次の役を持つ。
 //! - 親（既定）: `-- --ignored` のときだけ実機シナリオを動かす（それ以外は案内を出して成功。既定のテスト集合に
 //!   実機前提を混ぜないため）。
 //! - コンテナ内のプローブ（`--container-probe`）: 禁止 syscall（`kcmp`）を 1 回呼んで `KCMP_ERRNO=<errno>` と `READY` を出し、約 2 秒待って
@@ -12,6 +12,9 @@
 //!   （端末のセッション scope は root 所有で検出に失敗するため、試験プロセス自身では delete できない）。
 //! - 失敗する start の役（`--hook-start --root <root> --orphan-token <値> <id>`）: 同じ包み込みの中で supervisor の `run_start` を、
 //!   init の pivot 前に子を起動して戻らない処理か `--cdi-spec` の CDI の hook と、短い launch の期限で呼ぶ（シナリオ M。`hook_start` の doc）。
+//! - 名前解決の役（`--cdi-resolve`）: chroot の中で、本番の start の CDI の名前解決を呼ぶ（シナリオ N。`cdi_resolve` の doc）。
+//! - CUDA の実機の役（`--cuda-workload`）: 実物の GPU と CDI spec でシナリオ O と同じ試行を 5 回動かす（`cuda_workload` の doc）。
+//! - 代役（環境変数 `FC_STANDIN`）: シナリオ O の `nvidia-cdi-hook create-symlinks` とワークロード（`stand_in` の doc）。
 //!
 //! # シナリオ（各シナリオの照合は各関数の doc）
 //! - A: 正常起動 → 監視 → 記録。uid_map・gid_map の選択規則と seccomp の通知経路（SEC-4）も照合する
@@ -31,6 +34,7 @@
 //! - M: pid を共有する起動が launch の期限切れで失敗したときの後始末（CRI-2・SUP-1・CORE-2・CORE-4・REPAIR-5・#5573）と、
 //!   CDI の hook の計測が start・再 launch の構造化ログに出ること（REPAIR-4・GPU-2・#5573）
 //! - N: 読み取り専用の rootfs で、CDI の mounts と hook が usr-merge の正規化を経て効くこと（GPU-1・GPU-2・GPU-8・#5573）
+//! - O: CUDA ワークロードの試行（分離・CDI・create-symlinks の層 B・計算結果）を、GPU とフックの代役で通すこと（GPU-2・GPU-8・#5573）
 //!
 //! # 必要環境
 //! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否する。CORE-5）
@@ -84,6 +88,9 @@ fn main() {
     )
 ))]
 fn main() {
+    if let Some(value) = std::env::var_os("FC_STANDIN") {
+        return linux::stand_in(std::path::Path::new(&value));
+    }
     // 子（コンテナ内）は同じバイナリを `--container-probe` で再実行したもの。
     let has = |flag: &str| std::env::args().any(|a| a == flag);
     if has("--container-probe") {
@@ -108,10 +115,14 @@ fn main() {
         linux::delete_helper();
     } else if has("--hook-start") {
         linux::hook_start();
+    } else if has("--cdi-resolve") {
+        linux::cdi_resolve();
     } else {
         // 前提欠如の分類の自己照合（既定のテスト集合でも常に走る。#2788・REPAIR-12）。
         linux::self_check_precondition();
-        if has("--ignored") {
+        if has("--cuda-workload") {
+            linux::cuda_workload();
+        } else if has("--ignored") {
             linux::run();
         } else {
             println!(
@@ -142,6 +153,29 @@ mod rootfs;
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
+// CUDA ワークロードの判定と create-symlinks の層 B の検証器は gpu の試験と共有する（REPAIR-1・GPU-2）。
+// `harness = false` では取り込んだ単体試験が動かず、その補助関数が未使用になるので `dead_code` を許す。
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[allow(dead_code)]
+#[path = "../../gpu/tests/cuda_workload.rs"]
+mod cuda_workload;
+
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[path = "../../gpu/tests/support/symlink_coverage_check.rs"]
+mod symlink_coverage_check;
+
 #[cfg(all(
     target_os = "linux",
     all(
@@ -151,7 +185,7 @@ mod scratch_root;
 ))]
 mod linux {
     use std::io::{BufRead as _, Read as _, Write as _};
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
@@ -170,13 +204,18 @@ mod linux {
         ExplicitStop, GetStateRequest, KillRequest, Signal, StartRequest, StateRecord, StateStore,
         TraitError,
     };
-    use fandhe_container_gpu::cdi_edits::aggregate_container_edits;
-    use fandhe_container_gpu::cdi_paths::normalize_cdi_spec_paths;
-    use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
+    use fandhe_container_gpu::cdi_apply::hooks::validate_create_container_hooks;
+    use fandhe_container_gpu::cdi_apply::mounts::cdi_bind_mounts;
+    use fandhe_container_gpu::cdi_edits::{AggregatedEdits, aggregate_container_edits};
+    use fandhe_container_gpu::cdi_paths::{
+        UsrMergeLayout, detect_usr_merge_layout, normalize_cdi_spec_paths,
+    };
+    use fandhe_container_gpu::cdi_spec::{CdiSpec, Hook, parse_cdi_spec};
     use fandhe_container_supervisor::audit_relay::open_control_audit_relay;
     use fandhe_container_supervisor::cdi_start::{CdiStartPlan, usr_merge_layouts};
     use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
     use fandhe_container_supervisor::container_options::store::{GENERATION_ANNOTATION, write_new};
+    use fandhe_container_supervisor::container_options::{CdiEnv, ContainerOptions};
     use fandhe_container_supervisor::control::ControlSignaler;
     use fandhe_container_supervisor::run::StopToken;
     use fandhe_container_supervisor::seccomp_notify::{NotifyConfig, SeccompNotifyHub};
@@ -190,6 +229,14 @@ mod linux {
     };
     use fandhe_container_supervisor::stream_exec::helper::{StreamExecArgs, stream_exec_command};
     use fandhe_container_supervisor::stream_exec::wire::{StdioMask, StreamExecOutcome};
+
+    use super::cuda_workload::{
+        MAX_REL_ERR, NsIdent, check_isolation, cpu_reference_rows, f32s_to_le, gen_matrix,
+        le_to_f32s, max_rel_err, parse_mountinfo, sample_rows,
+    };
+    use super::symlink_coverage_check::{
+        HookWindowCoverage, LayerBReport, per_hook_expected, per_hook_repeated,
+    };
 
     const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-supervisor");
     /// プローブの終了コード（状態の `Stopped` の終了コードと照合する）。
@@ -213,6 +260,8 @@ mod linux {
 
     /// シナリオ M の launch の期限（混んだ runner でも、期限の前に子を見つけられる長さ）。
     const HOOK_LAUNCH_TIMEOUT: Duration = Duration::from_secs(8);
+    /// hook の間で rootfs の写しを採る start（シナリオ O・CUDA の実機）の launch の期限。`REPORT_TIMEOUT` より短くする。
+    const COPIES_LAUNCH_TIMEOUT: Duration = Duration::from_secs(45);
 
     /// コンテナ内で動く SIGTERM 用プローブ（シナリオ D）。SIGTERM のハンドラ（`_exit(43)` のみ）を登録してから
     /// `READY_TERM` を出し、SIGTERM を待つ（寿命の上限 60 秒を過ぎたら終了コード 8）。`kcmp` は呼ばない（シナリオ A の
@@ -464,19 +513,23 @@ mod linux {
     /// `--cdi-spec <YAML>` があればその CDI の計画（usr-merge の検出と正規化は本番の `resolve_for_start` と同じ順）、無ければ
     /// [`HangingHook`] を渡す。報告を stdout へ、構造化ログを stderr へ出す。
     ///
+    /// `--cdi-devices` は CDI のデバイス名（カンマ区切り。既定は `0`）、`--copies <dir>` は [`interleave_copies`] を使う指定。
+    ///
     /// 起動できたら `on-failure:1` で監視する。終了コードは `run_start` の失敗のものか、監視の結果。
     pub fn hook_start() {
         let args: Vec<String> = std::env::args().collect();
-        let root = args
-            .windows(2)
-            .find(|w| w[0] == "--root")
-            .map(|w| PathBuf::from(&w[1]))
-            .expect("--root");
+        let value = |flag: &str| {
+            args.windows(2)
+                .find(|w| w[0] == flag)
+                .map(|w| w[1].as_str())
+        };
+        let root = value("--root").map(PathBuf::from).expect("--root");
         let id = cid(args.last().expect("<id>"));
         let store: Arc<dyn StateStore> =
             open_default_store(Some(root.clone())).expect("open the state store");
+        let copies = value("--copies").map(Path::new);
         let timeouts = StartTimeouts::new(
-            HOOK_LAUNCH_TIMEOUT,
+            copies.map_or(HOOK_LAUNCH_TIMEOUT, |_| COPIES_LAUNCH_TIMEOUT),
             StartTimeouts::DEFAULT_TERMINATE,
             StartTimeouts::DEFAULT_CONFIRM,
         )
@@ -490,16 +543,22 @@ mod linux {
             .with_companions(vec![helper])
             .with_exit_audit_sink(audit)
             .with_seccomp_hub(Arc::new(hub));
-        let deps = match args.windows(2).find(|w| w[0] == "--cdi-spec") {
-            Some(w) => {
-                let mut spec = parse_cdi_spec(&w[1]).expect("CDI spec");
+        let deps = match value("--cdi-spec") {
+            Some(text) => {
                 let record = store
                     .get(&GetStateRequest::new(id.clone()))
                     .expect("get state");
-                let layouts = usr_merge_layouts(Path::new("/"), record.bundle(), None)
-                    .expect("usr-merge layouts");
-                normalize_cdi_spec_paths(&mut spec, &layouts);
-                let edits = aggregate_container_edits(&spec, &["0"]).expect("CDI edits");
+                let devices = value("--cdi-devices").unwrap_or("0");
+                let (mut spec, mut edits) = cdi_edits(text, devices, record.bundle());
+                if let Some(copies) = copies {
+                    let rootfs = record.bundle().join("rootfs");
+                    let hooks = interleave_copies(edits.hooks(), &rootfs, copies);
+                    spec.devices
+                        .iter_mut()
+                        .for_each(|d| d.container_edits.hooks.clear());
+                    spec.container_edits.hooks = hooks;
+                    edits = aggregate(&spec, devices);
+                }
                 deps.with_cdi_plan_for_test(CdiStartPlan::from_edits(&edits).expect("CDI plan"))
             }
             None => deps.with_pre_pivot_hook_for_test(Arc::new(HangingHook(orphan_token_arg()))),
@@ -522,6 +581,43 @@ mod linux {
         // 構造化ログは常駐の書き手が出すため、終わる前に書き終わりを待つ。
         fandhe_container_supervisor::stderr_sink::flush_stderr(Duration::from_secs(5));
         std::process::exit(i32::from(code));
+    }
+
+    fn aggregate(spec: &CdiSpec, devices: &str) -> AggregatedEdits {
+        let names: Vec<&str> = devices.split(',').collect();
+        aggregate_container_edits(spec, &names).expect("CDI edits")
+    }
+
+    /// CDI の spec を、本番の `resolve_for_start` と同じ順（解析 → usr-merge の検出 → 正規化 → 集計）で読む。
+    fn cdi_edits(text: &str, devices: &str, bundle: &Path) -> (CdiSpec, AggregatedEdits) {
+        let mut spec = parse_cdi_spec(text).expect("CDI spec");
+        let layouts = usr_merge_layouts(Path::new("/"), bundle, None).expect("usr-merge layouts");
+        normalize_cdi_spec_paths(&mut spec, &layouts);
+        let edits = aggregate(&spec, devices);
+        (spec, edits)
+    }
+
+    /// 最初の hook の前と各 hook の後に、rootfs の構造（ディレクトリと symlink。ファイルは空）を `<copies>/<番号>` へ写す hook を
+    /// 挟む。本番の経路の hook の間の状態を、起動の後で層 B の検証器に見せるため（GPU-2・REPAIR-12）。
+    fn interleave_copies(hooks: &[Hook], rootfs: &Path, copies: &Path) -> Vec<Hook> {
+        let path = |p: PathBuf| p.into_os_string().into_string().expect("UTF-8");
+        let copy = |n: usize| Hook {
+            hook_name: "createContainer".to_owned(),
+            path: "/bin/cp".to_owned(),
+            // `-x`: rootfs の上のマウント（/proc・/dev・CDI の bind）へは入らない。
+            args: ["cp", "-dRx", "--attributes-only"]
+                .map(str::to_owned)
+                .into_iter()
+                .chain([path(rootfs.into()), path(copies.join(n.to_string()))])
+                .collect(),
+            env: Default::default(),
+            timeout: None,
+        };
+        let mut out = vec![copy(0)];
+        for (i, hook) in hooks.iter().enumerate() {
+            out.extend([hook.clone(), copy(i + 1)]);
+        }
+        out
     }
 
     /// 拒否される syscall 番号（アーキテクチャごとに別。流用しない）。kcmp は x86_64 = 312 / aarch64 = 272、
@@ -961,9 +1057,7 @@ mod linux {
         probe_processes() == 0
     }
 
-    pub fn run() {
-        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を panic でも消す（#2887）。
-        let _scratch_cleanup = super::scratch_root::ScratchRootCleanup;
+    fn require_non_root() {
         let status = std::fs::read_to_string("/proc/self/status").ok();
         match classify_euid(status.as_deref()) {
             EuidCheck::NonRoot => {}
@@ -972,6 +1066,12 @@ mod linux {
                 panic!("supervisor_bin_real: could not determine euid from /proc/self/status")
             }
         }
+    }
+
+    pub fn run() {
+        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を panic でも消す（#2887）。
+        let _scratch_cleanup = super::scratch_root::ScratchRootCleanup;
+        require_non_root();
         scenario_a_start_monitor_record();
         scenario_b_failed_start_leaves_nothing();
         scenario_c_restart_relaunch_succeeds();
@@ -986,6 +1086,10 @@ mod linux {
         scenario_l_startup_scan_terminates_orphan();
         scenario_m_pid_shared_failed_start();
         scenario_n_cdi_on_read_only_rootfs();
+        scenario_o_cuda_trial_with_stand_ins();
+        println!(
+            "supervisor_bin_real: the CUDA workload was NOT run on a GPU (pass --cuda-workload on a machine with an NVIDIA GPU)"
+        );
         println!(
             "supervisor_bin_real: start reported OK, NSpid ends with 1, monitor recorded Stopped({PROBE_EXIT}), logs captured, seccomp denial recorded once; failed start left no process; restart relaunched on the calling thread with restart_count 1 and both launches captured and audited; SIGTERM via the control channel recorded Stopped({TERM_HANDLER_EXIT}) and the stopped container was deleted; ESC-03 mount denied via the SeccompNotifyHub and recorded once"
         );
@@ -2671,15 +2775,7 @@ mod linux {
 
     /// CDI の spec つきの `--hook-start` を委譲 scope で動かし、（start の失敗の分類と文言, 終了コード, 構造化ログ）を返す。
     fn cdi_start(env: &Env, id: &str, spec: &str) -> (Option<(ErrorCode, String)>, i32, String) {
-        let log = env.dir.join("hook-start.log");
-        let mut cmd = Command::new("systemd-run");
-        cmd.args(fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS)
-            .arg(std::env::current_exe().expect("current_exe"))
-            .args(["--hook-start", "--cdi-spec", spec, "--root"])
-            .arg(env.root())
-            .arg(id)
-            .stderr(std::fs::File::create(&log).expect("create the log file"));
-        let mut sup = spawn_reporting(&mut cmd);
+        let (mut sup, log) = spawn_cdi_start(env, id, spec, &[]);
         let failed = match sup.report() {
             StartReport::Started { .. } => None,
             StartReport::Failed { code, message, .. } => Some((code, message.as_str().to_owned())),
@@ -2688,6 +2784,80 @@ mod linux {
         let exit_code = sup.exit_code();
         let text = std::fs::read_to_string(&log).expect("read the log file");
         (failed, exit_code, text)
+    }
+
+    /// [`cdi_start`] の起動だけを行う。`extra` は `--hook-start` の追加の引数。戻り値は起動した役と、構造化ログのパス。
+    fn spawn_cdi_start(env: &Env, id: &str, spec: &str, extra: &[&str]) -> (Supervisor, PathBuf) {
+        let log = env.dir.join("hook-start.log");
+        let mut cmd = Command::new("systemd-run");
+        cmd.args(fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS)
+            .arg(std::env::current_exe().expect("current_exe"))
+            .args(["--hook-start", "--cdi-spec", spec])
+            .args(extra)
+            .arg("--root")
+            .arg(env.root())
+            .arg(id)
+            .stderr(std::fs::File::create(&log).expect("create the log file"));
+        (spawn_reporting(&mut cmd), log)
+    }
+
+    /// [`start_resolves_names_with_both_layouts`] の chroot の中で、本番の `resolve_for_start` に名前を解決させ、mounts を 1 行ずつ出す。
+    pub fn cdi_resolve() {
+        let options = ContainerOptions::default()
+            .with_cdi(vec!["example.com/gpu=0".to_owned()], CdiEnv::new(vec![]));
+        let recorder = OpRecorder::new();
+        let plan = CdiStartPlan::resolve_for_start(&options, Path::new("/bundle"), None, &recorder)
+            .expect("resolve the CDI names")
+            .expect("a CDI plan");
+        for mount in plan.mounts() {
+            let source = mount.source().expect("a bind source");
+            println!("{} {}", source.display(), mount.destination().display());
+        }
+    }
+
+    /// 本番の start の名前解決（`CdiStartPlan::resolve_for_start`）が、`/etc/cdi` の spec に、ホスト側は `/`・コンテナ側は bundle の
+    /// rootfs で検出した usr-merge を別々に当てる（GPU-1・GPU-2・#5573）。ほかの照合は計画を差し替えるので、ここだけが通る。
+    ///
+    /// spec のディレクトリは `/` まで root 所有を要るので、自分を root に写した user namespace で、試験の木へ chroot して呼ぶ。
+    /// 木は `/lib` だけ、bundle の rootfs は `/sbin` だけを `usr/` へまとめ、取り違えと検出の抜けを見分ける。
+    fn start_resolves_names_with_both_layouts() {
+        let env = Env::new("resolve", true, Probe::Exit7);
+        let root = env.dir.join("host");
+        let ld = super::rootfs::make_rootfs(&root, super::rootfs::ProcDir::Create);
+        usr_merge_rootfs(&root);
+        let merged = root.join("bundle/rootfs/usr/sbin");
+        std::fs::create_dir_all(&merged).expect("create the container rootfs");
+        std::os::unix::fs::symlink("usr/sbin", root.join("bundle/rootfs/sbin")).expect("symlink");
+        std::fs::create_dir(root.join("etc/cdi")).expect("create etc/cdi");
+        let config = r#"{"ociVersion":"1.2.0","root":{"path":"rootfs"}}"#;
+        std::fs::write(root.join("bundle/config.json"), config).expect("write config.json");
+        let spec = "cdiVersion: \"0.7.0\"\nkind: example.com/gpu\ndevices:\n  - name: \"0\"\n    containerEdits:\n      \
+                    mounts: [{hostPath: /lib/a, containerPath: /lib/a, options: [bind]}, \
+                    {hostPath: /sbin/b, containerPath: /sbin/b, options: [bind]}]\n";
+        std::fs::write(root.join("etc/cdi/gpu.yaml"), spec).expect("write the CDI spec");
+        // 信頼の検査は group / other の書き込みを拒否する。umask に依らせない。
+        for (path, mode) in [
+            ("", 0o755),
+            ("etc", 0o755),
+            ("etc/cdi", 0o755),
+            ("etc/cdi/gpu.yaml", 0o644),
+        ] {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(root.join(path), mode).expect("chmod");
+        }
+        let enter = r#"mount --rbind /proc "$1/proc" && exec chroot "$1" /probe --cdi-resolve"#;
+        let out = Command::new("unshare")
+            .args(["-r", "-m", "--", "/bin/sh", "-c", enter, "sh"])
+            .arg(&root)
+            .env("LD_LIBRARY_PATH", ld)
+            .output()
+            .expect("run unshare");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "/usr/lib/a /lib/a\n/sbin/b /usr/sbin/b\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// PoC-14 の 7 hook（`nvidia-cdi-hook` の副コマンドの順）に相当する書き込み。rootfs を cwd にして走らせる。
@@ -2708,9 +2878,11 @@ mod linux {
     /// - mounts: spec の `/lib/...` は、ホスト・rootfs の両方の usr-merge を検出して `/usr/lib/...` へ直り、実 namespace の
     ///   mountinfo に `ro,nosuid,nodev,noexec` で 1 件だけ出る
     /// - hook: 7 件が rootfs へ書けて、その書き込みが残り、init の rootfs は読み取り専用（`EROFS` = 30）
+    /// - 名前解決: 本番の `resolve_for_start` は [`start_resolves_names_with_both_layouts`] が受け持つ
     /// - 拒否: 途中で rootfs が読み取り専用になったら、次の hook を走らせず `FailedPrecondition` で失敗する。最初から
     ///   読み取り専用の rootfs の拒否は gpu の `cdi_hook_rootfs_read_only.rs`（同じ検査の関数）
     fn scenario_n_cdi_on_read_only_rootfs() {
+        start_resolves_names_with_both_layouts();
         let start = |tag: &str, hooks: &dyn Fn(&Env) -> Vec<String>| {
             let env = Env::new(tag, true, Probe::CdiRootfs);
             let bundle = env.dir.join("bundle");
@@ -2798,7 +2970,365 @@ mod linux {
             "a hook ran on a read-only rootfs"
         );
         println!(
-            "supervisor_bin_real: scenario=N ok (CDI on a read-only rootfs: the mount was normalized for usr-merge and kept ro,nosuid,nodev,noexec; 7 hooks wrote before / became read-only; no hook ran after the rootfs turned read-only)"
+            "supervisor_bin_real: scenario=N ok (CDI on a read-only rootfs: the mount was normalized for usr-merge and kept ro,nosuid,nodev,noexec; the production name lookup applied the host and the rootfs layouts separately; 7 hooks wrote before / became read-only; no hook ran after the rootfs turned read-only)"
+        );
+    }
+
+    /// コンテナの PID 1。hostname と rootfs への書き込みの結果を出し、親が `/proc` から証跡を読み終えて fifo へ書くまで待ってから、
+    /// 引数のワークロードを走らせる。再 launch されないよう常に 0 で終わる。
+    const CUDA_INIT: &str = "read -r h </proc/sys/kernel/hostname; echo \"HOSTNAME $h\"; \
+        { echo x >/fc-write; } 2>&1; read -r _ </fc-cuda-io/go; \"$@\"; echo \"EXIT $?\"";
+
+    /// CUDA ワークロードの試行の入力。実物の GPU（[`cuda_workload`]）と代役（シナリオ O）が同じ [`cuda_trial`] を通す。
+    struct CudaCase {
+        /// CDI の spec。`@ROOTFS@` は rootfs の絶対パスに置き換える（代役の hook 用）。
+        spec: String,
+        devices: String,
+        /// rootfs の雛形。`None` は試験バイナリだけの usr-merge の rootfs。
+        template: Option<PathBuf>,
+        /// rootfs の中のワークロード。
+        workload: String,
+        /// 行列の一辺。
+        n: usize,
+    }
+
+    /// 1 試行の結果（最大相対誤差・ワークロードが出した GPU の名前・層 B の報告）。
+    type CudaOutcome = (f64, String, LayerBReport);
+
+    /// CDI つきのコンテナを本番の launcher で 1 回起動し、次を照合する（GPU-1・GPU-2・GPU-8・CORE-3・REPAIR-12・#5573）。
+    /// 偶数回目は `root.readonly` を真にする。証跡はコンテナの自己申告でなく `/proc/<PID 1>` から読む（hostname を除く）。
+    ///
+    /// - 分離: pid・mnt・uts・ipc の namespace・hostname・PID 1・mount ID がホストと別
+    /// - CDI: mounts の指定した属性が mountinfo に、deviceNodes の番号が `/dev` に出て、hook が全件成功する
+    /// - 層 B: `create-symlinks` の `--link` の全件が、その hook の前後の差として作られる
+    /// - 計算: 出力の行列が CPU の参照値と相対誤差 1e-3 以内
+    fn cuda_trial(case: &CudaCase, trial: u32) -> CudaOutcome {
+        let read_only = trial.is_multiple_of(2);
+        let hostname = format!("fc-gpu-cuda-{trial}");
+        let env = Env::new(&format!("cuda{trial}"), true, Probe::Exit7);
+        let (bundle, io, copies) = (
+            env.dir.join("bundle"),
+            env.dir.join("io"),
+            env.dir.join("copies"),
+        );
+        let rootfs = bundle.join("rootfs");
+        if let Some(template) = &case.template {
+            std::fs::remove_dir_all(&rootfs).expect("remove the probe rootfs");
+            let mut cp = Command::new("timeout");
+            cp.args(["600", "cp", "-a", "--"]).args([template, &rootfs]);
+            assert!(cp.status().expect("run cp").success(), "copy the template");
+        } else {
+            usr_merge_rootfs(&rootfs);
+            // hook の実行ファイルと祖先は group / other が書けると拒否される。umask に依らせない。
+            for path in [&bundle, &rootfs, &rootfs.join("probe")] {
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(path, mode).expect("chmod");
+            }
+        }
+        for dir in [&io, &copies, &rootfs.join("fc-cuda-io")] {
+            std::fs::create_dir(dir).expect("create a work directory");
+        }
+        let config = format!(
+            r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs","readonly":{read_only}}},"hostname":"{hostname}",
+"process":{{"user":{{"uid":0,"gid":0}},"args":["/bin/sh","-c",{CUDA_INIT:?},"sh",{:?},"{}","/fc-cuda-io/a.f32","/fc-cuda-io/b.f32","/fc-cuda-io/c.f32"],
+"env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","HOME=/root","CUDA_CACHE_DISABLE=1"],"cwd":"/"}},
+"mounts":[{{"destination":"/fc-cuda-io","type":"bind","source":{io:?},"options":["bind","rw"]}}],
+"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"uts"}},{{"type":"ipc"}},{{"type":"user"}}]}}}}"#,
+            case.workload, case.n
+        );
+        std::fs::write(bundle.join("config.json"), config).expect("write config.json");
+
+        let a = gen_matrix(0x9e37_79b9 ^ trial, case.n * case.n);
+        let b = gen_matrix(0x85eb_ca6b ^ trial.wrapping_mul(7919), case.n * case.n);
+        std::fs::write(io.join("a.f32"), f32s_to_le(&a)).expect("write a");
+        std::fs::write(io.join("b.f32"), f32s_to_le(&b)).expect("write b");
+        let fifo = io.join("go");
+        let made = Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.expect("run mkfifo").success(), "mkfifo");
+        // 両方向で開くので、相手を待たずに開けて、コンテナが読む前に書ける。
+        let mut go = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .expect("open the fifo");
+
+        let spec = case
+            .spec
+            .replace("@ROOTFS@", rootfs.to_str().expect("UTF-8"));
+        let (_, edits) = cdi_edits(&spec, &case.devices, &bundle);
+        let hooks = validate_create_container_hooks(edits.hooks()).expect("hooks");
+        let layout = detect_usr_merge_layout(&rootfs).expect("rootfs layout");
+        let current = copies.join("current");
+        let coverage =
+            HookWindowCoverage::new(&current, per_hook_expected(&hooks, &layout).expect("links"))
+                .with_repeated(per_hook_repeated(&hooks, &layout).expect("repeated links"));
+
+        let id = format!("sbcuda{trial}x{}", std::process::id());
+        env.create(&id);
+        let copies_arg = copies.to_str().expect("UTF-8");
+        let extra = ["--cdi-devices", &case.devices, "--copies", copies_arg];
+        let (mut sup, log) = spawn_cdi_start(&env, &id, &spec, &extra);
+        let pid = match sup.report() {
+            StartReport::Started { pid, .. } => pid,
+            other => panic!(
+                "trial {trial}: {other:?}\n{}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            ),
+        };
+
+        let ident = |proc: &str, hostname: String| {
+            let info = std::fs::read_to_string(format!("{proc}/mountinfo")).expect("mountinfo");
+            let mounts = parse_mountinfo(&info);
+            let nspid = status_field(&format!("{proc}/status"), "NSpid:").expect("NSpid");
+            let ident = NsIdent {
+                ns: ["pid", "mnt", "uts", "ipc"].map(|n| ns_link(&format!("{proc}/ns/{n}"))),
+                hostname,
+                self_pid: nspid
+                    .split_whitespace()
+                    .next_back()
+                    .and_then(|p| p.parse().ok())
+                    .expect("the last NSpid"),
+                mount_ids: mounts.iter().map(|m| m.id).collect(),
+            };
+            (ident, mounts)
+        };
+        let proc = format!("/proc/{pid}");
+        let (mut container, mounts) = ident(&proc, String::new());
+        let host_name =
+            std::fs::read_to_string("/proc/sys/kernel/hostname").expect("read the hostname");
+        let (host, _) = ident("/proc/self", host_name.trim_end().to_owned());
+        let options = |target: &str| {
+            let entry = mounts.iter().rev().find(|m| m.mountpoint == target);
+            &entry
+                .unwrap_or_else(|| panic!("trial {trial}: {target} is not mounted"))
+                .options
+        };
+        // `/proc` がコンテナの pid namespace の procfs である（ホストのものなら多数の pid が並ぶ）。
+        let pids: Vec<u32> = std::fs::read_dir(format!("{proc}/root/proc"))
+            .expect("read the container /proc")
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .collect();
+        assert_eq!(pids, [1], "trial {trial}: pids in the container /proc");
+        let root_mode = if read_only { "ro" } else { "rw" };
+        assert!(
+            options("/").iter().any(|o| o == root_mode),
+            "trial {trial}: / is not {root_mode}"
+        );
+        let binds = cdi_bind_mounts(&edits).expect("CDI mounts");
+        for bind in &binds {
+            let got = options(bind.destination());
+            for (want, flag) in [
+                (bind.read_only(), "ro"),
+                (bind.nosuid(), "nosuid"),
+                (bind.nodev(), "nodev"),
+                (bind.noexec(), "noexec"),
+            ] {
+                assert!(
+                    !want || got.iter().any(|o| o == flag),
+                    "trial {trial}: {flag} is missing on {}: {got:?}",
+                    bind.destination()
+                );
+            }
+        }
+        for node in edits.device_nodes() {
+            let rdev = |path: &str| {
+                let meta = std::fs::metadata(path).unwrap_or_else(|e| panic!("stat {path}: {e}"));
+                (meta.file_type().is_char_device(), meta.rdev())
+            };
+            let host_path = node.host_path.as_deref().unwrap_or(&node.path);
+            let want = rdev(host_path);
+            assert_eq!(
+                rdev(&format!("{proc}/root{}", node.path)),
+                want,
+                "{host_path}"
+            );
+            assert!(want.0, "{host_path} is not a character device");
+        }
+
+        go.write_all(b"go\n").expect("release the container");
+        let exit_code = sup.exit_code();
+        let text = std::fs::read_to_string(&log).expect("read the log file");
+        let out = fandhe_container_supervisor::logs::container_log_dir(&env.root())
+            .join(format!("{id}.log"));
+        let out = std::fs::read_to_string(out).expect("read the container log");
+        assert_eq!(exit_code, 0, "trial {trial}: {out}\n{text}");
+        let field = |key: &str| out.lines().find_map(|l| l.strip_prefix(key));
+        assert_eq!(field("stdout EXIT "), Some("0"), "trial {trial}: {out}");
+        assert_eq!(
+            (
+                out.contains("Read-only file system"),
+                rootfs.join("fc-write").exists()
+            ),
+            (read_only, !read_only),
+            "trial {trial}: {out}"
+        );
+        container.hostname = field("stdout HOSTNAME ").unwrap_or_default().to_owned();
+        check_isolation(&host, &container, &hostname)
+            .unwrap_or_else(|e| panic!("trial {trial}: {e}"));
+        let device = field("stdout cuda_device=").unwrap_or_default().to_owned();
+        assert!(!device.is_empty(), "trial {trial}: no cuda_device: {out}");
+
+        // 挟んだ写しの分（hook の数 + 1）も hook として数える。
+        let rows: Vec<String> = hook_metric_rows(&text).into_iter().map(|r| r.0).collect();
+        let want = format!("start pre_pivot_hook {}/0", 2 * hooks.len() + 1);
+        assert_eq!(rows, [want], "trial {trial}: {text}");
+        let show = |n: usize| {
+            if n > 0 {
+                std::fs::rename(&current, copies.join(format!("seen-{n}"))).expect("put away");
+            }
+            std::fs::rename(copies.join(n.to_string()), &current).expect("show the copy");
+        };
+        show(0);
+        coverage.begin();
+        for i in 0..hooks.len() {
+            show(i + 1);
+            coverage.on_hook_done(i, true);
+        }
+        let links = coverage.finish();
+        links.assert_pass();
+
+        let c = std::fs::read(io.join("c.f32")).expect("read c");
+        let c = le_to_f32s(&c, case.n).unwrap_or_else(|e| panic!("trial {trial}: {e}"));
+        let rows = sample_rows(case.n);
+        let reference = cpu_reference_rows(&a, &b, case.n, &rows);
+        let (err, nonfinite) = max_rel_err(&c, &reference, &rows, case.n);
+        assert!(
+            nonfinite == 0 && err <= MAX_REL_ERR,
+            "trial {trial}: max relative error {err:e} (non-finite: {nonfinite})"
+        );
+        println!(
+            "trial {trial}: ok root={root_mode} max_rel_err={err:e} cuda_device={device} hooks={} device_nodes={} binds={} symlinks={}/{}",
+            hooks.len(),
+            edits.device_nodes().len(),
+            binds.len(),
+            links.created_symlinks,
+            links.expected_links
+        );
+        (err, device, links)
+    }
+
+    /// CUDA ワークロードと create-symlinks の層 B の実機の試行（GPU-2・GPU-8・TASK-127.5・TASK-127.6・#5573）。実物の GPU・CDI の
+    /// spec・rootfs の雛形・ワークロードを環境変数で受け、5 回中 5 回の成功を求める。前提が欠けたら飛ばさずに `PRECONDITION:` で
+    /// 失敗する。必要環境と手順は `docs/verification/real-machine-tests.md`。
+    pub fn cuda_workload() {
+        const TRIALS: u32 = 5;
+        let _scratch_cleanup = super::scratch_root::ScratchRootCleanup;
+        require_non_root();
+        let var = |name: &str| {
+            let name = format!("FANDHE_CONTAINER_GPU_TEST_{name}");
+            std::env::var(&name).unwrap_or_else(|_| panic!("PRECONDITION: {name} is not set"))
+        };
+        let (spec_path, template, workload) = (var("CDI_SPEC"), var("ROOTFS"), var("WORKLOAD"));
+        let spec = std::fs::read_to_string(&spec_path)
+            .unwrap_or_else(|e| panic!("PRECONDITION: cannot read {spec_path}: {e}"));
+        for path in [
+            format!("{template}/bin/sh"),
+            format!("{template}/{workload}"),
+        ] {
+            assert!(
+                std::fs::metadata(&path).is_ok(),
+                "PRECONDITION: {path} is missing"
+            );
+        }
+        let case = CudaCase {
+            spec,
+            devices: var("CDI_DEVICES"),
+            template: Some(PathBuf::from(template)),
+            workload,
+            n: 1024,
+        };
+        let parsed = parse_cdi_spec(&case.spec).expect("PRECONDITION: CDI spec");
+        let edits = aggregate(&parsed, &case.devices);
+        assert!(
+            !edits.device_nodes().is_empty() && !edits.mounts().is_empty(),
+            "PRECONDITION: the CDI spec must provide deviceNodes and mounts"
+        );
+        let hooks = validate_create_container_hooks(edits.hooks()).expect("PRECONDITION: hooks");
+        let links = per_hook_expected(&hooks, &UsrMergeLayout::split());
+        assert!(
+            links
+                .expect("PRECONDITION: --link")
+                .iter()
+                .any(Option::is_some),
+            "PRECONDITION: the CDI spec has no create-symlinks hook with --link"
+        );
+        let outcomes: Vec<CudaOutcome> = (1..=TRIALS).map(|t| cuda_trial(&case, t)).collect();
+        let worst = outcomes.iter().map(|o| o.0).fold(0.0, f64::max);
+        let (_, device, links) = outcomes.last().expect("at least one trial");
+        println!(
+            "gpu2_cuda_workload: {TRIALS}/{TRIALS} trials passed (max_rel_err={worst:e} <= 1e-3, cuda_device={device}, pid/mnt/uts/ipc namespaces isolated)"
+        );
+        println!(
+            "gpu2_symlink_coverage_real: {TRIALS}/{TRIALS} trials matched {} links created by nvidia-cdi-hook create-symlinks (hooks={}, missing=0 wrong_target=0 unexpected=0 preexisting=0)",
+            links.expected_links, links.verified_hooks
+        );
+    }
+
+    /// シナリオ O の代役。`create-symlinks` の hook なら `--link <target>::<link>` を `rootfs` の下に作り、それ以外はワークロードとして
+    /// `<n> <a> <b> <c>` の行列積を CPU で計算する（契約は `crates/gpu/tests/cuda/matmul.cu`）。
+    pub fn stand_in(rootfs: &Path) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == "create-symlinks") {
+            for (target, link) in args.iter().filter_map(|a| a.split_once("::")) {
+                let link = rootfs.join(link.trim_start_matches('/'));
+                std::fs::create_dir_all(link.parent().expect("parent")).expect("create parents");
+                std::os::unix::fs::symlink(target, &link).expect("symlink");
+            }
+            return;
+        }
+        let [n, a, b, c] = args.as_slice() else {
+            panic!("usage: <n> <a> <b> <c>");
+        };
+        let n: usize = n.parse().expect("n");
+        let read = |path: &str| le_to_f32s(&std::fs::read(path).expect("read"), n).expect("matrix");
+        let rows: Vec<usize> = (0..n).collect();
+        let product = cpu_reference_rows(&read(a), &read(b), n, &rows);
+        let product: Vec<f32> = product.into_iter().flatten().map(|v| v as f32).collect();
+        std::fs::write(c, f32s_to_le(&product)).expect("write c");
+        println!("cuda_device=stand-in");
+    }
+
+    /// シナリオ O: CUDA の実機の試行（[`cuda_trial`]）を、GPU の無い環境で代役を使って読み書き可・読み取り専用の rootfs で 1 回ずつ
+    /// 通す（GPU-1・GPU-2・GPU-8・#5573）。GPU・本物の `nvidia-cdi-hook` の動作は照合しない。
+    ///
+    /// 2 件目の hook は同じ親に別の symlink を作る（`update-ldcache` の役）。3 件目は先行の link を重ねて挙げず、`/lib` 側の表記で作る。
+    fn scenario_o_cuda_trial_with_stand_ins() {
+        let sh = std::fs::canonicalize("/bin/sh").expect("resolve /bin/sh");
+        let hook = |links: &str| {
+            format!(
+                "{{hookName: createContainer, path: '@ROOTFS@/probe', env: ['FC_STANDIN=@ROOTFS@'], args: [nvidia-cdi-hook, create-symlinks, {links}]}}"
+            )
+        };
+        let case = CudaCase {
+            spec: format!(
+                "cdiVersion: \"0.7.0\"\nkind: example.com/gpu\ndevices:\n  - name: \"0\"\n    containerEdits:\n      \
+                 deviceNodes: [{{path: /dev/fc-null, hostPath: /dev/null}}]\ncontainerEdits:\n  env: [FC_STANDIN=1]\n  \
+                 mounts: [{{hostPath: {}, containerPath: /bin/sh, options: [ro, nosuid, nodev, bind]}}]\n  hooks:\n    \
+                 - {}\n    - {{hookName: createContainer, path: /bin/ln, args: [ln, -s, x, '@ROOTFS@/usr/lib/fc/other.so']}}\n    - {}\n",
+                sh.display(),
+                hook(
+                    "--link, 'libcuda.so.1::/usr/lib/fc/libcuda.so', --link, '../a.so.1::/usr/lib/fc/gbm/a.so'"
+                ),
+                hook("--link, 'libnv.so.1::/lib/fc/libnv.so'"),
+            ),
+            devices: "0".to_owned(),
+            template: None,
+            workload: "/probe".to_owned(),
+            n: 64,
+        };
+        for trial in 1..=2 {
+            let (_, device, links) = cuda_trial(&case, trial);
+            assert_eq!(
+                (
+                    device.as_str(),
+                    links.verified_hooks,
+                    links.created_symlinks
+                ),
+                ("stand-in", 2, 3)
+            );
+        }
+        println!(
+            "supervisor_bin_real: scenario=O ok (the CUDA trial ran with stand-ins for the GPU workload and nvidia-cdi-hook on a writable and a read-only rootfs: namespaces isolated, CDI mounts, device node and env applied, every create-symlinks link matched, product verified; no GPU was used)"
         );
     }
 

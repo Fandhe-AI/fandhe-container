@@ -730,12 +730,22 @@ fn remove_supervisor_log(
     }
 }
 
-/// 起動オプション文書の削除の失敗の警告(stderr に 1 行の JSON。ERR-1)。パス・errno・内容は含めない。
+/// create の巻き戻しが起動オプション文書を消せなかった警告(stderr に 1 行の JSON。ERR-1)。パス・errno・内容は含めない。
 pub(super) fn options_removal_warning(e: &TraitError) -> String {
     code_message_warning(
         EVT_OPTIONS_REMOVAL,
         e.code(),
         "container options file removal failed; a leftover file may remain",
+    )
+}
+
+/// delete の後の、起動オプション文書と CDI の hook の作業ディレクトリの削除の失敗の警告（ERR-1・GPU-2）。
+/// どちらが残ったかは `message` で示す。パス・ID・errno は含めない。
+fn stale_options_removal_warning(e: &TraitError) -> String {
+    code_message_warning(
+        EVT_OPTIONS_REMOVAL,
+        e.code(),
+        fandhe_container_supervisor::container_options::store::stale_removal_warning_message(e),
     )
 }
 
@@ -762,7 +772,7 @@ fn remove_container_options(store: &dyn StateStore, req: &DeleteRequest) {
     );
     if let Err(e) = result {
         emit_warning_bounded(
-            options_removal_warning(&e),
+            stale_options_removal_warning(&e),
             write_warning_to_stderr,
             WARNING_WRITE_TIMEOUT,
         );
@@ -1116,6 +1126,11 @@ mod tests {
         assert_eq!(
             options_removal_warning(&TraitError::new(ErrorCode::Timeout, "x")),
             "{\"level\":\"warn\",\"event\":\"container_options_removal_failed\",\"code\":\"TIMEOUT\",\"message\":\"container options file removal failed; a leftover file may remain\"}\n"
+        );
+        // delete の後の警告は、hook の作業ディレクトリが残った可能性も示す（GPU-2・#5598）。
+        assert_eq!(
+            stale_options_removal_warning(&TraitError::new(ErrorCode::Timeout, "x")),
+            "{\"level\":\"warn\",\"event\":\"container_options_removal_failed\",\"code\":\"TIMEOUT\",\"message\":\"container options file or CDI hook work directory removal failed; a leftover may remain\"}\n"
         );
     }
 

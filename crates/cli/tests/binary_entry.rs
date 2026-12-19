@@ -2029,6 +2029,56 @@ fn cli1_stop_delete_flow_on_linux() {
     assert!(!root.join("c1").join("state.json").exists());
 }
 
+/// GPU-2・ERR-1・#5598: 同じ ID の CDI の hook の作業ディレクトリを消せなくても create と delete は成功し、stderr の 1 行で
+/// 残ったことが分かる。パス・ID・errno は出さない。
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu2_err1_5598_create_and_delete_report_a_leftover_hook_dir() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = TmpDir::new("hook-left");
+    let bundle = tmp.0.join("bundle");
+    let root = tmp.0.join("state");
+    let work = root.join("@cdi-hooks");
+    let mkdir = |dir: &std::path::Path, mode| {
+        std::fs::create_dir(dir).expect("mkdir");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    mkdir(&bundle, 0o700);
+    mkdir(&bundle.join("rootfs"), 0o755);
+    std::fs::write(
+        bundle.join("config.json"),
+        r#"{"ociVersion":"1.2.0","root":{"path":"rootfs"},"process":{"user":{"uid":0,"gid":0},"args":["/bin/echo","it"],"cwd":"/"},"linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"user"}]}}"#,
+    )
+    .expect("config");
+    let root_s = root.to_str().expect("utf8");
+    let bundle_s = bundle.to_str().expect("utf8");
+    assert_failure_free(&run(&[
+        "--root", root_s, "create", "--bundle", bundle_s, "c0",
+    ]));
+    // group / other に開いた `@cdi-hooks/<id>` は信頼しないので、消さずに失敗する。
+    mkdir(&work, 0o700);
+    mkdir(&work.join("c1"), 0o755);
+    for (args, line) in [
+        (
+            &["create", "--bundle", bundle_s, "c1"][..],
+            "{\"component\":\"supervisor\",\"event\":\"cdi_hook_dir_removal_failed\",\"code\":\"INTERNAL\"}\n",
+        ),
+        (
+            &["delete", "c1"],
+            "{\"level\":\"warn\",\"event\":\"container_options_removal_failed\",\"code\":\"INTERNAL\",\"message\":\"CDI hook work directory removal failed; a leftover directory may remain\"}\n",
+        ),
+    ] {
+        let out = run(&[&["--root", root_s], args].concat());
+        assert_eq!(
+            (out.status.code(), String::from_utf8_lossy(&out.stderr)),
+            (Some(0), line.into()),
+            "{args:?}"
+        );
+        assert_eq!(root.join("c1/state.json").exists(), args[0] == "create");
+        assert!(work.join("c1").exists());
+    }
+}
+
 /// REPAIR-4・ERR-2・#2067: delete は core の delete の成功後に supervisor ログを消し、成功時の stderr は空のまま。
 /// `@supervisor-logs` があっても list はコンテナ ID として扱わない。delete が失敗（未 create）ならログに触れない。
 #[cfg(target_os = "linux")]

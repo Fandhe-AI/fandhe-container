@@ -87,6 +87,7 @@ pub(crate) fn write(
         },
         timeout,
     )?;
+    prepared.report_hook_dir_left();
     Ok((bound, prepared))
 }
 

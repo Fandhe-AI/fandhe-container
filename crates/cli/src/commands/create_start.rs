@@ -841,6 +841,11 @@ fn create_with_options(
         Some(image) => create_container_with_image_reclaiming(rt, image, req),
         None => create_container(rt, req),
     };
+    // 単一スレッドを要する core の create の監査（SEC-4）の後に出し、CLI の終了で失わないように書き切る。
+    if let Some(prepared) = &prepared {
+        prepared.report_hook_dir_left();
+        let _ = fandhe_container_supervisor::stderr_sink::flush_stderr(WARNING_WRITE_TIMEOUT);
+    }
     if let Some(prepared) = prepared
         && r.is_err()
         && let Err(e) = rollback_options(prepared)

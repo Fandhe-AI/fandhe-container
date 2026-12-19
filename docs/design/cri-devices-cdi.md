@@ -69,8 +69,11 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   rootful は `Unimplemented`。start が hook を開いていない計画は、申告が何であっても起動の前に拒否する（`start_entry` の
   `apply_cdi`。hook を落として起動しない）。作業ディレクトリは、launch までに失敗した start が自分の分だけを消し（後始末が
   確かめられたとき）、残り（launch が成功した起動・再 launch の期限切れ・supervisor の異常終了の分）は delete の後始末が
-  ID ごと消す（`store::remove_stale_bounded`。#5581）。hook が作った別 UID の物などで消せなければ警告を出して残し、同じ ID の
-  create（`store::prepare_create`）がもう一度試す。各 hook の成否と時間は
+  ID ごと消す（`store::remove_stale_bounded`。#5581）。hook が作った別 UID の物などで消せなければ残し、delete の警告の `message` で hook の
+  場所が残ったと分かるようにする（`store::stale_removal_warning_message`。plugin-cri の `target` は `container_options` のまま）。同じ ID の
+  create（`store::prepare_create`）がもう一度試し、また失敗したら分類だけを `cdi_hook_dir_removal_failed` の行に出して続ける。
+  行は stderr の専用スレッドが書くため、単一スレッドを要する core の create の監査（SEC-4）より後に出す
+  （`PreparedOptions::report_hook_dir_left`）。各 hook の成否と時間は
   `PrePivotReport`（#5585）で supervisor の `OpRecorder` へ写し、1 行 1 JSON の `start_metrics`（start の成功・失敗・
   期限切れのどれでも出る）と `restart_metrics`（再起動の launch。値は start からの累積）に op `pre_pivot_hook`・
   `pre_pivot_hook.<CODE>` で出す（REPAIR-4）。launch の期限で init ごと止めた途中の hook の分だけは出ず、

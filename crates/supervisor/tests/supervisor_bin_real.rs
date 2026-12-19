@@ -120,6 +120,7 @@ fn main() {
     } else {
         // 前提欠如の分類の自己照合（既定のテスト集合でも常に走る。#2788・REPAIR-12）。
         linux::self_check_precondition();
+        linux::self_check_judgements();
         if has("--cuda-workload") {
             linux::cuda_workload();
         } else if has("--ignored") {
@@ -153,6 +154,16 @@ mod rootfs;
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
 // CUDA ワークロードの判定と create-symlinks の層 B の検証器は gpu の試験と共有する（REPAIR-1・GPU-2）。
 #[cfg(all(
     target_os = "linux",
@@ -185,7 +196,7 @@ mod linux {
     use std::cell::OnceCell;
     use std::io::{BufRead as _, Read as _, Write as _};
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
     use std::process::{Child, Command, Output, Stdio};
     use std::sync::Arc;
     use std::sync::mpsc;
@@ -209,7 +220,7 @@ mod linux {
     use fandhe_container_gpu::cdi_paths::{
         UsrMergeLayout, detect_usr_merge_layout, normalize_cdi_spec_paths,
     };
-    use fandhe_container_gpu::cdi_spec::{CdiSpec, Hook, parse_cdi_spec};
+    use fandhe_container_gpu::cdi_spec::{CDI_SPEC_MAX_INPUT_BYTES, CdiSpec, Hook, parse_cdi_spec};
     use fandhe_container_supervisor::audit_relay::open_control_audit_relay;
     use fandhe_container_supervisor::cdi_start::{CdiStartPlan, usr_merge_layouts};
     use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
@@ -771,6 +782,14 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         );
     }
 
+    /// [`read_capped`] の判定の照合（既定のテスト集合でも常に走る。REPAIR-5）。
+    pub fn self_check_judgements() {
+        const SIX_BYTES: &str = "/proc/sys/kernel/ostype";
+        assert_eq!(read_capped(SIX_BYTES, 6).as_deref(), Ok(&b"Linux\n"[..]));
+        assert!(read_capped(SIX_BYTES, 5).is_err(), "over the cap");
+        assert!(read_capped("/dev/null", 5).is_err(), "not a regular file");
+    }
+
     fn status_field(path: &str, key: &str) -> Option<String> {
         std::fs::read_to_string(path)
             .ok()?
@@ -950,10 +969,14 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         report: mpsc::Receiver<Vec<u8>>,
         /// 報告を受けた時点の委譲 scope（[`delegated_scope`]）。supervisor が先に終わっても、残ったコンテナを止められるように持つ。
         scope: OnceCell<PathBuf>,
+        /// 止めきれなかったときに残す作業場所（[`Env`]）。
+        dir: PathBuf,
     }
 
     /// 照合の失敗で巻き戻るとき、委譲 scope の中（supervisor・コンテナ・補助の子）を止めて回収する（REPAIR-5・SUP-5）。
     /// `Env` より後に作るので、作業場所が消えるのは回収の後になる。正常な経路では各シナリオが終了を照合するので何もしない。
+    /// 子の回収か scope が空になったことを確かめられなければ、生きているコンテナの作業場所を消さないよう、デストラクタを
+    /// 走らせずに終了コード 1 で終わる。
     impl Drop for Supervisor {
         fn drop(&mut self) {
             if !std::thread::panicking() {
@@ -965,18 +988,34 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
                 let _ = std::fs::write(scope.join("cgroup.kill"), "1");
             }
             reap_bounded(&mut self.child, Duration::ZERO);
-            let populated = |scope: &PathBuf| {
-                std::fs::read_to_string(scope.join("cgroup.events"))
-                    .is_ok_and(|e| e.contains("populated 1"))
+            let stopped = |child: &mut Child| {
+                matches!(child.try_wait(), Ok(Some(_)))
+                    && scope.as_ref().is_some_and(|scope| {
+                        scope_is_empty(&std::fs::read_to_string(scope.join("cgroup.events")))
+                    })
             };
             let deadline = Instant::now() + Duration::from_secs(10);
-            while scope.as_ref().is_some_and(populated) {
-                if Instant::now() >= deadline {
-                    eprintln!("supervisor_bin_real: {scope:?} is still populated after the kill");
-                    return;
+            while !stopped(&mut self.child) {
+                if scope.is_none() || Instant::now() >= deadline {
+                    eprintln!(
+                        "supervisor_bin_real: could not confirm the stop after a failure: scope={scope:?} child={} leftover work dir: {}",
+                        self.child.id(),
+                        self.dir.display()
+                    );
+                    std::process::exit(1);
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+    }
+
+    /// `cgroup.events` の読み取り結果から、cgroup が空だと確かめられたか。消えた cgroup（`NotFound`・`ENODEV`）も空とし、
+    /// ほかの読み取りエラーは空と見なさない。
+    fn scope_is_empty(events: &std::io::Result<String>) -> bool {
+        const ENODEV: i32 = 19;
+        match events {
+            Ok(text) => text.lines().any(|l| l == "populated 0"),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(ENODEV),
         }
     }
 
@@ -985,6 +1024,8 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         let scope_of = |pid: &str| {
             let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
             let path = text.lines().find_map(|l| l.strip_prefix("0::/"))?;
+            // 回収前の子の cgroup が先に消えると、末尾に ` (deleted)` が付く。
+            let path = path.trim_end_matches(" (deleted)");
             let is_scope = |p: &&Path| p.extension().is_some_and(|e| e == "scope");
             Some(Path::new("/sys/fs/cgroup").join(Path::new(path).ancestors().find(is_scope)?))
         };
@@ -1013,11 +1054,11 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             cmd.args(["--restart", policy]);
         }
         cmd.args(extra).stderr(Stdio::inherit());
-        spawn_reporting(cmd.arg(id))
+        spawn_reporting(env, cmd.arg(id))
     }
 
     /// 結果の 1 行を stdout に出す `cmd` を起動する（stderr は呼び出し側が決める）。
-    fn spawn_reporting(cmd: &mut Command) -> Supervisor {
+    fn spawn_reporting(env: &Env, cmd: &mut Command) -> Supervisor {
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1035,6 +1076,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             child,
             report,
             scope: OnceCell::new(),
+            dir: env.dir.clone(),
         }
     }
 
@@ -1814,20 +1856,39 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         }
     }
 
-    /// `cmd` を `limit` まで待って出力を返す。超えたら止めて回収し、失敗した終了と同じく試験を落とす（REPAIR-5）。
+    /// `cmd` を `limit` まで待って出力を返す。超えたら孫ごと止め、失敗した終了と同じく試験を落とす（REPAIR-5）。
     fn run_bounded(cmd: &mut Command, limit: Duration) -> Output {
-        let cmd = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
-        reap_bounded(&mut child, limit);
-        let reaped = child.try_wait().expect("try_wait");
-        assert!(reaped.is_some(), "{cmd:?} was not reaped");
-        let out = child.wait_with_output().expect("read the output");
+        let out = super::reap::output_within(cmd, limit).unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{cmd:?}: {}: {stderr}", out.status);
         out
+    }
+
+    /// ログと mountinfo の読み取りの上限。
+    const TEXT_MAX: usize = 4 * 1024 * 1024;
+
+    /// 試験の外（コンテナ・利用者）が中身を決めるファイルを読む。通常ファイルでないか `cap` バイトを超えれば、切り詰めずに `Err`
+    /// （FIFO で止まらず、全量を確保しない。REPAIR-5）。書き手は終わっているか信頼できるので、確かめてから開く間の差し替えは扱わない。
+    fn read_capped(path: impl AsRef<Path>, cap: usize) -> Result<Vec<u8>, String> {
+        let path = path.as_ref();
+        let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        if !std::fs::metadata(path).map_err(|e| fail(&e))?.is_file() {
+            return Err(fail(&"not a regular file"));
+        }
+        let file = std::fs::File::open(path).map_err(|e| fail(&e))?;
+        let mut data = Vec::new();
+        file.take(cap as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| fail(&e))?;
+        if data.len() > cap {
+            return Err(fail(&format!("larger than {cap} bytes")));
+        }
+        Ok(data)
+    }
+
+    /// [`read_capped`] の UTF-8 の文字列版。
+    fn read_text_capped(path: impl AsRef<Path>, cap: usize) -> Result<String, String> {
+        String::from_utf8(read_capped(path, cap)?).map_err(|e| e.to_string())
     }
 
     /// 孤児の数が `want` になるまで期限つきで待ち、最後の観測を返す。
@@ -2690,7 +2751,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             .args(["--hook-start", "--orphan-token", run_token(), "--root"])
             .arg(env.root())
             .stderr(std::fs::File::create(&log).expect("create the log file"));
-        let mut sup = spawn_reporting(cmd.arg(&id));
+        let mut sup = spawn_reporting(&env, cmd.arg(&id));
         // 処理が起動した子が pod の pid ns に居ることを、期限が切れる前に確かめる（空振りの成功を防ぐ）。
         if wait_orphans(1, Duration::from_secs(30)).is_empty() {
             panic!("the hook never ran: {:?}", sup.report());
@@ -2866,7 +2927,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             .arg(env.root())
             .arg(id)
             .stderr(std::fs::File::create(&log).expect("create the log file"));
-        (spawn_reporting(&mut cmd), log)
+        (spawn_reporting(env, &mut cmd), log)
     }
 
     /// [`start_resolves_names_with_both_layouts`] の chroot の中で、本番の `resolve_for_start` に名前を解決させ、mounts を 1 行ずつ出す。
@@ -3085,6 +3146,11 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             let mut cp = Command::new("cp");
             cp.args(["-a", "--"]).args([template, &rootfs]);
             run_bounded(&mut cp, Duration::from_secs(600));
+            // `cp -a` は symlink の雛形をそのまま写す。辿ると、以降の書き込みが利用者の雛形の本体へ届く（SEC-1）。
+            assert!(
+                std::fs::symlink_metadata(&rootfs).is_ok_and(|m| m.is_dir()),
+                "PRECONDITION: the rootfs template must be a real directory"
+            );
         } else {
             usr_merge_rootfs(&rootfs);
             // hook の実行ファイルと祖先は group / other が書けると拒否される。umask に依らせない。
@@ -3139,12 +3205,12 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             StartReport::Started { pid, .. } => pid,
             other => panic!(
                 "trial {trial}: {other:?}\n{}",
-                std::fs::read_to_string(&log).unwrap_or_default()
+                read_text_capped(&log, TEXT_MAX).unwrap_or_else(|e| e)
             ),
         };
 
         let ident = |proc: &str, hostname: String| {
-            let info = std::fs::read_to_string(format!("{proc}/mountinfo")).expect("mountinfo");
+            let info = read_text_capped(format!("{proc}/mountinfo"), TEXT_MAX).expect("mountinfo");
             let mounts = parse_mountinfo(&info);
             let nspid = status_field(&format!("{proc}/status"), "NSpid:").expect("NSpid");
             let ident = NsIdent {
@@ -3214,10 +3280,10 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
 
         go.write_all(b"go\n").expect("release the container");
         let exit_code = sup.exit_code();
-        let text = std::fs::read_to_string(&log).expect("read the log file");
+        let text = read_text_capped(&log, TEXT_MAX).expect("read the log file");
         let out = fandhe_container_supervisor::logs::container_log_dir(&env.root())
             .join(format!("{id}.log"));
-        let out = std::fs::read_to_string(out).expect("read the container log");
+        let out = read_text_capped(out, TEXT_MAX).expect("read the container log");
         assert_eq!(exit_code, 0, "trial {trial}: {out}\n{text}");
         let field = |key: &str| out.lines().find_map(|l| l.strip_prefix(key));
         assert_eq!(field("stdout EXIT "), Some("0"), "trial {trial}: {out}");
@@ -3254,7 +3320,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         let links = coverage.finish();
         links.assert_pass();
 
-        let c = std::fs::read(io.join("c.f32")).expect("read c");
+        let c = read_capped(io.join("c.f32"), case.n * case.n * 4).expect("read c");
         let c = le_to_f32s(&c, case.n).unwrap_or_else(|e| panic!("trial {trial}: {e}"));
         let rows = sample_rows(case.n);
         let reference = cpu_reference_rows(&a, &b, case.n, &rows);
@@ -3285,9 +3351,23 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             let name = format!("FANDHE_CONTAINER_GPU_TEST_{name}");
             std::env::var(&name).unwrap_or_else(|_| panic!("PRECONDITION: {name} is not set"))
         };
-        let (spec_path, template, workload) = (var("CDI_SPEC"), var("ROOTFS"), var("WORKLOAD"));
-        let spec = std::fs::read_to_string(&spec_path)
-            .unwrap_or_else(|e| panic!("PRECONDITION: cannot read {spec_path}: {e}"));
+        let path_var = |name: &str, absolute: bool| {
+            let value = var(name);
+            let path = Path::new(&value);
+            let up = path.components().any(|c| c == Component::ParentDir);
+            assert!(
+                !up && (path.is_absolute() || !absolute),
+                "PRECONDITION: {name} must be a path without '..' (absolute for CDI_SPEC and ROOTFS): {value}"
+            );
+            value
+        };
+        let (spec_path, template, workload) = (
+            path_var("CDI_SPEC", true),
+            path_var("ROOTFS", true),
+            path_var("WORKLOAD", false),
+        );
+        let spec = read_text_capped(&spec_path, CDI_SPEC_MAX_INPUT_BYTES)
+            .unwrap_or_else(|e| panic!("PRECONDITION: cannot read the CDI spec: {e}"));
         for path in [
             format!("{template}/bin/sh"),
             format!("{template}/{workload}"),
@@ -3316,7 +3396,8 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             links
                 .expect("PRECONDITION: --link")
                 .iter()
-                .any(Option::is_some),
+                .flatten()
+                .any(|links| !links.is_empty()),
             "PRECONDITION: the CDI spec has no create-symlinks hook with --link"
         );
         let outcomes: Vec<CudaOutcome> = (1..=TRIALS).map(|t| cuda_trial(&case, t)).collect();
@@ -3347,7 +3428,9 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             panic!("usage: <n> <a> <b> <c>");
         };
         let n: usize = n.parse().expect("n");
-        let read = |path: &str| le_to_f32s(&std::fs::read(path).expect("read"), n).expect("matrix");
+        let read = |path: &str| {
+            le_to_f32s(&read_capped(path, n * n * 4).expect("read"), n).expect("matrix")
+        };
         let rows: Vec<usize> = (0..n).collect();
         let product = cpu_reference_rows(&read(a), &read(b), n, &rows);
         let product: Vec<f32> = product.into_iter().flatten().map(|v| v as f32).collect();
@@ -3421,6 +3504,16 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         assert!(unwound.is_err());
         let left = [sup_pid, pid.get()].map(|p| Path::new(&format!("/proc/{p}")).exists());
         assert_eq!(left, [false, false], "supervisor, container");
+        let events = |text: &str| Ok(format!("{text}\nfrozen 0\n"));
+        let error = |kind: std::io::ErrorKind| Err(std::io::Error::from(kind));
+        let judged = [
+            events("populated 1"),
+            events("populated 0"),
+            error(std::io::ErrorKind::NotFound),
+            error(std::io::ErrorKind::PermissionDenied),
+        ]
+        .map(|events| scope_is_empty(&events));
+        assert_eq!(judged, [false, true, true, false], "scope_is_empty");
     }
 
     /// rootfs の `/lib`・`/lib64` を `usr/` の下へ移して symlink にする（usr-merge のイメージの形）。

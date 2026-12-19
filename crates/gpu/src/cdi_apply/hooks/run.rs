@@ -9,7 +9,7 @@
 use super::{CDI_HOOK_MAX_MOUNTINFO_BYTES, CdiCreateContainerHook, check_hook_stage_mountinfo};
 use crate::cdi_apply::{CdiApplyError, CdiApplyErrorCode as Code};
 use crate::sys;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
@@ -382,6 +382,159 @@ const REMOVE_MAX_DEPTH: usize = 16;
 const REMOVE_MAX_ENTRIES: usize = 20_000;
 /// 1 回の削除の期限。
 const REMOVE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// [`CdiHookWorkDir::create_owned`] が、並んで消された所有者のディレクトリを作り直す回数の上限（REPAIR-5）。
+const OWNED_DIR_ATTEMPTS: u32 = 8;
+
+/// 作業ディレクトリの下に作った、1 回の起動だけが使う場所 `<owner>/<一意名>`（GPU-2・SEC-1）。
+///
+/// `Drop` では消さない（launch が fork した子でも drop が走りうる）。作った側が [`Self::remove`] を呼ぶ。
+#[derive(Debug)]
+pub struct CdiHookOwnedDir {
+    base: OwnedFd,
+    owner: CString,
+    name: CString,
+    dir: CdiHookWorkDir,
+}
+
+impl CdiHookOwnedDir {
+    /// hook へ渡す作業ディレクトリ。
+    pub fn dir(&self) -> &CdiHookWorkDir {
+        &self.dir
+    }
+
+    /// この場所だけを消し、空になった所有者のディレクトリも消す（既に無ければ成功）。
+    ///
+    /// 同じ所有者の別の起動が作った場所には触れない。symlink は辿らず、別のマウントへは入らない。
+    pub fn remove(&self) -> Result<(), CdiApplyError> {
+        let parent = match open_private_dir_at(&self.base, &self.owner) {
+            Err(err) if kind(&err) == ErrorKind::NotFound => return Ok(()),
+            opened => opened.map_err(|_| remove_failed())?,
+        };
+        remove_private_dir(&parent, &self.name).map_err(|_| remove_failed())?;
+        match sys::unlink_at(self.base.as_fd(), &self.owner, true) {
+            Err(err)
+                if !matches!(
+                    kind(&err),
+                    ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Err(remove_failed())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl CdiHookWorkDir {
+    /// `<owner>/<一意名>` を 0700 で作る。一意名は排他作成で、既にある物は使わない。
+    ///
+    /// - 前提: `owner` はパス区切りを含まない 1 要素（呼び出し側はコンテナ ID を渡す）
+    /// - エラー: `owner` が自分所有・0700 相当のディレクトリでなければ `PermissionDenied`
+    pub fn create_owned(&self, owner: &str) -> Result<CdiHookOwnedDir, CdiApplyError> {
+        let failed = || e(Code::Internal, "failed to create the hook work directory");
+        let untrusted = || {
+            e(
+                Code::PermissionDenied,
+                "hook work directory is not a private directory",
+            )
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let leaf = format!(
+            "{}-{}-{nanos}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = self.path.join(owner).join(&leaf);
+        let owner = CString::new(owner).map_err(|_| failed())?;
+        let name = CString::new(leaf).map_err(|_| failed())?;
+        let base = self.fd.try_clone().map_err(|_| failed())?;
+        for _ in 0..OWNED_DIR_ATTEMPTS {
+            match sys::mkdir_at(base.as_fd(), &owner, 0o700) {
+                Err(err) if kind(&err) != ErrorKind::AlreadyExists => return Err(failed()),
+                _ => {}
+            }
+            // 並んで走る後始末が空の所有者を消すと `NotFound` になる。作り直す。
+            let parent = match open_private_dir_at(&base, &owner) {
+                Err(err) if kind(&err) == ErrorKind::NotFound => continue,
+                opened => opened.map_err(|_| untrusted())?,
+            };
+            match sys::mkdir_at(parent.as_fd(), &name, 0o700) {
+                Ok(()) => {}
+                Err(err) if kind(&err) == ErrorKind::NotFound => continue,
+                Err(_) => return Err(failed()),
+            }
+            let fd = open_private_dir_at(&parent, &name).map_err(|_| {
+                let _ = sys::unlink_at(parent.as_fd(), &name, true);
+                untrusted()
+            })?;
+            return Ok(CdiHookOwnedDir {
+                base,
+                owner,
+                name,
+                dir: Self { fd, path },
+            });
+        }
+        Err(failed())
+    }
+
+    /// `owner` の場所を、起動が残した物ごと全部消す（無ければ成功）。
+    ///
+    /// - 前提: `owner` を使う起動がもう無いことを、呼び出し側が確かめている
+    /// - エラー: symlink・自分所有でない物・別のマウントは、中へ入らず消さずに `Internal`
+    pub fn remove_owner(&self, owner: &str) -> Result<(), CdiApplyError> {
+        let owner = CString::new(owner).map_err(|_| remove_failed())?;
+        remove_private_dir(&self.fd, &owner).map_err(|_| remove_failed())
+    }
+}
+
+fn remove_failed() -> CdiApplyError {
+    e(Code::Internal, "failed to remove the hook work directory")
+}
+
+/// errno の分類（対応外のアーキテクチャは `Unsupported`）。
+fn kind(err: &sys::SysError) -> ErrorKind {
+    match err {
+        sys::SysError::Os(errno) => std::io::Error::from_raw_os_error(*errno).kind(),
+        sys::SysError::Unsupported => ErrorKind::Unsupported,
+    }
+}
+
+/// `parent` 直下のディレクトリを symlink を辿らずに開く。自分所有・group / other の権限なし・`parent` と同じマウントを要求する。
+fn open_private_dir_at(parent: &OwnedFd, name: &CStr) -> Result<OwnedFd, sys::SysError> {
+    let fd = sys::open_dir_nofollow_at(parent.as_fd(), name)?;
+    let io = |err: std::io::Error| sys::SysError::Os(err.raw_os_error().unwrap_or(5));
+    let meta = File::from(fd.try_clone().map_err(io)?)
+        .metadata()
+        .map_err(io)?;
+    if meta.uid() != self_uid() || meta.mode() & 0o077 != 0 {
+        return Err(sys::SysError::Os(13)); // EACCES
+    }
+    require_same_mount(fd_mnt_id(parent)?, fd_mnt_id(&fd)?)?;
+    Ok(fd)
+}
+
+/// [`open_private_dir_at`] で開けるディレクトリを中身ごと消す（無ければ成功）。
+/// 中身を並んで消す相手が先に消した `NotFound` だけ、有限回やり直す。
+fn remove_private_dir(parent: &OwnedFd, name: &CStr) -> Result<(), sys::SysError> {
+    let mut budget = RemoveBudget::new();
+    let mut last = Ok(());
+    for _ in 0..OWNED_DIR_ATTEMPTS {
+        let dir = match open_private_dir_at(parent, name) {
+            Err(err) if kind(&err) == ErrorKind::NotFound => return Ok(()),
+            opened => opened?,
+        };
+        last = fd_mnt_id(&dir)
+            .and_then(|mnt| remove_children(&dir, mnt, 0, &mut budget))
+            .and_then(|()| sys::unlink_at(parent.as_fd(), name, true));
+        if !matches!(&last, Err(err) if kind(err) == ErrorKind::NotFound) {
+            break;
+        }
+    }
+    last
+}
 
 #[cfg(test)]
 thread_local! {
@@ -1732,6 +1885,79 @@ mod tests {
         assert_eq!(fs::read_dir(&decoy).unwrap().count(), 0);
         b.remove().unwrap();
         assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+    }
+
+    /// GPU-2・SEC-1・#5581: 起動ごとの場所は 0700 で分かれ、消すのは自分の分だけ。launch の期限切れで init ごと止まって残った
+    /// bundle も消え、symlink の先・並ぶ起動・別のコンテナの場所には触れない。最後の 1 つを消すと所有者のディレクトリも消える。
+    #[test]
+    fn gpu2_sec1_5581_owned_dir_removes_only_itself() {
+        let t = Tmp::new("owned");
+        let outside = t.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "x").unwrap();
+        let base = CdiHookWorkDir::open(&t.work()).unwrap();
+        let (own, peer) = (
+            base.create_owned("c1").unwrap(),
+            base.create_owned("c1").unwrap(),
+        );
+        let other = base.create_owned("c10").unwrap();
+        assert_ne!(own.dir().path, peer.dir().path);
+        for dir in [t.work().join("c1"), own.dir().path.clone()] {
+            assert_eq!(fs::metadata(dir).unwrap().mode() & 0o7777, 0o700);
+        }
+        for d in [&own, &peer, &other] {
+            let bundle = Bundle::create(d.dir(), "/r").unwrap();
+            std::os::unix::fs::symlink(&outside, bundle.dir.join("link")).unwrap();
+            // init が kill されて `Drop` が走らなかった bundle の代わり。
+            std::mem::forget(bundle);
+        }
+        own.remove().unwrap();
+        own.remove().unwrap();
+        assert!(!own.dir().path.exists());
+        assert_eq!(fs::read_dir(&peer.dir().path).unwrap().count(), 1);
+        peer.remove().unwrap();
+        assert!(!t.work().join("c1").exists());
+        assert_eq!(fs::read_dir(&other.dir().path).unwrap().count(), 1);
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"x");
+    }
+
+    /// GPU-2・SEC-1・#5581: delete の消し方は所有者の場所を丸ごと消し、別の所有者には触れない。所有者の名前が symlink・
+    /// 権限の緩いディレクトリなら中へ入らず消さずに失敗し、作る側も使わない。1 要素でない名前は断る。
+    #[test]
+    fn gpu2_sec1_5581_remove_owner_never_follows_untrusted_names() {
+        let t = Tmp::new("owner");
+        let base = CdiHookWorkDir::open(&t.work()).unwrap();
+        base.remove_owner("absent").unwrap();
+        let (a, b) = (
+            base.create_owned("a").unwrap(),
+            base.create_owned("a").unwrap(),
+        );
+        std::mem::forget(Bundle::create(a.dir(), "/r").unwrap());
+        let other = base.create_owned("b").unwrap();
+        base.remove_owner("a").unwrap();
+        assert!(!t.work().join("a").exists());
+        assert!(other.dir().path.exists());
+        // delete が先に消していても、start の後始末は成功する。
+        b.remove().unwrap();
+
+        std::os::unix::fs::symlink(t.work().join("b"), t.work().join("link")).unwrap();
+        let loose = t.work().join("loose");
+        fs::create_dir(&loose).unwrap();
+        fs::write(loose.join("keep"), "x").unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o770)).unwrap();
+        for name in ["link", "loose"] {
+            let err = base.remove_owner(name).unwrap_err();
+            assert_eq!(err.code(), Code::Internal, "{name}");
+            assert_eq!(err.message(), "failed to remove the hook work directory");
+            let err = base.create_owned(name).unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied, "{name}");
+        }
+        assert!(t.work().join("link").is_symlink());
+        assert!(loose.join("keep").exists() && other.dir().path.exists());
+        for name in ["", ".", "..", "b/x", "../outside"] {
+            assert!(base.create_owned(name).is_err(), "{name:?}");
+            assert!(base.remove_owner(name).is_err(), "{name:?}");
+        }
     }
 
     /// REPAIR-2・GPU-2: 事前検査済みの fd は検査時のフック定義と一体で、別集合・順序違いの定義へは使えない。

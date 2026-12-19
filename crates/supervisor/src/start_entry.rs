@@ -1420,7 +1420,12 @@ fn cleanup_after_report(
 ) -> bool {
     match cleanup {
         Cleanup::Nothing => true,
-        Cleanup::ReleaseCgroup => release_logged(deps.as_mut()),
+        // 状態ルートにある hook の作業ディレクトリも消すため、これも期限つきで待つ。
+        Cleanup::ReleaseCgroup => run_bounded(
+            "supervisor-cgroup-release",
+            crate::start_contract::result_deadline(timeouts),
+            move || release_logged(deps.as_mut()),
+        ),
         Cleanup::DiscardClaim(claimed) => {
             // `release` は `StateStore::update` を同期実行する。解放と、成功した場合の cgroup の削除を同じ作業
             // スレッドで行い、期限後に遅れて解放が成功しても cgroup が Created の記録つきで残らないようにする。
@@ -2681,6 +2686,9 @@ mod linux {
         cdi: Option<crate::cdi_start::CdiStartPlan>,
         /// `cdi` の hook を init の pivot 前の段で走らせる処理(手順 5 で実行ファイルを検査して開く。手順 7 が launcher へ渡す。#5573)。
         cdi_hook: Option<Arc<dyn fandhe_container_core::oci_runtime::PrePivotHook>>,
+        /// `cdi_hook` のために作った作業ディレクトリ。launch までの失敗は `release_cgroup` が消す（launch が成功した分は、再 launch も
+        /// 使うため delete が消す。GPU-2）。
+        cdi_hook_dir: Option<Arc<fandhe_container_gpu::cdi_apply::hooks::CdiHookOwnedDir>>,
         /// hook の計測を start の記録器へ返す口（`use_recorder` が作り直す）。`cdi_hook` と launcher に同じものを渡す（REPAIR-4）。
         pre_pivot_report: Arc<PrePivotReport>,
         /// 手順 5 で名前の解決の代わりに使う計画（[`Self::with_cdi_plan_for_test`]）。
@@ -2847,6 +2855,7 @@ mod linux {
                 etc_created: None,
                 cdi: None,
                 cdi_hook: None,
+                cdi_hook_dir: None,
                 pre_pivot_report: Arc::new(PrePivotReport::new(Arc::new(OpRecorder::new()))),
                 #[cfg(feature = "exec-test-support")]
                 test_cdi: None,
@@ -3206,14 +3215,24 @@ mod linux {
     ///
     /// rootless の写像は launcher の単一 ID の経路と同じく自分の egid から作る。core と gpu は CDI のノードに申告の種別だけを
     /// 使い、写像の中身は使わない。rootful でノードを要求すると `apply_to_launch_options` が `Unimplemented` で拒否する。
+    ///
+    /// `hook_opened` は手順 5 が hook の処理を開いたか（launcher へ渡す値そのものの有無）。計画に hook があるのに開いていなければ、
+    /// 申告が何であっても起動を拒否する（手順 5 と判定が食い違っても、hook を落として起動しない。fail-closed）。
     fn apply_cdi(
         cdi: &crate::cdi_start::CdiStartPlan,
         options: fandhe_container_core::oci_runtime::LaunchOptions,
         privilege: &IsolationPrivilege,
+        hook_opened: bool,
     ) -> Result<fandhe_container_core::oci_runtime::LaunchOptions, TraitError> {
         use fandhe_container_core::exec::DevptsGidSource;
         if matches!(privilege, IsolationPrivilege::RootfulHostRoot) {
             return cdi.apply_to_launch_options(options, DevptsGidSource::Rootful);
+        }
+        if !cdi.hooks().is_empty() && !hook_opened {
+            return Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "CDI hooks were not prepared for this launch",
+            ));
         }
         let egid = crate::privilege::parse_proc_status(&read_self_status()?)
             .map_err(|_| {
@@ -3385,10 +3404,10 @@ mod linux {
                 self.cdi = Some(plan);
             }
             // hook の実行ファイルの検査も user namespace に入る前のここで行い、検査した fd を launch まで持つ（#5573）。
-            // rootful は開かずに進め、`apply_cdi` が hook つきの計画を拒否する。
-            self.cdi_hook = match &self.cdi {
+            // rootful は開かずに進める。開いていない計画は `apply_cdi` が拒否する（hook を落として起動しない）。
+            let opened = match &self.cdi {
                 Some(cdi) if !matches!(privilege, IsolationPrivilege::RootfulHostRoot) => cdi
-                    .pre_pivot_hook(
+                    .open_pre_pivot_hook(
                         observed.status().id(),
                         store.host_state_root().unwrap_or(&self.root),
                         self.rejection_audit
@@ -3398,6 +3417,7 @@ mod linux {
                     )?,
                 _ => None,
             };
+            (self.cdi_hook, self.cdi_hook_dir) = opened.unzip();
             let mut plan = CgroupLimitPlan::for_privilege(privilege);
             if let Some(cdi) = &self.cdi {
                 plan = cdi.apply_to_cgroup_plan(plan);
@@ -3561,7 +3581,12 @@ mod linux {
             };
             // CDI のノードの bind と env。tmpfs・注入との重なりを core が検査するため、それらを決めた後に載せる（#2774）。
             let launch_options = match &self.cdi {
-                Some(cdi) => apply_cdi(cdi, launch_options, &self.privilege.clone()?.privilege)?,
+                Some(cdi) => apply_cdi(
+                    cdi,
+                    launch_options,
+                    &self.privilege.clone()?.privilege,
+                    self.cdi_hook.is_some(),
+                )?,
                 None => launch_options,
             };
             // rootless のユーザー定義名(Attachable)のときだけ、exec 前の同期点で holder と pasta を結線する(#1940)。
@@ -3672,12 +3697,18 @@ mod linux {
         }
 
         fn release_cgroup(&mut self) -> Result<(), TraitError> {
-            let Some(held) = self.cgroup.as_ref() else {
-                return Ok(());
-            };
-            held.delegated
-                .remove_child(&held.cgroup)
-                .map_err(|e| TraitError::new(e.code, "failed to remove the container cgroup"))
+            if let Some(held) = self.cgroup.as_ref() {
+                held.delegated.remove_child(&held.cgroup).map_err(|e| {
+                    TraitError::new(e.code, "failed to remove the container cgroup")
+                })?;
+            }
+            // cgroup が消えた後は hook の子も居ない。この start が作った場所だけを消す（予約の解放の後でも、同じ ID の別の
+            // start の場所には触れない）。消せなければ delete が消すため、後始末の成否には含めない。
+            if let Some(Err(e)) = self.cdi_hook_dir.take().map(|dir| dir.remove()) {
+                let code = crate::cdi_start::apply_error(e).code();
+                log_event("cdi_hook_dir_release_failed", Some(code));
+            }
+            Ok(())
         }
     }
     /// 準備途中の cgroup の削除の試行回数と間隔（全体で数百 ms。有限）。
@@ -5276,15 +5307,20 @@ mod linux {
                 0,
                 "fn build_launcher(&mut self) -> Result<Arc<dyn ProcessLauncher>, TraitError> {",
             );
-            let cdi = at(build, "apply_cdi(cdi, launch_options");
+            let cdi = at(build, "Some(cdi) => apply_cdi(");
+            // 拒否の判定は、launcher へ渡すのと同じ値から導く（#5581）。
+            assert!(at(cdi, "self.cdi_hook.is_some(),") < at(cdi, "None => launch_options"));
             assert!(at(build, "apply_pod_shm(launch_options") < cdi);
             assert!(at(build, "resolve_pid_target(") < cdi);
             assert!(cdi < at(build, ".launch_options(launch_options)"));
             // hook は解決の後・cgroup の前に開き、launcher へ渡す（落とすと hook を走らせずに起動する。#5573）。
-            let hook = at(prepare, ".pre_pivot_hook(");
+            let hook = at(prepare, ".open_pre_pivot_hook(");
             assert!(resolve < hook && hook < at(prepare, "record_scope(store, observed)"));
             let inject = at(build, "builder.pre_pivot_hook(Arc::clone(hook))");
             assert!(inject < at(build, ".launch_options(launch_options)"));
+            // 作業ディレクトリは cgroup（hook の子が残りうる）を消せた後に消す（#5581）。
+            let remove_cgroup = at(0, "held.delegated.remove_child(&held.cgroup)");
+            assert!(remove_cgroup < at(0, "self.cdi_hook_dir.take()"));
         }
 
         /// GPU-2・SEC-5・#2774: rootful の申告でノードを載せる要求は固定文言の `Unimplemented`（`mknod` の配線は無い）。
@@ -5303,6 +5339,7 @@ mod linux {
                 &plan,
                 LaunchOptions::try_default().unwrap(),
                 &IsolationPrivilege::RootfulHostRoot,
+                false,
             )
             .unwrap_err();
             assert_eq!(e.code(), ErrorCode::Unimplemented);
@@ -5310,6 +5347,81 @@ mod linux {
                 e.message(),
                 "CDI device nodes are supported only for rootless starts"
             );
+        }
+
+        /// GPU-2・SEC-5・#5581: hook を持つ計画は、開いた hook が launcher へ渡り申告が rootless のときだけ通る。ほかの組は起動の前に
+        /// 固定文言で断る（hook を落として起動する組は無い）。hook の無い計画は、開いた hook が無くても通る。
+        #[test]
+        fn gpu2_sec5_5581_start_never_drops_cdi_hooks() {
+            use fandhe_container_core::oci_runtime::LaunchOptions;
+            use fandhe_container_gpu::cdi_edits::aggregate_container_edits;
+            use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
+            let apply = |edits: &str, privilege: &IsolationPrivilege, opened: bool| {
+                let spec = parse_cdi_spec(&format!(
+                    "cdiVersion: \"0.7.0\"\nkind: example.com/gpu\ndevices:\n  - name: \"0\"\n    containerEdits:\n      {edits}\n"
+                ))
+                .unwrap();
+                let plan = crate::cdi_start::CdiStartPlan::from_edits(
+                    &aggregate_container_edits(&spec, &["0"]).unwrap(),
+                )
+                .unwrap();
+                apply_cdi(
+                    &plan,
+                    LaunchOptions::try_default().unwrap(),
+                    privilege,
+                    opened,
+                )
+                .map(drop)
+                .map_err(|e| (e.code(), e.message().to_owned()))
+            };
+            let refused = |code, message: &str| Err((code, message.to_owned()));
+            let rootful = IsolationPrivilege::RootfulHostRoot;
+            let rootful_refused = refused(
+                ErrorCode::Unimplemented,
+                "CDI hooks are not run for a rootful launch",
+            );
+            let hooks = "hooks: [{hookName: createContainer, path: /usr/bin/true, args: [t]}]";
+            for rootless in [
+                IsolationPrivilege::RootlessSingleId,
+                IsolationPrivilege::RootlessSubordinateIds,
+            ] {
+                assert_eq!(apply(hooks, &rootless, true), Ok(()));
+                assert_eq!(
+                    apply(hooks, &rootless, false),
+                    refused(
+                        ErrorCode::FailedPrecondition,
+                        "CDI hooks were not prepared for this launch"
+                    )
+                );
+                assert_eq!(apply("env: [A=1]", &rootless, false), Ok(()));
+            }
+            assert_eq!(apply(hooks, &rootful, true), rootful_refused);
+            assert_eq!(apply(hooks, &rootful, false), rootful_refused);
+            assert_eq!(apply("env: [A=1]", &rootful, false), Ok(()));
+        }
+
+        /// GPU-2・SEC-1・#5581: cgroup を作る前に失敗した start の後始末は、自分が作った hook の作業ディレクトリだけを消す。
+        /// 同じ ID の別の start の場所と、別のコンテナの場所は残る。
+        #[test]
+        fn gpu2_sec1_5581_release_removes_only_the_own_hook_dir() {
+            use fandhe_container_gpu::cdi_apply::hooks::open_hook_work_dir;
+            let scratch = crate::test_root::test_root("sup", "hookdir");
+            let base = open_hook_work_dir(&scratch).unwrap();
+            let (own, peer) = (
+                base.create_owned("a").unwrap(),
+                base.create_owned("a").unwrap(),
+            );
+            let other = base.create_owned("b").unwrap();
+            let mut deps = ProductionStartDeps::new(scratch.to_path_buf());
+            deps.cdi_hook_dir = Some(Arc::new(own));
+            let count = |id: &str| std::fs::read_dir(scratch.join(id)).map_or(0, Iterator::count);
+            assert_eq!((count("a"), count("b")), (2, 1));
+            assert!(release_logged(&mut deps));
+            assert_eq!((count("a"), count("b")), (1, 1));
+            peer.remove().unwrap();
+            assert!(!scratch.join("a").exists());
+            assert_eq!(count("b"), 1);
+            other.remove().unwrap();
         }
 
         /// SEC-4・#2027: 確実な層の記録先を作れなければ `FailedPrecondition` の固定文言で起動を拒否し、作れていれば

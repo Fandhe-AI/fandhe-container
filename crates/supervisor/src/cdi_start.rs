@@ -34,8 +34,8 @@ use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 use crate::container_options::ContainerOptions;
 // gpu は supervisor の Linux 限定の既存の依存（gpu -> core も既存。依存の向きは cri-devices-cdi.md 案 B）。
 use fandhe_container_gpu::cdi_apply::hooks::{
-    CdiCreateContainerHook, CdiHookExecutables, CdiHookRunRecorder, CdiHookRunSample, CdiHookState,
-    CdiHookWorkDir, open_hook_work_dir, run_create_container_hooks_with_recorder,
+    CdiCreateContainerHook, CdiHookExecutables, CdiHookOwnedDir, CdiHookRunRecorder,
+    CdiHookRunSample, CdiHookState, open_hook_work_dir, run_create_container_hooks_with_recorder,
     validate_create_container_hooks, verify_hook_stage,
 };
 use fandhe_container_gpu::cdi_apply::mounts::cdi_bind_mounts;
@@ -56,8 +56,11 @@ pub const CDI_PLAN_OP: &str = "supervisor.cdi_plan";
 /// spec ファイル 1 本の読み込みの op 名（REPAIR-4。パスは載せない）。
 pub const CDI_SPEC_READ_OP: &str = "supervisor.cdi_spec_read";
 /// hook の bundle を作る作業ディレクトリの名前（状態ルート直下。`@` 始まりはストアのメタデータの名前空間で、コンテナ ID と
-/// 衝突しない）。
+/// 衝突しない）。中は `<id>/<起動ごとの一意名>` で、並んで動く別のコンテナ・別の起動とは分かれる。
 pub const CDI_HOOK_WORK_DIR_NAME: &str = "@cdi-hooks";
+
+/// 開いた hook の処理と、その起動専用の作業ディレクトリ。
+pub(crate) type OpenedPrePivotHook = (Arc<dyn PrePivotHook>, Arc<CdiHookOwnedDir>);
 
 /// 解決済みの CDI 要求を、起動の各段が受け取る core の型にしたもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,14 +211,15 @@ impl CdiStartPlan {
     /// hook を init の pivot 前の段で走らせる処理を作る（core の `ProductionLauncherBuilder::pre_pivot_hook` へ渡す。GPU-2・SEC-5）。
     ///
     /// - 前提: [`Self::open_hook_executables`] と同じ（ホストの資格情報で、user namespace に入る前）。実行ファイルと
-    ///   作業ディレクトリ（`state_root` 直下の [`CDI_HOOK_WORK_DIR_NAME`]。無ければ 0700 で作る）を検査した fd で持つ
+    ///   作業ディレクトリ（`state_root` 直下の [`CDI_HOOK_WORK_DIR_NAME`] の下に、この呼び出し専用の 0700 で作る）を検査した fd で持つ
     /// - 戻り値: hook が無ければ `None`
     /// - エラー: 検査の失敗は [`Self::open_hook_executables`] と gpu の分類（固定文言。A09）
     /// - 時間: 待ちは二重に有限（REPAIR-5）。hook 1 件の期限は gpu が持ち（spec の `timeout`。省略時は
     ///   `CDI_HOOK_DEFAULT_TIMEOUT_SECS` の 30 秒）、過ぎると gpu がその hook を kill して `Timeout` を返す。launch 全体の期限
     ///   （`StartTimeouts::DEFAULT_LAUNCH` の 10 秒、restart は `DEFAULT_RELAUNCH_TIMEOUT` の 10 秒）を先に過ぎると、親が
     ///   init を kill し（core の `ContainerChild::kill_and_reap`）、起動は `Timeout` で失敗する
-    /// - 期限切れで残る物: 作業ディレクトリの hook の bundle は残りうる。hook の子は、init が PID 1 なら一緒に止まる。pod の
+    /// - 期限切れで残る物: hook の bundle は残りうる。launch までの失敗なら start の後始末が、ほかは delete が作業ディレクトリごと消す
+    ///   （[`remove_hook_work_dirs`]）。hook の子は、init が PID 1 なら一緒に止まる。pod の
     ///   pid namespace を共有する起動では止まらないが、init が hook の直前に入ったコンテナの cgroup に居るため、start の
     ///   失敗の後始末（`start_entry::release_after_failure`）が kill-all で止める
     /// - 計測: 終わった hook の成否・分類・所要時間を `report` へ渡す（REPAIR-4）。launcher にも同じ `report` を渡すと、supervisor が
@@ -228,6 +232,18 @@ impl CdiStartPlan {
         audit: Option<(&ContainerId, &dyn AuditSink)>,
         report: &Arc<PrePivotReport>,
     ) -> Result<Option<Arc<dyn PrePivotHook>>, TraitError> {
+        let opened = self.open_pre_pivot_hook(id, state_root, audit, report)?;
+        Ok(opened.map(|(hook, _)| hook))
+    }
+
+    /// [`Self::pre_pivot_hook`] に、起動が失敗したとき [`CdiHookOwnedDir::remove`] で消す作業ディレクトリを添えて返す。
+    pub(crate) fn open_pre_pivot_hook(
+        &self,
+        id: &ContainerId,
+        state_root: &Path,
+        audit: Option<(&ContainerId, &dyn AuditSink)>,
+        report: &Arc<PrePivotReport>,
+    ) -> Result<Option<OpenedPrePivotHook>, TraitError> {
         let Some(exes) = self.open_hook_executables(audit)? else {
             return Ok(None);
         };
@@ -242,13 +258,18 @@ impl CdiStartPlan {
                 "failed to create the CDI hook work directory",
             ));
         }
-        Ok(Some(Arc::new(CdiHookRunner {
+        let work = open_hook_work_dir(&dir)
+            .and_then(|base| base.create_owned(id.as_str()))
+            .map_err(apply_error)?;
+        let work = Arc::new(work);
+        let hook = Arc::new(CdiHookRunner {
             hooks: self.hooks.clone(),
             exes,
-            work: open_hook_work_dir(&dir).map_err(apply_error)?,
+            work: Arc::clone(&work),
             id: id.as_str().to_string(),
             report: Arc::clone(report),
-        })))
+        });
+        Ok(Some((hook, work)))
     }
 
     /// CDI の mounts（core の bind の 1 件ずつ。集計順）。
@@ -403,13 +424,32 @@ fn record_audit(event: AuditEvent, audit: Option<(&ContainerId, &dyn AuditSink)>
     }
 }
 
+/// `id` の hook の作業ディレクトリが残っているか。確かめられなければ残っている扱いにする。
+pub(crate) fn has_hook_work_dirs(state_root: &Path, id: &ContainerId) -> bool {
+    let dir = state_root.join(CDI_HOOK_WORK_DIR_NAME).join(id.as_str());
+    !matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// `id` の hook の作業ディレクトリを全部消す（無ければ成功。SEC-1・GPU-2）。
+///
+/// - 前提: 呼び出し側が ID ロックの下で、`id` の状態の記録が無いことを確かめている（`store::remove_stale_bounded`）
+/// - symlink は辿らず、自分所有・0700 相当でない物は消さずにエラーにする（gpu の `CdiHookWorkDir::remove_owner`）
+pub(crate) fn remove_hook_work_dirs(state_root: &Path, id: &ContainerId) -> Result<(), TraitError> {
+    if !has_hook_work_dirs(state_root, id) {
+        return Ok(());
+    }
+    open_hook_work_dir(&state_root.join(CDI_HOOK_WORK_DIR_NAME))
+        .and_then(|base| base.remove_owner(id.as_str()))
+        .map_err(apply_error)
+}
+
 /// init の pivot 前の段で hook を直列に走らせる（core の [`PrePivotHook`]。GPU-2・SEC-5）。
 ///
 /// 実行ファイルと作業ディレクトリは、ホストで検査した fd から使う（パスを解決し直さない。OWASP A08）。
 struct CdiHookRunner {
     hooks: Vec<CdiCreateContainerHook>,
     exes: CdiHookExecutables,
-    work: CdiHookWorkDir,
+    work: Arc<CdiHookOwnedDir>,
     id: String,
     report: Arc<PrePivotReport>,
 }
@@ -430,7 +470,7 @@ impl PrePivotHook for CdiHookRunner {
             &self.hooks,
             Some(&self.exes),
             &state,
-            &self.work,
+            self.work.dir(),
             &HookRuns(&self.report),
         )
         .map(drop)
@@ -480,7 +520,7 @@ fn spec_error(e: CdiSpecError) -> TraitError {
     TraitError::new(code_from_name(e.code().as_str()), e.message())
 }
 
-fn apply_error(e: CdiApplyError) -> TraitError {
+pub(crate) fn apply_error(e: CdiApplyError) -> TraitError {
     TraitError::new(code_from_name(e.code().as_str()), e.message())
 }
 

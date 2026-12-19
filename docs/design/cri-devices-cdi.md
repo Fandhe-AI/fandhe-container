@@ -62,11 +62,15 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   `--env` がイメージの `ENV` を上書きするのと同じ向き）。形式・件数は core が再検証し、`message` は固定文言（キー・値を含まない）。
   exec・healthcheck にも同じ順で載る（`store::launch_env_for` が記録した `cdi-env` → `--env` の順で返す。#2713 の契約）
 - 済み: hooks（#5573）。`CdiStartPlan::from_edits` が gpu の `validate_create_container_hooks` で検証して計画に持ち
-  （`createContainer` 以外は `Unimplemented`）、start が cgroup を作る前に `CdiStartPlan::pre_pivot_hook` でホストの
-  資格情報のまま実行ファイルと作業ディレクトリ（状態ルート直下の `@cdi-hooks`。0700）を検査して fd で持つ（不合格の
+  （`createContainer` 以外は `Unimplemented`）、start が cgroup を作る前に `CdiStartPlan::open_pre_pivot_hook` でホストの
+  資格情報のまま実行ファイルと作業ディレクトリ（状態ルート直下の `@cdi-hooks/<id>/<起動ごとの一意名>`。0700）を検査して fd で持つ（不合格の
   監査は下の「受け入れの前に」）。core の init が pivot の前（`mount_binds` の後・`readonly_paths` の前。
   [gpu-rootfs-overlay](gpu-rootfs-overlay.md) の順序の契約）で検査済みの fd から実行する（段 `cdi_hooks`）。
-  rootful は `Unimplemented`。各 hook の成否と時間は
+  rootful は `Unimplemented`。start が hook を開いていない計画は、申告が何であっても起動の前に拒否する（`start_entry` の
+  `apply_cdi`。hook を落として起動しない）。作業ディレクトリは、launch までに失敗した start が自分の分だけを消し（後始末が
+  確かめられたとき）、残り（launch が成功した起動・再 launch の期限切れ・supervisor の異常終了の分）は delete の後始末が
+  ID ごと消す（`store::remove_stale_bounded`。#5581）。hook が作った別 UID の物などで消せなければ警告を出して残し、同じ ID の
+  create（`store::prepare_create`）がもう一度試す。各 hook の成否と時間は
   `PrePivotReport`（#5585）で supervisor の `OpRecorder` へ写し、1 行 1 JSON の `start_metrics`（start の成功・失敗・
   期限切れのどれでも出る）と `restart_metrics`（再起動の launch。値は start からの累積）に op `pre_pivot_hook`・
   `pre_pivot_hook.<CODE>` で出す（REPAIR-4）。launch の期限で init ごと止めた途中の hook の分だけは出ず、

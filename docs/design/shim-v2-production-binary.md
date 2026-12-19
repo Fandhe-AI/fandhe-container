@@ -84,7 +84,7 @@ D6 の delete は全体の期限（4 秒）で打ち切られる。状態記録�
 ### 調べた事実（origin/main 58a5985e2 時点）
 
 - shim の経路に、core が所有する rootfs は無い。`create_with_image` を呼ぶ箇所は `crates/cri`・`crates/plugin-cri` に無く、shim の Create は core の通常の `create` を通って bundle（rootfs を含む）は containerd が用意する。このため shim の `DeleteResponse::image_rootfs` は常に `NotApplicable` で、rootfs の木の残骸は今の shim では起きない
-- 状態記録を消した後に残りうるのは `CoreLifecycleRuntime::delete`（`adapter.rs`）が core の delete の成功後に消す 3 種。いずれも shim の scoped 状態ルートの `@` 始まりのディレクトリに ID 名で置かれる: supervisor ログ `@supervisor-logs/<encoded-id>.log`・`.log.<n>`・`.log.lock`・コンテナログ `@container-logs/<encoded-id>.log`・`.log.<n>`・`.log.lock`・起動オプション文書 `@container-options/<encoded-id>`
+- 状態記録を消した後に残りうるのは `CoreLifecycleRuntime::delete`（`adapter.rs`）が core の delete の成功後に消す 3 種。いずれも shim の scoped 状態ルートの `@` 始まりのディレクトリに ID 名で置かれる: supervisor ログ `@supervisor-logs/<encoded-id>.log`・`.log.<n>`・`.log.lock`・コンテナログ `@container-logs/<encoded-id>.log`・`.log.<n>`・`.log.lock`・起動オプション文書 `@container-options/<encoded-id>`（CDI の hook の作業ディレクトリ `@cdi-hooks/<id>` は、この文書と同じ削除関数が同じ契機で消す。#5581）
 - 3 種には guard つきの削除関数が既にある。guard は「この ID の状態記録が無い」と「sink の flock が外れている」で、ロックを取ったうえで試行ごとに評価する。plugin-cri は起動時の走査（#2760）と、同じ ID の create の前の回収で使っている。`CoreLifecycleRuntime::reclaim_before_create` はコンテナログ・supervisor ログ（#4342）・起動オプション文書を回収する。shim の Create も同じ `create` を通るので、create 前の回収が効く。一方、shim の serve の起動時の走査は #4280 以前には無く（現在は #4280・#4343 で追加済み）、plugin-cri の走査は plugin-cri 自身の状態ルートしか見ない
 - 起動オプション文書は作成世代（`gen`）を持ち、読む側が照合する。記録の無い ID の文書を消しても、同じ ID で作り直した新しいインスタンスとは競合しない（`container-options-delivery.md`）
 - `AlreadyReclaimed` には「一度も作られなかった ID」も含まれ、両者は区別できない（D5）

@@ -378,26 +378,68 @@ fn repair5_repair12_group_kill_succeeds_for_live_and_empty_groups() {
     assert!(out.status.success());
 }
 
-/// #3505・REPAIR-5・REPAIR-12: グループ kill の引数形式。Linux では `--` つきの 1 形式だけを使い、`--` なしの
-/// `-s KILL -<pgid>` を使わない（ubuntu-24.04 の procps `2:4.0.4-4ubuntu3.3` は `-s KILL -12706` を
-/// `kill(-1, SIGKILL)`、`-s KILL -2706` を `kill(-2, SIGKILL)` として発行する）。BSD 系だけ `--` なしを次に試す。
-/// 先頭の桁が 1 の pgid（`kill(-1)` になる値）と、それ以外の桁の値で具体的な引数列を照合する。
+/// #3505・#5594・REPAIR-5・REPAIR-12: グループ kill の引数形式。Linux では `-KILL -- -<pgid>` の 1 形式だけを使う。
+/// `--` なしは使わない（ubuntu-24.04 の procps `2:4.0.4-4ubuntu3.3` は `-s KILL -12706` を `kill(-1, SIGKILL)` として
+/// 発行する）。BSD 系だけ `--` なしを次に試す。0・1 は自分のグループと全プロセスなので、引数を作らない。
 #[cfg(unix)]
 #[test]
 fn repair5_3505_group_kill_arg_forms_keep_double_dash_on_linux() {
-    for pgid in [12_706_u32, 17_898, 2_706, 99_999, 1_048_576] {
+    for pgid in [2_u32, 93, 12_706, 17_898, 2_706, 99_999, 1_048_576] {
         let target = format!("-{pgid}");
-        let dashed: Vec<String> = ["-s", "KILL", "--", target.as_str()]
-            .map(String::from)
-            .to_vec();
         let forms = reap::group_kill_arg_forms(pgid);
-        if cfg!(target_os = "linux") {
-            assert_eq!(forms, vec![dashed], "pgid={pgid}");
+        let expected: &[&[&str]] = if cfg!(target_os = "linux") {
+            &[&["-KILL", "--", &target]]
         } else {
-            let plain: Vec<String> = ["-s", "KILL", target.as_str()].map(String::from).to_vec();
-            assert_eq!(forms, vec![dashed, plain], "pgid={pgid}");
-        }
+            &[&["-s", "KILL", "--", &target], &["-s", "KILL", &target]]
+        };
+        assert_eq!(forms, expected, "pgid={pgid}");
     }
+    for pgid in [0, 1] {
+        assert!(reap::group_kill_arg_forms(pgid).is_empty(), "pgid={pgid}");
+    }
+}
+
+/// #5594・#3505・REPAIR-5・REPAIR-12: OS の `kill` が、小さい pgid も大きい pgid もグループとして解釈する。
+/// シグナル 0（存在の確認だけ）で呼ぶので、どのプロセスにも届かない。
+///
+/// - 2〜93: グループの有無に応じて、成功・ESRCH・EPERM のどれか。シグナルの指定と取り違えると、使い方の表示で落ちる
+/// - 14194305: pid の上限（2^22）を超えて存在しえないので、必ず ESRCH。先頭の桁だけを読むと `kill(-1)` が成功して落ちる
+#[cfg(target_os = "linux")]
+#[test]
+fn repair5_5594_kill_reads_every_pgid_as_a_group() {
+    for pgid in (2..=93).chain([14_194_305]) {
+        let forms = reap::group_signal_arg_forms("0", pgid);
+        assert_eq!(forms.len(), 1, "pgid={pgid}");
+        let mut cmd = Command::new("/bin/kill");
+        cmd.args(&forms[0]).env_clear();
+        let out = reap::output_within(&mut cmd, Duration::from_secs(30)).expect("run kill");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let missing = err.contains("No such process");
+        let seen = out.status.success() || err.contains("Operation not permitted");
+        assert!(missing || (seen && pgid <= 93), "pgid={pgid}: {err}");
+    }
+}
+
+/// #5594・REPAIR-12: 期限切れの後にグループを止められなければ、その理由が `output_within` の `Err` に残る。
+#[test]
+fn repair5_5594_expiry_message_keeps_the_group_kill_failure() {
+    let within = Duration::from_secs(1);
+    let msg = |e: &str| reap::output_wait_err("sh", 42, within, e);
+    assert_eq!(
+        msg("child 42 did not exit within 1s"),
+        "sh did not finish within 1s"
+    );
+    assert_eq!(
+        msg("child 42 did not exit within 1s; kill process group 42 failed: usage"),
+        "sh did not finish within 1s; kill process group 42 failed: usage"
+    );
+    // 上限超過の後の停止が `kill` の期限切れで失敗しても、期限切れとは言い換えない。
+    assert_eq!(
+        msg(
+            "stdout exceeded 9 bytes; kill process group 42 failed: child 43 did not exit within 10s"
+        ),
+        "sh stdout exceeded 9 bytes; kill process group 42 failed: child 43 did not exit within 10s"
+    );
 }
 
 /// Windows の既定方式（pipe と読み手スレッド）。Unix でも明示指定で同じ経路を試す（REPAIR-5・REPAIR-12）。

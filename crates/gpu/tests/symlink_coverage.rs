@@ -10,9 +10,9 @@
 //!   で代わりに務める一時 rootfs 上の結合試験。検証器はリンクの作られ方に依らず前後のスナップショットだけを
 //!   比べるため、欠落・向き先違い・余分・既存リンクの取り違えを陰性ケースで検出できることも示す。
 //! - 層 B（実機前提。#4589）: 本物の `nvidia-cdi-hook` を走らせての照合。検証器は共有モジュール
-//!   `support/symlink_coverage_check.rs` に置き、`tests/cuda_workload.rs` の実機前提試験がフックごとの窓
-//!   （`HookWindowCoverage`）で呼ぶ。core の pre-pivot 段への配線（#5573）が済むまでは同試験が rootfs を
-//!   自分で組む。本ファイルの末尾の試験は窓の接着部を偽フックで既定の集合として照合する。実機の記録は #3001。
+//!   `support/symlink_coverage_check.rs` に置き、supervisor の `tests/supervisor_bin_real.rs` が、本番の start の経路で
+//!   フックごとの窓（`HookWindowCoverage`）に掛ける（実機は `--cuda-workload`、代役はシナリオ O）。本ファイルの末尾の
+//!   試験は窓の接着部を偽フックで既定の集合として照合する。実機の記録は #3001。
 //!
 //! # 前提
 //! 期待集合は実行される値と同じ経路（`parse_cdi_spec` → `aggregate_container_edits` →

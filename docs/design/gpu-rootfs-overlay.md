@@ -137,6 +137,6 @@ bundle の rootfs が読み取り専用のマウント上にある構成では�
   作らないので、issue の題と「対象パス以外は読み取り専用のまま」の受け入れ条件は、「pivot 後の `/` が読み取り専用で、hook の書き込みが
   rootfs に残る」へ書き換える
 - **#569**: (1) 既定の集合: 偽の hook（PoC-14 の 6 件と同じパスへ書くスクリプト）が書ける rootfs で全件成功し、読み取り専用と判定した
-  rootfs では hook を 1 件も走らせずに拒否されること。(2) 実機前提: `crates/gpu/tests/cuda_workload.rs`（層 B）に `root.readonly=true` の
-  場合を足し、実 GPU の 7 hook が成功し、pivot 後に `/usr/lib/x86_64-linux-gnu/` への書き込みが `EROFS` になることを確かめる
-  （配線の後。`docs/verification/real-machine-tests.md` と AGENTS.md の対応一覧に足す）
+  rootfs では hook を 1 件も走らせずに拒否されること。(2) 実機前提: `supervisor_bin_real` の `--cuda-workload`（層 B）が
+  偶数回目を `root.readonly=true` で起動し、実 GPU の hook が成功し、pivot 後に `/` への書き込みが `EROFS` になることを確かめる
+  （実機の実行は未実施。代役のシナリオ O は CI で回る。`docs/verification/real-machine-tests.md`）

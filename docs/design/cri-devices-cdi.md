@@ -29,7 +29,7 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 3. GPU-4（TASK-129・#559。device cgroup の許可リスト）
 4. GPU-3（TASK-128・#553。Landlock・seccomp）
 5. GPU-8（TASK-131・#566）
-6. cri の配線（CRI-2・#2774。`cdi_devices` だけ。CDI の mounts・hooks の配線は #5573）
+6. cri の配線（CRI-2・#2774。`cdi_devices` だけ。CDI の mounts・hooks は #5573 で配線済み）
 
 一般デバイスの `devices[]` は GPU-9 にかかり、spec 側で **検討中**のため確定扱いしない。確定は spec リポ側の課題である。core の `linux.devices` の解釈には OCI-4、権限の拡張の扱いには SEC-1 を併記する。
 

@@ -117,6 +117,12 @@ mod wake;
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
+// 試験が起こした子プロセスを期限つきで待ち・回収する共有部品（REPAIR-5・REPAIR-12）。
+// 利用者が Linux 限定のため Linux の試験ビルドだけで取り込む。試験専用で製品・rlib に影響しない。
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
 // pid と連番だけの名前の一時ディレクトリを残骸に強くする共有部品（oci の結合試験の補助を取り込む。
 // REPAIR-12・#3435）。試験専用で製品・rlib に影響しない。
 #[cfg(test)]

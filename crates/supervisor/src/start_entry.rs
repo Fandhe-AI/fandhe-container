@@ -5443,12 +5443,12 @@ mod linux {
             let Some(root) = std::env::var_os(ROOT_ENV) else {
                 let scratch = crate::test_root::test_root("sup", "hookcg");
                 let path = module_path!().split_once("::").unwrap().1;
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", &format!("{path}::{NAME}"), "--test-threads=1"])
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", &format!("{path}::{NAME}"), "--test-threads=1"])
                     .env(ROOT_ENV, scratch.as_os_str())
-                    .env("FANDHE_CONTAINER_TEST_CGROUP_SELF", "/test.scope")
-                    .output()
-                    .unwrap();
+                    .env("FANDHE_CONTAINER_TEST_CGROUP_SELF", "/test.scope");
+                // 期限を超えたら子をグループごと止めて回収し、`Err` で試験を失敗にする（REPAIR-5）。
+                let out = crate::reap::output_within(&mut cmd, Duration::from_secs(30)).unwrap();
                 let text = String::from_utf8_lossy(&out.stdout);
                 assert!(
                     out.status.success() && text.contains("1 passed"),

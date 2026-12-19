@@ -30,6 +30,7 @@
 //! - L: 次の supervisor の起動時の走査が孤児を止め、監視中のコンテナは止めない（SUP-8・SUP-9・REPAIR-4・#5510）
 //! - M: pid を共有する起動が launch の期限切れで失敗したときの後始末（CRI-2・SUP-1・CORE-2・CORE-4・REPAIR-5・#5573）と、
 //!   CDI の hook の計測が start・再 launch の構造化ログに出ること（REPAIR-4・GPU-2・#5573）
+//! - N: 読み取り専用の rootfs で、CDI の mounts と hook が usr-merge の正規化を経て効くこと（GPU-1・GPU-2・GPU-8・#5573）
 //!
 //! # 必要環境
 //! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否する。CORE-5）
@@ -98,6 +99,8 @@ fn main() {
             linux::term_probe();
         } else if has("--mount-probe") {
             linux::mount_probe();
+        } else if has("--cdi-rootfs-probe") {
+            linux::cdi_rootfs_probe();
         } else {
             linux::probe();
         }
@@ -168,9 +171,10 @@ mod linux {
         TraitError,
     };
     use fandhe_container_gpu::cdi_edits::aggregate_container_edits;
+    use fandhe_container_gpu::cdi_paths::normalize_cdi_spec_paths;
     use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
     use fandhe_container_supervisor::audit_relay::open_control_audit_relay;
-    use fandhe_container_supervisor::cdi_start::CdiStartPlan;
+    use fandhe_container_supervisor::cdi_start::{CdiStartPlan, usr_merge_layouts};
     use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
     use fandhe_container_supervisor::container_options::store::{GENERATION_ANNOTATION, write_new};
     use fandhe_container_supervisor::control::ControlSignaler;
@@ -345,6 +349,47 @@ mod linux {
         std::process::exit(exit);
     }
 
+    /// CDI の mount の元（ホストの `/lib` は usr-merge の symlink）と、コンテナ側の宛先（シナリオ N）。
+    const CDI_HOST_FILE: &str = "/lib/os-release";
+    const CDI_CONTAINER_FILE: &str = "/lib/cdi-n/os-release";
+
+    /// コンテナから見た rootfs を 1 行 1 事実で出すプローブ（シナリオ N）。期待値は親が持つ。
+    /// 再 launch されないよう終了コード 0 で終わる。
+    pub fn cdi_rootfs_probe() {
+        let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        for f in info.lines().map(|l| l.split(' ').collect::<Vec<_>>()) {
+            // `/` の nosuid・nodev はホスト側のマウントから引き継ぐため、ro / rw だけを出す。
+            let known: &[&str] = match f[4] {
+                "/" => &["ro", "rw"],
+                p if p.ends_with("/os-release") => &["ro", "rw", "nosuid", "nodev", "noexec"],
+                _ => continue,
+            };
+            let opts: Vec<&str> = f[5].split(',').filter(|o| known.contains(o)).collect();
+            println!("MOUNT {} {}", f[4], opts.join(","));
+        }
+        for path in [
+            "/lib",
+            "/usr/lib/x86_64-linux-gnu/gbm/nvidia-drm_gbm.so",
+            "/usr/lib/x86_64-linux-gnu/libcuda.so",
+            "/usr/lib/x86_64-linux-gnu/vdpau/libvdpau_nvidia.so",
+        ] {
+            println!("LINK {path} {:?}", std::fs::read_link(path).ok());
+        }
+        for path in [
+            "/etc/ld.so.conf.d/00-nvcr-1.conf",
+            "/run/nvidia-ctk-hooku2/nvct-params",
+            "/etc/nvidia/nvidia-application-profiles-rc.d/10-container.conf",
+            CDI_CONTAINER_FILE,
+        ] {
+            println!("FILE {path} {:?}", std::fs::read_to_string(path).ok());
+        }
+        for path in ["/usr/lib/x86_64-linux-gnu/workload", "/etc/ld.so.cache"] {
+            let errno = std::fs::write(path, b"x").map_err(|e| e.raw_os_error());
+            println!("WRITE {path} {errno:?}");
+        }
+        std::process::exit(0);
+    }
+
     /// delete の補助役。委譲 cgroup（`systemd-run --user --scope`）の中で、本番の remover（`DelegatedCgroup::detect()`）を
     /// 使って core の `delete` を呼び、結果を `DELETE_RESULT <OK|コード>` の 1 行で出す。失敗は非 0 で終わる。
     pub fn delete_helper() {
@@ -410,7 +455,8 @@ mod linux {
     }
 
     /// hook つきの start の役（シナリオ M）。本番の `run_start`・`ProductionStartDeps` に launch の期限 `HOOK_LAUNCH_TIMEOUT` と、
-    /// `--cdi-spec <YAML>` があればその CDI の計画、無ければ [`HangingHook`] を渡す。報告を stdout へ、構造化ログを stderr へ出す。
+    /// `--cdi-spec <YAML>` があればその CDI の計画（usr-merge の検出と正規化は本番の `resolve_for_start` と同じ順）、無ければ
+    /// [`HangingHook`] を渡す。報告を stdout へ、構造化ログを stderr へ出す。
     ///
     /// 起動できたら `on-failure:1` で監視する。終了コードは `run_start` の失敗のものか、監視の結果。
     pub fn hook_start() {
@@ -440,7 +486,13 @@ mod linux {
             .with_seccomp_hub(Arc::new(hub));
         let deps = match args.windows(2).find(|w| w[0] == "--cdi-spec") {
             Some(w) => {
-                let spec = parse_cdi_spec(&w[1]).expect("CDI spec");
+                let mut spec = parse_cdi_spec(&w[1]).expect("CDI spec");
+                let record = store
+                    .get(&GetStateRequest::new(id.clone()))
+                    .expect("get state");
+                let layouts = usr_merge_layouts(Path::new("/"), record.bundle(), None)
+                    .expect("usr-merge layouts");
+                normalize_cdi_spec_paths(&mut spec, &layouts);
                 let edits = aggregate_container_edits(&spec, &["0"]).expect("CDI edits");
                 deps.with_cdi_plan_for_test(CdiStartPlan::from_edits(&edits).expect("CDI plan"))
             }
@@ -635,6 +687,8 @@ mod linux {
         Term,
         /// `mount(2)` を 1 回試行して終了コード 7 で終わる（シナリオ E。ESC-03）。
         Mount,
+        /// コンテナから見た rootfs を出して終了コード 0 で終わる（シナリオ N）。
+        CdiRootfs,
         /// 孤児を作ってから終了コード 7 で終わる（シナリオ F・H。#4811）。
         Orphan,
         /// 孤児を作ってから SIGTERM を待つ（シナリオ G。#4811）。
@@ -718,6 +772,7 @@ mod linux {
                 Probe::Exit7 => r#""/probe","--container-probe""#,
                 Probe::Term => r#""/probe","--container-probe","--term-probe""#,
                 Probe::Mount => r#""/probe","--container-probe","--mount-probe""#,
+                Probe::CdiRootfs => r#""/probe","--container-probe","--cdi-rootfs-probe""#,
                 Probe::Orphan => {
                     r#""/probe","--container-probe","--orphan-probe","--orphan-token","TOKEN""#
                 }
@@ -924,6 +979,7 @@ mod linux {
         scenario_k_orphan_continues_then_terminates();
         scenario_l_startup_scan_terminates_orphan();
         scenario_m_pid_shared_failed_start();
+        scenario_n_cdi_on_read_only_rootfs();
         println!(
             "supervisor_bin_real: start reported OK, NSpid ends with 1, monitor recorded Stopped({PROBE_EXIT}), logs captured, seccomp denial recorded once; failed start left no process; restart relaunched on the calling thread with restart_count 1 and both launches captured and audited; SIGTERM via the control channel recorded Stopped({TERM_HANDLER_EXIT}) and the stopped container was deleted; ESC-03 mount denied via the SeccompNotifyHub and recorded once"
         );
@@ -2589,27 +2645,13 @@ mod linux {
             let env = Env::new(&format!("mh{i}"), true, Probe::Exit7);
             let id = format!("sbmh{i}{}", std::process::id());
             env.create(&id);
-            let log = env.dir.join("hook-start.log");
             let spec = format!(
                 "cdiVersion: \"0.7.0\"\nkind: example.com/gpu\ndevices:\n  - name: \"0\"\n    \
                  containerEdits:\n      hooks: [{}]\n",
                 hooks.join(", ")
             );
-            let mut cmd = Command::new("systemd-run");
-            cmd.args(fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS)
-                .arg(std::env::current_exe().expect("current_exe"))
-                .args(["--hook-start", "--cdi-spec", &spec, "--root"])
-                .arg(env.root())
-                .arg(&id)
-                .stderr(std::fs::File::create(&log).expect("create the log file"));
-            let mut sup = spawn_reporting(&mut cmd);
-            let code = match sup.report() {
-                StartReport::Started { .. } => None,
-                StartReport::Failed { code, .. } => Some(code),
-                other => panic!("unexpected report {other:?}"),
-            };
-            let exit_code = sup.exit_code();
-            let text = std::fs::read_to_string(&log).expect("read the log file");
+            let (failed, exit_code, text) = cdi_start(&env, &id, &spec);
+            let code = failed.map(|(code, _)| code);
             assert_eq!(code, want_code, "case {i}: {text}");
             let want_exit = want_code.map_or(0, |c| i32::from(exit_code_for(c).get()));
             assert_eq!(exit_code, want_exit, "case {i}: {text}");
@@ -2618,6 +2660,154 @@ mod linux {
             assert_eq!(got, want, "case {i}: {text}");
             assert!(rows[0].1 >= min_us, "case {i}: {text}");
             assert!(no_probe_remains(), "no probe process may remain");
+        }
+    }
+
+    /// CDI の spec つきの `--hook-start` を委譲 scope で動かし、（start の失敗の分類と文言, 終了コード, 構造化ログ）を返す。
+    fn cdi_start(env: &Env, id: &str, spec: &str) -> (Option<(ErrorCode, String)>, i32, String) {
+        let log = env.dir.join("hook-start.log");
+        let mut cmd = Command::new("systemd-run");
+        cmd.args(fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS)
+            .arg(std::env::current_exe().expect("current_exe"))
+            .args(["--hook-start", "--cdi-spec", spec, "--root"])
+            .arg(env.root())
+            .arg(id)
+            .stderr(std::fs::File::create(&log).expect("create the log file"));
+        let mut sup = spawn_reporting(&mut cmd);
+        let failed = match sup.report() {
+            StartReport::Started { .. } => None,
+            StartReport::Failed { code, message, .. } => Some((code, message.as_str().to_owned())),
+            other => panic!("unexpected report {other:?}"),
+        };
+        let exit_code = sup.exit_code();
+        let text = std::fs::read_to_string(&log).expect("read the log file");
+        (failed, exit_code, text)
+    }
+
+    /// PoC-14 の 7 hook（`nvidia-cdi-hook` の副コマンドの順）に相当する書き込み。rootfs を cwd にして走らせる。
+    /// 3 件目（`enable-cuda-compat`）は PoC-14 で書き込みが無かったため何も書かない。
+    const HOOK_STUBS: [&str; 7] = [
+        "mkdir -p usr/lib/x86_64-linux-gnu/gbm && ln -s ../libnvidia-allocator.so.1 usr/lib/x86_64-linux-gnu/gbm/nvidia-drm_gbm.so",
+        "mkdir -p usr/lib/x86_64-linux-gnu/vdpau && ln -s libcuda.so.1 usr/lib/x86_64-linux-gnu/libcuda.so && ln -s libvdpau_nvidia.so.1 usr/lib/x86_64-linux-gnu/vdpau/libvdpau_nvidia.so",
+        "true",
+        "mkdir -p etc/ld.so.conf.d && echo /usr/lib/x86_64-linux-gnu > etc/ld.so.conf.d/00-nvcr-1.conf && : > etc/ld.so.cache",
+        "mkdir -p run/nvidia-ctk-hooku2 && echo 'ModifyDeviceFiles: 0' > run/nvidia-ctk-hooku2/nvct-params",
+        "mkdir -p etc/nvidia/nvidia-application-profiles-rc.d && echo '{}' > etc/nvidia/nvidia-application-profiles-rc.d/10-container.conf",
+        "mkdir -p dev/dri/by-path && ln -s ../card1 dev/dri/by-path/pci-0000:01:00.0-card",
+    ];
+
+    /// シナリオ N: `root.readonly` が真の bundle で、CDI の mounts と createContainer hook を本番の launcher で適用する
+    /// （GPU-1・GPU-2・GPU-8・SEC-1・#5573）。
+    ///
+    /// - mounts: spec の `/lib/...` は、ホスト・rootfs の両方の usr-merge を検出して `/usr/lib/...` へ直り、実 namespace の
+    ///   mountinfo に `ro,nosuid,nodev,noexec` で 1 件だけ出る
+    /// - hook: 7 件が rootfs へ書けて、その書き込みが残り、init の rootfs は読み取り専用（`EROFS` = 30）
+    /// - 拒否: 途中で rootfs が読み取り専用になったら、次の hook を走らせず `FailedPrecondition` で失敗する。最初から
+    ///   読み取り専用の rootfs の拒否は gpu の `cdi_hook_rootfs_read_only.rs`（同じ検査の関数）
+    fn scenario_n_cdi_on_read_only_rootfs() {
+        let start = |tag: &str, hooks: &dyn Fn(&Env) -> Vec<String>| {
+            let env = Env::new(tag, true, Probe::CdiRootfs);
+            let bundle = env.dir.join("bundle");
+            usr_merge_rootfs(&bundle.join("rootfs"));
+            let config = std::fs::read_to_string(bundle.join("config.json")).expect("config");
+            let config = config.replace(r#""readonly":false"#, r#""readonly":true"#);
+            std::fs::write(bundle.join("config.json"), config).expect("write config.json");
+            let id = format!("sb{tag}{}", std::process::id());
+            env.create(&id);
+            let hooks: Vec<String> = hooks(&env)
+                .iter()
+                .map(|b| {
+                    let rootfs = bundle.join("rootfs");
+                    let body = format!("set -e; cd \"$1\"; {b}");
+                    let args = ["h", "-c", &body, "h", rootfs.to_str().expect("UTF-8")];
+                    format!("{{hookName: createContainer, path: /bin/sh, args: {args:?}}}")
+                })
+                .collect();
+            let spec = format!(
+                "cdiVersion: \"0.7.0\"\nkind: example.com/gpu\ndevices:\n  - name: \"0\"\n    \
+                 containerEdits:\n      mounts: [{{hostPath: {CDI_HOST_FILE}, containerPath: {CDI_CONTAINER_FILE}, \
+                 options: [ro, nosuid, nodev, noexec, bind]}}]\n      hooks: [{}]\n",
+                hooks.join(", ")
+            );
+            let outcome = cdi_start(&env, &id, &spec);
+            assert!(no_probe_remains(), "no probe process may remain");
+            (env, id, outcome)
+        };
+
+        let (env, id, (failed, exit_code, text)) =
+            start("n0", &|_| HOOK_STUBS.map(String::from).to_vec());
+        assert_eq!((failed, exit_code), (None, 0), "{text}");
+        let log = fandhe_container_supervisor::logs::container_log_dir(&env.root())
+            .join(format!("{id}.log"));
+        let log = std::fs::read_to_string(log).expect("read the container log");
+        let got: Vec<&str> = log.lines().collect();
+        let content = std::fs::read_to_string(CDI_HOST_FILE).expect("read the CDI mount source");
+        let content = format!("stdout FILE {CDI_CONTAINER_FILE} {:?}", Some(content));
+        assert_eq!(
+            got,
+            [
+                "stdout MOUNT / ro",
+                "stdout MOUNT /usr/lib/cdi-n/os-release ro,nosuid,nodev,noexec",
+                r#"stdout LINK /lib Some("usr/lib")"#,
+                r#"stdout LINK /usr/lib/x86_64-linux-gnu/gbm/nvidia-drm_gbm.so Some("../libnvidia-allocator.so.1")"#,
+                r#"stdout LINK /usr/lib/x86_64-linux-gnu/libcuda.so Some("libcuda.so.1")"#,
+                r#"stdout LINK /usr/lib/x86_64-linux-gnu/vdpau/libvdpau_nvidia.so Some("libvdpau_nvidia.so.1")"#,
+                r#"stdout FILE /etc/ld.so.conf.d/00-nvcr-1.conf Some("/usr/lib/x86_64-linux-gnu\n")"#,
+                r#"stdout FILE /run/nvidia-ctk-hooku2/nvct-params Some("ModifyDeviceFiles: 0\n")"#,
+                r#"stdout FILE /etc/nvidia/nvidia-application-profiles-rc.d/10-container.conf Some("{}\n")"#,
+                &content,
+                "stdout WRITE /usr/lib/x86_64-linux-gnu/workload Err(Some(30))",
+                "stdout WRITE /etc/ld.so.cache Err(Some(30))",
+            ],
+            "{text}"
+        );
+
+        let (env, _, (failed, _, text)) = start("n1", &|env| {
+            let marker = env.dir.join("ran");
+            vec![
+                r#"mount -o remount,bind,ro "$1""#.to_owned(),
+                format!("echo ran > {}", marker.display()),
+            ]
+        });
+        assert_eq!(
+            failed,
+            Some((
+                ErrorCode::FailedPrecondition,
+                "container launch failed in the prepare_rootfs stage".to_owned()
+            )),
+            "{text}"
+        );
+        let rows: Vec<String> = hook_metric_rows(&text).into_iter().map(|r| r.0).collect();
+        assert_eq!(
+            rows,
+            [
+                "start pre_pivot_hook 1/1",
+                "start pre_pivot_hook.FAILED_PRECONDITION 0/1"
+            ],
+            "{text}"
+        );
+        assert!(
+            !env.dir.join("ran").exists(),
+            "a hook ran on a read-only rootfs"
+        );
+        println!(
+            "supervisor_bin_real: scenario=N ok (CDI on a read-only rootfs: the mount was normalized for usr-merge and kept ro,nosuid,nodev,noexec; 7 hooks wrote before / became read-only; no hook ran after the rootfs turned read-only)"
+        );
+    }
+
+    /// rootfs の `/lib`・`/lib64` を `usr/` の下へ移して symlink にする（usr-merge のイメージの形）。
+    fn usr_merge_rootfs(rootfs: &Path) {
+        for name in ["lib", "lib64"] {
+            let (top, merged) = (rootfs.join(name), rootfs.join("usr").join(name));
+            std::fs::create_dir_all(&merged).expect("create the merged directory");
+            if top.exists() {
+                for entry in std::fs::read_dir(&top).expect("read the directory") {
+                    let entry = entry.expect("directory entry");
+                    std::fs::rename(entry.path(), merged.join(entry.file_name())).expect("move");
+                }
+                std::fs::remove_dir(&top).expect("remove the moved directory");
+            }
+            std::os::unix::fs::symlink(format!("usr/{name}"), &top).expect("symlink");
         }
     }
 

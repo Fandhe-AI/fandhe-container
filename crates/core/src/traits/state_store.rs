@@ -695,6 +695,8 @@ pub struct RootfsOverlayOwner {
 
 impl RootfsOverlayOwner {
     /// トークン（小文字 16 進 32 文字）と upper・work の (dev, ino) から作る。形式違反は `InvalidArgument`。
+    ///
+    /// (dev, ino) は、実在するディレクトリが取らない値（dev・ino の 0）と、upper と work が同じ実体のものを拒否する。
     pub fn new(token: String, upper: (u64, u64), work: (u64, u64)) -> Result<Self, TraitError> {
         if token.len() != 32
             || !token
@@ -704,6 +706,12 @@ impl RootfsOverlayOwner {
             return Err(TraitError::new(
                 ErrorCode::InvalidArgument,
                 "overlay owner token must be 32 lowercase hex digits",
+            ));
+        }
+        if [upper.0, upper.1, work.0, work.1].contains(&0) || upper == work {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "overlay owner identities must be non-zero and distinct",
             ));
         }
         Ok(Self { token, upper, work })
@@ -1708,6 +1716,31 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// SEC-1・#5489: 所有の証跡の (dev, ino) は、0 を含むものと upper・work が同じ実体のものを拒否する。
+    #[test]
+    fn sec1_5489_rootfs_overlay_owner_rejects_impossible_identities() {
+        for (upper, work) in [
+            ((0, 0), (0, 0)),
+            ((0, 2), (3, 4)),
+            ((1, 0), (3, 4)),
+            ((1, 2), (0, 4)),
+            ((1, 2), (3, 0)),
+            ((1, 2), (1, 2)),
+        ] {
+            let err = RootfsOverlayOwner::new("0".repeat(32), upper, work).unwrap_err();
+            assert_eq!(
+                (err.code(), err.message()),
+                (
+                    ErrorCode::InvalidArgument,
+                    "overlay owner identities must be non-zero and distinct"
+                ),
+                "{upper:?} {work:?}"
+            );
+        }
+        // 同じファイルシステム（dev が同じ）の別の実体は受ける。
+        assert!(RootfsOverlayOwner::new("0".repeat(32), (1, 2), (1, 3)).is_ok());
     }
 
     /// OCI-2・#5395: overlay の記録の経路の検証（契約 17）。拒否は文言まで具体値で照合する。

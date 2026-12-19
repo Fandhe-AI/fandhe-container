@@ -6269,6 +6269,7 @@ mod tests {
             (r#"{"ociVersion":"1.2.0+fandhe.rootfs-overlay","rootfsOverlay":{"lower":"l","upper":"u","work":"w"},"id":"a","status":"created","bundle":"/b","revision":0}"#.to_owned(), "state file is inconsistent"),
             (r#"{"ociVersion":"1.2.0+fandhe.rootfs-overlay","rootfsOverlay":{"lower":"/l","upper":"u","work":"u/w"},"id":"a","status":"created","bundle":"/b","revision":0}"#.to_owned(), "state file is inconsistent"),
             (r#"{"ociVersion":"1.2.0+fandhe.rootfs-overlay","rootfsOverlay":{"lower":"/l","upper":"u","work":"w","owner":{"token":"ABC","upper":{"dev":1,"ino":2},"work":{"dev":3,"ino":4}}},"id":"a","status":"created","bundle":"/b","revision":0}"#.to_owned(), "state file is inconsistent"),
+            (r#"{"ociVersion":"1.2.0+fandhe.rootfs-overlay","rootfsOverlay":{"lower":"/l","upper":"u","work":"w","owner":{"token":"0123456789abcdef0123456789abcdef","upper":{"dev":1,"ino":2},"work":{"dev":1,"ino":2}}},"id":"a","status":"created","bundle":"/b","revision":0}"#.to_owned(), "state file is inconsistent"),
             (format!(r#"{{"ociVersion":"1.3.0",{ov},"id":"a","status":"created","bundle":"/b","revision":0}}"#), "state file has an unsupported ociVersion"),
         ];
         for (body, want) in cases {

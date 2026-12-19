@@ -106,7 +106,7 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   - 残り: 印を消してから `.fandhe-overlay` を `rmdir` するまでに落ちると、空の `.fandhe-overlay` が残り、同じ bundle の次の create は `AlreadyExists` になる（手動で消す）
   - 制約: CLI の delete は既定の権限（ホストの実効 ID）で消すため、範囲写像のコンテナが upper に subuid 所有の物を残すと `Kept` になる
 - **作成世代の証跡**（`RootfsOverlayOwner`。core の `with_bundle_rootfs_overlay` の経路だけ）: create は upper・work を作った後に
-  `.fandhe-overlay/.fandhe-overlay-owner`（中身はトークン 1 行・0400・リンク非追従の排他作成・sync）を書き、トークンと upper・work の
+  `.fandhe-overlay/.fandhe-overlay-owner`（中身はトークン 1 行・umask に依らず 0400・リンク非追従の排他作成・ファイルと親ディレクトリを sync）を書き、トークンと upper・work の
   (dev, ino) を state.json の `rootfsOverlay.owner` に記録する。印は upper・work の外に置き、コンテナから見えない
   - delete（単位 6）はこの記録と印・実体を照合できた層だけを消す。`owner` の無い記録（呼び出し側が用意した層・証跡を導入する前の記録・
     `owner` を知らない旧いバイナリが書き直した記録）は照合できないので消さずに fail-closed で残す

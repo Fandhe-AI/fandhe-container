@@ -50,6 +50,8 @@ pub(super) use imp::BundleOverlayDirs;
 /// - 順序: config の `root.path`（名前 1 つ）を `rmdir` → upper・work の木 → 印 → 空の `.fandhe-overlay`
 /// - rootfs が空でない・マウントポイント・symlink、lower が bundle の下なら何も消さず `FailedPrecondition`
 /// - rootfs の `rmdir` の後に木の削除で止まる（途中のマウント・権限）と、一部が消えた状態で `Kept` になる
+/// - 期限: 入口と最初の削除の直前で `deadline` を確かめ、過ぎていれば何も消さず `Timeout`（REPAIR-5）。木の削除中に
+///   過ぎた場合は、一部が消えた状態で `Timeout`
 /// - 戻り値: 1 つでも消せば `Removed`、どれも無ければ `NotPresent`
 #[cfg(target_os = "linux")]
 pub(super) fn remove_overlay_dirs(
@@ -138,6 +140,7 @@ mod imp {
         deadline: Option<std::time::Instant>,
     ) -> Result<RecordedRootfsRemoval, TraitError> {
         use std::os::fd::AsRawFd;
+        ensure_before_deadline(deadline)?;
         let bundle = lock.dir_fd();
         // config はロックした実体の下を読む（bundle の経路の差し替えを辿らない）。
         let config_path = format!("/proc/self/fd/{}/config.json", bundle.as_raw_fd());
@@ -164,6 +167,8 @@ mod imp {
                 _ => Err(kept("overlay owner marker is missing")),
             };
         };
+        // 照合の I/O の間に過ぎた期限も、最初の削除の前で止める。
+        ensure_before_deadline(deadline)?;
         let mut removed = false;
         // rmdir は symlink を辿らず、空でない・マウントポイントなら失敗する。ここで止め、upper・work に触れない。
         match sys::remove_dir_at(bundle, &rootfs) {
@@ -242,13 +247,9 @@ mod imp {
     /// 印のトークン（通常ファイル・リンク非追従・`token\n` の形のときだけ）。
     fn read_owner_token(dir: BorrowedFd<'_>) -> Option<String> {
         use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
         // FIFO に差し替えられても open で止まらないよう非ブロッキングで開く（REPAIR-5）。
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(sys::nofollow_nonblock_open_flags()?)
-            .open(owner_file_path(dir))
-            .ok()?;
+        let name = c_name(OWNER_FILE).ok()?;
+        let file = std::fs::File::from(sys::open_read_nonblock_at(dir, &name).ok()?);
         if !file.metadata().ok()?.is_file() {
             return None;
         }
@@ -260,6 +261,16 @@ mod imp {
     fn c_os(s: &OsStr) -> Result<CString, TraitError> {
         CString::new(s.as_bytes())
             .map_err(|_| TraitError::new(ErrorCode::InvalidArgument, "root.path contains NUL"))
+    }
+
+    fn ensure_before_deadline(deadline: Option<std::time::Instant>) -> Result<(), TraitError> {
+        match deadline {
+            Some(d) if std::time::Instant::now() >= d => Err(TraitError::new(
+                ErrorCode::Timeout,
+                "delete deadline passed; rootfs overlay directories were kept",
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn kept(what: &str) -> TraitError {
@@ -333,8 +344,9 @@ mod imp {
             let file = create_owner_file(pinned.as_fd())?;
             // 書き込みの失敗でも作りかけの印を巻き戻しが消せるよう、作れた実体を先に残す。
             let id = file.metadata().map_err(|_| marker_error())?;
-            self.marked = Some((pinned, (id.dev(), id.ino())));
+            let (dir, _) = self.marked.insert((pinned, (id.dev(), id.ino())));
             write_owner_token(file, owner.token())?;
+            sync_dir(dir.as_fd())?;
             self.owner = Some(owner);
             Ok(())
         }
@@ -396,33 +408,37 @@ mod imp {
         }
     }
 
-    fn owner_file_path(dir: BorrowedFd<'_>) -> String {
-        use std::os::fd::AsRawFd;
-        format!("/proc/self/fd/{}/{OWNER_FILE}", dir.as_raw_fd())
-    }
-
-    /// 固定した `.fandhe-overlay` の直下へ印を排他作成する（リンク非追従・0400）。
+    /// 固定した `.fandhe-overlay` の直下へ印を排他作成する（リンク非追従）。mode は umask を受けるので、
+    /// [`write_owner_token`] が 0400 に固定する。
     fn create_owner_file(dir: BorrowedFd<'_>) -> Result<std::fs::File, TraitError> {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .custom_flags(sys::O_NOFOLLOW)
-            .open(owner_file_path(dir))
+        sys::create_file_excl_at(dir, &c_name(OWNER_FILE)?, 0o400)
+            .map(std::fs::File::from)
             .map_err(|_| marker_error())
     }
 
+    /// 印の mode を umask に依らず 0400 に固定（`fchmod`）し、トークンを書いて sync する。
     fn write_owner_token(mut file: std::fs::File, token: &str) -> Result<(), TraitError> {
         use std::io::Write;
-        file.write_all(format!("{token}\n").as_bytes())
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))
+            .and_then(|()| file.write_all(format!("{token}\n").as_bytes()))
             .and_then(|()| file.sync_all())
+            .map_err(|_| marker_error())
+    }
+
+    /// 印の名前を永続化する（クラッシュ後に記録だけが残り、delete が照合できなくなるのを防ぐ）。
+    /// `dir` は `O_PATH` で fsync できないため、同じ実体を読み取りで開き直す。
+    fn sync_dir(dir: BorrowedFd<'_>) -> Result<(), TraitError> {
+        let fd = sys::open_read_at(dir, c".").map_err(|_| marker_error())?;
+        std::fs::File::from(fd)
+            .sync_all()
             .map_err(|_| marker_error())
     }
 
     /// 印の名前が今指す実体（リンクは辿らない）。
     fn owner_file_identity(dir: BorrowedFd<'_>) -> Option<(u64, u64)> {
-        let m = std::fs::symlink_metadata(owner_file_path(dir)).ok()?;
+        let fd = sys::open_path_nofollow_at(dir, &c_name(OWNER_FILE).ok()?).ok()?;
+        let m = std::fs::File::from(fd).metadata().ok()?;
         m.is_file().then(|| (m.dev(), m.ino()))
     }
 
@@ -469,6 +485,19 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// SEC-1: 印の mode は、作成時に umask で削られていても 0400 に固定する（umask はプロセス全体に効くので
+        /// 変えず、削られた後の mode 0 の印で確かめる）。
+        #[test]
+        fn sec1_5489_owner_marker_mode_is_fixed_regardless_of_umask() {
+            let (_s, dir) = crate::test_support::scratch_child("bo-mode", "t");
+            let fd = sys::open_dir_path_nofollow(None, &c_name(dir.to_str().unwrap()).unwrap());
+            let name = c_name(OWNER_FILE).unwrap();
+            let file = sys::create_file_excl_at(fd.unwrap().as_fd(), &name, 0).expect("marker");
+            write_owner_token(std::fs::File::from(file), "token").expect("write");
+            let mode = std::fs::metadata(dir.join(OWNER_FILE)).unwrap().mode();
+            assert_eq!(mode & 0o7777, 0o400);
+        }
 
         /// SEC-1: 巻き戻しは排他作成できた印の実体だけを消し、同じ名前の別の実体は残す。
         #[test]
@@ -604,6 +633,32 @@ mod tests {
         );
         // 2 回目は何も無い。
         assert!(!remove_overlay_dirs_in(&bundle, &rec).unwrap());
+    }
+
+    /// REPAIR-5・OCI-2: 期限を過ぎて呼ばれたら、rootfs も含め何も消さず `Timeout`。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repair5_5487_remove_overlay_dirs_keeps_all_when_deadline_already_passed() {
+        let (_s, bundle, lower) = bundle_with_overlay(false);
+        let rec = owned_plan(&bundle, &lower);
+        let lock = BundleLock::acquire_resolved(&bundle).unwrap();
+        let e = remove_overlay_dirs(
+            &lock,
+            &rec,
+            &ImageRootfsPrivilege::HostEffectiveIds,
+            Some(std::time::Instant::now()),
+        )
+        .expect_err("deadline");
+        assert_eq!(e.code(), ErrorCode::Timeout, "{e:?}");
+        for p in [
+            "rootfs",
+            ".fandhe-overlay/upper/etc/f",
+            ".fandhe-overlay/work/work",
+            ".fandhe-overlay/.fandhe-overlay-owner",
+        ] {
+            assert!(bundle.join(p).exists(), "{p} must be kept");
+        }
+        restore_work_work(&bundle);
     }
 
     /// SEC-1: lower が bundle の下に解決されるなら何も消さず `FailedPrecondition`。

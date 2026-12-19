@@ -7,6 +7,8 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/reap.rs"]
+mod reap;
 #[path = "support/scratch_root.rs"]
 mod scratch_root;
 
@@ -396,9 +398,10 @@ fn start_with_overlay(
         Ok(_) => panic!("must reject"),
         Err(e) => e,
     };
-    if err.message() == "must not launch" {
-        // 検証を通った併用は launch へ進む（呼び出し元が launch の回数と記録の無さを見る）。
-        assert_eq!(launcher.0.load(Ordering::SeqCst), 1);
+    let launches = launcher.0.load(Ordering::SeqCst);
+    if launches != 0 {
+        // 検証を通った併用は launch へ 1 回だけ進む。
+        assert_eq!(launches, 1);
         assert!(
             launcher
                 .1
@@ -409,7 +412,6 @@ fn start_with_overlay(
         );
         return (err.code(), err.message().to_owned(), Vec::new());
     }
-    assert_eq!(launcher.0.load(Ordering::SeqCst), 0);
     let got = store.get(&GetStateRequest::new(id.clone())).expect("get");
     assert_eq!(got.status().state(), ContainerState::Created);
     assert_eq!(got.revision().value(), 0);
@@ -663,7 +665,8 @@ fn oci2_sec1_5395_delete_keeps_caller_overlay_dirs_without_owner() {
     assert_eq!(remove_counts(&rec), (0, 1));
 }
 
-/// OCI-2・SEC-1(#5395): 印のトークンが記録と違う、または upper が作成時の実体と違うなら、何も消さずに止める。
+/// OCI-2・SEC-1・REPAIR-5(#5395): 印のトークンが記録と違う、印が FIFO、または upper が作成時の実体と違うなら、
+/// 何も消さずに止める。FIFO でも delete は書き手を待って止まらない。
 #[test]
 fn oci2_sec1_5395_delete_keeps_overlay_when_owner_evidence_mismatches() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -675,6 +678,32 @@ fn oci2_sec1_5395_delete_keeps_overlay_when_owner_evidence_mismatches() {
     std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).expect("chmod");
     std::fs::write(&marker, b"ffffffffffffffffffffffffffffffff\n").expect("tamper");
     assert_eq!(delete_c1(&sb, &rec), KEPT);
+    assert!(bundle.join("rootfs").is_dir());
+    assert!(bundle.join(".fandhe-overlay").join("upper").is_dir());
+    assert_eq!(remove_counts(&rec), (0, 1));
+
+    let sb = Sandbox::new();
+    let rec = OpRecorder::new();
+    create_bundle_overlay(&sb, &rec);
+    let bundle = sb.dir.join("bundle");
+    let marker = bundle.join(".fandhe-overlay").join(".fandhe-overlay-owner");
+    std::fs::remove_file(&marker).expect("rm marker");
+    let made = reap::run_within(
+        std::process::Command::new("mkfifo").arg(&marker),
+        reap::reap_within(),
+    )
+    .expect("mkfifo");
+    assert_eq!(made.code(), Some(0));
+    // 止まったときに試験ごと止まらないよう、join せず期限つきで結果を待つ。
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = delete_c1(&sb, &rec);
+        let _ = tx.send((outcome, sb, rec));
+    });
+    let (outcome, _sb, rec) = rx
+        .recv_timeout(reap::reap_within())
+        .expect("delete must not block on a FIFO owner marker");
+    assert_eq!(outcome, KEPT);
     assert!(bundle.join("rootfs").is_dir());
     assert!(bundle.join(".fandhe-overlay").join("upper").is_dir());
     assert_eq!(remove_counts(&rec), (0, 1));

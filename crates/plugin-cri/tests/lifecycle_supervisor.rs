@@ -1127,6 +1127,33 @@ fn sup7_repair5_2964_force_delete_keeps_supervisor_log_when_lock_outlives_wait()
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// GPU-2・ERR-1・CRI-2・#5598: delete が CDI の hook の作業ディレクトリだけを消せなければ、警告行の `message` で分かる。
+/// `target` は変えず、delete は成功のまま。パス・errno は含まない。
+#[test]
+fn gpu2_cri2_5598_delete_warning_names_a_leftover_hook_dir() {
+    let root = temp_root("hook-left");
+    let sim = Sim::running_in(root.clone(), "c1", 4242);
+    *sim.stop_on.lock().expect("lock") = Some(Signal::SIGTERM);
+    // group / other に開いた場所は信頼しないので、消さずに失敗する。
+    let work = root.join("@cdi-hooks");
+    for (dir, mode) in [(work.clone(), 0o700), (work.join("c1"), 0o755)] {
+        std::fs::create_dir(&dir).expect("mkdir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+    let rec = Arc::new(OpRecorder::new());
+    let (rt, warnings) = capture_warnings(force_runtime(&sim, &rec, Duration::from_secs(3)));
+    rt.delete(&DeleteRequest::new(cid("c1")).with_force(true))
+        .expect("force delete");
+    assert_eq!(
+        *warnings.lock().expect("lock"),
+        [
+            "{\"level\":\"warn\",\"event\":\"container_delete_cleanup\",\"id\":\"c1\",\"target\":\"container_options\",\"code\":\"INTERNAL\",\"message\":\"CDI hook work directory removal failed; a leftover directory may remain\"}"
+        ]
+    );
+    assert!(work.join("c1").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// REPAIR-5: 2 つのログの待ちは共有され、独立に待つ場合（2 倍）より短く済む。
 #[test]
 fn repair5_2964_force_delete_shares_wait_between_both_logs() {

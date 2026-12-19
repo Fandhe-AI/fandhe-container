@@ -368,7 +368,7 @@ impl<W: Write + Send + 'static> Write for BoundedWriter<W> {
 ///
 /// stderr の読み手が止まっても回収・監視を止めないよう、[`crate::stderr_sink`] の専用スレッドへ渡すだけで待たない
 /// （キューが満杯なら捨てる。REPAIR-5）。
-fn log_event(event: &'static str, code: Option<ErrorCode>) {
+pub(crate) fn log_event(event: &'static str, code: Option<ErrorCode>) {
     let _ = crate::stderr_sink::stderr().emit(event_line(event, code, None).into_bytes());
 }
 
@@ -1372,10 +1372,17 @@ where
     spawned.is_ok() && rx.recv_timeout(limit).unwrap_or(false)
 }
 
+/// 後始末が CDI の hook の作業ディレクトリの削除にかける上限（CDI は Linux だけ。GPU-2）。
+#[cfg(target_os = "linux")]
+const HOOK_DIR_REMOVE_LIMIT: Duration =
+    fandhe_container_gpu::cdi_apply::hooks::CDI_HOOK_DIR_REMOVE_LIMIT;
+#[cfg(not(target_os = "linux"))]
+const HOOK_DIR_REMOVE_LIMIT: Duration = Duration::ZERO;
+
 /// 失敗後の後始末（遅れた書き込みの完了待ち・修復・確認・terminate・cgroup の削除）を期限つきで行う上限。
 ///
-/// 内側の待ち（`wait_settled`・`recover_after_timeout`・`settle_failed_start`・`terminate_retrying`・kill-all）の各上限の
-/// 合計に余裕を足す。超えたら確かめられない扱いにし、cgroup を残して失敗終了する（REPAIR-5）。
+/// 内側の待ち（`wait_settled`・`recover_after_timeout`・`settle_failed_start`・`terminate_retrying`・kill-all・
+/// hook の作業ディレクトリの削除）の各上限の合計に余裕を足す。超えたら確かめられない扱いにし、cgroup を残して失敗終了する（REPAIR-5）。
 fn after_failure_limit(timeouts: &StartTimeouts) -> Duration {
     let step = timeouts
         .terminate()
@@ -1384,6 +1391,7 @@ fn after_failure_limit(timeouts: &StartTimeouts) -> Duration {
     crate::start_contract::result_deadline(timeouts)
         .saturating_add(step.saturating_mul(3))
         .saturating_add(crate::pid_share::KILL_ALL_LIMIT)
+        .saturating_add(HOOK_DIR_REMOVE_LIMIT)
 }
 
 /// `start` の失敗の後始末の最後の段。`settled`（予約の解放と init の回収）を確かめられたときだけ `release` で cgroup を消す。
@@ -5422,6 +5430,91 @@ mod linux {
             assert!(!scratch.join("a").exists());
             assert_eq!(count("b"), 1);
             other.remove().unwrap();
+        }
+
+        /// GPU-2・SEC-1・CORE-3・#5598: cgroup の削除が失敗したら hook の場所に触れず（hook の子が居るかもしれない）、
+        /// 消せた後にだけ消す。cgroup のルートは環境変数で偽ツリーへ差し替えるため、この試験だけを子で再実行する。
+        #[test]
+        fn gpu2_core3_5598_release_keeps_the_hook_dir_until_the_cgroup_is_gone() {
+            use fandhe_container_gpu::cdi_apply::hooks::open_hook_work_dir;
+            const NAME: &str =
+                "gpu2_core3_5598_release_keeps_the_hook_dir_until_the_cgroup_is_gone";
+            const ROOT_ENV: &str = "FANDHE_CONTAINER_TEST_CGROUP_ROOT";
+            let Some(root) = std::env::var_os(ROOT_ENV) else {
+                let scratch = crate::test_root::test_root("sup", "hookcg");
+                let path = module_path!().split_once("::").unwrap().1;
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", &format!("{path}::{NAME}"), "--test-threads=1"])
+                    .env(ROOT_ENV, scratch.as_os_str())
+                    .env("FANDHE_CONTAINER_TEST_CGROUP_SELF", "/test.scope");
+                // 期限を超えたら子をグループごと止めて回収し、`Err` で試験を失敗にする（REPAIR-5）。
+                let out = crate::reap::output_within(&mut cmd, Duration::from_secs(30)).unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && text.contains("1 passed"),
+                    "{text} {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return;
+            };
+            let root = std::path::PathBuf::from(root);
+            let scope = root.join("test.scope");
+            std::fs::create_dir(&scope).unwrap();
+            for (file, body) in [
+                ("cgroup.procs", ""),
+                ("cgroup.subtree_control", ""),
+                ("cgroup.controllers", ""),
+                ("cgroup.type", "domain\n"),
+            ] {
+                std::fs::write(scope.join(file), body).unwrap();
+            }
+            let name =
+                fandhe_container_core::cgroups::CgroupName::new(&ContainerId::new("a").unwrap())
+                    .unwrap();
+            let child = scope.join(name.as_str());
+            std::fs::create_dir(&child).unwrap();
+            // 普通のディレクトリは、ファイルがあれば `rmdir` が失敗する。
+            std::fs::write(child.join("busy"), "").unwrap();
+            let delegated = DelegatedCgroup::detect().unwrap();
+            let cgroup = Arc::new(delegated.open_child(&name).unwrap().unwrap());
+
+            let work = root.join("hooks");
+            std::fs::create_dir(&work).unwrap();
+            std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+            let own = open_hook_work_dir(&work).unwrap().create_owned("a");
+            let mut deps = ProductionStartDeps::new(root.clone());
+            deps.cdi_hook_dir = Some(Arc::new(own.unwrap()));
+            deps.cgroup = Some(HeldCgroup {
+                delegated,
+                cgroup,
+                applied_resources: None,
+            });
+            let leaves = || std::fs::read_dir(work.join("a")).map_or(0, Iterator::count);
+
+            let err = deps.release_cgroup().unwrap_err();
+            assert_eq!(err.message(), "failed to remove the container cgroup");
+            assert!(child.exists());
+            assert_eq!(leaves(), 1);
+
+            std::fs::remove_file(child.join("busy")).unwrap();
+            assert_eq!(deps.release_cgroup(), Ok(()));
+            assert!(!child.exists());
+            assert!(!work.join("a").exists());
+        }
+
+        /// GPU-2・REPAIR-5・#5598: 後始末の期限は、内側の待ちの上限の合計に hook の作業ディレクトリの削除の上限を含む。
+        #[test]
+        fn gpu2_repair5_5598_after_failure_limit_covers_the_hook_dir_removal() {
+            let t = StartTimeouts::default();
+            let step = t.terminate() + t.confirm() + LAUNCHER_REPLY_GRACE * 2;
+            let without_hooks = crate::start_contract::result_deadline(&t)
+                + step * 3
+                + crate::pid_share::KILL_ALL_LIMIT;
+            assert_eq!(
+                after_failure_limit(&t) - without_hooks,
+                fandhe_container_gpu::cdi_apply::hooks::CDI_HOOK_DIR_REMOVE_LIMIT
+            );
         }
 
         /// SEC-4・#2027: 確実な層の記録先を作れなければ `FailedPrecondition` の固定文言で起動を拒否し、作れていれば

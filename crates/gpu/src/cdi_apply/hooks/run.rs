@@ -380,10 +380,11 @@ struct Bundle<'a> {
 const REMOVE_MAX_DEPTH: usize = 16;
 /// 1 回の削除で扱う最大のエントリ数。残存した孫プロセスがエントリを作り続けても削除が終わるようにする。
 const REMOVE_MAX_ENTRIES: usize = 20_000;
-/// 1 回の削除の期限。
-const REMOVE_DEADLINE: Duration = Duration::from_secs(3);
+/// [`CdiHookOwnedDir::remove`]・[`CdiHookWorkDir::remove_owner`] が 1 回の削除にかける時間の上限（REPAIR-5）。
+/// 期限を持つ呼び出し側は、自分の期限にこれを足す。
+pub const CDI_HOOK_DIR_REMOVE_LIMIT: Duration = Duration::from_secs(3);
 
-/// [`CdiHookWorkDir::create_owned`] が、並んで消された所有者のディレクトリを作り直す回数の上限（REPAIR-5）。
+/// [`CdiHookWorkDir::create_owned`] が、所有者のディレクトリを並んで消されたとき・一意名が既にあるときにやり直す回数の上限（REPAIR-5）。
 const OWNED_DIR_ATTEMPTS: u32 = 8;
 
 /// 作業ディレクトリの下に作った、1 回の起動だけが使う場所 `<owner>/<一意名>`（GPU-2・SEC-1）。
@@ -427,11 +428,26 @@ impl CdiHookOwnedDir {
 }
 
 impl CdiHookWorkDir {
-    /// `<owner>/<一意名>` を 0700 で作る。一意名は排他作成で、既にある物は使わない。
+    /// `<owner>/<一意名>` を 0700 で作る。一意名は排他作成で、既にある物は使わず消さず、別の名前で有限回やり直す。
     ///
     /// - `owner` が 1 要素でない名前（空・`.`・`..`・`/` 入り）なら、何も開かずに `Internal` で断る
     /// - エラー: `owner` が自分所有・0700 相当のディレクトリでなければ `PermissionDenied`
     pub fn create_owned(&self, owner: &str) -> Result<CdiHookOwnedDir, CdiApplyError> {
+        self.create_owned_with(owner, || {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("{}-{seq}-{nanos}", std::process::id())
+        })
+    }
+
+    /// [`Self::create_owned`] の本体。`leaf` は試すたびに呼び、別の名前を返すこと。
+    fn create_owned_with(
+        &self,
+        owner: &str,
+        mut leaf: impl FnMut() -> String,
+    ) -> Result<CdiHookOwnedDir, CdiApplyError> {
         let failed = || e(Code::Internal, "failed to create the hook work directory");
         let untrusted = || {
             e(
@@ -439,19 +455,9 @@ impl CdiHookWorkDir {
                 "hook work directory is not a private directory",
             )
         };
-        let owner_name = CString::new(owner).map_err(|_| failed())?;
-        sys::check_single_component(&owner_name).map_err(|_| failed())?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let leaf = format!(
-            "{}-{}-{nanos}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = self.path.join(owner).join(&leaf);
-        let owner = owner_name;
-        let name = CString::new(leaf).map_err(|_| failed())?;
+        let owner_path = self.path.join(owner);
+        let owner = CString::new(owner).map_err(|_| failed())?;
+        sys::check_single_component(&owner).map_err(|_| failed())?;
         let base = self.fd.try_clone().map_err(|_| failed())?;
         for _ in 0..OWNED_DIR_ATTEMPTS {
             match sys::mkdir_at(base.as_fd(), &owner, 0o700) {
@@ -463,9 +469,17 @@ impl CdiHookWorkDir {
                 Err(err) if kind(&err) == ErrorKind::NotFound => continue,
                 opened => opened.map_err(|_| untrusted())?,
             };
+            let leaf = leaf();
+            let path = owner_path.join(&leaf);
+            let name = CString::new(leaf).map_err(|_| failed())?;
             match sys::mkdir_at(parent.as_fd(), &name, 0o700) {
                 Ok(()) => {}
-                Err(err) if kind(&err) == ErrorKind::NotFound => continue,
+                // 既にある名前は別の起動の物かもしれない。触らずに次の名前を試す。
+                Err(err)
+                    if matches!(kind(&err), ErrorKind::NotFound | ErrorKind::AlreadyExists) =>
+                {
+                    continue;
+                }
                 Err(_) => return Err(failed()),
             }
             let fd = open_private_dir_at(&parent, &name).map_err(|_| {
@@ -555,7 +569,7 @@ struct RemoveBudget {
 impl RemoveBudget {
     fn new() -> Self {
         Self {
-            deadline: Instant::now() + REMOVE_DEADLINE,
+            deadline: Instant::now() + CDI_HOOK_DIR_REMOVE_LIMIT,
             left: Self::entry_limit(),
         }
     }
@@ -1923,6 +1937,39 @@ mod tests {
         assert!(!t.work().join("c1").exists());
         assert_eq!(fs::read_dir(&other.dir().path).unwrap().count(), 1);
         assert_eq!(fs::read(outside.join("keep")).unwrap(), b"x");
+    }
+
+    /// GPU-2・SEC-1・REPAIR-5・#5598: 一意名が既にあれば、その場所を消さず使い回さず、別の名前で 8 回まで試す。
+    /// 名前の衝突でない失敗はやり直さない。
+    #[test]
+    fn gpu2_sec1_5598_create_owned_retries_only_taken_names() {
+        let t = Tmp::new("taken");
+        let base = CdiHookWorkDir::open(&t.work()).unwrap();
+        let taken = base.create_owned_with("c1", || "taken".into()).unwrap();
+        fs::write(taken.dir().path.join("keep"), "x").unwrap();
+
+        let mut names = ["taken", "taken", "fresh"].into_iter();
+        let own = base
+            .create_owned_with("c1", || names.next().unwrap().into())
+            .unwrap();
+        assert_eq!(own.dir().path, t.work().join("c1/fresh"));
+        assert_eq!(fs::read_dir(&own.dir().path).unwrap().count(), 0);
+
+        // 255 バイトを超える名前は、mkdir が ENAMETOOLONG で失敗する。
+        for (leaf, calls) in [("taken".to_owned(), 8), ("x".repeat(300), 1)] {
+            let mut n = 0;
+            let err = base
+                .create_owned_with("c1", || {
+                    n += 1;
+                    leaf.clone()
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), Code::Internal);
+            assert_eq!(err.message(), "failed to create the hook work directory");
+            assert_eq!(n, calls);
+        }
+        assert_eq!(fs::read(t.work().join("c1/taken/keep")).unwrap(), b"x");
+        assert_eq!(fs::read_dir(t.work().join("c1")).unwrap().count(), 2);
     }
 
     /// GPU-2・SEC-1・#5581: delete の消し方は所有者の場所を丸ごと消し、別の所有者には触れない。所有者の名前が symlink・

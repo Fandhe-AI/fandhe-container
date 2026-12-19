@@ -403,6 +403,23 @@ pub const OPTIONS_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// ID 単位のロックの取得を待つ上限(`OPTIONS_REMOVE_TIMEOUT` より短くする)。
 pub const OPTIONS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// [`remove_stale_bounded`] が hook の作業ディレクトリだけ消せなかったときの `message`（文書は消えている）。
+const HOOK_DIR_LEFT: &str =
+    "CDI hook work directory removal failed; a leftover directory may remain";
+/// [`remove_stale_bounded`] が文書と hook の作業ディレクトリの両方を消せなかったときの `message`。
+const OPTIONS_AND_HOOK_DIR_LEFT: &str = "container options file and CDI hook work directory removal failed; a leftover file and directory may remain";
+
+/// [`remove_stale_bounded`] の失敗を知らせる警告行の `message`（固定文言。パス・ID・errno を含めない。ERR-1）。
+///
+/// CLI の delete と plugin-cri が共有する。期限切れ・枠の満杯・ロック待ちの失敗・文書だけの失敗では、hook の場所を
+/// 確かめていないか区別できないため、どちらが残ったとも言い切らない文言を返す。
+pub fn stale_removal_warning_message(e: &TraitError) -> &'static str {
+    [HOOK_DIR_LEFT, OPTIONS_AND_HOOK_DIR_LEFT]
+        .into_iter()
+        .find(|m| *m == e.message())
+        .unwrap_or("container options file or CDI hook work directory removal failed; a leftover may remain")
+}
+
 /// 状態の記録が無い ID の文書(残骸)を、ID 単位のロックの下で `guard` を確かめてから消す(期限つき。SUP-12・REPAIR-5)。
 ///
 /// 同じ ID の CDI の hook の作業ディレクトリ(`@cdi-hooks/<id>`。GPU-2)も、同じロックと `guard` の下で消す。
@@ -462,9 +479,14 @@ pub fn remove_stale_bounded(
             #[cfg(target_os = "linux")]
             let hooks_removed = crate::cdi_start::remove_hook_work_dirs(&root, &id);
             #[cfg(not(target_os = "linux"))]
-            let hooks_removed = Ok(());
+            let hooks_removed: Result<(), TraitError> = Ok(());
             lock.remove_lock_file();
-            options_removed.and(hooks_removed)
+            // 何が残ったかを警告から読めるよう、hook の場所の失敗は `message` で分ける（`stale_removal_warning_message`）。
+            match (options_removed, hooks_removed) {
+                (options, Ok(())) => options,
+                (Ok(()), Err(hooks)) => Err(err(hooks.code(), HOOK_DIR_LEFT)),
+                (Err(options), Err(_)) => Err(err(options.code(), OPTIONS_AND_HOOK_DIR_LEFT)),
+            }
         },
         timeout,
     )
@@ -535,9 +557,20 @@ pub struct PreparedOptions {
     id: ContainerId,
     /// 書かなかった(文書が空)ときは `None`。
     written: Option<WrittenOptions>,
+    /// 前の hook の作業ディレクトリ(`@cdi-hooks/<id>`)を消せなかったときの分類(GPU-2)。
+    hook_dir_left: Option<ErrorCode>,
 }
 
 impl PreparedOptions {
+    /// 前の hook の作業ディレクトリを消せなかったことを、分類だけの 1 行で stderr へ出す(消せていれば何もしない。GPU-2・ERR-1)。
+    ///
+    /// 行の出口は専用スレッドを作るので、単一スレッドを要する処理(CLI の core の create の監査。SEC-4)の後に呼ぶ。
+    pub fn report_hook_dir_left(&self) {
+        if let Some(code) = self.hook_dir_left {
+            crate::start_entry::log_event("cdi_hook_dir_removal_failed", Some(code));
+        }
+    }
+
     /// create の失敗時の巻き戻し。自分が書いた inode だけを消し(差し替わった文書は残す)、ロックファイルも消す。
     ///
     /// 文書の I/O は止まりうるので、呼び出し側が期限つきの作業スレッドで包む(REPAIR-5)。
@@ -584,9 +617,14 @@ pub fn prepare_create(
         ));
     }
     remove(root, id)?;
-    // delete が消し損ねた hook の作業ディレクトリの再試行。start は毎回別の場所を作るため、消せなくても create は続ける。
+    // delete が消し損ねた hook の作業ディレクトリの再試行。start は毎回別の場所を作るため、消せなくても create は続け、
+    // 呼び出し側が `report_hook_dir_left` で知らせる。
     #[cfg(target_os = "linux")]
-    let _ = crate::cdi_start::remove_hook_work_dirs(root, id);
+    let hook_dir_left = crate::cdi_start::remove_hook_work_dirs(root, id)
+        .err()
+        .map(|e| e.code());
+    #[cfg(not(target_os = "linux"))]
+    let hook_dir_left = None;
     let written = if doc.is_empty() {
         None
     } else {
@@ -597,6 +635,7 @@ pub fn prepare_create(
         root: root.to_path_buf(),
         id: id.clone(),
         written,
+        hook_dir_left,
     })
 }
 
@@ -942,17 +981,37 @@ mod tests {
             .expect("chmod");
         let err = remove("c10", true).expect_err("untrusted");
         assert_eq!(err.code(), ErrorCode::Internal);
+        assert_eq!(
+            stale_removal_warning_message(&err),
+            "CDI hook work directory removal failed; a leftover directory may remain"
+        );
         assert!(work.join("c10").exists());
         assert!(!options_path(&root, &id("c10")).exists());
+
+        // 文書も消せない（同じ名前のディレクトリ）なら、両方が残ったと分かる。
+        std::fs::create_dir(options_path(&root, &id("c10"))).expect("mkdir");
+        let err = remove("c10", true).expect_err("both");
+        assert_eq!(
+            stale_removal_warning_message(&err),
+            "container options file and CDI hook work directory removal failed; a leftover file and directory may remain"
+        );
+        std::fs::remove_dir(options_path(&root, &id("c10"))).expect("rmdir");
+        // どちらが残ったか確かめていない失敗は、言い切らない。
+        assert_eq!(
+            stale_removal_warning_message(&TraitError::new(ErrorCode::Timeout, "x")),
+            "container options file or CDI hook work directory removal failed; a leftover may remain"
+        );
 
         // 消し損ねた場所は、create を失敗させず、消せるようになった後の同じ ID の create が消す。
         let empty = ContainerOptionsDocument::default();
         let prepare = || prepare_create(&root, &id("c10"), &empty, || true, Duration::from_secs(2));
-        drop(prepare().expect("create with an untrusted leftover"));
+        let prepared = prepare().expect("create with an untrusted leftover");
+        assert_eq!(prepared.hook_dir_left, Some(ErrorCode::Internal));
+        drop(prepared);
         assert!(work.join("c10").exists());
         std::fs::set_permissions(work.join("c10"), std::fs::Permissions::from_mode(0o700))
             .expect("chmod");
-        drop(prepare().expect("create"));
+        assert_eq!(prepare().expect("create").hook_dir_left, None);
         assert!(!work.join("c10").exists());
     }
 

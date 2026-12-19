@@ -1199,16 +1199,21 @@ impl LogStage {
 /// `delete` の後の起動オプション文書の掃除に失敗した旨の構造化ログ 1 行（#2760・SUP-12・REPAIR-4）。
 ///
 /// `CleanupTarget`（plugin 境界の型）には語彙を足さないため、`target` はこの module の固定文字列 `container_options` を使う。
+/// 同じ掃除が消す CDI の hook の作業ディレクトリ（GPU-2）が残ったことは、`target` でなく `message` の固定文言で示す。
 /// 値は `ContainerId`・`ErrorCode::as_str` の固定語彙だけで、パス・errno・文書の中身（env の値）を含めない（ERR-1・ERR-2）。
 fn options_cleanup_warning_line(id: &ContainerId, failure: OptionsCleanupFailure) -> String {
     // 全体の期限を使い切って試さなかった段は、文書が実在したか確かめていない。警告行だけを見た読み手が「文書が残った」と
     // 誤読しないよう `existence` で示す（`reason` の語彙は増やさない。REPAIR-4）。
-    let (code, existence) = match failure {
-        OptionsCleanupFailure::Skipped => (ErrorCode::Timeout, ",\"existence\":\"unverified\""),
-        OptionsCleanupFailure::Failed(code) => (code, ""),
+    let (code, existence, message) = match failure {
+        OptionsCleanupFailure::Skipped => (
+            ErrorCode::Timeout,
+            ",\"existence\":\"unverified\"",
+            "cleanup after delete left resources behind",
+        ),
+        OptionsCleanupFailure::Failed { code, message } => (code, "", message),
     };
     format!(
-        "{{\"level\":\"warn\",\"event\":\"container_delete_cleanup\",\"id\":\"{}\",\"target\":\"container_options\",\"code\":\"{}\"{existence},\"message\":\"cleanup after delete left resources behind\"}}",
+        "{{\"level\":\"warn\",\"event\":\"container_delete_cleanup\",\"id\":\"{}\",\"target\":\"container_options\",\"code\":\"{}\"{existence},\"message\":\"{message}\"}}",
         id.as_str(),
         code.as_str()
     )
@@ -1219,8 +1224,11 @@ fn options_cleanup_warning_line(id: &ContainerId, failure: OptionsCleanupFailure
 enum OptionsCleanupFailure {
     /// 全体の期限を使い切り、文書の存在を確かめずに試さなかった（コードは `Timeout` 固定）。
     Skipped,
-    /// 試して失敗した。
-    Failed(ErrorCode),
+    /// 試して失敗した。`message` は何が残ったかの固定文言（`store::stale_removal_warning_message`）。
+    Failed {
+        code: ErrorCode,
+        message: &'static str,
+    },
 }
 
 /// `create` の拒否の記録先を包み、記録の失敗を固定語彙の 1 行で stderr へ残す（結果は内側のまま返す。#2594）。
@@ -1844,7 +1852,10 @@ impl CoreLifecycleRuntime {
                 Err(if skipped {
                     OptionsCleanupFailure::Skipped
                 } else {
-                    OptionsCleanupFailure::Failed(e.code())
+                    OptionsCleanupFailure::Failed {
+                        code: e.code(),
+                        message: options_store::stale_removal_warning_message(&e),
+                    }
                 })
             }
         }
@@ -1915,7 +1926,7 @@ impl CoreLifecycleRuntime {
                 (self.cleanup_warn)(options_cleanup_warning_line(id, f));
                 match f {
                     OptionsCleanupFailure::Skipped => LeftoverStage::Skipped,
-                    OptionsCleanupFailure::Failed(code) => LeftoverStage::Kept(code),
+                    OptionsCleanupFailure::Failed { code, .. } => LeftoverStage::Kept(code),
                 }
             }
         };
@@ -3176,8 +3187,14 @@ mod tests {
                 .contains("reason")
         );
         assert_eq!(
-            options_cleanup_warning_line(&id, OptionsCleanupFailure::Failed(ErrorCode::Timeout)),
-            "{\"level\":\"warn\",\"event\":\"container_delete_cleanup\",\"id\":\"c1\",\"target\":\"container_options\",\"code\":\"TIMEOUT\",\"message\":\"cleanup after delete left resources behind\"}"
+            options_cleanup_warning_line(
+                &id,
+                OptionsCleanupFailure::Failed {
+                    code: ErrorCode::Timeout,
+                    message: "fixed"
+                }
+            ),
+            "{\"level\":\"warn\",\"event\":\"container_delete_cleanup\",\"id\":\"c1\",\"target\":\"container_options\",\"code\":\"TIMEOUT\",\"message\":\"fixed\"}"
         );
         // 試さなかった段（期限切れ）だけ `existence` を足す。試して失敗した行はそのまま。
         assert_eq!(
@@ -3258,9 +3275,12 @@ mod tests {
         assert_eq!(
             options_cleanup_warning_line(
                 &id,
-                OptionsCleanupFailure::Failed(ErrorCode::ResourceExhausted)
+                OptionsCleanupFailure::Failed {
+                    code: ErrorCode::ResourceExhausted,
+                    message: "fixed"
+                }
             ),
-            "{\"level\":\"warn\",\"event\":\"container_delete_cleanup\",\"id\":\"c1\",\"target\":\"container_options\",\"code\":\"RESOURCE_EXHAUSTED\",\"message\":\"cleanup after delete left resources behind\"}"
+            "{\"level\":\"warn\",\"event\":\"container_delete_cleanup\",\"id\":\"c1\",\"target\":\"container_options\",\"code\":\"RESOURCE_EXHAUSTED\",\"message\":\"fixed\"}"
         );
     }
 

@@ -10,7 +10,7 @@
 //! - 呼び出し元: start の `ProductionStartDeps`（起動オプション文書の `cdi-device` の名前を解決し、cgroup の計画と
 //!   launcher の起動オプションへ載せる）と、create の書き手（plugin-cri。[`CdiStartPlan::env`] を記録する）
 //! - hooks は検証して計画に持ち、start が実行ファイルの信頼を検査して、init の pivot 前の段で走らせる
-//!   （[`CdiStartPlan::pre_pivot_hook`]）。`additionalGids`・`intelRdt` は `Unimplemented`（黙って落とさない）
+//!   （[`CdiStartPlan::open_pre_pivot_hook`]）。`additionalGids`・`intelRdt` は `Unimplemented`（黙って落とさない）
 //!
 //! エラーの `message` は gpu・core の固定文言のままで、名前・パス・env の値を含まない（CRI へ返しうる。A09）。
 
@@ -59,8 +59,8 @@ pub const CDI_SPEC_READ_OP: &str = "supervisor.cdi_spec_read";
 /// 衝突しない）。中は `<id>/<起動ごとの一意名>` で、並んで動く別のコンテナ・別の起動とは分かれる。
 pub const CDI_HOOK_WORK_DIR_NAME: &str = "@cdi-hooks";
 
-/// 開いた hook の処理と、その起動専用の作業ディレクトリ。
-pub(crate) type OpenedPrePivotHook = (Arc<dyn PrePivotHook>, Arc<CdiHookOwnedDir>);
+/// 開いた hook の処理と、その起動専用の作業ディレクトリ（[`CdiStartPlan::open_pre_pivot_hook`] の戻り値）。
+pub type OpenedPrePivotHook = (Arc<dyn PrePivotHook>, Arc<CdiHookOwnedDir>);
 
 /// 解決済みの CDI 要求を、起動の各段が受け取る core の型にしたもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,7 +212,8 @@ impl CdiStartPlan {
     ///
     /// - 前提: [`Self::open_hook_executables`] と同じ（ホストの資格情報で、user namespace に入る前）。実行ファイルと
     ///   作業ディレクトリ（`state_root` 直下の [`CDI_HOOK_WORK_DIR_NAME`] の下に、この呼び出し専用の 0700 で作る）を検査した fd で持つ
-    /// - 戻り値: hook が無ければ `None`
+    /// - 戻り値: 処理と、この呼び出し専用の作業ディレクトリ。hook が無ければ `None`
+    /// - 後始末: 起動が失敗したら、呼び出し側が [`CdiHookOwnedDir::remove`] で消す（`Drop` では消えない）
     /// - エラー: 検査の失敗は [`Self::open_hook_executables`] と gpu の分類（固定文言。A09）
     /// - 時間: 待ちは二重に有限（REPAIR-5）。hook 1 件の期限は gpu が持ち（spec の `timeout`。省略時は
     ///   `CDI_HOOK_DEFAULT_TIMEOUT_SECS` の 30 秒）、過ぎると gpu がその hook を kill して `Timeout` を返す。launch 全体の期限
@@ -225,19 +226,7 @@ impl CdiStartPlan {
     /// - 計測: 終わった hook の成否・分類・所要時間を `report` へ渡す（REPAIR-4）。launcher にも同じ `report` を渡すと、supervisor が
     ///   start は `start_metrics`、再 launch は `restart_metrics` の行の op `pre_pivot_hook` に出す。launch の期限で init ごと止めた
     ///   hook の分は出ない（start の行には `supervisor.start` の失敗が残る）
-    pub fn pre_pivot_hook(
-        &self,
-        id: &ContainerId,
-        state_root: &Path,
-        audit: Option<(&ContainerId, &dyn AuditSink)>,
-        report: &Arc<PrePivotReport>,
-    ) -> Result<Option<Arc<dyn PrePivotHook>>, TraitError> {
-        let opened = self.open_pre_pivot_hook(id, state_root, audit, report)?;
-        Ok(opened.map(|(hook, _)| hook))
-    }
-
-    /// [`Self::pre_pivot_hook`] に、起動が失敗したとき [`CdiHookOwnedDir::remove`] で消す作業ディレクトリを添えて返す。
-    pub(crate) fn open_pre_pivot_hook(
+    pub fn open_pre_pivot_hook(
         &self,
         id: &ContainerId,
         state_root: &Path,
@@ -464,7 +453,7 @@ impl PrePivotHook for CdiHookRunner {
             .ok_or_else(|| TraitError::new(ErrorCode::Internal, "failed to read the host pid"))?;
         let state = CdiHookState::new(&self.id, pid).map_err(apply_error)?;
         // この待ちは無期限ではない: hook ごとに gpu の期限（`CDI_HOOK_DEFAULT_TIMEOUT_SECS` か spec の `timeout`）で kill して戻り、
-        // 全体は launch の期限（`StartTimeouts::launch`）で親が init を kill する（`CdiStartPlan::pre_pivot_hook` の「時間」）。
+        // 全体は launch の期限（`StartTimeouts::launch`）で親が init を kill する（`CdiStartPlan::open_pre_pivot_hook` の「時間」）。
         run_create_container_hooks_with_recorder(
             &stage,
             &self.hooks,

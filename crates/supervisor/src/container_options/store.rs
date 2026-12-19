@@ -692,7 +692,7 @@ pub fn launch_env_for(
 }
 
 /// 採用した文書の env 上書きを `cdi-env` → `env` の順に並べる([`launch_env_for`] の合成部分)。
-fn launch_env_of(doc: &ContainerOptionsDocument) -> Vec<String> {
+pub(crate) fn launch_env_of(doc: &ContainerOptionsDocument) -> Vec<String> {
     doc.cdi_env().iter().chain(doc.env()).cloned().collect()
 }
 

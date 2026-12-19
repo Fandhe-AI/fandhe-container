@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::traits::{CreateRequest, ErrorCode, TraitError};
-use fandhe_container_cri::adapter::CRI_CDI_DEVICES_ANNOTATION;
+use fandhe_container_cri::adapter::{CRI_CDI_DEVICES_ANNOTATION, CRI_IMAGE_ID_ANNOTATION};
 use fandhe_container_supervisor::cdi_start::CdiStartPlan;
 use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
 use fandhe_container_supervisor::container_options::store::{
@@ -49,6 +49,24 @@ pub(crate) fn prepare(
     let env = CdiStartPlan::resolve_with_recorder(&refs, recorder)?.env();
     let doc = ContainerOptionsDocument::default().with_cdi(names, env)?;
     write(root, req, &doc, id_absent, deadline).map(Some)
+}
+
+/// 世代（`bind_generation` が足す乱数 16 バイトの hex）の長さ。
+const GENERATION_VALUE_BYTES: usize = 32;
+
+/// 本番の create が `cdi-devices` のほかに必ず足す注釈（image-id・世代・image-root）の合計バイト数（GPU-2・CRI-2・#5570）。
+///
+/// core の `Annotations` と同じくキーと値の長さの和。`images_root` は `attach_image_root` と同じ正規パスで数え、正規化
+/// できなければ値の分を引かない（少なく見積もる。通る要求を入口で拒否せず、超過は create が従来どおり拒否する）。
+pub(crate) fn annotation_reserve(images_root: &Path) -> usize {
+    let root_len = std::fs::canonicalize(images_root).map_or(0, |p| p.as_os_str().len());
+    CRI_IMAGE_ID_ANNOTATION.len()
+        + "sha256:".len()
+        + 64
+        + options_store::GENERATION_ANNOTATION.len()
+        + GENERATION_VALUE_BYTES
+        + crate::image_refs::IMAGE_ROOT_ANNOTATION.len()
+        + root_len
 }
 
 /// 世代を足して文書を書く（[`prepare`] の解決の後半）。
@@ -200,6 +218,37 @@ mod tests {
         );
         let e = prepare(None, &recorder, &annotated, || true, deadline).unwrap_err();
         assert_eq!(e.code(), ErrorCode::Unimplemented);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// [`annotation_reserve`] が、実際に世代と image-root を足した要求の合計と一致する（上限ちょうどは両方を足せ、
+    /// 1 バイト超えは足せない。GPU-2・CRI-2・#5570）。
+    #[test]
+    fn gpu2_cri2_5570_annotation_reserve_matches_what_create_adds() {
+        use fandhe_container_core::traits::{ANNOTATIONS_MAX_TOTAL_BYTES, Annotations};
+        let root = tmp();
+        let images = fandhe_container_oci::image_management::ImageStore::open(&root).unwrap();
+        let doc = ContainerOptionsDocument::default()
+            .with_cdi(vec!["v/c=d".into()], Vec::new())
+            .unwrap();
+        let room = ANNOTATIONS_MAX_TOTAL_BYTES
+            - CRI_CDI_DEVICES_ANNOTATION.len()
+            - annotation_reserve(&root);
+        let attach = |joined: usize| {
+            let annotations = Annotations::new([
+                (
+                    CRI_IMAGE_ID_ANNOTATION.to_owned(),
+                    format!("sha256:{}", "a".repeat(64)),
+                ),
+                (CRI_CDI_DEVICES_ANNOTATION.to_owned(), "d".repeat(joined)),
+            ])?;
+            let (bound, _) =
+                options_store::bind_generation(&req(&root).with_annotations(annotations), &doc)?;
+            crate::image_refs::attach_image_root(&bound, &images)
+        };
+        assert_eq!(attach(room).unwrap().annotations().len(), 4);
+        let e = attach(room + 1).unwrap_err();
+        assert_eq!(e.message(), "annotations are too large");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

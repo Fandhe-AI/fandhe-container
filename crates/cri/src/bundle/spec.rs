@@ -39,8 +39,8 @@ use fandhe_container_core::path_masks::normalize_container_path;
 use fandhe_container_core::sysctl::{
     SYSCTL_MAX_ENTRIES, SysctlError, SysctlKey, SysctlNamespace, SysctlValue,
 };
-use fandhe_container_core::traits::ContainerLogPath;
 use fandhe_container_core::traits::ErrorCode;
+use fandhe_container_core::traits::{ANNOTATIONS_MAX_TOTAL_BYTES, ContainerLogPath};
 
 use super::resolv_conf;
 use crate::adapter::{
@@ -685,6 +685,29 @@ fn check_cdi_devices(devices: &[CdiDevice]) -> Result<(), CriError> {
         if !shaped || !chars_ok || name.len() > CRI_CDI_DEVICE_NAME_MAX || !seen.insert(name) {
             return Err(invalid("cdi_devices"));
         }
+    }
+    Ok(())
+}
+
+/// `devices` の拒否と `cdi_devices` の検証（GPU-1・GPU-2・CRI-2・SEC-1）。bundle の用意と記録の前に決定的に判定できる分。
+///
+/// `annotation_reserve` は `RuntimeAdapter::with_annotation_reserve` の値。予約注釈に載せた合計が core の上限を超える要求も
+/// `cdi_devices` の `INVALID_ARGUMENT` にする（実行層の `annotations are too large` は利用者の指定していない欄を指すため）。
+pub(crate) fn check_device_requests(
+    container: &ContainerConfig,
+    annotation_reserve: usize,
+) -> Result<(), CriError> {
+    // 受けて値を捨てると、要求したデバイスが黙って無いコンテナが起動するため拒否する（一般デバイスは GPU-9 が検討中）。
+    if !container.devices.is_empty() {
+        return Err(unsupported("devices"));
+    }
+    let devices = &container.cdi_devices;
+    check_cdi_devices(devices)?;
+    // core の `Annotations::new` と同じ数え方（キーと値のバイト数だけ）。値は名前を `,` で連結したもの。
+    let joined = devices.iter().map(|d| d.name.len()).sum::<usize>() + devices.len().max(1) - 1;
+    let total = annotation_reserve.saturating_add(CRI_CDI_DEVICES_ANNOTATION.len() + joined);
+    if !devices.is_empty() && total > ANNOTATIONS_MAX_TOTAL_BYTES {
+        return Err(invalid("cdi_devices"));
     }
     Ok(())
 }
@@ -1553,12 +1576,9 @@ fn build_inner(
     // tty は `process.terminal` へ写し、stdin / stdin_once は OCI に欄が無いため config.json には出さない
     // （記録に残り、StartContainer が `StdinMode` で supervisor へ運ぶ。#4076）。attach 時の整合検査は
     // `runtime_service::attach_impl`（D7。#4078）が担う。
-    // devices は拒否する。受けて値を捨てると、要求したデバイスが黙って無いコンテナが起動するため（一般デバイスは
-    // GPU-9 が検討中）。cdi_devices は検証して実行層へ予約注釈で渡す。docs/design/cri-devices-cdi.md（CRI-2・GPU-1・GPU-2）。
-    if !container.devices.is_empty() {
-        return Err(unsupported("devices"));
-    }
-    check_cdi_devices(&container.cdi_devices)?;
+    // cdi_devices は検証して実行層へ予約注釈で渡す。docs/design/cri-devices-cdi.md（CRI-2・GPU-1・GPU-2）。ほかの注釈の分を
+    // 引いた合計は CreateContainer の入口が見る（供給元は実行層の足す分を知らないため、ここでは 0）。
+    check_device_requests(container, 0)?;
     check_reserved_annotations(&container.annotations)?;
     // stop_signal は config.json に出さない（OCI の config に欄が無い）。停止時に StopRequest で運ぶため、
     // ここでは値域だけを検証する（未知の値は INVALID_ARGUMENT。CRI-2・#2668）。
@@ -1908,6 +1928,26 @@ mod tests {
             assert_eq!(cdi_err(&[bad]), rejected, "{bad:?}");
         }
         assert_eq!(cdi_err(&["nvidia.com/gpu=0", "nvidia.com/gpu=0"]), rejected);
+    }
+
+    /// 予約注釈に載せた合計（キー・連結した名前・ほかの注釈の分）が core の上限ちょうどは通り、1 バイト超えは拒否する。
+    /// `cdi_devices` が無ければ予約分だけで拒否しない（GPU-2・CRI-2・SEC-1・#5570）。
+    #[test]
+    fn gpu2_cri2_5570_check_device_requests_total_bound() {
+        let container = |names: &[&str]| ContainerConfig {
+            cdi_devices: cdi(names),
+            ..Default::default()
+        };
+        // 連結した値は "v/c=a,v/c=b" の 11 バイト。
+        let two = container(&["v/c=a", "v/c=b"]);
+        let room = ANNOTATIONS_MAX_TOTAL_BYTES - CRI_CDI_DEVICES_ANNOTATION.len() - 11;
+        assert!(check_device_requests(&two, room).is_ok());
+        for reserve in [room + 1, usize::MAX] {
+            let e = check_device_requests(&two, reserve).expect_err("over the total");
+            assert_eq!(e.code(), CriErrorCode::InvalidArgument);
+            assert_eq!(e.message(), "cdi_devices is invalid");
+        }
+        assert!(check_device_requests(&container(&[]), usize::MAX).is_ok());
     }
 
     /// 利用者の annotations の予約キーだけを拒否し、似た名前や通常のキーは通す（GPU-2・SEC-1）。

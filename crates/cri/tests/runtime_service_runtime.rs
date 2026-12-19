@@ -2105,25 +2105,20 @@ async fn oci7_cri2_2791_create_passes_resolved_image_id_to_runtime() {
 }
 
 /// GPU-2・CRI-2（#2774）: `cdi_devices` の名前が、実行層への `CreateRequest` の予約 annotation に順のまま `,` で連結して
-/// 届く。指定が無ければ付けない。
+/// 届く。指定が無ければ付けない。イメージの ID とは別の予約 annotation で、両方付く。
 #[tokio::test]
 async fn gpu2_cri2_2774_create_passes_cdi_devices_to_runtime() {
     let h = harness();
+    let image_id = format!("sha256:{}", "a".repeat(64));
+    *h.bundles.report_image.lock().unwrap() = Some(
+        fandhe_container_cri::bundle::ResolvedImage::new(Digest::parse(&image_id).unwrap(), None),
+    );
     let sb = run_sandbox(&h.service).await;
     let mut config = container("a");
     config.cdi_devices = ["vendor.example/gpu=1", "vendor.example/gpu=0"]
         .map(|name| v1::CdiDevice { name: name.into() })
         .to_vec();
-    RuntimeService::create_container(
-        &h.service,
-        Request::new(v1::CreateContainerRequest {
-            pod_sandbox_id: sb.clone(),
-            config: Some(config),
-            sandbox_config: None,
-        }),
-    )
-    .await
-    .expect("create");
+    create_config(&h, &sb, config).await.expect("create");
     create(&h.service, &sb, "b").await.expect("create");
     assert_eq!(
         *h.runtime.create_cdi_devices.lock().unwrap(),
@@ -2131,6 +2126,63 @@ async fn gpu2_cri2_2774_create_passes_cdi_devices_to_runtime() {
             Some("vendor.example/gpu=1,vendor.example/gpu=0".to_owned()),
             None
         ]
+    );
+    assert_eq!(
+        *h.runtime.create_image_ids.lock().unwrap(),
+        vec![Some(image_id.clone()), Some(image_id)]
+    );
+}
+
+async fn create_config(h: &Harness, sb: &str, config: ContainerConfig) -> Result<(), Status> {
+    RuntimeService::create_container(
+        &h.service,
+        Request::new(v1::CreateContainerRequest {
+            pod_sandbox_id: sb.into(),
+            config: Some(config),
+            sandbox_config: None,
+        }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// GPU-2・SEC-1（#5570）: 供給元が検証しなくても、利用者の `annotations` の予約キーは `CreateRequest` に載らない。
+#[tokio::test]
+async fn gpu2_sec1_5570_user_annotations_never_reach_the_create_request() {
+    use fandhe_container_cri::adapter::{CRI_CDI_DEVICES_ANNOTATION, CRI_IMAGE_ID_ANNOTATION};
+    let h = harness();
+    let sb = run_sandbox(&h.service).await;
+    let mut config = container("a");
+    for key in [CRI_CDI_DEVICES_ANNOTATION, CRI_IMAGE_ID_ANNOTATION] {
+        config.annotations.insert(key.into(), "v/c=forged".into());
+    }
+    create_config(&h, &sb, config).await.expect("create");
+    assert_eq!(*h.runtime.create_cdi_devices.lock().unwrap(), vec![None]);
+    assert_eq!(*h.runtime.create_image_ids.lock().unwrap(), vec![None]);
+}
+
+/// GPU-2・SEC-1（#5570）: 公開の adapter も、連結で別の並びに化ける空の名前・`,` を含む名前を実行層を呼ばずに拒否する。
+#[test]
+fn gpu2_sec1_5570_adapter_rejects_unjoinable_cdi_names() {
+    let runtime = Arc::new(FakeRuntime::default());
+    let adapter = RuntimeAdapter::new(Arc::new(Shared(runtime.clone())));
+    let create = |names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        adapter.create_with_image_and_cdi("c1", bundle_root().join("c1"), None, &names)
+    };
+    for bad in [&[""][..], &["v/c=a", ""], &["v/c=a,v/c=b"]] {
+        let e = create(bad).expect_err("must reject");
+        assert_eq!(
+            e.code(),
+            fandhe_container_cri::error::CriErrorCode::InvalidArgument
+        );
+        assert_eq!(e.message(), "cdi_devices is invalid");
+    }
+    assert_eq!(runtime.calls(), Vec::<String>::new());
+    create(&["v/c=a", "v/c=b"]).expect("valid names");
+    assert_eq!(
+        *runtime.create_cdi_devices.lock().unwrap(),
+        vec![Some("v/c=a,v/c=b".to_owned())]
     );
 }
 

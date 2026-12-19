@@ -12,7 +12,9 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
 - cri: `crates/cri/src/bundle/spec.rs` が `devices` の非空を `devices is not supported`（固定文言。値を含めない）の `UNIMPLEMENTED` で拒否する。両方あるときは `devices` の文言になる。
   `cdi_devices` は supervisor の文書と同じ上限（128 件・1 件 256 バイト）・形（`vendor/class=name` の ASCII 図形文字で `,` を含まない）・重複を検証し、
   違反は `cdi_devices is invalid` の `INVALID_ARGUMENT`。名前は予約注釈 `io.fandhe.container.cri.cdi-devices`（`,` 連結）で `CreateRequest` に載せる。
-  注釈の合計の上限（core の 4 KiB）を超える要求は `INVALID_ARGUMENT`。利用者の annotations が予約キーを持てば `annotations is invalid`
+  これらは `CreateContainer` の入口で、記録の書き込みとイメージ展開の前に拒否する（#5570）。注釈の合計の上限（core の 4 KiB）も同じ
+  文言で入口で見る。実行層が足す注釈（image-id・世代・image-root）の分は plugin-cri が `RuntimeAdapter::with_annotation_reserve` で
+  渡して引く（image-root の長さは配置で変わり、cri からは見えない）。利用者の annotations が予約キーを持てば `annotations is invalid`
 - plugin-cri: create が予約注釈の名前を解決し、起動オプション文書へ `cdi-device`・`cdi-env`・世代を書く（`cdi_options.rs`）。
   ID 単位のロックを core の create が終わるまで持ち、失敗したら書いた文書を消す。解決・書き込みに失敗したら core の create に入らない
 - core: `linux.devices` は `UnappliedField::LinuxDevices`、`linux.resources.devices` は `UnappliedField::LinuxResourcesDevices` として create / start が拒否する。`exec/devices.rs` が作るのは OCI 既定の 6 デバイスだけ。`DeviceAllowList`（`cgroups/device.rs`）は封印され、公開の構築は固定表の `oci_default()` だけ（外部入力から major / minor を受ける経路は設計上作らない）

@@ -801,3 +801,37 @@ async fn cri_5_4056_persisted_finished_at_matches_exit_time() {
         .map(|(_, v)| v.clone());
     assert_eq!(finished.as_deref(), Some("4000000000000000000"));
 }
+
+/// GPU-2・CRI-2（#5570）: 注釈の合計の上限（4 KiB）を超える `cdi_devices` は、記録の書き込み・bundle の用意・実行層の
+/// 呼び出しのどれも始めずに拒否する。対照として、収まる要求は記録から始まる。
+#[tokio::test]
+async fn gpu2_cri2_5570_oversized_cdi_devices_start_nothing() {
+    let h = harness();
+    let sandbox = run_sandbox(&h).await;
+    let create = async |count: usize| {
+        let mut config = container_config("c");
+        config.cdi_devices = (0..count)
+            .map(|i| v1::CdiDevice {
+                name: format!("v/c={i:0>252}"),
+            })
+            .collect();
+        RuntimeService::create_container(
+            &h.service,
+            Request::new(v1::CreateContainerRequest {
+                pod_sandbox_id: sandbox.clone(),
+                config: Some(config),
+                sandbox_config: None,
+            }),
+        )
+        .await
+    };
+    let e = create(16).await.expect_err("over the total");
+    assert_eq!(e.code(), Code::InvalidArgument);
+    assert_eq!(e.message(), "cdi_devices is invalid");
+    assert_eq!(events(&h), Vec::<Ev>::new());
+
+    create(15).await.expect("fits");
+    let ev = events(&h);
+    assert!(matches!(ev[0], Ev::CPut { .. }), "{ev:?}");
+    assert_eq!(ev[1..3], [Ev::Prepare, Ev::Create]);
+}

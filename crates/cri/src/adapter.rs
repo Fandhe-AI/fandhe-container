@@ -166,7 +166,8 @@ pub const CRI_IMAGE_ID_ANNOTATION: &str = "io.fandhe.container.cri.image-id";
 /// CRI の `cdi_devices` の完全修飾名を実行層へ渡す `CreateRequest` の annotations の予約キー（GPU-2・CRI-2・#2774）。
 ///
 /// 値は名前を `,` で連結したもの。実行層（plugin-cri）は値を信頼せず、起動オプション文書の上限と形で検証し直す。
-/// 名前の合計は core の annotations の合計の上限（`ANNOTATIONS_MAX_TOTAL_BYTES`）にも収まる必要があり、超えれば `INVALID_ARGUMENT`。
+/// 名前の合計は core の annotations の合計の上限（`ANNOTATIONS_MAX_TOTAL_BYTES`）にも収まる必要があり、超えれば入口で
+/// `INVALID_ARGUMENT`（ほかの注釈の分は [`RuntimeAdapter::with_annotation_reserve`]）。
 /// 利用者の annotations がこのキーを持てば bundle 変換が `INVALID_ARGUMENT` で拒否する（cri だけが付ける）。
 pub const CRI_CDI_DEVICES_ANNOTATION: &str = "io.fandhe.container.cri.cdi-devices";
 /// `cdi_devices` の最大件数（supervisor の起動オプション文書の `CDI_DEVICE_MAX_RECORDS` と同じ。plugin-cri の試験で照合）。
@@ -964,6 +965,7 @@ pub trait BundleProvider: Send + Sync {
 #[derive(Clone)]
 pub struct RuntimeAdapter {
     runtime: Arc<dyn ContainerRuntime>,
+    annotation_reserve: usize,
 }
 
 impl fmt::Debug for RuntimeAdapter {
@@ -975,7 +977,26 @@ impl fmt::Debug for RuntimeAdapter {
 impl RuntimeAdapter {
     /// トレイトオブジェクトからアダプタを作る（plugin proxy 等を `Arc<dyn ContainerRuntime>` で渡す経路）。
     pub fn new(runtime: Arc<dyn ContainerRuntime>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            annotation_reserve: 0,
+        }
+    }
+
+    /// `cdi_devices` つきの create で、[`CRI_CDI_DEVICES_ANNOTATION`] 以外に必ず載る注釈の合計（キーと値のバイト数）を
+    /// 渡す（GPU-2・CRI-2・#5570）。
+    ///
+    /// `CreateContainer` の入口がこの分を引いた上限で `cdi_devices` を拒否する。実行層を組み立てる側が実際に足す分だけを
+    /// 渡すこと（多いと通る要求まで拒否する）。既定は 0 で、少ない分の超過は従来どおり実行層の create が拒否する。
+    #[must_use]
+    pub fn with_annotation_reserve(mut self, bytes: usize) -> Self {
+        self.annotation_reserve = bytes;
+        self
+    }
+
+    /// [`Self::with_annotation_reserve`] の値。
+    pub(crate) fn annotation_reserve(&self) -> usize {
+        self.annotation_reserve
     }
 
     /// 具象型（ジェネリクス）からアダプタを作る。
@@ -1010,7 +1031,8 @@ impl RuntimeAdapter {
 
     /// [`Self::create_with_image_id`] に CDI の完全修飾名を添えて作成する（GPU-2・CRI-2・#2774）。
     ///
-    /// - 前提: `cdi_devices` は `bundle::spec` が検証済み（件数・長さ・形・重複・`,` を含まない）
+    /// - 前提: `cdi_devices` は `bundle::spec` が検証済み（件数・長さ・形・重複・合計）
+    /// - エラー: 連結すると別の名前の並びに化ける空の名前・`,` を含む名前は、ここでも `INVALID_ARGUMENT`
     /// - 名前は予約キー [`CRI_CDI_DEVICES_ANNOTATION`] で渡す。空なら付けない。実行層が起動オプション文書へ記録する
     pub fn create_with_image_and_cdi(
         &self,
@@ -1019,6 +1041,9 @@ impl RuntimeAdapter {
         image_id: Option<&str>,
         cdi_devices: &[String],
     ) -> Result<RuntimeContainerStatus, CriError> {
+        if cdi_devices.iter().any(|n| n.is_empty() || n.contains(',')) {
+            return Err(CriError::invalid_argument("cdi_devices is invalid"));
+        }
         let mut req = CreateRequest::new(Self::id(id)?, bundle).map_err(|e| CriError::from(&e))?;
         let mut entries = Vec::new();
         if let Some(image_id) = image_id {

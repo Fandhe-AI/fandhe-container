@@ -219,7 +219,7 @@ impl CdiStartPlan {
     ///   （`StartTimeouts::DEFAULT_LAUNCH` の 10 秒、restart は `DEFAULT_RELAUNCH_TIMEOUT` の 10 秒）を先に過ぎると、親が
     ///   init を kill し（core の `ContainerChild::kill_and_reap`）、起動は `Timeout` で失敗する
     /// - 期限切れで残る物: hook の bundle は残りうる。launch までの失敗なら start の後始末が、ほかは delete が作業ディレクトリごと消す
-    ///   （[`remove_hook_work_dirs`]）。hook の子は、init が PID 1 なら一緒に止まる。pod の
+    ///   （`remove_hook_work_dirs`）。hook の子は、init が PID 1 なら一緒に止まる。pod の
     ///   pid namespace を共有する起動では止まらないが、init が hook の直前に入ったコンテナの cgroup に居るため、start の
     ///   失敗の後始末（`start_entry::release_after_failure`）が kill-all で止める
     /// - 計測: 終わった hook の成否・分類・所要時間を `report` へ渡す（REPAIR-4）。launcher にも同じ `report` を渡すと、supervisor が

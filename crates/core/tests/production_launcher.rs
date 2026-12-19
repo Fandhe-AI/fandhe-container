@@ -116,19 +116,19 @@ mod linux {
     use fandhe_container_core::cgroups::{CgroupName, ContainerCgroup};
     use fandhe_container_core::exec::{
         DevptsGidSource, EscapeSyscallProbe, IsolationPrivilege, ProbeOutcome, SeccompProbeRecord,
-        escape_probe_mount, probe_denied_syscalls_for_test, probe_escape_syscall,
-        probe_kcmp_self_for_test,
+        emit_diagnostic_line, escape_probe_mount, probe_denied_syscalls_for_test,
+        probe_escape_syscall, probe_kcmp_self_for_test,
     };
     use fandhe_container_core::injected_files::{
         InjectedContent, InjectedFileMode, InjectedFileSet, InjectedFileSpec,
     };
-    use fandhe_container_core::observability::OpRecorder;
+    use fandhe_container_core::observability::{OpRecorder, OpStats};
     use fandhe_container_core::oci_runtime::{
         AttachableNamespaces, ContainerImage, ContainerImageRefs, ImageManifestDigest,
         ImageRefGeneration, ImageRefRegistration, ImageRefRelease, LaunchIpcMode,
         LaunchNetworkMode, LaunchOptions, LaunchStdinMode, NetnsAttachHook, PodShmSource,
-        PrePivotHook, ProcessExit, ProcessLauncher, ProductionLauncher, StartTimeouts,
-        SubordinateIdSource, create, create_with_image, start,
+        PrePivotHook, PrePivotReport, ProcessExit, ProcessLauncher, ProductionLauncher,
+        StartTimeouts, SubordinateIdSource, create, create_with_image, start,
     };
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::tmpfs::{TmpfsMountSet, TmpfsMountSpec};
@@ -2667,6 +2667,25 @@ mod linux {
         );
     }
 
+    /// 試験用 hook と、その計測を起動元へ返す口。所要時間は呼び出しごとに違う固定値を送る。
+    struct ReportingHook(TestHook, Arc<PrePivotReport>);
+
+    impl PrePivotHook for ReportingHook {
+        fn run(&self, rootfs: &Path) -> Result<(), TraitError> {
+            // hook の stderr はコンテナの出力の pipe で、診断の経路では起動元へ届かない。
+            let diagnostic = format!("{:?}", emit_diagnostic_line("pre-pivot hook"));
+            assert_eq!(diagnostic, "Dropped(NotUnixSocket)");
+            if matches!(self.0, TestHook::Hang) {
+                self.1.record(None, Duration::from_micros(3));
+            }
+            let result = self.0.run(rootfs);
+            let error = result.as_ref().err().map(TraitError::code);
+            let us = if error.is_none() { 1 } else { 2 };
+            self.1.record(error, Duration::from_micros(us));
+            result
+        }
+    }
+
     /// シナリオ CDI-H の試験用 hook。`Mark` は init が見た rootfs に印と、起こした子の `/proc/self/cgroup` を書き、`Fail` は失敗を返し、`Hang` は戻らない。
     enum TestHook {
         Mark,
@@ -2702,6 +2721,7 @@ mod linux {
     /// コンテナの子（launch の親と別の pid）として rootfs を見て走ること、失敗は段 `cdi_hooks` の固定文言と `code` で返って
     /// 子が残らないこと、戻らない hook は launch の期限で `Timeout` になり子が残らないことを照合する。hook の子がコンテナの cgroup に居ることと、
     /// cgroup への参加が失敗したら hook が走らず段 `cgroup_join` で拒否されることも照合する（CORE-3）。
+    /// 成功・失敗・期限切れの前に書き終えた計測が、その launch の分だけ起動元の `OpRecorder` に届くことも照合する（REPAIR-4）。
     fn scenario_cdi_pre_pivot_hook(
         env: &Env,
         container: &Arc<ContainerCgroup>,
@@ -2709,6 +2729,14 @@ mod linux {
         expected_cgroup: &str,
         tag: u32,
     ) {
+        let recorder = Arc::new(OpRecorder::new());
+        let report = Arc::new(PrePivotReport::new(Arc::clone(&recorder)));
+        // 起動元の記録器の中身（op 名 成功/失敗 最長の所要）。
+        let row = |s: &OpStats| {
+            let max = s.latency().map(|l| l.max());
+            format!("{} {}/{} {max:?}", s.name(), s.success(), s.failure())
+        };
+        let reported = || -> Vec<_> { recorder.snapshot().iter().map(row).collect() };
         let launcher_with =
             |hook: TestHook, cgroup: &Arc<ContainerCgroup>| -> Arc<dyn ProcessLauncher> {
                 let cgroup = Arc::clone(cgroup);
@@ -2717,7 +2745,8 @@ mod linux {
                         .privilege(IsolationPrivilege::RootlessSingleId)
                         .audit_sink(Arc::new(MemSink(std::sync::Mutex::new(Vec::new()))))
                         .cgroup_join_source(move || cgroup.join_hook())
-                        .pre_pivot_hook(Arc::new(hook))
+                        .pre_pivot_hook(Arc::new(ReportingHook(hook, Arc::clone(&report))))
+                        .pre_pivot_report(Arc::clone(&report))
                         .build()
                         .expect("build launcher with a pre-pivot hook"),
                 )
@@ -2765,6 +2794,7 @@ mod linux {
             );
         }));
         finish_started(started, verified);
+        assert_eq!(reported(), ["pre_pivot_hook 1/0 Some(1µs)"]);
 
         let (_b, id, started) = run("cdihf", TestHook::Fail, container, &timeouts());
         let Err(err) = started else {
@@ -2786,6 +2816,8 @@ mod linux {
             eventually(|| children_of_self().is_empty()),
             "no child may remain after a failed hook"
         );
+        let failed = "pre_pivot_hook.FAILED_PRECONDITION 0/1 Some(0ns)";
+        assert_eq!(reported(), ["pre_pivot_hook 1/1 Some(2µs)", failed]);
 
         let short = StartTimeouts::new(Duration::from_secs(2), timeout(), timeout())
             .expect("short launch timeout");
@@ -2799,6 +2831,9 @@ mod linux {
             eventually(|| children_of_self().is_empty()),
             "no child may remain after a hung hook"
         );
+        // 戻らない hook の前に書き終えた 1 件は届く。
+        let after_hang = ["pre_pivot_hook 2/1 Some(3µs)", failed];
+        assert_eq!(reported(), after_hang);
 
         let (bundle, id, started) = run("cdihj", TestHook::Mark, gone, &timeouts());
         let Err(err) = started else {
@@ -2818,6 +2853,7 @@ mod linux {
             eventually(|| children_of_self().is_empty()),
             "no child may remain after a failed cgroup join"
         );
+        assert_eq!(reported(), after_hang);
         println!(
             "production_launcher: pre-pivot hook ran in the child, failure and hang were refused (scenario=CDI-H)"
         );

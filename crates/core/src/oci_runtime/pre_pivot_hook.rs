@@ -16,6 +16,7 @@ use crate::traits::types::TraitError;
 ///   その中に生まれ、資源の上限が掛かる。参加に失敗したら呼ばれない（CORE-3）
 /// - `rootfs`: init の mount namespace から見た rootfs のパス（自己 bind・proc・bind mount を載せ終えた状態）
 /// - エラー: `code` だけが親へ届き、`message` は core の固定文言（段 `cdi_hooks`）に置き換わる。`pivot_root` へ進まない
+/// - 計測: init のメモリの記録は起動元へ届かない。成否と所要時間は [`super::PrePivotReport`] で返す（REPAIR-4）
 /// - 時間: launch の期限を越えると、親が init を kill する（init が PID 1 なら子も止まる。REPAIR-5）。pod の pid
 ///   namespace を共有すると子は残るため、supervisor が start の失敗の後始末でコンテナの cgroup ごと止める
 pub trait PrePivotHook: Send + Sync {

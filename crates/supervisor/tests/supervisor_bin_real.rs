@@ -2899,6 +2899,29 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             assert_eq!(got, want, "case {i}: {text}");
             assert!(rows[0].1 >= min_us, "case {i}: {text}");
             assert!(no_probe_remains(), "no probe process may remain");
+            // 失敗した start（launch の期限切れを含む）は hook の作業場所を残さず、成功した分は delete の後始末が消す（#5581）。
+            let work = env
+                .root()
+                .join(fandhe_container_supervisor::cdi_start::CDI_HOOK_WORK_DIR_NAME);
+            assert_eq!(
+                work.join(&id).exists(),
+                want_code.is_none(),
+                "case {i}: {text}"
+            );
+            let wait = Duration::from_secs(5);
+            fandhe_container_supervisor::container_options::store::remove_stale_bounded(
+                &env.root(),
+                &cid(&id),
+                || true,
+                wait,
+                wait,
+            )
+            .expect("remove");
+            assert_eq!(
+                std::fs::read_dir(&work).expect("read").count(),
+                0,
+                "case {i}"
+            );
         }
     }
 

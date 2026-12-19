@@ -44,6 +44,7 @@ mod linux {
         "rootfs_overlay_top_mismatch",
     ];
 
+    /// 0700 のディレクトリを作る。状態ルートの祖先の検査は group / other の書き込みを拒否する。umask に依らせない。
     fn private_dir(path: &Path) {
         std::fs::create_dir_all(path).expect("create dir");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -103,6 +104,7 @@ mod linux {
         // 本番の launcher の経路（SEC-4・#5395）: FileAuditSink へ直接。段 prepare_rootfs つきで残る。
         let direct = scratch.path().join("direct");
         let root = direct.join("state");
+        private_dir(&direct);
         private_dir(&root);
         let sink = FileAuditSink::open_in_state_root(Some(root.clone())).expect("open the sink");
         relay_all(&direct, &sink, &id);
@@ -111,6 +113,7 @@ mod linux {
         // relay の経路（SEC-4・#2623）: 理由と層は届き、段は枠に載らない。
         let relayed = scratch.path().join("relay");
         let root = relayed.join("state");
+        private_dir(&relayed);
         private_dir(&root);
         let relay = FileAuditSink::open_in_state_root(Some(root.clone()))
             .and_then(ControlAuditRelay::spawn)

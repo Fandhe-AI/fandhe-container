@@ -56,6 +56,9 @@ impl Sandbox {
         for d in ["rootfs", "upper", "work"] {
             std::fs::create_dir_all(bundle.join(d)).expect("bundle dirs");
         }
+        // 状態ルートの祖先の検査は group / other の書き込みを拒否する。umask に依らせない。
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("chmod sandbox");
         std::fs::write(
             bundle.join("config.json"),
             serde_json::to_vec(&json!({

@@ -230,6 +230,8 @@ impl LaunchOptions {
     /// - 前提: `nodes` は gpu の `device_node_supply` が `source` で `BindFromHost` を返した値。major / minor は期待値で、
     ///   init が pivot 前にホストの `/dev` のノードと照合する(`create_default_devices_with_cdi` と同じ規則)
     /// - 申告: launcher の spawn は常に `Rootless` を申告し、ほかの申告は食い違いとして拒否する
+    /// - 写像: CDI のノードは申告の種別だけを使い、`Rootless` が持つ gid の写像の中身は参照しない。呼び出し側の写像は launcher の
+    ///   写像（範囲写像など）と違ってよい。中身を使う変更をするなら、呼び出し側（supervisor の `apply_cdi`）の写像を先に揃える（#5562）
     /// - エラー: 申告の食い違い・要求の誤り(件数・種別・`permissions`・パス・既定の名前・重複・入れ子)・宛先か中間
     ///   ディレクトリと tmpfs・注入ディレクトリの重なりは、固定文言(パスを含まない。A09)の `InvalidArgument`
     #[cfg(target_os = "linux")]
@@ -684,6 +686,43 @@ mod tests {
         let paths: Vec<&str> = opts.cdi_device_nodes().iter().map(|n| n.path()).collect();
         assert_eq!(paths, ["/dev/fc-b", "/dev/dri/fc-a"]);
         assert!(format!("{opts:?}").contains("cdi_device_node_count: 2"));
+    }
+
+    /// GPU-2・CORE-6・SEC-5・#5562: `Rootless` の写像の中身（単一 ID か、devpts の gid 5 を含む範囲か）は、受理の結果にも拒否の結果にも
+    /// 影響しない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu2_5562_cdi_device_nodes_ignore_the_gid_map_contents() {
+        use crate::exec::IdMapping;
+        use crate::rootless::{IdMapSet, single_id_mapping};
+        let range = |container_id, host_id, count| IdMapping {
+            container_id,
+            host_id,
+            count,
+        };
+        let maps = [
+            single_id_mapping(1000).expect("single"),
+            single_id_mapping(2000).expect("another id"),
+            IdMapSet::new(vec![range(0, 1000, 1), range(1, 100_000, 65_536)]).expect("range"),
+        ];
+        let set = |node: &str| {
+            maps.each_ref().map(|map| {
+                LaunchOptions::try_default()
+                    .expect("default")
+                    .with_cdi_device_nodes(
+                        &[cdi_spec(node)],
+                        crate::exec::DevptsGidSource::Rootless(map),
+                    )
+            })
+        };
+        let [single, other, range] = set("/dev/fc-a");
+        assert_eq!(single.as_ref().expect("nodes").cdi_device_nodes().len(), 1);
+        assert_eq!(single, other);
+        assert_eq!(single, range);
+        let [single, other, range] = set("/dev/null");
+        assert!(single.is_err());
+        assert_eq!(single, other);
+        assert_eq!(single, range);
     }
 
     /// GPU-2・SEC-5: 要求の誤り（種別・`permissions`・既定の名前・bind の許可リストの宛先・重複・入れ子・件数）は `InvalidArgument` で、既定のまま残らない。

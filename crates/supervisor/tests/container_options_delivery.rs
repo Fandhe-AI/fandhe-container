@@ -271,49 +271,6 @@ fn gpu2_sup12_2774_delivery_cdi_records_reach_container_options() {
     );
 }
 
-/// GPU-2・SUP-12・#2713・#2774: exec・stream_exec・healthcheck が使う `launch_env_for` の env を exec と同じ手順
-/// （`process.env` に前から `with_var` で後勝ち。`exec::run_in_child_cgroup`）で重ねると、launch の
-/// `LaunchOptions::merged_env`（`process.env` → CDI の env → `--env`）と同じ値になる。同じキーは `--env` が勝つ。
-#[test]
-fn gpu2_sup12_2774_exec_env_matches_launch_with_cdi_env() {
-    use fandhe_container_core::exec::ContainerEnv;
-    use fandhe_container_core::oci_runtime::LaunchOptions;
-
-    let t = TmpDir::new();
-    let id = ContainerId::new("gpu-exec").unwrap();
-    let rec = record(t.path(), &id, Some("g1"));
-    let cdi_env = vec!["GPU_VISIBLE=0".to_owned(), "TOKEN=from-cdi".to_owned()];
-    let d = doc(Some("g1"))
-        .with_cdi(vec!["example.com/gpu=0".to_owned()], cdi_env.clone())
-        .unwrap();
-    write_new(t.path(), &id, &d).unwrap();
-    let launch_env = launch_env_for(t.path(), &rec).unwrap();
-    assert_eq!(
-        launch_env,
-        ["GPU_VISIBLE=0", "TOKEN=from-cdi", "TOKEN=dummy-value"]
-    );
-
-    let process_env = ["PATH=/usr/bin".to_owned(), "GPU_VISIBLE=image".to_owned()];
-    let mut exec_env = ContainerEnv::empty();
-    for entry in process_env.iter().chain(&launch_env) {
-        let (k, v) = entry.split_once('=').unwrap();
-        exec_env = exec_env.with_var(k, v).unwrap();
-    }
-    let exec_env: Vec<String> = exec_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let launch = LaunchOptions::try_default()
-        .unwrap()
-        .with_cdi_env(cdi_env)
-        .unwrap()
-        .with_env(d.env().to_vec())
-        .unwrap()
-        .merged_env(&process_env);
-    assert_eq!(
-        exec_env,
-        ["PATH=/usr/bin", "GPU_VISIBLE=0", "TOKEN=dummy-value"]
-    );
-    assert_eq!(exec_env, launch);
-}
-
 /// 状態ストアにその ID の記録が無いか（書き手の `id_absent` の本番相当）。
 fn id_absent(root: &Path, id: &ContainerId) -> bool {
     let store = open_default_store(Some(root.to_path_buf())).unwrap();

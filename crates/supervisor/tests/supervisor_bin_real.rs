@@ -2915,6 +2915,15 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             let got: Vec<&str> = rows.iter().map(|(row, _)| row.as_str()).collect();
             assert_eq!(got, want, "case {i}: {text}");
             assert!(rows[0].1 >= min_us, "case {i}: {text}");
+            // 手順 5 の cgroup の制限の適用も、起動の成否によらず同じ計測行に出る（#5561）。
+            let limits = r#"{"op":"cgroup.apply_default_device_policy","success":1,"failure":0,"#;
+            let start_line = text
+                .lines()
+                .find(|l| l.contains(r#""event":"start_metrics""#));
+            assert!(
+                start_line.is_some_and(|l| l.contains(limits)),
+                "case {i}: {text}"
+            );
             assert!(no_probe_remains(), "no probe process may remain");
             // 失敗した start（launch の期限切れを含む）は hook の作業場所を残さず、成功した分は delete の後始末が消す（#5581）。
             let work = env

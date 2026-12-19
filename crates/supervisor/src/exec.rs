@@ -3101,6 +3101,26 @@ fn run_with_target(
     result
 }
 
+/// launch 時の env 上書き（`KEY=VALUE`）を、`base` に前から後勝ちで重ねる。
+///
+/// `launch_env` は `container_options::store::launch_env_for` の順（CDI の env → `--env`）で渡す。結果は launch の
+/// `LaunchOptions::merged_env` と同じ値になる（SUP-12・GPU-2・#2713・#2774）。
+fn overlay_launch_env(
+    mut base: ContainerEnv,
+    launch_env: &[String],
+) -> Result<ContainerEnv, WorkerError> {
+    for entry in launch_env {
+        let (key, value) = entry.split_once('=').ok_or_else(|| {
+            TraitError::new(
+                ErrorCode::InvalidArgument,
+                "a launch env override is malformed",
+            )
+        })?;
+        base = base.with_var(key, value).map_err(from_exec_error_staged)?;
+    }
+    Ok(base)
+}
+
 /// [`run_with_target`] の本体: 準備 → 参加 → 再適用 → コマンドの起動と待機。
 fn run_in_child_cgroup(
     proof: &ExecWorkerProof,
@@ -3118,16 +3138,8 @@ fn run_in_child_cgroup(
     let (config, rootfs) = load_exec_bundle(&target.bundle)?;
     // コマンドの環境はコンテナ定義（`process.env`）が基底で、呼び出しプロセスの環境は使わない（#1457）。
     // launch 時の起動オプションの env 上書きは、exec 固有の指定(`request`)より前に重ねる(SUP-12・#2713)。
-    let mut base = ContainerEnv::from_config(&config).map_err(from_exec_error_staged)?;
-    for entry in &target.launch_env {
-        let (key, value) = entry.split_once('=').ok_or_else(|| {
-            TraitError::new(
-                ErrorCode::InvalidArgument,
-                "a launch env override is malformed",
-            )
-        })?;
-        base = base.with_var(key, value).map_err(from_exec_error_staged)?;
-    }
+    let base = ContainerEnv::from_config(&config).map_err(from_exec_error_staged)?;
+    let base = overlay_launch_env(base, &target.launch_env)?;
     let command = request.command(&base)?;
     let restrictions = core_prepare_exec_restrictions(
         proof,
@@ -3472,6 +3484,39 @@ mod tests {
 
     use super::*;
     use fandhe_container_core::audit_log::{AuditDelivery, AuditLayer, AuditRecord};
+
+    /// GPU-2・SUP-12・#2713・#2774・#5564: 保存文書の env 上書きを exec の本番の重ね方（`overlay_launch_env`）で `process.env` に
+    /// 重ねると、launch の `LaunchOptions::merged_env`（`process.env` → CDI の env → `--env`）と同じ値になる。同じキーは `--env` が勝つ。
+    #[test]
+    fn gpu2_sup12_5564_exec_env_matches_launch_with_cdi_env() {
+        use crate::container_options::{document::ContainerOptionsDocument, store::launch_env_of};
+        use fandhe_container_core::oci_runtime::LaunchOptions;
+
+        let cdi_env = vec!["GPU_VISIBLE=0".to_owned(), "TOKEN=from-cdi".to_owned()];
+        let env = vec!["TOKEN=dummy-value".to_owned()];
+        let doc = ContainerOptionsDocument::new(vec![], env.clone(), None, None, vec![])
+            .unwrap()
+            .with_cdi(vec!["example.com/gpu=0".to_owned()], cdi_env.clone())
+            .unwrap();
+        let process_env = ["PATH=/usr/bin".to_owned(), "GPU_VISIBLE=image".to_owned()];
+
+        let overlay = |base, over: &[String]| overlay_launch_env(base, over).map_err(|e| e.error);
+        let base = overlay(ContainerEnv::empty(), &process_env).unwrap();
+        let exec_env = overlay(base, &launch_env_of(&doc)).unwrap();
+        let exec_env: Vec<String> = exec_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let launch = LaunchOptions::try_default()
+            .unwrap()
+            .with_cdi_env(cdi_env)
+            .unwrap()
+            .with_env(env)
+            .unwrap()
+            .merged_env(&process_env);
+        assert_eq!(
+            exec_env,
+            ["PATH=/usr/bin", "GPU_VISIBLE=0", "TOKEN=dummy-value"]
+        );
+        assert_eq!(exec_env, launch);
+    }
 
     /// SUP-6・CRI-5・#4316: worker → 親の pid の目印は 4 バイトの big-endian で、長さが違う・0 は pid 不明になる。
     #[test]

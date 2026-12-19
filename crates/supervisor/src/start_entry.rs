@@ -126,8 +126,8 @@ const RECOVER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 ///
 /// 呼ばれる順は [`run_start`] の doc の手順 4〜7 と §後始末のとおり。
 pub trait StartDeps {
-    /// 手順 3 の前に、起動の計測の記録器（[`start_metrics_line`] が出すもの）を渡す。launcher の中の計測（CDI の hook）を
-    /// 同じ行に載せる実装だけが上書きする（REPAIR-4・GPU-2）。
+    /// 手順 3 の前に、起動の計測の記録器（[`start_metrics_line`] が出すもの）を渡す。手順 5 の計測（CDI の名前の解決・cgroup の
+    /// 制限の適用）と launcher の中の計測（CDI の hook）を同じ行に載せる実装だけが上書きする（REPAIR-4・GPU-2）。
     fn use_recorder(&mut self, recorder: &Arc<OpRecorder>) {
         let _ = recorder;
     }
@@ -2690,13 +2690,15 @@ mod linux {
         netns_baseline: Option<fandhe_container_net::network_mode::host::NsId>,
         /// 手順 4b で `@container-etc/<id>` を作ったか(`release_network` が消す対象の有無)。
         etc_created: Option<ContainerId>,
-        /// 手順 5 で起動オプション文書の `cdi-device` を解決した計画([`resolve_cdi`]。手順 7 が起動オプションへ載せる。#2774)。
+        /// 手順 5 で起動オプション文書の `cdi-device` を解決した計画([`Self::resolve_cdi`]。手順 7 が起動オプションへ載せる。#2774)。
         cdi: Option<crate::cdi_start::CdiStartPlan>,
         /// `cdi` の hook を init の pivot 前の段で走らせる処理(手順 5 で実行ファイルを検査して開く。手順 7 が launcher へ渡す。#5573)。
         cdi_hook: Option<Arc<dyn fandhe_container_core::oci_runtime::PrePivotHook>>,
         /// `cdi_hook` のために作った作業ディレクトリ。launch までの失敗は `release_cgroup` が消す（launch が成功した分は、再 launch も
         /// 使うため delete が消す。GPU-2）。
         cdi_hook_dir: Option<Arc<fandhe_container_gpu::cdi_apply::hooks::CdiHookOwnedDir>>,
+        /// 起動の計測の記録器（`use_recorder` が差し替える）。手順 5 の計測を入れ、途中で失敗しても計測行に出す（REPAIR-4・#5561）。
+        recorder: Arc<OpRecorder>,
         /// hook の計測を start の記録器へ返す口（`use_recorder` が作り直す）。`cdi_hook` と launcher に同じものを渡す（REPAIR-4）。
         pre_pivot_report: Arc<PrePivotReport>,
         /// 手順 5 で名前の解決の代わりに使う計画（[`Self::with_cdi_plan_for_test`]）。
@@ -2864,6 +2866,7 @@ mod linux {
                 cdi: None,
                 cdi_hook: None,
                 cdi_hook_dir: None,
+                recorder: Arc::new(OpRecorder::new()),
                 pre_pivot_report: Arc::new(PrePivotReport::new(Arc::new(OpRecorder::new()))),
                 #[cfg(feature = "exec-test-support")]
                 test_cdi: None,
@@ -3219,10 +3222,28 @@ mod linux {
         })
     }
 
+    impl ProductionStartDeps {
+        /// 手順 5 の CDI の名前の解決。計画を `cdi` に持ち、計測は起動の記録器へ入れる（失敗の分も計測行に出る。REPAIR-4・#5561）。
+        fn resolve_cdi(&mut self, id: &ContainerId, bundle: &Path) -> Result<(), TraitError> {
+            self.cdi = crate::cdi_start::CdiStartPlan::resolve_for_start(
+                &self.container_options,
+                bundle,
+                self.rejection_audit.as_ref().map(|s| (id, s.as_ref())),
+                &self.recorder,
+            )?;
+            #[cfg(feature = "exec-test-support")]
+            if let Some(plan) = self.test_cdi.take() {
+                self.cdi = Some(plan);
+            }
+            Ok(())
+        }
+    }
+
     /// CDI の要求を起動オプションへ載せる。申告は launcher の権限モデルに合わせる（GPU-2・SEC-5）。
     ///
-    /// rootless の写像は launcher の単一 ID の経路と同じく自分の egid から作る。core と gpu は CDI のノードに申告の種別だけを
-    /// 使い、写像の中身は使わない。rootful でノードを要求すると `apply_to_launch_options` が `Unimplemented` で拒否する。
+    /// rootless の写像は launcher の単一 ID の経路と同じく自分の egid から作る。範囲写像の launcher とは中身が違うが、CDI のノードは
+    /// 申告の種別だけを使う（core の `LaunchOptions::with_cdi_device_nodes` の契約。#5562）。rootful でノードを要求すると
+    /// `apply_to_launch_options` が `Unimplemented` で拒否する。
     ///
     /// `hook_opened` は手順 5 が hook の処理を開いたか（launcher へ渡す値そのものの有無）。計画に hook があるのに開いていなければ、
     /// 申告が何であっても起動を拒否する（手順 5 と判定が食い違っても、hook を落として起動しない。fail-closed）。
@@ -3298,6 +3319,7 @@ mod linux {
 
     impl StartDeps for ProductionStartDeps {
         fn use_recorder(&mut self, recorder: &Arc<OpRecorder>) {
+            self.recorder = Arc::clone(recorder);
             self.pre_pivot_report = Arc::new(PrePivotReport::new(Arc::clone(recorder)));
         }
 
@@ -3397,20 +3419,8 @@ mod linux {
                 observed.status().id(),
                 self.rejection_audit.as_ref(),
             )?;
-            let recorder = OpRecorder::new();
             // CDI は mkdir の前に解決する（未知の名前・未対応の edits・記録との食い違いで止まっても後始末が要らない）。
-            self.cdi = crate::cdi_start::CdiStartPlan::resolve_for_start(
-                &self.container_options,
-                observed.bundle(),
-                self.rejection_audit
-                    .as_ref()
-                    .map(|s| (observed.status().id(), s.as_ref())),
-                &recorder,
-            )?;
-            #[cfg(feature = "exec-test-support")]
-            if let Some(plan) = self.test_cdi.take() {
-                self.cdi = Some(plan);
-            }
+            self.resolve_cdi(observed.status().id(), observed.bundle())?;
             // hook の実行ファイルの検査も user namespace に入る前のここで行い、検査した fd を launch まで持つ（#5573）。
             // rootful は開かずに進める。開いていない計画は `apply_cdi` が拒否する（hook を落として起動しない）。
             let opened = match &self.cdi {
@@ -3449,7 +3459,7 @@ mod linux {
             // （削除は有限回の再試行。削除の失敗もエラーに含める。CORE-3）。
             let name = prepared.cgroup().name().clone();
             let start_cgroup = match prepared
-                .apply_limits(&recorder, &plan)
+                .apply_limits(&self.recorder, &plan)
                 .and_then(|l| l.into_join())
             {
                 Ok(c) => c,
@@ -5306,11 +5316,11 @@ mod linux {
                     .unwrap_or_else(|| panic!("{needle}"))
             };
             let prepare = at(0, "fn prepare_cgroup(");
-            let resolve = at(prepare, "resolve_for_start(");
+            let resolve = at(prepare, "self.resolve_cdi(");
             let apply = at(prepare, "apply_to_cgroup_plan(plan)");
             assert!(resolve < apply);
             assert!(apply < at(prepare, "record_scope(store, observed)"));
-            assert!(apply < at(prepare, ".apply_limits(&recorder, &plan)"));
+            assert!(apply < at(prepare, ".apply_limits(&self.recorder, &plan)"));
             let build = at(
                 0,
                 "fn build_launcher(&mut self) -> Result<Arc<dyn ProcessLauncher>, TraitError> {",
@@ -5329,6 +5339,32 @@ mod linux {
             // 作業ディレクトリは cgroup（hook の子が残りうる）を消せた後に消す（#5581）。
             let remove_cgroup = at(0, "held.delegated.remove_child(&held.cgroup)");
             assert!(remove_cgroup < at(0, "self.cdi_hook_dir.take()"));
+        }
+
+        /// REPAIR-4・GPU-2・#5561: 手順 5 の CDI の解決が失敗しても、その計測は `use_recorder` で受けた起動の記録器に残り、計測行に
+        /// 出る。行に CDI の名前は出ない。cgroup の制限の適用の計測は委譲 cgroup が要るため `supervisor_bin_real` が照合する。
+        #[test]
+        fn repair4_gpu2_5561_failed_cdi_resolution_reaches_the_start_metrics() {
+            let bundle = crate::test_root::test_root("sup", "cdimetrics");
+            std::fs::create_dir(bundle.join("rootfs")).unwrap();
+            let config = r#"{"ociVersion":"1.2.0","root":{"path":"rootfs"}}"#;
+            std::fs::write(bundle.join("config.json"), config).unwrap();
+            let options = ContainerOptions::new().with_cdi(
+                vec!["example.com/fc-absent=0".to_owned()],
+                crate::container_options::CdiEnv::new(vec![]),
+            );
+            let mut deps =
+                ProductionStartDeps::new(bundle.to_path_buf()).with_container_options(options);
+            let recorder = Arc::new(OpRecorder::new());
+            deps.use_recorder(&recorder);
+            deps.resolve_cdi(&ContainerId::new("c").unwrap(), &bundle)
+                .unwrap_err();
+            let line = start_metrics_line(&recorder);
+            assert!(
+                line.contains(r#"{"op":"supervisor.cdi_plan","success":0,"failure":1,"#),
+                "{line}"
+            );
+            assert!(!line.contains("fc-absent"), "{line}");
         }
 
         /// GPU-2・SEC-5・#2774: rootful の申告でノードを載せる要求は固定文言の `Unimplemented`（`mknod` の配線は無い）。

@@ -2813,8 +2813,11 @@ mod tests {
             let gw = t.0.join("gw");
             let logs = gw.join("logs");
             std::fs::create_dir_all(&logs).expect("mkdir");
-            std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o750))
-                .expect("chmod logs");
+            // 1 回目の open は通る配置にする（祖先の検査は group の書き込みを拒否する。umask に依らせない）。
+            for dir in [&gw, &logs] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))
+                    .expect("chmod");
+            }
             let path = t.log("gw/logs/0.log");
             let sink = CriFileSink::open(&path).expect("open");
             std::fs::rename(path.as_str(), logs.join("0.log.1")).expect("rename");

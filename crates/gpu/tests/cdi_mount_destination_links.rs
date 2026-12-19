@@ -10,7 +10,7 @@
 //!
 //! 範囲: usr-merge のリンク（rootfs 直下の 6 件）は正規化で避ける。それ以外の symlink を含む宛先は
 //! gpu では解決せず core が拒否する（#1910 の項目 5）ことを境界として固定する。
-//! 検出を呼ぶ配線と実 namespace での確認は #5573・#552 の範囲。
+//! 検出から実 namespace までは supervisor の `supervisor_bin_real` のシナリオ N が照合する。
 
 use std::collections::BTreeSet;
 

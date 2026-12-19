@@ -1137,7 +1137,7 @@ mod tests {
         );
     }
 
-    /// SUP-12: delete の後、状態の無い ID の起動オプション文書を消す。
+    /// SUP-12・GPU-2（#5581）: delete の後、状態の無い ID の起動オプション文書と CDI の hook の作業ディレクトリを消す。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup12_delete_removes_options_document() {
@@ -1156,8 +1156,18 @@ mod tests {
         let doc = ContainerOptionsDocument::new(vec![], vec!["A=1".into()], None, None, vec![])
             .expect("doc");
         store::write_new(&state_root, &id, &doc).expect("write");
+        let hooks = state_root.join(fandhe_container_supervisor::cdi_start::CDI_HOOK_WORK_DIR_NAME);
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        for name in ["c1/1-0-1", "c2/1-0-1"] {
+            builder
+                .recursive(true)
+                .create(hooks.join(name))
+                .expect("mkdir hooks");
+        }
         remove_container_options(&fs_store, &DeleteRequest::new(id.clone()));
         assert!(!store::options_path(&state_root, &id).exists());
+        assert!(!hooks.join("c1").exists() && hooks.join("c2/1-0-1").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

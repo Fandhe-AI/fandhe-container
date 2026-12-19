@@ -405,6 +405,8 @@ pub const OPTIONS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_sec
 
 /// 状態の記録が無い ID の文書(残骸)を、ID 単位のロックの下で `guard` を確かめてから消す(期限つき。SUP-12・REPAIR-5)。
 ///
+/// 同じ ID の CDI の hook の作業ディレクトリ(`@cdi-hooks/<id>`。GPU-2)も、同じロックと `guard` の下で消す。
+///
 /// 呼び出し元: CLI の `delete` 後の掃除(`remove_container_options`)と、plugin-cri の `create` の前・`delete` の後の掃除。
 /// ロック取得・`guard` の評価・削除は作業スレッドで `timeout` まで待つ。`guard` はロック保持中に評価され、`false`
 /// (状態に記録がある = 作り直された新しいインスタンスの文書かもしれない)なら何も消さず `Ok`。期限切れは `Timeout`
@@ -429,7 +431,11 @@ pub fn remove_stale_bounded(
                 std::fs::symlink_metadata(options_path(&root, &id)),
                 Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
             );
-            if doc_missing {
+            #[cfg(target_os = "linux")]
+            let hooks_left = crate::cdi_start::has_hook_work_dirs(&root, &id);
+            #[cfg(not(target_os = "linux"))]
+            let hooks_left = false;
+            if doc_missing && !hooks_left {
                 let lock_path = options_dir(&root).join(LOCKS_DIR_NAME).join(id.as_str());
                 match std::fs::symlink_metadata(&lock_path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -438,6 +444,7 @@ pub fn remove_stale_bounded(
             }
             let lock = acquire_lock(&root, &id, lock_wait)?;
             if doc_missing
+                && !hooks_left
                 && matches!(
                     std::fs::symlink_metadata(options_path(&root, &id)),
                     Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
@@ -450,7 +457,10 @@ pub fn remove_stale_bounded(
             if !guard() {
                 return Ok(());
             }
+            // 片方の失敗でもう片方を残さない。
             let removed = remove(&root, &id);
+            #[cfg(target_os = "linux")]
+            let removed = removed.and(crate::cdi_start::remove_hook_work_dirs(&root, &id));
             lock.remove_lock_file();
             removed
         },
@@ -572,6 +582,9 @@ pub fn prepare_create(
         ));
     }
     remove(root, id)?;
+    // delete が消し損ねた hook の作業ディレクトリの再試行。start は毎回別の場所を作るため、消せなくても create は続ける。
+    #[cfg(target_os = "linux")]
+    let _ = crate::cdi_start::remove_hook_work_dirs(root, id);
     let written = if doc.is_empty() {
         None
     } else {
@@ -880,6 +893,59 @@ mod tests {
         assert_eq!(select_document(None, None).expect("none"), None);
         let e = select_document(None, Some("g1")).expect_err("missing");
         assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+    }
+
+    /// GPU-2・SEC-1・#5581: 同じ ID の CDI の hook の作業ディレクトリも、guard が真のときだけ消える。文書が先に消えていても
+    /// 消え、別の ID の場所は残る。信頼できない場所は消さずに失敗し、文書は消える。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu2_sec1_5581_remove_stale_bounded_removes_hook_work_dirs() {
+        use fandhe_container_gpu::cdi_apply::hooks::open_hook_work_dir;
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        use std::time::Duration;
+        let root = tmp("hooks");
+        let work = root.join(crate::cdi_start::CDI_HOOK_WORK_DIR_NAME);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&work)
+            .expect("mkdir");
+        let base = open_hook_work_dir(&work).expect("open");
+        for name in ["c1", "c10"] {
+            let dir = base.create_owned(name).expect("create");
+            let leaf = std::fs::read_dir(work.join(name)).expect("read").next();
+            let bundle = leaf.expect("leaf").expect("entry").path().join("bundle");
+            std::fs::create_dir(&bundle).expect("bundle");
+            std::fs::write(bundle.join("config.json"), "{}").expect("write");
+            drop(dir);
+        }
+        let remove = |name: &str, guard: bool| {
+            let (wait, limit) = (Duration::from_secs(2), Duration::from_secs(5));
+            remove_stale_bounded(&root, &id(name), move || guard, wait, limit)
+        };
+        remove("c1", false).expect("guard false");
+        assert!(work.join("c1").exists());
+        remove("c1", true).expect("guard true");
+        assert!(!work.join("c1").exists());
+        assert!(work.join("c10").exists());
+        assert!(!options_dir(&root).join(LOCKS_DIR_NAME).join("c1").exists());
+
+        write_new(&root, &id("c10"), &doc()).expect("write");
+        std::fs::set_permissions(work.join("c10"), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let err = remove("c10", true).expect_err("untrusted");
+        assert_eq!(err.code(), ErrorCode::Internal);
+        assert!(work.join("c10").exists());
+        assert!(!options_path(&root, &id("c10")).exists());
+
+        // 消し損ねた場所は、create を失敗させず、消せるようになった後の同じ ID の create が消す。
+        let empty = ContainerOptionsDocument::default();
+        let prepare = || prepare_create(&root, &id("c10"), &empty, || true, Duration::from_secs(2));
+        drop(prepare().expect("create with an untrusted leftover"));
+        assert!(work.join("c10").exists());
+        std::fs::set_permissions(work.join("c10"), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        drop(prepare().expect("create"));
+        assert!(!work.join("c10").exists());
     }
 
     /// SUP-12: `remove_stale_bounded` は guard が真なら文書とロックファイルを消し、偽（状態に記録がある）なら

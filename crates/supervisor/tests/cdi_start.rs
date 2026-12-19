@@ -235,8 +235,8 @@ fn gpu2_sec4_5573_hook_executables_are_checked_and_audited() {
     );
 }
 
-/// GPU-2・SEC-5・#5573: hook つきの計画は init の pivot 前に走らせる処理を返し、作業ディレクトリを
-/// state root 直下に 0700 で作る。hook が無ければ何も作らない。信頼できない作業ディレクトリは拒否する。
+/// GPU-2・SEC-5・#5573・#5581: hook つきの計画は init の pivot 前に走らせる処理を返し、作業ディレクトリを
+/// state root 直下に 0700 で、起動ごとに分けて作る。hook が無ければ何も作らない。信頼できない作業ディレクトリは拒否する。
 #[test]
 fn gpu2_sec5_5573_pre_pivot_hook_prepares_the_work_dir() {
     use fandhe_container_supervisor::cdi_start::CDI_HOOK_WORK_DIR_NAME;
@@ -268,13 +268,15 @@ fn gpu2_sec5_5573_pre_pivot_hook_prepares_the_work_dir() {
     let work = root.join(CDI_HOOK_WORK_DIR_NAME);
     let mode = std::fs::metadata(&work).unwrap().permissions().mode() & 0o7777;
     assert_eq!((CDI_HOOK_WORK_DIR_NAME, mode), ("@cdi-hooks", 0o700));
-    // 既にあれば使い回す。
+    // 既にあれば使い、この起動の場所は ID の下に分ける。
     assert!(
         with_hooks
             .pre_pivot_hook(&id, &root, None, &report())
             .unwrap()
             .is_some()
     );
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(work.join("c1")).unwrap().count(), 2);
 
     std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o777)).unwrap();
     let err = with_hooks

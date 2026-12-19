@@ -319,10 +319,11 @@ mod libc_abi {
         assert!(libc::EEXIST == 17);
         assert!(libc::ELOOP == 40);
         assert!(libc::ENOTDIR == 20);
-        // `sys` の外（`cdi_apply/device_nodes.rs` の 2・17、`cdi_apply/hooks/run.rs` の 110・5・18・22・39）。
+        // `sys` の外（`cdi_apply/device_nodes.rs` の 2・17、`cdi_apply/hooks/run.rs` の 110・5・13・18・22・39）。
         assert!(libc::ENOENT == 2);
         assert!(libc::ETIMEDOUT == 110);
         assert!(libc::EIO == 5);
+        assert!(libc::EACCES == 13);
         assert!(libc::EXDEV == 18);
         assert!(libc::ENOTEMPTY == 39);
 

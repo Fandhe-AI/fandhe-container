@@ -23,11 +23,11 @@ use fandhe_container_core::audit_log::{
     AuditEvent, AuditRecord, AuditSink, AuditTimestamp, current_pid,
 };
 use fandhe_container_core::cgroups::{CgroupLimitPlan, DeviceRule};
-use fandhe_container_core::exec::{DevptsGidSource, ViolationReason, emit_diagnostic_line};
+use fandhe_container_core::exec::{DevptsGidSource, ViolationReason};
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::{
-    LaunchOptions, OciConfig, OciMount, PrePivotHook, RootfsDir, RootfsPinError, load_config,
-    pin_bundle_rootfs_audited,
+    LaunchOptions, OciConfig, OciMount, PrePivotHook, PrePivotReport, RootfsDir, RootfsPinError,
+    load_config, pin_bundle_rootfs_audited,
 };
 use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 
@@ -218,11 +218,15 @@ impl CdiStartPlan {
     /// - 期限切れで残る物: 作業ディレクトリの hook の bundle は残りうる。hook の子は、init が PID 1 なら一緒に止まる。pod の
     ///   pid namespace を共有する起動では止まらないが、init が hook の直前に入ったコンテナの cgroup に居るため、start の
     ///   失敗の後始末（`start_entry::release_after_failure`）が kill-all で止める
+    /// - 計測: 終わった hook の成否・分類・所要時間を `report` へ渡す（REPAIR-4）。launcher にも同じ `report` を渡すと、supervisor が
+    ///   start は `start_metrics`、再 launch は `restart_metrics` の行の op `pre_pivot_hook` に出す。launch の期限で init ごと止めた
+    ///   hook の分は出ない（start の行には `supervisor.start` の失敗が残る）
     pub fn pre_pivot_hook(
         &self,
         id: &ContainerId,
         state_root: &Path,
         audit: Option<(&ContainerId, &dyn AuditSink)>,
+        report: &Arc<PrePivotReport>,
     ) -> Result<Option<Arc<dyn PrePivotHook>>, TraitError> {
         let Some(exes) = self.open_hook_executables(audit)? else {
             return Ok(None);
@@ -243,6 +247,7 @@ impl CdiStartPlan {
             exes,
             work: open_hook_work_dir(&dir).map_err(apply_error)?,
             id: id.as_str().to_string(),
+            report: Arc::clone(report),
         })))
     }
 
@@ -406,6 +411,7 @@ struct CdiHookRunner {
     exes: CdiHookExecutables,
     work: CdiHookWorkDir,
     id: String,
+    report: Arc<PrePivotReport>,
 }
 
 impl PrePivotHook for CdiHookRunner {
@@ -425,32 +431,21 @@ impl PrePivotHook for CdiHookRunner {
             Some(&self.exes),
             &state,
             &self.work,
-            &HookLog,
+            &HookRuns(&self.report),
         )
         .map(drop)
         .map_err(|e| apply_error(e.error))
     }
 }
 
-/// hook ごとの成否・失敗の分類・所要時間を init の診断ログ（core の `emit_diagnostic_line`）へ 1 行ずつ出す（REPAIR-4）。
-///
-/// init の中の計測は supervisor の `OpRecorder` へ届かないため、親へ戻さずログで残す。出口は fd 2 が AF_UNIX の
-/// socket のときだけ書き、待たない（REPAIR-5）。固定語彙と数値だけで、パス・argv・stderr は載せない（A09）。
-struct HookLog;
+/// hook ごとの成否・失敗の分類・所要時間を、起動元の記録器へ返す口へ写す（REPAIR-4。パス・argv・stderr は渡さない。A09）。
+struct HookRuns<'a>(&'a PrePivotReport);
 
-impl CdiHookRunRecorder for HookLog {
+impl CdiHookRunRecorder for HookRuns<'_> {
     fn record(&self, sample: CdiHookRunSample) {
-        let code = sample.error_code.map(CdiApplyErrorCode::as_str);
-        let _ = emit_diagnostic_line(&hook_log_line(sample.index, code, sample.latency));
+        let code = sample.error_code.map(|c| code_from_name(c.as_str()));
+        self.0.record(code, sample.latency);
     }
-}
-
-fn hook_log_line(index: usize, code: Option<&str>, latency: std::time::Duration) -> String {
-    let outcome = code.map_or(r#""outcome":"success""#.to_string(), |c| {
-        format!(r#""outcome":"failure","code":"{c}""#)
-    });
-    let us = latency.as_micros();
-    format!(r#"{{"event":"cdi_hook_run","index":{index},{outcome},"latency_us":{us}}}"#)
 }
 
 /// gpu の分類名を core の `ErrorCode` へ写す。gpu の名前はすべて core にある。無ければ `Internal`（試験が全件を照合する）。
@@ -494,20 +489,6 @@ mod tests {
     use super::*;
     use fandhe_container_gpu::cdi_apply::CdiApplyErrorCode;
     use fandhe_container_gpu::cdi_spec::CdiSpecErrorCode;
-
-    /// REPAIR-4・GPU-2・#5573: hook の計測の 1 行は固定語彙と数値だけで、成功と失敗の分類を区別する。
-    #[test]
-    fn repair4_5573_hook_log_line() {
-        let ms = std::time::Duration::from_millis;
-        assert_eq!(
-            hook_log_line(0, None, ms(12)),
-            r#"{"event":"cdi_hook_run","index":0,"outcome":"success","latency_us":12000}"#
-        );
-        assert_eq!(
-            hook_log_line(1, Some("FAILED_PRECONDITION"), ms(3)),
-            r#"{"event":"cdi_hook_run","index":1,"outcome":"failure","code":"FAILED_PRECONDITION","latency_us":3000}"#
-        );
-    }
 
     /// ERR-1・#2774: gpu の全分類が同名の core の `ErrorCode` へ写る（`Internal` へ落ちるのは `INTERNAL` だけ）。
     #[test]

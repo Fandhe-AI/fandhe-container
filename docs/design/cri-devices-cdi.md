@@ -64,7 +64,11 @@ CRI の `ContainerConfig.devices`（`Device{container_path, host_path, permissio
   資格情報のまま実行ファイルと作業ディレクトリ（状態ルート直下の `@cdi-hooks`。0700）を検査して fd で持つ（不合格の
   監査は下の「受け入れの前に」）。core の init が pivot の前（`mount_binds` の後・`readonly_paths` の前。
   [gpu-rootfs-overlay](gpu-rootfs-overlay.md) の順序の契約）で検査済みの fd から実行する（段 `cdi_hooks`）。
-  rootful は `Unimplemented`。残余: 各 hook の計測は init の中で取るため supervisor の `OpRecorder` へ届かない
+  rootful は `Unimplemented`。各 hook の成否と時間は
+  `PrePivotReport`（#5585）で supervisor の `OpRecorder` へ写し、1 行 1 JSON の `start_metrics`（start の成功・失敗・
+  期限切れのどれでも出る）と `restart_metrics`（再起動の launch。値は start からの累積）に op `pre_pivot_hook`・
+  `pre_pivot_hook.<CODE>` で出す（REPAIR-4）。launch の期限で init ごと止めた途中の hook の分だけは出ず、
+  `supervisor.start` の失敗として残る
 - 済み: rootless の `deviceNodes` を `CdiStartPlan::apply_to_launch_options` が core の `LaunchOptions` へ検証済みの要求として載せ、
   init が pivot の前にホストの `/dev` のノードと照合して bind する（major / minor は期待値。外から受けた値で作らない）。
   bind したノードと中間ディレクトリの識別子は Landlock の記録（`MountedBy::CdiDeviceNode`・`CdiDeviceDir`）に残す。

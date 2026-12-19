@@ -51,6 +51,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::oci_runtime::{
     LaunchMode, LaunchSpec, LaunchedProcess, ProcessExit, ProcessLauncher,
 };
@@ -1646,6 +1647,8 @@ pub struct LauncherRelauncher {
     /// 起動時に `--stdin` を指定した（core へ `LaunchStdinMode::Pipe` を渡した）か。真なら、再 launch で stdin の書き込み端が
     /// 届かないプロセスを失敗にする（fail-closed。`with_stdin_expected`。SUP-7・CRI-6・#4074）。
     stdin_expected: bool,
+    /// launcher が launch の中の計測を足す記録器（`with_metrics`。REPAIR-4）。
+    metrics: Option<Arc<OpRecorder>>,
     /// 捕捉開始に失敗し terminate も失敗したプロセスのハンドル（[`Relauncher::take_stranded`] が引き渡す）。
     stranded: Mutex<Vec<LateOrphan>>,
 }
@@ -1660,8 +1663,19 @@ impl LauncherRelauncher {
             seccomp: None,
             single_thread: false,
             stdin_expected: false,
+            metrics: None,
             stranded: Mutex::new(Vec::new()),
         }
+    }
+
+    /// 再 launch が `recorder` に計測（CDI の hook の `pre_pivot_hook`）を足したとき、launch の成否を問わず構造化ログ
+    /// `restart_metrics` を 1 行出す（REPAIR-4・GPU-2）。
+    ///
+    /// 形は [`crate::start_entry::start_metrics_line`] と同じで、値は start からの累積。足さなかった再 launch では出さない。
+    #[must_use]
+    pub fn with_metrics(mut self, recorder: Arc<OpRecorder>) -> Self {
+        self.metrics = Some(recorder);
+        self
     }
 
     /// 起動時に `--stdin` を指定していたことを伝える（SUP-7・SUP-3・CRI-6・#4074）。
@@ -1851,12 +1865,23 @@ impl Relauncher for LauncherRelauncher {
         } else {
             timeout
         };
+        let metrics = || {
+            let recorder = self.metrics.as_deref()?;
+            Some(crate::start_entry::metrics_line(
+                "restart_metrics",
+                recorder,
+            ))
+        };
+        let before = metrics();
         let launched = self.launcher.launch(&self.spec, launch_timeout);
         // launch の戻り（成否を問わず）で stderr を再開する。以降の attach の報告は通常どおり出る。
         // 再開に失敗すると以降の報告が恒久的に記録されなくなる（REPAIR-4）ため、成功した新プロセスは回収して Err にする。
         let resumed = _resume.map(StderrResume::finish);
         // 新しい捕捉の追記を受けられるよう、attach より前に書き手の受理を再開する。
         drop(_writers);
+        if let Some(line) = metrics().filter(|line| before.as_ref() != Some(line)) {
+            let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+        }
         let process = match launched {
             Ok(p) => p,
             Err(e) => {

@@ -11,7 +11,7 @@
 //!   `DelegatedCgroup::detect()` を remover にして core の `delete` を呼び、`DELETE_RESULT <OK|コード>` を 1 行出す
 //!   （端末のセッション scope は root 所有で検出に失敗するため、試験プロセス自身では delete できない）。
 //! - 失敗する start の役（`--hook-start --root <root> --orphan-token <値> <id>`）: 同じ包み込みの中で supervisor の `run_start` を、
-//!   init の pivot 前に子を起動して戻らない処理と短い launch の期限で呼ぶ（シナリオ M。`hook_start` の doc）。
+//!   init の pivot 前に子を起動して戻らない処理か `--cdi-spec` の CDI の hook と、短い launch の期限で呼ぶ（シナリオ M。`hook_start` の doc）。
 //!
 //! # シナリオ（各シナリオの照合は各関数の doc）
 //! - A: 正常起動 → 監視 → 記録。uid_map・gid_map の選択規則と seccomp の通知経路（SEC-4）も照合する
@@ -28,7 +28,8 @@
 //! - J: `--init` の下の restart ポリシーの適用（SUP-9・SUP-8・SUP-3・#518）
 //! - K: supervisor の SIGKILL で孤児になったコンテナの継続と、`terminate_orphan` での終了（SUP-8・SUP-5・SUP-9・#515）
 //! - L: 次の supervisor の起動時の走査が孤児を止め、監視中のコンテナは止めない（SUP-8・SUP-9・REPAIR-4・#5510）
-//! - M: pid を共有する起動が launch の期限切れで失敗したときの後始末（CRI-2・SUP-1・CORE-2・CORE-4・REPAIR-5・#5573）
+//! - M: pid を共有する起動が launch の期限切れで失敗したときの後始末（CRI-2・SUP-1・CORE-2・CORE-4・REPAIR-5・#5573）と、
+//!   CDI の hook の計測が start・再 launch の構造化ログに出ること（REPAIR-4・GPU-2・#5573）
 //!
 //! # 必要環境
 //! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否する。CORE-5）
@@ -166,13 +167,19 @@ mod linux {
         ExplicitStop, GetStateRequest, KillRequest, Signal, StartRequest, StateRecord, StateStore,
         TraitError,
     };
+    use fandhe_container_gpu::cdi_edits::aggregate_container_edits;
+    use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
     use fandhe_container_supervisor::audit_relay::open_control_audit_relay;
+    use fandhe_container_supervisor::cdi_start::CdiStartPlan;
     use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
     use fandhe_container_supervisor::container_options::store::{GENERATION_ANNOTATION, write_new};
     use fandhe_container_supervisor::control::ControlSignaler;
+    use fandhe_container_supervisor::run::StopToken;
     use fandhe_container_supervisor::seccomp_notify::{NotifyConfig, SeccompNotifyHub};
     use fandhe_container_supervisor::start_contract::StartReport;
-    use fandhe_container_supervisor::start_entry::{ProductionStartDeps, run_start};
+    use fandhe_container_supervisor::start_entry::{
+        ProductionStartDeps, run_start, run_supervised,
+    };
     use fandhe_container_supervisor::state::open_default_store;
     use fandhe_container_supervisor::stream_exec::channel::{
         HelperMessage, StdioSend, recv_from_helper, send_stdio_handover,
@@ -402,8 +409,10 @@ mod linux {
         }
     }
 
-    /// 失敗する start の役（シナリオ M）。本番の `run_start`・`ProductionStartDeps` に [`HangingHook`] と launch の期限
-    /// `HOOK_LAUNCH_TIMEOUT` を渡し、報告を stdout へ、構造化ログを stderr へ出して、`run_start` の終了コードで終わる。
+    /// hook つきの start の役（シナリオ M）。本番の `run_start`・`ProductionStartDeps` に launch の期限 `HOOK_LAUNCH_TIMEOUT` と、
+    /// `--cdi-spec <YAML>` があればその CDI の計画、無ければ [`HangingHook`] を渡す。報告を stdout へ、構造化ログを stderr へ出す。
+    ///
+    /// 起動できたら `on-failure:1` で監視する。終了コードは `run_start` の失敗のものか、監視の結果。
     pub fn hook_start() {
         let args: Vec<String> = std::env::args().collect();
         let root = args
@@ -428,19 +437,33 @@ mod linux {
         let deps = ProductionStartDeps::new(root)
             .with_companions(vec![helper])
             .with_exit_audit_sink(audit)
-            .with_seccomp_hub(Arc::new(hub))
-            .with_pre_pivot_hook_for_test(Arc::new(HangingHook(orphan_token_arg())));
+            .with_seccomp_hub(Arc::new(hub));
+        let deps = match args.windows(2).find(|w| w[0] == "--cdi-spec") {
+            Some(w) => {
+                let spec = parse_cdi_spec(&w[1]).expect("CDI spec");
+                let edits = aggregate_container_edits(&spec, &["0"]).expect("CDI edits");
+                deps.with_cdi_plan_for_test(CdiStartPlan::from_edits(&edits).expect("CDI plan"))
+            }
+            None => deps.with_pre_pivot_hook_for_test(Arc::new(HangingHook(orphan_token_arg()))),
+        };
         let outcome = run_start(
             Box::new(deps),
             &store,
             &Arc::new(OpRecorder::new()),
-            &StartRequest::new(id),
+            &StartRequest::new(id.clone()),
             &timeouts,
             &mut std::io::stdout(),
         );
+        let code = match outcome {
+            Ok(running) => {
+                let restart = "on-failure:1".parse().expect("restart policy");
+                run_supervised(store, id, running, restart, &timeouts, &StopToken::new())
+            }
+            Err(code) => code.get(),
+        };
         // 構造化ログは常駐の書き手が出すため、終わる前に書き終わりを待つ。
         fandhe_container_supervisor::stderr_sink::flush_stderr(Duration::from_secs(5));
-        std::process::exit(outcome.map_or_else(|code| i32::from(code.get()), |_| 0));
+        std::process::exit(i32::from(code));
     }
 
     /// 拒否される syscall 番号（アーキテクチャごとに別。流用しない）。kcmp は x86_64 = 312 / aarch64 = 272、
@@ -2512,9 +2535,116 @@ mod linux {
             sibling_env.record(&sibling_id).status().exit_code(),
             Some(TERM_HANDLER_EXIT)
         );
+        cdi_hook_metrics_reach_the_log();
         println!(
-            "supervisor_bin_real: scenario=M ok (pid shared: a start that timed out with a running child killed it in its own cgroup and kept TIMEOUT; the sibling container kept running)"
+            "supervisor_bin_real: scenario=M ok (pid shared: a start that timed out with a running child killed it in its own cgroup and kept TIMEOUT; the sibling container kept running; CDI hook metrics reached the start and restart logs)"
         );
+    }
+
+    /// シナリオ M の後半: CDI の hook を本番の launcher で init の pivot 前に走らせ、hook の成否・分類・所要時間が、起動の成功・
+    /// hook の失敗・hook の期限切れ・launch の期限切れのどれでも `start_metrics` に、再 launch の分が `restart_metrics` に累積で
+    /// 出ることを照合する（REPAIR-4・GPU-2・SUP-3・#5573）。launch の期限で止めた hook の分は出ない。
+    fn cdi_hook_metrics_reach_the_log() {
+        const TRUE: &str = "{hookName: createContainer, path: /usr/bin/true, args: [x]}";
+        const FALSE: &str = "{hookName: createContainer, path: /usr/bin/false, args: [x]}";
+        const SLOW: &str =
+            "{hookName: createContainer, path: /usr/bin/sleep, args: [sleep, '60'], timeout: 1}";
+        const HANG: &str = "{hookName: createContainer, path: /usr/bin/sleep, args: [sleep, '60']}";
+        let (failed, timeout) = (ErrorCode::FailedPrecondition, ErrorCode::Timeout);
+        // (hook の列, 報告の分類, 計測の行, 最長の所要の下限〔マイクロ秒〕)
+        type Case<'a> = (&'a [&'a str], Option<ErrorCode>, &'a [&'a str], u64);
+        let cases: [Case<'_>; 4] = [
+            (
+                &[TRUE],
+                None,
+                &["start pre_pivot_hook 1/0", "restart pre_pivot_hook 2/0"],
+                1,
+            ),
+            (
+                &[TRUE, FALSE],
+                Some(failed),
+                &[
+                    "start pre_pivot_hook 1/1",
+                    "start pre_pivot_hook.FAILED_PRECONDITION 0/1",
+                ],
+                1,
+            ),
+            (
+                &[TRUE, SLOW],
+                Some(timeout),
+                &[
+                    "start pre_pivot_hook 1/1",
+                    "start pre_pivot_hook.TIMEOUT 0/1",
+                ],
+                1_000_000,
+            ),
+            (
+                &[TRUE, HANG],
+                Some(timeout),
+                &["start pre_pivot_hook 1/0"],
+                1,
+            ),
+        ];
+        for (i, (hooks, want_code, want, min_us)) in cases.into_iter().enumerate() {
+            let env = Env::new(&format!("mh{i}"), true, Probe::Exit7);
+            let id = format!("sbmh{i}{}", std::process::id());
+            env.create(&id);
+            let log = env.dir.join("hook-start.log");
+            let spec = format!(
+                "cdiVersion: \"0.7.0\"\nkind: example.com/gpu\ndevices:\n  - name: \"0\"\n    \
+                 containerEdits:\n      hooks: [{}]\n",
+                hooks.join(", ")
+            );
+            let mut cmd = Command::new("systemd-run");
+            cmd.args(fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS)
+                .arg(std::env::current_exe().expect("current_exe"))
+                .args(["--hook-start", "--cdi-spec", &spec, "--root"])
+                .arg(env.root())
+                .arg(&id)
+                .stderr(std::fs::File::create(&log).expect("create the log file"));
+            let mut sup = spawn_reporting(&mut cmd);
+            let code = match sup.report() {
+                StartReport::Started { .. } => None,
+                StartReport::Failed { code, .. } => Some(code),
+                other => panic!("unexpected report {other:?}"),
+            };
+            let exit_code = sup.exit_code();
+            let text = std::fs::read_to_string(&log).expect("read the log file");
+            assert_eq!(code, want_code, "case {i}: {text}");
+            let want_exit = want_code.map_or(0, |c| i32::from(exit_code_for(c).get()));
+            assert_eq!(exit_code, want_exit, "case {i}: {text}");
+            let rows = hook_metric_rows(&text);
+            let got: Vec<&str> = rows.iter().map(|(row, _)| row.as_str()).collect();
+            assert_eq!(got, want, "case {i}: {text}");
+            assert!(rows[0].1 >= min_us, "case {i}: {text}");
+            assert!(no_probe_remains(), "no probe process may remain");
+        }
+    }
+
+    /// 構造化ログの計測の行から、hook の op だけを（`<start か restart> <op> <成功>/<失敗>`, 最長の所要〔マイクロ秒〕）で取り出す。
+    fn hook_metric_rows(text: &str) -> Vec<(String, u64)> {
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let Some((head, ops)) = line.split_once(r#"_metrics","ops":["#) else {
+                continue;
+            };
+            let event = head.rsplit('"').next().expect("event");
+            for op in ops
+                .split("{\"op\":\"")
+                .filter(|o| o.starts_with("pre_pivot_"))
+            {
+                let (name, rest) = op.split_once('"').expect(op);
+                let number = |key: &str| -> u64 {
+                    let (_, value) = rest.split_once(&format!("\"{key}\":")).expect(op);
+                    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+                    digits.parse().expect(op)
+                };
+                let (success, failure) = (number("success"), number("failure"));
+                let row = format!("{event} {name} {success}/{failure}");
+                rows.push((row, number("max_us")));
+            }
+        }
+        rows
     }
 
     /// スコープ配下に `id` を含む子 cgroup が残っているかを返す。

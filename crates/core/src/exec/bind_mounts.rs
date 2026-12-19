@@ -40,7 +40,7 @@
 //! 2. 同一性: 元が rootfs とその祖先なら `bind_source_contains_rootfs`、状態ルートの鎖と同一・祖先・子孫なら
 //!    `bind_source_reaches_state_root`（SEC-1・SEC-4）。鎖が未固定の集合は `FAILED_PRECONDITION`（fail-closed）。
 //!    bundle・rootfs の配下は受ける。
-//! 3. 先の固定: `PreparedRootfs` の fd から 1 要素ずつ（`path_symlink_or_not_directory`・`bind_target_kind_mismatch`）。無い要素は 0755、
+//! 3. 先の固定: `PreparedRootfs` の fd から 1 要素ずつ（`path_symlink_or_not_directory`・`bind_target_kind_mismatch`）。無い要素は 0755（umask に依らない）、
 //!    通常ファイルの末尾は空の 0644（umask の影響を受ける）。
 //! 4. 先が shared の上なら `target_on_shared_mount`。
 //! 5. `open_tree(OPEN_TREE_CLONE)`（`rbind` だけ `AT_RECURSIVE`）で複製し、切り離したまま `nosuid`・`nodev`（常時）と `ro`・`noexec`
@@ -122,7 +122,9 @@ use crate::sys::{
 use crate::traits::types::ErrorCode;
 
 use super::overlay_layers::overlay_layer_paths;
-use super::tmpfs::{DIR_MODE, check_dev_evidence, display_destination, open_chain, root_display};
+use super::tmpfs::{
+    DIR_MODE, check_dev_evidence, display_destination, fix_dir_mode, open_chain, root_display,
+};
 use super::{
     DeviceReport, ExecError, IdMapping, IsolationStage, MountIsolation, PreparedRootfs,
     USER_NS_INIT_INO, ViolationReason, fd_mount_id, fd_still_at, mount_is_shared,
@@ -2345,7 +2347,8 @@ type CreateProven = Result<Option<(OwnedFd, (u64, u64), Option<String>)>, (&'sta
 ///
 /// `mkdirat` してから名前で開き直すと、その間に別プロセスが改名して別の同名ディレクトリを置ける。そこで
 /// (1) `parent` の中に自分専用（0700・実効 uid 所有）のステージングディレクトリを作って fd で固定し、
-/// (2) その中（別の uid のプロセスは入れない。同じ uid は隔離しない。モジュール doc 参照）に `mkdirat` して fd を開き直し `(dev, ino)` を取り、
+/// (2) その中（別の uid のプロセスは入れない。同じ uid は隔離しない。モジュール doc 参照）に `mkdirat` して fd を開き直し、
+/// mode を umask に依らず 0755 に固定して `(dev, ino)` を取り（配置の前なので、既存のディレクトリには当たらない）、
 /// (3) `RENAME_NOREPLACE` の `renameat2` で `name` へ原子的に移す（inode は変わらない）。
 /// 記録する実体は常に自分が作ったものになる。ステージングディレクトリは成否に関わらず空にして消し、
 /// 削除の失敗はエラーに併記する（SEC-1・REPAIR-4）。
@@ -2413,6 +2416,9 @@ fn create_dir_proven(parent: BorrowedFd<'_>, name: &CString) -> CreateProven {
         Ok(fd) => fd,
         Err(e) => return Err(("open", join_detail(errno(e), unstage(true)))),
     };
+    if let Err(e) = fix_dir_mode(fd.as_fd()) {
+        return Err(("chmod", join_detail(errno(e), unstage(true))));
+    }
     let id = match fstat_fd(fd.as_fd()) {
         Ok(st) => (st.dev, st.ino),
         Err(e) => return Err(("verify", join_detail(errno(e), unstage(true)))),
@@ -2630,6 +2636,7 @@ mod tests {
     use super::*;
     use crate::audit_log::mount::tests::VecSink;
     use crate::audit_log::{AuditDelivery, AuditLayer};
+    use crate::exec::tmpfs::tests::{CHMOD_FAIL, mode_of, reran_with_umask_077, set_mode};
     use crate::exec::{ViolationKind, audit_mount_violation};
     use crate::oci_runtime::parse_config_bytes;
     use crate::test_support::TestTempDir;
@@ -4767,6 +4774,55 @@ mod tests {
                 .expect("exists")
                 .is_none()
         );
+    }
+
+    /// OCI-4・SEC-1: umask 0077 でも作ったディレクトリは 0755 になり、既にあったディレクトリの mode は変えない。
+    #[test]
+    fn oci4_sec1_5613_create_dir_proven_is_0755_under_umask_077() {
+        if reran_with_umask_077(
+            "exec::bind_mounts::tests::oci4_sec1_5613_create_dir_proven_is_0755_under_umask_077",
+        ) {
+            return;
+        }
+        let fx = fx();
+        let pre = fx.rootfs.join("pre");
+        std::fs::create_dir(&pre).expect("pre");
+        assert_eq!(mode_of(&pre), 0o700, "umask 0077 is in effect");
+        set_mode(&pre, 0o711);
+        let root = fx.rootfs_fd();
+        assert!(
+            create_dir_proven(root.as_fd(), &c"pre".to_owned())
+                .expect("exists")
+                .is_none()
+        );
+        assert_eq!(mode_of(&pre), 0o711);
+        let (_fd, _, leftover) = create_dir_proven(root.as_fd(), &c"made".to_owned())
+            .expect("created")
+            .expect("some");
+        assert_eq!(leftover, None);
+        assert_eq!(mode_of(&fx.rootfs.join("made")), 0o755);
+    }
+
+    /// SEC-1・REPAIR-4: mode の固定に失敗したら、配置せずステージングごと消し、既存のものには触らない。
+    #[test]
+    fn sec1_repair4_5613_mode_failure_leaves_nothing_behind() {
+        let fx = fx();
+        let pre = fx.rootfs.join("pre");
+        std::fs::create_dir(&pre).expect("pre");
+        set_mode(&pre, 0o711);
+        let root = fx.rootfs_fd();
+        CHMOD_FAIL.with(|f| f.set(Some(SysError::Os(sys::EPERM))));
+        let err = create_dir_proven(root.as_fd(), &c"made".to_owned()).expect_err("chmod fails");
+        assert_eq!(
+            err,
+            ("chmod", "Operation not permitted (os error 1)".to_owned())
+        );
+        let left: Vec<_> = std::fs::read_dir(&fx.rootfs)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(left, ["pre"]);
+        assert_eq!(mode_of(&pre), 0o711);
     }
 
     /// SEC-1・REPAIR-4: 照合と削除の間に同名の別実体へ差し替えられたら消さず、元の名前へ戻して失敗を返す。

@@ -21,7 +21,7 @@
 //! - **既定の `/dev/shm`**: `--shm-size` 未指定時の既定 64 MiB は集合側（`TmpfsMountSet::ensure_default_dev_shm`）が足す。本段は
 //!   既定の件と利用者指定の件を区別せず、同じ検証・後始末を通す
 //! - **fd 起点**: [`PreparedRootfs`] の新しい mount top の fd から、正規化済みのマウント先を 1 要素ずつ
-//!   `O_PATH|O_DIRECTORY|O_NOFOLLOW` で辿る。存在しない要素は 0755 で作り、同じ方法で開き直す。symlink・非ディレクトリは
+//!   `O_PATH|O_DIRECTORY|O_NOFOLLOW` で辿る。存在しない要素は 0755（umask に依らない）で作り、同じ方法で開き直す。symlink・非ディレクトリは
 //!   `path_symlink_or_not_directory` の違反記録付きで拒否する（rootfs の外へマウントしない）。マウント先は検証済みの fd
 //!   のまま新マウント API へ渡し（`move_mount(2)` の空パス + fd 指定）、`mount(2)`・パス文字列（`/proc/thread-self/fd/N` を
 //!   含む）・`data` 文字列を使わない
@@ -433,11 +433,31 @@ pub(super) fn tmpfs_mount_error(e: SysError, destination: &str) -> ExecError {
     )
 }
 
+/// 自分が作ったマウント先のディレクトリの mode を、umask に依らず [`DIR_MODE`] に固定する（`mkdirat` の mode は
+/// umask で削られ、0077 だとコンテナ内の root 以外が途中の親を辿れない）。名前でなく、開いた fd の実体に当てる。
+/// 既に 0755 なら何もしない（chmod を拒む FS で、umask が緩いときに動いていた起動を落とさない）。
+pub(super) fn fix_dir_mode(dir: BorrowedFd<'_>) -> Result<(), SysError> {
+    use std::os::unix::fs::MetadataExt as _;
+    #[cfg(test)]
+    if let Some(e) = tests::CHMOD_FAIL.with(|f| f.take()) {
+        return Err(e);
+    }
+    let meta = dir
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).metadata());
+    if meta.is_ok_and(|m| m.mode() & 0o777 == DIR_MODE) {
+        return Ok(());
+    }
+    sys::chmod_pinned(dir, DIR_MODE)
+}
+
 /// `root` から `names` を 1 要素ずつ `O_PATH|O_DIRECTORY|O_NOFOLLOW` で開く。
 ///
-/// `created` が `Some` なら、無い要素を 0755 で作ってから同じ方法で開き直し、`mkdirat` が成功した要素の
-/// 添字を追記する（途中で失敗しても、それまでに作った分は残る。マウント先の準備）。`None` なら作らずに
-/// `path_missing` の違反記録付きで拒否する（事後検証・後始末。副作用を持たせない）。
+/// - `created` が `Some`: 無い要素を作って開き直し、`mkdirat` が成功した要素の添字を追記してから mode を 0755 に
+///   固定する。失敗しても作った分は残り、呼び出し側が添字で消す。既存・競合で先に作られた要素の mode は変えない
+/// - `created` が `None`: 作らずに `path_missing` の違反記録付きで拒否する（事後検証・後始末。副作用を持たせない）
+/// - 残余: 作成と開き直しの間に親へ書ける者（rootfs を共有する別コンテナなど）が改名で差し替えると、同じ親の中の
+///   別のディレクトリが 0755 になりうる。`create_dir_proven` の手順は `renameat2` 未対応の FS で tmpfs を拒むため使わない
 pub(super) fn open_chain(
     root: BorrowedFd<'_>,
     rootfs: &std::path::Path,
@@ -454,18 +474,29 @@ pub(super) fn open_chain(
         let next = match sys::open_dir_path_nofollow(Some(parent), &c) {
             Ok(fd) => fd,
             Err(SysError::Os(sys::ENOENT)) if created.is_some() => {
-                match sys::mkdir_at(parent, &c, DIR_MODE) {
+                #[cfg(test)]
+                if tests::MKDIR_RACE.with(|f| f.take()) {
+                    sys::mkdir_at(parent, &c, 0o700).expect("racer mkdir");
+                }
+                let made = match sys::mkdir_at(parent, &c, DIR_MODE) {
                     Ok(()) => {
+                        // mode の固定に失敗しても後始末が消せるよう、先に記録する。
                         if let Some(list) = created.as_deref_mut() {
                             list.push(index);
                         }
+                        true
                     }
-                    Err(SysError::Os(sys::EEXIST)) => {}
+                    Err(SysError::Os(sys::EEXIST)) => false,
                     Err(e) => return Err(ExecError::from_sys(e, STAGE, "mkdirat(mount target)")),
-                }
+                };
                 // 競合で先に作られた場合も、開き直しで種別（symlink・非ディレクトリ）を検証する。
-                sys::open_dir_path_nofollow(Some(parent), &c)
-                    .map_err(|e| open_error(e, true, rootfs, names).at_stage(STAGE))?
+                let fd = sys::open_dir_path_nofollow(Some(parent), &c)
+                    .map_err(|e| open_error(e, true, rootfs, names).at_stage(STAGE))?;
+                if made {
+                    fix_dir_mode(fd.as_fd())
+                        .map_err(|e| ExecError::from_sys(e, STAGE, "chmod(mount target)"))?;
+                }
+                fd
             }
             Err(e) => return Err(open_error(e, true, rootfs, names).at_stage(STAGE)),
         };
@@ -687,6 +718,74 @@ pub(super) mod tests {
         /// 次の `umount_tmpfs_syscall` に返させる失敗（後始末の失敗の注入用）。
         pub(in crate::exec) static UMOUNT_FAIL: std::cell::Cell<Option<SysError>> =
             const { std::cell::Cell::new(None) };
+    }
+
+    thread_local! {
+        /// 次の `fix_dir_mode` に返させる失敗（mode の固定の失敗の注入用。1 回で消える）。
+        pub(in crate::exec) static CHMOD_FAIL: std::cell::Cell<Option<SysError>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    thread_local! {
+        /// 真なら、次の `open_chain` の `mkdirat` の直前に、他者が同じ名前を 0700 で作る（1 回で消える）。
+        pub(in crate::exec) static MKDIR_RACE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    /// 試験 `name` を umask 0077 の子プロセスで実行し直す。親では子の成功を確かめて `true`、子の中では `false`。
+    /// umask はプロセス全体に効くため、並行する試験のある自分の umask は変えない。
+    pub(in crate::exec) fn reran_with_umask_077(name: &str) -> bool {
+        const MARK: &str = "FANDHE_UMASK_077_CHILD";
+        if std::env::var_os(MARK).is_some() {
+            return false;
+        }
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-umask",
+            std::time::Duration::from_secs(10),
+        );
+        let log = scratch.path().join("child.log");
+        let file = std::fs::File::create(&log).expect("log");
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "umask 077; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().expect("current exe"))
+            .args(["--exact", name, "--test-threads=1"])
+            .env(MARK, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(file.try_clone().expect("dup"))
+            .stderr(file)
+            .spawn()
+            .expect("spawn");
+        // 相手の終了待ちには期限を設ける（REPAIR-5）。`exec` で置き換わるため、止める相手は試験バイナリ自身。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            if let Some(st) = child.try_wait().expect("try_wait") {
+                break Some(st);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let output = std::fs::read_to_string(&log).unwrap_or_default();
+        // 名前の誤りで 0 件の成功になっていないことも確かめる。
+        assert!(
+            status.is_some_and(|st| st.success()) && output.contains("1 passed"),
+            "{status:?}\n{output}"
+        );
+        true
+    }
+
+    /// `path` の mode（種別を除く）。
+    pub(in crate::exec) fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path).expect("metadata").mode() & 0o7777
+    }
+
+    pub(in crate::exec) fn set_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
     }
 
     pub(in crate::exec) fn take_umounts() -> Vec<String> {
@@ -1188,5 +1287,64 @@ pub(super) mod tests {
             err.message,
             "orig; cleanup failed: umount2(/a\\nlevel=error/b) failed: not supported by the kernel or the target architecture"
         );
+    }
+
+    /// SUP-12・SEC-1: umask 0077 でも、作った親とマウント先は 0755 になり、既にあったディレクトリの mode は変えない。
+    #[test]
+    fn sup12_sec1_5613_created_dirs_are_0755_under_umask_077() {
+        if reran_with_umask_077(
+            "exec::tmpfs::tests::sup12_sec1_5613_created_dirs_are_0755_under_umask_077",
+        ) {
+            return;
+        }
+        let tmp = Tmp::new("umask");
+        let pre = tmp.0.join("pre");
+        std::fs::create_dir(&pre).expect("pre");
+        assert_eq!(mode_of(&pre), 0o700, "umask 0077 is in effect");
+        set_mode(&pre, 0o711);
+        let fd = tmp.fd();
+        let s = set(&[("/pre/a/b", None), ("/x", None)]);
+        mount_tmpfs_at(fd.as_fd(), &s, &not_shared, &|| {}).expect("mount");
+        assert_eq!(mode_of(&pre), 0o711);
+        for made in ["pre/a", "pre/a/b", "x"] {
+            assert_eq!(mode_of(&tmp.0.join(made)), 0o755, "{made}");
+        }
+    }
+
+    /// SEC-1: 開く試みと作成の間に他者が先に作ったディレクトリは、mode を変えず、後始末の対象にも入れない。
+    #[test]
+    fn sec1_5613_dir_created_by_a_racer_keeps_its_mode() {
+        let tmp = Tmp::new("mkdirrace");
+        let fd = tmp.fd();
+        let mut created = Vec::new();
+        MKDIR_RACE.with(|f| f.set(true));
+        let names = [OsStr::new("theirs"), OsStr::new("ours")];
+        open_chain(fd.as_fd(), &tmp.0, &names, Some(&mut created)).expect("open");
+        assert_eq!(created, vec![1]);
+        assert_eq!(mode_of(&tmp.0.join("theirs")), 0o700);
+        assert_eq!(mode_of(&tmp.0.join("theirs/ours")), 0o755);
+    }
+
+    /// SEC-1・REPAIR-4: mode の固定に失敗したら、作ったディレクトリだけを消し、既存のものは mode も中身も残す。
+    #[test]
+    fn sec1_repair4_5613_mode_failure_removes_only_created_dirs() {
+        let tmp = Tmp::new("chmodfail");
+        let _ = take_calls();
+        let pre = tmp.0.join("pre");
+        std::fs::create_dir(&pre).expect("pre");
+        set_mode(&pre, 0o711);
+        let fd = tmp.fd();
+        CHMOD_FAIL.with(|f| f.set(Some(SysError::Os(sys::EPERM))));
+        let err = mount_tmpfs_at(fd.as_fd(), &set(&[("/pre/a/b", None)]), &not_shared, &|| {})
+            .expect_err("chmod fails");
+        assert_eq!(err.stage, IsolationStage::MountTmpfs);
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_eq!(
+            err.message,
+            "chmod(mount target) failed: Operation not permitted (os error 1)"
+        );
+        assert_eq!(take_calls(), Vec::new());
+        assert_eq!(std::fs::read_dir(&pre).expect("read_dir").count(), 0);
+        assert_eq!(mode_of(&pre), 0o711);
     }
 }

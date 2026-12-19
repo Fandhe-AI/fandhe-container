@@ -327,10 +327,8 @@ mod imp {
             })?;
             let parent = c_name(OVERLAY_DIR)?;
             self.make(bundle, &rootfs, 0o755)?;
-            self.make(bundle, &parent, 0o700)?;
-            // 作った実体を fd で固定し、upper・work はその fd から作る（名前の差し替えを辿らない）。
-            let id = self.created.last().map(|c| c.identity);
-            let pinned = pin_created(bundle, &parent, id, 0o700)?;
+            // upper・work は固定した fd から作る（名前の差し替えを辿らない）。
+            let pinned = self.make(bundle, &parent, 0o700)?;
             self.make(pinned.as_fd(), &c_name("upper")?, 0o755)?;
             self.make(pinned.as_fd(), &c_name("work")?, 0o700)?;
             let (Some(upper), Some(work)) = (self.created.get(2), self.created.get(3)) else {
@@ -354,12 +352,13 @@ mod imp {
             self.owner.as_ref()
         }
 
+        /// `name` を排他作成して記録し、mode を umask に依らず `mode` に固定した fd を返す。既にあれば触らない。
         fn make(
             &mut self,
             parent: BorrowedFd<'_>,
             name: &CStr,
             mode: u32,
-        ) -> Result<(), TraitError> {
+        ) -> Result<OwnedFd, TraitError> {
             sys::mkdir_at(parent, name, mode).map_err(|e| match e {
                 SysError::Os(n) if n == sys::EEXIST => TraitError::new(
                     ErrorCode::AlreadyExists,
@@ -367,20 +366,31 @@ mod imp {
                 ),
                 e => internal(e),
             })?;
+            self.adopt(parent, name, mode)
+        }
+
+        /// 作った直後の `name` を巻き戻しの対象に記録し、mode を固定する（[`pin_created`]）。
+        fn adopt(
+            &mut self,
+            parent: BorrowedFd<'_>,
+            name: &CStr,
+            mode: u32,
+        ) -> Result<OwnedFd, TraitError> {
             // 実体を読めなければ記録しない（巻き戻しの対象から外し、残す側に倒す）。
             let identity = identity_at(parent, name)?;
-            let parent = parent.try_clone_to_owned().map_err(|_| {
+            let owned_parent = parent.try_clone_to_owned().map_err(|_| {
                 TraitError::new(
                     ErrorCode::Internal,
                     "failed to create rootfs overlay directories",
                 )
             })?;
+            // 固定に失敗しても巻き戻しが消せるよう、先に記録する。
             self.created.push(Created {
-                parent,
+                parent: owned_parent,
                 name: name.to_owned(),
                 identity,
             });
-            Ok(())
+            pin_created(parent, name, Some(identity), mode)
         }
 
         /// `rootfs` が作った rootfs の実体か（検証済みの経路が差し替えられていないことの確認）。
@@ -406,9 +416,13 @@ mod imp {
         }
     }
 
-    /// 作ったディレクトリ `name` をリンク非追従で固定し、mode を umask に依らず `mode` にする。umask が所有者の
-    /// 読み取りを落とすと、[`sync_dir`] が開き直せず一般ユーザーの create が失敗するため。`created`（作成時の
-    /// 実体）と違えば、mode を変えずに拒否する（自分が作ったものだけを、名前でなく固定した実体で変える。SEC-1）。
+    /// 作ったディレクトリ `name` をリンク非追従で固定し、mode を umask に依らず `mode` にする。
+    ///
+    /// - 理由: umask 0077 だと upper の mode を継ぐコンテナの `/` を root 以外が辿れず、所有者の読み取りを落とす
+    ///   umask だと一般ユーザーの create（[`sync_dir`]）や start が開けない
+    /// - エラー: `created`（作成直後に読んだ実体）と違えば、mode を変えずに拒否する（名前でなく固定した実体で
+    ///   変える。SEC-1）
+    /// - 前提: mkdir から実体を読むまでの差し替えは見分けられない。bundle へ書ける者は信頼する
     fn pin_created(
         parent: BorrowedFd<'_>,
         name: &CStr,
@@ -537,6 +551,60 @@ mod imp {
             let pinned = pin((dev, ino)).expect("pin");
             sync_dir(pinned.as_fd()).expect("sync");
             assert_eq!(stat().mode() & 0o7777, 0o700);
+        }
+
+        /// OCI-2・SEC-1: 作った直後に umask で削られた mode（0077・0500・0700 相当）から始めても、rootfs・upper は
+        /// 0755、work は 0700 に固定し、どれも巻き戻しの対象に残す。
+        #[test]
+        fn oci2_5611_shaved_dir_modes_are_fixed_and_rolled_back() {
+            use std::os::unix::fs::PermissionsExt;
+            let (_s, dir) = crate::test_support::scratch_child("bo-shaved", "t");
+            let parent =
+                sys::open_dir_path_nofollow(None, &c_name(dir.to_str().unwrap()).unwrap()).unwrap();
+            let mut dirs = BundleOverlayDirs {
+                created: Vec::new(),
+                marked: None,
+                owner: None,
+            };
+            for (name, shaved, want) in [
+                ("rootfs", 0o700, 0o755),
+                ("upper", 0o255, 0o755),
+                ("work", 0o000, 0o700),
+            ] {
+                let sub = dir.join(name);
+                std::fs::create_dir(&sub).expect("dir");
+                std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(shaved)).unwrap();
+                dirs.adopt(parent.as_fd(), &c_name(name).unwrap(), want)
+                    .expect(name);
+                let mode = std::fs::metadata(&sub).unwrap().mode();
+                assert_eq!(mode & 0o7777, want, "{name}");
+            }
+            dirs.rollback();
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+
+        /// SEC-1: 既にあったディレクトリは `AlreadyExists` で拒否し、mode を変えず、消さない。先に作った rootfs は戻す。
+        #[test]
+        fn sec1_5611_existing_dir_mode_is_untouched() {
+            use std::os::unix::fs::PermissionsExt;
+            for existing in ["rootfs", OVERLAY_DIR] {
+                let (_s, bundle) = crate::test_support::scratch_child("bo-exist", "t");
+                let sub = bundle.join(existing);
+                std::fs::create_dir(&sub).expect("dir");
+                std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o711)).unwrap();
+                let lock = BundleLock::acquire(&bundle).expect("lock");
+                let err = BundleOverlayDirs::create(&lock, OsStr::new("rootfs"))
+                    .err()
+                    .expect(existing);
+                assert_eq!(err.code(), ErrorCode::AlreadyExists, "{existing}");
+                let mode = std::fs::metadata(&sub).unwrap().mode();
+                assert_eq!(mode & 0o7777, 0o711, "{existing}");
+                let left: Vec<_> = std::fs::read_dir(&bundle)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                assert_eq!(left, [OsStr::new(existing)]);
+            }
         }
 
         /// SEC-1: 巻き戻しは排他作成できた印の実体だけを消し、同じ名前の別の実体は残す。

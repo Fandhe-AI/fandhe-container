@@ -246,14 +246,17 @@ fn oci2_oci5_5395_create_with_image_records_rootfs_overlay() {
 
 /// OCI-2・SEC-1(#5395): core が bundle へ作った層は、印のトークンと upper・work の (dev, ino) を
 /// `rootfsOverlay.owner` に書き、再オープンの読み戻しも一致する。呼び出し側の記録（上の試験）は証跡を持たない。
+/// 作った 3 つの mode は rootfs・upper が 0755、work が 0700（#5611）。umask は変えず、setgid を継がせる bundle で
+/// mkdir の結果を指定とずらす。ずれるのは rootfs だけで、upper・work の固定は `bundle_overlay` の単体試験で見る。
 #[test]
 fn oci2_sec1_5395_bundle_overlay_records_owner_marker() {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let sb = Sandbox::new();
     let bundle = sb.dir.join("bundle");
     for d in ["rootfs", "upper", "work"] {
         std::fs::remove_dir(bundle.join(d)).expect("rm");
     }
+    std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o2755)).expect("setgid");
     let refs = Refs::default();
     let m = manifest();
     let record = create_with_image(
@@ -263,6 +266,14 @@ fn oci2_sec1_5395_bundle_overlay_records_owner_marker() {
         &sb.request(),
     )
     .expect("create");
+    for (dir, want) in [
+        ("rootfs", 0o755),
+        (".fandhe-overlay/upper", 0o755),
+        (".fandhe-overlay/work", 0o700),
+    ] {
+        let mode = std::fs::metadata(bundle.join(dir)).unwrap().mode();
+        assert_eq!(mode & 0o7777, want, "{dir}");
+    }
     let owner = record
         .rootfs_overlay()
         .and_then(|o| o.owner())

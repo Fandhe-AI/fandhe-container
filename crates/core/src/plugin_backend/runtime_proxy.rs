@@ -6,15 +6,16 @@
 //! 受け取る。往復・採番・応答のエンベロープの検証は親の [`RuntimeRpcSession`] が行い、本モジュールは
 //! core の型と DTO の変換と、応答の本体（種別・id・状態と pid / exit_code の組）の検査だけを持つ。
 
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use fandhe_container_plugin::{
     CreateBody, DeleteBody, Frame, IdBody, KillBody, PluginCallOutcome, PluginCallRecord,
-    PluginError, PluginErrorCode, PluginSession, PluginSessionShutdown, PluginStderr,
-    PluginTermination, ResidentShutdown, RuntimeAnnotations, RuntimeBundle, RuntimeId,
-    RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
+    PluginError, PluginErrorCode, PluginModeKind, PluginSession, PluginSessionShutdown,
+    PluginStderr, PluginTermination, ResidentShutdown, RuntimeAnnotations, RuntimeBundle,
+    RuntimeId, RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState,
+    StatusBody,
 };
 
 use super::{AuditPeerAuthObserver, FrameExchange, RuntimeRpcSession, trait_error_from_plugin};
@@ -54,7 +55,12 @@ use crate::traits::{
 /// `Unimplemented` で返す間（plugin-macos。W7）は最初の照会の `Unimplemented` がそのまま返る。
 pub struct PluginContainerRuntime<X> {
     session: Mutex<RuntimeRpcSession<X>>,
+    /// 往復の失敗で閉じた常駐セッションの置き場（[`SessionExchange`] と共有。[`Self::from_exchange`] だけがつなぐ）。
+    failed: FailedSession,
 }
+
+/// 往復に失敗した常駐の [`PluginSession`] を、終了の診断を取り出すまで預かる場所。
+type FailedSession = Arc<Mutex<Option<PluginSession>>>;
 
 impl<X> std::fmt::Debug for PluginContainerRuntime<X> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -140,6 +146,7 @@ impl<X: FrameExchange> PluginContainerRuntime<X> {
     pub fn new(session: RuntimeRpcSession<X>) -> Self {
         Self {
             session: Mutex::new(session),
+            failed: FailedSession::default(),
         }
     }
 
@@ -448,8 +455,13 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
 ///
 /// Linux の常駐の子はセッションを開いたスレッドの終了で SIGKILL される（`PluginSession::start` の
 /// スレッド寿命の契約。PLUG-7）。呼び出し側はそのスレッドを往復の間生かしておく。
+///
+/// 常駐の往復が失敗したら、セッションを捨てずに `failed` へ移す。子は失敗を返す前に plugin 側が回収済みで、
+/// 残るのは終了状況と stderr の収集だけ。stderr の読み切りは [`PluginContainerRuntime::shutdown`] まで待たない。
 pub struct SessionExchange {
-    session: PluginSession,
+    /// 往復に使えるセッション。`failed` へ移した後は `None`。
+    session: Option<PluginSession>,
+    failed: FailedSession,
     audit: AuditPeerAuthObserver,
     recorder: Arc<OpRecorder>,
 }
@@ -470,7 +482,8 @@ impl SessionExchange {
         recorder: Arc<OpRecorder>,
     ) -> Self {
         Self {
-            session,
+            session: Some(session),
+            failed: FailedSession::default(),
             audit,
             recorder,
         }
@@ -518,13 +531,21 @@ fn record_call(recorder: &OpRecorder, operation: &str, success: bool, elapsed: D
 impl FrameExchange for SessionExchange {
     fn exchange(&mut self, request: &Frame) -> Result<Frame, PluginError> {
         let recorder = &self.recorder;
-        let result = self
-            .session
-            .call_observed(request, &mut self.audit, &mut |record| {
-                record_plugin_call(recorder, record);
-            });
+        let Some(session) = self.session.as_mut() else {
+            return Err(PluginError::new(
+                PluginErrorCode::FailedPrecondition,
+                "plugin backend session is closed",
+            ));
+        };
+        let resident = session.mode() == PluginModeKind::Resident;
+        let result = session.call_observed(request, &mut self.audit, &mut |record| {
+            record_plugin_call(recorder, record);
+        });
         // 記録の成否は往復の結果を変えない（届かなかった分は flush が数えて固定の 1 行を出す）。
         let _ = self.audit.flush();
+        if result.is_err() && resident {
+            *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = self.session.take();
+        }
         result
             .map(PluginCallOutcome::into_response)
             .map_err(frame_violation_as_data_loss)
@@ -562,9 +583,20 @@ impl BackendShutdownError {
 }
 
 impl PluginContainerRuntime<SessionExchange> {
+    /// `exchange` の往復の失敗の後も [`Self::shutdown`] が終了の診断を返せる proxy を作る。
+    pub(super) fn from_exchange(exchange: SessionExchange, recorder: Arc<OpRecorder>) -> Self {
+        let failed = Arc::clone(&exchange.failed);
+        Self {
+            session: Mutex::new(RuntimeRpcSession::new(exchange, recorder)),
+            failed,
+        }
+    }
+
     /// セッションを閉じ、常駐の子の終了状況と stderr を返す（MAC-4。EOF を送り `PLUGIN_EXIT_TIMEOUT` まで待ち、過ぎたら kill）。
     ///
-    /// - 戻り値: 常駐なら `Some`（stderr は untrusted・上限つき）。都度起動と、往復の失敗で閉じた後（子は回収済み）は `None`
+    /// - 戻り値: 常駐なら `Some`（stderr は untrusted・上限つき）。都度起動は `None`
+    /// - 往復の失敗で閉じた後: 入口が開いたランタイムなら、回収済みの子の終了状況と stderr を同じ形で返す（子は待たない）
+    /// - 応答の検証の違反（id・種別の不一致など）で閉じた後: 子は kill・回収済みで、終了状況を残さず `None`
     /// - エラー: 終了待ち・回収の失敗（非 0 の終了を含む）は [`trait_error_from_plugin`] の写像で、stderr も残す。
     ///   毒されたロックは `Unavailable`（stderr なし）
     pub fn shutdown(self) -> Result<Option<ResidentShutdown>, BackendShutdownError> {
@@ -576,10 +608,15 @@ impl PluginContainerRuntime<SessionExchange> {
                 termination: None,
                 stderr: None,
             })?;
-        let Some(exchange) = session.into_exchange() else {
+        let failed = self
+            .failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(session) = session.into_exchange().and_then(|x| x.session).or(failed) else {
             return Ok(None);
         };
-        match exchange.session.shutdown() {
+        match session.shutdown() {
             Ok(PluginSessionShutdown::Resident(r)) => Ok(Some(r)),
             Ok(_) => Ok(None),
             Err(e) => Err(BackendShutdownError {

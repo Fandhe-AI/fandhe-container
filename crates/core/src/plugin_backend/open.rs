@@ -30,8 +30,7 @@ use fandhe_container_plugin::{
 };
 
 use super::{
-    AuditPeerAuthObserver, FrameExchange, PeerAuditTarget, PluginContainerRuntime,
-    RuntimeRpcSession, SessionExchange,
+    AuditPeerAuthObserver, FrameExchange, PeerAuditTarget, PluginContainerRuntime, SessionExchange,
 };
 use crate::audit_log::AuditSink;
 use crate::observability::{OpName, OpOutcome, OpRecorder};
@@ -389,10 +388,10 @@ fn open_unrecorded(
     })?;
     // 起動時の接続で積んだ拒否を、最初の往復を待たずに送る（起動の失敗時は drop が送る。届かなかった分は再送しない）。
     let _ = peer_audit.flush();
-    Ok(PluginContainerRuntime::new(RuntimeRpcSession::new(
+    Ok(PluginContainerRuntime::from_exchange(
         SessionExchange::new(session, peer_audit, Arc::clone(&options.recorder)),
         options.recorder,
-    )))
+    ))
 }
 
 /// 開いたランタイムへ死活確認（`ping`）を 1 往復させ、失敗を入口の種別へ写す（4.10）。

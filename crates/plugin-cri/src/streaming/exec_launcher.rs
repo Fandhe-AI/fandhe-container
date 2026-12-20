@@ -60,6 +60,7 @@ const MSG_TOO_MANY_SESSIONS: &str = "too many exec sessions";
 pub(crate) const HANDOVER_BUDGET: Duration = Duration::from_secs(5);
 
 /// `Started`（と tty の `PtyMaster`）を待つ上限。cri の `launch_timeout` の既定 30 秒より短くする。
+/// 前の段の待ちと足すと 30 秒を超えうる（[`REAP_WAIT`] を参照）。
 pub(crate) const STARTED_BUDGET: Duration = Duration::from_secs(25);
 
 /// SIGKILL 後に回収スレッドが終了を待つ上限。超えた helper は保持一覧（`Shared::stuck`）へ移す（REPAIR-5）。
@@ -69,7 +70,12 @@ pub(crate) const REAP_BUDGET: Duration = Duration::from_secs(10);
 pub(crate) const REAP_POLL: Duration = Duration::from_millis(50);
 
 /// 回収中の helper で保持の上限に達しているとき、新しい exec が空きを待つ上限。
-/// 正常な回収（`REAP_POLL` の 1〜2 回）より十分長く、`STARTED_BUDGET` と足しても cri の `launch_timeout` の既定 30 秒に収まる値。
+/// 正常な回収（`REAP_POLL` の 1〜2 回）より十分長い値。
+///
+/// 起動は `REAP_WAIT`・[`HANDOVER_BUDGET`]・[`STARTED_BUDGET`] を直列に待つ。全部が上限まで掛かると 2＋5＋25＝32 秒で、cri の
+/// `launch_timeout`（ExecSync は `EXEC_SYNC_LAUNCH_TIMEOUT`）の既定 30 秒を超える。段ごとの期限は和を収めず、外側の期限が
+/// 先に切る前提にする。そのときは `launch` の future の drop が取消（`LaunchCancel`）になって起動済みの helper を kill し、
+/// 呼び出し元には段ごとの失敗でなく起動の期限切れとして返る（CRI-6・REPAIR-5・#5642）。
 pub(crate) const REAP_WAIT: Duration = Duration::from_secs(2);
 
 /// helper の期限（`--timeout-ms`）に足す、`Result` を待つ余裕。

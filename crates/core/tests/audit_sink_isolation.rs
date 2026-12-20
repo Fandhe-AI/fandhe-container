@@ -12,6 +12,7 @@
 //! - 両経路が失敗し通知先も止まる: `record` は `INTERNAL` を期限内に返し、スレッドは残らず、続く `record` も fork できる
 //! - 通知の子が未回収の上限・panic・書き込み前の時間切れ・行の途中の失敗になっても、通知 1 行は
 //!   スレッドで出し直す
+//! - 出し直しのスレッドが期限で切り離されると、後から出力先の排他を取れても書かない（ERR-1・#5225）
 //! - 複数スレッドのプロセス: fork できないため主経路は試行せず `isolation_unavailable` で代替経路へ進む
 //! - 主経路の fork が `EAGAIN`（自プロセスの `RLIMIT_NPROC` の soft を記録の間だけ 1 に下げる。Linux のみ。上限を免除される
 //!   init の user namespace の root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE` は適用外）: 失敗種別 `isolation_fork_again`
@@ -165,6 +166,8 @@ mod imp {
         StuckBeforeStartInChild(PathBuf),
         /// 子プロセスの中では先頭の `n` バイトだけ書いて失敗し、親ではファイルへ追記する。
         FragmentInChild(PathBuf, usize),
+        /// 子プロセスの中では panic し、親では門が開くまで出力先の排他を取る段で止まってからファイルへ追記する。
+        GatedInParent(PathBuf, Arc<Mutex<std::sync::mpsc::Receiver<()>>>),
     }
 
     /// 先頭の `left` バイトだけファイルへ書き、それ以降の書き込みを失敗させる（行の途中での書き込み失敗）。
@@ -260,6 +263,13 @@ mod imp {
                         }
                         append_to(path)
                     }
+                    Notify::GatedInParent(path, gate) => {
+                        if std::process::id() != parent {
+                            std::panic::resume_unwind(Box::new("notify child aborts"));
+                        }
+                        let _ = gate.lock().unwrap().recv();
+                        append_to(path)
+                    }
                 }
             }),
             Duration::from_millis(200),
@@ -348,6 +358,7 @@ mod imp {
         panicking_notify_child_is_retried_on_a_thread();
         notify_child_timed_out_before_writing_is_retried();
         notify_child_failing_mid_line_is_retried_after_a_newline();
+        abandoned_notify_thread_does_not_write_after_the_final_line();
         multi_threaded_process_skips_the_primary();
         #[cfg(target_os = "linux")]
         {
@@ -1132,6 +1143,29 @@ mod imp {
         );
         wait_single_threaded();
         let _ = std::fs::remove_file(&notice);
+    }
+
+    /// ERR-1・REPAIR-5・SEC-4・#5225: 出し直しのスレッドが出力先の排他を取れないまま期限（200 ms）で切り離される
+    /// と、`record` が戻った後に最終行が書かれ、その後でスレッドが排他を取れても通知は書かない。最終行が出力の
+    /// 最終行のまま残る（CLI の stderr の最終行がエラー行である約束）。
+    fn abandoned_notify_thread_does_not_write_after_the_final_line() {
+        const FINAL_LINE: &str = "{\"level\":\"error\",\"event\":\"cli_error\"}\n";
+        let out = tmp_marker("abandoned-notice");
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (sink, _seen) = sink(
+            relative_primary(),
+            false,
+            Notify::GatedInParent(out.clone(), Arc::new(Mutex::new(gate_rx))),
+            tmp_marker("abandoned"),
+        );
+        let e = sink.record(&record()).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Internal);
+        std::fs::write(&out, FINAL_LINE).unwrap();
+        gate_tx.send(()).unwrap();
+        // スレッドが終わる（書くか書かないかを決め終える）まで待つ。
+        wait_single_threaded();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), FINAL_LINE);
+        let _ = std::fs::remove_file(&out);
     }
 
     /// REPAIR-5・SEC-4・CORE-1・#1594: `SIGCHLD` が `SIG_IGN`（子が自動回収され `waitpid` が `ECHILD`）でも、

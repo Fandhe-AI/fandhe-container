@@ -444,24 +444,37 @@ fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> R
 ///
 /// この create が作った vm 用ディレクトリは、失敗で何も残さなかったときだけ保持役の終了を待って消す
 /// （段は `vm_keeper_create_cleanup`）。消せなければ元の失敗に添えて残し、delete が片付ける。
+/// 登録が失敗したら、届いたかもしれない登録が保持役を残さないよう、待つ前に解除を 1 回送る（時間は待ちの上限から引き、
+/// 失敗は元の失敗を変えない）。他の create の登録を消しうる、既定の保持役と既に在った vm 用ディレクトリへは送らない。
 fn create_with(
     keeper: &Keeper,
     recorder: &OpRecorder,
     plan: CreatePlan,
     exit_wait: Duration,
 ) -> Result<(), Failed> {
-    let (failed, clean) = match create_body(keeper, recorder, plan) {
+    let id = plan.id.clone();
+    let (failed, left) = match create_body(keeper, recorder, plan) {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
-    if !(keeper.made_vm && clean) {
+    if !keeper.made_vm || left == Left::Kept {
         return Err(failed);
+    }
+    let started = Instant::now();
+    if left == Left::MaybeRegistered {
+        let sent = keeper.client.unregister(&id);
+        record(
+            recorder,
+            "vm_keeper_create_cleanup.unregister",
+            sent.is_ok_and(|r| matches!(r.reason, Reason::Ok | Reason::NotRegistered)),
+            started.elapsed(),
+        );
     }
     match remove_vm_when_stopped(
         keeper,
         recorder,
         "vm_keeper_create_cleanup",
-        exit_wait,
+        exit_wait.saturating_sub(started.elapsed()),
         || Ok(()),
     ) {
         Ok(()) => Err(failed),
@@ -469,7 +482,18 @@ fn create_with(
     }
 }
 
-/// create の中継の手順。失敗は（元の失敗, 何も残さなかったか）で返す。
+/// create の失敗が保持役と共有ルートに残した物。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// 何も残していない。
+    Nothing,
+    /// bundle は無い。登録が失敗し、登録されたかは分からない。
+    MaybeRegistered,
+    /// bundle か登録が残る（delete が片付ける）。
+    Kept,
+}
+
+/// create の中継の手順。失敗は（元の失敗, 残した物）で返す。
 ///
 /// 起動の確認の後に socket が消えた登録は、コンテナの不在と読ませないよう `UNAVAILABLE`（[`keeper_gone`]。#5636）。
 /// 起動の確認の失敗と、保持役の答え（`into_result` の失敗）の code は変えないので、答えを code に写す前に通す。
@@ -477,8 +501,8 @@ fn create_body(
     keeper: &Keeper,
     recorder: &OpRecorder,
     plan: CreatePlan,
-) -> Result<(), (Failed, bool)> {
-    let clean = |e: TraitError| (Failed::Relay(e), true);
+) -> Result<(), (Failed, Left)> {
+    let clean = |e: TraitError| (Failed::Relay(e), Left::Nothing);
     ensure_keeper(keeper, recorder).map_err(clean)?;
     keeper_bundle::check_case_free(keeper.client.share_root(), &plan.id).map_err(clean)?;
     let started = Instant::now();
@@ -493,7 +517,7 @@ fn create_body(
         registered.is_ok(),
         started.elapsed(),
     );
-    registered.map_err(clean)?;
+    registered.map_err(|e| (Failed::Relay(e), Left::MaybeRegistered))?;
     let dir = match keeper_bundle::create_dir(keeper.client.share_root(), &plan.id) {
         Ok(dir) => dir,
         Err(e) => {
@@ -549,14 +573,14 @@ fn copy_size(bytes: u64) -> &'static str {
 ///
 /// - 記録: 片付けは段ごとに `vm_keeper_create_cleanup.remove`（bundle があるときだけ）・`.unregister`、
 ///   残したら `vm_keeper_create_cleanup.kept.<replied|unsure>`（失敗）
-/// - 戻り値: 元の失敗（code は変えない）と、何も残さなかったか。残したものがあれば文言に固定文言で添える
+/// - 戻り値: 元の失敗（code は変えない）と、残した物。残したものがあれば文言に固定文言で添える
 fn create_cleanup(
     keeper: &Keeper,
     recorder: &OpRecorder,
     id: &ContainerId,
     dir: Option<&Path>,
     failed: Failed,
-) -> (Failed, bool) {
+) -> (Failed, Left) {
     if !nothing_created(&failed) {
         let why = if matches!(failed, Failed::Replied(_)) {
             "replied"
@@ -574,7 +598,7 @@ fn create_cleanup(
                 failed,
                 "the bundle and the registration were kept for delete",
             ),
-            false,
+            Left::Kept,
         );
     }
     let removed = dir.is_none_or(|d| {
@@ -601,14 +625,14 @@ fn create_cleanup(
         started.elapsed(),
     );
     let left = match (removed, unregistered) {
-        (true, true) => return (failed, true),
+        (true, true) => return (failed, Left::Nothing),
         (false, true) => "the placed bundle",
         (true, false) => "the registration",
         (false, false) => "the placed bundle and the registration",
     };
     (
         append(failed, &format!("cleanup left {left} behind")),
-        false,
+        Left::Kept,
     )
 }
 
@@ -2127,6 +2151,9 @@ mod tests {
             GoneAtEveryStatus,
             /// 登録をこの理由で断る（ほかは `Answer`）。
             RegisterRefused(Reason),
+            /// 登録を受けた後、答えずに閉じる（登録されたか分からない）。`unregister_too` なら解除も受けるだけで、
+            /// 答えも終わりもしない（保持役のロックを放さない）。
+            RegisterUnanswered { unregister_too: bool },
             /// create の中継に `FAILED_PRECONDITION` の失敗をこの文言で返す（`Replied`）。plugin は作っていないので
             /// delete には `NOT_FOUND` を返す。`unregister_fails` なら登録の解除に `NotRegistered` を返す（片付けの失敗）。
             CreateRefused {
@@ -2308,7 +2335,12 @@ mod tests {
                         if let Request::Register(id) | Request::Unregister(id) = &req {
                             held.push(probe(id.as_str()));
                         }
-                        if matches!(req, Request::Unregister(_)) {
+                        let unanswered = match (mode, &req) {
+                            (Mode::RegisterUnanswered { .. }, Request::Register(_)) => true,
+                            (Mode::RegisterUnanswered { unregister_too }, _) => unregister_too,
+                            _ => false,
+                        };
+                        if matches!(req, Request::Unregister(_)) && !unanswered {
                             drop(lock.take());
                         }
                         let known = match &req {
@@ -2334,6 +2366,9 @@ mod tests {
                             let _ = std::fs::remove_file(socket);
                         }
                         registry.push(req);
+                        if unanswered {
+                            continue;
+                        }
                         Response {
                             reason,
                             refcount: 1,
@@ -4490,6 +4525,66 @@ mod tests {
             assert!(matches!(scene.run(&["delete", "c1"]), CliExit::Success));
             assert!(!dir.exists(), "delete removes the vm directory");
             assert_eq!(vm.finish_all().registry, [Request::Unregister(cid("c1"))]);
+        }
+
+        /// 登録の結果が分からない失敗では、この create が作った vm 用ディレクトリの保持役へだけ登録の解除を送り、保持役が
+        /// 終われば消す。返すのは元の登録の失敗で、解除も失敗したら vm 用ディレクトリを残したことだけを添える。既に在った
+        /// vm 用ディレクトリと既定の保持役へは送らない（他の create の登録を消しうる。MAC-4・REPAIR-5・#5451）。
+        #[test]
+        fn mac4_5451_vm_create_unregisters_after_an_unknown_registration() {
+            let unanswered = |unregister_too| Mode::RegisterUnanswered { unregister_too };
+            let (register, unregister) =
+                (Request::Register(cid("c1")), Request::Unregister(cid("c1")));
+            let failed = |exit: CliExit| {
+                let CliExit::Runtime(e) = exit else {
+                    panic!("an unanswered registration must fail: {exit:?}");
+                };
+                assert_eq!(
+                    (e.op(), e.code()),
+                    (LifecycleOp::Create, ErrorCode::Unavailable)
+                );
+                e.message().to_string()
+            };
+            let run = |tag: &str, isolation: &str, mode, old_dir: bool, exit_wait| {
+                let mut scene = Scene::new(tag);
+                scene.exit_wait = exit_wait;
+                let b = scene.bundle(CONFIG);
+                let b_arg = b.to_str().expect("utf-8");
+                let argv = ["create", "--isolation", isolation, "--bundle", b_arg, "c1"];
+                let (exit, keeper) = if isolation == "shared-vm" {
+                    scene.share();
+                    let keeper = scene.keeper(mode);
+                    (scene.run(&argv), keeper)
+                } else if old_dir {
+                    let keeper = scene.vm_keeper(&scene.vm_dir("c1", Some("c1")), mode, true);
+                    (scene.run(&argv), keeper)
+                } else {
+                    scene.vm_create(&argv, mode, true)
+                };
+                (failed(exit), keeper.finish_all().registry, scene)
+            };
+            let long = Duration::from_secs(10);
+            // 既定の経路の失敗の文言（元の登録の失敗）を基準に、vm 経路の文言を照合する。
+            let (original, sent, _) = run("unk1", "shared-vm", unanswered(false), false, long);
+            let only = std::slice::from_ref(&register);
+            assert_eq!(sent, only, "the default keeper is shared");
+
+            let (message, sent, scene) = run("unk2", "vm", unanswered(false), true, long);
+            assert_eq!((message, sent), (original.clone(), vec![register.clone()]));
+            assert!(scene.vm_dir_path("c1").is_dir(), "an existing dir is kept");
+
+            let (message, sent, scene) = run("unk3", "vm", unanswered(false), false, long);
+            let both = vec![register, unregister];
+            assert_eq!((message, &sent), (original.clone(), &both));
+            assert!(!scene.vm_dir_path("c1").exists(), "the vm dir is removed");
+            let op = "\"vm_keeper_create_cleanup.unregister\",1,0,1";
+            assert!(scene.ops().iter().any(|o| o == op), "{:?}", scene.ops());
+
+            let short = Duration::from_millis(20);
+            let (message, sent, scene) = run("unk4", "vm", unanswered(true), false, short);
+            let kept = format!("{original}; the vm directory was kept for delete");
+            assert_eq!((message, sent), (kept, both));
+            assert!(scene.vm_dir_path("c1").is_dir(), "the vm dir is kept");
         }
 
         /// 大文字小文字だけ違う ID がどちらの経路に在っても、create は既定の経路どうしと同じ `ALREADY_EXISTS` で断り、

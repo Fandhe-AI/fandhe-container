@@ -1860,7 +1860,8 @@ mod tests {
         for over in [
             format!("{plain}a"),
             format!("/{slashes}"),
-            format!("/{dots}"),
+            // 先頭に `/` を足すと `//./` になり、Windows では装置のパスの接頭辞と読まれて長さの検査に届かない。
+            format!("{dots}s"),
         ] {
             assert_eq!(over.len(), 4097);
             let e = mk(over).unwrap_err();

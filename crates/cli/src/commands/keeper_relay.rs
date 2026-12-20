@@ -727,7 +727,7 @@ fn run_with<T: RouteId>(
                     {
                         return Err(other_isolation());
                     }
-                    if default_client.recorded_case_variant(&id)? {
+                    if default_client.recorded_case_variant(&id)?.is_recorded() {
                         return Err(keeper_bundle::case_variant_exists());
                     }
                     vm = Some(make_vm_dir(&locks, id.as_str())?);

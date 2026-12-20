@@ -195,6 +195,7 @@ pub(super) fn remove_placed(share: &Path, id: &ContainerId) -> Result<bool, Trai
 
 /// 共有ルート `share` に `id` の bundle が置かれているか（名前のバイト一致。共有ルートが無ければ `false`）。
 ///
+/// - 前提: 呼ぶのは create だけ（大文字小文字だけ違う項目を断るので、在る物を扱う delete などには使わない）
 /// - エラー: 大文字小文字だけ違う項目が在れば `ALREADY_EXISTS`（[`check_case_free`]）、共有ルートの形の違反は
 ///   `FAILED_PRECONDITION`、読めなければ `INTERNAL`
 pub(super) fn placed(share: &Path, id: &ContainerId) -> Result<bool, TraitError> {

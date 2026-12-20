@@ -41,7 +41,7 @@ use crate::sys::{self, SysError};
 use crate::traits::ErrorCode;
 
 /// `ENODEV`（`include/uapi/asm-generic/errno-base.h`。x86_64・aarch64 で同値）。
-const ENODEV: i32 = 19;
+pub(super) const ENODEV: i32 = 19;
 /// Linux の `dev_t` における major の上限（12 bit）。
 const MAJOR_LIMIT: u32 = 1 << 12;
 /// Linux の `dev_t` における minor の上限（20 bit）。

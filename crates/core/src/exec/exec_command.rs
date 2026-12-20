@@ -2,7 +2,7 @@
 //!
 //! # 役割と呼び出し文脈
 //!
-//! SUP-6 の exec は「pid1 の namespace へ `setns` → cgroup join → 制限の再適用 → コマンド実行」。本モジュールは
+//! SUP-6 の exec は「cgroup join → pid1 の namespace へ `setns` → 制限の再適用 → コマンド実行」。本モジュールは
 //! 最後の「コマンド実行」を担う。`fandhe-container-supervisor` の `exec::run_command` が、`reapply_restrictions`
 //! の結果から作った [`ExecReady`] を渡して呼ぶ。
 //!
@@ -488,7 +488,7 @@ impl ExecWorkerProof {
 
 /// 準備から実行までを担う使い捨ての worker プロセスを fork する（REPAIR-5・SUP-6・TASK-163.4・#503）。
 ///
-/// `fandhe-container-supervisor` の `exec::run_command` が、`setns`・cgroup join・制限の再適用といった
+/// `fandhe-container-supervisor` の `exec::run_command` が、cgroup join・`setns`・制限の再適用といった
 /// 割り込めないブロッキング段を **別プロセス** へ隔離し、親が全体の期限で待って期限超過時に worker を
 /// `SIGKILL` で止めて回収できるようにするために呼ぶ（単一スレッドのため、段の途中のハングを同一プロセス内の
 /// 期限確認では止められない）。

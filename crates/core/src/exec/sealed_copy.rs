@@ -13,7 +13,7 @@
 //! # 全体の順序（固定。#1531）
 //!
 //! exec の worker（supervisor の `exec::run_command`）: `prepare_exec_restrictions`（`setns` の前。[`SealPolicy::probe`]
-//! もここ）→ `setns` → 子 cgroup への参加 → `reapply_restrictions`（rlimit〔`RLIMIT_FSIZE` は持ち越し〕・capability
+//! もここ）→ コンテナの cgroup への参加 → `setns` → `reapply_restrictions`（rlimit〔`RLIMIT_FSIZE` は持ち越し〕・capability
 //! 削減・`NO_NEW_PRIVS`・Landlock・seccomp）→ fork した exec の子: 継承 fd の後始末 → `setsid` → エントリポイントを開いて
 //! ランタイムと照合 → **本モジュール**（下の手順 0〜7）→ 持ち越した `RLIMIT_FSIZE` → インタープリタの照合 →
 //! 標準入出力の置換 → 複製の `execveat`。

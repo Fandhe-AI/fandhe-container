@@ -28,8 +28,8 @@
 //! - [`enter_namespaces`] は呼び出しスレッドの namespace を不可逆に変える。単一スレッドのプロセスから
 //!   のみ呼べる。logs 捕捉スレッドを持つ supervisor 本体からは呼ばず、exec 専用プロセスから呼ぶ（[`run_command_with_pidfd`]。#503）
 //! - 順序: [`prepare_cgroup_join`]（cgroup.procs の fd 確保。#501）は [`enter_namespaces`] の **前**、
-//!   [`join_cgroup`] は準備の後（`enter_namespaces` の後・seccomp の前。[`run_command_with_pidfd`] が固定する）。
-//!   `/proc/self/cgroup` の fd も準備で確保する（`setns` 後は自プロセスを procfs から解決できないため）
+//!   [`join_cgroup`] は準備の後・[`enter_namespaces`] の **前**（[`run_command_with_pidfd`] が固定する）。
+//!   mount namespace に居る worker を必ず cgroup に載せ、delete の空の確認に見えるようにするため（OCI-2・SEC-1）
 //! - 制限の再適用（#502・#503）: [`prepare_restrictions`]（ホスト側の `config.json` を読み、
 //!   コンテナの rootfs を固定し、自プロセスの `/proc/self/status` の fd を確保）は [`enter_namespaces`] の **前**、
 //!   [`reapply_restrictions`] は [`enter_namespaces`] と [`join_cgroup`] の **後**（seccomp が `setns` を
@@ -38,7 +38,7 @@
 //!   部分的に載った不定状態のため、呼び出し側は続行せず終了する。「適用 → fork → execve」の順にする
 //!   （制限は fork / execve を越えて継承される）。準備は不可逆な補助グループ消去を含むため、core の
 //!   `spawn_exec_worker` の worker の中でしか得られない証跡 `ExecWorkerProof` を要求する（常駐側から呼べない。#1532）。順序の全体:
-//!   `identify_pid1` → `prepare_cgroup_join` → 子 cgroup の作成 → `prepare_restrictions` → `enter_namespaces` → `join_cgroup` →
+//!   `identify_pid1` → `prepare_cgroup_join` → 子 cgroup の作成 → `prepare_restrictions` → `join_cgroup` → `enter_namespaces` →
 //!   `reapply_restrictions` → `require_exec_ready` → `spawn_exec_command`
 //!   （seccomp の listener の受け渡し・SEC-4・SUP-6・#2385: `reapply_restrictions` の最後の seccomp の段で、worker が
 //!   `NEW_LISTENER` 付きの filter を載せて listener を親へ渡し ACK を待つ。親は worker の終了を待つ **前** に受信・検証して
@@ -1066,8 +1066,8 @@ fn audit_worker_result(
 /// コマンドの環境は、記録の bundle の `config.json` の `process.env` へ `request` の明示の指定を重ねたもので、
 /// 呼び出しプロセスの環境は使わない（TASK-163 追補・#1457。契約はモジュール doc）。
 ///
-/// 順序は固定: [`identify_pid1_with_pidfd`] → [`prepare_cgroup_join`] → [`prepare_restrictions`] → [`enter_namespaces`] →
-/// [`join_cgroup`] → [`reapply_restrictions`] → [`require_exec_ready`] → core の `spawn_exec_command`
+/// 順序は固定: [`identify_pid1_with_pidfd`] → [`prepare_cgroup_join`] → [`prepare_restrictions`] → [`join_cgroup`] →
+/// [`enter_namespaces`] → [`reapply_restrictions`] → [`require_exec_ready`] → core の `spawn_exec_command`
 /// （cwd を照合済み root へ → fork → 子で `close_range` → `execveat`）→ `wait_timeout`。
 /// 制限は fork / execve を越えて子へ継承される（「適用 → fork → execve」）。
 ///
@@ -3156,10 +3156,12 @@ fn run_in_child_cgroup(
     let entrypoint_mode = restrictions.entrypoint_mode();
     // 送信は待たない best-effort で結果は捨てる（#1698）。縮退の事実の確かな観測口は `ExecOutcome::entrypoint_mode`。
     let _ = log_entrypoint_mode(entrypoint_mode);
-    deadline.remaining("joining namespaces")?;
-    enter_namespaces_staged(target)?;
+    // cgroup が先: delete は cgroup が空のときだけ消すので、mount namespace に居る worker は必ず delete を拒ませる。
+    // cgroup が先に消えていれば参加が失敗し、namespace に入らない（消す overlay の upper を使わない。OCI-2・SEC-1）。
     deadline.remaining("joining the cgroup")?;
     join_cgroup_staged(cgroup)?;
+    deadline.remaining("joining namespaces")?;
+    enter_namespaces_staged(target)?;
     deadline.remaining("reapplying restrictions")?;
     let report = reapply_restrictions_staged(restrictions)?;
     let rlimits_deferred = report.rlimits_deferred();

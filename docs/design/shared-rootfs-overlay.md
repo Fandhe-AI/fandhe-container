@@ -106,8 +106,9 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   - 前提: コンテナのプロセスと、overlay を載せたコンテナの mount namespace が残っていない。overlay はその中だけにあり、ホスト側の delete からは見えない。
     残っていると、rootfs の `rmdir` も upper・work の削除も通り、残った側のマウントの中身が壊れる（delete はこれを検出しない）。
     delete を受けるのは `Stopped` と pid の無い `Created` だけで、init の終了か起動の失敗の回収を確かめた後に記録される。init が終わると子孫は pid namespace ごと終わる（pod の pid namespace を共有するコンテナは、supervisor が cgroup の kill-all で止める）。cgroup の配置があれば、空でない cgroup も拒む。
-    前提の外: exec の worker が mount namespace へ入ってから cgroup へ入るまでの間にコンテナが終わって delete が走る場合、pod の pid namespace を共有し cgroup の配置の記録が無い場合（kill-all も空の確認もできない）、
-    コンテナの外の者が mount namespace を fd や nsfs の bind で持ち続ける場合
+    exec の worker は、コンテナの cgroup に入ってから mount namespace へ入る。先に入れば delete が空でない cgroup を拒み、delete が先に cgroup を消せば worker の参加が失敗して mount namespace に入らない。
+    cgroup の配置の記録が無いまま動くコンテナは、本番の起動からは生じない。start は launch の前に配置を記録して cgroup を作り、失敗すれば launch しない。記録の更新も配置を引き継ぐ。state.json を手で書き換えた場合は含まない（書ける者は信頼する）。
+    前提の外: コンテナの外の者が mount namespace を fd や nsfs の bind で持ち続ける場合
   - 照合: 消す前に、印のトークンと upper・work・rootfs の (dev, ino) を下の「作成世代の証跡」と照合する。木を消す時点でも、開いた末尾の (dev, ino) が記録と一致するときだけ消す。
     create の後に config の `root.path` を書き換えても、書き換えた先は消さない。rootfs の照合から `rmdir` までの差し替えは見分けられない（bundle へ書ける者は信頼する。消えるのは空のディレクトリだけ）。
     書き換えた先が存在しなければ、消すものが無いとみなして upper・work を消し、元の rootfs は残る（手動で消す）

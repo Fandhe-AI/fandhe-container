@@ -44,9 +44,10 @@
 use std::ffi::CStr;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::path::Path;
 use std::time::Instant;
 
-use crate::exec::{ContainerChild, ExecError, IsolationStage};
+use crate::exec::{ContainerChild, ExecError, IsolationStage, ViolationReason};
 use crate::sys;
 use crate::traits::types::ErrorCode;
 
@@ -260,7 +261,8 @@ pub(crate) fn allocate_in_root(
 /// - bind 元は `slave` を `/dev/pts` の `st_dev` で検証した fd だけ([`sys::VerifiedPtySlaveFd`])。ホストの devpts・
 ///   任意の文字デバイスは型で通らない。複製は非再帰(子マウントを持ち込まない)
 /// - bind 先は `/dev`(tmpfs であることを確認)の fd 起点に `O_EXCL|O_NOFOLLOW` で作り、`O_PATH` で開き直して同一 inode を
-///   照合する。`EEXIST` は拒否(新しい tmpfs にあるはずがない)。パス文字列では再解決しない
+///   照合する。`EEXIST` は拒否(新しい tmpfs にあるはずがない)。パス文字列では再解決しない。載せる直前に
+///   [`place_console`] で shared と移動を拒む(pivot 前の hook は `/dev` の伝播を変え得る)
 /// - 事後検証: `dev/console` を開き直し、文字デバイス・`rdev` が slave と同じ・`st_dev` が `/dev/pts` と同じ・自分が載せた
 ///   マウントであること
 pub(crate) fn bind_console(root: BorrowedFd<'_>, slave: &PtySlave) -> Result<(), ExecError> {
@@ -332,8 +334,10 @@ pub(crate) fn bind_console(root: BorrowedFd<'_>, slave: &PtySlave) -> Result<(),
 
     let tree = sys::open_tree_clone_pty_slave(&verified)
         .map_err(|e| ExecError::from_sys(e, BIND_STAGE, "open_tree(init console)"))?;
-    sys::move_mount_empty_path(tree.as_fd(), target.as_fd())
-        .map_err(|e| ExecError::from_sys(e, BIND_STAGE, "move_mount(init console)"))?;
+    place_console(&target, Path::new("/dev/console"), || {
+        sys::move_mount_empty_path(tree.as_fd(), target.as_fd())
+            .map_err(|e| ExecError::from_sys(e, BIND_STAGE, "move_mount(init console)"))
+    })?;
 
     // 事後検証: 載せたものが slave そのもので、自分のマウントであること。
     let after = sys::open_path_nofollow(dev.as_fd(), c"console")
@@ -354,6 +358,27 @@ pub(crate) fn bind_console(root: BorrowedFd<'_>, slave: &PtySlave) -> Result<(),
         ));
     }
     Ok(())
+}
+
+/// 固定した bind 先が載せてよい位置にあるときだけ `mount` を呼ぶ(SEC-1・OCI-4)。
+///
+/// - 前提: pivot 後に呼ぶ(`expected` はコンテナの `/` からのパス)。拒否では `mount` を呼ばない
+/// - エラー: bind 先が shared(マウントがほかの mount namespace へ伝播する)なら `TargetOnSharedMount`、固定後に移動・
+///   削除されていれば `TargetMoved`。どちらも状態行の段 `console` で親の監査へ届く(SEC-4)
+fn place_console(
+    target: &OwnedFd,
+    expected: &Path,
+    mount: impl FnOnce() -> Result<(), ExecError>,
+) -> Result<(), ExecError> {
+    const STAGE: IsolationStage = IsolationStage::CreateDevices;
+    let violation = |r: ViolationReason| ExecError::from_violation_at(r, Some(expected), STAGE);
+    if super::mount_is_shared(target, STAGE)? {
+        return Err(violation(ViolationReason::TargetOnSharedMount));
+    }
+    if !super::fd_still_at(target, expected) {
+        return Err(violation(ViolationReason::TargetMoved));
+    }
+    mount()
 }
 
 fn precondition_at(stage: IsolationStage, message: &'static str) -> ExecError {
@@ -619,6 +644,56 @@ fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SEC-1・SEC-4: `/dev/console` の bind 先が shared・固定後に移動・削除されていれば載せずに拒み、どちらの理由も段 `console` の
+    /// 状態行を経て親の監査に 1 件残る。`bind_console` を通した shared の拒否は `production_launcher` の pty-init-shared-dev
+    /// が見る。固定から検査までの移動は起動経路では決まった順に起こせないため、ここだけで確かめる。
+    #[test]
+    fn sec1_5618_console_place_rejects_shared_and_moved() {
+        use crate::audit_log::AuditDelivery;
+        use crate::audit_log::mount::tests::VecSink;
+        use crate::exec::launch_status::{LaunchAudit, PrePivotStep, relay_failure_for_test};
+
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-console-place",
+            std::time::Duration::from_secs(10),
+        );
+        let path = scratch.path().join("console");
+        std::fs::write(&path, b"").unwrap();
+        let target = OwnedFd::from(std::fs::File::open(&path).unwrap());
+        let check = |shared| {
+            let _shared = crate::exec::tests::override_shared(shared);
+            let mut mounted = false;
+            let placed = place_console(&target, &path, || {
+                mounted = true;
+                Ok(())
+            });
+            assert_eq!(mounted, placed.is_ok(), "a refusal must not mount");
+            placed
+        };
+        let rejected = |shared, want: &str| {
+            let err = check(shared).unwrap_err();
+            assert_eq!(err.stage, IsolationStage::CreateDevices);
+            assert_eq!(err.violation.as_ref().unwrap().reason.as_str(), want);
+            let sink = VecSink::new(false);
+            let audit = LaunchAudit {
+                sink: &sink,
+                container: None,
+            };
+            let out = relay_failure_for_test(PrePivotStep::Console, &err, audit).unwrap_err();
+            assert_eq!(out.delivery, AuditDelivery::Recorded);
+            let recs = sink.snapshot();
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0].reason().map(|r| r.as_str()), Some(want));
+        };
+        check(false).unwrap();
+        rejected(true, "target_on_shared_mount");
+        let moved = scratch.path().join("elsewhere");
+        std::fs::rename(&path, &moved).unwrap();
+        rejected(false, "target_moved");
+        std::fs::remove_file(&moved).unwrap();
+        rejected(false, "target_moved");
+    }
 
     /// SUP-6・SEC-1: UNIX98 slave の番号は major 136 固定・minor は index そのままで、範囲外は拒否する。
     #[test]

@@ -70,7 +70,7 @@ tmpfs にする（runc 方式）に確定（4 章の判断 1）。実装は #165
 実装済み（#4071。CORE-2・OCI-4・CRI-6・SEC-1）。`terminal: true` のとき、init の pty（コンテナの devpts から #4070 が割り当てる）の slave を `/dev/console` へ bind する。`terminal: false` では作らない。
 
 - 位置は pivot 後・ステージ列の前。bind の `open_tree`・`move_mount` が既定の seccomp の拒否集合にあり、mount namespace を所有する userns の `CAP_SYS_ADMIN` も要るため、制限の後ではできない（runc の `setupConsole`・`mountConsole` も caps 削減の前）
-- bind 元は `/dev/pts` の `st_dev` と major 136 で検証した slave の fd だけ（型 `VerifiedPtySlaveFd`）。bind 先は `/dev`（tmpfs）の fd 起点に `O_EXCL|O_NOFOLLOW` で作り、載せた後に `rdev`・`st_dev`・自分のマウントであることを開き直して確かめる。複製は非再帰。失敗は起動失敗（縮退しない。後始末は PID 1 の終了で mount namespace ごと消える）
+- bind 元は `/dev/pts` の `st_dev` と major 136 で検証した slave の fd だけ（型 `VerifiedPtySlaveFd`）。bind 先は `/dev`（tmpfs）の fd 起点に `O_EXCL|O_NOFOLLOW` で作り、載せる直前に shared でないこと（`target_on_shared_mount`）と固定した位置から動いていないこと（`target_moved`）を、載せた後に `rdev`・`st_dev`・自分のマウントであることを開き直して確かめる。複製は非再帰。失敗は起動失敗（縮退しない。後始末は PID 1 の終了で mount namespace ごと消える）
 - 割り当てがステージ列（`setresuid`）より前になるため、`process.user` が 0/0 以外のときは capability の残る pre-stage で slave の uid を補正する（runc の `fixStdioPermissions` 相当）
 - `terminal` のとき `readonlyPaths`・`maskedPaths` に `/dev/console` を指定した config は、保護が効かないまま console が作られるため start が `InvalidArgument` で拒否する
 

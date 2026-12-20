@@ -11,7 +11,8 @@
 //! - mount: D・DV・U（bind）・E・F・G・H（bind の拒否）・Y（読み取り専用 rootfs）・OV（overlay の rootfs）・
 //!   S（起動オプション）・V（sysctls）
 //! - 実行後の制限: J・T（capability）・K（seccomp の SIGSYS）・Q（`exit_signal` の記録）
-//! - namespace・端末・入力: W・W-net・W-shm・W-uts（pod への join）・N・Z・A-attach・pinned-netns（ネットワーク）・pty-init・pty-init-with-init・STDIN
+//! - namespace・端末・入力: W・W-net・W-shm・W-uts（pod への join）・N・Z・A-attach・pinned-netns（ネットワーク）・pty-init・pty-init-with-init・
+//!   pty-init-shared-dev・STDIN
 //! - 範囲写像（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ。`uidmap`・subuid / subgid の自ユーザー行・`USER` が要る）:
 //!   I・S・補助グループ・N・A-attach。root 実行では launch の拒否（状態 Created・子なし）だけを照合する（SEC-5）
 //!
@@ -1422,6 +1423,7 @@ mod linux {
         scenario_attachable_network(&env, tag, false);
         scenario_pty_init(&env, tag, false);
         scenario_pty_init(&env, tag, true);
+        scenario_pty_init_shared_dev(&env, tag);
         if subordinate_requested() {
             scenario_n_network_loopback(&env, tag, true);
             scenario_attachable_network(&env, tag, true);
@@ -2686,8 +2688,10 @@ mod linux {
         }
     }
 
-    /// シナリオ CDI-H の試験用 hook。`Mark` は init が見た rootfs に印と、起こした子の `/proc/self/cgroup` を書き、`Fail` は失敗を返し、`Hang` は戻らない。
+    /// シナリオ CDI-H・pty-init-shared-dev の試験用 hook。`Mark` は init が見た rootfs に印と、起こした子の `/proc/self/cgroup` を書き、
+    /// `Fail` は失敗を返し、`Hang` は戻らず、`ShareDev` はコンテナの `/dev` を shared にする。
     enum TestHook {
+        ShareDev,
         Mark,
         Fail,
         Hang,
@@ -2696,6 +2700,15 @@ mod linux {
     impl PrePivotHook for TestHook {
         fn run(&self, rootfs: &Path) -> Result<(), TraitError> {
             match self {
+                Self::ShareDev => {
+                    let failed = || TraitError::new(ErrorCode::Internal, "make-shared failed");
+                    let status = std::process::Command::new("mount")
+                        .arg("--make-shared")
+                        .arg(rootfs.join("dev"))
+                        .status()
+                        .map_err(|_| failed())?;
+                    status.success().then_some(()).ok_or_else(failed)
+                }
                 Self::Mark => {
                     let failed = |_| TraitError::new(ErrorCode::Internal, "mark failed");
                     std::fs::write(rootfs.join("cdi-hook-ran"), std::process::id().to_string())
@@ -4091,6 +4104,67 @@ mod linux {
                 "production_launcher: init pty allocated from the container devpts and master handed over (scenario=pty-init)"
             );
         }
+    }
+
+    /// シナリオ pty-init-shared-dev(SEC-1・SEC-4・OCI-4): pivot 前の hook がコンテナの `/dev` を shared にすると、端末つき起動は
+    /// `/dev/console` を載せる前に段 `create_devices` で拒否され、理由が監査に 1 件だけ残り、子が残らないことを照合する。
+    fn scenario_pty_init_shared_dev(env: &Env, tag: u32) {
+        let sink = Arc::new(MemSink(std::sync::Mutex::new(Vec::new())));
+        let launcher: Arc<dyn ProcessLauncher> = Arc::new(
+            ProductionLauncher::builder()
+                .privilege(IsolationPrivilege::RootlessSingleId)
+                .audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>)
+                .pre_pivot_hook(Arc::new(TestHook::ShareDev))
+                .with_terminal_support()
+                .build()
+                .expect("build launcher with terminal support and a hook"),
+        );
+        let bundle = Bundle::new("ttysh");
+        let ld = make_rootfs(&bundle.rootfs(), true);
+        write_config(&bundle, &ld, &["--tty-report"], json!([]));
+        let path = bundle.dir.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read config")).expect("json");
+        config["process"]["terminal"] = json!(true);
+        std::fs::write(&path, serde_json::to_vec(&config).expect("serialize")).expect("write");
+        let id = ContainerId::new(format!("plttysh{tag}")).expect("id");
+        do_create(env, &bundle, &id);
+
+        wait_single_thread();
+        let Err(err) = start(
+            &env.store,
+            &env.recorder,
+            &launcher,
+            &StartRequest::new(id.clone()),
+            &timeouts(),
+        ) else {
+            panic!("a shared /dev must refuse the init console")
+        };
+        assert_eq!(
+            err.code(),
+            ErrorCode::FailedPrecondition,
+            "{}",
+            err.message()
+        );
+        let records = sink
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let refused: Vec<_> = records
+            .iter()
+            .filter(|r| r.contains("target_on_shared_mount"))
+            .collect();
+        assert_eq!(refused.len(), 1, "{} / {records:?}", err.message());
+        assert!(refused[0].contains("create_devices"), "{records:?}");
+        assert_eq!(state_of(&env.store, &id), ContainerState::Created);
+        assert!(
+            eventually(|| children_of_self().is_empty()),
+            "no child may remain after a refused console"
+        );
+        println!(
+            "production_launcher: init pty refused on a shared /dev and recorded (scenario=pty-init-shared-dev)"
+        );
     }
 
     /// シナリオ N(NET-6・CORE-6・SEC-1): `Loopback` モードの起動で、コンテナがホストと別の netns に入り、

@@ -289,6 +289,8 @@ pub(crate) fn lchown_name(dir: BorrowedFd<'_>, name: &OsStr, uid: u32, gid: u32)
 }
 
 /// `getdents64(2)` で `buf` にディレクトリエントリを読み、読んだバイト数を返す（0 は終端）。
+///
+/// - 前提: `dir` を開いた後に作った名前を読むには、呼び出し側が `.` を開き直すか先頭へ巻き戻す（btrfs などは返さない）
 pub(crate) fn getdents64(dir: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         // SAFETY: `buf` は書き込み可能な `buf.len()` バイトの領域で、カーネルはその範囲を超えて書かない。
@@ -634,10 +636,12 @@ mod tests {
         );
         let mut small = [0u8; 3];
         assert!(readlinkat_name(d.as_fd(), OsStr::new("lnk"), &mut small).is_err());
+        // 開いた後に作った名前を読むため開き直す（`getdents64` の前提）。
+        let list = open_dir(&base);
         let mut all = Vec::new();
         let mut b = vec![0u8; 4096];
         loop {
-            let n = getdents64(d.as_fd(), &mut b).unwrap();
+            let n = getdents64(list.as_fd(), &mut b).unwrap();
             if n == 0 {
                 break;
             }

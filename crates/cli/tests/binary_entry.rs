@@ -309,6 +309,26 @@ fn cli1_list_logs_usage_errors() {
     }
 }
 
+/// CLI-1・WIN-1: `--root=<値>` は受けず、使い方エラー（2）。Windows でも補助へ中継せずその場で返す。
+#[test]
+fn cli1_5254_joined_root_is_usage_error() {
+    assert_failure(&run(&["--root=/r", "list"]), 2, USAGE_JSON);
+}
+
+/// CLI-1・WIN-1: サブコマンドの後ろの `--root` は受けず、使い方エラー（2）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
+#[cfg(not(windows))]
+#[test]
+fn cli1_5254_root_after_subcommand_is_usage_error() {
+    for a in [
+        &["list", "--root", "/r"][..],
+        &["state", "--root", "/r", "c1"],
+        &["delete", "--root=/r", "c1"],
+    ] {
+        assert_failure(&run(a), 2, USAGE_JSON);
+    }
+}
+
 /// CLI-1・SUP-11(#1903): state は ID をちょうど 1 つ受け、過不足・未知オプションは使い方エラー（2）。stdout は空。
 // Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]

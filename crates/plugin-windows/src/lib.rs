@@ -94,7 +94,7 @@ fn on_console_ctrl(ctrl_type: u32) -> bool {
 }
 
 /// `create` の値を取るオプション（crates/cli の `parse_create`・`repeatable_option` と揃える）。
-/// 値を `--bundle` と取り違えないために使う。
+/// 値を `--bundle` と取り違えないために使う。ずれは試験 `cli1_5254_value_option_tables_match_cli` が見つける。
 const CREATE_WITH_VALUE: [&str; 19] = [
     "--bundle",
     "--image-root",
@@ -148,6 +148,8 @@ impl PathArgError {
 /// パスを取る引数を `wsl.exe` の起動前に検証する（WIN-1・SEC-1・IO-5・OCI-5）。
 ///
 /// - `--root` はゲストの絶対パス（`/` で始まる）だけ。状態はゲスト内に置くため、ドライブレターのパスは拒否する
+/// - 見るのはサブコマンドより前の `--root <値>` だけ。`--root=<値>` とサブコマンドの後ろの `--root` は cli が
+///   使い方エラーにするので、手を加えずに渡す（cli の試験 `cli1_5254_root_is_accepted_only_before_subcommand`）
 /// - 表（`HOST_PATH_ARGS`。現状は `create --bundle` だけ）の引数の値は [`HostDir::parse`] を通るものだけ
 ///
 /// 戻り値は表の引数の値の位置（`args` の添字）。拒否は [`PathArgError`] で、呼び出し側が
@@ -299,7 +301,13 @@ fn scan_path_args(args: &[OsString]) -> Result<Scan<'_>, PathArgError> {
             id_at: id,
         });
     };
-    while let Some(a) = args.get(i).and_then(|a| a.to_str()) {
+    while let Some(a) = args.get(i) {
+        // 非 UTF-8 は cli と同じく位置引数とみなし、後ろの引数の検査を続ける。
+        let Some(a) = a.to_str() else {
+            id = id.or(Some(i));
+            i += 1;
+            continue;
+        };
         if a == "--" {
             id = id.or((i + 1 < args.len()).then_some(i + 1));
             break;
@@ -994,6 +1002,104 @@ mod tests {
         assert_eq!(
             ok(&["create", "--env-file", "C:\\", "--bundle", "C:\\b", "c"]),
             Ok(vec![4])
+        );
+    }
+
+    /// WIN-1・SEC-1: cli が使い方エラーにする `--root` の形は検査せず、手を加えずに渡す（ゲストの cli が拒否する）。
+    #[test]
+    fn win1_sec1_5254_unaccepted_root_forms_pass_through() {
+        for a in [
+            &["--root=/r", "list"][..],
+            &["--root=C:\\state", "list"],
+            &["list", "--root", "C:\\state"],
+            &["list", "--root=C:\\state"],
+            &["exec", "c1", "/bin/x", "--root", "C:\\state"],
+        ] {
+            assert_eq!(check_path_args(&args(a)), Ok(vec![]), "{a:?}");
+            assert_eq!(map_path_args(&args(a)).unwrap().args, args(a), "{a:?}");
+        }
+    }
+
+    /// WIN-1・SEC-1: 途中に非 UTF-8 の引数があっても、後ろの `--bundle` まで検査する。ID の位置にあれば ID として断る。
+    #[test]
+    fn win1_sec1_5254_scan_continues_after_non_utf8() {
+        let with = |a: &[&str]| {
+            let mut v = args(a);
+            v.insert(1, non_utf8());
+            v
+        };
+        assert_eq!(
+            check_path_args(&with(&["create", "--bundle", "/guest/b", "c1"])),
+            Err(PathArgError::HostPathUnmappable)
+        );
+        let good = with(&["create", "--bundle", "C:\\b", "c1"]);
+        assert_eq!(check_path_args(&good), Ok(vec![3]));
+        assert_eq!(
+            map_path_args(&good),
+            Err(PathArgError::ContainerIdUnmappable)
+        );
+        // 値の位置の非 UTF-8 は読み飛ばすだけで、ID と取り違えない。
+        let mut value = args(&["create", "--env-file", "x", "--bundle", "C:\\b", "c1"]);
+        value[2] = non_utf8();
+        assert_eq!(check_path_args(&value), Ok(vec![4]));
+        assert_eq!(map_path_args(&value).unwrap().mounts.len(), 1);
+    }
+
+    fn non_utf8() -> OsString {
+        #[cfg(unix)]
+        return std::os::unix::ffi::OsStringExt::from_vec(vec![b'a', 0xff]);
+        #[cfg(windows)]
+        return std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800]);
+    }
+
+    /// cli の `name` の本体から、値を取るオプションの文字列を拾う。
+    ///
+    /// 字下げなしの `}` までを本体とし、`else if` で分けた枝のうち `it.next().ok_or` を含むものを「値を取る」とみなす
+    /// （`every` なら全部の枝）。書き方が変わって拾えなくなれば表と合わず、試験が落ちる。
+    /// 限界: 新しいオプションだけを別の関数や `if` の連なりの外で読む形で足すと拾えない。
+    fn cli_value_options(name: &str, every: bool) -> Vec<String> {
+        let src = include_str!("../../cli/src/commands/args.rs");
+        let (_, body) = src.split_once(&format!("fn {name}(")).expect(name);
+        let (body, _) = body.split_once("\n}\n").expect(name);
+        let body: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect();
+        let mut found: Vec<String> = body
+            .split("elseif")
+            .filter(|arm| every || arm.contains("it.next().ok_or"))
+            .flat_map(|arm| arm.split('"').skip(1).step_by(2))
+            // `--isolation=` は値を続けて書く形で、次の引数を取らない。
+            .filter(|s| s.starts_with('-') && !s.ends_with('='))
+            .map(str::to_owned)
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// CLI-1・WIN-1・REPAIR-12: 値を取るオプションの表が cli の解析と一致する（cli に増えたら落ちる）。
+    ///
+    /// plugin-windows は cli に依存しないため、cli のソースの字面と突き合わせる。
+    #[test]
+    fn cli1_5254_value_option_tables_match_cli() {
+        let sorted = |t: &[&str]| {
+            let mut v: Vec<String> = t.iter().map(|&s| s.to_owned()).collect();
+            v.sort();
+            v
+        };
+        let mut create = cli_value_options("parse_create", false);
+        create.extend(cli_value_options("repeatable_option", true));
+        create.sort();
+        assert_eq!(create, sorted(&CREATE_WITH_VALUE));
+        assert_eq!(
+            cli_value_options("parse_global", false),
+            sorted(&GLOBAL_WITH_VALUE)
+        );
+        assert_eq!(
+            cli_value_options("parse_delete", false),
+            sorted(&["--image-root"])
         );
     }
 

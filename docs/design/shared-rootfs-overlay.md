@@ -278,4 +278,4 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
    記録の root が `/proc/<pid>/root` と一致してホストの rootfs ディレクトリと違うこと・`/` が overlay・書き込みが上位層に入り下位層が変わらないこと）。
    exec の通しは `exec_subordinate_e2e` のシナリオ OV（範囲写像の rootless で start し、`run_command_with_pidfd` の exec が
    記録の overlay の root と同じ `/` を見て下位層のファイルを読むこと）。単位 6 の delete は結合試験（`crates/core/tests/oci_create_rootfs_overlay.rs`）で照合済み。
-   実 start の後（overlay を umount した後）の delete を実機で通す場面は後続
+   実 start の後の本番の delete は、`production_launcher` のシナリオ OV が、コンテナの終了の後に rootfs・upper・work（カーネルの `work/work` を含む）を消して下位層を残すことを照合する

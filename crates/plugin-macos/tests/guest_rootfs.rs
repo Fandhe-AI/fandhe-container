@@ -6,9 +6,48 @@
 #[path = "support/guest_rootfs.rs"]
 mod guest_rootfs;
 
+use std::path::{Path, PathBuf};
+
 use guest_rootfs::{
     CODE_OFF, LOAD_ADDR, LOOP_INDEX, PAUSE_CODE, pause_config_json, pause_elf, write_pause_bundle,
 };
+
+/// 排他作成した 0700 の一時ディレクトリ。Drop で自分が作ったものだけを削除する（`e2e.rs` の `TempDir` と同じ形。
+/// この試験は Windows でも動くため、場所は `temp_dir()`、mode は unix だけ。#5314）。
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(false); // 既にあれば失敗する（排他作成）
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        for n in 0..100u32 {
+            let p =
+                std::env::temp_dir().join(format!("fc-gr-{}-{nanos:x}-{n}", std::process::id()));
+            match builder.create(&p) {
+                Ok(()) => return Self(p),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create test dir: {e}"),
+            }
+        }
+        panic!("could not create a unique test dir");
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn u16_at(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes(b[off..off + 2].try_into().expect("2 bytes"))
@@ -107,10 +146,9 @@ fn mac4_plug1_5310_pause_config_json() {
 /// MAC-4: bundle に `config.json`・`rootfs/pause`（0755・ELF と同じ中身）・`rootfs/proc`・`rootfs/dev` ができる。
 #[test]
 fn mac4_5310_write_pause_bundle_layout() {
-    let base = std::env::temp_dir().join(format!("fc-gr-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base); // 前回の同じ pid の残りだけ
-    std::fs::create_dir(&base).expect("mkdir");
-    let bundle = write_pause_bundle(&base, "b").expect("bundle");
+    let dir = TempDir::new();
+    let base = dir.path();
+    let bundle = write_pause_bundle(base, "b").expect("bundle");
     assert_eq!(bundle, base.join("b"));
     let rootfs = bundle.join("rootfs");
     let mut names: Vec<String> = std::fs::read_dir(&rootfs)
@@ -135,6 +173,5 @@ fn mac4_5310_write_pause_bundle_layout() {
             assert_eq!(md.permissions().mode() & 0o7777, 0o755, "{p}");
         }
     }
-    assert!(write_pause_bundle(&base, "b").is_err(), "existing bundle");
-    std::fs::remove_dir_all(&base).expect("cleanup");
+    assert!(write_pause_bundle(base, "b").is_err(), "existing bundle");
 }

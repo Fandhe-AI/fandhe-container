@@ -36,6 +36,14 @@ fn failing_spawn(_c: Command) -> (io::Result<Child>, ReportLine) {
     )
 }
 
+/// `n` 行そろうまで期限つきで待つ（足りないまま期限が来たら戻り、件数の照合で落ちる）。
+fn wait_lines(lines: &Lines, n: usize) {
+    let t0 = Instant::now();
+    while lines.lock().unwrap().len() < n && t0.elapsed() < LIMIT {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// 抽象名前空間の listener から 1 件受ける（CID はホストのものとして返す）。
 fn accept_unix(fd: BorrowedFd<'_>) -> io::Result<(OwnedFd, u32)> {
     let (s, _) = UnixListener::from(fd.try_clone_to_owned()?).accept()?;
@@ -86,6 +94,9 @@ impl GuestOps for Boot {
     fn write_line(&mut self, line: &ReportLine) {
         let relay = probe_relay(&self.addr);
         self.events.push(format!("{} relay={relay}", line.as_str()));
+        // 受け口は最後のフレームを書いた後に別スレッドでログを足す。1 往復の 2 行がそろってから次へ進む
+        // （最後にまとめて待つと、2 回の往復の行が交錯して順序の照合が揺れる。#5317・REPAIR-12）。
+        wait_lines(&self.relay_lines, 2 * self.events.len());
     }
 }
 
@@ -137,7 +148,7 @@ fn mac4_cli1_5315_relay_accepts_when_mount_report_arrives() {
         thread::sleep(Duration::from_millis(5));
     }
     t.join().unwrap().unwrap();
-    // 2 回の往復とも受け口が受けて中継した（起動の行と中継の結果の行が 1 組ずつ）。
+    // 2 回の往復とも受け口が受けて中継した（起動の行と中継の結果の行が 1 組ずつ。4 行は `write_line` が待ち済み）。
     let v = boot.relay_lines.lock().unwrap().clone();
     assert_eq!(v.len(), 4, "{v:?}");
     for pair in v.chunks(2) {

@@ -764,7 +764,11 @@ mod real_vm {
         let listener = UdsListener::bind(Path::new(&sock)).expect("bind");
         let (share, logs) = (dir.path().join("share"), dir.path().join("logs"));
         for d in [&share, &logs] {
-            std::fs::create_dir(d).expect("dir");
+            // `--console-log-dir` は group・other が書けると起動時に断られる。umask に依らず 0700 で作る（#5320）。
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(d)
+                .expect("dir");
         }
         let mut child = Child(
             Command::new(BIN)

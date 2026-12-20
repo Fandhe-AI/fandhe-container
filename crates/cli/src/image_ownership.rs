@@ -17,7 +17,7 @@
 //! 展開し、この変換を使わない。start との食い違いは `tests/image_ownership_parity.rs` が照合する。
 //!
 //! plugin-cri は cli に依存しないため `crates/plugin-cri/src/image_ownership.rs` に同じ変換を持ち、共有 fixture
-//! `crates/core/testdata/image_ownership_cases.txt` で照合する（`tests/image_ownership_fixture.rs`）。
+//! `crates/core/testdata/image_ownership_cases.txt` で照合する（`commands::image_overlay` の単体試験）。
 //! エラー文言は固定の英語で、パス・ユーザー名・errno を含めない。
 
 use std::path::Path;

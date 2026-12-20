@@ -175,4 +175,23 @@ mod tests {
             "the rootful privilege model is permanently refused by policy (SEC-5)"
         );
     }
+
+    /// SEC-5・OCI-1・CORE-6・#4798・#5460: 公開の変換と本番の展開の解決が、どちらも共有 fixture の期待と一致する。
+    #[test]
+    fn sec5_oci1_core6_4798_plugin_cri_matches_shared_fixture() {
+        use crate::image_ownership::{ExtractChownMode, extract_ownership_for};
+        let dir = crate::test_root::test_root("fc-imgown-fx", "plugin_cri");
+        crate::image_ownership_cases::run(
+            &dir,
+            |r, u, g, in_ns| {
+                let mode = if in_ns {
+                    ExtractChownMode::InUserNamespace
+                } else {
+                    ExtractChownMode::InitialNamespace
+                };
+                extract_ownership_for(r, u, g, mode)
+            },
+            |inputs| identity_from(Ok(inputs)).map_err(|e| format!("{:?}", e.code())),
+        );
+    }
 }

@@ -44,20 +44,25 @@ use super::oci_recorder::CliOciRecorder;
 /// 非 Linux は `Unsupported`（`create --image` は非 Linux でバックエンドの解決が先に拒むため届かない）。
 pub(super) fn resolve_extract_options() -> Result<ExtractOptions, TraitError> {
     #[cfg(target_os = "linux")]
-    let identity = linux_identity()?;
+    let identity = linux_identity(
+        fandhe_container_supervisor::extract_credentials::resolve_self_extract_inputs()?,
+    )?;
     #[cfg(not(target_os = "linux"))]
     let identity = ExtractIdentity::Unsupported;
     Ok(extract_options_for(&identity))
 }
 
+/// supervisor の解決結果を [`ExtractIdentity`] へ写す（cri の `identity_from` と同じ変換）。
 #[cfg(target_os = "linux")]
-fn linux_identity() -> Result<ExtractIdentity, TraitError> {
+fn linux_identity(
+    inputs: fandhe_container_supervisor::extract_credentials::ExtractInputs,
+) -> Result<ExtractIdentity, TraitError> {
     use crate::image_ownership::to_oci_map;
     use fandhe_container_supervisor::extract_credentials::{
-        ExtractCredentials, ID_MAP_FAILED_MESSAGE, resolve_self_extract_inputs,
+        ExtractCredentials, ID_MAP_FAILED_MESSAGE,
     };
     let map_err = |e: TraitError| TraitError::new(e.code(), ID_MAP_FAILED_MESSAGE);
-    match resolve_self_extract_inputs()?.into_credentials()? {
+    match inputs.into_credentials()? {
         ExtractCredentials::RootlessSingleId { uid, gid } => {
             Ok(ExtractIdentity::RootlessSingleId { uid, gid })
         }

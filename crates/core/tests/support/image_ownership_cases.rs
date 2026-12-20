@@ -1,19 +1,23 @@
-//! cli と plugin-cri の `image_ownership::extract_ownership_for` が、共有 fixture
-//! `crates/core/testdata/image_ownership_cases.txt` の全ケースで同じ行・同じ拒否を返すことの照合ドライバ
-//! （SEC-5・OCI-1・CORE-6・REPAIR-1・#4798。判断は #4777）。
+//! cli と plugin-cri の展開の所有者の写像が、共有 fixture `crates/core/testdata/image_ownership_cases.txt` の
+//! 全ケースで同じ行・同じ拒否を返すことの照合ドライバ（SEC-5・OCI-1・CORE-6・REPAIR-1・#4798）。
 //!
-//! 取り込み元（2 か所。grep: `image_ownership_cases`）: `crates/cli/tests/image_ownership_fixture.rs`・
-//! `crates/plugin-cri/tests/image_ownership_fixture.rs`。両者が同じ本ファイルと fixture を読むので、
-//! 変換規則を片方だけ変えるとその crate の試験が落ちる。規則を変えるときは fixture と 2 か所の変換を同じ PR で直す。
-//! 列数の不一致は行番号と行の内容つきで失敗する（REPAIR-12・#4841）。
-//! 入力は本番と同じ `SubordinateIdSource::with_id_files` → `resolve_id_maps` の経路に通す（passwd・NSS は通さない）。
-#[path = "scratch_root.rs"]
-mod scratch_root;
+//! 取り込み元（2 か所。grep: `image_ownership_cases`）は cli と plugin-cri の `src/lib.rs`。本番の変換が crate の中に
+//! 閉じているため単体試験から呼ぶ。片方の変換だけを変えるとその crate の試験が落ちる。規則を変えるときは
+//! fixture と 2 か所の変換を同じ PR で直す。
+//!
+//! 各ケースを 2 つの経路に通す（passwd・NSS は通さない）。
+//! - `convert`: `image_ownership::extract_ownership_for`（公開 API）
+//! - `identity`: 本番の展開（`ExtractInputs::into_credentials` → `resolve_id_maps` → `to_oci_map`）
 
+use std::path::Path;
+
+use fandhe_container_core::exec::IsolationPrivilege;
 use fandhe_container_core::oci_runtime::SubordinateIdSource;
 use fandhe_container_core::traits::TraitError;
 use fandhe_container_oci::layer::extract::OwnershipPolicy;
+use fandhe_container_oci::layer::extract_identity::ExtractIdentity;
 use fandhe_container_oci::layer::idmap::IdMap;
+use fandhe_container_supervisor::extract_credentials::ExtractInputs;
 use fandhe_container_supervisor::id_model::RootlessIdResolution;
 
 const CASES: &str = include_str!("../../testdata/image_ownership_cases.txt");
@@ -34,13 +38,16 @@ fn lines_of(s: &str) -> String {
     }
 }
 
-/// 各 crate の `extract_ownership_for` を `convert(resolution, uid, gid, in_user_namespace)` として渡す。
+/// 全ケースを照合する。
+///
+/// - `dir`: subuid / subgid を書く空の一時ディレクトリ（後始末は呼び出し元）
+/// - `convert`: 各 crate の `extract_ownership_for`。引数は `(resolution, uid, gid, in_user_namespace)`
+/// - `identity`: 各 crate の本番の変換。エラーは code の Debug 名で返す
 pub fn run(
+    dir: &Path,
     convert: impl Fn(&RootlessIdResolution, u32, u32, bool) -> Result<OwnershipPolicy, TraitError>,
+    identity: impl Fn(ExtractInputs) -> Result<ExtractIdentity, String>,
 ) {
-    // 排他作成・一意名・drop（panic の unwind を含む）で削除する。
-    let scratch = scratch_root::ScratchDir::new("fc-imgown-fx", std::time::Duration::from_secs(10));
-    let dir = scratch.path().to_path_buf();
     let (mut singles, mut subs, mut oks, mut errs) = (0, 0, 0, 0);
     for (n, line) in CASES.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') {
@@ -108,6 +115,30 @@ pub fn run(
                 "{ctx}"
             );
         }
+        let (privilege, source) = match resolution {
+            RootlessIdResolution::SingleId => (IsolationPrivilege::RootlessSingleId, None),
+            RootlessIdResolution::SubordinateIds(s) => {
+                (IsolationPrivilege::RootlessSubordinateIds, Some(s))
+            }
+        };
+        let got = identity(ExtractInputs {
+            privilege,
+            source,
+            euid: uid,
+            egid: gid,
+        });
+        let got = match got {
+            Err(code) => format!("err:{code}"),
+            // 1 対 1 は写像を作らず、コンテナの 0 の写像先だけを持つ。
+            Ok(ExtractIdentity::RootlessSingleId { uid, gid }) if kind == "single" => {
+                format!("ok:0:{uid}:1;0:{gid}:1")
+            }
+            Ok(ExtractIdentity::RootlessSubordinateIds { uid, gid }) if kind == "sub" => {
+                format!("ok:{};{}", rows(&uid), rows(&gid))
+            }
+            Ok(other) => panic!("line {}: wrong identity {other:?}: {line}", n + 1),
+        };
+        assert_eq!(got, want, "line {} production path: {line}", n + 1);
         if want.starts_with("ok:") {
             oks += 1
         } else {

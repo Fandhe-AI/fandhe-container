@@ -32,8 +32,8 @@ use fandhe_container_platform_windows::wsl2::{
 };
 use fandhe_container_platform_windows::wslconfig::{self, WslConfig};
 use fandhe_container_plugin_windows::{
-    GUEST_CLI, GuestVersion, INTERRUPTED, StderrJsonRecorder, Wsl, finish, install_interrupt_relay,
-    run,
+    GUEST_CLI, GuestVersion, INTERRUPTED, PathArgError, StderrJsonRecorder, Wsl, check_path_args,
+    finish, install_interrupt_relay, run,
 };
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -773,6 +773,34 @@ fn driver() {
         line(
             "INVALID_ARGUMENT",
             "arguments must be non-empty printable ASCII without spaces or double quotes"
+        )
+    );
+    // 非 UTF-8 の引数は、後ろの `--bundle` のパスの検査より先に文字の検査で断る（SEC-1・#5254）。
+    // パスの検査だけを単体で呼んでも、後ろの `--bundle` まで見る。
+    let non_utf8 = bad_args().pop().expect("non-UTF-8 is last");
+    assert!(non_utf8.to_str().is_none());
+    let mut args: Vec<OsString> = ["create", "--bundle", "/guest/b", "c1"]
+        .map(OsString::from)
+        .to_vec();
+    args.insert(1, non_utf8);
+    assert_eq!(
+        check_path_args(&args),
+        Err(PathArgError::HostPathUnmappable)
+    );
+    let r = run_child(
+        Command::new(env!("CARGO_BIN_EXE_fandhe-container-windows-host")).args(&args),
+        &root,
+        "host-non-utf8",
+        "",
+    );
+    assert_eq!(
+        (r.code, r.stderr),
+        (
+            Some(2),
+            line(
+                "INVALID_ARGUMENT",
+                "arguments must be non-empty printable ASCII without spaces or double quotes"
+            )
         )
     );
     println!("relay: invalid arguments rejected ok");

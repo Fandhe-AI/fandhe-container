@@ -1218,6 +1218,63 @@ mod tests {
         );
     }
 
+    /// CLI-1・WIN-1: `--root` を受けるのはサブコマンドより前の `--root <値>` だけ。`--root=<値>` はサブコマンド名として残り、
+    /// サブコマンドの後ろではどのサブコマンドも使い方エラー。plugin-windows の `check_path_args` がこの形を前提にする。
+    #[test]
+    fn cli1_5254_root_is_accepted_only_before_subcommand() {
+        let joined = v(&["--root=/r", "list"]);
+        assert_eq!(
+            parse_global(joined.clone()),
+            Ok((GlobalArgs::default(), joined))
+        );
+        assert_eq!(super::super::Command::parse("--root=/r"), None);
+
+        type Parses = fn(Vec<OsString>) -> bool;
+        // Windows では `/i` が絶対パスにならないため、一時ディレクトリで絶対パスを作る。
+        let abs = std::env::temp_dir();
+        let abs = abs.to_str().expect("utf-8 temp dir");
+        let up = ["--file", "/p.toml", "--image-root", abs];
+        let table: [(&str, &[&str], Parses); 16] = [
+            ("create", &["--bundle", "/b", "c1"], |a| {
+                parse_create(a).is_ok()
+            }),
+            ("start", &["c1"], |a| parse_start(a).is_ok()),
+            ("stop", &["c1"], |a| parse_stop(a).is_ok()),
+            ("kill", &["c1"], |a| parse_kill(a).is_ok()),
+            ("delete", &["c1"], |a| parse_delete(a).is_ok()),
+            ("list", &[], |a| parse_list(a).is_ok()),
+            ("logs", &["c1"], |a| parse_logs(a).is_ok()),
+            ("exec", &["c1", "/bin/x"], |a| parse_exec(a).is_ok()),
+            ("inspect", &["c1"], |a| parse_inspect(a).is_ok()),
+            ("state", &["c1"], |a| parse_state(a).is_ok()),
+            ("image", &["ls"], |a| parse_image(a).is_ok()),
+            ("system", &["state-root"], |a| parse_system(a).is_ok()),
+            ("network", &["rm", "n"], |a| parse_network(a).is_ok()),
+            ("up", &up, |a| parse_up(a).is_ok()),
+            ("setup", &[], |a| parse_setup(a).is_ok()),
+            ("doctor", &[], |a| parse_doctor(a).is_ok()),
+        ];
+        // サブコマンドが増えたら表にも足す。
+        let mut names: Vec<&str> = table.iter().map(|t| t.0).collect();
+        let mut all: Vec<&str> = super::super::Command::ALL
+            .iter()
+            .map(|c| c.as_str())
+            .collect();
+        names.sort_unstable();
+        all.sort_unstable();
+        assert_eq!(names, all);
+        for (name, base, parses) in table {
+            assert!(parses(v(base)), "{name}");
+            for root in [&["--root", "/r"][..], &["--root=/r"]] {
+                assert!(!parses(v(&[root, base].concat())), "{name} {root:?} first");
+                // `exec` の `<path>` より後ろはコンテナ内のコマンドの引数で、cli のオプションではない。
+                if name != "exec" {
+                    assert!(!parses(v(&[base, root].concat())), "{name} {root:?} last");
+                }
+            }
+        }
+    }
+
     /// NET-9・PLUG-11・CLI-1(#3199): pasta の 2 フラグは他のグローバルオプションと順不同で受理し、重複・併用・値欠落は使い方エラー。
     #[test]
     fn cli1_plug11_parse_global_pasta_flags() {

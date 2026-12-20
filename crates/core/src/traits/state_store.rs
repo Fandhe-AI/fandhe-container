@@ -682,15 +682,16 @@ pub struct RootfsOverlayRecord {
     owner: Option<RootfsOverlayOwner>,
 }
 
-/// core が作った upper・work の作成世代の証跡（トークンと作成時の (dev, ino)。OCI-2・SEC-1・#5395）。
+/// core が作った upper・work・rootfs の作成世代の証跡（トークンと作成時の (dev, ino)。OCI-2・SEC-1・#5395）。
 ///
 /// トークンは upper・work の親（core の予約名のディレクトリ）の直下の印のファイルにも書く。delete は印のトークンと
-/// 各層の (dev, ino) が記録と一致するときだけ消す（inode の再利用・差し替えで別の木を消さない）。
+/// 各層・rootfs の (dev, ino) が記録と一致するときだけ消す（inode の再利用・差し替えで別の木を消さない）。
 #[derive(Clone, PartialEq, Eq)]
 pub struct RootfsOverlayOwner {
     token: String,
     upper: (u64, u64),
     work: (u64, u64),
+    rootfs: Option<(u64, u64)>,
 }
 
 impl RootfsOverlayOwner {
@@ -714,7 +715,26 @@ impl RootfsOverlayOwner {
                 "overlay owner identities must be non-zero and distinct",
             ));
         }
-        Ok(Self { token, upper, work })
+        Ok(Self {
+            token,
+            upper,
+            work,
+            rootfs: None,
+        })
+    }
+
+    /// overlay を載せる前の rootfs のディレクトリの (dev, ino) を足す（OCI-2・SEC-1）。
+    ///
+    /// 0 を含む値と、upper・work と同じ実体は [`Self::new`] と同じく `InvalidArgument`。
+    pub fn with_rootfs_identity(mut self, rootfs: (u64, u64)) -> Result<Self, TraitError> {
+        if [rootfs.0, rootfs.1].contains(&0) || [self.upper, self.work].contains(&rootfs) {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "overlay owner identities must be non-zero and distinct",
+            ));
+        }
+        self.rootfs = Some(rootfs);
+        Ok(self)
     }
 
     /// 印のファイルと照合するトークン。
@@ -730,6 +750,11 @@ impl RootfsOverlayOwner {
     /// 作成時の work の (dev, ino)。
     pub fn work_identity(&self) -> (u64, u64) {
         self.work
+    }
+
+    /// 作成時の rootfs の (dev, ino)。`None` は rootfs を記録する前の版の記録（delete は rootfs を照合しない）。
+    pub fn rootfs_identity(&self) -> Option<(u64, u64)> {
+        self.rootfs
     }
 }
 
@@ -1741,6 +1766,26 @@ mod tests {
         }
         // 同じファイルシステム（dev が同じ）の別の実体は受ける。
         assert!(RootfsOverlayOwner::new("0".repeat(32), (1, 2), (1, 3)).is_ok());
+    }
+
+    /// SEC-1・#5609: rootfs の (dev, ino) も、0 を含むものと upper・work と同じ実体のものを拒否する。
+    #[test]
+    fn sec1_5609_rootfs_overlay_owner_validates_rootfs_identity() {
+        let owner = || RootfsOverlayOwner::new("0".repeat(32), (1, 2), (1, 3)).unwrap();
+        assert_eq!(owner().rootfs_identity(), None);
+        for bad in [(0, 0), (0, 4), (1, 0), (1, 2), (1, 3)] {
+            let err = owner().with_rootfs_identity(bad).unwrap_err();
+            assert_eq!(
+                (err.code(), err.message()),
+                (
+                    ErrorCode::InvalidArgument,
+                    "overlay owner identities must be non-zero and distinct"
+                ),
+                "{bad:?}"
+            );
+        }
+        let ok = owner().with_rootfs_identity((1, 4)).unwrap();
+        assert_eq!(ok.rootfs_identity(), Some((1, 4)));
     }
 
     /// OCI-2・#5395: overlay の記録の経路の検証（契約 17）。拒否は文言まで具体値で照合する。

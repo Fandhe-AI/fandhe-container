@@ -125,17 +125,19 @@ mod linux {
     };
     use fandhe_container_core::observability::{OpRecorder, OpStats};
     use fandhe_container_core::oci_runtime::{
-        AttachableNamespaces, ContainerImage, ContainerImageRefs, ImageManifestDigest,
-        ImageRefGeneration, ImageRefRegistration, ImageRefRelease, LaunchIpcMode,
-        LaunchNetworkMode, LaunchOptions, LaunchStdinMode, NetnsAttachHook, PodShmSource,
-        PrePivotHook, PrePivotReport, ProcessExit, ProcessLauncher, ProductionLauncher,
-        StartTimeouts, SubordinateIdSource, create, create_with_image, start,
+        AttachableNamespaces, CgroupRemoval, ContainerCgroupRemover, ContainerImage,
+        ContainerImageRefs, ImageManifestDigest, ImageRefGeneration, ImageRefRegistration,
+        ImageRefRelease, LaunchIpcMode, LaunchNetworkMode, LaunchOptions, LaunchStdinMode,
+        NetnsAttachHook, PodShmSource, PrePivotHook, PrePivotReport, ProcessExit, ProcessLauncher,
+        ProductionLauncher, StartTimeouts, SubordinateIdSource, create, create_with_image,
+        delete_releasing_image_ref, start,
     };
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::tmpfs::{TmpfsMountSet, TmpfsMountSpec};
     use fandhe_container_core::traits::{
-        ContainerId, ContainerState, CreateRequest, ErrorCode, GetStateRequest, StartRequest,
-        StateStore, TraitError,
+        CgroupScope, CleanupOutcome, ContainerId, ContainerState, ContainerStatus, CreateRequest,
+        DeleteRequest, ErrorCode, GetStateRequest, StartRequest, StateRevision, StateStore,
+        TraitError, UpdateStateRequest,
     };
     use serde_json::json;
 
@@ -2255,6 +2257,22 @@ mod linux {
         }
     }
 
+    /// シナリオ OV の記録は cgroup の配置を持たない。delete が触れたら失敗にする。
+    struct OvNoCgroup;
+
+    impl ContainerCgroupRemover for OvNoCgroup {
+        fn scope(&self) -> Result<CgroupScope, TraitError> {
+            Err(TraitError::new(ErrorCode::Internal, "no cgroup recorded"))
+        }
+        fn remove(
+            &self,
+            _id: &ContainerId,
+            _instance: StateRevision,
+        ) -> Result<CgroupRemoval, TraitError> {
+            Err(TraitError::new(ErrorCode::Internal, "no cgroup recorded"))
+        }
+    }
+
     /// カーネルが作る overlay の `work/work` はモード 0 のため、drop で開けて bundle の削除を通す（失敗の経路を含む）。
     struct OpenWorkOnDrop(PathBuf);
 
@@ -2271,6 +2289,8 @@ mod linux {
     ///   （通常の rootfs に落ちていれば一致してしまう）。`/proc/<pid>/mountinfo` の `/` は 1 行だけで種別が overlay
     /// - コンテナ内の追記と新規作成が upper に現れ、lower とホスト側の rootfs は変わらない
     /// - `/data` の bind（両層に無い先）は overlay の top に載り、書き込みがホスト側の元に現れ、宛先は upper に作られる
+    /// - 証跡の rootfs は start の後もホスト側の rootfs と同じ実体で、終了の後の delete は rootfs・upper・work（カーネルの
+    ///   `work/work` を含む）を消し、lower を残す（#5609）
     /// - exec の本番入口は supervisor にあるため、exec 自体の照合は supervisor 側の試験に任せる
     fn scenario_ov_rootfs_overlay(env: &Env, tag: u32) {
         // lower は bundle の外（イメージストアの展開済みの木に相当）に置く。
@@ -2342,6 +2362,8 @@ mod linux {
                 (host.dev(), host.ino()),
                 "recorded root must be the overlay, not the host rootfs directory"
             );
+            let owner = overlay.owner().expect("owner evidence");
+            assert_eq!(owner.rootfs_identity(), Some((host.dev(), host.ino())));
             let mountinfo =
                 std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).expect("mountinfo");
             // 5 番目がマウント先、`-` の次が fs 種別。
@@ -2416,6 +2438,30 @@ mod linux {
             children_of_self().is_empty(),
             "no child may remain after terminate"
         );
+
+        // 監視役の終了の記録に当たる更新をしてから、本番の delete を呼ぶ。
+        let record = env
+            .store
+            .get(&GetStateRequest::new(id.clone()))
+            .expect("get state");
+        env.store
+            .update(&UpdateStateRequest::new(
+                ContainerStatus::stopped(id.clone(), None),
+                record.revision(),
+            ))
+            .expect("record stopped");
+        let deleted = delete_releasing_image_ref(
+            &env.store,
+            &env.recorder,
+            &OvNoCgroup,
+            &OvRefs,
+            &DeleteRequest::new(id),
+        )
+        .unwrap_or_else(|e| panic!("delete: {:?} {}", e.code(), e.message()));
+        assert_eq!(deleted.image_rootfs(), CleanupOutcome::Removed);
+        assert!(!bundle.rootfs().exists(), "rootfs must be removed");
+        assert!(!upper.exists() && !work.exists(), "layers must be removed");
+        assert!(lower.join(OV_MARKER_FILE).is_file(), "lower must be kept");
     }
 
     /// シナリオ Y（読み取り専用 rootfs。CORE-5・SEC-1・SUP-12）: `root.readonly=true` の config を start し、

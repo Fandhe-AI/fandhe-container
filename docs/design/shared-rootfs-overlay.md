@@ -101,20 +101,29 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 
 - **コンテナが所有するもの**: 上位層・workdir・マウント先の空のディレクトリ。delete が状態削除の後に、bundle の所有ロックを持ったまま消す（単位 6。実装は core の `bundle_overlay::remove_overlay_dirs`）。
   - 範囲: ロック済みの bundle の fd から、記録の upper・work（`.fandhe-overlay/upper`・`.fandhe-overlay/work` に限る）と config の `root.path` をリンク非追従で辿る。lower と bundle の外には触れない
-  - 照合: 消す前に、印のトークンと upper・work の (dev, ino) を下の「作成世代の証跡」と照合する。木を消す時点でも、開いた末尾の (dev, ino) が記録と一致するときだけ消す
+  - 前提: コンテナのプロセスと、overlay を載せたコンテナの mount namespace が残っていない。overlay はその中だけにあり、ホスト側の delete からは見えない。
+    残っていると、rootfs の `rmdir` も upper・work の削除も通り、残った側のマウントの中身が壊れる（delete はこれを検出しない）。
+    delete を受けるのは `Stopped` と pid の無い `Created` だけで、init の終了か起動の失敗の回収を確かめた後に記録される。init が終わると子孫は pid namespace ごと終わる（pod の pid namespace を共有するコンテナは、supervisor が cgroup の kill-all で止める）。cgroup の配置があれば、空でない cgroup も拒む。
+    前提の外: exec の worker が mount namespace へ入ってから cgroup へ入るまでの間にコンテナが終わって delete が走る場合、pod の pid namespace を共有し cgroup の配置の記録が無い場合（kill-all も空の確認もできない）、
+    コンテナの外の者が mount namespace を fd や nsfs の bind で持ち続ける場合
+  - 照合: 消す前に、印のトークンと upper・work・rootfs の (dev, ino) を下の「作成世代の証跡」と照合する。木を消す時点でも、開いた末尾の (dev, ino) が記録と一致するときだけ消す。
+    create の後に config の `root.path` を書き換えても、書き換えた先は消さない。rootfs の照合から `rmdir` までの差し替えは見分けられない（bundle へ書ける者は信頼する。消えるのは空のディレクトリだけ）。
+    書き換えた先が存在しなければ、消すものが無いとみなして upper・work を消し、元の rootfs は残る（手動で消す）
   - 順序: 空の rootfs を `rmdir` → upper・work の木 → 印 → 空の `.fandhe-overlay`。木の消し方は記録の rootfs と同じ（権限を補う・マウントを跨がない・rootless の決定 C）。
     workdir の中にカーネルが作る mode 0 の `work/` もこの手順で消える
-  - 止まる条件（fail-closed）: 証跡が無い・印のトークンが違う・upper・work が作成時の実体と違う・lower が bundle の中に解決される、rootfs が空でない・マウントポイント（overlay が載ったまま）・symlink なら何も消さない。
+  - 止まる条件（fail-closed）: 証跡が無い・印のトークンが違う・upper・work・rootfs が作成時の実体と違う・lower が bundle の中に解決される、rootfs が空でない・マウントポイント（overlay が載ったまま）・symlink なら何も消さない。
     upper・work・途中の要素が symlink かマウントポイントなら消さない。どれも `FailedPrecondition` で、delete の結果は rootfs の後始末が `Kept`（状態は消えている）。監査は op ログ `image_rootfs_remove` の失敗で残す
     upper・work の木の削除は rootfs の `rmdir` の後のため、そこで止まる（途中のマウント・権限）と、一部が消えた状態で `Kept` になる。
     期限（REPAIR-5）は入口と最初の削除の直前で確かめ、過ぎていれば何も消さず `Timeout`。木の削除中に過ぎると、一部が消えた状態で `Timeout` になる
   - 残り: 印を消してから `.fandhe-overlay` を `rmdir` するまでに落ちると、空の `.fandhe-overlay` が残り、同じ bundle の次の create は `AlreadyExists` になる（手動で消す）
   - 制約: CLI の delete は既定の権限（ホストの実効 ID）で消すため、範囲写像のコンテナが upper に subuid 所有の物を残すと `Kept` になる
 - **作成世代の証跡**（`RootfsOverlayOwner`。core の `with_bundle_rootfs_overlay` の経路だけ）: create は upper・work を作った後に
-  `.fandhe-overlay/.fandhe-overlay-owner`（中身はトークン 1 行・umask に依らず 0400・リンク非追従の排他作成・ファイルと親ディレクトリを sync。`.fandhe-overlay`・work も umask に依らず 0700、rootfs・upper は 0755）を書き、トークンと upper・work の
-  (dev, ino) を state.json の `rootfsOverlay.owner` に記録する。印は upper・work の外に置き、コンテナから見えない
+  `.fandhe-overlay/.fandhe-overlay-owner`（中身はトークン 1 行・umask に依らず 0400・リンク非追従の排他作成・ファイルと親ディレクトリを sync。`.fandhe-overlay`・work も umask に依らず 0700、rootfs・upper は 0755）を書き、トークンと upper・work・rootfs の
+  (dev, ino) を state.json の `rootfsOverlay.owner` に記録する。rootfs は mkdir の直後（overlay を載せる前）の下のディレクトリの値。印は upper・work の外に置き、コンテナから見えない
   - delete（単位 6）はこの記録と印・実体を照合できた層だけを消す。`owner` の無い記録（呼び出し側が用意した層・証跡を導入する前の記録・
     `owner` を知らない旧いバイナリが書き直した記録）は照合できないので消さずに fail-closed で残す
+  - `owner.rootfs` は任意の欄。欄の無い旧い記録は rootfs を照合せずに消す（rootfs だけ残すと、状態は消えていて delete をやり直せず、同じ bundle の次の create が `AlreadyExists` になる）。
+    欄があって値が不正（0・upper や work と同じ実体・`null`・形の合わない値）なら、記録全体を破損として拒む。`owner` を知る旧いバイナリはこの欄を無視して読み、書き直すと欄が落ちる
   - 作成の巻き戻しは、`.fandhe-overlay` を消す前に印を消す
 - **イメージストアが所有するもの**: 共有の下位層。寿命はイメージと同じで、OCI-7 のコンテナ参照（[container-ref-reconcile.md](container-ref-reconcile.md)）がある間は `image rm`・`image prune` で消さない
 - **作るときの排他と永続**: 既存の公開の手順（予約名のラッパーの中で展開 → `renameat2(RENAME_NOREPLACE)` で公開・`flock`）を使い、負けた側は勝った側の木を使う。

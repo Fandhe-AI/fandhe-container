@@ -82,6 +82,18 @@ struct Item {
     at: SystemTime,
 }
 
+impl Item {
+    /// この断片を失えば行を 1 つ失う（終端のうち、捨てたときに数え済みの `Dropped` を除く）。
+    /// 行頭を捨てて前の行を閉じる `Dropped`（`counted` が偽）は、閉じる行を数える（#5128）。
+    fn ends_uncounted_line(&self) -> bool {
+        match self.end {
+            PartEnd::Continued => false,
+            PartEnd::Dropped => !self.counted,
+            _ => true,
+        }
+    }
+}
+
 /// 捕捉側から見たストリームごとの状態。
 #[derive(Default, Clone, Copy)]
 struct StreamState {
@@ -441,7 +453,7 @@ fn close_open_lines(st: &mut State) {
 }
 
 /// 失敗で失う行の数（重複なし）。`open` は書き手側で書きかけの行があるストリーム、`inflight` は失敗した呼び出しで
-/// 行を失ったか。`Dropped` の終端は捨てたときに数え済みの行を閉じるだけで数えない。
+/// 行を失ったか。数え済みの `Dropped` の終端は数えない（[`Item::ends_uncounted_line`]）。
 fn lost_lines(queue: &VecDeque<Entry>, mut open: [bool; 2], inflight: bool) -> u64 {
     let mut lost = u64::from(inflight);
     for entry in queue {
@@ -454,14 +466,10 @@ fn lost_lines(queue: &VecDeque<Entry>, mut open: [bool; 2], inflight: bool) -> u
             lost = lost.saturating_add(1);
             *o = false;
         }
-        match item.end {
-            PartEnd::Continued => *o = true,
-            PartEnd::Dropped => *o = false,
-            _ => {
-                lost = lost.saturating_add(1);
-                *o = false;
-            }
+        if item.ends_uncounted_line() {
+            lost = lost.saturating_add(1);
         }
+        *o = item.end == PartEnd::Continued;
     }
     lost.saturating_add(open.iter().map(|o| u64::from(*o)).sum::<u64>())
 }
@@ -516,10 +524,10 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
             Entry::Flush => (None, std::mem::take(&mut st.unflushed)),
         };
         // 失敗したときに失う行があるか（数え済みの `Dropped` の終端は除く）。
-        let mut lost_inflight = item
+        let mut lost_inflight = item.as_ref().is_some_and(Item::ends_uncounted_line);
+        let written = item
             .as_ref()
-            .is_some_and(|it| !matches!(it.end, PartEnd::Continued | PartEnd::Dropped));
-        let written = item.as_ref().map(|it| (slot(it.stream), it.end));
+            .map(|it| (slot(it.stream), it.end, it.ends_uncounted_line()));
         drop(st);
         let mut result = match item {
             Some(item) => ops.timed(ops.append.as_ref(), || write_item(inner, &mut lines, item)),
@@ -541,8 +549,8 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
         match result {
             // 失敗状態は記録先が持ち、開き直しで戻る。書き手は抜けない。
             Err(_) if recoverable => {
-                if let Some((i, end)) = part_failed {
-                    break_line(&mut st, &mut lines, i, end);
+                if let Some((i, end, lost)) = part_failed {
+                    break_line(&mut st, &mut lines, i, end, lost);
                 }
                 // append・flush のどちらの失敗でも、両ストリームの書きかけの行は失われうる。
                 // 行末まで捨て、終端（`skip_broken`）で 1 回数える。
@@ -562,14 +570,15 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
     shared.progress.notify_all();
 }
 
-/// 回復しうる記録先で書き込みが `Err` の断片の行を扱う。行の終端なら 1 回数えて閉じる。途中（`Continued`）なら
-/// 書きかけのまま残し、呼び出し元が行末まで捨てる状態へ移す。`Dropped` の終端は数えない（捨てたときに数え済みか、
-/// 内容を書き終えた前の行を閉じるだけ）。
-fn break_line(st: &mut State, lines: &mut [(u64, Vec<u8>); 2], i: usize, end: PartEnd) {
-    match end {
-        PartEnd::Continued => return,
-        PartEnd::Dropped => {}
-        _ => st.dropped_lines = st.dropped_lines.saturating_add(1),
+/// 回復しうる記録先で書き込みが `Err` の断片の行を扱う。行の終端なら閉じ、`lost`
+/// （[`Item::ends_uncounted_line`]）なら 1 回数える。途中（`Continued`）なら書きかけのまま残し、
+/// 呼び出し元が行末まで捨てる状態へ移す。
+fn break_line(st: &mut State, lines: &mut [(u64, Vec<u8>); 2], i: usize, end: PartEnd, lost: bool) {
+    if end == PartEnd::Continued {
+        return;
+    }
+    if lost {
+        st.dropped_lines = st.dropped_lines.saturating_add(1);
     }
     if let Some(line) = lines.get_mut(i) {
         *line = Default::default();
@@ -591,7 +600,7 @@ fn skip_broken(
     if item.end == PartEnd::Continued && !item.starts_line {
         return true;
     }
-    if !(item.end == PartEnd::Dropped && item.counted && !item.starts_line) {
+    if item.ends_uncounted_line() || item.starts_line {
         st.dropped_lines = st.dropped_lines.saturating_add(1);
     }
     if let Some(b) = broken.get_mut(i) {

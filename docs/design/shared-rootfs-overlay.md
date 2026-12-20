@@ -67,7 +67,9 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - **載せる前の宛先の検査**: overlay を作る前に、固定した宛先が shared なマウントの上に無いこと（`RootfsOnSharedMount`）と、固定後に移動していないこと（`RootfsMoved`）を、`prepare_rootfs` と同じ関数（`check_pinned_rootfs_place`）で確かめる。
   どちらも子の状態 pipe で親へ届き、段 `prepare_rootfs` の監査に残る（SEC-4）。一方、start だけが出す配置の理由（`rootfs_overlay_layers_overlap`・`rootfs_overlay_layer_outside_bundle`）と、出さない `rootfs_overlay_with_bind_mounts` は、子から届いても受理しない
 - **start の固定の間の bundle の差し替え**: start は rootfs と 3 層を別々に `/` から辿って固定する。間に bundle が別のディレクトリへ替わると rootfs だけが旧い bundle のものになるので、
-  rootfs の祖先に今の bundle が無ければ予約・fork の前に拒み、`rootfs_overlay_layer_outside_bundle` で記録する（`rootfs_overlay_pin.rs`）
+  rootfs の祖先に今の bundle が無ければ予約・fork の前に拒み、`rootfs_overlay_layer_outside_bundle` で記録する（`rootfs_overlay_pin.rs`）。
+  残る隙: `config.json` の読み取りと起動権の所有ロックも bundle を別々に辿るが、固定した rootfs・層と同じ bundle のものかは照合しない。間に bundle が替わると、旧い config で新しい rootfs・層を起動するか、新しい bundle をロックする。
+  起こせるのは bundle か祖先を差し替えられる者だけで、その者は `config.json` ごと差し替えられるため、新たな能力にはならない（`start.rs` の `claim_inner_with_swap`・`launch.rs` の `BundleLock`）
 - **bind の元の保護**: `mounts[]` の bind の元の拒否対象（状態ルート・rootfs・bundle。[bind-mounts.md](../api/bind-mounts.md)）に、共有の下位層・上位層・workdir と同一・祖先・子孫を足す。
   足さないと、イメージストアが状態ルートの外にある構成で下位層の実体を rw で bind でき、copy-up を経ずに共有の inode を書ける（rootless では下位層は subuid 所有で、コンテナ内の root が所有者）
 - **逆方向の照合**: 保護対象が overlay 上にあると、現行の照合（`protected_overlay_layers`）は mountinfo の super_options の層を `/` から辿る。

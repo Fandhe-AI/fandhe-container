@@ -381,6 +381,11 @@ helper も supervisor の exec も env・cwd・user の上書きを受けない�
 | 回収中の helper で保持が満杯のときの起動の待ち | 2 秒（`REAP_WAIT`）。空かなければ `RESOURCE_EXHAUSTED` |
 | Wait | TaskService の `min(timeout_nano, WaitConfig::timeout)` |
 
+期限の和（#5642・CRI-6）: 起動は `REAP_WAIT`・`HANDOVER_BUDGET`・`STARTED_BUDGET` を直列に待ち、全部が上限まで掛かると 2＋5＋25＝32 秒になる。
+
+- cri の Exec・ExecSync（`streaming/exec_launcher.rs`）: 外側の `launch_timeout`（ExecSync は `EXEC_SYNC_LAUNCH_TIMEOUT`）の既定 30 秒を超えうる。段ごとの期限は和を収めず、外側の期限が先に切る前提とする。切れると起動の future の drop が取消になり、起動済みの helper を kill する。呼び出し元には段ごとの失敗でなく起動の期限切れとして返る
+- TaskService（`task_exec/linux.rs`）: 同じ定数を使うが `launch_timeout` は掛からず、段ごとの期限だけで終わる
+
 TaskService は期限を足さず、実装側が持つ（トレイトの契約）。上限は cri の登録簿がコンテナごと 64・全体 1024（`MAX_EXECS_PER_CONTAINER`・`MAX_EXECS_TOTAL`）、plugin-cri の launcher が shim プロセスごとに同時 64・保持 8、supervisor がコンテナごとの同時 exec 16 で、実効の上限は supervisor の 16。
 
 ### 失敗時に返す CriError

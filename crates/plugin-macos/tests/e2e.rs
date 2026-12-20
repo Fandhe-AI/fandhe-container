@@ -592,6 +592,19 @@ fn mac4_err1_5326_guest_state_array_is_internal_over_uds() {
         expect_ok(h.call(3, state()), 3),
         status("c1", RuntimeState::Running, 3)
     );
+    let (o, rec) = h.disconnect();
+    assert!(matches!(o.exit, Ok(LoopExit::PeerClosed)), "{:?}", o.exit);
+    assert_eq!(
+        o.summary,
+        StopAllSummary {
+            stopped: 1,
+            remaining: 0,
+            graceful: 0,
+            forced: 1,
+            already_stopped: 0,
+        }
+    );
+    assert_eq!(rec.lock().expect("lock").stops, 1);
 }
 
 /// REPAIR-5・MAC-4・#5382: VM の vsock 接続の枠が埋まった中継（`connect-busy`）は RPC 越しに

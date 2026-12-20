@@ -360,11 +360,7 @@ fn delete_in_keeper(
     let unregistered = match keeper.client.unregister(id) {
         Ok(r) if r.reason == Reason::NotRegistered => Ok(false),
         Ok(r) => r.into_result().map(|()| true),
-        // 登録の解除の `NOT_FOUND` は `NotRegistered` だけで、ここは接続先の socket が無い。
-        Err(e) if e.code() == ErrorCode::NotFound => {
-            Err(TraitError::new(ErrorCode::Unavailable, KEEPER_NOT_RUNNING))
-        }
-        Err(e) => Err(e),
+        Err(e) => Err(keeper_gone(e)),
     };
     record(
         recorder,
@@ -468,6 +464,9 @@ fn create_with(
 }
 
 /// create の中継の手順。失敗は（元の失敗, 何も残さなかったか）で返す。
+///
+/// 起動の確認の後に socket が消えた登録は、コンテナの不在と読ませないよう `UNAVAILABLE`（[`keeper_gone`]。#5636）。
+/// 起動の確認の失敗と、保持役の答え（`into_result` の失敗）の code は変えないので、答えを code に写す前に通す。
 fn create_body(
     keeper: &Keeper,
     recorder: &OpRecorder,
@@ -480,6 +479,7 @@ fn create_body(
     let registered = keeper
         .client
         .register(&plan.id)
+        .map_err(keeper_gone)
         .and_then(|r| r.into_result());
     record(
         recorder,
@@ -1030,7 +1030,10 @@ impl Keeper {
                 Spawn::No => Ok(()),
             },
             |r| {
-                let out = self.client.relay(r).map_err(keeper_gone);
+                let out = self.client.relay(r).map_err(|e| match e {
+                    RelayError::NotSent(e) => RelayError::NotSent(keeper_gone(e)),
+                    other => other,
+                });
                 replied = matches!(out, Err(RelayError::Replied(_)));
                 // 応答を受けた（`Ok`）のに失敗で終わるのは照合の外れだけ。
                 unsure = matches!(out, Ok(_) | Err(RelayError::Unknown(_)));
@@ -1437,14 +1440,17 @@ fn relay_with_retry(
     }
 }
 
-/// 中継の接続の `NOT_FOUND`（保持役の socket が無い）を `UNAVAILABLE` に読み替える。ほかの失敗は変えない。
-/// 起動の確認の失敗と混ざらないよう、やり直しの後でなく中継の結果を受けた所で通す。
-fn keeper_gone(e: RelayError) -> RelayError {
-    match e {
-        RelayError::NotSent(e) if e.code() == ErrorCode::NotFound => {
-            RelayError::NotSent(TraitError::new(ErrorCode::Unavailable, KEEPER_NOT_RUNNING))
-        }
-        other => other,
+/// 保持役への要求を送る前の失敗のうち、接続の `NOT_FOUND`（保持役の socket が無い）を `UNAVAILABLE` に読み替える。
+/// ほかの失敗は変えない。
+///
+/// 通すのは [`RelayError::NotSent`] と、登録・解除（`KeeperClient::register`・`unregister`）の `Err` だけ。登録・解除の
+/// `Err` の `NOT_FOUND` は接続でしか起きず（書き始めた後の失敗は別の code）、要求は適用されていない。起動の確認の失敗や
+/// 保持役・plugin の答えの `NOT_FOUND` と混ざらないよう、code だけが残る後段でなく結果を受けた所で通す。
+fn keeper_gone(e: TraitError) -> TraitError {
+    if e.code() == ErrorCode::NotFound {
+        TraitError::new(ErrorCode::Unavailable, KEEPER_NOT_RUNNING)
+    } else {
+        e
     }
 }
 
@@ -2002,8 +2008,8 @@ mod tests {
             /// status に答える前に毎回 listener を閉じて socket を消す。起動役の印が消えた回数に届くまで
             /// bind し直さないので、起動の確認は毎回通り、中継は 2 試行とも接続できない。
             GoneAtEveryStatus,
-            /// 登録に `AlreadyRegistered` を返す（ほかは `Answer`）。
-            RegisterTaken,
+            /// 登録をこの理由で断る（ほかは `Answer`）。
+            RegisterRefused(Reason),
             /// create の中継に `FAILED_PRECONDITION` の失敗をこの文言で返す（`Replied`）。plugin は作っていないので
             /// delete には `NOT_FOUND` を返す。`unregister_fails` なら登録の解除に `NotRegistered` を返す（片付けの失敗）。
             CreateRefused {
@@ -2194,9 +2200,7 @@ mod tests {
                             _ => unreachable!(),
                         };
                         let reason = match (mode, &req) {
-                            (Mode::RegisterTaken, Request::Register(_)) => {
-                                Reason::AlreadyRegistered
-                            }
+                            (Mode::RegisterRefused(reason), Request::Register(_)) => reason,
                             (
                                 Mode::CreateRefused {
                                     unregister_fails: true,
@@ -3054,7 +3058,7 @@ mod tests {
             let scene = Scene::new("crtaken");
             let share = scene.share();
             let b = scene.bundle(CONFIG);
-            let keeper = scene.keeper(Mode::RegisterTaken);
+            let keeper = scene.keeper(Mode::RegisterRefused(Reason::AlreadyRegistered));
             let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
             let served = keeper.finish_all();
             assert!(served.relays.is_empty(), "{:?}", served.relays);
@@ -3067,6 +3071,70 @@ mod tests {
                 (e.op(), e.code()),
                 (LifecycleOp::Create, ErrorCode::AlreadyExists)
             );
+        }
+
+        /// 起動の確認の後に socket が消えて create の登録が接続できなければ、`UNAVAILABLE`（コンテナの `NOT_FOUND`
+        /// 〔終了コード 3〕と読ませない）で、bundle も登録も残さない（MAC-4・CLI-1・#5636）。
+        #[test]
+        fn mac4_cli1_5636_create_register_socket_gone_is_unavailable() {
+            let scene = Scene::new("crgone");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::GoneAtEveryStatus);
+            let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
+            let served = keeper.finish_all();
+            assert!(served.relays.is_empty(), "{:?}", served.relays);
+            assert!(served.registry.is_empty(), "{:?}", served.registry);
+            assert!(!share.join("c1").exists(), "no bundle is placed");
+            let CliExit::Runtime(e) = exit else {
+                panic!("create without the socket must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.op(), e.code(), e.message()),
+                (
+                    LifecycleOp::Create,
+                    ErrorCode::Unavailable,
+                    KEEPER_NOT_RUNNING
+                )
+            );
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"create\",0,1,1",
+                    "\"vm_keeper_ensure\",1,0,1",
+                    "\"vm_keeper_register\",0,1,1",
+                ]
+            );
+        }
+
+        /// create の `NOT_FOUND` のうち、起動の確認の失敗（起動した保持役が終了コード 3 で終わった）と、登録への
+        /// 保持役の答えは読み替えず、文言ごとそのまま返す（#5636）。
+        #[test]
+        fn mac4_cli1_5636_create_other_not_found_is_kept() {
+            let refused = Mode::RegisterRefused(Reason::NotRegistered);
+            for (tag, mode, message) in [
+                (
+                    "crens",
+                    None,
+                    "the vm keeper exited before becoming ready (exit=3)",
+                ),
+                ("crans", Some(refused), "vm keeper container not registered"),
+            ] {
+                let scene = Scene::new(tag);
+                std::fs::write(&scene.exe, "#!/bin/sh\nexit 3\n").expect("script");
+                let share = scene.share();
+                let b = scene.bundle(CONFIG);
+                let keeper = mode.map(|m| scene.keeper(m));
+                let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
+                if let Some(k) = keeper {
+                    assert_eq!(k.finish_all().registry, [Request::Register(cid("c1"))]);
+                }
+                assert!(!share.join("c1").exists(), "{tag}");
+                let CliExit::Runtime(e) = exit else {
+                    panic!("{tag}: create must fail: {exit:?}");
+                };
+                assert_eq!((e.code(), e.message()), (ErrorCode::NotFound, message));
+            }
         }
 
         /// 共有ルートに大文字小文字だけ違う置き場（`web`）があれば、`Web` の create は登録の前に `ALREADY_EXISTS`

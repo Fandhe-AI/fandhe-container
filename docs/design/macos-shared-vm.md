@@ -212,6 +212,10 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       bundle も登録も残し、op ログに `vm_keeper_create_cleanup.kept.<replied|unsure>` を記録して、元の code の文言に
       `; the bundle and the registration were kept for delete` を添えて返す。登録の失敗（結果が不明な期限切れを含む）でも外さない。残った登録は delete の本で、plugin の
       `NOT_FOUND` でも登録と bundle を外す形で扱う
+    - 登録の時点の socket の不在（#5636）: 起動の確認の後に socket が消えて登録が接続できなければ、コンテナの `NOT_FOUND`
+      （終了コード 3）と取り違えないよう `UNAVAILABLE`（`the vm keeper is not running`・終了コード 9）で返す。登録は起動の確認から
+      やり直さないので、1 回消えるだけで返る。bundle も登録も残らない。起動の確認の `NOT_FOUND` と登録への保持役の答えは
+      そのまま返す
     - 保持役の入れ替わり: create の中継は保持役を起動しない（`Spawn::No`）。起動の確認は登録の前の 1 回だけで、中継の時点で
       保持役が居なければ `NotSent` が 2 回続いて `UNAVAILABLE`（`the vm keeper is not running`）になり、片付けへ進む。
       別の CLI が起こした新しい保持役へ届いた場合は、保持役が待ち行列へ入れる時点で所属が生きた登録か照合し、

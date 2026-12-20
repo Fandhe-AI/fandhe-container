@@ -827,6 +827,7 @@ mod mac {
     /// MAC-4・CLI-1・#5415: 起動の確認の後に保持役の socket が 2 試行とも消えたら、start・kill・delete は
     /// `UNAVAILABLE`（終了コード 9）で、コンテナの `NOT_FOUND`（3）にしない。delete は bundle も登録も残し、
     /// 保持役が戻った後の delete が plugin の `NOT_FOUND` から両方を片付ける。何も無い ID の delete は 3 のまま。
+    /// create は登録の前に 1 回消えるだけで同じ `UNAVAILABLE` になり、bundle も登録も残さない（#5636）。
     fn socket_gone(fx: &Fixture) {
         let b = fx.bundle("g1", CONFIG);
         let b_arg = b.to_str().expect("utf-8");
@@ -835,31 +836,45 @@ mod mac {
         let client = KeeperClient::new(&fx.top.join("s/@vm-keeper")).expect("keeper client");
         // 所属記録の行は `<世代 ID> <コンテナ ID>`。
         let members = fx.keeper_dir().join("vm-keeper-default.members");
-        let registered = || {
+        let registered = |id: &str| {
             let lines = read_lines(&members).expect("members");
-            lines.iter().any(|l| l.ends_with(" g1"))
+            lines.iter().any(|l| l.ends_with(&format!(" {id}")))
         };
         let placed = client.share_root().join("g1");
 
         let gone = fx.top.join(GONE_FILE);
         fs::write(&gone, b"").expect("gone file");
-        for op in ["start", "kill", "delete"] {
+        // `spawns` は保持役を起動する回数（中継は 2 試行、create の登録はやり直さない）。
+        let unavailable = |op: &str, args: &[&str], spawns: usize| {
             let spawned = fx.keeper_pids().expect("pid files").len();
             fx.fails(
-                &[op, "g1"],
+                args,
                 9,
                 &format!(
                     r#"{{"level":"error","event":"oci_runtime_error","op":"{op}","code":"UNAVAILABLE","message":"the vm keeper is not running"}}"#
                 ),
             );
             let now = fx.keeper_pids().expect("pid files").len();
-            assert_eq!(now, spawned + 2, "{op}: the keeper is spawned per attempt");
-            assert!(placed.is_dir() && registered(), "{op} must keep both");
+            assert_eq!(now, spawned + spawns, "{op}: spawned keepers");
+        };
+        for op in ["start", "kill", "delete"] {
+            unavailable(op, &[op, "g1"], 2);
+            assert!(placed.is_dir() && registered("g1"), "{op} must keep both");
         }
+        let b2 = fx.bundle("g2", CONFIG);
+        let create = ["create", "--bundle", b2.to_str().expect("utf-8"), "g2"];
+        unavailable("create", &create, 1);
+        assert!(
+            absent(&client.share_root().join("g2")) && !registered("g2"),
+            "create must leave neither"
+        );
         fs::remove_file(&gone).expect("remove gone file");
 
+        // 残り物が無いので、保持役が戻れば同じ ID で作れる。
+        assert_eq!(fx.ok(&create), "");
+        assert_eq!(fx.ok(&["delete", "g2"]), "");
         assert_eq!(fx.ok(&["delete", "g1"]), "");
-        assert!(absent(&placed) && !registered(), "delete reclaims both");
+        assert!(absent(&placed) && !registered("g1"), "delete reclaims both");
         fx.fails(
             &["delete", "g1"],
             3,

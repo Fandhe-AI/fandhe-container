@@ -821,7 +821,49 @@ mod mac {
         );
         assert_eq!(fx.ok(&["delete", "m1"]), "");
         println!("keeper_acceptance: mixed isolation refused ok");
+        vm_dir_guards(fx);
         socket_gone(fx);
+    }
+
+    /// MAC-4・SEC-1・CLI-1・#5451: 置き場 `@vm-keeper-vm` を group / other が使えるなら、vm の create は
+    /// `PERMISSION_DENIED`（終了コード 6）で何も作らず、0700 に直せば作れる。空の `container-id`（作成途中の
+    /// クラッシュの残り）は start が断り（5）、delete が片付ける。
+    fn vm_dir_guards(fx: &Fixture) {
+        let b = fx.bundle("w1", CONFIG);
+        let b_arg = b.to_str().expect("utf-8");
+        let create = ["create", "--isolation", "vm", "--bundle", b_arg, "w1"];
+        let root = fx.top.join("s/@vm-keeper-vm");
+        let chmod = |mode| {
+            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        let spawned = fx.keeper_pids().expect("pid files").len();
+        chmod(0o755);
+        fx.fails(
+            &create,
+            6,
+            r#"{"level":"error","event":"oci_runtime_error","op":"create","code":"PERMISSION_DENIED","message":"@vm-keeper-vm in the state root must not be accessible by group or others; run chmod 700 on it"}"#,
+        );
+        assert_eq!(vm_dirs(fx), Vec::<PathBuf>::new(), "nothing is made");
+        assert_eq!(fx.keeper_pids().expect("pid files").len(), spawned);
+        chmod(0o700);
+        assert_eq!(fx.ok(&create), "");
+        let dirs = vm_dirs(fx);
+        let [dir] = dirs.as_slice() else {
+            panic!("one vm directory: {dirs:?}");
+        };
+        assert_eq!(fx.ok(&["delete", "w1"]), "");
+        assert!(absent(dir), "delete must remove the vm directory");
+
+        mkdir(dir, 0o700);
+        fs::write(dir.join("container-id"), b"").expect("empty container-id");
+        fx.fails(
+            &["start", "w1"],
+            5,
+            r#"{"level":"error","event":"oci_runtime_error","op":"start","code":"FAILED_PRECONDITION","message":"the vm directory does not belong to this container"}"#,
+        );
+        assert_eq!(fx.ok(&["delete", "w1"]), "");
+        assert!(absent(dir), "delete must remove the unfinished directory");
+        println!("keeper_acceptance: vm directory guards ok");
     }
 
     /// MAC-4・CLI-1・#5415: 起動の確認の後に保持役の socket が 2 試行とも消えたら、start・kill・delete は

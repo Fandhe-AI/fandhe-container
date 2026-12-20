@@ -20,6 +20,12 @@ MAC-4・CLI-1・STACK-1・TASK-191・#5437。macOS で 1 コンテナ = 1 VM を
 - 経路は vm 用ディレクトリの有無だけで決まる。在れば `start`・`stop`・`kill`・`state`・`delete` はその保持役へ、無ければ既定の保持役へ中継する
 - vm 用ディレクトリの保持役は容量 1（`--capacity 1`）で起動し、最後の登録の解除で VM を止めて終わる。既定の保持役の参照数 0 の猶予は使わない
 - `container-id` の中身が要求の ID と違えば、そのディレクトリの下に何も作らずに断る
+- `container-id` は一時名 `container-id.tmp` に書いて fsync し、`link` で正式な名を付ける（既に在れば失敗し、上書きしない）。
+  途中のクラッシュで空や途中の中身が正式な名に残らない
+- vm の create は `@vm-keeper-vm` の所有者（`@vm-keeper` と同じ）と mode（group / other の権限なし）を確かめ、違反は
+  `PERMISSION_DENIED`（終了コード 6）で何も作らずに断る。CLI は 0700 で作るので、当たるのは手で作った・mode を変えた置き場だけ。
+  `chmod 700` で直す。読めるだけの置き場では、在る vm 用ディレクトリへの `delete` などは断らない。group / other が書ける置き場
+  （sticky なし）は、保持役の置き場の検査（`RuntimeDir`）が vm 経路の全操作を断る
 - `@vm-keeper-vm` と vm 用ディレクトリは symlink を辿らない。保持役の置き場（`fandhe-container`）は既定の経路と同じ検査（`RuntimeDir`）を通す
 
 ## create の手順とロックの順
@@ -28,7 +34,7 @@ MAC-4・CLI-1・STACK-1・TASK-191・#5437。macOS で 1 コンテナ = 1 VM を
 bundle の検証 → plugin の検証と死活確認
   → @vm-keeper の検証（経路によらない）
   → IdLock の取得（最大 60 秒。期限切れは TIMEOUT・終了コード 7）
-  → vm 用ディレクトリの判定 → 経路の混在の照合 → vm 用ディレクトリの作成（vm のときだけ）
+  → @vm-keeper-vm の検査（vm のときだけ）→ vm 用ディレクトリの判定 → 経路の混在の照合 → vm 用ディレクトリの作成（vm のときだけ）
   → 容量 1 の保持役の起動 → 所属の登録 → bundle の配置 → create の中継
   → IdLock の解放（コマンドの終わり）
 ```
@@ -53,6 +59,8 @@ bundle の検証 → plugin の検証と死活確認
 | delete | 中継と登録の解除の後、保持役の終了（KeeperLock の解放）を最大 80 秒待ってから vm 用ディレクトリを消す |
 | delete の待ちの期限切れ | `TIMEOUT`（終了コード 7）で vm 用ディレクトリを残す。保持役が終わった後の delete が中継せずに消す |
 | 保持役が居ない vm 用ディレクトリ | delete は中継せずに消す。`container-id` が無いディレクトリは delete だけが消す |
+| create の途中のクラッシュの残り | `container-id` が無い（`container-id.tmp` だけを含む）か空なら、delete だけが消す（ほかは `FAILED_PRECONDITION`）。`container-id` が在れば `container-id.tmp` は無視し、delete がディレクトリごと消す |
+| `container-id` が途中まで・別の ID | 持ち主を言い切れないので delete も `FAILED_PRECONDITION` で断って残す。中身を確かめて手で消す |
 
 - `@vm-keeper-vm` 自体は消さない
 - IdLock のファイルは vm 用ディレクトリの外に置くため、vm 用ディレクトリの削除で消えない
@@ -65,6 +73,6 @@ bundle の検証 → plugin の検証と死活確認
 
 ## 試験
 
-- 置き場・経路・ロックの順・混在の照合・後始末: `crates/cli/src/commands/keeper_relay.rs` の `mac4_5437_*`（偽の保持役）
-- CLI の実行ファイルから保持役の実プロセスを通す一巡と混在の拒否: `crates/plugin-macos/tests/keeper_acceptance.rs`
+- 置き場・経路・ロックの順・混在の照合・後始末: `crates/cli/src/commands/keeper_relay.rs` の `mac4_5437_*`・`mac4_5451_*`・`mac4_sec1_5451_*`（偽の保持役）
+- CLI の実行ファイルから保持役の実プロセスを通す一巡・混在の拒否・置き場の検査・空の `container-id` の回収: `crates/plugin-macos/tests/keeper_acceptance.rs`
 - 入口の受け付け（macOS 以外の `vm` は `UNIMPLEMENTED`）: `crates/cli/tests/binary_entry.rs`

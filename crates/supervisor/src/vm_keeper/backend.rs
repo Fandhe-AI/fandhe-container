@@ -195,10 +195,7 @@ impl VmLifecycle for PluginVm {
     fn check(&mut self) -> Result<(), TraitError> {
         match &self.runtime {
             Some(runtime) => runtime.ping(),
-            None => Err(TraitError::new(
-                ErrorCode::Unavailable,
-                super::protocol::MSG_BACKEND_NOT_RUNNING,
-            )),
+            None => Err(super::protocol::NotRelayed::BackendNotRunning.error()),
         }
     }
 
@@ -206,10 +203,7 @@ impl VmLifecycle for PluginVm {
     fn relay(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, TraitError> {
         match &self.runtime {
             Some(runtime) => runtime.relay(request),
-            None => Err(TraitError::new(
-                ErrorCode::Unavailable,
-                super::protocol::MSG_BACKEND_NOT_RUNNING,
-            )),
+            None => Err(super::protocol::NotRelayed::BackendNotRunning.error()),
         }
     }
 

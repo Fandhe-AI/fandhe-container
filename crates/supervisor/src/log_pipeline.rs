@@ -506,7 +506,11 @@ mod tap_tests {
     }
 
     fn timed(s: &UnixStream) {
-        match s.set_read_timeout(Some(Duration::from_secs(10))) {
+        timed_for(s, Duration::from_secs(10));
+    }
+
+    fn timed_for(s: &UnixStream, limit: Duration) {
+        match s.set_read_timeout(Some(limit)) {
             Ok(()) => {}
             // macOS (XNU) の `sosetopt` は、送受信の両方向が閉じた socket への
             // setsockopt に EINVAL (22) を返す。その状態の read は待たずに
@@ -836,7 +840,8 @@ mod tap_tests {
         let start = Instant::now();
         loop {
             let mut s = sub_stdout(&hub);
-            s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            // 先に EOF を見たリーダーが相手を閉じていることがある。
+            timed_for(&s, Duration::from_millis(50));
             let mut b = [0u8; 1];
             if matches!(s.read(&mut b), Ok(0)) {
                 break;

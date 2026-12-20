@@ -85,11 +85,12 @@ impl KeeperClient {
         &self.socket
     }
 
-    /// 1 要求を送る。接続・送受信・やり直しのすべてを `deadline` までに収める（REPAIR-5）。サーバーが期限直前の接続を
-    /// 閉じる窓（`server::ACCEPT_SLICE` の doc）に当たると `Unavailable` になるため、残り時間があれば 1 回だけ新しい
-    /// 接続でやり直す。やり直しは読むだけの `Status`・`State` と、要求の送信が完了する前の失敗（接続・書き込み）に限る。
-    /// `Register` / `Unregister` は要求を書き終えた後の失敗（応答の読み取りで切れた等）では適用済みの可能性があり、
-    /// 別クライアントの更新を挟んだ再送が新しい登録を消すため、再送せず `Unavailable` を返す（MAC-4 の参照管理）。
+    /// 1 要求を送る。接続・送受信・やり直しのすべてを `deadline` までに収める（REPAIR-5）。
+    ///
+    /// やり直しは `Unavailable` のときに新しい接続で 1 回だけで、二重には実行しない（MAC-4 の参照管理）:
+    /// - 書き始めた後の `Unavailable` は、全量を送る前の切断だけ。保持役は全量を読めないと実行しないので再送してよい
+    /// - 全量を書いた後の `write_frame` の失敗は `Timeout` か `Internal` で、再送しない（`UdsStream::write_frame` の契約）
+    /// - 書き終えた後（応答の読み取り）の失敗は適用済みかもしれず、読むだけの `Status`・`State` だけ再送する
     fn call(
         &self,
         request: &Request,
@@ -129,7 +130,8 @@ impl KeeperClient {
     }
 
     /// 1 接続で payload を送り、応答のフレームを受ける。書き始める直前に `sent` を `Started`、書き終えたら
-    /// `Written` にする（転送層は途中まで書いた失敗を区別して返さないため、書き始めた後は送った扱いにできる）。
+    /// `Written` にする。`Started` の失敗は code で読み分ける（`Unavailable` なら全量は送れていない。ほかは全量を
+    /// 書いた後かもしれない）。中継は読み分けず、書き始めた後を一律に送った扱いにする（[`relay_error`]）。
     ///
     /// 読み取りの待ちは `read_max` と総期限の残り（下限 `READ_GRACE`）の短い方。書き終えても応答を受け取るまで
     /// 半閉じしない（保持役は EOF を去った印と見る。`protocol` のモジュール doc）。
@@ -155,6 +157,8 @@ impl KeeperClient {
             .max(MIN_STEP);
         let timeout = RpcTimeout::new(io_timeout).map_err(from_plugin)?;
         let frame = Frame::new(payload).map_err(from_plugin)?;
+        #[cfg(test)]
+        tests::before_write(&mut stream);
         *sent = Sent::Started;
         stream.write_frame(&frame, timeout).map_err(from_plugin)?;
         // 以後の失敗は、サーバーが要求を適用した後かもしれない。
@@ -757,8 +761,63 @@ mod tests {
         assert_eq!(conns.load(Ordering::SeqCst), 7, "nothing was sent");
     }
 
+    thread_local! {
+        /// このスレッドの次の 1 回の書き込みの直前に呼ぶ関数（1 回で外れる）。
+        static BEFORE_WRITE: std::cell::Cell<Option<fn(&mut UdsStream)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn before_write(stream: &mut UdsStream) {
+        if let Some(f) = BEFORE_WRITE.take() {
+            f(stream);
+        }
+    }
+
+    /// 全量を送る前に切れた `Register` / `Unregister` は新しい接続で 1 回やり直し、保持役に届く要求は 1 件だけ（MAC-4）。
+    ///
+    /// 接続と書き込みの間の切断は、保持役の実プロセスを相手にする結合試験では時機を決められないため、ここで固める。
+    #[test]
+    fn mac4_5344_request_cut_before_full_write_is_resent_and_received_once() {
+        let dir = short_root("cut");
+        let client = KeeperClient::new(&dir).expect("client");
+        let id = ContainerId::new("c1").expect("id");
+        for request in [Request::Register(id.clone()), Request::Unregister(id)] {
+            let listener =
+                fandhe_container_plugin::UdsListener::bind(&client.socket).expect("bind");
+            let peer = std::thread::spawn(move || {
+                let accept = || {
+                    let mut observer = JsonLinesPeerAuthObserver::new();
+                    listener
+                        .accept(Duration::from_secs(10), &mut observer)
+                        .expect("accept")
+                };
+                // 1 本目は読まずに閉じる。
+                drop(accept());
+                let mut stream = accept();
+                let timeout = RpcTimeout::new(Duration::from_secs(10)).expect("timeout");
+                let frame = stream.read_frame(timeout).expect("request");
+                let reply = Response {
+                    reason: super::super::protocol::Reason::Ok,
+                    refcount: 1,
+                    keeper_pid: 7,
+                };
+                let frame_out = Frame::new(reply.encode()).expect("frame");
+                stream.write_frame(&frame_out, timeout).expect("reply");
+                Request::decode(frame.payload()).expect("decode")
+            });
+            // 相手の切断（EOF）が届いてから書き始める。
+            BEFORE_WRITE.set(Some(|stream| {
+                let n = stream.read_within(&mut [0u8; 1], Duration::from_secs(10));
+                assert_eq!(n.expect("eof"), 0);
+            }));
+            let reply = client.call_budgeted(&request).expect("resent");
+            assert_eq!((reply.refcount, reply.keeper_pid), (1, 7));
+            assert_eq!(peer.join().expect("peer"), request);
+        }
+    }
+
     /// 書き始めた後の失敗は、全量を書いた後の期限確認・期限の復元の失敗（`Sent::Started` のまま）でも
-    /// `Unknown` で、`NotSent`（未実行）は書き始める前だけ（MAC-4。転送層は途中か全量かを区別しない）。
+    /// `Unknown` で、`NotSent`（未実行）は書き始める前だけ（MAC-4。中継は途中か全量かを読み分けない）。
     #[test]
     fn relay_failure_after_write_started_is_unknown() {
         let unavailable = || TraitError::new(ErrorCode::Unavailable, "x");

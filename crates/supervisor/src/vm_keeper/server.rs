@@ -27,8 +27,7 @@ use fandhe_container_plugin::{
 use super::lock::KeeperLock;
 use super::members::{self, Generation};
 use super::protocol::{
-    MSG_CREATE_NOT_REGISTERED, MSG_KEEPER_STOPPING, MSG_RELAY_QUEUE_FULL, MSG_VM_STATE_POISONED,
-    Reason, Relay, Request, Response, encode_relay_reply, relay_kind,
+    NotRelayed, Reason, Relay, Request, Response, encode_relay_reply, relay_kind,
 };
 use super::registry::{Membership, Registry, Reject};
 use super::{
@@ -333,7 +332,7 @@ fn reject_relay(
     job: RelayJob,
     stats: &RelayStats,
     outcome: RelayOutcome,
-    error: TraitError,
+    reason: NotRelayed,
 ) -> Result<(), TraitError> {
     let RelayJob {
         mut stream,
@@ -341,13 +340,9 @@ fn reject_relay(
         refcount,
     } = job;
     let started = Instant::now();
-    let (body, _) = encode_relay(relay.id, Err(error))?;
+    let (body, _) = encode_relay(relay.id, Err(reason.error()))?;
     stats.log(relay_kind(&relay.request), outcome, refcount, started);
     write_reply(&mut stream, body)
-}
-
-fn stopping_error() -> TraitError {
-    TraitError::new(ErrorCode::Unavailable, MSG_KEEPER_STOPPING)
 }
 
 /// 中継のスレッドが終わった（panic を含む）ときの致命的な失敗。ログを残し `INTERNAL` を返す（VM の喪失と数えない）。
@@ -397,7 +392,12 @@ fn run_relay(
     stats: &RelayStats,
 ) -> Result<(), TraitError> {
     if stopping.load(Ordering::Acquire) {
-        return reject_relay(job, stats, RelayOutcome::Stopping, stopping_error());
+        return reject_relay(
+            job,
+            stats,
+            RelayOutcome::Stopping,
+            NotRelayed::KeeperStopping,
+        );
     }
     let RelayJob {
         mut stream,
@@ -415,7 +415,12 @@ fn run_relay(
             relay,
             refcount,
         };
-        return reject_relay(job, stats, RelayOutcome::Stopping, stopping_error());
+        return reject_relay(
+            job,
+            stats,
+            RelayOutcome::Stopping,
+            NotRelayed::KeeperStopping,
+        );
     }
     if !peer_waiting(&mut stream) {
         stats.log(kind, RelayOutcome::Abandoned, refcount, started);
@@ -423,7 +428,7 @@ fn run_relay(
     }
     let result = match guard {
         Ok(mut vm) => vm.relay(relay.request),
-        Err(_) => Err(TraitError::new(ErrorCode::Internal, MSG_VM_STATE_POISONED)),
+        Err(_) => Err(NotRelayed::VmStatePoisoned.error()),
     };
     let (body, code) = encode_relay(relay.id, result)?;
     stats.log(
@@ -508,7 +513,7 @@ fn serve_one(mut stream: UdsStream, ctx: ServeCtx<'_>) -> Result<(), TraitError>
                     job,
                     relay_stats,
                     RelayOutcome::NotRegistered,
-                    TraitError::new(ErrorCode::FailedPrecondition, MSG_CREATE_NOT_REGISTERED),
+                    NotRelayed::CreateNotRegistered,
                 );
             }
             return match relays.try_send(job) {
@@ -517,11 +522,16 @@ fn serve_one(mut stream: UdsStream, ctx: ServeCtx<'_>) -> Result<(), TraitError>
                     job,
                     relay_stats,
                     RelayOutcome::QueueFull,
-                    TraitError::new(ErrorCode::ResourceExhausted, MSG_RELAY_QUEUE_FULL),
+                    NotRelayed::QueueFull,
                 ),
                 Err(TrySendError::Disconnected(job)) => {
                     *relay_gone = true;
-                    reject_relay(job, relay_stats, RelayOutcome::Stopping, stopping_error())
+                    reject_relay(
+                        job,
+                        relay_stats,
+                        RelayOutcome::Stopping,
+                        NotRelayed::KeeperStopping,
+                    )
                 }
             };
         }
@@ -940,6 +950,7 @@ mod tests {
     /// plugin へ渡さず `FAILED_PRECONDITION` の固定文言で断る。create 以外は登録簿を見ない（MAC-4・REPAIR-12）。
     #[test]
     fn mac4_2281_create_relay_requires_live_registration() {
+        use super::super::protocol::MSG_CREATE_NOT_REGISTERED;
         use fandhe_container_plugin::runtime_rpc::{
             CreateBody, RuntimeAnnotations, RuntimeBundle, RuntimeId,
         };

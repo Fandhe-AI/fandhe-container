@@ -306,6 +306,35 @@ pub const NOT_RELAYED: [&str; 5] = [
     MSG_BACKEND_NOT_RUNNING,
 ];
 
+/// 保持役が中継を plugin へ渡さずに断る理由。保持役が自分で作る中継の失敗はここから作る（文言は [`NOT_RELAYED`]）。
+///
+/// 契約: 保持役自身は中継に `NOT_FOUND` を答えない。CLI の delete は `NOT_FOUND` を「plugin がコンテナを持たない」と
+/// 読んで bundle と登録を消す（MAC-4）。
+/// - 中継で登録簿を見るのは create だけで、未登録は `FAILED_PRECONDITION`。delete は登録が無くても plugin へ渡る
+/// - 登録簿の [`Reason::NotRegistered`] は [`Response`] だけに載り、中継の応答には載らない
+/// - 応答を符号化できないときは `INTERNAL`（[`encode_relay_reply`]）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotRelayed {
+    KeeperStopping,
+    QueueFull,
+    VmStatePoisoned,
+    CreateNotRegistered,
+    BackendNotRunning,
+}
+
+impl NotRelayed {
+    pub(crate) fn error(self) -> TraitError {
+        let (code, message) = match self {
+            Self::KeeperStopping => (ErrorCode::Unavailable, MSG_KEEPER_STOPPING),
+            Self::QueueFull => (ErrorCode::ResourceExhausted, MSG_RELAY_QUEUE_FULL),
+            Self::VmStatePoisoned => (ErrorCode::Internal, MSG_VM_STATE_POISONED),
+            Self::CreateNotRegistered => (ErrorCode::FailedPrecondition, MSG_CREATE_NOT_REGISTERED),
+            Self::BackendNotRunning => (ErrorCode::Unavailable, MSG_BACKEND_NOT_RUNNING),
+        };
+        TraitError::new(code, message)
+    }
+}
+
 /// 応答の結果分類（機械可読。`Ok` 以外は要求を適用していない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -705,6 +734,37 @@ mod tests {
                 .expect_err("an error must stay an error");
             assert_eq!((e.code(), e.message()), (code, "plugin said no"));
         }
+    }
+
+    /// 保持役が自分で作る中継の失敗の code に `NOT_FOUND` が無い（CLI の delete の片付けの前提。MAC-4）。
+    /// 理由を足すと `next` の match が通らなくなり、code の照合を足すことになる。
+    #[test]
+    fn mac4_5414_keeper_never_answers_not_found_to_a_relay() {
+        use NotRelayed::*;
+        let next = |r| match r {
+            KeeperStopping => Some(QueueFull),
+            QueueFull => Some(VmStatePoisoned),
+            VmStatePoisoned => Some(CreateNotRegistered),
+            CreateNotRegistered => Some(BackendNotRunning),
+            BackendNotRunning => None,
+        };
+        let errors: Vec<_> = std::iter::successors(Some(KeeperStopping), |r| next(*r))
+            .map(NotRelayed::error)
+            .collect();
+        let codes: Vec<_> = errors.iter().map(TraitError::code).collect();
+        assert_eq!(
+            codes,
+            [
+                ErrorCode::Unavailable,
+                ErrorCode::ResourceExhausted,
+                ErrorCode::Internal,
+                ErrorCode::FailedPrecondition,
+                ErrorCode::Unavailable,
+            ]
+        );
+        let messages: Vec<_> = errors.iter().map(TraitError::message).collect();
+        assert_eq!(messages, NOT_RELAYED);
+        assert_eq!(relay_reply_malformed().code(), ErrorCode::Internal);
     }
 
     #[test]

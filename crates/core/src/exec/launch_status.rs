@@ -125,7 +125,7 @@ pub(super) enum PrePivotStep {
     /// pivot 後の作業ディレクトリへの `chdir`（`process.cwd`。OCI-1・TASK-29。違反記録は運ばない）。
     WorkingDir,
     /// 端末つき起動(`process.terminal: true`)の init の pty の割り当てと `/dev/console` への bind(ステージ列の前。
-    /// 違反記録は運ばない。CRI-6・SEC-1・OCI-4・CORE-2・#4071)。
+    /// 違反記録は bind 先の検査の `target_on_shared_mount`・`target_moved` だけを運ぶ。CRI-6・SEC-1・OCI-4・CORE-2・#4071)。
     Console,
 }
 
@@ -209,6 +209,10 @@ impl PrePivotStep {
 ///
 /// `ViolationReason::from_launch_token` が通す理由に加え、段 `MountBinds` に限って user namespace 由来の 2 理由
 /// （SEC-5）を `Some` にする。子は untrusted なので、文字列は固定語彙の走査で静的な値へ引き直す。
+///
+/// `from_launch_token` が通す理由は段と照合しない。子が別の段の理由を書いても、影響は監査の理由のすり替わりに
+/// 限られる（どの理由でも起動は失敗し、分離は緩まない）。段ごとの表に漏れがあると、正しい拒否の理由が監査から
+/// 落ちる（例: `rslave` の bind の拒否は段 `establish` で届く。SEC-4）。
 fn launch_violation(step: PrePivotStep, token: &str) -> Option<ViolationReason> {
     if let Some(r) = ViolationReason::from_launch_token(token) {
         return Some(r);
@@ -1570,7 +1574,7 @@ mod tests {
     /// 厳格な復号: 許可リスト外・形式違反は `Malformed`（SEC-4）。
     #[test]
     fn sec4_1815_decode_rejects_malformed_lines() {
-        let cases: [&[u8]; 26] = [
+        let cases: [&[u8]; 31] = [
             b"",
             b"P",
             b"P\n\n",
@@ -1600,6 +1604,12 @@ mod tests {
             b"F prepare_rootfs INVALID_ARGUMENT rootfs_overlay_layers_overlap\n",
             b"F prepare_rootfs INVALID_ARGUMENT rootfs_overlay_layer_outside_bundle\n",
             b"F prepare_rootfs INVALID_ARGUMENT rootfs_overlay_with_bind_mounts\n",
+            // Landlock 段の 3 理由は `E landlock` の行だけで運び、`mount_proc` だけが出す 2 理由は子から届かない（SEC-4）。
+            b"F mount_binds FAILED_PRECONDITION landlock_mount_identity_mismatch\n",
+            b"F mount_binds FAILED_PRECONDITION landlock_mount_not_root\n",
+            b"F mount_binds FAILED_PRECONDITION landlock_mount_not_read_only\n",
+            b"F prepare_rootfs INVALID_ARGUMENT target_outside_rootfs\n",
+            b"F prepare_rootfs INVALID_ARGUMENT target_is_rootfs\n",
         ];
         for c in cases {
             assert_eq!(

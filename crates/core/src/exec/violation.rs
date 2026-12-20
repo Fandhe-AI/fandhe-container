@@ -57,8 +57,8 @@
 //!
 //! # `target_moved`（種別 `mount_target`）の扱い（#1595）
 //!
-//! `target_moved` の発生源は `mount_proc_at_dir`・`exec/inject.rs`・`exec/tmpfs.rs`・`exec/bind_mounts.rs`（#1913）の 4 箇所で、いずれも
-//! launch 経路の `pivot_root` の前にある。稼働中コンテナへの exec の子（`prepare_exec_child` /
+//! `target_moved` を作るのは、launch 経路でマウントを載せる前後の位置の確かめだけ（`pivot_root` の前の各段と、後の
+//! `Console` 段）。稼働中コンテナへの exec の子（`prepare_exec_child` /
 //! `exec_checked_entrypoint`・インタプリタ検証・封印コピー）では生じず、supervisor の worker の結果行にも
 //! 載らない。そのため exec 側の記録（`Entrypoint` / `ExecTarget`）の対象外で、launch 側では
 //! `exec::audit_mount_violation`（`Mount` イベント）で記録する（本番 launcher から結線済み。子の失敗理由は状態 pipe で親へ運ばれ、親が `exec::record_launch_mount_rejection` で記録する。#1815・#1816）。
@@ -595,17 +595,23 @@ impl ViolationReason {
         Self::RootfsOverlayWithBindMounts,
     ];
 
+    /// 公開の `mount_proc` だけが出す理由（SEC-4）。pivot 前段の procfs は `prepare_rootfs` が固定した rootfs の fd 起点で
+    /// 載せ、この 2 理由を作らないので、[`Self::from_launch_token`] は受理しない。
+    const MOUNT_PROC_ONLY_REASONS: [Self; 2] = [Self::TargetOutsideRootfs, Self::TargetIsRootfs];
+
     /// pivot 前段の子が状態 pipe で運んだ理由コード `token` から理由を引き直す（許可リスト照合。SEC-4・#1815）。
     ///
     /// 種別が `mount_target`・`shared_propagation`・`rootfs_pivot`・`establish_precondition`・`evidence_mismatch`
-    /// のどれかである理由だけが `Some`（pivot 前段の各段が返し得る違反の種別）。ただし start だけが出す理由
-    /// （[`Self::ROOTFS_OVERLAY_START_ONLY_REASONS`]）は、種別が合っても `None`。それ以外・未知の文字列も `None`
-    /// （呼び出し側は違反なしの失敗として扱う）。子は untrusted なので、文字列を監査レコードへ入る静的トークンへ
-    /// 変換する唯一の入口になる。
+    /// のどれかである理由だけが `Some`（pivot 前段の各段が返し得る違反の種別）。ただし pivot 前段では出ない理由
+    /// （[`Self::ROOTFS_OVERLAY_START_ONLY_REASONS`]・[`Self::LANDLOCK_APPLY_REASONS`]・
+    /// [`Self::MOUNT_PROC_ONLY_REASONS`]）は、種別が合っても `None`。それ以外・未知の文字列も `None`（呼び出し側は
+    /// 違反なしの失敗として扱う）。子は untrusted なので、文字列を監査レコードへ入る静的トークンへ変換する唯一の入口になる。
     pub(super) fn from_launch_token(token: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|r| {
             r.as_str() == token
                 && !Self::ROOTFS_OVERLAY_START_ONLY_REASONS.contains(r)
+                && !Self::LANDLOCK_APPLY_REASONS.contains(r)
+                && !Self::MOUNT_PROC_ONLY_REASONS.contains(r)
                 && matches!(
                     r.kind(),
                     ViolationKind::MountTarget
@@ -649,7 +655,7 @@ impl ViolationReason {
 
     /// launch の Landlock 段（`ExecPhaseStep::Landlock`）が `E` 行で運ぶ、Mount 由来のルールの照合の違反の 3 理由
     /// （SEC-1・SEC-4・CORE-5・#2130）。種別は `MountTarget` だが、他の段では受けないため
-    /// [`Self::from_launch_token`] には入れず、`launch_status` が段 `landlock` と組のときだけ引き直す。
+    /// [`Self::from_launch_token`] は受理せず、`launch_status` が段 `landlock` と組のときだけ引き直す。
     /// 理由の集合の唯一の定義（`from_landlock_apply_kind` の分岐との一致は単体テストが固定する）。
     pub(super) const LANDLOCK_APPLY_REASONS: [Self; 3] = [
         Self::LandlockMountIdentityMismatch,
@@ -1540,7 +1546,7 @@ mod tests {
         assert_eq!(r.exec_worker_audit_event(), None);
     }
 
-    /// 引き直しは pivot 前段の 5 種別だけを受け付け、そのうち start だけが出す 3 理由は受け付けない（SEC-4・#1815）。
+    /// 引き直しは pivot 前段の 5 種別だけを受け付け、そのうち pivot 前段では出ない 8 理由は受け付けない（SEC-4・#1815）。
     #[test]
     fn sec4_1815_launch_token_accepts_only_prepivot_kinds() {
         for r in ViolationReason::ALL {
@@ -1557,13 +1563,18 @@ mod tests {
                 | ViolationKind::NetnsIdentity
                 | ViolationKind::PodShmIdentity => false,
             };
-            let start_only = matches!(
+            let never_prepivot = matches!(
                 r.as_str(),
                 "rootfs_overlay_layers_overlap"
                     | "rootfs_overlay_layer_outside_bundle"
                     | "rootfs_overlay_with_bind_mounts"
+                    | "landlock_mount_identity_mismatch"
+                    | "landlock_mount_not_root"
+                    | "landlock_mount_not_read_only"
+                    | "target_outside_rootfs"
+                    | "target_is_rootfs"
             );
-            let expected = (accepted && !start_only).then_some(r);
+            let expected = (accepted && !never_prepivot).then_some(r);
             assert_eq!(ViolationReason::from_launch_token(r.as_str()), expected);
         }
         // overlay の組み立てが子の中で出す理由と、宛先の検査の 2 理由は受け付ける（監査に残す。OCI-2）。

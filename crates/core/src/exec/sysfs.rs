@@ -39,6 +39,7 @@
 //!   と同じ「自動作成しない」契約）。宛先は常に `/sys` で、利用者由来の文字列は `mount(2)` に渡らない
 //!   （source・fstype は静的、data は NULL）
 //! - **ホストへ伝播させない**: マウント直前に宛先のマウントが shared でないことを確かめる
+//! - **固定した位置に載せる**: 続けて、開いた `sys` が `new_root` の直下から動いていないことを確かめる（SEC-1）
 //! - **属性を付けてから見せる**: rbind は切り離した複製に属性を付けてから載せる（属性の無い状態をコンテナへ見せない）
 //! - **事後条件**: 載せた後に `sys` を開き直し、そのマウントが sysfs で、`/sys` とその配下のすべてのマウントが
 //!   `ro,nosuid,nodev,noexec` であることを mountinfo で確かめる（[`check_sysfs_tree`]）。満たさなければ `FailedPrecondition`。rbind
@@ -86,7 +87,8 @@ use crate::traits::types::ErrorCode;
 
 use super::{
     ExecError, IsolationStage, MountIsolation, PreparedRootfs, USER_NS_INIT_INO, ViolationReason,
-    fd_mount_id, mount_is_shared, read_thread_mountinfo, thread_ns_link,
+    fd_mount_id, fd_still_at, mount_is_shared, read_thread_mountinfo, thread_ns_link,
+    tmpfs::root_display,
 };
 
 const STAGE: IsolationStage = IsolationStage::MountSysfs;
@@ -290,6 +292,7 @@ fn mount_sysfs_inner<O: SysfsOps>(
     // 型が `ro,nosuid,nodev,noexec` を常に真にする。外す入口は無いが、不変条件を明示して退行を検出する。
     debug_assert!(spec.read_only() && spec.nosuid() && spec.nodev() && spec.noexec());
     let source = select_sysfs_source(ops.user_ns_inode()?);
+    let expected = root_display(new_root).join("sys");
     let dir = open_sys_dir(new_root)?;
     if ops.is_shared(&dir)? {
         return Err(ExecError::from_violation_at(
@@ -298,11 +301,18 @@ fn mount_sysfs_inner<O: SysfsOps>(
             STAGE,
         ));
     }
+    if !fd_still_at(&dir, &expected) {
+        return Err(ExecError::from_violation_at(
+            ViolationReason::TargetMoved,
+            Some(Path::new(DESTINATION)),
+            STAGE,
+        ));
+    }
     match source {
         SysfsSource::Fresh => ops.mount_fresh(&dir)?,
         SysfsSource::HostReadOnlyRbind => ops.mount_rbind(&dir)?,
     }
-    // 載せた後に同じ要素を開き直す（マウントを越えて新しいマウントの top に着地する）。固定後に名前の位置が
+    // 載せた後に同じ要素を開き直す（マウントを越えて新しいマウントの top に着地する）。上の検査の後に名前の位置が
     // 差し替えられていれば、開き直した先は sysfs でなく事後条件で拒否される。
     let reopened = open_sys_dir(new_root)?;
     ops.verify_mounted(&reopened)?;
@@ -450,6 +460,8 @@ mod tests {
     struct Fake {
         inode: u64,
         shared: bool,
+        /// `is_shared` の中で行う改名（`sys` を開いた後の移動を決まった順で起こす）。
+        rename: Option<(std::path::PathBuf, std::path::PathBuf)>,
         verify_fails: bool,
         calls: RefCell<Vec<&'static str>>,
     }
@@ -459,6 +471,7 @@ mod tests {
             Self {
                 inode,
                 shared: false,
+                rename: None,
                 verify_fails: false,
                 calls: RefCell::new(Vec::new()),
             }
@@ -475,6 +488,9 @@ mod tests {
         }
         fn is_shared(&self, _: &OwnedFd) -> Result<bool, ExecError> {
             self.log("is_shared");
+            if let Some((from, to)) = &self.rename {
+                std::fs::rename(from, to).expect("rename");
+            }
             Ok(self.shared)
         }
         fn mount_fresh(&self, _: &OwnedFd) -> Result<(), ExecError> {
@@ -620,6 +636,33 @@ mod tests {
             Some(ViolationReason::TargetOnSharedMount)
         );
         assert_eq!(*ops.calls.borrow(), ["user_ns_inode", "is_shared"]);
+    }
+
+    /// SEC-1: `sys` を開いた後に `sys` か rootfs が動いていれば、何も載せずに拒否する。
+    #[test]
+    fn sec1_moved_destination_is_rejected_before_mounting() {
+        for name in ["sys", ""] {
+            let root = Root::new("moved", |d| {
+                std::fs::create_dir_all(d.join("root/sys")).expect("sys");
+            });
+            let rootfs = root.dir.join("root");
+            let c = CString::new(rootfs.to_str().expect("utf8")).expect("cstr");
+            let fd = sys::open_dir_path_nofollow(None, &c).expect("open rootfs");
+            let mut ops = Fake::new(USER_NS_INIT_INO);
+            ops.rename = Some((rootfs.join(name), root.dir.join("elsewhere")));
+            let err = mount_sysfs_with(&ops, fd.as_fd(), &spec()).expect_err("must fail");
+            assert_eq!(err.stage, IsolationStage::MountSysfs, "{name}");
+            assert_eq!(
+                err.violation.as_ref().map(|v| v.reason),
+                Some(ViolationReason::TargetMoved),
+                "{name}"
+            );
+            assert_eq!(
+                *ops.calls.borrow(),
+                ["user_ns_inode", "is_shared"],
+                "{name}"
+            );
+        }
     }
 
     /// SEC-2: `sys` が無い・symlink・非ディレクトリなら、作らず違反記録つきで拒否する（何も載せない）。

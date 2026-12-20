@@ -395,6 +395,31 @@ fn cri2_4946_record_time_is_part_at() {
     );
 }
 
+/// CRI-2・SUP-7・REPAIR-4: flush が失敗すると失敗状態へ移り、`BufWriter` の drop が残りのバッファを書き直す。
+/// 書き手が失ったと数えうる行がファイルに残るため数えない（設計文書 container-log-queue-drop の D6）。
+#[test]
+fn cri2_sup7_4953_flush_failure_rewrites_buffer_on_drop() {
+    let tmp = Tmp::new("flush4953");
+    let path = tmp.log();
+    let sink = CriFileSink::open(&path).expect("open");
+    let part = LinePart {
+        index: 0,
+        end: PartEnd::Lf,
+        head: &[],
+        at: std::time::UNIX_EPOCH,
+    };
+    sink.append_part(StreamKind::Stdout, b"x", part)
+        .expect("append");
+    assert_eq!(std::fs::read(path.as_str()).expect("read"), b"");
+    sink.faults.sink_flush.store(true, Ordering::SeqCst);
+    assert_eq!(sink.flush().unwrap_err().code(), ErrorCode::Internal);
+    assert_eq!(sink.failure_code(), Some(ErrorCode::Internal));
+    assert_eq!(
+        std::fs::read(path.as_str()).expect("read"),
+        b"1970-01-01T00:00:00.000000000Z stdout F x\n".to_vec()
+    );
+}
+
 /// 送り手が行の途中で捨てたら、書いた `P` は空の `F` で閉じ、次の行は新しい行として戻る（CRI-2・#4946）。
 #[test]
 fn cri2_4946_dropped_closes_open_line() {

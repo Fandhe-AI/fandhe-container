@@ -670,14 +670,43 @@ mod tests {
         test: &str,
     ) -> Result<Option<ResidentShutdown>, BackendShutdownError> {
         use super::super::PeerAuditTarget;
-        use fandhe_container_plugin::{PluginLaunchSpec, PluginLaunchTarget, PluginMode};
+        use crate::plugin_discovery::{
+            DiscoveryOptions, PluginDirKind, PluginSearchDir, discover_with_options,
+        };
+        use crate::plugin_trust::{AllowedPluginHashes, verify_candidate};
+        use fandhe_container_plugin::{PluginLaunchSpec, PluginMode};
         // macOS の `temp_dir()` は長く socket の `sun_path` を超えうるため、`/tmp` 直下に置く。
         let tmp = std::path::Path::new("/tmp").canonicalize().unwrap();
         let sockets =
             crate::test_root::test_root_at(tmp.join(format!("fcrp-{}", std::process::id())));
-        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
-        let file = std::fs::File::open(&exe).unwrap();
-        let target = PluginLaunchTarget::from_verified_file(file, exe.clone(), exe).unwrap();
+        // 起動対象は本番と同じ変換（発見 → 検証 → 照合）で作る。祖先の所有者・権限・ACL も検証されるため、複製は
+        // Linux では `/tmp` でなく `$HOME` に、ホームに ACL が付く macOS では `temp_dir()` に置く。書き込みは
+        // 子プロセスに任せ、並列の試験の fork が書き込み用の fd を引き継いで起動が ETXTBSY になるのを避ける。
+        let base = if cfg!(target_os = "macos") {
+            std::env::temp_dir()
+        } else {
+            std::env::var_os("HOME").unwrap().into()
+        };
+        let base = base.canonicalize().unwrap();
+        let plugins =
+            crate::test_root::test_root_at(base.join(format!(".fcrp-{}", std::process::id())));
+        let copied = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .arg(std::env::current_exe().unwrap())
+            .arg(plugins.join("fandhe-container-plugin-macos"))
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        let dirs = [PluginSearchDir::new(
+            PluginDirKind::System,
+            plugins.to_path_buf(),
+        )];
+        let report = discover_with_options(&dirs, None, &DiscoveryOptions::new()).unwrap();
+        let (candidates, _) = report.into_parts();
+        let file = verify_candidate(candidates.first().unwrap()).unwrap();
+        let allowed = AllowedPluginHashes::from_digests([file.sha256().unwrap()]);
+        let verified = file.verify_hash(&allowed).unwrap();
+        let target = verified.into_launch_target().unwrap();
         let name = format!("plugin_backend::runtime_proxy::tests::{test}");
         let args = vec!["--exact".into(), name.into(), "--test-threads=1".into()];
         let spec = PluginLaunchSpec::new(target, args, sockets.to_path_buf()).unwrap();

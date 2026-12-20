@@ -15,13 +15,36 @@ struct TestRoot(PathBuf);
 /// テスト root の名前に足す、プロセス内で一意な連番（時計の粗さによる衝突の回避。macOS と Linux の CI で観測）。
 static ROOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// 試験のファイルの置き場。Linux は tmpfs の `/dev/shm`、無ければ `temp_dir()`。
+///
+/// FLUSH の `syncfs` はファイルシステム全体の書き戻しを待ち、1 回の上限は `MAX_IO_TIMEOUT`（10 秒）。
+/// 直前のビルドの書き戻しが残るディスクでは無関係に期限切れになるため、書き戻しの無い tmpfs に置く。
+/// `syncfs` の発行と FlushAck の照合は変わらない。`syncfs` の失敗を返すことは crates/io の試験が確かめる（IO-2）。
+fn files_base() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        // 重ねてマウントされていれば後の行が有効。
+        let fs_type = mounts.lines().rev().find_map(|line| {
+            let mut fields = line.split(' ').skip(1);
+            (fields.next() == Some("/dev/shm")).then(|| fields.next())?
+        });
+        if fs_type == Some("tmpfs") {
+            return PathBuf::from("/dev/shm");
+        }
+        // 試験は飛ばさずディスクで続ける。落ちたときに理由が分かるよう出力に残す。
+        eprintln!("/dev/shm is not tmpfs; FLUSH may time out on a busy disk");
+    }
+    std::env::temp_dir()
+}
+
 impl TestRoot {
     fn new(tag: &str) -> Self {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let p = std::env::temp_dir().join(format!(
+        let p = files_base().join(format!(
             "fandhe-sf-test-{tag}-{}-{nanos:x}-{}",
             std::process::id(),
             ROOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

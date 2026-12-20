@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::exec::{PtyMaster, WindowSize};
@@ -67,6 +67,10 @@ pub(crate) const REAP_BUDGET: Duration = Duration::from_secs(10);
 
 /// 回収スレッドの `try_wait` の間隔。
 pub(crate) const REAP_POLL: Duration = Duration::from_millis(50);
+
+/// 回収中の helper で保持の上限に達しているとき、新しい exec が空きを待つ上限。
+/// 正常な回収（`REAP_POLL` の 1〜2 回）より十分長く、`STARTED_BUDGET` と足しても cri の `launch_timeout` の既定 30 秒に収まる値。
+pub(crate) const REAP_WAIT: Duration = Duration::from_secs(2);
 
 /// helper の期限（`--timeout-ms`）に足す、`Result` を待つ余裕。
 pub(crate) const RESULT_GRACE: Duration = Duration::from_secs(30);
@@ -205,8 +209,14 @@ struct Live {
 #[derive(Default)]
 pub(crate) struct Shared {
     active: AtomicUsize,
-    /// 専用スレッドが `wait` 中の kill 済み helper の数。
+    /// 専用スレッドが `wait` 中の kill 済み helper の数。正常に終わった exec の helper も、終了を確認するまで含む。
+    /// 減らすのは [`Self::finish_reap`] だけ。
     reaping: AtomicUsize,
+    /// `reaping` が減ったことの通知（`stuck` の lock と組）。
+    reaped: Condvar,
+    /// `acquire` が空きを待ち始めた回数（試験が待ちに入ったことを確かめる。`stuck` の lock の中で増やす）。
+    #[cfg(test)]
+    reap_waits: AtomicUsize,
     /// 回収スレッドを作れなかった kill 済み helper。Child を落とさず終了確認まで保持する。
     stuck: Mutex<Vec<Child>>,
     live: Mutex<Live>,
@@ -286,20 +296,46 @@ impl Drop for Slot {
 }
 
 impl Shared {
-    /// 枠を取る。回収できない helper を先に掃除し、保持が満杯・同時数超過なら `RESOURCE_EXHAUSTED`。
+    /// 枠を取る。保持が満杯・同時数超過なら `RESOURCE_EXHAUSTED`。ブロッキング（最長 [`REAP_WAIT`]）。
+    ///
+    /// 回収できない helper を先に掃除する。満杯でも回収中の helper を含むなら、直前の exec の後片付けが済むだけで空くので
+    /// `REAP_WAIT` まで待つ（待つ間は lock を持たない）。保持一覧だけで満杯なら待たずに断る。上限の数え方は変えない（REPAIR-5）。
     pub(crate) fn acquire(self: &Arc<Self>) -> Result<Slot, CriError> {
-        {
-            let mut stuck = self.stuck.lock().unwrap_or_else(PoisonError::into_inner);
+        let give_up = Instant::now() + REAP_WAIT;
+        let mut stuck = self.stuck.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
             stuck.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
-            if stuck.len() + self.reaping.load(Ordering::SeqCst) >= MAX_STUCK_HELPERS {
+            if stuck.len() + self.reaping.load(Ordering::SeqCst) < MAX_STUCK_HELPERS {
+                break;
+            }
+            let left = give_up.saturating_duration_since(Instant::now());
+            if stuck.len() >= MAX_STUCK_HELPERS || left.is_zero() {
                 return Err(CriError::resource_exhausted(MSG_TOO_MANY_HELPERS));
             }
+            #[cfg(test)]
+            self.reap_waits.fetch_add(1, Ordering::SeqCst);
+            stuck = self
+                .reaped
+                .wait_timeout(stuck, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
+        drop(stuck);
         if self.active.fetch_add(1, Ordering::SeqCst) >= MAX_EXEC_SESSIONS {
             self.active.fetch_sub(1, Ordering::SeqCst);
             return Err(CriError::resource_exhausted(MSG_TOO_MANY_SESSIONS));
         }
         Ok(Slot(Arc::clone(self)))
+    }
+
+    /// 回収スレッドの 1 件を終える。回収できなかった `unreaped` は保持一覧へ移す。
+    /// 移動と `reaping` の減算を同じ lock で行い、数え漏れと通知の取りこぼしを作らない。
+    fn finish_reap(&self, unreaped: Option<Child>) {
+        let mut stuck = self.stuck.lock().unwrap_or_else(PoisonError::into_inner);
+        stuck.extend(unreaped);
+        self.reaping.fetch_sub(1, Ordering::SeqCst);
+        drop(stuck);
+        self.reaped.notify_all();
     }
 }
 
@@ -343,38 +379,28 @@ impl HelperGuard {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
+                let mut unreaped = None;
                 if let Some(mut c) = taken {
                     // 有限の期限まで `try_wait` を繰り返す。終了しない helper（中断不能な I/O 等）は保持一覧へ移し、
-                    // スレッドは終える（REPAIR-5）。保持一覧へ入れてから reaping を減らし、数え漏れを作らない。
+                    // スレッドは終える（REPAIR-5）。
                     let give_up = Instant::now() + REAP_BUDGET;
                     loop {
                         match c.try_wait() {
                             Ok(Some(_)) | Err(_) => break,
                             Ok(None) if Instant::now() >= give_up => {
-                                shared_for_thread
-                                    .stuck
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .push(c);
+                                unreaped = Some(c);
                                 break;
                             }
                             Ok(None) => std::thread::sleep(REAP_POLL),
                         }
                     }
                 }
-                shared_for_thread.reaping.fetch_sub(1, Ordering::SeqCst);
+                shared_for_thread.finish_reap(unreaped);
             });
         if spawned.is_err() {
             // スレッドを作れなければ保持して、次の `launch` の入口で掃除する（上限なし。Child は落とさない）。
-            shared.reaping.fetch_sub(1, Ordering::SeqCst);
             let taken = child.lock().unwrap_or_else(PoisonError::into_inner).take();
-            if let Some(c) = taken {
-                shared
-                    .stuck
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(c);
-            }
+            shared.finish_reap(taken);
         }
     }
 }
@@ -555,7 +581,7 @@ impl TerminalResizer for PtyResizer {
 /// 後始末（REPAIR-5）:
 /// [`ExecSession`] の `exit` future を drop する（終了・切断・期限切れ）と、持ち主の `HelperGuard` が helper を SIGKILL する（呼び出しスレッドは
 /// ブロックしない）。helper の channel が閉じると supervisor の `exec_guard` が通知済みの exec 子 cgroup を回収する。回収できない helper は専用スレッドが `REAP_BUDGET` まで `try_wait` し、期限後は Child を保持一覧へ移して（落とさない）、
-/// 数が上限に達したら新しい exec を `RESOURCE_EXHAUSTED` にする。[`SupervisorExecLauncher::shutdown_all`] は停止時に追跡中の全 helper を kill し、
+/// 数が上限に達したら新しい exec を `RESOURCE_EXHAUSTED` にする（回収中の分は `REAP_WAIT` まで空きを待つ）。[`SupervisorExecLauncher::shutdown_all`] は停止時に追跡中の全 helper を kill し、
 /// 停止後の `launch` は拒否し、登録の競合で漏れた helper も直ちに止める。要求元の異常終了（SUP-6・SEC-1）: plugin-cri が SIGKILL 等で死んでも、
 /// helper は fd 0 の channel の切断（`POLLHUP`・`POLLRDHUP`。`supervisor` の `stream_exec::channel::requester_gone`）を見て、
 /// コマンドを止めて回収してから 2 秒程度で終わる（要求元側の契約は `watch_result` の doc）。

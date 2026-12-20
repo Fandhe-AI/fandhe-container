@@ -378,6 +378,7 @@ helper も supervisor の exec も env・cwd・user の上書きを受けない�
 | exec 全体 | `MAX_EXEC_HOLD_SECS` = 1 時間（helper の `--timeout-ms`） |
 | `Result` の猶予 | 30 秒（`RESULT_GRACE`） |
 | kill 後の回収 | 10 秒（`REAP_BUDGET`）。超えたら保持一覧へ移す |
+| 回収中の helper で保持が満杯のときの起動の待ち | 2 秒（`REAP_WAIT`）。空かなければ `RESOURCE_EXHAUSTED` |
 | Wait | TaskService の `min(timeout_nano, WaitConfig::timeout)` |
 
 TaskService は期限を足さず、実装側が持つ（トレイトの契約）。上限は cri の登録簿がコンテナごと 64・全体 1024（`MAX_EXECS_PER_CONTAINER`・`MAX_EXECS_TOTAL`）、plugin-cri の launcher が shim プロセスごとに同時 64・保持 8、supervisor がコンテナごとの同時 exec 16 で、実効の上限は supervisor の 16。

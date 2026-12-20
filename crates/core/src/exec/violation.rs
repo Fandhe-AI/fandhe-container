@@ -587,15 +587,25 @@ impl ViolationReason {
         Self::RootfsOverlayTopMismatch,
     ];
 
+    /// start が子を作る前にだけ出す overlay の理由（層の配置の検査 `oci_runtime::rootfs_overlay_pin` と、いまは出さない
+    /// bind mount の併用。SEC-4）。子の経路からは出ないので、[`Self::from_launch_token`] は受理しない。
+    const ROOTFS_OVERLAY_START_ONLY_REASONS: [Self; 3] = [
+        Self::RootfsOverlayLayersOverlap,
+        Self::RootfsOverlayLayerOutsideBundle,
+        Self::RootfsOverlayWithBindMounts,
+    ];
+
     /// pivot 前段の子が状態 pipe で運んだ理由コード `token` から理由を引き直す（許可リスト照合。SEC-4・#1815）。
     ///
     /// 種別が `mount_target`・`shared_propagation`・`rootfs_pivot`・`establish_precondition`・`evidence_mismatch`
-    /// のどれかである理由だけが `Some`（pivot 前段の各段が返し得る違反の種別）。それ以外・未知の文字列は `None`
+    /// のどれかである理由だけが `Some`（pivot 前段の各段が返し得る違反の種別）。ただし start だけが出す理由
+    /// （[`Self::ROOTFS_OVERLAY_START_ONLY_REASONS`]）は、種別が合っても `None`。それ以外・未知の文字列も `None`
     /// （呼び出し側は違反なしの失敗として扱う）。子は untrusted なので、文字列を監査レコードへ入る静的トークンへ
     /// 変換する唯一の入口になる。
     pub(super) fn from_launch_token(token: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|r| {
             r.as_str() == token
+                && !Self::ROOTFS_OVERLAY_START_ONLY_REASONS.contains(r)
                 && matches!(
                     r.kind(),
                     ViolationKind::MountTarget
@@ -1530,7 +1540,7 @@ mod tests {
         assert_eq!(r.exec_worker_audit_event(), None);
     }
 
-    /// 引き直しは pivot 前段の 5 種別だけを受け付ける（SEC-4・#1815）。
+    /// 引き直しは pivot 前段の 5 種別だけを受け付け、そのうち start だけが出す 3 理由は受け付けない（SEC-4・#1815）。
     #[test]
     fn sec4_1815_launch_token_accepts_only_prepivot_kinds() {
         for r in ViolationReason::ALL {
@@ -1547,8 +1557,21 @@ mod tests {
                 | ViolationKind::NetnsIdentity
                 | ViolationKind::PodShmIdentity => false,
             };
-            let expected = accepted.then_some(r);
+            let start_only = matches!(
+                r.as_str(),
+                "rootfs_overlay_layers_overlap"
+                    | "rootfs_overlay_layer_outside_bundle"
+                    | "rootfs_overlay_with_bind_mounts"
+            );
+            let expected = (accepted && !start_only).then_some(r);
             assert_eq!(ViolationReason::from_launch_token(r.as_str()), expected);
+        }
+        // overlay の組み立てが子の中で出す理由と、宛先の検査の 2 理由は受け付ける（監査に残す。OCI-2）。
+        for r in ViolationReason::ROOTFS_OVERLAY_REASONS.into_iter().chain([
+            ViolationReason::RootfsOnSharedMount,
+            ViolationReason::RootfsMoved,
+        ]) {
+            assert_eq!(ViolationReason::from_launch_token(r.as_str()), Some(r));
         }
         assert_eq!(
             ViolationReason::from_launch_token("target_on_shared_mount"),

@@ -13,7 +13,7 @@ use std::ffi::{CStr, OsString};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::path::Path;
 
-use super::rootfs::validate_rootfs_path;
+use super::rootfs::{check_pinned_rootfs_place, validate_rootfs_path};
 use super::{ExecError, IsolationStage, MountIsolation, ViolationReason, fd_mount_id, pin_rootfs};
 use crate::sys::{self, MountFlags, OverlayLayers, OverlayMountFlags};
 
@@ -54,6 +54,7 @@ pub(crate) struct MountedOverlay {
 /// - 前提: lower は展開済みの木で、書き換えない。upper・work は呼び出し側が所有者・権限を決めて作ったもの
 /// - 戻り値: 載せた overlay の top と覆われた宛先の fd（[`MountedOverlay`]）
 /// - エラー: 検査の拒否は理由つき（`ViolationReason::ROOTFS_OVERLAY_REASONS`。すり替えは `PermissionDenied`）。
+///   宛先が shared・固定後に移動した場合は `prepare_rootfs` と同じ理由（[`check_pinned_rootfs_place`]）。
 ///   syscall の失敗は errno のまま返し縮退しない。
 ///   接続の後に失敗した場合はマウントが残る（プロセスごと破棄する契約。`crate::exec` のモジュール doc）
 pub(crate) fn mount_overlay_rootfs(
@@ -95,6 +96,9 @@ fn mount_overlay_rootfs_verified(
             return Err(rejected(ViolationReason::RootfsOverlayLayerChanged));
         }
     }
+    // 副作用（upper の試し書き・カーネルが作る `work/work`・マウント）の前に拒む。この後の移動は、載せた後に
+    // 名前から開き直す所（`pin(rootfs)` と `check_mounted_top`）が拒む。
+    check_pinned_rootfs_place(&target, rootfs)?;
 
     check_upper_fs(sys::fs_type(upper.as_fd()).map_err(|e| sys_err(e, "fstatfs(upper)"))?)?;
     check_upper_user_xattr(&upper)?;
@@ -904,6 +908,40 @@ mod tests {
             "outside"
         );
 
+        // G: 宛先が shared なマウントの上なら、upper・work に何も作らず（カーネルの `work/work` を含む）拒否する。
+        let shared_fs = mk("shared");
+        drop(tmpfs(&shared_fs, true));
+        let st = std::process::Command::new("mount")
+            .arg("--make-shared")
+            .arg(&shared_fs)
+            .status()
+            .expect("spawn mount (util-linux required)");
+        assert!(st.success(), "mount --make-shared: {st:?}");
+        let (upper_h, work_h, root_h) = (
+            mk("upperfs/upper_h"),
+            mk("upperfs/work_h"),
+            mk("shared/root"),
+        );
+        let err = mount_overlay_rootfs_verified(
+            &root_h,
+            &OverlayLayerPaths {
+                lower: &lower_fs,
+                upper: &upper_h,
+                work: &work_h,
+            },
+            &pins(&pin_all(&lower_fs, &upper_h, &work_h, &root_h)),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
+        assert_eq!(reason(&err), Some("rootfs_on_shared_mount"));
+        for dir in [&upper_h, &work_h, &root_h] {
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0, "{dir:?}");
+        }
+        assert_ne!(
+            sys::fs_type(open(&root_h).as_fd()).unwrap(),
+            sys::OVERLAYFS_SUPER_MAGIC
+        );
+
         std::fs::write(parent.join("inner-ok"), "").unwrap();
     }
 
@@ -954,6 +992,65 @@ mod tests {
             assert_eq!(reason(&err), Some("rootfs_overlay_layer_changed"));
         }
         assert_eq!(std::fs::read_dir(&upper).unwrap().count(), 0);
+    }
+
+    /// SEC-1・SEC-4: 宛先が shared なら、work の中身の検査より先に `prepare_rootfs` と同じ理由で拒み、子の状態 pipe を
+    /// 経て親の監査に残る。実際の shared なマウントでの拒否は `sec1_5395_overlay_rootfs_real` の場面 G が見る。
+    #[test]
+    fn sec1_5458_shared_target_is_rejected_before_mount() {
+        use crate::audit_log::AuditDelivery;
+        use crate::audit_log::mount::tests::VecSink;
+        use crate::exec::launch_status::{LaunchAudit, PrePivotStep, relay_failure_for_test};
+
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-overlay-shared",
+            std::time::Duration::from_secs(10),
+        );
+        let dirs = ["lower", "upper", "work", "rootfs"].map(|name| {
+            let p = scratch.path().join(name);
+            std::fs::create_dir(&p).unwrap();
+            p
+        });
+        let [lower, upper, work, rootfs] = &dirs;
+        let fds = dirs.each_ref().map(|p| pin_rootfs(p).unwrap().dir);
+        // work の検査でも拒まれる状態にして、宛先の検査が先に走ることを理由で見分ける。
+        std::fs::write(work.join("stray"), "x").unwrap();
+        let _shared = crate::exec::tests::override_shared(true);
+        let err = mount_overlay_rootfs_verified(
+            rootfs,
+            &OverlayLayerPaths { lower, upper, work },
+            &OverlayPins {
+                lower: fds[0].as_fd(),
+                upper: fds[1].as_fd(),
+                work: fds[2].as_fd(),
+                target: fds[3].as_fd(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition);
+        assert_eq!(err.stage, STAGE);
+        assert_eq!(reason(&err), Some("rootfs_on_shared_mount"));
+        for (dir, want) in [(upper, 0), (work, 1), (rootfs, 0)] {
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), want, "{dir:?}");
+        }
+
+        let sink = VecSink::new(false);
+        let out = relay_failure_for_test(
+            PrePivotStep::PrepareRootfs,
+            &err,
+            LaunchAudit {
+                sink: &sink,
+                container: None,
+            },
+        )
+        .expect_err("rejected");
+        assert_eq!(out.delivery, AuditDelivery::Recorded);
+        let recs = sink.snapshot();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            recs[0].reason().map(|r| r.as_str()),
+            Some("rootfs_on_shared_mount")
+        );
     }
 
     /// SEC-4・OCI-2: overlay の拒否は全理由とも、子の状態 pipe の往復を経て親で層 `mount` の記録 1 件

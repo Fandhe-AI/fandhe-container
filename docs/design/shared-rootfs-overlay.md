@@ -64,6 +64,8 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - **固定した fd の差し替え**: 現行の `prepare_rootfs` は、rootfs を親の fd から名前で開き直し、固定した fd と (dev, ino) を照合する（`RootfsMoved`）。
   overlay を `move_mount` で rootfs のディレクトリへ載せた後、名前で開き直した fd を新しい固定の fd とし、`fstatfs` の `OVERLAYFS_SUPER_MAGIC` と、`fsmount` の fd から取った mount ID との一致で、自分が載せたマウントであることを確かめる。
   以後の自己 bind・`nodev` の付与・サブマウントの拒否（`RootfsHasSubmounts`）・pivot は現行の手順のまま、この fd を起点にする。overlay の top を配下のサブマウントと数えないことを試験で固定する
+- **載せる前の宛先の検査**: overlay を作る前に、固定した宛先が shared なマウントの上に無いこと（`RootfsOnSharedMount`）と、固定後に移動していないこと（`RootfsMoved`）を、`prepare_rootfs` と同じ関数（`check_pinned_rootfs_place`）で確かめる。
+  どちらも子の状態 pipe で親へ届き、段 `prepare_rootfs` の監査に残る（SEC-4）。一方、start だけが出す配置の理由（`rootfs_overlay_layers_overlap`・`rootfs_overlay_layer_outside_bundle`）と、出さない `rootfs_overlay_with_bind_mounts` は、子から届いても受理しない
 - **bind の元の保護**: `mounts[]` の bind の元の拒否対象（状態ルート・rootfs・bundle。[bind-mounts.md](../api/bind-mounts.md)）に、共有の下位層・上位層・workdir と同一・祖先・子孫を足す。
   足さないと、イメージストアが状態ルートの外にある構成で下位層の実体を rw で bind でき、copy-up を経ずに共有の inode を書ける（rootless では下位層は subuid 所有で、コンテナ内の root が所有者）
 - **逆方向の照合**: 保護対象が overlay 上にあると、現行の照合（`protected_overlay_layers`）は mountinfo の super_options の層を `/` から辿る。

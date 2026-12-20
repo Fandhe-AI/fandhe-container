@@ -1570,7 +1570,7 @@ mod tests {
     /// 厳格な復号: 許可リスト外・形式違反は `Malformed`（SEC-4）。
     #[test]
     fn sec4_1815_decode_rejects_malformed_lines() {
-        let cases: [&[u8]; 23] = [
+        let cases: [&[u8]; 26] = [
             b"",
             b"P",
             b"P\n\n",
@@ -1596,6 +1596,10 @@ mod tests {
             b"F readonly_paths UNIMPLEMENTED masked_path_apply_failed\n",
             b"F mount_binds INTERNAL masked_path_apply_failed\n",
             b"F readonly_paths INTERNAL readonly_path_apply_failed \n",
+            // start だけが出す overlay の 3 理由は、overlay を組み立てる段でも受けない（SEC-4）。
+            b"F prepare_rootfs INVALID_ARGUMENT rootfs_overlay_layers_overlap\n",
+            b"F prepare_rootfs INVALID_ARGUMENT rootfs_overlay_layer_outside_bundle\n",
+            b"F prepare_rootfs INVALID_ARGUMENT rootfs_overlay_with_bind_mounts\n",
         ];
         for c in cases {
             assert_eq!(

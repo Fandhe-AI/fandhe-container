@@ -708,12 +708,12 @@ mod tests {
             let h = Hold::new("publish-fail");
             let store = ImageStore::open(&h.root).expect("open");
             let session = store.begin_pull_generated().expect("pull");
-            publish_hook::fail_at(Some("publish"));
+            let fail = publish_hook::fail_at("publish");
             assert_eq!(
                 h.try_ensure(&session, false),
                 Err(RootfsRecordError::PublishFailed)
             );
-            publish_hook::fail_at(None);
+            drop(fail);
             assert!(!h.entry().exists());
             session.abort().expect("abort");
 
@@ -773,7 +773,7 @@ mod tests {
                 let store = ImageStore::open(&h.root).expect("open");
                 let session = store.begin_pull_generated().expect("pull");
                 publish_hook::take_steps();
-                publish_hook::fail_at(Some(name));
+                let fail = publish_hook::fail_at(name);
                 let err = h.try_ensure(&session, false).expect_err(name);
                 assert!(
                     matches!(err, RootfsRecordError::Store(_)),
@@ -788,10 +788,10 @@ mod tests {
                     // 展開器は呼ばれれば PublishFailed を返す。Store なら展開せずに sync で失敗している。
                     let again = h.try_ensure(&session, true).expect_err(name);
                     assert_eq!(again, err, "{name}");
-                    publish_hook::fail_at(None);
+                    drop(fail);
                     h.try_ensure(&session, true).expect("retry");
                 } else {
-                    publish_hook::fail_at(None);
+                    drop(fail);
                     // 記録は木の sync の後、エントリの sync の前に書く。
                     let staged = session.staging_dir().join("unpack").join("entry");
                     assert_eq!(staged.join(RECORD_FILE).is_file(), name == "entry");

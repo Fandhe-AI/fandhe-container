@@ -177,14 +177,27 @@ pub(super) mod publish_hook {
         Ok(())
     }
 
-    /// 次に通る段 `name` から失敗させる（`None` で解除）。
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub(in crate::image_management) fn fail_at(name: Option<&'static str>) {
-        FAIL.with(|f| f.set(name));
+    /// [`fail_at`] の注入を drop で解く。試験が途中で panic しても、同じスレッドの次の試験へ残さない。
+    #[cfg(unix)]
+    #[must_use = "drop すると注入が解ける"]
+    pub(in crate::image_management) struct FailGuard(());
+
+    #[cfg(unix)]
+    impl Drop for FailGuard {
+        fn drop(&mut self) {
+            FAIL.with(|f| f.set(None));
+        }
+    }
+
+    /// 返したガードを持つ間、段 `name` を失敗させる。
+    #[cfg(unix)]
+    pub(in crate::image_management) fn fail_at(name: &'static str) -> FailGuard {
+        FAIL.with(|f| f.set(Some(name)));
+        FailGuard(())
     }
 
     /// 前回の呼び出しの後に通った段を取り出す。
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(unix)]
     pub(in crate::image_management) fn take_steps() -> Vec<&'static str> {
         STEPS.with(|s| std::mem::take(&mut *s.borrow_mut()))
     }

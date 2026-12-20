@@ -1412,3 +1412,99 @@ async fn cri6_repair4_5223_launch_failure_logs_stage_and_code() {
         ]
     );
 }
+
+/// started の直後に終了コード 0 を返す helper 役。
+fn exit_zero_script() -> Script {
+    Arc::new(|end, mask| {
+        let _ = recv_stdio_handover(&end, mask, deadline()).expect("handover");
+        send_started(&end, &cg_name(), deadline()).expect("started");
+        let _ = send_result(&end, &StreamExecOutcome::Exited(0), deadline());
+    })
+}
+
+/// 前の exec の helper が回収中なだけで保持の上限に達していても、次の exec は断られず、1 件回収されたら起動する
+/// （CRI-6・REPAIR-5・REPAIR-12）。`launch` が待ちに入ったのを見てから回収を 1 件終えるので、順序は時間に頼らない。
+#[tokio::test]
+async fn cri6_repair5_5223_launch_waits_for_helpers_being_reaped() {
+    let fx = Fixture::new("reapwait");
+    let (sink, buf) = collecting_sink();
+    let (launcher, _pids) = fx.launcher(false, exit_zero_script());
+    let launcher = launcher.with_diagnostic_sink(sink.clone());
+    let shared = Arc::clone(&launcher.shared);
+    shared.reaping.store(MAX_STUCK_HELPERS, Ordering::SeqCst);
+    let (refused_tx, refused_rx) = mpsc::channel::<()>();
+    let reaper = std::thread::spawn(move || {
+        let until = Instant::now() + WAIT;
+        while shared.reap_waits.load(Ordering::SeqCst) == 0 {
+            if refused_rx.try_recv().is_ok() || Instant::now() >= until {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        shared.finish_reap(None);
+        true
+    });
+
+    let launched = launcher
+        .launch(fx.req("run1", false, true, false, false))
+        .await;
+    let _ = refused_tx.send(());
+    assert!(
+        reaper.join().expect("reaper"),
+        "launch must wait for a helper being reaped"
+    );
+    let session = launched.expect("launch after one helper was reaped");
+    assert_eq!(session.exit.await.expect("exit"), 0);
+    assert_eq!(collected_lines(&sink, &buf), Vec::<String>::new());
+}
+
+/// 回収が終わらなければ、`REAP_WAIT` 待った後に今までと同じ code・文・段で断る（CRI-6・REPAIR-4・REPAIR-5）。
+#[tokio::test]
+async fn cri6_repair5_5223_launch_is_refused_when_reaping_never_finishes() {
+    let fx = Fixture::new("reapfull");
+    let (sink, buf) = collecting_sink();
+    let (launcher, pids) = fx.launcher(false, exit_zero_script());
+    let launcher = launcher.with_diagnostic_sink(sink.clone());
+    launcher
+        .shared
+        .reaping
+        .store(MAX_STUCK_HELPERS, Ordering::SeqCst);
+    let start = Instant::now();
+    let e = tokio::time::timeout(
+        REAP_WAIT + WAIT,
+        launcher.launch(fx.req("run1", false, true, false, false)),
+    )
+    .await
+    .expect("refused within the limit")
+    .expect_err("helpers full");
+    assert!(start.elapsed() >= REAP_WAIT, "{:?}", start.elapsed());
+    assert_eq!(e.code(), CriErrorCode::ResourceExhausted);
+    assert_eq!(e.message(), "too many exec helpers");
+    assert!(pids.lock().expect("lock").is_empty(), "no helper started");
+    assert_eq!(launcher.active_sessions(), 0);
+    assert_eq!(
+        collected_lines(&sink, &buf),
+        [
+            "{\"event\":\"cri_exec_launch_failed\",\"stage\":\"slots_stuck\",\"code\":\"RESOURCE_EXHAUSTED\"}"
+        ]
+    );
+}
+
+/// 上限を超える数の exec が同時に終わっても（実プロセスの kill と回収スレッドを通す）、次の枠を取れる（CRI-6・REPAIR-5）。
+#[test]
+fn cri6_repair5_5223_acquire_succeeds_after_a_burst_of_finished_helpers() {
+    let shared = Arc::new(Shared::default());
+    let guards: Vec<HelperGuard> = (0..MAX_STUCK_HELPERS * 2)
+        .map(|_| HelperGuard {
+            _slot: shared.acquire().expect("slot"),
+            child: Mutex::new(Some(
+                Command::new("/bin/sleep").arg("60").spawn().expect("sleep"),
+            )),
+            shared: Arc::clone(&shared),
+            diag_stop: Arc::new(AtomicBool::new(false)),
+        })
+        .collect();
+    drop(guards);
+    assert!(shared.acquire().is_ok());
+    assert!(shared.stuck.lock().expect("lock").is_empty());
+}

@@ -60,6 +60,10 @@ pub const CDI_SPEC_READ_OP: &str = "supervisor.cdi_spec_read";
 pub const CDI_HOOK_WORK_DIR_NAME: &str = "@cdi-hooks";
 
 /// 開いた hook の処理と、その起動専用の作業ディレクトリ（[`CdiStartPlan::open_pre_pivot_hook`] の戻り値）。
+///
+/// 名前付きの構造体でなくタプルの別名にしている（#5606）。項目を足すと `let (hook, work) = …` と受ける側はすべて壊れるが、
+/// crate は `publish = false` で、呼び出しは workspace の中（start と `tests/cdi_start.rs`）だけなので、コンパイルで分かり
+/// 同じ PR で直せる。返すものを増やすときは、あわせて名前付きの構造体にする。
 pub type OpenedPrePivotHook = (Arc<dyn PrePivotHook>, Arc<CdiHookOwnedDir>);
 
 /// 解決済みの CDI 要求を、起動の各段が受け取る core の型にしたもの。

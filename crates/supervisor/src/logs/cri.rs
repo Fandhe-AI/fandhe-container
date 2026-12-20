@@ -18,8 +18,8 @@
 //! # 安全性
 //! - 最終要素は `O_NOFOLLOW`・`O_NONBLOCK`（FIFO で止まらない）・`O_NOCTTY` で開いて通常ファイルを確かめ、
 //!   親ディレクトリの祖先を検査する（`open_log_file`・`open_verified_dir`。`log_directory` は作らず、直下の `containerName/`
-//!   だけ 1 階層 0o750 で作る）。Linux は祖先を fd で辿るので、検査と open の間の差し替えを受けない。Linux 以外の unix
-//!   は差し替え（TOCTOU）が残る既知の制限で、`rotating` と同じ（core に fd 相対 open が公開されていない。#1470）。
+//!   だけ 1 階層 0o750 で作る。umask で更に落ちるのは意図した挙動。`open_log_file` の「mode と umask」）。
+//!   Linux は祖先を fd で辿るので、検査と open の間の差し替えを受けない。Linux 以外の unix は差し替え（TOCTOU）が残る既知の制限で、`rotating` と同じ（core に fd 相対 open が公開されていない。#1470）。
 //! - 特権ランチャー経由（ambient capability あり）では開かない（[`deny_elevated_capabilities`]）。`CAP_DAC_OVERRIDE` を持ったまま
 //!   利用者の指定したパスを開くと DAC を越えて任意のファイルへ追記できてしまうため。
 //! - エラー文言は固定の英語で、パス・errno・行の内容を含めない（ERR-1）。
@@ -316,9 +316,9 @@ enum Inner {
 type FileId = (u64, u64);
 
 /// 親ディレクトリを検査して実体パスを返す。親が無いときは、検査を通った祖先（kubelet が作る `log_directory`）の直下に限り
-/// 1 階層だけ 0o750 で作る（CRI 標準の `<containerName>/<N>.log`。kubelet は `log_directory` しか作らない。containerd・
-/// CRI-O は親を MkdirAll する）。作る前に祖先を `check_dir` で検査し、作った後も `check_dir` で再検査する。`mkdir` は最終要素の
-/// symlink を辿らない（既存なら `AlreadyExists` で、その場合も再検査で symlink を拒否する）。2 階層以上欠けていれば作らない。
+/// 1 階層だけ 0o750 で作る（CRI 標準の `<containerName>/<N>.log`。kubelet v1.38.0 は `containerName/` も先に作るが、CRI は
+/// 呼び出し側に求めていないため。containerd も無ければ作る。umask は [`open_log_file`]）。
+/// 作る前に祖先を `check_dir` で検査し、作った後も `check_dir` で再検査する。`mkdir` は最終要素の symlink を辿らない（既存なら `AlreadyExists` で、その場合も再検査で symlink を拒否する）。2 階層以上欠けていれば作らない。
 /// Linux は使わない（[`open_log_file`] が祖先を fd で検査してからその fd の直下に作る）。
 #[cfg(all(unix, not(target_os = "linux")))]
 fn ensure_parent_dir(
@@ -412,6 +412,17 @@ fn log_open_options(create: bool) -> std::fs::OpenOptions {
 /// symlink がある・祖先を他者が書き換えられる）を最初の open でも拒否し、起動はできるのに回転だけが常に失敗する構成を
 /// 作らない（#4652 の破壊的変更。docs/design/cri-config-acceptance.md）。親が無いときは、祖先を同じ検査で fd として開いてから、
 /// その fd の直下に `mkdirat` で 1 階層だけ 0o750 で作る（検査を通らない祖先の下には何も作らない）。
+///
+/// # mode と umask（#5615）
+/// 新しく作る親は 0o750、ログは 0o640（開き直しで作るログも同じ）で、どの OS でも supervisor の umask で更に落ちる。これは
+/// 意図した挙動で、作った後に `fchmod` で固定しない。ログはホスト側の置き場にあり、運用者が umask で絞った権限を製品が
+/// 広げない方を選ぶ（コンテナの中から見える mode を umask に依らず固定する #5611・#5613 とは違う）。
+///
+/// - umask 0077 なら 0700 / 0600 になり、所有者と root のほかは読めない。同じグループに読ませるなら、supervisor が
+///   引き継ぐ umask を 0022 か 0027 にする
+/// - 既にある親・ログは、mode を変えずに使う
+/// - CRI（cri-api v1.38.0 の `api.proto`）は mode を定めていない。containerd v2.4.3 は 0755 / 0640 で作り、umask に従う。
+///   CRI-O v1.37.5 は自身の umask を起動時に 0022 へ固定する（本実装はそろえない。上の理由）
 #[cfg(unix)]
 fn open_log_file(path: &std::path::Path) -> Result<std::fs::File, TraitError> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -3291,6 +3302,87 @@ mod tests {
             symlink(&real, t.0.join("sym")).expect("symlink");
             assert!(CriFileSink::open(&t.log("sym/0.log")).is_err());
             assert!(!real.join("0.log").exists());
+        }
+
+        /// CRI-2・SEC-1・#5615: umask 0077 では、新しく作る親は 0700、ログ（Linux は開き直しで作るものも）は 0600 になる
+        /// （umask に従う）。既にあった親とログの mode は変えない。
+        ///
+        /// umask はプロセス全体に効くため、試験のプロセスでは変えず、`sh` で 0077 にした子プロセスで自身を再実行する。
+        /// 照合は親で行う（子で試験が 1 件も選ばれなければ、ファイルが無くて失敗する）。
+        #[test]
+        fn cri2_5615_created_modes_follow_umask_0077() {
+            const CHILD_ENV: &str = "FC_CRI_LOG_UMASK_CHILD";
+            if let Some(base) = std::env::var_os(CHILD_ENV) {
+                let base = PathBuf::from(base);
+                let log = |rel: &str| {
+                    ContainerLogPath::new(format!("{}/{rel}", base.display())).expect("log path")
+                };
+                let sink = CriFileSink::open(&log("web/0.log")).expect("create parent and log");
+                CriFileSink::open(&log("kept/0.log")).expect("existing parent and log");
+                #[cfg(target_os = "linux")]
+                {
+                    std::fs::rename(base.join("web/0.log"), base.join("web/0.log.1"))
+                        .expect("rotate");
+                    reopen_now(&sink).expect("reopen");
+                }
+                drop(sink);
+                return;
+            }
+
+            let t = Tmp::new("umask");
+            let set_mode = |rel: &str, mode: u32| {
+                std::fs::set_permissions(t.0.join(rel), std::fs::Permissions::from_mode(mode))
+                    .expect("chmod");
+            };
+            // 新しく作るときの mode（0750 / 0640）とも、umask 0077 の結果とも違う mode にする。
+            std::fs::create_dir(t.0.join("kept")).expect("dir");
+            set_mode("kept", 0o755);
+            std::fs::write(t.0.join("kept/0.log"), b"").expect("log");
+            set_mode("kept/0.log", 0o644);
+
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", "umask 077; exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().expect("current_exe"))
+                .args([
+                    "--exact",
+                    "logs::cri::tests::file::cri2_5615_created_modes_follow_umask_0077",
+                    "--test-threads=1",
+                    "--no-capture",
+                ])
+                .env(CHILD_ENV, &t.0)
+                // 子の libtest の表示を親の表示に混ぜない（panic の文言は stderr に残る）。
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn");
+            // 子が止まっても無期限に待たない（REPAIR-5）。
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    break status;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("umask child did not finish within 60s");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert!(status.success(), "{status}");
+
+            let mut want = vec![
+                ("web", 0o700),
+                ("web/0.log", 0o600),
+                ("kept", 0o755),
+                ("kept/0.log", 0o644),
+            ];
+            if cfg!(target_os = "linux") {
+                // `web/0.log` は開き直しで作ったもの、`web/0.log.1` は最初の open で作ったもの。
+                want.push(("web/0.log.1", 0o600));
+            }
+            for (rel, mode) in want {
+                let meta = std::fs::metadata(t.0.join(rel)).expect(rel);
+                assert_eq!(meta.permissions().mode() & 0o7777, mode, "{rel}");
+            }
         }
 
         /// 書き込み失敗後は失敗状態に固定され、以後の append は Err になる（重複を作らない）。

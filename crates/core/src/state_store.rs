@@ -2029,12 +2029,20 @@ struct RootfsOverlayDto {
     owner: Option<RootfsOverlayOwnerDto>,
 }
 
-/// `rootfsOverlay.owner`。`{"token":"<16 進 32 文字>","upper":{"dev":N,"ino":N},"work":{"dev":N,"ino":N}}`。
+/// `rootfsOverlay.owner`。`{"token":"<16 進 32 文字>","upper":{"dev":N,"ino":N},"work":…,"rootfs":…}`。
 #[derive(Debug, Serialize, Deserialize)]
 struct RootfsOverlayOwnerDto {
     token: String,
     upper: DevInoDto,
     work: DevInoDto,
+    /// overlay を載せる前の rootfs。キー欠落だけを旧記録（`None`）と読み、`null` や形の合わない値は破損として
+    /// 拒否する（照合を飛ばさない。fail-closed。SEC-1）。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
+    rootfs: Option<DevInoDto>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2258,7 +2266,7 @@ struct LandlockRuleDto {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "mount_identity_object"
+        deserialize_with = "present_value"
     )]
     mount: Option<MountIdentityDto>,
 }
@@ -2273,12 +2281,13 @@ struct MountIdentityDto {
     read_only: bool,
 }
 
-/// `mount` のキーが在るとき object だけを受ける（`null` は拒否。`default` がキー欠落を `None` にする）。
-fn mount_identity_object<'de, D>(d: D) -> Result<Option<MountIdentityDto>, D::Error>
+/// キーが在れば値を必須にする（`null` は拒否。`default` がキー欠落を `None` にする）。
+fn present_value<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    MountIdentityDto::deserialize(d).map(Some)
+    T::deserialize(d).map(Some)
 }
 
 impl LaunchIsolationDto {
@@ -2511,6 +2520,7 @@ impl StateDto {
                         token: o.token().to_owned(),
                         upper: id(o.upper_identity()),
                         work: id(o.work_identity()),
+                        rootfs: o.rootfs_identity().map(id),
                     }),
                 })
             }
@@ -2730,6 +2740,10 @@ impl StateDto {
                             (o.upper.dev, o.upper.ino),
                             (o.work.dev, o.work.ino),
                         )
+                        .and_then(|owner| match o.rootfs {
+                            None => Ok(owner),
+                            Some(r) => owner.with_rootfs_identity((r.dev, r.ino)),
+                        })
                         .map_err(|_| corrupted())?,
                     ),
                 };
@@ -6240,6 +6254,55 @@ mod tests {
             (token, (1, 2), (3, 4))
         );
         assert_eq!(overlay_rec().owner(), None);
+    }
+
+    /// OCI-2・SEC-1・#5609: rootfs の (dev, ino) は `owner.rootfs` に書かれ、update と再オープンの後も同じ値で読める。
+    /// 欄の無い記録（上の試験の形）は `None`。欄があるのに値が不正・`null`・型違いなら破損（`Internal`）。
+    #[test]
+    fn oci2_sec1_5609_rootfs_overlay_owner_rootfs_identity() {
+        let t = TmpDir::new("overlayrootfs");
+        let store = t.open();
+        let owner = RootfsOverlayOwner::new("0".repeat(32), (1, 2), (3, 4)).unwrap();
+        let ov = overlay_rec().with_owner(owner.clone().with_rootfs_identity((5, 6)).unwrap());
+        let req = CreateStateRequest::new(ContainerStatus::created(cid("web"), None), bundle())
+            .unwrap()
+            .with_rootfs_overlay(ov.clone());
+        let rec = store.create(&req).unwrap();
+        store
+            .update(&UpdateStateRequest::new(
+                ContainerStatus::stopped(cid("web"), Some(0)),
+                rec.revision(),
+            ))
+            .unwrap();
+        let get = || t.open().get(&GetStateRequest::new(cid("web")));
+        assert_eq!(get().unwrap().rootfs_overlay(), Some(&ov));
+
+        let good = read_json(&t, "web");
+        assert_eq!(
+            good["rootfsOverlay"]["owner"]["rootfs"],
+            serde_json::json!({"dev": 5, "ino": 6})
+        );
+        let file = t.path().join("web").join("state.json");
+        let mut old = good.clone();
+        let keys = old["rootfsOverlay"]["owner"].as_object_mut().unwrap();
+        keys.remove("rootfs").unwrap();
+        fs::write(&file, old.to_string()).unwrap();
+        let got = get().unwrap();
+        assert_eq!(got.rootfs_overlay().unwrap().owner(), Some(&owner));
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!({"dev": 5}),
+            serde_json::json!({"dev": 5, "ino": -1}),
+            serde_json::json!({"dev": 0, "ino": 6}),
+            serde_json::json!({"dev": 5, "ino": 0}),
+            serde_json::json!({"dev": 1, "ino": 2}),
+        ] {
+            let mut json = good.clone();
+            json["rootfsOverlay"]["owner"]["rootfs"] = bad.clone();
+            fs::write(&file, json.to_string()).unwrap();
+            assert_eq!(code(get()), "INTERNAL", "{bad}");
+        }
     }
 
     /// OCI-5・#5395: overlay なしの記録は従来の版で書き `rootfsOverlay` を持たない。欄の無い既存の記録は `None`。

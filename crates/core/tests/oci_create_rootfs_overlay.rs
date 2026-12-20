@@ -291,6 +291,8 @@ fn oci2_sec1_5395_bundle_overlay_records_owner_marker() {
     };
     let (up, wk) = (id(".fandhe-overlay/upper"), id(".fandhe-overlay/work"));
     assert_eq!((owner.upper_identity(), owner.work_identity()), (up, wk));
+    let rootfs = id("rootfs");
+    assert_eq!(owner.rootfs_identity(), Some(rootfs));
     let state = sb.state_json();
     assert_eq!(
         state["rootfsOverlay"],
@@ -299,7 +301,8 @@ fn oci2_sec1_5395_bundle_overlay_records_owner_marker() {
             "owner": {
                 "token": owner.token(),
                 "upper": {"dev": up.0, "ino": up.1},
-                "work": {"dev": wk.0, "ino": wk.1}
+                "work": {"dev": wk.0, "ino": wk.1},
+                "rootfs": {"dev": rootfs.0, "ino": rootfs.1}
             }
         })
     );
@@ -627,6 +630,56 @@ fn remove_counts(rec: &OpRecorder) -> (u64, u64) {
 const KEPT: CleanupOutcome = CleanupOutcome::Kept {
     code: ErrorCode::FailedPrecondition,
 };
+
+/// OCI-2・SEC-1(#5609): create の後に `root.path` を別の空ディレクトリへ書き換えても、delete はそこを消さず、
+/// 元の rootfs・upper・work も残して `Kept{FailedPrecondition}` で止める。
+#[test]
+fn oci2_sec1_5609_delete_keeps_directory_that_root_path_was_rewritten_to() {
+    let sb = Sandbox::new();
+    let rec = OpRecorder::new();
+    create_bundle_overlay(&sb, &rec);
+    let bundle = sb.dir.join("bundle");
+    std::fs::create_dir(bundle.join("other")).expect("other");
+    let config = bundle.join("config.json");
+    let mut json: Value =
+        serde_json::from_slice(&std::fs::read(&config).expect("read config")).expect("parse");
+    json["root"]["path"] = json!("other");
+    std::fs::write(&config, json.to_string()).expect("rewrite config");
+    assert_eq!(delete_c1(&sb, &rec), KEPT);
+    for dir in [
+        "other",
+        "rootfs",
+        ".fandhe-overlay/upper",
+        ".fandhe-overlay/work",
+    ] {
+        assert!(bundle.join(dir).is_dir(), "{dir} must be kept");
+    }
+    assert_eq!(remove_counts(&rec), (0, 1));
+}
+
+/// OCI-2・OCI-5(#5609): rootfs の (dev, ino) を持たない旧い記録も読め、delete は全部消す。
+/// 同じ bundle で次の create が通る。
+#[test]
+fn oci2_oci5_5609_delete_completes_for_record_without_rootfs_identity() {
+    let sb = Sandbox::new();
+    let rec = OpRecorder::new();
+    create_bundle_overlay(&sb, &rec);
+    let mut state = sb.state_json();
+    let owner = state["rootfsOverlay"]["owner"]
+        .as_object_mut()
+        .expect("owner");
+    owner.remove("rootfs").expect("rootfs identity");
+    std::fs::write(sb.dir.join("state/c1/state.json"), state.to_string()).expect("old record");
+    assert_eq!(delete_c1(&sb, &rec), CleanupOutcome::Removed);
+    let bundle = sb.dir.join("bundle");
+    assert!(!bundle.join("rootfs").exists());
+    assert!(!bundle.join(".fandhe-overlay").exists());
+    assert_eq!(remove_counts(&rec), (1, 0));
+    for d in ["rootfs", "upper", "work"] {
+        std::fs::create_dir(bundle.join(d)).expect("bundle dirs");
+    }
+    create_bundle_overlay(&sb, &rec);
+}
 
 /// OCI-2・SEC-1(#5395): CLI の形の overlay を delete すると、rootfs・upper・work・`.fandhe-overlay` が消え、
 /// config.json と bundle の外の lower は残る（mode 0 の `work/work` も消える）。

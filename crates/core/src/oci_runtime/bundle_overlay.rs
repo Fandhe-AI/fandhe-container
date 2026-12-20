@@ -4,9 +4,9 @@
 //! - 作成・削除はロックが固定した bundle の fd からの、リンク非追従の 1 要素ずつの操作に限る（途中の要素を
 //!   symlink へ差し替えられても bundle の外を作らない・消さない）
 //! - 巻き戻しは作った実体（dev・ino）と一致し、空のものだけを消す
-//! - 作成世代の証跡: `.fandhe-overlay` の直下に印（トークン）を置き、トークンと upper・work の (dev, ino) を記録へ
-//!   載せる（`RootfsOverlayOwner`）。印は upper・work の外でコンテナから見えない
-//! - delete（`remove_overlay_dirs`）はこの証跡と照合できた層だけを消す
+//! - 作成世代の証跡: `.fandhe-overlay` の直下に印（トークン）を置き、トークンと upper・work・rootfs の (dev, ino) を
+//!   記録へ載せる（`RootfsOverlayOwner`）。印は upper・work の外でコンテナから見えない
+//! - delete（`remove_overlay_dirs`）はこの証跡と照合できた層・rootfs だけを消す
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -46,7 +46,12 @@ pub(super) use imp::BundleOverlayDirs;
 /// delete で overlay のコンテナの rootfs・upper・work を消す（OCI-2・SEC-1・#5395）。
 ///
 /// - 前提: `lock` を後始末の終わりまで保持し、コンテナのプロセスは無い（delete が cgroup と状態を消した後）
-/// - 照合: 記録の証跡（印のトークンと upper・work の (dev, ino)）と合わなければ何も消さない。証跡の無い記録も同じ
+/// - 前提: overlay を載せたコンテナの mount namespace も残っていない。ほかの mount namespace のマウントはここから
+///   見えず、残っていても止められない（残り得る場合は `docs/design/shared-rootfs-overlay.md`「所有と削除」）
+/// - 照合: 記録の証跡（印のトークンと upper・work・rootfs の (dev, ino)）と合わなければ何も消さない。証跡の無い記録も同じ。
+///   create の後に `root.path` を別のディレクトリへ書き換えても、そこは消さない。rootfs の値だけが無い旧い記録は、
+///   rootfs を照合せずに消す（理由は同じ設計書の「作成世代の証跡」）
+/// - 残る隙: rootfs の照合から `rmdir` までの差し替えは見分けられない。bundle へ書ける者は信頼する（消えるのは空のものだけ）
 /// - 順序: config の `root.path`（名前 1 つ）を `rmdir` → upper・work の木 → 印 → 空の `.fandhe-overlay`
 /// - rootfs が空でない・マウントポイント・symlink、lower が bundle の下なら何も消さず `FailedPrecondition`
 /// - rootfs の `rmdir` の後に木の削除で止まる（途中のマウント・権限）と、一部が消えた状態で `Kept` になる
@@ -160,7 +165,7 @@ mod imp {
             _ => return Err(kept("overlay lower is inside the bundle or unresolvable")),
         }
         let rootfs = c_os(name)?;
-        let Some((overlay, owner)) = verify_owner(bundle, rec)? else {
+        let Some((overlay, owner)) = verify_owner(bundle, rec, &rootfs)? else {
             // 証跡の置き場が無い。rootfs も無ければ消し終えた後で、あれば照合できないので残す。
             return match sys::open_path_nofollow_at(bundle, &rootfs) {
                 Err(SysError::Os(n)) if n == sys::ENOENT => Ok(RecordedRootfsRemoval::NotPresent),
@@ -203,14 +208,15 @@ mod imp {
         })
     }
 
-    /// 消す前に、`.fandhe-overlay` の印と upper・work が記録の作成世代のものかを確かめる（SEC-1）。
+    /// 消す前に、`.fandhe-overlay` の印と upper・work・bundle 直下の `rootfs` が記録の作成世代のものかを確かめる（SEC-1）。
     ///
     /// - 戻り値: 照合した `.fandhe-overlay` の fd と証跡。`.fandhe-overlay` が無ければ `None`
-    /// - エラー: 証跡の無い記録（旧い記録・呼び出し側が用意した upper・work）・印の不一致・層の差し替えは
-    ///   `FailedPrecondition`（何も消していない）。無い層は消さないので照合しない
+    /// - エラー: 証跡の無い記録（旧い記録・呼び出し側が用意した upper・work）・印の不一致・層や rootfs の差し替えは
+    ///   `FailedPrecondition`（何も消していない）。無いものは消さないので照合しない
     fn verify_owner<'a>(
         bundle: BorrowedFd<'_>,
         rec: &'a RootfsOverlayRecord,
+        rootfs: &CStr,
     ) -> Result<Option<(OwnedFd, &'a RootfsOverlayOwner)>, TraitError> {
         let owner = rec
             .owner()
@@ -227,19 +233,29 @@ mod imp {
         if read_owner_token(overlay.as_fd()).as_deref() != Some(owner.token()) {
             return Err(kept("overlay owner marker does not match the record"));
         }
-        for (leaf, id) in [
-            ("upper", owner.upper_identity()),
-            ("work", owner.work_identity()),
-        ] {
-            match sys::open_dir_path_nofollow(Some(overlay.as_fd()), &c_name(leaf)?) {
-                Ok(fd) if fd_identity(fd.as_fd()).ok() == Some(id) => {}
-                Err(SysError::Os(n)) if n == sys::ENOENT => {}
-                _ => {
-                    return Err(kept(
-                        "overlay layer is not the one created for this container",
-                    ));
-                }
-            }
+        let same_or_absent =
+            |parent: BorrowedFd<'_>, name: &CStr, id| match sys::open_dir_path_nofollow(
+                Some(parent),
+                name,
+            ) {
+                Ok(fd) => fd_identity(fd.as_fd()).ok() == Some(id),
+                Err(e) => matches!(e, SysError::Os(n) if n == sys::ENOENT),
+            };
+        if !same_or_absent(overlay.as_fd(), c"upper", owner.upper_identity())
+            || !same_or_absent(overlay.as_fd(), c"work", owner.work_identity())
+        {
+            return Err(kept(
+                "overlay layer is not the one created for this container",
+            ));
+        }
+        // 記録は overlay を載せる前の下のディレクトリの値。マウントが残っていなければ、今の名前も同じ実体を指す。
+        if owner
+            .rootfs_identity()
+            .is_some_and(|id| !same_or_absent(bundle, rootfs, id))
+        {
+            return Err(kept(
+                "overlay rootfs is not the one created for this container",
+            ));
         }
         Ok(Some((overlay, owner)))
     }
@@ -331,12 +347,12 @@ mod imp {
             let pinned = self.make(bundle, &parent, 0o700)?;
             self.make(pinned.as_fd(), &c_name("upper")?, 0o755)?;
             self.make(pinned.as_fd(), &c_name("work")?, 0o700)?;
-            let (Some(upper), Some(work)) = (self.created.get(2), self.created.get(3)) else {
+            // 作った順（rootfs・親・upper・work）の、mkdir 直後に読んだ実体。overlay はまだ載っていない。
+            let [rootfs, _, upper, work] = self.created.as_slice() else {
                 return Err(changed());
             };
-            let (upper, work) = (upper.identity, work.identity);
-            let token = new_owner_token()?;
-            let owner = RootfsOverlayOwner::new(token, upper, work)?;
+            let owner = RootfsOverlayOwner::new(new_owner_token()?, upper.identity, work.identity)?
+                .with_rootfs_identity(rootfs.identity)?;
             let file = create_owner_file(pinned.as_fd())?;
             // 書き込みの失敗でも作りかけの印を巻き戻しが消せるよう、作れた実体を先に残す。
             let id = file.metadata().map_err(|_| marker_error())?;
@@ -707,7 +723,10 @@ mod tests {
             let m = std::fs::metadata(bundle.join(".fandhe-overlay").join(leaf)).unwrap();
             (m.dev(), m.ino())
         };
-        let owner = RootfsOverlayOwner::new(TOKEN.to_owned(), id("upper"), id("work")).unwrap();
+        let m = std::fs::metadata(bundle.join("rootfs")).unwrap();
+        let owner = RootfsOverlayOwner::new(TOKEN.to_owned(), id("upper"), id("work"))
+            .and_then(|o| o.with_rootfs_identity((m.dev(), m.ino())))
+            .unwrap();
         let (_, rec) = overlay_plan(Path::new("rootfs"), lower).unwrap();
         rec.with_owner(owner)
     }
@@ -785,12 +804,12 @@ mod tests {
         restore_work_work(&bundle);
     }
 
-    /// SEC-1: 証跡の無い記録・印のトークン違い・upper の差し替えでは、rootfs も含め何も消さない。
+    /// SEC-1: 証跡の無い記録・印のトークン違い・upper や rootfs の差し替えでは、rootfs も含め何も消さない。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec1_5395_remove_overlay_dirs_keeps_all_unless_owner_matches() {
         type Tamper = fn(&Path, RootfsOverlayRecord, &Path) -> RootfsOverlayRecord;
-        let cases: [(&str, Tamper, &str); 3] = [
+        let cases: [(&str, Tamper, &str); 4] = [
             (
                 "no owner",
                 |_, _, l| overlay_plan(Path::new("rootfs"), l).unwrap().1,
@@ -814,6 +833,15 @@ mod tests {
                     r
                 },
                 "layer is not the one created",
+            ),
+            (
+                "rootfs",
+                |b, r, _| {
+                    std::fs::rename(b.join("rootfs"), b.join("rootfs.old")).unwrap();
+                    std::fs::create_dir(b.join("rootfs")).unwrap();
+                    r
+                },
+                "rootfs is not the one created",
             ),
         ];
         for (case, tamper, msg) in cases {

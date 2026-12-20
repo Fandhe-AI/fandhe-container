@@ -817,7 +817,7 @@ mod tests {
             mk("upperfs/bundle_f/.fandhe-overlay/work"),
             mk("upperfs/bundle_f/rootfs"),
         );
-        // create と同じ証跡（印のトークンと upper・work の (dev, ino)）を `ov` に置き、記録へ載せる。
+        // 印のトークンと upper・work の (dev, ino) の証跡を `ov` に置き、記録へ載せる（rootfs の欄の無い旧い形）。
         let owned = |ov: &Path| {
             use std::os::unix::fs::MetadataExt as _;
             const TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -837,7 +837,15 @@ mod tests {
             .unwrap()
             .with_owner(owner)
         };
-        let rec_f = owned(&bundle_f.join(".fandhe-overlay"));
+        let old_f = owned(&bundle_f.join(".fandhe-overlay"));
+        // 今の create と同じ形。rootfs は overlay を載せる前の値。
+        let rec_f = {
+            use std::os::unix::fs::MetadataExt as _;
+            let m = std::fs::metadata(&root_f).unwrap();
+            let owner = old_f.owner().unwrap().clone();
+            let owner = owner.with_rootfs_identity((m.dev(), m.ino())).unwrap();
+            old_f.clone().with_owner(owner)
+        };
         let layers_f = OverlayLayerPaths {
             lower: &lower_fs,
             upper: &upper_f,
@@ -847,8 +855,10 @@ mod tests {
         drop(mount_overlay_rootfs_verified(&root_f, &layers_f, &pins(&fds)).unwrap());
         drop(fds);
         std::fs::write(root_f.join("f"), "x").unwrap();
-        let err = crate::oci_runtime::remove_overlay_dirs_in(&bundle_f, &rec_f).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{err:?}");
+        for rec in [&old_f, &rec_f] {
+            let err = crate::oci_runtime::remove_overlay_dirs_in(&bundle_f, rec).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{err:?}");
+        }
         assert!(
             upper_f.join("f").is_file(),
             "upper must be kept while mounted"

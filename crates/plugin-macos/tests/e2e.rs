@@ -140,6 +140,8 @@ struct Record {
     relays: Vec<String>,
     /// `relay` が先頭から返す結果（空なら終了コード 0）。
     relay_outcomes: VecDeque<Result<ExitStatus, &'static str>>,
+    /// 設定されていれば `state` の中継の stdout にする（既定は `stopped` の 1 行）。
+    state_stdout: Option<&'static str>,
 }
 
 /// `MacosBackend` の偽実装。本物の VZ を呼ばず、launch / stop の呼び出しだけを共有記録へ残す。
@@ -205,12 +207,15 @@ impl MacosBackend for TestBackend {
             .iter()
             .map(|a| String::from_utf8_lossy(a).into_owned())
             .collect();
+        let mut r = self.0.lock().expect("lock");
         let stdout = if line.iter().any(|a| a == "state") {
-            br#"{"ociVersion":"1.2.0","id":"c1","status":"stopped","pid":0}"#.to_vec()
+            r.state_stdout
+                .unwrap_or(r#"{"ociVersion":"1.2.0","id":"c1","status":"stopped","pid":0}"#)
+                .as_bytes()
+                .to_vec()
         } else {
             Vec::new()
         };
-        let mut r = self.0.lock().expect("lock");
         r.relays.push(line.join(" "));
         let report = RelayReport {
             outcome: r
@@ -562,6 +567,30 @@ fn mac4_plug1_2281_kill_state_delete_relay_over_uds() {
             format!("{r} state -- c1"),
             format!("{r} delete -- c1"),
         ]
+    );
+}
+
+/// MAC-4・ERR-1・#5326: ゲストの state の出力が JSON の配列なら、RPC 越しに固定文言の `INTERNAL` になる。
+/// VM と登録は変わらず、次にオブジェクトが返れば state が通る。
+#[test]
+fn mac4_err1_5326_guest_state_array_is_internal_over_uds() {
+    let mut h = E2e::start();
+    let b = h.plain("b1");
+    expect_ok(h.call(1, create("c1", &b, Some(3))), 1);
+    let state = || RuntimeRequest::State(fandhe_container_plugin::IdBody { id: rid("c1") });
+    h.record.lock().expect("lock").state_stdout = Some(r#"["running"]"#);
+    assert_eq!(
+        expect_err(h.call(2, state()), 2),
+        (
+            PluginErrorCode::Internal,
+            "guest state output is not valid".to_string()
+        )
+    );
+    assert_eq!(rec_stops(&h), 0);
+    h.record.lock().expect("lock").state_stdout = Some(r#"{"status":"running"}"#);
+    assert_eq!(
+        expect_ok(h.call(3, state()), 3),
+        status("c1", RuntimeState::Running, 3)
     );
 }
 

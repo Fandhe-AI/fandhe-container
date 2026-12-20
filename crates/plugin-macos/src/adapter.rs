@@ -1450,10 +1450,17 @@ fn guest_argv<'a>(cmd: GuestCommand<'a>, id: &'a RuntimeId) -> Vec<&'a [u8]> {
 }
 
 /// ゲスト内 CLI の `state` の出力の 1 行 JSON から状態を読む。読めない・知らない状態は `None`（MAC-4）。
+///
+/// JSON のオブジェクトだけを受ける（ゲストの出力は untrusted。MAC-4・#5326）。derive は `["running"]` のような配列も
+/// 受けるため、`runtime_rpc` の本体と同じく断る。知らない項目は読み飛ばし、重なった `status` は derive が断る。
 fn parse_guest_state(stdout: &[u8]) -> Option<RuntimeState> {
     #[derive(Deserialize)]
     struct GuestState {
         status: String,
+    }
+    // JSON として読めるものに限れば、先頭の `{` がオブジェクトと同値。空白の読み飛ばしが JSON より広い分は下の解析が断る。
+    if !stdout.trim_ascii_start().starts_with(b"{") {
+        return None;
     }
     let parsed: GuestState = serde_json::from_slice(stdout).ok()?;
     match parsed.status.as_str() {
@@ -3369,6 +3376,45 @@ mod tests {
                 );
             }
             assert!(f.0.borrow().stopped.is_empty());
+        }
+
+        /// MAC-4・ERR-1・#5326: ゲストの state の出力は JSON のオブジェクトだけを受け、配列は読めない出力と同じ
+        /// `INTERNAL`。知らない項目（重なっても）は読み飛ばし、重なった `status` は断る。
+        #[test]
+        fn mac4_err1_5326_state_accepts_only_json_object() {
+            let fx = fixture("state-object");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            for out in [
+                " \t\r\n{\"status\":\"running\"}\n",
+                r#"{"x":[1],"x":{"status":"stopped"},"status":"running"}"#,
+            ] {
+                f.0.borrow_mut().relay_stdout = out.as_bytes().to_vec();
+                assert_eq!(
+                    a.handle(state("a")).expect("state"),
+                    st("a", RuntimeState::Running, 1),
+                    "{out:?}"
+                );
+            }
+            for out in [
+                r#"["running"]"#,
+                " \n[\"running\"]\n",
+                r#"[{"status":"running"}]"#,
+                r#""running""#,
+                r#"{"status":"running","status":"running"}"#,
+                r#"{"status":["running"]}"#,
+                r#"{"status":"running"}{"status":"running"}"#,
+            ] {
+                f.0.borrow_mut().relay_stdout = out.as_bytes().to_vec();
+                assert_eq!(
+                    err_of(a.handle(state("a"))),
+                    (
+                        PluginErrorCode::Internal,
+                        MSG_GUEST_STATE_INVALID.to_string()
+                    ),
+                    "{out:?}"
+                );
+            }
         }
 
         /// MAC-4・#2281: 全プロセス宛ての kill と猶予つきの stop は中継の前に `UNIMPLEMENTED`。未登録の stop・kill・delete・state は

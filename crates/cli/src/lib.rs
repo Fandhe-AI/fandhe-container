@@ -100,6 +100,12 @@ mod scratch_root;
 #[path = "../../oci/tests/support/test_root.rs"]
 mod test_root;
 
+// 展開の所有者の写像を cli と plugin-cri で同じ fixture と照合する共有部品（SEC-5・OCI-1・REPAIR-1・#4798）。
+// 試験専用で製品・rlib に影響しない。
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../core/tests/support/image_ownership_cases.rs"]
+mod image_ownership_cases;
+
 // 「1 行 1 JSON」の共有検査器（ERR-4・#3122。plugin 配下の `MIT OR Apache-2.0` の試験部品を取り込む）。
 // 試験専用で製品・rlib に影響しない。cli は serde_json を持たないため std のみの検査器を使う。
 #[cfg(test)]

@@ -3,14 +3,16 @@
 //!
 //! # 役割
 //! cli の `crates/cli/src/image_ownership.rs` と同じ変換の複製（一致は fixture で担保する）。本番の展開が使うのは
-//! `to_oci_map` だけで、[`extract_ownership_for`] の利用者は fixture の照合だけ。core の `IdMapSet`（範囲写像は
+//! `to_oci_map` だけ。[`extract_ownership_for`] の利用者は fixture の照合だけだが、公開 API のため消すと
+//! 破壊的変更になるので残す。core の `IdMapSet`（範囲写像は
 //! `resolve_id_maps`、1 対 1 は `single_id_mapping`）を oci の `IdMap` へ移し（oci は core に依存しない）、
 //! `ExtractChownMode` で `ChownMapped` / `ChownInUserNamespace` を選ぶ。passwd からの所有者解決
 //! （cli の `resolve_extract_ownership`）は呼び出し元が出てから足す。
 //!
 //! # 一致の担保
 //! cli 側と本ファイルの変換は共有 fixture `crates/core/testdata/image_ownership_cases.txt` で照合する
-//! （`tests/image_ownership_fixture.rs`。cli 側も同じ照合ドライバを取り込む）。片方だけ直すと落ちる。
+//! （`extract_identity` の単体試験。本番の経路と [`extract_ownership_for`] の両方を通す。cli 側も同じ照合ドライバを
+//! 取り込む）。片方だけ直すと落ちる。
 //!
 //! # 呼び出し元
 //! `to_oci_map` は `extract_identity`・`userns_helper` が使う。エラー文言は固定の英語で、パス・ユーザー名・errno を含めない。

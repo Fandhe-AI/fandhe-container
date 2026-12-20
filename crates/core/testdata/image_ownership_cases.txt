@@ -7,7 +7,7 @@
 #
 # 列数は single=4・sub=7。合わない行はドライバが行番号と行の内容つきで失敗させる（REPAIR-12・#4841）。
 # 期待値は実装の出力ではなく手計算で書く。読む側: crates/core/tests/support/image_ownership_cases.rs を
-# crates/cli/tests/image_ownership_fixture.rs と crates/plugin-cri/tests/image_ownership_fixture.rs が取り込む。
+# crates/cli/src/lib.rs と crates/plugin-cri/src/lib.rs が単体試験へ取り込む。
 # 片方の変換だけ直すと、その crate の試験が落ちる。
 
 # 単一 ID

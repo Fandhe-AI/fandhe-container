@@ -646,6 +646,100 @@ mod tests {
         }
     }
 
+    /// 偽の plugin が stderr へ書く量。[`KILLED_STDERR`] だけが保持の上限（64 KiB）を超える。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const EXITED_STDERR: usize = 1_000;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const KILLED_STDERR: usize = 70_000;
+
+    /// 偽の plugin の役: 要求を 1 つ読み、stderr へ `len` バイト書く。応答はせず、接続だけを閉じる。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn read_one_then_close(sock: std::ffi::OsString, len: usize) {
+        use fandhe_container_plugin::{JsonLinesPeerAuthObserver, RpcTimeout, UdsStream};
+        use std::io::Write as _;
+        let t = RpcTimeout::default();
+        let mut observer = JsonLinesPeerAuthObserver::new();
+        let mut s = UdsStream::connect(sock.as_ref(), t.as_duration(), &mut observer).unwrap();
+        s.read_frame(t).unwrap();
+        std::io::stderr().write_all(&vec![b'e'; len]).unwrap();
+    }
+
+    /// この試験バイナリの `test` だけを偽の plugin として常駐で開き、ping の往復の失敗の後の `shutdown` を返す。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn shutdown_after_failed_ping(
+        test: &str,
+    ) -> Result<Option<ResidentShutdown>, BackendShutdownError> {
+        use super::super::PeerAuditTarget;
+        use fandhe_container_plugin::{PluginLaunchSpec, PluginLaunchTarget, PluginMode};
+        // macOS の `temp_dir()` は長く socket の `sun_path` を超えうるため、`/tmp` 直下に置く。
+        let tmp = std::path::Path::new("/tmp").canonicalize().unwrap();
+        let sockets =
+            crate::test_root::test_root_at(tmp.join(format!("fcrp-{}", std::process::id())));
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let file = std::fs::File::open(&exe).unwrap();
+        let target = PluginLaunchTarget::from_verified_file(file, exe.clone(), exe).unwrap();
+        let name = format!("plugin_backend::runtime_proxy::tests::{test}");
+        let args = vec!["--exact".into(), name.into(), "--test-threads=1".into()];
+        let spec = PluginLaunchSpec::new(target, args, sockets.to_path_buf()).unwrap();
+        let rec = Arc::new(OpRecorder::new());
+        let mut audit = AuditPeerAuthObserver::new(PeerAuditTarget::Unavailable, Arc::clone(&rec));
+        let session = PluginSession::start(&spec, PluginMode::resident(), &mut audit).unwrap();
+        let exchange = SessionExchange::new(session, audit, Arc::clone(&rec));
+        let rt = PluginContainerRuntime::from_exchange(exchange, rec);
+        // 1 回目が下位のセッションを閉じる。2 回目は plugin へ届かず、預けた診断も消さない。
+        for _ in 0..2 {
+            let e = rt.relay(RuntimeRequest::Ping).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+        }
+        rt.shutdown()
+    }
+
+    /// MAC-4・REPAIR-4: 応答せずに終了コード 7 で終わった常駐の子は、往復の失敗の後の `shutdown` がエラーとして
+    /// 終了状況と stderr の全量を返す。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn mac4_5340_shutdown_after_failed_call_keeps_exit_and_stderr() {
+        if let Some(sock) = std::env::var_os(fandhe_container_plugin::PLUGIN_SOCKET_ENV) {
+            read_one_then_close(sock, EXITED_STDERR);
+            std::process::exit(7);
+        }
+        let e = shutdown_after_failed_ping(
+            "mac4_5340_shutdown_after_failed_call_keeps_exit_and_stderr",
+        )
+        .unwrap_err();
+        assert_eq!(e.error().code(), ErrorCode::Unavailable);
+        assert_eq!(
+            e.termination(),
+            Some(PluginTermination::Exited { code: Some(7) })
+        );
+        let stderr = e.stderr().unwrap();
+        assert_eq!(stderr.bytes(), [b'e'; EXITED_STDERR]);
+        assert_eq!(stderr.total_bytes(), 1_000);
+        assert!(!stderr.is_truncated());
+    }
+
+    /// MAC-4・REPAIR-4: 生きたまま接続だけを閉じた常駐の子は kill され、往復の失敗の後の `shutdown` が `Killed` と
+    /// 上限で打ち切った stderr を返す。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn mac4_5340_shutdown_after_failed_call_keeps_kill_and_truncated_stderr() {
+        if let Some(sock) = std::env::var_os(fandhe_container_plugin::PLUGIN_SOCKET_ENV) {
+            read_one_then_close(sock, KILLED_STDERR);
+            // kill を待つ。上限は親が先に落ちたときに残らないためで、判定には使わない。
+            thread::sleep(Duration::from_secs(60));
+            std::process::exit(8);
+        }
+        let r = shutdown_after_failed_ping(
+            "mac4_5340_shutdown_after_failed_call_keeps_kill_and_truncated_stderr",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.termination(), PluginTermination::Killed);
+        assert_eq!(r.stderr().bytes(), [b'e'; 64 * 1024]);
+        assert_eq!(r.stderr().total_bytes(), 70_000);
+        assert!(r.stderr().is_truncated());
+    }
+
     /// PLUG-1・SEC-1: 状態と pid / exit_code の組の表。表せない組と id の不一致は受けない。
     #[test]
     fn plug1_4664_status_combinations() {

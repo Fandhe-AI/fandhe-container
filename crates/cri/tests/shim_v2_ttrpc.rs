@@ -3,6 +3,8 @@
 
 #[path = "../../oci/tests/support/test_root.rs"]
 mod test_root;
+#[path = "support/timed_unix.rs"]
+mod timed_unix;
 
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -40,9 +42,7 @@ fn start(
 }
 
 fn connect(path: &std::path::Path) -> UnixStream {
-    let s = UnixStream::connect(path).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    s
+    timed_unix::connect_timed(path, Duration::from_secs(5))
 }
 
 fn send_req(s: &mut UnixStream, sid: u32, service: &str, method: &str) {

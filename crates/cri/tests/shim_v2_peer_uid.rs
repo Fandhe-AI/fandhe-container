@@ -3,6 +3,8 @@
 
 #[path = "../../oci/tests/support/test_root.rs"]
 mod test_root;
+#[path = "support/timed_unix.rs"]
+mod timed_unix;
 
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -59,8 +61,7 @@ fn plug12_peer_uid_not_allowed_is_closed() {
         ..ServerConfig::default()
     };
     let (_r, path, h) = serve("deny", cfg);
-    let mut s = UnixStream::connect(&path).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut s = timed_unix::connect_timed(&path, Duration::from_secs(5));
     // 切断済みなので、書き込みの失敗か、応答 0 バイト（EOF）・RST のいずれかになる。応答は返らない。
     match state_request(&mut s) {
         Ok(n) => assert_eq!(n, 0, "no response must be sent to a denied peer"),

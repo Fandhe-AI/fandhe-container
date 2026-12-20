@@ -7,9 +7,9 @@
 //! `prepare_rootfs`）を使い、本番 launcher には依存しない。
 //!
 //! 3 段のプロセス: T（dispatcher・分離しない）が P（`--isolated-parent`・単一スレッドのまま `isolate`。rootless は user・
-//! pid・mount・uts・ipc、root は user を除く）を起動し、P が C（`--child`・新しい PID namespace の PID 1）を起動する。C は
+//! pid・mount・uts・ipc、root は user を除く）を起動し、P が C（`--child`・新しい PID namespace の PID 1・umask 0077）を起動する。C は
 //! `establish` → `prepare_rootfs` → 各シナリオ → `pivot_root` 後の観測の後に `READY` を出し、T がホスト側の mountinfo（子の
-//! bind が現れない）と元（rw の書き込みが現れる）を照合して `GO` を返す。
+//! bind が現れない）・元（rw の書き込みが現れる）・作られたマウント先の mode を照合して `GO` を返す。
 //!
 //! 失敗後も同じ分離を使うのは後始末の照合のためで、本番の契約（失敗時はプロセスを破棄）とは別。root
 //! （`root=true`）では user namespace を作れず、段は rootfs に触れる前に `user_namespace_required` で拒否する（SEC-5。何も
@@ -407,6 +407,7 @@ mod linux {
             &["rootfs", "swap"],
             &["rootfs", "data"],
             &["rootfs", "srcdir", "sub"],
+            &["rootfs", "pre"],
             &["src", "data"],
             &["src", "noexec"],
             &["src", "ro"],
@@ -418,6 +419,12 @@ mod linux {
         ] {
             temp_rootfs::create_dir_chain(&base, chain);
         }
+        // 自動作成する親の、既にある親。0755 とも umask 0077 の結果とも違う mode にする。
+        std::fs::set_permissions(
+            base.join("rootfs/pre"),
+            std::fs::Permissions::from_mode(0o711),
+        )
+        .expect("chmod rootfs/pre");
         std::os::unix::fs::symlink("outside", base.join("rootfs/link")).expect("rootfs/link");
         std::os::unix::fs::symlink("real", base.join("src/lnk")).expect("src/lnk");
         write_file(&base.join("src/data/prog"), PROG_BYTES, 0o755);
@@ -556,6 +563,25 @@ mod linux {
                 std::fs::read(base.0.join("src/data/written.txt")).expect("host-side written.txt"),
                 WRITTEN_BYTES
             );
+            // C の umask は 0077 でも、作った親とマウント先は 0755 で、既にあった親の mode は変わらない。
+            // T からは C のマウントが見えないため、覆われた下の実体の mode が読める。
+            for (rel, want) in [
+                ("pre", 0o711),
+                ("pre/a", 0o755),
+                ("pre/a/b", 0o755),
+                ("etc", 0o755),
+                ("noexec", 0o755),
+                ("ro", 0o755),
+                ("rb", 0o755),
+                ("nr", 0o755),
+            ] {
+                let mode = std::fs::metadata(base.0.join("rootfs").join(rel))
+                    .unwrap_or_else(|e| panic!("stat the underlying {rel}: {e}"))
+                    .permissions()
+                    .mode()
+                    & 0o7777;
+                assert_eq!(mode, want, "the underlying {rel} under umask 0077");
+            }
             // ro の bind には何も増えない。
             let mut names: Vec<String> = std::fs::read_dir(base.0.join("src/ro"))
                 .expect("read src/ro")
@@ -643,7 +669,10 @@ mod linux {
         }
         let exe = std::env::current_exe().expect("current_exe");
         // stdin / stdout は T とつながるパイプのまま C へ引き継ぐ（READY・GO の受け渡し）。
-        let mut c = Command::new(exe)
+        // umask はプロセス全体に効くため、C だけを 0077 で起動する（`exec` で置き換わるので PID 1 のまま）。
+        let mut c = Command::new("sh")
+            .args(["-c", "umask 077; exec \"$0\" \"$@\""])
+            .arg(exe)
             .arg("--child")
             .arg(base)
             .arg(if rootful { "--rootful" } else { "--rootless" })
@@ -794,6 +823,11 @@ mod linux {
             std::process::id(),
             1,
             "child must be PID 1 of the new PID namespace"
+        );
+        let status = std::fs::read_to_string("/proc/thread-self/status").expect("read status");
+        assert!(
+            status.lines().any(|l| l == "Umask:\t0077"),
+            "the child must run with umask 0077"
         );
         let isolation = MountIsolation::establish().expect("establish mount isolation");
         let prepared = prepare_rootfs(&isolation, &base.join("rootfs")).expect("prepare rootfs");
@@ -1016,6 +1050,7 @@ mod linux {
             (&ctx.src("src/file.txt"), "/etc/conf.txt", &["bind"]),
             (&srcdir, "/rb", &["rbind", "ro", "noexec"]),
             (&srcdir, "/nr", &["bind"]),
+            (&ctx.src("src/real"), "/pre/a/b", &["bind"]),
         ]);
         let report = mount_binds(ctx.isolation, ctx.prepared, None, &set).expect("mount binds");
         let applied: Vec<(&str, BindSourceType, bool, bool, bool, bool)> = report
@@ -1043,6 +1078,7 @@ mod linux {
                 ("/etc/conf.txt", RegularFile, false, false, false, true),
                 ("/rb", Directory, true, true, true, true),
                 ("/nr", Directory, false, false, false, true),
+                ("/pre/a/b", Directory, false, false, false, true),
             ]
         );
     }
@@ -1190,6 +1226,7 @@ mod linux {
             ("/rb", true, true),
             ("/rb/sub", true, true),
             ("/nr", false, false),
+            ("/pre/a/b", false, false),
         ] {
             let e = find(point);
             for want in ["nosuid", "nodev"] {

@@ -151,6 +151,23 @@ fn check_rootfs_is_nodev(flags: sys::MountFlags) -> Result<(), ExecError> {
     Ok(())
 }
 
+/// 固定した rootfs へマウントしてよい位置かを、最初の副作用の前に確かめる（CORE-1・SEC-1）。
+///
+/// - 前提: `dir` は呼び出しスレッドの mount namespace で `rootfs` から開いた fd
+/// - エラー: 載せる先が shared（マウントがホストへ伝播する）なら `RootfsOnSharedMount`、固定後に移動・削除されて
+///   いれば `RootfsMoved`。どちらも段 `prepare_rootfs` で、pivot 前段の子から状態 pipe で親の監査へ届く（SEC-4）
+pub(super) fn check_pinned_rootfs_place(dir: &OwnedFd, rootfs: &Path) -> Result<(), ExecError> {
+    const STAGE: IsolationStage = IsolationStage::PrepareRootfs;
+    let violation = |r: ViolationReason| ExecError::from_violation_at(r, Some(rootfs), STAGE);
+    if mount_is_shared(dir, STAGE)? {
+        return Err(violation(ViolationReason::RootfsOnSharedMount));
+    }
+    if !fd_still_at(dir, rootfs) {
+        return Err(violation(ViolationReason::RootfsMoved));
+    }
+    Ok(())
+}
+
 /// [`prepare_rootfs`] の証跡検証後の本体。単体テストは証跡を偽造せずに直接呼ぶ
 /// （`mount(2)` は `cfg(test)` では dry-run）。
 fn prepare_rootfs_verified(rootfs: &Path) -> Result<PreparedRootfs, ExecError> {
@@ -162,12 +179,7 @@ fn prepare_rootfs_verified(rootfs: &Path) -> Result<PreparedRootfs, ExecError> {
     // 副作用（bind）の前に `proc` の検査を済ませ、拒否のときに bind を残さない。bind 後にも
     // 新しい mount top 起点でもう一度開く（rootfs の内容はイメージ由来の非信頼データ）。
     drop(open_proc_dir(pinned.dir.as_fd(), rootfs)?);
-    if mount_is_shared(&pinned.dir, STAGE)? {
-        return Err(violation(ViolationReason::RootfsOnSharedMount));
-    }
-    if !fd_still_at(&pinned.dir, rootfs) {
-        return Err(violation(ViolationReason::RootfsMoved));
-    }
+    check_pinned_rootfs_place(&pinned.dir, rootfs)?;
     let before_mnt_id = fd_mount_id(&pinned.dir, STAGE)?;
 
     let c_target = fd_path(&pinned.dir)?;
@@ -883,6 +895,35 @@ mod tests {
         );
         assert_eq!(take_dry_runs(), (vec![], vec![], 0));
         assert_eq!(take_nodev_calls().len(), 0);
+    }
+
+    /// CORE-1・SEC-1: 固定した rootfs の位置の検査は、shared・固定後の移動・同じ名前の別物への差し替えを、
+    /// `prepare_rootfs` の段・対象パスつきの理由で拒む。動いていなければ通す。
+    #[test]
+    fn sec1_5458_pinned_rootfs_place_rejects_shared_and_moved() {
+        let t = Tmp::new("place");
+        let rootfs = t.0.join("root");
+        std::fs::create_dir(&rootfs).unwrap();
+        let dir = pin_rootfs(&rootfs).unwrap().dir;
+        let check = |shared| {
+            with_dry_run_overrides(shared, || check_pinned_rootfs_place(&dir, &rootfs)).map_err(
+                |e| {
+                    assert_eq!(e.stage, IsolationStage::PrepareRootfs);
+                    let (kind, reason, _, path) = violation_of(&e);
+                    assert_eq!(path.as_deref(), rootfs.to_str());
+                    (kind, reason)
+                },
+            )
+        };
+        assert_eq!(check(false), Ok(()));
+        assert_eq!(
+            check(true),
+            Err(("shared_propagation", "rootfs_on_shared_mount"))
+        );
+        std::fs::rename(&rootfs, t.0.join("elsewhere")).unwrap();
+        assert_eq!(check(false), Err(("rootfs_pivot", "rootfs_moved")));
+        std::fs::create_dir(&rootfs).unwrap();
+        assert_eq!(check(false), Err(("rootfs_pivot", "rootfs_moved")));
     }
 
     /// SEC-1: nodev 付与の失敗は縮退せず拒否し、procfs へ進まない。`ENOSYS`（`Unsupported`）は

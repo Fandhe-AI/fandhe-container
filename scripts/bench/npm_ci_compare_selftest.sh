@@ -96,7 +96,7 @@ exec "$@"
 EOF
 # docker: create で ${STUB_STATE}/docker-<cid> を作り、rm -f で消す。番号 STUB_DOCKER_STALL の start は止まる。
 # STUB_DOCKER_STUBBORN は TERM を記録するだけで終わらない。STUB_DOCKER_TERM は計測スクリプト（setsid の先頭）へ TERM を送る。
-# STUB_DOCKER_NOPSS は Pss 行なし
+# STUB_DOCKER_LATE の start はコンテナが消されてから 1 秒後に 137 で戻り、start-exit を記録する。STUB_DOCKER_NOPSS は Pss 行なし
 cat >"${stub}/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >>"${STUB_LOG}"
@@ -117,6 +117,10 @@ case "$1" in
     if [ "${STUB_DOCKER_STUBBORN:-0}" = "${i}" ]; then
       trap 'echo "docker term-ignored ${i}" >>"${STUB_LOG}"' TERM
       while :; do sleep 0.2; done
+    fi
+    if [ "${STUB_DOCKER_LATE:-0}" = "${i}" ]; then
+      while [ -e "${STUB_STATE}/docker-$3" ]; do sleep 0.05; done
+      sleep 1; echo "docker start-exit ${i}" >>"${STUB_LOG}"; exit 137
     fi
     [ "${STUB_DOCKER_TERM:-0}" != "${i}" ] || kill -TERM "$(cut -d' ' -f6 "/proc/$$/stat")"
     [ "${STUB_DOCKER_OOM:-0}" != "${i}" ] || exit 137
@@ -378,6 +382,15 @@ if expect_rc 143 docker-term; then
   sampler_waited docker-term
   [ ! -e "${work}" ] || fail "docker-term: work-dir removed"
   pass docker-term
+fi
+
+# 4d2. 中断の後始末は、docker start -a を待つサブシェルが戻ってから work-dir を消す（#5630）
+run STUB_DOCKER_TERM=10 STUB_DOCKER_LATE=3
+if expect_rc 143 docker-term-late; then
+  has "${log}" "docker start-exit 3" "docker-term-late"
+  lacks "${case_dir}/stderr" "No such file" "docker-term-late"
+  [ ! -e "${work}" ] || fail "docker-term-late: work-dir removed"
+  pass docker-term-late
 fi
 
 # 4e. 採取役が期限までに終わらなければ、コンテナは回収し、work-dir を残して知らせる。終了コードは元の失敗のまま

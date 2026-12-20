@@ -116,6 +116,7 @@ print(json.dumps({"seconds": time.monotonic() - t0, "samples": len(mem), "pss_pe
 # sampler_start <kind> <出力>: 裏で採取を始め、初回の採取（CPU の起点）を待つ。sampler_stop で止めて終了コードを確かめる。
 # 待ちは root 側の timeout が上限 + 15 秒で KILL して打ち切る（採取役が止まっても戻る）
 sampler_pid=""
+dpids=()
 sampler_start() {
   local k
   rm -f "${work}/sampler.stop" "${work}/sampler.stop.ready"
@@ -149,6 +150,20 @@ sampler_reap() {
   done
   wait "${sampler_pid}" || true
   sampler_pid=""
+}
+# dpids_reap: 異常終了の後始末で、docker start -a を待つサブシェル（dpids）の終了を CLI_TIMEOUT 秒まで待つ。
+# サブシェルは start -a が戻った後に docker-<i>.rc を書くため、コンテナを消した後・work-dir を消す前に呼ぶ。
+# 期限を過ぎたら KILL する。相手は自分が起動して番号を控えた子だけで、待つまで番号は再利用されない
+dpids_reap() {
+  local end=$((SECONDS + CLI_TIMEOUT)) p
+  for p in "${dpids[@]}"; do
+    while jobs -rp | grep -x "${p}" >/dev/null; do
+      [ "${SECONDS}" -le "${end}" ] || { kill -KILL "${p}" 2>/dev/null || true; break; }
+      sleep 0.05
+    done
+    wait "${p}" 2>/dev/null || true
+  done
+  dpids=()
 }
 
 # fandhe_gone <id>: state が NOT_FOUND（終了コード 3）なら 0。それ以外は state の出力を ${work}/reclaim.out に残す
@@ -385,6 +400,7 @@ main_cleanup() {
     fandhe_reclaim "npm-${i}" "${work}/fandhe-${i}.owned" || failed=1
     fandhe_reclaim "npmov-${i}" "${work}/overlay-${i}.owned" || failed=1
   done
+  dpids_reap
   sampler_reap
   if [ "${imported}" = 1 ] && ! lim "${CLI_TIMEOUT}" docker rmi "${image}" >/dev/null 2>&1; then
     err_code cleanup_failed "docker image ${image} may remain"
@@ -465,6 +481,7 @@ for r in $(seq 1 "${RUNS}"); do
   done
   # 素の wait は採取役も待つため pid を指定する
   for i in $(seq 1 "${COUNT}"); do wait "${dpids[i]}"; done
+  dpids=()
   sampler_stop
   for i in $(seq 1 "${COUNT}"); do
     read -r rc t0 t1 <"${work}/docker-${i}.rc" || die npm_ci_failed "no result for docker container ${i}" 1

@@ -339,7 +339,7 @@ pub enum ViolationReason {
     RootfsOverlayTopMismatch,
     /// start が固定した overlay の層（lower・upper・work）が互いに、または rootfs と同一・祖先・子孫の関係にある（OCI-2・SEC-1・#5395）。
     RootfsOverlayLayersOverlap,
-    /// start が固定した overlay の upper・work が bundle の配下にない（OCI-2・SEC-1・#5395）。
+    /// start が固定した overlay の upper・work、または rootfs が bundle の配下にない（OCI-2・SEC-1・#5395）。
     RootfsOverlayLayerOutsideBundle,
     /// overlay の rootfs と bind mount の併用の拒否。現在は出さない（記録の語彙と中継の枠を保つため残す。OCI-2・#5395）。
     RootfsOverlayWithBindMounts,
@@ -1274,7 +1274,7 @@ impl ViolationReason {
             }
             Self::RootfsOverlayLayersOverlap => "rootfs overlay layers must not overlap",
             Self::RootfsOverlayLayerOutsideBundle => {
-                "rootfs overlay upper and work must be inside the bundle"
+                "the rootfs and the overlay upper and work must be inside the bundle"
             }
             Self::RootfsOverlayWithBindMounts => {
                 "bind mounts cannot be combined with a rootfs overlay yet"

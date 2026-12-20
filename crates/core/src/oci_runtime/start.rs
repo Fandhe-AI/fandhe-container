@@ -540,8 +540,9 @@ pub fn claim_start(
 /// `swap` を差し込む（SEC-4・SEC-1・#2623）。
 ///
 /// 「検証後に bundle 配下の要素が差し替えられた」競合を決定的に再現し、start の経路の pin 違反の記録を
-/// 結合試験で通すための入口。本番経路には存在しない（`exec-test-support` feature の下のみ。この feature を付けた
-/// リリースビルドは supervisor が `compile_error!` で拒否する）。
+/// 結合試験で通すための入口。overlay では rootfs の固定の前と層の固定の前の 2 回呼ぶ（OCI-2）。
+/// 本番経路には存在しない（`exec-test-support` feature の下のみ。この feature を付けたリリースビルドは
+/// supervisor が `compile_error!` で拒否する）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub fn claim_start_with_pin_swap_for_test(
@@ -886,7 +887,7 @@ fn build_spec(
 }
 
 /// `build_spec`（試験用の薄い入口）の本体。start の本番経路（`claim_inner_with_swap`）が呼ぶ。
-/// `pin_swap` は rootfs の固定の直前に呼ぶ試験専用の差し込み（本番は `None`。#2623）。
+/// `pin_swap` は rootfs の固定の直前（overlay では層の固定の直前にも）に呼ぶ試験専用の差し込み（本番は `None`。#2623）。
 /// `overlay` は状態に記録した overlay の 3 層（OCI-2・#5395。固定して仕様へ載せる）。
 ///
 /// 拒否と適用（SEC-1・SEC-5・CORE-5・REPAIR-3。`linux` の指定の拒否は `reject_unsupported_linux`）:
@@ -1030,10 +1031,15 @@ fn build_spec_with_swap(
     let mut pin_swap = pin_swap;
     let overlay_pinned = match overlay {
         Some(overlay) => {
-            if let Some(swap) = pin_swap.take() {
+            let mut swap = pin_swap.take();
+            if let Some(swap) = swap.as_mut() {
                 swap();
             }
             let rootfs_dir = pin_rootfs_audited(bundle, &rootfs, id, launcher)?;
+            // 試験専用の 2 回目: rootfs と層の固定の間の差し替え（本番は `None`）。
+            if let Some(swap) = swap {
+                swap();
+            }
             let pins = super::rootfs_overlay_pin::pin_rootfs_overlay(bundle, &rootfs_dir, overlay)
                 .map_err(|err| audit_rootfs_pin_error(err, id, launcher))?;
             Some((rootfs_dir, pins))

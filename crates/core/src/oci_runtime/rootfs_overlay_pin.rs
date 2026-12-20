@@ -4,6 +4,8 @@
 //! - 監査: 層の経路の symlink・不在（`path_*`）と配置の拒否（`rootfs_overlay_*`）の理由を `RootfsPinError` で
 //!   運び、start が記録する
 //! - 重なり: 固定した fd から `..` を辿った祖先の `(st_dev, st_ino)` で判定する（字面ではなく実体）
+//! - bundle の差し替え: rootfs と層は別々に `/` から辿る。間に bundle が別物になれば rootfs の祖先に今の bundle が
+//!   無いので拒む（配下の bind mount は `..` が載せた先の親へ出るため通る）
 //! - 残り: lower を bind の別名で別の場所に見せた重なりは `..` では見えない。カーネルの overlay の重なり検査が
 //!   最後の砦になる
 //! - 判定後の rename: `Layout::check` はやり直さない。子が establish の後に各層を絶対パスからリンク非追従で開き直し、
@@ -98,9 +100,10 @@ impl RootfsOverlayPins {
 
 /// `record` の 3 層を固定し、`rootfs`（固定済みの宛先）と合わせて配置を検査する。
 ///
-/// - 前提: `bundle` は絶対パスで、`rootfs` は同じ bundle から固定したもの
+/// - 前提: `bundle` は絶対パス。lower の最上位は実効 uid が検索できること（鎖を lower の fd から引く）。展開器は
+///   最上位を 0700・コンテナ 0 の写像先の所有にし、rootless の写像はコンテナ 0 を起動者の uid に写すので満たす
 /// - エラー: 層の経路に symlink・非ディレクトリ・不在があれば `InvalidArgument`（理由つき）、重なり・
-///   bundle の外は `InvalidArgument`、I/O の失敗は `Internal`。Linux 以外は `Unimplemented`
+///   bundle の外（`rootfs` を含む）は `InvalidArgument`、I/O の失敗は `Internal`。Linux 以外は `Unimplemented`
 #[cfg(target_os = "linux")]
 pub(super) fn pin_rootfs_overlay(
     bundle: &Path,
@@ -152,7 +155,9 @@ pub(super) fn pin_rootfs_overlay(
     layout.check().map_err(|e| {
         let reason = match e {
             LayoutError::Overlap => ViolationReason::RootfsOverlayLayersOverlap,
-            LayoutError::Outside => ViolationReason::RootfsOverlayLayerOutsideBundle,
+            LayoutError::Outside | LayoutError::RootfsOutside => {
+                ViolationReason::RootfsOverlayLayerOutsideBundle
+            }
         };
         RootfsPinError::with_violation(invalid(e.message()), Some(reason))
     })?;
@@ -217,6 +222,7 @@ struct Layout {
 enum LayoutError {
     Overlap,
     Outside,
+    RootfsOutside,
 }
 
 #[cfg(target_os = "linux")]
@@ -225,13 +231,14 @@ impl LayoutError {
         match self {
             Self::Overlap => "rootfs overlay layers must not overlap",
             Self::Outside => "rootfs overlay upper and work must be inside the bundle",
+            Self::RootfsOutside => "rootfs must be inside the bundle",
         }
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl Layout {
-    /// どの 2 層も同じでも祖先と子孫でもなく、upper・work が bundle の真下の木にあること。
+    /// どの 2 層も同じでも祖先と子孫でもなく、upper・work・rootfs が bundle の真下の木にあること。
     fn check(&self) -> Result<(), LayoutError> {
         let layers = [&self.lower, &self.upper, &self.work, &self.rootfs];
         for (i, a) in layers.iter().enumerate() {
@@ -241,10 +248,13 @@ impl Layout {
                 }
             }
         }
-        for chain in [&self.upper, &self.work] {
-            let inside = chain.iter().skip(1).any(|id| *id == self.bundle);
-            if !inside {
-                return Err(LayoutError::Outside);
+        for (chain, outside) in [
+            (&self.upper, LayoutError::Outside),
+            (&self.work, LayoutError::Outside),
+            (&self.rootfs, LayoutError::RootfsOutside),
+        ] {
+            if !chain.iter().skip(1).any(|id| *id == self.bundle) {
+                return Err(outside);
             }
         }
         Ok(())
@@ -321,6 +331,52 @@ mod tests {
     #[test]
     fn oci2_5395_layout_accepts_disjoint_layers() {
         assert_eq!(message(&good()), None);
+    }
+
+    /// OCI-2・SEC-1(#5472): rootfs は bundle の直下でも深い所でも受け、祖先に bundle が無ければ拒む。
+    #[test]
+    fn oci2_5472_layout_requires_rootfs_inside_bundle() {
+        let mut l = good();
+        l.rootfs = vec![(0, 3), (0, 8), (0, 7), (0, 2), (0, 1)];
+        assert_eq!(message(&l), None);
+        l.rootfs = vec![(0, 3), (0, 9), (0, 1)];
+        assert_eq!(message(&l), Some(LayoutError::RootfsOutside));
+    }
+
+    /// OCI-2・SEC-1・SEC-4(#5472): 実ディレクトリで、rootfs の固定の後に bundle が別物になれば拒み、そのままなら通す。
+    /// lower の最上位は展開器と同じ 0700。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oci2_5472_pin_rejects_bundle_replaced_after_rootfs_pin() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_scratch, dir) = crate::test_support::scratch_child("fandhe-ov-5472", "d");
+        let (bundle, lower) = (dir.join("b"), dir.join("lower"));
+        std::fs::create_dir(&lower).unwrap();
+        std::fs::set_permissions(&lower, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let populate = || {
+            for d in ["rootfs", "deep/er/rootfs", "ov/upper", "ov/work"] {
+                std::fs::create_dir_all(bundle.join(d)).unwrap();
+            }
+        };
+        populate();
+        let record = RootfsOverlayRecord::new(lower, "ov/upper".into(), "ov/work".into()).unwrap();
+        let pinned = ["rootfs", "deep/er/rootfs"]
+            .map(|rel| RootfsDir::pin(&bundle, &bundle.join(rel)).expect(rel));
+        for rootfs in &pinned {
+            pin_rootfs_overlay(&bundle, rootfs, &record).expect("same bundle");
+        }
+        std::fs::rename(&bundle, dir.join("old")).unwrap();
+        populate();
+        for rootfs in &pinned {
+            let err = pin_rootfs_overlay(&bundle, rootfs, &record).expect_err("replaced bundle");
+            assert_eq!(
+                err.violation(),
+                Some(crate::exec::ViolationReason::RootfsOverlayLayerOutsideBundle)
+            );
+            let err = err.into_error();
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            assert_eq!(err.message(), "rootfs must be inside the bundle");
+        }
     }
 
     /// OCI-2・SEC-1: 同じ実体・祖先と子孫・bundle の外・bundle そのものを拒否する。

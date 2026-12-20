@@ -7,7 +7,7 @@
 # - state の失敗は表を出さずに 1・start の失敗は全部の start を待ってから回収する
 # - 非 0 の終了・Docker の失敗は表を出さずに 1・回収できないときの 4・前提の欠如（3）・使い方の誤り（2）
 # - Docker Engine・containerd・runc の版と storage driver を表と JSON に出し、欠ければ測らずに 3（#5529）
-# - 異常終了の後始末が採取役の終わりを待つこと・終わらなければ work-dir を残すこと（#5388）
+# - 異常終了の後始末が採取役と docker start -a の終わりを待つこと・終わらなければ work-dir を残すこと（#5388・#5667）
 # - overlay の道（NPM_CI_COMPARE_ROOTFS=overlay / both）: 単一 ID でだけ受け、シードの digest で 10 件を
 #   --rootfs-overlay で create し、10 件の下位層が 1 つでなければ 1。表と JSON に測った道を出す
 # 実測は .github/workflows/bench-fio-docker.yml（dispatch）で行う。
@@ -96,7 +96,8 @@ exec "$@"
 EOF
 # docker: create で ${STUB_STATE}/docker-<cid> を作り、rm -f で消す。番号 STUB_DOCKER_STALL の start は止まる。
 # STUB_DOCKER_STUBBORN は TERM を記録するだけで終わらない。STUB_DOCKER_TERM は計測スクリプト（setsid の先頭）へ TERM を送る。
-# STUB_DOCKER_LATE の start はコンテナが消されてから 1 秒後に 137 で戻り、start-exit を記録する。STUB_DOCKER_NOPSS は Pss 行なし
+# STUB_DOCKER_LATE の start はコンテナが消されてから 1 秒後に 137 で戻り、start-exit を記録する。STUB_DOCKER_NOPSS は Pss 行なし。
+# STUB_DOCKER_HANG の start はコンテナが消されても、場面が start-release を置くまで戻らない
 cat >"${stub}/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >>"${STUB_LOG}"
@@ -121,6 +122,10 @@ case "$1" in
     if [ "${STUB_DOCKER_LATE:-0}" = "${i}" ]; then
       while [ -e "${STUB_STATE}/docker-$3" ]; do sleep 0.05; done
       sleep 1; echo "docker start-exit ${i}" >>"${STUB_LOG}"; exit 137
+    fi
+    if [ "${STUB_DOCKER_HANG:-0}" = "${i}" ]; then
+      while [ -d "${STUB_STATE}" ] && [ ! -e "${STUB_STATE}/start-release" ]; do sleep 0.05; done
+      exit 137
     fi
     [ "${STUB_DOCKER_TERM:-0}" != "${i}" ] || kill -TERM "$(cut -d' ' -f6 "/proc/$$/stat")"
     [ "${STUB_DOCKER_OOM:-0}" != "${i}" ] || exit 137
@@ -392,6 +397,16 @@ if expect_rc 143 docker-term-late; then
   [ ! -e "${work}" ] || fail "docker-term-late: work-dir removed"
   pass docker-term-late
 fi
+
+# 4d3. docker start -a がコンテナを消しても期限までに戻らなければ、work-dir を残して知らせ、143 のまま終わる（#5667）
+run STUB_DOCKER_TERM=10 STUB_DOCKER_HANG=3 NPM_CI_COMPARE_CLI_TIMEOUT=5
+if expect_rc 143 docker-term-hang; then
+  has "${case_dir}/stderr" "code=cleanup_failed message=kept ${work}: docker start -a is still running" "docker-term-hang"
+  [ -e "${work}/dpids.kept" ] || fail "docker-term-hang: work-dir kept"
+  [ ! -e "${work}/docker-3.rc" ] || fail "docker-term-hang: start -a still waiting"
+  pass docker-term-hang
+fi
+: >"${case_dir}/start-release"
 
 # 4e. 採取役が期限までに終わらなければ、コンテナは回収し、work-dir を残して知らせる。終了コードは元の失敗のまま
 run STUB_FANDHE_START_FAIL=2 STUB_SAMPLER_HANG=fandhe NPM_CI_COMPARE_CLI_TIMEOUT=5

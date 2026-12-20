@@ -153,12 +153,13 @@ sampler_reap() {
 }
 # dpids_reap: 異常終了の後始末で、docker start -a を待つサブシェル（dpids）の終了を CLI_TIMEOUT 秒まで待つ。
 # サブシェルは start -a が戻った後に docker-<i>.rc を書くため、コンテナを消した後・work-dir を消す前に呼ぶ。
-# 期限を過ぎたら KILL する。相手は自分が起動して番号を控えた子だけで、待つまで番号は再利用されない
+# 期限を過ぎたら印 dpids.kept を置き、main_cleanup が <work-dir> を残す（常に 0）。サブシェルだけを止めても
+# 子の lim "${DEADLINE}" docker start -a は残って <work-dir> に書きうるため、止めに行かず lim の期限に任せる
 dpids_reap() {
   local end=$((SECONDS + CLI_TIMEOUT)) p
   for p in "${dpids[@]}"; do
     while jobs -rp | grep -x "${p}" >/dev/null; do
-      [ "${SECONDS}" -le "${end}" ] || { kill -KILL "${p}" 2>/dev/null || true; break; }
+      [ "${SECONDS}" -le "${end}" ] || { : >"${work}/dpids.kept"; return 0; }
       sleep 0.05
     done
     wait "${p}" 2>/dev/null || true
@@ -391,7 +392,7 @@ docker_reclaim() {
 }
 
 main_cleanup() {
-  local rc=$? failed=0 i
+  local rc=$? failed=0 kept=0 i
   trap - EXIT
   trap '' INT TERM
   [ ! -d "${work}" ] || : >"${work}/sampler.stop"
@@ -410,10 +411,15 @@ main_cleanup() {
     err_code cleanup_failed "kept ${work} (state root, cidfiles, markers) for manual cleanup"
     exit 4
   fi
+  if [ -e "${work}/dpids.kept" ]; then
+    err_code cleanup_failed "kept ${work}: docker start -a is still running (its own timeout ends it)"
+    kept=1
+  fi
   if [ -e "${work}/sampler.kept" ]; then
     err_code cleanup_failed "kept ${work}: the resource sampler is still running (its own timeout ends it)"
-    exit "${rc}"
+    kept=1
   fi
+  [ "${kept}" = 0 ] || exit "${rc}"
   rm -rf "${work}" || { err_code cleanup_failed "${work} may remain"; exit 4; }
   exit "${rc}"
 }

@@ -23,7 +23,8 @@
 # 使い方: npm_ci_compare.sh <cli-dir> <work-dir>（存在しない絶対パス） <out-dir>（result.json・summary.md）
 # 内部用: npm_ci_compare.sh --fandhe-all <work-dir> <回> <copy|overlay>（委譲スコープの中で 10 件を測る）
 # 終了コード: 0 成功 / 1 計測の失敗・止まったものあり / 2 使い方の誤り / 3 前提の欠如 / 4 後始末の失敗（143 は中断）
-# 後始末は fio_bind_compare.sh と同じ形（印のものだけ消し、確かめられなければ 4 で <work-dir> を残す）
+# 後始末は fio_bind_compare.sh と同じ形（印のものだけ消し、確かめられなければ 4 で <work-dir> を残す）。
+#   採取役だけが終わらないときは、終了コードを元のままにして <work-dir> を残す
 # 自己テスト: scripts/bench/npm_ci_compare_selftest.sh
 set -euo pipefail
 
@@ -114,6 +115,7 @@ print(json.dumps({"seconds": time.monotonic() - t0, "samples": len(mem), "pss_pe
     "pss_avg_kib": sum(mem) / len(mem), "cpu_seconds": sum(v - base.get(k, 0) for k, v in last.items()) / os.sysconf("SC_CLK_TCK")}))'
 # sampler_start <kind> <出力>: 裏で採取を始め、初回の採取（CPU の起点）を待つ。sampler_stop で止めて終了コードを確かめる。
 # 待ちは root 側の timeout が上限 + 15 秒で KILL して打ち切る（採取役が止まっても戻る）
+sampler_pid=""
 sampler_start() {
   local k
   rm -f "${work}/sampler.stop" "${work}/sampler.stop.ready"
@@ -127,7 +129,27 @@ sampler_start() {
   done
   die sampler_failed "resource sampler did not start (${k} checks)" 1
 }
-sampler_stop() { : >"${work}/sampler.stop"; wait "${sampler_pid}" || die sampler_failed "resource sampler failed" 1; }
+sampler_stop() {
+  local rc=0
+  : >"${work}/sampler.stop"
+  wait "${sampler_pid}" || rc=$?
+  sampler_pid=""
+  [ "${rc}" = 0 ] || die sampler_failed "resource sampler failed" 1
+}
+# sampler_reap: 異常終了の後始末で、停止の印を置いた後に採取役の終了を CLI_TIMEOUT 秒まで待つ（常に 0）。
+# 終わらなければ印 sampler.kept を置き、main_cleanup が <work-dir> を残す。採取役は root で動き、
+# 呼び出し元の権限では signal を送れないため止めに行かず、root 側の timeout に任せる
+sampler_reap() {
+  local end=$((SECONDS + CLI_TIMEOUT))
+  [ -n "${sampler_pid}" ] || return 0
+  # 相手が root だと kill -0 は生きていても失敗するため、ジョブの一覧で見る
+  while jobs -rp | grep -x "${sampler_pid}" >/dev/null; do
+    [ "${SECONDS}" -le "${end}" ] || { : >"${work}/sampler.kept"; return 0; }
+    sleep 0.05
+  done
+  wait "${sampler_pid}" || true
+  sampler_pid=""
+}
 
 # fandhe_gone <id>: state が NOT_FOUND（終了コード 3）なら 0。それ以外は state の出力を ${work}/reclaim.out に残す
 fandhe_gone() {
@@ -268,7 +290,7 @@ if [ "${1:-}" = --fandhe-all ]; then
   work="$2" cli="$2/bin/fandhe-container" root="$2/state"
   side_of "$4"
   # 後始末の間は INT・TERM を無視し、回収と確認を打ち切らせない
-  trap 'trap "" INT TERM; : >"${work}/sampler.stop"; f=0; for i in $(seq 1 "${COUNT}"); do fandhe_reclaim "${idp}-${i}" "${work}/${side}-${i}.owned" || f=1; done; [ "${f}" = 0 ] || exit 4' EXIT
+  trap 'trap "" INT TERM; : >"${work}/sampler.stop"; f=0; for i in $(seq 1 "${COUNT}"); do fandhe_reclaim "${idp}-${i}" "${work}/${side}-${i}.owned" || f=1; done; sampler_reap; [ "${f}" = 0 ] || exit 4' EXIT
   trap 'exit 143' INT TERM
   fandhe_all "$3"
   exit 0
@@ -363,6 +385,7 @@ main_cleanup() {
     fandhe_reclaim "npm-${i}" "${work}/fandhe-${i}.owned" || failed=1
     fandhe_reclaim "npmov-${i}" "${work}/overlay-${i}.owned" || failed=1
   done
+  sampler_reap
   if [ "${imported}" = 1 ] && ! lim "${CLI_TIMEOUT}" docker rmi "${image}" >/dev/null 2>&1; then
     err_code cleanup_failed "docker image ${image} may remain"
     failed=1
@@ -370,6 +393,10 @@ main_cleanup() {
   if [ "${failed}" = 1 ]; then
     err_code cleanup_failed "kept ${work} (state root, cidfiles, markers) for manual cleanup"
     exit 4
+  fi
+  if [ -e "${work}/sampler.kept" ]; then
+    err_code cleanup_failed "kept ${work}: the resource sampler is still running (its own timeout ends it)"
+    exit "${rc}"
   fi
   rm -rf "${work}" || { err_code cleanup_failed "${work} may remain"; exit 4; }
   exit "${rc}"

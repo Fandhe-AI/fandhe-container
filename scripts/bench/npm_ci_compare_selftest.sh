@@ -7,6 +7,7 @@
 # - state の失敗は表を出さずに 1・start の失敗は全部の start を待ってから回収する
 # - 非 0 の終了・Docker の失敗は表を出さずに 1・回収できないときの 4・前提の欠如（3）・使い方の誤り（2）
 # - Docker Engine・containerd・runc の版と storage driver を表と JSON に出し、欠ければ測らずに 3（#5529）
+# - 異常終了の後始末が採取役の終わりを待つこと・終わらなければ work-dir を残すこと（#5388）
 # - overlay の道（NPM_CI_COMPARE_ROOTFS=overlay / both）: 単一 ID でだけ受け、シードの digest で 10 件を
 #   --rootfs-overlay で create し、10 件の下位層が 1 つでなければ 1。表と JSON に測った道を出す
 # 実測は .github/workflows/bench-fio-docker.yml（dispatch）で行う。
@@ -53,7 +54,22 @@ ln -s "${tmp}/npmpkg/bin/npm-cli.js" "${stub}/npm"
 printf '#!/usr/bin/env bash\nprintf "\\tlibstub.so => %%s (0x0)\\n" %q\n' "${tmp}/libstub.so" >"${stub}/ldd"
 cat >"${stub}/python3" <<EOF
 #!/usr/bin/env bash
-case "\$*" in *syscall\(444*) echo 6 ;; *) exec "${real_python}" "\$@" ;; esac
+case "\$*" in *syscall\(444*) echo 6; exit ;; esac
+# 採取役（\$4 が docker / fandhe）: STUB_SAMPLER_SLOW は後始末の docker rmi が見えるまで（最長 2 秒）終わりを遅らせ、
+# STUB_SAMPLER_HANG は場面が sampler-release を置くまで終わらない
+case "\${4:-}" in
+  "\${STUB_SAMPLER_SLOW:-none}")
+    "${real_python}" "\$@"; rc=\$?
+    for _ in \$(seq 40); do ! grep -q '^docker rmi ' "\${STUB_LOG}" || break; sleep 0.05; done
+    echo "sampler-end" >>"\${STUB_LOG}"
+    exit "\${rc}"
+    ;;
+  "\${STUB_SAMPLER_HANG:-none}")
+    "${real_python}" "\$@"
+    while [ -d "\${STUB_STATE}" ] && [ ! -e "\${STUB_STATE}/sampler-release" ]; do sleep 0.05; done
+    ;;
+  *) exec "${real_python}" "\$@" ;;
+esac
 EOF
 printf '#!/usr/bin/env bash\ncase "$*" in *is-system-running*) echo running ;; *) exit 1 ;; esac\n' >"${stub}/systemctl"
 cat >"${stub}/sudo" <<'EOF'
@@ -61,14 +77,16 @@ cat >"${stub}/sudo" <<'EOF'
 [ "$1" != -n ] || shift
 exec "$@"
 EOF
-# mkproc <pid> <comm> <argv0> <ppid> <utime> <pss_kib>: 偽の /proc（NPM_CI_COMPARE_PROC_DIR）にプロセスを置く。<pss_kib> が - なら Pss 行なし
+# mkproc <pid> <comm> <argv0> <ppid> <utime> <pss_kib>: 偽の /proc（NPM_CI_COMPARE_PROC_DIR）にプロセスを置く。<pss_kib> が - なら Pss 行なし。
+# 採取役が書きかけを読まないよう、別の場所で作り切ってから rename で置く
 cat >"${stub}/mkproc" <<'EOF'
 #!/usr/bin/env bash
-d="${STUB_PROC}/$1"
-mkdir -p "${d}"
+d="${STUB_PROC}.new/$1"
+mkdir -p "${d}" "${STUB_PROC}"
 echo "$1 ($2) S $4 0 0 0 0 0 0 0 0 0 $5 0 0 0 0 0 0 0 $1" >"${d}/stat"
 printf '%s\0' "$3" >"${d}/cmdline"
 if [ "$6" = - ]; then : >"${d}/smaps_rollup"; else echo "Pss: $6 kB" >"${d}/smaps_rollup"; fi
+mv -T "${d}" "${STUB_PROC}/$1"
 EOF
 cat >"${stub}/systemd-run" <<'EOF'
 #!/usr/bin/env bash
@@ -76,7 +94,9 @@ while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 shift
 exec "$@"
 EOF
-# docker: create で ${STUB_STATE}/docker-<cid> を作り、rm -f で消す。番号 STUB_DOCKER_STALL の start は止まる。STUB_DOCKER_NOPSS は Pss 行なし
+# docker: create で ${STUB_STATE}/docker-<cid> を作り、rm -f で消す。番号 STUB_DOCKER_STALL の start は止まる。
+# STUB_DOCKER_STUBBORN は TERM を記録するだけで終わらない。STUB_DOCKER_TERM は計測スクリプト（setsid の先頭）へ TERM を送る。
+# STUB_DOCKER_NOPSS は Pss 行なし
 cat >"${stub}/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >>"${STUB_LOG}"
@@ -94,6 +114,11 @@ case "$1" in
     i="$((10#${3: -2}))"
     [ "${STUB_DOCKER_FAIL:-0}" != "${i}" ] || exit 1
     [ "${STUB_DOCKER_STALL:-0}" != "${i}" ] || exec sleep 30
+    if [ "${STUB_DOCKER_STUBBORN:-0}" = "${i}" ]; then
+      trap 'echo "docker term-ignored ${i}" >>"${STUB_LOG}"' TERM
+      while :; do sleep 0.2; done
+    fi
+    [ "${STUB_DOCKER_TERM:-0}" != "${i}" ] || kill -TERM "$(cut -d' ' -f6 "/proc/$$/stat")"
     [ "${STUB_DOCKER_OOM:-0}" != "${i}" ] || exit 137
     p=2048; [ "${STUB_DOCKER_NOPSS:-0}" != "${i}" ] || p=-
     mkproc $((300 + i)) node /node 101 50 "${p}"
@@ -206,6 +231,21 @@ all_reclaimed() {
   [ "$(find "${case_dir}" -maxdepth 1 -name 'docker-*' | wc -l)" = 0 ] || fail "$1: docker containers remain"
   [ ! -e "${work}" ] || fail "$1: work-dir removed"
 }
+# sampler_waited <名前>: 採取役が終わってから後始末の続き（docker rmi・work-dir の削除）へ進んだこと
+sampler_waited() {
+  [ "$(grep -n -m 1 '^sampler-end' "${log}" | cut -d: -f1)" -lt "$(grep -n -m 1 '^docker rmi ' "${log}" | cut -d: -f1)" ] ||
+    fail "$1: cleanup waits for the sampler"
+}
+
+# 0. mkproc は途中の形を見せない: どのコマンドの前でも、見えているプロセスには Pss 行がある（#5628）
+f0="${failures}"
+cat >"${tmp}/mkproc-trace" <<'EOF'
+trap '[ ! -e "${STUB_PROC}/9" ] || grep -qs "^Pss:" "${STUB_PROC}/9/smaps_rollup" || echo "${BASH_COMMAND}" >>"${STUB_PROC}.partial"' DEBUG
+EOF
+STUB_PROC="${tmp}/proc0" BASH_ENV="${tmp}/mkproc-trace" "${stub}/mkproc" 9 node /node 1 1 1
+grep -q '^Pss: 1 kB' "${tmp}/proc0/9/smaps_rollup" || fail "mkproc: process placed"
+[ ! -e "${tmp}/proc0.partial" ] || fail "mkproc: partial process visible"
+pass mkproc
 
 # 1. 正常: 3 回の中央値の表・JSON（10 件・止まった件数 0）・npm の引数・後始末。
 # 1 回あたり PSS のピークは Docker 1000+100+10*2048・fandhe 500+10*1024 KiB、CPU は 10*50・10*30 tick（基の 7 は増えない）
@@ -257,6 +297,16 @@ if expect_rc 1 docker-stall; then
     fail "docker-stall: docker rm -f before fandhe"
   all_reclaimed docker-stall
   pass docker-stall
+fi
+# 期限の TERM で終わらず KILL された 137 も止まった件数（期限前の 137 は docker-oom）
+run STUB_DOCKER_STUBBORN=3 NPM_CI_COMPARE_DEADLINE=2
+if expect_rc 1 docker-stall-kill; then
+  has "${log}" "docker term-ignored 3" "docker-stall-kill"
+  has "${case_dir}/stderr" "code=stalled" "docker-stall-kill"
+  jq -e '.docker.stalled == 1 and .docker.runs[0].outcomes[2] == "stalled"' "${out}/result.json" >/dev/null ||
+    fail "docker-stall-kill: json"
+  all_reclaimed docker-stall-kill
+  pass docker-stall-kill
 fi
 
 # 4. fandhe の npm ci が非 0 / Docker の start が失敗: 表も JSON も出さずに 1
@@ -311,15 +361,35 @@ if expect_rc 1 fandhe-state-fail; then
   pass fandhe-state-fail
 fi
 
-# 4c. start の失敗は全部の start を待ってから 1 で終わり、回収はその後
-run STUB_FANDHE_START_FAIL=2 STUB_FANDHE_START_SLOW=10
+# 4c. start の失敗は全部の start を待ってから 1 で終わり、回収はその後。採取役の終わりも待つ
+run STUB_FANDHE_START_FAIL=2 STUB_FANDHE_START_SLOW=10 STUB_SAMPLER_SLOW=fandhe
 if expect_rc 1 fandhe-start-fail; then
   has "${case_dir}/stderr" "code=start_failed message=fandhe start npm-2 failed" "fandhe-start-fail"
   [ "$(grep -n -m 1 '^fandhe start-done npm-10' "${log}" | cut -d: -f1)" -lt \
     "$(grep -n -m 1 '^fandhe .* delete npm-' "${log}" | cut -d: -f1)" ] || fail "fandhe-start-fail: reclaim after starts"
+  sampler_waited fandhe-start-fail
   all_reclaimed fandhe-start-fail
   pass fandhe-start-fail
 fi
+
+# 4d. Docker の計測中の中断は、採取役の終わりを待ってから work-dir を消し、143 のまま終わる
+run STUB_DOCKER_TERM=10 STUB_SAMPLER_SLOW=docker
+if expect_rc 143 docker-term; then
+  sampler_waited docker-term
+  [ ! -e "${work}" ] || fail "docker-term: work-dir removed"
+  pass docker-term
+fi
+
+# 4e. 採取役が期限までに終わらなければ、コンテナは回収し、work-dir を残して知らせる。終了コードは元の失敗のまま
+run STUB_FANDHE_START_FAIL=2 STUB_SAMPLER_HANG=fandhe NPM_CI_COMPARE_CLI_TIMEOUT=5
+if expect_rc 1 sampler-hang; then
+  has "${case_dir}/stderr" "code=start_failed message=fandhe start npm-2 failed" "sampler-hang"
+  has "${case_dir}/stderr" "code=cleanup_failed message=kept ${work}: the resource sampler is still running" "sampler-hang"
+  [ -e "${work}/sampler.kept" ] || fail "sampler-hang: work-dir kept"
+  [ "$(grep -c '^fandhe .* delete npm-' "${log}")" = 10 ] || fail "sampler-hang: fandhe delete x10"
+  pass sampler-hang
+fi
+: >"${case_dir}/sampler-release"
 
 # 5. 回収できない（delete の失敗）は 4 で、状態ルートと印を残す
 run STUB_FANDHE_DELETE_FAIL=1

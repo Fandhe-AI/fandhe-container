@@ -150,13 +150,14 @@ on:
         default: false
       repeat-os:
         description: >-
-          繰り返しのステップを回す OS（既定 all は 3 OS で、legs=all のときだけ受ける。ほかの legs では
-          ubuntu-latest か、legs で選んだ OS を指定する）。legs で選んでいない OS を指すと整合確認のステップが失敗にする。cfg で Windows が対象外の試験は
+          繰り返しのステップを回す OS（既定 all は 3 OS と arm64 の Linux で、legs=all のときだけ受ける。ほかの legs では
+          ubuntu-latest か、legs で選んだ OS を指定する。ubuntu-24.04-arm は legs=ubuntu+arm か all。#5643）。legs で選んでいない OS を指すと整合確認のステップが失敗にする。cfg で Windows が対象外の試験は
           Windows 以外を選ぶ（0 件実行で赤になるため。REPAIR-12・PLUG-12・#2768）。PR・push では存在しない
         type: choice
         options:
           - all
           - ubuntu-latest
+          - ubuntu-24.04-arm
           - macos-latest
           - windows-latest
         default: all
@@ -170,7 +171,8 @@ on:
         description: >-
           true にすると repeat-test-bin を委譲スコープ（systemd-run --user --scope -p Delegate=yes）の中で直接
           実行する（Linux 限定。cargo を cgroup に入れると失敗する production_launcher 等用。#2886）。繰り返しのステップは
-          Linux の leg だけで実行し、legs で選んだ macOS・Windows の leg は通常どおり回る（#3571）
+          x86_64 の ubuntu の leg だけ（repeat-os=ubuntu-24.04-arm のときは arm64 の leg だけ。#5643）で実行し、
+          ほかの leg は通常どおり回る（#3571）
         type: boolean
         default: false
       repeat-env:
@@ -185,8 +187,8 @@ on:
           ステップがスクリプト既定の 120 秒、repeat-user-scope=true のステップが 600 秒（production_launcher は
           1 回に CI 上で最大 10 分の予算を使うため。#2886）。通常のステップは 30 分、委譲スコープのステップは
           55 分で打ち切られる（ジョブ上限は repeat-user-scope の dispatch の ubuntu が 90 分。ステップの開始は
-          ジョブ開始から約 20〜25 分。#3528）ため、遅い試験は repeat-count × 1 回の所要秒がビルド秒を除く
-          その範囲に収まるよう repeat-count を分けて dispatch する
+          ジョブ開始から約 20〜25 分。#3528。repeat-os=ubuntu-24.04-arm では委譲スコープのステップは 45 分。#5643）ため、
+          遅い試験は repeat-count × 1 回の所要秒がビルド秒を除くその範囲に収まるよう repeat-count を分けて dispatch する
         type: string
         default: ''
       repeat-parallel:
@@ -204,13 +206,16 @@ on:
         type: string
         default: ''
       repeat-count:
-        description: 繰り返し回数（1〜1000）
+        description: >-
+          繰り返し回数（1〜1000）。arm64 の委譲スコープの目安は、1 回 約 34 秒の production_binary_exec_real で 70 回まで
+          （45 分に収まる回数。#5643）。Docker Hub から pull する試験は 1 回ごとに匿名 pull の残量（runner の IP ごとに
+          6 時間で 100）を減らし、繰り返しの後の通常のステップにも 4 回分が要る
         type: string
         default: '300'
       legs:
         description: >-
           回す OS（2026-12-09 のオーナー判断。手動実行で全 OS を毎回回さない）。x86_64 の ubuntu は常に含む
-          （繰り返し入力の整合確認・scope-hang-probe・委譲スコープの繰り返しは x86_64 の ubuntu の leg だけにあるため）。
+          （繰り返し入力の整合確認・scope-hang-probe と、既定の委譲スコープの繰り返しは x86_64 の ubuntu の leg にあるため）。
           ubuntu = x86_64 の ubuntu だけ / ubuntu+arm = arm64 の Linux も（rust-ci の arm64 の要素も回る）/
           ubuntu+macos・ubuntu+windows = その OS も / all = 3 OS と arm64 の Linux（release 前の 3 OS 確認はこれ）。
           repeat-os との違い: legs は matrix の leg（ジョブと check-run）を選び、repeat-os は選んだ leg のうち
@@ -440,9 +445,9 @@ jobs:
   #   タイムアウトつきの結合試験、スクリプトの自己テスト、AppArmor の緩和以降の
   #   実機前提の `--ignored` のステップ。条件は `runner.os == 'Linux'`。#4892）を回し、aarch64 の
   #   実行時の正しさ（syscall 番号・seccomp の arch・構造体の配置）を確かめる。結果がアーキテクチャに依らない依存監査
-  #   （cargo-deny・cargo-about）・繰り返し入力の整合確認・委譲スコープのハングプローブ（`scope-hang-probe`）・
-  #   委譲スコープでの試験の繰り返しは
-  #   `matrix.os == 'ubuntu-latest'` で x86_64 の ubuntu だけに残す。macOS・Windows と同じく main・dispatch だけで出る
+  #   （cargo-deny・cargo-about）・繰り返し入力の整合確認・委譲スコープのハングプローブ（`scope-hang-probe`）は
+  #   `matrix.os == 'ubuntu-latest'` で x86_64 の ubuntu だけに残す。委譲スコープでの試験の繰り返しは、dispatch で
+  #   repeat-os=ubuntu-24.04-arm を選んだときだけ arm64 の leg で回す（#5643）。macOS・Windows と同じく main・dispatch だけで出る
   #   check-run で、必須チェックに登録しない。arm64 の `--all-features` の clippy・test は x86_64 と同じく
   #   rust-ci（arm64 の要素は main・dispatch のみ）が担う（ci.md「arm64 の `--all-features` の分離」）
   # PR で見落とすのは macOS・Windows 固有の実行時の誤り（テストの失敗・BSD / Git Bash のツール差）で、
@@ -667,7 +672,10 @@ jobs:
     # workflow_dispatch 以外で null になり `null != 'none'` が真になるため、github.event_name で先に絞る。
     # 代償: ubuntu の最後の container_grpc のステップ（開始は約 21〜25 分、試験の watchdog 各 900 秒、
     # 補助の期限 1860 秒）がハングすると、watchdog・補助より先にジョブの上限で取り消される
-    # arm64 の Linux の leg（ubuntu-24.04-arm。#4807）は `matrix.os == 'ubuntu-latest'` に当たらないため 60 分になる
+    # arm64 の Linux の leg（ubuntu-24.04-arm。#4807）は `matrix.os == 'ubuntu-latest'` に当たらないため 60 分になる。
+    # 例外は workflow_dispatch で repeat-os=ubuntu-24.04-arm を選んだときの 90 分（#5643）。委譲スコープの繰り返しは
+    # ジョブ開始から約 32〜34 分後に始まり、後続が約 5 分（2026-12-20 の main の run 3 件）かかるため。
+    # 守る関係: ステップ上限 45 分 <= ジョブ上限 90 分 - 開始 約 34 分 - 後続 約 5 分 - 余裕 約 6 分
     # x86_64 の ubuntu を部分に分けた leg（pull_request・push。2026-12-01）も上の ubuntu の 35 分のまま。各部分は
     # 分ける前の 1 本より短く（実測は ci.md「x86_64 の ubuntu の leg の分割」）、上の開始時刻の値は分けない 1 本
     # （workflow_dispatch）の前提
@@ -677,6 +685,9 @@ jobs:
     timeout-minutes: >-
       ${{ matrix.os == 'ubuntu-latest'
       && github.event_name == 'workflow_dispatch' && inputs.repeat-user-scope
+      && 90
+      || matrix.os == 'ubuntu-24.04-arm'
+      && github.event_name == 'workflow_dispatch' && inputs.repeat-os == 'ubuntu-24.04-arm'
       && 90
       || (matrix.os == 'ubuntu-latest'
       && !(github.event_name == 'workflow_dispatch'
@@ -849,9 +860,9 @@ jobs:
       # 入力は env 経由で渡し、run 内で式を展開しない（スクリプトインジェクション対策）。既存ジョブのステップ
       # repeat-os で OS を 1 つに選べる（既定 all）。repeat-linux-only=true と Linux 以外の repeat-os の組は
       # どの leg でも何も走らず緑になるため、直前のステップで矛盾を検出して失敗させる（#2768）。
-      # repeat-os が入力 legs で選んでいない OS（macos-latest・windows-latest）を指す組も、その OS の leg が無く
+      # repeat-os が入力 legs で選んでいない OS（macos-latest・windows-latest・ubuntu-24.04-arm）を指す組も、その OS の leg が無く
       # 何も走らず緑になるため失敗にする（2026-12-09。legs は x86_64 の ubuntu を常に含むので ubuntu-latest は常に有効）。
-      # repeat-os=all（3 OS）は legs=all のときだけ受け、ほかの legs では黙って ubuntu だけに狭めず失敗にする
+      # repeat-os=all（3 OS と arm64 の Linux）は legs=all のときだけ受け、ほかの legs では黙って ubuntu だけに狭めず失敗にする
       # （Linux 限定の repeat-linux-only・repeat-user-scope の repeat-os=all は Linux の leg だけで回るため受ける）。
       - name: 繰り返し入力の整合確認（workflow_dispatch のみ）
         if: >-
@@ -884,7 +895,8 @@ jobs:
             echo "::error::repeat-parallel=true cannot be combined with repeat-user-scope" >&2
             exit 1
           fi
-          if [ -n "${LINUX_ONLY}" ] && [ "${REPEAT_OS}" != "all" ] && [ "${REPEAT_OS}" != "ubuntu-latest" ]; then
+          if [ -n "${LINUX_ONLY}" ] && [ "${REPEAT_OS}" != "all" ] && [ "${REPEAT_OS}" != "ubuntu-latest" ] &&
+            [ "${REPEAT_OS}" != "ubuntu-24.04-arm" ]; then
             echo "::error::repeat-linux-only=true conflicts with repeat-os=${REPEAT_OS} (nothing would run)" >&2
             exit 1
           fi
@@ -900,7 +912,8 @@ jobs:
             echo "::error::repeat-user-scope=true requires repeat-test-bin (nothing would run)" >&2
             exit 1
           fi
-          if [ -n "${USER_SCOPE}" ] && [ "${REPEAT_OS}" != "all" ] && [ "${REPEAT_OS}" != "ubuntu-latest" ]; then
+          if [ -n "${USER_SCOPE}" ] && [ "${REPEAT_OS}" != "all" ] && [ "${REPEAT_OS}" != "ubuntu-latest" ] &&
+            [ "${REPEAT_OS}" != "ubuntu-24.04-arm" ]; then
             echo "::error::repeat-user-scope=true conflicts with repeat-os=${REPEAT_OS} (Linux only)" >&2
             exit 1
           fi
@@ -2347,16 +2360,19 @@ jobs:
       # （通常の「指定した試験の繰り返し」ステップはそれより前にあり、repeat-user-scope のときは飛ばす）。Linux 限定。
       # 入力は env 経由（run 内で式を展開しない）。新しいジョブ・check-run は追加しない。
       # 上限 55 分を保つ理由（#3528）: ジョブ上限 90 分 - この位置までの最大経過 約 25 分 - 後続と余裕 約 10 分。
+      # arm64 の leg は repeat-os=ubuntu-24.04-arm を選んだときだけ回し（all は x86_64 のまま）、上限は 45 分（#5643。
+      # 根拠はジョブ上限の式のコメント）。Docker Hub の残量は、入力の試験が pull するか・1 回に何度 pull するかを
+      # ここからは判定できないため、回数に合わせた確認をしない（pull する試験は自身が 429 を固定行で報告する）。
       # この位置を前へ動かす・後ろに重いステップを足すと関係が変わるため、ジョブ上限の式と合わせて見直す。
       - name: 委譲スコープでの試験の繰り返し（workflow_dispatch のみ。#2886）
         if: >-
           github.event_name == 'workflow_dispatch' &&
           inputs.repeat-user-scope &&
           inputs.repeat-test-bin != '' &&
-          matrix.os == 'ubuntu-latest' && env.HANG_PROBE != 'true' &&
-          (inputs.repeat-os == 'all' || inputs.repeat-os == matrix.os)
+          runner.os == 'Linux' && env.HANG_PROBE != 'true' &&
+          (inputs.repeat-os == matrix.os || inputs.repeat-os == 'all' && matrix.os == 'ubuntu-latest')
         shell: bash
-        timeout-minutes: 55
+        timeout-minutes: ${{ matrix.os == 'ubuntu-24.04-arm' && 45 || 55 }}
         env:
           PACKAGE: ${{ inputs.repeat-package }}
           TEST_BIN: ${{ inputs.repeat-test-bin }}

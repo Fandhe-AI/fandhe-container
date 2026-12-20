@@ -164,7 +164,7 @@ const O_NOCTTY: i32 = 0o400;
 const O_APPEND: i32 = 0o2000;
 const O_CLOEXEC: i32 = 0o2000000;
 const O_PATH: i32 = 0o10000000;
-/// CRI ログを新規に作るときの権限（umask で更に落ちる）。
+/// CRI ログを新規に作るときの権限（umask で更に落ちる。固定しない理由は `logs::cri::open_log_file` の doc。#5615）。
 const LOG_CREATE_MODE: u32 = 0o640;
 
 /// `dir` の直下の 1 要素の名前を NUL 終端へ直す（`/`・NUL・`.`・`..`・空は `InvalidInput`。親の再解決を許さない）。

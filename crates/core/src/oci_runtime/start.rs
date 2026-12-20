@@ -590,6 +590,12 @@ fn claim_inner(
 }
 
 /// [`claim_inner`] の本体。`pin_swap` は試験専用の差し込み（本番は常に `None`。#2623）。
+///
+/// 残る隙（OCI-2・SEC-1）: `config.json` の読み取り・rootfs の固定・所有ロックは、bundle を別々に `/` から辿る。
+/// - 照合するのは overlay の rootfs と層だけで、config とロックが固定した rootfs と同じ bundle のものかは確かめない
+/// - 間に bundle が別のディレクトリへ替わると、旧い config で新しい rootfs を起動するか、新しい bundle をロックする
+/// - 起こせるのは bundle か祖先を差し替えられる者だけ。`config.json` ごと差し替えられる者なので、新たな能力には
+///   ならない（[`BundleLock`] の「前提（信頼境界）」）
 fn claim_inner_with_swap(
     store: &dyn StateStore,
     launcher: &dyn ProcessLauncher,

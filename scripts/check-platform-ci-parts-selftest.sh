@@ -239,6 +239,15 @@ done <<'EOT'
 0 windows-latest ubuntu+windows - -
 1 windows-latest ubuntu+arm - -
 0 macos-latest bogus - -
+0 ubuntu-24.04-arm ubuntu+arm - -
+0 ubuntu-24.04-arm all - 1
+0 ubuntu-24.04-arm ubuntu+arm - 1
+0 ubuntu-24.04-arm ubuntu+arm 1 -
+1 ubuntu-24.04-arm ubuntu - 1
+1 ubuntu-24.04-arm ubuntu - -
+1 ubuntu-24.04-arm ubuntu+macos 1 -
+1 ubuntu-24.04-arm ubuntu+windows - 1
+1 macos-latest ubuntu+arm - -
 EOT
 got=0
 env -u LEGS REPEAT_OS=all "${repeat_legs}" >/dev/null 2>&1 || got=$?

@@ -2,7 +2,7 @@
 //!
 //! # 役割と呼び出し文脈
 //!
-//! SUP-6 の exec は「pid1 の namespace へ `setns` → コンテナの cgroup へ join → seccomp / Landlock 再適用 →
+//! SUP-6 の exec は「コンテナの cgroup へ join → pid1 の namespace へ `setns` → seccomp / Landlock 再適用 →
 //! コマンド実行」。本モジュールは cgroup join を担い、`fandhe-container-supervisor` の `exec`
 //! （`prepare_cgroup_join` / `join_cgroup`）が薄く配線する。#503 の exec 専用プロセスと TASK-161
 //! （healthcheck）が共用する想定。fd 操作の実体は `crate::cgroups::exec_join`（`unsafe` なし）。
@@ -11,8 +11,10 @@
 //!
 //! - 二段階 API: [`prepare_cgroup_join`] は **`join_namespaces` の前** に呼び、ホスト側の cgroup 関連 fd
 //!   （`cgroup.procs` の書き込み fd・自プロセスの所属確認用の `/proc/self/cgroup`）を確保する。
-//!   [`join_cgroup`] は準備の後ならいつでも呼べる（supervisor の `run_command` は `setns` の後・制限の再適用の前に呼ぶ）。
-//!   参加は fd 相対で完結するため、`setns(CLONE_NEWNS)` の後でも成立する
+//!   [`join_cgroup`] は準備の後・**`join_namespaces` の前** に呼ぶ（supervisor の `run_command` が固定する）。
+//!   コンテナの cgroup は delete が空を確かめてから消す。mount namespace に先に入ると、cgroup に載る前の worker を
+//!   delete が見落とし、使用中の overlay の upper を消しうる（OCI-2・SEC-1）。cgroup が先に消えていれば参加は
+//!   `FailedPrecondition` で、namespace に入らない
 //! - 公開入口は検証済みの [`Pid1Target`] だけを受ける。期待 cgroup パスは `Pid1Target::open` が記録の型
 //!   （`ContainerId`・`CgroupPlacement`）から組み立てたものを使い、文字列で受ける入口は無い（SEC-1）
 //! - **開いた cgroup と検証済み pid1 の結び付け（SEC-1）**: 開いたディレクトリの `cgroup.procs` に対象 pid が
@@ -61,11 +63,10 @@
 //!   delete 前に回収され、PID namespace が異なる呼び出し元どうしで判定がずれても、最悪は並行する exec が
 //!   fail-closed で倒れるだけで分離は破れない
 //!
-//! # 未実装（REPAIR-3）
+//! # ほかの段の置き場所
 //!
-//! user namespace 参加（対象が呼び出し側と別の user namespace にいれば `Pid1Target::open` が拒否する）。
-//! 制限の再適用は `exec/reapply.rs`（#502・#503）、fork・`close_range`・`execveat` は `exec/exec_command.rs`
-//! （#503）で実装済み。
+//! user namespace を含む参加は `exec/setns.rs`、制限の再適用は `exec/reapply.rs`、
+//! fork・`close_range`・`execveat` は `exec/exec_command.rs` にある。
 
 use std::num::NonZeroU32;
 use std::os::fd::AsFd as _;

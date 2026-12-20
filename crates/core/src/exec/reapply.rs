@@ -3,7 +3,7 @@
 //!
 //! # 役割と呼び出し文脈
 //!
-//! SUP-6 の exec は「pid1 の namespace へ `setns` → cgroup join → 制限の再適用 → コマンド実行」。
+//! SUP-6 の exec は「cgroup join → pid1 の namespace へ `setns` → 制限の再適用 → コマンド実行」。
 //! `setns` と cgroup join だけを済ませたプロセスは、コンテナ本体（launch 経路のステージ列
 //! `Rlimits → CapabilityDrop → NoNewPrivs → Landlock → Seccomp`。`exec/stages.rs`）より弱い制限で動いてしまう。
 //! 本モジュールは 3 段目の再適用を担い、`fandhe-container-supervisor` の `exec`（`prepare_restrictions` /
@@ -19,12 +19,11 @@
 //!   [`reapply_restrictions`] の内部は「準備したプロセスの確認 → 参加後の user namespace・mount namespace・子が入る PID namespace・所属 cgroup が準備時の対象のもの
 //!   であることの照合 → 参加後の `/` の照合 → 適用」の順で、確認・照合で拒否したときは何も適用していない
 //! - 全体の順序（exec 専用プロセス内。supervisor の `run_command` が固定する）: `identify_pid1` →
-//!   `prepare_cgroup_join` → [`prepare_exec_restrictions`] → `join_namespaces` → `join_cgroup` →
+//!   `prepare_cgroup_join` → [`prepare_exec_restrictions`] → `join_cgroup` → `join_namespaces` →
 //!   [`reapply_restrictions`] → [`ExecRestrictionReport::into_complete`] → `spawn_exec_command`（fork →
 //!   `close_range` → execve）。制限は fork / execve を越えて継承されるため「適用 → fork → execve」の順にする。
-//!   namespace 参加を cgroup 参加より先に置くのは launch 経路と同じ相対順である（launch は namespace 分離と
-//!   `pivot_root` の後にステージ列の先頭で cgroup へ参加する。pivot 前の hook がある起動では hook の直前。`StageKind::ORDER`）。cgroup 参加は事前に開いた
-//!   fd だけで完結するため `setns` の後でも成立し、どちらも制限の適用より前に終わる
+//!   cgroup 参加を namespace 参加より先に置く理由は `exec/cgroup_join.rs` のモジュール doc（delete との順序。OCI-2）。
+//!   どちらも制限の適用より前に終わる
 //! - 内部の適用順は rlimit → capability 削減 → `PR_SET_NO_NEW_PRIVS` → Landlock → seccomp で固定
 //!   （`StageKind::ORDER` の相対順と同じ。rlimit は capability 削減の後だと hard の引き上げができず、seccomp の
 //!   後だと `prlimit64` を許す必要が生じるため前に置く）。最初の失敗で打ち切り、後続は呼ばない。エラーの

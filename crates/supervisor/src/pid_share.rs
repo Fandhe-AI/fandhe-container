@@ -29,7 +29,9 @@ pub(crate) const KILL_ALL_LIMIT: std::time::Duration = std::time::Duration::from
 
 /// 記録した配置のコンテナ cgroup を kill-all し、結果を構造化ログに 1 行出す（失敗も `Err` で返す）。
 ///
-/// 配置が無い（cgroup を作っていない）ときは何もせず `no_cgroup` を出して `Ok`。
+/// 配置が無いときは何もせず `no_cgroup` を出して `Ok`。本番の起動からは届かない: start は launch の前に配置を記録し、
+/// 記録か cgroup の作成に失敗すれば launch しない（`start_entry` の `prepare_cgroup`）。記録の更新も配置を引き継ぐ。
+/// よって pod の pid namespace を共有するコンテナの delete は、必ず cgroup の空を確かめる（OCI-2・CRI-2）。
 ///
 /// 失敗（期限切れ・権限不足等）の扱い: 終了の記録は続けるが、監視ループは `MonitorOutcome::ExitedProcessesRemain` を
 /// 返し、再起動ループは再 launch しない（旧い世代の子孫が残った cgroup に新しい init を起動しない。fail-closed）。

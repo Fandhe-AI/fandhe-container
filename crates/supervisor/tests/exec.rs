@@ -908,8 +908,8 @@ mod linux {
             prepare_restrictions(&proof, &a).expect("prepare restrictions for A");
         let b = identify_pid1(&record_b).expect("identify B");
         let cgroup_b = prepare_cgroup_join(&b).expect("prepare cgroup join for B");
-        enter_namespaces(&b).expect("join B");
         join_cgroup(cgroup_b).expect("join B's cgroup");
+        enter_namespaces(&b).expect("join B");
         let err = reapply_restrictions(restrictions_for_a).expect_err("A's restrictions on B");
         assert_eq!(
             err.message(),

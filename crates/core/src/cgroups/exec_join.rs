@@ -15,7 +15,8 @@
 //!   を採用しない。不一致は `PermissionDenied`）
 //! - 参加は自プロセスの TGID（`cgroup.procs` はスレッドグループ全体を移す）を 1 回の `write_all` で書く。
 //!   カーネルは書き手の PID namespace で解決する。`setns(CLONE_NEWPID)` は以後の子にだけ効き自分の PID namespace
-//!   は変わらないため、参加は `setns` の前後どちらでも自分を指す
+//!   は変わらないため、参加は `setns` の前後どちらでも自分を指す。
+//!   順は `setns` の前に固定する（delete との順序。理由は `exec/cgroup_join.rs` のモジュール doc。OCI-2）
 //! - 検証失敗時の自プロセスの所属は不定。巻き戻しはせず、呼び出し側（exec
 //!   専用プロセス）は続行せず終了する（fail-closed）
 //! - 前提: cgroup v2 の移動は、移動元と移動先の共通祖先の `cgroup.procs` への書き込み権を要する。exec
@@ -187,7 +188,7 @@ impl ExecJoinFds {
         // `File::from` の一時値は文末で drop され、書き込み fd はここで閉じる。
         File::from(procs_w)
             .write_all(pid.to_string().as_bytes())
-            .map_err(|e| io_error(step, "cgroup.procs", &e))?;
+            .map_err(|e| join_write_error(&e))?;
         verify_joined(
             pid,
             &read_iface(step, dir.as_fd(), "cgroup.procs", PROCS_LIMIT)?,
@@ -207,6 +208,17 @@ impl ExecJoinFds {
             .map_err(|_| CgroupError::precondition(step, "kernel response is not valid UTF-8"))?;
         Ok((pid, text))
     }
+}
+
+/// `cgroup.procs` への参加の書き込みの失敗を写す。
+///
+/// `ENODEV` は準備の後に cgroup が消えた（コンテナが終わり delete が `rmdir` した）ことを表し、`FailedPrecondition`。
+fn join_write_error(err: &std::io::Error) -> CgroupError {
+    let step = CgroupStep::JoinContainer;
+    if err.raw_os_error() == Some(super::io_max::ENODEV) {
+        return CgroupError::precondition(step, "the container cgroup was removed");
+    }
+    io_error(step, "cgroup.procs", err)
 }
 
 #[cfg(test)]
@@ -307,6 +319,18 @@ mod tests {
         let err = fds.join().unwrap_err();
         assert_eq!(err.code, ErrorCode::FailedPrecondition);
         assert_eq!(err.step, CgroupStep::JoinContainer);
+    }
+
+    /// SUP-6・OCI-2: 参加の前に cgroup が消えた（`ENODEV`）ときだけ `FailedPrecondition` に写し、ほかの errno は変えない。
+    #[test]
+    fn sup6_5624_join_to_removed_cgroup_is_failed_precondition() {
+        let gone = join_write_error(&std::io::Error::from_raw_os_error(
+            super::super::io_max::ENODEV,
+        ));
+        assert_eq!(gone.code, ErrorCode::FailedPrecondition);
+        assert_eq!(gone.step, CgroupStep::JoinContainer);
+        let denied = join_write_error(&std::io::Error::from_raw_os_error(13));
+        assert_eq!(denied.code, ErrorCode::PermissionDenied);
     }
 
     /// SUP-6・TASK-163.2: `cgroup.procs` が無いディレクトリは `NotFound`（段は `JoinContainer`）。

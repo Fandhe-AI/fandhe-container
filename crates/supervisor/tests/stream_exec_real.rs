@@ -20,6 +20,8 @@
 //! - `requester_killed`（要求元の異常終了。SUP-6・SEC-1・REPAIR-5・#4167）: 要求元を SIGKILL すると helper が 2 秒以内に終わる
 //! - `name`（SUP-6・CRI-6・SEC-1・#5215）: 名前の argv[0] `probe` はコンテナの `PATH=/` で `/probe` に解決される。ホストの
 //!   `PATH` にだけある `true` と、rootfs の `/esc`（ホストの実行ファイルを指す symlink）は `NotStarted`（`open_entrypoint`・`NotFound`）
+//! - `cgroup_first`（SUP-6・OCI-2・SEC-1・#5624）: worker はコンテナの cgroup に入ってから mount namespace へ入る
+//! - `cgroup_removed`（同上）: 参加の準備の後に cgroup が消えていれば、参加は `FailedPrecondition` で失敗する
 //! - `orphan`: supervisor（制御サーバー）が居ない状態では pidfd を受けられず `Failed(Unavailable)`。記録 pid からの縮退はしない。
 //!
 //! # 必要環境
@@ -156,7 +158,7 @@ mod linux {
     use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
     use fandhe_container_core::cgroups::CgroupLimitPlan;
     use fandhe_container_core::exec::{
-        ChildSubreaper, ContainerChild, ExecChildStep, IsolationPrivilege,
+        ChildSubreaper, ContainerChild, ExecCgroupJoin, ExecChildStep, IsolationPrivilege,
     };
     use fandhe_container_core::injected_files::InjectedFileSet;
     use fandhe_container_core::observability::OpRecorder;
@@ -177,6 +179,7 @@ mod linux {
     use fandhe_container_supervisor::control::{
         ExecCgroupReclaimer, ExecGuardLimits, ExecGuardPool, StoreExecReclaimer,
     };
+    use fandhe_container_supervisor::exec::{identify_pid1, join_cgroup, prepare_cgroup_join};
     use fandhe_container_supervisor::stream_exec::channel::{
         ChannelError, HelperMessage, StdioSend, recv_from_helper, send_signal, send_stdio_handover,
     };
@@ -576,13 +579,17 @@ mod linux {
 
         // 後始末は成否に関わらず行う（panic でも cgroup・一時領域を残さない）。
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            verify(&store, &recorder, &id, &launcher, &hostdata, &state_root);
+            verify(&store, &recorder, &id, &launcher, &hostdata, &state_root)
         }));
         let removed = delegated.remove_child(&container_cgroup);
-        if let Err(p) = result {
-            std::panic::resume_unwind(p);
-        }
+        let prepared = result.unwrap_or_else(|p| std::panic::resume_unwind(p));
         removed.expect("remove container cgroup");
+        // cgroup_removed: 参加の準備の後に cgroup が消えたら、参加は失敗する（worker は namespace に入らず終わる）。
+        let err = join_cgroup(prepared).expect_err("the container cgroup is gone");
+        assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{err:?}");
+        println!(
+            "stream_exec_real: scenario=cgroup_removed joining the removed container cgroup was refused with FailedPrecondition"
+        );
         drop(work);
     }
 
@@ -805,7 +812,7 @@ mod linux {
         launcher: &Arc<dyn ProcessLauncher>,
         hostdata: &Path,
         state_root: &Path,
-    ) {
+    ) -> ExecCgroupJoin {
         wait_single_thread();
         let started = start(
             &**store,
@@ -817,7 +824,11 @@ mod linux {
         .unwrap_or_else(|e| panic!("start failed: {:?} {}", e.code(), e.message()));
         let pid = started.process().pid();
         assert_eq!(started.record().status().state(), ContainerState::Running);
-        let (_record, process) = started.into_parts();
+        let (record, process) = started.into_parts();
+        // コンテナが動いている間に参加の準備だけを済ませ、cgroup が消えた後の参加（`cgroup_removed`）に使う。
+        let prepared = identify_pid1(&record)
+            .and_then(|target| prepare_cgroup_join(&target))
+            .expect("prepare the cgroup join");
 
         // supervisor 役: 制御チャネルのサーバーとガードを、起動後（単一スレッドの launch の後）に立てる。
         let slot = SignalSlot::new();
@@ -872,6 +883,7 @@ mod linux {
             "/proc/{} must disappear after terminate",
             pid.get()
         );
+        prepared
     }
 
     /// `/proc/<pid>/stat` の (状態, 開始時刻)。comm に `)` が入りうるため最後の `)` 以降を読む。外部入力なので失敗は `None`。
@@ -1614,6 +1626,63 @@ mod linux {
         );
     }
 
+    /// drop で必ず解凍する（失敗時もコンテナを止めたままにしない）。
+    struct Frozen(PathBuf);
+
+    impl Drop for Frozen {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "0");
+        }
+    }
+
+    /// cgroup_first: exec の worker は、コンテナの cgroup に入った時点でまだ mount namespace に入っていない
+    /// （SUP-6・OCI-2・SEC-1・#5624。順が逆だと、delete の空の確認が mount namespace に居る worker を見落とす）。
+    ///
+    /// 凍結した cgroup に入った worker はその場で止まるので、参加の直後の状態を待ち時間に頼らず観測できる。
+    fn cgroup_first(ctx: &Ctx) {
+        let cgroup = std::fs::read_to_string(format!("/proc/{}/cgroup", ctx.pid))
+            .expect("read the container cgroup path");
+        let rel = cgroup
+            .lines()
+            .find_map(|l| l.strip_prefix("0::/"))
+            .expect("cgroup v2 line");
+        let dir = Path::new("/sys/fs/cgroup").join(rel);
+        let procs = || -> Vec<u32> {
+            std::fs::read_to_string(dir.join("cgroup.procs"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.parse().ok())
+                .collect()
+        };
+        let before = procs();
+        assert!(before.contains(&ctx.pid.get()), "{before:?}");
+
+        let frozen = Frozen(dir.join("cgroup.freeze"));
+        std::fs::write(&frozen.0, "1").expect("freeze the container cgroup");
+        let sp = spawn_exec(ctx, "echo", None, 60_000, HelperStderr::Inherit);
+        let joined = || procs().into_iter().find(|p| !before.contains(p));
+        assert!(
+            eventually(|| joined().is_some()),
+            "the exec worker must join the container cgroup"
+        );
+        let worker = joined().expect("the frozen worker stays in the cgroup");
+        // worker は non-dumpable で `ns/mnt` を読めない。mount namespace へは user namespace に入ってからしか
+        // 参加できず、入ると全 capability を得るので、`CapEff` が 0 なら、どちらにも入っていない。
+        assert_eq!(
+            status_field(&format!("/proc/{worker}/status"), "CapEff:").as_deref(),
+            Some("0000000000000000"),
+            "the worker must join the cgroup before the container namespaces"
+        );
+        drop(frozen);
+
+        let f = finish(sp);
+        assert_eq!(f.outcome, StreamExecOutcome::Exited(0));
+        assert_eq!(f.stdout, b"se-stdout-line\n".to_vec());
+        println!(
+            "stream_exec_real: scenario=cgroup_first the worker joined the container cgroup before the mount namespace"
+        );
+    }
+
     fn scenarios(ctx: &Ctx, hostdata: &Path, server: ControlServer, listener: ControlListener) {
         // echo: stdout と stderr が別々の fd で返る。
         let sp = spawn_exec(ctx, "echo", None, 20_000, HelperStderr::Inherit);
@@ -1702,6 +1771,8 @@ mod linux {
         signal_term(ctx, hostdata);
 
         requester_killed(ctx, hostdata);
+
+        cgroup_first(ctx);
 
         // orphan: supervisor が居ない（制御サーバーも listener も無い）なら pidfd を受けられず、縮退せず失敗する。
         drop(server);

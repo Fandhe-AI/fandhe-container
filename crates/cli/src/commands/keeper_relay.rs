@@ -1009,7 +1009,10 @@ impl Keeper {
     /// 1 要求を中継し、照合済みの状態を返す（`NotSent` だけ 1 回やり直す。[`relay_with_retry`]）。
     /// 最後の試行で保持役・plugin が失敗を答えたら [`Failed::Replied`]、結果が不明か応答が合わなければ
     /// [`Failed::Unsure`]、ほかの失敗は [`Failed::Relay`]。
-    /// `Spawn::No` の通信の `NOT_FOUND`（保持役の socket が無い）は、コンテナの不在と読ませないよう `UNAVAILABLE`。
+    /// 中継の接続の `NOT_FOUND`（保持役の socket が無い。`Spawn::Yes` の起動の確認の後に消えた場合を含む）は、
+    /// コンテナの不在と読ませないよう `UNAVAILABLE`（[`keeper_gone`]）。次の 2 つの `NOT_FOUND` は読み替えない:
+    /// - 起動の確認の失敗: 起動した保持役が終了コード 3 で終わった（文言が保持役の終了を示す）
+    /// - plugin の答え: コンテナが無い（[`Failed::Replied`]。delete の片付けへ進む判定に使う）
     fn relay(
         &self,
         req: &RuntimeRequest,
@@ -1027,20 +1030,21 @@ impl Keeper {
                 Spawn::No => Ok(()),
             },
             |r| {
-                let out = self.client.relay(r);
+                let out = self.client.relay(r).map_err(keeper_gone);
                 replied = matches!(out, Err(RelayError::Replied(_)));
                 // 応答を受けた（`Ok`）のに失敗で終わるのは照合の外れだけ。
                 unsure = matches!(out, Ok(_) | Err(RelayError::Unknown(_)));
                 out
             },
         )
-        .map_err(|e| match (replied, spawn) {
-            (true, _) => Failed::Replied(e),
-            _ if unsure => Failed::Unsure(e),
-            (false, Spawn::No) if e.code() == ErrorCode::NotFound => {
-                Failed::Relay(TraitError::new(ErrorCode::Unavailable, KEEPER_NOT_RUNNING))
+        .map_err(|e| {
+            if replied {
+                Failed::Replied(e)
+            } else if unsure {
+                Failed::Unsure(e)
+            } else {
+                Failed::Relay(e)
             }
-            (false, _) => Failed::Relay(e),
         })
     }
 }
@@ -1430,6 +1434,17 @@ fn relay_with_retry(
             Err(RelayError::NotSent(_)) if attempt < RELAY_ATTEMPTS => attempt += 1,
             Err(e) => return Err(relay_failure(e)),
         }
+    }
+}
+
+/// 中継の接続の `NOT_FOUND`（保持役の socket が無い）を `UNAVAILABLE` に読み替える。ほかの失敗は変えない。
+/// 起動の確認の失敗と混ざらないよう、やり直しの後でなく中継の結果を受けた所で通す。
+fn keeper_gone(e: RelayError) -> RelayError {
+    match e {
+        RelayError::NotSent(e) if e.code() == ErrorCode::NotFound => {
+            RelayError::NotSent(TraitError::new(ErrorCode::Unavailable, KEEPER_NOT_RUNNING))
+        }
+        other => other,
     }
 }
 
@@ -1984,6 +1999,9 @@ mod tests {
             /// n 回目の status に答える前に listener を閉じて socket を消す（直後の中継は接続できず `NotSent`）。
             /// 起動役の印を見てから同じパスへ bind し直し、以後は `Answer`。
             GoneAtStatus(u32),
+            /// status に答える前に毎回 listener を閉じて socket を消す。起動役の印が消えた回数に届くまで
+            /// bind し直さないので、起動の確認は毎回通り、中継は 2 試行とも接続できない。
+            GoneAtEveryStatus,
             /// 登録に `AlreadyRegistered` を返す（ほかは `Answer`）。
             RegisterTaken,
             /// create の中継に `FAILED_PRECONDITION` の失敗をこの文言で返す（`Replied`）。plugin は作っていないので
@@ -2081,6 +2099,9 @@ mod tests {
             let io = RpcTimeout::new(Duration::from_secs(5)).expect("timeout");
             let mut listener = Some(listener);
             let mut statuses = 0u32;
+            // status で消えた回数。起動役の印がこの行数に届いたら bind し直す。
+            let mut gone = 0;
+            let spawned = || std::fs::read_to_string(marker).map_or(0, |s| s.lines().count());
             let mut gone_for_good = false;
             let mut got = Vec::new();
             let mut registry = Vec::new();
@@ -2090,7 +2111,7 @@ mod tests {
             let probe = |id: &str| matches!(IdLock::acquire(base, id, Duration::ZERO), Err(e) if e.code() == ErrorCode::Timeout);
             while !stop.load(Ordering::SeqCst) {
                 let Some(l) = listener.as_ref() else {
-                    if !gone_for_good && marker.exists() {
+                    if !gone_for_good && spawned() >= gone {
                         listener = Some(UdsListener::bind(socket).expect("rebind"));
                     } else {
                         std::thread::sleep(Duration::from_millis(10));
@@ -2108,7 +2129,8 @@ mod tests {
                 let reply = match Request::decode(frame.payload()).expect("request") {
                     Request::Status => {
                         statuses += 1;
-                        if mode == Mode::GoneAtStatus(statuses) {
+                        if mode == Mode::GoneAtStatus(statuses) || mode == Mode::GoneAtEveryStatus {
+                            gone += 1;
                             listener = None;
                             let _ = std::fs::remove_file(socket);
                         }
@@ -2883,6 +2905,77 @@ mod tests {
             assert_eq!(keeper.finish(), [kill_body(15)]);
             let spawned = std::fs::read_to_string(scene.marker()).expect("marker");
             assert_eq!(spawned, "x\n", "the keeper must be spawned once");
+        }
+
+        /// 起動の確認の後に socket が 2 試行とも消えたら、start・kill・delete は `UNAVAILABLE`（コンテナの
+        /// `NOT_FOUND`〔終了コード 3〕と読ませない）。delete は bundle も登録も残す（MAC-4・CLI-1・#5415）。
+        #[test]
+        fn mac4_cli1_5415_socket_gone_after_ensure_is_unavailable() {
+            for (argv, op, kind) in [
+                (&["start", "c1"][..], LifecycleOp::Start, "start"),
+                (&["kill", "c1"], LifecycleOp::Kill, "kill"),
+                (&["delete", "c1"], LifecycleOp::Delete, "delete"),
+            ] {
+                let scene = Scene::new(&format!("gone{kind}"));
+                let placed = scene.share().join("c1");
+                std::fs::create_dir(&placed).expect("placed");
+                let keeper = scene.keeper(Mode::GoneAtEveryStatus);
+                let exit = scene.run(argv);
+                let served = keeper.finish_all();
+                assert!(served.relays.is_empty(), "{kind}: {:?}", served.relays);
+                assert!(served.registry.is_empty(), "{kind}: {:?}", served.registry);
+                assert!(placed.exists(), "{kind}");
+                let CliExit::Runtime(e) = exit else {
+                    panic!("{kind} without the socket must fail: {exit:?}");
+                };
+                assert_eq!(
+                    (e.op(), e.code(), e.message()),
+                    (op, ErrorCode::Unavailable, KEEPER_NOT_RUNNING)
+                );
+                let ops = scene.ops();
+                for want in [
+                    "\"vm_keeper_ensure\",2,0,2".to_owned(),
+                    format!("\"vm_keeper_relay.{kind}.not_sent\",0,2,2"),
+                ] {
+                    assert!(ops.contains(&want), "{kind}: {ops:?}");
+                }
+            }
+        }
+
+        /// 起動の確認の `NOT_FOUND`（起動した保持役が終了コード 3 で終わった）は読み替えず、文言ごとそのまま返す。
+        /// 1 試行目の中継が socket の消失で `NotSent` になった後の、2 試行目の起動の確認でも同じ（#5415）。
+        #[test]
+        fn mac4_cli1_5415_ensure_not_found_is_kept() {
+            for (tag, mode, attempts) in [
+                ("ens1", None, "\"vm_keeper_ensure\",0,1,1"),
+                (
+                    "ens2",
+                    Some(Mode::GoneAtStatus(1)),
+                    "\"vm_keeper_ensure\",1,1,2",
+                ),
+            ] {
+                let scene = Scene::new(tag);
+                // 印を残さないので、偽の保持役は bind し直さない。
+                std::fs::write(&scene.exe, "#!/bin/sh\nexit 3\n").expect("script");
+                let keeper = mode.map(|m| scene.keeper(m));
+                let exit = scene.run(&["start", "c1"]);
+                if let Some(k) = keeper {
+                    assert!(k.finish().is_empty(), "{tag}");
+                }
+                let CliExit::Runtime(e) = exit else {
+                    panic!("{tag}: a keeper that cannot start must fail: {exit:?}");
+                };
+                assert_eq!(
+                    (e.code(), e.message()),
+                    (
+                        ErrorCode::NotFound,
+                        "the vm keeper exited before becoming ready (exit=3)"
+                    ),
+                    "{tag}"
+                );
+                let ops = scene.ops();
+                assert!(ops.iter().any(|o| o == attempts), "{tag}: {ops:?}");
+            }
         }
 
         /// 置いた位置の bundle を指す `c1` の create の要求（annotations は空）。

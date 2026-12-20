@@ -44,7 +44,7 @@
 //! 非 unix では dev / ino 相当で再確認できないため `Unimplemented` で fail-closed にする（非 Linux の CLI は
 //! plugin 経由で、この入口まで来ない。TASK-114・TASK-125）。
 //!
-//! # 上限の値と `--until`（決定（12-10、窓口の判断）。#2605）
+//! # 上限の値と `--until`（決定（2026-12-10、窓口の判断）。#2605）
 //! - [`MAX_TAIL_RECORDS`]・[`MAX_FOLLOW_DURATION`] は今の値で確定。理由は各定数の doc。
 //! - 利用者向けの `--until` は v0.1 では足さない。Docker の `--until` はメッセージの時刻で絞る機能だが、本ログの
 //!   レコードは時刻を持たない。追従に期限を付けたい利用者は `timeout 10m fandhe-container logs --follow c1` を使う。
@@ -73,13 +73,13 @@ pub const MAX_SNAPSHOT_ATTEMPTS: u32 = 3;
 
 /// `--tail` に指定できる件数の上限（範囲外は `InvalidArgument`）。
 ///
-/// 決定（12-10、窓口の判断。#2605）: 値を確定。本番のローテーション（1 MiB × 3 世代）と最小レコード 8 バイト
+/// 決定（2026-12-10、窓口の判断。#2605）: 値を確定。本番のローテーション（1 MiB × 3 世代）と最小レコード 8 バイト
 /// （`stdout ` + 改行）では保持できるのは最大約 39 万件で、この上限に届かず、実際の件数を縛らない。
 pub const MAX_TAIL_RECORDS: u32 = 1_000_000;
 
 /// `--follow` の期限の上限（これを超える指定は `InvalidArgument`。REPAIR-5）。
 ///
-/// 決定（12-10、窓口の判断。#2605）: 値を確定。無期限の待ちを作らないための歯止め（REPAIR-5）で、
+/// 決定（2026-12-10、窓口の判断。#2605）: 値を確定。無期限の待ちを作らないための歯止め（REPAIR-5）で、
 /// 利用者が短い期限を付けるのは外側の `timeout` に任せる（module doc「上限の値と `--until`」）。
 pub const MAX_FOLLOW_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 

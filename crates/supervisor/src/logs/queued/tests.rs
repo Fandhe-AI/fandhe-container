@@ -457,12 +457,12 @@ fn item(stream: StreamKind, end: PartEnd, starts_line: bool) -> Entry {
         bytes: Vec::new(),
         end,
         starts_line,
-        counted: false,
+        counted: end == PartEnd::Dropped,
         at: t(0),
     })
 }
 
-/// SUP-7・REPAIR-4: 失敗で失う行は、終端・行頭で閉じた前の行・開いたままの行を 1 回ずつ数え、`Dropped` は数えない。
+/// SUP-7・REPAIR-4: 失敗で失う行は、終端・行頭で閉じた前の行・開いたままの行を 1 回ずつ数え、数え済みの `Dropped` は数えない。
 #[test]
 fn sup7_4946_lost_lines_counts_each_line_once() {
     use PartEnd::{Continued, Dropped, Lf};
@@ -480,6 +480,57 @@ fn sup7_4946_lost_lines_counts_each_line_once() {
     .collect();
     assert_eq!(lost_lines(&q, [true, false], false), 4);
     assert_eq!(lost_lines(&VecDeque::new(), [true, true], true), 3);
+    // 行頭を捨てて前の行を閉じる終端（数えていない側）は、閉じる行を 1 回数える（#5128）。
+    let mut closing = item(Stdout, Dropped, false);
+    if let Entry::Part(it) = &mut closing {
+        it.counted = false;
+    }
+    let q: VecDeque<Entry> = [item(Stdout, Continued, false), closing]
+        .into_iter()
+        .collect();
+    assert_eq!(lost_lines(&q, [true, false], false), 1);
+}
+
+/// 終端の来ない stdout の行 "a" の後、行頭を満杯で捨てて "a" を `Dropped`（数えていない側）で閉じてから、
+/// 記録先を素通しにして締め切る。列は stderr の 3 行と閉じの終端（記録先の呼び出しは 1〜4 番目）。
+fn close_open_line_by_dropped_head(
+    inner: Arc<Gated>,
+    ev: &Receiver<Ev>,
+    release: Sender<()>,
+) -> WriterReport {
+    let q = QueuedLogSink::new(inner, "test");
+    let ok = Ok(SinkOutcome::Accepted);
+    let a = part(0, PartEnd::Continued, t(0));
+    assert_eq!(q.append_part_outcome(StreamKind::Stdout, b"a", a), ok);
+    assert!(matches!(recv(ev), Ev::Part { index: 0, .. }));
+    let k = vec![b'e'; K];
+    for i in 1..=3 {
+        let e = part(0, PartEnd::Lf, t(i));
+        assert_eq!(q.append_part_outcome(StreamKind::Stderr, &k, e), ok);
+    }
+    let b = part(0, PartEnd::Lf, t(4));
+    assert_eq!(q.append_part_outcome(StreamKind::Stdout, &k, b), FULL);
+    drop(release);
+    q.close(Instant::now() + WAIT)
+}
+
+/// SUP-7・REPAIR-4: 満杯の行頭が閉じた書きかけの行 "a" は、書き手の失敗で列を捨てても、閉じの終端の書き込みが
+/// 失敗しても 1 回数える（#5128）。捨てた行頭の 1 行と合わせて数える。
+#[test]
+fn sup7_5128_line_closed_by_dropped_head_is_counted_on_writer_failure() {
+    let u = Some(ErrorCode::Unavailable);
+    // stderr の 1 行目で失敗: stderr の 3 行・"a"・捨てた行頭。
+    let (inner, ev, release) = Gated::new(Some((1, ErrorCode::Unavailable)), None);
+    let r = close_open_line_by_dropped_head(inner, &ev, release);
+    assert_eq!(r, report(true, 5, 0, u));
+    // 閉じの終端の書き込みで失敗: "a"・捨てた行頭。
+    let (inner, ev, release) = Gated::new(Some((4, ErrorCode::Unavailable)), None);
+    let r = close_open_line_by_dropped_head(inner, &ev, release);
+    assert_eq!(r, report(true, 2, 0, u));
+    // 回復しうる記録先で閉じの終端の書き込みが失敗: 同じく 2 行で、失敗状態は記録先が持つ。
+    let (inner, ev, release) = Gated::recoverable(4);
+    let r = close_open_line_by_dropped_head(inner, &ev, release);
+    assert_eq!(r, report(true, 2, 0, Some(ErrorCode::Internal)));
 }
 
 /// SUP-7・REPAIR-4: `writer_stalled` の行は出力先の名前だけを持ち、行の内容を含めない。

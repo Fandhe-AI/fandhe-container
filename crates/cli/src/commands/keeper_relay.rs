@@ -74,6 +74,12 @@ const ID_LOCK_BUSY: &str = "another operation on this container is still in prog
 const VM_DIRS_NAME: &str = "@vm-keeper-vm";
 /// vm 用ディレクトリに置く元の ID のファイル名（名前は ID の hash の先頭なので、開くたびに照合する）。
 const VM_ID_FILE_NAME: &str = "container-id";
+/// [`VM_ID_FILE_NAME`] を書き終えるまでの一時名（[`write_vm_id`]）。
+const VM_ID_TMP_NAME: &str = "container-id.tmp";
+/// vm 用ディレクトリの置き場の所有者が違うときの文言。
+const VM_DIRS_OWNER: &str = "@vm-keeper-vm in the state root must be owned by the current user; change its owner or use another --root";
+/// vm 用ディレクトリの置き場を group / other が読み書きできるときの文言。
+const VM_DIRS_MODE: &str = "@vm-keeper-vm in the state root must not be accessible by group or others; run chmod 700 on it";
 /// vm 用ディレクトリの名前に使う ID の sha256 の hex の桁数。
 const VM_DIR_NAME_LEN: usize = 16;
 /// vm 用ディレクトリの ID が要求の ID と合わない・読めないときの文言。
@@ -693,6 +699,9 @@ fn run_with<T: RouteId>(
                 .route_id()
                 .map(|id| IdLock::acquire(&locks, id, id_lock_wait))
                 .transpose()?;
+            if req.create_vm() == Some(true) {
+                check_vm_dirs(&locks)?;
+            }
             let mut vm = match req.route_id() {
                 Some(id) => vm_dir(&locks, id)?,
                 None => None,
@@ -908,6 +917,8 @@ fn vm_dir(locks: &Path, id: &str) -> Result<Option<PathBuf>, TraitError> {
 /// vm 用ディレクトリに置かれた ID（`container-id`）が `id` とバイト一致することを確かめる（名前の衝突・取り違えを断る）。
 ///
 /// - 前提: `missing_ok` は delete だけ（ID を消した後の rmdir の失敗・作成途中の残りを片付けられるようにする）
+/// - 空のファイルは欠落と同じに扱う（どの ID の物でもない。直接書いていた版の作成途中のクラッシュの残り）。
+///   途中まで書かれた中身は、別の ID と見分けられないので不一致
 /// - エラー: 不一致・欠落（`missing_ok` でなければ）・通常ファイルでないは `FAILED_PRECONDITION`（[`VM_ID_MISMATCH`]）
 fn check_vm_id(dir: &Path, id: &str, missing_ok: bool) -> Result<(), TraitError> {
     use std::io::Read as _;
@@ -933,7 +944,7 @@ fn check_vm_id(dir: &Path, id: &str, missing_ok: bool) -> Result<(), TraitError>
     file.take(limit)
         .read_to_end(&mut got)
         .map_err(|_| mismatch())?;
-    if got == id.as_bytes() {
+    if got == id.as_bytes() || (missing_ok && got.is_empty()) {
         Ok(())
     } else {
         Err(mismatch())
@@ -942,10 +953,11 @@ fn check_vm_id(dir: &Path, id: &str, missing_ok: bool) -> Result<(), TraitError>
 
 /// `id` の vm 用ディレクトリを 0700 で作り、ID のファイル（0600）を置く。
 ///
-/// - 前提: 呼び出し側が ID の [`IdLock`] を持ち、[`vm_dir`] が `None` を返した後
-/// - エラー: 作れない・既に在るは `INTERNAL`。ID のファイルを書けなければ作ったディレクトリを消す
+/// - 前提: 呼び出し側が ID の [`IdLock`] を持ち、[`check_vm_dirs`] を通し、[`vm_dir`] が `None` を返した後
+/// - エラー: 作れない・既に在るは `INTERNAL`。ID のファイルを置けなければ、作ったディレクトリを空のときだけ消す
+///   （自分が置いていない物を消さない）
 fn make_vm_dir(locks: &Path, id: &str) -> Result<PathBuf, TraitError> {
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    use std::os::unix::fs::DirBuilderExt as _;
     let internal = || TraitError::new(ErrorCode::Internal, "the vm directory could not be created");
     let digest = super::image_refs::sha256_hex(id.as_bytes());
     let name = digest.get(..VM_DIR_NAME_LEN).ok_or_else(internal)?;
@@ -963,18 +975,78 @@ fn make_vm_dir(locks: &Path, id: &str) -> Result<PathBuf, TraitError> {
         .mode(0o700)
         .create(&dir)
         .map_err(|_| internal())?;
-    let written = std::fs::OpenOptions::new()
+    if write_vm_id(&dir, id, publish_vm_id).is_err() {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(internal());
+    }
+    Ok(dir)
+}
+
+/// 在る置き場 `@vm-keeper-vm` の所有者と mode を確かめる（SEC-1。コンテナの一覧を他のユーザーに開かない）。
+///
+/// - 前提: `locks` は `KeeperClient::new` が自 UID の所有と確かめた `@vm-keeper`。親の状態ルートも自 UID・0700 なので、
+///   検査の後に他のユーザーが差し替えることはない
+/// - 呼ぶのは vm の create だけ（在るコンテナの stop・delete を塞がない）。無い・ディレクトリでない置き場は
+///   [`vm_dir`] と [`make_vm_dir`] に任せる
+/// - エラー: 違反は `PERMISSION_DENIED`（`KeeperClient::new` の置き場の検査と同じ code）、調べられなければ `INTERNAL`
+fn check_vm_dirs(locks: &Path) -> Result<(), TraitError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let internal = || {
+        TraitError::new(
+            ErrorCode::Internal,
+            "the vm directory could not be inspected",
+        )
+    };
+    let dirs = locks.parent().ok_or_else(internal)?.join(VM_DIRS_NAME);
+    let own = std::fs::symlink_metadata(locks).map_err(|_| internal())?;
+    match std::fs::symlink_metadata(dirs) {
+        Ok(m) if m.is_dir() => vm_dirs_private(m.uid(), own.uid(), m.mode()),
+        _ => Ok(()),
+    }
+}
+
+/// [`check_vm_dirs`] の判定（所有者が `own_uid` で、group / other の権限が無い）。
+fn vm_dirs_private(uid: u32, own_uid: u32, mode: u32) -> Result<(), TraitError> {
+    let denied = |m| Err(TraitError::new(ErrorCode::PermissionDenied, m));
+    if uid != own_uid {
+        return denied(VM_DIRS_OWNER);
+    }
+    if mode & 0o077 != 0 {
+        return denied(VM_DIRS_MODE);
+    }
+    Ok(())
+}
+
+/// 書き終えた一時名に正式な名を付ける。既に在れば失敗する（`rename` と違い、別の ID のファイルを上書きしない）。
+fn publish_vm_id(tmp: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(tmp, to)
+}
+
+/// vm 用ディレクトリ `dir` に ID のファイル（0600）を、書き終えた中身だけが正式な名に現れるように置く。
+///
+/// - 一時名に書いて fsync し、`publish`（本番は [`publish_vm_id`]）で正式な名を付け、一時名を消す
+/// - 途中のクラッシュの残り: 一時名だけなら ID の欠落と同じで delete が消す。両方の名が残れば正式な名が有効で、
+///   一時名は delete がディレクトリごと消す
+/// - ディレクトリは fsync しない（電源断で名が失われても ID の欠落になるだけ）
+fn write_vm_id(
+    dir: &Path,
+    id: &str,
+    publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let tmp = dir.join(VM_ID_TMP_NAME);
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(keeper_bundle::O_NOFOLLOW)
-        .open(dir.join(VM_ID_FILE_NAME))
-        .and_then(|mut f| f.write_all(id.as_bytes()));
-    if written.is_err() {
-        let _ = remove_vm_dir(&dir);
-        return Err(internal());
-    }
-    Ok(dir)
+        .open(&tmp)?;
+    let placed = file
+        .write_all(id.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| publish(&tmp, &dir.join(VM_ID_FILE_NAME)));
+    let _ = std::fs::remove_file(&tmp);
+    placed
 }
 
 /// 同じ ID が既定の経路と `--isolation vm` の経路の一方に在るのに、もう一方で create したときの `ALREADY_EXISTS`。
@@ -4373,6 +4445,144 @@ mod tests {
             assert!(matches!(scene.run(&["delete", "c1"]), CliExit::Success));
             assert!(!dir.exists(), "delete removes the vm directory");
             assert_eq!(vm.finish_all().registry, [Request::Unregister(cid("c1"))]);
+        }
+
+        /// 置き場 `@vm-keeper-vm` を group / other が使えるなら、vm の create は `PERMISSION_DENIED` で断り、何も作らない。
+        /// vm 用ディレクトリが既に在る ID も同じ。読めるだけの置き場では delete を断らない。書ける置き場（sticky なし）は
+        /// `KeeperClient::new` の検査が delete も断る（MAC-4・SEC-1・#5451）。
+        #[test]
+        fn mac4_sec1_5451_vm_create_refuses_an_open_vm_dirs() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let scene = Scene::new("vmopen");
+            let b = scene.bundle(CONFIG);
+            let b_arg = b.to_str().expect("utf-8");
+            let old = scene.vm_dir("old", Some("old"));
+            let dirs = old.parent().expect("parent");
+            let chmod = |mode| {
+                std::fs::set_permissions(dirs, std::fs::Permissions::from_mode(mode))
+                    .expect("chmod");
+            };
+            for mode in [0o710, 0o701, 0o1777, 0o770, 0o755] {
+                chmod(mode);
+                for id in ["c1", "old"] {
+                    let exit = scene.run(&["create", "--isolation", "vm", "--bundle", b_arg, id]);
+                    let CliExit::Runtime(e) = exit else {
+                        panic!("{mode:o}: an open @vm-keeper-vm must be refused: {exit:?}");
+                    };
+                    assert_eq!(
+                        (e.op(), e.code(), e.message()),
+                        (
+                            LifecycleOp::Create,
+                            ErrorCode::PermissionDenied,
+                            VM_DIRS_MODE
+                        ),
+                        "{mode:o} {id}"
+                    );
+                }
+                assert!(!scene.vm_dir_path("c1").exists(), "{mode:o}");
+                assert!(!scene.marker().exists(), "{mode:o}: no keeper is spawned");
+            }
+            chmod(0o770);
+            let exit = scene.run(&["delete", "old"]);
+            let CliExit::Runtime(e) = exit else {
+                panic!("a writable @vm-keeper-vm must be refused: {exit:?}");
+            };
+            assert_eq!(e.code(), ErrorCode::PermissionDenied);
+            assert!(old.exists());
+            chmod(0o755);
+            assert!(matches!(scene.run(&["delete", "old"]), CliExit::Success));
+            assert!(!old.exists(), "a readable place does not block delete");
+        }
+
+        /// 置き場の判定: 自分の所有で group / other に開いていなければ通し、所有者の違いを先に断る（SEC-1・#5451）。
+        /// 既に在る 0700 の置き場へは 2 つ目の ID も作れる。
+        #[test]
+        fn mac4_sec1_5451_vm_dirs_owner_and_mode() {
+            for mode in [0o40700, 0o40500, 0o42700] {
+                vm_dirs_private(501, 501, mode).expect("private");
+            }
+            for (uid, mode, want) in [
+                (502, 0o40700, VM_DIRS_OWNER),
+                (0, 0o40755, VM_DIRS_OWNER),
+                (501, 0o40740, VM_DIRS_MODE),
+                (501, 0o40702, VM_DIRS_MODE),
+            ] {
+                let e = vm_dirs_private(uid, 501, mode).expect_err("refused");
+                assert_eq!((e.code(), e.message()), (ErrorCode::PermissionDenied, want));
+            }
+            let scene = Scene::new("vmtwo");
+            let (global, _) = scene.global(&[]);
+            let locks = keeper_base(&global).expect("keeper base");
+            for id in ["c1", "c2"] {
+                check_vm_dirs(&locks).expect("absent or made by the cli");
+                let dir = make_vm_dir(&locks, id).expect("vm dir");
+                assert_eq!(mode_of(dir.parent().expect("parent")), 0o700);
+                check_vm_id(&dir, id, false).expect("own id");
+                let names: Vec<_> = std::fs::read_dir(&dir)
+                    .expect("read vm dir")
+                    .map(|e| e.expect("entry").file_name())
+                    .collect();
+                assert_eq!(names, [VM_ID_FILE_NAME], "no temporary name is left");
+            }
+        }
+
+        /// ID のファイルは書き終えてから正式な名に現れ、既に在る別の ID のファイルを上書きも削除もしない（MAC-4・#5451）。
+        #[test]
+        fn mac4_5451_vm_id_is_published_whole_and_never_replaces() {
+            let scene = Scene::new("vmidpub");
+            let dir = scene.vm_dir("c1", None);
+            let (tmp, to) = (dir.join(VM_ID_TMP_NAME), dir.join(VM_ID_FILE_NAME));
+            let e = write_vm_id(&dir, "c1", |from, dest| {
+                assert_eq!((from, dest), (tmp.as_path(), to.as_path()));
+                assert_eq!(std::fs::read_to_string(from).expect("whole id"), "c1");
+                assert!(!dest.exists(), "the name appears only when published");
+                Err(std::io::Error::other("stopped before publishing"))
+            })
+            .expect_err("not published");
+            assert_eq!(e.kind(), std::io::ErrorKind::Other);
+            assert!(!tmp.exists() && !to.exists());
+
+            std::fs::write(&to, "c2").expect("another id");
+            let e = write_vm_id(&dir, "c1", publish_vm_id).expect_err("taken");
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read_to_string(&to).expect("kept"), "c2");
+            assert!(!tmp.exists());
+        }
+
+        /// 作成途中のクラッシュの残り（空の ID のファイル・一時名だけ）は delete だけが片付ける。途中まで書かれた ID は
+        /// 別の ID と見分けられないので delete も断って残す（MAC-4・#5451）。
+        #[test]
+        fn mac4_5451_vm_delete_reclaims_an_unfinished_id() {
+            for (tag, name, body, reclaimed) in [
+                ("vmid0", VM_ID_FILE_NAME, "", true),
+                ("vmidtmp", VM_ID_TMP_NAME, "c", true),
+                ("vmidpart", VM_ID_FILE_NAME, "c", false),
+            ] {
+                let scene = Scene::new(tag);
+                let dir = scene.vm_dir("c1", None);
+                std::fs::write(dir.join(name), body).expect("leftover");
+                let refused = |exit: CliExit| {
+                    let CliExit::Runtime(e) = exit else {
+                        panic!("{tag}: must be refused: {exit:?}");
+                    };
+                    assert_eq!(
+                        (e.code(), e.message()),
+                        (ErrorCode::FailedPrecondition, VM_ID_MISMATCH),
+                        "{tag}"
+                    );
+                    let left = std::fs::read_to_string(dir.join(name)).expect("kept");
+                    assert_eq!(left, body, "{tag}");
+                };
+                refused(scene.run(&["start", "c1"]));
+                let exit = scene.run(&["delete", "c1"]);
+                if reclaimed {
+                    assert!(matches!(exit, CliExit::Success), "{tag}: {exit:?}");
+                    assert!(!dir.exists(), "{tag}: the vm directory is removed");
+                } else {
+                    refused(exit);
+                }
+                assert!(!scene.marker().exists(), "{tag}: no keeper is spawned");
+            }
         }
 
         /// vm 用ディレクトリの置き場 `@vm-keeper-vm` が symlink なら辿らずに `INTERNAL` で断り、無ければ既定の経路

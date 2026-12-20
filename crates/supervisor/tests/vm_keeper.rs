@@ -31,6 +31,9 @@
 //!   止める（#2281）
 //! - O: 容量 1 の保持役が 2 個目の登録を `CapacityExceeded` で断り、最後の解除で猶予を待たずに VM を 1 回止めて終わる
 //!   （socket 削除・ロック解放。#5437）
+//! - P: 本番の `PluginVm` と偽の plugin（試験バイナリの複製）で、死活確認の失敗の後に `vm_keeper_backend_exit` が 1 行だけ
+//!   残る。応答せずに終了コード 7 で終わった plugin と、生きたまま接続だけを閉じた plugin の 2 つ。stderr の本文は出ず、
+//!   もう一度止めても行は増えない（#5340）
 //!
 //! 全体の watchdog（別スレッド）が期限を超えたら `WATCHDOG EXPIRED` と終了コード 124 で失敗する。
 
@@ -45,6 +48,9 @@ mod test_root;
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
+    if let Some(sock) = std::env::var_os(fandhe_container_plugin::PLUGIN_SOCKET_ENV) {
+        return unix::plugin_main(sock.as_ref());
+    }
     unix::main()
 }
 
@@ -58,6 +64,7 @@ mod unix {
     use std::time::{Duration, Instant};
 
     use fandhe_container_core::oci_runtime::exit_code_for;
+    use fandhe_container_core::plugin_trust::verify_plugin_dir;
     use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
     use fandhe_container_plugin::runtime_rpc::{
         CreateBody, DeleteBody, RuntimeAnnotations, RuntimeBundle,
@@ -73,7 +80,8 @@ mod unix {
         MSG_CREATE_NOT_REGISTERED, Reason, Relay, Request, decode_relay_reply,
     };
     use fandhe_container_supervisor::vm_keeper::{
-        KeeperConfig, RELAY_QUEUE_CAP, VmLifecycle, VmStopOutcome, install_keeper_log, run,
+        KeeperConfig, PluginVm, RELAY_QUEUE_CAP, VmLifecycle, VmStopOutcome, install_keeper_log,
+        run,
     };
 
     use super::test_root::{TestRoot, test_root_at};
@@ -82,6 +90,11 @@ mod unix {
     const MEMBERS_FILE: &str = "vm-keeper-default.members";
     const WATCHDOG: Duration = Duration::from_secs(180);
     const DEFAULT_GRACE_MS: u64 = 20_000;
+    /// 偽の plugin が stderr へ書く文字列。保持役のログに出てはならない（SEC-1）。
+    const PLUGIN_STDERR_CANARY: &str = "fcvk-plugin-stderr-canary";
+    /// 偽の plugin が stderr へ書く量。[`HANG_STDERR_BYTES`] だけが保持の上限（64 KiB）を超える。
+    const DIE_STDERR_BYTES: usize = 1_000;
+    const HANG_STDERR_BYTES: usize = 70_000;
 
     type Res<T = ()> = Result<T, String>;
     type Scenario = fn() -> Res;
@@ -183,6 +196,62 @@ mod unix {
         }
     }
 
+    /// 本番の [`PluginVm`] へ渡し、死活確認の失敗のコードと文言を stderr へ写す。
+    struct ObservedPluginVm(PluginVm);
+
+    impl VmLifecycle for ObservedPluginVm {
+        fn start(&mut self) -> Result<(), TraitError> {
+            self.0.start()
+        }
+
+        fn check(&mut self) -> Result<(), TraitError> {
+            self.0
+                .check()
+                .inspect_err(|e| eprintln!("vm_keeper child: check failed: {e}"))
+        }
+
+        fn stop(&mut self, deadline: Duration) -> Result<VmStopOutcome, TraitError> {
+            self.0.stop(deadline)
+        }
+
+        fn relay(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, TraitError> {
+            self.0.relay(request)
+        }
+    }
+
+    /// 偽の plugin: 最初の要求を受けたら stderr へ書き、応答せずに終了コード 7 で終わる。配置ディレクトリに
+    /// `plugin-hang` があれば、終わらずに接続だけを閉じて kill を待つ。
+    pub(super) fn plugin_main(sock: &Path) -> ExitCode {
+        use std::io::Write as _;
+        let hang = std::env::args()
+            .find_map(|a| a.strip_prefix("--console-log-dir=").map(PathBuf::from))
+            .is_some_and(|d| d.with_file_name("plugin-hang").exists());
+        let within = Duration::from_secs(10);
+        let received = RpcTimeout::new(within).and_then(|t| {
+            let mut s = UdsStream::connect(sock, within, &mut JsonLinesPeerAuthObserver::new())?;
+            s.read_frame(t).map(|_| s)
+        });
+        let Ok(stream) = received else {
+            return ExitCode::from(3);
+        };
+        let total = if hang {
+            HANG_STDERR_BYTES
+        } else {
+            DIE_STDERR_BYTES
+        };
+        let mut text = PLUGIN_STDERR_CANARY.repeat(total / PLUGIN_STDERR_CANARY.len() + 1);
+        text.truncate(total);
+        if io::stderr().write_all(text.as_bytes()).is_err() {
+            return ExitCode::from(4);
+        }
+        if hang {
+            drop(stream);
+            // 保持役に kill される。上限は試験が先に落ちたときに残らないためで、判定には使わない。
+            std::thread::sleep(WATCHDOG);
+        }
+        ExitCode::from(7)
+    }
+
     fn exit_of(code: ErrorCode) -> Option<i32> {
         Some(i32::from(exit_code_for(code).get()))
     }
@@ -206,6 +275,9 @@ mod unix {
                 return ExitCode::from(2);
             }
         };
+        if Path::new(marker).with_extension("plugin").exists() {
+            return plugin_vm_child(&config, Path::new(base));
+        }
         let mut vm = RecordingVm(PathBuf::from(marker));
         if vm.flag("withlog") {
             let installed = RuntimeDir::ensure_under(Path::new(base))
@@ -229,6 +301,29 @@ mod unix {
             }
         };
         let _ = stderr_sink::flush_stderr(Duration::from_secs(1));
+        code
+    }
+
+    /// 本番の [`PluginVm`] を持つ保持役。終わった後にもう一度止め、その結果を stderr へ書く。
+    fn plugin_vm_child(config: &KeeperConfig, base: &Path) -> ExitCode {
+        let dir = match RuntimeDir::ensure_under(base) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("vm_keeper child: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let mut vm = ObservedPluginVm(PluginVm::new(dir.path()));
+        let code = match run(config, base, &mut vm) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("vm_keeper child error: {e}");
+                ExitCode::from(exit_code_for(e.code()).get())
+            }
+        };
+        let again = vm.stop(Duration::from_secs(1));
+        let _ = stderr_sink::flush_stderr(Duration::from_secs(1));
+        eprintln!("vm_keeper child: second stop {again:?}");
         code
     }
 
@@ -266,8 +361,13 @@ mod unix {
     fn spawn_raw(stderr: &Path, base: &Path, grace_ms: u64, marker: &Path) -> io::Result<Child> {
         let exe = std::env::current_exe()?;
         let file = File::create(stderr)?;
-        Command::new(exe)
-            .arg("--vm-keeper-child")
+        let mut cmd = Command::new(exe);
+        // `<印>.plugin` は plugin の発見の起点（`XDG_DATA_HOME`）を中身に持つ（シナリオ P）。
+        if let Ok(data_home) = std::fs::read_to_string(marker.with_extension("plugin")) {
+            cmd.env("XDG_DATA_HOME", data_home)
+                .env("XDG_RUNTIME_DIR", base);
+        }
+        cmd.arg("--vm-keeper-child")
             .arg(base)
             .arg(grace_ms.to_string())
             .arg(marker)
@@ -1127,6 +1227,106 @@ mod unix {
         Ok(())
     }
 
+    /// 試験バイナリの複製を許可一覧つきの plugin-macos として置いた `XDG_DATA_HOME` を作る。
+    ///
+    /// 祖先の所有者と権限も検証されるため `/tmp` は使えない（Linux は `$HOME`、macOS は正規化した `temp_dir()`）。
+    fn plugin_data_home() -> Res<TestRoot> {
+        let base = if cfg!(target_os = "linux") {
+            PathBuf::from(std::env::var_os("HOME").ok_or("HOME must be set")?)
+        } else {
+            std::env::temp_dir()
+                .canonicalize()
+                .map_err(|e| format!("temp_dir: {e}"))?
+        };
+        let root = test_root_at(base.join(format!("fcvk-plugin-{}", std::process::id())));
+        let dir = root.join("fandhe-container/plugins");
+        let file = "fandhe-container-plugin-macos";
+        let place = || -> io::Result<()> {
+            let chmod =
+                |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+            std::fs::create_dir_all(&dir)?;
+            chmod(&root.join("fandhe-container"), 0o755)?;
+            chmod(&dir, 0o755)?;
+            std::fs::copy(std::env::current_exe()?, dir.join(file))?;
+            chmod(&dir.join(file), 0o755)
+        };
+        place().map_err(|e| format!("place plugin: {e}"))?;
+        let digest = verify_plugin_dir(&dir)
+            .and_then(|d| d.verify_file(file.as_ref()))
+            .and_then(|f| f.sha256())
+            .map_err(|e| format!("plugin digest: {e}"))?;
+        let list = dir.join("allowed-sha256sums");
+        std::fs::write(&list, format!("{digest}\n"))
+            .and_then(|()| std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o644)))
+            .map_err(|e| format!("allowlist: {e}"))?;
+        Ok(root)
+    }
+
+    fn scenario_p() -> Res {
+        let data_home = plugin_data_home()?;
+        let exit_line = |termination: &str, exit_code: &str, code: &str, bytes, truncated| {
+            format!(
+                "{{\"level\":\"warn\",\"event\":\"vm_keeper_backend_exit\",\"termination\":\"{termination}\",\"exit_code\":{exit_code},\"code\":{code},\"stderr_bytes\":{bytes},\"stderr_truncated\":{truncated}}}"
+            )
+        };
+        let cases = [
+            (
+                "die",
+                exit_line("exited", "7", "\"UNAVAILABLE\"", DIE_STDERR_BYTES, false),
+            ),
+            (
+                "hang",
+                exit_line("killed", "null", "null", HANG_STDERR_BYTES, true),
+            ),
+        ];
+        for (name, want) in cases {
+            let s = scratch(name);
+            let marker = s.join("marker");
+            let dir = runtime_dir(&s)?;
+            std::fs::write(
+                marker.with_extension("plugin"),
+                data_home.to_str().ok_or("utf8 path")?,
+            )
+            .map_err(|e| format!("flag: {e}"))?;
+            if name == "hang" {
+                File::create(dir.join("plugin-hang")).map_err(|e| format!("flag: {e}"))?;
+            }
+            let mut k = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k")?;
+            wait_stderr(&k, Duration::from_secs(10), |t| {
+                t.contains("vm keeper started")
+            })?;
+            // 受付は接続を受けるたびに死活を確かめる。VM を失うので、この要求への応答は無い。
+            let asked = KeeperClient::new(&s).map_err(te)?.status();
+            check(asked.is_err(), || format!("{name}: answered {asked:?}"))?;
+            let st = wait_exit(&mut k.child, Duration::from_secs(30))?;
+            let log = k.stderr_text();
+            check(st.code() == exit_of(ErrorCode::Unavailable), || {
+                format!("{name}: exit {st:?}, stderr {log:?}")
+            })?;
+            for line in [
+                "vm_keeper child: check failed: UNAVAILABLE: plugin backend call failed with UNAVAILABLE",
+                "vm_keeper child error: UNAVAILABLE: backend vm lost",
+                "vm_keeper child: second stop Ok(NoVm)",
+            ] {
+                check(log.lines().filter(|l| *l == line).count() == 1, || {
+                    format!("{name}: want one {line:?}, stderr {log:?}")
+                })?;
+            }
+            let exits: Vec<&str> = log
+                .lines()
+                .filter(|l| l.contains("vm_keeper_backend_exit"))
+                .collect();
+            check(exits == [want.as_str()], || {
+                format!("{name}: want {want:?}, got {exits:?}, stderr {log:?}")
+            })?;
+            check(!log.contains(PLUGIN_STDERR_CANARY), || {
+                format!("{name}: plugin stderr leaked: {log:?}")
+            })?;
+        }
+        println!("vm_keeper: a failed ping leaves one backend exit line without plugin stderr");
+        Ok(())
+    }
+
     pub(super) fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().collect();
         if args.get(1).map(String::as_str) == Some("--vm-keeper-child") {
@@ -1137,7 +1337,7 @@ mod unix {
             eprintln!("WATCHDOG EXPIRED: vm_keeper did not finish within {WATCHDOG:?}");
             std::process::exit(124);
         });
-        let scenarios: [(&str, Scenario); 15] = [
+        let scenarios: [(&str, Scenario); 16] = [
             ("A", scenario_a),
             ("B", scenario_b),
             ("C", scenario_c),
@@ -1153,6 +1353,7 @@ mod unix {
             ("M", scenario_m),
             ("N", scenario_n),
             ("O", scenario_o),
+            ("P", scenario_p),
         ];
         for (name, f) in scenarios {
             if let Err(e) = f() {

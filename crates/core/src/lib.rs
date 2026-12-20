@@ -183,6 +183,22 @@ mod test_support;
 #[cfg(test)]
 #[path = "../tests/support/scratch_root.rs"]
 mod scratch_root;
+// 単体試験の短い一時ディレクトリ（0700 の排他作成。REPAIR-12）。socket を置く `plugin_backend::runtime_proxy` の試験が使う。
+#[cfg(all(
+    test,
+    feature = "plugin",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[path = "../../oci/tests/support/test_root.rs"]
+mod test_root;
+// 試験が起こした子プロセスを期限つきで待ち・回収する共有部品（REPAIR-5・REPAIR-12・#3306）。同じ試験が使う。
+#[cfg(all(
+    test,
+    feature = "plugin",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[path = "../tests/support/reap.rs"]
+mod reap;
 // flock_release の複製間で本体の振る舞いを同じ試験ケースで照合する共有部品（REPAIR-1・OCI-5・CORE-2）。
 // 試験専用で製品・rlib に影響しない。flock の OFD 単位の意味論を見るため unix に限る。
 #[cfg(all(test, target_os = "linux"))]

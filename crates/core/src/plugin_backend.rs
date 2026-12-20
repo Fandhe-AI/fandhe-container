@@ -186,7 +186,7 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
         }
     }
 
-    /// 下位の経路を取り出す（閉じたセッションは `None`。往復の失敗で drop 済み）。
+    /// 下位の経路を取り出す（閉じたセッションは `None`。drop 済み）。
     pub(crate) fn into_exchange(self) -> Option<X> {
         self.exchange
     }

@@ -178,7 +178,7 @@ mod tests {
     /// 公開と命中の試験（Unix。所有者 uid と信頼条件の検査が Unix の前提）。
     #[cfg(unix)]
     mod ensure {
-        use std::cell::Cell;
+        use std::cell::{Cell, RefCell};
         use std::fs;
         use std::os::unix::fs::MetadataExt as _;
 
@@ -191,6 +191,7 @@ mod tests {
             BlobReuse, ImageStore, ManifestComposition, PullId, PullPublishRequest, PullSession,
             RECORD_FILE,
         };
+        use crate::layer::extract::SpecialBitsPolicy;
 
         fn sha256_digest(body: &[u8]) -> Digest {
             let hex: String = Sha256::digest(body)
@@ -328,35 +329,90 @@ mod tests {
                 session: &PullSession<'_>,
                 fail: bool,
             ) -> Result<(), RootfsRecordError> {
-                let blob = self.root.join("blobs").join("sha256").join("layer-src");
-                fs::write(&blob, b"layer").expect("src");
-                let open_layer = |d: &Descriptor| {
-                    let file =
-                        fs::File::open(&blob).map_err(|_| RootfsRecordError::RecordMissing)?;
-                    VerifiedLayerBlob::from_file(file, &d.digest, d.size, self.owner)
-                        .map_err(RootfsRecordError::Extract)
-                };
-                let steps = RootfsUnpackSteps {
-                    check: &|| Ok(()),
-                    open_layer: &open_layer,
-                    before_unpack: &|| Ok(()),
-                    extract: &|_: &[ImageLayer<'_>], _: &ExtractRoot| {
+                self.run(
+                    session,
+                    &self.layer,
+                    &ExtractOptions::new(),
+                    &|| Ok(()),
+                    &|| Ok(()),
+                    &|| {
                         if fail {
                             Err(RootfsRecordError::PublishFailed)
                         } else {
                             Ok(())
                         }
                     },
+                )
+            }
+
+            /// 層の descriptor・展開設定・各段を指定して `ensure_rootfs` を 1 回呼ぶ。
+            fn run<E: From<RootfsRecordError>>(
+                &self,
+                session: &PullSession<'_>,
+                layer: &Descriptor,
+                options: &ExtractOptions,
+                check: &dyn Fn() -> Result<(), E>,
+                before_unpack: &dyn Fn() -> Result<(), E>,
+                extract: &dyn Fn() -> Result<(), E>,
+            ) -> Result<(), E> {
+                let blob = self.root.join("blobs").join("sha256").join("layer-src");
+                fs::write(&blob, b"layer").expect("src");
+                let open_layer = |d: &Descriptor| {
+                    let file =
+                        fs::File::open(&blob).map_err(|_| RootfsRecordError::RecordMissing)?;
+                    VerifiedLayerBlob::from_file(file, &d.digest, d.size, self.owner)
+                        .map_err(|e| RootfsRecordError::Extract(e).into())
                 };
-                let options = ExtractOptions::new();
+                let steps = RootfsUnpackSteps {
+                    check,
+                    open_layer: &open_layer,
+                    before_unpack,
+                    extract: &|_: &[ImageLayer<'_>], _: &ExtractRoot| extract(),
+                };
                 let request = RootfsUnpackRequest {
                     config: &self.config,
-                    layers: std::slice::from_ref(&self.layer),
+                    layers: std::slice::from_ref(layer),
                     rootfs: &self.rootfs,
-                    options: &options,
+                    options,
                     owner: self.owner,
                 };
                 session.ensure_rootfs(request, &steps)
+            }
+
+            /// 各段が何もせず成功し、展開器だけ `extract` で差し替える。
+            fn run_extract(
+                &self,
+                session: &PullSession<'_>,
+                layer: &Descriptor,
+                extract: &dyn Fn() -> Result<(), RootfsRecordError>,
+            ) -> Result<(), RootfsRecordError> {
+                let options = ExtractOptions::new();
+                self.run(session, layer, &options, &|| Ok(()), &|| Ok(()), extract)
+            }
+
+            /// 公開先 `<root>/rootfs/sha256/<config-hex>`。
+            fn entry(&self) -> std::path::PathBuf {
+                self.root
+                    .join("rootfs")
+                    .join("sha256")
+                    .join(hex_of(&self.config).expect("hex"))
+            }
+
+            /// 公開済みエントリの実体（inode）と記録の中身。
+            fn published(&self) -> (u64, Vec<u8>) {
+                (
+                    fs::metadata(self.entry()).expect("entry").ino(),
+                    fs::read(self.entry().join(RECORD_FILE)).expect("record"),
+                )
+            }
+
+            /// 同じ diff_id で mediaType だけ違う層（`SameImageOtherLayers` になる）。
+            fn other_layer(&self) -> Descriptor {
+                Descriptor {
+                    media_type: "application/vnd.oci.image.layer.nondistributable.v1.tar"
+                        .to_owned(),
+                    ..self.layer.clone()
+                }
             }
 
             fn leases(&self, store: &ImageStore) -> Vec<PullId> {
@@ -499,6 +555,154 @@ mod tests {
                 .publish(PullPublishRequest::new(manifest, composition))
                 .expect("publish");
             assert_eq!(h.leases(&store), Vec::<PullId>::new());
+        }
+
+        /// `ensure_rootfs` のエラーの型。呼び出し側の段の失敗（段の名前と何回目か）を記録の失敗と区別する。
+        #[derive(Debug, PartialEq)]
+        enum StepError {
+            At(&'static str, u32),
+            Record(RootfsRecordError),
+        }
+
+        impl From<RootfsRecordError> for StepError {
+            fn from(e: RootfsRecordError) -> Self {
+                Self::Record(e)
+            }
+        }
+
+        /// OCI-1・#5411: `check`（層を開く前・展開の前・展開の後）・`before_unpack`・`extract` の失敗は
+        /// そのまま返り、以降の段へ進まず、公開もしない。
+        #[test]
+        fn oci1_5411_step_failures_are_returned_and_not_published() {
+            let cases = [
+                (("check", 1), vec!["check"]),
+                (("before_unpack", 1), vec!["check", "before_unpack"]),
+                (("check", 2), vec!["check", "before_unpack", "check"]),
+                (
+                    ("extract", 1),
+                    vec!["check", "before_unpack", "check", "extract"],
+                ),
+                (
+                    ("check", 3),
+                    vec!["check", "before_unpack", "check", "extract", "check"],
+                ),
+            ];
+            for ((name, nth), expected) in cases {
+                let h = Hold::new("step-fail");
+                let store = ImageStore::open(&h.root).expect("open");
+                let session = store.begin_pull_generated().expect("pull");
+                let called = RefCell::new(Vec::new());
+                let step = |current: &'static str| {
+                    let mut called = called.borrow_mut();
+                    called.push(current);
+                    let count = called.iter().filter(|c| **c == current).count();
+                    if current == name && count == nth as usize {
+                        return Err(StepError::At(name, nth));
+                    }
+                    Ok(())
+                };
+                let result = h.run(
+                    &session,
+                    &h.layer,
+                    &ExtractOptions::new(),
+                    &|| step("check"),
+                    &|| step("before_unpack"),
+                    &|| step("extract"),
+                );
+                assert_eq!(result, Err(StepError::At(name, nth)));
+                assert_eq!(*called.borrow(), expected, "{name} {nth}");
+                assert!(!h.entry().exists(), "{name} {nth}");
+                session.abort().expect("abort");
+            }
+        }
+
+        /// OCI-1・OCI-7・#5411: 層の表現だけ違う公開済みの木は、展開で検証するだけで公開し直さない。
+        /// 検証の展開が失敗すればそのエラーを返し、公開済みの木は変えない。
+        #[test]
+        fn oci1_5411_other_layers_are_verified_without_publishing() {
+            let h = Hold::new("verify-only");
+            let store = ImageStore::open(&h.root).expect("open");
+            let session = store.begin_pull_generated().expect("pull");
+            h.ensure(&session);
+            let before = h.published();
+            session.abort().expect("abort");
+
+            let other = h.other_layer();
+            let session = store.begin_pull_generated().expect("pull");
+            let extracted = Cell::new(0);
+            h.run_extract(&session, &other, &|| {
+                extracted.set(extracted.get() + 1);
+                Ok(())
+            })
+            .expect("verify");
+            assert_eq!(extracted.get(), 1);
+            // 公開へ進まないため、作業領域のエントリに記録を書かない。
+            let staged = session.staging_dir().join("unpack").join("entry");
+            assert!(staged.is_dir());
+            assert!(!staged.join(RECORD_FILE).exists());
+            assert_eq!(h.published(), before);
+            session.abort().expect("abort");
+
+            let session = store.begin_pull_generated().expect("pull");
+            assert_eq!(
+                h.run_extract(&session, &other, &|| Err(RootfsRecordError::PublishFailed)),
+                Err(RootfsRecordError::PublishFailed)
+            );
+            assert_eq!(h.published(), before);
+        }
+
+        /// OCI-1・OCI-7・#5411: 展開の間に別の pull が先に公開したら、記録を照合し、一致（層の表現だけの違いを含む）
+        /// なら先の木を使って成功し、展開設定が違えば拒否する。どちらも先の木は変えない。
+        #[test]
+        fn oci1_5411_lost_publish_race_uses_winner_only_when_record_matches() {
+            let same = ExtractOptions::new();
+            let other_settings = ExtractOptions {
+                special_bits: SpecialBitsPolicy::PreserveIfChowned,
+                ..ExtractOptions::new()
+            };
+            let refused = Err(RootfsRecordError::SettingsMismatch);
+            for (other_layer, options, expected) in [
+                (false, &same, Ok(())),
+                (true, &same, Ok(())),
+                (false, &other_settings, refused),
+            ] {
+                let h = Hold::new("race");
+                let store = ImageStore::open(&h.root).expect("open");
+                let session = store.begin_pull_generated().expect("pull");
+                let winner = store.begin_pull_generated().expect("winner");
+                let layer = if other_layer {
+                    h.other_layer()
+                } else {
+                    h.layer.clone()
+                };
+                let before = Cell::new(None);
+                let ok = || Ok::<(), RootfsRecordError>(());
+                let result = h.run_extract(&session, &h.layer, &|| {
+                    h.run(&winner, &layer, options, &ok, &ok, &ok)?;
+                    before.set(Some(h.published()));
+                    Ok(())
+                });
+                assert_eq!(result, expected);
+                assert_eq!(Some(h.published()), before.take());
+            }
+        }
+
+        /// OCI-1・SEC-5・#5411: 公開に失敗し、公開済みのエントリが信頼できず照合できないなら
+        /// `PublishFailed` を返し、そのエントリは消さない。
+        #[test]
+        fn oci1_5411_failed_publish_without_trusted_entry_is_publish_failed() {
+            let h = Hold::new("publish-fail");
+            let store = ImageStore::open(&h.root).expect("open");
+            // `rootfs/` の無いエントリが展開の間に現れる（空でないため公開の rename が失敗する）。
+            let session = store.begin_pull_generated().expect("pull");
+            let stray = h.entry().join("stray");
+            let result = h.run_extract(&session, &h.layer, &|| {
+                fs::create_dir_all(&stray).expect("stray");
+                Ok(())
+            });
+            assert_eq!(result, Err(RootfsRecordError::PublishFailed));
+            assert!(stray.is_dir());
+            assert!(!h.entry().join(RECORD_FILE).exists());
         }
     }
 

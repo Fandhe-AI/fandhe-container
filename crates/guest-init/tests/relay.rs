@@ -36,6 +36,18 @@ fn start(r: Relay) -> (UnixStream, Served) {
     (host, spawn_serve(r, guest))
 }
 
+/// 要求（`Args` と `StdinEof`）を書き終えてから中継を回し、ホスト側の端を返す。
+///
+/// 中継は `StdinEof` を待たずに終わってよい（起動前の拒否・標準入力を読まない CLI・期限）。[`start`] の後に
+/// `StdinEof` を送ると、中継が先に閉じたときに書き込みが `BrokenPipe` で落ちるので、その形の試験はこちらを使う。
+fn start_with_request(r: Relay, args: &Frame) -> (UnixStream, Served) {
+    let (mut host, guest) = UnixStream::pair().unwrap();
+    host.set_read_timeout(Some(LIMIT)).unwrap();
+    send(&mut host, args);
+    send(&mut host, &Frame::StdinEof);
+    (host, spawn_serve(r, guest))
+}
+
 /// `serve` を別スレッドで回す。回収は `reap_own` を回すスレッドで行う。
 fn spawn_serve(r: Relay, guest: UnixStream) -> Served {
     spawn_serve_at(r, guest, Instant::now())
@@ -117,9 +129,7 @@ fn join(h: Served) -> Outcome {
 #[test]
 fn mac4_2273_deadline_stops_running_cli() {
     let t0 = Instant::now();
-    let (mut h, j) = start(relay());
-    send(&mut h, &args(300, "sleep 30"));
-    send(&mut h, &Frame::StdinEof);
+    let (mut h, j) = start_with_request(relay(), &args(300, "sleep 30"));
     assert_eq!(collect(&mut h).last, Frame::Reject(RejectReason::Timeout));
     let o = join(j);
     assert_eq!(
@@ -137,9 +147,7 @@ fn mac4_2273_deadline_stops_running_cli() {
 #[test]
 fn mac4_2273_streaming_cli_deadline_replies_timeout() {
     let t0 = Instant::now();
-    let (mut h, j) = start(relay());
-    send(&mut h, &args(1000, "yes"));
-    send(&mut h, &Frame::StdinEof);
+    let (mut h, j) = start_with_request(relay(), &args(1000, "yes"));
     let g = collect(&mut h);
     assert_eq!(g.last, Frame::Reject(RejectReason::Timeout));
     assert!(g.out.starts_with(b"y\n"), "{}", g.out.len());
@@ -173,9 +181,7 @@ fn mac4_2273_host_not_reading_is_timeout() {
         ..relay()
     };
     let t0 = Instant::now();
-    let (mut h, j) = start(r);
-    send(&mut h, &args(60_000, "head -c 10000000 /dev/zero"));
-    send(&mut h, &Frame::StdinEof);
+    let (mut h, j) = start_with_request(r, &args(60_000, "head -c 10000000 /dev/zero"));
     // ホストは読まない。止めた後に読むと、出力のフレームの後に最後のフレームは無い。
     let o = join(j);
     assert_eq!(
@@ -274,9 +280,7 @@ fn mac4_2273_exit_unwritable_until_deadline_replies_timeout() {
 #[test]
 fn mac4_2273_descendant_holding_output_does_not_block() {
     let t0 = Instant::now();
-    let (mut h, j) = start(relay());
-    send(&mut h, &args(10_000, "sleep 30 & echo $!; echo hi"));
-    send(&mut h, &Frame::StdinEof);
+    let (mut h, j) = start_with_request(relay(), &args(10_000, "sleep 30 & echo $!; echo hi"));
     let g = collect(&mut h);
     assert_eq!(g.last, Frame::Exit(ExitStatus::Code(0)));
     let o = join(j);
@@ -329,9 +333,7 @@ fn mac4_2273_stdin_roundtrip_and_signal() {
     );
     join(j);
 
-    let (mut h, j) = start(relay());
-    send(&mut h, &args(10_000, "kill -9 $$"));
-    send(&mut h, &Frame::StdinEof);
+    let (mut h, j) = start_with_request(relay(), &args(10_000, "kill -9 $$"));
     assert_eq!(collect(&mut h).last, Frame::Exit(ExitStatus::Signal(9)));
     join(j);
 }
@@ -462,9 +464,7 @@ fn mac4_2273_spawn_failure_is_spawn() {
 /// CLI は絶対パスに限る。相対パス（`PATH`・作業ディレクトリで解決されうる）は起動せず `Spawn` で断る（#5292）。
 #[test]
 fn mac4_2273_relative_cli_is_spawn() {
-    let (mut h, j) = start(Relay::new(PathBuf::from("sh")));
-    send(&mut h, &args(10_000, "true"));
-    send(&mut h, &Frame::StdinEof);
+    let (mut h, j) = start_with_request(Relay::new(PathBuf::from("sh")), &args(10_000, "true"));
     assert_eq!(collect(&mut h).last, Frame::Reject(RejectReason::Spawn));
     assert_eq!(join(j).result, Err(RejectReason::Spawn));
 }

@@ -24,7 +24,7 @@
 //!   非 0 で終わり（ロックも外れている）、失敗を回転ログに残す（#2281）
 //! - K: 起動前に stderr の sink（スレッドを作る）を使った保持役は VM を起動せず `FAILED_PRECONDITION` で終わる（#2281）
 //! - L: 中継（relay）が要求を VM へ渡し、応答とエラー（コードと文言）をそのまま返し、登録簿に触れず、ログに要求の中身を
-//!   写さない（#2281）
+//!   写さない。登録の無い ID の delete も VM へ渡し、未登録の create は渡さずに断る（#2281・#5414）
 //! - M: 中継の実行中も受付が status に応え、待ち行列の満杯は実行せず `RESOURCE_EXHAUSTED` を返し、実行の前に切断した
 //!   起動役の要求は実行しない（`abandoned`。#2281・#5345）
 //! - N: 中継の実行中に猶予が過ぎると、待ち行列の中継は実行せず `UNAVAILABLE` を返し、実行中の 1 件が終わってから VM を
@@ -59,6 +59,9 @@ mod unix {
 
     use fandhe_container_core::oci_runtime::exit_code_for;
     use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
+    use fandhe_container_plugin::runtime_rpc::{
+        CreateBody, DeleteBody, RuntimeAnnotations, RuntimeBundle,
+    };
     use fandhe_container_plugin::{
         Frame, IdBody, JsonLinesPeerAuthObserver, MessageId, RpcTimeout, RuntimeDir, RuntimeId,
         RuntimeRequest, RuntimeResponse, RuntimeState, StatusBody, UdsStream,
@@ -67,7 +70,7 @@ mod unix {
     use fandhe_container_supervisor::vm_keeper::client::{KeeperClient, RelayError};
     use fandhe_container_supervisor::vm_keeper::lock::KeeperLock;
     use fandhe_container_supervisor::vm_keeper::protocol::{
-        Reason, Relay, Request, decode_relay_reply,
+        MSG_CREATE_NOT_REGISTERED, Reason, Relay, Request, decode_relay_reply,
     };
     use fandhe_container_supervisor::vm_keeper::{
         KeeperConfig, RELAY_QUEUE_CAP, VmLifecycle, VmStopOutcome, install_keeper_log, run,
@@ -903,6 +906,42 @@ mod unix {
             (e.code(), e.message()) == (ErrorCode::NotFound, "fake container not found"),
             || format!("missing -> {e:?}"),
         )?;
+        // 登録を外した直後の ID の delete も保持役は断らず、VM の答えが返る。未登録の create だけを VM へ渡さずに断る
+        // （保持役自身は `NOT_FOUND` を答えない。CLI の delete の片付けの前提）。
+        let gone = ContainerId::new("c-gone").map_err(te)?;
+        for r in [client.register(&gone), client.unregister(&gone)] {
+            r.and_then(|r| r.into_result()).map_err(te)?;
+        }
+        let create = RuntimeRequest::Create(CreateBody {
+            id: rid("c-gone")?,
+            bundle: RuntimeBundle::new("/b").map_err(|e| format!("{e}"))?,
+            annotations: RuntimeAnnotations::new([]).map_err(|e| format!("{e}"))?,
+            instance: None,
+        });
+        for (request, want) in [
+            (
+                RuntimeRequest::Delete(DeleteBody {
+                    id: rid("c-gone")?,
+                    force: false,
+                }),
+                (
+                    ErrorCode::InvalidArgument,
+                    "fake relay accepts only ping and state",
+                ),
+            ),
+            (
+                create,
+                (ErrorCode::FailedPrecondition, MSG_CREATE_NOT_REGISTERED),
+            ),
+        ] {
+            let r = client.relay(&request);
+            let Err(RelayError::Replied(e)) = &r else {
+                return Err(format!("unregistered -> {r:?}"));
+            };
+            check((e.code(), e.message()) == want, || {
+                format!("unregistered -> {e:?}")
+            })?;
+        }
         // 中継は登録簿に触れない。
         let st = client.status().map_err(te)?;
         check(st.refcount == 0, || format!("status -> {st:?}"))?;
@@ -913,11 +952,14 @@ mod unix {
                 )
         })?;
         check(
-            !text.contains("c-relay") && !text.contains("missing"),
+            ["c-relay", "missing", "c-gone"]
+                .iter()
+                .all(|id| !text.contains(id)),
             || format!("the log must not reflect request bodies: {text:?}"),
         )?;
+        // ping・state 2 件・delete の 4 件。create は届かない。
         let marks = std::fs::read_to_string(&marker).map_err(|e| format!("marker: {e}"))?;
-        check(marks == "start\nrelay\nrelay\nrelay\n", || {
+        check(marks == "start\nrelay\nrelay\nrelay\nrelay\n", || {
             format!("vm marker {marks:?}")
         })?;
         println!("vm_keeper: relay passes requests to the vm and returns its responses and errors");

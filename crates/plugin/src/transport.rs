@@ -446,6 +446,7 @@ impl UdsStream {
 
     /// フレーム 1 つを合計 `timeout` 以内に全量送る（PLUG-2・PLUG-5・REPAIR-5）。相手が読まず
     /// 送信バッファが詰まった場合も `Timeout` で打ち切る。失敗後の扱いは [`Self::read_frame`] と同じ。
+    /// 全量を書いた後の失敗は `Timeout` か `Internal` で、`Unavailable` では返さない（呼び出し側の再送の判断が頼る）。
     pub fn write_frame(&mut self, frame: &Frame, timeout: RpcTimeout) -> Result<(), PluginError> {
         if self.poisoned {
             return Err(poisoned_error());
@@ -1549,7 +1550,7 @@ mod imp {
             }
         }
 
-        fn write_all_deadline(
+        pub(super) fn write_all_deadline(
             &mut self,
             bytes: &[u8],
             deadline: Instant,
@@ -2138,6 +2139,21 @@ mod tests {
                 .is_err()
         );
         assert!(stream.poisoned);
+    }
+
+    /// REPAIR-5・MAC-4: 全量を書いた後に期限が過ぎていれば、相手が切断済みでも `Unavailable` でなく `Timeout`
+    /// （再送してよい失敗と読ませない。期限の復元の失敗が `Internal` なのは
+    /// `repair5_restore_failure_handling_depends_on_peer_closed_state` が見る）。
+    #[cfg(unix)]
+    #[test]
+    fn repair5_deadline_after_full_write_is_timeout_not_unavailable() {
+        let mut stream = stream_pair_with_closed_peer();
+        // 残りのバイトが無い = 全量を書き終えた状態。
+        let e = stream
+            .inner
+            .write_all_deadline(&[], std::time::Instant::now())
+            .unwrap_err();
+        assert_eq!(e.code(), PluginErrorCode::Timeout);
     }
 
     /// PLUG-2: bind の ErrorKind 写像（具体値で照合）。

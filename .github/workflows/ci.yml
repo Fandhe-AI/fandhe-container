@@ -151,7 +151,8 @@ on:
       repeat-os:
         description: >-
           繰り返しのステップを回す OS（既定 all は 3 OS と arm64 の Linux で、legs=all のときだけ受ける。ほかの legs では
-          ubuntu-latest か、legs で選んだ OS を指定する。ubuntu-24.04-arm は legs=ubuntu+arm か all。#5643）。legs で選んでいない OS を指すと整合確認のステップが失敗にする。cfg で Windows が対象外の試験は
+          ubuntu-latest か、legs で選んだ OS を指定する。ubuntu-24.04-arm は legs=ubuntu+arm か all。#5643）。
+          legs で選んでいない OS を指すと整合確認のステップが失敗にする。cfg で Windows が対象外の試験は
           Windows 以外を選ぶ（0 件実行で赤になるため。REPAIR-12・PLUG-12・#2768）。PR・push では存在しない
         type: choice
         options:
@@ -673,8 +674,8 @@ jobs:
     # 代償: ubuntu の最後の container_grpc のステップ（開始は約 21〜25 分、試験の watchdog 各 900 秒、
     # 補助の期限 1860 秒）がハングすると、watchdog・補助より先にジョブの上限で取り消される
     # arm64 の Linux の leg（ubuntu-24.04-arm。#4807）は `matrix.os == 'ubuntu-latest'` に当たらないため 60 分になる。
-    # 例外は workflow_dispatch で repeat-os=ubuntu-24.04-arm を選んだときの 90 分（#5643）。委譲スコープの繰り返しは
-    # ジョブ開始から約 32〜34 分後に始まり、後続が約 5 分（2026-12-20 の main の run 3 件）かかるため。
+    # 例外は workflow_dispatch で repeat-user-scope と repeat-os=ubuntu-24.04-arm を選んだときの 90 分（#5643）。
+    # 委譲スコープの繰り返しはジョブ開始から約 32〜34 分後に始まり、後続が約 5 分（2026-12-20 の main の run 3 件）かかるため。
     # 守る関係: ステップ上限 45 分 <= ジョブ上限 90 分 - 開始 約 34 分 - 後続 約 5 分 - 余裕 約 6 分
     # x86_64 の ubuntu を部分に分けた leg（pull_request・push。2026-12-01）も上の ubuntu の 35 分のまま。各部分は
     # 分ける前の 1 本より短く（実測は ci.md「x86_64 の ubuntu の leg の分割」）、上の開始時刻の値は分けない 1 本
@@ -687,7 +688,8 @@ jobs:
       && github.event_name == 'workflow_dispatch' && inputs.repeat-user-scope
       && 90
       || matrix.os == 'ubuntu-24.04-arm'
-      && github.event_name == 'workflow_dispatch' && inputs.repeat-os == 'ubuntu-24.04-arm'
+      && github.event_name == 'workflow_dispatch' && inputs.repeat-user-scope
+      && inputs.repeat-os == 'ubuntu-24.04-arm'
       && 90
       || (matrix.os == 'ubuntu-latest'
       && !(github.event_name == 'workflow_dispatch'

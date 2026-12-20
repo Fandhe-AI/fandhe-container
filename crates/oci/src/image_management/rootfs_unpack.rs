@@ -187,6 +187,8 @@ mod tests {
         use super::super::*;
         use super::fresh_dir;
         use crate::config::parse_image_config_rootfs;
+        use crate::error::OciErrorCode;
+        use crate::image_management::pull::publish_hook;
         use crate::image_management::{
             BlobReuse, ImageStore, ManifestComposition, PullId, PullPublishRequest, PullSession,
             RECORD_FILE,
@@ -557,6 +559,9 @@ mod tests {
             assert_eq!(h.leases(&store), Vec::<PullId>::new());
         }
 
+        /// 公開済みのエントリを使う前・公開の直後の sync の順。
+        const PUBLISHED_SYNCS: [&str; 3] = ["rootfs/sha256", "rootfs", "root"];
+
         /// `ensure_rootfs` のエラーの型。呼び出し側の段の失敗（段の名前と何回目か）を記録の失敗と区別する。
         #[derive(Debug, PartialEq)]
         enum StepError {
@@ -616,7 +621,7 @@ mod tests {
             }
         }
 
-        /// OCI-1・OCI-7・#5411: 層の表現だけ違う公開済みの木は、展開で検証するだけで公開し直さない。
+        /// OCI-1・OCI-7・#5411: 層の表現だけ違う公開済みの木は、展開で検証して sync だけ行い、公開し直さない。
         /// 検証の展開が失敗すればそのエラーを返し、公開済みの木は変えない。
         #[test]
         fn oci1_5411_other_layers_are_verified_without_publishing() {
@@ -630,12 +635,14 @@ mod tests {
             let other = h.other_layer();
             let session = store.begin_pull_generated().expect("pull");
             let extracted = Cell::new(0);
+            publish_hook::take_steps();
             h.run_extract(&session, &other, &|| {
                 extracted.set(extracted.get() + 1);
                 Ok(())
             })
             .expect("verify");
             assert_eq!(extracted.get(), 1);
+            assert_eq!(publish_hook::take_steps(), PUBLISHED_SYNCS);
             // 公開へ進まないため、作業領域のエントリに記録を書かない。
             let staged = session.staging_dir().join("unpack").join("entry");
             assert!(staged.is_dir());
@@ -648,6 +655,7 @@ mod tests {
                 h.run_extract(&session, &other, &|| Err(RootfsRecordError::PublishFailed)),
                 Err(RootfsRecordError::PublishFailed)
             );
+            assert_eq!(publish_hook::take_steps(), Vec::<&str>::new());
             assert_eq!(h.published(), before);
         }
 
@@ -680,19 +688,35 @@ mod tests {
                 let result = h.run_extract(&session, &h.layer, &|| {
                     h.run(&winner, &layer, options, &ok, &ok, &ok)?;
                     before.set(Some(h.published()));
+                    publish_hook::take_steps();
                     Ok(())
                 });
                 assert_eq!(result, expected);
+                let mut steps = vec!["tree", "entry", "publish"];
+                if expected.is_ok() {
+                    steps.extend(PUBLISHED_SYNCS);
+                }
+                assert_eq!(publish_hook::take_steps(), steps);
                 assert_eq!(Some(h.published()), before.take());
             }
         }
 
-        /// OCI-1・SEC-5・#5411: 公開に失敗し、公開済みのエントリが信頼できず照合できないなら
-        /// `PublishFailed` を返し、そのエントリは消さない。
+        /// OCI-1・SEC-5・#5411: 公開に失敗し、照合できる公開済みのエントリが無い（無い・信頼できない）なら
+        /// `PublishFailed` を返し、信頼できないエントリは消さない。
         #[test]
         fn oci1_5411_failed_publish_without_trusted_entry_is_publish_failed() {
             let h = Hold::new("publish-fail");
             let store = ImageStore::open(&h.root).expect("open");
+            let session = store.begin_pull_generated().expect("pull");
+            let fail = publish_hook::fail_at("publish");
+            assert_eq!(
+                h.try_ensure(&session, false),
+                Err(RootfsRecordError::PublishFailed)
+            );
+            drop(fail);
+            assert!(!h.entry().exists());
+            session.abort().expect("abort");
+
             // `rootfs/` の無いエントリが展開の間に現れる（空でないため公開の rename が失敗する）。
             let session = store.begin_pull_generated().expect("pull");
             let stray = h.entry().join("stray");
@@ -703,6 +727,76 @@ mod tests {
             assert_eq!(result, Err(RootfsRecordError::PublishFailed));
             assert!(stray.is_dir());
             assert!(!h.entry().join(RECORD_FILE).exists());
+        }
+
+        /// OCI-2・OCI-7・#5401: 初回は 木 → エントリ → 公開 → `rootfs/sha256` → `rootfs` → root の順に通り、
+        /// 公開済みを使う 2 回目は後ろの 3 つの sync だけを通る。
+        #[test]
+        fn oci2_oci7_5401_publish_syncs_in_order() {
+            let h = Hold::new("sync-order");
+            let store = ImageStore::open(&h.root).expect("open");
+            let session = store.begin_pull_generated().expect("pull");
+            publish_hook::take_steps();
+            h.ensure(&session);
+            assert_eq!(
+                publish_hook::take_steps(),
+                [
+                    "tree",
+                    "entry",
+                    "publish",
+                    "rootfs/sha256",
+                    "rootfs",
+                    "root"
+                ]
+            );
+            h.ensure(&session);
+            assert_eq!(publish_hook::take_steps(), PUBLISHED_SYNCS);
+        }
+
+        /// OCI-2・OCI-7・#5401: 公開の前の sync の失敗は公開せずに返す。公開の後の sync の失敗も返すが、公開した木は
+        /// 残り、次の呼び出しが展開せずに sync をやり直す（失敗が続く間は公開済みの木も成功にしない）。
+        #[test]
+        fn oci2_oci7_5401_sync_failure_is_returned() {
+            let order = [
+                "tree",
+                "entry",
+                "publish",
+                "rootfs/sha256",
+                "rootfs",
+                "root",
+            ];
+            for (at, name) in order.into_iter().enumerate() {
+                if name == "publish" {
+                    continue;
+                }
+                let h = Hold::new("sync-fail");
+                let store = ImageStore::open(&h.root).expect("open");
+                let session = store.begin_pull_generated().expect("pull");
+                publish_hook::take_steps();
+                let fail = publish_hook::fail_at(name);
+                let err = h.try_ensure(&session, false).expect_err(name);
+                assert!(
+                    matches!(err, RootfsRecordError::Store(_)),
+                    "{name}: {err:?}"
+                );
+                assert_eq!(err.code(), OciErrorCode::Internal, "{name}");
+                assert_eq!(publish_hook::take_steps(), order[..=at], "{name}");
+                let published = at > 2;
+                assert_eq!(h.entry().join(RECORD_FILE).is_file(), published, "{name}");
+                assert_eq!(h.entry().exists(), published, "{name}");
+                if published {
+                    // 展開器は呼ばれれば PublishFailed を返す。Store なら展開せずに sync で失敗している。
+                    let again = h.try_ensure(&session, true).expect_err(name);
+                    assert_eq!(again, err, "{name}");
+                    drop(fail);
+                    h.try_ensure(&session, true).expect("retry");
+                } else {
+                    drop(fail);
+                    // 記録は木の sync の後、エントリの sync の前に書く。
+                    let staged = session.staging_dir().join("unpack").join("entry");
+                    assert_eq!(staged.join(RECORD_FILE).is_file(), name == "entry");
+                }
+            }
         }
     }
 

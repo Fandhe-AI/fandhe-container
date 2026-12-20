@@ -147,6 +147,62 @@ impl LeasedBlob {
     }
 }
 
+/// 展開済み rootfs の公開の 1 段（sync か `renameat`）を行う。試験では段の順を記録し、失敗を注入できる。
+fn publish_step(
+    name: &'static str,
+    run: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    publish_hook::enter(name)?;
+    #[cfg(not(test))]
+    let _ = name;
+    run()
+}
+
+/// 試験用: このスレッドで通った [`publish_step`] の段を記録し、指定した段を失敗させる（OCI-2・OCI-7）。
+#[cfg(test)]
+pub(super) mod publish_hook {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static STEPS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        static FAIL: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn enter(name: &'static str) -> std::io::Result<()> {
+        STEPS.with(|s| s.borrow_mut().push(name));
+        if FAIL.with(Cell::get) == Some(name) {
+            return Err(std::io::Error::other("injected publish step failure"));
+        }
+        Ok(())
+    }
+
+    /// [`fail_at`] の注入を drop で解く。試験が途中で panic しても、同じスレッドの次の試験へ残さない。
+    #[cfg(unix)]
+    #[must_use = "drop すると注入が解ける"]
+    pub(in crate::image_management) struct FailGuard(());
+
+    #[cfg(unix)]
+    impl Drop for FailGuard {
+        fn drop(&mut self) {
+            FAIL.with(|f| f.set(None));
+        }
+    }
+
+    /// 返したガードを持つ間、段 `name` を失敗させる。
+    #[cfg(unix)]
+    pub(in crate::image_management) fn fail_at(name: &'static str) -> FailGuard {
+        FAIL.with(|f| f.set(Some(name)));
+        FailGuard(())
+    }
+
+    /// 前回の呼び出しの後に通った段を取り出す。
+    #[cfg(unix)]
+    pub(in crate::image_management) fn take_steps() -> Vec<&'static str> {
+        STEPS.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+}
+
 /// 展開先の作業領域の名前（`staging/<id>/unpack`）。
 const UNPACK_DIR_NAME: &str = "unpack";
 
@@ -187,12 +243,14 @@ impl UnpackDir {
         dest: &PublishedRootfsDir,
         dest_name: &str,
     ) -> std::io::Result<()> {
-        self.inner.rename_child_into(name, &dest.sha256, dest_name)
+        publish_step("publish", || {
+            self.inner.rename_child_into(name, &dest.sha256, dest_name)
+        })
     }
 
     /// このディレクトリを fsync する。公開の前に、直下の `unpack-record` などの作成を永続化するために呼ぶ。
     pub fn sync(&self) -> Result<(), OciError> {
-        self.inner.sync().map_err(|_| {
+        publish_step("entry", || self.inner.sync()).map_err(|_| {
             err(
                 OciErrorCode::Internal,
                 "failed to sync the unpack directory",
@@ -203,7 +261,7 @@ impl UnpackDir {
     /// このディレクトリが属する FS 全体を永続化する（Linux は `syncfs(2)`。他の OS は何もしない）。
     /// 記録を書く前に、展開した木の中身を永続化するために呼ぶ（#5395・OCI-2・OCI-7）。
     pub fn sync_filesystem(&self) -> Result<(), OciError> {
-        self.inner.sync_filesystem().map_err(|_| {
+        publish_step("tree", || self.inner.sync_filesystem()).map_err(|_| {
             err(
                 OciErrorCode::Internal,
                 "failed to sync the unpacked file system",
@@ -1164,9 +1222,9 @@ impl PullSession<'_> {
     /// `dir` の `sha256`・`rootfs`・ストアの root をこの順に fsync する（公開の `renameat` と、新設しうる祖先の
     /// 名前を永続化する）。公開の直後と、公開済みのエントリを使う前に呼ぶ（先に公開した pull の sync が済んだとは限らない）。
     pub fn sync_published_rootfs_dir(&self, dir: &PublishedRootfsDir) -> Result<(), OciError> {
-        dir.sha256.sync().map_err(|_| sync_err())?;
-        dir.rootfs.sync().map_err(|_| sync_err())?;
-        self.store.handle().sync().map_err(|_| sync_err())
+        publish_step("rootfs/sha256", || dir.sha256.sync()).map_err(|_| sync_err())?;
+        publish_step("rootfs", || dir.rootfs.sync()).map_err(|_| sync_err())?;
+        publish_step("root", || self.store.handle().sync()).map_err(|_| sync_err())
     }
 
     /// 公開済み rootfs の親 `<root>/rootfs` だけを（無ければ 0700 で）作って開く。呼び出し側が [`PublishedRootfsParent::metadata`]

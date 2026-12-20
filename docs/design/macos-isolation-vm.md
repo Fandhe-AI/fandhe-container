@@ -46,7 +46,8 @@ bundle の検証 → plugin の検証と死活確認
     `FAILED_PRECONDITION`（終了コード 5）で断る。登録だけが残った ID は、既定の経路でもう一度 delete して登録を外してから vm で作る
   - 既定・`--isolation shared-vm`: vm 用ディレクトリが在れば断る
 - 大文字小文字だけ違う ID の照合（IO-5・#5451）: どちらの経路の create も、もう一方の経路と同じ経路の両方を ASCII の
-  大文字小文字を無視して照合し、当たれば既定の経路どうしと同じ `ALREADY_EXISTS`（終了コード 4・同じ文言）で断る
+  大文字小文字を無視して照合し、当たれば既定の経路どうしと同じ `ALREADY_EXISTS`（終了コード 4・同じ文言）で断る。
+  文言は `a container id differing only in case is already in use`。下の 3 つのどれで当たっても正しいよう、場所は言わない（#5648）
   - 見る物: 既定の共有ルートの項目（両経路の create）、全部の vm 用ディレクトリの `container-id`（両経路の create）、既定の
     保持役の所属記録（vm の create だけ）
   - 数えない物: `container-id` が無い・途中まで（保持役の起動より前に置くので、コンテナも無い）・読めない・ディレクトリの

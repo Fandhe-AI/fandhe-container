@@ -841,7 +841,7 @@ mod mac {
                 fx.fails(
                     &create(isolation, "K1"),
                     4,
-                    r#"{"level":"error","event":"oci_runtime_error","op":"create","code":"ALREADY_EXISTS","message":"a bundle for a container id differing only in case is already in the vm share"}"#,
+                    r#"{"level":"error","event":"oci_runtime_error","op":"create","code":"ALREADY_EXISTS","message":"a container id differing only in case is already in use"}"#,
                 );
             }
             assert_eq!(vm_dirs(fx), dirs, "no vm directory is made");

@@ -4599,13 +4599,13 @@ mod tests {
                 let CliExit::Runtime(e) = scene.run(&argv) else {
                     panic!("{isolation}: a case variant must be refused");
                 };
-                let want = keeper_bundle::case_variant_exists();
                 assert_eq!(
                     (e.op(), e.code(), e.message()),
                     (
                         LifecycleOp::Create,
                         ErrorCode::AlreadyExists,
-                        want.message()
+                        // どこで当たっても正しい、場所を言わない文言（#5648）。
+                        "a container id differing only in case is already in use"
                     ),
                     "{isolation}"
                 );

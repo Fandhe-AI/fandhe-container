@@ -132,10 +132,13 @@ pub(super) fn differs_only_in_case(name: &[u8], id: &str) -> bool {
 }
 
 /// 大文字小文字だけ違う ID が在るときの create の `ALREADY_EXISTS`（既定・`--isolation vm` の両経路で同じ）。
+///
+/// 共有ルートの項目・vm 用ディレクトリの `container-id`・既定の保持役の所属記録のどれで当たっても返すので、
+/// 文言は場所を言わない（#5648）。
 pub(super) fn case_variant_exists() -> TraitError {
     TraitError::new(
         ErrorCode::AlreadyExists,
-        "a bundle for a container id differing only in case is already in the vm share",
+        "a container id differing only in case is already in use",
     )
 }
 

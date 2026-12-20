@@ -16,6 +16,7 @@ use fandhe_container_supervisor::logs::cri::TeeLogSink;
 use fandhe_container_supervisor::logs::{
     CaptureSummary, LinePart, LogCapture, LogSink, MAX_LINE_BYTES, MemoryLogSink, OutputStreams,
     PartEnd, QueuedLogSink, ReaderBudget, ReopenGate, RetiredWriter, SinkOutcome, StreamKind,
+    WriterReport,
 };
 
 const K: usize = MAX_LINE_BYTES;
@@ -437,4 +438,117 @@ fn sup7_cri2_4946_recoverable_failure_counts_spanning_line_once_and_resumes() {
         *flaky.written.lock().unwrap(),
         vec![(b"ok".to_vec(), PartEnd::Lf)]
     );
+}
+
+/// 回復できる記録先: 内容なしの終端（`Dropped`）の書き込みで失敗状態に入る。門は [`Gated`] と同じ。
+struct FailsOnDropped {
+    events: Mutex<Sender<(u64, PartEnd, usize)>>,
+    gate: Mutex<Receiver<()>>,
+    failed: Mutex<bool>,
+}
+
+impl LogSink for FailsOnDropped {
+    fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+        unreachable!("the writer calls append_part")
+    }
+
+    fn append_part(
+        &self,
+        _: StreamKind,
+        bytes: &[u8],
+        part: LinePart<'_>,
+    ) -> Result<(), TraitError> {
+        let _ = self
+            .events
+            .lock()
+            .unwrap()
+            .send((part.index, part.end, bytes.len()));
+        let _ = self.gate.lock().unwrap().recv_timeout(WAIT);
+        let mut failed = self.failed.lock().unwrap();
+        *failed |= part.end == PartEnd::Dropped;
+        if *failed {
+            return Err(TraitError::new(ErrorCode::Internal, "injected"));
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), TraitError> {
+        Ok(())
+    }
+
+    fn owns_failure_state(&self) -> bool {
+        true
+    }
+
+    fn failure_code(&self) -> Option<ErrorCode> {
+        self.failed.lock().unwrap().then_some(ErrorCode::Internal)
+    }
+}
+
+/// 渡したバイト列を返し終えたら読み取りエラーを返す読み取り側（行の終端を届けずに捕捉を終える）。
+struct ThenError(std::io::Cursor<Vec<u8>>);
+
+impl Read for ThenError {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.read(out)? {
+            0 => Err(std::io::Error::other("injected")),
+            n => Ok(n),
+        }
+    }
+}
+
+/// 1 本のストリームだけを捕捉し、読み終えるまで待つ。
+fn capture_one(sink: Arc<dyn LogSink>, reader: Box<dyn Read + Send>, stdout: bool) {
+    let (out, err) = if stdout {
+        (Some(reader), None)
+    } else {
+        (None, Some(reader))
+    };
+    let budget = ReaderBudget::with_max_limit();
+    let cap = LogCapture::start(OutputStreams::new(&budget, out, err), sink).expect("start");
+    cap.drain(WAIT).expect("drain");
+}
+
+/// 読み取りエラーで終端の来ない stdout の行 "a" を書いている間に、次の捕捉の stderr の 3 行で列を埋め、
+/// その次の捕捉の stdout の行頭を満杯で捨てて "a" を内容なしの終端で閉じる（再起動で捕捉を作り直す順。SUP-3）。
+/// 門を開けて締め切り、報告を返す。
+fn close_open_line_by_full_head(
+    inner: Arc<dyn LogSink>,
+    ev: &Events,
+    gate: Sender<()>,
+) -> WriterReport {
+    let q = Arc::new(QueuedLogSink::new(inner, "q"));
+    let a = ThenError(std::io::Cursor::new(vec![b'a'; K + 1]));
+    capture_one(q.clone(), Box::new(a), true);
+    assert_eq!(recv(ev), (0, PartEnd::Continued, K));
+    capture_one(
+        q.clone(),
+        Box::new(std::io::Cursor::new(line(K).repeat(3))),
+        false,
+    );
+    capture_one(q.clone(), Box::new(std::io::Cursor::new(line(K))), true);
+    drop(gate);
+    q.close(Instant::now() + WAIT)
+}
+
+/// SUP-7・REPAIR-4: 満杯の行頭が閉じた書きかけの行 "a" は、記録先の失敗でも捨てた行に 1 回数える（#5128）。
+/// 回復しない失敗は "a" の書き込みで起き、列の stderr の 3 行・"a"・捨てた行頭の 5 行。回復しうる失敗は
+/// "a" を閉じる終端の書き込みで起き、"a"・捨てた行頭の 2 行。
+#[test]
+fn sup7_5128_line_closed_by_full_head_is_counted_on_sink_failure() {
+    let (inner, ev, gate) = gated(Some(ErrorCode::Unavailable));
+    let r = close_open_line_by_full_head(inner, &ev, gate);
+    let got = (r.settled, r.dropped_lines, r.failed);
+    assert_eq!(got, (true, 5, Some(ErrorCode::Unavailable)));
+
+    let (etx, ev) = mpsc::channel();
+    let (gate, grx) = mpsc::channel();
+    let inner = Arc::new(FailsOnDropped {
+        events: Mutex::new(etx),
+        gate: Mutex::new(grx),
+        failed: Mutex::new(false),
+    });
+    let r = close_open_line_by_full_head(inner, &ev, gate);
+    let got = (r.settled, r.dropped_lines, r.failed);
+    assert_eq!(got, (true, 2, Some(ErrorCode::Internal)));
 }

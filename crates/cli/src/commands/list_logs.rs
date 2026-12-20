@@ -9,7 +9,7 @@
 //!   （`@container-logs/<id>.log*`）の削除は core の delete の成功後に `stop_delete` が行う。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - logs: 利用者向けの期限フラグ（`--until` 等）は v0.1 では足さない（決定（12-10、窓口の判断）。理由は supervisor の
+//! - logs: 利用者向けの期限フラグ（`--until` 等）は v0.1 では足さない（決定（2026-12-10、窓口の判断）。理由は supervisor の
 //!   `logs::reader` の module doc）。追従の遅延の短縮（inotify / kqueue）は行わない。
 //! - list の JSON 出力・bundle 列: JSON を手組みしない（REPAIR-2）ため serde 系の配線か core の公開ライタが前提（TASK-95・
 //!   TASK-98）。

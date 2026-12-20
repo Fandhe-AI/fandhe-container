@@ -102,7 +102,7 @@ rootful 時に、本リポのコードが行う特権操作と、それに要す
 - root 所有・他ユーザー書き込み不可のパスに置く（PLUG-11 と同じ考え方）。コピー・再配置で属性（setuid ビット・xattr）が失われる、または意図せず残る場合の扱いをインストール手順で定義する
 - 受け取る引数・環境変数・パスを未検証で exec・パス連結に使わない。呼び出し元の非特権ユーザーが任意の特権操作をさせられない最小の入口に限る
 - (c) では、ランチャーが ambient capability を付けて supervisor を exec するため、supervisor の実行ファイルの改変はそのままランタイム側の権限取得になる。supervisor の実行ファイル本体と、そこへ至る親ディレクトリのすべての要素を、root（または信頼するインストール所有者）所有かつ他ユーザー書き込み不可にする。symlink を辿る場合は、解決後の実体とその親ディレクトリにも同じ条件を課す
-- ランチャーは exec の直前に supervisor の実体を検証する。パスを `open` して得た fd に対し `fstat` で所有者・パーミッション（グループ・他者の書き込みビットが無いこと）・通常ファイルであることを確認し、`/proc/self/fd` 経由や `execveat`（fd 指定）で検証した同一の実体を exec する。検証と exec の間の差し替え（TOCTOU）を避けるため、パス文字列で検証して別途パスで exec する方式にしない。許可済みハッシュ・署名との照合は v0.1 では行わない（決定 12-10、窓口の判断。理由は 12 章）。検証に失敗した場合は 6 章に従い fail-closed とする
+- ランチャーは exec の直前に supervisor の実体を検証する。パスを `open` して得た fd に対し `fstat` で所有者・パーミッション（グループ・他者の書き込みビットが無いこと）・通常ファイルであることを確認し、`/proc/self/fd` 経由や `execveat`（fd 指定）で検証した同一の実体を exec する。検証と exec の間の差し替え（TOCTOU）を避けるため、パス文字列で検証して別途パスで exec する方式にしない。許可済みハッシュ・署名との照合は v0.1 では行わない（決定 2026-12-10、窓口の判断。理由は 12 章）。検証に失敗した場合は 6 章に従い fail-closed とする
 - supervisor のパスは固定の絶対パスまたは同一インストール先からの相対解決に限り、`PATH` 探索や呼び出し元が与える任意パスを受け付けない（既定）
 - core dump・ptrace の可否: `PR_SET_DUMPABLE=0` を `elevate` の前に設定する（#1719 で確定。昇格中の窓で同一 uid の別プロセスから ptrace・`/proc/<pid>/mem`・core dump を受けない）
 - supervisor の入口でも `PR_SET_DUMPABLE=0` を設定する（SUP-14。2026-10-16 に spec へ明記、spec#23、本リポへの取り込みは #2101・#2102）。`execve` は dumpable を 1 に戻し、ランチャー経由の昇格は ambient capability の受け渡しで AT_SECURE・資格情報の変化を伴わないため、ランチャー側の設定だけでは足りない。入口で改めて 0 にしないと、同じ UID の親や他プロセスから ptrace・`/proc/<pid>/`（`mem`・`smaps_rollup`・`exe` 等）の読み取り・core dump を受け、昇格した capability を奪われうる。位置は継承 fd を閉じ、結果チャネルを開いた直後で、引数の検証や起動処理より前。直接起動（ランチャー非経由）でも無条件に設定し、特権経路に限らない。設定に失敗したら結果チャネルへ構造化エラー（`code` は `INTERNAL`、メッセージは `PR_SET_DUMPABLE failed: <kind>`。ERR-1）を書いて非ゼロで終了し、起動しない（fail-closed。6 章）。`execve` での dumpable の扱いなどカーネル挙動の原文照合は 12 章の `prctl(2)`・`execve(2)` の未確認の行に含まれる
@@ -189,7 +189,7 @@ TASK-171 の成果物は `crates/supervisor/src/privilege.rs`（仮称）だが�
 | file capabilities 付きバイナリの AppArmor 等の LSM 下の挙動 | 未確認 |
 | macOS・Windows（VM 内）で本方式が不要であること | 要確認（MAC・WIN 系ビヘイビア） |
 | rootless（CORE-6）経路との関係 | PoC 未検証 |
-| ランチャーの実行時の supervisor の hash / 署名照合の要否（PLUG-11 との整合） | 決定（12-10、窓口の判断）: v0.1 では照合しない（#2661 の受け入れ条件 3）。理由: supervisor は core が登録する plugin でなく CLI と一組で導入するので PLUG-11 の対象外（[plugin-hash-allowlist.md](plugin-hash-allowlist.md) 3.6）。許可一覧も root 所有の場所にしか置けず、信頼の根が所有権の検査と循環して非 root の攻撃者への守りが増えない。改ざんへの守りは導入時の sha256 の照合（#2137。10 章）。残る穴: root による改ざん・オフラインの改ざん（OS の IMA・dm-verity の範囲）。却下案: hash のビルド時の埋め込み・PLUG-11 の一覧の共用・署名検証（鍵の管理が要る）。`doctor` のランチャー診断（#2599）も照合しない |
+| ランチャーの実行時の supervisor の hash / 署名照合の要否（PLUG-11 との整合） | 決定（2026-12-10、窓口の判断）: v0.1 では照合しない（#2661 の受け入れ条件 3）。理由: supervisor は core が登録する plugin でなく CLI と一組で導入するので PLUG-11 の対象外（[plugin-hash-allowlist.md](plugin-hash-allowlist.md) 3.6）。許可一覧も root 所有の場所にしか置けず、信頼の根が所有権の検査と循環して非 root の攻撃者への守りが増えない。改ざんへの守りは導入時の sha256 の照合（#2137。10 章）。残る穴: root による改ざん・オフラインの改ざん（OS の IMA・dm-verity の範囲）。却下案: hash のビルド時の埋め込み・PLUG-11 の一覧の共用・署名検証（鍵の管理が要る）。`doctor` のランチャー診断（#2599）も照合しない |
 | インストール時の入力元のハッシュ照合 | 決定・実装済み（#2137。許可済み sha256 を引数で渡し、複製した一時ファイルを照合する。10 章） |
 | インストール時の署名検証 | 未採用（PLUG-11 の opt-in の将来拡張。差し込む位置は 10 章） |
 | `CAP_AUDIT_READ`（`AUDIT_SECCOMP` の READLOG 購読） | 最小集合に含めない。付与しない（#2237 の D1 A。2026-11-13 決定。`audit-seccomp-reader.md`） |

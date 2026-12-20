@@ -690,12 +690,13 @@ mod tests {
         let base = base.canonicalize().unwrap();
         let plugins =
             crate::test_root::test_root_at(base.join(format!(".fcrp-{}", std::process::id())));
-        let copied = std::process::Command::new("install")
+        let mut install = std::process::Command::new("install");
+        install
             .args(["-m", "755"])
             .arg(std::env::current_exe().unwrap())
-            .arg(plugins.join("fandhe-container-plugin-macos"))
-            .status()
-            .unwrap();
+            .arg(plugins.join("fandhe-container-plugin-macos"));
+        // 期限は AGENTS.md の推奨値。期限切れは補助が kill・回収して `Err` を返す。
+        let copied = crate::reap::run_within(&mut install, Duration::from_secs(10)).unwrap();
         assert!(copied.success());
         let dirs = [PluginSearchDir::new(
             PluginDirKind::System,

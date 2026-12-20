@@ -761,7 +761,7 @@ impl RootfsOverlayOwner {
 impl RootfsOverlayRecord {
     /// 3 層の経路から作る。違反は [`ErrorCode::InvalidArgument`]。
     ///
-    /// lower は絶対パスで、ルートの後は Normal 要素だけ（UTF-8・NUL なし・4096 バイト以下）。
+    /// lower は絶対パスで、ルートの後は Normal 要素だけ（UTF-8・NUL なし・正規化の前の入力で 4096 バイト以下）。
     pub fn new(lower: PathBuf, upper: PathBuf, work: PathBuf) -> Result<Self, TraitError> {
         let bad = |m: String| TraitError::new(ErrorCode::InvalidArgument, m);
         let lower =
@@ -826,10 +826,16 @@ impl std::fmt::Debug for RootfsOverlayRecord {
 }
 
 /// 絶対パスを検証し、ルートと Normal 要素だけで組み直して返す（UTF-8・NUL なし・4096 バイト以下）。
+///
+/// 長さは組み直す前の入力で見る。組み直しで長くはならないので、戻り値も上限に収まり、再び渡しても通る
+/// （状態ファイルには戻り値を書くため、保存した記録は読み直せる。OCI-5）。
 fn normalize_absolute(path: &Path) -> Result<PathBuf, &'static str> {
     let mut parts = path.components();
     if parts.next() != Some(std::path::Component::RootDir) {
         return Err("must be absolute");
+    }
+    if path.as_os_str().len() > MAX_IMAGE_ROOTFS_PATH_BYTES {
+        return Err("is too long");
     }
     let mut out = PathBuf::from("/");
     for c in parts {
@@ -846,9 +852,6 @@ fn normalize_absolute(path: &Path) -> Result<PathBuf, &'static str> {
     }
     if out.parent().is_none() {
         return Err("must not be the root");
-    }
-    if out.as_os_str().len() > MAX_IMAGE_ROOTFS_PATH_BYTES {
-        return Err("is too long");
     }
     Ok(out)
 }
@@ -1839,6 +1842,32 @@ mod tests {
         for (got, want) in cases {
             let e = got.unwrap_err();
             assert_eq!((e.code(), e.message()), (ErrorCode::InvalidArgument, want));
+        }
+    }
+
+    /// OCI-5・#5462: lower の上限は入力の長さで見る。正規化で短くなる超過も拒み、ちょうど 4096 バイトは通す。
+    #[test]
+    fn oci5_5462_rootfs_overlay_lower_length_is_checked_on_input() {
+        let mk = |l: String| RootfsOverlayRecord::new(l.into(), "u".into(), "w".into());
+        let plain = format!("/{}", "a".repeat(4095));
+        // 区切りと `.` の連なりは、正規化の後はどちらも `/s` になる。
+        let slashes = format!("{}s", "/".repeat(4095));
+        let dots = format!("{}/s", "/.".repeat(2047));
+        for (input, want) in [(&plain, plain.as_str()), (&slashes, "/s"), (&dots, "/s")] {
+            assert_eq!(input.len(), 4096);
+            assert_eq!(mk(input.clone()).unwrap().lower(), Path::new(want));
+        }
+        for over in [
+            format!("{plain}a"),
+            format!("/{slashes}"),
+            format!("/{dots}"),
+        ] {
+            assert_eq!(over.len(), 4097);
+            let e = mk(over).unwrap_err();
+            assert_eq!(
+                (e.code(), e.message()),
+                (ErrorCode::InvalidArgument, "overlay lower path is too long")
+            );
         }
     }
 

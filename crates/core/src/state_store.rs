@@ -6217,6 +6217,27 @@ mod tests {
         );
     }
 
+    /// OCI-5・#5462: 記録へ書くのは正規化後の lower なので、入力が上限ちょうどでも再オープン後に読める。
+    #[test]
+    fn oci5_5462_rootfs_overlay_lower_at_limit_survives_reopen() {
+        let t = TmpDir::new("overlaymax");
+        let plain = format!("/{}", "a".repeat(4095));
+        let slashes = format!("{}s", "/".repeat(4095));
+        for (id, input, saved) in [
+            ("plain", &plain, plain.as_str()),
+            ("slashes", &slashes, "/s"),
+        ] {
+            let ov = RootfsOverlayRecord::new(input.into(), "u".into(), "w".into()).unwrap();
+            let req = CreateStateRequest::new(ContainerStatus::created(cid(id), None), bundle())
+                .unwrap()
+                .with_rootfs_overlay(ov);
+            t.open().create(&req).unwrap();
+            assert_eq!(read_json(&t, id)["rootfsOverlay"]["lower"], saved);
+            let got = t.open().get(&GetStateRequest::new(cid(id))).unwrap();
+            assert_eq!(got.rootfs_overlay().unwrap().lower(), Path::new(saved));
+        }
+    }
+
     /// OCI-2・SEC-1・#5395: 所有の証跡は `rootfsOverlay.owner` に具体値で書かれ、update と再オープンの後も同じ値で
     /// 読める。欄の無い記録は証跡なし（`None`）として読む。
     #[test]

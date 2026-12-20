@@ -31,7 +31,7 @@
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -91,7 +91,8 @@ type FallbackFactory = Arc<dyn Fn() -> Box<dyn AuditFallback> + Send + Sync>;
 type FailureNotifier = Arc<dyn Fn(&AuditWriteFailure, Option<Instant>) + Send + Sync>;
 /// 主経路の 1 回分の書き込み（パスを開いて 1 件追記）。隔離した子の中で実行される。
 type PrimaryStep = Arc<dyn Fn(&Path, &AuditRecord) -> Result<(), AuditWriteError> + Send + Sync>;
-/// 通知の出力先の生成関数（隔離した子の中で呼ぶ）。
+/// 通知の出力先の生成関数（隔離した子の中で呼ぶ）。返す writer は生存中ずっと出力先の排他を握る
+/// （stderr はそのロック。[`thread_line_emitter`] が取り残しの印をその内側で確かめるため）。
 type NotifyOut = Arc<dyn Fn() -> Box<dyn Write> + Send + Sync>;
 
 /// 未回収の子（SIGKILL 後も回収できなかった D 状態等）を保持する上限。到達したら新規 fork を避ける。
@@ -656,16 +657,9 @@ fn isolated_notifier(out: NotifyOut, wait: Duration) -> FailureNotifier {
     })
 }
 
-/// 書き込み時に毎回 stderr をロックする `Write`（ロック取得も通知側で行う）。
-struct StderrLine;
-
-impl Write for StderrLine {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        std::io::stderr().lock().write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        std::io::stderr().lock().flush()
-    }
+/// 本番の通知の出力先。stderr のロックを writer の生存中ずっと握る（[`NotifyOut`] の契約）。
+fn locked_stderr() -> Box<dyn Write> {
+    Box::new(std::io::stderr().lock())
 }
 
 /// 符号化済みの通知（1 行分のバイト列）を出す関数。
@@ -706,7 +700,11 @@ fn wait_thread_released(baseline: Option<u64>, hard: Option<Instant>) {
 ///
 /// 生成時にはスレッドを起動しない（遅延起動）。未完了スレッドが `cap` 件に達していれば通知を捨てる。完了を
 /// `wait` 以内に確認できたら join し、スレッド数が戻るのを待つ（[`wait_thread_released`]）。
-/// **限界**: 出力先が詰まり続けるとそのスレッドは残る（以後の fork は拒否される。fail-closed）。
+/// - 時間切れ: スレッドを切り離し、取り残しの印を立てる。スレッドは `make()` で出力先の排他を取ってから印を
+///   見て、立っていれば書かない。印と書き込みが同じ排他の内側にあるため、印を立てた後に排他を取る書き手
+///   （CLI の最終のエラー行。ERR-1）より後に通知は出ない（#5225）。取り残した 1 行は欠ける（拒否は覆らない）
+/// - 限界: 出力先が詰まり続けるとそのスレッドは残る（以後の fork は拒否される。fail-closed）。排他を通らない
+///   書き手（fd への直の書き込み）との順序は守れない
 fn thread_line_emitter(
     make: impl Fn() -> Box<dyn Write> + Send + Sync + 'static,
     cap: usize,
@@ -727,14 +725,20 @@ fn thread_line_emitter(
         let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
         let make = Arc::clone(&make);
         let counter = Arc::clone(&in_flight);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&abandoned);
         let baseline = current_threads();
         let spawned = std::thread::Builder::new()
             .name("audit-notify".into())
             .spawn(move || {
+                // 排他を取ってから印を見る（順を逆にすると、見た後に最終行が先に出うる）。
                 let mut out = make();
-                // 書き込み失敗は握りつぶす（拒否経路を止めない）。
-                let _ = out.write_all(&line);
-                let _ = out.flush();
+                if !seen.load(Ordering::Acquire) {
+                    // 書き込み失敗は握りつぶす（拒否経路を止めない）。
+                    let _ = out.write_all(&line);
+                    let _ = out.flush();
+                }
+                drop(out);
                 counter.fetch_sub(1, Ordering::AcqRel);
                 let _ = ack_tx.try_send(());
             });
@@ -747,6 +751,8 @@ fn thread_line_emitter(
                 if ack_rx.recv_timeout(wait).is_ok() {
                     let _ = handle.join();
                     wait_thread_released(baseline, hard);
+                } else {
+                    abandoned.store(true, Ordering::Release);
                 }
             }
             Err(_) => {
@@ -808,7 +814,7 @@ impl FileAuditSink {
                 timeout: PRIMARY_WRITE_TIMEOUT,
             },
             fallback: production_fallback(),
-            notify: isolated_notifier(Arc::new(|| Box::new(StderrLine)), NOTIFY_WAIT),
+            notify: isolated_notifier(Arc::new(locked_stderr), NOTIFY_WAIT),
         }
     }
 
@@ -1440,6 +1446,58 @@ mod tests {
             took.saturating_sub(budget)
         );
         drop(hold_tx);
+    }
+
+    /// 書いた分を共有の出力へ足し、破棄のときに知らせる（通知のスレッドが書くか書かないかを決め終えた印）。
+    struct Tail {
+        out: Arc<Mutex<Vec<u8>>>,
+        done: mpsc::Sender<()>,
+    }
+
+    impl Write for Tail {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.out.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for Tail {
+        fn drop(&mut self) {
+            let _ = self.done.send(());
+        }
+    }
+
+    /// ERR-1・REPAIR-5・#5225: 出力先の排他を取る段で止まったまま期限で切り離された通知のスレッドは、その後に
+    /// 最終行が書かれてから排他を取れても書かない（通知が最終行より後に出ない）。
+    #[test]
+    fn err1_5225_abandoned_notice_is_not_written_after_the_final_line() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let gate_rx = Mutex::new(gate_rx);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let o = Arc::clone(&out);
+        let emit = thread_line_emitter(
+            move || {
+                let _ = gate_rx.lock().unwrap().recv();
+                Box::new(Tail {
+                    out: Arc::clone(&o),
+                    done: done_tx.clone(),
+                })
+            },
+            1,
+            Duration::from_millis(20),
+        );
+        // 門が閉じているので `wait` で必ず時間切れになって戻る。
+        emit(b"notice\n".to_vec(), None);
+        out.lock().unwrap().extend_from_slice(b"final\n");
+        gate_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the notify thread did not finish");
+        assert_eq!(String::from_utf8_lossy(&out.lock().unwrap()), "final\n");
     }
 
     /// SEC-4・REPAIR-4: 期限切れの `Timeout` も、主経路が fork の `EAGAIN` なら message に種別を残す。

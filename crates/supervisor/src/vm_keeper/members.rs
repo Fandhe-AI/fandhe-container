@@ -133,6 +133,14 @@ pub fn recorded(dir: &Path, id: &ContainerId) -> Result<Membership, TraitError> 
     })
 }
 
+/// 記録に、`id` と ASCII の大文字小文字だけが違う ID の行が在るか（世代は問わない。IO-5）。前提とエラーは [`recorded`] と同じ。
+pub fn recorded_case_variant(dir: &Path, id: &ContainerId) -> Result<bool, TraitError> {
+    read(dir, None).map(|m| {
+        m.keys()
+            .any(|k| k != id && k.as_str().eq_ignore_ascii_case(id.as_str()))
+    })
+}
+
 fn read(
     dir: &Path,
     current: Option<Generation>,
@@ -274,6 +282,9 @@ mod tests {
             })
         );
         assert_eq!(recorded(&d, &id("A")), Ok(none));
+        for (other, want) in [("A", true), ("a", false), ("aa", false), ("c", false)] {
+            assert_eq!(recorded_case_variant(&d, &id(other)), Ok(want), "{other}");
+        }
         std::fs::set_permissions(
             d.join(MEMBERS_FILE_NAME),
             std::fs::Permissions::from_mode(0o644),

@@ -9,7 +9,7 @@ MAC-4・CLI-1・STACK-1・TASK-191・#5437。macOS で 1 コンテナ = 1 VM を
 ```text
 <--root>/
 ├── @vm-keeper/                         既定の経路の保持役の基準ディレクトリ（0700）
-│   ├── cli-id-locks/<ID>               ID のロック（IdLock。両経路で共有）
+│   ├── cli-id-locks/<小文字の ID>      ID のロック（IdLock。両経路で共有）
 │   └── fandhe-container/…              既定の保持役の socket・共有ルート・ログ
 └── @vm-keeper-vm/                      vm 用ディレクトリの置き場（0700）
     └── <ID の sha256 の先頭 16 桁>/     vm 用ディレクトリ（0700）
@@ -45,7 +45,19 @@ bundle の検証 → plugin の検証と死活確認
     `cleanup left the registration behind` で終わった後）も保持役が止まっていても見つかる。記録を読めなければ
     `FAILED_PRECONDITION`（終了コード 5）で断る。登録だけが残った ID は、既定の経路でもう一度 delete して登録を外してから vm で作る
   - 既定・`--isolation shared-vm`: vm 用ディレクトリが在れば断る
-  - 照合しないもの: 大文字小文字だけ違う ID（#5451）
+- 大文字小文字だけ違う ID の照合（IO-5・#5451）: どちらの経路の create も、もう一方の経路と同じ経路の両方を ASCII の
+  大文字小文字を無視して照合し、当たれば既定の経路どうしと同じ `ALREADY_EXISTS`（終了コード 4・同じ文言）で断る
+  - 見る物: 既定の共有ルートの項目（両経路の create）、全部の vm 用ディレクトリの `container-id`（両経路の create）、既定の
+    保持役の所属記録（vm の create だけ）
+  - 数えない物: `container-id` が無い・途中まで（保持役の起動より前に置くので、コンテナも無い）・読めない・ディレクトリの
+    名前と合わない（持ち主が分からない）vm 用ディレクトリ。1 つ残っていても、関係の無い ID の create は断らない
+  - 同時の create: IdLock のファイル名を小文字の ID にするので、大文字小文字だけ違う ID も、FS が区別するかによらず
+    直列になる。照合と作成の間に割り込まれない
+  - 残余: 既定の経路の create は所属記録を見ない（大文字小文字だけ違う登録だけが残っていても通る。既定の経路どうしの今の形）。
+    `container-id` を読めない vm 用ディレクトリの ID は見落とす。大文字小文字を区別する FS で、ロック名が ID の綴りのままの
+    前の版の CLI と同時に動かすと、大文字を含む ID は版の間で直列にならない
+  - 前の版で並べて作った ID はそのまま使え、stop・delete もそれぞれに届く（照合は create だけ）。前の版の綴りのロックの
+    ファイル（0 バイト）は消さない。区別しない FS では同じファイルを使い続け、区別する FS では使われずに残る
 - vm の操作（`start`・`stop`・`kill`・`state`・`delete`）と両経路の `create`・`delete` は、同じ IdLock を本体の終わりまで持つ。
   vm の delete の片付け中に来た create・start は vm 用ディレクトリに触らず `TIMEOUT` で返る
 - 保持役は IdLock を取らないため、待ちは輪にならない。持つ間の保持役との通信はそれぞれ期限つき
@@ -73,6 +85,6 @@ bundle の検証 → plugin の検証と死活確認
 
 ## 試験
 
-- 置き場・経路・ロックの順・混在の照合・後始末: `crates/cli/src/commands/keeper_relay.rs` の `mac4_5437_*`・`mac4_5451_*`・`mac4_sec1_5451_*`（偽の保持役）
-- CLI の実行ファイルから保持役の実プロセスを通す一巡・混在の拒否・置き場の検査・空の `container-id` の回収: `crates/plugin-macos/tests/keeper_acceptance.rs`
+- 置き場・経路・ロックの順・混在の照合・後始末: `crates/cli/src/commands/keeper_relay.rs` の `mac4_5437_*`・`mac4_5451_*`・`mac4_sec1_5451_*`・`io5_*5451_*`（偽の保持役）
+- CLI の実行ファイルから保持役の実プロセスを通す一巡・混在と大文字小文字だけ違う ID の拒否・置き場の検査・空の `container-id` の回収: `crates/plugin-macos/tests/keeper_acceptance.rs`
 - 入口の受け付け（macOS 以外の `vm` は `UNIMPLEMENTED`）: `crates/cli/tests/binary_entry.rs`

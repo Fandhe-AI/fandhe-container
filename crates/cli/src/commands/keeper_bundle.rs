@@ -117,18 +117,26 @@ pub(super) fn create_dir(share: &Path, id: &ContainerId) -> Result<PathBuf, Trai
 /// - エラー: 当たれば `ALREADY_EXISTS`、共有ルートの形の違反は `FAILED_PRECONDITION`、読めなければ `INTERNAL`
 pub(super) fn check_case_free(share: &Path, id: &ContainerId) -> Result<(), TraitError> {
     plain_share(share)?;
-    let id = id.as_str().as_bytes();
     for entry in fs::read_dir(share).map_err(|e| placing(&e))? {
         let name = entry.map_err(|e| placing(&e))?.file_name();
-        let name = name.as_encoded_bytes();
-        if name != id && name.eq_ignore_ascii_case(id) {
-            return Err(TraitError::new(
-                ErrorCode::AlreadyExists,
-                "a bundle for a container id differing only in case is already in the vm share",
-            ));
+        if differs_only_in_case(name.as_encoded_bytes(), id.as_str()) {
+            return Err(case_variant_exists());
         }
     }
     Ok(())
+}
+
+/// `name` が `id` と ASCII の大文字小文字だけ違うか（IO-5。経路をまたぐ照合でも同じ判定を使う）。
+pub(super) fn differs_only_in_case(name: &[u8], id: &str) -> bool {
+    name != id.as_bytes() && name.eq_ignore_ascii_case(id.as_bytes())
+}
+
+/// 大文字小文字だけ違う ID が在るときの create の `ALREADY_EXISTS`（既定・`--isolation vm` の両経路で同じ）。
+pub(super) fn case_variant_exists() -> TraitError {
+    TraitError::new(
+        ErrorCode::AlreadyExists,
+        "a bundle for a container id differing only in case is already in the vm share",
+    )
 }
 
 /// [`create_dir`] で作った `dir` へ config.json と rootfs を写し、最後に `dir` を 0755 にする。
@@ -187,13 +195,18 @@ pub(super) fn remove_placed(share: &Path, id: &ContainerId) -> Result<bool, Trai
 
 /// 共有ルート `share` に `id` の bundle が置かれているか（名前のバイト一致。共有ルートが無ければ `false`）。
 ///
-/// - エラー: 共有ルートの形の違反は `FAILED_PRECONDITION`、読めなければ `INTERNAL`
+/// - エラー: 大文字小文字だけ違う項目が在れば `ALREADY_EXISTS`（[`check_case_free`]）、共有ルートの形の違反は
+///   `FAILED_PRECONDITION`、読めなければ `INTERNAL`
 pub(super) fn placed(share: &Path, id: &ContainerId) -> Result<bool, TraitError> {
     match fs::symlink_metadata(share) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         _ => plain_share(share)?,
     }
-    has_entry(share, id).map_err(|e| placing(&e))
+    let exact = has_entry(share, id).map_err(|e| placing(&e))?;
+    if !exact {
+        check_case_free(share, id)?;
+    }
+    Ok(exact)
 }
 
 /// 共有ルートに、名前が ID とバイトで完全一致する項目があるか（大文字小文字を区別しない FS でも綴りで比べる）。

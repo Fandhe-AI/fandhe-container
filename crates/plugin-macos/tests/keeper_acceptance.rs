@@ -821,8 +821,36 @@ mod mac {
         );
         assert_eq!(fx.ok(&["delete", "m1"]), "");
         println!("keeper_acceptance: mixed isolation refused ok");
+        case_variants(fx);
         vm_dir_guards(fx);
         socket_gone(fx);
+    }
+
+    /// IO-5・MAC-4・CLI-1・#5451: 大文字小文字だけ違う ID がどちらの経路に在っても、create は既定の経路どうしと同じ
+    /// `ALREADY_EXISTS`（終了コード 4）で断り、vm 用ディレクトリも保持役も増やさない。在る方の delete の後は作れる。
+    fn case_variants(fx: &Fixture) {
+        let b = fx.bundle("k1", CONFIG);
+        let b_arg = b.to_str().expect("utf-8");
+        let modes = ["shared-vm", "vm"];
+        for exists in modes {
+            let create =
+                |isolation, id| ["create", "--isolation", isolation, "--bundle", b_arg, id];
+            assert_eq!(fx.ok(&create(exists, "k1")), "");
+            let (dirs, keepers) = (vm_dirs(fx), fx.keeper_pids().expect("pid files").len());
+            for isolation in modes {
+                fx.fails(
+                    &create(isolation, "K1"),
+                    4,
+                    r#"{"level":"error","event":"oci_runtime_error","op":"create","code":"ALREADY_EXISTS","message":"a bundle for a container id differing only in case is already in the vm share"}"#,
+                );
+            }
+            assert_eq!(vm_dirs(fx), dirs, "no vm directory is made");
+            assert_eq!(fx.keeper_pids().expect("pid files").len(), keepers);
+            assert_eq!(fx.ok(&["delete", "k1"]), "");
+            assert_eq!(fx.ok(&create(exists, "K1")), "");
+            assert_eq!(fx.ok(&["delete", "K1"]), "");
+        }
+        println!("keeper_acceptance: case variants refused ok");
     }
 
     /// MAC-4・SEC-1・CLI-1・#5451: 置き場 `@vm-keeper-vm` を group / other が使えるなら、vm の create は

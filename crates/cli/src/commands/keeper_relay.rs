@@ -672,7 +672,8 @@ where
 ///   （vm 用ディレクトリの作成・削除と同じ ID の操作を直列にする）。既定の経路のほかの操作は経路を決めたら放す
 /// - create: `--isolation vm` は vm 用ディレクトリを作って容量 1 の保持役へ、省略・`shared-vm` は既定の保持役へ。
 ///   同じ ID がもう一方の経路に在れば `ALREADY_EXISTS`（[`other_isolation`]）で何も作らない。既定の経路は bundle と
-///   所属記録（保持役を起動せずに読む）のどちらかに在れば在るとみなす
+///   所属記録（保持役を起動せずに読む）のどちらかに在れば在るとみなす。大文字小文字だけ違う ID も、経路によらず
+///   `ALREADY_EXISTS`（[`keeper_bundle::case_variant_exists`]。既定の経路どうしは [`create_body`] が照合する。IO-5）
 #[expect(
     clippy::too_many_arguments,
     reason = "試験が差し替える口を引数で受ける"
@@ -711,6 +712,9 @@ fn run_with<T: RouteId>(
                 check_vm_id(dir, id, op_name == "delete")?;
             }
             let exe = keeper_exe()?;
+            if let (Some(_), Some(id)) = (req.create_vm(), req.route_id()) {
+                check_vm_case_free(&locks, id)?;
+            }
             // 同じ ID を 2 つの経路に作らない（経路を選ぶのは vm 用ディレクトリの有無だけのため）。
             let mut made_vm = false;
             match (req.create_vm(), req.route_id(), &vm) {
@@ -722,6 +726,9 @@ fn run_with<T: RouteId>(
                         || default_client.recorded(&id)?.is_recorded()
                     {
                         return Err(other_isolation());
+                    }
+                    if default_client.recorded_case_variant(&id)? {
+                        return Err(keeper_bundle::case_variant_exists());
                     }
                     vm = Some(make_vm_dir(&locks, id.as_str())?);
                     made_vm = true;
@@ -767,14 +774,15 @@ fn single(
     }
 }
 
-/// 同じ ID の create・delete をプロセスをまたいで直列にするロック（`<基準ディレクトリ>/cli-id-locks/<ID>` の flock）。
+/// 同じ ID の create・delete をプロセスをまたいで直列にするロック（`<基準ディレクトリ>/cli-id-locks/<小文字の ID>` の flock）。
 ///
 /// - 範囲: [`run_with`] の「排他」のとおり（create・delete と vm 経路は `body` の終わりまで）。持つのは
 ///   1 つだけで、保持役はこのロックを取らないため、待ちは輪にならない（持つ間の保持役との通信はそれぞれ期限つき）
 /// - 信頼: 置き場は `KeeperClient::new` が確かめた 0700 の `@vm-keeper` の下（経路によらない。同じ UID の CLI だけが
 ///   触る）。vm 用ディレクトリの外に置き、delete の削除で消えない
 /// - 解放: drop で明示 unlock。プロセスの終了でもカーネルが外す。起動役の子は exec で fd（O_CLOEXEC）を閉じる
-/// - 大文字小文字だけが違う ID は、区別しない FS では同じファイルを共有する（直列が増えるだけ）
+/// - 大文字小文字だけが違う ID は、FS が区別するかによらず同じファイルを共有する（create の大文字小文字の照合と
+///   作成の間に、もう一方の create を割り込ませない。IO-5）
 // ponytail: ロックファイルは消さない（ID ごとに 0 バイトが残る）。消すなら unlink 後に取り直したファイルとの照合が要る。
 struct IdLock(std::fs::File);
 
@@ -807,7 +815,7 @@ impl IdLock {
             .truncate(false)
             .mode(0o600)
             .custom_flags(keeper_bundle::O_NONBLOCK | keeper_bundle::O_NOFOLLOW)
-            .open(dir.join(id))
+            .open(dir.join(id.to_ascii_lowercase()))
             .map_err(|_| internal())?;
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             return Err(internal());
@@ -921,34 +929,71 @@ fn vm_dir(locks: &Path, id: &str) -> Result<Option<PathBuf>, TraitError> {
 ///   途中まで書かれた中身は、別の ID と見分けられないので不一致
 /// - エラー: 不一致・欠落（`missing_ok` でなければ）・通常ファイルでないは `FAILED_PRECONDITION`（[`VM_ID_MISMATCH`]）
 fn check_vm_id(dir: &Path, id: &str, missing_ok: bool) -> Result<(), TraitError> {
-    use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let mismatch = || TraitError::new(ErrorCode::FailedPrecondition, VM_ID_MISMATCH);
-    // 非ブロッキング・symlink を辿らない（FIFO 等への差し替えで止まらない。REPAIR-5）。
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(keeper_bundle::O_NONBLOCK | keeper_bundle::O_NOFOLLOW)
-        .open(dir.join(VM_ID_FILE_NAME));
-    let file = match file {
-        Ok(f) => f,
+    let got = match read_vm_id(dir, id.len()) {
+        Ok(got) => got,
         Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(mismatch()),
     };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(mismatch());
-    }
-    let mut got = Vec::new();
-    let limit = u64::try_from(id.len())
-        .map_err(|_| mismatch())?
-        .saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut got)
-        .map_err(|_| mismatch())?;
     if got == id.as_bytes() || (missing_ok && got.is_empty()) {
         Ok(())
     } else {
         Err(mismatch())
     }
+}
+
+/// vm 用ディレクトリに置かれた ID を `len` + 1 バイトまで読む（`len` より長い ID を前方一致で取り違えない）。
+///
+/// 非ブロッキングで開き、symlink を辿らない（FIFO 等への差し替えで止まらない。REPAIR-5）。通常ファイルでなければ失敗。
+fn read_vm_id(dir: &Path, len: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(keeper_bundle::O_NONBLOCK | keeper_bundle::O_NOFOLLOW)
+        .open(dir.join(VM_ID_FILE_NAME))?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let limit = u64::try_from(len).map_or(u64::MAX, |n| n.saturating_add(1));
+    let mut got = Vec::new();
+    file.take(limit).read_to_end(&mut got)?;
+    Ok(got)
+}
+
+/// `id` と大文字小文字だけ違う ID の vm 用ディレクトリが無いことを確かめる（IO-5。どちらの経路の create も作る前に呼ぶ）。
+///
+/// - 前提: 呼び出し側が [`IdLock`]（大文字小文字だけ違う ID で共有）を持ち、[`vm_dir`] が置き場を確かめた後
+/// - 数えない物: ID が無い・途中まで（ID は保持役の起動より前に置くので、コンテナも無い）・読めない・ディレクトリの名前と
+///   合わない（持ち主が分からない）項目。後の 2 つは見落としになりうるが、関係の無い ID の create を断らない方を取る
+/// - エラー: 当たれば `ALREADY_EXISTS`、置き場を読めなければ `INTERNAL`
+// ponytail: vm 用ディレクトリを全件読む（O(コンテナ数)）。数が問題になったら小文字の ID から引ける名前を足す。
+fn check_vm_case_free(locks: &Path, id: &str) -> Result<(), TraitError> {
+    let internal = || {
+        TraitError::new(
+            ErrorCode::Internal,
+            "the vm directory could not be inspected",
+        )
+    };
+    let dirs = locks.parent().ok_or_else(internal)?.join(VM_DIRS_NAME);
+    let entries = match std::fs::read_dir(dirs) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(internal()),
+    };
+    for entry in entries {
+        let dir = entry.map_err(|_| internal())?.path();
+        let Ok(other) = read_vm_id(&dir, id.len()) else {
+            continue;
+        };
+        if keeper_bundle::differs_only_in_case(&other, id)
+            && std::str::from_utf8(&other)
+                .is_ok_and(|other| matches!(vm_dir(locks, other), Ok(Some(d)) if d == dir))
+        {
+            return Err(keeper_bundle::case_variant_exists());
+        }
+    }
+    Ok(())
 }
 
 /// `id` の vm 用ディレクトリを 0700 で作り、ID のファイル（0600）を置く。
@@ -4445,6 +4490,130 @@ mod tests {
             assert!(matches!(scene.run(&["delete", "c1"]), CliExit::Success));
             assert!(!dir.exists(), "delete removes the vm directory");
             assert_eq!(vm.finish_all().registry, [Request::Unregister(cid("c1"))]);
+        }
+
+        /// 大文字小文字だけ違う ID がどちらの経路に在っても、create は既定の経路どうしと同じ `ALREADY_EXISTS` で断り、
+        /// 何も作らず保持役も起こさない。既定の経路は bundle だけ・登録だけでも在るとみなす（IO-5・MAC-4・#5451）。
+        #[test]
+        fn io5_mac4_5451_create_refuses_a_case_variant_across_isolations() {
+            use fandhe_container_supervisor::vm_keeper::members::{self, Generation};
+            let refused = |scene: &Scene, isolation: &str| {
+                let b = scene.bundle(CONFIG);
+                let b_arg = b.to_str().expect("utf-8");
+                let argv = ["create", "--isolation", isolation, "--bundle", b_arg, "Web"];
+                let CliExit::Runtime(e) = scene.run(&argv) else {
+                    panic!("{isolation}: a case variant must be refused");
+                };
+                let want = keeper_bundle::case_variant_exists();
+                assert_eq!(
+                    (e.op(), e.code(), e.message()),
+                    (
+                        LifecycleOp::Create,
+                        ErrorCode::AlreadyExists,
+                        want.message()
+                    ),
+                    "{isolation}"
+                );
+                assert!(!scene.vm_dir_path("Web").exists(), "{isolation}");
+                assert!(
+                    !scene.marker().exists(),
+                    "{isolation}: no keeper is spawned"
+                );
+            };
+
+            let scene = Scene::new("cvbundle");
+            std::fs::create_dir(scene.share().join("web")).expect("web");
+            refused(&scene, "vm");
+
+            let scene = Scene::new("cvrecord");
+            let record = scene.share().parent().expect("keeper dir").to_path_buf();
+            let generation = Generation::random().expect("generation");
+            members::store(&record, [(generation, &cid("web"))].into_iter()).expect("store");
+            refused(&scene, "vm");
+
+            for isolation in ["shared-vm", "vm"] {
+                let scene = Scene::new(&format!("cvdir{}", isolation.len()));
+                let web = scene.vm_dir("web", Some("web"));
+                refused(&scene, isolation);
+                assert!(web.join(VM_ID_FILE_NAME).is_file(), "web is kept");
+            }
+        }
+
+        /// 前の版で並べて作った、大文字小文字だけ違う ID の kill・delete は、それぞれの経路と保持役へだけ届く（照合は create
+        /// だけが行う。IO-5・MAC-4・#5451）。
+        #[test]
+        fn io5_mac4_5451_existing_case_variants_stay_usable() {
+            let ok = |scene: &Scene, argv: &[&str]| {
+                let exit = scene.run(argv);
+                assert!(matches!(exit, CliExit::Success), "{argv:?}: {exit:?}");
+            };
+            for other in ["vm", "shared-vm"] {
+                let scene = Scene::new(&format!("cvold{}", other.len()));
+                let dir = scene.vm_dir("Web", Some("Web"));
+                let upper = scene.vm_keeper(&dir, Mode::Answer, true);
+                let (kept, lower) = if other == "vm" {
+                    let web = scene.vm_dir("web", Some("web"));
+                    let keeper = scene.vm_keeper(&web, Mode::Answer, true);
+                    (web, keeper)
+                } else {
+                    let web = scene.share().join("web");
+                    std::fs::create_dir(&web).expect("web");
+                    (web, scene.keeper(Mode::Answer))
+                };
+                ok(&scene, &["kill", "Web", "KILL"]);
+                ok(&scene, &["delete", "Web"]);
+                assert!(!dir.exists() && kept.is_dir(), "{other}: only Web is gone");
+                ok(&scene, &["delete", "web"]);
+                assert!(!kept.exists(), "{other}: web is gone");
+                for (keeper, id) in [(upper, "Web"), (lower, "web")] {
+                    let sent = keeper.finish_all().registry;
+                    assert_eq!(sent, [Request::Unregister(cid(id))], "{other}");
+                }
+            }
+        }
+
+        /// vm 用ディレクトリの照合は、ID が無い・途中まで・通常ファイルでない・名前と合わない項目を数えず、関係の無い ID
+        /// と綴りまで同じ ID を断らない（IO-5・#5451）。
+        #[test]
+        fn io5_5451_case_check_skips_unusable_vm_dirs() {
+            let scene = Scene::new("cvskip");
+            let (global, _) = scene.global(&[]);
+            let locks = keeper_base(&global).expect("keeper base");
+            check_vm_case_free(&locks, "Web").expect("no vm dirs");
+            scene.vm_dir("none", None);
+            scene.vm_dir("empty", Some(""));
+            scene.vm_dir("part", Some("we"));
+            scene.vm_dir("moved", Some("web"));
+            let id_dir = scene.vm_dir("dirid", None).join(VM_ID_FILE_NAME);
+            std::fs::create_dir(id_dir).expect("a directory as the id");
+            let dirs = scene.dir.join("s").join(VM_DIRS_NAME);
+            std::fs::write(dirs.join("file"), "web").expect("stray file");
+            check_vm_case_free(&locks, "Web").expect("nothing usable is named web");
+            scene.vm_dir("web", Some("web"));
+            for id in ["web", "webs", "We"] {
+                check_vm_case_free(&locks, id).expect(id);
+            }
+            let e = check_vm_case_free(&locks, "WEB").expect_err("web is in use");
+            assert_eq!(e.code(), ErrorCode::AlreadyExists);
+        }
+
+        /// 大文字小文字だけ違う ID は、FS が区別するかによらず同じロックファイルで直列になる（IO-5・#5451）。
+        #[test]
+        fn io5_5451_case_variants_share_the_id_lock() {
+            let scene = Scene::new("cvlock");
+            let (global, _) = scene.global(&[]);
+            let locks = keeper_base(&global).expect("keeper base");
+            let _held = IdLock::acquire(&locks, "Web", Duration::ZERO).expect("free");
+            let e = IdLock::acquire(&locks, "web", Duration::ZERO)
+                .err()
+                .expect("busy");
+            assert_eq!((e.code(), e.message()), (ErrorCode::Timeout, ID_LOCK_BUSY));
+            // 区別しない FS では名前が違っても上は通るので、1 つの綴りに決まることを名前で見る。
+            let names: Vec<_> = std::fs::read_dir(locks.join(ID_LOCKS_DIR_NAME))
+                .expect("locks")
+                .map(|e| e.expect("entry").file_name())
+                .collect();
+            assert_eq!(names, ["web"]);
         }
 
         /// 置き場 `@vm-keeper-vm` を group / other が使えるなら、vm の create は `PERMISSION_DENIED` で断り、何も作らない。

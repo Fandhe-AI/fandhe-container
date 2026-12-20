@@ -75,6 +75,11 @@ impl KeeperClient {
         super::members::recorded(&self.dir, id)
     }
 
+    /// 所属記録に `id` と大文字小文字だけが違う ID の行が在るか（[`super::members::recorded_case_variant`]）。
+    pub fn recorded_case_variant(&self, id: &ContainerId) -> Result<bool, TraitError> {
+        super::members::recorded_case_variant(&self.dir, id)
+    }
+
     /// plugin-macos へ渡す共有ルート（保持役が起動時に 0700 で作る。中身の検証は使う側が行う）。
     pub fn share_root(&self) -> &Path {
         &self.share

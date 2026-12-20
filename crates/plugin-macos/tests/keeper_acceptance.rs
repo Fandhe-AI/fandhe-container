@@ -38,13 +38,17 @@ mod mac {
 
     use fandhe_container_guest_init::frame::ExitStatus;
     use fandhe_container_platform_macos::config::VmConfigSpec;
-    use fandhe_container_plugin::{JsonLinesPeerAuthObserver, UdsStream};
+    use fandhe_container_plugin::{
+        Frame, JsonLinesPeerAuthObserver, RpcTimeout, UdsListener, UdsStream,
+    };
     use fandhe_container_plugin_macos::adapter::{
         BackendError, GUEST_STATE_ROOT, MacosBackend, MacosRuntimeAdapter, RelayReport,
     };
     use fandhe_container_plugin_macos::frame_loop::{LoopExit, serve_typed_until};
     use fandhe_container_plugin_macos::startup::{self, RunOutcome, SHARE_ROOT_GUEST_MOUNT};
     use fandhe_container_plugin_macos::sys::install_sigterm_flag;
+    use fandhe_container_supervisor::vm_keeper::client::KeeperClient;
+    use fandhe_container_supervisor::vm_keeper::protocol::{Reason, Request, Response};
 
     const KEEPER_FILE: &str = "fandhe-container-vm-keeper";
     const PLUGIN_FILE: &str = "fandhe-container-plugin-macos";
@@ -52,6 +56,8 @@ mod mac {
     const PID_FILE: &str = "keeper.pid";
     /// 常駐の plugin が自分の pid を追記するファイル（置き場の直下。vm 用ディレクトリは delete で消えるため）。
     const PLUGIN_PID_FILE: &str = "plugin.pid";
+    /// 在る間、保持役は status に 1 回答える直前に socket を消して終わる（[`gone_keeper`]。置き場の直下）。
+    const GONE_FILE: &str = "keeper.gone";
     /// 偽のゲストが受けた argv を 1 行ずつ追記するファイル（コンソールログの置き場所の直下）。
     const RELAY_LOG: &str = "relays.log";
     /// CLI の 1 回の呼び出しの期限。CLI 自身の待ちの最長（vm の delete の保持役の終了待ち 80 秒）より長くし、
@@ -118,8 +124,37 @@ mod mac {
             && let Some(top) = args.get(i + 1).and_then(|b| fixture_top(Path::new(b)))
         {
             append_line(&top.join(PID_FILE), &std::process::id().to_string());
+            if !absent(&top.join(GONE_FILE)) {
+                return gone_keeper(Path::new(&args[i + 1]));
+            }
         }
         fandhe_container_supervisor::vm_keeper::run_main(args.into_iter())
+    }
+
+    /// 起動の確認の後に socket が消える保持役: 最初の要求（status）を受け、socket を消してから答えて終わる。
+    /// 答えを受けた CLI の次の接続（中継）は必ず socket の不在で失敗する。
+    fn gone_keeper(base: &Path) -> ExitCode {
+        let client = KeeperClient::new(base).expect("keeper client");
+        let listener = UdsListener::bind(client.socket_path()).expect("bind");
+        let io = RpcTimeout::new(Duration::from_secs(5)).expect("timeout");
+        let mut s = listener
+            .accept(
+                Duration::from_secs(10),
+                &mut JsonLinesPeerAuthObserver::new(),
+            )
+            .expect("accept");
+        let frame = s.read_frame(io).expect("read");
+        assert_eq!(Request::decode(frame.payload()), Ok(Request::Status));
+        drop(listener);
+        assert!(absent(client.socket_path()), "the socket must be gone");
+        let reply = Response {
+            reason: Reason::Ok,
+            refcount: 0,
+            keeper_pid: std::process::id(),
+        };
+        s.write_frame(&Frame::new(reply.encode()).expect("frame"), io)
+            .expect("write");
+        ExitCode::SUCCESS
     }
 
     /// plugin。`main.rs` の手順の順序（引数・置き場所の検証 → SIGTERM → 接続 → 待ち受け → stop_all）だけを写す。
@@ -786,5 +821,50 @@ mod mac {
         );
         assert_eq!(fx.ok(&["delete", "m1"]), "");
         println!("keeper_acceptance: mixed isolation refused ok");
+        socket_gone(fx);
+    }
+
+    /// MAC-4・CLI-1・#5415: 起動の確認の後に保持役の socket が 2 試行とも消えたら、start・kill・delete は
+    /// `UNAVAILABLE`（終了コード 9）で、コンテナの `NOT_FOUND`（3）にしない。delete は bundle も登録も残し、
+    /// 保持役が戻った後の delete が plugin の `NOT_FOUND` から両方を片付ける。何も無い ID の delete は 3 のまま。
+    fn socket_gone(fx: &Fixture) {
+        let b = fx.bundle("g1", CONFIG);
+        let b_arg = b.to_str().expect("utf-8");
+        assert_eq!(fx.ok(&["create", "--bundle", b_arg, "g1"]), "");
+        assert_eq!(fx.stop_processes(), Vec::<String>::new());
+        let client = KeeperClient::new(&fx.top.join("s/@vm-keeper")).expect("keeper client");
+        // 所属記録の行は `<世代 ID> <コンテナ ID>`。
+        let members = fx.keeper_dir().join("vm-keeper-default.members");
+        let registered = || {
+            let lines = read_lines(&members).expect("members");
+            lines.iter().any(|l| l.ends_with(" g1"))
+        };
+        let placed = client.share_root().join("g1");
+
+        let gone = fx.top.join(GONE_FILE);
+        fs::write(&gone, b"").expect("gone file");
+        for op in ["start", "kill", "delete"] {
+            let spawned = fx.keeper_pids().expect("pid files").len();
+            fx.fails(
+                &[op, "g1"],
+                9,
+                &format!(
+                    r#"{{"level":"error","event":"oci_runtime_error","op":"{op}","code":"UNAVAILABLE","message":"the vm keeper is not running"}}"#
+                ),
+            );
+            let now = fx.keeper_pids().expect("pid files").len();
+            assert_eq!(now, spawned + 2, "{op}: the keeper is spawned per attempt");
+            assert!(placed.is_dir() && registered(), "{op} must keep both");
+        }
+        fs::remove_file(&gone).expect("remove gone file");
+
+        assert_eq!(fx.ok(&["delete", "g1"]), "");
+        assert!(absent(&placed) && !registered(), "delete reclaims both");
+        fx.fails(
+            &["delete", "g1"],
+            3,
+            r#"{"level":"error","event":"oci_runtime_error","op":"delete","code":"NOT_FOUND","message":"plugin backend call failed with NOT_FOUND"}"#,
+        );
+        println!("keeper_acceptance: socket gone after ensure is unavailable ok");
     }
 }

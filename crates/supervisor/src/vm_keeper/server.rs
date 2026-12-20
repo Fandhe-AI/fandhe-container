@@ -38,9 +38,8 @@ use super::{
 /// socket 名（VM 名は今回は固定の `default`）。
 pub(crate) const SOCKET_NAME: &str = "vm-keeper-default.sock";
 
-/// accept 1 回の待ちの上限。`UdsListener::accept` は期限後に観測した接続を閉じて `Timeout` を返す（期限直前のポーリング中に
-/// 届いた接続を取りこぼす窓が最大 5ms ある）ため、周回を減らして窓の頻度を下げる。参照数が 1 以上の間は猶予の判定が
-/// 要らないので、この長さで待つ。起動役は取りこぼしを `Unavailable` として 1 回だけやり直す（`client`）。
+/// accept 1 回の待ちの上限。参照数が 1 以上の間は猶予の判定が要らないので、この長さで待つ。`UdsListener::accept` は
+/// 期限後に接続を取り出さず、期限際に届いた接続は backlog に残って次の周回で受けるため、周回の切れ目で取りこぼさない。
 const ACCEPT_SLICE: Duration = Duration::from_secs(30);
 /// accept 1 回の待ちの下限（0 にしない）。
 const ACCEPT_MIN: Duration = Duration::from_millis(1);

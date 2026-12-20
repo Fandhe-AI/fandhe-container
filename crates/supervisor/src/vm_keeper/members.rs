@@ -133,6 +133,30 @@ pub fn recorded(dir: &Path, id: &ContainerId) -> Result<Membership, TraitError> 
     })
 }
 
+/// [`recorded_case_variant`] の結果: 所属記録にある、大文字小文字だけが違う ID の行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CaseVariant {
+    /// 見つかった行の ID（複数在ればどれか 1 つ）。無ければ `None`。
+    pub id: Option<ContainerId>,
+}
+
+impl CaseVariant {
+    /// 記録に行が在るか。
+    pub fn is_recorded(&self) -> bool {
+        self.id.is_some()
+    }
+}
+
+/// 記録にある、`id` と ASCII の大文字小文字だけが違う ID の行を探す（世代は問わない。IO-5）。前提とエラーは [`recorded`] と同じ。
+pub fn recorded_case_variant(dir: &Path, id: &ContainerId) -> Result<CaseVariant, TraitError> {
+    read(dir, None).map(|m| CaseVariant {
+        id: m
+            .into_keys()
+            .find(|k| k != id && k.as_str().eq_ignore_ascii_case(id.as_str())),
+    })
+}
+
 fn read(
     dir: &Path,
     current: Option<Generation>,
@@ -274,6 +298,11 @@ mod tests {
             })
         );
         assert_eq!(recorded(&d, &id("A")), Ok(none));
+        for (other, want) in [("A", Some("a")), ("a", None), ("aa", None), ("c", None)] {
+            let found = recorded_case_variant(&d, &id(other)).expect(other);
+            assert_eq!(found.is_recorded(), want.is_some(), "{other}");
+            assert_eq!(found, CaseVariant { id: want.map(id) }, "{other}");
+        }
         std::fs::set_permissions(
             d.join(MEMBERS_FILE_NAME),
             std::fs::Permissions::from_mode(0o644),

@@ -21,6 +21,7 @@ use fandhe_container_plugin::{
     RuntimeDir, RuntimeRequest, RuntimeResponse, UDS_RPC_TIMEOUT_MAX, UdsStream,
 };
 
+use super::members::CaseVariant;
 use super::protocol::{Relay, Request, Response, decode_relay_reply};
 use super::server::SOCKET_NAME;
 use super::{REQUEST_IO_TIMEOUT, from_plugin};
@@ -73,6 +74,11 @@ impl KeeperClient {
     /// 所属記録にある `id` の行を読む（[`super::members::recorded`]。保持役を起動せず、止まっていても読める）。
     pub fn recorded(&self, id: &ContainerId) -> Result<super::members::Membership, TraitError> {
         super::members::recorded(&self.dir, id)
+    }
+
+    /// 所属記録にある、`id` と大文字小文字だけが違う ID の行を探す（[`super::members::recorded_case_variant`]）。
+    pub fn recorded_case_variant(&self, id: &ContainerId) -> Result<CaseVariant, TraitError> {
+        super::members::recorded_case_variant(&self.dir, id)
     }
 
     /// plugin-macos へ渡す共有ルート（保持役が起動時に 0700 で作る。中身の検証は使う側が行う）。

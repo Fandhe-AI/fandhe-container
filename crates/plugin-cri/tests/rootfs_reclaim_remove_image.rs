@@ -219,3 +219,42 @@ async fn oci7_cri2_5454_production_image_store_in_wires_reclaim() {
     assert!(!root.join("rootfs").join("sha256").join(ORPHAN).exists());
     assert!(remains(&root, LIVE));
 }
+
+/// OCI-7・REPAIR-5（#5424）: 別の回収が `@reclaim-lock` を持つ間の `RemoveImage` は待たずに返り、回収のスレッドが
+/// 間を置いて 1 回やり直して、ロックが外れた後に参照の無い木を消す。
+#[tokio::test]
+async fn oci7_repair5_5424_busy_reclaim_after_remove_image_retries_in_worker() {
+    let t = tmp("reclaim-busy");
+    let root = t.0.join("images");
+    seed(&root);
+    let held = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(fandhe_container_oci::image_management::IMAGE_STORE_RECLAIM_LOCK_FILE_NAME))
+        .expect("open lock");
+    held.try_lock().expect("hold");
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(Some(held));
+    let pauses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&pauses);
+    let wait = Mutex::new(wait);
+    let store = PersistentImageStore::open(&root)
+        .expect("persistent")
+        .with_rootfs_reclaim_pause(resolved(), move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // RemoveImage が戻った合図を受けたときだけロックを手放す（RPC が回収を待つと合図が来ず、木が残って落ちる）。
+            if wait.lock().expect("wait").recv_timeout(WAIT).is_ok() {
+                drop(held.lock().expect("held").take());
+            }
+        });
+    let store = Arc::new(store);
+    let svc = service(&store, CRI_ID);
+    remove_image(&svc, IMAGE).await.expect("remove image");
+    go.send(()).expect("release");
+    assert_eq!(store.wait_rootfs_reclaim_idle(WAIT), 1);
+    assert_eq!(pauses.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!root.join("rootfs").join("sha256").join(ORPHAN).exists());
+    assert!(remains(&root, LIVE));
+}

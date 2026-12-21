@@ -154,13 +154,12 @@ pub struct PluginCallRecord {
 }
 
 impl PluginCallRecord {
-    /// JSON Lines の 1 行（改行なし）へ符号化する。値は固定文字列・数値・真偽値のみで、plugin の
-    /// stderr の内容は埋め込まない（件数と打ち切りの有無だけを `plugin_stderr_*` で出す）。
+    /// JSON Lines の 1 行（改行なし）へ符号化する。plugin の stderr の内容は埋め込まない（件数と打ち切りの
+    /// 有無だけを `plugin_stderr_*` で出す）。`operation`・`error_code` の扱いは `record_fields_json`
+    /// （エスケープと長さの上限）。
     pub fn to_json_line(&self) -> String {
-        let code = match self.error_code {
-            Some(c) => format!("\"{c}\""),
-            None => "null".to_string(),
-        };
+        let (op, code, truncated) =
+            super::resident::record_fields_json(self.operation, self.error_code);
         let stderr = match &self.stderr {
             Some(e) => format!(
                 ",\"plugin_stderr_bytes\":{},\"plugin_stderr_truncated\":{},\
@@ -173,13 +172,14 @@ impl PluginCallRecord {
             None => String::new(),
         };
         format!(
-            "{{\"mode\":\"{}\",\"op\":\"{}\",\"success\":{},\"error_code\":{},\"elapsed_us\":{}{}}}",
+            "{{\"mode\":\"{}\",\"op\":\"{}\",\"success\":{},\"error_code\":{},\"elapsed_us\":{}{}{}}}",
             self.mode.as_str(),
-            self.operation,
+            op,
             self.success,
             code,
             self.elapsed.as_micros(),
-            stderr
+            stderr,
+            truncated
         )
     }
 }

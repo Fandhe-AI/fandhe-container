@@ -24,7 +24,7 @@
 # 内部用: npm_ci_compare.sh --fandhe-all <work-dir> <回> <copy|overlay>（委譲スコープの中で 10 件を測る）
 # 終了コード: 0 成功 / 1 計測の失敗・止まったものあり / 2 使い方の誤り / 3 前提の欠如 / 4 後始末の失敗（143 は中断）
 # 後始末は fio_bind_compare.sh と同じ形（印のものだけ消し、確かめられなければ 4 で <work-dir> を残す）。
-#   採取役だけが終わらないときは、終了コードを元のままにして <work-dir> を残す
+#   採取役や docker start -a が終わらないときは、終了コードを元のままにして <work-dir> を残す
 # 自己テスト: scripts/bench/npm_ci_compare_selftest.sh
 set -euo pipefail
 
@@ -155,15 +155,16 @@ sampler_reap() {
 }
 # dpids_reap: 異常終了の後始末で、docker start -a を待つサブシェル（dpids）の終了を CLI_TIMEOUT 秒まで待つ。
 # サブシェルは start -a が戻った後に docker-<i>.rc を書くため、コンテナを消した後・work-dir を消す前に呼ぶ。
-# 期限を過ぎたら印 dpids.kept を置き、main_cleanup が <work-dir> を残す（常に 0）。サブシェルだけを止めても
-# 子の lim "${DEADLINE}" docker start -a は残って <work-dir> に書きうるため、止めに行かず lim の期限に任せる。
+# 期限を過ぎて残るものがあれば印 dpids.kept を置き、残りの dpids も期限まで待つ。main_cleanup は印を見て
+# <work-dir> を残す（常に 0）。サブシェルだけを止めても子の lim "${DEADLINE}" docker start -a は残って
+# <work-dir> に書きうるため、止めに行かず lim の期限に任せる。
 # 生死は kill -0 で見る（同じ uid の子）。trap で中断した wait の子は、消えた後もジョブの一覧に Running と残りうる。
 # pid が再利用されれば生きている側に倒れ、期限まで待って残す
 dpids_reap() {
   local end=$((SECONDS + CLI_TIMEOUT)) p
   for p in "${dpids[@]}"; do
     while kill -0 "${p}" 2>/dev/null; do
-      [ "${SECONDS}" -le "${end}" ] || { : >"${work}/dpids.kept"; return 0; }
+      [ "${SECONDS}" -le "${end}" ] || { : >"${work}/dpids.kept"; break; }
       sleep 0.05
     done
   done

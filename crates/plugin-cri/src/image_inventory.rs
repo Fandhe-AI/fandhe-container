@@ -48,12 +48,13 @@ use fandhe_container_cri::image_service::{
     ImageRecord, ImageStore, ImageStoreError, InMemoryImageStore, MAX_IMAGE_RECORDS_FILE_BYTES,
     RemoveOutcome, decode_image_records, encode_image_records,
 };
+use fandhe_container_oci::error::OciError;
 use fandhe_container_oci::image_management::ImageStore as OciImageStore;
 use fandhe_container_oci::image_management::{
     ContainerRefId, ImageRmOptions, ImageRmPlan, ImageRmTarget, ReferenceTable, StoppedContainers,
     TagKey,
 };
-use fandhe_container_oci::instrument::OciOpRecorder;
+use fandhe_container_oci::instrument::{NoopOciOpRecorder, OciOpRecorder};
 use fandhe_container_oci::layer::extract::ExtractOptions;
 use fandhe_container_oci::reference::{Digest, ImageReference, Reference};
 
@@ -84,6 +85,8 @@ enum View {
 /// oci の `ImageStore` の root の下へ CRI の在庫記録を永続化する `ImageStore`（モジュール doc 参照）。
 pub struct PersistentImageStore {
     oci: Arc<OciImageStore>,
+    /// oci の計装の記録先（在庫の外しの `OciOpKind::RemoveImage` も残す。REPAIR-4）。
+    recorder: Arc<dyn OciOpRecorder>,
     view: Mutex<View>,
     /// `RemoveImage` の拒否時に参照を照合する状態ストア（`None` なら照合しない）。
     state: Option<Arc<dyn StateStore>>,
@@ -106,7 +109,7 @@ impl PersistentImageStore {
         Self::open_inner(images_root, None)
     }
 
-    /// [`Self::open`] に、oci の排他取得の計装の記録先を足した形。
+    /// [`Self::open`] に、oci の計装（排他取得・在庫の外し）の記録先を足した形。
     pub fn open_with_recorder(
         images_root: &Path,
         recorder: Arc<dyn OciOpRecorder>,
@@ -119,10 +122,10 @@ impl PersistentImageStore {
         recorder: Option<Arc<dyn OciOpRecorder>>,
     ) -> Result<Self, CriError> {
         let fail = || CriError::failed_precondition("failed to open the image store");
-        let mut oci = OciImageStore::open(images_root).map_err(|_| fail())?;
-        if let Some(recorder) = recorder {
-            oci = oci.with_recorder(recorder);
-        }
+        let recorder = recorder.unwrap_or_else(|| Arc::new(NoopOciOpRecorder));
+        let oci = OciImageStore::open(images_root)
+            .map_err(|_| fail())?
+            .with_recorder(Arc::clone(&recorder));
         let view = {
             let _guard = oci.lock().map_err(|_| fail())?;
             sweep_leftover_tmp(oci.root()).map_err(|_| fail())?;
@@ -134,6 +137,7 @@ impl PersistentImageStore {
         };
         Ok(Self {
             oci: Arc::new(oci),
+            recorder,
             view: Mutex::new(view),
             state: None,
             rootfs_reclaim: None,
@@ -255,16 +259,27 @@ impl ImageStore for PersistentImageStore {
     }
 }
 
-/// 書き込みの失敗注入点（rename と、公開後のディレクトリ fsync）。本番は [`PRODUCTION_OPS`]。
+/// 書き込みの失敗注入点（rename・公開後のディレクトリ fsync・在庫の外し）。本番は [`PRODUCTION_OPS`]。
 #[derive(Clone, Copy)]
 struct WriteOps {
     rename: fn(&Path, &Path) -> std::io::Result<()>,
     sync: fn(&Path) -> std::io::Result<()>,
+    image_rm: ImageRmFn,
 }
+
+/// 在庫の 1 件の外し（`--force` なし・停止中の集合は空）。
+type ImageRmFn =
+    fn(&mut ReferenceTable, &dyn OciOpRecorder, &Path, &ImageRmTarget) -> Result<(), OciError>;
 
 const PRODUCTION_OPS: WriteOps = WriteOps {
     rename: |from, to| std::fs::rename(from, to),
     sync: |root| File::open(root)?.sync_all(),
+    image_rm: |table, recorder, root, target| {
+        let (opts, none) = (ImageRmOptions::default(), StoppedContainers::new());
+        table
+            .execute_image_rm_with(recorder, root, target, &opts, &none)
+            .map(|_| ())
+    },
 };
 
 /// 排他区間で永続側を読み直した結果に `apply` を適用した後の扱い。
@@ -354,8 +369,16 @@ impl PersistentImageStore {
                 })
             },
             |table, (_, removed): &(RemoveOutcome, Option<ImageRecord>)| {
-                if let Some(record) = removed {
-                    untag_oci_inventory(table, self.oci.root(), record);
+                if let Some(record) = removed
+                    && let Some(line) = untag_oci_inventory(
+                        table,
+                        self.oci.root(),
+                        record,
+                        self.recorder.as_ref(),
+                        ops.image_rm,
+                    )
+                {
+                    let _ = crate::telemetry::stderr_sink().submit(line);
                 }
             },
         )?;
@@ -431,15 +454,19 @@ fn is_published(table: &ReferenceTable, image_id: &str) -> bool {
 
 /// 外した CRI の記録に対応する oci の在庫のタグと、参照の無くなった manifest を外す（OCI-7・CRI-2）。
 ///
-/// - 外し方: CLI の `image rm` と同じ `plan_image_rm_with` → `execute_image_rm`（`--force` なし・停止中の集合は空）。
+/// - 外し方: CLI の `image rm` と同じ `plan_image_rm_with` → `image_rm`（本番は `execute_image_rm_with` で `recorder` へ記録）。
 ///   記録のタグはタグ指定（他のタグが残れば untag だけ）、記録の digest はタグもコンテナ参照も無い manifest だけを外す
 /// - 外さない: config が記録の image ID と違う manifest（CLI で付け替えたタグなど）・コンテナ参照のある manifest
 /// - 前提: oci の `@lock` の下で、記録を外した後に呼ぶ。失敗は記録の削除の結果を変えず、在庫が残る側に倒れる
-/// - 失敗: CRI 側からはやり直さない（警告 1 行に最初のコードと件数。CLI の `image rm`・`image prune` で外せる）
-fn untag_oci_inventory(table: &mut ReferenceTable, root: &Path, record: &ImageRecord) {
-    let Ok(id) = Digest::parse(record.id()) else {
-        return;
-    };
+/// - 戻り値: 外しに失敗したときの警告 1 行（最初のコードと件数）。CRI 側からはやり直さない（CLI の `image rm`・`image prune` で外せる）
+fn untag_oci_inventory(
+    table: &mut ReferenceTable,
+    root: &Path,
+    record: &ImageRecord,
+    recorder: &dyn OciOpRecorder,
+    image_rm: ImageRmFn,
+) -> Option<String> {
+    let id = Digest::parse(record.id()).ok()?;
     let parse = |s: &String| ImageReference::parse(s).ok();
     let tags = record
         .repo_tags()
@@ -474,18 +501,17 @@ fn untag_oci_inventory(table: &mut ReferenceTable, root: &Path, record: &ImageRe
         if foreign_tags || table.composition(&a.manifest).map(|c| c.config()) != Some(&id) {
             continue;
         }
-        if let Err(e) = table.execute_image_rm(root, &target, &opts, &none) {
+        if let Err(e) = image_rm(table, recorder, root, &target) {
             first_error.get_or_insert(e.code());
             failed = failed.saturating_add(1);
         }
     }
-    if let Some(code) = first_error {
-        let line = format!(
+    first_error.map(|code| {
+        format!(
             "{{\"level\":\"warn\",\"event\":\"remove_image_inventory\",\"error\":\"{}\",\"failed\":{failed}}}",
             code.as_str()
-        );
-        let _ = crate::telemetry::stderr_sink().submit(line);
-    }
+        )
+    })
 }
 
 fn build_memory(records: Vec<ImageRecord>) -> Result<InMemoryImageStore, ImageStoreError> {
@@ -921,6 +947,163 @@ mod tests {
         guard
             .tag_image(&ImageTagSource::Manifest(manifest), key)
             .expect("publish");
+    }
+
+    /// `publish` のタグ（記録のタグにも使う）。
+    const PUBLISHED: &str = "registry.example/lib/app:published";
+
+    /// `dir` の oci の在庫のタグ（昇順）と manifest の数。
+    fn inventory(dir: &Path) -> (Vec<String>, usize) {
+        let oci = OciImageStore::open(dir).expect("oci open");
+        let guard = oci.lock().expect("oci lock");
+        let mut tags: Vec<String> = guard.tags().map(|(k, _)| k.to_string()).collect();
+        tags.sort();
+        (tags, guard.manifests().count())
+    }
+
+    /// `publish` した manifest（config は `id_a()`）と、そのタグの記録を入れたストア。
+    fn published_store(tag: &str) -> (TestRoot, PersistentImageStore) {
+        let dir = scratch(tag);
+        publish(&dir, 'e', &id_a());
+        let s = PersistentImageStore::open(&dir).expect("open");
+        s.upsert(rec(&id_a(), PUBLISHED)).expect("upsert");
+        (dir, s)
+    }
+
+    const FAILING_RM: ImageRmFn = |_, _, _, _| {
+        Err(OciError::new(
+            fandhe_container_oci::error::OciErrorCode::Internal,
+            "injected",
+        ))
+    };
+
+    /// OCI-7・CRI-2（#5708）: 記録の rename の後で失敗しても、記録は外れているので在庫のタグと manifest も外す。
+    #[test]
+    fn oci7_cri2_5708_post_publish_failure_still_untags_inventory() {
+        let (dir, s) = published_store("rm-postpub-inv");
+        let sync = |_: &Path| Err(std::io::Error::other("injected"));
+        let r = s.remove_with(
+            PUBLISHED,
+            None,
+            WriteOps {
+                sync,
+                ..PRODUCTION_OPS
+            },
+        );
+        assert_eq!(r, Err(ImageStoreError::Io));
+        assert_eq!(s.list().expect("list"), vec![]);
+        assert_eq!(inventory(&dir), (vec![], 0));
+    }
+
+    /// OCI-7・CRI-2（#5708）: 記録の rename の前で失敗したら、記録も在庫も変えない。
+    #[test]
+    fn oci7_cri2_5708_pre_publish_failure_keeps_record_and_inventory() {
+        let (dir, s) = published_store("rm-prepub-inv");
+        let rename = |_: &Path, _: &Path| Err(std::io::Error::other("injected"));
+        let r = s.remove_with(
+            PUBLISHED,
+            None,
+            WriteOps {
+                rename,
+                ..PRODUCTION_OPS
+            },
+        );
+        assert_eq!(r, Err(ImageStoreError::Io));
+        assert_eq!(s.list().expect("list"), vec![rec(&id_a(), PUBLISHED)]);
+        assert_eq!(inventory(&dir), (vec![PUBLISHED.to_owned()], 1));
+    }
+
+    /// OCI-7・CRI-2（#5708）: 在庫の外しが失敗しても記録の削除は成功のまま、在庫は残り、警告 1 行に最初のコードと件数を出す。
+    #[test]
+    fn oci7_cri2_5708_image_rm_failure_keeps_remove_ok_and_warns() {
+        use fandhe_container_oci::image_management::{ImageTagSource, TagKey};
+        let (dir, s) = published_store("rm-untag-fail");
+        let failing = WriteOps {
+            image_rm: FAILING_RM,
+            ..PRODUCTION_OPS
+        };
+        let removed = RemoveOutcome::Removed { id: id_a() };
+        assert_eq!(s.remove_with(PUBLISHED, None, failing), Ok(removed));
+        assert_eq!(s.list().expect("list"), vec![]);
+        assert_eq!(inventory(&dir), (vec![PUBLISHED.to_owned()], 1));
+        // 2 つのタグがどちらも外せなければ `failed` は 2。
+        let other = "registry.example/lib/app:other";
+        let oci = OciImageStore::open(&dir).expect("oci open");
+        let r = ImageReference::parse(other).expect("parse");
+        let Reference::Tag(t) = r.reference() else {
+            panic!("tag");
+        };
+        let key = TagKey::new(r.registry().clone(), r.repository().clone(), t.clone());
+        let m = Digest::parse(&format!("sha256:{}", "e".repeat(64))).expect("m");
+        oci.tag_image(&ImageTagSource::Manifest(m), key)
+            .expect("tag");
+        let record = ImageRecord::new(id_a(), vec![PUBLISHED.into(), other.into()], vec![], 1);
+        let mut guard = oci.lock().expect("oci lock");
+        let line = untag_oci_inventory(
+            &mut guard,
+            oci.root(),
+            &record.expect("record"),
+            &NoopOciOpRecorder,
+            FAILING_RM,
+        );
+        assert_eq!(
+            line.as_deref(),
+            Some(
+                r#"{"level":"warn","event":"remove_image_inventory","error":"INTERNAL","failed":2}"#
+            )
+        );
+    }
+
+    /// OCI-7・CRI-2（#5708）: 記録の digest が在庫に無い multi-arch の index を指すときは NotFound として飛ばし、
+    /// タグと manifest は外して警告を出さない。
+    #[test]
+    fn oci7_cri2_5708_index_digest_is_skipped_and_others_removed() {
+        let dir = scratch("rm-index");
+        publish(&dir, 'e', &id_a());
+        let index = format!("registry.example/lib/app@sha256:{}", "9".repeat(64));
+        let record = ImageRecord::new(id_a(), vec![PUBLISHED.into()], vec![index], 1).expect("rec");
+        let oci = OciImageStore::open(&dir).expect("oci open");
+        let mut guard = oci.lock().expect("oci lock");
+        let line = untag_oci_inventory(
+            &mut guard,
+            oci.root(),
+            &record,
+            &NoopOciOpRecorder,
+            PRODUCTION_OPS.image_rm,
+        );
+        drop(guard);
+        assert_eq!(line, None);
+        assert_eq!(inventory(&dir), (vec![], 0));
+    }
+
+    /// REPAIR-4（#5709）: `RemoveImage` の在庫の外しは、渡した記録先に `OciOpKind::RemoveImage` の成功を 1 件残す。
+    #[test]
+    fn repair4_5709_inventory_removal_is_recorded() {
+        use fandhe_container_oci::instrument::{OciOpKind, OciOpOutcome, OciOpSample};
+        #[derive(Debug, Default)]
+        struct Cap(Mutex<Vec<(OciOpKind, OciOpOutcome)>>);
+        impl OciOpRecorder for Cap {
+            fn record_oci_op(&self, sample: &OciOpSample) {
+                let mut v = self.0.lock().expect("cap");
+                v.push((sample.kind(), sample.outcome()));
+            }
+        }
+        let dir = scratch("rm-recorded");
+        publish(&dir, 'e', &id_a());
+        let cap = Arc::new(Cap::default());
+        let s = PersistentImageStore::open_with_recorder(&dir, cap.clone()).expect("open");
+        s.upsert(rec(&id_a(), PUBLISHED)).expect("upsert");
+        s.remove(PUBLISHED).expect("remove");
+        let rm: Vec<_> = cap
+            .0
+            .lock()
+            .expect("cap")
+            .iter()
+            .filter(|(k, _)| *k == OciOpKind::RemoveImage)
+            .map(|(_, o)| *o)
+            .collect();
+        assert_eq!(rm, vec![OciOpOutcome::Success]);
+        assert_eq!(inventory(&dir), (vec![], 0));
     }
 
     /// OCI-7・CRI-2（#5424）: 検査つきの `upsert` は、config の違う manifest しか無い・digest として読めない ID を

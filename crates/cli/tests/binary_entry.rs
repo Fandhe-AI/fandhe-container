@@ -5483,21 +5483,33 @@ fn assert_reclaimed(root: &std::path::Path, kept_hex: &str, orphan_hex: &str, st
         }
         Ok(ExtractCredentials::RootlessSubordinateIds { .. }) => {
             assert!(!orphan.exists());
-            assert_eq!(std::fs::read(&parked).expect("parked"), b"tree");
-            assert!(
-                text.starts_with(concat!(
-                    "{\"level\":\"warn\",\"event\":\"image_rootfs_reclaim_incomplete\",",
-                    "\"busy\":false,\"removed\":0,\"failed\":1,",
-                    "\"first_failure\":\"FAILED_PRECONDITION\",\"message\":"
-                )),
-                "{text}"
-            );
-            let facts = json_lines_contract::check_stream(
-                stderr,
-                json_lines_contract::SHARED_MAX_LOG_LINE_BYTES,
-            )
-            .expect("one JSON object per line");
-            assert_eq!(facts.len(), 1, "{text}");
+            // 子の中で消えたか、入れずに残ったかのどちらかだけを認める（どちらになるかはホストによる）。
+            if parked.exists() {
+                // ホスト権限で代わりに消さず、warn をちょうど 1 行出す（#5698）。
+                assert_eq!(std::fs::read(&parked).expect("parked"), b"tree");
+                assert!(
+                    text.starts_with(concat!(
+                        "{\"level\":\"warn\",\"event\":\"image_rootfs_reclaim_incomplete\",",
+                        "\"busy\":false,\"removed\":0,\"failed\":1,",
+                        "\"first_failure\":\"FAILED_PRECONDITION\",\"message\":"
+                    )),
+                    "{text}"
+                );
+                let facts = json_lines_contract::check_stream(
+                    stderr,
+                    json_lines_contract::SHARED_MAX_LOG_LINE_BYTES,
+                )
+                .expect("one JSON object per line");
+                assert_eq!(facts.len(), 1, "{text}");
+            } else {
+                // user namespace の子の中で消えた（#5697）。印の行は libtest の捕捉を通らず CI のログに残る。
+                assert_eq!(text, "");
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "range-mapped reclaim removed in userns"
+                );
+            }
         }
         Ok(_) => {
             assert!(!orphan.exists());
@@ -5508,8 +5520,8 @@ fn assert_reclaimed(root: &std::path::Path, kept_hex: &str, orphan_hex: &str, st
 }
 
 /// CLI-1・OCI-7・SEC-5（#5425）: `image prune` の後に参照の無い展開済み rootfs を回収し、タグのある木は残す。
-/// 範囲写像の利用者（subuid の行がある）では木を消さずに `rootfs/reclaim/` へ残し、warn を 1 行出す。
-/// 展開設定を解決できない（root など）なら回収しない。どれでも終了コードは 0。
+/// 範囲写像の利用者（subuid の行がある）は user namespace の子の中で消し、入れないホストでは
+/// `rootfs/reclaim/` へ残して warn を 1 行出す。展開設定を解決できない（root など）なら回収しない。どれでも終了コードは 0。
 #[cfg(target_os = "linux")]
 #[test]
 fn cli1_oci7_5425_image_prune_reclaims_unreferenced_rootfs_on_linux() {

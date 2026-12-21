@@ -753,6 +753,52 @@ pub(super) fn remove_bundle_relative_tree_until(
     imp::remove_relative_tree(bundle, rel, expected, privilege, deadline)
 }
 
+/// [`run_in_subordinate_userns_until`] の子の結果（0〜[`UsernsChildCode::MAX`]）。それより上は core の予約
+/// （userns に入れなかった等）なので、呼び出し側からは作れない。
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsernsChildCode(u8);
+
+#[cfg(target_os = "linux")]
+impl UsernsChildCode {
+    /// 呼び出し側が使える最大値。
+    pub const MAX: u8 = 12;
+
+    /// `code` が [`Self::MAX`] を超えるなら `None`。
+    pub const fn new(code: u8) -> Option<Self> {
+        if code <= Self::MAX {
+            Some(Self(code))
+        } else {
+            None
+        }
+    }
+
+    /// 値。
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// 範囲写像の user namespace（コンテナ 0 → 実効 uid、1 以降 → subuid）の中で `child` を実行し、その結果を返す
+/// （core の外の利用者は CLI の回収だけなので doc(hidden)。SEC-5・OCI-7・REPAIR-5）。
+///
+/// - 前提: 呼び出しプロセスが単一スレッド（違えば fork せず `FailedPrecondition`）。`source` は
+///   範囲写像（`RootlessSubordinateIds`）と解決済みの写像の入力元
+/// - 子でしてよいこと: 親が開いた fd を起点に、その配下だけを fd 相対で操作して固定の [`UsernsChildCode`] を返すこと。
+///   スレッドを作らない・親と共有する stdout / stderr へ書かない・継承した fd のロックを外さない（親と共有）
+/// - 戻り値: 子の結果。userns に入れない・子の panic・写像を解決できないなら `FailedPrecondition` 等、期限切れは
+///   `Timeout`（子は kill・回収済み）。どの失敗でも、ホスト権限での代わりの処理はしない
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn run_in_subordinate_userns_until(
+    source: &SubordinateIdSource,
+    deadline: std::time::Instant,
+    child: impl FnOnce() -> UsernsChildCode,
+) -> Result<UsernsChildCode, TraitError> {
+    imp::run_in_subordinate_userns_until(source, deadline, child)
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     //! Linux: 親ディレクトリの fd を保持して fd 相対・リンク非追従で作成・後始末する。
@@ -776,6 +822,7 @@ mod imp {
     };
     use super::{
         HOST_PRIVILEGE, ImageRootfsPrivilege, USERNS_FINALIZE_BUDGET, USERNS_REMOVE_BUDGET,
+        UsernsChildCode,
     };
     use crate::exec::{
         ChildExit, IsolationConfig, Namespace, NamespaceSet, isolate_rootless_subordinate,
@@ -2367,6 +2414,45 @@ mod imp {
         }
     }
 
+    // 呼び出し側の値と予約の setup 失敗が重ならないこと。
+    const _: () = assert!((UsernsChildCode::MAX as i32) < CHILD_SETUP_FAILED);
+
+    /// [`super::run_in_subordinate_userns_until`] の本体。
+    pub(super) fn run_in_subordinate_userns_until(
+        source: &SubordinateIdSource,
+        deadline: Instant,
+        child: impl FnOnce() -> UsernsChildCode,
+    ) -> Result<UsernsChildCode, TraitError> {
+        child_code_result(spawn_in_userns_until(
+            source,
+            USERNS_REMOVE_BUDGET,
+            Some(deadline),
+            || i32::from(child().get()),
+        ))
+    }
+
+    /// 子の終了コードを結果へ写す（純関数）。setup の失敗（panic を含む）は `FailedPrecondition`、
+    /// [`UsernsChildCode`] に収まらない値は `Internal`。
+    fn child_code_result(
+        run: Result<i32, UsernsSpawnError>,
+    ) -> Result<UsernsChildCode, TraitError> {
+        match run.map_err(removal_spawn_error)? {
+            CHILD_SETUP_FAILED => Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "cannot enter a user namespace for subordinate-owned tree removal",
+            )),
+            code => u8::try_from(code)
+                .ok()
+                .and_then(UsernsChildCode::new)
+                .ok_or_else(|| {
+                    TraitError::new(
+                        ErrorCode::Internal,
+                        "unexpected user namespace child status",
+                    )
+                }),
+        }
+    }
+
     /// 削除側の子の終了コードを結果へ写す（純関数）。`lock_in_child` のときだけ
     /// `Alive` / `LockError` / `Identity` が出る。
     fn removal_outcome(code: i32, lock_in_child: bool) -> Result<UsernsOutcome, TraitError> {
@@ -2775,6 +2861,30 @@ mod imp {
                 finalize_route(Some(100_000), 1000, &p),
                 FinalizeRoute::Userns(_)
             ));
+        }
+
+        /// SEC-5・OCI-7（#5697）: 予約の setup 失敗と呼び出し側の値が混ざらない。
+        #[test]
+        fn sec5_5697_child_code_result_separates_reserved_setup_failure() {
+            assert_eq!(UsernsChildCode::new(12).map(UsernsChildCode::get), Some(12));
+            assert_eq!(UsernsChildCode::new(13), None);
+            assert_eq!(
+                child_code_result(Ok(0)).ok().map(UsernsChildCode::get),
+                Some(0)
+            );
+            assert_eq!(
+                child_code_result(Ok(12)).ok().map(UsernsChildCode::get),
+                Some(12)
+            );
+            let code = |r| child_code_result(r).expect_err("err").code();
+            assert_eq!(code(Ok(CHILD_SETUP_FAILED)), ErrorCode::FailedPrecondition);
+            assert_eq!(code(Ok(14)), ErrorCode::Internal);
+            assert_eq!(code(Ok(-1)), ErrorCode::Internal);
+            assert_eq!(code(Err(UsernsSpawnError::Timeout)), ErrorCode::Timeout);
+            assert_eq!(
+                code(Err(UsernsSpawnError::MultiThreaded)),
+                ErrorCode::FailedPrecondition
+            );
         }
 
         #[test]

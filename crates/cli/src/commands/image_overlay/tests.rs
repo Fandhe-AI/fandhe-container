@@ -35,7 +35,10 @@ use fandhe_container_oci::layer::extract_identity::{ExtractIdentity, extract_opt
 use fandhe_container_oci::manifest::Descriptor;
 use fandhe_container_oci::reference::Digest;
 
-use super::{RECLAIM_BUDGET, reclaim_rootfs, reclaim_warning, run_overlay_create};
+use super::{
+    RECLAIM_BUDGET, TreeRemoval, reclaim_rootfs, reclaim_warning, run_overlay_create,
+    userns_removal_result,
+};
 use crate::commands::image_refs::{StoreImageRefs, state_scope};
 use image_fixture::{Entry, SeededImage, seed_image, tar_of};
 
@@ -558,7 +561,7 @@ fn prune_with_referenced_and_orphan_trees(env: &Env) -> (PathBuf, PathBuf, Strin
 fn oci7_cli1_5425_reclaim_after_prune_removes_orphan_keeps_referenced() {
     let env = Env::new("gc-reclaim");
     let (kept, orphan, hex) = prune_with_referenced_and_orphan_trees(&env);
-    let r = reclaim_rootfs(&env.images, false, RECLAIM_BUDGET);
+    let r = reclaim_rootfs(&env.images, &TreeRemoval::Host, RECLAIM_BUDGET);
     let got = r.as_ref().expect("reclaim");
     assert_eq!(got.detached, vec![hex.clone()]);
     assert_eq!(got.removed, vec![hex.clone()]);
@@ -569,13 +572,13 @@ fn oci7_cli1_5425_reclaim_after_prune_removes_orphan_keeps_referenced() {
     assert_eq!(reclaim_warning(&r), None);
 }
 
-/// SEC-5・OCI-7（#5425）: 範囲写像では CLI は木を消さず（ホスト権限の削除へ縮退しない）、`FAILED_PRECONDITION` の
-/// 失敗として数える。木は `rootfs/reclaim/` に残り、参照のある木は残る。warn は件数と残り方を出す。
+/// SEC-5・OCI-7（#5425・#5698）: 範囲写像で写像の入力元が無いとき、CLI は木を消さず（ホスト権限の削除へ縮退しない）、
+/// `FAILED_PRECONDITION` の失敗として数える。木は `rootfs/reclaim/` に残り、参照のある木は残る。warn は件数と残り方を出す。
 #[test]
 fn sec5_oci7_5425_range_mapped_reclaim_fails_closed_and_keeps_trees() {
     let env = Env::new("gc-userns");
     let (kept, orphan, hex) = prune_with_referenced_and_orphan_trees(&env);
-    let r = reclaim_rootfs(&env.images, true, RECLAIM_BUDGET);
+    let r = reclaim_rootfs(&env.images, &TreeRemoval::InUserns(None), RECLAIM_BUDGET);
     let got = r.as_ref().expect("reclaim");
     assert_eq!(got.detached, vec![hex.clone()]);
     assert!(got.removed.is_empty() && !got.busy, "{got:?}");
@@ -598,7 +601,7 @@ fn sec5_oci7_5425_range_mapped_reclaim_fails_closed_and_keeps_trees() {
             "{\"level\":\"warn\",\"event\":\"image_rootfs_reclaim_incomplete\",\"busy\":false,",
             "\"removed\":0,\"failed\":1,\"first_failure\":\"FAILED_PRECONDITION\",\"message\":\"",
             "unreferenced image rootfs trees were left for a later reclaim; trees that could not be removed ",
-            "stay under rootfs/reclaim, and subordinate-owned trees are removed by the next plugin-cri reclaim\"}\n"
+            "stay under rootfs/reclaim and are retried by the next reclaim\"}\n"
         ))
     );
 }
@@ -631,4 +634,31 @@ fn oci7_repair4_5425_reclaim_warning_lines() {
         ..RootfsReclaim::default()
     };
     assert_eq!(reclaim_warning(&Ok(removed_only)), None);
+}
+
+/// SEC-5・OCI-7（#5697・#5698）: user namespace の子の結果の写し方。成功は子の 0 だけで、
+/// 入れなかった（core の `FailedPrecondition`）・期限切れ・それ以外の値はどれも失敗（木は残る）。
+#[test]
+fn sec5_oci7_5697_userns_removal_result_counts_only_child_zero_as_removed() {
+    use fandhe_container_core::oci_runtime::UsernsChildCode;
+    let code =
+        |r: Result<UsernsChildCode, TraitError>| userns_removal_result(r).map_err(|e| e.code());
+    let child = |c: u8| code(Ok(UsernsChildCode::new(c).expect("in range")));
+    assert_eq!(child(0), Ok(()));
+    assert_eq!(child(1), Err(OciErrorCode::Timeout));
+    assert_eq!(child(2), Err(OciErrorCode::FailedPrecondition));
+    for other in [3, 4, UsernsChildCode::MAX] {
+        assert_eq!(child(other), Err(OciErrorCode::Internal), "{other}");
+    }
+    let spawn = |c: ErrorCode| code(Err(TraitError::new(c, "x")));
+    assert_eq!(
+        spawn(ErrorCode::FailedPrecondition),
+        Err(OciErrorCode::FailedPrecondition)
+    );
+    assert_eq!(
+        spawn(ErrorCode::NotFound),
+        Err(OciErrorCode::FailedPrecondition)
+    );
+    assert_eq!(spawn(ErrorCode::Timeout), Err(OciErrorCode::Timeout));
+    assert_eq!(spawn(ErrorCode::Internal), Err(OciErrorCode::Internal));
 }

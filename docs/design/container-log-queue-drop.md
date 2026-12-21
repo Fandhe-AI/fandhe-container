@@ -66,6 +66,9 @@
 | 両方の出力先で捨てられた | 両方で数える | `Unaccepted` | 行の終端で 1 行数える |
 
 - 行の途中の断片で捨てても、`discarded_lines` はその行を終端で 1 回だけ数える。`dropped_lines` も出力先ごとに行単位で数える（断片の数ではない）
+- 行頭を捨てたとき、書きかけの前の行は内容なしの終端 `PartEnd::Dropped` で閉じる。この終端は捨てたときに数えていない
+  （`counted` が偽）ため、書き手の失敗で列ごと捨てても終端の書き込みが失敗しても、閉じる行を 1 回数える
+  （#5128。試験 `sup7_5128_line_closed_by_dropped_head_is_counted_on_writer_failure`・`sup7_5128_line_closed_by_full_head_is_counted_on_sink_failure`）
 - 片方の出力先が恒久失敗（`Err`）なら、その失敗は `TeeLogSink` の出力先の失敗通知（`tee_append` の `destination_failed`）が担う。
   残る出力先の結果がそのまま Tee の結果になる（main の `TeeLogSink::each` のまま）
 

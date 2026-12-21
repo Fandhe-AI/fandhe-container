@@ -14,6 +14,8 @@
 //! - `e`: 展開に失敗した create の後始末（`image_rootfs_cleanup`）
 //! - `g`・`h`・`h2`: イメージの `./` が subuid 所有の create（権限なしは seal で拒否・権限ありは userns
 //!   の中で改名して成功）
+//! - `p`: `run_in_subordinate_userns_until` の呼び出し元（`--hold-lock <dir>` で再実行）を SIGKILL すると、userns の
+//!   子も止まり、継承した `flock` が外れる
 //! - 実機前提: `harness = false` の単一スレッド `main`（fork と `CLONE_NEWUSER` の前提）。非特権 user namespace
 //!   を許可するホストと、`uidmap`（setuid の `newuidmap` / `newgidmap`）・自分の subuid / subgid の行が要る。root
 //!   では実行しない。`-- --ignored` 指定時のみ実行し、未指定時は「ignored」
@@ -48,6 +50,9 @@ fn main() {
     } else if let Some(i) = args.iter().position(|a| a == "--purge") {
         let dir = args.get(i + 1).expect("directory after --purge");
         linux::purge(dir);
+    } else if let Some(i) = args.iter().position(|a| a == "--hold-lock") {
+        let dir = args.get(i + 1).expect("directory after --hold-lock");
+        linux::hold_lock(dir);
     } else if args.iter().any(|a| a == "--ignored") {
         linux::run();
     } else {
@@ -78,8 +83,9 @@ mod linux {
         CgroupRemoval, ContainerCgroupRemover, ContainerImage, ContainerImageRefs, DeleteOptions,
         ImageManifestDigest, ImageRefGeneration, ImageRefRegistration, ImageRefRelease,
         ImageRootfsPrivilege, ImageRootfsUnpacked, ImageRootfsUnpacker, ReapOptions,
-        SubordinateIdSource, create_with_image, delete_releasing_image_ref_with_options,
-        reap_stale_unpacks_with,
+        SubordinateIdSource, UsernsChildCode, create_with_image,
+        delete_releasing_image_ref_with_options, reap_stale_unpacks_with,
+        run_in_subordinate_userns_until,
     };
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::traits::{
@@ -92,6 +98,10 @@ mod linux {
     const MANIFEST: &str =
         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const CHILD_DEADLINE: Duration = Duration::from_secs(60);
+    /// シナリオ p の userns の子がロックを持ち続ける時間。親の終了で止まらない退行でも、いずれ自分で終わる。
+    const HOLD: Duration = Duration::from_secs(90);
+    /// シナリオ p で、呼び出し元の終了からロックが外れるまでの期限。[`HOLD`] の残りより必ず短い。
+    const RELEASE_DEADLINE: Duration = Duration::from_secs(20);
 
     fn owner_name() -> Option<String> {
         std::env::var("USER").ok()
@@ -167,6 +177,69 @@ mod linux {
         )
         .expect("plan");
         isolate_rootless_subordinate(&plan).expect("enter user namespace");
+    }
+
+    /// 呼び出し元の役の子: `dir/lock` の `flock` を持ったまま本番の `run_in_subordinate_userns_until` を呼ぶ。
+    /// userns の子は `dir/ready` に自分の pid を書き、継承したロックの fd を持ったまま [`HOLD`] だけ待つ。
+    pub fn hold_lock(dir: &str) {
+        use std::io::Write as _;
+        let dir = Path::new(dir);
+        let lock = std::fs::File::create(dir.join("lock")).expect("create lock");
+        lock.try_lock().expect("lock");
+        let mut ready = std::fs::File::create(dir.join("ready")).expect("create ready");
+        let done = UsernsChildCode::new(0).expect("code");
+        let r = run_in_subordinate_userns_until(&source(), Instant::now() + 2 * HOLD, || {
+            writeln!(ready, "{}", std::process::id()).expect("write ready");
+            std::thread::sleep(HOLD);
+            done
+        });
+        panic!("the caller must be killed while the child is waiting: {r:?}");
+    }
+
+    /// p: 呼び出し元を SIGKILL すると、userns の子も止まり、継承した `flock` が期限内に外れる（OCI-7・REPAIR-5）。
+    fn verify_child_stops_with_its_caller() {
+        let sb = Sandbox::new("p");
+        let mut caller = Command::new(std::env::current_exe().expect("current exe"))
+            .arg("--hold-lock")
+            .arg(&sb.dir)
+            .spawn()
+            .expect("spawn caller");
+        let deadline = Instant::now() + CHILD_DEADLINE;
+        let child = loop {
+            // 改行まで読めたら書き終わり。
+            let ready = std::fs::read_to_string(sb.dir.join("ready")).unwrap_or_default();
+            if let Some(pid) = ready.strip_suffix('\n') {
+                break pid.parse::<u32>().expect("child pid");
+            }
+            if let Some(status) = caller.try_wait().expect("try_wait") {
+                panic!("caller exited before its child was ready: {status}");
+            }
+            if Instant::now() >= deadline {
+                crate::reap::reap_or_report(&mut caller, crate::reap::reap_within());
+                panic!("the child was not ready in time");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_ne!(child, caller.id(), "the lock holder must be a forked child");
+        let lock = std::fs::File::open(sb.dir.join("lock")).expect("open lock");
+        let held = matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+
+        // `Child::kill` は SIGKILL。回収した時点で呼び出し元の fd は閉じ、残る持ち主は userns の子だけ。
+        crate::reap::reap(&mut caller, crate::reap::reap_within()).expect("reap caller");
+        assert!(held, "the lock must be held before the caller is killed");
+        let deadline = Instant::now() + RELEASE_DEADLINE;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(e) => panic!("try_lock failed: {e}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "userns child {child} still holds the lock after its caller was killed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// `--purge` の子を期限つきで実行し、`dir` の中身を userns の中で消す（REPAIR-5）。
@@ -751,5 +824,8 @@ mod linux {
             .collect();
         assert_eq!(leftovers, vec![std::ffi::OsString::from("config.json")]);
         println!("rootless_image_rootfs_remove: scenario e verified");
+
+        verify_child_stops_with_its_caller();
+        println!("rootless_image_rootfs_remove: scenario p verified");
     }
 }

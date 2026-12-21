@@ -36,7 +36,7 @@ use fandhe_container_core::plugin_backend::{
     probe_backend_runtime,
 };
 use fandhe_container_core::plugin_discovery::{
-    DiscoveryOptions, DiscoveryReport, PathSearchPolicy, ScopedAllowlists,
+    DISCOVERY_FAILED_CODES, DiscoveryOptions, DiscoveryReport, PathSearchPolicy, ScopedAllowlists,
     discover_default_with_options, write_path_warnings,
 };
 use fandhe_container_core::plugin_trust::{
@@ -134,9 +134,10 @@ impl BackendFailure {
     }
 
     /// 種別が受けるコードか。表のコードに加え、[`Self::DiscoveryFailed`] だけは入口が保つ走査のコード
-    /// （[`DISCOVERY_CODES`]。[`error_for_open`]）も受ける。
+    /// （[`DISCOVERY_FAILED_CODES`]。[`error_for_open`]）も受ける。
     fn accepts(self, code: ErrorCode) -> bool {
-        code == self.code() || (self == Self::DiscoveryFailed && DISCOVERY_CODES.contains(&code))
+        code == self.code()
+            || (self == Self::DiscoveryFailed && DISCOVERY_FAILED_CODES.contains(&code))
     }
 
     /// 文言が表と完全一致し、コードをその種別が受けるときだけ種別を返す（それ以外は `None`）。
@@ -147,13 +148,6 @@ impl BackendFailure {
             .find(|k| k.message() == e.message() && k.accepts(e.code()))
     }
 }
-
-/// 発見の走査の失敗が保つコード（読めない探索先・上限超過・その他。core の `BackendOpenError::discovery_failed`）。
-const DISCOVERY_CODES: [ErrorCode; 3] = [
-    ErrorCode::PermissionDenied,
-    ErrorCode::FailedPrecondition,
-    ErrorCode::Internal,
-];
 
 const MSG_NOT_INSTALLED: &str = "platform backend plugin is not installed";
 const MSG_TRUST_NOT_PERFORMED_ON_HOST: &str =
@@ -1228,7 +1222,7 @@ mod tests {
         }
         assert_eq!(failure_for_open(Ok(())), F::DetachedLifecycleUnsupported);
         // 発見の失敗は走査のコードを保ち、文言は固定。逆引きも同じ種別に戻る。他の種別は表のコード。
-        for code in DISCOVERY_CODES {
+        for code in DISCOVERY_FAILED_CODES {
             let e = error_for_open(Err(BackendOpenError::discovery_failed(code)));
             assert_eq!(e.code(), code);
             assert_eq!(e.message(), "platform backend plugin discovery failed");
@@ -1409,6 +1403,26 @@ mod tests {
         ] {
             assert_eq!(BackendFailure::classify(&e), None);
         }
+    }
+
+    /// PLUG-11・#5002: 発見の失敗の文言で逆引きされるコードは、走査の 3 コードちょうど（他のコードは `None`）。
+    #[test]
+    fn plug11_5002_discovery_failed_accepts_exactly_scan_codes() {
+        let accepted: Vec<ErrorCode> = ErrorCode::ALL
+            .into_iter()
+            .filter(|c| {
+                let e = TraitError::new(*c, "platform backend plugin discovery failed");
+                BackendFailure::classify(&e) == Some(BackendFailure::DiscoveryFailed)
+            })
+            .collect();
+        assert_eq!(
+            accepted,
+            [
+                ErrorCode::FailedPrecondition,
+                ErrorCode::Internal,
+                ErrorCode::PermissionDenied,
+            ]
+        );
     }
 
     /// C1: 文言は互いに異なり、汎用文言（`failure_message`）とも一致しない。

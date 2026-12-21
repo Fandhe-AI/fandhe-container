@@ -236,8 +236,8 @@ pub struct BackendOpenError {
 }
 
 impl BackendOpenError {
-    /// 発見の走査・レジストリの作成の失敗。コードは走査の失敗のコード（読めない探索先は `PermissionDenied`、
-    /// 上限超過は `FailedPrecondition`、その他は `Internal`）を保つ（cli の終了コードを発見の原因で分ける）。
+    /// 発見の走査・レジストリの作成の失敗。コードは走査の失敗のコード
+    /// （[`crate::plugin_discovery::DISCOVERY_FAILED_CODES`]）を保つ（cli の終了コードを発見の原因で分ける）。
     pub fn discovery_failed(code: ErrorCode) -> Self {
         Self {
             kind: BackendOpenErrorKind::DiscoveryFailed,
@@ -492,11 +492,7 @@ mod tests {
                 "{kind:?}"
             );
         }
-        for code in [
-            ErrorCode::PermissionDenied,
-            ErrorCode::FailedPrecondition,
-            ErrorCode::Internal,
-        ] {
+        for code in crate::plugin_discovery::DISCOVERY_FAILED_CODES {
             let e = BackendOpenError::discovery_failed(code);
             assert_eq!(e.kind(), BackendOpenErrorKind::DiscoveryFailed);
             assert_eq!(e.code(), code);

@@ -49,6 +49,7 @@ pub struct WriterReport {
     /// 書き手のスレッドが期限内に抜けたか（一度も作っていなければ真）。
     pub settled: bool,
     /// 捨てた行数（満杯・締め切り・記録先の失敗で失った行。行単位の累積）。
+    /// 書き終えた後の flush の失敗で記録先のバッファから失われうる行は数えない（設計文書の D6）。
     pub dropped_lines: u64,
     /// 停止の時点で書き切れていなかった断片の数（書いている最中の 1 件を含む）。
     pub pending_parts: usize,
@@ -536,11 +537,11 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
         };
         st = shared.lock();
         st.inflight = false;
-        // 断片の書き込みの失敗（後に続く flush の失敗は書き終えた行を失ったとは数えない。#4953）。
+        // 断片の書き込みの失敗（後に続く flush の失敗は書き終えた行を失ったとは数えない。設計文書の D6）。
         let part_failed = written.filter(|_| result.is_err());
         if result.is_ok() && st.unflushed && st.queue.is_empty() {
             st.unflushed = false;
-            // 追記は済んでいる。flush の失敗で書き終えた行を失ったとは数えない（#4953）。
+            // 追記は済んでいる。flush の失敗で書き終えた行を失ったとは数えない（設計文書の D6）。
             lost_inflight = false;
             drop(st);
             result = ops.timed(ops.flush.as_ref(), || inner.flush());

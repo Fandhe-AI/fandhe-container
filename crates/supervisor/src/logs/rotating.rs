@@ -1443,6 +1443,7 @@ impl LogSink for RotatingFileSink {
     }
 
     /// バッファを書き出す（fsync はしない）。失敗すると sink は失敗状態に固定される（TASK-164.3）。
+    /// 書けなかったバッファの残りは捨て、どの行まで書けたかは返さない（docs/design/container-log-queue-drop.md の D6）。
     fn flush(&self) -> Result<(), TraitError> {
         let mut g = self.lock()?;
         let State::Active { writer, .. } = &mut g.state else {

@@ -114,6 +114,24 @@
 - 満杯と失敗で行を数える場所は 1 つにする（D2 の `dropped_lines`）。捨てた行・失敗中の行の数え漏れは従来どおり不具合
 - これは数え漏れを許す変更ではなく、D3 の「未受理として返し、捕捉は続ける」と列つきの sink の契約を揃える変更
 
+### D6. 書き終えた後の flush の失敗で失われうる行は数えない（[#4953](https://github.com/Fandhe-AI/fandhe-container/issues/4953)）
+
+- 書き手は、追記（`append_part`）が `Ok` で済んだ行を、後に続く `flush` の失敗で失った行に数えない。
+  `dropped_lines` にも別の欄にも出さない。失敗のコードは従来どおり `WriterReport::failed` と出力先の失敗の行で知らせる
+- 記録先ごとの、flush の失敗で失われうる範囲（どちらも 8 KiB の `BufWriter` 越しに書く）:
+
+  | 記録先 | flush の失敗の後のバッファ | 根拠 |
+  | ---- | ---- | ---- |
+  | `RotatingFileSink` | 書けなかった残りを捨てる（`fail_sink` の `into_parts`）。末尾のレコードが途中で切れることがある | `rotating.rs` の `flush`・`fail_sink` |
+  | `CriFileSink` | 失敗状態へ移すと `BufWriter` の drop が残りを 1 回だけ書き直す。書けたか（全部・一部・無し）は返さない | `cri.rs` の `flush`・`enter_failed`。試験 `cri2_sup7_4953_flush_failure_rewrites_buffer_on_drop` |
+
+- 数えない理由: 前回の flush の成功の後に書いた行の一部は、バッファが満ちた時点で記録先がもうファイルへ書いている
+  （試験 `sup7_repair4_4953_full_buffer_writes_before_flush`）。flush の失敗の中でも一部が書けうる。
+  記録先はどの行まで書けたかを返さないため、書き手が数えると書けていた行も失ったと報告する。上限としての「失われた可能性のある行数」も、
+  その多くが書けている数を失ったように見せるため出さない
+- 記録先がバッファの中のレコードの境目を持てば数えられるが、記録先の書き込みの経路を作り替える大きさに見合わない。
+  必要になったら記録先が書けなかった行数を返す形で別に足す
+
 ## 今の形（#4946）
 
 - 捕捉の経路（`start_entry`）は、主の `RotatingFileSink` と CRI ログの `CriFileSink` をそれぞれ `QueuedLogSink` で包み、
@@ -130,3 +148,4 @@
 - FS の中で止まった書き手スレッドは止められない（[#4947](https://github.com/Fandhe-AI/fandhe-container/issues/4947)）。止まっている間、その出力先の行は捨て続ける
 - 遅いが進む FS でも、出力の速さが書き込みの速さを超え続ければ、列の上限を超えた分を捨てる。遅いだけの FS で失う行は、待つ案より増える
 - 上の数字は arm64 の開発機 VM の参考値に基づく見積りで、SUP-2・CORE-9 の判定ではない
+- 書き終えた後の flush の失敗で記録先のバッファから失われた行は、`dropped_lines` に現れない（D6）

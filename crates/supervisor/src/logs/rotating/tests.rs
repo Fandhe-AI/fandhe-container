@@ -929,6 +929,23 @@ fn sup7_task164_3_drop_writes_buffered_records() {
     );
 }
 
+/// SUP-7・REPAIR-4: バッファが満ちると flush を待たずに書き出す。前回の flush の後に書いた行の一部はもう
+/// ファイルにあり、書き手は flush の失敗で失われた行を数えられない（設計文書 container-log-queue-drop の D6）。
+#[test]
+fn sup7_repair4_4953_full_buffer_writes_before_flush() {
+    let t = TmpDir::new("full4953");
+    let s = RotatingFileSink::open(&t.0, &id(), small()).unwrap();
+    let line = [b'x'; 1000];
+    // 1 レコード 1008 バイト（"stdout " + 1000 + LF）。9 件目でバッファ（8 KiB）を超える。
+    for _ in 0..9 {
+        s.append(StreamKind::Stdout, &line).unwrap();
+    }
+    let on_disk = fs::read(t.0.join("c1.log")).unwrap();
+    assert_eq!(on_disk.len(), 8 * 1008);
+    s.flush().unwrap();
+    assert_eq!(fs::metadata(t.0.join("c1.log")).unwrap().len(), 9 * 1008);
+}
+
 /// `sync` はバッファを書き出す。
 #[test]
 fn sup7_task164_3_sync_makes_content_visible() {

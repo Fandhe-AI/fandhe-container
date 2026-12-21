@@ -279,6 +279,8 @@ struct Faults {
     write: std::sync::atomic::AtomicBool,
     /// 真なら同じ inode の開き直しの flush を失敗させる。
     flush: std::sync::atomic::AtomicBool,
+    /// 真なら次の [`LogSink::flush`] を、書き出さずに失敗させる。
+    sink_flush: std::sync::atomic::AtomicBool,
     /// 開けなかった後・新しいファイルを `O_TMPFILE` で作る直前に呼ぶ（引数は対象のパス）。
     before_create: Hook,
     /// 確定の前の照合（親と名前）の直前に呼ぶ（待ちうる処理の後。内部ロックは持たない）。
@@ -1319,7 +1321,16 @@ impl LogSink for CriFileSink {
         match &mut *guard {
             #[cfg(unix)]
             Inner::Active { writer, .. } => {
-                if writer.flush().is_err() {
+                #[cfg(test)]
+                let injected = self
+                    .faults
+                    .sink_flush
+                    .swap(false, std::sync::atomic::Ordering::SeqCst);
+                #[cfg(not(test))]
+                let injected = false;
+                // 失敗状態へ移すと `BufWriter` の drop が残りを 1 回だけ書き直す（書けたかは分からない）。
+                // 失われうる行を数えない理由は docs/design/container-log-queue-drop.md の D6。
+                if injected || writer.flush().is_err() {
                     self.enter_failed(&mut guard, ErrorCode::Internal);
                     return Err(internal("cri log write failed"));
                 }

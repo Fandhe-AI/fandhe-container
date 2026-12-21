@@ -35,6 +35,7 @@
 //!   CDI の hook の計測が start・再 launch の構造化ログに出ること（REPAIR-4・GPU-2・#5573）
 //! - N: 読み取り専用の rootfs で、CDI の mounts と hook が usr-merge の正規化を経て効くこと（GPU-1・GPU-2・GPU-8・#5573）
 //! - O: CUDA ワークロードの試行（分離・CDI・create-symlinks の層 B・計算結果）を、GPU とフックの代役で通すこと（GPU-2・GPU-8・#5573）
+//! - P: overlay の rootfs のコンテナの restart（SUP-3・OCI-2・CORE-1・SEC-1・#5468）
 //!
 //! # 必要環境
 //! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否する。CORE-5）
@@ -108,6 +109,8 @@ fn main() {
             linux::mount_probe();
         } else if has("--cdi-rootfs-probe") {
             linux::cdi_rootfs_probe();
+        } else if has("--overlay-restart-probe") {
+            linux::overlay_restart_probe();
         } else {
             linux::probe();
         }
@@ -210,9 +213,9 @@ mod linux {
         kill,
     };
     use fandhe_container_core::traits::{
-        Annotations, ContainerId, ContainerState, CreateRequest, DeleteRequest, ErrorCode,
-        ExplicitStop, GetStateRequest, KillRequest, Signal, StartRequest, StateRecord, StateStore,
-        TraitError,
+        Annotations, ContainerId, ContainerState, ContainerStatus, CreateRequest,
+        CreateStateRequest, DeleteRequest, ErrorCode, ExplicitStop, GetStateRequest, KillRequest,
+        RootfsOverlayRecord, Signal, StartRequest, StateRecord, StateStore, TraitError,
     };
     use fandhe_container_gpu::cdi_apply::hooks::validate_create_container_hooks;
     use fandhe_container_gpu::cdi_apply::mounts::cdi_bind_mounts;
@@ -406,6 +409,28 @@ mod linux {
         let _ = out.flush();
         std::thread::sleep(PROBE_LIFETIME);
         std::process::exit(exit);
+    }
+
+    /// シナリオ P の lower に置くファイル: ハードリンクの組と、コンテナが消すファイル。
+    const OV_LINK_A: &str = "ov-link-a";
+    const OV_LINK_B: &str = "ov-link-b";
+    const OV_GONE: &str = "ov-gone";
+    const OV_FROM_LOWER: &str = "lower\n";
+
+    /// overlay の `/` を書き換えて終了コード 7 で終わるプローブ（シナリオ P）。書けなければ 9。
+    /// 起動のたびにハードリンクの片方へ 1 行足し（初回は copy-up でリンクが切れる）、lower のファイルを消す
+    /// （2 回目は前の起動の whiteout で、もう見えない）。
+    pub fn overlay_restart_probe() {
+        let gone = match std::fs::remove_file(format!("/{OV_GONE}")) {
+            Ok(()) => "removed",
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent",
+            Err(_) => "failed",
+        };
+        let appended = std::fs::OpenOptions::new()
+            .append(true)
+            .open(format!("/{OV_LINK_A}"))
+            .and_then(|mut f| writeln!(f, "{gone}"));
+        std::process::exit(if appended.is_ok() { PROBE_EXIT } else { 9 });
     }
 
     /// CDI の mount の元（ホストの `/lib` は usr-merge の symlink）と、コンテナ側の宛先（シナリオ N）。
@@ -835,6 +860,8 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         Orphan,
         /// 孤児を作ってから SIGTERM を待つ（シナリオ G。#4811）。
         OrphanTerm,
+        /// overlay の `/` を書き換えて終了コード 7 で終わる（シナリオ P。#5468）。
+        OverlayRestart,
     }
 
     impl Env {
@@ -915,6 +942,9 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
                 Probe::Term => r#""/probe","--container-probe","--term-probe""#,
                 Probe::Mount => r#""/probe","--container-probe","--mount-probe""#,
                 Probe::CdiRootfs => r#""/probe","--container-probe","--cdi-rootfs-probe""#,
+                Probe::OverlayRestart => {
+                    r#""/probe","--container-probe","--overlay-restart-probe""#
+                }
                 Probe::Orphan => {
                     r#""/probe","--container-probe","--orphan-probe","--orphan-token","TOKEN""#
                 }
@@ -1198,6 +1228,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         scenario_m_pid_shared_failed_start();
         scenario_n_cdi_on_read_only_rootfs();
         scenario_o_cuda_trial_with_stand_ins();
+        scenario_p_overlay_restart();
         println!(
             "supervisor_bin_real: the CUDA workload was NOT run on a GPU (pass --cuda-workload on a machine with an NVIDIA GPU)"
         );
@@ -1541,6 +1572,74 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         assert_eq!(seccomp_lines, 2, "one seccomp record per launch: {audit:?}");
         println!(
             "supervisor_bin_real: scenario=C ok first_pid={first_pid} relaunched_pid={relaunched_pid}"
+        );
+    }
+
+    /// シナリオ P: overlay の rootfs のコンテナを `--restart on-failure:1` で再 launch する（SUP-3・OCI-2・SEC-1・#5468）。
+    ///
+    /// - `restart_count` が 1 に進み、上限で Stopped(7)・bin の終了コード 0 で終わる（再 launch の拒否・失敗なら 0 のまま）
+    /// - 2 回の起動の書き込みが同じ upper に順に残る。lower のハードリンクの組と、消したファイルは変わらない
+    /// - 終わった後、bundle の所有ロックは残らない
+    fn scenario_p_overlay_restart() {
+        let env = Env::new("p", true, Probe::OverlayRestart);
+        let id = format!("sbp{}", std::process::id());
+        let bundle = env.dir.join("bundle");
+        let lower = env.dir.join("lower");
+        std::fs::rename(bundle.join("rootfs"), &lower).expect("move the rootfs to lower");
+        for dir in ["rootfs", "ov/upper", "ov/work"] {
+            std::fs::create_dir_all(bundle.join(dir)).expect("create the bundle layers");
+        }
+        std::fs::write(lower.join(OV_LINK_A), OV_FROM_LOWER).expect("write lower");
+        std::fs::hard_link(lower.join(OV_LINK_A), lower.join(OV_LINK_B)).expect("link lower");
+        std::fs::write(lower.join(OV_GONE), OV_FROM_LOWER).expect("write lower");
+        let overlay = RootfsOverlayRecord::new(lower.clone(), "ov/upper".into(), "ov/work".into())
+            .expect("overlay record");
+        let created =
+            CreateStateRequest::new(ContainerStatus::created(cid(&id), None), bundle.clone())
+                .expect("state request")
+                .with_rootfs_overlay(overlay);
+        env.store.create(&created).expect("create state");
+
+        let mut sup = spawn_supervisor(&env, &id, Some("on-failure:1"));
+        let report = sup.report();
+        assert!(matches!(report, StartReport::Started { .. }), "{report:?}");
+        let exit_code = sup.exit_code();
+        // カーネルが作る `work/work`（モード 0）を開け、照合で落ちても `Env` の削除を通す。
+        let _ = std::fs::set_permissions(
+            bundle.join("ov/work/work"),
+            std::fs::Permissions::from_mode(0o700),
+        );
+        let rec = env.record(&id);
+        assert_eq!(
+            (
+                exit_code,
+                rec.restart_count(),
+                rec.status().state(),
+                rec.status().exit_code()
+            ),
+            (0, 1, ContainerState::Stopped, Some(PROBE_EXIT))
+        );
+        let read =
+            |p: PathBuf| std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        assert_eq!(
+            read(bundle.join("ov/upper").join(OV_LINK_A)),
+            format!("{OV_FROM_LOWER}removed\nabsent\n"),
+            "both launches must write to the same upper"
+        );
+        for name in [OV_LINK_A, OV_LINK_B, OV_GONE] {
+            assert_eq!(
+                read(lower.join(name)),
+                OV_FROM_LOWER,
+                "lower must not change"
+            );
+        }
+        std::fs::File::open(&bundle)
+            .expect("open the bundle")
+            .try_lock()
+            .expect("the bundle lock must be released");
+        assert!(no_probe_remains(), "no probe process may remain");
+        println!(
+            "supervisor_bin_real: scenario=P ok overlay relaunched on the same upper, lower unchanged, bundle unlocked"
         );
     }
 

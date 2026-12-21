@@ -21,7 +21,7 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-use super::launch::{RootfsDir, RootfsPinError};
+use super::launch::{BundleLock, RootfsDir, RootfsPinError};
 use crate::traits::{ErrorCode, RootfsOverlayRecord, TraitError};
 
 /// 固定した overlay の 3 層（lower・upper・work の fd と、子が開き直す絶対パス）。Linux 以外では作れない。
@@ -32,6 +32,9 @@ use crate::traits::{ErrorCode, RootfsOverlayRecord, TraitError};
 pub(crate) struct RootfsOverlayPins {
     #[cfg(target_os = "linux")]
     fds: [Arc<OwnedFd>; 3],
+    /// 固定した bundle（O_PATH）。再 launch が所有ロックを掛ける実体。
+    #[cfg(target_os = "linux")]
+    bundle: Arc<OwnedFd>,
     #[cfg(target_os = "linux")]
     paths: [PathBuf; 3],
     /// 固定時に fd から `..` を辿った鎖（先頭が層、末尾が `/`）。bind の元の照合が使う。
@@ -80,6 +83,18 @@ impl RootfsOverlayPins {
 pub(crate) type LayerIdentity<'a> = (&'a Path, &'a [(u64, u64)], Option<u64>);
 
 impl RootfsOverlayPins {
+    /// upper・work を持つ bundle の所有ロックを待たずに取る（固定した実体に掛ける。CORE-2・OCI-2）。
+    pub(super) fn lock_bundle(&self) -> Result<BundleLock, TraitError> {
+        #[cfg(target_os = "linux")]
+        {
+            BundleLock::acquire_dir(self.bundle.as_fd())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match self.never {}
+        }
+    }
+
     /// lower・upper・work の実体。mount ID を読めない層は `None` を持つ（呼び出し側が fail-closed にする）。
     /// Linux 以外では値が無い（`never`）。
     pub(crate) fn layer_identities(&self) -> [LayerIdentity<'_>; 3] {
@@ -169,6 +184,7 @@ pub(super) fn pin_rootfs_overlay(
     } = layout;
     Ok(RootfsOverlayPins {
         fds: [Arc::new(lower), Arc::new(upper), Arc::new(work)],
+        bundle: Arc::new(bundle_fd),
         paths: [
             record.lower().to_path_buf(),
             bundle.join(record.upper()),

@@ -16,7 +16,7 @@ use super::ImageStore;
 use super::MAX_CACHE_SCAN_ENTRIES;
 use super::pull::hex_of;
 use super::root_handle::{SubDir, SubDirError};
-use super::rootfs_record::{RECORD_FILE, ROOTFS_SUBDIR};
+use super::rootfs_record::{RECORD_FILE, ROOTFS_SUBDIR, verify_private_meta};
 use super::store::open_named_lock_file;
 use crate::error::{OciError, OciErrorCode};
 use crate::flock_release::ExplicitUnlockFile;
@@ -105,26 +105,38 @@ fn open_err(e: SubDirError) -> OciError {
     }
 }
 
-/// `dir` 直下の hex 名を上限つきで列挙する（上限を超えたら何も消す前に `ResourceExhausted`）。
-fn hex_names(dir: &SubDir) -> Result<Vec<String>, OciError> {
+/// `rootfs/`・`sha256/`・`reclaim/` を `ensure_rootfs` と同じ条件（通常のディレクトリ・実効 uid の所有・
+/// group / other の書き込み不可）で、開いた実体のメタデータで検査する（SEC-1・SEC-5）。
+/// 満たさなければ `FailedPrecondition` で、呼び出し側は何も動かさず・消さずに返す。
+fn verify_dir(dir: &SubDir) -> Result<(), OciError> {
+    let meta = dir
+        .meta()
+        .map_err(|_| reclaim_err("failed to inspect the rootfs directory"))?;
+    #[cfg(unix)]
+    let owner = crate::sys::effective_uid();
+    // 非 unix ではストアを開けない（#4333）。`verify_private_meta` も所有者を見ない。
+    #[cfg(not(unix))]
+    let owner = 0;
+    verify_private_meta(&meta, owner)
+        .map_err(|e| OciError::new(e.code(), "rootfs directory is not trusted"))
+}
+
+/// `dir` 直下の hex 名を、先頭から `limit` 件までの走査で集める（無制限の走査を避ける）。上限で打ち切ったら
+/// `true` を返す。打ち切っても集めた分は処理する。外した・消した名前は次の走査に出ないため、次の回収は先へ進む
+/// （hex でない名前・live・ディレクトリ以外は消えずに数に入るので、それだけで上限が埋まると進まない。置くには同じ uid が要る）。
+fn hex_names(dir: &SubDir, limit: usize) -> Result<(Vec<String>, bool), OciError> {
+    let list_err = |_| reclaim_err("failed to list the rootfs directory");
     let mut names = Vec::new();
-    let entries = dir
-        .entries()
-        .map_err(|_| reclaim_err("failed to list the rootfs directory"))?;
-    for (i, n) in entries.enumerate() {
-        if i >= MAX_CACHE_SCAN_ENTRIES {
-            return Err(OciError::new(
-                OciErrorCode::ResourceExhausted,
-                "too many entries in the rootfs directory",
-            ));
-        }
-        let n = n.map_err(|_| reclaim_err("failed to list the rootfs directory"))?;
-        if let Some(s) = n.to_str().filter(|s| is_hex64(s)) {
+    let mut entries = dir.entries().map_err(list_err)?;
+    for n in entries.by_ref().take(limit) {
+        if let Some(s) = n.map_err(list_err)?.to_str().filter(|s| is_hex64(s)) {
             names.push(s.to_owned());
         }
     }
     names.sort();
-    Ok(names)
+    // 上限の次の 1 件の列挙の失敗も `Err` にする（打ち切りと見なして退避・削除へ進まない）。
+    let more = entries.next().transpose().map_err(list_err)?.is_some();
+    Ok((names, more))
 }
 
 impl ImageStore {
@@ -133,21 +145,42 @@ impl ImageStore {
     /// - 生きている: 登録済み manifest の config か、pull のリースがある config（`ensure_rootfs` が付ける）。
     ///   在庫に無い manifest を指すコンテナ参照が残る間は何も外さず、`reclaim/` の残骸だけを消す
     /// - 直列: `@reclaim-lock` を取れなければ何もせず `busy` を立てて返す。`@lock` を持ったまま呼ばない
-    /// - 守り: 名前の付け替えは排他区間で行い、削除は `reclaim/` の下だけ。symlink を辿らず、ディレクトリ以外は動かさない
+    /// - 守り: `rootfs/`・`sha256/`・`reclaim/` は `ensure_rootfs` と同じ所有者・権限の条件を満たさなければ、何も動かさず
+    ///   `FailedPrecondition`。名前の付け替えは排他区間で行い、削除は `reclaim/` の下だけ。symlink を辿らず、ディレクトリ以外は動かさない
     ///   （`reclaim/` 直下の symlink・ファイルは名前だけ消す）。木を消す前に `unpack-record` を外して sync する
     ///   （Linux x86_64 / aarch64 は fd 起点でマウントも越えない。他はパス起点で、同じ uid の差し替えまでは防がない）
     /// - `remove_rootfs`: 各エントリの `rootfs/` を消す注入口。既定は [`ReclaimEntry::remove_rootfs`]。
     ///   `@reclaim-lock` を持ったまま呼ぶので、期限は注入側が持つ（止まると以後の回収は `busy` になる。REPAIR-5）
-    /// - エラー: root の再検査・列挙・sync の失敗は `Err`。エントリごとの失敗は [`RootfsReclaim::failed`] に残して続ける
-    /// - 記録: `OciOpKind::ReclaimRootfs` で 1 件。`failed` が空でなければ `Ok` を返しつつ最初の code の失敗として数える（REPAIR-4）
+    /// - 走査: `sha256/`・`reclaim/` はそれぞれ先頭から `MAX_CACHE_SCAN_ENTRIES` 件までを見て、その分を処理する。
+    ///   残りは次の回収で拾う（処理した名前は次の走査に出ない）
+    /// - エラー: root の再検査・置き場の検査・列挙・sync の失敗は `Err`。エントリごとの失敗は [`RootfsReclaim::failed`] に残して続ける
+    /// - 記録: `OciOpKind::ReclaimRootfs` で 1 件。`failed` が空でなければ `Ok` を返しつつ最初の code の失敗として、
+    ///   走査を上限で打ち切った回は `ResourceExhausted` の失敗として数える（REPAIR-4）
     pub fn reclaim_unused_rootfs(
         &self,
         remove_rootfs: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,
     ) -> Result<RootfsReclaim, OciError> {
+        self.reclaim_unused_rootfs_with_limit(remove_rootfs, MAX_CACHE_SCAN_ENTRIES)
+    }
+
+    /// [`ImageStore::reclaim_unused_rootfs`] の走査の上限を `limit` にした版。
+    ///
+    /// 試験のための口（単体の試験と `tests/rootfs_reclaim.rs` の結合試験が小さい上限で打ち切りを再現する。REPAIR-12）。
+    /// 本番の呼び出しは [`ImageStore::reclaim_unused_rootfs`]（上限は `MAX_CACHE_SCAN_ENTRIES`）を使う。
+    #[doc(hidden)]
+    pub fn reclaim_unused_rootfs_with_limit(
+        &self,
+        remove_rootfs: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,
+        limit: usize,
+    ) -> Result<RootfsReclaim, OciError> {
         let mut out = None;
         let r = record_oci_op(self.recorder(), OciOpKind::ReclaimRootfs, || {
-            let res = self.reclaim_unused_rootfs_inner(remove_rootfs)?;
-            let partial = res.failed.first().map(|(_, c)| *c);
+            let (res, truncated) = self.reclaim_unused_rootfs_inner(remove_rootfs, limit)?;
+            let partial = res
+                .failed
+                .first()
+                .map(|(_, c)| *c)
+                .or(truncated.then_some(OciErrorCode::ResourceExhausted));
             out = Some(res);
             match partial {
                 Some(code) => Err(OciError::new(code, "failed to reclaim some rootfs trees")),
@@ -161,11 +194,14 @@ impl ImageStore {
         }
     }
 
+    /// 戻り値の `bool` は走査を上限で打ち切ったか。
     fn reclaim_unused_rootfs_inner(
         &self,
         remove_rootfs: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,
-    ) -> Result<RootfsReclaim, OciError> {
+        limit: usize,
+    ) -> Result<(RootfsReclaim, bool), OciError> {
         let mut out = RootfsReclaim::default();
+        let mut truncated = false;
         // root の差し替えを、置き場を開く前に検出する（SEC-1。`sha256/` が無く排他を取らない経路も通す）。
         self.reverify_root()?;
         // 待たない: 進行中の回収が同じ木を拾うか、次の回収が拾う。
@@ -174,7 +210,7 @@ impl ImageStore {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 out.busy = true;
-                return Ok(out);
+                return Ok((out, false));
             }
             Err(TryLockError::Error(_)) => {
                 return Err(reclaim_err("failed to lock the reclaim lock file"));
@@ -182,10 +218,12 @@ impl ImageStore {
         }
         let _lock = ExplicitUnlockFile::new(lock);
         let Some(rootfs) = self.handle().open_subdir("rootfs").map_err(open_err)? else {
-            return Ok(out);
+            return Ok((out, false));
         };
+        verify_dir(&rootfs)?;
         let sha256 = rootfs.open_subdir("sha256").map_err(open_err)?;
         if let Some(sha256) = &sha256 {
+            verify_dir(sha256)?;
             let guard = self.lock()?;
             // コンテナ参照の木は manifest の config として live に入る。参照のある manifest は在庫から外せず
             // （remove_manifest・ジャーナルの再実行が拒否）、在庫に無い manifest への参照が残れば何も外さない。
@@ -198,7 +236,9 @@ impl ImageStore {
                     .filter_map(|d| hex_of(d).ok())
                     .collect();
                 let mut dst = None;
-                for hex in hex_names(sha256)? {
+                let (names, cut) = hex_names(sha256, limit)?;
+                truncated |= cut;
+                for hex in names {
                     if live.contains(hex.as_str()) {
                         continue;
                     }
@@ -213,7 +253,11 @@ impl ImageStore {
                     }
                     let d = match &dst {
                         Some(d) => d,
-                        None => dst.insert(rootfs.ensure_subdir(RECLAIM_DIR)?),
+                        None => {
+                            let d = rootfs.ensure_subdir(RECLAIM_DIR)?;
+                            verify_dir(&d)?;
+                            dst.insert(d)
+                        }
                     };
                     // 退避先に前回の残骸が残っていれば rename は失敗する。残骸を消した次の回収で外す。
                     match sha256.rename_child_to(&hex, d, &hex) {
@@ -225,8 +269,9 @@ impl ImageStore {
             drop(guard);
         }
         let Some(reclaim) = rootfs.open_subdir(RECLAIM_DIR).map_err(open_err)? else {
-            return Ok(out);
+            return Ok((out, truncated));
         };
+        verify_dir(&reclaim)?;
         // 名前を外したこと（前回までの残骸を含む）を、中身を消し始める前に永続化する。消し始めた後に rename が
         // 巻き戻ると、削除途中の木が公開先へ戻るため。`@reclaim-lock` の間は、この後に名前は増えない。
         sha256
@@ -235,7 +280,9 @@ impl ImageStore {
             .and_then(|()| rootfs.sync())
             .and_then(|()| reclaim.sync())
             .map_err(|_| reclaim_err("failed to sync the rootfs directory"))?;
-        for hex in hex_names(&reclaim)? {
+        let (names, cut) = hex_names(&reclaim, limit)?;
+        truncated |= cut;
+        for hex in names {
             let result = match reclaim.open_subdir(&hex) {
                 // 記録を先に消して永続化する。消しかけの木が公開先へ戻っても ensure_rootfs が拒否する（RecordMissing）。
                 Ok(Some(dir)) => dir
@@ -264,7 +311,7 @@ impl ImageStore {
         reclaim
             .sync()
             .map_err(|_| reclaim_err("failed to sync the rootfs directory"))?;
-        Ok(out)
+        Ok((out, truncated))
     }
 }
 
@@ -304,13 +351,14 @@ mod tests {
             format!("{n:02x}").repeat(32)
         }
 
-        /// `<base>/<hex>/{rootfs/etc/f, unpack-record}` を 0700 で作る（公開済みの木の形）。
+        /// `<base>/<hex>/{rootfs/etc/f, unpack-record}` を 0700 で作る（公開済みの木の形。`base` も 0700 にし、
+        /// umask に左右されず置き場の検査を通す）。
         fn tree(base: &Path, n: u8) -> PathBuf {
             let entry = base.join(hex(n));
             fs::create_dir_all(entry.join("rootfs").join("etc")).expect("tree");
             fs::write(entry.join("rootfs").join("etc").join("f"), b"x").expect("file");
             fs::write(entry.join("unpack-record"), b"r").expect("record");
-            for p in [&entry, &entry.join("rootfs")] {
+            for p in [base, &entry, &entry.join("rootfs")] {
                 fs::set_permissions(p, fs::Permissions::from_mode(0o700)).expect("chmod");
             }
             entry
@@ -327,7 +375,117 @@ mod tests {
             let store = ImageStore::open(&root).expect("open");
             let sha = root.join("rootfs").join("sha256");
             fs::create_dir_all(&sha).expect("sha256");
+            for p in [&root.join("rootfs"), &sha] {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o700)).expect("chmod");
+            }
             (root, store, sha)
+        }
+
+        /// SEC-1・SEC-5・#5426: `rootfs/`・`sha256/`・`reclaim/` のどれかが group から書き込めれば
+        /// （`ensure_rootfs` と同じ条件）、外す・消すの前に `FailedPrecondition` で返し、木も記録も残す。
+        /// 権限を直した後の回収は片付ける。`reclaim/` は退避の前（孤児あり）と、残骸だけを消す前（孤児なし）の
+        /// 両方で確かめる。所有者の照合は同じ `verify_private_meta` が受け持つ（chown は root 権限が要るため、
+        /// ここでは権限で確かめる）。
+        #[test]
+        fn sec5_5426_reclaim_rejects_untrusted_directories() {
+            for (i, (sub, with_orphan)) in [
+                ("rootfs", true),
+                ("rootfs/sha256", true),
+                ("rootfs/reclaim", true),
+                ("rootfs/reclaim", false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (root, store, sha) = setup(&format!("perm{i}"));
+                let orphan = if with_orphan {
+                    tree(&sha, 0x61)
+                } else {
+                    tree(&root.join("rootfs").join("reclaim"), 0x61)
+                };
+                let residue = tree(&root.join("rootfs").join("reclaim"), 0x62);
+                let dir = root.join(sub);
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).expect("chmod");
+                let mut called = 0;
+                let err = store
+                    .reclaim_unused_rootfs(&mut |_: &ReclaimEntry<'_>| {
+                        called += 1;
+                        Ok(())
+                    })
+                    .expect_err(sub);
+                assert_eq!(err.code(), OciErrorCode::FailedPrecondition, "{sub}");
+                assert_eq!(called, 0, "{sub}");
+                for kept in [&orphan, &residue] {
+                    assert!(kept.join("unpack-record").is_file(), "{sub}");
+                    assert!(kept.join("rootfs").join("etc").join("f").is_file(), "{sub}");
+                }
+
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+                let out = reclaim(&store);
+                assert_eq!(out.removed, vec![hex(0x61), hex(0x62)], "{sub}");
+                assert!(!orphan.exists() && !residue.exists(), "{sub}");
+            }
+        }
+
+        /// OCI-7・REPAIR-4・#5426: 走査を上限で打ち切った回も見た分は外して消し、`ResourceExhausted` の失敗として
+        /// 数える。次の回は先へ進み、何回かで参照の無い木と残骸は全部消える。manifest の config の木は残る。
+        #[test]
+        fn oci7_5426_reclaim_progresses_past_the_scan_limit() {
+            use crate::instrument::testing::Collect;
+            use crate::instrument::{OciOpKind, OciOpOutcome};
+            let (root, _, sha) = setup("limit");
+            let rec = std::sync::Arc::new(Collect::default());
+            let store = ImageStore::open(&root)
+                .expect("open")
+                .with_recorder(rec.clone());
+            let live = tree(&sha, 0x81);
+            {
+                let mut g = store.lock().expect("lock");
+                let before = g.inventory_portion();
+                g.register_manifest(
+                    d(0xb0),
+                    ManifestComposition::new(d(0x81), vec![d(0x10)]).expect("comp"),
+                )
+                .expect("manifest");
+                g.persist_inventory(before).expect("persist");
+            }
+            let reclaim_dir = root.join("rootfs").join("reclaim");
+            let gone: Vec<PathBuf> = (0x82..0x86)
+                .map(|n| tree(&sha, n))
+                .chain((0x71..0x74).map(|n| tree(&reclaim_dir, n)))
+                .collect();
+            let mut rounds = 0;
+            // `sha256/` から外れた木も `reclaim/` から消えるまで続ける。
+            let left = || {
+                gone.iter().any(|p| p.exists())
+                    || fs::read_dir(&reclaim_dir).expect("reclaim").count() > 0
+            };
+            while left() {
+                rounds += 1;
+                assert!(rounds <= gone.len(), "reclaim stalled at the scan limit");
+                let out = store
+                    .reclaim_unused_rootfs_with_limit(
+                        &mut |e: &ReclaimEntry<'_>| e.remove_rootfs(),
+                        2,
+                    )
+                    .expect("reclaim");
+                assert_eq!(out.failed, vec![]);
+                assert!(!out.removed.is_empty(), "round {rounds} made no progress");
+            }
+            assert!(live.join("rootfs").join("etc").join("f").is_file());
+            assert!(live.join("unpack-record").is_file());
+            let got: Vec<_> = rec
+                .items()
+                .into_iter()
+                .filter(|s| s.kind() == OciOpKind::ReclaimRootfs)
+                .map(|s| (s.outcome(), s.error_code()))
+                .collect();
+            assert_eq!(
+                got.first(),
+                Some(&(OciOpOutcome::Failure, Some(OciErrorCode::ResourceExhausted)))
+            );
+            // 打ち切らなかった最後の回は成功として数える。
+            assert_eq!(got.last(), Some(&(OciOpOutcome::Success, None)));
         }
 
         /// OCI-7・SEC-5・#5395: 参照の無い木は消え、manifest の config とリースのある config の木は残る。

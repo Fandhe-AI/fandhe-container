@@ -139,6 +139,8 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - **回収の手順**（oci の `ImageStore::reclaim_unused_rootfs`）: `rootfs/sha256/<config-hex>` は、登録済み manifest の config か pull のリースがある config なら生きている
   - コンテナ参照（CRI・CLI とも create から delete まで保つ）の木は manifest の config として生きている。参照のある manifest は在庫から外せず（`remove_manifest`・削除ジャーナルの再実行が拒否）、在庫に無い manifest への参照が残る間は何も外さないため。
     参照は config を持たないので、この不変条件を外すなら参照に config を記録してから回収の live に足す
+  - 置き場の検査: `rootfs/`・`sha256/`・`reclaim/` は `ensure_rootfs` と同じ条件（通常のディレクトリ・実効 uid の所有・group / other の書き込み不可）を、
+    開いた実体のメタデータで確かめる。満たさなければ何も動かさず・消さずに `FailedPrecondition` で返す
   - 直列: 回収の全体を root 直下の `@reclaim-lock` の排他で 1 本ずつにする。取れなければ何もせずに返し、次の回収で拾う。
     ロックの順は `@reclaim-lock` ＞ `@lock`（`@lock` を持ったまま取らない）
   - 名前を外す: ストアのロックの中で、生きていないディレクトリだけを `rootfs/reclaim/<hex>` へ rename する。symlink・ファイル・hex でない名前は動かさない。
@@ -155,7 +157,10 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
       overlay の create は「下位層を見つけてから参照を記録するまで」を `@lock` の中で行う
     - `reclaim/` へ名前を足すのは `@reclaim-lock` を持つ回収だけ。`reclaim/` から `sha256/` へ戻す経路は作らない
     - 削除は退避の sync の後に限り、sync が失敗したら消さない。木は再生成できるキャッシュとして扱う
-    - 非 Linux はパス起点で、同じ uid の差し替えまでは防がない。走査の上限を超えたら回収を止める（安全側）
+    - 非 Linux はパス起点で、同じ uid の差し替えまでは防がない
+    - 走査は `sha256/`・`reclaim/` ごとに先頭から上限（`MAX_CACHE_SCAN_ENTRIES`）件までで打ち切り、見た分だけを外す・消す。
+      外した・消した名前は次の走査に出ないので、次の回収は先へ進む。打ち切った回は `ResourceExhausted` の失敗として記録する。
+      hex でない名前・生きている木・ディレクトリ以外は消えずに数に入るため、それだけで上限が埋まると進まない（置くには同じ uid の書き込みが要る）
 - 変わること: 現行の「core が所有する rootfs を別のコンテナと共有する構成は支援しない」は、下位層については共有が前提になる。消すのはイメージストア側だけにし、コンテナの delete は下位層に触れない
 
 ### rootless の user namespace での overlay

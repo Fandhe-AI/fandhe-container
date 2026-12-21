@@ -12,7 +12,8 @@
 //!   rename 後のディレクトリ fsync の失敗は永続側が新しい内容なので、メモリも揃えたうえで `Io` を返す。`commit_with` の doc）
 //! - `remove` は対象の image ID を参照するコンテナがあれば `ImageStoreError::InUse` を返し記録を外さない
 //!   （`register_container_ref` と同じ `@lock` の下で原子的。タグだけの参照は数えず、確定前の参照は数える）。
-//!   該当が無ければファイルを書かない（冪等）。blob には触れない（回収は #471 系）
+//!   該当が無ければファイルを書かない（冪等）
+//! - 記録を外せたら、同じ排他区間で oci の在庫の対応するタグと参照の無くなった manifest も外す（`untag_oci_inventory`）
 //! - 記録を外せたら、参照の無い展開済み rootfs の回収を別スレッドへ依頼して待たずに返す
 //!   （[`PersistentImageStore::with_rootfs_reclaim`]。展開設定が未確定なら依頼しない。失敗はログだけで `remove` の結果は
 //!   変えない。[`crate::rootfs_reclaim`]。#5395）
@@ -48,10 +49,13 @@ use fandhe_container_cri::image_service::{
     RemoveOutcome, decode_image_records, encode_image_records,
 };
 use fandhe_container_oci::image_management::ImageStore as OciImageStore;
-use fandhe_container_oci::image_management::{ContainerRefId, ReferenceTable};
+use fandhe_container_oci::image_management::{
+    ContainerRefId, ImageRmOptions, ImageRmPlan, ImageRmTarget, ReferenceTable, StoppedContainers,
+    TagKey,
+};
 use fandhe_container_oci::instrument::OciOpRecorder;
 use fandhe_container_oci::layer::extract::ExtractOptions;
-use fandhe_container_oci::reference::Digest;
+use fandhe_container_oci::reference::{Digest, ImageReference, Reference};
 
 use crate::rootfs_reclaim::ReclaimWorker;
 
@@ -275,13 +279,17 @@ enum Change<T> {
 impl PersistentImageStore {
     /// [`ImageStore::upsert`] の本体。書き込みの失敗注入点を差し替えられる（試験用）。
     fn upsert_with(&self, record: ImageRecord, ops: WriteOps) -> Result<(), ImageStoreError> {
-        self.commit_with(ops, |mem, table| {
-            if self.published_check && !is_published(table, record.id()) {
-                return Err(ImageStoreError::NotPublished);
-            }
-            mem.upsert(record)?;
-            Ok(Change::Write(()))
-        })
+        self.commit_with(
+            ops,
+            |mem, table| {
+                if self.published_check && !is_published(table, record.id()) {
+                    return Err(ImageStoreError::NotPublished);
+                }
+                mem.upsert(record)?;
+                Ok(Change::Write(()))
+            },
+            |_, _: &()| {},
+        )
     }
 
     /// [`ImageStore::remove`] の本体。記録ごと外す。該当が無ければファイルを書かず `Absent`。
@@ -319,55 +327,66 @@ impl PersistentImageStore {
     ) -> Result<RemoveOutcome, ImageStoreError> {
         // 1 回目の Absent と 2 回目（正規化形）を同じ排他区間で行う（PullImage の割り込みで新規 pull を消さない）。
         // 使用中の判定も同じ区間で行う。`register_container_ref` が取るのと同じ `@lock` の下なので、判定と登録は原子的になる。
-        self.commit_with(ops, |mem, table| {
-            let target = match mem.get(reference)? {
-                Some(r) => Some(r),
-                None => match canonical {
-                    Some(c) if c != reference => mem.get(c)?,
-                    _ => None,
-                },
-            };
-            if let Some(record) = &target {
-                *refs = image_refs_of(table, record.id());
-                if !refs.is_empty() {
-                    return Err(ImageStoreError::InUse);
+        let (outcome, _) = self.commit_with(
+            ops,
+            |mem, table| {
+                let target = match mem.get(reference)? {
+                    Some(r) => Some(r),
+                    None => match canonical {
+                        Some(c) if c != reference => mem.get(c)?,
+                        _ => None,
+                    },
+                };
+                if let Some(record) = &target {
+                    *refs = image_refs_of(table, record.id());
+                    if !refs.is_empty() {
+                        return Err(ImageStoreError::InUse);
+                    }
                 }
-            }
-            let mut outcome = mem.remove(reference)?;
-            if let (RemoveOutcome::Absent, Some(c)) = (&outcome, canonical)
-                && c != reference
-            {
-                outcome = mem.remove(c)?;
-            }
-            Ok(match outcome {
-                outcome @ RemoveOutcome::Removed { .. } => Change::Write(outcome),
-                outcome => Change::Keep(outcome),
-            })
-        })
+                let mut outcome = mem.remove(reference)?;
+                if let (RemoveOutcome::Absent, Some(c)) = (&outcome, canonical)
+                    && c != reference
+                {
+                    outcome = mem.remove(c)?;
+                }
+                Ok(match outcome {
+                    outcome @ RemoveOutcome::Removed { .. } => Change::Write((outcome, target)),
+                    outcome => Change::Keep((outcome, None)),
+                })
+            },
+            |table, (_, removed): &(RemoveOutcome, Option<ImageRecord>)| {
+                if let Some(record) = removed {
+                    untag_oci_inventory(table, self.oci.root(), record);
+                }
+            },
+        )?;
+        Ok(outcome)
     }
 
     /// 排他区間の中で永続側を読み直し、`apply` で組み直して、必要なら原子的に書く共通手順。
     ///
     /// 書けたとき（または書き換え不要のとき）だけメモリ表示を永続側の内容へ揃える。rename 前の失敗は永続側が元の
     /// ままなのでメモリも元のまま、rename 後の失敗は永続側が新しい内容なのでメモリを新しい内容へ揃えて失敗を返す。
+    /// `published` は永続側が書き換わったとき（rename 後の失敗を含む）だけ、同じ排他区間で呼ぶ。
     fn commit_with<T>(
         &self,
         ops: WriteOps,
         apply: impl FnOnce(&InMemoryImageStore, &ReferenceTable) -> Result<Change<T>, ImageStoreError>,
+        published: impl FnOnce(&mut ReferenceTable, &T),
     ) -> Result<T, ImageStoreError> {
         // 壊れた状態で開いたストアは書かない（壊れたファイルを上書きしない）。
         self.ready()?;
         // 排他区間の中で永続側を読み直して適用し、書けたときだけメモリ表示を差し替える。
-        let _guard = self.oci.lock().map_err(|_| ImageStoreError::Io)?;
+        let mut guard = self.oci.lock().map_err(|_| ImageStoreError::Io)?;
         let mem = build_memory(read_records(self.oci.root())?)?;
-        let (value, needs_write) = match apply(&mem, &_guard)? {
+        let (value, needs_write) = match apply(&mem, &guard)? {
             Change::Write(v) => (v, true),
             Change::Keep(v) => (v, false),
         };
         if needs_write {
             let bytes = encode_image_records(&mem.list()?)?;
             match write_atomically(self.oci.root(), &bytes, ops) {
-                Ok(()) => {}
+                Ok(()) => published(&mut guard, &value),
                 // rename 前の失敗は永続側が元のまま。メモリも元のまま失敗を返す。
                 Err(WriteFailure {
                     error,
@@ -379,6 +398,7 @@ impl PersistentImageStore {
                     error,
                     published: true,
                 }) => {
+                    published(&mut guard, &value);
                     *self.view.lock().map_err(|_| ImageStoreError::Poisoned)? =
                         View::Ready(Arc::new(mem));
                     return Err(error);
@@ -408,6 +428,65 @@ fn image_refs_of(table: &ReferenceTable, image_id: &str) -> Vec<ContainerRefId> 
 /// image ID（config digest）を config に持つ manifest が在庫にあるか。digest として読めなければ無い扱い。
 fn is_published(table: &ReferenceTable, image_id: &str) -> bool {
     Digest::parse(image_id).is_ok_and(|id| table.manifests().any(|(_, c)| c.config() == &id))
+}
+
+/// 外した CRI の記録に対応する oci の在庫のタグと、参照の無くなった manifest を外す（OCI-7・CRI-2）。
+///
+/// - 外し方: CLI の `image rm` と同じ `plan_image_rm_with` → `execute_image_rm`（`--force` なし・停止中の集合は空）。
+///   記録のタグはタグ指定（他のタグが残れば untag だけ）、記録の digest はタグもコンテナ参照も無い manifest だけを外す
+/// - 外さない: config が記録の image ID と違う manifest（CLI で付け替えたタグなど）・コンテナ参照のある manifest
+/// - 前提: oci の `@lock` の下で、記録を外した後に呼ぶ。失敗は記録の削除の結果を変えず、在庫が残る側に倒れる
+/// - 失敗: CRI 側からはやり直さない（警告 1 行に最初のコードと件数。CLI の `image rm`・`image prune` で外せる）
+fn untag_oci_inventory(table: &mut ReferenceTable, root: &Path, record: &ImageRecord) {
+    let Ok(id) = Digest::parse(record.id()) else {
+        return;
+    };
+    let parse = |s: &String| ImageReference::parse(s).ok();
+    let tags = record
+        .repo_tags()
+        .iter()
+        .filter_map(parse)
+        .filter_map(|r| match r.reference() {
+            Reference::Tag(t) => Some(ImageRmTarget::Tag(TagKey::new(
+                r.registry().clone(),
+                r.repository().clone(),
+                t.clone(),
+            ))),
+            Reference::Digest(_) => None,
+        });
+    let digests = record
+        .repo_digests()
+        .iter()
+        .filter_map(parse)
+        .filter_map(|r| match r.reference() {
+            Reference::Digest(d) => Some(ImageRmTarget::Manifest(d.clone())),
+            Reference::Tag(_) => None,
+        });
+    let (opts, none) = (ImageRmOptions::default(), StoppedContainers::new());
+    let (mut first_error, mut failed) = (None, 0usize);
+    for target in tags.chain(digests) {
+        // 無い・使用中・別のイメージを指すものは外さない。
+        let Ok(ImageRmPlan::UntagOnly(a) | ImageRmPlan::Delete(a)) =
+            table.plan_image_rm_with(&target, &opts, &none)
+        else {
+            continue;
+        };
+        let foreign_tags = matches!(target, ImageRmTarget::Manifest(_)) && !a.untag.is_empty();
+        if foreign_tags || table.composition(&a.manifest).map(|c| c.config()) != Some(&id) {
+            continue;
+        }
+        if let Err(e) = table.execute_image_rm(root, &target, &opts, &none) {
+            first_error.get_or_insert(e.code());
+            failed = failed.saturating_add(1);
+        }
+    }
+    if let Some(code) = first_error {
+        let line = format!(
+            "{{\"level\":\"warn\",\"event\":\"remove_image_inventory\",\"error\":\"{}\",\"failed\":{failed}}}",
+            code.as_str()
+        );
+        let _ = crate::telemetry::stderr_sink().submit(line);
+    }
 }
 
 fn build_memory(records: Vec<ImageRecord>) -> Result<InMemoryImageStore, ImageStoreError> {

@@ -1152,6 +1152,11 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
         let mut session = store
             .begin_pull_generated()
             .map_err(|e| PullError::from_store(&e))?;
+        // 範囲写像の `unpack/` は userns の削除（`cleanup_unpack_dir`）だけで消す。消せなければ abort / publish は
+        // ホスト権限で消さずに staging を残し、次の起動時の回収が userns で消し直す（OCI-7・SEC-5）。
+        if crate::bundle::needs_userns_removal(&self.config.extract_options) {
+            session.keep_unpack_on_cleanup();
+        }
         let ctx = PullContext {
             endpoint: &endpoint,
             repository,

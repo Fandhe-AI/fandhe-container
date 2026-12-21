@@ -102,7 +102,7 @@ pub use pull::{
 };
 
 mod pull_recovery;
-pub use pull_recovery::StalePullRecovery;
+pub use pull_recovery::{StalePullDir, StalePullRecovery, UnpackRemoval};
 
 mod rootfs_record;
 pub use rootfs_record::{

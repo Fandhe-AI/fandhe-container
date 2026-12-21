@@ -2671,19 +2671,62 @@ mod userns_unpack_removal {
         assert_eq!(*rm.0.lock().unwrap(), vec![RemovalTarget::PullUnpack]);
     }
 
-    /// 呼び出しを記録するだけの remover（何も消さない）。
+    /// 呼び出しを記録する remover。`.1` が偽なら親 fd の直下の `unpack` を消し（helper の代役）、真なら何も消さず失敗する。
     #[derive(Debug, Default)]
-    struct Recorder(Mutex<Vec<RemovalTarget>>);
+    struct Recorder(Mutex<Vec<RemovalTarget>>, bool);
 
     impl SubordinateTreeRemover for Recorder {
         fn remove_child_tree(
             &self,
-            _parent: BorrowedFd<'_>,
+            parent: BorrowedFd<'_>,
             target: RemovalTarget,
             _budget: &ReleaseBudget<'_>,
         ) -> Result<(), CriError> {
+            use std::os::fd::AsRawFd as _;
             self.0.lock().unwrap().push(target);
-            Ok(())
+            if self.1 {
+                return Err(CriError::internal("injected"));
+            }
+            let tree = format!("/proc/self/fd/{}/unpack", parent.as_raw_fd());
+            match fs::remove_dir_all(tree) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{e}"),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// `staging/<id>/unpack` が残っている pull の数。
+    fn kept_unpacks(dir: &TempDir) -> usize {
+        fs::read_dir(dir.0.join("cache").join("staging"))
+            .map(|it| {
+                it.filter(|e| e.as_ref().unwrap().path().join("unpack").is_dir())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// OCI-7・SEC-5: 範囲写像で userns の削除が失敗したら、abort（展開の失敗）も publish（展開の成功）も
+    /// `unpack/` をホスト権限で消さずに staging を残す。pull の結果は変わらない（#5715）。
+    #[test]
+    fn oci7_sec5_5715_failed_userns_cleanup_keeps_unpack_for_recovery() {
+        for (tag, fail) in [
+            ("rm-fail-abort", Some(OciErrorCode::DataLoss)),
+            ("rm-fail-pub", None),
+        ] {
+            let dir = TempDir::new(tag);
+            let rm = Arc::new(Recorder(Mutex::default(), true));
+            let ex = Arc::new(FakeExtractor {
+                fail,
+                ..FakeExtractor::default()
+            });
+            let client = Arc::new(FakeClient::new(two_layer_manifest()));
+            let puller = OciImagePuller::new(client, userns_config(&dir))
+                .with_tree_remover(rm.clone())
+                .with_layer_extractor(ex);
+            let r = puller.pull(&req("alpine:3.20"));
+            assert_eq!(r.err().map(|e| e.code()), fail, "{tag}");
+            assert_eq!(*rm.0.lock().unwrap(), vec![RemovalTarget::PullUnpack]);
+            assert_eq!(kept_unpacks(&dir), 1, "{tag}");
         }
     }
 

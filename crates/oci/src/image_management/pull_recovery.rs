@@ -51,7 +51,7 @@
 use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 
-use super::pull::PULL_LOCK_FILE_NAME;
+use super::pull::{PULL_LOCK_FILE_NAME, UNPACK_DIR_NAME};
 use super::root_handle::{PullDir, StagingDir};
 use super::{ImageStore, MAX_CACHE_SCAN_ENTRIES, PullId};
 use crate::error::{OciError, OciErrorCode};
@@ -152,8 +152,65 @@ fn probe_pull(dir: &PullDir) -> PullLiveness {
 /// pull 自身の abort / publish 後の後始末（`pull` モジュールの `remove_staging`）も同じ関数を使い、
 /// 通常の後始末の中断でも証跡を失わず本 GC が回収できるようにする（OCI-7）。`staging` は検査済み root の
 /// fd 起点で開いたもの。ディレクトリが無ければ成功、symlink・非ディレクトリなら `FailedPrecondition`。
-pub(super) fn reclaim_dir(staging: &StagingDir, id: &PullId) -> Result<(), OciErrorCode> {
-    reclaim_dir_with(staging, id, &remove_entry)
+pub(super) fn reclaim_dir(
+    staging: &StagingDir,
+    id: &PullId,
+    unpack: &UnpackRemoval<'_>,
+) -> Result<(), OciErrorCode> {
+    reclaim_dir_with(staging, id, &|dir, name| {
+        if name != OsStr::new(UNPACK_DIR_NAME) {
+            return remove_entry(dir, name);
+        }
+        match unpack {
+            UnpackRemoval::Host => remove_entry(dir, name),
+            UnpackRemoval::Keep => Err(std::io::ErrorKind::PermissionDenied.into()),
+            UnpackRemoval::Delegate(f) => {
+                f(&StalePullDir { dir }).map_err(|_| std::io::ErrorKind::Other.into())
+            }
+        }
+    })
+}
+
+/// 回収・中断で `staging/<id>/unpack`（展開の作業領域）を消す手段（OCI-7・SEC-5）。
+///
+/// - 理由: 範囲写像（`ChownInUserNamespace`）で展開した木は subuid 所有になりうる。このプロセスの権限で消すと
+///   消せる所だけ消して残骸を壊すため、呼び出し側が展開設定から選ぶ（`Delegate` の失敗で `Host` へ縮退しない）
+/// - `Keep`・`Delegate` の失敗: `unpack` に触れず、staging を `@pull.lock` ごと残す（次の回収で再試行できる）
+/// - 範囲写像か否かを木から見分けない。範囲写像の行を後で外した構成は `Host` を選び、subuid 所有の木は `EPERM`
+///   で消せず毎回失敗に残る（消し方を推測で選ばない。plugin-cri の `rootfs_reclaim` と同じ扱い）
+#[non_exhaustive]
+pub enum UnpackRemoval<'a> {
+    /// このプロセスの権限で消す（範囲写像でない構成。既定）。
+    Host,
+    /// 消さない（範囲写像なのに user namespace で消す手段が無い）。
+    Keep,
+    /// 渡した関数に消させる（範囲写像）。関数は [`StalePullDir`] の fd 直下の `unpack` だけを消し、パスを組み立てて
+    /// 開き直さないこと（おとりへ届かない。SEC-1）。
+    Delegate(&'a dyn Fn(&StalePullDir<'_>) -> Result<(), OciErrorCode>),
+}
+
+/// [`UnpackRemoval::Delegate`] へ渡す、回収対象と確定して開いた `staging/<id>`。
+pub struct StalePullDir<'a> {
+    // 読むのは Linux x86_64 / aarch64 だけの `as_fd`。ほかのターゲットでは公開せず、読み手が無い。
+    #[cfg_attr(
+        not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    dir: &'a PullDir,
+}
+
+impl StalePullDir<'_> {
+    /// 開いた `staging/<id>` の fd（Linux x86_64 / aarch64 のみ）。user namespace の helper へ親として渡す。
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.dir.as_fd()
+    }
 }
 
 /// 子エントリ 1 件の削除（ディレクトリは再帰）。
@@ -224,9 +281,17 @@ impl ImageStore {
     /// 操作全体の成否と所要時間を記録する（REPAIR-4）。一部のステージング削除が失敗した場合（`failed()` が
     /// 空でない）は、結果を `Ok` で返しつつ記録上は最初の失敗の code で失敗として数える。
     pub fn recover_stale_pulls(&self) -> Result<StalePullRecovery, OciError> {
+        self.recover_stale_pulls_with(&UnpackRemoval::Host)
+    }
+
+    /// [`Self::recover_stale_pulls`] の `unpack/` の消し方を選べる形（範囲写像の構成。[`UnpackRemoval`]）。
+    pub fn recover_stale_pulls_with(
+        &self,
+        unpack: &UnpackRemoval<'_>,
+    ) -> Result<StalePullRecovery, OciError> {
         let mut out: Option<StalePullRecovery> = None;
         let r = record_oci_op(self.recorder(), OciOpKind::RecoverStalePulls, || {
-            let res = self.recover_stale_pulls_inner()?;
+            let res = self.recover_stale_pulls_inner(unpack)?;
             let partial = res.failed.first().map(|(_, c)| *c);
             out = Some(res);
             match partial {
@@ -241,7 +306,10 @@ impl ImageStore {
         }
     }
 
-    fn recover_stale_pulls_inner(&self) -> Result<StalePullRecovery, OciError> {
+    fn recover_stale_pulls_inner(
+        &self,
+        unpack: &UnpackRemoval<'_>,
+    ) -> Result<StalePullRecovery, OciError> {
         let mut result = StalePullRecovery::default();
 
         let mut guard = self.lock()?;
@@ -307,7 +375,7 @@ impl ImageStore {
                     }
                     // Windows は開いたハンドルがディレクトリ削除を妨げるため、先に閉じる。
                     drop(file);
-                    match reclaim_dir(&staging, &id) {
+                    match reclaim_dir(&staging, &id, unpack) {
                         Ok(()) => result.reclaimed.push(id),
                         Err(code) => result.failed.push((id, code)),
                     }
@@ -488,6 +556,57 @@ mod tests {
     fn oci7_recover_reclaims_unlocked_lock_file() {
         let root = Root::new("unlocked");
         let dir = mk_stale(&root, "p1", true);
+        let store = ImageStore::open(&root.0).unwrap();
+        let r = store.recover_stale_pulls().unwrap();
+        assert_eq!(r.reclaimed(), &[pid("p1")]);
+        assert!(!dir.exists());
+    }
+
+    /// 不在の pull に `unpack/entry/f`（このプロセスの所有。消そうとすれば消せる）を置く。
+    fn mk_stale_unpack(root: &Root, id: &str) -> PathBuf {
+        let dir = mk_stale(root, id, true);
+        fs::create_dir_all(dir.join("unpack").join("entry")).unwrap();
+        fs::write(dir.join("unpack").join("entry").join("f"), b"tree").unwrap();
+        dir
+    }
+
+    /// OCI-7・SEC-5: `Keep` と失敗した `Delegate` は `unpack/` に触れず、staging を `@pull.lock` ごと残す
+    /// （ホスト権限の削除へ縮退しない）。残りは次の回収で `Delegate` が消せば片付く。
+    #[test]
+    fn oci7_sec5_5715_recover_never_removes_unpack_with_host_rights_when_told() {
+        let root = Root::new("unpack-keep");
+        let dir = mk_stale_unpack(&root, "p1");
+        let store = ImageStore::open(&root.0).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let failing = |_: &StalePullDir<'_>| {
+            calls.set(calls.get() + 1);
+            Err(OciErrorCode::Unavailable)
+        };
+        for unpack in [UnpackRemoval::Keep, UnpackRemoval::Delegate(&failing)] {
+            let r = store.recover_stale_pulls_with(&unpack).unwrap();
+            assert_eq!(r.failed(), &[(pid("p1"), OciErrorCode::Internal)]);
+            assert!(dir.join("unpack").join("entry").join("f").is_file());
+            assert!(dir.join(PULL_LOCK_FILE_NAME).is_file());
+        }
+        assert_eq!(calls.get(), 1);
+        // 消せた `Delegate`（ここではホスト側の削除が代役）の後は staging ごと回収される。
+        let removing = |d: &StalePullDir<'_>| {
+            d.dir
+                .remove_child_tree(OsStr::new("unpack"))
+                .map_err(|_| OciErrorCode::Internal)
+        };
+        let r = store
+            .recover_stale_pulls_with(&UnpackRemoval::Delegate(&removing))
+            .unwrap();
+        assert_eq!(r.reclaimed(), &[pid("p1")]);
+        assert!(!dir.exists());
+    }
+
+    /// OCI-7: 既定（`recover_stale_pulls`・`Host`）は今までどおり `unpack/` ごと回収する（範囲写像でない構成）。
+    #[test]
+    fn oci7_5715_default_recover_still_removes_unpack() {
+        let root = Root::new("unpack-host");
+        let dir = mk_stale_unpack(&root, "p1");
         let store = ImageStore::open(&root.0).unwrap();
         let r = store.recover_stale_pulls().unwrap();
         assert_eq!(r.reclaimed(), &[pid("p1")]);

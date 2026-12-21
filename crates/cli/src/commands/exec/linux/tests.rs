@@ -702,6 +702,64 @@ fn err1_start_line_splits_wrapper_diagnostic_from_child_output() {
     assert_eq!(find_after(&needle[..needle.len() - 1], &needle), None);
 }
 
+/// 共有の出力へ足し、書くたびに知らせる（転送のスレッドがどこまで書いたかを試験が待つため）。
+struct SharedOut {
+    out: Arc<Mutex<Vec<u8>>>,
+    wrote: std::sync::mpsc::Sender<()>,
+}
+
+impl std::io::Write for SharedOut {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.out.lock().unwrap().extend_from_slice(buf);
+        let _ = self.wrote.send(());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// ERR-1・REPAIR-5・#5671: 子が stderr を開いたままで転送の終了を待ち切れなかった後は、転送のスレッドが
+/// 子の出力を最終のエラー行より後に書かない（期限の前に読んだ分は書いてある）。
+#[test]
+fn err1_5671_forwarder_does_not_write_after_the_drain_wait_expires() {
+    use std::io::Write as _;
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let (wrote_tx, wrote_rx) = std::sync::mpsc::channel();
+    let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let forwarding = LateWriteGuard::new();
+    let forwarder = {
+        let (out, done, guard) = (Arc::clone(&out), Arc::clone(&drained), forwarding.clone());
+        std::thread::spawn(move || {
+            let make = move || SharedOut {
+                out: Arc::clone(&out),
+                wrote: wrote_tx.clone(),
+            };
+            forward_after_start(reader, "n1".into(), done, guard, make);
+        })
+    };
+    // 開始行と子の 1 行を 1 回で書く（PIPE_BUF 以下なので 1 回の read で読まれる）。
+    writer
+        .write_all(format!("{START_LINE_PREFIX}n1\nbefore\n").as_bytes())
+        .unwrap();
+    wrote_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the child output before the deadline is forwarded");
+    // 書き端を開いたままなので転送は終わらず、待ちは期限で終わる。
+    await_drain(&drained, &forwarding, Duration::from_millis(1));
+    assert!(!drained.load(Ordering::SeqCst));
+    out.lock().unwrap().extend_from_slice(b"final\n");
+    writer.write_all(b"late\n").unwrap();
+    drop(writer);
+    forwarder.join().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.lock().unwrap()),
+        "before\nfinal\n"
+    );
+    assert!(drained.load(Ordering::SeqCst));
+}
+
 /// SUP-12・SUP-6・#2713・#2626: create の起動オプション文書の env（世代が記録と一致するもの）は、launch と同じく
 /// exec の実行役へ launch 時の env 上書きとして渡る（healthcheck と同じ env の規則）。
 #[test]

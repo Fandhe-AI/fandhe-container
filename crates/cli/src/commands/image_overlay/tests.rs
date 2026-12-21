@@ -37,7 +37,8 @@ use fandhe_container_oci::reference::Digest;
 
 use super::{
     RECLAIM_BUDGET, TreeRemoval, reclaim_rootfs, reclaim_warning, run_overlay_create,
-    run_overlay_create_with, userns_child, userns_extract_result, userns_removal_result,
+    run_overlay_create_with, userns_child, userns_extract_result, userns_extract_sample,
+    userns_removal_result,
 };
 use crate::commands::image_refs::{StoreImageRefs, state_scope};
 use image_fixture::{Entry, SeededImage, seed_image, tar_of};
@@ -748,5 +749,75 @@ fn sec5_5494_userns_extract_result_maps_child_codes() {
         (ErrorCode::Internal, ErrorCode::Internal),
     ] {
         assert_eq!(code(Err(TraitError::new(from, "x"))), Err(want), "{from:?}");
+    }
+}
+
+/// REPAIR-4（#5494）: 子の中の展開の記録は、ホストの展開（oci の `extract_layers_with`）と同じ種別・同じ区分の 1 件になる。
+/// 入れない・期限切れ（core の失敗）も失敗 1 件で、区分はエラーの写しと同じ。
+#[test]
+fn repair4_5494_userns_extract_sample_matches_host_extraction() {
+    use fandhe_container_oci::instrument::{OciOpOutcome, OciOpRecorder, OciOpSample};
+    use fandhe_container_oci::layer::extract::{ExtractLimits, extract_layers_with};
+    #[derive(Debug, Default)]
+    struct Collect(std::sync::Mutex<Vec<OciOpSample>>);
+    impl OciOpRecorder for Collect {
+        fn record_oci_op(&self, s: &OciOpSample) {
+            self.0.lock().expect("lock").push(*s);
+        }
+    }
+    let host = |tag: &str, tar: Vec<u8>| {
+        let t = TmpDir::new(tag);
+        let root = t.0.join("root");
+        std::fs::create_dir(&root).expect("root");
+        let rec = Collect::default();
+        let r = extract_layers_with(
+            &rec,
+            [std::io::Cursor::new(tar)],
+            &root,
+            ExtractLimits::default(),
+        );
+        let samples = rec.0.into_inner().expect("lock");
+        assert_eq!(samples.len(), 1, "{tag}");
+        (r.map(|_| ()).map_err(|e| e.code()), samples[0])
+    };
+    let view = |s: &OciOpSample| (s.kind().as_str(), s.outcome(), s.error_code());
+
+    let (r, want) = host("bad", b"not a tar archive".repeat(64));
+    let code = r.expect_err("not a tar");
+    let got = userns_extract_sample(&Ok(userns_child::extract_failure(code)), Duration::ZERO);
+    assert_eq!(view(&got), view(&want));
+    assert_eq!(
+        view(&got),
+        ("oci.layer.extract", OciOpOutcome::Failure, Some(code))
+    );
+
+    let (r, want) = host("empty", vec![0u8; 1024]);
+    r.expect("empty tar");
+    let got = userns_extract_sample(&Ok(userns_child::EXTRACTED), Duration::ZERO);
+    assert_eq!(view(&got), view(&want));
+    assert_eq!(
+        view(&got),
+        ("oci.layer.extract", OciOpOutcome::Success, None)
+    );
+
+    let latency = Duration::from_millis(5);
+    for (from, want) in [
+        (
+            ErrorCode::FailedPrecondition,
+            OciErrorCode::FailedPrecondition,
+        ),
+        (ErrorCode::NotFound, OciErrorCode::FailedPrecondition),
+        (ErrorCode::Timeout, OciErrorCode::Timeout),
+        (ErrorCode::Internal, OciErrorCode::Internal),
+    ] {
+        let s = userns_extract_sample(&Err(TraitError::new(from, "x")), latency);
+        assert_eq!(
+            (view(&s), s.latency()),
+            (
+                ("oci.layer.extract", OciOpOutcome::Failure, Some(want)),
+                latency
+            ),
+            "{from:?}"
+        );
     }
 }

@@ -458,7 +458,7 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
 ///
 /// 常駐の往復が失敗したら、セッションを捨てずに `failed` へ移す。子は失敗を返す前に plugin 側が回収済みで、
 /// 残るのは終了状況と stderr の収集だけ。stderr の読み切りは [`PluginContainerRuntime::shutdown`] まで待たない。
-/// 応答の検証の違反などで値ごと捨てられたときは、drop で常駐の子をすぐ kill・回収してから `failed` へ移す。
+/// 応答の検証の違反などで閉じたときは、[`FrameExchange::discard`] で常駐の子をすぐ kill・回収してから `failed` へ移す。
 pub struct SessionExchange {
     /// 往復に使えるセッション。`failed` へ移した後は `None`。
     session: Option<PluginSession>,
@@ -487,17 +487,6 @@ impl SessionExchange {
             failed: FailedSession::default(),
             audit,
             recorder,
-        }
-    }
-}
-
-impl Drop for SessionExchange {
-    fn drop(&mut self) {
-        if let Some(mut session) = self.session.take()
-            && session.mode() == PluginModeKind::Resident
-        {
-            session.abort();
-            *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
         }
     }
 }
@@ -562,6 +551,17 @@ impl FrameExchange for SessionExchange {
             .map(PluginCallOutcome::into_response)
             .map_err(frame_violation_as_data_loss)
     }
+
+    /// 閉じたときだけ常駐の子を abort して預ける。閉じずに捨てる経路は `PluginSession` の drop に任せ、
+    /// 回収の失敗を延期の記録へ積ませる（`shutdown` を経ない子の記録の正はそちら）。
+    fn discard(mut self) {
+        if let Some(mut session) = self.session.take()
+            && session.mode() == PluginModeKind::Resident
+        {
+            session.abort();
+            *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
+        }
+    }
 }
 
 /// [`PluginContainerRuntime::shutdown`] の失敗。エラーと、取れた範囲の plugin の stderr を併せ持つ。
@@ -610,7 +610,7 @@ impl PluginContainerRuntime<SessionExchange> {
     /// - 往復の失敗・応答の検証の違反（id・種別の不一致など）で閉じた後: 入口が開いたランタイムなら、回収済みの子の
     ///   終了状況と stderr を同じ形で返す（子は待たない）
     /// - エラー: 終了待ち・回収の失敗（非 0 の終了を含む）は [`trait_error_from_plugin`] の写像で、stderr も残す。
-    ///   毒されたロックは `Unavailable`（stderr なし）
+    ///   毒されたロックは `Unavailable`（stderr なし。閉じていない子は `PluginSession` の drop が kill・回収し、失敗は延期の記録へ積む）
     pub fn shutdown(self) -> Result<Option<ResidentShutdown>, BackendShutdownError> {
         let session = self
             .session
@@ -625,11 +625,7 @@ impl PluginContainerRuntime<SessionExchange> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let Some(session) = session
-            .into_exchange()
-            .and_then(|mut x| x.session.take())
-            .or(failed)
-        else {
+        let Some(session) = session.into_exchange().and_then(|x| x.session).or(failed) else {
             return Ok(None);
         };
         match session.shutdown() {

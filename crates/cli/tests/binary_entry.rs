@@ -676,12 +676,20 @@ fn oci7_oci1_2377_create_unpack_through_the_real_entry() {
 }
 
 /// OCI-2・OCI-7・CLI-1・#5395: 実バイナリの `create --rootfs-overlay` は `--unpack` と排他で、成功なら bundle に
-/// 空の rootfs・upper・work を作り overlay の記録を残す（2 個目は展開済みの木を使う）。範囲写像（展開は #482 で
-/// 未配線）と rootful は拒否し、状態も bundle の残骸も残さない。どの権限モデルになるかは実行環境で決まる。
+/// 空の rootfs・upper・work を作り overlay の記録を残す（2 個目は展開済みの木を使う）。範囲写像は user namespace の
+/// 子の中で展開し（#5494）、入れないホストではホスト権限で展開・後始末せず拒否する。rootful は拒否する。拒否では状態も
+/// bundle の残骸も残さない。どの結果になるかは実行環境で決まり、起きた結果ごとに照合する。
 #[cfg(target_os = "linux")]
 #[test]
 fn oci2_oci7_5395_create_rootfs_overlay_through_the_real_entry() {
     use fandhe_container_oci::image_management::ImageStore;
+    use fandhe_container_supervisor::extract_credentials::{
+        ExtractCredentials, resolve_self_extract_inputs,
+    };
+    let range_mapped = matches!(
+        resolve_self_extract_inputs().and_then(|i| i.into_credentials()),
+        Ok(ExtractCredentials::RootlessSubordinateIds { .. })
+    );
 
     let tmp = TmpDir::new("overlay");
     let images_dir = tmp.0.join("images");
@@ -789,10 +797,22 @@ fn oci2_oci7_5395_create_rootfs_overlay_through_the_real_entry() {
             .modified()
             .expect("mtime");
         assert_eq!(before, after);
+        if range_mapped {
+            // unpack/ は子の中で消え、セッションは閉じた（staging が残らない）。
+            assert!(entries(&images_dir.join("staging")).is_empty());
+            // 範囲写像の枝が子の中で展開した（#5494）。印の行は libtest の捕捉を通らず CI のログに残る。
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "range-mapped overlay lower extracted in userns"
+            );
+        }
     } else {
         let (op, code) = op_and_code(&out);
         let message = match code.as_str() {
-            "FAILED_PRECONDITION" => "subordinate-owned layer extraction is not available",
+            "FAILED_PRECONDITION" if range_mapped => {
+                "cannot extract image layers in a user namespace"
+            }
             "PERMISSION_DENIED" => fandhe_container_core::oci_runtime::ROOTFUL_REFUSED_MESSAGE,
             other => panic!(
                 "unexpected code {other}: {}",
@@ -806,6 +826,13 @@ fn oci2_oci7_5395_create_rootfs_overlay_through_the_real_entry() {
         );
         assert_eq!(entries(&b1), ["config.json"]);
         assert!(!root.join("c1").exists());
+        if range_mapped {
+            // 子の中で消せない作りかけの unpack/ は、ホスト権限で消さずに残す（#5494・#5698）。
+            let staging = entries(&images_dir.join("staging"));
+            assert_eq!(staging.len(), 1, "{staging:?}");
+            let unpack = images_dir.join("staging").join(&staging[0]).join("unpack");
+            assert_eq!(entries(&unpack.join("entry")), ["rootfs"]);
+        }
     }
 }
 

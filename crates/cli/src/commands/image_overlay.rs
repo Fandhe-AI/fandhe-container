@@ -6,8 +6,7 @@
 //! 展開設定は cri と同じ解決（supervisor の `extract_credentials` と oci の `extract_options_for`）から作り、
 //! CLI と CRI が同じ木に命中する。
 //!
-//! 未実装（実装済みを装わない。REPAIR-3）:
-//! - 範囲写像で未展開の木は `FAILED_PRECONDITION`（user namespace の中の展開は #5494）
+//! 範囲写像の未展開の下位層は user namespace の子の中で展開する（[`extract_in_userns`]。SEC-5・#5494）。
 //!
 //! delete は upper・work・空の rootfs を消す（core の `remove_overlay_dirs`）。CLI の delete は既定の権限
 //! （ホストの実効 ID）で消すため、範囲写像のコンテナが upper に subuid 所有の物を残すと消さずに残す。
@@ -20,13 +19,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::OpRecorder;
+#[cfg(target_os = "linux")]
+use fandhe_container_core::oci_runtime::UsernsChildCode;
 use fandhe_container_core::oci_runtime::{ImageManifestDigest, LifecycleOp, OciRuntimeError};
 use fandhe_container_core::traits::{ErrorCode, StateRecord, TraitError};
 use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::{
-    ImageStore, ROOTFS_SUBDIR, RootfsReclaim, RootfsRecordError, RootfsUnpackRequest,
+    ImageStore, PullSession, ROOTFS_SUBDIR, RootfsReclaim, RootfsRecordError, RootfsUnpackRequest,
     RootfsUnpackSteps,
 };
+use fandhe_container_oci::instrument::OciOpRecorder;
+#[cfg(target_os = "linux")]
+use fandhe_container_oci::instrument::{OciOpKind, OciOpOutcome, OciOpSample};
 use fandhe_container_oci::layer::extract::{
     ExtractBudget, ExtractLimits, ExtractOptions, ExtractRoot, ImageLayer, OwnershipPolicy,
     extract_image_layers_bounded_in,
@@ -99,6 +103,25 @@ pub(super) fn run_overlay_create(
     options: &ExtractOptions,
     create: impl FnOnce(&Path) -> Result<StateRecord, OciRuntimeError>,
 ) -> Result<StateRecord, OciRuntimeError> {
+    let source = match options.ownership {
+        OwnershipPolicy::ChownInUserNamespace { .. } => subordinate_source(),
+        _ => None,
+    };
+    run_overlay_create_with(store, manifest, recorder, options, source.as_ref(), create)
+}
+
+/// [`run_overlay_create`] の本体。`userns` は範囲写像の展開に入る写像の入力元（`None` なら範囲写像の展開は拒否）。
+///
+/// 範囲写像で展開を始めたら、`unpack/` を user namespace の子の中で消してから閉じる。消せなければ閉じずに
+/// セッションを落とす（subuid 所有の木をホスト権限で消さない。リースと staging は次の pull の復旧に残る。#5698）。
+fn run_overlay_create_with(
+    store: &ImageStore,
+    manifest: &ImageManifestDigest,
+    recorder: &Arc<OpRecorder>,
+    options: &ExtractOptions,
+    userns: Option<&SubordinateSource>,
+    create: impl FnOnce(&Path) -> Result<StateRecord, OciRuntimeError>,
+) -> Result<StateRecord, OciRuntimeError> {
     let started = Instant::now();
     let pre_core = |e: TraitError| {
         record_pre_core_failure(recorder, "create", started);
@@ -111,11 +134,30 @@ pub(super) fn run_overlay_create(
     let session = store
         .begin_pull_generated()
         .map_err(|e| pre_core(trait_failure(&e, Stage::Unpack)))?;
-    let created = ensure_lower(store, &session, manifest, options, owner, &oci_recorder)
+    let unpack = UsernsUnpack {
+        source: userns,
+        started: Cell::new(false),
+    };
+    let lower = ensure_lower(
+        store,
+        &session,
+        manifest,
+        options,
+        owner,
+        &oci_recorder,
+        &unpack,
+    );
+    let close = match userns {
+        Some(source) if unpack.started.get() => remove_unpack_in_userns(&session, source),
+        _ => true,
+    };
+    let created = lower
         .map_err(|StepError(e)| pre_core(e))
         .and_then(|lower| create(&lower));
     // 参照の登録の後に閉じる。閉じられなくてもリースが残るだけで木は守られる側に倒れる（回収は次の pull の復旧）。
-    let _ = session.abort();
+    if close {
+        let _ = session.abort();
+    }
     created
 }
 
@@ -155,17 +197,28 @@ fn oci(e: &OciError) -> StepError {
     StepError(trait_failure(e, Stage::Unpack))
 }
 
+/// 範囲写像の展開の入力元と、`unpack/` を作ったかの印（[`ensure_lower`] が立て、呼び出し側が後始末を決める）。
+struct UsernsUnpack<'a> {
+    /// 写像の入力元。`None` なら範囲写像の展開は拒否する。
+    source: Option<&'a SubordinateSource>,
+    /// 範囲写像で `unpack/` を作る前に立つ。
+    started: Cell<bool>,
+}
+
 /// 共有下位層の木（`<store root>/rootfs/sha256/<config-hex>/rootfs`）を用意し、その絶対パスを返す。
 ///
-/// 層の開き方・期限・合計サイズの上限は `create --unpack` と同じ。範囲写像の展開は未配線のため `before_unpack` で拒む。
+/// 層の開き方・期限・合計サイズの上限は `create --unpack` と同じ。範囲写像は `unpack.source` の子の中で展開し、
+/// 入力元が無ければ `unpack/` を作る前に拒む。範囲写像で `unpack/` を作る前に `unpack.started` を立てる。
 fn ensure_lower(
     store: &ImageStore,
-    session: &fandhe_container_oci::image_management::PullSession<'_>,
+    session: &PullSession<'_>,
     manifest: &ImageManifestDigest,
     options: &ExtractOptions,
     owner: u32,
     recorder: &CliOciRecorder,
+    unpack: &UsernsUnpack<'_>,
 ) -> Result<PathBuf, StepError> {
+    let userns = unpack.source;
     let deadline = Instant::now().checked_add(UNPACK_DEADLINE);
     let check = || match deadline {
         Some(d) if Instant::now() >= d => Err(oci(&OciError::new(
@@ -196,17 +249,34 @@ fn ensure_lower(
         total.set(total.get().saturating_add(blob.size()));
         Ok(blob)
     };
-    let before_unpack = || match &options.ownership {
-        OwnershipPolicy::ChownInUserNamespace { .. } => Err(StepError(TraitError::new(
+    let in_userns = matches!(
+        options.ownership,
+        OwnershipPolicy::ChownInUserNamespace { .. }
+    );
+    let before_unpack = || match (in_userns, userns) {
+        (true, None) => Err(StepError(TraitError::new(
             ErrorCode::FailedPrecondition,
             "subordinate-owned layer extraction is not available",
         ))),
-        _ => Ok(()),
+        (true, Some(_)) => {
+            unpack.started.set(true);
+            Ok(())
+        }
+        (false, _) => Ok(()),
     };
     let extract = |image_layers: &[ImageLayer<'_>], root: &ExtractRoot| {
         let mut budget = ExtractBudget::new();
         if let Some(d) = deadline {
             budget = budget.with_deadline(d);
+        }
+        if let (true, Some(source)) = (in_userns, userns) {
+            let d = deadline.ok_or_else(|| {
+                oci(&OciError::new(
+                    OciErrorCode::Internal,
+                    "image unpack deadline overflow",
+                ))
+            })?;
+            return extract_in_userns(source, recorder, image_layers, root, options, &budget, d);
         }
         extract_image_layers_bounded_in(
             recorder,
@@ -349,10 +419,135 @@ fn remove_in_userns(
     )
 }
 
-/// 削除の子の結果。
+/// 範囲写像の層を user namespace の子の中で `root` へ展開する（oci の展開の守りはそのまま。SEC-5・OCI-2・#5494）。
+///
+/// - 子は継承した blob と `root` の fd だけを使い、記録は捨てる（親と共有する stderr へ書かない）
+/// - 記録: 親が子の前後を測り、`oci.layer.extract` を展開全体で 1 件 `recorder` へ記録する（子から層ごとの結果は運べない）
+/// - oci の展開は入口で、子の写像が `options` の写像と同じで ns の中の root であることを確かめる
+/// - エラー: 入れない・期限切れ・子の失敗はホスト権限で展開し直さない。`root` は途中まで書かれうる（呼び出し側が破棄する）
+#[cfg(target_os = "linux")]
+fn extract_in_userns(
+    source: &SubordinateSource,
+    recorder: &dyn OciOpRecorder,
+    layers: &[ImageLayer<'_>],
+    root: &ExtractRoot,
+    options: &ExtractOptions,
+    budget: &ExtractBudget<'_>,
+    deadline: Instant,
+) -> Result<(), StepError> {
+    let started = Instant::now();
+    let r = fandhe_container_core::oci_runtime::run_in_subordinate_userns_until(
+        source,
+        deadline,
+        || match extract_image_layers_bounded_in(
+            &fandhe_container_oci::instrument::NoopOciOpRecorder,
+            layers,
+            root,
+            DEFAULT_MAX_UNCOMPRESSED_LAYER_BYTES,
+            ExtractLimits::default(),
+            options,
+            budget,
+        ) {
+            Ok(_) => userns_child::EXTRACTED,
+            Err(e) => userns_child::extract_failure(e.code()),
+        },
+    );
+    recorder.record_oci_op(&userns_extract_sample(&r, started.elapsed()));
+    userns_extract_result(r)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn extract_in_userns(
+    source: &SubordinateSource,
+    _: &dyn OciOpRecorder,
+    _: &[ImageLayer<'_>],
+    _: &ExtractRoot,
+    _: &ExtractOptions,
+    _: &ExtractBudget<'_>,
+    _: Instant,
+) -> Result<(), StepError> {
+    match *source {}
+}
+
+/// 展開の子の結果の区分（純関数）。成功は子の 0 だけで `None`。core の失敗は `Timeout`・`Internal`・
+/// それ以外は `FailedPrecondition`、子の失敗は [`userns_child::EXTRACT_FAILURES`] の区分。
+#[cfg(target_os = "linux")]
+fn userns_extract_code(r: &Result<UsernsChildCode, TraitError>) -> Option<OciErrorCode> {
+    match r {
+        Err(err) => Some(match err.code() {
+            ErrorCode::Timeout => OciErrorCode::Timeout,
+            ErrorCode::Internal => OciErrorCode::Internal,
+            _ => OciErrorCode::FailedPrecondition,
+        }),
+        Ok(code) => usize::from(code.get()).checked_sub(1).map(|i| {
+            userns_child::EXTRACT_FAILURES
+                .get(i)
+                .copied()
+                .unwrap_or(OciErrorCode::Internal)
+        }),
+    }
+}
+
+/// 展開の子の結果をエラーへ写す（純関数）。core の失敗と子の失敗は、それぞれ区分つきの固定文言。
+#[cfg(target_os = "linux")]
+fn userns_extract_result(r: Result<UsernsChildCode, TraitError>) -> Result<(), StepError> {
+    match userns_extract_code(&r) {
+        None => Ok(()),
+        Some(code) if r.is_err() => Err(StepError(TraitError::new(
+            map_code(code),
+            "cannot extract image layers in a user namespace",
+        ))),
+        Some(code) => Err(oci(&OciError::new(
+            code,
+            "image layer extraction failed in a user namespace",
+        ))),
+    }
+}
+
+/// 展開の子の結果を、ホストの展開と同じ種別（`oci.layer.extract`）・同じ区分の記録 1 件にする（純関数。REPAIR-4）。
+#[cfg(target_os = "linux")]
+fn userns_extract_sample(
+    r: &Result<UsernsChildCode, TraitError>,
+    latency: Duration,
+) -> OciOpSample {
+    let code = userns_extract_code(r);
+    let outcome = match code {
+        None => OciOpOutcome::Success,
+        Some(_) => OciOpOutcome::Failure,
+    };
+    OciOpSample::new(OciOpKind::ExtractLayer, outcome, code, latency)
+}
+
+/// pull の `unpack/` を user namespace の子の中で消す（fd 起点の oci の削除）。消せたときだけ `true`。
+#[cfg(target_os = "linux")]
+fn remove_unpack_in_userns(session: &PullSession<'_>, source: &SubordinateSource) -> bool {
+    let Some(deadline) = Instant::now().checked_add(RECLAIM_BUDGET) else {
+        return false;
+    };
+    let r = fandhe_container_core::oci_runtime::run_in_subordinate_userns_until(
+        source,
+        deadline,
+        || match session.remove_unpack_dir() {
+            Ok(()) => userns_child::REMOVED,
+            Err(_) => userns_child::FAILED,
+        },
+    );
+    matches!(r, Ok(userns_child::REMOVED))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn remove_unpack_in_userns(_: &PullSession<'_>, source: &SubordinateSource) -> bool {
+    match *source {}
+}
+
+/// user namespace の子の結果（core の予約の 13 以上は使わない）。
+///
+/// - 削除: 0 = 消した・1 = 期限切れ・2 = 拒否・3 = 失敗
+/// - 展開: 0 = 展開した・1〜11 = 失敗の区分（[`EXTRACT_FAILURES`](userns_child::EXTRACT_FAILURES) の添字 + 1）。12 は使わない
 #[cfg(target_os = "linux")]
 mod userns_child {
     use fandhe_container_core::oci_runtime::UsernsChildCode;
+    use fandhe_container_oci::error::OciErrorCode;
 
     /// 範囲外はコンパイル時に止まる（const の初期化にだけ使う）。
     const fn code(c: u8) -> UsernsChildCode {
@@ -366,6 +561,32 @@ mod userns_child {
     pub(super) const TIMEOUT: UsernsChildCode = code(1);
     pub(super) const REFUSED: UsernsChildCode = code(2);
     pub(super) const FAILED: UsernsChildCode = code(3);
+
+    pub(super) const EXTRACTED: UsernsChildCode = code(0);
+
+    /// 展開の失敗の区分（子の値 = 添字 + 1）。
+    pub(super) const EXTRACT_FAILURES: [OciErrorCode; 11] = [
+        OciErrorCode::InvalidArgument,
+        OciErrorCode::Unimplemented,
+        OciErrorCode::Unavailable,
+        OciErrorCode::Timeout,
+        OciErrorCode::PermissionDenied,
+        OciErrorCode::NotFound,
+        OciErrorCode::DataLoss,
+        OciErrorCode::ResourceExhausted,
+        OciErrorCode::FailedPrecondition,
+        OciErrorCode::AlreadyExists,
+        OciErrorCode::Internal,
+    ];
+
+    /// 展開の失敗の区分を子の値にする。表に無い区分は `Internal`（11）。
+    pub(super) fn extract_failure(c: OciErrorCode) -> UsernsChildCode {
+        let i = EXTRACT_FAILURES.iter().position(|x| *x == c).unwrap_or(10);
+        u8::try_from(i + 1)
+            .ok()
+            .and_then(UsernsChildCode::new)
+            .unwrap_or(code(11))
+    }
 }
 
 /// 子の実行結果を回収の結果へ写す（純関数）。成功は [`userns_child::REMOVED`] だけ。

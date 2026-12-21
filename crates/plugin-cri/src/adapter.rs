@@ -533,7 +533,9 @@ impl CriPluginBackends {
                         crate::rootfs_reclaim::STARTUP_RECLAIM_BUDGET,
                     )
                 });
-            if let Some(line) = crate::rootfs_reclaim::outcome_line("startup", &r) {
+            if let Some(line) =
+                crate::rootfs_reclaim::outcome_line(crate::rootfs_reclaim::Trigger::Startup, &r)
+            {
                 let _ = crate::telemetry::stderr_sink().submit(line);
             }
         })

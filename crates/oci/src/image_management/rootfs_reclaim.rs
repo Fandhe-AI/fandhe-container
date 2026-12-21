@@ -163,6 +163,18 @@ impl ImageStore {
         self.reclaim_unused_rootfs_with_limit(remove_rootfs, MAX_CACHE_SCAN_ENTRIES)
     }
 
+    /// [`ImageStore::reclaim_unused_rootfs`] に期限を足した版（REPAIR-5）。
+    ///
+    /// 期限を過ぎた後のエントリは `unpack-record` も木も触らず `Timeout` で [`RootfsReclaim::failed`] に残す
+    /// （次の回収が拾う）。名前の付け替えと sync は期限を見ない。消している途中の 1 件の期限は `remove_rootfs` が持つ。
+    pub fn reclaim_unused_rootfs_until(
+        &self,
+        remove_rootfs: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,
+        deadline: std::time::Instant,
+    ) -> Result<RootfsReclaim, OciError> {
+        self.reclaim_with(remove_rootfs, MAX_CACHE_SCAN_ENTRIES, Some(deadline))
+    }
+
     /// [`ImageStore::reclaim_unused_rootfs`] の走査の上限を `limit` にした版。
     ///
     /// 試験のための口（単体の試験と `tests/rootfs_reclaim.rs` の結合試験が小さい上限で打ち切りを再現する。REPAIR-12）。
@@ -173,9 +185,19 @@ impl ImageStore {
         remove_rootfs: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,
         limit: usize,
     ) -> Result<RootfsReclaim, OciError> {
+        self.reclaim_with(remove_rootfs, limit, None)
+    }
+
+    fn reclaim_with(
+        &self,
+        remove_rootfs: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,
+        limit: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<RootfsReclaim, OciError> {
         let mut out = None;
         let r = record_oci_op(self.recorder(), OciOpKind::ReclaimRootfs, || {
-            let (res, truncated) = self.reclaim_unused_rootfs_inner(remove_rootfs, limit)?;
+            let (res, truncated) =
+                self.reclaim_unused_rootfs_inner(remove_rootfs, limit, deadline)?;
             let partial = res
                 .failed
                 .first()
@@ -199,6 +221,7 @@ impl ImageStore {
         &self,
         remove_rootfs: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,
         limit: usize,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(RootfsReclaim, bool), OciError> {
         let mut out = RootfsReclaim::default();
         let mut truncated = false;
@@ -283,6 +306,10 @@ impl ImageStore {
         let (names, cut) = hex_names(&reclaim, limit)?;
         truncated |= cut;
         for hex in names {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                out.failed.push((hex, OciErrorCode::Timeout));
+                continue;
+            }
             let result = match reclaim.open_subdir(&hex) {
                 // 記録を先に消して永続化する。消しかけの木が公開先へ戻っても ensure_rootfs が拒否する（RecordMissing）。
                 Ok(Some(dir)) => dir
@@ -645,6 +672,53 @@ mod tests {
                 .expect("reclaim");
             assert_eq!((out.removed, out.failed), (vec![hex(0xf3)], vec![]));
             assert!(!left.exists());
+        }
+
+        /// REPAIR-5・#5454: 期限を過ぎた後のエントリは記録も木も触らず、注入口も呼ばずに `Timeout` で残す。
+        /// 期限内の次の回収が消す。
+        #[test]
+        fn repair5_5454_reclaim_until_leaves_entries_untouched_after_deadline() {
+            let (root, store, sha) = setup("until");
+            tree(&sha, 0xf4);
+            tree(&sha, 0xf5);
+            let reclaim_dir = root.join("rootfs").join("reclaim");
+            let mut called = 0;
+            let out = store
+                .reclaim_unused_rootfs_until(
+                    &mut |_: &ReclaimEntry<'_>| {
+                        called += 1;
+                        Ok(())
+                    },
+                    std::time::Instant::now(),
+                )
+                .expect("reclaim");
+            assert_eq!(called, 0);
+            assert_eq!(out.detached, vec![hex(0xf4), hex(0xf5)]);
+            assert_eq!(
+                out.failed,
+                vec![
+                    (hex(0xf4), OciErrorCode::Timeout),
+                    (hex(0xf5), OciErrorCode::Timeout)
+                ]
+            );
+            for n in [0xf4, 0xf5] {
+                assert_eq!(
+                    fs::read(reclaim_dir.join(hex(n)).join("unpack-record")).expect("record"),
+                    b"r"
+                );
+            }
+
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let out = store
+                .reclaim_unused_rootfs_until(
+                    &mut |e: &ReclaimEntry<'_>| e.remove_rootfs_until(later),
+                    later,
+                )
+                .expect("reclaim");
+            assert_eq!(
+                (out.removed, out.failed),
+                (vec![hex(0xf4), hex(0xf5)], vec![])
+            );
         }
 
         /// SEC-1・#5395: open 後に root が差し替わっていれば、`sha256/` が無く `reclaim/` だけの経路でも何も消さない。

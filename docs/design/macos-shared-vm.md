@@ -121,7 +121,14 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   - 試験: 結合試験のシナリオ M（中継の実行中に status が応えること、待ち行列の満杯の `RESOURCE_EXHAUSTED` と未実行、送ってすぐ閉じた要求の `abandoned` と未実行）、N（中継の実行中に猶予が過ぎたとき、待ち行列の中継が `UNAVAILABLE` で未実行になり、VM の停止が実行中の中継の後になること）と、`server.rs` の単体試験（`relay` の行の語彙、2 スレッドからの件数、ロックを持ったままの panic で poison したロックが `INTERNAL` になること、受け手の無い待ち行列で中継が `UNAVAILABLE` になり受付へ停止を知らせること）。M の status の段は、中継を受付ループで実行していた base では期限切れで失敗する。poison の単体試験は、poison を VM の喪失と数えていた写像では `UNAVAILABLE` になって失敗する
   - 2 本目の 1 本目の記録（MAC-4・CLI-1・REPAIR-4・REPAIR-5。`crates/cli/src/commands/keeper_relay.rs`）: macOS（cli の `plugin` feature あり）の `start`・`kill` は、状態ストアを使わず保持役へ中継する。cli の `plugin` feature は supervisor の `vm-keeper` を有効にし、plugin 無効の構成には保持役のクライアントが入らない（PLUG-3）
     - 手順: 要求の検証（不正なら状態ルートも保持役も触らない）→ plugin の信頼性検証と死活確認（従来の `plugin_backend` の経路。拒否と監査はそのまま）→ 状態ルートの検証（`FileStateStore::open`）→ 基底 `<--root>/@vm-keeper` を 0700 で作る → `KeeperClient::new`（基底の検証と socket パスの長さ。`sun_path` を超えると起動の前に `INVALID_ARGUMENT` の `socket path is too long`）→ 保持役の実行ファイルの解決 → `ensure_running` → 中継 → 応答の照合
-    - plugin の検証は CLI の事前検査で、保持役が plugin-macos を起動するときの検証とは別に行う。保持役は既定の発見規則で探し、CLI の `--plugin-path-search` は渡さない（保持役の側に `PATH` 探索の opt-in を受ける口はまだ無い）
+    - plugin の検証は CLI の事前検査で、保持役が plugin-macos を起動するときの検証とは別に行う。保持役は既定の発見規則で探し、CLI の `--plugin-path-search` は渡さない
+    - `--plugin-path-search` を保持役へ写さない理由（#5352・PLUG-11）: 選ぶ plugin-macos が変わらないため。CLI の事前検査
+      （`open_backend_runtime`）と保持役（`open_backend_resident`）は同じ `crates/core/src/plugin_backend/open.rs` の
+      `open_unrecorded` を通り、`PATH` を探しても `registry_without_path`（`crates/core/src/plugin_discovery/admission.rs`。
+      #2231 の決定 (7)）が `PATH` 由来の候補を登録の前に除く
+      - フラグで変わるのは 2 点だけ: `PATH` 上の候補の警告（CLI は stderr、保持役は件数の 1 行）と、`PATH` 上の
+        ディレクトリの走査の失敗（`discover_with_options` の `scan_dir`）で CLI の事前検査だけが落ちうること
+      - `PATH` 由来の候補を登録するように決定 (7) を変えるときは、保持役へも写す（同じ場所から探させる）
     - 保持役の実行ファイル: CLI の実体（`current_exe`）と同じディレクトリの `fandhe-container-vm-keeper`。`PATH` は探さない（supervisor の bin と同じ規則）。無ければ起動の前に `FAILED_PRECONDITION`（`the vm keeper executable is not installed next to the cli`）
     - やり直し: `NotSent` のときだけ、`ensure_running` からもう 1 回試す（合わせて 2 回）。`Unknown` は `the vm keeper relay outcome is unknown; the request may have been executed: <中継の文言>` に包み、元のコードのまま返す。`Replied` は保持役・plugin のコードと文言のまま返す。どちらも再実行しない
     - 保持役の socket の不在（#5415）: 起動の確認の後に socket が 2 試行とも消えて中継が接続できなければ、コンテナの `NOT_FOUND`（終了コード 3）と取り違えないよう `UNAVAILABLE`（`the vm keeper is not running`・終了コード 9）で返す（stop の最初の kill・delete も同じ）。読み替えるのは中継の接続の `NOT_FOUND` だけで、起動の確認の `NOT_FOUND`（起動した保持役が終了コード 3 で終わった）と plugin の `NOT_FOUND` はそのまま返す

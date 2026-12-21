@@ -1808,11 +1808,12 @@ impl Relauncher for LauncherRelauncher {
     }
 
     fn relaunch(&self, timeout: Duration) -> Result<Box<dyn LaunchedProcess>, TraitError> {
-        // 再 launch できない仕様（overlay の rootfs）は、捕捉を畳む前に拒む（fail-closed。SUP-3・OCI-2）。
-        self.spec.check_relaunch()?;
         let deadline = Instant::now().checked_add(timeout);
         let remaining_now =
             || deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
+        // overlay の組み立てを同じ bundle の start・create・delete と並べない。捕捉を畳む前に取り、失敗時の後始末から
+        // 戻るまで持つ（取れなければ launch しない。SUP-3・OCI-2・SEC-1）。
+        let _bundle_lock = self.spec.lock_for_relaunch(remaining_now())?;
         // 旧プロセスは回収済み。読み取りスレッドと書き手を残したまま fork しない（SUP-7）。待ちは再 launch の期限の残りまで。
         let _writers = match &self.capture {
             Some(hub) => Some(drain_then_close_writers(

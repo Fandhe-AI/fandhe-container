@@ -214,12 +214,6 @@ pub trait StartDeps {
         None
     }
 
-    /// argv の `--restart`。overlay の rootfs と `No` 以外の併用を手順 3 が拒む（再 launch は未対応。OCI-2・SUP-3・#5395）。
-    /// 既定は `No`（フェイクの [`StartDeps`] は上書きしなくてよい）。
-    fn restart_policy(&self) -> RestartPolicy {
-        RestartPolicy::No
-    }
-
     /// 単一スレッドの区間（手順 3〜8）で積んだ構造化ログを、start の報告の後に出す（成功・失敗の両方と、
     /// 準備期限超過・放棄の後始末 `abandoned_cleanup` から呼ばれる。
     /// rootless の pasta 構成の `pasta_verify` / `pasta_ready` など。#1940・#3359・REPAIR-4）。既定は何もしない。
@@ -1561,16 +1555,6 @@ fn prepare_start(
             );
         }
     }
-    // overlay の再 launch は relaunch が拒むため、最初の終了の後に失敗させず、ここで理由つきで止める（#5395）。
-    if observed.rootfs_overlay().is_some() && !matches!(deps.restart_policy(), RestartPolicy::No) {
-        return fail(
-            TraitError::new(
-                ErrorCode::FailedPrecondition,
-                "a restart policy cannot be combined with a rootfs overlay yet",
-            ),
-            Cleanup::Nothing,
-        );
-    }
     // 4: 副作用なしで launcher の可用性を確かめる。
     if let Err(e) = deps.check_launcher_available() {
         return fail(e, Cleanup::Nothing);
@@ -2667,8 +2651,6 @@ mod linux {
         /// 対象の supervisor の launch pidfd から pid ns を解決・固定して core の `LaunchOptions::with_pid_target` へ渡す
         /// （[`resolve_pid_target`]）。特権ランチャー経由（ambient capability あり）では拒否する。
         pid_target: Option<ContainerId>,
-        /// argv の `--restart`（`with_restart_policy`。手順 3 の overlay との併用の拒否だけが読む。#5395）。
-        restart: RestartPolicy,
         /// 試験が init の pivot 前の段へ差し込む処理（[`Self::with_pre_pivot_hook_for_test`]）。
         #[cfg(feature = "exec-test-support")]
         test_pre_pivot_hook: Option<Arc<dyn fandhe_container_core::oci_runtime::PrePivotHook>>,
@@ -2852,7 +2834,6 @@ mod linux {
                 stdin: None,
                 pod_shm: None,
                 pid_target: None,
-                restart: RestartPolicy::No,
                 #[cfg(feature = "exec-test-support")]
                 test_pre_pivot_hook: None,
                 container_options_error: None,
@@ -2972,13 +2953,6 @@ mod linux {
         #[must_use]
         pub fn with_pid_target(mut self, target: Option<ContainerId>) -> Self {
             self.pid_target = target;
-            self
-        }
-
-        /// argv の `--restart` を設定する（[`StartDeps::restart_policy`]。OCI-2・SUP-3・#5395）。
-        #[must_use]
-        pub fn with_restart_policy(mut self, restart: RestartPolicy) -> Self {
-            self.restart = restart;
             self
         }
 
@@ -3341,10 +3315,6 @@ mod linux {
         /// `ProductionLauncherBuilder::build` は child subreaper 化の副作用を持つため、ここでは呼ばない。
         fn expected_options_generation(&self) -> Option<Option<String>> {
             self.options_generation.clone()
-        }
-
-        fn restart_policy(&self) -> RestartPolicy {
-            self.restart
         }
 
         fn flush_deferred_logs(&self) {
@@ -4391,8 +4361,7 @@ mod linux {
             .with_cri_log_path(args.cri_log_path.clone())
             .with_stdin_option(args.stdin)
             .with_pod_shm(args.pod_shm.clone())
-            .with_pid_target(args.pid_target.clone())
-            .with_restart_policy(args.restart);
+            .with_pid_target(args.pid_target.clone());
         // pasta 構成の結線先(コンテナ ID と、ストアの検査済みの状態ルート)。ユーザー定義名のときだけ使われる(#1940)。
         let deps = deps.with_pasta_target(
             args.id.clone(),

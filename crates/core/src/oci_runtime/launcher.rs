@@ -6446,20 +6446,43 @@ mod tests {
         );
     }
 
-    /// SUP-3・OCI-2(#5395): overlay の仕様は restart の再 launch を `FailedPrecondition` で拒み、overlay なしは受ける。
+    /// SUP-3・OCI-2・SEC-1(#5468): overlay の仕様の再 launch のロックは bundle の所有ロックで、他が持つ間は拒み、
+    /// drop で外れる。overlay なしの仕様は bundle に触れない。
     #[test]
-    fn sup3_oci2_5395_overlay_spec_refuses_relaunch() {
+    fn sup3_oci2_5468_relaunch_lock_excludes_other_bundle_holders() {
+        use super::super::launch::BundleLock;
+        let (_scratch, dir) =
+            crate::test_support::scratch_child("fandhe-launcher-ov-relaunch-lock", "d");
         let plain = spec_for("relaunch-plain", serde_json::json!({}));
-        assert_eq!(plain.check_relaunch(), Ok(()));
-        let overlay = plain.with_rootfs_overlay(Some(overlay_pins("relaunch")));
-        let err = overlay.check_relaunch().expect_err("refused");
-        assert_eq!(
-            (err.code(), err.message()),
-            (
-                ErrorCode::FailedPrecondition,
-                "restart of a container with a rootfs overlay is not supported"
-            )
+        let overlay = plain
+            .clone()
+            .with_rootfs_overlay(Some(overlay_pins_in(&dir)));
+        let bundle = dir.join("b");
+        let busy = (
+            ErrorCode::FailedPrecondition,
+            "container start is in progress in another process",
         );
+
+        let held = overlay.lock_for_relaunch(Duration::ZERO).expect("free");
+        let err = BundleLock::acquire(&bundle).expect_err("held by the relaunch");
+        assert_eq!((err.code(), err.message()), busy);
+        drop(held);
+
+        let other = BundleLock::acquire(&bundle).expect("released on drop");
+        let err = overlay
+            .lock_for_relaunch(Duration::ZERO)
+            .expect_err("held by a start");
+        assert_eq!((err.code(), err.message()), busy);
+        let _plain = plain.lock_for_relaunch(Duration::ZERO).expect("no lock");
+        // 待ちの間に放されれば取れる。
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(other);
+        });
+        let _again = overlay
+            .lock_for_relaunch(Duration::from_secs(10))
+            .expect("released while waiting");
+        holder.join().expect("holder");
     }
 
     /// OCI-2(#5395): 固定した 3 層は絶対パス（upper・work は bundle を前置）と、それぞれの実体の fd を返す。

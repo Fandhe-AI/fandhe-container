@@ -10,8 +10,8 @@
 //!
 //! 残る穴（REPAIR-3）:
 //! - 2 つの組み立てが同時に進むと、どちらも使用中の検査を通りうる。カーネルの印は持ち主を区別しないので、そうして
-//!   並んだ overlay の片方が消えると、残りが生きていても空きに見える。並べないことは呼び出し側が守る（start は
-//!   `BundleLock` を launch の間持つ）
+//!   並んだ overlay の片方が消えると、残りが生きていても空きに見える。並べないことは呼び出し側が守る（start と
+//!   restart の再 launch は `BundleLock` を launch の間持つ）
 //! - work だけを共有する別の overlay は見つけない。upper と work は対で作り、対のまま渡す
 
 use std::ffi::{CStr, OsString};

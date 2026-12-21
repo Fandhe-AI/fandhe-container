@@ -349,6 +349,7 @@ impl Eq for RootfsDir {}
 
 /// 起動権の所有ロック（bundle ディレクトリの inode への排他 `flock`。CORE-2・SEC-1）。
 ///
+/// overlay の仕様では、再 launch も launch の間持つ（[`LaunchSpec::lock_for_relaunch`]）。
 /// start は起動権の予約（状態の Created → Running・pid なし）の前に、recover は予約を Created へ戻す
 /// 前に取得し、launch（上限超過後に続く分と遅れて返ったプロセスの後始末を含む）が終わるまで保持する。
 /// `flock` はロックを持つプロセスが終了するとカーネルが解放するため、別プロセスの start の launch が
@@ -386,10 +387,11 @@ impl Eq for RootfsDir {}
 ///
 /// - 二重 start は revision 照合が防ぐ
 /// - `flock` が受け持つのは、中断された start の回復（`recover_interrupted_start`）で元の所有プロセスの
-///   終了を確かめることだけである
+///   終了を確かめることと、同じ upper への overlay の組み立てを並べないこと（別の ID で同じ bundle を指す
+///   start・create・delete・再 launch も止める。OCI-2・#5468）である
 /// - `flock` を外せるのは bundle か祖先を書き換えられる者で、その者は `config.json` と rootfs を差し替えて
 ///   起動内容を決められる。起動権を `StateStore` 側へ移しても防げる攻撃は増えない
-/// - #1314 の決定で start を呼ぶのはコンテナごとの supervisor になり、争う相手は同じコンテナの別の
+/// - #1314 の決定で start を呼ぶのはコンテナごとの supervisor になり、起動権を争う相手は同じコンテナの別の
 ///   supervisor だけである
 ///
 /// 再検討の条件は、`StateStore` の別実装（plugin で差し替える実装）を作るときである。
@@ -419,7 +421,7 @@ impl BundleLock {
     /// 固定文言のみ（パス・errno を含めない）。
     #[cfg(target_os = "linux")]
     pub(super) fn acquire(bundle: &Path) -> Result<Self, TraitError> {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::AsFd as _;
         let invalid = |msg: &'static str| TraitError::new(ErrorCode::InvalidArgument, msg);
         if !bundle.is_absolute() {
             return Err(invalid("bundle path must be absolute"));
@@ -431,6 +433,13 @@ impl BundleLock {
                 TraitError::new(e.code, "failed to open the bundle directory")
             }
         })?;
+        Self::acquire_dir(dir.as_fd())
+    }
+
+    /// 固定済みの bundle の fd（O_PATH）の実体の所有ロックを待たずに取得する。エラーは [`Self::acquire`] と同じ。
+    #[cfg(target_os = "linux")]
+    pub(super) fn acquire_dir(dir: std::os::fd::BorrowedFd<'_>) -> Result<Self, TraitError> {
+        use std::os::fd::AsRawFd as _;
         let file = std::fs::File::open(format!("/proc/thread-self/fd/{}", dir.as_raw_fd()))
             .map_err(|_| {
                 TraitError::new(ErrorCode::Internal, "failed to open the bundle directory")
@@ -491,6 +500,18 @@ impl BundleLock {
     }
 }
 
+/// 再 launch が bundle の所有ロックを待つ上限（再 launch の失敗は再試行されない。SUP-3・REPAIR-5）。
+const RELAUNCH_LOCK_WAIT: Duration = Duration::from_secs(1);
+/// 再 launch が所有ロックを取り直す間隔。
+const RELAUNCH_LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// 再 launch の間持つ bundle の所有ロック（[`LaunchSpec::lock_for_relaunch`]）。drop で外れる。
+#[derive(Debug)]
+#[must_use = "the bundle is unlocked when this is dropped"]
+pub struct RelaunchLock {
+    _bundle: Option<BundleLock>,
+}
+
 /// launcher へ渡す、検証済みの起動仕様。
 ///
 /// 構築は `start` のみ（`pub(super)`）で、一度だけ読んだ `config.json` について、config パーサの上限
@@ -533,7 +554,8 @@ pub struct LaunchSpec {
     /// 有無と照合する(転送漏れによる黙った縮退を拒否する。CRI-2・CORE-3・SEC-1・SEC-5・#4822)。
     pinned_pod_shm: Option<PinnedPodShm>,
     /// overlay の 3 層の固定（記録に overlay があるときだけ。start が配置を検査済み）。本番 launcher が init の
-    /// pivot 前段で rootfs へ overlay を組む（OCI-2・SEC-1・#5395）。restart の再 launch は `check_relaunch` が拒む。
+    /// pivot 前段で rootfs へ overlay を組む（OCI-2・SEC-1・#5395）。restart の再 launch は
+    /// `lock_for_relaunch` の下で組む。
     rootfs_overlay: Option<RootfsOverlayPins>,
     /// start が起動オプションと config を突き合わせた network の実効の扱い(NET-6・SEC-1・#3058)。
     network: EffectiveNetwork,
@@ -598,40 +620,34 @@ impl LaunchSpec {
         self
     }
 
-    /// 試験専用: `bundle` 配下の upper・work と `record` の lower を固定して載せる（SUP-3・OCI-2・#5395）。
-    ///
-    /// supervisor の restart の試験が overlay の仕様を作る差し込み口。`exec-test-support` の下だけにあり、
-    /// この feature のリリースビルドは lib.rs の `compile_error!` が止める。固定の規則と失敗は start と同じ。
-    /// - cfg: `pin_rootfs_overlay` は Linux 版と、`Unimplemented` を返す `not(target_os = "linux")` 版の両方がある
-    #[cfg(feature = "exec-test-support")]
-    #[doc(hidden)]
-    pub fn with_rootfs_overlay_for_test(
-        self,
-        bundle: &Path,
-        record: &crate::traits::RootfsOverlayRecord,
-    ) -> Result<Self, TraitError> {
-        let pins = super::rootfs_overlay_pin::pin_rootfs_overlay(bundle, &self.rootfs_dir, record)
-            .map_err(RootfsPinError::into_error)?;
-        Ok(self.with_rootfs_overlay(Some(pins)))
-    }
-
     /// overlay の 3 層（無ければ通常の rootfs。OCI-2・#5395）。
     pub(crate) fn rootfs_overlay(&self) -> Option<&RootfsOverlayPins> {
         self.rootfs_overlay.as_ref()
     }
 
-    /// この仕様で restart の再 launch をしてよいか（SUP-3・OCI-2）。
+    /// restart の再 launch の間持つ、bundle の所有ロックを取る（SUP-3・OCI-2・SEC-1・#5468）。
     ///
-    /// overlay の仕様は `FailedPrecondition` で拒む（fail-closed）。前の overlay の superblock が残ったまま同じ
-    /// upper・work を使い回す安全性を確かめていないため（`index=off`。docs/design/shared-rootfs-overlay.md）。
-    /// restart の経路（supervisor の再 launch）が launch の前に呼ぶ。
-    pub fn check_relaunch(&self) -> Result<(), TraitError> {
-        match self.rootfs_overlay() {
-            Some(_) => Err(TraitError::new(
-                ErrorCode::FailedPrecondition,
-                "restart of a container with a rootfs overlay is not supported",
-            )),
-            None => Ok(()),
+    /// - 前提: supervisor の再 launch が launch の前に呼び、launch と失敗時の後始末から戻るまで戻り値を保持する
+    /// - 対象: overlay の仕様だけ。並んだ組み立てが upper を共有するのを防ぐ。ほかの仕様では何も取らない
+    /// - 待ち: ほかの保持者（create・delete・tmpfiles の走査）が短ければやり過ごすため、`wait` と [`RELAUNCH_LOCK_WAIT`] の短い方まで
+    /// - エラー: 待っても取れなければ `FailedPrecondition`（launch しない。fail-closed）
+    pub fn lock_for_relaunch(&self, wait: Duration) -> Result<RelaunchLock, TraitError> {
+        let Some(pins) = self.rootfs_overlay() else {
+            return Ok(RelaunchLock { _bundle: None });
+        };
+        let started = std::time::Instant::now();
+        let limit = wait.min(RELAUNCH_LOCK_WAIT);
+        loop {
+            match pins.lock_bundle() {
+                Err(e)
+                    if e.code() == ErrorCode::FailedPrecondition && started.elapsed() < limit =>
+                {
+                    std::thread::sleep(RELAUNCH_LOCK_POLL);
+                }
+                other => {
+                    return other.map(|l| RelaunchLock { _bundle: Some(l) });
+                }
+            }
         }
     }
 

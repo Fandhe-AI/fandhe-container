@@ -145,8 +145,8 @@ pub use launch::ContainerStdin;
 pub use launch::pin_bundle_rootfs_with_swap_for_test;
 pub use launch::{
     ContainerOutput, LaunchMode, LaunchSpec, LaunchedProcess, NoProcessEvidence, ProcessExit,
-    ProcessLauncher, RecordedCgroupOutcome, RootfsDir, RootfsPinError, START_TIMEOUT_MAX,
-    StartTimeouts, pin_bundle_rootfs, pin_bundle_rootfs_audited,
+    ProcessLauncher, RecordedCgroupOutcome, RelaunchLock, RootfsDir, RootfsPinError,
+    START_TIMEOUT_MAX, StartTimeouts, pin_bundle_rootfs, pin_bundle_rootfs_audited,
 };
 pub use launch_options::{LaunchIpcMode, LaunchOptions, LaunchStdinMode};
 pub use launcher::{ProductionLauncher, ProductionLauncherBuilder};

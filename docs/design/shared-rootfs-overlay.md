@@ -202,7 +202,14 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   使用中の間は 50 ミリ秒ごとに検査するので、上限まで待つと 20 行ほどになる
 - **残る制約**: 2 つの組み立てが同時に進むと、どちらも手順 1 を通りうる。印は持ち主を区別しないので手順 3 でも見つからない。
   並べないことは、start が launch の間持つ bundle の所有ロック（`BundleLock`。別の ID で同じ bundle を指す場合も止める）が受け持つ。
-  restart の再 launch は今このロックを取らないので、restart の拒否を外すときは、再 launch も同じロックの下で組み立てることを条件にする
+  restart の再 launch も、固定した bundle の実体に同じロックを取ってから組み立て、失敗時の後始末から戻るまで持つ（`LaunchSpec::lock_for_relaunch`）。
+  子の回収を確認できずに戻ったときは、SIGKILL を送った子が残る間にロックが外れる（start と同じ。組み終えた overlay は使用中の検査が見つける）
+- **再 launch がロックを取れないとき**: 最大 1 秒待ち（create・delete・tmpfiles の走査が短く終わればやり過ごす）、取れなければ launch せずに
+  再 launch の失敗として終わる。再 launch の失敗は再試行されないので、同じ bundle を別の ID で start している間や、
+  `/tmp` に置いた大きい bundle を tmpfiles が 1 秒を超えて走査している間に終了したコンテナは再起動しない
+- **残る隙間**: 終了の記録（Stopped）から再起動の記録（Running）までの間に来た delete は、ロックが空いていれば層を消せる。再 launch の前なら
+  層が無いか別の実体なので launch が失敗する。後なら、新しい init が cgroup に居る間は delete が層を消す前に拒まれ、
+  すでに終わっていれば層は消えて再起動の記録が失敗する。どちらも動いたまま残らない
 - work だけを共有する overlay は見つけない。create は upper と work を対で作るので、この形は作られない
 - work は組み立てのたびに空か、カーネルが作る `work/` だけであることを確かめる（ほかの中身は別用途のディレクトリを渡した誤りとして拒否）
 
@@ -278,9 +285,8 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   - `..` の鎖は覆われた宛先を飛ばすため、その (dev, ino) を rootfs の鎖に足し、そこを元にする bind も拒む
   - 監査の理由 `rootfs_overlay_with_bind_mounts` は出さないが、記録の語彙として残す
   - 照合の試験は実機前提の `tests/rootfs_overlay_mount.rs` と `exec/bind_mounts.rs` の単体試験
-- restart（supervisor の restart ポリシーが `No` 以外・再 launch）は overlay との併用を、予約と launch の前に `FailedPrecondition` で拒む（後続の本で外す）。
-  前の overlay の superblock が残ったまま同じ upper・work を使い回す安全性を確かめていないため（上の「restart の窓」）。ポリシーは start の入口で拒み、最初の終了の後に失敗させない。
-  監査の記録は無く、エラーのメッセージだけを返す
+- restart（supervisor の restart ポリシー）は overlay と併用できる（SUP-3・#5468）。再 launch は同じ upper・work を使い、前の起動の書き込みを引き継ぐ。
+  前の overlay が残っていないことと、ほかの組み立てと並ばないことは「restart の窓」の検査とロックで確かめ、確かめられなければ再 launch しない
 - exec は pivot 後の `/` の (dev, ino) を root の識別子として記録し、それと照合する（rootfs のディレクトリの識別子は overlay の下段で、top と違うため）
 
 ## 判断事項
@@ -307,4 +313,6 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
    記録の root が `/proc/<pid>/root` と一致してホストの rootfs ディレクトリと違うこと・`/` が overlay・書き込みが上位層に入り下位層が変わらないこと）。
    exec の通しは `exec_subordinate_e2e` のシナリオ OV（範囲写像の rootless で start し、`run_command_with_pidfd` の exec が
    記録の overlay の root と同じ `/` を見て下位層のファイルを読むこと）。単位 6 の delete は結合試験（`crates/core/tests/oci_create_rootfs_overlay.rs`）で照合済み。
-   実 start の後の本番の delete は、`production_launcher` のシナリオ OV が、コンテナの終了の後に rootfs・upper・work（カーネルの `work/work` を含む）を消して下位層を残すことを照合する
+   実 start の後の本番の delete は、`production_launcher` のシナリオ OV が、コンテナの終了の後に rootfs・upper・work（カーネルの `work/work` を含む）を消して下位層を残すことを照合する。
+   restart は `supervisor_bin_real` のシナリオ P（`--restart on-failure:1` の supervisor の bin が本番の launcher で再 launch し、2 回の起動の
+   書き込みが同じ上位層に残ること。下位層のハードリンクの片方の copy-up と whiteout をまたぐ）

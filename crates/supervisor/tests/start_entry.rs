@@ -224,6 +224,8 @@ struct FakeLauncher {
     stdin_readers: Mutex<Vec<std::io::PipeReader>>,
     /// `pod_shm_source` の答え（pod の共有 `/dev/shm` の元。#4822）。
     pod_shm: Option<fandhe_container_core::oci_runtime::PodShmSource>,
+    /// `Some` なら launch のたびに、この bundle の所有ロックを誰かが持っていたかを積む（#5468）。
+    bundle_locked: Option<(PathBuf, Arc<Mutex<Vec<bool>>>)>,
 }
 
 impl FakeLauncher {
@@ -250,6 +252,7 @@ impl FakeLauncher {
             slaves: Mutex::new(Vec::new()),
             stdin_readers: Mutex::new(Vec::new()),
             pod_shm: None,
+            bundle_locked: None,
         }
     }
 
@@ -304,6 +307,10 @@ impl ProcessLauncher for FakeLauncher {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(timeout);
+        if let Some((bundle, seen)) = &self.bundle_locked {
+            let held = try_lock_bundle(bundle).is_none();
+            seen.lock().unwrap_or_else(|e| e.into_inner()).push(held);
+        }
         std::thread::sleep(self.delay);
         let on_relaunch_thread = std::thread::current().name() == Some("fandhe-relaunch");
         if self.reject_from.is_some_and(|n| nth >= n)
@@ -391,8 +398,6 @@ struct FakeDeps {
     pasta_logs: Option<Arc<PastaLogBuffer>>,
     /// `stdin_option` の答え（argv の `--stdin`。#4074）。
     stdin: Option<StdinOption>,
-    /// `restart_policy` の答え（argv の `--restart`。#5395）。
-    restart: RestartPolicy,
 }
 
 impl FakeDeps {
@@ -411,10 +416,6 @@ impl FakeDeps {
 impl StartDeps for FakeDeps {
     fn stdin_option(&self) -> Option<StdinOption> {
         self.stdin
-    }
-
-    fn restart_policy(&self) -> RestartPolicy {
-        self.restart
     }
 
     fn check_launcher_available(&self) -> Result<(), TraitError> {
@@ -550,7 +551,6 @@ fn deps(calls: &Calls, launcher: FakeLauncher) -> (FakeDeps, Arc<FakeLauncher>) 
             options_error: None,
             pasta_logs: None,
             stdin: None,
-            restart: RestartPolicy::No,
         },
         launcher,
     )
@@ -1099,109 +1099,88 @@ impl LogSink for WriterVisits {
     }
 }
 
-/// SUP-3・OCI-2（#5395）: overlay の rootfs の仕様では、relaunch は捕捉を畳む前に `FailedPrecondition` で拒み、
-/// 内側の launcher を呼ばない。対照の overlay なしの仕様では、同じ sink で書き手の締め切りと再開（計 3 回）が見える。
+/// `bundle` の所有ロック（ディレクトリの `flock`）を取る。他が持っていれば `None`。
+fn try_lock_bundle(bundle: &Path) -> Option<std::fs::File> {
+    let dir = std::fs::File::open(bundle).unwrap();
+    dir.try_lock().is_ok().then_some(dir)
+}
+
+/// SUP-3・OCI-2・SEC-1（#5468）: overlay の rootfs の再 launch は、start と同じ bundle の所有ロックの下で組み立てる。
+/// - 他（別の ID の start など）が持つ間は `FailedPrecondition` で拒み、捕捉を畳まず内側の launcher も呼ばない
+/// - 空いていれば launch の間だけ持ち、成功しても失敗しても戻った後は外れている
+/// - 対照の overlay なしの仕様は、他が持っていても再 launch できる
 #[test]
-fn sup3_oci2_5395_overlay_relaunch_is_refused_before_capture_quiesce() {
+fn sup3_oci2_5468_overlay_relaunch_holds_bundle_lock() {
     let env = Env::new("relaunch-ov");
-    env.create(&env.id);
-    let calls = new_calls();
-    let (d, l) = deps(&calls, FakeLauncher::new(&calls));
-    let _running =
-        start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new()).expect("started");
-    let plain = l.specs.lock().unwrap_or_else(|e| e.into_inner())[0].clone();
-    let bundle = env.base.join("bundle");
-    for dir in [
-        bundle.join("ov/upper"),
-        bundle.join("ov/work"),
-        env.base.join("lower"),
-    ] {
-        std::fs::create_dir_all(dir).unwrap();
+    for dir in ["bundle/ov/upper", "bundle/ov/work", "lower"] {
+        std::fs::create_dir_all(env.base.join(dir)).unwrap();
     }
+    let bundle = env.base.join("bundle");
     let record =
         RootfsOverlayRecord::new(env.base.join("lower"), "ov/upper".into(), "ov/work".into())
             .unwrap();
-    let overlay = plain
-        .clone()
-        .with_rootfs_overlay_for_test(&bundle, &record)
-        .expect("overlay spec");
-    let relaunch = |spec: LaunchSpec, sink: &Arc<WriterVisits>| {
+    let req = CreateStateRequest::new(ContainerStatus::created(cid(&env.id), None), bundle.clone())
+        .unwrap()
+        .with_rootfs_overlay(record);
+    env.store.create(&req).unwrap();
+    env.create(&format!("{}-plain", env.id));
+    let calls = new_calls();
+    let locked = Arc::new(Mutex::new(Vec::new()));
+    let launcher = |launch_error| {
+        let mut l = FakeLauncher::new(&calls);
+        l.bundle_locked = Some((bundle.clone(), Arc::clone(&locked)));
+        l.launch_error = launch_error;
+        l
+    };
+    let (d, l) = deps(&calls, launcher(None));
+    let _running =
+        start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new()).expect("overlay start");
+    let overlay = l.specs.lock().unwrap_or_else(|e| e.into_inner())[0].clone();
+    let (d, plain_l) = deps(&calls, launcher(None));
+    let _plain = start_with(
+        &env,
+        d,
+        &format!("{}-plain", env.id),
+        &short_timeouts(),
+        &mut Vec::new(),
+    )
+    .expect("plain start");
+    let plain = plain_l.specs.lock().unwrap_or_else(|e| e.into_inner())[0].clone();
+    let relaunch = |l: &Arc<FakeLauncher>, spec: &LaunchSpec, sink: &Arc<WriterVisits>| {
         let inner: Arc<dyn ProcessLauncher> = l.clone();
-        LauncherRelauncher::new(inner, spec)
+        LauncherRelauncher::new(inner, spec.clone())
             .with_capture(Arc::new(CaptureHub::new(sink.clone())))
             .relaunch(Duration::from_secs(5))
             .map(|p| p.pid().get())
     };
+    let take = || std::mem::take(&mut *locked.lock().unwrap_or_else(|e| e.into_inner()));
+    assert_eq!(take(), [true, true], "start holds the lock during launch");
 
+    let held = try_lock_bundle(&bundle).expect("free after start");
     let sink = Arc::new(WriterVisits::default());
-    let err = relaunch(overlay, &sink).expect_err("overlay relaunch is refused");
-    assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+    let err = relaunch(&l, &overlay, &sink).expect_err("another holder");
     assert_eq!(
-        err.message(),
-        "restart of a container with a rootfs overlay is not supported"
-    );
-    assert_eq!(l.launches(), 1);
-    assert_eq!(sink.0.load(Ordering::SeqCst), 0);
-
-    let control = Arc::new(WriterVisits::default());
-    assert_eq!(relaunch(plain, &control).expect("plain relaunch"), 4242);
-    assert_eq!(l.launches(), 2);
-    assert_eq!(control.0.load(Ordering::SeqCst), 3);
-}
-
-/// OCI-2・SUP-3(#5395): overlay の記録と `No` 以外の restart ポリシーの併用は、launcher の確認より前に
-/// `FailedPrecondition` で拒み、状態を Created のまま残す。`No` なら同じ記録で launch まで進む。
-#[test]
-fn oci2_sup3_5395_overlay_with_restart_policy_is_refused_before_side_effects() {
-    let env = Env::new("ov-restart");
-    for dir in ["bundle/ov/upper", "bundle/ov/work", "lower"] {
-        std::fs::create_dir_all(env.base.join(dir)).unwrap();
-    }
-    let record =
-        RootfsOverlayRecord::new(env.base.join("lower"), "ov/upper".into(), "ov/work".into())
-            .unwrap();
-    let create = |id: &str| {
-        let req = CreateStateRequest::new(
-            ContainerStatus::created(cid(id), None),
-            env.base.join("bundle"),
+        (err.code(), err.message()),
+        (
+            ErrorCode::FailedPrecondition,
+            "container start is in progress in another process"
         )
-        .unwrap()
-        .with_rootfs_overlay(record.clone());
-        env.store.create(&req).unwrap();
-    };
-    create(&env.id);
-    let calls = new_calls();
-    let (mut d, l) = deps(&calls, FakeLauncher::new(&calls));
-    d.restart = RestartPolicy::Always;
-    let mut out = Vec::new();
-    let code = start_with(&env, d, &env.id, &short_timeouts(), &mut out)
-        .err()
-        .expect("must fail");
-    assert_eq!(code, exit_code_for(ErrorCode::FailedPrecondition));
-    match report_of(&out) {
-        StartReport::Failed { code, message, .. } => {
-            assert_eq!(code, ErrorCode::FailedPrecondition);
-            assert_eq!(
-                message.as_str(),
-                "a restart policy cannot be combined with a rootfs overlay yet"
-            );
-        }
-        other => panic!("unexpected report: {other:?}"),
-    }
-    assert!(calls_of(&calls).is_empty());
-    assert_eq!(l.launches(), 0);
-    assert_eq!(
-        env.record(&env.id).status().state(),
-        ContainerState::Created
     );
+    assert_eq!((l.launches(), sink.0.load(Ordering::SeqCst)), (1, 0));
+    assert_eq!(relaunch(&l, &plain, &sink).expect("no shared upper"), 4242);
+    assert_eq!((l.launches(), sink.0.load(Ordering::SeqCst)), (2, 3));
+    drop(held);
+    take();
 
-    let plain = format!("{}-no", env.id);
-    create(&plain);
-    let calls = new_calls();
-    let (d, l) = deps(&calls, FakeLauncher::new(&calls));
-    let _running = start_with(&env, d, &plain, &short_timeouts(), &mut Vec::new())
-        .expect("no restart policy starts");
-    assert_eq!(l.launches(), 1);
+    assert_eq!(relaunch(&l, &overlay, &sink).expect("relaunch"), 4242);
+    assert_eq!(take(), [true], "held during launch");
+    drop(try_lock_bundle(&bundle).expect("released after relaunch"));
+
+    let failing = Arc::new(launcher(Some(ErrorCode::Internal)));
+    let err = relaunch(&failing, &overlay, &sink).expect_err("launch fails");
+    assert_eq!(err.code(), ErrorCode::Internal);
+    assert_eq!(take(), [true]);
+    drop(try_lock_bundle(&bundle).expect("released after a failed relaunch"));
 }
 
 /// 書き込みが戻らない書き手。

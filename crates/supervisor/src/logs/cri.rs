@@ -597,12 +597,23 @@ fn discard_created(dir: &std::fs::File, name: &std::ffi::OsStr, file: &std::fs::
     }
 }
 
-/// [`discard_created`] の退避名（プロセス内で一意。pid と連番。`.` で始め、kubelet の回転済みファイルの glob に当たらない）。
+/// [`discard_created`] の退避名（pid・プロセスで最初に作った時刻 ns・連番。`.` で始め、kubelet の回転済みファイルの glob に
+/// 当たらない）。時刻は、前の supervisor が残した退避名と、再起動後に同じ pid になったときに衝突させないため（REPAIR-4）。
 #[cfg(target_os = "linux")]
 fn discard_stash_name() -> std::ffi::OsString {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static STAMP: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let stamp = STAMP.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    });
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!(".fandhe-reopen-discard-{}-{n}", std::process::id()).into()
+    format!(
+        ".fandhe-reopen-discard-{}-{stamp:x}-{n}",
+        std::process::id()
+    )
+    .into()
 }
 
 /// [`discard_created`] で消せなかった・戻せなかったときの構造化 1 行（固定の語彙。パス・errno を含めない。REPAIR-4）。
@@ -2923,6 +2934,32 @@ mod tests {
             sink.append(StreamKind::Stdout, b"old").expect("old writer");
             sink.flush().expect("flush");
             assert_eq!(read(&rotated).lines().count(), 1);
+        }
+
+        /// REPAIR-4・CRI-2・#4928: 前の supervisor が同じ pid で残した退避名（pid と連番だけの名前）があっても、開き直しは
+        /// 退避名の衝突で失敗せず、残った退避名にも触れない。
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn repair4_4928_stale_stash_names_from_previous_supervisor_do_not_collide() {
+            let (t, path, _rotated, sink) = rotated_sink("reopen-stale-stash");
+            let pid = std::process::id();
+            // 同じ試験バイナリの他の試験が進めた連番の分も含めて、先まで埋める。
+            let stale: Vec<PathBuf> = (0..1024)
+                .map(|n| t.0.join(format!(".fandhe-reopen-discard-{pid}-{n}")))
+                .collect();
+            for p in &stale {
+                std::fs::write(p, b"stale").expect("seed");
+            }
+            reopen_now(&sink).expect("reopen");
+            sink.append(StreamKind::Stdout, b"new").expect("append");
+            sink.flush().expect("flush");
+            let log = read(Path::new(path.as_str()));
+            assert!(log.ends_with(" stdout F new\n"), "{log}");
+            for p in &stale {
+                assert_eq!(std::fs::read(p).expect("stale kept"), b"stale");
+            }
+            // 残った退避名 1024 件・新しいログ・回転済みのログだけ（新しい退避名は残らない）。
+            assert_eq!(std::fs::read_dir(&t.0).expect("dir").count(), 1026);
         }
 
         /// CRI-2・SUP-7・REPAIR-4・#4652: 確定できなかった後始末の前に、kubelet が回転済みのログを元の名前へ rename で戻して

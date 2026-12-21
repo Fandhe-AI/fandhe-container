@@ -37,7 +37,7 @@ use fandhe_container_oci::reference::Digest;
 
 use super::{
     RECLAIM_BUDGET, TreeRemoval, reclaim_rootfs, reclaim_warning, run_overlay_create,
-    userns_removal_result,
+    run_overlay_create_with, userns_child, userns_extract_result, userns_removal_result,
 };
 use crate::commands::image_refs::{StoreImageRefs, state_scope};
 use image_fixture::{Entry, SeededImage, seed_image, tar_of};
@@ -661,4 +661,92 @@ fn sec5_oci7_5697_userns_removal_result_counts_only_child_zero_as_removed() {
     );
     assert_eq!(spawn(ErrorCode::Timeout), Err(OciErrorCode::Timeout));
     assert_eq!(spawn(ErrorCode::Internal), Err(OciErrorCode::Internal));
+}
+
+/// SEC-5・OCI-2（#5494）: 範囲写像で user namespace の子に入れないとき（subid のファイルが無く写像を解決できない）、
+/// ホスト権限で展開し直さず `FAILED_PRECONDITION` で止まり、create を呼ばない。`unpack/` も子の中で消せないため
+/// セッションを閉じず、作りかけの `staging/<id>/unpack` をホスト権限で消さずに残す。木は公開されない。
+#[test]
+fn sec5_oci2_5494_range_mapped_extraction_never_falls_back_to_host() {
+    use fandhe_container_core::oci_runtime::SubordinateIdSource;
+    use fandhe_container_oci::layer::extract::{IdMap, IdRange};
+    let env = Env::new("userns-x");
+    let seeded = seed(&env.images, "p1");
+    let map = |host: u32| {
+        IdMap::new(vec![
+            IdRange {
+                container_id: 0,
+                host_id: host,
+                count: 1,
+            },
+            IdRange {
+                container_id: 1,
+                host_id: 100_000,
+                count: 65_536,
+            },
+        ])
+        .expect("map")
+    };
+    let options = extract_options_for(&ExtractIdentity::RootlessSubordinateIds {
+        uid: map(1000),
+        gid: map(1000),
+    });
+    let missing = env.base.0.join("no-subid");
+    let source = SubordinateIdSource::with_id_files(None, &missing, &missing).expect("source");
+    let bundle = env.base.bundle("b", "rootfs");
+    let err = run_overlay_create_with(
+        &env.images,
+        &manifest_of(&seeded),
+        &env.recorder,
+        &options,
+        Some(&source),
+        |_| panic!("create must not be called"),
+    )
+    .expect_err("no user namespace");
+    assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{err:?}");
+    assert_eq!(
+        err.message(),
+        "cannot extract image layers in a user namespace"
+    );
+    assert!(!tree(&env.images, &seeded).exists(), "nothing is published");
+    let staging: Vec<PathBuf> = std::fs::read_dir(env.images.root().join("staging"))
+        .expect("staging")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    assert_eq!(staging.len(), 1, "{staging:?}");
+    assert!(
+        staging[0].join("unpack/entry/rootfs").is_dir(),
+        "the partial tree is left for the next pull's recovery"
+    );
+    assert_eq!(std::fs::read_dir(&bundle).expect("read").count(), 1);
+}
+
+/// SEC-5（#5494）: 展開の子の値の写し方。成功は子の 0 だけで、1〜11 は oci の区分（往復で一致）、12 は `Internal`。
+/// 入れなかった（core の失敗）は固定文言で、期限切れ・内部以外は `FAILED_PRECONDITION`。
+#[test]
+fn sec5_5494_userns_extract_result_maps_child_codes() {
+    use fandhe_container_core::oci_runtime::UsernsChildCode;
+    let code = |r: Result<UsernsChildCode, TraitError>| {
+        userns_extract_result(r).map_err(|super::StepError(e)| e.code())
+    };
+    assert_eq!(code(Ok(userns_child::EXTRACTED)), Ok(()));
+    for (i, c) in userns_child::EXTRACT_FAILURES.iter().enumerate() {
+        let child = userns_child::extract_failure(*c);
+        assert_eq!(usize::from(child.get()), i + 1);
+        assert_eq!(
+            userns_extract_result(Ok(child)).map_err(|super::StepError(e)| e.code()),
+            Err(super::map_code(*c)),
+            "{c:?}"
+        );
+    }
+    let max = UsernsChildCode::new(UsernsChildCode::MAX).expect("max");
+    assert_eq!(code(Ok(max)), Err(ErrorCode::Internal));
+    for (from, want) in [
+        (ErrorCode::FailedPrecondition, ErrorCode::FailedPrecondition),
+        (ErrorCode::NotFound, ErrorCode::FailedPrecondition),
+        (ErrorCode::Timeout, ErrorCode::Timeout),
+        (ErrorCode::Internal, ErrorCode::Internal),
+    ] {
+        assert_eq!(code(Err(TraitError::new(from, "x"))), Err(want), "{from:?}");
+    }
 }

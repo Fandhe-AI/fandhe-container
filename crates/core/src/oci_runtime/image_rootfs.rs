@@ -781,7 +781,7 @@ impl UsernsChildCode {
 }
 
 /// 範囲写像の user namespace（コンテナ 0 → 実効 uid、1 以降 → subuid）の中で `child` を実行し、その結果を返す
-/// （core の外の利用者は CLI の回収だけなので doc(hidden)。SEC-5・OCI-7・REPAIR-5）。
+/// （core の外の利用者は CLI の回収と overlay の下位層の展開だけなので doc(hidden)。SEC-5・OCI-7・REPAIR-5）。
 ///
 /// - 前提: 呼び出しプロセスが単一スレッド（違えば fork せず `FailedPrecondition`）。`source` は
 ///   範囲写像（`RootlessSubordinateIds`）と解決済みの写像の入力元
@@ -789,6 +789,7 @@ impl UsernsChildCode {
 ///   スレッドを作らない・親と共有する stdout / stderr へ書かない・継承した fd のロックを外さない（親と共有）
 /// - 戻り値: 子の結果。userns に入れない・子の panic・写像を解決できないなら `FailedPrecondition` 等、期限切れは
 ///   `Timeout`（子は kill・回収済み）。どの失敗でも、ホスト権限での代わりの処理はしない
+/// - 期限: 親の待ち（userns のセットアップを含む）の上限は `deadline` だけで決まる
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn run_in_subordinate_userns_until(
@@ -2423,9 +2424,10 @@ mod imp {
         deadline: Instant,
         child: impl FnOnce() -> UsernsChildCode,
     ) -> Result<UsernsChildCode, TraitError> {
+        // 待ちの上限は呼び出し側の期限だけで決める（展開は削除より長い期限を渡す）。
         child_code_result(spawn_in_userns_until(
             source,
-            USERNS_REMOVE_BUDGET,
+            deadline.saturating_duration_since(Instant::now()),
             Some(deadline),
             || i32::from(child().get()),
         ))

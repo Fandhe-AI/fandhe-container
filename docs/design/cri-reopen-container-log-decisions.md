@@ -2,7 +2,7 @@
 
 CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFileSink::reopen`）を実装する PR [#4908](https://github.com/Fandhe-AI/fandhe-container/pull/4908)（#4652）のレビューで、「逆向き」（従うと別の欠陥を作る）・「設計の分かれ道」・「当たらない」と判断した点と、その理由を記録する（CRI-2・SUP-7・REPAIR-3・REPAIR-4・REPAIR-5・SEC-1・TASK-59・TASK-164・MS-4・MS-9）。経緯は [#4913](https://github.com/Fandhe-AI/fandhe-container/issues/4913) にある。
 
-- 本書の時点で #4908 は未マージ。関数名・試験名は #4908 の head（e4e64514）のもの。ただし D2〜D7 は、#4908 から分けた [#4945](https://github.com/Fandhe-AI/fandhe-container/pull/4945)（1/3）の head に合わせる
+- 本書の時点で #4908 は未マージ。関数名・試験名は #4908 の head（e4e64514）のもの。D1 は #5693 で今の main の挙動に合わせた。ただし D2〜D7 は、#4908 から分けた [#4945](https://github.com/Fandhe-AI/fandhe-container/pull/4945)（1/3）の head に合わせる
 - D1〜D6 は新しい判断を足さない。#4908 の各スレッドの返信と、利用者の判断（2026-11-21・2026-11-22・2026-11-24）を写したもの。D7 は #4945 のレビューで決めた
 
 ## cri-api の契約
@@ -11,12 +11,13 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 ## 判断
 
-### D1. 終了の観測後の待ちの間に確定する
+### D1. 終了の観測と開き直しの確定の競合
 
-- 現行: `mark_exited` は終了を観測すると、進行中の開き直しを最大 500 ms（`REOPEN_EXIT_WAIT`）待ってからスロットを `Exited` にする。待ちの間は `begin_reopen` が新しい開き直しを断り、すでに走っている開き直しは確定できる（`ReopenPermit::commit_unless`）
-- 理由: 待ちは進行中の開き直しを完了させるためにある。確定時に断ると待ちの意味が無くなり、作ったファイルの後始末（D2・下の窓）を通る回数が増える。確定して成功を返すことは上の cri-api の契約が許す
-- 固定する試験: `cri2_4652_reopen_permit_serializes_exit_transition`（待ちの間の commit が true）
-- 判断: 逆向き（[r4650242887](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650242887)・[r4650651609](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650651609)・[r4651469598](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4651469598)）、当たらない（[r4652660133](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652660133)・[r4653133984](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4653133984)）。r4653133984 は利用者の判断（2026-11-22）で直さずに resolve した。11-22 の最終巡にも同じ指摘が出ている
+- 現行（#4945 から）: `mark_exited` は進行中の開き直しを待たずにスロットを `Exited` にする。確定の関門（`ReopenPermit::commit`・`commit_unless`）はスロットのロックの下で、枠を取った世代がまだ `Active` かを確かめる。終了が確定より先なら確定を拒否し（確定の関数を呼ばない）、作ったファイルを D2 の後始末で元の名前から外して `FAILED_PRECONDITION`（`container is not running`）を返す。確定が終了より先なら成功し、終了は確定を取り消さない。どちらが先かはスロットのロックを取った順で決まる。終了の後の新しい開き直しは `begin_reopen` が `ContainerExited` で断る
+- 理由: 終了の後に確定して成功を返すことは上の cri-api の契約が許すが、拒否も許す。拒否するときは新しいファイルを残さない（D2）
+- 経緯: #4908 の head では、`mark_exited` が進行中の開き直しを最大 500 ms（`REOPEN_EXIT_WAIT`）待ってから `Exited` にし、待ちの間に走っている開き直しの確定を通していた（`commit_unless`）。待ちは進行中の開き直しを完了させるためで、確定時に断ると待ちの意味が無くなり、作ったファイルの後始末（D2・下の窓）を通る回数が増える、という理由だった。この形への指摘は逆向き（[r4650242887](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650242887)・[r4650651609](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650651609)・[r4651469598](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4651469598)）、当たらない（[r4652660133](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652660133)・[r4653133984](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4653133984)）と返した。r4653133984 は利用者の判断（2026-11-22）で直さずに resolve した。11-22 の最終巡にも同じ指摘が出ている
+- 挙動の変更: #4908 は 3 本に分けて出し直した。1/3 の [#4945](https://github.com/Fandhe-AI/fandhe-container/pull/4945)（2026-12-05 にマージ）で待ちを外し、`REOPEN_EXIT_WAIT` は main に一度も入っていない。#4908 は本体を入れずに閉じた（2026-12-05）。終了と確定の競合の結合試験は 2/3 の [#5222](https://github.com/Fandhe-AI/fandhe-container/pull/5222)（2026-12-07 にマージ）で足した。本項は #5693 で今の挙動に合わせた
+- 固定する試験: `cri2_4652_late_permit_is_refused_at_commit_after_exit`（枠を持ったまま終了遷移すると commit が false で、確定の関数を呼ばない）・`cri2_4652_reopen_permit_is_single_and_requires_active`（終了の後の `begin_reopen` が `ContainerExited`）。どちらも `crates/supervisor/src/control/target.rs`。`crates/supervisor/tests/control_reopen_log.rs` の `cri2_sup7_4652_exit_racing_reopen_commit`（終了が先なら拒否と後始末、確定が先なら成功）。#4908 の head の `cri2_4652_reopen_permit_serializes_exit_transition`（待ちの間の commit が true）は #4945 で置き換えた
 
 ### D2. 失敗時の後始末は、照合してから退避名へ移し、退避名で照合し直す
 

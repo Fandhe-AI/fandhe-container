@@ -136,7 +136,7 @@ use super::path_lookup::{self, CandidateKind};
 use super::path_masks;
 use super::pty::{self, ExecPtySender, WindowSize};
 use super::rlimits::apply_rlimits;
-use super::rootfs::PreparedRootfs;
+use super::rootfs::{PreparedRootfs, prepare_overlay_rootfs};
 use super::sealed_copy::{SealPolicy, check_not_on_noexec_mount, seal_entrypoint_copy};
 use super::seccomp_listener::wait_readable;
 use super::stages::{LaunchNotReady, LaunchReady};
@@ -2959,10 +2959,12 @@ trait PrePivotOps {
         binds: Option<&BindMountSet>,
         joined_pid_ns: Option<crate::exec::PidNsIdentity>,
     ) -> Result<Self::Isolation, ExecError>;
+    /// `overlay` は `mount_overlay` が載せたもの（overlay の無い rootfs は `None`）。
     fn prepare_rootfs(
         &self,
         isolation: &Self::Isolation,
         rootfs: &Path,
+        overlay: Option<&MountedOverlay>,
     ) -> Result<Self::Prepared, ExecError>;
     fn verify_pinned(
         &self,
@@ -3172,8 +3174,12 @@ impl PrePivotOps for RealPrePivotOps {
         &self,
         isolation: &MountIsolation,
         rootfs: &Path,
+        overlay: Option<&MountedOverlay>,
     ) -> Result<PreparedRootfs, ExecError> {
-        prepare_rootfs(isolation, rootfs)
+        match overlay {
+            Some(overlay) => prepare_overlay_rootfs(isolation, rootfs, overlay),
+            None => prepare_rootfs(isolation, rootfs),
+        }
     }
 
     fn verify_pinned(
@@ -3648,7 +3654,7 @@ fn run_pre_pivot_with_console<O: PrePivotOps>(
         None => None,
     };
     let prepared = ops
-        .prepare_rootfs(&isolation, rootfs)
+        .prepare_rootfs(&isolation, rootfs, overlay_top.as_ref())
         .map_err(StepError::at(S::PrepareRootfs))?;
     let mut devices = None;
     let mut sysfs = None;
@@ -7972,6 +7978,8 @@ mod tests {
         static SYSFS_PROOF_SEEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// `verify_pinned` 段が受けた基準の fd の `(st_dev, st_ino)`（#5395）。
         static VERIFY_PINNED_SEEN: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+        /// `prepare_rootfs` 段が載せた overlay を受けたか（#5468）。
+        static PREPARE_ROOTFS_OVERLAY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// `mount_binds` 段が overlay の基準を受けたか（#5395）。
         static MOUNT_BINDS_OVERLAY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// `console` 段が受けた `owner`(#4071)。
@@ -8001,7 +8009,13 @@ mod tests {
         ) -> Result<(), ExecError> {
             self.step("establish")
         }
-        fn prepare_rootfs(&self, _: &(), _: &Path) -> Result<(), ExecError> {
+        fn prepare_rootfs(
+            &self,
+            _: &(),
+            _: &Path,
+            overlay: Option<&MountedOverlay>,
+        ) -> Result<(), ExecError> {
+            PREPARE_ROOTFS_OVERLAY.set(Some(overlay.is_some()));
             self.step("prepare_rootfs")
         }
         fn verify_pinned(&self, _: &(), pinned: BorrowedFd<'_>) -> Result<(), ExecError> {
@@ -8249,6 +8263,7 @@ mod tests {
         );
         let _ = take_calls();
         MOUNT_BINDS_OVERLAY.set(None);
+        PREPARE_ROOTFS_OVERLAY.set(None);
         let hook = RecordingHook(None);
         run_pre_pivot(
             &RecordingOps { fail_at: None },
@@ -8297,6 +8312,8 @@ mod tests {
         );
         // overlay でなければ bind の段は rootfs の積み方を照合しない。
         assert_eq!(MOUNT_BINDS_OVERLAY.get(), Some(false));
+        // 合成ビューの走査を省く入口も通らない（CORE-1・#5468）。
+        assert_eq!(PREPARE_ROOTFS_OVERLAY.get(), Some(false));
     }
 
     /// 段の順序の試験用の hook。呼ばれたら rootfs つきで記録し、`Some(code)` ならその分類で失敗する。
@@ -8449,6 +8466,7 @@ mod tests {
         let _ = take_calls();
         VERIFY_PINNED_SEEN.set(None);
         MOUNT_BINDS_OVERLAY.set(None);
+        PREPARE_ROOTFS_OVERLAY.set(None);
         run_pre_pivot(
             &RecordingOps { fail_at: None },
             Path::new("/rootfs"),
@@ -8468,6 +8486,7 @@ mod tests {
         assert_eq!(VERIFY_PINNED_SEEN.get(), Some(test_identity(dev.as_fd())));
         // bind の段は top と覆われた宛先を受け取る。
         assert_eq!(MOUNT_BINDS_OVERLAY.get(), Some(true));
+        assert_eq!(PREPARE_ROOTFS_OVERLAY.get(), Some(true));
 
         let err = run_pre_pivot(
             &RecordingOps { fail_at: None },

@@ -14,7 +14,7 @@
 //!
 //! # 契約
 //!
-//! - **順序は型で強制する**: [`PreparedRootfs`] は [`prepare_rootfs`] だけが作り、[`pivot_root`] だけが（消費して）受け取る。
+//! - **順序は型で強制する**: [`PreparedRootfs`] は [`prepare_rootfs`] と `prepare_overlay_rootfs` だけが作り、[`pivot_root`] だけが（消費して）受け取る。
 //!   `/proc` は pivot **前**に rootfs 配下へマウントする。rootless（非 init user namespace 所有の mount namespace）では、同じ mount
 //!   namespace に完全に見える procfs が既にあるときだけ新規 procfs のマウントが許され（カーネルの
 //!   `mnt_already_visible`）、旧 root を切り離した後には候補が無いため、pivot 後のマウントには頼れない。後段の
@@ -30,7 +30,8 @@
 //!   mount が pivot 後も到達可能になるのを防ぐ）。`/proc` は検査後に自分でマウントする
 //! - **外部 inode へのハードリンクは拒否する**: rootfs 内の非ディレクトリが rootfs の外にもリンクを持つ（`st_nlink` が
 //!   rootfs 内のリンク数を超える）と、pivot 後の書き込みで外部ファイルが変わる。bind 前に走査し
-//!   `ViolationReason::RootfsHasExternalHardlink` で拒否する
+//!   `ViolationReason::RootfsHasExternalHardlink` で拒否する。overlay の rootfs は合成ビューのリンク数が実体と合わないため、
+//!   `mount_overlay_rootfs` が載せる前に lower と upper の実体を走査し、ここでは載せた top と一致したときだけ省く（OCI-2・#5468）
 //! - **自己 bind のマウントは常に `nodev`（SEC-1・CORE-1・TASK-27.3）**: 初回の `MS_BIND` はフラグを無視するため、
 //!   イメージが `/dev` 以外に同梱したデバイスノードが開けてしまう。そこで bind 後に開き直した mount top の fd へ
 //!   `mount_setattr(2)`（`sys::set_mount_nodev`。Linux 5.12 以降。`ENOSYS` は `Unimplemented` で拒否し `mount(2)` へ縮退しない）で
@@ -70,6 +71,7 @@ use std::path::{Component, Path};
 use crate::sys::{self, SysError};
 use crate::traits::types::ErrorCode;
 
+use super::overlay_rootfs::MountedOverlay;
 use super::{
     ExecError, IsolationStage, MountIsolation, ViolationReason, fd_mount_id, fd_still_at,
     mount_is_shared, mount_proc_at_dir, open_error, pin_rootfs, read_thread_mountinfo,
@@ -136,7 +138,20 @@ pub fn prepare_rootfs(
     rootfs: &Path,
 ) -> Result<PreparedRootfs, ExecError> {
     isolation.verify_caller(IsolationStage::PrepareRootfs)?;
-    prepare_rootfs_verified(rootfs)
+    prepare_rootfs_verified(rootfs, None)
+}
+
+/// overlay を載せた rootfs を [`prepare_rootfs`] と同じ手順で pivot 可能にする（OCI-2・CORE-1・#5468）。
+///
+/// - 前提: `overlay` は同じスレッドで `mount_overlay_rootfs` が `rootfs` へ載せたもの（層のハードリンクは走査済み）
+/// - 開き直した rootfs が `overlay` の top と同じマウント・同じ実体のときだけ、合成ビューのハードリンクの走査を省く
+pub(super) fn prepare_overlay_rootfs(
+    isolation: &MountIsolation,
+    rootfs: &Path,
+    overlay: &MountedOverlay,
+) -> Result<PreparedRootfs, ExecError> {
+    isolation.verify_caller(IsolationStage::PrepareRootfs)?;
+    prepare_rootfs_verified(rootfs, Some(overlay))
 }
 
 /// rootfs の mount top が `nodev` であることの事後検証（純関数。fail-closed）。`ST_VALID` が無い値は信用しない。
@@ -170,7 +185,10 @@ pub(super) fn check_pinned_rootfs_place(dir: &OwnedFd, rootfs: &Path) -> Result<
 
 /// [`prepare_rootfs`] の証跡検証後の本体。単体テストは証跡を偽造せずに直接呼ぶ
 /// （`mount(2)` は `cfg(test)` では dry-run）。
-fn prepare_rootfs_verified(rootfs: &Path) -> Result<PreparedRootfs, ExecError> {
+fn prepare_rootfs_verified(
+    rootfs: &Path,
+    overlay: Option<&MountedOverlay>,
+) -> Result<PreparedRootfs, ExecError> {
     const STAGE: IsolationStage = IsolationStage::PrepareRootfs;
     let violation = |r: ViolationReason| ExecError::from_violation_at(r, Some(rootfs), STAGE);
     validate_rootfs_path(rootfs)?;
@@ -184,7 +202,15 @@ fn prepare_rootfs_verified(rootfs: &Path) -> Result<PreparedRootfs, ExecError> {
 
     let c_target = fd_path(&pinned.dir)?;
     // bind の前（副作用なし）に、rootfs の外へ inode を共有するハードリンクが無いことを確認する。
-    check_no_external_hardlinks(Path::new(OsStr::from_bytes(c_target.as_bytes())), rootfs)?;
+    // 省くのは層を走査済みの overlay の top だけ。FS の種類では決めない（ホストの FS が overlayfs の通常の
+    // rootfs は走査が要る）。
+    let layers_scanned = match overlay {
+        Some(o) => o.is_top(&pinned.dir)?,
+        None => false,
+    };
+    if !layers_scanned {
+        check_no_external_hardlinks(&pinned.dir, rootfs, false)?;
+    }
     bind_syscall(&c_target).map_err(|e| ExecError::from_sys(e, STAGE, "mount(MS_BIND)"))?;
 
     // 保持した親 fd から同じ名前で開き直す。通常要素の lookup はマウントを越えて新しい mount
@@ -363,10 +389,18 @@ const HARDLINK_SCAN_MAX_ENTRIES: usize = 4_000_000;
 /// の inode ごとに rootfs 内で見つかったリンク数を数え、`st_nlink` に満たなければ外部にもリンクが
 /// あるとみなして拒否する。rootfs 内で完結するリンク（レイヤ展開由来）は許可する。別デバイスの
 /// ディレクトリ（既存サブマウント）へは降りない（bind が複製した場合は別途拒否する）。エントリ数が
-/// 上限を超える・読み取れない場合も fail-closed で拒否する。`root` は固定した rootfs fd の
-/// `/proc/thread-self/fd/N`（パス文字列を再解決しない）。
-fn check_no_external_hardlinks(root: &Path, rootfs: &Path) -> Result<(), ExecError> {
+/// 上限を超える・読み取れない場合も fail-closed で拒否する。`root` は固定した走査の起点の fd
+/// （`/proc/thread-self/fd/N` で辿り、パス文字列を再解決しない）。
+///
+/// `skip_whiteouts` は overlay の upper だけで真にする。カーネルは whiteout（文字デバイス 0:0）どうしと
+/// work の 1 本をハードリンクで共有するため、数えると削除のある upper を必ず拒む。whiteout は開けず書けない。
+pub(super) fn check_no_external_hardlinks(
+    root: &OwnedFd,
+    rootfs: &Path,
+    skip_whiteouts: bool,
+) -> Result<(), ExecError> {
     use std::collections::HashMap;
+    use std::os::unix::fs::FileTypeExt as _;
     const STAGE: IsolationStage = IsolationStage::PrepareRootfs;
     let reject = || {
         ExecError::from_violation_at(
@@ -376,6 +410,8 @@ fn check_no_external_hardlinks(root: &Path, rootfs: &Path) -> Result<(), ExecErr
         )
     };
     let io_err = |e: std::io::Error| ExecError::from_io(&e, STAGE, "scan(rootfs hardlinks)");
+    let root = fd_path(root)?;
+    let root = Path::new(OsStr::from_bytes(root.as_bytes()));
     let root_dev = std::fs::metadata(root).map_err(io_err)?.dev();
     let mut seen: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
     let mut stack = vec![root.to_path_buf()];
@@ -396,6 +432,8 @@ fn check_no_external_hardlinks(root: &Path, rootfs: &Path) -> Result<(), ExecErr
                 if meta.dev() == root_dev {
                     stack.push(entry.path());
                 }
+            } else if skip_whiteouts && meta.file_type().is_char_device() && meta.rdev() == 0 {
+                continue;
             } else if meta.nlink() > 1 {
                 let slot = seen
                     .entry((meta.dev(), meta.ino()))
@@ -672,7 +710,7 @@ mod tests {
     /// ガードの drop で戻すため、中で panic しても後続テストへ残らない（REPAIR-12）。
     /// 同じ理由で、呼び出し前に [`DRY_RUN_NODEV_FAIL`] へ注入した失敗も戻ってから返る。
     fn prepare_with_shared(rootfs: &Path, shared: bool) -> Result<PreparedRootfs, ExecError> {
-        with_dry_run_overrides(shared, || prepare_rootfs_verified(rootfs))
+        with_dry_run_overrides(shared, || prepare_rootfs_verified(rootfs, None))
     }
 
     /// shared の判定を `shared` に固定して `f` を呼び、戻る（panic で巻き戻る場合も含む）ときに
@@ -780,7 +818,7 @@ mod tests {
             ("/tmp/a/../b", "path_parent_component", "/tmp/a/../b"),
         ];
         for (path, reason, subject) in cases {
-            let err = prepare_rootfs_verified(Path::new(path)).unwrap_err();
+            let err = prepare_rootfs_verified(Path::new(path), None).unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidArgument, "{reason}");
             assert_eq!(err.stage, IsolationStage::PrepareRootfs, "{reason}");
             assert_eq!(
@@ -790,7 +828,7 @@ mod tests {
             );
         }
         for path in ["/", "/.", "//"] {
-            let err = prepare_rootfs_verified(Path::new(path)).unwrap_err();
+            let err = prepare_rootfs_verified(Path::new(path), None).unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidArgument, "{path}");
             assert_eq!(err.stage, IsolationStage::PrepareRootfs, "{path}");
             assert_eq!(err.message, "rootfs must not be the host root '/'");
@@ -835,7 +873,7 @@ mod tests {
             (d.clone(), "rootfs_missing", s(&d)),
         ];
         for (rootfs, reason, subject) in cases {
-            let err = prepare_rootfs_verified(&rootfs).unwrap_err();
+            let err = prepare_rootfs_verified(&rootfs, None).unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidArgument, "{reason}");
             assert_eq!(err.stage, IsolationStage::PrepareRootfs, "{reason}");
             assert_eq!(
@@ -1171,22 +1209,50 @@ mod tests {
         std::fs::write(root.join("etc/a"), b"x").unwrap();
         std::fs::hard_link(root.join("etc/a"), root.join("etc/b")).unwrap();
         // rootfs 内で完結するリンクは許可。
-        assert!(check_no_external_hardlinks(&root, &root).is_ok());
+        let dir = pin_rootfs(&root).unwrap().dir;
+        check_no_external_hardlinks(&dir, &root, false).unwrap();
         // 外部ファイルへのハードリンクを rootfs に置く。
         std::fs::write(&outside, b"secret").unwrap();
         std::fs::hard_link(&outside, root.join("etc/leak")).unwrap();
-        let err = check_no_external_hardlinks(&root, &root).unwrap_err();
-        assert_eq!(err.stage, IsolationStage::PrepareRootfs);
-        assert_eq!(err.code, ErrorCode::FailedPrecondition);
-        assert_eq!(
-            violation_of(&err),
-            (
-                "rootfs_pivot",
-                "rootfs_has_external_hardlink",
-                "CORE-1",
-                Some(root.to_str().unwrap().to_string())
-            )
-        );
+        // whiteout を除く upper の走査でも、通常のファイルの外部リンクは拒否する。
+        for skip_whiteouts in [false, true] {
+            let err = check_no_external_hardlinks(&dir, &root, skip_whiteouts).unwrap_err();
+            assert_eq!(err.stage, IsolationStage::PrepareRootfs);
+            assert_eq!(err.code, ErrorCode::FailedPrecondition);
+            assert_eq!(
+                violation_of(&err),
+                (
+                    "rootfs_pivot",
+                    "rootfs_has_external_hardlink",
+                    "CORE-1",
+                    Some(root.to_str().unwrap().to_string())
+                )
+            );
+        }
+    }
+
+    /// CORE-1・OCI-2（#5468）: 合成ビューの走査を省くのは、開き直した rootfs が載せた overlay の top と
+    /// 同じときだけ。違う実体を渡されたら通常の rootfs と同じく走査して拒否する。
+    #[test]
+    fn core1_5468_hardlink_scan_is_skipped_only_for_the_mounted_overlay_top() {
+        let t = Tmp::new("overlay-top");
+        let (root, other) = (t.0.join("root"), t.0.join("other"));
+        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(t.0.join("outside"), b"x").unwrap();
+        std::fs::hard_link(t.0.join("outside"), root.join("leak")).unwrap();
+        let overlay = |top: &Path| MountedOverlay {
+            top: pin_rootfs(top).unwrap().dir,
+            covered: pin_rootfs(&other).unwrap().dir,
+        };
+        let prepare = |top: &Path| {
+            with_dry_run_overrides(false, || {
+                prepare_rootfs_verified(&root, Some(&overlay(top)))
+            })
+        };
+        drop(prepare(&root).expect("the top of the mounted overlay"));
+        let err = prepare(&other).unwrap_err();
+        assert_eq!(violation_of(&err).1, "rootfs_has_external_hardlink");
     }
 
     /// CORE-1: 新 root の直下に既存マウントが複製されていれば拒否し、無ければ通す。

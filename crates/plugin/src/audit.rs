@@ -135,7 +135,33 @@ struct EventLine<'a> {
     truncated: bool,
 }
 
-impl PeerAuthRejection<'_> {
+impl<'a> PeerAuthRejection<'a> {
+    /// pid・バックオフの任意項目を `None` にしたイベントを作る。
+    ///
+    /// `#[non_exhaustive]` のため crate の外（結合試験など）から作る口。任意項目は
+    /// 公開フィールドへ後から代入する。
+    pub fn new(
+        op: PeerAuthOp,
+        reason: PeerAuthRejectReason,
+        code: PluginErrorCode,
+        expected_uid: u32,
+        peer_uid: Option<u32>,
+        socket_path: &'a Path,
+    ) -> Self {
+        Self {
+            op,
+            reason,
+            code,
+            expected_uid,
+            peer_uid,
+            expected_pid: None,
+            peer_pid: None,
+            consecutive_rejections: None,
+            backoff_ms: None,
+            socket_path,
+        }
+    }
+
     /// 1 行の JSON（改行を含まない）へ符号化する。キー順は固定。
     ///
     /// socket パスは untrusted（connect はパスを呼び出し側が指定する）なため serde_json で

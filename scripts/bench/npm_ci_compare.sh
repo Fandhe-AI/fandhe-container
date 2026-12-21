@@ -18,7 +18,7 @@
 #   CPU は採取の初回からの増分で、最後の採取の後に終わったプロセスの分は数えない
 # - 期限（DEADLINE 秒）を超えたものは止まった件数に数え、表と JSON を出して 1。非 0 の終了・start と state の失敗・
 #   10 件そろわないときは表を出さずに 1（0 件で緑にしない）
-# - 前提は fio_bind_compare.sh と同じ（加えて node・npm）。欠ければ 3。AppArmor の緩和は呼び出し側
+# - 前提は fio_bind_compare.sh と同じ（加えて node・npm・ps）。欠ければ 3。AppArmor の緩和は呼び出し側
 # - Docker の版（docker_latest.sh versions。Engine・containerd・runc・storage driver）を表と JSON に出す。取れなければ 3
 # 使い方: npm_ci_compare.sh <cli-dir> <work-dir>（存在しない絶対パス） <out-dir>（result.json・summary.md）
 # 内部用: npm_ci_compare.sh --fandhe-all <work-dir> <回> <copy|overlay>（委譲スコープの中で 10 件を測る）
@@ -139,12 +139,14 @@ sampler_stop() {
 }
 # sampler_reap: 異常終了の後始末で、停止の印を置いた後に採取役の終了を CLI_TIMEOUT 秒まで待つ（常に 0）。
 # 終わらなければ印 sampler.kept を置き、main_cleanup が <work-dir> を残す。採取役は root で動き、
-# 呼び出し元の権限では signal を送れないため止めに行かず、root 側の timeout に任せる
+# 呼び出し元の権限では signal を送れないため止めに行かず、root 側の timeout に任せる。
+# 生死は ps -p の状態で見る（root の子は kill -0 が EPERM で生きて見え、trap で中断した wait の子は消えた後も
+# ジョブの一覧に Running と残りうる）。ゾンビ（Z）は終わった扱いで、刈り取るまで pid は再利用されない。
+# 刈り取り後に pid が再利用されれば生きている側に倒れ、期限まで待って残す
 sampler_reap() {
   local end=$((SECONDS + CLI_TIMEOUT))
   [ -n "${sampler_pid}" ] || return 0
-  # 相手が root だと kill -0 は生きていても失敗するため、ジョブの一覧で見る
-  while jobs -rp | grep -x "${sampler_pid}" >/dev/null; do
+  while case "$(ps -o stat= -p "${sampler_pid}" 2>/dev/null)" in "" | Z*) false ;; esac; do
     [ "${SECONDS}" -le "${end}" ] || { : >"${work}/sampler.kept"; return 0; }
     sleep 0.05
   done
@@ -322,7 +324,7 @@ SBIN="${NPM_CI_COMPARE_SBIN_DIR:-/usr/bin}"
 ETC="${NPM_CI_COMPARE_ETC_DIR:-/etc}"
 [ "$(uname -s)" = Linux ] || die precondition "Linux is required" 3
 [ "$(id -u)" != 0 ] || die precondition "must run as non-root" 3
-for c in node npm jq docker ldd timeout systemd-run systemctl python3; do
+for c in node npm jq docker ldd timeout systemd-run systemctl python3 ps; do
   command -v "${c}" >/dev/null 2>&1 || die precondition "${c} is required" 3
 done
 # rootless の ID の写し方（supervisor の id_model と同じ表）・委譲スコープ・Landlock の前提。subuid・subgid の両方に

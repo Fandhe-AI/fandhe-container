@@ -10,8 +10,6 @@
 //!   手順は `docs/setup/rootfs-reclaim-recovery.md`
 //! - 失敗・busy: oci が `reclaim/` に残し、次の回収が拾う。ここでは 1 行のログに出すだけで、呼び出し元の結果は変えない。
 //!   `RemoveImage` の後の回だけは busy なら間を置いて 1 回やり直す（`reclaim_retrying_busy`）
-//! - 範囲: `RemoveImage` は oci の在庫の manifest をまだ外さない（#5424）。今消えるのは、在庫に参照の無い孤児と、
-//!   CLI の `image rm`・`image prune` で manifest が外れた木だけ
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};

@@ -13,13 +13,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fandhe_container_core::state_store::CRI_IMAGE_STORE_SUBDIR;
+use fandhe_container_cri::image_pull::{ImagePuller, PullError, PullRequest, PulledImage};
 use fandhe_container_cri::image_service::{CriImageService, ImageRecord, ImageStore as _};
 use fandhe_container_cri::runtime::v1::{self, image_service_server::ImageService as _};
 use fandhe_container_oci::image_management::{
     ContainerRefId, ImageStore as OciStore, ImageTagSource, ManifestComposition, TagKey,
 };
 use fandhe_container_oci::layer::extract::ExtractOptions;
-use fandhe_container_oci::reference::{Digest, RegistryHost, Repository, Tag};
+use fandhe_container_oci::reference::{
+    Digest, ImageReference, Reference, RegistryHost, Repository, Tag,
+};
 use fandhe_container_plugin_cri::adapter::production_image_store_in;
 use fandhe_container_plugin_cri::image_inventory::PersistentImageStore;
 use tonic::Request;
@@ -31,6 +34,10 @@ const CRI_ID: &str = "sha256:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c
 const CRI_MANIFEST: &str =
     "sha256:a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3";
 const IMAGE: &str = "docker.io/library/busybox:1.36";
+/// `RemoveImage` で外す側の manifest と config（`IMAGE` のタグが指す。コンテナ参照なし）。
+const GONE_MANIFEST: &str =
+    "sha256:a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4";
+const GONE: &str = "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4";
 
 /// 回収のスレッドを待つ上限（届かなければ回数が合わずに落ちる）。
 const WAIT: Duration = Duration::from_secs(30);
@@ -279,4 +286,206 @@ async fn oci7_repair5_5424_busy_reclaim_after_remove_image_retries_in_worker() {
     assert_eq!(pauses.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(!root.join("rootfs").join("sha256").join(ORPHAN).exists());
     assert!(remains(&root, LIVE));
+}
+
+fn tag_key(s: &str) -> TagKey {
+    let r = ImageReference::parse(s).expect("parse");
+    let Reference::Tag(t) = r.reference() else {
+        panic!("not a tag");
+    };
+    TagKey::new(r.registry().clone(), r.repository().clone(), t.clone())
+}
+
+/// `seed` に、config が `config` の manifest `GONE_MANIFEST` と `GONE` の木を足し、`tags` を付ける。
+fn seed_gone(images_root: &Path, config: &str, tags: &[&str]) {
+    seed(images_root);
+    let oci = OciStore::open(images_root).expect("open oci");
+    let manifest = Digest::parse(GONE_MANIFEST).expect("manifest");
+    let comp = ManifestComposition::new(Digest::parse(config).expect("config"), vec![]);
+    // 登録とタグ付けを同じ排他区間で行う（`tag_image` が manifest ごと保存する）。
+    let mut guard = oci.lock().expect("lock");
+    guard
+        .register_manifest(manifest.clone(), comp.expect("comp"))
+        .expect("register manifest");
+    for t in tags {
+        guard
+            .tag_image(&ImageTagSource::Manifest(manifest.clone()), tag_key(t))
+            .expect("tag");
+    }
+    if tags.is_empty() {
+        // タグの無い manifest を保存させる: 仮のタグで保存し、そのタグを `seed` の manifest へ付け替える。
+        let seed = ImageTagSource::Manifest(Digest::parse(MANIFEST).expect("seed"));
+        for source in [ImageTagSource::Manifest(manifest.clone()), seed] {
+            guard.tag_image(&source, tag_key(MOVED_TAG)).expect("tag");
+        }
+    }
+    drop(guard);
+    std::fs::create_dir_all(tree(images_root, GONE)).expect("tree");
+    std::fs::write(tree(images_root, GONE).join("f"), b"x").expect("file");
+}
+
+/// `seed_gone` の在庫に `id` の記録（タグ `tags`・digest `digests`）を入れ、`IMAGE` を `RemoveImage` して回収を待つ。
+/// 戻り値は在庫に残ったタグ（文字列の昇順）と、`GONE_MANIFEST` が在庫に残るか。
+async fn remove_gone(
+    tag: &str,
+    config: &str,
+    oci_tags: &[&str],
+    record: (Vec<String>, Vec<String>),
+) -> (Tmp, PathBuf, Vec<String>, bool) {
+    let t = tmp(tag);
+    let root = t.0.join("images");
+    seed_gone(&root, config, oci_tags);
+    let store = Arc::new(
+        PersistentImageStore::open(&root)
+            .expect("open")
+            .with_rootfs_reclaim(resolved()),
+    );
+    let id = format!("sha256:{GONE}");
+    store
+        .upsert(ImageRecord::new(&id, record.0, record.1, 4096).expect("record"))
+        .expect("upsert");
+    let svc = CriImageService::with_store(Arc::clone(&store) as _);
+    remove_image(&svc, &id).await.expect("remove image");
+    assert_eq!(store.wait_rootfs_reclaim_idle(WAIT), 1);
+    let oci = OciStore::open(&root).expect("open oci");
+    let guard = oci.lock().expect("lock");
+    let mut tags: Vec<String> = guard.tags().map(|(k, _)| k.to_string()).collect();
+    tags.sort();
+    let kept = guard
+        .composition(&Digest::parse(GONE_MANIFEST).expect("d"))
+        .is_some();
+    drop(guard);
+    (t, root, tags, kept)
+}
+
+const SEED_TAG: &str = "registry.example/lib/app:seed";
+/// タグの無い manifest を作るために `seed` の manifest へ付け替える仮のタグ。
+const MOVED_TAG: &str = "registry.example/lib/app:moved";
+
+/// OCI-7・CRI-2（#5424）: `RemoveImage` は在庫の対応するタグと参照の無くなった manifest も外し、その木が回収で消える。
+/// コンテナ参照のある manifest・その木は残る。
+#[tokio::test]
+async fn oci7_cri2_5424_remove_image_untags_inventory_and_reclaims_tree() {
+    let config = format!("sha256:{GONE}");
+    let (_t, root, tags, kept) = remove_gone(
+        "untag-tag",
+        &config,
+        &[IMAGE],
+        (vec![IMAGE.to_owned()], vec![]),
+    )
+    .await;
+    assert_eq!(tags, vec![SEED_TAG.to_owned()]);
+    assert!(!kept);
+    assert!(!root.join("rootfs").join("sha256").join(GONE).exists());
+    assert!(remains(&root, LIVE));
+}
+
+/// OCI-7・CRI-2（#5424）: タグの無い（digest で pull した）記録は、digest の指す manifest を外す。
+#[tokio::test]
+async fn oci7_cri2_5424_digest_only_record_removes_untagged_manifest() {
+    let config = format!("sha256:{GONE}");
+    let digest = format!("docker.io/library/busybox@{GONE_MANIFEST}");
+    let (_t, root, tags, kept) =
+        remove_gone("untag-digest", &config, &[], (vec![], vec![digest])).await;
+    assert_eq!(tags, vec![MOVED_TAG.to_owned(), SEED_TAG.to_owned()]);
+    assert!(!kept);
+    assert!(!root.join("rootfs").join("sha256").join(GONE).exists());
+}
+
+/// OCI-7・CRI-2（#5424）: 記録に無いタグ（CLI の `image tag` など）が残る manifest は、記録のタグだけ外して木も残す。
+#[tokio::test]
+async fn oci7_cri2_5424_other_tag_keeps_manifest_and_tree() {
+    let config = format!("sha256:{GONE}");
+    let other = "registry.example/lib/other:keep";
+    let digest = format!("docker.io/library/busybox@{GONE_MANIFEST}");
+    let record = (vec![IMAGE.to_owned()], vec![digest]);
+    let (_t, root, tags, kept) = remove_gone("untag-other", &config, &[IMAGE, other], record).await;
+    assert_eq!(tags, vec![SEED_TAG.to_owned(), other.to_owned()]);
+    assert!(kept);
+    assert!(remains(&root, GONE));
+}
+
+/// OCI-7・CRI-2（#5424）: 記録のタグが在庫で別の image（config）を指していれば、そのタグも manifest も外さない。
+#[tokio::test]
+async fn oci7_cri2_5424_tag_of_other_image_is_kept() {
+    let other_config = format!("sha256:{ORPHAN}");
+    let (_t, root, tags, kept) = remove_gone(
+        "untag-foreign",
+        &other_config,
+        &[IMAGE],
+        (vec![IMAGE.to_owned()], vec![]),
+    )
+    .await;
+    assert_eq!(tags, vec![tag_key(IMAGE).to_string(), SEED_TAG.to_owned()]);
+    assert!(kept);
+    assert!(remains(&root, ORPHAN));
+}
+
+/// 在庫に載せ済みの `GONE_MANIFEST` を publish 済みとして合図し、解放まで待ってから `IMAGE` の pull の結果を返す。
+struct PublishedThenWait {
+    published: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ImagePuller for PublishedThenWait {
+    fn pull(&self, _request: &PullRequest) -> Result<PulledImage, PullError> {
+        let _ = self.published.lock().expect("lock").send(());
+        let _ = self.release.lock().expect("lock").recv_timeout(WAIT);
+        Ok(PulledImage {
+            id: format!("sha256:{GONE}"),
+            repo_tags: vec![IMAGE.to_owned()],
+            repo_digests: vec![],
+            size: 4096,
+        })
+    }
+}
+
+/// OCI-7・CRI-2（#5424）: `PullImage` の publish と `upsert` の間に `RemoveImage` が在庫まで外すと、`upsert` は同じ
+/// `@lock` の区間で manifest が無いのを見て書かない（記録だけが戻って中身の無いイメージに見えない）。
+#[tokio::test]
+async fn oci7_cri2_5424_upsert_after_remove_image_sees_untagged_inventory() {
+    let t = tmp("reclaim-order");
+    let root = t.0.join("images");
+    seed_gone(&root, &format!("sha256:{GONE}"), &[IMAGE]);
+    let store = PersistentImageStore::open(&root).expect("open");
+    let store = Arc::new(store.with_published_check());
+    let (published_tx, published_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let puller = PublishedThenWait {
+        published: Mutex::new(published_tx),
+        release: Mutex::new(release_rx),
+    };
+    let svc = Arc::new(service(&store, &format!("sha256:{GONE}")).with_puller(Arc::new(puller)));
+    let spec = || {
+        Some(v1::ImageSpec {
+            image: IMAGE.to_owned(),
+            ..Default::default()
+        })
+    };
+    let pull = {
+        let svc = Arc::clone(&svc);
+        let req = v1::PullImageRequest {
+            image: spec(),
+            ..Default::default()
+        };
+        tokio::spawn(async move { svc.pull_image(Request::new(req)).await })
+    };
+    tokio::task::spawn_blocking(move || published_rx.recv_timeout(WAIT))
+        .await
+        .expect("join")
+        .expect("published");
+    remove_image(&svc, IMAGE).await.expect("remove image");
+    release_tx.send(()).expect("release");
+    let err = pull
+        .await
+        .expect("join")
+        .expect_err("upsert must see the removal");
+    assert_eq!(err.code(), tonic::Code::Internal);
+    let req = v1::ImageStatusRequest {
+        image: spec(),
+        ..Default::default()
+    };
+    let status = svc.image_status(Request::new(req)).await.expect("status");
+    assert_eq!(status.into_inner().image, None);
+    assert_eq!(store.list().expect("list"), vec![]);
 }

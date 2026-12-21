@@ -829,14 +829,17 @@ pub(super) fn run_image(global: &GlobalArgs, args: &ImageArgs, stdout: &mut dyn 
                 Err(e) => return e,
             };
             match open_image_store_recorded(&image_root, rec) {
-                Ok(store) => run_image_rm_recorded(
+                Ok(store) => reclaim_on_success(
                     &store,
-                    &CliOciRecorder::new(Arc::clone(rec)),
-                    &target,
-                    a.force,
-                    &|| stopped_snapshot(global),
-                    &|candidates| reconcile_for_image_rm(global, &store, candidates),
-                    stdout,
+                    run_image_rm_recorded(
+                        &store,
+                        &CliOciRecorder::new(Arc::clone(rec)),
+                        &target,
+                        a.force,
+                        &|| stopped_snapshot(global),
+                        &|candidates| reconcile_for_image_rm(global, &store, candidates),
+                        stdout,
+                    ),
                 ),
                 Err(e) => e,
             }
@@ -857,16 +860,28 @@ pub(super) fn run_image(global: &GlobalArgs, args: &ImageArgs, stdout: &mut dyn 
         }),
         ImageArgs::Prune(_) => with_ops("image_prune", |rec| {
             match open_image_store_recorded(&image_root, rec) {
-                Ok(store) => run_image_prune_reclaiming(
+                Ok(store) => reclaim_on_success(
                     &store,
-                    &CliOciRecorder::new(Arc::clone(rec)),
-                    &|candidates| reconcile_for_image_gc(global, &store, candidates),
-                    stdout,
+                    run_image_prune_reclaiming(
+                        &store,
+                        &CliOciRecorder::new(Arc::clone(rec)),
+                        &|candidates| reconcile_for_image_gc(global, &store, candidates),
+                        stdout,
+                    ),
                 ),
                 Err(e) => e,
             }
         }),
     }
+}
+
+/// `image rm`・`image prune` が成功したら（ストアのガードを手放した後に）参照の無い展開済み rootfs を回収する。
+/// 終了コードは `exit` のまま（回収の不足は warn だけ。plugin-cri の `RemoveImage` の後と同じ扱い）。
+fn reclaim_on_success(store: &ImageStore, exit: CliExit) -> CliExit {
+    if matches!(exit, CliExit::Success) {
+        super::image_overlay::reclaim_after_image_gc(store);
+    }
+    exit
 }
 
 /// 本番入口の `system`。

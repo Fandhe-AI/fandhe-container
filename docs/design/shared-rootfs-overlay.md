@@ -148,7 +148,8 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
     - 各エントリは `unpack-record` を先に消して sync してから木を消す。消しかけの木が `sha256/` へ戻っても、記録が無いので使われない
     - `reclaim/` 直下の symlink・ファイルは辿らず名前だけ消す（残すと毎回失敗に数え続ける）
   - rootless: エントリのディレクトリはホスト所有で、中の `rootfs/` だけが subuid 所有。呼び出し側は注入口へ、エントリの fd を親として固定名 `rootfs` を消す既存の helper（plugin-cri の `RemoveTarget::BundleRootfs`）を渡す。
-    `image rm`・`image prune` からの呼び出しと helper の配線は plugin-cri 側の別の作業
+    CLI の `image rm`・`image prune` は成功の後に回収を呼ぶが、CLI に helper は無い。範囲写像では木を消さず
+    （ホスト権限の削除へ縮退しない）`FAILED_PRECONDITION` の失敗に数え、`reclaim/` に残った木は plugin-cri の次の回収が消す（plugin-cri を動かさない構成では残る。#5697）
   - 安全の前提（削除の安全のレビューで確かめた範囲）:
     - 木を使う者は、manifest・pull のリース・コンテナ参照のどれかで守られてから木に触る。回収は `@create-gate` を見ないので、
       overlay の create は「下位層を見つけてから参照を記録するまで」を `@lock` の中で行う

@@ -1,7 +1,8 @@
 //! 参照の無い展開済み rootfs の回収（oci の `ImageStore::reclaim_unused_rootfs`）を plugin-cri の経路へつなぐ
 //! （#5395・OCI-7・SEC-5・REPAIR-4・REPAIR-5）。
 //!
-//! - 呼ぶ所: `RemoveImage` で記録を外した後（[`crate::image_inventory`]）と、起動時に 1 回（`main.rs`。受付を待たせない別スレッド）
+//! - 呼ぶ所: `RemoveImage` で記録を外した後（[`crate::image_inventory`]。RPC を待たせない `ReclaimWorker`）と、
+//!   起動時に 1 回（`main.rs`。受付を待たせない別スレッド）
 //! - 消し方: 展開設定が範囲写像（`needs_userns_removal`）なら user namespace の helper へ `ReclaimEntry::dir_fd` を親として
 //!   `RemovalTarget::BundleRootfs` を消させる。それ以外はこのプロセスの権限で消す。helper の無いターゲットではホスト側の
 //!   削除へ縮退せず失敗にする（subuid 所有の木を部分的に消して残骸を増やさない）
@@ -9,6 +10,7 @@
 //! - 範囲: `RemoveImage` は oci の在庫の manifest をまだ外さない（#5424）。今消えるのは、在庫に参照の無い孤児と、
 //!   CLI の `image rm`・`image prune` で manifest が外れた木だけ
 
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use fandhe_container_cri::bundle::needs_userns_removal;
@@ -23,7 +25,7 @@ pub const REMOVE_IMAGE_RECLAIM_BUDGET: Duration = Duration::from_secs(30);
 /// 起動時の回収の期限。
 pub const STARTUP_RECLAIM_BUDGET: Duration = Duration::from_secs(120);
 
-/// 参照の無い rootfs を回収する。期限はエントリごとに確かめ、切れた後のエントリは `Timeout` で `failed` に残す。
+/// 参照の無い rootfs を回収する。期限は oci がエントリごとに確かめ、切れた後のエントリは触らず `Timeout` で `failed` に残す。
 ///
 /// - 前提: oci の `@lock` を持っていない（ロックの順は `@reclaim-lock` ＞ `@lock`）
 /// - エラー: root の再検査・列挙・sync の失敗（oci の `reclaim_unused_rootfs` と同じ）
@@ -60,15 +62,7 @@ fn reclaim_until(
     deadline: Instant,
     remove: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,
 ) -> Result<RootfsReclaim, OciError> {
-    store.reclaim_unused_rootfs(&mut |e| {
-        if Instant::now() >= deadline {
-            return Err(OciError::new(
-                OciErrorCode::Timeout,
-                "rootfs reclaim budget exhausted",
-            ));
-        }
-        remove(e)
-    })
+    store.reclaim_unused_rootfs_until(&mut |e| remove(e), deadline)
 }
 
 #[cfg(all(
@@ -129,9 +123,29 @@ fn remove_in_userns(_: &ReclaimEntry<'_>, _: Instant) -> Result<(), OciError> {
     ))
 }
 
+/// 回収を呼んだ所（ログの `trigger`）。値は固定の列挙で、外の入力をログへ入れない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    Startup,
+    RemoveImage,
+}
+
+impl Trigger {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::RemoveImage => "remove_image",
+        }
+    }
+}
+
 /// 結果の構造化ログ 1 行（`event: rootfs_reclaim`。件数と最初の失敗の code だけで、パス・hex は含めない）。
 /// 何もしなかったときは `None`。
-pub(crate) fn outcome_line(trigger: &str, r: &Result<RootfsReclaim, OciError>) -> Option<String> {
+pub(crate) fn outcome_line(
+    trigger: Trigger,
+    r: &Result<RootfsReclaim, OciError>,
+) -> Option<String> {
+    let trigger = trigger.as_str();
     match r {
         Err(e) => Some(format!(
             "{{\"level\":\"warn\",\"event\":\"rootfs_reclaim\",\"trigger\":\"{trigger}\",\"error\":\"{}\"}}",
@@ -160,11 +174,91 @@ pub(crate) fn reclaim_and_log(
     store: &OciImageStore,
     options: &ExtractOptions,
     budget: Duration,
-    trigger: &str,
+    trigger: Trigger,
 ) {
     let r = reclaim_unused_rootfs(store, options, budget);
     if let Some(line) = outcome_line(trigger, &r) {
         let _ = crate::telemetry::stderr_sink().submit(line);
+    }
+}
+
+/// 回収を呼び出し元の外の 1 本のスレッドで走らせる（REPAIR-5）。
+///
+/// 走っている間の依頼は 1 回分にまとめ、終わった直後にもう 1 回走らせる（走っている回が見落とした木を拾う）。
+/// スレッドを作れなければその回は回収せず、ログ 1 行だけ出す（残りは次の回収が拾う）。
+pub(crate) struct ReclaimWorker {
+    state: Arc<(Mutex<WorkerState>, Condvar)>,
+    job: Arc<dyn Fn() + Send + Sync>,
+    trigger: Trigger,
+}
+
+#[derive(Default)]
+struct WorkerState {
+    running: bool,
+    again: bool,
+    /// 終えた回数（試験が待つ目印）。
+    runs: u64,
+}
+
+impl ReclaimWorker {
+    pub(crate) fn new(trigger: Trigger, job: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            state: Arc::default(),
+            job: Arc::new(job),
+            trigger,
+        }
+    }
+
+    /// 回収を依頼してすぐ返す。
+    pub(crate) fn request(&self) {
+        let (m, cv) = &*self.state;
+        let Ok(mut s) = m.lock() else { return };
+        if s.running {
+            s.again = true;
+            return;
+        }
+        s.running = true;
+        drop(s);
+        let state = Arc::clone(&self.state);
+        let job = Arc::clone(&self.job);
+        let spawned = std::thread::Builder::new()
+            .name("rootfs-reclaim".to_owned())
+            .spawn(move || {
+                loop {
+                    // panic しても `running` を戻し、以後の依頼を止めない。
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job()));
+                    let (m, cv) = &*state;
+                    let Ok(mut s) = m.lock() else { return };
+                    s.runs += 1;
+                    if !std::mem::take(&mut s.again) {
+                        s.running = false;
+                        cv.notify_all();
+                        return;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            if let Ok(mut s) = m.lock() {
+                s.running = false;
+                s.again = false;
+                cv.notify_all();
+            }
+            let e = OciError::new(
+                OciErrorCode::Unavailable,
+                "failed to start the reclaim thread",
+            );
+            if let Some(line) = outcome_line(self.trigger, &Err(e)) {
+                let _ = crate::telemetry::stderr_sink().submit(line);
+            }
+        }
+    }
+
+    /// 走っていなければすぐ、走っていれば終わるまで（最大 `timeout`）待ち、終えた回数を返す（試験用）。
+    pub(crate) fn wait_idle(&self, timeout: Duration) -> u64 {
+        let (m, cv) = &*self.state;
+        let Ok(s) = m.lock() else { return 0 };
+        cv.wait_timeout_while(s, timeout, |s| s.running)
+            .map_or(0, |(s, _)| s.runs)
     }
 }
 
@@ -282,10 +376,42 @@ mod tests {
         assert_eq!(r.removed, vec![HEX.to_owned()]);
     }
 
+    /// REPAIR-5・#5454: 依頼は回収の終わりを待たずに返り、走っている間の依頼は 1 回分にまとまる。
+    #[test]
+    fn repair5_5454_worker_returns_before_job_and_coalesces_requests() {
+        use std::sync::mpsc;
+        const T: Duration = Duration::from_secs(30);
+        let (started_tx, started) = mpsc::channel::<()>();
+        let (go, go_rx) = mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        let w = ReclaimWorker::new(Trigger::RemoveImage, move || {
+            let _ = started_tx.send(());
+            let _ = go_rx.lock().expect("lock").recv_timeout(T);
+        });
+        w.request();
+        started.recv_timeout(T).expect("first run");
+        // 1 回目は止まったまま。依頼は待たずに返り、2 件は 1 回分にまとまる。
+        w.request();
+        w.request();
+        assert_eq!(w.wait_idle(Duration::ZERO), 0);
+        go.send(()).expect("release first");
+        started.recv_timeout(T).expect("second run");
+        go.send(()).expect("release second");
+        assert_eq!(w.wait_idle(T), 2);
+        // 終わった後の依頼は新しい回として走る。
+        w.request();
+        started.recv_timeout(T).expect("third run");
+        go.send(()).expect("release third");
+        assert_eq!(w.wait_idle(T), 3);
+    }
+
     /// REPAIR-4: ログ行は件数と最初の失敗の code だけ。何もしなければ出さない。
     #[test]
     fn repair4_5395_outcome_line_shape() {
-        assert_eq!(outcome_line("startup", &Ok(RootfsReclaim::default())), None);
+        assert_eq!(
+            outcome_line(Trigger::Startup, &Ok(RootfsReclaim::default())),
+            None
+        );
         let r = RootfsReclaim {
             busy: false,
             detached: vec![HEX.to_owned()],
@@ -293,7 +419,7 @@ mod tests {
             failed: vec![],
         };
         assert_eq!(
-            outcome_line("remove_image", &Ok(r)).as_deref(),
+            outcome_line(Trigger::RemoveImage, &Ok(r)).as_deref(),
             Some(
                 r#"{"level":"info","event":"rootfs_reclaim","trigger":"remove_image","busy":false,"detached":1,"removed":1,"failed":0}"#
             )
@@ -305,7 +431,7 @@ mod tests {
             failed: vec![(HEX.to_owned(), OciErrorCode::Timeout)],
         };
         assert_eq!(
-            outcome_line("startup", &Ok(r)).as_deref(),
+            outcome_line(Trigger::Startup, &Ok(r)).as_deref(),
             Some(
                 r#"{"level":"warn","event":"rootfs_reclaim","trigger":"startup","busy":false,"detached":0,"removed":0,"failed":1,"first_failure":"TIMEOUT"}"#
             )
@@ -315,13 +441,13 @@ mod tests {
             ..RootfsReclaim::default()
         };
         assert!(
-            outcome_line("startup", &Ok(busy))
+            outcome_line(Trigger::Startup, &Ok(busy))
                 .expect("line")
                 .contains(r#""busy":true"#)
         );
         let e = Err(OciError::new(OciErrorCode::Internal, "x"));
         assert_eq!(
-            outcome_line("startup", &e).as_deref(),
+            outcome_line(Trigger::Startup, &e).as_deref(),
             Some(
                 r#"{"level":"warn","event":"rootfs_reclaim","trigger":"startup","error":"INTERNAL"}"#
             )

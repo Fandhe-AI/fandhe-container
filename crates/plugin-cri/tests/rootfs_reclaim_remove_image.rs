@@ -25,6 +25,9 @@ const LIVE: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1
 const ORPHAN: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
 const CRI_ID: &str = "sha256:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
 
+/// 回収のスレッドを待つ上限（届かなければ回数が合わずに落ちる）。
+const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 struct Tmp(PathBuf);
 impl Drop for Tmp {
     fn drop(&mut self) {
@@ -36,7 +39,7 @@ impl Drop for Tmp {
 fn fixture(
     tag: &str,
     reclaim: Option<Arc<OnceLock<ExtractOptions>>>,
-) -> (Tmp, PathBuf, CriImageService) {
+) -> (Tmp, PathBuf, Arc<PersistentImageStore>, CriImageService) {
     let d = exclusive_dir::create_in(&std::env::temp_dir(), &format!("fc-plugin-cri-{tag}"))
         .expect("tmp dir");
     let t = Tmp(std::fs::canonicalize(d).expect("canonicalize"));
@@ -90,8 +93,9 @@ fn fixture(
             .expect("record"),
         )
         .expect("upsert");
-    let svc = CriImageService::with_store(Arc::new(store) as _);
-    (t, images_root, svc)
+    let store = Arc::new(store);
+    let svc = CriImageService::with_store(Arc::clone(&store) as _);
+    (t, images_root, store, svc)
 }
 
 fn tree(images_root: &Path, hex: &str) -> PathBuf {
@@ -118,8 +122,9 @@ async fn remove_image(svc: &CriImageService) {
 async fn oci7_cri2_5395_remove_image_reclaims_only_unreferenced_tree() {
     let opts = Arc::new(OnceLock::new());
     opts.set(ExtractOptions::new()).expect("set");
-    let (_t, root, svc) = fixture("reclaim-on", Some(opts));
+    let (_t, root, store, svc) = fixture("reclaim-on", Some(opts));
     remove_image(&svc).await;
+    assert_eq!(store.wait_rootfs_reclaim_idle(WAIT), 1);
     assert!(
         !root.join("rootfs").join("sha256").join(ORPHAN).exists(),
         "orphan tree remains"
@@ -133,8 +138,9 @@ async fn oci7_cri2_5395_remove_image_reclaims_only_unreferenced_tree() {
 /// OCI-7・SEC-5（#5395）: 展開設定が未確定（所有者の扱いが分からない）なら回収しない。
 #[tokio::test]
 async fn oci7_sec5_5395_unresolved_extract_options_skip_reclaim() {
-    let (_t, root, svc) = fixture("reclaim-unset", Some(Arc::new(OnceLock::new())));
+    let (_t, root, store, svc) = fixture("reclaim-unset", Some(Arc::new(OnceLock::new())));
     remove_image(&svc).await;
+    assert_eq!(store.wait_rootfs_reclaim_idle(WAIT), 0);
     assert_eq!(
         std::fs::read(tree(&root, ORPHAN).join("f")).expect("orphan tree"),
         b"x"

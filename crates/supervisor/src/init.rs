@@ -321,81 +321,70 @@ pub(crate) const STARTUP_SCAN_JOIN_LIMIT: Duration =
 
 /// 起動時の走査の受け渡し（入口が arm → 監視権の取得の後に start → 再 launch・終了の前に join）。
 enum StartupScan {
-    Armed(Box<dyn FnOnce() + Send>),
+    Idle,
+    Armed(ContainerId, Box<dyn FnOnce() + Send>),
     Running(std::thread::JoinHandle<()>),
 }
 
-/// 預けた走査をコンテナ ID ごとに持つ（無い ID は何も預けていない）。supervisor は 1 つの ID しか預けないので数件で済む。
-static STARTUP_SCANS: std::sync::Mutex<Vec<(ContainerId, StartupScan)>> =
-    std::sync::Mutex::new(Vec::new());
+static STARTUP_SCAN: std::sync::Mutex<StartupScan> = std::sync::Mutex::new(StartupScan::Idle);
 
-fn startup_scans() -> std::sync::MutexGuard<'static, Vec<(ContainerId, StartupScan)>> {
-    STARTUP_SCANS
+/// 預け先（[`STARTUP_SCAN`]）を使う試験を直列にする（預け先はプロセスで 1 つのため）。
+#[cfg(test)]
+pub(crate) static STARTUP_SCAN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn startup_scan() -> std::sync::MutexGuard<'static, StartupScan> {
+    STARTUP_SCAN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// `id` の預けを取り出す（`pick` が受け入れる状態のときだけ）。
-fn take_startup_scan(
-    scans: &mut Vec<(ContainerId, StartupScan)>,
-    id: &ContainerId,
-    pick: fn(&StartupScan) -> bool,
-) -> Option<StartupScan> {
-    let at = scans.iter().position(|(own, s)| own == id && pick(s))?;
-    Some(scans.swap_remove(at).1)
 }
 
 /// 起動時の走査（`task`）を、`own` の監視権の取得の後に専用スレッドで 1 回だけ回すよう預ける（D3・SUP-8）。
 ///
 /// - `supervisor_pid` の記録の前に走査すると、その間に SIGKILL されたとき記録が残らず孤児と判定できないため後に回す
 /// - スレッドは restart の再 launch（`Threads: 1` が要る）と supervisor の終了の前に [`join_startup_scan`] で待つ
-/// - 同じ `own` で預け直すと未起動の預けを置き換える。走っている走査は置き換えず `task` を捨てる（待てなくなるため）
 // 預けるのは Linux の起動入口（start_entry）だけで、非 Linux のビルドでは試験以外から呼ばれないため。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn arm_startup_scan(own: ContainerId, task: Box<dyn FnOnce() + Send>) {
-    let mut scans = startup_scans();
-    match scans.iter_mut().find(|(id, _)| *id == own) {
-        Some((_, StartupScan::Running(_))) => {}
-        Some((_, slot)) => *slot = StartupScan::Armed(task),
-        None => scans.push((own, StartupScan::Armed(task))),
-    }
+    *startup_scan() = StartupScan::Armed(own, task);
 }
 
 /// `id` の監視権を取った直後に呼ぶ。`id` で預けた走査があればスレッドを起こす（無ければ・2 回目以降は何もしない）。
 /// 起こせなければ 1 行 1 JSON で報告し、監視は続ける（走査は次の起動か CLI の `stop` が補う）。
 pub(crate) fn start_startup_scan(id: &ContainerId) {
-    // 起こして Running を戻すまでロックを持つ（その間の join が「起こしていない」と取り違えないため）。
-    let mut scans = startup_scans();
-    let Some(StartupScan::Armed(task)) =
-        take_startup_scan(&mut scans, id, |s| matches!(s, StartupScan::Armed(_)))
-    else {
-        return;
+    let mut slot = startup_scan();
+    *slot = match std::mem::replace(&mut *slot, StartupScan::Idle) {
+        StartupScan::Armed(own, task) if own == *id => match std::thread::Builder::new()
+            .name("fandhe-orphan-scan".into())
+            .spawn(task)
+        {
+            Ok(handle) => StartupScan::Running(handle),
+            Err(_) => {
+                let e = TraitError::new(ErrorCode::Internal, "spawn failed");
+                emit(&log_line("startup_scan", Err(&e), Duration::ZERO));
+                StartupScan::Idle
+            }
+        },
+        other => other,
     };
-    match std::thread::Builder::new()
-        .name("fandhe-orphan-scan".into())
-        .spawn(task)
-    {
-        Ok(handle) => scans.push((id.clone(), StartupScan::Running(handle))),
-        Err(_) => {
-            let e = TraitError::new(ErrorCode::Internal, "spawn failed");
-            emit(&log_line("startup_scan", Err(&e), Duration::ZERO));
-        }
-    }
 }
 
-/// `id` の起動時の走査のスレッドの終わりを `limit` まで待つ。起こしていなければすぐ `true`。
+/// 起動時の走査のスレッドの終わりを `limit` まで待つ。起こしていなければすぐ `true`。
 /// 期限内に終わらなければ `false`（スレッドは残し、次の呼び出しで待てる）。panic は 1 行 1 JSON で報告して `true`。
-pub(crate) fn join_startup_scan(id: &ContainerId, limit: Duration) -> bool {
+pub(crate) fn join_startup_scan(limit: Duration) -> bool {
     let started = Instant::now();
-    let taken = take_startup_scan(&mut startup_scans(), id, |s| {
-        matches!(s, StartupScan::Running(_))
-    });
-    let Some(StartupScan::Running(handle)) = taken else {
-        return true;
+    let handle = {
+        let mut slot = startup_scan();
+        match std::mem::replace(&mut *slot, StartupScan::Idle) {
+            StartupScan::Running(handle) => handle,
+            other => {
+                *slot = other;
+                return true;
+            }
+        }
     };
     while !handle.is_finished() {
         if started.elapsed() >= limit {
-            startup_scans().push((id.clone(), StartupScan::Running(handle)));
+            *startup_scan() = StartupScan::Running(handle);
             let e = TraitError::new(ErrorCode::Timeout, "join timed out");
             emit(&log_line("startup_scan", Err(&e), started.elapsed()));
             return false;
@@ -664,32 +653,16 @@ mod tests {
         assert_eq!(report, want);
     }
 
-    /// SUP-8・D3: 走査の預けは ID ごと。別の ID を預けても、走っている走査を待てる。
-    #[test]
-    fn sup8_5526_arm_for_other_id_keeps_running_scan() {
-        let (a, b) = (
-            ContainerId::new("scan5526a").unwrap(),
-            ContainerId::new("scan5526b").unwrap(),
-        );
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        arm_startup_scan(
-            a.clone(),
-            Box::new(move || {
-                let _ = release_rx.recv();
-            }),
-        );
-        start_startup_scan(&a);
-        arm_startup_scan(b.clone(), Box::new(|| {}));
-        assert!(!join_startup_scan(&a, Duration::from_millis(50)));
-        // b は起こしていないので待つものが無い。
-        assert!(join_startup_scan(&b, Duration::ZERO));
-        release_tx.send(()).unwrap();
-        assert!(join_startup_scan(&a, Duration::from_secs(10)));
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        STARTUP_SCAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// SUP-8・D3: 別の ID の start は預けを起こさない。預けた ID の start で 1 回だけ走る。
     #[test]
     fn sup8_5526_start_for_other_id_is_ignored() {
+        let _serial = serial();
         let own = ContainerId::new("scan5526own").unwrap();
         let other = ContainerId::new("scan5526other").unwrap();
         let (tx, rx) = mpsc::channel();
@@ -700,20 +673,21 @@ mod tests {
             }),
         );
         start_startup_scan(&other);
-        assert!(join_startup_scan(&own, Duration::ZERO));
+        assert!(join_startup_scan(Duration::ZERO));
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
         start_startup_scan(&own);
-        assert!(join_startup_scan(&own, Duration::from_secs(10)));
+        assert!(join_startup_scan(Duration::from_secs(10)));
         assert_eq!(rx.try_recv(), Ok(()));
     }
 
-    /// SUP-8・REPAIR-4: 走査のスレッドが panic しても join は `true` を返し（supervisor は続く）、預けは残らない。
+    /// SUP-8・REPAIR-4: 走査のスレッドが panic しても join は `true` を返し（supervisor は続く）、預けは空に戻る。
     #[test]
     fn sup8_5526_join_reports_panicked_scan_and_continues() {
+        let _serial = serial();
         let id = ContainerId::new("scan5526panic").unwrap();
         arm_startup_scan(id.clone(), Box::new(|| panic!("scan panicked in test")));
         start_startup_scan(&id);
-        assert!(join_startup_scan(&id, Duration::from_secs(10)));
-        assert!(!startup_scans().iter().any(|(own, _)| *own == id));
+        assert!(join_startup_scan(Duration::from_secs(10)));
+        assert!(matches!(*startup_scan(), StartupScan::Idle));
     }
 }

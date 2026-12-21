@@ -1789,8 +1789,8 @@ impl LaunchedProcess for UnconfirmedLaunch {
 /// 単一スレッドの再 launch の前に、起動時の孤児の走査のスレッドの終わりを待つ（D3・SUP-8）。
 /// 待ちは `remaining` と [`crate::init::STARTUP_SCAN_JOIN_LIMIT`] の短い方まで。
 /// 期限内に終わらなければ `Timeout`（呼び出し元は launch しない。fail-closed。REPAIR-5）。
-fn await_startup_scan(id: &ContainerId, remaining: Duration) -> Result<(), TraitError> {
-    if crate::init::join_startup_scan(id, remaining.min(crate::init::STARTUP_SCAN_JOIN_LIMIT)) {
+fn await_startup_scan(remaining: Duration) -> Result<(), TraitError> {
+    if crate::init::join_startup_scan(remaining.min(crate::init::STARTUP_SCAN_JOIN_LIMIT)) {
         Ok(())
     } else {
         Err(TraitError::new(
@@ -1832,7 +1832,7 @@ impl Relauncher for LauncherRelauncher {
         // 単一スレッドで launch する区間。stderr の専用スレッドは最後に止める（上の quiesce の報告が stderr へ出るため）。
         // ガードは launch の戻りで（成否・早期 return を問わず）stderr を再開する。
         let _resume = if self.single_thread {
-            await_startup_scan(self.spec.container_id(), remaining_now())?;
+            await_startup_scan(remaining_now())?;
             let remaining =
                 deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
             crate::stderr_sink::quiesce_stderr(remaining.min(crate::thread_settle::SETTLE_LIMIT))
@@ -2101,6 +2101,9 @@ mod tests {
     /// `Timeout`（`relaunch` は `?` で launch の前に戻る）で、走査のスレッドは残り、後の待ちで回収できる。
     #[test]
     fn sup8_5510_relaunch_waits_startup_scan_and_times_out_fail_closed() {
+        let _serial = crate::init::STARTUP_SCAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let id = ContainerId::new("scan5510relaunch").expect("id");
 
         // 走査が済む場合: 走査の終わりを待ってから Ok を返す。
@@ -2113,7 +2116,7 @@ mod tests {
         );
         crate::init::start_startup_scan(&id);
         assert_eq!(
-            await_startup_scan(&id, Duration::from_secs(10)).map_err(|e| e.code()),
+            await_startup_scan(Duration::from_secs(10)).map_err(|e| e.code()),
             Ok(())
         );
         assert_eq!(done_rx.try_recv(), Ok(()));
@@ -2127,7 +2130,7 @@ mod tests {
             }),
         );
         crate::init::start_startup_scan(&id);
-        let e = await_startup_scan(&id, Duration::from_millis(50)).expect_err("scan still running");
+        let e = await_startup_scan(Duration::from_millis(50)).expect_err("scan still running");
         assert_eq!(e.code(), ErrorCode::Timeout);
         assert_eq!(
             e.message(),
@@ -2136,7 +2139,7 @@ mod tests {
         // 残したスレッドは、解放の後の待ちで回収できる。
         release_tx.send(()).expect("release");
         assert_eq!(
-            await_startup_scan(&id, Duration::from_secs(10)).map_err(|e| e.code()),
+            await_startup_scan(Duration::from_secs(10)).map_err(|e| e.code()),
             Ok(())
         );
     }

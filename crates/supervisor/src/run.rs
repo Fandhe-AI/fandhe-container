@@ -1421,9 +1421,12 @@ mod tests {
     }
 
     /// SUP-8・D3（#5510）: 預けた起動時の走査は、監視権の取得（`supervisor_pid` の記録）の後に別スレッドで起き、
-    /// 監視を止めずに走り、終わりを待てる。ID は他の試験と分ける（預けは ID ごと）。
+    /// 監視を止めずに走り、終わりを待てる。ID は他の試験と分ける（預け先はプロセスで 1 つ）。
     #[test]
     fn sup8_5510_startup_scan_runs_after_claim_without_blocking_monitor() {
+        let _serial = crate::init::STARTUP_SCAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = ContainerId::new("scan5510").unwrap();
         let store = store_with(
             ContainerStatus::running(id.clone(), Some(pid(42))),
@@ -1453,8 +1456,7 @@ mod tests {
                 "{out:?}"
             );
         });
-        let id = ContainerId::new("scan5510").unwrap();
-        assert!(crate::init::join_startup_scan(&id, Duration::from_secs(10)));
+        assert!(crate::init::join_startup_scan(Duration::from_secs(10)));
     }
 
     /// TASK-157.4: Created / Stopped / pid 不一致は FailedPrecondition で wait は呼ばれない。

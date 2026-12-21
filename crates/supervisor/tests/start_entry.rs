@@ -8,6 +8,10 @@
 
 #![cfg(target_os = "linux")]
 
+// 子プロセスを期限つきで待ち、超えたら kill して回収する共有部品（REPAIR-5・#3410）。
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
 // 一時領域の親を tmpfiles の flock 走査から守る共有部品（#3026・CORE-5・REPAIR-12）。
 #[cfg(target_os = "linux")]
 #[path = "../../core/tests/support/scratch_root.rs"]
@@ -1195,16 +1199,16 @@ fn sup3_repair4_5726_restart_failed_line_tells_lock_wait() {
         return relaunch_failure_child(&failure);
     }
     let restart_failed_lines = |failure: &str| {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "sup3_repair4_5726_restart_failed_line_tells_lock_wait",
-                "--test-threads=1",
-                "--no-capture",
-            ])
-            .env(ENV_RELAUNCH_FAILURE, failure)
-            .output()
-            .unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "sup3_repair4_5726_restart_failed_line_tells_lock_wait",
+            "--test-threads=1",
+            "--no-capture",
+        ])
+        .env(ENV_RELAUNCH_FAILURE, failure);
+        // 期限を超えたら子を kill・回収して失敗させる（REPAIR-5）。
+        let out = reap::output_within(&mut cmd, reap::reap_within()).unwrap();
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(out.status.success(), "{failure}: {stderr}");
         stderr

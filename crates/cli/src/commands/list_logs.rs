@@ -28,15 +28,19 @@ use fandhe_container_core::traits::{
     StateRecord, StateStore, TraitError,
 };
 
+use fandhe_container_core::logging::{LogEvent, LogValue};
 use fandhe_container_supervisor::logs::{
-    ContainerActivity, FollowOptions, LogReadFailure, LogReadOptions, MAX_FOLLOW_DURATION,
-    StreamKind, TailCount, container_log_dir, container_log_rotation_config,
+    ContainerActivity, FollowEnd, FollowOptions, LogReadFailure, LogReadOptions,
+    MAX_FOLLOW_DURATION, StreamKind, TailCount, container_log_dir, container_log_rotation_config,
     read_container_log_with,
 };
 
 use super::CliExit;
 use super::args::{GlobalArgs, InspectArgs, ListArgs, LogStreamArg, LogsArgs, StateArgs};
 use super::create_start::{OP_LOG_ENV, export_ops, open_store, production_runtime};
+use super::stop_delete::{
+    WARNING_WRITE_TIMEOUT, emit_warning_bounded, warn_event, warn_line, write_warning_to_stderr,
+};
 
 /// list の固定ヘッダ行（LF 終端）。
 const LIST_HEADER: &str = "ID\tSTATUS\tPID\n";
@@ -199,6 +203,27 @@ fn log_read_failure(f: &LogReadFailure) -> CliExit {
 #[cfg(feature = "logs-test-support")]
 const TEST_FOLLOW_DEADLINE_ENV: &str = "FANDHE_CONTAINER_TEST_LOGS_FOLLOW_DEADLINE_MS";
 
+/// `--follow` が期限で終わったことを示す stderr の event 名（ERR-4）。
+const EVT_FOLLOW_DEADLINE: LogEvent = warn_event("logs_follow_deadline_reached");
+
+/// `--follow` が期限で終わったときの stderr の 1 行（level `warn`・code `TIMEOUT`。CLI-1・REPAIR-5）。
+///
+/// 終了コードは停止での終わりと同じ 0 のまま、この行の有無で期限と停止を見分けさせる（停止・ログ削除では出さない）。
+fn follow_deadline_notice() -> String {
+    warn_line(
+        EVT_FOLLOW_DEADLINE,
+        &[
+            ("code", LogValue::Str(ErrorCode::Timeout.as_str())),
+            (
+                "message",
+                LogValue::Str(
+                    "log follow reached its deadline; the container may still be running",
+                ),
+            ),
+        ],
+    )
+}
+
 /// `--follow` の期限。既定は上限（24 時間）。試験用 feature のときだけ環境変数で短くできる（不正な値は無視する）。
 fn follow_deadline() -> std::time::Duration {
     #[cfg(feature = "logs-test-support")]
@@ -248,7 +273,7 @@ fn container_activity(store: &dyn StateStore, id: &ContainerId) -> ContainerActi
 ///
 /// 読み出しは supervisor の `logs::read_container_log`。本 module は `<state_root>/@container-logs`（書き手と同じ `container_log_dir`・
 /// `container_log_rotation_config`）を決めて呼び、stdout へ渡すだけにする（fail-closed）。コンテナの出力は CLI の stderr へ
-/// 出さない（stderr は失敗時の 1 行 JSON の契約。ERR-1・ERR-2）。
+/// 出さない（stderr は失敗と期限の警告の 1 行 JSON の契約。ERR-1・ERR-2）。
 /// 構文は `logs [--follow] [--tail <N>] [--stream <stdout|stderr>] [--escape] [--] <id>`（順不同・各 1 回まで。長い形だけ。3 OS 共通）。
 /// `--tail` は `0..=1,000,000`（範囲外は使い方エラー）。各オプションの意味・`--follow` の終わり方と遅延・世代数 1 の
 /// 拒否は supervisor の `logs::reader` の module doc。
@@ -258,7 +283,7 @@ fn container_activity(store: &dyn StateStore, id: &ContainerId) -> ContainerActi
 ///
 /// 終了コード（コード名・固定文言）:
 /// - 0: ログが無い（ディレクトリが無い・ファイルが 0 件・0 バイト。stdout は空）・ログがある（レコード列）・
-///   追従の期限。
+///   追従の終わり（停止・ログの削除・期限）。期限のときだけ stderr に警告 1 行（[`follow_deadline_notice`]）を出す。
 /// - 2 `INVALID_ARGUMENT`: ID の文字種違反。
 /// - 3 `NOT_FOUND`: 状態ルートの親が無い（`parent of the state root not found`）・状態レコードが無い（`container not found`）。
 /// - 1 `INTERNAL`: ログを読めない（名前空間に受理できない名前・symlink・権限・I/O エラー・レコードの破損。
@@ -295,7 +320,16 @@ pub(super) fn run_logs(global: &GlobalArgs, args: &LogsArgs, stdout: &mut dyn Wr
                         stdout,
                         &mut activity,
                     ) {
-                        Ok(_) => CliExit::Success,
+                        Ok(report) => {
+                            if report.follow_end() == Some(FollowEnd::Deadline) {
+                                emit_warning_bounded(
+                                    follow_deadline_notice(),
+                                    write_warning_to_stderr,
+                                    WARNING_WRITE_TIMEOUT,
+                                );
+                            }
+                            CliExit::Success
+                        }
                         Err(f) => log_read_failure(&f),
                     }
                 }
@@ -393,6 +427,15 @@ mod tests {
 
     fn cid(s: &str) -> ContainerId {
         ContainerId::new(s).expect("id")
+    }
+
+    /// CLI-1・REPAIR-5: 期限の警告は level・event・code・message だけの 1 行 JSON（ID・パスを含めない。ERR-4）。
+    #[test]
+    fn repair5_follow_deadline_notice_shape() {
+        assert_eq!(
+            follow_deadline_notice(),
+            "{\"level\":\"warn\",\"event\":\"logs_follow_deadline_reached\",\"code\":\"TIMEOUT\",\"message\":\"log follow reached its deadline; the container may still be running\"}\n"
+        );
     }
 
     /// CLI-1: 1 行の形式（pid なし `-`・pid あり 10 進）。

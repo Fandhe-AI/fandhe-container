@@ -2736,7 +2736,8 @@ impl Drop for FollowChild {
     }
 }
 
-/// REPAIR-5・#2447: `--follow` は期限で終わり（0）、期限までに出した分は stdout に届く。
+/// REPAIR-5・CLI-1・#5371: `--follow` は期限で終わり（0）、期限までに出した分は stdout に届き、stderr に期限の
+/// 警告 1 行が出る（停止での終わりと見分けるため。停止側は `sup7_logs_follow_ends_when_container_stopped`）。
 #[cfg(target_os = "linux")]
 #[test]
 fn repair5_logs_follow_ends_at_deadline() {
@@ -2750,7 +2751,10 @@ fn repair5_logs_follow_ends_at_deadline() {
         f.got.extend_from_slice(&chunk);
     }
     assert_eq!(f.got, b"stdout hello c1\n");
-    assert_eq!(f.stderr_text(), "");
+    assert_eq!(
+        f.stderr_text(),
+        "{\"level\":\"warn\",\"event\":\"logs_follow_deadline_reached\",\"code\":\"TIMEOUT\",\"message\":\"log follow reached its deadline; the container may still be running\"}\n"
+    );
     drop(sink);
 }
 
@@ -2801,6 +2805,7 @@ fn sup7_logs_follow_spans_rotation() {
 
 /// CLI-1・SUP-7・#2605: `--follow` は、書き手（sink）が生きている間は状態が `Running` でなくても終わらず、
 /// sink の終了（最終 flush とロックの解放）後に、未 flush だった行も含めて出し切って 0 で終わる（期限より前）。
+/// 期限の警告行は出ない（stderr は空。#5371）。
 #[cfg(target_os = "linux")]
 #[test]
 fn sup7_logs_follow_ends_when_container_stopped() {

@@ -1421,13 +1421,18 @@ mod tests {
     }
 
     /// SUP-8・D3（#5510）: 預けた起動時の走査は、監視権の取得（`supervisor_pid` の記録）の後に別スレッドで起き、
-    /// 監視を止めずに走り、終わりを待てる。ID は他の試験と分ける（預け先はプロセスで 1 つ）。
+    /// 監視を止めずに走り、終わりを待てる。預けは ID ごとで、別の ID の預けは監視権の取得で起きない（#5686）。
     #[test]
     fn sup8_5510_startup_scan_runs_after_claim_without_blocking_monitor() {
-        let _serial = crate::init::STARTUP_SCAN_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = ContainerId::new("scan5510").unwrap();
+        let other = ContainerId::new("scan5510other").unwrap();
+        let (other_tx, other_rx) = std::sync::mpsc::channel();
+        crate::init::arm_startup_scan(
+            other.clone(),
+            Box::new(move || {
+                let _ = other_tx.send(());
+            }),
+        );
         let store = store_with(
             ContainerStatus::running(id.clone(), Some(pid(42))),
             SupervisionState::default(),
@@ -1441,7 +1446,7 @@ mod tests {
                 let _ = tx.send(seen.rec.lock().unwrap().supervisor_pid());
             }),
         );
-        let mut s = SupervisedState::attach(store.clone(), id).unwrap();
+        let mut s = SupervisedState::attach(store.clone(), id.clone()).unwrap();
         let p = FakeProc::alive();
         let stop = StopToken::new();
         std::thread::scope(|scope| {
@@ -1456,7 +1461,13 @@ mod tests {
                 "{out:?}"
             );
         });
-        assert!(crate::init::join_startup_scan(Duration::from_secs(10)));
+        assert!(crate::init::join_startup_scan(&id, Duration::from_secs(10)));
+        // 別の ID の預けは起きていないので、待つものが無く、走査も走っていない。
+        assert!(crate::init::join_startup_scan(&other, Duration::ZERO));
+        assert_eq!(
+            other_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
     }
 
     /// TASK-157.4: Created / Stopped / pid 不一致は FailedPrecondition で wait は呼ばれない。

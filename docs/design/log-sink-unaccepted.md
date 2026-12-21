@@ -35,7 +35,7 @@
 
 - `TeeLogSink`（`crates/supervisor/src/logs/cri.rs`）: どの出力先も受理しなかった行（オーナー判断 1）。
   副の `CriFileSink` は失敗状態を自分で持ち（`owns_failure_state`）、開き直すまで Tee から呼ばれ続ける。
-  試験 `cri2_4652_tee_returns_unaccepted_when_no_destination_accepts`・
+  試験 `cri2_4652_tee_returns_unaccepted_when_no_destination_accepts`（`crates/supervisor/src/logs/cri.rs`）、
   `cri2_4652_unaccepted_lines_are_counted_and_capture_resumes_after_reopen`（`crates/supervisor/tests/control_reopen_log.rs`）
 - `QueuedLogSink`（`crates/supervisor/src/logs/queued.rs`）: 列が満杯で捨てた断片（`ResourceExhausted`）・締め切り後の追記
   （`FailedPrecondition`）・回復しうる記録先の失敗中（記録先のコード）。満杯の扱いは [container-log-queue-drop](container-log-queue-drop.md) の D2。

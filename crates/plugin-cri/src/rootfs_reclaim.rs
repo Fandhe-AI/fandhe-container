@@ -9,7 +9,7 @@
 //! - 権限モデルの変化: 範囲写像の行を外した後は前の木を消せず、毎回 `failed` に残す（消し方を推測で選ばない）。
 //!   手順は `docs/setup/rootfs-reclaim-recovery.md`
 //! - 失敗・busy: oci が `reclaim/` に残し、次の回収が拾う。ここでは 1 行のログに出すだけで、呼び出し元の結果は変えない。
-//!   `RemoveImage` の後の回だけは busy なら間を置いて 1 回やり直す（`reclaim_retrying_busy`）
+//!   `RemoveImage` の後の回だけは busy なら短い間から段階的にやり直す（`reclaim_retrying_busy`）
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -170,25 +170,49 @@ pub(crate) fn outcome_line(
     }
 }
 
-/// `RemoveImage` の後の回収が busy のとき、やり直す前に置く間（起動時の回収が `@reclaim-lock` を持てる最大の長さに、
-/// 期限の後の sync の分を足す）。
+/// `RemoveImage` の後の回収が busy のとき、やり直しの前に置く間の合計の上限（起動時の回収が `@reclaim-lock` を
+/// 持てる最大の長さに、期限の後の sync の分を足す）。
 pub(crate) const BUSY_RETRY_DELAY: Duration =
     STARTUP_RECLAIM_BUDGET.saturating_add(Duration::from_secs(5));
+/// 最初のやり直しの前の間（起動時の回収は木が少なければすぐ終わるので、短い間から始める）。
+const BUSY_RETRY_FIRST: Duration = Duration::from_millis(250);
+/// 1 回の間の上限（ロックが外れてから木が消えるまでの遅れの上限。busy の回は `try_lock` だけで安い）。
+const BUSY_RETRY_STEP_MAX: Duration = Duration::from_secs(5);
 
-/// 回収して最後の回の結果を stderr の構造化ログへ出す。busy なら `pause` の後に 1 回だけやり直す（OCI-7・REPAIR-5）。
+/// busy のやり直しの前に置く間の列。倍々で伸ばし、1 回は `BUSY_RETRY_STEP_MAX` まで、合計は `BUSY_RETRY_DELAY` ちょうど。
+pub(crate) fn busy_retry_pauses() -> impl Iterator<Item = Duration> {
+    let (mut left, mut next) = (BUSY_RETRY_DELAY, BUSY_RETRY_FIRST);
+    std::iter::from_fn(move || {
+        if left.is_zero() {
+            return None;
+        }
+        let d = next.min(left);
+        left = left.saturating_sub(d);
+        next = next.saturating_mul(2).min(BUSY_RETRY_STEP_MAX);
+        Some(d)
+    })
+}
+
+/// 回収して最後の回の結果を stderr の構造化ログへ出す。busy なら [`busy_retry_pauses`] の間ごとに `pause` してやり直す
+/// （OCI-7・REPAIR-5）。
 ///
-/// やり直すのは、`RemoveImage` で外れた木を、起動時の回収と重なったために次の `RemoveImage` か再起動まで残さないため。
-/// やり直しも busy なら、そのままログに出して終える（呼び出し元の結果は変えない）。
+/// - 理由: `RemoveImage` で外れた木を、起動時の回収と重なったために次の `RemoveImage` か再起動まで残さないため
+/// - 後続の依頼: 待つ間に来た依頼は `ReclaimWorker` が 1 回分にまとめる。回収は参照の無い木をまとめて拾うので、
+///   ロックが外れた後の最初のやり直し（最大 `BUSY_RETRY_STEP_MAX` 後）が後続の木も消す
+/// - 間を使い切っても busy なら、そのままログに出して終える（呼び出し元の結果は変えない）
 pub(crate) fn reclaim_retrying_busy(
     store: &OciImageStore,
     options: &ExtractOptions,
     budget: Duration,
     trigger: Trigger,
-    pause: &dyn Fn(),
+    pause: &dyn Fn(Duration),
 ) -> Result<RootfsReclaim, OciError> {
     let mut r = reclaim_unused_rootfs(store, options, budget);
-    if matches!(&r, Ok(o) if o.busy) {
-        pause();
+    let mut pauses = busy_retry_pauses();
+    while matches!(&r, Ok(o) if o.busy)
+        && let Some(d) = pauses.next()
+    {
+        pause(d);
         r = reclaim_unused_rootfs(store, options, budget);
     }
     if let Some(line) = outcome_line(trigger, &r) {
@@ -329,50 +353,64 @@ mod tests {
         f
     }
 
-    /// OCI-7・REPAIR-5（#5424）: busy なら間（`pause`）の後に 1 回だけやり直し、その間に外れたロックの後で木を消す。
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    /// REPAIR-5（#5704）: やり直しの間は 250ms から倍々で伸び、1 回は 5 秒まで、合計は `BUSY_RETRY_DELAY` ちょうど。
     #[test]
-    fn oci7_5424_busy_reclaim_retries_once_after_pause() {
-        let t = root("busy-retry");
-        let tree = orphan(&t);
-        let store = OciImageStore::open(&t).expect("open");
-        let held = Mutex::new(Some(hold_reclaim_lock(&t)));
-        let pauses = std::sync::atomic::AtomicUsize::new(0);
+    fn repair5_5704_busy_retry_pauses_grow_and_sum_to_delay() {
+        let p: Vec<Duration> = busy_retry_pauses().collect();
+        assert_eq!(
+            p.get(..6),
+            Some(&[MS(250), MS(500), MS(1000), MS(2000), MS(4000), MS(5000)][..])
+        );
+        assert_eq!(p.len(), 29);
+        assert_eq!(p.last(), Some(&MS(2250)));
+        assert!(p.iter().all(|d| *d <= BUSY_RETRY_STEP_MAX));
+        assert_eq!(p.iter().sum::<Duration>(), BUSY_RETRY_DELAY);
+    }
+
+    /// `@reclaim-lock` を持ったまま、`release_at` 回目の `pause` で手放す回収。戻り値は結果と `pause` の引数の列。
+    fn reclaim_releasing_at(t: &Path, release_at: usize) -> (RootfsReclaim, Vec<Duration>) {
+        let store = OciImageStore::open(t).expect("open");
+        let held = Mutex::new(Some(hold_reclaim_lock(t)));
+        let seen = Mutex::new(Vec::new());
         let r = reclaim_retrying_busy(
             &store,
             &ExtractOptions::new(),
             REMOVE_IMAGE_RECLAIM_BUDGET,
             Trigger::RemoveImage,
-            &|| {
-                pauses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                drop(held.lock().expect("held").take());
+            &|d| {
+                let mut seen = seen.lock().expect("seen");
+                seen.push(d);
+                if seen.len() == release_at {
+                    drop(held.lock().expect("held").take());
+                }
             },
         )
         .expect("reclaim");
-        assert_eq!(pauses.into_inner(), 1);
+        (r, seen.into_inner().expect("seen"))
+    }
+
+    /// OCI-7・REPAIR-5（#5704）: busy なら短い間から段階的にやり直し、ロックが外れた直後のやり直しで木を消して止まる。
+    #[test]
+    fn oci7_5704_busy_reclaim_retries_with_growing_pauses() {
+        let t = root("busy-retry");
+        let tree = orphan(&t);
+        let (r, seen) = reclaim_releasing_at(&t, 3);
+        assert_eq!(seen, vec![MS(250), MS(500), MS(1000)]);
         assert!(!r.busy);
         assert_eq!(r.removed, vec![HEX.to_owned()]);
         assert!(!tree.exists());
     }
 
-    /// OCI-7・REPAIR-5（#5424）: やり直しも busy なら、それ以上やり直さず busy を返し、木に触れない。
+    /// OCI-7・REPAIR-5（#5704）: ずっと busy なら間を合計 `BUSY_RETRY_DELAY` まで使って止め、busy を返して木に触れない。
     #[test]
-    fn oci7_5424_busy_retry_is_bounded_to_once() {
-        let t = root("busy-twice");
+    fn oci7_5704_busy_retry_is_bounded_by_delay() {
+        let t = root("busy-bounded");
         let tree = orphan(&t);
-        let store = OciImageStore::open(&t).expect("open");
-        let _held = hold_reclaim_lock(&t);
-        let pauses = std::sync::atomic::AtomicUsize::new(0);
-        let r = reclaim_retrying_busy(
-            &store,
-            &ExtractOptions::new(),
-            REMOVE_IMAGE_RECLAIM_BUDGET,
-            Trigger::RemoveImage,
-            &|| {
-                pauses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            },
-        )
-        .expect("reclaim");
-        assert_eq!(pauses.into_inner(), 1);
+        let (r, seen) = reclaim_releasing_at(&t, usize::MAX);
+        assert_eq!(seen, busy_retry_pauses().collect::<Vec<_>>());
+        assert_eq!(seen.iter().sum::<Duration>(), BUSY_RETRY_DELAY);
         assert_eq!(
             r,
             RootfsReclaim {

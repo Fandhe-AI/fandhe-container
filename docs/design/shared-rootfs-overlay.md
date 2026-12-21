@@ -36,9 +36,9 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   `copy`（既定）はコンテナごとに複製し、`overlay` は同じ木を 1 層のイメージとして入れて 10 件で 1 つの下位層を共有する
   （CLI に取り込みの手段が無いため、試験用の `crates/oci/examples/seed_rootfs_image.rs` で入れる。#5495）。
   10 件の state の `rootfsOverlay.lower` が 1 つでなければ計測は失敗する
-  - CI の計測は単一 ID（1 対 1）で行う。計測の job の中だけ自分の subuid・subgid の行を外し、複製と overlay を同じ条件で並べる。
-    上の表の値（#5383）は範囲写像・複製の道で、条件が違う参考値として summary.md に並べる
-  - 範囲写像の CLI の overlay は未対応（未展開の下位層の展開を `FAILED_PRECONDITION` で拒む。#5494）
+  - CI の計測は範囲写像（runner の既定の subuid・subgid の行）で行い、複製と overlay を同じ条件で並べる（#5716）。
+    スクリプトは、自分の行が無い環境では単一 ID（1 対 1）で同じ計測をする。どちらで測ったかは結果の `id_model` に残る
+  - 上の表の値（#5383）は範囲写像・複製の道で、overlay を入れる前の参考値として summary.md に並べる
 
 ## 方式（案）
 
@@ -279,7 +279,7 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 5. bind の元の拒否対象への層の追加と、自分で載せた overlay の逆方向の照合（core）
 6. delete での上位層・workdir の削除（core。rootless の決定 C の経路）
 7. opt-in の配線（cli）と、比較スクリプトの切り替え・再計測（scripts）。切り替えは上の「計測の前提」。
-   再計測は `bench-fio-docker.yml` を入力 `npm-rootfs=both`・`npm-single-id=true` で dispatch する
+   再計測は `bench-fio-docker.yml` を入力 `npm-rootfs=both` で dispatch する
 8. 実機前提の試験（rootless の user namespace での overlay・copy-up が下位層を変えないこと・restart でのハードリンク）。
    start までは `production_launcher` のシナリオ OV（`create_with_image` の overlay を本番の launcher で rootless に start し、
    記録の root が `/proc/<pid>/root` と一致してホストの rootfs ディレクトリと違うこと・`/` が overlay・書き込みが上位層に入り下位層が変わらないこと）。

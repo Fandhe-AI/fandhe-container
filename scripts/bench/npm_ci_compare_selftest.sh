@@ -8,7 +8,7 @@
 # - 非 0 の終了・Docker の失敗は表を出さずに 1・回収できないときの 4・前提の欠如（3）・使い方の誤り（2）
 # - Docker Engine・containerd・runc の版と storage driver を表と JSON に出し、欠ければ測らずに 3（#5529）
 # - 異常終了の後始末が採取役と docker start -a の終わりを待つこと・終わらなければ work-dir を残すこと（#5388・#5667）
-# - overlay の道（NPM_CI_COMPARE_ROOTFS=overlay / both）: 単一 ID でだけ受け、シードの digest で 10 件を
+# - overlay の道（NPM_CI_COMPARE_ROOTFS=overlay / both）: 範囲写像と単一 ID の両方で受け、シードの digest で 10 件を
 #   --rootfs-overlay で create し、10 件の下位層が 1 つでなければ 1。表と JSON に測った道を出す
 # 実測は .github/workflows/bench-fio-docker.yml（dispatch）で行う。
 # 前提: Linux（timeout・setsid・date +%N）・jq・python3。呼び出し元は Makefile の `npm-ci-compare-selftest` と
@@ -499,10 +499,16 @@ if expect_rc 1 overlay-split; then
   pass overlay-split
 fi
 
-# 9. overlay は範囲写像では前提の欠如（3）。subuid・subgid の片方だけに行があるのも 3。道の名前の誤りは 2
+# 9. overlay は範囲写像でも測る（#5716）。subuid・subgid の片方だけに行があるのは 3。道の名前の誤りは 2
 run NPM_CI_COMPARE_ROOTFS=overlay
-if expect_rc 3 overlay-subordinate; then
-  has "${case_dir}/stderr" "the overlay path needs the single-ID model" overlay-subordinate
+if expect_rc 0 overlay-subordinate; then
+  jq -e '.id_model == "subordinate" and .rootfs_paths == ["overlay"] and (.fandhe_overlay.runs | length) == 3' \
+    "${out}/result.json" >/dev/null || fail "overlay-subordinate: json"
+  has "${out}/summary.md" "Rootless ID model: subordinate." overlay-subordinate
+  [ "$(grep -c '^fandhe .* create .* --rootfs-overlay .* npmov-[0-9]*$' "${log}")" = 30 ] ||
+    fail "overlay-subordinate: overlay create x30"
+  [ "$(grep -c '^fandhe .* delete npmov-' "${log}")" = 30 ] || fail "overlay-subordinate: overlay delete x30"
+  [ ! -e "${work}" ] || fail "overlay-subordinate: work-dir removed"
   pass overlay-subordinate
 fi
 run NPM_CI_COMPARE_ETC_DIR="${tmp}/etc-mixed"

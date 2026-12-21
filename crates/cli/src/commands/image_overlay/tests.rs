@@ -25,6 +25,7 @@ use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
     ContainerId, CreateRequest, ErrorCode, GetStateRequest, StartRequest, StateStore, TraitError,
 };
+use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::{
     ImageStore, ReclaimEntry, RootfsRecordError, RootfsUnpackRequest, RootfsUnpackSteps,
 };
@@ -34,7 +35,7 @@ use fandhe_container_oci::layer::extract_identity::{ExtractIdentity, extract_opt
 use fandhe_container_oci::manifest::Descriptor;
 use fandhe_container_oci::reference::Digest;
 
-use super::run_overlay_create;
+use super::{RECLAIM_BUDGET, reclaim_rootfs, reclaim_warning, run_overlay_create};
 use crate::commands::image_refs::{StoreImageRefs, state_scope};
 use image_fixture::{Entry, SeededImage, seed_image, tar_of};
 
@@ -514,4 +515,120 @@ fn sec5_oci1_core6_4798_cli_matches_shared_fixture() {
         },
         |inputs| super::linux_identity(inputs).map_err(|e| format!("{:?}", e.code())),
     );
+}
+
+/// コンテナ参照のある木（create で展開）と、参照の無い別イメージの木（展開を経ずに置く）を用意し、prune する。
+/// 戻り値は (参照のある木, 参照の無い木, 参照の無い木の config の hex)。
+fn prune_with_referenced_and_orphan_trees(env: &Env) -> (PathBuf, PathBuf, String) {
+    let kept = seed(&env.images, "p1");
+    let bundle = env.base.bundle("b", "rootfs");
+    env.create(
+        "c1",
+        &bundle,
+        &manifest_of(&kept),
+        &single_id_options(&env.base),
+        || {},
+    )
+    .expect("create");
+    let orphan = seed_image(
+        &env.images,
+        "p2",
+        &[tar_of(&[Entry::File("orphan.txt", b"orphan")])],
+        None,
+        true,
+    );
+    let orphan_tree = tree(&env.images, &orphan);
+    std::fs::create_dir_all(orphan_tree.join("etc")).expect("orphan tree");
+    std::fs::write(orphan_tree.join("etc/os"), b"orphan").expect("orphan file");
+    env.images
+        .lock()
+        .expect("lock")
+        .execute_image_prune(env.images.root())
+        .expect("prune");
+    let hex = orphan
+        .config
+        .as_str()
+        .trim_start_matches("sha256:")
+        .to_owned();
+    (tree(&env.images, &kept), orphan_tree, hex)
+}
+
+/// OCI-7・CLI-1（#5425）: `image prune` の後の回収は参照の無い木を消し、コンテナ参照のある木を残す。warn は出ない。
+#[test]
+fn oci7_cli1_5425_reclaim_after_prune_removes_orphan_keeps_referenced() {
+    let env = Env::new("gc-reclaim");
+    let (kept, orphan, hex) = prune_with_referenced_and_orphan_trees(&env);
+    let r = reclaim_rootfs(&env.images, false, RECLAIM_BUDGET);
+    let got = r.as_ref().expect("reclaim");
+    assert_eq!(got.detached, vec![hex.clone()]);
+    assert_eq!(got.removed, vec![hex.clone()]);
+    assert!(got.failed.is_empty() && !got.busy, "{got:?}");
+    assert!(!orphan.exists());
+    assert!(!env.images.root().join("rootfs/reclaim").join(&hex).exists());
+    assert_eq!(std::fs::read(kept.join("app.txt")).expect("app"), b"app");
+    assert_eq!(reclaim_warning(&r), None);
+}
+
+/// SEC-5・OCI-7（#5425）: 範囲写像では CLI は木を消さず（ホスト権限の削除へ縮退しない）、`FAILED_PRECONDITION` の
+/// 失敗として数える。木は `rootfs/reclaim/` に残り、参照のある木は残る。warn は件数と残り方を出す。
+#[test]
+fn sec5_oci7_5425_range_mapped_reclaim_fails_closed_and_keeps_trees() {
+    let env = Env::new("gc-userns");
+    let (kept, orphan, hex) = prune_with_referenced_and_orphan_trees(&env);
+    let r = reclaim_rootfs(&env.images, true, RECLAIM_BUDGET);
+    let got = r.as_ref().expect("reclaim");
+    assert_eq!(got.detached, vec![hex.clone()]);
+    assert!(got.removed.is_empty() && !got.busy, "{got:?}");
+    assert_eq!(
+        got.failed,
+        vec![(hex.clone(), OciErrorCode::FailedPrecondition)]
+    );
+    assert!(!orphan.exists(), "the name is detached from rootfs/sha256");
+    let moved = env
+        .images
+        .root()
+        .join("rootfs/reclaim")
+        .join(&hex)
+        .join("rootfs/etc/os");
+    assert_eq!(std::fs::read(moved).expect("left under reclaim"), b"orphan");
+    assert_eq!(std::fs::read(kept.join("app.txt")).expect("app"), b"app");
+    assert_eq!(
+        reclaim_warning(&r).as_deref(),
+        Some(concat!(
+            "{\"level\":\"warn\",\"event\":\"image_rootfs_reclaim_incomplete\",\"busy\":false,",
+            "\"removed\":0,\"failed\":1,\"first_failure\":\"FAILED_PRECONDITION\",\"message\":\"",
+            "unreferenced image rootfs trees were left for a later reclaim; trees that could not be removed ",
+            "stay under rootfs/reclaim, and subordinate-owned trees are removed by the next plugin-cri reclaim\"}\n"
+        ))
+    );
+}
+
+/// OCI-7・REPAIR-4（#5425）: busy と回収全体のエラーも warn 1 行（code・件数）になり、何も残らなければ出さない。
+#[test]
+fn oci7_repair4_5425_reclaim_warning_lines() {
+    use fandhe_container_oci::image_management::RootfsReclaim;
+    let busy = reclaim_warning(&Ok(RootfsReclaim {
+        busy: true,
+        ..RootfsReclaim::default()
+    }))
+    .expect("busy line");
+    assert!(
+        busy.starts_with(
+            "{\"level\":\"warn\",\"event\":\"image_rootfs_reclaim_incomplete\",\"busy\":true,\"removed\":0,\"failed\":0,\"message\":"
+        ),
+        "{busy}"
+    );
+    let err =
+        reclaim_warning(&Err(OciError::new(OciErrorCode::Internal, "x"))).expect("error line");
+    assert!(
+        err.starts_with(
+            "{\"level\":\"warn\",\"event\":\"image_rootfs_reclaim_incomplete\",\"code\":\"INTERNAL\",\"message\":"
+        ),
+        "{err}"
+    );
+    let removed_only = RootfsReclaim {
+        removed: vec!["a".to_owned()],
+        ..RootfsReclaim::default()
+    };
+    assert_eq!(reclaim_warning(&Ok(removed_only)), None);
 }

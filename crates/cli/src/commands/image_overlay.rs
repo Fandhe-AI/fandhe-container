@@ -11,18 +11,21 @@
 //!
 //! delete は upper・work・空の rootfs を消す（core の `remove_overlay_dirs`）。CLI の delete は既定の権限
 //! （ホストの実効 ID）で消すため、範囲写像のコンテナが upper に subuid 所有の物を残すと消さずに残す。
+//!
+//! `image rm`・`image prune` の後の回収は [`reclaim_after_image_gc`]（範囲写像の木は CLI では消さない）。
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::oci_runtime::{ImageManifestDigest, LifecycleOp, OciRuntimeError};
 use fandhe_container_core::traits::{ErrorCode, StateRecord, TraitError};
 use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::{
-    ImageStore, ROOTFS_SUBDIR, RootfsRecordError, RootfsUnpackRequest, RootfsUnpackSteps,
+    ImageStore, ROOTFS_SUBDIR, RootfsReclaim, RootfsRecordError, RootfsUnpackRequest,
+    RootfsUnpackSteps,
 };
 use fandhe_container_oci::layer::extract::{
     ExtractBudget, ExtractLimits, ExtractOptions, ExtractRoot, ImageLayer, OwnershipPolicy,
@@ -37,6 +40,10 @@ use super::create_start::record_pre_core_failure;
 use super::image::{Stage, map_code, trait_failure};
 use super::image_unpack::{MAX_IMAGE_BYTES, UNPACK_DEADLINE};
 use super::oci_recorder::CliOciRecorder;
+use super::stop_delete::{
+    WARNING_WRITE_TIMEOUT, emit_warning_bounded, warn_event, warn_line, write_warning_to_stderr,
+};
+use fandhe_container_core::logging::{LogEvent, LogValue};
 
 /// start と同じ権限モデルの解決から展開設定を作る（cri の `resolve_extract_identity` と同じ対応表）。
 ///
@@ -244,6 +251,82 @@ fn ensure_lower(
         .join("sha256")
         .join(hex)
         .join(ROOTFS_SUBDIR))
+}
+
+/// `image rm`・`image prune` の後の回収の期限（plugin-cri の `RemoveImage` の後と同じ）。
+const RECLAIM_BUDGET: Duration = Duration::from_secs(30);
+
+const EVT_ROOTFS_RECLAIM: LogEvent = warn_event("image_rootfs_reclaim_incomplete");
+
+/// `image rm`・`image prune` の成功の後に、参照の無い展開済み rootfs を回収する（OCI-7・SEC-5・CLI-1）。
+///
+/// - 前提: oci の `@lock` を持っていない（ロックの順は `@reclaim-lock` ＞ `@lock`）
+/// - 範囲写像: CLI に user namespace の削除 helper が無いため、ホスト権限で消さず `FAILED_PRECONDITION` の失敗にする。
+///   木は `rootfs/reclaim/` に残り、plugin-cri の次の回収が消す（plugin-cri を動かさない構成では残る。#5697）
+/// - 展開設定を解決できなければ回収しない（plugin-cri と同じ）
+/// - stdout・終了コードは変えない。busy・failed・エラーのときだけ stderr に warn を 1 行出す
+pub(super) fn reclaim_after_image_gc(store: &ImageStore) {
+    let Ok(options) = resolve_extract_options() else {
+        return;
+    };
+    let in_userns = matches!(
+        options.ownership,
+        OwnershipPolicy::ChownInUserNamespace { .. }
+    );
+    let line = reclaim_warning(&reclaim_rootfs(store, in_userns, RECLAIM_BUDGET));
+    if let Some(line) = line {
+        emit_warning_bounded(line, write_warning_to_stderr, WARNING_WRITE_TIMEOUT);
+    }
+}
+
+/// 回収の本体。`in_userns` なら木を消さずに各エントリを失敗にする（[`reclaim_after_image_gc`] の範囲写像）。
+fn reclaim_rootfs(
+    store: &ImageStore,
+    in_userns: bool,
+    budget: Duration,
+) -> Result<RootfsReclaim, OciError> {
+    let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
+        OciError::new(OciErrorCode::InvalidArgument, "reclaim budget is too large")
+    })?;
+    store.reclaim_unused_rootfs(&mut |e| {
+        if in_userns {
+            return Err(OciError::new(
+                OciErrorCode::FailedPrecondition,
+                "subordinate-owned tree removal is not available",
+            ));
+        }
+        e.remove_rootfs_until(deadline)
+    })
+}
+
+/// 回収の結果の warn 行（件数と最初の失敗の code だけで、パス・hex は含めない）。何も残らなければ `None`。
+fn reclaim_warning(r: &Result<RootfsReclaim, OciError>) -> Option<String> {
+    const LEFT: &str = "unreferenced image rootfs trees were left for a later reclaim; \
+        trees that could not be removed stay under rootfs/reclaim, and subordinate-owned trees \
+        are removed by the next plugin-cri reclaim";
+    match r {
+        Err(e) => Some(warn_line(
+            EVT_ROOTFS_RECLAIM,
+            &[
+                ("code", LogValue::Str(e.code().as_str())),
+                ("message", LogValue::Str(LEFT)),
+            ],
+        )),
+        Ok(r) if !r.busy && r.failed.is_empty() => None,
+        Ok(r) => {
+            let count = |n: usize| LogValue::U64(u64::try_from(n).unwrap_or(u64::MAX));
+            let mut fields = vec![
+                ("busy", LogValue::Bool(r.busy)),
+                ("removed", count(r.removed.len())),
+                ("failed", count(r.failed.len())),
+            ];
+            if let Some((_, code)) = r.failed.first() {
+                fields.push(("first_failure", LogValue::Str(code.as_str())));
+            }
+            fields.push(("message", LogValue::Str(LEFT)));
+            Some(warn_line(EVT_ROOTFS_RECLAIM, &fields))
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

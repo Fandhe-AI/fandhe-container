@@ -5401,6 +5401,111 @@ fn cli1_oci7_image_prune_removes_seeded_untagged_image_on_linux() {
     assert!(out.stderr.is_empty(), "stderr must be empty");
 }
 
+/// CLI-1・OCI-7・SEC-5（#5425）: `image prune` の後に参照の無い展開済み rootfs を回収し、タグのある木は残す。
+/// 範囲写像の利用者（subuid の行がある）では木を消さずに `rootfs/reclaim/` へ残し、warn を 1 行出す。
+/// 展開設定を解決できない（root など）なら回収しない。どれでも終了コードは 0。
+#[cfg(target_os = "linux")]
+#[test]
+fn cli1_oci7_5425_image_prune_reclaims_unreferenced_rootfs_on_linux() {
+    use fandhe_container_oci::image_management::ImageStore;
+    use fandhe_container_supervisor::extract_credentials::{
+        ExtractCredentials, resolve_self_extract_inputs,
+    };
+    let tmp = TmpDir::new("prune-reclaim");
+    let root = tmp.0.join("images");
+    make_image_root(&root);
+    let (kept, orphan) = {
+        let store = ImageStore::open(&root).expect("open images");
+        let kept = image_fixture::seed_image(
+            &store,
+            "reclaim-keep",
+            &image_fixture::three_layer_tars(),
+            None,
+            true,
+        );
+        let orphan = image_fixture::seed_image(
+            &store,
+            "reclaim-orphan",
+            &[image_fixture::tar_of(&[image_fixture::Entry::File(
+                "o", b"o",
+            )])],
+            None,
+            true,
+        );
+        (kept, orphan)
+    };
+    let root_s = root.to_str().expect("utf8");
+    let out = run(&[
+        "image",
+        "tag",
+        "--image-root",
+        root_s,
+        kept.manifest.as_str(),
+        "keep:v1",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let hex = |d: &fandhe_container_oci::reference::Digest| {
+        d.as_str()
+            .strip_prefix("sha256:")
+            .expect("sha256")
+            .to_owned()
+    };
+    let published = |h: &str| root.join("rootfs/sha256").join(h).join("rootfs");
+    for h in [hex(&kept.config), hex(&orphan.config)] {
+        std::fs::create_dir_all(published(&h).join("etc")).expect("tree");
+        std::fs::write(published(&h).join("etc/os"), b"tree").expect("file");
+    }
+    let out = run(&["image", "prune", "--image-root", root_s]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        stdout.starts_with(&format!("deleted\t{}\n", orphan.manifest.as_str())),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read(published(&hex(&kept.config)).join("etc/os")).expect("kept"),
+        b"tree"
+    );
+    let orphan_hex = hex(&orphan.config);
+    let parked = root
+        .join("rootfs/reclaim")
+        .join(&orphan_hex)
+        .join("rootfs/etc/os");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    match resolve_self_extract_inputs().and_then(|i| i.into_credentials()) {
+        Err(_) => {
+            assert!(
+                published(&orphan_hex).exists(),
+                "no reclaim without settings"
+            );
+            assert_eq!(stderr, "");
+        }
+        Ok(ExtractCredentials::RootlessSubordinateIds { .. }) => {
+            assert!(!published(&orphan_hex).exists());
+            assert_eq!(std::fs::read(&parked).expect("parked"), b"tree");
+            assert!(
+                stderr.starts_with(concat!(
+                    "{\"level\":\"warn\",\"event\":\"image_rootfs_reclaim_incomplete\",",
+                    "\"busy\":false,\"removed\":0,\"failed\":1,",
+                    "\"first_failure\":\"FAILED_PRECONDITION\",\"message\":"
+                )),
+                "{stderr}"
+            );
+            let facts = json_lines_contract::check_stream(
+                &out.stderr,
+                json_lines_contract::SHARED_MAX_LOG_LINE_BYTES,
+            )
+            .expect("one JSON object per line");
+            assert_eq!(facts.len(), 1, "{stderr}");
+        }
+        Ok(_) => {
+            assert!(!published(&orphan_hex).exists());
+            assert!(!parked.exists());
+            assert_eq!(stderr, "");
+        }
+    }
+}
+
 /// CLI-1・OCI-7・OCI-5（#2384）: Linux で `--image-root` を省いた `image ls` は `<--root>/.cri/images` を読む。
 #[cfg(target_os = "linux")]
 #[test]

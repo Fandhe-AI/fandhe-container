@@ -122,9 +122,10 @@ pub struct CriPluginBackends {
     #[cfg(unix)]
     extract_resolver: ExtractResolver,
     /// 解決結果の共有キャッシュ。`image_service` と `production_bundle_provider` が同じ値を使う（pull と create の
-    /// 展開設定を食い違わせない）。失敗は保持せず、毎回同じ解決器で再試行する（縮退しない）。
+    /// 展開設定を食い違わせない）。失敗は保持せず、毎回同じ解決器で再試行する（縮退しない）。在庫の回収も同じ枠を読む。
     #[cfg(unix)]
-    extract_options: Arc<std::sync::OnceLock<fandhe_container_oci::layer::extract::ExtractOptions>>,
+    extract_options:
+        Arc<std::sync::Mutex<Option<fandhe_container_oci::layer::extract::ExtractOptions>>>,
     /// `production()` が解決した状態ルート（bundle とイメージキャッシュの置き場の親。注入で組んだときは `None`）。
     state_root: Option<PathBuf>,
     /// `production()` が取った状態ルートのインスタンスロック（`.cri/@instance.lock`。注入で組んだときは `None`）。
@@ -178,7 +179,7 @@ impl CriPluginBackends {
             #[cfg(unix)]
             extract_resolver: Arc::new(crate::extract_identity::resolve_extract_identity),
             #[cfg(unix)]
-            extract_options: Arc::new(std::sync::OnceLock::new()),
+            extract_options: Arc::default(),
             state_root: None,
             _instance_lock: None,
             images: Arc::new(InMemoryImageStore::new()),
@@ -323,7 +324,7 @@ impl CriPluginBackends {
     }
 
     /// 展開設定の権限モデルの解決器を差し替える（試験専用 feature `pod-holder-test-support`。SEC-5・OCI-1・#2792）。
-    /// 解決済みのキャッシュだけ作り直す（未解決なら在庫の回収と共有する枠をそのまま使う）。
+    /// 解決済みの値は捨てる。枠は在庫の回収と共有したまま中身だけ空にする（回収が古い権限モデルで消さない）。
     #[cfg(all(unix, any(test, feature = "pod-holder-test-support")))]
     #[must_use]
     pub fn with_extract_identity_resolver(
@@ -334,8 +335,8 @@ impl CriPluginBackends {
         + 'static,
     ) -> Self {
         self.extract_resolver = Arc::new(resolver);
-        if self.extract_options.get().is_some() {
-            self.extract_options = Arc::new(std::sync::OnceLock::new());
+        if let Ok(mut cached) = self.extract_options.lock() {
+            *cached = None;
         }
         self
     }
@@ -346,12 +347,18 @@ impl CriPluginBackends {
     fn extract_options(
         &self,
     ) -> Result<fandhe_container_oci::layer::extract::ExtractOptions, CriError> {
-        if let Some(cached) = self.extract_options.get() {
-            return Ok(cached.clone());
+        // 解決の間も枠を持ち、解決を 1 回にする。
+        let mut cached = self
+            .extract_options
+            .lock()
+            .map_err(|_| CriError::internal("extract options cache is poisoned"))?;
+        if let Some(options) = &*cached {
+            return Ok(options.clone());
         }
         let identity = (self.extract_resolver)()?;
         let options = crate::extract_identity::extract_options_for(&identity);
-        Ok(self.extract_options.get_or_init(|| options).clone())
+        *cached = Some(options.clone());
+        Ok(options)
     }
 
     /// 展開設定の権限モデルを解決して保持する（起動時に受付の前に呼ぶ。失敗は縮退せず返す。SEC-5・CRI-2・#4764）。
@@ -517,8 +524,8 @@ impl CriPluginBackends {
     /// - 結果と失敗はログだけで、残りは次の回収が拾う（[`crate::rootfs_reclaim`]）
     #[cfg(unix)]
     pub fn startup_rootfs_reclaim_job(&self) -> Option<impl FnOnce() + Send + 'static> {
-        let (Some(root), Some(options)) = (&self.state_root, self.extract_options.get().cloned())
-        else {
+        let options = self.extract_options.lock().ok().and_then(|o| o.clone());
+        let (Some(root), Some(options)) = (&self.state_root, options) else {
             return None;
         };
         let images_root = root.join(CRI_IMAGE_STORE_SUBDIR);
@@ -2607,7 +2614,9 @@ pub fn production_image_store_in(
     state_root: &std::path::Path,
     recorder: Option<Arc<dyn OciOpRecorder>>,
     state: Option<Arc<dyn StateStore>>,
-    reclaim: Option<Arc<std::sync::OnceLock<fandhe_container_oci::layer::extract::ExtractOptions>>>,
+    reclaim: Option<
+        Arc<std::sync::Mutex<Option<fandhe_container_oci::layer::extract::ExtractOptions>>>,
+    >,
 ) -> Result<Arc<crate::image_inventory::PersistentImageStore>, CriError> {
     let root = prepare_private_dir(state_root, CRI_IMAGE_STORE_SUBDIR)
         .map_err(|_| CriError::failed_precondition("failed to prepare the image store"))?;
@@ -2815,6 +2824,39 @@ mod tests {
         let create = production_extract_config(&dir, &opts).expect("create");
         assert_eq!(pull.extract_options, opts);
         assert_eq!(create.extract_options, opts);
+    }
+
+    /// SEC-5・OCI-7・#5454: 解決後に解決器を差し替えると、在庫の回収と共有する枠の中身を空にし、次の解決の値を
+    /// 同じ枠に入れる（在庫が古い権限モデルの展開設定で回収し続けない）。
+    #[cfg(unix)]
+    #[test]
+    fn sec5_oci7_5454_resolver_swap_resets_options_shared_with_reclaim() {
+        use crate::extract_identity::{ExtractIdentity, extract_options_for};
+        let single = || ExtractIdentity::RootlessSingleId {
+            uid: 1000,
+            gid: 1000,
+        };
+        let store: Arc<dyn StateStore> = Arc::new(OneRecord::new(record(false)));
+        let rt = Arc::new(CoreLifecycleRuntime::with_recorder(
+            Arc::clone(&store),
+            Arc::new(OpRecorder::new()),
+        ));
+        let backends = CriPluginBackends::new(rt, store, Arc::new(UnimplementedNetwork))
+            .with_extract_identity_resolver(move || Ok(single()));
+        backends.prepare_extract_options().expect("first");
+        // `production_image_store_in` へ渡すのと同じ枠。
+        let shared = Arc::clone(&backends.extract_options);
+        assert_eq!(
+            shared.lock().expect("lock").clone(),
+            Some(extract_options_for(&single()))
+        );
+        let backends = backends.with_extract_identity_resolver(|| Ok(ExtractIdentity::Unsupported));
+        assert_eq!(shared.lock().expect("lock").clone(), None);
+        backends.prepare_extract_options().expect("second");
+        assert_eq!(
+            shared.lock().expect("lock").clone(),
+            Some(extract_options_for(&ExtractIdentity::Unsupported))
+        );
     }
 
     /// SEC-5・OCI-1・#2792: 解決は 1 回だけで pull / create が共有し、失敗は既定値へ縮退せず毎回同じ区分で失敗する。

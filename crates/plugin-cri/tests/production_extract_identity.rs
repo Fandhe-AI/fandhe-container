@@ -5,6 +5,7 @@
 //! 一時の `XDG_RUNTIME_DIR` つきの子プロセスとして起動する（`production_image_inventory.rs` と同じ方式）。
 //! 子の中で `with_extract_identity_resolver` に呼び出し回数を数える解決器を差し、公開入口だけを通して
 //! 「2 つの入口で解決は 1 回」「解決の失敗は縮退せず `FAILED_PRECONDITION` で両入口に伝わる」を具体値で照合する。
+//! 起動時の rootfs の回収のジョブが解決の後にだけ組まれ、参照の無い木を消すことも同じ方式で確かめる（OCI-7・#5454）。
 //! 非 root 前提を明示検証し、満たさなければ失敗させる。子の実行は期限つきで回収する（REPAIR-5）。
 #![cfg(target_os = "linux")]
 
@@ -13,11 +14,13 @@ mod exclusive_dir;
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use fandhe_container_core::state_store::CRI_IMAGE_STORE_SUBDIR;
 use fandhe_container_cri::error::{CriError, CriErrorCode};
 use fandhe_container_plugin_cri::adapter::CriPluginBackends;
 use fandhe_container_plugin_cri::extract_identity::ExtractIdentity;
@@ -77,6 +80,34 @@ fn child_phase() {
             assert_eq!(e2.code(), CriErrorCode::FailedPrecondition);
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
+        "reclaim" => {
+            let backends = backends.with_extract_identity_resolver(|| {
+                Ok(ExtractIdentity::RootlessSingleId {
+                    uid: 1000,
+                    gid: 1000,
+                })
+            });
+            // 展開設定が未解決の間は起動時の回収を組まない（消し方が決まらない）。
+            assert!(backends.startup_rootfs_reclaim_job().is_none());
+            backends.prepare_extract_options().expect("prepare");
+            let xdg = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("xdg"));
+            let sha = xdg
+                .join("fandhe-container")
+                .join(CRI_IMAGE_STORE_SUBDIR)
+                .join("rootfs")
+                .join("sha256");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&sha)
+                .expect("mkdir");
+            let orphan = sha.join("d4".repeat(32));
+            std::fs::create_dir_all(orphan.join("rootfs")).expect("tree");
+            std::fs::write(orphan.join("rootfs").join("f"), b"x").expect("file");
+            let job = backends.startup_rootfs_reclaim_job().expect("job");
+            job();
+            assert!(!orphan.exists(), "orphan tree remains");
+        }
         other => panic!("unknown phase {other}"),
     }
 }
@@ -116,4 +147,21 @@ fn sec5_oci1_2792_entrypoints_share_resolution_and_propagate_failure() {
         run_child(&xdg, phase);
         let _ = std::fs::remove_dir_all(&xdg);
     }
+}
+
+/// OCI-7・SEC-5・#5454: 本番の組み立てで、起動時の回収（`main.rs` が受付と並行に走らせるジョブ）は展開設定の解決後にだけ
+/// 組まれ、状態ルートの在庫の参照の無い木を消す。
+#[test]
+fn oci7_sec5_5454_startup_reclaim_job_runs_after_resolution() {
+    if std::env::var_os(ENV_PHASE).is_some() {
+        return;
+    }
+    assert!(
+        !is_root(),
+        "PRECONDITION FAILED: must run as non-root (the default state root would be a host path)"
+    );
+    let base = std::env::temp_dir().canonicalize().expect("temp dir");
+    let xdg = exclusive_dir::create_in(&base, "fc-cri-reclaim").expect("mkdir");
+    run_child(&xdg, "reclaim");
+    let _ = std::fs::remove_dir_all(&xdg);
 }

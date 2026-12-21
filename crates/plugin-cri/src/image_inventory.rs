@@ -38,8 +38,8 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use fandhe_container_core::traits::StateStore;
 use fandhe_container_cri::error::CriError;
@@ -54,6 +54,13 @@ use fandhe_container_oci::layer::extract::ExtractOptions;
 use fandhe_container_oci::reference::Digest;
 
 use crate::rootfs_reclaim::ReclaimWorker;
+
+/// 解決済みの展開設定の共有の枠（`None` は未解決。`crate::adapter` の解決器が埋め、試験の差し替えで空に戻る）。
+type SharedOptions = Arc<Mutex<Option<ExtractOptions>>>;
+
+fn resolved(options: &SharedOptions) -> Option<ExtractOptions> {
+    options.lock().ok().and_then(|o| o.clone())
+}
 
 /// 記録ファイル名（oci の `blobs/`・`staging/` の走査と `STALE_TMP_PREFIXES` に当たらないよう `@` で始める）。
 pub const CRI_IMAGE_RECORDS_FILE_NAME: &str = "@cri-image-records.json";
@@ -77,7 +84,7 @@ pub struct PersistentImageStore {
     /// `RemoveImage` の拒否時に参照を照合する状態ストア（`None` なら照合しない）。
     state: Option<Arc<dyn StateStore>>,
     /// `remove` の後の rootfs の回収に使う展開設定と、回収を走らせるスレッド（`None` なら回収しない）。
-    rootfs_reclaim: Option<(Arc<OnceLock<ExtractOptions>>, ReclaimWorker)>,
+    rootfs_reclaim: Option<(SharedOptions, ReclaimWorker)>,
 }
 
 impl std::fmt::Debug for PersistentImageStore {
@@ -140,12 +147,12 @@ impl PersistentImageStore {
     ///
     /// `options` は pull・create と同じ展開設定（範囲写像なら user namespace の helper で消す）。満たされる前は回収しない。
     #[must_use]
-    pub fn with_rootfs_reclaim(mut self, options: Arc<OnceLock<ExtractOptions>>) -> Self {
+    pub fn with_rootfs_reclaim(mut self, options: SharedOptions) -> Self {
         use crate::rootfs_reclaim::{REMOVE_IMAGE_RECLAIM_BUDGET, Trigger, reclaim_and_log};
         let (oci, opts) = (Arc::clone(&self.oci), Arc::clone(&options));
         let worker = ReclaimWorker::new(Trigger::RemoveImage, move || {
-            if let Some(o) = opts.get() {
-                reclaim_and_log(&oci, o, REMOVE_IMAGE_RECLAIM_BUDGET, Trigger::RemoveImage);
+            if let Some(o) = resolved(&opts) {
+                reclaim_and_log(&oci, &o, REMOVE_IMAGE_RECLAIM_BUDGET, Trigger::RemoveImage);
             }
         });
         self.rootfs_reclaim = Some((options, worker));
@@ -159,7 +166,7 @@ impl PersistentImageStore {
     ) -> Result<RemoveOutcome, ImageStoreError> {
         if let (Ok(RemoveOutcome::Removed { .. }), Some((opts, worker))) =
             (&r, &self.rootfs_reclaim)
-            && opts.get().is_some()
+            && resolved(opts).is_some()
         {
             worker.request();
         }

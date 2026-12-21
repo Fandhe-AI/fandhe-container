@@ -7,6 +7,9 @@
 //! - 出力形式は `run_list` の doc、`logs` の構文・`--follow`・終了コードと固定文言は `run_logs` の doc、
 //!   状態ルートの開き方と失敗時の文言は `store_open_failure`・`list_failure` の doc。delete でのコンテナログ
 //!   （`@container-logs/<id>.log*`）の削除は core の delete の成功後に `stop_delete` が行う。
+//! - `logs --follow` の期限（`FollowEnd::Deadline`）での終わりは、頼まれた範囲のログを出し切った正常な終わりなので op の
+//!   記録では成功として数える。停止との区別は stderr の警告 1 行で付ける（#5681）。op の outcome は成否の 2 値のまま
+//!   増やさない（メトリクスの契約を広げないため）。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
 //! - logs: 利用者向けの期限フラグ（`--until` 等）は v0.1 では足さない（決定（2026-12-10、窓口の判断）。理由は supervisor の

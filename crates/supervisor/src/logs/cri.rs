@@ -933,6 +933,8 @@ impl CriFileSink {
         // FS では元の名前に何も現れないまま拒否するので、公開した後の失敗の後始末（[`discard_created`] の退避）は、同じ
         // ディレクトリで使えると確かめた操作だけで行える（D6）。
         let stage = discard_stash_name();
+        // `linkat` は `/proc/self/fd` を辿るため、`/proc` の無い mount namespace では常に失敗し拒否になる。`O_EXCL` へは戻さない
+        // （失敗時に作ったファイルが元の名前に残る。[`tmpfile_unsupported_error`]）。supervisor はホストの `/proc` を見る前提。
         if crate::sys::link_fd_at(file.as_fd(), dir.as_fd(), &stage).is_err() {
             return Err(unopenable());
         }

@@ -147,10 +147,22 @@ impl PersistentImageStore {
     ///
     /// `options` は pull・create と同じ展開設定（範囲写像なら user namespace の helper で消す）。満たされる前は回収しない。
     #[must_use]
-    pub fn with_rootfs_reclaim(mut self, options: SharedOptions) -> Self {
-        use crate::rootfs_reclaim::{
-            BUSY_RETRY_DELAY, REMOVE_IMAGE_RECLAIM_BUDGET, Trigger, reclaim_retrying_busy,
-        };
+    pub fn with_rootfs_reclaim(self, options: SharedOptions) -> Self {
+        use crate::rootfs_reclaim::BUSY_RETRY_DELAY;
+        self.with_rootfs_reclaim_pause(options, || std::thread::sleep(BUSY_RETRY_DELAY))
+    }
+
+    /// [`Self::with_rootfs_reclaim`] の、busy のときにやり直す前の間を `pause` に差し替えた形。
+    ///
+    /// 試験のための口（結合試験が `pause` の中で `@reclaim-lock` を手放し、固定の sleep なしにやり直しを確かめる。REPAIR-12）。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_rootfs_reclaim_pause(
+        mut self,
+        options: SharedOptions,
+        pause: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        use crate::rootfs_reclaim::{REMOVE_IMAGE_RECLAIM_BUDGET, Trigger, reclaim_retrying_busy};
         let (oci, opts) = (Arc::clone(&self.oci), Arc::clone(&options));
         let worker = ReclaimWorker::new(Trigger::RemoveImage, move || {
             if let Some(o) = resolved(&opts) {
@@ -159,7 +171,7 @@ impl PersistentImageStore {
                     &o,
                     REMOVE_IMAGE_RECLAIM_BUDGET,
                     Trigger::RemoveImage,
-                    &|| std::thread::sleep(BUSY_RETRY_DELAY),
+                    &pause,
                 );
             }
         });

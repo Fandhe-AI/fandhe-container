@@ -629,7 +629,7 @@ impl LaunchSpec {
     ///
     /// - 前提: supervisor の再 launch が launch の前に呼び、launch と失敗時の後始末から戻るまで戻り値を保持する
     /// - 対象: overlay の仕様だけ。並んだ組み立てが upper を共有するのを防ぐ。ほかの仕様では何も取らない
-    /// - 待ち: ほかの保持者（create・delete・tmpfiles の走査）が短ければやり過ごすため、`wait` と [`RELAUNCH_LOCK_WAIT`] の短い方まで
+    /// - 待ち: ほかの保持者（create・delete・tmpfiles の走査）が短ければやり過ごすため、`wait` と 1 秒（`RELAUNCH_LOCK_WAIT`）の短い方まで
     /// - エラー: 待っても取れなければ `FailedPrecondition`（launch しない。fail-closed）
     pub fn lock_for_relaunch(&self, wait: Duration) -> Result<RelaunchLock, TraitError> {
         let Some(pins) = self.rootfs_overlay() else {

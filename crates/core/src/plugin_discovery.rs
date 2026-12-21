@@ -89,6 +89,17 @@ pub const MAX_TOTAL_CANDIDATES: usize = 4096;
 // どちらか片方だけの変更をビルドで検出する。
 const _: () = assert!(MAX_TOTAL_CANDIDATES <= MAX_REGISTRY_ENTRIES);
 
+/// 発見の走査・レジストリの作成が既定の探索先で返しうるコード（PLUG-11）。
+///
+/// 読めない探索先は `PermissionDenied`、上限超過は `FailedPrecondition`、その他は `Internal`。
+/// core の `BackendOpenError::discovery_failed` が保ち、cli はこの集合で発見の失敗を逆引きする。
+/// 走査のソースとの一致は `plug11_5002_discovery_codes_match_scan_sources` が照合する。
+pub const DISCOVERY_FAILED_CODES: [ErrorCode; 3] = [
+    ErrorCode::PermissionDenied,
+    ErrorCode::FailedPrecondition,
+    ErrorCode::Internal,
+];
+
 /// `PATH` から採用するディレクトリ数の上限。超過は切り捨てず fail-closed で拒否する。
 pub const MAX_PATH_SEARCH_DIRS: usize = 256;
 
@@ -713,6 +724,49 @@ pub fn write_path_warnings(report: &DiscoveryReport, out: &mut dyn Write) -> std
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PLUG-11・#5002: 走査とレジストリのソース（試験と定数自身を除く）が作るコードの集合が
+    /// [`DISCOVERY_FAILED_CODES`] と一致する。`InvalidArgument` は `PATH` 区分の管理ディレクトリの拒否
+    /// （`reject_path_kind`）だけで、既定の探索先は `PATH` 区分を含まないため入口からは届かない（下で確かめる）。
+    #[test]
+    fn plug11_5002_discovery_codes_match_scan_sources() {
+        let sources = [
+            include_str!("plugin_discovery.rs"),
+            include_str!("plugin_discovery/registry.rs"),
+        ];
+        let mut found = std::collections::BTreeSet::new();
+        for src in sources {
+            let mut body = src
+                .split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap()
+                .to_owned();
+            if let Some(start) = body.find("pub const DISCOVERY_FAILED_CODES") {
+                let end = start + body[start..].find("];").unwrap();
+                body.replace_range(start..end, "");
+            }
+            for line in body.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for rest in line.split("ErrorCode::").skip(1) {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .collect();
+                    found.insert(name);
+                }
+            }
+        }
+        assert!(found.remove("InvalidArgument"), "{found:?}");
+        let want: std::collections::BTreeSet<String> = DISCOVERY_FAILED_CODES
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .collect();
+        assert_eq!(found, want);
+        assert!(
+            default_search_dirs()
+                .iter()
+                .all(|d| d.kind() != PluginDirKind::Path)
+        );
+    }
 
     /// ERR-1・PLUG-11: PATH 警告の `path` は表示を乱す文字を空白へ置換し 4096 バイトで打ち切る。
     #[test]

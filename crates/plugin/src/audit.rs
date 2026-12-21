@@ -27,6 +27,13 @@ use std::path::Path;
 pub const PEER_AUTH_AUDIT_LOG_CAPACITY: usize = 256;
 /// 監査枠の最大バイト数（`crates/io` の監査枠と同値）。
 pub const MAX_PEER_AUTH_AUDIT_LOG_BUFFER_BYTES: usize = 128 * 1024;
+/// 拒否行の `socket_path` の最大バイト数（UTF-8 化した後。ERR-4・SEC-4）。
+///
+/// `sockaddr_un` の `sun_path` は Linux 108・macOS 104 バイトで、非 UTF-8 の 1 バイトは置換で
+/// 最大 3 バイト（U+FFFD）に増える。108 × 3 = 324 を上回る固定値にし、bind / connect できる
+/// パスは置換後も切り詰めずに出す。JSON の最悪のエスケープ（制御文字 1 バイト → 6 バイト）でも
+/// 行は 4 KiB 未満に収まる。
+pub const PEER_AUTH_SOCKET_PATH_MAX_BYTES: usize = 512;
 
 /// 拒否が起きた側（accept = core の listener、connect = plugin の client）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +131,8 @@ struct EventLine<'a> {
     socket_path: &'a str,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     socket_path_lossy: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
 }
 
 impl PeerAuthRejection<'_> {
@@ -131,9 +140,19 @@ impl PeerAuthRejection<'_> {
     ///
     /// socket パスは untrusted（connect はパスを呼び出し側が指定する）なため serde_json で
     /// エスケープし、1 行 1 イベントを保つ。非 UTF-8 は置換し `socket_path_lossy` を付ける。
+    /// 置換後のパスが [`PEER_AUTH_SOCKET_PATH_MAX_BYTES`] を超えるときは UTF-8 の文字の境目で
+    /// 切り詰め、末尾に `"truncated":true`（core・cli と同じキー）を付けて行の長さを有界にする。
+    /// 型（上限つき newtype）で拒まないのは、拒否の監査は黙って捨てられない（SEC-4）ためと、
+    /// 公開の `socket_path: &Path` を変えずに済むため。
     pub fn to_json_line(&self) -> String {
         let lossy_path = self.socket_path.to_string_lossy();
         let lossy = self.socket_path.to_str().is_none();
+        let mut end = lossy_path.len().min(PEER_AUTH_SOCKET_PATH_MAX_BYTES);
+        while end > 0 && !lossy_path.is_char_boundary(end) {
+            end -= 1;
+        }
+        // `end` は文字境界のため `get` は常に `Some` だが、panic を避けて空文字へ倒す。
+        let shown = lossy_path.get(..end).unwrap_or_default();
         let line = EventLine {
             event: "plugin_peer_auth",
             op: self.op.as_str(),
@@ -146,8 +165,9 @@ impl PeerAuthRejection<'_> {
             peer_pid: self.peer_pid,
             consecutive_rejections: self.consecutive_rejections,
             backoff_ms: self.backoff_ms,
-            socket_path: &lossy_path,
+            socket_path: shown,
             socket_path_lossy: lossy,
+            truncated: end < lossy_path.len(),
         };
         // 文字列・数値のみの struct は符号化に失敗しない。万一でも固定の代替行で 1 行を保つ。
         serde_json::to_string(&line).unwrap_or_else(|_| {
@@ -350,6 +370,92 @@ mod tests {
         let line = ev(PeerAuthRejectReason::UidMismatch, Some(1), &p).to_json_line();
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["socket_path_lossy"], true);
+    }
+
+    /// ERR-4・SEC-4: 上限ちょうどのパスは切り詰めず、`truncated` キーも付かない（バイト列を完全一致で固定）。
+    #[test]
+    fn err4_sec4_socket_path_at_limit_is_unchanged() {
+        let raw = format!("/{}", "a".repeat(PEER_AUTH_SOCKET_PATH_MAX_BYTES - 1));
+        let line = ev(
+            PeerAuthRejectReason::UidMismatch,
+            Some(1000),
+            Path::new(&raw),
+        )
+        .to_json_line();
+        assert_eq!(
+            line,
+            format!(
+                "{{\"event\":\"plugin_peer_auth\",\"op\":\"accept\",\"outcome\":\"error\",\"reason\":\"peer_uid_mismatch\",\"code\":\"PERMISSION_DENIED\",\"expected_uid\":1001,\"peer_uid\":1000,\"socket_path\":\"{raw}\"}}"
+            )
+        );
+    }
+
+    /// ERR-4・SEC-4: 上限を超えるパスは上限まで切り詰め、末尾に `"truncated":true` が付く。
+    #[test]
+    fn err4_sec4_socket_path_over_limit_is_truncated_exact() {
+        let raw = format!("/{}", "a".repeat(1000));
+        let line = ev(
+            PeerAuthRejectReason::UidMismatch,
+            Some(1000),
+            Path::new(&raw),
+        )
+        .to_json_line();
+        let kept = "a".repeat(PEER_AUTH_SOCKET_PATH_MAX_BYTES - 1);
+        assert_eq!(
+            line,
+            format!(
+                "{{\"event\":\"plugin_peer_auth\",\"op\":\"accept\",\"outcome\":\"error\",\"reason\":\"peer_uid_mismatch\",\"code\":\"PERMISSION_DENIED\",\"expected_uid\":1001,\"peer_uid\":1000,\"socket_path\":\"/{kept}\",\"truncated\":true}}"
+            )
+        );
+    }
+
+    /// ERR-4・SEC-4: 最悪のエスケープ（制御文字）の巨大パスでも 1 行で、長さは上限から計算した値以下。
+    #[test]
+    fn err4_sec4_huge_escaped_socket_path_line_is_bounded() {
+        let empty = ev(PeerAuthRejectReason::UidMismatch, Some(1000), Path::new("")).to_json_line();
+        // 制御文字 1 バイトは `\u0001` の 6 バイト。付く印は `,"truncated":true`。
+        let bound = empty.len() + 6 * PEER_AUTH_SOCKET_PATH_MAX_BYTES + ",\"truncated\":true".len();
+        let raw = "\u{1}".repeat(100_000);
+        let line = ev(
+            PeerAuthRejectReason::UidMismatch,
+            Some(1000),
+            Path::new(&raw),
+        )
+        .to_json_line();
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert_eq!(line.len(), bound);
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            v["socket_path"],
+            "\u{1}".repeat(PEER_AUTH_SOCKET_PATH_MAX_BYTES)
+        );
+        assert_eq!(v["truncated"], true);
+    }
+
+    /// ERR-4・SEC-4: 切り詰めは UTF-8 の文字の境目で行う（3 バイト文字を途中で割らない）。
+    #[test]
+    fn err4_sec4_socket_path_truncates_on_char_boundary() {
+        let raw = format!("/{}", "あ".repeat(300));
+        let line = ev(PeerAuthRejectReason::UidMismatch, Some(1), Path::new(&raw)).to_json_line();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        // 1 + 3 × 170 = 511 バイト。171 文字目は 514 バイトで上限 512 を超える。
+        assert_eq!(v["socket_path"], format!("/{}", "あ".repeat(170)));
+        assert_eq!(v["truncated"], true);
+    }
+
+    /// ERR-4・SEC-4: `sun_path` の上限（108 バイト）の非 UTF-8 パスは置換後（322 バイト）も切り詰めない。
+    #[cfg(unix)]
+    #[test]
+    fn err4_sec4_max_sockaddr_non_utf8_path_is_not_truncated() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut raw = vec![b'/'];
+        raw.extend(std::iter::repeat_n(0xff_u8, 107));
+        let p = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+        let line = ev(PeerAuthRejectReason::UidMismatch, Some(1), &p).to_json_line();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["socket_path"], format!("/{}", "\u{fffd}".repeat(107)));
+        assert_eq!(v["socket_path_lossy"], true);
+        assert!(v.get("truncated").is_none(), "{line}");
     }
 
     /// SEC-4: 容量超過は捨てず集約行 1 行（count = 超過件数）になる。

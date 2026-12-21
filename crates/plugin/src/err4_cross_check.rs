@@ -5,14 +5,13 @@
 //! （`tests/support/json_lines_contract.rs`。本 crate と同じ `MIT OR Apache-2.0`）を取り込んで形式を保つ。
 //!
 //! 対象: `plugin_peer_auth`（拒否 1 行・集約行）・`plugin_child_cleanup`・`grpc_op_stats`（`grpc` feature）。
-//! 最大長の入力: `socket_path` は呼び出し元が bind / connect 済みの `sockaddr_un` に縛られる
-//! （Linux 108・macOS 104 バイト）ため、その上限内の最大長で見る。`to_json_line` 自体には型としての
-//! 上限が無い（製品コードの観察事項。本試験は検査器を緩めず、上限内で 1 行 1 JSON を確かめる）。
+//! 最大長の入力: `socket_path` は `sockaddr_un` の上限（Linux 108 バイト）内の最大長と、
+//! `PEER_AUTH_SOCKET_PATH_MAX_BYTES` を超えて切り詰められる長さの両方で見る。
 
 use crate::ChildCleanupFailure;
 use crate::audit::{
-    JsonLinesPeerAuthObserver, PeerAuthObserver, PeerAuthOp, PeerAuthRejectReason,
-    PeerAuthRejection,
+    JsonLinesPeerAuthObserver, PEER_AUTH_SOCKET_PATH_MAX_BYTES, PeerAuthObserver, PeerAuthOp,
+    PeerAuthRejectReason, PeerAuthRejection,
 };
 use crate::error::PluginErrorCode;
 use std::path::Path;
@@ -52,6 +51,13 @@ fn err4_3122_peer_auth_line_hostile_and_max_path() {
     let f = check_body(&line, SHARED_MAX_LOG_LINE_BYTES).unwrap();
     assert_eq!(f.str_of("socket_path"), Some(max.as_str()));
     assert!(line.len() < SHARED_MAX_LOG_LINE_BYTES);
+
+    let huge = format!("/{}", HOSTILE_TEXT.repeat(1000));
+    let line = rejection(Path::new(&huge)).to_json_line();
+    let f = check_body(&line, SHARED_MAX_LOG_LINE_BYTES).unwrap();
+    assert_eq!(f.bool_of("truncated"), Some(true));
+    let shown = f.str_of("socket_path").unwrap();
+    assert!(huge.starts_with(shown) && shown.len() <= PEER_AUTH_SOCKET_PATH_MAX_BYTES);
 }
 
 /// ERR-4・#3122: 非 UTF-8 のパスは置換され `socket_path_lossy` が付く。

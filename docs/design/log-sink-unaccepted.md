@@ -7,7 +7,7 @@
 
 - `LogSink::append_part`・`flush` の `Err` は、「この行を受理しなかった」と「そのストリームでは以後呼ぶな」の 2 つを兼ねる。
   捕捉の `LineSplitter`（`crates/supervisor/src/logs.rs`）は `Err` を見ると以後 sink を呼ばない
-- 開き直しで復旧できる出力先（CRI ログの `CriFileSink`・#4945）や、一時的な詰まりで捨てる列つきの出力先（`QueuedLogSink`・#4951）には、
+- 開き直しで復旧できる出力先（CRI ログの `CriFileSink`）や、一時的な詰まりで捨てる列つきの出力先（`QueuedLogSink`）には、
   「受理しなかったが止めるな」が要る。型にその値が無いと、受理しなかった行を `Ok` で返すことになり、
   `StreamSummary::discarded_lines` と `error_code` に載らない
 
@@ -31,10 +31,18 @@
 
 ## 利用先と範囲
 
-- 本変更の時点の main には `Unaccepted` を返す sink は無い。利用先は #4945（`TeeLogSink` が両方の出力先の未受理を返す）と
-  #4951（`QueuedLogSink` が満杯の待ちで捨てた行を返す）
-- 挙動は試験用の sink（未受理を返した後に受理へ戻る）で固定する: `sup7_4957_unaccepted_lines_are_counted_and_capture_continues`・
+`Unaccepted` を返す sink と、その挙動を固定する試験:
+
+- `TeeLogSink`（`crates/supervisor/src/logs/cri.rs`）: どの出力先も受理しなかった行（オーナー判断 1）。
+  副の `CriFileSink` は失敗状態を自分で持ち（`owns_failure_state`）、開き直すまで Tee から呼ばれ続ける。
+  試験 `cri2_4652_tee_returns_unaccepted_when_no_destination_accepts`・
+  `cri2_4652_unaccepted_lines_are_counted_and_capture_resumes_after_reopen`（`crates/supervisor/tests/control_reopen_log.rs`）
+- `QueuedLogSink`（`crates/supervisor/src/logs/queued.rs`）: 列が満杯で捨てた断片（`ResourceExhausted`）・締め切り後の追記
+  （`FailedPrecondition`）・回復しうる記録先の失敗中（記録先のコード）。満杯の扱いは [container-log-queue-drop](container-log-queue-drop.md) の D2。
+  試験 `sup7_4946_full_queue_drops_without_waiting`
+- `LineSplitter` の数え方は、試験用の sink（未受理を返した後に受理へ戻る）で固定する: `sup7_4957_unaccepted_lines_are_counted_and_capture_continues`・
   `sup7_4957_unaccepted_fragments_count_the_line_once`・`sup7_4957_unaccepted_flush_keeps_capture_running`・
   `sup7_4957_unaccepted_then_err_counts_the_line_once`・`sup7_4957_bounded_flush_maps_unaccepted_to_err`・
-  `sup7_4957_default_outcome_maps_ok_and_err`
-- 本変更は型と `LineSplitter` まで。`TeeLogSink`・`QueuedLogSink` の載せ替えはそれぞれ #4945・#4951 で行う
+  `sup7_4957_default_outcome_maps_ok_and_err`（`crates/supervisor/src/logs.rs`）、
+  `sup7_4957_capture_counts_unaccepted_lines_and_delivers_after_recovery`・`sup7_4957_cancel_reports_unaccepted_flush_as_err`
+  （`crates/supervisor/tests/log_capture.rs`）

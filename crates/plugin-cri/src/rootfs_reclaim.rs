@@ -8,7 +8,8 @@
 //!   削除へ縮退せず失敗にする（subuid 所有の木を部分的に消して残骸を増やさない）
 //! - 権限モデルの変化: 範囲写像の行を外した後は前の木を消せず、毎回 `failed` に残す（消し方を推測で選ばない）。
 //!   手順は `docs/setup/rootfs-reclaim-recovery.md`
-//! - 失敗・busy: oci が `reclaim/` に残し、次の回収が拾う。ここでは 1 行のログに出すだけで、呼び出し元の結果は変えない
+//! - 失敗・busy: oci が `reclaim/` に残し、次の回収が拾う。ここでは 1 行のログに出すだけで、呼び出し元の結果は変えない。
+//!   `RemoveImage` の後の回だけは busy なら間を置いて 1 回やり直す（[`reclaim_retrying_busy`]）
 //! - 範囲: `RemoveImage` は oci の在庫の manifest をまだ外さない（#5424）。今消えるのは、在庫に参照の無い孤児と、
 //!   CLI の `image rm`・`image prune` で manifest が外れた木だけ
 
@@ -171,17 +172,31 @@ pub(crate) fn outcome_line(
     }
 }
 
-/// 回収して結果を stderr の構造化ログへ出す（呼び出し元の結果は変えない）。
-pub(crate) fn reclaim_and_log(
+/// `RemoveImage` の後の回収が busy のとき、やり直す前に置く間（起動時の回収が `@reclaim-lock` を持てる最大の長さに、
+/// 期限の後の sync の分を足す）。
+pub(crate) const BUSY_RETRY_DELAY: Duration =
+    STARTUP_RECLAIM_BUDGET.saturating_add(Duration::from_secs(5));
+
+/// 回収して最後の回の結果を stderr の構造化ログへ出す。busy なら `pause` の後に 1 回だけやり直す（OCI-7・REPAIR-5）。
+///
+/// やり直すのは、`RemoveImage` で外れた木を、起動時の回収と重なったために次の `RemoveImage` か再起動まで残さないため。
+/// やり直しも busy なら、そのままログに出して終える（呼び出し元の結果は変えない）。
+pub(crate) fn reclaim_retrying_busy(
     store: &OciImageStore,
     options: &ExtractOptions,
     budget: Duration,
     trigger: Trigger,
-) {
-    let r = reclaim_unused_rootfs(store, options, budget);
+    pause: &dyn Fn(),
+) -> Result<RootfsReclaim, OciError> {
+    let mut r = reclaim_unused_rootfs(store, options, budget);
+    if matches!(&r, Ok(o) if o.busy) {
+        pause();
+        r = reclaim_unused_rootfs(store, options, budget);
+    }
     if let Some(line) = outcome_line(trigger, &r) {
         let _ = crate::telemetry::stderr_sink().submit(line);
     }
+    r
 }
 
 /// 回収を呼び出し元の外の 1 本のスレッドで走らせる（REPAIR-5）。
@@ -298,6 +313,76 @@ mod tests {
         assert_eq!(r.failed, vec![]);
         assert!(!tree.exists());
         assert!(!t.join("rootfs/reclaim").join(HEX).exists());
+    }
+
+    /// 別の回収の代わりに `@reclaim-lock` を持つ。
+    fn hold_reclaim_lock(root: &Path) -> std::fs::File {
+        let f =
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(root.join(
+                    fandhe_container_oci::image_management::IMAGE_STORE_RECLAIM_LOCK_FILE_NAME,
+                ))
+                .expect("open lock");
+        f.try_lock().expect("hold");
+        f
+    }
+
+    /// OCI-7・REPAIR-5（#5424）: busy なら間（`pause`）の後に 1 回だけやり直し、その間に外れたロックの後で木を消す。
+    #[test]
+    fn oci7_5424_busy_reclaim_retries_once_after_pause() {
+        let t = root("busy-retry");
+        let tree = orphan(&t);
+        let store = OciImageStore::open(&t).expect("open");
+        let held = Mutex::new(Some(hold_reclaim_lock(&t)));
+        let pauses = std::sync::atomic::AtomicUsize::new(0);
+        let r = reclaim_retrying_busy(
+            &store,
+            &ExtractOptions::new(),
+            REMOVE_IMAGE_RECLAIM_BUDGET,
+            Trigger::RemoveImage,
+            &|| {
+                pauses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(held.lock().expect("held").take());
+            },
+        )
+        .expect("reclaim");
+        assert_eq!(pauses.into_inner(), 1);
+        assert!(!r.busy);
+        assert_eq!(r.removed, vec![HEX.to_owned()]);
+        assert!(!tree.exists());
+    }
+
+    /// OCI-7・REPAIR-5（#5424）: やり直しも busy なら、それ以上やり直さず busy を返し、木に触れない。
+    #[test]
+    fn oci7_5424_busy_retry_is_bounded_to_once() {
+        let t = root("busy-twice");
+        let tree = orphan(&t);
+        let store = OciImageStore::open(&t).expect("open");
+        let _held = hold_reclaim_lock(&t);
+        let pauses = std::sync::atomic::AtomicUsize::new(0);
+        let r = reclaim_retrying_busy(
+            &store,
+            &ExtractOptions::new(),
+            REMOVE_IMAGE_RECLAIM_BUDGET,
+            Trigger::RemoveImage,
+            &|| {
+                pauses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .expect("reclaim");
+        assert_eq!(pauses.into_inner(), 1);
+        assert_eq!(
+            r,
+            RootfsReclaim {
+                busy: true,
+                ..RootfsReclaim::default()
+            }
+        );
+        assert!(tree.join("rootfs/etc/f").is_file());
     }
 
     /// SEC-5: 範囲写像の展開設定では helper 側の削除だけを呼び、失敗してもホスト権限で消さない。

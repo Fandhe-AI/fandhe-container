@@ -148,11 +148,19 @@ impl PersistentImageStore {
     /// `options` は pull・create と同じ展開設定（範囲写像なら user namespace の helper で消す）。満たされる前は回収しない。
     #[must_use]
     pub fn with_rootfs_reclaim(mut self, options: SharedOptions) -> Self {
-        use crate::rootfs_reclaim::{REMOVE_IMAGE_RECLAIM_BUDGET, Trigger, reclaim_and_log};
+        use crate::rootfs_reclaim::{
+            BUSY_RETRY_DELAY, REMOVE_IMAGE_RECLAIM_BUDGET, Trigger, reclaim_retrying_busy,
+        };
         let (oci, opts) = (Arc::clone(&self.oci), Arc::clone(&options));
         let worker = ReclaimWorker::new(Trigger::RemoveImage, move || {
             if let Some(o) = resolved(&opts) {
-                reclaim_and_log(&oci, &o, REMOVE_IMAGE_RECLAIM_BUDGET, Trigger::RemoveImage);
+                let _ = reclaim_retrying_busy(
+                    &oci,
+                    &o,
+                    REMOVE_IMAGE_RECLAIM_BUDGET,
+                    Trigger::RemoveImage,
+                    &|| std::thread::sleep(BUSY_RETRY_DELAY),
+                );
             }
         });
         self.rootfs_reclaim = Some((options, worker));

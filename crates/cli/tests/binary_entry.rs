@@ -5401,8 +5401,8 @@ fn cli1_oci7_image_prune_removes_seeded_untagged_image_on_linux() {
     assert!(out.stderr.is_empty(), "stderr must be empty");
 }
 
-/// 回収の試験の在庫: `keep:v1` のタグつきの像とタグの無い像を載せ、両方の展開済みの木を置く。
-/// 戻り値は（タグつきの像の config の hex、タグの無い像の manifest、その config の hex）。
+/// 回収の試験の在庫: `keep:v1` のタグつきのイメージとタグの無いイメージを載せ、両方の展開済みの木を置く。
+/// 戻り値は（タグつきのイメージの config の hex、タグの無いイメージの manifest、その config の hex）。
 #[cfg(target_os = "linux")]
 fn seed_reclaim_fixture(root: &std::path::Path) -> (String, String, String) {
     use fandhe_container_oci::image_management::ImageStore;

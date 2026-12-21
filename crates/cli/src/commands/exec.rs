@@ -468,8 +468,9 @@ mod linux {
     /// 子は最初の出力として開始行（`<接頭辞><nonce>\n`）を同じ pipe へ書くため、pipe 内の順序で wrapper の診断と
     /// 子の出力が分かれる。1 回の read に両方が入っても開始行の位置で切る。開始行が現れないまま終わったときは
     /// 何も流さない（子が走っていない＝wrapper の失敗。親は固定文言の構造化エラーにする）。終了で `done` を立てる。
-    /// 書き込みは `out()`（本番は stderr のロック）を通し、`guard` が切り離されたら書かずに終わる（ERR-1。
-    /// 親が待ち終えた後に最終のエラー行より後へ書かない。[`LateWriteGuard`]）。
+    /// 書き込みは `out()`（本番は stderr のロック）を通し、`guard` が切り離された後は書かない（ERR-1。
+    /// 親が待ち終えた後に最終のエラー行より後へ書かない。[`LateWriteGuard`]）。切り離した後も EOF まで読み捨てる
+    /// （読み端を閉じると、まだ走る子が SIGPIPE で死に、親の `try_wait` が本来の終了状態でなくそれを拾う）。
     fn forward_after_start<W: std::io::Write>(
         mut stderr: impl Read,
         nonce: String,
@@ -480,6 +481,7 @@ mod linux {
         let needle = format!("{START_LINE_PREFIX}{nonce}\n").into_bytes();
         let mut scan: Vec<u8> = Vec::new();
         let mut started = false;
+        let mut abandoned = false;
         let mut buf = [0u8; STDERR_CHUNK];
         while let Ok(n) = stderr.read(&mut buf) {
             let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
@@ -505,10 +507,8 @@ mod linux {
                     }
                 }
             };
-            if !rest.is_empty()
-                && matches!(guard.write_locked(out(), rest), GuardedWrite::Abandoned)
-            {
-                break;
+            if !rest.is_empty() && !abandoned {
+                abandoned = matches!(guard.write_locked(out(), rest), GuardedWrite::Abandoned);
             }
             if started {
                 scan.clear();
@@ -519,6 +519,7 @@ mod linux {
 
     /// 子が終わった直後の出力を取りこぼさないよう、転送の終了（`drained`）を `wait` だけ待ち、転送を切り離す。
     /// 戻った後は転送のスレッドが書かない（以後に出す最終のエラー行より後へ子の出力が出ない。ERR-1・REPAIR-5）。
+    /// 転送は切り離した後も読み捨てを続けるので、子に SIGPIPE を起こさない。
     fn await_drain(
         drained: &std::sync::atomic::AtomicBool,
         forwarding: &LateWriteGuard,

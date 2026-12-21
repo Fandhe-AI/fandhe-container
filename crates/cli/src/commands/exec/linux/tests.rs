@@ -720,7 +720,8 @@ impl std::io::Write for SharedOut {
 }
 
 /// ERR-1・REPAIR-5・#5671: 子が stderr を開いたままで転送の終了を待ち切れなかった後は、転送のスレッドが
-/// 子の出力を最終のエラー行より後に書かない（期限の前に読んだ分は書いてある）。
+/// 子の出力を最終のエラー行より後に書かない（期限の前に読んだ分は書いてある）。切り離した後も読み端を閉じず、
+/// 後から書く子が BrokenPipe（本番では SIGPIPE）にならない。
 #[test]
 fn err1_5671_forwarder_does_not_write_after_the_drain_wait_expires() {
     use std::io::Write as _;
@@ -750,7 +751,12 @@ fn err1_5671_forwarder_does_not_write_after_the_drain_wait_expires() {
     await_drain(&drained, &forwarding, Duration::from_millis(1));
     assert!(!drained.load(Ordering::SeqCst));
     out.lock().unwrap().extend_from_slice(b"final\n");
-    writer.write_all(b"late\n").unwrap();
+    // pipe の容量（Linux の既定 64 KiB）を超えて書く。読み端が閉じれば書き込みは途中で BrokenPipe になり、
+    // 読み捨てが続けば書き切れる（待ちの順序は pipe の満杯で決まり、時間に依らない）。
+    let late = b"late\n".repeat(1 << 18);
+    writer
+        .write_all(&late)
+        .expect("the forwarder keeps draining the pipe after it is abandoned");
     drop(writer);
     forwarder.join().unwrap();
     assert_eq!(

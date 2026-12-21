@@ -605,7 +605,7 @@ mod tests {
     }
 
     /// 一覧は位置をカーソルにしてページで返す。get は監視者なしの記録を返す（判定は `NotSupervised`＝kept で、
-    /// 制御ソケットを見に行かない）。update_until は期限を過ぎていれば `Timeout`（ロックを取れない相手を模す）。
+    /// 制御ソケットを見に行かない）。
     struct ListStore(Vec<StateRecord>);
 
     impl StateStore for ListStore {
@@ -614,16 +614,6 @@ mod tests {
         }
         fn update(&self, _: &UpdateStateRequest) -> Result<StateRecord, TraitError> {
             Err(TraitError::new(ErrorCode::Unimplemented, "fake"))
-        }
-        fn update_until(
-            &self,
-            req: &UpdateStateRequest,
-            deadline: Instant,
-        ) -> Result<StateRecord, TraitError> {
-            if Instant::now() >= deadline {
-                return Err(TraitError::new(ErrorCode::Timeout, "fake lock busy"));
-            }
-            Ok(sup_record(req.id().as_str(), None))
         }
         fn get(&self, req: &GetStateRequest) -> Result<StateRecord, TraitError> {
             Ok(sup_record(req.id().as_str(), None))
@@ -693,13 +683,47 @@ mod tests {
     }
 
     /// SUP-8・REPAIR-5: kill で期限を使い切っても、止めた孤児の記録の更新は猶予の中で済ませる
-    /// （`Running`・`supervisor_pid` 付きのまま残さない）。
+    /// （`Running`・`supervisor_pid` 付きのまま残さない）。実のファイルの状態ストアで、状態ロックを
+    /// 期限の後・猶予の中で放し、保存された記録を読み直して照合する。
+    #[cfg(unix)]
     #[test]
-    fn sup8_5526_stopped_record_is_written_after_deadline() {
-        let rec = sup_record("c1", Some(7));
-        let past = Instant::now();
-        let written = record_stopped(&ListStore(vec![]), &rec, OrphanTrigger::StartupScan, past);
-        assert_eq!(written.map(|r| r.supervisor_pid()), Ok(None));
+    fn sup8_repair5_5526_stopped_record_is_saved_within_grace_after_deadline() {
+        use fandhe_container_core::state_store::{FileStateStore, LOCK_FILE_NAME, StateRoot};
+        use fandhe_container_core::traits::CreateStateRequest;
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = crate::scratch_root::ScratchDir::new("fc5526", Duration::from_secs(10));
+        let (bundle, dir) = (scratch.path().join("bundle"), scratch.path().join("root"));
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = FileStateStore::open(StateRoot::from_override(dir.clone()).unwrap()).unwrap();
+        let id = ContainerId::new("c5526").unwrap();
+        let req = CreateStateRequest::new(ContainerStatus::created(id.clone(), None), bundle);
+        let created = store.create(&req.unwrap()).unwrap();
+        let pid = SupervisionState::new(NonZeroU32::new(4242), None, 0);
+        let orphan = store
+            .update(
+                &UpdateStateRequest::new(created.status().clone(), created.revision())
+                    .with_supervision(pid),
+            )
+            .unwrap();
+
+        let lock = std::fs::File::open(dir.join(LOCK_FILE_NAME)).unwrap();
+        lock.lock().unwrap();
+        let deadline = Instant::now();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(lock);
+        });
+        let written = record_stopped(&store, &orphan, OrphanTrigger::StartupScan, deadline);
+        releaser.join().unwrap();
+        assert_eq!(
+            written.map(|r| r.revision()).map_err(|e| e.code()),
+            Ok(StateRevision::from_raw(2))
+        );
+        let saved = store.get(&GetStateRequest::new(id.clone())).unwrap();
+        assert_eq!(saved.status(), &ContainerStatus::stopped(id, None));
+        assert_eq!(saved.supervisor_pid(), None);
     }
 
     /// SUP-8・D3: 走査の預けは ID ごと。別の ID を預けても、走っている走査を待てる。

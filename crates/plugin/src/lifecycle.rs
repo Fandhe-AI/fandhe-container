@@ -1262,26 +1262,24 @@ pub struct OneShotRecord {
 }
 
 impl OneShotRecord {
-    /// JSON Lines の 1 行（改行なし）へ符号化する。値はすべて固定文字列・数値・真偽値のみで、外部入力
-    /// （plugin の stderr の内容を含む）を埋め込まない。stderr は出所を明示したキー
+    /// JSON Lines の 1 行（改行なし）へ符号化する。plugin の stderr の内容は埋め込まず、出所を明示したキー
     /// （`plugin_stderr_*`）で件数・打ち切りの有無・読み取りスレッドの停止確認だけを出す。
+    /// `operation`・`error_code` の扱いは `record_fields_json`（エスケープと長さの上限）。
     pub fn to_json_line(&self) -> String {
-        let code = match self.error_code {
-            Some(c) => format!("\"{c}\""),
-            None => "null".to_string(),
-        };
+        let (op, code, truncated) = resident::record_fields_json(self.operation, self.error_code);
         format!(
             "{{\"op\":\"{}\",\"success\":{},\"error_code\":{},\"elapsed_us\":{},\
              \"plugin_stderr_bytes\":{},\"plugin_stderr_truncated\":{},\
-             \"plugin_stderr_complete\":{},\"plugin_stderr_reader_stopped\":{}}}",
-            self.operation,
+             \"plugin_stderr_complete\":{},\"plugin_stderr_reader_stopped\":{}{}}}",
+            op,
             self.success,
             code,
             self.elapsed.as_micros(),
             self.stderr.total_bytes(),
             self.stderr.is_truncated(),
             self.stderr.is_complete(),
-            self.stderr.reader_stopped()
+            self.stderr.reader_stopped(),
+            truncated
         )
     }
 }

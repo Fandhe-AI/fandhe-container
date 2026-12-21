@@ -180,22 +180,60 @@ pub struct ResidentCallRecord {
 impl ResidentCallRecord {
     /// JSON Lines の 1 行（改行なし）へ符号化する。
     ///
-    /// `operation` と `error_code` は公開フィールドで呼び出し側が任意の値を入れ得るため、
-    /// 引用符・バックスラッシュ・制御文字（改行を含む）を JSON 文字列としてエスケープし、
-    /// 常に単一行の妥当な JSON になることを保証する（REPAIR-4）。
+    /// `operation` と `error_code` の扱いは `record_fields_json`（エスケープと長さの上限）。
     pub fn to_json_line(&self) -> String {
-        let code = match self.error_code {
-            Some(c) => format!("\"{}\"", json_escape(c)),
-            None => "null".to_string(),
-        };
+        let (op, code, truncated) = record_fields_json(self.operation, self.error_code);
         format!(
-            "{{\"op\":\"{}\",\"success\":{},\"error_code\":{},\"elapsed_us\":{}}}",
-            json_escape(self.operation),
+            "{{\"op\":\"{}\",\"success\":{},\"error_code\":{},\"elapsed_us\":{}{}}}",
+            op,
             self.success,
             code,
-            self.elapsed.as_micros()
+            self.elapsed.as_micros(),
+            truncated
         )
     }
+}
+
+/// 観測記録の `op`・`error_code` 1 つあたりの上限（バイト。エスケープ前）。core の `OP_NAME_MAX_LEN` と同じ値で、
+/// 製品の経路の固定名（`plugin.resident_call`・`FAILED_PRECONDITION` 等）は収まる。
+pub(super) const RECORD_FIELD_MAX_BYTES: usize = 64;
+
+/// 観測記録（`OneShotRecord`・`PluginCallRecord`・`ResidentCallRecord`）の `op`・`error_code` を JSON の断片へ符号化する
+/// （REPAIR-4・SEC-4・ERR-4）。
+/// - 前提: 両方とも公開フィールドで、呼び出し側が任意の値を入れうる（untrusted として扱う）
+/// - 戻り値: (`op` のエスケープ済み文字列, `error_code` の JSON 値〔引用符つき or `null`〕, 末尾に足す断片)。
+///   どちらかを [`RECORD_FIELD_MAX_BYTES`] で UTF-8 の文字の境目まで切り詰めたときだけ、断片は `,"truncated":true`
+///   （`PeerAuthRejection::to_json_line` と同じキー）で、それ以外は空
+/// - 型で拒まないのは、観測記録を黙って捨てないためと、公開フィールドの型を変えずに済むため
+pub(super) fn record_fields_json(
+    operation: &str,
+    error_code: Option<&str>,
+) -> (String, String, &'static str) {
+    let (op, op_cut) = bounded_escape(operation);
+    let (code, code_cut) = match error_code {
+        Some(c) => {
+            let (e, cut) = bounded_escape(c);
+            (format!("\"{e}\""), cut)
+        }
+        None => ("null".to_string(), false),
+    };
+    let tail = if op_cut || code_cut {
+        ",\"truncated\":true"
+    } else {
+        ""
+    };
+    (op, code, tail)
+}
+
+/// `s` を [`RECORD_FIELD_MAX_BYTES`] 以下へ文字の境目で切り詰めてからエスケープする。真偽は切り詰めたか。
+fn bounded_escape(s: &str) -> (String, bool) {
+    let mut end = s.len().min(RECORD_FIELD_MAX_BYTES);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    // `end` は文字境界のため `get` は常に `Some` だが、panic を避けて空文字へ倒す。
+    let shown = s.get(..end).unwrap_or_default();
+    (json_escape(shown), end < s.len())
 }
 
 /// JSON 文字列リテラルの内側へ埋め込める形にエスケープする（RFC 8259 §7）。
@@ -687,6 +725,77 @@ mod tests {
             "{\"op\":\"a\\\"b\\\\c\\nd\\te\\u0001\",\"success\":false,\
              \"error_code\":\"X\\\"\\r\\ny\",\"elapsed_us\":1}"
         );
+    }
+
+    /// 3 つの観測記録の `to_json_line` を同じ `op`・`error_code` で作る（#5695 の試験用）。
+    fn all_record_lines(op: &'static str, code: &'static str) -> [String; 3] {
+        let elapsed = Duration::from_micros(7);
+        [
+            crate::lifecycle::OneShotRecord {
+                operation: op,
+                success: false,
+                error_code: Some(code),
+                elapsed,
+                stderr: PluginStderr::empty(),
+            }
+            .to_json_line(),
+            crate::lifecycle::PluginCallRecord {
+                mode: crate::lifecycle::PluginModeKind::OneShot,
+                operation: op,
+                success: false,
+                error_code: Some(code),
+                elapsed,
+                stderr: None,
+            }
+            .to_json_line(),
+            ResidentCallRecord {
+                operation: op,
+                success: false,
+                error_code: Some(code),
+                elapsed,
+            }
+            .to_json_line(),
+        ]
+    }
+
+    /// REPAIR-4・ERR-4: 3 つの観測記録とも、エスケープが要る `op`・`error_code` で 1 行の正しい JSON になり、
+    /// 値は元のまま読み戻せる（上限以下では `truncated` を付けない）。
+    #[test]
+    fn err4_all_record_lines_escape_op_and_error_code() {
+        let op = "a\"b\\c\nd\te\u{1}";
+        let code = "X\"}\n{\"op\":\"forged\"";
+        for line in all_record_lines(op, code) {
+            assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+            let v: serde_json::Value = serde_json::from_str(&line).expect(&line);
+            assert_eq!(v["op"], op, "{line}");
+            assert_eq!(v["error_code"], code, "{line}");
+            assert!(v.get("truncated").is_none(), "{line}");
+        }
+    }
+
+    /// SEC-4・ERR-4: 上限を超える `op`・`error_code` は文字の境目で [`RECORD_FIELD_MAX_BYTES`] 以下へ切り詰め、
+    /// `"truncated":true` を付けた 1 行の正しい JSON にする（多バイト文字が境目をまたぐ値で照合）。
+    #[test]
+    fn err4_all_record_lines_bound_oversized_op_and_error_code() {
+        // 63 バイトの ASCII の後に 3 バイトの文字が続くため、64 バイトでは切れず 63 バイトで止まる。
+        let op: &'static str =
+            Box::leak(format!("{}あ{}", "o".repeat(63), "o".repeat(4096)).into_boxed_str());
+        let code: &'static str = Box::leak(format!("\"{}", "c".repeat(4096)).into_boxed_str());
+        for line in all_record_lines(op, code) {
+            assert!(line.len() < 1024, "{line}");
+            assert!(!line.contains('\n'), "{line}");
+            let v: serde_json::Value = serde_json::from_str(&line).expect(&line);
+            assert_eq!(v["op"], "o".repeat(63), "{line}");
+            assert_eq!(v["error_code"], format!("\"{}", "c".repeat(63)), "{line}");
+            assert_eq!(v["truncated"], true, "{line}");
+        }
+        // 上限ちょうどは切り詰めない。
+        let exact: &'static str = Box::leak("e".repeat(RECORD_FIELD_MAX_BYTES).into_boxed_str());
+        for line in all_record_lines(exact, "UNAVAILABLE") {
+            let v: serde_json::Value = serde_json::from_str(&line).expect(&line);
+            assert_eq!(v["op"], exact, "{line}");
+            assert!(v.get("truncated").is_none(), "{line}");
+        }
     }
 
     /// PLUG-7: 異常終了のエラーは数値のみを含む構造化エラー。

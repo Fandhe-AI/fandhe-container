@@ -4,6 +4,7 @@
 //! - manifest と pull のリースが木を守り、どちらも外れた後の回収で木が消える
 //! - コンテナ参照のある木は image rm（実行中・停止中＋force）の後も残り、参照を外して消した後に消える
 //! - 別プロセスの回収の間は待たずに `busy` で返し、そのプロセスが落ちた後の回収が残骸ごと片付ける
+//! - `rootfs/`・`sha256/`・`reclaim/` が group から書ければ、木も記録も残して `FailedPrecondition` で返す（#5426）
 //!
 //! 待ちにはすべて期限を置く（REPAIR-5）。
 
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use fandhe_container_oci::error::OciErrorCode;
 use fandhe_container_oci::image_management::{
     BlobReuse, ContainerRefId, ImageRmKind, ImageRmOptions, ImageRmTarget, ImageStore,
     ManifestComposition, PullId, PullPublishRequest, ReclaimEntry, RootfsReclaim,
@@ -51,6 +53,57 @@ fn reclaim(store: &ImageStore) -> RootfsReclaim {
     store
         .reclaim_unused_rootfs(&mut |e: &ReclaimEntry<'_>| e.remove_rootfs())
         .expect("reclaim")
+}
+
+/// SEC-1・SEC-5・OCI-7・#5426: 置き場（`rootfs/`・`sha256/`・`reclaim/`）のどれかが group から書ければ
+/// （`ensure_rootfs` と同じ条件）、注入口を呼ばず、`sha256/` の木も `reclaim/` の残骸も記録ごと残して
+/// `FailedPrecondition` で返す。権限を 0700 に戻した後の回収は両方を片付ける。
+#[test]
+fn sec5_5426_reclaim_keeps_trees_when_store_dirs_are_group_writable() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let chmod = |p: &Path, mode: u32| {
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    for (i, sub) in ["rootfs", "rootfs/sha256", "rootfs/reclaim"]
+        .into_iter()
+        .enumerate()
+    {
+        let root = test_root::test_root("fc-oci-reclaim-it", &format!("perm{i}"));
+        let store = ImageStore::open(&root).expect("open");
+        let orphan_hex = "cd".repeat(32);
+        let orphan = tree(&root, &orphan_hex);
+        // `reclaim/` の残骸（前の回収が消し終える前に落ちた形）。
+        let residue_hex = "ce".repeat(32);
+        let reclaim_dir = root.join("rootfs").join("reclaim");
+        fs::create_dir_all(&reclaim_dir).expect("reclaim");
+        fs::rename(tree(&root, &residue_hex), reclaim_dir.join(&residue_hex)).expect("residue");
+        let residue = reclaim_dir.join(&residue_hex);
+        for d in ["rootfs", "rootfs/sha256", "rootfs/reclaim"] {
+            chmod(&root.join(d), 0o700);
+        }
+        let dir = root.join(sub);
+        chmod(&dir, 0o770);
+
+        let mut called = 0;
+        let err = store
+            .reclaim_unused_rootfs(&mut |_: &ReclaimEntry<'_>| {
+                called += 1;
+                Ok(())
+            })
+            .expect_err(sub);
+        assert_eq!(err.code(), OciErrorCode::FailedPrecondition, "{sub}");
+        assert_eq!(called, 0, "{sub}");
+        for kept in [&orphan, &residue] {
+            assert!(kept.join("unpack-record").is_file(), "{sub}");
+            assert!(kept.join("rootfs").join("etc").join("f").is_file(), "{sub}");
+        }
+
+        chmod(&dir, 0o700);
+        let out = reclaim(&store);
+        assert_eq!(out.detached, vec![orphan_hex.clone()], "{sub}");
+        assert_eq!(out.removed, vec![orphan_hex, residue_hex], "{sub}");
+        assert!(!orphan.exists() && !residue.exists(), "{sub}");
+    }
 }
 
 /// OCI-7・SEC-5・#5395: manifest の config とリースの間は残り、両方が外れた後の回収で消える。

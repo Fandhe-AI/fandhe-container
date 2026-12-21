@@ -134,7 +134,9 @@ fn hex_names(dir: &SubDir, limit: usize) -> Result<(Vec<String>, bool), OciError
         }
     }
     names.sort();
-    Ok((names, entries.next().is_some()))
+    // 上限の次の 1 件の列挙の失敗も `Err` にする（打ち切りと見なして退避・削除へ進まない）。
+    let more = entries.next().transpose().map_err(list_err)?.is_some();
+    Ok((names, more))
 }
 
 impl ImageStore {
@@ -162,6 +164,10 @@ impl ImageStore {
     }
 
     /// [`ImageStore::reclaim_unused_rootfs`] の走査の上限を指定する版（試験が小さい上限で打ち切りを再現する）。
+    ///
+    /// 上限（`MAX_CACHE_SCAN_ENTRIES` = 1,048,576）は内部の定数で、公開 API から小さくできない。結合試験で打ち切りを
+    /// 再現するには 100 万件を超えるエントリが要るため、打ち切りは単体の試験（`oci7_5426_reclaim_progresses_past_the_scan_limit`）
+    /// だけで確かめる。上限を外へ開ける API は足さない（REPAIR-12）。
     fn reclaim_unused_rootfs_with_limit(
         &self,
         remove_rootfs: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,

@@ -790,6 +790,8 @@ impl UsernsChildCode {
 /// - 戻り値: 子の結果。userns に入れない・子の panic・写像を解決できないなら `FailedPrecondition` 等、期限切れは
 ///   `Timeout`（子は kill・回収済み）。どの失敗でも、ホスト権限での代わりの処理はしない
 /// - 期限: 親の待ち（userns のセットアップを含む）の上限は `deadline` だけで決まる
+/// - 親の終了: 子は `child` の前に呼び出しスレッドの終了で `SIGKILL` されるよう結び付き、結び付けなければ
+///   `child` を走らせず `FailedPrecondition`（REPAIR-5）
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn run_in_subordinate_userns_until(
@@ -2419,18 +2421,46 @@ mod imp {
     const _: () = assert!((UsernsChildCode::MAX as i32) < CHILD_SETUP_FAILED);
 
     /// [`super::run_in_subordinate_userns_until`] の本体。
+    ///
+    /// 子は userns に入った後・`child` の前に親の終了に結び付ける（[`tied_to_parent`]。REPAIR-5）。CLI の親が
+    /// SIGKILL で落ちても、子が期限まで継承した pull のロックの fd を持ち続けない。
+    /// - 前提: `PDEATHSIG` は fork したスレッドの終了で届く。fork は単一スレッドでしか通らず
+    ///   （`fork_single_threaded`）、そのスレッドが `wait_forked_child` で子の終了まで同期で待つので、子より先に
+    ///   終わるのはプロセスの終了のときだけ
     pub(super) fn run_in_subordinate_userns_until(
         source: &SubordinateIdSource,
         deadline: Instant,
         child: impl FnOnce() -> UsernsChildCode,
     ) -> Result<UsernsChildCode, TraitError> {
+        let parent = std::process::id();
         // 待ちの上限は呼び出し側の期限だけで決める（展開は削除より長い期限を渡す）。
         child_code_result(spawn_in_userns_until(
             source,
             deadline.saturating_duration_since(Instant::now()),
             Some(deadline),
-            || i32::from(child().get()),
+            || {
+                if !tied_to_parent(
+                    sys::set_parent_death_sigkill,
+                    std::os::unix::process::parent_id,
+                    parent,
+                ) {
+                    return CHILD_SETUP_FAILED;
+                }
+                i32::from(child().get())
+            },
         ))
+    }
+
+    /// 親死亡シグナル（`SIGKILL`）を設定し、その後に親が `parent` のままかを確かめる（純関数。偽なら子は何もしない）。
+    ///
+    /// userns に入った後に呼ぶ（資格情報の変更で `pdeath_signal` が消える場合を避ける）。設定より前に親が終わって
+    /// いればシグナルは届かないため、親の pid を設定の後に読む。pid ns は変えないので `getppid` で比べられる。
+    fn tied_to_parent(
+        set: impl FnOnce() -> Result<(), SysError>,
+        ppid: impl FnOnce() -> u32,
+        parent: u32,
+    ) -> bool {
+        set().is_ok() && ppid() == parent
     }
 
     /// 子の終了コードを結果へ写す（純関数）。setup の失敗（panic を含む）は `FailedPrecondition`、
@@ -2887,6 +2917,32 @@ mod imp {
                 code(Err(UsernsSpawnError::MultiThreaded)),
                 ErrorCode::FailedPrecondition
             );
+        }
+
+        /// REPAIR-5（#5717）: 親死亡シグナルを設定でき、設定の後も親が同じときだけ子を走らせる。設定は親の確かめより先。
+        #[test]
+        fn repair5_5717_child_runs_only_when_tied_to_its_parent() {
+            let order = std::cell::RefCell::new(Vec::new());
+            let set = |r: Result<(), SysError>| {
+                let order = &order;
+                move || {
+                    order.borrow_mut().push("set");
+                    r
+                }
+            };
+            let ppid = |pid: u32| {
+                let order = &order;
+                move || {
+                    order.borrow_mut().push("ppid");
+                    pid
+                }
+            };
+            assert!(tied_to_parent(set(Ok(())), ppid(7), 7));
+            assert_eq!(*order.borrow(), ["set", "ppid"]);
+            assert!(!tied_to_parent(set(Ok(())), ppid(1), 7), "reparented");
+            order.borrow_mut().clear();
+            assert!(!tied_to_parent(set(Err(SysError::Os(1))), ppid(7), 7));
+            assert_eq!(*order.borrow(), ["set"]);
         }
 
         #[test]

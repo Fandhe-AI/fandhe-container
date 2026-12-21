@@ -686,10 +686,11 @@ fn oci2_oci7_5395_create_rootfs_overlay_through_the_real_entry() {
     use fandhe_container_supervisor::extract_credentials::{
         ExtractCredentials, resolve_self_extract_inputs,
     };
-    let range_mapped = matches!(
-        resolve_self_extract_inputs().and_then(|i| i.into_credentials()),
-        Ok(ExtractCredentials::RootlessSubordinateIds { .. })
-    );
+    let maps = match resolve_self_extract_inputs().and_then(|i| i.into_credentials()) {
+        Ok(ExtractCredentials::RootlessSubordinateIds { uid, gid }) => Some((uid, gid)),
+        _ => None,
+    };
+    let range_mapped = maps.is_some();
 
     let tmp = TmpDir::new("overlay");
     let images_dir = tmp.0.join("images");
@@ -720,7 +721,7 @@ fn oci2_oci7_5395_create_rootfs_overlay_through_the_real_entry() {
         std::fs::write(b.join("config.json"), config).expect("config");
         b
     };
-    let create = |bundle: &std::path::Path, id: &str, extra: &[&str]| {
+    let create_of = |manifest: &str, bundle: &std::path::Path, id: &str, extra: &[&str]| {
         let mut args = vec![
             "--root",
             &root_s,
@@ -728,12 +729,15 @@ fn oci2_oci7_5395_create_rootfs_overlay_through_the_real_entry() {
             "--image-root",
             &images_s,
             "--image",
-            &manifest,
+            manifest,
             "--rootfs-overlay",
         ];
         args.extend_from_slice(extra);
         args.extend_from_slice(&["--bundle", bundle.to_str().expect("utf8"), id]);
         run(&args)
+    };
+    let create = |bundle: &std::path::Path, id: &str, extra: &[&str]| {
+        create_of(&manifest, bundle, id, extra)
     };
     let entries = |dir: &std::path::Path| {
         let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -797,7 +801,7 @@ fn oci2_oci7_5395_create_rootfs_overlay_through_the_real_entry() {
             .modified()
             .expect("mtime");
         assert_eq!(before, after);
-        if range_mapped {
+        if let Some((uid_map, gid_map)) = &maps {
             // unpack/ は子の中で消え、セッションは閉じた（staging が残らない）。
             assert!(entries(&images_dir.join("staging")).is_empty());
             // 範囲写像の枝が子の中で展開した（#5494）。印の行は libtest の捕捉を通らず CI のログに残る。
@@ -805,6 +809,41 @@ fn oci2_oci7_5395_create_rootfs_overlay_through_the_real_entry() {
             let _ = writeln!(
                 std::io::stderr().lock(),
                 "range-mapped overlay lower extracted in userns"
+            );
+            // コンテナの uid・gid 1 の entry は、下位層で写像の 1 の host id（subuid）の所有になる（#5717）。
+            use std::os::unix::fs::MetadataExt as _;
+            let owned = {
+                let store = ImageStore::open(&images_dir).expect("open images");
+                let tar = image_fixture::tar_of(&[image_fixture::Entry::File("sub.txt", b"s")]);
+                image_fixture::seed_image(&store, "overlay-2", &[owned_by(tar, 1)], None, true)
+            };
+            let b3 = bundle_of("b3");
+            let out = create_of(owned.manifest.as_str(), &b3, "c3", &[]);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // unpack/ は子の中で消えて閉じた（警告の行も出ない）。
+            assert!(
+                out.stderr.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(entries(&images_dir.join("staging")).is_empty());
+            let hex = owned.config.as_str().strip_prefix("sha256:").expect("hex");
+            let file = images_dir
+                .join("rootfs/sha256")
+                .join(hex)
+                .join("rootfs/sub.txt");
+            let meta = std::fs::metadata(&file).expect("sub.txt");
+            assert_eq!(Some(meta.uid()), uid_map.host_id_of(1));
+            assert_eq!(Some(meta.gid()), gid_map.host_id_of(1));
+            assert_ne!(meta.uid(), std::fs::metadata(&tmp.0).expect("tmp").uid());
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "range-mapped overlay lower is subordinate-owned"
             );
         }
     } else {
@@ -834,6 +873,61 @@ fn oci2_oci7_5395_create_rootfs_overlay_through_the_real_entry() {
             assert_eq!(entries(&unpack.join("entry")), ["rootfs"]);
         }
     }
+
+    // 2 層目の diff_id を壊したイメージは展開で失敗し、bundle・状態を残さない（#5717）。範囲写像の展開はホストで
+    // 行わないので、範囲写像の層の検証の失敗は子の中の失敗で、作りかけの unpack/ は子の中で消えて staging も閉じる。
+    let bad = {
+        let store = ImageStore::open(&images_dir).expect("open images");
+        let tars = image_fixture::three_layer_tars();
+        image_fixture::seed_image(&store, "overlay-bad", &tars, Some(1), true)
+    };
+    let before = entries(&images_dir.join("staging"));
+    let b4 = bundle_of("b4");
+    let out = create_of(bad.manifest.as_str(), &b4, "c4", &[]);
+    assert_eq!(op_and_code(&out).0, "create");
+    assert_eq!(entries(&b4), ["config.json"]);
+    assert!(!root.join("c4").exists());
+    let left = entries(&images_dir.join("staging"))
+        .len()
+        .checked_sub(before.len())
+        .expect("staging entries are never removed by a failed create");
+    let verify = code_json("create", "INTERNAL", "image layer failed verification");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    match (op_and_code(&out).1.as_str(), range_mapped) {
+        // 子の中の展開が層の検証で失敗した（子に入れないときは別の固定文言）。
+        ("INTERNAL", true) if stderr == verify => {
+            assert_eq!(
+                left, 0,
+                "the child removed unpack/ and the session was closed"
+            );
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "range-mapped overlay failed extraction removed in userns"
+            );
+        }
+        ("INTERNAL", false) if stderr == verify => assert_eq!(left, 0),
+        ("PERMISSION_DENIED", false) => assert_eq!(left, 0),
+        // 子に入れない: 作りかけの unpack/ はホスト権限で消さずに残す。
+        ("FAILED_PRECONDITION", true) => {
+            let refused = "cannot extract image layers in a user namespace";
+            assert_eq!(stderr, code_json("create", "FAILED_PRECONDITION", refused));
+            assert_eq!(left, 1);
+        }
+        _ => panic!("unexpected failure: {stderr}"),
+    }
+}
+
+/// 1 本目の entry の uid・gid を `id` にした ustar（ヘッダの検査和を付け直す）。
+#[cfg(target_os = "linux")]
+fn owned_by(mut tar: Vec<u8>, id: u32) -> Vec<u8> {
+    let field = format!("{id:07o}\0");
+    tar[108..116].copy_from_slice(field.as_bytes());
+    tar[116..124].copy_from_slice(field.as_bytes());
+    tar[148..156].copy_from_slice(b"        ");
+    let sum: u32 = tar[..512].iter().map(|b| u32::from(*b)).sum();
+    tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    tar
 }
 
 /// OCI-7・ERR-1・SEC-1・#4698: 実バイナリの `image rm` の使用中エラーが参照中のコンテナ ID を載せる。

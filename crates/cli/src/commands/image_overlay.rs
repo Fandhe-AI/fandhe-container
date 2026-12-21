@@ -131,8 +131,7 @@ fn run_overlay_create_with(
     let owner = store
         .root_owner()
         .map_err(|e| pre_core(trait_failure(&e, Stage::Unpack)))?;
-    let session = store
-        .begin_pull_generated()
+    let session = begin_overlay_pull(store, options)
         .map_err(|e| pre_core(trait_failure(&e, Stage::Unpack)))?;
     let unpack = UsernsUnpack {
         source: userns,
@@ -158,7 +157,48 @@ fn run_overlay_create_with(
     if close {
         let _ = session.abort();
     }
+    if let Some(line) = unpack_left_warning(close, &created) {
+        emit_warning_bounded(line, write_warning_to_stderr, WARNING_WRITE_TIMEOUT);
+    }
     created
+}
+
+/// overlay の下位層の pull セッションを始める。範囲写像なら `unpack/` をホスト権限で消さない印を付ける（SEC-5・#5720）。
+///
+/// abort / publish の後始末は、user namespace の子で消せなかった `unpack/` を staging ごと残す（cri の pull と同じ）。
+/// 呼び出し側の「子で消せたときだけ閉じる」判定が崩れても、subuid 所有の木をこのプロセスの権限で消さない。
+fn begin_overlay_pull<'a>(
+    store: &'a ImageStore,
+    options: &ExtractOptions,
+) -> Result<PullSession<'a>, OciError> {
+    let mut session = store.begin_pull_generated()?;
+    if matches!(
+        options.ownership,
+        OwnershipPolicy::ChownInUserNamespace { .. }
+    ) {
+        session.keep_unpack_on_cleanup();
+    }
+    Ok(session)
+}
+
+const EVT_OVERLAY_UNPACK_LEFT: LogEvent = warn_event("image_overlay_unpack_left");
+
+/// 作成が成功したのに `unpack/` を子の中で消せず閉じなかったときの warn 行（パスは含めない。REPAIR-4・#5717）。
+///
+/// 失敗の経路は出さない（stderr はエラーの JSON 1 行のまま）。
+fn unpack_left_warning<T, E>(closed: bool, created: &Result<T, E>) -> Option<String> {
+    (!closed && created.is_ok()).then(|| {
+        warn_line(
+            EVT_OVERLAY_UNPACK_LEFT,
+            &[(
+                "message",
+                LogValue::Str(
+                    "the image unpack staging area could not be removed in a user namespace; \
+                     it is left for the next pull's recovery",
+                ),
+            )],
+        )
+    })
 }
 
 /// `ensure_rootfs` の段のエラー（`From<RootfsRecordError>` を cli の側で持つための包み）。

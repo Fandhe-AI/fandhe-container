@@ -46,6 +46,7 @@ pub(super) fn run_exec(
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::{OsStr, OsString};
+    use std::io::Read;
     use std::os::fd::BorrowedFd;
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
@@ -54,6 +55,7 @@ mod linux {
 
     use fandhe_container_core::audit_log::{AuditSink, AuditedRejection};
     use fandhe_container_core::exec::{ChildExit, ExecCgroupName, ExecExit};
+    use fandhe_container_core::logging::{GuardedWrite, LateWriteGuard};
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::OCI_EXIT_INTERNAL;
     use fandhe_container_core::traits::{
@@ -466,15 +468,20 @@ mod linux {
     /// 子は最初の出力として開始行（`<接頭辞><nonce>\n`）を同じ pipe へ書くため、pipe 内の順序で wrapper の診断と
     /// 子の出力が分かれる。1 回の read に両方が入っても開始行の位置で切る。開始行が現れないまま終わったときは
     /// 何も流さない（子が走っていない＝wrapper の失敗。親は固定文言の構造化エラーにする）。終了で `done` を立てる。
-    fn forward_after_start(
-        mut stderr: std::process::ChildStderr,
+    /// 書き込みは `out()`（本番は stderr のロック）を通し、`guard` が切り離された後は書かない（ERR-1。
+    /// 親が待ち終えた後に最終のエラー行より後へ書かない。[`LateWriteGuard`]）。切り離した後も EOF まで読み捨てる
+    /// （読み端を閉じると、まだ走る子が SIGPIPE で死に、親の `try_wait` が本来の終了状態でなくそれを拾う）。
+    fn forward_after_start<W: std::io::Write>(
+        mut stderr: impl Read,
         nonce: String,
         done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        guard: LateWriteGuard,
+        out: impl Fn() -> W,
     ) {
-        use std::io::{Read, Write};
         let needle = format!("{START_LINE_PREFIX}{nonce}\n").into_bytes();
         let mut scan: Vec<u8> = Vec::new();
         let mut started = false;
+        let mut abandoned = false;
         let mut buf = [0u8; STDERR_CHUNK];
         while let Ok(n) = stderr.read(&mut buf) {
             let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
@@ -500,16 +507,29 @@ mod linux {
                     }
                 }
             };
-            if !rest.is_empty() {
-                let mut out = std::io::stderr().lock();
-                let _ = out.write_all(rest);
-                let _ = out.flush();
+            if !rest.is_empty() && !abandoned {
+                abandoned = matches!(guard.write_locked(out(), rest), GuardedWrite::Abandoned);
             }
             if started {
                 scan.clear();
             }
         }
         done.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 子が終わった直後の出力を取りこぼさないよう、転送の終了（`drained`）を `wait` だけ待ち、転送を切り離す。
+    /// 戻った後は転送のスレッドが書かない（以後に出す最終のエラー行より後へ子の出力が出ない。ERR-1・REPAIR-5）。
+    /// 転送は切り離した後も読み捨てを続けるので、子に SIGPIPE を起こさない。
+    fn await_drain(
+        drained: &std::sync::atomic::AtomicBool,
+        forwarding: &LateWriteGuard,
+        wait: Duration,
+    ) {
+        let deadline = Instant::now() + wait;
+        while !drained.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(WAIT_POLL);
+        }
+        forwarding.abandon();
     }
 
     /// 呼び出しプロセスを user マネージャの委譲スコープへ移すため、自分自身を `systemd-run --user --scope` で
@@ -575,13 +595,17 @@ mod linux {
             }
         };
         let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forwarding = LateWriteGuard::new();
         match child.stderr.take() {
             Some(stderr) => {
                 let (nonce, flag) = (start_nonce.clone(), std::sync::Arc::clone(&drained));
+                let guard = forwarding.clone();
                 // 生成失敗は panic させず、起動済みの子を止めて回収してから構造化エラーにする。
                 let spawned = std::thread::Builder::new()
                     .name("exec-stderr".into())
-                    .spawn(move || forward_after_start(stderr, nonce, flag));
+                    .spawn(move || {
+                        forward_after_start(stderr, nonce, flag, guard, || std::io::stderr().lock())
+                    });
                 if spawned.is_err() {
                     let _ = kill_and_reap(&mut child);
                     let _ = std::fs::remove_file(&marker);
@@ -605,12 +629,7 @@ mod linux {
                 Err(e) => break Some(Err(e)),
             }
         };
-        // 子が終わった直後の出力を取りこぼさないよう、捕捉の終了を有限時間だけ待つ。
-        let drain_deadline = Instant::now() + STDERR_DRAIN_WAIT;
-        while !drained.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < drain_deadline
-        {
-            std::thread::sleep(WAIT_POLL);
-        }
+        await_drain(&drained, &forwarding, STDERR_DRAIN_WAIT);
         // 待機が期限切れと判定した後の drain 待機中に子が終了していることがある。終了していれば本当の終了状態を採用し、
         // 親の timeout として捨てない（子が目印を書いて終わっていれば `ran` もその結果を反映する）。
         if waited.is_none() {

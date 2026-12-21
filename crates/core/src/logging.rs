@@ -381,6 +381,49 @@ pub fn write_json_line<F: Serialize>(
         .map_err(|_| LogLineError::of(LogLineErrorKind::Io))
 }
 
+/// 期限で切り離した書き手が、最終のエラー行（ERR-1・PLUG-11）より後に出力先へ書かないための印。
+///
+/// - 使い方: 待つ側は時間切れで [`abandon`](Self::abandon) してから最終行を書く。書き手は
+///   [`write_locked`](Self::write_locked) で書く。clone は同じ印を共有する
+/// - 隙間が無い理由: `out` は呼び出しの前に作られる（引数の評価）ので、印は排他を握った後に見る。最終行の
+///   書き手は印を立てた後に同じ排他を取るため、書き手が先なら出し切った後、後なら印が見えて書かない
+/// - 前提: `out` は生存中ずっと出力先の排他を握る（stderr なら `std::io::stderr().lock()`）。最終行も同じ
+///   排他を通る（std の `Stderr` への書き込みはこのロックを取る）。排他を通らない fd への直の書き込みとの
+///   順序は守れない
+#[derive(Debug, Clone, Default)]
+pub struct LateWriteGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+/// [`LateWriteGuard::write_locked`] の結果。
+#[derive(Debug)]
+#[must_use]
+pub enum GuardedWrite {
+    /// 書いた（中身は `write_all` と `flush` の結果）。
+    Written(std::io::Result<()>),
+    /// 切り離し済みのため書かなかった。
+    Abandoned,
+}
+
+impl LateWriteGuard {
+    /// 立っていない印を作る。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 書き手を切り離す。以後の [`write_locked`](Self::write_locked) は書かない。
+    pub fn abandon(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// 排他を握った `out` の内側で印を見て、立っていなければ `bytes` を書いて flush する。`out` は戻る前に
+    /// 捨てる（排他を放す）。
+    pub fn write_locked<W: Write>(&self, mut out: W, bytes: &[u8]) -> GuardedWrite {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            return GuardedWrite::Abandoned;
+        }
+        GuardedWrite::Written(out.write_all(bytes).and_then(|()| out.flush()))
+    }
+}
+
 #[cfg(test)]
 mod err4_cross_check;
 

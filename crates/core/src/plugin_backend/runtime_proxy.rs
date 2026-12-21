@@ -770,6 +770,32 @@ mod tests {
         assert!(r.stderr().is_truncated());
     }
 
+    /// MAC-4・REPAIR-4: 往復中の panic でセッションのロックが毒されたら、`shutdown` は子に届かないまま
+    /// `Unavailable` を返し、終了状況と stderr を `None` にする（不明を既定値で装わない）。
+    #[test]
+    fn mac4_5342_shutdown_on_poisoned_lock_has_no_termination() {
+        use super::super::PeerAuditTarget;
+        let rec = Arc::new(OpRecorder::new());
+        let exchange = SessionExchange {
+            session: None,
+            failed: FailedSession::default(),
+            audit: AuditPeerAuthObserver::new(PeerAuditTarget::Unavailable, Arc::clone(&rec)),
+            recorder: Arc::clone(&rec),
+        };
+        let rt = PluginContainerRuntime::from_exchange(exchange, rec);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = rt.session.lock().unwrap();
+            panic!("poison the session lock");
+        }));
+        assert!(panicked.is_err());
+        assert!(rt.session.is_poisoned());
+        let e = rt.shutdown().unwrap_err();
+        assert_eq!(e.error().code(), ErrorCode::Unavailable);
+        assert_eq!(e.error().message(), "plugin backend session is unusable");
+        assert_eq!(e.termination(), None);
+        assert!(e.stderr().is_none());
+    }
+
     /// PLUG-1・SEC-1: 状態と pid / exit_code の組の表。表せない組と id の不一致は受けない。
     #[test]
     fn plug1_4664_status_combinations() {

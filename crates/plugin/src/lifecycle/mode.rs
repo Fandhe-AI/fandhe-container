@@ -333,6 +333,16 @@ impl PluginSession {
         }
     }
 
+    /// 常駐の子を終了を待たずに kill・回収し、以後の往復を断る。都度起動は子を持たないため何もしない。
+    ///
+    /// 応答の検証に違反した plugin を、終了の診断を残したまま畳むためのもの。終了状況と stderr は後の
+    /// [`shutdown`](Self::shutdown) が返す（stderr の読み切りもそこで待ち、本関数は待たない）。
+    pub fn abort(&mut self) {
+        if let Inner::Resident { session, .. } = &mut self.inner {
+            session.abort();
+        }
+    }
+
     /// セッションを閉じる。常駐は子の終了・回収と stderr 収集の結果を、都度起動は呼び出し回数と
     /// 直近の呼び出しの終了状況・stderr を返す。
     pub fn shutdown(self) -> Result<PluginSessionShutdown, ResidentShutdownError> {

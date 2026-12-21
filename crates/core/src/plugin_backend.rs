@@ -284,7 +284,7 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
         }
     }
 
-    /// 下位の経路を drop してセッションを閉じる（子の kill・回収は下位の型の `Drop` が行う）。
+    /// 下位の経路を drop してセッションを閉じる（子の kill・回収と終了の診断の保持は下位の型の `Drop` が行う）。
     fn close(&mut self) {
         self.exchange = None;
     }

@@ -32,8 +32,8 @@
 //! - O: 容量 1 の保持役が 2 個目の登録を `CapacityExceeded` で断り、最後の解除で猶予を待たずに VM を 1 回止めて終わる
 //!   （socket 削除・ロック解放。#5437）
 //! - P: 本番の `PluginVm` と偽の plugin（試験バイナリの複製）で、死活確認の失敗の後に `vm_keeper_backend_exit` が 1 行だけ
-//!   残る。応答せずに終了コード 7 で終わった plugin と、生きたまま接続だけを閉じた plugin の 2 つ。stderr の本文は出ず、
-//!   もう一度止めても行は増えない（#5340）
+//!   残る。応答せずに終了コード 7 で終わった plugin と、生きたまま接続だけを閉じた plugin と、id の違う応答（違反）を
+//!   返して生き続ける plugin の 3 つ。stderr の本文は出ず、もう一度止めても行は増えない（#5340・#5639）
 //!
 //! 全体の watchdog（別スレッド）が期限を超えたら `WATCHDOG EXPIRED` と終了コード 124 で失敗する。
 
@@ -220,18 +220,24 @@ mod unix {
     }
 
     /// 偽の plugin: 最初の要求を受けたら stderr へ書き、応答せずに終了コード 7 で終わる。配置ディレクトリに
-    /// `plugin-hang` があれば、終わらずに接続だけを閉じて kill を待つ。
+    /// `plugin-hang` があれば、終わらずに接続だけを閉じて kill を待つ。`plugin-bad-reply` があれば、id の違う
+    /// 応答を返して kill を待つ。
     pub(super) fn plugin_main(sock: &Path) -> ExitCode {
+        use fandhe_container_plugin::{ControlMessage, encode_message};
         use std::io::Write as _;
-        let hang = std::env::args()
-            .find_map(|a| a.strip_prefix("--console-log-dir=").map(PathBuf::from))
-            .is_some_and(|d| d.with_file_name("plugin-hang").exists());
+        let dir =
+            std::env::args().find_map(|a| a.strip_prefix("--console-log-dir=").map(PathBuf::from));
+        let flag = |name| {
+            dir.as_ref()
+                .is_some_and(|d| d.with_file_name(name).exists())
+        };
+        let (hang, bad_reply) = (flag("plugin-hang"), flag("plugin-bad-reply"));
         let within = Duration::from_secs(10);
         let received = RpcTimeout::new(within).and_then(|t| {
             let mut s = UdsStream::connect(sock, within, &mut JsonLinesPeerAuthObserver::new())?;
             s.read_frame(t).map(|_| s)
         });
-        let Ok(stream) = received else {
+        let Ok(mut stream) = received else {
             return ExitCode::from(3);
         };
         let total = if hang {
@@ -244,7 +250,19 @@ mod unix {
         if io::stderr().write_all(text.as_bytes()).is_err() {
             return ExitCode::from(4);
         }
-        if hang {
+        if bad_reply {
+            let id = MessageId::new(999);
+            let reply = ControlMessage::Response {
+                id,
+                body: RuntimeResponse::Pong,
+            };
+            let sent = encode_message(&reply)
+                .and_then(|f| RpcTimeout::new(within).and_then(|t| stream.write_frame(&f, t)));
+            if sent.is_err() {
+                return ExitCode::from(5);
+            }
+        }
+        if hang || bad_reply {
             drop(stream);
             // 保持役に kill される。上限は試験が先に落ちたときに残らないためで、判定には使わない。
             std::thread::sleep(WATCHDOG);
@@ -1269,17 +1287,25 @@ mod unix {
                 "{{\"level\":\"warn\",\"event\":\"vm_keeper_backend_exit\",\"termination\":\"{termination}\",\"exit_code\":{exit_code},\"code\":{code},\"stderr_bytes\":{bytes},\"stderr_truncated\":{truncated}}}"
             )
         };
+        let failed = "UNAVAILABLE: plugin backend call failed with UNAVAILABLE";
         let cases = [
             (
                 "die",
+                failed,
                 exit_line("exited", "7", "\"UNAVAILABLE\"", DIE_STDERR_BYTES, false),
             ),
             (
                 "hang",
+                failed,
                 exit_line("killed", "null", "null", HANG_STDERR_BYTES, true),
             ),
+            (
+                "bad-reply",
+                "INTERNAL: plugin backend call failed with DATA_LOSS",
+                exit_line("killed", "null", "null", DIE_STDERR_BYTES, false),
+            ),
         ];
-        for (name, want) in cases {
+        for (name, failed, want) in cases {
             let s = scratch(name);
             let marker = s.join("marker");
             let dir = runtime_dir(&s)?;
@@ -1288,8 +1314,9 @@ mod unix {
                 data_home.to_str().ok_or("utf8 path")?,
             )
             .map_err(|e| format!("flag: {e}"))?;
-            if name == "hang" {
-                File::create(dir.join("plugin-hang")).map_err(|e| format!("flag: {e}"))?;
+            if name != "die" {
+                File::create(dir.join(format!("plugin-{name}")))
+                    .map_err(|e| format!("flag: {e}"))?;
             }
             let mut k = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k")?;
             wait_stderr(&k, Duration::from_secs(10), |t| {
@@ -1304,7 +1331,7 @@ mod unix {
                 format!("{name}: exit {st:?}, stderr {log:?}")
             })?;
             for line in [
-                "vm_keeper child: check failed: UNAVAILABLE: plugin backend call failed with UNAVAILABLE",
+                &format!("vm_keeper child: check failed: {failed}"),
                 "vm_keeper child error: UNAVAILABLE: backend vm lost",
                 "vm_keeper child: second stop Ok(NoVm)",
             ] {
@@ -1323,7 +1350,9 @@ mod unix {
                 format!("{name}: plugin stderr leaked: {log:?}")
             })?;
         }
-        println!("vm_keeper: a failed ping leaves one backend exit line without plugin stderr");
+        println!(
+            "vm_keeper: a failed or violating ping leaves one backend exit line without plugin stderr"
+        );
         Ok(())
     }
 

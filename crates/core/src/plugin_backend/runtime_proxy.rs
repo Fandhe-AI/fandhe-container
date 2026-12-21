@@ -458,6 +458,7 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
 ///
 /// 常駐の往復が失敗したら、セッションを捨てずに `failed` へ移す。子は失敗を返す前に plugin 側が回収済みで、
 /// 残るのは終了状況と stderr の収集だけ。stderr の読み切りは [`PluginContainerRuntime::shutdown`] まで待たない。
+/// 応答の検証の違反などで値ごと捨てられたときは、drop で常駐の子をすぐ kill・回収してから `failed` へ移す。
 pub struct SessionExchange {
     /// 往復に使えるセッション。`failed` へ移した後は `None`。
     session: Option<PluginSession>,
@@ -486,6 +487,17 @@ impl SessionExchange {
             failed: FailedSession::default(),
             audit,
             recorder,
+        }
+    }
+}
+
+impl Drop for SessionExchange {
+    fn drop(&mut self) {
+        if let Some(mut session) = self.session.take()
+            && session.mode() == PluginModeKind::Resident
+        {
+            session.abort();
+            *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
         }
     }
 }
@@ -595,8 +607,8 @@ impl PluginContainerRuntime<SessionExchange> {
     /// セッションを閉じ、常駐の子の終了状況と stderr を返す（MAC-4。EOF を送り `PLUGIN_EXIT_TIMEOUT` まで待ち、過ぎたら kill）。
     ///
     /// - 戻り値: 常駐なら `Some`（stderr は untrusted・上限つき）。都度起動は `None`
-    /// - 往復の失敗で閉じた後: 入口が開いたランタイムなら、回収済みの子の終了状況と stderr を同じ形で返す（子は待たない）
-    /// - 応答の検証の違反（id・種別の不一致など）で閉じた後: 子は kill・回収済みで、終了状況を残さず `None`
+    /// - 往復の失敗・応答の検証の違反（id・種別の不一致など）で閉じた後: 入口が開いたランタイムなら、回収済みの子の
+    ///   終了状況と stderr を同じ形で返す（子は待たない）
     /// - エラー: 終了待ち・回収の失敗（非 0 の終了を含む）は [`trait_error_from_plugin`] の写像で、stderr も残す。
     ///   毒されたロックは `Unavailable`（stderr なし）
     pub fn shutdown(self) -> Result<Option<ResidentShutdown>, BackendShutdownError> {
@@ -613,7 +625,11 @@ impl PluginContainerRuntime<SessionExchange> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let Some(session) = session.into_exchange().and_then(|x| x.session).or(failed) else {
+        let Some(session) = session
+            .into_exchange()
+            .and_then(|mut x| x.session.take())
+            .or(failed)
+        else {
             return Ok(None);
         };
         match session.shutdown() {
@@ -652,22 +668,35 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     const KILLED_STDERR: usize = 70_000;
 
-    /// 偽の plugin の役: 要求を 1 つ読み、stderr へ `len` バイト書く。応答はせず、接続だけを閉じる。
+    /// 偽の plugin の役: 要求を 1 つ読み、stderr へ `len` バイト書く。`bad_reply` なら id の違う応答を返し、
+    /// そうでなければ応答せずに、接続だけを閉じる。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn read_one_then_close(sock: std::ffi::OsString, len: usize) {
-        use fandhe_container_plugin::{JsonLinesPeerAuthObserver, RpcTimeout, UdsStream};
+    fn read_one_then_close(sock: std::ffi::OsString, len: usize, bad_reply: bool) {
+        use fandhe_container_plugin::{
+            ControlMessage, JsonLinesPeerAuthObserver, MessageId, RpcTimeout, UdsStream,
+            encode_message,
+        };
         use std::io::Write as _;
         let t = RpcTimeout::default();
         let mut observer = JsonLinesPeerAuthObserver::new();
         let mut s = UdsStream::connect(sock.as_ref(), t.as_duration(), &mut observer).unwrap();
         s.read_frame(t).unwrap();
         std::io::stderr().write_all(&vec![b'e'; len]).unwrap();
+        if bad_reply {
+            let id = MessageId::new(999);
+            let reply = ControlMessage::Response {
+                id,
+                body: RuntimeResponse::Pong,
+            };
+            s.write_frame(&encode_message(&reply).unwrap(), t).unwrap();
+        }
     }
 
-    /// この試験バイナリの `test` だけを偽の plugin として常駐で開き、ping の往復の失敗の後の `shutdown` を返す。
+    /// この試験バイナリの `test` だけを偽の plugin として常駐で開き、ping が `first` で失敗した後の `shutdown` を返す。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn shutdown_after_failed_ping(
         test: &str,
+        first: ErrorCode,
     ) -> Result<Option<ResidentShutdown>, BackendShutdownError> {
         use super::super::PeerAuditTarget;
         use crate::plugin_discovery::{
@@ -717,9 +746,9 @@ mod tests {
         let exchange = SessionExchange::new(session, audit, Arc::clone(&rec));
         let rt = PluginContainerRuntime::from_exchange(exchange, rec);
         // 1 回目が下位のセッションを閉じる。2 回目は plugin へ届かず、預けた診断も消さない。
-        for _ in 0..2 {
+        for want in [first, ErrorCode::Unavailable] {
             let e = rt.relay(RuntimeRequest::Ping).unwrap_err();
-            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.code(), want);
         }
         rt.shutdown()
     }
@@ -730,11 +759,12 @@ mod tests {
     #[test]
     fn mac4_5340_shutdown_after_failed_call_keeps_exit_and_stderr() {
         if let Some(sock) = std::env::var_os(fandhe_container_plugin::PLUGIN_SOCKET_ENV) {
-            read_one_then_close(sock, EXITED_STDERR);
+            read_one_then_close(sock, EXITED_STDERR, false);
             std::process::exit(7);
         }
         let e = shutdown_after_failed_ping(
             "mac4_5340_shutdown_after_failed_call_keeps_exit_and_stderr",
+            ErrorCode::Unavailable,
         )
         .unwrap_err();
         assert_eq!(e.error().code(), ErrorCode::Unavailable);
@@ -754,13 +784,14 @@ mod tests {
     #[test]
     fn mac4_5340_shutdown_after_failed_call_keeps_kill_and_truncated_stderr() {
         if let Some(sock) = std::env::var_os(fandhe_container_plugin::PLUGIN_SOCKET_ENV) {
-            read_one_then_close(sock, KILLED_STDERR);
+            read_one_then_close(sock, KILLED_STDERR, false);
             // kill を待つ。上限は親が先に落ちたときに残らないためで、判定には使わない。
             thread::sleep(Duration::from_secs(60));
             std::process::exit(8);
         }
         let r = shutdown_after_failed_ping(
             "mac4_5340_shutdown_after_failed_call_keeps_kill_and_truncated_stderr",
+            ErrorCode::Unavailable,
         )
         .unwrap()
         .unwrap();
@@ -768,6 +799,29 @@ mod tests {
         assert_eq!(r.stderr().bytes(), [b'e'; 64 * 1024]);
         assert_eq!(r.stderr().total_bytes(), 70_000);
         assert!(r.stderr().is_truncated());
+    }
+
+    /// MAC-4・REPAIR-4: id の違う応答（違反）を返して生き続ける常駐の子は、その場で kill され、後の `shutdown` が
+    /// `Killed` と stderr の全量を返す（違反は `DataLoss` の写しの `Internal`）。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn mac4_5639_shutdown_after_violation_keeps_kill_and_stderr() {
+        if let Some(sock) = std::env::var_os(fandhe_container_plugin::PLUGIN_SOCKET_ENV) {
+            read_one_then_close(sock, EXITED_STDERR, true);
+            // kill を待つ。上限は親が先に落ちたときに残らないためで、判定には使わない。
+            thread::sleep(Duration::from_secs(60));
+            std::process::exit(8);
+        }
+        let r = shutdown_after_failed_ping(
+            "mac4_5639_shutdown_after_violation_keeps_kill_and_stderr",
+            ErrorCode::Internal,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.termination(), PluginTermination::Killed);
+        assert_eq!(r.stderr().bytes(), [b'e'; EXITED_STDERR]);
+        assert_eq!(r.stderr().total_bytes(), 1_000);
+        assert!(!r.stderr().is_truncated());
     }
 
     /// MAC-4・REPAIR-4: 往復中の panic でセッションのロックが毒されたら、`shutdown` は子に届かないまま

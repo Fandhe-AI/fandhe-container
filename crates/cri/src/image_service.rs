@@ -79,6 +79,8 @@ pub enum ImageStoreError {
     Io,
     /// イメージをコンテナが使用中で、記録を外せない（`RemoveImage` が `FAILED_PRECONDITION` に写す。OCI-7・#2791）。
     InUse,
+    /// 記録の image ID を config に持つ manifest が oci の在庫に無い（publish の後に外された。OCI-7・#5424）。
+    NotPublished,
 }
 
 impl fmt::Display for ImageStoreError {
@@ -95,6 +97,7 @@ impl fmt::Display for ImageStoreError {
             ImageStoreError::Corrupt => "image store data is corrupt",
             ImageStoreError::Io => "image store i/o failed",
             ImageStoreError::InUse => "image is in use by a container",
+            ImageStoreError::NotPublished => "image is no longer in the content store",
         })
     }
 }

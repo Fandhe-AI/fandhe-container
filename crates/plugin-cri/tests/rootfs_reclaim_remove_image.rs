@@ -28,6 +28,8 @@ const MANIFEST: &str = "sha256:a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a
 const LIVE: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
 const ORPHAN: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
 const CRI_ID: &str = "sha256:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+const CRI_MANIFEST: &str =
+    "sha256:a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3";
 const IMAGE: &str = "docker.io/library/busybox:1.36";
 
 /// 回収のスレッドを待つ上限（届かなければ回数が合わずに落ちる）。
@@ -89,6 +91,25 @@ fn seed(images_root: &Path) {
         std::fs::create_dir_all(&tree).expect("tree");
         std::fs::write(tree.join("f"), b"x").expect("file");
     }
+}
+
+/// config が `config` の manifest を、タグつきで oci の在庫に載せる（本番の `upsert` は manifest の無い記録を書かない）。
+fn publish(images_root: &Path, manifest: &str, config: &str) {
+    let oci = OciStore::open(images_root).expect("open oci");
+    let manifest = Digest::parse(manifest).expect("manifest");
+    let config = ManifestComposition::new(Digest::parse(config).expect("config"), vec![]);
+    let key = TagKey::new(
+        RegistryHost::parse("registry.example").expect("host"),
+        Repository::parse("lib/app").expect("repo"),
+        Tag::parse("cri").expect("tag"),
+    );
+    let mut guard = oci.lock().expect("lock");
+    guard
+        .register_manifest(manifest.clone(), config.expect("comp"))
+        .expect("register manifest");
+    guard
+        .tag_image(&ImageTagSource::Manifest(manifest), key)
+        .expect("persist inventory");
 }
 
 /// `seed` した在庫を直接開き、`id` の CRI の記録を 1 件入れる。
@@ -212,6 +233,7 @@ async fn oci7_cri2_5454_production_image_store_in_wires_reclaim() {
     std::fs::set_permissions(&t.0, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let root = t.0.join(CRI_IMAGE_STORE_SUBDIR);
     seed(&root);
+    publish(&root, CRI_MANIFEST, CRI_ID);
     let store = production_image_store_in(&t.0, None, None, Some(resolved())).expect("open");
     let svc = service(&store, CRI_ID);
     remove_image(&svc, IMAGE).await.expect("remove image");

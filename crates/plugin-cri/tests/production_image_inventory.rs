@@ -18,9 +18,14 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use fandhe_container_core::state_store::{CRI_IMAGE_STORE_SUBDIR, StateRoot};
 use fandhe_container_cri::image_pull::{ImagePuller, PullError, PullRequest, PulledImage};
 use fandhe_container_cri::image_service::CriImageService;
 use fandhe_container_cri::runtime::v1::{self, image_service_server::ImageService as _};
+use fandhe_container_oci::image_management::{
+    ImageStore as OciStore, ImageTagSource, ManifestComposition, TagKey,
+};
+use fandhe_container_oci::reference::{Digest, ImageReference, Reference};
 use fandhe_container_plugin_cri::adapter::CriPluginBackends;
 use tonic::Request;
 
@@ -35,7 +40,29 @@ fn image_id() -> String {
 struct FixedPuller;
 
 impl ImagePuller for FixedPuller {
+    /// 本番の puller と同じく、状態ルートの在庫 root の oci の在庫へ manifest（config は `image_id`）を publish してから
+    /// 返す（本番の在庫は manifest の無い記録を書かない）。
     fn pull(&self, _request: &PullRequest) -> Result<PulledImage, PullError> {
+        let root = StateRoot::resolve(None).expect("state root");
+        let oci = OciStore::open(&root.path().join(CRI_IMAGE_STORE_SUBDIR)).expect("open oci");
+        let manifest = Digest::parse(&format!("sha256:{}", "d".repeat(64))).expect("manifest");
+        let config = Digest::parse(&image_id()).expect("config");
+        let r = ImageReference::parse(TAG).expect("tag");
+        let Reference::Tag(tag) = r.reference() else {
+            panic!("not a tag");
+        };
+        let key = TagKey::new(r.registry().clone(), r.repository().clone(), tag.clone());
+        let mut guard = oci.lock().expect("lock");
+        guard
+            .register_manifest(
+                manifest.clone(),
+                ManifestComposition::new(config, vec![]).expect("comp"),
+            )
+            .expect("register manifest");
+        guard
+            .tag_image(&ImageTagSource::Manifest(manifest), key)
+            .expect("publish");
+        drop(guard);
         Ok(PulledImage {
             id: image_id(),
             repo_tags: vec![TAG.to_owned()],

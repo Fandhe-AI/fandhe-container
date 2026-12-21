@@ -85,6 +85,8 @@ pub struct PersistentImageStore {
     state: Option<Arc<dyn StateStore>>,
     /// `remove` の後の rootfs の回収に使う展開設定と、回収を走らせるスレッド（`None` なら回収しない）。
     rootfs_reclaim: Option<(SharedOptions, ReclaimWorker)>,
+    /// `upsert` で oci の在庫に manifest があることを確かめるか（[`PersistentImageStore::with_published_check`]）。
+    published_check: bool,
 }
 
 impl std::fmt::Debug for PersistentImageStore {
@@ -131,6 +133,7 @@ impl PersistentImageStore {
             view: Mutex::new(view),
             state: None,
             rootfs_reclaim: None,
+            published_check: false,
         })
     }
 
@@ -140,6 +143,18 @@ impl PersistentImageStore {
     #[must_use]
     pub fn with_ref_reconcile(mut self, state: Arc<dyn StateStore>) -> Self {
         self.state = Some(state);
+        self
+    }
+
+    /// `upsert` で、記録の image ID を config に持つ manifest が oci の在庫に無ければ書かずに `NotPublished` を返すようにする
+    /// （OCI-7・CRI-2）。
+    ///
+    /// `PullImage` の publish と `upsert` の間に `RemoveImage` が在庫まで外すと、記録だけが戻って中身の無いイメージに見えるため。
+    /// 検査は記録を書くのと同じ `@lock` の区間で行うので、在庫を外す処理とは必ずどちらかが後に見る。
+    /// 本番の組み立て（`crate::adapter::production_image_store_in`）だけで有効にする。試験の puller は oci の在庫へ publish しない。
+    #[must_use]
+    pub fn with_published_check(mut self) -> Self {
+        self.published_check = true;
         self
     }
 
@@ -260,7 +275,10 @@ enum Change<T> {
 impl PersistentImageStore {
     /// [`ImageStore::upsert`] の本体。書き込みの失敗注入点を差し替えられる（試験用）。
     fn upsert_with(&self, record: ImageRecord, ops: WriteOps) -> Result<(), ImageStoreError> {
-        self.commit_with(ops, |mem, _table| {
+        self.commit_with(ops, |mem, table| {
+            if self.published_check && !is_published(table, record.id()) {
+                return Err(ImageStoreError::NotPublished);
+            }
             mem.upsert(record)?;
             Ok(Change::Write(()))
         })
@@ -385,6 +403,11 @@ fn image_refs_of(table: &ReferenceTable, image_id: &str) -> Vec<ContainerRefId> 
         .filter(|(_, c)| c.config() == &id)
         .flat_map(|(d, _)| table.manifest_references(d).containers)
         .collect()
+}
+
+/// image ID（config digest）を config に持つ manifest が在庫にあるか。digest として読めなければ無い扱い。
+fn is_published(table: &ReferenceTable, image_id: &str) -> bool {
+    Digest::parse(image_id).is_ok_and(|id| table.manifests().any(|(_, c)| c.config() == &id))
 }
 
 fn build_memory(records: Vec<ImageRecord>) -> Result<InMemoryImageStore, ImageStoreError> {
@@ -799,6 +822,66 @@ mod tests {
         std::fs::create_dir(dir.join(CRI_IMAGE_RECORDS_FILE_NAME)).expect("mkdir");
         let s = PersistentImageStore::open(&dir).expect("open");
         assert_eq!(s.get("x"), Err(ImageStoreError::Corrupt));
+    }
+
+    /// `dir` の oci の在庫に、config が `config` の manifest（digest は `m` の 64 桁）をタグつきで載せる。
+    fn publish(dir: &Path, m: char, config: &str) {
+        use fandhe_container_oci::image_management::{ImageTagSource, ManifestComposition, TagKey};
+        use fandhe_container_oci::reference::{RegistryHost, Repository, Tag};
+        let oci = OciImageStore::open(dir).expect("oci open");
+        let manifest = Digest::parse(&format!("sha256:{}", m.to_string().repeat(64))).expect("m");
+        let comp = ManifestComposition::new(Digest::parse(config).expect("config"), vec![]);
+        let key = TagKey::new(
+            RegistryHost::parse("registry.example").expect("host"),
+            Repository::parse("lib/app").expect("repo"),
+            Tag::parse("published").expect("tag"),
+        );
+        let mut guard = oci.lock().expect("oci lock");
+        guard
+            .register_manifest(manifest.clone(), comp.expect("comp"))
+            .expect("register manifest");
+        guard
+            .tag_image(&ImageTagSource::Manifest(manifest), key)
+            .expect("publish");
+    }
+
+    /// OCI-7・CRI-2（#5424）: 検査つきの `upsert` は、config の違う manifest しか無い・digest として読めない ID を
+    /// `NotPublished` で拒み、ファイルを書かない。config の合う manifest があれば書ける。
+    #[test]
+    fn oci7_cri2_published_check_rejects_other_config_and_bad_id() {
+        let dir = scratch("published-check");
+        publish(&dir, 'e', &format!("sha256:{}", "b".repeat(64)));
+        let store = PersistentImageStore::open(&dir)
+            .expect("open")
+            .with_published_check();
+        let file = dir.join(CRI_IMAGE_RECORDS_FILE_NAME);
+        let other = rec(&id_a(), "t:1");
+        assert_eq!(store.upsert(other), Err(ImageStoreError::NotPublished));
+        let bad = rec("sha256:aaa", "t:1");
+        assert_eq!(store.upsert(bad), Err(ImageStoreError::NotPublished));
+        assert!(!file.exists());
+        publish(&dir, 'f', &id_a());
+        store.upsert(rec(&id_a(), "t:1")).expect("upsert");
+        assert_eq!(store.list().expect("list"), vec![rec(&id_a(), "t:1")]);
+    }
+
+    /// OCI-7・CRI-2（#5424）: 記録が既にあるとき、検査で拒んだ `upsert` は記録（メモリ・永続とも）を変えない。
+    #[test]
+    fn oci7_cri2_published_check_rejection_keeps_existing_record() {
+        let dir = scratch("published-keep");
+        let seed = PersistentImageStore::open(&dir).expect("seed");
+        seed.upsert(rec(&id_a(), "t:1")).expect("upsert");
+        drop(seed);
+        let store = PersistentImageStore::open(&dir)
+            .expect("open")
+            .with_published_check();
+        assert_eq!(
+            store.upsert(rec(&id_a(), "t:2")),
+            Err(ImageStoreError::NotPublished)
+        );
+        assert_eq!(store.list().expect("list"), vec![rec(&id_a(), "t:1")]);
+        let reopened = PersistentImageStore::open(&dir).expect("reopen");
+        assert_eq!(reopened.list().expect("list"), vec![rec(&id_a(), "t:1")]);
     }
 
     /// OCI-7: oci の ImageStore と同じ root で共存する。自前の残骸は open が消し、oci は触れない。

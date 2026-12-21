@@ -163,12 +163,12 @@ impl ImageStore {
         self.reclaim_unused_rootfs_with_limit(remove_rootfs, MAX_CACHE_SCAN_ENTRIES)
     }
 
-    /// [`ImageStore::reclaim_unused_rootfs`] の走査の上限を指定する版（試験が小さい上限で打ち切りを再現する）。
+    /// [`ImageStore::reclaim_unused_rootfs`] の走査の上限を `limit` にした版。
     ///
-    /// 上限（`MAX_CACHE_SCAN_ENTRIES` = 1,048,576）は内部の定数で、公開 API から小さくできない。結合試験で打ち切りを
-    /// 再現するには 100 万件を超えるエントリが要るため、打ち切りは単体の試験（`oci7_5426_reclaim_progresses_past_the_scan_limit`）
-    /// だけで確かめる。上限を外へ開ける API は足さない（REPAIR-12）。
-    fn reclaim_unused_rootfs_with_limit(
+    /// 試験のための口（単体の試験と `tests/rootfs_reclaim.rs` の結合試験が小さい上限で打ち切りを再現する。REPAIR-12）。
+    /// 本番の呼び出しは [`ImageStore::reclaim_unused_rootfs`]（上限は `MAX_CACHE_SCAN_ENTRIES`）を使う。
+    #[doc(hidden)]
+    pub fn reclaim_unused_rootfs_with_limit(
         &self,
         remove_rootfs: &mut dyn FnMut(&ReclaimEntry<'_>) -> Result<(), OciError>,
         limit: usize,

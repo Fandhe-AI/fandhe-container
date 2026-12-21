@@ -1,7 +1,7 @@
 //! 参照の無い展開済み rootfs の回収（oci の `ImageStore::reclaim_unused_rootfs`）を plugin-cri の経路へつなぐ
 //! （#5395・OCI-7・SEC-5・REPAIR-4・REPAIR-5）。
 //!
-//! - 呼ぶ所: `RemoveImage` で記録を外した後（[`crate::image_inventory`]。RPC を待たせない [`ReclaimWorker`]）と、
+//! - 呼ぶ所: `RemoveImage` で記録を外した後（[`crate::image_inventory`]。RPC を待たせない `ReclaimWorker`）と、
 //!   起動時に 1 回（`main.rs`。受付を待たせない別スレッド）
 //! - 消し方: 展開設定が範囲写像（`needs_userns_removal`）なら user namespace の helper へ `ReclaimEntry::dir_fd` を親として
 //!   `RemovalTarget::BundleRootfs` を消させる。それ以外はこのプロセスの権限で消す。helper の無いターゲットではホスト側の

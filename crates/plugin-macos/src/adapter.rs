@@ -3297,7 +3297,7 @@ mod tests {
         }
 
         /// MAC-4・PLUG-1・#2281: stop・kill・state は argv を組んでゲストへ中継し、VM を止めず登録の状態を返す。
-        /// stop はどのシグナルも中継し猶予は渡さない。`stop_intent` の kill は stop として中継する。
+        /// stop は SIGKILL・猶予 0 だけを中継する。`stop_intent` の kill は stop としてそのシグナルで中継する。
         #[test]
         fn mac4_plug1_2281_stop_kill_state_relay_argv() {
             let fx = fixture("relay-argv");
@@ -3417,8 +3417,8 @@ mod tests {
             }
         }
 
-        /// MAC-4・#2281: 全プロセス宛ての kill と猶予つきの stop は中継の前に `UNIMPLEMENTED`。未登録の stop・kill・delete・state は
-        /// 中継の前に `NOT_FOUND`。停止未確認の登録は中継の前に `FAILED_PRECONDITION`。
+        /// MAC-4・#2281: 全プロセス宛ての kill と SIGKILL・猶予 0 以外の stop は中継の前に `UNIMPLEMENTED`。
+        /// 未登録の stop・kill・delete・state は中継の前に `NOT_FOUND`。停止未確認の登録は中継の前に `FAILED_PRECONDITION`。
         #[test]
         fn mac4_2281_refusals_before_relay() {
             let fx = fixture("refuse");

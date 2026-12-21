@@ -1556,20 +1556,8 @@ jobs:
       - name: AppArmor の非特権 user namespace 制限を緩和（unshare_isolation 用・Linux のみ。CORE-1・SEC-5）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 2
-        run: |
-          set -euo pipefail
-          key_file="/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
-          if [ -e "${key_file}" ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-            value="$(cat "${key_file}")"
-            if [ "${value}" != "0" ]; then
-              echo "::error::apparmor_restrict_unprivileged_userns is ${value}, expected 0" >&2
-              exit 1
-            fi
-            echo "apparmor_restrict_unprivileged_userns=${value}" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::notice::apparmor_restrict_unprivileged_userns not present (nothing to relax)"
-          fi
+        # 緩和の処理の正は scripts/relax-apparmor-userns.sh（外せなければ失敗する。#5064）
+        run: sudo scripts/relax-apparmor-userns.sh
 
       - name: unshare_isolation のビルド（実行タイムアウトの時間枠を消費しないよう分離）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'

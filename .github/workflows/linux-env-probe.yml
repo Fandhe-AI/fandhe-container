@@ -52,7 +52,9 @@ jobs:
     # ハングしたジョブの無期限実行を防ぐ多層防御。L2 ゲスト起動プローブに
     # 90 秒の timeout を持たせているが、apt-get 等を含めた全体の上限として設定する
     timeout-minutes: 20
-    permissions: {}
+    # checkout（緩和に scripts/relax-apparmor-userns.sh を使う。#5064）のため contents: read
+    permissions:
+      contents: read
     defaults:
       run:
         shell: bash
@@ -65,6 +67,10 @@ jobs:
       # 実環境変数）と組み合わせて "${RUNNER_TEMP}/${RESULTS_FILE}" として使う
       RESULTS_FILE: probe-results.tsv
     steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
       # --------------------------------------------------
       # 1. 環境情報
       # --------------------------------------------------
@@ -349,7 +355,9 @@ jobs:
           fi
 
           if [ "${apparmor_restrict}" = "1" ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1
+            # 報告のみのため、外せなくても終了コードを記録して続ける
+            sudo scripts/relax-apparmor-userns.sh >/dev/null 2>&1
+            record "relax-apparmor-userns.sh (exit)" "$?"
             apparmor_restrict_after="$(
               sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo "none"
             )"
@@ -554,12 +562,10 @@ jobs:
         timeout-minutes: 2
         run: |
           set -euo pipefail
+          sudo scripts/relax-apparmor-userns.sh
           key_file="/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
           if [ -e "${key_file}" ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-            value="$(cat "${key_file}")"
-            [ "${value}" = "0" ] || { echo "::error::value is ${value}" >&2; exit 1; }
-            echo "apparmor_restrict_unprivileged_userns(after)=${value}" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "apparmor_restrict_unprivileged_userns(after)=$(cat "${key_file}")" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
       - name: Install and start auditd (kernel audit measurement)
         continue-on-error: true
@@ -666,11 +672,17 @@ jobs:
   id-mapping-probe:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions: {}
+    # checkout（緩和に scripts/relax-apparmor-userns.sh を使う。#5064）のため contents: read
+    permissions:
+      contents: read
     defaults:
       run:
         shell: bash
     steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
       - name: Probe uidmap, subordinate ids and delegated cgroup
         continue-on-error: true
         timeout-minutes: 8
@@ -707,7 +719,9 @@ jobs:
 
           # userns の制限（newuidmap 経路にも効く）
           if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 > /dev/null 2>&1
+            # 報告のみのため、外せなくても終了コードを記録して続ける
+            sudo scripts/relax-apparmor-userns.sh > /dev/null 2>&1
+            record "relax-apparmor-userns.sh (exit)" "$?"
           fi
           record "apparmor_restrict_unprivileged_userns (after)" "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a)"
 

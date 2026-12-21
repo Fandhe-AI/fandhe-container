@@ -511,8 +511,18 @@ impl CriPluginBackends {
         let images_root = root.join(CRI_IMAGE_STORE_SUBDIR);
         let recorder = Arc::clone(&self.recorder);
         let oci = self.oci_adapter();
+        let options = self.extract_options.lock().ok().and_then(|o| o.clone());
+        // helper の期限は予算の半分（子の後始末と unlink の分を残し、起動の TimedOut を避ける）。
+        // 計算できなければ尽きた扱い（helper を呼ばず残す側）。
+        let deadline = Instant::now()
+            .checked_add(budget / 2)
+            .unwrap_or_else(Instant::now);
         run_startup_pull_recovery(
-            move || recover_stale_image_pulls_in(&images_root, &recorder, oci),
+            move || {
+                stale_unpack_removal(options.as_ref(), deadline, |unpack| {
+                    recover_stale_image_pulls_in(&images_root, &recorder, oci, unpack)
+                })
+            },
             budget,
         )
     }
@@ -1001,6 +1011,7 @@ pub fn recover_stale_image_pulls_in(
     images_root: &std::path::Path,
     recorder: &OpRecorder,
     oci: Arc<dyn OciOpRecorder>,
+    unpack: &fandhe_container_oci::image_management::UnpackRemoval<'_>,
 ) -> Result<
     fandhe_container_oci::image_management::StalePullRecovery,
     fandhe_container_oci::error::OciError,
@@ -1008,7 +1019,7 @@ pub fn recover_stale_image_pulls_in(
     let started = Instant::now();
     let r = fandhe_container_oci::image_management::ImageStore::open(images_root)
         .map(|store| store.with_recorder(oci))
-        .and_then(|store| store.recover_stale_pulls());
+        .and_then(|store| store.recover_stale_pulls_with(unpack));
     if let Ok(name) = OpName::new("image_pull_recovery") {
         let ok = matches!(&r, Ok(v) if v.failed().is_empty());
         let outcome = if ok {
@@ -1019,6 +1030,74 @@ pub fn recover_stale_image_pulls_in(
         let _ = recorder.record(&name, outcome, started.elapsed());
     }
     r
+}
+
+/// 起動時の pull 回収で、`staging/<id>/unpack` の消し方を展開設定から選んで `f` に渡す（OCI-7・SEC-5）。
+///
+/// - 範囲写像: user namespace の helper（親は回収対象の pull ディレクトリの fd）だけで消す。helper の無いターゲット・
+///   失敗・期限切れでもホスト権限へ縮退しない（`unpack` ごと staging を残し、次の起動で再試行する）
+/// - 展開設定が未確定: 範囲写像か分からないので消さない
+/// - それ以外: このプロセスの権限で消す。木からは見分けないため、範囲写像の行を外した後の subuid 所有の木は
+///   `EPERM` で失敗に残る（`UnpackRemoval` の doc）
+#[cfg(unix)]
+fn stale_unpack_removal<R>(
+    options: Option<&fandhe_container_oci::layer::extract::ExtractOptions>,
+    deadline: Instant,
+    f: impl FnOnce(&fandhe_container_oci::image_management::UnpackRemoval<'_>) -> R,
+) -> R {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let remover = crate::userns_helper::UsernsTreeRemover::shared();
+        stale_unpack_removal_with(options, remover.as_ref(), deadline, f)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        use fandhe_container_oci::image_management::UnpackRemoval;
+        let _ = deadline;
+        match options {
+            Some(o) if !fandhe_container_cri::bundle::needs_userns_removal(o) => {
+                f(&UnpackRemoval::Host)
+            }
+            _ => f(&UnpackRemoval::Keep),
+        }
+    }
+}
+
+/// [`stale_unpack_removal`] の本体（helper を差し替えられる。試験用）。
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn stale_unpack_removal_with<R>(
+    options: Option<&fandhe_container_oci::layer::extract::ExtractOptions>,
+    remover: &dyn fandhe_container_cri::bundle::SubordinateTreeRemover,
+    deadline: Instant,
+    f: impl FnOnce(&fandhe_container_oci::image_management::UnpackRemoval<'_>) -> R,
+) -> R {
+    use fandhe_container_cri::bundle::{RemovalTarget, needs_userns_removal};
+    use fandhe_container_oci::error::OciErrorCode;
+    use fandhe_container_oci::image_management::{StalePullDir, UnpackRemoval};
+
+    let in_userns = |dir: &StalePullDir<'_>| {
+        remover
+            .remove_child_tree(
+                dir.as_fd(),
+                RemovalTarget::PullUnpack,
+                &fandhe_container_cri::adapter::ReleaseBudget::new().with_deadline(deadline),
+            )
+            .map_err(|_| OciErrorCode::Internal)
+    };
+    match options {
+        Some(o) if !needs_userns_removal(o) => f(&UnpackRemoval::Host),
+        Some(_) => f(&UnpackRemoval::Delegate(&in_userns)),
+        None => f(&UnpackRemoval::Keep),
+    }
 }
 
 /// `f` を別スレッドで走らせ、`budget` 内の結果を待つ（REPAIR-5）。超えたら `TimedOut`（worker は取り残すため、
@@ -4422,5 +4501,129 @@ mod tests {
             Arc::new(OpRecorder::new()),
         ));
         CriPluginBackends::new(rt, store, Arc::new(UnimplementedNetwork))
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod stale_unpack_tests {
+    use std::os::fd::{AsRawFd as _, BorrowedFd};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use fandhe_container_cri::adapter::ReleaseBudget;
+    use fandhe_container_cri::bundle::{RemovalTarget, SubordinateTreeRemover};
+    use fandhe_container_oci::image_management::ImageStore as OciStore;
+    use fandhe_container_oci::layer::extract::{ExtractOptions, IdMap, IdRange, OwnershipPolicy};
+
+    use super::*;
+
+    /// 呼び出しを記録し、`ok` なら親 fd の直下の `unpack` を消す（helper の代役）、偽なら何も消さず失敗する。
+    #[derive(Debug)]
+    struct FakeRemover {
+        ok: bool,
+        calls: Mutex<Vec<RemovalTarget>>,
+    }
+
+    impl SubordinateTreeRemover for FakeRemover {
+        fn remove_child_tree(
+            &self,
+            parent: BorrowedFd<'_>,
+            target: RemovalTarget,
+            _budget: &ReleaseBudget<'_>,
+        ) -> Result<(), CriError> {
+            self.calls.lock().unwrap().push(target);
+            if !self.ok {
+                return Err(CriError::internal("injected"));
+            }
+            std::fs::remove_dir_all(format!("/proc/self/fd/{}/unpack", parent.as_raw_fd()))
+                .map_err(|_| CriError::internal("remove"))
+        }
+    }
+
+    /// 0700 の在庫 root に、pull が落ちた後の `staging/<id>/unpack/entry/f`（このプロセスの所有）を残す。
+    fn stale_root(tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("fc-5715-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = OciStore::open(&root).unwrap();
+        let session = store.begin_pull_generated().unwrap();
+        let unpack = session.staging_dir().join("unpack");
+        std::fs::create_dir_all(unpack.join("entry")).unwrap();
+        std::fs::write(unpack.join("entry").join("f"), b"tree").unwrap();
+        drop(session);
+        (root, unpack)
+    }
+
+    fn range_mapped() -> ExtractOptions {
+        let map = || {
+            IdMap::new(vec![IdRange {
+                container_id: 0,
+                host_id: 100_000,
+                count: 65_536,
+            }])
+            .unwrap()
+        };
+        ExtractOptions::new().with_ownership(OwnershipPolicy::ChownInUserNamespace {
+            uid: map(),
+            gid: map(),
+        })
+    }
+
+    fn recover(root: &Path, options: Option<&ExtractOptions>, rm: &FakeRemover) -> (usize, usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let r = stale_unpack_removal_with(options, rm, deadline, |unpack| {
+            recover_stale_image_pulls_in(root, &OpRecorder::new(), noop_oci(), unpack)
+        })
+        .unwrap();
+        (r.reclaimed().len(), r.failed().len())
+    }
+
+    fn noop_oci() -> Arc<dyn OciOpRecorder> {
+        Arc::new(fandhe_container_oci::instrument::NoopOciOpRecorder)
+    }
+
+    /// OCI-7・SEC-5: 範囲写像の展開設定では helper だけで `unpack/` を消し、失敗してもホスト権限で消さない。
+    /// 未確定の設定では消さず、範囲写像でない設定は今までどおりホスト権限で消す（#5715）。
+    #[test]
+    fn oci7_sec5_5715_stale_unpack_removal_follows_extract_options() {
+        let failing = FakeRemover {
+            ok: false,
+            calls: Mutex::default(),
+        };
+        let (root, unpack) = stale_root("userns");
+        assert_eq!(recover(&root, Some(&range_mapped()), &failing), (0, 1));
+        assert_eq!(
+            *failing.calls.lock().unwrap(),
+            vec![RemovalTarget::PullUnpack]
+        );
+        assert!(unpack.join("entry").join("f").is_file());
+        assert_eq!(recover(&root, None, &failing), (0, 1));
+        assert_eq!(failing.calls.lock().unwrap().len(), 1);
+        assert!(unpack.join("entry").join("f").is_file());
+        let removing = FakeRemover {
+            ok: true,
+            calls: Mutex::default(),
+        };
+        assert_eq!(recover(&root, Some(&range_mapped()), &removing), (1, 0));
+        assert_eq!(
+            *removing.calls.lock().unwrap(),
+            vec![RemovalTarget::PullUnpack]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (root, unpack) = stale_root("host");
+        assert_eq!(
+            recover(&root, Some(&ExtractOptions::new()), &failing),
+            (1, 0)
+        );
+        assert_eq!(failing.calls.lock().unwrap().len(), 1);
+        assert!(!unpack.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

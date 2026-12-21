@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_oci::error::OciErrorCode;
-use fandhe_container_oci::image_management::{ImageStore, PullId};
+use fandhe_container_oci::image_management::{ImageStore, PullId, UnpackRemoval};
 use fandhe_container_oci::instrument::{
     NoopOciOpRecorder, OciOpKind, OciOpOutcome, OciOpRecorder, OciOpSample,
 };
@@ -153,7 +153,8 @@ fn oci7_startup_recovery_keeps_live_cross_process_pull_and_reclaims_dead_one() {
     }
 
     let recorder = OpRecorder::new();
-    let r = recover_stale_image_pulls_in(&root, &recorder, noop()).expect("recover");
+    let r = recover_stale_image_pulls_in(&root, &recorder, noop(), &UnpackRemoval::Host)
+        .expect("recover");
     assert_eq!(r.reclaimed(), &[pid("deadpull")]);
     assert_eq!(r.released_leases(), &[(pid("deadpull"), 1)]);
     assert_eq!(r.kept_live(), &[pid("livepull")]);
@@ -190,7 +191,8 @@ fn oci7_startup_recovery_keeps_live_cross_process_pull_and_reclaims_dead_one() {
         }
     };
     assert!(status.success());
-    let r2 = recover_stale_image_pulls_in(&root, &recorder, noop()).expect("recover again");
+    let r2 = recover_stale_image_pulls_in(&root, &recorder, noop(), &UnpackRemoval::Host)
+        .expect("recover again");
     assert_eq!(r2.reclaimed(), &[pid("livepull")]);
     assert_eq!(r2.released_leases(), &[(pid("livepull"), 1)]);
     let leases = ImageStore::open(&root)
@@ -207,7 +209,8 @@ fn oci7_startup_recovery_keeps_live_cross_process_pull_and_reclaims_dead_one() {
 fn oci7_startup_recovery_on_empty_images_root_is_noop() {
     let tmp = Tmp::new("empty");
     let root = tmp.images();
-    let r = recover_stale_image_pulls_in(&root, &OpRecorder::new(), noop()).expect("recover");
+    let r = recover_stale_image_pulls_in(&root, &OpRecorder::new(), noop(), &UnpackRemoval::Host)
+        .expect("recover");
     assert_eq!(r, Default::default());
 }
 
@@ -217,7 +220,8 @@ fn oci7_startup_recovery_rejects_untrusted_root() {
     let tmp = Tmp::new("untrusted");
     let root = tmp.images();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).expect("chmod");
-    let e = recover_stale_image_pulls_in(&root, &OpRecorder::new(), noop()).expect_err("untrusted");
+    let e = recover_stale_image_pulls_in(&root, &OpRecorder::new(), noop(), &UnpackRemoval::Host)
+        .expect_err("untrusted");
     assert_eq!(e.code(), OciErrorCode::PermissionDenied);
 }
 
@@ -229,7 +233,8 @@ fn repair4_startup_recovery_records_oci_ops_in_oci_recorder() {
     let root = tmp.images();
     let shared = OpRecorder::new();
     let oci = Arc::new(Collect::default());
-    recover_stale_image_pulls_in(&root, &shared, oci.clone()).expect("recover");
+    recover_stale_image_pulls_in(&root, &shared, oci.clone(), &UnpackRemoval::Host)
+        .expect("recover");
     let stat = shared
         .snapshot()
         .into_iter()
@@ -241,4 +246,68 @@ fn repair4_startup_recovery_records_oci_ops_in_oci_recorder() {
         got.contains(&(OciOpKind::RecoverStalePulls, OciOpOutcome::Success)),
         "{got:?}"
     );
+}
+
+/// OCI-7・SEC-5（#5715）: 範囲写像の構成で落ちた pull の `unpack/` を、本物の user namespace の helper に
+/// pull ディレクトリの fd を親として消させる。helper に入れるかは環境で決まるため、起きた結果ごとに照合して印の行を出す。
+/// 失敗の枝では、木はこのプロセスの所有（ホスト権限なら消せる）なので、残っていればホスト権限で消していない証拠になる。
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn oci7_sec5_5715_range_mapped_stale_unpack_is_removed_only_in_userns() {
+    use fandhe_container_cri::adapter::ReleaseBudget;
+    use fandhe_container_cri::bundle::{RemovalTarget, SubordinateTreeRemover as _};
+    use fandhe_container_oci::image_management::StalePullDir;
+    use fandhe_container_plugin_cri::userns_helper::{
+        USERNS_HELPER_ARG, UsernsHelperLauncher, UsernsTreeRemover,
+    };
+
+    let tmp = Tmp::new("userns-unpack");
+    let root = tmp.images();
+    let store = ImageStore::open(&root).expect("open");
+    let session = store.begin_pull(pid("p5715")).expect("begin");
+    let staging = session.staging_dir().to_path_buf();
+    let file = staging.join("unpack").join("entry").join("f");
+    fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+    fs::write(&file, b"tree").expect("write");
+    drop(session);
+    drop(store);
+
+    let remover = UsernsTreeRemover::with_launcher_and_limit(
+        UsernsHelperLauncher::with_fixed_command(
+            env!("CARGO_BIN_EXE_fandhe-container-plugin-cri"),
+            vec![USERNS_HELPER_ARG.into()],
+        ),
+        1,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let in_userns = |dir: &StalePullDir<'_>| {
+        remover
+            .remove_child_tree(
+                dir.as_fd(),
+                RemovalTarget::PullUnpack,
+                &ReleaseBudget::new().with_deadline(deadline),
+            )
+            .map_err(|_| OciErrorCode::Internal)
+    };
+    let r = recover_stale_image_pulls_in(
+        &root,
+        &OpRecorder::new(),
+        noop(),
+        &UnpackRemoval::Delegate(&in_userns),
+    )
+    .expect("recover");
+    if r.reclaimed() == [pid("p5715")] {
+        assert!(!staging.exists());
+        eprintln!("startup_pull_recovery: range-mapped stale unpack removed in userns");
+    } else {
+        assert_eq!(r.failed(), &[(pid("p5715"), OciErrorCode::Internal)]);
+        assert!(
+            file.is_file(),
+            "the tree must not be removed with host rights"
+        );
+        eprintln!("startup_pull_recovery: range-mapped stale unpack kept (userns helper failed)");
+    }
 }

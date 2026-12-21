@@ -59,6 +59,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::pull_recovery::UnpackRemoval;
 use super::root_handle::{self, BlobDir, PullDir, RootHandle, SubDir, SubDirError};
 use super::tag::ImageTagChange;
 use super::{
@@ -204,7 +205,7 @@ pub(super) mod publish_hook {
 }
 
 /// 展開先の作業領域の名前（`staging/<id>/unpack`）。
-const UNPACK_DIR_NAME: &str = "unpack";
+pub(super) const UNPACK_DIR_NAME: &str = "unpack";
 
 /// 開いた展開先のディレクトリ（`staging/<id>/unpack` とその下。OCI-7・SEC-1・CRI-3・#4180）。
 ///
@@ -555,6 +556,8 @@ pub struct PullSession<'a> {
     /// ロックが外れ、以後の回収 GC が回収できる。公開・中止ではステージング削除の前に閉じる
     /// （Windows は開いたハンドルがディレクトリ削除を妨げるため）。
     pull_lock: Option<File>,
+    /// 真なら abort / publish の後始末で `unpack/` を消さない（[`PullSession::keep_unpack_on_cleanup`]）。
+    keep_unpack: bool,
 }
 
 /// 検証で確定したサイズと、検証した実体の同一性（[`FileIdent`]）。
@@ -859,7 +862,7 @@ impl ImageStore {
             Ok(f) => f,
             Err(e) => {
                 // 作成直後で他者はまだ使っていないので消してよい。
-                let _ = super::pull_recovery::reclaim_dir(&staging, &id);
+                let _ = super::pull_recovery::reclaim_dir(&staging, &id, &UnpackRemoval::Host);
                 return Err(e);
             }
         };
@@ -876,7 +879,7 @@ impl ImageStore {
             || self.handle().sync().is_err()
         {
             drop(pull_lock);
-            let _ = super::pull_recovery::reclaim_dir(&staging, &id);
+            let _ = super::pull_recovery::reclaim_dir(&staging, &id, &UnpackRemoval::Host);
             return Err(err(
                 OciErrorCode::Internal,
                 "failed to sync pull staging directory",
@@ -894,6 +897,7 @@ impl ImageStore {
             leased: BTreeSet::new(),
             verified: BTreeMap::new(),
             pull_lock: Some(pull_lock),
+            keep_unpack: false,
         })
     }
 
@@ -964,6 +968,14 @@ impl PullSession<'_> {
     ))]
     pub fn pull_dir_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.pull_dir.as_fd()
+    }
+
+    /// 以後の abort / publish の後始末で `unpack/` をこのプロセスの権限で消さない（範囲写像の展開。OCI-7・SEC-5）。
+    ///
+    /// 呼び出し側が user namespace の中で `unpack/` を消してから閉じる前提。消せずに残っていれば
+    /// `StagingCleanup::Failed` で staging を残し、次の回収（`recover_stale_pulls_with`）が拾う。
+    pub fn keep_unpack_on_cleanup(&mut self) {
+        self.keep_unpack = true;
     }
 
     /// 展開先の作業領域 `unpack/` を symlink を辿らず木ごと消す（無ければ成功。0555・0000 のディレクトリも消す。#4180）。
@@ -1479,10 +1491,17 @@ impl PullSession<'_> {
         {
             Ok(None) => StagingCleanup::Removed,
             // `@pull.lock` は他の内容を消し終えるまで残す（中断時も GC が回収できる。OCI-7・#852）。
-            Ok(Some(staging)) => match super::pull_recovery::reclaim_dir(&staging, &self.id) {
-                Ok(()) => StagingCleanup::Removed,
-                Err(code) => failed(code),
-            },
+            Ok(Some(staging)) => {
+                let unpack = if self.keep_unpack {
+                    UnpackRemoval::Keep
+                } else {
+                    UnpackRemoval::Host
+                };
+                match super::pull_recovery::reclaim_dir(&staging, &self.id, &unpack) {
+                    Ok(()) => StagingCleanup::Removed,
+                    Err(code) => failed(code),
+                }
+            }
             Err(e) => failed(e.code()),
         }
     }

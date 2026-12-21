@@ -389,6 +389,18 @@ if expect_rc 143 docker-term; then
   pass docker-term
 fi
 
+# 4d1. ジョブの一覧が終わった start -a の待ちを Running と言い続けても（trap で中断した wait の子で起きる）、
+# 後始末は期限まで待たずに work-dir を消す（#5676）。BASH_ENV の jobs が dpids を常に Running と返す
+cat >"${tmp}/stale-jobs" <<'EOF'
+jobs() { builtin jobs "$@"; [ "$*" != -rp ] || [ -z "${dpids[*]:-}" ] || printf '%s\n' "${dpids[@]}"; }
+EOF
+run BASH_ENV="${tmp}/stale-jobs" STUB_DOCKER_TERM=10 NPM_CI_COMPARE_CLI_TIMEOUT=5
+if expect_rc 143 docker-term-stale; then
+  lacks "${case_dir}/stderr" "cleanup_failed" "docker-term-stale"
+  [ ! -e "${work}" ] || fail "docker-term-stale: work-dir removed"
+  pass docker-term-stale
+fi
+
 # 4d2. 中断の後始末は、docker start -a を待つサブシェルが戻ってから work-dir を消す（#5630）
 run STUB_DOCKER_TERM=10 STUB_DOCKER_LATE=3
 if expect_rc 143 docker-term-late; then

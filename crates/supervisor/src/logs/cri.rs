@@ -597,7 +597,8 @@ fn discard_created(dir: &std::fs::File, name: &std::ffi::OsStr, file: &std::fs::
     }
 }
 
-/// [`discard_created`] の退避名（pid・プロセスで最初に作った時刻 ns・連番。`.` で始め、kubelet の回転済みファイルの glob に
+/// [`discard_created`] の退避名（`.fandhe-reopen-discard-<pid>-<時刻>-<連番>`。pid と連番は 10 進、時刻はプロセスで最初に作った
+/// ときの UNIX エポックからの ns の 16 進。`.` で始め、kubelet の回転済みファイルの glob に
 /// 当たらない）。時刻は、前の supervisor が残した退避名と、再起動後に同じ pid になったときに衝突させないため（REPAIR-4）。
 #[cfg(target_os = "linux")]
 fn discard_stash_name() -> std::ffi::OsString {

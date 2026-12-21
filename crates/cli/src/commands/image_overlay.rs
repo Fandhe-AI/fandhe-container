@@ -12,7 +12,7 @@
 //! delete は upper・work・空の rootfs を消す（core の `remove_overlay_dirs`）。CLI の delete は既定の権限
 //! （ホストの実効 ID）で消すため、範囲写像のコンテナが upper に subuid 所有の物を残すと消さずに残す。
 //!
-//! `image rm`・`image prune` の後の回収は [`reclaim_after_image_gc`]（範囲写像の木は CLI では消さない）。
+//! `image rm`・`image prune` の後の回収は [`reclaim_after_image_gc`]（範囲写像の木は user namespace の子の中で消す）。
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -260,50 +260,146 @@ const EVT_ROOTFS_RECLAIM: LogEvent = warn_event("image_rootfs_reclaim_incomplete
 
 /// `image rm`・`image prune` の成功の後に、参照の無い展開済み rootfs を回収する（OCI-7・SEC-5・CLI-1）。
 ///
-/// - 前提: oci の `@lock` を持っていない（ロックの順は `@reclaim-lock` ＞ `@lock`）
-/// - 範囲写像: CLI に user namespace の削除 helper が無いため、ホスト権限で消さず `FAILED_PRECONDITION` の失敗にする。
-///   木は `rootfs/reclaim/` に残り、plugin-cri の次の回収が消す（plugin-cri を動かさない構成では残る。#5697）
+/// - 前提: oci の `@lock` を持っていない（ロックの順は `@reclaim-lock` ＞ `@lock`）。CLI は単一スレッドで呼ぶ
+/// - 範囲写像: user namespace の子の中で消す（[`TreeRemoval::InUserns`]）。入れない・写像を解決できないなら
+///   ホスト権限で消さず失敗にし、木は `rootfs/reclaim/` に残る（#5698）
 /// - 展開設定を解決できなければ回収しない（plugin-cri と同じ）
 /// - stdout・終了コードは変えない。busy・failed・エラーのときだけ stderr に warn を 1 行出す
 pub(super) fn reclaim_after_image_gc(store: &ImageStore) {
     let Ok(options) = resolve_extract_options() else {
         return;
     };
-    let in_userns = matches!(
-        options.ownership,
-        OwnershipPolicy::ChownInUserNamespace { .. }
-    );
-    let line = reclaim_warning(&reclaim_rootfs(store, in_userns, RECLAIM_BUDGET));
+    let removal = match options.ownership {
+        OwnershipPolicy::ChownInUserNamespace { .. } => TreeRemoval::InUserns(subordinate_source()),
+        _ => TreeRemoval::Host,
+    };
+    let line = reclaim_warning(&reclaim_rootfs(store, &removal, RECLAIM_BUDGET));
     if let Some(line) = line {
         emit_warning_bounded(line, write_warning_to_stderr, WARNING_WRITE_TIMEOUT);
     }
 }
 
-/// 回収の本体。`in_userns` なら木を消さずに各エントリを失敗にする（[`reclaim_after_image_gc`] の範囲写像）。
+/// 回収の木の消し方。
+enum TreeRemoval {
+    /// このプロセスの権限で消す（範囲写像でない）。
+    Host,
+    /// 範囲写像: user namespace の子の中で消す。`None`（写像の入力元が無い）は消さずに `FailedPrecondition`。
+    InUserns(Option<SubordinateSource>),
+}
+
+#[cfg(target_os = "linux")]
+type SubordinateSource = fandhe_container_core::oci_runtime::SubordinateIdSource;
+#[cfg(not(target_os = "linux"))]
+type SubordinateSource = std::convert::Infallible;
+
+/// 範囲写像の入力元（start と同じ解決）。範囲写像でない・解決できないなら `None`。
+#[cfg(target_os = "linux")]
+fn subordinate_source() -> Option<SubordinateSource> {
+    use fandhe_container_core::exec::IsolationPrivilege;
+    match fandhe_container_supervisor::start_entry::resolve_self_launch_privilege() {
+        Ok((IsolationPrivilege::RootlessSubordinateIds, source)) => source,
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn subordinate_source() -> Option<SubordinateSource> {
+    None
+}
+
+/// 回収の本体。消し方は [`TreeRemoval`]。
 fn reclaim_rootfs(
     store: &ImageStore,
-    in_userns: bool,
+    removal: &TreeRemoval,
     budget: Duration,
 ) -> Result<RootfsReclaim, OciError> {
     let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
         OciError::new(OciErrorCode::InvalidArgument, "reclaim budget is too large")
     })?;
-    store.reclaim_unused_rootfs(&mut |e| {
-        if in_userns {
-            return Err(OciError::new(
-                OciErrorCode::FailedPrecondition,
-                "subordinate-owned tree removal is not available",
-            ));
-        }
-        e.remove_rootfs_until(deadline)
+    store.reclaim_unused_rootfs(&mut |e| match removal {
+        TreeRemoval::Host => e.remove_rootfs_until(deadline),
+        TreeRemoval::InUserns(Some(source)) => remove_in_userns(e, source, deadline),
+        TreeRemoval::InUserns(None) => Err(OciError::new(
+            OciErrorCode::FailedPrecondition,
+            "subordinate-owned tree removal is not available",
+        )),
     })
+}
+
+/// user namespace の子の中で `e` の `rootfs/` を消す（oci の削除と同じ fd 起点・symlink 非追従・マウント非越境）。
+///
+/// 子から親へは [`userns_child`] の固定の終了コードだけを運ぶ。どの失敗でも木は `reclaim/` に残る。
+#[cfg(target_os = "linux")]
+fn remove_in_userns(
+    e: &fandhe_container_oci::image_management::ReclaimEntry<'_>,
+    source: &SubordinateSource,
+    deadline: Instant,
+) -> Result<(), OciError> {
+    userns_removal_result(
+        fandhe_container_core::oci_runtime::run_in_subordinate_userns_until(
+            source,
+            deadline,
+            || match e.remove_rootfs_until(deadline) {
+                Ok(()) => userns_child::REMOVED,
+                Err(err) if err.code() == OciErrorCode::Timeout => userns_child::TIMEOUT,
+                Err(err) if err.code() == OciErrorCode::FailedPrecondition => userns_child::REFUSED,
+                Err(_) => userns_child::FAILED,
+            },
+        ),
+    )
+}
+
+/// 削除の子の終了コード（13 は core の予約）。
+#[cfg(target_os = "linux")]
+mod userns_child {
+    pub(super) const REMOVED: i32 = 0;
+    pub(super) const TIMEOUT: i32 = 1;
+    pub(super) const REFUSED: i32 = 2;
+    pub(super) const FAILED: i32 = 3;
+}
+
+/// 子の実行結果を回収の結果へ写す（純関数）。成功は [`userns_child::REMOVED`] だけ。
+#[cfg(target_os = "linux")]
+fn userns_removal_result(r: Result<i32, TraitError>) -> Result<(), OciError> {
+    let code = r.map_err(|err| {
+        let code = match err.code() {
+            ErrorCode::Timeout => OciErrorCode::Timeout,
+            ErrorCode::Internal => OciErrorCode::Internal,
+            _ => OciErrorCode::FailedPrecondition,
+        };
+        OciError::new(code, "cannot remove a subordinate-owned rootfs tree")
+    })?;
+    match code {
+        userns_child::REMOVED => Ok(()),
+        userns_child::TIMEOUT => Err(OciError::new(
+            OciErrorCode::Timeout,
+            "rootfs removal exceeded its deadline",
+        )),
+        userns_child::REFUSED => Err(OciError::new(
+            OciErrorCode::FailedPrecondition,
+            "subordinate-owned rootfs tree was refused",
+        )),
+        _ => Err(OciError::new(
+            OciErrorCode::Internal,
+            "failed to remove a subordinate-owned rootfs tree",
+        )),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn remove_in_userns(
+    _: &fandhe_container_oci::image_management::ReclaimEntry<'_>,
+    source: &SubordinateSource,
+    _: Instant,
+) -> Result<(), OciError> {
+    match *source {}
 }
 
 /// 回収の結果の warn 行（件数と最初の失敗の code だけで、パス・hex は含めない）。何も残らなければ `None`。
 fn reclaim_warning(r: &Result<RootfsReclaim, OciError>) -> Option<String> {
     const LEFT: &str = "unreferenced image rootfs trees were left for a later reclaim; \
-        trees that could not be removed stay under rootfs/reclaim, and subordinate-owned trees \
-        are removed by the next plugin-cri reclaim";
+        trees that could not be removed stay under rootfs/reclaim and are retried by the next \
+        reclaim";
     match r {
         Err(e) => Some(warn_line(
             EVT_ROOTFS_RECLAIM,

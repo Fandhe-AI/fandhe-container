@@ -753,6 +753,26 @@ pub(super) fn remove_bundle_relative_tree_until(
     imp::remove_relative_tree(bundle, rel, expected, privilege, deadline)
 }
 
+/// 範囲写像の user namespace（コンテナ 0 → 実効 uid、1 以降 → subuid）の中で `child` を実行し、その終了コードを返す
+/// （core の外の利用者は CLI の回収だけなので doc(hidden)。SEC-5・OCI-7・REPAIR-5）。
+///
+/// - 前提: 呼び出しプロセスが単一スレッド（違えば fork せず `FailedPrecondition`）。`source` は
+///   範囲写像（`RootlessSubordinateIds`）と解決済みの写像の入力元
+/// - 子でしてよいこと: 親が開いた fd を起点に、その配下だけを fd 相対で操作して固定の終了コードを返すこと。
+///   スレッドを作らない・親と共有する stdout / stderr へ書かない・継承した fd のロックを外さない（親と共有）。
+///   終了コード 13 は予約（入れなかった・子の panic）
+/// - 戻り値: 子の終了コード。userns に入れない・写像を解決できないなら `FailedPrecondition` 等、期限切れは `Timeout`
+///   （子は kill・回収済み）。どの失敗でも、ホスト権限での代わりの処理はしない
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn run_in_subordinate_userns_until(
+    source: &SubordinateIdSource,
+    deadline: std::time::Instant,
+    child: impl FnOnce() -> i32,
+) -> Result<i32, TraitError> {
+    imp::run_in_subordinate_userns_until(source, deadline, child)
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     //! Linux: 親ディレクトリの fd を保持して fd 相対・リンク非追従で作成・後始末する。
@@ -2364,6 +2384,22 @@ mod imp {
                 "removing a subordinate-owned rootfs timed out",
             ),
             UsernsSpawnError::WaitOther => remove_failed(),
+        }
+    }
+
+    /// [`super::run_in_subordinate_userns_until`] の本体。子の setup の失敗は `FailedPrecondition` へ写す。
+    pub(super) fn run_in_subordinate_userns_until(
+        source: &SubordinateIdSource,
+        deadline: Instant,
+        child: impl FnOnce() -> i32,
+    ) -> Result<i32, TraitError> {
+        match spawn_in_userns_until(source, USERNS_REMOVE_BUDGET, Some(deadline), child) {
+            Ok(CHILD_SETUP_FAILED) => Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "cannot enter a user namespace for subordinate-owned tree removal",
+            )),
+            Ok(code) => Ok(code),
+            Err(e) => Err(removal_spawn_error(e)),
         }
     }
 

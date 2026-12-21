@@ -20,7 +20,7 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 ### D2. 失敗時の後始末は、照合してから退避名へ移し、退避名で照合し直す
 
-- 現行: `discard_created` はまず元の名前を開いて inode を照合し、今回作ったものでなければ（別の inode・元の名前が無い）何もしない。一致したときだけ、元の名前を `renameat2(RENAME_NOREPLACE)` で退避名 `.fandhe-reopen-discard-<pid>-<連番>` へ移し、退避名の inode を照合し直す。自分が作ったものなら消し、違えば元の名前へ戻す。最初の照合のための open・退避・削除・復元のどれかが失敗したとき、または inode を照合できないまま残した・戻したときに、構造化ログ `cri_reopen_discard` を 1 行出す（`inode_match` は照合の可否を一致・不一致と区別して返す）。`result` は失敗した操作か照合できなかったことだけを示し、残ったファイルが誰のものかは inode を照合できた場合に限って確定する
+- 現行: `discard_created` はまず元の名前を開いて inode を照合し、今回作ったものでなければ（別の inode・元の名前が無い）何もしない。一致したときだけ、元の名前を `renameat2(RENAME_NOREPLACE)` で退避名 `.fandhe-reopen-discard-<pid>-<最初に作った時刻 ns>-<連番>` へ移し、退避名の inode を照合し直す。自分が作ったものなら消し、違えば元の名前へ戻す。最初の照合のための open・退避・削除・復元のどれかが失敗したとき、または inode を照合できないまま残した・戻したときに、構造化ログ `cri_reopen_discard` を 1 行出す（`inode_match` は照合の可否を一致・不一致と区別して返す）。`result` は失敗した操作か照合できなかったことだけを示し、残ったファイルが誰のものかは inode を照合できた場合に限って確定する
   - `left_in_place`: 最初の照合のための元の名前の open が `ENOENT` 以外で失敗した、または一致した後の退避（`renameat2`）が `ENOENT` 以外で失敗した（I/O エラーなど。`RENAME_NOREPLACE` を持たない FS は D6 で公開の前に拒否するため、ここには来ない）。元の名前のファイルはそのまま残る。open の失敗では照合できていないため、今回作ったものとは限らない
   - `left_unverified`: 最初の照合で元の名前は開けたが、どちらかの fd の `metadata` が失敗して inode を照合できなかった。他者のログかもしれないため退避も削除もせず、元の名前のファイルはそのまま残る（今回作ったものなら新しいログが残る）
   - `stash_not_removed`: 退避名の inode が今回作ったものと一致し、その削除（`unlinkat`）に失敗した

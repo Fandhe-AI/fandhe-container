@@ -154,15 +154,16 @@ sampler_reap() {
 # dpids_reap: 異常終了の後始末で、docker start -a を待つサブシェル（dpids）の終了を CLI_TIMEOUT 秒まで待つ。
 # サブシェルは start -a が戻った後に docker-<i>.rc を書くため、コンテナを消した後・work-dir を消す前に呼ぶ。
 # 期限を過ぎたら印 dpids.kept を置き、main_cleanup が <work-dir> を残す（常に 0）。サブシェルだけを止めても
-# 子の lim "${DEADLINE}" docker start -a は残って <work-dir> に書きうるため、止めに行かず lim の期限に任せる
+# 子の lim "${DEADLINE}" docker start -a は残って <work-dir> に書きうるため、止めに行かず lim の期限に任せる。
+# 生死は kill -0 で見る（同じ uid の子）。trap で中断した wait の子は、消えた後もジョブの一覧に Running と残りうる。
+# pid が再利用されれば生きている側に倒れ、期限まで待って残す
 dpids_reap() {
   local end=$((SECONDS + CLI_TIMEOUT)) p
   for p in "${dpids[@]}"; do
-    while jobs -rp | grep -x "${p}" >/dev/null; do
+    while kill -0 "${p}" 2>/dev/null; do
       [ "${SECONDS}" -le "${end}" ] || { : >"${work}/dpids.kept"; return 0; }
       sleep 0.05
     done
-    wait "${p}" 2>/dev/null || true
   done
   dpids=()
 }

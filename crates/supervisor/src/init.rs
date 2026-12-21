@@ -58,7 +58,8 @@ pub fn detect_orphan(
 pub enum OrphanTermination {
     /// 孤児ではなかった（判定をそのまま返す）。何も止めず、記録も変えない。
     NotOrphaned(OrphanCheck),
-    /// 記録済みの scope のコンテナ cgroup を空にし、記録を明示 stop 済みの `Stopped`（`supervisor_pid` なし）にした。
+    /// 記録済みの scope のコンテナ cgroup を空にし、記録を `Stopped`（`supervisor_pid` なし）にした。
+    /// 明示 stop を記録したかは契機（[`OrphanTrigger`]）に従う。
     Terminated {
         /// `cgroup.kill` の直前にコンテナ cgroup に居たプロセスの数（無い・空なら 0。読めなければ `None`）。
         killed: Option<u32>,
@@ -400,7 +401,11 @@ pub(crate) fn join_startup_scan(limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fandhe_container_core::traits::{ContainerStatus, StateRevision, SupervisionState};
+    use fandhe_container_core::traits::{
+        ContainerStatus, CreateStateRequest, DeleteStateRequest, DeleteStateResponse, StateList,
+        StateListCursor, StateRevision, SupervisionState,
+    };
+    use std::sync::mpsc;
 
     fn record(rev: u64, pid: Option<u32>) -> StateRecord {
         let id = ContainerId::new("c1").unwrap();
@@ -554,5 +559,135 @@ mod tests {
                 )
             );
         }
+    }
+
+    fn sup_record(id: &str, pid: Option<u32>) -> StateRecord {
+        StateRecord::new(
+            ContainerStatus::created(ContainerId::new(id).unwrap(), None),
+            std::env::temp_dir().join("b"),
+            StateRevision::from_raw(1),
+        )
+        .unwrap()
+        .with_supervision(SupervisionState::new(
+            pid.and_then(NonZeroU32::new),
+            None,
+            0,
+        ))
+    }
+
+    /// 一覧は位置をカーソルにしてページで返す。get は監視者なしの記録を返す（判定は `NotSupervised`＝kept で、
+    /// 制御ソケットを見に行かない）。
+    struct ListStore(Vec<StateRecord>);
+
+    impl StateStore for ListStore {
+        fn create(&self, _: &CreateStateRequest) -> Result<StateRecord, TraitError> {
+            Err(TraitError::new(ErrorCode::Unimplemented, "fake"))
+        }
+        fn update(&self, _: &UpdateStateRequest) -> Result<StateRecord, TraitError> {
+            Err(TraitError::new(ErrorCode::Unimplemented, "fake"))
+        }
+        fn get(&self, req: &GetStateRequest) -> Result<StateRecord, TraitError> {
+            Ok(sup_record(req.id().as_str(), None))
+        }
+        fn list(&self, req: &ListStateRequest) -> Result<StateList, TraitError> {
+            let from: usize = req.cursor().map_or(0, |c| c.as_str().parse().unwrap());
+            let to = self.0.len().min(from + req.page_size().get() as usize);
+            let next =
+                (to < self.0.len()).then(|| StateListCursor::from_raw(to.to_string()).unwrap());
+            Ok(StateList::new(self.0[from..to].to_vec(), next))
+        }
+        fn delete(&self, _: &DeleteStateRequest) -> Result<DeleteStateResponse, TraitError> {
+            Err(TraitError::new(ErrorCode::Unimplemented, "fake"))
+        }
+    }
+
+    /// `n` 件の記録。`with_pid` の位置だけ `supervisor_pid` を持つ（他は走査が読み飛ばす）。
+    fn records(n: usize, with_pid: &[usize]) -> Vec<StateRecord> {
+        (0..n)
+            .map(|i| sup_record(&format!("c{i}"), with_pid.contains(&i).then_some(7)))
+            .collect()
+    }
+
+    fn scan_counts(store: &ListStore) -> (OrphanScanReport, Result<(), ErrorCode>) {
+        let own = ContainerId::new("own").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (report, result) = scan_orphans(store, Path::new("/nonexistent"), &own, deadline);
+        (report, result.map_err(|e| e.code()))
+    }
+
+    /// SUP-8・REPAIR-5: 2 ページ目（`next_cursor`）の記録も判定し、自分の記録は飛ばす。
+    #[test]
+    fn sup8_5526_scan_reads_next_page() {
+        let mut recs = records(300, &[0, 299]);
+        recs.push(sup_record("own", Some(7)));
+        let (report, result) = scan_counts(&ListStore(recs));
+        assert_eq!(result, Ok(()));
+        let want = OrphanScanReport {
+            kept: 2,
+            ..OrphanScanReport::default()
+        };
+        assert_eq!(report, want);
+    }
+
+    /// REPAIR-5: 上限ちょうどは全件を見て `truncated` にしない。上限を超えた分は見ずに `truncated`。
+    #[test]
+    fn repair5_5526_scan_truncates_after_max_records() {
+        let last = MAX_SCAN_RECORDS - 1;
+        let (report, result) = scan_counts(&ListStore(records(MAX_SCAN_RECORDS, &[0, last])));
+        assert_eq!(result, Ok(()));
+        let want = OrphanScanReport {
+            kept: 2,
+            ..OrphanScanReport::default()
+        };
+        assert_eq!(report, want);
+
+        let over = MAX_SCAN_RECORDS;
+        let recs = records(MAX_SCAN_RECORDS + 1, &[0, over]);
+        let (report, result) = scan_counts(&ListStore(recs));
+        assert_eq!(result, Ok(()));
+        let want = OrphanScanReport {
+            kept: 1,
+            truncated: true,
+            ..OrphanScanReport::default()
+        };
+        assert_eq!(report, want);
+    }
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        STARTUP_SCAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// SUP-8・D3: 別の ID の start は預けを起こさない。預けた ID の start で 1 回だけ走る。
+    #[test]
+    fn sup8_5526_start_for_other_id_is_ignored() {
+        let _serial = serial();
+        let own = ContainerId::new("scan5526own").unwrap();
+        let other = ContainerId::new("scan5526other").unwrap();
+        let (tx, rx) = mpsc::channel();
+        arm_startup_scan(
+            own.clone(),
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        start_startup_scan(&other);
+        assert!(join_startup_scan(Duration::ZERO));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        start_startup_scan(&own);
+        assert!(join_startup_scan(Duration::from_secs(10)));
+        assert_eq!(rx.try_recv(), Ok(()));
+    }
+
+    /// SUP-8・REPAIR-4: 走査のスレッドが panic しても join は `true` を返し（supervisor は続く）、預けは空に戻る。
+    #[test]
+    fn sup8_5526_join_reports_panicked_scan_and_continues() {
+        let _serial = serial();
+        let id = ContainerId::new("scan5526panic").unwrap();
+        arm_startup_scan(id.clone(), Box::new(|| panic!("scan panicked in test")));
+        start_startup_scan(&id);
+        assert!(join_startup_scan(Duration::from_secs(10)));
+        assert!(matches!(*startup_scan(), StartupScan::Idle));
     }
 }

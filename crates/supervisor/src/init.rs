@@ -85,7 +85,7 @@ pub enum OrphanTrigger {
 /// - エラー: 判定のエラーはそのまま。scope の記録が無ければ `FailedPrecondition`（プロセスが居ないと確かめられない）。
 ///   kill・待ちの失敗（`cgroup.kill` の無いカーネルは `Unimplemented`、期限切れは `Timeout`）は記録を変えずに返す。
 ///   止めた後に記録が書き換わっていたら `FailedPrecondition`。終了コードは分からないので記録しない
-/// - 止めた後の記録の更新は `deadline` を過ぎても [`TERMINATED_RECORD_GRACE`]（1 秒）まで待つ。そのため待ちの上限は
+/// - 止めた後の記録の更新は `deadline` を過ぎても猶予（1 秒。`TERMINATED_RECORD_GRACE`）まで待つ。そのため待ちの上限は
 ///   `deadline` より最大 1 秒延びる（CLI の `stop` も同じ）
 /// - 副作用: 結果と所要時間を 1 行 1 JSON で stderr へ出す（REPAIR-4）
 pub fn terminate_orphan(

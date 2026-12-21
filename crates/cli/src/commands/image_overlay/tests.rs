@@ -637,15 +637,18 @@ fn oci7_repair4_5425_reclaim_warning_lines() {
 }
 
 /// SEC-5・OCI-7（#5697・#5698）: user namespace の子の結果の写し方。成功は子の 0 だけで、
-/// 入れなかった（core の `FailedPrecondition`）・期限切れ・それ以外の終了コードはどれも失敗（木は残る）。
+/// 入れなかった（core の `FailedPrecondition`）・期限切れ・それ以外の値はどれも失敗（木は残る）。
 #[test]
 fn sec5_oci7_5697_userns_removal_result_counts_only_child_zero_as_removed() {
-    let code = |r: Result<i32, TraitError>| userns_removal_result(r).map_err(|e| e.code());
-    assert_eq!(code(Ok(0)), Ok(()));
-    assert_eq!(code(Ok(1)), Err(OciErrorCode::Timeout));
-    assert_eq!(code(Ok(2)), Err(OciErrorCode::FailedPrecondition));
-    for other in [3, 13, 42, -1] {
-        assert_eq!(code(Ok(other)), Err(OciErrorCode::Internal), "{other}");
+    use fandhe_container_core::oci_runtime::UsernsChildCode;
+    let code =
+        |r: Result<UsernsChildCode, TraitError>| userns_removal_result(r).map_err(|e| e.code());
+    let child = |c: u8| code(Ok(UsernsChildCode::new(c).expect("in range")));
+    assert_eq!(child(0), Ok(()));
+    assert_eq!(child(1), Err(OciErrorCode::Timeout));
+    assert_eq!(child(2), Err(OciErrorCode::FailedPrecondition));
+    for other in [3, 4, UsernsChildCode::MAX] {
+        assert_eq!(child(other), Err(OciErrorCode::Internal), "{other}");
     }
     let spawn = |c: ErrorCode| code(Err(TraitError::new(c, "x")));
     assert_eq!(

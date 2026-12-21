@@ -328,7 +328,7 @@ fn reclaim_rootfs(
 
 /// user namespace の子の中で `e` の `rootfs/` を消す（oci の削除と同じ fd 起点・symlink 非追従・マウント非越境）。
 ///
-/// 子から親へは [`userns_child`] の固定の終了コードだけを運ぶ。どの失敗でも木は `reclaim/` に残る。
+/// 子から親へは [`userns_child`] の固定の値だけを運ぶ。どの失敗でも木は `reclaim/` に残る。
 #[cfg(target_os = "linux")]
 fn remove_in_userns(
     e: &fandhe_container_oci::image_management::ReclaimEntry<'_>,
@@ -349,18 +349,30 @@ fn remove_in_userns(
     )
 }
 
-/// 削除の子の終了コード（13 は core の予約）。
+/// 削除の子の結果。
 #[cfg(target_os = "linux")]
 mod userns_child {
-    pub(super) const REMOVED: i32 = 0;
-    pub(super) const TIMEOUT: i32 = 1;
-    pub(super) const REFUSED: i32 = 2;
-    pub(super) const FAILED: i32 = 3;
+    use fandhe_container_core::oci_runtime::UsernsChildCode;
+
+    /// 範囲外はコンパイル時に止まる（const の初期化にだけ使う）。
+    const fn code(c: u8) -> UsernsChildCode {
+        match UsernsChildCode::new(c) {
+            Some(v) => v,
+            None => panic!("user namespace child code out of range"),
+        }
+    }
+
+    pub(super) const REMOVED: UsernsChildCode = code(0);
+    pub(super) const TIMEOUT: UsernsChildCode = code(1);
+    pub(super) const REFUSED: UsernsChildCode = code(2);
+    pub(super) const FAILED: UsernsChildCode = code(3);
 }
 
 /// 子の実行結果を回収の結果へ写す（純関数）。成功は [`userns_child::REMOVED`] だけ。
 #[cfg(target_os = "linux")]
-fn userns_removal_result(r: Result<i32, TraitError>) -> Result<(), OciError> {
+fn userns_removal_result(
+    r: Result<fandhe_container_core::oci_runtime::UsernsChildCode, TraitError>,
+) -> Result<(), OciError> {
     let code = r.map_err(|err| {
         let code = match err.code() {
             ErrorCode::Timeout => OciErrorCode::Timeout,

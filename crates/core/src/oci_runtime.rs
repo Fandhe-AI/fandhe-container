@@ -123,13 +123,13 @@ pub use image_refs::{
     ContainerImage, ContainerImageRefs, ImageManifestDigest, ImageRefGeneration,
     ImageRefRegistration, ImageRefRelease,
 };
-#[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub use image_rootfs::run_in_subordinate_userns_until;
 pub use image_rootfs::{
     ImageRootfsPrivilege, ImageRootfsUnpacked, ImageRootfsUnpacker, ReapOptions,
     StagingReclamation, UnverifiedReason, reap_stale_unpacks, reap_stale_unpacks_with,
 };
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use image_rootfs::{UsernsChildCode, run_in_subordinate_userns_until};
 pub use implicit_mounts::ImplicitSupply;
 #[cfg(target_os = "linux")]
 pub(crate) use implicit_mounts::ImplicitTarget;

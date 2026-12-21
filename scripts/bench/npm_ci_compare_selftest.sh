@@ -56,8 +56,14 @@ cat >"${stub}/python3" <<EOF
 #!/usr/bin/env bash
 case "\$*" in *syscall\(444*) echo 6; exit ;; esac
 # 採取役（\$4 が docker / fandhe）: STUB_SAMPLER_SLOW は後始末の docker rmi が見えるまで（最長 2 秒）終わりを遅らせ、
-# STUB_SAMPLER_HANG は場面が sampler-release を置くまで終わらない
+# STUB_SAMPLER_HANG は場面が sampler-release を置くまで終わらない。STUB_SAMPLER_TERM は停止の印で終わった後、
+# 自分が終わる前に計測スクリプト（setsid の先頭）へ TERM を送る（sampler_stop の wait の中断）
 case "\${4:-}" in
+  "\${STUB_SAMPLER_TERM:-none}")
+    "${real_python}" "\$@"; rc=\$?
+    kill -TERM "\$(cut -d' ' -f6 "/proc/\$\$/stat")"
+    exit "\${rc}"
+    ;;
   "\${STUB_SAMPLER_SLOW:-none}")
     "${real_python}" "\$@"; rc=\$?
     for _ in \$(seq 40); do ! grep -q '^docker rmi ' "\${STUB_LOG}" || break; sleep 0.05; done
@@ -399,6 +405,18 @@ if expect_rc 143 docker-term-stale; then
   lacks "${case_dir}/stderr" "cleanup_failed" "docker-term-stale"
   [ ! -e "${work}" ] || fail "docker-term-stale: work-dir removed"
   pass docker-term-stale
+fi
+
+# 4d1b. 採取役の待ち（sampler_stop の wait）を中断し、ジョブの一覧が終わった採取役を Running と言い続けても、
+# 後始末は期限まで待たずに work-dir を消す（#5680）。BASH_ENV の jobs が採取役を常に Running と返す
+cat >"${tmp}/stale-sampler" <<'EOF'
+jobs() { builtin jobs "$@"; [ "$*" != -rp ] || [ -z "${sampler_pid:-}" ] || echo "${sampler_pid}"; }
+EOF
+run BASH_ENV="${tmp}/stale-sampler" STUB_SAMPLER_TERM=docker NPM_CI_COMPARE_CLI_TIMEOUT=5
+if expect_rc 143 sampler-term-stale; then
+  lacks "${case_dir}/stderr" "cleanup_failed" "sampler-term-stale"
+  [ ! -e "${work}" ] || fail "sampler-term-stale: work-dir removed"
+  pass sampler-term-stale
 fi
 
 # 4d2. 中断の後始末は、docker start -a を待つサブシェルが戻ってから work-dir を消す（#5630）

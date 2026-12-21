@@ -6473,6 +6473,10 @@ mod tests {
             .lock_for_relaunch(Duration::ZERO)
             .expect_err("held by a start");
         assert_eq!((err.code(), err.message()), busy);
+        assert_eq!(
+            err.detail(),
+            Some(crate::traits::ErrorDetail::BundleLockBusy)
+        );
         let _plain = plain.lock_for_relaunch(Duration::ZERO).expect("no lock");
         // 待ちの間に放されれば取れる。
         let holder = std::thread::spawn(move || {

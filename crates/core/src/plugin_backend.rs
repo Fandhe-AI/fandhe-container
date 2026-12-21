@@ -107,6 +107,15 @@ impl CallFailure {
 pub trait FrameExchange {
     /// `request` を送り、応答のフレームを 1 つ受け取る。
     fn exchange(&mut self, request: &Frame) -> Result<Frame, PluginError>;
+
+    /// [`RuntimeRpcSession`] がセッションを閉じるとき（違反・往復の失敗・id の枯渇）に値を渡す。既定は drop するだけ。
+    ///
+    /// セッションを閉じずに値ごと捨てる経路（ロックの毒・proxy の破棄）では呼ばれない。
+    fn discard(self)
+    where
+        Self: Sized,
+    {
+    }
 }
 
 /// 1 つの plugin とのランタイム RPC のセッション。id の採番と応答の検証を行う。
@@ -284,9 +293,11 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
         }
     }
 
-    /// 下位の経路を drop してセッションを閉じる（子の kill・回収は下位の型の `Drop` が行う）。
+    /// 下位の経路を [`FrameExchange::discard`] へ渡してセッションを閉じる。
     fn close(&mut self) {
-        self.exchange = None;
+        if let Some(exchange) = self.exchange.take() {
+            exchange.discard();
+        }
     }
 }
 
@@ -354,6 +365,40 @@ mod tests {
                 ("plugin_backend_call_ids_exhausted".to_owned(), 0, 1),
             ]
         );
+    }
+
+    /// 壊れた応答を返し、`discard` で渡されたか・ただ drop されたかを記録する経路。
+    struct Discarded(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    impl FrameExchange for Discarded {
+        fn exchange(&mut self, _: &Frame) -> Result<Frame, PluginError> {
+            Frame::new(b"not json".to_vec())
+        }
+
+        fn discard(self) {
+            self.0.lock().unwrap().push("discard");
+        }
+    }
+
+    impl Drop for Discarded {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("drop");
+        }
+    }
+
+    /// PLUG-1・REPAIR-4: 違反で閉じるときだけ `discard` を通り、閉じずに捨てるセッションは drop だけ（#5639。
+    /// `SessionExchange` は `discard` でだけ子を abort し、捨てる経路の回収の失敗は延期の記録に残す）。
+    #[test]
+    fn plug1_5639_only_close_discards_exchange() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec = Arc::new(OpRecorder::new());
+        let mut session = RuntimeRpcSession::new(Discarded(Arc::clone(&log)), Arc::clone(&rec));
+        let err = session.call(RuntimeRequest::Ping).unwrap_err();
+        assert_eq!(err.code(), PluginErrorCode::DataLoss);
+        assert_eq!(*log.lock().unwrap(), ["discard", "drop"]);
+        log.lock().unwrap().clear();
+        drop(RuntimeRpcSession::new(Discarded(Arc::clone(&log)), rec));
+        assert_eq!(*log.lock().unwrap(), ["drop"]);
     }
 
     /// ERR-1・SEC-1: core に無い DataLoss は Internal へ写り、plugin の message は使わない。

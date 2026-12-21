@@ -531,6 +531,28 @@ impl ResidentPlugin {
         }
     }
 
+    /// 稼働中の子を待たずに kill・回収し、以後の往復を断る（[`PluginSession::abort`] の本体）。
+    ///
+    /// 稼働中でなければ何もしない。終了状況と stderr は [`Self::shutdown`] が返す（stderr の読み切りもそこで待つ）。
+    ///
+    /// [`PluginSession::abort`]: super::PluginSession::abort
+    pub(crate) fn abort(&mut self) {
+        if self.state != ResidentState::Running {
+            return;
+        }
+        self.stream = None;
+        self.state = match self.guard.kill_and_reap() {
+            Reap::Reaped(status) => match classify_reaped(status) {
+                PluginTermination::Exited { code } => ResidentState::Exited { code },
+                _ => ResidentState::Killed,
+            },
+            Reap::AlreadyReaped => ResidentState::Killed,
+            Reap::GroupKillFailed => ResidentState::GroupKillFailed,
+            Reap::Lost => ResidentState::Exited { code: None },
+            Reap::Unreaped => ResidentState::Unreaped,
+        };
+    }
+
     /// セッションを終了させる。接続を閉じて EOF を見せ、[`PLUGIN_EXIT_TIMEOUT`] まで自発終了を待ち、
     /// 超過で強制終了・回収する。既に終了済みのセッションでは、その終了状況をそのまま使う。
     ///

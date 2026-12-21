@@ -2629,7 +2629,8 @@ pub fn production_image_store_in(
     let store = match state {
         Some(state) => store.with_ref_reconcile(state),
         None => store,
-    };
+    }
+    .with_published_check();
     Ok(Arc::new(match reclaim {
         Some(options) => store.with_rootfs_reclaim(options),
         None => store,
@@ -2685,12 +2686,32 @@ mod tests {
         );
     }
 
-    /// CRI-1・CRI-2・OCI-7・#4176: `.cri/images` を 0700 で作って永続の在庫を開き、開き直しで記録が見える。
-    /// 既存の `.cri/images` が group 書き込み可なら（`bundle_provider_with` と同じ基準で）拒否する。
+    /// CRI-1・CRI-2・OCI-7・#4176・#5424: `.cri/images` を 0700 で作って永続の在庫を開き、開き直しで記録が見える。
+    /// oci の在庫に manifest の無い記録は `NotPublished` で書かない。既存の `.cri/images` が group 書き込み可なら
+    /// （`bundle_provider_with` と同じ基準で）拒否する。
     #[cfg(unix)]
     #[test]
     fn cri1_production_image_store_in_creates_private_dir_and_persists() {
         use std::os::unix::fs::PermissionsExt as _;
+
+        use fandhe_container_cri::image_service::ImageStoreError;
+        use fandhe_container_oci::image_management::{
+            ImageStore as OciStore, ImageTagSource, ManifestComposition, TagKey,
+        };
+        use fandhe_container_oci::reference::{Digest, RegistryHost, Repository, Tag};
+
+        const ID: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const MANIFEST: &str =
+            "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let record = || {
+            fandhe_container_cri::image_service::ImageRecord::new(
+                ID,
+                vec!["docker.io/library/a:1".to_owned()],
+                vec![],
+                7,
+            )
+            .expect("record")
+        };
 
         let state = crate::test_root::test_root("fcpc-imgstore", "t");
         let store = production_image_store_in(&state, None, None, None).expect("open");
@@ -2700,22 +2721,30 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
-        store
-            .upsert(
-                fandhe_container_cri::image_service::ImageRecord::new(
-                    "sha256:aaa",
-                    vec!["docker.io/library/a:1".to_owned()],
-                    vec![],
-                    7,
-                )
-                .expect("record"),
-            )
-            .expect("upsert");
+        assert_eq!(store.upsert(record()), Err(ImageStoreError::NotPublished));
+        assert!(store.list().expect("list").is_empty());
+        let oci = OciStore::open(&images).expect("open oci");
+        let manifest = Digest::parse(MANIFEST).expect("manifest");
+        let config = ManifestComposition::new(Digest::parse(ID).expect("id"), vec![]).expect("c");
+        let key = TagKey::new(
+            RegistryHost::parse("registry.example").expect("host"),
+            Repository::parse("lib/a").expect("repo"),
+            Tag::parse("1").expect("tag"),
+        );
+        let mut guard = oci.lock().expect("lock");
+        guard
+            .register_manifest(manifest.clone(), config)
+            .expect("register manifest");
+        guard
+            .tag_image(&ImageTagSource::Manifest(manifest), key)
+            .expect("persist inventory");
+        drop(guard);
+        store.upsert(record()).expect("upsert");
         drop(store);
         let again = production_image_store_in(&state, None, None, None).expect("reopen");
         let listed = again.list().expect("list");
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id(), "sha256:aaa");
+        assert_eq!(listed[0].id(), ID);
         drop(again);
 
         std::fs::set_permissions(&images, std::fs::Permissions::from_mode(0o770)).expect("chmod");

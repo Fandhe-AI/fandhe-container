@@ -85,6 +85,8 @@ pub struct PersistentImageStore {
     state: Option<Arc<dyn StateStore>>,
     /// `remove` の後の rootfs の回収に使う展開設定と、回収を走らせるスレッド（`None` なら回収しない）。
     rootfs_reclaim: Option<(SharedOptions, ReclaimWorker)>,
+    /// `upsert` で oci の在庫に manifest があることを確かめるか（[`PersistentImageStore::with_published_check`]）。
+    published_check: bool,
 }
 
 impl std::fmt::Debug for PersistentImageStore {
@@ -131,6 +133,7 @@ impl PersistentImageStore {
             view: Mutex::new(view),
             state: None,
             rootfs_reclaim: None,
+            published_check: false,
         })
     }
 
@@ -140,6 +143,18 @@ impl PersistentImageStore {
     #[must_use]
     pub fn with_ref_reconcile(mut self, state: Arc<dyn StateStore>) -> Self {
         self.state = Some(state);
+        self
+    }
+
+    /// `upsert` で、記録の image ID を config に持つ manifest が oci の在庫に無ければ書かずに `NotPublished` を返すようにする
+    /// （OCI-7・CRI-2）。
+    ///
+    /// `PullImage` の publish と `upsert` の間に `RemoveImage` が在庫まで外すと、記録だけが戻って中身の無いイメージに見えるため。
+    /// 検査は記録を書くのと同じ `@lock` の区間で行うので、在庫を外す処理とは必ずどちらかが後に見る。
+    /// 本番の組み立て（`crate::adapter::production_image_store_in`）だけで有効にする。試験の puller は oci の在庫へ publish しない。
+    #[must_use]
+    pub fn with_published_check(mut self) -> Self {
+        self.published_check = true;
         self
     }
 
@@ -240,7 +255,10 @@ enum Change<T> {
 impl PersistentImageStore {
     /// [`ImageStore::upsert`] の本体。書き込みの失敗注入点を差し替えられる（試験用）。
     fn upsert_with(&self, record: ImageRecord, ops: WriteOps) -> Result<(), ImageStoreError> {
-        self.commit_with(ops, |mem, _table| {
+        self.commit_with(ops, |mem, table| {
+            if self.published_check && !is_published(table, record.id()) {
+                return Err(ImageStoreError::NotPublished);
+            }
             mem.upsert(record)?;
             Ok(Change::Write(()))
         })
@@ -365,6 +383,11 @@ fn image_refs_of(table: &ReferenceTable, image_id: &str) -> Vec<ContainerRefId> 
         .filter(|(_, c)| c.config() == &id)
         .flat_map(|(d, _)| table.manifest_references(d).containers)
         .collect()
+}
+
+/// image ID（config digest）を config に持つ manifest が在庫にあるか。digest として読めなければ無い扱い。
+fn is_published(table: &ReferenceTable, image_id: &str) -> bool {
+    Digest::parse(image_id).is_ok_and(|id| table.manifests().any(|(_, c)| c.config() == &id))
 }
 
 fn build_memory(records: Vec<ImageRecord>) -> Result<InMemoryImageStore, ImageStoreError> {

@@ -85,6 +85,8 @@ pub enum OrphanTrigger {
 /// - エラー: 判定のエラーはそのまま。scope の記録が無ければ `FailedPrecondition`（プロセスが居ないと確かめられない）。
 ///   kill・待ちの失敗（`cgroup.kill` の無いカーネルは `Unimplemented`、期限切れは `Timeout`）は記録を変えずに返す。
 ///   止めた後に記録が書き換わっていたら `FailedPrecondition`。終了コードは分からないので記録しない
+/// - 止めた後の記録の更新は `deadline` を過ぎても [`TERMINATED_RECORD_GRACE`]（1 秒）まで待つ。そのため待ちの上限は
+///   `deadline` より最大 1 秒延びる（CLI の `stop` も同じ）
 /// - 副作用: 結果と所要時間を 1 行 1 JSON で stderr へ出す（REPAIR-4）
 pub fn terminate_orphan(
     store: &dyn StateStore,
@@ -121,8 +123,23 @@ fn terminate(
         )
     })?;
     let (_, killed) = crate::pid_share::kill_all(id, placement, deadline)?;
-    store.update_until(&stopped_request(&record, trigger), deadline)?;
+    record_stopped(store, &record, trigger, deadline)?;
     Ok(OrphanTermination::Terminated { killed })
+}
+
+/// 孤児を止めた後の記録の更新に、`deadline` と別に与える猶予（REPAIR-5）。
+pub(crate) const TERMINATED_RECORD_GRACE: Duration = Duration::from_secs(1);
+
+/// 止めた孤児の記録を `Stopped` にする。kill で期限を使い切っても、止めたのに `Running` と `supervisor_pid` が
+/// 残らないよう、状態ロックの待ちには少なくとも [`TERMINATED_RECORD_GRACE`] を与える。
+fn record_stopped(
+    store: &dyn StateStore,
+    record: &StateRecord,
+    trigger: OrphanTrigger,
+    deadline: Instant,
+) -> Result<StateRecord, TraitError> {
+    let deadline = deadline.max(Instant::now() + TERMINATED_RECORD_GRACE);
+    store.update_until(&stopped_request(record, trigger), deadline)
 }
 
 /// 止めた孤児の記録の更新。`Stopped` 済みならその状態（終了コード）を保ち、監視者を外す。明示 stop は `trigger` しだい。
@@ -315,9 +332,11 @@ fn settle_absent(before: &StateRecord, after: &StateRecord) -> Result<OrphanChec
     }
 }
 
-/// 起動時の走査のスレッドの終わりを待つ上限（走査の期限 [`SCAN_BUDGET`] に、期限の確認の後の 1 件ぶんの余裕を足す）。
-pub(crate) const STARTUP_SCAN_JOIN_LIMIT: Duration =
-    SCAN_BUDGET.saturating_add(Duration::from_secs(1));
+/// 起動時の走査のスレッドの終わりを待つ上限（走査の期限 [`SCAN_BUDGET`] に、期限の確認の後の 1 件ぶんの余裕と、
+/// 止めた後の記録の更新の猶予 [`TERMINATED_RECORD_GRACE`] を足す）。
+pub(crate) const STARTUP_SCAN_JOIN_LIMIT: Duration = SCAN_BUDGET
+    .saturating_add(Duration::from_secs(1))
+    .saturating_add(TERMINATED_RECORD_GRACE);
 
 /// 起動時の走査の受け渡し（入口が arm → 監視権の取得の後に start → 再 launch・終了の前に join）。
 enum StartupScan {
@@ -689,5 +708,48 @@ mod tests {
         start_startup_scan(&id);
         assert!(join_startup_scan(Duration::from_secs(10)));
         assert!(matches!(*startup_scan(), StartupScan::Idle));
+    }
+
+    /// SUP-8・REPAIR-5: kill で期限を使い切っても、止めた孤児の記録の更新は猶予の中で済ませる
+    /// （`Running`・`supervisor_pid` 付きのまま残さない）。実のファイルの状態ストアで、状態ロックを
+    /// 期限の後・猶予の中で放し、保存された記録を読み直して照合する。
+    #[cfg(unix)]
+    #[test]
+    fn sup8_repair5_5686_stopped_record_is_saved_within_grace_after_deadline() {
+        use fandhe_container_core::state_store::{FileStateStore, LOCK_FILE_NAME, StateRoot};
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = crate::scratch_root::ScratchDir::new("fc5686", Duration::from_secs(10));
+        let (bundle, dir) = (scratch.path().join("bundle"), scratch.path().join("root"));
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = FileStateStore::open(StateRoot::from_override(dir.clone()).unwrap()).unwrap();
+        let id = ContainerId::new("c5686").unwrap();
+        let req = CreateStateRequest::new(ContainerStatus::created(id.clone(), None), bundle);
+        let created = store.create(&req.unwrap()).unwrap();
+        let pid = SupervisionState::new(NonZeroU32::new(4242), None, 0);
+        let orphan = store
+            .update(
+                &UpdateStateRequest::new(created.status().clone(), created.revision())
+                    .with_supervision(pid),
+            )
+            .unwrap();
+
+        let lock = std::fs::File::open(dir.join(LOCK_FILE_NAME)).unwrap();
+        lock.lock().unwrap();
+        let deadline = Instant::now();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(lock);
+        });
+        let written = record_stopped(&store, &orphan, OrphanTrigger::StartupScan, deadline);
+        releaser.join().unwrap();
+        assert_eq!(
+            written.map(|r| r.revision()).map_err(|e| e.code()),
+            Ok(StateRevision::from_raw(2))
+        );
+        let saved = store.get(&GetStateRequest::new(id.clone())).unwrap();
+        assert_eq!(saved.status(), &ContainerStatus::stopped(id, None));
+        assert_eq!(saved.supervisor_pid(), None);
     }
 }

@@ -178,6 +178,8 @@ pub(crate) const BUSY_RETRY_DELAY: Duration =
 const BUSY_RETRY_FIRST: Duration = Duration::from_millis(250);
 /// 1 回の間の上限（ロックが外れてから木が消えるまでの遅れの上限。busy の回は `try_lock` だけで安い）。
 const BUSY_RETRY_STEP_MAX: Duration = Duration::from_secs(5);
+// 0 だと間の列が 0 を出し続けて終わらない。
+const _: () = assert!(!BUSY_RETRY_FIRST.is_zero() && !BUSY_RETRY_STEP_MAX.is_zero());
 
 /// busy のやり直しの前に置く間の列。倍々で伸ばし、1 回は `BUSY_RETRY_STEP_MAX` まで、合計は `BUSY_RETRY_DELAY` ちょうど。
 pub(crate) fn busy_retry_pauses() -> impl Iterator<Item = Duration> {
@@ -200,6 +202,7 @@ pub(crate) fn busy_retry_pauses() -> impl Iterator<Item = Duration> {
 /// - 後続の依頼: 待つ間に来た依頼は `ReclaimWorker` が 1 回分にまとめる。回収は参照の無い木をまとめて拾うので、
 ///   ロックが外れた後の最初のやり直し（最大 `BUSY_RETRY_STEP_MAX` 後）が後続の木も消す
 /// - 間を使い切っても busy なら、そのままログに出して終える（呼び出し元の結果は変えない）
+/// - 計装: busy の回も oci が `ReclaimRootfs` の成功として 1 件ずつ記録する（1 回の呼び出しで最大 30 件）
 pub(crate) fn reclaim_retrying_busy(
     store: &OciImageStore,
     options: &ExtractOptions,

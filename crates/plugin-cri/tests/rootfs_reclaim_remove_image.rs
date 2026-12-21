@@ -250,7 +250,7 @@ async fn oci7_cri2_5454_production_image_store_in_wires_reclaim() {
 }
 
 /// OCI-7・REPAIR-5（#5424・#5704）: 別の回収が `@reclaim-lock` を持つ間の `RemoveImage` は待たずに返り、回収のスレッドが
-/// 短い間から段階的にやり直す。間の途中に来た `RemoveImage` も待たずに返り、ロックが外れた直後のやり直しが両方の木を消す。
+/// 短い間から段階的にやり直す。間の途中に来た `RemoveImage` も待たずに返り、ロックが外れた後の回収が両方の木を消す。
 #[tokio::test]
 async fn oci7_repair5_5704_busy_reclaim_retries_and_covers_later_remove_image() {
     const LATER: &str = "docker.io/library/alpine:3.20";

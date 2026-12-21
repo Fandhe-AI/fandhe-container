@@ -1411,6 +1411,26 @@ mod tests {
         }
     }
 
+    /// PLUG-11・#5002: 発見の失敗の文言で逆引きされるコードは、走査の 3 コードちょうど（他のコードは `None`）。
+    #[test]
+    fn plug11_5002_discovery_failed_accepts_exactly_scan_codes() {
+        let accepted: Vec<ErrorCode> = ErrorCode::ALL
+            .into_iter()
+            .filter(|c| {
+                let e = TraitError::new(*c, "platform backend plugin discovery failed");
+                BackendFailure::classify(&e) == Some(BackendFailure::DiscoveryFailed)
+            })
+            .collect();
+        assert_eq!(
+            accepted,
+            [
+                ErrorCode::FailedPrecondition,
+                ErrorCode::Internal,
+                ErrorCode::PermissionDenied,
+            ]
+        );
+    }
+
     /// C1: 文言は互いに異なり、汎用文言（`failure_message`）とも一致しない。
     #[test]
     fn c1_backend_messages_are_distinct() {

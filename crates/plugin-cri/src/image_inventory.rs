@@ -804,6 +804,66 @@ mod tests {
         assert_eq!(s.get("x"), Err(ImageStoreError::Corrupt));
     }
 
+    /// `dir` の oci の在庫に、config が `config` の manifest（digest は `m` の 64 桁）をタグつきで載せる。
+    fn publish(dir: &Path, m: char, config: &str) {
+        use fandhe_container_oci::image_management::{ImageTagSource, ManifestComposition, TagKey};
+        use fandhe_container_oci::reference::{RegistryHost, Repository, Tag};
+        let oci = OciImageStore::open(dir).expect("oci open");
+        let manifest = Digest::parse(&format!("sha256:{}", m.to_string().repeat(64))).expect("m");
+        let comp = ManifestComposition::new(Digest::parse(config).expect("config"), vec![]);
+        let key = TagKey::new(
+            RegistryHost::parse("registry.example").expect("host"),
+            Repository::parse("lib/app").expect("repo"),
+            Tag::parse("published").expect("tag"),
+        );
+        let mut guard = oci.lock().expect("oci lock");
+        guard
+            .register_manifest(manifest.clone(), comp.expect("comp"))
+            .expect("register manifest");
+        guard
+            .tag_image(&ImageTagSource::Manifest(manifest), key)
+            .expect("publish");
+    }
+
+    /// OCI-7・CRI-2（#5424）: 検査つきの `upsert` は、config の違う manifest しか無い・digest として読めない ID を
+    /// `NotPublished` で拒み、ファイルを書かない。config の合う manifest があれば書ける。
+    #[test]
+    fn oci7_cri2_published_check_rejects_other_config_and_bad_id() {
+        let dir = scratch("published-check");
+        publish(&dir, 'e', &format!("sha256:{}", "b".repeat(64)));
+        let store = PersistentImageStore::open(&dir)
+            .expect("open")
+            .with_published_check();
+        let file = dir.join(CRI_IMAGE_RECORDS_FILE_NAME);
+        let other = rec(&id_a(), "t:1");
+        assert_eq!(store.upsert(other), Err(ImageStoreError::NotPublished));
+        let bad = rec("sha256:aaa", "t:1");
+        assert_eq!(store.upsert(bad), Err(ImageStoreError::NotPublished));
+        assert!(!file.exists());
+        publish(&dir, 'f', &id_a());
+        store.upsert(rec(&id_a(), "t:1")).expect("upsert");
+        assert_eq!(store.list().expect("list"), vec![rec(&id_a(), "t:1")]);
+    }
+
+    /// OCI-7・CRI-2（#5424）: 記録が既にあるとき、検査で拒んだ `upsert` は記録（メモリ・永続とも）を変えない。
+    #[test]
+    fn oci7_cri2_published_check_rejection_keeps_existing_record() {
+        let dir = scratch("published-keep");
+        let seed = PersistentImageStore::open(&dir).expect("seed");
+        seed.upsert(rec(&id_a(), "t:1")).expect("upsert");
+        drop(seed);
+        let store = PersistentImageStore::open(&dir)
+            .expect("open")
+            .with_published_check();
+        assert_eq!(
+            store.upsert(rec(&id_a(), "t:2")),
+            Err(ImageStoreError::NotPublished)
+        );
+        assert_eq!(store.list().expect("list"), vec![rec(&id_a(), "t:1")]);
+        let reopened = PersistentImageStore::open(&dir).expect("reopen");
+        assert_eq!(reopened.list().expect("list"), vec![rec(&id_a(), "t:1")]);
+    }
+
     /// OCI-7: oci の ImageStore と同じ root で共存する。自前の残骸は open が消し、oci は触れない。
     #[test]
     fn oci7_coexists_with_oci_store() {

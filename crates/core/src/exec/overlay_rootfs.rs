@@ -4,20 +4,32 @@
 //! 層の fd はすべてここで開く（establish の前に開いた fd は別の mount namespace のマウントを指し、overlay が `EINVAL` で拒む）。
 //! 組み立て後の rootfs は `prepare_overlay_rootfs` が通常どおり自己 bind・`nodev`・procfs を載せる。
 //!
+//! 同じ upper を使う overlay の superblock が残っていれば（ns の fd・渡された fd・切り離したマウント）、組み立てる前に
+//! 拒む（[`wait_upper_free`]）。`index=off` のマウント自体は警告だけで通るため（docs/design/shared-rootfs-overlay.md
+//! 「restart の窓」。#5468）。
+//!
 //! 残る穴（REPAIR-3）:
-//! - `index=off` のため、同じ upper・work を使う生きた overlay があってもカーネルは警告だけで通す。restart で前の
-//!   overlay の superblock が残っている窓（ns の fd・渡された fd・切り離したマウント）は呼び出し側が閉じる
-//!   （docs/design/shared-rootfs-overlay.md「restart の窓」）
+//! - 2 つの組み立てが同時に進むと、どちらも使用中の検査を通りうる。カーネルの印は持ち主を区別しないので、そうして
+//!   並んだ overlay の片方が消えると、残りが生きていても空きに見える。並べないことは呼び出し側が守る（start は
+//!   `BundleLock` を launch の間持つ）
+//! - work だけを共有する別の overlay は見つけない。upper と work は対で作り、対のまま渡す
 
 use std::ffi::{CStr, OsString};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::rootfs::{check_no_external_hardlinks, check_pinned_rootfs_place, validate_rootfs_path};
 use super::{ExecError, IsolationStage, MountIsolation, ViolationReason, fd_mount_id, pin_rootfs};
-use crate::sys::{self, MountFlags, OverlayLayers, OverlayMountFlags};
+use crate::sys::{self, MountFlags, OverlayLayers, OverlayMountFlags, OverlayUpperUse};
 
 const STAGE: IsolationStage = IsolationStage::PrepareRootfs;
+
+/// 前の overlay の superblock が消えるのを待つ上限。最後の参照が外れてから消えるまでの遅れだけを吸収する
+/// （restart の再 launch は失敗すると再試行されない。SUP-3・REPAIR-5）。
+/// 子が待つ間も親の launch の期限（既定は start・restart とも 10 秒）は進むので、それより十分短くする。
+const UPPER_FREE_TIMEOUT: Duration = Duration::from_secs(1);
+const UPPER_FREE_POLL: Duration = Duration::from_millis(50);
 
 /// overlay の 3 層の絶対パス。work は upper と同じ FS 上の専用ディレクトリ（ほかの overlay と共有しない）。
 #[derive(Clone, Copy)]
@@ -82,6 +94,16 @@ fn mount_overlay_rootfs_verified(
     layers: &OverlayLayerPaths<'_>,
     pins: &OverlayPins<'_>,
 ) -> Result<MountedOverlay, ExecError> {
+    mount_overlay_rootfs_with_probe(rootfs, layers, pins, sys::probe_overlay_upper)
+}
+
+/// [`mount_overlay_rootfs_verified`] の本体。`probe` は使用中の検査（lower・upper を受ける。試験だけが差し替える）。
+fn mount_overlay_rootfs_with_probe(
+    rootfs: &Path,
+    layers: &OverlayLayerPaths<'_>,
+    pins: &OverlayPins<'_>,
+    probe: impl Fn(BorrowedFd<'_>, BorrowedFd<'_>) -> Result<OverlayUpperUse, sys::SysError>,
+) -> Result<MountedOverlay, ExecError> {
     for p in [rootfs, layers.lower, layers.upper, layers.work] {
         validate_rootfs_path(p)?;
     }
@@ -108,11 +130,13 @@ fn mount_overlay_rootfs_verified(
     // 副作用（upper の試し書き・カーネルが作る `work/work`・マウント）の前に拒む。この後の移動は、載せた後に
     // 名前から開き直す所（`pin(rootfs)` と `check_mounted_top`）が拒む。
     check_pinned_rootfs_place(&target, rootfs)?;
+    check_upper_fs(sys::fs_type(upper.as_fd()).map_err(|e| sys_err(e, "fstatfs(upper)"))?)?;
+    let probe = || probe(lower.as_fd(), upper.as_fd());
+    wait_upper_free(probe, UPPER_FREE_TIMEOUT)?;
     // 合成ビューでは、lower のリンクの片方を copy-up・削除しただけで名前が `st_nlink` より減り、外部リンクに見える。
     // 層の実体ごとに走査する（CORE-1・#5468）。
     check_layer_hardlinks(&lower, &upper, rootfs, layer_view)?;
 
-    check_upper_fs(sys::fs_type(upper.as_fd()).map_err(|e| sys_err(e, "fstatfs(upper)"))?)?;
     check_upper_user_xattr(&upper)?;
     check_work_entries(&dir_entry_names(&work)?)?;
     let flags = overlay_flags(
@@ -129,6 +153,8 @@ fn mount_overlay_rootfs_verified(
         flags,
     )
     .map_err(|e| sys_err(e, "fsmount(overlay)"))?;
+    // 自分の overlay が使用中と見えて初めて、作る前の「空き」を信じられる。
+    check_upper_held(probe().map_err(|e| sys_err(e, "fsconfig(overlay in-use probe)"))?)?;
     sys::move_mount_empty_path(mnt.as_fd(), target.as_fd())
         .map_err(|e| sys_err(e, "move_mount(overlay)"))?;
 
@@ -145,6 +171,35 @@ fn mount_overlay_rootfs_verified(
         top,
         covered: target,
     })
+}
+
+/// upper を使う overlay が無くなるまで、`timeout` を上限に待つ（SEC-1・SUP-3・#5468）。
+///
+/// 上限を過ぎても使用中なら `RootfsOverlayUpperInUse` で拒む。検査の失敗は待たずにそのまま返す。
+fn wait_upper_free(
+    probe: impl Fn() -> Result<OverlayUpperUse, sys::SysError>,
+    timeout: Duration,
+) -> Result<(), ExecError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match probe().map_err(|e| sys_err(e, "fsconfig(overlay in-use probe)"))? {
+            OverlayUpperUse::Free => return Ok(()),
+            OverlayUpperUse::InUse if Instant::now() >= deadline => {
+                return Err(rejected(ViolationReason::RootfsOverlayUpperInUse));
+            }
+            OverlayUpperUse::InUse => std::thread::sleep(UPPER_FREE_POLL),
+        }
+    }
+}
+
+/// 自分の overlay を作った後の upper が、使用中と報告されることを確かめる。
+///
+/// 報告されないカーネル・FS では [`wait_upper_free`] の「空き」も信じられないので拒む。
+fn check_upper_held(upper: OverlayUpperUse) -> Result<(), ExecError> {
+    match upper {
+        OverlayUpperUse::InUse => Ok(()),
+        OverlayUpperUse::Free => Err(rejected(ViolationReason::RootfsOverlayUpperUseUndetectable)),
+    }
 }
 
 /// lower と upper の実体に、層の外へつながるハードリンクが無いことを確かめる（CORE-1・#5468）。
@@ -290,7 +345,7 @@ fn check_mounted_top(
     Ok(())
 }
 
-/// 試験専用: overlay の 7 つの拒否を本番の検査関数で作る（並びは `ViolationReason::ROOTFS_OVERLAY_REASONS`。SEC-4）。
+/// 試験専用: overlay の 9 つの拒否を本番の検査関数で作る（並びは `ViolationReason::ROOTFS_OVERLAY_REASONS`。SEC-4）。
 ///
 /// - 前提: `scratch` は空の書き込める絶対パスのディレクトリ。すり替えはその配下の実ディレクトリで作る
 /// - 戻り値: 各検査の結果（`Ok` は拒否されなかったこと。判定は呼び出し側）
@@ -348,6 +403,8 @@ pub(super) fn overlay_rejections_for_test(
         overlay_flags(flags(0), flags(VALID)).map(drop),
         check_mounted_top(true, magic, flags(top | RDONLY), want),
         check_mounted_top(false, magic, flags(top), want),
+        wait_upper_free(|| Ok(OverlayUpperUse::InUse), Duration::ZERO),
+        check_upper_held(OverlayUpperUse::Free),
     ])
 }
 
@@ -670,7 +727,7 @@ mod tests {
             "inner overlay rootfs test did not run"
         );
         println!(
-            "ok: sec1_5395_overlay_rootfs_real noexec from lower, copy-up, xattr probe removed, upper on overlayfs, dirty work and upper without user xattr rejected, delete kept while mounted or across a bind mount and removed after umount, reused upper with copied-up link and whiteouts mounted, external hard links in layers rejected"
+            "ok: sec1_5395_overlay_rootfs_real noexec from lower, copy-up, xattr probe removed, upper on overlayfs, dirty work and upper without user xattr rejected, delete kept while mounted or across a bind mount and removed after umount, reused upper with copied-up link and whiteouts mounted, external hard links in layers rejected, upper of a live overlay rejected"
         );
     }
 
@@ -1052,6 +1109,53 @@ mod tests {
         );
         drop((again, reopened));
         umount_i();
+        // I: マウントから外れても fd が残る間は、同じ upper の組み立てを拒む。fd を閉じれば載せられる（#5468）。
+        let held = mount_i().unwrap();
+        let st = std::process::Command::new("umount")
+            .arg("--lazy")
+            .arg(&root_i)
+            .status()
+            .expect("spawn umount (util-linux required)");
+        assert!(st.success(), "umount --lazy: {st:?}");
+        let err = mount_i().unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
+        assert_eq!(reason(&err), Some("rootfs_overlay_upper_in_use"));
+        assert_ne!(
+            sys::fs_type(open(&root_i).as_fd()).unwrap(),
+            sys::OVERLAYFS_SUPER_MAGIC
+        );
+        drop(held);
+        drop(mount_i().unwrap());
+        umount_i();
+        let fds = pin_all(&lower_i, &upper_i, &work_i, &root_i);
+        // 作った後も「空き」のままの検査（印が効かないカーネル・FS の代わり）では、載せずに拒む。
+        let err = mount_overlay_rootfs_with_probe(&root_i, &layers_i, &pins(&fds), |_, _| {
+            Ok(OverlayUpperUse::Free)
+        })
+        .unwrap_err();
+        assert_eq!(
+            reason(&err),
+            Some("rootfs_overlay_upper_use_undetectable"),
+            "{err:?}"
+        );
+        assert_ne!(
+            sys::fs_type(open(&root_i).as_fd()).unwrap(),
+            sys::OVERLAYFS_SUPER_MAGIC
+        );
+        // 待つ間に作られた外部リンクも拒む（ハードリンクの走査は待ちの後）。
+        let late = parent.join("upperfs/late");
+        std::fs::write(&late, "late").unwrap();
+        let err = mount_overlay_rootfs_with_probe(&root_i, &layers_i, &pins(&fds), |_, _| {
+            std::fs::hard_link(&late, upper_i.join("late")).unwrap();
+            Ok(OverlayUpperUse::Free)
+        })
+        .unwrap_err();
+        assert_eq!(
+            reason(&err),
+            Some("rootfs_has_external_hardlink"),
+            "{err:?}"
+        );
+        std::fs::remove_file(upper_i.join("late")).unwrap();
         // 層の外へのハードリンクは、upper・lower のどちらでもマウントの前に拒否する。
         let secret = parent.join("upperfs/secret");
         std::fs::write(&secret, "secret").unwrap();
@@ -1196,6 +1300,41 @@ mod tests {
             recs[0].reason().map(|r| r.as_str()),
             Some("rootfs_on_shared_mount")
         );
+    }
+
+    /// SEC-1・SUP-3: 使用中なら空くまで待ち、上限で拒む。検査の失敗は待たずに errno のまま返す。
+    #[test]
+    fn sec1_5468_wait_upper_free_polls_until_free_or_timeout() {
+        assert!(UPPER_FREE_TIMEOUT * 5 <= crate::oci_runtime::StartTimeouts::DEFAULT_LAUNCH);
+        let calls = std::cell::Cell::new(0);
+        let count = || calls.replace(calls.get() + 1);
+        let long = Duration::from_secs(60);
+        wait_upper_free(
+            || {
+                Ok(if count() < 2 {
+                    OverlayUpperUse::InUse
+                } else {
+                    OverlayUpperUse::Free
+                })
+            },
+            long,
+        )
+        .unwrap();
+        assert_eq!(calls.replace(0), 3);
+
+        let err = wait_upper_free(|| Ok(OverlayUpperUse::InUse), Duration::ZERO).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition);
+        assert_eq!(reason(&err), Some("rootfs_overlay_upper_in_use"));
+
+        let err = wait_upper_free(
+            || {
+                count();
+                Err(sys::SysError::Os(sys::EPERM))
+            },
+            long,
+        )
+        .unwrap_err();
+        assert_eq!((err.code, calls.get()), (ErrorCode::PermissionDenied, 1));
     }
 
     /// CORE-1・SEC-4: lower・upper のどちらでも層の外へのハードリンクを拒み、親の監査に残る。層の中で完結する

@@ -3150,10 +3150,13 @@ impl OverlayMountFlags {
 /// Documentation/filesystems/overlayfs.rst で確認した。層の名前は `kern_path(LOOKUP_FOLLOW)` で magic link が fd の
 /// 実体へ解決される。`userxattr` は非特権 user namespace で必須で、`redirect_dir` は `nofollow`・`metacopy` は
 /// `off` でないと `EINVAL` になる。設計は docs/design/shared-rootfs-overlay.md。
+///
+/// `index` は本番のマウントでは `off`、使用中の検査（[`probe_overlay_upper`]）だけ `on`。
 fn overlay_fsconfig_params(
     lower: RawFd,
     upper: RawFd,
     work: RawFd,
+    index: &'static CStr,
 ) -> Result<Vec<FsconfigParam>, SysError> {
     let layer = |fd: RawFd| {
         if fd < 0 {
@@ -3168,7 +3171,7 @@ fn overlay_fsconfig_params(
         FsconfigParam::String(c"workdir", layer(work)?),
         FsconfigParam::String(c"redirect_dir", fixed(c"nofollow")),
         FsconfigParam::String(c"metacopy", fixed(c"off")),
-        FsconfigParam::String(c"index", fixed(c"off")),
+        FsconfigParam::String(c"index", fixed(index)),
         FsconfigParam::String(c"xino", fixed(c"off")),
         FsconfigParam::String(c"nfs_export", fixed(c"off")),
         FsconfigParam::Flag(c"userxattr"),
@@ -3179,13 +3182,66 @@ fn overlay_fsconfig_params(
 ///
 /// - 前提: 層の fd は検証済みで、呼び出しスレッドの今の mount namespace で開いたもの（別の namespace の
 ///   マウントは `clone_private_mount` で `EINVAL`）。`/proc` は自分の procfs（pivot の前に呼ぶ）。work は専用の
-///   空ディレクトリで、upper・work をほかの生きた overlay と共有しない（`index=off` では排他されない）
+///   空ディレクトリで、upper・work をほかの生きた overlay と共有しない（`index=off` では排他されない。
+///   upper は呼び出し側が [`probe_overlay_upper`] で確かめる。work だけの共有は見つからない）
 /// - 前提: `flags` は lower・upper 両方の `ST_NOSUID`・`ST_NOEXEC` の OR（層のマウントの値は引き継がれない）
 /// - 戻り値: 未接続のマウントの fd。接続は [`move_mount_empty_path`]。閉じればカーネルが破棄する
 /// - エラー: `ENOSYS` は [`SysError::Unsupported`]、ほかは各 syscall の errno（縮退しない）
 pub(crate) fn new_detached_overlay(
     layers: &OverlayLayers<'_>,
     flags: OverlayMountFlags,
+) -> Result<OwnedFd, SysError> {
+    create_overlay(layers, flags, c"off")
+}
+
+/// [`probe_overlay_upper`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverlayUpperUse {
+    /// upper を使う overlay は無い。
+    Free,
+    /// upper を使う overlay の superblock が生きている（マウントから外れ、fd だけが残る場合を含む）。
+    InUse,
+}
+
+/// `upper` を使う overlay の superblock が生きているかを、必ず失敗する overlay の作成で調べる（SEC-1・#5468）。
+///
+/// カーネルは overlay が生きている間、`index=off` でも upper の inode に使用中の印を付ける（`ovl_inuse_trylock`）。
+/// `index=on` の作成は印があると `EBUSY` になる。workdir に upper 自身を渡すので、印が無くても `EINVAL` で終わり、
+/// マウントも upper への書き込みも起きない。
+///
+/// - 前提: カーネルが使用中の検査（`ovl_get_upper`）を workdir の検査（`ovl_get_workdir`）より先に行う（Linux
+///   v6.12・v7.0 の fs/overlayfs/super.c で確認）。文書化された契約ではなく、順が違う版では使用中でも `Free` に
+///   なる。呼び出し側は自分の overlay を作った後にも呼び、`InUse` が返ることを確かめて初めて `Free` を信じる
+/// - `EINVAL` はオプションの不受理でも返るので、`Free` だけでは空きの証拠にならない（同じ確かめで見分ける）
+/// - 副作用: 呼ぶたびにカーネルログへ overlayfs の行が 1 行出る（どちらの結果でも。故障ではない）
+/// - 前提・エラー: 層の fd は [`new_detached_overlay`] と同じ。`EINVAL`・`EBUSY` 以外の errno はそのまま返す
+pub(crate) fn probe_overlay_upper(
+    lower: BorrowedFd<'_>,
+    upper: BorrowedFd<'_>,
+) -> Result<OverlayUpperUse, SysError> {
+    let layers = OverlayLayers {
+        lower,
+        upper,
+        work: upper,
+    };
+    let flags = OverlayMountFlags {
+        nosuid: true,
+        noexec: true,
+    };
+    match create_overlay(&layers, flags, c"on") {
+        Err(SysError::Os(EINVAL)) => Ok(OverlayUpperUse::Free),
+        Err(SysError::Os(EBUSY)) => Ok(OverlayUpperUse::InUse),
+        Err(e) => Err(e),
+        // upper と同じ workdir を受けるカーネルでは判定が成り立たない。
+        Ok(_) => Err(SysError::Unsupported),
+    }
+}
+
+/// [`new_detached_overlay`]・[`probe_overlay_upper`] の共通本体。`index` は両者が渡す固定の値だけ。
+fn create_overlay(
+    layers: &OverlayLayers<'_>,
+    flags: OverlayMountFlags,
+    index: &'static CStr,
 ) -> Result<OwnedFd, SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
@@ -3194,6 +3250,7 @@ pub(crate) fn new_detached_overlay(
         layers.lower.as_raw_fd(),
         layers.upper.as_raw_fd(),
         layers.work.as_raw_fd(),
+        index,
     )?;
     let attr = flags.attr_bits();
     // syscall 番号は fd を作る前にまとめて取り出す（`ArchSysNo::get` 経由。#1619）。
@@ -3240,6 +3297,7 @@ pub(crate) fn new_detached_overlay(
     }
     // SAFETY: `fs_fd` は生存中の fsopen の fd。key・value は NULL、aux は 0（`FSCONFIG_CMD_CREATE` の仕様）。
     // 副作用は未接続の superblock の作成と、work 配下の `work/` の作成（既存なら中身を消す）・xattr 等の試し書き。
+    // work が upper と同じ（`probe_overlay_upper`）なら、`ovl_workdir_ok` がこの書き込みの前に `EINVAL` で終える。
     // 呼び出しスレッドの資格情報は以後の層への操作用に保持される（v6.12 super.c の `ovl_fill_super`）。
     // 承認: https://github.com/Fandhe-AI/fandhe-container/pull/5396#issuecomment-7577581762
     fsconfig_result(unsafe {
@@ -8783,7 +8841,7 @@ mod tests {
     /// SEC-1（#5395）: overlay の `fsconfig` 列は 3 層の magic link と固定のオプションだけで、負の fd は拒否する。
     #[test]
     fn sec1_5395_overlay_fsconfig_params_are_exact() {
-        let strs: Vec<(String, Option<String>)> = overlay_fsconfig_params(3, 14, 255)
+        let strs: Vec<(String, Option<String>)> = overlay_fsconfig_params(3, 14, 255, c"off")
             .unwrap()
             .iter()
             .map(|p| match p {
@@ -8810,7 +8868,10 @@ mod tests {
             ]
         );
         for (l, u, w) in [(-1, 4, 5), (3, -2, 5), (3, 4, i32::MIN)] {
-            assert_eq!(overlay_fsconfig_params(l, u, w), Err(SysError::Os(EBADF)));
+            assert_eq!(
+                overlay_fsconfig_params(l, u, w, c"off"),
+                Err(SysError::Os(EBADF))
+            );
         }
     }
 
@@ -8919,6 +8980,10 @@ mod tests {
             open_dir_path_nofollow(None, &CString::new(p.to_str().unwrap()).unwrap()).unwrap()
         };
         let (l, u, w, t) = (open(&lower), open(&upper), open(&work), open(&target));
+        // 使用中の検査は upper に跡を残さず、overlay が生きている間だけ使用中を返す（#5468）。
+        let probe = || probe_overlay_upper(l.as_fd(), u.as_fd()).unwrap();
+        assert_eq!(probe(), OverlayUpperUse::Free);
+        assert_eq!(std::fs::read_dir(&upper).unwrap().count(), 0);
         let mnt = new_detached_overlay(
             &OverlayLayers {
                 lower: l.as_fd(),
@@ -8932,6 +8997,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs_type(mnt.as_fd()).unwrap(), 0x794c_7630);
+        assert_eq!(probe(), OverlayUpperUse::InUse);
         // 接続するまで宛先は overlay ではない（切り離したマウント）。
         assert_ne!(fs_type(t.as_fd()).unwrap(), OVERLAYFS_SUPER_MAGIC);
         move_mount_empty_path(mnt.as_fd(), t.as_fd()).unwrap();
@@ -8998,7 +9064,11 @@ mod tests {
             assert!(!super_opts.contains(&loose), "{line}");
         }
         std::fs::write(parent.join("inner-ok"), "").unwrap();
-        println!("overlay real mount ok: {line}");
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+        println!(
+            "overlay real mount ok (kernel {}): {line}",
+            kernel.trim_end()
+        );
     }
 
     /// SUP-12（TASK-169 追補・#1472）: `fsmount` の attr フラグは nosuid・nodev を常に含み、可変なのは

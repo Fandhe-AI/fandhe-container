@@ -1190,7 +1190,7 @@ pub fn relay_landlock_failure_for_test(
     resolve_exec_phase_status(status, LaunchAudit { sink, container })
 }
 
-/// 結合試験専用: overlay の 7 つの拒否（`overlay_rootfs` の本番の検査関数で作る）を、段 `prepare_rootfs` の
+/// 結合試験専用: overlay の 9 つの拒否（`overlay_rootfs` の本番の検査関数で作る）を、段 `prepare_rootfs` の
 /// 子の符号化・状態 pipe・親の復号と記録まで本番と同じ関数で往復させる（SEC-4・OCI-2・#5395）。通常の利用者は呼ばない。
 ///
 /// - 前提: `scratch` は空の書き込める絶対パスのディレクトリ（すり替えの再現に使う）

@@ -34,7 +34,7 @@ mod linux {
     use fandhe_container_core::traits::ContainerId;
 
     /// 期待する理由コード（`ROOTFS_OVERLAY_REASONS` の並び）。
-    const REASONS: [&str; 7] = [
+    const REASONS: [&str; 9] = [
         "rootfs_overlay_layer_changed",
         "rootfs_overlay_upper_on_overlayfs",
         "rootfs_overlay_upper_no_user_xattr",
@@ -42,6 +42,8 @@ mod linux {
         "rootfs_overlay_layer_flags_untrusted",
         "rootfs_overlay_read_only",
         "rootfs_overlay_top_mismatch",
+        "rootfs_overlay_upper_in_use",
+        "rootfs_overlay_upper_use_undetectable",
     ];
 
     /// 0700 のディレクトリを作る。状態ルートの祖先の検査は group / other の書き込みを拒否する。umask に依らせない。
@@ -50,7 +52,7 @@ mod linux {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     }
 
-    /// 7 つの拒否を `sink` へ通し、全件が記録済みとして返ることを確かめる。
+    /// 9 つの拒否を `sink` へ通し、全件が記録済みとして返ることを確かめる。
     fn relay_all(base: &Path, sink: &dyn AuditSink, id: &ContainerId) {
         let layers = base.join("layers");
         private_dir(&layers);
@@ -66,7 +68,7 @@ mod linux {
         assert_eq!(got, REASONS.map(Some));
     }
 
-    /// `@audit.log` の 7 行を期限つきで読む（relay は別プロセスで書くため。REPAIR-5）。
+    /// `@audit.log` の 9 行を期限つきで読む（relay は別プロセスで書くため。REPAIR-5）。
     fn read_lines(root: &Path) -> Vec<String> {
         let path = root.join("@audit.log");
         let deadline = Instant::now() + Duration::from_secs(10);

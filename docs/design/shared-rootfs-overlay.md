@@ -187,9 +187,23 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 ### restart の窓（`index=off`）
 
 - `index=off` では、同じ upper・work を使う生きた overlay があってもカーネルは警告（`ovl_report_in_use`）だけで `EBUSY` にしない。2 つのマウントが同じ upper を書くと結果は未定義
-- restart で組み立て直す前に、前の overlay の superblock が消えていることを呼び出し側が確かめる。superblock は mount namespace ではなく最後の参照で消える。
-  コンテナの cgroup が空で ns が消えても、overlay 上のファイルの fd（SCM_RIGHTS で外へ渡されたものなど）や `open_tree` で切り離したマウントが残れば生きている。組み立て関数自身は確かめない
-- この残余（外へ渡された fd）を確かめきる手立ては今は無い。排他が要るなら、`index=on` が `userxattr` と一緒に受理されるかを一次情報で確かめて後続の本で判断する
+- superblock は mount namespace ではなく最後の参照で消える。
+  コンテナの cgroup が空で ns が消えても、overlay 上のファイルの fd（SCM_RIGHTS で外へ渡されたものなど）や `open_tree` で切り離したマウントが残れば生きている
+- そこで組み立て関数が、前の overlay が消えたことをカーネルの印で確かめる（#5468）。overlay が生きている間、カーネルは `index=off` でも
+  upper の inode に使用中の印を付ける。`index=on` の作成はこの印があると `EBUSY` になるので、必ず失敗する作成（workdir に upper 自身を渡す）で印だけを読む（`sys::probe_overlay_upper`）
+  1. 作る前: 空き（`EINVAL`）になるまで最大 1 秒待つ。使用中（`EBUSY`）のままなら `rootfs_overlay_upper_in_use` で拒否する
+  2. 本番のマウントは `index=off` のまま作る
+  3. 作った後、接続の前: 使用中と報告されることを確かめる。されなければ `rootfs_overlay_upper_use_undetectable` で拒否する
+- **前提**: カーネルが使用中の検査を workdir の検査より先に行うこと（Linux v6.12・v7.0 の `fs/overlayfs/super.c` で確認。文書化された契約ではない）。
+  順が変わった版・印が効かない FS では手順 3 が落ち、起動しない側に倒れる
+- **初回の起動にも効く**: 検査は restart だけでなく overlay の起動すべてに掛ける。印を読めないカーネル・upper の FS では、
+  これまで起動できた初回の start も上の理由で拒否に変わる
+- **カーネルログ**: 検査のたびに overlayfs の行が 1 行出る（空きなら workdir と upperdir の重なり、使用中なら in-use の旨）。故障ではない。
+  使用中の間は 50 ミリ秒ごとに検査するので、上限まで待つと 20 行ほどになる
+- **残る制約**: 2 つの組み立てが同時に進むと、どちらも手順 1 を通りうる。印は持ち主を区別しないので手順 3 でも見つからない。
+  並べないことは、start が launch の間持つ bundle の所有ロック（`BundleLock`。別の ID で同じ bundle を指す場合も止める）が受け持つ。
+  restart の再 launch は今このロックを取らないので、restart の拒否を外すときは、再 launch も同じロックの下で組み立てることを条件にする
+- work だけを共有する overlay は見つけない。create は upper と work を対で作るので、この形は作られない
 - work は組み立てのたびに空か、カーネルが作る `work/` だけであることを確かめる（ほかの中身は別用途のディレクトリを渡した誤りとして拒否）
 
 ### 下位層を壊されたときの影響

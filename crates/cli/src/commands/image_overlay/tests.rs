@@ -36,9 +36,9 @@ use fandhe_container_oci::manifest::Descriptor;
 use fandhe_container_oci::reference::Digest;
 
 use super::{
-    RECLAIM_BUDGET, TreeRemoval, reclaim_rootfs, reclaim_warning, run_overlay_create,
-    run_overlay_create_with, userns_child, userns_extract_result, userns_extract_sample,
-    userns_removal_result,
+    RECLAIM_BUDGET, TreeRemoval, begin_overlay_pull, reclaim_rootfs, reclaim_warning,
+    run_overlay_create, run_overlay_create_with, unpack_left_warning, userns_child,
+    userns_extract_result, userns_extract_sample, userns_removal_result,
 };
 use crate::commands::image_refs::{StoreImageRefs, state_scope};
 use image_fixture::{Entry, SeededImage, seed_image, tar_of};
@@ -820,4 +820,56 @@ fn repair4_5494_userns_extract_sample_matches_host_extraction() {
             "{from:?}"
         );
     }
+}
+
+/// SEC-5・OCI-7（#5720）: 範囲写像の overlay の pull は、子の中で消せずに残った `unpack/` を abort でもホスト権限で
+/// 消さず staging ごと残す。範囲写像でなければ今までどおり消す。
+#[test]
+fn sec5_oci7_5720_range_mapped_overlay_pull_never_removes_unpack_with_host_rights() {
+    use fandhe_container_oci::image_management::StagingCleanup;
+    use fandhe_container_oci::layer::extract::{IdMap, IdRange};
+    let env = Env::new("keep-unpack");
+    let map = IdMap::new(vec![IdRange {
+        container_id: 0,
+        host_id: 1000,
+        count: 1,
+    }])
+    .expect("map");
+    let range = extract_options_for(&ExtractIdentity::RootlessSubordinateIds {
+        uid: map.clone(),
+        gid: map,
+    });
+    for (options, kept) in [(range, true), (single_id_options(&env.base), false)] {
+        let session = begin_overlay_pull(&env.images, &options).expect("begin");
+        let staging = session.staging_dir().to_path_buf();
+        let leftover = staging.join("unpack/entry/f");
+        std::fs::create_dir_all(leftover.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&leftover, b"x").expect("write");
+        let outcome = session.abort().expect("abort");
+        assert_eq!(leftover.is_file(), kept, "{options:?}");
+        assert_eq!(staging.exists(), kept);
+        assert_eq!(
+            matches!(outcome.staging, StagingCleanup::Removed),
+            !kept,
+            "{:?}",
+            outcome.staging
+        );
+    }
+}
+
+/// REPAIR-4（#5717）: 作成が成功して `unpack/` を残したときだけ warn 行を 1 行出す（パスは含めない）。
+#[test]
+fn repair4_5717_unpack_left_warning_only_after_success_without_close() {
+    let ok: Result<(), ()> = Ok(());
+    assert_eq!(
+        unpack_left_warning(false, &ok).as_deref(),
+        Some(
+            "{\"level\":\"warn\",\"event\":\"image_overlay_unpack_left\",\"message\":\"the image \
+             unpack staging area could not be removed in a user namespace; it is left for the next \
+             pull's recovery\"}\n"
+        )
+    );
+    assert_eq!(unpack_left_warning(true, &ok), None);
+    assert_eq!(unpack_left_warning(false, &Err::<(), ()>(())), None);
+    assert_eq!(unpack_left_warning(true, &Err::<(), ()>(())), None);
 }

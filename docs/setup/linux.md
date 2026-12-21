@@ -159,6 +159,9 @@ CRI plugin の `start`・`kill`・`stop`・`delete` は CLI と同じ経路で s
 systemd-run --user --scope -p Delegate=yes -- fandhe-container delete <id>
 ```
 
+- 範囲写像から 1 対 1 写像へ変えた後（`/etc/subuid`・`/etc/subgid` の自分の行を外した後）は、前に展開した rootfs を
+  plugin が消せず、回収のログが失敗を出し続ける。手順は [rootfs-reclaim-recovery.md](rootfs-reclaim-recovery.md)
+
 ### 起動時の展開設定の権限の解決
 
 plugin は起動時、要求を受け付ける前に、イメージ展開に使う権限モデルを `start` と同じ解決

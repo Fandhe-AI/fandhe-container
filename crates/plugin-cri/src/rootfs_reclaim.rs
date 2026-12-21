@@ -6,6 +6,8 @@
 //! - 消し方: 展開設定が範囲写像（`needs_userns_removal`）なら user namespace の helper へ `ReclaimEntry::dir_fd` を親として
 //!   `RemovalTarget::BundleRootfs` を消させる。それ以外はこのプロセスの権限で消す。helper の無いターゲットではホスト側の
 //!   削除へ縮退せず失敗にする（subuid 所有の木を部分的に消して残骸を増やさない）
+//! - 権限モデルの変化: 範囲写像の行を外した後は前の木を消せず、毎回 `failed` に残す（消し方を推測で選ばない）。
+//!   手順は `docs/setup/rootfs-reclaim-recovery.md`
 //! - 失敗・busy: oci が `reclaim/` に残し、次の回収が拾う。ここでは 1 行のログに出すだけで、呼び出し元の結果は変えない
 //! - 範囲: `RemoveImage` は oci の在庫の manifest をまだ外さない（#5424）。今消えるのは、在庫に参照の無い孤児と、
 //!   CLI の `image rm`・`image prune` で manifest が外れた木だけ
@@ -267,25 +269,13 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::test_root::{TestRoot, test_root};
 
     const HEX: &str = "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3";
 
-    struct Tmp(PathBuf);
-    impl Drop for Tmp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn root(tag: &str) -> Tmp {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let p = std::env::temp_dir().join(format!("fc-pcri-reclaim-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&p)
-            .expect("mkdir");
-        Tmp(std::fs::canonicalize(p).expect("canonicalize"))
+    /// 排他作成した 0700 の一時ディレクトリ（共有の `temp_dir` の固定名を消して作り直さない）。
+    fn root(tag: &str) -> TestRoot {
+        test_root("fc-pcri-reclaim", tag)
     }
 
     /// manifest の無い公開済みの木を 1 つ置く。
@@ -300,14 +290,14 @@ mod tests {
     #[test]
     fn oci7_5395_rootful_reclaim_removes_orphan_tree() {
         let t = root("rootful");
-        let tree = orphan(&t.0);
-        let store = OciImageStore::open(&t.0).expect("open");
+        let tree = orphan(&t);
+        let store = OciImageStore::open(&t).expect("open");
         let r = reclaim_unused_rootfs(&store, &ExtractOptions::new(), REMOVE_IMAGE_RECLAIM_BUDGET)
             .expect("reclaim");
         assert_eq!(r.removed, vec![HEX.to_owned()]);
         assert_eq!(r.failed, vec![]);
         assert!(!tree.exists());
-        assert!(!t.0.join("rootfs/reclaim").join(HEX).exists());
+        assert!(!t.join("rootfs/reclaim").join(HEX).exists());
     }
 
     /// SEC-5: 範囲写像の展開設定では helper 側の削除だけを呼び、失敗してもホスト権限で消さない。
@@ -327,8 +317,8 @@ mod tests {
             gid: map(),
         });
         let t = root("userns-dispatch");
-        orphan(&t.0);
-        let store = OciImageStore::open(&t.0).expect("open");
+        orphan(&t);
+        let store = OciImageStore::open(&t).expect("open");
         let called = std::cell::Cell::new(0);
         let r = reclaim_dispatch(&store, &options, REMOVE_IMAGE_RECLAIM_BUDGET, &|_, _| {
             called.set(called.get() + 1);
@@ -341,7 +331,7 @@ mod tests {
         assert_eq!(called.get(), 1);
         assert_eq!(r.failed, vec![(HEX.to_owned(), OciErrorCode::Unavailable)]);
         assert!(
-            t.0.join("rootfs/reclaim")
+            t.join("rootfs/reclaim")
                 .join(HEX)
                 .join("rootfs/etc/f")
                 .is_file()
@@ -352,8 +342,8 @@ mod tests {
     #[test]
     fn repair5_5395_expired_budget_keeps_entry_for_next_reclaim() {
         let t = root("expired");
-        orphan(&t.0);
-        let store = OciImageStore::open(&t.0).expect("open");
+        orphan(&t);
+        let store = OciImageStore::open(&t).expect("open");
         let past = Instant::now();
         let mut called = 0;
         let r = reclaim_until(&store, past, &mut |_| {
@@ -365,7 +355,7 @@ mod tests {
         assert_eq!(r.removed, Vec::<String>::new());
         assert_eq!(r.failed, vec![(HEX.to_owned(), OciErrorCode::Timeout)]);
         assert!(
-            t.0.join("rootfs/reclaim")
+            t.join("rootfs/reclaim")
                 .join(HEX)
                 .join("rootfs/etc/f")
                 .exists()
@@ -488,8 +478,8 @@ mod tests {
         }
 
         let t = root("userns");
-        orphan(&t.0);
-        let store = OciImageStore::open(&t.0).expect("open");
+        orphan(&t);
+        let store = OciImageStore::open(&t).expect("open");
         let fake = Fake::default();
         let deadline = Instant::now() + REMOVE_IMAGE_RECLAIM_BUDGET;
         let r = reclaim_until(&store, deadline, &mut |e| remove_with(&fake, e, deadline))
@@ -498,7 +488,7 @@ mod tests {
         assert_eq!(
             *fake.0.lock().expect("lock"),
             vec![(
-                t.0.join("rootfs/reclaim").join(HEX),
+                t.join("rootfs/reclaim").join(HEX),
                 RemovalTarget::BundleRootfs,
                 true
             )]

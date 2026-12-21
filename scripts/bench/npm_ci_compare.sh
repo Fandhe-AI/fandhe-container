@@ -8,7 +8,7 @@
 # - fandhe の rootfs の道は NPM_CI_COMPARE_ROOTFS（copy〔既定〕/ overlay / both）。copy はコンテナごとに rootfs を
 #   複製し、overlay は同じ木を 1 層のイメージとしてストアへ入れ（examples の seed_rootfs_image）、
 #   `create --image ... --rootfs-overlay` で 10 件が同じ下位層を共有する。10 件の state の rootfsOverlay.lower が
-#   1 つでなければ失敗。overlay は単一 ID のときだけ（範囲写像の CLI の overlay は未対応・#5494）
+#   1 つでなければ失敗。どちらの道も範囲写像と単一 ID の両方で測れる（#5494）
 # - 10 件を create してから（時間に含めない）10 件の start を同時に投げる。Docker は start -a の戻り、fandhe は
 #   state の pid が /proc から消えたとき（POLL 秒ごと）。全体は最初の start から最後の終了まで。Docker、fandhe の
 #   道（copy、overlay の順）を RUNS 回測り（止まったものが出たらその回で打ち切る）、中央値を出す。Docker の 10 件は
@@ -347,8 +347,6 @@ if [ "${id_model}" = subordinate ]; then
 fi
 case "${PATHS}" in
   *overlay*)
-    [ "${id_model}" = single ] ||
-      die precondition "the overlay path needs the single-ID model (no subuid/subgid entry; #5494)" 3
     seed="${NPM_CI_COMPARE_SEED_BIN:-${cli_dir}/examples/seed_rootfs_image}"
     [ -x "${seed}" ] || die precondition "${seed} is missing" 3
     ;;
@@ -460,7 +458,8 @@ tar -C "${rootfs}" -c . | lim "${CLI_TIMEOUT}" docker import - "${image}" >/dev/
   die npm_ci_failed "docker import failed" 1
 imported=1
 if [ -n "${seed:-}" ]; then
-  # 所有者を 0 にして入れる。展開は写像される所有者（コンテナの 0）の特殊ビットだけを残すため、/tmp の 1777 が複製の道と揃う
+  # 所有者を 0 にして入れる。展開は写像される所有者（コンテナの 0）の特殊ビットだけを残すため、/tmp の 1777 が複製の道と揃う。
+  # コンテナの 0 は範囲写像でも自分の uid に写るので、展開した木は後始末の rm -rf で消せる
   tar --numeric-owner --owner=0 --group=0 -C "${rootfs}" -cf "${work}/rootfs.tar" .
   mkdir -m 0700 "${work}/images"
   digest="$(lim "${CLI_TIMEOUT}" "${seed}" "${work}/images" "${work}/rootfs.tar")" ||

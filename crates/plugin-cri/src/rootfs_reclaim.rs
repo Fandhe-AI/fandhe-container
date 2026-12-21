@@ -9,7 +9,7 @@
 //! - 権限モデルの変化: 範囲写像の行を外した後は前の木を消せず、毎回 `failed` に残す（消し方を推測で選ばない）。
 //!   手順は `docs/setup/rootfs-reclaim-recovery.md`
 //! - 失敗・busy: oci が `reclaim/` に残し、次の回収が拾う。ここでは 1 行のログに出すだけで、呼び出し元の結果は変えない。
-//!   `RemoveImage` の後の回だけは busy なら間を置いて 1 回やり直す（[`reclaim_retrying_busy`]）
+//!   `RemoveImage` の後の回だけは busy なら間を置いて 1 回やり直す（`reclaim_retrying_busy`）
 //! - 範囲: `RemoveImage` は oci の在庫の manifest をまだ外さない（#5424）。今消えるのは、在庫に参照の無い孤児と、
 //!   CLI の `image rm`・`image prune` で manifest が外れた木だけ
 

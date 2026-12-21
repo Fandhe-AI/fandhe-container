@@ -46,6 +46,7 @@ pub(super) fn run_exec(
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::{OsStr, OsString};
+    use std::io::Read;
     use std::os::fd::BorrowedFd;
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
@@ -470,7 +471,7 @@ mod linux {
     /// 書き込みは `out()`（本番は stderr のロック）を通し、`guard` が切り離されたら書かずに終わる（ERR-1。
     /// 親が待ち終えた後に最終のエラー行より後へ書かない。[`LateWriteGuard`]）。
     fn forward_after_start<W: std::io::Write>(
-        mut stderr: impl std::io::Read,
+        mut stderr: impl Read,
         nonce: String,
         done: std::sync::Arc<std::sync::atomic::AtomicBool>,
         guard: LateWriteGuard,

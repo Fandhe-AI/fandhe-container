@@ -1,8 +1,8 @@
 //! 共有下位層の overlay を rootfs のパスへ組み立てる（OCI-2・SEC-1・SEC-5・#5395）。
 //!
-//! 呼び出し順は `MountIsolation::establish` → [`mount_overlay_rootfs`] → `prepare_rootfs` → `pivot_root`（同じスレッド）。
+//! 呼び出し順は `MountIsolation::establish` → [`mount_overlay_rootfs`] → `prepare_overlay_rootfs` → `pivot_root`（同じスレッド）。
 //! 層の fd はすべてここで開く（establish の前に開いた fd は別の mount namespace のマウントを指し、overlay が `EINVAL` で拒む）。
-//! 組み立て後の rootfs は `prepare_rootfs` が通常どおり自己 bind・`nodev`・procfs を載せる。
+//! 組み立て後の rootfs は `prepare_overlay_rootfs` が通常どおり自己 bind・`nodev`・procfs を載せる。
 //!
 //! 残る穴（REPAIR-3）:
 //! - `index=off` のため、同じ upper・work を使う生きた overlay があってもカーネルは警告だけで通す。restart で前の
@@ -13,7 +13,7 @@ use std::ffi::{CStr, OsString};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::path::Path;
 
-use super::rootfs::{check_pinned_rootfs_place, validate_rootfs_path};
+use super::rootfs::{check_no_external_hardlinks, check_pinned_rootfs_place, validate_rootfs_path};
 use super::{ExecError, IsolationStage, MountIsolation, ViolationReason, fd_mount_id, pin_rootfs};
 use crate::sys::{self, MountFlags, OverlayLayers, OverlayMountFlags};
 
@@ -48,12 +48,21 @@ pub(crate) struct MountedOverlay {
     pub(crate) covered: OwnedFd,
 }
 
+impl MountedOverlay {
+    /// `dir` が載せた overlay の top と同じマウントの同じ実体か（top の fd が生きている間、mount ID は再利用されない）。
+    pub(super) fn is_top(&self, dir: &OwnedFd) -> Result<bool, ExecError> {
+        Ok(fd_mount_id(dir, STAGE)? == fd_mount_id(&self.top, STAGE)?
+            && fd_identity(dir.as_fd())? == fd_identity(self.top.as_fd())?)
+    }
+}
+
 /// `rootfs`（空のディレクトリ）の上へ、`layers` の overlay を載せる。
 ///
 /// - 前提: `isolation` を作ったスレッドで、`prepare_rootfs` の前に呼ぶ。`/` は establish で再帰 private 済み
 /// - 前提: lower は展開済みの木で、書き換えない。upper・work は呼び出し側が所有者・権限を決めて作ったもの
 /// - 戻り値: 載せた overlay の top と覆われた宛先の fd（[`MountedOverlay`]）
 /// - エラー: 検査の拒否は理由つき（`ViolationReason::ROOTFS_OVERLAY_REASONS`。すり替えは `PermissionDenied`）。
+///   層の外へつながるハードリンクは `RootfsHasExternalHardlink`（CORE-1）。
 ///   宛先が shared・固定後に移動した場合は `prepare_rootfs` と同じ理由（[`check_pinned_rootfs_place`]）。
 ///   syscall の失敗は errno のまま返し縮退しない。
 ///   接続の後に失敗した場合はマウントが残る（プロセスごと破棄する契約。`crate::exec` のモジュール doc）
@@ -99,6 +108,9 @@ fn mount_overlay_rootfs_verified(
     // 副作用（upper の試し書き・カーネルが作る `work/work`・マウント）の前に拒む。この後の移動は、載せた後に
     // 名前から開き直す所（`pin(rootfs)` と `check_mounted_top`）が拒む。
     check_pinned_rootfs_place(&target, rootfs)?;
+    // 合成ビューでは、lower のリンクの片方を copy-up・削除しただけで名前が `st_nlink` より減り、外部リンクに見える。
+    // 層の実体ごとに走査する（CORE-1・#5468）。
+    check_layer_hardlinks(&lower, &upper, rootfs, layer_view)?;
 
     check_upper_fs(sys::fs_type(upper.as_fd()).map_err(|e| sys_err(e, "fstatfs(upper)"))?)?;
     check_upper_user_xattr(&upper)?;
@@ -133,6 +145,39 @@ fn mount_overlay_rootfs_verified(
         top,
         covered: target,
     })
+}
+
+/// lower と upper の実体に、層の外へつながるハードリンクが無いことを確かめる（CORE-1・#5468）。
+///
+/// `view` は走査する木を返す（本番は [`layer_view`]。単体試験は特権が要らない fd の複製を渡す）。
+fn check_layer_hardlinks(
+    lower: &OwnedFd,
+    upper: &OwnedFd,
+    rootfs: &Path,
+    view: impl Fn(&OwnedFd) -> Result<OwnedFd, ExecError>,
+) -> Result<(), ExecError> {
+    check_no_external_hardlinks(&view(lower)?, rootfs, false)?;
+    check_no_external_hardlinks(&view(upper)?, rootfs, true)
+}
+
+/// overlay が見せるのと同じ、配下のマウントを含まない層の木（切り離した複製）。
+///
+/// overlay は層のマウントを子マウント抜きで使うため、層の中のマウントに覆われた名前もコンテナから見える。
+/// 開いた fd のまま走査すると、覆われた側の外部リンクを見落とす（SEC-1）。ロックされた子マウントがあれば
+/// カーネルが `EINVAL` で拒む。
+fn layer_view(layer: &OwnedFd) -> Result<OwnedFd, ExecError> {
+    let dup = layer
+        .try_clone()
+        .map_err(|e| ExecError::from_io(&e, STAGE, "dup(overlay layer)"))?;
+    let src = sys::verify_bind_source_fd(dup).map_err(|e| match e {
+        sys::BindSourceError::Sys(e) => sys_err(e, "fstat(overlay layer)"),
+        // 層は `pin_rootfs` がディレクトリとして開いているので、ここへは来ない。
+        sys::BindSourceError::NotDirOrRegular { .. } => {
+            sys_err(sys::SysError::Os(sys::ENOTDIR), "fstat(overlay layer)")
+        }
+    })?;
+    sys::open_tree_clone_bind(&src, sys::MountTreeScope::MountOnly)
+        .map_err(|e| sys_err(e, "open_tree(overlay layer)"))
 }
 
 /// fd の `(st_dev, st_ino)`（mount namespace をまたいでも同じ実体なら一致する）。
@@ -625,7 +670,7 @@ mod tests {
             "inner overlay rootfs test did not run"
         );
         println!(
-            "ok: sec1_5395_overlay_rootfs_real noexec from lower, copy-up, xattr probe removed, upper on overlayfs, dirty work and upper without user xattr rejected, delete kept while mounted or across a bind mount and removed after umount"
+            "ok: sec1_5395_overlay_rootfs_real noexec from lower, copy-up, xattr probe removed, upper on overlayfs, dirty work and upper without user xattr rejected, delete kept while mounted or across a bind mount and removed after umount, reused upper with copied-up link and whiteouts mounted, external hard links in layers rejected"
         );
     }
 
@@ -952,6 +997,96 @@ mod tests {
             sys::OVERLAYFS_SUPER_MAGIC
         );
 
+        // H: lower のリンクの片方を copy-up し、別の 2 件を消した（whiteout）upper を使い直しても載せられる（#5468）。
+        let lower_i = mk("upperfs/lower_i");
+        for n in ["a", "c", "d"] {
+            std::fs::write(lower_i.join(n), n).unwrap();
+        }
+        std::fs::hard_link(lower_i.join("a"), lower_i.join("b")).unwrap();
+        let (upper_i, work_i, root_i) = (mk("upperfs/upper_i"), mk("upperfs/work_i"), mk("root_i"));
+        let layers_i = OverlayLayerPaths {
+            lower: &lower_i,
+            upper: &upper_i,
+            work: &work_i,
+        };
+        let mount_i = || {
+            let fds = pin_all(&lower_i, &upper_i, &work_i, &root_i);
+            mount_overlay_rootfs_verified(&root_i, &layers_i, &pins(&fds))
+        };
+        let umount_i = || {
+            let st = std::process::Command::new("umount")
+                .arg(&root_i)
+                .status()
+                .expect("spawn umount (util-linux required)");
+            assert!(st.success(), "umount overlay: {st:?}");
+        };
+        let nlink = |p: &Path| {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(p).unwrap().nlink()
+        };
+        drop(mount_i().unwrap());
+        std::fs::write(root_i.join("a"), "changed").unwrap();
+        for n in ["c", "d"] {
+            std::fs::remove_file(root_i.join(n)).unwrap();
+        }
+        umount_i();
+        // whiteout のリンクの共有（カーネル依存）が無ければ、除外の確かめにならない。
+        assert!(
+            nlink(&upper_i.join("c")) > 1,
+            "whiteouts must share an inode"
+        );
+        let again = mount_i().unwrap();
+        // 合成ビューの b は `st_nlink` 2 で名前は 1 つ（合成ビューを走査すると外部リンクに見える形）。
+        assert_eq!(nlink(&root_i.join("b")), 2);
+        assert_eq!(
+            std::fs::read_to_string(root_i.join("a")).unwrap(),
+            "changed"
+        );
+        let reopened = pin_rootfs(&root_i).unwrap().dir;
+        assert!(again.is_top(&reopened).unwrap());
+        assert_eq!(
+            check_no_external_hardlinks(&reopened, &root_i, false)
+                .map_err(|e| reason(&e))
+                .unwrap_err(),
+            Some("rootfs_has_external_hardlink")
+        );
+        drop((again, reopened));
+        umount_i();
+        // 層の外へのハードリンクは、upper・lower のどちらでもマウントの前に拒否する。
+        let secret = parent.join("upperfs/secret");
+        std::fs::write(&secret, "secret").unwrap();
+        for layer in [&upper_i, &lower_i] {
+            std::fs::hard_link(&secret, layer.join("leak")).unwrap();
+            let err = mount_i().unwrap_err();
+            assert_eq!(reason(&err), Some("rootfs_has_external_hardlink"));
+            assert_ne!(
+                sys::fs_type(open(&root_i).as_fd()).unwrap(),
+                sys::OVERLAYFS_SUPER_MAGIC
+            );
+            std::fs::remove_file(layer.join("leak")).unwrap();
+        }
+        // 層の中のマウントに覆われた外部リンクも、overlay からは見えるので拒否する。
+        for layer in [&upper_i, &lower_i] {
+            let sub = layer.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::hard_link(&secret, sub.join("leak")).unwrap();
+            let st = std::process::Command::new("mount")
+                .args(["-t", "tmpfs", "tmpfs"])
+                .arg(&sub)
+                .status()
+                .expect("spawn mount (util-linux required)");
+            assert!(st.success(), "mount over the link: {st:?}");
+            assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 0);
+            let err = mount_i().unwrap_err();
+            assert_eq!(reason(&err), Some("rootfs_has_external_hardlink"));
+            let st = std::process::Command::new("umount")
+                .arg(&sub)
+                .status()
+                .expect("spawn umount (util-linux required)");
+            assert!(st.success(), "umount: {st:?}");
+            std::fs::remove_dir_all(&sub).unwrap();
+        }
+
         std::fs::write(parent.join("inner-ok"), "").unwrap();
     }
 
@@ -1061,6 +1196,64 @@ mod tests {
             recs[0].reason().map(|r| r.as_str()),
             Some("rootfs_on_shared_mount")
         );
+    }
+
+    /// CORE-1・SEC-4: lower・upper のどちらでも層の外へのハードリンクを拒み、親の監査に残る。層の中で完結する
+    /// リンクは通す。マウントの前に走ることと覆われたリンクは `sec1_5395_overlay_rootfs_real` の場面 H が見る。
+    #[test]
+    fn core1_5468_external_hardlink_in_either_layer_is_rejected() {
+        use crate::audit_log::AuditDelivery;
+        use crate::audit_log::mount::tests::VecSink;
+        use crate::exec::launch_status::{LaunchAudit, PrePivotStep, relay_failure_for_test};
+
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-overlay-hardlink",
+            std::time::Duration::from_secs(10),
+        );
+        let dirs = ["lower", "upper", "rootfs"].map(|name| {
+            let p = scratch.path().join(name);
+            std::fs::create_dir(&p).unwrap();
+            p
+        });
+        let [lower, upper, rootfs] = &dirs;
+        let (lower_fd, upper_fd) = (
+            pin_rootfs(lower).unwrap().dir,
+            pin_rootfs(upper).unwrap().dir,
+        );
+        let check =
+            || check_layer_hardlinks(&lower_fd, &upper_fd, rootfs, |d| Ok(d.try_clone().unwrap()));
+        let secret = scratch.path().join("secret");
+        std::fs::write(&secret, "secret").unwrap();
+        for layer in [lower, upper] {
+            std::fs::write(layer.join("a"), "a").unwrap();
+            std::fs::hard_link(layer.join("a"), layer.join("b")).unwrap();
+        }
+        check().expect("links closed inside each layer");
+
+        for layer in [lower, upper] {
+            std::fs::hard_link(&secret, layer.join("leak")).unwrap();
+            let err = check().unwrap_err();
+            std::fs::remove_file(layer.join("leak")).unwrap();
+            assert_eq!(err.stage, STAGE);
+            assert_eq!(reason(&err), Some("rootfs_has_external_hardlink"));
+            let sink = VecSink::new(false);
+            let out = relay_failure_for_test(
+                PrePivotStep::PrepareRootfs,
+                &err,
+                LaunchAudit {
+                    sink: &sink,
+                    container: None,
+                },
+            )
+            .expect_err("rejected");
+            assert_eq!(out.delivery, AuditDelivery::Recorded);
+            let recs = sink.snapshot();
+            assert_eq!(recs.len(), 1);
+            assert_eq!(
+                recs[0].reason().map(|r| r.as_str()),
+                Some("rootfs_has_external_hardlink")
+            );
+        }
     }
 
     /// SEC-4・OCI-2: overlay の拒否は全理由とも、子の状態 pipe の往復を経て親で層 `mount` の記録 1 件

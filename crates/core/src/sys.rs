@@ -3689,7 +3689,8 @@ const fn open_tree_bind_flags(scope: MountTreeScope) -> u32 {
 
 /// `src`（[`verify_bind_source_fd`] が確かめた bind mount 元）を、切り離したマウントとして複製する
 /// （`open_tree(2)` + `OPEN_TREE_CLONE`。利用者指定の bind mount〔`mounts[]`〕と、pod の共有 `/dev/shm` の複製
-/// 〔`exec::pod_shm`。保持役の mount namespace へ入った状態で呼ぶ。CRI-2・#4822〕用。CORE-1・SEC-1・REPAIR-2・
+/// 〔`exec::pod_shm`。保持役の mount namespace へ入った状態で呼ぶ。CRI-2・#4822〕、走査だけに使う
+/// overlay の層の複製〔`exec::overlay_rootfs`。接続しない。#5468〕用。CORE-1・SEC-1・REPAIR-2・
 /// TASK-29 追補・#1912。呼び出し元は適用の段〔#1913〕）。
 ///
 /// 戻り値は未接続のマウントを指す close-on-exec の fd で、途中で失敗して drop すればカーネルが破棄する。

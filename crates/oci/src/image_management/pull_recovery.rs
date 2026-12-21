@@ -191,6 +191,7 @@ pub enum UnpackRemoval<'a> {
 
 /// [`UnpackRemoval::Delegate`] へ渡す、回収対象と確定して開いた `staging/<id>`。
 pub struct StalePullDir<'a> {
+    // 読むのは Linux x86_64 / aarch64 だけの `as_fd`。ほかのターゲットでは公開せず、読み手が無い。
     #[cfg_attr(
         not(all(
             target_os = "linux",

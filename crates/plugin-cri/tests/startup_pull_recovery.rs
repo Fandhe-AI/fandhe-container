@@ -257,6 +257,8 @@ fn repair4_startup_recovery_records_oci_ops_in_oci_recorder() {
 ))]
 #[test]
 fn oci7_sec5_5715_range_mapped_stale_unpack_is_removed_only_in_userns() {
+    use std::io::Write as _;
+
     use fandhe_container_cri::adapter::ReleaseBudget;
     use fandhe_container_cri::bundle::{RemovalTarget, SubordinateTreeRemover as _};
     use fandhe_container_oci::image_management::StalePullDir;
@@ -264,6 +266,10 @@ fn oci7_sec5_5715_range_mapped_stale_unpack_is_removed_only_in_userns() {
         USERNS_HELPER_ARG, UsernsHelperLauncher, UsernsTreeRemover,
     };
 
+    // 通った試験の `eprintln!` は libtest に取り込まれて出ないため、stderr へ直に書く（CI のログで枝を見る印）。
+    let mark = |line: &str| {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    };
     let tmp = Tmp::new("userns-unpack");
     let root = tmp.images();
     let store = ImageStore::open(&root).expect("open");
@@ -301,13 +307,13 @@ fn oci7_sec5_5715_range_mapped_stale_unpack_is_removed_only_in_userns() {
     .expect("recover");
     if r.reclaimed() == [pid("p5715")] {
         assert!(!staging.exists());
-        eprintln!("startup_pull_recovery: range-mapped stale unpack removed in userns");
+        mark("startup_pull_recovery: range-mapped stale unpack removed in userns");
     } else {
         assert_eq!(r.failed(), &[(pid("p5715"), OciErrorCode::Internal)]);
         assert!(
             file.is_file(),
             "the tree must not be removed with host rights"
         );
-        eprintln!("startup_pull_recovery: range-mapped stale unpack kept (userns helper failed)");
+        mark("startup_pull_recovery: range-mapped stale unpack kept (userns helper failed)");
     }
 }

@@ -5401,21 +5401,14 @@ fn cli1_oci7_image_prune_removes_seeded_untagged_image_on_linux() {
     assert!(out.stderr.is_empty(), "stderr must be empty");
 }
 
-/// CLI-1・OCI-7・SEC-5（#5425）: `image prune` の後に参照の無い展開済み rootfs を回収し、タグのある木は残す。
-/// 範囲写像の利用者（subuid の行がある）では木を消さずに `rootfs/reclaim/` へ残し、warn を 1 行出す。
-/// 展開設定を解決できない（root など）なら回収しない。どれでも終了コードは 0。
+/// 回収の試験の在庫: `keep:v1` のタグつきのイメージとタグの無いイメージを載せ、両方の展開済みの木を置く。
+/// 戻り値は（タグつきのイメージの config の hex、タグの無いイメージの manifest、その config の hex）。
 #[cfg(target_os = "linux")]
-#[test]
-fn cli1_oci7_5425_image_prune_reclaims_unreferenced_rootfs_on_linux() {
+fn seed_reclaim_fixture(root: &std::path::Path) -> (String, String, String) {
     use fandhe_container_oci::image_management::ImageStore;
-    use fandhe_container_supervisor::extract_credentials::{
-        ExtractCredentials, resolve_self_extract_inputs,
-    };
-    let tmp = TmpDir::new("prune-reclaim");
-    let root = tmp.0.join("images");
-    make_image_root(&root);
+    make_image_root(root);
     let (kept, orphan) = {
-        let store = ImageStore::open(&root).expect("open images");
+        let store = ImageStore::open(root).expect("open images");
         let kept = image_fixture::seed_image(
             &store,
             "reclaim-keep",
@@ -5450,60 +5443,111 @@ fn cli1_oci7_5425_image_prune_reclaims_unreferenced_rootfs_on_linux() {
             .expect("sha256")
             .to_owned()
     };
-    let published = |h: &str| root.join("rootfs/sha256").join(h).join("rootfs");
     for h in [hex(&kept.config), hex(&orphan.config)] {
-        std::fs::create_dir_all(published(&h).join("etc")).expect("tree");
-        std::fs::write(published(&h).join("etc/os"), b"tree").expect("file");
+        let tree = published_rootfs(root, &h);
+        std::fs::create_dir_all(tree.join("etc")).expect("tree");
+        std::fs::write(tree.join("etc/os"), b"tree").expect("file");
     }
-    let out = run(&["image", "prune", "--image-root", root_s]);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(
-        stdout.starts_with(&format!("deleted\t{}\n", orphan.manifest.as_str())),
-        "{stdout}"
-    );
+    (
+        hex(&kept.config),
+        orphan.manifest.as_str().to_owned(),
+        hex(&orphan.config),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn published_rootfs(root: &std::path::Path, hex: &str) -> std::path::PathBuf {
+    root.join("rootfs/sha256").join(hex).join("rootfs")
+}
+
+/// 回収の後の木と stderr を、展開設定の解決結果ごとに確かめる（タグのある木はどれでも残る）。
+#[cfg(target_os = "linux")]
+fn assert_reclaimed(root: &std::path::Path, kept_hex: &str, orphan_hex: &str, stderr: &[u8]) {
+    use fandhe_container_supervisor::extract_credentials::{
+        ExtractCredentials, resolve_self_extract_inputs,
+    };
     assert_eq!(
-        std::fs::read(published(&hex(&kept.config)).join("etc/os")).expect("kept"),
+        std::fs::read(published_rootfs(root, kept_hex).join("etc/os")).expect("kept"),
         b"tree"
     );
-    let orphan_hex = hex(&orphan.config);
+    let orphan = published_rootfs(root, orphan_hex);
     let parked = root
         .join("rootfs/reclaim")
-        .join(&orphan_hex)
+        .join(orphan_hex)
         .join("rootfs/etc/os");
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let text = String::from_utf8_lossy(stderr).into_owned();
     match resolve_self_extract_inputs().and_then(|i| i.into_credentials()) {
         Err(_) => {
-            assert!(
-                published(&orphan_hex).exists(),
-                "no reclaim without settings"
-            );
-            assert_eq!(stderr, "");
+            assert!(orphan.exists(), "no reclaim without settings");
+            assert_eq!(text, "");
         }
         Ok(ExtractCredentials::RootlessSubordinateIds { .. }) => {
-            assert!(!published(&orphan_hex).exists());
+            assert!(!orphan.exists());
             assert_eq!(std::fs::read(&parked).expect("parked"), b"tree");
             assert!(
-                stderr.starts_with(concat!(
+                text.starts_with(concat!(
                     "{\"level\":\"warn\",\"event\":\"image_rootfs_reclaim_incomplete\",",
                     "\"busy\":false,\"removed\":0,\"failed\":1,",
                     "\"first_failure\":\"FAILED_PRECONDITION\",\"message\":"
                 )),
-                "{stderr}"
+                "{text}"
             );
             let facts = json_lines_contract::check_stream(
-                &out.stderr,
+                stderr,
                 json_lines_contract::SHARED_MAX_LOG_LINE_BYTES,
             )
             .expect("one JSON object per line");
-            assert_eq!(facts.len(), 1, "{stderr}");
+            assert_eq!(facts.len(), 1, "{text}");
         }
         Ok(_) => {
-            assert!(!published(&orphan_hex).exists());
+            assert!(!orphan.exists());
             assert!(!parked.exists());
-            assert_eq!(stderr, "");
+            assert_eq!(text, "");
         }
     }
+}
+
+/// CLI-1・OCI-7・SEC-5（#5425）: `image prune` の後に参照の無い展開済み rootfs を回収し、タグのある木は残す。
+/// 範囲写像の利用者（subuid の行がある）では木を消さずに `rootfs/reclaim/` へ残し、warn を 1 行出す。
+/// 展開設定を解決できない（root など）なら回収しない。どれでも終了コードは 0。
+#[cfg(target_os = "linux")]
+#[test]
+fn cli1_oci7_5425_image_prune_reclaims_unreferenced_rootfs_on_linux() {
+    let tmp = TmpDir::new("prune-reclaim");
+    let root = tmp.0.join("images");
+    let (kept, manifest, orphan) = seed_reclaim_fixture(&root);
+    let out = run(&[
+        "image",
+        "prune",
+        "--image-root",
+        root.to_str().expect("utf8"),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        stdout.starts_with(&format!("deleted\t{manifest}\n")),
+        "{stdout}"
+    );
+    assert_reclaimed(&root, &kept, &orphan, &out.stderr);
+}
+
+/// CLI-1・OCI-7・SEC-5（#5699）: `image rm` の成功の後も、`image prune` と同じく参照の無い展開済み rootfs を回収し、
+/// タグのある木は残す（範囲写像の利用者・展開設定を解決できないときの扱いも同じ）。終了コードは 0。
+#[cfg(target_os = "linux")]
+#[test]
+fn cli1_oci7_5699_image_rm_reclaims_unreferenced_rootfs_on_linux() {
+    let tmp = TmpDir::new("rm-reclaim");
+    let root = tmp.0.join("images");
+    let (kept, manifest, orphan) = seed_reclaim_fixture(&root);
+    let root_s = root.to_str().expect("utf8");
+    let out = run(&["image", "rm", "--image-root", root_s, &manifest]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        stdout.starts_with(&format!("deleted\t{manifest}\n")),
+        "{stdout}"
+    );
+    assert_reclaimed(&root, &kept, &orphan, &out.stderr);
 }
 
 /// CLI-1・OCI-7・OCI-5（#2384）: Linux で `--image-root` を省いた `image ls` は `<--root>/.cri/images` を読む。

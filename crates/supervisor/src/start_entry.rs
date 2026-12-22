@@ -89,7 +89,7 @@
 use std::io::Write;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
@@ -324,11 +324,16 @@ impl<W: Write + Send + 'static> BoundedWriter<W> {
     /// 作業スレッドを作れなかったときの書き込み。待たない（REPAIR-5）。
     ///
     /// 作れなかったスレッドは 1 バイトも書いていない。期限を超えた前の書き込みが残っていればロックを取れず、
-    /// 書かずに失敗を返す。このため同じ報告が 2 回届くことはない。
+    /// 書かずに `ResourceBusy` を返す。このため同じ報告が 2 回届くことはない。
     fn write_without_thread(&self, buf: &[u8]) -> std::io::Result<()> {
-        match (self.without_thread, self.inner.try_lock()) {
-            (Some(write), Ok(inner)) => write(&inner, buf),
-            _ => Err(write_thread_unavailable()),
+        let write = self.without_thread.ok_or_else(write_thread_unavailable)?;
+        match self.inner.try_lock() {
+            Ok(inner) => write(&inner, buf),
+            Err(TryLockError::WouldBlock) => Err(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                "the previous write is still in progress",
+            )),
+            Err(TryLockError::Poisoned(_)) => Err(write_thread_unavailable()),
         }
     }
 }
@@ -402,7 +407,7 @@ fn log_relaunch_failed(error: &TraitError) {
 }
 
 /// [`log_event`] の 1 行。副原因 `detail`（固定トークン。#4702）があるときだけ `"primary"` を足す。
-fn event_line(
+pub(crate) fn event_line(
     event: &'static str,
     code: Option<ErrorCode>,
     detail: Option<fandhe_container_core::traits::ErrorDetail>,
@@ -965,6 +970,8 @@ fn start_reporting(
                         pid: running.process.pid(),
                     },
                 );
+                // 以後のログの書き込みで監視への移行を止めない（SUP-1・#5739）。
+                crate::stderr_sink::hold_stderr_without_worker();
                 log_legacy_tiocsti(observe);
                 log_network_mode(net_mode);
                 log_audit_coverage(running.process.as_ref());
@@ -2612,7 +2619,7 @@ mod linux {
             detail: Option<ErrorDetail>,
         ) {
             self.logs
-                .push_audit_failure(event_line(event, code, detail));
+                .push_audit_failure(event_line(event, code, detail), code, detail);
         }
     }
 
@@ -3802,11 +3809,12 @@ mod linux {
         }
     }
 
-    // 報告は 1 回の書き込みで全部届くか、1 バイトも届かないかのどちらか（行が途中で切れない。SUP-1・#5734）。
+    // `MAX_REPORT_LEN` 以下の報告は、1 回の書き込みで全部届くか、1 バイトも届かないかのどちらか（SUP-1・#5734）。
     const _: () = assert!(crate::start_contract::MAX_REPORT_LEN <= crate::sys::PIPE_BUF);
 
     /// 報告 1 行を、`O_NONBLOCK` で開き直した FIFO へ呼び出し元のスレッドで書く（REPAIR-4・REPAIR-5・ERR-1・#5734）。
     ///
+    /// - `MAX_REPORT_LEN` を超える `data` は、途中で切れ得るため書かずに `InvalidInput` を返す
     /// - 待たない: 満杯なら `WouldBlock`、読み手がいなければ `BrokenPipe` を返し、再試行しない
     /// - 開き直せない（`/proc` が無い・権限が無い）ときは、何も書かずスレッドの生成の失敗を返す
     /// - 共有の記述のフラグは変えない。開き直した記述は `O_CLOEXEC`（std の既定）で、どの経路でも戻る前に閉じる
@@ -3815,6 +3823,12 @@ mod linux {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::OpenOptionsExt as _;
 
+        if data.len() > crate::start_contract::MAX_REPORT_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "start report exceeds the length limit",
+            ));
+        }
         let mut own = File::options()
             .write(true)
             .custom_flags(crate::container_options::env::O_NONBLOCK)
@@ -5307,8 +5321,11 @@ mod linux {
         fn repair5_5734_report_without_thread_never_waits_on_a_full_pipe() {
             let (mut reader, shared, out) = result_channel();
             let mut filled = 0;
-            while write_report_without_waiting(&shared, &[b'x'; crate::sys::PIPE_BUF]).is_ok() {
-                filled += crate::sys::PIPE_BUF;
+            // 長い塊が入らなくなっても残る隙間を、1 バイトずつで埋める。
+            for len in [crate::start_contract::MAX_REPORT_LEN, 1] {
+                while write_report_without_waiting(&shared, &vec![b'x'; len]).is_ok() {
+                    filled += len;
+                }
             }
             let err = out.write_without_thread(b"FCSUP1 OK 1\n").unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
@@ -5318,14 +5335,30 @@ mod linux {
             assert_eq!(got, vec![b'x'; filled]);
         }
 
-        /// REPAIR-5・SUP-1（#5734）: 前の書き込みが書き手を持ったままなら、待たず、書かずに失敗を返す（二重に届けない）。
+        /// SUP-1・ERR-1（#5742）: 上限を超えた報告は 1 バイトも書かずに拒否し、上限ちょうどの報告は全部届く。
+        #[test]
+        fn sup1_5742_report_without_thread_rejects_an_oversized_report() {
+            let (mut reader, shared, out) = result_channel();
+            let max = crate::start_contract::MAX_REPORT_LEN;
+            let err = out.write_without_thread(&vec![b'x'; max + 1]).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), "start report exceeds the length limit");
+            out.write_without_thread(&vec![b'y'; max]).unwrap();
+            drop((out, shared));
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).unwrap();
+            assert_eq!(got, vec![b'y'; max]);
+        }
+
+        /// REPAIR-5・SUP-1（#5734・#5742）: 前の書き込みが書き手を持ったままなら、待たず、書かずに失敗を返す（二重に届けない）。
         #[test]
         fn repair5_5734_report_without_thread_skips_a_busy_writer() {
             let (mut reader, shared, out) = result_channel();
             let busy = Arc::clone(&out.inner);
             let held = busy.lock().unwrap();
             let err = out.write_without_thread(b"FCSUP1 OK 1\n").unwrap_err();
-            assert_eq!(err.to_string(), "failed to spawn the write thread");
+            assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
+            assert_eq!(err.to_string(), "the previous write is still in progress");
             drop(held);
             drop((busy, out, shared));
             let mut got = Vec::new();

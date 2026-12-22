@@ -45,6 +45,7 @@ impl MonitorBell {
         process: &dyn LaunchedProcess,
         interval: Duration,
     ) -> Result<Option<ProcessExit>, TraitError> {
+        crate::stderr_sink::retry_stderr_worker();
         let bell = self.slot().clone();
         let fds = process.wait_event_fds();
         let Some(bell) = bell.filter(|_| !fds.is_empty()) else {
@@ -78,6 +79,7 @@ impl MonitorBell {
         process: &dyn LaunchedProcess,
         interval: Duration,
     ) -> Result<Option<ProcessExit>, TraitError> {
+        crate::stderr_sink::retry_stderr_worker();
         process.wait(interval)
     }
 }

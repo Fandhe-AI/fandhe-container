@@ -128,6 +128,10 @@ mod reap;
 #[path = "../../core/tests/support/nproc_limit.rs"]
 mod nproc_limit;
 
+// ログの専用スレッドを作れない supervisor の試験（SUP-1・#5739）。
+#[cfg(all(test, target_os = "linux"))]
+mod held_log_tests;
+
 // pid と連番だけの名前の一時ディレクトリを残骸に強くする共有部品（oci の結合試験の補助を取り込む。
 // REPAIR-12・#3435）。試験専用で製品・rlib に影響しない。
 #[cfg(test)]

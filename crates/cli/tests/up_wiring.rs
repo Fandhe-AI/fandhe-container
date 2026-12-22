@@ -1,6 +1,6 @@
 //! `up` の CLI 結線の結合試験（STACK-8・STACK-10・SEC-1・ERR-1・CLI-1・TASK-155・REPAIR-12・#4638）。
 //!
-//! 実バイナリ `fandhe-container up` を起動し、**副作用より前の拒否**を具体値で照合する。イメージ・root・ネットワークは使わない
+//! 実バイナリ `fandhe-container up` を起動し、**副作用より前の拒否**を具体値で照合する。root・ネットワークは使わず、イメージは試験用の在庫に自前で置く
 //! ため既定のテスト集合で走る（Linux のみ。非 Linux は `UNIMPLEMENTED` の固定値だけ照合する）。照合する不変条件は
 //! 「拒否されたら子プロセスの起動もネットワークの作成も bundle の作成もゼロ」で、状態ルートに `.stack` が現れないことで確かめる。
 //! 子プロセスを偽物に差し替えて create → start の argv の列・期限・終了コードを照合する試験は、cli crate の
@@ -13,6 +13,13 @@ use std::os::unix::fs::PermissionsExt as _;
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[cfg(target_os = "linux")]
+#[path = "../../stack/tests/support/evil_names.rs"]
+mod evil_names;
+#[cfg(target_os = "linux")]
+#[path = "support/image_fixture.rs"]
+mod image_fixture;
 
 /// 子の上限（実行が止まっても試験が無期限に待たない。REPAIR-5）。
 const RUN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -422,4 +429,122 @@ fn cli1_4638_usage_errors_exit_2() {
             "{argv:?}"
         );
     }
+}
+
+/// 起動順の計画まで進めるための、在庫にあるイメージの digest。
+#[cfg(target_os = "linux")]
+fn seed(d: &Dirs) -> String {
+    let store =
+        fandhe_container_oci::image_management::ImageStore::open(&d.images).expect("open images");
+    let tars = image_fixture::three_layer_tars();
+    let seeded = image_fixture::seed_image(&store, "up-names", &tars, None, true);
+    seeded.manifest.as_str().to_owned()
+}
+
+/// `[services.<name>]` と、`deps`（依存先の TOML のキーと条件）の表。
+#[cfg(target_os = "linux")]
+fn service_toml(image: &str, name: &str, deps: &[(&str, &str)]) -> String {
+    let mut out = format!(
+        "[services.{name}]\nimage = \"{image}\"\ncommand = [\"/bin/true\"]\n[services.{name}.depends_on]\n"
+    );
+    for (dep, condition) in deps {
+        out.push_str(&format!("{dep} = \"{condition}\"\n"));
+    }
+    out
+}
+
+/// 失敗の stderr・終了コードを照合し、コンテナの記録も bundle も作られていないことを確かめる。
+#[cfg(target_os = "linux")]
+fn assert_plan_failure(d: &Dirs, body: &str, exit: i32, code: &str, message: &str) {
+    let toml = d.write_toml(body);
+    let (got, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    // JSON の文字列では `\` が `\\` になる。
+    assert_eq!(stderr, code_line(code, &message.replace('\\', "\\\\")));
+    assert_eq!((got, stdout.as_str()), (exit, ""));
+    let records: Vec<_> = std::fs::read_dir(&d.state)
+        .expect("state")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('@') && n != ".stack")
+        .collect();
+    assert_eq!(records, Vec::<String>::new());
+    // 計画の失敗はプロジェクトのロックの後なので `.stack` はあるが、bundle（ディレクトリ）は無い。
+    let bundles = std::fs::read_dir(d.state.join(".stack"))
+        .expect(".stack")
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .count();
+    assert_eq!(bundles, 0);
+}
+
+/// STACK-8・STACK-2・ERR-1・SEC-1・#5766: 未定義の依存先の名前は、制御文字・bidi 制御・4096 バイト超でも無害化して添える。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_5766_undefined_dependency_is_named_and_sanitized() {
+    let d = Dirs::new("names-undefined");
+    let image = seed(&d);
+    let evil = evil_names::evil_names();
+    let controls: String = evil[3]
+        .chars()
+        .filter(|c| c.is_control())
+        .map(|c| c.escape_default().to_string())
+        .collect();
+    let shown = [
+        "a\\nb".to_owned(),
+        "a\\u{1b}[31mb".to_owned(),
+        "a\\u{202e}b".to_owned(),
+        format!("a{controls}b"),
+        "a".repeat(253),
+    ];
+    assert_eq!(evil.len(), shown.len());
+    for (dep, shown) in evil.iter().zip(&shown) {
+        let key: String = dep
+            .chars()
+            .map(|c| format!("\\U{:08X}", u32::from(c)))
+            .collect();
+        assert_plan_failure(
+            &d,
+            &service_toml(&image, "web", &[(&format!("\"{key}\""), "started")]),
+            2,
+            "INVALID_ARGUMENT",
+            &format!("depends_on references an undefined service: web -> {shown}"),
+        );
+    }
+}
+
+/// STACK-8・STACK-2・ERR-1・#5766: 循環の経路（先頭 8 件まで）と、未対応の `completed` の依存先を実バイナリの message で示す。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_5766_cycle_and_unsupported_wait_are_named() {
+    let d = Dirs::new("names-plan");
+    let image = seed(&d);
+    let cycle = |n: usize| -> String {
+        (0..n)
+            .map(|i| {
+                let next = format!("s{}", (i + 1) % n);
+                service_toml(&image, &format!("s{i}"), &[(&next, "started")])
+            })
+            .collect()
+    };
+    for (n, path) in [
+        (2, "s0 -> s1 -> s0"),
+        (9, "s0 -> s1 -> s2 -> s3 -> s4 -> s5 -> s6 -> s7 (+2 more)"),
+    ] {
+        assert_plan_failure(
+            &d,
+            &cycle(n),
+            2,
+            "INVALID_ARGUMENT",
+            &format!("depends_on contains a cycle: {path}"),
+        );
+    }
+    let completed =
+        service_toml(&image, "web", &[("db", "completed")]) + &service_toml(&image, "db", &[]);
+    assert_plan_failure(
+        &d,
+        &completed,
+        8,
+        "UNIMPLEMENTED",
+        "dependency condition is not supported yet: web -> db",
+    );
 }

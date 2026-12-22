@@ -282,6 +282,9 @@ impl Relauncher for NoSpecRelauncher {
     }
 }
 
+/// 呼び出し元のスレッドで、待たずに書く関数。
+type DirectWrite<W> = fn(&W, &[u8]) -> std::io::Result<()>;
+
 /// 書き込みを別スレッドで行い、期限までに終わらなければ `TimedOut` を返す書き手（REPAIR-5）。
 ///
 /// 読み手が止まって pipe が満杯でも、呼び出し側は期限で次へ進める（起動済みプロセスの監視・回収を止めない）。
@@ -291,11 +294,15 @@ impl Relauncher for NoSpecRelauncher {
 /// 契約（SUP-1・#3453・#2070）: 書き込みが期限内に終わって戻った時点で、作業スレッドは書き手への参照を
 /// 手放し終えている。戻った後にこの値を drop すれば書き手（結果チャネルの複製 fd）は同期的に閉じる。
 /// 期限超過（`TimedOut`）のときは、作業スレッドの書き込みが終わるまで書き手は開いたまま残る（従来どおりの残余）。
+///
+/// 作業スレッドを作れなければ何も書かずに失敗を返す。結果チャネルだけは呼び出し元のスレッドで待たずに書く（#5734）。
 pub struct BoundedWriter<W: Write + Send + 'static> {
     inner: Arc<Mutex<W>>,
     deadline: Duration,
     /// 全体の期限（`Some` なら 1 回の上限を残り時間で切り詰める）。
     until: Option<Instant>,
+    /// 作業スレッドを作れないときに、呼び出し元のスレッドで待たずに書く方法（結果チャネルだけが持つ）。
+    without_thread: Option<DirectWrite<W>>,
 }
 
 impl<W: Write + Send + 'static> BoundedWriter<W> {
@@ -305,6 +312,7 @@ impl<W: Write + Send + 'static> BoundedWriter<W> {
             inner: Arc::new(Mutex::new(inner)),
             deadline,
             until: None,
+            without_thread: None,
         }
     }
 
@@ -312,6 +320,22 @@ impl<W: Write + Send + 'static> BoundedWriter<W> {
     pub fn limit_until(&mut self, until: Option<Instant>) {
         self.until = until;
     }
+
+    /// 作業スレッドを作れなかったときの書き込み。待たない（REPAIR-5）。
+    ///
+    /// 作れなかったスレッドは 1 バイトも書いていない。期限を超えた前の書き込みが残っていればロックを取れず、
+    /// 書かずに失敗を返す。このため同じ報告が 2 回届くことはない。
+    fn write_without_thread(&self, buf: &[u8]) -> std::io::Result<()> {
+        match (self.without_thread, self.inner.try_lock()) {
+            (Some(write), Ok(inner)) => write(&inner, buf),
+            _ => Err(write_thread_unavailable()),
+        }
+    }
+}
+
+/// 作業スレッドを作れず、代わりの書き方も使えないときの失敗。
+fn write_thread_unavailable() -> std::io::Error {
+    std::io::Error::other("failed to spawn the write thread")
 }
 
 /// 1 回の書き込みの上限: `min(base, until までの残り)`（`until` が `None` なら `base`、過ぎていれば 0）。
@@ -329,7 +353,7 @@ impl<W: Write + Send + 'static> Write for BoundedWriter<W> {
         let inner = Arc::clone(&self.inner);
         let data = buf.to_vec();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("supervisor-write".into())
             .spawn(move || {
                 let result = {
@@ -341,8 +365,10 @@ impl<W: Write + Send + 'static> Write for BoundedWriter<W> {
                 // fd 走査に fd 3 が見える窓ができる（#3453・#2070）。
                 drop(inner);
                 let _ = tx.send(result);
-            })
-            .map_err(|_| std::io::Error::other("failed to spawn the write thread"))?;
+            });
+        if spawned.is_err() {
+            return self.write_without_thread(buf);
+        }
         match rx.recv_timeout(write_limit(self.deadline, self.until, Instant::now())) {
             Ok(result) => result,
             Err(_) => Err(std::io::Error::new(
@@ -3766,6 +3792,41 @@ mod linux {
         Ok(file)
     }
 
+    impl BoundedWriter<File> {
+        /// 結果チャネル（検査済みの FIFO）を包む。スレッドを作れなければ [`write_report_without_waiting`] で書く。
+        fn for_result_channel(fifo: File, deadline: Duration) -> Self {
+            Self {
+                without_thread: Some(write_report_without_waiting),
+                ..Self::new(fifo, deadline)
+            }
+        }
+    }
+
+    // 報告は 1 回の書き込みで全部届くか、1 バイトも届かないかのどちらか（行が途中で切れない。SUP-1・#5734）。
+    const _: () = assert!(crate::start_contract::MAX_REPORT_LEN <= crate::sys::PIPE_BUF);
+
+    /// 報告 1 行を、`O_NONBLOCK` で開き直した FIFO へ呼び出し元のスレッドで書く（REPAIR-4・REPAIR-5・ERR-1・#5734）。
+    ///
+    /// - 待たない: 満杯なら `WouldBlock`、読み手がいなければ `BrokenPipe` を返し、再試行しない
+    /// - 開き直せない（`/proc` が無い・権限が無い）ときは、何も書かずスレッドの生成の失敗を返す
+    /// - 共有の記述のフラグは変えない。開き直した記述は `O_CLOEXEC`（std の既定）で、どの経路でも戻る前に閉じる
+    /// - plugin-cri の `reopen_pipe_nonblocking` と同じ形
+    fn write_report_without_waiting(fifo: &File, data: &[u8]) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let mut own = File::options()
+            .write(true)
+            .custom_flags(crate::container_options::env::O_NONBLOCK)
+            .open(format!("/proc/self/fd/{}", fifo.as_raw_fd()))
+            .map_err(|_| write_thread_unavailable())?;
+        if own.write(data)? == data.len() {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::WriteZero.into())
+        }
+    }
+
     /// `/proc/self/task` のスレッド数が 1 か（`oci_runtime::start` の前提）。
     fn is_single_threaded() -> bool {
         std::fs::read_dir("/proc/self/task")
@@ -4271,7 +4332,7 @@ mod linux {
         }
         // 0: 結果チャネル。不正なら報告できないので stderr に固定スキーマの JSON を出して終わる。
         let mut out = match open_result_channel() {
-            Ok(f) => BoundedWriter::new(f, REPORT_WRITE_DEADLINE),
+            Ok(f) => BoundedWriter::for_result_channel(f, REPORT_WRITE_DEADLINE),
             Err(e) => {
                 let err = op_err(e);
                 let mut line = Vec::new();
@@ -4641,6 +4702,9 @@ mod linux {
                 .result
                 .map(|(o, _)| o)
         }
+
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
 
         use super::*;
 
@@ -5209,6 +5273,84 @@ mod linux {
                 self.0.lock().unwrap().push(r.clone());
                 Ok(())
             }
+        }
+
+        /// 結果チャネルの形の pipe と、それを包んだ書き手。
+        fn result_channel() -> (std::io::PipeReader, File, BoundedWriter<File>) {
+            let (reader, writer) = std::io::pipe().unwrap();
+            let shared = File::from(std::os::fd::OwnedFd::from(writer));
+            let out = BoundedWriter::for_result_channel(
+                shared.try_clone().unwrap(),
+                REPORT_WRITE_DEADLINE,
+            );
+            (reader, shared, out)
+        }
+
+        /// ERR-1・SUP-1・SEC-1（#5734・#3453・#2070）: スレッドなしの書き込みは報告を 1 回だけ届け、共有の記述の
+        /// フラグを変えず、書き手を閉じれば読み手が EOF を見る（開き直した fd を残さない）。
+        #[test]
+        fn sup1_5734_report_without_thread_leaves_no_trace_on_the_channel() {
+            let (mut reader, shared, out) = result_channel();
+            let info = format!("/proc/self/fdinfo/{}", shared.as_raw_fd());
+            let before = std::fs::read_to_string(&info).unwrap();
+            out.write_without_thread(b"FCSUP1 ERR INTERNAL 1 x\n")
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&info).unwrap(), before);
+            drop((out, shared));
+            let mut got = String::new();
+            reader.read_to_string(&mut got).unwrap();
+            assert_eq!(got, "FCSUP1 ERR INTERNAL 1 x\n");
+        }
+
+        /// REPAIR-5（#5734）: 満杯の結果チャネルには 1 バイトも書かず、待たずに `WouldBlock` を返す。
+        #[test]
+        fn repair5_5734_report_without_thread_never_waits_on_a_full_pipe() {
+            let (mut reader, shared, out) = result_channel();
+            let mut filled = 0;
+            while write_report_without_waiting(&shared, &[b'x'; crate::sys::PIPE_BUF]).is_ok() {
+                filled += crate::sys::PIPE_BUF;
+            }
+            let err = out.write_without_thread(b"FCSUP1 OK 1\n").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            drop((out, shared));
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).unwrap();
+            assert_eq!(got, vec![b'x'; filled]);
+        }
+
+        /// REPAIR-5・SUP-1（#5734）: 前の書き込みが書き手を持ったままなら、待たず、書かずに失敗を返す（二重に届けない）。
+        #[test]
+        fn repair5_5734_report_without_thread_skips_a_busy_writer() {
+            let (mut reader, shared, out) = result_channel();
+            let busy = Arc::clone(&out.inner);
+            let held = busy.lock().unwrap();
+            let err = out.write_without_thread(b"FCSUP1 OK 1\n").unwrap_err();
+            assert_eq!(err.to_string(), "failed to spawn the write thread");
+            drop(held);
+            drop((busy, out, shared));
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).unwrap();
+            assert_eq!(got, b"");
+        }
+
+        /// ERR-1・REPAIR-5（#5734）: 読み手がいなければ `BrokenPipe`。開き直せない書き手（ここでは socket）には
+        /// ほかの方法で書かず、従来と同じ失敗を返す。
+        #[test]
+        fn err1_5734_report_without_thread_fails_without_a_usable_channel() {
+            let (reader, _shared, out) = result_channel();
+            drop(reader);
+            let err = out.write_without_thread(b"FCSUP1 OK 1\n").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+            let (mut peer, socket) = std::os::unix::net::UnixStream::pair().unwrap();
+            let socket = File::from(std::os::fd::OwnedFd::from(socket));
+            let out = BoundedWriter::for_result_channel(socket, REPORT_WRITE_DEADLINE);
+            let err = out.write_without_thread(b"FCSUP1 OK 1\n").unwrap_err();
+            assert_eq!(err.to_string(), "failed to spawn the write thread");
+            drop(out);
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).unwrap();
+            assert_eq!(got, b"");
         }
 
         /// SEC-4・OCI-4（#2594）: 手順 5 の読み直しで destination（遡り・`/`・相対 `..`）が拒否されたら、

@@ -16,6 +16,9 @@
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -249,6 +252,34 @@ fn sup1_bin_reports_invalid_arguments() {
         String::from_utf8(stdout).unwrap(),
         format!("FCSUP1 ERR INVALID_ARGUMENT {n} --root must be an absolute path\n")
     );
+}
+
+/// REPAIR-4・REPAIR-5・ERR-1（#5734）: プロセス数の上限でスレッドを 1 本も作れなくても、start の失敗の理由が
+/// 結果チャネルへ 1 行で届く。上限が免除される環境（root 等）では起こせないため適用外。
+#[test]
+fn repair4_5734_bin_reports_the_failure_at_the_process_limit() {
+    if nproc_limit::nproc_exempt() {
+        println!("RLIMIT_NPROC is exempted, not applicable");
+        return;
+    }
+    let env = Env::new("nproc");
+    env.create("c1");
+    let mut cmd = Command::new("prlimit");
+    cmd.args([
+        "--nproc=1:",
+        env!("CARGO_BIN_EXE_fandhe-container-supervisor"),
+    ])
+    .args(args(&env.root, "c1"))
+    .stdin(Stdio::null());
+    let (code, stdout, stderr) = run_with_pipe(&mut cmd);
+    let n = exit_code_for(ErrorCode::Internal);
+    assert_eq!(
+        String::from_utf8(stdout).unwrap(),
+        format!("FCSUP1 ERR INTERNAL {n} failed to spawn the log prepare worker\n"),
+        "exit code {code:?}, stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert_eq!(code, Some(i32::from(n.get())));
 }
 
 /// SUP-1: stdout が pipe でなければ報告できないので、stderr に固定スキーマの JSON を 1 行出して非 0 で終わる。

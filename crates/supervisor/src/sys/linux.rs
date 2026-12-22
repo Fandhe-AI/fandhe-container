@@ -86,6 +86,10 @@ pub(crate) const EPERM: i32 = 1;
 /// （SUP-7・CRI-6・#4074）。値は `libc_abi`（#1840）が `libc` と照合し、下の単体テストが具体値も照合する。
 pub(crate) const EIO: i32 = 5;
 
+/// `PIPE_BUF`（include/uapi/linux/limits.h）。これ以下の pipe への 1 回の書き込みは分割されない（SUP-1・#5734）。
+/// 値は `libc_abi`（#1840）が `libc` と照合する。
+pub(crate) const PIPE_BUF: usize = 4096;
+
 /// `fcntl(2)` の `F_GETFD`（fd が開いているかの確認に使う）。
 const F_GETFD: i32 = 1;
 /// `fcntl(2)` の `F_GETFL`・`F_SETFL` と `O_NONBLOCK`（include/uapi/asm-generic/fcntl.h。x86_64・aarch64 で共通）。
@@ -1792,6 +1796,7 @@ mod libc_abi {
         assert!(F_GETFL == libc::F_GETFL);
         assert!(F_SETFL == libc::F_SETFL);
         assert!(O_NONBLOCK == libc::O_NONBLOCK);
+        assert!(PIPE_BUF == libc::PIPE_BUF);
         // openat（open_log_at・open_path_at）。
         assert!(O_WRONLY == libc::O_WRONLY);
         assert!(O_CREAT == libc::O_CREAT);

@@ -789,6 +789,8 @@ struct FakeRuntime {
     states: Mutex<HashMap<String, ContainerState>>,
     /// `start` の遅延（ミリ秒。0 = なし）。実行中の RPC を作って停止の契約を試す段 E 用。
     start_delay_ms: std::sync::atomic::AtomicU64,
+    /// `Some` なら次の `start` がこの失敗を返す（1 回で消える）。
+    start_error: Mutex<Option<TraitError>>,
 }
 
 impl FakeRuntime {
@@ -830,6 +832,9 @@ impl ContainerRuntime for SharedRuntime {
         let delay = self.0.start_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             std::thread::sleep(Duration::from_millis(delay));
+        }
+        if let Some(e) = self.0.start_error.lock().unwrap().take() {
+            return Err(e);
         }
         let mut states = self.0.states.lock().unwrap();
         match states.get(&id) {
@@ -1008,6 +1013,61 @@ async fn container_lifecycle_crosses_the_uds_grpc_boundary() {
             vec![format!("prepare {id} {sb} c"), format!("release {id}")]
         );
         assert!(runtime.states.lock().unwrap().is_empty());
+    })
+    .await
+    .expect("watchdog");
+}
+
+/// ERR-4・ERR-1・CRI-2・PLUG-1（#4767）: 実 UDS＋gRPC 越しの `StartContainer` の失敗は、`message` が切り詰められていれば
+/// メタデータ `fandhe-message-truncated: true` を持ち、切り詰められていなければキーを持たない。code と message は同じ。
+#[tokio::test]
+async fn err4_4767_start_failure_carries_the_truncated_metadata() {
+    tokio::time::timeout(WATCHDOG, async {
+        let runtime = Arc::new(FakeRuntime::default());
+        let service = CriRuntimeService::new().with_runtime(
+            RuntimeAdapter::new(Arc::new(SharedRuntime(Arc::clone(&runtime)))),
+            Arc::new(RecordingBundles::default()),
+        );
+        let dir = TempDir::new("sock4767");
+        let sock = dir.0.join("s.sock");
+        let serve_sock = sock.clone();
+        let _serve = ServeGuard(tokio::spawn(async move {
+            let _ = server::serve(
+                &serve_sock,
+                service,
+                &GrpcServerConfig::new(),
+                std::future::pending(),
+            )
+            .await;
+        }));
+        let mut c = RuntimeServiceClient::new(connect_when_ready(&sock, None).await);
+        let sb = run_sandbox(&mut c, "pod-4767").await;
+
+        let plain = TraitError::new(ErrorCode::Unavailable, "launch failed");
+        for (name, error, expected) in [
+            ("cut", plain.clone().with_message_truncated(), Some("true")),
+            ("whole", plain, None),
+        ] {
+            let id = create_container(&mut c, &sb, name, "busybox:1.36")
+                .await
+                .expect("create");
+            *runtime.start_error.lock().unwrap() = Some(error);
+            let request = cri::StartContainerRequest { container_id: id };
+            let status = tokio::time::timeout(RPC_DEADLINE, c.start_container(request))
+                .await
+                .expect("start deadline")
+                .expect_err("start must fail");
+            assert_eq!(status.code(), tonic::Code::Unavailable, "{name}");
+            assert_eq!(status.message(), "launch failed", "{name}");
+            assert_eq!(
+                status
+                    .metadata()
+                    .get("fandhe-message-truncated")
+                    .map(|v| v.to_str().expect("ascii")),
+                expected,
+                "{name}"
+            );
+        }
     })
     .await
     .expect("watchdog");

@@ -17,6 +17,11 @@
 //! - 読み手は [`registry_http_status_from_metadata`] だけ（書き手 `From<CriError> for Status` と対）。操作記録（`crate::instrument::CriOpTimer`）と
 //!   実機前提試験の失敗表示が使う。区分の語彙は `crate::instrument::RegistryHttpClass`。
 //!
+//! ## message の切り詰めの印の運び方（ERR-4・ERR-1）
+//! - message を切り詰めた失敗だけ、トレーラーのメタデータ [`MESSAGE_TRUNCATED_METADATA_KEY`] に `true` を付ける。
+//!   切り詰めていなければキーごと付けないので、キーの無い応答は「切り詰めなし」と読む。
+//! - message には印の文字を入れない（gRPC のクライアントが message をそのまま表示・照合するため）。
+//!
 //! `PullError` の `AlreadyExists` は意図して `INTERNAL` に写す（`ALREADY_EXISTS` にしない。理由は `From<PullError> for CriError` の doc。ERR-3・TASK-97）。
 
 use std::fmt;
@@ -31,6 +36,9 @@ use crate::instrument::code_name;
 
 /// レジストリの HTTP 状態を運ぶトレーラーメタデータのキー（値は 10 進の ASCII。例: `429`）。
 pub const REGISTRY_HTTP_STATUS_METADATA_KEY: &str = "fandhe-registry-http-status";
+
+/// message を切り詰めたことを示すトレーラーメタデータのキー（値は `true` だけ。切り詰めていなければ付けない。ERR-4）。
+pub const MESSAGE_TRUNCATED_METADATA_KEY: &str = "fandhe-message-truncated";
 
 /// `Status` のメタデータから [`REGISTRY_HTTP_STATUS_METADATA_KEY`] の値を厳格に読む（#2966・CRI-3・REPAIR-4）。
 ///
@@ -130,6 +138,7 @@ impl CriErrorCode {
 pub struct CriError {
     code: CriErrorCode,
     message: String,
+    message_truncated: bool,
     registry_http_status: Option<u16>,
     /// 失敗したが資源（pod の保持役など）が残りうる印。呼び出し側は記録を残し、解放を再試行する
     /// （`PodNamespaceHolderProvider::spawn` の失敗時無残置契約の例外。CRI-2・REPAIR-5）。
@@ -137,10 +146,11 @@ pub struct CriError {
 }
 
 impl CriError {
-    /// 区分とメッセージからエラーを作る。メッセージは 4096 バイト以内（文字境界）に切り詰める。
+    /// 区分とメッセージからエラーを作る。メッセージは 4096 バイト以内（文字境界）に切り詰め、切ったら印を立てる。
     pub fn new(code: CriErrorCode, message: impl Into<String>) -> Self {
         let mut message = message.into();
-        if message.len() > STATUS_MESSAGE_MAX_BYTES {
+        let message_truncated = message.len() > STATUS_MESSAGE_MAX_BYTES;
+        if message_truncated {
             let mut end = STATUS_MESSAGE_MAX_BYTES;
             while !message.is_char_boundary(end) {
                 end -= 1;
@@ -150,6 +160,7 @@ impl CriError {
         Self {
             code,
             message,
+            message_truncated,
             registry_http_status: None,
             resource_retained: false,
         }
@@ -226,6 +237,11 @@ impl CriError {
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// メッセージが切り詰められたか（[`Self::new`] の上限か、写す元の `TraitError` の印）。
+    pub fn message_truncated(&self) -> bool {
+        self.message_truncated
+    }
 }
 
 impl fmt::Display for CriError {
@@ -238,17 +254,20 @@ impl std::error::Error for CriError {}
 
 impl From<CriError> for Status {
     fn from(err: CriError) -> Self {
-        match err.registry_http_status {
-            Some(status) => {
-                let mut metadata = MetadataMap::new();
-                metadata.insert(
-                    REGISTRY_HTTP_STATUS_METADATA_KEY,
-                    MetadataValue::from(status),
-                );
-                Status::with_metadata(err.code.grpc_code(), err.message, metadata)
-            }
-            None => Status::new(err.code.grpc_code(), err.message),
+        let mut metadata = MetadataMap::new();
+        if let Some(status) = err.registry_http_status {
+            metadata.insert(
+                REGISTRY_HTTP_STATUS_METADATA_KEY,
+                MetadataValue::from(status),
+            );
         }
+        if err.message_truncated {
+            metadata.insert(
+                MESSAGE_TRUNCATED_METADATA_KEY,
+                MetadataValue::from_static("true"),
+            );
+        }
+        Status::with_metadata(err.code.grpc_code(), err.message, metadata)
     }
 }
 
@@ -274,14 +293,16 @@ const TRAIT_ERROR_TABLE: [(ErrorCode, CriErrorCode); 10] = [
 ];
 
 /// core の `ContainerRuntime` のエラーを写す。表に無い区分（`#[non_exhaustive]` の将来の variant）は
-/// fail-closed で `Internal`。
+/// fail-closed で `Internal`。切り詰めの印も引き継ぐ（ERR-4）。
 impl From<&TraitError> for CriError {
     fn from(err: &TraitError) -> Self {
         let code = TRAIT_ERROR_TABLE
             .iter()
             .find(|(c, _)| *c == err.code())
             .map_or(CriErrorCode::Internal, |(_, cri)| *cri);
-        Self::new(code, err.message())
+        let mut out = Self::new(code, err.message());
+        out.message_truncated |= err.message_truncated();
+        out
     }
 }
 
@@ -489,6 +510,33 @@ mod tests {
         let e = CriError::internal(multi);
         assert_eq!(e.message().len(), 4095);
         assert!(std::str::from_utf8(e.message().as_bytes()).is_ok());
+    }
+
+    /// ERR-4・ERR-1（#4767）: 切り詰めた失敗だけ、メタデータに `fandhe-message-truncated: true` が付く。
+    #[test]
+    fn err4_4767_truncated_mark_is_carried_in_metadata() {
+        let trait_error = TraitError::new(ErrorCode::Unavailable, "cut");
+        for (e, expected) in [
+            (CriError::internal("a".repeat(4096)), None),
+            (CriError::internal("a".repeat(4097)), Some("true")),
+            (CriError::from(&trait_error), None),
+            (
+                CriError::from(&trait_error.clone().with_message_truncated()),
+                Some("true"),
+            ),
+        ] {
+            assert_eq!(e.message_truncated(), expected.is_some());
+            let message = e.message().to_owned();
+            let st = Status::from(e);
+            assert_eq!(st.message(), message);
+            assert_eq!(
+                st.metadata()
+                    .get("fandhe-message-truncated")
+                    .map(|v| v.to_str().unwrap()),
+                expected
+            );
+            assert_eq!(st.metadata().len(), usize::from(expected.is_some()));
+        }
     }
 
     /// core の各区分が期待どおりに写り、既存の `trait_error_to_status` と一致する。

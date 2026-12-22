@@ -471,6 +471,7 @@ fn cri2_start_maps_supervisor_err_code() {
 
 /// ERR-4・ERR-1・CRI-2（#4767）: supervisor が切り詰めた `message` は、本文 500 バイトと切り詰めの印を持つ `TraitError` になる。
 /// 印の無い行（印を知らない supervisor が 512 バイトで切った行）は切り詰めなしとして届く。
+/// gRPC の Status には、切り詰めたときだけメタデータ `fandhe-message-truncated: true` が付く。
 #[test]
 fn err4_4767_start_carries_the_truncated_mark() {
     use fandhe_container_core::oci_runtime::{LifecycleOp, OciRuntimeError};
@@ -494,6 +495,15 @@ fn err4_4767_start_carries_the_truncated_mark() {
         assert_eq!(e.code(), ErrorCode::Unavailable);
         assert_eq!(e.message(), "y".repeat(len));
         assert_eq!(e.message_truncated(), truncated);
+        let status = tonic::Status::from(fandhe_container_cri::error::CriError::from(&e));
+        assert_eq!(status.message(), "y".repeat(len));
+        assert_eq!(
+            status
+                .metadata()
+                .get("fandhe-message-truncated")
+                .map(|v| v.to_str().expect("ascii")),
+            truncated.then_some("true")
+        );
     }
     let _ = std::fs::remove_dir_all(&root);
 }

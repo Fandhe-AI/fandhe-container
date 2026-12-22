@@ -263,10 +263,10 @@ fn sup1_bin_reports_invalid_arguments() {
 /// 結果チャネルへ 1 行で届く。上限が免除される環境（root 等）では起こせないため適用外。
 #[test]
 fn repair4_5734_bin_reports_the_failure_at_the_process_limit() {
-    if nproc_limit::nproc_exempt() {
-        println!("RLIMIT_NPROC is exempted, not applicable");
+    if nproc_limit::skip_if_exempt("repair4_5734_bin_reports_the_failure_at_the_process_limit") {
         return;
     }
+    nproc_limit::require_prlimit();
     let env = Env::new("nproc");
     env.create("c1");
     let mut cmd = Command::new("prlimit");
@@ -323,10 +323,12 @@ fn both_limited_start_role() {
 /// （ここでは上限が下がる時点を外から選べない）。上限が免除される環境（root 等）では起こせないため適用外。
 #[test]
 fn repair4_5740_report_reaches_the_caller_when_both_are_at_the_limit() {
-    if nproc_limit::nproc_exempt() {
-        println!("RLIMIT_NPROC is exempted, not applicable");
+    if nproc_limit::skip_if_exempt(
+        "repair4_5740_report_reaches_the_caller_when_both_are_at_the_limit",
+    ) {
         return;
     }
+    nproc_limit::require_prlimit();
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "--nocapture", "both_limited_start_role"])
         .env(BOTH_LIMITED_ENV, "1");

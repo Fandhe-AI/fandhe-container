@@ -3102,6 +3102,10 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
     /// 記録できないとき、`rejection_audit_record_failed` が副原因 `isolation_fork_again` つきで 1 行出る。拒否の分類は
     /// 変わらない（SEC-4・OCI-4・REPAIR-4・#4931）。`no_writer` なら、ログの出口の専用スレッドも作れない場合を照合する（#4930）。
     fn rejection_fork_again_reaches_the_log(no_writer: bool) {
+        super::nproc_limit::require_not_exempt();
+        if no_writer {
+            super::nproc_limit::require_prlimit();
+        }
         let tag = if no_writer { "mn" } else { "mr" };
         let env = Env::new(tag, true, Probe::Exit7);
         let id = format!("sb{tag}{}", std::process::id());
@@ -3148,6 +3152,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
     /// launcher が起動し（単一スレッドの検査を通る）、`rejection_audit_record_failed` が副原因つきで 1 行出る
     /// （SEC-4・CRI-2・CORE-1・REPAIR-4・#5735）。
     fn unrecorded_acceptance_keeps_the_start(pod: &Pod) {
+        super::nproc_limit::require_not_exempt();
         let env = Env::with_pod_user_ipc("ma", Probe::Exit7, pod);
         let id = format!("sbma{}", std::process::id());
         env.create(&id);

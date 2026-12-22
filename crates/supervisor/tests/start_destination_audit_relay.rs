@@ -346,10 +346,7 @@ mod linux {
             .lines()
             .filter(|l| l.contains("pasta_audit_unavailable"))
             .collect();
-        if lines.is_empty() && super::nproc_limit::nproc_exempt() {
-            println!(
-                "start_destination_audit_relay: fork_again not applicable (root or CAP_SYS_ADMIN / CAP_SYS_RESOURCE exempts RLIMIT_NPROC)"
-            );
+        if lines.is_empty() && super::nproc_limit::skip_if_exempt("fork_again") {
             return;
         }
         assert_eq!(
@@ -402,6 +399,7 @@ mod linux {
     /// SEC-4・NET-9・REPAIR-4・REPAIR-12・#4930: ログの出口の専用スレッドを作れなくても、`pasta_audit_unavailable` が
     /// 副原因 `isolation_fork_again` つきで 1 行出る。
     pub fn pasta_fork_again_reaches_the_log_without_a_writer() {
+        super::nproc_limit::require_prlimit();
         let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
         cmd.arg(NO_WRITER_ROLE);
         let out = super::reap::output_within(&mut cmd, Duration::from_secs(60))
@@ -412,10 +410,8 @@ mod linux {
             .lines()
             .filter(|l| l.contains("pasta_audit_unavailable"))
             .collect();
-        if lines.is_empty() && super::nproc_limit::nproc_exempt() {
-            println!(
-                "start_destination_audit_relay: fork_again without a log writer not applicable (root or CAP_SYS_ADMIN / CAP_SYS_RESOURCE exempts RLIMIT_NPROC)"
-            );
+        if lines.is_empty() && super::nproc_limit::skip_if_exempt("fork_again without a log writer")
+        {
             return;
         }
         assert_eq!(
@@ -500,10 +496,9 @@ mod linux {
                 l.contains("control_audit_unavailable") || l.contains("seccomp_audit_unrecorded")
             })
             .collect();
-        if lines.is_empty() && super::nproc_limit::nproc_exempt() {
-            println!(
-                "start_destination_audit_relay: fork_again of the other relay callers not applicable (root or CAP_SYS_ADMIN / CAP_SYS_RESOURCE exempts RLIMIT_NPROC)"
-            );
+        if lines.is_empty()
+            && super::nproc_limit::skip_if_exempt("fork_again of the other relay callers")
+        {
             return;
         }
         assert_eq!((counts.recorded, counts.unrecorded), (0, 1));

@@ -31,7 +31,7 @@ use crate::supervised::FORCE_DELETE_STOP_BUDGET;
 use crate::supervised::SupervisedLifecycle;
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink, RECORD_WAIT_LIMIT};
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
-use fandhe_container_core::oci_runtime::{self, ContainerCgroupRemover, OciRuntimeError};
+use fandhe_container_core::oci_runtime::{self, ContainerCgroupRemover};
 use fandhe_container_core::state_store::{CRI_IMAGE_STORE_SUBDIR, FileStateStore, StateRoot};
 #[cfg(target_os = "linux")]
 use fandhe_container_core::traits::WaitExitRequest;
@@ -2134,11 +2134,6 @@ fn container_log_remove_failure_op(code: ErrorCode) -> &'static str {
     }
 }
 
-/// core の失敗を `ErrorCode` を保ったまま `TraitError` へ戻す（REPAIR-5 の `Timeout` 等を潰さない）。
-pub(crate) fn to_trait_error(e: OciRuntimeError) -> TraitError {
-    TraitError::new(e.code(), e.message())
-}
-
 /// イメージ参照の操作が排他の取得を待つ上限（create 側の個別上限。実際の値は [`image_ref_create_lock_timeout`] が残り時間から決める）。
 ///
 /// create の予算（REPAIR-5・#2791）: 事前回収 20 秒・状態作成 5 秒・監査記録 `CREATE_AUDIT_BUDGET`（22.9 秒）の計 47.9 秒に、
@@ -2225,7 +2220,7 @@ impl CoreLifecycleRuntime {
             ),
             None => oci_runtime::create_with_image(&*self.store, &self.recorder, image, &req),
         }
-        .map_err(to_trait_error)
+        .map_err(TraitError::from)
     }
 
     /// core の delete に、記録した在庫 root があればイメージ参照の解除を後置する（OCI-7・#2791）。
@@ -2258,7 +2253,7 @@ impl CoreLifecycleRuntime {
                 req,
                 options,
             )
-            .map_err(to_trait_error);
+            .map_err(TraitError::from);
         };
         let configured = self.image_store_root.as_deref().ok_or_else(|| {
             TraitError::new(ErrorCode::FailedPrecondition, MSG_IMAGE_ROOT_UNCONFIGURED)
@@ -2280,7 +2275,7 @@ impl CoreLifecycleRuntime {
             req,
             options,
         )
-        .map_err(to_trait_error)
+        .map_err(TraitError::from)
     }
 }
 
@@ -2293,7 +2288,7 @@ impl CoreLifecycleRuntime {
         options: &oci_runtime::DeleteOptions,
     ) -> Result<DeleteResponse, TraitError> {
         oci_runtime::delete_with_options(&*self.store, &self.recorder, &*self.cgroups, req, options)
-            .map_err(to_trait_error)
+            .map_err(TraitError::from)
     }
 }
 
@@ -2358,7 +2353,7 @@ impl CoreLifecycleRuntime {
         };
         created
             .map(|r| status_with_instance(&r))
-            .map_err(to_trait_error)
+            .map_err(TraitError::from)
     }
 }
 
@@ -2741,7 +2736,7 @@ mod tests {
 
     use std::sync::Mutex;
 
-    use fandhe_container_core::oci_runtime::{CgroupRemoval, LifecycleOp};
+    use fandhe_container_core::oci_runtime::{CgroupRemoval, LifecycleOp, OciRuntimeError};
     use fandhe_container_core::traits::{
         CgroupPlacement, CgroupScope, CreateStateRequest, DeleteStateRequest, DeleteStateResponse,
         ListStateRequest, StateList, StateRecord, StateRevision, UpdateStateRequest,
@@ -3185,13 +3180,13 @@ mod tests {
 
     /// `ErrorCode` を潰さずに `TraitError` へ戻す（REPAIR-5 の `Timeout` 等）。
     #[test]
-    fn to_trait_error_preserves_code_and_message() {
+    fn trait_error_from_core_preserves_code_and_message() {
         for code in [
             ErrorCode::Timeout,
             ErrorCode::NotFound,
             ErrorCode::AlreadyExists,
         ] {
-            let e = to_trait_error(OciRuntimeError::new(LifecycleOp::Delete, code, "boom"));
+            let e = TraitError::from(OciRuntimeError::new(LifecycleOp::Delete, code, "boom"));
             assert_eq!(e.code(), code);
             assert_eq!(e.message(), "boom");
         }

@@ -152,7 +152,14 @@ impl OciRuntimeError {
         e
     }
 
-    /// `message` が上限で切り詰められたかを返す。`write_json_line` の `truncated` キーの有無を決める。
+    /// 渡した `message` が、別の境界（supervisor の起動結果の報告など）で既に切り詰められていた印を立てる（ERR-4）。
+    #[must_use]
+    pub fn with_message_truncated(mut self) -> Self {
+        self.message_truncated = true;
+        self
+    }
+
+    /// `message` が切り詰められたかを返す。`write_json_line` の `truncated` キーの有無を決める。
     pub fn message_truncated(&self) -> bool {
         self.message_truncated
     }
@@ -238,6 +245,18 @@ impl fmt::Display for OciRuntimeError {
 }
 
 impl Error for OciRuntimeError {}
+
+/// `op` を落とし、`code`・`message`・切り詰めの印を引き継ぐ（[`OciRuntimeError::from_trait_error`] の逆向き。ERR-4）。
+impl From<OciRuntimeError> for TraitError {
+    fn from(e: OciRuntimeError) -> Self {
+        let out = Self::new(e.code, e.message);
+        if e.message_truncated {
+            out.with_message_truncated()
+        } else {
+            out
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -525,6 +544,25 @@ mod tests {
         let exact = TraitError::new(ErrorCode::Unavailable, "a".repeat(max));
         let e = OciRuntimeError::from_trait_error(LifecycleOp::Kill, exact);
         assert!(!e.message_truncated());
+    }
+
+    /// ERR-4・ERR-1（#4767）: 別の境界で切られた印は、短い message でも行と `TraitError` へ引き継がれる。
+    #[test]
+    fn err4_4767_already_truncated_mark_is_carried() {
+        let plain = OciRuntimeError::new(LifecycleOp::Start, ErrorCode::NotFound, "cut");
+        let marked = plain.clone().with_message_truncated();
+        let mut out = Vec::new();
+        marked.write_json_line(&mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"level\":\"error\",\"event\":\"oci_runtime_error\",\"op\":\"start\",\
+             \"code\":\"NOT_FOUND\",\"message\":\"cut\",\"truncated\":true}\n"
+        );
+        for (e, truncated) in [(plain, false), (marked, true)] {
+            let t = TraitError::from(e);
+            assert_eq!((t.code(), t.message()), (ErrorCode::NotFound, "cut"));
+            assert_eq!(t.message_truncated(), truncated);
+        }
     }
 
     /// ERR-4: 本体 DTO は予約キー `level` / `event` を持たない（重複キーの防止）。

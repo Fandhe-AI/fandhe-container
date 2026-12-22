@@ -511,7 +511,7 @@ impl SupervisedLifecycle {
                 children.push(child);
             }
         }
-        let pid = result.map_err(|e| TraitError::new(e.code(), e.message()))?;
+        let pid = result.map_err(TraitError::from)?;
         let status = read_status(store, id)?;
         match (status.state(), status.pid()) {
             (ContainerState::Running, Some(p)) if p == pid => Ok(status),
@@ -540,7 +540,7 @@ impl SupervisedLifecycle {
         } else {
             self.signalers.plain(store)
         };
-        kill(store, recorder, &signaler, req, &KillTimeout::default()).map_err(to_trait_error)
+        kill(store, recorder, &signaler, req, &KillTimeout::default()).map_err(TraitError::from)
     }
 
     /// `req.signal()`（既定 SIGTERM。stop の意図つき）→ `grace` 待ち → SIGKILL → 最長 [`STOP_KILL_WAIT`] 待ち。
@@ -690,11 +690,6 @@ fn stdin_option(mode: StdinMode) -> Result<Option<StdinOption>, TraitError> {
     }
 }
 
-/// core の失敗を `ErrorCode` を保ったまま `TraitError` へ戻す（REPAIR-5 の `Timeout` 等を潰さない）。
-fn to_trait_error(e: OciRuntimeError) -> TraitError {
-    TraitError::new(e.code(), e.message())
-}
-
 fn read_status(store: &dyn StateStore, id: &ContainerId) -> Result<ContainerStatus, TraitError> {
     store
         .get(&GetStateRequest::new(id.clone()))
@@ -728,7 +723,7 @@ fn send_or_observe_exit(
     match kill(store, recorder, signaler, req, &KillTimeout::default()) {
         Ok(_) => Ok(None),
         Err(e) => {
-            let e = to_trait_error(e);
+            let e = TraitError::from(e);
             // 直前に終了した場合、core は FAILED_PRECONDITION を返し、本番の制御チャネルは supervisor が
             // ソケットを閉じた後の接続・読み取りの失敗を UNAVAILABLE で返す。どちらも記録を読み直す（CRI-2）。
             if matches!(

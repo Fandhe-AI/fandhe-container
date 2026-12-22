@@ -79,6 +79,7 @@ case "$4" in
   c-ok) printf 'FCSUP1 OK 4242\n'; exec sleep 3;;
   c-err) printf 'FCSUP1 ERR FAILED_PRECONDITION 5 container is not created\n'; exit 0;;
   c-eof) exit 0;;
+  c-line) cat "$R/report-line"; exit 0;;
   c-bad) printf 'garbage\n'; exec sleep 3;;
   c-hang) exec sleep 3;;
   c-reported-timeout) printf 'FCSUP1 ERR TIMEOUT 7 launch timed out\n'; sleep 1; touch "$3/cleanup-done"; exit 0;;
@@ -466,6 +467,35 @@ fn cri2_start_maps_supervisor_err_code() {
             .expect_err("err report");
     assert_eq!(e.code(), ErrorCode::FailedPrecondition);
     assert_eq!(e.message(), "container is not created");
+}
+
+/// ERR-4・ERR-1・CRI-2（#4767）: supervisor が切り詰めた `message` は、本文 500 バイトと切り詰めの印を持つ `TraitError` になる。
+/// 印の無い行（印を知らない supervisor が 512 バイトで切った行）は切り詰めなしとして届く。
+#[test]
+fn err4_4767_start_carries_the_truncated_mark() {
+    use fandhe_container_core::oci_runtime::{LifecycleOp, OciRuntimeError};
+    use fandhe_container_supervisor::start_contract::StartReport;
+
+    let root = temp_root("truncated");
+    let long = OciRuntimeError::new(LifecycleOp::Start, ErrorCode::Unavailable, "y".repeat(513));
+    for (line, len, truncated) in [
+        (StartReport::failed(&long).encode(), 500, true),
+        (
+            format!("FCSUP1 ERR UNAVAILABLE 9 {}\n", "y".repeat(512)),
+            512,
+            false,
+        ),
+    ] {
+        std::fs::write(root.join("report-line"), line).expect("write line");
+        let h = harness(Sim::running_in(root.clone(), "c-line", 1), LONG);
+        let e =
+            h.rt.start(&StartRequest::new(cid("c-line")))
+                .expect_err("err report");
+        assert_eq!(e.code(), ErrorCode::Unavailable);
+        assert_eq!(e.message(), "y".repeat(len));
+        assert_eq!(e.message_truncated(), truncated);
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// SEC-4・CORE-5・CRI-2・ERR-1: launch の `Exec` 段の失敗（`R` の後の `execveat` の errno 分類）は、

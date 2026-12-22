@@ -77,8 +77,10 @@ pub const USER_SCOPE_WRAPPER_ARGS: [&str; 6] =
 pub const REPORT_MAGIC: &str = "FCSUP1";
 /// 報告 1 行（終端の `\n` を含む）の最大バイト数。
 pub const MAX_REPORT_LEN: usize = 640;
-/// 報告に載せる `message` の最大バイト数。
+/// 報告に載せる `message` 欄の最大バイト数（切り詰めの印を含む）。
 pub const MAX_REPORT_MESSAGE_LEN: usize = 512;
+/// `message` を切り詰めたことを示す印。`message` 欄の先頭に置く（ERR-4）。
+const TRUNCATED_MARK: &str = "[truncated] ";
 /// argv の最大要素数（プログラム名を除く）。`start` + 7 オプション（各 2 要素）+ `<container-id>` で 16。
 pub const MAX_ARGS: usize = 16;
 /// argv の 1 要素の最大バイト数。
@@ -88,27 +90,80 @@ pub const CGROUP_PREPARE_ALLOWANCE: Duration = Duration::from_secs(6);
 /// CLI が [`result_deadline`] に足す受信の猶予。
 pub const CLI_RECEIVE_GRACE: Duration = Duration::from_secs(2);
 
-/// 報告の `message`。印字可能な ASCII（0x20..=0x7E）だけを持ち、最大 [`MAX_REPORT_MESSAGE_LEN`] バイト。
+/// 報告の `message` 欄（本文と切り詰めの有無。ERR-4・REPAIR-2）。
+///
+/// - 本文: 空でない印字可能 ASCII（0x20..=0x7E）。印と合わせて最大 [`MAX_REPORT_MESSAGE_LEN`] バイト
+/// - 切り詰めていない本文は印の文字列で始まらない（受け側が印と取り違えるため）
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReportMessage(String);
+pub struct ReportMessage {
+    body: String,
+    truncated: bool,
+}
 
 impl ReportMessage {
-    /// 非 ASCII・制御文字を `?` に置き換え、[`MAX_REPORT_MESSAGE_LEN`] バイトで切って作る。空は `unspecified` にする
-    /// （復号側が空の `message` を不正として拒否するため）。
+    /// 非 ASCII・制御文字を `?` に置き換え、欄に収まらなければ切って印を立てる。
+    ///
+    /// - 空は `unspecified` にする（復号側が空の本文を拒否するため）
+    /// - 切り詰めていない本文が印の文字列で始まれば、先頭の `[` を `?` にする（印と取り違えさせない）
     pub fn new(raw: &str) -> Self {
-        let mut out = String::with_capacity(raw.len().min(MAX_REPORT_MESSAGE_LEN));
-        for c in raw.chars().take(MAX_REPORT_MESSAGE_LEN) {
-            out.push(if matches!(c, ' '..='~') { c } else { '?' });
-        }
-        if out.is_empty() {
-            out.push_str("unspecified");
-        }
-        Self(out)
+        Self::build(raw, false)
     }
 
-    /// 文字列として返す。
+    /// [`Self::new`] に加え、`raw` が渡される前に切られていた（`already_cut`）ことも印に含める。
+    fn build(raw: &str, already_cut: bool) -> Self {
+        // 置き換えは 1 文字 1 バイトなので、文字数がそのまま欄のバイト数になる。
+        let truncated = already_cut || raw.chars().nth(MAX_REPORT_MESSAGE_LEN).is_some();
+        let limit = if truncated {
+            MAX_REPORT_MESSAGE_LEN - TRUNCATED_MARK.len()
+        } else {
+            MAX_REPORT_MESSAGE_LEN
+        };
+        let mut body: String = raw
+            .chars()
+            .take(limit)
+            .map(|c| if matches!(c, ' '..='~') { c } else { '?' })
+            .collect();
+        if body.is_empty() {
+            body.push_str("unspecified");
+        }
+        if !truncated && body.starts_with(TRUNCATED_MARK) {
+            body.replace_range(..1, "?");
+        }
+        Self { body, truncated }
+    }
+
+    /// 受け取った `message` 欄を読む。長さ・文字の種類・空の本文を検査し、合わなければ `None`。
+    fn parse(field: &str) -> Option<Self> {
+        if field.len() > MAX_REPORT_MESSAGE_LEN || !field.bytes().all(|b| matches!(b, 0x20..=0x7E))
+        {
+            return None;
+        }
+        let (body, truncated) = match field.strip_prefix(TRUNCATED_MARK) {
+            Some(body) => (body, true),
+            None => (field, false),
+        };
+        (!body.is_empty()).then(|| Self {
+            body: body.to_owned(),
+            truncated,
+        })
+    }
+
+    /// 本文を返す（印は含まない）。
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.body
+    }
+
+    /// 本文が切り詰められているか。
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+}
+
+/// 報告の行に載せる `message` 欄の表記（切り詰めたときだけ印が付く）。
+impl std::fmt::Display for ReportMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.truncated { TRUNCATED_MARK } else { "" })?;
+        f.write_str(&self.body)
     }
 }
 
@@ -118,6 +173,16 @@ impl ReportMessage {
 /// - 成功: `FCSUP1 OK <pid>\n`（pid は 10 進・先頭 0 なし・1 以上）
 /// - 失敗: `FCSUP1 ERR <CODE> <exit_code> <message>\n`（`CODE` は `ErrorCode::as_str`、`message` は印字可能 ASCII で最大
 ///   `MAX_REPORT_MESSAGE_LEN` バイト）
+/// - 失敗（`message` を切り詰めた）: `FCSUP1 ERR <CODE> <exit_code> [truncated] <message>\n`（上限は印を含めて数えるので、
+///   本文は最大 500 バイト。ERR-4）
+///
+/// 切り詰めの印の扱い（版の違う supervisor と受け側が混ざっても、失敗を取りこぼさないため）:
+/// - 印の無い行は「切り詰めなし」と読む。印を知らない supervisor が切った `message` も、印の無いまま届く
+/// - 印の後が空の行は拒否する。書く側は空の本文を作らないので、壊れた行である
+/// - 切り詰めていない本文が印で始まるときは、書く側が先頭の `[` を `?` にする。そのまま書くと、完全な本文を
+///   切り詰められたものと読ませてしまう
+/// - 版は上げず、印は独立したトークンにしない。印を知らない受け側は知らない形の行を拒否するので、`CODE` と終了コードが失われる
+/// - 残余: 印を知らない受け側では、`CODE` と終了コードは正しいまま、印が `message` の一部の文字として見える
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StartReport {
@@ -158,7 +223,7 @@ impl StartReport {
         Self::Failed {
             code: err.code(),
             exit_code: err.exit_code(),
-            message: ReportMessage::new(err.message()),
+            message: ReportMessage::build(err.message(), err.message_truncated()),
         }
     }
 
@@ -171,10 +236,8 @@ impl StartReport {
                 exit_code,
                 message,
             } => format!(
-                "{REPORT_MAGIC} ERR {} {} {}\n",
-                code.as_str(),
-                exit_code,
-                message.as_str()
+                "{REPORT_MAGIC} ERR {} {exit_code} {message}\n",
+                code.as_str()
             ),
         }
     }
@@ -223,16 +286,12 @@ impl StartReport {
                 if exit_code != exit_code_for(code) {
                     return Err(invalid("report exit code does not match the error code"));
                 }
-                if message.is_empty()
-                    || message.len() > MAX_REPORT_MESSAGE_LEN
-                    || !message.bytes().all(|b| matches!(b, 0x20..=0x7E))
-                {
-                    return Err(invalid("report message is invalid"));
-                }
+                let message = ReportMessage::parse(message)
+                    .ok_or_else(|| invalid("report message is invalid"))?;
                 Ok(Self::Failed {
                     code,
                     exit_code,
-                    message: ReportMessage(message.to_owned()),
+                    message,
                 })
             }
             _ => Err(invalid("report has the wrong number of fields")),
@@ -618,7 +677,7 @@ mod tests {
                 StartReport::Failed {
                     code,
                     exit_code: exit_code_for(code),
-                    message: ReportMessage("m".to_owned()),
+                    message: ReportMessage::new("m"),
                 }
             );
             let wrong = if expected == 255 { 254 } else { expected + 1 };
@@ -656,6 +715,7 @@ mod tests {
             b"FCSUP1 ERR INTERNAL 256 m\n",
             b"FCSUP1 ERR INTERNAL 1\n",
             b"FCSUP1 ERR INTERNAL 1 \n",
+            b"FCSUP1 ERR INTERNAL 1 [truncated] \n",
             b"FCSUP1 ERR INTERNAL 1 m\tx\n",
             "FCSUP1 ERR INTERNAL 1 caf\u{e9}\n".as_bytes(),
             b"",
@@ -667,12 +727,68 @@ mod tests {
         }
     }
 
-    /// REPAIR-2: message は ASCII 化され 512 バイトで切られる。
+    /// ERR-4・ERR-1・REPAIR-2（#4767）: 欄に収まる message は印の無い行、超えたら印と先頭 500 バイトの行になり、
+    /// どちらも往復する。core で切られていた message は短くても印が付く。
+    #[test]
+    fn err4_4767_truncated_mark_only_when_cut() {
+        use fandhe_container_core::oci_runtime::LifecycleOp;
+        let failed = |message: &str| {
+            OciRuntimeError::new(LifecycleOp::Start, ErrorCode::Unavailable, message)
+        };
+        for (err, field) in [
+            (failed(&"y".repeat(512)), "y".repeat(512)),
+            (
+                failed(&"y".repeat(513)),
+                format!("[truncated] {}", "y".repeat(500)),
+            ),
+            (
+                failed("short").with_message_truncated(),
+                "[truncated] short".to_owned(),
+            ),
+        ] {
+            let report = StartReport::failed(&err);
+            let line = report.encode();
+            assert_eq!(line, format!("FCSUP1 ERR UNAVAILABLE 9 {field}\n"));
+            assert_eq!(StartReport::decode(line.as_bytes()).unwrap(), report);
+        }
+    }
+
+    /// ERR-4・REPAIR-2（#4767）: 印の無い行（印を知らない supervisor の行）は切り詰めなし、印のある行は本文だけを取り出す。
+    /// 印の後の空白が無ければ印と読まない。
+    #[test]
+    fn err4_4767_decode_reads_the_mark() {
+        for (field, body, truncated) in [
+            ("launch failed", "launch failed", false),
+            ("[truncated] launch failed", "launch failed", true),
+            ("[truncated]", "[truncated]", false),
+        ] {
+            let line = format!("FCSUP1 ERR UNAVAILABLE 9 {field}\n");
+            let StartReport::Failed { message, .. } = StartReport::decode(line.as_bytes()).unwrap()
+            else {
+                panic!("expected a failure report");
+            };
+            assert_eq!(
+                (message.as_str(), message.is_truncated()),
+                (body, truncated)
+            );
+        }
+    }
+
+    /// ERR-4・REPAIR-2（#4767）: 切り詰めていない本文が印の文字列で始まっても、印のある行にならない。
+    #[test]
+    fn err4_4767_body_that_looks_like_the_mark_is_not_the_mark() {
+        let m = ReportMessage::new("[truncated] not cut");
+        assert_eq!(m.to_string(), "?truncated] not cut");
+        assert!(!m.is_truncated());
+    }
+
+    /// REPAIR-2: message は ASCII 化され、超えた分は印と合わせて 512 バイトになるように切られる。
     #[test]
     fn repair2_report_message_sanitizes_and_truncates() {
         assert_eq!(ReportMessage::new("a\nb\u{1b}c\u{e9}").as_str(), "a?b?c?");
         let m = ReportMessage::new(&"y".repeat(600));
-        assert_eq!(m.as_str().len(), MAX_REPORT_MESSAGE_LEN);
+        assert_eq!(m.as_str().len(), 500);
+        assert_eq!(m.to_string().len(), MAX_REPORT_MESSAGE_LEN);
         assert_eq!(ReportMessage::new("").as_str(), "unspecified");
     }
 

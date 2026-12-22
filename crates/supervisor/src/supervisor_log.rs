@@ -18,8 +18,8 @@
 //! （起動ごとの世代送りと排他は `open` の doc）。呼び出し側は `stderr_sink` の有界キューへ `try_send` するだけで、満杯なら捨てる。
 //! ファイルへの書き込みが失敗（ENOSPC・EIO 等）すると sink は失敗状態に固定され、以後の書き込みはすぐ `Err` になり、
 //! `stderr_sink` の専用スレッドが失敗行を数えて続けるだけで、監視・回収・restart の経路は止まらない。FS が止まって書き込みが
-//! 戻らない場合に止まるのも専用スレッドで、呼び出し側の待ちは期限つき（REPAIR-5）。例外は、専用スレッドを作れないときの監査の
-//! 記録失敗の診断（`StderrSink::emit_or_write`。残余は `docs/design/audit-delivery.md` 7.2）。削除は delete 時の best effort で
+//! 戻らない場合に止まるのも専用スレッドで、呼び出し側の待ちは期限つき（REPAIR-5）。例外は、失敗した start で専用スレッドを
+//! 作れないときの監査の記録失敗の診断（`StderrSink::emit_or_write`。残余は `docs/design/audit-delivery.md` 7.2）。削除は delete 時の best effort で
 //! stderr へ何も書かず（ERR-2）、消せなかった分は 3 MiB に収まり同じ ID の次の start で世代として回される。
 //! 削除は [`remove_guarded_bounded_waiting`]（CLI の `delete`・plugin-cri の `RemoveContainer`）、起動時の走査は
 //! [`sweep_stale_supervisor_logs`]（各 doc）。

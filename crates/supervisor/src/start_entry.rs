@@ -970,6 +970,8 @@ fn start_reporting(
                         pid: running.process.pid(),
                     },
                 );
+                // 以後のログの書き込みで監視への移行を止めない（SUP-1・#5739）。
+                crate::stderr_sink::hold_stderr_without_worker();
                 log_legacy_tiocsti(observe);
                 log_network_mode(net_mode);
                 log_audit_coverage(running.process.as_ref());

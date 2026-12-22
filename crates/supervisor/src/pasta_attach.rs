@@ -143,7 +143,7 @@ pub struct PastaLogBuffer {
     /// 改ざんの疑いを監査へ書けなかった印。立てば [`Self::flush`] は溜めた全行（上限 64 行）を `emit_or_write` で出す。
     /// 改ざんの疑いなら start は必ず拒否され、行を選り分けなくても監視を止めないため（#4930）。
     refused: std::sync::atomic::AtomicBool,
-    /// 監査の記録失敗の行。start が成功しても出すため、直接書く量をこの枠だけに絞る（SEC-4・#5735）。
+    /// 監査の記録失敗の行。ほかのログの上限に押し出されないよう、枠を分ける（SEC-4・#5735）。
     audit_failures: Mutex<AuditFailures>,
 }
 
@@ -241,7 +241,8 @@ impl PastaLogBuffer {
     /// 積んだ行を supervisor の出力口へ待たずに流す（キュー満杯なら捨てる。REPAIR-5）。
     ///
     /// 取り出しで空にするので複数回（期限超過の経路と入口の後ろ盾など）呼んでも各行は 1 度だけ出る（#3359）。
-    /// 監査の記録失敗の行は先に出し、専用スレッドを作れなければ直接書く（期限なし。`docs/design/audit-delivery.md` 7.2）。
+    /// 監査の記録失敗の行は先に出す。専用スレッドを作れなければ、失敗した start は直接書き（期限なし）、成功した start は
+    /// 出口が溜める。先に出すので、後から来るログが溜める上限を埋めても残る（`docs/design/audit-delivery.md` 7.2）。
     pub fn flush(&self) {
         let (audit_failures, lines) = (self.take_audit_failures(), self.take());
         // 出す行が無ければ専用スレッドを作らない。

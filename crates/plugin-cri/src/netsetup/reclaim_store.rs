@@ -512,22 +512,22 @@ fn sync_dir(dir: &Path) -> Result<(), TraitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_root::{TestRoot, test_root};
 
-    fn temp_root(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "fandhe-reclaim-store-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        fs::create_dir_all(&p).expect("root");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).expect("mode");
-        }
-        p
+    /// 0700 の一時ディレクトリ。返り値の drop で消えるため、試験が途中で落ちても残らない（REPAIR-12・#5774）。
+    fn temp_root(tag: &str) -> TestRoot {
+        test_root("fandhe-reclaim-store", tag)
+    }
+
+    /// REPAIR-12（#5774）: 明示の後始末が無い試験でも、`temp_root` の値の drop で中身ごと消える。
+    #[test]
+    fn repair12_5774_temp_root_is_removed_on_drop() {
+        let root = temp_root("drop");
+        let path = root.to_path_buf();
+        ReclaimStore::open(&root).expect("open");
+        assert!(path.join(RECLAIM_DIR).is_dir());
+        drop(root);
+        assert!(!path.exists());
     }
 
     /// NET-1・REPAIR-5（#4516）: `lock()` の guard を落とせば、複製 fd が残っていても別 OFD から取得できる。

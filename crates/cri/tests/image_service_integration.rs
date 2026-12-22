@@ -11,7 +11,7 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -237,9 +237,29 @@ impl TempDir {
     }
 }
 
+/// 権限を戻しながら再帰削除する（試験の後始末。`image_pull.rs` の同名関数の再掲）。レイヤーの `etc/`（0555）が
+/// 展開先に残るため、非 root の `remove_dir_all` は中の `hello` を消せず EACCES で止まる（REPAIR-12・#5774）。
+fn force_remove(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_dir() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                force_remove(&entry.path());
+            }
+        }
+        let _ = fs::remove_dir(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        force_remove(&self.0);
     }
 }
 
@@ -439,4 +459,18 @@ async fn task_61_4_unconfigured_puller_is_unimplemented() {
     assert_eq!(err.code(), Code::Unimplemented);
     assert_eq!(images(&svc, None).await, Vec::<v1::Image>::new());
     assert_eq!(inspecti(&svc, TAG, false).await, None);
+}
+
+/// REPAIR-12（#5774）: pull が展開した 0555 のディレクトリに中身があっても、drop で一時ディレクトリごと消える。
+#[test]
+fn repair12_5774_temp_dir_drop_removes_read_only_tree() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new("ro-drop");
+    let root = dir.0.clone();
+    let etc = root.join("etc");
+    fs::create_dir(&etc).expect("mkdir etc");
+    fs::write(etc.join("hello"), "abc").expect("write");
+    fs::set_permissions(&etc, fs::Permissions::from_mode(0o555)).expect("chmod");
+    drop(dir);
+    assert!(!root.exists());
 }

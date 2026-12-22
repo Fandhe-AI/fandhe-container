@@ -6261,3 +6261,84 @@ fn mac4_5437_vm_dir_is_kept_when_plugin_is_missing() {
         assert_eq!(dirs.count(), 1, "no vm directory is made: {args:?}");
     }
 }
+
+/// REPAIR-5・CLI-1・ERR-1（#4785）: ストアの open が戻らなくても、どのコマンドも期限で `TIMEOUT`（7）になる。
+///
+/// 応答しない FS は権限なしに作れないため、open を試験用の環境変数で戻らない処理に替える。状態ルートに何も
+/// 作られないことで、期限切れの後に監査や core の書き込みへ進まないことも確かめる（SEC-4）。
+#[cfg(target_os = "linux")]
+#[test]
+fn repair5_cli1_4785_stalled_store_open_times_out_in_every_command() {
+    let tmp = TmpDir::new("stall-open");
+    let images = empty_image_root(&tmp, "images");
+    let (root, images) = (tmp.0.join("state"), images.to_str().expect("utf8"));
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let image_create = [
+        "create",
+        "--image-root",
+        images,
+        "--image",
+        &digest,
+        "--bundle",
+        "/b",
+        "c1",
+    ];
+    let pasta_create = [
+        "--pasta-path",
+        "/usr/bin/pasta",
+        "create",
+        "--network",
+        "n1",
+        "--bundle",
+        "/b",
+        "c1",
+    ];
+    let cases: &[(&str, &[&str])] = &[
+        ("state", &["create", "--bundle", "/b", "c1"]),
+        ("state", &["start", "c1"]),
+        ("state", &["stop", "c1"]),
+        ("state", &["kill", "c1"]),
+        ("state", &["delete", "c1"]),
+        ("state", &["list"]),
+        ("state", &["logs", "c1"]),
+        ("state", &["exec", "c1", "/bin/true"]),
+        ("state", &["inspect", "c1"]),
+        ("state", &["state", "c1"]),
+        ("state", &["network", "create", "n1"]),
+        ("state", &["network", "rm", "n1"]),
+        ("state", &["network", "ls"]),
+        ("image", &image_create),
+        ("image", &["delete", "--image-root", images, "c1"]),
+        ("image", &["image", "ls", "--image-root", images]),
+        ("image", &["image", "rm", "--image-root", images, "a:1"]),
+        (
+            "image",
+            &["image", "tag", "--image-root", images, "a:1", "b:1"],
+        ),
+        ("image", &["image", "prune", "--image-root", images]),
+        ("image", &["system", "df", "--image-root", images]),
+        ("network", &pasta_create),
+        // ここから先は状態ストアが開くので、状態ルートができる。
+        ("network", &["network", "create", "n1"]),
+        ("network", &["network", "rm", "n1"]),
+        ("network", &["network", "ls"]),
+    ];
+    for (store, args) in cases {
+        let opens_state = *store == "network" && args[0] == "network";
+        let full = [&["--root", root.to_str().expect("utf8")][..], args].concat();
+        let out = run_env(
+            &full,
+            &[("FANDHE_CONTAINER_TEST_STALL_STORE_OPEN", store.as_ref())],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(7), "{store} {args:?}: {stderr}");
+        let last = stderr.lines().last().unwrap_or_default();
+        assert!(
+            last.starts_with("{\"level\":\"error\",") && last.contains(",\"code\":\"TIMEOUT\","),
+            "{store} {args:?}: {stderr}"
+        );
+        assert!(out.stdout.is_empty(), "{store} {args:?}");
+        assert_eq!(root.exists(), opens_state, "{store} {args:?}");
+        assert!(!root.join("@audit.log").exists(), "{store} {args:?}");
+    }
+}

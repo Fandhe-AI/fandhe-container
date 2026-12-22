@@ -94,6 +94,7 @@ mod ref_reconcile;
 #[cfg(any(not(target_os = "linux"), test))]
 mod plugin_backend;
 mod stop_delete;
+mod store_open;
 mod up;
 // Windows ホストから隣の補助への中継（#4675）。判定と起動は std だけのため試験は全 OS で回す。
 #[cfg(any(windows, test))]

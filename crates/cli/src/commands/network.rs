@@ -273,11 +273,15 @@ fn open_net_store(
     let state = open_store(global).map_err(|e| store_open_failure(&e))?;
     let root = state
         .host_state_root()
-        .ok_or_else(|| CliExit::failed(ErrorCode::Internal))?;
-    let net =
-        NetworkStore::open_with_recorder(root, Arc::new(CliNetRecorder::new(Arc::clone(recorder))))
-            .map_err(|e| net_failure(e.code(), op))?
-            .with_lock_timeout(lock_timeout);
+        .ok_or_else(|| CliExit::failed(ErrorCode::Internal))?
+        .to_path_buf();
+    let net_recorder = Arc::new(CliNetRecorder::new(Arc::clone(recorder)));
+    let net = super::store_open::open_bounded("network", move || {
+        NetworkStore::open_with_recorder(&root, net_recorder)
+    })
+    .map_err(|e| store_open_failure(&e))?
+    .map_err(|e| net_failure(e.code(), op))?
+    .with_lock_timeout(lock_timeout);
     Ok((state, net))
 }
 

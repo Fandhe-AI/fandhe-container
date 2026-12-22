@@ -324,15 +324,29 @@ pub(super) fn require_local_backend(global: &GlobalArgs) -> Result<(), TraitErro
 /// 状態ルートが無ければ親の下に 0700 で作る副作用がある（core の `FileStateStore::open`）。これは
 /// create / start / stop / delete / list / logs の 6 コマンドで共通で、親は作らない（理由は
 /// `list_logs` の module doc）。`list_logs` の破損診断（`find_corrupted`）からも同じ解決で再度呼ばれる。
+///
+/// 開くのは期限つきで待つ（`store_open::open_bounded`。REPAIR-5）。
 #[cfg(target_os = "linux")]
 pub(super) fn open_store(global: &GlobalArgs) -> Result<FileStateStore, TraitError> {
+    let global = global.clone();
+    super::store_open::open_bounded("state", move || open_store_unbounded(&global))?
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn open_store(global: &GlobalArgs) -> Result<FileStateStore, TraitError> {
+    open_store_unbounded(global)
+}
+
+/// [`open_store`] の期限なしの本体。全体を自分の期限で包む `up` の親だけが直接呼ぶ。
+#[cfg(target_os = "linux")]
+pub(super) fn open_store_unbounded(global: &GlobalArgs) -> Result<FileStateStore, TraitError> {
     use fandhe_container_core::state_store::StateRoot;
     let root = StateRoot::resolve(global.root.clone())?;
     FileStateStore::open(root)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn open_store(global: &GlobalArgs) -> Result<FileStateStore, TraitError> {
+pub(super) fn open_store_unbounded(global: &GlobalArgs) -> Result<FileStateStore, TraitError> {
     Err(super::plugin_backend::unavailable(global))
 }
 
@@ -747,18 +761,14 @@ const OPTIONS_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 pub(super) fn run_options_io<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, TraitError> + Send + 'static,
 ) -> Result<T, TraitError> {
-    use fandhe_container_supervisor::supervisor_log::{BoundedFailure, run_bounded_waiting};
-    match run_bounded_waiting(job, OPTIONS_IO_TIMEOUT) {
-        Ok(result) => result,
-        Err(BoundedFailure::Busy) => Err(TraitError::new(
-            fandhe_container_core::traits::ErrorCode::ResourceExhausted,
-            "container options file workers are busy",
-        )),
-        Err(BoundedFailure::Unfinished) => Err(TraitError::new(
-            fandhe_container_core::traits::ErrorCode::Timeout,
-            "container options file I/O did not finish within the deadline",
-        )),
-    }
+    fandhe_container_supervisor::supervisor_log::run_bounded_waiting(job, OPTIONS_IO_TIMEOUT)
+        .unwrap_or_else(|f| {
+            Err(super::store_open::bounded_failure(
+                f,
+                "container options file workers are busy",
+                "container options file I/O did not finish within the deadline",
+            ))
+        })
 }
 
 /// 起動オプション文書を書く前の整理と書き込み(`options_store::prepare_create`。SUP-12)を期限つきで行う。

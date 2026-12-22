@@ -3,6 +3,7 @@
 //! resize の転送・終了コードの写像を具体値で照合する。実 supervisor と実コンテナでの通しは #3762。
 
 use std::future::poll_fn;
+use std::io::Read as _;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::process::Command;

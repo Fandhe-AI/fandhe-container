@@ -722,7 +722,7 @@ pub enum LaunchStage {
     Watcher,
     /// blocking の作業の join が失敗した。
     Join,
-    /// stdio・pty を tokio の型へ移せなかった。
+    /// tty の橋渡しを用意できなかった、または stdio・pty を tokio の型へ移せなかった。
     StdioBridge,
 }
 

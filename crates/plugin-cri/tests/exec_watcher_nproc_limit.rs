@@ -1,9 +1,10 @@
-//! 終了を待つスレッドを作れない exec が、コマンドを動かさずに失敗することの結合試験（CRI-6・CRI-5・REPAIR-5・#5743）。
+//! 終了を待つスレッドや tty の橋渡しのスレッドを作れない exec が、コマンドを動かさずに失敗することの結合試験
+//! （CRI-6・CRI-5・REPAIR-5・#5743・#5752）。
 //!
 //! 公開 API（`SupervisorExecLauncher`・`ShimExecLauncher` の `launch`）を通す。bin を通す exec の成功には本物の
 //! supervisor と委譲 cgroup が要り、既定の CI の `tests/*.rs` では作れない。
 //! 上限を下げた後は fork できないので、helper の役は先に起動しておき、起動口がそれを渡す。helper の役は stdio を
-//! 受け取ると、本物と同じくコマンドを動かしてから `Started` を返す。コマンドは印のファイルを作る。
+//! 受け取ると、本物と同じくコマンドを動かしてから `Started`（tty なら `PtyMaster` も）を返す。コマンドは印のファイルを作る。
 
 #![cfg(target_os = "linux")]
 
@@ -14,12 +15,15 @@ mod reap;
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
+use std::fs::File;
+use std::future::poll_fn;
 use std::io::Read as _;
 use std::num::NonZeroU32;
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,34 +36,40 @@ use fandhe_container_core::traits::{
 use fandhe_container_cri::error::CriError;
 use fandhe_container_cri::shim_v2::exec::{PROCESS_TYPE_URL, parse_process_spec};
 use fandhe_container_cri::shim_v2::{Any, ExecId, TaskExecLauncher as _};
-use fandhe_container_cri::streaming::exec::{ExecLaunch, ExecStreamLauncher as _};
+use fandhe_container_cri::streaming::exec::{ExecLaunch, ExecSession, ExecStreamLauncher as _};
 use fandhe_container_plugin_cri::streaming::exec_launcher::{
     HelperCapabilities, HelperSpawner, SpawnedHelper, SupervisorExecLauncher, spawn_helper_command,
 };
 use fandhe_container_plugin_cri::task_exec::{CgroupExtinctionProbe, ShimExecLauncher};
 use fandhe_container_plugin_cri::telemetry::LineSink;
-use fandhe_container_supervisor::stream_exec::channel::{recv_stdio_handover, send_started};
+use fandhe_container_supervisor::stream_exec::channel::{
+    recv_stdio_handover, send_pty_master, send_started,
+};
 use fandhe_container_supervisor::stream_exec::helper::StreamExecArgs;
 use fandhe_container_supervisor::stream_exec::wire::StdioMask;
+use tokio::io::{AsyncRead as _, AsyncWrite as _, ReadBuf};
 
-/// 呼び出し元の役が通す経路（`streaming` / `shim`）。
+/// 呼び出し元の役が通す経路（`streaming` / `tty` / `shim`）。helper の役は `tty` のときだけ見る。
 const ROUTE_ENV: &str = "FANDHE_TEST_5743_ROUTE";
-/// 呼び出し元の役が上限を下げるなら `1`。
+/// 呼び出し元の役が上限を下げる時点（`launch` = 起動の前、`spawn` = helper を渡す時。ほかは下げない）。
 const LIMIT_ENV: &str = "FANDHE_TEST_5743_LIMIT";
 /// helper の役のコマンドが作る印のパス。
 const MARKER_ENV: &str = "FANDHE_TEST_5743_MARKER";
 
 const WAIT: Duration = Duration::from_secs(20);
 
+const WATCHER_ERROR: &str = "Unavailable: failed to start the exec watcher";
+
 /// 先に起動した helper の役を 1 回だけ渡す起動口。
 struct Prestarted(Mutex<Option<SpawnedHelper>>);
 
 impl HelperSpawner for Prestarted {
     fn spawn(&self, _args: &StreamExecArgs) -> Result<SpawnedHelper, CriError> {
+        limit_if_requested("spawn");
         Ok(self.0.lock().unwrap().take().expect("spawned once"))
     }
     fn capabilities(&self) -> HelperCapabilities {
-        HelperCapabilities::default()
+        HelperCapabilities { tty: true }
     }
 }
 
@@ -86,6 +96,13 @@ fn cri6_5743_helper_role() {
     assert!(ran.expect("run the command").success());
     let cgroup = ExecCgroupName::new("exec-4242-0").unwrap();
     send_started(&channel, &cgroup, until).expect("started");
+    let master = (std::env::var(ROUTE_ENV).as_deref() == Ok("tty")).then(|| {
+        let ptmx = File::options().read(true).write(true).open("/dev/ptmx");
+        ptmx.expect("open /dev/ptmx")
+    });
+    if let Some(master) = &master {
+        send_pty_master(&channel, master.as_fd(), until).expect("pty");
+    }
     // 呼び出し元が channel を閉じるか、この役を kill するまで待つ。
     channel.set_read_timeout(Some(WAIT)).unwrap();
     let _ = channel.read(&mut [0u8; 1]);
@@ -111,8 +128,8 @@ fn running_container(dir: &Path) -> (PathBuf, Arc<dyn StateStore>, Option<u64>) 
     (root, Arc::new(store), instance)
 }
 
-fn limit_if_requested() {
-    if std::env::var(LIMIT_ENV).as_deref() == Ok("1") {
+fn limit_if_requested(point: &str) {
+    if std::env::var(LIMIT_ENV).as_deref() == Ok(point) {
         nproc_limit::lower_own_nproc();
     }
 }
@@ -128,8 +145,27 @@ fn report<T>(result: Result<T, CriError>) {
     }
 }
 
+/// 端末へ 1 行書き、端末のエコーを読み返す（橋渡しの両方向が動くことの確かめ）。
+async fn echo_through(session: &mut ExecSession) -> String {
+    let (stdin, stdout) = (&mut session.stdin, &mut session.stdout);
+    let (stdin, stdout) = (stdin.as_mut().unwrap(), stdout.as_mut().unwrap());
+    let sent = poll_fn(|cx| Pin::new(&mut *stdin).poll_write(cx, b"ping\n")).await;
+    assert_eq!(sent.expect("write"), 5);
+    let mut got = String::new();
+    while !got.ends_with('\n') {
+        let mut bytes = [0u8; 64];
+        let mut buf = ReadBuf::new(&mut bytes);
+        let read = poll_fn(|cx| Pin::new(&mut *stdout).poll_read(cx, &mut buf)).await;
+        read.expect("read");
+        assert!(!buf.filled().is_empty(), "the pty closed: {got:?}");
+        got.push_str(std::str::from_utf8(buf.filled()).expect("utf-8"));
+    }
+    got
+}
+
 /// CRI の Exec・ExecSync の経路。
 fn launch_streaming(
+    tty: bool,
     root: PathBuf,
     store: Arc<dyn StateStore>,
     instance: Option<u64>,
@@ -145,19 +181,24 @@ fn launch_streaming(
         .unwrap();
     rt.block_on(async {
         // blocking 用のスレッドを先に 1 本作る（上限の下では `launch` の `spawn_blocking` がそれを使い回す）。
-        tokio::task::spawn_blocking(limit_if_requested)
+        tokio::task::spawn_blocking(|| limit_if_requested("launch"))
             .await
             .unwrap();
         let launch = launcher.launch(ExecLaunch {
             container_id: "c-5743".to_string(),
             cmd: vec!["/bin/true".to_string()],
-            tty: false,
-            stdin: false,
-            stdout: false,
+            tty,
+            stdin: tty,
+            stdout: tty,
             stderr: false,
             instance,
         });
-        report(tokio::time::timeout(WAIT, launch).await.expect("launch"));
+        let mut launched = tokio::time::timeout(WAIT, launch).await.expect("launch");
+        if let (true, Ok(session)) = (tty, &mut launched) {
+            let echo = tokio::time::timeout(WAIT, echo_through(session)).await;
+            println!("\nresult echo {:?}", echo.expect("echo"));
+        }
+        report(launched);
     });
     sink.wait_idle(WAIT);
     for line in std::fs::read_to_string(log).unwrap().lines() {
@@ -182,7 +223,7 @@ fn launch_shim(
         ContainerId::new("c-5743").unwrap(),
         ExecId::new("e1").unwrap(),
     );
-    limit_if_requested();
+    limit_if_requested("launch");
     report(launcher.launch(&id, &exec, &spec, instance));
     launcher.shutdown_all();
 }
@@ -196,15 +237,22 @@ fn cri6_5743_caller_role() {
     let scratch = scratch_root::ScratchDir::new("fandhe-cri-5743", Duration::from_secs(10));
     let marker = scratch.path().join("command-ran");
     let (root, store, instance) = running_container(scratch.path());
-    let mut helper =
-        spawn_helper_command(role_helper(&marker)).unwrap_or_else(|e| panic!("helper: {e:?}"));
+    let mut helper = spawn_helper_command(role_helper(&route, &marker))
+        .unwrap_or_else(|e| panic!("helper: {e:?}"));
     helper.diagnostics = None;
     let spawner = Arc::new(Prestarted(Mutex::new(Some(helper))));
     if route == "shim" {
         launch_shim(root, store, instance, Arc::clone(&spawner));
     } else {
         let log = scratch.path().join("log");
-        launch_streaming(root, store, instance, Arc::clone(&spawner), &log);
+        launch_streaming(
+            route == "tty",
+            root,
+            store,
+            instance,
+            Arc::clone(&spawner),
+            &log,
+        );
     }
     // 渡されなかった helper は channel を閉じて終わらせる。終わった後なら、印は後から増えない。
     let unused = spawner.0.lock().unwrap().take();
@@ -223,17 +271,16 @@ fn cri6_5743_caller_role() {
     println!("result command_ran={}", marker.exists());
 }
 
-fn role_helper(marker: &Path) -> Command {
+fn role_helper(route: &str, marker: &Path) -> Command {
     let mut cmd = role("cri6_5743_helper_role");
-    cmd.env_remove(ROUTE_ENV).env(MARKER_ENV, marker);
+    cmd.env(ROUTE_ENV, route).env(MARKER_ENV, marker);
     cmd
 }
 
 /// 呼び出し元の役を期限つきで動かし、`result ` の行を返す。
-fn run_caller(route: &str, limit: bool) -> Vec<String> {
+fn run_caller(route: &str, limit: &str) -> Vec<String> {
     let mut cmd = role("cri6_5743_caller_role");
-    cmd.env(ROUTE_ENV, route)
-        .env(LIMIT_ENV, if limit { "1" } else { "0" });
+    cmd.env(ROUTE_ENV, route).env(LIMIT_ENV, limit);
     let out = reap::output_within(&mut cmd, Duration::from_secs(60)).expect("run the role");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -250,23 +297,23 @@ fn run_caller(route: &str, limit: bool) -> Vec<String> {
 fn cri6_cri5_5743_exec_runs_the_command_without_a_limit() {
     for route in ["streaming", "shim"] {
         assert_eq!(
-            run_caller(route, false),
+            run_caller(route, "none"),
             ["launched", "helper_used=true", "command_ran=true"],
             "{route}"
         );
     }
 }
 
-/// 上限の下の exec が、helper を使わず、コマンドを動かさずに `UNAVAILABLE` を返すことを照合する。`logs` は経路が出すログ。
-fn assert_fails_before_the_command(test: &str, route: &str, logs: &[&str]) {
+/// 上限の下の exec が、helper を使わず、コマンドを動かさずに `error` を返すことを照合する。`logs` は経路が出すログ。
+fn assert_fails_before_the_command(test: &str, route: &str, error: &str, logs: &[&str]) {
     if nproc_limit::skip_if_exempt(test) {
         return;
     }
     nproc_limit::require_prlimit();
-    let mut want = vec!["Unavailable: failed to start the exec watcher"];
+    let mut want = vec![error];
     want.extend(logs);
     want.extend(["helper_used=false", "command_ran=false"]);
-    assert_eq!(run_caller(route, true), want);
+    assert_eq!(run_caller(route, "launch"), want);
 }
 
 /// CRI-6・REPAIR-5・#5743: 終了を待つスレッドを作れない CRI の Exec は、コマンドを動かさずに失敗する。
@@ -275,6 +322,7 @@ fn cri6_5743_streaming_exec_fails_before_the_command_at_the_process_limit() {
     assert_fails_before_the_command(
         "cri6_5743_streaming_exec_fails_before_the_command_at_the_process_limit",
         "streaming",
+        WATCHER_ERROR,
         &[r#"log {"event":"cri_exec_launch_failed","stage":"watcher","code":"UNAVAILABLE"}"#],
     );
 }
@@ -285,6 +333,34 @@ fn cri5_5743_shim_exec_fails_before_the_command_at_the_process_limit() {
     assert_fails_before_the_command(
         "cri5_5743_shim_exec_fails_before_the_command_at_the_process_limit",
         "shim",
+        WATCHER_ERROR,
         &[],
     );
+}
+
+/// CRI-6・REPAIR-5・#5752: tty の橋渡しのスレッドを作れない CRI の Exec は、コマンドを動かさずに失敗する。
+#[test]
+fn cri6_5752_tty_exec_fails_before_the_command_at_the_process_limit() {
+    assert_fails_before_the_command(
+        "cri6_5752_tty_exec_fails_before_the_command_at_the_process_limit",
+        "tty",
+        "Unavailable: failed to start the exec pty bridge",
+        &[r#"log {"event":"cri_exec_launch_failed","stage":"stdio_bridge","code":"UNAVAILABLE"}"#],
+    );
+}
+
+/// CRI-6・REPAIR-5・#5752: helper の起動の時点で上限に達しても、動き始めた tty の Exec は失敗せず、端末の入出力が通る。
+#[test]
+fn cri6_5752_tty_exec_needs_no_thread_after_the_helper_starts() {
+    if nproc_limit::skip_if_exempt("cri6_5752_tty_exec_needs_no_thread_after_the_helper_starts") {
+        return;
+    }
+    nproc_limit::require_prlimit();
+    let want = [
+        r#"echo "ping\r\n""#,
+        "launched",
+        "helper_used=true",
+        "command_ran=true",
+    ];
+    assert_eq!(run_caller("tty", "spawn"), want);
 }

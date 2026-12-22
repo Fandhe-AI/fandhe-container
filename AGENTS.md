@@ -28,6 +28,14 @@
   - 変えた挙動に試験が 1 本も無いものは、「テストとビヘイビア ID の対応」の行に当たるため P1 のまま（#2144 も観点ごとに P1 と書いた項目は下げていない）
   - 指摘しないこと: 上の 3 つに当たり、P1 のまま残すもののどれにも当たらない指摘を P1 以上とすること。P2 として `findings` に入れる
   - 代わりに守る仕組み: P1 のまま残す行・規定（最低限の試験・ID・構造化された戻り値・カウント・構造化エラー）、CI の `make doc`（`RUSTDOCFLAGS="-D warnings"`。守るのは rustdoc の警告だけで、Markdown のリンクは対象外のため上の P2 に含めない）。block-priorities（P0・P1）・ruleset `main-protection`・必須の検査は変えない
+- 上流から取り込んだスキル（`skills-lock.json` に `source` が `Fandhe-AI/` のリポジトリとして載っている `.agents/skills/` の取得物）では、次の 3 つを P2 とする。範囲の外は従来どおり各行の重さで指摘する（オーナー判断 2026-12-22・[#5745](https://github.com/Fandhe-AI/fandhe-container/pull/5745)。根拠と受容する残余は base の [vendored-skills-review](docs/design/vendored-skills-review.md)）
+  - 判断: 次の 3 つを P2 とする。どれも本リポでは直す先が無く、手で直しても日次の同期で上流の版に戻る
+    - 「テストとビヘイビア ID の対応」: 取得物の試験が本リポの差分に無いこと・ビヘイビア ID が無いこと
+    - 「構造化エラー」: 取得物のエラーが `code` / `message` の形でないこと
+    - 「日本語規約」: 取得物の出力の言語
+  - 今の重さのまま残すもの: 「セキュリティ」節の全行、データの消失、失敗を成功と報告すること、失敗を非ゼロの終了コードで返さないこと、失敗の理由を標準エラー出力に出さないこと、終わらない処理、確かめられる誤動作、`skills-lock.json` の更新を伴わない `.agents/skills/` の手編集、取得物以外のすべてのファイル
+  - 指摘しないこと: 上の 3 つだけを理由に P1 以上とすること。P2 として `findings` に入れる
+  - 代わりに守る仕組み: 今の重さのまま残す項目と、`findings` に P2 で残る記載。`Fandhe-AI/agent-cli-skills` のスクリプトの試験は同リポジトリの `dev/<スキル名>/tests/` に置き、同リポジトリの CI で実行する。block-priorities（P0・P1）・ruleset `main-protection`・必須の検査は変えない
 
 ## 優先度定義
 

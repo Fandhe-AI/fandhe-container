@@ -246,7 +246,8 @@ fn cri6_4233_seccomp_report_line_is_ignored() {
     let all = report_lines(CounterSnapshot {
         suppressed: 1,
         late: 1,
-        unrecorded: 1,
+        unrecorded: 2,
+        unrecorded_fork_again: 1,
         target_gone: 1,
         pid_unresolved: 1,
         respond_failed: 1,
@@ -254,7 +255,8 @@ fn cri6_4233_seccomp_report_line_is_ignored() {
         receive_failed: 1,
         ..CounterSnapshot::default()
     });
-    assert_eq!(all.len(), 8);
+    // `unrecorded` は副原因の有無で 2 行に分かれる（#5733）。
+    assert_eq!(all.len(), 9);
     for l in &all {
         assert_eq!(classify_str(l), Classified::Ignored, "{l}");
     }

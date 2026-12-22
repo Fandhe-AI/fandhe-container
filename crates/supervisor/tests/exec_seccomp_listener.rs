@@ -16,10 +16,19 @@
 //! (3) 詰まった記録先でも応答期限で `EPERM` が返ること（REPAIR-5）、(4) 応答者がいないとき `ENOSYS` で閉じ許可に倒れないこと
 //! を具体値で照合する。
 //!
+//! #5733: プロセス数の上限で記録できなかった件数が、fd 2 の集計行で副原因つきの別の行になることも照合する。
+//!
 //! fork は単一スレッドの呼び出し元を要求するため、libtest ではなく `harness = false` の単一スレッド `main` で動かす。
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
 
 #[cfg(not(all(
     target_os = "linux",
@@ -47,6 +56,7 @@ mod linux {
     use std::io::BufRead as _;
     use std::io::Write as _;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
@@ -68,11 +78,18 @@ mod linux {
     /// 子モードを選ぶ引数（`inherited_socket_does_not_count_as_a_leak` が自分自身を再実行するときに付ける）。
     const CHILD_FLAG: &str = "--inherited-socket-child";
 
+    /// `fork_again_is_reported_on_its_own_line` の子モードを選ぶ引数。
+    const FORK_AGAIN_CHILD_FLAG: &str = "--fork-again-child";
+
     pub fn run() {
         if std::env::args().any(|a| a == CHILD_FLAG) {
             // 子モード: stdin が継承した socket の状態で、受け渡しの試験だけを通す。
             real_listener_is_handed_over_and_verified();
             println!("exec_seccomp_listener: child ok");
+            return;
+        }
+        if std::env::args().any(|a| a == FORK_AGAIN_CHILD_FLAG) {
+            fork_again_child();
             return;
         }
         real_listener_is_handed_over_and_verified();
@@ -84,6 +101,7 @@ mod linux {
         each_denial_is_one_record();
         stuck_sink_is_answered_at_the_response_deadline();
         missing_responder_fails_closed();
+        fork_again_is_reported_on_its_own_line();
         inherited_socket_does_not_count_as_a_leak();
         println!("exec_seccomp_listener: all scenarios passed");
     }
@@ -235,17 +253,7 @@ mod linux {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn the child");
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("poll the child") {
-                break status;
-            }
-            if started.elapsed() > Duration::from_secs(60) {
-                crate::reap::reap_or_report(&mut child, crate::reap::reap_within());
-                panic!("the child did not finish within 60s");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let status = wait_child(&mut child);
         let mut out = String::new();
         let mut err = String::new();
         if let Some(mut o) = child.stdout.take() {
@@ -442,6 +450,127 @@ mod linux {
         assert_eq!(outcome.seccomp_audit.responder, ExecResponderState::Served);
         assert_eq!(outcome.seccomp_audit.counts.unrecorded, 1);
         assert_eq!(outcome.seccomp_audit.counts.recorded, 0);
+    }
+
+    /// 1 件目は副原因なしで失敗し、2 件目は自プロセスの上限を下げてから本番の記録先へ渡す記録先。
+    struct LimitedOnSecond<S> {
+        inner: S,
+        called: AtomicBool,
+    }
+
+    impl<S: AuditSink> AuditSink for LimitedOnSecond<S> {
+        fn record(&self, _record: &AuditRecord) -> Result<(), TraitError> {
+            Err(TraitError::new(ErrorCode::Internal, "unexpected record"))
+        }
+        fn record_until(&self, record: &AuditRecord, deadline: Instant) -> Result<(), TraitError> {
+            if !self.called.swap(true, Ordering::SeqCst) {
+                return Err(TraitError::new(ErrorCode::Internal, "not persisted"));
+            }
+            super::nproc_limit::lower_own_nproc();
+            self.inner.record_until(record, deadline)
+        }
+    }
+
+    /// 子モード: 2 回の拒否を [`LimitedOnSecond`] で受け、集計を stdout に、集計行を fd 2（親の socket）に出す。
+    fn fork_again_child() {
+        let dir = private_dir();
+        let sink = LimitedOnSecond {
+            inner: default_audit_sink(Some(dir.clone())).expect("production audit sink"),
+            called: AtomicBool::new(false),
+        };
+        // 上限を下げる `prlimit` の起動も応答期限に含まれるため、期限は最大にする。
+        let config = NotifyConfig::default()
+            .with_response_deadline(Duration::from_secs(5))
+            .unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        let baseline = baseline_sockets();
+        let outcome = run_in_worker_with_user_notif_for_test(
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            || Ok(()),
+            &sink,
+            None,
+            config,
+            UserNotifTestMode::Respond,
+            |sender| probe_in_worker(sender, &writer, 2, &baseline),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let outcome = outcome.unwrap_or_else(|e| panic!("{:?} {}", e.code(), e.message()));
+        let (_, errnos, _) = read_probe(reader);
+        assert_eq!(errnos, vec![1, 1], "EPERM");
+        let c = outcome.seccomp_audit.counts;
+        println!(
+            "recorded={} unrecorded={} fork_again={}",
+            c.recorded, c.unrecorded, c.unrecorded_fork_again
+        );
+    }
+
+    /// SEC-4・SUP-6・REPAIR-4・REPAIR-12・#5733: プロセス数の上限で記録できなかった件数は、ほかの原因の件数と別の、
+    /// 副原因つきの行として fd 2 に届く。上限は自プロセスにしか掛けられないため、自分自身を子として再実行する。
+    fn fork_again_is_reported_on_its_own_line() {
+        use std::io::Read as _;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+
+        super::nproc_limit::require_prlimit();
+        let (mut fd2, given) = UnixStream::pair().expect("socketpair");
+        let mut child = Command::new(std::env::current_exe().expect("current exe"))
+            .arg(FORK_AGAIN_CHILD_FLAG)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(OwnedFd::from(given)))
+            .spawn()
+            .expect("spawn the child");
+        let status = wait_child(&mut child);
+        let mut out = String::new();
+        if let Some(mut o) = child.stdout.take() {
+            o.read_to_string(&mut out).expect("read the child stdout");
+        }
+        let mut err = String::new();
+        fd2.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("bound the read");
+        fd2.read_to_string(&mut err).expect("read the child fd 2");
+        assert!(status.success(), "status={status:?} stdout={out} fd2={err}");
+        if out
+            == "recorded=1 unrecorded=1 fork_again=0
+" && super::nproc_limit::skip_if_exempt("fork_again of the exec responder")
+        {
+            return;
+        }
+        assert_eq!(
+            out,
+            "recorded=0 unrecorded=2 fork_again=1
+",
+            "fd2={err}"
+        );
+        let lines: Vec<&str> = err
+            .lines()
+            .filter(|l| l.contains("seccomp_audit_unrecorded"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                r#"{"component":"supervisor","event":"seccomp_audit_unrecorded","count":1}"#,
+                r#"{"component":"supervisor","event":"seccomp_audit_unrecorded","count":1,"primary":"isolation_fork_again"}"#,
+            ],
+            "{err}"
+        );
+        println!("exec_seccomp_listener: fork_again reached fd 2 on its own line");
+    }
+
+    /// 再実行した子を 60 秒まで待つ。超えたら回収して失敗させる（REPAIR-5）。
+    fn wait_child(child: &mut std::process::Child) -> std::process::ExitStatus {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().expect("poll the child") {
+                return status;
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                crate::reap::reap_or_report(child, crate::reap::reap_within());
+                panic!("the child did not finish within 60s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// 応答者がいない（ACK の直後に listener を閉じる）とき、拒否された syscall は `ENOSYS`（38）で戻る。許可（成功）にも

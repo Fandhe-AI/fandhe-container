@@ -16,7 +16,7 @@
 //!   `ALREADY_EXISTS` で拒否する。回収手順は `docs/design/stack-up-wiring.md`）。`config.json` と `env/` は作り直す
 //!   （`delete` は bundle ディレクトリを消さないため、前回の後は `config.json` が残っている）。
 //! - `env/`（資格情報を含みうる）の寿命は `create` の終わりまで。[`EnvDirGuard`] が消し、`up` が SIGKILL されて残った分は
-//!   次の `up` の [`write_bundle`] が消す。
+//!   `delete` が [`remove_env_after_delete`] で消す。
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ use fandhe_container_core::oci_runtime::parse_config_bytes;
 use fandhe_container_core::traits::ErrorCode;
 use fandhe_container_oci::error::OciErrorCode;
 use fandhe_container_oci::layer::extract::ExtractRoot;
+use fandhe_container_stack::cli::up::ProjectName;
 
 use super::super::stop_delete::warn_up_env_removal;
 use super::prepare::{Prepared, env_file_name};
@@ -304,6 +305,40 @@ impl Drop for EnvDirGuard {
     }
 }
 
+/// `delete` の成功後に、ガードが走らず（`up` の SIGKILL 等）残った `env/` を消す（STACK-8・SEC-1）。
+///
+/// - 対象: `up` の ID（`<project>.<service>`）で `env/` が残っているときだけ。ほかは何も作らずに成功
+/// - エラー: 同じプロジェクトの `up` が実行中なら、使用中の `env/` を消さないよう `FAILED_PRECONDITION`
+/// - 期限: [`bounded_io`] で待つ（REPAIR-5）。作業スレッドを作れないときも panic せず、期限切れと同じ `TIMEOUT`
+///   （共有の `BoundedFailure::Unfinished` が両者を区別しないため）
+pub(in crate::commands) fn remove_env_after_delete(
+    state_root: &Path,
+    id: &str,
+) -> Result<(), CliError> {
+    let (root, id) = (state_root.to_path_buf(), id.to_owned());
+    bounded_io(ENV_CLEANUP_TIMEOUT, move || remove_leftover_env(&root, &id))
+}
+
+/// [`remove_env_after_delete`] の本体（ブロックしうる）。
+fn remove_leftover_env(state_root: &Path, id: &str) -> Result<(), CliError> {
+    let Some(project) = id
+        .split_once('.')
+        .and_then(|(p, _)| ProjectName::new(p).ok())
+    else {
+        return Ok(());
+    };
+    // 種別が違う（symlink 等）ときも残骸として消す側へ進む。
+    let absent = match open_bundle(state_root, id)? {
+        Some(dir) => matches!(dir.child_dir_exists(ENV_DIR), Ok(false)),
+        None => true,
+    };
+    if absent {
+        return Ok(());
+    }
+    let _lock = ProjectLock::acquire(state_root, project.as_str())?;
+    remove_env_dir(state_root, id)
+}
+
 /// `state_root` 配下に `p` の bundle を用意する。`state_root` は開いた状態ストアの正規パス。
 pub(super) fn write_bundle(state_root: &Path, p: &Prepared) -> Result<BundlePaths, CliError> {
     // 書く前に core の検証へ通す（手組みの誤りを fail-closed にする）。
@@ -410,7 +445,7 @@ mod tests {
     }
 
     use super::*;
-    use fandhe_container_stack::cli::up::{ProjectName, ServiceContainerId};
+    use fandhe_container_stack::cli::up::ServiceContainerId;
     use fandhe_container_stack::schema::Service;
 
     fn prepared(args: &[&str], env: &[&str], cwd: &str, env_files: Vec<Vec<u8>>) -> Prepared {
@@ -593,6 +628,28 @@ mod tests {
         assert!(other.join("0.env").exists());
     }
 
+    /// STACK-8・SEC-1: `delete` 後の削除は、プロジェクトのロックが取れたときだけ `env/` を消す。残骸が無い ID と
+    /// `up` の形でない ID では `.stack` もロックファイルも作らない。
+    #[test]
+    fn stack8_sec1_4787_env_removal_after_delete_needs_the_project_lock() {
+        let s = Scratch::new("delete-env");
+        for id in ["shop.web", "c1", "Shop.web"] {
+            remove_env_after_delete(&s.0, id).expect("nothing to do");
+        }
+        assert!(!s.0.join(".stack").exists());
+
+        let env = leftover_env(&s.0, "shop.web");
+        // `ProjectLock` は並行する試験の置き去りの作業があると drop で解放されないため、素のファイルで持つ。
+        let lock = std::fs::File::create(s.0.join(".stack/up-shop.lock")).expect("lock file");
+        lock.try_lock().expect("lock");
+        let e = remove_env_after_delete(&s.0, "shop.web").expect_err("up is running");
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+        assert!(env.join("0.env").exists());
+        drop(lock);
+        remove_env_after_delete(&s.0, "shop.web").expect("removed");
+        assert!(!env.exists());
+    }
+
     /// SEC-1: `env/`（とその中・途中のディレクトリ）が symlink に差し替えられていても、bundle の外は消さない。
     #[test]
     fn sec1_4787_env_removal_does_not_follow_symlinks() {
@@ -606,7 +663,7 @@ mod tests {
         let env = leftover_env(&s.0, "shop.web");
         std::fs::remove_dir_all(&env).expect("rm");
         symlink(&outside.0, &env).expect("symlink");
-        remove_env_dir(&s.0, "shop.web").expect("removed");
+        remove_env_after_delete(&s.0, "shop.web").expect("removed");
         assert!(env.symlink_metadata().is_err());
 
         // env/ の中の symlink: リンクだけが消える。
@@ -619,7 +676,7 @@ mod tests {
         let target = outside.0.join(ENV_DIR);
         std::fs::create_dir(&target).expect("outside env");
         symlink(&outside.0, s.0.join(".stack/bundles/shop.db")).expect("symlink");
-        let e = remove_env_dir(&s.0, "shop.db").expect_err("refused");
+        let e = remove_env_after_delete(&s.0, "shop.db").expect_err("refused");
         assert_eq!(e.code(), ErrorCode::FailedPrecondition);
         assert!(target.exists());
         assert_eq!(std::fs::read_to_string(&keep).expect("kept"), "keep");

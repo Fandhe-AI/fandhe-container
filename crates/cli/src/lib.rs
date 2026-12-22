@@ -94,6 +94,16 @@ pub mod console_ctrl_test {
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
+// 試験の子プロセスを期限つきで待つ共有部品（REPAIR-5）。試験専用で製品・rlib に影響しない。
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
+// プロセス数の上限を下げる共有部品（#4930・REPAIR-12）。試験専用で製品・rlib に影響しない。
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
+
 // pid だけの名前の一時ディレクトリを残骸に強くする共有部品（oci の結合試験の補助を取り込む。
 // REPAIR-12・#3375）。試験専用で製品・rlib に影響しない。
 #[cfg(test)]

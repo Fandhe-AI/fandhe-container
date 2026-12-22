@@ -46,6 +46,15 @@ mod provision;
 #[cfg(target_os = "linux")]
 mod run;
 
+#[cfg(target_os = "linux")]
+pub(super) use bundle::remove_env_after_delete;
+
+/// `up` は Linux だけなので、残骸も無い。
+#[cfg(not(target_os = "linux"))]
+pub(super) fn remove_env_after_delete(_: &std::path::Path, _: &str) -> Result<(), CliError> {
+    Ok(())
+}
+
 /// 非 Linux の拒否文言（plugin 経路は未結線。fail-closed）。
 #[cfg(not(target_os = "linux"))]
 const MSG_UNSUPPORTED_OS: &str = "up is not supported on this platform yet";

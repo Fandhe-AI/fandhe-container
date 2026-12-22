@@ -415,6 +415,7 @@ pub(super) fn run_delete(global: &GlobalArgs, args: &DeleteArgs) -> CliExit {
             remove_container_options(rt.store.as_ref(), &req);
             remove_etc_files_after_delete(rt.store.as_ref(), &req);
             remove_pasta_leftovers_after_delete(rt.store.as_ref(), &req);
+            remove_up_env_after_delete(rt.store.as_ref(), &req);
             CliExit::Success
         }
         Err(e) => CliExit::Runtime(e),
@@ -893,7 +894,6 @@ fn remove_pasta_leftovers_after_delete(store: &dyn StateStore, req: &DeleteReque
 }
 
 /// `up` の bundle の `env/` の削除失敗の警告(stderr に 1 行の JSON。ERR-1)。パス・errno・ID は含めない。
-#[cfg(target_os = "linux")]
 fn up_env_removal_warning(code: ErrorCode) -> String {
     code_message_warning(
         EVT_UP_ENV_REMOVAL,
@@ -903,13 +903,28 @@ fn up_env_removal_warning(code: ErrorCode) -> String {
 }
 
 /// [`up_env_removal_warning`] を期限つきで stderr に出す。呼び出し元の結果は変えない。
-#[cfg(target_os = "linux")]
 pub(super) fn warn_up_env_removal(code: ErrorCode) {
     emit_warning_bounded(
         up_env_removal_warning(code),
         write_warning_to_stderr,
         WARNING_WRITE_TIMEOUT,
     );
+}
+
+/// core の `delete` が成功した後に、中断された `up` が残した env ファイル(資格情報を含みうる)を消す(STACK-8・SEC-1)。
+///
+/// 対象・排他・期限は `up::remove_env_after_delete` の doc。失敗しても delete の結果は変えず警告を 1 行だけ出す。
+/// 警告の書き出しもスレッドを使うため、スレッドを作れない状態が続くと警告は失われる([`emit_warning_bounded`])。
+fn remove_up_env_after_delete(store: &dyn StateStore, req: &DeleteRequest) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Some(root) = store.host_state_root() else {
+        return;
+    };
+    if let Err(e) = super::up::remove_env_after_delete(root, req.id().as_str()) {
+        warn_up_env_removal(e.code());
+    }
 }
 
 /// ID 単位のロック(`create` が起動オプション文書の書き込みで取るものと同じ `@container-options/@locks/<id>`)を
@@ -1065,7 +1080,6 @@ const EVT_CONTAINER_LOG_REMOVAL: LogEvent = warn_event("container_log_removal_fa
 const EVT_OPTIONS_REMOVAL: LogEvent = warn_event("container_options_removal_failed");
 const EVT_ETC_FILES_REMOVAL: LogEvent = warn_event("etc_files_removal_failed");
 const EVT_PASTA_REMOVAL: LogEvent = warn_event("pasta_run_dir_removal_failed");
-#[cfg(target_os = "linux")]
 const EVT_UP_ENV_REMOVAL: LogEvent = warn_event("up_env_removal_failed");
 
 /// 警告行（level `warn`）を LF 終端の文字列で組む。符号化に失敗したら空文字列（出さない。delete の成功は変えない）。
@@ -1391,7 +1405,6 @@ mod tests {
                 "pasta_run_dir_removal_failed",
                 pasta_removal_warning(ErrorCode::Internal),
             ),
-            #[cfg(target_os = "linux")]
             (
                 "up_env_removal_failed",
                 up_env_removal_warning(ErrorCode::Internal),
@@ -1726,6 +1739,41 @@ mod tests {
         fn do_create(base: &TmpDir, store: &FileStateStore, rec: &OpRecorder, name: &str) {
             let req = CreateRequest::new(id(name), make_bundle(base)).expect("req");
             create(store, rec, &req).expect("create");
+        }
+
+        /// STACK-8・ERR-1（#4787）: スレッドを作れなくても、`env/` の後始末は panic せずに失敗を返す（delete は成功のまま）。
+        ///
+        /// 上限はプロセス全体に効くため、自分自身を子として起動し直して下げる。
+        #[test]
+        fn stack8_err1_4787_env_removal_does_not_panic_without_threads() {
+            const CHILD: &str = "FANDHE_TEST_4787_NO_THREADS_CHILD";
+            const NAME: &str = "commands::stop_delete::tests::linux::stack8_err1_4787_env_removal_does_not_panic_without_threads";
+            if std::env::var_os(CHILD).is_some() {
+                let base = TmpDir::new("no-threads");
+                let store = store(&base);
+                let env = state_root(&base).join(".stack/bundles/shop.web/env");
+                std::fs::create_dir_all(&env).expect("env");
+                crate::nproc_limit::lower_own_nproc();
+                remove_up_env_after_delete(&store, &DeleteRequest::new(id("shop.web")));
+                let e =
+                    crate::commands::up::remove_env_after_delete(&state_root(&base), "shop.web")
+                        .expect_err("no worker thread");
+                assert_eq!(e.code(), ErrorCode::Timeout);
+                assert!(env.exists());
+                return;
+            }
+            if crate::nproc_limit::skip_if_exempt(NAME) {
+                return;
+            }
+            crate::nproc_limit::require_prlimit();
+            let mut cmd = std::process::Command::new(std::env::current_exe().expect("exe"));
+            cmd.args(["--exact", NAME, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1");
+            let out = crate::reap::output_within(&mut cmd, Duration::from_secs(60)).expect("child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
         }
 
         struct FakeProcess;

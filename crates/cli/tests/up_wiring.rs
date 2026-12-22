@@ -578,3 +578,52 @@ fn stack8_sec1_4787_real_create_receives_env_and_env_dir_is_gone() {
     );
     assert!(bundle.join("env").symlink_metadata().is_err());
 }
+
+/// STACK-8・SEC-1・ERR-1: 中断された `up` が残した `env/` は、そのコンテナの `delete` が消す。同じプロジェクトの `up` が
+/// ロックを持つ間は消さず、delete は成功のまま警告を 1 行出す。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_4787_delete_removes_env_left_by_an_interrupted_up() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        ContainerId, ContainerStatus, CreateStateRequest, StateStore as _,
+    };
+    let d = Dirs::new("delete-env");
+    let store = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("store");
+    let env_of = |id: &str| d.state.join(".stack/bundles").join(id).join("env");
+    for id in ["shop.web", "shop.db"] {
+        let status = ContainerStatus::stopped(ContainerId::new(id).expect("id"), Some(0));
+        let req = CreateStateRequest::new(status, d.base.join("bundle")).expect("request");
+        store.create(&req).expect("record");
+        std::fs::create_dir_all(env_of(id)).expect("env");
+        std::fs::write(env_of(id).join("0.env"), "TOKEN=s3cr3t\n").expect("0.env");
+    }
+    let delete = |id: &str| {
+        let out = output_bounded(
+            Command::new(env!("CARGO_BIN_EXE_fandhe-container"))
+                .arg("--root")
+                .arg(&d.state)
+                .args(["delete", id]),
+        );
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    assert_eq!(delete("shop.web"), (Some(0), String::new()));
+    assert!(!env_of("shop.web").exists());
+    assert!(env_of("shop.db").join("0.env").exists());
+
+    let lock = std::fs::File::open(d.state.join(".stack/up-shop.lock")).expect("lock file");
+    lock.try_lock().expect("lock");
+    assert_eq!(
+        delete("shop.db"),
+        (
+            Some(0),
+            "{\"level\":\"warn\",\"event\":\"up_env_removal_failed\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"service env files removal failed; leftover files may remain\"}\n".to_owned()
+        )
+    );
+    assert!(env_of("shop.db").join("0.env").exists());
+}

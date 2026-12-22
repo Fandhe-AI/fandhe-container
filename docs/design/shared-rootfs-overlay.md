@@ -206,7 +206,8 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   子の回収を確認できずに戻ったときは、SIGKILL を送った子が残る間にロックが外れる（start と同じ。組み終えた overlay は使用中の検査が見つける）
 - **再 launch がロックを取れないとき**: 最大 1 秒待ち（create・delete・tmpfiles の走査が短く終わればやり過ごす）、取れなければ launch せずに
   再 launch の失敗として終わる。再 launch の失敗は再試行されないので、同じ bundle を別の ID で start している間や、
-  `/tmp` に置いた大きい bundle を tmpfiles が 1 秒を超えて走査している間に終了したコンテナは再起動しない
+  `/tmp` に置いた大きい bundle を tmpfiles が 1 秒を超えて走査している間に終了したコンテナは再起動しない。
+  このとき supervisor の構造化ログの `restart_failed` の行に `"primary":"bundle_lock_busy"` が付く。ほかの `FAILED_PRECONDITION` の失敗には付かない
 - **残る隙間**: 終了の記録（Stopped）から再起動の記録（Running）までの間に来た delete は、ロックが空いていれば層を消せる。再 launch の前なら
   層が無いか別の実体なので launch が失敗する。後なら、新しい init が cgroup に居る間は delete が層を消す前に拒まれ、
   すでに終わっていれば層は消えて再起動の記録が失敗する。どちらも動いたまま残らない

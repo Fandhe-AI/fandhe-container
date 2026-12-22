@@ -8,6 +8,10 @@
 
 #![cfg(target_os = "linux")]
 
+// 子プロセスを期限つきで待ち、超えたら kill して回収する共有部品（REPAIR-5・#3410）。
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
 // 一時領域の親を tmpfiles の flock 走査から守る共有部品（#3026・CORE-5・REPAIR-12）。
 #[cfg(target_os = "linux")]
 #[path = "../../core/tests/support/scratch_root.rs"]
@@ -1181,6 +1185,85 @@ fn sup3_oci2_5468_overlay_relaunch_holds_bundle_lock() {
     assert_eq!(err.code(), ErrorCode::Internal);
     assert_eq!(take(), [true]);
     drop(try_lock_bundle(&bundle).expect("released after a failed relaunch"));
+}
+
+/// 再 launch の失敗のさせ方を子プロセスへ渡す環境変数（値は `lock` か `launch`）。
+const ENV_RELAUNCH_FAILURE: &str = "FANDHE_TEST_5726_RELAUNCH_FAILURE";
+
+/// SUP-3・REPAIR-4（#5726）: 再 launch がロック待ちで失敗したとき、`restart_failed` の行だけで、ほかの
+/// `FAILED_PRECONDITION` の失敗と見分けられる。
+/// stderr の行を照合するため、自分自身を子プロセスとして起動し、監視の本体を子の中で動かす。
+#[test]
+fn sup3_repair4_5726_restart_failed_line_tells_lock_wait() {
+    if let Ok(failure) = std::env::var(ENV_RELAUNCH_FAILURE) {
+        return relaunch_failure_child(&failure);
+    }
+    let restart_failed_lines = |failure: &str| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "sup3_repair4_5726_restart_failed_line_tells_lock_wait",
+            "--test-threads=1",
+            "--no-capture",
+        ])
+        .env(ENV_RELAUNCH_FAILURE, failure);
+        // 期限を超えたら子を kill・回収して失敗させる（REPAIR-5）。
+        let out = reap::output_within(&mut cmd, reap::reap_within()).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{failure}: {stderr}");
+        stderr
+            .lines()
+            .filter(|l| l.contains("\"restart_failed\""))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        restart_failed_lines("lock"),
+        [
+            r#"{"component":"supervisor","event":"restart_failed","code":"FAILED_PRECONDITION","primary":"bundle_lock_busy"}"#
+        ]
+    );
+    assert_eq!(
+        restart_failed_lines("launch"),
+        [r#"{"component":"supervisor","event":"restart_failed","code":"FAILED_PRECONDITION"}"#]
+    );
+}
+
+/// 上の試験の子。overlay のコンテナを start し、`lock` なら bundle のロックを他が持つ間に、`launch` なら launcher が
+/// 拒む間に、再 launch を失敗させる。
+fn relaunch_failure_child(failure: &str) {
+    let env = Env::new(&format!("relaunch-log-{failure}"));
+    for dir in ["bundle/ov/upper", "bundle/ov/work", "lower"] {
+        std::fs::create_dir_all(env.base.join(dir)).unwrap();
+    }
+    let bundle = env.base.join("bundle");
+    let record =
+        RootfsOverlayRecord::new(env.base.join("lower"), "ov/upper".into(), "ov/work".into())
+            .unwrap();
+    let req = CreateStateRequest::new(ContainerStatus::created(cid(&env.id), None), bundle.clone())
+        .unwrap()
+        .with_rootfs_overlay(record);
+    env.store.create(&req).unwrap();
+    let calls = new_calls();
+    let mut launcher = FakeLauncher::new(&calls);
+    launcher.wait_mode = WaitMode::ExitedOk;
+    launcher.reject_from = (failure == "launch").then_some(2);
+    let (d, l) = deps(&calls, launcher);
+    let running =
+        start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new()).expect("started");
+    let _held = (failure == "lock").then(|| try_lock_bundle(&bundle).expect("free after start"));
+    let code = run_supervised(
+        env.store.clone(),
+        cid(&env.id),
+        running,
+        RestartPolicy::Always,
+        &short_timeouts(),
+        &StopToken::new(),
+    );
+    assert_eq!(code, exit_code_for(ErrorCode::FailedPrecondition).get());
+    assert_eq!(l.launches(), if failure == "lock" { 1 } else { 2 });
+    let flushed = fandhe_container_supervisor::stderr_sink::flush_stderr(Duration::from_secs(5));
+    assert!(flushed.is_delivered(), "{flushed:?}");
 }
 
 /// 書き込みが戻らない書き手。

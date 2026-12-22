@@ -44,7 +44,7 @@ use super::network_mode::{EffectiveNetwork, LaunchNetworkMode};
 use super::rootfs_overlay_pin::RootfsOverlayPins;
 use super::sysfs_mount::SysfsMountSpec;
 use super::working_dir::ContainerWorkingDir;
-use crate::traits::{CgroupPlacement, ContainerId, ErrorCode, Signal, TraitError};
+use crate::traits::{CgroupPlacement, ContainerId, ErrorCode, ErrorDetail, Signal, TraitError};
 
 /// [`StartTimeouts`] の各上限が取れる最大値（無期限相当の値を型で拒否する。REPAIR-5）。
 ///
@@ -630,7 +630,7 @@ impl LaunchSpec {
     /// - 前提: supervisor の再 launch が launch の前に呼び、launch と失敗時の後始末から戻るまで戻り値を保持する
     /// - 対象: overlay の仕様だけ。並んだ組み立てが upper を共有するのを防ぐ。ほかの仕様では何も取らない
     /// - 待ち: ほかの保持者（create・delete・tmpfiles の走査）が短ければやり過ごすため、`wait` と 1 秒（`RELAUNCH_LOCK_WAIT`）の短い方まで
-    /// - エラー: 待っても取れなければ `FailedPrecondition`（launch しない。fail-closed）
+    /// - エラー: 待っても取れなければ、副原因 [`ErrorDetail::BundleLockBusy`] を付けた `FailedPrecondition`（launch しない。fail-closed）
     pub fn lock_for_relaunch(&self, wait: Duration) -> Result<RelaunchLock, TraitError> {
         let Some(pins) = self.rootfs_overlay() else {
             return Ok(RelaunchLock { _bundle: None });
@@ -639,14 +639,15 @@ impl LaunchSpec {
         let limit = wait.min(RELAUNCH_LOCK_WAIT);
         loop {
             match pins.lock_bundle() {
-                Err(e)
-                    if e.code() == ErrorCode::FailedPrecondition && started.elapsed() < limit =>
-                {
+                Ok(l) => return Ok(RelaunchLock { _bundle: Some(l) }),
+                // `lock_bundle` の `FailedPrecondition` は、ほかの保持者が居るときだけ返る。
+                Err(e) if e.code() == ErrorCode::FailedPrecondition => {
+                    if started.elapsed() >= limit {
+                        return Err(e.with_detail(ErrorDetail::BundleLockBusy));
+                    }
                     std::thread::sleep(RELAUNCH_LOCK_POLL);
                 }
-                other => {
-                    return other.map(|l| RelaunchLock { _bundle: Some(l) });
-                }
+                Err(e) => return Err(e),
             }
         }
     }

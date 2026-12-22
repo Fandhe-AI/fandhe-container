@@ -366,6 +366,15 @@ pub(crate) fn log_event(event: &'static str, code: Option<ErrorCode>) {
     let _ = crate::stderr_sink::stderr().emit(event_line(event, code, None).into_bytes());
 }
 
+/// 再 launch の失敗の 1 行（`restart_failed`）を出す（SUP-3・REPAIR-4）。
+///
+/// `"primary"` は副原因があるときだけ出る。`bundle_lock_busy` は、overlay の rootfs の再 launch が bundle の所有ロックを
+/// 待っても取れず、launch せずに終わったこと（`LaunchSpec::lock_for_relaunch`）。
+fn log_relaunch_failed(error: &TraitError) {
+    let line = event_line("restart_failed", Some(error.code()), error.detail());
+    let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+}
+
 /// [`log_event`] の 1 行。副原因 `detail`（固定トークン。#4702）があるときだけ `"primary"` を足す。
 fn event_line(
     event: &'static str,
@@ -2401,7 +2410,7 @@ fn supervise_running(
             explicit_stop_pending,
             ..
         }) => {
-            log_event("restart_failed", Some(error.code()));
+            log_relaunch_failed(&error);
             let (disposed, kill_ok) = kill_after_dispose(
                 dispose(None, Some(&late), timeouts),
                 kill_all_on_init_exit,

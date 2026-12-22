@@ -207,13 +207,17 @@ pub struct TraitError {
 pub enum ErrorDetail {
     /// 監査の主経路を隔離する子の fork が `EAGAIN` で失敗した（多くはプロセス数の上限。`isolation_fork_again`）。
     IsolationForkAgain,
+    /// restart の再 launch が、待っても bundle の所有ロックを取れなかった（ほかの start・create・delete などが保持。
+    /// `bundle_lock_busy`。SUP-3・OCI-2）。
+    BundleLockBusy,
 }
 
 impl ErrorDetail {
-    /// 構造化ログへ出す固定トークン（監査の失敗種別 `AuditWriteErrorKind` の名前と同じ綴り）。
+    /// 構造化ログへ出す固定トークン（監査の副原因は、失敗種別 `AuditWriteErrorKind` の名前と同じ綴り）。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::IsolationForkAgain => "isolation_fork_again",
+            Self::BundleLockBusy => "bundle_lock_busy",
         }
     }
 }

@@ -2558,9 +2558,11 @@ mod linux {
     /// - 呼び出し元: core の `claim_start` と `build_launcher` の pid の TARGET の解決（#4819）。どちらも start の作業スレッドで呼び、
     ///   結果を捨てる
     /// - 拒否だけでなく、pod の namespace・pin 済み netns への参加の受理も届く。受理の後は launch へ進むため、成功経路でも書く
-    /// - `stderr_sink` は最初の行で常駐スレッドを作る。作れなければ作業スレッドが直接書き、待ちは入口の期限で打ち切られる（#4930）
+    /// - `stderr_sink` は最初の行で常駐スレッドを作り、手順 8 の単一スレッドの検査を落とす。そのため行は遅延バッファへ積み、
+    ///   報告の後の flush が出す（CORE-1・#5735）
     struct ObservedRejectionSink {
         inner: Arc<dyn AuditSink>,
+        logs: Arc<crate::pasta_attach::PastaLogBuffer>,
     }
 
     impl ObservedRejectionSink {
@@ -2576,20 +2578,23 @@ mod linux {
             result
         }
 
-        /// 本番の `log`（[`event_line`] を supervisor のログへ待たずに入れる）。
+        /// 本番の `log`（[`event_line`] を遅延バッファの監査の枠へ積む）。
         fn log_rejection(
+            &self,
             event: &'static str,
             code: Option<ErrorCode>,
             detail: Option<ErrorDetail>,
         ) {
-            let line = event_line(event, code, detail);
-            let _ = crate::stderr_sink::stderr().emit_or_write(line.into_bytes());
+            self.logs
+                .push_audit_failure(event_line(event, code, detail));
         }
     }
 
     impl AuditSink for ObservedRejectionSink {
         fn record(&self, record: &AuditRecord) -> Result<(), TraitError> {
-            Self::observe(self.inner.record(record), Self::log_rejection)
+            Self::observe(self.inner.record(record), |e, c, d| {
+                self.log_rejection(e, c, d)
+            })
         }
 
         fn record_until(
@@ -2597,10 +2602,9 @@ mod linux {
             record: &AuditRecord,
             deadline: std::time::Instant,
         ) -> Result<(), TraitError> {
-            Self::observe(
-                self.inner.record_until(record, deadline),
-                Self::log_rejection,
-            )
+            Self::observe(self.inner.record_until(record, deadline), |e, c, d| {
+                self.log_rejection(e, c, d)
+            })
         }
     }
 
@@ -3014,7 +3018,10 @@ mod linux {
         /// 固定語彙の構造化ログへ残す（`ObservedRejectionSink`）。回復用の launcher（launch も検証もしない）には渡さない。
         #[must_use]
         pub fn with_rejection_audit_sink(mut self, sink: Arc<dyn AuditSink>) -> Self {
-            self.rejection_audit = Some(Arc::new(ObservedRejectionSink { inner: sink }));
+            self.rejection_audit = Some(Arc::new(ObservedRejectionSink {
+                inner: sink,
+                logs: Arc::clone(&self.pasta_logs),
+            }));
             self
         }
 
@@ -3565,6 +3572,7 @@ mod linux {
                     // 従来の sink へ縮退し、記録の失敗でも拒否は変わらない（fail-closed。SEC-4・#4819）。
                     let fallback: Arc<dyn AuditSink> = Arc::new(ObservedRejectionSink {
                         inner: Arc::clone(audit),
+                        logs: Arc::clone(&self.pasta_logs),
                     });
                     let audit = self.rejection_audit.as_ref().unwrap_or(&fallback);
                     launch_options.with_pid_target(resolve_pid_target(
@@ -6324,12 +6332,14 @@ mod linux {
         fn sec4_2481_observed_rejection_sink_passes_results_through() {
             let ok = ObservedRejectionSink {
                 inner: Arc::new(OkSink),
+                logs: Arc::default(),
             };
             assert!(ok.record(&mount_record()).is_ok());
             let deadline = std::time::Instant::now() + Duration::from_secs(1);
             assert!(ok.record_until(&mount_record(), deadline).is_ok());
             let failing = ObservedRejectionSink {
                 inner: Arc::new(FailingSink(ErrorCode::InvalidArgument)),
+                logs: Arc::default(),
             };
             assert_eq!(
                 failing.record(&mount_record()).unwrap_err().code(),
@@ -6342,6 +6352,23 @@ mod linux {
                     .code(),
                 ErrorCode::InvalidArgument
             );
+        }
+
+        /// SEC-4・CORE-1・#5735: 本番の拒否の記録先は、失敗の行を出口へ書かず、`flush_deferred_logs` が出すバッファへ積む。
+        #[test]
+        fn sec4_core1_5735_failed_records_wait_in_the_deferred_buffer() {
+            let deps = ProductionStartDeps::new(std::env::temp_dir())
+                .with_rejection_audit_sink(Arc::new(FailingSink(ErrorCode::Internal)));
+            let sink = Arc::clone(deps.rejection_audit.as_ref().expect("sink"));
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            assert!(sink.record(&mount_record()).is_err());
+            assert!(sink.record_until(&mount_record(), deadline).is_err());
+            let line = "{\"component\":\"supervisor\",\"event\":\"rejection_audit_record_failed\",\"code\":\"INTERNAL\"}\n";
+            let buffer = deps.pasta_log_buffer();
+            assert_eq!(buffer.take_audit_failures(), [line, line]);
+            assert!(sink.record(&mount_record()).is_err());
+            deps.flush_deferred_logs();
+            assert!(buffer.take_audit_failures().is_empty());
         }
 
         /// 資格情報だけを変えた `/proc/self/status` の fixture（必須項目は縮退後の非特権プロセス相当）。

@@ -119,6 +119,16 @@ fn json_line(event: &str, container: &str, fields: &[(&str, Val)]) -> String {
     line
 }
 
+/// 監査の記録失敗の行を溜める上限（超えた分は数えて 1 行で出す）。
+const AUDIT_FAILURE_LINES: usize = 16;
+
+/// 監査の記録失敗の行と、上限を超えて捨てた行数。
+#[derive(Debug, Default)]
+struct AuditFailures {
+    lines: Vec<String>,
+    dropped: u64,
+}
+
 /// 単一スレッドの区間で出すログの遅延バッファ（start の報告の後に [`Self::flush`] が出す）。
 #[derive(Debug, Default)]
 pub struct PastaLogBuffer {
@@ -131,6 +141,8 @@ pub struct PastaLogBuffer {
     /// 改ざんの疑いを監査へ書けなかった印。立てば [`Self::flush`] は溜めた全行（上限 64 行）を `emit_or_write` で出す。
     /// 改ざんの疑いなら start は必ず拒否され、行を選り分けなくても監視を止めないため（#4930）。
     refused: std::sync::atomic::AtomicBool,
+    /// 監査の記録失敗の行。start が成功しても出すため、直接書く量をこの枠だけに絞る（SEC-4・#5735）。
+    audit_failures: Mutex<AuditFailures>,
 }
 
 impl PastaLogBuffer {
@@ -145,6 +157,38 @@ impl PastaLogBuffer {
         if g.len() < 64 {
             g.push(line);
         }
+    }
+
+    /// 監査の記録失敗の 1 行を、ほかのログと別の枠に積む（SEC-4・REPAIR-4・#5735）。
+    ///
+    /// - 書き込みもスレッドの生成もしない（launch の単一スレッドの前提を保つ。CORE-1）
+    /// - 上限を超えた行は捨てて数え、[`Self::flush`] が件数を出す
+    pub(crate) fn push_audit_failure(&self, line: String) {
+        let mut g = self
+            .audit_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if g.lines.len() < AUDIT_FAILURE_LINES {
+            g.lines.push(line);
+        } else {
+            g.dropped = g.dropped.saturating_add(1);
+        }
+    }
+
+    /// 監査の記録失敗の行を取り出す。捨てた行があれば、最後に件数の 1 行を足す。
+    pub(crate) fn take_audit_failures(&self) -> Vec<String> {
+        let AuditFailures { mut lines, dropped } = std::mem::take(
+            &mut *self
+                .audit_failures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if dropped > 0 {
+            lines.push(format!(
+                "{{\"component\":\"supervisor\",\"event\":\"rejection_audit_record_failed_dropped\",\"count\":{dropped}}}\n"
+            ));
+        }
+        lines
     }
 
     /// 再検証が見つけた改ざんの疑いを置く(最初の 1 件を残す)。
@@ -181,14 +225,32 @@ impl PastaLogBuffer {
     /// 積んだ行を supervisor の出力口へ待たずに流す（キュー満杯なら捨てる。REPAIR-5）。
     ///
     /// 取り出しで空にするので複数回（期限超過の経路と入口の後ろ盾など）呼んでも各行は 1 度だけ出る（#3359）。
+    /// 監査の記録失敗の行は先に出し、専用スレッドを作れなければ直接書く（期限なし。`docs/design/audit-delivery.md` 7.2）。
     pub fn flush(&self) {
+        let (audit_failures, lines) = (self.take_audit_failures(), self.take());
+        // 出す行が無ければ専用スレッドを作らない。
+        if !(audit_failures.is_empty() && lines.is_empty()) {
+            self.write_to(crate::stderr_sink::stderr(), audit_failures, lines);
+        }
+    }
+
+    /// [`Self::flush`] の本体（出口を試験で差し替える）。
+    fn write_to(
+        &self,
+        sink: &crate::stderr_sink::StderrSink,
+        audit_failures: Vec<String>,
+        lines: Vec<String>,
+    ) {
+        for line in audit_failures {
+            let _ = sink.emit_or_write(line.into_bytes());
+        }
         let refused = self.refused.load(std::sync::atomic::Ordering::SeqCst);
-        for line in self.take() {
-            if refused {
-                let _ = crate::stderr_sink::stderr().emit_or_write(line.into_bytes());
+        for line in lines {
+            let _ = if refused {
+                sink.emit_or_write(line.into_bytes())
             } else {
-                emit_now(line);
-            }
+                sink.emit(line.into_bytes())
+            };
         }
     }
 }

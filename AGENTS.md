@@ -28,6 +28,13 @@
   - 変えた挙動に試験が 1 本も無いものは、「テストとビヘイビア ID の対応」の行に当たるため P1 のまま（#2144 も観点ごとに P1 と書いた項目は下げていない）
   - 指摘しないこと: 上の 3 つに当たり、P1 のまま残すもののどれにも当たらない指摘を P1 以上とすること。P2 として `findings` に入れる
   - 代わりに守る仕組み: P1 のまま残す行・規定（最低限の試験・ID・構造化された戻り値・カウント・構造化エラー）、CI の `make doc`（`RUSTDOCFLAGS="-D warnings"`。守るのは rustdoc の警告だけで、Markdown のリンクは対象外のため上の P2 に含めない）。block-priorities（P0・P1）・ruleset `main-protection`・必須の検査は変えない
+- 上流から取り込んだスキル（`skills-lock.json` に `source` が `Fandhe-AI/` のリポジトリとして載っている `.agents/skills/` の取得物）では、次の 3 つの行の満たし方を上流の版で判定する（オーナー判断 2026-12-22・[#5738](https://github.com/Fandhe-AI/fandhe-container/pull/5738)）
+  - 理由: 取得物は開発時にだけ使う道具で、製品（バイナリ・コンテナイメージ・crate）に入らない。上流の版をそのまま使い、本リポの PR では中身を直せない。同じ取得物の日次の更新は、受容済みの `skip-branch-prefixes`（「CI・ワークフロー」の `ai-review.yml` の行）で既にレビューの対象外である
+  - 判断: 次だけを理由にする指摘はしない
+    - 「テストとビヘイビア ID の対応」: 試験が本リポの差分に無いこと・ビヘイビア ID が無いこと（試験は上流の `dev/<スキル名>/tests/` に置き、上流の CI で実行する）
+    - 「構造化エラー」: エラーが `code` / `message` の形でないこと（失敗を非ゼロの終了コードで返すことは求める）
+    - 「日本語規約」: 出力の言語
+  - 従来の重さのまま指摘するもの: 「セキュリティ」節の全行、データの消失、失敗を成功と報告すること、終了コードで失敗を返さないこと、終わらない処理、確かめられる誤動作。`skills-lock.json` の更新を伴わない手編集。取得物以外のファイル
 
 ## 優先度定義
 
@@ -483,7 +490,6 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 | ---- | ---- | ---- |
 | 日本語規約 | コード内コメント・ドキュメントが日本語で書かれているか。エラーメッセージ・ログ・CLI 出力・API レスポンス等プログラムの出力文字列が英語になっているか（`.claude/rules/japanese-style.md`） | P2 |
 | Conventional Commits | コミットメッセージを `git log <merge-base>..<head>` で読めたときは、Conventional Commits 形式か、type/scope が英語で説明文が日本語か、scope が変更した crate に対して `.claude/rules/conventional-commits.md` の scope の表（`platform`・`stack` のように複数 crate をまとめる scope を含む）と省略の条件（複数 crate に跨る変更での scope の省略・主たる対象の選択）に合うかを見る（読めないときは指摘しない）。`git merge` が作る既定のマージコミット（`Merge branch '...' into ...` 等）は、commitlint の `defaultIgnores` と同じく対象から除く。書式（type の種類・scope の括弧・行長）は commit-msg フックと CI の commitlint（`make lint-commits`・`commitlint.config.mjs`）も確かめる。PR タイトルは AI レビューに届かないため、形式と説明文が日本語であることは誰も確かめない | P2 |
-| 取得物のスキルの例外 | `.agents/skills/`・`.claude/skills/` のうち、`skills-lock.json` に `source` が `Fandhe-AI/` のリポジトリとして載っているものは、上流の版をそのまま取り込む開発用の取得物で、製品（配布するバイナリ・コンテナイメージ・crate）に入らない。中身はこのリポジトリの PR では直せないため、本リポ独自の書き方の規約は当てない（2026-12-22 オーナー判断）。当てないのは次の 5 つに限る: 「構造化エラー」・「構造化された戻り値」・「可観測性」・「テストとビヘイビア ID の対応」（「新機能追加時に更新すべきテスト一覧」節を含む）・「日本語規約」。次は従来どおり各行の重さで指摘する: 「セキュリティ」節の全行（秘密情報・コマンドインジェクション・ライセンスを含む）、データを失う誤り、終わらない処理（応答期限の欠落）、検査の失敗を成功として扱う誤り、`skills-lock.json` の更新を伴わない手編集、取得物以外のファイル | 指摘しない（例外。左の従来どおりの項目は各行の重さ） |
 
 ### CI・ワークフロー
 

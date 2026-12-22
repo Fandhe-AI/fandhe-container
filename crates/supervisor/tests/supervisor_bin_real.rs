@@ -575,6 +575,8 @@ mod linux {
     /// `--limited-rejection-audit` は、拒否の記録先に helper の `RLIMIT_NPROC` の soft を 1 にした relay を渡す指定（#4931）。
     /// `--no-writer` を足すと、最初の拒否の記録の直前に自プロセスの上限も下げ、ログの出口の専用スレッドを作れなくする（#4930）。
     ///
+    /// `--no-hook` は [`HangingHook`] を渡さない指定（#5735）。
+    ///
     /// 起動できたら `on-failure:1` で監視する。終了コードは `run_start` の失敗のものか、監視の結果。
     pub fn hook_start() {
         let args: Vec<String> = std::env::args().collect();
@@ -639,6 +641,7 @@ mod linux {
                 }
                 deps.with_cdi_plan_for_test(CdiStartPlan::from_edits(&edits).expect("CDI plan"))
             }
+            None if args.iter().any(|a| a == "--no-hook") => deps,
             None => deps.with_pre_pivot_hook_for_test(Arc::new(HangingHook(orphan_token_arg()))),
         };
         let outcome = run_start(
@@ -2991,6 +2994,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         cdi_hook_metrics_reach_the_log();
         rejection_fork_again_reaches_the_log(false);
         rejection_fork_again_reaches_the_log(true);
+        unrecorded_acceptance_keeps_the_start(&pod);
         println!(
             "supervisor_bin_real: scenario=M ok (pid shared: a start that timed out with a running child killed it in its own cgroup and kept TIMEOUT; the sibling container kept running; CDI hook metrics reached the start and restart logs; a fork_again of the audit relay helper reached the log as isolation_fork_again)"
         );
@@ -3098,6 +3102,10 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
     /// 記録できないとき、`rejection_audit_record_failed` が副原因 `isolation_fork_again` つきで 1 行出る。拒否の分類は
     /// 変わらない（SEC-4・OCI-4・REPAIR-4・#4931）。`no_writer` なら、ログの出口の専用スレッドも作れない場合を照合する（#4930）。
     fn rejection_fork_again_reaches_the_log(no_writer: bool) {
+        super::nproc_limit::require_not_exempt();
+        if no_writer {
+            super::nproc_limit::require_prlimit();
+        }
         let tag = if no_writer { "mn" } else { "mr" };
         let env = Env::new(tag, true, Probe::Exit7);
         let id = format!("sb{tag}{}", std::process::id());
@@ -3127,6 +3135,46 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             matches!(&report, StartReport::Failed { code, .. } if *code == ErrorCode::InvalidArgument),
             "{report:?}: {text}"
         );
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("rejection_audit_record_failed"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                r#"{"component":"supervisor","event":"rejection_audit_record_failed","code":"INTERNAL","primary":"isolation_fork_again"}"#
+            ],
+            "{text}"
+        );
+    }
+
+    /// シナリオ M の続き: pod の user・ipc への参加の受理を、relay の helper の fork が `EAGAIN` で記録できなくても、本番の
+    /// launcher が起動し（単一スレッドの検査を通る）、`rejection_audit_record_failed` が副原因つきで 1 行出る
+    /// （SEC-4・CRI-2・CORE-1・REPAIR-4・#5735）。
+    fn unrecorded_acceptance_keeps_the_start(pod: &Pod) {
+        super::nproc_limit::require_not_exempt();
+        let env = Env::with_pod_user_ipc("ma", Probe::Exit7, pod);
+        let id = format!("sbma{}", std::process::id());
+        env.create(&id);
+        let log = env.dir.join("hook-start.log");
+        let mut cmd = Command::new("systemd-run");
+        cmd.args(fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS)
+            .arg(std::env::current_exe().expect("current_exe"))
+            .args(["--hook-start", "--limited-rejection-audit", "--no-hook"])
+            .args(["--orphan-token", run_token(), "--root"])
+            .arg(env.root())
+            .arg(&id)
+            .stderr(std::fs::File::create(&log).expect("create the log file"));
+        let mut sup = spawn_reporting(&env, &mut cmd);
+        let report = sup.report();
+        let exit_code = sup.exit_code();
+        let text = std::fs::read_to_string(&log).expect("read the log file");
+        assert!(
+            matches!(report, StartReport::Started { .. }),
+            "{report:?}: {text}"
+        );
+        assert_eq!(exit_code, 0, "{text}");
+        assert_eq!(env.record(&id).status().exit_code(), Some(PROBE_EXIT));
         let lines: Vec<&str> = text
             .lines()
             .filter(|l| l.contains("rejection_audit_record_failed"))

@@ -140,6 +140,12 @@ impl StderrSink {
         Self::from_started(started.map_err(|_| None), capacity)
     }
 
+    /// 専用スレッドを作れず、書き手だけが残った出口（試験用）。
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn without_worker_for_test<W: Write + Send + 'static>(writer: W) -> Self {
+        Self::from_started(Err(Some(Box::new(writer))), 2)
+    }
+
     fn from_started(started: StartedWorker, capacity: usize) -> Self {
         let (phase, done, writer) = match started {
             Ok((tx, done)) => (Phase::Running(tx), Some(done), None),
@@ -202,7 +208,7 @@ impl StderrSink {
 
     /// [`Self::emit`] と同じ。専用スレッドを作れなかったときだけ、差し込まれた書き手へ呼び出し元のスレッドで書く。
     ///
-    /// - 前提: start の作業スレッドか、報告を試みた後の入口スレッドで呼ぶ（監視ループでは呼ばない。REPAIR-5）
+    /// - 前提: start の報告を試みた後の入口スレッドで、監視ループに入る前に呼ぶ（REPAIR-5）
     /// - 書き込みに期限は無い。書いている間はロックを持たず、その間のほかのスレッドの行は捨てる
     /// - 書き手が無ければ [`Self::emit`] の結果を返す
     #[cfg_attr(

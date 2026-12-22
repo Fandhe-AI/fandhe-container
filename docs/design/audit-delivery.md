@@ -150,20 +150,34 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 
 | プロセス | 対象の行 | 書き方と待ち |
 | -------- | -------- | ------------ |
-| supervisor | `rejection_audit_record_failed` と、pasta の改ざんの疑いを記録できなかった start の遅延バッファの全行（`pasta_audit_unavailable` のほか `pasta_verify` なども含む。上限 64 行） | 差し込まれた supervisor ログの書き手へ書く。`rejection_audit_record_failed` は start の作業スレッドで書き、待ちは入口の期限で打ち切られる。遅延バッファは報告を試みた後の入口スレッドで書き、期限は無い。書き手を差し込む前（fd 2 のまま）は従来どおり捨てる |
+| supervisor | `rejection_audit_record_failed`（遅延バッファの専用の枠。上限 16 行）と、pasta の改ざんの疑いを記録できなかった start の遅延バッファの全行（`pasta_audit_unavailable` のほか `pasta_verify` なども含む。上限 64 行） | 差し込まれた supervisor ログの書き手へ書く。どちらも報告を試みた後の入口スレッドで書き、期限は無い。書き手を差し込む前（fd 2 のまま）は従来どおり捨てる |
 | plugin-cri | `create_audit_record_failed`・`plugin_peer_audit_unavailable` | stderr が FIFO なら `O_NONBLOCK` で開き直し、AF_UNIX の socket なら `MSG_DONTWAIT` で送る（どちらも待たない）。ほか（端末・通常ファイル・開き直せない FIFO）は書き込みが止まり得るため書かない。書けなければ欠落件数へ集約する |
 
-遅延バッファを全行書くのは、改ざんの疑いなら start は必ず拒否され監視に入らないため。行の選り分けは足さない。
+遅延バッファを全行書くのは、改ざんの疑いなら start は必ず拒否され監視に入らないため。この場合は行を選り分けない。
+
+`rejection_audit_record_failed` は、pod の namespace への参加の受理を記録できないときなど、start が成功しても出る（#5735）。
+
+- 作業スレッドは書かずに遅延バッファへ積み、報告の後の flush が出す。ログ出口の常駐スレッドを launch の前に作ると、core の launcher の単一スレッドの検査（CORE-1）で start が落ちるため
+- 成功した start で直接書くのはこの枠だけに絞る（監視に入る前の入口スレッドが期限なしで止まり得るため）。ほかの行は専用スレッドを作れなければ捨てる
+- 上限を超えた行は捨て、件数を `rejection_audit_record_failed_dropped` の `count` で 1 行出す
+
+起動結果の報告（`FCSUP1`）も、専用スレッドを作れないときだけ入口スレッドが直接書く（#5734・ERR-1・REPAIR-5）。
+
+- 結果チャネルの FIFO を `/proc/self/fd` から `O_NONBLOCK` で開き直して 1 回だけ書き、すぐ閉じる。待たない。共有の記述のフラグは変えない
+- 報告は `PIPE_BUF` 以下なので、全部届くか 1 バイトも届かないかのどちらか。満杯・開き直せない・期限を超えた前の書き込みが残っているときは、書かずに失敗とする（呼び出し元からは従来どおり報告なしの終了に見える）
+- 順序は変わらない。報告を試みた後に、遅延バッファの flush が上の表の行を書く
+
+報告を読む側（CLI・plugin-cri の `start_client`）はスレッドを作らず、呼び出し元のスレッドが `poll` で期限つきに読む（#5740・REPAIR-5）。両方が上限に達していても、報告の理由がそのまま呼び出し元へ届く（照合は `supervisor_bin` の `repair4_5740_report_reaches_the_caller_when_both_are_at_the_limit`）。
 
 残余（#4930）:
 
-- supervisor のログの FS が止まると、入口スレッドの直接の書き込みは戻らない（報告を試みた後なので、呼び出し元は結果を受け取れる）
+- supervisor のログの FS が止まると、入口スレッドの直接の書き込みは戻らない（報告を試みた後なので、呼び出し元は結果を受け取れる）。成功した start でも、専用スレッドを作れず `rejection_audit_record_failed` があるときは同じで、コンテナは動いたまま監視に入れない
+- `rejection_audit_record_failed` は報告の後まで出ない。その前に supervisor が SIGKILL されると行は失われる
+- 入口の後ろ盾の flush が済んだ後に、戻らなかった作業スレッドが記録に失敗すると、行は遅延バッファに残ったまま出ない
 - plugin-cri の stderr が端末・通常ファイル・開き直せない FIFO のときは、診断の行は出ず欠落件数だけが残る（peer 認証の監査の転送を止めないため。REPAIR-5）
 - リレーの応答が期限に間に合わなければ、親は `Timeout` だけを知り、副原因は付かない
 - exec の親の seccomp の応答者（`ExecResponder`）は記録先がリレーではなく `FileAuditSink` で、副原因を件数に分けない（読み手の plugin-cri の診断が `primary` の欄を受けないため。[#5733](https://github.com/Fandhe-AI/fandhe-container/issues/5733)）
 - 起動の前の確かめ（`probe()`）の失敗は、副原因をログに残さない（[#5732](https://github.com/Fandhe-AI/fandhe-container/issues/5732)）
-- プロセス数の上限では、起動結果の報告（`FCSUP1`）も専用スレッドを作れず書けない（[#5734](https://github.com/Fandhe-AI/fandhe-container/issues/5734)）
-- pod の namespace への参加の受理を記録できないと、ログ出口の常駐スレッドが launch の前にでき、start が落ちる（[#5735](https://github.com/Fandhe-AI/fandhe-container/issues/5735)）
 
 ## 8. 配線状況の一覧（マウント検証/API 層など）
 

@@ -228,6 +228,7 @@ prlimit --pid "$1" --nproc=1: && echo && read -r _ && prlimit --pid "$1" --nproc
     /// `create_audit_record_failed`、peer 認証の拒否の経路で `plugin_peer_audit_unavailable`（#4930）の 1 行ずつになり、
     /// 副原因 `isolation_fork_again` を持つ。`extra` は子の役への追加の指定（[`NO_WRITER`]）。
     pub fn fork_again_reaches_the_log(extra: &[&str]) {
+        super::nproc_limit::require_prlimit();
         let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
         cmd.arg(FORK_AGAIN_ROLE).args(extra);
         // 書き手の thread が無い場面は、通常ファイルの stderr へは書かない（REPAIR-5）。pipe で受ける。
@@ -247,10 +248,12 @@ prlimit --pid "$1" --nproc=1: && echo && read -r _ && prlimit --pid "$1" --nproc
                     || l.contains("plugin_peer_audit_unavailable")
             })
             .collect();
-        if lines.is_empty() && super::nproc_limit::nproc_exempt() {
-            println!(
-                "create_destination_audit_relay: fork_again not applicable (root or CAP_SYS_ADMIN / CAP_SYS_RESOURCE exempts RLIMIT_NPROC)"
-            );
+        let case = if extra.is_empty() {
+            "fork_again"
+        } else {
+            "fork_again without a log writer"
+        };
+        if lines.is_empty() && super::nproc_limit::skip_if_exempt(case) {
             return;
         }
         assert_eq!(

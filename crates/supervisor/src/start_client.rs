@@ -60,11 +60,11 @@
 use std::ffi::OsStr;
 use std::io::Read;
 use std::num::NonZeroU32;
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fandhe_container_core::audit_log::AuditCoveragePolicy;
 use fandhe_container_core::oci_runtime::{
@@ -73,6 +73,7 @@ use fandhe_container_core::oci_runtime::{
 use fandhe_container_core::plugin_trust::{PluginTrustErrorKind, check_owner_and_mode};
 use fandhe_container_core::traits::{ContainerId, ContainerLogPath, ErrorCode};
 
+use crate::deadline_read::{ReadStop, read_capped_until};
 use crate::launcher::{LAUNCHER_FILE_NAME, SUPERVISOR_FILE_NAME};
 use crate::start_contract::{
     MAX_REPORT_LEN, StartReport, StdinOption, USER_SCOPE_WRAPPER_ARGS, cli_receive_deadline,
@@ -89,8 +90,10 @@ use crate::user_scope::{
 /// supervisor へ渡す `PATH` の値（固定）。ランチャーの `FIXED_PATH_ENV` と同値で、呼び出し元の `PATH` は渡さない。
 const SUPERVISOR_PATH_ENV: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// EINTR で 1 バイトも読めなかった read をやり直す回数の上限（REPAIR-5）。
-const READ_INTERRUPT_RETRIES: u32 = 16;
+/// 時刻に足すとあふれる受信期限（`Duration::MAX` など）を丸める先（約 136 年後。実質的に期限なし）。
+///
+/// [`read_capped_until`] は期限の前に `until - now` を引くだけで時刻へ足さないため、丸めた期限でもあふれない。
+const UNBOUNDED_WAIT: Duration = Duration::from_secs(u32::MAX as u64);
 
 /// 結果チャネルの読み取り結果。
 #[derive(Debug, PartialEq, Eq)]
@@ -99,7 +102,7 @@ enum Received {
     Line(Vec<u8>),
     /// 1 バイトも来ないまま EOF。
     Eof,
-    /// 読み取りの失敗（EINTR の再試行上限超過を含む）。
+    /// 読み取りの失敗。
     ReadError,
     /// 期限内に 1 行が来なかった。
     TimedOut,
@@ -109,60 +112,24 @@ fn start_error(code: ErrorCode, message: &str) -> OciRuntimeError {
     OciRuntimeError::new(LifecycleOp::Start, code, message)
 }
 
-/// 最初の `\n` まで、最大 `MAX_REPORT_LEN` バイトを 1 バイトずつ読む（上限の無い `read_line` は使わない。REPAIR-5）。
+/// 結果の 1 行（最大 `MAX_REPORT_LEN` バイト）を、呼び出し元のスレッドで `within` まで待って読む（REPAIR-5）。
 ///
-/// supervisor は報告の後も生き続け stdout を閉じないため、EOF を待たず 1 行の受信で読み終える。
-fn read_report_line(mut out: impl Read) -> Received {
-    let mut buf = Vec::with_capacity(MAX_REPORT_LEN);
-    let mut byte = [0u8; 1];
-    let mut interrupts = 0u32;
-    loop {
-        match out.read(&mut byte) {
-            Ok(0) => {
-                return if buf.is_empty() {
-                    Received::Eof
-                } else {
-                    // 改行の無い途中までの行。復号側が未終端として拒否する。
-                    Received::Line(buf)
-                };
-            }
-            Ok(_) => {
-                buf.push(byte[0]);
-                if byte[0] == b'\n' || buf.len() >= MAX_REPORT_LEN {
-                    return Received::Line(buf);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                interrupts += 1;
-                if interrupts > READ_INTERRUPT_RETRIES {
-                    return Received::ReadError;
-                }
-            }
-            Err(_) => return Received::ReadError,
-        }
-    }
-}
-
-/// 補助スレッドで [`read_report_line`] を行い、`within` を過ぎたら [`Received::TimedOut`] を返す。
-///
-/// 期限切れのとき補助スレッドは read で止まったまま残る。受信期限切れだけを理由に子を kill しない（supervisor は
-/// 起動権の予約・子プロセス・cgroup を回収中かもしれず、kill すると後始末が失われる。CORE-2）。supervisor は内部上限で
-/// 自ら終了して pipe が閉じ、スレッドも終わる。常駐する呼び出し側（plugin-cri）は `Child` を追跡数の上限つきで保持するため、
-/// 残るスレッドの数もその上限で抑えられる。
-fn receive_report(out: impl Read + Send + 'static, within: Duration) -> Received {
-    let (tx, rx) = mpsc::sync_channel(1);
-    let spawned = std::thread::Builder::new()
-        .name("supervisor-report".to_string())
-        .spawn(move || {
-            let _ = tx.send(read_report_line(out));
-        });
-    if spawned.is_err() {
-        return Received::ReadError;
-    }
-    match rx.recv_timeout(within) {
-        Ok(r) => r,
-        Err(mpsc::RecvTimeoutError::Timeout) => Received::TimedOut,
-        Err(mpsc::RecvTimeoutError::Disconnected) => Received::ReadError,
+/// - スレッドを作らない: supervisor の起動でプロセス数の上限に達していても、届いた報告を読める（REPAIR-4・#5740）
+/// - EOF を待たない: supervisor は報告の後も生き続けうるため、1 行の受信で読み終える
+/// - 前提: `out` の読み手は自分だけ（[`read_capped_until`] の契約）
+/// - 期限の時刻を表せない `within`: panic せず [`UNBOUNDED_WAIT`] に丸めて待つ
+fn receive_report(mut out: impl Read + AsFd, within: Duration) -> Received {
+    let now = Instant::now();
+    let until = now
+        .checked_add(within)
+        .or_else(|| now.checked_add(UNBOUNDED_WAIT))
+        .unwrap_or(now);
+    match read_capped_until(&mut out, MAX_REPORT_LEN as u64, until, true) {
+        Ok(line) if line.is_empty() => Received::Eof,
+        // 改行の無い途中までの行は、復号側が未終端として拒否する。
+        Ok(line) => Received::Line(line),
+        Err(ReadStop::TimedOut(_)) => Received::TimedOut,
+        Err(ReadStop::Io(..)) => Received::ReadError,
     }
 }
 
@@ -472,7 +439,9 @@ fn launch_and_receive(
 
 /// [`launch_and_receive`] に「受信期限が切れたか」を加えたもの。
 ///
-/// 3 つ目の値が `true` のときだけ、supervisor が報告を出さないまま期限を過ぎた（読み取りスレッドが pipe で止まったまま残る）。
+/// 3 つ目の値が `true` のときだけ、supervisor が報告を出さないまま期限を過ぎた。このとき `Child` は結果の
+/// pipe の読み端を持ったまま返る（常駐する plugin-cri では、追跡をやめるまで閉じない）。kill はしない（supervisor は
+/// 起動権の予約・子プロセス・cgroup を回収中かもしれず、後始末が失われる。CORE-2）。
 /// supervisor が `TIMEOUT` を報告した場合（報告を受信できた）は `false` で、supervisor は後始末の途中にいる（SUP-1・REPAIR-5）。
 fn launch_and_receive_ex(
     mut cmd: Command,
@@ -495,7 +464,7 @@ fn launch_and_receive_ex(
             return (Err(err), None, false);
         }
     };
-    let Some(stdout) = child.stdout.take() else {
+    let Some(mut stdout) = child.stdout.take() else {
         return (
             Err(start_error(
                 ErrorCode::Internal,
@@ -505,11 +474,15 @@ fn launch_and_receive_ex(
             false,
         );
     };
-    let received = receive_report(stdout, receive_within);
+    let received = receive_report(&mut stdout, receive_within);
     if received == Received::Eof {
         let _ = child.try_wait();
     }
     let expired = received == Received::TimedOut;
+    if expired {
+        // 読み端を閉じると、期限の後の supervisor の報告が EPIPE になる。`Child` を持つ間は開けておく。
+        child.stdout = Some(stdout);
+    }
     (map_received(received), Some(child), expired)
 }
 
@@ -971,7 +944,6 @@ mod tests {
         ContainerState, CreateRequest, GetStateRequest, StateRecord, StateStore,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
 
     /// SEC-5・PLUG-11: 注入が拒否・失敗なら注入の本文で拒否し、通るなら実の status を使う（所有者検査の基準の
     /// 実効 uid を注入で変えない）。
@@ -1158,6 +1130,52 @@ mod tests {
         assert!(expired);
     }
 
+    /// SUP-1・REPAIR-5（#5740）: 期限切れの後も読み端は `Child` が持ち続け、supervisor が遅れて書く報告は失敗しない。
+    #[test]
+    fn sup1_5740_expired_receive_keeps_the_channel_open() {
+        let fx = Fixture::new("late-report");
+        let go = fx.root.join("go");
+        let script = format!(
+            "until [ -e '{}' ]; do sleep 0.01; done; printf 'FCSUP1 OK 4242\\n'",
+            go.display()
+        );
+        let (_, child, expired) = launch_and_receive_ex(fx.fake(&script), Duration::ZERO);
+        let mut child = child.expect("child");
+        assert!(expired);
+        std::fs::write(&go, b"").expect("let the supervisor report");
+        let status = crate::reap::wait_within(&mut child, Duration::from_secs(30)).expect("wait");
+        assert_eq!(status.code(), Some(0), "{status}");
+        let out = child.stdout.take().expect("the read end is kept");
+        assert_eq!(
+            receive_report(out, Duration::ZERO),
+            Received::Line(b"FCSUP1 OK 4242\n".to_vec())
+        );
+    }
+
+    /// REPAIR-5（#5740）: 報告が届いていれば、期限の残りが 0 で書き手が開いたままでも読める（届いた後は待たない）。
+    #[test]
+    fn repair5_5740_arrived_report_needs_no_wait() {
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        std::io::Write::write_all(&mut writer, b"FCSUP1 OK 4242\n").expect("write");
+        assert_eq!(
+            receive_report(reader, Duration::ZERO),
+            Received::Line(b"FCSUP1 OK 4242\n".to_vec())
+        );
+        drop(writer);
+    }
+
+    /// REPAIR-5（#5740）: 時刻に足すとあふれる期限でも panic せず、後から届く報告を待って読む。
+    #[test]
+    fn repair5_5740_unrepresentable_deadline_still_receives_the_report() {
+        assert_eq!(Instant::now().checked_add(Duration::MAX), None);
+        let fx = Fixture::new("max-deadline");
+        let script = "sleep 0.05; printf 'FCSUP1 OK 4242\\n'";
+        let (result, child, expired) = launch_and_receive_ex(fx.fake(script), Duration::MAX);
+        reap(child);
+        assert_eq!(result.expect("started").get(), 4242);
+        assert!(!expired);
+    }
+
     /// REPAIR-5: 期限内に報告が無ければ TIMEOUT（結果不明）。supervisor は kill されず、状態は不変。
     #[test]
     fn repair5_cli_times_out_without_report() {
@@ -1221,6 +1239,63 @@ mod tests {
         assert_eq!(e.message(), "supervisor start report is malformed");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         fx.assert_state_untouched();
+    }
+
+    /// [`repair4_5740_report_is_read_at_the_process_limit`] の子の役を選ぶ環境変数（値は偽の supervisor の出力）。
+    const LIMITED_READER_ENV: &str = "FANDHE_TEST_5740_REPORT";
+
+    /// 子の役: 偽の supervisor を起動した後に自プロセスの `RLIMIT_NPROC` を下げ、報告を読んだ結果を 1 行で出す。
+    /// 環境変数が無い通常の実行では何もしない。
+    #[test]
+    fn repair4_5740_limited_reader_role() {
+        let Ok(report) = std::env::var(LIMITED_READER_ENV) else {
+            return;
+        };
+        let fx = Fixture::new("limited-reader");
+        let mut child = fx
+            .fake(&format!("printf '{report}\\n'; exec sleep 30"))
+            .spawn()
+            .expect("spawn the fake supervisor");
+        crate::nproc_limit::lower_own_nproc();
+        let out = child.stdout.take().expect("stdout");
+        let result = map_received(receive_report(out, Duration::from_secs(10)));
+        reap(Some(child));
+        match result {
+            Ok(pid) => println!("\nresult pid={pid}"),
+            Err(e) => println!("\nresult code={:?} message={}", e.code(), e.message()),
+        }
+    }
+
+    /// REPAIR-4・REPAIR-5・ERR-1・SUP-1（#5740）: supervisor の起動後に呼び出し元がスレッドを 1 本も作れなくても、
+    /// 届いた報告（成功・失敗）をそのまま受け取る。上限が免除される環境（root 等）では起こせないため適用外。
+    #[test]
+    fn repair4_5740_report_is_read_at_the_process_limit() {
+        if crate::nproc_limit::skip_if_exempt("repair4_5740_report_is_read_at_the_process_limit") {
+            return;
+        }
+        crate::nproc_limit::require_prlimit();
+        for (report, expected) in [
+            ("FCSUP1 OK 4242", "result pid=4242"),
+            (
+                "FCSUP1 ERR INTERNAL 1 failed to spawn the log prepare worker",
+                "result code=Internal message=failed to spawn the log prepare worker",
+            ),
+        ] {
+            let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+            cmd.args(["--exact", "--nocapture"])
+                .arg("start_client::tests::repair4_5740_limited_reader_role")
+                .env(LIMITED_READER_ENV, report);
+            let out = crate::reap::output_within(&mut cmd, Duration::from_secs(60))
+                .expect("run the limited reader");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = stdout
+                .lines()
+                .filter(|l| l.starts_with("result "))
+                .collect();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(lines, [expected], "{}: {stdout}{stderr}", out.status);
+            assert!(out.status.success(), "{}: {stdout}{stderr}", out.status);
+        }
     }
 
     /// ERR-2: 実行ファイルが無ければ FAILED_PRECONDITION（5）で、状態は不変。

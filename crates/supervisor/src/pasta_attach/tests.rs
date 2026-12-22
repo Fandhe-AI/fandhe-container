@@ -835,6 +835,59 @@ fn net9_log_buffer_is_bounded() {
     assert_eq!(b.take().len(), 64);
 }
 
+/// SEC-4・REPAIR-4・#5735: 監査の記録失敗の行はほかのログの上限に押し出されず、自分の上限を超えた分は件数の 1 行になる。
+#[test]
+fn sec4_5735_audit_failures_have_their_own_bounded_slot() {
+    let b = PastaLogBuffer::new();
+    for i in 0..200 {
+        b.push(format!("{i}\n"));
+    }
+    for i in 0..19 {
+        b.push_audit_failure(format!("a{i}\n"));
+    }
+    let mut want: Vec<String> = (0..16).map(|i| format!("a{i}\n")).collect();
+    want.push("{\"component\":\"supervisor\",\"event\":\"rejection_audit_record_failed_dropped\",\"count\":3}\n".to_owned());
+    assert_eq!(b.take_audit_failures(), want);
+    assert_eq!(b.take_audit_failures(), Vec::<String>::new());
+    assert_eq!(b.take().len(), 64);
+}
+
+/// SEC-4・REPAIR-5・#5735: 専用スレッドを作れないとき、直接書くのは監査の記録失敗の行だけで、pasta の行は従来どおり捨てる。
+/// pasta の改ざんの疑いを記録できなかった start（必ず拒否）だけは全行を書く。
+#[test]
+fn sec4_repair5_5735_only_audit_failures_are_written_directly() {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let written = |b: &PastaLogBuffer| {
+        let out = Buf::default();
+        let sink = crate::stderr_sink::StderrSink::without_worker_for_test(out.clone());
+        b.write_to(&sink, b.take_audit_failures(), b.take());
+        let bytes = out.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    };
+    let b = PastaLogBuffer::new();
+    b.push("pasta\n".to_owned());
+    b.push_audit_failure("audit\n".to_owned());
+    assert_eq!(written(&b), "audit\n");
+
+    b.push("pasta\n".to_owned());
+    log_pasta_audit_unavailable(&b, "web1", ErrorCode::Internal);
+    b.push_audit_failure("audit\n".to_owned());
+    assert_eq!(
+        written(&b),
+        "audit\npasta\n{\"component\":\"supervisor\",\"event\":\"pasta_audit_unavailable\",\"container\":\"web1\",\"code\":\"INTERNAL\"}\n"
+    );
+}
+
 /// CLI の delete が呼ぶ残骸の削除は、無ければ成功し、あれば消す(記録の pid でのプロセス操作はしない)。
 #[test]
 fn net9_remove_leftovers_is_idempotent() {

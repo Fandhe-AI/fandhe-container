@@ -16,6 +16,13 @@
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
+
+// 子の役の起動を期限つきで待つ共有部品（REPAIR-5・REPAIR-12）。
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -25,6 +32,7 @@ use fandhe_container_core::oci_runtime::{create, exit_code_for};
 use fandhe_container_core::traits::{
     ContainerId, ContainerState, CreateRequest, ErrorCode, GetStateRequest, StateStore,
 };
+use fandhe_container_supervisor::start_client::{SupervisorLaunch, start_with};
 use fandhe_container_supervisor::start_contract::StartReport;
 use fandhe_container_supervisor::state::open_default_store;
 
@@ -249,6 +257,95 @@ fn sup1_bin_reports_invalid_arguments() {
         String::from_utf8(stdout).unwrap(),
         format!("FCSUP1 ERR INVALID_ARGUMENT {n} --root must be an absolute path\n")
     );
+}
+
+/// REPAIR-4・REPAIR-5・ERR-1（#5734）: プロセス数の上限でスレッドを 1 本も作れなくても、start の失敗の理由が
+/// 結果チャネルへ 1 行で届く。上限が免除される環境（root 等）では起こせないため適用外。
+#[test]
+fn repair4_5734_bin_reports_the_failure_at_the_process_limit() {
+    if nproc_limit::skip_if_exempt("repair4_5734_bin_reports_the_failure_at_the_process_limit") {
+        return;
+    }
+    nproc_limit::require_prlimit();
+    let env = Env::new("nproc");
+    env.create("c1");
+    let mut cmd = Command::new("prlimit");
+    cmd.args([
+        "--nproc=1:",
+        env!("CARGO_BIN_EXE_fandhe-container-supervisor"),
+    ])
+    .args(args(&env.root, "c1"))
+    .stdin(Stdio::null());
+    let (code, stdout, stderr) = run_with_pipe(&mut cmd);
+    let n = exit_code_for(ErrorCode::Internal);
+    assert_eq!(
+        String::from_utf8(stdout).unwrap(),
+        format!("FCSUP1 ERR INTERNAL {n} failed to spawn the log prepare worker\n"),
+        "exit code {code:?}, stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert_eq!(code, Some(i32::from(n.get())));
+}
+
+/// [`repair4_5740_report_reaches_the_caller_when_both_are_at_the_limit`] の子の役を選ぶ環境変数。
+const BOTH_LIMITED_ENV: &str = "FANDHE_TEST_5740_BOTH_LIMITED";
+
+/// 子の役: 偽の systemd-run が呼び出し元（自分）と本物の supervisor の両方の `RLIMIT_NPROC` を下げてから
+/// supervisor を exec する。受け取った結果を 1 行で出す。環境変数が無い通常の実行では何もしない。
+#[test]
+fn both_limited_start_role() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if std::env::var_os(BOTH_LIMITED_ENV).is_none() {
+        return;
+    }
+    let env = Env::new("both-nproc");
+    env.create("c1");
+    let wrapper = env.base.join("systemd-run");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nset -e\nwhile [ \"$1\" != -- ]; do shift; done\nshift\n\
+         prlimit --pid \"$PPID\" --nproc=1:\nexec prlimit --nproc=1: \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let supervisor = PathBuf::from(env!("CARGO_BIN_EXE_fandhe-container-supervisor"));
+    let launch = SupervisorLaunch::new(wrapper, supervisor, env.base.clone().into());
+    let id = ContainerId::new("c1").unwrap();
+    let (result, child) = start_with(&launch, &env.root, &id, CHILD_DEADLINE / 2);
+    nproc_limit::assert_no_new_thread();
+    wait_bounded(&mut child.expect("the supervisor was started"));
+    let e = result.expect_err("the start must fail at the limit");
+    println!("\nresult code={:?} message={}", e.code(), e.message());
+}
+
+/// REPAIR-4・REPAIR-5・ERR-1（#5734・#5740）: 呼び出し元と supervisor の両方がスレッドを 1 本も作れなくても、start の
+/// 失敗の理由が呼び出し元に届く。読む側だけの回帰は `start_client` の単体試験が起動と読み取りの間で上限を下げて固定する
+/// （ここでは上限が下がる時点を外から選べない）。上限が免除される環境（root 等）では起こせないため適用外。
+#[test]
+fn repair4_5740_report_reaches_the_caller_when_both_are_at_the_limit() {
+    if nproc_limit::skip_if_exempt(
+        "repair4_5740_report_reaches_the_caller_when_both_are_at_the_limit",
+    ) {
+        return;
+    }
+    nproc_limit::require_prlimit();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "--nocapture", "both_limited_start_role"])
+        .env(BOTH_LIMITED_ENV, "1");
+    let out = reap::output_within(&mut cmd, CHILD_DEADLINE).unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.starts_with("result "))
+        .collect();
+    assert_eq!(
+        lines,
+        ["result code=Internal message=failed to spawn the log prepare worker"],
+        "{}: {stdout}{stderr}",
+        out.status
+    );
+    assert!(out.status.success(), "{}: {stdout}{stderr}", out.status);
 }
 
 /// SUP-1: stdout が pipe でなければ報告できないので、stderr に固定スキーマの JSON を 1 行出して非 0 で終わる。

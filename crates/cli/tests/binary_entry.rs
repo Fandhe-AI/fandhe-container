@@ -6266,10 +6266,16 @@ fn mac4_5437_vm_dir_is_kept_when_plugin_is_missing() {
 ///
 /// 応答しない FS は権限なしに作れないため、open を試験用の環境変数で戻らない処理に替える。状態ルートに何も
 /// 作られないことで、期限切れの後に監査や core の書き込みへ進まないことも確かめる（SEC-4）。
+///
+/// 名前つきネットワークの作成と利用は、rootful（uid 0、または CLI の隣に特権ランチャーがある）ではストアを開く前に
+/// 拒否される。ランチャーの有無は CLI を隔離して揃え、uid 0 では拒否の行を照合する。飛ばすと、開く順が変わって
+/// 止まる経路になっても気づけないため。
 #[cfg(target_os = "linux")]
 #[test]
 fn repair5_cli1_4785_stalled_store_open_times_out_in_every_command() {
     let tmp = TmpDir::new("stall-open");
+    let dir = isolated_cli_dir("stall-open");
+    let cli = dir.join("fandhe-container");
     let images = empty_image_root(&tmp, "images");
     let (root, images) = (tmp.0.join("state"), images.to_str().expect("utf8"));
     let digest = format!("sha256:{}", "a".repeat(64));
@@ -6324,21 +6330,34 @@ fn repair5_cli1_4785_stalled_store_open_times_out_in_every_command() {
         ("network", &["network", "ls"]),
     ];
     for (store, args) in cases {
-        let opens_state = *store == "network" && args[0] == "network";
+        let (exit, line) = match *args {
+            ["network", "create", ..] if is_root() => (
+                8,
+                "\"UNIMPLEMENTED\",\"message\":\"user-defined networks on ",
+            ),
+            ["--pasta-path", ..] if is_root() => {
+                (2, "\"INVALID_ARGUMENT\",\"message\":\"--pasta-path and ")
+            }
+            _ => (7, "\"TIMEOUT\",\"message\":\""),
+        };
+        let opens_state = *store == "network" && args[0] == "network" && exit == 7;
         let full = [&["--root", root.to_str().expect("utf8")][..], args].concat();
-        let out = run_env(
+        let out = run_exe_env(
+            &cli,
             &full,
             &[("FANDHE_CONTAINER_TEST_STALL_STORE_OPEN", store.as_ref())],
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(7), "{store} {args:?}: {stderr}");
+        assert_eq!(out.status.code(), Some(exit), "{store} {args:?}: {stderr}");
         let last = stderr.lines().last().unwrap_or_default();
         assert!(
-            last.starts_with("{\"level\":\"error\",") && last.contains(",\"code\":\"TIMEOUT\","),
+            last.starts_with("{\"level\":\"error\",")
+                && last.contains(&format!(",\"code\":{line}")),
             "{store} {args:?}: {stderr}"
         );
         assert!(out.stdout.is_empty(), "{store} {args:?}");
         assert_eq!(root.exists(), opens_state, "{store} {args:?}");
         assert!(!root.join("@audit.log").exists(), "{store} {args:?}");
     }
+    let _ = std::fs::remove_dir_all(dir);
 }

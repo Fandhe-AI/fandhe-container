@@ -2,12 +2,11 @@
 //!
 //! 期限は開く段だけに付ける。開いた後の読み書きを含めない理由と残余は `docs/design/cli-store-io-deadlines.md`。
 
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use fandhe_container_core::traits::ErrorCode;
 use fandhe_container_core::traits::types::TraitError;
-use fandhe_container_supervisor::supervisor_log::{BoundedFailure, run_bounded_waiting};
+use fandhe_container_supervisor::supervisor_log::{BoundedFailure, run_bounded_waiting_or_inline};
 
 /// ストアを開くのを待つ上限。ローカル FS の数回の open には十分長い（REPAIR-5）。
 const STORE_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -24,7 +23,7 @@ pub(super) fn bounded_failure(f: BoundedFailure, busy: &str, unfinished: &str) -
 ///
 /// - 戻り値: `open` の結果。このとき作業スレッドは join 済みで、監査の fork（単一スレッドの前提。SEC-4）へ進める
 /// - エラー: 期限切れは `TIMEOUT`。作業スレッドが残るため、呼び出し元は監査の fork や core の書き込みへ進まず終わる
-/// - スレッドを作れないとき（プロセス数の上限）は期限なしで開く。`stop`・`delete` で減らす操作を塞がないため
+/// - スレッドを作れないとき（プロセス数の上限）だけは期限なしで開く。`stop`・`delete` で減らす操作を塞がないため
 pub(super) fn open_bounded<T: Send + 'static>(
     store: &'static str,
     open: impl FnOnce() -> T + Send + 'static,
@@ -41,25 +40,13 @@ fn open_within<T: Send + 'static>(
     open: impl FnOnce() -> T + Send + 'static,
     timeout: Duration,
 ) -> Result<T, TraitError> {
-    let pending = Arc::new(Mutex::new(Some(open)));
-    let take = |p: &Mutex<Option<_>>| p.lock().unwrap_or_else(PoisonError::into_inner).take();
-    let shared = Arc::clone(&pending);
-    let failure = match run_bounded_waiting(move || take(&shared).map(|open| open()), timeout) {
-        Ok(Some(opened)) => return Ok(opened),
-        Ok(None) => BoundedFailure::Unfinished,
-        Err(f) => f,
-    };
-    // 期限切れで `open` が残っているのは、作業スレッドが始まらなかったときだけ。
-    if failure == BoundedFailure::Unfinished
-        && let Some(open) = take(&pending)
-    {
-        return Ok(open());
-    }
-    Err(bounded_failure(
-        failure,
-        &format!("{store} store open workers are busy"),
-        &format!("{store} store did not open within the deadline"),
-    ))
+    run_bounded_waiting_or_inline(open, timeout).map_err(|f| {
+        bounded_failure(
+            f,
+            &format!("{store} store open workers are busy"),
+            &format!("{store} store did not open within the deadline"),
+        )
+    })
 }
 
 /// 試験専用: 応答しない FS の代わりに、指定したストアの open を戻らない処理へ差し替える。

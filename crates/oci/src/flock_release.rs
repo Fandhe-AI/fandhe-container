@@ -6,7 +6,7 @@
 //! `Ok(None)`）になる。
 //!
 //! 呼び出し元は `image_management::create_gate`（`ContainerCreatePass` / `CreateQuiescence`）と
-//! `image_management::store`（`ImageStoreGuard` の `@lock`）。core の同名部品（`crates/core/src/flock_release.rs`）と
+//! `image_management::store`（`ImageStoreGuard` の `@lock`）、`pull`・`pull_recovery`（`@pull.lock`）など。core の同名部品（`crates/core/src/flock_release.rs`）と
 //! 同じ形を oci の中に独立して置く（複製は残し、本体の一致は共有の試験ケース（`crates/core/tests/support/flock_release_cases.rs`・`flock_release_with_cases.rs`）で照合する。判断は #4532・#4566）。点検表は
 //! `docs/design/flock-release-audit.md`（#4492・#4513・OCI-5・REPAIR-5）。`unsafe` は使わない（std の `File::unlock`）。
 //!

@@ -309,7 +309,11 @@ fn oci7_sec5_5715_range_mapped_stale_unpack_is_removed_only_in_userns() {
         assert!(!staging.exists());
         mark("startup_pull_recovery: range-mapped stale unpack removed in userns");
     } else {
-        assert_eq!(r.failed(), &[(pid("p5715"), OciErrorCode::Internal)]);
+        assert_eq!(
+            r.failed(),
+            &[(pid("p5715"), OciErrorCode::Internal)],
+            "{r:?}"
+        );
         assert!(
             file.is_file(),
             "the tree must not be removed with host rights"

@@ -67,6 +67,7 @@ use super::{
     PullId, TagKey,
 };
 use crate::error::{OciError, OciErrorCode};
+use crate::flock_release::ExplicitUnlockFile;
 use crate::instrument::{OciOpKind, OciOpRecorder, record_oci_op};
 #[cfg(unix)]
 use crate::layer::verify_blob_file_digest_with;
@@ -555,7 +556,9 @@ pub struct PullSession<'a> {
     /// 生存確認用の `@pull.lock` の排他ロックを持つハンドル（OCI-7・#852）。drop（クラッシュを含む）で
     /// ロックが外れ、以後の回収 GC が回収できる。公開・中止ではステージング削除の前に閉じる
     /// （Windows は開いたハンドルがディレクトリ削除を妨げるため）。
-    pull_lock: Option<File>,
+    /// close だけに任せず明示的に外す: 他スレッドの spawn が fork から exec までの間に持つ複製 fd が残ると、
+    /// 終わった pull を回収 GC が「生きている」と誤判定するため。fork した子へこの値をムーブしないこと。
+    pull_lock: Option<ExplicitUnlockFile>,
     /// 真なら abort / publish の後始末で `unpack/` を消さない（[`PullSession::keep_unpack_on_cleanup`]）。
     keep_unpack: bool,
 }
@@ -873,7 +876,9 @@ impl ImageStore {
         // 回収判定（`probe_pull`）は `@pull.lock` の有無で「非空だがロックなし」を `Undetermined` にするため、
         // `@pull.lock` 自体と、そのエントリを持つ `staging/<id>` を先に永続化する。順序は
         // lock → pull_dir → staging → root。
-        if pull_lock.sync_all().is_err()
+        let lock_synced = pull_lock.sync_all().is_ok();
+        let pull_lock = ExplicitUnlockFile::new(pull_lock);
+        if !lock_synced
             || pull_dir.sync().is_err()
             || staging.sync().is_err()
             || self.handle().sync().is_err()
@@ -916,6 +921,15 @@ impl ImageStore {
 }
 
 impl PullSession<'_> {
+    /// 試験用: `@pull.lock` と同じ OFD を指す複製 fd（fork した子が持つ fd の代役）。
+    #[cfg(all(test, unix))]
+    pub(super) fn pull_lock_clone_for_test(&self) -> File {
+        self.pull_lock
+            .as_ref()
+            .expect("pull lock held")
+            .clone_file_for_test()
+    }
+
     /// この pull の ID。
     pub fn id(&self) -> &PullId {
         &self.id

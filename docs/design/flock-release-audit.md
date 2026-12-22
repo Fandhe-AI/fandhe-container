@@ -31,8 +31,8 @@
 | core `state_store.rs` `lock_file_until` | 取得の補助 | - | - | - | 対象外（保持は `StoreGuard`） |
 | oci `image_management/create_gate.rs` | `ContainerCreatePass` / `CreateQuiescence` | (a)（`ExplicitUnlockFile`） | あり（create 中に supervisor を spawn） | 期限つき（`Timeout` / `Ok(None)`） | 修正済み（#4513。`oci5_repair5_4513_create_pass_drop_releases_gate_despite_duplicate_fd`・`oci5_repair5_4513_quiescence_drop_releases_gate_despite_duplicate_fd`。guard は参照で渡され fork 子へムーブしない） |
 | oci `image_management/store.rs` | `ImageStoreGuard._file` | (a)（`ExplicitUnlockFile`） | あり | 期限つき | 修正済み（#4513。`oci5_repair5_4513_image_store_guard_drop_releases_lock_despite_duplicate_fd`） |
-| oci `image_management/pull.rs` | `@pull.lock` | (b) | あり | GC が `Live` と見て残す（次回回収） | 無害（余分に残す側に倒れ、無期限にならない） |
-| oci `image_management/pull_recovery.rs` | 回収側の `Absent(Some(file))` | (b) | あり | ファイルを消した後は待つ側が無い | 無害 |
+| oci `image_management/pull.rs` | `@pull.lock` | (a)（`ExplicitUnlockFile`） | あり | GC が待たずに `Live` と見て残す（次回回収） | 修正済み（#5782。余分に残す側だが、終わった pull を「生きている」と誤判定し、残骸が次回の起動まで残る。`oci7_repair5_5782_recover_reclaims_dropped_pull_despite_duplicate_fd`・`oci7_repair5_5782_recover_reclaims_failed_abort_despite_duplicate_fd`。結合は macOS のみの `oci7_repair5_5782_recovery_reclaims_ended_pull_while_duplicate_lock_fd_is_open`） |
+| oci `image_management/pull_recovery.rs` | 回収側の `Absent(Some(file))` | (a)（`ExplicitUnlockFile`） | あり | 消せた後は待つ側が無い。削除に失敗して残すと、次の回収が `Live` と見る | 修正済み（#5782。`oci7_repair5_5782_probe_releases_lock_despite_duplicate_fd`） |
 | net `network_store/imp.rs` | `GlobalLockGuard` / `NetworkLockGuard`（`Drop` は `note_release()` のみ） | (a)（`ExplicitUnlockFile`） | あり（pasta 等を spawn） | 期限つき | 修正済み（#4514。`oci5_repair5_4514_global_lock_guard_drop_releases_lock_despite_duplicate_fd` ほか） |
 | net `network/publish.rs` | 共有ポート登録のロック | (a)（`ExplicitUnlockFile`） | あり | 期限つき（`Timeout`） | 修正済み（#4514。`oci5_repair5_4514_shared_port_registry_lock_releases_despite_duplicate_fd`） |
 | net `add_host_dns/hosts_file.rs` | hosts のロック | (a)（`ExplicitUnlockFile`） | あり | 期限つき（`Timeout`） | 修正済み（#4514。`oci5_repair5_4514_hosts_lock_releases_despite_duplicate_fd`） |
@@ -118,6 +118,8 @@
 supervisor（#4517）: supervisor 自身の `sys` に fork は無く、core の `sys::fork_single_threaded` を呼ぶ `exec.rs` の `spawn_exec_worker` の子 body は `RotatingFileSink`・`OptionsLock`・`ExplicitUnlockFile` を所有・ムーブしていない（子は exec か `_exit` で終わる）。確認日: #4517 実装時。
 
 net の子プロセスは `Command::spawn`（exec 経路）だけで、exec しない fork を持たない。`pre_exec` の closure は `prctl`・`getppid` のみで guard を捕捉しない。guard の外部利用者（cli・supervisor）も子の body へムーブしていない。確認日: #4514 実装時。
+
+oci の `@pull.lock`（#5782）: `PullSession` は呼び出し側（cri・cli）が所有し、core の fork 子へムーブしない（cli `image_overlay.rs` の `remove_unpack_in_userns` の子は `&PullSession` を借りるだけで、`_exit` で終わり `Drop` を走らせない）。回収側のロックは `recover_stale_pulls` の中で閉じる。確認日: #5782 実装時。
 
 ## 範囲外
 

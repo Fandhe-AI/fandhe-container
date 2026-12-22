@@ -11,6 +11,9 @@
 //! - ロックが取れない（`WouldBlock`）: pull は生きている。残す。
 //! - ロックファイルが無い・通常ファイルでない（symlink を含む）・開けない・差し替えを検出・ロック API の失敗:
 //!   確認できない。残す。
+//! - pull の終了（公開・中止・drop）と本 GC の判定後は、ロックを明示的に外す（`flock_release`）。close だけでは、
+//!   他スレッドの spawn が fork から exec までの間に持つ複製 fd にロックが残り、終わった pull を「生きている」と
+//!   誤判定する。
 //! - PID の生存確認は使わない。PID の再利用や PID namespace 越しに「不在」と誤判定しうるため。
 //!
 //! # 排他の規律
@@ -49,12 +52,13 @@
 //! （同じ root を使う plugin-cri の次回の起動で回収される）。結果は構造化された戻り値で返す。
 
 use std::ffi::OsStr;
-use std::fs::{File, TryLockError};
+use std::fs::TryLockError;
 
 use super::pull::{PULL_LOCK_FILE_NAME, UNPACK_DIR_NAME};
 use super::root_handle::{PullDir, StagingDir};
 use super::{ImageStore, MAX_CACHE_SCAN_ENTRIES, PullId};
 use crate::error::{OciError, OciErrorCode};
+use crate::flock_release::ExplicitUnlockFile;
 use crate::instrument::{OciOpKind, record_oci_op};
 
 /// [`ImageStore::recover_stale_pulls`] の結果。各一覧は pull ID の昇順で決定的（将来の拡張に備え非網羅）。
@@ -104,7 +108,7 @@ impl StalePullRecovery {
 /// pull 1 件の判定。`Absent` だけがロックを持ったまま回収へ進む。
 enum PullLiveness {
     Live,
-    Absent(Option<File>),
+    Absent(Option<ExplicitUnlockFile>),
     Undetermined,
 }
 
@@ -140,7 +144,7 @@ fn probe_pull(dir: &PullDir) -> PullLiveness {
     #[cfg(not(unix))]
     let _ = (&pre, &post);
     match file.try_lock() {
-        Ok(()) => PullLiveness::Absent(Some(file)),
+        Ok(()) => PullLiveness::Absent(Some(ExplicitUnlockFile::new(file))),
         Err(TryLockError::WouldBlock) => PullLiveness::Live,
         Err(TryLockError::Error(_)) => PullLiveness::Undetermined,
     }
@@ -393,7 +397,7 @@ mod tests {
     use super::super::root_handle::RootHandle;
     use super::*;
     use crate::reference::Digest;
-    use std::fs;
+    use std::fs::{self, File};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -715,6 +719,63 @@ mod tests {
         let dir = s.staging_dir().to_path_buf();
         s.abort().unwrap();
         assert!(!dir.exists());
+    }
+
+    /// OCI-7・REPAIR-5（#5782）: 複製 fd（他スレッドの spawn が fork した子の代役）が残っていても、drop した pull は
+    /// 不在と判定して回収する。生きている間は複製の有無によらず残す。
+    #[test]
+    fn oci7_repair5_5782_recover_reclaims_dropped_pull_despite_duplicate_fd() {
+        let root = Root::new("dup-drop");
+        let store = ImageStore::open(&root.0).unwrap();
+        let s = store.begin_pull(pid("p1")).unwrap();
+        let dir = s.staging_dir().to_path_buf();
+        let dup = s.pull_lock_clone_for_test();
+        assert_eq!(
+            store.recover_stale_pulls().unwrap().kept_live(),
+            &[pid("p1")]
+        );
+        drop(s);
+        let r = store.recover_stale_pulls().unwrap();
+        assert_eq!(r.kept_live(), &[]);
+        assert_eq!(r.reclaimed(), &[pid("p1")]);
+        assert!(!dir.exists());
+        drop(dup);
+    }
+
+    /// OCI-7・REPAIR-5（#5782）: 排他を取れず残骸を残した abort の後も、複製 fd によらず次の回収が拾う。
+    #[test]
+    fn oci7_repair5_5782_recover_reclaims_failed_abort_despite_duplicate_fd() {
+        let root = Root::new("dup-abort");
+        let store = ImageStore::open(&root.0)
+            .unwrap()
+            .with_timeout(Duration::from_millis(50));
+        let s = store.begin_pull(pid("p1")).unwrap();
+        let dup = s.pull_lock_clone_for_test();
+        let held = store.lock().unwrap();
+        assert_eq!(s.abort().unwrap_err().code(), OciErrorCode::Timeout);
+        drop(held);
+        let r = store.recover_stale_pulls().unwrap();
+        assert_eq!(r.reclaimed(), &[pid("p1")]);
+        drop(dup);
+    }
+
+    /// OCI-7・REPAIR-5（#5782）: 回収側が判定で取ったロックも、複製 fd によらず外れる。残ると、削除に失敗して残した
+    /// staging を次の回収が「生きている」と誤判定する。
+    #[test]
+    fn oci7_repair5_5782_probe_releases_lock_despite_duplicate_fd() {
+        let root = Root::new("dup-probe");
+        mk_stale(&root, "p1", true);
+        let handle = RootHandle::open_unchecked(&root.0).unwrap();
+        let staging = handle.open_staging_dir("staging").unwrap().unwrap();
+        let dir = staging.open_pull_dir(&pid("p1")).unwrap();
+        let PullLiveness::Absent(Some(lock)) = probe_pull(&dir) else {
+            panic!("first probe must take the lock");
+        };
+        let dup = lock.clone_file_for_test();
+        assert!(matches!(probe_pull(&dir), PullLiveness::Live));
+        drop(lock);
+        assert!(matches!(probe_pull(&dir), PullLiveness::Absent(Some(_))));
+        drop(dup);
     }
 
     fn recorded_store(

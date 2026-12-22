@@ -386,7 +386,10 @@ impl StderrSink {
     /// 戻っていなければ止めたまま `Err`（行は上限までバッファに残る）。スレッドを作れなければ、書き手と行を持った
     /// まま `Err` を返し、後の `retry_worker` が作り直す。
     pub fn resume(&self) -> Result<(), TraitError> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.resume_locked(&mut self.inner.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn resume_locked(&self, inner: &mut Inner) -> Result<(), TraitError> {
         if !matches!(inner.phase, Phase::Quiesced) {
             return Ok(());
         }
@@ -444,14 +447,12 @@ impl StderrSink {
     }
 
     /// 専用スレッドの作り直し待ちなら、1 回だけ試す。書き込みは専用スレッドがするため待たない。
+    ///
+    /// 確認と再開は同じロックの中で行う。分けると、間に入った [`Self::quiesce`] の停止を打ち消す（CORE-1）。
     pub(crate) fn retry_worker(&self) {
-        if self
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retry_worker
-        {
-            let _ = self.resume();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.retry_worker {
+            let _ = self.resume_locked(&mut inner);
         }
     }
 }

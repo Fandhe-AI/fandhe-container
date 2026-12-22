@@ -3,7 +3,8 @@
 //! コンテナを回収して `Stopped` を記録することも確かめる（#5763）。
 //!
 //! 公開 API（`run_start_until_observing`・`run_supervised`・`supervisor_log::open`）を通す。bin の start の成功には
-//! 本物の launcher と委譲 cgroup が要り、既定の CI の `tests/*.rs` では作れない。bin を通す試験は #5749 で扱う。
+//! 本物の launcher と委譲 cgroup が要り、既定の CI の `tests/*.rs` では作れない。bin を通す試験は
+//! `supervisor_bin_real` のシナリオ Q が持つ（#5749）。
 //! 上限を下げるため子プロセスの役で行う。stderr 出口はプロセス単位のため、1 つの子で役を 1 回だけ動かす。
 
 #![cfg(target_os = "linux")]

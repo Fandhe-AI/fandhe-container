@@ -4308,6 +4308,7 @@ fn oci7_image_failures_keep_state_on_linux() {
 
 /// OCI-7・CLI-1・#2496: Linux で、永続化済みの在庫のタグ参照（name:tag）を CLI バイナリへ渡した create は、
 /// タグの指す digest で参照を登録して成功する。存在しないタグは NOT_FOUND（3）で、状態を作らない。
+/// REPAIR-4・#5776: どちらの op ログにも、タグ解決の分を含む `oci.store.lock` が載る。
 #[cfg(target_os = "linux")]
 #[test]
 fn oci7_create_with_tag_ref_resolves_persisted_tag_on_linux() {
@@ -4364,35 +4365,56 @@ fn oci7_create_with_tag_ref_resolves_persisted_tag_on_linux() {
     }
 
     // 存在しないタグ: NOT_FOUND（3）・状態は作られない。
-    let out = run(&[
-        "--root",
-        root_s,
-        "create",
-        "--bundle",
-        bundle_s,
-        "--image-root",
-        store_s,
-        "--image",
-        "registry.example/lib/app:v2",
-        "c1",
-    ]);
+    let log = tmp.0.join("missing-tag.jsonl");
+    let out = run_env(
+        &[
+            "--root",
+            root_s,
+            "create",
+            "--bundle",
+            bundle_s,
+            "--image-root",
+            store_s,
+            "--image",
+            "registry.example/lib/app:v2",
+            "c1",
+        ],
+        &[("FANDHE_CONTAINER_OP_LOG", log.as_os_str())],
+    );
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(op_and_code(&out), ("create".into(), "NOT_FOUND".into()));
+    // ロックは取れて、タグが無い。
+    assert_op_log_groups(&log, &[&[("create", 0, 1), ("oci.store.lock", 1, 0)]]);
     assert!(!root.join("c1").join("state.json").exists());
 
     // 永続化済みのタグ: 成功し、参照先 manifest にコンテナの参照が 1 件登録される。
-    assert_failure_free(&run(&[
-        "--root",
-        root_s,
-        "create",
-        "--bundle",
-        bundle_s,
-        "--image-root",
-        store_s,
-        "--image",
-        tag,
-        "c1",
-    ]));
+    let log = tmp.0.join("tag.jsonl");
+    assert_failure_free(&run_env(
+        &[
+            "--root",
+            root_s,
+            "create",
+            "--bundle",
+            bundle_s,
+            "--image-root",
+            store_s,
+            "--image",
+            tag,
+            "c1",
+        ],
+        &[("FANDHE_CONTAINER_OP_LOG", log.as_os_str())],
+    ));
+    // lock の 5 回は、タグの解決 1 回と、digest 指定と同じ 4 回（残骸の回収 2 回・参照の登録と確定）。
+    assert_op_log_groups(
+        &log,
+        &[&[
+            ("create", 1, 0),
+            ("image_ref_bind", 1, 0),
+            ("image_ref_reclaim", 1, 0),
+            ("image_ref_register", 1, 0),
+            ("oci.store.lock", 5, 0),
+        ]],
+    );
     assert!(root.join("c1").join("state.json").exists());
     let store = ImageStore::open(&store_dir).expect("reopen");
     let refs = store

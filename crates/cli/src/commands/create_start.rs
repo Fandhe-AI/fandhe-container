@@ -94,18 +94,12 @@ pub(super) struct PendingImage {
 
 impl PendingImage {
     /// 開いた状態ストアから scope を求めて [`CreateImage`] にする。ストアが状態ルートを示せなければ失敗する。
-    ///
-    /// 以後のイメージストアの操作は `recorder` へ記録する（REPAIR-4。これより前のタグ解決は載らない。#5776）。
-    pub(super) fn bind(
-        self,
-        state: &dyn StateStore,
-        recorder: &Arc<OpRecorder>,
-    ) -> Result<CreateImage, TraitError> {
+    pub(super) fn bind(self, state: &dyn StateStore) -> Result<CreateImage, TraitError> {
         let scope = state_scope(state)?;
         Ok(CreateImage {
             legacy_scope: legacy_scope(self.root_override, &scope),
             scope,
-            store: record_store_ops(self.store, recorder),
+            store: self.store,
             manifest: self.manifest,
             unpack: self.unpack,
             rootfs_overlay: self.rootfs_overlay,
@@ -222,9 +216,12 @@ pub(super) fn create_container_with_image_reclaiming(
 ///
 /// digest の形式は core の `ImageManifestDigest::new` を唯一の判定とし、ストア root は oci の
 /// `ImageStore::open` に検証させる。いずれの失敗も core に入る前（状態ルートを作る前）に固定文言で返す。
+///
+/// 開いたストアの操作は、ここのタグ解決から create の終わりまで `recorder` へ記録する（REPAIR-4・OCI-7）。
 fn build_create(
     global: &GlobalArgs,
     args: &CreateArgs,
+    recorder: &Arc<OpRecorder>,
 ) -> Result<(CreateRequest, Option<PendingImage>), TraitError> {
     let req = build_create_request(args)?;
     let image = match &args.image {
@@ -234,7 +231,7 @@ fn build_create(
             let classified = classify_create_image(&i.reference)?;
             // 非 Linux はローカルストアを開かず、バックエンド（plugin）解決の拒否へそのまま渡す（OCI-7・CLI-1）。
             require_local_backend(global)?;
-            let store = open_image_store_for_lifecycle(&i.image_root)?;
+            let store = record_store_ops(open_image_store_for_lifecycle(&i.image_root)?, recorder);
             let manifest = resolve_create_image(&store, classified)?;
             Some(PendingImage {
                 store,
@@ -275,17 +272,20 @@ pub(super) fn build_audit_policy(
 /// 作らない。いずれかの失敗は core に到達していないため、ここで `op_name` の失敗として記録する（REPAIR-4）。
 /// stop / delete（`stop_delete` module）からも呼ばれる。
 ///
+/// `build` の中の操作も同じ記録器へ載せる呼び出し元（create のタグ解決）は、`Arc` で共有した記録器を渡す。
+///
 /// macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4。TASK-125）。非 Linux では `production_runtime` が状態ストアの
 /// 代わりに plugin の発見・信頼性検証を試み、現状は必ず fail-closed で失敗する（macOS は都度起動の段階 1 の
 /// `DetachedLifecycleUnsupported` で止まる。macOS の start・kill はここを通らず `keeper_relay` が中継する。
 /// 設計は docs/design/plugin-backend-wiring.md 4.4）。
 pub(super) fn production_runtime<R>(
     global: &GlobalArgs,
-    recorder: OpRecorder,
+    recorder: impl Into<Arc<OpRecorder>>,
     op_name: &str,
     started: Instant,
     build: impl FnOnce() -> Result<R, TraitError>,
 ) -> Result<(Runtime, R), TraitError> {
+    let recorder = recorder.into();
     let prepared = build().and_then(|req| Ok((req, open_store(global)?)));
     match prepared {
         Ok((req, store)) => Ok((
@@ -293,7 +293,7 @@ pub(super) fn production_runtime<R>(
                 // 同じ状態ルートの `@audit.log` へ記録する（open 済みの store から作り、二度は開かない）。
                 audit: Box::new(FileAuditSink::in_state_store(&store)),
                 store: Box::new(store),
-                recorder: Arc::new(recorder),
+                recorder,
             },
             req,
         )),
@@ -875,12 +875,12 @@ fn create_with_options(
 #[cfg_attr(all(target_os = "macos", feature = "plugin"), allow(dead_code))]
 pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
     let started = Instant::now();
-    let recorder = OpRecorder::new();
+    let recorder = Arc::new(OpRecorder::new());
     // 定義照合の定義ストア操作(`network.store.open` / `network.store.get`)の記録先(REPAIR-4・NET-6)。本体の記録器は
     // production_runtime が所有するため別に持ち、末尾で同じ出力先へ書く。op ログには「本体の組 → 定義照合の
     // 組」の最大 2 組(各組が自分のメタ行を持つ)が出る。統合しない理由と契約は docs/design/network-wiring.md。
     let net_recorder = Arc::new(OpRecorder::new());
-    let result = production_runtime(global, recorder, "create", started, || {
+    let result = production_runtime(global, Arc::clone(&recorder), "create", started, || {
         // ネットワーク関連フラグは状態ストアを開く・イメージストアを開く・env-file を読むより前に検証する(NET-12)。
         let named = super::create_network::check_network_options(
             &args.options.network,
@@ -901,7 +901,7 @@ pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
             &args.options.network,
             cfg!(target_os = "linux"),
         )?;
-        let (req, image) = build_create(global, args)?;
+        let (req, image) = build_create(global, args, &recorder)?;
         // 起動オプション(ulimit・env 等)の意味検証と `--env-file` の読み取りは core に入る前に行う。
         let document = create_options::document_of(&args.options, pasta.as_ref())?;
         Ok((req, image, document, named))
@@ -909,10 +909,7 @@ pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
     .map_err(|e| OciRuntimeError::from_trait_error(LifecycleOp::Create, e))
     .and_then(|(rt, (req, pending, document, named))| {
         // 参照キーの scope は開いた状態ストアから求める（表記ゆれを畳んだ正規パス）。
-        let image = match pending
-            .map(|p| p.bind(rt.store.as_ref(), &rt.recorder))
-            .transpose()
-        {
+        let image = match pending.map(|p| p.bind(rt.store.as_ref())).transpose() {
             Ok(i) => i,
             Err(e) => {
                 record_pre_core_failure(&rt.recorder, "create", started);
@@ -1814,7 +1811,7 @@ mod tests {
         for bad in [upper.as_str(), short, sha512.as_str(), ""] {
             // root が存在しなくても digest の拒否が先に起きる（INVALID_ARGUMENT であって NOT_FOUND ではない）。
             let args = image_args(std::env::temp_dir().join("fc-cli-no-such-image-root"), bad);
-            let e = build_create(&test_global(), &args)
+            let e = build_create(&test_global(), &args, &Arc::default())
                 .err()
                 .expect("must fail");
             assert_eq!(e.code(), ErrorCode::InvalidArgument, "{bad}");
@@ -1826,9 +1823,13 @@ mod tests {
     #[test]
     fn oci7_build_create_non_linux_tag_ref_reaches_plugin_refusal() {
         let root = std::env::temp_dir().join("fc-cli-no-such-image-root-4");
-        let e = build_create(&test_global(), &image_args(root, "alpine:3.19"))
-            .err()
-            .expect("must fail");
+        let e = build_create(
+            &test_global(),
+            &image_args(root, "alpine:3.19"),
+            &Arc::default(),
+        )
+        .err()
+        .expect("must fail");
         assert_ne!(e.message(), "image store root not found");
         assert_ne!(e.message(), "image tag not found");
     }
@@ -1838,9 +1839,13 @@ mod tests {
     #[test]
     fn oci7_build_create_non_linux_skips_local_store() {
         let root = std::env::temp_dir().join("fc-cli-no-such-image-root-3");
-        let e = build_create(&test_global(), &image_args(root, IMG_DIGEST))
-            .err()
-            .expect("must fail");
+        let e = build_create(
+            &test_global(),
+            &image_args(root, IMG_DIGEST),
+            &Arc::default(),
+        )
+        .err()
+        .expect("must fail");
         assert_ne!(e.message(), "image store root not found");
     }
 
@@ -1849,9 +1854,13 @@ mod tests {
     #[test]
     fn oci7_build_create_missing_image_root_is_fixed_not_found() {
         let root = std::env::temp_dir().join("fc-cli-no-such-image-root-2");
-        let e = build_create(&test_global(), &image_args(root.clone(), IMG_DIGEST))
-            .err()
-            .expect("must fail");
+        let e = build_create(
+            &test_global(),
+            &image_args(root.clone(), IMG_DIGEST),
+            &Arc::default(),
+        )
+        .err()
+        .expect("must fail");
         assert_eq!(e.code(), ErrorCode::NotFound);
         assert_eq!(e.message(), "image store root not found");
         assert!(!e.message().contains(root.to_string_lossy().as_ref()));
@@ -2217,6 +2226,7 @@ mod tests {
             let e = build_create(
                 &test_global(),
                 &image_args(root.clone(), "registry.example/lib/app:v2"),
+                &Arc::default(),
             )
             .err()
             .expect("must fail");
@@ -2237,7 +2247,8 @@ mod tests {
             let mut global = test_global();
             global.root = Some(base.0.join("state"));
             let (_req, image) =
-                build_create(&global, &image_args(root.clone(), tag)).expect("build");
+                build_create(&global, &image_args(root.clone(), tag), &Arc::default())
+                    .expect("build");
             let pending = image.expect("image");
             assert_eq!(pending.manifest.as_str(), IMG_DIGEST);
             // 解決のあとに別のストアのインスタンスで付け替える。
@@ -2258,7 +2269,7 @@ mod tests {
                 fandhe_container_oci::image_management::ImageTagChange::Moved { .. }
             ));
             let rt = runtime(&base);
-            let image = pending.bind(rt.store.as_ref(), &rt.recorder).expect("bind");
+            let image = pending.bind(rt.store.as_ref()).expect("bind");
             let req = build_create_request(&CreateArgs {
                 isolation: None,
                 options: CreateOptionArgs::default(),
@@ -2296,11 +2307,11 @@ mod tests {
             let root = seed_images(&base, &[("registry.example/lib/app:v1", IMG_DIGEST)]);
             let mut args = image_args(root, IMG_DIGEST);
             args.bundle = bundle;
-            let (req, pending) = build_create(&test_global(), &args).expect("build");
             let rt = runtime(&base);
+            let (req, pending) = build_create(&test_global(), &args, &rt.recorder).expect("build");
             let mut image = pending
                 .expect("image")
-                .bind(rt.store.as_ref(), &rt.recorder)
+                .bind(rt.store.as_ref())
                 .expect("bind");
             // 字面由来の scope の回収（tmp の表記で有無が変わる）を外して件数を一定にする。
             image.legacy_scope = None;
@@ -2312,6 +2323,23 @@ mod tests {
             };
             assert_eq!(count("create"), Some((1, 0)));
             assert_eq!(count("oci.store.lock"), Some((4, 0)));
+        }
+
+        /// REPAIR-4・OCI-7（#5776）: タグの解決は `oci.store.lock` を 1 回だけ記録し、digest 指定は 0 回。
+        #[test]
+        fn repair4_5776_build_create_records_tag_resolution_lock_once() {
+            let base = TmpDir::new("rec-tag");
+            let tag = "registry.example/lib/app:v1";
+            let root = seed_images(&base, &[(tag, IMG_DIGEST)]);
+            for (reference, want) in [(tag, Some((1, 0))), (IMG_DIGEST, None)] {
+                let rec = Arc::new(OpRecorder::new());
+                build_create(&test_global(), &image_args(root.clone(), reference), &rec)
+                    .expect("build");
+                let got = rec
+                    .snapshot_op(&OpName::new("oci.store.lock").expect("name"))
+                    .map(|s| (s.success(), s.failure()));
+                assert_eq!(got, want, "{reference}");
+            }
         }
 
         fn gate_test_image(base: &TmpDir) -> CreateImage {

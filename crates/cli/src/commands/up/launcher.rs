@@ -241,7 +241,7 @@ impl ServiceLauncher for ProductionServiceLauncher {
         };
         let created = self.run_child(pasta, &create, self.create_deadline, Phase::Create);
         // create は `--env-file` を読み終えており、start は env/ を使わない。
-        drop(env_guard);
+        env_guard.remove();
         created?;
         // create に成功した時点で台帳へ記録する（以後 observer / health がこのコンテナを読む）。
         self.ledger
@@ -549,6 +549,60 @@ image = "example/db:1"
             assert_eq!(seen(&o), ["env: shop.db/env/0.env"], "{end}");
             assert_eq!(o.env_left, Vec::<PathBuf>::new(), "{end}");
         }
+    }
+
+    /// STACK-8・SEC-1・ERR-1: `env/` を消せないとき、`up` は成功のまま警告を 1 行ずつ出す。Drop の経路も同じ行を出す。
+    ///
+    /// 本物の stderr を照合するため、自分自身を子として起動し直す。
+    #[test]
+    fn stack8_sec1_err1_4787_env_removal_failure_is_warned_and_up_succeeds() {
+        const CHILD: &str = "FANDHE_TEST_4787_ENV_WARNING_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // create の間に bundle を symlink へ差し替える（辿らずに拒否するので、root でも削除は失敗する）。
+            let o = drive(
+                r#"case "$*" in *' create '*) for l; do :; done; cd "$(dirname "$0")/state/.stack/bundles" && mv "$l" "real.$l" && ln -s "real.$l" "$l";; esac"#,
+                Duration::from_secs(20),
+                false,
+            );
+            assert_eq!(o.result, Ok(vec!["db".to_owned(), "web".to_owned()]));
+            // 状態ルートが無い: Drop の後始末が失敗する。
+            drop(EnvDirGuard::new(&o.state_root, "shop.web"));
+            return;
+        }
+        let name = "commands::up::launcher::tests::stack8_sec1_err1_4787_env_removal_failure_is_warned_and_up_succeeds";
+        let mut child = Command::new(std::env::current_exe().expect("exe"))
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("child");
+        let limit = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().expect("try_wait").is_none() {
+            if Instant::now() >= limit {
+                kill_and_reap_bounded(&mut child);
+                panic!("the child test did not finish in time");
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let out = child.wait_with_output().expect("output");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        let line = |code: &str| {
+            format!(
+                "{{\"level\":\"warn\",\"event\":\"up_env_removal_failed\",\"code\":\"{code}\",\"message\":\"service env files removal failed; leftover files may remain\"}}"
+            )
+        };
+        let warnings: Vec<&str> = stderr.lines().filter(|l| l.starts_with('{')).collect();
+        assert_eq!(
+            warnings,
+            [
+                line("FAILED_PRECONDITION"),
+                line("FAILED_PRECONDITION"),
+                line("NOT_FOUND"),
+            ]
+        );
     }
 
     /// REPAIR-3: シグナルで終わった子は INTERNAL（終了コード 1）。

@@ -168,7 +168,7 @@ mod tests {
         );
     }
 
-    /// SEC-1: 0600 で作り、Drop で消える。既存があれば排他作成で失敗する。
+    /// SEC-1: 0600 で作り、既存があれば排他作成で失敗する。`env` が空なら何も作らない。
     #[test]
     fn sec1_inline_env_file_is_private_and_exclusive() {
         use std::os::unix::fs::PermissionsExt as _;

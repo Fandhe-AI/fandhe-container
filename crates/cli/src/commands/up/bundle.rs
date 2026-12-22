@@ -26,6 +26,7 @@ use fandhe_container_core::traits::ErrorCode;
 use fandhe_container_oci::error::OciErrorCode;
 use fandhe_container_oci::layer::extract::ExtractRoot;
 
+use super::super::stop_delete::warn_up_env_removal;
 use super::prepare::{Prepared, env_file_name};
 use crate::error::CliError;
 use crate::json::json_escape;
@@ -264,30 +265,42 @@ fn remove_env_dir(state_root: &Path, id: &str) -> Result<(), CliError> {
 /// `env/` の削除に許す時間（REPAIR-5）。
 const ENV_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// bundle の `env/` 全体の持ち主。Drop で消す（STACK-8・SEC-1）。
+/// bundle の `env/` 全体の持ち主（STACK-8・SEC-1）。通常は [`EnvDirGuard::remove`]、途中で抜けた経路は Drop が消す。
 ///
 /// - 前提: [`ProjectLock`] の保持中に、[`write_bundle`] より前に作る（途中の失敗でも書いた分を消すため）
-/// - 失敗: 握りつぶす。残りは次の `up` の [`write_bundle`] が消す
+/// - 失敗: `up` の結果は変えず、警告 `up_env_removal_failed` を stderr に 1 行出す（ERR-1）
 #[derive(Debug)]
 pub(super) struct EnvDirGuard {
-    state_root: PathBuf,
-    id: String,
+    /// 状態ルートとコンテナ ID。削除を試みたら `None`。
+    target: Option<(PathBuf, String)>,
 }
 
 impl EnvDirGuard {
     pub(super) fn new(state_root: &Path, id: &str) -> Self {
         Self {
-            state_root: state_root.to_path_buf(),
-            id: id.to_owned(),
+            target: Some((state_root.to_path_buf(), id.to_owned())),
+        }
+    }
+
+    /// `env/` を今消す。失敗したら警告を出す。
+    pub(super) fn remove(mut self) {
+        self.remove_or_warn();
+    }
+
+    fn remove_or_warn(&mut self) {
+        let Some((root, id)) = self.target.take() else {
+            return;
+        };
+        // 応答しない FS で止まりうるため期限つきで行う。期限切れの間は `ProjectLock` が排他を保つ。
+        if let Err(e) = bounded_io(ENV_CLEANUP_TIMEOUT, move || remove_env_dir(&root, &id)) {
+            warn_up_env_removal(e.code());
         }
     }
 }
 
 impl Drop for EnvDirGuard {
     fn drop(&mut self) {
-        // 応答しない FS で止まりうるため期限つきで行う。期限切れの間は `ProjectLock` が排他を保つ。
-        let (root, id) = (self.state_root.clone(), self.id.clone());
-        let _ = bounded_io(ENV_CLEANUP_TIMEOUT, move || remove_env_dir(&root, &id));
+        self.remove_or_warn();
     }
 }
 

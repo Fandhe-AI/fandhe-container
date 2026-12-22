@@ -26,7 +26,7 @@ STACK-8・STACK-2・STACK-10・SEC-1・TASK-155・#4638（判断の出典は #46
 
 `env/` には `env_files` の複製（`<n>.env`）と `env` から作った `inline.env` があり、資格情報を含みうる。使うのは `create` の `--env-file` だけで、`start` は読まない。
 
-- `create` の子が終わった時点（成功・失敗・期限切れ）と、bundle の書き込みが失敗した時点で、`up` が `env/` を木ごと消す。
+- `create` の子が終わった時点（成功・失敗・期限切れ）と、bundle の書き込みが失敗した時点で、`up` が `env/` を木ごと消す。消せないときは `up` の結果を変えず、警告 `up_env_removal_failed` を stderr に 1 行出す。
 - `up` 自身が SIGKILL などで止まると残る。状態記録も `rootfs/` も無ければ、同じサービスの次の `up` が bundle を作り直す前に消す。
 - 状態記録か `rootfs/` が残っているときは自動では消えない。記録があれば `delete <ID>` してから、上の手順で bundle ディレクトリごと消す。
 - 削除は状態ルートの fd から symlink を辿らずに行う。`env/` が symlink に差し替えられていれば、リンクだけを消す。

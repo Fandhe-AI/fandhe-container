@@ -38,7 +38,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::sys;
-use crate::traits::{ContainerId, ErrorCode, TraitError};
+use crate::traits::{ContainerId, ErrorCode, ErrorDetail, TraitError};
 
 use super::{
     AUDIT_PATH_MAX_BYTES, AuditEvent, AuditPath, AuditPid, AuditRecord, AuditSignal, AuditSink,
@@ -52,7 +52,8 @@ const FIXED_LEN: usize = 1 + 8 + 4 + 4 + 1;
 const ACK_OK: u8 = 1;
 /// helper の応答: 主経路・代替経路とも失敗した。
 const ACK_FAIL: u8 = 0;
-/// helper の応答: 主経路が fork の `EAGAIN`（`isolation_fork_again`）で失敗し、代替経路も失敗した（SEC-4・#4702）。
+/// helper の応答: 主経路が fork の `EAGAIN`（`isolation_fork_again`）で失敗した（SEC-4・#4702）。記録では代替経路も
+/// 失敗したとき、確かめ（[`ControlAuditRelay::probe`]）では主経路だけの失敗で返す。
 /// 親は `Internal` に副原因 `ErrorDetail::IsolationForkAgain` を付けて返す（helper が通知 1 行を出せなかった場合も
 /// 親の構造化ログに種別が残る）。
 const ACK_FAIL_FORK_AGAIN: u8 = 2;
@@ -713,8 +714,8 @@ fn serve(mut stream: UnixStream, sink: &FileAuditSink) -> i32 {
             }
         }
         let ack = if head.first() == Some(&TAG_PROBE) {
-            if id_len == 0 && sink.probe_primary().is_ok() {
-                ACK_OK
+            if id_len == 0 {
+                ack_for_probe(&sink.probe_primary())
             } else {
                 ACK_FAIL
             }
@@ -760,7 +761,8 @@ impl std::fmt::Debug for ControlAuditRelay {
 
 impl ControlAuditRelay {
     /// `sink` を持つ helper を fork する。呼び出しプロセスが複数スレッドなら `FailedPrecondition`。
-    /// fork 直後に未回収の自分の子と確認できなければ `Unavailable`（pid を保持しない）。
+    /// fork 直後に未回収の自分の子と確認できなければ `Unavailable`（pid を保持しない）。helper の fork が `EAGAIN` なら
+    /// `Unavailable` に副原因 `ErrorDetail::IsolationForkAgain` を付ける（SEC-4・REPAIR-4）。
     ///
     /// 本番の呼び出し元は無い（supervisor・plugin-cri とも停止シグナルを無視する [`ControlAuditRelay::spawn_ignoring_stop_signals`]
     /// を使う。#3415）。停止シグナルで死んでよい用途（試験）向け。
@@ -842,6 +844,9 @@ impl ControlAuditRelay {
                     ErrorCode::FailedPrecondition,
                     "the audit relay must be started before any thread is created",
                 ));
+            }
+            Err(sys::SysError::Os(errno)) if errno == sys::EAGAIN => {
+                return Err(unavailable().with_detail(ErrorDetail::IsolationForkAgain));
             }
             Err(_) => return Err(unavailable()),
         };
@@ -930,7 +935,8 @@ impl ControlAuditRelay {
     /// helper に記録先（`@audit.log`）を開けるかを期限つきで確かめさせる。記録は 1 件も書かない（SEC-4・REPAIR-5・#2027）。
     ///
     /// 呼び出し元: supervisor の `start`（記録経路を前提に起動してよいかの確認。失敗なら起動を拒否する）。応答が無ければ
-    /// [`AuditSink::record`] と同じく helper を SIGKILL して `Timeout`、開けなければ `Internal` を返す。
+    /// [`AuditSink::record`] と同じく helper を SIGKILL して `Timeout`、開けなければ `Internal` を返す。helper の fork の
+    /// `EAGAIN` が原因なら、`Internal` に副原因 `ErrorDetail::IsolationForkAgain` が付く（REPAIR-4）。
     pub fn probe(&self) -> Result<(), TraitError> {
         let mut frame = vec![0u8; FIXED_LEN];
         if let Some(tag) = frame.first_mut() {
@@ -1037,6 +1043,15 @@ fn ack_for(result: &Result<(), super::AuditWriteFailure>) -> u8 {
     }
 }
 
+/// helper 側: 記録先の確かめの結果を応答の 1 バイトへ写す（副原因の扱いは [`ack_for`] と同じ）。
+fn ack_for_probe(result: &Result<(), TraitError>) -> u8 {
+    match result {
+        Ok(()) => ACK_OK,
+        Err(e) if e.detail() == Some(ErrorDetail::IsolationForkAgain) => ACK_FAIL_FORK_AGAIN,
+        Err(_) => ACK_FAIL,
+    }
+}
+
 /// 親側: 応答の 1 バイトを結果へ写す。fork の `EAGAIN` は `Internal` に副原因を付ける（未知の値は副原因なしの失敗）。
 fn ack_result(ack: [u8; 1]) -> Result<(), TraitError> {
     let primary = match ack {
@@ -1095,7 +1110,6 @@ mod tests {
     #[test]
     fn sec4_4702_fork_again_survives_relay_ack() {
         use super::super::{AuditWriteError, AuditWriteErrorKind as K, AuditWriteFailure};
-        use crate::traits::ErrorDetail;
         let fail = |primary| {
             Err(AuditWriteFailure::new(
                 AuditWriteError::new(primary),
@@ -1117,6 +1131,16 @@ mod tests {
             ))
         );
         assert_eq!(ack_for(&fail(K::IsolationUnavailable)), ACK_FAIL);
+        // 確かめ（probe）も同じ応答へ写す（#5732）。
+        let unavailable = || err(ErrorCode::Unavailable, "x");
+        assert_eq!(ack_for_probe(&Ok(())), ACK_OK);
+        assert_eq!(ack_for_probe(&Err(unavailable())), ACK_FAIL);
+        assert_eq!(
+            ack_for_probe(&Err(
+                unavailable().with_detail(ErrorDetail::IsolationForkAgain)
+            )),
+            ACK_FAIL_FORK_AGAIN
+        );
         for ack in [ACK_FAIL, 7] {
             assert_eq!(
                 got(ack),

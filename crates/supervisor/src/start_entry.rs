@@ -4430,8 +4430,8 @@ mod linux {
         // helper は停止シグナル(SIGTERM・SIGINT)を無視する構築口で作る(#3415)。supervisor 本体はハンドラを持たず停止
         // シグナルで即座に死ぬため、守れるのは到着時に helper が書いている途中の 1 件だけ(`audit_relay` の doc)。
         // 起動前に helper へ保存先を開かせ期限つきで確かめ、開けなければ記録経路なしとして起動を拒否する(SEC-4・#2027)。
-        let relay = crate::audit_relay::open_control_audit_relay(Some(args.root.clone()))
-            .map_err(|e| e.code());
+        let relay = crate::audit_relay::open_control_audit_relay(Some(args.root.clone()));
+        let relay_error = relay.as_ref().err().cloned();
         // helper は fork 時点で委譲 cgroup に属するため、cgroup の準備（自プロセスの退避）へ同伴プロセスとして宣言し、
         // 一緒に退避リーフへ移す（宣言しないと「他のプロセスがいる」として起動が拒否される。CORE-3・SUP-1）。
         let companions: Vec<u32> = relay.as_ref().map(|r| vec![r.pid()]).unwrap_or_default();
@@ -4440,9 +4440,13 @@ mod linux {
         // 進める。ハブが無いと手順 4 の `check_launcher_available` が確実な層を満たせないとして拒否するので、cgroup にも
         // launch にも触れる前に止まる(fail-closed。新規の launch は監査経路が必須のまま。SEC-4・#2027)。
         let audit: Option<Arc<dyn fandhe_container_core::audit_log::AuditSink>> =
-            require_seccomp_audit_sink(relay.map(|relay| {
-                Arc::new(relay) as Arc<dyn fandhe_container_core::audit_log::AuditSink>
-            }))
+            require_seccomp_audit_sink(
+                relay
+                    .map(|relay| {
+                        Arc::new(relay) as Arc<dyn fandhe_container_core::audit_log::AuditSink>
+                    })
+                    .map_err(|e| e.code()),
+            )
             .ok();
         // seccomp の通知への応答ハブ（SEC-4・REPAIR-5・#2025）。スレッドは attach まで作らないので、launch の単一スレッド要求に
         // 触れない。
@@ -4460,6 +4464,10 @@ mod linux {
             supervisor_log_root(&store, &args.root).to_path_buf(),
         );
         let pasta_logs = deps.pasta_log_buffer();
+        // 報告は固定文言なので、記録経路を用意できなかった原因は遅延ログに残す(報告の後の flush が出す。REPAIR-4)。
+        if let Some(e) = &relay_error {
+            pasta_logs.push_audit_relay_unavailable(e);
+        }
         let deps = Box::new(match &audit {
             // relay は launcher の回収点（複数スレッド）の `exit_signal` 監査の記録先にも渡す（#2236）。
             // start の検証（bind・sysfs）の拒否も作業スレッド（複数スレッド）で出るため relay へ渡す（#2481）。

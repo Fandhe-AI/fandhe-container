@@ -13,6 +13,10 @@ use std::time::Duration;
 #[path = "../../net/tests/support/exclusive_dir.rs"]
 mod exclusive_dir;
 
+#[cfg(target_os = "linux")]
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
+
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-cri");
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -139,6 +143,69 @@ fn insecure_socket_dir_exits_one_without_echoing_path() {
     assert!(o.stderr.starts_with("error: "), "stderr: {}", o.stderr);
     assert!(!o.stderr.contains("fcpc-insecure"));
     assert_eq!(o.stdout, "");
+}
+
+/// SEC-4・REPAIR-4・#5732: 監査の記録経路を用意できないときの 1 行。記録先がディレクトリなら従来の文言のまま、
+/// プロセス数の上限で helper を fork できなければ、末尾に副原因が付く。どちらも socket を作る前に終了コード 1。
+#[cfg(target_os = "linux")]
+#[test]
+fn sec4_5732_audit_log_failure_names_the_fork_limit() {
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let run_in = |xdg: &std::path::Path, mut cmd: Command| {
+        let sock = xdg.join("s.sock");
+        cmd.arg("--socket").arg(&sock).env_clear();
+        cmd.env("XDG_RUNTIME_DIR", xdg);
+        let o = reap::output_within(&mut cmd, DEADLINE)
+            .unwrap_or_else(|e| panic!("plugin binary: {e}"));
+        assert!(!sock.exists());
+        assert!(o.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+        (o.status.code(), stderr)
+    };
+
+    let xdg = Guard(exclusive_dir::create("fcpc-5732d").expect("mkdir xdg"));
+    let root = xdg.0.join("fandhe-container");
+    exclusive_dir_child(&root);
+    std::fs::create_dir(root.join("@audit.log")).expect("a directory as the audit log");
+    assert_eq!(
+        run_in(&xdg.0, Command::new(BIN)),
+        (
+            Some(1),
+            "error: INTERNAL: failed to open the audit log\n".to_owned()
+        )
+    );
+
+    if nproc_limit::skip_if_exempt("sec4_5732_audit_log_failure_names_the_fork_limit") {
+        return;
+    }
+    nproc_limit::require_prlimit();
+    let xdg = Guard(exclusive_dir::create("fcpc-5732f").expect("mkdir xdg"));
+    // 上限は起動するプログラムだけに掛かる（試験自身の上限は変えない）。
+    let mut limited = Command::new("prlimit");
+    limited.args(["--nproc=1:", BIN]);
+    assert_eq!(
+        run_in(&xdg.0, limited),
+        (
+            Some(1),
+            "error: UNAVAILABLE: failed to open the audit log (primary: isolation_fork_again)\n"
+                .to_owned()
+        )
+    );
+}
+
+/// 本人だけが書ける（0700）ディレクトリを新しく作る。
+#[cfg(target_os = "linux")]
+fn exclusive_dir_child(path: &std::path::Path) {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .expect("mkdir the state root");
 }
 
 /// CRI-6・SEC-1・REPAIR-4・#4340: 置き先のディレクトリが無い指定は、状態ルート・socket に触る前に固定文言で起動を断る。

@@ -142,7 +142,17 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 | `ControlAuditRelay` | helper が別の失敗応答（`ACK_FAIL_FORK_AGAIN`）を返し、親が `Internal` に同じ副原因を付ける。成功応答と待ちの期限は変えない |
 | 構造化ログ | supervisor の `rejection_audit_record_failed`・`pasta_audit_unavailable` と plugin-cri の `create_audit_record_failed` に、副原因があるときだけ `"primary":"isolation_fork_again"` を足す。実リレーの失敗応答からログ行までの照合（#4931）は `create_destination_audit_relay`・`start_destination_audit_relay` と、委譲 cgroup が要る `rejection_audit_record_failed` だけ `supervisor_bin_real` のシナリオ M |
 | リレーのほかの呼び出し元（#4930） | supervisor の制御チャネルの観測は `control_audit_unavailable` に、plugin-cri の peer 認証の拒否の配送は `plugin_peer_audit_unavailable` に、同じ `"primary"` を足す。seccomp の通知のハブは `seccomp_audit_unrecorded` の行を副原因ごとに分け、`EAGAIN` の件数の行だけに `"primary"` を足す（同じ `event` の `count` の合計は変わらない）。照合は `start_destination_audit_relay`・`create_destination_audit_relay` |
+| 起動の前の確かめ（#5732） | `FileAuditSink::probe_primary` は `Unavailable` に、`ControlAuditRelay::probe` は記録と同じ応答から `Internal` に、helper 自身の fork の `EAGAIN` は `Unavailable` に、同じ副原因を付ける。出す行は表の下 |
 | CLI の exec（#4929） | sink が stderr へ出せなかった通知の行を `UndeliveredNotices` に残し、`exec` の本体（委譲スコープの中の子）が終了時に最後のエラー行の直前へ出す。全体で 2 秒の期限つき。スレッドを作れず stderr が pipe なら、`O_NONBLOCK` で開き直して 4096 バイト以下を 1 回で書く（共有の記述のフラグは変えない）。親は届いた順に転送するだけで、プロセス間の新しい受け渡しは無い |
+
+起動の前の確かめの失敗（#5732）: 以前は `probe_primary` と helper の応答が種別を捨てており、呼び出し元に副原因が届かなかった。呼び出し元が出す行は次のとおり。`code` は、確かめの失敗なら `INTERNAL`（期限までに応答が無ければ `TIMEOUT`）、helper を fork できなければ `UNAVAILABLE`。
+
+| 呼び出し元 | 出す行 |
+| ---------- | ------ |
+| supervisor の start | 報告は固定文言（`FAILED_PRECONDITION`）のまま変えない。supervisor のログに `{"component":"supervisor","event":"audit_relay_unavailable","code":"INTERNAL","primary":"isolation_fork_again"}` を、遅延バッファの監査の枠から報告の後に 1 行出す。副原因が無い失敗でも出し、`"primary"` を省く |
+| plugin-cri の起動 | stderr の `error: INTERNAL: failed to open the audit log` の末尾に、副原因があるときだけ、空白 1 つと `(primary: isolation_fork_again)` を足す |
+
+照合は `start_destination_audit_relay`・`start_pasta_tamper_audit`・`create_destination_audit_relay`・`startup_cli`。
 
 残余（CLI の exec）: 次の行は残らない。二重に出さないことと待ち続けないこと（REPAIR-5）を優先する。
 
@@ -189,7 +199,7 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 - plugin-cri の stderr が端末・通常ファイル・開き直せない FIFO のときは、診断の行は出ず欠落件数だけが残る（peer 認証の監査の転送を止めないため。REPAIR-5）
 - リレーの応答が期限に間に合わなければ、親は `Timeout` だけを知り、副原因は付かない
 - exec の親の seccomp の応答者（`ExecResponder`）は記録先がリレーではなく `FileAuditSink` で、副原因を件数に分けない（読み手の plugin-cri の診断が `primary` の欄を受けないため。[#5733](https://github.com/Fandhe-AI/fandhe-container/issues/5733)）
-- 起動の前の確かめ（`probe()`）の失敗は、副原因をログに残さない（[#5732](https://github.com/Fandhe-AI/fandhe-container/issues/5732)）
+- supervisor 自身もプロセス数の上限に達していると、ログの保存先を開く手順 2b のスレッドの作成が先に失敗する。報告は `INTERNAL`（`failed to spawn the log prepare worker`）になり、`audit_relay_unavailable` は出ない（#5732）
 
 ## 8. 配線状況の一覧（マウント検証/API 層など）
 

@@ -183,6 +183,15 @@ impl PastaLogBuffer {
         }
     }
 
+    /// 起動の前に監査の記録経路（relay）を用意できなかったことの 1 行 `audit_relay_unavailable` を積む（SEC-4・REPAIR-4）。
+    ///
+    /// start の報告は固定文言のままなので、元のコードと副原因はこの行だけに残る。
+    pub fn push_audit_relay_unavailable(&self, error: &TraitError) {
+        let (code, detail) = (Some(error.code()), error.detail());
+        let line = crate::start_entry::event_line("audit_relay_unavailable", code, detail);
+        self.push_audit_failure(line, code, detail);
+    }
+
     /// 監査の記録失敗の行を取り出す。捨てた行があれば、最後に件数の 1 行を足す。
     pub(crate) fn take_audit_failures(&self) -> Vec<String> {
         let AuditFailures {

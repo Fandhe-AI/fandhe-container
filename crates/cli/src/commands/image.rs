@@ -775,8 +775,12 @@ fn open_image_store_recorded(
     root: &std::path::Path,
     recorder: &Arc<OpRecorder>,
 ) -> Result<ImageStore, CliExit> {
-    open_image_store(root)
-        .map(|s| s.with_recorder(Arc::new(CliOciRecorder::new(Arc::clone(recorder)))))
+    open_image_store(root).map(|s| record_store_ops(s, recorder))
+}
+
+/// 開いたストアの操作（`oci.store.lock` など）を `recorder` へ記録させる（create / delete と共有。REPAIR-4・OCI-1）。
+pub(super) fn record_store_ops(store: ImageStore, recorder: &Arc<OpRecorder>) -> ImageStore {
+    store.with_recorder(Arc::new(CliOciRecorder::new(Arc::clone(recorder))))
 }
 
 /// `--image-root` を決める。省略時は既定の位置を解決する（解決はディレクトリを作らない。`image_root` module）。

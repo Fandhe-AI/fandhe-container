@@ -17,8 +17,14 @@
 //!
 //! CLI に `pull` サブコマンドは無い（pull は plugin-cri の `PullImage` だけが受け持つ）。展開は `create --image --unpack`
 //! の経路（`image_unpack::StoreImageRootfsUnpacker`）が同じアダプタを通して `oci.blob.verify` / `oci.layer.extract` 等を create の
-//! `Runtime` の `OpRecorder` へ記録する。未実装: create / delete が開く `ImageStore` への `ImageStore::with_recorder`（`oci.store.lock`
-//! 等の store 階層の計装）は未配線で、`Runtime` が `Arc<OpRecorder>` を持つため `PendingImage::bind` に足せば済む（OCI-1）。
+//! `Runtime` の `OpRecorder` へ記録する。
+//!
+//! create / delete が開く `ImageStore` も `image::record_store_ops` で同じ記録器へつなぐ。delete も参照の解除で create と同じ
+//! 排他（`oci.store.lock`）を待つため、待ち時間と時間切れを同じ名前で追えるように揃える（OCI-7）。
+//!
+//! 未配線（どちらも #5776）:
+//! - `create --image <name:tag>` のタグ解決の `oci.store.lock` 1 回（記録器を持つ `Runtime` ができる前に走る。失敗は `create` の失敗に載る）
+//! - `up` の事前検査が開く `ImageStore`（記録器を持たない経路）
 
 use std::fmt;
 use std::sync::Arc;

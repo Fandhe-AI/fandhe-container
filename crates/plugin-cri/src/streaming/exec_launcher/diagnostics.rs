@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_core::exec::SealedCopyUnavailable;
 use fandhe_container_core::exec::{EntrypointExecMode, ExecChildStep, IsolationStage};
-use fandhe_container_core::traits::ErrorCode;
+use fandhe_container_core::traits::{ErrorCode, ErrorDetail};
 use fandhe_container_supervisor::seccomp_notify::SeccompReportEvent;
 use fandhe_container_supervisor::stream_exec::diag::HelperStage;
 
@@ -112,6 +112,8 @@ struct Fields {
     event: Option<SeccompReportEvent>,
     /// `count`（整数として検証するだけで値は保持せず、出力へも写さない）。
     has_count: bool,
+    /// seccomp 集計行の `primary`（閉じた語彙の値と一致したかだけを持ち、出力へは写さない）。
+    has_primary: bool,
     /// `message`（値は捨てるので、混入の検出だけのために見たかを持つ）。
     has_message: bool,
 }
@@ -311,6 +313,7 @@ fn parse_reason(v: &str) -> Option<&'static str> {
 /// 語彙内の行（毎回の exec で出る `entrypoint_mode` など）は出さずに件数だけ数える。
 /// supervisor の seccomp の集計行（`component=supervisor`・`event`・`count`）も後者で、`event` は
 /// supervisor の公開語彙（`SeccompReportEvent`）で引き直し、他の欄の混入・欠落があれば解釈できない行にする。
+/// `primary` は、`event` が `Unrecorded` で値が `isolation_fork_again` のときだけ受ける（#5733）。
 ///
 /// # 残余（REPAIR-3）
 /// - helper（supervisor の `stream_exec::helper`）が起動の失敗を
@@ -449,6 +452,11 @@ fn classify(line: &[u8]) -> Classified {
                     ok
                 }
             },
+            // 記録に失敗した集計行の副原因。受ける値は 1 つだけ。
+            "primary" => {
+                f.has_primary = s == Some(ErrorDetail::IsolationForkAgain.as_str());
+                f.has_primary
+            }
             _ => false,
         };
         if !ok {
@@ -475,8 +483,9 @@ fn classify(line: &[u8]) -> Classified {
             return Classified::Unparsed;
         }
     }
-    // seccomp の集計行は「supervisor・語彙内の event・count」だけの組に限る。他の欄の混入・欠落は解釈できない行。
-    if f.event.is_some() || f.has_count {
+    // seccomp の集計行は「supervisor・語彙内の event・count」の組に限り、`primary` は `Unrecorded` にだけ付く。
+    // 他の欄の混入・欠落は解釈できない行。
+    if f.event.is_some() || f.has_count || f.has_primary {
         let only_report = f.event.is_some()
             && f.has_count
             && f.component == Some("supervisor")
@@ -487,7 +496,8 @@ fn classify(line: &[u8]) -> Classified {
             && f.code.is_none()
             && f.stage.is_none()
             && f.errno.is_none()
-            && !f.has_message;
+            && !f.has_message
+            && (!f.has_primary || f.event == Some(SeccompReportEvent::Unrecorded));
         return if only_report {
             Classified::Ignored
         } else {

@@ -850,6 +850,7 @@ impl ExecSeccompAudit {
             suppressed: 0,
             late: 0,
             unrecorded: 0,
+            unrecorded_fork_again: 0,
             target_gone: 0,
             pid_unresolved: 0,
             respond_failed: 0,
@@ -3554,7 +3555,7 @@ mod tests {
         let _ = child.wait();
     }
 
-    /// SEC-4・SUP-6・#2632: 応答期限で打ち切った記録の件数が、固定語彙の 1 行として出力先へ届く。0 件の集計は何も書かない。
+    /// SEC-4・SUP-6・#2632・#5733: 記録できなかった件数が、副原因ごとの固定語彙の行として出力先へ届く。0 件の集計は何も書かない。
     #[test]
     fn sec4_2632_exec_responder_report_reaches_fd2_as_unrecorded_line() {
         let (tx, rx) = UnixStream::pair().unwrap();
@@ -3562,7 +3563,8 @@ mod tests {
             tx.as_fd(),
             CounterSnapshot {
                 recorded: 1,
-                unrecorded: 2,
+                unrecorded: 3,
+                unrecorded_fork_again: 1,
                 ..CounterSnapshot::default()
             },
         );
@@ -3572,7 +3574,10 @@ mod tests {
         std::io::Read::read_to_string(&mut &rx, &mut got).unwrap();
         assert_eq!(
             got,
-            "{\"component\":\"supervisor\",\"event\":\"seccomp_audit_unrecorded\",\"count\":2}\n"
+            concat!(
+                "{\"component\":\"supervisor\",\"event\":\"seccomp_audit_unrecorded\",\"count\":2}\n",
+                "{\"component\":\"supervisor\",\"event\":\"seccomp_audit_unrecorded\",\"count\":1,\"primary\":\"isolation_fork_again\"}\n"
+            )
         );
     }
 

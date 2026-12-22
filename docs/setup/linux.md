@@ -145,6 +145,22 @@ fandhe-container doctor
 
 `delete` は cgroup の配置を記録したコンテナを消すとき、実行中の cgroup が委譲されている必要がある。通常のログインセッション（SSH・TTY ログイン）の cgroup は委譲されていないため、そのまま実行すると失敗する（事前に doctor の `CGROUP_NOT_DELEGATED` で確かめられる）。委譲されたスコープの中で実行する。
 
+## 状態ルートとイメージルートの置き場所
+
+状態ルート（`--root`）とイメージルート（`--image-root`）は、ローカルのファイルシステム（tmpfs・ext4・xfs・btrfs など）に置く。
+FUSE（sshfs など）とネットワークのファイルシステム（NFS・SMB など）の上は対象外である（REPAIR-5・CLI-1・#4785）。
+
+- 既定の場所: 状態ルートは rootless で `$XDG_RUNTIME_DIR/fandhe-container`、イメージルートは `<状態ルート>/.cri/images`。
+  多くの環境でローカルの tmpfs になる
+- 起きること: 下のデーモンや接続先が応答しなくなると、CLI のコマンドが戻らなくなることがある。一部の経路だけは期限で
+  `TIMEOUT`（終了コード 7）になる
+- 確かめ方: `findmnt -T <ルートのパス>` の `FSTYPE` を見る（`fuse.*`・`nfs`・`cifs` なら対象外）
+- 対処: 接続先やデーモンを復旧させる。戻らないときは、コマンドを止めてからそのファイルシステムをアンマウントし、
+  ローカルのパスを `--root`・`--image-root` に指定し直す。FUSE の待ちは `SIGKILL` でも終わらないことがあり、
+  その場合はデーモンの復旧かアンマウントが先になる
+
+どの操作に期限があるかの一覧と理由は [cli-store-io-deadlines.md](../design/cli-store-io-deadlines.md) にある。
+
 ## CRI plugin（`fandhe-container-plugin-cri`）を使う場合
 
 CRI plugin の `start`・`kill`・`stop`・`delete` は CLI と同じ経路で supervisor を使う（#2434・CRI-2）。

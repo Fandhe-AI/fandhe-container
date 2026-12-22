@@ -269,7 +269,14 @@ impl TraitError {
         self.detail
     }
 
-    /// `new` に渡されたメッセージが上限を超え、切り詰められたかを返す。
+    /// 渡した `message` が、別の境界で既に切り詰められていた印を立てる（ERR-4）。
+    #[must_use]
+    pub fn with_message_truncated(mut self) -> Self {
+        self.message_truncated = true;
+        self
+    }
+
+    /// メッセージが切り詰められたか（`new` の上限か、[`Self::with_message_truncated`] の印）を返す。
     pub fn message_truncated(&self) -> bool {
         self.message_truncated
     }

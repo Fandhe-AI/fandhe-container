@@ -141,13 +141,19 @@ const EOF_MESSAGE: &str = "supervisor exited without reporting a start result (s
 /// 受信結果を `start` の結果へ写す（ERR-1・ERR-2）。報告は untrusted として復号で検証済みの値だけを使い、
 /// 壊れた報告は `INTERNAL` で fail-closed にする（利用者の引数の誤りではないため `INVALID_ARGUMENT` には写さない）。
 /// 委譲が効いていない場合の判定は supervisor の `detect` / `prepare` が行い、その報告をここで写す。
+/// 報告の切り詰めの印は [`OciRuntimeError::message_truncated`] へ引き継ぐ（ERR-4）。
 fn map_received(received: Received) -> Result<NonZeroU32, OciRuntimeError> {
     const MALFORMED: &str = "supervisor start report is malformed";
     match received {
         Received::Line(bytes) => match StartReport::decode(&bytes) {
             Ok(StartReport::Started { pid }) => Ok(pid),
             Ok(StartReport::Failed { code, message, .. }) => {
-                Err(start_error(code, message.as_str()))
+                let e = start_error(code, message.as_str());
+                Err(if message.is_truncated() {
+                    e.with_message_truncated()
+                } else {
+                    e
+                })
             }
             Err(_) => Err(start_error(ErrorCode::Internal, MALFORMED)),
         },
@@ -1105,6 +1111,22 @@ mod tests {
             "production process launcher is not available yet"
         );
         fx.assert_state_untouched();
+    }
+
+    /// ERR-4・ERR-1（#4767）: 報告の切り詰めの印は `OciRuntimeError` に引き継がれ、`message` には残らない。印が無ければ立たない。
+    #[test]
+    fn err4_4767_cli_carries_the_truncated_mark() {
+        let fx = Fixture::new("err-truncated");
+        for (mark, truncated) in [("[truncated] ", true), ("", false)] {
+            let script = format!("printf 'FCSUP1 ERR UNAVAILABLE 9 {mark}launch failed\\n'");
+            let (result, child) = launch_and_receive(fx.fake(&script), Duration::from_secs(10));
+            reap(child);
+            let e = result.expect_err("failed");
+            assert_eq!(
+                (e.code(), e.message(), e.message_truncated()),
+                (ErrorCode::Unavailable, "launch failed", truncated)
+            );
+        }
     }
 
     /// CORE-2・REPAIR-5: 報告された TIMEOUT は受信期限切れではない（呼び出し側が kill しない判断に使う）。

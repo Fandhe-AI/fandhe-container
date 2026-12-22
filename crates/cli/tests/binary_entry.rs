@@ -1843,6 +1843,48 @@ fn sec4_2716_start_exec_stage_failure_is_shown_with_code_and_fixed_message() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// ERR-4・ERR-1・CLI-1（#4767）: supervisor が切り詰めた `message` は、stderr の構造化エラーで本文 500 バイトと
+/// `"truncated":true` になる。印の無い行（印を知らない supervisor が 512 バイトで切った行）は `truncated` を載せない。
+/// どちらも終了コードは報告の `CODE` に対応する 9。
+#[cfg(target_os = "linux")]
+#[test]
+fn err4_4767_start_error_line_shows_the_truncated_mark() {
+    use fandhe_container_core::oci_runtime::{LifecycleOp, OciRuntimeError};
+    use fandhe_container_core::traits::ErrorCode;
+    use fandhe_container_supervisor::start_contract::StartReport;
+
+    let tmp = TmpDir::new("err4767");
+    let dir = isolated_cli_dir("err4767");
+    let cli = dir.join("fandhe-container");
+    let (_root, root_s) = prepare_c1(&tmp, &cli);
+    let scope = FakeScope::new(&dir, &tmp);
+    let long = OciRuntimeError::new(LifecycleOp::Start, ErrorCode::Unavailable, "y".repeat(513));
+
+    for (line, tail) in [
+        (
+            StartReport::failed(&long).encode(),
+            format!("\"{}\",\"truncated\":true", "y".repeat(500)),
+        ),
+        (
+            format!("FCSUP1 ERR UNAVAILABLE 9 {}\n", "y".repeat(512)),
+            format!("\"{}\"", "y".repeat(512)),
+        ),
+    ] {
+        install_fake_supervisor(&dir, &format!("printf '%s\\n' '{}'", line.trim_end()));
+        let out = scope.run(&cli, &["--root", &root_s, "start", "c1"], &[]);
+        assert_eq!(out.status.code(), Some(9));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!(
+                "{{\"level\":\"error\",\"event\":\"oci_runtime_error\",\"op\":\"start\",\
+                 \"code\":\"UNAVAILABLE\",\"message\":{tail}}}\n"
+            )
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// SEC-5・CLI-1・ERR-1・REPAIR-12（#4709・PR #4904）: 実バイナリの `start` は、uid の 4 位置（実・実効・保存・fs）のどれか 1 つが
 /// 0 の `/proc/self/status`（試験専用 feature `start-status-test-support` の環境変数で与える。本物の root は使わない）で、
 /// 対象と supervisor が在り権限検査に到達する条件のとき、終了コード 6・stdout 空・stderr の構造化エラー

@@ -1,8 +1,21 @@
 //! 専用のログスレッドを作れない supervisor が、成功した start の後に監視へ入り、作れるようになってから溜めた行を
-//! 出すことの試験（SUP-1・SEC-4・REPAIR-5・#5739）。上限を下げるため、子プロセスの役で行う。
+//! supervisor のログへ出すことの結合試験（SUP-1・SEC-4・REPAIR-5・#5739）。
+//!
+//! 公開 API（`run_start_until_observing`・`run_supervised`・`supervisor_log::open`）を通す。bin の start の成功には
+//! 本物の launcher と委譲 cgroup が要り、既定の CI の `tests/*.rs` では作れない。bin を通す試験は #5749 で扱う。
+//! 上限を下げるため子プロセスの役で行う。stderr 出口はプロセス単位のため、役は 1 つだけ置く。
 
-use std::io::Write;
+#![cfg(target_os = "linux")]
+
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+#[path = "../../core/tests/support/scratch_root.rs"]
+mod scratch_root;
+
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,33 +27,40 @@ use fandhe_container_core::oci_runtime::{
     StartTimeouts, create,
 };
 use fandhe_container_core::traits::{
-    ContainerId, CreateRequest, ErrorCode, StartRequest, StateRecord, StateRevision, StateStore,
-    TraitError,
+    ContainerId, CreateRequest, StartRequest, StateRecord, StateRevision, StateStore, TraitError,
 };
 
-use crate::pasta_attach::PastaLogBuffer;
-use crate::restart::RestartPolicy;
-use crate::run::StopToken;
-use crate::start_entry::{StartDeps, run_start_until_observing, run_supervised};
+use fandhe_container_supervisor::pasta_attach::PastaLogBuffer;
+use fandhe_container_supervisor::restart::RestartPolicy;
+use fandhe_container_supervisor::run::StopToken;
+use fandhe_container_supervisor::start_entry::{
+    StartDeps, run_start_until_observing, run_supervised,
+};
+use fandhe_container_supervisor::state::open_default_store;
+use fandhe_container_supervisor::stderr_sink::{flush_stderr, install_stderr_writer};
+use fandhe_container_supervisor::supervisor_log;
 
 const ROLE_ENV: &str = "FANDHE_TEST_5739_ROLE";
 
-/// 書かれた内容。専用スレッド以外が書いたら、止まる書き手で監視に入れない形なので、役を失敗で終える。
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+/// supervisor のログファイル。
+#[derive(Clone)]
+struct Log(PathBuf);
 
-impl Write for Log {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if std::thread::current().name() != Some("supervisor-stderr") {
-            println!("\nresult the caller wrote the log directly");
-            std::process::exit(3);
-        }
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
+impl Log {
+    fn read(&self) -> String {
+        std::fs::read_to_string(&self.0).expect("read the supervisor log")
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+}
+
+/// 実行ごとに変わる経過時間（`_us":` の後の数字）を除いた行。
+fn without_elapsed(line: &str) -> String {
+    let mut parts = line.split("_us\":");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        out.push_str("_us\":");
+        out.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit()));
     }
+    out
 }
 
 /// 上限を戻す子。上限を下げる前に起動し、標準入力を閉じると元の値へ戻す。
@@ -72,13 +92,13 @@ impl LaunchedProcess for Proc {
     }
     fn wait(&self, timeout: Duration) -> Result<Option<ProcessExit>, TraitError> {
         if let Some(mut child) = self.restorer.lock().unwrap().take() {
-            crate::nproc_limit::assert_no_new_thread();
-            assert!(self.log.0.lock().unwrap().is_empty());
+            nproc_limit::assert_no_new_thread();
+            assert!(self.log.read().is_empty());
             println!("\nresult monitoring");
             drop(child.stdin.take());
             assert!(child.wait().expect("restorer").success());
         }
-        if self.log.0.lock().unwrap().is_empty() && Instant::now() < self.until {
+        if self.log.read().is_empty() && Instant::now() < self.until {
             std::thread::sleep(timeout.min(Duration::from_millis(10)));
             return Ok(None);
         }
@@ -101,7 +121,7 @@ impl ProcessLauncher for Launcher {
         _timeout: Duration,
     ) -> Result<Box<dyn LaunchedProcess>, TraitError> {
         let restorer = spawn_restorer();
-        crate::nproc_limit::lower_own_nproc();
+        nproc_limit::lower_own_nproc();
         Ok(Box::new(Proc {
             log: self.0.clone(),
             restorer: Mutex::new(Some(restorer)),
@@ -158,7 +178,7 @@ fn sup1_5739_monitor_without_a_log_thread_role() {
     if std::env::var_os(ROLE_ENV).is_none() {
         return;
     }
-    let scratch = crate::scratch_root::ScratchDir::new("fandhe-sup-5739", Duration::from_secs(10));
+    let scratch = scratch_root::ScratchDir::new("fandhe-sup-5739", Duration::from_secs(10));
     let private = std::fs::Permissions::from_mode(0o700);
     let (bundle, root) = (scratch.path().join("bundle"), scratch.path().join("state"));
     std::fs::create_dir_all(bundle.join("rootfs")).unwrap();
@@ -171,16 +191,17 @@ fn sup1_5739_monitor_without_a_log_thread_role() {
 "linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"user"},{"type":"uts"},{"type":"ipc"}]}}"#,
     )
     .unwrap();
-    let store = crate::state::open_default_store(Some(root)).unwrap();
+    let store = open_default_store(Some(root.clone())).unwrap();
     let id = ContainerId::new("c-5739").unwrap();
     let req = CreateRequest::new(id.clone(), bundle).unwrap();
     create(store.as_ref(), &OpRecorder::new(), &req).unwrap();
 
-    let log = Log::default();
-    crate::stderr_sink::install_stderr_writer(Box::new(log.clone())).expect("install");
+    let writer = supervisor_log::open(&root, &id).expect("open the supervisor log");
+    install_stderr_writer(Box::new(writer)).expect("install");
+    let log = Log(supervisor_log::log_dir(&root).join("c-5739.log"));
     let buffer = Arc::new(PastaLogBuffer::new());
     for line in ["audit 1\n", "audit 2\n"] {
-        buffer.push_audit_failure(line.to_owned(), Some(ErrorCode::Internal), None);
+        buffer.push(line.to_owned());
     }
     let timeouts = StartTimeouts::new(
         Duration::from_millis(100),
@@ -203,7 +224,7 @@ fn sup1_5739_monitor_without_a_log_thread_role() {
         || LegacyTiocsti::Disabled,
     )
     .unwrap_or_else(|_| panic!("start: {}", String::from_utf8_lossy(&out)));
-    assert_eq!(out, b"FCSUP1 OK 4242\n");
+    print!("\nresult report {}", String::from_utf8(out).unwrap());
     let code = run_supervised(
         store,
         id,
@@ -212,30 +233,29 @@ fn sup1_5739_monitor_without_a_log_thread_role() {
         &timeouts,
         &StopToken::new(),
     );
-    let _ = crate::stderr_sink::flush_stderr(Duration::from_secs(5));
-    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let _ = flush_stderr(Duration::from_secs(5));
     println!("result exit {code}");
-    for line in logged.lines().take(2) {
-        println!("result log {line}");
+    // 監視に入る前に溜めたのは 3 行。続く監視の行は待ちの回数で数が変わる。
+    for line in log.read().lines().take(3) {
+        println!("result log {}", without_elapsed(line));
     }
-    println!("result more={}", logged.lines().count() > 2);
 }
 
-/// SUP-1・SEC-4・REPAIR-5・#5739: 専用のログスレッドを作れなくても、成功した start は呼び出し元でログを書かずに監視へ入る。
-/// 監視中に作れるようになったら、溜めた監査の記録失敗の行を先頭に、元の順で出す。
+/// SUP-1・SEC-4・REPAIR-5・#5739: 専用のログスレッドを作れなくても、成功した start は `FCSUP1 OK` を返して監視へ入る。
+/// 監視中に作れるようになったら、溜めた行を先頭に、元の順で supervisor のログへ出す。
 #[test]
 fn sup1_sec4_5739_start_monitors_without_a_log_thread_and_writes_later() {
-    if crate::nproc_limit::skip_if_exempt(
+    if nproc_limit::skip_if_exempt(
         "sup1_sec4_5739_start_monitors_without_a_log_thread_and_writes_later",
     ) {
         return;
     }
-    crate::nproc_limit::require_prlimit();
+    nproc_limit::require_prlimit();
     let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
     cmd.args(["--exact", "--nocapture"])
-        .arg("held_log_tests::sup1_5739_monitor_without_a_log_thread_role")
+        .arg("sup1_5739_monitor_without_a_log_thread_role")
         .env(ROLE_ENV, "1");
-    let out = crate::reap::output_within(&mut cmd, Duration::from_secs(60)).expect("run the role");
+    let out = reap::output_within(&mut cmd, Duration::from_secs(60)).expect("run the role");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let lines: Vec<&str> = stdout
@@ -245,11 +265,16 @@ fn sup1_sec4_5739_start_monitors_without_a_log_thread_and_writes_later() {
     assert_eq!(
         lines,
         [
+            "result report FCSUP1 OK 4242",
             "result monitoring",
             "result exit 0",
-            "result log audit 1",
-            "result log audit 2",
-            "result more=true",
+            "result log stderr audit 1",
+            "result log stderr audit 2",
+            concat!(
+                r#"result log stderr {"component":"supervisor","event":"start_metrics","ops":["#,
+                r#"{"op":"start","success":1,"failure":0,"p95_us":,"max_us":},"#,
+                r#"{"op":"supervisor.start","success":1,"failure":0,"p95_us":,"max_us":}],"dropped_records":0}"#,
+            ),
         ],
         "{}: {stdout}{stderr}",
         out.status

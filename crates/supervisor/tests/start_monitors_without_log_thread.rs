@@ -1,9 +1,10 @@
 //! 専用のログスレッドを作れない supervisor が、成功した start の後に監視へ入り、作れるようになってから溜めた行を
-//! supervisor のログへ出すことの結合試験（SUP-1・SEC-4・REPAIR-5・#5739）。
+//! supervisor のログへ出すことの結合試験（SUP-1・SEC-4・REPAIR-5・#5739）。出力の捕捉を始められない場合に、
+//! コンテナを回収して `Stopped` を記録することも確かめる（#5763）。
 //!
 //! 公開 API（`run_start_until_observing`・`run_supervised`・`supervisor_log::open`）を通す。bin の start の成功には
 //! 本物の launcher と委譲 cgroup が要り、既定の CI の `tests/*.rs` では作れない。bin を通す試験は #5749 で扱う。
-//! 上限を下げるため子プロセスの役で行う。stderr 出口はプロセス単位のため、役は 1 つだけ置く。
+//! 上限を下げるため子プロセスの役で行う。stderr 出口はプロセス単位のため、1 つの子で役を 1 回だけ動かす。
 
 #![cfg(target_os = "linux")]
 
@@ -23,11 +24,12 @@ use std::time::{Duration, Instant};
 use fandhe_container_core::legacy_tiocsti::LegacyTiocsti;
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::oci_runtime::{
-    LaunchMode, LaunchSpec, LaunchedProcess, NoProcessEvidence, ProcessExit, ProcessLauncher,
-    StartTimeouts, create,
+    ContainerOutput, LaunchMode, LaunchSpec, LaunchedProcess, NoProcessEvidence, ProcessExit,
+    ProcessLauncher, StartTimeouts, create,
 };
 use fandhe_container_core::traits::{
-    ContainerId, CreateRequest, StartRequest, StateRecord, StateRevision, StateStore, TraitError,
+    ContainerId, CreateRequest, GetStateRequest, StartRequest, StateRecord, StateRevision,
+    StateStore, TraitError,
 };
 
 use fandhe_container_supervisor::pasta_attach::PastaLogBuffer;
@@ -40,7 +42,9 @@ use fandhe_container_supervisor::state::open_default_store;
 use fandhe_container_supervisor::stderr_sink::{flush_stderr, install_stderr_writer};
 use fandhe_container_supervisor::supervisor_log;
 
+/// 子の役を選ぶ環境変数。値が [`WITH_OUTPUT`] なら、コンテナに出力を持たせる（捕捉を始められず監視に入らない）。
 const ROLE_ENV: &str = "FANDHE_TEST_5739_ROLE";
+const WITH_OUTPUT: &str = "with-output";
 
 /// supervisor のログファイル。
 #[derive(Clone)]
@@ -81,6 +85,7 @@ fn spawn_restorer() -> Child {
 
 /// 最初の監視の待ちで上限を戻し、溜めた行がログへ出てから終了を返すコンテナ。
 struct Proc {
+    output: Mutex<Option<ContainerOutput>>,
     log: Log,
     restorer: Mutex<Option<Child>>,
     until: Instant,
@@ -108,7 +113,12 @@ impl LaunchedProcess for Proc {
         }
         Ok(Some(ProcessExit::Exited(0)))
     }
+    fn take_output(&self) -> Option<ContainerOutput> {
+        self.output.lock().unwrap().take()
+    }
     fn terminate(&self, _timeout: Duration) -> Result<(), TraitError> {
+        nproc_limit::assert_no_new_thread();
+        println!("\nresult terminate");
         Ok(())
     }
 }
@@ -124,12 +134,19 @@ impl ProcessLauncher for Launcher {
         _spec: &LaunchSpec,
         _timeout: Duration,
     ) -> Result<Box<dyn LaunchedProcess>, TraitError> {
-        let restorer = spawn_restorer();
+        let with_output = std::env::var(ROLE_ENV).is_ok_and(|v| v == WITH_OUTPUT);
+        let output = with_output.then(|| ContainerOutput {
+            stdout: Some(Box::new(std::io::empty())),
+            stderr: None,
+        });
+        // 捕捉を始められない役では、記録が終わるまで上限を戻さない。
+        let restorer = output.is_none().then(spawn_restorer);
         // 中の `prlimit` の待ちは、親の `output_within` の期限で切る（`nproc_limit` の決まり）。
         nproc_limit::lower_own_nproc();
         Ok(Box::new(Proc {
+            output: Mutex::new(output),
             log: self.0.clone(),
-            restorer: Mutex::new(Some(restorer)),
+            restorer: Mutex::new(restorer),
             until: Instant::now() + Duration::from_secs(10),
         }))
     }
@@ -231,8 +248,8 @@ fn sup1_5739_monitor_without_a_log_thread_role() {
     .unwrap_or_else(|_| panic!("start: {}", String::from_utf8_lossy(&out)));
     print!("\nresult report {}", String::from_utf8(out).unwrap());
     let code = run_supervised(
-        store,
-        id,
+        Arc::clone(&store),
+        id.clone(),
         running,
         RestartPolicy::No,
         &timeouts,
@@ -240,26 +257,28 @@ fn sup1_5739_monitor_without_a_log_thread_role() {
     );
     let _ = flush_stderr(Duration::from_secs(5));
     println!("result exit {code}");
+    let record = store.get(&GetStateRequest::new(id)).expect("get");
+    let (state, pid) = (
+        record.status().state(),
+        record.supervision().supervisor_pid(),
+    );
+    println!("result state {state:?} supervisor_pid={pid:?}");
     // 監視に入る前に溜めたのは 3 行。続く監視の行は待ちの回数で数が変わる。
     for line in log.read().lines().take(3) {
         println!("result log {}", without_elapsed(line));
     }
 }
 
-/// SUP-1・SEC-4・REPAIR-5・#5739: 専用のログスレッドを作れなくても、成功した start は `FCSUP1 OK` を返して監視へ入る。
-/// 監視中に作れるようになったら、溜めた行を先頭に、元の順で supervisor のログへ出す。
-#[test]
-fn sup1_sec4_5739_start_monitors_without_a_log_thread_and_writes_later() {
-    if nproc_limit::skip_if_exempt(
-        "sup1_sec4_5739_start_monitors_without_a_log_thread_and_writes_later",
-    ) {
+/// 子の役を走らせ、`result ` で始まる行を `expected` と照合する。
+fn assert_role(case: &str, role: &str, expected: &[&str]) {
+    if nproc_limit::skip_if_exempt(case) {
         return;
     }
     nproc_limit::require_prlimit();
     let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
     cmd.args(["--exact", "--nocapture"])
         .arg("sup1_5739_monitor_without_a_log_thread_role")
-        .env(ROLE_ENV, "1");
+        .env(ROLE_ENV, role);
     let out = reap::output_within(&mut cmd, Duration::from_secs(60)).expect("run the role");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -267,12 +286,22 @@ fn sup1_sec4_5739_start_monitors_without_a_log_thread_and_writes_later() {
         .lines()
         .filter(|l| l.starts_with("result "))
         .collect();
-    assert_eq!(
-        lines,
-        [
+    assert_eq!(lines, expected, "{}: {stdout}{stderr}", out.status);
+    assert!(out.status.success(), "{}: {stdout}{stderr}", out.status);
+}
+
+/// SUP-1・SEC-4・REPAIR-5・#5739: 専用のログスレッドを作れなくても、成功した start は `FCSUP1 OK` を返して監視へ入る。
+/// 監視中に作れるようになったら、溜めた行を先頭に、元の順で supervisor のログへ出す。
+#[test]
+fn sup1_sec4_5739_start_monitors_without_a_log_thread_and_writes_later() {
+    assert_role(
+        "sup1_sec4_5739_start_monitors_without_a_log_thread_and_writes_later",
+        "1",
+        &[
             "result report FCSUP1 OK 4242",
             "result monitoring",
             "result exit 0",
+            "result state Stopped supervisor_pid=None",
             "result log stderr audit 1",
             "result log stderr audit 2",
             concat!(
@@ -281,8 +310,21 @@ fn sup1_sec4_5739_start_monitors_without_a_log_thread_and_writes_later() {
                 r#"{"op":"supervisor.start","success":1,"failure":0,"p95_us":,"max_us":}],"dropped_records":0}"#,
             ),
         ],
-        "{}: {stdout}{stderr}",
-        out.status
     );
-    assert!(out.status.success(), "{}: {stdout}{stderr}", out.status);
+}
+
+/// SUP-1・SEC-4・CORE-1・REPAIR-5・#5763: `FCSUP1 OK` の後に、上限のせいで出力の捕捉を始められなければ、
+/// スレッドを作らずにコンテナを 1 回で回収し、`Stopped` を記録して非 0 で終わる。
+#[test]
+fn sup1_core1_5763_start_reclaims_the_container_when_capture_cannot_start() {
+    assert_role(
+        "sup1_core1_5763_start_reclaims_the_container_when_capture_cannot_start",
+        WITH_OUTPUT,
+        &[
+            "result report FCSUP1 OK 4242",
+            "result terminate",
+            "result exit 1",
+            "result state Stopped supervisor_pid=None",
+        ],
+    );
 }

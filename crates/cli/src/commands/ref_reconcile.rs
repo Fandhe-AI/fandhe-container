@@ -214,6 +214,8 @@ pub(super) fn reconcile_for_image_rm(
 }
 
 /// `image rm` の拒否時と `image prune` の実行前に共有する契機 B の本体（計測名は `image_ref_reconcile`）。
+///
+/// 状態ストアを開けない（期限切れを含む）ときは参照を残す側に倒して続ける。この経路は監査の fork も core も呼ばない。
 pub(super) fn reconcile_for_image_gc(
     global: &GlobalArgs,
     images: &ImageStore,

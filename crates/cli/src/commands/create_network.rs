@@ -223,7 +223,12 @@ fn require_named_definition_at(
     name: &NetworkName,
     recorder: Option<Arc<dyn NetOpRecorder>>,
 ) -> Result<(), TraitError> {
-    check_pasta_definition(root, name, DEFAULT_LOCK_TIMEOUT, recorder).map_err(definition_failure)
+    let (root, name) = (root.to_path_buf(), name.clone());
+    // 読み取りだけなので、開いた後の照合まで含めて期限つきで待つ（REPAIR-5）。
+    super::store_open::open_bounded("network", move || {
+        check_pasta_definition(&root, &name, DEFAULT_LOCK_TIMEOUT, recorder)
+    })?
+    .map_err(definition_failure)
 }
 
 /// 照合の分類を create の契約(コードと固定文言)へ写す。早い段と保持区間の 2 回の照合で共有する(REPAIR-1)。
@@ -261,10 +266,12 @@ pub(super) fn with_named_definition_held<T>(
     body: impl FnOnce() -> Result<T, OciRuntimeError>,
 ) -> Result<T, OciRuntimeError> {
     let fail = |e: TraitError| OciRuntimeError::from_trait_error(LifecycleOp::Create, e);
-    let opened = match recorder {
-        Some(r) => NetworkStore::open_existing_with_recorder(root, r),
-        None => NetworkStore::open_existing(root),
-    };
+    let root = root.to_path_buf();
+    let opened = super::store_open::open_bounded("network", move || match recorder {
+        Some(r) => NetworkStore::open_existing_with_recorder(&root, r),
+        None => NetworkStore::open_existing(&root),
+    })
+    .map_err(fail)?;
     let store = match opened {
         Ok(Some(s)) => s.with_lock_timeout(lock_timeout),
         Ok(None) => return Err(fail(definition_failure(DefinitionCheck::Missing))),

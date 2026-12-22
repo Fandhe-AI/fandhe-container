@@ -41,8 +41,8 @@ use super::super::CliExit;
 use super::super::args::{CreateNetworkArgs, GlobalArgs, PastaSource, UpArgs};
 use super::super::create_network::{check_network_options, resolve_publish_privilege};
 use super::super::create_pasta::{decide as decide_pasta, detect_install, resolve_source};
-use super::super::create_start::{OP_LOG_ENV, export_ops, open_store};
-use super::super::image::{open_image_store_for_lifecycle, record_store_ops};
+use super::super::create_start::{OP_LOG_ENV, export_ops, open_store_unbounded};
+use super::super::image::{open_image_store_unbounded, record_store_ops};
 use super::super::list_logs::store_open_failure;
 use super::bundle::ProjectLock;
 use super::error_code_for_exit;
@@ -181,7 +181,7 @@ fn prepare_all_bounded(
     let recorder = Arc::clone(recorder);
     match run_bounded_waiting(
         move || {
-            let image_store = open_image_store_for_lifecycle(&image_root)
+            let image_store = open_image_store_unbounded(&image_root)
                 .map(|s| record_store_ops(s, &recorder))
                 .map_err(|e| CliError::new(e.code(), e.message()))?;
             let preparer = Preparer {
@@ -488,12 +488,13 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
 
     // 3. ストアを開き、全サービスを事前検査する。
     let open_global = global.clone();
-    let store =
-        match super::bundle::bounded_io(PREPARE_TIMEOUT, move || Ok(open_store(&open_global))) {
-            Ok(Ok(s)) => std::sync::Arc::new(s),
-            Ok(Err(e)) => return store_open_failure(&e),
-            Err(e) => return CliExit::Error(e),
-        };
+    let store = match super::bundle::bounded_io(PREPARE_TIMEOUT, move || {
+        Ok(open_store_unbounded(&open_global))
+    }) {
+        Ok(Ok(s)) => std::sync::Arc::new(s),
+        Ok(Err(e)) => return store_open_failure(&e),
+        Err(e) => return CliExit::Error(e),
+    };
     let Some(state_root) = store.host_state_root().map(Path::to_path_buf) else {
         return err(ErrorCode::Internal, "state root is unavailable");
     };

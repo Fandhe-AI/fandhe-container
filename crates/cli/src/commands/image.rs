@@ -171,10 +171,17 @@ pub(super) fn trait_failure(e: &OciError, stage: Stage) -> TraitError {
     TraitError::new(map_code(e.code()), failure_message(e.code(), stage))
 }
 
-/// create / delete の `--image-root` を開く。core に入る前に呼び、失敗は固定文言の `TraitError`（`Stage::Open`）にする。
+/// create / delete の `--image-root` を期限つきで開く（REPAIR-5）。core に入る前に呼び、失敗は固定文言の `TraitError`
+/// （`Stage::Open`）にする。
 pub(super) fn open_image_store_for_lifecycle(
     root: &std::path::Path,
 ) -> Result<ImageStore, TraitError> {
+    let root = root.to_path_buf();
+    super::store_open::open_bounded("image", move || open_image_store_unbounded(&root))?
+}
+
+/// [`open_image_store_for_lifecycle`] の期限なしの本体。全体を自分の期限で包む `up` の親だけが直接呼ぶ。
+pub(super) fn open_image_store_unbounded(root: &std::path::Path) -> Result<ImageStore, TraitError> {
     ImageStore::open(root).map_err(|e| trait_failure(&e, Stage::Open))
 }
 
@@ -767,7 +774,10 @@ fn non_linux_failure(global: &GlobalArgs) -> Option<CliExit> {
 }
 
 fn open_image_store(root: &std::path::Path) -> Result<ImageStore, CliExit> {
-    ImageStore::open(root).map_err(|e| oci_failure(&e, Stage::Open))
+    let root = root.to_path_buf();
+    super::store_open::open_bounded("image", move || ImageStore::open(&root))
+        .map_err(|e| CliExit::failed(e.code()))?
+        .map_err(|e| oci_failure(&e, Stage::Open))
 }
 
 /// `open_image_store` に oci の計装（`OciOpRecorder`）を `recorder` へ橋渡しして付ける。

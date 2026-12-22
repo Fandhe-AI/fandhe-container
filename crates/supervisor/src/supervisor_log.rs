@@ -314,7 +314,9 @@ pub fn run_log_removal_bounded(
     match run_bounded_inner(job, timeout) {
         BoundedOutcome::TimedOut => LogRemoval::TimedOut,
         BoundedOutcome::Busy => LogRemoval::Busy,
-        BoundedOutcome::NoResult | BoundedOutcome::Done(()) => LogRemoval::Finished,
+        BoundedOutcome::NotSpawned | BoundedOutcome::NoResult | BoundedOutcome::Done(()) => {
+            LogRemoval::Finished
+        }
     }
 }
 
@@ -324,7 +326,19 @@ enum BoundedOutcome<T> {
     TimedOut,
     /// 同時実行枠が満杯でスレッドを起動しなかった（期限切れではない）。
     Busy,
+    /// 作業スレッドを生成できなかった（job は始まっておらず、残るスレッドも無い）。
+    NotSpawned,
+    /// job の panic。
     NoResult,
+}
+
+/// 作業スレッドの本体。
+type Work = Box<dyn FnOnce() + Send>;
+
+fn spawn_worker(work: Work) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("supervisor-log-remove".to_string())
+        .spawn(work)
 }
 
 fn run_bounded_inner<T: Send + 'static>(
@@ -334,26 +348,26 @@ fn run_bounded_inner<T: Send + 'static>(
     let Some(slot) = InflightSlot::acquire() else {
         return BoundedOutcome::Busy;
     };
-    run_bounded_with_slot(slot, job, timeout)
+    run_bounded_with_slot(slot, job, timeout, spawn_worker)
 }
 
 /// 確保済みの枠で `job` を作業スレッドへ渡し、`timeout` までだけ待つ（枠は作業の実終了まで保持する）。
+/// `spawn` は本番では常に [`spawn_worker`]（単体試験が生成の失敗と遅れを模擬するための引数）。
 fn run_bounded_with_slot<T: Send + 'static>(
     slot: InflightSlot,
     job: impl FnOnce() -> T + Send + 'static,
     timeout: std::time::Duration,
+    spawn: impl FnOnce(Work) -> std::io::Result<std::thread::JoinHandle<()>>,
 ) -> BoundedOutcome<T> {
     // 起動前が単一スレッドなら、戻る時点でも単一スレッドであることを保証する（join_worker_bounded の doc）。
     let settle = crate::thread_settle::is_single_threaded();
     let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("supervisor-log-remove".to_string())
-        .spawn(move || {
-            let _slot = slot;
-            let _ = tx.send(job());
-        });
+    let spawned = spawn(Box::new(move || {
+        let _slot = slot;
+        let _ = tx.send(job());
+    }));
     let Ok(handle) = spawned else {
-        return BoundedOutcome::NoResult;
+        return BoundedOutcome::NotSpawned;
     };
     match rx.recv_timeout(timeout) {
         Ok(v) => {
@@ -424,7 +438,9 @@ pub fn run_bounded_classified<T: Send + 'static>(
     match run_bounded_inner(job, timeout) {
         BoundedOutcome::Done(v) => Ok(v),
         BoundedOutcome::Busy => Err(BoundedFailure::Busy),
-        BoundedOutcome::TimedOut | BoundedOutcome::NoResult => Err(BoundedFailure::Unfinished),
+        BoundedOutcome::TimedOut | BoundedOutcome::NotSpawned | BoundedOutcome::NoResult => {
+            Err(BoundedFailure::Unfinished)
+        }
     }
 }
 
@@ -442,30 +458,74 @@ pub fn run_bounded_waiting<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
     timeout: std::time::Duration,
 ) -> Result<T, BoundedFailure> {
+    match run_bounded_waiting_by(job, timeout, spawn_worker) {
+        BoundedOutcome::Done(v) => Ok(v),
+        BoundedOutcome::Busy => Err(BoundedFailure::Busy),
+        BoundedOutcome::TimedOut | BoundedOutcome::NotSpawned | BoundedOutcome::NoResult => {
+            Err(BoundedFailure::Unfinished)
+        }
+    }
+}
+
+/// [`run_bounded_waiting`] の、作業スレッドを生成できなかったときだけ `job` を呼び出し元で実行する版。
+///
+/// - 前提: 生成の失敗（プロセス数の上限）では、期限なしになっても `job` を進めたい呼び出し元だけが使う
+/// - 戻り値: `job` の結果。このとき作業スレッドは残っていない（join 済み、または生成されていない。SEC-4）
+/// - エラー: 生成できた作業スレッドの期限切れは、`job` が始まる前でも `Unfinished`（呼び出し元では実行しない。REPAIR-5）
+pub fn run_bounded_waiting_or_inline<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    timeout: std::time::Duration,
+) -> Result<T, BoundedFailure> {
+    run_or_inline_by(job, timeout, spawn_worker)
+}
+
+fn run_or_inline_by<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    timeout: std::time::Duration,
+    spawn: impl FnOnce(Work) -> std::io::Result<std::thread::JoinHandle<()>>,
+) -> Result<T, BoundedFailure> {
+    // 生成に失敗すると渡した本体ごと捨てられるので、`job` を取り戻せるように共有で持つ。
+    let pending = Arc::new(std::sync::Mutex::new(Some(job)));
+    let shared = Arc::clone(&pending);
+    let work = move || take_job(&shared).map(|job| job());
+    let done = match run_bounded_waiting_by(work, timeout, spawn) {
+        BoundedOutcome::Done(v) => v,
+        BoundedOutcome::NotSpawned => take_job(&pending).map(|job| job()),
+        BoundedOutcome::Busy => return Err(BoundedFailure::Busy),
+        BoundedOutcome::TimedOut | BoundedOutcome::NoResult => None,
+    };
+    done.ok_or(BoundedFailure::Unfinished)
+}
+
+fn take_job<J>(job: &std::sync::Mutex<Option<J>>) -> Option<J> {
+    job.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn run_bounded_waiting_by<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    timeout: std::time::Duration,
+    spawn: impl FnOnce(Work) -> std::io::Result<std::thread::JoinHandle<()>>,
+) -> BoundedOutcome<T> {
     let started = std::time::Instant::now();
     // 枠の確保の前後に毎回残り時間を確認する。期限が尽きていれば（最後の sleep 中に過ぎた場合を含む）
     // 作業スレッドを生成せず `Busy` を返す（期限切れ後に job の副作用を走らせない。REPAIR-5）。
     let (slot, remaining) = loop {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            return Err(BoundedFailure::Busy);
+            return BoundedOutcome::Busy;
         }
         if let Some(slot) = InflightSlot::acquire() {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 // 確保後に期限が尽きた: 枠を返して job を起動しない。
                 drop(slot);
-                return Err(BoundedFailure::Busy);
+                return BoundedOutcome::Busy;
             }
             break (slot, remaining);
         }
         std::thread::sleep(SLOT_WAIT_POLL.min(remaining));
     };
-    match run_bounded_with_slot(slot, job, remaining) {
-        BoundedOutcome::Done(v) => Ok(v),
-        BoundedOutcome::Busy => Err(BoundedFailure::Busy),
-        BoundedOutcome::TimedOut | BoundedOutcome::NoResult => Err(BoundedFailure::Unfinished),
-    }
+    run_bounded_with_slot(slot, job, remaining, spawn)
 }
 
 #[cfg(all(test, unix))]
@@ -948,6 +1008,41 @@ mod tests {
         assert_eq!(out, Err(BoundedFailure::Unfinished));
         assert!(started.elapsed() < Duration::from_secs(40));
         drop(release_tx);
+    }
+
+    /// REPAIR-5・SEC-4（#4785）: 生成できた作業スレッドが job を始める前に期限が切れたら `Unfinished` で、呼び出し元では
+    /// 実行しない。
+    #[test]
+    fn repair5_4785_late_worker_is_unfinished_and_never_runs_inline() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+        let out = run_or_inline_by(
+            move || ran_tx.send(std::thread::current().id()),
+            Duration::from_secs(1),
+            |work| {
+                std::thread::Builder::new().spawn(move || {
+                    let _ = gate.recv_timeout(Duration::from_secs(30));
+                    work();
+                })
+            },
+        );
+        assert_eq!(out, Err(BoundedFailure::Unfinished));
+        assert_eq!(ran_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        // 止めていた作業スレッドを放すと、job はそのスレッドで 1 回だけ走る。
+        drop(release);
+        let worker = ran_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_ne!(worker, std::thread::current().id());
+    }
+
+    /// REPAIR-5（#4785）: 作業スレッドを生成できないときだけ、job を呼び出し元で実行して値を返す。
+    #[test]
+    fn repair5_4785_spawn_failure_runs_job_inline() {
+        let out = run_or_inline_by(
+            || std::thread::current().id(),
+            Duration::from_secs(10),
+            |_| Err(std::io::ErrorKind::WouldBlock.into()),
+        );
+        assert_eq!(out, Ok(std::thread::current().id()));
     }
 
     fn always() -> Arc<dyn Fn() -> bool + Send + Sync> {

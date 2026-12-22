@@ -10,7 +10,7 @@ supervisor・plugin-cri の中の I/O は対象外とする。
 
 | 段 | 扱い |
 | ---- | ---- |
-| ストアを開く | 期限を付け、超えたら `TIMEOUT`（終了コード 7）で終わる。**未実装**（#4785 の後続の PR で入れる） |
+| ストアを開く | 期限を付け、超えたら `TIMEOUT`（終了コード 7）で終わる（10 秒。`store_open.rs` の `open_bounded`） |
 | 開いた後の読み書き | 期限を付けない。ローカル FS に置くことを前提にし、残余として本書に残す |
 
 - 開く段はルートの `stat` とディレクトリの open を必ず通る。応答しない FS は多くの場合ここで止まるため、期限はここに置く
@@ -35,8 +35,12 @@ supervisor・plugin-cri の中の I/O は対象外とする。
    残ったスレッドがあるまま core の操作へ進むと、この経路を使えない
 3. **包んでもプロセスは終われないことがある**: 下の節のとおり、FUSE の待ちは `SIGKILL` でも抜けない場合がある
 
-開く段の期限は、この 1 と 2 を崩さない形にする。成功したときは作業スレッドを join してから先へ進み、期限切れのときは
-`TIMEOUT` を返して終わり、監査の fork や core の書き込みへ進まない。
+開く段の期限は、この 1 と 2 を崩さない。成功したときは作業スレッドを join してから先へ進み、期限切れのときは
+`TIMEOUT` を返して終わり、監査の fork や core の書き込みへ進まない。例外は `image rm`・`image prune` の参照の照合で、
+状態ストアを開けなければ参照を残す側に倒して続ける（監査の fork も core も呼ばない）。
+
+プロセス数の上限（`RLIMIT_NPROC`）で作業スレッドを作れないときは、期限なしで開く。ここで失敗させると、上限に達した
+ホストで `stop`・`delete` ができず、プロセスを減らせなくなるためである。
 
 ### FUSE の待ちと SIGKILL
 
@@ -53,9 +57,9 @@ Linux v6.12 の `fs/fuse/dev.c`（`request_wait_answer`）では、デーモン�
 
 | 対象 | 入口 | コマンド | 期限 |
 | ---- | ---- | ---- | ---- |
-| 状態ストア | `create_start.rs` `open_store` | `create`・`start`・`stop`・`kill`・`delete`・`list`・`logs`・`exec`・`inspect`・`state`・`network`・`image rm`・`image prune` | 無し |
-| イメージストア | `image.rs` `open_image_store_for_lifecycle`・`open_image_store` | `create`・`delete`・`image`・`system df` | 無し |
-| ネットワークストア | `network.rs` `open_net_store`、`create_network.rs` | `network`・`create` | ロックのみ |
+| 状態ストア | `create_start.rs` `open_store` | `create`・`start`・`stop`・`kill`・`delete`・`list`・`logs`・`exec`・`inspect`・`state`・`network`・`image rm`・`image prune` | 10 秒 |
+| イメージストア | `image.rs` `open_image_store_for_lifecycle`・`open_image_store` | `create`・`delete`・`image`・`system df` | 10 秒 |
+| ネットワークストア | `network.rs` `open_net_store`、`create_network.rs` | `network`・`create` | 10 秒 |
 
 ### 開いた後（前提に頼る所）
 
@@ -84,10 +88,11 @@ Linux v6.12 の `fs/fuse/dev.c`（`request_wait_answer`）では、デーモン�
 | 子の `create`・`start` | `up` | `create` は展開の期限 + 30 秒、`start` は supervisor の受信期限 + 10 秒 | 子を kill して `TIMEOUT` |
 
 `up` が個別に期限を持つのは、期限切れの作業が残る間はプロジェクトのロックを放さない役目があるためで（`up/bundle.rs` の
-`bounded_io`）、開く段の期限とは統合しない。
+`bounded_io`）、開く段の期限とは統合しない。`up` の親は二重に包まず、期限なしの本体（`open_store_unbounded` など）を呼ぶ。
 
 ## 残余
 
+- 作業スレッドを作れないときは、開く段にも期限が無い
 - 開いた後に FS が止まると、その I/O が戻るまでコマンドも戻らない
 - 属性のキャッシュで開く段だけが通り、次の読み書きで止まることがある
 - macOS の VM 保持役の経路（`keeper_relay.rs` の状態ストアの open、`keeper_bundle.rs` の bundle の複製）にも期限が無い

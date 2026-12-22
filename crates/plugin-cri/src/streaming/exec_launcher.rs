@@ -9,7 +9,7 @@
 
 use std::fs::File;
 use std::future::Future;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -424,7 +424,7 @@ struct Launched {
     stdout: Option<StdUnixStream>,
     stderr: Option<StdUnixStream>,
     exit: StdUnixStream,
-    pty: Option<PtyMaster>,
+    pty: Option<BridgedPty>,
 }
 
 /// 終了コードを tokio 側へ渡す固定長の値（タグ 1 バイト + 4 バイト）。
@@ -499,15 +499,22 @@ fn decode_exit(buf: [u8; 5]) -> Result<i32, CriError> {
 pub(crate) fn spawn_exec_watcher<T: Send + 'static>(
     body: impl FnOnce(T) + Send + 'static,
 ) -> Result<mpsc::Sender<T>, CriError> {
+    spawn_waiting("exec-result", body).map_err(|_| watcher_unavailable())
+}
+
+/// 材料が届くまで待つスレッドを作る。渡す側が材料を渡さずに drop されれば、`body` を呼ばずに終わる。
+fn spawn_waiting<T: Send + 'static>(
+    name: &str,
+    body: impl FnOnce(T) + Send + 'static,
+) -> std::io::Result<mpsc::Sender<T>> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
-        .name("exec-result".to_string())
+        .name(name.to_string())
         .spawn(move || {
             if let Ok(material) = rx.recv() {
                 body(material);
             }
-        })
-        .map_err(|_| watcher_unavailable())?;
+        })?;
     Ok(tx)
 }
 
@@ -586,13 +593,17 @@ async fn read_exit(
 }
 
 /// pty master への resize の転送（`TIOCSWINSZ`。slave 側へ SIGWINCH が届く）。
-struct PtyResizer(Arc<PtyMaster>);
+///
+/// fd は橋渡しのスレッドと共有し、複製は resize の間だけ持つ。fd の上限で複製できなければ、その回の resize だけが失敗する。
+struct PtyResizer(Arc<File>);
 
 impl TerminalResizer for PtyResizer {
     fn resize(&mut self, size: TerminalSize) -> Result<(), CriError> {
-        self.0
-            .resize(WindowSize::new(size.height, size.width))
-            .map_err(|_| CriError::internal("terminal resize failed"))
+        let failed = || CriError::internal("terminal resize failed");
+        let fd = OwnedFd::from(self.0.try_clone().map_err(|_| failed())?);
+        PtyMaster::from_received(fd)
+            .and_then(|master| master.resize(WindowSize::new(size.height, size.width)))
+            .map_err(|_| failed())
     }
 }
 
@@ -839,7 +850,9 @@ impl SupervisorExecLauncher {
             }
         }
 
-        // 終了を待つ経路は helper の起動より前にそろえる（`spawn_exec_watcher`）。
+        // 橋渡しと終了を待つ経路は helper の起動より前にそろえる（`spawn_exec_watcher`）。
+        *stage = LaunchStage::StdioBridge;
+        let bridge = req.tty.then(PtyBridge::prepare).transpose()?;
         *stage = LaunchStage::Watcher;
         let (exit_w, exit_r) =
             StdUnixStream::pair().map_err(|_| CriError::unavailable("exec stdio setup failed"))?;
@@ -953,11 +966,11 @@ impl SupervisorExecLauncher {
                 return Err(channel_error(&e));
             }
         }
-        let pty = if req.tty {
+        let pty = if let Some(bridge) = bridge {
             *stage = LaunchStage::Pty;
             match recv_from_helper(&channel, started_deadline) {
                 // 検証は受信側（`recv_from_helper`）が済ませる。受信の失敗で戻ると channel を drop し再利用しない。
-                Ok(HelperMessage::PtyMaster(master)) => Some(master),
+                Ok(HelperMessage::PtyMaster(master)) => Some(bridge.connect(master)?),
                 Err(ChannelError::NotPtyMaster) => {
                     return Err(CriError::internal("exec pty is invalid"));
                 }
@@ -994,51 +1007,78 @@ fn to_tokio(s: StdUnixStream) -> Result<tokio::net::UnixStream, CriError> {
     tokio::net::UnixStream::from_std(s).map_err(|_| CriError::internal("exec stdio setup failed"))
 }
 
-/// pty master と tokio 側の stdio を専用スレッドで橋渡しする（master → socket、socket → master）。
-/// 戻りは (tokio 側の出力の読み口, tokio 側の入力の書き口)。master が閉じる（EIO）か相手が閉じればスレッドは終わる。
-fn bridge_pty(master: &PtyMaster) -> Result<(StdUnixStream, StdUnixStream), CriError> {
-    let setup = |_| CriError::internal("exec pty setup failed");
-    let out_file = File::from(master.as_fd().try_clone_to_owned().map_err(setup)?);
-    let in_file = File::from(master.as_fd().try_clone_to_owned().map_err(setup)?);
-    let (out_tokio, mut out_thread) = StdUnixStream::pair().map_err(setup)?;
-    let (in_tokio, mut in_thread) = StdUnixStream::pair().map_err(setup)?;
-    std::thread::Builder::new()
-        .name("exec-pty-out".to_string())
-        .spawn(move || {
-            let mut out_file = out_file;
-            let mut buf = [0u8; 4096];
-            loop {
-                match out_file.read(&mut buf) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => {
-                        let Some(chunk) = buf.get(..n) else { return };
-                        if out_thread.write_all(chunk).is_err() {
-                            return;
-                        }
-                    }
+/// pty master と tokio 側の stdio の橋渡し（master → `out`、`inp` → master）。master を待つ 2 本のスレッドを持つ。
+///
+/// [`Self::connect`] せずに drop すれば、スレッドは何もせずに終わる。
+struct PtyBridge {
+    out: StdUnixStream,
+    inp: StdUnixStream,
+    masters: [mpsc::Sender<Arc<File>>; 2],
+}
+
+/// master をつないだ橋渡し。`out` は出力の読み口、`inp` は入力の書き口。
+struct BridgedPty {
+    out: StdUnixStream,
+    inp: StdUnixStream,
+    master: Arc<File>,
+}
+
+impl PtyBridge {
+    /// socketpair とスレッドを、helper の起動より前にそろえる（理由は [`spawn_exec_watcher`]。CRI-6・REPAIR-5）。
+    fn prepare() -> Result<Self, CriError> {
+        let setup = |_| CriError::internal("exec pty setup failed");
+        let (out, out_thread) = StdUnixStream::pair().map_err(setup)?;
+        let (inp, in_thread) = StdUnixStream::pair().map_err(setup)?;
+        let to_out = spawn_waiting("exec-pty-out", move |master: Arc<File>| {
+            pump(&*master, out_thread);
+        })
+        .map_err(|_| pty_bridge_unavailable())?;
+        let to_in = spawn_waiting("exec-pty-in", move |master: Arc<File>| {
+            pump(in_thread, &*master);
+        })
+        .map_err(|_| pty_bridge_unavailable())?;
+        Ok(Self {
+            out,
+            inp,
+            masters: [to_out, to_in],
+        })
+    }
+
+    /// 受け取った master を両方のスレッドへ渡す。コマンドは動いているので、失敗しうる fd の複製はせずに共有する。
+    fn connect(self, master: PtyMaster) -> Result<BridgedPty, CriError> {
+        let master = Arc::new(File::from(master.into_owned_fd()));
+        for to_thread in &self.masters {
+            to_thread
+                .send(Arc::clone(&master))
+                .map_err(|_| pty_bridge_unavailable())?;
+        }
+        Ok(BridgedPty {
+            out: self.out,
+            inp: self.inp,
+            master,
+        })
+    }
+}
+
+/// tty の橋渡しのスレッドを使えないときのエラー。
+fn pty_bridge_unavailable() -> CriError {
+    CriError::unavailable("failed to start the exec pty bridge")
+}
+
+/// `from` を `to` へ写す。master が閉じる（EIO）か相手が閉じれば終わる。
+fn pump(mut from: impl std::io::Read, mut to: impl std::io::Write) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                let Some(chunk) = buf.get(..n) else { return };
+                if to.write_all(chunk).is_err() {
+                    return;
                 }
             }
-        })
-        .map_err(|_| CriError::unavailable("failed to start the exec pty bridge"))?;
-    std::thread::Builder::new()
-        .name("exec-pty-in".to_string())
-        .spawn(move || {
-            let mut in_file = in_file;
-            let mut buf = [0u8; 4096];
-            loop {
-                match in_thread.read(&mut buf) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => {
-                        let Some(chunk) = buf.get(..n) else { return };
-                        if in_file.write_all(chunk).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-        })
-        .map_err(|_| CriError::unavailable("failed to start the exec pty bridge"))?;
-    Ok((out_tokio, in_tokio))
+        }
+    }
 }
 
 impl ExecStreamLauncher for SupervisorExecLauncher {
@@ -1049,8 +1089,8 @@ impl ExecStreamLauncher for SupervisorExecLauncher {
     /// - セッションは最長 `MAX_EXEC_HOLD_SECS`（1 時間）で helper が止める（kubelet の idle 4 時間より短い）。
     /// - 同時セッション 64・回収できない helper の保持 8 は暫定値。見直す条件は、実機の確認（#3730）か運用で `RESOURCE_EXHAUSTED` を観測したとき、
     ///   または `StreamingConfig::max_connections` の既定を変えるとき。
-    /// - tty の橋渡しのスレッド（`bridge_pty`）は `PtyMaster` を受けた後に作る。作れなければ、動き始めたコマンドを kill して
-    ///   `UNAVAILABLE` を返す（終了を待つスレッドと違い、起動より前に失敗させられていない。#5752）。
+    /// - コマンドが動いた後に残る資源の失敗点: tty の `PtyMaster` の受信（fd を 1 本使う）と、stdio の tokio への登録。
+    ///   失敗すれば動き始めたコマンドを kill してエラーを返す。スレッドと socketpair は起動より前にそろえる（`PtyBridge`）。
     /// - 異常終了の検知に残る窓: listener の受け渡し前・通知処理中の最大 5 秒の遅れ・channel の端の漏れ（helper の doc を参照）。
     fn launch(
         &self,
@@ -1104,10 +1144,8 @@ fn into_session(launched: Launched, req: &ExecLaunch) -> Result<ExecSession, Cri
         Ok(Box::new(to_tokio(s)?))
     };
     let (stdin, stdout, stderr, resize) = match pty {
-        Some(master) => {
-            let (out, inp) = bridge_pty(&master)?;
-            let resize: Option<Box<dyn TerminalResizer>> =
-                Some(Box::new(PtyResizer(Arc::new(master))));
+        Some(BridgedPty { out, inp, master }) => {
+            let resize: Option<Box<dyn TerminalResizer>> = Some(Box::new(PtyResizer(master)));
             (
                 if req.stdin {
                     Some(as_writer(inp)?)

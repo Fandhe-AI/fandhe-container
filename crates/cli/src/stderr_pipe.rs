@@ -5,17 +5,22 @@ use std::io::{self, Write as _};
 use std::os::fd::{AsFd, AsRawFd as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 
+use crate::FALLBACK_MAX;
+
 /// 出典: Linux `include/uapi/asm-generic/fcntl.h`（x86_64・aarch64 で同じ値）。
 const O_NONBLOCK: i32 = 0o4000;
 
 /// stderr が pipe なら `bytes` を 1 回で書く。書けたかを返す（pipe 以外・満杯・開き直しの失敗は `false`）。
 ///
-/// `bytes` は `PIPE_BUF`（4096）以下であること。超えると途中で切れ得る。
+/// [`FALLBACK_MAX`]（`PIPE_BUF`）を超える `bytes` は途中で切れ得るため、書かずに `false` を返す。
 pub(crate) fn write(bytes: &[u8]) -> bool {
     write_to(io::stderr(), bytes)
 }
 
 fn write_to(fd: impl AsFd, bytes: &[u8]) -> bool {
+    if bytes.len() > FALLBACK_MAX {
+        return false;
+    }
     reopen(fd)
         .and_then(|mut pipe| pipe.write(bytes).ok())
         .is_some_and(|n| n == bytes.len())
@@ -67,6 +72,18 @@ mod tests {
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).expect("drain");
         assert_eq!(rest, vec![b'x'; filled]);
+    }
+
+    /// ERR-1・REPAIR-5: 途中で切れ得る長さは、空の pipe にも 1 バイトも書かない。
+    #[test]
+    fn err1_4929_refuses_more_than_one_atomic_write() {
+        let (mut reader, writer) = io::pipe().expect("pipe");
+        assert!(!write_to(&writer, &[b'x'; FALLBACK_MAX + 1]));
+        assert!(write_to(&writer, &[b'y'; FALLBACK_MAX]));
+        drop(writer);
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).expect("drain");
+        assert_eq!(got, vec![b'y'; FALLBACK_MAX]);
     }
 
     /// REPAIR-5: pipe 以外（通常ファイル・socket）には書かない。

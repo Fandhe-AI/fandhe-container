@@ -25,6 +25,9 @@ mod stderr_pipe;
 /// 縮退出力の 1 回の書き込みの上限。Linux の `PIPE_BUF` で、これ以下の pipe への書き込みは途中で切れない。
 const FALLBACK_MAX: usize = 4096;
 
+/// 縮退出力で、エラー行だけで [`FALLBACK_MAX`] を超えるときに `message` の代わりに入れる固定文。
+const FALLBACK_LONG_MESSAGE: &str = "error message omitted: too long for the fallback output";
+
 /// 終了時に延期した診断を stderr へ出す待ちの上限（REPAIR-5）。
 const DEFERRED_REPORT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -177,7 +180,10 @@ fn write_stderr_fallback(r: &Report) {
 }
 
 /// 縮退出力の内容（断片分離の改行・監査の縮退の通知・コマンド結果の順）を 1 つのバッファへ組み立てる
-/// （1 回の書き込みで出すため）。[`FALLBACK_MAX`] に収まらない通知は後ろから行ごと落とし、コマンド結果を残す（ERR-1）。
+/// （1 回の書き込みで出すため）。全体は [`FALLBACK_MAX`] 以下で、収まらない通知は後ろから行ごと落とし、コマンド結果を残す（ERR-1）。
+///
+/// コマンド結果だけで上限を超えるときは、同じ `code`（ERR-2 の行は `op` も）と [`FALLBACK_LONG_MESSAGE`] で行を作り直す。
+/// `message` の末尾を切らずに固定文にするのは、JSON のエスケープで行の長さが `message` の長さから決まらないため。
 fn fallback_bytes(
     partial: bool,
     notices: &[u8],
@@ -189,6 +195,10 @@ fn fallback_bytes(
     }
     let mut result = Vec::new();
     let _ = exit.write_stderr(&mut result);
+    if buf.len() + result.len() > FALLBACK_MAX {
+        result.clear();
+        let _ = with_fallback_message(exit).write_stderr(&mut result);
+    }
     for line in notices.split_inclusive(|b| *b == b'\n') {
         if buf.len() + line.len() + result.len() > FALLBACK_MAX {
             break;
@@ -198,6 +208,28 @@ fn fallback_bytes(
     buf.extend_from_slice(&result);
     buf
 }
+
+/// 失敗の `message` だけを [`FALLBACK_LONG_MESSAGE`] に替えた結果を作る（失敗以外は行を持たないため `Success`）。
+fn with_fallback_message(
+    exit: &fandhe_container_cli::commands::CliExit,
+) -> fandhe_container_cli::commands::CliExit {
+    use fandhe_container_cli::commands::CliExit;
+    use fandhe_container_cli::error::CliError;
+    use fandhe_container_core::oci_runtime::OciRuntimeError;
+    match exit {
+        CliExit::Error(e) => CliExit::Error(CliError::new(e.code(), FALLBACK_LONG_MESSAGE)),
+        CliExit::Runtime(e) => CliExit::Runtime(OciRuntimeError::new(
+            e.op(),
+            e.code(),
+            FALLBACK_LONG_MESSAGE,
+        )),
+        CliExit::Success | CliExit::Diagnosed(_) | CliExit::Executed(_) => CliExit::Success,
+    }
+}
+
+#[cfg(test)]
+#[path = "../../plugin/tests/support/json_lines_contract.rs"]
+mod json_lines_contract;
 
 #[cfg(test)]
 mod tests {
@@ -334,6 +366,50 @@ mod tests {
         expected.extend_from_slice(&NOTICE.repeat(kept));
         expected.extend_from_slice(&line);
         assert_eq!(fallback_bytes(true, &NOTICE.repeat(64), &usage), expected);
+    }
+
+    /// ERR-1・ERR-2・REPAIR-5（#4929）: `message` が長くて 1 回の書き込みに収まらないエラー行は、`code`（と `op`）を
+    /// 保ったまま短い行になる。上限ちょうどの行は変えない。
+    #[test]
+    fn err1_4929_fallback_bytes_shorten_an_error_line_over_the_limit() {
+        use fandhe_container_cli::commands::CliExit;
+        use fandhe_container_cli::error::CliError;
+        use fandhe_container_core::oci_runtime::{LifecycleOp, OciRuntimeError};
+        use fandhe_container_core::traits::ErrorCode;
+
+        let error = |message: String| CliExit::Error(CliError::new(ErrorCode::NotFound, message));
+        let long = "\"".repeat(FALLBACK_MAX);
+        let runtime = OciRuntimeError::new(LifecycleOp::Start, ErrorCode::NotFound, &long);
+        for (exit, op) in [
+            (error(long), None),
+            (CliExit::Runtime(runtime), Some("start")),
+        ] {
+            let out = fallback_bytes(true, &NOTICE.repeat(64), &exit);
+            assert!(out.len() <= FALLBACK_MAX, "{} bytes", out.len());
+            // 通知の行は `level` を持たない別の形のため、JSON の検査は最後の行だけに掛ける。
+            let result = out
+                .strip_prefix(b"\n")
+                .expect("separator")
+                .split_inclusive(|b| *b == b'\n')
+                .find(|line| *line != NOTICE)
+                .expect("error line");
+            assert!(out.ends_with(result) && out.len() > 1 + result.len());
+            let lines = json_lines_contract::check_stream(result, FALLBACK_MAX).expect("json");
+            let last = &lines[0];
+            assert_eq!(last.str_of("code"), Some("NOT_FOUND"));
+            assert_eq!(last.str_of("op"), op);
+            assert_eq!(last.str_of("message"), Some(FALLBACK_LONG_MESSAGE));
+        }
+
+        let overhead = fallback_bytes(false, b"", &error(String::new())).len();
+        let exact = "a".repeat(FALLBACK_MAX - overhead);
+        let out = fallback_bytes(false, b"", &error(exact.clone()));
+        assert_eq!(out.len(), FALLBACK_MAX);
+        let lines = json_lines_contract::check_stream(&out, FALLBACK_MAX).expect("json");
+        assert_eq!(lines[0].str_of("message"), Some(exact.as_str()));
+        // 断片分離の改行の 1 バイトも上限に数える。
+        let out = fallback_bytes(true, b"", &error(exact));
+        assert!(out.len() < FALLBACK_MAX, "{} bytes", out.len());
     }
 
     /// ERR-1・SEC-4（#4943）: 通常の出力は 改行・監査の縮退の通知・コマンド結果・延期した記録 の順で、

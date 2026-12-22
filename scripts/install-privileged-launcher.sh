@@ -55,7 +55,8 @@
 #   `error: operation-timeout` で終了コード 1。超過した操作は「実行されたか不明」
 #   として扱い、置換の成否は inode の読み戻しで確かめてから復元する（確かめられなければ state-indeterminate）。
 #   後始末と復元の間は INT・HUP・TERM を無視して完遂を優先する（各操作に期限があるので有限時間で終わる。子は TERM を無視した
-#   まま起動されるので、後始末中の期限超過は KILL までの猶予を含めて最大 35 秒）。期限超過 1 回のあとの後始末は最大 7 操作。
+#   まま起動されるので、後始末中の期限超過は KILL までの猶予を含めて最大 35 秒）。期限超過 1 回のあとの後始末は最大 7 操作
+#   （削除が失敗したときは、消えたかを読み戻す stat が 1 件につき 1 操作増える）。
 # 入力元の照合（SUP-14。方式は PLUG-11 の「許可済み sha256 一覧が既定」に倣う）: 複製した一時ファイル（root 所有の
 #   配置先の中。root 以外は変えられない）を sha256sum で計算し、引数の許可済みの値と照合してから属性を変える。入力元のパスは
 #   読み直さない（開いた後の差し替えを検出でき、rename は inode を保つので照合した中身がそのまま最終名になる）。不一致は
@@ -229,16 +230,30 @@ replaced_state() { # <最終名> <新しい実体の dev:inode>
   fi
 }
 
+# 1 ファイルを消す。rm が期限超過などで失敗しても、消えたと確かめられたら成功とする: 削除が済んだ直後に期限が来ると
+# timeout(1) は 124 を返すため、終了コードだけで判定すると、もう無いファイルを「消せなかった」と報告してしまう。
+# 残っている・確かめられないときは失敗を返し、BOUNDED_RC は rm の終了コードのままにする（読み戻しの値で上書きしない）。
+remove_file() { # <path>
+  local rm_rc
+  bounded rm -f -- "$1" && return 0
+  rm_rc="${BOUNDED_RC}"
+  if probe_path "$1" && [ "${P_KIND}" = "missing" ]; then
+    return 0
+  fi
+  BOUNDED_RC="${rm_rc}"
+  return 1
+}
+
 # 退避ファイル（旧 supervisor・旧 CLI）を消す。消せなくても置換の成否は変わらないので、場所を示して続ける（再試行しない）。
 # 復元に失敗した・状態を確かめられなかったファイルの退避は KEEP_BAK_* で残す。
 remove_backup() {
   if [ -n "${BAK_SUPERVISOR}" ] && [ "${KEEP_BAK_SUPERVISOR}" -ne 1 ]; then
-    bounded rm -f -- "${BAK_SUPERVISOR}" ||
+    remove_file "${BAK_SUPERVISOR}" ||
       warn cleanup-incomplete "could not remove the backup of the previous supervisor at ${BAK_SUPERVISOR} (exit code ${BOUNDED_RC}); it does not affect the installed files, remove it manually"
     BAK_SUPERVISOR=""
   fi
   if [ -n "${BAK_CLI}" ] && [ "${KEEP_BAK_CLI}" -ne 1 ]; then
-    bounded rm -f -- "${BAK_CLI}" ||
+    remove_file "${BAK_CLI}" ||
       warn cleanup-incomplete "could not remove the backup of the previous CLI at ${BAK_CLI} (exit code ${BOUNDED_RC}); it does not affect the installed files, remove it manually"
     BAK_CLI=""
   fi
@@ -273,7 +288,7 @@ settle_file() { # <表示名> <最終名> <退避ファイル> <旧 inode> <新 
   fi
   if [ "${REPLACED}" = "no" ]; then
     SETTLE_STATE="fresh-untouched"
-  elif bounded rm -f -- "${dst}"; then
+  elif remove_file "${dst}"; then
     SETTLE_STATE="fresh-removed"
   else
     SETTLE_STATE="failed"
@@ -390,7 +405,7 @@ cleanup() {
   esac
   for f in "${TMP_LAUNCHER}" "${TMP_SUPERVISOR}" "${TMP_CLI}"; do
     [ -n "${f}" ] || continue
-    bounded rm -f -- "${f}" ||
+    remove_file "${f}" ||
       warn cleanup-incomplete "could not remove the temporary file ${f} (exit code ${BOUNDED_RC}); remove it manually"
   done
   remove_backup

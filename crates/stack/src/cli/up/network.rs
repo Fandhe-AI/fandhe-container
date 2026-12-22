@@ -176,6 +176,9 @@ impl<'a> NetworkAttachment<'a> {
 }
 
 /// ネットワーク計画の失敗。
+///
+/// サービス名・ネットワーク名は TOML 由来で untrusted のため `Display` に出さない（ERR-1・SEC-1）。
+/// 名前は各変種のフィールドに生のまま残す。表示する側が無害化する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NetworkPlanError {
@@ -222,14 +225,7 @@ impl NetworkPlanError {
 
 impl fmt::Display for NetworkPlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let m = self.message();
-        match self {
-            Self::MultipleNetworks { service } => write!(f, "{m}: {service}"),
-            Self::NotDefined { service, network } => write!(f, "{m}: {service} -> {network}"),
-            Self::InvalidName { network } | Self::UnsupportedDriver { network } => {
-                write!(f, "{m}: {network}")
-            }
-        }
+        f.write_str(self.message())
     }
 }
 
@@ -375,6 +371,53 @@ mod tests {
         let e = plan("[services.a]\nimage=\"x\"\nnetworks=[\"zz\"]\n").unwrap_err();
         assert_eq!(e.code(), "NETWORK_NOT_DEFINED");
         assert_eq!(e.exit_code().get(), 2);
+    }
+
+    /// STACK-2・ERR-1・SEC-1: 悪意ある名前でも全変種の `Display` は固定文になり、名前はフィールドに生のまま残る。
+    #[test]
+    fn stack_2_network_plan_error_display_hides_names() {
+        for evil in crate::cli::evil_names() {
+            let cases = [
+                (
+                    NetworkPlanError::MultipleNetworks {
+                        service: evil.clone(),
+                    },
+                    "a service may join at most one network",
+                ),
+                (
+                    NetworkPlanError::NotDefined {
+                        service: evil.clone(),
+                        network: evil.clone(),
+                    },
+                    "service references an undefined network",
+                ),
+                (
+                    NetworkPlanError::InvalidName {
+                        network: evil.clone(),
+                    },
+                    "network name is reserved or malformed",
+                ),
+                (
+                    NetworkPlanError::UnsupportedDriver {
+                        network: evil.clone(),
+                    },
+                    "network driver is not supported",
+                ),
+            ];
+            for (e, want) in cases {
+                assert_eq!(e.to_string().as_bytes(), want.as_bytes());
+                let up = crate::cli::UpError::Network(e.clone());
+                assert_eq!(up.to_string().as_bytes(), want.as_bytes());
+                match e {
+                    NetworkPlanError::NotDefined { service, network } => {
+                        assert_eq!((service, network), (evil.clone(), evil.clone()));
+                    }
+                    NetworkPlanError::MultipleNetworks { service: n }
+                    | NetworkPlanError::InvalidName { network: n }
+                    | NetworkPlanError::UnsupportedDriver { network: n } => assert_eq!(n, evil),
+                }
+            }
+        }
     }
 
     /// STACK-8: 参照される定義だけが名前の昇順で並び、未参照は用意しない。

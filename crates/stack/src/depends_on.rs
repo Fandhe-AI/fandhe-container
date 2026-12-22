@@ -15,8 +15,8 @@
 //!   入力サイズの上限検証は parse の入口が担う
 //! - エラーの `Display`（ERR-1・SEC-1・REPAIR-4）は名前を出さず固定文だけを出す（理由と無害化の責務は [`DependsOnError`] の doc）。
 //!   `Service`（`env` に資格情報を含みうる）の内容も出さない
-//! - `UpError::{Launch, NetworkProvision, Internal}`・`DownError::{Stop, Internal}`・`DependencyWaitError`・`HealthyWaitError` も同じ方針で、`Display`
-//!   は固定文と静的な code だけを出す。未揃いの箇所（REPAIR-3）: `UpError::Network`（`NetworkPlanError`）は `Display` に名前を出す
+//! - `UpError`（`NetworkPlanError` を含む）・`DownError::{Stop, Internal}`・`DependencyWaitError`・`HealthyWaitError`・`LogsError`
+//!   も同じ方針で、`Display` は固定文と静的な code だけを出す
 
 use std::collections::BTreeMap;
 use std::collections::btree_map;

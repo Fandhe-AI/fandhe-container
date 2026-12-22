@@ -112,13 +112,13 @@ impl LogsReport {
     }
 }
 
-/// `logs` の失敗。`Display` に `Service` の中身を出さない。
+/// `logs` の失敗。`Display` に `Service` の中身もサービス名も出さない（ERR-1・SEC-1。名前はフィールドで得る）。
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LogsError {
     /// サービス名が不正。argv 由来で制御文字を含みうるため名前は保持しない。
     InvalidServiceName,
-    /// 定義に無いサービス。文字種検証を通った名前だけが来るので表示してよい。
+    /// 定義に無いサービス。[`logs`] は文字種検証を通った名前だけを入れる。
     UnknownService {
         /// 指定されたサービス名。
         service: String,
@@ -169,19 +169,12 @@ impl LogsError {
 impl fmt::Display for LogsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidServiceName | Self::Output => {
+            // サービス名は Display に出さない（ERR-1・SEC-1）。`source` は静的な文字列だけを持つ。
+            Self::Source { source, .. } => {
+                write!(f, "{}: {}: {source}", self.code(), self.message())
+            }
+            Self::InvalidServiceName | Self::UnknownService { .. } | Self::Output => {
                 write!(f, "{}: {}", self.code(), self.message())
-            }
-            Self::UnknownService { service } => {
-                write!(f, "{}: {}: {service}", self.code(), self.message())
-            }
-            Self::Source { service, source } => {
-                write!(
-                    f,
-                    "{}: {}: {service}: {source}",
-                    self.code(),
-                    self.message()
-                )
             }
         }
     }
@@ -441,6 +434,44 @@ mod tests {
             assert_eq!(e.exit_code().get(), exit);
         }
         assert_eq!(LogSourceError::new("X", "y", 0).exit_code().get(), 1);
+    }
+
+    /// STACK-2・ERR-1・SEC-1: 悪意ある名前でも全変種の `Display` は固定文になり、名前はフィールドに生のまま残る。
+    #[test]
+    fn stack_2_logs_error_display_hides_names() {
+        assert_eq!(
+            LogsError::InvalidServiceName.to_string(),
+            "INVALID_ARGUMENT: invalid service name"
+        );
+        assert_eq!(
+            LogsError::Output.to_string(),
+            "INTERNAL: failed to write service logs"
+        );
+        for evil in crate::cli::evil_names() {
+            let unknown = LogsError::UnknownService {
+                service: evil.clone(),
+            };
+            assert_eq!(
+                unknown.to_string().as_bytes(),
+                b"NOT_FOUND: service not found"
+            );
+            let source = LogsError::Source {
+                service: evil.clone(),
+                source: LogSourceError::new("UNAVAILABLE", "supervisor down", 9),
+            };
+            assert_eq!(
+                source.to_string().as_bytes(),
+                b"UNAVAILABLE: failed to read service logs: UNAVAILABLE: supervisor down"
+            );
+            for e in [unknown, source] {
+                match e {
+                    LogsError::UnknownService { service } | LogsError::Source { service, .. } => {
+                        assert_eq!(service, evil);
+                    }
+                    other => panic!("unexpected: {other:?}"),
+                }
+            }
+        }
     }
 
     struct FakeClock {

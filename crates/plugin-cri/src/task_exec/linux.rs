@@ -31,7 +31,7 @@ use fandhe_container_supervisor::stream_exec::wire::{
 use crate::streaming::exec_launcher::{
     HANDOVER_BUDGET, HelperGuard, HelperSpawner, ProductionHelperSpawner, RESULT_GRACE,
     SESSION_TIMEOUT, STARTED_BUDGET, Shared, SpawnedHelper, channel_error, cri_error, diagnostics,
-    map_outcome,
+    map_outcome, spawn_exec_watcher, watcher_unavailable,
 };
 
 /// 待ちの刻み。取り消しと期限をこの刻みで確かめる（REPAIR-5）。
@@ -566,6 +566,16 @@ impl TaskExecLauncher for ShimExecLauncher {
         )
         .map_err(|_| CriError::invalid_argument("exec request was rejected"))?;
 
+        // 終了を待つスレッドは helper の起動より前に作る（`spawn_exec_watcher`）。
+        let inner = Arc::new(Inner::new());
+        let thread_inner = Arc::clone(&inner);
+        let thread_tracker = Arc::clone(&self.tracker);
+        let watcher = spawn_exec_watcher(
+            move |(channel, guard, deadline): (_, Arc<HelperGuard>, Instant)| {
+                watch_result(&channel, deadline, &thread_inner, &guard, &thread_tracker);
+            },
+        )?;
+
         let SpawnedHelper {
             child,
             channel,
@@ -613,28 +623,16 @@ impl TaskExecLauncher for ShimExecLauncher {
             guard.kill();
             e
         };
-        let cgroup = self.handshake(&channel).map_err(fail)?;
-
+        // helper は stdio を受け取るとコマンドを動かすので、失敗しうる複製はその前に済ませる。
         let watch_channel = channel
             .try_clone()
             .map_err(|_| fail(CriError::unavailable("exec channel setup failed")))?;
-        let inner = Arc::new(Inner::new());
+        let cgroup = self.handshake(&channel).map_err(fail)?;
+
         let deadline = Instant::now() + self.budgets.session + self.budgets.result_grace;
-        let thread_inner = Arc::clone(&inner);
-        let thread_guard = Arc::clone(&guard);
-        let thread_tracker = Arc::clone(&self.tracker);
-        std::thread::Builder::new()
-            .name("exec-result".to_string())
-            .spawn(move || {
-                watch_result(
-                    &watch_channel,
-                    deadline,
-                    &thread_inner,
-                    &thread_guard,
-                    &thread_tracker,
-                );
-            })
-            .map_err(|_| fail(CriError::unavailable("failed to start the exec watcher")))?;
+        watcher
+            .send((watch_channel, Arc::clone(&guard), deadline))
+            .map_err(|_| fail(watcher_unavailable()))?;
         // `Spawned` か終了か予算切れまで待ってから返す。cri の Start 応答と TaskExecStarted が実 pid を持てる（#4318）。
         // 届かなくても失敗にはしない（pid は表示用で、不明なら 0 のまま）。予算切れの回だけ数える（#4379・REPAIR-4）。
         let wait_started = Instant::now();

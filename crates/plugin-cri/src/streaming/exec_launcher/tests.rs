@@ -1508,3 +1508,24 @@ fn cri6_repair5_5223_acquire_succeeds_after_a_burst_of_finished_helpers() {
     assert!(shared.acquire().is_ok());
     assert!(shared.stuck.lock().expect("lock").is_empty());
 }
+
+/// REPAIR-5・#5743: 終了を待つスレッドは、材料を渡せば本体を 1 回動かし、渡さずに手放せば本体を動かさずに終わる。
+#[test]
+fn repair5_5743_exec_watcher_ends_without_running_when_not_started() {
+    let (tx, rx) = mpsc::channel();
+    let watcher = spawn_exec_watcher(move |v: u8| tx.send(v).expect("seen")).expect("watcher");
+    watcher.send(7).expect("send");
+    assert_eq!(rx.recv_timeout(WAIT), Ok(7));
+    assert_eq!(
+        rx.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+
+    let (tx, rx) = mpsc::channel();
+    let watcher = spawn_exec_watcher(move |v: u8| tx.send(v).expect("seen")).expect("watcher");
+    drop(watcher);
+    assert_eq!(
+        rx.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}

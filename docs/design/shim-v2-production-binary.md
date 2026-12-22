@@ -276,9 +276,10 @@ A の共通モジュールの候補は `crates/plugin-cri/src/exec_helper.rs`（
 1. spec を受けられるかを確かめる（次節）
 2. shim の scoped な状態ルートの `StateStore` で Running と pid を照合する
 3. `StreamExecArgs` を組み立てる（root は `registry_in` の scoped root と同じ・timeout は `MAX_EXEC_HOLD_SECS`・stdio mask は 0 で全て `/dev/null`・command は `spec.args()`）
-4. helper を起動し、空の `StdioHandover` を送る
-5. `Started` を待つ
-6. `Result` を監視する std スレッドを起動し、ハンドルを返す
+4. `Result` を監視する std スレッドを作る。作れなければ helper を起動せず `UNAVAILABLE`（コマンドは動かない。#5743）
+5. helper を起動し、空の `StdioHandover` を送る
+6. `Started` を待つ
+7. 監視のスレッドへ channel を渡し、ハンドルを返す
 
 | メソッド | 対応 |
 | -------- | ---- |

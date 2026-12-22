@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::exec::{PtyMaster, WindowSize};
@@ -491,6 +491,31 @@ fn decode_exit(buf: [u8; 5]) -> Result<i32, CriError> {
     Err(cri_error(code))
 }
 
+/// 終了を待つスレッドを、helper の起動より前に作る（CRI-6・CRI-5・REPAIR-5）。
+///
+/// コマンドが動いた後に作ると、スレッドを作れない失敗が「始められなかった」と見え、呼び出し元のやり直しで 2 回走りうる。
+/// - 前提: 起動できたら戻り値で材料を 1 回渡す。渡さずに drop すれば、`body` を呼ばずにスレッドが終わる
+/// - エラー: スレッドを作れなければ `UNAVAILABLE`。この時点でコマンドは動いていない
+pub(crate) fn spawn_exec_watcher<T: Send + 'static>(
+    body: impl FnOnce(T) + Send + 'static,
+) -> Result<mpsc::Sender<T>, CriError> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("exec-result".to_string())
+        .spawn(move || {
+            if let Ok(material) = rx.recv() {
+                body(material);
+            }
+        })
+        .map_err(|_| watcher_unavailable())?;
+    Ok(tx)
+}
+
+/// 終了を待つスレッドを使えないときのエラー。
+pub(crate) fn watcher_unavailable() -> CriError {
+    CriError::unavailable("failed to start the exec watcher")
+}
+
 /// `Result` を待つ専用スレッドの本体。予期しない frame・受信失敗は helper を kill して内部エラーにする。
 ///
 /// 要求元の異常終了（SUP-6・SEC-1・REPAIR-5）を helper が検知する前提の契約: 結果を受けるまで（exec を続けたい間は）channel の
@@ -814,6 +839,14 @@ impl SupervisorExecLauncher {
             }
         }
 
+        // 終了を待つ経路は helper の起動より前にそろえる（`spawn_exec_watcher`）。
+        *stage = LaunchStage::Watcher;
+        let (exit_w, exit_r) =
+            StdUnixStream::pair().map_err(|_| CriError::unavailable("exec stdio setup failed"))?;
+        let watcher = spawn_exec_watcher(move |(channel, guard, deadline)| {
+            watch_result(channel, guard, exit_w, deadline);
+        })?;
+
         *stage = LaunchStage::Spawn;
         let SpawnedHelper {
             child,
@@ -869,6 +902,12 @@ impl SupervisorExecLauncher {
             *stage = LaunchStage::Stopped;
             return Err(CriError::unavailable("exec launcher is stopped"));
         }
+
+        // helper は stdio を受け取るとコマンドを動かすので、失敗しうる複製はその前に済ませる。
+        *stage = LaunchStage::Watcher;
+        let watch_channel = channel
+            .try_clone()
+            .map_err(|_| CriError::unavailable("exec channel setup failed"))?;
 
         *stage = LaunchStage::Handover;
         send_stdio_handover(
@@ -930,17 +969,10 @@ impl SupervisorExecLauncher {
         };
 
         *stage = LaunchStage::Watcher;
-        let (exit_w, exit_r) =
-            StdUnixStream::pair().map_err(|_| CriError::unavailable("exec stdio setup failed"))?;
-        let watch_channel = channel
-            .try_clone()
-            .map_err(|_| CriError::unavailable("exec channel setup failed"))?;
-        let weak = Arc::downgrade(&guard);
         let deadline = Instant::now() + SESSION_TIMEOUT + RESULT_GRACE;
-        std::thread::Builder::new()
-            .name("exec-result".to_string())
-            .spawn(move || watch_result(watch_channel, weak, exit_w, deadline))
-            .map_err(|_| CriError::unavailable("failed to start the exec watcher"))?;
+        watcher
+            .send((watch_channel, Arc::downgrade(&guard), deadline))
+            .map_err(|_| watcher_unavailable())?;
         // `channel` はここで閉じてよい（スレッドが複製を持つ）。
         drop(channel);
 
@@ -1017,6 +1049,8 @@ impl ExecStreamLauncher for SupervisorExecLauncher {
     /// - セッションは最長 `MAX_EXEC_HOLD_SECS`（1 時間）で helper が止める（kubelet の idle 4 時間より短い）。
     /// - 同時セッション 64・回収できない helper の保持 8 は暫定値。見直す条件は、実機の確認（#3730）か運用で `RESOURCE_EXHAUSTED` を観測したとき、
     ///   または `StreamingConfig::max_connections` の既定を変えるとき。
+    /// - tty の橋渡しのスレッド（`bridge_pty`）は `PtyMaster` を受けた後に作る。作れなければ、動き始めたコマンドを kill して
+    ///   `UNAVAILABLE` を返す（終了を待つスレッドと違い、起動より前に失敗させられていない。#5752）。
     /// - 異常終了の検知に残る窓: listener の受け渡し前・通知処理中の最大 5 秒の遅れ・channel の端の漏れ（helper の doc を参照）。
     fn launch(
         &self,

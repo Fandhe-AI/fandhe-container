@@ -483,6 +483,7 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 | ---- | ---- | ---- |
 | 日本語規約 | コード内コメント・ドキュメントが日本語で書かれているか。エラーメッセージ・ログ・CLI 出力・API レスポンス等プログラムの出力文字列が英語になっているか（`.claude/rules/japanese-style.md`） | P2 |
 | Conventional Commits | コミットメッセージを `git log <merge-base>..<head>` で読めたときは、Conventional Commits 形式か、type/scope が英語で説明文が日本語か、scope が変更した crate に対して `.claude/rules/conventional-commits.md` の scope の表（`platform`・`stack` のように複数 crate をまとめる scope を含む）と省略の条件（複数 crate に跨る変更での scope の省略・主たる対象の選択）に合うかを見る（読めないときは指摘しない）。`git merge` が作る既定のマージコミット（`Merge branch '...' into ...` 等）は、commitlint の `defaultIgnores` と同じく対象から除く。書式（type の種類・scope の括弧・行長）は commit-msg フックと CI の commitlint（`make lint-commits`・`commitlint.config.mjs`）も確かめる。PR タイトルは AI レビューに届かないため、形式と説明文が日本語であることは誰も確かめない | P2 |
+| 取得物のスキルの例外 | `.agents/skills/`・`.claude/skills/` のうち、`skills-lock.json` に `source` が `Fandhe-AI/` のリポジトリとして載っているものは、上流の版をそのまま取り込む開発用の取得物で、製品（配布するバイナリ・コンテナイメージ・crate）に入らない。中身はこのリポジトリの PR では直せないため、本リポ独自の書き方の規約は当てない（2026-12-22 オーナー判断）。当てないのは次の 5 つに限る: 「構造化エラー」・「構造化された戻り値」・「可観測性」・「テストとビヘイビア ID の対応」（「新機能追加時に更新すべきテスト一覧」節を含む）・「日本語規約」。次は従来どおり各行の重さで指摘する: 「セキュリティ」節の全行（秘密情報・コマンドインジェクション・ライセンスを含む）、データを失う誤り、終わらない処理（応答期限の欠落）、検査の失敗を成功として扱う誤り、`skills-lock.json` の更新を伴わない手編集、取得物以外のファイル | 指摘しない（例外。左の従来どおりの項目は各行の重さ） |
 
 ### CI・ワークフロー
 

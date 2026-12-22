@@ -20,7 +20,9 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
+use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::traits::{ErrorCode, StateStore as _, TraitError};
 use fandhe_container_stack::cli::up::{
     NetworkPlanError, UpClock, UpError, UpFailure, UpPolicy, UpProject, UpReport, plan_networks,
@@ -39,8 +41,8 @@ use super::super::CliExit;
 use super::super::args::{CreateNetworkArgs, GlobalArgs, PastaSource, UpArgs};
 use super::super::create_network::{check_network_options, resolve_publish_privilege};
 use super::super::create_pasta::{decide as decide_pasta, detect_install, resolve_source};
-use super::super::create_start::open_store;
-use super::super::image::open_image_store_for_lifecycle;
+use super::super::create_start::{OP_LOG_ENV, export_ops, open_store};
+use super::super::image::{open_image_store_for_lifecycle, record_store_ops};
 use super::super::list_logs::store_open_failure;
 use super::bundle::ProjectLock;
 use super::error_code_for_exit;
@@ -159,11 +161,15 @@ fn read_project_file_blocking(
 const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 全サービスの事前検査（[`Preparer::prepare`]）を期限つきの作業スレッドで行う（REPAIR-5・STACK-8）。
+///
+/// サービスは名前順に 1 件ずつ検査し、最初の失敗で打ち切る。イメージストアの操作は `recorder` へ記録する（REPAIR-4）。
+/// 期限切れで戻った後も作業スレッドは記録を足しうる。
 fn prepare_all_bounded(
     project: &fandhe_container_stack::cli::up::ProjectName,
     project_dir: &Path,
     image_root: &Path,
     services: &BTreeMap<String, Service>,
+    recorder: &Arc<OpRecorder>,
 ) -> Result<Vec<(String, Prepared)>, CliError> {
     use fandhe_container_supervisor::supervisor_log::{BoundedFailure, run_bounded_waiting};
     let (project, project_dir, image_root, services) = (
@@ -172,9 +178,11 @@ fn prepare_all_bounded(
         image_root.to_path_buf(),
         services.clone(),
     );
+    let recorder = Arc::clone(recorder);
     match run_bounded_waiting(
         move || {
             let image_store = open_image_store_for_lifecycle(&image_root)
+                .map(|s| record_store_ops(s, &recorder))
                 .map_err(|e| CliError::new(e.code(), e.message()))?;
             let preparer = Preparer {
                 project: &project,
@@ -491,11 +499,20 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
     };
     // イメージストアの open・参照解決・config の読み取りと env_files の読み取りは、応答しない FS で main が止まらないよう
     // 全体を期限つきの作業スレッドで行う（REPAIR-5・STACK-8）。期限切れの作業は CLI の終了で破棄される。
-    let prepared_all =
-        match prepare_all_bounded(&project, &project_dir, &args.image_root, &services) {
-            Ok(v) => v,
-            Err(e) => return CliExit::Error(e),
-        };
+    let recorder = Arc::new(OpRecorder::new());
+    let prepared_all = prepare_all_bounded(
+        &project,
+        &project_dir,
+        &args.image_root,
+        &services,
+        &recorder,
+    );
+    // 子の `create` / `start` の組より前に、この時点までの写しを 1 組書く（作業スレッドの終わりは待たない。REPAIR-4・REPAIR-5）。
+    export_ops(&recorder, std::env::var_os(OP_LOG_ENV).as_deref());
+    let prepared_all = match prepared_all {
+        Ok(v) => v,
+        Err(e) => return CliExit::Error(e),
+    };
     let mut prepared: BTreeMap<String, Prepared> = BTreeMap::new();
     for (name, p) in prepared_all {
         if let Err(e) = check_bundle_residue(&state_root, &p.id, &name) {

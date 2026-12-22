@@ -22,9 +22,18 @@
 //! create / delete が開く `ImageStore` も `image::record_store_ops` で同じ記録器へつなぐ。delete も参照の解除で create と同じ
 //! 排他（`oci.store.lock`）を待つため、待ち時間と時間切れを同じ名前で追えるように揃える（OCI-7）。
 //!
-//! 未配線（どちらも #5776）:
-//! - `create --image <name:tag>` のタグ解決の `oci.store.lock` 1 回（記録器を持つ `Runtime` ができる前に走る。失敗は `create` の失敗に載る）
-//! - `up` の事前検査が開く `ImageStore`（記録器を持たない経路）
+//! create は `Runtime` より前に記録器を作り、`--image <name:tag>` のタグ解決の `oci.store.lock` 1 回も載せる
+//! （`Runtime` を先に作ると、入力の拒否より前に状態ルートができるため）。
+//!
+//! `up` は事前検査（`up/run.rs` の `prepare_all_bounded`）が開く `ImageStore` を自分の記録器へつなぎ、子の `create` / `start` を
+//! 起動する前に 1 組書く。子は環境変数を継いで同じログへ書くため、親の分が無いとロックをどこで待ったかを追えない。
+//! `oci.store.lock` はサービスごとにタグ指定が 2 回（タグ解決・config の読み取り）、digest 指定が 1 回。
+//!
+//! `up` で記録しないもの:
+//! - `up` 自体の成否（終了コードと構造化エラーに出る。新しい操作名は足さない）
+//! - 事前検査の期限切れの時点で終わっていない操作。書くのはその時点までの写しで、作業スレッドが後から足した分は
+//!   載らない（書き出しは作業スレッドの終わりを待たない。REPAIR-5）
+//! - ストアを開く前の拒否（記録が 0 件なので何も書かない）
 
 use std::fmt;
 use std::sync::Arc;

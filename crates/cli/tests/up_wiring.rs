@@ -550,6 +550,61 @@ fn stack8_5766_cycle_and_unsupported_wait_are_named() {
     );
 }
 
+/// REPAIR-4・OCI-7・STACK-8・#5776: `up` の事前検査のロックが、親の 1 組として op ログに載る。
+///
+/// 検査は名前順に 1 件ずつ進み最初の失敗で止まるので、最後の `c` だけを失敗させると件数が決まる。
+/// 子は起動しないので、ログは親の組だけになる。
+#[cfg(target_os = "linux")]
+#[test]
+fn repair4_5776_up_preflight_records_store_locks() {
+    use fandhe_container_oci::image_management::{ImageStore, ImageTagSource, TagKey};
+    use fandhe_container_oci::reference::{Digest, ImageReference, Reference};
+    let d = Dirs::new("oplog");
+    let image = seed(&d);
+    let tag = "registry.example/lib/app:v1";
+    let r = ImageReference::parse(tag).expect("ref");
+    let Reference::Tag(t) = r.reference() else {
+        panic!("tag expected")
+    };
+    ImageStore::open(&d.images)
+        .expect("open images")
+        .tag_image(
+            &ImageTagSource::Manifest(Digest::parse(&image).expect("digest")),
+            TagKey::new(r.registry().clone(), r.repository().clone(), t.clone()),
+        )
+        .expect("tag");
+    let toml = d.write_toml(
+        &[
+            service_toml(tag, "a", &[]),
+            service_toml(&image, "b", &[]),
+            service_toml("registry.example/lib/app:v2", "c", &[]),
+        ]
+        .concat(),
+    );
+    let log = d.base.join("op.jsonl");
+    let (exit, _, stderr) = d.up_env(
+        &toml,
+        &["--project-name", "shop"],
+        &[("FANDHE_CONTAINER_OP_LOG", log.to_str().expect("utf8"))],
+    );
+    assert_eq!(exit, 3, "{stderr}");
+    d.assert_no_side_effects();
+    let text = std::fs::read_to_string(&log).expect("op log");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    // a はタグの解決と config の読み取り、b は config の読み取り、c は無いタグの解決。
+    assert!(
+        lines[0].starts_with(
+            "{\"event\":\"op_stats\",\"op\":\"oci.store.lock\",\"success\":4,\"failure\":0,\"count\":4,"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        lines[1],
+        "{\"event\":\"op_stats_meta\",\"ops\":1,\"dropped_records\":0}"
+    );
+}
+
 /// STACK-8・SEC-1: 本物の `create` に `env_files` と `env` の値が渡り（`env` が勝つ）、`up` の後に `env/` は残らない。
 ///
 /// イメージに `command` の実体が無く、`start` の失敗の仕方は環境（supervisor の有無・user namespace）で変わるので照合しない。

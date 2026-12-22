@@ -7,7 +7,7 @@
 //!
 //! - [`document_of`]: ulimit・env・ipc・shm-size・tmpfs・cap-drop(名前は core の `parse_drop_list` で検証。CRI と共有)・cap-add(drop と
 //!   組で core の `resolve_add_drop` で検証。既定外・`ALL` は `PERMISSION_DENIED`)を [`ContainerOptionsDocument`] にする。
-//!   `--env-file` は **CLI が利用者の権限で**読み(非ブロッキング・上限つき。FIFO で止まらない)、
+//!   `--env-file` は **CLI が利用者の権限で**読み(非ブロッキング・上限つき。末尾の symlink・他人が書けるファイルは拒否。#4639)、
 //!   `-e` が後勝ちで統合した `KEY=VALUE` 列を文書の `env` にする。特権の supervisor に利用者指定のホストのパスを
 //!   読ませない(confused deputy の回避。SEC-1)。
 //!   `--read-only` は文書の `read-only` になる。実効値は起動時に core が config の `root.readonly` と OR で決める
@@ -253,6 +253,9 @@ mod tests {
         let dir = crate::test_root::test_root("fcopt-envf", "env");
         let file = dir.join("a.env");
         std::fs::write(&file, "# c\nA=file\nB=file\n").expect("write");
+        #[cfg(unix)]
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("chmod");
         let mut a = args();
         a.env_files.push(file);
         a.env.push("B=flag".into());

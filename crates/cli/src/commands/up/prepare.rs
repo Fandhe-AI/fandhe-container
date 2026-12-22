@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 use fandhe_container_oci::error::OciErrorCode;
 use fandhe_container_oci::image_management::ImageStore;
-use fandhe_container_oci::layer::read_rootfs_file;
+use fandhe_container_oci::layer::read_rootfs_file_if;
 use fandhe_container_oci::reference::Digest;
 use fandhe_container_stack::cli::up::{
     CreateArgsError, CreateArgvContext, ProjectName, ServiceContainerId, create_argv, process_args,
@@ -36,7 +36,8 @@ use fandhe_container_stack::cli::up::{
 use fandhe_container_stack::schema::Service;
 use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
 use fandhe_container_supervisor::container_options::env::{
-    ENV_FILE_MAX_BYTES, ENV_MAX_TOTAL_BYTES, EnvFile, EnvSet, EnvVar,
+    ENV_FILE_MAX_BYTES, ENV_MAX_TOTAL_BYTES, EnvFile, EnvSet, EnvVar, check_env_file_meta,
+    env_file_expected_uid,
 };
 use fandhe_container_supervisor::container_options::{Label, Labels};
 use fandhe_container_supervisor::supervisor_log::{BoundedFailure, run_bounded_waiting};
@@ -260,7 +261,7 @@ fn validate_create_argv(p: &Prepared) -> Result<(), CliError> {
 }
 
 /// `rels` を順に読む。件数・サービス単位の合計（`ENV_MAX_TOTAL_BYTES`）・プロジェクト全体の合計の上限を、
-/// 追加の確保より前に `read_rootfs_file` の `max_bytes` へ反映する。読み取りは期限つきの作業スレッドで行う。
+/// 追加の確保より前に `read_rootfs_file_if` の `max_bytes` へ反映する。読み取りは期限つきの作業スレッドで行う。
 fn read_env_files(
     project_dir: &Path,
     budget: &EnvReadBudget,
@@ -378,6 +379,9 @@ fn validate_options(spec: &Service, env_files: &[Vec<u8>]) -> Result<(), CliErro
 }
 
 /// `rel`（`project_dir` からの相対。字句の検査は `create_argv` が済ませている）を fd 起点で最大 `max_bytes` まで読む。
+///
+/// 所有者と権限は `create --env-file` と同じ判定で確かめる。子の `create` が読むのは 0600 の複製なので、ここで見ないと
+/// 他人が書き込める元ファイルが `up` 経由でだけ通る（SEC-1・#4639）。
 fn read_env_file(project_dir: &Path, rel: &str, max_bytes: u64) -> Result<Vec<u8>, CliError> {
     let parts: Vec<&str> = rel
         .split('/')
@@ -392,10 +396,12 @@ fn read_env_file(project_dir: &Path, rel: &str, max_bytes: u64) -> Result<Vec<u8
     if parts.is_empty() {
         return Err(bad());
     }
-    match read_rootfs_file(
+    let euid = env_file_expected_uid().map_err(|e| CliError::new(e.code(), e.message()))?;
+    match read_rootfs_file_if(
         project_dir,
         &parts,
         max_bytes.min(ENV_FILE_MAX_BYTES as u64),
+        &|uid, mode| check_env_file_meta(uid, mode, euid).is_ok(),
     ) {
         Ok(Some(bytes)) => Ok(bytes),
         Ok(None) => Err(CliError::new(
@@ -410,6 +416,10 @@ fn read_env_file(project_dir: &Path, rel: &str, max_bytes: u64) -> Result<Vec<u8
             OciErrorCode::ResourceExhausted => CliError::new(
                 ErrorCode::ResourceExhausted,
                 "env_files entry exceeds the size limit (env_files)",
+            ),
+            OciErrorCode::PermissionDenied => invalid(
+                "env_files entry must be owned by the current user or root and not writable by group or others (env_files)"
+                    .to_owned(),
             ),
             _ => bad(),
         }),
@@ -591,6 +601,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(dir.join("a.env"), "A=1\n").expect("write");
+        std::fs::set_permissions(
+            dir.join("a.env"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .expect("chmod");
         let store_dir = dir.join("store");
         std::fs::create_dir_all(&store_dir).expect("store dir");
         let rels: Vec<String> = (0..=ENV_FILES_PER_SERVICE_MAX)

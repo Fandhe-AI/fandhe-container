@@ -1475,6 +1475,90 @@ fn prepare_c1(tmp: &TmpDir, cli: &std::path::Path) -> (std::path::PathBuf, Strin
     (root, root_s)
 }
 
+/// 権限 `mode` の env ファイルを `dir` に作り、絶対パスを返す。
+#[cfg(target_os = "linux")]
+fn write_env_file(dir: &std::path::Path, name: &str, body: &[u8], mode: u32) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = dir.join(name);
+    std::fs::write(&p, body).expect("env file");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    p.to_str().expect("utf8").to_owned()
+}
+
+/// SEC-1・CLI-1・ERR-1・#4639: 他人が中身を差し込める・種別や形式が不正な `--env-file` は、`create` が状態を作る前に
+/// INVALID_ARGUMENT（2）の固定文言で拒否する。他人が読めるだけの 0644 は通る。
+#[cfg(target_os = "linux")]
+#[test]
+fn sec1_cli1_4639_bad_env_file_is_rejected_by_create() {
+    let tmp = TmpDir::new("envbad");
+    let dir = isolated_cli_dir("envbad");
+    let cli = dir.join("fandhe-container");
+    let (root, root_s) = prepare_c1(&tmp, &cli);
+    let bundle = tmp.0.join("bundle");
+    let create = |file: &str, id: &str| {
+        run_isolated(
+            &cli,
+            &[
+                "--root",
+                &root_s,
+                "create",
+                "--bundle",
+                bundle.to_str().expect("utf8"),
+                "--env-file",
+                file,
+                id,
+            ],
+        )
+    };
+    let writable = "env file must not be writable by group or others";
+    let good = write_env_file(&tmp.0, "good.env", b"A=1\n", 0o644);
+    let link = tmp.0.join("link.env");
+    std::os::unix::fs::symlink(&good, &link).expect("symlink");
+    let fifo = tmp.0.join("fifo.env");
+    let made = run_isolated("mkfifo".as_ref(), &[fifo.to_str().expect("utf8")]);
+    assert!(made.status.success());
+    for (file, message) in [
+        (
+            write_env_file(&tmp.0, "big.env", &vec![b'\n'; (1 << 20) + 1], 0o600),
+            "env file is too large",
+        ),
+        (
+            link.to_str().expect("utf8").to_owned(),
+            "env file must not be a symlink",
+        ),
+        (
+            fifo.to_str().expect("utf8").to_owned(),
+            "env file must be a regular file",
+        ),
+        (
+            write_env_file(&tmp.0, "group.env", b"A=1\n", 0o620),
+            writable,
+        ),
+        (
+            write_env_file(&tmp.0, "other.env", b"A=1\n", 0o602),
+            writable,
+        ),
+        (
+            write_env_file(&tmp.0, "line.env", b"A=1\ns3cr3t-4639\n", 0o600),
+            "invalid env file line 2: env entry must be KEY=VALUE",
+        ),
+    ] {
+        let out = create(&file, "c2");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{file}: {stderr}");
+        assert_eq!(
+            stderr,
+            format!(
+                "{{\"level\":\"error\",\"event\":\"oci_runtime_error\",\"op\":\"create\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"{message}\"}}\n"
+            )
+        );
+        assert!(!root.join("c2").exists(), "{file}");
+    }
+    assert_failure_free(&create(&good, "c2"));
+    assert!(root.join("c2").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 固定名のフェイクの supervisor（シェルスクリプト）を `dir` に置く。作成と chmod は子プロセスで行い、
 /// テストのプロセスが書き込み用の fd を持たないようにする（ETXTBSY の回避）。
 #[cfg(target_os = "linux")]

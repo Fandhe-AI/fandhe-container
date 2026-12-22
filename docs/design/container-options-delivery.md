@@ -54,7 +54,7 @@ FCOPT1\n
 | オプション | 経路 |
 | ---------- | ---- |
 | `--ulimit` | 文書 → `LaunchOptions::with_rlimits` → launcher が 16 種へ補完して `Rlimits` 段へ渡し、同じ集合を Running の状態記録（`state.json` の `rlimits`）にも書く。exec の再適用が launch と同じ制限を載せる |
-| `--env` / `--env-file` | CLI が `--env-file` を利用者の権限で読み、`-e` が後勝ちで統合した `KEY=VALUE` を文書へ → `LaunchOptions::with_env` → `process.env` へ位置を保って重ねる（新しいキーは末尾）。PATH 解決もマージ後の env で行う |
+| `--env` / `--env-file` | CLI が `--env-file` を利用者の権限で読み（検査は下記「`--env-file` の検査」）、`-e` が後勝ちで統合した `KEY=VALUE` を文書へ → `LaunchOptions::with_env` → `process.env` へ位置を保って重ねる（新しいキーは末尾）。PATH 解決もマージ後の env で行う |
 | `--ipc` / `--shm-size` / `--tmpfs` | 文書 → 既存の `ContainerOptions::launch_options`（#2625） |
 | `--cap-drop` | 文書の `cap-drop` kind（名前の生の文字列。1 件 32 バイト・最大 `MAX_DROP_NAMES` 件）→ 復号のたびに core の `parse_drop_list` で再検証（CRI の `drop_capabilities` と同じ正規化）→ `LaunchOptions::with_capability_drop` → launcher が config.json 由来の許可集合から除き、**狭めた同じ値**を launch の段と分離の記録（`launchIsolation.capabilities`。exec の再適用・inspect が見る）へ渡す。狭める方向のみ（SEC-1・#2775） |
 | `--cap-add` | 文書の `cap-add` kind（`cap-drop` と同じ上限）→ 復号のたびに `cap-drop` と組で core の `resolve_add_drop` で再検証（既定外・`ALL` は `PERMISSION_DENIED`、同名・未知名は `INVALID_ARGUMENT`。CRI の `add_capabilities` と同じ規則）→ `LaunchOptions::with_capability_add` → launcher が drop の後に config.json 由来の許可集合の中でだけ戻し、その同じ値を launch の段と分離の記録へ渡す。config.json の集合を超える add は start が `PERMISSION_DENIED` で拒否する（許可集合を config.json より広げない。CLI-1・SEC-1・#4794） |
@@ -80,6 +80,28 @@ core は supervisor の検証を信用せず `LaunchOptions::with_env` で件数
 - `--ipc=host` は明示指定のときだけ。ulimit の hard を継承値より上げる指定は `prlimit` の EPERM で起動失敗になる
   （黙ってクランプしない）
 - env はディスク上の 0600 の文書に残る（Docker の config と同等）。ログ・エラーには出さない
+
+### `--env-file` の検査（SEC-1・CLI-1・#4639）
+
+`create` へ秘密を渡すときは `--env` でなく `--env-file` を使う。`--env` の値は argv に載り、`/proc/<pid>/cmdline` から
+同じホストの他のプロセスに見える。ファイルなら argv に載るのはパスだけになる。権限は 0600 を勧める。
+
+`create` は `EnvFile::read` で読み、次のどれかに当たれば `INVALID_ARGUMENT`（終了コード 2）で、状態を変える前に拒否する。
+
+| 検査 | 拒否するもの |
+| ---- | ---- |
+| 種類 | 末尾の要素が symlink・通常ファイルでないもの（FIFO など）。途中のディレクトリの symlink は辿る |
+| 書き込みの権限 | group か other が書けるもの（`mode & 0o022`）。umask 0002 の環境で作った 0664 も当たるので `chmod g-w` か 0600 にする |
+| 所有者（Linux だけ） | 実効 uid でも root でもないもの。`sudo` で動かし、一般の利用者が所有するファイルを渡したときも当たる |
+| 大きさ・形式 | 1 MiB 超・UTF-8 でないもの・`KEY=VALUE` でない行（空行と `#` で始まる行は読み飛ばす） |
+
+- 書き込みの権限と所有者は、開いた fd の `fstat` で見る（検査と読み取りの間の差し替えを受けない）。他人が中身を変えられると、
+  コンテナへ任意の env を入れられるため拒否する。他人が**読める**だけのもの（0644）は拒否しない（既存の `.env` の多くが当たるため）
+- 所有者を macOS で見ないのは、実効 uid を安全に得る関数が Linux にしか無いため（新しい `unsafe` は足さない）。macOS の `create` は
+  形式の検査のために読むだけで、起動オプションは `UNIMPLEMENTED` で拒否する
+- Linux で実効 uid を取れないとき（`/proc` が無いなど）は、検査を飛ばさず `FAILED_PRECONDITION` で拒否する
+- `up` の `env_files` にも、書き込みの権限と所有者の同じ判定（`check_env_file_meta`）を通す。`up` から子の `create` へは、bundle の
+  `env/`（0700）に 0600 で複製して `--env-file` で渡し、`create` が終わったら消す（stack-up-wiring.md「`env/` の寿命」）
 
 ## 残余・後続（REPAIR-3）
 

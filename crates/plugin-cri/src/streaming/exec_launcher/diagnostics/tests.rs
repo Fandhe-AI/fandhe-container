@@ -268,6 +268,32 @@ fn cri6_4233_seccomp_report_line_text_form_is_ignored() {
     );
 }
 
+/// SEC-4・REPAIR-4・#5733: 副原因 `primary` は `seccomp_audit_unrecorded` の既知の値だけを受け、ほかは解釈できない行にする。
+#[test]
+fn sec4_5733_primary_is_accepted_only_on_unrecorded_with_the_known_value() {
+    let line = |event: &str, primary: &str| {
+        format!(
+            "{{\"component\":\"supervisor\",\"event\":\"{event}\",\"count\":2,\"primary\":{primary}}}"
+        )
+    };
+    let known = "\"isolation_fork_again\"";
+    assert_eq!(
+        classify_str(&line("seccomp_audit_unrecorded", known)),
+        Classified::Ignored
+    );
+    for bad in [
+        line("seccomp_audit_late", known),
+        line("seccomp_audit_unrecorded", "\"isolation_unavailable\""),
+        line("seccomp_audit_unrecorded", "\"\""),
+        line("seccomp_audit_unrecorded", "11"),
+        "{\"component\":\"supervisor\",\"event\":\"seccomp_audit_unrecorded\",\"primary\":\"isolation_fork_again\"}".to_string(),
+        "{\"component\":\"supervisor\",\"primary\":\"isolation_fork_again\"}".to_string(),
+        "{\"component\":\"core.exec\",\"stage\":\"setsid\",\"errno\":1,\"primary\":\"isolation_fork_again\"}".to_string(),
+    ] {
+        assert_eq!(classify_str(&bad), Classified::Unparsed, "{bad}");
+    }
+}
+
 /// 語彙外の event・欄の欠落や混入・count の異常は、従来どおり解釈できない行にする（#4233）。
 #[test]
 fn sec1_4233_unknown_event_is_unparsed() {

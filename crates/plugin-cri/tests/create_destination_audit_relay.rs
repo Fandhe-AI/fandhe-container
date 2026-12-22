@@ -7,8 +7,8 @@
 //! 3 つの destination が拒否され、`@audit.log` に mount 層・`path` なし・コンテナ ID つきで 1 件ずつ残ることを具体値で照合する。
 //!
 //! もう 1 つの場面では、relay の helper の `RLIMIT_NPROC` を下げて記録用の fork を `EAGAIN` にし、本番の構造化ログの出口
-//! （プロセスの stderr）に `create_audit_record_failed` が副原因つきで出ることを照合する（REPAIR-4・#4931）。出口は実 stderr
-//! に固定なので、自分を子として再実行して読む。
+//! （プロセスの stderr）に `create_audit_record_failed`（#4931）と、peer 認証の拒否の `plugin_peer_audit_unavailable`（#4930）が
+//! 副原因つきで出ることを照合する（REPAIR-4）。出口は実 stderr に固定なので、自分を子として再実行して読む。
 //!
 //! `ControlAuditRelay::spawn` は単一スレッドの呼び出し元を要求するため `harness = false` の単一スレッド `main` で動かす。
 //! root 不要で既定のテスト集合で動く。待ちはすべて期限つき（REPAIR-5）。
@@ -40,14 +40,14 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use fandhe_container_core::audit_log::{
-        AuditSink, ControlAuditRelay, FileAuditSink, RECORD_WAIT_LIMIT,
+        AuditSink, ControlAuditRelay, FileAuditSink, PluginPeerRejection, RECORD_WAIT_LIMIT,
     };
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::traits::{
         ContainerId, ContainerRuntime, CreateRequest, ErrorCode, GetStateRequest, StateStore,
     };
     use fandhe_container_plugin_cri::adapter::CoreLifecycleRuntime;
-    use fandhe_container_plugin_cri::telemetry::stderr_sink;
+    use fandhe_container_plugin_cri::telemetry::{PeerAuditForwarder, stderr_sink};
 
     /// 遡り・rootfs 全体・相対 `..`（core の `create_mount_audit_delivery` と同じ 3 ケース）。
     const DESTINATIONS: [&str; 3] = ["/../..", "/", "run/../../.."];
@@ -161,7 +161,7 @@ mod linux {
         field("Uid:") == "0" || caps & ((1 << 21) | (1 << 24)) != 0
     }
 
-    /// 子の役: helper の `RLIMIT_NPROC` を下げた relay で destination の拒否を 1 件起こし、構造化ログを書き終えて終わる。
+    /// 子の役: helper の `RLIMIT_NPROC` を下げた relay で destination と peer 認証の拒否を 1 件ずつ起こし、構造化ログを書き終えて終わる。
     ///
     /// この crate の試験では core の `exec-test-support` が有効と限らないため、上限は外から `prlimit` で掛ける。
     pub fn fork_again_role() {
@@ -185,18 +185,27 @@ mod linux {
         std::fs::create_dir_all(bundle.join("rootfs")).expect("rootfs");
         std::fs::write(bundle.join("config.json"), config("/")).expect("config");
         let id = ContainerId::new("c-4931").expect("container id");
+        let relay: Arc<dyn AuditSink> = Arc::new(relay);
         let err = CoreLifecycleRuntime::new(Arc::new(store))
-            .with_create_audit_sink(Arc::new(relay))
+            .with_create_audit_sink(Arc::clone(&relay))
             .create(&CreateRequest::new(id, bundle).expect("absolute bundle"))
             .expect_err("destination must be rejected");
         // 記録できなくても、返すエラーは元の拒否のまま。
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        let peer = PeerAuditForwarder::spawn(relay, 1, stderr_sink().clone())
+            .expect("spawn the peer audit forwarder");
+        peer.submit_rejection(
+            PluginPeerRejection::PeerUidMismatch,
+            Path::new("/run/p/cri.sock"),
+        );
+        peer.wait_idle(RECORD_WAIT_LIMIT + POLL_MARGIN);
         assert!(stderr_sink().flush(Duration::from_secs(5)), "flush stderr");
         let _ = std::fs::remove_dir_all(&base);
     }
 
     /// SEC-4・REPAIR-4・REPAIR-12・#4931: relay の失敗応答（helper の fork の `EAGAIN`）が、create の拒否の経路で
-    /// `create_audit_record_failed` の 1 行になり、副原因 `isolation_fork_again` を持つ。
+    /// `create_audit_record_failed`、peer 認証の拒否の経路で `plugin_peer_audit_unavailable`（#4930）の 1 行ずつになり、
+    /// 副原因 `isolation_fork_again` を持つ。
     pub fn fork_again_reaches_the_log() {
         let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
         cmd.arg(FORK_AGAIN_ROLE);
@@ -206,7 +215,10 @@ mod linux {
         assert!(out.status.success(), "{}: {text}", out.status);
         let lines: Vec<&str> = text
             .lines()
-            .filter(|l| l.contains("create_audit_record_failed"))
+            .filter(|l| {
+                l.contains("create_audit_record_failed")
+                    || l.contains("plugin_peer_audit_unavailable")
+            })
             .collect();
         if lines.is_empty() && nproc_exempt() {
             println!(
@@ -217,7 +229,8 @@ mod linux {
         assert_eq!(
             lines,
             [
-                r#"{"component":"plugin-cri","event":"create_audit_record_failed","outcome":"error","code":"INTERNAL","primary":"isolation_fork_again"}"#
+                r#"{"component":"plugin-cri","event":"create_audit_record_failed","outcome":"error","code":"INTERNAL","primary":"isolation_fork_again"}"#,
+                r#"{"event":"plugin_peer_audit_unavailable","outcome":"error","reason":"plugin_peer_uid_mismatch","primary":"isolation_fork_again"}"#,
             ],
             "{text}"
         );

@@ -16,9 +16,9 @@ use fandhe_container_core::audit_log::{
     AuditRecord, AuditSink, AuditTimestamp, ControlPeerRejection, current_pid,
 };
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
-use fandhe_container_core::traits::ContainerId;
+use fandhe_container_core::traits::{ContainerId, ErrorDetail};
 
-use super::log_control_event;
+use super::{log_control_event, log_control_event_with_primary};
 
 /// 要求の計測に使う操作名（`OpRecorder`）。
 const OP_NAME: &str = "control_signal";
@@ -57,22 +57,32 @@ impl ControlObserver {
         &self.recorder
     }
 
-    /// 認証境界の拒否を監査の記録先へ 1 件記録する。記録できなければ構造化ログに出す。
+    /// 認証境界の拒否を監査の記録先へ 1 件記録する。記録できなければ構造化ログに出す
+    /// （記録先のエラーが副原因を持てば `"primary"` に載せる。REPAIR-4・#4930）。
     pub fn record_peer_rejection(&self, rejection: ControlPeerRejection) {
         log_control_event("control_peer_rejected", Some(rejection.as_str()));
-        let delivered = self.audit.as_ref().is_some_and(|sink| {
-            let (Ok(ts), Ok(pid)) = (AuditTimestamp::now(), current_pid()) else {
-                return false;
-            };
-            let mut record = AuditRecord::new(ts, pid, rejection.audit_event());
-            if let Some(id) = &self.container {
-                record = record.with_container_id(id.clone());
-            }
-            sink.record(&record).is_ok()
-        });
-        if !delivered {
-            log_control_event("control_audit_unavailable", Some(rejection.as_str()));
+        if let Err(detail) = self.deliver_peer_rejection(rejection) {
+            log_control_event_with_primary(
+                "control_audit_unavailable",
+                Some(rejection.as_str()),
+                detail,
+            );
         }
+    }
+
+    /// 記録先へ 1 件渡す。失敗は副原因だけを返す（記録先・時刻・pid を得られないときと、副原因の無いエラーは `None`）。
+    fn deliver_peer_rejection(
+        &self,
+        rejection: ControlPeerRejection,
+    ) -> Result<(), Option<ErrorDetail>> {
+        let sink = self.audit.as_ref().ok_or(None)?;
+        let ts = AuditTimestamp::now().map_err(|_| None)?;
+        let pid = current_pid().map_err(|_| None)?;
+        let mut record = AuditRecord::new(ts, pid, rejection.audit_event());
+        if let Some(id) = &self.container {
+            record = record.with_container_id(id.clone());
+        }
+        sink.record(&record).map_err(|e| e.detail())
     }
 
     /// exec 子 cgroup の回収（ガードが切断・不正データ・期限のいずれかで実行したもの）の結果を集計し、構造化ログを 1 行出す

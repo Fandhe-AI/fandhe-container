@@ -499,9 +499,23 @@ pub fn production_attach_io_source(
 /// 待たない出力経路（`stderr_sink`）へ渡すだけで、キューが満杯なら捨てる（REPAIR-5）。
 #[cfg(target_os = "linux")]
 pub(crate) fn log_control_event(event: &'static str, reason: Option<&'static str>) {
+    log_control_event_with_primary(event, reason, None);
+}
+
+/// [`log_control_event`] に、副原因 `detail`（固定トークン）があるときだけ `"primary"` を足す（SEC-4・REPAIR-4・#4930）。
+#[cfg(target_os = "linux")]
+pub(crate) fn log_control_event_with_primary(
+    event: &'static str,
+    reason: Option<&'static str>,
+    detail: Option<fandhe_container_core::traits::ErrorDetail>,
+) {
     let reason = reason.unwrap_or("");
-    let line =
-        format!("{{\"component\":\"supervisor\",\"event\":\"{event}\",\"reason\":\"{reason}\"}}\n");
+    let primary = detail.map_or(String::new(), |d| {
+        format!(",\"primary\":\"{}\"", d.as_str())
+    });
+    let line = format!(
+        "{{\"component\":\"supervisor\",\"event\":\"{event}\",\"reason\":\"{reason}\"{primary}}}\n"
+    );
     let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
 }
 

@@ -9,6 +9,7 @@
 //! もう 1 つの場面では、relay の helper の `RLIMIT_NPROC` を下げて記録用の fork を `EAGAIN` にし、本番の構造化ログの出口
 //! （プロセスの stderr）に `create_audit_record_failed`（#4931）と、peer 認証の拒否の `plugin_peer_audit_unavailable`（#4930）が
 //! 副原因つきで出ることを照合する（REPAIR-4）。出口は実 stderr に固定なので、自分を子として再実行して読む。
+//! 同じ照合を、子の側も `RLIMIT_NPROC` に達していて出口の専用 thread を作れない場合でも行う（#4930）。
 //!
 //! `ControlAuditRelay::spawn` は単一スレッドの呼び出し元を要求するため `harness = false` の単一スレッド `main` で動かす。
 //! root 不要で既定のテスト集合で動く。待ちはすべて期限つき（REPAIR-5）。
@@ -24,7 +25,8 @@ fn main() {
         return linux::fork_again_role();
     }
     linux::run();
-    linux::fork_again_reaches_the_log();
+    linux::fork_again_reaches_the_log(&[]);
+    linux::fork_again_reaches_the_log(&[linux::NO_WRITER]);
 }
 
 #[cfg(target_os = "linux")]
@@ -32,10 +34,14 @@ fn main() {
 mod reap;
 
 #[cfg(target_os = "linux")]
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -54,6 +60,8 @@ mod linux {
     const POLL_MARGIN: Duration = Duration::from_secs(5);
     /// 子の役 [`fork_again_role`] の引数。
     pub const FORK_AGAIN_ROLE: &str = "--fork-again-role";
+    /// [`fork_again_role`] に、ログの出口の専用 thread を作れなくさせる指定（#4930）。
+    pub const NO_WRITER: &str = "--no-writer";
 
     fn config(dest: &str) -> String {
         format!(
@@ -149,18 +157,6 @@ mod linux {
         );
     }
 
-    /// `RLIMIT_NPROC` を免除されるか（root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE`）。免除なら `EAGAIN` を起こせない。
-    fn nproc_exempt() -> bool {
-        let status = std::fs::read_to_string("/proc/self/status").expect("read own status");
-        let field = |key: &str| {
-            let line = status.lines().find_map(|l| l.strip_prefix(key));
-            line.and_then(|l| l.split_whitespace().next())
-                .expect("status field")
-        };
-        let caps = u64::from_str_radix(field("CapEff:"), 16).expect("CapEff");
-        field("Uid:") == "0" || caps & ((1 << 21) | (1 << 24)) != 0
-    }
-
     /// 子の役: helper の `RLIMIT_NPROC` を下げた relay で destination と peer 認証の拒否を 1 件ずつ起こし、構造化ログを書き終えて終わる。
     ///
     /// この crate の試験では core の `exec-test-support` が有効と限らないため、上限は外から `prlimit` で掛ける。
@@ -175,11 +171,13 @@ mod linux {
             .expect("spawn the audit relay");
         // 応答を待ち、helper が起動し終えてから上限を下げる。
         relay.probe().expect("probe the audit log");
-        let mut prlimit = Command::new("prlimit");
-        prlimit.args(["--pid", &relay.pid().to_string(), "--nproc=1:"]);
+        let mut prlimit = super::nproc_limit::lower_nproc(relay.pid());
         let out =
             super::reap::output_within(&mut prlimit, Duration::from_secs(10)).expect("run prlimit");
         assert!(out.status.success(), "prlimit: {out:?}");
+        if std::env::args().any(|a| a == NO_WRITER) {
+            start_the_sink_without_a_writer();
+        }
 
         let bundle = base.join("bundle");
         std::fs::create_dir_all(bundle.join("rootfs")).expect("rootfs");
@@ -203,12 +201,35 @@ mod linux {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// 自分の `RLIMIT_NPROC` の soft を 1 に下げている間に [`stderr_sink`] を初めて呼び、元へ戻す（peer 認証の転送は thread を要する）。
+    ///
+    /// 上限に達した後は自分で fork できないため、下げる・戻すは先に起こした `sh` が行う。待ちの上限は親の `output_within`。
+    fn start_the_sink_without_a_writer() {
+        use std::io::Read as _;
+        const SCRIPT: &str = r#"old=$(prlimit --pid "$1" --nproc --output SOFT --noheadings --raw) &&
+prlimit --pid "$1" --nproc=1: && echo && read -r _ && prlimit --pid "$1" --nproc="$old:""#;
+        let mut sh = Command::new("sh")
+            .args(["-c", SCRIPT, "sh", &std::process::id().to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run sh");
+        let mut ready = [0u8; 1];
+        let stdout = sh.stdout.as_mut().expect("stdout");
+        stdout.read_exact(&mut ready).expect("lower the limit");
+        super::nproc_limit::assert_no_new_thread();
+        let _ = stderr_sink();
+        let mut stdin = sh.stdin.take().expect("stdin");
+        std::io::Write::write_all(&mut stdin, b"\n").expect("ask to restore the limit");
+        assert!(sh.wait().expect("wait for sh").success());
+    }
+
     /// SEC-4・REPAIR-4・REPAIR-12・#4931: relay の失敗応答（helper の fork の `EAGAIN`）が、create の拒否の経路で
     /// `create_audit_record_failed`、peer 認証の拒否の経路で `plugin_peer_audit_unavailable`（#4930）の 1 行ずつになり、
-    /// 副原因 `isolation_fork_again` を持つ。
-    pub fn fork_again_reaches_the_log() {
+    /// 副原因 `isolation_fork_again` を持つ。`extra` は子の役への追加の指定（[`NO_WRITER`]）。
+    pub fn fork_again_reaches_the_log(extra: &[&str]) {
         let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
-        cmd.arg(FORK_AGAIN_ROLE);
+        cmd.arg(FORK_AGAIN_ROLE).args(extra);
         let out = super::reap::output_within(&mut cmd, Duration::from_secs(60))
             .expect("run the fork-again role");
         let text = String::from_utf8_lossy(&out.stderr);
@@ -220,7 +241,7 @@ mod linux {
                     || l.contains("plugin_peer_audit_unavailable")
             })
             .collect();
-        if lines.is_empty() && nproc_exempt() {
+        if lines.is_empty() && super::nproc_limit::nproc_exempt() {
             println!(
                 "create_destination_audit_relay: fork_again not applicable (root or CAP_SYS_ADMIN / CAP_SYS_RESOURCE exempts RLIMIT_NPROC)"
             );
@@ -235,7 +256,7 @@ mod linux {
             "{text}"
         );
         println!(
-            "create_destination_audit_relay: fork_again of the relay helper reached the log as isolation_fork_again"
+            "create_destination_audit_relay: fork_again of the relay helper reached the log as isolation_fork_again {extra:?}"
         );
     }
 }

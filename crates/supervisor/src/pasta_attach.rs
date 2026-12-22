@@ -128,6 +128,9 @@ pub struct PastaLogBuffer {
     tamper: Mutex<Option<fandhe_container_core::audit_log::PastaVerifyRejection>>,
     /// 2c の作業スレッドが pasta の再検証に入った印(記録があるときだけ立つ)。期限超過の行の `stage` を決める(#3431)。
     verify_started: std::sync::atomic::AtomicBool,
+    /// 改ざんの疑いを監査へ書けなかった印。立てば [`Self::flush`] は溜めた全行（上限 64 行）を `emit_or_write` で出す。
+    /// 改ざんの疑いなら start は必ず拒否され、行を選り分けなくても監視を止めないため（#4930）。
+    refused: std::sync::atomic::AtomicBool,
 }
 
 impl PastaLogBuffer {
@@ -179,8 +182,13 @@ impl PastaLogBuffer {
     ///
     /// 取り出しで空にするので複数回（期限超過の経路と入口の後ろ盾など）呼んでも各行は 1 度だけ出る（#3359）。
     pub fn flush(&self) {
+        let refused = self.refused.load(std::sync::atomic::Ordering::SeqCst);
         for line in self.take() {
-            emit_now(line);
+            if refused {
+                let _ = crate::stderr_sink::stderr().emit_or_write(line.into_bytes());
+            } else {
+                emit_now(line);
+            }
         }
     }
 }
@@ -335,6 +343,9 @@ pub(crate) fn log_pasta_audit_unavailable_with(
     if let Some(d) = detail {
         fields.push(("primary", Val::S(d.as_str())));
     }
+    buffer
+        .refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     buffer.push(json_line("pasta_audit_unavailable", container, &fields));
 }
 

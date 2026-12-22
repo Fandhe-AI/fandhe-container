@@ -11,6 +11,8 @@
 //! もう 1 つの場面では、`RLIMIT_NPROC` を下げた helper の relay へ pasta の改ざんの疑いを配送し、構造化ログの出口に
 //! `pasta_audit_unavailable` が副原因つきで出ることを照合する（REPAIR-4・NET-9・#4931）。同じ relay で、制御チャネルの別 uid の
 //! 拒否の `control_audit_unavailable` と、seccomp の通知の集計 `seccomp_audit_unrecorded` も照合する（#4930）。
+//! 自プロセスも `RLIMIT_NPROC` に達していてログの出口の専用スレッドを作れない場合は、出口がプロセスで 1 つのため自分を子として
+//! 再実行して照合する（#4930）。
 //!
 //! `ControlAuditRelay::spawn` は単一スレッドの呼び出し元を要求するため、`harness = false` の単一スレッド `main`
 //! で動かす。root 不要で既定のテスト集合で動く。待ちはすべて期限つき（REPAIR-5）。
@@ -22,13 +24,25 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some(linux::NO_WRITER_ROLE) {
+        return linux::no_writer_role();
+    }
     linux::run();
+    linux::pasta_fork_again_reaches_the_log_without_a_writer();
 }
 
 // 一時領域の親を tmpfiles の flock 走査から守る共有部品（#3026・CORE-5・REPAIR-12）。
 #[cfg(target_os = "linux")]
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
+
+#[cfg(target_os = "linux")]
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
+#[cfg(target_os = "linux")]
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -67,6 +81,8 @@ mod linux {
     /// 遡り・rootfs 全体・相対 `..`（core の `create_mount_audit_delivery` と同じ 3 ケース）。
     const DESTINATIONS: [&str; 3] = ["/../..", "/", "run/../../.."];
     const POLL_MARGIN: Duration = Duration::from_secs(5);
+    /// 子の役 [`no_writer_role`] の引数。
+    pub const NO_WRITER_ROLE: &str = "--no-writer-role";
 
     /// 拒否の記録先に relay を返し、`launch` に到達したら数える launcher。
     struct Launcher {
@@ -296,18 +312,6 @@ mod linux {
         }
     }
 
-    /// `RLIMIT_NPROC` を免除されるか（root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE`）。免除なら `EAGAIN` を起こせない。
-    fn nproc_exempt() -> bool {
-        let status = std::fs::read_to_string("/proc/self/status").expect("read own status");
-        let field = |key: &str| {
-            let line = status.lines().find_map(|l| l.strip_prefix(key));
-            line.and_then(|l| l.split_whitespace().next())
-                .expect("status field")
-        };
-        let caps = u64::from_str_radix(field("CapEff:"), 16).expect("CapEff");
-        field("Uid:") == "0" || caps & ((1 << 21) | (1 << 24)) != 0
-    }
-
     /// SEC-4・NET-9・REPAIR-4・REPAIR-12・#4931: pasta の再検証の改ざんの疑いを、relay の helper の fork が `EAGAIN` で
     /// 記録できないとき、本番の deps が流すログに `pasta_audit_unavailable` が副原因 `isolation_fork_again` つきで 1 行出る。
     fn pasta_fork_again_reaches_the_log(
@@ -342,7 +346,7 @@ mod linux {
             .lines()
             .filter(|l| l.contains("pasta_audit_unavailable"))
             .collect();
-        if lines.is_empty() && nproc_exempt() {
+        if lines.is_empty() && super::nproc_limit::nproc_exempt() {
             println!(
                 "start_destination_audit_relay: fork_again not applicable (root or CAP_SYS_ADMIN / CAP_SYS_RESOURCE exempts RLIMIT_NPROC)"
             );
@@ -357,6 +361,72 @@ mod linux {
         );
         println!(
             "start_destination_audit_relay: fork_again of the relay helper reached the log as isolation_fork_again"
+        );
+    }
+
+    /// 子の役: ログの書き先を自分の stderr にし、2c の作業スレッドの中で自プロセスの `RLIMIT_NPROC` も下げてから、
+    /// [`pasta_fork_again_reaches_the_log`] と同じ改ざんの疑いを起こす。
+    pub fn no_writer_role() {
+        let scratch = super::scratch_root::ScratchDir::new("fandhe-sup-4930", POLL_MARGIN);
+        let root = scratch.path().join("state");
+        private_dir(&root);
+        let limited: Arc<dyn AuditSink> = Arc::new(
+            default_audit_sink(Some(root.clone()))
+                .and_then(|sink| ControlAuditRelay::spawn_with_helper_nproc_soft_for_test(sink, 1))
+                .unwrap_or_else(|e| panic!("spawn the limited audit relay: {e}")),
+        );
+        install_stderr_writer(Box::new(std::io::stderr())).expect("install the log writer");
+        let store = open_default_store(Some(root.clone())).expect("open the state store");
+        let deps = ProductionStartDeps::new(root);
+        let logs = deps.pasta_log_buffer();
+        let worker_logs = Arc::clone(&logs);
+        let result = run_start_after_options_worker_for_test(
+            move || {
+                super::nproc_limit::lower_own_nproc();
+                worker_logs.set_tamper(PastaVerifyRejection::PermissionDenied);
+                Err(TraitError::new(ErrorCode::PermissionDenied, "tampered"))
+            },
+            |e| Box::new(deps.with_container_options_error(e.expect("the worker fails"))),
+            &logs,
+            Some(&limited),
+            &store,
+            &StartRequest::new(ContainerId::new(CONTAINER).expect("container id")),
+            &StartTimeouts::default(),
+            Some(Instant::now() + Duration::from_secs(30)),
+            &mut Vec::new(),
+        );
+        assert!(result.is_err(), "the start must stay refused");
+        flush_stderr(POLL_MARGIN);
+    }
+
+    /// SEC-4・NET-9・REPAIR-4・REPAIR-12・#4930: ログの出口の専用スレッドを作れなくても、`pasta_audit_unavailable` が
+    /// 副原因 `isolation_fork_again` つきで 1 行出る。
+    pub fn pasta_fork_again_reaches_the_log_without_a_writer() {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+        cmd.arg(NO_WRITER_ROLE);
+        let out = super::reap::output_within(&mut cmd, Duration::from_secs(60))
+            .expect("run the no-writer role");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {text}", out.status);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("pasta_audit_unavailable"))
+            .collect();
+        if lines.is_empty() && super::nproc_limit::nproc_exempt() {
+            println!(
+                "start_destination_audit_relay: fork_again without a log writer not applicable (root or CAP_SYS_ADMIN / CAP_SYS_RESOURCE exempts RLIMIT_NPROC)"
+            );
+            return;
+        }
+        assert_eq!(
+            lines,
+            [format!(
+                r#"{{"component":"supervisor","event":"pasta_audit_unavailable","container":"{CONTAINER}","code":"INTERNAL","primary":"isolation_fork_again"}}"#
+            )],
+            "{text}"
+        );
+        println!(
+            "start_destination_audit_relay: fork_again reached the log without a log writer thread"
         );
     }
 
@@ -430,7 +500,7 @@ mod linux {
                 l.contains("control_audit_unavailable") || l.contains("seccomp_audit_unrecorded")
             })
             .collect();
-        if lines.is_empty() && nproc_exempt() {
+        if lines.is_empty() && super::nproc_limit::nproc_exempt() {
             println!(
                 "start_destination_audit_relay: fork_again of the other relay callers not applicable (root or CAP_SYS_ADMIN / CAP_SYS_RESOURCE exempts RLIMIT_NPROC)"
             );

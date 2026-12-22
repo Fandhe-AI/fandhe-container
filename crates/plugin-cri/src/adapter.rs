@@ -1348,13 +1348,17 @@ fn create_audit_failure_line(code: ErrorCode, detail: Option<ErrorDetail>) -> St
         format!(",\"primary\":\"{}\"", d.as_str())
     });
     format!(
-        "{{\"component\":\"plugin-cri\",\"event\":\"create_audit_record_failed\",\"outcome\":\"error\",\"code\":\"{}\"{primary}}}\n",
+        "{{\"component\":\"plugin-cri\",\"event\":\"create_audit_record_failed\",\"outcome\":\"error\",\"code\":\"{}\"{primary}}}",
         code.as_str()
     )
 }
 
+/// 通知行を待たずに stderr へ出す（REPAIR-5）。
+///
+/// 呼び出し元の `create` は CRI では `run_bounded` の専用スレッド、shim では接続ごとのスレッドで動き、ランタイムの task では動かない。
 fn log_create_audit_failure(code: ErrorCode, detail: Option<ErrorDetail>) {
-    let _ = crate::telemetry::stderr_sink().submit(create_audit_failure_line(code, detail));
+    let _ = crate::telemetry::stderr_sink()
+        .submit_or_write_stderr(create_audit_failure_line(code, detail));
 }
 
 /// create の destination 拒否 1 件の記録に許す合計時間（ロック取得と配送の合計。REPAIR-5・SEC-4・#2594）。
@@ -4021,7 +4025,7 @@ mod tests {
         );
         assert_eq!(
             create_audit_failure_line(ErrorCode::Internal, Some(ErrorDetail::IsolationForkAgain)),
-            "{\"component\":\"plugin-cri\",\"event\":\"create_audit_record_failed\",\"outcome\":\"error\",\"code\":\"INTERNAL\",\"primary\":\"isolation_fork_again\"}\n"
+            "{\"component\":\"plugin-cri\",\"event\":\"create_audit_record_failed\",\"outcome\":\"error\",\"code\":\"INTERNAL\",\"primary\":\"isolation_fork_again\"}"
         );
         let line = create_audit_failure_line(ErrorCode::Unavailable, None);
         assert!(
@@ -4034,7 +4038,8 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("secret"), "{line}");
-        assert!(line.ends_with('\n'));
+        // 改行は書き手が 1 つ足す。
+        assert!(!line.contains('\n'));
     }
 
     /// REPAIR-5・SEC-4・#2594: `record` は期限なしの内側の `record` を呼ばず、`CREATE_AUDIT_BUDGET` 以内の

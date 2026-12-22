@@ -15,13 +15,16 @@
 //! 状態ルート配下のローテーションログ（[`crate::supervisor_log`]。#2067・REPAIR-4）へ差し替える。差し込みはスレッドを
 //! 作らない（`start_entry` の手順 2 の単一スレッド前提を保つ）。
 //!
+//! プロセス数の上限で専用スレッドを作れないと行は捨てる。監査の記録失敗の診断だけは `StderrSink::emit_or_write` が
+//! 差し込まれた書き手へ呼び出し元のスレッドで書く（`docs/design/audit-delivery.md` 7.2。#4930）。
+//!
 //! 呼び出し元: `start_entry` の `log_event` と終了前の報告・`run::StderrLogObserver`・`main.rs`（Linux 以外）。
 //! core 側の stderr 出力（監査ログのフォールバック等）は本モジュールを通らない。
 
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
@@ -78,6 +81,9 @@ struct Line {
 /// （一時停止・再開をまたいでも「前回の待つ依頼以降の失敗」を失わないため。REPAIR-4）。
 type WriterReturn = Receiver<(Box<dyn Write + Send>, u64)>;
 
+/// 専用スレッドの生成の結果。作れなければ渡した書き手を返す。
+type StartedWorker = Result<(SyncSender<Line>, WriterReturn), Option<Box<dyn Write + Send>>>;
+
 /// 専用スレッドの状態。
 enum Phase {
     /// 専用スレッドが動いている。
@@ -92,7 +98,7 @@ struct Inner {
     phase: Phase,
     /// 動いている専用スレッドが終了時に書き手を返す受け口。
     done: Option<WriterReturn>,
-    /// 一時停止で取り戻した書き手（再開で専用スレッドへ戻す）。
+    /// 一時停止で取り戻した書き手（再開で専用スレッドへ戻す）。`Unavailable` では [`StderrSink::emit_or_write`] の書き先。
     writer: Option<Box<dyn Write + Send>>,
     /// 取り戻した書き手に紐づく、未通知の書き込み失敗の行数（再開した専用スレッドへ引き継ぐ）。
     carried_failed: u64,
@@ -129,17 +135,22 @@ pub struct StderrSink {
 impl StderrSink {
     /// `writer` へ書く専用スレッドを作り、`capacity` 行までのキューで包む（試験では任意の書き手を渡す）。
     pub fn spawn<W: Write + Send + 'static>(writer: W, capacity: usize) -> Self {
-        let (phase, done) = match Self::start_worker(Box::new(writer), capacity, VecDeque::new(), 0)
-        {
-            Some((tx, done)) => (Phase::Running(tx), Some(done)),
-            None => (Phase::Unavailable, None),
+        // 任意の書き手は止まり得るため、専用スレッドを作れないときに直接書く先には残さない。
+        let started = Self::start_worker(Box::new(writer), capacity, VecDeque::new(), 0);
+        Self::from_started(started.map_err(|_| None), capacity)
+    }
+
+    fn from_started(started: StartedWorker, capacity: usize) -> Self {
+        let (phase, done, writer) = match started {
+            Ok((tx, done)) => (Phase::Running(tx), Some(done), None),
+            Err(writer) => (Phase::Unavailable, None, writer),
         };
         Self {
             capacity,
             inner: Mutex::new(Inner {
                 phase,
                 done,
-                writer: None,
+                writer,
                 carried_failed: 0,
                 buffer: VecDeque::new(),
                 deferred: Vec::new(),
@@ -148,28 +159,37 @@ impl StderrSink {
         }
     }
 
-    /// 専用スレッドを作る。`backlog` の行を先頭に書く。書き手は終了時に返す受け口へ渡す。作れなければ `None`。
+    /// 専用スレッドを作る。`backlog` の行を先頭に書く。書き手は終了時に返す受け口へ渡す。作れなければ書き手を返す。
     fn start_worker(
         writer: Box<dyn Write + Send>,
         capacity: usize,
         backlog: VecDeque<Vec<u8>>,
         carried_failed: u64,
-    ) -> Option<(SyncSender<Line>, WriterReturn)> {
+    ) -> StartedWorker {
         // 再開時の溜め分の分だけ余裕を足す(溜め分で満杯にしない。上限は容量の 2 倍まで)。
         let (tx, rx) = sync_channel(capacity.saturating_add(backlog.len()));
         for bytes in backlog {
             // 容量は backlog 以上にしてあるため入る。
-            tx.try_send(Line { bytes, ack: None }).ok()?;
+            let _ = tx.try_send(Line { bytes, ack: None });
         }
         let (done_tx, done_rx) = sync_channel(1);
-        std::thread::Builder::new()
+        // 生成に失敗するとクロージャごと捨てられるため、書き手は共有の置き場から取らせる。
+        let slot = Arc::new(Mutex::new(Some(writer)));
+        let take = |slot: &Mutex<Option<Box<dyn Write + Send>>>| {
+            slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+        };
+        let worker_slot = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
             .name("supervisor-stderr".into())
             .spawn(move || {
-                let returned = drain(writer, rx, carried_failed);
-                let _ = done_tx.try_send(returned);
-            })
-            .ok()?;
-        Some((tx, done_rx))
+                if let Some(writer) = take(&worker_slot) {
+                    let _ = done_tx.try_send(drain(writer, rx, carried_failed));
+                }
+            });
+        match spawned {
+            Ok(_) => Ok((tx, done_rx)),
+            Err(_) => Err(take(&slot)),
+        }
     }
 
     /// 1 行を待たずにキューへ入れる。入れられたら [`EmitOutcome::Queued`]。
@@ -177,6 +197,32 @@ impl StderrSink {
         match self.enqueue(Line { bytes, ack: None }) {
             Ok(()) => EmitOutcome::Queued,
             Err(rejected) => rejected,
+        }
+    }
+
+    /// [`Self::emit`] と同じ。専用スレッドを作れなかったときだけ、差し込まれた書き手へ呼び出し元のスレッドで書く。
+    ///
+    /// - 前提: start の作業スレッドか、報告を試みた後の入口スレッドで呼ぶ（監視ループでは呼ばない。REPAIR-5）
+    /// - 書き込みに期限は無い。書いている間はロックを持たず、その間のほかのスレッドの行は捨てる
+    /// - 書き手が無ければ [`Self::emit`] の結果を返す
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn emit_or_write(&self, bytes: Vec<u8>) -> EmitOutcome {
+        let lock = || self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = {
+            let mut inner = lock();
+            match inner.phase {
+                Phase::Unavailable => inner.writer.take(),
+                _ => None,
+            }
+        };
+        let Some(mut writer) = taken else {
+            return self.emit(bytes);
+        };
+        let written = writer.write_all(&bytes).and_then(|()| writer.flush());
+        lock().writer = Some(writer);
+        match written {
+            Ok(()) => EmitOutcome::Written,
+            Err(_) => EmitOutcome::WriteFailed { failed_lines: 1 },
         }
     }
 
@@ -336,12 +382,12 @@ impl StderrSink {
         let backlog = std::mem::take(&mut inner.buffer);
         let carried = std::mem::take(&mut inner.carried_failed);
         match Self::start_worker(writer, self.capacity, backlog, carried) {
-            Some((tx, done)) => {
+            Ok((tx, done)) => {
                 inner.phase = Phase::Running(tx);
                 inner.done = Some(done);
                 Ok(())
             }
-            None => {
+            Err(_) => {
                 inner.phase = Phase::Unavailable;
                 Err(TraitError::new(
                     ErrorCode::Unavailable,
@@ -420,7 +466,10 @@ pub fn stderr() -> &'static StderrSink {
             slot.writer.take()
         };
         match installed {
-            Some(w) => StderrSink::spawn(w, QUEUE_CAPACITY),
+            Some(w) => StderrSink::from_started(
+                StderrSink::start_worker(w, QUEUE_CAPACITY, VecDeque::new(), 0),
+                QUEUE_CAPACITY,
+            ),
             None => StderrSink::spawn(std::io::stderr(), QUEUE_CAPACITY),
         }
     })
@@ -535,6 +584,28 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// REPAIR-4・REPAIR-5・#4930: 専用スレッドを作れなかったとき、`emit` は行を捨て、`emit_or_write` は残した書き手へ直接書く。
+    /// 書き手が無ければ `emit` と同じ、書き込みの失敗は件数で返す。
+    #[test]
+    fn repair4_4930_emit_or_write_uses_the_kept_writer_without_a_worker() {
+        let buf = SharedBuf::default();
+        let sink = StderrSink::from_started(Err(Some(Box::new(buf.clone()))), 2);
+        let lost = sink.emit(b"lost\n".to_vec());
+        for line in [&b"a\n"[..], b"b\n"] {
+            assert_eq!(sink.emit_or_write(line.to_vec()), EmitOutcome::Written);
+        }
+        assert_eq!(*buf.0.lock().unwrap(), b"a\nb\n");
+
+        let without = StderrSink::from_started(Err(None), 2);
+        assert_eq!(without.emit_or_write(b"x\n".to_vec()), lost);
+        assert_ne!(lost, EmitOutcome::Written);
+        let broken = StderrSink::from_started(Err(Some(Box::new(BrokenWriter))), 2);
+        assert_eq!(
+            broken.emit_or_write(b"x\n".to_vec()),
+            EmitOutcome::WriteFailed { failed_lines: 1 }
+        );
     }
 
     /// REPAIR-5: 書き手が止まっても `emit` は待たずに戻り、キューの上限を超えた行は `QueueFull` で捨てる。

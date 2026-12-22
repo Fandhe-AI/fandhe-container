@@ -167,6 +167,16 @@ mod scratch_root;
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
+
 // CUDA ワークロードの判定と create-symlinks の層 B の検証器は gpu の試験と共有する（REPAIR-1・GPU-2）。
 #[cfg(all(
     target_os = "linux",
@@ -205,7 +215,7 @@ mod linux {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use fandhe_container_core::audit_log::{AuditSink, ControlAuditRelay};
+    use fandhe_container_core::audit_log::{AuditRecord, AuditSink, ControlAuditRelay};
     use fandhe_container_core::cgroups::{CgroupName, DelegatedCgroup};
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{
@@ -238,6 +248,7 @@ mod linux {
         ProductionStartDeps, run_start, run_supervised,
     };
     use fandhe_container_supervisor::state::open_default_store;
+    use fandhe_container_supervisor::stderr_sink::install_stderr_writer;
     use fandhe_container_supervisor::stream_exec::channel::{
         HelperMessage, StdioSend, recv_from_helper, send_stdio_handover,
     };
@@ -545,6 +556,16 @@ mod linux {
         }
     }
 
+    /// 記録の前に自プロセスの `RLIMIT_NPROC` の soft を 1 へ下げる記録先（#4930）。
+    struct LimitSelfFirst(ControlAuditRelay);
+
+    impl AuditSink for LimitSelfFirst {
+        fn record(&self, record: &AuditRecord) -> Result<(), TraitError> {
+            super::nproc_limit::lower_own_nproc();
+            self.0.record(record)
+        }
+    }
+
     /// hook つきの start の役（シナリオ M）。本番の `run_start`・`ProductionStartDeps` に launch の期限 `HOOK_LAUNCH_TIMEOUT` と、
     /// `--cdi-spec <path>` があればそのファイルの CDI の計画（usr-merge の検出と正規化は本番の `resolve_for_start` と同じ順）、無ければ
     /// [`HangingHook`] を渡す。報告を stdout へ、構造化ログを stderr へ出す。
@@ -552,6 +573,7 @@ mod linux {
     /// `--cdi-devices` は CDI のデバイス名（カンマ区切り。既定は `0`）、`--copies <dir>` は [`interleave_copies`] を使う指定。
     ///
     /// `--limited-rejection-audit` は、拒否の記録先に helper の `RLIMIT_NPROC` の soft を 1 にした relay を渡す指定（#4931）。
+    /// `--no-writer` を足すと、最初の拒否の記録の直前に自プロセスの上限も下げ、ログの出口の専用スレッドを作れなくする（#4930）。
     ///
     /// 起動できたら `on-failure:1` で監視する。終了コードは `run_start` の失敗のものか、監視の結果。
     pub fn hook_start() {
@@ -591,6 +613,10 @@ mod linux {
             .with_exit_audit_sink(audit)
             .with_seccomp_hub(Arc::new(hub));
         let deps = match limited {
+            Some(relay) if args.iter().any(|a| a == "--no-writer") => {
+                install_stderr_writer(Box::new(std::io::stderr())).expect("install the log writer");
+                deps.with_rejection_audit_sink(Arc::new(LimitSelfFirst(relay)))
+            }
             Some(relay) => deps.with_rejection_audit_sink(Arc::new(relay)),
             None => deps,
         };
@@ -2963,7 +2989,8 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             Some(TERM_HANDLER_EXIT)
         );
         cdi_hook_metrics_reach_the_log();
-        rejection_fork_again_reaches_the_log();
+        rejection_fork_again_reaches_the_log(false);
+        rejection_fork_again_reaches_the_log(true);
         println!(
             "supervisor_bin_real: scenario=M ok (pid shared: a start that timed out with a running child killed it in its own cgroup and kept TIMEOUT; the sibling container kept running; CDI hook metrics reached the start and restart logs; a fork_again of the audit relay helper reached the log as isolation_fork_again)"
         );
@@ -3069,10 +3096,11 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
 
     /// シナリオ M の最後: create の後に destination を `/` へ書き換えた start の拒否を、relay の helper の fork が `EAGAIN` で
     /// 記録できないとき、`rejection_audit_record_failed` が副原因 `isolation_fork_again` つきで 1 行出る。拒否の分類は
-    /// 変わらない（SEC-4・OCI-4・REPAIR-4・#4931）。
-    fn rejection_fork_again_reaches_the_log() {
-        let env = Env::new("mr", true, Probe::Exit7);
-        let id = format!("sbmr{}", std::process::id());
+    /// 変わらない（SEC-4・OCI-4・REPAIR-4・#4931）。`no_writer` なら、ログの出口の専用スレッドも作れない場合を照合する（#4930）。
+    fn rejection_fork_again_reaches_the_log(no_writer: bool) {
+        let tag = if no_writer { "mn" } else { "mr" };
+        let env = Env::new(tag, true, Probe::Exit7);
+        let id = format!("sb{tag}{}", std::process::id());
         env.create(&id);
         let path = env.dir.join("bundle/config.json");
         let config = std::fs::read_to_string(&path).expect("read config.json");
@@ -3086,6 +3114,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         cmd.args(fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS)
             .arg(std::env::current_exe().expect("current_exe"))
             .args(["--hook-start", "--limited-rejection-audit"])
+            .args(no_writer.then_some("--no-writer"))
             .args(["--orphan-token", run_token(), "--root"])
             .arg(env.root())
             .arg(&id)

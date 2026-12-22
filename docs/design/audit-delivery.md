@@ -146,7 +146,24 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 
 残余: CLI の exec の経路では、通知の子もスレッドも作れないときの種別が残らない（#4906 で案 A を試したが、目印ファイルの期限・断片の順序づけの指摘が収束せず、利用者の判断〔2026-11-22〕で #4929 に切り出した）。
 
-残余（#4930）: exec の親の seccomp の応答者（`ExecResponder`）は記録先がリレーではなく `FileAuditSink` で、副原因を件数に分けない（読み手の plugin-cri の診断が `primary` の欄を受けないため）。supervisor のログ出口（`stderr_sink`）は初回の呼び出しで専用スレッドを作るため、プロセス数の上限でスレッドを作れないと `primary` を載せた行も捨てられる。plugin-cri の `create_audit_record_failed` の出口（`telemetry::stderr_sink()`）も同じで、初回の呼び出しで専用スレッドを作れないと書き手のいない出力口が残り、`primary` を載せた行は欠落件数に集約される（[#4930](https://github.com/Fandhe-AI/fandhe-container/issues/4930)）。
+ログ出口の専用スレッドを作れないとき（#4930）: ログ出口は初回の呼び出しで専用スレッドを作るため、自プロセスもプロセス数の上限に達していると作れない。このときだけ、監査の記録失敗の診断を呼び出し元のスレッドが直接書く（新しいスレッドもプロセスも作らない）。
+
+| プロセス | 対象の行 | 書き方と待ち |
+| -------- | -------- | ------------ |
+| supervisor | `rejection_audit_record_failed` と、pasta の改ざんの疑いを記録できなかった start の遅延バッファの全行（`pasta_audit_unavailable` のほか `pasta_verify` なども含む。上限 64 行） | 差し込まれた supervisor ログの書き手へ書く。`rejection_audit_record_failed` は start の作業スレッドで書き、待ちは入口の期限で打ち切られる。遅延バッファは報告を試みた後の入口スレッドで書き、期限は無い。書き手を差し込む前（fd 2 のまま）は従来どおり捨てる |
+| plugin-cri | `create_audit_record_failed`・`plugin_peer_audit_unavailable` | stderr が FIFO なら `O_NONBLOCK` で開き直し、AF_UNIX の socket なら `MSG_DONTWAIT` で送る。ほかは今書けると確かめてから書く。書けなければ欠落件数へ集約する |
+
+遅延バッファを全行書くのは、改ざんの疑いなら start は必ず拒否され監視に入らないため。行の選り分けは足さない。
+
+残余（#4930）:
+
+- supervisor のログの FS が止まると、入口スレッドの直接の書き込みは戻らない（報告を試みた後なので、呼び出し元は結果を受け取れる）
+- plugin-cri の stderr が端末か通常ファイルのときは待ち得る（端末は確認の直後に別の書き手が空きを埋めた場合、通常ファイルは FS が止まった場合）
+- リレーの応答が期限に間に合わなければ、親は `Timeout` だけを知り、副原因は付かない
+- exec の親の seccomp の応答者（`ExecResponder`）は記録先がリレーではなく `FileAuditSink` で、副原因を件数に分けない（読み手の plugin-cri の診断が `primary` の欄を受けないため。[#5733](https://github.com/Fandhe-AI/fandhe-container/issues/5733)）
+- 起動の前の確かめ（`probe()`）の失敗は、副原因をログに残さない（[#5732](https://github.com/Fandhe-AI/fandhe-container/issues/5732)）
+- プロセス数の上限では、起動結果の報告（`FCSUP1`）も専用スレッドを作れず書けない（[#5734](https://github.com/Fandhe-AI/fandhe-container/issues/5734)）
+- pod の namespace への参加の受理を記録できないと、ログ出口の常駐スレッドが launch の前にでき、start が落ちる（[#5735](https://github.com/Fandhe-AI/fandhe-container/issues/5735)）
 
 ## 8. 配線状況の一覧（マウント検証/API 層など）
 

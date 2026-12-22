@@ -1270,10 +1270,10 @@ mod tests {
     /// 届いた報告（成功・失敗）をそのまま受け取る。上限が免除される環境（root 等）では起こせないため適用外。
     #[test]
     fn repair4_5740_report_is_read_at_the_process_limit() {
-        if crate::nproc_limit::nproc_exempt() {
-            println!("RLIMIT_NPROC is exempted, not applicable");
+        if crate::nproc_limit::skip_if_exempt("repair4_5740_report_is_read_at_the_process_limit") {
             return;
         }
+        crate::nproc_limit::require_prlimit();
         for (report, expected) in [
             ("FCSUP1 OK 4242", "result pid=4242"),
             (

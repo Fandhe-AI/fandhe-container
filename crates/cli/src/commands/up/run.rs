@@ -11,7 +11,7 @@
 //! 5. ここで初めて `up()` を呼び、ネットワークの用意・bundle の作成・子プロセスの起動を行う。
 //!
 //! 出力: 成功時は stdout に `SERVICE\tCONTAINER\tNETWORK` と起動順の行（名前は表示用に無害化し、長さと件数を制限する。#3651）。
-//! 失敗時は ERR-1 の構造化エラー 1 行（stderr の最後の行）で、`message` の末尾に先に起動済みのサービス名（最大 8 件）を添える（stderr へ直接書かず main の期限つき出力経路に載せる。#4734）。
+//! 失敗時は ERR-1 の構造化エラー 1 行（stderr の最後の行）で、`message` に該当するサービス名・ネットワーク名（[`failure_message`]）、末尾に先に起動済みのサービス名（最大 8 件）を添える（stderr へ直接書かず main の期限つき出力経路に載せる。#4734）。
 //! 終了コードは `UpError::exit_code`（子の終了コードを運ぶ）を ERR-2 の表で `ErrorCode` に戻したもの。
 
 use std::collections::BTreeMap;
@@ -23,11 +23,12 @@ use std::rc::Rc;
 
 use fandhe_container_core::traits::{ErrorCode, StateStore as _, TraitError};
 use fandhe_container_stack::cli::up::{
-    UpClock, UpError, UpFailure, UpPolicy, UpProject, UpReport, plan_networks,
+    NetworkPlanError, UpClock, UpError, UpFailure, UpPolicy, UpProject, UpReport, plan_networks,
     resolve_project_name, up,
 };
 use fandhe_container_stack::cli::{MAX_PS_NAME_BYTES, MAX_PS_SERVICES, sanitize_display};
-use fandhe_container_stack::depends_on::dependency_closure;
+use fandhe_container_stack::depends_on::wait::DependencyWaitError;
+use fandhe_container_stack::depends_on::{DependsOnError, dependency_closure};
 use fandhe_container_stack::profile_filter::{
     PROFILES_ENV, resolve_active_profiles, select_enabled_services,
 };
@@ -51,7 +52,7 @@ use crate::error::CliError;
 
 /// `O_NONBLOCK`（Linux の x86_64 / aarch64 とも 0o4000）。FIFO を開いて止まらないために使う。
 const O_NONBLOCK: i32 = 0o4000;
-/// 失敗時に `info:` の行へ出す起動済みサービス名の最大件数。
+/// 失敗の `message` に並べる名前（起動済みのサービス・循環の経路）の最大件数。
 const MAX_INFO_NAMES: usize = 8;
 
 fn err(code: ErrorCode, msg: impl AsRef<str>) -> CliExit {
@@ -271,7 +272,74 @@ fn network_error_code(code: &str) -> ErrorCode {
     ErrorCode::from_name(code).unwrap_or(ErrorCode::Internal)
 }
 
-/// 失敗を構造化エラーへ写す（`message` は固定文言に、無害化した名前だけを添える）。
+/// 名前を無害化して `sep` でつなぐ。先頭 [`MAX_INFO_NAMES`] 件だけを出し、残りは件数で示す。
+fn join_names(names: &[String], sep: &str) -> String {
+    let shown: Vec<String> = names
+        .iter()
+        .take(MAX_INFO_NAMES)
+        .map(|n| display_name(n))
+        .collect();
+    let mut out = shown.join(sep);
+    let more = names.len().saturating_sub(MAX_INFO_NAMES);
+    if more > 0 {
+        out.push_str(&format!(" (+{more} more)"));
+    }
+    out
+}
+
+/// 参照元と参照先の名前（`web -> db`）。
+fn name_pair(from: &str, to: &str) -> String {
+    format!("{} -> {}", display_name(from), display_name(to))
+}
+
+/// 失敗の固定文言に、該当するサービス名・ネットワーク名を添える（STACK-8・ERR-1・SEC-1）。
+///
+/// 名前は TOML 由来で untrusted のため、stack の `Display` には出ない。必ず [`display_name`] を通してここで添える。
+/// 全体の長さは `CliError::new` が制限し、切れたら `truncated` を付ける。
+fn failure_message(e: &UpError) -> String {
+    let subject = match e {
+        UpError::Launch { service, source } => {
+            format!("{} ({})", display_name(service), source.message())
+        }
+        UpError::NetworkProvision { network, source } => {
+            format!("{} ({})", display_name(network), source.message())
+        }
+        UpError::Plan(DependsOnError::Cycle { path }) => join_names(path, " -> "),
+        UpError::Plan(DependsOnError::UnknownDependency {
+            service,
+            dependency,
+        })
+        | UpError::Wait(
+            DependencyWaitError::WaitTimeout {
+                service,
+                dependency,
+                ..
+            }
+            | DependencyWaitError::UnsupportedCondition {
+                service,
+                dependency,
+                ..
+            }
+            | DependencyWaitError::Observe {
+                service,
+                dependency,
+                ..
+            },
+        ) => name_pair(service, dependency),
+        UpError::Network(NetworkPlanError::NotDefined { service, network }) => {
+            name_pair(service, network)
+        }
+        UpError::Network(
+            NetworkPlanError::MultipleNetworks { service: name }
+            | NetworkPlanError::InvalidName { network: name }
+            | NetworkPlanError::UnsupportedDriver { network: name },
+        ) => display_name(name),
+        _ => return e.message().to_owned(),
+    };
+    format!("{}: {subject}", e.message())
+}
+
+/// 失敗を構造化エラーへ写す。
 fn failure_exit(f: &UpFailure) -> CliExit {
     let e = f.error();
     let code = match e {
@@ -280,24 +348,9 @@ fn failure_exit(f: &UpFailure) -> CliExit {
         UpError::NetworkProvision { source, .. } => network_error_code(source.code()),
         _ => error_code_for_exit(e.exit_code().get()),
     };
-    let message = match e {
-        UpError::Launch { service, source } => format!(
-            "{}: {} ({})",
-            e.message(),
-            display_name(service),
-            source.message()
-        ),
-        UpError::NetworkProvision { network, source } => format!(
-            "{}: {} ({})",
-            e.message(),
-            display_name(network),
-            source.message()
-        ),
-        _ => e.message().to_owned(),
-    };
     CliExit::Error(CliError::new(
         code,
-        format!("{message}{}", launched_suffix(f)),
+        format!("{}{}", failure_message(e), launched_suffix(f)),
     ))
 }
 
@@ -309,22 +362,10 @@ fn launched_suffix(f: &UpFailure) -> String {
     if f.launched().is_empty() {
         return String::new();
     }
-    let shown: Vec<String> = f
-        .launched()
-        .iter()
-        .take(MAX_INFO_NAMES)
-        .map(|n| display_name(n))
-        .collect();
-    let more = f.launched().len().saturating_sub(MAX_INFO_NAMES);
-    let more = if more > 0 {
-        format!(" (+{more} more)")
-    } else {
-        String::new()
-    };
     format!(
-        "; launched {} service(s) before the failure: {}{more}",
+        "; launched {} service(s) before the failure: {}",
         f.launched().len(),
-        shown.join(", ")
+        join_names(f.launched(), ", ")
     )
 }
 
@@ -594,9 +635,23 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
 }
 
 #[cfg(test)]
+#[path = "../../../../stack/tests/support/evil_names.rs"]
+mod evil_names;
+
+#[cfg(test)]
 mod tests {
+    use super::evil_names::evil_names;
     use super::*;
     use crate::commands::CommandKind;
+    use fandhe_container_stack::cli::up::{
+        LaunchError, LaunchRequest, LaunchedService, NetworkProvisionError, NetworkProvisioner,
+        NetworkRequest, ProvisionedNetwork, ServiceLauncher,
+    };
+    use fandhe_container_stack::depends_on::wait::{
+        DependencyObservation, DependencyObserver, ObserveError, WaitPolicy,
+    };
+    use fandhe_container_stack::depends_on::{HealthSource, HealthSourceError, ObservedHealth};
+    use fandhe_container_stack::schema::{DependsOnCondition, Network};
 
     /// CLI-2・#4638: `up` は日常操作で、`setup` を参照しない（区分の分類漏れの照合は commands の試験が担う）。
     #[test]
@@ -678,5 +733,223 @@ mod tests {
             matches!(read_project_file(&bad), Err(CliExit::Error(ref e)) if e.code() == ErrorCode::InvalidArgument)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 偽の実行側。起動は必ず成功し、依存先の観測は `.0` を返す。ネットワークの用意と health の観測は呼ばれない前提。
+    #[derive(Clone)]
+    struct Fake(Result<DependencyObservation, ObserveError>);
+
+    impl ServiceLauncher for Fake {
+        fn launch(&mut self, r: &LaunchRequest<'_>) -> Result<LaunchedService, LaunchError> {
+            Ok(LaunchedService::new(r.service(), "id"))
+        }
+    }
+
+    impl DependencyObserver for Fake {
+        fn observe(&mut self, _: &str) -> Result<DependencyObservation, ObserveError> {
+            self.0.clone()
+        }
+    }
+
+    impl NetworkProvisioner for Fake {
+        fn ensure(
+            &mut self,
+            _: &NetworkRequest<'_>,
+        ) -> Result<ProvisionedNetwork, NetworkProvisionError> {
+            panic!("no network may be provisioned")
+        }
+    }
+
+    impl HealthSource for Fake {
+        fn observe(&mut self, _: &str) -> Result<Option<ObservedHealth>, HealthSourceError> {
+            panic!("no health may be observed")
+        }
+    }
+
+    const ABSENT: Fake = Fake(Ok(DependencyObservation::Absent));
+
+    /// 本物の `up()` を `fake` で失敗させ、`failure_exit` が返す構造化エラーを得る。
+    fn up_error(
+        services: &[(String, Service)],
+        net: Option<(&str, &str)>,
+        fake: &Fake,
+    ) -> CliError {
+        let services = services.iter().cloned().collect();
+        let networks = net
+            .map(|(name, driver)| {
+                let driver = Some(driver.to_owned());
+                (
+                    name.to_owned(),
+                    Network {
+                        driver,
+                        external: None,
+                    },
+                )
+            })
+            .into_iter()
+            .collect();
+        let project = UpProject {
+            services: &services,
+            networks: &networks,
+        };
+        let ms = std::time::Duration::from_millis;
+        let policy = UpPolicy {
+            started: WaitPolicy::new(ms(1), ms(5)).expect("policy"),
+            ..UpPolicy::default()
+        };
+        let [mut launcher, mut net, mut obs, mut health] = std::array::from_fn(|_| fake.clone());
+        let mut clock = UpClock::new();
+        let f = up(
+            &project,
+            &mut launcher,
+            &mut net,
+            &mut obs,
+            &mut health,
+            &mut clock,
+            &policy,
+        )
+        .expect_err("up must fail");
+        match failure_exit(&f) {
+            CliExit::Error(e) => e,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    fn svc(name: &str, deps: &[(&str, DependsOnCondition)], nets: &[&str]) -> (String, Service) {
+        let service = Service {
+            depends_on: deps.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect(),
+            networks: nets.iter().map(|s| (*s).to_owned()).collect(),
+            ..Service::default()
+        };
+        (name.to_owned(), service)
+    }
+
+    /// `evil_names` の表示形（同じ順。制御文字と bidi 制御はエスケープ、長い名前は 253 バイト）。
+    fn evil_shown() -> Vec<String> {
+        let controls: String = ('\u{1}'..='\u{9f}')
+            .filter(|c| c.is_control())
+            .map(|c| match c {
+                '\t' => "\\t".to_owned(),
+                '\n' => "\\n".to_owned(),
+                '\r' => "\\r".to_owned(),
+                c => format!("\\u{{{:x}}}", u32::from(c)),
+            })
+            .collect();
+        vec![
+            "a\\nb".to_owned(),
+            "a\\u{1b}[31mb".to_owned(),
+            "a\\u{202e}b".to_owned(),
+            format!("a{controls}b"),
+            "a".repeat(253),
+        ]
+    }
+
+    /// STACK-8・STACK-2・ERR-1・SEC-1・#5766: ネットワークの計画・起動順の計画・依存待ちの失敗は、該当する名前を無害化して
+    /// 添える。code と終了コードは変わらない。
+    #[test]
+    fn stack8_5766_failures_name_the_subject_sanitized() {
+        use DependsOnCondition::{Completed, Started};
+        const INVALID: (ErrorCode, u8) = (ErrorCode::InvalidArgument, 2);
+        const UNSUPPORTED: (ErrorCode, u8) = (ErrorCode::Unimplemented, 8);
+        let broken = Fake(Err(ObserveError::new("X", "y")));
+        let (evil, shown) = (evil_names(), evil_shown());
+        assert_eq!(evil.len(), shown.len());
+        for (n, s) in evil.iter().zip(&shown) {
+            let db = svc(n, &[], &[]);
+            let started = [svc("web", &[(n, Started)], &[]), db.clone()];
+            let after = format!("; launched 1 service(s) before the failure: {s}");
+            let check = |e: CliError, (code, exit): (ErrorCode, u8), message: String| {
+                assert_eq!(e.message(), message);
+                assert_eq!((e.code(), e.exit_code().get()), (code, exit));
+                assert!(!e.message_truncated());
+            };
+            check(
+                up_error(&[svc(n, &[], &["n1", "n2"])], None, &ABSENT),
+                UNSUPPORTED,
+                format!("a service may join at most one network: {s}"),
+            );
+            check(
+                up_error(&[svc(n, &[], &[n])], None, &ABSENT),
+                INVALID,
+                format!("service references an undefined network: {s} -> {s}"),
+            );
+            check(
+                up_error(&[svc("web", &[], &[n])], Some((n, "bridge")), &ABSENT),
+                INVALID,
+                format!("network name is reserved or malformed: {s}"),
+            );
+            check(
+                up_error(&[svc("web", &[], &["n1"])], Some(("n1", "x")), &ABSENT),
+                UNSUPPORTED,
+                "network driver is not supported: n1".to_owned(),
+            );
+            check(
+                up_error(&started[..1], None, &ABSENT),
+                INVALID,
+                format!("depends_on references an undefined service: web -> {s}"),
+            );
+            check(
+                up_error(&[svc("web", &[(n, Completed)], &[]), db], None, &ABSENT),
+                UNSUPPORTED,
+                format!("dependency condition is not supported yet: web -> {s}"),
+            );
+            check(
+                up_error(&started, None, &ABSENT),
+                (ErrorCode::Timeout, 7),
+                format!("timed out waiting for a dependency condition: web -> {s}{after}"),
+            );
+            check(
+                up_error(&started, None, &broken),
+                (ErrorCode::Internal, 1),
+                format!("failed to observe a dependency: web -> {s}{after}"),
+            );
+        }
+    }
+
+    /// `names` を順にたどって先頭へ戻る循環の失敗。
+    fn cycle_error(names: &[String]) -> CliError {
+        let services: Vec<_> = (0..names.len())
+            .map(|i| {
+                let next = names[(i + 1) % names.len()].as_str();
+                svc(&names[i], &[(next, DependsOnCondition::Started)], &[])
+            })
+            .collect();
+        up_error(&services, None, &ABSENT)
+    }
+
+    /// STACK-8・STACK-2・ERR-1・SEC-1・#5766: 循環の経路は先頭 8 件までで、残りは件数で示す。エスケープで伸びて全体の上限を
+    /// 超えたら `truncated` が付き、code と終了コードは変わらない。
+    #[test]
+    fn stack8_5766_cycle_path_is_capped() {
+        let names = |n: usize| (0..n).map(|i| format!("s{i:03}")).collect::<Vec<_>>();
+        let long: Vec<String> = (0..9)
+            .map(|i| format!("{i}{}", "\u{1b}".repeat(252)))
+            .collect();
+        let long_path: Vec<String> = (0..8)
+            .map(|i| format!("{i}{}", "\\u{1b}".repeat(252)))
+            .collect();
+        let full = format!("depends_on contains a cycle: {}", long_path.join(" -> "));
+        for (path, message, truncated) in [
+            (
+                names(7),
+                "depends_on contains a cycle: s000 -> s001 -> s002 -> s003 -> s004 -> s005 -> s006 -> s000",
+                false,
+            ),
+            (
+                names(200),
+                "depends_on contains a cycle: s000 -> s001 -> s002 -> s003 -> s004 -> s005 -> s006 -> s007 (+193 more)",
+                false,
+            ),
+            (long, &full[..4096], true),
+        ] {
+            let e = cycle_error(&path);
+            assert_eq!(e.message(), message);
+            assert_eq!(e.message_truncated(), truncated);
+            assert_eq!(e.to_json_line().contains("\"truncated\":true"), truncated);
+            assert_eq!(
+                (e.code(), e.exit_code().get()),
+                (ErrorCode::InvalidArgument, 2)
+            );
+        }
     }
 }

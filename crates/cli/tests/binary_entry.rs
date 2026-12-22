@@ -1177,6 +1177,81 @@ fn sup6_cli1_rerun_real_child_fails_closed_when_parent_pid_mismatches() {
     assert!(out.stdout.is_empty());
 }
 
+/// 自プロセスの上限を下げ、以後は子もスレッドも作れなくするシナリオの 1 行（#4929）。
+#[cfg(target_os = "linux")]
+const LOWER_NPROC: &str = "prlimit --pid $$ --nproc=1: || exit 98";
+
+/// 試験用の実行役（記録を 1 件 sink へ渡して拒否する）が返す最終のエラー行。
+#[cfg(target_os = "linux")]
+const REJECTED_JSON: &str = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"PERMISSION_DENIED\",\"message\":\"rejected by the test runner\"}\n";
+
+/// ERR-1・REPAIR-5（#4929）: スレッドを作れなくても、stderr が pipe なら最後のエラー行が出る。
+#[cfg(target_os = "linux")]
+#[test]
+fn err1_4929_error_line_reaches_a_pipe_without_threads() {
+    if nproc_limit::skip_if_exempt("err1_4929_error_line_reaches_a_pipe_without_threads") {
+        return;
+    }
+    nproc_limit::require_prlimit();
+    let script = format!("{LOWER_NPROC}; exec \"$0\"");
+    let out = run_exe_env(
+        std::path::Path::new("/bin/sh"),
+        &["-c", &script, env!("CARGO_BIN_EXE_fandhe-container")],
+        &[],
+    );
+    assert_failure(&out, 2, USAGE_JSON);
+}
+
+/// SEC-4・REPAIR-4・ERR-1（#4929）: 子がプロセス数の上限に達して sink が失敗通知を出せなくても、`exec` の
+/// stderr に種別の 1 行がちょうど 1 回出て、最後の行はエラー行のまま。終了コードも変わらない。
+#[cfg(target_os = "linux")]
+#[test]
+fn sec4_4929_exec_reports_audit_failure_at_process_limit() {
+    if nproc_limit::skip_if_exempt("sec4_4929_exec_reports_audit_failure_at_process_limit") {
+        return;
+    }
+    nproc_limit::require_prlimit();
+    let t = ExecRerun::new("rr-audit");
+    let out = t.run(
+        &format!("{LOWER_NPROC}; FANDHE_CONTAINER_TEST_EXEC_REJECT=1 exec \"$@\""),
+        "30",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(6), "{stderr}");
+    let lines: Vec<&str> = stderr.split_inclusive('\n').collect();
+    assert_eq!(lines.len(), 2, "{stderr}");
+    assert!(
+        lines[0].starts_with(
+            "{\"event\":\"audit_write_failure\",\"code\":\"INTERNAL\",\"primary\":\"isolation_fork_again\","
+        ) && lines[0].ends_with("}\n"),
+        "{stderr}"
+    );
+    assert_eq!(lines[1], REJECTED_JSON);
+}
+
+/// REPAIR-5（#4929）: 子の stderr が満杯の pipe でも、通知を諦めて本来の終了コードで終わる。
+#[cfg(target_os = "linux")]
+#[test]
+fn repair5_4929_exec_finishes_when_the_pipe_is_full() {
+    if nproc_limit::skip_if_exempt("repair5_4929_exec_finishes_when_the_pipe_is_full") {
+        return;
+    }
+    nproc_limit::require_prlimit();
+    let t = ExecRerun::new("rr-full");
+    // 開始行は待つ書き込みなので、nonce を外して出させない。
+    let out = t.run(
+        &format!(
+            "mkfifo \"$d/full\"; exec 3<>\"$d/full\"
+dd if=/dev/zero of=\"$d/full\" bs=4096 count=1024 oflag=nonblock 2>/dev/null && exit 97
+unset FANDHE_CONTAINER_EXEC_START_NONCE
+{LOWER_NPROC}; FANDHE_CONTAINER_TEST_EXEC_REJECT=1 exec \"$@\" 2>&3"
+        ),
+        "30",
+    );
+    assert_eq!(out.status.code(), Some(6));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
 /// CLI-1・NET-6（#3066）: network は引数の過不足・未知のサブコマンド・未知オプションで使い方エラー（2）。
 /// グローバルの `--pasta-path` は create 以外では使い方エラーのまま。
 // Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
@@ -1232,6 +1307,11 @@ fn exclusive_dir(parent: &std::path::Path, prefix: &str) -> std::path::PathBuf {
 // 一時領域の親を tmpfiles の flock 走査から守る共有部品（#3026・CORE-5・REPAIR-12）。
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
+
+// プロセス数の上限を下げる共有補助（#4930・REPAIR-12）。
+#[cfg(target_os = "linux")]
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
 
 // kill 後の回収を期限つきにする共有補助（#3303・REPAIR-5）。
 #[path = "../../core/tests/support/reap.rs"]

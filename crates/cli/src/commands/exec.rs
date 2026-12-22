@@ -14,8 +14,7 @@
 //! 未実装・簡易実装（REPAIR-3）:
 //! - コマンドの標準入出力は `/dev/null` に固定。cwd・ユーザーの指定も無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。担当は #2688）。
-//! - sink が失敗通知の 1 行を出せない場合（プロセス数の上限で通知の子もスレッドも作れない等）、
-//!   `SinkFailed` の種別は運用者から見えない。CLI から期限つきで出す経路は #4929（SEC-4・REPAIR-4）。
+//! - sink が書き始めた後に詰まった失敗通知と、置き場の上限を超えた通知は出し直さない（`UndeliveredNotices`。SEC-4）。
 //! - rootful の起動（`start` が `PERMISSION_DENIED`）は対象外。healthcheck の配線は #2441。非 Linux は plugin 経由（TASK-125）で、
 //!   現状は fail-closed で失敗する。
 //! - 起動オプション文書の読み取りは期限つきの作業スレッドで包まない（単一スレッドの前提を保つため。REPAIR-5）。
@@ -25,7 +24,7 @@
 //!   読める。秘密は `--env` で渡さない（値を argv に載せない `--env-file` は未実装。SEC-1・#3805）。
 
 #[cfg(target_os = "linux")]
-pub(super) use linux::run_exec;
+pub(super) use linux::{run_exec, take_undelivered_notices};
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn run_exec(
@@ -51,9 +50,10 @@ mod linux {
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
     use std::process::Command;
+    use std::sync::LazyLock;
     use std::time::{Duration, Instant};
 
-    use fandhe_container_core::audit_log::{AuditSink, AuditedRejection};
+    use fandhe_container_core::audit_log::{AuditSink, AuditedRejection, UndeliveredNotices};
     use fandhe_container_core::exec::{ChildExit, ExecCgroupName, ExecExit};
     use fandhe_container_core::logging::{GuardedWrite, LateWriteGuard};
     use fandhe_container_core::observability::OpRecorder;
@@ -110,9 +110,18 @@ mod linux {
         ) -> Result<ExecExit, AuditedRejection<TraitError>>
         + 'a;
 
-    /// 本番の記録先: `<状態ルート>/@audit.log` を主経路にする `FileAuditSink`。
+    /// sink が stderr へ出せなかった失敗通知。main が最終のエラー行の直前に出す（SEC-4・REPAIR-4・ERR-1）。
+    static UNDELIVERED: LazyLock<UndeliveredNotices> = LazyLock::new(UndeliveredNotices::default);
+
+    /// 出せなかった失敗通知（JSON Lines）を取り出して空にする。
+    pub(in super::super) fn take_undelivered_notices() -> Vec<u8> {
+        UNDELIVERED.take()
+    }
+
+    /// 本番の記録先: `<状態ルート>/@audit.log` を主経路にする `FileAuditSink`。出せなかった通知は [`UNDELIVERED`] に残る。
     fn production_sink(root: &Path) -> Result<Box<dyn AuditSink>, TraitError> {
-        default_audit_sink(Some(root.to_path_buf())).map(|s| Box::new(s) as Box<dyn AuditSink>)
+        default_audit_sink(Some(root.to_path_buf()))
+            .map(|s| Box::new(s.with_undelivered_notices(&UNDELIVERED)) as Box<dyn AuditSink>)
     }
 
     /// 本番の実行役: supervisor の通しの入口（launch 時 env を重ねる版。healthcheck と同じ env の規則）。
@@ -159,7 +168,7 @@ mod linux {
     ///   `OCI_EXIT_*`（1〜10）に写し、stderr に `{"code","message"}` の 1 行を出す。
     /// - コマンド自身の終了コード 1〜10 は `OCI_EXIT_*` と重なる。見分けは stderr の構造化エラー行の有無（あれば
     ///   基盤側の失敗、無ければコマンドの終了コード。docker exec と同じ）。`AuditDelivery::SinkFailed` の固定スキーマ
-    ///   1 行の通知は sink が 1 回だけ出す契約なので、出し直さない。
+    ///   1 行の通知（`event` は `audit_write_failure`）は構造化エラー行ではない。sink が出し、出せなければ main が出す。
     fn child_exit_code(exit: ChildExit) -> u8 {
         let code = match exit {
             ChildExit::Exited(n) => u8::try_from(n).ok(),
@@ -268,7 +277,7 @@ mod linux {
             sink.as_ref(),
         ) {
             Ok(exit) => Ok(child_exit_code(exit.child_exit())),
-            // 拒否は記録の成否に関わらず覆らない。記録の失敗の通知は sink が 1 回だけ出す（ここでは出し直さない）。
+            // 拒否は記録の成否に関わらず覆らない。記録の失敗は sink が通知し、出せなかった行は main が出す。
             Err(AuditedRejection { error, .. }) => Err(error),
         }
     }
@@ -744,11 +753,15 @@ mod linux {
             return (budget_exhausted(), false);
         };
         let source = production_exec_pidfd_source(&store);
+        let (source, runner): (&dyn ExecPidfdSource, &Runner<'_>) =
+            (source.as_ref(), &production_runner);
+        #[cfg(feature = "start-test-support")]
+        let (source, runner) = test_rejection::replace(source, runner);
         let result = exec_in_container(
             &store,
-            source.as_ref(),
+            source,
             &production_sink,
-            &production_runner,
+            runner,
             &id,
             &request,
             scoped_timeout(remaining),
@@ -763,6 +776,71 @@ mod linux {
     /// 固定文言で、`CliError::new` がサニタイズと上限切り詰めを施す。
     fn failure(e: &TraitError) -> CliExit {
         CliExit::Error(CliError::new(e.code(), e.message()))
+    }
+
+    /// 試験専用: pidfd の取得元と実行役を、記録を 1 件だけ本番の sink へ渡して拒否する偽物に差し替える口
+    /// （SEC-4・REPAIR-12・#4929）。本番のビルドには存在しない（`lib.rs`）。
+    ///
+    /// 通らない部分: supervisor との接続と、本番の実行役（supervisor の `exec`）が拒否を sink へ渡す所。
+    #[cfg(feature = "start-test-support")]
+    mod test_rejection {
+        use std::num::NonZeroU32;
+
+        use fandhe_container_core::audit_log::record_exit_signal;
+        use fandhe_container_supervisor::control::{ExecCreatedNotifier, ExecHandover};
+
+        use super::*;
+
+        /// 差し替えを有効にする環境変数（値は問わない）。
+        const ENV: &str = "FANDHE_CONTAINER_TEST_EXEC_REJECT";
+
+        struct Fake;
+
+        impl ExecPidfdSource for Fake {
+            fn obtain(
+                &self,
+                _id: &ContainerId,
+                _pid: NonZeroU32,
+                _deadline: Instant,
+            ) -> Result<ExecHandover, TraitError> {
+                let file = std::fs::File::open("/dev/null")
+                    .map_err(|_| TraitError::new(ErrorCode::Internal, "cannot open /dev/null"))?;
+                Ok(ExecHandover::new(file.into(), Box::new(Fake)))
+            }
+        }
+
+        impl ExecCreatedNotifier for Fake {
+            fn notify_created(&self, _: &ExecCgroupName, _: Instant) -> Result<(), TraitError> {
+                Ok(())
+            }
+        }
+
+        fn reject(
+            record: &StateRecord,
+            _pidfd: BorrowedFd<'_>,
+            _request: &ExecRequest,
+            _ctx: &RunContext<'_>,
+            _timeout: Duration,
+            audit: &dyn AuditSink,
+        ) -> Result<ExecExit, AuditedRejection<TraitError>> {
+            let _ = record_exit_signal(31, 1234, Some(record.status().id()), audit);
+            Err(AuditedRejection::not_applicable(TraitError::new(
+                ErrorCode::PermissionDenied,
+                "rejected by the test runner",
+            )))
+        }
+
+        /// 環境変数があれば偽物を、無ければ渡されたものを返す。
+        pub(super) fn replace<'a>(
+            source: &'a dyn ExecPidfdSource,
+            runner: &'a Runner<'a>,
+        ) -> (&'a dyn ExecPidfdSource, &'a Runner<'a>) {
+            if std::env::var_os(ENV).is_some() {
+                (&Fake, &reject)
+            } else {
+                (source, runner)
+            }
+        }
     }
 
     #[cfg(test)]

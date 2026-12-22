@@ -413,8 +413,9 @@ fn usage() -> CliExit {
     CliExit::usage()
 }
 
-/// 非 Linux の監査の縮退の通知（SEC-4・#4943）を取り出して空にする。main が最終のエラー行の直前に書く
-/// （ERR-1）。Linux では常に空。
+/// 監査の通知（JSON Lines）を取り出して空にする。main が最終のエラー行の直前に書く（SEC-4・ERR-1）。
+///
+/// Linux は `exec` の sink が stderr へ出せなかった記録失敗の通知（#4929）、ほかの OS は監査の縮退の通知（#4943）。
 pub fn take_deferred_audit_notices() -> Vec<u8> {
     #[cfg(not(target_os = "linux"))]
     {
@@ -422,7 +423,7 @@ pub fn take_deferred_audit_notices() -> Vec<u8> {
     }
     #[cfg(target_os = "linux")]
     {
-        Vec::new()
+        exec::take_undelivered_notices()
     }
 }
 

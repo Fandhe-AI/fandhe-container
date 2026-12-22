@@ -142,9 +142,13 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 | `ControlAuditRelay` | helper が別の失敗応答（`ACK_FAIL_FORK_AGAIN`）を返し、親が `Internal` に同じ副原因を付ける。成功応答と待ちの期限は変えない |
 | 構造化ログ | supervisor の `rejection_audit_record_failed`・`pasta_audit_unavailable` と plugin-cri の `create_audit_record_failed` に、副原因があるときだけ `"primary":"isolation_fork_again"` を足す。実リレーの失敗応答からログ行までの照合（#4931）は `create_destination_audit_relay`・`start_destination_audit_relay` と、委譲 cgroup が要る `rejection_audit_record_failed` だけ `supervisor_bin_real` のシナリオ M |
 | リレーのほかの呼び出し元（#4930） | supervisor の制御チャネルの観測は `control_audit_unavailable` に、plugin-cri の peer 認証の拒否の配送は `plugin_peer_audit_unavailable` に、同じ `"primary"` を足す。seccomp の通知のハブは `seccomp_audit_unrecorded` の行を副原因ごとに分け、`EAGAIN` の件数の行だけに `"primary"` を足す（同じ `event` の `count` の合計は変わらない）。照合は `start_destination_audit_relay`・`create_destination_audit_relay` |
-| CLI の exec | **未配線（範囲外。#4929）**。`SinkFailed` を捨て、通知を sink に任せる経路のため、プロセス数の上限で通知の子もスレッドも作れないと種別は運用者から見えない。sink が通知を出せたかを呼び出し元へ返す仕組みと、CLI からの出し方（期限つきの受け渡し・断片の分離）は #4929 で設計する |
+| CLI の exec（#4929） | sink が stderr へ出せなかった通知の行を `UndeliveredNotices` に残し、`exec` の本体（委譲スコープの中の子）が終了時に最後のエラー行の直前へ出す。全体で 2 秒の期限つき。スレッドを作れず stderr が pipe なら、`O_NONBLOCK` で開き直して 4096 バイト以下を 1 回で書く（共有の記述のフラグは変えない）。親は届いた順に転送するだけで、プロセス間の新しい受け渡しは無い |
 
-残余: CLI の exec の経路では、通知の子もスレッドも作れないときの種別が残らない（#4906 で案 A を試したが、目印ファイルの期限・断片の順序づけの指摘が収束せず、利用者の判断〔2026-11-22〕で #4929 に切り出した）。
+残余（CLI の exec）: 次の行は残らない。二重に出さないことと待ち続けないこと（REPAIR-5）を優先する。
+
+- 書き始めた後に詰まった通知（出せたか分からないため出し直さない）と、置き場の上限（64 行・64 KiB）を超えた通知
+- スレッドを作れないときに、pipe の空きが足りない場合の全行と、1 回の書き込み（4096 バイト）に収まらない通知。stderr が pipe・AF_UNIX の socket 以外の場合の全行
+- 親が期限で子を止めた場合の、まだ出していない行
 
 ログ出口の専用スレッドを作れないとき（#4930）: ログ出口は初回の呼び出しで専用スレッドを作るため、自プロセスもプロセス数の上限に達していると作れない。このとき、失敗した start と plugin-cri は、監査の記録失敗の診断を呼び出し元のスレッドが直接書く（新しいスレッドもプロセスも作らない）。成功した start は直接書かず、行を溜めて監視に入る（表の下。#5739）。
 

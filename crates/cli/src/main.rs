@@ -11,10 +11,19 @@
 //! #3119）が先行する。エラー行のキー構成は警告行とは別に移行中（#3118・#3120）で、ここでは固定しない。
 //! 終了時に、plugin の後始末の失敗のうち `Drop` で即時に書けなかった記録（`fandhe_container_plugin::take_pending_child_cleanup_failures`）を
 //! コマンド結果の行の後に stderr へ 1 行ずつ出す。記録であって失敗の判定ではないため終了コードは変えない（#1673・REPAIR-4・PLUG-7）。
-//! 非 Linux の監査の縮退の通知（`commands::take_deferred_audit_notices`。#4943）はコマンド結果の行の直前に出す（ERR-1）。
+//! 監査の通知（`commands::take_deferred_audit_notices`。#4929・#4943）はコマンド結果の行の直前に出す（ERR-1）。
 
 use std::process::ExitCode;
 use std::time::Duration;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod stderr_pipe;
+
+/// 縮退出力の 1 回の書き込みの上限。Linux の `PIPE_BUF` で、これ以下の pipe への書き込みは途中で切れない。
+const FALLBACK_MAX: usize = 4096;
 
 /// 終了時に延期した診断を stderr へ出す待ちの上限（REPAIR-5）。
 const DEFERRED_REPORT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -140,15 +149,24 @@ fn write_report(r: &Report, out: &mut dyn std::io::Write) {
 /// コマンド結果（`code` / `message`）だけを、ブロックしないと保証できる場合にだけ 1 回で書く（#1673・REPAIR-5）。
 ///
 /// 期限付きスレッドが無いため、通常の `write_all` は満杯の pipe / socket で無期限に止まり得る。そこで
-/// `fandhe_container_plugin::write_stderr_nonblocking` で 1 回だけ書く。OS ごとの保証:
-/// - Linux（x86_64 / aarch64）で stderr が AF_UNIX socket: `send(MSG_DONTWAIT | MSG_NOSIGNAL)` 1 回。満杯なら
+/// 1 回だけ書く。OS ごとの保証:
+/// - Linux（x86_64 / aarch64）で stderr が pipe: `O_NONBLOCK` で開き直して 1 回書く（`stderr_pipe::write`）。空きが
+///   足りなければ何も書かずに戻る
+/// - 同じく stderr が AF_UNIX socket（`fandhe_container_plugin::write_stderr_nonblocking`）: `send(MSG_DONTWAIT | MSG_NOSIGNAL)` 1 回。満杯なら
 ///   `WouldBlock` で即座に戻る。一部だけ書けても再試行しない（この後に stderr へ書くものは無いため、切れた行が
 ///   後続の行と連結することはない）
-/// - それ以外（pipe・端末・通常ファイル、macOS、Windows）: 待たない手段が無いため書かない。この縮退経路では
+/// - それ以外（端末・通常ファイル、macOS、Windows）: 待たない手段が無いため書かない。この縮退経路では
 ///   ERR 系の構造化エラーは失われ、終了コードだけが残る（無期限に止まらないこと〔REPAIR-5〕を優先する）
 fn write_stderr_fallback(r: &Report) {
     let bytes = fallback_bytes(r.partial, &r.notices, &r.exit);
-    // plugin feature が無効なら待たずに書く手段（plugin crate の `write_stderr_nonblocking`）が無いため書かない。
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if !bytes.is_empty() && stderr_pipe::write(&bytes) {
+        return;
+    }
+    // plugin feature が無効なら socket へ待たずに書く手段（plugin crate の `write_stderr_nonblocking`）が無いため書かない。
     // 無期限に止まらないこと（REPAIR-5）を優先し、構造化エラーは失われて終了コードだけが残る（PLUG-3・#3204）。
     #[cfg(feature = "plugin")]
     if !bytes.is_empty() {
@@ -159,7 +177,7 @@ fn write_stderr_fallback(r: &Report) {
 }
 
 /// 縮退出力の内容（断片分離の改行・監査の縮退の通知・コマンド結果の順）を 1 つのバッファへ組み立てる
-/// （1 回の書き込みで出すため）。
+/// （1 回の書き込みで出すため）。[`FALLBACK_MAX`] に収まらない通知は後ろから行ごと落とし、コマンド結果を残す（ERR-1）。
 fn fallback_bytes(
     partial: bool,
     notices: &[u8],
@@ -169,8 +187,15 @@ fn fallback_bytes(
     if partial {
         buf.push(b'\n');
     }
-    buf.extend_from_slice(notices);
-    let _ = exit.write_stderr(&mut buf);
+    let mut result = Vec::new();
+    let _ = exit.write_stderr(&mut result);
+    for line in notices.split_inclusive(|b| *b == b'\n') {
+        if buf.len() + line.len() + result.len() > FALLBACK_MAX {
+            break;
+        }
+        buf.extend_from_slice(line);
+    }
+    buf.extend_from_slice(&result);
     buf
 }
 
@@ -296,6 +321,19 @@ mod tests {
         expected.extend_from_slice(NOTICE);
         expected.extend_from_slice(&line);
         assert_eq!(fallback_bytes(true, NOTICE, &usage), expected);
+    }
+
+    /// ERR-1・REPAIR-5（#4929）: 1 回の書き込みに収まらない通知は行ごと落とし、残りとコマンド結果は壊れない。
+    #[test]
+    fn err1_4929_fallback_bytes_drop_whole_notice_lines_over_the_limit() {
+        let usage = fandhe_container_cli::commands::run(Vec::<std::ffi::OsString>::new());
+        let mut line = Vec::new();
+        usage.write_stderr(&mut line).unwrap();
+        let kept = (FALLBACK_MAX - 1 - line.len()) / NOTICE.len();
+        let mut expected = b"\n".to_vec();
+        expected.extend_from_slice(&NOTICE.repeat(kept));
+        expected.extend_from_slice(&line);
+        assert_eq!(fallback_bytes(true, &NOTICE.repeat(64), &usage), expected);
     }
 
     /// ERR-1・SEC-4（#4943）: 通常の出力は 改行・監査の縮退の通知・コマンド結果・延期した記録 の順で、

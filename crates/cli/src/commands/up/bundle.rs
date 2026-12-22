@@ -309,12 +309,18 @@ impl Drop for EnvDirGuard {
 ///
 /// - 対象: `up` の ID（`<project>.<service>`）で `env/` が残っているときだけ。ほかは何も作らずに成功
 /// - エラー: 同じプロジェクトの `up` が実行中なら、使用中の `env/` を消さないよう `FAILED_PRECONDITION`
-///
-/// ブロックしうるので、呼び出し側が期限つきの作業スレッドで呼ぶ（REPAIR-5）。
+/// - 期限: [`bounded_io`] で待つ（REPAIR-5）。作業スレッドを作れないときも panic せず、期限切れと同じ `TIMEOUT`
+///   （共有の `BoundedFailure::Unfinished` が両者を区別しないため）
 pub(in crate::commands) fn remove_env_after_delete(
     state_root: &Path,
     id: &str,
 ) -> Result<(), CliError> {
+    let (root, id) = (state_root.to_path_buf(), id.to_owned());
+    bounded_io(ENV_CLEANUP_TIMEOUT, move || remove_leftover_env(&root, &id))
+}
+
+/// [`remove_env_after_delete`] の本体（ブロックしうる）。
+fn remove_leftover_env(state_root: &Path, id: &str) -> Result<(), CliError> {
     let Some(project) = id
         .split_once('.')
         .and_then(|(p, _)| ProjectName::new(p).ok())
@@ -633,7 +639,9 @@ mod tests {
         assert!(!s.0.join(".stack").exists());
 
         let env = leftover_env(&s.0, "shop.web");
-        let lock = ProjectLock::acquire(&s.0, "shop").expect("lock");
+        // `ProjectLock` は並行する試験の置き去りの作業があると drop で解放されないため、素のファイルで持つ。
+        let lock = std::fs::File::create(s.0.join(".stack/up-shop.lock")).expect("lock file");
+        lock.try_lock().expect("lock");
         let e = remove_env_after_delete(&s.0, "shop.web").expect_err("up is running");
         assert_eq!(e.code(), ErrorCode::FailedPrecondition);
         assert!(env.join("0.env").exists());

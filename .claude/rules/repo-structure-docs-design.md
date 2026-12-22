@@ -113,5 +113,6 @@ fandhe-container/
 │   │   ├── cri-config-acceptance.md  # CRI の未受理項目の受け入れ順序と担当、イメージ User の名前解決の方式（fd 起点の passwd / group 読み取り。#2606・CRI-2・CRI-7・SEC-1・SEC-5）
 │   │   ├── cri-reopen-container-log-decisions.md  # ReopenContainerLog（#4908）のレビューで逆向き・設計の分かれ道・当たらないとした点の理由と、閉じられない窓・残る制約・#4924 の決定（D6）（#4913・CRI-2・SUP-7・REPAIR-3・REPAIR-5・SEC-1）
 │   │   ├── net-tcp-rtt-bench.md   # 1 バイト TCP 往復の計測プログラムとトポロジー保持入口（`network_paths_privileged --hold`）の契約・隔離の判断・暫定値の扱い（TASK-140 準備・#1881・NET-2・NET-3）
+│   │   ├── vendored-skills-review.md  # 上流から取り込んだスキル（`.agents/skills/`）に当てるレビュー基準のオーナー判断の記録（#5738・#5745）
 │   │   └── plugin-hash-allowlist.md  # plugin の許可済みハッシュ一覧の置き場所・読み込み経路・一覧ファイル自体の検証の設計（TASK-122 追補・#1868・PLUG-11。2026-11-13 に #2231 で承認・I1〜I5 実装済み）
 ```

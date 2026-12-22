@@ -151,8 +151,9 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 | ---------- | ------ |
 | supervisor の start | 報告は固定文言（`FAILED_PRECONDITION`）のまま変えない。supervisor のログに `{"component":"supervisor","event":"audit_relay_unavailable","code":"INTERNAL","primary":"isolation_fork_again"}` を、遅延バッファの監査の枠から報告の後に 1 行出す。副原因が無い失敗でも出し、`"primary"` を省く |
 | plugin-cri の起動 | stderr の `error: INTERNAL: failed to open the audit log` の末尾に、副原因があるときだけ、空白 1 つと `(primary: isolation_fork_again)` を足す |
+| shim v2 のデーモンの起動（#5759・CRI-5） | `daemon.log` の JSON 1 行の `message`（helper を用意できなければ `cannot start audit relay`、記録先を開けなければ `cannot open audit log`）の末尾に、plugin-cri と同じ形で足す。`code` は元の失敗によらず常に `INTERNAL`。`start` が containerd へ返す 1 行は固定文言（`shim daemon exited before becoming ready`）のまま変えない |
 
-照合は `start_destination_audit_relay`・`start_pasta_tamper_audit`・`create_destination_audit_relay`・`startup_cli`。
+照合は `start_destination_audit_relay`・`start_pasta_tamper_audit`・`create_destination_audit_relay`・`startup_cli`・`shim_bin_bootstrap`。
 
 残余（CLI の exec）: 次の行は残らない。二重に出さないことと待ち続けないこと（REPAIR-5）を優先する。
 
@@ -200,6 +201,7 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 - リレーの応答が期限に間に合わなければ、親は `Timeout` だけを知り、副原因は付かない
 - CRI の exec では、seccomp の集計行の `primary` はログに出ない。plugin-cri の診断が集計行を数えるだけで転送しないため（9.4 の表。#5733）
 - supervisor 自身もプロセス数の上限に達していると、ログの保存先を開く手順 2b のスレッドの作成が先に失敗する。報告は `INTERNAL`（`failed to spawn the log prepare worker`）になり、`audit_relay_unavailable` は出ない（#5732）
+- shim v2 の `start` の時点でプロセス数の上限に達していると、デーモンの起動が先に失敗する。containerd へは `INTERNAL`（`cannot spawn shim daemon`）が返り、副原因はどこにも出ない（#5759）
 
 ## 8. 配線状況の一覧（マウント検証/API 層など）
 

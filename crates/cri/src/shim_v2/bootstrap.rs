@@ -661,6 +661,8 @@ mod unix_impl {
     use fandhe_container_core::audit_log::AuditSink;
     #[cfg(target_os = "linux")]
     use fandhe_container_core::audit_log::{ControlAuditRelay, FileAuditSink};
+    #[cfg(target_os = "linux")]
+    use fandhe_container_core::traits::TraitError;
 
     /// sun_path の上限（NUL を除く）。
     #[cfg(target_os = "linux")]
@@ -1366,6 +1368,16 @@ mod unix_impl {
         Ok(encode(&exit))
     }
 
+    /// 監査の記録先を用意できないときのエラー(SEC-4・REPAIR-4)。コードは常に `INTERNAL` で、副原因(固定の語彙)が
+    /// あるときだけ `msg` の末尾に ` (primary: <token>)` を足す。`daemon.log` にだけ出て、`start` の出力には出ない。
+    #[cfg(target_os = "linux")]
+    pub(super) fn audit_unavailable(msg: &'static str, cause: &TraitError) -> CriError {
+        match cause.detail() {
+            Some(d) => CriError::internal(format!("{msg} (primary: {})", d.as_str())),
+            None => internal(msg),
+        }
+    }
+
     /// 本番の監査の記録先を開く(状態ルート直下の `@audit.log`。SEC-4・PLUG-12・REPAIR-5)。
     ///
     /// Linux では `FileAuditSink` を `ControlAuditRelay`(監査専用の helper プロセス)で包んで返す。`FileAuditSink`
@@ -1384,12 +1396,12 @@ mod unix_impl {
     #[cfg(target_os = "linux")]
     pub fn open_audit_sink() -> Result<Option<Arc<dyn AuditSink>>, CriError> {
         let sink = FileAuditSink::open_in_state_root(None)
-            .map_err(|_| internal("cannot open audit log"))?;
+            .map_err(|e| audit_unavailable("cannot open audit log", &e))?;
         let relay = ControlAuditRelay::spawn_ignoring_stop_signals(sink)
-            .map_err(|_| internal("cannot start audit relay"))?;
+            .map_err(|e| audit_unavailable("cannot start audit relay", &e))?;
         relay
             .probe()
-            .map_err(|_| internal("cannot open audit log"))?;
+            .map_err(|e| audit_unavailable("cannot open audit log", &e))?;
         Ok(Some(Arc::new(relay)))
     }
 
@@ -2571,5 +2583,36 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.code(), CriErrorCode::Timeout);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// SEC-4・REPAIR-4・CRI-5・#5759: 副原因があるときだけ文言の末尾に固定の語彙が付き、元のコードによらず `INTERNAL`。
+    /// `probe` の失敗（副原因つきの `Internal`）は実バイナリでは helper の fork が先に失敗して作れないため、ここで照合する。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec4_5759_audit_unavailable_names_the_primary_cause() {
+        use fandhe_container_core::traits::{ErrorCode, ErrorDetail, TraitError};
+        let got = |msg, cause: &TraitError| {
+            let e = unix_impl::audit_unavailable(msg, cause);
+            (e.code(), e.message().to_owned())
+        };
+        for code in [
+            ErrorCode::Internal,
+            ErrorCode::Unavailable,
+            ErrorCode::Timeout,
+        ] {
+            let plain = TraitError::new(code, "not shown");
+            assert_eq!(
+                got("cannot open audit log", &plain),
+                (CriErrorCode::Internal, "cannot open audit log".to_owned())
+            );
+            let limited = plain.with_detail(ErrorDetail::IsolationForkAgain);
+            assert_eq!(
+                got("cannot open audit log", &limited),
+                (
+                    CriErrorCode::Internal,
+                    "cannot open audit log (primary: isolation_fork_again)".to_owned()
+                )
+            );
+        }
     }
 }

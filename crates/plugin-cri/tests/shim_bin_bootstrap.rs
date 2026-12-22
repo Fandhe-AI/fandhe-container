@@ -25,6 +25,9 @@ const UNIMPL: i32 = 12;
 
 #[path = "support/mini_json.rs"]
 mod mini_json;
+#[cfg(target_os = "linux")]
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 #[path = "support/shim_wire.rs"]
@@ -442,6 +445,80 @@ fn sec4_3663_audit_open_failure_is_fatal_and_logged() {
     let text = std::fs::read_to_string(&log).unwrap();
     assert!(text.contains("cannot open audit log"), "{text}");
     assert_eq!(std::fs::metadata(&log).unwrap().mode() & 0o777, 0o600);
+}
+
+/// SEC-4・REPAIR-4・CRI-5・#5759: 監査の記録先がディレクトリ（プロセス数の上限ではない）なら、`daemon.log` の 1 行に
+/// 副原因は付かない。`start` が containerd へ返す 1 行は固定文言で、理由を含まない。
+#[cfg(target_os = "linux")]
+#[test]
+fn sec4_5759_audit_log_failure_without_primary_keeps_the_message() {
+    let sc = Scratch::new();
+    if std::fs::metadata(&sc.root).unwrap().uid() == 0 {
+        // root の状態ルートは XDG_RUNTIME_DIR に依らず既定の場所になり、隔離できない。
+        return;
+    }
+    let state_root = sc.root.join("fandhe-container");
+    for dir in [&state_root, &state_root.join("@audit.log")] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let out = run(&sc, "auditdir", "start", &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(out.stdout, b"");
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "{\"code\":\"INTERNAL\",\"message\":\"shim daemon exited before becoming ready\"}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sc.sock_dir().join("daemon.log")).unwrap(),
+        "{\"code\":\"INTERNAL\",\"message\":\"cannot open audit log\"}\n"
+    );
+}
+
+/// SEC-4・REPAIR-4・CRI-5・#5759: デーモンがプロセス数の上限で監査の helper を fork できなければ、`daemon.log` の
+/// 1 行の末尾に副原因が付く。`start` ごと上限に当てるとデーモンの起動が先に失敗するため、`start` と同じ渡し方で
+/// listen socket を stdin に付けて serve を直接起動する。
+#[cfg(target_os = "linux")]
+#[test]
+fn sec4_5759_audit_relay_failure_names_the_fork_limit() {
+    use fandhe_container_cri::shim_v2::bootstrap;
+    if nproc_limit::skip_if_exempt("sec4_5759_audit_relay_failure_names_the_fork_limit") {
+        return;
+    }
+    nproc_limit::require_prlimit();
+    let sc = Scratch::new();
+    let args = [
+        "-namespace",
+        "default",
+        "-address",
+        "/run/containerd/containerd.sock",
+        "-id",
+        "forklimit",
+    ];
+    let inv = bootstrap::parse_args(args.map(Into::into)).unwrap();
+    bootstrap::prepare_socket_dir(&sc.sock_dir()).unwrap();
+    let sock = bootstrap::socket_path(&sc.sock_dir(), &inv).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    // `reap::output_within` は stdin を null に固定するため使えず、出力をファイルで受けて期限つきに待つ。
+    let early = sc.root.join("early.out");
+    let early_out = std::fs::File::create(&early).unwrap();
+    // 上限は起動するプログラムだけに掛かる（試験自身の上限は変えない）。
+    let mut cmd = Command::new("prlimit");
+    cmd.args(["--nproc=1:", BIN])
+        .args(args)
+        .env("FANDHE_CONTAINER_SHIM_SOCKET_DIR", sc.sock_dir())
+        .env("XDG_RUNTIME_DIR", &sc.root)
+        .current_dir(&sc.root)
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(listener)))
+        .stdout(early_out.try_clone().unwrap())
+        .stderr(early_out);
+    let status = reap::run_within(&mut cmd, LIMIT).expect("serve must exit within the limit");
+    assert_eq!(std::fs::read_to_string(&early).unwrap(), "");
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(sc.sock_dir().join("daemon.log")).unwrap(),
+        "{\"code\":\"INTERNAL\",\"message\":\"cannot start audit relay (primary: isolation_fork_again)\"}\n"
+    );
 }
 
 /// SEC-4・PLUG-12・#3663: 非 Linux には監査の記録先が無く（`open_audit_sink` は `None`。#2430 の判断待ち）、

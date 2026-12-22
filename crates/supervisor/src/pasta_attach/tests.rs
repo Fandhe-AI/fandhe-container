@@ -842,13 +842,28 @@ fn sec4_5735_audit_failures_have_their_own_bounded_slot() {
     for i in 0..200 {
         b.push(format!("{i}\n"));
     }
+    let first = Some(ErrorDetail::IsolationForkAgain);
     for i in 0..19 {
-        b.push_audit_failure(format!("a{i}\n"));
+        let (code, detail) = match i {
+            16 => (ErrorCode::Internal, first),
+            _ => (ErrorCode::Timeout, None),
+        };
+        b.push_audit_failure(format!("a{i}\n"), Some(code), detail);
     }
     let mut want: Vec<String> = (0..16).map(|i| format!("a{i}\n")).collect();
-    want.push("{\"component\":\"supervisor\",\"event\":\"rejection_audit_record_failed_dropped\",\"count\":3}\n".to_owned());
+    want.push("{\"component\":\"supervisor\",\"event\":\"rejection_audit_record_failed_dropped\",\"code\":\"INTERNAL\",\"primary\":\"isolation_fork_again\",\"count\":3}\n".to_owned());
     assert_eq!(b.take_audit_failures(), want);
     assert_eq!(b.take_audit_failures(), Vec::<String>::new());
+    // 副原因が無ければ `primary` は出ない。
+    for _ in 0..17 {
+        b.push_audit_failure("a\n".to_owned(), Some(ErrorCode::Timeout), None);
+    }
+    assert_eq!(
+        b.take_audit_failures().last().map(String::as_str),
+        Some(
+            "{\"component\":\"supervisor\",\"event\":\"rejection_audit_record_failed_dropped\",\"code\":\"TIMEOUT\",\"count\":1}\n"
+        )
+    );
     assert_eq!(b.take().len(), 64);
 }
 
@@ -876,12 +891,12 @@ fn sec4_repair5_5735_only_audit_failures_are_written_directly() {
     };
     let b = PastaLogBuffer::new();
     b.push("pasta\n".to_owned());
-    b.push_audit_failure("audit\n".to_owned());
+    b.push_audit_failure("audit\n".to_owned(), None, None);
     assert_eq!(written(&b), "audit\n");
 
     b.push("pasta\n".to_owned());
     log_pasta_audit_unavailable(&b, "web1", ErrorCode::Internal);
-    b.push_audit_failure("audit\n".to_owned());
+    b.push_audit_failure("audit\n".to_owned(), None, None);
     assert_eq!(
         written(&b),
         "audit\npasta\n{\"component\":\"supervisor\",\"event\":\"pasta_audit_unavailable\",\"container\":\"web1\",\"code\":\"INTERNAL\"}\n"

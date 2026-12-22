@@ -22,7 +22,7 @@ use fandhe_container_stack::cli::up::{
 };
 
 use super::super::image_unpack::UNPACK_DEADLINE;
-use super::bundle::{bounded_io, write_bundle};
+use super::bundle::{EnvDirGuard, bounded_io, write_bundle};
 use super::error_code_for_exit;
 use super::inline_env::{argv_spec, write_inline_env};
 use super::observe::SharedLedger;
@@ -216,12 +216,13 @@ impl ServiceLauncher for ProductionServiceLauncher {
         // bundle と生成 env ファイルの書き込み・fsync は応答しない状態ルートで無期限に止まりうるため、期限つきの作業
         // スレッドで行う（REPAIR-5）。期限切れの作業は止められないので、その間はプロジェクトのロックを手放さない。
         let (root, prepared) = (self.state_root.clone(), p.clone());
-        let (paths, inline) = bounded_io(BUNDLE_WRITE_TIMEOUT, move || {
+        let (paths, env_guard) = bounded_io(BUNDLE_WRITE_TIMEOUT, move || {
+            // 書く前にガードを持ち、書き込みの失敗と create の終了（成功・失敗・期限切れ）のどれでも env/ を消す（SEC-1）。
+            let env_guard = EnvDirGuard::new(&root, prepared.id.as_str());
             let paths = write_bundle(&root, &prepared)?;
-            // サービスの env は argv に載せず、非公開の一時 env ファイル経由で渡す。create の終了（成功・失敗・期限切れ）で
-            // ガードの Drop が消す（SEC-1・STACK-8）。
-            let inline = write_inline_env(&paths.env_dir, &prepared.spec.env)?;
-            Ok((paths, inline))
+            // サービスの env は argv に載せず、非公開の一時 env ファイル経由で渡す（STACK-8）。
+            write_inline_env(&paths.env_dir, &prepared.spec.env)?;
+            Ok((paths, env_guard))
         })
         .map_err(|e| from_cli(&e))?;
         let ctx = CreateArgvContext {
@@ -239,7 +240,8 @@ impl ServiceLauncher for ProductionServiceLauncher {
             &[]
         };
         let created = self.run_child(pasta, &create, self.create_deadline, Phase::Create);
-        drop(inline);
+        // create は `--env-file` を読み終えており、start は env/ を使わない。
+        drop(env_guard);
         created?;
         // create に成功した時点で台帳へ記録する（以後 observer / health がこのコンテナを読む）。
         self.ledger
@@ -361,9 +363,21 @@ image = "example/db:1"
         result: Result<Vec<String>, (String, u8)>,
         calls: Vec<String>,
         state_root: PathBuf,
+        /// `up` の後に `env/` が残っている bundle。
+        env_left: Vec<PathBuf>,
     }
 
     fn drive(behavior: &str, create_deadline: Duration, pasta: bool) -> Outcome {
+        drive_with(behavior, create_deadline, pasta, |_| {})
+    }
+
+    /// [`drive`] で、各サービスの [`Prepared`] を `customize` してから動かす。
+    fn drive_with(
+        behavior: &str,
+        create_deadline: Duration,
+        pasta: bool,
+        customize: fn(&mut Prepared),
+    ) -> Outcome {
         let s = Scratch::new("drive");
         let state_root = s.0.join("state");
         std::fs::create_dir(&state_root).expect("state");
@@ -372,7 +386,9 @@ image = "example/db:1"
         let ledger: SharedLedger = Rc::new(RefCell::new(Ledger::default()));
         let mut prepared = BTreeMap::new();
         for n in ["web", "db"] {
-            prepared.insert(n.to_owned(), prepared_for(&project, n));
+            let mut p = prepared_for(&project, n);
+            customize(&mut p);
+            prepared.insert(n.to_owned(), p);
         }
         let mut launcher = ProductionServiceLauncher::new(LauncherConfig {
             cli_exe: PathBuf::from("/bin/sh"),
@@ -414,12 +430,18 @@ image = "example/db:1"
             .map(str::to_owned)
             .collect();
         // state_root は Scratch の Drop で消えるため、確認に要る名前だけ返す。
+        let env_left = std::fs::read_dir(state_root.join(".stack/bundles"))
+            .expect("bundles")
+            .map(|e| e.expect("entry").path().join("env"))
+            .filter(|p| p.symlink_metadata().is_ok())
+            .collect();
         let keep = state_root.clone();
         drop(s);
         Outcome {
             result,
             calls,
             state_root: keep,
+            env_left,
         }
     }
 
@@ -478,6 +500,55 @@ image = "example/db:1"
         assert_eq!(o.result, Err(("SERVICE_LAUNCH_FAILED".to_owned(), 7)));
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(o.calls.len(), 1);
+    }
+
+    /// STACK-8・SEC-1: `create` の間は `env/` があり、終わった後（成功・失敗・期限切れ）と `start` の時点では無い。
+    /// `env_files` だけのサービスでも同じ。
+    #[test]
+    fn stack8_sec1_4787_env_dir_is_gone_once_create_ends() {
+        // 呼び出しのたびに、その時点で bundle にある env ファイルを 1 行で記録する。
+        const SEEN: &str = r#"d=$(dirname "$0"); (cd "$d/state/.stack/bundles" && echo "env:" $(ls -d */env/* 2>/dev/null)) >> "$d/calls.log""#;
+        fn files_only(p: &mut Prepared) {
+            p.spec.env_files = vec!["0.env".to_owned()];
+            p.env_files = vec![b"TOKEN=s3cr3t\n".to_vec()];
+        }
+        fn files_and_env(p: &mut Prepared) {
+            files_only(p);
+            p.spec.env = BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+        }
+        let seen = |o: &Outcome| -> Vec<String> {
+            let mut v = o.calls.clone();
+            v.retain(|l| l.starts_with("env:"));
+            v
+        };
+        let long = Duration::from_secs(20);
+
+        let o = drive_with(SEEN, long, false, files_and_env);
+        assert_eq!(o.result, Ok(vec!["db".to_owned(), "web".to_owned()]));
+        assert_eq!(
+            seen(&o),
+            [
+                "env: shop.db/env/0.env shop.db/env/inline.env",
+                "env:",
+                "env: shop.web/env/0.env shop.web/env/inline.env",
+                "env:",
+            ]
+        );
+        assert_eq!(o.env_left, Vec::<PathBuf>::new());
+
+        for (end, deadline, exit) in [
+            ("exit 3", long, 3),
+            ("exec sleep 30", Duration::from_secs(3), 7),
+        ] {
+            let o = drive_with(&format!("{SEEN}\n{end}"), deadline, false, files_only);
+            assert_eq!(
+                o.result,
+                Err(("SERVICE_LAUNCH_FAILED".to_owned(), exit)),
+                "{end}"
+            );
+            assert_eq!(seen(&o), ["env: shop.db/env/0.env"], "{end}");
+            assert_eq!(o.env_left, Vec::<PathBuf>::new(), "{end}");
+        }
     }
 
     /// REPAIR-3: シグナルで終わった子は INTERNAL（終了コード 1）。

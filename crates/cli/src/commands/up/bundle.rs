@@ -14,7 +14,9 @@
 //!   だけで、network は書かない（ネットワークは `--network` で決まる）。
 //! - 既存の扱い: `rootfs/` が残っていれば前回の残骸として `FAILED_PRECONDITION`（`create --unpack` は既存 rootfs を
 //!   `ALREADY_EXISTS` で拒否する。回収手順は `docs/design/stack-up-wiring.md`）。`config.json` と `env/` は作り直す
-//!   （`delete` は bundle ディレクトリを消さないため、前回の `down` の後は残っている）。
+//!   （`delete` は bundle ディレクトリを消さないため、前回の後は `config.json` が残っている）。
+//! - `env/`（資格情報を含みうる）の寿命は `create` の終わりまで。[`EnvDirGuard`] が消し、`up` が SIGKILL されて残った分は
+//!   次の `up` の [`write_bundle`] が消す。
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -158,7 +160,7 @@ pub(super) fn bounded_io<T: Send + 'static>(
     use std::sync::atomic::AtomicBool;
     let done = std::sync::Arc::new(AtomicBool::new(false));
     let done_in = std::sync::Arc::clone(&done);
-    // 完了の印は、戻り値（例: `InlineEnvGuard`）の Drop まで済んでから立てる。期限切れで受け手が居ない戻り値は
+    // 完了の印は、戻り値（例: `EnvDirGuard`）の Drop まで済んでから立てる。期限切れで受け手が居ない戻り値は
     // 作業スレッド側で破棄されるため、その後始末の I/O も「作業」に含める。
     let job = move || Finished {
         value: Some(f()),
@@ -231,17 +233,62 @@ pub(super) fn validate_config(p: &Prepared) -> Result<(), CliError> {
         })
 }
 
-/// `<state_root>/.stack/bundles/<id>/rootfs` が残っているか（何も作らず、symlink を辿らず読むだけ）。
-pub(super) fn rootfs_residue(state_root: &Path, id: &str) -> Result<bool, CliError> {
-    let root = ExtractRoot::open_existing_dir(state_root).map_err(|e| oci_failure(&e))?;
-    let mut dir = root;
+/// `<state_root>/.stack/bundles/<id>` を開く（何も作らず、symlink を辿らない）。無ければ `None`。
+fn open_bundle(state_root: &Path, id: &str) -> Result<Option<ExtractRoot>, CliError> {
+    let mut dir = ExtractRoot::open_existing_dir(state_root).map_err(|e| oci_failure(&e))?;
     for name in [STACK_DIR, BUNDLES_DIR, id] {
         match dir.open_child_dir(name).map_err(|e| oci_failure(&e))? {
             Some(d) => dir = d,
-            None => return Ok(false),
+            None => return Ok(None),
         }
     }
-    dir.child_dir_exists("rootfs").map_err(|e| oci_failure(&e))
+    Ok(Some(dir))
+}
+
+/// `<state_root>/.stack/bundles/<id>/rootfs` が残っているか（何も作らず、symlink を辿らず読むだけ）。
+pub(super) fn rootfs_residue(state_root: &Path, id: &str) -> Result<bool, CliError> {
+    match open_bundle(state_root, id)? {
+        Some(dir) => dir.child_dir_exists("rootfs").map_err(|e| oci_failure(&e)),
+        None => Ok(false),
+    }
+}
+
+/// bundle の `env/` を木ごと消す（不在は成功）。`env/` が symlink ならリンクだけを消し、先には触れない（SEC-1）。
+fn remove_env_dir(state_root: &Path, id: &str) -> Result<(), CliError> {
+    match open_bundle(state_root, id)? {
+        Some(dir) => dir.remove_child_tree(ENV_DIR).map_err(|e| oci_failure(&e)),
+        None => Ok(()),
+    }
+}
+
+/// `env/` の削除に許す時間（REPAIR-5）。
+const ENV_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// bundle の `env/` 全体の持ち主。Drop で消す（STACK-8・SEC-1）。
+///
+/// - 前提: [`ProjectLock`] の保持中に、[`write_bundle`] より前に作る（途中の失敗でも書いた分を消すため）
+/// - 失敗: 握りつぶす。残りは次の `up` の [`write_bundle`] が消す
+#[derive(Debug)]
+pub(super) struct EnvDirGuard {
+    state_root: PathBuf,
+    id: String,
+}
+
+impl EnvDirGuard {
+    pub(super) fn new(state_root: &Path, id: &str) -> Self {
+        Self {
+            state_root: state_root.to_path_buf(),
+            id: id.to_owned(),
+        }
+    }
+}
+
+impl Drop for EnvDirGuard {
+    fn drop(&mut self) {
+        // 応答しない FS で止まりうるため期限つきで行う。期限切れの間は `ProjectLock` が排他を保つ。
+        let (root, id) = (self.state_root.clone(), self.id.clone());
+        let _ = bounded_io(ENV_CLEANUP_TIMEOUT, move || remove_env_dir(&root, &id));
+    }
 }
 
 /// `state_root` 配下に `p` の bundle を用意する。`state_root` は開いた状態ストアの正規パス。
@@ -505,5 +552,63 @@ mod tests {
         std::os::unix::fs::symlink(&outside.0, s2.0.join(".stack")).expect("symlink");
         assert!(ProjectLock::acquire(&s2.0, "shop").is_err());
         assert!(!outside.0.join("up-shop.lock").exists());
+    }
+
+    /// `<state>/.stack/bundles/<id>/env/0.env` を置き、`env/` のパスを返す。
+    fn leftover_env(state: &Path, id: &str) -> PathBuf {
+        let env = state.join(".stack/bundles").join(id).join(ENV_DIR);
+        std::fs::create_dir_all(&env).expect("env");
+        std::fs::write(env.join("0.env"), "K=v\n").expect("0.env");
+        env
+    }
+
+    /// STACK-8・SEC-1: `write_bundle` が途中で失敗しても、先に作ったガードが `env/` を消し、他の ID には触れない。
+    #[test]
+    fn stack8_sec1_4787_guard_removes_env_when_write_bundle_fails() {
+        let s = Scratch::new("guard");
+        let env = leftover_env(&s.0, "shop.web");
+        let other = leftover_env(&s.0, "shop.db");
+        // config.json がディレクトリなら write_bundle は env/ を作り直す前に失敗する。
+        std::fs::create_dir(env.with_file_name("config.json")).expect("config dir");
+        let guard = EnvDirGuard::new(&s.0, "shop.web");
+        let p = prepared(&["/bin/true"], &[], "/", vec![b"K=v\n".to_vec()]);
+        let e = write_bundle(&s.0, &p).expect_err("config.json is a directory");
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+        assert!(env.exists());
+        drop(guard);
+        assert!(!env.exists());
+        assert!(other.join("0.env").exists());
+    }
+
+    /// SEC-1: `env/`（とその中・途中のディレクトリ）が symlink に差し替えられていても、bundle の外は消さない。
+    #[test]
+    fn sec1_4787_env_removal_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let outside = Scratch::new("env-outside");
+        let keep = outside.0.join("0.env");
+        std::fs::write(&keep, "keep").expect("keep");
+
+        // env/ 自体が symlink: リンクだけが消える。
+        let s = Scratch::new("env-link");
+        let env = leftover_env(&s.0, "shop.web");
+        std::fs::remove_dir_all(&env).expect("rm");
+        symlink(&outside.0, &env).expect("symlink");
+        remove_env_dir(&s.0, "shop.web").expect("removed");
+        assert!(env.symlink_metadata().is_err());
+
+        // env/ の中の symlink: リンクだけが消える。
+        let env = leftover_env(&s.0, "shop.web");
+        symlink(&outside.0, env.join("dir")).expect("symlink");
+        drop(EnvDirGuard::new(&s.0, "shop.web"));
+        assert!(!env.exists());
+
+        // 途中の bundle ディレクトリが symlink: 辿らずに拒否する。
+        let target = outside.0.join(ENV_DIR);
+        std::fs::create_dir(&target).expect("outside env");
+        symlink(&outside.0, s.0.join(".stack/bundles/shop.db")).expect("symlink");
+        let e = remove_env_dir(&s.0, "shop.db").expect_err("refused");
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+        assert!(target.exists());
+        assert_eq!(std::fs::read_to_string(&keep).expect("kept"), "keep");
     }
 }

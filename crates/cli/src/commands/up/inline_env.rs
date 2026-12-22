@@ -2,14 +2,13 @@
 //!
 //! `Service.env` の値には資格情報が入りうる。`--env KEY=VALUE` で渡すと `/proc/<pid>/cmdline` から別 UID にも読めるため、
 //! bundle の `env/` 配下（0700）へ 0600・`O_CREAT|O_EXCL|O_NOFOLLOW` で書いた一時ファイルを `--env-file` で渡す。
-//! ファイルは [`InlineEnvGuard`] の Drop（成功・失敗・期限切れ・panic のいずれでも）で消す。
+//! 消すのは `env/` 全体の持ち主 `bundle::EnvDirGuard`（`create` の成功・失敗・期限切れ・panic のいずれでも）。
 //!
 //! `create` の `--env-file` 解析（`EnvFile::parse`）で表せない値（改行・CR・NUL・先頭が空白 / `#` / BOM のキー等）は
 //! [`render_inline_env`] が `INVALID_ARGUMENT` にする（事前検査と書き出しの双方で同じ関数を使う）。
 //! 優先順位は `ベース < env ファイル（指定順）< -e` なので、生成ファイルは `env_files` の末尾に置き、`env` が勝つ意味を保つ。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use fandhe_container_core::traits::ErrorCode;
 use fandhe_container_oci::layer::extract::ExtractRoot;
@@ -18,9 +17,6 @@ use fandhe_container_supervisor::container_options::env::EnvFile;
 
 use super::bundle::write_private;
 use crate::error::CliError;
-
-/// 生成ファイルの削除に許す時間（REPAIR-5）。
-const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 生成する env ファイルの名前（bundle の `env/` 直下。利用者の `<n>.env` の複製とは重ならない）。
 pub(super) const INLINE_ENV_NAME: &str = "inline.env";
@@ -62,42 +58,20 @@ pub(super) fn argv_spec(spec: &Service) -> Service {
     s
 }
 
-/// 生成した env ファイルの所有者。Drop で消す。
-#[derive(Debug)]
-pub(super) struct InlineEnvGuard {
-    env_dir: PathBuf,
-}
-
-impl Drop for InlineEnvGuard {
-    fn drop(&mut self) {
-        // 削除も応答しない FS で止まりうるため期限つきで行う（失敗は握りつぶす。残りはロック保持でプロセス終了まで排他される）。
-        let dir = self.env_dir.clone();
-        let _ = super::bundle::bounded_io(CLEANUP_TIMEOUT, move || {
-            if let Ok(root) = ExtractRoot::open_existing_dir(&dir) {
-                let _ = root.unlink_child_file(INLINE_ENV_NAME);
-            }
-            Ok(())
-        });
-    }
-}
-
-/// `env_dir` に生成ファイルを書く。`env` が空なら何も作らず `None`。
+/// `env_dir` に生成ファイルを書く。`env` が空なら何も作らない。
+///
+/// 書きかけを含めて後始末はしない。呼び出し側が先に `bundle::EnvDirGuard` を持つこと（SEC-1）。
 pub(super) fn write_inline_env(
     env_dir: &std::path::Path,
     env: &BTreeMap<String, String>,
-) -> Result<Option<InlineEnvGuard>, CliError> {
+) -> Result<(), CliError> {
     if env.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
     let body = render_inline_env(env)?;
-    let internal = || CliError::new(ErrorCode::Internal, "failed to prepare the service bundle");
-    let root = ExtractRoot::open_existing_dir(env_dir).map_err(|_| internal())?;
-    // 書き込み中に失敗しても残さないよう、作成の前にガードを持つ（不在の unlink は成功）。
-    let guard = InlineEnvGuard {
-        env_dir: env_dir.to_path_buf(),
-    };
-    write_private(&root, INLINE_ENV_NAME, body.as_bytes())?;
-    Ok(Some(guard))
+    let root = ExtractRoot::open_existing_dir(env_dir)
+        .map_err(|_| CliError::new(ErrorCode::Internal, "failed to prepare the service bundle"))?;
+    write_private(&root, INLINE_ENV_NAME, body.as_bytes())
 }
 
 #[cfg(test)]
@@ -196,27 +170,22 @@ mod tests {
 
     /// SEC-1: 0600 で作り、Drop で消える。既存があれば排他作成で失敗する。
     #[test]
-    fn sec1_inline_env_file_is_private_and_removed_on_drop() {
+    fn sec1_inline_env_file_is_private_and_exclusive() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("fc-inline-env-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         let e = env(&[("K", "v")]);
-        let g = write_inline_env(&dir, &e).expect("write").expect("some");
+        write_inline_env(&dir, &e).expect("write");
         let p = dir.join(INLINE_ENV_NAME);
         let mode = std::fs::metadata(&p).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(std::fs::read_to_string(&p).expect("read"), "K=v\n");
         assert!(write_inline_env(&dir, &e).is_err(), "O_EXCL");
-        drop(g);
-        // 2 回目の失敗側のガードも既に Drop 済みなので、ファイルは残らない。
-        assert!(!p.exists());
-        assert!(
-            write_inline_env(&dir, &BTreeMap::new())
-                .expect("empty")
-                .is_none()
-        );
+        std::fs::remove_file(&p).expect("remove");
+        write_inline_env(&dir, &BTreeMap::new()).expect("empty");
+        assert!(!p.exists(), "an empty env writes nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

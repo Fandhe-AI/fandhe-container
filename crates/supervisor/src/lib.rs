@@ -123,6 +123,11 @@ mod scratch_root;
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 
+// `RLIMIT_NPROC` の上限に達した状態を root なしで作る共有部品（REPAIR-4・REPAIR-12）。Linux の試験ビルドだけで取り込む。
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../core/tests/support/nproc_limit.rs"]
+mod nproc_limit;
+
 // pid と連番だけの名前の一時ディレクトリを残骸に強くする共有部品（oci の結合試験の補助を取り込む。
 // REPAIR-12・#3435）。試験専用で製品・rlib に影響しない。
 #[cfg(test)]

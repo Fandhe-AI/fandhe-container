@@ -1,7 +1,7 @@
 //! 期限つきの pipe 読み取り（Linux 限定。REPAIR-5・#4733）。
 //!
-//! `exec.rs` の `collect_worker_result`（worker の結果 1 行）と `netns_holder.rs` の `drain_stderr`
-//! （回収済み holder の stderr）が使う。書き込み端の複製を持つ並行 spawn の子が残っても、読み取りが
+//! `exec.rs` の `collect_worker_result`（worker の結果 1 行）・`netns_holder.rs` の `drain_stderr`
+//! （回収済み holder の stderr）・`start_client.rs` の `receive_report`（起動結果の 1 行）が使う。書き込み端の複製を持つ並行 spawn の子が残っても、読み取りが
 //! 期限で戻るようにする。`poll(2)` を `timeout = 0` で見て読める（データか HUP 系）ときだけ `read` するので
 //! `read` はブロックせず、`unsafe` を足さない（`sys::poll_revents_now`）。
 
@@ -29,7 +29,7 @@ pub(crate) enum ReadStop {
 /// `max` まで直ちに回収する（`max` で頭打ち・`read` は `poll` の後でブロックしないので有限時間で終わる）。読めるものが
 /// 無いときだけ `until` まで待ち、過ぎたら `TimedOut`（それまでに読めた分を保持）を返す。`EINTR` の再試行も期限で打ち切る。
 /// `stop_at_newline = true` は塊（最大 512 バイト）で読み、`\n` までを（`\n` を含めて）返す。塊の `\n` より後ろは
-/// 読み越して **捨てる**（回収済みの worker の pipe を 1 回だけ読む用途のため無害）。`false` は塊で読み、`\n` を特別扱いしない。
+/// 読み越して **捨てる**（結果の 1 行だけが書かれる pipe を 1 回だけ読む用途のため無害）。`false` は塊で読み、`\n` を特別扱いしない。
 ///
 /// 契約: `r` の `Read` は、`poll` する fd（`AsFd`）そのものを読む単独の読み手であること。読み端を複製して別に
 /// 読む者がいる・並行に読む者がいる・`Read` が `poll` した fd 以外の入力を待つ実装だと、`poll` が読めると

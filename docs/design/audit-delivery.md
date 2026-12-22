@@ -167,6 +167,8 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 - 報告は `PIPE_BUF` 以下なので、全部届くか 1 バイトも届かないかのどちらか。満杯・開き直せない・期限を超えた前の書き込みが残っているときは、書かずに失敗とする（呼び出し元からは従来どおり報告なしの終了に見える）
 - 順序は変わらない。報告を試みた後に、遅延バッファの flush が上の表の行を書く
 
+報告を読む側（CLI・plugin-cri の `start_client`）はスレッドを作らず、呼び出し元のスレッドが `poll` で期限つきに読む（#5740・REPAIR-5）。両方が上限に達していても、報告の理由がそのまま呼び出し元へ届く（照合は `supervisor_bin` の `repair4_5740_report_reaches_the_caller_when_both_are_at_the_limit`）。
+
 残余（#4930）:
 
 - supervisor のログの FS が止まると、入口スレッドの直接の書き込みは戻らない（報告を試みた後なので、呼び出し元は結果を受け取れる）。成功した start でも、専用スレッドを作れず `rejection_audit_record_failed` があるときは同じで、コンテナは動いたまま監視に入れない
@@ -176,7 +178,6 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 - リレーの応答が期限に間に合わなければ、親は `Timeout` だけを知り、副原因は付かない
 - exec の親の seccomp の応答者（`ExecResponder`）は記録先がリレーではなく `FileAuditSink` で、副原因を件数に分けない（読み手の plugin-cri の診断が `primary` の欄を受けないため。[#5733](https://github.com/Fandhe-AI/fandhe-container/issues/5733)）
 - 起動の前の確かめ（`probe()`）の失敗は、副原因をログに残さない（[#5732](https://github.com/Fandhe-AI/fandhe-container/issues/5732)）
-- 呼び出し元（CLI・plugin-cri）も上限に達していると、報告を読むスレッドを作れず、届いた報告を受け取れない（コードの読み。未確認。[#5740](https://github.com/Fandhe-AI/fandhe-container/issues/5740)）
 
 ## 8. 配線状況の一覧（マウント検証/API 層など）
 

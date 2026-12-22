@@ -31,11 +31,10 @@
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::logging::LateWriteGuard;
 use crate::state_store::{FileStateStore, StateRoot};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::sys;
@@ -89,11 +88,11 @@ pub const RECORD_WAIT_LIMIT: Duration = PRIMARY_WRITE_TIMEOUT
 
 type FallbackFactory = Arc<dyn Fn() -> Box<dyn AuditFallback> + Send + Sync>;
 /// 失敗通知器。第 2 引数は絶対期限（`record_until` 経由のとき `Some`。通知の全段階がこれを超えない）。
-type FailureNotifier = Arc<dyn Fn(&AuditWriteFailure, Option<Instant>) + Send + Sync>;
+type FailureNotifier = Arc<dyn Fn(&AuditWriteFailure, Option<Instant>) -> Notice + Send + Sync>;
 /// 主経路の 1 回分の書き込み（パスを開いて 1 件追記）。隔離した子の中で実行される。
 type PrimaryStep = Arc<dyn Fn(&Path, &AuditRecord) -> Result<(), AuditWriteError> + Send + Sync>;
 /// 通知の出力先の生成関数（隔離した子の中で呼ぶ）。返す writer は生存中ずっと出力先の排他を握る
-/// （stderr はそのロック。[`LateWriteGuard`] の前提）。
+/// （stderr はそのロック。[`thread_line_emitter`] の前提）。
 type NotifyOut = Arc<dyn Fn() -> Box<dyn Write> + Send + Sync>;
 
 /// 未回収の子（SIGKILL 後も回収できなかった D 状態等）を保持する上限。到達したら新規 fork を避ける。
@@ -616,6 +615,77 @@ fn notify_retry(run: Isolated) -> NotifyRetry {
     }
 }
 
+/// 通知 1 行を出した結果（SEC-4・REPAIR-4）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Notice {
+    /// 出せた。または書き始めた後に詰まり、出せたか分からない（出し直すと二重になり得るので任せない）。
+    Settled,
+    /// 出せていない。`after_fragment` は、出力先に改行で閉じていない断片が残っているか。
+    Undelivered { line: Vec<u8>, after_fragment: bool },
+}
+
+/// [`UndeliveredNotices`] が保持する行数の上限。
+const MAX_UNDELIVERED_LINES: usize = 64;
+/// [`UndeliveredNotices`] が保持するバイト数の上限。
+const MAX_UNDELIVERED_BYTES: usize = 64 * 1024;
+
+/// [`FileAuditSink`] が stderr へ出せなかった失敗通知の置き場（SEC-4・REPAIR-4・REPAIR-5）。
+///
+/// - 使い方: [`FileAuditSink::with_undelivered_notices`] に渡し、記録の後に [`take`](Self::take) した行を
+///   呼び出し側が出す。clone は同じ置き場を共有する
+/// - 積む側はメモリへ足すだけで待たない。上限（64 行・64 KiB）を超えた行は捨てる
+/// - 書き始めた後に詰まった行は、二重に出さないため入らない
+#[derive(Debug, Clone, Default)]
+pub struct UndeliveredNotices(Arc<Mutex<Undelivered>>);
+
+#[derive(Debug, Default)]
+struct Undelivered {
+    bytes: Vec<u8>,
+    lines: usize,
+    after_fragment: bool,
+}
+
+impl UndeliveredNotices {
+    /// 溜まった行（JSON Lines。各行は LF 終端）を取り出して空にする。無ければ空を返す。
+    ///
+    /// 出力先に途中までの断片が残っているときは先頭に LF を 1 つ付ける。呼び出し側は順序を変えずに続けて書く。
+    pub fn take(&self) -> Vec<u8> {
+        let kept = std::mem::take(&mut *self.lock());
+        if kept.after_fragment && !kept.bytes.is_empty() {
+            return separated(&kept.bytes);
+        }
+        kept.bytes
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Undelivered> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&self, line: &[u8], after_fragment: bool) {
+        let mut kept = self.lock();
+        kept.after_fragment |= after_fragment;
+        if kept.lines < MAX_UNDELIVERED_LINES
+            && kept.bytes.len().saturating_add(line.len()) <= MAX_UNDELIVERED_BYTES
+        {
+            kept.bytes.extend_from_slice(line);
+            kept.lines += 1;
+        }
+    }
+
+    /// 出力先に断片が残っているか。残っている間は、次の行を直に出すと断片と連結する。
+    fn after_fragment(&self) -> bool {
+        self.lock().after_fragment
+    }
+}
+
+/// 断片と連結しないよう、先頭に LF を付けた複製を返す（REPAIR-4）。
+fn separated(line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len().saturating_add(1));
+    out.push(b'\n');
+    out.extend_from_slice(line);
+    out
+}
+
 /// 通知を子プロセスで出す通知器を作る。子で出せたと確認できなければ短命スレッドで出し直す（[`notify_retry`]）。
 ///
 /// 子での出力は、出力先の生成・書き込みをすべて子の中で行うため、出力先が詰まっても親にスレッドは残らない。
@@ -629,13 +699,16 @@ fn isolated_notifier(out: NotifyOut, wait: Duration) -> FailureNotifier {
         thread_line_emitter(move || out(), NOTIFY_QUEUE_CAP, wait)
     };
     Arc::new(move |failure, hard| {
-        if hard.is_some_and(|h| Instant::now() >= h) {
-            // 期限が尽きていれば開始しない（通知は欠ける。呼び出し側は Timeout を返す。REPAIR-5）。
-            return;
-        }
         let mut line = Vec::new();
         if failure.write_json_line(&mut line).is_err() {
-            return;
+            return Notice::Settled;
+        }
+        if hard.is_some_and(|h| Instant::now() >= h) {
+            // 期限が尽きていれば開始しない（呼び出し側は Timeout を返す。REPAIR-5）。
+            return Notice::Undelivered {
+                line,
+                after_fragment: false,
+            };
         }
         let run = run_isolated_until(wait, hard, |mark_started| {
             let mut sink = out();
@@ -646,14 +719,9 @@ fn isolated_notifier(out: NotifyOut, wait: Duration) -> FailureNotifier {
             }
         });
         match notify_retry(run) {
-            NotifyRetry::Skip => {}
-            NotifyRetry::Line => threaded(line, hard),
-            NotifyRetry::AfterNewline => {
-                let mut separated = Vec::with_capacity(line.len().saturating_add(1));
-                separated.push(b'\n');
-                separated.extend_from_slice(&line);
-                threaded(separated, hard);
-            }
+            NotifyRetry::Skip => Notice::Settled,
+            NotifyRetry::Line => threaded(line, false, hard),
+            NotifyRetry::AfterNewline => threaded(line, true, hard),
         }
     })
 }
@@ -663,8 +731,46 @@ fn locked_stderr() -> Box<dyn Write> {
     Box::new(std::io::stderr().lock())
 }
 
-/// 符号化済みの通知（1 行分のバイト列）を出す関数。
-type LineEmitter = Arc<dyn Fn(Vec<u8>, Option<Instant>) + Send + Sync>;
+/// 符号化済みの通知（1 行分のバイト列）を出す関数。第 2 引数は、出力先に断片が残っているか（LF を先に書く）。
+type LineEmitter = Arc<dyn Fn(Vec<u8>, bool, Option<Instant>) -> Notice + Send + Sync>;
+
+/// 未完了スレッドの枠 1 つ。スレッドが panic しても、起動できなくても、drop で必ず返す。
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 書けたバイト数を数える書き手。
+struct Counted<W> {
+    out: W,
+    written: Arc<AtomicUsize>,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.out.write(buf)?;
+        self.written.fetch_add(n, Ordering::AcqRel);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// `written` バイトで失敗した後、出力先に断片が残っているか。`led_by_newline` なら最初の 1 バイトは区切りの LF。
+fn leaves_fragment(led_by_newline: bool, written: usize) -> bool {
+    match (led_by_newline, written) {
+        // 前からあった断片がそのまま残る。
+        (true, 0) => true,
+        // 区切りの LF だけ書けた。本体は出ておらず、断片は閉じた。
+        (true, 1) | (false, 0) => false,
+        _ => true,
+    }
+}
 
 /// 呼び出しプロセスの現在のスレッド数（Linux は `/proc/self/status`、macOS は `proc_pidinfo`。Windows は数えない）。
 fn current_threads() -> Option<u64> {
@@ -699,10 +805,10 @@ fn wait_thread_released(baseline: Option<u64>, hard: Option<Instant>) {
 /// 出力先を生成する関数から、非同期・有限待ちの短命スレッドで 1 行を出す関数を作る（子で出せたと確認できな
 /// かった通知の出し直し。[`isolated_notifier`] が [`notify_retry`] の条件で呼ぶ。単一スレッドのプロセスでも使う）。
 ///
-/// 生成時にはスレッドを起動しない（遅延起動）。未完了スレッドが `cap` 件に達していれば通知を捨てる。完了を
+/// 生成時にはスレッドを起動しない（遅延起動）。未完了スレッドが `cap` 件に達していれば出さない。完了を
 /// `wait` 以内に確認できたら join し、スレッド数が戻るのを待つ（[`wait_thread_released`]）。
-/// - 時間切れ: スレッドを切り離し、取り残しの印（[`LateWriteGuard`]）を立てる。CLI の最終のエラー行（ERR-1）
-///   より後に通知は出ない（隙間が無い理由と前提は [`LateWriteGuard`]）。取り残した 1 行は欠ける（拒否は覆らない）
+/// - 時間切れ: スレッドを切り離す。書く権利（`claimed`）は、出力先の排他を握ったスレッドと待つ側の先着 1 者だけが
+///   取るので、取り残した行が CLI の最終のエラー行（ERR-1）より後に出ることも、二重に出ることも無い
 /// - 限界: 出力先が詰まり続けるとそのスレッドは残る（以後の fork は拒否される。fail-closed）
 fn thread_line_emitter(
     make: impl Fn() -> Box<dyn Write> + Send + Sync + 'static,
@@ -711,46 +817,63 @@ fn thread_line_emitter(
 ) -> LineEmitter {
     let make = Arc::new(make);
     let in_flight = Arc::new(AtomicUsize::new(0));
-    Arc::new(move |line: Vec<u8>, hard: Option<Instant>| {
-        // 期限が尽きていれば開始しない（REPAIR-5）。
-        if hard.is_some_and(|h| Instant::now() >= h) {
-            return;
+    Arc::new(move |line, after_fragment, hard| {
+        // 満杯なら待たずに諦める。期限が尽きていれば開始しない（REPAIR-5）。
+        let full = in_flight.fetch_add(1, Ordering::AcqRel) >= cap;
+        let slot = Slot(Arc::clone(&in_flight));
+        if full || hard.is_some_and(|h| Instant::now() >= h) {
+            return Notice::Undelivered {
+                line,
+                after_fragment,
+            };
         }
-        // 満杯なら待たずに捨てる。
-        if in_flight.fetch_add(1, Ordering::AcqRel) >= cap {
-            in_flight.fetch_sub(1, Ordering::AcqRel);
-            return;
-        }
-        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        let bytes = if after_fragment {
+            separated(&line)
+        } else {
+            line.clone()
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<bool>(1);
         let make = Arc::clone(&make);
-        let counter = Arc::clone(&in_flight);
-        let abandoned = LateWriteGuard::new();
-        let seen = abandoned.clone();
+        let claimed = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicUsize::new(0));
+        let (claim, count) = (Arc::clone(&claimed), Arc::clone(&written));
         let baseline = current_threads();
         let spawned = std::thread::Builder::new()
             .name("audit-notify".into())
             .spawn(move || {
-                // 書き込み失敗は握りつぶす（拒否経路を止めない）。
-                let _ = seen.write_locked(make(), &line);
-                counter.fetch_sub(1, Ordering::AcqRel);
-                let _ = ack_tx.try_send(());
+                let done = {
+                    let _slot = slot;
+                    let mut out = Counted {
+                        out: make(),
+                        written: count,
+                    };
+                    !claim.swap(true, Ordering::AcqRel)
+                        && out.write_all(&bytes).and_then(|()| out.flush()).is_ok()
+                };
+                let _ = ack_tx.try_send(done);
             });
-        match spawned {
-            Ok(handle) => {
-                // 完了を確認できたら join してスレッドを確実に消す。時間切れなら切り離す。
-                let wait = hard.map_or(wait, |h| {
-                    wait.min(h.saturating_duration_since(Instant::now()))
-                });
-                if ack_rx.recv_timeout(wait).is_ok() {
-                    let _ = handle.join();
-                    wait_thread_released(baseline, hard);
-                } else {
-                    abandoned.abandon();
+        if let Ok(handle) = spawned {
+            let wait = hard.map_or(wait, |h| {
+                wait.min(h.saturating_duration_since(Instant::now()))
+            });
+            let ack = ack_rx.recv_timeout(wait);
+            if ack == Err(mpsc::RecvTimeoutError::Timeout) {
+                // 先に取れれば、スレッドは以後も書かない。取れなければ書き込み中で、出せたか分からない。
+                if claimed.swap(true, Ordering::AcqRel) {
+                    return Notice::Settled;
+                }
+            } else {
+                // 完了を確認できたら（panic を含む）join してスレッドを確実に消す。
+                let _ = handle.join();
+                wait_thread_released(baseline, hard);
+                if ack == Ok(true) {
+                    return Notice::Settled;
                 }
             }
-            Err(_) => {
-                in_flight.fetch_sub(1, Ordering::AcqRel);
-            }
+        }
+        Notice::Undelivered {
+            line,
+            after_fragment: leaves_fragment(after_fragment, written.load(Ordering::Acquire)),
         }
     })
 }
@@ -765,9 +888,8 @@ fn notifier_to(
     let emit = thread_line_emitter(make, cap, wait);
     Arc::new(move |failure, hard| {
         let mut line = Vec::new();
-        if failure.write_json_line(&mut line).is_ok() {
-            emit(line, hard);
-        }
+        failure.write_json_line(&mut line).unwrap();
+        emit(line, false, hard)
     })
 }
 
@@ -786,12 +908,15 @@ fn notifier_to(
 /// - 両経路失敗時は固定スキーマの 1 行（`AuditWriteFailure::write_json_line`）を **本 sink が 1 回だけ** stderr へ出し、`INTERNAL`
 ///   を返す（出し方は `isolated_notifier`・`notify_retry`）。`AuditDelivery::SinkFailed` はこの行を再構成できないため、
 ///   呼び出し側は二重に出さない。拒否の判定は覆らない（fail-closed）
+/// - この行を出せなかったとき（`RLIMIT_NPROC` 到達・期限切れ等）は、[`Self::with_undelivered_notices`] の置き場が
+///   あればそこへ積む。無ければ行は欠ける
 pub struct FileAuditSink {
     path: PathBuf,
     primary: PrimaryStep,
     isolation: Isolation,
     fallback: FallbackFactory,
     notify: FailureNotifier,
+    undelivered: Option<UndeliveredNotices>,
 }
 
 impl FileAuditSink {
@@ -808,6 +933,7 @@ impl FileAuditSink {
             },
             fallback: production_fallback(),
             notify: isolated_notifier(Arc::new(locked_stderr), NOTIFY_WAIT),
+            undelivered: None,
         }
     }
 
@@ -845,6 +971,7 @@ impl FileAuditSink {
             },
             fallback,
             notify: isolated_notifier(notify_out, notify_wait),
+            undelivered: None,
         }
     }
 
@@ -925,17 +1052,44 @@ impl FileAuditSink {
 
     /// テスト用: 主経路パス・代替経路・通知先を差し込む（呼び出しスレッドで直接実行）。
     #[cfg(test)]
-    pub(crate) fn with_parts(
-        path: PathBuf,
-        fallback: FallbackFactory,
-        notify: FailureNotifier,
-    ) -> Self {
+    fn with_parts(path: PathBuf, fallback: FallbackFactory, notify: FailureNotifier) -> Self {
         Self {
             path,
             primary: Arc::new(default_primary_step),
             isolation: Isolation::InProcess,
             fallback,
             notify,
+            undelivered: None,
+        }
+    }
+
+    /// stderr へ出せなかった失敗通知を `notices` に積むようにする（SEC-4・REPAIR-4）。
+    ///
+    /// 渡した側が [`UndeliveredNotices::take`] で取り出して出す責任を持つ。`fork` した子の中の記録は、親の
+    /// 置き場には届かない。
+    #[must_use]
+    pub fn with_undelivered_notices(mut self, notices: &UndeliveredNotices) -> Self {
+        self.undelivered = Some(notices.clone());
+        self
+    }
+
+    /// 両経路の失敗を 1 行で通知し、出せなければ置き場へ積む。
+    fn notify_failure(&self, failure: &AuditWriteFailure, hard: Option<Instant>) {
+        let Some(kept) = &self.undelivered else {
+            (self.notify)(failure, hard);
+            return;
+        };
+        if kept.after_fragment() {
+            let mut line = Vec::new();
+            if failure.write_json_line(&mut line).is_ok() {
+                kept.push(&line, true);
+            }
+        } else if let Notice::Undelivered {
+            line,
+            after_fragment,
+        } = (self.notify)(failure, hard)
+        {
+            kept.push(&line, after_fragment);
         }
     }
 
@@ -1019,7 +1173,7 @@ impl FileAuditSink {
             Ok(()) => return Ok(()),
             Err(fb) => AuditWriteFailure::new(primary, fb),
         };
-        (self.notify)(&failure, None);
+        self.notify_failure(&failure, None);
         Err(failure)
     }
 }
@@ -1031,7 +1185,9 @@ impl AuditSink for FileAuditSink {
     }
 
     /// 全段階(主経路の子の待ちと kill 後の回収待ち・代替経路の ACK 待ち・失敗通知)に同じ絶対期限を通す
-    /// (REPAIR-5・SEC-4)。残り時間が無い段階は開始せず `Timeout` を返す。
+    /// (REPAIR-5・SEC-4)。残り時間が無い段階は開始せず `Timeout` を返す。主経路の失敗で期限が尽きたときは
+    /// 代替経路を試さず、置き場へ積む行の `fallback` を `kernel_audit_timeout`・`TIMEOUT` にする(入口で既に
+    /// 期限切れなら主経路も試しておらず、行も積まない)。
     ///
     /// 回収待ちが期限を超える子は待たずに追跡へ回す(未回収として数え、後続の呼び出しで回収する)。
     /// 戻りは期限 + ポーリング間隔・スケジューリングの端数以内(代替経路の送信 `send` は非ブロッキング前提)。
@@ -1053,15 +1209,19 @@ impl AuditSink for FileAuditSink {
             Err(primary) => primary,
         };
         if Instant::now() >= deadline {
-            return Err(timed_out(Some(primary.kind())));
+            // 代替経路は試していない。行の `fallback` は期限切れ（`kernel_audit_timeout`）で表す。
+            let untried = AuditWriteError::new(AuditWriteErrorKind::KernelAuditTimeout);
+            let failure = AuditWriteFailure::new(primary, untried);
+            self.notify_failure(&failure, Some(deadline));
+            return Err(timed_out(Some(failure.primary().kind())));
         }
         let mut fallback = (self.fallback)();
         let failure = match fallback.record_fallback_until(record, &primary, deadline) {
             Ok(()) => return Ok(()),
             Err(fb) => AuditWriteFailure::new(primary, fb),
         };
-        // 代替経路の待ちで期限が尽きていれば、通知は開始せず Timeout を返す(通知は欠ける)。
-        (self.notify)(&failure, Some(deadline));
+        // 代替経路の待ちで期限が尽きていれば、通知は開始せず(置き場があれば積み)Timeout を返す。
+        self.notify_failure(&failure, Some(deadline));
         if Instant::now() >= deadline {
             return Err(timed_out(Some(failure.primary().kind())));
         }
@@ -1133,7 +1293,7 @@ mod tests {
             // 直接の親は group/other 書き込み不可でなければ拒否される（umask に依らず 0700 にする）。
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let noop: FailureNotifier = Arc::new(|_, _| {});
+        let noop: FailureNotifier = Arc::new(|_, _| Notice::Settled);
         let fb: FallbackFactory = Arc::new(|| Box::new(NoAuditFallback));
         let bad = FileAuditSink::with_parts(dir.join("dirlog"), Arc::clone(&fb), Arc::clone(&noop));
         assert_eq!(
@@ -1203,6 +1363,7 @@ mod tests {
             Arc::new(move |f, _| {
                 let mut g = n.lock().unwrap();
                 f.write_json_line(&mut *g).unwrap();
+                Notice::Settled
             }),
         );
         (sink, calls, notes)
@@ -1259,7 +1420,10 @@ mod tests {
         let sink = FileAuditSink::with_parts(
             missing_path(),
             production_fallback(),
-            Arc::new(move |f, _| f.write_json_line(&mut *n.lock().unwrap()).unwrap()),
+            Arc::new(move |f, _| {
+                f.write_json_line(&mut *n.lock().unwrap()).unwrap();
+                Notice::Settled
+            }),
         );
         let r = record_mount_rejection("denied", None, None, &sink);
         assert_eq!(r.error, "denied");
@@ -1278,7 +1442,7 @@ mod tests {
     #[test]
     fn sec4_task163_both_fail_keeps_rejection() {
         let f: FallbackFactory = Arc::new(|| Box::new(NoAuditFallback));
-        let sink = FileAuditSink::with_parts(missing_path(), f, Arc::new(|_, _| {}));
+        let sink = FileAuditSink::with_parts(missing_path(), f, Arc::new(|_, _| Notice::Settled));
         let r = record_mount_rejection("denied", None, None, &sink);
         assert_eq!(r.error, "denied");
         assert!(matches!(
@@ -1484,13 +1648,221 @@ mod tests {
             Duration::from_millis(20),
         );
         // 門が閉じているので `wait` で必ず時間切れになって戻る。
-        emit(b"notice\n".to_vec(), None);
+        let notice = emit(b"notice\n".to_vec(), false, None);
         out.lock().unwrap().extend_from_slice(b"final\n");
         gate_tx.send(()).unwrap();
         done_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the notify thread did not finish");
         assert_eq!(String::from_utf8_lossy(&out.lock().unwrap()), "final\n");
+        assert_eq!(notice, missing(b"notice\n", false));
+    }
+
+    fn missing(line: &[u8], after_fragment: bool) -> Notice {
+        Notice::Undelivered {
+            line: line.to_vec(),
+            after_fragment,
+        }
+    }
+
+    /// `limit` バイトまで書いてから失敗する出力先。`flush_ok` が偽なら flush も失敗する。
+    struct Limited {
+        out: Arc<Mutex<Vec<u8>>>,
+        limit: usize,
+        flush_ok: bool,
+    }
+
+    impl Write for Limited {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.limit);
+            if n == 0 {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.limit -= n;
+            self.out.lock().unwrap().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.flush_ok {
+                return Ok(());
+            }
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+    }
+
+    /// SEC-4・REPAIR-4・#4929: 書けた量ごとに、出せたか・断片が残ったかを返す。区切りの LF だけなら断片は残らず、
+    /// flush の失敗は出せた扱いにしない。
+    #[test]
+    fn sec4_4929_emitter_reports_undelivered_lines_by_written_bytes() {
+        // (断片の後か, 書ける量, flush の成否, 出力, 結果)
+        let cases: [(bool, usize, bool, &str, Notice); 7] = [
+            (false, 9, true, "ab\n", Notice::Settled),
+            (true, 9, true, "\nab\n", Notice::Settled),
+            (false, 0, true, "", missing(b"ab\n", false)),
+            (false, 1, true, "a", missing(b"ab\n", true)),
+            (true, 0, true, "", missing(b"ab\n", true)),
+            (true, 1, true, "\n", missing(b"ab\n", false)),
+            (false, 9, false, "ab\n", missing(b"ab\n", true)),
+        ];
+        for (after, limit, flush_ok, wrote, expect) in cases {
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let o = Arc::clone(&out);
+            let make = move || -> Box<dyn Write> {
+                Box::new(Limited {
+                    out: Arc::clone(&o),
+                    limit,
+                    flush_ok,
+                })
+            };
+            let emit = thread_line_emitter(make, 1, Duration::from_secs(10));
+            let got = emit(b"ab\n".to_vec(), after, None);
+            let label = format!("after={after} limit={limit} flush_ok={flush_ok}");
+            assert_eq!(got, expect, "{label}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.lock().unwrap()),
+                wrote,
+                "{label}"
+            );
+        }
+    }
+
+    /// REPAIR-5・#4929: 出力先の生成が panic しても枠を返す。上限 1 で繰り返しても、次の行を出せる。
+    #[test]
+    fn repair5_4929_panicking_output_does_not_leak_the_slot() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let make = move || -> Box<dyn Write> {
+            if c.fetch_add(1, Ordering::SeqCst) < 3 {
+                // panic フックを通さず標準エラーを汚さない。
+                std::panic::resume_unwind(Box::new("no output"));
+            }
+            Box::new(std::io::sink())
+        };
+        let emit = thread_line_emitter(make, 1, Duration::from_secs(10));
+        for _ in 0..3 {
+            assert_eq!(emit(b"ab\n".to_vec(), false, None), missing(b"ab\n", false));
+        }
+        assert_eq!(emit(b"ab\n".to_vec(), false, None), Notice::Settled);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    /// REPAIR-5・#4929: 書き始めた後に詰まった行は、二重に出さないため出せていない扱いにしない。枠が満杯・
+    /// 期限切れの行は書き始めていないので返る。
+    #[test]
+    fn repair5_4929_stuck_line_is_settled_and_unstarted_lines_are_returned() {
+        let (hold_tx, hold_rx) = mpsc::channel::<()>();
+        let hold_rx = Arc::new(Mutex::new(hold_rx));
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        struct Started(mpsc::Sender<()>, Stuck);
+        impl Write for Started {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.send(());
+                self.1.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let make = move || -> Box<dyn Write> {
+            Box::new(Started(started_tx.clone(), Stuck(Arc::clone(&hold_rx))))
+        };
+        let emit = thread_line_emitter(make, 1, Duration::from_secs(1));
+        assert_eq!(emit(b"ab\n".to_vec(), false, None), Notice::Settled);
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the line was not started");
+        assert_eq!(emit(b"cd\n".to_vec(), true, None), missing(b"cd\n", true));
+        drop(hold_tx);
+        let emit = thread_line_emitter(|| Box::new(std::io::sink()), 1, Duration::from_secs(1));
+        assert_eq!(
+            emit(b"ef\n".to_vec(), false, Some(Instant::now())),
+            missing(b"ef\n", false)
+        );
+    }
+
+    /// REPAIR-4・REPAIR-5・#4929: 断片があれば先頭に LF を 1 つだけ付け、行数・バイト数の上限を超えた行は捨てる。
+    #[test]
+    fn repair4_4929_undelivered_notices_are_separated_and_bounded() {
+        let kept = UndeliveredNotices::default();
+        kept.push(b"a\n", false);
+        kept.push(b"b\n", true);
+        assert_eq!(kept.take(), b"\na\nb\n");
+        assert!(!kept.after_fragment());
+        assert_eq!(kept.take(), b"");
+
+        for _ in 0..=MAX_UNDELIVERED_LINES {
+            kept.push(b"a\n", false);
+        }
+        assert_eq!(kept.take(), b"a\n".repeat(64));
+        kept.push(&vec![b'x'; MAX_UNDELIVERED_BYTES], false);
+        kept.push(b"a\n", false);
+        assert_eq!(kept.take().len(), 65_536);
+    }
+
+    /// SEC-4・REPAIR-4・#4929: 断片が残った後の失敗は直に出さずに積む（直に出すと断片と連結する）。
+    #[test]
+    fn sec4_4929_lines_after_a_fragment_are_kept_in_order() {
+        let emitted = Arc::new(AtomicUsize::new(0));
+        let e = Arc::clone(&emitted);
+        let notify: FailureNotifier = Arc::new(move |_, _| {
+            e.fetch_add(1, Ordering::SeqCst);
+            missing(b"first\n", true)
+        });
+        let kept = UndeliveredNotices::default();
+        let sink = FileAuditSink::with_parts(
+            missing_path(),
+            Arc::new(|| Box::new(NoAuditFallback)),
+            notify,
+        )
+        .with_undelivered_notices(&kept);
+        sink.record(&sample()).unwrap_err();
+        sink.record(&sample()).unwrap_err();
+        assert_eq!(emitted.load(Ordering::SeqCst), 1);
+        let got = String::from_utf8(kept.take()).unwrap();
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(lines[..2], ["", "first"]);
+        let second: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(second["event"], "audit_write_failure");
+        assert_eq!(lines.len(), 3);
+    }
+
+    /// SEC-4・REPAIR-5・#4929: 主経路の失敗で期限が尽きたら代替経路を試さず、行の `fallback` を期限切れにして積む。
+    #[test]
+    fn sec4_4929_deadline_after_primary_keeps_a_line_without_trying_the_fallback() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let kept = UndeliveredNotices::default();
+        let mut sink = FileAuditSink::with_parts(
+            missing_path(),
+            Arc::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                Box::new(NoAuditFallback)
+            }),
+            isolated_notifier(Arc::new(|| Box::new(std::io::sink())), NOTIFY_WAIT),
+        )
+        .with_undelivered_notices(&kept);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        sink.primary = Arc::new(move |_, _| {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Err(AuditWriteError::new(
+                AuditWriteErrorKind::IsolationForkAgain,
+            ))
+        });
+        let e = sink.record_until(&sample(), deadline).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Timeout);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let line: serde_json::Value = serde_json::from_slice(&kept.take()).unwrap();
+        assert_eq!(
+            line,
+            serde_json::json!({
+                "event": "audit_write_failure",
+                "code": "INTERNAL",
+                "primary": "isolation_fork_again",
+                "primary_code": "UNAVAILABLE",
+                "fallback": "kernel_audit_timeout",
+                "fallback_code": "TIMEOUT",
+            })
+        );
     }
 
     /// SEC-4・REPAIR-4: 期限切れの `Timeout` も、主経路が fork の `EAGAIN` なら message に種別を残す。
@@ -1555,9 +1927,10 @@ mod tests {
             Arc::new(move || Box::new(SlowFallback(c.clone()))),
             Arc::new(move |f, hard| {
                 if hard.is_some_and(|h| Instant::now() >= h) {
-                    return;
+                    return Notice::Settled;
                 }
                 f.write_json_line(&mut *n.lock().unwrap()).unwrap();
+                Notice::Settled
             }),
         );
         sink.primary = Arc::new(|_, _| {

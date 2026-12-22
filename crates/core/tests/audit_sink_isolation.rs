@@ -80,7 +80,7 @@ mod imp {
     };
     use fandhe_container_core::traits::ErrorCode;
     #[cfg(target_os = "linux")]
-    use fandhe_container_core::traits::ErrorDetail;
+    use fandhe_container_core::{audit_log::UndeliveredNotices, traits::ErrorDetail};
 
     type Seen = Arc<Mutex<Vec<AuditWriteErrorKind>>>;
     type Primary = Arc<dyn Fn(&Path, &AuditRecord) -> Result<(), AuditWriteError> + Send + Sync>;
@@ -585,7 +585,7 @@ mod imp {
     /// 子プロセスは起動せず、自プロセスの `RLIMIT_NPROC` の soft だけを 1 に下げる。上限は fork するプロセス自身の値で
     /// 同じ uid のプロセス数と比べるため、本プロセスが居る限り次の fork とスレッドの作成は `EAGAIN` になる。
     /// 記録の直後に元の soft へ戻す（hard は変えないため非特権で戻せる）。上限の間は通知の子もスレッドも作れず
-    /// 通知 1 行は出ない（単体試験で見る）。主経路が成功したら上限が効いていない。
+    /// 通知 1 行は出ず、置き場に残る。主経路が成功したら上限が効いていない。
     /// root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE` による免除なら適用外を明示し、それ以外は失敗にする。
     #[cfg(target_os = "linux")]
     fn fork_again_is_reported_as_isolation_fork_again() {
@@ -595,12 +595,15 @@ mod imp {
             Arc::new(|path, _| std::fs::write(path, b"primary-ran").map_err(|_| unreachable_err()));
         let marker = tmp_marker("fork-again");
         let (sink, seen) = sink(primary, false, Notify::Discard, marker.clone());
+        let kept = UndeliveredNotices::default();
+        let sink = sink.with_undelivered_notices(&kept);
         let old = match FileAuditSink::set_process_soft_limit_for_test(1) {
             Ok(old) => old,
             Err(e) => panic!("lowering RLIMIT_NPROC must succeed: {e}"),
         };
         let e = sink.record(&record());
         let seen_once = seen.lock().unwrap().clone();
+        let notice = kept.take();
         // 構造化した戻り値でも主経路の種別を読める（文言を解析しない。REPAIR-2）。
         let detailed = sink.record_detailed(&record());
         // supervisor が使う期限つきの経路でも、集約コードと種別つきの文言が同じであること（REPAIR-12）。
@@ -624,6 +627,11 @@ mod imp {
             Err(e) => e,
         };
         assert!(!marker.exists(), "the primary must not run");
+        // 子もスレッドも作れず出せなかった通知は、1 行だけ置き場に残る（#4929）。
+        assert_eq!(
+            String::from_utf8(notice).unwrap(),
+            "{\"event\":\"audit_write_failure\",\"code\":\"INTERNAL\",\"primary\":\"isolation_fork_again\",\"primary_code\":\"UNAVAILABLE\",\"fallback\":\"fallback_unavailable\",\"fallback_code\":\"UNIMPLEMENTED\"}\n"
+        );
         let detailed = detailed.unwrap_err();
         let until = until.unwrap_err();
         assert_eq!(

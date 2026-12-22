@@ -29,7 +29,7 @@ use fandhe_container_core::traits::{
 use super::CliExit;
 use super::args::{CreateArgs, GlobalArgs, StartArgs};
 use super::create_options;
-use super::image::{Stage, open_image_store_for_lifecycle, trait_failure};
+use super::image::{Stage, open_image_store_for_lifecycle, record_store_ops, trait_failure};
 use super::image_overlay;
 use super::image_refs::{
     StoreImageRefs, attach_image_root, classify_create_image, legacy_scope, resolve_create_image,
@@ -94,12 +94,18 @@ pub(super) struct PendingImage {
 
 impl PendingImage {
     /// 開いた状態ストアから scope を求めて [`CreateImage`] にする。ストアが状態ルートを示せなければ失敗する。
-    pub(super) fn bind(self, state: &dyn StateStore) -> Result<CreateImage, TraitError> {
+    ///
+    /// 以後のイメージストアの操作は `recorder` へ記録する（REPAIR-4。これより前のタグ解決は載らない。#5776）。
+    pub(super) fn bind(
+        self,
+        state: &dyn StateStore,
+        recorder: &Arc<OpRecorder>,
+    ) -> Result<CreateImage, TraitError> {
         let scope = state_scope(state)?;
         Ok(CreateImage {
             legacy_scope: legacy_scope(self.root_override, &scope),
             scope,
-            store: self.store,
+            store: record_store_ops(self.store, recorder),
             manifest: self.manifest,
             unpack: self.unpack,
             rootfs_overlay: self.rootfs_overlay,
@@ -903,7 +909,10 @@ pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
     .map_err(|e| OciRuntimeError::from_trait_error(LifecycleOp::Create, e))
     .and_then(|(rt, (req, pending, document, named))| {
         // 参照キーの scope は開いた状態ストアから求める（表記ゆれを畳んだ正規パス）。
-        let image = match pending.map(|p| p.bind(rt.store.as_ref())).transpose() {
+        let image = match pending
+            .map(|p| p.bind(rt.store.as_ref(), &rt.recorder))
+            .transpose()
+        {
             Ok(i) => i,
             Err(e) => {
                 record_pre_core_failure(&rt.recorder, "create", started);
@@ -2249,7 +2258,7 @@ mod tests {
                 fandhe_container_oci::image_management::ImageTagChange::Moved { .. }
             ));
             let rt = runtime(&base);
-            let image = pending.bind(rt.store.as_ref()).expect("bind");
+            let image = pending.bind(rt.store.as_ref(), &rt.recorder).expect("bind");
             let req = build_create_request(&CreateArgs {
                 isolation: None,
                 options: CreateOptionArgs::default(),
@@ -2273,6 +2282,36 @@ mod tests {
                 moved,
                 vec![format!("registry.example/lib/app:v1={IMG_DIGEST_2}")]
             );
+        }
+
+        /// REPAIR-4・OCI-1・OCI-7（#4781）: イメージつき create の 1 回が create = (1, 0) と `oci.store.lock` = (4, 0) に載る。
+        ///
+        /// 4 回の内訳: 残骸の回収が確定済みの登録の読み取りと未確定の登録の探索で 2 回、core の create が参照の
+        /// 登録と確定で 2 回。create ゲートは別のファイルのロックで、この件数に入らない。
+        #[test]
+        fn repair4_4781_create_with_image_records_create_and_store_locks() {
+            let base = TmpDir::new("rec-create");
+            let bundle = make_bundle(&base);
+            // 在庫はタグ付けで永続化される（別に開くストアから見えるようにする）。
+            let root = seed_images(&base, &[("registry.example/lib/app:v1", IMG_DIGEST)]);
+            let mut args = image_args(root, IMG_DIGEST);
+            args.bundle = bundle;
+            let (req, pending) = build_create(&test_global(), &args).expect("build");
+            let rt = runtime(&base);
+            let mut image = pending
+                .expect("image")
+                .bind(rt.store.as_ref(), &rt.recorder)
+                .expect("bind");
+            // 字面由来の scope の回収（tmp の表記で有無が変わる）を外して件数を一定にする。
+            image.legacy_scope = None;
+            create_container_with_image_reclaiming(&rt, &image, &req).expect("create");
+            let count = |op: &str| {
+                rt.recorder
+                    .snapshot_op(&OpName::new(op).expect("name"))
+                    .map(|s| (s.success(), s.failure()))
+            };
+            assert_eq!(count("create"), Some((1, 0)));
+            assert_eq!(count("oci.store.lock"), Some((4, 0)));
         }
 
         fn gate_test_image(base: &TmpDir) -> CreateImage {

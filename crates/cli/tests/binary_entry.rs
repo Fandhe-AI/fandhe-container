@@ -544,6 +544,7 @@ mod image_fixture;
 /// OCI-7・OCI-1・CLI-1・#2377: 実バイナリの `create --unpack` が多層イメージを bundle の `rootfs/` へ展開し、
 /// `delete` が rootfs と参照を消す。`--unpack` なしは従来どおり bundle の rootfs が展開済みの前提で、
 /// `--unpack` と既存の rootfs の組は `ALREADY_EXISTS`。
+/// REPAIR-4・#4781: create と delete（`--image-root` の有無の両方）の op ログに `oci.store.lock` が載る。
 #[cfg(target_os = "linux")]
 #[test]
 fn oci7_oci1_2377_create_unpack_through_the_real_entry() {
@@ -615,7 +616,25 @@ fn oci7_oci1_2377_create_unpack_through_the_real_entry() {
     assert!(!b1.join("rootfs/old/gone.txt").exists());
 
     // delete は core 所有の rootfs と参照を消す（記録した --image-root を使う）。
-    let out = run(&["--root", &root_s, "delete", "c1"]);
+    let out = {
+        let log = tmp.0.join("delete-recorded.jsonl");
+        let out = run_env(
+            &["--root", &root_s, "delete", "c1"],
+            &[("FANDHE_CONTAINER_OP_LOG", log.as_os_str())],
+        );
+        // 参照の解除が登録の読み取りと世代つきの解除で lock を 1 回ずつ取る（#4781）。
+        assert_op_log_groups(
+            &log,
+            &[&[
+                ("delete", 1, 0),
+                ("image_ref_lookup", 1, 0),
+                ("image_ref_release", 1, 0),
+                ("image_rootfs_remove", 1, 0),
+                ("oci.store.lock", 2, 0),
+            ]],
+        );
+        out
+    };
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -655,23 +674,59 @@ fn oci7_oci1_2377_create_unpack_through_the_real_entry() {
     );
 
     // --unpack なしは従来どおり（展開済みの rootfs を前提に検証だけ行う）成功する。
-    let out = run(&[
-        "--root",
-        &root_s,
-        "create",
-        "--image-root",
-        &images_s,
-        "--image",
-        &manifest,
-        "--bundle",
-        b2_s,
-        "c3",
-    ]);
+    let log = tmp.0.join("create.jsonl");
+    let out = run_env(
+        &[
+            "--root",
+            &root_s,
+            "create",
+            "--image-root",
+            &images_s,
+            "--image",
+            &manifest,
+            "--bundle",
+            b2_s,
+            "c3",
+        ],
+        &[("FANDHE_CONTAINER_OP_LOG", log.as_os_str())],
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    // lock の 4 回は、残骸の回収（確定済みの読み取り・未確定の探索）と参照の登録・確定（#4781）。
+    assert_op_log_groups(
+        &log,
+        &[&[
+            ("create", 1, 0),
+            ("image_ref_bind", 1, 0),
+            ("image_ref_reclaim", 1, 0),
+            ("image_ref_register", 1, 0),
+            ("oci.store.lock", 4, 0),
+        ]],
+    );
+
+    let log = tmp.0.join("delete-explicit.jsonl");
+    let out = run_env(
+        &["--root", &root_s, "delete", "--image-root", &images_s, "c3"],
+        &[("FANDHE_CONTAINER_OP_LOG", log.as_os_str())],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_op_log_groups(
+        &log,
+        &[&[
+            ("delete", 1, 0),
+            ("image_ref_lookup", 1, 0),
+            ("image_ref_release", 1, 0),
+            ("oci.store.lock", 2, 0),
+        ]],
     );
 }
 
@@ -5182,13 +5237,7 @@ fn net6_net9_cli1_3529_network_rm_refused_while_referenced_then_succeeds() {
 ///
 /// `expected` の各要素は 1 組（`op_stats` 行の列 + 対応するメタ行）。組内は操作名の昇順で、行の形式
 /// （接頭辞・末尾 `}`・`{` が 1 つだけ）は壊れた行を見逃さないよう完全一致で見る（#3558）。
-#[cfg(all(
-    target_os = "linux",
-    all(
-        target_pointer_width = "64",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+#[cfg(target_os = "linux")]
 fn assert_op_log_groups(log: &std::path::Path, expected: &[&[(&str, u32, u32)]]) {
     let text = std::fs::read_to_string(log).expect("read op log");
     assert!(text.ends_with('\n'), "{text:?}");

@@ -44,7 +44,7 @@ use super::args::{DeleteArgs, GlobalArgs, KillArgs, StopArgs};
 use super::create_start::{
     OP_LOG_ENV, export_ops, production_runtime, record_pre_core_failure, require_local_backend,
 };
-use super::image::open_image_store_for_lifecycle;
+use super::image::{open_image_store_for_lifecycle, record_store_ops};
 use super::image_refs::{
     IMAGE_ROOT_ANNOTATION, StoreImageRefs, fail, legacy_scope, ref_key, state_scope,
 };
@@ -391,6 +391,7 @@ pub(super) fn run_delete(global: &GlobalArgs, args: &DeleteArgs) -> CliExit {
         Ok(v) => v,
         Err(e) => return CliExit::Runtime(e),
     };
+    let images = images.map(|s| record_store_ops(s, &rt.recorder));
     // ゲストのスコープが記録されたコンテナだけを設計の順で回収し、他は通常の remover へ転送する（MAC-4・CORE-3）。
     let remover = guest_cgroup_remover();
     let legacy = state_scope(rt.store.as_ref())
@@ -441,6 +442,8 @@ const MSG_RECORDED_IMAGE_ROOT_INVALID: &str = "the recorded image root is invali
 /// 参照の解除結果は `DeleteResponse::image_ref` に載る（失敗は `Kept` で、警告になる）。
 /// 判断で core に入る前に失敗した場合は `delete` の失敗として 1 回記録する（REPAIR-4）。
 /// `started` はその所要時間の起点。
+/// 記録の root を開いたストアの操作は、create と同じ名前（`oci.store.lock` 等）で `recorder` に載せる。`explicit` の
+/// 記録先は呼び出し元が付ける。
 ///
 /// `--image-root` は任意。ストアは core に入る前に開き、開けない・記録と食い違うときは状態を消さずに失敗する。
 /// 記録の root を消したり移したりしたコンテナは、元のパスにストアを戻すか同じパスに空の 0700 ディレクトリを
@@ -448,7 +451,7 @@ const MSG_RECORDED_IMAGE_ROOT_INVALID: &str = "the recorded image root is invali
 /// 記録を持たない古いコンテナや core 到達後に失敗した解除の残りを後追いで回収する。
 pub(super) fn delete_with_recorded_image_root(
     store: &dyn StateStore,
-    recorder: &OpRecorder,
+    recorder: &Arc<OpRecorder>,
     cgroups: &dyn ContainerCgroupRemover,
     explicit: Option<&ImageStore>,
     legacy_scope: Option<&str>,
@@ -470,7 +473,7 @@ pub(super) fn delete_with_recorded_image_root(
         Ok(ReleaseStore::Explicit(i)) => Some(i),
         Ok(ReleaseStore::Open(root)) => match open_image_store_for_lifecycle(&root) {
             Ok(i) if i.root() == root.as_path() => {
-                opened = i;
+                opened = record_store_ops(i, recorder);
                 Some(&opened)
             }
             Ok(_) => {
@@ -2974,6 +2977,25 @@ mod tests {
             assert_eq!(persisted_refs(&base), Vec::<String>::new());
         }
 
+        /// REPAIR-4・OCI-1・OCI-7（#4781）: 記録の root を開く delete が delete = (1, 0) と `oci.store.lock` = (2, 0) に載る。
+        ///
+        /// 2 回の内訳: core の参照の解除が、登録の世代の読み取りと世代つきの解除で 1 回ずつ取る（字面由来の scope なし）。
+        #[test]
+        fn repair4_4781_delete_with_recorded_root_records_store_locks() {
+            let base = TmpDir::new("rec-delete");
+            let rt = runtime_with(store(&base));
+            // create 側のストアは記録器なし（`images_store`）なので、件数は delete の分だけになる。
+            create_image(&base, &rt, images_store(&base, true), "c1").expect("create");
+            delete_recorded(&rt, None, "c1").expect("delete");
+            let count = |op: &str| {
+                rt.recorder
+                    .snapshot_op(&OpName::new(op).expect("name"))
+                    .map(|s| (s.success(), s.failure()))
+            };
+            assert_eq!(count("delete"), Some((1, 0)));
+            assert_eq!(count("oci.store.lock"), Some((2, 0)));
+        }
+
         /// 読み取りだけが Timeout で失敗する状態ストア（ロック競合の模擬）。
         struct GetTimeoutStore(FileStateStore);
 
@@ -3025,7 +3047,7 @@ mod tests {
             let req = build_delete_request(&delete_args("c1", false)).expect("req");
             let err = delete_with_recorded_image_root(
                 &wrapped,
-                &OpRecorder::new(),
+                &Arc::new(OpRecorder::new()),
                 &remover,
                 None,
                 None,

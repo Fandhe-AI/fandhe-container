@@ -36,6 +36,7 @@
 //! - N: 読み取り専用の rootfs で、CDI の mounts と hook が usr-merge の正規化を経て効くこと（GPU-1・GPU-2・GPU-8・#5573）
 //! - O: CUDA ワークロードの試行（分離・CDI・create-symlinks の層 B・計算結果）を、GPU とフックの代役で通すこと（GPU-2・GPU-8・#5573）
 //! - P: overlay の rootfs のコンテナの restart（SUP-3・OCI-2・CORE-1・SEC-1・#5468）
+//! - Q: プロセス数の上限を下げたまま成功を返した start の回収と `Stopped` の記録（SUP-1・SEC-4・REPAIR-5・#5749）
 //!
 //! # 必要環境
 //! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否する。CORE-5）
@@ -207,8 +208,10 @@ mod symlink_coverage_check;
 ))]
 mod linux {
     use std::cell::OnceCell;
-    use std::io::{BufRead as _, Read as _, Write as _};
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+    use std::io::{BufRead as _, Read, Write as _};
+    use std::os::unix::fs::{
+        FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+    };
     use std::path::{Component, Path, PathBuf};
     use std::process::{Child, Command, Output, Stdio};
     use std::sync::Arc;
@@ -786,11 +789,16 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             .count()
     }
 
-    /// supervisor（`systemd-run --scope` は exec で置き換わるため子の pid がそのまま supervisor）に出力先の書き手スレッドが
-    /// `n` 本以上居ることを期限つきで待つ。comm（15 文字）の完全一致で見る（捕捉のスレッド `supervisor-log-stdout` 等は
-    /// comm が `supervisor-log-` になり一致しない。#4946・SUP-7）。
-    fn wait_log_writer_threads(supervisor_pid: u32, n: usize) {
-        let deadline = Instant::now() + PROBE_LIFETIME;
+    /// 出力先の書き手スレッドの comm。捕捉のスレッド `supervisor-log-stdout` 等は `supervisor-log-` になり一致しない
+    /// （#4946・SUP-7）。
+    const LOG_WRITER_COMM: &str = "supervisor-logw";
+    /// 結果の 1 行を書くスレッド `supervisor-write` の comm（15 文字で切れる。#5749）。
+    const REPORT_WRITER_COMM: &str = "supervisor-writ";
+
+    /// supervisor（`systemd-run --scope` は exec で置き換わるため子の pid がそのまま supervisor）に `comm` のスレッドが
+    /// `n` 本以上居ることを `limit` まで待つ。comm（15 文字）の完全一致で見る。
+    fn wait_threads(supervisor_pid: u32, comm: &str, n: usize, limit: Duration) {
+        let deadline = Instant::now() + limit;
         loop {
             let found = std::fs::read_dir(format!("/proc/{supervisor_pid}/task"))
                 .map(|tasks| {
@@ -798,7 +806,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
                         .flatten()
                         .filter(|t| {
                             std::fs::read_to_string(t.path().join("comm"))
-                                .is_ok_and(|c| c.trim_end() == "supervisor-logw")
+                                .is_ok_and(|c| c.trim_end() == comm)
                         })
                         .count()
                 })
@@ -808,7 +816,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             }
             assert!(
                 Instant::now() < deadline,
-                "{found} of {n} log writer threads in supervisor pid {supervisor_pid}"
+                "{found} of {n} {comm} threads in supervisor pid {supervisor_pid} after {limit:?}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1136,6 +1144,11 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         restart: Option<&str>,
         extra: &[&str],
     ) -> Supervisor {
+        spawn_reporting(env, &mut supervisor_command(env, id, restart, extra))
+    }
+
+    /// [`spawn_supervisor_with`] が起動するコマンド（stdin・stdout は未設定）。
+    fn supervisor_command(env: &Env, id: &str, restart: Option<&str>, extra: &[&str]) -> Command {
         let mut cmd = Command::new("systemd-run");
         cmd.args(fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS)
             .arg(BIN)
@@ -1145,31 +1158,43 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         if let Some(policy) = restart {
             cmd.args(["--restart", policy]);
         }
-        cmd.args(extra).stderr(Stdio::inherit());
-        spawn_reporting(env, cmd.arg(id))
+        cmd.args(extra).stderr(Stdio::inherit()).arg(id);
+        cmd
     }
 
     /// 結果の 1 行を stdout に出す `cmd` を起動する（stderr は呼び出し側が決める）。
     fn spawn_reporting(env: &Env, cmd: &mut Command) -> Supervisor {
-        let mut child = cmd
+        let mut sup = spawn_unread(env, cmd.stdout(Stdio::piped()));
+        let stdout = sup.child.stdout.take().expect("piped stdout");
+        sup.report = read_report(stdout, 0);
+        sup
+    }
+
+    /// `cmd` を起動する。結果の行はまだ読まない（呼び出し側が [`read_report`] の受け口を `report` へ入れる）。
+    fn spawn_unread(env: &Env, cmd: &mut Command) -> Supervisor {
+        let child = cmd
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
             .spawn()
             .expect("spawn systemd-run (is `systemd-run --user` available?)");
-        let stdout = child.stdout.take().expect("piped stdout");
+        Supervisor {
+            child,
+            report: mpsc::channel().1,
+            scope: OnceCell::new(),
+            dir: env.dir.clone(),
+        }
+    }
+
+    /// `stdout` の先頭 `skip` バイトを捨て、続く 1 行を別スレッドで読む（待つ側は `Supervisor::report` で期限を付ける）。
+    fn read_report(stdout: impl Read + Send + 'static, skip: u64) -> mpsc::Receiver<Vec<u8>> {
         let (tx, report) = mpsc::channel();
         std::thread::spawn(move || {
             let mut line = Vec::new();
             let mut reader = std::io::BufReader::new(stdout);
+            let _ = std::io::copy(&mut (&mut reader).take(skip), &mut std::io::sink());
             let _ = (&mut reader).take(LINE_MAX).read_until(b'\n', &mut line);
             let _ = tx.send(line);
         });
-        Supervisor {
-            child,
-            report,
-            scope: OnceCell::new(),
-            dir: env.dir.clone(),
-        }
+        report
     }
 
     impl Supervisor {
@@ -1178,7 +1203,10 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             let line = self
                 .report
                 .recv_timeout(REPORT_TIMEOUT)
-                .expect("the supervisor must report within the deadline");
+                .unwrap_or_else(|e| {
+                    let pid = self.child.id();
+                    panic!("supervisor pid {pid} must report within {REPORT_TIMEOUT:?}: {e}")
+                });
             if let Some(scope) = delegated_scope(self.child.id()) {
                 let _ = self.scope.set(scope);
             }
@@ -1206,7 +1234,8 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     panic!(
-                        "the supervisor did not exit within the deadline (kill: {killed:?}, reaped: {reaped})"
+                        "supervisor pid {} did not exit within {EXIT_TIMEOUT:?} (kill: {killed:?}, reaped: {reaped})",
+                        self.child.id()
                     );
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -1274,6 +1303,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         scenario_n_cdi_on_read_only_rootfs();
         scenario_o_cuda_trial_with_stand_ins();
         scenario_p_overlay_restart();
+        scenario_q_start_ok_at_process_limit();
         println!(
             "supervisor_bin_real: the CUDA workload was NOT run on a GPU (pass --cuda-workload on a machine with an NVIDIA GPU)"
         );
@@ -1405,7 +1435,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         assert_eq!(parts.last().copied(), Some("1"));
         verify_id_mapping(pid.get());
         // `@container-logs` と CRI ログの 2 つの出力先に書き手が 1 本ずつ居る。
-        wait_log_writer_threads(sup.child.id(), 2);
+        wait_threads(sup.child.id(), LOG_WRITER_COMM, 2, PROBE_LIFETIME);
 
         assert_eq!(sup.exit_code(), 0, "monitor must finish cleanly");
         let stopped = env.record(&id);
@@ -1685,6 +1715,107 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
         assert!(no_probe_remains(), "no probe process may remain");
         println!(
             "supervisor_bin_real: scenario=P ok overlay relaunched on the same upper, lower unchanged, bundle unlocked"
+        );
+    }
+
+    /// 空き容量の無い pipe の両端と、詰めたバイト数。
+    ///
+    /// 詰めるときだけ別に開いた書き込み端を non-blocking で使い、返す書き込み端は blocking のまま渡す（#5749）。
+    fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter, u64) {
+        use std::os::fd::AsRawFd as _;
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        let mut filler = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(format!("/proc/self/fd/{}", writer.as_raw_fd()))
+            .expect("reopen the pipe");
+        let mut filled = 0;
+        loop {
+            match filler.write(&[b'x'; 4096]) {
+                Ok(n) => filled += n as u64,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("fill the pipe after {filled} bytes: {e}"),
+            }
+        }
+        (reader, writer, filled)
+    }
+
+    /// シナリオ Q（SUP-1・SEC-4・REPAIR-5・#5749）: launch の後にプロセス数の上限へ達しても start は成功を報告し、
+    /// 出力の捕捉を始められない supervisor がコンテナを回収して `Stopped` を記録し、非 0 で終わる。
+    ///
+    /// 満杯の pipe で結果の書き込みを止め、その間に上限を下げてから読み出すので、監視の準備は必ず上限の下で始まる。
+    /// 止めておけるのは supervisor の `REPORT_WRITE_DEADLINE`（5 秒）まで。遅れれば監視に入り、終了の待ちで失敗する。
+    /// 上限は supervisor の 1 プロセスだけに掛かり、終了とともに消えるため戻さない（コンテナは下げる前に作られている）。
+    fn scenario_q_start_ok_at_process_limit() {
+        super::nproc_limit::require_not_exempt();
+        super::nproc_limit::require_prlimit();
+        let env = Env::new("q", true, Probe::Term);
+        let id = format!("sbq{}", std::process::id());
+        env.create(&id);
+        let (reader, writer, filled) = full_pipe();
+        // `Command` の一時値はこの文の終わりで消え、書き込み端は supervisor だけに残る。
+        let mut sup = spawn_unread(
+            &env,
+            supervisor_command(&env, &id, None, &[]).stdout(writer),
+        );
+        let sup_pid = sup.child.id();
+        wait_threads(sup_pid, REPORT_WRITER_COMM, 1, REPORT_TIMEOUT);
+        let blocked = Instant::now();
+        // 報告の後は supervisor がすぐ終わり得るため、scope は止まっている間に控える。
+        let scope = delegated_scope(sup_pid)
+            .unwrap_or_else(|| panic!("supervisor pid {sup_pid} must run in its own scope"));
+        let _ = sup.scope.set(scope.clone());
+        run_bounded(
+            &mut super::nproc_limit::lower_nproc(sup_pid),
+            Duration::from_secs(10),
+        );
+        sup.report = read_report(reader, filled);
+        let report = sup.report();
+        let StartReport::Started { pid } = report else {
+            panic!(
+                "supervisor pid {sup_pid}: expected OK {:?} after the report was blocked, got {report:?}",
+                blocked.elapsed()
+            )
+        };
+        let exit_code = sup.exit_code();
+        let at = || {
+            let waited = blocked.elapsed();
+            format!(
+                "supervisor pid {sup_pid}, container pid {pid}, {waited:?} after the report was blocked"
+            )
+        };
+        assert_ne!(exit_code, 0, "the supervisor must fail: {}", at());
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the container process must be reaped: {}",
+            at()
+        );
+        assert!(no_probe_remains(), "no probe process may remain: {}", at());
+        let events = || std::fs::read_to_string(scope.join("cgroup.events"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !scope_is_empty(&events()) {
+            assert!(
+                Instant::now() < deadline,
+                "the scope must be empty: {:?}: {}",
+                events(),
+                at()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // 終了コードなし = supervisor による回収。プローブの SIGTERM のハンドラ（43）でも寿命切れ（8）でもない。
+        let rec = env.record(&id);
+        assert_eq!(
+            (
+                rec.status().state(),
+                rec.status().exit_code(),
+                rec.supervisor_pid()
+            ),
+            (ContainerState::Stopped, None, None),
+            "{}",
+            at()
+        );
+        println!(
+            "supervisor_bin_real: scenario=Q ok (process limit: start reported OK, then the supervisor reclaimed the container, recorded Stopped and exited non-zero)"
         );
     }
 

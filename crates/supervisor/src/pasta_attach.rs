@@ -30,7 +30,7 @@ use fandhe_container_core::oci_runtime::{
     AttachableNamespaces, ContainerOutput, LaunchSpec, LaunchedProcess, NetnsAttachHook,
     ProcessExit, ProcessLauncher,
 };
-use fandhe_container_core::traits::{ContainerId, ErrorCode, Signal, TraitError};
+use fandhe_container_core::traits::{ContainerId, ErrorCode, ErrorDetail, Signal, TraitError};
 use fandhe_container_net::netns_holder::NetnsHolderFds;
 use fandhe_container_net::pasta::binary::PastaBinary;
 use fandhe_container_net::pasta::process::{
@@ -127,6 +127,8 @@ const AUDIT_FAILURE_LINES: usize = 16;
 struct AuditFailures {
     lines: Vec<String>,
     dropped: u64,
+    /// 最初に捨てた 1 件のコードと副原因。
+    first_dropped: Option<(Option<ErrorCode>, Option<ErrorDetail>)>,
 }
 
 /// 単一スレッドの区間で出すログの遅延バッファ（start の報告の後に [`Self::flush`] が出す）。
@@ -162,8 +164,13 @@ impl PastaLogBuffer {
     /// 監査の記録失敗の 1 行を、ほかのログと別の枠に積む（SEC-4・REPAIR-4・#5735）。
     ///
     /// - 書き込みもスレッドの生成もしない（launch の単一スレッドの前提を保つ。CORE-1）
-    /// - 上限を超えた行は捨てて数え、[`Self::flush`] が件数を出す
-    pub(crate) fn push_audit_failure(&self, line: String) {
+    /// - 上限を超えた行は捨てて数え、[`Self::flush`] が件数と、最初に捨てた 1 件の `code`・`detail` を出す
+    pub(crate) fn push_audit_failure(
+        &self,
+        line: String,
+        code: Option<ErrorCode>,
+        detail: Option<ErrorDetail>,
+    ) {
         let mut g = self
             .audit_failures
             .lock()
@@ -172,21 +179,30 @@ impl PastaLogBuffer {
             g.lines.push(line);
         } else {
             g.dropped = g.dropped.saturating_add(1);
+            g.first_dropped.get_or_insert((code, detail));
         }
     }
 
     /// 監査の記録失敗の行を取り出す。捨てた行があれば、最後に件数の 1 行を足す。
     pub(crate) fn take_audit_failures(&self) -> Vec<String> {
-        let AuditFailures { mut lines, dropped } = std::mem::take(
+        let AuditFailures {
+            mut lines,
+            dropped,
+            first_dropped,
+        } = std::mem::take(
             &mut *self
                 .audit_failures
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        if dropped > 0 {
-            lines.push(format!(
-                "{{\"component\":\"supervisor\",\"event\":\"rejection_audit_record_failed_dropped\",\"count\":{dropped}}}\n"
-            ));
+        if let Some((code, detail)) = first_dropped {
+            let line = crate::start_entry::event_line(
+                "rejection_audit_record_failed_dropped",
+                code,
+                detail,
+            );
+            let head = line.trim_end_matches("}\n");
+            lines.push(format!("{head},\"count\":{dropped}}}\n"));
         }
         lines
     }

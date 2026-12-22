@@ -215,10 +215,14 @@ impl PeerAuditForwarder {
                 }
                 match received {
                     Ok(record) => {
-                        if sink.record(&record).is_err() {
+                        if let Err(e) = sink.record(&record) {
                             let token = record.reason().map_or("unknown", |r| r.as_str());
+                            // 副原因（固定トークン）があるときだけ `"primary"` を足す（REPAIR-4・#4930）。
+                            let primary = e.detail().map_or(String::new(), |d| {
+                                format!(",\"primary\":\"{}\"", d.as_str())
+                            });
                             notices.submit(format!(
-                                    "{{\"event\":\"plugin_peer_audit_unavailable\",\"outcome\":\"error\",\"reason\":\"{token}\"}}"
+                                    "{{\"event\":\"plugin_peer_audit_unavailable\",\"outcome\":\"error\",\"reason\":\"{token}\"{primary}}}"
                                 ));
                         }
                         p.fetch_sub(1, Ordering::Relaxed);

@@ -36,7 +36,7 @@ use fandhe_container_core::audit_log::{
     AuditSink, AuditTimestamp, SeccompDenialReport, record_seccomp_denial_for,
     record_seccomp_denial_for_until,
 };
-use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
+use fandhe_container_core::traits::{ContainerId, ErrorCode, ErrorDetail, TraitError};
 
 /// 1 件の応答を待つ記録の完了の上限（既定。REPAIR-5）。
 pub const NOTIFY_RESPONSE_DEADLINE: Duration = Duration::from_secs(1);
@@ -172,7 +172,10 @@ pub struct Counters {
     recorded: AtomicU64,
     suppressed: AtomicU64,
     late: AtomicU64,
+    /// 下の `unrecorded_fork_again` を除いた件数。
     unrecorded: AtomicU64,
+    /// 監査リレーが副原因 `IsolationForkAgain` を返して記録できなかった件数（ハブの recorder だけが数える。SEC-4・REPAIR-4・#4930）。
+    unrecorded_fork_again: AtomicU64,
     target_gone: AtomicU64,
     pid_unresolved: AtomicU64,
     respond_failed: AtomicU64,
@@ -181,7 +184,14 @@ pub struct Counters {
     wait_failed: AtomicU64,
     receive_failed: AtomicU64,
     /// listener スレッドが最終ログで報告済みとした時点の値（回収後に recorder の増分だけを出すため）。
-    reported_at_exit: Mutex<Option<CounterSnapshot>>,
+    reported_at_exit: Mutex<Option<HubSnapshot>>,
+}
+
+/// ハブが報告に使う時点の値。`unrecorded_fork_again` は `counts.unrecorded` の内数。
+#[derive(Debug, Default, Clone, Copy)]
+struct HubSnapshot {
+    counts: CounterSnapshot,
+    unrecorded_fork_again: u64,
 }
 
 /// [`Counters`] の時点の値。
@@ -209,16 +219,29 @@ pub struct CounterSnapshot {
 
 impl Counters {
     fn snapshot(&self) -> CounterSnapshot {
-        CounterSnapshot {
+        self.hub_snapshot().counts
+    }
+
+    fn hub_snapshot(&self) -> HubSnapshot {
+        // 内数と合計がずれないよう 1 回だけ読む。
+        let unrecorded_fork_again = self.unrecorded_fork_again.load(Ordering::Relaxed);
+        let counts = CounterSnapshot {
             recorded: self.recorded.load(Ordering::Relaxed),
             suppressed: self.suppressed.load(Ordering::Relaxed),
             late: self.late.load(Ordering::Relaxed),
-            unrecorded: self.unrecorded.load(Ordering::Relaxed),
+            unrecorded: self
+                .unrecorded
+                .load(Ordering::Relaxed)
+                .saturating_add(unrecorded_fork_again),
             target_gone: self.target_gone.load(Ordering::Relaxed),
             pid_unresolved: self.pid_unresolved.load(Ordering::Relaxed),
             respond_failed: self.respond_failed.load(Ordering::Relaxed),
             wait_failed: self.wait_failed.load(Ordering::Relaxed),
             receive_failed: self.receive_failed.load(Ordering::Relaxed),
+        };
+        HubSnapshot {
+            counts,
+            unrecorded_fork_again,
         }
     }
 }
@@ -318,9 +341,37 @@ pub fn report_lines(counts: CounterSnapshot) -> Vec<String> {
         .collect()
 }
 
-fn emit_report(events: &[(SeccompReportEvent, u64)]) {
-    for (event, count) in events {
-        let line = format!("{}\n", report_line(*event, *count));
+/// ハブ（start 経路）の集計の行（改行なし）。`seccomp_audit_unrecorded` は副原因ごとに行を分ける（SEC-4・REPAIR-4・#4930）。
+///
+/// - 行の `count` は互いに重ならず、同じ `event` の合計が従来の件数になる（1 行に固定トークンを足すと、ほかの原因の
+///   失敗が混ざったときに件数を取り違えるため分ける）
+/// - exec 経路の [`report_lines`] は分けない（記録先がリレーではなく、読み手の plugin-cri が `primary` の欄を受けない）
+fn hub_report_lines(now: HubSnapshot, prev: HubSnapshot) -> Vec<String> {
+    let fork_again = now
+        .unrecorded_fork_again
+        .saturating_sub(prev.unrecorded_fork_again);
+    let mut lines = Vec::new();
+    for (event, count) in report_events(now.counts, prev.counts) {
+        if event != SeccompReportEvent::Unrecorded || fork_again == 0 {
+            lines.push(report_line(event, count));
+            continue;
+        }
+        let other = count.saturating_sub(fork_again);
+        if other > 0 {
+            lines.push(report_line(event, other));
+        }
+        lines.push(format!(
+            "{{\"component\":\"supervisor\",\"event\":\"{}\",\"count\":{fork_again},\"primary\":\"{}\"}}",
+            event.as_str(),
+            ErrorDetail::IsolationForkAgain.as_str()
+        ));
+    }
+    lines
+}
+
+fn emit_report(now: HubSnapshot, prev: HubSnapshot) {
+    for mut line in hub_report_lines(now, prev) {
+        line.push('\n');
         // 満杯・書き込み失敗でも処理は止めない（ログの欠落は許す。REPAIR-5）。
         let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
     }
@@ -411,10 +462,16 @@ fn recorder_main(
 ) {
     while let Ok(job) = jobs.recv() {
         // ロックを持たずに呼ぶ（sink が詰まっても他を巻き込まない）。
-        match record_seccomp_denial_for(&job.report, job.at, Some(container_id), sink.as_ref()) {
-            Ok(()) => counters.recorded.fetch_add(1, Ordering::Relaxed),
-            Err(_) => counters.unrecorded.fetch_add(1, Ordering::Relaxed),
-        };
+        let counter =
+            match record_seccomp_denial_for(&job.report, job.at, Some(container_id), sink.as_ref())
+            {
+                Ok(()) => &counters.recorded,
+                Err(e) if e.detail() == Some(ErrorDetail::IsolationForkAgain) => {
+                    &counters.unrecorded_fork_again
+                }
+                Err(_) => &counters.unrecorded,
+            };
+        counter.fetch_add(1, Ordering::Relaxed);
         // 待っていなければ（期限切れ）送れないだけ。
         let _ = job.done.try_send(());
     }
@@ -508,7 +565,7 @@ fn listener_main<S: NotifySource>(
     idle_wait: Duration,
 ) {
     let mut bucket = Bucket::new(config.rate_per_sec, config.burst, Instant::now());
-    let mut reported = CounterSnapshot::default();
+    let mut reported = HubSnapshot::default();
     let mut last_report = Instant::now();
     let mut in_flight: VecDeque<InFlight<S::Id>> = VecDeque::new();
     // 最後に応答した通知の記録の完了（recorder は FIFO なので、これが済めばそれ以前も済んでいる）。
@@ -537,7 +594,7 @@ fn listener_main<S: NotifySource>(
         } else if last_record
             .as_ref()
             .is_some_and(|r| matches!(r.try_recv(), Err(TryRecvError::Empty)))
-            || !report_events(counters.snapshot(), reported).is_empty()
+            || !report_events(counters.snapshot(), reported.counts).is_empty()
         {
             // これから増える集計と、まだ出していない集計を、次の通知を待たずに出す（REPAIR-4）。
             POLL_INTERVAL
@@ -595,21 +652,21 @@ fn listener_main<S: NotifySource>(
         report_if_due(counters, &mut reported, &mut last_report);
     }
     drain_in_flight(source, counters, &mut in_flight);
-    let last = counters.snapshot();
-    emit_report(&report_events(last, reported));
+    let last = counters.hub_snapshot();
+    emit_report(last, reported);
     *counters
         .reported_at_exit
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some(last);
 }
 
-fn report_if_due(counters: &Counters, reported: &mut CounterSnapshot, last: &mut Instant) {
+fn report_if_due(counters: &Counters, reported: &mut HubSnapshot, last: &mut Instant) {
     if last.elapsed() < REPORT_INTERVAL {
         return;
     }
     *last = Instant::now();
-    let now = counters.snapshot();
-    emit_report(&report_events(now, *reported));
+    let now = counters.hub_snapshot();
+    emit_report(now, *reported);
     *reported = now;
 }
 
@@ -883,7 +940,7 @@ fn stop_and_join(live: Live, timeout: Duration) -> CounterSnapshot {
         let line = "{\"component\":\"supervisor\",\"event\":\"seccomp_notify_join_timeout\"}\n";
         let _ = crate::stderr_sink::stderr().emit(line.as_bytes().to_vec());
     }
-    let last = counters.snapshot();
+    let last = counters.hub_snapshot();
     // listener の最終ログより後に recorder が確定した記録失敗などの増分を、回収後に出す（REPAIR-4）。
     if listener_done {
         let reported = counters
@@ -891,9 +948,9 @@ fn stop_and_join(live: Live, timeout: Duration) -> CounterSnapshot {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .unwrap_or_default();
-        emit_report(&report_events(last, reported));
+        emit_report(last, reported);
     }
-    last
+    last.counts
 }
 /// 同期の応答者が通知を待つ 1 回の長さ（停止判定と期限を見る間隔）。
 const SERVE_STEP: Duration = Duration::from_millis(20);
@@ -2190,6 +2247,35 @@ mod tests {
         );
         assert_eq!(report.end, ServeEnd::DeadlineReached);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// SEC-4・REPAIR-4・#4930: ハブの行は記録の失敗を副原因ごとに分け、合計は従来の件数のまま。増分だけを出す。
+    #[test]
+    fn sec4_4930_hub_report_splits_unrecorded_by_primary() {
+        let snap = |unrecorded, unrecorded_fork_again| HubSnapshot {
+            counts: CounterSnapshot {
+                unrecorded,
+                ..CounterSnapshot::default()
+            },
+            unrecorded_fork_again,
+        };
+        let other = |n: u64| {
+            format!(
+                "{{\"component\":\"supervisor\",\"event\":\"seccomp_audit_unrecorded\",\"count\":{n}}}"
+            )
+        };
+        let fork = |n: u64| {
+            format!(
+                "{{\"component\":\"supervisor\",\"event\":\"seccomp_audit_unrecorded\",\"count\":{n},\"primary\":\"isolation_fork_again\"}}"
+            )
+        };
+        assert_eq!(hub_report_lines(snap(2, 0), snap(0, 0)), [other(2)]);
+        assert_eq!(hub_report_lines(snap(3, 3), snap(0, 0)), [fork(3)]);
+        assert_eq!(
+            hub_report_lines(snap(8, 4), snap(3, 1)),
+            [other(2), fork(3)]
+        );
+        assert!(hub_report_lines(snap(8, 4), snap(8, 4)).is_empty());
     }
 
     /// #2544: 待たない出口へ渡す行は改行なしの固定語彙の JSON で、増分のある項目だけ。

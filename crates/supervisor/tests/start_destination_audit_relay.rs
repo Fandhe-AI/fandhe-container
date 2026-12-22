@@ -9,7 +9,8 @@
 //! 本番の `ProductionStartDeps::prepare_cgroup` の結線は supervisor の単体試験（ソース構造）が固定する。
 //!
 //! もう 1 つの場面では、`RLIMIT_NPROC` を下げた helper の relay へ pasta の改ざんの疑いを配送し、構造化ログの出口に
-//! `pasta_audit_unavailable` が副原因つきで出ることを照合する（REPAIR-4・NET-9・#4931）。
+//! `pasta_audit_unavailable` が副原因つきで出ることを照合する（REPAIR-4・NET-9・#4931）。同じ relay で、制御チャネルの別 uid の
+//! 拒否の `control_audit_unavailable` と、seccomp の通知の集計 `seccomp_audit_unrecorded` も照合する（#4930）。
 //!
 //! `ControlAuditRelay::spawn` は単一スレッドの呼び出し元を要求するため、`harness = false` の単一スレッド `main`
 //! で動かす。root 不要で既定のテスト集合で動く。待ちはすべて期限つき（REPAIR-5）。
@@ -33,12 +34,12 @@ mod scratch_root;
 mod linux {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use fandhe_container_core::audit_log::{
-        AuditSink, ControlAuditRelay, PastaVerifyRejection, RECORD_WAIT_LIMIT,
+        AuditSink, ControlAuditRelay, ControlPeerRejection, PastaVerifyRejection, RECORD_WAIT_LIMIT,
     };
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{
@@ -49,7 +50,11 @@ mod linux {
         ContainerId, ContainerState, CreateRequest, ErrorCode, GetStateRequest, StartRequest,
         StateRecord, StateRevision, StateStore, TraitError,
     };
+    use fandhe_container_supervisor::control::observe::ControlObserver;
     use fandhe_container_supervisor::exec::default_audit_sink;
+    use fandhe_container_supervisor::seccomp_notify::{
+        Notified, NotifyConfig, NotifySource, Ready, Responded, SeccompNotifyHub, SourceError,
+    };
     use fandhe_container_supervisor::start_entry::{
         ProductionStartDeps, StartDeps, run_start, run_start_after_options_worker_for_test,
     };
@@ -269,7 +274,8 @@ mod linux {
             assert!(!line.contains(r#""reason""#), "{line}");
         }
 
-        pasta_fork_again_reaches_the_log(&root, &store, id, &timeouts, &limited, &log);
+        pasta_fork_again_reaches_the_log(&root, &store, id.clone(), &timeouts, &limited, &log);
+        relay_callers_report_fork_again(id, &limited, &log);
 
         drop(relay);
         let _ = std::fs::remove_dir_all(&base);
@@ -351,6 +357,96 @@ mod linux {
         );
         println!(
             "start_destination_audit_relay: fork_again of the relay helper reached the log as isolation_fork_again"
+        );
+    }
+
+    /// 通知を 1 件だけ返し、応答が済んだら閉じる供給元。
+    struct OneNotification {
+        received: AtomicBool,
+        answered: Arc<AtomicBool>,
+    }
+
+    impl NotifySource for OneNotification {
+        type Id = ();
+        fn wait(&self, _timeout: Duration) -> Result<Ready, SourceError> {
+            Ok(if !self.received.load(Ordering::SeqCst) {
+                Ready::Readable
+            } else if self.answered.load(Ordering::SeqCst) {
+                Ready::Closed
+            } else {
+                Ready::Idle
+            })
+        }
+        fn receive(&self) -> Result<Option<((), Notified)>, SourceError> {
+            self.received.store(true, Ordering::SeqCst);
+            let notified = Notified {
+                pid_in_listener_ns: 4242,
+                nr: 312,
+                arch: 0xC000_003E,
+            };
+            Ok(Some(((), notified)))
+        }
+        fn is_pending(&self, _id: ()) -> Result<bool, SourceError> {
+            Ok(true)
+        }
+        fn deny_eperm(&self, _id: ()) -> Result<Responded, SourceError> {
+            self.answered.store(true, Ordering::SeqCst);
+            Ok(Responded::Sent)
+        }
+    }
+
+    /// SEC-4・REPAIR-4・REPAIR-12・#4930: relay の helper の fork が `EAGAIN` のとき、制御チャネルの観測は
+    /// `control_audit_unavailable`、seccomp の通知ループは件数つきの `seccomp_audit_unrecorded` に副原因を載せる。
+    fn relay_callers_report_fork_again(
+        id: ContainerId,
+        limited: &Arc<dyn AuditSink>,
+        log: &SharedBuf,
+    ) {
+        ControlObserver::new(Some(Arc::clone(limited)), Some(id.clone()))
+            .record_peer_rejection(ControlPeerRejection::PeerUidMismatch);
+
+        let hub = SeccompNotifyHub::new(Arc::clone(limited), id, NotifyConfig::default());
+        let answered = Arc::new(AtomicBool::new(false));
+        let source = OneNotification {
+            received: AtomicBool::new(false),
+            answered: Arc::clone(&answered),
+        };
+        hub.attach_with(source, Box::new(Some)).expect("attach");
+        // `finish` の停止要求は未受信の通知を捨てるため、応答が済むまで期限つきで待ってから畳む。
+        let deadline = Instant::now() + RECORD_WAIT_LIMIT + POLL_MARGIN;
+        while !answered.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the notification was not denied");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let counts = hub
+            .finish(RECORD_WAIT_LIMIT + POLL_MARGIN)
+            .expect("the hub is attached");
+        assert_eq!(flush_stderr(Duration::from_secs(5)), EmitOutcome::Written);
+
+        let text = String::from_utf8(log.0.lock().expect("log buffer").clone()).expect("UTF-8");
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                l.contains("control_audit_unavailable") || l.contains("seccomp_audit_unrecorded")
+            })
+            .collect();
+        if lines.is_empty() && nproc_exempt() {
+            println!(
+                "start_destination_audit_relay: fork_again of the other relay callers not applicable (root or CAP_SYS_ADMIN / CAP_SYS_RESOURCE exempts RLIMIT_NPROC)"
+            );
+            return;
+        }
+        assert_eq!((counts.recorded, counts.unrecorded), (0, 1));
+        assert_eq!(
+            lines,
+            [
+                r#"{"component":"supervisor","event":"control_audit_unavailable","reason":"control_peer_uid_mismatch","primary":"isolation_fork_again"}"#,
+                r#"{"component":"supervisor","event":"seccomp_audit_unrecorded","count":1,"primary":"isolation_fork_again"}"#,
+            ],
+            "{text}"
+        );
+        println!(
+            "start_destination_audit_relay: fork_again reached the control observer and seccomp hub logs as isolation_fork_again"
         );
     }
 }

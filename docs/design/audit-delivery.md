@@ -141,11 +141,12 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 | `FileAuditSink` の戻り値 | `TraitError` の副原因 `ErrorDetail::IsolationForkAgain`（`detail()`）。両経路の失敗と、主経路の失敗の後の期限切れの `Timeout` に付く。`message` の末尾の `(primary: isolation_fork_again)` も残す |
 | `ControlAuditRelay` | helper が別の失敗応答（`ACK_FAIL_FORK_AGAIN`）を返し、親が `Internal` に同じ副原因を付ける。成功応答と待ちの期限は変えない |
 | 構造化ログ | supervisor の `rejection_audit_record_failed`・`pasta_audit_unavailable` と plugin-cri の `create_audit_record_failed` に、副原因があるときだけ `"primary":"isolation_fork_again"` を足す。実リレーの失敗応答からログ行までの照合（#4931）は `create_destination_audit_relay`・`start_destination_audit_relay` と、委譲 cgroup が要る `rejection_audit_record_failed` だけ `supervisor_bin_real` のシナリオ M |
+| リレーのほかの呼び出し元（#4930） | supervisor の制御チャネルの観測は `control_audit_unavailable` に、plugin-cri の peer 認証の拒否の配送は `plugin_peer_audit_unavailable` に、同じ `"primary"` を足す。seccomp の通知のハブは `seccomp_audit_unrecorded` の行を副原因ごとに分け、`EAGAIN` の件数の行だけに `"primary"` を足す（同じ `event` の `count` の合計は変わらない）。照合は `start_destination_audit_relay`・`create_destination_audit_relay` |
 | CLI の exec | **未配線（範囲外。#4929）**。`SinkFailed` を捨て、通知を sink に任せる経路のため、プロセス数の上限で通知の子もスレッドも作れないと種別は運用者から見えない。sink が通知を出せたかを呼び出し元へ返す仕組みと、CLI からの出し方（期限つきの受け渡し・断片の分離）は #4929 で設計する |
 
 残余: CLI の exec の経路では、通知の子もスレッドも作れないときの種別が残らない（#4906 で案 A を試したが、目印ファイルの期限・断片の順序づけの指摘が収束せず、利用者の判断〔2026-11-22〕で #4929 に切り出した）。
 
-残余（#4930）: リレーの他の呼び出し元（supervisor の seccomp 通知ループ・制御チャネルの観測、plugin-cri の telemetry）は成否だけを扱い、副原因を縮退ログへ渡さない。supervisor のログ出口（`stderr_sink`）は初回の呼び出しで専用スレッドを作るため、プロセス数の上限でスレッドを作れないと `primary` を載せた行も捨てられる。plugin-cri の `create_audit_record_failed` の出口（`telemetry::stderr_sink()`）も同じで、初回の呼び出しで専用スレッドを作れないと書き手のいない出力口が残り、`primary` を載せた行は欠落件数に集約される（[#4930](https://github.com/Fandhe-AI/fandhe-container/issues/4930)）。
+残余（#4930）: exec の親の seccomp の応答者（`ExecResponder`）は記録先がリレーではなく `FileAuditSink` で、副原因を件数に分けない（読み手の plugin-cri の診断が `primary` の欄を受けないため）。supervisor のログ出口（`stderr_sink`）は初回の呼び出しで専用スレッドを作るため、プロセス数の上限でスレッドを作れないと `primary` を載せた行も捨てられる。plugin-cri の `create_audit_record_failed` の出口（`telemetry::stderr_sink()`）も同じで、初回の呼び出しで専用スレッドを作れないと書き手のいない出力口が残り、`primary` を載せた行は欠落件数に集約される（[#4930](https://github.com/Fandhe-AI/fandhe-container/issues/4930)）。
 
 ## 8. 配線状況の一覧（マウント検証/API 層など）
 

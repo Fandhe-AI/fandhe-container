@@ -15,8 +15,9 @@
 //! 状態ルート配下のローテーションログ（[`crate::supervisor_log`]。#2067・REPAIR-4）へ差し替える。差し込みはスレッドを
 //! 作らない（`start_entry` の手順 2 の単一スレッド前提を保つ）。
 //!
-//! プロセス数の上限で専用スレッドを作れないと行は捨てる。監査の記録失敗の診断だけは `StderrSink::emit_or_write` が
-//! 差し込まれた書き手へ呼び出し元のスレッドで書く（`docs/design/audit-delivery.md` 7.2。#4930）。
+//! プロセス数の上限で専用スレッドを作れないとき（`docs/design/audit-delivery.md` 7.2）:
+//! - 失敗した start: 監査の記録失敗の診断だけを `StderrSink::emit_or_write` が呼び出し元のスレッドで書き、ほかは捨てる
+//! - 成功した start: 書かずに溜め（`hold_stderr_without_worker`）、監視ループと終了前に専用スレッドを作り直して出す
 //!
 //! 呼び出し元: `start_entry` の `log_event` と終了前の報告・`run::StderrLogObserver`・`main.rs`（Linux 以外）。
 //! core 側の stderr 出力（監査ログのフォールバック等）は本モジュールを通らない。
@@ -81,14 +82,18 @@ struct Line {
 /// （一時停止・再開をまたいでも「前回の待つ依頼以降の失敗」を失わないため。REPAIR-4）。
 type WriterReturn = Receiver<(Box<dyn Write + Send>, u64)>;
 
-/// 専用スレッドの生成の結果。作れなければ渡した書き手を返す。
-type StartedWorker = Result<(SyncSender<Line>, WriterReturn), Option<Box<dyn Write + Send>>>;
+/// 専用スレッドを作れなかったときに返す、渡した書き手と未出力の行。
+type KeptWriter = (Box<dyn Write + Send>, VecDeque<Vec<u8>>);
+
+/// 専用スレッドの生成の結果。
+type StartedWorker = Result<(SyncSender<Line>, WriterReturn), Option<KeptWriter>>;
 
 /// 専用スレッドの状態。
 enum Phase {
     /// 専用スレッドが動いている。
     Running(SyncSender<Line>),
-    /// 一時停止中（[`StderrSink::quiesce`] 済み）。行は `Inner::buffer` へ溜める。
+    /// 一時停止中（[`StderrSink::quiesce`] 済み）か、専用スレッドの作り直し待ち（`Inner::retry_worker`）。
+    /// 行は `Inner::buffer` へ溜める。
     Quiesced,
     /// 専用スレッドを作れなかった（以後の出力は捨てる）。
     Unavailable,
@@ -104,6 +109,9 @@ struct Inner {
     carried_failed: u64,
     /// 一時停止中に溜めた行（`capacity` まで。超えた分は `QueueFull` で捨てる）。
     buffer: VecDeque<Vec<u8>>,
+    /// 専用スレッドを作れずに `Quiesced` で溜めている（[`StderrSink::retry_worker`] が作り直す）。
+    /// `quiesce` による停止では偽（launch の区間に作り直さない。CORE-1）。
+    retry_worker: bool,
     /// まだ専用スレッドへ渡していない行（[`StderrSink::emit_deferred`]）。一時停止中は常に空。
     deferred: Vec<Vec<u8>>,
     /// `deferred` の最初の行を溜めた時刻。
@@ -142,14 +150,17 @@ impl StderrSink {
 
     /// 専用スレッドを作れず、書き手だけが残った出口（試験用）。
     #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn without_worker_for_test<W: Write + Send + 'static>(writer: W) -> Self {
-        Self::from_started(Err(Some(Box::new(writer))), 2)
+    pub(crate) fn without_worker_for_test<W: Write + Send + 'static>(
+        writer: W,
+        capacity: usize,
+    ) -> Self {
+        Self::from_started(Err(Some((Box::new(writer), VecDeque::new()))), capacity)
     }
 
     fn from_started(started: StartedWorker, capacity: usize) -> Self {
         let (phase, done, writer) = match started {
             Ok((tx, done)) => (Phase::Running(tx), Some(done), None),
-            Err(writer) => (Phase::Unavailable, None, writer),
+            Err(kept) => (Phase::Unavailable, None, kept.map(|(writer, _)| writer)),
         };
         Self {
             capacity,
@@ -159,13 +170,15 @@ impl StderrSink {
                 writer,
                 carried_failed: 0,
                 buffer: VecDeque::new(),
+                retry_worker: false,
                 deferred: Vec::new(),
                 deferred_since: None,
             }),
         }
     }
 
-    /// 専用スレッドを作る。`backlog` の行を先頭に書く。書き手は終了時に返す受け口へ渡す。作れなければ書き手を返す。
+    /// 専用スレッドを作る。`backlog` の行を先頭に書く。書き手は終了時に返す受け口へ渡す。作れなければ書き手と
+    /// `backlog` を元の順で返す。
     fn start_worker(
         writer: Box<dyn Write + Send>,
         capacity: usize,
@@ -179,22 +192,22 @@ impl StderrSink {
             let _ = tx.try_send(Line { bytes, ack: None });
         }
         let (done_tx, done_rx) = sync_channel(1);
-        // 生成に失敗するとクロージャごと捨てられるため、書き手は共有の置き場から取らせる。
-        let slot = Arc::new(Mutex::new(Some(writer)));
-        let take = |slot: &Mutex<Option<Box<dyn Write + Send>>>| {
-            slot.lock().unwrap_or_else(PoisonError::into_inner).take()
-        };
+        // 生成に失敗するとクロージャごと捨てられるため、書き手と受け口は共有の置き場から取らせる。
+        type Slot = Mutex<Option<(Box<dyn Write + Send>, Receiver<Line>)>>;
+        let slot: Arc<Slot> = Arc::new(Mutex::new(Some((writer, rx))));
+        let take = |slot: &Slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take();
         let worker_slot = Arc::clone(&slot);
         let spawned = std::thread::Builder::new()
             .name("supervisor-stderr".into())
             .spawn(move || {
-                if let Some(writer) = take(&worker_slot) {
+                if let Some((writer, rx)) = take(&worker_slot) {
                     let _ = done_tx.try_send(drain(writer, rx, carried_failed));
                 }
             });
         match spawned {
             Ok(_) => Ok((tx, done_rx)),
-            Err(_) => Err(take(&slot)),
+            Err(_) => Err(take(&slot)
+                .map(|(writer, rx)| (writer, rx.try_iter().map(|line| line.bytes).collect()))),
         }
     }
 
@@ -208,7 +221,8 @@ impl StderrSink {
 
     /// [`Self::emit`] と同じ。専用スレッドを作れなかったときだけ、差し込まれた書き手へ呼び出し元のスレッドで書く。
     ///
-    /// - 前提: start の報告を試みた後の入口スレッドで、監視ループに入る前に呼ぶ（REPAIR-5）
+    /// - 前提: start の報告を試みた後の入口スレッドで呼ぶ。成功した start は監視を止めないよう、先に
+    ///   [`Self::hold_without_worker`] を呼び、直接書かずに溜める（REPAIR-5）
     /// - 書き込みに期限は無い。書いている間はロックを持たず、その間のほかのスレッドの行は捨てる
     /// - 書き手が無ければ [`Self::emit`] の結果を返す
     #[cfg_attr(
@@ -316,6 +330,7 @@ impl StderrSink {
     pub fn quiesce(&self, deadline: Duration) -> Result<(), TraitError> {
         let done = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.retry_worker = false;
             inner.hand_over_deferred();
             match std::mem::replace(&mut inner.phase, Phase::Quiesced) {
                 // 送り手を閉じると、専用スレッドは溜まった行を書き切って終わる。
@@ -368,9 +383,13 @@ impl StderrSink {
     /// [`Self::quiesce`] で止めた専用スレッドを、同じ書き手で作り直す。止めている間に溜めた行を先頭から書く。
     ///
     /// 動いていれば何もしない。書き手がまだ戻っていない（`quiesce` が期限切れだった）場合は、戻っていれば取り直し、
-    /// 戻っていなければ止めたまま `Err`（行は上限までバッファに残る）。
+    /// 戻っていなければ止めたまま `Err`（行は上限までバッファに残る）。スレッドを作れなければ、書き手と行を持った
+    /// まま `Err` を返し、後の `retry_worker` が作り直す。
     pub fn resume(&self) -> Result<(), TraitError> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.resume_locked(&mut self.inner.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn resume_locked(&self, inner: &mut Inner) -> Result<(), TraitError> {
         if !matches!(inner.phase, Phase::Quiesced) {
             return Ok(());
         }
@@ -389,20 +408,51 @@ impl StderrSink {
             ));
         };
         let backlog = std::mem::take(&mut inner.buffer);
-        let carried = std::mem::take(&mut inner.carried_failed);
-        match Self::start_worker(writer, self.capacity, backlog, carried) {
+        match Self::start_worker(writer, self.capacity, backlog, inner.carried_failed) {
             Ok((tx, done)) => {
                 inner.phase = Phase::Running(tx);
                 inner.done = Some(done);
+                inner.carried_failed = 0;
+                inner.retry_worker = false;
                 Ok(())
             }
-            Err(_) => {
-                inner.phase = Phase::Unavailable;
+            Err(kept) => {
+                match kept {
+                    Some((writer, backlog)) => {
+                        inner.writer = Some(writer);
+                        inner.buffer = backlog;
+                        inner.retry_worker = true;
+                    }
+                    None => inner.phase = Phase::Unavailable,
+                }
                 Err(TraitError::new(
                     ErrorCode::Unavailable,
                     "failed to resume the stderr writer thread",
                 ))
             }
+        }
+    }
+
+    /// 専用スレッドを作れず書き手だけが残っていれば、以後の行を捨てたり直接書いたりせずに溜める（SUP-1・#5739）。
+    ///
+    /// - 上限は `capacity` 行。超えた行はキュー満杯と同じく数えずに捨てる。先に溜めた行は押し出さない
+    /// - 溜めた行は [`Self::retry_worker`] が専用スレッドを作れたときに、後から来た行より先に元の順で書かれる
+    /// - 最後まで作れない・SIGKILL されると、溜めた行は失われる
+    pub(crate) fn hold_without_worker(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(inner.phase, Phase::Unavailable) && inner.writer.is_some() {
+            inner.phase = Phase::Quiesced;
+            inner.retry_worker = true;
+        }
+    }
+
+    /// 専用スレッドの作り直し待ちなら、1 回だけ試す。書き込みは専用スレッドがするため待たない。
+    ///
+    /// 確認と再開は同じロックの中で行う。分けると、間に入った [`Self::quiesce`] の停止を打ち消す（CORE-1）。
+    pub(crate) fn retry_worker(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.retry_worker {
+            let _ = self.resume_locked(&mut inner);
         }
     }
 }
@@ -493,10 +543,26 @@ pub(crate) fn stderr_started() -> bool {
 /// 共有の出口を使っていれば、それまでの行が書かれるのを `deadline` まで待つ（プロセス終了の直前に呼ぶ）。
 ///
 /// 一度も使っていなければ何もせず [`EmitOutcome::NothingQueued`]（終了のためだけにスレッドを作らない）。
+/// 専用スレッドを作れずに溜めた行があれば、作り直しを 1 回だけ試してから同じ期限で待つ（#5739）。
 pub fn flush_stderr(deadline: Duration) -> EmitOutcome {
-    STDERR
-        .get()
-        .map_or(EmitOutcome::NothingQueued, |sink| sink.flush(deadline))
+    STDERR.get().map_or(EmitOutcome::NothingQueued, |sink| {
+        sink.retry_worker();
+        sink.flush(deadline)
+    })
+}
+
+/// 成功した start の報告の直後に呼ぶ。共有の出口が専用スレッドを作れなければ、以後の行を書かずに溜める（SUP-1・#5739）。
+///
+/// 直接書くと、ログの FS が止まったときに監視へ入れない。溜めた行は [`retry_stderr_worker`]・[`flush_stderr`] が出す。
+pub(crate) fn hold_stderr_without_worker() {
+    stderr().hold_without_worker();
+}
+
+/// 専用スレッドを作れずに溜めた行があれば、作り直しを 1 回試す（監視ループが待つたびに呼ぶ。待たない）。
+pub(crate) fn retry_stderr_worker() {
+    if let Some(sink) = STDERR.get() {
+        sink.retry_worker();
+    }
 }
 
 /// 共有の出口に溜めた行（[`StderrSink::emit_deferred`]）を、書かれるのを待たずに専用スレッドへ渡す。
@@ -600,7 +666,7 @@ mod tests {
     #[test]
     fn repair4_4930_emit_or_write_uses_the_kept_writer_without_a_worker() {
         let buf = SharedBuf::default();
-        let sink = StderrSink::from_started(Err(Some(Box::new(buf.clone()))), 2);
+        let sink = StderrSink::from_started(Err(Some((Box::new(buf.clone()), VecDeque::new()))), 2);
         let lost = sink.emit(b"lost\n".to_vec());
         for line in [&b"a\n"[..], b"b\n"] {
             assert_eq!(sink.emit_or_write(line.to_vec()), EmitOutcome::Written);
@@ -610,11 +676,52 @@ mod tests {
         let without = StderrSink::from_started(Err(None), 2);
         assert_eq!(without.emit_or_write(b"x\n".to_vec()), lost);
         assert_ne!(lost, EmitOutcome::Written);
-        let broken = StderrSink::from_started(Err(Some(Box::new(BrokenWriter))), 2);
+        let broken =
+            StderrSink::from_started(Err(Some((Box::new(BrokenWriter), VecDeque::new()))), 2);
         assert_eq!(
             broken.emit_or_write(b"x\n".to_vec()),
             EmitOutcome::WriteFailed { failed_lines: 1 }
         );
+    }
+
+    /// SUP-1・REPAIR-5・#5739: 溜めると決めた後は、書き手が止まっていても `emit_or_write` は書かずに戻る。専用スレッドを
+    /// 作れたら、溜めた行を元の順で、後から来た行より先に書く。上限を超えた行は捨て、先に溜めた行は残る。
+    #[test]
+    fn sup1_5739_held_lines_wait_for_a_worker_and_keep_order() {
+        let (release, arrived, writer) = stuck();
+        let sink = StderrSink::from_started(Err(Some((Box::new(writer), VecDeque::new()))), 2);
+        sink.hold_without_worker();
+        assert_eq!(sink.emit_or_write(b"a\n".to_vec()), EmitOutcome::Queued);
+        assert!(arrived.try_recv().is_err());
+        drop(release);
+
+        let buf = SharedBuf::default();
+        let sink = StderrSink::from_started(Err(Some((Box::new(buf.clone()), VecDeque::new()))), 2);
+        sink.hold_without_worker();
+        assert_eq!(sink.emit_or_write(b"a\n".to_vec()), EmitOutcome::Queued);
+        assert_eq!(sink.emit(b"b\n".to_vec()), EmitOutcome::Queued);
+        assert_eq!(sink.emit(b"lost\n".to_vec()), EmitOutcome::QueueFull);
+        assert_eq!(sink.flush(Duration::from_secs(30)), EmitOutcome::Quiesced);
+        assert_eq!(*buf.0.lock().unwrap(), b"");
+        sink.retry_worker();
+        assert_eq!(sink.emit(b"c\n".to_vec()), EmitOutcome::Queued);
+        assert_eq!(sink.flush(Duration::from_secs(5)), EmitOutcome::Written);
+        assert_eq!(*buf.0.lock().unwrap(), b"a\nb\nc\n");
+    }
+
+    /// CORE-1・SUP-3・#5739: `quiesce` で止めた出口は、監視ループの作り直しでは動き出さない（launch の区間を守る）。
+    #[test]
+    fn core1_5739_retry_does_not_undo_a_quiesce() {
+        let buf = SharedBuf::default();
+        let sink = StderrSink::from_started(Err(Some((Box::new(buf.clone()), VecDeque::new()))), 2);
+        sink.hold_without_worker();
+        assert_eq!(sink.emit(b"a\n".to_vec()), EmitOutcome::Queued);
+        sink.quiesce(Duration::from_secs(5)).expect("quiesce");
+        sink.retry_worker();
+        assert_eq!(sink.flush(Duration::from_secs(30)), EmitOutcome::Quiesced);
+        sink.resume().expect("resume");
+        assert_eq!(sink.flush(Duration::from_secs(5)), EmitOutcome::Written);
+        assert_eq!(*buf.0.lock().unwrap(), b"a\n");
     }
 
     /// REPAIR-5: 書き手が止まっても `emit` は待たずに戻り、キューの上限を超えた行は `QueueFull` で捨てる。

@@ -151,14 +151,14 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 | プロセス | 対象の行 | 書き方と待ち |
 | -------- | -------- | ------------ |
 | supervisor | `rejection_audit_record_failed` と、pasta の改ざんの疑いを記録できなかった start の遅延バッファの全行（`pasta_audit_unavailable` のほか `pasta_verify` なども含む。上限 64 行） | 差し込まれた supervisor ログの書き手へ書く。`rejection_audit_record_failed` は start の作業スレッドで書き、待ちは入口の期限で打ち切られる。遅延バッファは報告を試みた後の入口スレッドで書き、期限は無い。書き手を差し込む前（fd 2 のまま）は従来どおり捨てる |
-| plugin-cri | `create_audit_record_failed`・`plugin_peer_audit_unavailable` | stderr が FIFO なら `O_NONBLOCK` で開き直し、AF_UNIX の socket なら `MSG_DONTWAIT` で送る。ほかは今書けると確かめてから書く。書けなければ欠落件数へ集約する |
+| plugin-cri | `create_audit_record_failed`・`plugin_peer_audit_unavailable` | stderr が FIFO なら `O_NONBLOCK` で開き直し、AF_UNIX の socket なら `MSG_DONTWAIT` で送る（どちらも待たない）。ほか（端末・通常ファイル・開き直せない FIFO）は書き込みが止まり得るため書かない。書けなければ欠落件数へ集約する |
 
 遅延バッファを全行書くのは、改ざんの疑いなら start は必ず拒否され監視に入らないため。行の選り分けは足さない。
 
 残余（#4930）:
 
 - supervisor のログの FS が止まると、入口スレッドの直接の書き込みは戻らない（報告を試みた後なので、呼び出し元は結果を受け取れる）
-- plugin-cri の stderr が端末か通常ファイルのときは待ち得る（端末は確認の直後に別の書き手が空きを埋めた場合、通常ファイルは FS が止まった場合）
+- plugin-cri の stderr が端末・通常ファイル・開き直せない FIFO のときは、診断の行は出ず欠落件数だけが残る（peer 認証の監査の転送を止めないため。REPAIR-5）
 - リレーの応答が期限に間に合わなければ、親は `Timeout` だけを知り、副原因は付かない
 - exec の親の seccomp の応答者（`ExecResponder`）は記録先がリレーではなく `FileAuditSink` で、副原因を件数に分けない（読み手の plugin-cri の診断が `primary` の欄を受けないため。[#5733](https://github.com/Fandhe-AI/fandhe-container/issues/5733)）
 - 起動の前の確かめ（`probe()`）の失敗は、副原因をログに残さない（[#5732](https://github.com/Fandhe-AI/fandhe-container/issues/5732)）

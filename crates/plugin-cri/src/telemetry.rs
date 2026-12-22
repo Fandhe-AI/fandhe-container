@@ -382,18 +382,16 @@ impl LineSink {
     /// - 前提: 本番の書き先は [`stderr_sink`]（監査の欠落の診断だけに使う）
     /// - 直接書けなければ件数へ集約して false
     pub(crate) fn submit_or_write_stderr(&self, line: String) -> bool {
+        self.submit_or(line, write_stderr_without_waiting)
+    }
+
+    /// [`Self::submit`] と同じ。専用 thread が居なければ `direct` に渡し、false なら件数へ集約する。
+    fn submit_or(&self, line: String, direct: impl FnOnce(String) -> bool) -> bool {
         self.pending.fetch_add(1, Ordering::Relaxed);
         let delivered = match self.tx.try_send(line) {
             Ok(()) => return true,
-            #[cfg(target_os = "linux")]
-            Err(std::sync::mpsc::TrySendError::Disconnected(line)) => {
-                use std::os::fd::AsFd as _;
-                std::io::stderr()
-                    .as_fd()
-                    .try_clone_to_owned()
-                    .is_ok_and(|fd| write_without_waiting(fd.into(), line))
-            }
-            Err(_) => false,
+            Err(std::sync::mpsc::TrySendError::Disconnected(line)) => direct(line),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => false,
         };
         self.pending.fetch_sub(1, Ordering::Relaxed);
         if !delivered {
@@ -427,34 +425,42 @@ impl LineSink {
     }
 }
 
-/// `file` へ 1 行を待たずに書き、全部書けたかを返す（REPAIR-5・#4930）。
+/// プロセスの stderr へ [`write_without_waiting`] で書く。Linux 以外では書かずに false。
+fn write_stderr_without_waiting(line: String) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd as _;
+        std::io::stderr()
+            .as_fd()
+            .try_clone_to_owned()
+            .is_ok_and(|fd| write_without_waiting(&fd.into(), &line))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = line;
+        false
+    }
+}
+
+/// 待たないと言い切れる `file` にだけ 1 行を書き、全部書けたかを返す（REPAIR-5・#4930）。
 ///
 /// - FIFO: 専用の `O_NONBLOCK` 記述に開き直して書く（満杯なら即 false）
 /// - AF_UNIX の socket: `MSG_DONTWAIT` で送る（満杯なら即 false）
-/// - それ以外: 今書けると確かめてから書く。端末は確認の直後に別の書き手が空きを埋めると、通常ファイルは FS が止まると待ち得る（残余）
+/// - それ以外（端末・通常ファイル・開き直せない FIFO）: 書き込みが止まり得るため、書かずに false
 #[cfg(target_os = "linux")]
-fn write_without_waiting(mut file: std::fs::File, line: String) -> bool {
-    use fandhe_container_core::exec::{
-        DiagnosticDelivery, DiagnosticDropReason, emit_diagnostic_line_to,
-    };
+fn write_without_waiting(file: &std::fs::File, line: &str) -> bool {
+    use fandhe_container_core::exec::{DiagnosticDelivery, emit_diagnostic_line_to};
     use std::os::fd::AsFd as _;
     /// Linux の `PIPE_BUF`。これ以下の書き込みは分割されない。
     const MAX: usize = 4096;
     if line.len() >= MAX {
         return false;
     }
-    let bytes = format!("{line}\n").into_bytes();
-    if let Some(mut own) = crate::streaming::supervisor_attach::reopen_pipe_nonblocking(&file) {
+    if let Some(mut own) = crate::streaming::supervisor_attach::reopen_pipe_nonblocking(file) {
+        let bytes = format!("{line}\n").into_bytes();
         return own.write(&bytes).is_ok_and(|n| n == bytes.len());
     }
-    match emit_diagnostic_line_to(file.as_fd(), &line) {
-        DiagnosticDelivery::Dropped(DiagnosticDropReason::NotUnixSocket) => {}
-        sent => return sent == DiagnosticDelivery::Sent,
-    }
-    matches!(
-        crate::sys::poll_writable(file.as_fd(), 0),
-        Ok(crate::sys::WritePoll::Ready)
-    ) && file.write(&bytes).is_ok_and(|n| n == bytes.len())
+    emit_diagnostic_line_to(file.as_fd(), line) == DiagnosticDelivery::Sent
 }
 
 /// プロセス共通の stderr 書き出し口（初回利用時に専用 thread を起こす）。
@@ -910,7 +916,7 @@ mod tests {
         use std::io::Read as _;
         let (mut reader, writer) = std::io::pipe().expect("pipe");
         let file = || std::fs::File::from(std::os::fd::OwnedFd::from(writer.try_clone().unwrap()));
-        assert!(write_without_waiting(file(), "{\"a\":1}".into()));
+        assert!(write_without_waiting(&file(), "{\"a\":1}"));
         let mut got = [0u8; 8];
         reader.read_exact(&mut got).expect("read the line");
         assert_eq!(&got, b"{\"a\":1}\n");
@@ -918,11 +924,11 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let full = file();
         std::thread::spawn(move || {
-            while write_without_waiting(full.try_clone().expect("clone"), "x".repeat(4095)) {}
-            let _ = tx.send(write_without_waiting(full, "y".into()));
+            while write_without_waiting(&full, &"x".repeat(4095)) {}
+            let _ = tx.send(write_without_waiting(&full, "y"));
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(false));
-        assert!(!write_without_waiting(file(), "z".repeat(4096)));
+        assert!(!write_without_waiting(&file(), &"z".repeat(4096)));
         drop(reader);
     }
 
@@ -933,19 +939,62 @@ mod tests {
         use std::io::Read as _;
         let (mut reader, writer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
         let file = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
-        let again = file.try_clone().expect("clone");
-        assert!(write_without_waiting(again, "{\"a\":1}".into()));
+        assert!(write_without_waiting(&file, "{\"a\":1}"));
         let mut got = [0u8; 8];
         reader.read_exact(&mut got).expect("read the line");
         assert_eq!(&got, b"{\"a\":1}\n");
 
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            while write_without_waiting(file.try_clone().expect("clone"), "x".repeat(1023)) {}
-            let _ = tx.send(write_without_waiting(file, "x".repeat(1023)));
+            while write_without_waiting(&file, &"x".repeat(1023)) {}
+            let _ = tx.send(write_without_waiting(&file, &"x".repeat(1023)));
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(false));
         drop(reader);
+    }
+
+    /// REPAIR-5・SEC-4・#4930: 専用 thread が居なくても、待ち得る書き先（端末・通常ファイル・開き直せない FIFO）には書かず、
+    /// 待たずに件数へ集約する。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repair5_4930_direct_write_skips_targets_that_may_block() {
+        /// 1 行でも書けば端末の空きを使い切って止まる量。
+        const LINES: u64 = 64;
+        let path = std::env::temp_dir().join(format!("fandhe-cri-4930-{}", std::process::id()));
+        let regular = std::fs::File::create_new(&path).expect("create a regular file");
+        let terminal = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/ptmx")
+            .expect("open a terminal");
+        assert!(std::io::IsTerminal::is_terminal(&terminal));
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        // 読み手の居ない FIFO は `O_NONBLOCK` で開き直せない（`ENXIO`）。
+        drop(reader);
+        let fifo = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
+        for (name, file) in [("regular", regular), ("terminal", terminal), ("fifo", fifo)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (line_tx, line_rx) = std::sync::mpsc::sync_channel(1);
+                drop(line_rx);
+                let sink = LineSink {
+                    tx: line_tx,
+                    dropped: Arc::new(AtomicU64::new(0)),
+                    pending: Arc::new(AtomicUsize::new(0)),
+                };
+                let written = (0..LINES)
+                    .filter(|_| {
+                        sink.submit_or("x".repeat(4095), |l| write_without_waiting(&file, &l))
+                    })
+                    .count();
+                let _ = tx.send((written, sink.dropped()));
+            });
+            let got = rx.recv_timeout(Duration::from_secs(10));
+            assert_eq!(got, Ok((0, LINES)), "{name}");
+        }
+        let written = std::fs::metadata(&path).expect("stat").len();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, 0);
     }
 
     /// 通知行の書き出しに失敗したら件数は保持される（SEC-4）。

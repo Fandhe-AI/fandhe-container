@@ -205,7 +205,10 @@ impl StderrSink {
     /// - 前提: start の作業スレッドか、報告を試みた後の入口スレッドで呼ぶ（監視ループでは呼ばない。REPAIR-5）
     /// - 書き込みに期限は無い。書いている間はロックを持たず、その間のほかのスレッドの行は捨てる
     /// - 書き手が無ければ [`Self::emit`] の結果を返す
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "非 Linux では呼び出し元（start の経路）が無い")
+    )]
     pub(crate) fn emit_or_write(&self, bytes: Vec<u8>) -> EmitOutcome {
         let lock = || self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let taken = {

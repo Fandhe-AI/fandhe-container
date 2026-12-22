@@ -230,8 +230,14 @@ prlimit --pid "$1" --nproc=1: && echo && read -r _ && prlimit --pid "$1" --nproc
     pub fn fork_again_reaches_the_log(extra: &[&str]) {
         let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
         cmd.arg(FORK_AGAIN_ROLE).args(extra);
-        let out = super::reap::output_within(&mut cmd, Duration::from_secs(60))
-            .expect("run the fork-again role");
+        // 書き手の thread が無い場面は、通常ファイルの stderr へは書かない（REPAIR-5）。pipe で受ける。
+        let out = super::reap::output_within_mode(
+            &mut cmd,
+            Duration::from_secs(60),
+            1 << 20,
+            super::reap::CaptureMode::Pipes,
+        )
+        .expect("run the fork-again role");
         let text = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{}: {text}", out.status);
         let lines: Vec<&str> = text

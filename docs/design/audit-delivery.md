@@ -161,6 +161,12 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 - 成功した start で直接書くのはこの枠だけに絞る（監視に入る前の入口スレッドが期限なしで止まり得るため）。ほかの行は専用スレッドを作れなければ捨てる
 - 上限を超えた行は捨て、件数を `rejection_audit_record_failed_dropped` の `count` で 1 行出す
 
+起動結果の報告（`FCSUP1`）も、専用スレッドを作れないときだけ入口スレッドが直接書く（#5734・ERR-1・REPAIR-5）。
+
+- 結果チャネルの FIFO を `/proc/self/fd` から `O_NONBLOCK` で開き直して 1 回だけ書き、すぐ閉じる。待たない。共有の記述のフラグは変えない
+- 報告は `PIPE_BUF` 以下なので、全部届くか 1 バイトも届かないかのどちらか。満杯・開き直せない・期限を超えた前の書き込みが残っているときは、書かずに失敗とする（呼び出し元からは従来どおり報告なしの終了に見える）
+- 順序は変わらない。報告を試みた後に、遅延バッファの flush が上の表の行を書く
+
 残余（#4930）:
 
 - supervisor のログの FS が止まると、入口スレッドの直接の書き込みは戻らない（報告を試みた後なので、呼び出し元は結果を受け取れる）。成功した start でも、専用スレッドを作れず `rejection_audit_record_failed` があるときは同じで、コンテナは動いたまま監視に入れない
@@ -170,7 +176,7 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 - リレーの応答が期限に間に合わなければ、親は `Timeout` だけを知り、副原因は付かない
 - exec の親の seccomp の応答者（`ExecResponder`）は記録先がリレーではなく `FileAuditSink` で、副原因を件数に分けない（読み手の plugin-cri の診断が `primary` の欄を受けないため。[#5733](https://github.com/Fandhe-AI/fandhe-container/issues/5733)）
 - 起動の前の確かめ（`probe()`）の失敗は、副原因をログに残さない（[#5732](https://github.com/Fandhe-AI/fandhe-container/issues/5732)）
-- プロセス数の上限では、起動結果の報告（`FCSUP1`）も専用スレッドを作れず書けない（[#5734](https://github.com/Fandhe-AI/fandhe-container/issues/5734)）
+- 呼び出し元（CLI・plugin-cri）も上限に達していると、報告を読むスレッドを作れず、届いた報告を受け取れない（コードの読み。未確認。[#5740](https://github.com/Fandhe-AI/fandhe-container/issues/5740)）
 
 ## 8. 配線状況の一覧（マウント検証/API 層など）
 

@@ -7,7 +7,7 @@
 #   FANDHE_INSTALL_TEST_SANDBOX 経由で本番と同じ検査コードを通る。
 # 期限の照合（REPAIR-5）: 期限なしの呼び出しが残っていないことを 3 通りで確かめる。
 #   (1) どのスタブも親プロセスが timeout(1) であることを呼び出しごとに確かめる（全ケースが対象）。
-#   (2) 成功する更新 1 回の呼び出し列を記録し、その 1 件ずつをハングさせた実行をすべて行う（期限 1 秒へ短縮）。止まった位置に
+#   (2) 成功する更新 1 回の呼び出し列を記録し、その 1 件ずつをハングさせた実行をすべて行う（期限を SHORT_TIMEOUT 秒へ短縮）。止まった位置に
 #       応じた終了コード・1 行目の code・結果の行・最終ファイルの組み合わせ・退避ファイルの有無を照合する。
 #   (3) インストーラの本文に、期限なしの外部コマンド・親シェルのファイル検査・配置先へのリダイレクトが無いことを静的に確かめる。
 #   経過秒はきつく照合しない（CI では他の自己テストと並列に走るため）。各実行を外側の timeout で包み、ハングしたまま
@@ -49,8 +49,9 @@ MUTATING='^(chown|chmod|setcap|mkdir|mktemp|dd|ln|mv|rm) '
 ATTR_AND_REPLACE='^(chown|chmod|setcap|ln|mv) '
 # インストーラ 1 回を包む外側の期限（秒）。ハングの注入が期限で止まらなかったときに自己テスト自体を止めないため。
 OUTER_TIMEOUT=60
-# 期限の照合で使うインストーラ側の期限（秒）。
-SHORT_TIMEOUT=1
+# 期限の照合で使うインストーラ側の期限（秒）。注入していない呼び出し（後始末の rm など）にも掛かるので、CI の並列実行で
+# 1 秒ほど止まっても超えない値にする（超えると、ハングさせていない操作まで期限超過になり照合が揺れる）。
+SHORT_TIMEOUT=3
 SB=""
 
 # 新しい sandbox（スタブ・入力元・配置先）を作る。
@@ -875,6 +876,10 @@ extra_case cli-renamed-then-hang old "STUB_HANG_AFTER=mv:1"
 extra_case supervisor-renamed-then-hang old "STUB_HANG_AFTER=mv:2"
 extra_case launcher-renamed-then-hang old "STUB_HANG_AFTER=mv:3"
 extra_case cleanup-timeout-after-failure old STUB_SETCAP_MODE=eperm "STUB_HANG=rm:1"
+# 削除は済んだが応答が返らない（rm は期限超過の終了コードになるが、ファイルはもう無い）。
+extra_case cleanup-removed-then-hang old STUB_SETCAP_MODE=eperm "STUB_HANG_AFTER=rm:1"
+extra_case backup-removed-then-hang old "STUB_HANG_AFTER=rm:1"
+extra_case fresh-removed-then-hang fresh "STUB_FAIL=mv:3" "STUB_HANG_AFTER=rm:1"
 extra_case fresh-launcher-rename-timeout fresh "STUB_HANG=mv:3"
 extra_case fresh-restore-timeout fresh "STUB_FAIL=mv:3" "STUB_HANG=rm:1"
 # 新規インストールでは退避ファイルの読み戻し（stat 2 回）が無いので、同じ stat は 2 つ前の番号になる。
@@ -1036,6 +1041,32 @@ for name in "${extra_names[@]}"; do
       eq "${name}: stderr is two lines" 2 "$(wc -l <"${SB}/err" | tr -d ' ')"
       eq "${name}: files" "OLD-LAUNCHER OLD-SUPERVISOR OLD-CLI" "$(launcher_content) $(supervisor_content) $(cli_content)"
       eq "${name}: file count" 4 "$(dest_count)"
+      ;;
+    cleanup-removed-then-hang)
+      # 一時ファイルは消えているので、消せなかったという警告を出さない（stderr は原因の 1 行だけ）。
+      check_bounded_case "${name}" "hang-after rm:1"
+      eq "${name}: exit code" 1 "${rc}"
+      eq "${name}: stderr code" "error: setcap-failed:" "$(stderr_head)"
+      eq "${name}: stderr is one line" 1 "$(wc -l <"${SB}/err" | tr -d ' ')"
+      eq "${name}: files" "OLD-LAUNCHER OLD-SUPERVISOR OLD-CLI" "$(launcher_content) $(supervisor_content) $(cli_content)"
+      eq "${name}: file count" 3 "$(dest_count)"
+      ;;
+    backup-removed-then-hang)
+      # 置換は成功し、退避ファイルも消えている: 警告は出ない。
+      check_bounded_case "${name}" "hang-after rm:1"
+      eq "${name}: exit code" 0 "${rc}"
+      eq "${name}: stderr empty" "" "$(cat "${SB}/err")"
+      eq "${name}: files" "NEW-LAUNCHER NEW-SUPERVISOR NEW-CLI" "$(launcher_content) $(supervisor_content) $(cli_content)"
+      eq "${name}: file count" 3 "$(dest_count)"
+      ;;
+    fresh-removed-then-hang)
+      # 新規の配置先から新しい supervisor を消せている: restore-failed ではなく rolled-back で報告する。
+      check_bounded_case "${name}" "fail mv:3 hang-after rm:1"
+      eq "${name}: exit code" 1 "${rc}"
+      eq "${name}: no restore-failed line" 0 "$(count_err '^error: restore-failed: ')"
+      eq "${name}: outcome line" 1 "$(count_err '^warning: rolled-back: .*; nothing is installed$')"
+      eq "${name}: stderr is two lines" 2 "$(wc -l <"${SB}/err" | tr -d ' ')"
+      eq "${name}: file count" 0 "$(dest_count)"
       ;;
     fresh-launcher-rename-timeout)
       check_bounded_case "${name}" "hang mv:3"

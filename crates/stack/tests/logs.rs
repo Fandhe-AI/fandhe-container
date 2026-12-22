@@ -4,6 +4,9 @@
 //! 事前検査でのソース未呼び出し、失敗の区別、秘密値の非露出を具体値で照合する。
 //! 実プロセスを起動しないため既定のテスト集合で走る。範囲外: 本番アダプタ・CLI 結線（#3639）。
 
+#[path = "support/evil_names.rs"]
+mod evil_names;
+
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -248,4 +251,44 @@ fn stack_8_logs_write_zero_is_output_error() {
     assert!(matches!(e, LogsError::Output));
     let e = logs(&services(), "web", &mut Swallow, &mut ZeroWriter).unwrap_err();
     assert!(matches!(e, LogsError::Output));
+}
+
+/// STACK-2・ERR-1・SEC-1: `logs` の失敗の `Display` はサービス名を含まない固定文になる。
+///
+/// 悪意ある名前は文字種検証で `InvalidServiceName` になるため、名前を持つ変種は通る名前で経路を照合し、
+/// 悪意ある名前は変種を直接作って照合する。`logs` は CLI に未結線のため、実バイナリでは確かめられない。
+#[test]
+fn stack_2_logs_error_display_hides_names() {
+    let unknown_text = "NOT_FOUND: service not found";
+    let source_text = "UNAVAILABLE: failed to read service logs: UNAVAILABLE: supervisor down";
+    let down = LogSourceError::new("UNAVAILABLE", "supervisor down", 9);
+    let mut out = Vec::new();
+
+    let e = logs(&services(), "nope", &mut fake(), &mut out).unwrap_err();
+    assert_eq!(e.to_string(), unknown_text);
+    assert!(matches!(e, LogsError::UnknownService { service } if service == "nope"));
+
+    let mut src = fake();
+    src.fail = Some(down.clone());
+    let e = logs(&services(), "web", &mut src, &mut out).unwrap_err();
+    assert_eq!(e.to_string(), source_text);
+    assert!(matches!(e, LogsError::Source { service, .. } if service == "web"));
+
+    for evil in evil_names::evil_names() {
+        let e = logs(&services(), &evil, &mut fake(), &mut out).unwrap_err();
+        assert_eq!(
+            e.to_string().as_bytes(),
+            b"INVALID_ARGUMENT: invalid service name"
+        );
+        let unknown = LogsError::UnknownService {
+            service: evil.clone(),
+        };
+        assert_eq!(unknown.to_string().as_bytes(), unknown_text.as_bytes());
+        let source = LogsError::Source {
+            service: evil,
+            source: down.clone(),
+        };
+        assert_eq!(source.to_string().as_bytes(), source_text.as_bytes());
+    }
+    assert!(out.is_empty());
 }

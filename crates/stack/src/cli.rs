@@ -10,6 +10,12 @@ pub mod logs;
 pub mod ps;
 pub mod up;
 
+#[cfg(test)]
+#[path = "../tests/support/evil_names.rs"]
+mod evil_names;
+#[cfg(test)]
+use evil_names::evil_names;
+
 pub use down::{
     DownError, DownFailure, DownReport, DownStepReport, ServiceStopper, StopError, StopOutcome,
     down,

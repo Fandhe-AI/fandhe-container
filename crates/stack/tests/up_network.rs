@@ -8,15 +8,21 @@
 //! 範囲外（#3639 で追跡）: 実 netns / pasta への接続の確認。本番 launcher が入った後に
 //! cli の rootless + pasta の実機前提試験で行う（必要環境: Linux・非 root・pasta・AppArmor の緩和。
 //! STACK-8・NET-9）。
+//!
+//! エラー表示の試験を実バイナリで行わない理由: `up` は信頼できる pasta が無いと計画の検証まで届かず、
+//! CLI は `Display` でなく固定文の `message()` を出すため、`Display` の漏れを検出できない。
+
+#[path = "support/evil_names.rs"]
+mod evil_names;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
 use fandhe_container_stack::cli::{
-    LaunchError, LaunchRequest, LaunchedService, NetworkProvisionError, NetworkProvisioner,
-    NetworkRequest, ProvisionOutcome, ProvisionedNetwork, ServiceLauncher, UpFailure, UpPolicy,
-    UpProject, UpReport, up,
+    LaunchError, LaunchRequest, LaunchedService, NetworkPlanError, NetworkProvisionError,
+    NetworkProvisioner, NetworkRequest, ProvisionOutcome, ProvisionedNetwork, ServiceLauncher,
+    UpError, UpFailure, UpPolicy, UpProject, UpReport, up,
 };
 use fandhe_container_stack::depends_on::wait::{
     DependencyObservation, DependencyObserver, ObserveError, WaitClock, WaitPolicy,
@@ -306,4 +312,75 @@ fn stack_8_network_error_does_not_leak_service_env() {
     let plan =
         fandhe_container_stack::cli::plan_networks(&parsed.services, &parsed.networks).unwrap();
     assert_eq!(plan.attachment_for("a").unwrap().name(), "n");
+}
+
+/// TOML の基本文字列（制御文字は `\uXXXX` で書く）。
+fn toml_str(s: &str) -> String {
+    let body: String = s
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                format!("\\u{:04X}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    format!("\"{body}\"")
+}
+
+/// STACK-2・ERR-1・SEC-1: 悪意ある名前を持つ定義の計画の失敗は、`UpError`・`UpFailure` の `Display` が固定文になり、
+/// 名前はフィールドに生のまま残る。
+#[test]
+fn stack_2_up_network_error_display_hides_names() {
+    for evil in evil_names::evil_names() {
+        let q = toml_str(&evil);
+        let cases = [
+            (
+                format!(
+                    "[services.{q}]\nimage = \"x\"\nnetworks = [\"n\", \"m\"]\n[networks.n]\n[networks.m]\n"
+                ),
+                NetworkPlanError::MultipleNetworks {
+                    service: evil.clone(),
+                },
+                "a service may join at most one network",
+            ),
+            (
+                format!("[services.{q}]\nimage = \"x\"\nnetworks = [{q}]\n"),
+                NetworkPlanError::NotDefined {
+                    service: evil.clone(),
+                    network: evil.clone(),
+                },
+                "service references an undefined network",
+            ),
+            (
+                format!("[services.a]\nimage = \"x\"\nnetworks = [{q}]\n[networks.{q}]\n"),
+                NetworkPlanError::InvalidName {
+                    network: evil.clone(),
+                },
+                "network name is reserved or malformed",
+            ),
+            // driver の検査に届くのは規則に合う名前だけなので、悪意ある値は driver 側に置く。
+            (
+                format!(
+                    "[services.a]\nimage = \"x\"\nnetworks = [\"n\"]\n[networks.n]\ndriver = {q}\n"
+                ),
+                NetworkPlanError::UnsupportedDriver {
+                    network: "n".to_owned(),
+                },
+                "network driver is not supported",
+            ),
+        ];
+        for (src, plan_error, want) in cases {
+            let (res, w) = run(&src, World::default());
+            let f = res.unwrap_err();
+            assert_eq!(f.error(), &UpError::Network(plan_error));
+            assert_eq!(f.error().to_string().as_bytes(), want.as_bytes());
+            assert_eq!(
+                f.to_string().as_bytes(),
+                format!("{want} (launched: 0)").as_bytes()
+            );
+            assert_nothing_happened(&w);
+        }
+    }
 }

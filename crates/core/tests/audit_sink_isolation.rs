@@ -608,6 +608,9 @@ mod imp {
         let detailed = sink.record_detailed(&record());
         // supervisor が使う期限つきの経路でも、集約コードと種別つきの文言が同じであること（REPAIR-12）。
         let until = sink.record_until(&record(), Instant::now() + Duration::from_secs(5));
+        // 起動の前の確かめと、中継の helper 自身の fork も同じ上限に当たる（#5732）。
+        let probe = sink.probe_primary();
+        let spawned = ControlAuditRelay::spawn(sink).map(drop);
         if let Err(e) = FileAuditSink::set_process_soft_limit_for_test(old) {
             panic!("restoring RLIMIT_NPROC must succeed: {e}");
         }
@@ -634,6 +637,16 @@ mod imp {
         );
         let detailed = detailed.unwrap_err();
         let until = until.unwrap_err();
+        let shown = |r: Result<(), fandhe_container_core::traits::TraitError>| {
+            r.map_err(|e| format!("{:?}:{}:{:?}", e.code(), e.message(), e.detail()))
+        };
+        assert_eq!(
+            [shown(probe), shown(spawned)],
+            [
+                Err("Unavailable:the audit log cannot be opened for appending (primary: isolation_fork_again):Some(IsolationForkAgain)".to_owned()),
+                Err("Unavailable:failed to start the audit relay:Some(IsolationForkAgain)".to_owned()),
+            ]
+        );
         assert_eq!(
             (e.detail(), until.detail()),
             (
@@ -671,6 +684,8 @@ mod imp {
         let relay =
             ControlAuditRelay::spawn_with_helper_nproc_soft_for_test(limited_sink, 1).unwrap();
         let limited = relay.record(&record());
+        // 起動の前の確かめも、記録と同じ応答で種別を返す（#5732）。
+        let probed = relay.probe();
         drop(relay);
         let e = match limited {
             Ok(()) => {
@@ -697,12 +712,14 @@ mod imp {
         assert_eq!(
             (
                 format!("{:?}:{}:{:?}", e.code(), e.message(), e.detail()),
+                probed,
                 after,
                 std::fs::read(&marker).ok()
             ),
             (
                 "Internal:the audit record was not persisted (primary: isolation_fork_again):Some(IsolationForkAgain)"
                     .to_string(),
+                Err(e.clone()),
                 Ok(()),
                 Some(b"primary-ran".to_vec())
             )

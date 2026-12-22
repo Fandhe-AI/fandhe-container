@@ -11,6 +11,7 @@
 //! もう 1 つの場面では、`RLIMIT_NPROC` を下げた helper の relay へ pasta の改ざんの疑いを配送し、構造化ログの出口に
 //! `pasta_audit_unavailable` が副原因つきで出ることを照合する（REPAIR-4・NET-9・#4931）。同じ relay で、制御チャネルの別 uid の
 //! 拒否の `control_audit_unavailable` と、seccomp の通知の集計 `seccomp_audit_unrecorded` も照合する（#4930）。
+//! 起動の前の確かめ（`probe`）が同じ理由で失敗したときの `audit_relay_unavailable` も照合する（#5732）。
 //! 自プロセスも `RLIMIT_NPROC` に達していてログの出口の専用スレッドを作れない場合は、出口がプロセスで 1 つのため自分を子として
 //! 再実行して照合する（#4930）。
 //!
@@ -213,11 +214,12 @@ mod linux {
             .probe()
             .unwrap_or_else(|e| panic!("probe the audit log: {e}"));
         let relay: Arc<dyn AuditSink> = Arc::new(relay);
-        let limited: Arc<dyn AuditSink> = Arc::new(
-            default_audit_sink(Some(root.clone()))
-                .and_then(|sink| ControlAuditRelay::spawn_with_helper_nproc_soft_for_test(sink, 1))
-                .unwrap_or_else(|e| panic!("spawn the limited audit relay: {e}")),
-        );
+        let limited_relay = default_audit_sink(Some(root.clone()))
+            .and_then(|sink| ControlAuditRelay::spawn_with_helper_nproc_soft_for_test(sink, 1))
+            .unwrap_or_else(|e| panic!("spawn the limited audit relay: {e}"));
+        // 本番の入口の `open_control_audit_relay` と同じ確かめ（上限が免除される環境では成功する）。
+        let probe_error = limited_relay.probe().err();
+        let limited: Arc<dyn AuditSink> = Arc::new(limited_relay);
 
         // 書き先を差し替えられるのは、最初のログ（下の `run_start`）より前だけ。
         let log = SharedBuf::default();
@@ -291,7 +293,8 @@ mod linux {
         }
 
         pasta_fork_again_reaches_the_log(&root, &store, id.clone(), &timeouts, &limited, &log);
-        relay_callers_report_fork_again(id, &limited, &log);
+        relay_callers_report_fork_again(id.clone(), &limited, &log);
+        probe_fork_again_reaches_the_log(&root, &store, id, &timeouts, probe_error, &log);
 
         drop(relay);
         let _ = std::fs::remove_dir_all(&base);
@@ -359,6 +362,51 @@ mod linux {
         println!(
             "start_destination_audit_relay: fork_again of the relay helper reached the log as isolation_fork_again"
         );
+    }
+
+    /// SEC-4・REPAIR-4・REPAIR-12・#5732: 起動の前の確かめが relay の helper の fork の `EAGAIN` で失敗すると、start は
+    /// 拒否され、報告の後に `audit_relay_unavailable` が副原因 `isolation_fork_again` つきで 1 行出る。
+    fn probe_fork_again_reaches_the_log(
+        root: &Path,
+        store: &Arc<dyn StateStore>,
+        id: ContainerId,
+        timeouts: &StartTimeouts,
+        probe_error: Option<TraitError>,
+        log: &SharedBuf,
+    ) {
+        let Some(error) = probe_error else {
+            assert!(super::nproc_limit::skip_if_exempt("fork_again of probe"));
+            return;
+        };
+        let deps = ProductionStartDeps::new(root.to_path_buf());
+        let logs = deps.pasta_log_buffer();
+        logs.push_audit_relay_unavailable(&error);
+        let result = run_start_after_options_worker_for_test(
+            || Err(TraitError::new(ErrorCode::FailedPrecondition, "refused")),
+            |e| Box::new(deps.with_container_options_error(e.expect("the worker fails"))),
+            &logs,
+            None,
+            store,
+            &StartRequest::new(id),
+            timeouts,
+            Some(Instant::now() + Duration::from_secs(30)),
+            &mut Vec::new(),
+        );
+        assert!(result.is_err(), "the start must be refused");
+        assert_eq!(flush_stderr(Duration::from_secs(5)), EmitOutcome::Written);
+        let text = String::from_utf8(log.0.lock().expect("log buffer").clone()).expect("UTF-8");
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("audit_relay_unavailable"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                r#"{"component":"supervisor","event":"audit_relay_unavailable","code":"INTERNAL","primary":"isolation_fork_again"}"#
+            ],
+            "{text}"
+        );
+        println!("start_destination_audit_relay: fork_again of the probe reached the log");
     }
 
     /// 子の役: ログの書き先を自分の stderr にし、2c の作業スレッドの中で自プロセスの `RLIMIT_NPROC` も下げてから、

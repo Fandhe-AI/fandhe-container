@@ -204,6 +204,7 @@ fn sec4_start_delivers_permission_denied_to_audit_log() {
 
 /// SEC-4・REPAIR-4: 記録先(`@audit.log`)がディレクトリで開けないときも start は拒否され(fail-closed)、
 /// 状態は Created のまま報告は 1 行になる(記録先の失敗で起動を通さない)。
+/// 原因は supervisor のログの `audit_relay_unavailable` 1 行に残る(副原因が無いので `primary` は付かない。#5732)。
 #[test]
 fn sec4_start_with_unwritable_audit_log_is_still_refused() {
     let env = Env::new();
@@ -217,4 +218,17 @@ fn sec4_start_with_unwritable_audit_log_is_still_refused() {
     let store = open_default_store(Some(env.root.clone())).unwrap();
     let st = store.get(&GetStateRequest::new(id)).unwrap();
     assert_eq!(st.status().state(), ContainerState::Created);
+    let log = env.root.join(format!("@supervisor-logs/{CONTAINER}.log"));
+    let log = std::fs::read_to_string(log).expect("read the supervisor log");
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("audit_relay_unavailable"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            r#"stderr {"component":"supervisor","event":"audit_relay_unavailable","code":"INTERNAL"}"#
+        ],
+        "{log}"
+    );
 }

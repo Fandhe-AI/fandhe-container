@@ -16,6 +16,16 @@ use std::sync::Arc;
 use fandhe_container_core::audit_log::{ControlAuditRelay, FileAuditSink};
 use fandhe_container_core::traits::TraitError;
 
+/// [`open_audit_relay_in`] の失敗で起動しないときに stderr へ出す 1 行（改行なし。SEC-4・REPAIR-4）。
+/// 固定文言とコードだけで、副原因（固定の語彙）があるときだけ末尾に ` (primary: <token>)` を足す。
+pub fn open_failure_line(error: &TraitError) -> String {
+    let primary = error
+        .detail()
+        .map_or(String::new(), |d| format!(" (primary: {})", d.as_str()));
+    let code = error.code().as_str();
+    format!("error: {code}: failed to open the audit log{primary}")
+}
+
 /// 監査専用の helper を fork して記録先を確かめる。`state_root` が `None` なら既定の状態ルート。
 /// 失敗したら型付きの `TraitError` をそのまま返す（表示用のコードトークンへの変換は呼び出し側の `main.rs`）。
 pub fn open_audit_relay_in(

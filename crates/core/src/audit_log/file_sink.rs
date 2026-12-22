@@ -1098,11 +1098,13 @@ impl FileAuditSink {
     /// 隔離した子で [`AuditFileWriter::open`] と [`AuditFileWriter::probe_append`] を行い(別プロセスが flock を保持していれば拒否する)、時間切れは `PRIMARY_WRITE_TIMEOUT` で打ち切る。
     /// `@audit.log` がディレクトリ・symlink・権限不足などで開けなければ失敗を返す。代替経路（カーネル監査）は書かずに
     /// 確かめられないため対象外で、確かめられるのは主経路だけ（呼び出し元は失敗を起動拒否に使う）。
+    /// 隔離の fork が `EAGAIN` なら、`Unavailable` に副原因 [`ErrorDetail::IsolationForkAgain`] を付ける（REPAIR-4）。
     pub fn probe_primary(&self) -> Result<(), TraitError> {
-        let fail = |_: AuditWriteError| {
-            TraitError::new(
+        let fail = |e: AuditWriteError| {
+            with_primary_kind(
                 crate::traits::ErrorCode::Unavailable,
                 "the audit log cannot be opened for appending",
+                Some(e.kind()),
             )
         };
         match self.isolation {

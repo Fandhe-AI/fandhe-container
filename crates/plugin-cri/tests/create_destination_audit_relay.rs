@@ -8,7 +8,8 @@
 //!
 //! もう 1 つの場面では、relay の helper の `RLIMIT_NPROC` を下げて記録用の fork を `EAGAIN` にし、本番の構造化ログの出口
 //! （プロセスの stderr）に `create_audit_record_failed`（#4931）と、peer 認証の拒否の `plugin_peer_audit_unavailable`（#4930）が
-//! 副原因つきで出ることを照合する（REPAIR-4）。出口は実 stderr に固定なので、自分を子として再実行して読む。
+//! 副原因つきで出ることを照合する（REPAIR-4）。
+//! 起動の前の確かめの失敗の 1 行（#5732）も同じ場面で照合する。出口は実 stderr に固定なので、自分を子として再実行して読む。
 //! 同じ照合を、子の側も `RLIMIT_NPROC` に達していて出口の専用 thread を作れない場合でも行う（#4930）。
 //!
 //! `ControlAuditRelay::spawn` は単一スレッドの呼び出し元を要求するため `harness = false` の単一スレッド `main` で動かす。
@@ -53,6 +54,7 @@ mod linux {
         ContainerId, ContainerRuntime, CreateRequest, ErrorCode, GetStateRequest, StateStore,
     };
     use fandhe_container_plugin_cri::adapter::CoreLifecycleRuntime;
+    use fandhe_container_plugin_cri::audit_relay::open_failure_line;
     use fandhe_container_plugin_cri::telemetry::{PeerAuditForwarder, stderr_sink};
 
     /// 遡り・rootfs 全体・相対 `..`（core の `create_mount_audit_delivery` と同じ 3 ケース）。
@@ -175,6 +177,10 @@ mod linux {
         let out =
             super::reap::output_within(&mut prlimit, Duration::from_secs(10)).expect("run prlimit");
         assert!(out.status.success(), "prlimit: {out:?}");
+        // 起動の前の確かめが同じ上限で失敗したときに `main.rs` が出す 1 行（#5732）。
+        if let Err(e) = relay.probe() {
+            eprintln!("{}", open_failure_line(&e));
+        }
         if std::env::args().any(|a| a == NO_WRITER) {
             start_the_sink_without_a_writer();
         }
@@ -244,7 +250,8 @@ prlimit --pid "$1" --nproc=1: && echo && read -r _ && prlimit --pid "$1" --nproc
         let lines: Vec<&str> = text
             .lines()
             .filter(|l| {
-                l.contains("create_audit_record_failed")
+                l.contains("failed to open the audit log")
+                    || l.contains("create_audit_record_failed")
                     || l.contains("plugin_peer_audit_unavailable")
             })
             .collect();
@@ -259,6 +266,7 @@ prlimit --pid "$1" --nproc=1: && echo && read -r _ && prlimit --pid "$1" --nproc
         assert_eq!(
             lines,
             [
+                "error: INTERNAL: failed to open the audit log (primary: isolation_fork_again)",
                 r#"{"component":"plugin-cri","event":"create_audit_record_failed","outcome":"error","code":"INTERNAL","primary":"isolation_fork_again"}"#,
                 r#"{"event":"plugin_peer_audit_unavailable","outcome":"error","reason":"plugin_peer_uid_mismatch","primary":"isolation_fork_again"}"#,
             ],

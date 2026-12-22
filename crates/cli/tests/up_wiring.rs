@@ -3,6 +3,7 @@
 //! 実バイナリ `fandhe-container up` を起動し、**副作用より前の拒否**を具体値で照合する。root・ネットワークは使わず、イメージは試験用の在庫に自前で置く
 //! ため既定のテスト集合で走る（Linux のみ。非 Linux は `UNIMPLEMENTED` の固定値だけ照合する）。照合する不変条件は
 //! 「拒否されたら子プロセスの起動もネットワークの作成も bundle の作成もゼロ」で、状態ルートに `.stack` が現れないことで確かめる。
+//! 例外は `env/` の寿命の試験で、ネットワークを使わないサービスを本物の `create` まで通す。
 //! 子プロセスを偽物に差し替えて create → start の argv の列・期限・終了コードを照合する試験は、cli crate の
 //! `commands::up::launcher` の単体試験にある。実イメージでの通し確認は実機前提試験（後続 issue）。
 
@@ -547,4 +548,33 @@ fn stack8_5766_cycle_and_unsupported_wait_are_named() {
         "UNIMPLEMENTED",
         "dependency condition is not supported yet: web -> db",
     );
+}
+
+/// STACK-8・SEC-1: 本物の `create` に `env_files` と `env` の値が渡り（`env` が勝つ）、`up` の後に `env/` は残らない。
+///
+/// イメージに `command` の実体が無く、`start` の失敗の仕方は環境（supervisor の有無・user namespace）で変わるので照合しない。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_4787_real_create_receives_env_and_env_dir_is_gone() {
+    use fandhe_container_core::traits::ContainerId;
+    use fandhe_container_supervisor::container_options::store::read;
+    let d = Dirs::new("env-create");
+    let image = seed(&d);
+    std::fs::write(d.project.join("app.env"), "TOKEN=from-file\nMODE=file\n").expect("app.env");
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\nenv_files = [\"app.env\"]\n[services.web.env]\nMODE = \"inline\"\n"
+    ));
+    let (_, _, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    assert!(!stderr.contains("create subprocess"), "{stderr}");
+    assert!(!stderr.contains("up_env_removal_failed"), "{stderr}");
+
+    let id = ContainerId::new("shop.web").expect("id");
+    let options = read(&d.state, &id).expect("read").expect("created");
+    assert_eq!(options.env(), ["TOKEN=from-file", "MODE=inline"]);
+    let bundle = d.state.join(".stack/bundles/shop.web");
+    assert_eq!(
+        std::fs::read(bundle.join("rootfs/etc/os")).expect("rootfs"),
+        b"upper"
+    );
+    assert!(bundle.join("env").symlink_metadata().is_err());
 }

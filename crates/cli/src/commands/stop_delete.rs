@@ -892,6 +892,26 @@ fn remove_pasta_leftovers_after_delete(store: &dyn StateStore, req: &DeleteReque
     );
 }
 
+/// `up` の bundle の `env/` の削除失敗の警告(stderr に 1 行の JSON。ERR-1)。パス・errno・ID は含めない。
+#[cfg(target_os = "linux")]
+fn up_env_removal_warning(code: ErrorCode) -> String {
+    code_message_warning(
+        EVT_UP_ENV_REMOVAL,
+        code,
+        "service env files removal failed; leftover files may remain",
+    )
+}
+
+/// [`up_env_removal_warning`] を期限つきで stderr に出す。呼び出し元の結果は変えない。
+#[cfg(target_os = "linux")]
+pub(super) fn warn_up_env_removal(code: ErrorCode) {
+    emit_warning_bounded(
+        up_env_removal_warning(code),
+        write_warning_to_stderr,
+        WARNING_WRITE_TIMEOUT,
+    );
+}
+
 /// ID 単位のロック(`create` が起動オプション文書の書き込みで取るものと同じ `@container-options/@locks/<id>`)を
 /// 保持したまま、不在確認から削除までを直列化する(NET-12)。
 ///
@@ -1045,6 +1065,8 @@ const EVT_CONTAINER_LOG_REMOVAL: LogEvent = warn_event("container_log_removal_fa
 const EVT_OPTIONS_REMOVAL: LogEvent = warn_event("container_options_removal_failed");
 const EVT_ETC_FILES_REMOVAL: LogEvent = warn_event("etc_files_removal_failed");
 const EVT_PASTA_REMOVAL: LogEvent = warn_event("pasta_run_dir_removal_failed");
+#[cfg(target_os = "linux")]
+const EVT_UP_ENV_REMOVAL: LogEvent = warn_event("up_env_removal_failed");
 
 /// 警告行（level `warn`）を LF 終端の文字列で組む。符号化に失敗したら空文字列（出さない。delete の成功は変えない）。
 ///
@@ -1368,6 +1390,11 @@ mod tests {
             (
                 "pasta_run_dir_removal_failed",
                 pasta_removal_warning(ErrorCode::Internal),
+            ),
+            #[cfg(target_os = "linux")]
+            (
+                "up_env_removal_failed",
+                up_env_removal_warning(ErrorCode::Internal),
             ),
             (
                 "container_options_removal_failed",

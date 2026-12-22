@@ -20,7 +20,8 @@
 //!     `raise(3)` だけを呼ぶ
 //!   - `record_for_test`（feature `signal-test-support` のときだけ。結合試験の plugin 役用）: 受信番号を `AtomicI32` へ store するだけ
 //! - 転送の条件（登録したプロセス自身だけが転送する・`sa_mask`）は `forward_and_reraise` の doc。
-//!   公開は安全な `pub(crate)` の [`install_forwarding_handler`]・[`reset_child_signal_if_ignored`] と、
+//!   公開は安全な `pub(crate)` の [`install_forwarding_handler`]・[`reset_child_signal_if_ignored`]・
+//!   `set_parent_death_sigkill`（Linux。`exec` の再実行の入口）・`bind_child_to_parent_lifetime`（Linux。`up` の子）と、
 //!   feature `signal-test-support` の試験用 API のみ。
 
 #![cfg(unix)]
@@ -770,7 +771,12 @@ pub(crate) use imp::{install_forwarding_handler, reset_child_signal_if_ignored};
 /// 子は exec の前に `prctl` を呼び、続けて実際の親が spawn 時の親のままであることを確かめる（設定前に親が
 /// 終わっていた競合では exec せず失敗させ、`spawn` が `Err` になる。fail-closed）。`PR_SET_PDEATHSIG` は
 /// 「親を生成したスレッド」の終了に結びつくため、呼び出しはプロセスの存続中に居続けるスレッド（`up` では main）で行うこと。
-/// 確認していない libc では `prctl` の設定が `Unsupported` となり、`spawn` は失敗する。
+///
+/// - 前提: `cmd` の実行ファイル（`up` では CLI 自身）は setuid / setgid でもファイル capability つきでもない。
+///   カーネルはそれらの exec で設定を黙って外すため、子は親の終了に追従しなくなる（`PR_SET_PDEATHSIG(2const)`）。
+/// - 確認していない環境（`imp` の対象外の libc・アーキテクチャ）: 設定が `Unsupported` となり `spawn` は失敗するため、
+///   `up` は起動しない（fail-closed）。plugin crate の同名の設定は、分離の境界ではない後始末の補助として、
+///   未対応のアーキテクチャでは設定を省いて起動を続ける（`crates/plugin/src/sys.rs`）。
 #[cfg(target_os = "linux")]
 pub(crate) fn bind_child_to_parent_lifetime(cmd: &mut std::process::Command) {
     use std::os::unix::process::CommandExt as _;

@@ -20,13 +20,37 @@ STACK-8・STACK-2・STACK-10・SEC-1・TASK-155・#4638（判断の出典は #46
 
 - 同じ ID の状態記録がある: `ALREADY_EXISTS`（事前検査で全サービス分を先に見る。再利用は未実装）。
 - 記録は無いが `rootfs/` が残っている: `FAILED_PRECONDITION`。回収は、記録が無いことを確かめたうえで該当 bundle ディレクトリを手動で削除する。
-- 期限で kill した `create` は展開途中の rootfs を残しうる。同じ手順で回収する。
+- 途中で終わった `create` の残り: 下の「中断と回収」。
+
+### `env/` の寿命（SEC-1・#4787）
+
+`env/` には `env_files` の複製（`<n>.env`）と `env` から作った `inline.env` があり、資格情報を含みうる。使うのは `create` の `--env-file` だけで、`start` は読まない。
+
+- `create` の子が終わった時点（成功・失敗・期限切れ）と、bundle の書き込みが失敗した時点で、`up` が `env/` を木ごと消す。消せないときは `up` の結果を変えず、警告 `up_env_removal_failed` を stderr に 1 行出す。
+- `up` 自身が SIGKILL などで止まると残る。状態記録も `rootfs/` も無ければ、同じサービスの次の `up` が bundle を作り直す前に消す。
+- 状態記録か `rootfs/` が残っているときは自動では消えない。記録があれば `delete <ID>` してから、上の手順で bundle ディレクトリごと消す。
+- 削除は状態ルートの fd から symlink を辿らずに行う。`env/` が symlink に差し替えられていれば、リンクだけを消す。
+- env の値は起動オプションの文書（[container-options-delivery](container-options-delivery.md)）にも写り、そちらは `delete` まで残る。
+
+### 中断と回収
+
+`up` の子の `create` / `start` は、`up` の終了に追従して SIGKILL で止まる（前提は `crates/cli/src/sys.rs` の `bind_child_to_parent_lifetime`）。
+`create` が途中で止まったときの残りは次のとおり。
+
+| 残り | 回収 |
+| ---- | ---- |
+| 起動オプションの文書（状態記録なし） | 同じ ID の次の `create` が、書く前に消す |
+| 展開途中の木（bundle 直下の `.fandhe-unpack-*`） | 同じ bundle の次の `create` が、持ち主のいないことを確かめて消す（確かめられない木は残す） |
+| 展開が終わった `rootfs/`（状態記録なし） | 自動では消さない。`up` は `FAILED_PRECONDITION` にする（上の手順） |
+
+`up` の `create` は netns も bridge も作らない。ネットワークの用意は `network create` と同じ定義の作成だけで、netns と pasta は `start` の supervisor が作る。
+bridge・veth の回収待ちの記録（請求書。NET-1・[network-reclaim-persistence](network-reclaim-persistence.md)）は plugin-cri のもので、`up` の中断は受け持たない。
 
 ## 検査の順序（副作用の前に拒否）
 
 引数 → TOML（4 MiB 上限）→ プロジェクト名（`--project-name` > `[project].name` > ディレクトリ名。正規化しない）→ プロファイル → 依存閉包 → pasta 整合 → ストアを開く → 各サービスの事前検査（`create_argv` 空実行・`env_files`・イメージ解決・config 合成・User）→ `up()`。
 
-`env_files` は project_dir 起点で `RESOLVE_IN_ROOT | NO_SYMLINKS`（oci `read_rootfs_file`）で読み、bundle の `env/` に複製して子へ渡す（TOCTOU を閉じる）。`openat2` が使えないカーネルは `FAILED_PRECONDITION`。新しい `unsafe` は無い。
+`env_files` は project_dir 起点で `RESOLVE_IN_ROOT | NO_SYMLINKS`（oci `read_rootfs_file`）で読み、bundle の `env/` に複製して子へ渡す（TOCTOU を閉じる）。絶対パスと、`..` でプロジェクトの外へ出る指定は、読む前に拒否する。`openat2` が使えないカーネルは `FAILED_PRECONDITION`。新しい `unsafe` は無い。
 
 ## フィールドの判断
 
@@ -40,4 +64,4 @@ STACK-8・STACK-2・STACK-10・SEC-1・TASK-155・#4638（判断の出典は #46
 
 ## 残余と後続
 
-`down`・`ps`・プロジェクト単位 `logs` の結線、拒否中フィールドの写像、既存コンテナの再利用、イメージ User の名前解決、`--env` の値が cmdline に見える点、`up_real`（実機前提の通し試験）と CI 組み込み、既定の TOML ファイル名（spec に定め無し。現状 `--file` 必須）。
+`down`・`ps`・プロジェクト単位 `logs` の結線、拒否中フィールドの写像、既存コンテナの再利用、イメージ User の名前解決、`up_real`（実機前提の通し試験）と CI 組み込み、既定の TOML ファイル名（spec に定め無し。現状 `--file` 必須）。

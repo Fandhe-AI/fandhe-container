@@ -415,6 +415,7 @@ pub(super) fn run_delete(global: &GlobalArgs, args: &DeleteArgs) -> CliExit {
             remove_container_options(rt.store.as_ref(), &req);
             remove_etc_files_after_delete(rt.store.as_ref(), &req);
             remove_pasta_leftovers_after_delete(rt.store.as_ref(), &req);
+            remove_up_env_after_delete(rt.store.as_ref(), &req);
             CliExit::Success
         }
         Err(e) => CliExit::Runtime(e),
@@ -893,7 +894,6 @@ fn remove_pasta_leftovers_after_delete(store: &dyn StateStore, req: &DeleteReque
 }
 
 /// `up` の bundle の `env/` の削除失敗の警告(stderr に 1 行の JSON。ERR-1)。パス・errno・ID は含めない。
-#[cfg(target_os = "linux")]
 fn up_env_removal_warning(code: ErrorCode) -> String {
     code_message_warning(
         EVT_UP_ENV_REMOVAL,
@@ -903,13 +903,36 @@ fn up_env_removal_warning(code: ErrorCode) -> String {
 }
 
 /// [`up_env_removal_warning`] を期限つきで stderr に出す。呼び出し元の結果は変えない。
-#[cfg(target_os = "linux")]
 pub(super) fn warn_up_env_removal(code: ErrorCode) {
     emit_warning_bounded(
         up_env_removal_warning(code),
         write_warning_to_stderr,
         WARNING_WRITE_TIMEOUT,
     );
+}
+
+/// core の `delete` が成功した後に、中断された `up` が残した env ファイル(資格情報を含みうる)を消す(STACK-8・SEC-1)。
+///
+/// 対象と排他は `up::remove_env_after_delete` の doc。失敗・期限切れでも delete の結果は変えず警告を 1 行だけ出す。
+fn remove_up_env_after_delete(store: &dyn StateStore, req: &DeleteRequest) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Some(root) = store.host_state_root() else {
+        return;
+    };
+    let root = root.to_path_buf();
+    let id = req.id().clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(super::up::remove_env_after_delete(&root, id.as_str()));
+    });
+    let code = match rx.recv_timeout(ETC_FILES_REMOVE_TIMEOUT) {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e.code(),
+        Err(_) => ErrorCode::Timeout,
+    };
+    warn_up_env_removal(code);
 }
 
 /// ID 単位のロック(`create` が起動オプション文書の書き込みで取るものと同じ `@container-options/@locks/<id>`)を
@@ -1065,7 +1088,6 @@ const EVT_CONTAINER_LOG_REMOVAL: LogEvent = warn_event("container_log_removal_fa
 const EVT_OPTIONS_REMOVAL: LogEvent = warn_event("container_options_removal_failed");
 const EVT_ETC_FILES_REMOVAL: LogEvent = warn_event("etc_files_removal_failed");
 const EVT_PASTA_REMOVAL: LogEvent = warn_event("pasta_run_dir_removal_failed");
-#[cfg(target_os = "linux")]
 const EVT_UP_ENV_REMOVAL: LogEvent = warn_event("up_env_removal_failed");
 
 /// 警告行（level `warn`）を LF 終端の文字列で組む。符号化に失敗したら空文字列（出さない。delete の成功は変えない）。
@@ -1391,7 +1413,6 @@ mod tests {
                 "pasta_run_dir_removal_failed",
                 pasta_removal_warning(ErrorCode::Internal),
             ),
-            #[cfg(target_os = "linux")]
             (
                 "up_env_removal_failed",
                 up_env_removal_warning(ErrorCode::Internal),

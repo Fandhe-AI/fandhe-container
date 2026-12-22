@@ -90,6 +90,11 @@ use crate::user_scope::{
 /// supervisor へ渡す `PATH` の値（固定）。ランチャーの `FIXED_PATH_ENV` と同値で、呼び出し元の `PATH` は渡さない。
 const SUPERVISOR_PATH_ENV: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// 時刻に足すとあふれる受信期限（`Duration::MAX` など）を丸める先（約 136 年後。実質的に期限なし）。
+///
+/// [`read_capped_until`] は期限の前に `until - now` を引くだけで時刻へ足さないため、丸めた期限でもあふれない。
+const UNBOUNDED_WAIT: Duration = Duration::from_secs(u32::MAX as u64);
+
 /// 結果チャネルの読み取り結果。
 #[derive(Debug, PartialEq, Eq)]
 enum Received {
@@ -112,8 +117,13 @@ fn start_error(code: ErrorCode, message: &str) -> OciRuntimeError {
 /// - スレッドを作らない: supervisor の起動でプロセス数の上限に達していても、届いた報告を読める（REPAIR-4・#5740）
 /// - EOF を待たない: supervisor は報告の後も生き続けうるため、1 行の受信で読み終える
 /// - 前提: `out` の読み手は自分だけ（[`read_capped_until`] の契約）
+/// - 期限の時刻を表せない `within`: panic せず [`UNBOUNDED_WAIT`] に丸めて待つ
 fn receive_report(mut out: impl Read + AsFd, within: Duration) -> Received {
-    let until = Instant::now() + within;
+    let now = Instant::now();
+    let until = now
+        .checked_add(within)
+        .or_else(|| now.checked_add(UNBOUNDED_WAIT))
+        .unwrap_or(now);
     match read_capped_until(&mut out, MAX_REPORT_LEN as u64, until, true) {
         Ok(line) if line.is_empty() => Received::Eof,
         // 改行の無い途中までの行は、復号側が未終端として拒否する。
@@ -1152,6 +1162,18 @@ mod tests {
             Received::Line(b"FCSUP1 OK 4242\n".to_vec())
         );
         drop(writer);
+    }
+
+    /// REPAIR-5（#5740）: 時刻に足すとあふれる期限でも panic せず、後から届く報告を待って読む。
+    #[test]
+    fn repair5_5740_unrepresentable_deadline_still_receives_the_report() {
+        assert_eq!(Instant::now().checked_add(Duration::MAX), None);
+        let fx = Fixture::new("max-deadline");
+        let script = "sleep 0.05; printf 'FCSUP1 OK 4242\\n'";
+        let (result, child, expired) = launch_and_receive_ex(fx.fake(script), Duration::MAX);
+        reap(child);
+        assert_eq!(result.expect("started").get(), 4242);
+        assert!(!expired);
     }
 
     /// REPAIR-5: 期限内に報告が無ければ TIMEOUT（結果不明）。supervisor は kill されず、状態は不変。

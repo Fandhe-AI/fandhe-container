@@ -2555,11 +2555,10 @@ mod linux {
 
     /// start の検証の拒否の記録先を包み、記録できなかったことを固定語彙の構造化ログへ残す（SEC-4・REPAIR-4・#2481）。
     ///
-    /// 呼び出し元は core の `claim_start`（bind・sysfs・rootfs の固定の違反〔#2623〕の拒否）と、`build_launcher` の pid の TARGET の
-    /// 解決の拒否（exec_target 層。#4819）。どちらも結果は `let _ =` で捨てられる。運べない種類や helper の
-    /// 失敗は内側が `Err` で返すので、ここで 1 行出してから同じ `Err` を返す（拒否の結果は変えない）。`log_event` は
-    /// `stderr_sink` の常駐スレッドを作るが、拒否の記録は必ず start の失敗の直前で起き launch に進まないため、
-    /// 「手順 8 の前の成功経路では `log_event` を呼ばない」規則に触れない。
+    /// - 呼び出し元: core の `claim_start` と `build_launcher` の pid の TARGET の解決（#4819）。どちらも start の作業スレッドで呼び、
+    ///   結果を捨てる
+    /// - 拒否だけでなく、pod の namespace・pin 済み netns への参加の受理も届く。受理の後は launch へ進むため、成功経路でも書く
+    /// - `stderr_sink` は最初の行で常駐スレッドを作る。作れなければ作業スレッドが直接書き、待ちは入口の期限で打ち切られる（#4930）
     struct ObservedRejectionSink {
         inner: Arc<dyn AuditSink>,
     }
@@ -2583,7 +2582,8 @@ mod linux {
             code: Option<ErrorCode>,
             detail: Option<ErrorDetail>,
         ) {
-            let _ = crate::stderr_sink::stderr().emit(event_line(event, code, detail).into_bytes());
+            let line = event_line(event, code, detail);
+            let _ = crate::stderr_sink::stderr().emit_or_write(line.into_bytes());
         }
     }
 

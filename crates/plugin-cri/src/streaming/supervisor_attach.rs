@@ -506,12 +506,12 @@ enum WriteMode {
 
 /// 無名 pipe（FIFO）の書き込み端を `/proc/self/fd/N` から `O_NONBLOCK` の専用記述として開き直す（CRI-6・REPAIR-5）。
 ///
-/// 呼び出し元は `attach` の `ValidInput::Pipe` の分岐。共有の記述に `O_NONBLOCK` を立てると supervisor 側の捕捉のリーダーが
+/// 呼び出し元は `attach` の `ValidInput::Pipe` の分岐と `telemetry::write_without_waiting`。共有の記述に `O_NONBLOCK` を立てると supervisor 側の捕捉のリーダーが
 /// 壊れるため、開き直しで別の open file description を作る。FIFO 以外は開かずに `None` を返す: pty master の
 /// `/proc/self/fd/N` を開くと新しい pty が割り当てられて入力が別の端末へ流れ、socket は `ENXIO` になるため。開いた後も
 /// FIFO であることと (dev, ino) の一致を照合し、外れたら閉じて `None`。失敗はすべて `None` で、呼び出し側は共有記述の経路
 /// （`PollFirst`。残余は `ArbiterTable` の doc）へ戻る（attach を止めない。入力の完全性は変わらない）。
-fn reopen_pipe_nonblocking(file: &File) -> Option<File> {
+pub(crate) fn reopen_pipe_nonblocking(file: &File) -> Option<File> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 

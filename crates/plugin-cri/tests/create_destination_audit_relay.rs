@@ -6,6 +6,10 @@
 //! 記録先に渡す。本試験は同じ順序（relay を fork → 別スレッドから `ContainerRuntime::create`）で、遡り・`/`・相対 `..` の
 //! 3 つの destination が拒否され、`@audit.log` に mount 層・`path` なし・コンテナ ID つきで 1 件ずつ残ることを具体値で照合する。
 //!
+//! もう 1 つの場面では、relay の helper の `RLIMIT_NPROC` を下げて記録用の fork を `EAGAIN` にし、本番の構造化ログの出口
+//! （プロセスの stderr）に `create_audit_record_failed` が副原因つきで出ることを照合する（REPAIR-4・#4931）。出口は実 stderr
+//! に固定なので、自分を子として再実行して読む。
+//!
 //! `ControlAuditRelay::spawn` は単一スレッドの呼び出し元を要求するため `harness = false` の単一スレッド `main` で動かす。
 //! root 不要で既定のテスト集合で動く。待ちはすべて期限つき（REPAIR-5）。
 
@@ -16,13 +20,22 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some(linux::FORK_AGAIN_ROLE) {
+        return linux::fork_again_role();
+    }
     linux::run();
+    linux::fork_again_reaches_the_log();
 }
+
+#[cfg(target_os = "linux")]
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
 
 #[cfg(target_os = "linux")]
 mod linux {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -34,10 +47,13 @@ mod linux {
         ContainerId, ContainerRuntime, CreateRequest, ErrorCode, GetStateRequest, StateStore,
     };
     use fandhe_container_plugin_cri::adapter::CoreLifecycleRuntime;
+    use fandhe_container_plugin_cri::telemetry::stderr_sink;
 
     /// 遡り・rootfs 全体・相対 `..`（core の `create_mount_audit_delivery` と同じ 3 ケース）。
     const DESTINATIONS: [&str; 3] = ["/../..", "/", "run/../../.."];
     const POLL_MARGIN: Duration = Duration::from_secs(5);
+    /// 子の役 [`fork_again_role`] の引数。
+    pub const FORK_AGAIN_ROLE: &str = "--fork-again-role";
 
     fn config(dest: &str) -> String {
         format!(
@@ -130,6 +146,83 @@ mod linux {
         println!(
             "create_destination_audit_relay: {} destination rejections reached @audit.log",
             DESTINATIONS.len()
+        );
+    }
+
+    /// `RLIMIT_NPROC` を免除されるか（root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE`）。免除なら `EAGAIN` を起こせない。
+    fn nproc_exempt() -> bool {
+        let status = std::fs::read_to_string("/proc/self/status").expect("read own status");
+        let field = |key: &str| {
+            let line = status.lines().find_map(|l| l.strip_prefix(key));
+            line.and_then(|l| l.split_whitespace().next())
+                .expect("status field")
+        };
+        let caps = u64::from_str_radix(field("CapEff:"), 16).expect("CapEff");
+        field("Uid:") == "0" || caps & ((1 << 21) | (1 << 24)) != 0
+    }
+
+    /// 子の役: helper の `RLIMIT_NPROC` を下げた relay で destination の拒否を 1 件起こし、構造化ログを書き終えて終わる。
+    ///
+    /// この crate の試験では core の `exec-test-support` が有効と限らないため、上限は外から `prlimit` で掛ける。
+    pub fn fork_again_role() {
+        let base = std::env::temp_dir().join(format!("fandhe-cri-4931-{}", std::process::id()));
+        let root = base.join("state");
+        private_dir(&base);
+        private_dir(&root);
+        let store = FileStateStore::open(StateRoot::resolve(Some(root)).expect("root"))
+            .expect("open the state store");
+        let relay = ControlAuditRelay::spawn(FileAuditSink::in_state_store(&store))
+            .expect("spawn the audit relay");
+        // 応答を待ち、helper が起動し終えてから上限を下げる。
+        relay.probe().expect("probe the audit log");
+        let mut prlimit = Command::new("prlimit");
+        prlimit.args(["--pid", &relay.pid().to_string(), "--nproc=1:"]);
+        let out =
+            super::reap::output_within(&mut prlimit, Duration::from_secs(10)).expect("run prlimit");
+        assert!(out.status.success(), "prlimit: {out:?}");
+
+        let bundle = base.join("bundle");
+        std::fs::create_dir_all(bundle.join("rootfs")).expect("rootfs");
+        std::fs::write(bundle.join("config.json"), config("/")).expect("config");
+        let id = ContainerId::new("c-4931").expect("container id");
+        let err = CoreLifecycleRuntime::new(Arc::new(store))
+            .with_create_audit_sink(Arc::new(relay))
+            .create(&CreateRequest::new(id, bundle).expect("absolute bundle"))
+            .expect_err("destination must be rejected");
+        // 記録できなくても、返すエラーは元の拒否のまま。
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(stderr_sink().flush(Duration::from_secs(5)), "flush stderr");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// SEC-4・REPAIR-4・REPAIR-12・#4931: relay の失敗応答（helper の fork の `EAGAIN`）が、create の拒否の経路で
+    /// `create_audit_record_failed` の 1 行になり、副原因 `isolation_fork_again` を持つ。
+    pub fn fork_again_reaches_the_log() {
+        let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+        cmd.arg(FORK_AGAIN_ROLE);
+        let out = super::reap::output_within(&mut cmd, Duration::from_secs(60))
+            .expect("run the fork-again role");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {text}", out.status);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("create_audit_record_failed"))
+            .collect();
+        if lines.is_empty() && nproc_exempt() {
+            println!(
+                "create_destination_audit_relay: fork_again not applicable (root or CAP_SYS_ADMIN / CAP_SYS_RESOURCE exempts RLIMIT_NPROC)"
+            );
+            return;
+        }
+        assert_eq!(
+            lines,
+            [
+                r#"{"component":"plugin-cri","event":"create_audit_record_failed","outcome":"error","code":"INTERNAL","primary":"isolation_fork_again"}"#
+            ],
+            "{text}"
+        );
+        println!(
+            "create_destination_audit_relay: fork_again of the relay helper reached the log as isolation_fork_again"
         );
     }
 }

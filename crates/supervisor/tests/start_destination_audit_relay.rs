@@ -8,6 +8,9 @@
 //! create 後に `config.json` を書き換えて destination の遡り・`/`・相対 `..` を作る。
 //! 本番の `ProductionStartDeps::prepare_cgroup` の結線は supervisor の単体試験（ソース構造）が固定する。
 //!
+//! もう 1 つの場面では、`RLIMIT_NPROC` を下げた helper の relay へ pasta の改ざんの疑いを配送し、構造化ログの出口に
+//! `pasta_audit_unavailable` が副原因つきで出ることを照合する（REPAIR-4・NET-9・#4931）。
+//!
 //! `ControlAuditRelay::spawn` は単一スレッドの呼び出し元を要求するため、`harness = false` の単一スレッド `main`
 //! で動かす。root 不要で既定のテスト集合で動く。待ちはすべて期限つき（REPAIR-5）。
 
@@ -30,11 +33,13 @@ mod scratch_root;
 mod linux {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use fandhe_container_core::audit_log::{AuditSink, ControlAuditRelay, RECORD_WAIT_LIMIT};
+    use fandhe_container_core::audit_log::{
+        AuditSink, ControlAuditRelay, PastaVerifyRejection, RECORD_WAIT_LIMIT,
+    };
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{
         LaunchMode, LaunchSpec, LaunchedProcess, ProcessLauncher, StartTimeouts, create,
@@ -45,8 +50,13 @@ mod linux {
         StateRecord, StateRevision, StateStore, TraitError,
     };
     use fandhe_container_supervisor::exec::default_audit_sink;
-    use fandhe_container_supervisor::start_entry::{StartDeps, run_start};
+    use fandhe_container_supervisor::start_entry::{
+        ProductionStartDeps, StartDeps, run_start, run_start_after_options_worker_for_test,
+    };
     use fandhe_container_supervisor::state::open_default_store;
+    use fandhe_container_supervisor::stderr_sink::{
+        EmitOutcome, flush_stderr, install_stderr_writer,
+    };
 
     const CONTAINER: &str = "c-2594";
     /// 遡り・rootfs 全体・相対 `..`（core の `create_mount_audit_delivery` と同じ 3 ケース）。
@@ -182,6 +192,15 @@ mod linux {
             .probe()
             .unwrap_or_else(|e| panic!("probe the audit log: {e}"));
         let relay: Arc<dyn AuditSink> = Arc::new(relay);
+        let limited: Arc<dyn AuditSink> = Arc::new(
+            default_audit_sink(Some(root.clone()))
+                .and_then(|sink| ControlAuditRelay::spawn_with_helper_nproc_soft_for_test(sink, 1))
+                .unwrap_or_else(|e| panic!("spawn the limited audit relay: {e}")),
+        );
+
+        // 書き先を差し替えられるのは、最初のログ（下の `run_start`）より前だけ。
+        let log = SharedBuf::default();
+        install_stderr_writer(Box::new(log.clone())).expect("install the log writer");
 
         let store = open_default_store(Some(root.clone())).expect("open the state store");
         let id = ContainerId::new(CONTAINER).expect("container id");
@@ -233,7 +252,7 @@ mod linux {
             }
         }
         assert_eq!(launcher.launches.load(Ordering::SeqCst), 0);
-        let state = store.get(&GetStateRequest::new(id)).expect("state");
+        let state = store.get(&GetStateRequest::new(id.clone())).expect("state");
         assert_eq!(state.status().state(), ContainerState::Created);
 
         // 記録先: 要求ごとに 1 行（A の 3 行 + B の 3 行）。層は mount、path なし、理由なし。
@@ -250,8 +269,88 @@ mod linux {
             assert!(!line.contains(r#""reason""#), "{line}");
         }
 
+        pasta_fork_again_reaches_the_log(&root, &store, id, &timeouts, &limited, &log);
+
         drop(relay);
         let _ = std::fs::remove_dir_all(&base);
         println!("start_destination_audit_relay: all scenarios passed");
+    }
+
+    /// 構造化ログの出口（`stderr_sink`）の書き先。
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `RLIMIT_NPROC` を免除されるか（root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE`）。免除なら `EAGAIN` を起こせない。
+    fn nproc_exempt() -> bool {
+        let status = std::fs::read_to_string("/proc/self/status").expect("read own status");
+        let field = |key: &str| {
+            let line = status.lines().find_map(|l| l.strip_prefix(key));
+            line.and_then(|l| l.split_whitespace().next())
+                .expect("status field")
+        };
+        let caps = u64::from_str_radix(field("CapEff:"), 16).expect("CapEff");
+        field("Uid:") == "0" || caps & ((1 << 21) | (1 << 24)) != 0
+    }
+
+    /// SEC-4・NET-9・REPAIR-4・REPAIR-12・#4931: pasta の再検証の改ざんの疑いを、relay の helper の fork が `EAGAIN` で
+    /// 記録できないとき、本番の deps が流すログに `pasta_audit_unavailable` が副原因 `isolation_fork_again` つきで 1 行出る。
+    fn pasta_fork_again_reaches_the_log(
+        root: &Path,
+        store: &Arc<dyn StateStore>,
+        id: ContainerId,
+        timeouts: &StartTimeouts,
+        limited: &Arc<dyn AuditSink>,
+        log: &SharedBuf,
+    ) {
+        let deps = ProductionStartDeps::new(root.to_path_buf());
+        let logs = deps.pasta_log_buffer();
+        let worker_logs = Arc::clone(&logs);
+        let result = run_start_after_options_worker_for_test(
+            move || {
+                worker_logs.set_tamper(PastaVerifyRejection::PermissionDenied);
+                Err(TraitError::new(ErrorCode::PermissionDenied, "tampered"))
+            },
+            |e| Box::new(deps.with_container_options_error(e.expect("the worker fails"))),
+            &logs,
+            Some(limited),
+            store,
+            &StartRequest::new(id),
+            timeouts,
+            Some(Instant::now() + Duration::from_secs(30)),
+            &mut Vec::new(),
+        );
+        assert!(result.is_err(), "the start must stay refused");
+        assert_eq!(flush_stderr(Duration::from_secs(5)), EmitOutcome::Written);
+        let text = String::from_utf8(log.0.lock().expect("log buffer").clone()).expect("UTF-8");
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("pasta_audit_unavailable"))
+            .collect();
+        if lines.is_empty() && nproc_exempt() {
+            println!(
+                "start_destination_audit_relay: fork_again not applicable (root or CAP_SYS_ADMIN / CAP_SYS_RESOURCE exempts RLIMIT_NPROC)"
+            );
+            return;
+        }
+        assert_eq!(
+            lines,
+            [format!(
+                r#"{{"component":"supervisor","event":"pasta_audit_unavailable","container":"{CONTAINER}","code":"INTERNAL","primary":"isolation_fork_again"}}"#
+            )],
+            "{text}"
+        );
+        println!(
+            "start_destination_audit_relay: fork_again of the relay helper reached the log as isolation_fork_again"
+        );
     }
 }

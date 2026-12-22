@@ -205,7 +205,7 @@ mod linux {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use fandhe_container_core::audit_log::AuditSink;
+    use fandhe_container_core::audit_log::{AuditSink, ControlAuditRelay};
     use fandhe_container_core::cgroups::{CgroupName, DelegatedCgroup};
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{
@@ -230,6 +230,7 @@ mod linux {
     use fandhe_container_supervisor::container_options::store::{GENERATION_ANNOTATION, write_new};
     use fandhe_container_supervisor::container_options::{CdiEnv, ContainerOptions};
     use fandhe_container_supervisor::control::ControlSignaler;
+    use fandhe_container_supervisor::exec::default_audit_sink;
     use fandhe_container_supervisor::run::StopToken;
     use fandhe_container_supervisor::seccomp_notify::{NotifyConfig, SeccompNotifyHub};
     use fandhe_container_supervisor::start_contract::StartReport;
@@ -550,6 +551,8 @@ mod linux {
     ///
     /// `--cdi-devices` は CDI のデバイス名（カンマ区切り。既定は `0`）、`--copies <dir>` は [`interleave_copies`] を使う指定。
     ///
+    /// `--limited-rejection-audit` は、拒否の記録先に helper の `RLIMIT_NPROC` の soft を 1 にした relay を渡す指定（#4931）。
+    ///
     /// 起動できたら `on-failure:1` で監視する。終了コードは `run_start` の失敗のものか、監視の結果。
     pub fn hook_start() {
         let args: Vec<String> = std::env::args().collect();
@@ -571,13 +574,26 @@ mod linux {
         .expect("timeouts");
         // 監査の記録先と seccomp の応答ハブが無い start は拒否される（SEC-4）。本番の入口と同じ部品を渡す。
         let relay = open_control_audit_relay(Some(root.clone())).expect("open the audit relay");
-        let helper = relay.pid();
+        let mut helpers = vec![relay.pid()];
         let audit: Arc<dyn AuditSink> = Arc::new(relay);
+        let limited = args
+            .iter()
+            .any(|a| a == "--limited-rejection-audit")
+            .then(|| {
+                let sink = default_audit_sink(Some(root.clone())).expect("open the audit log");
+                ControlAuditRelay::spawn_with_helper_nproc_soft_for_test(sink, 1)
+                    .expect("spawn the limited audit relay")
+            });
+        helpers.extend(limited.as_ref().map(ControlAuditRelay::pid));
         let hub = SeccompNotifyHub::new(Arc::clone(&audit), id.clone(), NotifyConfig::default());
         let deps = ProductionStartDeps::new(root)
-            .with_companions(vec![helper])
+            .with_companions(helpers)
             .with_exit_audit_sink(audit)
             .with_seccomp_hub(Arc::new(hub));
+        let deps = match limited {
+            Some(relay) => deps.with_rejection_audit_sink(Arc::new(relay)),
+            None => deps,
+        };
         let deps = match value("--cdi-spec") {
             Some(path) => {
                 let text = read_text_capped(path, CDI_SPEC_MAX_INPUT_BYTES).expect("read the spec");
@@ -2947,8 +2963,9 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
             Some(TERM_HANDLER_EXIT)
         );
         cdi_hook_metrics_reach_the_log();
+        rejection_fork_again_reaches_the_log();
         println!(
-            "supervisor_bin_real: scenario=M ok (pid shared: a start that timed out with a running child killed it in its own cgroup and kept TIMEOUT; the sibling container kept running; CDI hook metrics reached the start and restart logs)"
+            "supervisor_bin_real: scenario=M ok (pid shared: a start that timed out with a running child killed it in its own cgroup and kept TIMEOUT; the sibling container kept running; CDI hook metrics reached the start and restart logs; a fork_again of the audit relay helper reached the log as isolation_fork_again)"
         );
     }
 
@@ -3048,6 +3065,50 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
                 "case {i}"
             );
         }
+    }
+
+    /// シナリオ M の最後: create の後に destination を `/` へ書き換えた start の拒否を、relay の helper の fork が `EAGAIN` で
+    /// 記録できないとき、`rejection_audit_record_failed` が副原因 `isolation_fork_again` つきで 1 行出る。拒否の分類は
+    /// 変わらない（SEC-4・OCI-4・REPAIR-4・#4931）。
+    fn rejection_fork_again_reaches_the_log() {
+        let env = Env::new("mr", true, Probe::Exit7);
+        let id = format!("sbmr{}", std::process::id());
+        env.create(&id);
+        let path = env.dir.join("bundle/config.json");
+        let config = std::fs::read_to_string(&path).expect("read config.json");
+        let mount = r#""mounts":[{"destination":"/","type":"bind","source":"/srv/x","options":["rbind"]}],"linux":"#;
+        let rewritten = config.replacen(r#""linux":"#, mount, 1);
+        assert_ne!(rewritten, config);
+        std::fs::write(&path, rewritten).expect("rewrite config.json");
+
+        let log = env.dir.join("hook-start.log");
+        let mut cmd = Command::new("systemd-run");
+        cmd.args(fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS)
+            .arg(std::env::current_exe().expect("current_exe"))
+            .args(["--hook-start", "--limited-rejection-audit"])
+            .args(["--orphan-token", run_token(), "--root"])
+            .arg(env.root())
+            .arg(&id)
+            .stderr(std::fs::File::create(&log).expect("create the log file"));
+        let mut sup = spawn_reporting(&env, &mut cmd);
+        let report = sup.report();
+        sup.exit_code();
+        let text = std::fs::read_to_string(&log).expect("read the log file");
+        assert!(
+            matches!(&report, StartReport::Failed { code, .. } if *code == ErrorCode::InvalidArgument),
+            "{report:?}: {text}"
+        );
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("rejection_audit_record_failed"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                r#"{"component":"supervisor","event":"rejection_audit_record_failed","code":"INTERNAL","primary":"isolation_fork_again"}"#
+            ],
+            "{text}"
+        );
     }
 
     /// CDI の spec つきの `--hook-start` を委譲 scope で動かし、（start の失敗の分類と文言, 終了コード, 構造化ログ）を返す。

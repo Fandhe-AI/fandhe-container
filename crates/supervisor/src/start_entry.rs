@@ -534,14 +534,39 @@ impl Drop for LateWorkerGuard {
 
 /// [`terminate_bounded`] の失敗。
 enum TerminateFailure {
-    /// 期限内に `Err` で戻った（または実行スレッドを作れなかった）。ハンドルは手元にあり再試行できる。
+    /// 期限内に `Err` で戻った。ハンドルは手元にあり再試行できる。
     Returned(Box<dyn LaunchedProcess>),
     /// 期限内に戻らなかった。ハンドルは実行スレッドが持つ（`Err` で戻れば [`STRANDED`] へ入る）。
     Pending,
 }
 
+/// `f` を名前付きの別スレッドで走らせる。スレッドを作れなければ、戻る前に呼び出したスレッドで走らせる。
+///
+/// - 戻り値: スレッドを作れたか。どちらでも `f` は 1 回だけ走る
+/// - 作れないときも走らせるのは、プロセス数の上限が続いても回収と記録を済ませるため（SUP-1・CORE-1）
+/// - 呼び出したスレッドで走る間は、呼び出し側の期限が効かない。`f` の中の期限だけに頼る
+///   （REPAIR-5。残る隙は `docs/design/audit-delivery.md` 7.2 節）
+fn spawn_or_run<F: FnOnce() + Send + 'static>(name: &str, f: F) -> bool {
+    // 生成に失敗するとクロージャごと捨てられるため、`f` は共有の置き場から取らせる。
+    let slot = Arc::new(Mutex::new(Some(f)));
+    let run = |slot: &Mutex<Option<F>>| {
+        let f = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(f) = f {
+            f();
+        }
+    };
+    let worker_slot = Arc::clone(&slot);
+    let builder = std::thread::Builder::new().name(name.into());
+    let spawned = builder.spawn(move || run(&worker_slot)).is_ok();
+    if !spawned {
+        run(&slot);
+    }
+    spawned
+}
+
 /// ハンドルの所有権を別スレッドへ渡して `terminate` を呼び、呼び出し境界でも期限を強制する（REPAIR-5）。
 ///
+/// スレッドを作れなければ呼び出したスレッドで `terminate` を呼び、実装が守る `timeout` だけに頼る（[`spawn_or_run`]）。
 /// 実装が `timeout` を守らず戻らない場合も、本関数は `timeout` に猶予を足した時点で `Pending` を返す。
 /// 回収を確かめられたら回収した pid を返す。`Err` で戻ったハンドルは捨てずに返す（再試行のため）。
 /// 実行スレッドは `late` に登録し、待ちを打ち切った後に terminate が成功したら pid を `late` に積む
@@ -552,45 +577,31 @@ fn terminate_bounded(
     late: &LateOrphans,
 ) -> Result<NonZeroU32, TerminateFailure> {
     let pid = process.pid();
-    let cell = Arc::new(Mutex::new(Some(process)));
     // 結果の引き渡しと待ちの放棄を同じ Mutex 配下で決める（期限後に戻ったハンドルを必ず保管先へ移す。CORE-1・REPAIR-5）。
     let shared: Arc<(Mutex<TerminateSlot>, Condvar)> =
         Arc::new((Mutex::new(TerminateSlot::Pending), Condvar::new()));
-    let (worker_cell, worker_shared, worker_late) =
-        (Arc::clone(&cell), Arc::clone(&shared), late.clone());
+    let (worker_shared, worker_late) = (Arc::clone(&shared), late.clone());
     late.worker_started();
-    let spawned = std::thread::Builder::new()
-        .name("supervisor-terminate".into())
-        .spawn(move || {
-            // 全経路（panic を含む）で実行スレッドの終了を通知する。
-            let _finished = LateWorkerGuard(worker_late.clone());
-            let taken = worker_cell
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            let Some(p) = taken else {
-                return;
-            };
-            let result = p.terminate(timeout).map_err(|e| e.code());
-            let (lock, cvar) = &*worker_shared;
-            let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if matches!(*slot, TerminateSlot::Abandoned) {
-                // 受け手は待ちをやめた。`Err` のハンドルは捨てずに保管し、`Ok` は回収済みの pid を残す。
-                drop(slot);
-                match result {
-                    Ok(()) => worker_late.push_reaped(pid),
-                    Err(_) => keep_stranded(p),
-                }
-                return;
+    let spawned = spawn_or_run("supervisor-terminate", move || {
+        // 全経路（panic を含む）で実行の終了を通知する。
+        let _finished = LateWorkerGuard(worker_late.clone());
+        let result = process.terminate(timeout).map_err(|e| e.code());
+        let (lock, cvar) = &*worker_shared;
+        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*slot, TerminateSlot::Abandoned) {
+            // 受け手は待ちをやめた。`Err` のハンドルは捨てずに保管し、`Ok` は回収済みの pid を残す。
+            drop(slot);
+            match result {
+                Ok(()) => worker_late.push_reaped(pid),
+                Err(_) => keep_stranded(process),
             }
-            *slot = TerminateSlot::Done(result.map_err(|code| (code, p)));
-            cvar.notify_all();
-        });
-    if spawned.is_err() {
-        late.worker_finished();
+            return;
+        }
+        *slot = TerminateSlot::Done(result.map_err(|code| (code, process)));
+        cvar.notify_all();
+    });
+    if !spawned {
         log_event("terminate_thread_failed", None);
-        let left = cell.lock().unwrap_or_else(PoisonError::into_inner).take();
-        return Err(left.map_or(TerminateFailure::Pending, TerminateFailure::Returned));
     }
     let deadline = Instant::now().checked_add(timeout.saturating_add(LAUNCHER_REPLY_GRACE));
     let (lock, cvar) = &*shared;
@@ -1390,7 +1401,8 @@ fn abandoned_cleanup(
 /// `f`（状態ストア・cgroup への I/O を含む後始末の全体）を作業スレッドで実行し、`limit` まで結果を待つ。
 /// `f` が `true` を返したと確認できたら `true`。
 ///
-/// 期限内に確認できない場合・スレッドを作れない場合・`f` が `false` の場合は `false`（予約と cgroup は残し、
+/// スレッドを作れなければ、呼び出したスレッドで `f` を最後まで実行する（`limit` は効かない。[`spawn_or_run`]）。
+/// 期限内に確認できない場合・`f` が `false` の場合は `false`（予約と cgroup は残し、
 /// `recover_interrupted_start` での回復に委ねる）。期限後も作業スレッドは `f` を最後まで実行する（プロセスの
 /// 終了まで）。そのため、遅れて成功する予約の解放の後の cgroup の削除など、`f` の後半も取りこぼさない。
 /// 状態ストア（FUSE・ストレージ上の `FileStateStore` の fsync 等）が止まっても、入口は無期限に止まらない
@@ -1400,12 +1412,10 @@ where
     F: FnOnce() -> bool + Send + 'static,
 {
     let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || {
-            let _ = tx.send(f());
-        });
-    spawned.is_ok() && rx.recv_timeout(limit).unwrap_or(false)
+    spawn_or_run(name, move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit).unwrap_or(false)
 }
 
 /// 後始末が CDI の hook の作業ディレクトリの削除にかける上限（CDI は Linux だけ。GPU-2）。
@@ -7247,6 +7257,186 @@ mod tests {
         for (evidence, want) in cases {
             assert_eq!(start_recovery_op(evidence), want);
             assert!(OpName::new(want).is_ok());
+        }
+    }
+
+    /// プロセス数の上限でスレッドを 1 本も作れないときの回収と記録（SUP-1・CORE-1・SEC-4・REPAIR-5・#5763）。
+    /// 上限はプロセス全体に効くため、各試験は自分だけを走らせる子プロセスの中で本体を動かす。
+    #[cfg(target_os = "linux")]
+    mod at_process_limit {
+        use super::*;
+        use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
+        use fandhe_container_core::oci_runtime::{LaunchSpec, ProcessExit};
+
+        const ROLE_ENV: &str = "FANDHE_TEST_5763_ROLE";
+
+        /// `body` を、上限を下げた子プロセスで走らせる。`case` は呼び出し元の試験の名前。
+        fn run(case: &str, body: fn()) {
+            if std::env::var(ROLE_ENV).is_ok_and(|v| v == case) {
+                crate::nproc_limit::lower_own_nproc();
+                body();
+                return println!("\nresult ok");
+            }
+            if crate::nproc_limit::skip_if_exempt(case) {
+                return;
+            }
+            crate::nproc_limit::require_prlimit();
+            let mut cmd = std::process::Command::new(std::env::current_exe().expect("exe"));
+            cmd.args(["--exact", "--nocapture"])
+                .arg(format!("start_entry::tests::at_process_limit::{case}"))
+                .env(ROLE_ENV, case);
+            let out = crate::reap::output_within(&mut cmd, Duration::from_secs(60)).expect("run");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let done = stdout.lines().any(|l| l == "result ok");
+            assert!(out.status.success() && done, "{out:?}");
+        }
+
+        /// `terminate` の呼び出しを数え、最初の第 2 要素の回数だけ失敗するプロセス（pid 43）。
+        struct Counted(Arc<AtomicU32>, u32);
+
+        impl LaunchedProcess for Counted {
+            fn pid(&self) -> NonZeroU32 {
+                NonZeroU32::new(43).unwrap()
+            }
+            fn wait(&self, _: Duration) -> Result<Option<ProcessExit>, TraitError> {
+                Ok(None)
+            }
+            fn terminate(&self, _: Duration) -> Result<(), TraitError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) < self.1 {
+                    return Err(TraitError::new(ErrorCode::Timeout, "not reaped"));
+                }
+                Ok(())
+            }
+        }
+
+        /// [`Counted`] と数を共有し、回収 1 回の後の `release_cgroup` だけを認める。ほかの手順は通らない。
+        struct Release(Arc<AtomicU32>);
+
+        impl StartDeps for Release {
+            fn check_launcher_available(&self) -> Result<(), TraitError> {
+                unreachable!()
+            }
+            fn prepare_cgroup(
+                &mut self,
+                _: &dyn StateStore,
+                _: &StateRecord,
+            ) -> Result<Option<StateRevision>, TraitError> {
+                unreachable!()
+            }
+            fn build_audit_sink(&mut self) -> Result<(), TraitError> {
+                unreachable!()
+            }
+            fn build_launcher(&mut self) -> Result<Arc<dyn ProcessLauncher>, TraitError> {
+                unreachable!()
+            }
+            fn release_cgroup(&mut self) -> Result<(), TraitError> {
+                assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 1);
+                Ok(())
+            }
+        }
+
+        /// 呼ばれない launcher と監査 sink。
+        struct Unused;
+
+        impl AuditSink for Unused {
+            fn record(&self, _: &AuditRecord) -> Result<(), TraitError> {
+                unreachable!()
+            }
+        }
+
+        impl ProcessLauncher for Unused {
+            fn launch(
+                &self,
+                _: &LaunchSpec,
+                _: Duration,
+            ) -> Result<Box<dyn LaunchedProcess>, TraitError> {
+                unreachable!()
+            }
+        }
+
+        fn store_with(status: ContainerStatus) -> Arc<OneRecord> {
+            let st = OneRecord::stopped();
+            let rec = StateRecord::new(status, "/b".into(), StateRevision::from_raw(1)).unwrap();
+            *st.0.lock().unwrap() = rec.with_cgroup(test_placement());
+            st
+        }
+
+        /// 回収は 1 回だけ再試行し、だめならハンドルを保管する。後始末の結果はそのまま返る。
+        #[test]
+        fn sup1_5763_runs_on_the_calling_thread() {
+            run("sup1_5763_runs_on_the_calling_thread", || {
+                let timeout = Duration::from_millis(100);
+                for (fail, calls, reaped) in [(0, 1, Some(43)), (1, 2, Some(43)), (2, 2, None)] {
+                    let n = Arc::new(AtomicU32::new(0));
+                    let got = terminate_retrying(Box::new(Counted(n.clone(), fail)), timeout);
+                    assert_eq!(got.map(NonZeroU32::get), reaped, "fail={fail}");
+                    assert_eq!(n.load(Ordering::SeqCst), calls, "fail={fail}");
+                }
+                assert_eq!(STRANDED.lock().unwrap().len(), 1);
+                assert!(run_bounded("test-bounded", timeout, || true));
+                assert!(!run_bounded("test-bounded", timeout, || false));
+            });
+        }
+
+        /// `OK` の前に seccomp の応答を始められない start は、`ERR` を返し、回収して `Stopped` を記録する。
+        #[test]
+        fn sec4_5763_failed_attach_records_stopped() {
+            run("sec4_5763_failed_attach_records_stopped", || {
+                let id = ContainerId::new("c1").unwrap();
+                let st = store_with(ContainerStatus::running(id.clone(), NonZeroU32::new(43)));
+                let store: Arc<dyn StateStore> = st.clone();
+                let calls = Arc::new(AtomicU32::new(0));
+                let hub = SeccompNotifyHub::new(Arc::new(Unused), id.clone(), Default::default());
+                // listener を渡さないプロセスなので、応答ハブへの引き渡しは必ず失敗する。
+                let running = Running {
+                    process: Box::new(Counted(calls.clone(), 0)),
+                    relauncher: Arc::new(NoSpecRelauncher),
+                    instance: test_instance(),
+                    logs: None,
+                    seccomp: Some(Arc::new(hub)),
+                    kill_all_on_init_exit: false,
+                    placement: None,
+                };
+                let mut out = Vec::new();
+                let limits = StartTimeouts::default();
+                let got = attach_seccomp_before_report(running, &store, &id, &limits, &mut out);
+                assert_eq!(got.err().map(NonZeroU8::get), Some(1));
+                let out = String::from_utf8(out).unwrap();
+                assert_eq!(
+                    out,
+                    "FCSUP1 ERR INTERNAL 1 the seccomp listener was not delivered\n"
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                let rec = st.0.lock().unwrap().clone();
+                assert_eq!(rec.status().state(), ContainerState::Stopped);
+                assert_eq!(rec.supervision().supervisor_pid(), None);
+            });
+        }
+
+        /// 失敗した start の後始末は、残ったプロセスを回収してから cgroup を消す。
+        #[test]
+        fn core1_5763_failed_start_is_reclaimed() {
+            run("core1_5763_failed_start_is_reclaimed", || {
+                let id = ContainerId::new("c1").unwrap();
+                let store: Arc<dyn StateStore> =
+                    store_with(ContainerStatus::created(id.clone(), None));
+                let calls = Arc::new(AtomicU32::new(0));
+                let cleanup = Cleanup::AfterFailure(
+                    Arc::new(Unused),
+                    vec![Box::new(Counted(calls.clone(), 0))],
+                    Arc::new(LateWrites::default()),
+                    None,
+                );
+                let (deps, limits) = (Release(calls.clone()), StartTimeouts::default());
+                assert!(cleanup_after_report(
+                    Box::new(deps),
+                    &store,
+                    &id,
+                    &limits,
+                    cleanup
+                ));
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+            });
         }
     }
 }

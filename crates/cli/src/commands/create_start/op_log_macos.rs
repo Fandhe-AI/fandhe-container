@@ -196,9 +196,9 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
     use super::reap;
+    use crate::test_root::{TestRoot, test_root};
 
     /// 外部コマンド（mkfifo・chmod）を期限つきで実行し、成功を確かめる（期限切れは子を止めて回収し失敗）。
     fn run(cmd: &str, args: &[&OsStr]) {
@@ -212,24 +212,47 @@ mod tests {
         assert!(st.success(), "{cmd} failed: {st}");
     }
 
-    /// 試験ごとの作業ディレクトリ（mode 0700・自分の所有）。drop で消す。
-    struct Scratch(PathBuf);
+    /// 試験ごとの作業ディレクトリ（mode 0700・自分の所有・一意な名前）。drop で消す。
+    struct Scratch(TestRoot);
 
     impl Scratch {
         fn new(tag: &str) -> Self {
-            let p =
-                std::env::temp_dir().join(format!("fc-cli-oplog-mac-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&p);
-            std::fs::create_dir_all(&p).expect("mkdir");
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-            Self(p)
+            Self(test_root("fc-cli-oplog-mac", tag))
         }
     }
 
     impl Drop for Scratch {
+        /// `deny delete` の ACL があると削除が拒否されるため、先に外す。削除は続く [`TestRoot`] の drop が行う。
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = reap::run_within(
+                std::process::Command::new("/bin/chmod")
+                    .arg("-RN")
+                    .arg(self.0.as_os_str())
+                    .stdin(std::process::Stdio::null()),
+                reap::reap_within(),
+            );
         }
+    }
+
+    /// REPAIR-12: 削除を拒む ACL を付けた子があっても、作業ディレクトリは drop で消える。
+    #[test]
+    fn repair12_5769_scratch_with_deny_delete_acl_is_removed_on_drop() {
+        let s = Scratch::new("cleanup");
+        let root = s.0.to_path_buf();
+        let d = root.join("d");
+        std::fs::create_dir(&d).expect("mkdir");
+        run(
+            "/bin/chmod",
+            &[
+                OsStr::new("+a"),
+                OsStr::new("everyone deny delete"),
+                d.as_os_str(),
+            ],
+        );
+        let e = std::fs::remove_dir(&d).expect_err("the ACL denies deletion");
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        drop(s);
+        assert!(!root.exists());
     }
 
     fn euid() -> u32 {

@@ -406,26 +406,52 @@ pub(super) fn write_bundle(state_root: &Path, p: &Prepared) -> Result<BundlePath
 
 #[cfg(test)]
 mod tests {
+    /// 置き去りの作業を作る試験と、[`ProjectLock`] の解放を確かめる試験を直列にする。
+    ///
+    /// [`ABANDONED_WORK`] はプロセス全体で 1 つで、置き去りの作業がある間の `ProjectLock` の Drop は fd を forget する。
+    /// 並んで走ると、別の状態ルートのロックでもプロセスの終わりまで解放されない。
+    static ABANDONED_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// [`ABANDONED_GATE`] を取る。前の試験の panic による poison は無視する。
+    fn abandoned_gate() -> std::sync::MutexGuard<'static, ()> {
+        ABANDONED_GATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// STACK-8・REPAIR-5: 応答しない I/O は期限で TIMEOUT になり、完了する I/O の結果はそのまま返る。
+    /// 置き去りの作業が動いている間は、`ProjectLock` を drop しても排他が続く。
     #[test]
     fn stack8_repair5_bounded_io_times_out_and_passes_results() {
-        let d = std::time::Duration::from_millis(200);
-        assert_eq!(bounded_io(d, || Ok(7_u8)).expect("ok"), 7);
-        let e = bounded_io(d, || {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            Ok(())
-        })
-        .expect_err("timeout");
-        assert_eq!(e.code(), ErrorCode::Timeout);
-        // 置き去りの作業が動いている間だけロックを保持し、終われば通常どおり解放する。
-        assert!(abandoned_work_running());
-        std::thread::sleep(std::time::Duration::from_millis(2500));
-        assert!(!abandoned_work_running());
-        let e = bounded_io(d, || -> Result<(), CliError> {
+        use std::time::{Duration, Instant};
+        let _gate = abandoned_gate();
+        let enough = Duration::from_secs(10);
+        assert_eq!(bounded_io(enough, || Ok(7_u8)).expect("ok"), 7);
+        let e = bounded_io(enough, || -> Result<(), CliError> {
             Err(CliError::new(ErrorCode::NotFound, "x"))
         })
         .expect_err("inner");
         assert_eq!(e.code(), ErrorCode::NotFound);
+
+        let s = Scratch::new("abandoned");
+        let lock = ProjectLock::acquire(&s.0, "shop").expect("lock");
+        // 作業は `release` を落とすまで終わらない。
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let e = bounded_io(Duration::from_millis(200), move || {
+            let _ = blocked.recv();
+            Ok(())
+        })
+        .expect_err("timeout");
+        assert_eq!(e.code(), ErrorCode::Timeout);
+        assert!(abandoned_work_running());
+        drop(lock);
+        let e = ProjectLock::acquire(&s.0, "shop").expect_err("still locked");
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+
+        drop(release);
+        let started = Instant::now();
+        while abandoned_work_running() {
+            assert!(started.elapsed() < enough, "abandoned work did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// STACK-8・SEC-1: 残った rootfs は何も作らずに検出し、bundle が無ければ false。
@@ -588,6 +614,7 @@ mod tests {
     /// 通常は 2 回目の取得が `FAILED_PRECONDITION`。
     #[test]
     fn sec1_4734_project_lock_is_fd_anchored_and_exclusive() {
+        let _gate = abandoned_gate();
         let s = Scratch::new("lock");
         let first = ProjectLock::acquire(&s.0, "shop").expect("lock");
         let e = ProjectLock::acquire(&s.0, "shop").expect_err("second");

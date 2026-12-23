@@ -1,6 +1,6 @@
 # crate 短縮名と plugin crate 配置
 
-crate の命名規約、19 crate（＋root の benches 用メンバー crate）の責務区分、plugin crate の配置を記録する。
+crate の命名規約、20 crate（＋追補の `guest-init`・root の benches 用メンバー crate）の責務区分、plugin crate の配置を記録する。
 
 - 決定日: 2026-09-26（ユーザー決定、#9・TASK-1.h1）
 - 関連 issue: #7（TASK-1）・#8（TASK-1.1）・#9（TASK-1.h1）
@@ -28,7 +28,9 @@ spec で確定済みの前提と、本ドキュメントで確定した内容を
 
 spec の仮称（`05-tasks.md` 冒頭）は core 系 8 個（`io`・`core`・`oci`・`cri`・`platform-macos`・`platform-windows`・`microvm`・`cli`）・plugin 系 5 個（`plugin-cri`・`plugin-macos`・`plugin-windows`・`plugin-microvm`・`plugin-mcp`）である。本決定はこれに `supervisor`・`gpu`・`net`・`plugin`（旧称 `plugin-api`）・`stack`・`compose-convert` の 6 crate を加え、core 系 13・独立ツール 1（`compose-convert`）・plugin 系 5 の 19 crate を確定一覧とした（決定 1・決定 4・決定 5）。のちに #17 `plugin-windows` の区分を Windows ホストの起動役（plugin 境界の外）へ改めた（#4672）。crate 数は 19 のまま。追補として、macOS ゲスト用の `guest-init` を #20 に加えた（TASK-64 追補・#1875。#1823 のオーナー判断 2026-10-12）。加えて、crate をまたぐベンチ（TASK-113）・基準値（TASK-88）を置く root の `benches/` を、19 crate とは別枠で `publish = false` の workspace メンバー crate（`fandhe-container-benches`）とする（決定 7）。
 
-なお「core 系 13・独立ツール 1・plugin 系 5」は本ドキュメントが workspace 上の配置区分として便宜的に付けた分類であり、PLUG-1 の「core／plugin」区分（下表「PLUG-1 区分」列）とは別軸である。`cri`・`platform-macos`・`platform-windows`・`microvm` の 4 crate は、PLUG-1 上は「plugin 境界の外側」（plugin バイナリから呼ばれるバックエンド実装ライブラリ）であり、PLUG-1 上の「core」には区分されない。`compose-convert` は plugin ではない独立ツールであり、PLUG-1 区分の対象外である（決定 5）。
+2026-11-13 のオーナー承認（#3207 の D13-1）で `plugin-net` を #21 に加え、確定一覧は 19 から 20 crate（core 系 13・独立ツール 1・plugin 系 6）になった（決定 8）。この数には、追補の `guest-init`（#20）と `benches` を含めない。
+
+なお「core 系 13・独立ツール 1・plugin 系 6」は本ドキュメントが workspace 上の配置区分として便宜的に付けた分類であり、PLUG-1 の「core／plugin」区分（下表「PLUG-1 区分」列）とは別軸である。`cri`・`platform-macos`・`platform-windows`・`microvm` の 4 crate は、PLUG-1 上は「plugin 境界の外側」（plugin バイナリから呼ばれるバックエンド実装ライブラリ）であり、PLUG-1 上の「core」には区分されない。`compose-convert` は plugin ではない独立ツールであり、PLUG-1 区分の対象外である（決定 5）。
 
 | # | 短縮名（crate 内パス） | crate 名（`fandhe-container-*`） | 責務 | グループ・主な TASK | PLUG-1 区分 |
 | ---- | ---- | ---- | ---- | ---- | ---- |
@@ -52,14 +54,15 @@ spec の仮称（`05-tasks.md` 冒頭）は core 系 8 個（`io`・`core`・`oc
 | 18 | plugin-microvm | plugin-microvm | microVM 制御 plugin バイナリ（`microvm` の実装を別プロセス化） | G8（TASK-117） | plugin |
 | 19 | plugin-mcp | plugin-mcp | MCP サーバー plugin バイナリ（参照実装） | G8（TASK-118、PoC-13） | plugin |
 | 20 | guest-init | guest-init | macOS ゲスト VM の initrd に入れる Rust 製 PID 1（virtiofs の mount と報告・起動完了マーカー。TASK-64 追補・#1875。#1823 のオーナー判断 2026-10-12 で配置を確定。ターゲットは静的リンクの `aarch64-unknown-linux-musl`） | G5（TASK-64 追補） | 該当外（ゲスト資産。ホスト側の PLUG-1 境界の外） |
+| 21 | plugin-net | plugin-net | rootful の CLI 経路の `NetworkPlugin` 実装の plugin バイナリ（lib に plugin-cri と共有する netsetup を置く。決定 8。予定・#4673） | #3207 の D13-1（NET-1） | plugin |
 
 〔注 1〕`gpu` 行の PLUG-1 区分の内訳: `plugin-system.md` の境界表で core と明記されているのは GPU-1〜4（CDI 適用・OCI hook 実行）のみ（2026-10-15 に「推奨」から確定。#4 のコメント）。GPU-5・GPU-7・GPU-8（Landlock/seccomp・cgroup device・読み取り専用 rootfs との両立）は境界表での明示判定がなく、`gpu` crate に実装される付随機能として扱っている。GPU-9 は `api-gpu.md` でステータス「検討中」のため確定扱いしない。
 
-追補（2026-11-03・[#4 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-6595003343)）: microvm（#8）は OS ごとのバックエンド（Linux の KVM、macOS の Hypervisor.framework〔TASK-192〕、将来の Windows の WHP）を `cfg(target_os)` で同じ crate に置く。新しい crate は作らない。実行時の plugin は plugin-microvm（#18）が動かす。表の #8 の説明は決定時点の記述のまま残す。確定一覧（19 crate）は変えない。
+追補（2026-11-03・[#4 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-6595003343)）: microvm（#8）は OS ごとのバックエンド（Linux の KVM、macOS の Hypervisor.framework〔TASK-192〕、将来の Windows の WHP）を `cfg(target_os)` で同じ crate に置く。新しい crate は作らない。実行時の plugin は plugin-microvm（#18）が動かす。表の #8 の説明は決定時点の記述のまま残す。確定一覧（当時 19 crate）は変えない。
 
 ## plugin crate の配置（決定）
 
-plugin crate（#15〜19）の開発時のソース配置は、**案 A（workspace 内の独立 crate として配置）を採用する**（決定 2）。`crates/plugin-cri/`・`crates/plugin-macos/` 等を workspace メンバーとする。
+plugin crate（#15〜19・#21）の開発時のソース配置は、**案 A（workspace 内の独立 crate として配置）を採用する**（決定 2）。`crates/plugin-cri/`・`crates/plugin-macos/` 等を workspace メンバーとする。
 
 採用理由:
 
@@ -139,6 +142,15 @@ D-14（`01-brainstorm.md`「設計上の論点」6）の推奨に合わせ、com
 - crate の中で完結するベンチは、各 crate の `benches/` に置く
 - crate をまたぐベンチ（TASK-113 の `benches/plugin_boundary.rs`）と基準値（TASK-88 の `benches/baseline.json`）は、root の `benches/` に置く。root は virtual workspace のため root 直下の `benches/*.rs` は単体では動かせず、`publish = false` の workspace メンバー crate（`fandhe-container-benches`）として置く
 - ベンチの枠組みのクレート（criterion 等）は使わず、まずは `harness = false` の自前計測で始める（依存を足すならユーザー承認が要る。[dependency-policy](../../.claude/rules/dependency-policy.md)）
+
+### 決定 8: `plugin-net` の追加
+
+rootful の CLI 経路の `NetworkPlugin` 実装を、新 crate `fandhe-container-plugin-net`（`crates/plugin-net/`。lib と bin）に置く（2026-11-13 オーナー承認。#3207 の D13-1 (A)。PLUG-1・NET-1・SUP-14）。
+
+- plugin-cri の `NetsetupNetwork` などを新 crate の lib へ移し、plugin-cri と共有する（plugin-cri → plugin-net の依存辺が 1 本増える。外部依存は足さない）
+- バイナリ名は `fandhe-container-plugin-*` の規約に合い、PLUG-11 の発見の対象になる
+- ソース配置は案 A（決定 2）に従う。Conventional Commits の scope は `net` に含める
+- crate はまだ無い。雛形は #4673、移設は #4681・#4682 で行う。設計は [network-wiring.md](network-wiring.md) D13
 
 ## 後続タスクへの引き継ぎ
 

@@ -38,7 +38,7 @@ crate の scope は短縮名（`crates/<短縮名>`）に合わせる。短縮�
 | platform | `crates/platform-*`・`crates/guest-init`・`fandhe-container-plugin-macos` / `-windows`（複数 crate をまとめる scope） |
 | microvm | `crates/microvm`・`fandhe-container-plugin-microvm` |
 | gpu | `crates/gpu` |
-| net | `crates/net` |
+| net | `crates/net`・`fandhe-container-plugin-net` |
 | plugin | `crates/plugin`（plugin 境界機構） |
 | mcp | `fandhe-container-plugin-mcp` |
 | cli | `crates/cli` |

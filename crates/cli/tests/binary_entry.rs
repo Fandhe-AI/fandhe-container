@@ -1642,6 +1642,46 @@ fn write_env_file(dir: &std::path::Path, name: &str, body: &[u8], mode: u32) -> 
     p.to_str().expect("utf8").to_owned()
 }
 
+/// CLI-1・SEC-1（#5791）: 相対パスの `--env-file` は、親 CLI と委譲スコープ内の CLI が同じファイルとして読む。
+///
+/// 親が読んだ後に緩めた権限を内側の CLI が拒否することで、内側も同じファイルを開いたと分かる（偽の systemd-run は
+/// `--working-directory` などの余分な引数を受けると 99 で終わる）。
+#[cfg(target_os = "linux")]
+#[test]
+fn cli1_sec1_5791_relative_env_file_is_the_same_file_in_scope() {
+    let t = ExecRerun::new("rr-envrel");
+    write_env_file(&t.dir, "rel.env", b"A=1\n", 0o600);
+    std::fs::write(
+        t.dir.join("scenario"),
+        "printf '%s\\n' \"$@\" > \"$d/seen-inner\"; chmod g+w \"$d/rel.env\"; exec \"$@\"",
+    )
+    .expect("scenario");
+    let out = t.scope.run(
+        std::path::Path::new("/bin/sh"),
+        &[
+            "-c",
+            "cd \"$0\" && exec \"$@\"",
+            t.dir.to_str().expect("utf8"),
+            t.cli.to_str().expect("utf8"),
+            "--root",
+            &t.root_s,
+            "exec",
+            "--env-file",
+            "rel.env",
+            "c1",
+            "/bin/true",
+        ],
+        &[(FAST_GRACE.0, std::ffi::OsStr::new(FAST_GRACE.1))],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"env file must not be writable by group or others\"}\n"
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let inner = std::fs::read_to_string(t.dir.join("seen-inner")).expect("inner argv");
+    assert!(inner.contains("\n--env-file\nrel.env\nc1\n"), "{inner}");
+}
+
 /// SEC-1・CLI-1・ERR-1・#4639: 他人が中身を差し込める・種別や形式が不正な `--env-file` は、`create` が状態を作る前に
 /// INVALID_ARGUMENT（2）の固定文言で拒否する。他人が読めるだけの 0644 は通る。
 #[cfg(target_os = "linux")]

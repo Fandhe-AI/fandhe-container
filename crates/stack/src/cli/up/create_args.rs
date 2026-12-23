@@ -119,7 +119,9 @@ pub fn create_argv(
         command: _,
         entrypoint: _,
         working_dir: _,
+        // 名前は `create_option_args` が写し、検証は `up` の事前検査と CLI の `create` が core の部品で行う。
         cap_drop: _,
+        cap_add: _,
         security_opt,
         stdin_open,
         tty,
@@ -329,6 +331,7 @@ mod tests {
         s.env_files.push("sub/.env".into());
         s.labels.insert("l".into(), "v".into());
         s.cap_drop.push("NET_RAW".into());
+        s.cap_add.push("CHOWN".into());
         s.ulimits.insert("nofile".into(), "1024:2048".into());
         s.shm_size = Some("64m".into());
         s.tmpfs.push("/run".into());
@@ -358,6 +361,8 @@ mod tests {
             "l=v",
             "--cap-drop",
             "NET_RAW",
+            "--cap-add",
+            "CHOWN",
             "--ulimit",
             "nofile=1024:2048",
             "--shm-size",

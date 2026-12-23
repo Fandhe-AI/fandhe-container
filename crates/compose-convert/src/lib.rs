@@ -7,8 +7,8 @@
 //! 実装済みの範囲:
 //! - YAML の読み込みとアンカー / マージキーの展開は [`compose_convert`]（TASK-151.1）。
 //! - GPU 予約の検出は `gpu_reservation`（TASK-156.1・STACK-9）、キー分類表は `classify`（TASK-151.2・STACK-3）。
-//! - `container_name`・`working_dir`（TASK-153.1）、`security_opt`・`cap_drop`（TASK-153.2）、`stdin_open`・`tty`
-//!   （TASK-153.3）の変換（STACK-6）。`cap_add` はオーナー判断待ちで error-unsupported-yet。
+//! - `container_name`・`working_dir`（TASK-153.1）、`security_opt`・`cap_drop`・`cap_add`（TASK-153.2・#3611）、`stdin_open`・`tty`
+//!   （TASK-153.3）の変換（STACK-6）。
 //!   `stdin_open`・`tty` の `create` への写しは未実装（REPAIR-3）。
 //! - `input_scan`（TASK-151.5。走査・読み込みとエラーの終了コード対応）・`report`（TASK-151.4。`error_free` 判定）・
 //!   `key_scan`（TASK-151.6。キーパスの走査器）（STACK-3）。

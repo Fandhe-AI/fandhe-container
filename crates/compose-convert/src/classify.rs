@@ -133,8 +133,11 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
     // TASK-153.1（STACK-6）: PoC-16 で出現の多かった 2 キー。
     ("services.*.container_name", KeyClass::Convert),
     ("services.*.working_dir", KeyClass::Convert),
-    // TASK-153.2（STACK-6）: cap_drop は CLI の --cap-drop へ、security_opt は未検証の文字列で持つ。
+    // TASK-153.2（STACK-6）: cap_drop・cap_add は CLI の --cap-drop・--cap-add へ、security_opt は未検証の文字列で持つ。
     ("services.*.cap_drop", KeyClass::Convert),
+    // cap_add の名前は変換では調べず、`up` の事前検査で OCI 既定 14 個の外と ALL を PERMISSION_DENIED で拒否する
+    // （core の resolve_add_drop が唯一の許可リスト。SEC-1・#3611）。
+    ("services.*.cap_add", KeyClass::Convert),
     ("services.*.security_opt", KeyClass::Convert),
     // TASK-153.3（STACK-6）: 真偽値のみ。create への写しは未実装（REPAIR-3）。
     ("services.*.stdin_open", KeyClass::Convert),
@@ -176,9 +179,6 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
     ("services.*.extends", KeyClass::ErrorUnsupportedYet),
     ("services.*.network_mode", KeyClass::ErrorUnsupportedYet),
     ("services.*.user", KeyClass::ErrorUnsupportedYet),
-    // cap_add は CRI の add_capabilities の受け入れのオーナー判断待ち（cri-config-acceptance.md・#2666）。
-    // 判断が出るまで変換しない（TASK-153.2・SEC-1）。
-    ("services.*.cap_add", KeyClass::ErrorUnsupportedYet),
     ("services.*.read_only", KeyClass::ErrorUnsupportedYet),
     ("services.*.logging", KeyClass::ErrorUnsupportedYet),
     ("services.*.dns", KeyClass::ErrorUnsupportedYet),
@@ -498,10 +498,14 @@ mod tests {
         }
     }
 
-    /// STACK-6・TASK-153.2（#610）: cap_drop・security_opt は表にちょうど 1 行の convert。
+    /// STACK-6・TASK-153.2（#610・#3611）: cap_drop・cap_add・security_opt は表にちょうど 1 行の convert。
     #[test]
-    fn stack6_cap_drop_and_security_opt_are_convert() {
-        for p in ["services.*.cap_drop", "services.*.security_opt"] {
+    fn stack6_capabilities_and_security_opt_are_convert() {
+        for p in [
+            "services.*.cap_drop",
+            "services.*.cap_add",
+            "services.*.security_opt",
+        ] {
             assert_eq!(
                 KEY_CLASS_TABLE.iter().filter(|(t, _)| *t == p).count(),
                 1,
@@ -524,14 +528,6 @@ mod tests {
             assert_eq!(classify_key_path(p), KeyClass::Convert, "{p}");
             assert!(!classify_key_path(p).is_error(), "{p}");
         }
-    }
-
-    /// STACK-6・TASK-153.2（#610・SEC-1）: cap_add はオーナー判断待ちで error-unsupported-yet のまま。
-    #[test]
-    fn stack6_cap_add_stays_unsupported_yet() {
-        let p = "services.*.cap_add";
-        assert_eq!(KEY_CLASS_TABLE.iter().filter(|(t, _)| *t == p).count(), 1);
-        assert_eq!(classify_key_path(p), KeyClass::ErrorUnsupportedYet);
     }
 
     /// STACK-10・TASK-188 (5): サービス間参照のキーは error-unsupported-yet。
@@ -641,6 +637,7 @@ mod tests {
             "container_name",
             "working_dir",
             "cap_drop",
+            "cap_add",
             "security_opt",
             "stdin_open",
             "tty",

@@ -317,7 +317,7 @@ fn env_timeout() -> CliError {
     )
 }
 
-/// `create` が検証する起動オプション（env・env_files の本文・ulimits・shm_size・tmpfs・cap_drop・labels）を、
+/// `create` が検証する起動オプション（env・env_files の本文・ulimits・shm_size・tmpfs・cap_drop・cap_add・labels）を、
 /// 副作用の前に同じ検証関数（supervisor の `EnvSet` / `ContainerOptionsDocument`・`Labels`）で検証する。
 fn validate_options(spec: &Service, env_files: &[Vec<u8>]) -> Result<(), CliError> {
     let opt = |e: TraitError| CliError::new(e.code(), e.message());
@@ -353,6 +353,8 @@ fn validate_options(spec: &Service, env_files: &[Vec<u8>]) -> Result<(), CliErro
         spec.tmpfs.clone(),
     )
     .and_then(|d| d.with_cap_drop(spec.cap_drop.clone()))
+    // OCI 既定 14 個の外と `ALL` はここで `PERMISSION_DENIED`（`create --cap-add` と同じ部品。SEC-1・#3611）。
+    .and_then(|d| d.with_cap_add(spec.cap_add.clone()))
     .map_err(opt)?;
     let labels = spec
         .labels
@@ -592,6 +594,44 @@ mod tests {
         );
         // 正常な本文は通る。
         validate_options(&ok, &[b"# c\nA=b\n".to_vec()]).expect("valid file");
+    }
+
+    /// STACK-6・SEC-1・#3611: `cap_add` は `create --cap-add` と同じコード・文言で拒否し、既定の範囲で戻す形は通す。
+    #[test]
+    fn stack6_3611_validate_options_checks_cap_add() {
+        let check = |drop: &[&str], add: &[&str]| {
+            let spec = Service {
+                cap_drop: drop.iter().map(|s| (*s).to_owned()).collect(),
+                cap_add: add.iter().map(|s| (*s).to_owned()).collect(),
+                ..service()
+            };
+            validate_options(&spec, &[]).map_err(|e| (e.code(), e.message().to_owned()))
+        };
+        assert_eq!(check(&["ALL"], &["NET_BIND_SERVICE", "cap_chown"]), Ok(()));
+        let deny = "adding capabilities outside the OCI default set is not allowed";
+        let bad = "capability add or drop list is invalid";
+        let both = "a capability is both added and dropped; remove it from one of the lists";
+        for (drop, add, code, message) in [
+            (&[][..], "SYS_ADMIN", ErrorCode::PermissionDenied, deny),
+            (&[], "all", ErrorCode::PermissionDenied, deny),
+            (&["ALL"], "NET_ADMIN", ErrorCode::PermissionDenied, deny),
+            (&[], "CAP_BOGUS", ErrorCode::InvalidArgument, bad),
+            (&["chown"], "CAP_CHOWN", ErrorCode::InvalidArgument, both),
+        ] {
+            assert_eq!(
+                check(drop, &[add]),
+                Err((code, message.to_owned())),
+                "{drop:?} {add}"
+            );
+        }
+        let many = vec!["CHOWN"; fandhe_container_core::capabilities::MAX_DROP_NAMES + 1];
+        assert_eq!(
+            check(&[], &many),
+            Err((
+                ErrorCode::InvalidArgument,
+                "too many cap-add records".to_owned()
+            ))
+        );
     }
 
     /// SEC-1・REPAIR-5: 件数の上限超過と、合計容量の枯渇・期限切れは読む前に拒否する。

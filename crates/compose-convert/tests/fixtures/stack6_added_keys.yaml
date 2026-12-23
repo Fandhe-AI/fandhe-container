@@ -1,10 +1,11 @@
-# STACK-6・TASK-153.4（#612）の合成 fixture。追加 6 キーだけを持つ（資格情報・実在ホスト名なし）。
+# STACK-6・TASK-153.4（#612）の合成 fixture。追加 7 キーだけを持つ（資格情報・実在ホスト名なし）。
 services:
   web:
     image: example.invalid/web:1
     container_name: fixed-web
     working_dir: /app
     cap_drop: [ALL, NET_RAW]
+    cap_add: [NET_BIND_SERVICE]
     security_opt:
       - "no-new-privileges:true"
     stdin_open: true
@@ -15,6 +16,8 @@ services:
     working_dir: /srv
     cap_drop:
       - CHOWN
+    cap_add:
+      - cap_kill
     security_opt:
       - "no-new-privileges:true"
     stdin_open: false

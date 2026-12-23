@@ -21,7 +21,7 @@
 //!
 //! 未結線（REPAIR-3）: secrets / configs は CLI のフラグも文書の kind も無い。ホストのパスを特権の supervisor が読むと confused deputy に
 //! なりうるため、fd の所有者照合か非特権のままの受け渡しという別の設計が要る（後続）。stack（TOML）の `up`（TASK-155）は env・env ファイル・
-//! label・cap-drop（`Service::create_option_args`）と ulimit・shm-size・tmpfs を create の引数列へ写す。`--ipc`・`--cap-add`・`--read-only` は stack のスキーマに無い。
+//! label・cap-drop・cap-add（`Service::create_option_args`）と ulimit・shm-size・tmpfs を create の引数列へ写す。`--ipc`・`--read-only` は stack のスキーマに無い。
 //!
 //! 外部入力: `--ulimit` 文字列は長さ上限・形式・数値・種別名を検証してから型へ写す。
 //! エラーメッセージは固定の英語文言で、入力値は含めない。

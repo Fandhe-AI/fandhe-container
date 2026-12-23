@@ -377,6 +377,45 @@ fn stack10_4638_unknown_target_bad_toml_and_missing_file_are_rejected() {
     d.assert_no_side_effects();
 }
 
+/// STACK-6・SEC-1・ERR-1・#3611: `cap_add` の既定外・`ALL`・未知名・`cap_drop` との同名を、`create --cap-add` と同じ
+/// コード・文言・終了コードで副作用の前に拒否する。既定の範囲で戻す形は検査を通り、次のイメージの解決まで進む。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack6_3611_cap_add_is_checked_before_any_side_effect() {
+    let d = Dirs::new("capadd");
+    let deny = "adding capabilities outside the OCI default set is not allowed";
+    for (caps, exit, code, message) in [
+        ("cap_add = [\"SYS_ADMIN\"]", 6, "PERMISSION_DENIED", deny),
+        ("cap_add = [\"ALL\"]", 6, "PERMISSION_DENIED", deny),
+        (
+            "cap_add = [\"CAP_BOGUS\"]",
+            2,
+            "INVALID_ARGUMENT",
+            "capability add or drop list is invalid",
+        ),
+        (
+            "cap_drop = [\"chown\"]\ncap_add = [\"CAP_CHOWN\"]",
+            2,
+            "INVALID_ARGUMENT",
+            "a capability is both added and dropped; remove it from one of the lists",
+        ),
+        (
+            "cap_drop = [\"ALL\"]\ncap_add = [\"NET_BIND_SERVICE\"]",
+            3,
+            "NOT_FOUND",
+            "image tag not found",
+        ),
+    ] {
+        let toml = d.write_toml(&format!(
+            "[services.web]\nimage = \"example/none:1\"\n{caps}\n"
+        ));
+        let (got, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+        assert_eq!(stderr, code_line(code, message), "{caps}");
+        assert_eq!((got, stdout.as_str()), (exit, ""), "{caps}");
+        d.assert_no_side_effects();
+    }
+}
+
 /// STACK-8・SEC-1・#4638: pasta のフラグはユーザー定義ネットワークに付くサービスが無ければ拒否する。
 #[cfg(target_os = "linux")]
 #[test]

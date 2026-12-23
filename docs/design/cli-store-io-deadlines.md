@@ -88,6 +88,10 @@ Linux v6.12 の `fs/fuse/dev.c`（`request_wait_answer`）では、デーモン�
 | 状態の観測 | `up` | 15 秒 | `TIMEOUT` |
 | 子の `create`・`start` | `up` | `create` は展開の期限 + 30 秒、`start` は supervisor の受信期限 + 10 秒 | 子を kill して `TIMEOUT` |
 
+`exec` の `--env-file` の期限は、親の CLI の読み取りのもの。親は読み終えてから委譲スコープの中の CLI を起動し、中の CLI が
+同じパスをもう一度読む（`exec.rs` の `read_env_files_inline`）。この読み直しには自前の期限が無い。中の CLI は `setns` のため
+単一スレッドでなければならず、作業スレッドを使えないため。止まったときは、親の全体の期限と SIGKILL で終わる（`TIMEOUT`）。
+
 `up` が個別に期限を持つのは、期限切れの作業が残る間はプロジェクトのロックを放さない役目があるためで（`up/bundle.rs` の
 `bounded_io`）、開く段の期限とは統合しない。`up` の親は二重に包まず、期限なしの本体（`open_store_unbounded` など）を呼ぶ。
 

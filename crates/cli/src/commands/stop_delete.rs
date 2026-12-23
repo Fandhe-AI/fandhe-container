@@ -67,7 +67,8 @@ use fandhe_container_supervisor::control::{
 use fandhe_container_supervisor::init::{OrphanTermination, OrphanTrigger, terminate_orphan};
 use fandhe_container_supervisor::logs::{CONTAINER_LOG_LOCK_WAIT, CONTAINER_LOG_REMOVE_TIMEOUT};
 use fandhe_container_supervisor::supervisor_log::{
-    SUPERVISOR_LOG_REMOVE_TIMEOUT, run_log_removal_bounded,
+    BoundedFailure, SUPERVISOR_LOG_REMOVE_TIMEOUT, run_bounded_waiting,
+    run_bounded_waiting_or_inline,
 };
 
 /// ID とシグナルを core の型で検証し、kill 要求を作る（`--signal` 未指定は `SIGTERM`）。
@@ -795,6 +796,21 @@ pub(super) fn etc_files_removal_warning(code: ErrorCode) -> String {
     )
 }
 
+/// `delete` の後始末 1 件を作業スレッドで行い、[`ETC_FILES_REMOVE_TIMEOUT`] までだけ待つ(REPAIR-5)。
+///
+/// - エラー: `job` の失敗はその code、同時実行枠の満杯は `RESOURCE_EXHAUSTED`、期限切れ・スレッドの起動失敗・`job` の
+///   panic は `TIMEOUT`。どれも panic しない(コンテナは削除済みで、`delete` の成功を保つ。ERR-1)
+fn run_cleanup_bounded<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, TraitError> + Send + 'static,
+) -> Result<(), ErrorCode> {
+    match run_bounded_waiting(job, ETC_FILES_REMOVE_TIMEOUT) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e.code()),
+        Err(BoundedFailure::Busy) => Err(ErrorCode::ResourceExhausted),
+        Err(BoundedFailure::Unfinished) => Err(ErrorCode::Timeout),
+    }
+}
+
 /// core の `delete` が成功した後に、管理ルートの生成物(`<root>/@container-etc/<id>`。NET-12)を消す。
 ///
 /// 起動オプション文書の削除と同じく、失敗・期限切れでも delete の結果は変えず警告を 1 行だけ出す。再作成済みの ID は
@@ -814,14 +830,8 @@ fn remove_etc_files_after_delete(store: &dyn StateStore, req: &DeleteRequest) {
     let id = req.id().clone();
     // 不在の再確認は ID ロックの下(`remove_etc_files_locked`)の作業スレッドで行う。ここで同期のストア open を
     // しない(止まった状態ルートで delete が戻らなくならないよう、全体を期限つきの待ちに収める。REPAIR-5)。
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(remove_etc_files_locked(&root, &id));
-    });
-    let code = match rx.recv_timeout(ETC_FILES_REMOVE_TIMEOUT) {
-        Ok(Ok(_)) => return,
-        Ok(Err(e)) => e.code(),
-        Err(_) => ErrorCode::Timeout,
+    let Err(code) = run_cleanup_bounded(move || remove_etc_files_locked(&root, &id)) else {
+        return;
     };
     emit_warning_bounded(
         etc_files_removal_warning(code),
@@ -880,14 +890,8 @@ fn remove_pasta_leftovers_after_delete(store: &dyn StateStore, req: &DeleteReque
     let id = req.id().clone();
     // 不在の再確認は ID ロックの下(`remove_pasta_leftovers_locked`)の作業スレッドで行う。ここで同期のストア open を
     // しない(止まった状態ルートで delete が戻らなくならないよう、全体を期限つきの待ちに収める。REPAIR-5)。
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(remove_pasta_leftovers_locked(&root, &id));
-    });
-    let code = match rx.recv_timeout(ETC_FILES_REMOVE_TIMEOUT) {
-        Ok(Ok(())) => return,
-        Ok(Err(e)) => e.code(),
-        Err(_) => ErrorCode::Timeout,
+    let Err(code) = run_cleanup_bounded(move || remove_pasta_leftovers_locked(&root, &id)) else {
+        return;
     };
     emit_warning_bounded(
         pasta_removal_warning(code),
@@ -917,7 +921,6 @@ pub(super) fn warn_up_env_removal(code: ErrorCode) {
 /// core の `delete` が成功した後に、中断された `up` が残した env ファイル(資格情報を含みうる)を消す(STACK-8・SEC-1)。
 ///
 /// 対象・排他・期限は `up::remove_env_after_delete` の doc。失敗しても delete の結果は変えず警告を 1 行だけ出す。
-/// 警告の書き出しもスレッドを使うため、スレッドを作れない状態が続くと警告は失われる([`emit_warning_bounded`])。
 fn remove_up_env_after_delete(store: &dyn StateStore, req: &DeleteRequest) {
     if !cfg!(target_os = "linux") {
         return;
@@ -1140,20 +1143,48 @@ pub(super) fn write_warning_to_stderr(line: &str) {
 /// 警告 1 行を `write` で作業スレッドから出し、`timeout` までだけ待つ（REPAIR-5）。
 ///
 /// stderr が満杯の pipe / socket だと書き込みは無期限に止まり得るため、呼び出し元スレッドでは書かない。
-/// 期限切れ・書き込み側の panic・スレッド起動失敗のいずれでも何も伝播せず戻り、delete の結果は変えない
-/// （`main.rs` の `report_deferred` と同じ流儀。止まった書き込みのスレッドは置き去りにする）。
+/// 期限切れ・書き込み側の panic でも何も伝播せず戻り、delete の結果は変えない（止まった書き込みのスレッドは
+/// 置き去りにする）。スレッドを作れなければ `write` は呼ばず、[`write_warning_without_waiting`] で 1 回だけ書く。
 pub(super) fn emit_warning_bounded(
     line: String,
     write: impl FnOnce(&str) + Send + 'static,
     timeout: Duration,
 ) {
-    let _ = run_log_removal_bounded(move || write(&line), timeout);
+    let caller = std::thread::current().id();
+    let _ = run_bounded_waiting_or_inline(
+        move || {
+            // 呼び出し元のスレッドで走るのは、作業スレッドを作れなかったときだけ。
+            if std::thread::current().id() == caller {
+                write_warning_without_waiting(&line);
+            } else {
+                write(&line);
+            }
+        },
+        timeout,
+    );
+}
+
+/// スレッドを作れないときの警告の縮退出力。待たずに書ける stderr（Linux の pipe）にだけ 1 回で書く（ERR-1・REPAIR-5）。
+///
+/// それ以外（端末・通常ファイル・socket・ほかの OS）と満杯の pipe では、無期限に止まらないことを優先して警告を捨てる。
+/// `main.rs` の縮退出力と違い socket に書かないのは、途中で切れた行へ後の警告がつながり得るため。
+fn write_warning_without_waiting(line: &str) {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let _ = crate::stderr_pipe::write(line.as_bytes());
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let _ = line;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fandhe_container_supervisor::supervisor_log::LogRemoval;
+    use fandhe_container_supervisor::supervisor_log::{LogRemoval, run_log_removal_bounded};
 
     /// ERR-1: 起動オプション文書の削除警告は、枠の満杯（RESOURCE_EXHAUSTED）と期限切れ（TIMEOUT）で code が分かれる。
     #[test]

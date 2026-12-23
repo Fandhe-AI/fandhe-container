@@ -16,14 +16,12 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
+use fandhe_container_cli::FALLBACK_MAX;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-mod stderr_pipe;
-
-/// 縮退出力の 1 回の書き込みの上限。Linux の `PIPE_BUF` で、これ以下の pipe への書き込みは途中で切れない。
-const FALLBACK_MAX: usize = 4096;
+use fandhe_container_cli::stderr_pipe;
 
 /// 縮退出力で、エラー行だけで [`FALLBACK_MAX`] を超えるときに `message` の代わりに入れる固定文。
 const FALLBACK_LONG_MESSAGE: &str = "error message omitted: too long for the fallback output";
@@ -166,7 +164,7 @@ fn write_stderr_fallback(r: &Report) {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    if !bytes.is_empty() && stderr_pipe::write(&bytes) {
+    if !bytes.is_empty() && stderr_pipe::write(&bytes) == stderr_pipe::PipeWrite::Written {
         return;
     }
     // plugin feature が無効なら socket へ待たずに書く手段（plugin crate の `write_stderr_nonblocking`）が無いため書かない。

@@ -1349,6 +1349,71 @@ fn err1_4929_error_line_reaches_a_pipe_without_threads() {
     assert_failure(&out, 2, USAGE_JSON);
 }
 
+/// ERR-1・REPAIR-5（#5772）: スレッドを作れなくても `delete` は成功のまま終わり、できなかった後始末の警告を pipe へ
+/// 1 行ずつ出す。
+#[cfg(target_os = "linux")]
+#[test]
+fn err1_repair5_5772_delete_succeeds_without_threads() {
+    if nproc_limit::skip_if_exempt("err1_repair5_5772_delete_succeeds_without_threads") {
+        return;
+    }
+    nproc_limit::require_prlimit();
+    let tmp = TmpDir::new("del-nothreads");
+    let cli = std::path::Path::new(env!("CARGO_BIN_EXE_fandhe-container"));
+    let (root, root_s) = prepare_c1(&tmp, cli);
+    let script = format!("{LOWER_NPROC}; exec \"$0\" \"$@\"");
+    let out = run_exe_env(
+        std::path::Path::new("/bin/sh"),
+        &[
+            "-c",
+            &script,
+            env!("CARGO_BIN_EXE_fandhe-container"),
+            "--root",
+            &root_s,
+            "delete",
+            "c1",
+        ],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!root.join("c1").exists());
+    let warning = |(event, message): (&str, &str)| {
+        format!(
+            "{{\"level\":\"warn\",\"event\":\"{event}\",\"code\":\"TIMEOUT\",\"message\":\"{message}\"}}\n"
+        )
+    };
+    let want = [
+        (
+            "supervisor_log_removal_failed",
+            "supervisor log removal did not finish within the deadline; leftover logs may remain",
+        ),
+        (
+            "container_log_removal_failed",
+            "container log removal failed; leftover logs may remain",
+        ),
+        (
+            "container_options_removal_failed",
+            "container options file or CDI hook work directory removal failed; a leftover may remain",
+        ),
+        (
+            "etc_files_removal_failed",
+            "container etc files removal failed; leftover files may remain",
+        ),
+        (
+            "pasta_run_dir_removal_failed",
+            "pasta run directory removal failed; leftover files may remain",
+        ),
+        (
+            "up_env_removal_failed",
+            "service env files removal failed; leftover files may remain",
+        ),
+    ]
+    .map(warning)
+    .concat();
+    assert_eq!(stderr, want);
+}
+
 /// SEC-4・REPAIR-4・ERR-1（#4929）: 子がプロセス数の上限に達して sink が失敗通知を出せなくても、`exec` の
 /// stderr に種別の 1 行がちょうど 1 回出て、最後の行はエラー行のまま。終了コードも変わらない。
 #[cfg(target_os = "linux")]
@@ -1575,6 +1640,46 @@ fn write_env_file(dir: &std::path::Path, name: &str, body: &[u8], mode: u32) -> 
     std::fs::write(&p, body).expect("env file");
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).expect("chmod");
     p.to_str().expect("utf8").to_owned()
+}
+
+/// CLI-1・SEC-1（#5791）: 相対パスの `--env-file` は、親 CLI と委譲スコープ内の CLI が同じファイルとして読む。
+///
+/// 親が読んだ後に緩めた権限を内側の CLI が拒否することで、内側も同じファイルを開いたと分かる（偽の systemd-run は
+/// `--working-directory` などの余分な引数を受けると 99 で終わる）。
+#[cfg(target_os = "linux")]
+#[test]
+fn cli1_sec1_5791_relative_env_file_is_the_same_file_in_scope() {
+    let t = ExecRerun::new("rr-envrel");
+    write_env_file(&t.dir, "rel.env", b"A=1\n", 0o600);
+    std::fs::write(
+        t.dir.join("scenario"),
+        "printf '%s\\n' \"$@\" > \"$d/seen-inner\"; chmod g+w \"$d/rel.env\"; exec \"$@\"",
+    )
+    .expect("scenario");
+    let out = t.scope.run(
+        std::path::Path::new("/bin/sh"),
+        &[
+            "-c",
+            "cd \"$0\" && exec \"$@\"",
+            t.dir.to_str().expect("utf8"),
+            t.cli.to_str().expect("utf8"),
+            "--root",
+            &t.root_s,
+            "exec",
+            "--env-file",
+            "rel.env",
+            "c1",
+            "/bin/true",
+        ],
+        &[(FAST_GRACE.0, std::ffi::OsStr::new(FAST_GRACE.1))],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"env file must not be writable by group or others\"}\n"
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let inner = std::fs::read_to_string(t.dir.join("seen-inner")).expect("inner argv");
+    assert!(inner.contains("\n--env-file\nrel.env\nc1\n"), "{inner}");
 }
 
 /// SEC-1・CLI-1・ERR-1・#4639: 他人が中身を差し込める・種別や形式が不正な `--env-file` は、`create` が状態を作る前に

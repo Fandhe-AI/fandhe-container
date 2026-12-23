@@ -3812,7 +3812,13 @@ mod tests {
             create_ok(&mut a, "a", &fx.bundle);
             let logs = put_logs(&fx, "a");
             f.0.borrow_mut().fail_stop = true;
-            err_of(a.handle(delete("a", true)));
+            assert_eq!(
+                err_of(a.handle(delete("a", true))),
+                (
+                    PluginErrorCode::Unimplemented,
+                    MSG_UNSUPPORTED_HOST.to_string()
+                )
+            );
             assert!(logs.iter().all(|p| p.is_file()));
             f.0.borrow_mut().fail_stop = false;
             ok(&mut a, delete("a", true));

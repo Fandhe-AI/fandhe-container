@@ -94,6 +94,7 @@ flowchart TB
     plugin_windows --> platform_windows
     plugin_microvm --> microvm
     plugin_net --> net
+    plugin_cri --> plugin_net
 
     core -. "UDS 境界（PLUG-2）" .-> plugin_cri
     core -. "UDS 境界（PLUG-2）" .-> plugin_macos
@@ -154,6 +155,9 @@ flowchart LR
     plugin_cri["plugin-cri"] -->|確定| cri
     plugin_cri -->|確定| net
     plugin_cri -->|確定| supervisor
+    plugin_cri -->|確定 #4681| plugin_net["plugin-net"]
+    plugin_net -->|確定 #4681| core
+    plugin_net -->|確定 #4681| net
     cri -->|確定| oci
     plugin_macos["plugin-macos"] -->|確定| platform_macos["platform-macos"]
     plugin_macos -->|確定 #2281| guest_init["guest-init"]
@@ -201,7 +205,9 @@ flowchart LR
 | `cli` → `stack` | 統一 CLI が TOML スキーマを呼ぶ想定（G6・TASK-155） | 確定（#4630。2026-11-13 承認。`up` の結線は #4638） |
 | `plugin-mcp` → `core` | `tools/call` の `list_containers` が core の `FileStateStore`（OCI-5）を読む（MCP-2・TASK-118.3・#466。workspace 内 path 依存で実装済み。外部クレートの追加ではない）。向きはバックエンド → core で、規則 2 の逆向きのため抵触しない。他の `plugin-*` は個別に確定するまで下行の想定のまま | 確定 |
 | `plugin-mcp` → `plugin`（境界基盤） | core が bind した UDS へ peer 認証つき（`UdsStream::connect`）で接続して JSON-RPC を処理する（PLUG-12・MCP-1・TASK-118.4・#467。workspace 内 path 依存で実装済み。外部クレートの追加ではない。core 側との結線とフレーミングの確定は #3457） | 確定 |
-| `plugin-net` → `plugin`（境界基盤） | 起動失敗のエラーコードに `PluginErrorCode` を使う（ERR-1・#4673。workspace 内 path 依存で外部クレートの追加ではない）。`net` への依存は netsetup の移設（#4682）で足す | 確定 |
+| `plugin-net` → `plugin`（境界基盤） | 起動失敗のエラーコードに `PluginErrorCode` を使う（ERR-1・#4673。workspace 内 path 依存で外部クレートの追加ではない） | 確定 |
+| `plugin-net` → `core`・`net` | lib の回収記録（`netsetup::ReclaimStore`）が core の `TraitError` と、net の名前の検証・記録の長さの上限を使う（NET-1・REPAIR-1・#4681。core は `default-features = false`。workspace 内 path 依存で外部クレートの追加ではない）。core・net は plugin-net に依存しない | 確定 |
+| `plugin-cri` → `plugin-net` | netsetup の回収記録と件数の上限を plugin-net の lib と共有する（D13-1・NET-1・REPAIR-1・#4681。workspace 内 path 依存で外部クレートの追加ではない）。辺は一方向で、plugin-net は plugin-cri に依存しない。netsetup の本体の移設は #4682 | 確定 |
 | `plugin-*`（バイナリ群） → `core` | トレイト型（`ContainerRuntime` 等の共通型）を参照する想定（TASK-114〜118） | 想定 |
 | `core` → `plugin`（境界基盤） | core の `plugin` feature（既定で有効）で optional 依存。`--no-default-features` で除外できる（PLUG-3・TASK-111.1・#262）。plugin 候補の探索は core 側の `crates/core/src/plugin_discovery.rs` に実装済み。登録の成果物も core 側に置く想定（TASK-109） | 確定（optional 辺。探索は実装済み・登録は未実装） |
 | `stack` → `core` | `up` コマンドが core の CLI／ライブラリ API を呼ぶ想定（PLUG-1 境界表の stack 行・TASK-155） | 不採用（#4630。状態の読み取りの本番アダプタは cli 側。`make check-stack-deps` が機械判定） |

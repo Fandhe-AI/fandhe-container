@@ -29,6 +29,7 @@ members = [
     "crates/plugin-windows",
     "crates/plugin-microvm",
     "crates/plugin-mcp",
+    "crates/plugin-net",
     "benches", # fandhe-container-benches（publish = false。crate-naming.md 決定 7）
 ]
 

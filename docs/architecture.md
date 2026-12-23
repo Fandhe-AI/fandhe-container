@@ -20,7 +20,7 @@ workspace は次の層に分けられる。
 4. **実行層を使う core 側 crate**: `supervisor`（コンテナごとの監視プロセス）・`oci`（イメージ管理）・`gpu`（CDI）・`net`（netlink/nftables）・`stack`（TOML スキーマ）
 5. **入口**: `cli`（統一 CLI）。独立ツールとして `compose-convert`（`compose.yaml` → TOML 変換）が別枠である
 6. **plugin 境界の外側（バックエンド実装ライブラリ）**: `cri`・`platform-macos`・`platform-windows`・`microvm`。PLUG-1 上は「core」ではなく、対応する plugin バイナリから呼ばれる実装本体
-7. **plugin バイナリ（別プロセス）**: `plugin-cri`・`plugin-macos`・`plugin-microvm`・`plugin-mcp`。UDS 境界（PLUG-2）を越えて 6. の実装ライブラリを動かす
+7. **plugin バイナリ（別プロセス）**: `plugin-cri`・`plugin-macos`・`plugin-microvm`・`plugin-mcp`・`plugin-net`。UDS 境界（PLUG-2）を越えて 6. の実装ライブラリを動かす（`plugin-net` は 4. の `net` を動かす設計で、今は雛形のみ。#4673）
 8. **Windows ホストの起動役（plugin 境界の外）**: `plugin-windows`（bin `fandhe-container-windows-host`）。UDS 境界を持たず、`wsl.exe` で WSL2 ゲスト内の CLI へ中継する（#2230 の D2・D7。中継の実装は #4674）
 
 `guest-init`（`fandhe-container-guest-init`）は macOS ゲスト VM の initrd に入れる PID 1 で、ホスト側の層には属さない「ゲスト資産」である（crate-naming.md の表 #20。#1823・#1875）。通常の依存を持たず（std のみ）、`platform-macos` への依存は契約の照合試験（`tests/contract.rs`）のための `[dev-dependencies]` のみ。ホスト側の `plugin-macos` は中継フレーム（`frame` モジュール）を共有するため `guest-init` に通常依存する（#2281）。
@@ -40,7 +40,7 @@ workspace は次の層に分けられる。
 | 入口 | cli |
 | 独立ツール | compose-convert |
 | plugin 境界の外側（バックエンド実装） | cri・platform-macos・platform-windows・microvm |
-| plugin バイナリ | plugin-cri・plugin-macos・plugin-microvm・plugin-mcp |
+| plugin バイナリ | plugin-cri・plugin-macos・plugin-microvm・plugin-mcp・plugin-net |
 | Windows ホストの起動役（plugin 境界の外） | plugin-windows |
 | ゲスト資産（ホスト側の層の外） | guest-init |
 | ベンチ専用 | benches |
@@ -73,6 +73,7 @@ flowchart TB
         plugin_macos["plugin-macos"]
         plugin_microvm["plugin-microvm"]
         plugin_mcp["plugin-mcp"]
+        plugin_net["plugin-net"]
     end
 
     subgraph HOST_LAUNCHER["Windows ホストの起動役（plugin 境界の外）"]
@@ -92,11 +93,13 @@ flowchart TB
     plugin_macos --> platform_macos
     plugin_windows --> platform_windows
     plugin_microvm --> microvm
+    plugin_net --> net
 
     core -. "UDS 境界（PLUG-2）" .-> plugin_cri
     core -. "UDS 境界（PLUG-2）" .-> plugin_macos
     core -. "UDS 境界（PLUG-2）" .-> plugin_microvm
     plugin_mcp -. "UDS 境界（PLUG-2）" .-> core
+    supervisor -. "UDS 境界（PLUG-2）" .-> plugin_net
 
     core --> plugin_lib
     plugin_cri --> plugin_lib
@@ -198,6 +201,7 @@ flowchart LR
 | `cli` → `stack` | 統一 CLI が TOML スキーマを呼ぶ想定（G6・TASK-155） | 確定（#4630。2026-11-13 承認。`up` の結線は #4638） |
 | `plugin-mcp` → `core` | `tools/call` の `list_containers` が core の `FileStateStore`（OCI-5）を読む（MCP-2・TASK-118.3・#466。workspace 内 path 依存で実装済み。外部クレートの追加ではない）。向きはバックエンド → core で、規則 2 の逆向きのため抵触しない。他の `plugin-*` は個別に確定するまで下行の想定のまま | 確定 |
 | `plugin-mcp` → `plugin`（境界基盤） | core が bind した UDS へ peer 認証つき（`UdsStream::connect`）で接続して JSON-RPC を処理する（PLUG-12・MCP-1・TASK-118.4・#467。workspace 内 path 依存で実装済み。外部クレートの追加ではない。core 側との結線とフレーミングの確定は #3457） | 確定 |
+| `plugin-net` → `plugin`（境界基盤） | 起動失敗のエラーコードに `PluginErrorCode` を使う（ERR-1・#4673。workspace 内 path 依存で外部クレートの追加ではない）。`net` への依存は netsetup の移設（#4682）で足す | 確定 |
 | `plugin-*`（バイナリ群） → `core` | トレイト型（`ContainerRuntime` 等の共通型）を参照する想定（TASK-114〜118） | 想定 |
 | `core` → `plugin`（境界基盤） | core の `plugin` feature（既定で有効）で optional 依存。`--no-default-features` で除外できる（PLUG-3・TASK-111.1・#262）。plugin 候補の探索は core 側の `crates/core/src/plugin_discovery.rs` に実装済み。登録の成果物も core 側に置く想定（TASK-109） | 確定（optional 辺。探索は実装済み・登録は未実装） |
 | `stack` → `core` | `up` コマンドが core の CLI／ライブラリ API を呼ぶ想定（PLUG-1 境界表の stack 行・TASK-155） | 不採用（#4630。状態の読み取りの本番アダプタは cli 側。`make check-stack-deps` が機械判定） |
@@ -313,10 +317,10 @@ microVM の OS ごとのバックエンド（KVM・Hypervisor.framework・WHP）
 | NET-5 | DNS ヘルパーを D-14 の原則の例外として認める | `plugin-system.md` | [#4 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-6128207567)（2026-10-12 オーナー決定） |
 | NET-5・NET-9 の配置 | pasta は core 側（コンテナごとの supervisor が起動・監視・回収）、DNS ヘルパーは plugin 側（`NetworkPlugin` の実装が起動・停止）、`crates/net` は core 側のライブラリ（プロセスの寿命を持つ側に置く） | `plugin-system.md` | [#4 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-6129145225)（2026-10-12 オーナー決定） |
 | NET-6・NET-12 の CLI・起動経路への結線 | `--network` / `--add-host` / `--dns` は `create` で受け FCOPT1 で supervisor へ渡す。supervisor → net は通常の依存。none は rootless の中間プロセスで netns と `lo` を用意し、hosts / resolv.conf は `@container-etc` に生成して bind mount。ネットワーク定義は `@networks` のファイルストア（rootful の実行主体を除く） | `api-network.md` | [network-wiring.md](design/network-wiring.md)（#1870） |
-| NET-1・PLUG-1・SUP-14 の rootful のユーザー定義ネットワークの実行主体 | 新 crate `fandhe-container-plugin-net`（bin。予定・#4673）に `NetworkPlugin` の実装を置き、plugin-cri と netsetup を共有する。カーネル資源は最初の attach で作り最後の detach で消す（2026-11-13 オーナー承認。実装はまだ無い） | `plugin-system.md`・`api-network.md` | [network-wiring.md](design/network-wiring.md) D13（#1870・#3207。結線は #3074） |
+| NET-1・PLUG-1・SUP-14 の rootful のユーザー定義ネットワークの実行主体 | 新 crate `fandhe-container-plugin-net`（lib と bin。雛形のみ・#4673）に `NetworkPlugin` の実装を置き、plugin-cri と netsetup を共有する。カーネル資源は最初の attach で作り最後の detach で消す（2026-11-13 オーナー承認。実装はまだ無い） | `plugin-system.md`・`api-network.md` | [network-wiring.md](design/network-wiring.md) D13（#1870・#3207。結線は #3074） |
 | 未解決疑問点 11 の残りの配置 | CDI の適用・OCI hook の実行は core（hook のタイムアウトとパスの検証を必須）、supervisor は core（追認）、rootful のネットワーク設定は plugin 側（`NetworkPlugin` の実装が `crates/net` を使う。core は network namespace を渡すだけ） | `plugin-system.md` | [#4 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-6200154873)（2026-10-15 オーナー決定） |
 | REPAIR-11 | モデル規模で自己補修の可否を一律禁止せず、ハーネス（REPAIR-7・REPAIR-12）を通過した変更のみ採用する | `ai-self-repair.md` | [small-model-repair-policy.md](design/small-model-repair-policy.md)（TASK-92。当該メモ自体は #44〔TASK-92.h1〕で再承認待ち） |
-| REPAIR-1 | 20 crate（`plugin-net` は予定・#4673）＋追補の `guest-init`＋`benches` の workspace 構成（crate 分割の前提として本書冒頭の「crate 境界」節が参照する） | `ai-self-repair.md` | [crate-naming.md](design/crate-naming.md)（TASK-1.h1・#9） |
+| REPAIR-1 | 20 crate（`plugin-net` は雛形のみ・#4673）＋追補の `guest-init`＋`benches` の workspace 構成（crate 分割の前提として本書冒頭の「crate 境界」節が参照する） | `ai-self-repair.md` | [crate-naming.md](design/crate-naming.md)（TASK-1.h1・#9） |
 | CORE-4 | MVP のリソース制限は cgroups v2 単独対応とし、cgroups v1（hybrid 含む）・systemd cgroup driver には対応しない | `api-runtime-core.md` | [cgroups.md](design/cgroups.md)（TASK-34・#166） |
 | SEC-4 | seccomp・Landlock の拒否の配送: ERRNO の 40 件は USER_NOTIF で supervisor が記録して EPERM で応答、KILL_PROCESS の 3 件はカーネル監査と終了シグナル（補助）、Landlock はカーネル監査（未対応なら縮退を明示）。確実な層は fail-closed・カーネル監査頼みは警告して続行・厳格モードは opt-in | `security-isolation.md` | [audit-delivery.md](design/audit-delivery.md)（TASK-41 追補・#1835。2026-10-15 オーナー決定・#2018。実装は #2023〜#2028・#2004） |
 | REPAIR-4・REPAIR-1・PLUG-1 の計装アダプタの配置 | 各 crate の計装トレイトを core の `OpRecorder` へつなぐアダプタは、その操作を本番で呼び `OpRecorder` を持つ crate に置く。計装だけのために依存辺は足さない | `ai-self-repair.md`・`plugin-system.md` | 本書の下の「計装アダプタの配置」・[#1322 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/1322#issuecomment-6118815409)（2026-10-12 オーナー決定。#1860） |

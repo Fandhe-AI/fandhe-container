@@ -14,11 +14,13 @@ use fandhe_container_core::traits::{
     TraitError, UnpublishPortRequest,
 };
 use fandhe_container_net::netlink_route::IpPrefix;
-use fandhe_container_net::network::{EndpointId, NetworkName as NetName, PortPublish};
+use fandhe_container_net::network::{
+    EndpointId, FailedAttachClaim, FailedCreateClaim, NetworkName as NetName, PortPublish,
+};
 use fandhe_container_plugin_cri::netsetup::{
-    AttachFailure, AttachOutcome, CreateFailure, DeleteFailure, DetachFailure, MAX_NETWORKS,
-    MSG_RECOVERED_NETWORK_UNTRACKED, NetsetupBackend, NetsetupContainer, NetsetupNetwork,
-    PublishFailure, RECLAIM_DIR, ReclaimStore,
+    AttachFailure, AttachOutcome, CreateFailure, DeleteFailure, DetachFailure, LoadReport,
+    MAX_NETWORKS, MSG_RECOVERED_NETWORK_UNTRACKED, NetsetupBackend, NetsetupContainer,
+    NetsetupNetwork, PublishFailure, RECLAIM_DIR, ReclaimStore, StoredClaim,
 };
 use fandhe_container_plugin_cri::pod_network;
 
@@ -1277,6 +1279,47 @@ fn net1_failed_create_claim_survives_plugin_restart() {
         .collect();
     assert_eq!(reclaims, ["reclaim n0 claim-n0", "reclaim n0 claim-n0"]);
     pod_network::set_up_pod(&net, &nname("n0"), subnet()).expect("reusable");
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+/// NET-1・NET-6・REPAIR-12: 記録ファイルの置き場・名前・中身を具体値で固定する。過去の版が書いたファイルを
+/// 読み戻せ、保存は同じ場所へ同じバイト列を書く（中身は net の請求書の符号化 v1）。
+#[test]
+fn net1_reclaim_store_file_format_is_stable() {
+    const CLAIM: &str =
+        "fandhe-net-claim v1\nnetwork=web\ntoken=fandhe-net:web:1:2:3\nbridge=1\ntable=0\n";
+    const ATTACH: &str = "fandhe-net-attach-claim v1\nnetwork=web\nendpoint=c1\ntoken=fandhe-net:web:1:2:3\ngeneration=0123456789abcdef0123456789abcdef\nveth=1\nnetns=0\npin=-\nquarantine=1\n";
+    let root = temp_state_root("format");
+    let store = ReclaimStore::open(&root).expect("store");
+    let claim_file = root.join(".cri/net/pending-reclaim/web.claim");
+    let attach_file = root.join(".cri/net/pending-reclaim/attach/c1.attach");
+
+    // 読み込み: 移設前の版が残したファイルに見立て、直接置いたファイルを読む。
+    std::fs::write(&claim_file, CLAIM).expect("write claim");
+    std::fs::write(&attach_file, ATTACH).expect("write attach");
+    let expected = LoadReport {
+        claims: vec![StoredClaim {
+            name: "web".into(),
+            record: Some(CLAIM.into()),
+        }],
+        unrecognized: 0,
+        attach_claims: vec![StoredClaim {
+            name: "c1".into(),
+            record: Some(ATTACH.into()),
+        }],
+        attach_unrecognized: 0,
+    };
+    assert_eq!(store.load().expect("load"), expected);
+    FailedCreateClaim::from_record(CLAIM).expect("net decodes the claim");
+    FailedAttachClaim::from_record(ATTACH).expect("net decodes the attach claim");
+
+    // 書き込み: 消してから保存し直すと、同じファイルに同じバイト列が戻る。
+    std::fs::remove_file(&claim_file).expect("rm claim");
+    std::fs::remove_file(&attach_file).expect("rm attach");
+    store.save("web", CLAIM).expect("save");
+    store.save_attach("c1", ATTACH).expect("save attach");
+    assert_eq!(std::fs::read_to_string(&claim_file).expect("read"), CLAIM);
+    assert_eq!(std::fs::read_to_string(&attach_file).expect("read"), ATTACH);
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
 

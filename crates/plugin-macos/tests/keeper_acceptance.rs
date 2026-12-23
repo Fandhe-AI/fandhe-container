@@ -823,6 +823,7 @@ mod mac {
         println!("keeper_acceptance: mixed isolation refused ok");
         case_variants(fx);
         vm_dir_guards(fx);
+        vm_limit(fx);
         socket_gone(fx);
     }
 
@@ -892,6 +893,36 @@ mod mac {
         assert_eq!(fx.ok(&["delete", "w1"]), "");
         assert!(absent(dir), "delete must remove the unfinished directory");
         println!("keeper_acceptance: vm directory guards ok");
+    }
+
+    /// MAC-4・CLI-1・#5450: vm 用ディレクトリが 16 個なら vm の create は `RESOURCE_EXHAUSTED`（終了コード 10）で、
+    /// ディレクトリも保持役も増やさない。1 つ減れば作れる。15 個は保持役の居ない残りで代える。
+    fn vm_limit(fx: &Fixture) {
+        let b = fx.bundle("n1", CONFIG);
+        let b_arg = b.to_str().expect("utf-8");
+        let create = |id| ["create", "--isolation", "vm", "--bundle", b_arg, id];
+        let root = fx.top.join("s/@vm-keeper-vm");
+        let left: Vec<PathBuf> = (0..15).map(|i| root.join(format!("left{i}"))).collect();
+        for dir in &left {
+            mkdir(dir, 0o700);
+        }
+        assert_eq!(fx.ok(&create("n1")), "");
+        let (dirs, keepers) = (vm_dirs(fx), fx.keeper_pids().expect("pid files").len());
+        assert_eq!(dirs.len(), 16);
+        fx.fails(
+            &create("n2"),
+            10,
+            r#"{"level":"error","event":"oci_runtime_error","op":"create","code":"RESOURCE_EXHAUSTED","message":"too many containers with --isolation vm; delete one and retry"}"#,
+        );
+        assert_eq!(vm_dirs(fx), dirs, "no vm directory is made");
+        assert_eq!(fx.keeper_pids().expect("pid files").len(), keepers);
+        assert_eq!(fx.ok(&["delete", "n1"]), "");
+        assert_eq!(fx.ok(&create("n2")), "");
+        assert_eq!(fx.ok(&["delete", "n2"]), "");
+        for dir in &left {
+            fs::remove_dir(dir).expect("remove the leftover");
+        }
+        println!("keeper_acceptance: vm limit ok");
     }
 
     /// MAC-4・CLI-1・#5415: 起動の確認の後に保持役の socket が 2 試行とも消えたら、start・kill・delete は

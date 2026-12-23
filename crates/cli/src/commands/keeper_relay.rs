@@ -13,6 +13,7 @@
 //!   照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
 //! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒、最大 2 試行。登録・解除・state の所属の照会は各 5 秒。stop は猶予と SIGKILL の後の
 //!   待ちを足した分で有界（[`stop_relayed`]）。create・delete は同じ ID のロックを最大 60 秒待つ（[`IdLock`]）。
+//!   vm の create は数の上限のロックも最大 60 秒待つ（[`claim_vm_dir`]）。
 //!   実 VM で未計測（#5322）
 //! - state: 起動しない中継と所属の照会から OCI state を 1 行出す（[`state_relayed`]）。本体 [`run_with`] は unix で組み、
 //!   偽の保持役で試す
@@ -86,6 +87,17 @@ const VM_DIR_NAME_LEN: usize = 16;
 const VM_ID_MISMATCH: &str = "the vm directory does not belong to this container";
 /// vm 経路の保持役の容量（1 コンテナ = 1 VM）。
 const VM_CAPACITY: usize = 1;
+/// 1 つの状態ルートの下に同時に置ける vm 用ディレクトリの数（= `--isolation vm` の VM の数の上限）。
+///
+/// VM の既定のメモリ 1 GiB で割り当てが最大 16 GiB に収まり、OS の上限（`kern.hv.max_address_spaces`。M 系の Mac で 128）
+/// にも余裕がある控えめな値。実 VM では未計測。
+const VM_LIMIT: usize = 16;
+/// [`VM_LIMIT`] に達したときの文言。
+const VM_LIMIT_REACHED: &str = "too many containers with --isolation vm; delete one and retry";
+/// 数えてから作るまでを直列にする [`IdLock`] の名前（`ContainerId` に使えない `@` で始め、ID のロックと重ならない）。
+const VM_CREATE_LOCK_NAME: &str = "@vm-create";
+/// [`VM_CREATE_LOCK_NAME`] の待ちの期限切れの文言。
+const VM_CREATE_BUSY: &str = "another create with --isolation vm is still in progress";
 /// vm 経路の delete が保持役の終了（ロックの解放）を待つ上限。登録の無い保持役の猶予・実行中の中継・VM の停止を覆う。
 const KEEPER_EXIT_WAIT: Duration = Duration::from_secs(
     KEEPER_IDLE_GRACE.as_secs() + RELAY_BUDGET.as_secs() + VM_STOP_DEADLINE.as_secs() + 5,
@@ -696,7 +708,8 @@ where
 ///   （vm 用ディレクトリの作成・削除と同じ ID の操作を直列にする）。既定の経路のほかの操作は経路を決めたら放す
 /// - create: `--isolation vm` は vm 用ディレクトリを作って容量 1 の保持役へ、省略・`shared-vm` は既定の保持役へ。
 ///   同じ ID がもう一方の経路に在れば `ALREADY_EXISTS`（[`other_isolation`]）で何も作らない。既定の経路は bundle と
-///   所属記録（保持役を起動せずに読む）のどちらかに在れば在るとみなす。大文字小文字だけ違う ID も、経路によらず
+///   所属記録（保持役を起動せずに読む）のどちらかに在れば在るとみなす。vm の数の上限は重なりの照合の後に見る
+///   （[`claim_vm_dir`]）。大文字小文字だけ違う ID も、経路によらず
 ///   `ALREADY_EXISTS`（[`keeper_bundle::case_variant_exists`]。既定の経路どうしは [`create_body`] が照合する。IO-5）
 #[expect(
     clippy::too_many_arguments,
@@ -754,7 +767,7 @@ fn run_with<T: RouteId>(
                     if default_client.recorded_case_variant(&id)?.is_recorded() {
                         return Err(keeper_bundle::case_variant_exists());
                     }
-                    vm = Some(make_vm_dir(&locks, id.as_str())?);
+                    vm = Some(claim_vm_dir(&locks, id.as_str(), id_lock_wait)?);
                     made_vm = true;
                 }
                 _ => {}
@@ -1018,6 +1031,54 @@ fn check_vm_case_free(locks: &Path, id: &str) -> Result<(), TraitError> {
         }
     }
     Ok(())
+}
+
+/// vm 用ディレクトリの数が [`VM_LIMIT`] に満たないときだけ `id` の分を作る（別の ID の同時の create でも超えない）。
+///
+/// - 前提: [`make_vm_dir`] と同じ
+/// - ロック: 順は常に ID → [`VM_CREATE_LOCK_NAME`] で、待ちは輪にならない。数えて作る間だけ持ち、保持役の起動の前に放す。
+///   delete は数を減らすだけで上限を超えさせないので取らない
+/// - エラー: 上限は `RESOURCE_EXHAUSTED`（[`VM_LIMIT_REACHED`]）、`wait` の期限切れは `TIMEOUT`。どちらも何も作らない
+fn claim_vm_dir(locks: &Path, id: &str, wait: Duration) -> Result<PathBuf, TraitError> {
+    let _lock = IdLock::acquire(locks, VM_CREATE_LOCK_NAME, wait).map_err(|e| {
+        if e.code() == ErrorCode::Timeout {
+            TraitError::new(ErrorCode::Timeout, VM_CREATE_BUSY)
+        } else {
+            e
+        }
+    })?;
+    if count_vm_dirs(locks)? >= VM_LIMIT {
+        return Err(TraitError::new(
+            ErrorCode::ResourceExhausted,
+            VM_LIMIT_REACHED,
+        ));
+    }
+    make_vm_dir(locks, id)
+}
+
+/// 置き場 `@vm-keeper-vm` の直下のディレクトリの数。
+///
+/// vm 経路の保持役は必ず先に vm 用ディレクトリを持つので、VM の数を下回らない。保持役が落ちた残りと作成途中の残りも、
+/// delete が消すまで 1 つに数える（生死を見ると起動・終了との競合で少なく数えうる）。種別が分からない項目も数える。
+fn count_vm_dirs(locks: &Path) -> Result<usize, TraitError> {
+    let internal = || {
+        TraitError::new(
+            ErrorCode::Internal,
+            "the vm directory could not be inspected",
+        )
+    };
+    let dirs = locks.parent().ok_or_else(internal)?.join(VM_DIRS_NAME);
+    let entries = match std::fs::read_dir(dirs) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err(internal()),
+    };
+    let mut count = 0;
+    for entry in entries {
+        let kind = entry.map_err(|_| internal())?.file_type();
+        count += usize::from(kind.map_or(true, |t| t.is_dir()));
+    }
+    Ok(count)
 }
 
 /// `id` の vm 用ディレクトリを 0700 で作り、ID のファイル（0600）を置く。
@@ -4846,6 +4907,180 @@ mod tests {
                     refused(exit);
                 }
                 assert!(!scene.marker().exists(), "{tag}: no keeper is spawned");
+            }
+        }
+
+        /// 上限の 1 つ手前まで vm 用ディレクトリを置く（`v0`〜。保持役は居ない）。
+        fn fill_vm_dirs(scene: &Scene) {
+            for i in 0..VM_LIMIT - 1 {
+                let id = format!("v{i}");
+                scene.vm_dir(&id, Some(&id));
+            }
+        }
+
+        /// 置き場の直下の項目の数（ファイルを含む）。
+        fn vm_entries(scene: &Scene) -> usize {
+            std::fs::read_dir(scene.dir.join("s").join(VM_DIRS_NAME))
+                .expect("vm dirs")
+                .count()
+        }
+
+        /// 失敗した create の code と文言。
+        fn create_error(exit: CliExit) -> (ErrorCode, String) {
+            let CliExit::Runtime(e) = exit else {
+                panic!("create must fail: {exit:?}");
+            };
+            assert_eq!(e.op(), LifecycleOp::Create);
+            (e.code(), e.message().to_string())
+        }
+
+        /// vm 用ディレクトリが 16 個（作成途中の残りを含む。ファイルは数えない）なら vm の create は
+        /// `RESOURCE_EXHAUSTED` で何も作らない。ID の重なりの答えが先で、既定の経路は断らず数えもしない。
+        /// 1 つ delete すれば作れる（MAC-4・#5450）。
+        #[test]
+        fn mac4_5450_vm_create_stops_at_the_limit() {
+            assert_eq!(VM_LIMIT, 16);
+            let scene = Scene::new("vmlim1");
+            let b = scene.bundle(CONFIG);
+            let b_arg = b.to_str().expect("utf-8");
+            let vm = |id| scene.run(&["create", "--isolation", "vm", "--bundle", b_arg, id]);
+            fill_vm_dirs(&scene);
+            scene.vm_dir("unfinished", None);
+            std::fs::write(scene.dir.join("s").join(VM_DIRS_NAME).join("file"), "").expect("file");
+
+            assert_eq!(
+                create_error(vm("c1")),
+                (
+                    ErrorCode::ResourceExhausted,
+                    "too many containers with --isolation vm; delete one and retry".to_string()
+                )
+            );
+            assert!(!scene.vm_dir_path("c1").exists());
+            assert_eq!(vm_entries(&scene), VM_LIMIT + 1);
+            assert_eq!(create_error(vm("V0")).0, ErrorCode::AlreadyExists);
+            assert!(!scene.marker().exists(), "no keeper is spawned");
+
+            scene.share();
+            let keeper = scene.keeper(Mode::Answer);
+            let exit = scene.run(&["create", "--bundle", b_arg, "d1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            assert_eq!(keeper.finish_all().registry, [Request::Register(cid("d1"))]);
+
+            assert!(matches!(scene.run(&["delete", "v0"]), CliExit::Success));
+            let _ = std::fs::remove_file(scene.marker());
+            let argv = ["create", "--isolation", "vm", "--bundle", b_arg, "c1"];
+            let (exit, keeper) = scene.vm_create(&argv, Mode::Answer, true);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            keeper.finish_all();
+            assert_eq!(create_error(vm("c2")).0, ErrorCode::ResourceExhausted);
+        }
+
+        /// 残り 1 枠へ別々の ID の create を同時に通すと、1 つだけが vm 用ディレクトリを作り、ほかは
+        /// `RESOURCE_EXHAUSTED`（MAC-4・#5450）。保持役の起動の手前（`body`）で止め、ディレクトリを残す。
+        #[test]
+        fn mac4_5450_concurrent_vm_creates_do_not_exceed_the_limit() {
+            const CREATES: usize = 8;
+            let scene = Arc::new(Scene::new("vmlim2"));
+            let b = scene.bundle(CONFIG);
+            fill_vm_dirs(&scene);
+            let start = Arc::new(std::sync::Barrier::new(CREATES));
+            let (tx, rx) = std::sync::mpsc::channel();
+            for i in 0..CREATES {
+                let (scene, start, tx, b) = (
+                    Arc::clone(&scene),
+                    Arc::clone(&start),
+                    tx.clone(),
+                    b.clone(),
+                );
+                std::thread::spawn(move || {
+                    let id = format!("c{i}");
+                    let b_arg = b.to_str().expect("utf-8");
+                    let (global, _) = scene.global(&[]);
+                    let argv = ["--isolation", "vm", "--bundle", b_arg, &id];
+                    let args =
+                        parse_create(argv.iter().map(Into::into).collect()).expect("create args");
+                    start.wait();
+                    let made = run_with(
+                        &global,
+                        "create",
+                        || create_plan(&global, &args),
+                        |_, _, _| Ok(()),
+                        |_| Ok(()),
+                        || Ok(scene.exe.clone()),
+                        None,
+                        ID_LOCK_WAIT,
+                    );
+                    let _ = tx.send(made.map_err(|e| e.into_error().code()));
+                });
+            }
+            drop(tx);
+            // スレッドは join せず結果を期限つきで受ける（止まれば試験の失敗。REPAIR-5）。
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let results: Vec<_> = (0..CREATES)
+                .map(|_| {
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .expect("every create must finish in time")
+                })
+                .collect();
+            let made = results.iter().filter(|r| r.is_ok()).count();
+            let refused = results
+                .iter()
+                .filter(|r| **r == Err(ErrorCode::ResourceExhausted))
+                .count();
+            assert_eq!((made, refused), (1, CREATES - 1), "{results:?}");
+            assert_eq!(vm_entries(&scene), VM_LIMIT);
+        }
+
+        /// 数の上限のロックが握られている間、vm の create は待ちの期限で `TIMEOUT` になり何も作らない。delete は
+        /// このロックを取らずに通る（MAC-4・REPAIR-5・#5450）。
+        #[test]
+        fn mac4_5450_vm_create_waits_for_the_count_lock_and_delete_does_not() {
+            let mut scene = Scene::new("vmlim3");
+            scene.id_wait = Duration::from_millis(20);
+            let b = scene.bundle(CONFIG);
+            let b_arg = b.to_str().expect("utf-8");
+            let old = scene.vm_dir("old", Some("old"));
+            let (global, _) = scene.global(&[]);
+            let locks = keeper_base(&global).expect("keeper base");
+            let _held = IdLock::acquire(&locks, "@vm-create", Duration::ZERO).expect("free");
+            assert_eq!(
+                create_error(scene.run(&["create", "--isolation", "vm", "--bundle", b_arg, "c1"])),
+                (
+                    ErrorCode::Timeout,
+                    "another create with --isolation vm is still in progress".to_string()
+                )
+            );
+            assert!(!scene.vm_dir_path("c1").exists());
+            assert!(!scene.marker().exists(), "no keeper is spawned");
+            assert!(matches!(scene.run(&["delete", "old"]), CliExit::Success));
+            assert!(!old.exists());
+        }
+
+        /// 保持役が起動できずに失敗した vm の create は vm 用ディレクトリを消し、残り 1 枠を使い切らない（MAC-4・#5450）。
+        #[test]
+        fn mac4_5450_failed_vm_create_gives_its_slot_back() {
+            let scene = Scene::new("vmlim4");
+            std::fs::write(&scene.exe, "#!/bin/sh\nexit 3\n").expect("script");
+            let b = scene.bundle(CONFIG);
+            let b_arg = b.to_str().expect("utf-8");
+            fill_vm_dirs(&scene);
+            for id in ["c1", "c2"] {
+                assert_eq!(
+                    create_error(scene.run(&[
+                        "create",
+                        "--isolation",
+                        "vm",
+                        "--bundle",
+                        b_arg,
+                        id
+                    ])),
+                    (
+                        ErrorCode::NotFound,
+                        "the vm keeper exited before becoming ready (exit=3)".to_string()
+                    )
+                );
+                assert!(!scene.vm_dir_path(id).exists(), "{id}");
+                assert_eq!(vm_entries(&scene), VM_LIMIT - 1);
             }
         }
 

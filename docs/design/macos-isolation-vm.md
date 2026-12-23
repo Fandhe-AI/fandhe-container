@@ -34,7 +34,8 @@ MAC-4・CLI-1・STACK-1・TASK-191・#5437。macOS で 1 コンテナ = 1 VM を
 bundle の検証 → plugin の検証と死活確認
   → @vm-keeper の検証（経路によらない）
   → IdLock の取得（最大 60 秒。期限切れは TIMEOUT・終了コード 7）
-  → @vm-keeper-vm の検査（vm のときだけ）→ vm 用ディレクトリの判定 → 経路の混在の照合 → vm 用ディレクトリの作成（vm のときだけ）
+  → @vm-keeper-vm の検査（vm のときだけ）→ vm 用ディレクトリの判定 → 経路の混在の照合
+  → @vm-create のロック → 数の上限の検査 → vm 用ディレクトリの作成 → @vm-create の解放（vm で、ディレクトリが無いときだけ）
   → 容量 1 の保持役の起動 → 所属の登録 → bundle の配置 → create の中継
   → IdLock の解放（コマンドの終わり）
 ```
@@ -61,7 +62,26 @@ bundle の検証 → plugin の検証と死活確認
     ファイル（0 バイト）は消さない。区別しない FS では同じファイルを使い続け、区別する FS では使われずに残る
 - vm の操作（`start`・`stop`・`kill`・`state`・`delete`）と両経路の `create`・`delete` は、同じ IdLock を本体の終わりまで持つ。
   vm の delete の片付け中に来た create・start は vm 用ディレクトリに触らず `TIMEOUT` で返る
+- ロックの順は常に ID → `@vm-create`（下の「数の上限」）で、逆の順に取る所は無い
 - 保持役は IdLock を取らないため、待ちは輪にならない。持つ間の保持役との通信はそれぞれ期限つき
+
+## 数の上限
+
+`--isolation vm` のコンテナは 1 つの `--root` に同時に 16 個まで（`VM_LIMIT`。#5450・CORE-7〜9）。
+
+- 値: 固定。VM の既定のメモリ 1 GiB で割り当てが最大 16 GiB に収まり、OS の上限（`kern.hv.max_address_spaces`。M 系の
+  Mac で 128）にも余裕がある。実 VM では未計測
+- 数え方: `@vm-keeper-vm` の直下のディレクトリ全部。vm 経路の保持役は必ず先に vm 用ディレクトリを持つので、VM の数を下回らない。
+  保持役が落ちた残りと作成途中の残りも、delete が消すまで 1 枠使う。生死は見ない（起動・終了との競合で少なく数えうる）
+- 既定の経路の VM は数えない。`--root` ごとに最大 1 つで、中のコンテナの数に別の上限がある。数えると、既定の保持役が起きているか
+  どうかで vm の create の答えが変わる
+- 達したとき: `RESOURCE_EXHAUSTED`（終了コード 10・`too many containers with --isolation vm; delete one and retry`）で、
+  ディレクトリも保持役も作らない。CLI 自身が保持役の起動の前に断るので、文言はそのまま stderr に出る。ID の重なりの
+  `ALREADY_EXISTS` の照合を先にする
+- 排他: 別の ID の同時の create が上限を超えないよう、数えてから作るまで `cli-id-locks/@vm-create` のロックを持つ（`@` は ID に
+  使えないので ID のロックと重ならない）。保持役の起動の前に放す。待ちは最大 60 秒で、期限切れは `TIMEOUT`（終了コード 7）
+- delete はこのロックを取らない。数を減らすだけで、上限を超えさせない
+- create が失敗して vm 用ディレクトリを消せば枠は戻る。残したとき（下の表）は delete が戻す
 
 ## 後始末
 
@@ -85,11 +105,11 @@ bundle の検証 → plugin の検証と死活確認
 ## 範囲外
 
 - macOS の `up`: TOML の `isolation = "vm"` は読み込みと子の `create` への受け渡しまで。macOS の `up` は isolation を見る前に `UNIMPLEMENTED`
-- 同時に立てる VM の数の上限（コンテナごとに VM を持つと数が増える）は決めていない（#5450）
+- 別の `--root` をまたぐ VM の数の上限（上限は `--root` ごと）
 - 実 VM での所要時間は未計測（保持役の起動・停止の期限は既定の経路と同じ値）
 
 ## 試験
 
-- 置き場・経路・ロックの順・混在の照合・後始末: `crates/cli/src/commands/keeper_relay.rs` の `mac4_5437_*`・`mac4_5451_*`・`mac4_sec1_5451_*`・`io5_*5451_*`（偽の保持役）
-- CLI の実行ファイルから保持役の実プロセスを通す一巡・混在と大文字小文字だけ違う ID の拒否・置き場の検査・空の `container-id` の回収: `crates/plugin-macos/tests/keeper_acceptance.rs`
+- 置き場・経路・ロックの順・混在の照合・後始末: `crates/cli/src/commands/keeper_relay.rs` の `mac4_5437_*`・`mac4_5450_*`（数の上限）・`mac4_5451_*`・`mac4_sec1_5451_*`・`io5_*5451_*`（偽の保持役）
+- CLI の実行ファイルから保持役の実プロセスを通す一巡・混在と大文字小文字だけ違う ID の拒否・置き場の検査・空の `container-id` の回収・数の上限: `crates/plugin-macos/tests/keeper_acceptance.rs`
 - 入口の受け付け（macOS 以外の `vm` は `UNIMPLEMENTED`）: `crates/cli/tests/binary_entry.rs`

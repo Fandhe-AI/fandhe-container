@@ -1,6 +1,6 @@
 //! 偽の netsetup を使った RPC の受け口の結合試験（NET-1・PLUG-1・PLUG-12・ERR-1・REPAIR-12・#4723）。
 //!
-//! 試験が起動側として bind し、別スレッドが bin と同じ部品（`UdsStream::connect`・`serve_typed_until`・
+//! 試験が起動側として bind し、別スレッドが本番で使う部品（`UdsStream::connect`・`serve_typed_until`・
 //! `NetworkRpcHandler`・`NetsetupNetwork`）で要求を処理する。待ちはすべて期限つき（REPAIR-5）。権限は要らない。
 #![cfg(unix)]
 

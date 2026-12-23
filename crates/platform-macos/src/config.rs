@@ -2494,9 +2494,8 @@ impl VmConfigSpec {
     /// シリアルコンソールの現在のログと全世代を削除する（コンテナの delete 用。MAC-1・REPAIR-4・#2138）。
     ///
     /// VM の stop・起動失敗では呼ばない（診断材料として残す）。使用中なら `ConsoleLogInUse`、世代ファイルや
-    /// 現在のログに異常があれば何も消さずに拒否する。コンソールログ未指定なら 0 件。plugin-macos の delete
-    /// からの呼び出しの配線は delete の実装待ち（plugin-macos の delete は `UNIMPLEMENTED`。docs/design/plugin-backend-wiring.md 4.3）で、
-    /// 現時点で呼び出し元は無い。
+    /// 現在のログに異常があれば何も消さずに拒否する。コンソールログ未指定なら 0 件。
+    /// 呼び出し元: plugin-macos の delete（VM を止めてハンドルを手放した後。#5327）。
     #[cfg(unix)]
     pub fn remove_console_logs(&self) -> Result<RemovedConsoleLogs, ConfigError> {
         match self.devices.serial_console() {

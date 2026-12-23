@@ -24,6 +24,8 @@ image = "example/web:1"
 tmpfs = ["/run"]
 ports = ["8080:80"]
 shm_size = "64m"
+cap_drop = ["ALL"]
+cap_add = ["NET_BIND_SERVICE", "chown"]
 [services.web.env]
 MODE = "-prod"
 [services.web.ulimits]
@@ -79,6 +81,12 @@ fn stack8_toml_to_create_and_start_argv_is_exact() {
         "create",
         "--env",
         "MODE=-prod",
+        "--cap-drop",
+        "ALL",
+        "--cap-add",
+        "NET_BIND_SERVICE",
+        "--cap-add",
+        "chown",
         "--ulimit",
         "nofile=1024:2048",
         "--shm-size",

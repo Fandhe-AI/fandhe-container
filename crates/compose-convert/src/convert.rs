@@ -38,6 +38,7 @@ const P_IMAGE: &str = "services.*.image";
 const P_CONTAINER_NAME: &str = "services.*.container_name";
 const P_WORKING_DIR: &str = "services.*.working_dir";
 const P_CAP_DROP: &str = "services.*.cap_drop";
+const P_CAP_ADD: &str = "services.*.cap_add";
 const P_SECURITY_OPT: &str = "services.*.security_opt";
 const P_STDIN_OPEN: &str = "services.*.stdin_open";
 const P_TTY: &str = "services.*.tty";
@@ -84,6 +85,7 @@ pub const DROP_KEY_PATHS: &[&str] = &[
     P_CONTAINER_NAME,
     P_WORKING_DIR,
     P_CAP_DROP,
+    P_CAP_ADD,
     P_SECURITY_OPT,
     P_STDIN_OPEN,
     P_TTY,
@@ -341,6 +343,13 @@ pub fn convert_cap_drop(v: &ComposeValue, drops: &mut ValueDrops) -> Vec<String>
     string_items(v, P_CAP_DROP, false, false, None, drops)
 }
 
+/// `cap_add`（#3611・STACK-6・SEC-1）。受ける形は `cap_drop` と同じ。
+///
+/// 名前は変換では調べず綴りのまま持つ。OCI 既定 14 個の外と `ALL` は `up` の事前検査が `PERMISSION_DENIED` で拒否する。
+fn convert_cap_add(v: &ComposeValue, drops: &mut ValueDrops) -> Vec<String> {
+    string_items(v, P_CAP_ADD, false, false, None, drops)
+}
+
 /// `security_opt`（TASK-153.2・#610・STACK-6・SEC-1）。文字列の配列のみで、項目は未検証のまま持つ。
 ///
 /// 受理の判定（分離を弱める指定の拒否）は `up`（TASK-155）が行う。
@@ -529,6 +538,7 @@ pub fn convert_service(service: &ComposeValue, drops: &mut ValueDrops) -> Servic
             }
             "working_dir" => out.working_dir = convert_nonempty_string(v, P_WORKING_DIR, drops),
             "cap_drop" => out.cap_drop = convert_cap_drop(v, drops),
+            "cap_add" => out.cap_add = convert_cap_add(v, drops),
             "security_opt" => out.security_opt = convert_security_opt(v, drops),
             "stdin_open" => out.stdin_open = convert_bool(v, P_STDIN_OPEN, drops),
             "tty" => out.tty = convert_bool(v, P_TTY, drops),
@@ -995,10 +1005,14 @@ mod tests {
         assert_eq!(s.cap_drop, strs(&["ALL"]));
     }
 
-    /// STACK-6・TASK-153.2（#610）: スカラー・空文字列・数値・マッピングは出力せず drop を記録し、値を載せない。
+    /// STACK-6・TASK-153.2（#610・#3611）: スカラー・空文字列・数値・マッピングは出力せず drop を記録し、値を載せない。
     #[test]
-    fn stack6_invalid_cap_drop_and_security_opt_are_recorded() {
-        for (key, path) in [("cap_drop", P_CAP_DROP), ("security_opt", P_SECURITY_OPT)] {
+    fn stack6_invalid_capabilities_and_security_opt_are_recorded() {
+        for (key, path) in [
+            ("cap_drop", P_CAP_DROP),
+            ("cap_add", P_CAP_ADD),
+            ("security_opt", P_SECURITY_OPT),
+        ] {
             for body in [
                 "dummy-opt-marker".to_string(),
                 "[\"\"]".to_string(),
@@ -1007,10 +1021,7 @@ mod tests {
                 "{k: dummy-opt-marker}".to_string(),
             ] {
                 let (s, d, _) = svc(&format!("    {key}: {body}\n"));
-                assert!(
-                    s.cap_drop.is_empty() && s.security_opt.is_empty(),
-                    "{key} {body}"
-                );
+                assert_eq!(s, Service::default(), "{key} {body}");
                 assert_eq!(d.get(path), 1, "{key} {body}");
                 assert_eq!(d.total(), 1, "{key} {body}");
                 assert!(!format!("{d:?}").contains("dummy-opt-marker"));
@@ -1020,11 +1031,14 @@ mod tests {
         }
     }
 
-    /// STACK-6・TASK-153.2（#610・SEC-1）: cap_add は変換せず、Service にも drop にも載せない（オーナー判断待ち）。
+    /// STACK-6・SEC-1（#3611）: cap_add は綴りのまま載せる。既定外の名前も落とさず残し、`up` に拒否させる。
     #[test]
-    fn stack6_cap_add_is_not_converted() {
-        let (s, d, unhandled) = svc("    cap_add: [NET_ADMIN]\n");
-        assert_eq!(s, Service::default());
+    fn stack6_cap_add_keeps_spelling() {
+        let (s, d, unhandled) = svc("    cap_add: [NET_BIND_SERVICE, cap_chown, SYS_ADMIN, ALL]\n");
+        assert_eq!(
+            s.cap_add,
+            strs(&["NET_BIND_SERVICE", "cap_chown", "SYS_ADMIN", "ALL"])
+        );
         assert!(d.is_empty());
         assert!(unhandled.is_empty());
     }

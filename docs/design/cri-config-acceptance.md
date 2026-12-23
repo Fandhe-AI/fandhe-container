@@ -271,7 +271,7 @@ CRI の `LinuxContainerSecurityContext.capabilities` のうち `drop_capabilitie
 - 同名を拒否する理由: #4792 の確認手順で一次情報を確かめたところ、containerd も moby も拒否せず、しかも勝つ側が逆だった（下記「add と drop の同名（containerd・moby）」）。どちらに寄せても片方の利用者の予想を黙って外すため、オーナーは拒否（`INVALID_ARGUMENT`。エラー文に直し方を書く）を選んだ（[#4762 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/4762#issuecomment-6968445219)・PR #4857）
 - ambient: `add_ambient_capabilities` は拒否を続ける（空でなければ `UNIMPLEMENTED`。message は `add_ambient_capabilities is not supported`）。ambient は常に空のまま（#4762 の判断 (2)）
 - 権限モデル: rootless（SingleId・SubordinateIds）と特権ランチャー経由とで扱いを区別しない。集合が既定を超えないため（#4762 の判断 (3)）
-- 入口の順序: CRI（#4793）と CLI の `--cap-add`（#4794）を同時に開けた。stack / compose の `cap_add`（#3611）は CLI の引数へ写す形のため、CLI の後に開ける（#4762 の判断 (4)）
+- 入口の順序: CRI（#4793）と CLI の `--cap-add`（#4794）を同時に開けた。stack / compose の `cap_add`（#3611）は CLI の引数へ写す形で、CLI の後に開けた（#4762 の判断 (4)。名前は `up` の事前検査が同じ規則で調べる。[stack-up-wiring.md](stack-up-wiring.md)「フィールドの判断」）
 - 既定外の名前を許可リストに足すときは、名前ごとにオーナー判断を取る。許可リストを広げると、型 `ContainerCapabilities`（既定の部分集合しか作れない）と状態記録の検査の前提も変わる
 - core は `config.json` の `process.capabilities` を解釈する。bounding / effective / permitted の 3 集合が互いに等しく、かつ OCI 既定 14 個の部分集合のときに限り解釈済みとし、launch の `CapabilityDrop` 段へ渡す。型 `ContainerCapabilities` は OCI 既定集合の部分集合しか作れないため、設定から capability を足す経路は無い
 - `config.json` を直接書く経路では、`inheritable` / `ambient` が空でない指定、集合ごとに違う指定、既定外を含む指定は `UnappliedField::ProcessCapabilities` として create / start が `UNIMPLEMENTED` で拒否する。未知名・`CAP_` 接頭辞なし・小文字は `INVALID_ARGUMENT`（この経路の名前は `CAP_` つき大文字の完全一致だけを受ける。core の `Capability::from_name`・試験 `sec1_cri2_capabilities_invalid_inputs_are_rejected`。CRI と CLI の名前の正規化〔大文字小文字を区別せず接頭辞は任意〕とは別）

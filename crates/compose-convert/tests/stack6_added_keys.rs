@@ -1,11 +1,10 @@
-//! 追加 6 キー（container_name・working_dir・cap_drop・security_opt・stdin_open・tty）の
+//! 追加 7 キー（container_name・working_dir・cap_drop・cap_add・security_opt・stdin_open・tty）の
 //! 変換前後の値一致と変換可率の入力への反映を公開 API で照合する結合試験
-//! （STACK-6・STACK-4・TASK-153.4・#612・MS-12・REPAIR-12）。
+//! （STACK-6・STACK-4・TASK-153.4・#612・#3611・MS-12・REPAIR-12）。
 //!
 //! 経路: `parse_compose_yaml` → `convert_top_level`（値一致・TOML 往復）と、
 //! `key_scan` → `FileConversionReport` → `report_json::file_line`（変換可率の分子 = convert の出現数）。
-//! `cap_add` は CRI の add_capabilities の受け入れがオーナー判断待ち（#2666・SEC-1）で変換しないため、
-//! 本試験では陰性対照として「率の分子に入らず error-unsupported-yet のまま」を固定する。
+//! `cap_add` の名前は変換では調べない。既定外を `up` が拒否することは cli の `tests/up_wiring.rs` が照合する（SEC-1）。
 //! 失敗メッセージには TOML 本文や drop した値を出さない（SEC-1）。
 
 use fandhe_container_compose_convert::classify::KeyClass;
@@ -20,10 +19,11 @@ use fandhe_container_stack::schema::ComposeToml;
 
 const FIXTURE: &str = include_str!("fixtures/stack6_added_keys.yaml");
 
-const ADDED_KEYS: [&str; 6] = [
+const ADDED_KEYS: [&str; 7] = [
     "container_name",
     "working_dir",
     "cap_drop",
+    "cap_add",
     "security_opt",
     "stdin_open",
     "tty",
@@ -52,7 +52,7 @@ fn strings(v: &ComposeValue) -> Vec<String> {
         .collect()
 }
 
-/// STACK-6・TASK-153.4: 6 キーすべてで、変換前の YAML の値と変換後の `Service` の値が一致する。
+/// STACK-6・TASK-153.4: 7 キーすべてで、変換前の YAML の値と変換後の `Service` の値が一致する。
 #[test]
 fn stack6_added_keys_values_match_source() {
     let (doc, t, drops) = convert(FIXTURE);
@@ -81,6 +81,11 @@ fn stack6_added_keys_values_match_source() {
             "{name}: cap_drop"
         );
         assert_eq!(
+            strings(src.get("cap_add").expect("cap_add")),
+            dst.cap_add,
+            "{name}: cap_add"
+        );
+        assert_eq!(
             strings(src.get("security_opt").expect("security_opt")),
             dst.security_opt,
             "{name}: security_opt"
@@ -102,6 +107,8 @@ fn stack6_added_keys_values_match_source() {
     assert_eq!(worker.working_dir.as_deref(), Some("/srv"));
     assert_eq!(web.cap_drop, ["ALL", "NET_RAW"]);
     assert_eq!(worker.cap_drop, ["CHOWN"]);
+    assert_eq!(web.cap_add, ["NET_BIND_SERVICE"]);
+    assert_eq!(worker.cap_add, ["cap_kill"]);
     assert_eq!(web.security_opt, ["no-new-privileges:true"]);
     assert_eq!((web.stdin_open, web.tty), (Some(true), Some(false)));
     assert_eq!((worker.stdin_open, worker.tty), (Some(false), Some(true)));
@@ -122,7 +129,7 @@ fn stack6_added_keys_roundtrip_through_toml() {
     }
 }
 
-/// STACK-4・STACK-6・TASK-153.4: 6 キーが convert 分類として出現数 2（2 サービス分）で記録され、
+/// STACK-4・STACK-6・TASK-153.4: 7 キーが convert 分類として出現数 2（2 サービス分）で記録され、
 /// 変換可率の分子（convert の出現数）に入る。他の分類は 0 件。
 #[test]
 fn stack6_added_keys_counted_as_convert_in_rate_inputs() {
@@ -135,9 +142,9 @@ fn stack6_added_keys_counted_as_convert_in_rate_inputs() {
     }
     let (report, line) = report_line(FIXTURE);
     assert!(report.error_free().is_error_free());
-    // 寄与の内訳: services(1) + services.*(2) + services.*.image(2) + 6 キー x 2 = 17 出現、キー数は 9。
+    // 寄与の内訳: services(1) + services.*(2) + services.*.image(2) + 7 キー x 2 = 19 出現、キー数は 10。
     assert!(
-        line.contains("\"convert\":{\"keys\":9,\"occurrences\":17}"),
+        line.contains("\"convert\":{\"keys\":10,\"occurrences\":19}"),
         "convert counts"
     );
     for class in [
@@ -152,22 +159,18 @@ fn stack6_added_keys_counted_as_convert_in_rate_inputs() {
     }
 }
 
-/// STACK-6・SEC-1・TASK-153.4 の陰性対照: cap_add は変換されず、率の分子に入らず、error_free を妨げる。
+/// STACK-6・SEC-1・#3611: 既定外の名前と `ALL` は変換で落とさず、綴りのまま TOML に残す（黙って捨てると `up` が拒否できない）。
 #[test]
-fn stack6_cap_add_stays_out_of_rate_numerator() {
-    let yaml = format!("{FIXTURE}    cap_add: [NET_ADMIN]\n");
-    let (doc, t, drops) = convert(&yaml);
+fn stack6_cap_add_outside_default_is_kept_for_up_to_reject() {
+    let yaml = "services:\n  a:\n    image: x\n    cap_add: [SYS_ADMIN, ALL]\n";
+    let (doc, t, drops) = convert(yaml);
     assert!(drops.is_empty());
-    let text = toml::to_string(&t).expect("serialize");
-    assert!(!text.contains("cap_add"));
-    let e = collect_key_occurrences(&doc)
-        .get("services.*.cap_add")
-        .expect("recorded");
-    assert_eq!((e.class, e.occurrences), (KeyClass::ErrorUnsupportedYet, 1));
-    let (report, line) = report_line(&yaml);
-    assert!(!report.error_free().is_error_free());
-    assert!(line.contains("\"error-unsupported-yet\":{\"keys\":1,\"occurrences\":1}"));
-    assert!(line.contains("\"convert\":{\"keys\":9,\"occurrences\":17}"));
+    let back: ComposeToml =
+        toml::from_str(&toml::to_string(&t).expect("serialize")).expect("deserialize");
+    assert_eq!(back.services["a"].cap_add, ["SYS_ADMIN", "ALL"]);
+    let occ = collect_key_occurrences(&doc);
+    let e = occ.get("services.*.cap_add").expect("recorded");
+    assert_eq!((e.class, e.occurrences), (KeyClass::Convert, 1));
 }
 
 /// STACK-6・TASK-153.4 の陰性対照: 不正な型の値は drop され、値は記録に載らず error_free を妨げる。

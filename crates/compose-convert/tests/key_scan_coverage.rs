@@ -79,7 +79,7 @@ fn stack3_key_paths_spot_check() {
         ("services.*.container_name", KeyClass::Convert, 1),
         ("services.*.cap_drop", KeyClass::Convert, 1),
         ("services.*.tty", KeyClass::Convert, 1),
-        ("services.*.cap_add", KeyClass::ErrorUnsupportedYet, 1),
+        ("services.*.cap_add", KeyClass::Convert, 1),
         (
             "services.*.deploy.resources.reservations.devices",
             KeyClass::Convert,

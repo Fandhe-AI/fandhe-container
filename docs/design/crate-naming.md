@@ -150,7 +150,7 @@ rootful の CLI 経路の `NetworkPlugin` 実装を、新 crate `fandhe-containe
 - plugin-cri の `NetsetupNetwork` などを新 crate の lib へ移し、plugin-cri と共有する（plugin-cri → plugin-net の依存辺が 1 本増える。外部依存は足さない）
 - バイナリ名は `fandhe-container-plugin-*` の規約に合い、PLUG-11 の発見の対象になる
 - ソース配置は案 A（決定 2）に従う。Conventional Commits の scope は `net` に含める
-- 雛形は #4673 で追加した（bin は `UNIMPLEMENTED` で終了する）。移設は #4681・#4682、RPC は #4723・#4724 で行う。設計は [network-wiring.md](network-wiring.md) D13
+- 雛形は #4673 で追加した（bin は `UNIMPLEMENTED` で終了する）。netsetup は #4681・#4682 で移した。RPC は #4723・#4724 で行う。設計は [network-wiring.md](network-wiring.md) D13
 
 ## 後続タスクへの引き継ぎ
 

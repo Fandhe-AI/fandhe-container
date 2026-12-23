@@ -36,7 +36,7 @@
 //! - [`PublishedPort`] 自体はメモリ上の値で、再起動後は `network::recorded` が `members/<id>` の記録
 //!   （受け口・ルールハンドル・テーブルハンドル）から復元する。dump は使わない。記録の無い公開
 //!   （`table_handle` が `None`）の再起動後の解放は `delete_network` によるテーブル単位の一括解放だけ
-//! - `NetworkPlugin::unpublish_port`（PLUG-1）は plugin-cri の `netsetup` が本 API を呼ぶ。呼び出し元は
+//! - `NetworkPlugin::unpublish_port`（PLUG-1）は plugin-net の `netsetup` が本 API を呼ぶ。呼び出し元は plugin-cri の
 //!   `set_up_sandbox` の公開途中の失敗の巻き戻し（`pod_network`）。attach 済みコンテナの `detach` は
 //!   `detach_container` が本モジュールの本体 `unpublish_ports_with` を再利用して公開を個別に解除する
 

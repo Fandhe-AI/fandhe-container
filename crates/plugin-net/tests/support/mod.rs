@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fandhe_container_plugin::{
@@ -34,6 +34,11 @@ impl Host {
 
     pub fn socket(&self) -> PathBuf {
         self.dir.join("p.sock")
+    }
+
+    /// 0700 のディレクトリ。状態ルートの置き場にも使う（drop で中身ごと消える）。
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// 接続を 1 件受ける。同一 UID なので peer 認証の拒否は 0 件（PLUG-12）。

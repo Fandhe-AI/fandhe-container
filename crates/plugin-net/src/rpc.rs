@@ -5,21 +5,50 @@
 //! delete_network・ping の 3 つ。
 //!
 //! - 未実装（REPAIR-3）: attach・detach は plugin を呼ばずに `UNIMPLEMENTED` を返す（#4724）
-//! - 状態の前提: 作成済みネットワークの記録は plugin のメモリだけにある（永続化は #3074）。create に成功しても、
-//!   delete の前に切断・終了すると bridge・nft テーブルが残り、別のプロセスの delete は `NOT_FOUND` を返す。
-//!   `NOT_FOUND` は資源が無いことの証明ではない
+//! - 後始末（NET-1）: [`serve_network`] は受信ループがどう終わっても、この接続で作って残っているネットワークを解放する。
+//!   解放できなければ `ReclaimStore` に請求書を残し、次の起動の後の delete で回収できる
+//! - 残る前提: 解放の前にシグナルなどでプロセスごと止まると bridge・nft テーブルが残り、請求書も無い（永続化は #3074）。
+//!   このとき別のプロセスの delete は `NOT_FOUND` を返すため、`NOT_FOUND` は資源が無いことの証明ではない
 //! - 期限（REPAIR-5）: 処理全体の期限は置かず、途中で打ち切らない（打ち切ると巻き戻しが走らず bridge 等が残る）。
 //!   netlink は 1 要求ごとに期限を持つが、1 操作は複数の要求を送るため、最悪では合計が呼び出し側の RPC の上限を超え、
 //!   呼び出し側が先に期限切れになりうる
 
+use std::sync::atomic::AtomicBool;
+
 use fandhe_container_core::traits::{
     CreateNetworkRequest, DeleteNetworkRequest, IpCidr, NetworkName, NetworkPlugin, TraitError,
 };
-use fandhe_container_plugin::frame_loop::TypedRequestHandler;
+use fandhe_container_plugin::frame_loop::{LoopExit, TypedRequestHandler, serve_typed_until};
 use fandhe_container_plugin::{
     NetworkBody, NetworkNameBody, NetworkRequest, NetworkResponse, NetworkRpcCidr, NetworkRpcName,
-    PluginError, PluginErrorCode,
+    PluginError, PluginErrorCode, UdsStream,
 };
+
+use crate::netsetup::{NetsetupBackend, NetsetupNetwork, ReleaseReport};
+
+/// [`serve_network`] の結果。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Served {
+    /// 受信ループの終わり方。
+    pub exit: Result<LoopExit, PluginError>,
+    /// 終了時の解放の結果。
+    pub released: Result<ReleaseReport, TraitError>,
+}
+
+/// 相手が切断するか受信ループが失敗するまで要求を処理し、この接続で作ったネットワークを解放して返る（NET-1）。
+///
+/// 解放が終わるまで `stream` は閉じないため、相手から見た切断は解放の完了を意味する。
+pub fn serve_network<B: NetsetupBackend>(
+    stream: &mut UdsStream,
+    network: NetsetupNetwork<B>,
+) -> Served {
+    let mut handler = NetworkRpcHandler::new(network);
+    let exit = serve_typed_until(stream, &mut handler, &AtomicBool::new(false));
+    Served {
+        exit,
+        released: handler.plugin.release_created(),
+    }
+}
 
 /// 要求を [`NetworkPlugin`] の実装へ渡すハンドラ。失敗は同じ ID の `Error` 応答になり、接続は続く。
 pub struct NetworkRpcHandler<P> {
@@ -87,7 +116,7 @@ fn invalid_status() -> PluginError {
 ///
 /// 文言は残す（netsetup の文言は errno と取り残しの件数までで、入力値を載せない）。core 側は文言を使わず
 /// 固定文言へ置き換える（`trait_error_from_plugin`）。
-fn rpc_error(error: TraitError) -> PluginError {
+pub fn rpc_error(error: TraitError) -> PluginError {
     PluginError::new(
         PluginErrorCode::from_code_str(error.code().as_str()).unwrap_or(PluginErrorCode::Internal),
         error.message(),

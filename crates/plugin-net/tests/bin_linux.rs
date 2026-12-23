@@ -13,10 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_plugin::{
     NetworkBody, NetworkNameBody, NetworkRequest, NetworkResponse, PLUGIN_SOCKET_ENV,
     PluginErrorCode,
 };
+use fandhe_container_plugin_net::netsetup::ReclaimStore;
 use support::{Host, assert_disconnected, attach, call, cidr, create, delete, name};
 
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-net");
@@ -26,11 +28,19 @@ const DEADLINE: Duration = Duration::from_secs(60);
 type Running = std::thread::JoinHandle<(Option<i32>, String)>;
 
 /// 環境変数を socket のパスだけにして起動する。`output_within` が期限を持つので、`join` も期限内に返る。
+/// 非 root では既定の状態ルートが決まらず、回収記録なしで動く。
 fn spawn(socket: &Path) -> Running {
+    spawn_with(socket, None)
+}
+
+/// `runtime_dir` を `XDG_RUNTIME_DIR`（非 root の既定の状態ルートの親）として渡して起動する。
+fn spawn_with(socket: &Path, runtime_dir: Option<&Path>) -> Running {
     let socket = socket.to_owned();
+    let runtime_dir = runtime_dir.map(Path::to_owned);
     std::thread::spawn(move || {
         let mut cmd = Command::new(BIN);
         cmd.env_clear().env(PLUGIN_SOCKET_ENV, &socket);
+        cmd.envs(runtime_dir.map(|dir| ("XDG_RUNTIME_DIR", dir)));
         let out = reap::output_within(&mut cmd, DEADLINE).expect("plugin binary");
         assert_eq!(out.stdout, b"");
         let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
@@ -121,6 +131,39 @@ fn plug12_4723_bin_exits_3_without_listener() {
     assert!(!missing.exists());
 }
 
+/// NET-1・REPAIR-3: 既定の状態ルートに残る回収記録を起動時に読み、同じ名前の作成を断る。この接続で作っていない
+/// ネットワークの記録は終了時に触れない。状態ルートを準備できなければ、接続せずに終了コード 1 で終わる。
+///
+/// 前提: 非 root で回す。root の状態ルートは `/run/fandhe-container` に固定で試験ごとに隔離できないため、
+/// ホストの記録に触れないよう、root では最初の検査で失敗させる。
+#[test]
+fn net1_4723_bin_loads_reclaim_records_from_the_default_state_root() {
+    let me = std::fs::metadata("/proc/self").expect("self").uid();
+    assert_ne!(me, 0, "test must run as a non-root user");
+    let host = Host::bind();
+    let missing = host.dir().join("missing");
+    let (exit, stderr) = wait(spawn_with(&host.socket(), Some(&missing)));
+    assert_eq!(exit, Some(1), "{stderr}");
+    assert_failure_line(&stderr, "plugin.net.start", PluginErrorCode::NotFound);
+
+    let root = host.dir().join("fandhe-container");
+    FileStateStore::open(StateRoot::resolve(Some(root.clone())).expect("root")).expect("state");
+    let store = ReclaimStore::open(&root).expect("store");
+    let record =
+        "fandhe-net-claim v1\nnetwork=web\ntoken=fandhe-net:web:1:2:3\nbridge=1\ntable=1\n";
+    store.save("web", record).expect("save");
+    let running = spawn_with(&host.socket(), Some(host.dir()));
+    let mut s = host.accept();
+    let error = call(&mut s, 1, create("web", "10.89.1.0", 24)).expect_err("pending");
+    assert_eq!(error.0, PluginErrorCode::AlreadyExists, "{error:?}");
+    drop(s);
+    let (exit, stderr) = wait(running);
+    assert_eq!(exit, Some(0), "{stderr}");
+    let stored = store.load().expect("load").claims;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].record.as_deref(), Some(record));
+}
+
 /// PLUG-12（実機前提）: 別 UID の listener へは 1 バイトも送らず、`PERMISSION_DENIED`・終了コード 3 で終わる。
 ///
 /// socket と受信記録のファイルは人間が用意する。試験は読み取りと connect だけを行う。
@@ -142,13 +185,22 @@ fn plug12_4723_bin_rejects_other_uid_listener() {
 
     let (exit, stderr) = wait(spawn(&socket));
     assert_eq!(exit, Some(3), "{stderr}");
+    // SEC-4: 1 行目が拒否の監査イベント（パスを含まないことは `spawn` が照合する）。
+    let (audit, failure) = stderr.split_once('\n').expect("audit line");
+    let expected = format!(
+        "{{\"event\":\"plugin_peer_auth\",\"op\":\"connect\",\"outcome\":\"error\",\
+         \"reason\":\"peer_uid_mismatch\",\"code\":\"PERMISSION_DENIED\",\
+         \"expected_uid\":{me},\"peer_uid\":{}}}",
+        meta.uid()
+    );
+    assert_eq!(audit, expected);
     assert_failure_line(
-        &stderr,
+        failure,
         "plugin.net.start",
         PluginErrorCode::PermissionDenied,
     );
     let message = "message=\"peer credential does not match the current user\"\n";
-    assert!(stderr.ends_with(message), "{stderr:?}");
+    assert!(failure.ends_with(message), "{stderr:?}");
     // 記録の完了は plugin の終了と同期しないため、猶予の間 0 バイトのままであることを見続ける。
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(2) {
@@ -209,7 +261,11 @@ fn net1_4723_bin_create_delete_privileged() {
     );
     assert_eq!(interfaces(), before_if);
     assert_eq!(nft_tables(), before_tables);
+    // delete せずに切断しても、終了までに解放する。
+    call(&mut s, 3, create("web", "10.89.1.0", 24)).expect("create");
     drop(s);
     let (exit, stderr) = wait(running);
     assert_eq!(exit, Some(0), "{stderr}");
+    assert_eq!(interfaces(), before_if);
+    assert_eq!(nft_tables(), before_tables);
 }

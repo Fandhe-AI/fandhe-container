@@ -14,8 +14,7 @@ use std::time::Duration;
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-net");
 const DEADLINE: Duration = Duration::from_secs(10);
 
-const NON_LINUX: &str = "level=error op=plugin.net.start outcome=error code=UNIMPLEMENTED \
-                         message=\"network plugin is only supported on Linux\"\n";
+const NON_LINUX: &str = "network plugin is only supported on Linux";
 
 /// 起動して（終了コード, stdout, stderr）を返す。待機は期限つき（REPAIR-5）。
 fn run(args: &[&str]) -> (Option<i32>, String, String) {
@@ -26,6 +25,24 @@ fn run(args: &[&str]) -> (Option<i32>, String, String) {
         String::from_utf8(out.stdout).expect("stdout is UTF-8"),
         String::from_utf8(out.stderr).expect("stderr is UTF-8"),
     )
+}
+
+/// stdout が空で、stderr が起動失敗の 1 行だけであることを照合する。実行ごとに変わる `elapsed_us` の値は
+/// 10 進の整数（余分な 0・符号なし）であることを、ほかの欄は行末の改行まで完全一致で確かめる（REPAIR-4）。
+#[track_caller]
+fn assert_start_failure(args: &[&str], exit: i32, code: &str, message: &str) {
+    let (status, stdout, stderr) = run(args);
+    assert_eq!((status, stdout.as_str()), (Some(exit), ""), "{stderr:?}");
+    let elapsed = stderr
+        .strip_prefix(&format!(
+            "level=error op=plugin.net.start outcome=error code={code} elapsed_us="
+        ))
+        .and_then(|rest| rest.strip_suffix(&format!(" message=\"{message}\"\n")))
+        .unwrap_or_else(|| panic!("unexpected stderr: {stderr:?}"));
+    let value: u128 = elapsed
+        .parse()
+        .unwrap_or_else(|e| panic!("elapsed_us is not an integer ({e}): {stderr:?}"));
+    assert_eq!(value.to_string(), elapsed, "{stderr:?}");
 }
 
 /// 発見対象のバイナリ名（`fandhe-container-plugin-*`）と、中核 crate の license。
@@ -42,29 +59,21 @@ fn plug11_bin_name_and_license_match_manifest() {
 /// 引数なしの起動は成功を装わず、`UNIMPLEMENTED` の 1 行だけを出して終了コード 1 で終える（REPAIR-3）。
 #[test]
 fn net1_start_without_args_is_unimplemented() {
-    let expected = if cfg!(target_os = "linux") {
-        "level=error op=plugin.net.start outcome=error code=UNIMPLEMENTED \
-         message=\"network plugin is not implemented yet\"\n"
+    let message = if cfg!(target_os = "linux") {
+        "network plugin is not implemented yet"
     } else {
         NON_LINUX
     };
-    assert_eq!(run(&[]), (Some(1), String::new(), expected.to_owned()));
+    assert_start_failure(&[], 1, "UNIMPLEMENTED", message);
 }
 
 /// Linux は引数を拒否し、値を出力しない。Linux 以外は引数を見ずに `UNIMPLEMENTED` で終える。
 #[test]
 fn plug1_unexpected_argument_is_rejected_without_echo() {
-    let (code, expected) = if cfg!(target_os = "linux") {
-        (
-            2,
-            "level=error op=plugin.net.start outcome=error code=INVALID_ARGUMENT \
-             message=\"unexpected argument\"\n",
-        )
+    let (exit, code, message) = if cfg!(target_os = "linux") {
+        (2, "INVALID_ARGUMENT", "unexpected argument")
     } else {
-        (1, NON_LINUX)
+        (1, "UNIMPLEMENTED", NON_LINUX)
     };
-    assert_eq!(
-        run(&["--socket=/tmp/secret.sock"]),
-        (Some(code), String::new(), expected.to_owned())
-    );
+    assert_start_failure(&["--socket=/tmp/secret.sock"], exit, code, message);
 }

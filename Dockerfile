@@ -41,6 +41,8 @@ FROM base
 # パッケージで導入し、追加 PyPI 依存を持ち込まない）。
 # procps: 試験の共有の補助 crates/core/tests/support/reap.rs が外部の `kill` を起動するために必要
 # （ベースイメージに `kill` の実行ファイルが無い。REPAIR-7・REPAIR-12・#5797）。
+# jq: scripts/ の検査と自己テスト（make lib-selftest が呼ぶ scripts/targets/check-cli-no-plugin.sh など）が
+# 要る。無いと require_cmd が止める（REPAIR-7・#5802）。
 # --target: rust-toolchain.toml の targets とそろえる。std が欠けていると、非 root の dev が cargo を
 # 動かしたときに rustup が自動取得を試み、root 所有の RUSTUP_HOME へ書けず止まる（REPAIR-7・MAC-1・#5798）。
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -52,6 +54,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         yamllint \
         procps \
+        jq \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add rustfmt clippy \
     && rustup toolchain install stable \

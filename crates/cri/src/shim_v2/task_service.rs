@@ -1234,6 +1234,10 @@ impl TtrpcService for TaskService {
 }
 
 /// `CriError` を ttrpc の status へ写す（ERR-3 の写像は `CriErrorCode::grpc_code` に一本化済み）。
+///
+/// message の切り詰めの印（`CriError::message_truncated`）は載せない（ERR-4・#5784）。運べる欄は `Status.details` だけで、
+/// containerd 1.7 は捨て、2.x は 1 件ごとにエラー文言へ行を足すため、message の見え方が変わる。したがって shim の応答に印が無いことは
+/// 「切り詰めなし」を意味しない（有無は不明）。実測と再評価条件は `docs/design/shim-v2-truncated-mark.md`。
 fn to_status(err: &CriError) -> RpcStatus {
     RpcStatus::from_code(err.code(), err.message())
 }

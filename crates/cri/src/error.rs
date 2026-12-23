@@ -21,6 +21,7 @@
 //! - message を切り詰めた失敗だけ、トレーラーのメタデータ [`MESSAGE_TRUNCATED_METADATA_KEY`] に `true` を付ける。
 //!   切り詰めていなければキーごと付けないので、キーの無い応答は「切り詰めなし」と読む。
 //! - message には印の文字を入れない（gRPC のクライアントが message をそのまま表示・照合するため）。
+//! - shim v2 の ttrpc 応答には載せないので、そこでは印が無くても「切り詰めなし」とは読めない（`docs/design/shim-v2-truncated-mark.md`。#5784）。
 //!
 //! `PullError` の `AlreadyExists` は意図して `INTERNAL` に写す（`ALREADY_EXISTS` にしない。理由は `From<PullError> for CriError` の doc。ERR-3・TASK-97）。
 

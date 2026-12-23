@@ -111,6 +111,7 @@ fandhe-container/
 │   │   ├── cri-record-readoption.md  # plugin-cri の再起動をまたぐ sandbox・コンテナ記録の再採用の設計と実装単位（#2902・CRI-1・CRI-2・OCI-7・CORE-1）・自然終了の取り込み方式（照会時の読み取り。#4173）
 │   │   ├── cri-op-stats-export.md  # plugin-cri の操作統計を stderr 以外へ出す方式の比較と採用案（原子的に置き換えるスナップショットファイル・opt-in。2026-11-09 にオーナー承認・#4295）・作業単位 W1〜W5（#4335〜#4341。実装済み）（#4228・CRI-6・REPAIR-4）
 │   │   ├── cri-log-partial-lines.md  # CRI ログの部分行 `P` の方式（64 KiB 超の行を捕捉側の断片で渡し CRI ログへ P / F で書く・期限での書き出しは採らない・containerd v2.1.0 の一次情報との差。実装 #4580・#4582、`fandhe logs` は 64 KiB のまま（#4581 の判断 (a)）・開き直し（ReopenContainerLog。#4652）との関係。#4574・CRI-2・SUP-7・REPAIR-3）
+│   │   ├── shim-v2-truncated-mark.md  # shim v2 の ttrpc 応答へ message の切り詰めの印を運ばない判断（containerd 1.7・2.x の `details` の読み方の実測・再評価条件。#5784・ERR-4・CRI-5）
 │   │   ├── cri-config-acceptance.md  # CRI の未受理項目の受け入れ順序と担当、イメージ User の名前解決の方式（fd 起点の passwd / group 読み取り。#2606・CRI-2・CRI-7・SEC-1・SEC-5）
 │   │   ├── cri-reopen-container-log-decisions.md  # ReopenContainerLog（#4908）のレビューで逆向き・設計の分かれ道・当たらないとした点の理由と、閉じられない窓・残る制約・#4924 の決定（D6）（#4913・CRI-2・SUP-7・REPAIR-3・REPAIR-5・SEC-1）
 │   │   ├── net-tcp-rtt-bench.md   # 1 バイト TCP 往復の計測プログラムとトポロジー保持入口（`network_paths_privileged --hold`）の契約・隔離の判断・暫定値の扱い（TASK-140 準備・#1881・NET-2・NET-3）

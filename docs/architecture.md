@@ -313,9 +313,10 @@ microVM の OS ごとのバックエンド（KVM・Hypervisor.framework・WHP）
 | NET-5 | DNS ヘルパーを D-14 の原則の例外として認める | `plugin-system.md` | [#4 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-6128207567)（2026-10-12 オーナー決定） |
 | NET-5・NET-9 の配置 | pasta は core 側（コンテナごとの supervisor が起動・監視・回収）、DNS ヘルパーは plugin 側（`NetworkPlugin` の実装が起動・停止）、`crates/net` は core 側のライブラリ（プロセスの寿命を持つ側に置く） | `plugin-system.md` | [#4 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-6129145225)（2026-10-12 オーナー決定） |
 | NET-6・NET-12 の CLI・起動経路への結線 | `--network` / `--add-host` / `--dns` は `create` で受け FCOPT1 で supervisor へ渡す。supervisor → net は通常の依存。none は rootless の中間プロセスで netns と `lo` を用意し、hosts / resolv.conf は `@container-etc` に生成して bind mount。ネットワーク定義は `@networks` のファイルストア（rootful の実行主体を除く） | `api-network.md` | [network-wiring.md](design/network-wiring.md)（#1870） |
+| NET-1・PLUG-1・SUP-14 の rootful のユーザー定義ネットワークの実行主体 | 新 crate `fandhe-container-plugin-net`（bin。予定・#4673）に `NetworkPlugin` の実装を置き、plugin-cri と netsetup を共有する。カーネル資源は最初の attach で作り最後の detach で消す（2026-11-13 オーナー承認。実装はまだ無い） | `plugin-system.md`・`api-network.md` | [network-wiring.md](design/network-wiring.md) D13（#1870・#3207。結線は #3074） |
 | 未解決疑問点 11 の残りの配置 | CDI の適用・OCI hook の実行は core（hook のタイムアウトとパスの検証を必須）、supervisor は core（追認）、rootful のネットワーク設定は plugin 側（`NetworkPlugin` の実装が `crates/net` を使う。core は network namespace を渡すだけ） | `plugin-system.md` | [#4 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-6200154873)（2026-10-15 オーナー決定） |
 | REPAIR-11 | モデル規模で自己補修の可否を一律禁止せず、ハーネス（REPAIR-7・REPAIR-12）を通過した変更のみ採用する | `ai-self-repair.md` | [small-model-repair-policy.md](design/small-model-repair-policy.md)（TASK-92。当該メモ自体は #44〔TASK-92.h1〕で再承認待ち） |
-| REPAIR-1 | 19 crate＋`benches` の workspace 構成（crate 分割の前提として本書冒頭の「crate 境界」節が参照する） | `ai-self-repair.md` | [crate-naming.md](design/crate-naming.md)（TASK-1.h1・#9） |
+| REPAIR-1 | 20 crate（`plugin-net` は予定・#4673）＋追補の `guest-init`＋`benches` の workspace 構成（crate 分割の前提として本書冒頭の「crate 境界」節が参照する） | `ai-self-repair.md` | [crate-naming.md](design/crate-naming.md)（TASK-1.h1・#9） |
 | CORE-4 | MVP のリソース制限は cgroups v2 単独対応とし、cgroups v1（hybrid 含む）・systemd cgroup driver には対応しない | `api-runtime-core.md` | [cgroups.md](design/cgroups.md)（TASK-34・#166） |
 | SEC-4 | seccomp・Landlock の拒否の配送: ERRNO の 40 件は USER_NOTIF で supervisor が記録して EPERM で応答、KILL_PROCESS の 3 件はカーネル監査と終了シグナル（補助）、Landlock はカーネル監査（未対応なら縮退を明示）。確実な層は fail-closed・カーネル監査頼みは警告して続行・厳格モードは opt-in | `security-isolation.md` | [audit-delivery.md](design/audit-delivery.md)（TASK-41 追補・#1835。2026-10-15 オーナー決定・#2018。実装は #2023〜#2028・#2004） |
 | REPAIR-4・REPAIR-1・PLUG-1 の計装アダプタの配置 | 各 crate の計装トレイトを core の `OpRecorder` へつなぐアダプタは、その操作を本番で呼び `OpRecorder` を持つ crate に置く。計装だけのために依存辺は足さない | `ai-self-repair.md`・`plugin-system.md` | 本書の下の「計装アダプタの配置」・[#1322 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/1322#issuecomment-6118815409)（2026-10-12 オーナー決定。#1860） |
@@ -340,7 +341,6 @@ core を参照しない crate（`io`・`net`・`oci`・`cri`・`platform-windows
 
 ## 設計ドラフト（採否未決）
 
-- rootful の CLI 経路のユーザー定義ネットワークの実行主体（NET-1・PLUG-1・SUP-14）: [network-wiring.md](design/network-wiring.md) D13（#1870。判断シートあり・オーナー承認待ち。判断は #3057。決まるまで rootful の bridge の結線〔#3069・#3074〕は着手しない）
 - `VolumeProvider` の core 側実装の担当 TASK と時期（CRI-7・PLUG-1・IO-7）: [volume-provider-implementation.md](design/volume-provider-implementation.md)（#2451。オーナー承認待ち。決まるまで core に実装は無い）
 - イメージストア root の検査の基準（OCI-7・SEC-1）: [image-store-root-trust.md](design/image-store-root-trust.md)（#2547。権限ビットと所有者の基準はオーナー承認待ち。決まるまで現行を保つ）
 - macOS の既定の状態ルート（OCI-5・SEC-4）: [macos-state-root.md](design/macos-state-root.md)（#2431・#4665。案 A 承認済み。macOS の `resolve(None)` は `FailedPrecondition` の恒久拒否で `--root` 必須）

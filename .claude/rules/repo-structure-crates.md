@@ -24,5 +24,5 @@ fandhe-container/
 │   ├── plugin/                    #   plugin 境界機構（UDS＋長さ接頭辞フレーム。fandhe-container-plugin。plugin 側の共通受信ループ `frame_loop` を含む。#3774・#3773。plugin-microvm が利用済み〔#3776〕。plugin-windows は #4672 で外れた。tests/support/json_lines_contract.rs は「1 行 1 JSON」の共有検査器で core・cli・io・plugin の試験が `#[path]` で取り込む。ERR-4・#3122）
 │   ├── cli/ / stack/              #   統一 CLI / 複数コンテナ定義（TOML スキーマ・起動順）
 │   ├── compose-convert/           #   compose.yaml → TOML 片方向変換ツール（fandhe-container-compose-convert）
-│   └── plugin-*/                  #   fandhe-container-plugin-cri / -macos / -windows / -microvm / -mcp
+│   └── plugin-*/                  #   fandhe-container-plugin-cri / -macos / -windows / -microvm / -mcp / -net（予定。#4673。crates/plugin-net/ はまだ無い）
 ```

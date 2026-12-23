@@ -2,7 +2,7 @@
 
 `crates/net` に実装済みの `--add-host`・`--dns`・host / none モード・ユーザー定義ネットワーク・DNS ヘルパーを、統一 CLI と supervisor の起動経路から呼べるようにするための結線を設計として確定する。呼び出し主体・順序・後始末・netns への参加方法・hosts / resolv.conf・プロセスをまたぐ状態・排他と期限を決め、残りの実装 issue を起票する。
 
-> **位置づけ**: 本書は #1870 の設計確定である。D1〜D12・D14〜D16 は main（opus）が確定した設計で、実装 issue の入力になる。**D13（rootful のユーザー定義ネットワークの実行主体）だけはオーナー承認待ち**で、決定扱いにしない（人間担当の判断 issue は #3207。判断シートを足した #3057 は PR #3186 で close 済み）。D13 に依存する実装は #3207 の判断が出るまで着手しない。判断シートは D13 節の末尾「D13 の承認事項（判断シート）」にある。
+> **位置づけ**: 本書は #1870 の設計確定である。D1〜D12・D14〜D16 は main（opus）が確定した設計で、実装 issue の入力になる。D13（rootful のユーザー定義ネットワークの実行主体）は 2026-11-13 にオーナーが承認した（#3207）。承認の内容は D13 節の末尾「D13 の承認事項（判断シート）」にある。
 
 - 対象ビヘイビア: NET-6・NET-12（関連: NET-1〜NET-5・NET-7・NET-9・NET-11・CLI-1・CORE-1・CORE-6・SEC-1・SEC-4・SEC-5・SUP-12・SUP-14・PLUG-1・PLUG-12・REPAIR-2〜REPAIR-5・ERR-1）
 - タスク: TASK-185・TASK-143 の追補（MS-6・MS-8）
@@ -21,7 +21,7 @@
 ## 現状（main `cd1eab83`）
 
 - `crates/net` には `--add-host`・`--dns` の検証と反映、host / none モード、bridge ネットワーク（作成・接続・公開・削除）、DNS ヘルパーが実装済み。製品コードから呼んでいるのは plugin-cri の `netsetup` だけで、本番には注入されていない。CLI と supervisor の起動経路からは届かない
-- 本番の CLI 経路は rootless（`RootlessSingleId` / `RootlessSubordinateIds`）。uid 0 の `start` は `PERMISSION_DENIED` で恒久拒否（#2241 の D1 A・#4709）。uid 0 の network 系の `create` は D13 の判断待ちのため `UNIMPLEMENTED` のまま（#4709 の対象外）
+- 本番の CLI 経路は rootless（`RootlessSingleId` / `RootlessSubordinateIds`）。uid 0 の `start` は `PERMISSION_DENIED` で恒久拒否（#2241 の D1 A・#4709）。uid 0 の network 系の `create` は D13 の実装（#3074 など）がまだ無いため `UNIMPLEMENTED` のまま（#4709 の対象外）
 - 特権ランチャー（SUP-14）を CLI の隣に置いた rootful のインストールでは、supervisor が `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` を ambient で持つ。コンテナは引き続き user namespace の中で動く
 - core の start は config の network namespace を `Unimplemented` で拒否し、指定が無ければホストの netns を共有する。CRI の bundle は `POD` / `CONTAINER` で `{"type":"network"}` を出し、`NODE` では出さない
 - そのため人間担当の実機実測 #349（TASK-186・NET-12）と #319（TASK-140・NET-2〜NET-4）を製品の経路で確かめられない
@@ -72,7 +72,7 @@
 | 再検証・hosts / resolv.conf への書き込み・host / none の照合 | supervisor の start | net（**`supervisor` → `net` を新設**） |
 | netns の作成（none）・参加（rootful bridge） | core の launch（supervisor の同一プロセス内） | core 自身 |
 | pasta（rootless のユーザー定義名） | supervisor | net（#1936〜#1940） |
-| bridge・veth・nft・DNS ヘルパー（rootful） | `NetworkPlugin` の実装（plugin プロセス） | net（D13。置き場所は承認待ち） |
+| bridge・veth・nft・DNS ヘルパー（rootful） | `NetworkPlugin` の実装（plugin プロセス） | net（D13。置き場所は新 crate `fandhe-container-plugin-net`〔予定・#4673〕） |
 
 - **決定**: `supervisor` → `net` は feature を切らない通常の依存にする。net は workspace 内の依存を持たず 3 OS でコンパイルでき（Linux 専用部分は net 側の cfg で閉じている）、循環しない。依存辺を足したときの supervisor の release バイナリのサイズ差分を記録する（CORE-7・SUP-2）。#3065 の PR #3194 では記録が漏れたため、#3212 で記録した（下記「計測（#3212）」）。`core` → `net` は足さない。core は netns を用意するだけ（2026-10-15）で、`lo` の up は D6 で core が自前で行う。
 - **却下した案**: supervisor に feature `network` を切る（cfg の組み合わせが増え、`check-standalone-clippy` の行列が増える）。`core` → `net`（core の rlib に netlink / nft の codec が入り、PLUG-4 の不変性判定の対象も広がる）。
@@ -260,38 +260,38 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   - パスが置き場の配下で `..` を含まないこと
   - user namespace を作る前に `setns` する（init user namespace での `CAP_SYS_ADMIN` は特権ランチャー経由の supervisor から引き継ぐ）。拒否と受理は監査に残す（SEC-4）
 - fd の受け渡し（SCM_RIGHTS）は採らない。#460 で未決だった方式をここで決める。**理由**: plugin 境界のフレームを広げる必要があり、パスと (dev, ino) の照合で TOCTOU を閉じられる。
-- CRI の pod の join（#2872。user・ipc・net の組）とは別の入口で、init user namespace 所有の net は #2872 では従来どおり `Unimplemented`。実装は #3069（D13 の承認が前提）。
+- CRI の pod の join（#2872。user・ipc・net の組）とは別の入口で、init user namespace 所有の net は #2872 では従来どおり `Unimplemented`。実装は #3069。
 - **実装（#3069）**: 入口は `LaunchOptions::with_netns_join(NetnsJoinTarget)`（`LaunchNetworkMode::JoinPinned` と対）。start が `PinnedNetnsJoin::pin` で置き場の fd 起点に pin を 1 回だけ開いて固定し（`crates/core/src/oci_runtime/namespace_join/pinned_net.rs`）、中間プロセス I が user namespace の作成前に `exec::join_pinned_netns` で `setns` する。所有者が init であることは nsfs の固定 inode（`PROC_USER_INIT_INO`）と dev で判定する。受理と拒否は層 `netns_join`（`NetnsJoinOutcome` 8 種。relay の TAG `0x88`）で監査に残す。供給側（`NetnsStatus` への pin パス・(dev, ino) の追加と supervisor の `with_netns_join` の呼び出し）は #3074・#4724 の範囲。
 
-### D13 rootful のユーザー定義ネットワークの実行主体（オーナー承認待ち）
+### D13 rootful のユーザー定義ネットワークの実行主体
 
-**決定扱いにしない。推奨と案を並べ、判断は #3207（人間担当。判断シートは #3057）で行う。**
+**決定（2026-11-13 オーナー承認。#3207）**: 実装は新 crate `fandhe-container-plugin-net`（bin）に置き、カーネル資源は最初の attach で作って最後の detach で消す（下の流れ）。実装はまだ無い（「D13 の承認後の変更の記録」を参照）。
 
 - 前提: CLI は特権を持たない。特権を持つのはランチャー経由の supervisor だけ。2026-10-15 の決定で、設定は `NetworkPlugin` の実装（plugin 側）が行う。
-- 推奨の流れ:
+- 流れ:
   1. `network create` は定義（D10）と subnet の予約だけ行う。subnet は pool `10.89.0.0/16` の /24 から、全体のロックの下で空きの先頭を取る
   2. 最初の attach で supervisor が `NetworkPlugin` の plugin を一回起動し（必要な capability だけを ambient に残す）、`create_network` を呼ぶ。続けて DNS ヘルパーを起動し、`create_netns`・`attach` を行う
   3. 最後の detach（コンテナの最終終了・stop）で `detach` を呼び、0 件なら `delete_network` を呼んでヘルパーを停止する
   4. CLI の `delete` は特権が無いので、supervisor が異常終了して残った記録を孤児として印を付けるだけにする。回収は次の特権操作（同じネットワークの start）が先頭で行う。`network rm` は孤児があれば拒否し、手動の手順（[network-reclaim-recovery.md](../setup/network-reclaim-recovery.md)）を示す
-- plugin プロセスの置き場所の案:
-  - (A) **推奨**: 新 crate `fandhe-container-plugin-net`（bin）を作り、plugin-cri の `NetsetupNetwork` などをこの crate の lib へ移して plugin-cri と共有する。crate の追加なので [crate-naming.md](crate-naming.md) の改定とオーナー承認が要る
+- plugin プロセスの置き場所（(A) を採用。(B)・(C) は不採用）:
+  - (A) **採用**: 新 crate `fandhe-container-plugin-net`（bin）を作り、plugin-cri の `NetsetupNetwork` などをこの crate の lib へ移して plugin-cri と共有する。crate の追加と [crate-naming.md](crate-naming.md) の改定も承認済み
   - (B) plugin-cri のバイナリに `NetworkPlugin` の RPC を足す（CRI と CLI の結合が増える）
   - (C) supervisor の中で net を直接呼ぶ（2026-10-15 の決定に反する）
-- 関連する承認待ち: RootfulHostRoot（#2241）。plugin の起動の配線は #1869 で設計し 2026-11-13 に #2232 で承認され（W1〜W10 実装済み）、[plugin-backend-wiring.md](plugin-backend-wiring.md) の設計案に従う。
-- spec 側への確認事項: 作成・削除を最初の attach / 最後の detach へ遅らせると、NET-4 の「ネットワーク作成・削除」の時間の意味が変わる。
+- 関連: RootfulHostRoot（#2241）は 2026-11-13 に D1 A で恒久拒否と決定した。D13 の前提は変わらない（D13-4）。plugin の起動の配線は #1869 で設計し 2026-11-13 に #2232 で承認され（W1〜W10 実装済み）、[plugin-backend-wiring.md](plugin-backend-wiring.md) の設計案に従う。
+- spec 側の課題（オーナーが持ち込む）: 作成・削除を最初の attach / 最後の detach へ遅らせると、NET-4 の「ネットワーク作成・削除」の時間の意味が変わる（D13-3）。
 
 #### D13 の承認事項（判断シート）
 
-すべて未決である（2026-10-27 時点）。窓口は #3207（#3057 は判断シートを足した PR #3186 で close 済み）。返答は「D13-1: A / D13-2: 推奨どおり / D13-3: (a)、spec へ持ち込む / D13-4: 推奨どおり」の形で受ける。回答を受けたら #3207 にコメントで記録して（#3057 にも参照を残し）close し、下の棚卸しに沿って設計文書を更新する。
+2026-11-13 にオーナーが推奨一式を承認した（記録は #3207）。選択肢・推奨・影響の列は、判断した時点の記述のまま残す。
 
 | 番号 | 判断事項 | 選択肢 | 推奨 | 影響 | 判断 |
 | ---- | -------- | ------ | ---- | ---- | ---- |
-| D13-1 | rootful の `NetworkPlugin` 実装（plugin プロセス）の置き場所 | (A) 新 crate `fandhe-container-plugin-net`（bin） / (B) plugin-cri のバイナリに `NetworkPlugin` の RPC を足す / (C) supervisor の中で net を直接呼ぶ | (A) | 下の補足を参照 | 未決 |
-| D13-2 | カーネル資源（bridge・nft のテーブル・DNS ヘルパー）を作る・消す時点 | (i) 遅延: `network create` は定義と subnet の予約だけ。最初の attach で `create_network`、最後の detach で `delete_network` / (ii) 即時: `network create` の時点で作る | (i) | (i) は特権を持たない CLI の前提を崩さない。NET-4 の「作成・削除」の時間の意味が変わる（D13-3）。(ii) は CLI の `network create/rm` にも特権の経路（ランチャー経由の一時プロセス）が要り、SUP-14 の特権の面が広がる | 未決 |
-| D13-3 | D13-2 が (i) のときの NET-4 の計測区間（spec リポ側の事項。本リポでは決めない） | (a) plugin の `create_network` / `delete_network` の RPC 単体を「作成・削除」とする / (b) 最初の attach（作成と接続）・最後の detach（切り離しと削除）をまとめて計測する / (c) CLI の `network create/rm` を計測する | (a)（PoC-15 の計測区間に最も近い。(b) は補助の値として残す） | NET-4 の期待値の読み方と #319 条件 2〜4 の計測手順が決まる。(c) は記録だけの時間のため Docker との比較に意味が無い。spec の文言を改めるかはオーナーが spec リポで判断する | 未決（spec 側） |
-| D13-4 | #2241（RootfulHostRoot）と合わせて判断する必要があるか | 独立に判断する / #2241 の回答を待つ | 独立に判断する | D13 の rootful は、ランチャー経由で ambient capability を持つ非 root の supervisor が、user namespace の中のコンテナのために init user namespace 所有の netns を用意する構成（[privilege-separation.md](privilege-separation.md)）。#2241 は uid 0 のまま user namespace を作らない権限モデルの採否で、どの答えでも D13 の前提は崩れない。D13-1 の推奨は #2241 の結論に依存しない | 未決 |
+| D13-1 | rootful の `NetworkPlugin` 実装（plugin プロセス）の置き場所 | (A) 新 crate `fandhe-container-plugin-net`（bin） / (B) plugin-cri のバイナリに `NetworkPlugin` の RPC を足す / (C) supervisor の中で net を直接呼ぶ | (A) | 下の補足を参照 | 2026-11-13 承認: (A)。crate の追加と `crate-naming.md` の改定を含む |
+| D13-2 | カーネル資源（bridge・nft のテーブル・DNS ヘルパー）を作る・消す時点 | (i) 遅延: `network create` は定義と subnet の予約だけ。最初の attach で `create_network`、最後の detach で `delete_network` / (ii) 即時: `network create` の時点で作る | (i) | (i) は特権を持たない CLI の前提を崩さない。NET-4 の「作成・削除」の時間の意味が変わる（D13-3）。(ii) は CLI の `network create/rm` にも特権の経路（ランチャー経由の一時プロセス）が要り、SUP-14 の特権の面が広がる | 2026-11-13 承認: (i) |
+| D13-3 | D13-2 が (i) のときの NET-4 の計測区間（spec リポ側の事項。本リポでは決めない） | (a) plugin の `create_network` / `delete_network` の RPC 単体を「作成・削除」とする / (b) 最初の attach（作成と接続）・最後の detach（切り離しと削除）をまとめて計測する / (c) CLI の `network create/rm` を計測する | (a)（PoC-15 の計測区間に最も近い。(b) は補助の値として残す） | NET-4 の期待値の読み方と #319 条件 2〜4 の計測手順が決まる。(c) は記録だけの時間のため Docker との比較に意味が無い。spec の文言を改めるかはオーナーが spec リポで判断する | 2026-11-13 承認: (a)。(b) は補助の値として残す。文言は spec 側の課題（オーナーが持ち込む） |
+| D13-4 | #2241（RootfulHostRoot）と合わせて判断する必要があるか | 独立に判断する / #2241 の回答を待つ | 独立に判断する | D13 の rootful は、ランチャー経由で ambient capability を持つ非 root の supervisor が、user namespace の中のコンテナのために init user namespace 所有の netns を用意する構成（[privilege-separation.md](privilege-separation.md)）。#2241 は uid 0 のまま user namespace を作らない権限モデルの採否で、どの答えでも D13 の前提は崩れない。D13-1 の推奨は #2241 の結論に依存しない | 2026-11-13 承認: 独立に判断する（#2241 は同日に D1 A で恒久拒否と決定） |
 
-D13-1 の補足（選択肢ごとの影響）:
+D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 
 - (A) 新 crate `fandhe-container-plugin-net`
   - [crate-naming.md](crate-naming.md) の確定一覧への追加（plugin 系 6 個目）とオーナー承認が要る。PLUG-11 の発見はバイナリ名 `fandhe-container-plugin-*` で行うので、命名規約に合う
@@ -300,18 +300,19 @@ D13-1 の補足（選択肢ごとの影響）:
   - PLUG-4 の判定（core の rlib の sha256）では core が変わらない
 - (B) plugin-cri に RPC を足す: crate は増えない。一方で CRI（kubelet 向け）と CLI 経路が 1 つのバイナリを共有し、plugin-cri の更新と信頼性検証の単位に CLI の rootful 経路が巻き込まれる（REPAIR-1）。plugin-cri の常駐起動と、CLI 経路の一時起動を両立させる設計が別に要る
 - (C) supervisor から net を直接呼ぶ: 2026-10-15 のオーナー決定（rootful のネットワーク設定は plugin 側）に反する。選ぶならその決定の変更が先に要り、D5 の表と crate-naming.md の net 行も改める
-- どの案でも変わらないもの: D14 の `net-helpers` cgroup・`CLONE_INTO_CGROUP` での起動、init user namespace 所有の netns への参加（D12）は承認まで実装しない
+- どの案でも変わらないもの: D14 の `net-helpers` cgroup・`CLONE_INTO_CGROUP` での起動、init user namespace 所有の netns への参加（D12）は承認まで実装しないとした（承認済み。D12 の参加は #3069 で実装済み、`net-helpers` は #3074 で実装する）
 
-#### D13 の決定後の変更の棚卸し
+#### D13 の承認後の変更の記録
 
-本節の時点では何も変えていない。D13-1 の回答ごとに触れる箇所は次のとおり。
+(A) の承認（2026-11-13）を受けて、設計文書の更新は #4694 で行った（PLUG-1・NET-1・SUP-14）。実装は次の issue で進める。
 
-| 区分 | (A) のとき | (B) のとき | 共通 |
-| ---- | ---------- | ---------- | ---- |
-| 設計文書 | `crate-naming.md` の確定一覧・plugin 系の数・決定の追記、本書 D5 の表の「置き場所は承認待ち」と D13 の「承認待ち」の解除、冒頭の位置づけ注記 | 本書の D5・D13、[plugin-backend-wiring.md](plugin-backend-wiring.md) の plugin-cri の役割 | `docs/architecture.md` の設計ドラフト行を確定済み設計判断の表へ移す。crate を足すときは `CLAUDE.md` のリポジトリ構造も更新する |
-| 実装 issue | 新 crate の雛形と netsetup の移設の issue を親 #3056 の配下に起票する（承認後） | plugin-cri への RPC 追加の issue | #3069・#3074・#3075 の依存欄から #3057 を外す。#3074 の本文に選んだ置き場所を書く |
-| 試験 | 新 crate の既定のテスト集合で、`create_network` / `attach` / `detach` / `delete_network` の順序と参照カウント（0→1・1→0）を具体値で照合する | plugin-cri 側で同じ照合 | 実機前提（`CAP_NET_ADMIN`・init user namespace の netns）の試験は `#[ignore]` で分離し、`AGENTS.md`「実機前提テスト」に実行方法を書く（#3074・#3069 で行う） |
-| spec 側 | — | — | D13-3 の回答に応じた NET-4 の文言の見直し（spec リポ側の課題。本リポからは編集しない） |
+| 区分 | 内容 | 状態・追跡 |
+| ---- | ---- | ---------- |
+| 設計文書 | `crate-naming.md`（確定一覧 #21・plugin 系 6・決定 8）、本書の位置づけ・D5・D13、`docs/architecture.md`（確定済み設計判断の表へ移動）、リポジトリ構造（`.claude/rules/repo-structure-crates.md` に予定として記載）、Conventional Commits の scope（`net` に含める） | 実施済み（#4694） |
+| 実装 | 新 crate の雛形、`reclaim_store` の移設、`NetsetupNetwork`・`LinuxNetsetup` の移設、試験の置き場所、RPC の受け口、配置手順 | 未実装（#4673・#4681・#4682・#4685・#4724・#4696） |
+| 結線 | supervisor からの plugin の起動と attach / detach | 未実装（#3074） |
+| 試験 | 新 crate の既定のテスト集合で、`create_network` / `attach` / `detach` / `delete_network` の順序と参照カウント（0→1・1→0）を具体値で照合する。実機前提（`CAP_NET_ADMIN`・init user namespace の netns）の試験は `#[ignore]` で分離し、`AGENTS.md`「実機前提テスト」に実行方法を書く | 実装の各 issue で行う |
+| spec 側 | NET-4 の「作成・削除」の計測区間の文言（D13-3 (a)） | spec 側の課題（オーナーが持ち込む。本リポからは編集しない） |
 
 ### D14 失敗時のロールバック・stop / delete の後始末
 
@@ -389,7 +390,7 @@ pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完�
 | `network create/rm/ls` | cli | #319 条件 4 | #3066 |
 | 静的 IPAM の永続化 | `crates/net/src/network/ipam.rs` | #349 条件 2、#319 条件 2〜4 | #3067 |
 | 公開ハンドルの復元 | `crates/net/src/network/recorded.rs`・`unpublish.rs`・`network_store/member.rs` | なし（NET-3 の残余。実装済み） | #3068・#3343 |
-| rootful の実行主体（承認） | — | #349 条件 1（rootful）・2、#319 条件 2〜4 | #3207（判断シートは #3057〔close 済み〕） |
+| rootful の実行主体（承認） | — | #349 条件 1（rootful）・2、#319 条件 2〜4 | #3207（2026-11-13 承認。判断シートは #3057） |
 | init user namespace 所有の netns への参加 | `crates/core/src/oci_runtime/namespace_join/pinned_net.rs` | 同上 | #3069 |
 | plugin の起動と attach / detach の結線 | supervisor | 同上 | #3074 |
 | DNS の参照カウントと切り離し | `crates/net/src/dns_helper/refcount.rs`・`dns_helper.rs` | #349 条件 2 | #3070 |
@@ -415,7 +416,7 @@ pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完�
 | #349 条件 3 | #1871・#1872・#1873・#3065 |
 | #349 条件 4 | #1871（拒否）、#1873・#3064（loopback の反映） |
 | #349 条件 5 | #1871 |
-| #319 条件 2〜4 | #3059・#3066・#3067・#3057・#3069・#3074・#3062（条件 4 の作成・削除の意味は D13 の確認事項） |
+| #319 条件 2〜4 | #3059・#3066・#3067・#3057・#3069・#3074・#3062（条件 4 の作成・削除の意味は D13-3 (a)） |
 
 ## 実装 issue
 
@@ -429,7 +430,7 @@ pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完�
 | #3065 | supervisor: 起動オプション文書の kind 追加と net での再検証（D4・D5） | runtime-builder | #3058 | 実装済み（PR #3194） |
 | #3059 | net: ネットワーク定義の状態ストア（D10） | net-builder | なし | 実装済み（PR #3188） |
 | #3067 | net: メンバー記録・IPAM の再構成・`realized`（D11） | net-builder | #3059 | 実装済み（記録と合成。残った意図記録のカーネル照合・実体の無い意図記録の掃除は #3346 で実装済み。下の注） |
-| #3066 | cli: `network create/rm/ls`（D10） | cli-stack-builder | #3059 | 実装済み（rootful の create は D13 待ちで `UNIMPLEMENTED`） |
+| #3066 | cli: `network create/rm/ls`（D10） | cli-stack-builder | #3059 | 実装済み（rootful の create は D13 の実装がまだ無く `UNIMPLEMENTED`） |
 | #3529 | cli: pasta 構成のコンテナが参照するネットワークの `network rm` を拒否（D10・FCOPT1 の走査） | cli-stack-builder | #3066・#3329 | 実装済み |
 | #3550 | cli: create の定義照合から状態記録までの間の `network rm` を防ぐ（D10。create は共有ロック・rm は排他ロックの下で判定から削除まで） | cli-stack-builder | #3529 | 実装済み |
 | #3575 | cli: network 関連ロックの逆順経路の不在確認（取得箇所の棚卸し）と、start 2c から pasta 起動までの窓の判断（閉じている） | cli-stack-builder | #3550 | 実装済み |
@@ -439,7 +440,7 @@ pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完�
 | #3362 | net: 公開の記録から再起動後の `PortRegistry` を組み直す（D11。#3068 の残り） | net-builder | #3068・#3343 | 実装済み（`rebuild_port_registry_recorded`。supervisor / plugin-cri の起動処理からの呼び出しは #3074・#3075。下の注） |
 | #3433 | net: `PortRegistry` の組み直しの残余（受け口不明の保持・不完全の印のプロセス間伝播）を決める（D11。#3362 の残り） | net-builder | #3362 | 判断済み（dump に任せる・印は伝えず各プロセスが組み直す。挙動は変えず契約と試験で固定。下の注） |
 | #3477 | net: 組み直す前の `reserve` の拒否と不完全の印の共有（形式 v2）の採否を決めて記録する（#3433 の残り） | net-builder | #3433 | 判断済み（状態での拒否を opt-in の構築口で採る・型と既定は採らない・形式 v2 は却下を維持。下の注） |
-| #3057 | 人間担当: rootful の実行主体の判断シート（D13） | 人間 | なし | 判断シートあり（PR #3186）・判断は #3207 |
+| #3057 | 人間担当: rootful の実行主体の判断シート（D13） | 人間 | なし | 完了（判断シートは PR #3186。2026-11-13 に #3207 で承認） |
 | #3069 | core: init user namespace 所有の netns への参加（D12） | runtime-builder | #3057・#3058 | 実装済み |
 | #3074 | supervisor: rootful の plugin 起動と attach / detach の結線（D13・D14） | runtime-builder | #3057・#3059・#3067・#3069・#3065 | 未実装 |
 | #3070 | net: DNS ヘルパーの切り離し起動と停止（D11） | net-builder | #3059 | 実装済み（切り離し起動・記録・pidfd 経由の停止・起動窓の回収の判定。停止要求の UDS は #3071 で接続済み、`members/*` の件数による起動・停止の配線は #3067・#3074、回収の候補 pid を出す `net-helpers` の cgroup の列挙は #3074 が残る） |
@@ -451,7 +452,7 @@ pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完�
 | #3061 | net: attach で peer を `eth0` へリネーム（D11） | net-builder | なし | 実装済み（PR #3190） |
 | #3062 | net: attach 済みコンテナ単体の切り離し（D11） | net-builder | なし | 実装済み（PR #3192） |
 | #3063 | net: 公開前に `fandhe_net_*` の DNAT を dump して衝突検出（D11） | net-builder | なし | 実装済み（PR #3193。共有ロックと投入後の事後確認は #3191） |
-| #3191 | net: 公開の共有ロックと投入後の事後確認（D11。#3063 の残り） | net-builder | #3207・#3074 | 未実装（#3207 の判断と #3074 の結線待ち） |
+| #3191 | net: 公開の共有ロックと投入後の事後確認（D11。#3063 の残り） | net-builder | #3207・#3074 | 未実装（#3074 の結線待ち） |
 | #3075 | cri: netsetup の `CreatedNetwork`・IPAM の永続化 | oci-cri-builder | #3059・#3067・#3057 | 未実装 |
 
 Issue #3071 の実装メモ: 制御 UDS は `crates/net/src/dns_helper/control.rs`（フレームは `control/frame.rs`、サーバーと送り手は `control/os.rs`）、名前の導出は `dns_helper/load.rs`。D11 の決定は変えず、次の細部を埋めた。(1) ヘルパーはネットワークのロックを **取らずに** `members/*` を読む。`attach_recorded_with` も `spawn_inner` も排他ロックを持ったまま ack / `READY` を待つため、ヘルパーが共有ロックを取ると 5 秒待って 2 秒の `Loaded` の期限（D15）を必ず超える。読むのは rename / link で原子的に公開された完全なファイルだけで、読み込みは排他ロックの保持者からの `Reload`（と起動時の初回）に限る。食い違えば前のレジストリを保ったまま `Error{code}` を返す（`Error` は D11 の語彙への追加で、ack の不在を時間切れや EOF に頼らず即座に失敗にするため）。(2) FCMEM1 にホスト名が無いため、登録名はメンバー ID（コンテナ ID）を RFC 1123 のホスト名規則に通したもの。`_` を含む ID などは登録せず件数だけを数え、正規化（小文字化）で同名になる ID は **どちらも登録しない**（名前の乗っ取りの防止）。コンテナ名を使う拡張は #3531 で対応（下の「Issue #3531 の実装メモ」）。(3) ヘルパーへは `--state-root`（絶対パス）と `--network` を切り離し起動の 2 段で渡し、ヘルパー自身が `NetworkStore::open` で開き直す。単独の `--listen`（試験専用）は NOTIMP のまま。(4) `dns.ctl` の削除は排他ロックを持つ側（停止・起動・回収・`network rm`）だけが行い、ヘルパー自身は消さない。(5) attach の成功の後で `Reload` を送り、ack が来なければ `RecordedError::DnsNotLoaded`（メンバー記録は消さず、値を返して呼び出し側が `detach_container_recorded` できる）。detach の後の `Reload` は送らない（古い名前は次の attach の `Reload` か 1→0 の停止で消える。attach から ack までの最大 2 秒は再利用されたアドレスを古い名前が指しうるが、attach はコンテナの起動より前に行う）。
@@ -461,7 +462,7 @@ Issue #3534 の追補（#3071 の事後監査）: 制御 UDS の認証・照合�
 Issue #3573 の判断メモ（#3551 の対象外の 2 点。NET-5・PLUG-12・SEC-4）:
 
 - **掃除経路の connect 前の lstat（採用）**: `remove_dns_control_socket_if_no_listener` は connect の前に `dns.ctl` を lstat し、種別（socket）と所有者（実効 uid）だけを検査する。`connect(2)` は最後の要素の symlink をたどるため、検査が無いと symlink 先の無関係な socket へつなぎ、紛らわしい `dns_control_cleanup_*` の監査行を残しうる。無ければ connect せず `false`、socket でなければ `FailedPrecondition`、他人所有なら `PermissionDenied`（`remove_dns_control_socket` と同じ固定文言・述語を共有）。**権限 0600・nlink は見ない**: `bind_control` は bind の後で 0600 に直すので、その間にヘルパーが死ぬと umask 由来の権限の残骸が残り、送り手と同じ検査では消せず `spawn_inner` が失敗し続けるため。事前の拒否は監査しない（送り手側の `check_control_socket` の失敗と同じ。0700 の自分のディレクトリに置けるのは同 uid か root だけで、別 uid からの接続の痕跡ではない）。残余: lstat から connect までの差し替え（TOCTOU）は同じ uid か root に限られ脅威モデルの外で、削除の直前に再検査する。`O_PATH` 経由の connect は新しい `sys` ラッパーに見合わないため採らない。
-- **監査の core への中継（しない）**: 制御 UDS の 7 語彙（ヘルパー側 2・送り手側 3・掃除経路 2）は core の `@audit.log` へ中継しない。#3552 のコメント（2026-11-09）のオーナー判断の案 A による。理由は、SEC-4 の 3 レイヤーは seccomp・Landlock・マウント検証 / API で制御 UDS の認証失敗は PLUG-12 系の痕跡であること、DNS ヘルパーは rootful の bridge 専用で実行主体 D13 が承認待ちのため本番経路が無いこと、ヘルパーは切り離された常駐プロセスで `dns.audit` に残ること、net が core に依存しない設計（依存方向）。中継しないので `control_relay` の層の列挙（`AuditLayer`）への対応づけは当てはまらず、層も足さない。再評価条件: D13 が承認され bridge が本番に入ったとき、net に監査 sink のトレイトを置き呼び出し側が core の `FileAuditSink` へ写す案 C を検討する。
+- **監査の core への中継（しない）**: 制御 UDS の 7 語彙（ヘルパー側 2・送り手側 3・掃除経路 2）は core の `@audit.log` へ中継しない。#3552 のコメント（2026-11-09）のオーナー判断の案 A による。理由は、SEC-4 の 3 レイヤーは seccomp・Landlock・マウント検証 / API で制御 UDS の認証失敗は PLUG-12 系の痕跡であること、DNS ヘルパーは rootful の bridge 専用で実行主体 D13 の実装（#3074）がまだ無く本番経路が無いこと、ヘルパーは切り離された常駐プロセスで `dns.audit` に残ること、net が core に依存しない設計（依存方向）。中継しないので `control_relay` の層の列挙（`AuditLayer`）への対応づけは当てはまらず、層も足さない。再評価条件: rootful の bridge（D13）が本番に入ったとき、net に監査 sink のトレイトを置き呼び出し側が core の `FileAuditSink` へ写す案 C を検討する。
 
 Issue #3072 の実装メモ: 上流の組み立ては `crates/net/src/dns_helper/load.rs` の `upstreams_from_members`、差し替えは `DnsUpstreamMap::replace_all`（`upstream.rs`）、結線は `control/os.rs` の `load_into`。(1) `Reload` のたびに名前と上流を **両方作り、件数の上限を検査してから** 差し替える。食い違い・上限超過では両方とも前の状態を保つ。(2) 上流の検証は `DnsUpstreamMap::set` と同じ `validated_list`（件数 1〜3・`UpstreamServer::new` の拒否・gateway の拒否）を共有する。記録は untrusted として扱い、無効なメンバーだけを飛ばして件数を数える。(3) gateway は D11 の「`realized` にある」ではなく、ヘルパーの `--listen` の IPv4（製品では gateway:53）を使う（ロックを取らない読み口 `NetworkDir` に `realized` の読みが無く、読み口を増やさないため）。(4) 同じ IPv4 のメンバーが複数あればどれも登録しない（名前の衝突と同じ fail-closed）。**残余（要判断）**: `ForwardingHandler::new` は `SourceVerified`（bridge の nft による ether saddr と IPv4 saddr の対応固定・ARP 詐称の防止）を要求するが、製品に証明を作る実装が無く D11 も触れていない。迂回して転送を有効にすると他コンテナの上流を詐称で使えるため、製品の待受は `RegistryHandler`（転送しない）のままにした。有効化には、attach で送信元の対応を固定するルールを入れて照合し証明を返す実装（新しいセキュリティ機能・オーナー承認待ち・追跡 issue は #3523）が要る。create 時の上流検証（D2）と supervisor・plugin-cri からの配線は #3074・#3075。
 
@@ -507,18 +508,18 @@ Issue #3477 の実装メモ（判断。#3433 の残り 2 案の採否）:
 - アクセス制御: 状態ストアと生成ファイルは 0700 / 0600（hosts / resolv.conf は 0644）・所有者 euid・fd 起点・`O_NOFOLLOW`・nlink 1。DNS の制御 UDS は 0600 で `SO_PEERCRED` が別 uid なら切断する（PLUG-12）。host モードは明示した場合だけ使い、ログに残す
 - 不安全な設計の防止: 件数・長さは確保の前に検証する。ロック・ack・RPC・照合はすべて期限つき（REPAIR-5）。失敗時は逆順に巻き戻す。既定は `none`（閉じた側）。指定の衝突は `InvalidArgument`
 - 完全性: netns への参加はパスを 1 回だけ開いて fd に固定し、nsfs・種別・(dev, ino)・所有 user namespace・配下性を照合する（SEC-1）。pid の再利用は、pidfd を先に取得してから開始時刻と boot id を照合し、待機と強制停止をその pidfd に対して行うことで除く。公開の rule handle はテーブル handle と照合し、古い handle で他者のルールを消さない
-- コンテナ分離: bind mount の先は rootfs の fd から辿り、symlink・`..`・外への脱出を拒否する。init user namespace 所有の netns への参加は承認（#3207）まで実装しない。コンテナ内の root は init user namespace 所有の netns に対して `CAP_NET_ADMIN` を持たない
+- コンテナ分離: bind mount の先は rootfs の fd から辿り、symlink・`..`・外への脱出を拒否する。init user namespace 所有の netns への参加は所有者と (dev, ino) を照合してから行う（D12・#3069）。コンテナ内の root は init user namespace 所有の netns に対して `CAP_NET_ADMIN` を持たない
 - 依存: 新規依存なし。serde / toml を supervisor へ足さない。`lo` の up の ioctl は core の `sys` の事前承認の範囲で、PR 記録の条件は #3064 の受け入れ条件に入れた
 
 ## spec 側への報告事項（本リポで決めない）
 
 - CLI のポート公開フラグ（`-p` / `--publish`）が CLI-1・NET-6 に無い。pasta（NET-9）と rootful のどちらでも入口が要る
-- `network create` のオプション（subnet 等）が spec に無い。本設計では持たず、subnet は pool から自動で予約する（D13 の推奨）
+- `network create` のオプション（subnet 等）が spec に無い。本設計では持たず、subnet は pool から自動で予約する（D13）
 - rootless で `--network <名前>` に事前の `network create` を要するか。本設計は「要る」と読む（NET-6 の入口の定義から）。確認を求める
-- rootful で作成・削除を最初の attach / 最後の detach に遅らせると、NET-4 の作成・削除時間の意味が変わる（D13 と #3207 で判断する）。判断シートの D13-3 を参照
+- rootful で作成・削除を最初の attach / 最後の detach に遅らせると、NET-4 の作成・削除時間の意味が変わる。計測区間は RPC 単体とする（D13-3 (a)。2026-11-13 承認）。文言は spec 側の課題（オーナーが持ち込む）
 
 ## 残余・見直し条件
 
 - /etc/hosts・/etc/resolv.conf の先が symlink の場合は解決しない（D9・#3210）。次のいずれかが起きたら見直す: (1) オーナーが解決先の親ディレクトリの作成（runc の securejoin + MkdirAll と同等）を認めた、(2) rootful bridge の resolv.conf（D13・#3074）で `--dns` の有無に関わらず resolv.conf を作るようになり、この拒否に当たる場面が増えた、(3) 実イメージの調査で、rootfs 内の既存の通常ファイルを指す symlink の resolv.conf が多いと分かった
 - #1935（pasta の設計。[rootless-network.md](rootless-network.md) 12 章）は予約名と名前の照合を変えなかった。D1・D10 の見直しは不要。今後変わったら見直す
-- #3207 の判断が出たら D13 を確定し、本書の位置づけの注記と `docs/architecture.md` の設計ドラフトの行を更新する
+- D13 の実装（#4673・#4681・#4682・#4724・#3074）が入ったら、D13 節の「まだ無い」の記述と D5 の表の「予定」を更新する

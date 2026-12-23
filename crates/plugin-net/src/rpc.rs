@@ -3,8 +3,8 @@
 //! `frame_loop::serve_typed_until` が復号した [`NetworkRequest`] を core の要求型へ写し、[`NetworkPlugin`] の実装
 //! を呼んで応答へ写す。実装へ渡す操作は create_network・delete_network、自分で応えるのは ping。
 //!
-//! - 未実装（REPAIR-3）: attach・detach は実装を呼ばずに `UNIMPLEMENTED` を返す（#4724）。本 crate の bin は雛形で、
-//!   本ハンドラをまだ使っていない。接続・受信ループと計測の書き出しは bin の入口と一緒に足す（#4723 の残り）
+//! - 未実装（REPAIR-3）: attach・detach は実装を呼ばずに `UNIMPLEMENTED` を返す（#4724）。本番の bin が渡す実装は、
+//!   create_network・delete_network にも `UNIMPLEMENTED` を返す（`main.rs`。D11 の記録つき経路へのつなぎ込みは #4723・#3074）
 //! - 実装を渡す側の前提: create の成功を返す前に所有情報を永続化する。本ハンドラは後始末をしないため、メモリだけに
 //!   状態を持つ実装（`NetsetupNetwork` の単体）を渡すと、プロセスの終了で bridge・nft テーブルの所有情報を失う
 //! - 計測（REPAIR-4）: 復号できた全要求（ping と断った要求を含む）を、渡された [`OpRecorder`] に `net.rpc.<操作名>` で数える。

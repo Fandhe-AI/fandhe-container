@@ -10,16 +10,20 @@ mod reap;
 use std::process::Command;
 use std::time::Duration;
 
+use fandhe_container_plugin::PLUGIN_SOCKET_ENV;
+
 /// bin 名が違うと、この環境変数が無くコンパイルが失敗する。
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-net");
 const DEADLINE: Duration = Duration::from_secs(10);
 
 const NON_LINUX: &str = "network plugin is only supported on Linux";
 
-/// 起動して（終了コード, stdout, stderr）を返す。待機は期限つき（REPAIR-5）。
+/// socket の環境変数なしで起動して（終了コード, stdout, stderr）を返す。待機は期限つき（REPAIR-5）。
 fn run(args: &[&str]) -> (Option<i32>, String, String) {
-    let out = reap::output_within(Command::new(BIN).args(args), DEADLINE)
-        .unwrap_or_else(|e| panic!("plugin binary: {e}"));
+    let mut cmd = Command::new(BIN);
+    cmd.args(args).env_remove(PLUGIN_SOCKET_ENV);
+    let out =
+        reap::output_within(&mut cmd, DEADLINE).unwrap_or_else(|e| panic!("plugin binary: {e}"));
     (
         out.status.code(),
         String::from_utf8(out.stdout).expect("stdout is UTF-8"),
@@ -56,15 +60,15 @@ fn plug11_bin_name_and_license_match_manifest() {
     assert_eq!(env!("CARGO_PKG_LICENSE"), "Apache-2.0");
 }
 
-/// 引数なしの起動は成功を装わず、`UNIMPLEMENTED` の 1 行だけを出して終了コード 1 で終える（REPAIR-3）。
+/// 引数も socket の環境変数も無い起動。Linux は `INVALID_ARGUMENT`・終了コード 2、ほかは `UNIMPLEMENTED`・1（REPAIR-3）。
 #[test]
-fn net1_start_without_args_is_unimplemented() {
-    let message = if cfg!(target_os = "linux") {
-        "network plugin is not implemented yet"
+fn net1_start_without_socket_is_rejected() {
+    let (exit, code, message) = if cfg!(target_os = "linux") {
+        (2, "INVALID_ARGUMENT", "socket path is not set")
     } else {
-        NON_LINUX
+        (1, "UNIMPLEMENTED", NON_LINUX)
     };
-    assert_start_failure(&[], 1, "UNIMPLEMENTED", message);
+    assert_start_failure(&[], exit, code, message);
 }
 
 /// Linux は引数を拒否し、値を出力しない。Linux 以外は引数を見ずに `UNIMPLEMENTED` で終える。

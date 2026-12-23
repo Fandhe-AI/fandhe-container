@@ -21,6 +21,10 @@ pub const MEDIA_TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 pub enum Entry<'a> {
     /// 通常ファイル（パス・内容）。`.wh.<name>` の名前で whiteout になる。
     File(&'a str, &'a [u8]),
+    /// 実行ビットつき（0755）の通常ファイル（パス・内容）。
+    // 組むのはコンテナを start する `local_image_gc` だけ。
+    #[allow(dead_code)]
+    Exec(&'a str, &'a [u8]),
     /// ディレクトリ（パス）。
     // Dir を作るのは Linux 専用の `three_layer_tars` だけ（macOS 向けの lib test では未構築になる）。
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -57,8 +61,13 @@ pub fn tar_of(entries: &[Entry<'_>]) -> Vec<u8> {
     let mut out = Vec::new();
     for e in entries {
         match e {
-            Entry::File(name, data) => {
-                out.extend_from_slice(&header(name, data.len() as u64, b'0', 0o644));
+            Entry::File(name, data) | Entry::Exec(name, data) => {
+                let mode = if matches!(e, Entry::Exec(..)) {
+                    0o755
+                } else {
+                    0o644
+                };
+                out.extend_from_slice(&header(name, data.len() as u64, b'0', mode));
                 out.extend_from_slice(data);
                 out.resize(out.len().div_ceil(512) * 512, 0);
             }
@@ -117,7 +126,8 @@ pub fn seed_image(
         let mut w = session.open_staged_blob(digest).expect("writer");
         w.write_all(bytes).expect("write");
         w.commit().expect("commit");
-        session.verify_staged_blob(digest, 1 << 24).expect("verify");
+        // 試験バイナリ（debug で約 30 MB）を載せるレイヤーが収まる上限。
+        session.verify_staged_blob(digest, 1 << 28).expect("verify");
     };
     stage(&config_digest, &config);
     let layers: Vec<Digest> = tars.iter().map(|t| Digest::sha256_of(t)).collect();

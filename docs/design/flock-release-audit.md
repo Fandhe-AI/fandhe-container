@@ -38,7 +38,7 @@
 | net `add_host_dns/hosts_file.rs` | hosts のロック | (a)（`ExplicitUnlockFile`） | あり | 期限つき（`Timeout`） | 修正済み（#4514。`oci5_repair5_4514_hosts_lock_releases_despite_duplicate_fd`） |
 | cri `shim_v2/bootstrap.rs` | `IdLock`・ops.log・daemon log のロック | (a)（#4515 で `ExplicitUnlockFile`） | あり（daemon の spawn・監査 relay の fork） | 期限つき | 修正済み（#4515。`oci5_repair5_4515_id_lock_*`・`_ops_log_lock_*`・`_daemon_log_lock_*`） |
 | cri `runtime_service/record_store/file.rs` | 記録ストアの `.lock` | (a)（#4515 で `ExplicitUnlockFile`） | あり | 期限つき（`LockTimeout`） | 修正済み（#4515。`oci5_repair5_4515_record_store_lock_*`） |
-| plugin-cri `netsetup/reclaim_store.rs` | 回収待ち記録の `.lock` | (a)（`ExplicitUnlockFile`） | あり | 期限つき | 修正済み（#4516。`net1_repair5_4516_reclaim_store_lock_drop_releases_despite_duplicate_fd`） |
+| plugin-net `netsetup/reclaim_store.rs` | 回収待ち記録の `.lock` | (a)（`ExplicitUnlockFile`） | あり | 期限つき | 修正済み（#4516。`net1_repair5_4516_reclaim_store_lock_drop_releases_despite_duplicate_fd`） |
 | plugin-cri `instance_lock.rs` | `InstanceLock._file` | (a)（`ExplicitUnlockFile`） | あり（モジュール doc に exec しない fork の残余） | 期限つき | 修正済み（#4516。`cri2_repair5_4516_instance_lock_drop_releases_despite_duplicate_fd`）。残余: Drop を経ない終了（SIGKILL 等）では複製 fd を持つ子が生きている間だけ再取得が遅れる（期限つき） |
 | supervisor `container_options/store.rs` | `OptionsLock._file` | (a)（`ExplicitUnlockFile`） | あり | 期限つき | 修正済み（#4517。`oci5_repair5_4517_options_lock_drop_releases_despite_duplicate_fd`） |
 | supervisor `logs/rotating.rs` | sink のログロック | (a)（`ExplicitUnlockFile`） | あり | 待たず拒否（40ms 程度の再試行） | 修正済み（#4517。`oci5_repair5_4517_sink_drop_releases_log_lock_despite_duplicate_fd`・`oci5_repair5_4517_remove_lock_file_unlocks_despite_duplicate_fd`） |
@@ -52,7 +52,7 @@
 
 ## 複製の一致の照合（#4532 の判断・#4566）
 
-`ExplicitUnlockFile` は core・oci・cri・plugin-cri・supervisor・net の 6 か所に別々に置かれている（OCI-5・CORE-2・REPAIR-1・REPAIR-5）。片方だけ直す漏れを防ぐ方式は、#4532 の 2026-11-12 のオーナーコメントで案 C に決まった。
+`ExplicitUnlockFile` は core・oci・cri・plugin-cri・supervisor・net・plugin-net の 7 か所に別々に置かれている（OCI-5・CORE-2・REPAIR-1・REPAIR-5）。片方だけ直す漏れを防ぐ方式は、#4532 の 2026-11-12 のオーナーコメントで案 C に決まった。
 
 ### 結論
 
@@ -73,12 +73,12 @@
 
 | 群 | 内容 | 参加する crate | 件数 |
 | -- | ---- | -------------- | ---- |
-| A | `new` と `Drop`（陽性対照・`new` が生きている間は保持・複製 fd が残っても `Drop` で外れる） | 6 crate すべて | 3 件 × 6 |
-| B | `release_lock_file_with`（unlock は close の前に 1 回・失敗しても close）と `release_lock_file`（実際に unlock） | 6 crate すべて | 3 件 × 6 |
+| A | `new` と `Drop`（陽性対照・`new` が生きている間は保持・複製 fd が残っても `Drop` で外れる） | 7 crate すべて | 3 件 × 7 |
+| B | `release_lock_file_with`（unlock は close の前に 1 回・失敗しても close）と `release_lock_file`（実際に unlock） | 7 crate すべて | 3 件 × 7 |
 
 - 試験名は `repair1_oci5_4566_*`。件数は `cargo test -p <パッケージ名> --lib flock_release_cases -- --list`（群 A）と `flock_release_with_cases -- --list`（群 B）で確かめる。
 - 一時ディレクトリの作り方は crate ごとに違うため、各 `flock_release.rs` が試験専用の `shared_case_dir(tag)` を持つ（共有ファイルの外）。
-- 規則を変えるときは、共有ケースと 6 か所を同じ PR で直す。
+- 規則を変えるときは、共有ケースと 7 か所を同じ PR で直す。
 
 ### 許容する差（共有ケースの外）
 

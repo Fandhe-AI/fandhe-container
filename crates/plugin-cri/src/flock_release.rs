@@ -4,8 +4,7 @@
 //! 指す複製 fd が残っている間はロックが外れない。複製は、exec しない fork の子が持つ fd や、他スレッドの
 //! `Command::spawn` が fork から exec までの間に作る fd である。その間、別プロセスの期限つき取得は `Timeout` になる。
 //!
-//! 呼び出し元: [`crate::instance_lock::InstanceLock`]（状態ルートのインスタンス排他。CRI-2・CORE-1）と
-//! `netsetup::reclaim_store::ReclaimStore::lock`（回収待ち記録の `.lock`。NET-1）。core の `flock_release`（#4492）と
+//! 呼び出し元: [`crate::instance_lock::InstanceLock`]（状態ルートのインスタンス排他。CRI-2・CORE-1）。core の `flock_release`（#4492）と
 //! 同じ形を crate ごとに独立して置く（複製は残し、本体の一致は共有の試験ケース（`crates/core/tests/support/flock_release_cases.rs`・`flock_release_with_cases.rs`）で照合する。判断は #4532・#4566）。点検表は `docs/design/flock-release-audit.md`
 //! （#4492・#4516・OCI-5・REPAIR-5）。`unsafe` は使わない（std の `File::unlock`）。
 //!

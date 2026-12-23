@@ -24,9 +24,10 @@
 //! をそのまま返す（fail-closed）。netns の pin の置き場は固定（`<状態ルート>/.netns`）で要求の入力から受けず、private な mount
 //! 前提で `shared` は net が拒否する。
 
-mod reclaim_store;
-
-pub use reclaim_store::{LoadReport, RECLAIM_DIR, ReclaimStore, StoredClaim};
+// 回収記録と件数の上限は plugin-net の lib が持つ（REPAIR-1）。本モジュールの公開パスは変えない。
+pub use fandhe_container_plugin_net::netsetup::{
+    LoadReport, MAX_CONTAINERS_PER_NETWORK, MAX_NETWORKS, RECLAIM_DIR, ReclaimStore, StoredClaim,
+};
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -43,11 +44,6 @@ use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{
     EndpointId, MAX_PORT_PUBLISHES, NetworkName as NetName, PortProtocol, PortPublish,
 };
-
-/// 1 つの plugin プロセスが保持するネットワークの上限（信頼できない入力で状態が増え続けないようにする）。
-pub const MAX_NETWORKS: usize = 128;
-/// 1 つのネットワークが保持するコンテナの上限。
-pub const MAX_CONTAINERS_PER_NETWORK: usize = 256;
 
 /// `publish_port` にホスト側 bind IP が無いときの未実装文言（固定。入力を含めない）。
 pub const MSG_PUBLISH_PORT_HOST_IP_REQUIRED: &str =

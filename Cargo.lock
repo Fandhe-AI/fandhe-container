@@ -447,6 +447,7 @@ dependencies = [
  "fandhe-container-oci",
  "fandhe-container-plugin",
  "fandhe-container-plugin-cri",
+ "fandhe-container-plugin-net",
  "fandhe-container-supervisor",
  "libc",
  "tokio",
@@ -490,6 +491,8 @@ dependencies = [
 name = "fandhe-container-plugin-net"
 version = "0.0.0"
 dependencies = [
+ "fandhe-container-core",
+ "fandhe-container-net",
  "fandhe-container-plugin",
 ]
 

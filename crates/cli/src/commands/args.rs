@@ -4,7 +4,7 @@
 //! ファイルシステムにも環境にも触れず、値の意味検証（絶対パス・ID の文字種）は core の型
 //! （`ContainerId`・`CreateRequest`・`StateRoot`）に委ねる（検査の二重実装を避ける。SEC-1）。
 //! 構文は runc 互換: `fandhe-container [--root <dir>] create [--image-root <dir> --image <sha256:digest|name[:tag]> [--unpack|--rootfs-overlay]] --bundle <dir> <id>` / `... start [--audit-policy <best-effort|strict>] <id>` / `... stop [--signal <名前|番号>] <id>` / `... kill <id> [<signal>]` / `... inspect <id>` / `... state <id>` / `... delete [--force] [--image-root <dir>] <id>` / `... list` / `... logs [--follow] [--tail <N>] [--stream <stdout|stderr>] [--escape] <id>`。
-//! `exec`（SUP-6・#2626）は `... exec [--env KEY=VALUE]... [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
+//! `exec`（SUP-6・#2626）は `... exec [--env KEY=VALUE]... [--env-file <path>]... [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
 //! イメージ管理（#2221）は `image ls [--image-root <dir>]` / `image rm [--force] [--image-root <dir>] <ref>` / `image tag [--image-root <dir>] <source> <target>` / `image prune [--image-root <dir>]`（#2384）/ `system df [--image-root <dir>]` / `system state-root`（`--image-root` は任意の絶対パス。省略時の既定は `image_root` module）。
 //! ユーザー定義ネットワーク（#3066・NET-6）は `network create <name>` / `network rm <name>` / `network ls`（オプションなし）。
 //! プロジェクト起動（#4638・STACK-8）は `up --file <toml> --image-root <abs> [--project-name <n>] [--profile <p>]... [<service>...]`。
@@ -111,7 +111,7 @@ pub(super) struct CreateNetworkArgs {
 
 /// `create --ulimit` の最大件数(rlimit の種別数と同じ 16)。
 pub(super) const MAX_CREATE_ULIMITS: usize = 16;
-/// `create --env-file` の最大件数。
+/// `create` / `exec` の `--env-file` の最大件数。
 pub(super) const MAX_CREATE_ENV_FILES: usize = 64;
 
 /// `create` のイメージ指定。意味検証（digest・タグ参照の形式、ストア root の存在）は呼び出し元が core / oci の型に委ねる。
@@ -194,8 +194,10 @@ pub(super) struct ExecArgs {
     /// `--env KEY=VALUE`（その exec に対して明示した環境変数。指定順で後勝ち。ホスト環境は継承しない）。
     ///
     /// 注意（SEC-1・#3805）: 値は CLI の argv と委譲スコープ再実行の `systemd-run` の argv に載り、同じホストの他プロセスから
-    /// `/proc/<pid>/cmdline` で読める。秘密は渡さない。
+    /// `/proc/<pid>/cmdline` で読める。秘密は `--env-file` で渡す。
     pub(super) env: Vec<EnvVar>,
+    /// `--env-file <path>`（最大 [`MAX_CREATE_ENV_FILES`] 件。argv に載るのはパスだけ。`env` が常に勝つ。SEC-1・#4639）。
+    pub(super) env_files: Vec<PathBuf>,
     /// `--timeout <秒>`（準備から終了待ちまでの全体の期限。`1..=EXEC_MAX_TIMEOUT_SECS`）。
     pub(super) timeout: Duration,
     /// コンテナ内の実行ファイルの絶対パス、または `PATH` で探す名前（検証は supervisor の `ExecRequest::new`）。
@@ -729,14 +731,16 @@ pub(super) fn parse_state(args: Vec<OsString>) -> Result<StateArgs, UsageError> 
     })
 }
 
-/// `exec [--env KEY=VALUE]... [--timeout <秒>] [--] <id> <path> [<arg>...]` を解析する（SUP-6・CLI-1・#2626）。
+/// `exec [--env KEY=VALUE]... [--env-file <path>]... [--timeout <秒>] [--] <id> <path> [<arg>...]` を解析する（SUP-6・CLI-1・#2626）。
 ///
 /// オプションは `<id>` より前だけで受ける（`<id>` の後ろはすべてコマンドの引数で、`-l` のようなオプション風の語も
 /// そのまま渡す。docker exec と同じ）。`--env` は何回でも、`--timeout` は 1 回まで。`--env` の値は `EnvVar::parse` で検証する
-/// （値なしの `KEY` によるホスト環境の継承・NUL・空のキーは使い方エラー）。`--timeout` は `1..=EXEC_MAX_TIMEOUT_SECS` の
+/// （値なしの `KEY` によるホスト環境の継承・NUL・空のキーは使い方エラー）。`--env-file` は [`MAX_CREATE_ENV_FILES`] 件まで
+/// パスを集めるだけで、ここでは読まない。`--timeout` は `1..=EXEC_MAX_TIMEOUT_SECS` の
 /// 10 進整数。`<path>` は必須（空でないこと以外の検証は supervisor の `ExecRequest::new`）。
 pub(super) fn parse_exec(args: Vec<OsString>) -> Result<ExecArgs, UsageError> {
     let mut env: Vec<EnvVar> = Vec::new();
+    let mut env_files: Vec<PathBuf> = Vec::new();
     let mut timeout: Option<Duration> = None;
     let mut it = args.into_iter();
     let id = loop {
@@ -750,6 +754,12 @@ pub(super) fn parse_exec(args: Vec<OsString>) -> Result<ExecArgs, UsageError> {
                 .into_string()
                 .map_err(|_| UsageError)?;
             env.push(EnvVar::parse(&value).map_err(|_| UsageError)?);
+        } else if a == "--env-file" {
+            let value = it.next().ok_or(UsageError)?;
+            if env_files.len() >= MAX_CREATE_ENV_FILES {
+                return Err(UsageError);
+            }
+            env_files.push(PathBuf::from(value));
         } else if a == "--timeout" {
             let value = it
                 .next()
@@ -785,6 +795,7 @@ pub(super) fn parse_exec(args: Vec<OsString>) -> Result<ExecArgs, UsageError> {
     Ok(ExecArgs {
         id,
         env,
+        env_files,
         timeout: timeout.unwrap_or(Duration::from_secs(EXEC_DEFAULT_TIMEOUT_SECS)),
         path,
         args: rest,
@@ -2441,6 +2452,23 @@ mod tests {
         assert_eq!(a.timeout, Duration::from_secs(30));
         assert!(a.args.is_empty());
 
+        // `--env-file` は指定順に集める（#4639）。`<id>` の後ろはコマンドの引数。
+        let a = parse_exec(v(&[
+            "--env-file",
+            "a.env",
+            "--env-file",
+            "/b.env",
+            "c1",
+            "/bin/true",
+            "--env-file",
+        ]))
+        .expect("ok");
+        assert_eq!(
+            a.env_files,
+            [PathBuf::from("a.env"), PathBuf::from("/b.env")]
+        );
+        assert_eq!(a.args, vec!["--env-file"]);
+
         // `--` の後ろは `<id>` から始まる位置引数（`-` で始まる ID も `--` なら受ける。ID の文字種は core が検証する）。
         let a = parse_exec(v(&["--", "-x", "/bin/true"])).expect("ok");
         assert_eq!((a.id.as_str(), a.path.as_str()), ("-x", "/bin/true"));
@@ -2458,6 +2486,7 @@ mod tests {
             v(&["--env"]),
             v(&["--env", "KEY", "c1", "/bin/true"]),
             v(&["--env", "=v", "c1", "/bin/true"]),
+            v(&["--env-file"]),
             v(&["--timeout"]),
             v(&["--timeout", "0", "c1", "/bin/true"]),
             v(&["--timeout", "3601", "c1", "/bin/true"]),
@@ -2468,6 +2497,14 @@ mod tests {
         ] {
             assert_eq!(parse_exec(bad.clone()), Err(UsageError), "{bad:?}");
         }
+        // `--env-file` は上限の件数まで受け、1 件超えると使い方エラー（#4639）。
+        let files = |n: usize| {
+            let mut a = v(&["--env-file", "e"].repeat(n));
+            a.extend(v(&["c1", "/bin/true"]));
+            parse_exec(a).map(|a| a.env_files.len())
+        };
+        assert_eq!(files(MAX_CREATE_ENV_FILES), Ok(MAX_CREATE_ENV_FILES));
+        assert_eq!(files(MAX_CREATE_ENV_FILES + 1), Err(UsageError));
         // 上限ちょうどは受ける。
         let a = parse_exec(v(&["--timeout", "3600", "c1", "/bin/true"])).expect("ok");
         assert_eq!(a.timeout, Duration::from_secs(EXEC_MAX_TIMEOUT_SECS));

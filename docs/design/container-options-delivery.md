@@ -83,10 +83,11 @@ core は supervisor の検証を信用せず `LaunchOptions::with_env` で件数
 
 ### `--env-file` の検査（SEC-1・CLI-1・#4639）
 
-`create` へ秘密を渡すときは `--env` でなく `--env-file` を使う。`--env` の値は argv に載り、`/proc/<pid>/cmdline` から
+`create` と `exec` へ秘密を渡すときは `--env` でなく `--env-file` を使う。`--env` の値は argv に載り、`/proc/<pid>/cmdline` から
 同じホストの他のプロセスに見える。ファイルなら argv に載るのはパスだけになる。権限は 0600 を勧める。
 
-`create` は `EnvFile::read` で読み、次のどれかに当たれば `INVALID_ARGUMENT`（終了コード 2）で、状態を変える前に拒否する。
+`create` と `exec` は同じ `EnvFile::read` で読み、次のどれかに当たれば `INVALID_ARGUMENT`（終了コード 2）で、状態を変える前・
+コマンドを実行する前に拒否する。どちらも `--env-file` は指定順に重ね、同じキーは `--env` が常に勝つ。
 
 | 検査 | 拒否するもの |
 | ---- | ---- |
@@ -100,6 +101,8 @@ core は supervisor の検証を信用せず `LaunchOptions::with_env` で件数
 - 所有者を macOS で見ないのは、実効 uid を安全に得る関数が Linux にしか無いため（新しい `unsafe` は足さない）。macOS の `create` は
   形式の検査のために読むだけで、起動オプションは `UNIMPLEMENTED` で拒否する
 - Linux で実効 uid を取れないとき（`/proc` が無いなど）は、検査を飛ばさず `FAILED_PRECONDITION` で拒否する
+- `exec` は、親が期限つきで検査し、委譲スコープで再実行した内側が同じパスを読み直して使う。値は argv・環境変数・一時ファイルの
+  どれにも載せない。親の検査の後にファイルが緩められても、内側が同じ検査で拒否する
 - `up` の `env_files` にも、書き込みの権限と所有者の同じ判定（`check_env_file_meta`）を通す。`up` から子の `create` へは、bundle の
   `env/`（0700）に 0600 で複製して `--env-file` で渡し、`create` が終わったら消す（stack-up-wiring.md「`env/` の寿命」）
 

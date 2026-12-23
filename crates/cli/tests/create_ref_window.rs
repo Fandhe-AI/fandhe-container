@@ -1,0 +1,280 @@
+//! CLI の実 `create` を「参照の登録から確定まで」の窓の中で止め、参照とゲートを外から見る結合試験（OCI-7・OCI-6・
+//! REPAIR-12・TASK-184・#4647）。
+//!
+//! - 止め方（本体に試験用の口は要らない）:
+//!   1. create ゲートの排他を握って `create` を起動し、ゲートの待ちに入るのを `/proc/<pid>/fd` で見る
+//!   2. 状態ルートの `@lock` を握ってからゲートを放す。`create` は参照を登録し、`StateStore::create` で待つ
+//!   3. 未確定の参照が見えたら SIGSTOP で止め、`@lock` を放す
+//! - 前提: `create` はゲートに入る前に `@lock` を使い（起動オプションの準備）、入った後は `StateStore::create` まで
+//!   使わない。崩れると `create` が期限切れで終わり、[`Env::enter_window`] が失敗する。
+//!
+//! # 落ちうる限界
+//! - `create` のロック待ち（5 秒）は止めている間も進む。`try_lock` に失敗してから期限を見るまでの間に SIGSTOP が
+//!   当たり、`create` が待ち始めてから 5 秒を過ぎて再開すると、再開後に期限切れになる。
+//! - 確率（見積もり。計測値ではない）: 再試行の間隔 1ms に対し、その間は 100ns ほどなので、5 秒を超えて止める試験で
+//!   1 回あたり約 1 万分の 1。すぐ再開する試験では起きない（計算機が 5 秒近く止まったときを除く）。
+//! - 見分け方: 再開の直後の `finish()` の照合で、終了コードが 0 でなく 4（`Timeout`）になる。窓の中の照合は通った後に
+//!   落ちる。照合は弱めず、頻度を記録して止め方を見直す。
+
+#![cfg(target_os = "linux")]
+
+use std::fs::File;
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[path = "support/image_fixture.rs"]
+mod image_fixture;
+// 一時領域の親を tmpfiles の flock 走査から守る共有部品（CORE-5・REPAIR-12）。
+#[path = "../../core/tests/support/scratch_root.rs"]
+mod scratch_root;
+
+use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+use fandhe_container_core::traits::{
+    ContainerId, ContainerState, ErrorCode, GetStateRequest, StateStore as _,
+};
+use fandhe_container_oci::image_management::{IMAGE_STORE_CREATE_GATE_FILE_NAME, ImageStore};
+use image_fixture::{Entry, SeededImage, seed_image, tar_of, three_layer_tars};
+
+/// 子プロセスと観測の待ちの上限（REPAIR-5）。
+const LIMIT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(1);
+const CONFIG: &str = r#"{"ociVersion":"1.2.0","root":{"path":"rootfs"},"process":{"user":{"uid":0,"gid":0},"args":["/bin/echo","it"],"cwd":"/"},"linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"user"},{"type":"uts"},{"type":"ipc"}]}}"#;
+
+/// `cond` が真になるまで待つ。期限を過ぎたら panic。
+fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < LIMIT, "timed out waiting for {what}");
+        std::thread::sleep(POLL);
+    }
+}
+
+/// CLI の実バイナリの子。drop で必ず kill して回収する（SIGSTOP 中でも SIGKILL は効く）。
+struct Cli(Child);
+
+impl Cli {
+    fn spawn(env: &Env, args: &[&str]) -> Self {
+        Self(
+            Command::new(env!("CARGO_BIN_EXE_fandhe-container"))
+                .arg("--root")
+                .arg(&env.state)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn cli"),
+        )
+    }
+
+    /// 終了を待ち、（終了コード・stdout・stderr）を返す。出力は短いのでパイプは詰まらない。
+    fn finish(mut self) -> (Option<i32>, String, String) {
+        let mut code = None;
+        wait_for("the cli to exit", || {
+            code = self.0.try_wait().expect("try_wait");
+            code.is_some()
+        });
+        let (mut out, mut err) = (String::new(), String::new());
+        let c = &mut self.0;
+        c.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        c.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        (code.and_then(|s| s.code()), out, err)
+    }
+
+    /// 自分の子（未回収なので番号は再利用されない）へ signal を送る。
+    fn signal(&self, name: &str) {
+        let st = Command::new("/bin/sh")
+            .args(["-c", r#"kill -s "$1" "$2""#, "sh", name])
+            .arg(self.0.id().to_string())
+            .status()
+            .expect("run kill");
+        assert!(st.success(), "kill -s {name} failed");
+    }
+
+    fn assert_running(&mut self, id: &str) {
+        let exited = self.0.try_wait().expect("try_wait");
+        assert!(exited.is_none(), "create {id} left the window: {exited:?}");
+    }
+
+    /// `path` を開いているか。
+    fn has_open(&self, path: &Path) -> bool {
+        std::fs::read_dir(format!("/proc/{}/fd", self.0.id()))
+            .expect("fd dir")
+            .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+            .any(|p| p == path)
+    }
+
+    /// `/proc/<pid>/stat` の状態が停止（`T`）か。
+    fn is_stopped(&self) -> bool {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.0.id())).expect("stat");
+        // comm は括弧を含みうるので、最後の `)` の後ろを読む。
+        stat.rsplit(')')
+            .next()
+            .is_some_and(|r| r.trim_start().starts_with('T'))
+    }
+}
+
+impl Drop for Cli {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Env {
+    state: PathBuf,
+    images: PathBuf,
+    store: ImageStore,
+    states: FileStateStore,
+    // 最後に drop して一時領域を消す。
+    scratch: scratch_root::ScratchDir,
+}
+
+/// 参照 1 件（キーの末尾の ID・manifest）。
+type Ref = (String, String);
+
+impl Env {
+    fn new() -> Self {
+        let scratch = scratch_root::ScratchDir::new("fc-cli-refwin", Duration::from_secs(10));
+        let images = scratch.path().join("images");
+        std::fs::create_dir_all(images.join("blobs/sha256")).unwrap();
+        std::fs::set_permissions(&images, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = scratch.path().join("state");
+        // `@lock` より先に状態ルートを初期化しておく（`@lock` だけがあるルートは create を拒む）。
+        let states =
+            FileStateStore::open(StateRoot::from_override(state.clone()).unwrap()).unwrap();
+        let store = ImageStore::open(&images).unwrap();
+        Self {
+            state,
+            images,
+            store,
+            states,
+            scratch,
+        }
+    }
+
+    /// 固有の層と標準の 3 層を持つイメージをタグなしで公開する（参照が無ければ prune の対象）。
+    fn seed(&self, name: &str) -> SeededImage {
+        let mut tars = three_layer_tars();
+        tars.push(tar_of(&[Entry::File("name", name.as_bytes())]));
+        seed_image(&self.store, name, &tars, None, true)
+    }
+
+    fn create(&self, id: &str, image: &SeededImage) -> Cli {
+        let bundle = self.scratch.path().join(format!("bundle-{id}"));
+        std::fs::create_dir_all(bundle.join("rootfs")).unwrap();
+        std::fs::write(bundle.join("config.json"), CONFIG).unwrap();
+        Cli::spawn(
+            self,
+            &[
+                "create",
+                "--image-root",
+                self.images.to_str().unwrap(),
+                "--image",
+                image.manifest.as_str(),
+                "--bundle",
+                bundle.to_str().unwrap(),
+                id,
+            ],
+        )
+    }
+
+    /// （未確定の参照, 確定の参照）。`images` の並び順で返す。
+    fn refs(&self, images: &[&SeededImage]) -> (Vec<Ref>, Vec<Ref>) {
+        let guard = self.store.lock().expect("image store lock");
+        let (mut unbound, mut bound) = (Vec::new(), Vec::new());
+        for image in images {
+            for key in guard.manifest_references(&image.manifest).containers {
+                let is_unbound = guard.unbound_containers().any(|(k, _, _)| *k == key);
+                // キーは `<状態ルートのハッシュ>.<ID>`。
+                let id = key
+                    .as_str()
+                    .split_once('.')
+                    .expect("scoped key")
+                    .1
+                    .to_owned();
+                let to = if is_unbound { &mut unbound } else { &mut bound };
+                to.push((id, image.manifest.as_str().to_owned()));
+            }
+        }
+        (unbound, bound)
+    }
+
+    /// `create` を起動し、参照を登録して状態を作る前（窓の中）で待たせる。返す `@lock` を放すまで先へ進まない。
+    fn enter_window(&self, id: &str, image: &SeededImage) -> (Cli, File) {
+        let gate = self.store.quiesce_container_creates().expect("gate");
+        let gate = gate.expect("no create is in progress");
+        let mut create = self.create(id, image);
+        wait_for("create to reach the gate", || {
+            create.assert_running(id);
+            create.has_open(&self.images.join(IMAGE_STORE_CREATE_GATE_FILE_NAME))
+        });
+        assert_eq!(self.refs(&[image]), (vec![], vec![]), "gate is closed");
+        // `@lock` はゲートより前の処理で `create` が作っている。
+        let lock = File::options()
+            .write(true)
+            .open(self.state.join("@lock"))
+            .unwrap();
+        lock.try_lock().expect("state lock is free");
+        drop(gate);
+        let start = Instant::now();
+        wait_for("the unbound reference", || {
+            create.assert_running(id);
+            self.refs(&[image]).0 == [reference(id, image)]
+        });
+        println!(
+            "info: create {id} entered the window after {:?}",
+            start.elapsed()
+        );
+        (create, lock)
+    }
+
+    /// 窓の中の `create` を SIGSTOP で止め、止まったのを見てから `@lock` を放す。
+    fn stop_in_window(&self, id: &str, image: &SeededImage) -> Cli {
+        let (create, lock) = self.enter_window(id, image);
+        let start = Instant::now();
+        create.signal("STOP");
+        wait_for("create to stop", || create.is_stopped());
+        println!("info: create {id} stopped after {:?}", start.elapsed());
+        // 子へ複製された fd が残っていても外れるよう、drop でなく明示的に解く。
+        lock.unlock().expect("unlock");
+        create
+    }
+
+    fn state_of(&self, id: &str) -> Result<ContainerState, ErrorCode> {
+        self.states
+            .get(&GetStateRequest::new(ContainerId::new(id).unwrap()))
+            .map(|r| r.status().state())
+            .map_err(|e| e.code())
+    }
+}
+
+fn reference(id: &str, image: &SeededImage) -> Ref {
+    (id.to_owned(), image.manifest.as_str().to_owned())
+}
+
+/// OCI-7・OCI-6: 実 `create` の窓の中では参照は未確定の 1 件だけで状態は無く、完了すると確定の 1 件と
+/// `created` の状態になる。
+#[test]
+fn oci7_oci6_real_create_holds_one_unbound_ref_until_state_is_created() {
+    let env = Env::new();
+    let image = env.seed("a");
+    let create = env.stop_in_window("c-a", &image);
+
+    assert_eq!(
+        env.refs(&[&image]),
+        (vec![reference("c-a", &image)], vec![])
+    );
+    assert_eq!(env.state_of("c-a"), Err(ErrorCode::NotFound));
+
+    create.signal("CONT");
+    assert_eq!(create.finish(), (Some(0), String::new(), String::new()));
+    assert_eq!(
+        env.refs(&[&image]),
+        (vec![], vec![reference("c-a", &image)])
+    );
+    assert_eq!(env.state_of("c-a"), Ok(ContainerState::Created));
+}

@@ -397,6 +397,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r);
     }
 
+    /// SEC-1・#5788: `accept` には開いた fd の uid と mode（種別を含む）が 1 回だけ渡り、真なら内容を返す。偽なら
+    /// 内容を読まず `PermissionDenied`（上限を超える大きさでも `ResourceExhausted` にならない）。
+    #[test]
+    fn sec1_5788_accept_sees_opened_owner_and_mode_and_decides() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let r = tmp("accept");
+        let f = r.join("f");
+        std::fs::write(&f, b"12345").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o620)).unwrap();
+        let uid = std::fs::metadata(&f).unwrap().uid();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let read = |max_bytes, verdict| {
+            read_rootfs_file_if(&r, &["f"], max_bytes, &|uid, mode| {
+                seen.borrow_mut().push((uid, mode));
+                verdict
+            })
+        };
+        assert_eq!(read(5, true).unwrap(), Some(b"12345".to_vec()));
+        assert_eq!(seen.take(), [(uid, 0o100_620)]);
+        assert_eq!(
+            read(4, true).unwrap_err().code(),
+            OciErrorCode::ResourceExhausted
+        );
+        assert_eq!(seen.take(), [(uid, 0o100_620)]);
+        let e = read(4, false).unwrap_err();
+        assert_eq!(e.code(), OciErrorCode::PermissionDenied);
+        assert_eq!(e.message(), "the rootfs file owner or mode is not accepted");
+        assert_eq!(seen.take(), [(uid, 0o100_620)]);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
     /// SEC-1: `..`・空要素・空列は InvalidArgument。
     #[test]
     fn sec1_invalid_components_are_rejected() {

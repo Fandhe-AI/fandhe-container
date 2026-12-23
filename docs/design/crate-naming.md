@@ -54,7 +54,7 @@ spec の仮称（`05-tasks.md` 冒頭）は core 系 8 個（`io`・`core`・`oc
 | 18 | plugin-microvm | plugin-microvm | microVM 制御 plugin バイナリ（`microvm` の実装を別プロセス化） | G8（TASK-117） | plugin |
 | 19 | plugin-mcp | plugin-mcp | MCP サーバー plugin バイナリ（参照実装） | G8（TASK-118、PoC-13） | plugin |
 | 20 | guest-init | guest-init | macOS ゲスト VM の initrd に入れる Rust 製 PID 1（virtiofs の mount と報告・起動完了マーカー。TASK-64 追補・#1875。#1823 のオーナー判断 2026-10-12 で配置を確定。ターゲットは静的リンクの `aarch64-unknown-linux-musl`） | G5（TASK-64 追補） | 該当外（ゲスト資産。ホスト側の PLUG-1 境界の外） |
-| 21 | plugin-net | plugin-net | rootful の CLI 経路の `NetworkPlugin` 実装の plugin バイナリ（lib に plugin-cri と共有する netsetup を置く。決定 8。受け口は create_network・delete_network・ping まで〔#4723〕。attach / detach は #4724） | #3207 の D13-1（NET-1） | plugin |
+| 21 | plugin-net | plugin-net | rootful の CLI 経路の `NetworkPlugin` 実装の plugin バイナリ（lib に plugin-cri と共有する netsetup を置く。決定 8。受け口の骨組みまで〔本番の bin は create_network・delete_network・attach・detach とも `UNIMPLEMENTED`。D11 の記録つき経路へのつなぎ込みは #4723 の残り〕。attach / detach の受け口は #4724） | #3207 の D13-1（NET-1） | plugin |
 
 〔注 1〕`gpu` 行の PLUG-1 区分の内訳: `plugin-system.md` の境界表で core と明記されているのは GPU-1〜4（CDI 適用・OCI hook 実行）のみ（2026-10-15 に「推奨」から確定。#4 のコメント）。GPU-5・GPU-7・GPU-8（Landlock/seccomp・cgroup device・読み取り専用 rootfs との両立）は境界表での明示判定がなく、`gpu` crate に実装される付随機能として扱っている。GPU-9 は `api-gpu.md` でステータス「検討中」のため確定扱いしない。
 
@@ -150,7 +150,7 @@ rootful の CLI 経路の `NetworkPlugin` 実装を、新 crate `fandhe-containe
 - plugin-cri の `NetsetupNetwork` などを新 crate の lib へ移し、plugin-cri と共有する（plugin-cri → plugin-net の依存辺が 1 本増える。外部依存は足さない）
 - バイナリ名は `fandhe-container-plugin-*` の規約に合い、PLUG-11 の発見の対象になる
 - ソース配置は案 A（決定 2）に従う。Conventional Commits の scope は `net` に含める
-- 雛形は #4673 で追加し、netsetup は #4681・#4682 で移した。create_network・delete_network・ping の RPC は #4723 で受け、attach / detach は #4724 で行う。設計は [network-wiring.md](network-wiring.md) D13
+- 雛形は #4673 で追加し、netsetup は #4681・#4682 で移した。bin は受け口の骨組みまで（本番の bin は create_network・delete_network・attach・detach とも `UNIMPLEMENTED`。D11 の記録つき経路へのつなぎ込みは #4723 の残り）。attach / detach の受け口は #4724 で行う。設計は [network-wiring.md](network-wiring.md) D13
 
 ## 後続タスクへの引き継ぎ
 

@@ -1,35 +1,34 @@
 //! 偽の netsetup を使った RPC の受け口の結合試験（NET-1・PLUG-1・PLUG-12・ERR-1・REPAIR-12・#4723）。
 //!
-//! 試験が起動側として bind し、別スレッドが bin と同じ部品（`UdsStream::connect`・`serve_network`・
-//! `NetsetupNetwork`）で要求を処理する。待ちはすべて期限つき（REPAIR-5）。権限は要らない。
+//! 試験が起動側として bind し、別スレッドが bin と同じ部品（`UdsStream::connect`・`serve_typed_until`・
+//! `NetworkRpcHandler`・`NetsetupNetwork`）で要求を処理する。待ちはすべて期限つき（REPAIR-5）。権限は要らない。
 #![cfg(unix)]
 
 mod support;
 
 use std::io::Write as _;
-use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{EndpointId, NetworkName as NetName};
-use fandhe_container_plugin::frame_loop::LoopExit;
+use fandhe_container_plugin::frame_loop::{LoopExit, serve_typed_until};
 use fandhe_container_plugin::{
     JsonLinesPeerAuthObserver, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkRequest,
-    NetworkResponse, PluginErrorCode, RuntimeId, UdsStream,
+    NetworkResponse, PluginError, PluginErrorCode, RuntimeId, UdsStream,
 };
 use fandhe_container_plugin_net::netsetup::{
     AttachFailure, AttachOutcome, CreateFailure, DeleteFailure, NetsetupBackend, NetsetupContainer,
-    NetsetupNetwork, RECLAIM_DIR, ReclaimStore, ReleaseReport,
+    NetsetupNetwork,
 };
-use fandhe_container_plugin_net::rpc::{Served, serve_network};
+use fandhe_container_plugin_net::rpc::NetworkRpcHandler;
 use support::{Host, assert_disconnected, attach, call, cidr, create, delete, name};
 
 type Calls = Arc<Mutex<Vec<String>>>;
 
-/// 呼び出しを記録するだけの netsetup。失敗は名前で決まる: `denied` は作成、`stuck` は削除、
-/// `leaky` は資源を取り残す作成と、同じプロセスでの回収。
+/// 呼び出しを記録するだけの netsetup。名前が `denied` の作成だけ失敗する。
 struct Fake(Calls);
 
 struct NoContainer;
@@ -43,14 +42,14 @@ impl NetsetupContainer for NoContainer {
 impl NetsetupBackend for Fake {
     type Network = String;
     type Container = NoContainer;
-    type FailedCreate = String;
+    type FailedCreate = ();
     type FailedAttach = ();
 
     fn create_network(
         &self,
         name: &NetName,
         gateway: IpPrefix,
-    ) -> Result<String, CreateFailure<String>> {
+    ) -> Result<String, CreateFailure<()>> {
         let name = name.as_str();
         self.0.lock().expect("lock").push(format!(
             "create {name} {}/{}",
@@ -64,38 +63,7 @@ impl NetsetupBackend for Fake {
                 reclaim: None,
             });
         }
-        if name == "leaky" {
-            return Err(CreateFailure {
-                error: TraitError::new(ErrorCode::Internal, "1 resource(s) left behind"),
-                leftover: 1,
-                reclaim: Some(format!("own {name}")),
-            });
-        }
         Ok(name.to_owned())
-    }
-
-    fn created_claim(&self, network: &String) -> Option<String> {
-        Some(format!("own {network}"))
-    }
-
-    fn encode_claim(&self, claim: &String) -> Option<String> {
-        Some(claim.trim_start_matches("recorded ").to_owned())
-    }
-
-    /// 記録から読んだ請求書には印を付け、作成したプロセスの請求書と見分ける。
-    fn decode_claim(&self, _name: &NetName, record: &str) -> Result<String, TraitError> {
-        Ok(format!("recorded {record}"))
-    }
-
-    fn reclaim_failed_create(&self, _name: &NetName, claim: &String) -> Result<(), TraitError> {
-        self.0
-            .lock()
-            .expect("lock")
-            .push(format!("reclaim {claim}"));
-        if claim.starts_with("recorded ") {
-            return Ok(());
-        }
-        Err(TraitError::new(ErrorCode::Internal, "reclaim failed"))
     }
 
     fn attach(
@@ -115,12 +83,6 @@ impl NetsetupBackend for Fake {
             .lock()
             .expect("lock")
             .push(format!("delete {network}"));
-        if network == "stuck" {
-            return Err(DeleteFailure {
-                error: TraitError::new(ErrorCode::Internal, "delete failed"),
-                retry: Vec::new(),
-            });
-        }
         Ok(())
     }
 }
@@ -129,42 +91,31 @@ impl NetsetupBackend for Fake {
 struct Server {
     stream: Option<UdsStream>,
     calls: Calls,
-    served: mpsc::Receiver<Served>,
+    exit: mpsc::Receiver<Result<LoopExit, PluginError>>,
     _host: Host,
 }
 
 impl Server {
     fn start() -> Self {
-        Self::start_with(None)
-    }
-
-    /// `state_root` があれば、その回収記録を読み込んで始める（bin の再起動に当たる）。
-    fn start_with(state_root: Option<&Path>) -> Self {
-        let store = state_root.map(|root| ReclaimStore::open(root).expect("store"));
         let host = Host::bind();
         let socket = host.socket();
         let calls = Calls::default();
         let backend = Fake(calls.clone());
-        let network = match store {
-            Some(store) => {
-                NetsetupNetwork::with_reclaim_store(backend, store, None).expect("network")
-            }
-            None => NetsetupNetwork::new(backend),
-        };
-        let (tx, served) = mpsc::channel();
+        let (tx, exit) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut stream = UdsStream::connect(
+            let mut handler = NetworkRpcHandler::new(NetsetupNetwork::new(backend));
+            let result = UdsStream::connect(
                 &socket,
                 Duration::from_secs(5),
                 &mut JsonLinesPeerAuthObserver::new(),
             )
-            .expect("connect");
-            let _ = tx.send(serve_network(&mut stream, network));
+            .and_then(|mut s| serve_typed_until(&mut s, &mut handler, &AtomicBool::new(false)));
+            let _ = tx.send(result);
         });
         Self {
             stream: Some(host.accept()),
             calls,
-            served,
+            exit,
             _host: host,
         }
     }
@@ -177,23 +128,17 @@ impl Server {
         self.calls.lock().expect("lock").clone()
     }
 
-    fn served(&self) -> Served {
-        self.served
+    fn exit(&self) -> Result<LoopExit, PluginError> {
+        self.exit
             .recv_timeout(Duration::from_secs(30))
             .expect("loop did not exit within deadline")
     }
 
-    /// 接続を閉じ、受信ループが正常に終わることを確かめて、解放の結果（記録した件数, 残せなかった件数）を返す。
-    fn close(&mut self) -> (usize, usize) {
+    /// 接続を閉じ、受信ループが正常に終わることを確かめる。
+    fn close(mut self) {
         self.stream = None;
-        let served = self.served();
-        assert_eq!(served.exit, Ok(LoopExit::PeerClosed));
-        counts(&served.released.expect("released"))
+        assert_eq!(self.exit(), Ok(LoopExit::PeerClosed));
     }
-}
-
-fn counts(report: &ReleaseReport) -> (usize, usize) {
-    (report.recorded, report.unrecorded)
 }
 
 /// NET-1・ERR-1: 1 接続の中の create → delete の往復。応答・呼び出しの順序・エラーのコードと文言を具体値で照合する。
@@ -234,7 +179,7 @@ fn net1_4723_create_delete_roundtrip_with_fake_netsetup() {
             "create web 10.89.1.1/24",
         ]
     );
-    assert_eq!(server.close(), (0, 0));
+    server.close();
 }
 
 /// REPAIR-3: attach・detach は既存のネットワークに対しても `UNIMPLEMENTED` で、netsetup を呼ばない。
@@ -257,7 +202,7 @@ fn repair3_4723_attach_and_detach_are_unimplemented() {
         );
     }
     assert_eq!(server.calls(), ["create web 10.89.1.1/24"]);
-    assert_eq!(server.close(), (0, 0));
+    server.close();
 }
 
 /// PLUG-1・REPAIR-2: 壊れたフレーム・上限超過・復号できない本体は、応答も netsetup の呼び出しもせずに切断する。
@@ -267,92 +212,7 @@ fn plug1_4723_rejected_frames_disconnect_without_reply() {
         let mut server = Server::start();
         server.stream().write_all(&bytes).expect("write");
         assert_disconnected(server.stream(), case);
-        assert_eq!(server.served().exit.expect_err(case).code(), code, "{case}");
+        assert_eq!(server.exit().expect_err(case).code(), code, "{case}");
         assert_eq!(server.calls(), [""; 0], "{case}");
     }
-}
-
-/// NET-1・REPAIR-3: 切断でも壊れたフレームでも、作って残っているネットワークだけを作った順の逆で解放してから終わる。
-#[test]
-fn net1_4723_exit_releases_remaining_networks_in_reverse_order() {
-    let (_, broken, _) = support::rejected_frames().swap_remove(0);
-    for last in [None, Some(broken)] {
-        let mut server = Server::start();
-        let s = server.stream();
-        for (id, network) in [(1, "a"), (2, "b"), (3, "c")] {
-            call(s, id, create(network, "10.89.1.0", 24)).expect("create");
-        }
-        call(s, 4, delete("b")).expect("delete");
-        call(s, 5, delete("a")).expect("delete");
-        call(s, 6, create("a", "10.89.1.0", 24)).expect("create again");
-        call(s, 7, create("d", "10.89.1.0", 24)).expect("create");
-        let before = server.calls().len();
-        match last {
-            None => assert_eq!(server.close(), (0, 0)),
-            Some(bytes) => {
-                server.stream().write_all(&bytes).expect("write");
-                assert_disconnected(server.stream(), "broken frame");
-                let served = server.served();
-                assert_eq!(
-                    served.exit.expect_err("broken").code(),
-                    PluginErrorCode::DataLoss
-                );
-                assert_eq!(counts(&served.released.expect("released")), (0, 0));
-            }
-        }
-        assert_eq!(
-            server.calls()[before..],
-            ["delete d", "delete a", "delete c"]
-        );
-    }
-}
-
-/// NET-1・REPAIR-3: 解放できないネットワークは請求書を状態ルートに残し、再起動した plugin の delete で回収できる。
-/// 1 件の失敗でほかの解放を止めない。前の起動の回収待ちには、終了時に触れない。
-#[test]
-fn net1_4723_unreleased_networks_are_recorded_and_reclaimed_after_restart() {
-    let root = Host::bind();
-    let record = |name: &str| root.dir().join(RECLAIM_DIR).join(format!("{name}.claim"));
-    let mut server = Server::start_with(Some(root.dir()));
-    let s = server.stream();
-    call(s, 1, create("web", "10.89.1.0", 24)).expect("create");
-    call(s, 2, create("stuck", "10.89.2.0", 24)).expect("create");
-    call(s, 3, create("leaky", "10.89.3.0", 24)).expect_err("create fails");
-    let before = server.calls().len();
-    assert!(!record("stuck").exists());
-    assert_eq!(server.close(), (2, 0));
-    assert_eq!(
-        server.calls()[before..],
-        ["reclaim own leaky", "delete stuck", "delete web"]
-    );
-    for name in ["stuck", "leaky"] {
-        let text = std::fs::read_to_string(record(name)).expect(name);
-        assert_eq!(text, format!("own {name}"));
-    }
-    assert!(!record("web").exists());
-
-    let mut server = Server::start_with(Some(root.dir()));
-    let error = call(server.stream(), 1, create("stuck", "10.89.2.0", 24)).expect_err("pending");
-    assert_eq!(error.0, PluginErrorCode::AlreadyExists, "{error:?}");
-    call(server.stream(), 2, delete("stuck")).expect("reclaimed");
-    assert_eq!(server.close(), (0, 0));
-    assert_eq!(server.calls(), ["reclaim recorded own stuck"]);
-    assert!(!record("stuck").exists());
-    assert!(record("leaky").exists());
-}
-
-/// NET-1・REPAIR-3: 置き場が無い・同名で中身の違う記録がある（別プロセスの請求書）ときは、上書きせず記録できない件数に数える。
-#[test]
-fn net1_4723_unrecordable_networks_are_counted() {
-    let mut server = Server::start();
-    call(server.stream(), 1, create("stuck", "10.89.2.0", 24)).expect("create");
-    assert_eq!(server.close(), (0, 1));
-
-    let root = Host::bind();
-    let mut server = Server::start_with(Some(root.dir()));
-    call(server.stream(), 1, create("stuck", "10.89.2.0", 24)).expect("create");
-    let record = root.dir().join(RECLAIM_DIR).join("stuck.claim");
-    std::fs::write(&record, "own other").expect("write");
-    assert_eq!(server.close(), (0, 1));
-    assert_eq!(std::fs::read_to_string(&record).expect("read"), "own other");
 }

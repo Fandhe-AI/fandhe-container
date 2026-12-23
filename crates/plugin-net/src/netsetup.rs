@@ -320,12 +320,6 @@ pub trait NetsetupBackend: Send + Sync {
         ))
     }
 
-    /// 作成に成功したネットワークの請求書を作る（終了時に解放できなかったものを記録に残すため。NET-1）。
-    /// 既定は `None`（永続化しない。手動回収になる）。
-    fn created_claim(&self, _network: &Self::Network) -> Option<Self::FailedCreate> {
-        None
-    }
-
     /// 請求書を永続化記録へ符号化する（plugin の再起動をまたいで回収するため。NET-1・#2604）。
     /// 既定は `None`（永続化しない。再起動で請求書を失い、手動回収になる）。
     fn encode_claim(&self, _claim: &Self::FailedCreate) -> Option<String> {
@@ -546,8 +540,6 @@ struct LeakedCreate<F> {
 
 struct Registry<N, C, F, A> {
     networks: HashMap<String, NetworkEntry<N, F>>,
-    /// このプロセスが作った（取り残した作成を含む）名前。作った順で、記録が外れた名前は次の作成で落とす。
-    created: Vec<NetworkName>,
     /// コンテナ ID（文字列）→ 記録。同じコンテナはネットワークを問わず 1 件だけ（契約 7・8）。
     containers: HashMap<String, ContainerEntry<C, A>>,
 }
@@ -559,16 +551,6 @@ type BackendRegistry<B> = Registry<
     <B as NetsetupBackend>::FailedCreate,
     <B as NetsetupBackend>::FailedAttach,
 >;
-
-/// [`NetsetupNetwork::release_created`] で解放できなかったネットワークの件数。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ReleaseReport {
-    /// 請求書を置き場に残した件数（再起動後の `delete_network` で回収できる）。
-    pub recorded: usize,
-    /// 記録も残せなかった件数（手動回収）。
-    pub unrecorded: usize,
-}
 
 /// `NetworkPlugin` を netsetup の操作単位で実装する（CRI-7・PLUG-1）。
 ///
@@ -700,13 +682,12 @@ impl<B: NetsetupBackend> NetsetupNetwork<B> {
             }
         }
         if broken > 0 {
-            eprintln!("netsetup: {broken} unusable pending-reclaim record(s)");
+            eprintln!("fandhe-container-plugin-cri: {broken} unusable pending-reclaim record(s)");
         }
         Ok(Self {
             backend,
             state: Mutex::new(Registry {
                 networks,
-                created: Vec::new(),
                 containers,
             }),
             recorder,
@@ -714,64 +695,11 @@ impl<B: NetsetupBackend> NetsetupNetwork<B> {
         })
     }
 
-    /// 終了の前に、このプロセスが作って残っているネットワークを作った順の逆で解放する（NET-1・REPAIR-3）。
-    ///
-    /// 解放は `delete_network` と同じ経路。解放できなかったものは請求書を置き場へ書き、次の起動の
-    /// [`with_reclaim_store`](Self::with_reclaim_store) が回収待ちとして読む。起動時に読み込んだ回収待ちには触れない。
-    /// 期限は netlink の要求ごとで、全体の期限は無い。`Err` は状態が壊れていて何も判定できないとき。
-    pub fn release_created(&self) -> Result<ReleaseReport, TraitError> {
-        let created = std::mem::take(&mut self.lock()?.created);
-        let mut report = ReleaseReport::default();
-        for name in created.iter().rev() {
-            if !self.lock()?.networks.contains_key(name.as_str())
-                || self
-                    .delete_network(&DeleteNetworkRequest::new(name.clone()))
-                    .is_ok()
-            {
-                continue;
-            }
-            if self.record_unreleased(name.as_str())? {
-                report.recorded += 1;
-            } else {
-                report.unrecorded += 1;
-            }
-        }
-        Ok(report)
-    }
-
-    /// 解放できなかったネットワークの請求書を置き場へ書く。残った資源をすべて記録できたときだけ `true`。
-    /// 同名で中身の違う記録は別プロセスの請求書なので上書きしない。コンテナの資源は請求書に載らない。
-    fn record_unreleased(&self, name: &str) -> Result<bool, TraitError> {
-        let reg = self.lock()?;
-        let created = reg
-            .networks
-            .get(name)
-            .and_then(|n| n.handle.as_ref())
-            .and_then(|h| self.backend.created_claim(h));
-        let claim = created.as_ref().or_else(|| {
-            let leaked = reg.networks.get(name)?.leaked.as_ref()?;
-            leaked.claim.as_ref()
-        });
-        let record = claim.and_then(|c| self.backend.encode_claim(c));
-        let (Some(store), Some(record)) = (&self.store, record) else {
-            return Ok(false);
-        };
-        let Ok(stored) = store.load() else {
-            return Ok(false);
-        };
-        let saved = match stored.claims.iter().find(|c| c.name == name) {
-            Some(existing) => existing.record.as_ref() == Some(&record),
-            None => store.save(name, &record).is_ok(),
-        };
-        Ok(saved && !reg.containers.values().any(|c| c.network == name))
-    }
-
     fn build(backend: B, recorder: Option<Arc<OpRecorder>>) -> Self {
         Self {
             backend,
             state: Mutex::new(Registry {
                 networks: HashMap::new(),
-                created: Vec::new(),
                 containers: HashMap::new(),
             }),
             recorder,
@@ -957,9 +885,6 @@ impl<B: NetsetupBackend> NetsetupNetwork<B> {
                 ),
             ));
         }
-        reg.created
-            .retain(|n| reg.networks.contains_key(n.as_str()));
-        reg.created.push(req.name().clone());
         // 取り残し・結果不明は回収を確認できるまで記録を保持し、MAX_NETWORKS に数える。
         reg.networks.insert(
             req.name().as_str().to_owned(),
@@ -1945,10 +1870,6 @@ mod linux {
                 ports: PortRegistry::new(),
                 published: Vec::new(),
             })
-        }
-
-        fn created_claim(&self, network: &Self::Network) -> Option<Self::FailedCreate> {
-            Some(FailedCreateClaim::from_created(&network.created))
         }
 
         fn encode_claim(&self, claim: &Self::FailedCreate) -> Option<String> {

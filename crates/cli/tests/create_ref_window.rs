@@ -13,13 +13,12 @@
 //!   当たり、`create` が待ち始めてから 5 秒を過ぎて再開すると、再開後に期限切れになる。
 //! - 確率（見積もり。計測値ではない）: 再試行の間隔 1ms に対し、その間は 100ns ほどなので、5 秒を超えて止める試験で
 //!   1 回あたり約 1 万分の 1。すぐ再開する試験では起きない（計算機が 5 秒近く止まったときを除く）。
-//! - 見分け方: 再開の直後の `finish()` の照合で、終了コードが 0 でなく 4（`Timeout`）になる。窓の中の照合は通った後に
-//!   落ちる。照合は弱めず、頻度を記録して止め方を見直す。
+//! - 見分け方: 再開の直後の `finish()` の照合で、終了コードが 0 でなく 7（`Timeout`。ERR-2）になる。窓の中の照合は
+//!   通った後に落ちる。照合は弱めず、頻度を記録して止め方を見直す。
 
 #![cfg(target_os = "linux")]
 
 use std::fs::File;
-use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -27,6 +26,9 @@ use std::time::{Duration, Instant};
 
 #[path = "support/image_fixture.rs"]
 mod image_fixture;
+// 子の期限つき回収・外部コマンドの期限つき実行の共有補助（REPAIR-5）。
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
 // 一時領域の親を tmpfiles の flock 走査から守る共有部品（CORE-5・REPAIR-12）。
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
@@ -52,56 +54,54 @@ fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
     }
 }
 
-/// CLI の実バイナリの子。drop で必ず kill して回収する（SIGSTOP 中でも SIGKILL は効く）。
-struct Cli(Child);
+/// CLI の実バイナリの子。drop で必ず kill して期限つきで回収する（SIGSTOP 中でも SIGKILL は効く）。
+struct Cli {
+    child: Child,
+    /// stdout・stderr の受け皿。パイプは子孫が握ると EOF が来ず無期限に待つため、ファイルで受ける。
+    out: PathBuf,
+    err: PathBuf,
+}
 
 impl Cli {
-    fn spawn(env: &Env, args: &[&str]) -> Self {
-        Self(
-            Command::new(env!("CARGO_BIN_EXE_fandhe-container"))
-                .arg("--root")
-                .arg(&env.state)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn cli"),
-        )
+    fn spawn(env: &Env, name: &str, args: &[&str]) -> Self {
+        let out = env.scratch.path().join(format!("{name}.out"));
+        let err = env.scratch.path().join(format!("{name}.err"));
+        let child = Command::new(env!("CARGO_BIN_EXE_fandhe-container"))
+            .arg("--root")
+            .arg(&env.state)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(File::create_new(&out).unwrap())
+            .stderr(File::create_new(&err).unwrap())
+            .spawn()
+            .expect("spawn cli");
+        Self { child, out, err }
     }
 
-    /// 終了を待ち、（終了コード・stdout・stderr）を返す。出力は短いのでパイプは詰まらない。
+    /// 終了を待ち、（終了コード・stdout・stderr）を返す。
     fn finish(mut self) -> (Option<i32>, String, String) {
-        let mut code = None;
-        wait_for("the cli to exit", || {
-            code = self.0.try_wait().expect("try_wait");
-            code.is_some()
-        });
-        let (mut out, mut err) = (String::new(), String::new());
-        let c = &mut self.0;
-        c.stdout.take().unwrap().read_to_string(&mut out).unwrap();
-        c.stderr.take().unwrap().read_to_string(&mut err).unwrap();
-        (code.and_then(|s| s.code()), out, err)
+        let status = reap::wait_within(&mut self.child, LIMIT).expect("cli exit");
+        let read = |p: &Path| std::fs::read_to_string(p).expect("read cli output");
+        (status.code(), read(&self.out), read(&self.err))
     }
 
     /// 自分の子（未回収なので番号は再利用されない）へ signal を送る。
     fn signal(&self, name: &str) {
-        let st = Command::new("/bin/sh")
-            .args(["-c", r#"kill -s "$1" "$2""#, "sh", name])
-            .arg(self.0.id().to_string())
-            .status()
-            .expect("run kill");
+        let mut kill = Command::new("/bin/sh");
+        kill.args(["-c", r#"kill -s "$1" "$2""#, "sh", name])
+            .arg(self.child.id().to_string());
+        let st = reap::run_within(&mut kill, LIMIT).expect("run kill");
         assert!(st.success(), "kill -s {name} failed");
     }
 
     fn assert_running(&mut self, id: &str) {
-        let exited = self.0.try_wait().expect("try_wait");
+        let exited = self.child.try_wait().expect("try_wait");
         assert!(exited.is_none(), "create {id} left the window: {exited:?}");
     }
 
     /// `path` を開いているか。
     fn has_open(&self, path: &Path) -> bool {
-        std::fs::read_dir(format!("/proc/{}/fd", self.0.id()))
+        std::fs::read_dir(format!("/proc/{}/fd", self.child.id()))
             .expect("fd dir")
             .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
             .any(|p| p == path)
@@ -109,7 +109,8 @@ impl Cli {
 
     /// `/proc/<pid>/stat` の状態が停止（`T`）か。
     fn is_stopped(&self) -> bool {
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.0.id())).expect("stat");
+        let stat =
+            std::fs::read_to_string(format!("/proc/{}/stat", self.child.id())).expect("stat");
         // comm は括弧を含みうるので、最後の `)` の後ろを読む。
         stat.rsplit(')')
             .next()
@@ -119,8 +120,7 @@ impl Cli {
 
 impl Drop for Cli {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        reap::reap_on_drop(&mut self.child);
     }
 }
 
@@ -169,6 +169,7 @@ impl Env {
         std::fs::write(bundle.join("config.json"), CONFIG).unwrap();
         Cli::spawn(
             self,
+            id,
             &[
                 "create",
                 "--image-root",

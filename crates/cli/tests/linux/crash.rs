@@ -14,7 +14,8 @@
 //!
 //! 主張の範囲: SIGKILL ではページキャッシュは残る。電源断・カーネルクラッシュ後の媒体への永続化（IO-2）
 //! は対象外で、`docs/design/io-power-loss-verification.md`（#1965）の範囲。回復処理（`recover_pending_deletion`）
-//! 自体の途中での再クラッシュも扱わない。件数と段階の分布の妥当性の判断は人間担当の #668（TASK-184.h1）。
+//! 自体の途中での再クラッシュは [`recrash`] が扱う。回復の経路は実機層と同じなので、既定のテスト集合でだけ回す。
+//! 件数と段階の分布の妥当性の判断は人間担当の #668（TASK-184.h1）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -635,8 +636,37 @@ fn trial(ctx: &Ctx, op: OpKind, tpl: &Tpl, trigger: Trigger, run: usize) -> Resu
     let end = supervise(child, trigger, &probe).map_err(|e| format!("{what}: {e}"))?;
     let phase = classify(&dir, tpl).map_err(|e| format!("{what}: {e}"))?;
 
+    let outcome = check_recovery(&dir, op, tpl, phase, &what)?;
+    let crashed = matches!(end, End::Killed);
+    eprintln!(
+        "info: crash op={} trigger={} run={run} phase={} outcome={} signal={}",
+        op.name(),
+        trigger.name(),
+        phase.name(),
+        if outcome == Outcome::Before {
+            "before"
+        } else {
+            "after"
+        },
+        if crashed { "9" } else { "none" }
+    );
+    Ok(Rec {
+        phase,
+        outcome,
+        crashed,
+    })
+}
+
+/// `trial` の手順 4・5。`dir` を回復し、`phase` に対応する状態への収束・冪等・残り物なし・GC での不変を照合する。
+fn check_recovery(
+    dir: &Path,
+    op: OpKind,
+    tpl: &Tpl,
+    phase: Phase,
+    what: &str,
+) -> Result<Outcome, String> {
     // 再起動後の GC の入口。ここでロールフォワードが走る。
-    let (snap, rec) = snapshot(&dir).map_err(|e| format!("{what}: recovery snapshot: {e}"))?;
+    let (snap, rec) = snapshot(dir).map_err(|e| format!("{what}: recovery snapshot: {e}"))?;
     match (phase, &rec) {
         (Phase::JournalWritten | Phase::MidUnlink, Some(r)) | (Phase::Unlinked, Some(r)) => {
             if r.durability != DeletionDurability::Confirmed
@@ -688,14 +718,14 @@ fn trial(ctx: &Ctx, op: OpKind, tpl: &Tpl, trigger: Trigger, run: usize) -> Resu
         ));
     }
     // 冪等と後始末。
-    let store = ImageStore::open(&dir).map_err(|e| format!("{what}: open: {e:?}"))?;
+    let store = ImageStore::open(dir).map_err(|e| format!("{what}: open: {e:?}"))?;
     if let Some(r) = store
         .recover_pending_deletion()
         .map_err(|e| format!("{what}: second recovery: {e:?}"))?
     {
         return Err(format!("{what}: second recovery was not a no-op: {r:?}"));
     }
-    let left = leftovers(&dir).map_err(|e| format!("{what}: {e}"))?;
+    let left = leftovers(dir).map_err(|e| format!("{what}: {e}"))?;
     if !left.is_empty() {
         return Err(format!(
             "{what}: journal or temporary files remained: {left:?}"
@@ -715,7 +745,7 @@ fn trial(ctx: &Ctx, op: OpKind, tpl: &Tpl, trigger: Trigger, run: usize) -> Resu
         }
     }
     drop(store);
-    let (post, rec2) = snapshot(&dir).map_err(|e| format!("{what}: gc snapshot: {e}"))?;
+    let (post, rec2) = snapshot(dir).map_err(|e| format!("{what}: gc snapshot: {e}"))?;
     if rec2.is_some() {
         return Err(format!("{what}: a recovery ran after the GC"));
     }
@@ -730,24 +760,69 @@ fn trial(ctx: &Ctx, op: OpKind, tpl: &Tpl, trigger: Trigger, run: usize) -> Resu
             post.diff(want_post)
         ));
     }
-    let crashed = matches!(end, End::Killed);
-    eprintln!(
-        "info: crash op={} trigger={} run={run} phase={} outcome={} signal={}",
-        op.name(),
-        trigger.name(),
-        phase.name(),
-        if outcome == Outcome::Before {
-            "before"
-        } else {
-            "after"
-        },
-        if crashed { "9" } else { "none" }
-    );
-    Ok(Rec {
-        phase,
-        outcome,
-        crashed,
-    })
+    Ok(outcome)
+}
+
+/// 回復の途中での再クラッシュを観測するまでの試行の上限。
+///
+/// 予定の blob は約 3,000 件で、Linux arm64 の実測では 2 回の kill とも消え始めの 10 件以内で止まり、20 回とも
+/// 1 回目の試行で観測できた。24 回は、kill の届くのが遅い計算機のための余裕（1 回 0.2 秒ほど）。
+const RECRASH_RUNS: usize = 24;
+
+/// OCI-7・REPAIR-12: 削除を途中で SIGKILL し、その回復も途中で SIGKILL してから、次の回復が「削除後」に収束する。
+///
+/// - 2 つ目の子は `prune` の再入口。ロックの取得時に回復が走り、残りの blob を消す
+/// - 回復の途中の判定: ジャーナルがあり、残りの blob が 1 回目の kill の後より少なく 0 より多い
+/// - 途中に当たらない試行も同じ照合を通す。上限まで当たらなければ失敗にする
+fn recrash(ctx: &Ctx, tpl: &Tpl) -> Result<(), String> {
+    let started = Instant::now();
+    let dir = ctx.work.join(TRIAL_DIR);
+    let remaining = || -> Vec<String> {
+        let blobs = blob_dir(&dir);
+        let exists = |n: &&String| fs::symlink_metadata(blobs.join(n)).is_ok();
+        tpl.planned.iter().filter(exists).cloned().collect()
+    };
+    for run in 1..=RECRASH_RUNS {
+        let what = format!("recrash run={run}");
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|e| format!("{what}: clear trial dir: {e}"))?;
+        }
+        copy_tree(&tpl.dir, &dir)?;
+        let kill_at_first_blob = |planned: &[String]| -> Result<(Phase, End), String> {
+            let probe = Probe::new(&dir, planned);
+            let child = spawn_child(ctx, OpKind::Prune, &dir)?;
+            let end = supervise(child, Trigger::FirstBlob, &probe)?;
+            Ok((classify(&dir, tpl)?, end))
+        };
+        let (first, _) = kill_at_first_blob(&tpl.planned).map_err(|e| format!("{what}: {e}"))?;
+        let left = remaining();
+        let (second, end) =
+            kill_at_first_blob(&left).map_err(|e| format!("{what}: in recovery: {e}"))?;
+        let left_again = remaining().len();
+        let outcome = check_recovery(&dir, OpKind::Prune, tpl, second, &what)?;
+        expect(
+            outcome == Outcome::After,
+            &format!("{what}: converged to {outcome:?}, want After"),
+        )?;
+        let hit = first == Phase::MidUnlink
+            && second == Phase::MidUnlink
+            && matches!(end, End::Killed)
+            && left_again < left.len();
+        eprintln!(
+            "info: recrash run={run} first={} second={} blobs={}->{}->{left_again} hit={hit} secs={:.1}",
+            first.name(),
+            second.name(),
+            tpl.planned.len(),
+            left.len(),
+            started.elapsed().as_secs_f64()
+        );
+        if hit {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "no crash was observed inside a recovery in {RECRASH_RUNS} runs"
+    ))
 }
 
 /// テンプレートを作り、対照（kill なし）の完走で期待する「削除後」を採って手で決めた期待値と照合する。
@@ -987,18 +1062,18 @@ const PRUNE_TRIGGERS: [Trigger; 5] = [
 ///
 /// 空振り防止: prune は `mid-unlink`（予定した blob の一部だけが消えた段階）、rm はジャーナルありの段階を 1 回以上
 /// 観測することを必須にする。予定の回数で観測できなければ、上限つきで追加の試行を重ねる。
-/// 分布は情報行（`info: crash ...`）で出す。
+/// 分布は情報行（`info: crash ...`）で出す。戻り値は prune のテンプレート。
 fn run_all(
     ctx: &Ctx,
     rm_runs: usize,
     prune_runs: usize,
     attach: &mut dyn FnMut(&Path, &str, &str) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<Tpl, String> {
     let rm = build_template(ctx, OpKind::Rm, attach)?;
     run_op(ctx, OpKind::Rm, &rm, &RM_TRIGGERS, rm_runs)?;
     let prune = build_template(ctx, OpKind::Prune, attach)?;
     run_op(ctx, OpKind::Prune, &prune, &PRUNE_TRIGGERS, prune_runs)?;
-    Ok(())
+    Ok(prune)
 }
 
 /// 実機シナリオ（`--ignored --scenario crash`）。コンテナ参照は CLI の実 `create --image` で付ける。
@@ -1080,7 +1155,7 @@ pub(super) fn offline_self_check() -> Result<(), String> {
             .map_err(|e| format!("bind ref: {e:?}"))?;
         Ok(())
     };
-    let r = run_all(&ctx, 1, 1, &mut attach);
+    let r = run_all(&ctx, 1, 1, &mut attach).and_then(|prune| recrash(&ctx, &prune));
     if r.is_ok() {
         // 親の作業領域（scratch root）は、後続の自己検証が共有するためここでは消さない。
         let _ = fs::remove_dir_all(&work);

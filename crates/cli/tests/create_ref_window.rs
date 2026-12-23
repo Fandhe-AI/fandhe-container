@@ -18,6 +18,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -183,6 +184,21 @@ impl Env {
         )
     }
 
+    /// 実 CLI の `image prune` を通し、整列した stdout の行を返す。
+    fn prune(&self, name: &str) -> Vec<String> {
+        let args = [
+            "image",
+            "prune",
+            "--image-root",
+            self.images.to_str().unwrap(),
+        ];
+        let (code, out, err) = Cli::spawn(self, name, &args).finish();
+        assert_eq!((code, err.as_str()), (Some(0), ""), "image prune: {out}");
+        let mut lines: Vec<String> = out.lines().map(str::to_owned).collect();
+        lines.sort();
+        lines
+    }
+
     /// （未確定の参照, 確定の参照）。`images` の並び順で返す。
     fn refs(&self, images: &[&SeededImage]) -> (Vec<Ref>, Vec<Ref>) {
         let guard = self.store.lock().expect("image store lock");
@@ -251,10 +267,38 @@ impl Env {
             .map(|r| r.status().state())
             .map_err(|e| e.code())
     }
+
+    /// 在庫の manifest と `blobs/sha256` が `images` とちょうど一致する。
+    fn assert_inventory(&self, images: &[&SeededImage]) {
+        let mut want: Vec<String> = images.iter().map(|i| i.manifest.to_string()).collect();
+        want.sort();
+        let guard = self.store.lock().expect("image store lock");
+        let mut got: Vec<String> = guard.manifests().map(|(d, _)| d.to_string()).collect();
+        got.sort();
+        assert_eq!(got, want, "manifests");
+        let want: BTreeSet<String> = images.iter().flat_map(|i| blobs(i)).collect();
+        let got: BTreeSet<String> = std::fs::read_dir(self.images.join("blobs/sha256"))
+            .unwrap()
+            .map(|e| format!("sha256:{}", e.unwrap().file_name().to_str().unwrap()))
+            .collect();
+        assert_eq!(got, want, "blobs");
+    }
 }
 
 fn reference(id: &str, image: &SeededImage) -> Ref {
     (id.to_owned(), image.manifest.as_str().to_owned())
+}
+
+/// config とレイヤーの digest。
+fn blobs(image: &SeededImage) -> BTreeSet<String> {
+    let all = image.layers.iter().chain([&image.config]);
+    all.map(|d| d.as_str().to_owned()).collect()
+}
+
+fn blob_size(env: &Env, digest: &str) -> u64 {
+    let hex = digest.strip_prefix("sha256:").unwrap();
+    let path: &Path = &env.images.join("blobs/sha256").join(hex);
+    std::fs::metadata(path).unwrap().len()
 }
 
 /// OCI-7・OCI-6: 実 `create` の窓の中では参照は未確定の 1 件だけで状態は無く、完了すると確定の 1 件と
@@ -278,4 +322,47 @@ fn oci7_oci6_real_create_holds_one_unbound_ref_until_state_is_created() {
         (vec![], vec![reference("c-a", &image)])
     );
     assert_eq!(env.state_of("c-a"), Ok(ContainerState::Created));
+    env.assert_inventory(&[&image]);
+}
+
+/// OCI-7・OCI-6: 実 `create` が窓にいる間は、ゲートの排他が取れず `image prune` は未確定の参照を 1 件も外さない。
+/// `create` が終わると、強制終了した別の `create` の参照とイメージだけが回収される。
+#[test]
+fn oci7_oci6_reconcile_waits_for_the_real_create_then_reclaims_only_the_killed_one() {
+    let env = Env::new();
+    let (a, b) = (env.seed("a"), env.seed("b"));
+
+    // b の create を窓の中で SIGKILL し、未確定の参照を残す。
+    let (killed, lock) = env.enter_window("c-b", &b);
+    drop(killed);
+    lock.unlock().expect("unlock");
+    let create = env.stop_in_window("c-a", &a);
+
+    let both = vec![reference("c-a", &a), reference("c-b", &b)];
+    // 取れないことを確かめるだけなので、待ちは短くする。
+    let store = ImageStore::open(&env.images).unwrap();
+    let store = store.with_timeout(Duration::from_secs(1));
+    assert!(store.quiesce_container_creates().expect("gate").is_none());
+    assert_eq!(env.prune("prune-1"), ["reclaimed-bytes\t0"]);
+    assert_eq!(env.refs(&[&a, &b]), (both, vec![]));
+    env.assert_inventory(&[&a, &b]);
+
+    create.signal("CONT");
+    assert_eq!(create.finish(), (Some(0), String::new(), String::new()));
+    // 標準の 3 層は a と共有するので残り、消えるのは b だけの config と 1 層。
+    let only_b: Vec<String> = blobs(&b).difference(&blobs(&a)).cloned().collect();
+    assert_eq!(only_b.len(), 2);
+    let bytes: u64 = only_b.iter().map(|d| blob_size(&env, d)).sum();
+    let mut want: Vec<String> = only_b
+        .iter()
+        .map(|d| format!("deleted-blob\t{d}"))
+        .collect();
+    want.push(format!("deleted\t{}", b.manifest));
+    want.push(format!("reclaimed-bytes\t{bytes}"));
+    want.sort();
+    assert_eq!(env.prune("prune-2"), want);
+    assert_eq!(env.refs(&[&a, &b]), (vec![], vec![reference("c-a", &a)]));
+    assert_eq!(env.state_of("c-a"), Ok(ContainerState::Created));
+    assert_eq!(env.state_of("c-b"), Err(ErrorCode::NotFound));
+    env.assert_inventory(&[&a]);
 }

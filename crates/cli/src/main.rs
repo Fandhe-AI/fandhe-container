@@ -164,7 +164,7 @@ fn write_stderr_fallback(r: &Report) {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    if !bytes.is_empty() && stderr_pipe::write(&bytes) {
+    if !bytes.is_empty() && stderr_pipe::write(&bytes) == stderr_pipe::PipeWrite::Written {
         return;
     }
     // plugin feature が無効なら socket へ待たずに書く手段（plugin crate の `write_stderr_nonblocking`）が無いため書かない。

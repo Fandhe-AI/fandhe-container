@@ -1349,6 +1349,71 @@ fn err1_4929_error_line_reaches_a_pipe_without_threads() {
     assert_failure(&out, 2, USAGE_JSON);
 }
 
+/// ERR-1・REPAIR-5（#5772）: スレッドを作れなくても `delete` は成功のまま終わり、できなかった後始末の警告を pipe へ
+/// 1 行ずつ出す。
+#[cfg(target_os = "linux")]
+#[test]
+fn err1_repair5_5772_delete_succeeds_without_threads() {
+    if nproc_limit::skip_if_exempt("err1_repair5_5772_delete_succeeds_without_threads") {
+        return;
+    }
+    nproc_limit::require_prlimit();
+    let tmp = TmpDir::new("del-nothreads");
+    let cli = std::path::Path::new(env!("CARGO_BIN_EXE_fandhe-container"));
+    let (root, root_s) = prepare_c1(&tmp, cli);
+    let script = format!("{LOWER_NPROC}; exec \"$0\" \"$@\"");
+    let out = run_exe_env(
+        std::path::Path::new("/bin/sh"),
+        &[
+            "-c",
+            &script,
+            env!("CARGO_BIN_EXE_fandhe-container"),
+            "--root",
+            &root_s,
+            "delete",
+            "c1",
+        ],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!root.join("c1").exists());
+    let warning = |(event, message): (&str, &str)| {
+        format!(
+            "{{\"level\":\"warn\",\"event\":\"{event}\",\"code\":\"TIMEOUT\",\"message\":\"{message}\"}}\n"
+        )
+    };
+    let want = [
+        (
+            "supervisor_log_removal_failed",
+            "supervisor log removal did not finish within the deadline; leftover logs may remain",
+        ),
+        (
+            "container_log_removal_failed",
+            "container log removal failed; leftover logs may remain",
+        ),
+        (
+            "container_options_removal_failed",
+            "container options file or CDI hook work directory removal failed; a leftover may remain",
+        ),
+        (
+            "etc_files_removal_failed",
+            "container etc files removal failed; leftover files may remain",
+        ),
+        (
+            "pasta_run_dir_removal_failed",
+            "pasta run directory removal failed; leftover files may remain",
+        ),
+        (
+            "up_env_removal_failed",
+            "service env files removal failed; leftover files may remain",
+        ),
+    ]
+    .map(warning)
+    .concat();
+    assert_eq!(stderr, want);
+}
+
 /// SEC-4・REPAIR-4・ERR-1（#4929）: 子がプロセス数の上限に達して sink が失敗通知を出せなくても、`exec` の
 /// stderr に種別の 1 行がちょうど 1 回出て、最後の行はエラー行のまま。終了コードも変わらない。
 #[cfg(target_os = "linux")]

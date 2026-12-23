@@ -52,6 +52,12 @@ mod json;
 pub mod setup;
 #[cfg(unix)]
 pub mod signals;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[doc(hidden)]
+pub mod stderr_pipe;
 #[cfg(unix)]
 pub(crate) mod sys;
 #[cfg(windows)]
@@ -59,6 +65,10 @@ pub(crate) mod sys;
 pub(crate) mod sys;
 #[cfg(target_os = "linux")]
 pub(crate) mod user_scope;
+
+/// 縮退出力の 1 回の書き込みの上限。Linux の `PIPE_BUF` で、これ以下の pipe への書き込みは途中で切れない。
+#[doc(hidden)]
+pub const FALLBACK_MAX: usize = 4096;
 
 /// コンソールの制御イベントの試験の入口（WIN-1・ERR-2・#5249。feature `signal-test-support` の Windows だけ）。
 #[cfg(all(windows, feature = "signal-test-support"))]

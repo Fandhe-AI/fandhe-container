@@ -13,7 +13,7 @@ const O_NONBLOCK: i32 = 0o4000;
 /// stderr が pipe なら `bytes` を 1 回で書く。書けたかを返す（pipe 以外・満杯・開き直しの失敗は `false`）。
 ///
 /// [`FALLBACK_MAX`]（`PIPE_BUF`）を超える `bytes` は途中で切れ得るため、書かずに `false` を返す。
-pub(crate) fn write(bytes: &[u8]) -> bool {
+pub fn write(bytes: &[u8]) -> bool {
     write_to(io::stderr(), bytes)
 }
 

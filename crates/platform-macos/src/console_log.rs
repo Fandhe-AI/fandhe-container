@@ -16,8 +16,8 @@
 //! - モード: 新規作成は 0600。既存ファイルが group / other に読み書き可なら `config` の open が拒否する。
 //! - 回転（MAC-1・REPAIR-4）: 上限は 1 ファイル・1 回の起動あたり [`MAX_CONSOLE_LOG_BYTES`]（1 MiB）、世代は
 //!   [`CONSOLE_LOG_GENERATIONS`]（3。SUP-7 と同じ）。起動中は回転せず、世代送りは `open_serial_console` が書き出しの直前に行う。
-//! - 削除: stop・`Vm` の drop・起動失敗では残す（診断材料）。delete で全世代を消す `VmConfigSpec::remove_console_logs` の
-//!   配線は plugin-macos の delete 実装（現状 `UNIMPLEMENTED`。docs/design/plugin-backend-wiring.md 4.3）待ち。
+//! - 削除: stop・`Vm` の drop・起動失敗では残す（診断材料）。plugin-macos の delete が、VM を止めてハンドルを
+//!   手放した後に `VmConfigSpec::remove_console_logs` で全世代を消す（#5327。docs/design/macos-vm-strategy.md）。
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};

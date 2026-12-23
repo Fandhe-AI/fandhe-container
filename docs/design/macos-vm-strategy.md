@@ -57,7 +57,13 @@ macOS バックエンドの VM 利用方式（既定とオプション）を定�
 
 - 上限: 1 ファイル・1 回の起動あたり 1 MiB（`MAX_CONSOLE_LOG_BYTES`）、世代は現在を含め 3（`CONSOLE_LOG_GENERATIONS`。`<name>`・`<name>.1`・`<name>.2`）。supervisor のログ（#2067・SUP-7）と同じ値と番号規則（新しいほど小さい）で、パス 1 つあたりの総量は約 3 MiB。起動中は回転せず上限で切る（ブートログの先頭を残すため）。 回転・新規ファイルの open・書き出しへの引き渡し、および全世代の削除は、排他用ファイル `<name>.0`（世代と衝突しない番号。回転で変わらない）の lock を通して持ち、同じログパスの二重書き出しと使用中の削除を拒否する。回転と削除の結果・件数・所要時間は stderr の構造化ログ（`operation` が `rotate` / `remove`。パスは含めない）に残す（MAC-1・REPAIR-4）。
 - 回転の時機: `VmConfigSpec::open_serial_console`（`Vm::launch` が呼ぶ）が書き出しの直前に行う。現在のログが無い・空なら世代を消費しない。使用中 lock を先に取り、世代ファイルに異常（symlink・他者所有・リンク数・モード・kernel / initrd / ディスクイメージとの同一性）があれば何も動かさず拒否する。
-- 削除の時機: VM の stop・`Vm` の drop・起動失敗では残す（診断材料）。コンテナの delete で `VmConfigSpec::remove_console_logs` が現在のログと全世代を消す。core 側の配線（#1869 の設計、2026-11-13 に #2232 で承認）は済んだ。plugin-macos の delete（ゲスト内 CLI への中継の後に VM を止める。#2281）はまだこれを呼ばず、現状は部品の提供までである（#5327）。
+- 削除の時機: VM の stop・`Vm` の drop・起動失敗では残す（診断材料）。コンテナの delete で `VmConfigSpec::remove_console_logs` が現在のログと全世代を消す。core 側の配線（#1869 の設計、2026-11-13 に #2232 で承認）と plugin-macos の delete からの呼び出し（#5327）は済んだ。create・start の失敗で登録が外れたときのログも残す。
+- plugin-macos の delete での消し方（#5327）
+  - 置き場所: 登録（`Entry`）が create で組んだ `VmConfigSpec` を持ち、`MacosRuntimeAdapter::delete` が消す。ログの置き場所と構成を持つのはアダプタで、`MacosBackend` に口を足しても構成を渡し直すだけになるため、trait は変えない。
+  - 順序: VM を止める → 登録を外す → VM のハンドルを手放す → 消す。書き出しスレッドはハンドルがある間ログの lock を持ち、`remove_console_logs` は使用中のログを消さない。VM を止められなかった delete は登録もログも残す。
+  - 消せなかったとき: delete は成功のまま返し、`plugin.op` の行の末尾に `console_log_error`（固定のコード。パスは含めない）を足す。VM は止まり登録も無いので、失敗を返しても再試行は `NOT_FOUND` になり、消す手段にならない。残ったログは同じ ID の再 create で世代へ回転する。消せたときの行は変わらない。
+  - 待ちの上限: 作業スレッドで行い、1 秒（`CONSOLE_LOG_REMOVE_TIMEOUT`）と操作の予算（`OP_BUDGET` 9 秒）の残りの短い方まで待つ。ハンドルの解放は VM のキュー上で非同期に進むため、使用中の間だけ最大 0.5 秒（`CONSOLE_LOG_REMOVE_RETRY`。待ちの半分まで）やり直す。中継に渡す時間は削らないので、予算を使い切った delete ではログが残る。実 VM で解放に掛かる時間は未計測。
+  - `<id>/` のディレクトリは空で残す。`remove_console_logs` は親ディレクトリを消さず、同じ ID の再 create が使い回す（[macos-shared-vm.md](macos-shared-vm.md) 項目 2）。
 - supervisor との違い: コードは共有しない（platform-macos は supervisor へ依存しない）。共通化しない理由と再評価条件は [rotating-log-sharing.md](rotating-log-sharing.md)（#2172）。起動中の回転もしない。
 
 ### 現状の事実（実装済みを装わない。REPAIR-3）
@@ -68,7 +74,7 @@ macOS バックエンドの VM 利用方式（既定とオプション）を定�
 - I/O 共有プロトコル（IO-1）のクライアント側 UDS `connect`（`PipelineClient` の本番結合）は未実装である。plugin 境界の `UdsStream::connect`（`fandhe-container-plugin`。plugin-macos が core へ接続する経路）は実装済みで、別物である。io crate の vsock は Linux では実装済み（#1119）だが、macOS の VZ vsock（`VZVirtioSocketDevice`）は `Unimplemented` である
 - ゲスト init（指示を読んで mount し報告するもの）は `crates/guest-init` のソース（#1875）と initrd の梱包スクリプト（#1878）が済み、実機確認（#1628）が未実施である。mount 指定つきの `Vm::launch` は、実機で報告が届くかが未確認である
 - plugin 境界越しの配線（TASK-115。#384〜#390 は完了）は plugin 側で配線済みである: 起動引数と socket の解決（`startup`）・長さ接頭辞フレームの送受信ループ（`frame_loop`）・peer 認証つき `UdsStream::connect` による core への接続（socket は core が bind する。PLUG-12）・`adapter` による VM の起動・停止の platform-macos への委譲とコンテナの操作のゲスト内 CLI への中継（[macos-shared-vm.md](macos-shared-vm.md)）と `ping`・SIGTERM での `stop_all`・E2E 結合テスト
-- 要求本体は型つきの `RuntimeRequest` / `RuntimeResponse`（#4691）で、create は bundle の `config.json` と固定の設置場所のカーネル・initrd から VM の構成を組む。bind mount は未対応で断る（[plugin-backend-wiring.md](plugin-backend-wiring.md) 4.3「W7 の決定」）。core 側から plugin-macos を起動する配線（発見・検証・spawn・型つきの `ContainerRuntime` proxy）は core の入口 `plugin_backend::open_backend_runtime` として実装済みで（W3・W4。設計は [plugin-backend-wiring.md](plugin-backend-wiring.md)、2026-11-13 に #2232 で承認）、cli は起動と死活確認の後に都度起動の段階 1 の `DetachedLifecycleUnsupported` で止まる（W8・#4705。同 4.4）。`VirtiofsIoClient` / `ReconnectingVirtiofsIoClient` は plugin-macos から使われていない。コンソールログの削除（`remove_console_logs`）を呼ぶ箇所が無い。状態はプロセス内のメモリだけに持つ。動作は 1 コンテナ = 1 VM である
+- 要求本体は型つきの `RuntimeRequest` / `RuntimeResponse`（#4691）で、create は bundle の `config.json` と固定の設置場所のカーネル・initrd から VM の構成を組む。bind mount は未対応で断る（[plugin-backend-wiring.md](plugin-backend-wiring.md) 4.3「W7 の決定」）。core 側から plugin-macos を起動する配線（発見・検証・spawn・型つきの `ContainerRuntime` proxy）は core の入口 `plugin_backend::open_backend_runtime` として実装済みで（W3・W4。設計は [plugin-backend-wiring.md](plugin-backend-wiring.md)、2026-11-13 に #2232 で承認）、cli は起動と死活確認の後に都度起動の段階 1 の `DetachedLifecycleUnsupported` で止まる（W8・#4705。同 4.4）。`VirtiofsIoClient` / `ReconnectingVirtiofsIoClient` は plugin-macos から使われていない。状態はプロセス内のメモリだけに持つ。動作は 1 コンテナ = 1 VM である
 
 ## plugin 境界との関係
 

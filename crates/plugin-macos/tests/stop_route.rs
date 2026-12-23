@@ -2,6 +2,7 @@
 //!
 //! 公開 API（`MacosRuntimeAdapter`・`OpEvent`・`StopAllSummary`）だけで、`delete` の `plugin.op` 行の `stop_route` と
 //! `stop_all` の `plugin.cleanup` 行の経路ごとの件数を具体値で照合する。実 VM は使わない。
+//! delete がコンソールログと全世代を消すこと（#5327。MAC-1・MAC-4・REPAIR-4）も、本物の書き出しで確かめる。
 //! bundle が `/` 始まりのパスを要求するため unix に限る。
 #![cfg(unix)]
 
@@ -17,9 +18,10 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_guest_init::frame::ExitStatus;
 use fandhe_container_platform_macos::config::VmConfigSpec;
+use fandhe_container_platform_macos::console_log::ConsoleLogSink;
 use fandhe_container_platform_macos::error::{PlatformError, VmError, VmOp};
 use fandhe_container_platform_macos::vm::VmState;
-use fandhe_container_plugin::{RuntimeRequest, RuntimeState};
+use fandhe_container_plugin::{DeleteBody, RuntimeRequest, RuntimeState};
 use fandhe_container_plugin_macos::adapter::{
     BackendError, MacosBackend, MacosRuntimeAdapter, OpEvent, RelayReport, SHUTDOWN_BUDGET,
     StopAllSummary, StopPoll, StopRequest, StopRoute,
@@ -181,7 +183,7 @@ fn adapter(dir: &TempDir) -> (MacosRuntimeAdapter<Backend>, Backend, Events) {
     (a, backend, events)
 }
 
-fn handle_ok(a: &mut MacosRuntimeAdapter<Backend>, req: RuntimeRequest) {
+fn handle_ok<B: MacosBackend>(a: &mut MacosRuntimeAdapter<B>, req: RuntimeRequest) {
     a.handle(req).expect("request succeeds");
 }
 
@@ -418,4 +420,75 @@ fn mac4_repair5_4770_already_stopped_does_not_consume_force_reserve() {
     let s = backend.0.borrow();
     assert_eq!(s.requested, vec![2]);
     assert!(s.forced.is_empty());
+}
+
+/// 本物のコンソールログの書き出しをハンドルに持つバックエンド（ハンドルがある間、ログは使用中になる）。
+struct LoggingBackend;
+
+impl MacosBackend for LoggingBackend {
+    type Handle = ConsoleLogSink;
+
+    fn launch(&self, spec: &VmConfigSpec, _: Duration) -> Result<ConsoleLogSink, BackendError> {
+        let sink = spec.open_serial_console().expect("open console");
+        Ok(sink.expect("console is configured"))
+    }
+
+    fn stop(&self, _: &ConsoleLogSink) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn stop_timeout(&self) -> Duration {
+        Duration::from_millis(100)
+    }
+
+    fn relay(&self, _: &ConsoleLogSink, _: Duration, _: &[&[u8]]) -> (RelayReport, Vec<u8>) {
+        Backend::default().relay(&0, Duration::ZERO, &[])
+    }
+}
+
+/// MAC-1・MAC-4・REPAIR-4（#5327）: stop ではコンソールログと世代が残り、delete（force の有無とも）は VM の
+/// ハンドルを手放してから現在のログと全世代を消す。消せたときの `plugin.op` 行は `console_log_error` を持たない。
+#[test]
+fn mac1_mac4_repair4_5327_delete_removes_console_logs_and_stop_keeps_them() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let dir = TempDir::new("logs");
+    let (_, _, events) = adapter(&dir);
+    let sink = Rc::clone(&events);
+    let mut a = MacosRuntimeAdapter::new(LoggingBackend)
+        .with_guest_boot(dir.path().join("kernel"), dir.path().join("initrd"))
+        .with_shares(shares(dir.path()))
+        .with_console_log_dir(dir.path().join("console"))
+        .with_op_sink(move |e| sink.borrow_mut().push(e.clone()));
+    let b = bundle(dir.path(), "b", PLAIN);
+    for (id, force) in [("plain", false), ("forced", true)] {
+        // 前の起動のログと 1 世代。create の回転で `.1`・`.2` へ送られ、全 3 世代がそろう。
+        let logs = dir.path().join("console").join(id);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&logs)
+            .expect("log dir");
+        for name in ["console.log", "console.log.1"] {
+            let p = logs.join(name);
+            std::fs::write(&p, name).expect("old log");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+        let names = ["console.log", "console.log.1", "console.log.2"];
+        handle_ok(&mut a, create(id, &b, None));
+        handle_ok(&mut a, start(id));
+        handle_ok(&mut a, stop(id));
+        assert!(names.iter().all(|n| logs.join(n).is_file()), "{id}");
+
+        handle_ok(
+            &mut a,
+            RuntimeRequest::Delete(DeleteBody { id: rid(id), force }),
+        );
+        let left: Vec<_> = std::fs::read_dir(&logs).expect("log dir stays").collect();
+        assert!(left.is_empty(), "{id}: {left:?}");
+        let line = last_line(&events);
+        assert!(
+            line.contains("\"op\":\"delete\",\"result\":\"ok\""),
+            "{line}"
+        );
+        assert!(!line.contains("console_log_error"), "{line}");
+    }
 }

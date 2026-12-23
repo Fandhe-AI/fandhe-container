@@ -830,6 +830,11 @@ mod real_vm {
             expect_ok(call(&mut stream, id, delete("real1")), id),
             deleted("real1")
         );
+        // delete はログと全世代を消し、`<id>/` だけを残す（MAC-1・#5327）。
+        let left: Vec<_> = std::fs::read_dir(logs.join("real1"))
+            .expect("console log dir")
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
         drop(stream);
 
         let start = Instant::now();

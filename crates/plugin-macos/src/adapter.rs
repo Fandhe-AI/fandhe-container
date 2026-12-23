@@ -18,8 +18,10 @@
 //! - ファイルシステムに触れる処理は作業スレッドへ隔離して期限つきで待つ。期限超過は `TIMEOUT`、作業枠が
 //!   埋まっていれば `UNAVAILABLE`。create の VM 起動の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）。
 //!   start の中継が失敗したら、アダプタが送る前に止めたもの以外は VM を止めて登録を外す（REPAIR-3・REPAIR-5）
+//! - delete は VM を止めて登録を外した後にコンソールログと全世代を消す。消せなくても delete は成功し、`plugin.op` の
+//!   `console_log_error` に残す（MAC-1・REPAIR-4・#5327。docs/design/macos-vm-strategy.md「コンソールログの保持」）
 //! - 停止未確認の VM は登録に残る。同時実行上限に算入され、停止できないまま残れば `plugin.cleanup` の `remaining` に出る（REPAIR-3）
-//! - 未実装: コンソールログの削除（delete 時）・bind mount（ゲスト側パスへの書き換え。それまで `UNIMPLEMENTED`）・rootfs ブロックデバイス・
+//! - 未実装: bind mount（ゲスト側パスへの書き換え。それまで `UNIMPLEMENTED`）・rootfs ブロックデバイス・
 //!   CPU / メモリ指定。MAC-4 の既定方式（常駐 VM 共用 + 軽量プロセス分離）は未実装（TASK-191）。状態はプロセス内メモリのみ
 //! - 実機未確認: 期限超過で残った作業スレッドが Virtualization.framework の呼び出し中にプロセスが終了した場合の挙動
 
@@ -105,6 +107,14 @@ pub const CREATE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(3);
 /// create の `Vm::launch` が構成構築時に行う共有ディレクトリ配下の走査の期限（`OpTimeouts::with_share_scan`。
 /// REPAIR-5・MAC-1）。共有は bundle のディレクトリだけに絞るため、走査も bundle の下に限る。
 pub const SHARE_SCAN_TIMEOUT: Duration = Duration::from_secs(1);
+/// delete がコンソールログの削除を作業スレッドで待つ上限（操作の予算の残りの方が短ければそちら。REPAIR-5・#5327）。
+pub const CONSOLE_LOG_REMOVE_TIMEOUT: Duration = Duration::from_secs(1);
+/// ログが使用中の間、削除をやり直す時間（待ちの半分を超えない）。
+///
+/// 書き出しスレッドの lock は、VM のハンドルを手放した後に VM のキュー上で進む解放が済むまで残るため、使用中だけを
+/// やり直す。1 回の試行は lock の猶予（platform-macos の 250 ms）で終わるので、最後の試行も
+/// [`CONSOLE_LOG_REMOVE_TIMEOUT`] に収まり、期限切れではなく使用中として記録できる。
+pub const CONSOLE_LOG_REMOVE_RETRY: Duration = Duration::from_millis(500);
 /// 接続終了後の一括停止に使う総予算。core の `ResidentPlugin` は接続を閉じて 5 秒の猶予後に
 /// 強制終了するため、それより短くして `plugin.cleanup` の報告まで完了させる（REPAIR-5）。
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(4);
@@ -149,6 +159,14 @@ const RELAY_CONNECT_FAILED: &str = "connect-failed";
 const RELAY_NO_TIME: &str = "no-time";
 /// 中継の記録の語彙: VM の vsock 接続の枠が埋まったまま空かなかった（`vsock.too_many_in_flight`）。
 const RELAY_CONNECT_BUSY: &str = "connect-busy";
+/// ログの削除の記録の語彙: 予算が残らず始めなかった。
+const LOG_REMOVE_NO_TIME: &str = "no-time";
+/// ログの削除の記録の語彙: 期限までに終わらなかった（応答しないファイルシステムなど）。
+const LOG_REMOVE_TIMEOUT: &str = "timeout";
+/// ログの削除の記録の語彙: 作業スレッドの枠が埋まっていて始めなかった。
+const LOG_REMOVE_BUSY: &str = "busy";
+/// ログの削除の記録の語彙: 作業スレッドを起動できない・結果を返さずに終わった。
+const LOG_REMOVE_WORKER_FAILED: &str = "worker-failed";
 /// 枠が埋まっていたときの再試行の回数（初回を除く。REPAIR-5・#5382）。
 ///
 /// 遅れた完了で枠が返る分を拾うため数回だけ待つ。VM は止めない・作り直さない（同じ VM のコンテナを巻き込み、
@@ -553,6 +571,8 @@ struct Entry<H> {
     state: State<H>,
     /// status 応答で返すインスタンス識別子（create の要求の値か、本 plugin が割り当てた値）。
     instance: u64,
+    /// create が起動に使った VM の構成。delete がコンソールログを消すために持つ（MAC-1・#5327）。
+    spec: VmConfigSpec,
 }
 
 /// VM がどの経路で止まったか（`plugin.op` の `stop_route` と `plugin.cleanup` の件数の語彙。REPAIR-4・MAC-4）。
@@ -631,6 +651,8 @@ pub struct OpEvent {
     pub stop_route: Option<StopRoute>,
     /// ゲストへの中継の記録（中継しなかった操作では `None`）。
     pub relay: Option<RelayReport>,
+    /// 成功した `delete` がコンソールログを消せなかった理由（`ConfigError::code` か固定の語彙。消せたら `None`）。
+    pub console_log_error: Option<&'static str>,
 }
 
 impl OpEvent {
@@ -638,7 +660,7 @@ impl OpEvent {
     ///
     /// 項目は `event`・`op`・`result`・`code`（失敗時のみ）・`latency_us`・`ok_total`・`err_total`・
     /// `stop_route`（[`StopRoute::as_str`]。値があるときのみ）・中継の記録（`relay`・`relay_exit` または
-    /// `relay_signal`・`relay_us`。中継したときのみ）の順。
+    /// `relay_signal`・`relay_us`。中継したときのみ）・`console_log_error`（delete がログを消せなかったときのみ）の順。
     pub fn to_json_line(&self) -> String {
         let result = if self.error_code.is_some() {
             "err"
@@ -660,8 +682,11 @@ impl OpEvent {
             let us = u64::try_from(r.elapsed.as_micros()).unwrap_or(u64::MAX);
             format!(",\"relay\":{outcome},\"relay_us\":{us}")
         });
+        let log = self
+            .console_log_error
+            .map_or_else(String::new, |c| format!(",\"console_log_error\":\"{c}\""));
         format!(
-            "{{\"event\":\"plugin.op\",\"op\":\"{}\",\"result\":\"{result}\"{code},\"latency_us\":{},\"ok_total\":{},\"err_total\":{}{route}{relay}}}",
+            "{{\"event\":\"plugin.op\",\"op\":\"{}\",\"result\":\"{result}\"{code},\"latency_us\":{},\"ok_total\":{},\"err_total\":{}{route}{relay}{log}}}",
             self.op, self.latency_us, self.ok_total, self.err_total
         )
     }
@@ -684,7 +709,11 @@ pub struct MacosRuntimeAdapter<B: MacosBackend> {
     next_instance: u64,
     /// create の検証全体を待つ上限（既定 [`CREATE_VALIDATION_TIMEOUT`]。テストだけが差し替える）。
     create_validation_timeout: Duration,
-    /// create の検証を隔離する作業スレッドの生存数。
+    /// delete のログの削除を待つ上限（既定 [`CONSOLE_LOG_REMOVE_TIMEOUT`]。テストだけが差し替える）。
+    console_log_remove_timeout: Duration,
+    /// 使用中のログの削除をやり直す時間（既定 [`CONSOLE_LOG_REMOVE_RETRY`]。テストだけが差し替える）。
+    console_log_remove_retry: Duration,
+    /// create の検証と delete のログの削除を隔離する作業スレッドの生存数。
     workers: Workers,
     /// bundle を置く共有ルート（既定は空で、create は断る）。
     shares: VirtiofsSharesSpec,
@@ -715,6 +744,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             guest_initrd: PathBuf::from(GUEST_INITRD_PATH),
             next_instance: 1,
             create_validation_timeout: CREATE_VALIDATION_TIMEOUT,
+            console_log_remove_timeout: CONSOLE_LOG_REMOVE_TIMEOUT,
+            console_log_remove_retry: CONSOLE_LOG_REMOVE_RETRY,
             workers: Workers::default(),
             shares: VirtiofsSharesSpec::default(),
             console_log_dir: None,
@@ -1088,7 +1119,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             Ok(handle) => handle,
             Err(e) => {
                 if e.vm_may_exist() {
-                    self.insert(&id, State::LaunchFailed, instance);
+                    self.insert(&id, State::LaunchFailed, instance, spec);
                 }
                 return Err(backend_to_plugin(&e));
             }
@@ -1107,17 +1138,27 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                 Err(_) => Some(State::LaunchFailed),
             };
             if let Some(state) = state {
-                self.insert(&id, state, instance);
+                self.insert(&id, state, instance, spec);
             }
             return Err(e);
         }
-        self.insert(&id, State::Created(handle), instance);
+        self.insert(&id, State::Created(handle), instance, spec);
         Ok(status(id, RuntimeState::Created, instance))
     }
 
-    fn insert(&mut self, id: &RuntimeId, state: State<B::Handle>, instance: u64) {
-        self.entries
-            .insert(id.as_str().to_string(), Entry { state, instance });
+    fn insert(
+        &mut self,
+        id: &RuntimeId,
+        state: State<B::Handle>,
+        instance: u64,
+        spec: VmConfigSpec,
+    ) {
+        let entry = Entry {
+            state,
+            instance,
+            spec,
+        };
+        self.entries.insert(id.as_str().to_string(), entry);
     }
 
     /// 残りの予算から期限を決めてゲストへ中継し、記録を残す（REPAIR-4・REPAIR-5）。
@@ -1262,18 +1303,21 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         Ok(status(body.id, known, instance))
     }
 
-    /// ゲストの `delete` を中継し、VM を止めて登録を外す（MAC-4）。戻り値の [`StopRoute`] は VM の止まり方。
+    /// ゲストの `delete` を中継し、VM を止めて登録を外し、コンソールログを消す（MAC-1・MAC-4・#5327）。
+    ///
+    /// 戻り値は応答・VM の止まり方・ログを消せなかった理由（消せたら `None`）。
     ///
     /// - `force`: 中継せずに VM を止める。ゲストの状態ルートは VM の tmpfs にあり、VM と一緒に消える
     /// - 中継の失敗: VM と登録を残す。断られた delete でコンテナを止めず、終了コードからは未実行と言えないため
     /// - ゲストの `NOT_FOUND`: ゲストに消すものが無いので VM を止めて登録を外す。期限切れ・切断の後の再試行が
     ///   ここに来て、ホストとゲストがそろう
-    /// - VM の停止の失敗: 登録を残す。再試行（`force` でも可）で止める
+    /// - VM の停止の失敗: 登録を残す。再試行（`force` でも可）で止める。ログも残す
+    /// - ログの削除の失敗: 成功のまま返す。VM は止まり登録も無いので、失敗にしても再試行は `NOT_FOUND` になり消せない
     fn delete(
         &mut self,
         body: DeleteBody,
         started: Instant,
-    ) -> Result<(RuntimeResponse, StopRoute), PluginError> {
+    ) -> Result<(RuntimeResponse, StopRoute, Option<&'static str>), PluginError> {
         if !body.force {
             let reserve = self.backend.stop_timeout();
             // 未登録の NOT_FOUND は下の登録の取得で同じ NOT_FOUND になる。
@@ -1291,8 +1335,45 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             },
             State::LaunchFailed => return Err(launch_unconfirmed()),
         };
-        self.entries.remove(body.id.as_str());
-        Ok((RuntimeResponse::Deleted(IdBody { id: body.id }), route))
+        let log_error = self.entries.remove(body.id.as_str()).and_then(|entry| {
+            // 書き出しスレッドは VM のハンドルがある間ログの lock を持つ。先に手放さないと使用中で消せない。
+            drop(entry.state);
+            self.remove_console_logs(entry.spec, started).err()
+        });
+        let response = RuntimeResponse::Deleted(IdBody { id: body.id });
+        Ok((response, route, log_error))
+    }
+
+    /// 登録を外したコンテナのコンソールログと全世代を、作業スレッドで期限つきで消す（MAC-1・REPAIR-5・#5327）。
+    ///
+    /// - 使用中の間だけ [`CONSOLE_LOG_REMOVE_RETRY`] までやり直す。ほかの失敗はやり直さない
+    /// - エラー: `plugin.op` に残す固定のコード（パスは含めない。ERR-1）
+    fn remove_console_logs(
+        &self,
+        spec: VmConfigSpec,
+        started: Instant,
+    ) -> Result<(), &'static str> {
+        let wait = self
+            .console_log_remove_timeout
+            .min(self.op_budget.saturating_sub(started.elapsed()));
+        if wait.is_zero() {
+            return Err(LOG_REMOVE_NO_TIME);
+        }
+        let retry = self.console_log_remove_retry.min(wait / 2);
+        isolate::run(&self.workers, wait, move || {
+            let began = Instant::now();
+            loop {
+                match remove_logs_once(&spec) {
+                    Err(ConfigError::ConsoleLogInUse { .. }) if began.elapsed() < retry => {}
+                    result => return result.map_err(|e| e.code()),
+                }
+            }
+        })
+        .map_err(|e| match e {
+            IsolateError::Timeout { .. } => LOG_REMOVE_TIMEOUT,
+            IsolateError::Busy => LOG_REMOVE_BUSY,
+            IsolateError::SpawnFailed | IsolateError::Died => LOG_REMOVE_WORKER_FAILED,
+        })?
     }
 
     /// ゲストの `state` を中継し、その状態を返す（MAC-4）。登録は変えない。
@@ -1315,6 +1396,7 @@ impl<B: MacosBackend> TypedRequestHandler for MacosRuntimeAdapter<B> {
     fn handle(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, PluginError> {
         let started = Instant::now();
         let mut stop_route = None;
+        let mut console_log_error = None;
         self.last_relay = None;
         let (idx, op, result) = match request {
             // ヘルスチェックは登録簿・バックエンド・ファイルシステム・計測に触れず即応答する（TASK-115.5）。
@@ -1325,10 +1407,13 @@ impl<B: MacosBackend> TypedRequestHandler for MacosRuntimeAdapter<B> {
             RuntimeRequest::Stop(body) => (2, "stop", self.stop(body, started)),
             RuntimeRequest::Kill(body) => (3, "kill", self.kill(body, started)),
             RuntimeRequest::Delete(body) => {
-                let result = self.delete(body, started).map(|(response, route)| {
-                    stop_route = Some(route);
-                    response
-                });
+                let result = self
+                    .delete(body, started)
+                    .map(|(response, route, log_error)| {
+                        stop_route = Some(route);
+                        console_log_error = log_error;
+                        response
+                    });
                 (4, "delete", result)
             }
             RuntimeRequest::State(body) => (5, "state", self.state(body, started)),
@@ -1347,6 +1432,7 @@ impl<B: MacosBackend> TypedRequestHandler for MacosRuntimeAdapter<B> {
             err_total,
             stop_route,
             relay: self.last_relay.take(),
+            console_log_error,
         };
         (self.sink)(&event);
         result
@@ -1602,6 +1688,18 @@ fn prepare_console_dir(dir: &Path) -> Result<(), PluginError> {
 #[cfg(unix)]
 fn console_dir_ok(is_dir: bool, uid: u32, mode: u32, euid: u32) -> bool {
     is_dir && uid == euid && mode & 0o777 == 0o700
+}
+
+/// コンソールログと全世代の削除を 1 回試みる（使用中なら `ConsoleLogInUse` で何も消さない）。
+#[cfg(unix)]
+fn remove_logs_once(spec: &VmConfigSpec) -> Result<(), ConfigError> {
+    spec.remove_console_logs().map(|_| ())
+}
+
+/// unix 以外では VM が起動せず、消すログが無い。
+#[cfg(not(unix))]
+fn remove_logs_once(_spec: &VmConfigSpec) -> Result<(), ConfigError> {
+    Ok(())
 }
 
 /// 固定の kernel・initrd・cmdline に共有とシリアルコンソールを付けた VM 構成を組み立てて検証する。
@@ -3526,6 +3624,88 @@ mod tests {
             assert_eq!(f.0.borrow().relayed.len(), relayed);
             assert_eq!(f.0.borrow().stopped, vec![1]);
             assert_eq!(err_of(a.handle(state("a"))).0, PluginErrorCode::NotFound);
+        }
+
+        /// `id` の現在のログ・2 世代を 0600 で置き、そのパスを返す。
+        #[cfg(unix)]
+        fn put_logs(fx: &Fixture, id: &str) -> [PathBuf; 3] {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let dir = fx.dir.join("console").join(id);
+            ["console.log", "console.log.1", "console.log.2"].map(|name| {
+                let p = dir.join(name);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&p)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, b"log"))
+                    .expect("log");
+                p
+            })
+        }
+
+        /// MAC-1・REPAIR-4・#5327: ログを消せなくても delete は成功して登録を外し、ログは残し、理由を `plugin.op` の
+        /// 末尾の `console_log_error` に固定のコードで出す。使用中は書き出しと同じ lock を試験が握って作る。
+        #[cfg(unix)]
+        #[test]
+        fn mac1_repair4_5327_delete_succeeds_when_logs_cannot_be_removed() {
+            let fx = fixture("log-remove-fail");
+            let events: Rc<RefCell<Vec<OpEvent>>> = Rc::default();
+            let sink = Rc::clone(&events);
+            let (a, _f) = adapter(&fx);
+            let mut a = a.with_op_sink(move |e| sink.borrow_mut().push(e.clone()));
+            // 使用中は 1 回だけ試し、待ちの上限は結果に影響しない長さにする。
+            a.console_log_remove_retry = Duration::ZERO;
+            a.console_log_remove_timeout = Duration::from_secs(60);
+            a.op_budget = Duration::from_secs(120);
+            for (id, want) in [
+                ("held", "config.console_log_in_use"),
+                ("late", LOG_REMOVE_NO_TIME),
+            ] {
+                create_ok(&mut a, id, &fx.bundle);
+                let logs = put_logs(&fx, id);
+                let held = std::fs::File::open(&logs[0]).expect("open log");
+                if id == "held" {
+                    held.try_lock().expect("lock log");
+                } else {
+                    a.console_log_remove_timeout = Duration::ZERO;
+                }
+                assert_eq!(
+                    a.handle(delete(id, true)).expect("delete"),
+                    RuntimeResponse::Deleted(IdBody { id: rid(id) })
+                );
+                assert!(logs.iter().all(|p| p.is_file()), "{id}");
+                assert_eq!(err_of(a.handle(state(id))).0, PluginErrorCode::NotFound);
+                let line = events
+                    .borrow()
+                    .iter()
+                    .rfind(|e| e.op == "delete")
+                    .expect("delete event")
+                    .to_json_line();
+                assert!(
+                    line.contains("\"result\":\"ok\"")
+                        && line.ends_with(&format!(
+                            ",\"stop_route\":\"forced\",\"console_log_error\":\"{want}\"}}"
+                        )),
+                    "{line}"
+                );
+            }
+        }
+
+        /// MAC-1・#5327: VM を止められなかった delete はログを消さない（VM が書いている間は診断材料として残す）。
+        #[cfg(unix)]
+        #[test]
+        fn mac1_5327_delete_keeps_logs_when_vm_stop_fails() {
+            let fx = fixture("log-stop-fail");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            let logs = put_logs(&fx, "a");
+            f.0.borrow_mut().fail_stop = true;
+            err_of(a.handle(delete("a", true)));
+            assert!(logs.iter().all(|p| p.is_file()));
+            f.0.borrow_mut().fail_stop = false;
+            ok(&mut a, delete("a", true));
+            assert!(logs.iter().all(|p| !p.exists()));
         }
 
         /// MAC-4・REPAIR-3・#2281: delete の中継の後に VM を止められなければ登録を残し、force の delete で

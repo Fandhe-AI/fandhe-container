@@ -11,8 +11,8 @@
 //! # 方針
 //! - Timeout・失敗は再試行しない。待ちはすべて期限つき（[`OVERLAP_WAIT`]・CLI の期限。REPAIR-5）。
 //! - 失敗の経路でも、未公開の `PullSession` は `abort` し、未確定の参照は外してから返す（資源を残さない）。
-//! - (iv) は CLI の実 create の内部の窓（参照の登録から確定まで）を外から止められないため、oci の公開 API で同じ手順を
-//!   なぞる模擬である。実 CLI の create は (ii) が並走する。
+//! - (iv) は 50 並行で回すため、create の窓（参照の登録から確定まで）を oci の公開 API でなぞる模擬である。実 CLI の
+//!   create を窓の中で止める照合は `create_ref_window.rs`、並走は (ii) が持つ。
 
 use super::*;
 

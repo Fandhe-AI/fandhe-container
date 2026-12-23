@@ -1,0 +1,26 @@
+# rootful のユーザー定義ネットワークの plugin（crate-naming.md の表 #21・決定 8。NET-1・PLUG-1・PLUG-11）。
+# 雛形は #4673。netsetup の移設は #4681・#4682、RPC の受け口は #4723・#4724 で行う。
+# version は未指定（Cargo の既定で 0.0.0）。公開方針は未決定のため publish = false を明記する。
+# 外部クレートの追加は =x.y.z 完全固定・ユーザー承認制（.claude/rules/dependency-policy.md）。
+
+[package]
+name = "fandhe-container-plugin-net"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# workspace 内の path 依存（外部クレートの追加ではない。エラーコードの語彙 `PluginErrorCode` を使う。ERR-1）。
+fandhe-container-plugin = { workspace = true }
+
+[[bin]]
+name = "fandhe-container-plugin-net"
+path = "src/main.rs"
+# lib と bin の rustdoc 出力名の衝突を避ける。
+doc = false
+bench = false
+
+# workspace の lint 設定を継承する（ルート Cargo.toml の [workspace.lints]。#1138）。
+[lints]
+workspace = true

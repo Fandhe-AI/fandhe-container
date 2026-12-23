@@ -82,6 +82,16 @@ mod minimal_rootfs;
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
+#[path = "support/image_fixture.rs"]
+mod image_fixture;
+
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 #[path = "support/precondition.rs"]
 mod precondition;
 
@@ -93,6 +103,7 @@ mod precondition;
     )
 ))]
 mod linux {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::io::{Read, Write as _};
     use std::os::unix::fs::PermissionsExt as _;
@@ -110,6 +121,8 @@ mod linux {
         StoppedContainers, TagKey,
     };
     use fandhe_container_oci::reference::{Digest, ImageReference, Reference};
+
+    use super::image_fixture::{Entry, seed_image, tar_of, three_layer_tars};
 
     /// `start` を待つ上限（CLI 自身の受信期限より長く取る。REPAIR-5）。
     const START_TIMEOUT: Duration = Duration::from_secs(90);
@@ -144,7 +157,7 @@ mod linux {
     /// 1 つの manifest の在庫（digest と、config・layer の blob の 16 進名と大きさ）。
     struct Fixture {
         manifest_hex: String,
-        blobs: [(String, usize); 3],
+        blobs: Vec<(String, usize)>,
     }
 
     impl Fixture {
@@ -154,7 +167,7 @@ mod linux {
             let hex = |k: char| std::iter::repeat_n(k, 64).collect::<String>();
             Self {
                 manifest_hex: hex(manifest),
-                blobs: [
+                blobs: vec![
                     (hex(names[0]), sizes[0]),
                     (hex(names[1]), sizes[1]),
                     (hex(names[2]), sizes[2]),
@@ -167,7 +180,7 @@ mod linux {
             let hex = |p: &str| p.repeat(32);
             Self {
                 manifest_hex: hex(manifest),
-                blobs: [
+                blobs: vec![
                     (hex(names[0]), sizes[0]),
                     (hex(names[1]), sizes[1]),
                     (hex(names[2]), sizes[2]),
@@ -180,6 +193,20 @@ mod linux {
         fn size(&self) -> usize {
             self.blobs.iter().map(|b| b.1).sum()
         }
+    }
+
+    /// core（`image_rootfs.rs`）が展開した rootfs に置く所有の印の名前。
+    const ROOTFS_OWNER_MARKER: &str = ".fandhe-container-rootfs-owner";
+
+    /// rootfs の通常ファイル（相対パス → 内容）。展開結果の件数と内容の照合に使う。
+    type Tree = BTreeMap<String, Vec<u8>>;
+
+    /// 本物のレイヤーを持つイメージ。`tree` は展開後の全ファイルの期待値。
+    struct RealImage {
+        fx: Fixture,
+        tree: Tree,
+        /// bundle の `LD_LIBRARY_PATH`（`/probe` を持たないイメージでは空）。
+        ld: String,
     }
 
     /// コンテナ内で動くプローブ。SIGTERM のハンドラ（`_exit(43)`）を登録して待つ。
@@ -307,10 +334,10 @@ mod linux {
                     "local_image_gc: image rm --force on an image used only by a stopped container removed only the tag; config and layer blobs, the manifest entry and the container reference were kept"
                 );
                 println!(
-                    "local_image_gc: image rm --force left the manifest usable; a created container from the untagged digest started and was listed as running"
+                    "local_image_gc: image rm --force left the manifest usable; a container created from the untagged digest with --unpack had exactly the files of its layers and started from them"
                 );
                 println!(
-                    "local_image_gc: a new container created from the untagged manifest digest started after image prune; restarting the stopped container itself is out of scope (start accepts only created)"
+                    "local_image_gc: a new container created with --unpack from the untagged manifest digest after image prune had exactly the files of its layers and started from them; restarting the stopped container itself is out of scope (start accepts only created)"
                 );
                 println!(
                     "local_image_gc: image rm without --force on an image with no referencing container deleted the manifest entry and its config and layer blobs"
@@ -325,7 +352,7 @@ mod linux {
                     "local_image_gc: after the referencing containers were deleted, image prune removed the untagged image and its config and layer blobs"
                 );
                 println!(
-                    "local_image_gc: a shared layer was kept while another tagged image or a stopped container still referenced it; image rm and image prune deleted only the unshared blobs"
+                    "local_image_gc: a shared layer was kept while another tagged image or a stopped container still referenced it; image rm and image prune deleted only the unshared blobs and the shared layer still unpacked to the same content"
                 );
                 println!(
                     "local_image_gc: once the last reference was gone, image prune deleted the shared layer"
@@ -574,6 +601,7 @@ mod linux {
     ///   ありはタグだけを外す（`untagged` の 1 行のみ）。
     /// - B2: その後、残った digest から create した Created のコンテナは start できる。
     /// - C（補助）: タグの外れた digest から prune の前に create だけしたコンテナを、prune の後に start できる。
+    ///   prune の後に新しく `create --unpack` したコンテナも、中身が一致し start できる。
     /// - D（TASK-184.2）: 参照するコンテナが無いイメージは `--force` なしの `image rm` で
     ///   manifest・config・非共有レイヤーの blob ごと消える。
     /// - E: タグなしで stopped / created のコンテナだけが参照するイメージと blob は `image prune` の後も残り、
@@ -583,15 +611,19 @@ mod linux {
     /// 停止済みコンテナの start: core の `start` は Created だけを受け、停止済みの start は
     /// `FAILED_PRECONDITION` で拒否のまま（再起動経路は足さない。CORE-1）。そのため B2 は Created の start で固定し、
     /// Created の参照は `--force` でも使用中として拒否されるため、B2 の create はタグを外した後に digest で行う。
-    /// `start` はストアの blob を読まない（#2377）ため、レイヤーの残存は blob の大きさで照合する。
+    ///
+    /// レイヤーの残存は start の成功では見られない（blob を読んで展開するのは `create --unpack` で、start は展開済みの
+    /// rootfs を使うだけ）。そのため `--force`（B2）と prune（C・G）の後に、残った digest から `create --unpack` し、
+    /// rootfs の全ファイルの件数と内容を照合する。B2 と C の `/probe` はレイヤーの中にしか無く、start の成功が
+    /// 展開した中身を使った証拠になる。
     fn scenario_body() -> Result<(), String> {
         let (env, mut cleanup) = setup_env()?;
 
         // 在庫: manifest 2 件（共有する blob は無い）と、それぞれにタグ 1 件。
         let fx_run = Fixture::new('1', ['a', 'b', 'c'], [10, 20, 30]);
-        let fx_stop = Fixture::new('2', ['d', 'e', 'f'], [11, 21, 31]);
         seed_inventory(&env.images, &fx_run, Some(TAG_RUN))?;
-        seed_inventory(&env.images, &fx_stop, Some(TAG_STOP))?;
+        let img_stop = probe_image(&env)?;
+        let fx_stop = &img_stop.fx;
 
         let pid = std::process::id();
         let id_run = format!("gcrun{pid}");
@@ -623,7 +655,7 @@ mod linux {
             &[TAG_STOP],
             &format!("{}{MSG_IN_USE_HINT}", in_use(&id_stop)),
         )?;
-        expect_unchanged(&env, &fx_stop, LS_STOP, &id_stop)?;
+        expect_unchanged(&env, fx_stop, LS_STOP, &id_stop)?;
 
         let out = run_cli(
             &env.cli,
@@ -654,9 +686,9 @@ mod linux {
             ls == format!("{LS_HEADER}{want_run_row}{want_dangling}"),
             &format!("image ls after --force on the stopped image: {ls:?}"),
         )?;
-        expect_blobs(&env, &fx_stop)?;
+        expect_blobs(&env, fx_stop)?;
         expect_blobs(&env, &fx_run)?;
-        let (containers, tags) = references(&env, &fx_stop)?;
+        let (containers, tags) = references(&env, fx_stop)?;
         expect(
             containers.len() == 1 && containers[0].ends_with(&format!(".{id_stop}")),
             &format!("stopped container reference was not kept: {containers:?}"),
@@ -671,15 +703,9 @@ mod linux {
         // B2（OCI-7・CLI-1・CORE-1）: `--force` でタグを外した後も、残った manifest の Created のコンテナは start できる。
         // Created の参照は `--force` でも使用中として拒否されるため、create はタグを外した後に digest で行う。
         let id_forced = format!("gcforced{pid}");
-        create_container(
-            &env,
-            &mut cleanup,
-            &id_forced,
-            "bundle-forced",
-            &fx_stop.digest(),
-        )?;
+        create_unpacked(&env, &mut cleanup, &id_forced, &img_stop)?;
         let forced = start_created(&env, &id_forced)?;
-        let (containers, tags) = references(&env, &fx_stop)?;
+        let (containers, tags) = references(&env, fx_stop)?;
         expect(
             containers.len() == 2
                 && containers
@@ -691,10 +717,11 @@ mod linux {
                 && tags.is_empty(),
             &format!("references after start following --force: {containers:?} {tags:?}"),
         )?;
-        expect_blobs(&env, &fx_stop)?;
+        expect_blobs(&env, fx_stop)?;
         stop_container(&env, &forced)?;
-        delete_container(&env, &mut cleanup, &forced)?;
-        let (containers, _) = references(&env, &fx_stop)?;
+        delete_container(&env, &mut cleanup, &id_forced)?;
+        expect_rootfs_gone(&env, &id_forced)?;
+        let (containers, _) = references(&env, fx_stop)?;
         expect(
             containers.len() == 1 && containers[0].ends_with(&format!(".{id_stop}")),
             &format!("references after deleting the forced container: {containers:?}"),
@@ -756,7 +783,7 @@ mod linux {
             ls == want_ls,
             &format!("image ls after removing the orphan image: {ls:?}"),
         )?;
-        expect_blobs(&env, &fx_stop)?;
+        expect_blobs(&env, fx_stop)?;
         expect_blobs(&env, &fx_run)?;
 
         // E（受け入れ条件 2）: タグの外れた digest から、prune の前に create だけして Created のまま残す。
@@ -785,12 +812,12 @@ mod linux {
             "dangling manifest entry is still in the inventory",
         )?;
         // タグなしで stopped / created のコンテナだけが参照するイメージは残る。
-        expect_blobs(&env, &fx_stop)?;
+        expect_blobs(&env, fx_stop)?;
         expect(
-            manifest_in_inventory(&env, &fx_stop)?,
+            manifest_in_inventory(&env, fx_stop)?,
             "referenced manifest entry was removed by prune",
         )?;
-        let (containers, tags) = references(&env, &fx_stop)?;
+        let (containers, tags) = references(&env, fx_stop)?;
         expect(
             containers.len() == 2
                 && containers
@@ -808,27 +835,33 @@ mod linux {
             ls == want_ls,
             &format!("image ls after image prune: {ls:?}"),
         )?;
-        // C（補助）: prune の後に Created のコンテナを start できる。展開器（#2377）が入るまで
-        // start はストアの blob を読まないため、レイヤーの残存は上の blob の大きさで直接照合している。
+        // C（補助）: prune の前に create した Created のコンテナを start できる。
         let fresh = start_created(&env, &id_new)?;
         stop_container(&env, &fresh)?;
-        delete_container(&env, &mut cleanup, &fresh)?;
+        delete_container(&env, &mut cleanup, &id_new)?;
+        // prune の後に残った blob だけから展開し、その中身で start できる。
+        let id_unpack = format!("gcunpack{pid}");
+        create_unpacked(&env, &mut cleanup, &id_unpack, &img_stop)?;
+        let unpacked = start_created(&env, &id_unpack)?;
+        stop_container(&env, &unpacked)?;
+        delete_container(&env, &mut cleanup, &id_unpack)?;
+        expect_rootfs_gone(&env, &id_unpack)?;
 
         // 後始末
         stop_container(&env, &run)?;
-        delete_container(&env, &mut cleanup, &run)?;
-        delete_container(&env, &mut cleanup, &stopped)?;
+        delete_container(&env, &mut cleanup, &id_run)?;
+        delete_container(&env, &mut cleanup, &id_stop)?;
 
         // F: 参照するコンテナが無くなり、タグも無いイメージは次の prune で消える。タグ付きは残る。
         prune(
             &env,
-            &fx_stop,
-            &sorted_blob_digests(&fx_stop),
+            fx_stop,
+            &sorted_blob_digests(fx_stop),
             &[],
             fx_stop.size() as u64,
             "F",
         )?;
-        expect_blobs_gone(&env, &fx_stop)?;
+        expect_blobs_gone(&env, fx_stop)?;
         expect_blobs(&env, &fx_run)?;
         let ls = image_ls(&env)?;
         expect(
@@ -840,21 +873,118 @@ mod linux {
     }
 
     const KIB: usize = 1024;
-    /// 共有レイヤー S の名前と大きさ。全体（約 2.6 MiB）の 5% を大きく超え、df が二重に数えると 5% の照合も落ちる。
-    const SHARED_LAYER: &str = "f3";
+    /// 共有レイヤー S（tar）の大きさ。全体（約 2.3 MiB）の 5% を大きく超え、df が二重に数えると 5% の照合も落ちる。
     const SHARED_LAYER_LEN: usize = 1024 * KIB;
+    /// 1 ファイルの tar のうち内容以外の大きさ（ヘッダ 512 バイトと終端 1024 バイト）。
+    const TAR_OVERHEAD: usize = 512 + 1024;
 
-    /// 共有レイヤー S を持つ fixture。`config` は config の名前、`layer` は固有 layer の名前の 16 進パターン。
-    fn shared_fixture(manifest: &str, config: &str, layer: &str, layer_len: usize) -> Fixture {
-        Fixture::from_patterns(
-            manifest,
-            [config, SHARED_LAYER, layer],
-            [64 * KIB, SHARED_LAYER_LEN, layer_len],
+    /// `shared.bin` だけの共有レイヤー S と、`own` だけの固有レイヤーを持つ、タグなしのイメージ。
+    /// どちらの tar も 4 KiB の倍数に揃える（`own_len` は tar の大きさ）。
+    fn shared_image(env: &Env, own: &str, own_len: usize) -> Result<RealImage, String> {
+        let file = |name: &str, len| (name.to_string(), noise(name, len - TAR_OVERHEAD));
+        let tree = Tree::from([file("shared.bin", SHARED_LAYER_LEN), file(own, own_len)]);
+        let layer = |name: &str| tar_of(&[Entry::File(name, &tree[name])]);
+        let fx = seed_real(env, own, &[layer("shared.bin"), layer(own)])?;
+        Ok(RealImage {
+            fx,
+            tree,
+            ld: String::new(),
+        })
+    }
+
+    /// 最下層に `/probe` とローダ・共有ライブラリ、その上に `three_layer_tars` を重ねた、`TAG_STOP` つきのイメージ。
+    fn probe_image(env: &Env) -> Result<RealImage, String> {
+        let staging = env.work.join("probe-layer");
+        let ld = super::minimal_rootfs::install_binary_at(&staging, "probe", &[])?;
+        let mut tree = read_tree(&staging)?;
+        fs::remove_dir_all(&staging).map_err(|e| format!("remove staging: {e}"))?;
+        let dirs = ["proc", "dev", "tmp", "etc"].map(Entry::Dir);
+        let files = tree.iter().map(|(name, data)| Entry::Exec(name, data));
+        let mut tars = vec![tar_of(&dirs.into_iter().chain(files).collect::<Vec<_>>())];
+        tars.extend(three_layer_tars());
+        let fx = seed_real(env, "gc-probe", &tars)?;
+        tag_manifest(&env.images, &fx, TAG_STOP)?;
+        // 上の 3 層の展開結果。etc/os は上書き後の値で、old/gone.txt は whiteout で消える。
+        for (name, data) in [
+            ("etc/os", "upper"),
+            ("app.txt", "app"),
+            ("old/keep.txt", "keep"),
+        ] {
+            tree.insert(name.to_string(), data.as_bytes().to_vec());
+        }
+        Ok(RealImage { fx, tree, ld })
+    }
+
+    /// 本物の pull 経路で公開する（タグなし）。blob の並びは config・レイヤー（下位から）。
+    fn seed_real(env: &Env, pull_id: &str, tars: &[Vec<u8>]) -> Result<Fixture, String> {
+        let store = ImageStore::open(&env.images).map_err(|e| format!("open store: {e:?}"))?;
+        let seeded = seed_image(&store, pull_id, tars, None, true);
+        let hex = |d: &Digest| d.as_str().trim_start_matches("sha256:").to_string();
+        let dir = env.images.join("blobs").join("sha256");
+        let mut blobs = Vec::new();
+        for digest in std::iter::once(&seeded.config).chain(&seeded.layers) {
+            let name = hex(digest);
+            let meta = fs::metadata(dir.join(&name)).map_err(|e| format!("blob {name}: {e}"))?;
+            blobs.push((name, meta.len() as usize));
+        }
+        Ok(Fixture {
+            manifest_hex: hex(&seeded.manifest),
+            blobs,
+        })
+    }
+
+    /// `root` 以下の全ファイルを読む。通常ファイルとディレクトリ以外があれば失敗する。
+    fn read_tree(root: &Path) -> Result<Tree, String> {
+        let mut tree = Tree::new();
+        let mut paths = vec![root.to_path_buf()];
+        while let Some(path) = paths.pop() {
+            let fail = |e: std::io::Error| format!("read {}: {e}", path.display());
+            let kind = fs::symlink_metadata(&path).map_err(fail)?.file_type();
+            if kind.is_dir() {
+                for entry in fs::read_dir(&path).map_err(fail)? {
+                    paths.push(entry.map_err(fail)?.path());
+                }
+                continue;
+            }
+            expect(kind.is_file(), &format!("{path:?} is not a regular file"))?;
+            let name = path.strip_prefix(root).map_err(|e| e.to_string())?;
+            let name = name.to_str().ok_or("tree path is not UTF-8")?;
+            tree.insert(name.to_string(), fs::read(&path).map_err(fail)?);
+        }
+        Ok(tree)
+    }
+
+    /// 展開後の rootfs のファイルが、件数・パス・内容とも `want` と一致すること。
+    /// core が rootfs 直下に置く所有の印はレイヤーの中身ではないので、1 件あることを確かめて除く。
+    fn expect_tree(rootfs: &Path, want: &Tree) -> Result<(), String> {
+        let mut got = read_tree(rootfs)?;
+        let marker = got.remove(ROOTFS_OWNER_MARKER);
+        expect(marker.is_some(), "the rootfs owner marker is missing")?;
+        let (got_names, names): (Vec<_>, Vec<_>) = (got.keys().collect(), want.keys().collect());
+        expect(
+            got_names == names,
+            &format!("unpacked files: want {names:?}, got {got_names:?}"),
+        )?;
+        for (name, data) in want {
+            expect(
+                got.get(name) == Some(data),
+                &format!("unpacked file {name} differs from the layer content"),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `delete` の後に、展開した rootfs が残っていないこと。
+    fn expect_rootfs_gone(env: &Env, id_s: &str) -> Result<(), String> {
+        let rootfs = env.work.join(id_s).join("rootfs");
+        expect(
+            fs::symlink_metadata(&rootfs).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            &format!("{id_s}/rootfs remains after delete"),
         )
     }
 
-    /// blob の内容は名前を種にした決定的な擬似乱数（圧縮されない）。書いた後に `sync_all` で割り当てを確定させる。
-    fn write_blob(path: &Path, name: &str, len: usize) -> Result<(), String> {
+    /// 名前を種にした決定的な擬似乱数（圧縮されない）。
+    fn noise(name: &str, len: usize) -> Vec<u8> {
         let mut x: u64 = 0xcbf2_9ce4_8422_2325;
         for b in name.bytes() {
             x = (x ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
@@ -870,6 +1000,12 @@ mod linux {
             let take = (len - buf.len()).min(8);
             buf.extend_from_slice(x.to_le_bytes().get(..take).unwrap_or(&[]));
         }
+        buf
+    }
+
+    /// blob の内容は `noise`。書いた後に `sync_all` で割り当てを確定させる。
+    fn write_blob(path: &Path, name: &str, len: usize) -> Result<(), String> {
+        let buf = noise(name, len);
         let mut f = fs::File::create(path).map_err(|e| format!("create blob: {e}"))?;
         f.write_all(&buf).map_err(|e| format!("write blob: {e}"))?;
         f.sync_all().map_err(|e| format!("sync blob: {e}"))
@@ -1075,9 +1211,9 @@ mod linux {
     /// G・H（TASK-184.3）。F の後の在庫（`fx_run` だけ）から始める。
     ///
     /// - G: 共有レイヤーは、参照が 1 つでも残る限り `image rm` でも prune でも消えず、
-    ///   最後の参照が外れた prune で消える。
+    ///   最後の参照が外れた prune で消える。残っている間は B を展開し、S と固有レイヤーの中身を照合する。
     /// - H: `system df` の `images.bytes` / `cache.bytes` は共有レイヤーを 1 回だけ数えた blob の大きさの和に一致し、
-    ///   実ディスク使用量（`st_blocks * 512` の合計。blob は 4 KiB の倍数・圧縮されない擬似乱数・`sync_all` 済み）との
+    ///   実ディスク使用量（`st_blocks * 512` の合計。レイヤーは 4 KiB の倍数・圧縮されない擬似乱数・同期済み）との
     ///   差が 5% 以内。prune の前後で減る量は `reclaimed-bytes` に一致する。5% の妥当性は人間担当の #668（TASK-184.h1）。
     fn shared_layer_and_df(
         env: &Env,
@@ -1097,16 +1233,21 @@ mod linux {
             "blobs remain after removing the last image",
         )?;
 
-        let fx_sa = shared_fixture("a1", "a2", "a3", 256 * KIB);
-        let fx_sb = shared_fixture("b1", "b2", "b3", 192 * KIB);
-        let fx_sc = shared_fixture("c1", "c2", "c3", 128 * KIB);
+        let img_sa = shared_image(env, "a.bin", 256 * KIB)?;
+        let img_sb = shared_image(env, "b.bin", 192 * KIB)?;
+        let img_sc = shared_image(env, "c.bin", 128 * KIB)?;
+        let (fx_sa, fx_sb, fx_sc) = (&img_sa.fx, &img_sb.fx, &img_sc.fx);
         let fx_keep =
             Fixture::from_patterns("d1", ["d2", "d3", "d4"], [64 * KIB, 128 * KIB, 96 * KIB]);
-        seed_inventory(&env.images, &fx_sa, Some(TAG_SA))?;
-        seed_inventory(&env.images, &fx_sb, Some(TAG_SB))?;
+        for (fx, tag) in [(fx_sa, TAG_SA), (fx_sb, TAG_SB)] {
+            tag_manifest(&env.images, fx, tag)?;
+        }
         seed_inventory(&env.images, &fx_keep, Some(TAG_KEEP))?;
-        seed_untagged(&env.images, &fx_sc)?;
-        let shared_hex = SHARED_LAYER.repeat(32);
+        let shared_hex = fx_sb.blobs[1].0.clone();
+        expect(
+            fx_sa.blobs[1].0 == shared_hex && fx_sc.blobs[1].0 == shared_hex,
+            "the shared layer digest differs between images",
+        )?;
         let unshared = |fx: &Fixture| -> Vec<String> {
             let mut v: Vec<String> = fx
                 .blobs
@@ -1120,7 +1261,7 @@ mod linux {
         let unref_c = (fx_sc.size() - SHARED_LAYER_LEN) as u64;
 
         // H-1: 共有レイヤーを二重に数えない。reclaimable は参照の無い C の固有 blob だけ（S は A・B が守る）。
-        let all = [&fx_sa, &fx_sb, &fx_sc, &fx_keep];
+        let all = [fx_sa, fx_sb, fx_sc, &fx_keep];
         expect_df(env, &all, unref_c, "H-1")?;
         let ls_sum = ls_size_sum(&image_ls(env)?)?;
         let (_, union) = union_size(&all);
@@ -1149,7 +1290,7 @@ mod linux {
         )?;
         let mut got_blobs: Vec<String> = lines.map(str::to_string).collect();
         got_blobs.sort();
-        let want_blobs: Vec<String> = unshared(&fx_sa)
+        let want_blobs: Vec<String> = unshared(fx_sa)
             .iter()
             .map(|d| format!("deleted-blob\t{d}"))
             .collect();
@@ -1164,7 +1305,9 @@ mod linux {
                 &format!("blob {name} presence after image rm A: {exists}"),
             )?;
         }
-        expect_blobs(env, &fx_sb)?;
+        expect_blobs(env, fx_sb)?;
+
+        expect_unpacks(env, cleanup, &format!("{id_shared}a"), &img_sb)?;
 
         // B のタグを外す。以後 B を守るのは stopped のコンテナだけ。
         let stdout = image_rm(env, true, TAG_SB)?;
@@ -1174,27 +1317,29 @@ mod linux {
         )?;
 
         // H-2: prune の前。
-        let before = expect_df(env, &[&fx_sb, &fx_sc, &fx_keep], unref_c, "H-2")?;
+        let before = expect_df(env, &[fx_sb, fx_sc, &fx_keep], unref_c, "H-2")?;
 
         // G-2: C だけが消え、S は B（stopped のコンテナ）が守る。
         prune(
             env,
-            &fx_sc,
-            &unshared(&fx_sc),
+            fx_sc,
+            &unshared(fx_sc),
             &[format!("sha256:{shared_hex}")],
             unref_c,
             "G-2",
         )?;
-        expect_blobs(env, &fx_sb)?;
+        expect_blobs(env, fx_sb)?;
         expect_blobs(env, &fx_keep)?;
-        let (containers, tags) = references(env, &fx_sb)?;
+        let (containers, tags) = references(env, fx_sb)?;
         expect(
             containers.len() == 1 && tags.is_empty(),
             &format!("references of B after prune: {containers:?} {tags:?}"),
         )?;
 
+        expect_unpacks(env, cleanup, &format!("{id_shared}b"), &img_sb)?;
+
         // H-3: prune の後に減る量は reclaimed-bytes にちょうど一致する。
-        let after = expect_df(env, &[&fx_sb, &fx_keep], 0, "H-3")?;
+        let after = expect_df(env, &[fx_sb, &fx_keep], 0, "H-3")?;
         expect(
             before.images_bytes.checked_sub(after.images_bytes) == Some(unref_c)
                 && before.cache_bytes.checked_sub(after.cache_bytes) == Some(unref_c),
@@ -1202,20 +1347,20 @@ mod linux {
         )?;
 
         // 最後の参照（コンテナ）を外すと B と S が回収対象になる。
-        delete_container(env, cleanup, &run)?;
-        expect_df(env, &[&fx_sb, &fx_keep], fx_sb.size() as u64, "H-4")?;
+        delete_container(env, cleanup, id_shared)?;
+        expect_df(env, &[fx_sb, &fx_keep], fx_sb.size() as u64, "H-4")?;
 
         // G-3: 最後の参照が外れたので S も消える。
         let sb_bytes = fx_sb.size() as u64;
         prune(
             env,
-            &fx_sb,
-            &sorted_blob_digests(&fx_sb),
+            fx_sb,
+            &sorted_blob_digests(fx_sb),
             &[],
             sb_bytes,
             "G-3",
         )?;
-        expect_blobs_gone(env, &fx_sb)?;
+        expect_blobs_gone(env, fx_sb)?;
 
         // H-5
         let last = expect_df(env, &[&fx_keep], 0, "H-5")?;
@@ -1377,7 +1522,7 @@ mod linux {
         let pat = |p: &str| p.repeat(32);
         let carrier = Fixture {
             manifest_hex: pat("5a"),
-            blobs: [(pat("5b"), 1), (pat("5c"), 1), (pat("5d"), 1)],
+            blobs: vec![(pat("5b"), 1), (pat("5c"), 1), (pat("5d"), 1)],
         };
         seed_inventory(images, fx, Some(TAG_TMP))?;
         seed_inventory(images, &carrier, Some(TAG_CARRIER))?;
@@ -1395,6 +1540,18 @@ mod linux {
             )
             .map_err(|e| format!("rm carrier: {e:?}"))?;
         Ok(())
+    }
+
+    /// 永続化済みの manifest にタグを付ける。
+    fn tag_manifest(images: &Path, fx: &Fixture, tag: &str) -> Result<(), String> {
+        let store = ImageStore::open(images).map_err(|e| format!("open store: {e:?}"))?;
+        let digest = Digest::parse(&fx.digest()).map_err(|e| format!("digest: {e:?}"))?;
+        store
+            .lock()
+            .map_err(|e| format!("lock: {e:?}"))?
+            .tag_image(&ImageTagSource::Manifest(digest), tag_key(tag)?)
+            .map_err(|e| format!("tag: {e:?}"))
+            .map(|_| ())
     }
 
     fn tag_key(tag: &str) -> Result<TagKey, String> {
@@ -1528,25 +1685,53 @@ mod linux {
         bundle_name: &str,
         image: &str,
     ) -> Result<(), String> {
+        make_bundle(&env.work.join(bundle_name))?;
+        run_create(env, cleanup, id_s, bundle_name, image, &[])
+    }
+
+    /// rootfs の無い bundle（名前は `id_s`）に `create --unpack` し、展開後の全ファイルを `img.tree` と照合する（start はしない）。
+    fn create_unpacked(
+        env: &Env,
+        cleanup: &mut Cleanup,
+        id_s: &str,
+        img: &RealImage,
+    ) -> Result<(), String> {
+        let bundle = env.work.join(id_s);
+        super::minimal_rootfs::mkdir(&bundle)?;
+        write_config(&bundle, &img.ld)?;
+        let digest = img.fx.digest();
+        run_create(env, cleanup, id_s, id_s, &digest, &["--unpack"])?;
+        expect_tree(&bundle.join("rootfs"), &img.tree)
+    }
+
+    /// `img` を今あるレイヤーから展開して照合し、コンテナと rootfs を片付ける。
+    fn expect_unpacks(
+        env: &Env,
+        cleanup: &mut Cleanup,
+        id_s: &str,
+        img: &RealImage,
+    ) -> Result<(), String> {
+        create_unpacked(env, cleanup, id_s, img)?;
+        delete_container(env, cleanup, id_s)?;
+        expect_rootfs_gone(env, id_s)
+    }
+
+    /// `create --image` を `extra` つきで実行し、後始末の対象に積む。
+    fn run_create(
+        env: &Env,
+        cleanup: &mut Cleanup,
+        id_s: &str,
+        bundle_name: &str,
+        image: &str,
+        extra: &[&str],
+    ) -> Result<(), String> {
         let bundle = env.work.join(bundle_name);
-        make_bundle(&bundle)?;
         let bundle_s = bundle.to_str().ok_or("bundle path is not UTF-8")?;
-        let out = run_cli(
-            &env.cli,
-            &[
-                "--root",
-                &env.root_s,
-                "create",
-                "--image-root",
-                &env.images_s,
-                "--image",
-                image,
-                "--bundle",
-                bundle_s,
-                id_s,
-            ],
-            CLI_TIMEOUT,
-        )?;
+        let mut args = vec!["--root", env.root_s.as_str(), "create"];
+        args.extend(["--image-root", env.images_s.as_str(), "--image", image]);
+        args.extend_from_slice(extra);
+        args.extend(["--bundle", bundle_s, id_s]);
+        let out = run_cli(&env.cli, &args, CLI_TIMEOUT)?;
         expect_ok(&out, "create")?;
         cleanup.live.push(id_s.to_string());
         Ok(())
@@ -1616,9 +1801,8 @@ mod linux {
         })
     }
 
-    /// 停止済みのコンテナを `--image-root` つきで delete する（参照の解除）。2 回目は `NOT_FOUND`（3）。
-    fn delete_container(env: &Env, cleanup: &mut Cleanup, run: &Running) -> Result<(), String> {
-        let id_s = run.id_s.as_str();
+    /// 停止済みか Created のコンテナを `--image-root` つきで delete する（参照の解除）。2 回目は `NOT_FOUND`（3）。
+    fn delete_container(env: &Env, cleanup: &mut Cleanup, id_s: &str) -> Result<(), String> {
         let args = [
             "--root",
             env.root_s.as_str(),
@@ -1653,6 +1837,10 @@ mod linux {
             "probe",
             &["proc", "dev", "tmp", "etc"],
         )?;
+        write_config(bundle, &ld)
+    }
+
+    fn write_config(bundle: &Path, ld: &str) -> Result<(), String> {
         // uidMappings / gidMappings・cgroupsPath は書かない。ネットワークはモード省略（none）で既定のまま。
         let config = format!(
             r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs","readonly":false}},"hostname":"fandhe-lig",

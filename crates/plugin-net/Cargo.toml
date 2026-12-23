@@ -1,5 +1,5 @@
 # rootful のユーザー定義ネットワークの plugin（crate-naming.md の表 #21・決定 8。NET-1・PLUG-1・PLUG-11）。
-# 雛形は #4673。回収記録は #4681 で移した。netsetup の本体の移設は #4682、RPC の受け口は #4723・#4724 で行う。
+# 雛形は #4673。回収記録は #4681、netsetup の本体は #4682 で移した。RPC の受け口は #4723・#4724 で行う。
 # version は未指定（Cargo の既定で 0.0.0）。公開方針は未決定のため publish = false を明記する。
 # 外部クレートの追加は =x.y.z 完全固定・ユーザー承認制（.claude/rules/dependency-policy.md）。
 
@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 # workspace 内の path 依存（外部クレートの追加ではない。エラーコードの語彙 `PluginErrorCode` を使う。ERR-1）。
 fandhe-container-plugin = { workspace = true }
-# #4681（NET-1・REPAIR-1）: 回収記録 `netsetup::ReclaimStore` が core のエラー型（`TraitError`）と、net の名前の検証・記録の長さの上限を使う。
+# #4681・#4682（NET-1・REPAIR-1）: `netsetup` が core の `NetworkPlugin`・`TraitError`・`OpRecorder` を実装・利用し、net の統合 API を呼ぶ。
 # core は plugin feature を要求しない（PLUG-4）。どちらも workspace 内の path 依存で、辺は本 crate → core・net の一方向。
 fandhe-container-core = { path = "../core", default-features = false }
 fandhe-container-net = { path = "../net" }

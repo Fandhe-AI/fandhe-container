@@ -1,8 +1,8 @@
 //! `NetworkPlugin` の実装を PoC-15 netsetup の操作単位へ対応づけ、`fandhe-container-net` の統合 API（TASK-139）
 //! へ委ねる層（TASK-114.4・MS-4・PLUG-1・CRI-2・CRI-7。ネットワーク側は NET-1〜NET-4・TASK-139・MS-8）。
 //!
-//! 呼び出し元: [`crate::adapter::CriPluginBackends::production`] が Linux のときだけ [`NetsetupNetwork`]（`LinuxNetsetup` 付き）を `NetworkPlugin`
-//! として差す。Pod 単位の呼び出し順は [`crate::pod_network`] が写す。呼び出し先は net の公開 API だけで `unsafe` を持たない。
+//! 呼び出し元: plugin-cri の `adapter::CriPluginBackends::production` が Linux のときだけ [`NetsetupNetwork`]（`LinuxNetsetup` 付き）を `NetworkPlugin`
+//! として差す。Pod 単位の呼び出し順は plugin-cri の `pod_network` が写す。呼び出し先は net の公開 API だけで `unsafe` を持たない。
 //!
 //! # 対応表（netsetup → メソッド → net の API）
 //! | netsetup | メソッド | net の API |
@@ -17,17 +17,16 @@
 //!
 //! 契約番号ごとの判定は各 `*_impl` の doc、回収待ちの永続化と再起動後の限界は `delete_network_impl` の doc を参照。
 //! 未実装（REPAIR-3）: core の `linux.namespaces[].path` の受け入れ（呼び出し元は cri の
-//! `PodNetworkProvider`（[`crate::pod_network::NetsetupPodNetwork`]）だけで、本番へは注入しない。`docs/design/cri-config-acceptance.md` の順 13）、
+//! `PodNetworkProvider`（plugin-cri の `pod_network::NetsetupPodNetwork`）だけで、本番へは注入しない。`docs/design/cri-config-acceptance.md` の順 13）、
 //! DNS ヘルパー（NET-5・NET-7）。状態はメモリにだけあり再起動で失われる（回収待ちの記録を除く。#1870）。
 //!
 //! 実行環境: `CAP_NET_ADMIN`（netlink）と `CAP_SYS_ADMIN`（netns の pin の bind mount）を要し、権限は上げず `PermissionDenied`
 //! をそのまま返す（fail-closed）。netns の pin の置き場は固定（`<状態ルート>/.netns`）で要求の入力から受けず、private な mount
 //! 前提で `shared` は net が拒否する。
 
-// 回収記録と件数の上限は plugin-net の lib が持つ（REPAIR-1）。本モジュールの公開パスは変えない。
-pub use fandhe_container_plugin_net::netsetup::{
-    LoadReport, MAX_CONTAINERS_PER_NETWORK, MAX_NETWORKS, RECLAIM_DIR, ReclaimStore, StoredClaim,
-};
+mod reclaim_store;
+
+pub use reclaim_store::{LoadReport, RECLAIM_DIR, ReclaimStore, StoredClaim};
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -40,10 +39,16 @@ use fandhe_container_core::traits::{
     NetnsName, NetnsStatus, NetworkName, NetworkPlugin, NetworkStatus, PortMapping, Protocol,
     PublishPortRequest, TraitError, UnpublishPortRequest, UnpublishPortResponse,
 };
+use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{
     EndpointId, MAX_PORT_PUBLISHES, NetworkName as NetName, PortProtocol, PortPublish,
 };
+
+/// 1 つの plugin プロセスが保持するネットワークの上限（信頼できない入力で状態が増え続けないようにする）。
+pub const MAX_NETWORKS: usize = 128;
+/// 1 つのネットワークが保持するコンテナの上限。
+pub const MAX_CONTAINERS_PER_NETWORK: usize = 256;
 
 /// `publish_port` にホスト側 bind IP が無いときの未実装文言（固定。入力を含めない）。
 pub const MSG_PUBLISH_PORT_HOST_IP_REQUIRED: &str =
@@ -67,9 +72,22 @@ pub const MSG_NETNS_NOT_PREPARED: &str = "netns was not prepared for the contain
 pub const MSG_STATIC_ADDRESS_UNAVAILABLE: &str =
     "static container addresses are not available yet: net allocates addresses at attach time";
 
-/// net のエラーをトレイトのエラーへ写す（実体は supervisor の `net_error`。同名のコードはそのまま、`DataLoss` は
-/// `Internal` にして元のコードを `message` の先頭へ残す。#2609・REPAIR-1）。
-pub use fandhe_container_supervisor::net_error::net_error_to_trait_keeping_code as net_error_to_trait;
+/// net のエラーをトレイトのエラーへ写す（同名のコードはそのまま、`DataLoss` は `Internal` にして元のコードを
+/// `message` の先頭へ残す。core に同名の無いコードも `Internal`。ERR-1・#2609）。
+///
+/// supervisor の `net_error::net_error_to_trait_keeping_code` と同じ写像を持つ。特権で動く本 crate の依存を広げないため、
+/// supervisor には依存しない（`docs/design/network-wiring.md` D13・#4682）。両者の一致は plugin-cri の `tests/netsetup.rs` の
+/// `err1_net_error_to_trait_matches_supervisor_mapping` が全コードで照合する（REPAIR-1）。
+pub fn net_error_to_trait(e: &NetError) -> TraitError {
+    let name = e.code().as_str();
+    if e.code() == NetErrorCode::DataLoss {
+        return TraitError::new(ErrorCode::Internal, format!("{name}: {}", e.message()));
+    }
+    TraitError::new(
+        ErrorCode::from_name(name).unwrap_or(ErrorCode::Internal),
+        e.message(),
+    )
+}
 
 /// 取り残しの件数を載せたエラー（契約 6・9 の fail-closed の表現。残存資源の詳細は入力値を含み得るため載せない）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

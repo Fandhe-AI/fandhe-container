@@ -1,14 +1,17 @@
-//! `NetError` を core の `TraitError` へ写す、コードを保つ写像の唯一の実装（REPAIR-1・ERR-1・NET-6・NET-9）。
+//! `NetError` を core の `TraitError` へ写す、コードを保つ写像（REPAIR-1・ERR-1・NET-6・NET-9）。
 //!
 //! `fandhe-container-net` は core に依存しないため、`NetErrorCode` から `ErrorCode` への写像は net 側に置けない。
-//! core と net の両方に依存する最下位の crate がこの supervisor で、cli（`create_pasta`・`network`）と
-//! plugin-cri（`netsetup`）はどちらも supervisor に依存済みのため、ここへ集約する。
+//! supervisor と cli（`create_pasta`・`network`）が使う分はここへ集約する。
+//!
+//! 同じ写像がもう 1 つ、plugin-net の `netsetup::net_error_to_trait` にある。特権で動く plugin-net の依存を広げないため、
+//! plugin-net は supervisor に依存しない（`docs/design/network-wiring.md` D13・#4682）。両者の一致は plugin-cri の
+//! `tests/netsetup.rs` の `err1_net_error_to_trait_matches_supervisor_mapping` が全コードで照合する。
 //!
 //! # 使い分け
 //!
 //! - 本モジュール: 同名の 8 コード（`InvalidArgument`・`NotFound`・`AlreadyExists`・`PermissionDenied`・
 //!   `FailedPrecondition`・`Timeout`・`ResourceExhausted`・`Unimplemented`）を保つ。呼び出し元が分類で
-//!   分岐する経路（pasta の解決・ネットワーク定義の操作・CRI の netsetup・holder の起動）が使う
+//!   分岐する経路（pasta の解決・ネットワーク定義の操作・holder の起動）が使う
 //! - `container_options::network::net_error_to_trait`: 入力検証（FCOPT1 の再検証・cli `create` の
 //!   `--network` / `--add-host` / `--dns`）と `start --network host` の netns 照合用の **別の契約**。
 //!   利用者へ返すコードを 4 種（`InvalidArgument`・`Unimplemented`・`ResourceExhausted`・

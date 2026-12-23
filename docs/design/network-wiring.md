@@ -309,7 +309,7 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 | 区分 | 内容 | 状態・追跡 |
 | ---- | ---- | ---------- |
 | 設計文書 | `crate-naming.md`（確定一覧 #21・plugin 系 6・決定 8）、本書の位置づけ・D5・D13、`docs/architecture.md`（確定済み設計判断の表へ移動）、リポジトリ構造（`.claude/rules/repo-structure-crates.md` に予定として記載）、Conventional Commits の scope（`net` に含める） | 実施済み（#4694） |
-| 実装 | 新 crate の雛形、`reclaim_store` の移設、`NetsetupNetwork`・`LinuxNetsetup` の移設、試験の置き場所、RPC の受け口、配置手順 | 雛形は実施済み（#4673）。残りは未実装（#4681・#4682・#4685・#4723・#4724・#4696） |
+| 実装 | 新 crate の雛形、`reclaim_store` の移設、`NetsetupNetwork`・`LinuxNetsetup` の移設、試験の置き場所、RPC の受け口、配置手順 | 雛形と移設は実施済み（#4673・#4681・#4682）。残りは未実装（#4685・#4723・#4724・#4696） |
 | 結線 | supervisor からの plugin の起動と attach / detach | 未実装（#3074） |
 | 試験 | 新 crate の既定のテスト集合で、`create_network` / `attach` / `detach` / `delete_network` の順序と参照カウント（0→1・1→0）を具体値で照合する。実機前提（`CAP_NET_ADMIN`・init user namespace の netns）の試験は `#[ignore]` で分離し、`AGENTS.md`「実機前提テスト」に実行方法を書く | 実装の各 issue で行う |
 | spec 側 | NET-4 の「作成・削除」の計測区間の文言（D13-3 (a)） | spec 側の課題（オーナーが持ち込む。本リポからは編集しない） |
@@ -400,7 +400,7 @@ pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完�
 | `eth0` へのリネーム | `netlink_route/link.rs` | なし | #3061 |
 | コンテナ単体の detach | `crates/net/src/network/delete.rs` | #319 条件 4（削除）・CLI の stop | #3062 |
 | 状態ルートをまたぐ受け口の衝突 | `crates/net/src/network/listener_dump.rs`・`publish.rs` | なし | #3063（公開前の DNAT の dump と照合は実装済み。共有ロックと投入後の事後確認は未実装で、#3191 で追跡する） |
-| plugin-cri の netsetup の永続化 | `crates/plugin-cri/src/netsetup.rs` | なし | #3075 |
+| plugin-net の netsetup の永続化 | `crates/plugin-net/src/netsetup.rs` | なし | #3075 |
 | rootless のユーザー定義名（pasta） | net・supervisor | #349 条件 1（rootless）。条件 2 は NET-9 で約束しないため対象外 | #1936〜#1940 |
 | stack の `[networks]` の up / down | stack・cli | なし | #617（D10 の定義ストアを使う）。stack 側の検証（`plan_networks`）・用意のポート（`NetworkProvisioner`）・launcher への接続指示（`LaunchRequest`）は #619 で実装済み。本番アダプタは #3639、down は #620 |
 

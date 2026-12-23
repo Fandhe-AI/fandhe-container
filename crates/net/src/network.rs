@@ -437,7 +437,7 @@ pub struct NetworkCreateError {
 /// フィールドは非公開で、構築口は `NetworkCreateError::reclaim_claim`・[`FailedCreateClaim::from_created`]・
 /// plugin 自身が書いた永続化記録の復号 [`FailedCreateClaim::from_record`] だけ。トークンを返すアクセサも置かない。回収は
 /// `network::reclaim_failed_create`（Linux のみ）が、名前の再導出とトークンの完全一致を確かめてから行う。
-/// plugin-cri の netsetup が作成失敗の回収待ちの記録に保持し、削除要求で回収に使う。
+/// plugin-net の netsetup が作成失敗の回収待ちの記録に保持し、削除要求で回収に使う。
 ///
 /// プロセスをまたぐ永続化は [`FailedCreateClaim::to_record`] / [`FailedCreateClaim::from_record`] の固定テキスト記録で行う
 /// （置き場所・排他は呼び出し側 plugin-cri の責務。`docs/design/network-reclaim-persistence.md`）。

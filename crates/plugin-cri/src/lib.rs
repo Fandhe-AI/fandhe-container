@@ -70,7 +70,8 @@ pub mod image_ownership;
 #[cfg(unix)]
 pub(crate) mod image_refs;
 pub mod instance_lock;
-pub mod netsetup;
+/// netsetup の実体は plugin-net の lib が持つ（D13-1・NET-1・#4682）。本 crate の公開パスを保つための再公開。
+pub use fandhe_container_plugin_net::netsetup;
 #[cfg(unix)]
 pub mod orphan_bundles;
 #[cfg(target_os = "linux")]

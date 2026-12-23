@@ -1,7 +1,7 @@
 //! ネットワーク削除処理（bridge・veth・netns・専用 nft テーブルの一括解放。TASK-139.4・NET-1・MS-8）。
 //!
 //! 親モジュール `network` の `create_network` と `attach_container` が作った資源を、名前を再導出して
-//! 解放する統合層で、PoC-15 `netsetup` の `net-delete` に相当する。呼び出し元は plugin-cri の `netsetup`
+//! 解放する統合層で、PoC-15 `netsetup` の `net-delete` に相当する。呼び出し元は plugin-net の `netsetup`
 //! （`NetworkPlugin` 境界の `delete_network`。TASK-114）と結合テスト。
 //!
 //! # 参加中のコンテナの扱い

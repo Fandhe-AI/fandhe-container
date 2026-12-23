@@ -33,10 +33,10 @@ fandhe-container-core = { path = "../core", default-features = false }
 # 足した（workspace 内 path 依存で外部クレートの追加ではない。辺は plugin-cri → supervisor の一方向で、supervisor は core
 # にのみ依存するため循環しない。CLI の private 実装を複製せず supervisor の公開 API を共有する。REPAIR-1）。
 fandhe-container-supervisor = { path = "../supervisor" }
-# TASK-114.4（#460・MS-4）: NetworkPlugin の実装が TASK-139 の統合 API（create_network・attach_container・delete_network）を呼ぶ。
+# TASK-114.4（#460・MS-4）: NetworkPlugin の実装のために足した。その netsetup は plugin-net へ移り（#4682）、今は net の計装の記録と Pod の netns への接続で使う。
 # workspace 内 path 依存で外部クレートの追加ではない。net は依存を持たない core 側ライブラリで、辺は plugin-cri → net の一方向（PLUG-1・CRI-7）。
 fandhe-container-net = { path = "../net" }
-# #4681（NET-1・REPAIR-1）: netsetup の回収記録（`ReclaimStore`）を plugin-net の lib と共有する。workspace 内 path 依存で
+# #4681・#4682（NET-1・REPAIR-1）: netsetup（`NetsetupNetwork`・`LinuxNetsetup`・`ReclaimStore`）を plugin-net の lib と共有する。workspace 内 path 依存で
 # 外部クレートの追加ではない。辺は plugin-cri → plugin-net の一方向（docs/design/network-wiring.md D13-1）。
 fandhe-container-plugin-net = { path = "../plugin-net" }
 

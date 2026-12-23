@@ -28,7 +28,19 @@ pub fn read_rootfs_file(
     rel: &[&str],
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>, OciError> {
-    imp::read_rootfs_file(root, rel, max_bytes)
+    read_rootfs_file_if(root, rel, max_bytes, &|_, _| true)
+}
+
+/// [`read_rootfs_file`] の、開いた fd の所有者 uid と mode を `accept(uid, mode)` で確かめる版（SEC-1・#4639）。
+///
+/// `accept` が偽なら内容を読まずに `PermissionDenied`。ほかの契約は [`read_rootfs_file`] と同じ。
+pub fn read_rootfs_file_if(
+    root: &Path,
+    rel: &[&str],
+    max_bytes: u64,
+    accept: &dyn Fn(u32, u32) -> bool,
+) -> Result<Option<Vec<u8>>, OciError> {
+    imp::read_rootfs_file(root, rel, max_bytes, accept)
 }
 
 /// [`read_rootfs_file`] の、根を開いたディレクトリ fd（[`ExtractRoot`]）で受ける版（#4283）。
@@ -110,6 +122,7 @@ mod imp {
         root: &Path,
         rel: &[&str],
         max_bytes: u64,
+        accept: &dyn Fn(u32, u32) -> bool,
     ) -> Result<Option<Vec<u8>>, OciError> {
         let invalid = || err(OciErrorCode::InvalidArgument, "rootfs path is invalid");
         if rel.is_empty() {
@@ -131,7 +144,7 @@ mod imp {
             ),
             _ => err(OciErrorCode::InvalidArgument, "rootfs root is not usable"),
         })?;
-        read_in(&File::from(root_fd), &rel_c, max_bytes)
+        read_in(&File::from(root_fd), &rel_c, max_bytes, accept)
     }
 
     pub(super) fn read_rootfs_file_in(
@@ -150,7 +163,7 @@ mod imp {
                 "failed to duplicate the rootfs root",
             )
         })?;
-        read_in(&root_file, &rel_c, max_bytes)
+        read_in(&root_file, &rel_c, max_bytes, &|_, _| true)
     }
 
     /// 開いた根 `root_file` を起点に `rel` の通常ファイルを読む（両入口の共通部）。
@@ -158,6 +171,7 @@ mod imp {
         root_file: &File,
         rel_c: &std::ffi::CStr,
         max_bytes: u64,
+        accept: &dyn Fn(u32, u32) -> bool,
     ) -> Result<Option<Vec<u8>>, OciError> {
         // 1. O_PATH で実体の種別だけ確かめる（FIFO・デバイスは読み取りで開かない）。
         let Some(probe) = open_rel(
@@ -191,6 +205,12 @@ mod imp {
             || meta.ino() != probe_meta.ino()
         {
             return Err(changed());
+        }
+        if !accept(meta.uid(), meta.mode()) {
+            return Err(err(
+                OciErrorCode::PermissionDenied,
+                "the rootfs file owner or mode is not accepted",
+            ));
         }
         let mut body = Vec::new();
         (&file)
@@ -233,6 +253,7 @@ mod imp {
         _root: &Path,
         _rel: &[&str],
         _max_bytes: u64,
+        _accept: &dyn Fn(u32, u32) -> bool,
     ) -> Result<Option<Vec<u8>>, OciError> {
         Err(crate::layer::extract::err(
             OciErrorCode::Unimplemented,

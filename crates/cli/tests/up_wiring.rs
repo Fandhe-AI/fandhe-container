@@ -198,6 +198,32 @@ fn sec1_4638_env_file_symlink_to_outside_is_rejected_before_any_side_effect() {
     d.assert_no_side_effects();
 }
 
+/// SEC-1・STACK-8・#4639: group / other が書き込める `env_files` の元ファイルは、`create --env-file` と同じく副作用の前に
+/// `INVALID_ARGUMENT`（2）で拒否する（子の `create` が読む 0600 の複製だけを見ると通ってしまう）。
+#[cfg(target_os = "linux")]
+#[test]
+fn sec1_4639_env_file_writable_by_others_is_rejected_before_any_side_effect() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = Dirs::new("envmode");
+    let file = d.project.join("app.env");
+    std::fs::write(&file, "TOKEN=do-not-read\n").expect("app.env");
+    let toml =
+        d.write_toml("[services.web]\nimage = \"example/none:1\"\nenv_files = [\"app.env\"]\n");
+    for mode in [0o620, 0o602] {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let (exit, _, stderr) = d.up(&toml, &["--project-name", "shop"]);
+        assert_eq!(exit, 2, "{mode:o}: {stderr}");
+        assert_eq!(
+            stderr,
+            code_line(
+                "INVALID_ARGUMENT",
+                "env_files entry must be owned by the current user or root and not writable by group or others (env_files)"
+            )
+        );
+        d.assert_no_side_effects();
+    }
+}
+
 /// SEC-1・#4638: 途中のディレクトリが範囲外へ向く symlink でも同様に拒否する。
 #[cfg(target_os = "linux")]
 #[test]
@@ -616,6 +642,11 @@ fn stack8_sec1_4787_real_create_receives_env_and_env_dir_is_gone() {
     let d = Dirs::new("env-create");
     let image = seed(&d);
     std::fs::write(d.project.join("app.env"), "TOKEN=from-file\nMODE=file\n").expect("app.env");
+    std::fs::set_permissions(
+        d.project.join("app.env"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("chmod");
     let toml = d.write_toml(&format!(
         "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\nenv_files = [\"app.env\"]\n[services.web.env]\nMODE = \"inline\"\n"
     ));

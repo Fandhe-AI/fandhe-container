@@ -24,7 +24,7 @@ pub mod extract_identity;
 pub mod idmap;
 mod rootfs_read;
 
-pub use rootfs_read::{read_rootfs_file, read_rootfs_file_in};
+pub use rootfs_read::{read_rootfs_file, read_rootfs_file_if, read_rootfs_file_in};
 
 #[cfg(all(
     target_os = "linux",

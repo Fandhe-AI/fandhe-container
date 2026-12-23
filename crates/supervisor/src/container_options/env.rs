@@ -180,6 +180,34 @@ impl EnvVar {
     }
 }
 
+/// env ファイルの所有者と権限の判定（純関数。他 uid の所有を値の注入で試験できるよう分けてある。SEC-1・#4639）。
+///
+/// 他人が中身を差し込めるファイルを拒否する: group / other が書き込めるもの、所有者が `euid` でも root でもないもの。
+/// `euid` が `None`（[`env_file_expected_uid`]）なら所有者は見ない。他人が読めること（0644 等）は拒否しない。
+/// 秘密を置くファイルを 0600 にするのは利用者の責任とする（`docs/design/container-options-delivery.md`）。
+pub fn check_env_file_meta(owner_uid: u32, mode: u32, euid: Option<u32>) -> Result<(), TraitError> {
+    if euid.is_some_and(|e| owner_uid != e && owner_uid != 0) {
+        return Err(invalid(
+            "env file must be owned by the current user or root",
+        ));
+    }
+    if mode & 0o022 != 0 {
+        return Err(invalid("env file must not be writable by group or others"));
+    }
+    Ok(())
+}
+
+/// [`check_env_file_meta`] へ渡す実効 uid。取得できなければ失敗する（fail-closed）。
+///
+/// Linux 以外は `None`（`unsafe` なしで uid を得る手段が無い）。macOS の `create` は形式の検査のために読むだけで、
+/// その後に起動オプションを `UNIMPLEMENTED` で拒否するため、読んだ値はコンテナへ届かない。
+pub fn env_file_expected_uid() -> Result<Option<u32>, TraitError> {
+    #[cfg(target_os = "linux")]
+    return crate::control::listener::effective_uid().map(Some);
+    #[cfg(not(target_os = "linux"))]
+    Ok(None)
+}
+
 /// env ファイルの解釈結果（検証済み）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvFile {
@@ -220,24 +248,38 @@ impl EnvFile {
         Ok(Self { vars })
     }
 
-    /// ファイルを読み込んで解釈する。
+    /// ファイルを読み込んで解釈する（`create --env-file` の読み取り口。SEC-1・#4639）。
     ///
-    /// FIFO は書き手がいないと `open(2)` 自体がブロックするため、open 前に `metadata` で通常ファイル
+    /// FIFO は書き手がいないと `open(2)` 自体がブロックするため、open 前に `symlink_metadata` で通常ファイル
     /// であることを確認し（REPAIR-5）、さらに非ブロッキングで open して fd の `metadata` で再確認する。
     /// 検査後に FIFO へ差し替えられても `O_NONBLOCK` により open は即座に返り、fd 種別検査で拒否される
     /// （TOCTOU 対策）。通常ファイルの読み取りは `O_NONBLOCK` の影響を受けない。
+    /// 末尾要素の symlink は辿らない（unix は `O_NOFOLLOW` で、確認後の差し替えも拒否する）。途中の要素は辿る。
+    /// unix は開いた fd の所有者と権限を [`check_env_file_meta`] で確かめる。
     /// [`ENV_FILE_MAX_BYTES`] 超過・非 UTF-8 は拒否する。
     pub fn read(path: &Path) -> Result<Self, TraitError> {
-        let pre = std::fs::metadata(path).map_err(|_| invalid("cannot open env file"))?;
+        let pre = std::fs::symlink_metadata(path).map_err(|_| invalid("cannot open env file"))?;
+        if pre.file_type().is_symlink() {
+            return Err(invalid("env file must not be a symlink"));
+        }
         if !pre.is_file() {
             return Err(invalid("env file must be a regular file"));
         }
-        let file = open_nonblocking(path).map_err(|_| invalid("cannot open env file"))?;
+        #[cfg(unix)]
+        let opened = crate::logs::rotating::open_read_nofollow_nonblocking(path);
+        #[cfg(not(unix))]
+        let opened = open_nonblocking(path);
+        let file = opened.map_err(|_| invalid("cannot open env file"))?;
         let meta = file
             .metadata()
             .map_err(|_| invalid("cannot stat env file"))?;
         if !meta.is_file() {
             return Err(invalid("env file must be a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            check_env_file_meta(meta.uid(), meta.mode(), env_file_expected_uid()?)?;
         }
         let mut buf = Vec::new();
         file.take(ENV_FILE_MAX_BYTES as u64 + 1)
@@ -590,6 +632,27 @@ mod tests {
         assert_eq!(e.code(), ErrorCode::InvalidArgument);
     }
 
+    /// 0600 にする（umask 002 の環境で作った 0664 が権限の検査に当たらないように）。
+    fn owner_only(p: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = p;
+    }
+
+    /// SEC-1・#4639: Linux は自分の実効 uid を返す（`None` だと所有者の検査が黙って外れる）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec1_4639_env_file_expected_uid_is_own_uid_on_linux() {
+        use std::os::unix::fs::MetadataExt as _;
+        let guard = TestDir::new("envuid");
+        let own = std::fs::metadata(guard.path()).unwrap().uid();
+        assert_eq!(env_file_expected_uid().unwrap(), Some(own));
+    }
+
     /// SUP-12・TASK-169.4: env ファイルの読み込み（上限ちょうど受理・超過拒否・ディレクトリ拒否・非 UTF-8 拒否）。
     #[test]
     fn sup12_env_file_read() {
@@ -598,6 +661,7 @@ mod tests {
         let p = dir.join("a.env");
 
         std::fs::write(&p, "A=1\n").unwrap();
+        owner_only(&p);
         assert_eq!(EnvFile::read(&p).unwrap().vars().len(), 1);
 
         // 上限ちょうど: 空行で埋める（解釈は成功）。
@@ -618,6 +682,65 @@ mod tests {
 
         assert!(EnvFile::read(&dir).is_err());
         assert!(EnvFile::read(&dir.join("missing")).is_err());
+    }
+
+    /// SEC-1・#4639: 所有者は実効 uid か root だけ、group / other の書き込み可は拒否（読み取り可は許す）。
+    #[test]
+    fn sec1_4639_env_file_meta_table() {
+        const OWNER: &str = "env file must be owned by the current user or root";
+        const MODE: &str = "env file must not be writable by group or others";
+        for (owner, mode, euid, want) in [
+            (1000, 0o100_600, Some(1000), None),
+            (1000, 0o100_644, Some(1000), None),
+            (0, 0o100_644, Some(1000), None),
+            (1001, 0o100_600, Some(1000), Some(OWNER)),
+            (1000, 0o100_600, Some(0), Some(OWNER)),
+            (1001, 0o100_600, None, None),
+            (1000, 0o100_620, Some(1000), Some(MODE)),
+            (0, 0o100_602, Some(1000), Some(MODE)),
+            (1001, 0o100_660, None, Some(MODE)),
+        ] {
+            let got = check_env_file_meta(owner, mode, euid);
+            let got = got.as_ref().err().map(|e| (e.code(), e.message()));
+            assert_eq!(
+                got,
+                want.map(|m| (ErrorCode::InvalidArgument, m)),
+                "{owner} {mode:o} {euid:?}"
+            );
+        }
+    }
+
+    /// SEC-1・#4639: 実ファイルでも、末尾要素の symlink と group / other の書き込み可を拒否する。途中の要素の symlink は辿る。
+    #[cfg(unix)]
+    #[test]
+    fn sec1_4639_env_file_read_rejects_symlink_and_loose_mode() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let guard = TestDir::new("envmeta");
+        let p = guard.path().join("a.env");
+        std::fs::write(&p, "A=1\n").unwrap();
+        let read = |mode: u32, path: &Path| {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            EnvFile::read(path).map_err(|e| e.message().to_owned())
+        };
+        for ok in [0o600, 0o644] {
+            assert_eq!(read(ok, &p).unwrap().vars().len(), 1, "{ok:o}");
+        }
+        for bad in [0o620, 0o602, 0o666] {
+            assert_eq!(
+                read(bad, &p).unwrap_err(),
+                "env file must not be writable by group or others",
+                "{bad:o}"
+            );
+        }
+        let link = guard.path().join("link.env");
+        symlink(&p, &link).unwrap();
+        assert_eq!(
+            read(0o600, &link).unwrap_err(),
+            "env file must not be a symlink"
+        );
+        let dir = guard.path().join("dir");
+        symlink(guard.path(), &dir).unwrap();
+        assert_eq!(read(0o600, &dir.join("a.env")).unwrap().vars().len(), 1);
     }
 
     /// SUP-12・TASK-169.4: 先頭 BOM は除去し、2 行目以降の U+FEFF は KEY に残る（加工しない）。
@@ -723,6 +846,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(guard.path()).unwrap().count(), 0);
         let f = guard.path().join("a.env");
         std::fs::write(&f, "A=1\n").unwrap();
+        owner_only(&f);
         assert_eq!(EnvFile::read(&f).unwrap().vars().len(), 1);
         let new_path = guard.path().to_path_buf();
         drop(guard);

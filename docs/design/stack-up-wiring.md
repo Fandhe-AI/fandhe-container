@@ -52,7 +52,7 @@ bridge・veth の回収待ちの記録（請求書。NET-1・[network-reclaim-pe
 
 引数 → TOML（4 MiB 上限）→ プロジェクト名（`--project-name` > `[project].name` > ディレクトリ名。正規化しない）→ プロファイル → 依存閉包 → pasta 整合 → ストアを開く → 各サービスの事前検査（`create_argv` 空実行・`env_files`・イメージ解決・config 合成・User）→ `up()`。
 
-`env_files` は project_dir 起点で `RESOLVE_IN_ROOT | NO_SYMLINKS`（oci `read_rootfs_file`）で読み、bundle の `env/` に複製して子へ渡す（TOCTOU を閉じる）。絶対パスと、`..` でプロジェクトの外へ出る指定は、読む前に拒否する。`openat2` が使えないカーネルは `FAILED_PRECONDITION`。新しい `unsafe` は無い。
+`env_files` は project_dir 起点で `RESOLVE_IN_ROOT | NO_SYMLINKS`（oci `read_rootfs_file_if`）で読み、bundle の `env/` に複製して子へ渡す（TOCTOU を閉じる）。所有者が実効 uid か root で、group・other が書けないものだけを受ける（`create --env-file` と同じ判定。#4639）。絶対パスと、`..` でプロジェクトの外へ出る指定は、読む前に拒否する。`openat2` が使えないカーネルは `FAILED_PRECONDITION`。新しい `unsafe` は無い。
 
 `FANDHE_CONTAINER_OP_LOG` があれば、事前検査が終わった時点（成功・失敗・期限切れ）で、親が開いたイメージストアの操作（`oci.store.lock`）を 1 組書く（REPAIR-4・#5776）。子の `create` / `start` の組はその後に続く。記録しないものと理由は `crates/cli/src/commands/oci_recorder.rs` の doc。
 

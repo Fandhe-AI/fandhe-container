@@ -242,13 +242,16 @@ cat >"${ec}/bin/npx" <<'EOF'
 echo "npx got EC_VERSION=${EC_VERSION-unset}"
 EOF
 chmod +x "${ec}/bin/npx"
+# 期待値は lint-editorconfig.sh の経路を通さず、versions.sh だけを読んで得る。
+ec_want="$(env -u EC_VERSION bash -c '. "$1" && echo "${EC_VERSION}"' _ "${src_dir}/versions.sh")"
 for sh in "${shells[@]}"; do
   rc=0
   got="$(env -u EC_VERSION PATH="${ec}/bin:${PATH}" "${sh}" "${ec}/scripts/targets/lint-editorconfig.sh" 2>&1)" || rc=$?
-  if [ "${rc}" = 0 ] && [[ "${got}" =~ npx\ got\ EC_VERSION=v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  if [ "${rc}" = 0 ] && [[ "${ec_want}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+    [ "${got##*$'\n'}" = "npx got EC_VERSION=${ec_want}" ]; then
     pass "lint-editorconfig pins the checker version (${sh})"
   else
-    fail "lint-editorconfig pins the checker version (${sh}): rc=${rc} got=${got}"
+    fail "lint-editorconfig pins the checker version (${sh}): rc=${rc} want=${ec_want} got=${got}"
   fi
 done
 

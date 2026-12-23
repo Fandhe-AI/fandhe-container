@@ -2973,3 +2973,17 @@ fn cri_2_sec_1_netsetup_rejected_attach_ip_fails_and_rolls_back() {
         ]
     );
 }
+
+/// ERR-1・REPAIR-1・#4682: netsetup の `net_error_to_trait` は、全 `NetErrorCode` で supervisor の写像と code・message が一致する。
+/// plugin-net は supervisor に依存しないため、両方に依存する本 crate で照合する。
+#[test]
+fn err1_net_error_to_trait_matches_supervisor_mapping() {
+    use fandhe_container_net::error::{NetError, NetErrorCode};
+    for code in NetErrorCode::ALL {
+        let e = NetError::new(code, "fixed message");
+        let actual = fandhe_container_plugin_cri::netsetup::net_error_to_trait(&e);
+        let expected = fandhe_container_supervisor::net_error::net_error_to_trait_keeping_code(&e);
+        assert_eq!(actual.code(), expected.code(), "{code:?}");
+        assert_eq!(actual.message(), expected.message(), "{code:?}");
+    }
+}

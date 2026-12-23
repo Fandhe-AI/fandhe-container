@@ -270,7 +270,7 @@ fn seed_bulk(dir: &Path, tagged: &[(&Img, String)], untagged: &[&Img]) -> Result
 }
 
 /// 再帰的な複製。symlink と通常ファイル・ディレクトリ以外は拒否し、ディレクトリは 0700 にする。
-fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+pub(super) fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
     set_mode(dst, 0o700)?;
     for ent in fs::read_dir(src).map_err(|e| format!("read_dir {}: {e}", src.display()))? {

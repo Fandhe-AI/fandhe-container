@@ -775,6 +775,7 @@ mod linux {
             &env,
             &fx_dangling,
             &sorted_blob_digests(&fx_dangling),
+            &[],
             fx_dangling.size() as u64,
             "E",
         )?;
@@ -823,6 +824,7 @@ mod linux {
             &env,
             &fx_stop,
             &sorted_blob_digests(&fx_stop),
+            &[],
             fx_stop.size() as u64,
             "F",
         )?;
@@ -1175,7 +1177,14 @@ mod linux {
         let before = expect_df(env, &[&fx_sb, &fx_sc, &fx_keep], unref_c, "H-2")?;
 
         // G-2: C だけが消え、S は B（stopped のコンテナ）が守る。
-        prune(env, &fx_sc, &unshared(&fx_sc), unref_c, "G-2")?;
+        prune(
+            env,
+            &fx_sc,
+            &unshared(&fx_sc),
+            &[format!("sha256:{shared_hex}")],
+            unref_c,
+            "G-2",
+        )?;
         expect_blobs(env, &fx_sb)?;
         expect_blobs(env, &fx_keep)?;
         let (containers, tags) = references(env, &fx_sb)?;
@@ -1198,7 +1207,14 @@ mod linux {
 
         // G-3: 最後の参照が外れたので S も消える。
         let sb_bytes = fx_sb.size() as u64;
-        prune(env, &fx_sb, &sorted_blob_digests(&fx_sb), sb_bytes, "G-3")?;
+        prune(
+            env,
+            &fx_sb,
+            &sorted_blob_digests(&fx_sb),
+            &[],
+            sb_bytes,
+            "G-3",
+        )?;
         expect_blobs_gone(env, &fx_sb)?;
 
         // H-5
@@ -1249,17 +1265,17 @@ mod linux {
 
     /// CLI の `image prune` を実行し、`removed` の manifest と `deleted` の blob だけが消えたことを stdout の全行で照合する。
     ///
-    /// CLI は共有・リースで残した blob と削除の永続化の状態を出力しない。共有で残ったことは呼び出し側が blob で見る。
-    /// 残りは oci の試験が受け持つ。
-    /// - `kept_leased_blobs`: `image_management_integration.rs` の `oci7_scenario_lease_blocks_prune_until_abort`
-    /// - `durability`: `gc_journal.rs` の `oci7_rm_and_prune_report_confirmed_durability`
+    /// CLI は残した blob と理由を出力しないため、直前に `expect_prune_on_copy` で同じ状態の結果の全項目も照合する。
+    /// `kept_shared` は共有のため残る blob。削除の永続化の状態は oci の `oci7_rm_and_prune_report_confirmed_durability` が見る。
     fn prune(
         env: &Env,
         removed: &Fixture,
         deleted: &[String],
+        kept_shared: &[String],
         reclaimed: u64,
         what: &str,
     ) -> Result<(), String> {
+        expect_prune_on_copy(env, removed, deleted, kept_shared, reclaimed, what)?;
         let args = [
             "--root",
             env.root_s.as_str(),
@@ -1279,6 +1295,40 @@ mod linux {
             &format!(
                 "{what}: image prune: want exit 0 stdout={want:?}, got {:?} stdout={:?} stderr={:?}",
                 out.code, out.stdout, out.stderr
+            ),
+        )
+    }
+
+    /// ストアの写しで `execute_image_prune` を呼び、CLI が出力しない項目も含めて結果を照合する（元のストアは変えない）。
+    fn expect_prune_on_copy(
+        env: &Env,
+        removed: &Fixture,
+        deleted: &[String],
+        kept_shared: &[String],
+        reclaimed: u64,
+        what: &str,
+    ) -> Result<(), String> {
+        let copy = env.work.join(format!("prune-copy-{what}"));
+        crash::copy_tree(&env.images, &copy)?;
+        let out = {
+            let store = ImageStore::open(&copy).map_err(|e| format!("open copy: {e:?}"))?;
+            let mut guard = store.lock().map_err(|e| format!("lock copy: {e:?}"))?;
+            guard
+                .execute_image_prune(store.root())
+                .map_err(|e| format!("{what}: prune on copy: {e:?}"))?
+        };
+        fs::remove_dir_all(&copy).map_err(|e| format!("remove copy: {e}"))?;
+        let names = |v: &[Digest]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        expect(
+            names(&out.removed_manifests) == [removed.digest()]
+                && names(&out.deleted_blobs) == deleted
+                && names(&out.kept_shared_blobs) == kept_shared
+                && out.reclaimed_bytes == reclaimed
+                && out.absent_blobs.is_empty()
+                && out.kept_leased_blobs.is_empty()
+                && out.undeleted_blobs.is_empty(),
+            &format!(
+                "{what}: prune outcome {out:?}, want deleted={deleted:?} kept_shared={kept_shared:?} reclaimed={reclaimed}"
             ),
         )
     }

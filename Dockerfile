@@ -39,6 +39,8 @@ FROM base
 # 要件は上記コメント参照）。
 # yamllint: make ci の lint-yaml に必要（Python 製のため npx で賄えない。Debian
 # パッケージで導入し、追加 PyPI 依存を持ち込まない）。
+# procps: 試験の共有の補助 crates/core/tests/support/reap.rs が外部の `kill` を起動するために必要
+# （ベースイメージに `kill` の実行ファイルが無い。REPAIR-7・REPAIR-12・#5797）。
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         pkg-config \
@@ -47,6 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         ca-certificates \
         yamllint \
+        procps \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add rustfmt clippy \
     && rustup toolchain install stable \

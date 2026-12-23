@@ -49,7 +49,7 @@ pub const RUNTIME_STOP_GRACE_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 /// シグナル番号の上限（core の `Signal` と同じ 1..=64）。
 pub const RUNTIME_SIGNAL_MAX: u8 = 64;
 
-fn invalid(message: &'static str) -> PluginError {
+pub(crate) fn invalid(message: &'static str) -> PluginError {
     PluginError::new(PluginErrorCode::InvalidArgument, message)
 }
 
@@ -281,7 +281,9 @@ impl From<StopGraceMillis> for u64 {
 }
 
 /// 本体の struct を JSON オブジェクトとしてだけ受ける（derive は配列形も受けるため。message.rs と同じ考え方）。
-fn map_only<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+pub(crate) fn map_only<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
     struct V<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
         type Value = T;

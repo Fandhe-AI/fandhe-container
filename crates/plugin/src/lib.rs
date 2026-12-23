@@ -3,7 +3,8 @@
 //! PLUG-1 区分は core・plugin 双方が依存する境界基盤ライブラリ（crate-naming.md 決定 4）。plugin 発見・登録
 //! （TASK-109）の成果物は `fandhe-container-core` 側にあり、本 crate ではない。モジュールと対応 ID:
 //! - `error`（TASK-107.1）・`frame`（TASK-107.2）・`message`（TASK-107.3）・`runtime_rpc`（ランタイム操作の
-//!   要求・応答 DTO。版 2 の本体。PLUG-1・PLUG-2）・`frame_loop`（共通の受信ループ。PLUG-1・REPAIR-1）。
+//!   要求・応答 DTO。版 2 の本体。PLUG-1・PLUG-2）・`network_rpc`（ネットワーク操作の要求・応答 DTO。PLUG-1・
+//!   NET-1）・`frame_loop`（共通の受信ループ。PLUG-1・REPAIR-1）。
 //! - `transport`: UDS listener（TASK-107.4。配置検証・peer 認証・I/O 期限）・client 接続 `UdsStream::connect`
 //!   （TASK-107.5）・ACK/RPC 待機タイムアウト（`RpcTimeout`・`read_frame` / `write_frame`。TASK-107.6）。
 //! - `uds_security`: runtime directory の解決・作成・検証（TASK-123.1）・bind 前検証（TASK-123.3）・lstat 検証と
@@ -30,6 +31,7 @@ pub mod frame_loop;
 pub mod grpc;
 pub mod lifecycle;
 pub mod message;
+pub mod network_rpc;
 pub mod peer_backoff;
 pub mod rss;
 pub mod runtime_rpc;
@@ -79,6 +81,11 @@ pub use lifecycle::{
     take_pending_child_cleanup_failures, write_stderr_nonblocking,
 };
 pub use message::{ControlMessage, MessageId, decode_message, encode_message};
+pub use network_rpc::{
+    NETWORK_RPC_CIDR_MAX_BYTES, NETWORK_RPC_NAME_MAX_BYTES, NetworkAttachBody, NetworkAttachedBody,
+    NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkRequest, NetworkResponse,
+    NetworkRpcCidr, NetworkRpcName,
+};
 pub use rss::{RssSample, RssSource};
 pub use runtime_rpc::{
     CreateBody, DeleteBody, IdBody, KillBody, RUNTIME_ANNOTATION_KEY_MAX_BYTES,

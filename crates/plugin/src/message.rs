@@ -51,7 +51,8 @@ impl MessageId {
 }
 
 /// 制御面メッセージのエンベロープ。`T` は要求・応答の本体型（ランタイム操作は [`crate::runtime_rpc`] の
-/// `RuntimeRequest`・`RuntimeResponse`。docs/design/plugin-backend-wiring.md 4.3 の案 A・#2232・#4662）。
+/// `RuntimeRequest`・`RuntimeResponse`。docs/design/plugin-backend-wiring.md 4.3 の案 A・#2232・#4662。
+/// ネットワーク操作は [`crate::network_rpc`] の `NetworkRequest`・`NetworkResponse`）。
 ///
 /// `#[non_exhaustive]` のため、呼び出し側の `match` は `_` 分岐を持つこと。
 #[derive(Clone, PartialEq, Eq)]

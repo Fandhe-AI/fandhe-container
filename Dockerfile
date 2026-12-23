@@ -41,6 +41,8 @@ FROM base
 # パッケージで導入し、追加 PyPI 依存を持ち込まない）。
 # procps: 試験の共有の補助 crates/core/tests/support/reap.rs が外部の `kill` を起動するために必要
 # （ベースイメージに `kill` の実行ファイルが無い。REPAIR-7・REPAIR-12・#5797）。
+# --target: rust-toolchain.toml の targets とそろえる。std が欠けていると、非 root の dev が cargo を
+# 動かしたときに rustup が自動取得を試み、root 所有の RUSTUP_HOME へ書けず止まる（REPAIR-7・MAC-1・#5798）。
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         pkg-config \
@@ -54,7 +56,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rustup component add rustfmt clippy \
     && rustup toolchain install stable \
         --component rustfmt \
-        --component clippy
+        --component clippy \
+        --target aarch64-unknown-linux-musl
 
 # node ステージから node 本体・npm 実体（node_modules/npm）をコピーする。
 # node 本来の /usr/local/bin/npm・npx は node_modules 配下への symlink だが、

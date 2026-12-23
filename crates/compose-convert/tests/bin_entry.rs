@@ -231,6 +231,47 @@ fn downgrade_rejected_classes_exit_2_without_conversion() {
     }
 }
 
+/// STACK-3・D-16・#4695: compose-spec の 6 キーは error-incompatible と報告され、`--downgrade` では 2 で拒否される。
+#[test]
+fn spec_incompatible_keys_are_reported_and_not_downgradable() {
+    let s = Scratch::new();
+    s.write(
+        "a.yaml",
+        "models:\n  m:\n    model: example.invalid/m:1\nservices:\n  web:\n    image: busybox\n    \
+         use_api_socket: false\n    provider:\n      type: x\n    models:\n      - m\n    runtime: runc\n    \
+         credential_spec:\n      file: x.json\n",
+    );
+    let dir = s.path().to_string_lossy().into_owned();
+    let (code, _, report) = run_strs(&[&dir]);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(
+        report.contains("\"error-incompatible\":{\"keys\":6,\"occurrences\":6}"),
+        "{report}"
+    );
+    for key in [
+        "models",
+        "services.*.credential_spec",
+        "services.*.models",
+        "services.*.provider",
+        "services.*.runtime",
+        "services.*.use_api_socket",
+    ] {
+        let blocker = format!(
+            "{{\"kind\":\"error-class-key\",\"key_path\":\"{key}\",\"class\":\"error-incompatible\",\"occurrences\":1"
+        );
+        assert!(report.contains(&blocker), "{key}: {report}");
+        let (code, out, err) = run_strs(&[&format!("--downgrade={key}"), &dir]);
+        assert_eq!(code, Some(2), "{key}: {err}");
+        assert_eq!(out, "", "{key}");
+        assert_eq!(
+            err,
+            format!(
+                "{REJECT_HEAD},\"class\":\"error-incompatible\",\"key_path\":\"{key}\",\"index\":\"0\"}}\n"
+            )
+        );
+    }
+}
+
 /// STACK-3・TASK-182.2: 受理されるキーが混ざっていても拒否が 1 つでもあれば 2。最初の拒否だけを出し、入力は出さない。
 #[test]
 fn downgrade_mixed_accepted_and_rejected_exit_2() {

@@ -106,7 +106,7 @@ fn stack3_key_paths_spot_check() {
     }
 }
 
-/// STACK-3: error-incompatible の 3 行（build・privileged・deploy.placement）がフィクスチャに現れる。
+/// STACK-3: error-incompatible の build・privileged・deploy.placement が網羅フィクスチャに現れる（ほかの 6 行は spec catalog 側）。
 #[test]
 fn stack3_incompatible_table_rows_exercised() {
     let o = scan(COVERAGE);
@@ -358,15 +358,23 @@ const COMPOSE_SPEC_KEY_PATHS: [&str; 152] = [
     "volumes.*.labels",
     "volumes.*.name",
 ];
-/// #3614 で分類表へ足したキーパス（すべて ErrorUnsupportedYet の葉）。
-const ADDED_3614: [&str; 57] = [
+/// compose-spec の既知キーのうち D-16 で ErrorIncompatible とする葉（#4695）。
+const SPEC_INCOMPATIBLE: [&str; 6] = [
+    "models",
+    "services.*.credential_spec",
+    "services.*.models",
+    "services.*.provider",
+    "services.*.runtime",
+    "services.*.use_api_socket",
+];
+/// #3614 で分類表へ足したキーパスのうち ErrorUnsupportedYet の葉。
+const SPEC_UNSUPPORTED_YET: [&str; 51] = [
     "configs.*.content",
     "configs.*.environment",
     "configs.*.labels",
     "configs.*.name",
     "configs.*.template_driver",
     "jobs",
-    "models",
     "networks.*.attachable",
     "networks.*.driver_opts",
     "networks.*.enable_ipv4",
@@ -391,7 +399,6 @@ const ADDED_3614: [&str; 57] = [
     "services.*.cpu_rt_period",
     "services.*.cpu_rt_runtime",
     "services.*.cpuset",
-    "services.*.credential_spec",
     "services.*.deploy.mode",
     "services.*.deploy.resources.reservations.cpus",
     "services.*.deploy.resources.reservations.generic_resources",
@@ -402,17 +409,13 @@ const ADDED_3614: [&str; 57] = [
     "services.*.label_file",
     "services.*.mem_swappiness",
     "services.*.memswap_limit",
-    "services.*.models",
     "services.*.pids_limit",
     "services.*.post_start",
     "services.*.pre_start",
     "services.*.pre_stop",
-    "services.*.provider",
     "services.*.pull_refresh_after",
-    "services.*.runtime",
     "services.*.storage_opt",
     "services.*.umask",
-    "services.*.use_api_socket",
     "services.*.userns_mode",
     "volumes.*.driver_opts",
     "volumes.*.labels",
@@ -434,12 +437,26 @@ fn stack3_3614_compose_spec_known_keys_are_classified() {
     assert!(missing.is_empty(), "unclassified spec keys: {missing:?}");
 }
 
-/// #3614・STACK-3: 追加した 57 キーは ErrorUnsupportedYet で、spec の既知キーに実在する。
+/// #3614 で足した 57 キーと、期待する分類。
+fn added_spec_keys() -> impl Iterator<Item = (&'static str, KeyClass)> {
+    SPEC_INCOMPATIBLE
+        .into_iter()
+        .map(|p| (p, KeyClass::ErrorIncompatible))
+        .chain(
+            SPEC_UNSUPPORTED_YET
+                .into_iter()
+                .map(|p| (p, KeyClass::ErrorUnsupportedYet)),
+        )
+}
+
+/// #3614・#4695・STACK-3・D-16: 足した 57 キーは 6 キーが ErrorIncompatible・51 キーが ErrorUnsupportedYet で、
+/// 重複がなく、spec の既知キーに実在する。
 #[test]
-fn stack3_3614_added_keys_are_unsupported_yet() {
-    assert_eq!(ADDED_3614.len(), 57);
-    for p in ADDED_3614 {
-        assert_eq!(classify_key_path(p), KeyClass::ErrorUnsupportedYet, "{p}");
+fn stack3_4695_added_keys_have_decided_class() {
+    let distinct: BTreeSet<&str> = added_spec_keys().map(|(p, _)| p).collect();
+    assert_eq!(distinct.len(), 57);
+    for (p, class) in added_spec_keys() {
+        assert_eq!(classify_key_path(p), class, "{p}");
         assert!(COMPOSE_SPEC_KEY_PATHS.contains(&p), "{p} is not a spec key");
     }
 }
@@ -451,13 +468,9 @@ fn stack3_3614_spec_catalog_fixture_has_zero_unrecognized() {
     let o = scan(SPEC_CATALOG);
     assert!(!o.overflowed());
     assert_eq!(o.unrecognized_count(), 0, "{:?}", unrecognized_paths(&o));
-    for p in ADDED_3614 {
+    for (p, class) in added_spec_keys() {
         let e = o.get(p).unwrap_or_else(|| panic!("{p} not recorded"));
-        assert_eq!(
-            (e.class, e.occurrences),
-            (KeyClass::ErrorUnsupportedYet, 1),
-            "{p}"
-        );
+        assert_eq!((e.class, e.occurrences), (class, 1), "{p}");
     }
     for p in [
         "networks.*.ipam.config",

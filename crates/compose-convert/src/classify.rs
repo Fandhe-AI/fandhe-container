@@ -23,6 +23,10 @@
 //! - トップレベル `profiles` は stack スキーマに行き先が無い（#584）ため ErrorUnsupportedYet。
 //! - 分類の重さは `Ord` の宣言順ではなく [`KeyClass::severity`] で決める。
 //! - `x-*` の扱いは `classify_key_path`、`network_mode` の値の扱いは `classify_network_mode_value` の doc を参照。
+//!
+//! # 出典
+//! compose-spec のキー名は compose-spec/compose-spec（Apache-2.0）の `schema/compose-spec.json` による。
+//! commit と帰属はルートの `NOTICE` に記す（OSS-5）。
 
 use std::fmt;
 
@@ -159,6 +163,19 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
     ("services.*.build", KeyClass::ErrorIncompatible),
     ("services.*.privileged", KeyClass::ErrorIncompatible),
     ("services.*.deploy.placement", KeyClass::ErrorIncompatible),
+    // compose-spec の既知キーのうち D-16 に当たる 6 キー（#4632 のオーナー判断）。値によらずキーだけで決まり、
+    // 葉の行だけを置く。出典は下の compose-spec の 51 キーと同じ。
+    // Docker Engine API のソケットと認証情報をコンテナへ渡す指定。
+    ("services.*.use_api_socket", KeyClass::ErrorIncompatible),
+    // サービスの管理を docker compose の外部 provider へ任せる指定。
+    ("services.*.provider", KeyClass::ErrorIncompatible),
+    // Docker のモデル実行機構（model runner）が動かす AI モデルの定義と、サービスからの参照。
+    ("models", KeyClass::ErrorIncompatible),
+    ("services.*.models", KeyClass::ErrorIncompatible),
+    // Docker Engine に登録した OCI ランタイムを名前で選ぶ指定。
+    ("services.*.runtime", KeyClass::ErrorIncompatible),
+    // Docker Engine が Windows コンテナへ渡す管理サービスアカウントの資格情報の指定。
+    ("services.*.credential_spec", KeyClass::ErrorIncompatible),
     // ErrorUnsupportedYet: 現スキーマに行き先が無い。黙って落とさずエラーにする。
     ("include", KeyClass::ErrorUnsupportedYet),
     ("extends", KeyClass::ErrorUnsupportedYet),
@@ -224,12 +241,11 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
     ),
     ("services.*.volumes_from", KeyClass::ErrorUnsupportedYet),
     // STACK-3・STACK-10（TASK-151 追補）: key_scan が降りる段の compose-spec 既知キーのうち、
-    // 表に無く Unrecognized だった 57 キー。分類の規定が無いため、黙って落とさない安全側の
+    // ほかの行に当たらない 51 キー。分類の規定が無いため、黙って落とさない安全側の
     // ErrorUnsupportedYet に統一する（出典 compose-spec/compose-spec の schema/compose-spec.json、
     // commit 3a4a6995e4a971f6173dff9130cb3e38e6738651。NOTICE 参照）。葉の行だけを置き、中身へは降りない。
     // トップレベル（子へ降りない葉。ユーザー定義名をパスへ入れない）
     ("jobs", KeyClass::ErrorUnsupportedYet),
-    ("models", KeyClass::ErrorUnsupportedYet),
     // services.*（葉のみ。develop・post_start 等の中身へは降りない）
     ("services.*.annotations", KeyClass::ErrorUnsupportedYet),
     ("services.*.attach", KeyClass::ErrorUnsupportedYet),
@@ -241,26 +257,21 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
     ("services.*.cpu_rt_period", KeyClass::ErrorUnsupportedYet),
     ("services.*.cpu_rt_runtime", KeyClass::ErrorUnsupportedYet),
     ("services.*.cpuset", KeyClass::ErrorUnsupportedYet),
-    ("services.*.credential_spec", KeyClass::ErrorUnsupportedYet),
     ("services.*.develop", KeyClass::ErrorUnsupportedYet),
     ("services.*.gpus", KeyClass::ErrorUnsupportedYet),
     ("services.*.label_file", KeyClass::ErrorUnsupportedYet),
     ("services.*.mem_swappiness", KeyClass::ErrorUnsupportedYet),
     ("services.*.memswap_limit", KeyClass::ErrorUnsupportedYet),
-    ("services.*.models", KeyClass::ErrorUnsupportedYet),
     ("services.*.pids_limit", KeyClass::ErrorUnsupportedYet),
     ("services.*.post_start", KeyClass::ErrorUnsupportedYet),
     ("services.*.pre_start", KeyClass::ErrorUnsupportedYet),
     ("services.*.pre_stop", KeyClass::ErrorUnsupportedYet),
-    ("services.*.provider", KeyClass::ErrorUnsupportedYet),
     (
         "services.*.pull_refresh_after",
         KeyClass::ErrorUnsupportedYet,
     ),
-    ("services.*.runtime", KeyClass::ErrorUnsupportedYet),
     ("services.*.storage_opt", KeyClass::ErrorUnsupportedYet),
     ("services.*.umask", KeyClass::ErrorUnsupportedYet),
-    ("services.*.use_api_socket", KeyClass::ErrorUnsupportedYet),
     ("services.*.userns_mode", KeyClass::ErrorUnsupportedYet),
     // services.*.deploy
     ("services.*.deploy.mode", KeyClass::ErrorUnsupportedYet),
@@ -430,7 +441,7 @@ impl IncompatibleGuidance {
 /// `ErrorIncompatible` のキーパスに付ける案内を引く。呼び出し側は分類が `ErrorIncompatible` のときだけ呼ぶ。
 ///
 /// `services.*.volumes` が `ErrorIncompatible` になるのはソケット bind の検出時だけなので、パスだけで判別できる。
-/// `privileged`・`deploy.placement`・`network_mode` は STACK-7 の範囲外で `None`。
+/// それ以外の `ErrorIncompatible`（`privileged`・`network_mode`・`use_api_socket` 等）は STACK-7 の範囲外で `None`。
 pub fn incompatible_guidance(key_path: &str) -> Option<IncompatibleGuidance> {
     match key_path {
         "services.*.build" => Some(IncompatibleGuidance::ExternalBuild),
@@ -575,7 +586,7 @@ mod tests {
         }
     }
 
-    /// STACK-3・D-16: error-incompatible の行は 3 つだけ。
+    /// STACK-3・D-16: error-incompatible の行は 9 つだけ。
     #[test]
     fn stack3_d16_incompatible_set() {
         assert_eq!(
@@ -583,7 +594,13 @@ mod tests {
             [
                 "services.*.build",
                 "services.*.privileged",
-                "services.*.deploy.placement"
+                "services.*.deploy.placement",
+                "services.*.use_api_socket",
+                "services.*.provider",
+                "models",
+                "services.*.models",
+                "services.*.runtime",
+                "services.*.credential_spec",
             ]
         );
     }
@@ -668,15 +685,22 @@ mod tests {
         assert_eq!(classify_key_path("profiles"), KeyClass::ErrorUnsupportedYet);
     }
 
-    /// #3614・STACK-3: 追加した compose-spec 既知キーは葉の ErrorUnsupportedYet で、子の行を持たない。
+    /// #3614・#4695・STACK-3・D-16: 追加した compose-spec 既知キーは葉で、子の行を持たない。
+    /// 6 キーは ErrorIncompatible、ほかは ErrorUnsupportedYet。
     #[test]
-    fn stack3_3614_added_rows_are_unsupported_yet() {
-        let added = [
-            "jobs",
+    fn stack3_3614_added_rows_are_leaves() {
+        let incompatible = [
+            "services.*.use_api_socket",
+            "services.*.provider",
             "models",
+            "services.*.models",
+            "services.*.runtime",
+            "services.*.credential_spec",
+        ];
+        let unsupported = [
+            "jobs",
             "services.*.develop",
             "services.*.post_start",
-            "services.*.models",
             "services.*.gpus",
             "networks.*.ipam",
             "networks.*.name",
@@ -687,14 +711,18 @@ mod tests {
             "services.*.deploy.rollback_config",
             "services.*.deploy.resources.reservations.cpus",
         ];
-        for p in added {
+        let rows = incompatible
+            .map(|p| (p, KeyClass::ErrorIncompatible))
+            .into_iter()
+            .chain(unsupported.map(|p| (p, KeyClass::ErrorUnsupportedYet)));
+        for (p, want) in rows {
             assert_eq!(
                 KEY_CLASS_TABLE.iter().filter(|(t, _)| *t == p).count(),
                 1,
                 "{p}"
             );
             let c = classify_key_path(p);
-            assert_eq!(c, KeyClass::ErrorUnsupportedYet, "{p}");
+            assert_eq!(c, want, "{p}");
             assert!(c.is_error(), "{p}");
             let child = format!("{p}.");
             assert!(
@@ -812,6 +840,7 @@ mod tests {
             "services.*.privileged",
             "services.*.deploy.placement",
             "services.*.network_mode",
+            "services.*.use_api_socket",
             "services.*.image",
             "",
         ] {

@@ -63,6 +63,7 @@ macOS バックエンドの VM 利用方式（既定とオプション）を定�
   - 順序: VM を止める → 登録を外す → VM のハンドルを手放す → 消す。書き出しスレッドはハンドルがある間ログの lock を持ち、`remove_console_logs` は使用中のログを消さない。VM を止められなかった delete は登録もログも残す。
   - 消せなかったとき: delete は成功のまま返し、`plugin.op` の行の末尾に `console_log_error`（固定のコード。パスは含めない）を足す。VM は止まり登録も無いので、失敗を返しても再試行は `NOT_FOUND` になり、消す手段にならない。残ったログは同じ ID の再 create で世代へ回転する。消せたときの行は変わらない。
   - 待ちの上限: 作業スレッドで行い、1 秒（`CONSOLE_LOG_REMOVE_TIMEOUT`）と操作の予算（`OP_BUDGET` 9 秒）の残りの短い方まで待つ。ハンドルの解放は VM のキュー上で非同期に進むため、使用中の間だけ最大 0.5 秒（`CONSOLE_LOG_REMOVE_RETRY`。待ちの半分まで）やり直す。中継に渡す時間は削らないので、予算を使い切った delete ではログが残る。実 VM で解放に掛かる時間は未計測。
+  - 予約: 期限を過ぎた作業は止められず、戻った時点で全世代を消す。同じ ID の新しいコンテナのログを消さないよう、作業が実際に終わるまで、その ID（大文字小文字違いを含む）の create を `ALREADY_EXISTS` で断る。予約の本体は作業が持つので、panic で終わっても、作業を始められなくても外れる。
   - `<id>/` のディレクトリは空で残す。`remove_console_logs` は親ディレクトリを消さず、同じ ID の再 create が使い回す（[macos-shared-vm.md](macos-shared-vm.md) 項目 2）。
 - supervisor との違い: コードは共有しない（platform-macos は supervisor へ依存しない）。共通化しない理由と再評価条件は [rotating-log-sharing.md](rotating-log-sharing.md)（#2172）。起動中の回転もしない。
 

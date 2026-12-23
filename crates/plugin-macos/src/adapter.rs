@@ -19,7 +19,8 @@
 //!   埋まっていれば `UNAVAILABLE`。create の VM 起動の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）。
 //!   start の中継が失敗したら、アダプタが送る前に止めたもの以外は VM を止めて登録を外す（REPAIR-3・REPAIR-5）
 //! - delete は VM を止めて登録を外した後にコンソールログと全世代を消す。消せなくても delete は成功し、`plugin.op` の
-//!   `console_log_error` に残す（MAC-1・REPAIR-4・#5327。docs/design/macos-vm-strategy.md「コンソールログの保持」）
+//!   `console_log_error` に残す（MAC-1・REPAIR-4・#5327。docs/design/macos-vm-strategy.md「コンソールログの保持」）。
+//!   消す作業が期限の後も残っている間は、同じ ID の create を `ALREADY_EXISTS` で断る
 //! - 停止未確認の VM は登録に残る。同時実行上限に算入され、停止できないまま残れば `plugin.cleanup` の `remaining` に出る（REPAIR-3）
 //! - 未実装: bind mount（ゲスト側パスへの書き換え。それまで `UNIMPLEMENTED`）・rootfs ブロックデバイス・
 //!   CPU / メモリ指定。MAC-4 の既定方式（常駐 VM 共用 + 軽量プロセス分離）は未実装（TASK-191）。状態はプロセス内メモリのみ
@@ -29,6 +30,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use fandhe_container_platform_macos::config::{
@@ -211,6 +213,8 @@ const MSG_ROOT_OUTSIDE: &str = "root path must stay inside the bundle";
 const MSG_CONSOLE_LOG_DIR_FAILED: &str = "console log directory could not be prepared";
 const MSG_CONSOLE_DIR_UNSAFE: &str = "console log directory of the container is not a directory owned by the plugin user with mode 0700";
 const MSG_ID_CASE_COLLISION: &str = "container id differs only in case from an existing container";
+const MSG_ID_LOGS_BEING_REMOVED: &str =
+    "console logs of a deleted container with this id are still being removed";
 const MSG_KILL_ALL_UNSUPPORTED: &str = "killing all processes is not supported on macOS yet";
 /// stop で受ける唯一のシグナル（ゲスト〔Linux〕の SIGKILL の番号。ゲスト内 CLI へそのまま渡す）。
 const SIGKILL: u8 = 9;
@@ -715,6 +719,10 @@ pub struct MacosRuntimeAdapter<B: MacosBackend> {
     console_log_remove_retry: Duration,
     /// create の検証と delete のログの削除を隔離する作業スレッドの生存数。
     workers: Workers,
+    /// ログを消す作業が残っている ID の予約。作業が本体を持ち、終わる（panic・開始できずを含む）と手放すため、
+    /// 参照できる間だけ同じ ID の create を断る（MAC-1・#5327）。
+    /// 登録は既に無く state は `NOT_FOUND` を返すため、断る文言は「コンテナがある」でなく「ログの削除中」とする。
+    removing_logs: Vec<(RuntimeId, Weak<()>)>,
     /// bundle を置く共有ルート（既定は空で、create は断る）。
     shares: VirtiofsSharesSpec,
     /// VM のシリアルコンソールのログを置くディレクトリ（既定は無く、create は断る）。
@@ -726,6 +734,9 @@ pub struct MacosRuntimeAdapter<B: MacosBackend> {
     /// テスト専用: 次の create の検証を、送信側が閉じるまで作業スレッド内で止める（応答しない OS 呼び出しの代役）。
     #[cfg(test)]
     validation_gate: Option<std::sync::mpsc::Receiver<()>>,
+    /// テスト専用: 次の delete のログの削除の前に、作業スレッド内で 1 回呼ぶ（戻らない処理・panic の代役）。
+    #[cfg(test)]
+    log_remove_hook: Option<Box<dyn FnOnce() + Send>>,
     /// テスト専用: bundle を `/` 始まりの要求値からこのディレクトリ配下へ読み替える（`RuntimeBundle` は `/` 始まりを
     /// 要求し、Windows の一時ディレクトリを表せないため。状態管理の試験を全 OS で回す）。
     #[cfg(test)]
@@ -747,12 +758,15 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             console_log_remove_timeout: CONSOLE_LOG_REMOVE_TIMEOUT,
             console_log_remove_retry: CONSOLE_LOG_REMOVE_RETRY,
             workers: Workers::default(),
+            removing_logs: Vec::new(),
             shares: VirtiofsSharesSpec::default(),
             console_log_dir: None,
             op_budget: OP_BUDGET,
             last_relay: None,
             #[cfg(test)]
             validation_gate: None,
+            #[cfg(test)]
+            log_remove_hook: None,
             #[cfg(test)]
             bundle_root: None,
         }
@@ -990,7 +1004,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     ///
     /// - 前提: bundle が共有ルート（[`Self::with_shares`]）の配下にあり、ゲストへはゲスト側のパスを渡す。共有か
     ///   コンソールログの置き場が無ければ `FAILED_PRECONDITION`、配下に無ければ `INVALID_ARGUMENT`（VM は作らない）
-    /// - ID: 登録中の ID と大文字小文字だけが違えば `ALREADY_EXISTS`。ログのディレクトリ `<id>` が 0700・
+    /// - ID: 登録中の ID と大文字小文字だけが違うか、delete のログの削除が残っている ID と（大文字小文字を区別せず）
+    ///   同じなら `ALREADY_EXISTS`。ログのディレクトリ `<id>` が 0700・
     ///   自分の所有でなければ `FAILED_PRECONDITION`（IO-5）
     /// - instance: 要求に値があればそれを、`null` なら 1 から順に割り当てた値を、以後の status 応答で返す
     /// - 期限: `OP_BUDGET` の残りから、中継（接続・最短の期限・応答の余裕）と停止の分を先に引き、検証
@@ -1025,6 +1040,19 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             return Err(PluginError::new(
                 PluginErrorCode::AlreadyExists,
                 MSG_ID_CASE_COLLISION,
+            ));
+        }
+        // 期限切れの後も残った削除は、戻った時点で `<id>/` のログを全世代消す。その前に同じディレクトリを使うと、
+        // 新しいコンテナのログを消され得る（MAC-1・#5327）。
+        self.removing_logs.retain(|(_, w)| w.strong_count() > 0);
+        if self
+            .removing_logs
+            .iter()
+            .any(|(k, _)| k.as_str().eq_ignore_ascii_case(id.as_str()))
+        {
+            return Err(PluginError::new(
+                PluginErrorCode::AlreadyExists,
+                MSG_ID_LOGS_BEING_REMOVED,
             ));
         }
         if self.entries.len() >= MAX_CONTAINERS {
@@ -1338,7 +1366,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         let log_error = self.entries.remove(body.id.as_str()).and_then(|entry| {
             // 書き出しスレッドは VM のハンドルがある間ログの lock を持つ。先に手放さないと使用中で消せない。
             drop(entry.state);
-            self.remove_console_logs(entry.spec, started).err()
+            self.remove_console_logs(&body.id, entry.spec, started)
+                .err()
         });
         let response = RuntimeResponse::Deleted(IdBody { id: body.id });
         Ok((response, route, log_error))
@@ -1347,9 +1376,11 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// 登録を外したコンテナのコンソールログと全世代を、作業スレッドで期限つきで消す（MAC-1・REPAIR-5・#5327）。
     ///
     /// - 使用中の間だけ [`CONSOLE_LOG_REMOVE_RETRY`] までやり直す。ほかの失敗はやり直さない
+    /// - 期限を過ぎた作業は止められない。終わるまで `id` を予約し、同じ ID の create を断る
     /// - エラー: `plugin.op` に残す固定のコード（パスは含めない。ERR-1）
     fn remove_console_logs(
-        &self,
+        &mut self,
+        id: &RuntimeId,
         spec: VmConfigSpec,
         started: Instant,
     ) -> Result<(), &'static str> {
@@ -1360,7 +1391,19 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             return Err(LOG_REMOVE_NO_TIME);
         }
         let retry = self.console_log_remove_retry.min(wait / 2);
+        let reservation = Arc::new(());
+        // 終わった予約を外してから足すため、件数は作業スレッドの上限（`isolate::MAX_WORKERS`）+ 1 を超えない。
+        self.removing_logs.retain(|(_, w)| w.strong_count() > 0);
+        self.removing_logs
+            .push((id.clone(), Arc::downgrade(&reservation)));
+        #[cfg(test)]
+        let hook = self.log_remove_hook.take();
         isolate::run(&self.workers, wait, move || {
+            let _reservation = reservation;
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook();
+            }
             let began = Instant::now();
             loop {
                 match remove_logs_once(&spec) {
@@ -3690,6 +3733,74 @@ mod tests {
                     "{line}"
                 );
             }
+        }
+
+        /// MAC-1・REPAIR-5・#5327: 期限切れの後もログの削除が残っている間は、同じ ID（大文字小文字違いを含む）の
+        /// create を断り、別の ID は通す。削除が終わると通る。
+        #[test]
+        fn mac1_repair5_5327_create_is_rejected_while_log_removal_is_running() {
+            let fx = fixture("log-remove-reserve");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "web", &fx.bundle);
+            #[cfg(unix)]
+            let logs = put_logs(&fx, "web");
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            a.log_remove_hook = Some(Box::new(move || {
+                let _ = gate.recv();
+            }));
+            a.console_log_remove_timeout = Duration::from_millis(20);
+            ok(&mut a, delete("web", true));
+            for id in ["web", "Web"] {
+                assert_eq!(
+                    err_of(a.handle(create(id, &fx.bundle, None))),
+                    (
+                        PluginErrorCode::AlreadyExists,
+                        MSG_ID_LOGS_BEING_REMOVED.to_string()
+                    )
+                );
+            }
+            assert_eq!(f.0.borrow().launch_calls.len(), 1);
+            create_ok(&mut a, "other", &fx.bundle);
+            drop(release);
+            for _ in 0..500 {
+                if a.workers.live() == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(a.workers.live(), 0);
+            #[cfg(unix)]
+            assert!(logs.iter().all(|p| !p.exists()));
+            create_ok(&mut a, "Web", &fx.bundle);
+        }
+
+        /// MAC-1・REPAIR-5・#5327: ログを消す作業が panic で終わっても、作業枠が埋まって始まらなくても予約は残らない。
+        #[test]
+        fn mac1_repair5_5327_log_removal_reservation_does_not_leak() {
+            let fx = fixture("log-remove-died");
+            let (mut a, _f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            a.log_remove_hook = Some(Box::new(|| {
+                std::panic::resume_unwind(Box::new("worker failure"));
+            }));
+            ok(&mut a, delete("a", true));
+            create_ok(&mut a, "a", &fx.bundle);
+
+            let mut releases = Vec::new();
+            for _ in 0..isolate::MAX_WORKERS {
+                let (release, gate) = std::sync::mpsc::channel::<()>();
+                releases.push(release);
+                let blocked = isolate::run(&a.workers, Duration::from_millis(20), move || {
+                    let _ = gate.recv();
+                });
+                assert!(matches!(blocked, Err(IsolateError::Timeout { .. })));
+            }
+            ok(&mut a, delete("a", true));
+            // 予約なら ALREADY_EXISTS になる。ここでは予約を通り過ぎ、作業枠の不足で断られる。
+            assert_eq!(
+                err_of(a.handle(create("a", &fx.bundle, None))),
+                (PluginErrorCode::Unavailable, MSG_WORKERS_BUSY.to_string())
+            );
         }
 
         /// MAC-1・#5327: VM を止められなかった delete はログを消さない（VM が書いている間は診断材料として残す）。

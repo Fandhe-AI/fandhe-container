@@ -68,4 +68,4 @@ core と CLI は WSL2 ゲストの中で動く（[windows-execution-layout.md](w
 - 相対パス `.cri/images` は core の `state_store::CRI_IMAGE_STORE_SUBDIR` の 1 か所で定義し、cli と plugin-cri が参照する
   （#4776）。値は core の単体試験と結合試験で固定する
 - `create --image`（`--image-root` との組が必須）と `delete`（記録した root を使う）は今回変えない
-- `crates/cli/tests/local_image_gc.rs` の prune は oci の API を直接呼ぶまま（CLI 経由への切り替えは別 issue）
+- `crates/cli/tests/local_image_gc.rs` の 50 並行とクラッシュ復旧の prune は oci の API を直接呼ぶ（A〜H の通しは CLI 経由）

@@ -106,8 +106,8 @@ mod linux {
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::traits::{ContainerId, GetStateRequest, StateStore};
     use fandhe_container_oci::image_management::{
-        ImagePruneOutcome, ImageRmOptions, ImageRmTarget, ImageStore, ImageTagSource,
-        ManifestComposition, StoppedContainers, TagKey,
+        ImageRmOptions, ImageRmTarget, ImageStore, ImageTagSource, ManifestComposition,
+        StoppedContainers, TagKey,
     };
     use fandhe_container_oci::reference::{Digest, ImageReference, Reference};
 
@@ -212,9 +212,8 @@ mod linux {
     ///   電源断ではなく、媒体への永続化〔IO-2〕は対象外で、#1965 の範囲。
     /// - `--ignored` なし: これらの照合を小さい件数で自己検証する（コンテナと CLI は使わない）。
     ///
-    /// `image prune` の CLI は #2384 で配線済みだが、E・F・G・H と crash の子は oci の公開 API（`execute_image_prune`）を
-    /// プロセス内で呼ぶまま（CLI 経由への切り替えは別 issue。成功行・`ci.yml` の `--min`・`real-machine-tests.md` を
-    /// 同じ PR で更新する）。
+    /// E〜H の prune は CLI の `image prune` を通す（照合の範囲は `prune` の doc）。crash の子と 50 並行の prune は
+    /// oci の公開 API（`execute_image_prune`）をプロセス内で呼ぶ。
     /// 前提欠如は 1 行目が `local_image_gc: PRECONDITION FAILED (test environment, ...)`、それ以外の失敗は `local_image_gc: FAILED: ...`。
     /// CI は両方を禁止行にする。Agent はホストに transient scope と cgroup を作るため手元では実行しない。
     pub fn main() -> ExitCode {
@@ -772,22 +771,13 @@ mod linux {
             manifest_in_inventory(&env, &fx_dangling)?,
             "untagged seed was not persisted to the inventory",
         )?;
-        let out = prune(&env)?;
-        let got_removed: Vec<String> = out
-            .removed_manifests
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        let got_deleted: Vec<String> = out.deleted_blobs.iter().map(ToString::to_string).collect();
-        expect(
-            got_removed == [fx_dangling.digest()]
-                && got_deleted == sorted_blob_digests(&fx_dangling)
-                && out.reclaimed_bytes == fx_dangling.size() as u64
-                && out.absent_blobs.is_empty()
-                && out.kept_shared_blobs.is_empty()
-                && out.kept_leased_blobs.is_empty()
-                && out.undeleted_blobs.is_empty(),
-            &format!("prune outcome: {out:?}"),
+        prune(
+            &env,
+            &fx_dangling,
+            &sorted_blob_digests(&fx_dangling),
+            &[],
+            fx_dangling.size() as u64,
+            "E",
         )?;
         expect_blobs_gone(&env, &fx_dangling)?;
         expect(
@@ -830,19 +820,13 @@ mod linux {
         delete_container(&env, &mut cleanup, &stopped)?;
 
         // F: 参照するコンテナが無くなり、タグも無いイメージは次の prune で消える。タグ付きは残る。
-        let out = prune(&env)?;
-        let got_removed: Vec<String> = out
-            .removed_manifests
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        let got_deleted: Vec<String> = out.deleted_blobs.iter().map(ToString::to_string).collect();
-        expect(
-            got_removed == [fx_stop.digest()]
-                && got_deleted == sorted_blob_digests(&fx_stop)
-                && out.reclaimed_bytes == fx_stop.size() as u64
-                && out.undeleted_blobs.is_empty(),
-            &format!("second prune outcome: {out:?}"),
+        prune(
+            &env,
+            &fx_stop,
+            &sorted_blob_digests(&fx_stop),
+            &[],
+            fx_stop.size() as u64,
+            "F",
         )?;
         expect_blobs_gone(&env, &fx_stop)?;
         expect_blobs(&env, &fx_run)?;
@@ -1088,47 +1072,13 @@ mod linux {
         Ok(sum)
     }
 
-    /// prune の結果が「`removed` の manifest だけが消え、`deleted` の blob が消え、`kept_shared` が共有のため残った」ことの照合。
-    fn expect_prune(
-        out: &ImagePruneOutcome,
-        removed: &Fixture,
-        deleted: &[String],
-        kept_shared: &[String],
-        reclaimed: u64,
-        what: &str,
-    ) -> Result<(), String> {
-        let got_removed: Vec<String> = out
-            .removed_manifests
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        let got_deleted: Vec<String> = out.deleted_blobs.iter().map(ToString::to_string).collect();
-        let got_kept: Vec<String> = out
-            .kept_shared_blobs
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        expect(
-            got_removed == [removed.digest()]
-                && got_deleted == deleted
-                && got_kept == kept_shared
-                && out.reclaimed_bytes == reclaimed
-                && out.absent_blobs.is_empty()
-                && out.kept_leased_blobs.is_empty()
-                && out.undeleted_blobs.is_empty(),
-            &format!(
-                "{what}: prune outcome {out:?}, want deleted={deleted:?} kept_shared={kept_shared:?} reclaimed={reclaimed}"
-            ),
-        )
-    }
-
     /// G・H（TASK-184.3）。F の後の在庫（`fx_run` だけ）から始める。
     ///
     /// - G: 共有レイヤーは、参照が 1 つでも残る限り `image rm` でも prune でも消えず、
     ///   最後の参照が外れた prune で消える。
     /// - H: `system df` の `images.bytes` / `cache.bytes` は共有レイヤーを 1 回だけ数えた blob の大きさの和に一致し、
     ///   実ディスク使用量（`st_blocks * 512` の合計。blob は 4 KiB の倍数・圧縮されない擬似乱数・`sync_all` 済み）との
-    ///   差が 5% 以内。prune の前後で減る量は `reclaimed_bytes` に一致する。5% の妥当性は人間担当の #668（TASK-184.h1）。
+    ///   差が 5% 以内。prune の前後で減る量は `reclaimed-bytes` に一致する。5% の妥当性は人間担当の #668（TASK-184.h1）。
     fn shared_layer_and_df(
         env: &Env,
         cleanup: &mut Cleanup,
@@ -1157,7 +1107,6 @@ mod linux {
         seed_inventory(&env.images, &fx_keep, Some(TAG_KEEP))?;
         seed_untagged(&env.images, &fx_sc)?;
         let shared_hex = SHARED_LAYER.repeat(32);
-        let shared_digest = format!("sha256:{shared_hex}");
         let unshared = |fx: &Fixture| -> Vec<String> {
             let mut v: Vec<String> = fx
                 .blobs
@@ -1228,12 +1177,11 @@ mod linux {
         let before = expect_df(env, &[&fx_sb, &fx_sc, &fx_keep], unref_c, "H-2")?;
 
         // G-2: C だけが消え、S は B（stopped のコンテナ）が守る。
-        let out = prune(env)?;
-        expect_prune(
-            &out,
+        prune(
+            env,
             &fx_sc,
             &unshared(&fx_sc),
-            std::slice::from_ref(&shared_digest),
+            &[format!("sha256:{shared_hex}")],
             unref_c,
             "G-2",
         )?;
@@ -1245,15 +1193,12 @@ mod linux {
             &format!("references of B after prune: {containers:?} {tags:?}"),
         )?;
 
-        // H-3: prune の後に減る量は reclaimed_bytes にちょうど一致する。
+        // H-3: prune の後に減る量は reclaimed-bytes にちょうど一致する。
         let after = expect_df(env, &[&fx_sb, &fx_keep], 0, "H-3")?;
         expect(
-            before.images_bytes.checked_sub(after.images_bytes) == Some(out.reclaimed_bytes)
-                && before.cache_bytes.checked_sub(after.cache_bytes) == Some(out.reclaimed_bytes),
-            &format!(
-                "df drop {before:?} -> {after:?} differs from reclaimed {}",
-                out.reclaimed_bytes
-            ),
+            before.images_bytes.checked_sub(after.images_bytes) == Some(unref_c)
+                && before.cache_bytes.checked_sub(after.cache_bytes) == Some(unref_c),
+            &format!("df drop {before:?} -> {after:?} differs from reclaimed {unref_c}"),
         )?;
 
         // 最後の参照（コンテナ）を外すと B と S が回収対象になる。
@@ -1261,26 +1206,24 @@ mod linux {
         expect_df(env, &[&fx_sb, &fx_keep], fx_sb.size() as u64, "H-4")?;
 
         // G-3: 最後の参照が外れたので S も消える。
-        let out = prune(env)?;
-        let mut want_deleted: Vec<String> = fx_sb
-            .blobs
-            .iter()
-            .map(|b| format!("sha256:{}", b.0))
-            .collect();
-        want_deleted.sort();
-        expect_prune(&out, &fx_sb, &want_deleted, &[], fx_sb.size() as u64, "G-3")?;
+        let sb_bytes = fx_sb.size() as u64;
+        prune(
+            env,
+            &fx_sb,
+            &sorted_blob_digests(&fx_sb),
+            &[],
+            sb_bytes,
+            "G-3",
+        )?;
         expect_blobs_gone(env, &fx_sb)?;
 
         // H-5
         let last = expect_df(env, &[&fx_keep], 0, "H-5")?;
         expect(
-            after.images_bytes.checked_sub(last.images_bytes) == Some(out.reclaimed_bytes)
+            after.images_bytes.checked_sub(last.images_bytes) == Some(sb_bytes)
                 && last.images_bytes == fx_keep.size() as u64
                 && last.cache_bytes == fx_keep.size() as u64,
-            &format!(
-                "df drop {after:?} -> {last:?} differs from reclaimed {}",
-                out.reclaimed_bytes
-            ),
+            &format!("df drop {after:?} -> {last:?} differs from reclaimed {sb_bytes}"),
         )?;
         expect_blobs(env, &fx_keep)?;
         let ls = image_ls(env)?;
@@ -1320,14 +1263,74 @@ mod linux {
         Ok(())
     }
 
-    /// 無参照イメージの prune をプロセス内で実行する（CLI の `image prune` は #2384 で配線済み。CLI 経由への切り替えは別 issue）。
-    /// ストアとガードはこの関数の中で手放す（保持したまま CLI を呼ぶと CLI 側の lock が期限切れになる）。
-    fn prune(env: &Env) -> Result<ImagePruneOutcome, String> {
-        let store = ImageStore::open(&env.images).map_err(|e| format!("open store: {e:?}"))?;
-        let mut guard = store.lock().map_err(|e| format!("lock: {e:?}"))?;
-        guard
-            .execute_image_prune(store.root())
-            .map_err(|e| format!("prune: {e:?}"))
+    /// CLI の `image prune` を実行し、`removed` の manifest と `deleted` の blob だけが消えたことを stdout の全行で照合する。
+    ///
+    /// CLI は残した blob と理由を出力しないため、直前に `expect_prune_on_copy` で同じ状態の結果の全項目も照合する。
+    /// `kept_shared` は共有のため残る blob。削除の永続化の状態は oci の `oci7_rm_and_prune_report_confirmed_durability` が見る。
+    fn prune(
+        env: &Env,
+        removed: &Fixture,
+        deleted: &[String],
+        kept_shared: &[String],
+        reclaimed: u64,
+        what: &str,
+    ) -> Result<(), String> {
+        expect_prune_on_copy(env, removed, deleted, kept_shared, reclaimed, what)?;
+        let args = [
+            "--root",
+            env.root_s.as_str(),
+            "image",
+            "prune",
+            "--image-root",
+            env.images_s.as_str(),
+        ];
+        let out = run_cli(&env.cli, &args, CLI_TIMEOUT)?;
+        let mut want = format!("deleted\t{}\n", removed.digest());
+        for d in deleted {
+            want.push_str(&format!("deleted-blob\t{d}\n"));
+        }
+        want.push_str(&format!("reclaimed-bytes\t{reclaimed}\n"));
+        expect(
+            out.code == Some(0) && out.stdout == want && out.stderr.is_empty(),
+            &format!(
+                "{what}: image prune: want exit 0 stdout={want:?}, got {:?} stdout={:?} stderr={:?}",
+                out.code, out.stdout, out.stderr
+            ),
+        )
+    }
+
+    /// ストアの写しで `execute_image_prune` を呼び、CLI が出力しない項目も含めて結果を照合する（元のストアは変えない）。
+    fn expect_prune_on_copy(
+        env: &Env,
+        removed: &Fixture,
+        deleted: &[String],
+        kept_shared: &[String],
+        reclaimed: u64,
+        what: &str,
+    ) -> Result<(), String> {
+        let copy = env.work.join(format!("prune-copy-{what}"));
+        crash::copy_tree(&env.images, &copy)?;
+        let out = {
+            let store = ImageStore::open(&copy).map_err(|e| format!("open copy: {e:?}"))?;
+            let mut guard = store.lock().map_err(|e| format!("lock copy: {e:?}"))?;
+            guard
+                .execute_image_prune(store.root())
+                .map_err(|e| format!("{what}: prune on copy: {e:?}"))?
+        };
+        fs::remove_dir_all(&copy).map_err(|e| format!("remove copy: {e}"))?;
+        let names = |v: &[Digest]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        expect(
+            names(&out.removed_manifests) == [removed.digest()]
+                && names(&out.deleted_blobs) == deleted
+                && names(&out.kept_shared_blobs) == kept_shared
+                && out.reclaimed_bytes == reclaimed
+                && out.absent_blobs.is_empty()
+                && out.kept_leased_blobs.is_empty()
+                && out.undeleted_blobs.is_empty(),
+            &format!(
+                "{what}: prune outcome {out:?}, want deleted={deleted:?} kept_shared={kept_shared:?} reclaimed={reclaimed}"
+            ),
+        )
     }
 
     /// 在庫へ manifest 1 件と blob ファイルを置き、`tag` があれば付ける（`None` はタグなしの無参照イメージ）。ストアとガードはこの関数の中で手放す。

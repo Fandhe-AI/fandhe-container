@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use fandhe_container_core::observability::{OpRecorder, OpStats};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{EndpointId, NetworkName as NetName};
@@ -91,6 +92,7 @@ impl NetsetupBackend for Fake {
 struct Server {
     stream: Option<UdsStream>,
     calls: Calls,
+    recorder: Arc<OpRecorder>,
     exit: mpsc::Receiver<Result<LoopExit, PluginError>>,
     _host: Host,
 }
@@ -101,9 +103,11 @@ impl Server {
         let socket = host.socket();
         let calls = Calls::default();
         let backend = Fake(calls.clone());
+        let recorder = Arc::new(OpRecorder::new());
+        let shared = recorder.clone();
         let (tx, exit) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut handler = NetworkRpcHandler::new(NetsetupNetwork::new(backend));
+            let mut handler = NetworkRpcHandler::new(NetsetupNetwork::new(backend), shared);
             let result = UdsStream::connect(
                 &socket,
                 Duration::from_secs(5),
@@ -115,6 +119,7 @@ impl Server {
         Self {
             stream: Some(host.accept()),
             calls,
+            recorder,
             exit,
             _host: host,
         }
@@ -126,6 +131,12 @@ impl Server {
 
     fn calls(&self) -> Vec<String> {
         self.calls.lock().expect("lock").clone()
+    }
+
+    /// 記録された操作名と（成功, 失敗）の件数。
+    fn counts(&self) -> Vec<(String, u64, u64)> {
+        let count = |s: &OpStats| (s.name().to_string(), s.success(), s.failure());
+        self.recorder.snapshot().iter().map(count).collect()
     }
 
     fn exit(&self) -> Result<LoopExit, PluginError> {
@@ -141,7 +152,8 @@ impl Server {
     }
 }
 
-/// NET-1・ERR-1: 1 接続の中の create → delete の往復。応答・呼び出しの順序・エラーのコードと文言を具体値で照合する。
+/// NET-1・ERR-1・REPAIR-4: 1 接続の中の create → delete の往復。応答・呼び出しの順序・エラーのコードと文言・計測の件数を
+/// 具体値で照合する（計測の名前は固定の語彙だけで、要求の値を含まない）。
 #[test]
 fn net1_4723_create_delete_roundtrip_with_fake_netsetup() {
     let mut server = Server::start();
@@ -179,10 +191,20 @@ fn net1_4723_create_delete_roundtrip_with_fake_netsetup() {
             "create web 10.89.1.1/24",
         ]
     );
+    let expected = [
+        ("net.rpc.create_network", 2, 2),
+        ("net.rpc.create_network.ALREADY_EXISTS", 0, 1),
+        ("net.rpc.create_network.PERMISSION_DENIED", 0, 1),
+        ("net.rpc.delete_network", 1, 1),
+        ("net.rpc.delete_network.NOT_FOUND", 0, 1),
+        ("net.rpc.ping", 1, 0),
+    ];
+    assert_eq!(server.counts(), expected.map(|(n, s, f)| (n.into(), s, f)));
     server.close();
 }
 
-/// REPAIR-3: attach・detach は既存のネットワークに対しても `UNIMPLEMENTED` で、netsetup を呼ばない。
+/// REPAIR-3・REPAIR-4: attach・detach は既存のネットワークに対しても `UNIMPLEMENTED` で、netsetup を呼ばない。
+/// 断った要求も、操作とコードの両方に同じ所要時間で数える。
 #[test]
 fn repair3_4723_attach_and_detach_are_unimplemented() {
     let mut server = Server::start();
@@ -202,6 +224,17 @@ fn repair3_4723_attach_and_detach_are_unimplemented() {
         );
     }
     assert_eq!(server.calls(), ["create web 10.89.1.1/24"]);
+    let expected = [
+        ("net.rpc.attach", 0, 1),
+        ("net.rpc.attach.UNIMPLEMENTED", 0, 1),
+        ("net.rpc.create_network", 1, 0),
+        ("net.rpc.detach", 0, 1),
+        ("net.rpc.detach.UNIMPLEMENTED", 0, 1),
+    ];
+    assert_eq!(server.counts(), expected.map(|(n, s, f)| (n.into(), s, f)));
+    let stats = server.recorder.snapshot();
+    assert!(stats[0].latency().is_some());
+    assert_eq!(stats[0].latency(), stats[1].latency());
     server.close();
 }
 

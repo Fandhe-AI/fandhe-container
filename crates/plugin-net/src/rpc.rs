@@ -4,11 +4,17 @@
 //! を呼んで応答へ写す。実装へ渡す操作は create_network・delete_network、自分で応えるのは ping。
 //!
 //! - 未実装（REPAIR-3）: attach・detach は実装を呼ばずに `UNIMPLEMENTED` を返す（#4724）。本 crate の bin は雛形で、
-//!   本ハンドラをまだ使っていない。接続・受信ループと、操作ごとの計測（REPAIR-4）は bin の入口と一緒に足す（#4723 の残り）
+//!   本ハンドラをまだ使っていない。接続・受信ループと計測の書き出しは bin の入口と一緒に足す（#4723 の残り）
 //! - 実装を渡す側の前提: create の成功を返す前に所有情報を永続化する。本ハンドラは後始末をしないため、メモリだけに
 //!   状態を持つ実装（`NetsetupNetwork` の単体）を渡すと、プロセスの終了で bridge・nft テーブルの所有情報を失う
+//! - 計測（REPAIR-4）: 復号できた全要求（ping と断った要求を含む）を、渡された [`OpRecorder`] に `net.rpc.<操作名>` で数える。
+//!   失敗は `net.rpc.<操作名>.<エラーのコード>` にも同じ所要時間で数える。名前は固定の語彙だけで、入力値を載せない
 //! - 期限（REPAIR-5）: 処理全体の期限は置かず、途中で打ち切らない（打ち切ると実装の巻き戻しが走らない）
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::traits::{
     CreateNetworkRequest, DeleteNetworkRequest, IpCidr, NetworkName, NetworkPlugin, TraitError,
 };
@@ -21,20 +27,16 @@ use fandhe_container_plugin::{
 /// 要求を [`NetworkPlugin`] の実装へ渡すハンドラ。失敗は同じ ID の `Error` 応答になり、接続は続く。
 pub struct NetworkRpcHandler<P> {
     plugin: P,
+    recorder: Arc<OpRecorder>,
 }
 
 impl<P: NetworkPlugin> NetworkRpcHandler<P> {
-    /// 呼び出し先の実装を渡して作る。
-    pub fn new(plugin: P) -> Self {
-        Self { plugin }
+    /// 呼び出し先の実装と、要求ごとの結果・所要時間の記録先を渡して作る。
+    pub fn new(plugin: P, recorder: Arc<OpRecorder>) -> Self {
+        Self { plugin, recorder }
     }
-}
 
-impl<P: NetworkPlugin> TypedRequestHandler for NetworkRpcHandler<P> {
-    type Request = NetworkRequest;
-    type Response = NetworkResponse;
-
-    fn handle(&mut self, request: NetworkRequest) -> Result<NetworkResponse, PluginError> {
+    fn dispatch(&self, request: NetworkRequest) -> Result<NetworkResponse, PluginError> {
         match request {
             NetworkRequest::CreateNetwork(NetworkBody { name, subnet }) => {
                 let req = CreateNetworkRequest::new(core_name(&name)?, core_cidr(subnet)?);
@@ -60,6 +62,44 @@ impl<P: NetworkPlugin> TypedRequestHandler for NetworkRpcHandler<P> {
             )),
             NetworkRequest::Ping => Ok(NetworkResponse::Pong),
         }
+    }
+}
+
+/// 計測の操作名（[`NetworkRequest`] の wire 名と同じ）。
+fn op_name(request: &NetworkRequest) -> &'static str {
+    match request {
+        NetworkRequest::CreateNetwork(_) => "create_network",
+        NetworkRequest::DeleteNetwork(_) => "delete_network",
+        NetworkRequest::Attach(_) => "attach",
+        NetworkRequest::Detach(_) => "detach",
+        NetworkRequest::Ping => "ping",
+    }
+}
+
+/// 1 件を記録する。名前は固定の語彙で検証を通り、種類数（操作 5 と、操作 5 × コード 11）も記録器の上限 64 に収まる。
+fn record(recorder: &OpRecorder, name: String, outcome: OpOutcome, elapsed: Duration) {
+    if let Ok(name) = OpName::new(name) {
+        // 記録できなかった分は記録器が `dropped_records` に数える。
+        let _ = recorder.record(&name, outcome, elapsed);
+    }
+}
+
+impl<P: NetworkPlugin> TypedRequestHandler for NetworkRpcHandler<P> {
+    type Request = NetworkRequest;
+    type Response = NetworkResponse;
+
+    fn handle(&mut self, request: NetworkRequest) -> Result<NetworkResponse, PluginError> {
+        let op = op_name(&request);
+        let started = Instant::now();
+        let result = self.dispatch(request);
+        let elapsed = started.elapsed();
+        let outcome = OpOutcome::from_result(&result);
+        record(&self.recorder, format!("net.rpc.{op}"), outcome, elapsed);
+        if let Err(e) = &result {
+            let name = format!("net.rpc.{op}.{}", e.code().as_str());
+            record(&self.recorder, name, outcome, elapsed);
+        }
+        result
     }
 }
 

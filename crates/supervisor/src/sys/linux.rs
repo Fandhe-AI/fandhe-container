@@ -1919,9 +1919,6 @@ mod libc_abi {
             }
         } == libc::O_TMPFILE
     );
-    // 試験 repair5_connect_unix_nonblocking_returns_wouldblock_when_backlog_is_full の関数内宣言 `listen` は
-    // 項目として参照できないため、試験に書いた型 `unsafe extern "C" fn(i32, i32) -> i32` へ libc を代入して照合する。
-    const _: unsafe extern "C" fn(i32, i32) -> i32 = libc::listen;
 }
 
 #[cfg(test)]
@@ -2337,29 +2334,31 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.0.join("s");
         let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        // 既に listen 中のソケットへ `listen(2)` を再度呼ぶと backlog だけが更新される。0 にして早く満杯にする。
-        unsafe extern "C" {
-            // SAFETY（宣言そのものの妥当性）: `int listen(int sockfd, int backlog)`。
-            fn listen(fd: i32, backlog: i32) -> i32;
-        }
-        // SAFETY: `_listener` は開いている listen 中のソケットの fd。整数引数のみ。
-        let rc = unsafe { listen(std::os::fd::AsRawFd::as_raw_fd(&_listener), 0) };
-        assert_eq!(rc, 0);
-        let mut held = Vec::new();
-        let started = std::time::Instant::now();
-        let mut saw = None;
-        for _ in 0..600 {
-            match connect_unix_nonblocking(&path) {
-                Ok(s) => held.push(s),
-                Err(e) => {
-                    saw = Some(e.kind());
-                    break;
+        // std の backlog は `net.core.somaxconn`（既定 4096）まで広がるため、接続を持ち続けると fd の上限に先に当たる。
+        // accept していない接続は接続側を閉じても listener の待ち行列に残るので、1 本ずつ閉じながら満杯にする。
+        // 接続が誤ってブロックしても試験が止まらないよう、別スレッドで行い期限付きで結果を待つ。
+        let limit = std::time::Duration::from_secs(5);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut queued = 0u32;
+            let mut saw = None;
+            while saw.is_none() && started.elapsed() < limit {
+                match connect_unix_nonblocking(&path) {
+                    Ok(_) => queued += 1,
+                    Err(e) => saw = Some(e.kind()),
                 }
             }
-        }
-        drop(held);
+            let _ = tx.send((queued, saw));
+        });
+        let (queued, saw) = rx
+            .recv_timeout(limit * 2)
+            .expect("connect blocked on a full backlog");
         assert_eq!(saw, Some(io::ErrorKind::WouldBlock));
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(
+            queued > 0,
+            "backlog must accept connections before it fills"
+        );
     }
 
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]

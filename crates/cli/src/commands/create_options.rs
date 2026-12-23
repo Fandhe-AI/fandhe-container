@@ -44,7 +44,7 @@ pub(super) fn document_of(
         .iter()
         .map(|s| EnvVar::parse(s))
         .collect::<Result<Vec<_>, _>>()?;
-    let files = read_env_files(&options.env_files)?;
+    let files = read_env_files(&options.env_files, ENV_FILE_READ_TIMEOUT)?;
     let env = EnvSet::resolve(&[], &files, &vars)?.to_env_strings();
     ContainerOptionsDocument::new(
         options.ulimits.clone(),
@@ -87,12 +87,15 @@ pub(super) fn document_of(
 }
 
 /// `--env-file` を読む待ちの上限(REPAIR-5)。
-const ENV_FILE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const ENV_FILE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `--env-file` を作業スレッドで期限つきに読む(応答しない FUSE・ネットワーク FS で create が止まらない。REPAIR-5)。
+/// `--env-file` を作業スレッドで期限つきに読む(応答しない FUSE・ネットワーク FS で create・exec が止まらない。REPAIR-5)。
 ///
 /// 期限切れは `TIMEOUT`(作業スレッドは CLI の終了で消える。読み取りだけなので他の世代へ影響しない)。
-fn read_env_files(paths: &[PathBuf]) -> Result<Vec<EnvFile>, TraitError> {
+pub(super) fn read_env_files(
+    paths: &[PathBuf],
+    timeout: Duration,
+) -> Result<Vec<EnvFile>, TraitError> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -105,7 +108,7 @@ fn read_env_files(paths: &[PathBuf]) -> Result<Vec<EnvFile>, TraitError> {
                 .map(|p| EnvFile::read(p))
                 .collect::<Result<Vec<_>, _>>()
         },
-        ENV_FILE_READ_TIMEOUT,
+        timeout,
     ) {
         Ok(result) => result,
         // 同時実行枠が期限まで空かなかった（何も読んでいない）。期限切れの TIMEOUT と区別する（ERR-2）。

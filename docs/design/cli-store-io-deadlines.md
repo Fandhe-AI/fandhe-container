@@ -78,6 +78,7 @@ Linux v6.12 の `fs/fuse/dev.c`（`request_wait_answer`）では、デーモン�
 | 対象 | コマンド | 期限 | 超えたとき |
 | ---- | ---- | ---- | ---- |
 | 起動オプション文書・`--env-file` | `create` | 各 10 秒 | `TIMEOUT` |
+| `--env-file` | `exec` | 10 秒（`--timeout` が短ければその値） | `TIMEOUT`（コマンドは実行しない） |
 | 前のコンテナログの回収 | `create` | 5 秒 | `TIMEOUT`（core に進まない） |
 | 参照の走査 | `network rm` | 10 秒 | `TIMEOUT` |
 | 後始末（ログ・起動オプション文書・`/etc` の生成物・pasta・`up` の env） | `delete` | 各 5〜10 秒 | 警告だけ（`delete` の結果は変えない） |

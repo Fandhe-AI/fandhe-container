@@ -20,8 +20,10 @@
 //! - 起動オプション文書の読み取りは期限つきの作業スレッドで包まない（単一スレッドの前提を保つため。REPAIR-5）。
 //!   全体の期限は委譲スコープの親が `--timeout` と猶予（`PARENT_GRACE`）で縛る
 //!   （前提と残余は呼び出し箇所のコメント）。
-//! - `--env KEY=VALUE` の値は CLI 自身と `systemd-run` の argv に載り、同じホストの他プロセスから `/proc/<pid>/cmdline` で
-//!   読める。秘密は `--env` で渡さない（値を argv に載せない `--env-file` は未実装。SEC-1・#3805）。
+//!
+//! 秘密の渡し方（SEC-1・#3805・#4639）: `--env KEY=VALUE` の値は CLI 自身と `systemd-run` の argv に載り、同じホストの他プロセスから
+//! `/proc/<pid>/cmdline` で読める。秘密は `--env-file <path>` で渡す。argv に載るのはパスだけで、親と委譲スコープ内の子が
+//! それぞれ同じパスを `EnvFile::read`（`create --env-file` と同じ検査）で読む。値を環境変数や一時ファイルで子へ渡さない。
 
 #[cfg(target_os = "linux")]
 pub(super) use linux::{run_exec, take_undelivered_notices};
@@ -48,7 +50,7 @@ mod linux {
     use std::io::Read;
     use std::os::fd::BorrowedFd;
     use std::os::unix::process::ExitStatusExt as _;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::LazyLock;
     use std::time::{Duration, Instant};
@@ -62,6 +64,7 @@ mod linux {
         ContainerId, ContainerState, ErrorCode, GetStateRequest, StateRecord, StateStore,
         TraitError,
     };
+    use fandhe_container_supervisor::container_options::env::EnvFile;
     use fandhe_container_supervisor::container_options::store::launch_env_for;
     use fandhe_container_supervisor::control::listener::effective_uid;
     use fandhe_container_supervisor::control::{ExecPidfdSource, production_exec_pidfd_source};
@@ -74,6 +77,7 @@ mod linux {
 
     use super::super::CliExit;
     use super::super::args::{ExecArgs, GlobalArgs};
+    use super::super::create_options::{ENV_FILE_READ_TIMEOUT, read_env_files};
     use super::super::create_start::open_store;
     use super::super::list_logs::{record_op, store_open_failure};
     use super::super::supervisor_start::locate as locate_systemd_run;
@@ -152,10 +156,25 @@ mod linux {
         .map(|AuditedOutcome { outcome, .. }| outcome.exit)
     }
 
-    /// 要求を構築する（`ExecRequest::new` がパスの形・argv・件数・長さ・NUL を検証する。`--env` は上限を検証して足す）。
-    fn build_request(args: &ExecArgs) -> Result<ExecRequest, TraitError> {
+    /// 要求を構築する（`ExecRequest::new` がパスの形・argv・件数・長さ・NUL を検証する）。環境変数は `--env-file`（指定順）、
+    /// `--env` の順に、上限を検証して足す（後勝ちなので `--env` が常に勝つ。`create` と同じ優先順）。
+    fn build_request(
+        args: &ExecArgs,
+        read: impl FnOnce(&[PathBuf]) -> Result<Vec<EnvFile>, TraitError>,
+    ) -> Result<ExecRequest, TraitError> {
         let argv = std::iter::once(args.path.clone()).chain(args.args.iter().cloned());
-        ExecRequest::new(args.path.as_str(), argv)?.with_env(&args.env)
+        let request = ExecRequest::new(args.path.as_str(), argv)?;
+        read(&args.env_files)?
+            .iter()
+            .try_fold(request, |r, f| r.with_env(f.vars()))?
+            .with_env(&args.env)
+    }
+
+    /// `--env-file` を呼び出しスレッドで読む（委譲スコープ内の子は単一スレッドでなければならず、作業スレッドを使えない）。
+    /// 応答しない FS で止まったときの歯止めは、[`exec_in_container`] の `launch_env_for` と同じ親の期限と SIGKILL
+    /// （REPAIR-5）。親は同じファイルを期限つきで読み終えてから子を起動する。
+    fn read_env_files_inline(paths: &[PathBuf]) -> Result<Vec<EnvFile>, TraitError> {
+        paths.iter().map(|p| EnvFile::read(p)).collect()
     }
 
     /// 子の終了状態をプロセスの終了コードへ写す。範囲外の値は `OCI_EXIT_INTERNAL`（1）に倒す（値を捏造しない）。
@@ -182,7 +201,7 @@ mod linux {
     /// 失敗は基盤側の構造化エラー。
     ///
     /// 配線の順（なぜこの順か）:
-    /// 1. 要求の構築（`ExecRequest`: 絶対パス・argv・`--env` の上限検証）。状態ルートを触る前に不正入力を断る
+    /// 1. 要求の構築（`ExecRequest`: 絶対パス・argv・`--env-file` と `--env` の上限検証）。状態ルートを触る前に不正入力を断る
     /// 2. 状態ストアを開き、記録が `Running` で pid を持つことを確かめ、launch 時の env 上書き（create の起動
     ///    オプション文書。`container_options::store::launch_env_for`）を状態記録の世代と照合して読む（SUP-12。
     ///    launch の Entrypoint と exec の env を揃える）。文書が欠けている・世代が合わない場合は
@@ -713,8 +732,21 @@ mod linux {
     /// 戻り値の後ろは「計測を委譲スコープの子が行った」かどうか。`started` は exec の入口の時刻で、`--timeout` は
     /// ここを起点の全体期限として扱う（ストアのロック待ち等の準備も含める。REPAIR-5・CLI-1）。
     fn run_exec_inner(global: &GlobalArgs, args: &ExecArgs, started: Instant) -> (CliExit, bool) {
+        let in_scope = std::env::var_os(IN_SCOPE_ENV).is_some();
+        // 親 CLI の終了に追従して止まる（親へ届いた中断を無視して最長 `--timeout` 走り続けない）。利用者指定の
+        // `--env-file` を読む前に設定し、読み取りが止まっても親と一緒に終わるようにする。
+        if in_scope && let Err(e) = bind_to_parent_lifetime() {
+            return (failure(&e), false);
+        }
+        let read = |paths: &[PathBuf]| {
+            if in_scope {
+                read_env_files_inline(paths)
+            } else {
+                read_env_files(paths, args.timeout.min(ENV_FILE_READ_TIMEOUT))
+            }
+        };
         let prepared = ContainerId::new(args.id.as_str())
-            .and_then(|id| build_request(args).map(|request| (id, request)));
+            .and_then(|id| build_request(args, read).map(|request| (id, request)));
         let (id, request) = match prepared {
             Ok(v) => v,
             Err(e) => return (failure(&e), false),
@@ -723,7 +755,7 @@ mod linux {
             Ok(s) => s,
             Err(e) => return (store_open_failure(&e), false),
         };
-        if std::env::var_os(IN_SCOPE_ENV).is_none() {
+        if !in_scope {
             // 早期の拒否（不在・非稼働）は再実行の前に返す。
             match store.get(&GetStateRequest::new(id.clone())) {
                 Err(e) => return (failure(&e), false),
@@ -743,10 +775,6 @@ mod linux {
                 return (budget_exhausted(), false);
             };
             return rerun_in_user_scope(remaining);
-        }
-        // 親 CLI の終了に追従して止まる（親へ届いた中断を無視して最長 `--timeout` 走り続けない）。
-        if let Err(e) = bind_to_parent_lifetime() {
-            return (failure(&e), false);
         }
         // 親の絶対期限が読めない場合に備え、入口からの残りを上限にする（`scoped_timeout` はさらに小さい方を採る）。
         let Some(remaining) = remaining_budget(args.timeout, started.elapsed()) else {

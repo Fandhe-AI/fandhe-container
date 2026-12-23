@@ -477,6 +477,7 @@ fn cli1_exec_usage_errors() {
         &["exec", "--timeout", "0", "c1", "/bin/true"],
         &["exec", "--timeout", "99999", "c1", "/bin/true"],
         &["exec", "--env", "KEY", "c1", "/bin/true"],
+        &["exec", "--env-file"],
     ] {
         assert_failure(&run(a), 2, USAGE_JSON);
     }
@@ -1109,18 +1110,18 @@ impl ExecRerun {
 
     /// シナリオ（子の代役）を差し替えて `exec c1 /bin/true` を実行する。
     fn run(&self, scenario: &str, timeout_secs: &str) -> Output {
+        self.run_with(scenario, &["--timeout", timeout_secs])
+    }
+
+    /// [`Self::run`] で、`<id>` の前のオプションを `options` にする。
+    fn run_with(&self, scenario: &str, options: &[&str]) -> Output {
         std::fs::write(self.dir.join("scenario"), scenario).expect("scenario");
+        let mut args = vec!["--root", &self.root_s, "exec"];
+        args.extend_from_slice(options);
+        args.extend_from_slice(&["c1", "/bin/true"]);
         self.scope.run(
             &self.cli,
-            &[
-                "--root",
-                &self.root_s,
-                "exec",
-                "--timeout",
-                timeout_secs,
-                "c1",
-                "/bin/true",
-            ],
+            &args,
             &[(FAST_GRACE.0, std::ffi::OsStr::new(FAST_GRACE.1))],
         )
     }
@@ -1145,6 +1146,97 @@ fn sup6_cli1_rerun_passes_through_child_exit_code() {
         assert!(out.stdout.is_empty());
         assert_eq!(String::from_utf8_lossy(&out.stderr), "");
     }
+}
+
+/// SEC-1・CLI-1・#4639: `--env-file` の値は、親 CLI・`systemd-run`・委譲スコープ内の CLI の argv と、子へ渡す環境変数の
+/// どれにも現れない（載るのはパスだけ）。同じ値を `--env` で渡すと 3 つの argv に現れる（観測点が値を拾えることの対照）。
+#[cfg(target_os = "linux")]
+#[test]
+fn sec1_cli1_4639_env_file_value_never_reaches_any_argv() {
+    // 偽の systemd-run の時点で写す。`$PPID` は親 CLI、`$$` は systemd-run、`"$@"` は委譲スコープ内で走る argv。
+    const CAPTURE: &str = r#"cat "/proc/$PPID/cmdline" > "$d/seen-parent"
+cat "/proc/$$/cmdline" > "$d/seen-wrapper"
+printf '%s\0' "$@" > "$d/seen-inner"
+cat "/proc/$$/environ" > "$d/seen-environ"
+start; marker; exit 0"#;
+    let t = ExecRerun::new("rr-envfile");
+    let file = write_env_file(&t.dir, "secret.env", b"TOKEN=s3cr3t-4639\n", 0o600);
+    let seen = |options: &[&str]| {
+        let out = t.run_with(CAPTURE, options);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ["parent", "wrapper", "inner", "environ"].map(|n| {
+            let raw = std::fs::read(t.dir.join(format!("seen-{n}"))).expect(n);
+            String::from_utf8_lossy(&raw).replace('\0', "\n")
+        })
+    };
+
+    let [parent, wrapper, inner, environ] = seen(&["--env-file", &file]);
+    for (name, argv) in [
+        ("parent", &parent),
+        ("wrapper", &wrapper),
+        ("inner", &inner),
+    ] {
+        assert!(!argv.contains("s3cr3t-4639"), "{name}: {argv}");
+        assert!(
+            argv.contains(&format!("\n--env-file\n{file}\nc1\n")),
+            "{name}: {argv}"
+        );
+    }
+    assert!(environ.contains("FANDHE_CONTAINER_EXEC_"), "{environ}");
+    assert!(!environ.contains("s3cr3t-4639"), "{environ}");
+
+    let [parent, wrapper, inner, _] = seen(&["--env", "TOKEN=s3cr3t-4639"]);
+    for argv in [parent, wrapper, inner] {
+        assert!(argv.contains("\nTOKEN=s3cr3t-4639\n"), "{argv}");
+    }
+}
+
+/// SEC-1・CLI-1・ERR-1・#4639: `exec` も `create` と同じ検査で不正な `--env-file` を INVALID_ARGUMENT（2）で拒否し、
+/// systemd-run を起動しない。親の検査の後に緩められたファイルは、委譲スコープ内の CLI も拒否する。
+#[cfg(target_os = "linux")]
+#[test]
+fn sec1_cli1_4639_bad_env_file_is_rejected_by_exec() {
+    let t = ExecRerun::new("rr-envbad");
+    let error = |message: &str| {
+        format!(
+            "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"{message}\"}}\n"
+        )
+    };
+    let writable = "env file must not be writable by group or others";
+    let good = write_env_file(&t.dir, "good.env", b"A=1\n", 0o600);
+    let link = t.dir.join("link.env");
+    std::os::unix::fs::symlink(&good, &link).expect("symlink");
+    for (file, message) in [
+        (
+            link.to_str().expect("utf8").to_owned(),
+            "env file must not be a symlink",
+        ),
+        (
+            write_env_file(&t.dir, "group.env", b"A=1\n", 0o620),
+            writable,
+        ),
+        (
+            write_env_file(&t.dir, "line.env", b"A=1\ns3cr3t-4639\n", 0o600),
+            "invalid env file line 2: env entry must be KEY=VALUE",
+        ),
+    ] {
+        let out = t.run_with(": > \"$d/started\"", &["--env-file", &file]);
+        assert_eq!(out.status.code(), Some(2), "{file}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), error(message));
+        assert!(!t.dir.join("started").exists(), "{file}");
+    }
+
+    let out = t.run_with(
+        "chmod g+w \"$d/good.env\"; exec \"$@\"",
+        &["--env-file", &good],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), error(writable));
 }
 
 /// SUP-6・ERR-1・ERR-2・REPAIR-12: 子が出した構造化エラー（stderr の JSON 1 行）は開始行の後ろだけを一字一句転送し、

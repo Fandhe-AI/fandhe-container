@@ -571,14 +571,72 @@ fn sup6_build_request_validates_before_anything_else() {
     use super::super::super::args::parse_exec;
     let parse = |a: &[&str]| parse_exec(a.iter().map(std::ffi::OsString::from).collect());
     let ok = parse(&["--env", "A=1", "c1", "/bin/echo", "hi"]).expect("parse");
-    assert!(build_request(&ok).is_ok());
+    assert!(build_request(&ok, read_env_files_inline).is_ok());
     let named = parse(&["c1", "echo"]).expect("parse");
-    assert!(build_request(&named).is_ok());
+    assert!(build_request(&named, read_env_files_inline).is_ok());
     let relative = parse(&["c1", "bin/echo"]).expect("parse");
     assert_eq!(
-        build_request(&relative).unwrap_err().code(),
+        build_request(&relative, |_| panic!("must not read"))
+            .unwrap_err()
+            .code(),
         ErrorCode::InvalidArgument
     );
+}
+
+/// SEC-1・SUP-12・#4639: `--env-file` は指定順、`--env` は引数の位置に関わらず最後に重なる（後勝ち）。不正な行は行番号だけを出し、
+/// 内容を出さない。
+#[test]
+fn sec1_sup12_4639_build_request_layers_env_files_below_env() {
+    use fandhe_container_supervisor::container_options::env::EnvVar;
+    let dir = TmpDir::new("envfile");
+    let write = |name: &str, body: &str| {
+        let p = dir.0.join(name);
+        std::fs::write(&p, body).expect("write");
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("chmod");
+        p.into_os_string()
+    };
+    let (one, two) = (
+        write("1.env", "# c\n\nA=one\nB=one\nC=one\n"),
+        write("2.env", "B=two\nC=two\n"),
+    );
+    let build = |argv: Vec<std::ffi::OsString>| {
+        let args = super::super::super::args::parse_exec(argv).expect("parse");
+        build_request(&args, read_env_files_inline)
+    };
+    let got = build(vec![
+        "--env".into(),
+        "C=flag".into(),
+        "--env-file".into(),
+        one,
+        "--env-file".into(),
+        two,
+        "c1".into(),
+        "/bin/true".into(),
+    ])
+    .expect("request");
+    let vars = ["A=one", "B=one", "C=one", "B=two", "C=two", "C=flag"]
+        .map(|v| EnvVar::parse(v).expect("var"));
+    let want = ExecRequest::new("/bin/true", ["/bin/true"])
+        .and_then(|r| r.with_env(&vars))
+        .expect("want");
+    assert!(got == want, "{got:?}");
+
+    let bad = write("bad.env", "A=1\ns3cr3t-4639\n");
+    let e = build(vec![
+        "--env-file".into(),
+        bad,
+        "c1".into(),
+        "/bin/true".into(),
+    ])
+    .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(
+        e.message().starts_with("invalid env file line 2: "),
+        "{}",
+        e.message()
+    );
+    assert!(!e.message().contains("s3cr3t"), "{}", e.message());
 }
 
 /// SUP-6・CORE-3・#2626: 委譲スコープでの再実行の argv・環境は固定（systemd-run の引数 + 自分 + 元の argv。目印の環境変数つき）。

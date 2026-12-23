@@ -248,7 +248,7 @@ impl EnvFile {
         Ok(Self { vars })
     }
 
-    /// ファイルを読み込んで解釈する（`create --env-file` の読み取り口。SEC-1・#4639）。
+    /// ファイルを読み込んで解釈する（`create` と `exec` の `--env-file` が共に使う唯一の読み取り口。SEC-1・#4639）。
     ///
     /// FIFO は書き手がいないと `open(2)` 自体がブロックするため、open 前に `symlink_metadata` で通常ファイル
     /// であることを確認し（REPAIR-5）、さらに非ブロッキングで open して fd の `metadata` で再確認する。

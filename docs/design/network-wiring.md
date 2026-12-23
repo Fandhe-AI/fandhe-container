@@ -72,7 +72,7 @@
 | 再検証・hosts / resolv.conf への書き込み・host / none の照合 | supervisor の start | net（**`supervisor` → `net` を新設**） |
 | netns の作成（none）・参加（rootful bridge） | core の launch（supervisor の同一プロセス内） | core 自身 |
 | pasta（rootless のユーザー定義名） | supervisor | net（#1936〜#1940） |
-| bridge・veth・nft・DNS ヘルパー（rootful） | `NetworkPlugin` の実装（plugin プロセス） | net（D13。置き場所は新 crate `fandhe-container-plugin-net`〔雛形のみ・#4673〕） |
+| bridge・veth・nft・DNS ヘルパー（rootful） | `NetworkPlugin` の実装（plugin プロセス） | net（D13。置き場所は新 crate `fandhe-container-plugin-net`） |
 
 - **決定**: `supervisor` → `net` は feature を切らない通常の依存にする。net は workspace 内の依存を持たず 3 OS でコンパイルでき（Linux 専用部分は net 側の cfg で閉じている）、循環しない。依存辺を足したときの supervisor の release バイナリのサイズ差分を記録する（CORE-7・SUP-2）。#3065 の PR #3194 では記録が漏れたため、#3212 で記録した（下記「計測（#3212）」）。`core` → `net` は足さない。core は netns を用意するだけ（2026-10-15）で、`lo` の up は D6 で core が自前で行う。
 - **却下した案**: supervisor に feature `network` を切る（cfg の組み合わせが増え、`check-standalone-clippy` の行列が増える）。`core` → `net`（core の rlib に netlink / nft の codec が入り、PLUG-4 の不変性判定の対象も広がる）。
@@ -265,7 +265,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
 
 ### D13 rootful のユーザー定義ネットワークの実行主体
 
-**決定（2026-11-13 オーナー承認。#3207）**: 実装は新 crate `fandhe-container-plugin-net`（bin）に置き、カーネル資源は最初の attach で作って最後の detach で消す（下の流れ）。実装はまだ無い（「D13 の承認後の変更の記録」を参照）。
+**決定（2026-11-13 オーナー承認。#3207）**: 実装は新 crate `fandhe-container-plugin-net`（bin）に置き、カーネル資源は最初の attach で作って最後の detach で消す（下の流れ）。実装の進み具合は「D13 の承認後の変更の記録」を参照。
 
 - 前提: CLI は特権を持たない。特権を持つのはランチャー経由の supervisor だけ。2026-10-15 の決定で、設定は `NetworkPlugin` の実装（plugin 側）が行う。
 - 流れ:
@@ -309,7 +309,7 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 | 区分 | 内容 | 状態・追跡 |
 | ---- | ---- | ---------- |
 | 設計文書 | `crate-naming.md`（確定一覧 #21・plugin 系 6・決定 8）、本書の位置づけ・D5・D13、`docs/architecture.md`（確定済み設計判断の表へ移動）、リポジトリ構造（`.claude/rules/repo-structure-crates.md` に予定として記載）、Conventional Commits の scope（`net` に含める） | 実施済み（#4694） |
-| 実装 | 新 crate の雛形、`reclaim_store` の移設、`NetsetupNetwork`・`LinuxNetsetup` の移設、試験の置き場所、RPC の受け口、配置手順 | 雛形と移設は実施済み（#4673・#4681・#4682）。残りは未実装（#4685・#4723・#4724・#4696） |
+| 実装 | 新 crate の雛形、`reclaim_store` の移設、`NetsetupNetwork`・`LinuxNetsetup` の移設、試験の置き場所、RPC の受け口、配置手順 | 雛形・移設（#4673・#4681・#4682）と、create_network・delete_network・ping の受け口（#4723）は実施済み。残りは未実装（#4685・#4724・#4696） |
 | 結線 | supervisor からの plugin の起動と attach / detach | 未実装（#3074） |
 | 試験 | 新 crate の既定のテスト集合で、`create_network` / `attach` / `detach` / `delete_network` の順序と参照カウント（0→1・1→0）を具体値で照合する。実機前提（`CAP_NET_ADMIN`・init user namespace の netns）の試験は `#[ignore]` で分離し、`AGENTS.md`「実機前提テスト」に実行方法を書く | 実装の各 issue で行う |
 | spec 側 | NET-4 の「作成・削除」の計測区間の文言（D13-3 (a)） | spec 側の課題（オーナーが持ち込む。本リポからは編集しない） |

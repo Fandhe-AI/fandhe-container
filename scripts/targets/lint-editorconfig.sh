@@ -5,4 +5,4 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib.sh
 source "${DIR}/../lib.sh"
 
-run npx --yes "editorconfig-checker@${EC_NPM_VERSION}"
+run env EC_VERSION="${EC_VERSION}" npx --yes "editorconfig-checker@${EC_NPM_VERSION}"

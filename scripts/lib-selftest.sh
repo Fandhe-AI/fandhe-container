@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # scripts/lib.sh の workspace 判定（has_cargo・has_members・skip_unless_workspace）と run_limited の回帰テスト。
 # 依存を禁じる検査（scripts/targets/ の 4 本）が、大きい依存木でも見逃さないことも確かめる。
+# lint-editorconfig.sh が、versions.sh で固定した本体の版を npm ラッパーへ渡すことも確かめる。
 #
 # 一時ディレクトリに scripts/lib.sh・scripts/versions.sh を複製した疑似リポジトリを作り、Cargo.toml・
 # crates/*/Cargo.toml の有無の組み合わせごとに判定結果と skip の出力を具体値で照合する。
@@ -228,6 +229,27 @@ for name in check-cli-no-plugin test-core-no-plugin plugin-feature-size check-cl
       fail "${name} rejects a large tree (${sh}): rc=${rc} got=${got}"
     fi
   done
+done
+
+# 環境変数が無くても、本体の版（`v` で始まる release タグ）が npm ラッパーの環境へ届く（REPAIR-7・#5800）。
+# 届かないとラッパーは最新リリースを取りに行く。npx は受け取った EC_VERSION を出すだけの偽物に差し替える。
+ec="${root}/ec"
+make_repo "${ec}" 0 none
+mkdir -p "${ec}/bin" "${ec}/scripts/targets"
+cp "${src_dir}/targets/lint-editorconfig.sh" "${ec}/scripts/targets/"
+cat >"${ec}/bin/npx" <<'EOF'
+#!/bin/sh
+echo "npx got EC_VERSION=${EC_VERSION-unset}"
+EOF
+chmod +x "${ec}/bin/npx"
+for sh in "${shells[@]}"; do
+  rc=0
+  got="$(env -u EC_VERSION PATH="${ec}/bin:${PATH}" "${sh}" "${ec}/scripts/targets/lint-editorconfig.sh" 2>&1)" || rc=$?
+  if [ "${rc}" = 0 ] && [[ "${got}" =~ npx\ got\ EC_VERSION=v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    pass "lint-editorconfig pins the checker version (${sh})"
+  else
+    fail "lint-editorconfig pins the checker version (${sh}): rc=${rc} got=${got}"
+  fi
 done
 
 for sh in "${shells[@]}"; do

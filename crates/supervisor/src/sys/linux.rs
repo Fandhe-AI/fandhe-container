@@ -1314,7 +1314,7 @@ mod control_ffi {
         let fds: Vec<OwnedFd> = raw_fds
             .into_iter()
             // SAFETY: `recvmsg(2)` が呼び出しプロセスの fd 表へ新規に作った fd で、他に所有者がいない。`OwnedFd` が
-            // drop で閉じる。値は `parse_rights_into` がカーネルの返した `SCM_RIGHTS` から読んだもの。
+            // drop で閉じる。値は `parse_rights_into` がカーネルの返した `SCM_RIGHTS` から読んだもので、非負に限る。
             .map(|raw_fd| unsafe { OwnedFd::from_raw_fd(raw_fd) })
             .collect();
         parsed?;
@@ -1326,7 +1326,7 @@ mod control_ffi {
     }
 
     /// 制御データのバイト列から `SCM_RIGHTS` の fd 番号を取り出す（純関数。添字アクセスをしない）。
-    /// 長さの足りないヘッダ・範囲外の `cmsg_len`・4 の倍数でないデータは `InvalidData`。他の種別の cmsg は読み飛ばす。
+    /// 長さの足りないヘッダ・範囲外の `cmsg_len`・4 の倍数でないデータ・負値の fd は `InvalidData`。他の種別の cmsg は読み飛ばす。
     #[cfg(test)]
     pub(super) fn parse_rights(control: &[u8]) -> io::Result<Vec<i32>> {
         let mut fds = Vec::new();
@@ -1335,7 +1335,8 @@ mod control_ffi {
     }
 
     /// [`parse_rights`] の本体。失敗しても、失敗までに読めた fd 番号は `fds` に残す（呼び出し側が閉じるため）。
-    fn parse_rights_into(control: &[u8], fds: &mut Vec<i32>) -> io::Result<()> {
+    /// `fds` に入るのは非負の値だけ（負値は `OwnedFd` にできないため、積まずに失敗する。SUP-6・#2717）。
+    pub(super) fn parse_rights_into(control: &[u8], fds: &mut Vec<i32>) -> io::Result<()> {
         let bad = || io::Error::from(io::ErrorKind::InvalidData);
         let mut pos = 0usize;
         while pos < control.len() {
@@ -1358,7 +1359,11 @@ mod control_ffi {
                 }
                 let (words, _) = data.as_chunks::<4>();
                 for word in words {
-                    fds.push(i32::from_ne_bytes(*word));
+                    let fd = i32::from_ne_bytes(*word);
+                    if fd < 0 {
+                        return Err(bad());
+                    }
+                    fds.push(fd);
                 }
             }
             // 次の cmsg は 8 バイト境界から始まる。
@@ -2149,6 +2154,35 @@ mod tests {
                 control_ffi::parse_rights(&bad).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
+        }
+    }
+
+    /// SUP-6・#2717: 負値の fd は `InvalidData` で拒否し、途中で失敗しても、それまでに読めた fd 番号は残す
+    /// （`recv_with_fds` が残った分を `OwnedFd` にして閉じる）。負値そのものは残さない。
+    #[cfg(any(
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        all(target_arch = "aarch64", target_pointer_width = "64")
+    ))]
+    #[test]
+    fn sup6_parse_rights_keeps_fds_read_before_failure() {
+        for tail in [&[-1][..], &[i32::MIN], &[8, -2]] {
+            assert_eq!(
+                control_ffi::parse_rights(&cmsg(1, 1, tail))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        // 有効な cmsg の後ろに、負値の cmsg・ヘッダの足りない cmsg が続く。
+        let mut negative = cmsg(1, 1, &[7]);
+        negative.extend(cmsg(1, 1, &[9, -1, 10]));
+        let mut short = cmsg(1, 1, &[7, 9]);
+        short.extend_from_slice(&[0u8; 8]);
+        for (control, kept) in [(negative, vec![7, 9]), (short, vec![7, 9])] {
+            let mut fds = Vec::new();
+            let err = control_ffi::parse_rights_into(&control, &mut fds).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fds, kept);
         }
     }
 

@@ -390,10 +390,10 @@ mod linux {
     };
     use crate::control::protocol::{
         AttachMask, AttachRequestFrame, CancelRestartRequestFrame, ControlReason,
-        ExecCgroupNotifyFrame, ExecHandoverRequestFrame, ExitWatchRequestFrame, FrameHeader,
-        HEADER_LEN, HoldDeadline, MAX_EXEC_HOLD_SECS, MAX_EXIT_WATCH_HOLD, MAX_SIGNAL_BUDGET,
-        RESPONSE_LEN, RESPONSE_PAYLOAD_LEN, ReopenLogRequestFrame, RequestKind, ResponseFrame,
-        SignalDeadline, SignalRequestFrame,
+        EXEC_HANDOVER_FDS, ExecCgroupNotifyFrame, ExecHandoverRequestFrame, ExitWatchRequestFrame,
+        FrameHeader, HEADER_LEN, HoldDeadline, MAX_EXEC_HOLD_SECS, MAX_EXIT_WATCH_HOLD,
+        MAX_SIGNAL_BUDGET, RESPONSE_LEN, RESPONSE_PAYLOAD_LEN, ReopenLogRequestFrame, RequestKind,
+        ResponseFrame, SignalDeadline, SignalRequestFrame,
     };
     use crate::control::server::{peer_allowed, read_exact_until};
     use crate::control::{
@@ -1087,20 +1087,20 @@ mod linux {
         if let Some(e) = reason.to_error() {
             return Err(e);
         }
-        let mut fds = fds.into_iter();
-        match (fds.next(), fds.next()) {
-            (Some(fd), None) => Ok(ExecHandover::new(
-                fd,
-                Box::new(StreamNotifier {
-                    stream: Mutex::new(stream),
-                }),
-            )),
-            // fd が無い・2 本以上: 契約違反の応答。受け取った fd と接続は drop で閉じる。
-            _ => Err(TraitError::new(
+        let unexpected = || {
+            TraitError::new(
                 ErrorCode::Internal,
                 "the supervisor control channel returned an unexpected descriptor set",
-            )),
-        }
+            )
+        };
+        // 本数が `EXEC_HANDOVER_FDS` と違う応答は契約違反。受け取った fd と接続は drop で閉じる。
+        let [fd]: [OwnedFd; EXEC_HANDOVER_FDS] = fds.try_into().map_err(|_| unexpected())?;
+        Ok(ExecHandover::new(
+            fd,
+            Box::new(StreamNotifier {
+                stream: Mutex::new(stream),
+            }),
+        ))
     }
 
     /// Attach の入力 fd と出力の tap の端を supervisor から受け取る（SUP-4・SUP-7・REPAIR-2・SEC-1）。

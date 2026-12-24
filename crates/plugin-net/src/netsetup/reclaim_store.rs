@@ -1,10 +1,10 @@
 //! 作成失敗の回収待ちの記録（請求書）と、attach の巻き戻しの取り残しの記録を plugin プロセスの再起動を
 //! またいで残す置き場（NET-1・NET-6・REPAIR-3・REPAIR-4。#2604・#2681。設計は `docs/design/network-reclaim-persistence.md`）。
 //!
-//! 呼び出し元: plugin-cri の `NetsetupNetwork` が、作成失敗で取り残しを登録する時点で [`ReclaimStore::save`]、
+//! 呼び出し元: 親モジュールの `NetsetupNetwork` が、作成失敗で取り残しを登録する時点で [`ReclaimStore::save`]、
 //! 回収を確認して記録を外した直後に [`ReclaimStore::remove_if_matches`]、起動時に [`ReclaimStore::load`] を呼ぶ。
 //! 記録の中身（net の `FailedCreateClaim` の符号化）は本モジュールにとって不透明な文字列で、符号化と復号は
-//! plugin-cri の `NetsetupBackend` が担う。置き場は `<状態ルート>/.cri/net/pending-reclaim/<ネットワーク名>.claim`
+//! 親モジュールの `NetsetupBackend` が担う。置き場は `<状態ルート>/.cri/net/pending-reclaim/<ネットワーク名>.claim`
 //! の固定の場所で、要求の入力からは受けない。attach の取り残しの記録（net の `FailedAttachClaim` の符号化）は
 //! 同じ置き場の下位ディレクトリ `attach/<endpoint>.attach` に置き、権限・原子的な書き込み・排他（親の `.lock` を共有）・
 //! 長さの上限・読み込みの検査は作成失敗の記録と同じ（#2681）。

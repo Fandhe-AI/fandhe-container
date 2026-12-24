@@ -99,7 +99,7 @@ impl Dir {
     /// 書き手は 2 つ（ヘルパーはロックなし、送り手は排他ロックの下）なので `O_APPEND` で開き、1 行を 1 回の
     /// write で書く（行どうしが上書きされない）。上限に達したら書かない（無制限の増加を防ぐ）。記録の失敗は
     /// 拒否を妨げない（呼び出し側は結果を無視してよい）。上位の監査経路（core の `@audit.log`）へは中継しない
-    /// （オーナー判断。net は core に依存しない。再評価条件は D13 の承認で bridge が本番に入ったとき、
+    /// （オーナー判断。net は core に依存しない。再評価条件は D13 の実装（#3074 など）で bridge が本番に入ったとき、
     /// net に監査 sink のトレイトを置き呼び出し側が core の `FileAuditSink` へ写す案）。
     fn append_control_audit(&self, line: &str) -> Result<(), NetError> {
         use std::io::Write as _;

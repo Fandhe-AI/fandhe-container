@@ -242,7 +242,7 @@ rootless の pasta 構成について、起動の時点と同期、pasta に渡�
 
 - **決定**: 公開は IPv4 だけ。アドレスを省いたら `127.0.0.1` へ解決する。明示したアドレスは `0.0.0.0` を含めて受け、IPv6 のリテラルは作成前に `InvalidArgument`。ポート 0 と範囲指定は v1 では受けない。件数の上限は `MAX_PORT_PUBLISHES`
   - `--freebind` は付けない。ホストに無いアドレスを明示すると pasta の起動が失敗し、準備完了前に終われば `FailedPrecondition`（12.9）。pasta が警告だけで続ける場合の扱いは未確認（12.11）
-  - CLI の入口は `create` の `-p` / `--publish`（`[<ipv4>:]<host>:<container>[/tcp|udp]`）で、FCOPT1 に kind `publish` を足す（1 件 64 バイト以下）。rootful の `-p` は D13 の判断が出てから扱い、v1 では rootful で指定すると `UNIMPLEMENTED`
+  - CLI の入口は `create` の `-p` / `--publish`（`[<ipv4>:]<host>:<container>[/tcp|udp]`）で、FCOPT1 に kind `publish` を足す（1 件 64 バイト以下）。rootful の `-p` は D13（#3207 で承認済み）の実装（#3074 など）がまだ無く、v1 では rootful で指定すると `UNIMPLEMENTED`
   - 利用者向けの doc に、rootful の `PortPublish`（DNAT。loopback と未指定を拒否）との差を書く。pasta はホスト側の socket を bind するので loopback も `0.0.0.0` も成り立つ
 - **却下した案**: 省略時に全アドレスで開く（オーナー決定）、`PortPublish` を流用する（loopback を表せない）
 

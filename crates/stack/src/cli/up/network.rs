@@ -8,7 +8,7 @@
 //! - 実装済み: 検証・用意のポート・launcher への接続指示。実プロセスを起動しない偽の世界で照合する。
 //! - 未実装（#3639 で追跡）: 本番の `NetworkProvisioner`（CLI の `network create` と存在確認）、
 //!   launcher での `create --network <name>` と pasta フラグの扱い、実 netns への接続の実機確認。
-//!   rootful（bridge）は CLI 側で D13 待ちの `UNIMPLEMENTED`。
+//!   rootful（bridge）は CLI 側で `UNIMPLEMENTED`（D13 は承認済み・未実装。#5847）。
 //!
 //! 意図した compose との差: `networks` が空のサービスに暗黙の default ネットワークは作らず、
 //! CLI の既定 `none` のままにする（SEC-1: 既定で閉じる）。名前に project 接頭辞は付けない。
@@ -144,7 +144,7 @@ impl std::error::Error for NetworkProvisionError {}
 /// - (c) `external = false` は無ければ作る。既にあるときは互換な定義のときだけ `Reused` とする。
 /// - (d) 返すのは今回の呼び出しで行ったことだけ。
 /// - (e) ブロックする実装は期限を持つ（REPAIR-5）。
-/// - (f) rootful では CLI と同じく `UNIMPLEMENTED` 相当を返す（D13 待ち）。
+/// - (f) rootful では定義を作る前に `UNIMPLEMENTED` 相当を返す（コンテナをつなぐ経路が未実装。D13・#5847）。
 pub trait NetworkProvisioner {
     /// `request` のネットワークを用意する。
     fn ensure(

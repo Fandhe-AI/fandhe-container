@@ -34,7 +34,7 @@ use super::args::{CreateNetworkArgs, GlobalArgs};
 
 /// 結線されていない指定(`container:`)の固定拒否文言。
 const NOT_WIRED_MESSAGE: &str = "container: networks are not wired to the launch path yet";
-/// rootful のユーザー定義名の固定拒否文言(D13 の判断待ち)。
+/// rootful のユーザー定義名の固定拒否文言(D13 は承認済み・未実装。#3074 など)。
 pub(super) const MSG_ROOTFUL: &str =
     "user-defined networks on rootful installations are not supported yet";
 /// ユーザー定義名の定義が無い(`network create` の `network not found` と同じ文言)。
@@ -45,7 +45,7 @@ const MSG_NOT_ROOTLESS: &str = "network is not a rootless network";
 pub(super) const PLATFORM_MESSAGE: &str = "network options are not supported on this platform yet";
 /// `-p` がユーザー定義名の `--network` と組でないときの固定拒否文言。
 const PUBLISH_NEEDS_NAMED_MESSAGE: &str = "port publishing requires a user-defined network";
-/// rootful の `-p` の固定拒否文言(D13 の判断待ち)。
+/// rootful の `-p` の固定拒否文言(D13 は承認済み・未実装。#3074 など)。
 pub(super) const PUBLISH_ROOTFUL_MESSAGE: &str =
     "port publishing on rootful installations is not supported yet";
 /// `-p` の権限モデルを解決できない環境の固定拒否文言(非 Linux)。
@@ -125,7 +125,7 @@ pub(super) fn validate_network_options(
 ///    loopback を拒否する。ユーザー定義名なら supervisor の `NetworkOptions::parse` で IPv6・loopback 系を作成前に拒否する。
 /// 4. `-p`(NET-9・NET-3): `PastaPortForwards::parse_all` で全件検証(IPv6・範囲・ポート 0・重複・wildcard との重なりは
 ///    `INVALID_ARGUMENT`)。ユーザー定義名の `--network` と組でなければモードによらず `INVALID_ARGUMENT`(rootless-network.md 12.15)。
-///    組なら権限モデルを解決し(`-p` があるときだけ)、rootful は `UNIMPLEMENTED`(D13 の判断待ち)、
+///    組なら権限モデルを解決し(`-p` があるときだけ)、rootful は `UNIMPLEMENTED`(D13 は承認済み・未実装)、
 ///    解決の失敗は `FAILED_PRECONDITION`。
 pub(super) fn check_network_options(
     args: &CreateNetworkArgs,
@@ -288,11 +288,11 @@ pub(super) fn with_named_definition_held<T>(
 ///
 /// Linux は `none` / `host` と `--add-host` / `--dns`、rootless のユーザー定義名と `-p` を受ける(supervisor の start が反映する)。
 /// 残る拒否は `container:`(将来仕様)と、非 Linux の network 系の指定すべて(MAC / WIN 系の結線の後続。
-/// `linux` は試験で差し替えるための引数)。rootful のユーザー定義名と `-p` は D13 の判断待ちで、
+/// `linux` は試験で差し替えるための引数)。rootful のユーザー定義名と `-p` は D13 の実装(#3074 など)がまだ無く、
 /// 本関数より前の段(`create_pasta::decide`・`check_network_options`)が `UNIMPLEMENTED` にする。
 ///
 /// 未実装の将来仕様(REPAIR-3): 残る未結線の指定(`container:`、非 Linux の network 系すべて)は、検証を通っても受理して
-/// 黙って捨てずに `UNIMPLEMENTED` で拒否する(`reject_unwired_network`)。rootful のユーザー定義名は D13 の判断待ちで、
+/// 黙って捨てずに `UNIMPLEMENTED` で拒否する(`reject_unwired_network`)。rootful のユーザー定義名は D13 の実装がまだ無く、
 /// 作成前に `UNIMPLEMENTED`(`create_pasta::decide`)。非 Linux は MAC / WIN 系の結線の後続。
 pub(super) fn reject_unwired_network(
     args: &CreateNetworkArgs,

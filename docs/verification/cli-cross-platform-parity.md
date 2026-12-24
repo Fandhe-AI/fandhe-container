@@ -324,7 +324,7 @@ CLI に `pull` は無いため、plugin-cri の `PullImage` で在庫を埋め�
 | E23 | `network ls` | 0 / ヘッダ + `n1\tpasta\t-` | | 8 / `UNIMPLEMENTED` | 8 / `UNIMPLEMENTED` | | |
 | E24 | `network rm n1` / もう一度 `network rm n1` | 0 / 3 `NOT_FOUND` | | 8 / `UNIMPLEMENTED` | 8 / `UNIMPLEMENTED` | | メンバーのあるネットワークは 5 / `FAILED_PRECONDITION` |
 
-rootful（root または信頼できる特権ランチャーが隣にある構成）の `network create` は、subnet の pool 予約（D13・#3207 のオーナー判断待ち）が決まるまで 8 / `UNIMPLEMENTED`。
+rootful（root または信頼できる特権ランチャーが隣にある構成）の `network create` は、subnet を pool から予約して `bridge` の定義を書く（#5826・D13）。E23 の行は `n1\tbridge\t10.89.0.0/24` になる。
 
 ## 差異のフィードバック先
 

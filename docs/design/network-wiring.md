@@ -301,7 +301,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
 
 - 前提: CLI は特権を持たない。特権を持つのはランチャー経由の supervisor だけ。2026-10-15 の決定で、設定は `NetworkPlugin` の実装（plugin 側）が行う。
 - 流れ:
-  1. `network create` は定義（D10）と subnet の予約だけ行う。subnet は pool `10.89.0.0/16` の /24 から、全体のロックの下で空きの先頭を取る
+  1. `network create` は定義（D10）と subnet の予約だけ行う。subnet は pool `10.89.0.0/16` の /24 から、全体のロックの下で空きの先頭を取る（実装済み。#5826。使用中かは保存済みの定義との範囲の重なりだけで決め、ホストの経路や他のツールのネットワークとの重なりは見ない。読めない定義がある間は、subnet を二重に配らないよう `FAILED_PRECONDITION` で断る）
   2. 最初の attach で supervisor が `NetworkPlugin` の plugin を一回起動し（必要な capability だけを ambient に残す）、`create_network` を呼ぶ。続けて DNS ヘルパーを起動し、attach の RPC を呼ぶ（netns の作成と接続を中で行う。D12）
   3. 最後の detach（コンテナの最終終了・stop）で `detach` を呼び、0 件なら `delete_network` を呼んでヘルパーを停止する
   4. CLI の `delete` は特権が無いので、supervisor が異常終了して残った記録を孤児として印を付けるだけにする。回収は次の特権操作（同じネットワークの start）が先頭で行う。`network rm` は孤児があれば拒否し、手動の手順（[network-reclaim-recovery.md](../setup/network-reclaim-recovery.md)）を示す
@@ -341,7 +341,7 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 | 区分 | 内容 | 状態・追跡 |
 | ---- | ---- | ---------- |
 | 設計文書 | `crate-naming.md`（確定一覧 #21・plugin 系 6・決定 8）、本書の位置づけ・D5・D13、`docs/architecture.md`（確定済み設計判断の表へ移動）、リポジトリ構造（`.claude/rules/repo-structure-crates.md` に予定として記載）、Conventional Commits の scope（`net` に含める） | 実施済み（#4694） |
-| 実装 | 新 crate の雛形、`reclaim_store` の移設、`NetsetupNetwork`・`LinuxNetsetup` の移設、試験の置き場所、RPC の受け口、配置手順 | 雛形・移設（#4673・#4681・#4682）は実施済み。RPC は create_network・delete_network を D11 の記録つき経路で実施済み（#4723。状態ルートは bin の引数 `--state-root=<絶対パス>`）。attach・detach の受け口も同じ経路で実施済み（#4724。netns の作成は attach の RPC の中で行う。D12。実際の netns・veth を作る試験は `#[ignore]` で、実機では未実行）。ほかは未実装（本番で bridge の定義を書く経路は #5826、#4685・#4696） |
+| 実装 | 新 crate の雛形、`reclaim_store` の移設、`NetsetupNetwork`・`LinuxNetsetup` の移設、試験の置き場所、RPC の受け口、配置手順 | 雛形・移設（#4673・#4681・#4682）は実施済み。RPC は create_network・delete_network を D11 の記録つき経路で実施済み（#4723。状態ルートは bin の引数 `--state-root=<絶対パス>`）。attach・detach の受け口も同じ経路で実施済み（#4724。netns の作成は attach の RPC の中で行う。D12。実際の netns・veth を作る試験は `#[ignore]` で、実機では未実行）。本番で bridge の定義を書く経路（rootful の `network create`）も実施済み（#5826）。ほかは未実装（#4685・#4696） |
 | 結線 | supervisor からの plugin の起動と attach / detach | 起動前の検証（system の探索先と許可済みハッシュ一覧の照合。PLUG-11）は `crates/supervisor/src/net_plugin_launch.rs` に実施済み（#4725）。RPC の client と attach の応答の照合は `crates/supervisor/src/net_plugin_rpc.rs` に実施済み（D12「RPC の client」）。start からの呼び出しと、終了時の detach・delete_network は未実装（#3074） |
 | 試験 | 新 crate の既定のテスト集合で、`create_network` / `attach` / `detach` / `delete_network` の順序と参照カウント（0→1・1→0）を具体値で照合する。実機前提（`CAP_NET_ADMIN`・init user namespace の netns）の試験は `#[ignore]` で分離し、`AGENTS.md`「実機前提テスト」に実行方法を書く | 実装の各 issue で行う |
 | spec 側 | NET-4 の「作成・削除」の計測区間の文言（D13-3 (a)） | spec 側の課題（オーナーが持ち込む。本リポからは編集しない） |
@@ -462,7 +462,7 @@ pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完�
 | #3065 | supervisor: 起動オプション文書の kind 追加と net での再検証（D4・D5） | runtime-builder | #3058 | 実装済み（PR #3194） |
 | #3059 | net: ネットワーク定義の状態ストア（D10） | net-builder | なし | 実装済み（PR #3188） |
 | #3067 | net: メンバー記録・IPAM の再構成・`realized`（D11） | net-builder | #3059 | 実装済み（記録と合成。残った意図記録のカーネル照合・実体の無い意図記録の掃除は #3346 で実装済み。下の注） |
-| #3066 | cli: `network create/rm/ls`（D10） | cli-stack-builder | #3059 | 実装済み（rootful の create は D13 の実装がまだ無く `UNIMPLEMENTED`） |
+| #3066 | cli: `network create/rm/ls`（D10） | cli-stack-builder | #3059 | 実装済み（rootful の create も実装済み。#5826） |
 | #3529 | cli: pasta 構成のコンテナが参照するネットワークの `network rm` を拒否（D10・FCOPT1 の走査） | cli-stack-builder | #3066・#3329 | 実装済み |
 | #3550 | cli: create の定義照合から状態記録までの間の `network rm` を防ぐ（D10。create は共有ロック・rm は排他ロックの下で判定から削除まで） | cli-stack-builder | #3529 | 実装済み |
 | #3575 | cli: network 関連ロックの逆順経路の不在確認（取得箇所の棚卸し）と、start 2c から pasta 起動までの窓の判断（閉じている） | cli-stack-builder | #3550 | 実装済み |

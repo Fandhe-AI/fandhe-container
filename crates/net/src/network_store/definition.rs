@@ -18,8 +18,8 @@
 //! `len` は 10 進で先頭の 0 と `+` を拒否し、最大 4 桁。文書全体は [`DEFINITION_MAX_BYTES`] 以下で、
 //! 解析の前にサイズで拒否する（無制限確保の防止）。
 //!
-//! 未実装（REPAIR-3）: subnet の pool（`10.89.0.0/16` の /24）からの予約は D13 の判断待ち（#3207）。
-//! ここでは任意の IPv4 ネットワークアドレスを受けるだけで、pool への所属は検査しない。
+//! bridge の subnet は `NetworkStore::create_bridge` が pool（`10.89.0.0/16`）から [`first_free_subnet`] で選ぶ（D13）。
+//! 復号と [`NetworkDefinition::bridge`] は任意の IPv4 ネットワークアドレスを受け、pool への所属は検査しない。
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -32,6 +32,9 @@ pub const DEFINITION_MAX_BYTES: usize = 4096;
 
 /// ストアに置ける定義の最大数（D10。D13 の pool と一致）。
 pub const MAX_NETWORKS: usize = 256;
+
+/// bridge の subnet の pool `10.89.0.0/16` の先頭 2 オクテット（D13）。/24 を [`MAX_NETWORKS`] 個取れる。
+const BRIDGE_POOL: [u8; 2] = [10, 89];
 
 /// 予約名（Docker 互換の組み込みネットワーク名。ユーザー定義には使えない）。
 pub const RESERVED_NETWORK_NAMES: [&str; 4] = ["none", "host", "bridge", "default"];
@@ -105,6 +108,35 @@ fn check_subnet(subnet: &IpPrefix) -> Result<(), NetError> {
         ));
     }
     Ok(())
+}
+
+/// pool の空いている先頭の /24 を返す（NET-6・D13）。無ければ `ResourceExhausted`。
+///
+/// - 前提: `used` は全定義の subnet。読んでから定義を書き終えるまで、呼び出し側が全体の排他ロックを持つ
+/// - 使用中の判定は範囲の重なりで行う（定義は /24 以外も持てる）
+/// - ホストの経路や他のツールの subnet との重なりは見ない
+pub fn first_free_subnet(used: &[IpPrefix]) -> Result<IpPrefix, NetError> {
+    let [a, b] = BRIDGE_POOL;
+    for third in 0..=u8::MAX {
+        let candidate = IpPrefix::new(IpAddr::V4(Ipv4Addr::new(a, b, third, 0)), 24)?;
+        if !used.iter().any(|u| overlaps(u, &candidate)) {
+            return Ok(candidate);
+        }
+    }
+    Err(err(
+        NetErrorCode::ResourceExhausted,
+        "no free subnet in the bridge pool",
+    ))
+}
+
+/// 2 つの IPv4 prefix の範囲が重なるか（短い方の prefix 長で比べる）。IPv4 以外は重ならない。
+fn overlaps(x: &IpPrefix, y: &IpPrefix) -> bool {
+    let (IpAddr::V4(a), IpAddr::V4(b)) = (x.addr(), y.addr()) else {
+        return false;
+    };
+    let len = u32::from(x.prefix_len().min(y.prefix_len()));
+    let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
+    (a.to_bits() ^ b.to_bits()) & mask == 0
 }
 
 impl NetworkDefinition {
@@ -265,6 +297,36 @@ mod tests {
             RESERVED_NETWORK_NAMES,
             ["none", "host", "bridge", "default"]
         );
+    }
+
+    /// NET-6・D13（#5826）: 空・歯抜け・満杯で選ばれる subnet とエラーを具体値で固定する。
+    #[test]
+    fn net6_5826_first_free_subnet_picks_lowest_gap_until_exhausted() {
+        let slot = |i: u8| sn([10, 89, i, 0], 24);
+        assert_eq!(first_free_subnet(&[]).unwrap(), slot(0));
+        assert_eq!(first_free_subnet(&[slot(0), slot(2)]).unwrap(), slot(1));
+        let mut all: Vec<_> = (0..=255).map(slot).collect();
+        assert_eq!(
+            code(first_free_subnet(&all)),
+            NetErrorCode::ResourceExhausted
+        );
+        all.pop();
+        assert_eq!(first_free_subnet(&all).unwrap(), slot(255));
+    }
+
+    /// NET-6・D13（#5826）: 使用中は一致でなく範囲の重なりで判定する（広い・狭い・pool の外）。
+    #[test]
+    fn net6_5826_first_free_subnet_skips_overlapping_ranges() {
+        let free = |used: IpPrefix| first_free_subnet(&[used]).unwrap();
+        assert_eq!(free(sn([10, 89, 0, 0], 23)), sn([10, 89, 2, 0], 24));
+        assert_eq!(free(sn([10, 89, 0, 128], 30)), sn([10, 89, 1, 0], 24));
+        assert_eq!(free(sn([10, 88, 0, 0], 16)), sn([10, 89, 0, 0], 24));
+        for wide in [sn([10, 89, 0, 0], 16), sn([10, 0, 0, 0], 8)] {
+            assert_eq!(
+                code(first_free_subnet(&[wide])),
+                NetErrorCode::ResourceExhausted
+            );
+        }
     }
 
     #[test]

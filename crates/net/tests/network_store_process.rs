@@ -20,8 +20,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{EndpointId, NetworkName, NetworkResourceNames};
 use fandhe_container_net::network_store::{
-    HostGeneration, MemberId, MemberIntent, MemberRecord, NetnsIdentity, NetworkDefinition,
-    NetworkStore, RealizedIntent, RealizedOp, RealizedRecord, rebuild_ipam,
+    HostGeneration, InstallMode, MemberId, MemberIntent, MemberRecord, NetnsIdentity,
+    NetworkDefinition, NetworkStore, RealizedIntent, RealizedOp, RealizedRecord, rebuild_ipam,
 };
 
 const ENV_ROOT: &str = "FC_STORE_HELPER_ROOT";
@@ -143,6 +143,58 @@ fn net6_exclusive_held_by_other_process_times_out() {
     let def = NetworkDefinition::pasta("alpha").unwrap();
     assert_eq!(s.create(&def).unwrap_err().code(), NetErrorCode::Timeout);
     stop(holder);
+}
+
+/// NET-6・D13（#5826）: 別ハンドルからの同時の作成でも subnet は重ならず、256 個で満杯になる。満杯では定義を書かず、
+/// 1 つ消すとその subnet を再び取る。
+#[test]
+fn net6_5826_concurrent_create_bridge_fills_the_pool_without_overlap() {
+    const WORKERS: usize = 8;
+    let t = Tmp::new("pool");
+    NetworkStore::open(&t.0).unwrap();
+    let name = |i: usize| NetworkName::new(&format!("n{i}")).unwrap();
+    std::thread::scope(|scope| {
+        for w in 0..WORKERS {
+            let root = &t.0;
+            scope.spawn(move || {
+                let s = NetworkStore::open(root)
+                    .unwrap()
+                    .with_lock_timeout(Duration::from_secs(60));
+                for i in (w..256).step_by(WORKERS) {
+                    s.create_bridge(&name(i)).unwrap();
+                }
+            });
+        }
+    });
+    let s = NetworkStore::open(&t.0).unwrap();
+    let subnets = || {
+        let mut v: Vec<_> = s
+            .list()
+            .unwrap()
+            .definitions
+            .iter()
+            .map(|d| match d.install() {
+                InstallMode::Bridge { subnet } => (subnet.addr(), subnet.prefix_len()),
+                InstallMode::Pasta => panic!("expected a bridge definition"),
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let all: Vec<_> = (0..=255)
+        .map(|i| (IpAddr::V4(Ipv4Addr::new(10, 89, i, 0)), 24))
+        .collect();
+    assert_eq!(subnets(), all);
+
+    let extra = NetworkName::new("extra").unwrap();
+    assert_eq!(
+        s.create_bridge(&extra).unwrap_err().code(),
+        NetErrorCode::ResourceExhausted
+    );
+    assert_eq!(s.get(&extra).unwrap_err().code(), NetErrorCode::NotFound);
+    let freed = *s.get(&name(7)).unwrap().install();
+    s.remove(&name(7)).unwrap();
+    assert_eq!(*s.create_bridge(&extra).unwrap().install(), freed);
 }
 
 /// NET-6: 別プロセスが共有ロックを持つ間、共有は取れ、排他は `Timeout` になる。

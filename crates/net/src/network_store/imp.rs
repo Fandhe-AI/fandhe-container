@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::definition::{
-    DEFINITION_MAX_BYTES, MAX_NETWORKS, MSG_RESERVED_NETWORK_NAME, is_reserved_network_name,
+    DEFINITION_MAX_BYTES, InstallMode, MAX_NETWORKS, MSG_RESERVED_NETWORK_NAME, first_free_subnet,
+    is_reserved_network_name,
 };
 use super::{
     DEFAULT_LOCK_TIMEOUT, DIR_MODE, FILE_MODE, LOCK_HANDOFF_GAP, LOCK_RETRY, NetworkDefinition,
@@ -571,39 +572,80 @@ impl NetworkStore {
                     MSG_RESERVED_NETWORK_NAME,
                 ));
             }
-            let _g = self.lock_global_exclusive()?;
-            self.sweep_leftovers()?;
-            self.ensure_absent(name)?;
-            let count = self
-                .dir
-                .entries(SCAN_LIMIT)?
-                .iter()
-                .filter(|n| NetworkName::new(n).is_ok() && !is_reserved_network_name(n))
-                .count();
-            if count >= MAX_NETWORKS {
+            let g = self.lock_global_exclusive()?;
+            self.create_locked(&g, def, sync)
+        })
+    }
+
+    /// 空いている先頭の /24 を pool から選び、`bridge` の定義を作って返す（NET-6・D13）。カーネル資源は作らない。
+    ///
+    /// - 排他: 不在の確認・使用中の subnet の読み取り・書き込みを、1 回の全体の排他ロックの下で行う
+    /// - エラー: 同名は `AlreadyExists`、空きが無ければ `ResourceExhausted`。読めない定義があれば、その subnet を
+    ///   二重に配らないよう `FailedPrecondition`。どれも何も書かない
+    pub fn create_bridge(&self, name: &NetworkName) -> Result<NetworkDefinition, NetError> {
+        record_net_op(&*self.recorder, NetOpKind::NetworkStoreCreate, || {
+            let g = self.lock_global_exclusive()?;
+            self.ensure_absent(name.as_str())?;
+            let listing = self.list_locked()?;
+            if !listing.broken.is_empty() {
                 return Err(err(
-                    NetErrorCode::ResourceExhausted,
-                    "too many networks are defined",
+                    NetErrorCode::FailedPrecondition,
+                    "an unreadable network definition hides its subnet",
                 ));
             }
-            let stage = stage_name(STAGING_PREFIX);
-            let result = self.write_staging(&stage, def).and_then(|()| {
-                // rename は空の既存ディレクトリを置き換えるため、直前に不在を確かめ直す。
-                self.ensure_absent(name)?;
-                fs::rename(self.dir.path(&stage), self.dir.path(name))
-                    .map_err(|e| map_io(&e, "failed to publish network definition"))
-            });
-            let result = result.and_then(|()| {
-                sync(&self.dir).inspect_err(|_| {
-                    // 巻き戻し（ベストエフォート）。戻せなければ定義は見えたままで、再試行は AlreadyExists になる。
-                    let _ = fs::rename(self.dir.path(name), self.dir.path(&stage));
+            let used: Vec<_> = listing
+                .definitions
+                .iter()
+                .filter_map(|d| match d.install() {
+                    InstallMode::Bridge { subnet } => Some(*subnet),
+                    InstallMode::Pasta => None,
                 })
-            });
-            if result.is_err() {
-                self.discard(&stage);
-            }
-            result
+                .collect();
+            let def = NetworkDefinition::bridge(name.as_str(), first_free_subnet(&used)?)?;
+            self.create_locked(&g, &def, &Dir::sync)?;
+            Ok(def)
         })
+    }
+
+    /// 定義を作る処理の本体。全体の排他ロックを保持している呼び出し元が使う（ロックを取り直さない）。
+    fn create_locked(
+        &self,
+        _g: &GlobalLockGuard<'_>,
+        def: &NetworkDefinition,
+        sync: &dyn Fn(&Dir) -> Result<(), NetError>,
+    ) -> Result<(), NetError> {
+        let name = def.name().as_str();
+        self.sweep_leftovers()?;
+        self.ensure_absent(name)?;
+        let count = self
+            .dir
+            .entries(SCAN_LIMIT)?
+            .iter()
+            .filter(|n| NetworkName::new(n).is_ok() && !is_reserved_network_name(n))
+            .count();
+        if count >= MAX_NETWORKS {
+            return Err(err(
+                NetErrorCode::ResourceExhausted,
+                "too many networks are defined",
+            ));
+        }
+        let stage = stage_name(STAGING_PREFIX);
+        let result = self.write_staging(&stage, def).and_then(|()| {
+            // rename は空の既存ディレクトリを置き換えるため、直前に不在を確かめ直す。
+            self.ensure_absent(name)?;
+            fs::rename(self.dir.path(&stage), self.dir.path(name))
+                .map_err(|e| map_io(&e, "failed to publish network definition"))
+        });
+        let result = result.and_then(|()| {
+            sync(&self.dir).inspect_err(|_| {
+                // 巻き戻し（ベストエフォート）。戻せなければ定義は見えたままで、再試行は AlreadyExists になる。
+                let _ = fs::rename(self.dir.path(name), self.dir.path(&stage));
+            })
+        });
+        if result.is_err() {
+            self.discard(&stage);
+        }
+        result
     }
 
     fn ensure_absent(&self, name: &str) -> Result<(), NetError> {
@@ -1096,6 +1138,64 @@ mod tests {
             NetErrorCode::ResourceExhausted
         );
         assert_eq!(fs::read_dir(t.nets()).unwrap().count(), before);
+    }
+
+    /// NET-6・D13（#5826）: 空き・歯抜けで先頭の /24 を取り、消した subnet を次の作成で再び使う。
+    #[test]
+    fn net6_5826_create_bridge_takes_first_free_subnet_and_reuses_removed() {
+        let t = Tmp::new("pool");
+        let s = NetworkStore::open(&t.0).unwrap();
+        s.create(&pasta("p")).unwrap();
+        let subnet = |n: &str| match s.create_bridge(&nn(n)).unwrap().install() {
+            InstallMode::Bridge { subnet } => (subnet.addr().to_string(), subnet.prefix_len()),
+            InstallMode::Pasta => panic!("expected a bridge definition"),
+        };
+        for (n, addr) in [("a", "10.89.0.0"), ("b", "10.89.1.0"), ("c", "10.89.2.0")] {
+            assert_eq!(subnet(n), (addr.to_owned(), 24), "{n}");
+        }
+        s.remove(&nn("b")).unwrap();
+        assert_eq!(subnet("d"), ("10.89.1.0".to_owned(), 24));
+        assert_eq!(subnet("e"), ("10.89.3.0".to_owned(), 24));
+        assert_eq!(code(s.create_bridge(&nn("a"))), NetErrorCode::AlreadyExists);
+        assert_eq!(s.list().unwrap().definitions.len(), 5);
+        // カーネル資源の記録（realized）は作らない（D13-2 (i)）。
+        let mut items: Vec<_> = fs::read_dir(t.nets().join("a"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        items.sort();
+        assert_eq!(items, ["@lock", "definition"]);
+    }
+
+    /// NET-6・D13（#5826）: 満杯は件数の上限より前でも `ResourceExhausted` になり、何も書かない。
+    #[test]
+    fn net6_5826_create_bridge_exhausted_pool_writes_nothing() {
+        let t = Tmp::new("poolfull");
+        let s = NetworkStore::open(&t.0).unwrap();
+        let wide = IpPrefix::new(IpAddr::V4(Ipv4Addr::new(10, 89, 0, 0)), 16).unwrap();
+        s.create(&NetworkDefinition::bridge("wide", wide).unwrap())
+            .unwrap();
+        let before = fs::read_dir(t.nets()).unwrap().count();
+        assert_eq!(
+            code(s.create_bridge(&nn("n1"))),
+            NetErrorCode::ResourceExhausted
+        );
+        assert_eq!(fs::read_dir(t.nets()).unwrap().count(), before);
+    }
+
+    /// NET-6・SEC-1（#5826）: 読めない定義があると、subnet を二重に配らないよう何も書かずに拒否する。pasta の作成は通る。
+    #[test]
+    fn net6_5826_create_bridge_refuses_while_a_definition_is_unreadable() {
+        let t = Tmp::new("poolbroken");
+        let s = NetworkStore::open(&t.0).unwrap();
+        s.create_bridge(&nn("a")).unwrap();
+        fs::write(t.nets().join("a/definition"), b"garbage").unwrap();
+        assert_eq!(
+            code(s.create_bridge(&nn("b"))),
+            NetErrorCode::FailedPrecondition
+        );
+        assert_eq!(code(s.get(&nn("b"))), NetErrorCode::NotFound);
+        s.create(&pasta("b")).unwrap();
     }
 
     /// NET-6・NET-9・REPAIR-5（#3550）: 排他ガードの下で get → remove が自己デッドロックせず成功し、

@@ -129,6 +129,11 @@ impl NetworkStore {
     }
 
     /// 常に `Unimplemented`。
+    pub fn create_bridge(&self, _name: &NetworkName) -> Result<NetworkDefinition, NetError> {
+        Err(unsupported())
+    }
+
+    /// 常に `Unimplemented`。
     pub fn get(&self, _name: &NetworkName) -> Result<NetworkDefinition, NetError> {
         Err(unsupported())
     }

@@ -92,7 +92,7 @@ fn prefix(addr: &str, len: u8) -> IpPrefix {
     IpPrefix::new(addr.parse().expect("addr"), len).expect("prefix")
 }
 
-/// 呼び出し側（本番では #5826）の代わりに、ネットワークの定義を書く。
+/// 本番の書き手（rootful の `network create`）の代わりに、ネットワークの定義を書く。
 fn define(state_root: &Path, definition: &NetworkDefinition) {
     if !state_root.exists() {
         std::fs::DirBuilder::new()

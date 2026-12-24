@@ -1577,9 +1577,10 @@ mod linux {
             wait_single_thread();
             run_command_with_pidfd(record, pidfd, &request, timeout(), &sink)
         };
+        // 前提の検査（`NEED_UIDS`・`NEED_GIDS`）が保証する範囲の中で、config の 1000・2000・3000 と別の値。
         for (uid, gid, caps) in [
-            (1234, 0, NO_CAPS),
-            (1234, 4321, NO_CAPS),
+            (999, 0, NO_CAPS),
+            (999, 2999, NO_CAPS),
             (0, 0, OCI_DEFAULT_BOUNDING),
         ] {
             let outcome = exec(uid, gid).unwrap_or_else(|r| {

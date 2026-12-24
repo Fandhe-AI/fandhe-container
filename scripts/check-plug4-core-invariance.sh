@@ -28,6 +28,10 @@
 # 失敗（ビルド失敗・指紋不一致・空の指紋）は非ゼロ終了（fail-closed）。リポ内のファイルは変更しない。
 set -euo pipefail
 
+# 増分ビルド（dev プロファイルの既定）では、入力が同じでも rlib の sha256 がビルドごとに変わり、変更なしでも NG に
+# なる（#5816）。呼び出し側の環境や cargo の設定に頼らず、本スクリプトの cargo すべてで切る。
+export CARGO_INCREMENTAL=0
+
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

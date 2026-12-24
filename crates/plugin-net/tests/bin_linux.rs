@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 1 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -8,15 +8,21 @@ mod reap;
 mod support;
 
 use std::io::Write as _;
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use fandhe_container_net::error::NetErrorCode;
+use fandhe_container_net::netlink_route::IpPrefix;
+use fandhe_container_net::network::{NetworkName, NetworkResourceNames};
+use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
+use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
 use fandhe_container_plugin::{
-    NetworkRequest, NetworkResponse, PLUGIN_SOCKET_ENV, PluginErrorCode,
+    NetworkBody, NetworkNameBody, NetworkRequest, NetworkResponse, PLUGIN_SOCKET_ENV,
+    PluginErrorCode, UdsStream,
 };
-use support::{Host, assert_disconnected, attach, call, create, delete};
+use support::{Host, assert_disconnected, attach, call, cidr, create, delete, name};
 
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-net");
 /// 製品の bridge の名前の接頭辞（`crates/net/src/network.rs` の `BRIDGE_PREFIX`）。
@@ -26,17 +32,21 @@ const DEADLINE: Duration = Duration::from_secs(60);
 /// bin の終了を期限つきで待つスレッド。結果は（終了コード, stderr）。stdout は常に空。
 type Running = std::thread::JoinHandle<(Option<i32>, String)>;
 
-/// 環境変数を socket のパスだけにして起動する。`output_within` が期限を持つので、`join` も期限内に返る。
-fn spawn(socket: &Path) -> Running {
-    let socket = socket.to_owned();
+/// 環境変数を socket のパスだけ、引数を状態ルートだけにして起動する。`output_within` が期限を持つので、`join` も期限内に返る。
+fn spawn(socket: &Path, state_root: &Path) -> Running {
+    let (socket, state_root) = (socket.to_owned(), state_root.to_owned());
     std::thread::spawn(move || {
         let mut cmd = Command::new(BIN);
-        cmd.env_clear().env(PLUGIN_SOCKET_ENV, &socket);
+        cmd.arg(format!("--state-root={}", state_root.display()))
+            .env_clear()
+            .env(PLUGIN_SOCKET_ENV, &socket);
         let out = reap::output_within(&mut cmd, DEADLINE).expect("plugin binary");
         assert_eq!(out.stdout, b"");
         let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
-        let path = socket.to_str().expect("utf8");
-        assert!(!stderr.contains(path), "stderr leaks socket path: {stderr}");
+        for path in [&socket, &state_root] {
+            let path = path.to_str().expect("utf8");
+            assert!(!stderr.contains(path), "stderr leaks a path: {stderr}");
+        }
         (out.status.code(), stderr)
     })
 }
@@ -66,14 +76,74 @@ fn bridges() -> Vec<String> {
         .collect()
 }
 
-/// PLUG-1・PLUG-12・NET-1・REPAIR-3: 同一 UID の起動側へつながり、ping に応え、create・delete には bridge を作らずに
-/// `UNIMPLEMENTED` を返し、切断で終了コード 0 になる（netlink へ進めば、権限の有無で別のコードか bridge になる）。
-/// REPAIR-4: 終了時に、要求の値を含まない操作ごとの件数と所要時間を stderr へ出す。
+fn prefix(addr: &str, len: u8) -> IpPrefix {
+    IpPrefix::new(addr.parse().expect("addr"), len).expect("prefix")
+}
+
+/// 呼び出し側（本番では #5826）の代わりに、ネットワークの定義を書く。
+fn define(state_root: &Path, definition: &NetworkDefinition) {
+    if !state_root.exists() {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(state_root)
+            .expect("state root");
+    }
+    NetworkStore::open(state_root)
+        .expect("store")
+        .create(definition)
+        .expect("definition");
+}
+
+fn bridge_definition(name: &str) -> NetworkDefinition {
+    NetworkDefinition::bridge(name, prefix("10.89.1.0", 24)).expect("definition")
+}
+
+type Reply = Result<NetworkResponse, (PluginErrorCode, String)>;
+
+fn failure(code: PluginErrorCode, message: &str) -> Reply {
+    Err((code, message.to_owned()))
+}
+
+/// 切断して正常終了を確かめ、stderr の計測の `(操作名, 成功, 失敗)` を出力順に返す（REPAIR-4）。ほかの行があれば失敗する。
+#[track_caller]
+fn close(stream: UdsStream, running: Running) -> Vec<(String, u64, u64)> {
+    drop(stream);
+    let (exit, stderr) = wait(running);
+    assert_eq!(exit, Some(0), "{stderr}");
+    for value in ["web", "10.89."] {
+        assert!(!stderr.contains(value), "stderr leaks request: {stderr}");
+    }
+    stderr
+        .lines()
+        .filter(|l| !l.starts_with("{\"event\":\"op_stats_meta\",\"ops\":"))
+        .map(|line| {
+            let rest = line
+                .strip_prefix("{\"event\":\"op_stats\",\"op\":\"")
+                .unwrap_or_else(|| panic!("{line}"));
+            let (op, rest) = rest.split_once("\",\"success\":").expect("op");
+            let (success, rest) = rest.split_once(",\"failure\":").expect("success");
+            let (failure, rest) = rest.split_once(",\"count\":").expect("failure");
+            assert!(rest.contains(",\"min_us\":"), "{line}");
+            (
+                op.to_owned(),
+                success.parse().expect("success"),
+                failure.parse().expect("failure"),
+            )
+        })
+        .collect()
+}
+
+fn count(ops: &[(String, u64, u64)], op: &str) -> Option<(u64, u64)> {
+    ops.iter().find(|o| o.0 == op).map(|o| (o.1, o.2))
+}
+
+/// PLUG-1・PLUG-12・NET-1・REPAIR-3: 同一 UID の起動側へつながって ping に応える。状態ルートの無い create・delete は、
+/// 何も作らずに `NOT_FOUND`、attach は `UNIMPLEMENTED`。切断で終了コード 0 になり、要求ごとの計測を出す（REPAIR-4）。
 #[test]
 fn plug1_4723_bin_serves_requests_and_exits_0_on_close() {
     let before = bridges();
     let host = Host::bind();
-    let running = spawn(&host.socket());
+    let running = spawn(&host.socket(), &host.state_root());
     let mut s = host.accept();
     assert_eq!(
         call(&mut s, 1, NetworkRequest::Ping),
@@ -81,51 +151,122 @@ fn plug1_4723_bin_serves_requests_and_exits_0_on_close() {
     );
     assert_eq!(
         call(&mut s, 2, attach("web")),
-        Err((
+        failure(
             PluginErrorCode::Unimplemented,
-            "operation is not implemented".into()
-        ))
+            "operation is not implemented"
+        )
     );
     for (id, request) in [(3, create("web", "10.89.1.0", 24)), (4, delete("web"))] {
         assert_eq!(
             call(&mut s, id, request),
-            Err((
-                PluginErrorCode::Unimplemented,
-                "network state is not persisted yet".into()
-            ))
+            failure(PluginErrorCode::NotFound, "network does not exist")
         );
     }
+    assert!(!host.state_root().exists(), "plugin must not create it");
     assert_eq!(bridges(), before);
-    drop(s);
-    let (exit, stderr) = wait(running);
-    assert_eq!(exit, Some(0), "{stderr}");
-    let lines: Vec<&str> = stderr.lines().collect();
+    let ops = close(s, running);
     let expected = [
-        ("attach", 0, 1),
-        ("attach.UNIMPLEMENTED", 0, 1),
-        ("create_network", 0, 1),
-        ("create_network.UNIMPLEMENTED", 0, 1),
-        ("delete_network", 0, 1),
-        ("delete_network.UNIMPLEMENTED", 0, 1),
-        ("ping", 1, 0),
+        ("net.rpc.attach", 0, 1),
+        ("net.rpc.attach.UNIMPLEMENTED", 0, 1),
+        ("net.rpc.create_network", 0, 1),
+        ("net.rpc.create_network.NOT_FOUND", 0, 1),
+        ("net.rpc.delete_network", 0, 1),
+        ("net.rpc.delete_network.NOT_FOUND", 0, 1),
+        ("net.rpc.ping", 1, 0),
+        ("network.store.open", 2, 0),
     ];
-    assert_eq!(lines.len(), expected.len() + 1, "{stderr}");
-    for (line, (op, success, failure)) in lines.iter().zip(expected) {
-        let prefix = format!(
-            "{{\"event\":\"op_stats\",\"op\":\"net.rpc.{op}\",\"success\":{success},\"failure\":{failure},\"count\":1,\"min_us\":"
-        );
-        let rest = line
-            .strip_prefix(&prefix)
-            .unwrap_or_else(|| panic!("{op}: {line}"));
-        assert!(rest.starts_with(|c: char| c.is_ascii_digit()), "{line}");
-    }
+    assert_eq!(ops, expected.map(|(op, s, f)| (op.to_owned(), s, f)));
+}
+
+/// NET-1・PLUG-1: 引数の状態ルートにある定義を読む。定義と違う subnet の作成は `FAILED_PRECONDITION`、未作成の削除は
+/// `NOT_FOUND`。どちらもカーネル資源に触れない（断る条件の一覧は `tests/recorded.rs`）。
+#[test]
+fn net1_4723_bin_reads_definitions_under_the_state_root() {
+    let before = bridges();
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
     assert_eq!(
-        lines[expected.len()],
-        "{\"event\":\"op_stats_meta\",\"ops\":7,\"dropped_records\":0}"
+        call(&mut s, 1, create("web", "10.89.2.0", 24)),
+        failure(
+            PluginErrorCode::FailedPrecondition,
+            "requested subnet does not match the network definition"
+        )
     );
-    for value in ["web", "10.89."] {
-        assert!(!stderr.contains(value), "stderr leaks request: {stderr}");
-    }
+    assert_eq!(
+        call(&mut s, 2, delete("web")),
+        failure(PluginErrorCode::NotFound, "network does not exist")
+    );
+    let ops = close(s, running);
+    assert_eq!(count(&ops, "net.rpc.create_network"), Some((0, 1)));
+    assert_eq!(count(&ops, "net.rpc.delete_network"), Some((0, 1)));
+    assert_eq!(count(&ops, "network.store.open"), Some((2, 0)));
+    assert_eq!(bridges(), before);
+}
+
+/// NET-1・PLUG-1・D13（実機前提）: ある plugin のプロセスが作ったネットワークは、そのプロセスが終わっても残り、
+/// 別のプロセスが記録から削除する。作成済みの作成は `ALREADY_EXISTS`、削除済みの削除は `NOT_FOUND`。
+#[test]
+#[ignore = "requires root in a fresh network namespace (unshare --net): NET-1, #4723"]
+fn net1_4723_network_outlives_the_plugin_that_created_it() {
+    let netns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/net")).expect("netns");
+    assert_ne!(netns("self"), netns("1"), "run under `unshare --net`");
+    assert_eq!(bridges(), Vec::<String>::new());
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+    let names = NetworkResourceNames::derive(&NetworkName::new("web").expect("name")).expect("web");
+    let bridge = names.bridge().as_str().to_owned();
+    let nft = NetlinkNetfilterSocket::open().expect("nft socket");
+    let table = || {
+        nft.table_info(
+            &TableGet::new(NftFamily::Ipv4, names.table().clone()),
+            Duration::from_secs(5),
+        )
+        .map(|_| ())
+        .map_err(|e| e.code())
+    };
+
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    assert_eq!(
+        call(&mut s, 1, create("web", "10.89.1.0", 24)),
+        Ok(NetworkResponse::NetworkCreated(NetworkBody {
+            name: name("web"),
+            subnet: cidr("10.89.1.0", 24),
+        }))
+    );
+    assert_eq!(
+        call(&mut s, 2, create("web", "10.89.1.0", 24)),
+        failure(
+            PluginErrorCode::AlreadyExists,
+            "network is already realized"
+        )
+    );
+    let ops = close(s, running);
+    assert_eq!(count(&ops, "net.rpc.create_network"), Some((1, 1)));
+    assert_eq!(count(&ops, "nftables.batch"), Some((1, 0)));
+    assert_eq!(bridges(), [bridge]);
+    assert_eq!(table(), Ok(()));
+
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    assert_eq!(
+        call(&mut s, 1, delete("web")),
+        Ok(NetworkResponse::NetworkDeleted(NetworkNameBody {
+            name: name("web"),
+        }))
+    );
+    assert_eq!(bridges(), Vec::<String>::new());
+    assert_eq!(table(), Err(NetErrorCode::NotFound));
+    assert_eq!(
+        call(&mut s, 2, delete("web")),
+        failure(PluginErrorCode::NotFound, "network does not exist")
+    );
+    let ops = close(s, running);
+    assert_eq!(count(&ops, "net.rpc.delete_network"), Some((1, 1)));
 }
 
 /// PLUG-1・REPAIR-2: 壊れたフレーム・上限超過・復号できない本体は、応答せずに切断して終了コード 4 になる。
@@ -133,7 +274,7 @@ fn plug1_4723_bin_serves_requests_and_exits_0_on_close() {
 fn plug1_4723_bin_exits_4_on_rejected_frames() {
     for (case, bytes, code) in support::rejected_frames() {
         let host = Host::bind();
-        let running = spawn(&host.socket());
+        let running = spawn(&host.socket(), &host.state_root());
         let mut s = host.accept();
         s.write_all(&bytes).expect("write");
         assert_disconnected(&mut s, case);
@@ -148,7 +289,7 @@ fn plug1_4723_bin_exits_4_on_rejected_frames() {
 fn plug12_4723_bin_exits_3_without_listener() {
     let host = Host::bind();
     let missing = host.socket().with_file_name("missing.sock");
-    let (exit, stderr) = wait(spawn(&missing));
+    let (exit, stderr) = wait(spawn(&missing, &host.state_root()));
     assert_eq!(exit, Some(3), "{stderr}");
     assert_failure_line(&stderr, "plugin.net.start", PluginErrorCode::NotFound);
     assert!(!missing.exists());
@@ -173,7 +314,7 @@ fn plug12_4723_bin_rejects_other_uid_listener() {
     assert_ne!(me, 0, "test must run as a non-root user");
     assert_ne!(meta.uid(), me, "fixture must be owned by a different UID");
 
-    let (exit, stderr) = wait(spawn(&socket));
+    let (exit, stderr) = wait(spawn(&socket, Path::new("/nonexistent/fc-pnet-state")));
     assert_eq!(exit, Some(3), "{stderr}");
     // SEC-4: 1 行目が拒否の監査イベント（パスを含まないことは `spawn` が照合する）。
     let (audit, failure) = stderr.split_once('\n').expect("audit line");

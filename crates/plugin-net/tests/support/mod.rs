@@ -36,6 +36,12 @@ impl Host {
         self.dir.join("p.sock")
     }
 
+    /// 同じディレクトリの下の、まだ無い状態ルートのパス。
+    #[allow(dead_code)] // `rpc.rs` は使わない。
+    pub fn state_root(&self) -> PathBuf {
+        self.dir.join("state")
+    }
+
     /// 接続を 1 件受ける。同一 UID なので peer 認証の拒否は 0 件（PLUG-12）。
     pub fn accept(&self) -> UdsStream {
         let mut observer = JsonLinesPeerAuthObserver::new();

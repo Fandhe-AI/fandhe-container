@@ -60,24 +60,30 @@ fn plug11_bin_name_and_license_match_manifest() {
     assert_eq!(env!("CARGO_PKG_LICENSE"), "Apache-2.0");
 }
 
-/// 引数も socket の環境変数も無い起動。Linux は `INVALID_ARGUMENT`・終了コード 2、ほかは `UNIMPLEMENTED`・1（REPAIR-3）。
+/// PLUG-1・NET-1・REPAIR-3: 状態ルートの引数が無い・空・相対・`..` 入り・重複・不明な引数、socket の環境変数の未設定は、
+/// Linux では `INVALID_ARGUMENT`・終了コード 2。Linux 以外は引数を見ずに `UNIMPLEMENTED`・1。値は出力しない。
 #[test]
-fn net1_start_without_socket_is_rejected() {
-    let (exit, code, message) = if cfg!(target_os = "linux") {
-        (2, "INVALID_ARGUMENT", "socket path is not set")
-    } else {
-        (1, "UNIMPLEMENTED", NON_LINUX)
-    };
-    assert_start_failure(&[], exit, code, message);
-}
-
-/// Linux は引数を拒否し、値を出力しない。Linux 以外は引数を見ずに `UNIMPLEMENTED` で終える。
-#[test]
-fn plug1_unexpected_argument_is_rejected_without_echo() {
-    let (exit, code, message) = if cfg!(target_os = "linux") {
-        (2, "INVALID_ARGUMENT", "unexpected argument")
-    } else {
-        (1, "UNIMPLEMENTED", NON_LINUX)
-    };
-    assert_start_failure(&["--socket=/tmp/secret.sock"], exit, code, message);
+fn plug1_4723_rejected_start_arguments_exit_2_without_echo() {
+    let shape = "state root must be absolute without parent components";
+    let cases: [(&[&str], &str); 8] = [
+        (&[], "state root is not set"),
+        (&["--state-root="], "state root is not set"),
+        (&["--state-root=secret/root"], shape),
+        (&["--state-root=/tmp/../secret"], shape),
+        (&["--state-root", "/tmp/secret"], "unexpected argument"),
+        (
+            &["--state-root=/tmp/secret", "--state-root=/tmp/secret"],
+            "unexpected argument",
+        ),
+        (&["--socket=/tmp/secret.sock"], "unexpected argument"),
+        (&["--state-root=/tmp/secret"], "socket path is not set"),
+    ];
+    for (args, message) in cases {
+        let (exit, code, message) = if cfg!(target_os = "linux") {
+            (2, "INVALID_ARGUMENT", message)
+        } else {
+            (1, "UNIMPLEMENTED", NON_LINUX)
+        };
+        assert_start_failure(args, exit, code, message);
+    }
 }

@@ -361,6 +361,17 @@ impl Drop for NetworkLockGuard<'_> {
     }
 }
 
+/// 予約名を `InvalidArgument` で拒否する。ロックやストアの状態で結果が変わらないよう、ロックを取る前に呼ぶ。
+fn refuse_reserved_name(name: &NetworkName) -> Result<(), NetError> {
+    if is_reserved_network_name(name.as_str()) {
+        return Err(err(
+            NetErrorCode::InvalidArgument,
+            MSG_RESERVED_NETWORK_NAME,
+        ));
+    }
+    Ok(())
+}
+
 impl NetworkStore {
     /// `state_root` 配下の `@networks` と全体の `@lock` を用意して検査する。
     ///
@@ -565,13 +576,7 @@ impl NetworkStore {
         sync: &dyn Fn(&Dir) -> Result<(), NetError>,
     ) -> Result<(), NetError> {
         record_net_op(&*self.recorder, NetOpKind::NetworkStoreCreate, || {
-            let name = def.name().as_str();
-            if is_reserved_network_name(name) {
-                return Err(err(
-                    NetErrorCode::InvalidArgument,
-                    MSG_RESERVED_NETWORK_NAME,
-                ));
-            }
+            refuse_reserved_name(def.name())?;
             let g = self.lock_global_exclusive()?;
             self.create_locked(&g, def, sync)
         })
@@ -580,10 +585,11 @@ impl NetworkStore {
     /// 空いている先頭の /24 を pool から選び、`bridge` の定義を作って返す（NET-6・D13）。カーネル資源は作らない。
     ///
     /// - 排他: 不在の確認・使用中の subnet の読み取り・書き込みを、1 回の全体の排他ロックの下で行う
-    /// - エラー: 同名は `AlreadyExists`、空きが無ければ `ResourceExhausted`。読めない定義があれば、その subnet を
-    ///   二重に配らないよう `FailedPrecondition`。どれも何も書かない
+    /// - エラー: 予約名はロックを待たずに `InvalidArgument`。同名は `AlreadyExists`、空きが無ければ `ResourceExhausted`。
+    ///   読めない定義があれば、その subnet を二重に配らないよう `FailedPrecondition`。どれも何も書かない
     pub fn create_bridge(&self, name: &NetworkName) -> Result<NetworkDefinition, NetError> {
         record_net_op(&*self.recorder, NetOpKind::NetworkStoreCreate, || {
+            refuse_reserved_name(name)?;
             let g = self.lock_global_exclusive()?;
             self.ensure_absent(name.as_str())?;
             let listing = self.list_locked()?;
@@ -1181,6 +1187,25 @@ mod tests {
             NetErrorCode::ResourceExhausted
         );
         assert_eq!(fs::read_dir(t.nets()).unwrap().count(), before);
+    }
+
+    /// NET-6・REPAIR-5（#5826）: 予約名はロックを待たず、ストアの状態にもよらず `InvalidArgument`。
+    #[test]
+    fn net6_5826_create_bridge_rejects_reserved_names_before_locking() {
+        let t = Tmp::new("poolreserved");
+        let s = NetworkStore::open(&t.0)
+            .unwrap()
+            .with_lock_timeout(Duration::from_millis(50));
+        let holder = NetworkStore::open(&t.0).unwrap();
+        let _g = holder.lock_global_exclusive().unwrap();
+        for name in crate::network_store::RESERVED_NETWORK_NAMES {
+            let e = s.create_bridge(&nn(name)).unwrap_err();
+            assert_eq!(
+                (e.code(), e.message()),
+                (NetErrorCode::InvalidArgument, "network name is reserved"),
+                "{name}"
+            );
+        }
     }
 
     /// NET-6・SEC-1（#5826）: 読めない定義があると、subnet を二重に配らないよう何も書かずに拒否する。pasta の作成は通る。

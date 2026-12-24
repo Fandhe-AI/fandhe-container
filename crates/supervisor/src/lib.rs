@@ -9,7 +9,7 @@
 //!
 //! 主なモジュールと担当の TASK（詳細は各モジュールの冒頭）:
 //! - 状態・監視: [`state`]（TASK-157.2・TASK-157.3・TASK-157.9 書き込み排他）・[`run`]（TASK-157.4・TASK-159.1 終了検知）・
-//!   [`restart`]（TASK-157.5・TASK-159.2・TASK-159.3 `restart_count`）。stop の意図の伝達は SUP-9。結合テストは TASK-157.8。
+//!   [`restart`]（TASK-157.5・TASK-159.2・TASK-159.3 `restart_count`）。stop の意図の伝達は SUP-9（猶予停止の共有部品は [`graceful_stop`]）。結合テストは TASK-157.8。
 //!   本番 launcher による再 launch の実機での成立は未実装（実機前提の通し試験は `tests/supervisor_bin_real.rs`）。
 //! - healthcheck（SUP-4）: [`health`]（TASK-157.6）・[`healthcheck`]（TASK-161.1 定義パース・TASK-161.2 周期実行・
 //!   TASK-161.3 `health` の反映。TASK-161）。CLI が定義を文書へ書く処理は未実装（REPAIR-3）。
@@ -66,6 +66,7 @@ pub mod exec;
 #[cfg(target_os = "linux")]
 pub mod extract_credentials;
 mod flock_release;
+pub mod graceful_stop;
 pub mod health;
 pub mod healthcheck;
 #[cfg(any(target_os = "linux", test))]

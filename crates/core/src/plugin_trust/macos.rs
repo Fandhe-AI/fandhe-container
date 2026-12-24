@@ -32,8 +32,8 @@
 //!   実体の親を `/` から同一基準で検証して、検証済み親の下の dev/ino が保持 fd と一致することを確かめる
 
 use super::*;
+use crate::sys::SysError;
 use crate::sys::plugin_fs::{self, ELOOP, ENOENT, ENOTDIR, EntryKind};
-use crate::sys::{self, SysError};
 use std::ffi::CString;
 use std::fs::Metadata;
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -46,6 +46,8 @@ use std::path::Component;
 pub struct VerifiedPluginDir {
     fd: OwnedFd,
     path: PathBuf,
+    /// 許す所有者。ファイルと symlink 実体の祖先の検証へ引き継ぐ。
+    owners: TrustedOwners,
     /// 試験用変種の信頼起点。symlink 実体の祖先検証へ引き継ぐ（本番ビルドには存在しない）。
     #[cfg(test)]
     anchor: Option<PathBuf>,
@@ -140,7 +142,15 @@ fn check_dir_fd(fd: &OwnedFd, shown: &Path, runner_uid: u32) -> Result<(), Plugi
 /// 祖先の symlink（`/tmp`・`/var` 等）は `NotDirectory` で拒否され、祖先の所有者・モード・ACL が
 /// 不正なら拒否する（PLUG-11）。`.`・`..` を含むパスは `InvalidPath`。
 pub fn verify_plugin_dir(dir: &Path) -> Result<VerifiedPluginDir, PluginTrustError> {
-    walk_verify(dir, None)
+    verify_plugin_dir_owned_by(dir, TrustedOwners::RootOrEffectiveUser)
+}
+
+/// 許す所有者を指定する [`verify_plugin_dir`]。返る値の `verify_file` も同じ範囲で判定する。
+pub(crate) fn verify_plugin_dir_owned_by(
+    dir: &Path,
+    owners: TrustedOwners,
+) -> Result<VerifiedPluginDir, PluginTrustError> {
+    walk_verify(dir, owners, None)
 }
 
 /// [`verify_plugin_dir`] の試験用変種。`anchor` までの要素は symlink 拒否つきで辿るが所有者・
@@ -149,6 +159,7 @@ pub fn verify_plugin_dir(dir: &Path) -> Result<VerifiedPluginDir, PluginTrustErr
 pub(super) fn verify_plugin_dir_below(
     anchor: &Path,
     dir: &Path,
+    owners: TrustedOwners,
 ) -> Result<VerifiedPluginDir, PluginTrustError> {
     if !dir.starts_with(anchor) {
         return Err(PluginTrustError::new(
@@ -157,10 +168,14 @@ pub(super) fn verify_plugin_dir_below(
             dir,
         ));
     }
-    walk_verify(dir, Some(anchor))
+    walk_verify(dir, owners, Some(anchor))
 }
 
-fn walk_verify(dir: &Path, anchor: Option<&Path>) -> Result<VerifiedPluginDir, PluginTrustError> {
+fn walk_verify(
+    dir: &Path,
+    owners: TrustedOwners,
+    anchor: Option<&Path>,
+) -> Result<VerifiedPluginDir, PluginTrustError> {
     let err = |k| PluginTrustError::new(k, TrustTarget::Directory, dir);
     if !dir.is_absolute() {
         return Err(err(PluginTrustErrorKind::InvalidPath));
@@ -174,7 +189,7 @@ fn walk_verify(dir: &Path, anchor: Option<&Path>) -> Result<VerifiedPluginDir, P
     {
         return Err(err(PluginTrustErrorKind::InvalidPath));
     }
-    let runner_uid = sys::effective_uid();
+    let runner_uid = owners.runner_uid();
     let mut shown = PathBuf::new();
     let mut cur: Option<OwnedFd> = None;
     for comp in dir.components() {
@@ -208,6 +223,7 @@ fn walk_verify(dir: &Path, anchor: Option<&Path>) -> Result<VerifiedPluginDir, P
     Ok(VerifiedPluginDir {
         fd,
         path: dir.to_path_buf(),
+        owners,
         #[cfg(test)]
         anchor: anchor.map(Path::to_path_buf),
     })
@@ -243,7 +259,7 @@ impl VerifiedPluginDir {
         if (md.dev(), md.ino()) != (pre.dev(), pre.ino()) {
             return Err(err(PluginTrustErrorKind::Io));
         }
-        check_owner_and_mode(md.uid(), md.mode(), sys::effective_uid()).map_err(err)?;
+        check_owner_and_mode(md.uid(), md.mode(), self.owners.runner_uid()).map_err(err)?;
         check_acl(&rfd).map_err(err)?;
         Ok(VerifiedPluginFile {
             file: File::from(rfd),
@@ -280,7 +296,7 @@ impl VerifiedPluginDir {
             return Err(err(PluginTrustErrorKind::Io));
         }
         // (2) 判定は実体 inode に対して行う（symlink 自体の属性は使わない）。
-        check_owner_and_mode(md.uid(), md.mode(), sys::effective_uid()).map_err(err)?;
+        check_owner_and_mode(md.uid(), md.mode(), self.owners.runner_uid()).map_err(err)?;
         check_acl(&rfd).map_err(err)?;
         // (3) 実体の正規パスを保持 fd の `F_GETPATH` で得る。
         let resolved =
@@ -296,7 +312,7 @@ impl VerifiedPluginDir {
         let anchor = self.anchor.as_deref();
         #[cfg(not(test))]
         let anchor: Option<&Path> = None;
-        let real_dir = walk_verify(real_parent, anchor)?;
+        let real_dir = walk_verify(real_parent, self.owners, anchor)?;
         // (5) 検証済み親の下の実体が保持 fd と同一 inode であることを確かめる（保持 fd が検証済みの
         // 祖先連鎖の下にある証明）。open せず `fstatat` だけで照合する（この位置でもデバイスを開かない）。
         let real_c = CString::new(real_name.as_bytes())

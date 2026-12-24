@@ -11,7 +11,8 @@ use std::path::PathBuf;
 
 use super::imp::verify_plugin_dir_below;
 use super::{
-    PluginTrustError, PluginTrustErrorKind, TrustTarget, VerifiedPluginDir, verify_plugin_dir,
+    PluginTrustError, PluginTrustErrorKind, TrustTarget, TrustedOwners, VerifiedPluginDir,
+    verify_plugin_dir, verify_plugin_dir_owned_by,
 };
 
 /// テスト用の一意な一時ディレクトリ（終了時に削除）。
@@ -74,7 +75,7 @@ impl Drop for Tmp {
 
 /// 試験用: anchor より下だけを検証する。
 fn verify_dir(dir: &std::path::Path) -> Result<VerifiedPluginDir, PluginTrustError> {
-    verify_plugin_dir_below(&anchor(), dir)
+    verify_plugin_dir_below(&anchor(), dir, TrustedOwners::RootOrEffectiveUser)
 }
 
 use crate::plugin_discovery::{PluginDirKind, PluginSearchDir, discover_candidates};
@@ -112,6 +113,46 @@ fn plug11_task122_1_accepts_and_hands_over_same_fd() {
     let mut s = String::new();
     v.file().read_to_string(&mut s).unwrap();
     assert_eq!(s, "payload");
+}
+
+/// PLUG-11・SEC-1・#4725: `RootOnly` は、root 所有の実体と祖先を通し、実効 UID の利用者が持つ探索先・ファイル・
+/// symlink の実体を拒否する（`anchor` 自身は所有者を見ないので、ファイルの段の拒否だけを取り出せる）。
+#[test]
+fn plug11_4725_root_only_rejects_files_owned_by_the_runner() {
+    let dir = verify_plugin_dir_owned_by(Path::new("/usr/bin"), TrustedOwners::RootOnly)
+        .expect("/usr/bin is owned by root");
+    assert_eq!(
+        dir.verify_file(OsStr::new("env")).expect("env").owner_uid(),
+        0
+    );
+
+    let tmp = setup("rootonly", 0o755, 0o755);
+    let link = tmp.0.join("links");
+    fs::create_dir(&link).expect("mkdir");
+    symlink(tmp.0.join(NAME), link.join(NAME)).expect("symlink");
+    let owner = fs::metadata(&tmp.0).expect("metadata").uid();
+    assert_ne!(
+        owner, 0,
+        "PRECONDITION FAILED: run this test as a non-root user"
+    );
+    for (anchor, dir, target) in [
+        (anchor(), &tmp.0, TrustTarget::Directory),
+        (tmp.0.clone(), &tmp.0, TrustTarget::File),
+        (link.clone(), &link, TrustTarget::File),
+    ] {
+        let check = |owners| {
+            verify_plugin_dir_below(&anchor, dir, owners)
+                .and_then(|d| d.verify_file(OsStr::new(NAME)))
+                .map(|v| v.owner_uid())
+                .map_err(|e| (e.kind(), e.target()))
+        };
+        assert_eq!(
+            check(TrustedOwners::RootOnly),
+            Err((PluginTrustErrorKind::UntrustedOwner, target)),
+            "{}",
+            dir.display()
+        );
+    }
 }
 
 #[test]

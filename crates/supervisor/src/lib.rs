@@ -22,6 +22,7 @@
 //!   TASK-169.4.2 secrets / configs・TASK-169.5.1 label・TASK-169.5.2 同時指定の結合テスト。結線の範囲は同モジュールの doc）。
 //! - 入口と特権: [`start_entry`]・[`start_contract`]・`id_model`（TASK-157 追補。CORE-6・SEC-5。実機確認は #1621）、
 //!   [`privilege`]（TASK-171.1.2・TASK-171.1.3）、[`launcher`]（TASK-171 追補。hash / 署名照合は v0.1 ではしない決定〔#2661〕。実機検証〔#538・#539〕は未実施）。
+//! - [`net_plugin_launch`]（plugin-net の起動前の検証。#4725。PLUG-11・SUP-14。起動の結線は未実装〔#3074〕）。
 //! - [`control`]（TASK-157 追補・TASK-63.3 の kind 9。SUP-4・REPAIR-2・SEC-1）・`attach_io`（TASK-63.3。CRI-6・SUP-3）・
 //!   `user_scope`（CORE-3・CORE-4）・`vm_keeper`（TASK-191。plugin-macos を常駐させ VM の喪失を検出する。CLI は macOS の start・kill を中継する〔#2281〕。MAC-4・PLUG-12）。
 
@@ -77,6 +78,7 @@ pub mod log_pipeline;
 pub mod logs;
 mod monitor_wait;
 pub mod net_error;
+pub mod net_plugin_launch;
 pub mod netns_dial;
 #[cfg(target_os = "linux")]
 pub mod netns_holder;

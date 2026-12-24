@@ -31,7 +31,7 @@ use crate::traits::{ErrorCode, TraitError};
 
 use super::{
     AllowedHashesParseErrorKind, AllowedPluginHashes, MAX_ALLOWLIST_BYTES, PluginTrustError,
-    PluginTrustErrorKind, VerifiedPluginFile, verify_plugin_dir,
+    PluginTrustErrorKind, TrustedOwners, VerifiedPluginFile, verify_plugin_dir_owned_by,
 };
 
 /// 一覧 1 つの読み込み結果（「無い」だけが空の一覧になる。(5)）。
@@ -246,10 +246,19 @@ pub fn load_allowlist(
     at: &PluginAllowlistPath,
     recorder: &OpRecorder,
 ) -> Result<LoadedAllowlist, AllowlistLoadError> {
+    load_allowlist_owned_by(at, TrustedOwners::RootOrEffectiveUser, recorder)
+}
+
+/// 許す所有者を指定する [`load_allowlist`]。分類と記録は同じ。
+pub(crate) fn load_allowlist_owned_by(
+    at: &PluginAllowlistPath,
+    owners: TrustedOwners,
+    recorder: &OpRecorder,
+) -> Result<LoadedAllowlist, AllowlistLoadError> {
     // 操作名は固定の定数で検証は失敗しない。記録の失敗（種類数の上限など）は読み込みの結果を変えない。
     let result = match OpName::new(LOAD_OP_NAME) {
-        Ok(name) => recorder.record_op(&name, || load_unrecorded(at)),
-        Err(_) => load_unrecorded(at),
+        Ok(name) => recorder.record_op(&name, || load_unrecorded(at, owners)),
+        Err(_) => load_unrecorded(at, owners),
     };
     if matches!(result, Ok(LoadedAllowlist::Missing))
         && let Ok(name) = OpName::new(LOAD_MISSING_OP_NAME)
@@ -260,8 +269,11 @@ pub fn load_allowlist(
 }
 
 /// [`load_allowlist`] の計測なしの本体。
-fn load_unrecorded(at: &PluginAllowlistPath) -> Result<LoadedAllowlist, AllowlistLoadError> {
-    match verify_plugin_dir(at.dir()).and_then(|d| d.verify_file(at.file_name())) {
+fn load_unrecorded(
+    at: &PluginAllowlistPath,
+    owners: TrustedOwners,
+) -> Result<LoadedAllowlist, AllowlistLoadError> {
+    match verify_plugin_dir_owned_by(at.dir(), owners).and_then(|d| d.verify_file(at.file_name())) {
         Ok(v) => AllowedPluginHashes::from_verified(v).map(LoadedAllowlist::Present),
         Err(e) if e.kind() == PluginTrustErrorKind::NotFound => Ok(LoadedAllowlist::Missing),
         Err(e) => Err(AllowlistLoadError::untrusted(&e)),

@@ -50,7 +50,7 @@ use crate::traits::ErrorCode;
 
 use super::{
     HashVerifiedPluginFile, PluginTrustError, PluginTrustErrorKind, PluginVerificationMethod,
-    TrustTarget, verify_candidate,
+    TrustTarget, TrustedOwners, verify_candidate_owned_by,
 };
 
 impl PluginTrustErrorKind {
@@ -217,14 +217,25 @@ pub fn record_plugin_trust_rejection(
 
 /// 候補 1 件を所有者・モード・ハッシュの順に検証し、どの段の拒否も監査へ記録して返す（PLUG-11・SEC-4）。
 ///
-/// 検証自体は [`verify_candidate`] → [`PluginVerificationMethod::verify`]（方式の唯一の切替点。保持 fd 経由。
+/// 検証自体は [`super::verify_candidate`] → [`PluginVerificationMethod::verify`]（方式の唯一の切替点。保持 fd 経由。
 /// 緩めない）を通す。未実装方式（署名）の `VerificationMethodNotImplemented` 拒否も他の拒否と同様に監査へ記録する。
 pub fn verify_candidate_audited(
     candidate: &PluginCandidate,
     method: &PluginVerificationMethod,
     sink: &dyn AuditSink,
 ) -> Result<HashVerifiedPluginFile, AuditedRejection<PluginTrustError>> {
-    let file = verify_candidate(candidate).map_err(|e| record_plugin_trust_rejection(e, sink))?;
+    verify_candidate_audited_owned_by(candidate, TrustedOwners::RootOrEffectiveUser, method, sink)
+}
+
+/// 許す所有者を指定する [`verify_candidate_audited`]。
+pub(crate) fn verify_candidate_audited_owned_by(
+    candidate: &PluginCandidate,
+    owners: TrustedOwners,
+    method: &PluginVerificationMethod,
+    sink: &dyn AuditSink,
+) -> Result<HashVerifiedPluginFile, AuditedRejection<PluginTrustError>> {
+    let file = verify_candidate_owned_by(candidate, owners)
+        .map_err(|e| record_plugin_trust_rejection(e, sink))?;
     verify_method_audited(file, method, sink)
 }
 

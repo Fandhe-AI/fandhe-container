@@ -213,7 +213,7 @@ fandhe-container-plugin-cri --socket <PATH> \
 
 plugin は、自分のスコープの許可済みハッシュ一覧に sha256 が載っているときだけ起動する（設計は [plugin-hash-allowlist.md](../design/plugin-hash-allowlist.md)、2026-11-13 に #2231 で承認）。
 
-> 現状（REPAIR-3）: Linux の CLI は plugin を起動しないため、一覧を読まない。一覧の読み込みと照合は core に実装済み（#4670・#4671）で、Linux で一覧を使う最初の経路は supervisor による `fandhe-container-plugin-net` の起動である。その bin は create_network・delete_network・attach・detach の受け口まで実装してあり（#4723・#4724。引数 `--state-root=<絶対パス>` が必須）、起動前の検証と一覧の照合（#4725）は未実装。下の手順は、それらが入ったときに使う一覧の作り方である。
+> 現状（REPAIR-3）: Linux の CLI は plugin を起動しないため、一覧を読まない。一覧の読み込みと照合は core に実装済み（#4670・#4671）で、Linux で一覧を使う最初の経路は supervisor による `fandhe-container-plugin-net` の起動である。その bin は create_network・delete_network・attach・detach の受け口まで実装してあり（#4723・#4724。引数 `--state-root=<絶対パス>` が必須）、起動前の検証と一覧の照合も supervisor に実装済み（#4725）だが、起動の結線（#3074）は未実装。下の手順は、結線が入ったときに使う一覧の作り方である。
 
 - 置き場所（固定。フラグ・環境変数・`--root` で変える経路は無い）:
   - system: `/usr/libexec/fandhe-container/plugins/allowed-sha256sums`
@@ -221,11 +221,15 @@ plugin は、自分のスコープの許可済みハッシュ一覧に sha256 �
 - 照合はスコープごと: system の plugin は system の一覧、user の plugin は user の一覧だけで照合する。`PATH` 探索で見つかった候補は登録の前に除く
 - 形式: `sha256sum` の出力の行。ラベル（ファイル名）部分は照合に使わない
 - 一覧ファイルも plugin と同じ所有者・モード・祖先の検査を受ける
-- 載せる対象は、そのスコープに置く plugin の bin（`fandhe-container-plugin-net` を含む。#3207 の D13-1 (A)）
+- 載せる対象は、そのスコープに置く plugin の bin
+- `fandhe-container-plugin-net` は system だけに置く（#4725。理由は [privilege-separation.md](../design/privilege-separation.md) 7 章）。特権を引き継いで動くため、supervisor は user の置き場を見ない
+- `fandhe-container-plugin-net` の bin・一覧・それぞれの祖先のディレクトリ（bin や一覧が symlink なら、実体とその祖先も）は、すべて root 所有にする。利用者の所有が 1 つでもあれば supervisor は拒否する。`cp -a` は元の所有者を残すので、`install -o root -g root` で置く
 
 system スコープの例（root が要る。fandhe-container は実行しない）:
 
 ```bash
+sudo install -d -o root -g root -m 0755 /usr/libexec/fandhe-container/plugins
+sudo install -o root -g root -m 0755 fandhe-container-plugin-net /usr/libexec/fandhe-container/plugins/
 sha256sum /usr/libexec/fandhe-container/plugins/fandhe-container-plugin-net \
   | sudo tee -a /usr/libexec/fandhe-container/plugins/allowed-sha256sums
 ```
@@ -233,7 +237,7 @@ sha256sum /usr/libexec/fandhe-container/plugins/fandhe-container-plugin-net \
 user スコープの例（`XDG_DATA_HOME` を使わない場合）:
 
 ```bash
-sha256sum ~/.local/share/fandhe-container/plugins/fandhe-container-plugin-net \
+sha256sum ~/.local/share/fandhe-container/plugins/fandhe-container-plugin-<名前> \
   >> ~/.local/share/fandhe-container/plugins/allowed-sha256sums
 ```
 

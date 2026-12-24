@@ -112,7 +112,7 @@ fn strip_acl_recursive(path: &Path) {
 }
 
 fn verify_dir(dir: &Path) -> Result<VerifiedPluginDir, PluginTrustError> {
-    verify_plugin_dir_below(&anchor(), dir)
+    verify_plugin_dir_below(&anchor(), dir, super::TrustedOwners::RootOrEffectiveUser)
 }
 
 fn verify_file_in(dir: &Path, name: &str) -> Result<super::VerifiedPluginFile, PluginTrustError> {

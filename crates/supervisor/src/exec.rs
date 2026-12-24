@@ -1212,7 +1212,11 @@ pub fn run_command_with_pidfd_output(
 ///
 /// 渡す fd は呼び出しプロセスが持つ socket / pipe の子側で、読み手と書き手は呼び出しプロセスの外側にいる前提。
 /// 注意: stdin の相手側が socketpair の場合、コマンドが fd 0 へ書き戻したデータを相手側は解釈してはならない
-/// （本番の `ExecStreamLauncher`〔plugin-cri の `exec_launcher`。#3761〕が socket と pipe の端を渡す。stdin の stall 期限もそちらが持つ）。
+/// （本番の `ExecStreamLauncher`〔plugin-cri の `exec_launcher`。#3761〕が socketpair の端を渡す。stdin の stall 期限もそちらが持つ）。
+///
+/// コマンドが `/dev/stdout` をパスで開き直せるのは pipe のときだけ（SUP-6・SEC-5）。CLI の `exec` は mode 0666 の pipe を
+/// 渡すので root 以外でも開ける。CRI の exec と healthcheck は socketpair なので root でも `ENXIO` になり、所有者や mode では
+/// 直らない。直すには pipe に替える必要がある（socketpair を選んだ理由は `docs/design/cri-streaming-server.md`）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExecStdio<'a> {
     /// コマンドの fd 0。

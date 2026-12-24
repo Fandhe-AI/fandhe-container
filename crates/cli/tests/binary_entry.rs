@@ -1383,6 +1383,58 @@ fn sup6_cli1_2712_rerun_relays_the_standard_streams() {
     }
 }
 
+/// SUP-6・SEC-5・SEC-1（#5869）: スコープの内側へ渡す pipe は、どの uid でもパスで開き直せるよう 0666。利用者から渡された
+/// fd は、ファイルでも pipe でも所有者と mode が変わらない。
+#[cfg(target_os = "linux")]
+#[test]
+fn sup6_sec5_5869_only_the_relay_pipes_are_reopenable() {
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let t = ExecRerun::new("rr-reopen");
+    let path = t.dir.join("caller");
+    std::fs::write(&path, "").expect("caller file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open");
+    let (stdin, mut input) = std::io::pipe().expect("pipe");
+    let (mut errors, stderr) = std::io::pipe().expect("pipe");
+    input.write_all(b"in").expect("input");
+    drop(input);
+    let caller = [
+        std::fs::File::from(OwnedFd::from(stdin)),
+        file,
+        std::fs::File::from(OwnedFd::from(stderr)),
+    ];
+    let facts = || {
+        caller.each_ref().map(|f| {
+            let m = f.metadata().expect("metadata");
+            (m.ino(), m.uid(), m.gid(), m.mode())
+        })
+    };
+    let before = facts();
+    let [stdin, stdout, stderr] = caller.each_ref().map(|f| f.try_clone().expect("clone"));
+    let script = "start; stat -L -c '%a %F' /proc/$$/fd/0 /proc/$$/fd/1 /proc/$$/fd/2; \
+                  cat /proc/$$/fd/0; echo err > /proc/$$/fd/2; marker; exit 0";
+    let mut command = t.command(script, &["-i"]);
+    command.stdin(stdin).stdout(stdout).stderr(stderr);
+    let out = collect(command.spawn().expect("spawn"));
+    drop(command);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(facts(), before);
+    drop(caller);
+    let mut text = String::new();
+    errors.read_to_string(&mut text).expect("errors");
+    assert_eq!(text, "err\n");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("caller file"),
+        "666 fifo\n666 fifo\n666 fifo\nin"
+    );
+}
+
 /// SUP-6・CLI-1（#2712）: 標準出力の読み手が先に閉じたら（`exec ... | head -1`）、コマンドの書き込みも失敗して終わる。
 /// 終了コードはコマンドのもので、エラー行は出ない。
 #[cfg(target_os = "linux")]

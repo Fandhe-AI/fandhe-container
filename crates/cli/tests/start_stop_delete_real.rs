@@ -232,6 +232,7 @@ mod linux {
     }
 
     /// `exec` で起動される役。標準入力を EOF まで読み、cwd と合わせて stdout と stderr へ分けて返して終了コード 7 で終わる（#2712）。
+    /// 末尾の `reopened` は、継承した fd ではなく `/dev/stdout`・`/dev/stderr` をパスで開き直して書く（#5869）。
     pub fn exec_echo() -> ! {
         let mut input = String::new();
         let read = std::io::stdin().read_to_string(&mut input);
@@ -239,6 +240,15 @@ mod linux {
         print!("out[{input}] cwd[{}]", cwd.display());
         eprint!("err[{}]", read.is_ok());
         let _ = std::io::stdout().flush();
+        for path in ["/dev/stdout", "/dev/stderr"] {
+            let reopened = fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(b" reopened"));
+            if let Err(e) = reopened {
+                eprint!(" {path}: {e}");
+            }
+        }
         std::process::exit(7);
     }
 
@@ -246,22 +256,33 @@ mod linux {
     /// 届くことを照合する（SUP-6・CLI-1・#2712）。cwd は既定が `process.cwd`（`/tmp`）で、`--cwd` が優先される（OCI-1）。
     /// 不在の `--cwd` は 3、symlink は 2、ID 写像の外の `--user` は 2 で拒否し、コマンドは起動しない（ERR-2・SEC-5）。写像の広さは
     /// 環境で違うので、`--user` はどの写像にも無い `u32::MAX` で確かめる（受理した後の資格情報は `exec_subordinate_e2e` が照合する）。
-    fn check_exec(cli: &Path, root_s: &str, id_s: &str) -> Result<(), String> {
-        for (flag, want) in [
-            (&[][..], "out[] cwd[/tmp]"),
-            (&["-i"], "out[hello\n] cwd[/tmp]"),
-            (&["--cwd", "/"], "out[] cwd[/]"),
-            (&["--cwd", "/etc"], "out[] cwd[/etc]"),
-            (&["--user", "0:0"], "out[] cwd[/tmp]"),
-        ] {
+    /// root 以外での `/dev/stdout`・`/dev/stderr` の開き直し（SEC-5・#5869）は、写像が 1000 を含むときだけ照合する。含まなければ
+    /// `not applicable` の行を出し、CI はそれを禁止行にする。
+    fn check_exec(cli: &Path, root_s: &str, id_s: &str, pid: u32) -> Result<(), String> {
+        let mut cases = vec![
+            (&[][..], "out[] cwd[/tmp] reopened"),
+            (&["-i"], "out[hello\n] cwd[/tmp] reopened"),
+            (&["--cwd", "/"], "out[] cwd[/] reopened"),
+            (&["--cwd", "/etc"], "out[] cwd[/etc] reopened"),
+            (&["--user", "0:0"], "out[] cwd[/tmp] reopened"),
+        ];
+        if maps_id(pid, "uid_map", 1000)? && maps_id(pid, "gid_map", 1000)? {
+            cases.push((&["--user", "1000"], "out[] cwd[/tmp] reopened"));
+            cases.push((&["--user", "1000:1000"], "out[] cwd[/tmp] reopened"));
+        } else {
+            println!(
+                "start_stop_delete_real: exec as a non-root user not applicable (id 1000 is not mapped)"
+            );
+        }
+        for (flag, want) in cases {
             let mut args = vec!["--root", root_s, "exec"];
             args.extend(flag);
             args.extend([id_s, "/probe", "--container-exec-echo"]);
             let out = run_cli_with(cli, &args, b"hello\n", START_TIMEOUT)?;
-            if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "err[true]")
-            {
+            let want_err = "err[true] reopened";
+            if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, want_err) {
                 return Err(format!(
-                    "exec {flag:?}: want exit 7 stdout {want:?} stderr \"err[true]\", got exit {:?} stdout {:?} stderr {:?}",
+                    "exec {flag:?}: want exit 7 stdout {want:?} stderr {want_err:?}, got exit {:?} stdout {:?} stderr {:?}",
                     out.code, out.stdout, out.stderr
                 ));
             }
@@ -308,6 +329,21 @@ mod linux {
             ));
         }
         Ok(())
+    }
+
+    /// `/proc/<pid>/<file>`（`uid_map`・`gid_map`）が user namespace 内の `id` を含むか。
+    fn maps_id(pid: u32, file: &str, id: u32) -> Result<bool, String> {
+        let path = format!("/proc/{pid}/{file}");
+        let text = fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
+        Ok(text.lines().any(|line| {
+            let mut columns = line.split_whitespace().map(str::parse::<u32>);
+            match (columns.next(), columns.nth(1)) {
+                (Some(Ok(first)), Some(Ok(count))) => {
+                    id.checked_sub(first).is_some_and(|offset| offset < count)
+                }
+                _ => false,
+            }
+        }))
     }
 
     /// rootfs の中の `/tmp` を指す symlink（`exec --cwd` の拒否の照合用。#2712）。
@@ -1021,7 +1057,7 @@ mod linux {
             ));
         }
         // 5b. exec の標準入出力・cwd・user（OCI-1・SUP-6・CLI-1・#2712）
-        check_exec(&cli, &root_s, &id_s)?;
+        check_exec(&cli, &root_s, &id_s, pid)?;
         let container_log = root.join("@container-logs").join(format!("{id_s}.log"));
         let supervisor_log = root.join("@supervisor-logs").join(format!("{id_s}.log"));
         expect(

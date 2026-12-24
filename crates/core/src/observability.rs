@@ -56,6 +56,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::Write;
+use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -125,10 +126,10 @@ impl fmt::Display for OpName {
     }
 }
 
-impl TryFrom<&str> for OpName {
-    type Error = TraitError;
+impl FromStr for OpName {
+    type Err = TraitError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::new(value)
     }
 }
@@ -831,6 +832,7 @@ mod tests {
     fn repair4_op_name_accepts_valid() {
         assert_eq!(OpName::new("create").unwrap().as_str(), "create");
         assert_eq!(OpName::new("a.b_c-1").unwrap().to_string(), "a.b_c-1");
+        assert_eq!("create".parse::<OpName>().unwrap().as_str(), "create");
         assert!(OpName::new("a".repeat(OP_NAME_MAX_LEN)).is_ok());
     }
 
@@ -845,6 +847,7 @@ mod tests {
             "\n".to_string(),
         ];
         for c in cases {
+            assert_eq!(code(c.parse::<OpName>()), ErrorCode::InvalidArgument);
             assert_eq!(code(OpName::new(c)), ErrorCode::InvalidArgument);
         }
     }

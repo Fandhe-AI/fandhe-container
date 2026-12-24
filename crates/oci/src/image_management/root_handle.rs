@@ -461,39 +461,6 @@ mod imp {
         }
     }
 
-    /// 試験用: 指定した相対名（`@lock`・`blobs/sha256` 等）の `openat2` を `EXDEV` で失敗させる。
-    ///
-    /// root 配下の別マウント（bind mount・別ボリューム）が `RESOLVE_NO_XDEV` で拒否される状況を、
-    /// 実マウントなしで決定的に再現する（実マウントでの確認は `tests/image_store_xdev.rs`。#2701）。
-    #[cfg(test)]
-    pub(crate) mod test_hook {
-        use std::cell::RefCell;
-        use std::ffi::CStr;
-
-        thread_local! {
-            static XDEV: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-        }
-
-        /// 解除用ガード（drop で全解除）。
-        pub(crate) struct XdevGuard;
-
-        impl Drop for XdevGuard {
-            fn drop(&mut self) {
-                XDEV.with(|x| x.borrow_mut().clear());
-            }
-        }
-
-        /// 以降このスレッドで、`names` の相対名の解決を `EXDEV` にする。
-        pub(crate) fn fail_xdev(names: &[&str]) -> XdevGuard {
-            XDEV.with(|x| *x.borrow_mut() = names.iter().map(|n| (*n).to_owned()).collect());
-            XdevGuard
-        }
-
-        pub(super) fn is_xdev(rel: &CStr) -> bool {
-            XDEV.with(|x| x.borrow().iter().any(|n| n.as_bytes() == rel.to_bytes()))
-        }
-    }
-
     impl RootHandle {
         /// `blobs/sha256` を開く。無ければ 0700 で作る（`blobs` → `sha256` の順。すべて root の fd 起点）。
         ///
@@ -805,6 +772,39 @@ mod imp {
                     return Some(Err(e));
                 }
             }
+        }
+    }
+
+    /// 試験用: 指定した相対名（`@lock`・`blobs/sha256` 等）の `openat2` を `EXDEV` で失敗させる。
+    ///
+    /// root 配下の別マウント（bind mount・別ボリューム）が `RESOLVE_NO_XDEV` で拒否される状況を、
+    /// 実マウントなしで決定的に再現する（実マウントでの確認は `tests/image_store_xdev.rs`。#2701）。
+    #[cfg(test)]
+    pub(crate) mod test_hook {
+        use std::cell::RefCell;
+        use std::ffi::CStr;
+
+        thread_local! {
+            static XDEV: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        /// 解除用ガード（drop で全解除）。
+        pub(crate) struct XdevGuard;
+
+        impl Drop for XdevGuard {
+            fn drop(&mut self) {
+                XDEV.with(|x| x.borrow_mut().clear());
+            }
+        }
+
+        /// 以降このスレッドで、`names` の相対名の解決を `EXDEV` にする。
+        pub(crate) fn fail_xdev(names: &[&str]) -> XdevGuard {
+            XDEV.with(|x| *x.borrow_mut() = names.iter().map(|n| (*n).to_owned()).collect());
+            XdevGuard
+        }
+
+        pub(super) fn is_xdev(rel: &CStr) -> bool {
+            XDEV.with(|x| x.borrow().iter().any(|n| n.as_bytes() == rel.to_bytes()))
         }
     }
 }

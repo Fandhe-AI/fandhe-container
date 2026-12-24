@@ -44,6 +44,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::str::FromStr;
 
 mod container_ref_persist;
 pub use container_ref_persist::{
@@ -211,9 +212,9 @@ impl ContainerRefId {
     }
 }
 
-impl TryFrom<&str> for ContainerRefId {
-    type Error = OciError;
-    fn try_from(s: &str) -> Result<Self, OciError> {
+impl FromStr for ContainerRefId {
+    type Err = OciError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::new(s)
     }
 }
@@ -242,9 +243,9 @@ impl PullId {
     }
 }
 
-impl TryFrom<&str> for PullId {
-    type Error = OciError;
-    fn try_from(s: &str) -> Result<Self, OciError> {
+impl FromStr for PullId {
+    type Err = OciError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::new(s)
     }
 }
@@ -1004,6 +1005,14 @@ mod tests {
     fn oci7_id_newtypes_reject_invalid_input() {
         for bad in ["", ".", "..", "a/b", "a\0b", "a b"] {
             assert_eq!(
+                code(bad.parse::<ContainerRefId>().unwrap_err()),
+                OciErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                code(bad.parse::<PullId>().unwrap_err()),
+                OciErrorCode::InvalidArgument
+            );
+            assert_eq!(
                 code(ContainerRefId::new(bad).unwrap_err()),
                 OciErrorCode::InvalidArgument
             );
@@ -1012,6 +1021,8 @@ mod tests {
                 OciErrorCode::InvalidArgument
             );
         }
+        assert_eq!("c-1".parse::<ContainerRefId>().unwrap(), cid("c-1"));
+        assert_eq!("p-1".parse::<PullId>().unwrap(), pid("p-1"));
         assert!(ContainerRefId::new(&"a".repeat(255)).is_ok());
         assert_eq!(
             code(ContainerRefId::new(&"a".repeat(256)).unwrap_err()),

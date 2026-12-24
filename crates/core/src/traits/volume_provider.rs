@@ -22,6 +22,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use super::types::{ContainerId, ErrorCode, TraitError};
 
@@ -144,10 +145,10 @@ impl fmt::Display for VolumeName {
     }
 }
 
-impl TryFrom<&str> for VolumeName {
-    type Error = TraitError;
+impl FromStr for VolumeName {
+    type Err = TraitError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::new(value)
     }
 }
@@ -247,10 +248,10 @@ impl fmt::Display for GuestPath {
     }
 }
 
-impl TryFrom<&str> for GuestPath {
-    type Error = TraitError;
+impl FromStr for GuestPath {
+    type Err = TraitError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::new(value)
     }
 }
@@ -893,6 +894,7 @@ mod tests {
             format!("/{}", "a".repeat(GUEST_PATH_MAX_LEN)),
         ];
         for case in cases {
+            assert!(case.parse::<GuestPath>().is_err());
             let err = GuestPath::new(case.clone()).expect_err("must be rejected");
             assert_eq!(
                 err.code().as_str(),
@@ -908,6 +910,7 @@ mod tests {
     #[test]
     fn cri7_guest_path_normalizes_trailing_and_repeated_slashes() {
         let base = GuestPath::new("/data").unwrap();
+        assert_eq!("/data/".parse::<GuestPath>().unwrap(), base);
         let trailing_slash = GuestPath::new("/data/").unwrap();
         let repeated_slash = GuestPath::new("/data//").unwrap();
         let dot_segment = GuestPath::new("/./data").unwrap();
@@ -1340,10 +1343,10 @@ mod tests {
         contract::detach_twice_returns_not_found_on_second_call(&StubVolumeProvider::default());
     }
 
-    /// CRI-7: `VolumeName` の `TryFrom<&str>`/`TryFrom<String>` は `new` と同じ検証結果を返す。
+    /// CRI-7: `VolumeName` の `FromStr`/`TryFrom<String>` は `new` と同じ検証結果を返す。
     #[test]
     fn cri7_volume_name_try_from_matches_new() {
-        let name = VolumeName::try_from("abc").expect("valid name");
+        let name = "abc".parse::<VolumeName>().expect("valid name");
         assert_eq!(name.as_str(), "abc");
 
         let err = VolumeName::try_from("a/b".to_string()).expect_err("must be rejected");

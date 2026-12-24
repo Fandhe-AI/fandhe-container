@@ -91,7 +91,7 @@ pub fn net_error_to_trait(e: &NetError) -> TraitError {
 
 /// 取り残しの件数を載せたエラー（契約 6・9 の fail-closed の表現。残存資源の詳細は入力値を含み得るため載せない）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn with_leftover(base: TraitError, leftover: usize) -> TraitError {
+pub(crate) fn with_leftover(base: TraitError, leftover: usize) -> TraitError {
     if leftover == 0 {
         return base;
     }
@@ -144,7 +144,7 @@ fn port_publish_from(
 }
 
 /// トレイトのネットワーク名を net の名前へ変換する（違反は `InvalidArgument`）。
-fn to_net_name(name: &NetworkName) -> Result<NetName, TraitError> {
+pub(crate) fn to_net_name(name: &NetworkName) -> Result<NetName, TraitError> {
     NetName::new(name.as_str()).map_err(|e| net_error_to_trait(&e))
 }
 
@@ -163,7 +163,7 @@ fn derive_netns_name(container: &ContainerId) -> Result<NetnsName, TraitError> {
 }
 
 /// サブネットから gateway（ネットワークアドレス + 1、prefix 長は同じ）を導出する。IPv4 の `/1`〜`/30` のみ。
-fn gateway_for(subnet: IpCidr) -> Result<IpPrefix, TraitError> {
+pub(crate) fn gateway_for(subnet: IpCidr) -> Result<IpPrefix, TraitError> {
     let IpAddr::V4(network) = subnet.network_address() else {
         return Err(TraitError::new(
             ErrorCode::InvalidArgument,

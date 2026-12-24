@@ -1494,7 +1494,8 @@ fn repair4_4379_expiry_emits_event_line() {
     );
 }
 
-/// CRI-5・REPAIR-4・SUP-6（#5875）: 起動しなかった exec だけが段の行を 1 件出す。終了コードは変わらない。
+/// CRI-5・REPAIR-4・SUP-6（#5875・#5879）: 起動しなかった exec だけが段の行を 1 件出す。終了コードは変わらず、
+/// 子が 0 で終わったときだけ 125 になる。
 #[test]
 fn cri5_repair4_5875_not_started_emits_the_step_line() {
     let not_started = StreamExecOutcome::NotStarted {
@@ -1503,9 +1504,17 @@ fn cri5_repair4_5875_not_started_emits_the_step_line() {
         code: ErrorCode::NotFound,
     };
     let line = r#"{"event":"cri_exec_not_started","stage":"open_entrypoint","code":"NOT_FOUND","message":"the exec child could not open the entrypoint"}"#;
-    for (outcome, want) in [
-        (not_started, vec![line.to_string()]),
-        (StreamExecOutcome::Exited(127), Vec::new()),
+    let silent = StreamExecOutcome::NotStarted {
+        exit: ChildStatus::Exited(0),
+        step: None,
+        code: ErrorCode::Internal,
+    };
+    let silent_line = r#"{"event":"cri_exec_not_started","stage":"unknown","code":"INTERNAL","message":"the exec command did not start"}"#;
+    for (outcome, code, want) in [
+        (not_started, 127, vec![line.to_string()]),
+        (silent, 125, vec![silent_line.to_string()]),
+        (StreamExecOutcome::Exited(127), 127, Vec::new()),
+        (StreamExecOutcome::Exited(0), 0, Vec::new()),
     ] {
         let fx = Fixture::new("t5875");
         let (l, _) = fx.launcher(finishing(outcome), probe(0), ExecBudgets::default());
@@ -1517,7 +1526,7 @@ fn cri5_repair4_5875_not_started_emits_the_step_line() {
             .expect("launch");
         assert_eq!(
             p.wait_exit(WAIT, Duration::from_millis(10), &never_cancel),
-            Ok(Some(127))
+            Ok(Some(code))
         );
         assert_eq!(*lines.lock().unwrap(), want);
     }

@@ -240,7 +240,7 @@
 //!   行う（記録が済むまで rootless での通しは未確認）
 //! - コマンドの標準入出力の受け渡し。stdin・stdout・stderr の個別指定は実装済み（[`ExecStdio`]。#3757・SUP-6・CRI-6）で、
 //!   healthcheck の出力取得は stdout / stderr を結合した 1 本の fd へ付け替える形（[`run_command_with_pidfd_output`]。#2441）。
-//!   指定のない番号は `/dev/null`。pty（tty=true）は [`ExecLaunchIo::pty`] で対応（#4416。worker が再適用の後にコンテナの devpts から割り当て、親は応答者の刻みで master を非ブロッキングに受ける）。CLI の exec は pipe で渡す（端末は未対応）。cwd は `config.json` の `process.cwd` で、[`ExecRequest::with_cwd`] で上書きできる（#2712。CLI からの指定は未対応）。ユーザーは `config.json` の
+//!   指定のない番号は `/dev/null`。pty（tty=true）は [`ExecLaunchIo::pty`] で対応（#4416。worker が再適用の後にコンテナの devpts から割り当て、親は応答者の刻みで master を非ブロッキングに受ける）。CLI の exec は pipe で渡す（端末は未対応）。cwd は `config.json` の `process.cwd` で、[`ExecRequest::with_cwd`] で上書きできる（CLI は `--cwd`。#2712）。ユーザーは `config.json` の
 //!   `process.user`（非 root と `additionalGids` を含む）を対象の写像と照合して受ける（#2770）。exec 要求ごとの
 //!   ユーザーの上書き（CLI の `--user`・CRI の Exec。#2712・#680）は未対応
 //! - **コマンドの SIGSYS 終了の補助記録**（SEC-4・ESC-06・REPAIR-5・#2236）: コマンドが SIGSYS で終了した

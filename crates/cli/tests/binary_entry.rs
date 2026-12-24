@@ -486,6 +486,8 @@ fn cli1_exec_usage_errors() {
         &["exec", "--env", "KEY", "c1", "/bin/true"],
         &["exec", "--env-file"],
         &["exec", "-i", "--interactive", "c1", "/bin/true"],
+        &["exec", "--cwd"],
+        &["exec", "--cwd", "/a", "--cwd", "/b", "c1", "/bin/true"],
     ] {
         assert_failure(&run(a), 2, USAGE_JSON);
     }
@@ -1516,6 +1518,26 @@ fn sec1_sup6_2712_inner_cli_refuses_streams_that_are_not_pipes() {
     assert_eq!(out.status.code(), Some(5));
     let file = std::fs::read_to_string(t.dir.join("file")).expect("file");
     assert!(file.ends_with(refused), "{file}");
+}
+
+/// OCI-1・SUP-6・CLI-1（#2712）: `--cwd` の規則に反する値は、委譲スコープでの再実行より前に INVALID_ARGUMENT（2）。
+/// 絶対パスは再実行した内側の実行役（拒否を返す偽物）まで届く。
+#[cfg(target_os = "linux")]
+#[test]
+fn oci1_sup6_2712_cwd_is_validated_before_the_rerun() {
+    let t = ExecRerun::new("rr-cwd");
+    let inner = "FANDHE_CONTAINER_TEST_EXEC_REJECT=1 exec \"$@\"";
+    let invalid = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"exec stage validate: the exec cwd must be a normalized absolute path without .. components\"}\n";
+    for bad in ["", "srv", "/srv/../etc"] {
+        let out = t.run_with(inner, &["--cwd", bad]);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}");
+        assert!(out.stdout.is_empty(), "{bad:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), invalid, "{bad:?}");
+    }
+    let out = t.run_with(inner, &["--cwd", "/srv"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(6), "{stderr}");
+    assert!(stderr.ends_with(REJECTED_JSON), "{stderr}");
 }
 
 /// 自プロセスの上限を下げ、以後は子もスレッドも作れなくするシナリオの 1 行（#4929）。

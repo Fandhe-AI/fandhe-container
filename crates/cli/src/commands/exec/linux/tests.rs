@@ -583,6 +583,28 @@ fn sup6_build_request_validates_before_anything_else() {
     );
 }
 
+/// OCI-1・SUP-6・CLI-1・#2712: `--cwd` は要求へそのまま渡り、省略時は指定なし（`process.cwd` で動く）。規則に反する値は
+/// `--env-file` を読む前に InvalidArgument。
+#[test]
+fn oci1_sup6_2712_build_request_passes_cwd() {
+    let build = |a: &[&str]| {
+        let argv = a.iter().map(std::ffi::OsString::from).collect();
+        super::super::super::args::parse_exec(argv).expect("parse")
+    };
+    let plain = || ExecRequest::new("/bin/true", ["/bin/true"]).expect("request");
+    let got = build_request(&build(&["c1", "/bin/true"]), read_env_files_inline).expect("default");
+    assert!(got == plain(), "{got:?}");
+    let args = build(&["--cwd", "/srv/app", "c1", "/bin/true"]);
+    let got = build_request(&args, read_env_files_inline).expect("cwd");
+    let want = plain().with_cwd(Path::new("/srv/app")).expect("want");
+    assert!(got == want, "{got:?}");
+    for bad in ["", "srv", "/srv/../etc"] {
+        let args = build(&["--cwd", bad, "c1", "/bin/true"]);
+        let e = build_request(&args, |_| panic!("must not read")).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::InvalidArgument, "{bad:?}");
+    }
+}
+
 /// SEC-1・SUP-12・#4639: `--env-file` は指定順、`--env` は引数の位置に関わらず最後に重なる（後勝ち）。不正な行は行番号だけを出し、
 /// 内容を出さない。
 #[test]

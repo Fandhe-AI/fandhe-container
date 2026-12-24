@@ -1,409 +1,41 @@
-//! `NetsetupNetwork`（netsetup の操作単位への写像。TASK-114.4・#460・MS-4）と `pod_network` の振る舞い試験。
+//! `NetsetupNetwork`（netsetup の操作単位への写像。TASK-114.4・#460・MS-4）の振る舞い試験。
 //!
-//! カーネルを触らない fake の `NetsetupBackend` で、`NetworkPlugin` の契約 6〜9・12 の分岐と、
-//! PodSandbox 作成 → コンテナ作成 → PodSandbox 削除で net の操作が正しい順序で呼ばれることを
-//! 具体値で照合する（PLUG-1・CRI-2・CRI-7・NET-1〜NET-3）。3 OS の既定集合で動く（root 不要）。
+//! カーネルを触らない fake の `NetsetupBackend` で、`NetworkPlugin` の契約 6〜9・12 の分岐・公開と解除・回収記録・
+//! netns の事前作成と解放を具体値で照合する（PLUG-1・NET-1〜NET-4）。3 OS の既定集合で動く（root 不要）。
+//! plugin-cri の `pod_network` を通す試験は `crates/plugin-cri/tests/pod_network.rs` にある。
+
+#[path = "support/netsetup_fake.rs"]
+mod netsetup_fake;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU16;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use fandhe_container_core::traits::{
-    AttachRequest, ContainerId, CreateNetnsRequest, CreateNetworkRequest, DeleteNetworkRequest,
-    DetachRequest, ErrorCode, IpCidr, NetworkName, NetworkPlugin, Protocol, PublishPortRequest,
+    AttachRequest, CreateNetnsRequest, CreateNetworkRequest, DeleteNetworkRequest,
+    DeleteNetworkResponse, DetachRequest, ErrorCode, IpCidr, NetworkName, NetworkPlugin, Protocol,
     TraitError, UnpublishPortRequest,
 };
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{
     EndpointId, FailedAttachClaim, FailedCreateClaim, NetworkName as NetName, PortPublish,
 };
-use fandhe_container_plugin_cri::netsetup::{
-    AttachFailure, AttachOutcome, CreateFailure, DeleteFailure, DetachFailure, LoadReport,
-    MAX_NETWORKS, MSG_RECOVERED_NETWORK_UNTRACKED, NetsetupBackend, NetsetupContainer,
-    NetsetupNetwork, PublishFailure, RECLAIM_DIR, ReclaimStore, StoredClaim,
+use fandhe_container_plugin_net::netsetup::{
+    AttachFailure, AttachOutcome, CreateFailure, DeleteFailure, LoadReport, MAX_NETWORKS,
+    MSG_RECOVERED_NETWORK_UNTRACKED, NetsetupBackend, NetsetupNetwork, RECLAIM_DIR, ReclaimStore,
+    StoredClaim,
 };
-use fandhe_container_plugin_cri::pod_network;
+use netsetup_fake::{
+    DetachFail, Fake, FakeContainer, attached, cid, ip4, nname, plugin, publish_req,
+    set_up_container, set_up_pod, subnet,
+};
 
-#[derive(Debug)]
-struct FakeContainer(String);
-
-impl NetsetupContainer for FakeContainer {
-    fn endpoint_id(&self) -> &str {
-        &self.0
-    }
-}
-
-/// `Fake::detach` の次の呼び出しの結果（1 回で `None` に戻る）。
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum DetachFail {
-    #[default]
-    None,
-    /// 何も変えずに失敗し、ハンドルを返す。
-    Retry,
-    /// 取り残し 1 件と請求書つきで失敗する。
-    Leftover,
-    /// 取り残しも請求書も無いのに失敗する。
-    Silent,
-}
-
-#[derive(Default)]
-struct Script {
-    /// 次の `detach` の結果。
-    detach_fail: DetachFail,
-    calls: Vec<String>,
-    fail_create: bool,
-    /// create 失敗時に取り残す資源の件数。
-    create_leftover: usize,
-    /// encode_claim を永続化しない（None）にするか。
-    no_encode: bool,
-    /// 次の reclaim_failed_create を成功させるか。
-    reclaim_ok: bool,
-    /// create 失敗時に回収用の請求書を出さない（所有を証明できない取り残し）か。
-    no_claim: bool,
-    fail_attach: bool,
-    /// attach 失敗時に巻き戻しで取り残す資源の件数。
-    attach_leftover: usize,
-    /// attach 失敗時にバックエンドが準備済み netns を保持している印を立てるか。
-    attach_retained: bool,
-    /// attach の取り残しに回収用の請求書を付けるか（所有を証明できる取り残し）。
-    attach_claim: bool,
-    /// attach の請求書を永続化しない（None）にするか。
-    no_attach_encode: bool,
-    /// 次の reclaim_failed_attach を成功させるか。
-    reclaim_attach_ok: bool,
-    /// attach の請求書に quarantine（プロセス内の保持）が含まれる模型にするか。
-    attach_quarantine: bool,
-    /// 次の delete_network を失敗させ、渡されたハンドルを全部 retry に返す回数。
-    fail_delete: u32,
-    /// netns の事前作成・解放の呼び出し列（`calls` とは別に持ち、既存の期待列を変えない）。
-    netns_calls: Vec<String>,
-    /// create_netns を失敗させるか。
-    fail_create_netns: bool,
-    /// create_netns の失敗時に取り残す pin の件数。
-    create_netns_leftover: usize,
-    /// create_netns の失敗でバックエンドがハンドルを保持している印を立てるか。
-    create_netns_retained: bool,
-    /// 次の release_netns を失敗させる回数。
-    fail_release: u32,
-    /// このホストポートの publish_port を失敗させる（0 は失敗させない）。
-    fail_publish_port: u16,
-    /// 失敗させる publish_port の結果を不明（DNAT ルールが入った可能性）にするか。
-    publish_unknown: bool,
-    /// このホストポートの unpublish_port を失敗させる（0 は失敗させない）。
-    fail_unpublish_port: u16,
-    /// 失敗させる unpublish_port の結果を不明（ルールが残った可能性）にするか。
-    unpublish_unknown: bool,
-    /// `attach` が返すアドレス（`None` なら 10.89.0.2/24）。CRI-2・NET-3・#4384。
-    attach_address: Option<IpPrefix>,
-}
-
-#[derive(Clone, Default)]
-struct Fake(Arc<Mutex<Script>>);
-
-impl Fake {
-    fn calls(&self) -> Vec<String> {
-        self.0.lock().expect("lock").calls.clone()
-    }
-    fn netns_calls(&self) -> Vec<String> {
-        self.0.lock().expect("lock").netns_calls.clone()
-    }
-}
-
-impl NetsetupBackend for Fake {
-    type Network = String;
-    type Container = FakeContainer;
-    type FailedCreate = String;
-    /// (ネットワーク名, endpoint)。
-    type FailedAttach = (String, String);
-
-    fn create_network(
-        &self,
-        name: &NetName,
-        gateway: IpPrefix,
-    ) -> Result<String, CreateFailure<String>> {
-        let mut s = self.0.lock().expect("lock");
-        s.calls.push(format!(
-            "create_network {} {}/{}",
-            name.as_str(),
-            gateway.addr(),
-            gateway.prefix_len()
-        ));
-        if s.fail_create {
-            return Err(CreateFailure {
-                error: TraitError::new(ErrorCode::Internal, "create failed"),
-                leftover: s.create_leftover,
-                reclaim: (!s.no_claim).then(|| format!("claim-{}", name.as_str())),
-            });
-        }
-        Ok(name.as_str().to_owned())
-    }
-
-    fn encode_claim(&self, claim: &String) -> Option<String> {
-        let s = self.0.lock().expect("lock");
-        (!s.no_encode).then(|| format!("rec:{claim}"))
-    }
-
-    fn decode_claim(&self, name: &NetName, record: &str) -> Result<String, TraitError> {
-        let claim = record
-            .strip_prefix("rec:")
-            .filter(|c| *c == format!("claim-{}", name.as_str()))
-            .ok_or_else(|| TraitError::new(ErrorCode::InvalidArgument, "bad record"))?;
-        Ok(claim.to_owned())
-    }
-
-    fn reclaim_failed_create(&self, name: &NetName, claim: &String) -> Result<(), TraitError> {
-        let mut s = self.0.lock().expect("lock");
-        s.calls.push(format!("reclaim {} {claim}", name.as_str()));
-        if s.reclaim_ok {
-            Ok(())
-        } else {
-            Err(TraitError::new(ErrorCode::Internal, "reclaim failed"))
-        }
-    }
-
-    fn create_netns(
-        &self,
-        _network: &mut String,
-        endpoint: &EndpointId,
-    ) -> Result<(), AttachFailure> {
-        let mut s = self.0.lock().expect("lock");
-        s.netns_calls
-            .push(format!("create_netns {}", endpoint.as_str()));
-        if s.fail_create_netns {
-            return Err(AttachFailure {
-                error: TraitError::new(ErrorCode::Internal, "create_netns failed"),
-                leftover: s.create_netns_leftover,
-                netns_retained: s.create_netns_retained,
-                reclaim: None,
-            });
-        }
-        Ok(())
-    }
-
-    fn release_netns(&self, endpoint: &EndpointId) -> Result<(), TraitError> {
-        let mut s = self.0.lock().expect("lock");
-        s.netns_calls
-            .push(format!("release_netns {}", endpoint.as_str()));
-        if s.fail_release > 0 {
-            s.fail_release -= 1;
-            return Err(TraitError::new(ErrorCode::Internal, "release failed"));
-        }
-        Ok(())
-    }
-
-    fn encode_attach_claim(&self, claim: &(String, String)) -> Option<String> {
-        let s = self.0.lock().expect("lock");
-        (!s.no_attach_encode).then(|| format!("arec:{}:{}", claim.0, claim.1))
-    }
-
-    fn decode_attach_claim(
-        &self,
-        endpoint: &EndpointId,
-        record: &str,
-    ) -> Result<(NetName, (String, String)), TraitError> {
-        let bad = || TraitError::new(ErrorCode::InvalidArgument, "bad record");
-        let (net, ep) = record
-            .strip_prefix("arec:")
-            .and_then(|r| r.split_once(':'))
-            .filter(|(_, ep)| *ep == endpoint.as_str())
-            .ok_or_else(bad)?;
-        let name = NetName::new(net).map_err(|_| bad())?;
-        Ok((name, (net.to_owned(), ep.to_owned())))
-    }
-
-    fn attach_claim_quarantine_remainder(
-        &self,
-        claim: &(String, String),
-    ) -> Option<(String, String)> {
-        let s = self.0.lock().expect("lock");
-        s.attach_quarantine.then(|| claim.clone())
-    }
-
-    fn reclaim_failed_attach(&self, claim: &(String, String)) -> Result<(), TraitError> {
-        let mut s = self.0.lock().expect("lock");
-        s.calls
-            .push(format!("reclaim_attach {} {}", claim.0, claim.1));
-        if s.reclaim_attach_ok {
-            Ok(())
-        } else {
-            Err(TraitError::new(
-                ErrorCode::Internal,
-                "reclaim attach failed",
-            ))
-        }
-    }
-
-    fn attach(
-        &self,
-        network: &mut String,
-        endpoint: &EndpointId,
-    ) -> Result<AttachOutcome<FakeContainer>, AttachFailure<(String, String)>> {
-        let mut s = self.0.lock().expect("lock");
-        s.calls
-            .push(format!("attach {network} {}", endpoint.as_str()));
-        if s.fail_attach {
-            return Err(AttachFailure {
-                error: TraitError::new(ErrorCode::Internal, "attach failed"),
-                leftover: s.attach_leftover,
-                netns_retained: s.attach_retained,
-                reclaim: s
-                    .attach_claim
-                    .then(|| (network.clone(), endpoint.as_str().to_owned())),
-            });
-        }
-        Ok(AttachOutcome {
-            container: FakeContainer(endpoint.as_str().to_owned()),
-            address: s.attach_address.unwrap_or_else(|| {
-                IpPrefix::new(IpAddr::V4(Ipv4Addr::new(10, 89, 0, 2)), 24).expect("prefix")
-            }),
-        })
-    }
-
-    fn publish_port(
-        &self,
-        network: &mut String,
-        container: &FakeContainer,
-        publish: &PortPublish,
-    ) -> Result<(), PublishFailure> {
-        let mut s = self.0.lock().expect("lock");
-        s.calls.push(format!(
-            "publish_port {network} {} {}:{}->{}",
-            container.0,
-            publish.host_addr(),
-            publish.host_port(),
-            publish.container_port()
-        ));
-        if s.fail_publish_port == publish.host_port() {
-            return Err(PublishFailure {
-                error: TraitError::new(ErrorCode::Internal, "publish failed"),
-                rules_unknown: s.publish_unknown,
-            });
-        }
-        Ok(())
-    }
-
-    fn unpublish_port(
-        &self,
-        network: &mut String,
-        container: &FakeContainer,
-        publish: &PortPublish,
-    ) -> Result<(), PublishFailure> {
-        let mut s = self.0.lock().expect("lock");
-        s.calls.push(format!(
-            "unpublish_port {network} {} {}:{}->{}",
-            container.0,
-            publish.host_addr(),
-            publish.host_port(),
-            publish.container_port()
-        ));
-        if s.fail_unpublish_port == publish.host_port() {
-            return Err(PublishFailure {
-                error: TraitError::new(ErrorCode::Internal, "unpublish failed"),
-                rules_unknown: s.unpublish_unknown,
-            });
-        }
-        Ok(())
-    }
-
-    fn detach(
-        &self,
-        network: &mut String,
-        container: FakeContainer,
-    ) -> Result<(), DetachFailure<FakeContainer, (String, String)>> {
-        let mut s = self.0.lock().expect("lock");
-        s.calls.push(format!("detach {network} {}", container.0));
-        let mode = std::mem::take(&mut s.detach_fail);
-        let error = TraitError::new(ErrorCode::Internal, "detach failed");
-        match mode {
-            DetachFail::None => Ok(()),
-            DetachFail::Retry => Err(DetachFailure {
-                error,
-                leftover: 0,
-                retry: Some(container),
-                reclaim: None,
-            }),
-            DetachFail::Leftover => Err(DetachFailure {
-                error,
-                leftover: 1,
-                retry: None,
-                reclaim: Some((network.clone(), container.0)),
-            }),
-            DetachFail::Silent => Err(DetachFailure {
-                error,
-                leftover: 0,
-                retry: None,
-                reclaim: None,
-            }),
-        }
-    }
-
-    fn delete_network(
-        &self,
-        network: &mut String,
-        containers: Vec<FakeContainer>,
-    ) -> Result<(), DeleteFailure<FakeContainer>> {
-        let mut s = self.0.lock().expect("lock");
-        let mut ids: Vec<&str> = containers.iter().map(|c| c.0.as_str()).collect();
-        ids.sort_unstable();
-        s.calls
-            .push(format!("delete_network {network} [{}]", ids.join(",")));
-        if s.fail_delete > 0 {
-            s.fail_delete -= 1;
-            return Err(DeleteFailure {
-                error: TraitError::new(ErrorCode::Internal, "delete failed"),
-                retry: containers,
-            });
-        }
-        Ok(())
-    }
-}
-
-fn nname(s: &str) -> NetworkName {
-    NetworkName::new(s).expect("network name")
-}
-
-fn cid(s: &str) -> ContainerId {
-    ContainerId::new(s).expect("container id")
-}
-
-fn subnet() -> IpCidr {
-    IpCidr::new(IpAddr::V4(Ipv4Addr::new(10, 89, 0, 0)), 24).expect("subnet")
-}
-
-fn plugin() -> (NetsetupNetwork<Fake>, Fake) {
-    let fake = Fake::default();
-    (NetsetupNetwork::new(fake.clone()), fake)
-}
-
-/// 受け入れ条件 1〜3（CRI-7・NET-1〜NET-3）: Pod 作成 → コンテナ作成 → Pod 削除の呼び出し順と応答値。
-#[test]
-fn cri7_pod_lifecycle_calls_netsetup_in_order() {
-    let (net, fake) = plugin();
-    let st = pod_network::set_up_pod(&net, &nname("pod1"), subnet()).expect("set_up_pod");
-    assert_eq!(st.name().as_str(), "pod1");
-    assert_eq!(st.subnet(), subnet());
-
-    let resp = pod_network::set_up_container(&net, &nname("pod1"), &cid("c1")).expect("container");
-    assert_eq!(
-        resp.address(),
-        IpCidr::new(IpAddr::V4(Ipv4Addr::new(10, 89, 0, 2)), 24).expect("cidr")
-    );
-    assert_eq!(
-        resp.gateway(),
-        Some(IpAddr::V4(Ipv4Addr::new(10, 89, 0, 1)))
-    );
-
-    pod_network::tear_down_pod(&net, &nname("pod1")).expect("tear_down");
-    assert_eq!(
-        fake.calls(),
-        vec![
-            "create_network pod1 10.89.0.1/24",
-            "attach pod1 c1",
-            "delete_network pod1 [c1]",
-        ]
-    );
-    // 削除後は同名を作り直せる（記録が消えている）。
-    pod_network::set_up_pod(&net, &nname("pod1"), subnet()).expect("recreate");
+/// ネットワークを削除する。
+fn tear_down_pod(
+    net: &dyn NetworkPlugin,
+    name: &NetworkName,
+) -> Result<DeleteNetworkResponse, TraitError> {
+    net.delete_network(&DeleteNetworkRequest::new(name.clone()))
 }
 
 /// 契約 6: バックエンドの作成失敗は状態を変えず、再試行できる。
@@ -411,36 +43,24 @@ fn cri7_pod_lifecycle_calls_netsetup_in_order() {
 fn contract6_failed_create_keeps_no_state() {
     let (net, fake) = plugin();
     fake.0.lock().expect("lock").fail_create = true;
-    let e = pod_network::set_up_pod(&net, &nname("pod1"), subnet()).expect_err("fail");
+    let e = set_up_pod(&net, &nname("pod1"), subnet()).expect_err("fail");
     assert_eq!(e.code(), ErrorCode::Internal);
     fake.0.lock().expect("lock").fail_create = false;
-    pod_network::set_up_pod(&net, &nname("pod1"), subnet()).expect("retry");
-}
-
-/// 契約 6: attach 失敗後は記録を戻すので、同じコンテナの再試行が AlreadyExists で恒久失敗しない。
-#[test]
-fn contract6_failed_attach_allows_retry() {
-    let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("pod1"), subnet()).expect("pod");
-    fake.0.lock().expect("lock").fail_attach = true;
-    let e = pod_network::set_up_container(&net, &nname("pod1"), &cid("c1")).expect_err("fail");
-    assert_eq!(e.message(), "attach failed");
-    fake.0.lock().expect("lock").fail_attach = false;
-    pod_network::set_up_container(&net, &nname("pod1"), &cid("c1")).expect("retry");
+    set_up_pod(&net, &nname("pod1"), subnet()).expect("retry");
 }
 
 /// 契約 7: 同名ネットワーク・同一コンテナの netns の二重作成は AlreadyExists。
 #[test]
 fn contract7_duplicates_are_rejected() {
     let (net, _) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     assert_eq!(
-        pod_network::set_up_pod(&net, &nname("a"), subnet())
+        set_up_pod(&net, &nname("a"), subnet())
             .expect_err("dup")
             .code(),
         ErrorCode::AlreadyExists
     );
-    pod_network::set_up_pod(&net, &nname("b"), subnet()).expect("b");
+    set_up_pod(&net, &nname("b"), subnet()).expect("b");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c1")))
         .expect("netns");
     // 別ネットワークでも同じコンテナは AlreadyExists。
@@ -459,8 +79,8 @@ fn contract8_12_attach_precondition_order() {
         .attach(&AttachRequest::new(nname("a"), cid("c1")))
         .expect_err("no net");
     assert_eq!(e.code(), ErrorCode::NotFound);
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
-    pod_network::set_up_pod(&net, &nname("b"), subnet()).expect("b");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("b"), subnet()).expect("b");
     // netns 未登録。
     let e = net
         .attach(&AttachRequest::new(nname("a"), cid("c1")))
@@ -495,8 +115,8 @@ fn contract8_12_attach_precondition_order() {
 #[test]
 fn contract8_detach_behaviour() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
-    pod_network::set_up_pod(&net, &nname("b"), subnet()).expect("b");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("b"), subnet()).expect("b");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c1")))
         .expect("netns");
     assert_eq!(
@@ -514,8 +134,8 @@ fn contract8_detach_behaviour() {
         ErrorCode::NotFound
     );
     // attach 済みの detach は backend の単体の切り離しに届き（#3062）、成功すれば記録が外れる。
-    pod_network::set_up_container(&net, &nname("a"), &cid("c2")).expect("c2");
-    pod_network::set_up_container(&net, &nname("a"), &cid("c3")).expect("c3");
+    set_up_container(&net, &nname("a"), &cid("c2")).expect("c2");
+    set_up_container(&net, &nname("a"), &cid("c3")).expect("c3");
     net.detach(&DetachRequest::new(nname("a"), cid("c2")))
         .expect("detach attached");
     assert_eq!(
@@ -525,7 +145,7 @@ fn contract8_detach_behaviour() {
         ErrorCode::NotFound
     );
     // 削除時に渡されるのは兄弟の c3 だけ。
-    pod_network::tear_down_pod(&net, &nname("a")).expect("delete");
+    tear_down_pod(&net, &nname("a")).expect("delete");
     let calls = fake.calls();
     assert!(calls.contains(&"detach a c2".to_owned()), "{calls:?}");
     assert!(!calls.contains(&"detach a c3".to_owned()), "{calls:?}");
@@ -539,8 +159,8 @@ fn contract8_detach_behaviour() {
 #[test]
 fn net1_detach_attached_retry_keeps_record() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
-    pod_network::set_up_container(&net, &nname("a"), &cid("c1")).expect("c1");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_container(&net, &nname("a"), &cid("c1")).expect("c1");
     fake.0.lock().expect("lock").detach_fail = DetachFail::Retry;
     let e = net
         .detach(&DetachRequest::new(nname("a"), cid("c1")))
@@ -570,9 +190,9 @@ fn net1_detach_attached_leftover_is_reclaimed_by_next_detach() {
     let root = temp_state_root("detach-attached");
     let fake = Fake::default();
     let net = persistent(&root, &fake);
-    pod_network::set_up_pod(&net, &nname("n0"), subnet()).expect("pod");
-    pod_network::set_up_container(&net, &nname("n0"), &cid("c1")).expect("c1");
-    pod_network::set_up_container(&net, &nname("n0"), &cid("c2")).expect("c2");
+    set_up_pod(&net, &nname("n0"), subnet()).expect("pod");
+    set_up_container(&net, &nname("n0"), &cid("c1")).expect("c1");
+    set_up_container(&net, &nname("n0"), &cid("c2")).expect("c2");
     fake.0.lock().expect("lock").detach_fail = DetachFail::Leftover;
     let e = net
         .detach(&DetachRequest::new(nname("n0"), cid("c1")))
@@ -585,7 +205,7 @@ fn net1_detach_attached_leftover_is_reclaimed_by_next_detach() {
     );
     // 回収待ちのネットワークへの新しい attach は拒否される（attach の取り残しと同じ）。
     assert_eq!(
-        pod_network::set_up_container(&net, &nname("n0"), &cid("c9"))
+        set_up_container(&net, &nname("n0"), &cid("c9"))
             .expect_err("blocked")
             .code(),
         ErrorCode::FailedPrecondition
@@ -616,8 +236,8 @@ fn net1_detach_attached_leftover_is_reclaimed_by_next_detach() {
 #[test]
 fn net1_detach_attached_silent_failure_drops_record() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
-    pod_network::set_up_container(&net, &nname("a"), &cid("c1")).expect("c1");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_container(&net, &nname("a"), &cid("c1")).expect("c1");
     fake.0.lock().expect("lock").detach_fail = DetachFail::Silent;
     let e = net
         .detach(&DetachRequest::new(nname("a"), cid("c1")))
@@ -635,12 +255,12 @@ fn net1_detach_attached_silent_failure_drops_record() {
 #[test]
 fn contract9_failed_delete_is_retryable() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
-    pod_network::set_up_container(&net, &nname("a"), &cid("c1")).expect("c1");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_container(&net, &nname("a"), &cid("c1")).expect("c1");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c2")))
         .expect("c2 record only");
     fake.0.lock().expect("lock").fail_delete = 1;
-    let e = pod_network::tear_down_pod(&net, &nname("a")).expect_err("fail");
+    let e = tear_down_pod(&net, &nname("a")).expect_err("fail");
     assert_eq!(e.code(), ErrorCode::Internal);
     // 契約 9: 部分削除済みのネットワークへは、完了まで新規登録・接続を許さない。
     assert_eq!(
@@ -655,7 +275,7 @@ fn contract9_failed_delete_is_retryable() {
             .code(),
         ErrorCode::FailedPrecondition
     );
-    let resp = pod_network::tear_down_pod(&net, &nname("a")).expect("retry");
+    let resp = tear_down_pod(&net, &nname("a")).expect("retry");
     assert_eq!(
         resp,
         fandhe_container_core::traits::DeleteNetworkResponse::new()
@@ -666,40 +286,9 @@ fn contract9_failed_delete_is_retryable() {
         ["delete_network a [c1]", "delete_network a [c1]"]
     );
     assert_eq!(
-        pod_network::tear_down_pod(&net, &nname("a"))
-            .expect_err("gone")
-            .code(),
+        tear_down_pod(&net, &nname("a")).expect_err("gone").code(),
         ErrorCode::NotFound
     );
-}
-
-fn publish_req(
-    network: &str,
-    container: &str,
-    host_port: u16,
-    ip: Option<IpAddr>,
-) -> PublishPortRequest {
-    let req = PublishPortRequest::new(
-        nname(network),
-        cid(container),
-        NonZeroU16::new(host_port).expect("port"),
-        NonZeroU16::new(80).expect("port"),
-        Protocol::Tcp,
-    );
-    match ip {
-        Some(ip) => req.with_host_ip(ip),
-        None => req,
-    }
-}
-
-fn ip4() -> Option<IpAddr> {
-    Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
-}
-
-/// ネットワークを作り、コンテナを 1 件 attach 済みにする。
-fn attached(net: &NetsetupNetwork<Fake>, network: &str, container: &str) {
-    pod_network::set_up_pod(net, &nname(network), subnet()).expect("pod");
-    pod_network::set_up_container(net, &nname(network), &cid(container)).expect("container");
 }
 
 /// NET-4（#2676）: attach 済みコンテナの publish_port は host_ip つきの応答を返し、バックエンドへ具体値を渡す。
@@ -727,7 +316,7 @@ fn net4_publish_port_requires_attached_container_in_same_network() {
         .publish_port(&publish_req("a", "c1", 8080, ip4()))
         .expect_err("no network");
     assert_eq!(e.code(), ErrorCode::NotFound);
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("pod");
+    set_up_pod(&net, &nname("a"), subnet()).expect("pod");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c1")))
         .expect("netns");
     let e = net
@@ -826,6 +415,7 @@ fn net4_publish_port_unknown_result_keeps_the_listener_until_network_deleted() {
 /// publish_port・unpublish_port を実装しない（既定のままの）バックエンド。
 #[derive(Clone, Default)]
 struct NoPublish(Fake);
+
 impl NetsetupBackend for NoPublish {
     type Network = String;
     type Container = FakeContainer;
@@ -858,13 +448,14 @@ impl NetsetupBackend for NoPublish {
 #[test]
 fn repair3_backend_without_publish_support_is_unimplemented() {
     let net = NetsetupNetwork::new(NoPublish::default());
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("pod");
-    pod_network::set_up_container(&net, &nname("a"), &cid("c1")).expect("container");
+    set_up_pod(&net, &nname("a"), subnet()).expect("pod");
+    set_up_container(&net, &nname("a"), &cid("c1")).expect("container");
     let e = net
         .publish_port(&publish_req("a", "c1", 8080, ip4()))
         .expect_err("unimplemented");
     assert_eq!(e.code(), ErrorCode::Unimplemented);
 }
+
 /// 入力の検証: net の名前規則に合わない名前・IPv6・大文字の ID は InvalidArgument で、バックエンドを呼ばない。
 #[test]
 fn input_validation_precedes_backend() {
@@ -878,7 +469,7 @@ fn input_validation_precedes_backend() {
         .create_network(&CreateNetworkRequest::new(nname("v6"), v6))
         .expect_err("v6");
     assert_eq!(e.code(), ErrorCode::InvalidArgument);
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     let e = net
         .create_netns(&CreateNetnsRequest::new(nname("a"), cid("UPPER")))
         .expect_err("upper id");
@@ -891,9 +482,9 @@ fn input_validation_precedes_backend() {
 fn network_count_is_bounded() {
     let (net, _) = plugin();
     for i in 0..MAX_NETWORKS {
-        pod_network::set_up_pod(&net, &nname(&format!("n{i}")), subnet()).expect("create");
+        set_up_pod(&net, &nname(&format!("n{i}")), subnet()).expect("create");
     }
-    let e = pod_network::set_up_pod(&net, &nname("extra"), subnet()).expect_err("limit");
+    let e = set_up_pod(&net, &nname("extra"), subnet()).expect_err("limit");
     assert_eq!(e.code(), ErrorCode::FailedPrecondition);
 }
 
@@ -935,62 +526,6 @@ fn poisoned_lock_returns_internal() {
         .create_network(&CreateNetworkRequest::new(nname("b"), subnet()))
         .expect_err("poisoned");
     assert_eq!(e.code(), ErrorCode::Internal);
-}
-/// attach も巻き戻しの detach も失敗する NetworkPlugin（契約 6・9 の握りつぶし防止の照合用）。
-struct FailingRollback;
-
-impl NetworkPlugin for FailingRollback {
-    fn create_network(
-        &self,
-        _req: &CreateNetworkRequest,
-    ) -> Result<fandhe_container_core::traits::NetworkStatus, TraitError> {
-        Err(TraitError::new(ErrorCode::Internal, "unused"))
-    }
-    fn create_netns(
-        &self,
-        req: &CreateNetnsRequest,
-    ) -> Result<fandhe_container_core::traits::NetnsStatus, TraitError> {
-        let name = fandhe_container_core::traits::NetnsName::new("netns-x").expect("name");
-        Ok(fandhe_container_core::traits::NetnsStatus::new(
-            req.container().clone(),
-            name,
-        ))
-    }
-    fn attach(
-        &self,
-        _req: &AttachRequest,
-    ) -> Result<fandhe_container_core::traits::AttachResponse, TraitError> {
-        Err(TraitError::new(ErrorCode::Timeout, "attach timed out"))
-    }
-    fn publish_port(
-        &self,
-        _req: &PublishPortRequest,
-    ) -> Result<fandhe_container_core::traits::PortMapping, TraitError> {
-        Err(TraitError::new(ErrorCode::Internal, "unused"))
-    }
-    fn detach(
-        &self,
-        _req: &DetachRequest,
-    ) -> Result<fandhe_container_core::traits::DetachResponse, TraitError> {
-        Err(TraitError::new(ErrorCode::Internal, "detach broke"))
-    }
-    fn delete_network(
-        &self,
-        _req: &fandhe_container_core::traits::DeleteNetworkRequest,
-    ) -> Result<fandhe_container_core::traits::DeleteNetworkResponse, TraitError> {
-        Err(TraitError::new(ErrorCode::Internal, "unused"))
-    }
-}
-
-/// 契約 6・9: attach 失敗後の detach も失敗したら Internal で両方のエラーを残す。
-#[test]
-fn set_up_container_reports_failed_rollback() {
-    let e = pod_network::set_up_container(&FailingRollback, &nname("pod1"), &cid("c1"))
-        .expect_err("fail");
-    assert_eq!(e.code(), ErrorCode::Internal);
-    assert!(e.message().contains("attach failed (") && e.message().contains("attach timed out"));
-    assert!(e.message().contains("detach broke"));
-    assert!(e.message().contains("may remain"));
 }
 
 /// REPAIR-4: 入力拒否を含む公開操作の結果が共有の記録器に件数で残る。
@@ -1103,13 +638,12 @@ fn contract6_create_leftover_is_tracked_until_reclaimed() {
     fake.0.lock().expect("lock").fail_create = true;
     fake.0.lock().expect("lock").create_leftover = 2;
     for i in 0..MAX_NETWORKS {
-        let e = pod_network::set_up_pod(&net, &nname(&format!("n{i}")), subnet())
-            .expect_err("create fails");
+        let e = set_up_pod(&net, &nname(&format!("n{i}")), subnet()).expect_err("create fails");
         assert_eq!(e.message(), "create failed");
     }
     fake.0.lock().expect("lock").fail_create = false;
     // 回収待ちが 128 件で上限に達し、取り残しの無い作成も拒否される。
-    let e = pod_network::set_up_pod(&net, &nname("extra"), subnet()).expect_err("limit");
+    let e = set_up_pod(&net, &nname("extra"), subnet()).expect_err("limit");
     assert_eq!(e.code(), ErrorCode::FailedPrecondition);
     assert_eq!(e.message(), "network limit reached");
     // 回収待ちへの接続系は拒否され、同名の再作成は AlreadyExists。
@@ -1120,7 +654,7 @@ fn contract6_create_leftover_is_tracked_until_reclaimed() {
         ErrorCode::FailedPrecondition
     );
     assert_eq!(
-        pod_network::set_up_pod(&net, &nname("n0"), subnet())
+        set_up_pod(&net, &nname("n0"), subnet())
             .expect_err("dup")
             .code(),
         ErrorCode::AlreadyExists
@@ -1133,7 +667,7 @@ fn contract6_create_leftover_is_tracked_until_reclaimed() {
         "reclaim failed"
     );
     assert_eq!(
-        pod_network::set_up_pod(&net, &nname("extra"), subnet())
+        set_up_pod(&net, &nname("extra"), subnet())
             .expect_err("still full")
             .message(),
         "network limit reached"
@@ -1150,7 +684,7 @@ fn contract6_create_leftover_is_tracked_until_reclaimed() {
         .collect();
     assert_eq!(reclaims, ["reclaim n0 claim-n0", "reclaim n0 claim-n0"]);
     // 回収した名前は再作成できる（空いた 1 枠を使う）。
-    pod_network::set_up_pod(&net, &nname("n0"), subnet()).expect("n0 reusable after reclaim");
+    set_up_pod(&net, &nname("n0"), subnet()).expect("n0 reusable after reclaim");
 }
 
 /// 請求書が無い（所有を証明できない）取り残しは、バックエンドの回収を呼ばず手動回収を求め、記録を保持する。
@@ -1164,7 +698,7 @@ fn contract6_leak_without_claim_requires_manual_reclaim() {
         s.no_claim = true;
         s.reclaim_ok = true;
     }
-    pod_network::set_up_pod(&net, &nname("n0"), subnet()).expect_err("create fails");
+    set_up_pod(&net, &nname("n0"), subnet()).expect_err("create fails");
     for _ in 0..2 {
         let e = net
             .delete_network(&DeleteNetworkRequest::new(nname("n0")))
@@ -1176,7 +710,7 @@ fn contract6_leak_without_claim_requires_manual_reclaim() {
     // 記録は保持され、再作成は AlreadyExists のまま。
     fake.0.lock().expect("lock").fail_create = false;
     assert_eq!(
-        pod_network::set_up_pod(&net, &nname("n0"), subnet())
+        set_up_pod(&net, &nname("n0"), subnet())
             .expect_err("still tracked")
             .code(),
         ErrorCode::AlreadyExists
@@ -1188,7 +722,7 @@ fn contract6_leak_without_claim_requires_manual_reclaim() {
 fn contract6_create_failure_without_leftover_is_not_tracked() {
     let (net, fake) = plugin();
     fake.0.lock().expect("lock").fail_create = true;
-    pod_network::set_up_pod(&net, &nname("p"), subnet()).expect_err("fail");
+    set_up_pod(&net, &nname("p"), subnet()).expect_err("fail");
     assert_eq!(
         net.delete_network(&DeleteNetworkRequest::new(nname("p")))
             .expect_err("none")
@@ -1226,7 +760,7 @@ fn leak_n0(net: &NetsetupNetwork<Fake>, fake: &Fake) {
         s.fail_create = true;
         s.create_leftover = 1;
     }
-    pod_network::set_up_pod(net, &nname("n0"), subnet()).expect_err("create fails");
+    set_up_pod(net, &nname("n0"), subnet()).expect_err("create fails");
     fake.0.lock().expect("lock").fail_create = false;
 }
 
@@ -1249,7 +783,7 @@ fn net1_failed_create_claim_survives_plugin_restart() {
     let fake2 = Fake::default();
     let net = persistent(&root, &fake2);
     assert_eq!(
-        pod_network::set_up_pod(&net, &nname("n0"), subnet())
+        set_up_pod(&net, &nname("n0"), subnet())
             .expect_err("tracked")
             .code(),
         ErrorCode::AlreadyExists
@@ -1278,7 +812,7 @@ fn net1_failed_create_claim_survives_plugin_restart() {
         .filter(|c| c.starts_with("reclaim "))
         .collect();
     assert_eq!(reclaims, ["reclaim n0 claim-n0", "reclaim n0 claim-n0"]);
-    pod_network::set_up_pod(&net, &nname("n0"), subnet()).expect("reusable");
+    set_up_pod(&net, &nname("n0"), subnet()).expect("reusable");
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
 
@@ -1393,7 +927,7 @@ fn net1_persist_failure_is_reported_and_memory_record_kept() {
         s.fail_create = true;
         s.create_leftover = 1;
     }
-    let e = pod_network::set_up_pod(&net, &nname("n0"), subnet()).expect_err("fails");
+    let e = set_up_pod(&net, &nname("n0"), subnet()).expect_err("fails");
     assert_eq!(e.code(), ErrorCode::Internal);
     assert!(e.message().contains("could not be persisted"));
     fake.0.lock().expect("lock").reclaim_ok = true;
@@ -1404,15 +938,12 @@ fn net1_persist_failure_is_reported_and_memory_record_kept() {
         .expect("reclaimed from memory");
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
-// ---- sandbox 単位の netns 作成・結線（CRI-2・NET-1・PLUG-1。#2675） ----
-
-const SB: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// 事前作成の netns は detach で解放される。解放に失敗したら記録を残し、再試行で成功する。
 #[test]
 fn net1_detach_releases_the_prepared_netns() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c1")))
         .expect("netns");
     fake.0.lock().expect("lock").fail_release = 1;
@@ -1439,7 +970,7 @@ fn net1_detach_releases_the_prepared_netns() {
 #[test]
 fn net1_delete_network_releases_unattached_prepared_netns() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c1")))
         .expect("c1");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c2")))
@@ -1449,14 +980,14 @@ fn net1_delete_network_releases_unattached_prepared_netns() {
     // 解放の失敗ではネットワークを消さず、再試行で完了する。
     fake.0.lock().expect("lock").fail_release = 1;
     assert_eq!(
-        pod_network::tear_down_pod(&net, &nname("a"))
+        tear_down_pod(&net, &nname("a"))
             .expect_err("release fails")
             .code(),
         ErrorCode::Internal
     );
     // 契約 9: c1 の解放失敗で止まらず、attach 済みの c2 の解放は続ける。
     assert_eq!(fake.calls().last().unwrap(), "delete_network a [c2]");
-    pod_network::tear_down_pod(&net, &nname("a")).expect("retry");
+    tear_down_pod(&net, &nname("a")).expect("retry");
     assert_eq!(
         fake.netns_calls(),
         vec![
@@ -1480,7 +1011,7 @@ fn net1_delete_network_releases_unattached_prepared_netns() {
 #[test]
 fn contract9_release_failure_does_not_stop_attached_cleanup() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c1")))
         .expect("c1");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c2")))
@@ -1504,7 +1035,7 @@ fn contract9_release_failure_does_not_stop_attached_cleanup() {
 #[test]
 fn net1_create_netns_retained_handle_is_released_by_delete() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     {
         let mut s = fake.0.lock().expect("lock");
         s.fail_create_netns = true;
@@ -1533,7 +1064,7 @@ fn net1_create_netns_retained_handle_is_released_by_delete() {
 #[test]
 fn net1_attach_leftover_with_retained_netns_is_released_by_detach() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c1")))
         .expect("netns");
     {
@@ -1564,7 +1095,7 @@ fn net1_attach_leftover_with_retained_netns_is_released_by_detach() {
 #[test]
 fn net1_attach_leftover_with_retained_netns_is_released_by_delete_network() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c1")))
         .expect("netns");
     {
@@ -1593,7 +1124,7 @@ fn net1_attach_leftover_with_retained_netns_is_released_by_delete_network() {
 #[test]
 fn net1_attach_leftover_with_claim_releases_retained_netns_before_reclaim() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c1")))
         .expect("netns");
     {
@@ -1626,7 +1157,7 @@ fn net1_attach_leftover_with_claim_releases_retained_netns_before_reclaim() {
 #[test]
 fn net1_reclaimed_attach_leftover_keeps_record_until_netns_released() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c1")))
         .expect("netns");
     {
@@ -1676,7 +1207,7 @@ fn net1_reclaimed_attach_leftover_keeps_record_until_netns_released() {
 #[test]
 fn net1_failed_create_netns_leaves_no_record() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     fake.0.lock().expect("lock").fail_create_netns = true;
     assert!(
         net.create_netns(&CreateNetnsRequest::new(nname("a"), cid("c1")))
@@ -1691,7 +1222,7 @@ fn net1_failed_create_netns_leaves_no_record() {
 #[test]
 fn net1_create_netns_leftover_is_tracked_and_blocks_delete() {
     let (net, fake) = plugin();
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("a");
+    set_up_pod(&net, &nname("a"), subnet()).expect("a");
     {
         let mut s = fake.0.lock().expect("lock");
         s.fail_create_netns = true;
@@ -1713,466 +1244,18 @@ fn net1_create_netns_leftover_is_tracked_and_blocks_delete() {
     assert_eq!(e.code(), ErrorCode::FailedPrecondition);
 }
 
-/// set_up_sandbox: 呼び出し列は create_network → create_netns → attach（sandbox ID が名前・コンテナ ID）。
-#[test]
-fn set_up_sandbox_calls_in_order() {
-    let (net, fake) = plugin();
-    let st = pod_network::set_up_sandbox(&net, SB, subnet(), &[]).expect("set up");
-    assert_eq!(st.netns.name().as_str(), SB);
-    assert_eq!(st.attach.address().to_string(), "10.89.0.2/24");
-    assert_eq!(
-        fake.calls(),
-        vec![
-            format!("create_network {SB} 10.89.0.1/24"),
-            format!("attach {SB} {SB}"),
-        ]
-    );
-    assert_eq!(fake.netns_calls(), vec![format!("create_netns {SB}")]);
-    pod_network::tear_down_pod(&net, &nname(SB)).expect("tear down");
-    assert_eq!(
-        fake.calls().last().unwrap(),
-        &format!("delete_network {SB} [{SB}]")
-    );
-}
-
-/// set_up_sandbox: create_netns の失敗は delete_network で戻す。
-#[test]
-fn set_up_sandbox_rolls_back_network_when_create_netns_fails() {
-    let (net, fake) = plugin();
-    fake.0.lock().expect("lock").fail_create_netns = true;
-    let f = pod_network::set_up_sandbox(&net, SB, subnet(), &[]).expect_err("fail");
-    assert!(f.rolled_back);
-    assert_eq!(f.error.message(), "create_netns failed");
-    assert_eq!(
-        fake.calls(),
-        vec![
-            format!("create_network {SB} 10.89.0.1/24"),
-            format!("delete_network {SB} []"),
-        ]
-    );
-    // 記録が残らないので同じ sandbox を作り直せる。
-    fake.0.lock().expect("lock").fail_create_netns = false;
-    pod_network::set_up_sandbox(&net, SB, subnet(), &[]).expect("retry");
-}
-
-/// set_up_sandbox: create_network が取り残し付きで失敗したら rolled_back は偽（サブネット枠を返さない。CRI-2・NET-1）。
-#[test]
-fn set_up_sandbox_create_network_leftover_is_not_rolled_back() {
-    let (net, fake) = plugin();
-    {
-        let mut s = fake.0.lock().expect("lock");
-        s.fail_create = true;
-        s.create_leftover = 2;
-    }
-    let f = pod_network::set_up_sandbox(&net, SB, subnet(), &[]).expect_err("fail");
-    assert!(!f.rolled_back);
-}
-
-/// set_up_sandbox: attach の失敗は detach（netns の解放）→ delete_network の順に戻す。
-#[test]
-fn set_up_sandbox_rolls_back_in_reverse_when_attach_fails() {
-    let (net, fake) = plugin();
-    fake.0.lock().expect("lock").fail_attach = true;
-    let f = pod_network::set_up_sandbox(&net, SB, subnet(), &[]).expect_err("fail");
-    assert!(f.rolled_back);
-    assert_eq!(f.error.message(), "attach failed");
-    assert_eq!(
-        fake.netns_calls(),
-        vec![format!("create_netns {SB}"), format!("release_netns {SB}")]
-    );
-    assert_eq!(
-        fake.calls().last().unwrap(),
-        &format!("delete_network {SB} []")
-    );
-}
-
-/// set_up_sandbox: 戻しも失敗したら両方を載せた Internal で、rolled_back は偽。
-#[test]
-fn set_up_sandbox_reports_failed_rollback() {
-    let (net, fake) = plugin();
-    {
-        let mut s = fake.0.lock().expect("lock");
-        s.fail_attach = true;
-        s.fail_release = 1;
-    }
-    let f = pod_network::set_up_sandbox(&net, SB, subnet(), &[]).expect_err("fail");
-    assert!(!f.rolled_back);
-    assert_eq!(f.error.code(), ErrorCode::Internal);
-    assert!(f.error.message().contains("attach failed"), "{}", f.error);
-    assert!(
-        f.error.message().contains("rollback detach failed"),
-        "{}",
-        f.error
-    );
-}
-
-fn parent() -> IpCidr {
-    IpCidr::new(IpAddr::V4(Ipv4Addr::new(10, 90, 0, 0)), 16).expect("parent")
-}
-
-/// サブネットの払い出し: 具体値・冪等・返却・枯渇。
-#[test]
-fn pod_subnet_pool_allocates_releases_and_exhausts() {
-    use fandhe_container_plugin_cri::pod_network::PodSubnetPool;
-    let pool = PodSubnetPool::new(parent(), 24).expect("pool");
-    let a = pool.allocate("a").expect("a");
-    assert_eq!(
-        (a.network_address(), a.prefix_len()),
-        (IpAddr::V4(Ipv4Addr::new(10, 90, 0, 0)), 24)
-    );
-    let b = pool.allocate("b").expect("b");
-    assert_eq!(b.network_address(), IpAddr::V4(Ipv4Addr::new(10, 90, 1, 0)));
-    // 冪等。
-    assert_eq!(pool.allocate("a").expect("again"), a);
-    assert_eq!(pool.in_use(), 2);
-    // 返却した枠は再利用される。
-    pool.release("a");
-    assert_eq!(pool.allocate("c").expect("c"), a);
-    // 枯渇。
-    let small = PodSubnetPool::new(
-        IpCidr::new(IpAddr::V4(Ipv4Addr::new(10, 91, 0, 0)), 23).expect("p"),
-        24,
-    )
-    .expect("small");
-    small.allocate("x").expect("x");
-    small.allocate("y").expect("y");
-    assert_eq!(
-        small.allocate("z").expect_err("full").code(),
-        ErrorCode::ResourceExhausted
-    );
-    // 不正な分割。
-    for (len, pod) in [(16u8, 16u8), (24, 16), (16, 31), (8, 30)] {
-        let p = IpCidr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), len).expect("p");
-        assert_eq!(
-            PodSubnetPool::new(p, pod).expect_err("bad").code(),
-            ErrorCode::InvalidArgument,
-            "{len}/{pod}"
-        );
-    }
-}
-
-fn provider_with(fake: &Fake) -> fandhe_container_plugin_cri::pod_network::NetsetupPodNetwork {
-    use fandhe_container_plugin_cri::pod_network::{NetsetupPodNetwork, PodSubnetPool};
-    let net: Arc<dyn NetworkPlugin> = Arc::new(NetsetupNetwork::new(fake.clone()));
-    NetsetupPodNetwork::new(
-        net,
-        // Linux 側の置き場（PodNetns の契約により 3 OS とも `/` 区切り）。
-        std::path::PathBuf::from("/state/.netns"),
-        PodSubnetPool::new(parent(), 24).expect("pool"),
-    )
-}
-
-/// provider: set_up は netns のパスを返し、tear_down は冪等で枠を返す。
-#[test]
-fn pod_network_provider_set_up_and_tear_down() {
-    use fandhe_container_cri::adapter::{PodNetworkProvider, PodNetworkRequest};
-    use fandhe_container_cri::runtime::v1::PodSandboxConfig;
-    let fake = Fake::default();
-    let provider = provider_with(&fake);
-    let cfg = PodSandboxConfig::default();
-    let netns = provider
-        .set_up(&PodNetworkRequest::new(SB, &cfg))
-        .expect("set up");
-    let expected = std::path::PathBuf::from(format!("/state/.netns/{SB}"));
-    assert_eq!(netns.path(), expected);
-    assert_eq!(fake.calls()[0], format!("create_network {SB} 10.90.0.1/24"));
-    provider.tear_down(SB).expect("tear down");
-    // 冪等: 解放済み・未知は成功。
-    provider.tear_down(SB).expect("again");
-    provider.tear_down(&"f".repeat(64)).expect("unknown");
-    // 不正な ID はエラー。
-    assert!(provider.tear_down("bad_id").is_err());
-}
-
-/// provider: 保持役の netns を結線できないため、資源を作らずに `UNIMPLEMENTED` で拒否する（#2878・NET-3）。
-/// `NetworkPlugin` の呼び出しは 0 件で、サブネットのリースも消費しない（後続の通常の set_up が同じ枠から始まる）。
-#[test]
-fn net3_pod_network_provider_rejects_holder_namespaces_without_side_effects() {
-    use fandhe_container_cri::adapter::{PodNetworkProvider, PodNetworkRequest};
-    use fandhe_container_cri::bundle::PodNamespacePaths;
-    use fandhe_container_cri::error::CriErrorCode;
-    use fandhe_container_cri::runtime::v1::PodSandboxConfig;
-    let fake = Fake::default();
-    let provider = provider_with(&fake);
-    let cfg = PodSandboxConfig::default();
-    let holder =
-        PodNamespacePaths::for_holder_pid(std::num::NonZeroU32::new(4242).expect("nz")).expect("p");
-    let err = provider
-        .set_up(&PodNetworkRequest::new(SB, &cfg).with_holder_namespaces(&holder))
-        .expect_err("holder");
-    assert_eq!(err.code(), CriErrorCode::Unimplemented);
-    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
-    assert!(fake.netns_calls().is_empty(), "{:?}", fake.netns_calls());
-    provider
-        .set_up(&PodNetworkRequest::new(SB, &cfg))
-        .expect("plain set up after reject");
-    assert_eq!(fake.calls()[0], format!("create_network {SB} 10.90.0.1/24"));
-}
-
-/// provider: 巻き戻しが完了した失敗は枠を返し、次の set_up が同じ枠から始まる。
-#[test]
-fn pod_network_provider_reuses_the_subnet_after_a_clean_rollback() {
-    use fandhe_container_cri::adapter::{PodNetworkProvider, PodNetworkRequest};
-    use fandhe_container_cri::runtime::v1::PodSandboxConfig;
-    let fake = Fake::default();
-    let provider = provider_with(&fake);
-    let cfg = PodSandboxConfig::default();
-    fake.0.lock().expect("lock").fail_attach = true;
-    assert!(provider.set_up(&PodNetworkRequest::new(SB, &cfg)).is_err());
-    fake.0.lock().expect("lock").fail_attach = false;
-    provider
-        .set_up(&PodNetworkRequest::new(SB, &cfg))
-        .expect("retry");
-    let creates: Vec<String> = fake
-        .calls()
-        .into_iter()
-        .filter(|c| c.starts_with("create_network"))
-        .collect();
-    assert_eq!(
-        creates,
-        vec![
-            format!("create_network {SB} 10.90.0.1/24"),
-            format!("create_network {SB} 10.90.0.1/24")
-        ]
-    );
-}
-
-/// set_up_sandbox: 同名の稼働中ネットワークで create_network が AlreadyExists なら、戻さず rolled_back は偽
-/// （稼働中のネットワークを消さない・枠を返させない。CRI-2・NET-1）。
-#[test]
-fn set_up_sandbox_already_exists_is_not_rolled_back() {
-    let (net, fake) = plugin();
-    pod_network::set_up_sandbox(&net, SB, subnet(), &[]).expect("first");
-    let f = pod_network::set_up_sandbox(&net, SB, subnet(), &[]).expect_err("dup");
-    assert_eq!(f.error.code(), ErrorCode::AlreadyExists);
-    assert!(!f.rolled_back);
-    // 稼働中のネットワークを消す呼び出しは無い。
-    assert!(
-        !fake.calls().iter().any(|c| c.starts_with("delete_network")),
-        "{:?}",
-        fake.calls()
-    );
-}
-
-/// サブネットの払い出し: lease は新規払い出しと既存予約を区別する（NET-1）。
-#[test]
-fn pod_subnet_pool_lease_distinguishes_new_and_existing() {
-    use fandhe_container_plugin_cri::pod_network::PodSubnetPool;
-    let pool = PodSubnetPool::new(parent(), 24).expect("pool");
-    let first = pool.lease("a").expect("a");
-    assert!(first.newly_allocated);
-    assert_eq!(
-        first.subnet.network_address(),
-        IpAddr::V4(Ipv4Addr::new(10, 90, 0, 0))
-    );
-    let again = pool.lease("a").expect("again");
-    assert!(!again.newly_allocated);
-    assert_eq!(again.subnet, first.subnet);
-    assert_eq!(pool.in_use(), 1);
-}
-
-/// provider: 同じ sandbox への set_up の再呼び出しが AlreadyExists で失敗しても、稼働中のネットワークの枠を
-/// 返さない。次の sandbox には別のサブネットが渡り、tear_down の成功で初めて枠が返る（CRI-2・NET-1）。
-#[test]
-fn pod_network_provider_duplicate_set_up_keeps_the_subnet_in_use() {
-    use fandhe_container_cri::adapter::{PodNetworkProvider, PodNetworkRequest};
-    use fandhe_container_cri::runtime::v1::PodSandboxConfig;
-    let fake = Fake::default();
-    let provider = provider_with(&fake);
-    let cfg = PodSandboxConfig::default();
-    let other = "b".repeat(64);
-    let third = "c".repeat(64);
-    provider
-        .set_up(&PodNetworkRequest::new(SB, &cfg))
-        .expect("first");
-    let dup = provider
-        .set_up(&PodNetworkRequest::new(SB, &cfg))
-        .expect_err("dup");
-    assert_eq!(dup.code().as_str(), "ALREADY_EXISTS");
-    provider
-        .set_up(&PodNetworkRequest::new(&other, &cfg))
-        .expect("other");
-    provider.tear_down(SB).expect("tear down");
-    provider
-        .set_up(&PodNetworkRequest::new(&third, &cfg))
-        .expect("third");
-    let creates: Vec<String> = fake
-        .calls()
-        .into_iter()
-        .filter(|c| c.starts_with("create_network"))
-        .collect();
-    assert_eq!(
-        creates,
-        vec![
-            // 二重作成は registry が backend の前で拒否するため backend の呼び出しは 1 回だけ。
-            format!("create_network {SB} 10.90.0.1/24"),
-            format!("create_network {other} 10.90.1.1/24"),
-            // SB の tear_down で返った枠が再利用される。
-            format!("create_network {third} 10.90.0.1/24"),
-        ]
-    );
-}
-
-/// CRI-2・SEC-1・NET-1: IP 拒否後の巻き戻し（delete_network）自体が失敗したら Internal で、枠は返さない。
-#[test]
-fn cri_2_net_1_netsetup_rejected_attach_ip_rollback_failure_keeps_lease() {
-    use fandhe_container_cri::adapter::{PodNetworkProvider, PodNetworkRequest};
-    use fandhe_container_cri::error::CriErrorCode;
-    use fandhe_container_cri::runtime::v1::PodSandboxConfig;
-    let fake = Fake::default();
-    {
-        let mut s = fake.0.lock().expect("lock");
-        s.attach_address = Some(ip_prefix(127, 0, 0, 2, 8));
-        s.fail_delete = 1;
-    }
-    let provider = provider_with(&fake);
-    let cfg = PodSandboxConfig::default();
-    let e = provider
-        .set_up(&PodNetworkRequest::new(SB, &cfg))
-        .expect_err("rejected");
-    assert_eq!(e.code(), CriErrorCode::Internal);
-    // 枠が返っていなければ、別 sandbox は SB と同じ 10.90.0.1/24 を受ける。保持されていれば次の枠になる。
-    let other = "b".repeat(64);
-    fake.0.lock().expect("lock").attach_address = None;
-    provider
-        .set_up(&PodNetworkRequest::new(&other, &cfg))
-        .expect("other");
-    assert!(
-        fake.calls()
-            .contains(&format!("create_network {other} 10.90.1.1/24"))
-    );
-}
-
-/// `create_network` で指定の名前だけ止める NetworkPlugin（他は内側へ委譲）。並行試験用。
-struct GatedNetwork {
-    inner: NetsetupNetwork<Fake>,
-    gated: String,
-    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-}
-
-impl NetworkPlugin for GatedNetwork {
-    fn create_network(
-        &self,
-        req: &CreateNetworkRequest,
-    ) -> Result<fandhe_container_core::traits::NetworkStatus, TraitError> {
-        if req.name().as_str() == self.gated {
-            if let Some(tx) = self.entered.lock().expect("lock").take() {
-                tx.send(()).expect("entered");
-            }
-            if let Some(rx) = self.release.lock().expect("lock").take() {
-                rx.recv_timeout(std::time::Duration::from_secs(20))
-                    .expect("release");
-            }
-        }
-        self.inner.create_network(req)
-    }
-    fn create_netns(
-        &self,
-        req: &CreateNetnsRequest,
-    ) -> Result<fandhe_container_core::traits::NetnsStatus, TraitError> {
-        self.inner.create_netns(req)
-    }
-    fn attach(
-        &self,
-        req: &AttachRequest,
-    ) -> Result<fandhe_container_core::traits::AttachResponse, TraitError> {
-        self.inner.attach(req)
-    }
-    fn publish_port(
-        &self,
-        req: &PublishPortRequest,
-    ) -> Result<fandhe_container_core::traits::PortMapping, TraitError> {
-        self.inner.publish_port(req)
-    }
-    fn unpublish_port(
-        &self,
-        req: &UnpublishPortRequest,
-    ) -> Result<fandhe_container_core::traits::UnpublishPortResponse, TraitError> {
-        self.inner.unpublish_port(req)
-    }
-    fn detach(
-        &self,
-        req: &DetachRequest,
-    ) -> Result<fandhe_container_core::traits::DetachResponse, TraitError> {
-        self.inner.detach(req)
-    }
-    fn delete_network(
-        &self,
-        req: &DeleteNetworkRequest,
-    ) -> Result<fandhe_container_core::traits::DeleteNetworkResponse, TraitError> {
-        self.inner.delete_network(req)
-    }
-}
-
-/// provider: 同じ sandbox の set_up 実行中の tear_down・set_up は FAILED_PRECONDITION で拒否し
-/// （delete_network と枠の返却の間に作り直されて稼働中の枠を返すのを防ぐ）、別の sandbox は並行できる（NET-1）。
-#[test]
-fn pod_network_provider_serializes_operations_on_the_same_sandbox() {
-    use fandhe_container_cri::adapter::{PodNetworkProvider, PodNetworkRequest};
-    use fandhe_container_cri::runtime::v1::PodSandboxConfig;
-    use fandhe_container_plugin_cri::pod_network::{NetsetupPodNetwork, PodSubnetPool};
-    let fake = Fake::default();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let net: Arc<dyn NetworkPlugin> = Arc::new(GatedNetwork {
-        inner: NetsetupNetwork::new(fake.clone()),
-        gated: SB.to_owned(),
-        entered: Mutex::new(Some(entered_tx)),
-        release: Mutex::new(Some(release_rx)),
-    });
-    let provider = Arc::new(NetsetupPodNetwork::new(
-        net,
-        std::path::PathBuf::from("/state/.netns"),
-        PodSubnetPool::new(parent(), 24).expect("pool"),
-    ));
-    let worker = {
-        let provider = Arc::clone(&provider);
-        std::thread::spawn(move || {
-            let cfg = PodSandboxConfig::default();
-            provider.set_up(&PodNetworkRequest::new(SB, &cfg))
-        })
-    };
-    entered_rx
-        .recv_timeout(std::time::Duration::from_secs(20))
-        .expect("set_up entered create_network");
-    let cfg = PodSandboxConfig::default();
-    let busy = provider.tear_down(SB).expect_err("busy tear_down");
-    assert_eq!(busy.code().as_str(), "FAILED_PRECONDITION");
-    let busy = provider
-        .set_up(&PodNetworkRequest::new(SB, &cfg))
-        .expect_err("busy set_up");
-    assert_eq!(busy.code().as_str(), "FAILED_PRECONDITION");
-    // 別の sandbox は止まらない。
-    let other = "d".repeat(64);
-    provider
-        .set_up(&PodNetworkRequest::new(&other, &cfg))
-        .expect("other");
-    release_tx.send(()).expect("release");
-    worker.join().expect("join").expect("set up");
-    // 完了後は印が外れて tear_down できる。
-    provider.tear_down(SB).expect("tear down");
-    assert_eq!(
-        fake.calls()
-            .into_iter()
-            .filter(|c| c.starts_with("delete_network"))
-            .collect::<Vec<_>>(),
-        vec![format!("delete_network {SB} [{SB}]")]
-    );
-}
-
 const ATTACH_DIR: &str = "attach";
 
 /// attach を取り残し付き（請求書つき）で失敗させる。
 fn leak_attach(net: &NetsetupNetwork<Fake>, fake: &Fake, network: &str, container: &str) {
-    pod_network::set_up_pod(net, &nname(network), subnet()).expect("pod");
+    set_up_pod(net, &nname(network), subnet()).expect("pod");
     {
         let mut s = fake.0.lock().expect("lock");
         s.fail_attach = true;
         s.attach_leftover = 1;
         s.attach_claim = true;
     }
-    pod_network::set_up_container(net, &nname(network), &cid(container)).expect_err("attach fails");
+    set_up_container(net, &nname(network), &cid(container)).expect_err("attach fails");
     fake.0.lock().expect("lock").fail_attach = false;
 }
 
@@ -2245,8 +1328,7 @@ fn net1_detach_keeps_registration_while_quarantine_held() {
             .iter()
             .filter(|c| c.starts_with("attach "))
             .count();
-        let e = pod_network::set_up_container(&net, &nname("n0"), &cid("c1"))
-            .expect_err("blocked while held");
+        let e = set_up_container(&net, &nname("n0"), &cid("c1")).expect_err("blocked while held");
         assert!(e.message().contains("unreclaimed"));
         let after = fake
             .calls()
@@ -2398,7 +1480,7 @@ fn net1_attach_persist_failure_is_reported() {
     let dir = root.join(RECLAIM_DIR).join(ATTACH_DIR);
     std::fs::remove_dir_all(&dir).expect("rm dir");
     std::fs::write(&dir, "not a directory").expect("replace by file");
-    pod_network::set_up_pod(&net, &nname("n0"), subnet()).expect("pod");
+    set_up_pod(&net, &nname("n0"), subnet()).expect("pod");
     {
         let mut s = fake.0.lock().expect("lock");
         s.fail_attach = true;
@@ -2428,13 +1510,13 @@ fn net1_attach_leftover_without_claim_stays_manual() {
     let root = temp_state_root("attnoclaim");
     let fake = Fake::default();
     let net = persistent(&root, &fake);
-    pod_network::set_up_pod(&net, &nname("n0"), subnet()).expect("pod");
+    set_up_pod(&net, &nname("n0"), subnet()).expect("pod");
     {
         let mut s = fake.0.lock().expect("lock");
         s.fail_attach = true;
         s.attach_leftover = 1;
     }
-    pod_network::set_up_container(&net, &nname("n0"), &cid("c1")).expect_err("attach fails");
+    set_up_container(&net, &nname("n0"), &cid("c1")).expect_err("attach fails");
     assert!(
         !root
             .join(RECLAIM_DIR)
@@ -2458,93 +1540,6 @@ fn net1_attach_leftover_without_claim_stays_manual() {
     assert!(!fake.calls().iter().any(|c| c.starts_with("reclaim_attach")));
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
-fn pod_publish(
-    host_port: i32,
-    host_ip: &str,
-) -> fandhe_container_cri::port_mapping::PodPortPublish {
-    use fandhe_container_cri::runtime::v1::PortMapping;
-    fandhe_container_cri::port_mapping::parse_port_mappings(&[PortMapping {
-        protocol: 0,
-        container_port: 80,
-        host_port,
-        host_ip: host_ip.into(),
-    }])
-    .expect("valid")
-    .remove(0)
-}
-
-/// CRI-2・NET-4（#2676）: 呼び出し順は create_network → create_netns → attach → publish_port（公開指定ごと）。
-#[test]
-fn set_up_sandbox_publishes_ports_after_attach() {
-    let (net, fake) = plugin();
-    let ports = [
-        pod_publish(8080, "192.0.2.10"),
-        pod_publish(8081, "192.0.2.10"),
-    ];
-    pod_network::set_up_sandbox(&net, SB, subnet(), &ports).expect("set up");
-    assert_eq!(
-        fake.calls(),
-        vec![
-            format!("create_network {SB} 10.89.0.1/24"),
-            format!("attach {SB} {SB}"),
-            format!("publish_port {SB} {SB} 192.0.2.10:8080->80"),
-            format!("publish_port {SB} {SB} 192.0.2.10:8081->80"),
-        ]
-    );
-}
-
-/// 2 件目の公開が失敗したら、公開済みの 1 件を個別に解除してから delete_network で戻す
-/// （attach 済みの detach は呼ばない。NET-3・CRI-2・#2904）。
-#[test]
-fn cri2_set_up_sandbox_unpublishes_then_deletes_network_when_publish_fails() {
-    let (net, fake) = plugin();
-    fake.0.lock().expect("lock").fail_publish_port = 8081;
-    let ports = [
-        pod_publish(8080, "192.0.2.10"),
-        pod_publish(8081, "192.0.2.10"),
-    ];
-    let f = pod_network::set_up_sandbox(&net, SB, subnet(), &ports).expect_err("fail");
-    assert!(f.rolled_back);
-    assert_eq!(f.error.message(), "publish failed");
-    let calls = fake.calls();
-    assert_eq!(
-        calls[calls.len() - 4..],
-        [
-            format!("publish_port {SB} {SB} 192.0.2.10:8080->80"),
-            format!("publish_port {SB} {SB} 192.0.2.10:8081->80"),
-            format!("unpublish_port {SB} {SB} 192.0.2.10:8080->80"),
-            format!("delete_network {SB} [{SB}]"),
-        ]
-    );
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|c| c.starts_with("delete_network"))
-            .count(),
-        1
-    );
-    // detach（netns の解放）は呼ばれていない。
-    assert_eq!(fake.netns_calls(), vec![format!("create_netns {SB}")]);
-    // 記録が残らないので、同じ sandbox を作り直せる。
-    fake.0.lock().expect("lock").fail_publish_port = 0;
-    pod_network::set_up_sandbox(&net, SB, subnet(), &ports).expect("retry");
-}
-
-/// 巻き戻しの delete_network も失敗したら rolled_back は偽で、Internal に両方の失敗を載せる。
-#[test]
-fn set_up_sandbox_publish_rollback_failure_is_not_rolled_back() {
-    let (net, fake) = plugin();
-    {
-        let mut s = fake.0.lock().expect("lock");
-        s.fail_publish_port = 8080;
-        s.fail_delete = 1;
-    }
-    let ports = [pod_publish(8080, "192.0.2.10")];
-    let f = pod_network::set_up_sandbox(&net, SB, subnet(), &ports).expect_err("fail");
-    assert!(!f.rolled_back);
-    assert_eq!(f.error.code(), ErrorCode::Internal);
-    assert!(f.error.message().contains("rollback delete_network failed"));
-}
 
 /// NET-3・#2839: `unpublish_port` を実装しないバックエンドは成功を装わず `Unimplemented`（結果不明ではない）。
 #[test]
@@ -2564,6 +1559,7 @@ fn net3_unpublish_port_defaults_to_unimplemented() {
     assert_eq!(e.error.code(), ErrorCode::Unimplemented);
     assert!(!e.rules_unknown);
 }
+
 /// 個別解除で受け口が解放され、別ネットワークのコンテナが同じ受け口を公開できる（契約 11・13）。
 #[test]
 fn net3_unpublish_port_releases_listener_for_republish() {
@@ -2604,10 +1600,10 @@ fn net3_unpublish_port_precondition_order() {
             .code()
     };
     assert_eq!(code(&net, "a"), ErrorCode::NotFound);
-    pod_network::set_up_pod(&net, &nname("a"), subnet()).expect("pod");
+    set_up_pod(&net, &nname("a"), subnet()).expect("pod");
     assert_eq!(code(&net, "a"), ErrorCode::NotFound);
-    pod_network::set_up_container(&net, &nname("a"), &cid("c1")).expect("container");
-    pod_network::set_up_pod(&net, &nname("b"), subnet()).expect("pod b");
+    set_up_container(&net, &nname("a"), &cid("c1")).expect("container");
+    set_up_pod(&net, &nname("b"), subnet()).expect("pod b");
     assert_eq!(code(&net, "b"), ErrorCode::FailedPrecondition);
     assert_eq!(code(&net, "a"), ErrorCode::NotFound);
     assert!(!fake.calls().iter().any(|c| c.starts_with("unpublish_port")));
@@ -2706,284 +1702,4 @@ fn net3_unpublish_port_of_unknown_publish_is_failed_precondition() {
         "published port has an unknown result and is released only by delete_network"
     );
     assert!(!fake.calls().iter().any(|c| c.starts_with("unpublish_port")));
-}
-
-/// 個別解除が失敗しても、残りの解除と delete_network を続け、rolled_back は偽。
-#[test]
-fn cri2_set_up_sandbox_unpublish_failure_still_deletes_network() {
-    let (net, fake) = plugin();
-    {
-        let mut s = fake.0.lock().expect("lock");
-        s.fail_publish_port = 8082;
-        s.fail_unpublish_port = 8080;
-    }
-    let ports = [
-        pod_publish(8080, "192.0.2.10"),
-        pod_publish(8081, "192.0.2.10"),
-        pod_publish(8082, "192.0.2.10"),
-    ];
-    let f = pod_network::set_up_sandbox(&net, SB, subnet(), &ports).expect_err("fail");
-    assert!(!f.rolled_back);
-    assert_eq!(f.error.code(), ErrorCode::Internal);
-    assert!(f.error.message().contains("publish failed"), "{}", f.error);
-    assert!(
-        f.error.message().contains("rollback unpublish_port failed"),
-        "{}",
-        f.error
-    );
-    let calls = fake.calls();
-    assert_eq!(
-        calls[calls.len() - 3..],
-        [
-            format!("unpublish_port {SB} {SB} 192.0.2.10:8081->80"),
-            format!("unpublish_port {SB} {SB} 192.0.2.10:8080->80"),
-            format!("delete_network {SB} [{SB}]"),
-        ]
-    );
-}
-
-/// attach の失敗では公開が無いので個別解除を呼ばず、detach → delete_network の順のまま。
-#[test]
-fn cri2_set_up_sandbox_attach_failure_never_unpublishes() {
-    let (net, fake) = plugin();
-    fake.0.lock().expect("lock").fail_attach = true;
-    let ports = [pod_publish(8080, "192.0.2.10")];
-    let f = pod_network::set_up_sandbox(&net, SB, subnet(), &ports).expect_err("fail");
-    assert!(f.rolled_back);
-    let calls = fake.calls();
-    assert!(!calls.iter().any(|c| c.starts_with("unpublish_port")));
-    assert!(!calls.iter().any(|c| c.starts_with("publish_port")));
-    assert_eq!(
-        fake.netns_calls(),
-        vec![format!("create_netns {SB}"), format!("release_netns {SB}")]
-    );
-    assert_eq!(calls.last().unwrap(), &format!("delete_network {SB} []"));
-}
-
-/// 個別解除できた受け口は、delete_network が失敗しても記録から外れ、別ネットワークで再公開できる。
-#[test]
-fn cri2_set_up_sandbox_unpublished_ports_are_republishable_after_failed_delete() {
-    let (net, fake) = plugin();
-    {
-        let mut s = fake.0.lock().expect("lock");
-        s.fail_publish_port = 8081;
-        s.fail_delete = 1;
-    }
-    let ports = [
-        pod_publish(8080, "192.0.2.10"),
-        pod_publish(8081, "192.0.2.10"),
-    ];
-    let f = pod_network::set_up_sandbox(&net, SB, subnet(), &ports).expect_err("fail");
-    assert!(!f.rolled_back);
-    attached(&net, "other", "c9");
-    net.publish_port(&publish_req("other", "c9", 8080, ip4()))
-        .expect("8080 was released individually");
-}
-
-// ---- #4384: attach の割り当て IP の報告（CRI-2・NET-3）----
-
-fn ip_prefix(a: u8, b: u8, c: u8, d: u8, len: u8) -> IpPrefix {
-    IpPrefix::new(IpAddr::V4(Ipv4Addr::new(a, b, c, d)), len).expect("prefix")
-}
-
-fn cri_service_with(
-    provider: fandhe_container_plugin_cri::pod_network::NetsetupPodNetwork,
-) -> fandhe_container_cri::runtime_service::CriRuntimeService {
-    fandhe_container_cri::runtime_service::CriRuntimeService::new()
-        .with_pod_network(Arc::new(provider))
-}
-
-async fn run_sandbox(
-    svc: &fandhe_container_cri::runtime_service::CriRuntimeService,
-) -> Result<String, tonic::Status> {
-    use fandhe_container_cri::runtime::v1::{
-        self as v1, PodSandboxConfig, PodSandboxMetadata, runtime_service_server::RuntimeService,
-    };
-    RuntimeService::run_pod_sandbox(
-        svc,
-        tonic::Request::new(v1::RunPodSandboxRequest {
-            config: Some(PodSandboxConfig {
-                metadata: Some(PodSandboxMetadata {
-                    name: "pod".into(),
-                    uid: "uid-1".into(),
-                    namespace: "ns".into(),
-                    attempt: 0,
-                }),
-                ..Default::default()
-            }),
-            runtime_handler: String::new(),
-        }),
-    )
-    .await
-    .map(|r| r.into_inner().pod_sandbox_id)
-}
-
-async fn status_network(
-    svc: &fandhe_container_cri::runtime_service::CriRuntimeService,
-    id: &str,
-) -> Option<fandhe_container_cri::runtime::v1::PodSandboxNetworkStatus> {
-    use fandhe_container_cri::runtime::v1::{self as v1, runtime_service_server::RuntimeService};
-    svc.pod_sandbox_status(tonic::Request::new(v1::PodSandboxStatusRequest {
-        pod_sandbox_id: id.to_owned(),
-        verbose: false,
-    }))
-    .await
-    .expect("status")
-    .into_inner()
-    .status
-    .expect("status body")
-    .network
-}
-
-/// CRI-2・NET-3: attach が割り当てたアドレスが `PodSandboxStatus.network.ip` に出る（リースの 10.90.0.x ではなく
-/// plugin が返した値）。
-#[tokio::test]
-async fn cri_2_net_3_status_reports_netsetup_attach_ip() {
-    use fandhe_container_cri::runtime::v1::{self as v1, runtime_service_server::RuntimeService};
-    let fake = Fake::default();
-    fake.0.lock().expect("lock").attach_address = Some(ip_prefix(10, 90, 0, 7, 24));
-    let svc = cri_service_with(provider_with(&fake));
-    let id = run_sandbox(&svc).await.expect("run");
-    let net = status_network(&svc, &id).await.expect("network");
-    assert_eq!(net.ip, "10.90.0.7");
-    assert!(net.additional_ips.is_empty());
-    RuntimeService::stop_pod_sandbox(
-        &svc,
-        tonic::Request::new(v1::StopPodSandboxRequest {
-            pod_sandbox_id: id.clone(),
-        }),
-    )
-    .await
-    .expect("stop");
-    assert_eq!(status_network(&svc, &id).await, None);
-}
-
-/// attach の応答が別のコンテナのものなら IP を報告せず、network は空のまま（推測しない）。
-struct OtherContainerAttach(NetsetupNetwork<Fake>);
-
-impl NetworkPlugin for OtherContainerAttach {
-    fn create_network(
-        &self,
-        r: &CreateNetworkRequest,
-    ) -> Result<fandhe_container_core::traits::NetworkStatus, TraitError> {
-        self.0.create_network(r)
-    }
-    fn create_netns(
-        &self,
-        r: &CreateNetnsRequest,
-    ) -> Result<fandhe_container_core::traits::NetnsStatus, TraitError> {
-        self.0.create_netns(r)
-    }
-    fn attach(
-        &self,
-        r: &AttachRequest,
-    ) -> Result<fandhe_container_core::traits::AttachResponse, TraitError> {
-        let real = self.0.attach(r)?;
-        Ok(fandhe_container_core::traits::AttachResponse::new(
-            real.network().clone(),
-            cid(&"e".repeat(64)),
-            real.address(),
-            real.gateway(),
-        ))
-    }
-    fn publish_port(
-        &self,
-        r: &PublishPortRequest,
-    ) -> Result<fandhe_container_core::traits::PortMapping, TraitError> {
-        self.0.publish_port(r)
-    }
-    fn unpublish_port(
-        &self,
-        r: &UnpublishPortRequest,
-    ) -> Result<fandhe_container_core::traits::UnpublishPortResponse, TraitError> {
-        self.0.unpublish_port(r)
-    }
-    fn detach(
-        &self,
-        r: &DetachRequest,
-    ) -> Result<fandhe_container_core::traits::DetachResponse, TraitError> {
-        self.0.detach(r)
-    }
-    fn delete_network(
-        &self,
-        r: &DeleteNetworkRequest,
-    ) -> Result<fandhe_container_core::traits::DeleteNetworkResponse, TraitError> {
-        self.0.delete_network(r)
-    }
-}
-
-/// CRI-2・NET-3: この sandbox の応答と確認できない attach の IP は報告しない。
-#[tokio::test]
-async fn cri_2_net_3_status_network_empty_when_attach_reports_other_container() {
-    use fandhe_container_cri::adapter::{PodNetworkProvider, PodNetworkRequest};
-    use fandhe_container_cri::runtime::v1::PodSandboxConfig;
-    use fandhe_container_plugin_cri::pod_network::{NetsetupPodNetwork, PodSubnetPool};
-    let make = || {
-        let net: Arc<dyn NetworkPlugin> =
-            Arc::new(OtherContainerAttach(NetsetupNetwork::new(Fake::default())));
-        NetsetupPodNetwork::new(
-            net,
-            std::path::PathBuf::from("/state/.netns"),
-            PodSubnetPool::new(parent(), 24).expect("pool"),
-        )
-    };
-    let cfg = PodSandboxConfig::default();
-    let netns = make()
-        .set_up(&PodNetworkRequest::new(SB, &cfg))
-        .expect("set up");
-    assert_eq!(netns.ip(), None);
-    assert!(netns.additional_ips().is_empty());
-    let svc = cri_service_with(make());
-    let id = run_sandbox(&svc).await.expect("run");
-    assert_eq!(status_network(&svc, &id).await, None);
-}
-
-/// CRI-2・SEC-1: cri が拒否する IP（loopback）は INTERNAL で失敗し、delete_network で戻して枠も返す。
-#[test]
-fn cri_2_sec_1_netsetup_rejected_attach_ip_fails_and_rolls_back() {
-    use fandhe_container_cri::adapter::{PodNetworkProvider, PodNetworkRequest};
-    use fandhe_container_cri::error::CriErrorCode;
-    use fandhe_container_cri::runtime::v1::PodSandboxConfig;
-    let fake = Fake::default();
-    fake.0.lock().expect("lock").attach_address = Some(ip_prefix(127, 0, 0, 2, 8));
-    let provider = provider_with(&fake);
-    let cfg = PodSandboxConfig::default();
-    let e = provider
-        .set_up(&PodNetworkRequest::new(SB, &cfg))
-        .expect_err("rejected");
-    assert_eq!(e.code(), CriErrorCode::Internal);
-    assert_eq!(
-        fake.calls().last().unwrap(),
-        &format!("delete_network {SB} [{SB}]")
-    );
-    fake.0.lock().expect("lock").attach_address = None;
-    provider
-        .set_up(&PodNetworkRequest::new(SB, &cfg))
-        .expect("retry");
-    let creates: Vec<String> = fake
-        .calls()
-        .into_iter()
-        .filter(|c| c.starts_with("create_network"))
-        .collect();
-    assert_eq!(
-        creates,
-        vec![
-            format!("create_network {SB} 10.90.0.1/24"),
-            format!("create_network {SB} 10.90.0.1/24"),
-        ]
-    );
-}
-
-/// ERR-1・REPAIR-1・#4682: netsetup の `net_error_to_trait` は、全 `NetErrorCode` で supervisor の写像と code・message が一致する。
-/// plugin-net は supervisor に依存しないため、両方に依存する本 crate で照合する。
-#[test]
-fn err1_net_error_to_trait_matches_supervisor_mapping() {
-    use fandhe_container_net::error::{NetError, NetErrorCode};
-    for code in NetErrorCode::ALL {
-        let e = NetError::new(code, "fixed message");
-        let actual = fandhe_container_plugin_cri::netsetup::net_error_to_trait(&e);
-        let expected = fandhe_container_supervisor::net_error::net_error_to_trait_keeping_code(&e);
-        assert_eq!(actual.code(), expected.code(), "{code:?}");
-        assert_eq!(actual.message(), expected.message(), "{code:?}");
-    }
 }

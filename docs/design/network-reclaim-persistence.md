@@ -74,7 +74,7 @@ table=<0|1>
 ## 試験
 
 - net の単体試験: 記録の往復と、不正な記録の拒否（`net1_claim_record_*`）
-- plugin-cri の結合試験（root 不要・3 OS の既定集合）: 再起動後の回収、壊れた記録、別ネットワークの記録、書き込み失敗（`crates/plugin-cri/tests/netsetup.rs`）と置き場の単体試験
+- plugin-net の結合試験（root 不要・3 OS の既定集合）: 再起動後の回収、壊れた記録、別ネットワークの記録、書き込み失敗（`crates/plugin-net/tests/netsetup.rs`）と置き場の単体試験
 - 実機前提（root・`unshare --net`・`ip`）: `bridge_owner_token_privileged` の (7)(8)。`harness = false` で `-- --ignored` のときだけ実行する（理由は同ファイルの冒頭と `AGENTS.md`「実機前提テスト」）
 
 ## 未対応（後続）

@@ -5,7 +5,7 @@
 //!
 //! 同じ写像がもう 1 つ、plugin-net の `netsetup::net_error_to_trait` にある。特権で動く plugin-net の依存を広げないため、
 //! plugin-net は supervisor に依存しない（`docs/design/network-wiring.md` D13・#4682）。両者の一致は plugin-cri の
-//! `tests/netsetup.rs` の `err1_net_error_to_trait_matches_supervisor_mapping` が全コードで照合する。
+//! `tests/pod_network.rs` の `err1_net_error_to_trait_matches_supervisor_mapping` が全コードで照合する。
 //!
 //! # 使い分け
 //!

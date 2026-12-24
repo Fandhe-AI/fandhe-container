@@ -418,6 +418,7 @@ dependencies = [
 name = "fandhe-container-platform-windows"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "sha2",
  "windows-sys 0.61.2",
 ]

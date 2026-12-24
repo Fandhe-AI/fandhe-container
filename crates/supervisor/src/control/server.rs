@@ -426,6 +426,9 @@ fn handle_cancel_restart(
 ///
 /// uid の照合は `serve_connection` が済ませている。スロットの状態判定は [`SignalSlot::handover_pidfd`]（受け箱は経由せず、
 /// シグナルも送らない）。成功は `Response(Ok)` と pidfd 1 本を 1 回の `sendmsg` で送り、拒否は fd なしの通常の応答。
+/// 成功は `serve_connection_with_guards` の `record_exec`（`control_request` の `op=control_exec`）が構造化ログに 1 行
+/// 出すので、監査は足さない（分離違反の試行ではない。SEC-4）。スロットの複製は close-on-exec で、`Active` の間だけ持つ。
+/// `Active` の間に作る子は exec を経るか fd 3 以上を閉じる（複製を継承させない。SUP-6）。
 fn handle_exec_handover(
     mut stream: UnixStream,
     peer_pid: u32,

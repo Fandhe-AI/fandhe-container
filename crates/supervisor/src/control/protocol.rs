@@ -116,6 +116,8 @@ pub const ATTACH_REQUEST_LEN: usize = HEADER_LEN + ATTACH_PAYLOAD_LEN;
 pub const ATTACH_ROUND_TRIP_BUDGET: Duration = Duration::from_secs(5);
 /// 応答に添える fd の最大本数（入力・stdout の tap・stderr の tap）。
 pub const ATTACH_MAX_FDS: usize = 3;
+/// ExecHandover の成功応答に添える fd の本数（起動時 pidfd の複製。受け側はこの本数ちょうどだけを受け入れる。SUP-6）。
+pub const EXEC_HANDOVER_FDS: usize = 1;
 /// ReopenLogRequest の payload 長（deadline_ns のみ）。
 pub const REOPEN_LOG_PAYLOAD_LEN: usize = 8;
 /// ReopenLogRequest の全長。

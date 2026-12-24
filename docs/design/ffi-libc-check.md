@@ -8,6 +8,7 @@
 
 - #1318（オーナー判断 2026-10-12）: `sys` の本体は `libc` へ切り替えず自前宣言のままにし、`libc` は dev-dependencies のみで照合に使う。`nix` は使わない
 - #3290（オーナー判断 2026-11-13）: crates/gpu・crates/guest-init（事後承認）・crates/microvm・crates/cri・crates/plugin-cri の dev-dependencies への `libc` を承認した（同日のコメントで crates/plugin-microvm も同じ条件で承認）
+- #3216（オーナー判断 2026-11-13・判断事項 1）: crates/platform-windows の dev-dependencies への `libc` を、照合の用途に限って承認した（実装は #4666）
 - #4937（オーナー判断 2026-11-24）: 用途を「自前 FFI 宣言の機械照合」から「自前 FFI 宣言の機械照合と、試験での呼び出し」へ広げた（dev-dependencies のみは変えない）。対象の crate は #3290 の承認と同じ範囲で、承認の本文は承認時点の 2 か所（crates/guest-init の `libc::raise`〔`src/sys.rs` の試験〕と crates/io の `libc::listen`〔`src/sys/uds.rs` の試験〕）を範囲に入れている
 - 承認済みの版: `libc` `=0.2.189`（#86・#1318）。crates.io には 0.2.190（2026-10-02 公開）があるが、決定どおり `=0.2.189` に固定する
 

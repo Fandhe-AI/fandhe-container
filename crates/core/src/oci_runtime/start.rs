@@ -16,6 +16,8 @@
 //!    `claim_inner`）
 //! 6. launcher 起動（上限 [`StartTimeouts::launch`]）。失敗は予約を Created へ戻し、
 //!    上限超過は `Timeout` で予約を残す（`launch_inner`）
+//!    netns の参加先を予約の後で渡す起動（[`claim_start_awaiting_netns`]。NET-1・#3074）は、5 と 6 の間で固定し、
+//!    6・7 の失敗では予約を戻さずに返す
 //! 7. Running（pid 付き）へ更新し、ハンドル（[`StartedContainer`]）を返して監視・回収の責務を渡す（CORE-1。`launch_inner`）
 //!
 //! 排他: 同一 ID はプロセス内でも排他し、プロセス間は手順 5 の所有ロックと revision 照合で排他する（CORE-2）。
@@ -461,7 +463,7 @@ fn start_inner(
     timeouts: &StartTimeouts,
 ) -> Result<StartedContainer, TraitError> {
     let claimed = claim_inner(store, launcher.as_ref(), req)?;
-    launch_inner(store, launcher, claimed, timeouts)
+    launch_or_release(store, launcher, claimed, timeouts)
 }
 
 /// 起動権を予約済みで、launch だけが残った状態（[`claim_start`] の結果。CORE-2・REPAIR-5・#1819）。
@@ -523,6 +525,94 @@ impl std::fmt::Debug for ClaimedStart {
     }
 }
 
+/// 起動権を予約済みで、netns の参加先を待っている状態（[`claim_start_awaiting_netns`] の結果。NET-1・CORE-2・PLUG-1・#3074）。
+///
+/// 呼び出し元は予約を握ったまま attach し、[`Self::pin_netns_join`] → [`Self::launch`] と進める。[`launch_claimed`] へは渡せない
+/// 型にする（失敗で予約が先に戻ると、後からの detach が並行する start の接続を切りうる）。
+/// - やめるとき: 先に detach し、その後で [`Self::release`] を呼ぶ（呼ばずに落とすと予約の記録が残り、回復が要る）
+#[must_use = "a claimed start must be launched or released"]
+#[derive(Debug)]
+pub struct ClaimedNetnsStart(ClaimedStart);
+
+/// [`ClaimedNetnsStart::launch`] の失敗（NET-1・CORE-2・#3074）。
+///
+/// - `claim` が `Some`: プロセスは残っておらず、予約を握ったまま。detach してから release する。参加先の固定は外れている
+///   （detach した netns で起動し直せない）
+/// - `claim` が `None`: プロセスが残り得て、予約の記録も残る。ここでは detach しない。[`recover_interrupted_start`] で回復し、
+///   起動権を取り直してから行う
+#[must_use = "the reservation in `claim` must be released after the network is detached"]
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct NetnsLaunchFailure {
+    /// 失敗の内容。
+    pub error: OciRuntimeError,
+    /// 握ったままの予約。
+    pub claim: Option<Box<ClaimedNetnsStart>>,
+}
+
+impl ClaimedNetnsStart {
+    /// 参加先を開いて素性を検証し、fd に固定する（SEC-1・SEC-4・CORE-3）。検査・拒否・監査は [`claim_start`] での固定と同じ。
+    ///
+    /// - 前提: `launcher` は claim に使ったもの（監査の記録先に使う）
+    /// - エラー: 予約は握ったまま。固定に失敗しても別の参加先でやり直せるが、固定済みなら `FailedPrecondition`
+    pub fn pin_netns_join(
+        &mut self,
+        launcher: &dyn ProcessLauncher,
+        target: &NetnsJoinTarget,
+    ) -> Result<(), OciRuntimeError> {
+        let claim = &mut self.0;
+        let pinned = if claim.spec.pinned_netns().is_some() {
+            Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "the network namespace to join is already pinned",
+            ))
+        } else {
+            pin_netns_join_audited(Some(target), &claim.id, launcher)
+        };
+        let pinned =
+            pinned.map_err(|e| OciRuntimeError::from_trait_error(LifecycleOp::Start, e))?;
+        claim.spec = claim.spec.clone().with_pinned_netns(pinned);
+        Ok(())
+    }
+
+    /// [`launch_claimed`] と同じ手順で起動する。違いは失敗時に予約を戻さず [`NetnsLaunchFailure`] で返す点。
+    /// 参加先を固定していなければ、launcher を呼ばずに `FailedPrecondition` で断る（予約は `claim` で返る）。
+    pub fn launch(
+        self,
+        store: &dyn StateStore,
+        recorder: &OpRecorder,
+        launcher: &Arc<dyn ProcessLauncher>,
+        timeouts: &StartTimeouts,
+    ) -> Result<StartedContainer, NetnsLaunchFailure> {
+        let fail = |(error, claim): LaunchFailure| NetnsLaunchFailure {
+            error: OciRuntimeError::from_trait_error(LifecycleOp::Start, error),
+            claim: claim.map(|mut c| {
+                c.spec = c.spec.with_pinned_netns(None);
+                Box::new(Self(*c))
+            }),
+        };
+        if self.0.spec.pinned_netns().is_none() {
+            let error = TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "the network namespace to join is not pinned yet",
+            );
+            return Err(fail((error, Some(Box::new(self.0)))));
+        }
+        let name = match OpName::new(START_OP_NAME) {
+            Ok(name) => name,
+            Err(error) => return Err(fail((error, Some(Box::new(self.0))))),
+        };
+        recorder.record_op(&name, || {
+            launch_inner(store, launcher, self.0, timeouts).map_err(fail)
+        })
+    }
+
+    /// launch せずに予約を Created へ戻す（[`ClaimedStart::release`]）。attach 済みなら detach の後に呼ぶ。
+    pub fn release(self, store: &dyn StateStore) -> Result<(), OciRuntimeError> {
+        self.0.release(store)
+    }
+}
+
 /// [`start`] の前半（launch の前まで）。状態を検証し、起動権を予約して [`ClaimedStart`] を返す。
 ///
 /// launcher の launch は呼ばない（bind mount の検証の拒否を `launcher` の監査 sink へ記録するために受け取る）。`StateStore` と bundle のファイル I/O を含むため、呼び出し元が期限を課したい場合は
@@ -533,6 +623,21 @@ pub fn claim_start(
     req: &StartRequest,
 ) -> Result<ClaimedStart, OciRuntimeError> {
     claim_inner(store, launcher, req)
+        .map_err(|e| OciRuntimeError::from_trait_error(LifecycleOp::Start, e))
+}
+
+/// netns の参加先を後から渡す [`claim_start`]（rootful のユーザー定義ネットワーク。NET-1・CORE-2・PLUG-1・SEC-1・#3074）。
+///
+/// attach は起動権を握った後でしか安全に行えないため、参加先なしで予約し、[`ClaimedNetnsStart::pin_netns_join`] で受け取る。
+/// - 前提: launcher の起動オプションは [`LaunchOptions::with_deferred_netns_join`](super::LaunchOptions::with_deferred_netns_join)
+/// - エラー: `JoinPinned` でない・参加先を既に持つ launcher は `InvalidArgument`。ほかは [`claim_start`] と同じ（予約の前）
+pub fn claim_start_awaiting_netns(
+    store: &dyn StateStore,
+    launcher: &dyn ProcessLauncher,
+    req: &StartRequest,
+) -> Result<ClaimedNetnsStart, OciRuntimeError> {
+    claim_inner_with_swap(store, launcher, req, None, true)
+        .map(ClaimedNetnsStart)
         .map_err(|e| OciRuntimeError::from_trait_error(LifecycleOp::Start, e))
 }
 
@@ -551,7 +656,7 @@ pub fn claim_start_with_pin_swap_for_test(
     req: &StartRequest,
     mut swap: impl FnMut(),
 ) -> Result<ClaimedStart, OciRuntimeError> {
-    claim_inner_with_swap(store, launcher, req, Some(&mut swap))
+    claim_inner_with_swap(store, launcher, req, Some(&mut swap), false)
         .map_err(|e| OciRuntimeError::from_trait_error(LifecycleOp::Start, e))
 }
 
@@ -569,7 +674,7 @@ pub fn launch_claimed(
     let to_err = |e: TraitError| OciRuntimeError::from_trait_error(LifecycleOp::Start, e);
     let name = OpName::new(START_OP_NAME).map_err(to_err)?;
     recorder.record_op(&name, || {
-        launch_inner(store, launcher, claimed, timeouts).map_err(to_err)
+        launch_or_release(store, launcher, claimed, timeouts).map_err(to_err)
     })
 }
 
@@ -586,10 +691,11 @@ fn claim_inner(
     launcher: &dyn ProcessLauncher,
     req: &StartRequest,
 ) -> Result<ClaimedStart, TraitError> {
-    claim_inner_with_swap(store, launcher, req, None)
+    claim_inner_with_swap(store, launcher, req, None, false)
 }
 
-/// [`claim_inner`] の本体。`pin_swap` は試験専用の差し込み（本番は常に `None`。#2623）。
+/// [`claim_inner`] の本体。`pin_swap` は試験専用の差し込み（本番は常に `None`。#2623）。`awaiting_netns` は
+/// [`claim_start_awaiting_netns`] だけが真にする。
 ///
 /// 残る隙（OCI-2・SEC-1）: `config.json` の読み取り・rootfs の固定・所有ロックは、bundle を別々に `/` から辿る。
 /// - 照合するのは overlay の rootfs と層だけで、config とロックが固定した rootfs と同じ bundle のものかは確かめない
@@ -601,6 +707,7 @@ fn claim_inner_with_swap(
     launcher: &dyn ProcessLauncher,
     req: &StartRequest,
     pin_swap: Option<&mut dyn FnMut()>,
+    awaiting_netns: bool,
 ) -> Result<ClaimedStart, TraitError> {
     // 要求の pod shm と launcher 側の指定が食い違えば、予約・fork の前に拒否する(欄を黙って無視しない。
     // CRI-2・CORE-3・SEC-1・#4823)。`None` は通す。
@@ -644,6 +751,7 @@ fn claim_inner_with_swap(
         store.host_state_root(),
         record.rootfs_overlay(),
         pin_swap,
+        awaiting_netns,
     )?;
 
     // 起動権の所有ロック（プロセス間の排他）を予約の前に取り、launch が終わるまで保持する。所有ロックを
@@ -663,9 +771,25 @@ fn claim_inner_with_swap(
     })
 }
 
+/// [`launch_inner`] の失敗。予約を Created へ戻してよい（プロセスが残っていない）ときだけ、握ったままの予約を返す。
+type LaunchFailure = (TraitError, Option<Box<ClaimedStart>>);
+
+/// [`launch_inner`] を行い、失敗で返った予約をその場で Created へ戻す（戻せない場合は `Internal`）。
+fn launch_or_release(
+    store: &dyn StateStore,
+    launcher: &Arc<dyn ProcessLauncher>,
+    claimed: ClaimedStart,
+    timeouts: &StartTimeouts,
+) -> Result<StartedContainer, TraitError> {
+    launch_inner(store, launcher, claimed, timeouts).map_err(|(err, claim)| match claim {
+        Some(c) => release_claim(store, &c.id, &c.claimed, err),
+        None => err,
+    })
+}
+
 /// [`start`] の手順 6・7（launch と Running への更新。REPAIR-5・CORE-1・CORE-2）。
 ///
-/// - 手順 6: launcher 起動（上限 [`StartTimeouts::launch`]）。失敗時は予約を Created へ戻す（戻せない場合は `Internal`）。
+/// - 手順 6: launcher 起動（上限 [`StartTimeouts::launch`]）。失敗時は予約を握ったまま返す（戻すのは呼び出し元）。
 ///   上限を超えたら待つのをやめて `Timeout` を返し、予約は残す（launch がまだ進行中で、
 ///   プロセスが後から現れ得るため Created へ戻さない）
 /// - 後始末: 後から返ってきた起動済みプロセスは後始末スレッドが [`LaunchedProcess::terminate`]（上限
@@ -675,7 +799,7 @@ fn claim_inner_with_swap(
 ///   `TimedOut` の枝には到達しない）。予約・claim・解放・Running 記録は同じ手順で行う
 /// - 手順 7: Running（pid 付き）へ状態更新。ハンドルが [`LaunchedProcess::launch_isolation`] を持てば、launch
 ///   時の分離の記録も同じ 1 回の更新で `state.json` へ書く（SUP-6）。更新に失敗した場合は起動済みプロセスを上限
-///   [`StartTimeouts::terminate`] つきで終了し、予約を Created へ戻してから、元のエラーを返す
+///   [`StartTimeouts::terminate`] つきで終了し、予約を握ったまま元のエラーを返す
 /// - 終了にも失敗した・上限を超えた場合は、未記録プロセスが残り得ることを示す `Internal` を返し、
 ///   元のエラーで隠さない（予約は残す）
 fn launch_inner(
@@ -683,25 +807,19 @@ fn launch_inner(
     launcher: &Arc<dyn ProcessLauncher>,
     prepared: ClaimedStart,
     timeouts: &StartTimeouts,
-) -> Result<StartedContainer, TraitError> {
-    let ClaimedStart {
-        reservation,
-        id,
-        claimed,
-        spec,
-    } = prepared;
-
+) -> Result<StartedContainer, LaunchFailure> {
     let launch_timeout = timeouts.launch();
     let terminate_timeout = timeouts.terminate();
-    let shares_pod_pid_namespace = spec.shares_pod_pid_namespace();
+    let shares_pod_pid_namespace = prepared.spec.shares_pod_pid_namespace();
     let l = Arc::clone(launcher);
     // 実行スレッドが launch を終えて後始末を済ませるまで、プロセス内の予約を保持する（CORE-2）。
-    let hold = Arc::clone(&reservation);
+    let hold = Arc::clone(&prepared.reservation);
     let launched = if launcher.launch_mode() == LaunchMode::SelfBounded {
         // 自身で上限を守る launcher（fork する本番 launcher）は単一スレッドの呼び出しを要求するため、
         // 呼び出しスレッドで直接呼ぶ。上限は launcher が `launch_timeout` から導く（REPAIR-5）。
-        Ok(l.launch(&spec, launch_timeout))
+        Ok(l.launch(&prepared.spec, launch_timeout))
     } else {
+        let spec = prepared.spec.clone();
         call_bounded(
             launch_timeout,
             move || l.launch(&spec, launch_timeout),
@@ -715,36 +833,35 @@ fn launch_inner(
         Ok(Ok(p)) => p,
         // 回収を確認できていない子が残り得る失敗は、予約を Created へ戻さない(戻すと二重起動・delete が通る。CORE-2)。
         Ok(Err(err)) if launcher.last_launch_may_have_left_process() => {
-            return Err(TraitError::new(
-                err.code(),
-                format!(
-                    "{}; a launched process may remain, so the start reservation remains until recovered",
-                    err.message()
-                ),
-            ));
+            let message = format!(
+                "{}; a launched process may remain, so the start reservation remains until recovered",
+                err.message()
+            );
+            return Err((TraitError::new(err.code(), message), None));
         }
-        Ok(Err(err)) => return Err(release_claim(store, &id, &claimed, err)),
+        Ok(Err(err)) => return Err((err, Some(Box::new(prepared)))),
         // launch は呼ばれていないため予約を戻してよい。
         Err(Unbounded::SpawnFailed) => {
             let err = TraitError::new(ErrorCode::Internal, "failed to run the process launcher");
-            return Err(release_claim(store, &id, &claimed, err));
+            return Err((err, Some(Box::new(prepared))));
         }
         // launch がまだ進行中でプロセスが後から現れ得るため、予約は Created へ戻さない（CORE-2）。
         Err(Unbounded::TimedOut) => {
-            return Err(TraitError::new(
+            let err = TraitError::new(
                 ErrorCode::Timeout,
                 "the process launch did not complete within the timeout; \
                  the start reservation remains until recovered",
-            ));
+            );
+            return Err((err, None));
         }
     };
 
-    let running = ContainerStatus::running(id.clone(), Some(process.pid()));
+    let running = ContainerStatus::running(prepared.id.clone(), Some(process.pid()));
     // launch が確定した分離の記録は Running の記録と同じ 1 回の update で書く(exec の根拠。SUP-6・CORE-5)。
     // 記録を持たない launcher(偽の実装・Linux 以外)では付けず Inherit のままにする(契約 12)。start は Created からの
     // 初回 launch で引き継ぐ前の値は常に None のため、消去と等価。restart の再 launch は Clear を使う。
     // 本番 launcher は記録を作れなければ launch 自体が失敗するため、ここへ記録なしの Running は届かない。
-    let mut running_update = UpdateStateRequest::new(running, claimed.revision());
+    let mut running_update = UpdateStateRequest::new(running, prepared.claimed.revision());
     if let Some(isolation) = process.launch_isolation() {
         running_update = running_update.with_launch_isolation(isolation.clone());
     }
@@ -764,12 +881,13 @@ fn launch_inner(
             // 未記録プロセスが残り得ることを呼び出し元へ伝える（元のエラーで隠さない。予約は残す）。
             // 回収を確認できなかったハンドルは未回収レジストリに残り、監視側が引き取って再試行する。
             if terminate_bounded(process, terminate_timeout) {
-                Err(release_claim(store, &id, &claimed, err))
+                Err((err, Some(Box::new(prepared))))
             } else {
-                Err(TraitError::new(
+                let err = TraitError::new(
                     ErrorCode::Internal,
                     "failed to record running state and failed to terminate the launched process",
-                ))
+                );
+                Err((err, None))
             }
         }
     }
@@ -889,12 +1007,13 @@ fn build_spec(
     launcher: &dyn ProcessLauncher,
     state_root: Option<&Path>,
 ) -> Result<LaunchSpec, TraitError> {
-    build_spec_with_swap(bundle, id, launcher, state_root, None, None)
+    build_spec_with_swap(bundle, id, launcher, state_root, None, None, false)
 }
 
 /// `build_spec`（試験用の薄い入口）の本体。start の本番経路（`claim_inner_with_swap`）が呼ぶ。
 /// `pin_swap` は rootfs の固定の直前（overlay では層の固定の直前にも）に呼ぶ試験専用の差し込み（本番は `None`。#2623）。
 /// `overlay` は状態に記録した overlay の 3 層（OCI-2・#5395。固定して仕様へ載せる）。
+/// `awaiting_netns` が真なら、`JoinPinned` の参加先を固定せずに返す（後から [`ClaimedNetnsStart::pin_netns_join`] が載せる）。
 ///
 /// 拒否と適用（SEC-1・SEC-5・CORE-5・REPAIR-3。`linux` の指定の拒否は `reject_unsupported_linux`）:
 /// - 適用済み: `process.cwd`（pivot 直後に fd 起点で適用）と、`process.user` の uid・gid・`additionalGids`（launcher が user namespace
@@ -922,6 +1041,7 @@ fn build_spec_with_swap(
     state_root: Option<&Path>,
     overlay: Option<&RootfsOverlayRecord>,
     pin_swap: Option<&mut dyn FnMut()>,
+    awaiting_netns: bool,
 ) -> Result<LaunchSpec, TraitError> {
     // destination の拒否は launcher の拒否の記録先へ残す（TOCTOU の再検証。#2594・SEC-4・OCI-4）。手順 5 の
     // `load_resource_limits_audited` で既に拒否された場合はここへ来ないため、1 回の start で高々 1 件。
@@ -971,9 +1091,15 @@ fn build_spec_with_swap(
     let network_mode = launcher.network_mode();
     // `JoinPinned` と参加先は対でしか成り立たない(転送漏れによる黙った縮退を作らない。NET-1・SEC-1・#3069)。
     let netns_target = launcher.netns_join_target();
-    if (network_mode == super::network_mode::LaunchNetworkMode::JoinPinned)
-        != netns_target.is_some()
-    {
+    let join_pinned = network_mode == super::network_mode::LaunchNetworkMode::JoinPinned;
+    if awaiting_netns {
+        if !join_pinned || netns_target.is_some() {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "a start awaiting a network namespace requires the pinned network join mode without a join target",
+            ));
+        }
+    } else if join_pinned != netns_target.is_some() {
         return Err(TraitError::new(
             ErrorCode::InvalidArgument,
             "the pinned network join mode and its join target must be given together",
@@ -4108,7 +4234,7 @@ mod tests {
         let (b, store) = created(name);
         let rootfs = b.dir.join("rootfs");
         let mut f = || swap(&rootfs);
-        let err = claim_inner_with_swap(&store, launcher.as_ref(), &sid(name), Some(&mut f))
+        let err = claim_inner_with_swap(&store, launcher.as_ref(), &sid(name), Some(&mut f), false)
             .expect_err("must fail");
         (err, store)
     }
@@ -4194,8 +4320,13 @@ mod tests {
         let sink = Arc::new(crate::audit_log::mount::tests::VecSink::new(false));
         assert!(launcher.audit.set(Arc::clone(&sink)).is_ok());
         let mut noop = || {};
-        let claimed =
-            claim_inner_with_swap(&store, launcher.as_ref(), &sid("pin-none"), Some(&mut noop));
+        let claimed = claim_inner_with_swap(
+            &store,
+            launcher.as_ref(),
+            &sid("pin-none"),
+            Some(&mut noop),
+            false,
+        );
         assert!(claimed.is_ok());
         assert!(sink.snapshot().is_empty());
     }
@@ -4744,6 +4875,291 @@ mod tests {
             assert_eq!(after.revision(), before.revision(), "{name}");
             assert_eq!(after.status().state(), ContainerState::Created, "{name}");
         }
+    }
+
+    /// 参加先を後から渡す起動の模擬 launcher（モードは `JoinPinned`・参加先なし）と、その監査の記録先。
+    fn awaiting_launcher(
+        fail: bool,
+    ) -> (
+        Arc<RecordingLauncher>,
+        Arc<crate::audit_log::mount::tests::VecSink>,
+    ) {
+        let launcher = RecordingLauncher::new(fail);
+        launcher.set_network_mode(super::super::network_mode::LaunchNetworkMode::JoinPinned);
+        let sink = Arc::new(crate::audit_log::mount::tests::VecSink::new(false));
+        assert!(launcher.audit.set(Arc::clone(&sink)).is_ok());
+        (launcher, sink)
+    }
+
+    /// 予約（Running・pid なし）が残り、同じ ID の並行の start が断られることを確かめる。
+    #[cfg(target_os = "linux")]
+    fn assert_still_claimed(store: &MemStateStore, name: &str) {
+        let got = store
+            .get(&GetStateRequest::new(ContainerId::new(name).expect("id")))
+            .expect("stored");
+        assert_eq!(got.status().state(), ContainerState::Running, "{name}");
+        assert_eq!(got.status().pid(), None, "{name}");
+        let other = RecordingLauncher::new(false);
+        let err = run(store, &other, name).expect_err("concurrent start");
+        assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{name}");
+        assert_eq!(other.calls(), 0, "{name}");
+    }
+
+    /// 予約し、参加先を固定済みにする（実際の init 所有の netns は root が要るため、検証を通さない fd で代える）。
+    #[cfg(target_os = "linux")]
+    fn claimed_and_pinned(
+        store: &MemStateStore,
+        launcher: &RecordingLauncher,
+        name: &str,
+    ) -> ClaimedNetnsStart {
+        let mut claimed = claim_start_awaiting_netns(store, launcher, &sid(name)).expect("claim");
+        let fd = std::fs::File::open("/proc/self/ns/net")
+            .expect("open")
+            .into();
+        let spec = claimed.0.spec.clone();
+        claimed.0.spec = spec.with_pinned_netns(Some(PinnedNetnsJoin::for_test(fd)));
+        claimed
+    }
+
+    /// NET-1・CORE-2・SEC-1・SEC-4（#3074）: 参加先なしで予約し、後からの固定が失敗しても予約は握ったまま。
+    /// 拒否と監査は予約の前の固定と同じ。参加先なしの launch は launcher を呼ばずに断り、release で Created へ戻る。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn net1_core2_3074_failed_pin_after_claim_keeps_the_reservation() {
+        let name = "await-pin-fail";
+        let (b, store) = created(name);
+        std::fs::write(b.dir.join("plain-pin"), b"x").expect("write");
+        let (launcher, sink) = awaiting_launcher(false);
+        let mut claimed =
+            claim_start_awaiting_netns(&store, launcher.as_ref(), &sid(name)).expect("claim");
+        assert_still_claimed(&store, name);
+        assert!(sink.snapshot().is_empty());
+
+        let err = claimed
+            .pin_netns_join(launcher.as_ref(), &pinned_target(&b.dir, "plain-pin"))
+            .expect_err("not a namespace file");
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert_eq!(err.message(), "the netns join path is not a namespace file");
+        let recs = sink.snapshot();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].layer(), crate::audit_log::AuditLayer::NetnsJoin);
+        assert_eq!(
+            recs[0].reason().map(crate::audit_log::AuditReason::as_str),
+            Some("netns_join_not_namespace_file")
+        );
+        assert_eq!(recs[0].container_id().map(ContainerId::as_str), Some(name));
+        let err = claimed
+            .pin_netns_join(launcher.as_ref(), &pinned_target(&b.dir, "absent"))
+            .expect_err("absent");
+        assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+        assert_eq!(sink.snapshot().len(), 1);
+        assert_still_claimed(&store, name);
+
+        let failure = claimed
+            .launch(
+                &store,
+                &OpRecorder::new(),
+                &dynl(&launcher),
+                &StartTimeouts::default(),
+            )
+            .expect_err("not pinned");
+        assert_eq!(failure.error.code(), ErrorCode::FailedPrecondition);
+        assert_eq!(
+            failure.error.message(),
+            "the network namespace to join is not pinned yet"
+        );
+        assert_eq!(launcher.calls(), 0);
+        assert_still_claimed(&store, name);
+        let claim = failure.claim.expect("the reservation is handed back");
+        claim.release(&store).expect("release");
+        assert_eq!(state_of(&store, name), ContainerState::Created);
+    }
+
+    /// NET-1・SEC-1（#3074）: 参加先を待つ予約は、`JoinPinned` でない・参加先を既に持つ launcher と、`JoinPinned` と
+    /// 衝突する config を、状態を更新する前に拒否する。
+    #[test]
+    fn net1_sec1_3074_awaiting_claim_rejects_conflicts_before_the_reservation() {
+        use super::super::network_mode::LaunchNetworkMode;
+        let unpaired = "a start awaiting a network namespace requires the pinned network join mode without a join target";
+        let target = || {
+            super::super::NetnsJoinTarget::new("/run/n".into(), "/run/n/a".into(), 5, 1)
+                .expect("target")
+        };
+        let mut pod = valid_config();
+        pod["linux"]["namespaces"] = json!([
+            {"type": "pid"}, {"type": "mount"}, {"type": "uts"},
+            {"type": "ipc", "path": "/proc/self/ns/ipc"},
+            {"type": "user", "path": "/proc/self/ns/user"}
+        ]);
+        let mut sysctl = with_network_entry(json!({"type": "network"}));
+        sysctl["linux"]["sysctl"] = json!({"net.ipv4.ip_forward": "1"});
+        let (pinned, from_config) = (LaunchNetworkMode::JoinPinned, LaunchNetworkMode::FromConfig);
+        let cases = [
+            ("await-mode", from_config, false, valid_config(), unpaired),
+            ("await-target", pinned, true, valid_config(), unpaired),
+            (
+                "await-pod",
+                pinned,
+                false,
+                pod,
+                "a pod namespace join cannot be combined with a pinned network namespace join",
+            ),
+            (
+                "await-path",
+                pinned,
+                false,
+                with_network_entry(json!({"type": "network", "path": "/run/netns/x"})),
+                "the network mode conflicts with a linux.namespaces network path",
+            ),
+            (
+                "await-sysctl",
+                pinned,
+                false,
+                sysctl,
+                "linux.sysctl net.* cannot be applied to a pinned network namespace",
+            ),
+        ];
+        for (name, mode, has_target, cfg, message) in cases {
+            let (b, store) = created(name);
+            b.write_config(&cfg);
+            let (launcher, sink) = awaiting_launcher(false);
+            launcher.set_network_mode(mode);
+            if has_target {
+                assert!(launcher.netns_target.set(target()).is_ok());
+            }
+            let err = claim_start_awaiting_netns(&store, launcher.as_ref(), &sid(name))
+                .expect_err("must fail");
+            assert_eq!(
+                (err.code(), err.message()),
+                (ErrorCode::InvalidArgument, message),
+                "{name}"
+            );
+            assert!(sink.snapshot().is_empty(), "{name}");
+            assert_eq!(store.update_calls.load(Ordering::SeqCst), 0, "{name}");
+        }
+    }
+
+    /// NET-1・CORE-3（#3074）: 予約の後で固定した参加先が launcher へ渡り Running へ進む。固定は 1 回だけ。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn net1_core3_3074_launch_after_pin_hands_the_netns_to_the_launcher() {
+        let name = "await-ok";
+        let (b, store) = created(name);
+        let (launcher, sink) = awaiting_launcher(false);
+        let mut claimed = claimed_and_pinned(&store, &launcher, name);
+        let want = claimed.0.spec.pinned_netns().cloned();
+        let err = claimed
+            .pin_netns_join(launcher.as_ref(), &pinned_target(&b.dir, "absent"))
+            .expect_err("already pinned");
+        assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+        assert_eq!(
+            err.message(),
+            "the network namespace to join is already pinned"
+        );
+        assert!(sink.snapshot().is_empty());
+        let recorder = OpRecorder::new();
+        let started = claimed
+            .launch(
+                &store,
+                &recorder,
+                &dynl(&launcher),
+                &StartTimeouts::default(),
+            )
+            .expect("launch");
+        assert_eq!(started.record().status().state(), ContainerState::Running);
+        assert_eq!(started.record().status().pid().map(|p| p.get()), Some(4242));
+        let specs = launcher.specs.lock().expect("lock");
+        assert_eq!(specs.len(), 1);
+        assert!(want.is_some());
+        assert_eq!(specs[0].pinned_netns().cloned(), want);
+        assert_eq!(specs[0].network(), EffectiveNetwork::PinnedJoined);
+        assert_eq!(recorder.snapshot().len(), 1);
+    }
+
+    /// NET-1・CORE-2（#3074）: プロセスが残らない失敗（launch の失敗・Running の記録の失敗）では予約を握ったまま返り、
+    /// 呼び出し元が detach する間の並行の start は断られる。release で Created へ戻る。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn net1_core2_3074_launch_failure_hands_the_reservation_back() {
+        for (name, fail_launch, self_bounded, terminated) in [
+            ("await-fail", true, false, 0),
+            ("await-fail-self", true, true, 0),
+            ("await-record", false, false, 1),
+        ] {
+            let b = Bundle::new(name);
+            b.write_config(&valid_config());
+            std::fs::create_dir(b.dir.join("rootfs")).expect("rootfs");
+            // 0 回目の更新は予約、1 回目は Running の記録（launch が成功した場合）か release。
+            let store = MemStateStore::new((!fail_launch).then_some(1));
+            create(&store, &OpRecorder::new(), &b.create_req(name)).expect("create");
+            let (launcher, _sink) = awaiting_launcher(fail_launch);
+            launcher.self_bounded.store(self_bounded, Ordering::SeqCst);
+            let failure = claimed_and_pinned(&store, &launcher, name)
+                .launch(
+                    &store,
+                    &OpRecorder::new(),
+                    &dynl(&launcher),
+                    &StartTimeouts::default(),
+                )
+                .expect_err("must fail");
+            let want = if fail_launch {
+                (ErrorCode::Internal, "launch failed")
+            } else {
+                (ErrorCode::FailedPrecondition, "conflict")
+            };
+            assert_eq!((failure.error.code(), failure.error.message()), want);
+            assert_eq!(launcher.calls(), 1, "{name}");
+            assert_eq!(launcher.terminations(), terminated, "{name}");
+            assert_still_claimed(&store, name);
+            // 所有ロックも握ったままなので、別プロセスの start・回復も断られる。
+            assert!(BundleLock::acquire(&b.dir).is_err(), "{name}");
+            let claim = failure.claim.expect("the reservation is handed back");
+            // detach した netns で起動し直せないよう、固定は外れている。
+            assert_eq!(claim.0.spec.pinned_netns(), None, "{name}");
+            claim.release(&store).expect("release");
+            assert_eq!(state_of(&store, name), ContainerState::Created, "{name}");
+        }
+    }
+
+    /// NET-1・CORE-2・REPAIR-5（#3074）: プロセスが残り得る失敗（子を残し得る・上限超過・終了の失敗）では予約を返さず、
+    /// 予約の記録が残る（その場の detach と release を型で防ぐ）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn net1_core2_3074_launch_that_may_leave_a_process_returns_no_reservation() {
+        for (name, fail, may_leave, hang, code) in [
+            ("await-leave", true, true, false, ErrorCode::Internal),
+            ("await-hang", false, false, true, ErrorCode::Timeout),
+            ("await-term", false, false, false, ErrorCode::Internal),
+        ] {
+            let b = Bundle::new(name);
+            b.write_config(&valid_config());
+            std::fs::create_dir(b.dir.join("rootfs")).expect("rootfs");
+            let store = MemStateStore::new(Some(1));
+            create(&store, &OpRecorder::new(), &b.create_req(name)).expect("create");
+            let (launcher, _sink) = awaiting_launcher(fail);
+            launcher.pid.store(5174, Ordering::SeqCst);
+            launcher.may_leave.store(may_leave, Ordering::SeqCst);
+            launcher.fail_terminate.store(!hang, Ordering::SeqCst);
+            launcher.gate.set_open(!hang);
+            let failure = claimed_and_pinned(&store, &launcher, name)
+                .launch(
+                    &store,
+                    &OpRecorder::new(),
+                    &dynl(&launcher),
+                    &short_timeouts(),
+                )
+                .expect_err("must fail");
+            assert_eq!(failure.error.code(), code, "{name}");
+            assert!(failure.claim.is_none(), "{name}");
+            assert_still_claimed(&store, name);
+            launcher.gate.set_open(true);
+            if hang {
+                assert!(eventually(Duration::from_secs(10), || {
+                    launcher.terminations() == 1
+                }));
+            }
+        }
+        assert_eq!(take_unreaped_pid(5174).len(), 1);
     }
 
     /// `start_rejected_pinned` の、bundle の置き場を参加先の置き場に使う版。

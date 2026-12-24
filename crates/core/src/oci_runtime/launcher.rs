@@ -529,7 +529,8 @@ fn check_attach_hook_pairing(
 /// `JoinPinned` の起動オプションと参加先と、権限モデルの組を `build` で検査する(fork の前・副作用なし。
 /// D12・NET-1・SEC-1・CORE-3)。
 ///
-/// - `JoinPinned` で参加先が無い: `InvalidArgument`
+/// - `JoinPinned` で参加先が無い: `InvalidArgument`(予約の後で渡す印〔`LaunchOptions::with_deferred_netns_join`〕があれば通す。
+///   渡し忘れは `ClaimedNetnsStart::launch` が断る。#3074)
 /// - 参加先があるのに `JoinPinned` でない: `InvalidArgument`(取り違えを黙って無視しない)
 /// - `JoinPinned` が rootless の 2 種(特権ランチャー経由で ambient に `CAP_SYS_ADMIN` を持つ非 root を含む)以外の権限モデル:
 ///   `PermissionDenied`(rootful は `build` の先頭で拒否済みのため、ここには到達しない多重防御)
@@ -546,7 +547,8 @@ fn check_netns_join_pairing(
 ) -> Result<(), TraitError> {
     let pinned = options.is_some_and(|o| o.network() == LaunchNetworkMode::JoinPinned);
     let has_target = options.is_some_and(|o| o.netns_join().is_some());
-    if pinned && !has_target {
+    let deferred = options.is_some_and(LaunchOptions::netns_join_deferred);
+    if pinned && !has_target && !deferred {
         return Err(TraitError::new(
             ErrorCode::InvalidArgument,
             "the pinned network join mode requires a join target",
@@ -5595,10 +5597,14 @@ mod tests {
         let mode_only = options_with(&[], true, &[], LaunchIpcMode::Private)
             .with_network(LaunchNetworkMode::JoinPinned);
         let plain = options_with(&[], true, &[], LaunchIpcMode::Private);
+        // 参加先を予約の後で渡す印つき(#3074)は、参加先なしでも通る。
+        let deferred =
+            options_with(&[], true, &[], LaunchIpcMode::Private).with_deferred_netns_join();
         for p in [
             IsolationPrivilege::RootlessSingleId,
             IsolationPrivilege::RootlessSubordinateIds,
         ] {
+            assert!(check_netns_join_pairing(p, Some(&deferred)).is_ok());
             let e = check_netns_join_pairing(p, Some(&mode_only)).unwrap_err();
             assert_eq!(e.code(), ErrorCode::InvalidArgument);
             assert_eq!(
@@ -5609,13 +5615,15 @@ mod tests {
             assert!(check_netns_join_pairing(p, Some(&plain)).is_ok());
             assert!(check_netns_join_pairing(p, None).is_ok());
         }
-        let e = check_netns_join_pairing(IsolationPrivilege::RootfulHostRoot, Some(&joined))
-            .unwrap_err();
-        assert_eq!(e.code(), ErrorCode::PermissionDenied);
-        assert_eq!(
-            e.message(),
-            "the rootful privilege model is permanently refused by policy (SEC-5)"
-        );
+        for options in [&joined, &deferred] {
+            let e = check_netns_join_pairing(IsolationPrivilege::RootfulHostRoot, Some(options))
+                .unwrap_err();
+            assert_eq!(e.code(), ErrorCode::PermissionDenied);
+            assert_eq!(
+                e.message(),
+                "the rootful privilege model is permanently refused by policy (SEC-5)"
+            );
+        }
         assert!(
             check_netns_join_pairing(IsolationPrivilege::RootfulHostRoot, Some(&plain)).is_ok()
         );

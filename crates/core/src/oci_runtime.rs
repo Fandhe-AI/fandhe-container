@@ -174,9 +174,9 @@ pub use resources::{ByteLimit, CgroupsPath, IoThrottle, LinuxResourceLimits};
 #[doc(hidden)]
 pub use start::claim_start_with_pin_swap_for_test;
 pub use start::{
-    ClaimedStart, LAUNCHER_REPLY_GRACE, RecoveredStart, StartedContainer, claim_start,
-    launch_claimed, recover_interrupted_start, recover_interrupted_start_reported, start,
-    take_unreaped_processes,
+    ClaimedNetnsStart, ClaimedStart, LAUNCHER_REPLY_GRACE, NetnsLaunchFailure, RecoveredStart,
+    StartedContainer, claim_start, claim_start_awaiting_netns, launch_claimed,
+    recover_interrupted_start, recover_interrupted_start_reported, start, take_unreaped_processes,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use sysfs_mount::OciMountKind;

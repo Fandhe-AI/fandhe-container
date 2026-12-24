@@ -84,6 +84,8 @@ pub struct LaunchOptions {
     /// `network` が `JoinPinned` のときの参加先(それ以外では必ず `None`。モードと対で設定し、食い違いを内部に残さない。
     /// NET-1・SEC-1)。
     netns_join: Option<NetnsJoinTarget>,
+    /// 参加先を起動権の予約の後で渡す(真なら必ず `JoinPinned` で `netns_join` は `None`。NET-1・#3074)。
+    netns_join_deferred: bool,
     /// 管理ルート(`@container-etc/<id>`)の生成物のうち rootfs へ bind する種別(空なら載せない。NET-12)。
     etc_files: EtcFileSelection,
     /// init の stdin の扱い(既定 `Null`。SUP-7・CRI-6)。
@@ -117,6 +119,7 @@ impl std::fmt::Debug for LaunchOptions {
             .field("init", &self.init)
             .field("network", &self.network)
             .field("netns_join", &self.netns_join)
+            .field("netns_join_deferred", &self.netns_join_deferred)
             .field("etc_files", &self.etc_files)
             .field("stdin", &self.stdin)
             .field("pod_shm", &self.pod_shm)
@@ -189,6 +192,7 @@ impl LaunchOptions {
             init: false,
             network: LaunchNetworkMode::FromConfig,
             netns_join: None,
+            netns_join_deferred: false,
             etc_files: EtcFileSelection::default(),
             stdin: LaunchStdinMode::Null,
             pod_shm: None,
@@ -352,9 +356,10 @@ impl LaunchOptions {
     #[must_use]
     pub fn with_network(mut self, network: LaunchNetworkMode) -> Self {
         // `JoinPinned` は参加先と対でしか成り立たない。他のモードへ戻したら参加先を消す(食い違いを残さない)。
-        // `JoinPinned` を直接指定した場合の参加先の欠落は、start が `InvalidArgument` で拒否する。
+        // `JoinPinned` を直接指定した場合の参加先の欠落は、launcher の `build` と start が `InvalidArgument` で拒否する。
         if network != LaunchNetworkMode::JoinPinned {
             self.netns_join = None;
+            self.netns_join_deferred = false;
         }
         self.network = network;
         self
@@ -367,6 +372,19 @@ impl LaunchOptions {
     pub fn with_netns_join(mut self, target: NetnsJoinTarget) -> Self {
         self.network = LaunchNetworkMode::JoinPinned;
         self.netns_join = Some(target);
+        self.netns_join_deferred = false;
+        self
+    }
+
+    /// `JoinPinned` の参加先を、起動権の予約の後に渡すことにする(NET-1・CORE-2・PLUG-1・#3074)。
+    ///
+    /// attach が予約の後でしか行えない構成のための印。参加先は `claim_start_awaiting_netns` が返す
+    /// [`ClaimedNetnsStart`](crate::oci_runtime::ClaimedNetnsStart) へ渡す。`start`・`claim_start` はこの指定を拒否する。
+    #[must_use]
+    pub fn with_deferred_netns_join(mut self) -> Self {
+        self.network = LaunchNetworkMode::JoinPinned;
+        self.netns_join = None;
+        self.netns_join_deferred = true;
         self
     }
 
@@ -480,6 +498,11 @@ impl LaunchOptions {
     /// `JoinPinned` の参加先(それ以外では `None`)。
     pub fn netns_join(&self) -> Option<&NetnsJoinTarget> {
         self.netns_join.as_ref()
+    }
+
+    /// `JoinPinned` の参加先を予約の後で渡すか([`Self::with_deferred_netns_join`])。
+    pub fn netns_join_deferred(&self) -> bool {
+        self.netns_join_deferred
     }
 
     /// rootfs へ bind する管理ルートの生成物の種別(既定は空)。
@@ -647,6 +670,34 @@ mod tests {
         let opts = opts.with_network(LaunchNetworkMode::Host);
         assert_eq!(opts.network(), LaunchNetworkMode::Host);
         assert_eq!(opts.netns_join(), None);
+    }
+
+    /// NET-1・CORE-2（#3074）: 参加先を後で渡す印は `JoinPinned`・参加先なしと対で、参加先の指定か他のモードで消える。
+    #[test]
+    fn net1_core2_3074_deferred_join_is_exclusive_with_a_target() {
+        let target = NetnsJoinTarget::new("/run/n".into(), "/run/n/web".into(), 5, 4_026_532_008)
+            .expect("target");
+        let state = |o: &LaunchOptions| {
+            (
+                o.network(),
+                o.netns_join().is_some(),
+                o.netns_join_deferred(),
+            )
+        };
+        let plain = LaunchOptions::try_default().expect("default");
+        assert_eq!(state(&plain), (LaunchNetworkMode::FromConfig, false, false));
+        let deferred = plain
+            .with_netns_join(target.clone())
+            .with_deferred_netns_join();
+        assert_eq!(
+            state(&deferred),
+            (LaunchNetworkMode::JoinPinned, false, true)
+        );
+        assert!(format!("{deferred:?}").contains("netns_join_deferred: true"));
+        let joined = deferred.clone().with_netns_join(target);
+        assert_eq!(state(&joined), (LaunchNetworkMode::JoinPinned, true, false));
+        let host = deferred.with_network(LaunchNetworkMode::Host);
+        assert_eq!(state(&host), (LaunchNetworkMode::Host, false, false));
     }
 
     #[cfg(target_os = "linux")]

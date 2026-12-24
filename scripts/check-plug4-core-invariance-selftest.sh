@@ -16,6 +16,8 @@
 #   - PLUG4_BASE_REF 指定時（PR 判定）は HEAD のコミット tree を見る（作業ツリーの未コミット変更を混ぜない）。
 #     未指定時（ローカル実行）は作業ツリーの未コミット変更を含めて複製する
 #   - PLUG4_BASE_REF が解決できなければ失敗する（fail-closed）
+#   - 呼び出し側が増分ビルドを有効にしていても、core のビルドは増分なしで行う（Windows 以外。#5816。小さい
+#     fixture では rlib の揺れが出るとは限らないため、sha256 ではなく build.rs に届く CARGO_INCREMENTAL を見る）
 #   - 空白を含むパスを含む作業ツリー・コミットを複製できる（全 OS）
 #   - symlink を辿らず symlink のまま複製する（Windows 以外）: fixture の core に build.rs を置き、判定
 #     スクリプトが作る一時 workspace（ws）の docs/link が symlink でなければビルドを失敗させる。ローカル
@@ -35,6 +37,9 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 target="${PLUG4_SCRIPT:-${script_dir}/check-plug4-core-invariance.sh}"
+
+# 呼び出し側で増分ビルドが有効な状態を再現する（CI は 0 を設定するため、未設定に任せると検出できない）。
+export CARGO_INCREMENTAL=1
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -102,6 +107,10 @@ RS
       # 判定スクリプトの ws で docs/link が symlink のまま複製されていなければ core のビルドを失敗させる
       cat >"$fx/crates/core/build.rs" <<'RS'
 fn main() {
+    println!("cargo::rerun-if-env-changed=CARGO_INCREMENTAL");
+    if std::env::var("CARGO_INCREMENTAL").as_deref() != Ok("0") {
+        panic!("core must be built with CARGO_INCREMENTAL=0");
+    }
     let dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let link = std::path::Path::new(&dir).join("../../docs/link");
     match std::fs::symlink_metadata(&link) {

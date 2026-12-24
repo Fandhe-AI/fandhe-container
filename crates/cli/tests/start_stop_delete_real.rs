@@ -106,8 +106,8 @@ mod precondition;
 ))]
 mod linux {
     use std::fs;
-    use std::io::{Read, Write as _};
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::io::{ErrorKind, Read, Write as _};
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitCode, Stdio};
     use std::sync::mpsc;
@@ -233,6 +233,7 @@ mod linux {
 
     /// `exec` で起動される役。標準入力を EOF まで読み、cwd と合わせて stdout と stderr へ分けて返して終了コード 7 で終わる（#2712）。
     /// 末尾の `reopened` は、継承した fd ではなく `/dev/stdout`・`/dev/stderr` をパスで開き直して書く（#5869）。
+    /// root 以外では、pipe を逆向き（stdin へ書く・stdout と stderr を読む）に開くと `EACCES` になることも確かめる（SEC-5・#5876）。
     pub fn exec_echo() -> ! {
         let mut input = String::new();
         let read = std::io::stdin().read_to_string(&mut input);
@@ -247,6 +248,18 @@ mod linux {
                 .and_then(|mut f| f.write_all(b" reopened"));
             if let Err(e) = reopened {
                 eprint!(" {path}: {e}");
+            }
+        }
+        if fs::metadata("/proc/self").is_ok_and(|m| m.uid() != 0) {
+            for (fd, write) in [(0, true), (1, false), (2, false)] {
+                let path = format!("/proc/self/fd/{fd}");
+                if !fs::metadata(&path).is_ok_and(|m| m.file_type().is_fifo()) {
+                    continue;
+                }
+                let opened = fs::OpenOptions::new().read(!write).write(write).open(&path);
+                if !matches!(&opened, Err(e) if e.kind() == ErrorKind::PermissionDenied) {
+                    eprint!(" fd {fd} the wrong way: {opened:?}");
+                }
             }
         }
         std::process::exit(7);
@@ -269,6 +282,7 @@ mod linux {
         if maps_id(pid, "uid_map", 1000)? && maps_id(pid, "gid_map", 1000)? {
             cases.push((&["--user", "1000"], "out[] cwd[/tmp] reopened"));
             cases.push((&["--user", "1000:1000"], "out[] cwd[/tmp] reopened"));
+            cases.push((&["-i", "--user", "1000"], "out[hello\n] cwd[/tmp] reopened"));
         } else {
             println!(
                 "start_stop_delete_real: exec as a non-root user not applicable (id 1000 is not mapped)"

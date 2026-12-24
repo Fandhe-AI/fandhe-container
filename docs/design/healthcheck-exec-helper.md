@@ -26,11 +26,14 @@
 | helper の fd | 中身 | 作り方 |
 | --- | --- | --- |
 | 0 | 起動時の pidfd の複製 | `LaunchedProcess::launch_pidfd()` の `try_clone_to_owned()` を `Stdio::from(OwnedFd)` で渡す |
-| 1 | コマンドの出力（stdout・stderr を結合した 1 本）の子側 | `UnixStream::pair()`。親側は nonblocking |
-| 2 | 結果行・診断行の子側 | 同上 |
+| 1 | コマンドの出力（stdout・stderr を結合した 1 本）の子側 | `exec::command_output_pipe()`（mode 0222 の pipe）。親側だけ nonblocking |
+| 2 | 結果行・診断行の子側 | `UnixStream::pair()`。親側は nonblocking |
 
 - 不正な fd は fail-closed になる。core が pidfd と記録 pid を照合し、不一致を `exec_target_pidfd_mismatch` で拒否する
-- pipe ではなく `UnixStream` を使う理由は、(1) 読み取りを nonblocking で待たずに回せる（`sys` に poll ラッパーを足さない）、(2) コマンドの子孫が書き込み端を持ったまま残っても読み手が止まらない、(3) core の診断出力（`emit_diagnostic_line`）が AF_UNIX の stderr にだけ出るため
+- fd 1 を pipe にする理由（SUP-4・SUP-6・SEC-5・#5876）: socket の fd は、コマンドが `/dev/stdout`・`/dev/stderr`・`/proc/self/fd/1` をパスで開き直すと、user namespace や uid によらず `ENXIO` になる。mode を 0222（書き込みだけ）にする理由は `crates/supervisor/src/exec/command_pipe.rs` にある
+  - 読み手は止まらない: 親側を nonblocking にし、終了後の読み残しは `DRAIN_GRACE` で打ち切るので、コマンドの子孫が書き込み端を持ったまま残ってもよい。pipe の両端は別の open file description なので、`O_NONBLOCK` はコマンド側へ漏れない
+  - 制限: `CAP_DAC_OVERRIDE` の効かないコマンド（root 以外と、capability を落とした root）は、`O_RDWR` や読み取りでは開けない（`EACCES`）。バッファは既定 64 KiB（コマンドが `F_SETPIPE_SZ` で `pipe-max-size` まで変えられる）で、満杯の間は書き手が待つ
+- fd 2 を socketpair のままにする理由: 止める合図（8 章）も運ぶ双方向のチャネルで、core の診断出力（`emit_diagnostic_line`）が AF_UNIX の stderr にだけ出るため。コマンドへは渡さない
 - helper は `env_clear`・cwd `/`・`argv[0]` 固定。コマンドは `--` の後ろの argv 配列で渡す（シェルを通さない）。コマンドは実行中のプロセス自身の `/proc/<pid>/cmdline` でも見えるため、環境変数などの別経路にはしない
 
 ## 4. helper の処理順（`exec_helper::run_health_exec_main`）

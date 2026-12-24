@@ -280,6 +280,8 @@
 //!   `(st_dev, st_ino)` の記録と照合（launch の子から親への状態 pipe が要る）も未実装（REPAIR-3）
 //! - 実機前提の通し試験 `tests/exec.rs` の実行結果の記録（root を要し、CI ではビルドのみで実行していない）
 
+mod command_pipe;
+
 use std::io::Write as _;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -318,6 +320,8 @@ use fandhe_container_core::rlimits::Rlimits;
 use fandhe_container_core::traits::{
     CgroupPlacement, ContainerId, ContainerState, ErrorCode, StateRecord, TraitError,
 };
+
+pub use command_pipe::{command_output_pipe, command_stdin_pipe};
 
 use crate::container_options::env::EnvVar;
 use crate::seccomp_notify::{
@@ -1176,7 +1180,7 @@ pub fn run_command_with_pidfd_env(
 /// [`run_command_with_pidfd_env`] に、コマンドの stdout / stderr の取得先 `output` を足した入口
 /// （healthcheck の出力取得。SUP-4・SUP-6・SEC-4・#2441）。
 ///
-/// `output` は呼び出しプロセスが持つ書き込み可能な fd（ソケットの子側等）で、コマンドの fd 1・2 の両方へ付け替わる
+/// `output` は呼び出しプロセスが持つ書き込み可能な fd（healthcheck は [`command_output_pipe`] の書き端）で、コマンドの fd 1・2 の両方へ付け替わる
 /// （結合した 1 本。fd 0 は `/dev/null`）。worker が fork で継承した fd を複製して core の
 /// `spawn_exec_command_with_stdio` へ渡し、コマンドの子が `close_range` の前に付け替える。コマンドへ渡る host の
 /// fd はこの 1 本だけで、読み手（呼び出しプロセスの外側）は読み取りしかしない前提。コマンドが `SIGPIPE` を無視して
@@ -1214,9 +1218,9 @@ pub fn run_command_with_pidfd_output(
 /// 注意: stdin の相手側が socketpair の場合、コマンドが fd 0 へ書き戻したデータを相手側は解釈してはならない
 /// （本番の `ExecStreamLauncher`〔plugin-cri の `exec_launcher`。#3761〕が socketpair の端を渡す。stdin の stall 期限もそちらが持つ）。
 ///
-/// コマンドが `/dev/stdout` をパスで開き直せるのは pipe のときだけ（SUP-6・SEC-5）。CLI の `exec` は mode 0666 の pipe を
-/// 渡すので root 以外でも開ける。CRI の exec と healthcheck は socketpair なので root でも `ENXIO` になり、所有者や mode では
-/// 直らない。直すには pipe に替える必要がある（socketpair を選んだ理由は `docs/design/cri-streaming-server.md`）。
+/// コマンドが `/dev/stdout` をパスで開き直せるのは pipe のときだけ（SUP-6・SEC-5）。CLI の `exec` は
+/// [`command_stdin_pipe`] と [`command_output_pipe`]、healthcheck は後者を渡すので、root 以外でも開ける。CRI の exec は socketpair のままで、
+/// uid によらず `ENXIO` になる（#5876）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExecStdio<'a> {
     /// コマンドの fd 0。

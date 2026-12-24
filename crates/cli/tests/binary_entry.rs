@@ -1383,8 +1383,8 @@ fn sup6_cli1_2712_rerun_relays_the_standard_streams() {
     }
 }
 
-/// SUP-6・SEC-5・SEC-1（#5869）: スコープの内側へ渡す pipe は、どの uid でもパスで開き直せるよう 0666。利用者から渡された
-/// fd は、ファイルでも pipe でも所有者と mode が変わらない。
+/// SUP-6・SEC-5・SEC-1（#5869）: スコープの内側へ渡す pipe は、どの uid でもパスで開き直せるよう、stdin が 0444、
+/// stdout・stderr が 0222（逆向きには開かせない。#5876）。利用者から渡された fd は、ファイルでも pipe でも所有者と mode が変わらない。
 #[cfg(target_os = "linux")]
 #[test]
 fn sup6_sec5_5869_only_the_relay_pipes_are_reopenable() {
@@ -1431,7 +1431,7 @@ fn sup6_sec5_5869_only_the_relay_pipes_are_reopenable() {
     assert_eq!(text, "err\n");
     assert_eq!(
         std::fs::read_to_string(&path).expect("caller file"),
-        "666 fifo\n666 fifo\n666 fifo\nin"
+        "444 fifo\n222 fifo\n222 fifo\nin"
     );
 }
 

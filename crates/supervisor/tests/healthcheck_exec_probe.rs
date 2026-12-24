@@ -227,6 +227,24 @@ mod linux {
                     },
                 );
             }
+            "hc-reopen" => {
+                let reopened = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/proc/self/fd/1")
+                    .and_then(|mut f| f.write_all(b"reopened\n"));
+                if let Err(e) = reopened {
+                    let _ = writeln!(out, "{e}");
+                }
+                write_line(
+                    &mut err,
+                    HealthExecLine::Exited {
+                        code: 0,
+                        healthy: true,
+                        audit: na,
+                        exit_audit: na,
+                    },
+                );
+            }
             "hc-noisy" => {
                 for i in 0..20 {
                     let _ = writeln!(err, "{{\"component\":\"fake\",\"n\":{i}}}");
@@ -363,6 +381,12 @@ mod linux {
             })
         ));
         ok("hc-healthy");
+
+        // コマンドの出力の fd は、パスで開き直しても書ける（SUP-4・SUP-6・#5876）。
+        let (r, rep, _) = run("hc-reopen", secs(10));
+        assert_eq!(r, Ok(HealthStatus::Healthy));
+        assert_eq!(String::from_utf8_lossy(&rep.output), "reopened\n");
+        ok("hc-reopen");
 
         let (r, rep, _) = run("hc-unhealthy", secs(10));
         assert_eq!(r, Ok(HealthStatus::Unhealthy));

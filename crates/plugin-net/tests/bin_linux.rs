@@ -1,12 +1,13 @@
-//! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723）。Linux だけで動く。
+//! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 1 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 2 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 mod support;
 
+use std::ffi::OsString;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
@@ -19,9 +20,11 @@ use fandhe_container_net::network::{NetworkName, NetworkResourceNames};
 use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
 use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
 use fandhe_container_plugin::{
-    NetworkBody, NetworkNameBody, NetworkRequest, NetworkResponse, PLUGIN_SOCKET_ENV,
-    PluginErrorCode, UdsStream,
+    NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkNetnsBody,
+    NetworkRequest, NetworkResponse, NetworkRpcNetnsPath, PLUGIN_SOCKET_ENV, PluginErrorCode,
+    RuntimeId, UdsStream,
 };
+use fandhe_container_plugin_net::recorded::netns_dir;
 use support::{
     Host, assert_disconnected, attach, attach_container, call, cidr, create, delete, detach, name,
 };
@@ -29,6 +32,8 @@ use support::{
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-net");
 /// 製品の bridge の名前の接頭辞（`crates/net/src/network.rs` の `BRIDGE_PREFIX`）。
 const BRIDGE_PREFIX: &str = "fcbr";
+/// 製品の host 側 veth の名前の接頭辞（同じファイルの `VETH_HOST_PREFIX`）。
+const VETH_PREFIX: &str = "fcvh";
 const DEADLINE: Duration = Duration::from_secs(60);
 
 /// bin の終了を期限つきで待つスレッド。結果は（終了コード, stderr）。stdout は常に空。
@@ -69,12 +74,17 @@ fn assert_failure_line(stderr: &str, op: &str, code: PluginErrorCode) {
 
 /// 自プロセスの net namespace にある製品の bridge の名前（bin の子プロセスと同じ namespace）。
 fn bridges() -> Vec<String> {
+    links(BRIDGE_PREFIX)
+}
+
+/// 自プロセスの net namespace にある、名前が `prefix` で始まるデバイス。
+fn links(prefix: &str) -> Vec<String> {
     std::fs::read_to_string("/proc/self/net/dev")
         .expect("net/dev")
         .lines()
         .filter_map(|l| l.split_once(':'))
         .map(|(n, _)| n.trim().to_owned())
-        .filter(|n| n.starts_with(BRIDGE_PREFIX))
+        .filter(|n| n.starts_with(prefix))
         .collect()
 }
 
@@ -98,6 +108,13 @@ fn define(state_root: &Path, definition: &NetworkDefinition) {
 
 fn bridge_definition(name: &str) -> NetworkDefinition {
     NetworkDefinition::bridge(name, prefix("10.89.1.0", 24)).expect("definition")
+}
+
+/// ホストの namespace では動かない（前提を満たさなければ、何も作る前に失敗する）。
+#[track_caller]
+fn require_fresh_ns(kind: &str) {
+    let ns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/{kind}")).expect("namespace");
+    assert_ne!(ns("self"), ns("1"), "run in a fresh {kind} namespace");
 }
 
 type Reply = Result<NetworkResponse, (PluginErrorCode, String)>;
@@ -228,8 +245,7 @@ fn net1_4723_bin_reads_definitions_under_the_state_root() {
 #[test]
 #[ignore = "requires root in a fresh network namespace (unshare --net): NET-1, #4723"]
 fn net1_4723_network_outlives_the_plugin_that_created_it() {
-    let netns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/net")).expect("netns");
-    assert_ne!(netns("self"), netns("1"), "run under `unshare --net`");
+    require_fresh_ns("net");
     assert_eq!(bridges(), Vec::<String>::new());
     let host = Host::bind();
     let root = host.state_root();
@@ -284,6 +300,98 @@ fn net1_4723_network_outlives_the_plugin_that_created_it() {
     );
     let ops = close(s, running);
     assert_eq!(count(&ops, "net.rpc.delete_network"), Some((1, 1)));
+}
+
+/// NET-1・PLUG-1・SEC-1・D12（実機前提）: attach は netns を作って veth でつなぎ、応答の (dev, ino) は pin の実体と一致する。
+/// 接続したのと別のプロセスが記録だけで切り離し、veth・pin・記録を残さない。再 attach は `ALREADY_EXISTS`、2 回目の
+/// detach は `NOT_FOUND`。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #4724"]
+fn net1_4724_attach_is_detached_by_another_plugin_process() {
+    require_fresh_ns("net");
+    require_fresh_ns("mnt");
+    // net は shared なマウントの上に pin を置かない。製品で private にするのは起動側（#5832）。
+    let mut private = Command::new("mount");
+    private.args(["--make-rprivate", "/"]);
+    let out = reap::output_within(&mut private, DEADLINE).expect("mount");
+    assert!(out.status.success(), "{out:?}");
+
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+    let pins = netns_dir(&root);
+    // （確定したメンバーの ID, 意図記録の数, 接続の請求書の数）
+    let records = || {
+        let store = NetworkStore::open(&root).expect("store");
+        let global = store.lock_global_exclusive().expect("global lock");
+        let web = NetworkName::new("web").expect("name");
+        let guard = global.lock_network(&web).expect("lock");
+        let members = guard.members().expect("members");
+        let ids: Vec<_> = members.iter().map(|m| m.id().as_str().to_owned()).collect();
+        let intents = guard.member_intents().expect("intents").len();
+        let claims = guard.reclaim_records().expect("reclaim").attach.len();
+        (ids, intents, claims)
+    };
+
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
+    let attached = call(&mut s, 2, attach("web"));
+    let pin = std::fs::metadata(pins.join("c1")).expect("pin");
+    let own = std::fs::metadata("/proc/self/ns/net").expect("own netns");
+    assert_eq!(pin.dev(), own.dev(), "pin must be on nsfs");
+    assert_ne!(pin.ino(), own.ino(), "container must get its own netns");
+    assert_eq!(
+        attached,
+        Ok(NetworkResponse::Attached(NetworkAttachedBody {
+            network: name("web"),
+            container: RuntimeId::new("c1").expect("id"),
+            address: cidr("10.89.1.2", 24),
+            gateway: Some("10.89.1.1".parse().expect("addr")),
+            netns: NetworkNetnsBody {
+                name: name("c1"),
+                path: NetworkRpcNetnsPath::new(pins.join("c1").to_str().expect("utf8"))
+                    .expect("path"),
+                dev: pin.dev(),
+                ino: pin.ino(),
+            },
+        }))
+    );
+    assert_eq!(
+        call(&mut s, 3, attach("web")),
+        failure(PluginErrorCode::AlreadyExists, "member already exists")
+    );
+    let ops = close(s, running);
+    assert_eq!(count(&ops, "net.rpc.attach"), Some((1, 1)));
+    assert_eq!(links(VETH_PREFIX).len(), 1);
+    assert_eq!(records(), (vec!["c1".to_owned()], 0, 0));
+
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    assert_eq!(
+        call(&mut s, 1, detach("web")),
+        Ok(NetworkResponse::Detached(NetworkMemberBody {
+            network: name("web"),
+            container: RuntimeId::new("c1").expect("id"),
+        }))
+    );
+    assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
+    assert_eq!(records(), (vec![], 0, 0));
+    // 置き場に残るのは、空になった所有記録のディレクトリだけ。
+    let entries = |dir: &Path| -> Vec<_> {
+        let dir = std::fs::read_dir(dir).expect("read_dir");
+        dir.map(|e| e.expect("entry").file_name()).collect()
+    };
+    assert_eq!(entries(&pins), [".owned"]);
+    assert_eq!(entries(&pins.join(".owned")), Vec::<OsString>::new());
+    assert_eq!(
+        call(&mut s, 2, detach("web")),
+        failure(PluginErrorCode::NotFound, "member not found")
+    );
+    call(&mut s, 3, delete("web")).expect("delete");
+    assert_eq!(bridges(), Vec::<String>::new());
+    let ops = close(s, running);
+    assert_eq!(count(&ops, "net.rpc.detach"), Some((1, 1)));
 }
 
 /// PLUG-1・REPAIR-2: 壊れたフレーム・上限超過・復号できない本体は、応答せずに切断して終了コード 4 になる。

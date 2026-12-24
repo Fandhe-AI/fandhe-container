@@ -296,6 +296,17 @@ mod linux {
                 ));
             }
         }
+        // 不在のコマンド: 終了コードは 127 のまま、最後の行が失敗した段を示す（ERR-1・#5865）。前の行は子の自由文。
+        let args = ["--root", root_s, "exec", id_s, "/missing-command"];
+        let out = run_cli(cli, &args, START_TIMEOUT)?;
+        let want = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"NOT_FOUND\",\"message\":\"exec stage open_entrypoint: the exec child could not open the entrypoint\"}";
+        if (out.code, out.stdout.as_str(), out.stderr.lines().last()) != (Some(127), "", Some(want))
+        {
+            return Err(format!(
+                "exec of a missing command: want exit 127 last stderr line {want:?}, got exit {:?} stdout {:?} stderr {:?}",
+                out.code, out.stdout, out.stderr
+            ));
+        }
         Ok(())
     }
 

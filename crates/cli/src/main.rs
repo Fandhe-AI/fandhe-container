@@ -216,6 +216,10 @@ fn with_fallback_message(
     use fandhe_container_core::oci_runtime::OciRuntimeError;
     match exit {
         CliExit::Error(e) => CliExit::Error(CliError::new(e.code(), FALLBACK_LONG_MESSAGE)),
+        CliExit::NotStarted { exit_code, error } => CliExit::NotStarted {
+            exit_code: *exit_code,
+            error: CliError::new(error.code(), FALLBACK_LONG_MESSAGE),
+        },
         CliExit::Runtime(e) => CliExit::Runtime(OciRuntimeError::new(
             e.op(),
             e.code(),
@@ -378,9 +382,14 @@ mod tests {
         let error = |message: String| CliExit::Error(CliError::new(ErrorCode::NotFound, message));
         let long = "\"".repeat(FALLBACK_MAX);
         let runtime = OciRuntimeError::new(LifecycleOp::Start, ErrorCode::NotFound, &long);
+        let not_started = CliExit::NotStarted {
+            exit_code: std::num::NonZeroU8::new(127).expect("non-zero"),
+            error: CliError::new(ErrorCode::NotFound, &long),
+        };
         for (exit, op) in [
             (error(long), None),
             (CliExit::Runtime(runtime), Some("start")),
+            (not_started, None),
         ] {
             let out = fallback_bytes(true, &NOTICE.repeat(64), &exit);
             assert!(out.len() <= FALLBACK_MAX, "{} bytes", out.len());

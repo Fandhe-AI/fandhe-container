@@ -59,6 +59,7 @@ pub(super) fn run_exec(
 mod linux {
     use std::ffi::{OsStr, OsString};
     use std::io::Read;
+    use std::num::NonZeroU8;
     use std::os::fd::{AsFd as _, BorrowedFd};
     use std::os::unix::fs::FileTypeExt as _;
     use std::os::unix::process::ExitStatusExt as _;
@@ -98,6 +99,9 @@ mod linux {
 
     /// pidfd の受け渡しに割り当てる上限（全体の期限の内側で打ち切る。REPAIR-5）。
     const HANDOVER_BUDGET: Duration = Duration::from_secs(5);
+
+    /// 準備の失敗の終了コード（core の `EXIT_SETUP_FAILED` と同じ値。照合は単体試験）。
+    const SETUP_FAILED: NonZeroU8 = NonZeroU8::new(125).unwrap();
 
     /// 監査の記録先を作る注入点（本番は [`production_sink`]）。引数は検査済みの状態ルート。
     type SinkFactory<'a> = dyn Fn(&Path) -> Result<Box<dyn AuditSink>, TraitError> + 'a;
@@ -221,8 +225,8 @@ mod linux {
     ///
     /// 終了コード（ERR-2 との重なり）:
     /// - コマンドが起動した（`ExecExit::Command`）: `Exited(n)` は `n`、`Signaled(s)` は `128 + s`。
-    /// - コマンドが起動していない（`ExecExit::SetupFailed`。`execve` 前の失敗）: 子の終了状態をそのまま返す
-    ///   （通常 125 / 126 / 127）。分離違反の拒否は supervisor 側で層 `entrypoint` の監査に 1 件記録済み。
+    /// - コマンドが起動していない（`ExecExit::SetupFailed`。`execve` 前の失敗）: 子の終了状態（通常 125 / 126 / 127）と、
+    ///   段を示す構造化エラー 1 行（[`cli_exit`]）。分離違反の拒否は supervisor 側で層 `entrypoint` の監査に 1 件記録済み。
     /// - 拒否・期限超過・到達不能（`run_command_with_pidfd` の `Err`、pidfd の受け渡しの失敗等）: エラーコードを ERR-2 の
     ///   `OCI_EXIT_*`（1〜10）に写し、stderr に `{"code","message"}` の 1 行を出す。
     /// - `--cwd`・`process.cwd` の拒否も同じ: 規則に反する値・symlink・非ディレクトリは 2、不在は 3（コンテナの不在と同じ
@@ -240,7 +244,27 @@ mod linux {
         code.unwrap_or(OCI_EXIT_INTERNAL.get())
     }
 
-    /// 配線の本体。成功は「コマンドの終了コード」（コマンドが起動していない場合の子の終了状態を含む）、
+    /// 子の結果を CLI の結果へ写す。コマンドが起動していなければ [`CliExit::NotStarted`]（SUP-6・ERR-1）。
+    ///
+    /// - message: `exec stage <段名>: <段の固定文>`。パスなどコンテナ側が決める文字列は入れない（SEC-1）。
+    ///   子は別に自由文の 1 行（パスを含みうる）を stderr へ書く。launch・CRI と共有する core の挙動
+    /// - 子が状態を書かずに 0 で終わったとき: コマンドの成功に見せないよう 125 にする
+    fn cli_exit(exit: ExecExit) -> CliExit {
+        let status = child_exit_code(exit.child_exit());
+        let ExecExit::SetupFailed { code, step, .. } = exit else {
+            return CliExit::Executed(status);
+        };
+        let message = step.map_or_else(
+            || "the exec command did not start".to_owned(),
+            |s| format!("exec stage {}: {}", s.as_str(), s.message()),
+        );
+        CliExit::NotStarted {
+            exit_code: NonZeroU8::new(status).unwrap_or(SETUP_FAILED),
+            error: CliError::new(code, message),
+        }
+    }
+
+    /// 配線の本体。成功は子の結果（コマンドが起動していない [`ExecExit::SetupFailed`] を含む）、
     /// 失敗は基盤側の構造化エラー。
     ///
     /// 配線の順（なぜこの順か）:
@@ -278,7 +302,7 @@ mod linux {
         id: &ContainerId,
         request: &ExecRequest,
         timeout: Duration,
-    ) -> Result<u8, TraitError> {
+    ) -> Result<ExecExit, TraitError> {
         let started = Instant::now();
         let total_deadline = started.checked_add(timeout).unwrap_or(started);
 
@@ -338,7 +362,7 @@ mod linux {
             remaining,
             sink.as_ref(),
         ) {
-            Ok(exit) => Ok(child_exit_code(exit.child_exit())),
+            Ok(exit) => Ok(exit),
             // 拒否は記録の成否に関わらず覆らない。記録の失敗は sink が通知し、出せなかった行は main が出す。
             Err(AuditedRejection { error, .. }) => Err(error),
         }
@@ -1000,7 +1024,7 @@ mod linux {
             scoped_timeout(remaining),
         );
         match result {
-            Ok(code) => (CliExit::Executed(code), false),
+            Ok(exit) => (cli_exit(exit), false),
             Err(e) => (failure(&e), false),
         }
     }
@@ -1011,8 +1035,8 @@ mod linux {
         CliExit::Error(CliError::new(e.code(), e.message()))
     }
 
-    /// 試験専用: pidfd の取得元と実行役を、記録を 1 件だけ本番の sink へ渡して拒否する偽物に差し替える口
-    /// （SEC-4・REPAIR-12・#4929）。本番のビルドには存在しない（`lib.rs`）。
+    /// 試験専用: pidfd の取得元と実行役を、決めた結果を返す偽物に差し替える口（SEC-4・SUP-6・REPAIR-12）。
+    /// 本番のビルドには存在しない（`lib.rs`）。
     ///
     /// 通らない部分: supervisor との接続と、本番の実行役（supervisor の `exec`）が拒否を sink へ渡す所。
     #[cfg(feature = "start-test-support")]
@@ -1020,11 +1044,16 @@ mod linux {
         use std::num::NonZeroU32;
 
         use fandhe_container_core::audit_log::record_exit_signal;
+        use fandhe_container_core::exec::ExecChildStep;
         use fandhe_container_supervisor::control::{ExecCreatedNotifier, ExecHandover};
 
         use super::*;
 
-        /// 差し替えを有効にする環境変数（値は問わない）。
+        /// 差し替えを有効にする環境変数。値ごとの結果:
+        /// - `command`: コマンドが起動し 127 で終わる
+        /// - `silent`: 子が状態を書かずに 0 で終わる
+        /// - `ExecChildStep` の段名: その段で失敗し、`NotFound`・127 で終わる
+        /// - ほか: 記録を 1 件 sink へ渡して拒否する
         const ENV: &str = "FANDHE_CONTAINER_TEST_EXEC_REJECT";
 
         struct Fake;
@@ -1048,7 +1077,7 @@ mod linux {
             }
         }
 
-        fn reject(
+        fn run(
             record: &StateRecord,
             _pidfd: BorrowedFd<'_>,
             _request: &ExecRequest,
@@ -1056,11 +1085,34 @@ mod linux {
             _timeout: Duration,
             audit: &dyn AuditSink,
         ) -> Result<ExecExit, AuditedRejection<TraitError>> {
+            if let Some(exit) = scripted_exit() {
+                return Ok(exit);
+            }
             let _ = record_exit_signal(31, 1234, Some(record.status().id()), audit);
             Err(AuditedRejection::not_applicable(TraitError::new(
                 ErrorCode::PermissionDenied,
                 "rejected by the test runner",
             )))
+        }
+
+        /// 環境変数の値が決める子の結果（拒否の値は `None`）。
+        fn scripted_exit() -> Option<ExecExit> {
+            let value = std::env::var(ENV).ok()?;
+            let (status, code, step) = match value.as_str() {
+                "command" => return Some(ExecExit::Command(ChildExit::Exited(127))),
+                "silent" => (0, ErrorCode::Internal, None),
+                token => (
+                    127,
+                    ErrorCode::NotFound,
+                    Some(ExecChildStep::from_token(token)?),
+                ),
+            };
+            Some(ExecExit::SetupFailed {
+                exit: ChildExit::Exited(status),
+                violation: None,
+                code,
+                step,
+            })
         }
 
         /// 環境変数があれば偽物を、無ければ渡されたものを返す。
@@ -1069,7 +1121,7 @@ mod linux {
             runner: &'a Runner<'a>,
         ) -> (&'a dyn ExecPidfdSource, &'a Runner<'a>) {
             if std::env::var_os(ENV).is_some() {
-                (&Fake, &reject)
+                (&Fake, &run)
             } else {
                 (source, runner)
             }

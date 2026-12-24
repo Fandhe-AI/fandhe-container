@@ -1680,6 +1680,51 @@ fn sec4_4929_exec_reports_audit_failure_at_process_limit() {
     assert_eq!(lines[1], REJECTED_JSON);
 }
 
+/// SUP-6・ERR-1・#5865: 準備の段の失敗は、終了コードを保ったまま段を示すエラー行を利用者の stderr へ出す。
+/// コマンド自身の 127 ではエラー行を出さない。状態を書かずに 0 で終わった子は 125。
+#[cfg(target_os = "linux")]
+#[test]
+fn sup6_err1_5865_exec_reports_the_failed_stage() {
+    let t = ExecRerun::new("rr-stage");
+    let error = |code: &str, message: &str| {
+        format!(
+            "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{code}\",\"message\":\"{message}\"}}\n"
+        )
+    };
+    for (result, exit, stderr) in [
+        (
+            "open_entrypoint",
+            127,
+            error(
+                "NOT_FOUND",
+                "exec stage open_entrypoint: the exec child could not open the entrypoint",
+            ),
+        ),
+        (
+            "cgroup_join",
+            127,
+            error(
+                "NOT_FOUND",
+                "exec stage cgroup_join: the exec child could not join its child cgroup",
+            ),
+        ),
+        (
+            "silent",
+            125,
+            error("INTERNAL", "the exec command did not start"),
+        ),
+        ("command", 127, String::new()),
+    ] {
+        let out = t.run(
+            &format!("FANDHE_CONTAINER_TEST_EXEC_REJECT={result} exec \"$@\""),
+            "30",
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stderr), stderr, "{result}");
+        assert_eq!(out.status.code(), Some(exit), "{result}");
+        assert!(out.stdout.is_empty(), "{result}");
+    }
+}
+
 /// REPAIR-5（#4929）: 子の stderr が満杯の pipe でも、通知を諦めて本来の終了コードで終わる。
 #[cfg(target_os = "linux")]
 #[test]

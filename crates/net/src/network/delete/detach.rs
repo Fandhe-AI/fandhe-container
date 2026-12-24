@@ -3,7 +3,7 @@
 //! `delete_network` はネットワーク全体を一括で解放するが、共有ネットワークでは他のコンテナを残したまま
 //! 1 件だけを外す必要がある（CRI の `NetworkPlugin::detach` の attach 済みの分岐、stack / CLI の
 //! 「最後の detach → delete_network」。`docs/design/network-wiring.md` D11・D13）。本モジュールはその本体で、
-//! 呼び出し元は plugin-cri の `LinuxNetsetup::detach`（Linux）と試験。bridge と専用 nft テーブルには触れず、
+//! 呼び出し元は plugin-net の `LinuxNetsetup::detach`（Linux）と試験。bridge と専用 nft テーブルには触れず、
 //! 他のコンテナの公開（DNAT ルール・受け口の予約）・veth・IPAM のアドレスに影響しない。
 //!
 //! # 手順（`detach_container_with`。OS 非依存。カーネル操作は `DeleteOps` で差し替える）

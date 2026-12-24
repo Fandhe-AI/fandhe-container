@@ -3,7 +3,7 @@
 //! `attach_container` が失敗して `ContainerAttachError::rollback` の `leftover` が残ったとき、その資源が
 //! 「この接続が作ったもの」だと後から証明するための情報（ネットワーク名・bridge の所有トークン・endpoint）を
 //! 固定テキストの記録へ符号化・復号する。作成失敗の請求書（`FailedCreateClaim`）と同じ厳密さで、
-//! 呼び出し側 plugin-cri の `ReclaimStore` が `<状態ルート>/.cri/net/pending-reclaim/attach/` に永続化し、
+//! 呼び出し側 plugin-net の `ReclaimStore` が `<状態ルート>/.cri/net/pending-reclaim/attach/` に永続化し、
 //! 再起動後は `network::reclaim_failed_attach`（Linux のみ）が所有を確かめてから回収する。
 //! 置き場所・排他は呼び出し側の責務（`docs/design/network-reclaim-persistence.md`）。
 //!

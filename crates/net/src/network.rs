@@ -440,7 +440,7 @@ pub struct NetworkCreateError {
 /// plugin-net の netsetup が作成失敗の回収待ちの記録に保持し、削除要求で回収に使う。
 ///
 /// プロセスをまたぐ永続化は [`FailedCreateClaim::to_record`] / [`FailedCreateClaim::from_record`] の固定テキスト記録で行う
-/// （置き場所・排他は呼び出し側 plugin-cri の責務。`docs/design/network-reclaim-persistence.md`）。
+/// （置き場所・排他は呼び出し側 plugin-net の責務。`docs/design/network-reclaim-persistence.md`）。
 /// 記録は信頼しない入力として厳密に検証するが、所有の最終的な判定はカーネル側の別名・userdata と
 /// トークンの完全一致で行う。トークン内の pid は発行したプロセスのもので、再起動後の照合は
 /// 名前と接頭辞だけで成り立つため直さない。

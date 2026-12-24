@@ -41,7 +41,8 @@ const GLOBAL_WITH_VALUE: [&str; 2] = ["--root", "--pasta-path"];
 /// サブコマンドごとの中継の期限（REPAIR-5）。どれも有限。
 ///
 /// - `exec`・`logs`・`up`: 対話・追従・長時間のため表の最大 [`MAX_RELAY_TIMEOUT`]（24 時間）
-/// - `image`・`create`: pull を伴いうるため 15 分。`start`・`stop`・`kill`・`delete`: 2 分
+/// - `stop`: 同じく最大。止まらないときの期限はゲスト側の `stop` が持つ（SUP-9）
+/// - `image`・`create`: pull を伴いうるため 15 分。`start`・`kill`・`delete`: 2 分
 /// - それ以外・不明・サブコマンドなし: 60 秒
 pub fn relay_deadline(args: &[OsString]) -> Duration {
     let mut it = args.iter();
@@ -55,9 +56,9 @@ pub fn relay_deadline(args: &[OsString]) -> Duration {
         }
     };
     match sub {
-        Some("exec" | "logs" | "up") => MAX_RELAY_TIMEOUT,
+        Some("exec" | "logs" | "up" | "stop") => MAX_RELAY_TIMEOUT,
         Some("image" | "create") => Duration::from_secs(15 * 60),
-        Some("start" | "stop" | "kill" | "delete") => Duration::from_secs(120),
+        Some("start" | "kill" | "delete") => Duration::from_secs(120),
         _ => Duration::from_secs(60),
     }
 }
@@ -928,7 +929,7 @@ mod tests {
             relay_deadline(&args(&["--root", "/r", "kill", "c"])),
             m(120)
         );
-        assert_eq!(relay_deadline(&args(&["stop", "c"])), m(120));
+        assert_eq!(relay_deadline(&args(&["stop", "c"])), day);
         assert_eq!(relay_deadline(&args(&["list"])), m(60));
         assert_eq!(relay_deadline(&args(&["unknown"])), m(60));
         assert_eq!(relay_deadline(&args(&[])), m(60));

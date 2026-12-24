@@ -18,7 +18,7 @@
 //!   （[`PersistentImageStore::with_rootfs_reclaim`]。展開設定が未確定なら依頼しない。失敗はログだけで `remove` の結果は
 //!   変えない。[`crate::rootfs_reclaim`]。#5395）
 //! - 本番では、oci の在庫から manifest が消えた記録を起動時と書き込みのときに落とす（`drop_unpublished`・
-//!   [`PersistentImageStore::reconcile_with_inventory`]。在庫が読めない・在庫ファイルが無いときは落とさない）
+//!   `PersistentImageStore::reconcile_with_inventory`。在庫が読めない・在庫ファイルが無いときは落とさない）
 //! - `InUse` のときは [`PersistentImageStore::with_ref_reconcile`] で渡した状態ストアで参照を照合し、状態が無いと確かめた
 //!   参照を外せたら 1 回だけ再試行する（排他区間の外。`crate::image_refs::reconcile_refs`）
 //!
@@ -45,6 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use fandhe_container_core::traits::StateStore;
 use fandhe_container_cri::error::CriError;
@@ -52,13 +53,15 @@ use fandhe_container_cri::image_service::{
     ImageRecord, ImageStore, ImageStoreError, InMemoryImageStore, MAX_IMAGE_RECORDS_FILE_BYTES,
     RemoveOutcome, decode_image_records, encode_image_records,
 };
-use fandhe_container_oci::error::OciError;
+use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::ImageStore as OciImageStore;
 use fandhe_container_oci::image_management::{
     ContainerRefId, IMAGE_INVENTORY_FILE_NAME, ImageRmOptions, ImageRmPlan, ImageRmTarget,
     ReferenceTable, StoppedContainers, TagKey,
 };
-use fandhe_container_oci::instrument::{NoopOciOpRecorder, OciOpRecorder};
+use fandhe_container_oci::instrument::{
+    NoopOciOpRecorder, OciOpKind, OciOpOutcome, OciOpRecorder, OciOpSample,
+};
 use fandhe_container_oci::layer::extract::ExtractOptions;
 use fandhe_container_oci::reference::{Digest, ImageReference, Reference};
 
@@ -163,7 +166,7 @@ impl PersistentImageStore {
     ///
     /// `PullImage` の publish と `upsert` の間に `RemoveImage` が在庫まで外すと、記録だけが戻って中身の無いイメージに見えるため。
     /// 検査は記録を書くのと同じ `@lock` の区間で行うので、在庫を外す処理とは必ずどちらかが後に見る。
-    /// 有効なら、書き込みの区間で manifest の消えた既存の記録も落とす（[`Self::reconcile_with_inventory`] と同じ規則）。
+    /// 有効なら、書き込みの区間で manifest の消えた既存の記録も落とす（`reconcile_with_inventory` と同じ規則）。
     /// 本番の組み立て（`crate::adapter::production_image_store_in`）だけで有効にする。試験の puller は oci の在庫へ publish しない。
     #[must_use]
     pub fn with_published_check(mut self) -> Self {
@@ -174,13 +177,37 @@ impl PersistentImageStore {
     /// oci の在庫から manifest が消えた記録を落とし、落とした件数を返す（起動時に 1 回呼ぶ。OCI-7・CRI-1・CRI-2）。
     ///
     /// - 前提: [`Self::with_published_check`] を有効にしていること（無効なら何も落とさない）
-    /// - エラー: 排他・在庫・記録のどれかが読めない。このとき記録もメモリ表示も変えない
-    pub fn reconcile_with_inventory(&self) -> Result<usize, ImageStoreError> {
-        self.commit_with(
-            PRODUCTION_OPS,
-            |_, _, dropped| Ok(Change::Keep(dropped)),
+    /// - エラー: 排他・在庫・記録のどれかが読めない（記録もメモリ表示も変えない）、または落とした記録を書けない（`commit_with`）
+    /// - 記録: 成否と所要時間を `ReconcileImageRecords` で 1 件（REPAIR-4）
+    pub(crate) fn reconcile_with_inventory(&self) -> Result<usize, ImageStoreError> {
+        self.reconcile_with(PRODUCTION_OPS)
+    }
+
+    fn reconcile_with(&self, ops: WriteOps) -> Result<usize, ImageStoreError> {
+        let started = Instant::now();
+        let r = self.commit_with(
+            ops,
+            |_, _, dropped| {
+                Ok(if dropped > 0 {
+                    Change::Write(dropped)
+                } else {
+                    Change::Keep(0)
+                })
+            },
             |_, _| {},
-        )
+        );
+        // 排他の失敗の内訳は oci が `AcquireImageStoreLock` で別に記録する。
+        let (outcome, code) = match &r {
+            Ok(_) => (OciOpOutcome::Success, None),
+            Err(_) => (OciOpOutcome::Failure, Some(OciErrorCode::Internal)),
+        };
+        self.recorder.record_oci_op(&OciOpSample::new(
+            OciOpKind::ReconcileImageRecords,
+            outcome,
+            code,
+            started.elapsed(),
+        ));
+        r
     }
 
     /// `remove` で記録を外せたとき、参照の無い展開済み rootfs を回収するようにする（OCI-7・SEC-5・#5395）。
@@ -414,7 +441,7 @@ impl PersistentImageStore {
     /// ままなのでメモリも元のまま、rename 後の失敗は永続側が新しい内容なのでメモリを新しい内容へ揃えて失敗を返す。
     /// `published` は `Change::Write` で永続側が書き換わったとき（rename 後の失敗を含む）だけ、同じ排他区間で呼ぶ。
     /// `apply` には [`drop_unpublished`] を通した記録と、落とした件数を渡す。`Change::Keep` でも落とした記録があれば
-    /// 書くが、その失敗は結果を変えない（メモリ表示は落とした後の内容になり、永続側は次の書き込みか起動時に揃う）。
+    /// 書くが、その失敗は警告 1 行だけで結果を変えない（メモリ表示は落とした後の内容になり、永続側は次の書き込みか起動時に揃う）。
     fn commit_with<T>(
         &self,
         ops: WriteOps,
@@ -461,6 +488,11 @@ impl PersistentImageStore {
                         result = Err(error);
                     }
                 }
+            } else if written.is_err() {
+                let _ = crate::telemetry::stderr_sink().submit(
+                    r#"{"level":"warn","event":"image_records_reconcile","error":"WRITE_FAILED"}"#
+                        .to_owned(),
+                );
             }
         }
         *self.view.lock().map_err(|_| ImageStoreError::Poisoned)? = View::Ready(Arc::new(mem));
@@ -500,6 +532,8 @@ fn is_published(table: &ReferenceTable, image_id: &str) -> bool {
 /// - 前提: `table` は oci の `@lock` の下で読んだもの（読めなければ `lock()` が失敗し、ここへ来ない）
 /// - 残す: 同じ config の manifest が 1 つでもある記録・image ID が digest として読めない記録
 /// - 在庫ファイルが無ければ何も除かない（全部消した後も空の在庫ファイルは残るので、無いのは消えた証拠にならない）
+/// - コンテナが使うイメージは除かれない: oci はコンテナ参照のある manifest を在庫から外さない（`image rm --force`・`prune`・
+///   ジャーナルの復旧とも）。落とした後の回収も `RemoveImage` と同じ判定で、参照のある木を残す（SEC-5）
 fn drop_unpublished(
     root: &Path,
     table: &ReferenceTable,
@@ -1092,6 +1126,9 @@ mod tests {
             rename: |_, _| Err(std::io::Error::other("injected")),
             ..PRODUCTION_OPS
         };
+        // 明示の突き合わせは、書けなければ失敗を返し、表示も元のまま。
+        assert_eq!(s.reconcile_with(ops), Err(ImageStoreError::Io));
+        assert_eq!(ids(&s), vec![id_a(), id_b()]);
         let r = s.remove_with("registry.example/lib/none:1", None, ops);
         assert_eq!(r, Ok(RemoveOutcome::Absent));
         assert_eq!(ids(&s), vec![id_a()]);
@@ -1100,6 +1137,45 @@ mod tests {
         assert_eq!(s.reconcile_with_inventory(), Ok(1));
         let reopened = PersistentImageStore::open(&dir).expect("reopen");
         assert_eq!(ids(&reopened), vec![id_a()]);
+    }
+
+    #[derive(Debug, Default)]
+    struct Cap(Mutex<Vec<(OciOpKind, OciOpOutcome)>>);
+    impl OciOpRecorder for Cap {
+        fn record_oci_op(&self, sample: &OciOpSample) {
+            let mut v = self.0.lock().expect("cap");
+            v.push((sample.kind(), sample.outcome()));
+        }
+    }
+
+    impl Cap {
+        fn outcomes(&self, kind: OciOpKind) -> Vec<OciOpOutcome> {
+            let v = self.0.lock().expect("cap");
+            v.iter()
+                .filter(|(k, _)| *k == kind)
+                .map(|(_, o)| *o)
+                .collect()
+        }
+    }
+
+    /// REPAIR-4・OCI-7（#4264）: 突き合わせは、落とした・変更なし・書けないのどれでも成否を 1 件ずつ記録する。
+    #[test]
+    fn repair4_oci7_4264_reconcile_is_recorded() {
+        let (dir, _) = store_with_gone("reconcile-rec", &id_b());
+        let cap = Arc::new(Cap::default());
+        let s = PersistentImageStore::open_with_recorder(&dir, cap.clone())
+            .expect("open")
+            .with_published_check();
+        let ops = WriteOps {
+            rename: |_, _| Err(std::io::Error::other("injected")),
+            ..PRODUCTION_OPS
+        };
+        assert_eq!(s.reconcile_with(ops), Err(ImageStoreError::Io));
+        assert_eq!(s.reconcile_with_inventory(), Ok(1));
+        assert_eq!(s.reconcile_with_inventory(), Ok(0));
+        let got = cap.outcomes(OciOpKind::ReconcileImageRecords);
+        let (ok, ng) = (OciOpOutcome::Success, OciOpOutcome::Failure);
+        assert_eq!(got, vec![ng, ok, ok]);
     }
 
     const FAILING_RM: ImageRmFn = |_, _, _, _| {
@@ -1211,29 +1287,13 @@ mod tests {
     /// REPAIR-4（#5709）: `RemoveImage` の在庫の外しは、渡した記録先に `OciOpKind::RemoveImage` の成功を 1 件残す。
     #[test]
     fn repair4_5709_inventory_removal_is_recorded() {
-        use fandhe_container_oci::instrument::{OciOpKind, OciOpOutcome, OciOpSample};
-        #[derive(Debug, Default)]
-        struct Cap(Mutex<Vec<(OciOpKind, OciOpOutcome)>>);
-        impl OciOpRecorder for Cap {
-            fn record_oci_op(&self, sample: &OciOpSample) {
-                let mut v = self.0.lock().expect("cap");
-                v.push((sample.kind(), sample.outcome()));
-            }
-        }
         let dir = scratch("rm-recorded");
         publish(&dir, 'e', &id_a());
         let cap = Arc::new(Cap::default());
         let s = PersistentImageStore::open_with_recorder(&dir, cap.clone()).expect("open");
         s.upsert(rec(&id_a(), PUBLISHED)).expect("upsert");
         s.remove(PUBLISHED).expect("remove");
-        let rm: Vec<_> = cap
-            .0
-            .lock()
-            .expect("cap")
-            .iter()
-            .filter(|(k, _)| *k == OciOpKind::RemoveImage)
-            .map(|(_, o)| *o)
-            .collect();
+        let rm = cap.outcomes(OciOpKind::RemoveImage);
         assert_eq!(rm, vec![OciOpOutcome::Success]);
         assert_eq!(inventory(&dir), (vec![], 0));
     }

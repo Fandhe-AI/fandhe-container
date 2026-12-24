@@ -68,6 +68,8 @@ pub enum OciOpKind {
     RecoverStalePulls,
     /// 参照の無い展開済み rootfs の回収（名前の付け替え・退避済みの木の削除の全体。一部の失敗は失敗として記録する。#5395・OCI-7）。
     ReclaimRootfs,
+    /// 在庫から manifest が消えた plugin-cri の画像記録を起動時に落とす突き合わせ（記録するのは plugin-cri。#4264・OCI-7・CRI-1）。
+    ReconcileImageRecords,
 }
 
 impl OciOpKind {
@@ -97,6 +99,7 @@ impl OciOpKind {
             OciOpKind::RecoverPendingDeletion => "oci.image.gc_recover",
             OciOpKind::RecoverStalePulls => "oci.pull.gc_recover",
             OciOpKind::ReclaimRootfs => "oci.rootfs.reclaim",
+            OciOpKind::ReconcileImageRecords => "oci.image.records_reconcile",
         }
     }
 }

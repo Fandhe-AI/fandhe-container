@@ -359,7 +359,7 @@ core を参照しない crate（`io`・`net`・`oci`・`cri`・`platform-windows
 - 電源断・カーネルクラッシュ後の媒体永続化の検証方式（IO-2・IO-3）: [io-power-loss-verification.md](design/io-power-loss-verification.md)（#1965。オーナー承認待ち。実機前提の試験 `power_loss` は用意済みで実行は人間）
 - ランタイム自身の封印複製（方式 B。CORE-5・CORE-7〜9・REPAIR-3）: [runtime-self-sealed-copy.md](design/runtime-self-sealed-copy.md)（#2686。オーナー承認待ち。決まるまで現行の A・B'・C を保つ）
 - fdinfo の `mnt_id` 解析（core・net・gpu の 3 か所）の置き場所（GPU-2・SEC-1・REPAIR-1）: [fdinfo-mnt-id-parsing.md](design/fdinfo-mnt-id-parsing.md)（#3140。共有せず共有 fixture の照合試験で一致を担保する案 C を採用。新しい辺は無い。共有下位 crate の案 B はオーナー承認待ち）
-- `flock_release` の `ExplicitUnlockFile`（core・oci・cri・plugin-cri・supervisor・net の 6 か所）の置き場所（OCI-5・CORE-2・REPAIR-1・REPAIR-5）: [flock-release-audit.md](design/flock-release-audit.md)（#4532・#4566。共有せず共有の試験ケースで一致を担保する案 C を採用。新しい辺は無い。net も #4571 で同じ形になり、6 crate すべてが群 A・B を照合する）
+- `flock_release` の `ExplicitUnlockFile`（core・oci・cri・plugin-cri・supervisor・net・plugin-net の 7 か所）の置き場所（OCI-5・CORE-2・REPAIR-1・REPAIR-5）: [flock-release-audit.md](design/flock-release-audit.md)（#4532・#4566。共有せず共有の試験ケースで一致を担保する案 C を採用し、7 つ目の複製を受けた #5818 でも継続。新しい辺は無い。7 crate すべてが群 A・B を照合する）
 - rootfs の overlay 共有（同じイメージのコンテナ間のページキャッシュ共有。OCI-2・CORE-8・CORE-9・SEC-1）: [shared-rootfs-overlay.md](design/shared-rootfs-overlay.md)（#5395・#4655。`unsafe` は D2 で承認済み。`create --rootfs-overlay` の opt-in で、既定はコンテナごとの展開のまま）
 - `build:`・Docker ソケットを使う既存構成の移行方針（STACK-7・未解決疑問点 13・15）: [build-migration.md](design/build-migration.md)（#615。オーナー承認待ち。外部ビルド手順の概要は現行実装の記述）
 

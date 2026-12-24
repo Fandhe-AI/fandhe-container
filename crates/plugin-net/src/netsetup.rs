@@ -76,7 +76,7 @@ pub const MSG_STATIC_ADDRESS_UNAVAILABLE: &str =
 /// `message` の先頭へ残す。core に同名の無いコードも `Internal`。ERR-1・#2609）。
 ///
 /// supervisor の `net_error::net_error_to_trait_keeping_code` と同じ写像を持つ。特権で動く本 crate の依存を広げないため、
-/// supervisor には依存しない（`docs/design/network-wiring.md` D13・#4682）。両者の一致は plugin-cri の `tests/netsetup.rs` の
+/// supervisor には依存しない（`docs/design/network-wiring.md` D13・#4682）。両者の一致は plugin-cri の `tests/pod_network.rs` の
 /// `err1_net_error_to_trait_matches_supervisor_mapping` が全コードで照合する（REPAIR-1）。
 pub fn net_error_to_trait(e: &NetError) -> TraitError {
     let name = e.code().as_str();

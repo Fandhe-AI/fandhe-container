@@ -474,19 +474,32 @@ mod linux {
         }
     }
 
-    /// 場面 E（REPAIR-4・SUP-6・#5875）: 段の行はコマンドを起動できなかった exec でだけ出て、終了コードは変わらない。
+    /// 場面 E（REPAIR-4・SUP-6・#5875・#5879）: 段の行はコマンドを起動できなかった exec でだけ出て、終了コードは
+    /// 変わらない。子が 0 で終わったときだけ 125 になり、コマンド自身の 0 は 0 のまま。
     fn scene_e_not_started_via_launcher() -> Result<(), String> {
         let not_started = StreamExecOutcome::NotStarted {
             exit: ChildStatus::Exited(127),
             step: Some(ExecChildStep::OpenEntrypoint),
             code: ErrorCode::NotFound,
         };
-        for (outcome, want) in [
+        let silent = StreamExecOutcome::NotStarted {
+            exit: ChildStatus::Exited(0),
+            step: None,
+            code: ErrorCode::Internal,
+        };
+        for (outcome, code, want) in [
             (
                 not_started,
+                127,
                 "{\"event\":\"cri_exec_not_started\",\"stage\":\"open_entrypoint\",\"code\":\"NOT_FOUND\",\"message\":\"the exec child could not open the entrypoint\"}\n",
             ),
-            (StreamExecOutcome::Exited(127), ""),
+            (
+                silent,
+                125,
+                "{\"event\":\"cri_exec_not_started\",\"stage\":\"unknown\",\"code\":\"INTERNAL\",\"message\":\"the exec command did not start\"}\n",
+            ),
+            (StreamExecOutcome::Exited(127), 127, ""),
+            (StreamExecOutcome::Exited(0), 0, ""),
         ] {
             let dir = TempDir::new();
             let (sink, buf) = new_sink();
@@ -515,7 +528,7 @@ mod linux {
                     .await
                 })
                 .map_err(|_| "scene E: exec timed out".to_string())?;
-            assert_eq!(exit.expect("exit code"), 127, "scene E: {outcome:?}");
+            assert_eq!(exit.expect("exit code"), code, "scene E: {outcome:?}");
             sink.wait_idle(IDLE_WAIT);
             let text = text_of(&buf);
             assert_eq!(text, want, "scene E: {outcome:?}");

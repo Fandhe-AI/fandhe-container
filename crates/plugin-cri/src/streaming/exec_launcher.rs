@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use fandhe_container_core::exec::{PtyMaster, WindowSize};
+use fandhe_container_core::exec::{EXIT_SETUP_FAILED, PtyMaster, WindowSize};
 use fandhe_container_core::traits::{
     ContainerId, ContainerInstance, ContainerState, ErrorCode, GetStateRequest, StateStore,
 };
@@ -431,12 +431,16 @@ struct Launched {
 const EXIT_OK: u8 = 0;
 const EXIT_ERR: u8 = 1;
 
-/// `Result` frame の値を終了コードへ写す（SIGNAL は 128 + 番号。`NotStarted` は子の終了状態）。
+/// `Result` frame の値を終了コードへ写す（SIGNAL は 128 + 番号。`NotStarted` は子の終了状態で、0 だけは 125）。
+///
+/// 子が準備の失敗を知らせずに 0 で終わっても、起動していないコマンドを成功に見せない（CRI-6・SUP-6。CLI の exec と同じ）。
+/// 今の子は 125〜127 かシグナル死でしか終わらず、0 は想定外への備え。
 ///
 /// `NotStarted` のときだけ、失敗した段の 1 行を `emit` へ渡す（REPAIR-4・SUP-6）。コマンド自身が 125〜127 を返しても
 /// `Exited` なので渡さない。`emit` は待たずに戻ること（`Result` を待つスレッドの上で呼ぶ）。
 pub fn map_outcome(outcome: StreamExecOutcome, emit: &dyn Fn(String)) -> Result<i32, CriError> {
     let status = |s: ChildStatus| match s {
+        ChildStatus::Exited(0) => EXIT_SETUP_FAILED,
         ChildStatus::Exited(n) => i32::from(n),
         ChildStatus::Signaled(sig) => 128 + i32::from(sig.get()),
     };

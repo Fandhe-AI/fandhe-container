@@ -391,7 +391,7 @@ async fn cri6_3761_result_before_started_is_a_launch_error() {
     assert_eq!(launcher.active_sessions(), 0);
 }
 
-/// 終了の写像（SIGNAL は 128 + 番号・NotStarted は子の終了状態・Failed は固定文のエラー）と、行を出すのが
+/// 終了の写像（SIGNAL は 128 + 番号・NotStarted は子の終了状態で 0 だけは 125・Failed は固定文のエラー）と、行を出すのが
 /// `NotStarted` だけであること（コマンド自身の 125〜127 では出さない。REPAIR-4・SUP-6）。
 #[test]
 fn cri6_3761_outcome_mapping_is_fixed() {
@@ -402,6 +402,7 @@ fn cri6_3761_outcome_mapping_is_fixed() {
         (got, lines.into_inner())
     };
     for (outcome, want) in [
+        (StreamExecOutcome::Exited(0), 0),
         (StreamExecOutcome::Exited(3), 3),
         (StreamExecOutcome::Exited(125), 125),
         (StreamExecOutcome::Exited(126), 126),
@@ -413,6 +414,7 @@ fn cri6_3761_outcome_mapping_is_fixed() {
         assert_eq!(lines, Vec::<String>::new(), "{outcome:?}");
     }
     for (exit, want) in [
+        (ChildStatus::Exited(0), 125),
         (ChildStatus::Exited(125), 125),
         (ChildStatus::Exited(126), 126),
         (ChildStatus::Exited(127), 127),

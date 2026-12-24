@@ -173,7 +173,6 @@ root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・vet
 回収:
 
 - メンバー記録が残っている場合は、`detach_member_recorded`（記録だけから行う入口）を同じメンバー ID で呼ぶ。排他ロック・世代の一致・回収待ちの請求書が無いことが前提で、`netns_dir` は接続時と同じ固定設定を渡す。失敗しても記録は残り、再実行で収束する。`pending-reclaim/attach` に同じ endpoint の請求書があるときは先に `reclaim_failed_attach` で回収する。公開に解除の印が残るときは先に `unpublish_port_recorded` を呼ぶ
-- メンバー記録が残っている場合は、`detach_member_recorded`（記録だけから行う入口）を同じメンバー ID で呼ぶ。排他ロック・世代の一致・回収待ちの請求書が無いことが前提で、`netns_dir` は接続時と同じ固定設定を渡す。失敗しても記録は残り、再実行で収束する。`pending-reclaim/attach` に同じ endpoint の請求書があるときは先に `reclaim_failed_attach` で回収する。公開に解除の印が残るときは先に `unpublish_port_recorded` を呼ぶ
 - ホストの再起動をまたいで世代が違う場合（`realized` の boot ID が現在と違う）は、`detach_member_recorded_after_reboot` を呼ぶ（次の「再起動をまたいだ記録の回収」）。同じ boot で network namespace だけ違う場合、カーネルに同名の資源が残る場合、置き場に pin が残る場合は、入口が断るので手動回収のままにする
 - 記録が無い（`member not found`）場合は、記録から回収できない。「記録の無いコンテナの手動回収」の手順で回収する
 - 旧形式の記録（`pin` 項目が無い）は pin が残っていると `Unknown` の取り残しで断られる。手動回収の後に、同じ入口を再実行すると記録が消える

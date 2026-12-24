@@ -261,9 +261,9 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   - user namespace を作る前に `setns` する（init user namespace での `CAP_SYS_ADMIN` は特権ランチャー経由の supervisor から引き継ぐ）。拒否と受理は監査に残す（SEC-4）
 - fd の受け渡し（SCM_RIGHTS）は採らない。#460 で未決だった方式をここで決める。**理由**: plugin 境界のフレームを広げる必要があり、パスと (dev, ino) の照合で TOCTOU を閉じられる。
 - CRI の pod の join（#2872。user・ipc・net の組）とは別の入口で、init user namespace 所有の net は #2872 では従来どおり `Unimplemented`。実装は #3069。
-- **実装（#3069）**: 入口は `LaunchOptions::with_netns_join(NetnsJoinTarget)`（`LaunchNetworkMode::JoinPinned` と対）。start が `PinnedNetnsJoin::pin` で置き場の fd 起点に pin を 1 回だけ開いて固定し（`crates/core/src/oci_runtime/namespace_join/pinned_net.rs`）、中間プロセス I が user namespace の作成前に `exec::join_pinned_netns` で `setns` する。所有者が init であることは nsfs の固定 inode（`PROC_USER_INIT_INO`）と dev で判定する。受理と拒否は層 `netns_join`（`NetnsJoinOutcome` 8 種。relay の TAG `0x88`）で監査に残す。供給側は下の #5822 で型を決め、値を載せる受け口は #4724、supervisor の `with_netns_join` の呼び出しは #3074 が担う。
+- **実装（#3069）**: 入口は `LaunchOptions::with_netns_join(NetnsJoinTarget)`（`LaunchNetworkMode::JoinPinned` と対）。start が `PinnedNetnsJoin::pin` で置き場の fd 起点に pin を 1 回だけ開いて固定し（`crates/core/src/oci_runtime/namespace_join/pinned_net.rs`）、中間プロセス I が user namespace の作成前に `exec::join_pinned_netns` で `setns` する。所有者が init であることは nsfs の固定 inode（`PROC_USER_INIT_INO`）と dev で判定する。受理と拒否は層 `netns_join`（`NetnsJoinOutcome` 8 種。relay の TAG `0x88`）で監査に残す。供給側は、応答の型（下の #5822）と値を載せる受け口（#4724）まで実装済みで、supervisor の `with_netns_join` の呼び出しは #3074 が担う。
 - **供給側の契約（#5822）**: 応答は `crates/plugin/src/network_rpc.rs` の `NetworkAttachedBody::netns`（必須）、core の型は `AttachResponse::netns`（`AttachedNetns`）。`create_netns` の RPC は置かない。
-  - RPC の attach は core の `NetworkPlugin::attach` に写さない。トレイトの契約（netns が未作成なら `NOT_FOUND`）は変えず、受け口（#4724）は net の `attach_container_recorded`（意図の記録・netns の作成・接続・確定の記録を 1 つのロックの下で行う）を直接呼ぶ。
+  - RPC の attach は core の `NetworkPlugin::attach` に写さない。トレイトの契約（netns が未作成なら `NOT_FOUND`）は変えず、受け口（#4724。`crates/plugin-net/src/recorded.rs` の `RpcNetwork`）は net の `attach_container_recorded`（意図の記録・netns の作成・接続・確定の記録を 1 つのロックの下で行う）を直接呼ぶ。netns の置き場は `<状態ルート>/@netns`（`netns_dir`）で、shared なマウントの上にあると net が断る（private にするのは起動側。#5832）。
   - **理由**: `create_netns` を別の RPC にするか、受け口の中でトレイトの `create_netns` と `attach` を続けて呼ぶと、間で plugin が落ちたときにメンバーの意図記録の無い pin が残り、次の操作の照合（D11）で拾えない。1 操作にして得られるのは、残った pin の追跡とアドレスの保持まで。pin や veth が残った意図記録は自動では消えない（下の再送）。
   - 再送: attach は冪等ではない。同じコンテナの確定記録か意図記録がある間は `ALREADY_EXISTS`（DNS 名の衝突でも同じコードになり、やり直しでは解けない）。応答を受け取れなかったときや失敗したときの戻し方は、残った記録で決まる。
     - 確定記録（`members`）がある（`DnsNotLoaded` で失敗したときを含む）: `detach` してから attach をやり直す
@@ -319,7 +319,7 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 | 区分 | 内容 | 状態・追跡 |
 | ---- | ---- | ---------- |
 | 設計文書 | `crate-naming.md`（確定一覧 #21・plugin 系 6・決定 8）、本書の位置づけ・D5・D13、`docs/architecture.md`（確定済み設計判断の表へ移動）、リポジトリ構造（`.claude/rules/repo-structure-crates.md` に予定として記載）、Conventional Commits の scope（`net` に含める） | 実施済み（#4694） |
-| 実装 | 新 crate の雛形、`reclaim_store` の移設、`NetsetupNetwork`・`LinuxNetsetup` の移設、試験の置き場所、RPC の受け口、配置手順 | 雛形・移設（#4673・#4681・#4682）は実施済み。RPC は create_network・delete_network を D11 の記録つき経路で実施済み（#4723。状態ルートは bin の引数 `--state-root=<絶対パス>`）。ほかは未実装（attach・detach は #4724〔netns の作成は attach の RPC の中で行う。D12〕、本番で bridge の定義を書く経路は #5826、#4685・#4696） |
+| 実装 | 新 crate の雛形、`reclaim_store` の移設、`NetsetupNetwork`・`LinuxNetsetup` の移設、試験の置き場所、RPC の受け口、配置手順 | 雛形・移設（#4673・#4681・#4682）は実施済み。RPC は create_network・delete_network を D11 の記録つき経路で実施済み（#4723。状態ルートは bin の引数 `--state-root=<絶対パス>`）。attach・detach の受け口も同じ経路で実施済み（#4724。netns の作成は attach の RPC の中で行う。D12。実際の netns・veth を作る試験は `#[ignore]` で、実機では未実行）。ほかは未実装（本番で bridge の定義を書く経路は #5826、#4685・#4696） |
 | 結線 | supervisor からの plugin の起動と attach / detach | 未実装（#3074） |
 | 試験 | 新 crate の既定のテスト集合で、`create_network` / `attach` / `detach` / `delete_network` の順序と参照カウント（0→1・1→0）を具体値で照合する。実機前提（`CAP_NET_ADMIN`・init user namespace の netns）の試験は `#[ignore]` で分離し、`AGENTS.md`「実機前提テスト」に実行方法を書く | 実装の各 issue で行う |
 | spec 側 | NET-4 の「作成・削除」の計測区間の文言（D13-3 (a)） | spec 側の課題（オーナーが持ち込む。本リポからは編集しない） |

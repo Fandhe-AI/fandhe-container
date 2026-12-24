@@ -431,7 +431,9 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     stop は `signal` 9（SIGKILL）・`grace_ms` 0 だけを受けて `stop --signal 9` を中継し、ほかは中継の前に `UNIMPLEMENTED`。
     ゲストの stop は猶予も SIGKILL への切り替えも持たず、stop と kill の 2 回の中継で組むと途中の失敗の扱いが増えるため断る
     （core の stop は Kill と State の照会で組み、Stop RPC を使わない）。
-    `stop_intent` の kill も `stop --signal <n>` を中継する。全プロセス宛ての kill は中継の前に `UNIMPLEMENTED`
+    `stop_intent` の kill も `stop --signal <n>` を中継する。どちらもグローバルの `--guest-signal-only` を付け、
+    ゲストの stop は 1 回送って待たずに返る（猶予はホストが数える。ゲストの CLI はホストと同じ版を initrd に入れて配る前提）。
+    全プロセス宛ての kill は中継の前に `UNIMPLEMENTED`
   - state: ゲストの state の出力（`creating`・`created`・`running`・`stopped`）を返す。それ以外は `INTERNAL`。登録は変えない。pid は返さない
   - delete: ゲストの delete を中継し、成功したら VM を止めて登録を外す。中継の失敗は VM と登録を残す。断られた delete（running など）で
     コンテナを止めないためと、終了コードからは未実行と言えないため。期限切れ・切断の後にゲストでは消えていた場合、再試行の delete は
@@ -443,7 +445,8 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     `force` の delete は中継せずに VM を止める（ゲストの状態ルートは VM の tmpfs にあり、VM と一緒に消える）
   - 停止未確認（`LaunchFailed`）の登録への stop・kill・delete・state は中継せず `FAILED_PRECONDITION`
   渡す argv は `--root /run/fandhe-container create --bundle <共有ルートのゲスト側のマウント先> -- <id>` と
-  `--root /run/fandhe-container --guest-cgroup start -- <id>`、`stop --signal <n> -- <id>`・`kill -- <id> <n>`・
+  `--root /run/fandhe-container --guest-cgroup start -- <id>`、
+  `--root /run/fandhe-container --guest-signal-only stop --signal <n> -- <id>`、`kill -- <id> <n>`・
   `delete -- <id>`・`state -- <id>`（いずれも `--root` つき。組み立ては adapter の `guest_argv` の 1 か所）。ゲストの CLI は
   `env_clear` の UID 1000 で動き既定の状態ルート（`XDG_RUNTIME_DIR`）を解決できないため `--root` を明示し、`-` で始まる ID は
   `--` で位置引数に固定する。状態ルートは guest-init が起動時に `/run` の tmpfs の下へ 1000:1000・0700 で用意し（#5309）、

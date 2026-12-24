@@ -660,7 +660,7 @@ mod mac {
             format!("{root} state -- c1 => 0"),
             format!("{root} --guest-cgroup start -- c1 => 0"),
             format!("{root} state -- c1 => 0"),
-            format!("{root} stop --signal 15 -- c1 => 0"),
+            format!("{root} --guest-signal-only stop --signal 15 -- c1 => 0"),
             format!("{root} state -- c1 => 0"),
             format!("{root} state -- c1 => 0"),
             format!("{root} delete -- c1 => 0"),
@@ -758,7 +758,7 @@ mod mac {
             format!("{root} state -- v1 => 0"),
             format!("{root} --guest-cgroup start -- v1 => 0"),
             format!("{root} state -- v1 => 0"),
-            format!("{root} stop --signal 15 -- v1 => 0"),
+            format!("{root} --guest-signal-only stop --signal 15 -- v1 => 0"),
             format!("{root} state -- v1 => 0"),
             format!("{root} state -- v1 => 0"),
         ]

@@ -396,6 +396,33 @@ fn cli1_stop_signal_delivers_the_requested_number_via_supervisor() {
     assert_eq!(sup.recorded(), vec![9]);
 }
 
+/// MAC-4・SUP-9: `--guest-signal-only` の stop は意図つきでシグナルを 1 回だけ送り、動いたままでも成功（0・出力なし）で返る。
+#[test]
+fn mac4_sup9_guest_signal_only_stop_sends_once_without_waiting() {
+    let env = running_container("stopguest", 4244);
+    let sup = FakeSupervisor::start(&env.root, &env.id, 4244, true);
+    let mut out = Vec::new();
+    let ex = run_to(
+        argv(
+            &env.root,
+            &["--guest-signal-only", "stop", "--signal", "15", "stopguest"],
+        ),
+        &mut out,
+    );
+    let mut err = Vec::new();
+    ex.write_stderr(&mut err).unwrap();
+    assert_eq!((ex.exit_code(), out, err), (0, vec![], vec![]));
+    assert_eq!(sup.recorded(), vec![15]);
+    assert_eq!(
+        sup.intent.explicit_stop_state(),
+        ExplicitStopState::Requested
+    );
+    let rec = open_store(&env)
+        .get(&GetStateRequest::new(env.id.clone()))
+        .unwrap();
+    assert_eq!(rec.status().state(), ContainerState::Running);
+}
+
 /// CLI-1・ERR-1(#2775): 不正な `--signal` は INVALID_ARGUMENT(2)で、supervisor には何も届かない。
 #[test]
 fn cli1_stop_invalid_signal_is_rejected_before_any_delivery() {

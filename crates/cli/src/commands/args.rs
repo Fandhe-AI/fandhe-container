@@ -34,6 +34,12 @@ pub(super) struct GlobalArgs {
     /// systemd を使わず supervisor を `containers/fc-<id>` へ直接起動する。ゲスト外（自分の cgroup が `/fandhe/cli`
     /// でない）では `FAILED_PRECONDITION` で拒否する。delete はフラグに依らず記録のスコープで回収の順を選ぶ。
     pub(super) guest_cgroup: bool,
+    /// `--guest-signal-only`（macOS のゲスト VM 内の CLI 専用。MAC-4・SUP-9）。効くのは `stop` だけ。
+    ///
+    /// 停止の意図つきでシグナルを 1 回送り、停止を待たずに返す指定。猶予と SIGKILL はホスト側の stop が数える。
+    /// 今の `stop` は元からこの動きなので、付けても変わらない（`stop` が猶予を持つのは #1545）。
+    /// - 前提: ゲストの CLI はホストと同じ版を initrd に入れて配る（古いゲストでは使い方エラーで stop が失敗する）
+    pub(super) guest_signal_only: bool,
 }
 
 /// pasta の場所の指定（2 つのグローバルフラグは排他）。値の形の検証は net の `verify_pasta_binary` に任せる（二重実装を避ける）。
@@ -333,8 +339,8 @@ pub(super) struct UsageError;
 
 /// 先頭のグローバルオプションを読み、残り（サブコマンド名以降）を返す。
 ///
-/// グローバルオプションは `--root <dir>`・`--plugin-path-search`・`--pasta-path <path>`・`--pasta-path-search`・`--guest-cgroup`（順不同・各 1 回まで。
-/// `--pasta-path` と `--pasta-path-search` の併用も不可）。重複・値欠落は使い方エラー。
+/// グローバルオプションは `--root <dir>`・`--plugin-path-search`・`--pasta-path <path>`・`--pasta-path-search`・`--guest-cgroup`・
+/// `--guest-signal-only`（順不同・各 1 回まで。`--pasta-path` と `--pasta-path-search` の併用も不可）。重複・値欠落は使い方エラー。
 pub(super) fn parse_global(args: Vec<OsString>) -> Result<(GlobalArgs, Vec<OsString>), UsageError> {
     let mut global = GlobalArgs::default();
     let mut it = args.into_iter().peekable();
@@ -371,6 +377,12 @@ pub(super) fn parse_global(args: Vec<OsString>) -> Result<(GlobalArgs, Vec<OsStr
                 return Err(UsageError);
             }
             global.guest_cgroup = true;
+        } else if it.peek().is_some_and(|a| a == "--guest-signal-only") {
+            it.next();
+            if global.guest_signal_only {
+                return Err(UsageError);
+            }
+            global.guest_signal_only = true;
         } else {
             break;
         }
@@ -1369,6 +1381,26 @@ mod tests {
         let (g, rest) = parse_global(v(&["start", "--guest-cgroup", "c1"])).expect("ok");
         assert!(!g.guest_cgroup);
         assert_eq!(rest, v(&["start", "--guest-cgroup", "c1"]));
+    }
+
+    /// MAC-4・SUP-9: `--guest-signal-only` は明示したときだけ真（既定は偽）で、重複は使い方エラー。
+    #[test]
+    fn mac4_1545_parse_global_guest_signal_only() {
+        let (g, _) = parse_global(v(&["stop", "c1"])).expect("ok");
+        assert!(!g.guest_signal_only);
+        let (g, rest) =
+            parse_global(v(&["--root", "/r", "--guest-signal-only", "stop", "c1"])).expect("ok");
+        assert!(g.guest_signal_only);
+        assert_eq!(rest, v(&["stop", "c1"]));
+        assert_eq!(
+            parse_global(v(&["--guest-signal-only", "--guest-signal-only", "stop"])),
+            Err(UsageError)
+        );
+        // `stop` の後ろでは受けない（利用者向けのオプションではない）。
+        assert_eq!(
+            parse_stop(v(&["--guest-signal-only", "c1"])),
+            Err(UsageError)
+        );
     }
 
     /// PLUG-11・CLI-1: `--plugin-path-search` は `--root` と順不同で受理し、重複は使い方エラー。

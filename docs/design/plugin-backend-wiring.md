@@ -91,6 +91,7 @@ stop・kill・delete・state は plugin-macos がゲスト内 CLI へ中継す�
 - bind の受け入れ（後続。#5006）: virtiofs で共有したうえでゲスト側が `/mnt/fandhe/<tag>` にマウントし（既存の決まり。`console=hvc0` とコンソールログでマウントの結果を確かめる）、`/mnt/fandhe/<destination>` からコンテナ内の destination へ写す。コンソールログはそのインスタンスの状態ディレクトリの中に置く。plugin-macos はインスタンスの状態ディレクトリを持たず新しい形が要るため、W7 には入れない
 - stop: ゲスト内 CLI の `stop --signal 9` を中継する。`signal` 9（SIGKILL）・`grace_ms` 0 だけを受け、ほかは副作用の前に固定の文言 `only SIGKILL with no grace period is supported for stop on macOS yet`（`UNIMPLEMENTED`）で断る。ゲストの stop は猶予も SIGKILL への切り替えも持たず、stop と kill の 2 回の中継で組むと途中の失敗の扱いが増えるため。core の stop は Kill と State の照会で組み、Stop RPC を使わない。扱いは [macos-shared-vm.md](macos-shared-vm.md) を正とする
 - bundle は Windows で `/` 始まりの絶対パスを作れない（`RuntimeBundle` の検証）。状態管理の単体試験は、試験専用に bundle を一時ディレクトリ配下へ読み替えて全 OS で回す。symlink を使う検証だけ unix に限る
+- proxy の create は `/` で始まらない bundle（Windows のホストのパス）を往復せずに `INVALID_ARGUMENT` の固定の文言 `bundle must be a guest absolute path; host paths are not mapped by the plugin backend` で断り、パスは載せない。NUL・長さの違反は従来の `request cannot be encoded for the plugin backend` のまま（扱いは 4.9 の Windows）
 
 ### 4.4 都度起動と常駐の選び方・常駐の寿命
 
@@ -152,6 +153,7 @@ stop・kill・delete・state は plugin-macos がゲスト内 CLI へ中継す�
 - macOS（plugin-macos）: 主な対象
 - Linux: plugin を介さず core を直接呼ぶ（今のまま）
 - Windows: #1415 の決定と #1862（PR #2197・#2230）の設計により、ホストでは plugin を発見も起動もしない。ゲスト内の core は Linux の経路を使う。plugin-windows の doc は「proxy が spawn する」とは書かない
+  - Windows のホストで proxy の create を通る経路は持たない（#4992。入口は発見の前に `UnsupportedHost`、CLI は `TrustNotPerformedOnHost` で止まる）。ホストのパスをゲストの位置へ写すのは起動役で（[windows-execution-layout.md](windows-execution-layout.md) 5 節）、proxy・plugin は写さない。試験などで proxy を直接作ってホストのパスを渡したときの拒否（4.3）は仕様とする
 - plugin-mcp: MCP クライアントが起動する前面のサーバーで core が起動するものではないため、この入口には乗せない。結線とフレーミングは #3457 で追う
 - plugin-microvm: 将来この入口（`BackendKind` に値を足す）に乗せる候補。本書の範囲外
 - TASK-114（CRI の gRPC 経路）との分担: 共有するのは入口のうち「発見 → 検証 → 起動対象」の部分だけ（関数として切り出す）。gRPC の接続と `ContainerRuntime` の proxy は別（plugin-cri は gRPC サーバーで、本書の長さ接頭辞フレームの proxy は使わない）。その peer 拒否の監査は、受付側の plugin-cri が自プロセス内で core の監査ログへ書く形で #2484 に配線済み（4.7）

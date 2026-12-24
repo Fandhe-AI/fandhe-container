@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fandhe_container_core::audit_log::{AuditDelivery, AuditRecord, record_exit_signal};
+use fandhe_container_core::exec::{EXIT_SETUP_FAILED, ExecChildStep};
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
     Annotations, ContainerStatus, CreateStateRequest, UpdateStateRequest,
@@ -295,7 +296,7 @@ fn run_with(
     fake: &FakeRun,
     source: &FakeSource,
     name: &str,
-) -> Result<u8, TraitError> {
+) -> Result<ExecExit, TraitError> {
     exec_in_container(
         store,
         source,
@@ -323,40 +324,160 @@ fn sup6_child_exit_code_mapping() {
     assert_eq!(child_exit_code(ChildExit::Signaled(200)), 1);
 }
 
-/// SUP-6・#2626: `ExecExit` の写像は起動の有無によらず子の終了状態を使う（SetupFailed の 125 / 126 / 127 をそのまま返す）。
-#[test]
-fn sup6_setup_failed_keeps_child_exit_status() {
-    let exit = ExecExit::SetupFailed {
-        exit: ChildExit::Exited(127),
+/// 失敗した段を持つ `SetupFailed` を作る。
+fn setup_failed(exit: ChildExit, code: ErrorCode, step: Option<ExecChildStep>) -> ExecExit {
+    ExecExit::SetupFailed {
+        exit,
         violation: None,
-        code: ErrorCode::NotFound,
-        step: None,
-    };
-    assert_eq!(child_exit_code(exit.child_exit()), 127);
+        code,
+        step,
+    }
+}
+
+/// [`cli_exit`] の終了コードと stderr。
+fn rendered(exit: ExecExit) -> (u8, String) {
+    let exit = cli_exit(exit);
+    let mut stderr = Vec::new();
+    exit.write_stderr(&mut stderr).expect("write");
+    (exit.exit_code(), String::from_utf8(stderr).expect("utf8"))
+}
+
+/// SUP-6・ERR-1・#5865: 準備の段の失敗は、子の終了コードのまま段ごとの構造化エラー 1 行を出す（全段の具体値）。
+#[test]
+fn sup6_err1_5865_setup_failure_names_the_stage() {
+    let table = [
+        (
+            "parent_lifetime",
+            "the exec child could not bind to the lifetime of its parent",
+        ),
+        (
+            "cgroup_join",
+            "the exec child could not join its child cgroup",
+        ),
+        (
+            "close_fds",
+            "the exec child could not close the inherited file descriptors",
+        ),
+        (
+            "setsid",
+            "the exec child could not detach from the caller session",
+        ),
+        (
+            "controlling_tty",
+            "the exec child could not acquire the controlling terminal",
+        ),
+        (
+            "open_root",
+            "the exec child could not open the container root",
+        ),
+        (
+            "open_entrypoint",
+            "the exec child could not open the entrypoint",
+        ),
+        (
+            "runtime_identity",
+            "the exec child refused the entrypoint identity",
+        ),
+        (
+            "select_executable",
+            "the exec child could not select the executable file",
+        ),
+        (
+            "deferred_rlimit",
+            "the exec child could not apply the deferred file size limit",
+        ),
+        (
+            "interpreter",
+            "the exec child refused the entrypoint interpreter",
+        ),
+        (
+            "script_fd",
+            "the exec child could not verify the script file descriptor path",
+        ),
+        (
+            "prepare_fds",
+            "the exec child could not prepare its file descriptors",
+        ),
+        (
+            "stdio_null",
+            "the exec child could not redirect its standard streams",
+        ),
+        (
+            "report_ready",
+            "the exec child could not report that it is ready",
+        ),
+        (
+            "execveat",
+            "the exec child could not execute the entrypoint",
+        ),
+    ];
     assert_eq!(
-        child_exit_code(ExecExit::Command(ChildExit::Signaled(9)).child_exit()),
-        137
+        table.map(|(s, _)| s),
+        ExecChildStep::ALL.map(|s| s.as_str())
+    );
+    for (step, text) in table {
+        let step = ExecChildStep::from_token(step).expect("step");
+        for (status, code) in [
+            (125, ErrorCode::Internal),
+            (126, ErrorCode::PermissionDenied),
+            (127, ErrorCode::NotFound),
+        ] {
+            assert_eq!(
+                rendered(setup_failed(ChildExit::Exited(status), code, Some(step))),
+                (
+                    u8::try_from(status).expect("status"),
+                    format!(
+                        "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{}\",\"message\":\"exec stage {}: {text}\"}}\n",
+                        code.as_str(),
+                        step.as_str()
+                    )
+                )
+            );
+        }
+    }
+}
+
+/// SUP-6・ERR-1・#5865: 段が不明でもエラー行を出す。子が 0 で終わっていれば成功に見せず 125 にする。
+#[test]
+fn sup6_err1_5865_unknown_stage_is_still_a_failure() {
+    let line = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INTERNAL\",\"message\":\"the exec command did not start\"}\n";
+    assert_eq!(i32::from(SETUP_FAILED.get()), EXIT_SETUP_FAILED);
+    for (exit, want) in [
+        (ChildExit::Exited(0), 125),
+        (ChildExit::Exited(125), 125),
+        (ChildExit::Signaled(9), 137),
+    ] {
+        assert_eq!(
+            rendered(setup_failed(exit, ErrorCode::Internal, None)),
+            (want, line.to_owned())
+        );
+    }
+}
+
+/// SUP-6・#5865: 起動したコマンド自身の終了コードは、125〜127 でもエラー行を出さない。
+#[test]
+fn sup6_5865_command_exit_has_no_error_line() {
+    for code in [0, 1, 125, 126, 127] {
+        assert_eq!(
+            rendered(ExecExit::Command(ChildExit::Exited(code))),
+            (u8::try_from(code).expect("code"), String::new())
+        );
+    }
+    assert_eq!(
+        rendered(ExecExit::Command(ChildExit::Signaled(9))),
+        (137, String::new())
     );
 }
 
-/// SUP-6・SEC-4・#2626: 成功経路の終了コード。`Exited(0)` → 0、`Exited(3)` → 3（OCI_EXIT と重なる値もそのまま）、
-/// `Signaled(9)` → 137、`SetupFailed(127)` → 127。pidfd は記録 pid で 1 回受け渡され、sink の生成口は
-/// 状態ストアの `host_state_root` を受け取り、実行役へ渡った sink に記録できる。
+/// SUP-6・SEC-4・#2626: 実行役の結果（起動していない `SetupFailed` を含む）はそのまま返る。pidfd は記録 pid で
+/// 1 回受け渡され、sink の生成口は状態ストアの `host_state_root` を受け取り、実行役へ渡った sink に記録できる。
 #[test]
 fn sup6_exit_codes_pass_through_the_wiring() {
-    for (exit, expected) in [
-        (ExecExit::Command(ChildExit::Exited(0)), 0u8),
-        (ExecExit::Command(ChildExit::Exited(3)), 3),
-        (ExecExit::Command(ChildExit::Signaled(9)), 137),
-        (
-            ExecExit::SetupFailed {
-                exit: ChildExit::Exited(127),
-                violation: None,
-                code: ErrorCode::NotFound,
-                step: None,
-            },
-            127,
-        ),
+    for exit in [
+        ExecExit::Command(ChildExit::Exited(0)),
+        ExecExit::Command(ChildExit::Exited(3)),
+        ExecExit::Command(ChildExit::Signaled(9)),
+        setup_failed(ChildExit::Exited(127), ErrorCode::NotFound, None),
     ] {
         let base = TmpDir::new("exitcodes");
         let store = open(&base);
@@ -366,7 +487,7 @@ fn sup6_exit_codes_pass_through_the_wiring() {
             FakeSource::ok(),
             FakeRun::returning(Ok(exit)),
         );
-        assert_eq!(run_with(&store, &probe, &fake, &source, "c1"), Ok(expected));
+        assert_eq!(run_with(&store, &probe, &fake, &source, "c1"), Ok(exit));
         assert_eq!(*source.calls.lock().unwrap(), vec![PID]);
         assert_eq!(*fake.seen.lock().unwrap(), vec![(PID, true)]);
         // 起動オプション文書の無い（世代注釈の無い）記録では launch 時の env 上書きは空。
@@ -935,7 +1056,10 @@ fn sup12_sup6_launch_env_reaches_exec_runner() {
     write_new(&root, &id("c1"), &document).expect("write");
     let (probe, source) = (Probe::default(), FakeSource::ok());
     let fake = FakeRun::returning(Ok(ExecExit::Command(ChildExit::Exited(0))));
-    assert_eq!(run_with(&store, &probe, &fake, &source, "c1"), Ok(0));
+    assert_eq!(
+        run_with(&store, &probe, &fake, &source, "c1"),
+        Ok(ExecExit::Command(ChildExit::Exited(0)))
+    );
     assert_eq!(
         *fake.launch_envs.lock().unwrap(),
         vec![vec!["TOKEN=dummy-value".to_owned(), "MODE=exec".to_owned()]]
@@ -1084,7 +1208,10 @@ fn sup6_repair5_created_cgroup_is_notified_and_connection_outlives_run() {
     let (probe, source) = (Probe::default(), FakeSource::ok());
     let fake = FakeRun::returning(Ok(ExecExit::Command(ChildExit::Exited(0))));
     let before = Instant::now();
-    assert_eq!(run_with(&store, &probe, &fake, &source, "c1"), Ok(0));
+    assert_eq!(
+        run_with(&store, &probe, &fake, &source, "c1"),
+        Ok(ExecExit::Command(ChildExit::Exited(0)))
+    );
     let names = source.notify.names.lock().unwrap();
     assert_eq!(names.len(), 1);
     assert_eq!(names[0].0, "exec-4242-0");

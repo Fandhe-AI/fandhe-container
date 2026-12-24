@@ -17,8 +17,8 @@
 //! `exec [-i|--interactive] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--user <UID>[:<GID>]] [--timeout <秒>] <id> <path> [<arg>...]` は稼働中コンテナの中でコマンドを実行する（SUP-6・SEC-4・CLI-1・#2626。`exec` module）。
 //! supervisor の制御チャネルから起動時 pidfd の複製を受け取り（`state.json` の pid からの縮退はしない）、`default_audit_sink` の sink を
 //! 渡して supervisor の `run_command_with_pidfd` を呼ぶ。拒否は `<状態ルート>/@audit.log` に 1 拒否 1 件で残り、sink を作れなければ exec しない。
-//! 終了コードはコマンド自身の値（`Signaled(s)` は `128 + s`。コマンドが起動できなかった場合は子の 125 / 126 / 127）で、基盤側の失敗だけが
-//! stderr に構造化エラー 1 行を出して ERR-2 の表の終了コードになる（コマンドの 1〜10 とは確実には見分けられない）。標準出力・標準エラーは中継し、
+//! 終了コードはコマンド自身の値（`Signaled(s)` は `128 + s`。コマンドが起動できなかった場合は子の 125 / 126 / 127 と、
+//! 失敗した段を示す構造化エラー 1 行）で、基盤側の失敗は stderr に構造化エラー 1 行を出して ERR-2 の表の終了コードになる（コマンドの 1〜10 とは確実には見分けられない）。標準出力・標準エラーは中継し、
 //! 標準入力は `--interactive` のときだけ中継する（#2712）。Linux のみ（非 Linux は他のコマンドと同じ plugin 解決で fail-closed）。
 //! `image ls` / `system df` / `image rm [--force]` / `image tag` / `image prune` は oci の管理 API（`image_management`）を呼ぶ
 //! （#2221・#2384・CLI-1・OCI-7。`image` module）。イメージストアの root は任意オプション `--image-root`（絶対パス）で、省略時は
@@ -54,6 +54,7 @@
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::num::NonZeroU8;
 
 use fandhe_container_core::oci_runtime::{
     OCI_EXIT_INVALID_ARGUMENT, OCI_EXIT_UNIMPLEMENTED, OciRuntimeError,
@@ -268,10 +269,19 @@ pub enum CliExit {
     /// `doctor` の診断が済んだ（#2133）。診断は stdout へ JSON Lines で書き済みで、終了コードは
     /// [`DoctorExitStatus::code`](crate::doctor::DoctorExitStatus::code)（0 / 3 / 4、書き込み失敗は 1）。stderr には何も書かない。
     Diagnosed(DoctorExitStatus),
-    /// `exec` のコマンドが起動して終了した（または起動前に子が失敗した）。終了コードはコマンド自身の値
+    /// `exec` のコマンドが起動して終了した。終了コードはコマンド自身の値
     /// （`Exited(n)` は `n`、`Signaled(s)` は `128 + s`）で、CLI 自身は stderr に何も書かない。コマンドの終了コード 1〜10 は
     /// ERR-2 の `OCI_EXIT_*` と重なり、確実には見分けられない（SUP-6・CLI-1。`exec` module の `child_exit_code` の doc）。
     Executed(u8),
+    /// `exec` の準備の段で子が失敗し、コマンドは起動していない。stderr に `error` の 1 行を出し、終了コードは
+    /// ERR-2 の表ではなく子の値（通常 125 / 126 / 127）にする。コマンド自身の 125〜127（[`Self::Executed`]）は
+    /// この行を出さない（SUP-6・ERR-1）。
+    NotStarted {
+        /// 子の終了コード（0 は表現できない）。
+        exit_code: NonZeroU8,
+        /// 失敗した段を示す構造化エラー。
+        error: CliError,
+    },
 }
 
 impl CliExit {
@@ -347,6 +357,7 @@ impl CliExit {
             CliExit::Error(e) => e.exit_code().get(),
             CliExit::Diagnosed(s) => s.code(),
             CliExit::Executed(code) => *code,
+            CliExit::NotStarted { exit_code, .. } => exit_code.get(),
         }
     }
 
@@ -355,7 +366,7 @@ impl CliExit {
         match self {
             CliExit::Success => None,
             CliExit::Runtime(e) => Some(e.code().as_str()),
-            CliExit::Error(e) => Some(e.code_str()),
+            CliExit::Error(e) | CliExit::NotStarted { error: e, .. } => Some(e.code_str()),
             CliExit::Diagnosed(_) | CliExit::Executed(_) => None,
         }
     }
@@ -370,7 +381,7 @@ impl CliExit {
         match self {
             CliExit::Success | CliExit::Diagnosed(_) | CliExit::Executed(_) => Ok(()),
             CliExit::Runtime(e) => e.write_json_line(out),
-            CliExit::Error(e) => e.write_stderr(out),
+            CliExit::Error(e) | CliExit::NotStarted { error: e, .. } => e.write_stderr(out),
         }
     }
 }

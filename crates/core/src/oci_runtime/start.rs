@@ -4693,6 +4693,59 @@ mod tests {
         assert!(sink.snapshot().is_empty());
     }
 
+    /// NET-1・SEC-1・CORE-2（#3074）: 参加先を起動前に渡す経路（`claim_start`・`start`）は、所有ロックと予約より前に固定する。
+    /// 固定の失敗は code・文言・監査が決まっていて、状態は 1 度も更新されない（revision も変わらない）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn net1_sec1_3074_early_pin_failure_precedes_lock_and_reservation() {
+        let cases = [
+            (
+                "early-plain",
+                "plain-pin",
+                ErrorCode::InvalidArgument,
+                "the netns join path is not a namespace file",
+                1,
+            ),
+            (
+                "early-absent",
+                "absent",
+                ErrorCode::FailedPrecondition,
+                "the netns join path cannot be opened",
+                0,
+            ),
+        ];
+        for (name, entry, code, message, audited) in cases {
+            let (b, store) = created(name);
+            std::fs::write(b.dir.join("plain-pin"), b"x").expect("write");
+            let launcher = RecordingLauncher::new(false);
+            launcher.set_network_mode(super::super::network_mode::LaunchNetworkMode::JoinPinned);
+            assert!(
+                launcher
+                    .netns_target
+                    .set(pinned_target(&b.dir, entry))
+                    .is_ok()
+            );
+            let sink = Arc::new(crate::audit_log::mount::tests::VecSink::new(false));
+            assert!(launcher.audit.set(Arc::clone(&sink)).is_ok());
+            let id = ContainerId::new(name).expect("id");
+            let before = store.get(&GetStateRequest::new(id.clone())).expect("get");
+            // 所有ロックを別の持ち主が握っていても、返るのは固定の失敗（ロックより前に固定する）。
+            let held = BundleLock::acquire(&b.dir).expect("hold the bundle lock");
+            let by_claim = claim_start(&store, launcher.as_ref(), &sid(name)).expect_err("claim");
+            let by_start = run(&store, &launcher, name).expect_err("start");
+            drop(held);
+            for err in [by_claim, by_start] {
+                assert_eq!((err.code(), err.message()), (code, message), "{name}");
+            }
+            assert_eq!(sink.snapshot().len(), audited * 2, "{name}");
+            assert_eq!(launcher.calls(), 0, "{name}");
+            assert_eq!(store.update_calls.load(Ordering::SeqCst), 0, "{name}");
+            let after = store.get(&GetStateRequest::new(id)).expect("get");
+            assert_eq!(after.revision(), before.revision(), "{name}");
+            assert_eq!(after.status().state(), ContainerState::Created, "{name}");
+        }
+    }
+
     /// `start_rejected_pinned` の、bundle の置き場を参加先の置き場に使う版。
     #[cfg(target_os = "linux")]
     fn start_rejected_pinned_in(

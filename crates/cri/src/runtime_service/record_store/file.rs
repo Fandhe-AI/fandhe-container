@@ -1,6 +1,6 @@
 //! 記録ストアのファイル実装（unix のみ。CRI-1・OCI-7・REPAIR-5・SEC-1。#2932）。
 //!
-//! 置き場の作法は plugin-cri の `ReclaimStore`（`docs/design/network-reclaim-persistence.md`）に揃える:
+//! 置き場の作法は plugin-net の `ReclaimStore`（`docs/design/network-reclaim-persistence.md`）に揃える:
 //! 0700・symlink 拒否・所有者照合・`O_EXCL` の一時ファイル → fsync → rename → ディレクトリの fsync・
 //! `.lock` の期限つき `try_lock`。契約の全体は親モジュール（`record_store`）を参照。
 //!
@@ -388,7 +388,7 @@ fn read_one(
 
 /// `.lock` を期限つきで取り、drop で明示 unlock する（#4515。複製 fd が残っても外れる。本 crate は fork せず、
 /// 複数スレッドの呼び出し元の `spawn` の窓だけが対象）。**決して unlink しない**（消えた inode をロックして二重取得になるのを防ぐ。
-/// plugin-cri の `InstanceLock`・`ReclaimStore` と同じ）。
+/// plugin-cri の `InstanceLock`・plugin-net の `ReclaimStore` と同じ）。
 fn lock_file(path: &Path, timeout: Duration) -> Result<ExplicitUnlockFile, Failed> {
     if let Ok(m) = fs::symlink_metadata(path)
         && !m.file_type().is_file()

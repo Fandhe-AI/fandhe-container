@@ -1,17 +1,17 @@
-//! `flock_release::ExplicitUnlockFile` の `new` と `Drop` の振る舞いを、複製した 6 crate で同じ試験ケースにより
+//! `flock_release::ExplicitUnlockFile` の `new` と `Drop` の振る舞いを、複製した 7 crate で同じ試験ケースにより
 //! 照合する共有部品（群 A。REPAIR-1・REPAIR-5・OCI-5・CORE-2・#4566。判断は #4532 の案 C）。
 //!
-//! 役割: core・oci・cri・plugin-cri・supervisor・net の各 `src/flock_release.rs` は同じ約 50 行の RAII を独立に
+//! 役割: core・oci・cri・plugin-cri・supervisor・net・plugin-net の各 `src/flock_release.rs` は同じ約 50 行の RAII を独立に
 //! 持つ（共有の下位 crate は置かない判断）。片方だけ直す漏れを検出するため、各 crate の `lib.rs` が
 //! `#[path]` で本ファイルを `#[cfg(test)]` のモジュールとして取り込み、`crate::flock_release` に対して同じ
 //! 試験を走らせる。試験専用で製品バイナリ・rlib には入らない。Cargo の依存の辺も増やさない。
 //!
-//! 取り込み元（6 crate）: `crates/{core,oci,cri,plugin-cri,supervisor,net}/src/lib.rs`
-//! （grep: `flock_release_cases`）。6 crate すべてが `flock_release_with_cases.rs`（群 B）も
-//! 取り込む（net も #4571 で同じ形になった）。
+//! 取り込み元（7 crate）: `crates/{core,oci,cri,plugin-cri,supervisor,net,plugin-net}/src/lib.rs`
+//! （grep: `flock_release_cases`）。7 crate すべてが `flock_release_with_cases.rs`（群 B）も
+//! 取り込む。
 //!
 //! 各 crate は `crate::flock_release::shared_case_dir(tag)` を試験専用で用意する（一時ディレクトリの作り方が
-//! crate ごとに違うため、本ファイルの外に置く）。規則を変えるときは本ファイルと 6 か所を同じ PR で直す。
+//! crate ごとに違うため、本ファイルの外に置く）。規則を変えるときは本ファイルと 7 か所を同じ PR で直す。
 //! 詳細は `docs/design/flock-release-audit.md`。判定は `try_lock`（待たない）で行う。例外は
 //! close だけで外れることの照合で、並列の試験の fork が複製を持つ間は外れないため、期限つきで待つ（#5106）。
 

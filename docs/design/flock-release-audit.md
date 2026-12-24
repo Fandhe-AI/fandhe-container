@@ -60,6 +60,14 @@
 - 本体の振る舞いの一致は、共有の試験ケースで照合する。ケースは `crates/core/tests/support/flock_release_cases.rs`（群 A）と `flock_release_with_cases.rs`（群 B）に置き、各 crate の `lib.rs` が `#[path]` で `#[cfg(test)]` のモジュールとして取り込む。試験専用で製品バイナリ・rlib には入らない。
 - 新しく書く試験コードのロックも、その crate の `ExplicitUnlockFile` を使う。
 
+### 7 つ目の複製での再評価（#5818）
+
+`ReclaimStore` が plugin-net へ移り（#4681）、7 つ目の複製（`crates/plugin-net/src/flock_release.rs`）が加わった。再評価の結果、案 C を続ける。
+
+- まとめるには新しい crate か Cargo の依存の辺が要り、#4532 のオーナーの判断を覆すことになる。複製が 1 つ増えたことは、それを覆す理由にならない。
+- 7 crate すべてが群 A・B を取り込んでおり、片方だけ直す漏れは試験で見つかる。
+- plugin-cri の複製は `instance_lock.rs` が使い続けるため、移設では減らない。
+
 ### 採らない案
 
 | 案 | 理由 |
@@ -89,11 +97,11 @@
 
 ### 残余
 
-なし。net も他の 5 crate の形（`Option<File>`・`release_lock_file*`・`LockRelease`）へ寄せ、群 A・B の両方を製品の経路へ当てた（#4571）。試験専用の `release_with` と試験 `oci5_repair5_4514_release_continues_close_when_unlock_fails` は、群 B の `repair1_oci5_4566_release_with_unlock_failure_still_closes` に寄せて削除した。
+なし。net も他の crate の形（`Option<File>`・`release_lock_file*`・`LockRelease`）へ寄せ、群 A・B の両方を製品の経路へ当てた（#4571）。試験専用の `release_with` と試験 `oci5_repair5_4514_release_continues_close_when_unlock_fails` は、群 B の `repair1_oci5_4566_release_with_unlock_failure_still_closes` に寄せて削除した。
 
 ### 再評価の条件
 
-- 7 つ目の複製が現れたとき。
+- 8 つ目の複製が現れたとき。
 - 複数の crate で同じ修正が要る不具合が出たとき。
 - 下位 crate の新設が別の理由で承認されたとき。
 
@@ -113,7 +121,9 @@
 
 ## fork 子による誤解放の確認
 
-`LOCK_UN` は OFD 単位で効くため、fork した子で guard の `Drop` が走ると親のロックまで外れる。core の fork 子（`sys::fork_single_threaded*`）は `_exit` で終わり親のスタックを巻き戻さない。`remove_tree_in_userns`・孤児回収の子の body は、親の `Backing`・局所ロックをムーブしていない（子が自分で `lock_and_recheck` を呼ぶ）。確認日: #4492 実装時。plugin-cri（#4516）は fork の原始を持たず、`ExplicitUnlockFile`・`ReclaimStore` の guard・`Arc<InstanceLock>` を core の `fork_single_threaded*` のクロージャへ渡す箇所が無いことを `git grep` で確認した。
+`LOCK_UN` は OFD 単位で効くため、fork した子で guard の `Drop` が走ると親のロックまで外れる。core の fork 子（`sys::fork_single_threaded*`）は `_exit` で終わり親のスタックを巻き戻さない。`remove_tree_in_userns`・孤児回収の子の body は、親の `Backing`・局所ロックをムーブしていない（子が自分で `lock_and_recheck` を呼ぶ）。確認日: #4492 実装時。
+
+plugin-cri（`Arc<InstanceLock>`）と plugin-net（`ReclaimStore` の guard。#4681 で plugin-cri から移設）は、どちらも fork の原始を持たない。`ExplicitUnlockFile` とこれらの guard を core の `fork_single_threaded*` のクロージャへ渡す箇所が無いことを `git grep` で確認した。確認日: plugin-cri は #4516、plugin-net は #5818 実装時。
 
 supervisor（#4517）: supervisor 自身の `sys` に fork は無く、core の `sys::fork_single_threaded` を呼ぶ `exec.rs` の `spawn_exec_worker` の子 body は `RotatingFileSink`・`OptionsLock`・`ExplicitUnlockFile` を所有・ムーブしていない（子は exec か `_exit` で終わる）。確認日: #4517 実装時。
 

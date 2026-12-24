@@ -1,5 +1,6 @@
 //! `stop`・`kill` の本番 signaler（supervisor の制御チャネル経由）の結合試験（CLI-1・#1902・SEC-1・ERR-2・SUP-1・SUP-9・SUP-3・#2059・#2162・#2440）。
 //!
+//! stop の猶予（猶予内に止まる・SIGKILL で止まる・止まらない）もここで照合する（#1545）。
 //! 本番入口 `commands::run_to` から、フェイクの supervisor（`ControlServer` と模擬の起動ハンドル）の UDS までを
 //! 実際に通し、終了コードと stderr の JSON を具体値で照合する。root・実コンテナは不要で既定のテスト集合で動く。
 //! 別 uid の接続元の拒否は第 2 の uid が要るため、supervisor 側の `sec1_peer_with_other_uid_is_disconnected_without_a_byte`
@@ -42,6 +43,10 @@ use fandhe_container_supervisor::run::{ExplicitStopState, StopToken};
 struct Fake {
     pid: u32,
     signals: Arc<Mutex<Vec<u8>>>,
+    /// この番号を受けたら、本物の supervisor と同じく記録を明示 stop 済みの `Stopped` にする（`None` は止まらない）。
+    dies_on: Option<u8>,
+    root: PathBuf,
+    id: ContainerId,
 }
 
 impl LaunchedProcess for Fake {
@@ -57,6 +62,16 @@ impl LaunchedProcess for Fake {
     }
     fn signal(&self, signal: Signal, _d: Instant) -> Result<(), TraitError> {
         self.signals.lock().unwrap().push(signal.as_u8());
+        if self.dies_on == Some(signal.as_u8()) {
+            let store =
+                FileStateStore::open(StateRoot::from_override(self.root.clone()).unwrap()).unwrap();
+            let rec = store.get(&GetStateRequest::new(self.id.clone())).unwrap();
+            let stopped =
+                ContainerStatus::stopped(self.id.clone(), Some(128 + i32::from(signal.as_u8())));
+            let req = UpdateStateRequest::new(stopped, rec.revision())
+                .with_explicit_stop(ExplicitStop::Recorded);
+            store.update(&req).unwrap();
+        }
         Ok(())
     }
 }
@@ -144,7 +159,12 @@ struct FakeSupervisor {
 
 impl FakeSupervisor {
     fn start(root: &Path, id: &ContainerId, pid: u32, with_handle: bool) -> Self {
-        Self::start_with(root, id, pid, with_handle, true)
+        Self::start_with(root, id, pid, with_handle, true, None)
+    }
+
+    /// `signal` を受けたらコンテナが止まる supervisor。
+    fn start_dying_on(root: &Path, id: &ContainerId, pid: u32, signal: u8) -> Self {
+        Self::start_with(root, id, pid, true, true, Some(signal))
     }
 
     /// `with_intent_sink` が false なら、stop の意図の書き先を持たない supervisor（古い版に相当）。
@@ -154,6 +174,7 @@ impl FakeSupervisor {
         pid: u32,
         with_handle: bool,
         with_intent_sink: bool,
+        dies_on: Option<u8>,
     ) -> Self {
         let listener = ControlListener::bind(root, id).unwrap();
         let intent = StopToken::new();
@@ -169,6 +190,9 @@ impl FakeSupervisor {
                 Box::new(Fake {
                     pid,
                     signals: Arc::clone(&signals),
+                    dies_on,
+                    root: root.to_path_buf(),
+                    id: id.clone(),
                 }),
                 slot.clone(),
             );
@@ -336,11 +360,13 @@ fn stop(env: &Env) -> (u8, String, String) {
 }
 
 fn stop_with_signal(env: &Env, signal: &str) -> (u8, String, String) {
+    stop_with(env, &["--signal", signal])
+}
+
+fn stop_with(env: &Env, options: &[&str]) -> (u8, String, String) {
     let mut out = Vec::new();
-    let ex = run_to(
-        argv(&env.root, &["stop", "--signal", signal, env.id.as_str()]),
-        &mut out,
-    );
+    let args = [&["stop"], options, &[env.id.as_str()]].concat();
+    let ex = run_to(argv(&env.root, &args), &mut out);
     let mut err = Vec::new();
     ex.write_stderr(&mut err).unwrap();
     (
@@ -364,9 +390,9 @@ fn kill_cmd(env: &Env, extra: &[&str]) -> (u8, String, String) {
     )
 }
 
-fn err_line(code: &str, message: &str) -> String {
+fn err_line(op: &str, code: &str, message: &str) -> String {
     format!(
-        "{{\"level\":\"error\",\"event\":\"oci_runtime_error\",\"op\":\"kill\",\"code\":\"{code}\",\"message\":\"{message}\"}}\n"
+        "{{\"level\":\"error\",\"event\":\"oci_runtime_error\",\"op\":\"{op}\",\"code\":\"{code}\",\"message\":\"{message}\"}}\n"
     )
 }
 
@@ -374,7 +400,7 @@ fn err_line(code: &str, message: &str) -> String {
 #[test]
 fn cli1_sec1_stop_delivers_sigterm_via_supervisor() {
     let env = running_container("stopok", 4242);
-    let sup = FakeSupervisor::start(&env.root, &env.id, 4242, true);
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4242, 15);
     let (code, out, err) = stop(&env);
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
     assert_eq!(sup.recorded(), vec![15]);
@@ -386,11 +412,64 @@ fn cli1_sec1_stop_delivers_sigterm_via_supervisor() {
     assert!(!sup.intent.is_stop_requested());
 }
 
+fn state_of(env: &Env) -> (ContainerState, Option<i32>) {
+    let rec = open_store(env)
+        .get(&GetStateRequest::new(env.id.clone()))
+        .unwrap();
+    (rec.status().state(), rec.status().exit_code())
+}
+
+/// CLI-1・SUP-9・#1545: 猶予内に止まれば SIGKILL を送らず、`Stopped` を確かめて成功する（0・出力なし）。
+/// 猶予は試験の上限より長い 24 時間にし、猶予を待ち切らずに返ることも確かめる。
+#[test]
+fn cli1_sup9_stop_succeeds_when_the_container_stops_within_the_grace() {
+    let env = running_container("stopgrace", 4245);
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4245, 15);
+    let (code, out, err) = stop_with(&env, &["--timeout", "86400"]);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    assert_eq!(sup.recorded(), vec![15]);
+    assert_eq!(state_of(&env), (ContainerState::Stopped, Some(143)));
+}
+
+/// CLI-1・SUP-9・#1545: 猶予を超えたら SIGKILL を送り、`Stopped` を確かめて成功する（0・出力なし）。意図は残る。
+#[test]
+fn cli1_sup9_stop_escalates_to_sigkill_after_the_grace() {
+    let env = running_container("stopesc", 4246);
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4246, 9);
+    let (code, out, err) = stop_with(&env, &["--timeout", "0"]);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    assert_eq!(sup.recorded(), vec![15, 9]);
+    assert_eq!(state_of(&env), (ContainerState::Stopped, Some(137)));
+    assert_eq!(
+        sup.intent.explicit_stop_state(),
+        ExplicitStopState::Requested
+    );
+}
+
+/// CLI-1・SUP-9・ERR-2・REPAIR-5・#1545: SIGKILL でも止まらなければ、成功にせず TIMEOUT（7）の構造化エラーで失敗する。
+#[test]
+fn cli1_sup9_err2_stop_fails_when_sigkill_does_not_stop_the_container() {
+    let env = running_container("stopstuck", 4247);
+    let sup = FakeSupervisor::start(&env.root, &env.id, 4247, true);
+    let (code, out, err) = stop_with(&env, &["--timeout", "0"]);
+    assert_eq!((code, out.as_str()), (7, ""));
+    assert_eq!(
+        err,
+        err_line(
+            "stop",
+            "TIMEOUT",
+            "container did not stop within the deadline"
+        )
+    );
+    assert_eq!(sup.recorded(), vec![15, 9]);
+    assert_eq!(state_of(&env), (ContainerState::Running, None));
+}
+
 /// CLI-1・SEC-1(#2775): `--signal SIGKILL` は番号 9 が supervisor の起動ハンドルへ 1 回だけ届く(意図の記録は SIGTERM と同じ)。
 #[test]
 fn cli1_stop_signal_delivers_the_requested_number_via_supervisor() {
     let env = running_container("stopsig", 4243);
-    let sup = FakeSupervisor::start(&env.root, &env.id, 4243, true);
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4243, 9);
     let (code, out, err) = stop_with_signal(&env, "SIGKILL");
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
     assert_eq!(sup.recorded(), vec![9]);
@@ -434,7 +513,7 @@ fn cli1_stop_invalid_signal_is_rejected_before_any_delivery() {
         assert_eq!(out, "");
         assert_eq!(
             err,
-            err_line("INVALID_ARGUMENT", "signal is invalid"),
+            err_line("stop", "INVALID_ARGUMENT", "signal is invalid"),
             "{bad}"
         );
     }
@@ -482,7 +561,7 @@ fn cli1_kill_invalid_signal_is_rejected_before_any_delivery() {
         assert_eq!(out, "");
         assert_eq!(
             err,
-            err_line("INVALID_ARGUMENT", "signal is invalid"),
+            err_line("kill", "INVALID_ARGUMENT", "signal is invalid"),
             "{bad}"
         );
     }
@@ -491,7 +570,11 @@ fn cli1_kill_invalid_signal_is_rejected_before_any_delivery() {
     assert_eq!(code, 2);
     assert_eq!(
         err,
-        err_line("INVALID_ARGUMENT", "signal number must be in 1..=64")
+        err_line(
+            "kill",
+            "INVALID_ARGUMENT",
+            "signal number must be in 1..=64"
+        )
     );
     assert_eq!(sup.recorded(), Vec::<u8>::new());
 }
@@ -513,6 +596,7 @@ fn sec1_err2_kill_without_supervisor_is_unavailable_and_does_not_kill() {
     assert_eq!(
         err,
         err_line(
+            "kill",
             "UNAVAILABLE",
             "the supervisor control channel is unavailable"
         )
@@ -524,13 +608,14 @@ fn sec1_err2_kill_without_supervisor_is_unavailable_and_does_not_kill() {
 #[test]
 fn sup9_err2_stop_without_intent_sink_fails_closed_and_sends_nothing() {
     let env = running_container("stopnosink", 4242);
-    let sup = FakeSupervisor::start_with(&env.root, &env.id, 4242, true, false);
+    let sup = FakeSupervisor::start_with(&env.root, &env.id, 4242, true, false, None);
     let (code, out, err) = stop(&env);
     assert_eq!(code, 5);
     assert_eq!(out, "");
     assert_eq!(
         err,
         err_line(
+            "stop",
             "FAILED_PRECONDITION",
             "the supervisor cannot record the stop intent"
         )
@@ -559,6 +644,7 @@ fn sec1_err2_stop_without_supervisor_is_unavailable_and_does_not_kill() {
     assert_eq!(
         err,
         err_line(
+            "stop",
             "UNAVAILABLE",
             "the supervisor control channel is unavailable"
         )
@@ -640,6 +726,7 @@ fn sup8_sec1_514_stop_orphan_without_scope_fails_closed() {
     assert_eq!(
         err,
         err_line(
+            "stop",
             "FAILED_PRECONDITION",
             "the orphaned container has no recorded cgroup to stop"
         )
@@ -661,6 +748,7 @@ fn sec1_err2_stop_pid_mismatch_is_failed_precondition() {
     assert_eq!(
         err,
         err_line(
+            "stop",
             "FAILED_PRECONDITION",
             "the process id does not match the launched process"
         )
@@ -678,6 +766,7 @@ fn sup1_err2_stop_without_handle_is_failed_precondition() {
     assert_eq!(
         err,
         err_line(
+            "stop",
             "FAILED_PRECONDITION",
             "the supervisor holds no launched process"
         )
@@ -711,7 +800,7 @@ fn sup9_err2_stop_of_stopped_container_without_supervisor_keeps_not_running_erro
     assert_eq!(out, "");
     assert_eq!(
         err,
-        err_line("FAILED_PRECONDITION", "container is not running")
+        err_line("stop", "FAILED_PRECONDITION", "container is not running")
     );
 }
 
@@ -721,7 +810,7 @@ fn sup9_err2_stop_of_stopped_container_without_supervisor_keeps_not_running_erro
 fn sup9_sup3_stop_retries_as_plain_stop_when_the_container_is_running_again() {
     let env = running_container("stoprerun", 4242);
     mark_stopped(&env);
-    let sup = FakeSupervisor::start(&env.root, &env.id, 4242, true);
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4242, 15);
     let root = env.root.clone();
     let id = env.id.clone();
     let flip = std::thread::spawn(move || {

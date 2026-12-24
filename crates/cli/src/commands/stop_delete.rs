@@ -5,13 +5,13 @@
 //! 状態ルートの解決・ストアの組み立ては `create_start::production_runtime` を共用する（状態ルートが無ければ親の下に
 //! 0700 で作る。親は作らない。読み取り専用 open は足さない。理由は `list_logs` の module doc）。
 //!
-//! - stop / kill: core の `kill` へ写像し、supervisor の制御チャネル経由でシグナルを渡す。`state.json` の pid へ生の `kill(2)`
-//!   は送らない（SEC-1・CORE-1）。詳細は `run_stop`・`run_kill`・`stop_or_cancel_restart` の doc。
+//! - stop: 共有部品 `graceful_stop::stop_within`（停止の信号 → 猶予 → SIGKILL → `Stopped` の確認）へ委ねる（SUP-9）。
+//! - kill: core の `kill` へ写像する。stop・kill とも supervisor の制御チャネル経由でシグナルを渡し、`state.json` の pid へ
+//!   生の `kill(2)` は送らない（SEC-1・CORE-1）。詳細は `run_stop`・`run_kill`・`stop_or_cancel_restart` の doc。
 //! - delete: cgroup 削除は fail-closed、イメージ参照の解除は `delete_with_recorded_image_root`、ログ削除は best effort で警告行を
 //!   stderr へ出す（終了コードは 0 のまま）。詳細は `run_delete`・`finish_delete`・`cleanup_warnings` の doc。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - stop の猶予後の SIGKILL と Stopped への遷移確認は未実装（TASK-157・#1545）。
 //! - `delete` の逃げ道（`--force` 等）の要否、`kill` の moby 互換（SIGKILL か StopSignal のとき再起動を止める）、
 //!   cgroup の検出失敗を記録の経路へ回すかは、オーナー判断待ち。
 //! - macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4）。非 Linux では `production_runtime` が `plugin_backend` を呼び、
@@ -30,14 +30,17 @@ use fandhe_container_core::oci_runtime::{
     delete_releasing_image_ref, kill,
 };
 use fandhe_container_core::traits::{
-    CleanupOutcome, CleanupTarget, ContainerId, ContainerState, ContainerStatus, DeleteRequest,
-    DeleteResponse, ErrorCode, GetStateRequest, KillRequest, Signal, StateStore, TraitError,
+    CleanupOutcome, CleanupTarget, ContainerId, ContainerState, DeleteRequest, DeleteResponse,
+    ErrorCode, ExplicitStop, GetStateRequest, KillRequest, Signal, StateStore, StopRequest,
+    TraitError,
 };
 // 試験が `use super::*` 経由で使う型（本番の経路では使わない）。
 #[cfg(all(test, target_os = "linux"))]
 use fandhe_container_core::oci_runtime::CgroupRemoval;
 #[cfg(test)]
 use fandhe_container_core::traits::{CgroupPlacement, CgroupScope, StateRevision};
+#[cfg(all(test, target_os = "linux"))]
+use fandhe_container_core::traits::{ContainerStatus, UpdateStateRequest};
 
 use super::CliExit;
 use super::args::{DeleteArgs, GlobalArgs, KillArgs, StopArgs};
@@ -64,6 +67,7 @@ use fandhe_container_supervisor::control::{
     CancelOutcome, PendingRestartCanceller, production_restart_canceller, production_signaler,
     production_stop_signaler,
 };
+use fandhe_container_supervisor::graceful_stop::stop_within;
 use fandhe_container_supervisor::init::{OrphanTermination, OrphanTrigger, terminate_orphan};
 use fandhe_container_supervisor::logs::{CONTAINER_LOG_LOCK_WAIT, CONTAINER_LOG_REMOVE_TIMEOUT};
 use fandhe_container_supervisor::supervisor_log::{
@@ -71,22 +75,21 @@ use fandhe_container_supervisor::supervisor_log::{
     run_bounded_waiting_or_inline,
 };
 
-/// ID とシグナルを core の型で検証し、kill 要求を作る（`--signal` 未指定は `SIGTERM`）。
+/// `stop --timeout` の既定の猶予。Docker の `docker stop` の Linux コンテナの既定（10 秒）と同じで、macOS の stop も使う。
+const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// ID・シグナル・猶予を core の型で検証し、stop の要求を作る（既定は `SIGTERM`・[`DEFAULT_STOP_GRACE`]）。
 ///
 /// `--signal <名前|番号>`（Docker の表記）は core の `Signal::parse_notation`（CRI と共有する語彙）で解釈し、
 /// 不正値・範囲外は `INVALID_ARGUMENT`（CLI-1・ERR-1。固定文言・値を含めない）。状態ルートを開く前に終わるので、
-/// 非 Linux でも同じ結果になる。core に stop（猶予 → SIGKILL）は無く、`stop` は core の `kill` に写像する（#1545）。
-/// 残余（REPAIR-3）: `SIGSTOP`・`SIGCONT`・`SIGCHLD`・`SIGWINCH` など終了させないシグナルでも明示 stop の意図は記録され、
-/// 後の自然終了で再起動されない。
-pub(super) fn build_stop_request(args: &StopArgs) -> Result<KillRequest, TraitError> {
+/// 非 Linux でも同じ結果になる。
+pub(super) fn build_stop_request(args: &StopArgs) -> Result<StopRequest, TraitError> {
     let signal = match args.signal.as_deref() {
         Some(text) => Signal::parse_notation(text)?,
         None => Signal::SIGTERM,
     };
-    Ok(KillRequest::new(
-        ContainerId::new(args.id.as_str())?,
-        signal,
-    ))
+    let grace = args.timeout.unwrap_or(DEFAULT_STOP_GRACE);
+    Ok(StopRequest::new(ContainerId::new(args.id.as_str())?, grace)?.with_signal(signal))
 }
 
 /// ID とシグナルを検証し、`kill` の要求を作る（`<signal>` 省略は `SIGTERM`。CLI-1）。
@@ -108,83 +111,98 @@ pub(super) fn build_delete_request(args: &DeleteArgs) -> Result<DeleteRequest, T
     Ok(DeleteRequest::new(ContainerId::new(args.id.as_str())?).with_force(args.force))
 }
 
-/// 構築済みの要求で core の `kill` を呼ぶ（テストで signaler を差し替える入口）。
-pub(super) fn stop_container(
-    store: &dyn StateStore,
-    recorder: &OpRecorder,
-    signaler: &Arc<dyn ProcessSignaler>,
-    req: &KillRequest,
-    timeout: &KillTimeout,
-) -> Result<ContainerStatus, OciRuntimeError> {
-    kill(store, recorder, signaler, req, timeout)
+/// stop が使うシグナルの送り先と、保留中の再起動の取り消し（試験で差し替える入口）。
+struct StopChannels<'a> {
+    /// stop の意図を supervisor に記録させてから届ける signaler（SUP-9）。
+    stop: &'a Arc<dyn ProcessSignaler>,
+    /// 意図なしの signaler（猶予後の SIGKILL だけが使う）。
+    plain: &'a Arc<dyn ProcessSignaler>,
+    canceller: &'a dyn PendingRestartCanceller,
 }
 
-/// `stop` の本体。記録が `Stopped` なら保留中の再起動の取り消しを試し、それ以外は core の `kill`（SIGTERM）
-/// へ進む（SUP-9・SUP-3）。op は `kill` で記録する（取り消しの経路も含む）。
+/// 再起動と競合したときに stop をやり直す上限（REPAIR-5）。
+const STOP_ATTEMPTS: u32 = 3;
+
+/// `stop` の本体。猶予停止と、保留中の再起動の取り消しを組み合わせる（SUP-9・SUP-3）。
 ///
-/// - SIGTERM は意図つき（StopRequest）で送る。supervisor は意図を記録してから送るので、stop による終了は `always`・
-///   `on-failure`・`unless-stopped` でも再起動されない。意図を記録できない supervisor（書き先なし・古い版）
-///   にはシグナルを送らず、構造化エラーで失敗する（fail-closed）。「明示 stop 済み」は supervisor が state.json の
-///   `Stopped` の記録へ残す（トレイト契約 14）。
-/// - 記録が `Stopped` のとき（バックオフ・再 launch 中かもしれない）は、core の `kill`（`Stopped` を `FailedPrecondition` で
-///   拒否する）の前に、supervisor の制御チャネルへ保留中の再起動の取り消しを依頼する。取り消せたら成功。
-///   届く supervisor が無ければ core の `kill` に任せて `container is not running` で失敗する。取り消しの時点で新しい
-///   プロセスが動いていたら、期限内に記録を読み直して通常の stop をやり直す。
-/// - supervisor に届かなかったとき（`UNAVAILABLE`、または取り消しの相手が居ない）は [`stop_orphan_after`] で孤児を終わらせる。
-pub(super) fn stop_or_cancel_restart(
+/// - 動いていれば `stop_within` で止める。意図を記録できない supervisor には何も送らず失敗する（fail-closed）
+/// - 記録が `Stopped`（バックオフ中かもしれない）なら再起動を取り消す。取り消しの相手が居なければ `container is not
+///   running` で失敗する。止めた後に明示 stop の記録が無いときも取り消し、別の理由の終了に続く再起動を残さない
+/// - supervisor に届かなければ [`stop_orphan_after`] で孤児を終わらせる
+/// - `signal_only` は意図つきのシグナルを 1 回送り、停止を待たない（`GlobalArgs::guest_signal_only`。MAC-4）
+fn stop_or_cancel_restart(
     store: &dyn StateStore,
     recorder: &OpRecorder,
-    signaler: &Arc<dyn ProcessSignaler>,
-    canceller: &dyn PendingRestartCanceller,
-    req: &KillRequest,
-    timeout: &KillTimeout,
-) -> Result<(), OciRuntimeError> {
-    let started = Instant::now();
-    let orphan =
-        |e, no_supervisor| stop_orphan_after(store, recorder, req.id(), e, no_supervisor, started);
-    let stopped = store
-        .get(&GetStateRequest::new(req.id().clone()))
-        .is_ok_and(|rec| rec.status().state() == ContainerState::Stopped);
-    if !stopped {
-        return stop_container(store, recorder, signaler, req, timeout)
-            .map(drop)
-            .or_else(|e| orphan(e, false));
-    }
-    let deadline = started + timeout.get();
-    match cancel_until(store, canceller, req.id(), deadline) {
-        // 取り消せた、または取り消しの試行自体が失敗した: ここで終わる。op `kill` として記録する。
-        Ok(CancelFlow::Cancelled) => {
-            record_kill(recorder, true, started);
-            Ok(())
+    ch: &StopChannels<'_>,
+    req: &StopRequest,
+    signal_only: bool,
+) -> Result<(), TraitError> {
+    let id = req.id();
+    let not_running = || TraitError::new(ErrorCode::FailedPrecondition, "container is not running");
+    let get = || store.get(&GetStateRequest::new(id.clone()));
+    let mut signalled = false;
+    for _ in 0..STOP_ATTEMPTS {
+        let stopped = match get() {
+            // `stop_within` は未起動を停止済みと同じに扱うが、CLI は止めるものが無いと知らせる。
+            Ok(rec)
+                if rec.status().state() == ContainerState::Created
+                    && rec.status().pid().is_none() =>
+            {
+                return Err(not_running());
+            }
+            Ok(rec) => rec.status().state() == ContainerState::Stopped,
+            Err(_) => false,
+        };
+        if !stopped {
+            let sent = if signal_only {
+                let kill_req = KillRequest::new(id.clone(), req.signal());
+                kill(store, recorder, ch.stop, &kill_req, &KillTimeout::default())
+                    .map_err(TraitError::from)
+            } else {
+                stop_within(store, recorder, ch.stop, ch.plain, req, None)
+            };
+            if let Err(e) = sent {
+                return stop_orphan_after(store, id, e, false);
+            }
+            if signal_only || get().is_ok_and(|r| r.explicit_stop() == ExplicitStop::Recorded) {
+                return Ok(());
+            }
+            signalled = true;
         }
-        Err(e) => {
-            record_kill(recorder, false, started);
-            Err(OciRuntimeError::from_trait_error(LifecycleOp::Kill, e))
+        let deadline = Instant::now() + KillTimeout::default().get();
+        match cancel_until(store, ch.canceller, id, deadline)? {
+            CancelFlow::Cancelled => return Ok(()),
+            // 新しいプロセスが動いている: もう一度止める。
+            CancelFlow::Fallback => {}
+            // 止めた後に supervisor が終わっていれば、再起動する者は居ない。
+            CancelFlow::NoSupervisor if signalled => return Ok(()),
+            CancelFlow::NoSupervisor => return stop_orphan_after(store, id, not_running(), true),
         }
-        // 新しいプロセスが動いている: 通常の stop へ。
-        Ok(CancelFlow::Fallback) => stop_container(store, recorder, signaler, req, timeout)
-            .map(drop)
-            .or_else(|e| orphan(e, false)),
-        // 届く supervisor が無い: 通常の stop（`Stopped` は拒否される）の後、孤児なら終わらせる。
-        Ok(CancelFlow::NoSupervisor) => stop_container(store, recorder, signaler, req, timeout)
-            .map(drop)
-            .or_else(|e| orphan(e, true)),
     }
+    Err(cancel_timed_out())
+}
+
+/// 再起動の取り消しが期限・回数の内に終わらなかった。
+fn cancel_timed_out() -> TraitError {
+    TraitError::new(
+        ErrorCode::Timeout,
+        "the restart cancellation did not complete within the timeout",
+    )
 }
 
 /// 取り消しの試行の結果。
 enum CancelFlow {
     /// 保留中の再起動を取り消した。
     Cancelled,
-    /// 記録が `Stopped` でなくなった。通常の `kill` へ進む。
+    /// 記録が `Stopped` でなくなった。もう一度止める。
     Fallback,
-    /// 届く supervisor が無い。通常の `kill` の後、孤児かを判定する。
+    /// 届く supervisor が無い。
     NoSupervisor,
 }
 
-/// op `kill` の結果を記録する（記録できなくても stop の結果は変えない）。
-fn record_kill(recorder: &OpRecorder, success: bool, started: Instant) {
-    if let Ok(name) = OpName::new("kill") {
+/// op `stop` の結果を記録する（記録できなくても stop の結果は変えない。送信ごとの op `kill` は core が記録する）。
+fn record_stop(recorder: &OpRecorder, success: bool, started: Instant) {
+    if let Ok(name) = OpName::new("stop") {
         let outcome = if success {
             OpOutcome::Success
         } else {
@@ -213,10 +231,7 @@ fn cancel_until(
                     return Ok(CancelFlow::Fallback);
                 }
                 if Instant::now() >= deadline {
-                    return Err(TraitError::new(
-                        ErrorCode::Timeout,
-                        "the restart cancellation did not complete within the timeout",
-                    ));
+                    return Err(cancel_timed_out());
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -257,34 +272,33 @@ pub(super) fn delete_container_releasing_image_ref(
 /// の検証で拒否・pid 不一致のときは ERR-2 の構造化エラー（UNAVAILABLE・TIMEOUT・PERMISSION_DENIED・FAILED_PRECONDITION）
 /// で失敗する。`state.json` の pid へ生の `kill(2)` は送らない（PID 再利用で無関係なプロセスを止めない。縮退しない。
 /// SEC-1・CORE-1）。
-/// 失敗 JSON の `op` は `kill`（core に `LifecycleOp::Stop` が無いため。core 到達前の失敗も `kill` に揃える）。
-/// 猶予後の SIGKILL と Stopped への遷移確認は未実装（TASK-157・#1545。意図は一度立てば残るので 2 回目は無害）。
+/// 猶予の後の SIGKILL でも `Stopped` にならなければ TIMEOUT で失敗する（待ちは猶予 + 5 秒が目安。SUP-9・REPAIR-5）。
 // macOS（`plugin` feature あり）では `keeper_relay` が代わりに受け持ち、呼ばれない。
 #[cfg_attr(all(target_os = "macos", feature = "plugin"), allow(dead_code))]
 pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
     let started = Instant::now();
-    let prepared = production_runtime(global, OpRecorder::new(), "kill", started, || {
+    let prepared = production_runtime(global, OpRecorder::new(), "stop", started, || {
         build_stop_request(args)
     })
-    .map_err(|e| OciRuntimeError::from_trait_error(LifecycleOp::Kill, e));
+    .map_err(|e| OciRuntimeError::from_trait_error(LifecycleOp::Stop, e));
     let (rt, req) = match prepared {
         Ok(v) => v,
         Err(e) => return CliExit::Runtime(e),
     };
-    let signaler = production_stop_signaler(rt.store.as_ref());
-    let canceller = production_restart_canceller(rt.store.as_ref());
-    let result = stop_or_cancel_restart(
-        rt.store.as_ref(),
-        &rt.recorder,
-        &signaler,
-        canceller.as_ref(),
-        &req,
-        &KillTimeout::default(),
-    );
+    let store = rt.store.as_ref();
+    let canceller = production_restart_canceller(store);
+    let channels = StopChannels {
+        stop: &production_stop_signaler(store),
+        plain: &production_signaler(store),
+        canceller: canceller.as_ref(),
+    };
+    let signal_only = global.guest_signal_only;
+    let result = stop_or_cancel_restart(store, &rt.recorder, &channels, &req, signal_only);
+    record_stop(&rt.recorder, result.is_ok(), started);
     export_ops(&rt.recorder, std::env::var_os(OP_LOG_ENV).as_deref());
     match result {
-        Ok(_) => CliExit::Success,
-        Err(e) => CliExit::Runtime(e),
+        Ok(()) => CliExit::Success,
+        Err(e) => CliExit::Runtime(OciRuntimeError::from_trait_error(LifecycleOp::Stop, e)),
     }
 }
 
@@ -292,16 +306,13 @@ pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
 ///
 /// 止め方と拒否の条件は supervisor の `init::terminate_orphan`（猶予なしの `cgroup.kill`。記録の pid へは送らない）。
 /// 孤児でなければ元の `err` を返し、判定・終了の失敗はそのエラーを返す（不在と決められなければ止めない）。
-/// 終わらせたら op `kill` の成功を記録する。制御チャネルが使えたときは呼ばないので、生きている supervisor に要求なしの
-/// 接続を送るのは競合の窓だけ。
+/// 制御チャネルが使えたときは呼ばないので、生きている supervisor に要求なしの接続を送るのは競合の窓だけ。
 fn stop_orphan_after(
     store: &dyn StateStore,
-    recorder: &OpRecorder,
     id: &ContainerId,
-    err: OciRuntimeError,
+    err: TraitError,
     no_supervisor: bool,
-    started: Instant,
-) -> Result<(), OciRuntimeError> {
+) -> Result<(), TraitError> {
     if !no_supervisor && err.code() != ErrorCode::Unavailable {
         return Err(err);
     }
@@ -310,12 +321,9 @@ fn stop_orphan_after(
     };
     let deadline = Instant::now() + KillTimeout::default().get();
     match terminate_orphan(store, root, id, deadline, OrphanTrigger::ExplicitStop) {
-        Ok(OrphanTermination::Terminated { .. }) => {
-            record_kill(recorder, true, started);
-            Ok(())
-        }
+        Ok(OrphanTermination::Terminated { .. }) => Ok(()),
         Ok(_) => Err(err),
-        Err(e) => Err(OciRuntimeError::from_trait_error(LifecycleOp::Kill, e)),
+        Err(e) => Err(e),
     }
 }
 
@@ -341,7 +349,7 @@ pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
         Err(e) => return CliExit::Runtime(e),
     };
     let signaler = production_signaler(rt.store.as_ref());
-    let result = stop_container(
+    let result = kill(
         rt.store.as_ref(),
         &rt.recorder,
         &signaler,
@@ -1576,6 +1584,7 @@ mod tests {
         StopArgs {
             id: id.into(),
             signal: None,
+            timeout: None,
         }
     }
 
@@ -1598,13 +1607,14 @@ mod tests {
         }
     }
 
-    /// CLI-1・ERR-1: `--signal` は Docker 表記を解釈して kill 要求に載せ、不正値は固定文言の `INVALID_ARGUMENT`。
+    /// CLI-1・ERR-1: `--signal` は Docker 表記を解釈して stop の要求に載せ、不正値は固定文言の `INVALID_ARGUMENT`。
     #[test]
     fn cli1_build_stop_request_parses_signal() {
         for (text, want) in [("SIGKILL", 9), ("kill", 9), ("10", 10), ("RTMIN+1", 35)] {
             let args = StopArgs {
                 id: "c1".into(),
                 signal: Some(text.into()),
+                timeout: None,
             };
             let k = build_stop_request(&args).expect("stop");
             assert_eq!(k.signal().as_u8(), want, "{text}");
@@ -1613,6 +1623,7 @@ mod tests {
             let args = StopArgs {
                 id: "c1".into(),
                 signal: Some(text.into()),
+                timeout: None,
             };
             let e = build_stop_request(&args).expect_err("must be rejected");
             assert_eq!(e.code(), ErrorCode::InvalidArgument, "{text}");
@@ -1654,12 +1665,20 @@ mod tests {
         }
     }
 
-    /// CLI-1: stop は SIGTERM（15）の kill 要求、delete は force を素通しする。
+    /// CLI-1・SUP-9: stop は SIGTERM（15）・猶予 10 秒が既定で `--timeout` を猶予に写し、delete は force を素通しする。
     #[test]
     fn cli1_build_requests_keep_values() {
         let k = build_stop_request(&stop_args("c1")).expect("stop");
         assert_eq!(k.id().as_str(), "c1");
         assert_eq!(k.signal().as_u8(), 15);
+        assert_eq!(k.grace(), Duration::from_secs(10));
+        for grace in [Duration::ZERO, Duration::from_secs(86_400)] {
+            let args = StopArgs {
+                timeout: Some(grace),
+                ..stop_args("c1")
+            };
+            assert_eq!(build_stop_request(&args).expect("stop").grace(), grace);
+        }
         for force in [false, true] {
             let d = build_delete_request(&delete_args("c1", force)).expect("delete");
             assert_eq!(d.id().as_str(), "c1");
@@ -1874,14 +1893,22 @@ mod tests {
             }
         }
 
+        /// 意図つきのシグナルを 1 回だけ送る stop（待たない。猶予の経路は `tests/stop_control_channel.rs` が担う）。
         fn stop_with(
             store: &FileStateStore,
             rec: &OpRecorder,
             signaler: Arc<dyn ProcessSignaler>,
             name: &str,
-        ) -> Result<ContainerStatus, OciRuntimeError> {
+        ) -> Result<(), OciRuntimeError> {
             let req = build_stop_request(&stop_args(name)).expect("req");
-            stop_container(store, rec, &signaler, &req, &KillTimeout::default())
+            let canceller = production_restart_canceller(store);
+            let channels = StopChannels {
+                stop: &signaler,
+                plain: &signaler,
+                canceller: canceller.as_ref(),
+            };
+            stop_or_cancel_restart(store, rec, &channels, &req, true)
+                .map_err(|e| OciRuntimeError::from_trait_error(LifecycleOp::Stop, e))
         }
 
         fn delete_with(
@@ -2515,7 +2542,7 @@ mod tests {
             }
         }
 
-        /// ERR-2: 未 create の ID の stop は NOT_FOUND（3・op=kill）で signaler を呼ばない。
+        /// ERR-2: 未 create の ID の stop は NOT_FOUND（3・op=stop）で signaler を呼ばない。
         #[test]
         fn err2_stop_unknown_id_is_not_found() {
             let base = TmpDir::new("stop-nf");
@@ -2524,7 +2551,7 @@ mod tests {
             let e = stop_with(&st, &OpRecorder::new(), sig.clone(), "nope").expect_err("nf");
             assert_eq!(e.code(), ErrorCode::NotFound);
             assert_eq!(e.exit_code().get(), 3);
-            assert_eq!(e.op(), LifecycleOp::Kill);
+            assert_eq!(e.op(), LifecycleOp::Stop);
             assert!(sig.0.lock().expect("lock").is_empty());
         }
 
@@ -2551,12 +2578,64 @@ mod tests {
             do_create(&base, &st, &rec, "sd-stop-ok");
             let _handle = do_start(&st, &rec, "sd-stop-ok");
             let sig = Arc::new(RecordingSignaler::default());
-            let status = stop_with(&st, &rec, sig.clone(), "sd-stop-ok").expect("stop");
-            assert_eq!(status.state(), ContainerState::Running);
+            stop_with(&st, &rec, sig.clone(), "sd-stop-ok").expect("stop");
             assert_eq!(
                 *sig.0.lock().expect("lock"),
                 vec![("sd-stop-ok".to_string(), 4242, 15)]
             );
+        }
+
+        /// 送る直前にコンテナが自分で終わった場合を模す（記録を `Stopped` にして配達は失敗。明示 stop の記録は無い）。
+        struct ExitedBeforeDelivery(PathBuf);
+
+        impl ProcessSignaler for ExitedBeforeDelivery {
+            fn signal(
+                &self,
+                id: &ContainerId,
+                _pid: std::num::NonZeroU32,
+                _signal: Signal,
+                _deadline: Instant,
+            ) -> Result<(), TraitError> {
+                let st = FileStateStore::open(StateRoot::from_override(self.0.clone())?)?;
+                let rec = st.get(&GetStateRequest::new(id.clone()))?;
+                let stopped = ContainerStatus::stopped(id.clone(), Some(1));
+                st.update(&UpdateStateRequest::new(stopped, rec.revision()))?;
+                Err(TraitError::new(ErrorCode::FailedPrecondition, "exited"))
+            }
+        }
+
+        struct FixedCanceller(CancelOutcome, Mutex<u32>);
+
+        impl PendingRestartCanceller for FixedCanceller {
+            fn cancel(&self, _: &ContainerId, _: Instant) -> Result<CancelOutcome, TraitError> {
+                *self.1.lock().expect("lock") += 1;
+                Ok(self.0)
+            }
+        }
+
+        /// SUP-9・SUP-3: stop の間に自分で終わり、明示 stop の記録が無ければ、保留中の再起動を取り消してから成功する。
+        /// supervisor が既に居なければ、再起動する者も居ないので成功する。
+        #[test]
+        fn sup9_sup3_stop_cancels_restart_when_container_exited_on_its_own() {
+            for outcome in [CancelOutcome::Cancelled, CancelOutcome::NoSupervisor] {
+                let base = TmpDir::new("stop-raced");
+                let st = store(&base);
+                let rec = OpRecorder::new();
+                do_create(&base, &st, &rec, "sd-stop-raced");
+                let _handle = do_start(&st, &rec, "sd-stop-raced");
+                let signaler: Arc<dyn ProcessSignaler> =
+                    Arc::new(ExitedBeforeDelivery(state_root(&base)));
+                let canceller = FixedCanceller(outcome, Mutex::new(0));
+                let channels = StopChannels {
+                    stop: &signaler,
+                    plain: &signaler,
+                    canceller: &canceller,
+                };
+                let req = build_stop_request(&stop_args("sd-stop-raced")).expect("req");
+                let result = stop_or_cancel_restart(&st, &rec, &channels, &req, false);
+                assert_eq!(result, Ok(()), "{outcome:?}");
+                assert_eq!(*canceller.1.lock().expect("lock"), 1, "{outcome:?}");
+            }
         }
 
         fn kill_with(
@@ -2567,7 +2646,7 @@ mod tests {
             signal: Option<&str>,
         ) -> Result<ContainerStatus, OciRuntimeError> {
             let req = build_kill_request(&kill_args(name, signal)).expect("req");
-            stop_container(store, rec, &signaler, &req, &KillTimeout::default())
+            kill(store, rec, &signaler, &req, &KillTimeout::default())
         }
 
         /// CLI-1: kill は指定番号を 1 回だけ送り、終了を待たず状態も変えない（Running のまま・pid 不変）。
@@ -2636,7 +2715,7 @@ mod tests {
             assert_eq!(got.status().state(), ContainerState::Running);
         }
 
-        /// SEC-1・ERR-2: 本番 signaler は supervisor のソケットが無ければ UNAVAILABLE（9・op=kill）で失敗し、
+        /// SEC-1・ERR-2: 本番 signaler は supervisor のソケットが無ければ UNAVAILABLE（9・op=stop）で失敗し、
         /// pid へ縮退せず状態は Running のまま。
         #[test]
         fn sec1_stop_with_production_signaler_without_supervisor_is_unavailable() {
@@ -2649,7 +2728,7 @@ mod tests {
                 .expect_err("unavailable");
             assert_eq!(e.code(), ErrorCode::Unavailable);
             assert_eq!(e.exit_code().get(), 9);
-            assert_eq!(e.op(), LifecycleOp::Kill);
+            assert_eq!(e.op(), LifecycleOp::Stop);
             let got = st
                 .get(&GetStateRequest::new(id("sd-stop-unavail")))
                 .expect("get");
@@ -2710,7 +2789,7 @@ mod tests {
             assert_eq!(e.code(), ErrorCode::Unimplemented);
         }
 
-        /// ERR-2・REPAIR-5: 応答しない相手には期限で TIMEOUT（7・op=kill）になる。
+        /// ERR-2・REPAIR-5: stop の signaler は、応答しない相手には期限で TIMEOUT（7・送信の op は kill）になる。
         #[test]
         fn err2_stop_with_silent_supervisor_times_out() {
             let base = TmpDir::new("stop-timeout");
@@ -2742,9 +2821,9 @@ mod tests {
                 let _ = done_rx.recv_timeout(Duration::from_secs(5));
                 drop(conn);
             });
-            let req = build_stop_request(&stop_args("sd-stop-timeout")).expect("req");
+            let req = KillRequest::new(id("sd-stop-timeout"), Signal::SIGTERM);
             let t0 = Instant::now();
-            let e = stop_container(
+            let e = kill(
                 &st,
                 &rec,
                 &production_stop_signaler(&st),
@@ -2810,7 +2889,8 @@ mod tests {
             assert_eq!(got.status().state(), ContainerState::Running);
         }
 
-        /// REPAIR-4: stop / delete は同じ recorder に操作名 kill / delete で成功・失敗件数が記録される。
+        /// REPAIR-4: stop の送信 / delete は同じ recorder に操作名 kill / delete で成功・失敗件数が記録される。
+        /// 未起動の stop は送信に進まないので kill に数えない。
         #[test]
         fn repair4_stop_delete_are_recorded() {
             let base = TmpDir::new("rec");
@@ -2825,7 +2905,7 @@ mod tests {
             let kill_op = rec
                 .snapshot_op(&OpName::new("kill").expect("name"))
                 .expect("kill");
-            assert_eq!((kill_op.success(), kill_op.failure()), (0, 2));
+            assert_eq!((kill_op.success(), kill_op.failure()), (0, 1));
             let del_op = rec
                 .snapshot_op(&OpName::new("delete").expect("name"))
                 .expect("delete");

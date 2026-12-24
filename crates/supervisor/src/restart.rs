@@ -32,8 +32,8 @@
 //!   [`SuperviseOutcome::ExplicitStopUnrecorded`] で戻る（fail-closed。その後の re-adopt では `unless-stopped` が起こし得る）。
 //! - [`crate::run::MonitorOutcome::ExitedUnrecorded`]（終了は回収済みだが記録失敗）の回復は未実装で、
 //!   再 launch せずに [`SuperviseOutcome::MonitorFailed`] で返す（状態が不確かなまま再起動しない。fail-closed）。
-//! - 猶予停止の部品 [`stop_with_grace`]（stop-signal → 猶予 → 最後の手段。SUP-9）は、CLI の stop（#1545）・孤児の終了（#514）から
-//!   まだ呼ばれていない。
+//! - 猶予停止の部品 [`stop_with_grace`]（stop-signal → 猶予 → 最後の手段。SUP-9）は、孤児の終了（#514）からまだ呼ばれていない。
+//!   起動ハンドルを持たない CLI・plugin-cri の stop は [`crate::graceful_stop::stop_within`] を使う。
 //! - 指数バックオフ等の高度な間隔制御は未実装（固定の [`RestartConfig::backoff`] のみ）。
 //! - bind mount の集合（`LaunchSpec::bind_mounts`）も捕捉した `LaunchSpec` に載るため、再 launch で同じ集合が再適用される（#1915）
 //! - 再起動をまたぐログ捕捉の引き継ぎ（`monitor_with_capture` との統合）は未実装（SUP-7・TASK-164）。

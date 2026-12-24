@@ -767,7 +767,7 @@ mod linux {
                 ) {
                     eprintln!("start_stop_delete_real: cleanup stop failed: {e}");
                 }
-                // stop は送達で戻り Stopped を待たないため、delete は成功（終了コード 0）まで期限内で再試行する。
+                // stop が失敗していても回収を試みるため、delete は成功（終了コード 0）まで期限内で再試行する。
                 // 回収できなければ状態ルートを残して診断先を示す（回収に必要な記録を失わない）。
                 let mut last = String::from("not attempted");
                 let ok = wait_until(

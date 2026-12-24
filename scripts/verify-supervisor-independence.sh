@@ -40,7 +40,7 @@
 # 後始末の第 1 段（SUP-9・OCI-6・REPAIR-5）: 計測の後（計測区間の外。対象への SIGKILL と判定は変えない）に、生存している
 # 監視プロセス（対象を除く）へ CLI の `stop --signal KILL`（制御チャネル経由）を期限付きで送る。明示 stop の意図が記録
 # されるので --check-restart（--restart always）でも再起動しない。KILL を明示するのは init が SIGTERM を捨てうることと
-# 猶予後の SIGKILL が未実装（#1545）のため。stop で監視プロセスが終わったコンテナには、本番の start と同じ委譲スコープの
+# 猶予（既定 10 秒）を待たずに止めるため。stop で監視プロセスが終わったコンテナには、本番の start と同じ委譲スコープの
 # 包み込みで CLI の delete を期限付きで呼んで状態を消す。対象は制御チャネルの相手がいないため stop も delete も呼ばない。
 # stop・delete の失敗・無反応・ハングは後始末の失敗にせず、以降の同一性照合つき回収と状態ルートの rm -rf を fallback にする。
 # 後始末: 環境変数 FANDHE_BENCH_OWNER に実行ごとの乱数トークンを渡し、/proc/*/environ のトークン一致で孤児化した

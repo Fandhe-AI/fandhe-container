@@ -178,7 +178,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
       SIGKILL の後の待ちの間 state を照会し、stopped にならなければ `TIMEOUT`（`the container did not stop after SIGKILL`）で
       失敗する。最初の kill の失敗はそのまま返す（停止済みのコンテナは plugin の `FAILED_PRECONDITION`。Linux の stop と同じ）。
       SIGKILL の `FAILED_PRECONDITION` だけは、直前に止まったとみなして照会へ進む（成功は照会の stopped でだけ決める）
-    - 時間: 猶予 10 秒（Docker の `docker stop` の既定に合わせた暫定値。指定の口 `--time` は Linux の stop と同じく #1545）、
+    - 時間: 猶予 10 秒（Docker の `docker stop` の既定に合わせた暫定値。`--timeout <秒>` で変えられる。Linux の stop と同じ）、
       SIGKILL の後の待ち 5 秒、照会の間隔 100 ミリ秒（core の proxy の stop と同じ）。照会は期限の内でも少なくとも 1 回行う。
       全体は各往復の期限（起動の確認 10 秒・中継 15 秒、各 2 試行まで）と猶予・待ちの和で有界。実 VM で未計測（#5322）
     - 起動しない照会: 照会と SIGKILL は保持役を起動しない（読み取りと、最初の kill が届いた保持役への続き）。途中で保持役が
@@ -429,7 +429,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   - stop・kill: VM と登録を変えない。応答はホストの登録の状態（`created` / `running`）で、ゲストでの停止は core が state で確かめる。
     VM に触れないので、期限切れ・切断でゲストが止めたか分からなくても、ホストに直すものが無い。
     stop は `signal` 9（SIGKILL）・`grace_ms` 0 だけを受けて `stop --signal 9` を中継し、ほかは中継の前に `UNIMPLEMENTED`。
-    ゲストの stop は猶予も SIGKILL への切り替えも持たず、stop と kill の 2 回の中継で組むと途中の失敗の扱いが増えるため断る
+    中継するゲストの stop は待たずに返る形（下の `--guest-signal-only`）で、猶予を stop と kill の 2 回の中継で組むと途中の失敗の扱いが増えるため断る
     （core の stop は Kill と State の照会で組み、Stop RPC を使わない）。
     `stop_intent` の kill も `stop --signal <n>` を中継する。どちらもグローバルの `--guest-signal-only` を付け、
     ゲストの stop は 1 回送って待たずに返る（猶予はホストが数える。ゲストの CLI はホストと同じ版を initrd に入れて配る前提）。

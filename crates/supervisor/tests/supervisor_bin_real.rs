@@ -2560,7 +2560,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
     /// 起動オプション文書と状態記録の世代を CLI の `create --init` と同じ形で書き、`--restart always` で起動する。意図なしの
     /// SIGTERM は init が PID 2 へ転送し、ハンドラの 43 で終わって再 launch され、再 launch も init を持つ。明示 stop
     /// （`for_stop`）の SIGTERM では再 launch せず Stopped(43)・restart_count 1・明示 stop の記録で終わる。
-    /// 前提: 猶予の後の SIGKILL（`stop_with_grace`）は CLI の stop に未結線（#1545）のため、ここでは突かない。
+    /// 猶予の後の SIGKILL はここでは突かない（CLI の stop の分は `crates/cli/tests/stop_control_channel.rs`）。
     fn scenario_j_restart_under_init() {
         let env = Env::new("j", true, Probe::Term);
         let id = format!("sbj{}", std::process::id());

@@ -1,6 +1,6 @@
 //! 猶予停止（stop-signal → 猶予 → SIGKILL → `Stopped` の確認。SUP-9・CLI-1・CRI-2）。
 //!
-//! 起動ハンドルを持たない呼び出し元（plugin-cri の `stop`）のための共有部品で、送信は制御チャネルの signaler、終了の
+//! 起動ハンドルを持たない呼び出し元（CLI と plugin-cri の `stop`）のための共有部品で、送信は制御チャネルの signaler、終了の
 //! 確認は状態ストアの記録で行う。起動ハンドルを持つ側の部品は [`crate::restart::stop_with_grace`]。
 //!
 //! - `state.json` の pid へ生の `kill(2)` は送らない（PID 再利用で無関係なプロセスを止めない。SEC-1・CORE-1）。

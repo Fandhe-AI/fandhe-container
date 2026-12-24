@@ -89,7 +89,7 @@ stop・kill・delete・state は plugin-macos がゲスト内 CLI へ中継す�
   - それ以外の種類（`type` なしを含む）: 固定の文言 `mount type is not supported`（`UNIMPLEMENTED`。OCI に正当にある種類でも本 plugin が扱えないため）で断る
   - `config.json` が読めない・4 MiB を超える・JSON として不正・`mounts` の件数が 1,024 件または 1 件の `options` が 64 件を超える場合は `INVALID_ARGUMENT` の固定の文言で断る。いずれも入力値（パス）を返さない
 - bind の受け入れ（後続。#5006）: virtiofs で共有したうえでゲスト側が `/mnt/fandhe/<tag>` にマウントし（既存の決まり。`console=hvc0` とコンソールログでマウントの結果を確かめる）、`/mnt/fandhe/<destination>` からコンテナ内の destination へ写す。コンソールログはそのインスタンスの状態ディレクトリの中に置く。plugin-macos はインスタンスの状態ディレクトリを持たず新しい形が要るため、W7 には入れない
-- stop: ゲスト内 CLI の `stop --signal 9` を中継する。`signal` 9（SIGKILL）・`grace_ms` 0 だけを受け、ほかは副作用の前に固定の文言 `only SIGKILL with no grace period is supported for stop on macOS yet`（`UNIMPLEMENTED`）で断る。ゲストの stop は猶予も SIGKILL への切り替えも持たず、stop と kill の 2 回の中継で組むと途中の失敗の扱いが増えるため。core の stop は Kill と State の照会で組み、Stop RPC を使わない。扱いは [macos-shared-vm.md](macos-shared-vm.md) を正とする
+- stop: ゲスト内 CLI の `stop --signal 9` を中継する。`signal` 9（SIGKILL）・`grace_ms` 0 だけを受け、ほかは副作用の前に固定の文言 `only SIGKILL with no grace period is supported for stop on macOS yet`（`UNIMPLEMENTED`）で断る。中継するゲストの stop は待たずに返る形（`--guest-signal-only`）で、猶予を stop と kill の 2 回の中継で組むと途中の失敗の扱いが増えるため。core の stop は Kill と State の照会で組み、Stop RPC を使わない。扱いは [macos-shared-vm.md](macos-shared-vm.md) を正とする
 - bundle は Windows で `/` 始まりの絶対パスを作れない（`RuntimeBundle` の検証）。状態管理の単体試験は、試験専用に bundle を一時ディレクトリ配下へ読み替えて全 OS で回す。symlink を使う検証だけ unix に限る
 - proxy の create は `/` で始まらない bundle（Windows のホストのパス）を往復せずに `INVALID_ARGUMENT` の固定の文言 `bundle must be a guest absolute path; host paths are not mapped by the plugin backend` で断り、パスは載せない。NUL・長さの違反は従来の `request cannot be encoded for the plugin backend` のまま（扱いは 4.9 の Windows）
 

@@ -459,6 +459,9 @@ fn cli1_stop_delete_usage_errors() {
         &["stop"][..],
         &["stop", "a", "b"],
         &["stop", "--force", "c1"],
+        &["stop", "--timeout", "-1", "c1"],
+        &["stop", "--timeout", "86401", "c1"],
+        &["stop", "--time", "10", "c1"],
         &["kill"],
         &["kill", "a", "b", "c"],
         &["kill", "--x", "c1"],
@@ -2908,7 +2911,7 @@ fn cli1_stop_delete_flow_on_linux() {
 
     let out = run(&["--root", root_s, "stop", "nope"]);
     assert_eq!(out.status.code(), Some(3));
-    assert_eq!(op_and_code(&out), ("kill".into(), "NOT_FOUND".into()));
+    assert_eq!(op_and_code(&out), ("stop".into(), "NOT_FOUND".into()));
     let out = run(&["--root", root_s, "delete", "nope"]);
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(op_and_code(&out), ("delete".into(), "NOT_FOUND".into()));
@@ -2917,7 +2920,7 @@ fn cli1_stop_delete_flow_on_linux() {
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(op_and_code(&out), ("kill".into(), "NOT_FOUND".into()));
 
-    for (cmd, op) in [("stop", "kill"), ("kill", "kill"), ("delete", "delete")] {
+    for (cmd, op) in [("stop", "stop"), ("kill", "kill"), ("delete", "delete")] {
         let out = run(&["--root", root_s, cmd, "a/b"]);
         assert_eq!(out.status.code(), Some(2));
         assert_eq!(op_and_code(&out), (op.into(), "INVALID_ARGUMENT".into()));
@@ -2930,7 +2933,7 @@ fn cli1_stop_delete_flow_on_linux() {
     assert_eq!(out.status.code(), Some(5));
     assert_eq!(
         op_and_code(&out),
-        ("kill".into(), "FAILED_PRECONDITION".into())
+        ("stop".into(), "FAILED_PRECONDITION".into())
     );
     assert!(root.join("c1").join("state.json").exists());
 
@@ -3376,7 +3379,7 @@ fn sec1_create_fails_closed_off_linux() {
 fn sec1_stop_delete_fail_closed_off_linux() {
     let tmp = TmpDir::new("offlinux-sd");
     let root = tmp.0.join("state");
-    for (cmd, op) in [("stop", "kill"), ("kill", "kill"), ("delete", "delete")] {
+    for (cmd, op) in [("stop", "stop"), ("kill", "kill"), ("delete", "delete")] {
         let out = run(&["--root", root.to_str().expect("utf8"), cmd, "c1"]);
         assert_eq!(out.status.code(), Some(5));
         assert_eq!(op_and_code(&out), (op.into(), "FAILED_PRECONDITION".into()));

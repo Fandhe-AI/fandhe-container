@@ -6,7 +6,8 @@
 //! （#1718・`supervisor_start` module）。supervisor は core の本番 launcher（#1715・#1819）でコンテナのプロセスを起動する（rootless のみ。
 //! rootful（uid 0）で対象 ID が存在し権限検査に到達した start は `PERMISSION_DENIED`（6。方針による恒久拒否・#2241）。実機での通し確認は #2062）。対象 ID が無ければ `NOT_FOUND`（3）、同じディレクトリに supervisor が無ければ `FAILED_PRECONDITION`（5）で失敗する（REPAIR-3）。
 //! `kill <id> [<signal>]`（#1902）は同じ core の `kill` を意図なしの `production_signaler` で呼び、シグナルを 1 回送るだけ（`stop_delete` module）。
-//! `stop` / `delete` は core の `oci_runtime::kill`（既定 SIGTERM。`--signal` で上書き。#2775）/ `delete` を直接呼ぶ（TASK-79.2.2・#867。`stop_delete` module）。
+//! `stop` は停止の信号（既定 SIGTERM。`--signal` で上書き。#2775）→ 猶予（`--timeout`）→ SIGKILL で止まるのを確かめ（SUP-9）、
+//! `delete` は core の `oci_runtime::delete` を直接呼ぶ（TASK-79.2.2・#867。`stop_delete` module）。
 //! `stop` の本番 `ProcessSignaler` は supervisor の制御チャネル経由（`stop_delete::production_signaler`。#2059・SEC-1）で、
 //! supervisor に届かなければ構造化エラー（UNAVAILABLE 等）で失敗する。非 Linux は `UNIMPLEMENTED`（8）で fail-closed（REPAIR-3）。
 //! `inspect <id>` は supervisor の `inspect::inspect` が整形した 1 行 JSON（起動時に適用した capability 集合を含む。#2775）を
@@ -35,7 +36,6 @@
 //!
 //! 将来仕様（本実装の範囲外）:
 //! - start: uid 0 の起動（`RootfulHostRoot`。方針による恒久拒否で `PERMISSION_DENIED`。#2241 で決定済み）。
-//! - stop の猶予 → SIGKILL（#1545）。stop の意図の伝達（SUP-9）は `stop_delete` で結線済み（#2162・#2440）。
 //! - list の JSON 出力: serde 系の配線か core の公開ライタが前提（`list_logs` module の doc 参照。TASK-95・TASK-98）。
 //! - macOS / Windows は plugin 発見機構経由（TASK-79.4・#641・PLUG-4。`plugin_backend` module）。発見 → 登録 → 信頼性検証までを
 //!   配線済みで、platform-* へは直接依存しない（`make check-cli-backend-deps`）。信頼性検証（PLUG-11）は macOS が実装済み（拒否は
@@ -1284,7 +1284,7 @@ mod tests {
         }
 
         /// CLI-1・OCI-6・ERR-2: stop は未作成で NOT_FOUND（3）、pid なしの Created は FAILED_PRECONDITION（5）。
-        /// 失敗 JSON の op は core に Stop が無いため `kill`。
+        /// 失敗 JSON の op は `stop`。
         #[test]
         fn cli1_run_stop_on_linux() {
             let base = TmpDir::new("stop");
@@ -1292,14 +1292,14 @@ mod tests {
 
             let o = invoke(&root, &["stop", "c1"]);
             assert_eq!(o.exit, 3);
-            assert_eq!(op_and_code(&o.stderr), failure("kill", "NOT_FOUND"));
+            assert_eq!(op_and_code(&o.stderr), failure("stop", "NOT_FOUND"));
 
             create_ok(&base, "c1");
             let o = invoke(&root, &["stop", "c1"]);
             assert_eq!(o.exit, 5);
             assert_eq!(
                 op_and_code(&o.stderr),
-                failure("kill", "FAILED_PRECONDITION")
+                failure("stop", "FAILED_PRECONDITION")
             );
             assert!(root.join("c1").join("state.json").is_file());
 
@@ -1458,7 +1458,7 @@ mod tests {
             let cases: [(&[&str], &str); 5] = [
                 (&["create", "--bundle", b, "c1"], "create"),
                 (&["start", "c1"], "start"),
-                (&["stop", "c1"], "kill"),
+                (&["stop", "c1"], "stop"),
                 (&["kill", "c1"], "kill"),
                 (&["delete", "c1"], "delete"),
             ];

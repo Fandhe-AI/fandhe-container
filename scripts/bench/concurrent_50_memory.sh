@@ -87,9 +87,9 @@
 #     LOG_MAX_KIB KiB 以内に出すこと（それより後の `FCSUP1 OK` は記録されず、起動未完了として失敗になる）。
 #     収集プロセスは launcher の子孫ではないので PSS・RSS の集計には入らない（参考値の
 #     mem_available_delta_kb には、コンテナごとに 2 プロセス程度の分が含まれる）。
-#   - 停止: まず降格した CLI の stop（SIGTERM のみ）を送り、受理された supervisor が猶予内に終わるのを待つ。stop の
+#   - 停止: まず降格した CLI の stop（SIGTERM から始まる）を送り、受理された supervisor が猶予内に終わるのを待つ。stop の
 #     失敗・期限切れ（ハング）・猶予内に終わらない場合だけ、直接の子へ SIGTERM、期限内に終了しなければ SIGKILL を送り、
-#     記録済みの子孫（record_tree）へ起動時刻を照合して SIGKILL する（stop に猶予後の SIGKILL が無い〔#1545〕ため残す）。
+#     記録済みの子孫（record_tree）へ起動時刻を照合して SIGKILL する（stop は 10 秒以下の期限で打ち切るので、猶予後の SIGKILL の前に切れうるため残す）。
 #     stop で自分から終わったスロットは、回収を確かめた後に委譲スコープの中で CLI の delete を呼ぶ（失敗は後始末の失敗に
 #     しない。状態ルート・bundle の複製は従来どおり降格した rm -rf が消す）。後始末は試行の結果を記録した後で、計測区間は
 #     変えない（SUP-9・OCI-6・REPAIR-5）。シグナルは、起動直後に記録した起動時刻（/proc/<pid>/stat の 22 番目）と親 pid が
@@ -1227,7 +1227,7 @@ ln_cli() { # <stop|delete> <スロット番号>...
 }
 
 # 生存中の launcher へ CLI の stop を送り、受理されたものが自分から終わるのを <猶予> 秒まで待つ。終わったスロットを
-# STOPPED（delete の対象）へ入れる。stop は SIGTERM を渡すだけで猶予後の SIGKILL が無い（#1545）ため、残ったものは
+# STOPPED（delete の対象）へ入れる。stop は 10 秒以下の期限で打ち切り、猶予後の SIGKILL の前に切れうるため、残ったものは
 # 呼び出し元の照合つき SIGTERM・SIGKILL が回収する。
 ln_cli_stop() { # <猶予秒>
   local i waited=0

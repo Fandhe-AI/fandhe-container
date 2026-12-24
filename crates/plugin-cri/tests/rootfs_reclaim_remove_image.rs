@@ -589,6 +589,20 @@ async fn cri1_cri2_oci7_4264_reopen_drops_image_removed_outside_cri() {
     assert!(remains(&root, LIVE));
 }
 
+/// CRI-1・CRI-2・OCI-7（#4264）: 稼働中に CRI の外で manifest が消えたイメージは、次の `ListImages`・`ImageStatus` から消える。
+/// 参照の無い木は回収し、コンテナが参照する木と記録は残す。
+#[tokio::test]
+async fn cri1_cri2_oci7_4264_running_service_sees_image_removed_outside_cri() {
+    let (_t, root, store) = production_with_gone("reconcile-read");
+    let both = vec![format!("sha256:{LIVE}"), format!("sha256:{GONE}")];
+    assert_eq!(seen(&store).await, (both, true));
+    rm_gone_outside_cri(&root);
+    assert_eq!(seen(&store).await, (vec![format!("sha256:{LIVE}")], false));
+    assert_eq!(store.wait_rootfs_reclaim_idle(WAIT), 1);
+    assert!(!root.join("rootfs").join("sha256").join(GONE).exists());
+    assert!(remains(&root, LIVE));
+}
+
 /// CRI-1・CRI-2・OCI-7（#4264）: 開いたままでも、次の `RemoveImage`（該当なし）の区間で消えた記録を落とし、木を回収する。
 #[tokio::test]
 async fn cri1_cri2_oci7_4264_next_write_drops_image_removed_outside_cri() {

@@ -537,7 +537,8 @@ pub struct ClaimedNetnsStart(ClaimedStart);
 /// [`ClaimedNetnsStart::launch`] の失敗（NET-1・CORE-2・#3074）。
 ///
 /// - `claim` が `Some`: プロセスは残っておらず、予約を握ったまま。detach してから release する。参加先の固定は外れている
-///   （detach した netns で起動し直せない）
+///   （detach した netns で起動し直せない）。`error` が store の期限切れなら、書き込みが遅れて確定し得る。
+///   確定を待って記録を直してから release する（待たないと release が revision の食い違いで失敗する）
 /// - `claim` が `None`: プロセスが残り得て、予約の記録も残る。ここでは detach しない。[`recover_interrupted_start`] で回復し、
 ///   起動権を取り直してから行う
 #[must_use = "the reservation in `claim` must be released after the network is detached"]
@@ -576,7 +577,7 @@ impl ClaimedNetnsStart {
     }
 
     /// [`launch_claimed`] と同じ手順で起動する。違いは失敗時に予約を戻さず [`NetnsLaunchFailure`] で返す点。
-    /// 参加先を固定していなければ、launcher を呼ばずに `FailedPrecondition` で断る（予約は `claim` で返る）。
+    /// 参加先を固定していなければ、launcher を呼ばずに `FailedPrecondition` で断る（予約は `claim` で返る。計数には載せない）。
     pub fn launch(
         self,
         store: &dyn StateStore,

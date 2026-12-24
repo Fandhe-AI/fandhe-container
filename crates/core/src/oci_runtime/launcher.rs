@@ -1807,6 +1807,18 @@ impl Inner {
                 "the launch spec was reconciled with a different network mode",
             ));
         }
+        // 参加先の素性: ラッパーが `netns_join_target` を転送しないと、参加先を持つ launcher でも予約の後の固定
+        // (`claim_start_awaiting_netns`)を通り、別の netns を固定できてしまう(取り違えの防止。NET-1・SEC-1・#3074)。
+        #[cfg(target_os = "linux")]
+        if let (Some(pinned), Some(target)) = (spec.pinned_netns(), options.netns_join()) {
+            let (dev, ino) = target.identity();
+            if pinned.identity() != crate::exec::NetnsIdentity::from_parts(dev, ino) {
+                return Err(TraitError::new(
+                    ErrorCode::FailedPrecondition,
+                    "the launch spec was pinned with a different network namespace identity",
+                ));
+            }
+        }
         // pod の共有 `/dev/shm`: spec の固定と自身の起動オプションは対でしか成り立たない。ラッパーが `pod_shm_source` を転送
         // しないと start が固定せず、pod の共有が既定のコンテナごとの tmpfs へ黙って縮退する(fail-closed。CRI-2・SEC-1・#4822)。
         if spec.pinned_pod_shm().is_some() != options.pod_shm().is_some() {
@@ -5889,6 +5901,56 @@ mod tests {
             "the launch spec was reconciled with a different network mode"
         );
         assert!(!ev.lock().unwrap().iter().any(|e| e.starts_with("spawn")));
+    }
+
+    /// NET-1・SEC-1（#3074）: 固定した netns の素性が起動オプションの参加先と違えば、spawn の前に `FailedPrecondition`。
+    /// 同じ素性か、参加先を後で渡す印つきなら spawn まで進む。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn net1_sec1_3074_pinned_netns_identity_mismatch_is_refused_before_spawn() {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::File::open("/dev/null").expect("open");
+        let meta = file.metadata().expect("metadata");
+        let fd = std::os::fd::OwnedFd::from(file);
+        let join = |ino: u64| {
+            let target = super::super::NetnsJoinTarget::new(
+                "/run/n".into(),
+                "/run/n/web".into(),
+                meta.dev(),
+                ino,
+            )
+            .expect("target");
+            options_with(&[], true, &[], LaunchIpcMode::Private).with_netns_join(target)
+        };
+        let deferred =
+            options_with(&[], true, &[], LaunchIpcMode::Private).with_deferred_netns_join();
+        for (name, options, refused) in [
+            ("other", join(meta.ino() + 1), true),
+            ("same", join(meta.ino()), false),
+            ("deferred", deferred, false),
+        ] {
+            let pinned = super::super::PinnedNetnsJoin::for_test(fd.try_clone().expect("clone"));
+            let spec = spec_for("netns-identity", net_namespaces())
+                .with_pinned_netns(Some(pinned))
+                .with_network(
+                    super::super::EffectiveNetwork::PinnedJoined,
+                    LaunchNetworkMode::JoinPinned,
+                );
+            let ev = events();
+            let mut l = launcher(FakeOps::new(&ev), rootless(), None);
+            l.inner.launch_options = Some(options);
+            let got = l.launch(&spec, Duration::from_secs(1));
+            if refused {
+                let err = got.err().expect("refused");
+                assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{name}");
+                assert_eq!(
+                    err.message(),
+                    "the launch spec was pinned with a different network namespace identity"
+                );
+            }
+            let spawned = ev.lock().unwrap().iter().any(|e| e.starts_with("spawn"));
+            assert_eq!(spawned, !refused, "{name}");
+        }
     }
 
     /// pod の共有 `/dev/shm` の元（試験用。`/proc/1234/ns/mnt` で素性 48:2）。

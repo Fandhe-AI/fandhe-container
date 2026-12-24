@@ -385,3 +385,25 @@ fn cri6_4284_unknown_vocabulary_falls_back_to_other_only_for_the_helper_componen
         Classified::Forwarded(_)
     ));
 }
+
+/// REPAIR-4・SUP-6・SEC-1（#5875）: 全段で、段・code・固定文の 1 行になる（JSON の文字列を壊す文字を含まない）。
+#[test]
+fn cri6_repair4_5875_not_started_line_covers_every_step() {
+    for step in ExecChildStep::ALL {
+        let (stage, message) = (step.as_str(), step.message());
+        assert_eq!(
+            not_started_line(Some(step), ErrorCode::PermissionDenied),
+            format!(
+                r#"{{"event":"cri_exec_not_started","stage":"{stage}","code":"PERMISSION_DENIED","message":"{message}"}}"#
+            )
+        );
+        assert!(
+            message.bytes().all(|b| b.is_ascii_lowercase() || b == b' '),
+            "{message}"
+        );
+    }
+    assert_eq!(
+        not_started_line(Some(ExecChildStep::OpenEntrypoint), ErrorCode::NotFound),
+        r#"{"event":"cri_exec_not_started","stage":"open_entrypoint","code":"NOT_FOUND","message":"the exec child could not open the entrypoint"}"#
+    );
+}

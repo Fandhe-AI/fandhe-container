@@ -495,7 +495,7 @@ impl ShimExecLauncher {
         .map_err(|e| channel_error(&e))?;
         match recv_from_helper(channel, Instant::now() + self.budgets.started) {
             Ok(HelperMessage::Started(name)) => Ok(name),
-            Ok(HelperMessage::Result(outcome)) => Err(match map_outcome(outcome) {
+            Ok(HelperMessage::Result(outcome)) => Err(match map_outcome(outcome, &*self.emit) {
                 Err(e) => e,
                 Ok(_) => CriError::internal("exec ended before it started"),
             }),
@@ -572,9 +572,17 @@ impl TaskExecLauncher for ShimExecLauncher {
         let inner = Arc::new(Inner::new());
         let thread_inner = Arc::clone(&inner);
         let thread_tracker = Arc::clone(&self.tracker);
+        let thread_emit = Arc::clone(&self.emit);
         let watcher = spawn_exec_watcher(
             move |(channel, guard, deadline): (_, Arc<HelperGuard>, Instant)| {
-                watch_result(&channel, deadline, &thread_inner, &guard, &thread_tracker);
+                watch_result(
+                    &channel,
+                    deadline,
+                    &thread_inner,
+                    &guard,
+                    &thread_tracker,
+                    &thread_emit,
+                );
             },
         )?;
 
@@ -675,6 +683,7 @@ fn watch_result(
     inner: &Inner,
     guard: &Arc<HelperGuard>,
     tracker: &Mutex<Tracker>,
+    emit: &EventEmit,
 ) {
     // helper → plugin-cri の唯一の読み手。`SignalAck` は待っている要求へ渡して読み続け、`Result` で抜ける（#4282）。
     let next = loop {
@@ -699,7 +708,7 @@ fn watch_result(
                 break Phase::unconfirmed(cri_error(code));
             }
             Ok(HelperMessage::Result(outcome)) => {
-                break match map_outcome(outcome) {
+                break match map_outcome(outcome, &**emit) {
                     Ok(code) => Phase::Exited(Some(code)),
                     Err(e) => Phase::unconfirmed(e),
                 };

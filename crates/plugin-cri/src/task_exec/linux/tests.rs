@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use fandhe_container_core::exec::ExecError;
+use fandhe_container_core::exec::{ExecChildStep, ExecError};
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
     ContainerStatus, CreateStateRequest, DeleteStateRequest, DeleteStateResponse, ListStateRequest,
@@ -23,7 +23,7 @@ use fandhe_container_cri::shim_v2::task_api::Any;
 use fandhe_container_supervisor::stream_exec::channel::{
     recv_stdio_handover, send_result, send_signal_ack, send_spawned, send_started,
 };
-use fandhe_container_supervisor::stream_exec::wire::{ExitSignal, StdioMask};
+use fandhe_container_supervisor::stream_exec::wire::{ChildStatus, ExitSignal, StdioMask};
 
 use super::*;
 use crate::streaming::log_attach::test_support::TempDir;
@@ -1492,6 +1492,35 @@ fn repair4_4379_expiry_emits_event_line() {
             && got[0].ends_with('}'),
         "{got:?}"
     );
+}
+
+/// CRI-5・REPAIR-4・SUP-6（#5875）: 起動しなかった exec だけが段の行を 1 件出す。終了コードは変わらない。
+#[test]
+fn cri5_repair4_5875_not_started_emits_the_step_line() {
+    let not_started = StreamExecOutcome::NotStarted {
+        exit: ChildStatus::Exited(127),
+        step: Some(ExecChildStep::OpenEntrypoint),
+        code: ErrorCode::NotFound,
+    };
+    let line = r#"{"event":"cri_exec_not_started","stage":"open_entrypoint","code":"NOT_FOUND","message":"the exec child could not open the entrypoint"}"#;
+    for (outcome, want) in [
+        (not_started, vec![line.to_string()]),
+        (StreamExecOutcome::Exited(127), Vec::new()),
+    ] {
+        let fx = Fixture::new("t5875");
+        let (l, _) = fx.launcher(finishing(outcome), probe(0), ExecBudgets::default());
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&lines);
+        let l = l.with_event_emit(Arc::new(move |s| sink.lock().unwrap().push(s)));
+        let p = l
+            .launch(&cid("run1"), &eid(), &ok_spec(), fx.instance("run1"))
+            .expect("launch");
+        assert_eq!(
+            p.wait_exit(WAIT, Duration::from_millis(10), &never_cancel),
+            Ok(Some(127))
+        );
+        assert_eq!(*lines.lock().unwrap(), want);
+    }
 }
 
 /// #4379: 予算内に `Spawned` が届いた回は数えない。

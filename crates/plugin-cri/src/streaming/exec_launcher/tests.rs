@@ -9,6 +9,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::process::Command;
 use std::sync::mpsc;
 
+use fandhe_container_core::exec::ExecChildStep;
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
     ContainerStatus, CreateStateRequest, DeleteStateRequest, DeleteStateResponse, ListStateRequest,
@@ -390,38 +391,93 @@ async fn cri6_3761_result_before_started_is_a_launch_error() {
     assert_eq!(launcher.active_sessions(), 0);
 }
 
-/// 終了の写像（SIGNAL は 128 + 番号・NotStarted は子の終了状態・Failed は固定文のエラー）。
+/// 終了の写像（SIGNAL は 128 + 番号・NotStarted は子の終了状態・Failed は固定文のエラー）と、行を出すのが
+/// `NotStarted` だけであること（コマンド自身の 125〜127 では出さない。REPAIR-4・SUP-6）。
 #[test]
 fn cri6_3761_outcome_mapping_is_fixed() {
     let sig = |n| ExitSignal::new(n).expect("signal");
-    assert_eq!(map_outcome(StreamExecOutcome::Exited(3)).expect("ok"), 3);
-    assert_eq!(
-        map_outcome(StreamExecOutcome::Signaled(sig(9))).expect("ok"),
-        137
-    );
-    assert_eq!(
-        map_outcome(StreamExecOutcome::NotStarted {
-            exit: ChildStatus::Exited(126),
+    let map = |outcome| {
+        let lines = std::cell::RefCell::new(Vec::new());
+        let got = map_outcome(outcome, &|l| lines.borrow_mut().push(l));
+        (got, lines.into_inner())
+    };
+    for (outcome, want) in [
+        (StreamExecOutcome::Exited(3), 3),
+        (StreamExecOutcome::Exited(125), 125),
+        (StreamExecOutcome::Exited(126), 126),
+        (StreamExecOutcome::Exited(127), 127),
+        (StreamExecOutcome::Signaled(sig(9)), 137),
+    ] {
+        let (got, lines) = map(outcome);
+        assert_eq!(got.expect("ok"), want);
+        assert_eq!(lines, Vec::<String>::new(), "{outcome:?}");
+    }
+    for (exit, want) in [
+        (ChildStatus::Exited(125), 125),
+        (ChildStatus::Exited(126), 126),
+        (ChildStatus::Exited(127), 127),
+        (ChildStatus::Signaled(sig(11)), 139),
+    ] {
+        let (got, lines) = map(StreamExecOutcome::NotStarted {
+            exit,
             step: None,
             code: ErrorCode::Internal,
-        })
-        .expect("ok"),
-        126
-    );
+        });
+        assert_eq!(got.expect("ok"), want);
+        assert_eq!(
+            lines,
+            [
+                r#"{"event":"cri_exec_not_started","stage":"unknown","code":"INTERNAL","message":"the exec command did not start"}"#
+            ]
+        );
+    }
+    for (code, want, message) in [
+        (
+            ErrorCode::Unavailable,
+            CriErrorCode::Unavailable,
+            "exec helper is unavailable",
+        ),
+        (
+            ErrorCode::PermissionDenied,
+            CriErrorCode::Internal,
+            "exec failed",
+        ),
+    ] {
+        let (got, lines) = map(StreamExecOutcome::Failed(code));
+        let e = got.expect_err("err");
+        assert_eq!((e.code(), e.message()), (want, message));
+        assert_eq!(lines, Vec::<String>::new());
+    }
+}
+
+/// REPAIR-4・SUP-6: `Started` より前の `NotStarted` でも段の行が出る（起動の失敗の行と 1 件ずつ）。
+#[tokio::test]
+async fn cri6_repair4_5875_not_started_before_started_is_logged() {
+    let fx = Fixture::new("early-step");
+    let script: Script = Arc::new(|end, mask| {
+        let _ = recv_stdio_handover(&end, mask, deadline()).expect("handover");
+        let outcome = StreamExecOutcome::NotStarted {
+            exit: ChildStatus::Exited(125),
+            step: Some(ExecChildStep::CgroupJoin),
+            code: ErrorCode::Unavailable,
+        };
+        send_result(&end, &outcome, deadline()).expect("result");
+    });
+    let (sink, buf) = collecting_sink();
+    let (launcher, _pids) = fx.launcher(false, script);
+    let launcher = launcher.with_diagnostic_sink(sink.clone());
+    let err = launcher
+        .launch(fx.req("run1", false, true, false, false))
+        .await
+        .expect_err("launch must fail");
+    assert_eq!(err.message(), "exec ended before it started");
     assert_eq!(
-        map_outcome(StreamExecOutcome::NotStarted {
-            exit: ChildStatus::Signaled(sig(11)),
-            step: None,
-            code: ErrorCode::Internal,
-        })
-        .expect("ok"),
-        139
+        collected_lines(&sink, &buf),
+        [
+            r#"{"event":"cri_exec_not_started","stage":"cgroup_join","code":"UNAVAILABLE","message":"the exec child could not join its child cgroup"}"#,
+            r#"{"event":"cri_exec_launch_failed","stage":"started_result","code":"INTERNAL"}"#,
+        ]
     );
-    let e = map_outcome(StreamExecOutcome::Failed(ErrorCode::Unavailable)).expect_err("err");
-    assert_eq!(e.code(), CriErrorCode::Unavailable);
-    assert_eq!(e.message(), "exec helper is unavailable");
-    let e = map_outcome(StreamExecOutcome::Failed(ErrorCode::PermissionDenied)).expect_err("err");
-    assert_eq!(e.code(), CriErrorCode::Internal);
 }
 
 /// `Result` frame が exit future まで届く（シグナル死は 137）。

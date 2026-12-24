@@ -735,7 +735,7 @@ impl AttachResponse {
     /// attach の中で作った netns の同一性を返す。
     ///
     /// `None` は、netns を [`NetworkPlugin::create_netns`] で先に作る経路（`NetsetupNetwork`）。
-    /// 値を載せる経路は未実装（REPAIR-3。plugin の RPC の受け口 #4724・呼び出し側 #3074）。
+    /// 値を載せるのは plugin の RPC の受け口（plugin-net の `recorded`）。受け取って参加へ渡す側は未実装（REPAIR-3・#3074）。
     pub fn netns(&self) -> Option<&AttachedNetns> {
         self.netns.as_ref()
     }

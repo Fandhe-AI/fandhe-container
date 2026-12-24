@@ -1,46 +1,67 @@
-//! 記録つきの経路（D11）でネットワークを作成・削除する `NetworkPlugin` の実装（NET-1・PLUG-1・#4723）。Linux 限定。
+//! 記録つきの経路（D11）でネットワークの作成・削除とコンテナの接続・切り離しを行う実装（NET-1・PLUG-1・#4723・#4724）。Linux 限定。
 //!
 //! 呼び出し元は bin（`rpc::NetworkRpcHandler` 経由）。状態をメモリに持たず、要求ごとに `<state_root>/@networks` を開いて
-//! `fandhe_container_net::network::recorded` を呼ぶ。プロセスが終わっても記録と資源は残り、別の plugin プロセスが削除できる。
+//! `fandhe_container_net::network::recorded` を呼ぶ。プロセスが終わっても記録と資源は残り、別の plugin プロセスが切り離し・削除できる。
 //!
 //! - 前提（定義）: `NetworkDefinition` は呼び出し側が先に書く。無ければ `NOT_FOUND` を返し、本実装は定義も置き場も作らない。
 //!   本番で bridge の定義を書く経路（rootful の `network create`）は未実装（REPAIR-3・#5826）
-//! - 前提（権限）: `CAP_NET_ADMIN` は起動側が渡す。無ければカーネルの `PERMISSION_DENIED` をそのまま返す
+//! - 前提（netns の置き場）: `<state_root>/@netns`（[`netns_dir`]）。接続のときに無ければ `0700` で作る。shared なマウントの上では
+//!   net が netns の作成を `FAILED_PRECONDITION` で断るため、private にするのは起動側の責務（本実装はマウントを変えない。#5832）
+//! - 前提（権限）: `CAP_NET_ADMIN`（接続・切り離しは netns の作成と pin のため `CAP_SYS_ADMIN` も）は起動側が渡す。無ければ `PERMISSION_DENIED` を返す
 //! - 期限（REPAIR-5・D15）: ロック待ちは全体・ネットワークで各 5 秒、カーネル要求は 1 件 5 秒。合計は RPC の上限（10 秒）を
-//!   超えうる。途中で止められても意図記録が残り、次の作成・削除の先頭の照合が所有トークンで完了か巻き戻しを行う。
-//!   起動側は期限切れを「結果不明」として扱う
+//!   超えうる。途中で止められても意図記録が残り、次の作成・削除の先頭の照合が所有トークンで完了か巻き戻しを行う（接続は確定記録が
+//!   あるときだけ照合し、無ければ照合せずに断る）。起動側は期限切れを「結果不明」として扱う
 //! - 回収できない場合: 所有を証明できない資源（bridge に別名を付ける前に止められたものを含む）、別の boot・network namespace の
-//!   意図記録、作成の失敗で残った請求書。どれも触れずに `FAILED_PRECONDITION` で止まる（手動回収。
+//!   意図記録、作成・接続の失敗で残った請求書、つないだままホストが再起動したコンテナの記録（#5834）。どれも触れずに `FAILED_PRECONDITION` で止まる（手動回収。
 //!   `docs/setup/network-reclaim-recovery.md`）
-//! - 未実装（REPAIR-3）: create_netns・attach・publish_port・detach は `UNIMPLEMENTED`。RPC の attach・detach は #4724 で足し、
-//!   attach は `NetworkPlugin` を通さず記録つきの経路を直接呼ぶ（`NetworkRequest::Attach` の doc）
+//! - 接続のやり直し: 記録が残る間は `ALREADY_EXISTS`。確定の記録があれば切り離してからやり直す。意図記録だけがあり netns・veth が
+//!   残る（または有無を確かめられない）ときは切り離しも `NOT_FOUND` になり、手動回収になる（#5833）
+//! - 1 つのコンテナがつなげるネットワークは 1 つ。netns の pin をコンテナの ID で置くため、2 つ目への接続は `ALREADY_EXISTS`
+//! - 切り離し: 記録だけで行うため、接続したのと別のプロセスでもできる。別の boot の記録は `FAILED_PRECONDITION`
+//! - 未実装（REPAIR-3）: `NetworkPlugin` の create_netns・attach・publish_port・detach は `UNIMPLEMENTED`。RPC の接続・切り離しは
+//!   契約の違う `RpcNetwork` で受ける。固定アドレスの指定も `UNIMPLEMENTED`
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::traits::{
-    AttachRequest, AttachResponse, CreateNetnsRequest, CreateNetworkRequest, DeleteNetworkRequest,
-    DeleteNetworkResponse, DetachRequest, DetachResponse, ErrorCode, NetnsStatus, NetworkName,
-    NetworkPlugin, NetworkStatus, PortMapping, PublishPortRequest, TraitError,
+    AttachRequest, AttachResponse, AttachedNetns, CreateNetnsRequest, CreateNetworkRequest,
+    DeleteNetworkRequest, DeleteNetworkResponse, DetachRequest, DetachResponse, ErrorCode, IpCidr,
+    NetnsStatus, NetworkName, NetworkPlugin, NetworkStatus, PortMapping, PublishPortRequest,
+    TraitError,
 };
 use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::instrument::{NetOpOutcome, NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
+use fandhe_container_net::netns::ContainerNetns;
 use fandhe_container_net::network::recorded::{
-    RecordedError, create_network_recorded, delete_network_recorded,
+    RecordedError, attach_container_recorded, create_network_recorded, delete_network_recorded,
+    detach_member_recorded,
 };
-use fandhe_container_net::network::{NetworkCreateSpec, PortRegistry};
+use fandhe_container_net::network::{
+    ContainerAttachSpec, EndpointId, NetworkCreateSpec, PortRegistry,
+};
 use fandhe_container_net::network_store::{
-    HostGeneration, InstallMode, NetworkDefinition, NetworkLockGuard, NetworkStore,
+    HostGeneration, InstallMode, MemberId, NetworkDefinition, NetworkLockGuard, NetworkStore,
 };
 use fandhe_container_net::nftables_batch::NetlinkNetfilterSocket;
 
 use crate::netsetup::{
-    NETSETUP_REQUEST_TIMEOUT, gateway_for, net_error_to_trait, to_net_name, with_leftover,
+    MSG_STATIC_ADDRESS_UNAVAILABLE, NETSETUP_OPERATION_BUDGET, NETSETUP_REQUEST_TIMEOUT,
+    derive_netns_name, gateway_for, net_error_to_trait, to_endpoint, to_net_name, with_leftover,
 };
+use crate::rpc::RpcNetwork;
 
-/// 状態ルートの記録を正として、ネットワークを作成・削除する実装。
+/// netns の pin の置き場。切り離しと、コンテナを netns へ参加させる側（#3074）も同じ値を使う。
+pub fn netns_dir(state_root: &Path) -> PathBuf {
+    state_root.join("@netns")
+}
+
+/// 状態ルートの記録を正として、ネットワークの作成・削除とコンテナの接続・切り離しを行う実装。
 pub struct RecordedNetwork {
     state_root: PathBuf,
     recorder: Arc<dyn NetOpRecorder>,
@@ -139,12 +160,7 @@ impl NetworkPlugin for RecordedNetwork {
                 delete_network_recorded(&route, &nft, guard, &mut ports, NETSETUP_REQUEST_TIMEOUT);
             match result {
                 Ok(_) => Ok(DeleteNetworkResponse::new()),
-                Err(RecordedError::Store(e))
-                    if e.code() == NetErrorCode::FailedPrecondition && has_no_records(guard)? =>
-                {
-                    Err(not_found())
-                }
-                Err(e) => Err(recorded_error(e, |e| {
+                Err(e) => Err(absent_or_recorded_error(guard, e, |e| {
                     with_leftover(net_error_to_trait(&e.error), e.report.leftover.len())
                 })),
             }
@@ -166,6 +182,151 @@ impl NetworkPlugin for RecordedNetwork {
     fn detach(&self, _: &DetachRequest) -> Result<DetachResponse, TraitError> {
         unimplemented()
     }
+}
+
+impl RpcNetwork for RecordedNetwork {
+    /// 応答に載せられない ID・パスと固定アドレスは、ストアを開く前に断る（接続の後に応答を組めないと、切り離しが要る）。
+    ///
+    /// 接続の後の失敗（DNS の再読込・netns の番号の取得）は `Internal` で、記録と資源は残る。戻し方は切り離し。
+    fn attach_member(&self, req: &AttachRequest) -> Result<AttachResponse, TraitError> {
+        let endpoint = to_endpoint(req.container())?;
+        let netns_name = derive_netns_name(req.container())?;
+        let member = MemberId::new(req.container().as_str()).map_err(store_error)?;
+        let dir = netns_dir(&self.state_root);
+        let path = dir.join(endpoint.as_str());
+        let netns = |(dev, ino)| AttachedNetns::new(netns_name.clone(), path.clone(), dev, ino);
+        netns((0, 0))?;
+        if req.address().is_some() {
+            return Err(TraitError::new(
+                ErrorCode::Unimplemented,
+                MSG_STATIC_ADDRESS_UNAVAILABLE,
+            ));
+        }
+        self.with_locked(req.network(), |_, guard| {
+            let Some(realized) = guard.realized().map_err(store_error)? else {
+                return Err(match has_no_records(guard)? {
+                    true => not_found(),
+                    false => {
+                        TraitError::new(ErrorCode::FailedPrecondition, "network is not realized")
+                    }
+                });
+            };
+            check_no_claim(guard, &endpoint)?;
+            let (route, nft) = self.open_sockets()?;
+            check_same_netns(guard, &nft.host_generation().map_err(store_error)?)?;
+            ensure_dir(&dir)?;
+            let network = realized.to_created(Default::default());
+            let spec = ContainerAttachSpec::new(endpoint, &network, dir).map_err(store_error)?;
+            let attached = attach_container_recorded(
+                &route,
+                &nft,
+                guard,
+                &member,
+                &spec,
+                &[],
+                &mut PortRegistry::new(),
+                NETSETUP_REQUEST_TIMEOUT,
+            )
+            .map_err(|e| {
+                let e = absent_or_recorded_error(guard, e, |e| {
+                    with_leftover(net_error_to_trait(&e.error), e.rollback.leftover.len())
+                });
+                missing_resource(guard, e)
+            })?;
+            let identity = netns_identity(&attached.netns)
+                .map_err(|_| attached_but("the netns identity is unavailable"))?;
+            let address = IpCidr::new(attached.address.addr(), attached.address.prefix_len())
+                .map_err(|_| attached_but("the assigned address is invalid"))?;
+            Ok(AttachResponse::new(
+                req.network().clone(),
+                req.container().clone(),
+                address,
+                Some(realized.gateway().addr()),
+            )
+            .with_netns(netns(identity)?))
+        })
+    }
+
+    fn detach_member(&self, req: &DetachRequest) -> Result<DetachResponse, TraitError> {
+        let endpoint = to_endpoint(req.container())?;
+        let member = MemberId::new(req.container().as_str()).map_err(store_error)?;
+        self.with_locked(req.network(), |_, guard| {
+            check_no_claim(guard, &endpoint)?;
+            let (route, nft) = self.open_sockets()?;
+            detach_member_recorded(
+                &route,
+                &nft,
+                guard,
+                &member,
+                &netns_dir(&self.state_root),
+                // 受け口はポートを公開しないので、解放する予約は無い。
+                &mut PortRegistry::new(),
+                NETSETUP_OPERATION_BUDGET,
+            )
+            .map(|_| DetachResponse::new())
+            .map_err(|e| {
+                absent_or_recorded_error(guard, e, |e| {
+                    with_leftover(net_error_to_trait(&e.error), e.report.leftover.len())
+                })
+            })
+        })
+    }
+}
+
+/// netns の置き場を `0700` で作る。既にあるときの種別・所有者・権限は net が pin の前に検査する（SEC-1）。
+fn ensure_dir(dir: &Path) -> Result<(), TraitError> {
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(TraitError::new(
+            match e.kind() {
+                io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
+                _ => ErrorCode::Internal,
+            },
+            format!(
+                "failed to create the netns directory (errno {})",
+                e.raw_os_error().unwrap_or(0)
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// 接続の失敗の請求書が残るコンテナを断る。net の接続は請求書を見ないため、通すと接続には成功し、以後の切り離しと削除が
+/// 請求書を理由に断られ続ける（#5834）。切り離しでは「接続していない」（`NotFound`）と区別する。
+fn check_no_claim(guard: &NetworkLockGuard<'_>, endpoint: &EndpointId) -> Result<(), TraitError> {
+    let reclaim = guard.reclaim_records().map_err(store_error)?;
+    if reclaim.attach.iter().any(|c| c.endpoint() == endpoint) {
+        return Err(TraitError::new(
+            ErrorCode::FailedPrecondition,
+            "endpoint has a pending reclaim record",
+        ));
+    }
+    Ok(())
+}
+
+/// 作成済みの記録があるのにカーネルの bridge・テーブルが無い接続の失敗を `FailedPrecondition` にする。`NotFound` のままだと、
+/// 呼び出し側がネットワークを未作成と読む（作り直しは `AlreadyExists` になる）。
+fn missing_resource(guard: &NetworkLockGuard<'_>, error: TraitError) -> TraitError {
+    if error.code() != ErrorCode::NotFound {
+        return error;
+    }
+    match guard.realized() {
+        Ok(None) => error,
+        _ => TraitError::new(ErrorCode::FailedPrecondition, error.message().to_owned()),
+    }
+}
+
+/// netns（nsfs）の (dev, ino)。pin のパスからではなく、作ったときから持つ fd から取る（差し替えの影響を受けない。SEC-1）。
+fn netns_identity(netns: &ContainerNetns) -> io::Result<(u64, u64)> {
+    let meta = File::from(netns.fd().try_clone_to_owned()?).metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// 接続は済んだが成功を返せないときの失敗。
+fn attached_but(reason: &str) -> TraitError {
+    TraitError::new(
+        ErrorCode::Internal,
+        format!("container was attached but {reason}; detach it before retrying"),
+    )
 }
 
 /// 同じ boot の別の network namespace で作った記録なら断る。ここに資源が無いことを「削除済み」と読み、生きた資源を
@@ -208,6 +369,22 @@ fn store_error(e: NetError) -> TraitError {
     net_error_to_trait(&e)
 }
 
+/// 資源の記録が 1 つも無いための失敗なら `NotFound`、ほかは [`recorded_error`]。
+fn absent_or_recorded_error<E, T>(
+    guard: &NetworkLockGuard<'_>,
+    error: RecordedError<E, T>,
+    op_error: impl FnOnce(E) -> TraitError,
+) -> TraitError {
+    if matches!(&error, RecordedError::Store(e) if e.code() == NetErrorCode::FailedPrecondition) {
+        match has_no_records(guard) {
+            Ok(true) => return not_found(),
+            Ok(false) => {}
+            Err(e) => return e,
+        }
+    }
+    recorded_error(error, op_error)
+}
+
 /// 記録つきの操作の失敗を写す。カーネルの状態が記録と食い違いうるものは、分類によらず `Internal` にする。
 fn recorded_error<E, T>(
     error: RecordedError<E, T>,
@@ -232,6 +409,11 @@ fn recorded_error<E, T>(
                 error.code().as_str()
             ),
         ),
+        RecordedError::DnsNotLoaded { error, .. } => attached_but(&format!(
+            "the dns helper did not reload: {} ({})",
+            error.message(),
+            error.code().as_str()
+        )),
         _ => TraitError::new(ErrorCode::Internal, "unexpected recorded operation failure"),
     }
 }
@@ -277,6 +459,10 @@ mod tests {
                     error: busy(),
                     value: Box::new(()),
                 }),
+                map(RecordedError::DnsNotLoaded {
+                    error: busy(),
+                    value: Box::new(()),
+                }),
             ],
             [
                 (ErrorCode::Timeout, "lock timed out"),
@@ -288,6 +474,11 @@ mod tests {
                 (
                     ErrorCode::Internal,
                     "network was changed but its record was not committed: lock timed out (TIMEOUT)"
+                ),
+                (
+                    ErrorCode::Internal,
+                    "container was attached but the dns helper did not reload: lock timed out \
+                     (TIMEOUT); detach it before retrying"
                 ),
             ]
             .map(|(code, message)| (code, message.to_owned()))

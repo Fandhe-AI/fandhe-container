@@ -1,24 +1,28 @@
-//! 記録つきの `NetworkPlugin` の実装を、実物の記録の置き場で動かす結合試験（NET-1・PLUG-1・ERR-1・#4723）。Linux だけで動く。
+//! 記録つきの `NetworkPlugin` の実装を、実物の記録の置き場で動かす結合試験（NET-1・PLUG-1・ERR-1・#4723・#4724）。Linux だけで動く。
 //!
 //! カーネル資源に触れる前に断る経路だけを、権限なしで照合する。
 #![cfg(target_os = "linux")]
 
 use std::net::IpAddr;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::traits::{
-    CreateNetworkRequest, DeleteNetworkRequest, ErrorCode, IpCidr, NetworkName, NetworkPlugin as _,
+    AttachRequest, ContainerId, CreateNetworkRequest, DeleteNetworkRequest, DetachRequest,
+    ErrorCode, IpCidr, NetworkName, NetworkPlugin as _,
 };
 use fandhe_container_net::netlink_route::IpPrefix;
-use fandhe_container_net::network::{self, FailedCreateClaim, NetworkResourceNames};
+use fandhe_container_net::network::{
+    self, FailedAttachClaim, FailedCreateClaim, NetworkResourceNames,
+};
 use fandhe_container_net::network_store::{
     HostGeneration, NetnsIdentity, NetworkDefinition, NetworkStore, RealizedIntent, RealizedOp,
     RealizedRecord,
 };
-use fandhe_container_plugin_net::recorded::RecordedNetwork;
+use fandhe_container_plugin_net::recorded::{RecordedNetwork, netns_dir};
+use fandhe_container_plugin_net::rpc::RpcNetwork as _;
 
 /// `0700` の状態ルート。`Drop` で消す。
 struct Root(PathBuf);
@@ -65,6 +69,31 @@ fn delete(plugin: &RecordedNetwork, name: &str) -> Outcome {
     let request = DeleteNetworkRequest::new(NetworkName::new(name).expect("name"));
     plugin
         .delete_network(&request)
+        .map(drop)
+        .map_err(|e| (e.code(), e.message().to_owned()))
+}
+
+fn attach_request(name: &str, container: &str) -> AttachRequest {
+    AttachRequest::new(
+        NetworkName::new(name).expect("name"),
+        ContainerId::new(container).expect("id"),
+    )
+}
+
+fn attach(plugin: &RecordedNetwork, request: &AttachRequest) -> Outcome {
+    plugin
+        .attach_member(request)
+        .map(drop)
+        .map_err(|e| (e.code(), e.message().to_owned()))
+}
+
+fn detach(plugin: &RecordedNetwork, name: &str, container: &str) -> Outcome {
+    let request = DetachRequest::new(
+        NetworkName::new(name).expect("name"),
+        ContainerId::new(container).expect("id"),
+    );
+    plugin
+        .detach_member(&request)
         .map(drop)
         .map_err(|e| (e.code(), e.message().to_owned()))
 }
@@ -243,10 +272,138 @@ fn net1_4723_delete_keeps_records_it_cannot_settle() {
             failure(ErrorCode::FailedPrecondition, message),
             "{tag}"
         );
+        assert_eq!(
+            attach(&plugin, &attach_request("web", "c1")),
+            failure(ErrorCode::FailedPrecondition, message),
+            "{tag}"
+        );
         let global = store.lock_global_exclusive().expect("global lock");
         let guard = global.lock_network(&name).expect("lock");
         assert_eq!(guard.realized().expect("realized").as_ref(), record);
         let kept = guard.reclaim_records().expect("reclaim").create.is_some();
         assert_eq!(kept, record.is_none(), "{tag}");
     }
+}
+
+/// NET-1・SEC-1・#4724: 応答に載せられない ID・置き場のパスと固定アドレスの接続は、ストアも開かずに断る。
+#[test]
+fn net1_4724_attach_rejects_unusable_input_before_opening_the_store() {
+    let root = Root::new("input");
+    let ops = Arc::new(OpRecorder::new());
+    let plugin = RecordedNetwork::new(root.0.clone(), Arc::clone(&ops));
+    let long = "a".repeat(65);
+    for id in ["a_b", "a.b", "Web", long.as_str()] {
+        let error = attach(&plugin, &attach_request("web", id)).expect_err(id);
+        assert_eq!(error.0, ErrorCode::InvalidArgument, "{id}");
+    }
+    let address = IpCidr::new(addr("10.89.1.9"), 24).expect("cidr");
+    let error = attach(&plugin, &attach_request("web", "c1").with_address(address));
+    assert_eq!(error.expect_err("address").0, ErrorCode::Unimplemented);
+    let dotted = RecordedNetwork::new(root.0.join("./state"), Arc::clone(&ops));
+    let error = attach(&dotted, &attach_request("web", "c1")).expect_err("path");
+    assert_eq!(error.0, ErrorCode::InvalidArgument);
+    assert!(ops.snapshot().is_empty(), "{:?}", ops.snapshot());
+    assert_eq!(std::fs::read_dir(&root.0).expect("root").count(), 0);
+}
+
+/// NET-1・ERR-1・#4724: 定義が無い・作成していないネットワークは `NotFound`、別の network namespace の記録は
+/// `FailedPrecondition`。どれも netns の置き場を作らない。接続していないコンテナの切り離しは `NotFound`。
+#[test]
+fn net1_4724_attach_and_detach_need_a_realized_network_of_this_netns() {
+    let request = attach_request("web", "c1");
+    let absent = failure(ErrorCode::NotFound, ABSENT);
+    let setup = |tag: &str, record: Option<&RealizedRecord>| {
+        let root = Root::new(tag);
+        let plugin = RecordedNetwork::new(root.0.clone(), Arc::new(OpRecorder::new()));
+        assert_eq!(attach(&plugin, &request), absent);
+        assert_eq!(detach(&plugin, "web", "c1"), absent);
+        let store = NetworkStore::open(&root.0).expect("store");
+        let subnet = prefix("10.89.1.0", 24);
+        store
+            .create(&NetworkDefinition::bridge("web", subnet).expect("definition"))
+            .expect("create");
+        if let Some(record) = record {
+            let name = network::NetworkName::new("web").expect("name");
+            let global = store.lock_global_exclusive().expect("global lock");
+            let guard = global.lock_network(&name).expect("lock");
+            guard.commit_realized(record).expect("commit");
+        }
+        (root, plugin)
+    };
+
+    let (root, plugin) = setup("unrealized", None);
+    assert_eq!(attach(&plugin, &request), absent);
+    assert_eq!(detach(&plugin, "web", "c1"), absent);
+    assert!(!netns_dir(&root.0).exists());
+
+    let now = HostGeneration::current().expect("generation");
+    let other = NetnsIdentity::new(now.netns().dev().wrapping_add(1), now.netns().ino());
+    let other = HostGeneration::new(now.boot_id(), other).expect("generation");
+    let (root, plugin) = setup("other-netns", Some(&realized(&other)));
+    assert_eq!(
+        attach(&plugin, &request),
+        failure(
+            ErrorCode::FailedPrecondition,
+            "record is from another network namespace of the same boot"
+        )
+    );
+    let error = detach(&plugin, "web", "c1").expect_err("other netns");
+    assert_eq!(error.0, ErrorCode::FailedPrecondition);
+    assert!(!netns_dir(&root.0).exists());
+
+    let (_root, plugin) = setup("no-member", Some(&realized(&now)));
+    assert_eq!(
+        detach(&plugin, "web", "c1"),
+        failure(ErrorCode::NotFound, "member not found")
+    );
+}
+
+/// NET-1・SEC-1・#4724: 接続の失敗の請求書が残るコンテナは、接続も切り離しも断って請求書を残す。ほかのコンテナの接続は断らず、
+/// netns の置き場を `0700` で作る（権限か資源が無いので、その先のカーネル操作で失敗する）。
+#[test]
+fn net1_4724_pending_attach_claim_blocks_only_its_container() {
+    let root = Root::new("attach-claim");
+    let store = NetworkStore::open(&root.0).expect("store");
+    let subnet = prefix("10.89.1.0", 24);
+    store
+        .create(&NetworkDefinition::bridge("web", subnet).expect("definition"))
+        .expect("create");
+    let name = network::NetworkName::new("web").expect("name");
+    let claim = FailedAttachClaim::from_record(
+        "fandhe-net-attach-claim v1\nnetwork=web\nendpoint=c1\ntoken=fandhe-net:web:1:0:0\n\
+         generation=00000000000000000000000000000001\nveth=0\nnetns=1\npin=-\nquarantine=0\n",
+    )
+    .expect("claim");
+    {
+        let global = store.lock_global_exclusive().expect("global lock");
+        let guard = global.lock_network(&name).expect("lock");
+        let now = HostGeneration::current().expect("generation");
+        guard.commit_realized(&realized(&now)).expect("commit");
+        guard.save_reclaim_attach(&claim).expect("save claim");
+    }
+    let plugin = RecordedNetwork::new(root.0.clone(), Arc::new(OpRecorder::new()));
+    let pending = failure(
+        ErrorCode::FailedPrecondition,
+        "endpoint has a pending reclaim record",
+    );
+    assert_eq!(attach(&plugin, &attach_request("web", "c1")), pending);
+    assert_eq!(detach(&plugin, "web", "c1"), pending);
+    assert!(!netns_dir(&root.0).exists());
+
+    let error = attach(&plugin, &attach_request("web", "c2")).expect_err("no bridge");
+    assert!(
+        matches!(
+            error.0,
+            ErrorCode::PermissionDenied | ErrorCode::FailedPrecondition
+        ),
+        "{error:?}"
+    );
+    let mode = std::fs::metadata(netns_dir(&root.0)).expect("netns dir");
+    assert_eq!(mode.permissions().mode() & 0o7777, 0o700);
+
+    let global = store.lock_global_exclusive().expect("global lock");
+    let guard = global.lock_network(&name).expect("lock");
+    assert_eq!(guard.reclaim_records().expect("reclaim").attach, [claim]);
+    assert!(guard.members().expect("members").is_empty());
+    assert!(guard.member_intents().expect("intents").is_empty());
 }

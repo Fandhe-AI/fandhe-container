@@ -17,6 +17,7 @@
 //! ├── @audit.log          監査ログ（`FileAuditSink` が追記。TASK-163 追補・#1594。open 後にのみ作られる）
 //! ├── @container-logs/    コンテナログ（supervisor が書く・CLI の logs が読む。ストアは触れない。#1543・SUP-7）
 //! ├── @supervisor-logs/   supervisor の構造化ログ（supervisor が書く。ストアは触れない。#2067・REPAIR-4）
+//! ├── @plugin-net/        plugin-net の socket（supervisor の `net_plugin_rpc` が作る。ストアは触れない。PLUG-12）
 //! ├── .cri/images/        イメージストア（plugin-cri の pull と CLI の `--image-root` の既定。ストアは触れない。
 //! │                       [`CRI_IMAGE_STORE_SUBDIR`]。OCI-7・#4776）
 //! └── <id>/state.json     ContainerId をそのままパス要素に使う

@@ -114,6 +114,9 @@ exec-test-support = ["fandhe-container-core/exec-test-support"]
 # macOS の VM 保持役（src/vm_keeper.rs）。plugin-macos を core の常駐の入口で起動するため core の `plugin` feature を
 # 有効にする（#2281・MAC-4）。cli は既定の `plugin` feature の下で有効にする（cli の既定のビルドに入り、plugin 無効構成には入らない。PLUG-3）。
 vm-keeper = ["dep:fandhe-container-plugin", "fandhe-container-core/plugin"]
+# net-plugin: plugin-net の RPC の client（src/net_plugin_rpc.rs。NET-1・PLUG-1・#3074）。start から呼ぶまで、有効にするのは
+# 下の自己参照の dev-dependency だけ（cli の既定に入れるかは start への結線で決める）。外部クレートは増えない。
+net-plugin = ["dep:fandhe-container-plugin", "fandhe-container-core/plugin"]
 # start-status-test-support: `SupervisorLaunch::resolve_beside_with_status`（`/proc/self/status` の読み取りだけを差し替える入口）を有効にする。
 # 有効にする経路は試験用だけ: cli の feature `start-status-test-support`・plugin-cri の feature `rootful-test-support`・
 # supervisor 自身の dev-dependency（下記）。製品のビルドには含めない（SEC-5・#4709・REPAIR-12）。依存は増えない。
@@ -127,7 +130,7 @@ cgroup-root-test-support = ["fandhe-container-core/cgroup-root-test-support"]
 # `cargo test --workspace`・`make test-integration` の既定のテスト集合から外れないようにする（TASK-163 追補・#1460）。
 # 通常のビルド（`cargo build`・リリース成果物）は dev-dependency を解決しないため、feature は無効のまま。
 [dev-dependencies]
-fandhe-container-supervisor = { path = ".", features = ["exec-test-support", "vm-keeper", "start-status-test-support", "cgroup-root-test-support"] }
+fandhe-container-supervisor = { path = ".", features = ["exec-test-support", "vm-keeper", "net-plugin", "start-status-test-support", "cgroup-root-test-support"] }
 
 # 自前 FFI 宣言と libc のコンパイル時照合（`src/sys/linux.rs` の `libc_abi`。#1840・#1318・MVM-4・REPAIR-12。
 # 方式は docs/design/ffi-libc-check.md）。dev-dependencies のみで製品コードの依存には入れない。sys は Linux 限定。

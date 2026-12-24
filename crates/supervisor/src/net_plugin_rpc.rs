@@ -1,0 +1,395 @@
+//! plugin-net を都度起動して RPC を送る supervisor 側の client（NET-1・PLUG-1・PLUG-12・SEC-1・REPAIR-5）。
+//!
+//! 1 要求につき 1 プロセスを起動し、応答（untrusted）を要求と照合する。plugin-net は状態を記録だけに持つので、
+//! 切り離しは接続したのと別のプロセスからできる。
+//!
+//! - 状態ルート: `FileStateStore::open` が所有者・権限・symlink を検査した正規パスだけを `--state-root` で渡す
+//! - socket: `<状態ルート>/@plugin-net/fandhe-container/oneshot-<pid>-<連番>.sock`。環境変数は使わない。`@` で始まる名前は
+//!   コンテナ ID に使えず、状態の一覧に混ざらない（`RuntimeDir::from_env` の置き場は既定の状態ルートと重なり混ざる）
+//! - 長さ: `sun_path` に収まらない状態ルートは [`NetPluginClient::new`] が断る。Linux は 52 バイトまで（既定の
+//!   `/run/fandhe-container` は 21 バイトで、socket のパスは約 70 バイト）
+//! - 期限: 1 往復は `OneShotTimeout`（既定 10 秒）。別に plugin の終了・回収の待ちがかかる
+//! - 未実装（REPAIR-3・#3074）: start からの呼び出し・権限の受け渡し・全体の期限、`delete_network`・孤児の回収、照合の
+//!   不一致の監査（SEC-4。いまは操作の失敗として記録するだけ）
+//!
+//! 接続の失敗の扱いは docs/design/network-wiring.md D12。
+
+use std::ffi::OsString;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fandhe_container_core::observability::{OpName, OpRecorder};
+use fandhe_container_core::oci_runtime::NetnsJoinTarget;
+use fandhe_container_core::plugin_backend::{
+    AuditPeerAuthObserver, PeerAuditTarget, RpcCallError, RuntimeRpcSession, SessionExchange,
+    trait_error_from_plugin,
+};
+use fandhe_container_core::plugin_trust::HashVerifiedPluginFile;
+use fandhe_container_core::state_store::FileStateStore;
+use fandhe_container_core::traits::{
+    ContainerId, ErrorCode, IpCidr, NetworkName, StateStore as _, TraitError,
+};
+use fandhe_container_net::network_store::netns_dir;
+use fandhe_container_plugin::{
+    NetworkAttachBody, NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkRequest,
+    NetworkResponse, NetworkRpcCidr, NetworkRpcName, OneShotTimeout, PluginErrorCode,
+    PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir, RuntimeId,
+};
+
+/// 状態ルート直下の socket の置き場。
+const SOCKET_BASE: &str = "@plugin-net";
+/// パスの長さを先に確かめるための socket 名（Linux の pid の最大と 4 桁の連番）。連番がさらに伸びて超えたときは、
+/// plugin の起動側が bind の前に断る。
+const LONGEST_SOCKET_NAME: &str = "oneshot-4194304-9999.sock";
+
+/// [`NetPluginClient`] の失敗（閉じた列挙。ERR-1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetPluginRpcError {
+    /// socket の置き場を作れない・信頼できない。
+    SocketDirUnavailable,
+    /// 状態ルートが長く、socket のパスが `sun_path` に収まらない。
+    SocketPathTooLong,
+    /// 状態ルートが UTF-8 でない（plugin-net の引数は UTF-8 に限る）。
+    StateRootNotUtf8,
+    /// 検証済みの plugin を起動対象にできない。
+    LaunchFailed,
+    /// 要求を RPC の型に載せられない。plugin は起動していない。
+    InvalidRequest,
+    /// plugin が要求を断った。code だけを運ぶ。
+    Rejected(ErrorCode),
+    /// 往復の期限が切れた。plugin が要求を実行したかは分からない。
+    TimedOut,
+    /// 応答が壊れているか、要求したものと違う。
+    ProtocolViolation,
+    /// 起動・接続・peer 認証の失敗か、応答の前の切断。
+    Unavailable,
+    /// 接続に失敗し、その後の切り離しにも失敗した。接続が残っているかもしれない。code は接続の失敗のもの。
+    MayRemainAttached(ErrorCode),
+}
+
+impl NetPluginRpcError {
+    /// 固定の英語の文言（パス・plugin の文言を含めない）。
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::SocketDirUnavailable => "network plugin socket directory is not usable",
+            Self::SocketPathTooLong => {
+                "state root path is too long for the network plugin socket; use a shorter --root"
+            }
+            Self::StateRootNotUtf8 => "state root path is not valid UTF-8",
+            Self::LaunchFailed => "network plugin could not be launched",
+            Self::InvalidRequest => "request cannot be encoded for the network plugin",
+            Self::Rejected(_) => "network plugin rejected the request",
+            Self::TimedOut => "network plugin call timed out",
+            Self::ProtocolViolation => "network plugin response violated the protocol",
+            Self::Unavailable => "network plugin call failed",
+            Self::MayRemainAttached(_) => {
+                "network attach failed and the container may still be attached; detach it before retrying"
+            }
+        }
+    }
+
+    /// 対応する core のエラーコード。
+    pub fn code(self) -> ErrorCode {
+        match self {
+            Self::SocketDirUnavailable | Self::LaunchFailed => ErrorCode::FailedPrecondition,
+            Self::SocketPathTooLong | Self::StateRootNotUtf8 | Self::InvalidRequest => {
+                ErrorCode::InvalidArgument
+            }
+            Self::Rejected(code) | Self::MayRemainAttached(code) => code,
+            Self::TimedOut => ErrorCode::Timeout,
+            Self::ProtocolViolation => ErrorCode::Internal,
+            Self::Unavailable => ErrorCode::Unavailable,
+        }
+    }
+}
+
+impl std::fmt::Display for NetPluginRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for NetPluginRpcError {}
+
+impl From<NetPluginRpcError> for TraitError {
+    fn from(e: NetPluginRpcError) -> Self {
+        TraitError::new(e.code(), e.message())
+    }
+}
+
+impl From<RpcCallError> for NetPluginRpcError {
+    fn from(e: RpcCallError) -> Self {
+        match e {
+            RpcCallError::Plugin(e) => Self::Rejected(trait_error_from_plugin(&e).code()),
+            RpcCallError::Exchange(e) => match e.code() {
+                PluginErrorCode::Timeout => Self::TimedOut,
+                PluginErrorCode::DataLoss => Self::ProtocolViolation,
+                _ => Self::Unavailable,
+            },
+        }
+    }
+}
+
+/// 要求と照合した接続の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetPluginAttachment {
+    /// `LaunchOptions::with_netns_join` へ渡す参加先。nsfs・(dev, ino)・所有者は core が開いた fd で確かめる。
+    pub netns: NetnsJoinTarget,
+    /// 割り当てられたアドレス。固定アドレスを指定しなかったときは plugin の申告のまま（subnet との整合は見ない）。
+    pub address: IpCidr,
+    /// default route のゲートウェイ。plugin の申告のまま（照合しない）。
+    pub gateway: Option<IpAddr>,
+}
+
+/// plugin-net の RPC の client（モジュール doc 参照）。
+#[derive(Debug)]
+pub struct NetPluginClient {
+    spec: PluginLaunchSpec,
+    netns_root: PathBuf,
+    timeout: OneShotTimeout,
+    audit: PeerAuditTarget,
+    recorder: Arc<OpRecorder>,
+}
+
+impl NetPluginClient {
+    /// 検証済みの plugin-net（`net_plugin_launch::verify_net_plugin`）と状態ルートから作る。plugin は起動しない。
+    ///
+    /// - `audit`: peer 認証の拒否の記録先（SEC-4）。中継は単一スレッドのうちに作る
+    /// - `recorder`: 操作ごとの成否と所要時間（REPAIR-4）
+    pub fn new(
+        plugin: HashVerifiedPluginFile,
+        store: &FileStateStore,
+        audit: PeerAuditTarget,
+        recorder: Arc<OpRecorder>,
+    ) -> Result<Self, NetPluginRpcError> {
+        Self::build(
+            plugin,
+            store,
+            audit,
+            recorder,
+            Vec::new(),
+            OneShotTimeout::default(),
+        )
+    }
+
+    /// 試験専用: 先頭の引数と期限を差し替える（試験バイナリ自身を偽の plugin として起動するため）。
+    #[cfg(feature = "exec-test-support")]
+    #[doc(hidden)]
+    pub fn new_for_test(
+        plugin: HashVerifiedPluginFile,
+        store: &FileStateStore,
+        recorder: Arc<OpRecorder>,
+        leading_args: Vec<OsString>,
+        timeout: OneShotTimeout,
+    ) -> Result<Self, NetPluginRpcError> {
+        let audit = PeerAuditTarget::Unavailable;
+        Self::build(plugin, store, audit, recorder, leading_args, timeout)
+    }
+
+    fn build(
+        plugin: HashVerifiedPluginFile,
+        store: &FileStateStore,
+        audit: PeerAuditTarget,
+        recorder: Arc<OpRecorder>,
+        mut args: Vec<OsString>,
+        timeout: OneShotTimeout,
+    ) -> Result<Self, NetPluginRpcError> {
+        use NetPluginRpcError as E;
+        let root = store.host_state_root().ok_or(E::SocketDirUnavailable)?;
+        let root_arg = root.to_str().ok_or(E::StateRootNotUtf8)?;
+        args.push(format!("--state-root={root_arg}").into());
+        let dir = socket_dir(root)?;
+        let target = plugin.into_launch_target().map_err(|_| E::LaunchFailed)?;
+        let spec = PluginLaunchSpec::new(target, args, dir.path().to_path_buf())
+            .map_err(|_| E::LaunchFailed)?;
+        Ok(Self {
+            spec,
+            netns_root: netns_dir(root),
+            timeout,
+            audit,
+            recorder,
+        })
+    }
+
+    /// ネットワークのカーネル資源を作る。定義は呼び出し側が先に書いておく。
+    ///
+    /// 期限切れなどで結果が分からないときは、次の作成・削除の先頭の照合が片づけるか、手動回収になる（D11）。
+    pub fn create_network(
+        &self,
+        name: &NetworkName,
+        subnet: IpCidr,
+    ) -> Result<(), NetPluginRpcError> {
+        let body = NetworkBody {
+            name: rpc_name(name)?,
+            subnet: rpc_cidr(subnet)?,
+        };
+        self.call(
+            "net_plugin_create_network",
+            NetworkRequest::CreateNetwork(body.clone()),
+            |r| matches!(r, NetworkResponse::NetworkCreated(got) if got == body).then_some(()),
+        )
+    }
+
+    /// netns の作成と接続を行い、応答が要求したコンテナのものかを照合して返す。
+    ///
+    /// - 前提: 呼び出し側がコンテナ ID の起動権を持ち、コンテナは動いていない。失敗の後に同じ ID を切り離すため、
+    ///   前提が無いと動いているコンテナの接続を外す
+    /// - 結果が分からない失敗: 1 回切り離し、やり直さずに返す
+    /// - `ALREADY_EXISTS`・`INTERNAL`: 切り離してから 1 回だけやり直す
+    /// - 切り離しも失敗: [`NetPluginRpcError::MayRemainAttached`]。ほかの失敗でも、確定の記録が無い残りはありうる（D12）
+    pub fn attach(
+        &self,
+        network: &NetworkName,
+        container: &ContainerId,
+        address: Option<IpCidr>,
+    ) -> Result<NetPluginAttachment, NetPluginRpcError> {
+        use {ErrorCode as C, NetPluginRpcError as E};
+        let request = NetworkAttachBody {
+            network: rpc_name(network)?,
+            container: rpc_id(container)?,
+            address: address.map(rpc_cidr).transpose()?,
+        };
+        let mut retried = false;
+        loop {
+            let error = match self.attach_once(&request) {
+                Ok(attachment) => return Ok(attachment),
+                Err(error) => error,
+            };
+            let retry = match error {
+                // 切り離しで外せない衝突（別のネットワークへの接続・DNS 名・意図の記録の残り）。もう一度切り離しても変わらない。
+                E::Rejected(C::AlreadyExists) if retried => return Err(error),
+                E::Rejected(C::AlreadyExists | C::Internal) => !retried,
+                // この接続の分を何も残さない失敗のコード（作る前の拒否か、巻き戻しの済んだもの）。
+                E::Rejected(
+                    C::InvalidArgument
+                    | C::NotFound
+                    | C::FailedPrecondition
+                    | C::PermissionDenied
+                    | C::Unimplemented,
+                ) => return Err(error),
+                _ => false,
+            };
+            // `NOT_FOUND` は確定の記録が無いことだけを示す。意図の記録と pin が残るときは次の接続が断られる（#5833）。
+            match self.detach(network, container) {
+                Ok(()) | Err(E::Rejected(C::NotFound)) if retry => retried = true,
+                Ok(()) | Err(E::Rejected(C::NotFound)) => return Err(error),
+                Err(_) => return Err(E::MayRemainAttached(error.code())),
+            }
+        }
+    }
+
+    /// 切り離して netns を消す。接続していなければ `Rejected(NotFound)`。[`Self::attach`] と別のプロセスからでも呼べる。
+    pub fn detach(
+        &self,
+        network: &NetworkName,
+        container: &ContainerId,
+    ) -> Result<(), NetPluginRpcError> {
+        let body = NetworkMemberBody {
+            network: rpc_name(network)?,
+            container: rpc_id(container)?,
+        };
+        self.call(
+            "net_plugin_detach",
+            NetworkRequest::Detach(body.clone()),
+            |r| matches!(r, NetworkResponse::Detached(got) if got == body).then_some(()),
+        )
+    }
+
+    fn attach_once(
+        &self,
+        request: &NetworkAttachBody,
+    ) -> Result<NetPluginAttachment, NetPluginRpcError> {
+        self.call(
+            "net_plugin_attach",
+            NetworkRequest::Attach(request.clone()),
+            |r| match r {
+                NetworkResponse::Attached(got) => check_attached(request, got, &self.netns_root),
+                _ => None,
+            },
+        )
+    }
+
+    /// plugin を起動して 1 往復する。戻るときには子を回収している（回収の失敗は `Unavailable`）。
+    fn call<T>(
+        &self,
+        op: &'static str,
+        request: NetworkRequest,
+        accept: impl FnOnce(NetworkResponse) -> Option<T>,
+    ) -> Result<T, NetPluginRpcError> {
+        let run = || {
+            let recorder = || Arc::clone(&self.recorder);
+            let mut audit = AuditPeerAuthObserver::new(self.audit.clone(), recorder());
+            let mode = PluginMode::OneShot {
+                timeout: self.timeout,
+            };
+            // 都度起動では、ここでは spawn しない。
+            let session = PluginSession::start(&self.spec, mode, &mut audit)
+                .map_err(|_| NetPluginRpcError::Unavailable)?;
+            let exchange = SessionExchange::new(session, audit, recorder());
+            RuntimeRpcSession::new(exchange, recorder())
+                .call_with(request, accept)
+                .map_err(NetPluginRpcError::from)
+        };
+        match OpName::new(op) {
+            Ok(name) => self.recorder.record_op(&name, run),
+            Err(_) => run(),
+        }
+    }
+}
+
+/// 応答が要求したコンテナのものかを照合する（SEC-1）。違えば `None`。
+///
+/// network・container・netns 名・pin のパス（置き場の直下でコンテナ ID と同じ名前）と、指定したアドレスを見る。
+fn check_attached(
+    request: &NetworkAttachBody,
+    got: NetworkAttachedBody,
+    netns_root: &Path,
+) -> Option<NetPluginAttachment> {
+    let id = request.container.as_str();
+    let path = PathBuf::from(got.netns.path.as_str());
+    let ours = got.network == request.network
+        && got.container == request.container
+        && got.netns.name.as_str() == id
+        && path == netns_root.join(id)
+        && request.address.is_none_or(|a| a == got.address);
+    if !ours {
+        return None;
+    }
+    let (dev, ino) = (got.netns.dev, got.netns.ino);
+    Some(NetPluginAttachment {
+        netns: NetnsJoinTarget::new(netns_root.to_path_buf(), path, dev, ino).ok()?,
+        address: IpCidr::new(got.address.addr(), got.address.prefix_len()).ok()?,
+        gateway: got.gateway,
+    })
+}
+
+/// socket の置き場を 0700 で用意し、所有者・権限・symlink とパスの長さを検査する（PLUG-12）。
+fn socket_dir(state_root: &Path) -> Result<RuntimeDir, NetPluginRpcError> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let base = state_root.join(SOCKET_BASE);
+    match std::fs::DirBuilder::new().mode(0o700).create(&base) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(NetPluginRpcError::SocketDirUnavailable);
+        }
+        _ => {}
+    }
+    let dir =
+        RuntimeDir::ensure_under(&base).map_err(|_| NetPluginRpcError::SocketDirUnavailable)?;
+    dir.socket_path(LONGEST_SOCKET_NAME)
+        .map_err(|_| NetPluginRpcError::SocketPathTooLong)?;
+    Ok(dir)
+}
+
+fn rpc_name(name: &NetworkName) -> Result<NetworkRpcName, NetPluginRpcError> {
+    NetworkRpcName::new(name.as_str()).map_err(|_| NetPluginRpcError::InvalidRequest)
+}
+
+fn rpc_id(id: &ContainerId) -> Result<RuntimeId, NetPluginRpcError> {
+    RuntimeId::new(id.as_str()).map_err(|_| NetPluginRpcError::InvalidRequest)
+}
+
+fn rpc_cidr(cidr: IpCidr) -> Result<NetworkRpcCidr, NetPluginRpcError> {
+    NetworkRpcCidr::new(cidr.addr(), cidr.prefix_len())
+        .map_err(|_| NetPluginRpcError::InvalidRequest)
+}

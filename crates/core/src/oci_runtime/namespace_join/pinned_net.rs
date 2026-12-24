@@ -13,8 +13,8 @@
 //! 受理と拒否は閉じた語彙（[`NetnsJoinOutcome`]）で監査に残す（SEC-4）。置き場の fd 起点の単一要素 `openat` により、配下性（置き場の外へ出ない）
 //! が構造的に成り立つ。
 //!
-//! 未実装・残余（REPAIR-3）: 供給側（attach の応答の netns〔`AttachedNetns`〕を supervisor がこの型へ詰めて渡す配線）は #3074・#4724 の範囲。非 Linux
-//! では固定できず `Unimplemented`（fail-closed。CLI-1）。
+//! 供給側は supervisor の `net_plugin_rpc`（attach の応答を要求と照合してからこの型を作る）。未実装・残余（REPAIR-3）: start が
+//! それを呼んで `with_netns_join` へ渡す結線は #3074。非 Linux では固定できず `Unimplemented`（fail-closed。CLI-1）。
 
 #[cfg(target_os = "linux")]
 use std::path::Component;

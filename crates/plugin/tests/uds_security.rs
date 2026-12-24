@@ -121,6 +121,66 @@ mod unix {
         assert!(t.rt().is_file());
     }
 
+    /// PLUG-12・#5843: 直下の socket の置き場も 0700 で作り、既にあれば中身を残して使う。
+    #[test]
+    fn plug12_ensure_subdir_creates_0700_and_reuses() {
+        let t = TempDir::new_short();
+        let d = RuntimeDir::ensure_under(&t.0).unwrap();
+        let sub = d.ensure_subdir("@sock").unwrap();
+        assert_eq!(sub.path(), d.path().join("@sock"));
+        assert_eq!(mode_of(sub.path()), 0o700);
+        std::fs::write(sub.path().join("keep"), b"x").unwrap();
+        assert_eq!(d.ensure_subdir("@sock").unwrap(), sub);
+        assert!(sub.path().join("keep").exists());
+        UdsListener::bind(&sub.socket_path("a.sock").unwrap()).unwrap();
+    }
+
+    /// PLUG-12・#5843: 直下の置き場が緩い権限・symlink・通常ファイルなら拒否し、修復・削除しない。
+    /// 親が後から緩められた場合と、単一の名前でない指定も拒否する。
+    #[test]
+    fn plug12_ensure_subdir_rejects_untrusted_entries() {
+        let t = TempDir::new();
+        let d = RuntimeDir::ensure_under(&t.0).unwrap();
+        let sub = d.path().join("@sock");
+        let denied = |what: &str| {
+            let err = d.ensure_subdir("@sock").unwrap_err();
+            assert_eq!(err.code(), PluginErrorCode::PermissionDenied, "{what}");
+        };
+        let set = |p: &std::path::Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+
+        std::fs::create_dir(&sub).unwrap();
+        for m in [0o755, 0o770, 0o702, 0o500] {
+            set(&sub, m);
+            denied("mode");
+            assert_eq!(mode_of(&sub), m, "mode must not be repaired");
+        }
+        std::fs::remove_dir(&sub).unwrap();
+
+        std::fs::write(&sub, b"x").unwrap();
+        denied("file");
+        assert_eq!(std::fs::read(&sub).unwrap(), b"x");
+        std::fs::remove_file(&sub).unwrap();
+
+        let real = t.0.join("real");
+        std::fs::create_dir(&real).unwrap();
+        set(&real, 0o700);
+        std::os::unix::fs::symlink(&real, &sub).unwrap();
+        denied("symlink");
+        assert_eq!(std::fs::read_link(&sub).unwrap(), real);
+        std::fs::remove_file(&sub).unwrap();
+
+        for name in ["", ".", "..", "a/b", "/a", "a/", "a\0b"] {
+            let err = d.ensure_subdir(name).unwrap_err();
+            assert_eq!(err.code(), PluginErrorCode::InvalidArgument, "{name:?}");
+        }
+
+        set(d.path(), 0o755);
+        denied("parent mode");
+        assert!(!sub.exists());
+    }
+
     #[test]
     fn plug12_missing_base_is_not_created() {
         let t = TempDir::new();

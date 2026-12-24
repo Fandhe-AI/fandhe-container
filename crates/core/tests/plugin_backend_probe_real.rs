@@ -3,15 +3,16 @@
 //! 記録器へ入ることも照合する（#4690）。入口へ渡した起動引数（`BackendLaunchArgs::macos`）が plugin の argv に
 //! そのまま届くことも照合する（MAC-4・#2281）。常駐の入口 `open_backend_resident` が同じ plugin を 1 回だけ起動し、
 //! 2 往復の後の `shutdown` で子が終了コード 0 で終わることも照合する（MAC-4）。
+//! 起動中の socket が、同じ場所を状態ルートとして使うストアの一覧・作成を妨げないことも照合する（OCI-5・PLUG-12・#5843）。
 //!
 //! runtime directory の基底を既定の macOS の `TMPDIR`（`/private/var/folders/xx/<22 文字>/T`。56 バイト）と同じ
-//! 長さにする。都度起動の socket `<基底>/fandhe-container/oneshot-<pid>-<seq>.sock` は、その回の seq（最初は 0）
+//! 長さにする。都度起動の socket `<基底>/fandhe-container/@sock/oneshot-<pid>-<seq>.sock` は、その回の seq（最初は 0）
 //! なら `sun_path`（macOS 104・Linux 108 バイト）に収まるため、入口も最初の往復も通らなければならない
 //! （seq を u64 の最大桁にした架空の名前で先に断らない）。
 //!
 //! 入口は `XDG_DATA_HOME`・`PATH`・`XDG_RUNTIME_DIR` を読むため、親がこの試験バイナリ自身を環境を差し替えた子として
 //! 起動し（`set_var` を使わない）、子の `RESULT` 行を照合する。plugin は本試験バイナリの複製で、`PLUGIN_SOCKET_ENV`
-//! つきで起動されると、受けた argv をコンソールログの置き場所の `argv` へ書き、`ping` に `pong` を返して終わる
+//! つきで起動されると、受けた argv と状態ストアの操作の結果をコンソールログの置き場所へ書き、`ping` に `pong` を返して終わる
 //! （置き場所に `resident` があれば EOF まで `pong` を返し続ける）。
 //! plugin は libtest の引数ではなく入口の起動引数で起動されるため libtest では動かせず、独自 `main`（`harness = false`）にする。Linux と macOS で実行し、Windows は適用外。
 
@@ -41,6 +42,7 @@ mod reap;
 #[cfg(all(feature = "plugin", any(target_os = "linux", target_os = "macos")))]
 mod imp {
     use std::fs;
+    use std::num::NonZeroU32;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -54,7 +56,11 @@ mod imp {
     };
     use fandhe_container_core::plugin_discovery::DiscoveryOptions;
     use fandhe_container_core::plugin_trust::verify_plugin_dir;
-    use fandhe_container_core::traits::TraitError;
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        ContainerId, ContainerStatus, CreateStateRequest, ListStateRequest, StateStore as _,
+        TraitError,
+    };
     use fandhe_container_plugin::{
         ControlMessage, JsonLinesPeerAuthObserver, RpcTimeout, RuntimeRequest, RuntimeResponse,
         UdsStream, decode_message, encode_message,
@@ -67,6 +73,8 @@ mod imp {
     const ARGS_ROOT_ENV: &str = "FANDHE_CONTAINER_TEST_PLUGIN_BACKEND_PROBE_REAL_ARGS_ROOT";
     /// plugin の役が受けた argv を書くファイル名（コンソールログの置き場所の直下）。
     const ARGV_FILE: &str = "argv";
+    /// plugin の役が状態ストアの操作の結果を書くファイル名（コンソールログの置き場所の直下）。
+    const STATE_FILE: &str = "state";
     /// 置き場所にあれば plugin の役が EOF まで応答し続けるファイル名（常駐の試験）。
     const RESIDENT_FILE: &str = "resident";
     /// 既定の macOS の `TMPDIR` の正規化した長さ（`/private/var/folders/xx/<22 文字>/T`）。
@@ -99,6 +107,9 @@ mod imp {
             .expect("console log dir argument");
         fs::write(Path::new(dir).join(ARGV_FILE), argv.join("\n") + "\n").expect("write argv");
         let resident = Path::new(dir).join(RESIDENT_FILE).exists();
+        // 接続の前なので、親が bind した socket とロックファイルは必ず残っている。
+        let id = if resident { "resident" } else { "oneshot" };
+        fs::write(Path::new(dir).join(STATE_FILE), use_state_root(&sock, id)).expect("write state");
         let mut s = UdsStream::connect(&sock, IO_WITHIN, &mut JsonLinesPeerAuthObserver::new())
             .expect("connect");
         let t = RpcTimeout::new(IO_WITHIN).expect("timeout");
@@ -108,6 +119,26 @@ mod imp {
                 return;
             }
         }
+    }
+
+    /// socket のある runtime directory を状態ルートとして開き、一覧と `id` の作成の結果を 1 行で返す（OCI-5・#5843）。
+    fn use_state_root(sock: &Path, id: &str) -> String {
+        let root = sock
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == "fandhe-container"))
+            .expect("runtime directory");
+        let store = StateRoot::resolve(Some(root.to_path_buf())).and_then(FileStateStore::open);
+        let store = match store {
+            Ok(s) => s,
+            Err(e) => return format!("open err {e:?}"),
+        };
+        let list = store
+            .list(&ListStateRequest::new(NonZeroU32::MIN).expect("list request"))
+            .map(|l| l.records().len());
+        let status = ContainerStatus::creating(ContainerId::new(id).expect("id"));
+        let req = CreateStateRequest::new(status, PathBuf::from("/bundle")).expect("request");
+        let create = store.create(&req).map(|_| ());
+        format!("list {list:?} create {create:?}")
     }
 
     fn reply_pong(s: &mut UdsStream, req: &fandhe_container_plugin::Frame, t: RpcTimeout) {
@@ -339,6 +370,8 @@ mod imp {
             fs::read_to_string(root.join("logs").join(ARGV_FILE)).expect("read argv"),
             format!("--share-root={r}/share\n--console-log-dir={r}/logs\n")
         );
+        let state = || fs::read_to_string(root.join("logs").join(STATE_FILE)).expect("read state");
+        assert_eq!(state(), "list Ok(0) create Ok(())");
         println!(
             "plugin_backend_probe_real: first ping over a {DEFAULT_MACOS_TMPDIR_LEN}-byte runtime base ok"
         );
@@ -362,6 +395,7 @@ mod imp {
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
+        assert_eq!(state(), "list Ok(1) create Ok(())");
         println!("plugin_backend_probe_real: resident open, two pings and shutdown with exit 0 ok");
     }
 }

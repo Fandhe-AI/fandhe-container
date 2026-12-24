@@ -17,6 +17,8 @@
 //! ├── @audit.log          監査ログ（`FileAuditSink` が追記。TASK-163 追補・#1594。open 後にのみ作られる）
 //! ├── @container-logs/    コンテナログ（supervisor が書く・CLI の logs が読む。ストアは触れない。#1543・SUP-7）
 //! ├── @supervisor-logs/   supervisor の構造化ログ（supervisor が書く。ストアは触れない。#2067・REPAIR-4）
+//! ├── @sock/              バックエンド plugin の socket（既定のルートのときだけ同じ場所になる。`plugin_backend` が作る。
+//! │                       ストアは触れない。[`PLUGIN_SOCKET_SUBDIR`]。PLUG-12）
 //! ├── @plugin-net/        plugin-net の socket（supervisor の `net_plugin_rpc` が作る。ストアは触れない。PLUG-12）
 //! ├── .cri/images/        イメージストア（plugin-cri の pull と CLI の `--image-root` の既定。ストアは触れない。
 //! │                       [`CRI_IMAGE_STORE_SUBDIR`]。OCI-7・#4776）
@@ -275,6 +277,11 @@ pub const LOCK_FILE_NAME: &str = "@lock";
 /// （`docs/design/image-root-default.md`）が同じ位置を指すための単一の出所。本ストアはこのディレクトリを作らず触れない。
 /// 先頭の `.` で `ContainerId` の状態ディレクトリと衝突しない。
 pub const CRI_IMAGE_STORE_SUBDIR: &str = ".cri/images";
+/// runtime directory からバックエンド plugin の socket の置き場への相対パス（PLUG-12）。
+///
+/// runtime directory は既定の状態ルートと同じ場所のため、`ContainerId` に使えない `@` で始めて一覧に混ぜない。
+/// ストアより先に作られうるので、[`FileStateStore::open`] の新規ストアの判定ではこの名前だけを無視する。
+pub(crate) const PLUGIN_SOCKET_SUBDIR: &str = "@sock";
 const REVISION_FILE: &str = "@revision";
 /// `@revision` の初期化途中の一時ファイル名の接頭辞（新規ストア判定で無視する）。
 const REVISION_INIT_PREFIX: &str = "@revision.init-";
@@ -606,7 +613,7 @@ impl FileStateStore {
         if created && let Some(parent) = root.parent() {
             sync_dir(parent)?;
         }
-        // 新規ストア（初期化途中の残骸 `@revision.init-*` 以外のエントリがない）だけ `@revision` を
+        // 新規ストア（初期化途中の残骸 `@revision.init-*` と plugin の socket の置き場以外のエントリがない）だけ `@revision` を
         // 初期化する。`@lock` を作る前に `@revision` を確定させるため、初期化の途中失敗で
         // `@lock` だけが残って「空でない・高水位マークなし」の永久 fail-closed になることはない。
         // `@revision` が後から失われた場合は採番履歴を確認できないため、`allocate_revision` が
@@ -617,7 +624,7 @@ impl FileStateStore {
             if !entry
                 .file_name()
                 .to_str()
-                .is_some_and(|n| n.starts_with(REVISION_INIT_PREFIX))
+                .is_some_and(|n| n.starts_with(REVISION_INIT_PREFIX) || n == PLUGIN_SOCKET_SUBDIR)
             {
                 fresh = false;
                 break;
@@ -5968,6 +5975,33 @@ mod tests {
         let _store = t.open();
         assert!(t.path().join("@revision").is_file());
         assert!(!t.path().join("@lock").exists());
+    }
+
+    /// OCI-5・PLUG-12・#5843: plugin の socket の置き場だけがあるルートは新規ストアとして初期化し、一覧に混ぜない。
+    #[test]
+    fn oci5_open_ignores_only_the_plugin_socket_dir() {
+        let t = TmpDir::new("plugsock");
+        fs::create_dir(t.path().join("@sock")).unwrap();
+        fs::write(t.path().join("@sock/oneshot-1-0.sock"), b"").unwrap();
+        let store = t.open();
+        assert_eq!(fs::read_to_string(t.path().join("@revision")).unwrap(), "0");
+        assert_eq!(create(&store, "a").revision(), StateRevision::INITIAL);
+        assert_eq!(store.list(&list_req(10)).unwrap().records().len(), 1);
+
+        // 名前が完全に一致しないものは、これまでどおり「新規でない」とみなす（採番履歴の喪失を隠さない）。
+        for other in [
+            "@sock2",
+            "@socks",
+            "@plugin-net",
+            "@lock",
+            "oneshot-1-0.sock",
+        ] {
+            let t = TmpDir::new("plugsockother");
+            fs::create_dir(t.path().join("@sock")).unwrap();
+            fs::create_dir(t.path().join(other)).unwrap();
+            let _store = t.open();
+            assert!(!t.path().join("@revision").exists(), "{other}");
+        }
     }
 
     /// OCI-5: 権限不備のレコードは破損として列挙・削除せず、list も get と同じくエラーを返す。

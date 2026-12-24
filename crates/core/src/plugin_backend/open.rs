@@ -38,6 +38,7 @@ use crate::plugin_discovery::{
     DiscoveryOptions, ScopedAllowlists, discover_default_with_options, write_path_warnings,
 };
 use crate::plugin_trust::{LoadedAllowlist, PluginTrustErrorKind};
+use crate::state_store::PLUGIN_SOCKET_SUBDIR;
 use crate::traits::{ErrorCode, TraitError};
 
 /// 入口が開くバックエンド（閉じた列挙。外部入力から plugin 名を組み立てない。将来 microvm）。
@@ -373,7 +374,10 @@ fn open_unrecorded(
     let target = verified.into_launch_target().map_err(|_| K::LaunchFailed)?;
     // socket パスの長さは往復のたびに、その回の名前で plugin の `call_once_inner` が bind の前に確かめる
     // （`sun_path` 超えは `FailedPrecondition` になり probe で `LaunchFailed`）。
-    let dir = RuntimeDir::from_env().map_err(|_| K::LaunchFailed)?;
+    // runtime directory の直下は既定の状態ルートでもあるため、socket は状態の一覧に混ざらない下位に置く（OCI-5）。
+    let dir = RuntimeDir::from_env()
+        .and_then(|d| d.ensure_subdir(PLUGIN_SOCKET_SUBDIR))
+        .map_err(|_| K::LaunchFailed)?;
     let spec = PluginLaunchSpec::new(target, options.launch_args.0, dir.path().to_path_buf())
         .map_err(|_| K::LaunchFailed)?;
     let mut peer_audit =

@@ -16,8 +16,14 @@
 //!
 //! 作業ディレクトリ: `--cwd <絶対パス>`。省略時は `config.json` の `process.cwd`（#2712）。
 //!
+//! ユーザー（#2712・SEC-5）: `--user <UID>[:<GID>]`。数値だけで、GID の省略は 0。`additionalGids` は引き継がない。
+//! 省略時は `process.user`。
+//! root 以外では、コマンドが `/dev/stdout` や `/proc/self/fd/1` をパスで開き直すと `EACCES` になる（`process.user` が root
+//! 以外のときも同じ）。標準入出力の pipe の所有者が CLI を起動した利用者（コンテナ内では root）のため。継承した fd への
+//! 読み書きは通る。直すのは #5869。
+//!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - 端末（tty。#5863）の割り当て・ユーザーの指定（#2712）は無い。
+//! - 端末（tty。#5863）の割り当て・ユーザーの名前での指定（#5864）は無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。担当は #2688）。
 //! - sink が書き始めた後に詰まった失敗通知と、置き場の上限を超えた通知は出し直さない（`UndeliveredNotices`。SEC-4）。
 //! - rootful の起動（`start` が `PERMISSION_DENIED`）は対象外。healthcheck の配線は #2441。非 Linux は plugin 経由（TASK-125）で、
@@ -31,7 +37,7 @@
 //! それぞれ同じパスを `EnvFile::read`（`create --env-file` と同じ検査）で読む。値を環境変数や一時ファイルで子へ渡さない。
 
 #[cfg(target_os = "linux")]
-pub(super) use linux::{run_exec, take_undelivered_notices};
+pub(super) use linux::{parse_uid_gid, run_exec, take_undelivered_notices};
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn run_exec(
@@ -63,7 +69,7 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use fandhe_container_core::audit_log::{AuditSink, AuditedRejection, UndeliveredNotices};
-    use fandhe_container_core::exec::{ChildExit, ExecCgroupName, ExecExit};
+    use fandhe_container_core::exec::{ChildExit, ExecCgroupName, ExecExit, ProcessIds};
     use fandhe_container_core::logging::{GuardedWrite, LateWriteGuard};
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::OCI_EXIT_INTERNAL;
@@ -164,9 +170,22 @@ mod linux {
         .map(|AuditedOutcome { outcome, .. }| outcome.exit)
     }
 
+    /// 数値の `UID` か `UID:GID` を解く（GID の省略は 0）。空・名前・符号・余分な `:`・`u32` を超える値は `None`。
+    /// `up` のイメージの `User` と共用する（同じ書き方を同じ値に解く。OCI-1・SEC-5）。
+    pub(in super::super) fn parse_uid_gid(user: &str) -> Option<(u32, u32)> {
+        // `u32::from_str` は先頭の `+` を受けるため、数字だけであることを先に確かめる。
+        let num = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| s.parse::<u32>().ok())?
+        };
+        let (uid, gid) = user.split_once(':').unwrap_or((user, "0"));
+        Some((num(uid)?, num(gid)?))
+    }
+
     /// 要求を構築する（`ExecRequest::new` がパスの形・argv・件数・長さ・NUL を検証する）。環境変数は `--env-file`（指定順）、
     /// `--env` の順に、上限を検証して足す（後勝ちなので `--env` が常に勝つ。`create` と同じ優先順）。
-    /// `--cwd` が無ければ `with_cwd` を呼ばない（`/` を渡すと `process.cwd` を上書きする）。
+    /// `--cwd` が無ければ `with_cwd` を呼ばない（`/` を渡すと `process.cwd` を上書きする）。`--user` も同じ。
     fn build_request(
         args: &ExecArgs,
         read: impl FnOnce(&[PathBuf]) -> Result<Vec<EnvFile>, TraitError>,
@@ -175,6 +194,15 @@ mod linux {
         let mut request = ExecRequest::new(args.path.as_str(), argv)?;
         if let Some(cwd) = &args.cwd {
             request = request.with_cwd(cwd)?;
+        }
+        if let Some(user) = &args.user {
+            let (uid, gid) = parse_uid_gid(user).ok_or_else(|| {
+                TraitError::new(
+                    ErrorCode::InvalidArgument,
+                    "the exec user must be a numeric UID or UID:GID",
+                )
+            })?;
+            request = request.with_user(ProcessIds { uid, gid });
         }
         read(&args.env_files)?
             .iter()
@@ -199,6 +227,7 @@ mod linux {
     ///   `OCI_EXIT_*`（1〜10）に写し、stderr に `{"code","message"}` の 1 行を出す。
     /// - `--cwd`・`process.cwd` の拒否も同じ: 規則に反する値・symlink・非ディレクトリは 2、不在は 3（コンテナの不在と同じ
     ///   コードで、message の段 `working_dir` で見分ける）。コマンドは起動しない。
+    /// - `--user` の拒否は 2（数値の `UID[:GID]` でない・コンテナの ID 写像の外）。コマンドは起動しない。
     /// - コマンド自身の終了コード 1〜10 は `OCI_EXIT_*` と重なり、**確実には見分けられない**。基盤側の失敗は stderr の
     ///   最後に構造化エラー行を出すが、コマンドの stderr も同じ所へ流れ、同じ形の行を書ける。コマンドの stderr が改行で
     ///   終わらなければ、エラー行はその行の続きに出る。

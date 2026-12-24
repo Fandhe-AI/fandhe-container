@@ -363,9 +363,9 @@ shim の `Kill(exec_id)` が受けるシグナルを SIGKILL だけから、許�
 
 ### spec の欄（env・cwd・user）の扱い
 
-helper も supervisor の exec も env・user の上書きを受けない。cwd は helper が `--cwd <絶対パス>` で受ける（省略時は config の `process.cwd`。#2712）。初版の受け入れは env が空・cwd が `/`・user が `None` に限り、それ以外は `UNIMPLEMENTED` で拒否する。黙って捨てない。受理した cwd の `/` は `--cwd /` で helper へ渡す（省くと `process.cwd` で動くため）。
+helper は env・user の上書きを受けない（supervisor の exec は `ExecRequest::with_env`・`with_user` で受けるが、helper に渡す口が無い。#2712）。cwd は helper が `--cwd <絶対パス>` で受ける（省略時は config の `process.cwd`。#2712）。初版の受け入れは env が空・cwd が `/`・user が `None` に限り、それ以外は `UNIMPLEMENTED` で拒否する。黙って捨てない。受理した cwd の `/` は `--cwd /` で helper へ渡す（省くと `process.cwd` で動くため）。
 
-- 帰結: containerd が生成する exec の spec（コンテナの `spec.Process` を写したもの）は、TaskService の段（stdio・`capabilities` 等）と合わせて拒否される。containerd の実機で通すには、stdio の FIFO の受け入れ（helper の `require_stdio_kinds` は FIFO を受ける）、spec の欄を `config.json` と照合して受ける拡張、supervisor の exec ごとの env・cwd・user の対応（#2712・#680 の系列）が別に要る。いずれも後続候補（未起票）
+- 帰結: containerd が生成する exec の spec（コンテナの `spec.Process` を写したもの）は、TaskService の段（stdio・`capabilities` 等）と合わせて拒否される。containerd の実機で通すには、stdio の FIFO の受け入れ（helper の `require_stdio_kinds` は FIFO を受ける）、spec の欄を `config.json` と照合して受ける拡張、helper が env・user を受ける口（#2712・#680 の系列）が別に要る。いずれも後続候補（未起票）
 - #4150 の実機前提試験は containerd ではなく shim の ttrpc を直接叩き（`crates/plugin-cri/tests/support/shim_wire.rs` の形）、最小の Process spec で行う
 - containerd の CRI が exec の spec をどう組むか、ExecSync の期限切れで SIGKILL を送るかは、一次情報（containerd の `internal/cri/server/container_execsync.go`）をこの設計では確認していない（未検証）。#3682 の節と同じ扱いで、実機確認で記録する
 
@@ -430,7 +430,7 @@ TaskService は期限を足さず、実装側が持つ（トレイトの契約�
   - `pid()` は #4148 の時点では `None`（#4316 で `Spawned` が届いた後は値を返す）。許可リスト外のシグナル・env・cwd・user は `UNIMPLEMENTED`（許可内のシグナルは #4282 で対応）
 - **#4149 の実装記録**: `registry_parts_in`（`registry_in` の本体）で、scoped root と同じパス・同じ `StateStore` から `ShimExecLauncher::production` を 1 つ作り、停止用の包み `StopHelpersOnDrop` を通して v2・v3 の両方へ `with_exec_launcher` で差す（同時数の枠と追跡一覧は shim で 1 つ）。停止時の kill は cri の bootstrap に注入口を足さず、`run_serve` の終わりに登録簿が drop されて包みの最後の参照が落ちたとき `shutdown_all` が走る形にした（Shutdown RPC でも socket 消失でも同じ）。採らない案: bootstrap への停止注入口（cri の公開 API が変わる）、`ShutdownSignal` の見張りスレッド（socket 消失の経路を拾えず常駐スレッドが増える）、プロセス全体の `OnceLock`（同一プロセスの複数登録簿で衝突）、`ShimExecLauncher` 本体への `Drop`（#4148 の契約「drop は止めない」を変える）。非 Linux は `EmptyTaskService` のまま。試験: `cri5_4149_registry_exec_reaches_launcher`・`repair5_4149_registry_drop_stops_exec_helpers`・`cri5_4149_non_linux_registry_stays_empty`・bin 経由の `cri5_4149_bin_exec_*`。残余（REPAIR-3）: サーバー停止の期限切れで接続スレッドが残る場合と shim の SIGKILL では `shutdown_all` が走らず、helper は exec の期限（最長 1 時間）まで残る（PDEATHSIG を使わない既存の残余と同じ）。コンテナの削除・停止で cgroup が回収されれば helper は終わる。
 - **#4150 実機前提試験**（実装済み。`crates/plugin-cri/tests/shim_v2_exec_real.rs`）: shim の ttrpc を直接叩き、最小の Process spec（env 空・cwd `/`・user なし・stdio なし）で exec し、CapEff・Seccomp・ns の inode・exec 子 cgroup の配置を具体値で init と照合する。実装の判断: (1) `harness = false`（exec は stdio が `/dev/null` で pid も返さないため、試験バイナリ自身が rootfs の `/probe` として init と exec のコマンドを兼ねる再入が要る）、(2) cgroup は「init の直下の `exec-*` 子 cgroup 1 要素」で照合する（init と同じ cgroup にはならない）、(3) 解放は rootfs 直下の合図ファイルによる自然終了（SIGKILL は消滅を確認できず Delete が拒否される）、(4) CI の `platform-ci`（ubuntu）に組み込み済み。残余: 実コンテナのホスト `/proc/<pid>/ns/*` の読み取りは ptrace の READ 権に依存し、CI での初回実行で確認する
-- **後続候補（未起票）**: stdio の FIFO の受け入れ、spec の欄を `config.json` と照合して受ける拡張と supervisor の exec ごとの env・cwd・user（#2712・#680 系列）、cri → supervisor の辺の機械照合（`dependency_direction.rs` の拡張）
+- **後続候補（未起票）**: stdio の FIFO の受け入れ、spec の欄を `config.json` と照合して受ける拡張と helper が env・user を受ける口（#2712・#680 系列）、cri → supervisor の辺の機械照合（`dependency_direction.rs` の拡張）
 
 ## 残り（REPAIR-3）
 

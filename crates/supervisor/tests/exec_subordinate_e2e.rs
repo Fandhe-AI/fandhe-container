@@ -49,6 +49,8 @@
 //!   ずれないよう、マスクを `CapabilitySet::oci_default()` から再計算して突き合わせる
 //! - シナリオ CWD（作業ディレクトリ。OCI-1・SUP-6・SEC-1・#2712）: 既定は `process.cwd`、`with_cwd` の指定が優先。root だけが
 //!   入れる cwd でも非 root の user で動く。消えた・symlink に差し替わった cwd は拒否する（中身は `scenario_cwd` の doc）
+//! - シナリオ USER（exec ごとの uid・gid。SUP-6・SEC-1・SEC-5・#2712）: `with_user` の指定が `process.user` より優先され、
+//!   補助グループと capability が指定した user のものになる。写像の外は拒否する（中身は `scenario_user` の doc）
 //! - シナリオ B（写像の外の拒否。fail-closed の対照）: 同じコンテナの bundle の `config.json` を、写像の外の uid へ書き換えて
 //!   （exec は呼び出しごとに bundle を読み直す）exec し、`InvalidArgument` で拒否されること・コマンドが起動していないこと
 //!   （出力ファイルが作られない）を照合する。照合後は config を元へ戻す
@@ -184,7 +186,7 @@ mod linux {
     use fandhe_container_core::audit_log::{AuditDelivery, AuditLayer, AuditRecord, AuditSink};
     use fandhe_container_core::cgroups::CgroupLimitPlan;
     use fandhe_container_core::exec::{
-        ChildExit, ExecExit, IsolationPrivilege, SupplementaryGroups,
+        ChildExit, ExecExit, IsolationPrivilege, ProcessIds, SupplementaryGroups,
     };
     use fandhe_container_core::launch_isolation::RecordedTarget;
     use fandhe_container_core::observability::OpRecorder;
@@ -220,6 +222,8 @@ mod linux {
     const CWD_ROOT_ONLY: &str = "/root-only";
     const CWD_REPLACED: &str = "/replaced";
     const CWD_MISSING: &str = "/missing";
+    /// シナリオ USER の観測値の出力先。
+    const STATUS_FILE_USER: &str = "exec-status-user";
     /// シナリオ OV の観測値の出力先と、lower にだけ置く目印（overlay の top を見ていれば読める）。
     const STATUS_FILE_OV: &str = "exec-status-ov";
     const OV_MARKER_FILE: &str = "ov-marker";
@@ -271,7 +275,7 @@ mod linux {
     /// 終了コード 1 で終わる（待ちが解けない場合に `cargo test --workspace` を止めない。REPAIR-5・#3485）。
     const DEFAULT_PATH_LIMIT: Duration = Duration::from_secs(120);
     /// 段の名前の固定一覧（注入の許可リストを兼ねる）。
-    const STAGES: [&str; 21] = [
+    const STAGES: [&str; 22] = [
         "preconditions",
         "scratch-and-bundle",
         "create",
@@ -281,6 +285,7 @@ mod linux {
         "record-readback",
         "exec-a",
         "exec-cwd",
+        "exec-user",
         "exec-b",
         "overmount",
         "exec-c",
@@ -1557,6 +1562,77 @@ mod linux {
         );
     }
 
+    /// シナリオ USER（SUP-6・SEC-1・SEC-5・#2712）: `process.user` が 1000:1000・`additionalGids` [3000, 2000] のコンテナへ、
+    /// `ExecRequest::with_user` で別の uid・gid を指定して exec する。
+    /// - 指定した uid・gid で動き、config の `additionalGids` を引き継がない（補助グループは空）
+    /// - 非 root は capability を持たない。root は launch と同じ許可集合だけを持つ
+    /// - 写像の外の uid・gid は拒否し、コマンドは起動しない
+    fn scenario_user(record: &StateRecord, pidfd: std::os::fd::BorrowedFd<'_>, hostdata: &Path) {
+        let status = hostdata.join(STATUS_FILE_USER);
+        let exec = |uid: u32, gid: u32| {
+            let request = ExecRequest::new("/probe", ["/probe", "--exec-probe", STATUS_FILE_USER])
+                .expect("exec request")
+                .with_user(ProcessIds { uid, gid });
+            let sink = MemSink(std::sync::Mutex::new(Vec::new()));
+            wait_single_thread();
+            run_command_with_pidfd(record, pidfd, &request, timeout(), &sink)
+        };
+        // 前提の検査（`NEED_UIDS`・`NEED_GIDS`）が保証する範囲の中で、config の 1000・2000・3000 と別の値。
+        for (uid, gid, caps) in [
+            (999, 0, NO_CAPS),
+            (999, 2999, NO_CAPS),
+            (0, 0, OCI_DEFAULT_BOUNDING),
+        ] {
+            let outcome = exec(uid, gid).unwrap_or_else(|r| {
+                panic!("exec failed: {:?} {}", r.error.code(), r.error.message())
+            });
+            assert_eq!(
+                outcome.outcome.exit,
+                ExecExit::Command(ChildExit::Exited(0))
+            );
+            let text = std::fs::read_to_string(&status).expect("exec status");
+            for (key, id) in [("Uid:", uid), ("Gid:", gid)] {
+                let want = format!("{id},{id},{id},{id}");
+                assert_eq!(status_value(&text, key), want, "{text:?}");
+            }
+            assert_eq!(status_value(&text, "Groups:"), "", "{text:?}");
+            for (key, want) in [
+                ("CapPrm:", caps),
+                ("CapEff:", caps),
+                ("CapBnd:", OCI_DEFAULT_BOUNDING),
+                ("CapInh:", NO_CAPS),
+                ("CapAmb:", NO_CAPS),
+                ("NoNewPrivs:", "1"),
+                ("Seccomp:", "2"),
+            ] {
+                assert_eq!(status_value(&text, key), want, "{key} in {text:?}");
+            }
+            std::fs::remove_file(&status).expect("remove the exec status");
+        }
+        println!(
+            "exec_subordinate_e2e: scenario=exec-user-requested uid and gid override process.user groups=none root keeps CapEff=00000000a80425fb"
+        );
+
+        for (uid, gid) in [(u32::MAX, 0), (0, u32::MAX)] {
+            let refused = match exec(uid, gid) {
+                Ok(o) => panic!("{uid}:{gid} must be refused, got {o:?}"),
+                Err(r) => r,
+            };
+            assert_eq!(refused.error.code(), ErrorCode::InvalidArgument);
+            assert_eq!(
+                refused.error.message(),
+                "exec stage validate: the requested exec user is not mapped in the container user namespace (SEC-5)"
+            );
+            assert!(
+                !status.exists(),
+                "the command must not start as {uid}:{gid}"
+            );
+        }
+        println!(
+            "exec_subordinate_e2e: scenario=exec-user-requested-outside-mapping-refused code=InvalidArgument command_started=false"
+        );
+    }
+
     fn scenarios(
         store: &FileStateStore,
         recorder: &OpRecorder,
@@ -1666,6 +1742,9 @@ mod linux {
 
             begin("exec-cwd");
             scenario_cwd(&record, pidfd, hostdata, config_path, config_a);
+
+            begin("exec-user");
+            scenario_user(&record, pidfd, hostdata);
 
             begin("exec-b");
             // シナリオ B: 写像の外の uid は exec が拒否し、コマンドは起動しない。uid の範囲の合計 + 1 は写像の外。

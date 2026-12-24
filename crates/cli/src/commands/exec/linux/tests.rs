@@ -605,6 +605,53 @@ fn oci1_sup6_2712_build_request_passes_cwd() {
     }
 }
 
+/// SUP-6・SEC-5・CLI-1・#2712: `--user` は数値の uid・gid として要求へ渡り（GID の省略は 0）、省略時は指定なし（`process.user` で
+/// 動く）。形に合わない値は `--env-file` を読む前に InvalidArgument。
+#[test]
+fn sup6_sec5_2712_build_request_passes_user() {
+    let build = |user: &str| {
+        let argv = ["--user", user, "c1", "/bin/true"];
+        super::super::super::args::parse_exec(argv.map(Into::into).into()).expect("parse")
+    };
+    let plain = || ExecRequest::new("/bin/true", ["/bin/true"]).expect("request");
+    let mut omitted = build("0");
+    omitted.user = None;
+    let got = build_request(&omitted, read_env_files_inline).expect("default");
+    assert!(got == plain(), "{got:?}");
+    for (user, uid, gid) in [
+        ("0", 0, 0),
+        ("1000", 1000, 0),
+        ("1000:2000", 1000, 2000),
+        ("4294967295:0", u32::MAX, 0),
+    ] {
+        let got = build_request(&build(user), read_env_files_inline).expect(user);
+        let want = plain().with_user(ProcessIds { uid, gid });
+        assert!(got == want, "{user}: {got:?}");
+    }
+    for bad in [
+        "",
+        ":",
+        "1000:",
+        ":1000",
+        "1:2:3",
+        "nobody",
+        "0:root",
+        "+1",
+        "-1",
+        " 1",
+        "0x1",
+        "4294967296",
+        "0:4294967296",
+    ] {
+        let e = build_request(&build(bad), |_| panic!("must not read")).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::InvalidArgument, "{bad:?}");
+        assert_eq!(
+            e.message(),
+            "the exec user must be a numeric UID or UID:GID"
+        );
+    }
+}
+
 /// SEC-1・SUP-12・#4639: `--env-file` は指定順、`--env` は引数の位置に関わらず最後に重なる（後勝ち）。不正な行は行番号だけを出し、
 /// 内容を出さない。
 #[test]

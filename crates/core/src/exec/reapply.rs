@@ -72,7 +72,8 @@
 //!   namespace より先に user namespace へ参加する（`exec/setns.rs`）。参加で参加先の全 capability を得るため、
 //!   参加後の処理は launch と同じ関数・同じ順序「補助グループ → gid・uid → capability 削減（bounding set・ambient・
 //!   permitted/effective/inheritable）→ `NO_NEW_PRIVS` → Landlock → seccomp」で省かない（SEC-5）。gid・uid は
-//!   `process.user`（`config.json`。uid・gid は対象の写像の内側に限る。#2770）の値へ補助グループ → `setresgid` →
+//!   `process.user`（`config.json`。uid・gid は対象の写像の内側に限る。#2770）か、exec 要求ごとの指定（同じ照合を通り、
+//!   補助グループは空。#2712）の値へ補助グループ → `setresgid` →
 //!   `setresuid` の順で揃えて読み戻す。非 root の uid で `execve` すると ambient が空のため permitted・effective も
 //!   空になり（launch の非 root と同じ。Docker と同等）、エントリポイントの解決も対象 user の権限で行われる。
 //!   非特権ユーザーが自分で作ったコンテナへの exec では名前空間内の
@@ -613,7 +614,8 @@ pub(super) struct ExecReadyParts {
 /// ディレクトリであることの検査と監査にだけ使う（`/` の照合の基準は `launch` の記録）。`config` は
 /// `process.user` の解釈に使う。`target` は
 /// `join_namespaces` へ渡すのと同じ対象で、その mount namespace の識別子をここで記録する（参加後に別の対象へ
-/// 適用させない）。`rlimits` は launch 時に `state.json` へ記録した全 16 種（`StateRecord::rlimits`）で、
+/// 適用させない）。`requested_user` はこの exec だけの uid・gid（`None` は `process.user`。扱いは `exec_user_from_config`。
+/// #2712）。`rlimits` は launch 時に `state.json` へ記録した全 16 種（`StateRecord::rlimits`）で、
 /// launch と同じ値を exec プロセスへ載せる。全 16 種そろっていなければ `FailedPrecondition`（段 `Rlimits`）で拒否する。
 /// **準備の最後に、呼び出しプロセスの補助グループを空にする**（不可逆。参加の前に消去するため。#1457）。消去
 /// できず、user namespace の `setgroups` = `deny` も確認できなければ `PermissionDenied`（段 `CapabilityDrop`）で、
@@ -648,6 +650,7 @@ pub fn prepare_exec_restrictions(
     rootfs: &RootfsDir,
     rlimits: &Rlimits,
     launch: &LaunchIsolationRecord,
+    requested_user: Option<ProcessIds>,
 ) -> Result<ExecRestrictions, ExecError> {
     // 証跡は型で呼び出し元を絞るためだけに要求する（値は使わない）。
     let _ = worker;
@@ -668,14 +671,14 @@ pub fn prepare_exec_restrictions(
         target_pid_ns,
         expected_cgroup: target.expected_cgroup_path().to_owned(),
     };
-    // 別の user namespace へ参加するときだけ、参加後に揃える uid・gid と補助グループ（`process.user`）を決める。
+    // 別の user namespace へ参加するときだけ、参加後に揃える uid・gid と補助グループ（`requested_user` か `process.user`）を決める。
     // 対象の user namespace の実際の写像（`uid_map`・`gid_map`・`setgroups`）と副作用の前に照合し、写像の外・
     // `setgroups` が `deny` の追加グループは補助グループの消去（不可逆）より前に拒否する（SEC-5・CORE-6・#2770）。
     let maps = match relation {
         UserNsRelation::Shared { .. } => None,
         UserNsRelation::Distinct { .. } => Some(target.user_id_maps()?),
     };
-    let user = exec_user_from_config(config, &relation, maps.as_ref())?;
+    let user = exec_user_from_config(config, requested_user, &relation, maps.as_ref())?;
     let working_dir = working_dir_from_config(config)?;
     // 旧記録（識別子なし）の拒否は、不可逆な補助グループの消去より前に行う（#3201）。
     let mounts = recorded_mounts_for_exec(launch)?;
@@ -745,9 +748,7 @@ const OWN_STATUS_READ_LIMIT: u64 = 64 * 1024;
 
 /// exec が参加後に適用する資格情報（uid・gid と補助グループ。SUP-6・SEC-5・CORE-6・#2770）。
 ///
-/// `config.json` の `process.user` を対象 user namespace の写像と照合した結果。将来 exec 要求ごとの user の上書き
-/// （CLI の `--user`・CRI の Exec。#2712・#680）を足すときは、同じ照合を通した値をここへ渡す拡張点になる
-/// （上書き自体は未実装）。
+/// exec 要求ごとの指定（#2712）か `config.json` の `process.user` を、対象 user namespace の写像と照合した結果。
 #[derive(Debug, PartialEq, Eq)]
 struct ExecUser {
     /// 参加後に揃える uid・gid。同じ user namespace（`Shared`）では `None`（呼び出し側の値を引き継ぐ）。
@@ -756,9 +757,13 @@ struct ExecUser {
     groups: NormalizedGroups,
 }
 
-/// `config.json` の `process.user` から、参加後に適用する資格情報を導く（SUP-6・SEC-5・CORE-6・TASK-163.h2・
-/// #1462・#2770。副作用なしの純関数）。
+/// `requested`（exec 要求ごとの指定）か `config.json` の `process.user` から、参加後に適用する資格情報を導く
+/// （SUP-6・SEC-5・CORE-6・TASK-163.h2・#1462・#2770・#2712。副作用なしの純関数）。
 ///
+/// - `requested` があれば uid・gid はその値で、補助グループの指定は空にする（`additionalGids` の無い `process.user` と
+///   同じ扱い。`setgroups` が `deny` の写像では消去できず、起動者のものが残って結果に記録される）。`additionalGids` は `process.user` に付けた
+///   権限で、別の user へ引き継ぐと指定していないグループの権限を渡すため。`process.user` の値は照合しない
+///   （使わない値を理由に拒否しない）。写像の照合と `Shared` の扱いは `process.user` と同じ
 /// - `Distinct`（別の user namespace。既定の rootless。本番はこちらだけ）: uid・gid・`additionalGids` を対象の
 ///   写像（`maps`）と照合する。写像の外は `InvalidArgument`、`additionalGids` が非空で `setgroups` が `deny`
 ///   （単一 ID 写像）なら `FailedPrecondition`（黙って落とさない）。通れば ids と正規化した補助グループを返す
@@ -770,6 +775,7 @@ struct ExecUser {
 /// 要求の誤りとして `InvalidArgument` にする（#2770）。
 fn exec_user_from_config(
     config: &OciConfig,
+    requested: Option<ProcessIds>,
     relation: &UserNsRelation,
     maps: Option<&TargetIdMaps>,
 ) -> Result<ExecUser, ExecError> {
@@ -782,8 +788,22 @@ fn exec_user_from_config(
         )
     })?;
     let user = process.user();
-    let (uid, gid) = (user.uid(), user.gid());
-    let additional = user.additional_gids();
+    let (ids, additional, unmapped) = match requested {
+        Some(ids) => (
+            ids,
+            &[][..],
+            "the requested exec user is not mapped in the container user namespace (SEC-5)",
+        ),
+        None => (
+            ProcessIds {
+                uid: user.uid(),
+                gid: user.gid(),
+            },
+            user.additional_gids(),
+            "process.user is not mapped in the container user namespace (SEC-5)",
+        ),
+    };
+    let ProcessIds { uid, gid } = ids;
     let maps = match (relation, maps) {
         (UserNsRelation::Distinct { .. }, Some(maps)) => maps,
         (UserNsRelation::Distinct { .. }, None) => {
@@ -798,7 +818,7 @@ fn exec_user_from_config(
                 return Err(ExecError::new(
                     ErrorCode::Unimplemented,
                     stage,
-                    "process.user other than root is not supported",
+                    "an exec user other than root is not supported in a shared user namespace",
                 ));
             }
             return Ok(ExecUser {
@@ -808,11 +828,7 @@ fn exec_user_from_config(
         }
     };
     if maps.uid.host_id_of(uid).is_none() || maps.gid.host_id_of(gid).is_none() {
-        return Err(ExecError::new(
-            ErrorCode::InvalidArgument,
-            stage,
-            "process.user is not mapped in the container user namespace (SEC-5)",
-        ));
+        return Err(ExecError::new(ErrorCode::InvalidArgument, stage, unmapped));
     }
     if additional.iter().any(|g| maps.gid.host_id_of(*g).is_none()) {
         return Err(ExecError::new(
@@ -829,7 +845,7 @@ fn exec_user_from_config(
         ));
     }
     Ok(ExecUser {
-        ids: Some(ProcessIds { uid, gid }),
+        ids: Some(ids),
         groups: NormalizedGroups::new(additional)?,
     })
 }
@@ -850,7 +866,7 @@ pub fn exec_user_check_for_test(
         UserNsRelation::Shared { .. } => None,
         UserNsRelation::Distinct { .. } => Some(target.user_id_maps()?),
     };
-    let user = exec_user_from_config(config, &relation, maps.as_ref())?;
+    let user = exec_user_from_config(config, None, &relation, maps.as_ref())?;
     Ok(user
         .ids
         .map(|ids| (ids.uid, ids.gid, user.groups.as_slice().to_vec())))
@@ -2309,8 +2325,13 @@ mod tests {
     /// `Unimplemented`。`process` の無い config は `InvalidArgument`。
     #[test]
     fn sup6_sec5_exec_user_shared_accepts_only_root() {
-        let ok = exec_user_from_config(&config_with_user(r#"{"uid":0,"gid":0}"#), &shared(), None)
-            .expect("root");
+        let ok = exec_user_from_config(
+            &config_with_user(r#"{"uid":0,"gid":0}"#),
+            None,
+            &shared(),
+            None,
+        )
+        .expect("root");
         assert_eq!(
             ok,
             ExecUser {
@@ -2323,16 +2344,20 @@ mod tests {
             r#"{"uid":0,"gid":100}"#,
             r#"{"uid":0,"gid":0,"additionalGids":[5]}"#,
         ] {
-            let e = exec_user_from_config(&config_with_user(user), &shared(), None).unwrap_err();
+            let e =
+                exec_user_from_config(&config_with_user(user), None, &shared(), None).unwrap_err();
             assert_eq!(
                 (e.code, e.stage),
                 (ErrorCode::Unimplemented, IsolationStage::Validate),
                 "{user}"
             );
-            assert_eq!(e.message, "process.user other than root is not supported");
+            assert_eq!(
+                e.message,
+                "an exec user other than root is not supported in a shared user namespace"
+            );
             assert_eq!(e.violation, None);
         }
-        let e = exec_user_from_config(&config(false, "[]"), &shared(), None).unwrap_err();
+        let e = exec_user_from_config(&config(false, "[]"), None, &shared(), None).unwrap_err();
         assert_eq!(
             (e.code, e.stage),
             (ErrorCode::InvalidArgument, IsolationStage::Validate)
@@ -2346,6 +2371,7 @@ mod tests {
         let maps = range_maps("allow\n");
         let u = exec_user_from_config(
             &config_with_user(r#"{"uid":1000,"gid":1000,"additionalGids":[3000,2000,3000]}"#),
+            None,
             &distinct(),
             Some(&maps),
         )
@@ -2360,6 +2386,7 @@ mod tests {
         assert_eq!(u.groups.as_slice(), &[2000, 3000]);
         let edge = exec_user_from_config(
             &config_with_user(r#"{"uid":65535,"gid":0,"additionalGids":[0,65535]}"#),
+            None,
             &distinct(),
             Some(&maps),
         )
@@ -2368,6 +2395,7 @@ mod tests {
         assert_eq!(edge.groups.as_slice(), &[0, 65535]);
         let root = exec_user_from_config(
             &config_with_user(r#"{"uid":0,"gid":0}"#),
+            None,
             &distinct(),
             Some(&maps),
         )
@@ -2395,7 +2423,7 @@ mod tests {
                 "process.user.additionalGids is not mapped in the container user namespace (SEC-5)",
             ),
         ] {
-            let e = exec_user_from_config(&config_with_user(user), &distinct(), Some(&maps))
+            let e = exec_user_from_config(&config_with_user(user), None, &distinct(), Some(&maps))
                 .unwrap_err();
             assert_eq!(
                 (e.code, e.stage),
@@ -2408,6 +2436,7 @@ mod tests {
         let denied = range_maps("deny\n");
         let e = exec_user_from_config(
             &config_with_user(r#"{"uid":1000,"gid":1000,"additionalGids":[5]}"#),
+            None,
             &distinct(),
             Some(&denied),
         )
@@ -2423,6 +2452,7 @@ mod tests {
         // 追加グループが空なら `deny` でも通る（補助グループは消去のまま。`KeptSetgroupsDenied` に逃がす指定ではない）。
         let ok = exec_user_from_config(
             &config_with_user(r#"{"uid":1000,"gid":1000}"#),
+            None,
             &distinct(),
             Some(&denied),
         )
@@ -2432,15 +2462,63 @@ mod tests {
         let single = TargetIdMaps::parse("0 1000 1\n", "0 1000 1\n", "deny\n").unwrap();
         let e = exec_user_from_config(
             &config_with_user(r#"{"uid":1000,"gid":1000}"#),
+            None,
             &distinct(),
             Some(&single),
         )
         .unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidArgument);
         // 写像が無い `Distinct` は内部エラー（fail-closed）。
-        let e = exec_user_from_config(&config_with_user(r#"{"uid":0,"gid":0}"#), &distinct(), None)
-            .unwrap_err();
+        let e = exec_user_from_config(
+            &config_with_user(r#"{"uid":0,"gid":0}"#),
+            None,
+            &distinct(),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(e.code, ErrorCode::Internal);
+    }
+
+    /// SUP-6・SEC-5・CORE-6・#2712: exec ごとの指定は `process.user` より優先し、config の `additionalGids` を引き継がない。
+    /// 写像の外の config でも、指定が内側なら通る。指定が写像の外（`u32::MAX` を含む）なら `InvalidArgument`。
+    /// 同じ user namespace では root の指定だけを受ける。
+    #[test]
+    fn sup6_sec5_2712_requested_user_overrides_config_and_drops_groups() {
+        let config = config_with_user(r#"{"uid":1000,"gid":1000,"additionalGids":[2000]}"#);
+        let outside = config_with_user(r#"{"uid":65536,"gid":65536,"additionalGids":[65536]}"#);
+        // `deny` でも通るのは、config の `additionalGids` を捨てているから。
+        let maps = range_maps("deny\n");
+        for config in [&config, &outside] {
+            for (uid, gid) in [(0, 0), (1234, 0), (65535, 65535)] {
+                let ids = ProcessIds { uid, gid };
+                let user = exec_user_from_config(config, Some(ids), &distinct(), Some(&maps));
+                assert_eq!(
+                    user.expect("mapped"),
+                    ExecUser {
+                        ids: Some(ids),
+                        groups: NormalizedGroups::empty()
+                    }
+                );
+            }
+        }
+        for (uid, gid) in [(65536, 0), (0, 65536), (u32::MAX, 0), (0, u32::MAX)] {
+            let ids = Some(ProcessIds { uid, gid });
+            let e = exec_user_from_config(&config, ids, &distinct(), Some(&maps)).unwrap_err();
+            assert_eq!(
+                (e.code, e.stage, e.message),
+                (
+                    ErrorCode::InvalidArgument,
+                    IsolationStage::Validate,
+                    "the requested exec user is not mapped in the container user namespace (SEC-5)"
+                        .to_owned()
+                ),
+                "{uid}:{gid}"
+            );
+        }
+        let in_shared =
+            |uid| exec_user_from_config(&config, Some(ProcessIds { uid, gid: 0 }), &shared(), None);
+        assert_eq!(in_shared(0).expect("root").ids, None);
+        assert_eq!(in_shared(1000).unwrap_err().code, ErrorCode::Unimplemented);
     }
 
     /// SUP-6・SEC-5・#2770: 参加前の消去の結果が `Cleared`、参加後が `Applied` なら `Applied` を報告する。

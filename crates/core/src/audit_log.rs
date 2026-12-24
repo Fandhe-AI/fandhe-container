@@ -480,13 +480,13 @@ pub enum AuditEvent {
         /// 拒否理由トークン（静的トークン。[`AuditReason`] 参照）。
         reason: AuditReason,
     },
-    /// plugin-cri の gRPC サーバーが接続元を拒否した記録（SEC-4・PLUG-12・#2484）。
+    /// plugin 境界で相手を拒否した記録（接続元の拒否と、plugin の応答の拒否。SEC-4・PLUG-12・#2484）。
     ///
     /// socket のパス（`plugin-backend-wiring.md` 4.7）と閉じた語彙の理由トークンを持ち、接続元の
-    /// uid・pid の値とコンテナ ID は持たない（拒否は特定のコンテナに属さない。REPAIR-2）。
+    /// uid・pid の値と plugin が返した値は持たない（REPAIR-2）。
     /// 構築は [`PluginPeerRejection::audit_event`] で行う。
     PluginPeer {
-        /// 受付に使った socket のパス。
+        /// 受付に使った socket のパス（応答の拒否では socket の置き場）。
         path: AuditPath,
         /// 拒否理由トークン（[`PluginPeerRejection::as_str`]）。
         reason: AuditReason,
@@ -826,9 +826,9 @@ impl ControlPeerRejection {
     }
 }
 
-/// plugin の gRPC サーバーが接続元を拒否した理由（SEC-4・PLUG-12・#2484）。固定語彙で、入力値を載せない。
+/// plugin 境界で相手を拒否した理由（SEC-4・PLUG-12・#2484）。固定語彙で、入力値を載せない。
 ///
-/// plugin crate の `PeerAuthRejectReason` に対応する。core は plugin crate に依存しないため、
+/// `ResponseViolation` のほかは plugin crate の `PeerAuthRejectReason` に対応する。core は plugin crate に依存しないため、
 /// 写像は plugin-cri 側で行い、将来 plugin 側に足される値は `Unknown` に落とす。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -843,6 +843,8 @@ pub enum PluginPeerRejection {
     PeerPidUnavailable,
     /// 上記以外（呼び出し側が知らない理由。落とさず記録するための受け皿）。
     Unknown,
+    /// plugin の応答が壊れているか、要求した対象と違う（別のコンテナ・置き場の外を指すものを含む。SEC-1）。
+    ResponseViolation,
 }
 
 impl PluginPeerRejection {
@@ -854,10 +856,11 @@ impl PluginPeerRejection {
             Self::PeerPidMismatch => "plugin_peer_pid_mismatch",
             Self::PeerPidUnavailable => "plugin_peer_pid_unavailable",
             Self::Unknown => "plugin_peer_unknown",
+            Self::ResponseViolation => "plugin_peer_response_violation",
         }
     }
 
-    /// 受け付けた socket のパスから監査イベントを返す。
+    /// socket のパスから監査イベントを返す。
     pub fn audit_event(self, path: &Path) -> AuditEvent {
         AuditEvent::PluginPeer {
             path: AuditPath::new(path),
@@ -1372,7 +1375,7 @@ mod tests {
         assert!(r.syscall().is_none());
     }
 
-    /// SEC-4・PLUG-12・#2484: plugin_peer の理由トークン 5 種・層トークン・パスと理由のアクセサ。
+    /// SEC-4・PLUG-12・#2484: plugin_peer の理由トークン 6 種・層トークン・パスと理由のアクセサ。
     #[test]
     fn sec4_2484_plugin_peer_tokens_and_accessors() {
         assert_eq!(AuditLayer::PluginPeer.as_str(), "plugin_peer");
@@ -1394,6 +1397,10 @@ mod tests {
                 "plugin_peer_pid_unavailable",
             ),
             (PluginPeerRejection::Unknown, "plugin_peer_unknown"),
+            (
+                PluginPeerRejection::ResponseViolation,
+                "plugin_peer_response_violation",
+            ),
         ];
         for (rejection, token) in tokens {
             assert_eq!(rejection.as_str(), token);

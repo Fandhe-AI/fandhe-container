@@ -288,7 +288,8 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
 
   - 前提: 失敗の後の detach は、同じコンテナ ID の接続を誰のものか区別せずに外す。安全なのは、呼び出し側が起動権（`claim_start`）を握り、そのコンテナが動いていない間だけ。start への結線はこの順序を守る。
   - 残り: detach の `NOT_FOUND` は確定記録が無いことだけを示す。意図記録と pin・veth が残ったときは、次の attach が `ALREADY_EXISTS` で断られ、上の手動回収になる。そのため、期限切れや、`INTERNAL` の後のやり直しの `ALREADY_EXISTS` で返ったときも、残りがありうる。
-  - 未実装（REPAIR-3）: 照合の不一致は参加の前に拒否するが、監査ログには残さない（SEC-4）。割り当てられたアドレスとゲートウェイが subnet に合うかは見ない。どちらも start への結線（#3074）で決める。
+  - 監査（SEC-4）: 照合の不一致と壊れた応答は、参加の前に拒否し、peer 認証の拒否と同じ中継（`PeerAuditTarget`）で `@audit.log` へ 1 件ずつ記録する。層は `plugin_peer`、理由は `plugin_peer_response_violation`。載せるのは socket の置き場と要求したコンテナ ID だけで（create_network はコンテナ ID なし）、plugin が返した値は載せない。切断・期限切れ・plugin が返したエラーは応答の拒否ではないので記録しない。記録の失敗は結果を変えず、`plugin_peer_audit` の失敗として数える。
+  - 未実装（REPAIR-3）: 割り当てられたアドレスとゲートウェイが subnet に合うかは見ない。start への結線（#3074）で決める。
 
 ### D13 rootful のユーザー定義ネットワークの実行主体
 
@@ -364,7 +365,7 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 | `network rm` の排他ロック待ち（#3550） | 5 秒（保持中の create が超えれば `TIMEOUT`、`network store lock timed out`。構造化エラーで fail-closed） |
 | `network rm` の排他ロック保持中の走査（#3550） | 10 秒（走査が 5 秒を超えると、並行する create の 2 回目の照合・`network create` が `TIMEOUT` になりうる。有界で再試行で解消） |
 | DNS の ack | 2 秒 |
-| plugin の RPC | 1 往復は既存の `OneShotTimeout`（既定・最大とも 10 秒）。plugin の終了と回収の待ちは別にかかる。attach は失敗後の detach とやり直しで最大 4 往復（約 70 秒）になり、start の `result_deadline`（56.9 秒）を超えうる。start への結線（#3074）で、全体の期限を渡すか上限を見直す |
+| plugin の RPC | 1 往復は既存の `OneShotTimeout`（既定・最大とも 10 秒）。plugin の終了と回収の待ちは別にかかる。attach は失敗後の detach とやり直しで最大 4 往復（約 70 秒）になり、応答を拒否したときは監査の記録の待ち（1 件につき最大 `RECORD_WAIT_LIMIT`。11.45 秒）も加わるので、start の `result_deadline`（56.9 秒）を超えうる。start への結線（#3074）で、全体の期限を渡すか上限を見直す |
 | host / none の照合 | 既存の `MAX_PASSES` で有界（fd 方式〔D8。#3206〕では、子の ACK 待ちが 60 秒、C の受信が launch の単一期限の残り） |
 | supervisor の手順 3〜7 | 既存の `result_deadline` |
 

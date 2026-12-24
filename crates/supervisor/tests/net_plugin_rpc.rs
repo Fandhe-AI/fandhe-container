@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
-use fandhe_container_core::observability::OpRecorder;
+use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::plugin_backend::PeerAuditTarget;
 use fandhe_container_core::plugin_trust::{
     HashVerifiedPluginFile, TrustedOwners, verify_plugin_dir,
@@ -155,6 +155,12 @@ impl Fixture {
     fn requests(&self) -> String {
         let log = fs::read_to_string(self.log()).expect("read log");
         log.lines().collect::<Vec<_>>().join(" ")
+    }
+
+    /// 監査へ送ろうとした拒否の件数。client は記録先なし（`Unavailable`）なので、すべて失敗に数えられる。
+    fn audited(&self) -> u64 {
+        let name = OpName::new("plugin_peer_audit").expect("name");
+        self.recorder.snapshot_op(&name).map_or(0, |s| s.failure())
     }
 
     /// 記録された plugin-net の操作を (名前, 成功, 失敗) で返す。
@@ -353,11 +359,11 @@ fn net1_3074_create_attach_detach_round_trip() {
 }
 
 /// SEC-1: 応答の network・container・netns 名・pin のパスの末尾と置き場・固定アドレスのどれか 1 つでも要求と違えば、
-/// 1 回切り離し、やり直さずに失敗する。
+/// 1 回切り離し、やり直さずに失敗する。拒否は 1 件ずつ監査へ送る（SEC-4。届いた行は `net_plugin_rpc_audit` が見る）。
 #[test]
 fn sec1_3074_attach_response_for_another_container_is_rejected() {
     let f = Fixture::new("match");
-    for word in [
+    let words = [
         "network",
         "container",
         "netns",
@@ -365,10 +371,12 @@ fn sec1_3074_attach_response_for_another_container_is_rejected() {
         "root",
         "address",
         "pong",
-    ] {
+    ];
+    for (audited, word) in (1..).zip(words) {
         let got = f.attach(&format!("{word} ok"));
         assert_eq!(got, Err(NetPluginRpcError::ProtocolViolation), "{word}");
         assert_eq!(f.requests(), "attach detach", "{word}");
+        assert_eq!(f.audited(), audited, "{word}");
     }
 }
 
@@ -398,6 +406,8 @@ fn repair5_3074_unknown_attach_result_is_detached_once() {
         assert_eq!(got, Err(NetPluginRpcError::Rejected(code)));
         assert_eq!(f.requests(), "attach detach");
     }
+    // 応答の拒否ではないので、監査へは送らない。
+    assert_eq!(f.audited(), 0);
 }
 
 /// NET-1: `ALREADY_EXISTS`・`INTERNAL` は切り離してから 1 回だけやり直す。切り離しの `NOT_FOUND` は成功と同じに扱う。
@@ -506,6 +516,7 @@ fn sec1_3074_create_and_detach_responses_are_checked() {
         Err(NetPluginRpcError::Rejected(ErrorCode::NotFound))
     );
     assert_eq!(f.requests(), "create detach detach");
+    assert_eq!(f.audited(), 2);
 }
 
 /// PLUG-12・ERR-2: socket のパスが `sun_path` に収まらない状態ルートは、plugin を起動する前に専用の文言で断る。

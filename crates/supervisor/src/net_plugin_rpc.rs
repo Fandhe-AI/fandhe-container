@@ -9,8 +9,8 @@
 //! - 長さ: `sun_path` に収まらない状態ルートは [`NetPluginClient::new`] が断る。Linux は 52 バイトまで（既定の
 //!   `/run/fandhe-container` は 21 バイトで、socket のパスは約 70 バイト）
 //! - 期限: 1 往復は `OneShotTimeout`（既定 10 秒）。別に plugin の終了・回収の待ちがかかる
-//! - 未実装（REPAIR-3・#3074）: start からの呼び出し・権限の受け渡し・全体の期限、`delete_network`・孤児の回収、照合の
-//!   不一致の監査（SEC-4。いまは操作の失敗として記録するだけ）
+//! - 監査（SEC-4）: 壊れた応答と、要求した対象と違う応答は、peer 認証の拒否と同じ中継へ 1 件ずつ記録する
+//! - 未実装（REPAIR-3・#3074）: start からの呼び出し・権限の受け渡し・全体の期限、`delete_network`・孤児の回収
 //!
 //! 接続の失敗の扱いは docs/design/network-wiring.md D12。
 
@@ -146,6 +146,7 @@ pub struct NetPluginAttachment {
 #[derive(Debug)]
 pub struct NetPluginClient {
     spec: PluginLaunchSpec,
+    socket_dir: PathBuf,
     netns_root: PathBuf,
     timeout: OneShotTimeout,
     audit: PeerAuditTarget,
@@ -155,7 +156,7 @@ pub struct NetPluginClient {
 impl NetPluginClient {
     /// 検証済みの plugin-net（`net_plugin_launch::verify_net_plugin`）と状態ルートから作る。plugin は起動しない。
     ///
-    /// - `audit`: peer 認証の拒否の記録先（SEC-4）。中継は単一スレッドのうちに作る
+    /// - `audit`: peer 認証と応答の拒否の記録先（SEC-4）。中継は単一スレッドのうちに作る
     /// - `recorder`: 操作ごとの成否と所要時間（REPAIR-4）
     pub fn new(
         plugin: HashVerifiedPluginFile,
@@ -205,6 +206,7 @@ impl NetPluginClient {
             .map_err(|_| E::LaunchFailed)?;
         Ok(Self {
             spec,
+            socket_dir: dir.path().to_path_buf(),
             netns_root: netns_dir(root),
             timeout,
             audit,
@@ -226,6 +228,7 @@ impl NetPluginClient {
         };
         self.call(
             "net_plugin_create_network",
+            None,
             NetworkRequest::CreateNetwork(body.clone()),
             |r| matches!(r, NetworkResponse::NetworkCreated(got) if got == body).then_some(()),
         )
@@ -244,7 +247,7 @@ impl NetPluginClient {
         container: &ContainerId,
         address: Option<IpCidr>,
     ) -> Result<NetPluginAttachment, NetPluginRpcError> {
-        use {ErrorCode as C, NetPluginRpcError as E};
+        use NetPluginRpcError as E;
         let request = NetworkAttachBody {
             network: rpc_name(network)?,
             container: rpc_id(container)?,
@@ -252,28 +255,19 @@ impl NetPluginClient {
         };
         let mut retried = false;
         loop {
-            let error = match self.attach_once(&request) {
+            let error = match self.attach_once(container, &request) {
                 Ok(attachment) => return Ok(attachment),
                 Err(error) => error,
             };
-            let retry = match error {
-                // 切り離しで外せない衝突（別のネットワークへの接続・DNS 名・意図の記録の残り）。もう一度切り離しても変わらない。
-                E::Rejected(C::AlreadyExists) if retried => return Err(error),
-                E::Rejected(C::AlreadyExists | C::Internal) => !retried,
-                // この接続の分を何も残さない失敗のコード（作る前の拒否か、巻き戻しの済んだもの）。
-                E::Rejected(
-                    C::InvalidArgument
-                    | C::NotFound
-                    | C::FailedPrecondition
-                    | C::PermissionDenied
-                    | C::Unimplemented,
-                ) => return Err(error),
-                _ => false,
+            let retry = match after_attach_failure(error, retried) {
+                AfterAttachFailure::Return => return Err(error),
+                AfterAttachFailure::Detach => false,
+                AfterAttachFailure::DetachAndRetry => true,
             };
             // `NOT_FOUND` は確定の記録が無いことだけを示す。意図の記録と pin が残るときは次の接続が断られる（#5833）。
             match self.detach(network, container) {
-                Ok(()) | Err(E::Rejected(C::NotFound)) if retry => retried = true,
-                Ok(()) | Err(E::Rejected(C::NotFound)) => return Err(error),
+                Ok(()) | Err(E::Rejected(ErrorCode::NotFound)) if retry => retried = true,
+                Ok(()) | Err(E::Rejected(ErrorCode::NotFound)) => return Err(error),
                 Err(_) => return Err(E::MayRemainAttached(error.code())),
             }
         }
@@ -291,6 +285,7 @@ impl NetPluginClient {
         };
         self.call(
             "net_plugin_detach",
+            Some(container),
             NetworkRequest::Detach(body.clone()),
             |r| matches!(r, NetworkResponse::Detached(got) if got == body).then_some(()),
         )
@@ -298,10 +293,12 @@ impl NetPluginClient {
 
     fn attach_once(
         &self,
+        container: &ContainerId,
         request: &NetworkAttachBody,
     ) -> Result<NetPluginAttachment, NetPluginRpcError> {
         self.call(
             "net_plugin_attach",
+            Some(container),
             NetworkRequest::Attach(request.clone()),
             |r| match r {
                 NetworkResponse::Attached(got) => check_attached(request, got, &self.netns_root),
@@ -311,9 +308,12 @@ impl NetPluginClient {
     }
 
     /// plugin を起動して 1 往復する。戻るときには子を回収している（回収の失敗は `Unavailable`）。
+    ///
+    /// `subject` は要求の対象。応答を拒否したときの監査の記録に載せる。記録の成否は結果を変えない。
     fn call<T>(
         &self,
         op: &'static str,
+        subject: Option<&ContainerId>,
         request: NetworkRequest,
         accept: impl FnOnce(NetworkResponse) -> Option<T>,
     ) -> Result<T, NetPluginRpcError> {
@@ -331,10 +331,44 @@ impl NetPluginClient {
                 .call_with(request, accept)
                 .map_err(NetPluginRpcError::from)
         };
-        match OpName::new(op) {
+        let result = match OpName::new(op) {
             Ok(name) => self.recorder.record_op(&name, run),
             Err(_) => run(),
+        };
+        if matches!(result, Err(NetPluginRpcError::ProtocolViolation)) {
+            let mut audit =
+                AuditPeerAuthObserver::new(self.audit.clone(), Arc::clone(&self.recorder));
+            audit.buffer_response_violation(&self.socket_dir, subject);
+            let _ = audit.flush();
         }
+        result
+    }
+}
+
+/// 接続の失敗の後にすること。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterAttachFailure {
+    Return,
+    Detach,
+    DetachAndRetry,
+}
+
+/// 接続の失敗を、残りうるものから分類する（docs/design/network-wiring.md D12 の表）。`retried` はやり直した後か。
+fn after_attach_failure(error: NetPluginRpcError, retried: bool) -> AfterAttachFailure {
+    use {AfterAttachFailure as A, ErrorCode as C, NetPluginRpcError as E};
+    match error {
+        // 切り離しで外せない衝突（別のネットワークへの接続・DNS 名・意図の記録の残り）。もう一度切り離しても変わらない。
+        E::Rejected(C::AlreadyExists) if retried => A::Return,
+        E::Rejected(C::AlreadyExists | C::Internal) if !retried => A::DetachAndRetry,
+        // この接続の分を何も残さない失敗のコード（作る前の拒否か、巻き戻しの済んだもの）。
+        E::Rejected(
+            C::InvalidArgument
+            | C::NotFound
+            | C::FailedPrecondition
+            | C::PermissionDenied
+            | C::Unimplemented,
+        ) => A::Return,
+        _ => A::Detach,
     }
 }
 
@@ -392,4 +426,170 @@ fn rpc_id(id: &ContainerId) -> Result<RuntimeId, NetPluginRpcError> {
 fn rpc_cidr(cidr: IpCidr) -> Result<NetworkRpcCidr, NetPluginRpcError> {
     NetworkRpcCidr::new(cidr.addr(), cidr.prefix_len())
         .map_err(|_| NetPluginRpcError::InvalidRequest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fandhe_container_plugin::{NetworkNetnsBody, NetworkRpcNetnsPath, PluginError};
+
+    const ROOT: &str = "/run/fandhe/@netns";
+
+    fn cidr(last: u8) -> NetworkRpcCidr {
+        NetworkRpcCidr::new([10, 88, 0, last].into(), 24).expect("cidr")
+    }
+
+    fn request(address: Option<NetworkRpcCidr>) -> NetworkAttachBody {
+        NetworkAttachBody {
+            network: NetworkRpcName::new("front").expect("name"),
+            container: RuntimeId::new("app").expect("id"),
+            address,
+        }
+    }
+
+    /// `app` への正しい応答。
+    fn attached() -> NetworkAttachedBody {
+        NetworkAttachedBody {
+            network: NetworkRpcName::new("front").expect("name"),
+            container: RuntimeId::new("app").expect("id"),
+            address: cidr(9),
+            gateway: Some([10, 88, 0, 1].into()),
+            netns: NetworkNetnsBody {
+                name: NetworkRpcName::new("app").expect("name"),
+                path: pin("/run/fandhe/@netns/app"),
+                dev: 4,
+                ino: 4_026_532_001,
+            },
+        }
+    }
+
+    fn pin(path: &str) -> NetworkRpcNetnsPath {
+        NetworkRpcNetnsPath::new(path).expect("path")
+    }
+
+    /// NET-1・SEC-1: 要求どおりの応答は、状態ルートから決めた置き場の参加先とアドレスになる。
+    #[test]
+    fn net1_3074_matching_response_becomes_the_join_target() {
+        for address in [None, Some(cidr(9))] {
+            let got = check_attached(&request(address), attached(), Path::new(ROOT));
+            let got = got.expect("accepted");
+            assert_eq!(got.netns.root(), Path::new(ROOT));
+            assert_eq!(got.netns.path(), Path::new("/run/fandhe/@netns/app"));
+            assert_eq!(got.netns.identity(), (4, 4_026_532_001));
+            assert_eq!(
+                got.address,
+                IpCidr::new([10, 88, 0, 9].into(), 24).expect("cidr")
+            );
+            assert_eq!(got.gateway, Some([10, 88, 0, 1].into()));
+        }
+    }
+
+    /// SEC-1: 別のネットワーク・コンテナ・netns 名・置き場の外・指定と違うアドレスは、1 つだけの違いでも受けない。
+    #[test]
+    fn sec1_3074_response_for_another_target_is_not_accepted() {
+        type Change = fn(&mut NetworkAttachedBody);
+        let cases: [(&str, Change); 9] = [
+            ("network", |b| {
+                b.network = NetworkRpcName::new("other").expect("name");
+            }),
+            ("container", |b| {
+                b.container = RuntimeId::new("other").expect("id");
+            }),
+            ("netns name", |b| {
+                b.netns.name = NetworkRpcName::new("other").expect("name");
+            }),
+            ("another pin", |b| {
+                b.netns.path = pin("/run/fandhe/@netns/other");
+            }),
+            ("another root", |b| {
+                b.netns.path = pin("/run/other/@netns/app");
+            }),
+            ("parent", |b| {
+                b.netns.path = pin("/run/fandhe/@netns/../@netns/app");
+            }),
+            ("below the pin", |b| {
+                b.netns.path = pin("/run/fandhe/@netns/app/app");
+            }),
+            ("address", |b| b.address = cidr(8)),
+            ("prefix", |b| {
+                b.address = NetworkRpcCidr::new([10, 88, 0, 9].into(), 25).expect("cidr");
+            }),
+        ];
+        for (what, change) in cases {
+            let mut body = attached();
+            change(&mut body);
+            let got = check_attached(&request(Some(cidr(9))), body, Path::new(ROOT));
+            assert_eq!(got, None, "{what}");
+        }
+    }
+
+    /// NET-1・REPAIR-5: 接続の失敗の分類。やり直すのは `ALREADY_EXISTS`・`INTERNAL` の 1 回だけで、結果が分からない
+    /// 失敗は切り離すだけ、何も残さない拒否はそのまま返す。
+    #[test]
+    fn repair5_3074_attach_failures_are_classified() {
+        use {AfterAttachFailure as A, ErrorCode as C, NetPluginRpcError as E};
+        for (error, first, second) in [
+            (E::Rejected(C::AlreadyExists), A::DetachAndRetry, A::Return),
+            (E::Rejected(C::Internal), A::DetachAndRetry, A::Detach),
+            (E::Rejected(C::InvalidArgument), A::Return, A::Return),
+            (E::Rejected(C::NotFound), A::Return, A::Return),
+            (E::Rejected(C::FailedPrecondition), A::Return, A::Return),
+            (E::Rejected(C::PermissionDenied), A::Return, A::Return),
+            (E::Rejected(C::Unimplemented), A::Return, A::Return),
+            (E::Rejected(C::Timeout), A::Detach, A::Detach),
+            (E::Rejected(C::Unavailable), A::Detach, A::Detach),
+            (E::Rejected(C::ResourceExhausted), A::Detach, A::Detach),
+            (E::TimedOut, A::Detach, A::Detach),
+            (E::ProtocolViolation, A::Detach, A::Detach),
+            (E::Unavailable, A::Detach, A::Detach),
+        ] {
+            assert_eq!(after_attach_failure(error, false), first, "{error:?}");
+            assert_eq!(after_attach_failure(error, true), second, "{error:?}");
+        }
+    }
+
+    /// ERR-1・SEC-1: plugin の拒否と往復の失敗は、code が同じでも別の種別になる。plugin の文言は出さない。
+    #[test]
+    fn err1_3074_call_failures_map_to_closed_kinds() {
+        use {NetPluginRpcError as E, PluginErrorCode as P, RpcCallError as R};
+        let plugin = |code| R::Plugin(PluginError::new(code, "/etc/shadow"));
+        let exchange = |code| R::Exchange(PluginError::new(code, "/etc/shadow"));
+        for (from, want, code, message) in [
+            (
+                plugin(P::Timeout),
+                E::Rejected(ErrorCode::Timeout),
+                ErrorCode::Timeout,
+                "network plugin rejected the request",
+            ),
+            (
+                plugin(P::DataLoss),
+                E::Rejected(ErrorCode::Internal),
+                ErrorCode::Internal,
+                "network plugin rejected the request",
+            ),
+            (
+                exchange(P::Timeout),
+                E::TimedOut,
+                ErrorCode::Timeout,
+                "network plugin call timed out",
+            ),
+            (
+                exchange(P::DataLoss),
+                E::ProtocolViolation,
+                ErrorCode::Internal,
+                "network plugin response violated the protocol",
+            ),
+            (
+                exchange(P::Unavailable),
+                E::Unavailable,
+                ErrorCode::Unavailable,
+                "network plugin call failed",
+            ),
+        ] {
+            let got = E::from(from);
+            assert_eq!(got, want);
+            let got = TraitError::from(got);
+            assert_eq!((got.code(), got.message()), (code, message));
+        }
+    }
 }

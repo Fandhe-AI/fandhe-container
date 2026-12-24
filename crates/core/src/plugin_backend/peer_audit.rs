@@ -1,4 +1,4 @@
-//! peer 認証の拒否を監査の中継（`ControlAuditRelay`）越しに記録先へ 1 件ずつ書く observer（W5。
+//! peer 認証と応答の拒否を監査の中継（`ControlAuditRelay`）越しに記録先へ 1 件ずつ書く observer（W5。
 //! PLUG-12・SEC-4・REPAIR-4・REPAIR-5）。
 //!
 //! 設計は docs/design/plugin-backend-wiring.md 4.7。呼び出し元は
@@ -36,6 +36,7 @@ use crate::audit_log::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::audit_log::{AuditSink as _, ControlAuditRelay};
 use crate::observability::{OpName, OpOutcome, OpRecorder};
+use crate::traits::ContainerId;
 
 /// 1 回の受付が出しうる拒否の最大件数（上限 + 打ち切りの 1 件）。flush までにためる上限。
 const PENDING_CAPACITY: usize = UDS_ACCEPT_PEER_REJECTION_LIMIT as usize + 1;
@@ -148,6 +149,31 @@ impl AuditPeerAuthObserver {
     /// 拒否 1 件を記録として箱に積む（I/O をしない）。[`PeerAuthObserver::on_rejection`] の本体で、
     /// `PeerAuthRejection` を crate の外で組み立てられない試験もここから入れる。
     pub fn buffer_rejection(&mut self, reason: PeerAuthRejectReason, socket_path: &Path) {
+        self.buffer(peer_rejection(reason), socket_path, None);
+    }
+
+    /// plugin の応答の拒否（壊れた応答・要求した対象と違う応答）1 件を箱に積む（I/O をしない。SEC-1・SEC-4）。
+    ///
+    /// - `socket_dir`: socket の置き場。`container`: 要求の対象
+    /// - plugin が返した値は渡さない（untrusted な文字列を監査ログへ載せない）
+    pub fn buffer_response_violation(
+        &mut self,
+        socket_dir: &Path,
+        container: Option<&ContainerId>,
+    ) {
+        self.buffer(
+            PluginPeerRejection::ResponseViolation,
+            socket_dir,
+            container,
+        );
+    }
+
+    fn buffer(
+        &mut self,
+        rejection: PluginPeerRejection,
+        path: &Path,
+        container: Option<&ContainerId>,
+    ) {
         let (Ok(ts), Ok(pid)) = (AuditTimestamp::now(), current_pid()) else {
             self.dropped = self.dropped.saturating_add(1);
             return;
@@ -156,11 +182,11 @@ impl AuditPeerAuthObserver {
             self.dropped = self.dropped.saturating_add(1);
             return;
         }
-        self.pending.push(AuditRecord::new(
-            ts,
-            pid,
-            peer_rejection(reason).audit_event(socket_path),
-        ));
+        let record = AuditRecord::new(ts, pid, rejection.audit_event(path));
+        self.pending.push(match container {
+            Some(id) => record.with_container_id(id.clone()),
+            None => record,
+        });
     }
 
     /// 積んだ記録を期限 [`RECORD_WAIT_LIMIT`] の 1 回分で記録先へ送る。フックの外（呼び出しが戻った後）で呼ぶ。
@@ -303,6 +329,39 @@ mod tests {
             assert!(OpName::new(*n).is_ok(), "{n}");
         }
         assert!(!PEER_AUDIT_UNDELIVERED_LINE.contains('\n'));
+    }
+
+    /// SEC-4・SEC-1: 応答の拒否は、固定の理由・socket の置き場・要求の対象のコンテナ ID を持つ 1 件になる。
+    #[test]
+    fn sec4_3074_response_violation_becomes_one_record() {
+        let recorder = Arc::new(OpRecorder::new());
+        let mut obs =
+            AuditPeerAuthObserver::new(PeerAuditTarget::Unavailable, Arc::clone(&recorder));
+        let dir = Path::new("/run/fandhe/@plugin-net");
+        obs.buffer_response_violation(dir, Some(&ContainerId::new("app").expect("id")));
+        obs.buffer_response_violation(dir, None);
+        let got: Vec<_> = obs
+            .pending
+            .iter()
+            .map(|r| {
+                (
+                    r.layer().as_str(),
+                    r.reason().map(|x| x.as_str()),
+                    r.path(),
+                    r.container_id().map(ContainerId::as_str),
+                )
+            })
+            .collect();
+        let reason = Some("plugin_peer_response_violation");
+        assert_eq!(
+            got,
+            [
+                ("plugin_peer", reason, Some(dir), Some("app")),
+                ("plugin_peer", reason, Some(dir), None),
+            ]
+        );
+        assert_eq!(obs.flush().failed, 2);
+        assert_eq!(counts(&recorder, RECORD_OP_NAME), Some((0, 2)));
     }
 
     /// SEC-4: flush されずに drop された記録も記録先へ送る（数えずに捨てない）。

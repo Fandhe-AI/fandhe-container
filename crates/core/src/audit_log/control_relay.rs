@@ -83,7 +83,7 @@ const TAG_MOUNT: u8 = 0x83;
 /// mount の枠の固定の追加部の長さ（path_present 1・path_len 2・original_len 8）。パス本体はこの後ろに続く。
 const MOUNT_EXTRA_LEN: usize = 1 + 2 + 8;
 
-/// plugin の peer 認証の拒否（`AuditEvent::PluginPeer`。#2484）の記録を示す先頭バイト。コンテナ ID（常に空）の後に
+/// plugin 境界の拒否（`AuditEvent::PluginPeer`。#2484）の記録を示す先頭バイト。コンテナ ID（接続元の拒否では空）の後に
 /// 理由の添字（`PLUGIN_PEER_REJECTIONS` の位置 1）と mount と同じ追加部（`MountHeader`）、可変長のパス本体が付く。
 const TAG_PLUGIN_PEER: u8 = 0x84;
 /// plugin_peer の枠の固定の追加部の長さ（理由の添字 1 ＋ `MOUNT_EXTRA_LEN`）。
@@ -122,13 +122,14 @@ const MOUNT_REASONS: [crate::exec::ViolationReason; 14] = [
     crate::exec::ViolationReason::RootfsOverlayUpperUseUndetectable,
 ];
 
-/// plugin_peer で運べる拒否理由（枠の添字）。`Unknown` も運ぶ（落とさず記録する）。
-const PLUGIN_PEER_REJECTIONS: [PluginPeerRejection; 5] = [
+/// plugin_peer で運べる拒否理由（枠の添字。並びを変えず末尾に足す）。`Unknown` も運ぶ（落とさず記録する）。
+const PLUGIN_PEER_REJECTIONS: [PluginPeerRejection; 6] = [
     PluginPeerRejection::PeerUidMismatch,
     PluginPeerRejection::PeerUidUnavailable,
     PluginPeerRejection::PeerPidMismatch,
     PluginPeerRejection::PeerPidUnavailable,
     PluginPeerRejection::Unknown,
+    PluginPeerRejection::ResponseViolation,
 ];
 
 /// pasta の検証拒否（`AuditEvent::PastaVerify`。SEC-4・NET-9・PLUG-11・#3330）の記録を示す先頭バイト。コンテナ ID の後に
@@ -1895,7 +1896,7 @@ mod tests {
         )
     }
 
-    /// SEC-4・PLUG-12・#2484: plugin_peer の枠は理由 5 種・パス（切り詰めと元の長さを含む）が往復で一致する。
+    /// SEC-4・PLUG-12・#2484: plugin_peer の枠は理由 6 種・パス（切り詰めと元の長さを含む）・コンテナ ID が往復で一致する。
     #[test]
     fn sec4_2484_plugin_peer_frame_round_trips() {
         let long = format!("/{}", "a".repeat(AUDIT_PATH_MAX_BYTES + 10));
@@ -1921,6 +1922,12 @@ mod tests {
         };
         assert!(path.is_truncated());
         assert_eq!(path.original_len(), AUDIT_PATH_MAX_BYTES + 11);
+
+        let rec = plugin_peer_sample(PluginPeerRejection::ResponseViolation, "/run/p")
+            .with_container_id(ContainerId::new("c1").unwrap());
+        let back = decode(&encode(&rec).unwrap()).unwrap();
+        assert_eq!(back.event(), rec.event());
+        assert_eq!(back.container_id().map(ContainerId::as_str), Some("c1"));
     }
 
     /// SEC-4・GPU-2・#5573: CDI の hook の信頼の拒否はパス・コンテナ ID が往復で一致し、パスなしの枠は記録にしない。
@@ -1957,7 +1964,7 @@ mod tests {
         longer.push(0);
         assert!(decode(&longer).is_none());
         let mut bad_reason = good.clone();
-        bad_reason[FIXED_LEN] = 5;
+        bad_reason[FIXED_LEN] = 6;
         assert!(decode(&bad_reason).is_none());
         let mut absent = good;
         absent[FIXED_LEN + 1] = 0;

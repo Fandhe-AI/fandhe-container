@@ -240,7 +240,7 @@
 //!   行う（記録が済むまで rootless での通しは未確認）
 //! - コマンドの標準入出力の受け渡し。stdin・stdout・stderr の個別指定は実装済み（[`ExecStdio`]。#3757・SUP-6・CRI-6）で、
 //!   healthcheck の出力取得は stdout / stderr を結合した 1 本の fd へ付け替える形（[`run_command_with_pidfd_output`]。#2441）。
-//!   指定のない番号は `/dev/null`。pty（tty=true）は [`ExecLaunchIo::pty`] で対応（#4416。worker が再適用の後にコンテナの devpts から割り当て、親は応答者の刻みで master を非ブロッキングに受ける）。CLI の exec は pipe で渡す（端末は未対応）。cwd の指定は未対応（cwd はコンテナの rootfs の根）。ユーザーは `config.json` の
+//!   指定のない番号は `/dev/null`。pty（tty=true）は [`ExecLaunchIo::pty`] で対応（#4416。worker が再適用の後にコンテナの devpts から割り当て、親は応答者の刻みで master を非ブロッキングに受ける）。CLI の exec は pipe で渡す（端末は未対応）。cwd は `config.json` の `process.cwd` で、[`ExecRequest::with_cwd`] で上書きできる（#2712。CLI からの指定は未対応）。ユーザーは `config.json` の
 //!   `process.user`（非 root と `additionalGids` を含む）を対象の写像と照合して受ける（#2770）。exec 要求ごとの
 //!   ユーザーの上書き（CLI の `--user`・CRI の Exec。#2712・#680）は未対応
 //! - **コマンドの SIGSYS 終了の補助記録**（SEC-4・ESC-06・REPAIR-5・#2236）: コマンドが SIGSYS で終了した
@@ -312,7 +312,8 @@ use fandhe_container_core::exec::{
 use fandhe_container_core::exec::spawn_exec_worker;
 use fandhe_container_core::launch_isolation::LaunchIsolationRecord;
 use fandhe_container_core::oci_runtime::{
-    OciConfig, RootfsDir, RootfsPinError, load_config, pin_bundle_rootfs_audited,
+    ContainerWorkingDir, OciConfig, RootfsDir, RootfsPinError, load_config,
+    pin_bundle_rootfs_audited,
 };
 use fandhe_container_core::rlimits::Rlimits;
 use fandhe_container_core::traits::{
@@ -625,6 +626,8 @@ pub struct ExecRequest {
     env: Vec<EnvVar>,
     /// `env` の `KEY=VALUE` と NUL 終端ぶんの合計バイト数（上限検証用）。
     env_bytes: usize,
+    /// 作業ディレクトリの上書き。`None` は `config.json` の `process.cwd`。
+    cwd: Option<ContainerWorkingDir>,
 }
 
 /// env の値は秘密を含み得るため Debug にはキーだけを出す（`EnvVar` の Debug に依存しない多層の防御。SEC-4・#3805）。
@@ -637,6 +640,7 @@ impl std::fmt::Debug for ExecRequest {
             .field("args", &self.args)
             .field("env_keys", &keys)
             .field("env_bytes", &self.env_bytes)
+            .field("cwd", &self.cwd)
             .finish()
     }
 }
@@ -678,6 +682,7 @@ impl ExecRequest {
             args: collected,
             env: Vec::new(),
             env_bytes: 0,
+            cwd: None,
         };
         // パス・argv の書式は、環境を足す前の時点で確かめる。名前の探索に要る `PATH` はまだ無いため仮の値を置く
         // （本当の `PATH` の有無は worker が `command` で確かめる）。
@@ -713,6 +718,24 @@ impl ExecRequest {
         }
         self.env.extend_from_slice(vars);
         self.env_bytes = total;
+        Ok(self)
+    }
+
+    /// この exec の作業ディレクトリを指定する（省略時は `config.json` の `process.cwd`。OCI-1・SUP-6・#2712）。
+    ///
+    /// - 前提: コンテナ内の絶対パス。相対パス・`..`・`\`・NUL を含む値は `InvalidArgument`（launch と同じ規則）
+    /// - 不在・symlink・非ディレクトリは、worker がコンテナへ参加した後に段 `working_dir` で拒否する
+    pub fn with_cwd(mut self, cwd: &std::path::Path) -> Result<Self, TraitError> {
+        let cwd = ContainerWorkingDir::parse(cwd).ok_or_else(|| {
+            TraitError::new(
+                ErrorCode::InvalidArgument,
+                stage_message(
+                    IsolationStage::Validate,
+                    "the exec cwd must be a normalized absolute path without .. components",
+                ),
+            )
+        })?;
+        self.cwd = Some(cwd);
         Ok(self)
     }
 
@@ -1069,7 +1092,7 @@ fn audit_worker_result(
 ///
 /// 順序は固定: [`identify_pid1_with_pidfd`] → [`prepare_cgroup_join`] → [`prepare_restrictions`] → [`join_cgroup`] →
 /// [`enter_namespaces`] → [`reapply_restrictions`] → [`require_exec_ready`] → core の `spawn_exec_command`
-/// （cwd を照合済み root へ → fork → 子で `close_range` → `execveat`）→ `wait_timeout`。
+/// （fork → 子で `close_range` → `execveat`）→ `wait_timeout`。
 /// 制限は fork / execve を越えて子へ継承される（「適用 → fork → execve」）。
 ///
 /// worker は fork で親の fd を継承するため、pidfd は呼び出しプロセスが保持するものをそのまま worker が使う
@@ -3153,6 +3176,10 @@ fn run_in_child_cgroup(
     .map_err(from_exec_error_staged)?
     // listener の送り手を付ける。ACK 待ちは全体の期限までに縛る（REPAIR-5）。親は worker の終了を待つ前に受信する。
     .with_seccomp_listener(listener.with_ack_deadline(deadline.at));
+    let restrictions = match &request.cwd {
+        Some(cwd) => restrictions.with_working_dir(cwd.clone()),
+        None => restrictions,
+    };
     // 方式の切り替えを黙って行わない（オーナー判断 2026-10-09・#1531・REPAIR-4）。判定の直後に 1 回だけ出す。
     let entrypoint_mode = restrictions.entrypoint_mode();
     // 送信は待たない best-effort で結果は捨てる（#1698）。縮退の事実の確かな観測口は `ExecOutcome::entrypoint_mode`。
@@ -3471,6 +3498,26 @@ mod tests {
         );
     }
 
+    /// OCI-1・SUP-6・#2712: 作業ディレクトリは launch と同じ規則で検証し、違反は fork の前に `InvalidArgument`。
+    #[test]
+    fn oci1_sup6_2712_exec_request_validates_cwd() {
+        let with_cwd = |cwd: &str| {
+            ExecRequest::new("/bin/echo", ["echo"])
+                .unwrap()
+                .with_cwd(std::path::Path::new(cwd))
+        };
+        let request = with_cwd("/srv//app/").unwrap();
+        assert_eq!(request.cwd.unwrap().components(), ["srv", "app"]);
+        for bad in ["", "srv", "./srv", "/srv/../etc", "/a\\b", "/a\0b"] {
+            let e = with_cwd(bad).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::InvalidArgument, "{bad:?}");
+            assert_eq!(
+                e.message(),
+                "exec stage validate: the exec cwd must be a normalized absolute path without .. components"
+            );
+        }
+    }
+
     #[test]
     fn sec4_3805_exec_request_debug_redacts_env_values() {
         let req = ExecRequest::new("/bin/echo", ["echo", "hi"])
@@ -3481,7 +3528,7 @@ mod tests {
         assert!(!dbg.contains("s3cr3t-value"), "{dbg}");
         assert_eq!(
             dbg,
-            "ExecRequest { path: \"/bin/echo\", args: [\"echo\", \"hi\"], env_keys: [\"TOKEN\"], env_bytes: 19 }"
+            "ExecRequest { path: \"/bin/echo\", args: [\"echo\", \"hi\"], env_keys: [\"TOKEN\"], env_bytes: 19, cwd: None }"
         );
     }
 

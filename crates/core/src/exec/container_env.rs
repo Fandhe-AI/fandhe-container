@@ -35,8 +35,8 @@
 //!
 //! # 未実装（REPAIR-3）
 //!
-//! - 作業ディレクトリ・ユーザーの指定（OCI `process.cwd`・`process.user`）。exec 経路の cwd は rootfs の根で固定し、uid / gid は
-//!   exec を起動したプロセスのものを引き継ぐ（launch 経路は `process.cwd`・非 root の uid / gid を適用する。OCI-1。補助グループだけは launch・exec とも空にする。
+//! - ユーザーの指定（OCI `process.user`）。uid / gid は
+//!   exec を起動したプロセスのものを引き継ぐ（launch 経路は非 root の uid / gid を適用する。OCI-1。補助グループだけは launch・exec とも空にする。
 //!   `exec/capabilities.rs` の `SupplementaryGroups`）。ただし rootless の exec（別の user namespace へ参加した場合）は、
 //!   参加後に `process.user`（root のみ許可）の uid・gid へ揃える（`exec/reapply.rs`・#1462）
 
@@ -180,7 +180,7 @@ impl ExecCommand {
     ///
     /// - `path`: 絶対パス、または `/` を含まない名前。名前は子が setns した後に `env` の `PATH` で探す
     ///   （[`Entrypoint::search_path`]。`PATH` が無ければ拒否し、既定値は補わない）
-    /// - `/` を含む相対パスは拒否する（exec の cwd はコンテナの根で固定のため、起点を持たない）
+    /// - `/` を含む相対パスは拒否する（exec ごとに変わる cwd を起点にせず、実行ファイルを一意に指させる）
     /// - `args`（argv）は 1 件以上で NUL を含まない。その他は [`Entrypoint::new`] と同じ
     pub fn new<P, A>(path: P, args: A, env: &ContainerEnv) -> Result<Self, ExecError>
     where

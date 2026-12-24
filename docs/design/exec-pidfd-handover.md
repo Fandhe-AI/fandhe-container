@@ -129,7 +129,7 @@ issue #4649 が例に挙げた 3 つの扱い:
 
 | 項目 | 担当 |
 | ---- | ---- |
-| コマンドの端末の割り当て・cwd・ユーザーの指定（標準入出力は中継済み） | cwd・ユーザーは #2712、端末は #5863 |
+| コマンドの端末の割り当て・cwd・ユーザーの指定（標準入出力は中継済み） | cwd（supervisor の入口は対応済み。CLI のオプションが残り）・ユーザーは #2712、端末は #5863 |
 | supervisor 不在（孤児化・再起動後）の exec | #2688 |
 | healthcheck の sink の配線 | #2441 で実装済み（exec 専用 helper が `FileAuditSink` を直接使い、pidfd の複製は helper の stdin へ execve 越しに渡す） |
 | 非 Linux の exec（plugin 経由） | #1869 の設計・TASK-125 |

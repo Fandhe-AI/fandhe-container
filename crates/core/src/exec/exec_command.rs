@@ -9,7 +9,7 @@
 //! ```text
 //! reapply_restrictions(..) -> ExecRestrictionReport      // rlimit・capability・NO_NEW_PRIVS・Landlock・seccomp
 //!   .into_complete()       -> ExecReady                  // 唯一の証跡（値で渡る）
-//! spawn_exec_command(ready, &entry, &child_cgroup)       // 親: non-dumpable を確認 → cwd を照合済み root へ → fork
+//! spawn_exec_command(ready, &entry, &child_cgroup)       // 親: non-dumpable を確認 → fork（cwd は再適用が移動済み）
 //!   子: 子 cgroup へ参加 -> close_range(3..) -> setsid -> エントリポイントを fd で検査 -> 標準入出力を /dev/null へ -> execveat
 //! 親: ContainerChild::wait_timeout(timeout)              // 期限超過は SIGKILL + 回収（REPAIR-5）
 //! ```
@@ -56,8 +56,8 @@
 //!   `SIGKILL`）。親 cgroup の `memory.max`・`pids.max` 等は階層的に子孫へ掛かる（この cgroup に controller は
 //!   有効化しない）。cgroup の作成・削除はこのモジュールではなく `exec::cgroup_join`（作成は `enter_namespaces` と再適用の前、
 //!   削除は制限の掛かっていない呼び出しプロセスが名前から）
-//! - **fork の前に cwd を照合済みの root へ置く**: `setns(CLONE_NEWNS)` が付け替えた cwd は検証していないため、
-//!   `ExecReady` が持つ照合済みの `/` の fd へ `fchdir` する。コマンドの cwd はコンテナの rootfs の根になる
+//! - **cwd は再適用が決める**: `ExecReady` は、`reapply_restrictions` が cwd を照合済みの `/` の下の作業ディレクトリへ
+//!   移したことも表す（既定は `process.cwd`。OCI-1・#2712）。子はその cwd を引き継ぐ
 //! - **fork の健全性**: 子を fork する直前に、`setns` 前に開いた status fd から `Threads: 1` を確認する
 //!   （`setns` の後は自プロセスを `/proc/self` で解決できないため、`ProcSelf` は使えない）。満たさなければ
 //!   fork せず `FailedPrecondition`。fork は `sys::fork_single_threaded_with` が強制する
@@ -95,7 +95,7 @@
 //!   （[`spawn_exec_command_with_stdio`]。stdout・stderr を呼び出し側が渡した 1 本の fd へ付け替える。#2441）。
 //!   [`spawn_exec_command`] の既定は launch と同じく `/dev/null` へ固定する（ホスト側の端末・ファイルをコンテナへ
 //!   渡さない。fail-closed）
-//! - 作業ディレクトリ・ユーザーの指定（OCI `process` からの組み立て）。cwd は rootfs の根で固定（launch の `process.cwd` は pivot 直後に適用済みだが、exec 経路は未対応 = REPAIR-3）。環境変数は
+//! - exec ごとのユーザーの指定（#2712）。環境変数は
 //!   コンテナ定義（`config.json` の `process.env`）と明示の上書きだけを [`ExecCommand`] の `ContainerEnv` で受け取り、
 //!   exec を起動したプロセスの環境は引き継がない（TASK-163 追補・#1457。`exec/container_env.rs`）
 
@@ -274,7 +274,6 @@ pub fn spawn_exec_command_with_stdio(
 ) -> Result<ExecChild, ExecError> {
     let entry = command.entrypoint();
     let ExecReadyParts {
-        root,
         mut threads,
         owner_pid,
         deferred_fsize,
@@ -290,7 +289,6 @@ pub fn spawn_exec_command_with_stdio(
     require_non_dumpable()?;
     // 子が「親（この worker）の生存」を確かめるための、自プロセスの pidfd（fork で子へ継承される）。
     let own = own_pidfd()?;
-    change_dir_to_verified_root(root.as_fd())?;
     // 子が `execve` 前の失敗を知らせる pipe（両端とも close-on-exec。`execveat` が成功すれば書き込み側は閉じる）。
     let (status_read, status_write) = exec_status_pipe()?;
     let pid = sys::fork_single_threaded_with(
@@ -732,21 +730,6 @@ fn reject_dumpable(dumpable: bool) -> Result<(), ExecError> {
     Ok(())
 }
 
-/// cwd を照合済みの root（`O_PATH` の fd）へ置く。本番ビルドの実装。
-#[cfg(not(test))]
-fn change_dir_to_verified_root(root: BorrowedFd<'_>) -> Result<(), ExecError> {
-    sys::change_dir_fd(root)
-        .map_err(|e| ExecError::from_sys(e, IsolationStage::Spawn, "fchdir(root)"))
-}
-
-/// テストビルドの dry-run 差し込み点（libtest はマルチスレッドで、cwd はプロセス全体の状態のため変えない）。
-/// 呼ばれたことだけを記録する。
-#[cfg(test)]
-fn change_dir_to_verified_root(_root: BorrowedFd<'_>) -> Result<(), ExecError> {
-    tests::CALLS.with(|c| c.borrow_mut().push("fchdir(root)"));
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -1000,8 +983,8 @@ mod tests {
         assert_eq!(e.stage, IsolationStage::Spawn);
     }
 
-    /// SUP-6・SEC-1・TASK-163.4: 保持した status fd が単一スレッドでないと示すなら、non-dumpable の確認と
-    /// cwd の設定の後で fork せずに `FailedPrecondition`（段 `Spawn`）。読めない場合も同じ（fail-closed）。
+    /// SUP-6・SEC-1・TASK-163.4: 保持した status fd が単一スレッドでないと示すなら、non-dumpable の確認の
+    /// 後で fork せずに `FailedPrecondition`（段 `Spawn`）。読めない場合も同じ（fail-closed）。
     #[test]
     fn sup6_task163_4_spawn_refuses_fork_when_not_single_threaded() {
         for source in [
@@ -1014,7 +997,7 @@ mod tests {
                 spawn_exec_command(ready, &entry(), &child_cgroup()).expect_err("multi-threaded");
             assert_eq!(e.code, ErrorCode::FailedPrecondition);
             assert_eq!(e.stage, IsolationStage::Spawn);
-            assert_eq!(take_calls(), vec!["prctl(PR_GET_DUMPABLE)", "fchdir(root)"]);
+            assert_eq!(take_calls(), vec!["prctl(PR_GET_DUMPABLE)"]);
         }
     }
 }

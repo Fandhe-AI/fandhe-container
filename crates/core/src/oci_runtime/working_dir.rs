@@ -5,6 +5,7 @@
 //! `start` の `build_spec` が `config.json` の `process.cwd` を [`ContainerWorkingDir::parse`] で字句検証し、
 //! [`LaunchSpec`](super::LaunchSpec) 経由で本番 launcher へ渡す。子は pivot_root の直後に
 //! `exec::enter_working_dir` で、この型の要素を fd 起点・symlink 非追従で 1 要素ずつ辿って `fchdir` する。
+//! 稼働中コンテナへの exec も同じ型と辿り方を使う（`exec/reapply.rs`。SUP-6・#2712）。
 //! 「`..`・`\`・NUL を含む値」「上限超過」を表現できない型にして、字句の検証を 1 か所に保つ（REPAIR-2）。
 //!
 //! 規則は `mounts[].destination` と共有する `crate::path_masks::normalize_container_path` に従う。

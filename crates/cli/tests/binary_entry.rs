@@ -64,10 +64,10 @@ fn run_exe_env(exe: &std::path::Path, args: &[&str], envs: &[(&str, &std::ffi::O
     collect(child)
 }
 
-/// 起動済みの CLI の終了と出力を期限つきで待つ（REPAIR-5）。呼び出し側が取り出した・pipe でない stdout は空になる。
+/// 起動済みの CLI の終了と出力を期限つきで待つ（REPAIR-5）。呼び出し側が取り出した・pipe でない出力は空になる。
 fn collect(mut child: std::process::Child) -> Output {
     let out_rx = child.stdout.take().map(spawn_reader);
-    let err_rx = spawn_reader(child.stderr.take().expect("stderr is piped"));
+    let err_rx = child.stderr.take().map(spawn_reader);
 
     let deadline = Instant::now() + CHILD_TIMEOUT;
     let status = loop {
@@ -94,9 +94,10 @@ fn collect(mut child: std::process::Child) -> Output {
         rx.recv_timeout(remaining())
             .expect("stdout was not collected within the deadline")
     });
-    let stderr = err_rx
-        .recv_timeout(remaining())
-        .expect("stderr was not collected within the deadline");
+    let stderr = err_rx.map_or_else(Vec::new, |rx| {
+        rx.recv_timeout(remaining())
+            .expect("stderr was not collected within the deadline")
+    });
     Output {
         status,
         stdout,
@@ -1457,6 +1458,26 @@ fn err1_repair5_2712_incomplete_relay_is_reported() {
             "exec timed out while relaying the command output"
         )
     );
+}
+
+/// ERR-1・ERR-2（#2712）: コマンドの標準エラーを書けなければ、コマンドが成功しても UNAVAILABLE（9）で終わる。
+/// エラー行も同じ書き先なので読めず、終了コードだけが伝わる。標準出力は欠けない。
+#[cfg(target_os = "linux")]
+#[test]
+fn err1_2712_unwritable_stderr_is_reported() {
+    let t = ExecRerun::new("rr-errfull");
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full");
+    let out = collect(
+        t.command("start; echo out; echo lost >&2; marker; exit 0", &[])
+            .stderr(full)
+            .spawn()
+            .expect("spawn"),
+    );
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");
 }
 
 /// SEC-1・SUP-6（#2712）: 委譲スコープの内側は、標準入出力が pipe でなければ実行役へ渡さず拒否する（目印の環境変数を手で

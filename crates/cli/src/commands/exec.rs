@@ -535,23 +535,29 @@ mod linux {
     /// systemd-run の stderr を、開始行までは捨て、以降を親の stderr へ流しながら読み切る（ERR-1・ERR-2）。
     /// 子は最初の出力として開始行（`<接頭辞><nonce>\n`）を同じ pipe へ書くため、pipe 内の順序で wrapper の診断と
     /// 子の出力が分かれる。1 回の read に両方が入っても開始行の位置で切る。開始行が現れないまま終わったときは
-    /// 何も流さない（子が走っていない＝wrapper の失敗。親は固定文言の構造化エラーにする）。終了で `done` を立てる。
+    /// 何も流さない（子が走っていない＝wrapper の失敗。親は固定文言の構造化エラーにする）。
+    /// 戻り値は最初の読み書きの失敗（書けなくても読み続ける）。書き先が閉じただけなら失敗にしない（[`relay`] と同じ）。
     /// 書き込みは `out()`（本番は stderr のロック）を通し、`guard` が切り離された後は書かない（ERR-1。
     /// 親が待ち終えた後に最終のエラー行より後へ書かない。[`LateWriteGuard`]）。切り離した後も EOF まで読み捨てる
     /// （読み端を閉じると、まだ走る子が SIGPIPE で死に、親の `try_wait` が本来の終了状態でなくそれを拾う）。
     fn forward_after_start<W: std::io::Write>(
         mut stderr: impl Read,
         nonce: String,
-        done: Arc<AtomicBool>,
         guard: LateWriteGuard,
         out: impl Fn() -> W,
-    ) {
+    ) -> std::io::Result<()> {
         let needle = format!("{START_LINE_PREFIX}{nonce}\n").into_bytes();
         let mut scan: Vec<u8> = Vec::new();
         let mut started = false;
         let mut abandoned = false;
+        let mut result = Ok(());
         let mut buf = [0u8; STDERR_CHUNK];
-        while let Ok(n) = stderr.read(&mut buf) {
+        loop {
+            let n = match stderr.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return result.and(Err(e)),
+            };
             let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
                 break;
             };
@@ -576,13 +582,19 @@ mod linux {
                 }
             };
             if !rest.is_empty() && !abandoned {
-                abandoned = matches!(guard.write_locked(out(), rest), GuardedWrite::Abandoned);
+                match guard.write_locked(out(), rest) {
+                    GuardedWrite::Abandoned => abandoned = true,
+                    GuardedWrite::Written(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                        result = result.and(Err(e));
+                    }
+                    GuardedWrite::Written(_) => {}
+                }
             }
             if started {
                 scan.clear();
             }
         }
-        done.store(true, Ordering::SeqCst);
+        result
     }
 
     /// `from` を `to` へ EOF まで写す。書き先が閉じた（`exec ... | head -1` 等）なら止めるだけで、失敗にしない。
@@ -631,8 +643,14 @@ mod linux {
 
     impl Relays {
         /// 中継を始める。標準入力（`child.stdin` があるときだけ）は終わりを待たない（端末の read で止まっていてよく、
-        /// プロセスの終了で消える）。失敗はスレッドか fd の複製を作れないときで、呼び出し側が子を回収する。
+        /// プロセスの終了で消える）。失敗はスレッドか fd の複製を作れないときで、呼び出し側が子を回収する。先に始めた
+        /// 標準エラーの転送は切り離すので、回収中の子の出力は最終のエラー行より後に出ない（ERR-1）。
         fn start(&self, child: &mut std::process::Child, nonce: String) -> std::io::Result<()> {
+            self.spawn_all(child, nonce)
+                .inspect_err(|_| self.stderr_guard.abandon())
+        }
+
+        fn spawn_all(&self, child: &mut std::process::Child, nonce: String) -> std::io::Result<()> {
             let spawn = |name: &str, job: Box<dyn FnOnce() + Send>| {
                 std::thread::Builder::new()
                     .name(name.into())
@@ -641,11 +659,16 @@ mod linux {
             };
             let missing = || std::io::Error::other("the child pipe is missing");
             let from = child.stderr.take().ok_or_else(missing)?;
-            let (done, guard) = (Arc::clone(&self.stderr_done), self.stderr_guard.clone());
+            let guard = self.stderr_guard.clone();
+            let (done, failure) = (Arc::clone(&self.stderr_done), Arc::clone(&self.failure));
             spawn(
                 "exec-stderr",
                 Box::new(move || {
-                    forward_after_start(from, nonce, done, guard, || std::io::stderr().lock());
+                    if forward_after_start(from, nonce, guard, || std::io::stderr().lock()).is_err()
+                    {
+                        let _ = failure.set("failed to write the command output");
+                    }
+                    done.store(true, Ordering::SeqCst);
                 }),
             )?;
             let from = child.stdout.take().ok_or_else(missing)?;

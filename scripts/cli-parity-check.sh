@@ -771,9 +771,11 @@ status_is_running() {
 # 依存は ldd の出力のうち絶対パスの正規表現に合う語だけを使い、eval しない。成功すると標準の変数
 # build_ld にライブラリのディレクトリ（: 区切り）を入れる。失敗は 1 を返す（呼び出し側は注意を出して続行し、
 # start が失敗して B21 / B23 が <start-failed> になる）。
+# 不完全な rootfs で start を成功させないため、3 つのコマンドと依存を全て調べ終えるまで $1 に何も置かず、
+# コピーでは config の起動対象の sleep を最後に置く（途中で失敗すれば sleep が無く、start は成功しない）。
 build_ld=""
 build_start_rootfs() {
-  local rootfs="$1" exe name cand w lib dir line ldd_bin
+  local rootfs="$1" exe name cand w lib dir line ldd_bin ld="" exes=() libs=()
   # ldd の実行は run_cli の監視下（既定 10 秒。CLI_PARITY_LDD_LIMIT_SECS で 1..60 に変更可）に置く。ローダーが止まっても
   # capture が無期限に待たないため（REPAIR-5）。期限切れ・異常終了は組み立て失敗（return 1）として扱う。
   local ldd_limit="${CLI_PARITY_LDD_LIMIT_SECS:-10}"
@@ -782,9 +784,7 @@ build_start_rootfs() {
   build_ld=""
   ldd_bin="$(command -v ldd 2>/dev/null)" || return 1
   [ -n "$ldd_bin" ] || return 1
-  mkdir -p -- "$rootfs/bin" "$rootfs/proc" "$rootfs/dev" "$rootfs/tmp" "$rootfs/etc" || return 1
-  printf '%s\n' "$EXEC_TEXT" >"$rootfs/etc/parity" || return 1
-  for name in sleep cat false; do
+  for name in cat false sleep; do
     exe=""
     for cand in "/bin/$name" "/usr/bin/$name"; do
       if [ -f "$cand" ] && [ -x "$cand" ]; then
@@ -793,8 +793,7 @@ build_start_rootfs() {
       fi
     done
     [ -n "$exe" ] || return 1
-    cp -- "$exe" "$rootfs/bin/$name" || return 1
-    chmod 755 "$rootfs/bin/$name" || return 1
+    exes+=("$exe")
     run_cli "$ldd_bin" "$ldd_limit" "$exe"
     if [ "$run_timed_out" -ne 0 ] || [ "$run_exit" != "0" ]; then
       return 1
@@ -802,16 +801,26 @@ build_start_rootfs() {
     while IFS= read -r line; do
       for w in $line; do
         [[ $w =~ $path_re ]] || continue
-        lib="$w"
-        [ -f "$lib" ] || continue
-        dir="${lib%/*}"
-        mkdir -p -- "$rootfs$dir" || return 1
-        cp -- "$lib" "$rootfs$lib" || return 1
-        chmod 755 "$rootfs$lib" || return 1
-        case ":$build_ld:" in *":$dir:"*) ;; *) build_ld="${build_ld:+$build_ld:}$dir" ;; esac
+        [ -f "$w" ] || continue
+        libs+=("$w")
       done
     done <"$tmp_dir/out"
   done
+  mkdir -p -- "$rootfs/bin" "$rootfs/proc" "$rootfs/dev" "$rootfs/tmp" "$rootfs/etc" || return 1
+  printf '%s\n' "$EXEC_TEXT" >"$rootfs/etc/parity" || return 1
+  # 空配列の展開は bash 3.2 の set -u で落ちるため、要素があるときだけ展開する。
+  for lib in ${libs[@]+"${libs[@]}"}; do
+    dir="${lib%/*}"
+    mkdir -p -- "$rootfs$dir" || return 1
+    cp -- "$lib" "$rootfs$lib" || return 1
+    chmod 755 "$rootfs$lib" || return 1
+    case ":$ld:" in *":$dir:"*) ;; *) ld="${ld:+$ld:}$dir" ;; esac
+  done
+  for exe in "${exes[@]}"; do
+    cp -- "$exe" "$rootfs/bin/${exe##*/}" || return 1
+    chmod 755 "$rootfs/bin/${exe##*/}" || return 1
+  done
+  build_ld="$ld"
   return 0
 }
 

@@ -657,6 +657,35 @@ done
     printf 'x%s%s%s%s\n' "$tab" "$n" "$tab" "$norm_stdout_out"
   done
 ) >"$work/norm.txt" 2>"$work/norm.err" &
+# 起動用 rootfs の組み立て（関数境界。全 OS）。スタブの ldd は $LDD_FAIL_FOR のコマンドだけ失敗する。sleep 以外の
+# 失敗でも rootfs に何も残さず build_ld を空にする（不完全な rootfs で start を成功させない）。ok は対照。
+mkdir -p "$work/rootfsldd" "$work/rootfslib"
+: >"$work/rootfslib/libstub.so"
+cat >"$work/rootfsldd/ldd" <<'LDD'
+#!/usr/bin/env bash
+[ "${1##*/}" != "${LDD_FAIL_FOR:-}" ] || exit 1
+printf '\tlibstub.so => %s (0x0)\n' "$LDD_LIB"
+LDD
+chmod +x "$work/rootfsldd/ldd"
+(
+  # shellcheck source=/dev/null # 製品スクリプトは追跡しない（上と同じ）
+  . "$target"
+  export PATH="$work/rootfsldd:$PATH" LDD_LIB="$work/rootfslib/libstub.so" LDD_FAIL_FOR
+  for n in cat false sleep ok; do
+    LDD_FAIL_FOR="$n"
+    tmp_dir="$work/rootfs-$n"
+    mkdir -p "$tmp_dir/root"
+    rc=0
+    build_start_rootfs "$tmp_dir/root" || rc=$?
+    files=0
+    for f in bin/sleep bin/cat bin/false etc/parity "$LDD_LIB"; do
+      [ ! -e "$tmp_dir/root/$f" ] || files=$((files + 1))
+    done
+    ld=empty
+    [ -z "$build_ld" ] || ld="set"
+    printf '%s rc=%s files=%s ld=%s\n' "$n" "$rc" "$files" "$ld"
+  done
+) >"$work/rootfs.txt" 2>"$work/rootfs.err" &
 # sigdel: 連鎖中の delete（m1）で 1 回目の TERM、後始末中の delete（m2）で 2 回目の TERM を送る。
 wait_for_file() { # <パス>。最大 60 秒
   local n=0
@@ -677,6 +706,12 @@ fi
 wait
 selftest_t1=$SECONDS
 printf 'cli-parity-selftest: phase=capture elapsed=%ss\n' "$((selftest_t1 - selftest_t0))"
+
+expect_eq "start rootfs: a failure on any command leaves nothing behind" \
+  "cat rc=1 files=0 ld=empty
+false rc=1 files=0 ld=empty
+sleep rc=1 files=0 ld=empty
+ok rc=0 files=5 ld=set" "$(cat "$work/rootfs.txt")"
 
 if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
   expect_rc "ldd hang: capture finishes with rc 0" 0 "$(rc_of lddhang)"

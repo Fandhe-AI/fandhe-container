@@ -51,7 +51,7 @@ fn run_env(args: &[&str], envs: &[(&str, &std::ffi::OsStr)]) -> Output {
 
 /// [`run_env`] の実体。起動する実行ファイルを `exe` で指定する。
 fn run_exe_env(exe: &std::path::Path, args: &[&str], envs: &[(&str, &std::ffi::OsStr)]) -> Output {
-    let mut child = Command::new(exe)
+    let child = Command::new(exe)
         .args(args)
         // PATH 探索の opt-in を環境から持ち込まず、結果を決定的にする（PLUG-11）。
         .env_remove("FANDHE_CONTAINER_PLUGIN_PATH_SEARCH")
@@ -61,8 +61,13 @@ fn run_exe_env(exe: &std::path::Path, args: &[&str], envs: &[(&str, &std::ffi::O
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn fandhe-container");
-    let out_rx = spawn_reader(child.stdout.take().expect("stdout is piped"));
-    let err_rx = spawn_reader(child.stderr.take().expect("stderr is piped"));
+    collect(child)
+}
+
+/// 起動済みの CLI の終了と出力を期限つきで待つ（REPAIR-5）。呼び出し側が取り出した・pipe でない出力は空になる。
+fn collect(mut child: std::process::Child) -> Output {
+    let out_rx = child.stdout.take().map(spawn_reader);
+    let err_rx = child.stderr.take().map(spawn_reader);
 
     let deadline = Instant::now() + CHILD_TIMEOUT;
     let status = loop {
@@ -85,12 +90,14 @@ fn run_exe_env(exe: &std::path::Path, args: &[&str], envs: &[(&str, &std::ffi::O
     };
     let collect_deadline = Instant::now() + REAP_TIMEOUT;
     let remaining = || collect_deadline.saturating_duration_since(Instant::now());
-    let stdout = out_rx
-        .recv_timeout(remaining())
-        .expect("stdout was not collected within the deadline");
-    let stderr = err_rx
-        .recv_timeout(remaining())
-        .expect("stderr was not collected within the deadline");
+    let stdout = out_rx.map_or_else(Vec::new, |rx| {
+        rx.recv_timeout(remaining())
+            .expect("stdout was not collected within the deadline")
+    });
+    let stderr = err_rx.map_or_else(Vec::new, |rx| {
+        rx.recv_timeout(remaining())
+            .expect("stderr was not collected within the deadline")
+    });
     Output {
         status,
         stdout,
@@ -478,6 +485,7 @@ fn cli1_exec_usage_errors() {
         &["exec", "--timeout", "99999", "c1", "/bin/true"],
         &["exec", "--env", "KEY", "c1", "/bin/true"],
         &["exec", "--env-file"],
+        &["exec", "-i", "--interactive", "c1", "/bin/true"],
     ] {
         assert_failure(&run(a), 2, USAGE_JSON);
     }
@@ -1125,6 +1133,22 @@ impl ExecRerun {
             &[(FAST_GRACE.0, std::ffi::OsStr::new(FAST_GRACE.1))],
         )
     }
+
+    /// [`Self::run_with`] で、標準入出力を呼び出し側が選べるよう起動前の `Command` を返す（stderr は pipe）。
+    fn command(&self, scenario: &str, options: &[&str]) -> Command {
+        std::fs::write(self.dir.join("scenario"), scenario).expect("scenario");
+        let mut cmd = Command::new(&self.cli);
+        cmd.args(["--root", &self.root_s, "exec"])
+            .args(options)
+            .args(["c1", "/bin/true"])
+            .env("FANDHE_CONTAINER_TEST_SYSTEMD_RUN", &self.scope.systemd_run)
+            .env("XDG_RUNTIME_DIR", &self.scope.xdg)
+            .env(FAST_GRACE.0, FAST_GRACE.1)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1322,6 +1346,176 @@ fn sup6_cli1_rerun_real_child_fails_closed_when_parent_pid_mismatches() {
         "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNAVAILABLE\",\"message\":\"the exec parent is gone\"}\n"
     );
     assert!(out.stdout.is_empty());
+}
+
+/// SUP-6・CLI-1（#2712）: コマンドの標準出力と標準エラーは混ざらずに届く。標準入力は `--interactive` のときだけ
+/// EOF まで届き、pipe の容量を超えても欠けない。
+#[cfg(target_os = "linux")]
+#[test]
+fn sup6_cli1_2712_rerun_relays_the_standard_streams() {
+    use std::io::Write as _;
+
+    let t = ExecRerun::new("rr-stdio");
+    let input: Vec<u8> = (0..1u32 << 18).flat_map(u32::to_le_bytes).collect();
+    for (options, want) in [
+        (&[][..], &[][..]),
+        (&["-i"], &input),
+        (&["--interactive"], &input),
+    ] {
+        let mut child = t
+            .command("start; printf 'warn' >&2; cat; marker; exit 3", options)
+            .spawn()
+            .expect("spawn");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let data = input.clone();
+        // `--interactive` が無ければ誰も読まないので、書き込みの失敗は見ない。
+        let writer = thread::spawn(move || drop(stdin.write_all(&data)));
+        let out = collect(child);
+        writer.join().expect("writer");
+        assert_eq!(out.status.code(), Some(3), "{options:?}");
+        assert_eq!(out.stdout.len(), want.len(), "{options:?}");
+        assert!(out.stdout == want, "{options:?}: the bytes differ");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "warn", "{options:?}");
+    }
+}
+
+/// SUP-6・CLI-1（#2712）: 標準出力の読み手が先に閉じたら（`exec ... | head -1`）、コマンドの書き込みも失敗して終わる。
+/// 終了コードはコマンドのもので、エラー行は出ない。
+#[cfg(target_os = "linux")]
+#[test]
+fn sup6_cli1_2712_rerun_stops_the_output_when_the_reader_closes() {
+    let t = ExecRerun::new("rr-epipe");
+    let mut child = t
+        .command("start; yes; marker; exit 5", &["--timeout", "20"])
+        .spawn()
+        .expect("spawn");
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut first = [0u8; 2];
+    stdout.read_exact(&mut first).expect("first line");
+    assert_eq!(&first, b"y\n");
+    drop(stdout);
+    let out = collect(child);
+    assert_eq!(out.status.code(), Some(5));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
+/// ERR-1・ERR-2・REPAIR-5（#2712）: 利用者側の読み書きが失敗したとき・期限までに読まれないときは、コマンドが成功しても
+/// 構造化エラーで終わる（欠けた入出力を成功に見せない）。
+#[cfg(target_os = "linux")]
+#[test]
+fn err1_repair5_2712_incomplete_relay_is_reported() {
+    let t = ExecRerun::new("rr-short");
+    let error = |code: &str, message: &str| {
+        format!(
+            "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{code}\",\"message\":\"{message}\"}}\n"
+        )
+    };
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full");
+    let out = collect(
+        t.command("start; echo lost; marker; exit 0", &[])
+            .stdout(full)
+            .spawn()
+            .expect("spawn"),
+    );
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        error("UNAVAILABLE", "failed to write the command output")
+    );
+
+    // ディレクトリの read は EISDIR になる。
+    let out = collect(
+        t.command("start; cat; marker; exit 0", &["-i"])
+            .stdin(std::fs::File::open("/").expect("open /"))
+            .spawn()
+            .expect("spawn"),
+    );
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        error("UNAVAILABLE", "failed to read the standard input")
+    );
+
+    // 読み手の pipe（64 KiB）を超え、中継の pipe と合わせれば収まる量。子は終わるが、中継は期限まで詰まる。
+    let mut child = t
+        .command(
+            "start; head -c 100000 /dev/zero; marker; exit 0",
+            &["--timeout", "1"],
+        )
+        .spawn()
+        .expect("spawn");
+    let unread = child.stdout.take().expect("stdout");
+    let out = collect(child);
+    drop(unread);
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        error(
+            "TIMEOUT",
+            "exec timed out while relaying the command output"
+        )
+    );
+}
+
+/// ERR-1・ERR-2（#2712）: コマンドの標準エラーを書けなければ、コマンドが成功しても UNAVAILABLE（9）で終わる。
+/// エラー行も同じ書き先なので読めず、終了コードだけが伝わる。標準出力は欠けない。
+#[cfg(target_os = "linux")]
+#[test]
+fn err1_2712_unwritable_stderr_is_reported() {
+    let t = ExecRerun::new("rr-errfull");
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full");
+    let out = collect(
+        t.command("start; echo out; echo lost >&2; marker; exit 0", &[])
+            .stderr(full)
+            .spawn()
+            .expect("spawn"),
+    );
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");
+}
+
+/// SEC-1・SUP-6（#2712）: 委譲スコープの内側は、標準入出力が pipe でなければ実行役へ渡さず拒否する（目印の環境変数を手で
+/// 与えても、利用者の端末やファイルの fd はコンテナへ渡らない）。pipe なら実行役（拒否を返す偽物）まで届く。
+#[cfg(target_os = "linux")]
+#[test]
+fn sec1_sup6_2712_inner_cli_refuses_streams_that_are_not_pipes() {
+    let t = ExecRerun::new("rr-fifo");
+    let refused = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"the standard streams inside the user scope must be pipes\"}\n";
+    let inner = "FANDHE_CONTAINER_TEST_EXEC_REJECT=1 exec \"$@\"";
+    for (redirect, options, code) in [
+        ("> \"$d/file\"", &[][..], 5),
+        ("< /dev/null", &["-i"], 5),
+        // `-i` が無ければ標準入力は渡さないので、種類を問わない。
+        ("< /dev/null", &[], 6),
+        ("", &["-i"], 6),
+    ] {
+        let out = t.run_with(&format!("{inner} {redirect}"), options);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{redirect} {options:?}: {stderr}"
+        );
+        if code == 5 {
+            assert_eq!(stderr, refused, "{redirect} {options:?}");
+        } else {
+            assert!(
+                stderr.ends_with(REJECTED_JSON),
+                "{redirect} {options:?}: {stderr}"
+            );
+        }
+    }
+    // stderr が pipe でない場合は、エラー行もそのファイルへ出る。
+    let out = t.run_with(&format!("{inner} 2> \"$d/file\""), &[]);
+    assert_eq!(out.status.code(), Some(5));
+    let file = std::fs::read_to_string(t.dir.join("file")).expect("file");
+    assert!(file.ends_with(refused), "{file}");
 }
 
 /// 自プロセスの上限を下げ、以後は子もスレッドも作れなくするシナリオの 1 行（#4929）。

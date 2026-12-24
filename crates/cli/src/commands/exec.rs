@@ -11,8 +11,11 @@
 //!   配線を行う。親は子の終了コードを引き継ぎ、計測（`OpRecorder`、操作名 `exec`）は実行した側が 1 回だけ
 //!   行う（REPAIR-4）。
 //!
+//! 標準入出力（#2712）: スコープの外側の CLI が利用者の fd とコマンドの間を pipe で中継する。標準入力は `--interactive` のときだけ
+//! （先読みするので、コマンドが読まなかった分は失われる）。利用者の fd（端末・ファイル）はコンテナへ渡さない（`ensure_pipe`）。
+//!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - コマンドの標準入出力は `/dev/null` に固定。cwd・ユーザーの指定も無い。
+//! - 端末（tty。#5863）の割り当て・cwd・ユーザーの指定（#2712）は無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。担当は #2688）。
 //! - sink が書き始めた後に詰まった失敗通知と、置き場の上限を超えた通知は出し直さない（`UndeliveredNotices`。SEC-4）。
 //! - rootful の起動（`start` が `PERMISSION_DENIED`）は対象外。healthcheck の配線は #2441。非 Linux は plugin 経由（TASK-125）で、
@@ -48,11 +51,13 @@ pub(super) fn run_exec(
 mod linux {
     use std::ffi::{OsStr, OsString};
     use std::io::Read;
-    use std::os::fd::BorrowedFd;
+    use std::os::fd::{AsFd as _, BorrowedFd};
+    use std::os::unix::fs::FileTypeExt as _;
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
-    use std::sync::LazyLock;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, LazyLock, OnceLock};
     use std::time::{Duration, Instant};
 
     use fandhe_container_core::audit_log::{AuditSink, AuditedRejection, UndeliveredNotices};
@@ -129,7 +134,7 @@ mod linux {
     }
 
     /// 本番の実行役: supervisor の通しの入口（launch 時 env を重ねる版。healthcheck と同じ env の規則）。
-    /// 作成通知つきの入口を使い、標準入出力は `/dev/null`（`ExecStdio::NONE`）に固定する。
+    /// 作成通知つきの入口を使う。`stdio` は [`scoped_stdio`] が pipe と確かめた fd（指定の無い番号は `/dev/null`）。
     fn production_runner(
         record: &StateRecord,
         pidfd: BorrowedFd<'_>,
@@ -137,6 +142,7 @@ mod linux {
         ctx: &RunContext<'_>,
         timeout: Duration,
         audit: &dyn AuditSink,
+        stdio: ExecStdio<'_>,
     ) -> Result<ExecExit, AuditedRejection<TraitError>> {
         run_command_with_pidfd_output_notify(
             record,
@@ -146,7 +152,7 @@ mod linux {
             audit,
             ExecLaunchIo {
                 launch_env: ctx.launch_env,
-                stdio: ExecStdio::NONE,
+                stdio,
                 on_created: Some(ctx.on_created),
                 cancel: None,
                 signal: None,
@@ -185,9 +191,9 @@ mod linux {
     ///   （通常 125 / 126 / 127）。分離違反の拒否は supervisor 側で層 `entrypoint` の監査に 1 件記録済み。
     /// - 拒否・期限超過・到達不能（`run_command_with_pidfd` の `Err`、pidfd の受け渡しの失敗等）: エラーコードを ERR-2 の
     ///   `OCI_EXIT_*`（1〜10）に写し、stderr に `{"code","message"}` の 1 行を出す。
-    /// - コマンド自身の終了コード 1〜10 は `OCI_EXIT_*` と重なる。見分けは stderr の構造化エラー行の有無（あれば
-    ///   基盤側の失敗、無ければコマンドの終了コード。docker exec と同じ）。`AuditDelivery::SinkFailed` の固定スキーマ
-    ///   1 行の通知（`event` は `audit_write_failure`）は構造化エラー行ではない。sink が出し、出せなければ main が出す。
+    /// - コマンド自身の終了コード 1〜10 は `OCI_EXIT_*` と重なり、**確実には見分けられない**。基盤側の失敗は stderr の
+    ///   最後に構造化エラー行を出すが、コマンドの stderr も同じ所へ流れ、同じ形の行を書ける。コマンドの stderr が改行で
+    ///   終わらなければ、エラー行はその行の続きに出る。
     fn child_exit_code(exit: ChildExit) -> u8 {
         let code = match exit {
             ChildExit::Exited(n) => u8::try_from(n).ok(),
@@ -331,6 +337,40 @@ mod linux {
         code.unwrap_or(OCI_EXIT_INTERNAL.get())
     }
 
+    /// `fd` が pipe（FIFO）でなければ拒否する（SEC-1）。目印の環境変数を手で与えて内側を直接走らせたときに、利用者の
+    /// 端末やファイルの fd をコンテナへ渡さないため。
+    fn ensure_pipe(fd: BorrowedFd<'_>) -> Result<(), TraitError> {
+        let kind = fd
+            .try_clone_to_owned()
+            .and_then(|fd| std::fs::File::from(fd).metadata())
+            .map(|m| m.file_type());
+        match kind {
+            Ok(k) if k.is_fifo() => Ok(()),
+            _ => Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "the standard streams inside the user scope must be pipes",
+            )),
+        }
+    }
+
+    /// 委譲スコープの内側で、コマンドへ渡す標準入出力（外側の CLI が作った pipe）を組む。
+    fn scoped_stdio<'a>(
+        interactive: bool,
+        stdin: BorrowedFd<'a>,
+        stdout: BorrowedFd<'a>,
+        stderr: BorrowedFd<'a>,
+    ) -> Result<ExecStdio<'a>, TraitError> {
+        let stdin = interactive.then_some(stdin);
+        for fd in stdin.into_iter().chain([stdout, stderr]) {
+            ensure_pipe(fd)?;
+        }
+        Ok(ExecStdio {
+            stdin,
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+        })
+    }
+
     /// 再実行した子が「CLI として最後まで走った」ことを親へ伝える目印ファイルの絶対パス（環境変数）。
     /// systemd-run 自身の失敗（スコープ登録の失敗・user マネージャの stale ソケット等）は、子の CLI が走らないため
     /// 目印が作られず、親が「コマンドの失敗」と取り違えない（終了コード 1〜10 は ERR-2 と重なるため。ERR-2・SUP-6）。
@@ -375,9 +415,9 @@ mod linux {
     }
     /// 親が子を `SIGKILL` した後の回収待ちの上限（無期限に待たない。REPAIR-5）。
     const REAP_BOUND: Duration = Duration::from_secs(2);
-    /// systemd-run の stderr を一度に読む量と、捕捉を終えるのを待つ上限。
+    /// systemd-run の stderr を一度に読む量と、子の後に残った出力を流す時間の下限。
     const STDERR_CHUNK: usize = 4096;
-    const STDERR_DRAIN_WAIT: Duration = Duration::from_secs(1);
+    const DRAIN_WAIT: Duration = Duration::from_secs(1);
     /// 子の終了待ちの確認間隔。
     const WAIT_POLL: Duration = Duration::from_millis(20);
 
@@ -495,23 +535,29 @@ mod linux {
     /// systemd-run の stderr を、開始行までは捨て、以降を親の stderr へ流しながら読み切る（ERR-1・ERR-2）。
     /// 子は最初の出力として開始行（`<接頭辞><nonce>\n`）を同じ pipe へ書くため、pipe 内の順序で wrapper の診断と
     /// 子の出力が分かれる。1 回の read に両方が入っても開始行の位置で切る。開始行が現れないまま終わったときは
-    /// 何も流さない（子が走っていない＝wrapper の失敗。親は固定文言の構造化エラーにする）。終了で `done` を立てる。
+    /// 何も流さない（子が走っていない＝wrapper の失敗。親は固定文言の構造化エラーにする）。
+    /// 戻り値は最初の読み書きの失敗（書けなくても読み続ける）。書き先が閉じただけなら失敗にしない（[`relay`] と同じ）。
     /// 書き込みは `out()`（本番は stderr のロック）を通し、`guard` が切り離された後は書かない（ERR-1。
     /// 親が待ち終えた後に最終のエラー行より後へ書かない。[`LateWriteGuard`]）。切り離した後も EOF まで読み捨てる
     /// （読み端を閉じると、まだ走る子が SIGPIPE で死に、親の `try_wait` が本来の終了状態でなくそれを拾う）。
     fn forward_after_start<W: std::io::Write>(
         mut stderr: impl Read,
         nonce: String,
-        done: std::sync::Arc<std::sync::atomic::AtomicBool>,
         guard: LateWriteGuard,
         out: impl Fn() -> W,
-    ) {
+    ) -> std::io::Result<()> {
         let needle = format!("{START_LINE_PREFIX}{nonce}\n").into_bytes();
         let mut scan: Vec<u8> = Vec::new();
         let mut started = false;
         let mut abandoned = false;
+        let mut result = Ok(());
         let mut buf = [0u8; STDERR_CHUNK];
-        while let Ok(n) = stderr.read(&mut buf) {
+        loop {
+            let n = match stderr.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return result.and(Err(e)),
+            };
             let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
                 break;
             };
@@ -536,28 +582,128 @@ mod linux {
                 }
             };
             if !rest.is_empty() && !abandoned {
-                abandoned = matches!(guard.write_locked(out(), rest), GuardedWrite::Abandoned);
+                match guard.write_locked(out(), rest) {
+                    GuardedWrite::Abandoned => abandoned = true,
+                    GuardedWrite::Written(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                        result = result.and(Err(e));
+                    }
+                    GuardedWrite::Written(_) => {}
+                }
             }
             if started {
                 scan.clear();
             }
         }
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        result
     }
 
-    /// 子が終わった直後の出力を取りこぼさないよう、転送の終了（`drained`）を `wait` だけ待ち、転送を切り離す。
-    /// 戻った後は転送のスレッドが書かない（以後に出す最終のエラー行より後へ子の出力が出ない。ERR-1・REPAIR-5）。
-    /// 転送は切り離した後も読み捨てを続けるので、子に SIGPIPE を起こさない。
-    fn await_drain(
-        drained: &std::sync::atomic::AtomicBool,
-        forwarding: &LateWriteGuard,
-        wait: Duration,
-    ) {
-        let deadline = Instant::now() + wait;
-        while !drained.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+    /// `from` を `to` へ EOF まで写す。書き先が閉じた（`exec ... | head -1` 等）なら止めるだけで、失敗にしない。
+    /// 戻ると両端が閉じ、相手には EOF（標準入力）か `EPIPE`（標準出力）が伝わる。
+    fn relay(mut from: impl Read, mut to: impl std::io::Write) -> std::io::Result<()> {
+        match std::io::copy(&mut from, &mut to) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// 自プロセスの標準入出力の複製（std のバッファを通さずに読み書きする）。
+    fn raw_stdio(fd: BorrowedFd<'_>) -> std::io::Result<std::fs::File> {
+        fd.try_clone_to_owned().map(std::fs::File::from)
+    }
+
+    /// 旗が立つのを `deadline` まで待ち、立ったかを返す（過ぎていても 1 回は見る）。
+    fn wait_flag(flag: &AtomicBool, deadline: Instant) -> bool {
+        while !flag.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return false;
+            }
             std::thread::sleep(WAIT_POLL);
         }
+        true
+    }
+
+    /// 子が終わった直後の出力を取りこぼさないよう、転送の終了（`drained`）を `deadline` まで待ち、転送を切り離す。
+    /// 戻り値は流し切れたか。戻った後は転送のスレッドが書かない（以後に出す最終のエラー行より後へ子の出力が
+    /// 出ない。ERR-1・REPAIR-5）。転送は切り離した後も読み捨てを続けるので、子に SIGPIPE を起こさない。
+    fn await_drain(drained: &AtomicBool, forwarding: &LateWriteGuard, deadline: Instant) -> bool {
+        let done = wait_flag(drained, deadline);
         forwarding.abandon();
+        done
+    }
+
+    /// 子の 3 本の pipe と自プロセスの標準入出力をつなぐ中継（スレッド）の状態。
+    #[derive(Default)]
+    struct Relays {
+        stdout_done: Arc<AtomicBool>,
+        stderr_done: Arc<AtomicBool>,
+        stderr_guard: LateWriteGuard,
+        /// 利用者側の読み書きの失敗（最初の 1 件の固定文言）。黙って欠けた入出力を成功に見せないため。
+        failure: Arc<OnceLock<&'static str>>,
+    }
+
+    impl Relays {
+        /// 中継を始める。標準入力（`child.stdin` があるときだけ）は終わりを待たない（端末の read で止まっていてよく、
+        /// プロセスの終了で消える）。失敗はスレッドか fd の複製を作れないときで、呼び出し側が子を回収する。先に始めた
+        /// 標準エラーの転送は切り離すので、回収中の子の出力は最終のエラー行より後に出ない（ERR-1）。
+        fn start(&self, child: &mut std::process::Child, nonce: String) -> std::io::Result<()> {
+            self.spawn_all(child, nonce)
+                .inspect_err(|_| self.stderr_guard.abandon())
+        }
+
+        fn spawn_all(&self, child: &mut std::process::Child, nonce: String) -> std::io::Result<()> {
+            let spawn = |name: &str, job: Box<dyn FnOnce() + Send>| {
+                std::thread::Builder::new()
+                    .name(name.into())
+                    .spawn(job)
+                    .map(drop)
+            };
+            let missing = || std::io::Error::other("the child pipe is missing");
+            let from = child.stderr.take().ok_or_else(missing)?;
+            let guard = self.stderr_guard.clone();
+            let (done, failure) = (Arc::clone(&self.stderr_done), Arc::clone(&self.failure));
+            spawn(
+                "exec-stderr",
+                Box::new(move || {
+                    if forward_after_start(from, nonce, guard, || std::io::stderr().lock()).is_err()
+                    {
+                        let _ = failure.set("failed to write the command output");
+                    }
+                    done.store(true, Ordering::SeqCst);
+                }),
+            )?;
+            let from = child.stdout.take().ok_or_else(missing)?;
+            let to = raw_stdio(std::io::stdout().as_fd())?;
+            let (done, failure) = (Arc::clone(&self.stdout_done), Arc::clone(&self.failure));
+            spawn(
+                "exec-stdout",
+                Box::new(move || {
+                    if relay(from, to).is_err() {
+                        let _ = failure.set("failed to write the command output");
+                    }
+                    done.store(true, Ordering::SeqCst);
+                }),
+            )?;
+            if let Some(to) = child.stdin.take() {
+                let from = raw_stdio(std::io::stdin().as_fd())?;
+                let failure = Arc::clone(&self.failure);
+                spawn(
+                    "exec-stdin",
+                    Box::new(move || {
+                        // `&to` を渡し、失敗を記録してから書き端を閉じる（EOF で終わった子を成功と見せない）。
+                        if relay(from, &to).is_err() {
+                            let _ = failure.set("failed to read the standard input");
+                        }
+                    }),
+                )?;
+            }
+            Ok(())
+        }
+
+        /// 出力の中継の終わりを `deadline` まで待ち、流し切れたかを返す。
+        fn finish(&self, deadline: Instant) -> bool {
+            let stdout = wait_flag(&self.stdout_done, deadline);
+            await_drain(&self.stderr_done, &self.stderr_guard, deadline) && stdout
+        }
     }
 
     /// 呼び出しプロセスを user マネージャの委譲スコープへ移すため、自分自身を `systemd-run --user --scope` で
@@ -566,14 +712,15 @@ mod linux {
     /// - 理由: core の cgroup 参加（`exec/cgroup_join.rs`）は移動元と移動先の共通祖先の `cgroup.procs` への書き込み権を要し、
     ///   ログインセッションの cgroup からでは祖先が root 所有で `PermissionDenied` になる。委譲済みの user マネージャ
     ///   配下の scope で実行する。
-    /// - 子が終了コードと stderr の構造化エラー行を決め、親は終了コードだけを引き継ぐ（stdout は継承。
-    ///   stderr は子の開始行までの wrapper の診断を捨て、以降を流す）。
+    /// - 子が終了コードと stderr の構造化エラー行を決め、親は終了コードを引き継いで標準入出力を中継する（[`Relays`]。
+    ///   stderr は子の開始行までの wrapper の診断を捨て、以降を流す）。出力を期限までに流し切れなければ `Timeout`、
+    ///   利用者側の読み書きに失敗すれば `Unavailable`（欠けた入出力を成功に見せない）。
     /// - 親は全体の期限（`timeout` + 猶予）の間だけ待ち、超えたら子を止めて回収し `Timeout` を返す（REPAIR-5）。
     ///   子が目印を作らずに終わったとき（systemd-run 自身の失敗）は固定文言の構造化エラーにする。
     ///   前提（systemd-run・user マネージャ）が満たせないときは exec せず失敗する（fail-closed）。
     /// - 戻り値の後ろは「計測を子が行った」かどうか（起動前の失敗・wrapper の失敗・親の期限切れは親が計測する。
     ///   REPAIR-4）。
-    fn rerun_in_user_scope(timeout: Duration) -> (CliExit, bool) {
+    fn rerun_in_user_scope(timeout: Duration, interactive: bool) -> (CliExit, bool) {
         let started = Instant::now();
         let start_ms = monotonic_now_ms();
         let fail = |code: ErrorCode, msg: &str| (CliExit::Error(CliError::new(code, msg)), false);
@@ -612,7 +759,12 @@ mod linux {
             cmd.env(DEADLINE_MS_ENV, deadline.to_string());
         }
         cmd.env(PARENT_PID_ENV, std::process::id().to_string());
-        cmd.stderr(std::process::Stdio::piped());
+        cmd.stdin(if interactive {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(_) => {
@@ -622,28 +774,15 @@ mod linux {
                 );
             }
         };
-        let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let forwarding = LateWriteGuard::new();
-        match child.stderr.take() {
-            Some(stderr) => {
-                let (nonce, flag) = (start_nonce.clone(), std::sync::Arc::clone(&drained));
-                let guard = forwarding.clone();
-                // 生成失敗は panic させず、起動済みの子を止めて回収してから構造化エラーにする。
-                let spawned = std::thread::Builder::new()
-                    .name("exec-stderr".into())
-                    .spawn(move || {
-                        forward_after_start(stderr, nonce, flag, guard, || std::io::stderr().lock())
-                    });
-                if spawned.is_err() {
-                    let _ = kill_and_reap(&mut child);
-                    let _ = std::fs::remove_file(&marker);
-                    return fail(
-                        ErrorCode::Unavailable,
-                        "failed to start the stderr forwarder for the user scope command",
-                    );
-                }
-            }
-            None => drained.store(true, std::sync::atomic::Ordering::SeqCst),
+        let relays = Relays::default();
+        // 中継を始められなければ panic させず、起動済みの子を止めて回収してから構造化エラーにする。
+        if relays.start(&mut child, start_nonce).is_err() {
+            let _ = kill_and_reap(&mut child);
+            let _ = std::fs::remove_file(&marker);
+            return fail(
+                ErrorCode::Unavailable,
+                "failed to relay the standard streams of the user scope command",
+            );
         }
         let deadline = started
             .checked_add(timeout)
@@ -657,7 +796,14 @@ mod linux {
                 Err(e) => break Some(Err(e)),
             }
         };
-        await_drain(&drained, &forwarding, STDERR_DRAIN_WAIT);
+        // 子が終わっていれば、読み手が遅くても（`| less` 等）全体の期限までは残りの出力を流す。
+        let now = Instant::now();
+        let short = now + DRAIN_WAIT;
+        let drain_deadline = match waited {
+            None => short,
+            Some(_) => started.checked_add(timeout).map_or(short, |d| d.max(short)),
+        };
+        let relayed = relays.finish(drain_deadline);
         // 待機が期限切れと判定した後の drain 待機中に子が終了していることがある。終了していれば本当の終了状態を採用し、
         // 親の timeout として捨てない（子が目印を書いて終わっていれば `ran` もその結果を反映する）。
         if waited.is_none() {
@@ -684,7 +830,17 @@ mod linux {
                     "failed to wait for the user scope command",
                 )
             }
-            Some(Ok(status)) if ran => (CliExit::Executed(status_to_code(status)), true),
+            Some(Ok(status)) if ran => {
+                let failed = |code, msg| (CliExit::Error(CliError::new(code, msg)), true);
+                match relays.failure.get() {
+                    Some(msg) => failed(ErrorCode::Unavailable, *msg),
+                    None if !relayed => failed(
+                        ErrorCode::Timeout,
+                        "exec timed out while relaying the command output",
+                    ),
+                    None => (CliExit::Executed(status_to_code(status)), true),
+                }
+            }
             Some(Ok(_)) => fail(
                 ErrorCode::Unavailable,
                 "the user scope wrapper failed before running the command",
@@ -692,7 +848,7 @@ mod linux {
         }
     }
 
-    /// 本番入口の `exec`。コマンドの終了コードで終了し（stderr は空）、基盤側の失敗は構造化エラー 1 行で終了する。
+    /// 本番入口の `exec`。コマンドの終了コードで終了し、基盤側の失敗は構造化エラー 1 行で終了する。
     ///
     /// 不正入力・コンテナ不在・非稼働は委譲スコープへ移る前に断る。通ったら（まだ委譲スコープの外なら）自分自身を
     /// 委譲スコープで再実行し、スコープ内の実行が本体を行う。全体の成否とレイテンシは 1 回だけ計測する（REPAIR-4）。
@@ -774,15 +930,27 @@ mod linux {
             let Some(remaining) = remaining_budget(args.timeout, started.elapsed()) else {
                 return (budget_exhausted(), false);
             };
-            return rerun_in_user_scope(remaining);
+            return rerun_in_user_scope(remaining, args.interactive);
         }
         // 親の絶対期限が読めない場合に備え、入口からの残りを上限にする（`scoped_timeout` はさらに小さい方を採る）。
         let Some(remaining) = remaining_budget(args.timeout, started.elapsed()) else {
             return (budget_exhausted(), false);
         };
+        let (stdin, stdout, stderr) = (std::io::stdin(), std::io::stdout(), std::io::stderr());
+        let stdio = match scoped_stdio(
+            args.interactive,
+            stdin.as_fd(),
+            stdout.as_fd(),
+            stderr.as_fd(),
+        ) {
+            Ok(s) => s,
+            Err(e) => return (failure(&e), false),
+        };
+        let run: &Runner<'_> = &|record, pidfd, request, ctx, timeout, audit| {
+            production_runner(record, pidfd, request, ctx, timeout, audit, stdio)
+        };
         let source = production_exec_pidfd_source(&store);
-        let (source, runner): (&dyn ExecPidfdSource, &Runner<'_>) =
-            (source.as_ref(), &production_runner);
+        let (source, runner): (&dyn ExecPidfdSource, &Runner<'_>) = (source.as_ref(), run);
         #[cfg(feature = "start-test-support")]
         let (source, runner) = test_rejection::replace(source, runner);
         let result = exec_in_container(

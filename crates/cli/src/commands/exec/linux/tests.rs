@@ -795,7 +795,8 @@ fn err1_5671_forwarder_does_not_write_after_the_drain_wait_expires() {
                 out: Arc::clone(&out),
                 wrote: wrote_tx.clone(),
             };
-            forward_after_start(reader, "n1".into(), done, guard, make);
+            forward_after_start(reader, "n1".into(), guard, make).unwrap();
+            done.store(true, Ordering::SeqCst);
         })
     };
     // 開始行と子の 1 行を 1 回で書く（PIPE_BUF 以下なので 1 回の read で読まれる）。
@@ -806,7 +807,7 @@ fn err1_5671_forwarder_does_not_write_after_the_drain_wait_expires() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the child output before the deadline is forwarded");
     // 書き端を開いたままなので転送は終わらず、待ちは期限で終わる。
-    await_drain(&drained, &forwarding, Duration::from_millis(1));
+    assert!(!await_drain(&drained, &forwarding, Instant::now()));
     assert!(!drained.load(Ordering::SeqCst));
     out.lock().unwrap().extend_from_slice(b"final\n");
     // pipe の容量（Linux の既定 64 KiB）を超えて書く。読み端が閉じれば書き込みは途中で BrokenPipe になり、
@@ -822,6 +823,26 @@ fn err1_5671_forwarder_does_not_write_after_the_drain_wait_expires() {
         "before\nfinal\n"
     );
     assert!(drained.load(Ordering::SeqCst));
+}
+
+/// ERR-1（#2712）: 標準エラーの転送を始めた後に中継の開始が失敗したら（ここでは標準出力の pipe が無い）、転送は
+/// 切り離されていて、回収中の子の出力を最終のエラー行より後に書かない。
+#[test]
+fn err1_2712_failed_relay_start_abandons_the_stderr_forwarder() {
+    let mut child = Command::new("/bin/true")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let relays = Relays::default();
+    let err = relays.start(&mut child, "n1".into()).unwrap_err();
+    assert_eq!(err.to_string(), "the child pipe is missing");
+    assert!(child.stderr.is_none(), "the forwarder owns the stderr pipe");
+    assert!(matches!(
+        relays.stderr_guard.write_locked(Vec::new(), b"late\n"),
+        GuardedWrite::Abandoned
+    ));
+    child.wait().unwrap();
 }
 
 /// SUP-12・SUP-6・#2713・#2626: create の起動オプション文書の env（世代が記録と一致するもの）は、launch と同じく

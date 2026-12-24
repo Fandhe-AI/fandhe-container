@@ -14,12 +14,12 @@
 //! `list` は core の状態ストアを読んで stdout へタブ区切りで一覧を出し、`logs` は存在確認の後に supervisor の
 //! `logs::read_container_log_with` でコンテナログ（`<state_root>/@container-logs`）を古い順に stdout へ出す
 //! （`--follow` / `--tail` / `--stream` / `--escape` つき。TASK-79.3・#640・#1543・#2447。`list_logs` module）。
-//! `exec [--env KEY=VALUE]... [--env-file <path>]... [--timeout <秒>] <id> <path> [<arg>...]` は稼働中コンテナの中でコマンドを実行する（SUP-6・SEC-4・CLI-1・#2626。`exec` module）。
+//! `exec [-i|--interactive] [--env KEY=VALUE]... [--env-file <path>]... [--timeout <秒>] <id> <path> [<arg>...]` は稼働中コンテナの中でコマンドを実行する（SUP-6・SEC-4・CLI-1・#2626。`exec` module）。
 //! supervisor の制御チャネルから起動時 pidfd の複製を受け取り（`state.json` の pid からの縮退はしない）、`default_audit_sink` の sink を
 //! 渡して supervisor の `run_command_with_pidfd` を呼ぶ。拒否は `<状態ルート>/@audit.log` に 1 拒否 1 件で残り、sink を作れなければ exec しない。
 //! 終了コードはコマンド自身の値（`Signaled(s)` は `128 + s`。コマンドが起動できなかった場合は子の 125 / 126 / 127）で、基盤側の失敗だけが
-//! stderr に構造化エラー 1 行を出して ERR-2 の表の終了コードになる（コマンドの 1〜10 と重なるため、見分けは stderr の行の有無）。標準入出力は `/dev/null`
-//! 固定（未実装。REPAIR-3）。Linux のみ（非 Linux は他のコマンドと同じ plugin 解決で fail-closed）。
+//! stderr に構造化エラー 1 行を出して ERR-2 の表の終了コードになる（コマンドの 1〜10 とは確実には見分けられない）。標準出力・標準エラーは中継し、
+//! 標準入力は `--interactive` のときだけ中継する（#2712）。Linux のみ（非 Linux は他のコマンドと同じ plugin 解決で fail-closed）。
 //! `image ls` / `system df` / `image rm [--force]` / `image tag` / `image prune` は oci の管理 API（`image_management`）を呼ぶ
 //! （#2221・#2384・CLI-1・OCI-7。`image` module）。イメージストアの root は任意オプション `--image-root`（絶対パス）で、省略時は
 //! Linux で `<状態ルート>/.cri/images`、macOS ホストは既定なし、Windows ホストは `UNIMPLEMENTED`（`image_root` module・
@@ -269,9 +269,8 @@ pub enum CliExit {
     /// [`DoctorExitStatus::code`](crate::doctor::DoctorExitStatus::code)（0 / 3 / 4、書き込み失敗は 1）。stderr には何も書かない。
     Diagnosed(DoctorExitStatus),
     /// `exec` のコマンドが起動して終了した（または起動前に子が失敗した）。終了コードはコマンド自身の値
-    /// （`Exited(n)` は `n`、`Signaled(s)` は `128 + s`）で、stderr には何も書かない。コマンドの終了コード 1〜10 は
-    /// ERR-2 の `OCI_EXIT_*` と重なるため、基盤側の失敗かどうかは stderr の構造化エラー行（`CliExit::Error`）の有無で
-    /// 見分ける（SUP-6・CLI-1・#2626。`exec` module の doc）。
+    /// （`Exited(n)` は `n`、`Signaled(s)` は `128 + s`）で、CLI 自身は stderr に何も書かない。コマンドの終了コード 1〜10 は
+    /// ERR-2 の `OCI_EXIT_*` と重なり、確実には見分けられない（SUP-6・CLI-1。`exec` module の `child_exit_code` の doc）。
     Executed(u8),
 }
 

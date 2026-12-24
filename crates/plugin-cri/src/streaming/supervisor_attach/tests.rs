@@ -1252,6 +1252,18 @@ fn cri6_repair5_4287_reopen_is_a_separate_nonblocking_description_of_the_same_pi
     assert_eq!(fd_flags(&orig) & 0o4000, 0);
 }
 
+/// 本番のコンテナ本体の stdin の書き込み端を、所有者の uid で開き直して書ける（CRI-6・SUP-7・REPAIR-5・#5877）。
+///
+/// `None` でも attach は共有記述の経路で動いてしまうため、pipe の mode の変化をここで捕まえる。root は検査を素通りする。
+#[test]
+fn cri6_sup7_5877_reopen_accepts_the_init_stdin_pipe() {
+    let (_stdio, w, _out, _err) =
+        fandhe_container_core::exec::ChildStdio::pipes_with_stdin().expect("pipes");
+    let orig = File::from(OwnedFd::from(w));
+    let mut own = reopen_pipe_nonblocking(&orig).expect("reopen");
+    assert_eq!(own.write(b"in\n").expect("write"), 3);
+}
+
 /// pty master と socket は開き直さない（pty は新しい pty が割り当てられるため。CRI-6・REPAIR-5・#4287）。
 #[test]
 fn cri6_repair5_4287_reopen_refuses_pty_master_and_socket() {

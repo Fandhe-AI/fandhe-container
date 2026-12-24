@@ -13,7 +13,7 @@
 //! 本番の 4 ポート（Launcher・DependencyObserver・HealthSource・NetworkProvisioner）は cli crate が持つ（`stack -> core` の辺を張らない）。
 //! 実装済みを装わない（REPAIR-3）。未実装:
 //! - `completed` 条件の待機（未対応として止める）、`logs`（#622）の logs フラグ
-//! - 1 サービスの複数ネットワーク（CLI の `--network` が 1 回までのため拒否）、rootful（D13 待ち）
+//! - 1 サービスの複数ネットワーク（CLI の `--network` が 1 回までのため拒否）、rootful（D13 は承認済み・未実装。#5847）
 //! - `healthcheck`・`volumes`・`deploy`・`restart` 等、`create` に写す先の無いフィールド（[`create_argv`] が `UNIMPLEMENTED` で拒否する）
 //!
 //! 外部入力の扱い: サービス名と `Service` は TOML 由来。本モジュールはシェルもパスも組み立てずポートへ渡すだけで、

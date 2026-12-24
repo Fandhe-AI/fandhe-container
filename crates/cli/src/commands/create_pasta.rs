@@ -71,7 +71,7 @@ fn terr(code: ErrorCode, message: &'static str) -> TraitError {
 /// | ユーザー定義名 | Linux 以外 | あり | `Unimplemented`（net の固定文言。CLI-1） |
 /// | ユーザー定義名 | Linux 以外 | なし | `Unimplemented`（network 系の固定文言） |
 /// | ユーザー定義名 | rootful（euid 0 または信頼できる隣のランチャー） | あり | `InvalidArgument`（rootful は pasta を使わない。D13） |
-/// | ユーザー定義名 | rootful | なし | `Unimplemented`（rootful のユーザー定義名は D13 の判断待ち） |
+/// | ユーザー定義名 | rootful | なし | `Unimplemented`（D13 は承認済み・未実装。#3074・#5839） |
 /// | ユーザー定義名 | 隣のランチャーが信頼できない | 問わない | `FailedPrecondition`（直接経路へ落とさない。SUP-14） |
 /// | ユーザー定義名 | rootless | なし | `FailedPrecondition`（`pasta path is not configured`。既定のパスは持たない） |
 /// | ユーザー定義名 | rootless | あり | 定義を照合し（無ければ `NotFound`、pasta 構成でなければ `FailedPrecondition`）、解決して検証する |
@@ -101,7 +101,7 @@ pub(super) fn decide(
         (InstallKind::Rootful, Some(_)) => {
             Err(terr(ErrorCode::InvalidArgument, MSG_NOT_APPLICABLE))
         }
-        // rootful のユーザー定義名は D13 の判断待ち。後段へ落とさず、作成前に明示的に拒否する（fail-closed）。
+        // rootful のユーザー定義名は未実装（D13 は承認済み。#3074・#5839）。後段へ落とさず、作成前に明示的に拒否する（fail-closed）。
         (InstallKind::Rootful, None) => Err(terr(
             ErrorCode::Unimplemented,
             super::create_network::MSG_ROOTFUL,

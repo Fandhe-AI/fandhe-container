@@ -58,7 +58,7 @@ D1 A・D2 A・D3 A-1 に伴う変更。「済」は #4709 で完了したもの�
 本変更（#4709）の対象外で `Unimplemented` のまま（変えない）:
 
 - uid 0 の `create` でユーザー定義ネットワーク・`-p` を指定した場合（終了コード 8。D13）
-- rootful の network（user-defined network・`-p`・`up` の rootful）は D13（#3207）の判断待ちで `UNIMPLEMENTED`
+- rootful のユーザー定義ネットワークの利用（`create` の `--network`・`-p` と `up`）は、D13（#3207 で承認済み）の実装（#3074・#5839・#5847）がまだ無く `UNIMPLEMENTED`。`network create` は `bridge` の定義を書く（#5826）
 - rootful の POD の PortForward は #4708 の持ち越しで、恒久的な拒否ではない（[cri-streaming-server.md](cri-streaming-server.md)）
 
 ## 経緯と残る作業
@@ -66,7 +66,7 @@ D1 A・D2 A・D3 A-1 に伴う変更。「済」は #4709 で完了したもの�
 - 決定前（初版）に済んだこと: コード中の参照先を本書と #2241 に統一、拒否が `process.user` の照合より前に来ることのテスト固定、判断シートの整備（CLI の拒否と doctor の案内の追記、変更の棚卸しを含む）
 - 2026-11-13 の決定と #4709: code・試験・文書を `PermissionDenied` の恒久拒否へ差し替え（上の棚卸しの「済」）
 - #4710: doctor の notice・利用者向け doc・計測まわりの記述を決定に揃えた（上の棚卸しの「済」「変更なし」）
-- D13 待ちの rootful の network・`-p`・`up` は別判断で、本書の対象外
+- rootful の network・`-p`・`up`（D13。承認済み・未実装）は別の作業で、本書の対象外
 
 ## 判断事項（決定の記録）
 

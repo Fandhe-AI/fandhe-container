@@ -24,7 +24,7 @@ rootless のユーザー定義ネットワーク（pasta 構成）では、`crea
 | ---- | ---- |
 | ユーザー定義名の `--network` と rootless | 受理して文書へ記録する（#3329）。定義が無ければ `NOT_FOUND` |
 | `--network` なし・`none`・`host`・`container:` | `INVALID_ARGUMENT`（モードによらず） |
-| rootful（uid 0、または信頼できる特権ランチャーが CLI の隣にある） | `UNIMPLEMENTED`（v1 では対象外。D13 の判断待ち） |
+| rootful（uid 0、または信頼できる特権ランチャーが CLI の隣にある） | `UNIMPLEMENTED`（v1 では対象外。D13 は承認済み・未実装〔#3074 など〕） |
 
 エラーは固定の英文で、入力値を含めない。拒否は状態ルートの作成より前に行う。
 

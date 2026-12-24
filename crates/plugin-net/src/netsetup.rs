@@ -283,7 +283,7 @@ pub struct DeleteFailure<C> {
 
 /// カーネル操作の差し込み口。Linux では `LinuxNetsetup`（net の統合 API）、試験では fake を差す。
 ///
-/// net の内部の差し替え口は crate 内限定のため、plugin-cri 側にこの口を置く（TASK-114.4）。
+/// net の内部の差し替え口は crate 内限定のため、本 crate にこの口を置く（TASK-114.4・#4682）。
 pub trait NetsetupBackend: Send + Sync {
     /// 作成済みネットワークのハンドル（net の `CreatedNetwork` と IPAM）。
     type Network: Send;
@@ -682,6 +682,7 @@ impl<B: NetsetupBackend> NetsetupNetwork<B> {
             }
         }
         if broken > 0 {
+            // 接頭辞は出力するプロセスの名前。本関数を呼ぶのは plugin-cri だけ（plugin-net の bin は `recorded` を使う）。
             eprintln!("fandhe-container-plugin-cri: {broken} unusable pending-reclaim record(s)");
         }
         Ok(Self {

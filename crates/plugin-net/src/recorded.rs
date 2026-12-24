@@ -45,6 +45,7 @@ use fandhe_container_net::network::recorded::{
 use fandhe_container_net::network::{
     ContainerAttachSpec, EndpointId, NetworkCreateSpec, PortRegistry,
 };
+pub use fandhe_container_net::network_store::netns_dir;
 use fandhe_container_net::network_store::{
     HostGeneration, InstallMode, MemberId, NetworkDefinition, NetworkLockGuard, NetworkStore,
 };
@@ -55,11 +56,6 @@ use crate::netsetup::{
     derive_netns_name, gateway_for, net_error_to_trait, to_endpoint, to_net_name, with_leftover,
 };
 use crate::rpc::RpcNetwork;
-
-/// netns の pin の置き場。切り離しと、コンテナを netns へ参加させる側（#3074）も同じ値を使う。
-pub fn netns_dir(state_root: &Path) -> PathBuf {
-    state_root.join("@netns")
-}
 
 /// 状態ルートの記録を正として、ネットワークの作成・削除とコンテナの接続・切り離しを行う実装。
 pub struct RecordedNetwork {

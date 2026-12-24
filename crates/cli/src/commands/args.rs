@@ -154,8 +154,11 @@ pub(super) struct StopArgs {
     pub(super) timeout: Option<Duration>,
 }
 
-/// `stop --timeout` の上限（24 時間。core の `StopRequest` の上限と同じ。REPAIR-5）。
-pub(super) const STOP_MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+/// `stop --timeout` の上限（24 時間 − 2 分 = 86280 秒。REPAIR-5・WIN-1）。
+///
+/// Windows の中継は 24 時間で切れるので、猶予の後の SIGKILL と停止の確認に要る 2 分を残す（plugin-windows の
+/// `relay_deadline` が足す分と同じ）。どの OS でも同じ値にする。
+pub(super) const STOP_MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60 - 120;
 
 /// `kill` の引数（CLI-1・#1902）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -685,7 +688,7 @@ pub(super) fn parse_start(args: Vec<OsString>) -> Result<StartArgs, UsageError> 
 
 /// `stop [--signal <名前|番号>] [--timeout <秒>] <id>` を解析する(オプションは各 1 回まで・`--` 以降は位置引数)。
 /// Docker の `-s`・`-t`・`--time` は受けない(`logs -f` と同じく長い形だけ。D06)。シグナルの意味は見ない(core の型に委ねる)。
-/// `--timeout` は 0〜86400 の整数だけを受け、無期限の `-1` は拒否する(REPAIR-5)。
+/// `--timeout` は 0〜86280 の整数だけを受け、無期限の `-1` は拒否する(REPAIR-5)。
 pub(super) fn parse_stop(args: Vec<OsString>) -> Result<StopArgs, UsageError> {
     let mut signal: Option<String> = None;
     let mut timeout: Option<Duration> = None;
@@ -2005,11 +2008,11 @@ mod tests {
         }
     }
 
-    /// CLI-1・SUP-9: `stop --timeout` は 0〜86400 の整数を 1 回だけ受ける。範囲外・`-1`・`--time`・`-t` は使い方エラー。
+    /// CLI-1・SUP-9: `stop --timeout` は 0〜86280 の整数を 1 回だけ受ける。範囲外・`-1`・`--time`・`-t` は使い方エラー。
     #[test]
     fn cli1_sup9_parse_stop_timeout() {
         let timeout = |a: &[&str]| parse_stop(v(a)).map(|a| a.timeout);
-        for (text, want) in [("0", 0), ("30", 30), ("86400", 86_400)] {
+        for (text, want) in [("0", 0), ("30", 30), ("86280", 86_280)] {
             let want = Ok(Some(Duration::from_secs(want)));
             assert_eq!(timeout(&["--timeout", text, "c1"]), want);
             assert_eq!(timeout(&["c1", "--timeout", text]), want);
@@ -2018,7 +2021,7 @@ mod tests {
             &["--timeout", "c1"][..],
             &["c1", "--timeout"],
             &["--timeout", "-1", "c1"],
-            &["--timeout", "86401", "c1"],
+            &["--timeout", "86281", "c1"],
             &["--timeout", "1.5", "c1"],
             &["--timeout", "10s", "c1"],
             &["--timeout", "", "c1"],

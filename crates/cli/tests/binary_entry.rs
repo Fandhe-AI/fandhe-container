@@ -460,7 +460,7 @@ fn cli1_stop_delete_usage_errors() {
         &["stop", "a", "b"],
         &["stop", "--force", "c1"],
         &["stop", "--timeout", "-1", "c1"],
-        &["stop", "--timeout", "86401", "c1"],
+        &["stop", "--timeout", "86281", "c1"],
         &["stop", "--time", "10", "c1"],
         &["kill"],
         &["kill", "a", "b", "c"],

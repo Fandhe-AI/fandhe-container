@@ -425,7 +425,7 @@ fn state_of(env: &Env) -> (ContainerState, Option<i32>) {
 fn cli1_sup9_stop_succeeds_when_the_container_stops_within_the_grace() {
     let env = running_container("stopgrace", 4245);
     let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4245, 15);
-    let (code, out, err) = stop_with(&env, &["--timeout", "86400"]);
+    let (code, out, err) = stop_with(&env, &["--timeout", "86280"]);
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
     assert_eq!(sup.recorded(), vec![15]);
     assert_eq!(state_of(&env), (ContainerState::Stopped, Some(143)));

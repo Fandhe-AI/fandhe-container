@@ -2061,7 +2061,7 @@ mod tests {
         for (signal, n) in [(None, 15), (Some("KILL"), 9), (Some("SIGINT"), 2)] {
             assert_eq!(build("c1", signal), want(n, 10), "{signal:?}");
         }
-        for grace in [0, 86_400] {
+        for grace in [0, 86_280] {
             assert_eq!(build_with("c1", None, Some(grace)), want(15, grace));
         }
         for (id, signal) in [("c1", Some("BOGUS")), ("../c1", None)] {

@@ -1672,7 +1672,7 @@ mod tests {
         assert_eq!(k.id().as_str(), "c1");
         assert_eq!(k.signal().as_u8(), 15);
         assert_eq!(k.grace(), Duration::from_secs(10));
-        for grace in [Duration::ZERO, Duration::from_secs(86_400)] {
+        for grace in [Duration::ZERO, Duration::from_secs(86_280)] {
             let args = StopArgs {
                 timeout: Some(grace),
                 ..stop_args("c1")

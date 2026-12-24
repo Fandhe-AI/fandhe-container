@@ -32,8 +32,8 @@
 //!   実体の親を `/` から同一基準で検証して、検証済み親の下の dev/ino が保持 fd と一致することを確かめる
 
 use super::*;
-use crate::sys::plugin_fs::{self, ELOOP, ENOENT, ENOTDIR, EntryKind};
 use crate::sys::SysError;
+use crate::sys::plugin_fs::{self, ELOOP, ENOENT, ENOTDIR, EntryKind};
 use std::ffi::CString;
 use std::fs::Metadata;
 use std::os::fd::{AsFd as _, OwnedFd};

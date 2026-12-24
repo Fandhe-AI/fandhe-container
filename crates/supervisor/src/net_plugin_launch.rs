@@ -95,7 +95,20 @@ pub fn verify_net_plugin(
     recorder: &OpRecorder,
 ) -> Result<HashVerifiedPluginFile, NetPluginVerifyError> {
     let dir = default_system_dir().ok_or(NetPluginVerifyError::TrustNotPerformed)?;
-    verify_net_plugin_in(&dir, TrustedOwners::RootOnly, sink, recorder)
+    verify_in(&dir, TrustedOwners::RootOnly, sink, recorder)
+}
+
+/// 試験専用: 探索先と所有者の範囲を差し替えて検証する（一時ディレクトリに root なしで作った bin を渡すため）。
+/// 所有者を root に限る守りを外せるので、リリースビルドでは `exec-test-support` ごとコンパイルを止める（`lib.rs`）。
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub fn verify_net_plugin_in_for_test(
+    system_dir: &Path,
+    owners: TrustedOwners,
+    sink: &dyn AuditSink,
+    recorder: &OpRecorder,
+) -> Result<HashVerifiedPluginFile, NetPluginVerifyError> {
+    verify_in(system_dir, owners, sink, recorder)
 }
 
 /// 既定の探索先のうち system のもの。plugin を発見しないホスト（Windows など）では `None`。
@@ -107,10 +120,7 @@ fn default_system_dir() -> Option<PathBuf> {
 }
 
 /// `system_dir` を system の探索先として検証する、[`verify_net_plugin`] の本体。
-///
-/// 試験が一時ディレクトリと、root なしで作れる所有者の範囲を渡すためのもの。本番は [`verify_net_plugin`] だけを
-/// 呼ぶ（探索先は固定、`owners` は [`TrustedOwners::RootOnly`]）。
-pub fn verify_net_plugin_in(
+fn verify_in(
     system_dir: &Path,
     owners: TrustedOwners,
     sink: &dyn AuditSink,

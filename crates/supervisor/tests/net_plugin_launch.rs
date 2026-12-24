@@ -25,7 +25,7 @@ use fandhe_container_plugin::{
     decode_message, encode_message,
 };
 use fandhe_container_supervisor::net_plugin_launch::{
-    NetPluginVerifyError, verify_net_plugin, verify_net_plugin_in,
+    NetPluginVerifyError, verify_net_plugin, verify_net_plugin_in_for_test,
 };
 
 /// 子の期限つき実行（REPAIR-5）。
@@ -132,7 +132,7 @@ impl Fixture {
         owners: TrustedOwners,
     ) -> (Result<HashVerifiedPluginFile, NetPluginVerifyError>, usize) {
         let sink = CountSink(AtomicUsize::new(0));
-        let r = verify_net_plugin_in(&self.plugins(), owners, &sink, &OpRecorder::new());
+        let r = verify_net_plugin_in_for_test(&self.plugins(), owners, &sink, &OpRecorder::new());
         (r, sink.0.load(Ordering::SeqCst))
     }
 
@@ -380,7 +380,7 @@ fn env_child() {
     };
     let sink = CountSink(AtomicUsize::new(0));
     let owners = TrustedOwners::RootOrEffectiveUser;
-    let r = verify_net_plugin_in(Path::new(&dir), owners, &sink, &OpRecorder::new());
+    let r = verify_net_plugin_in_for_test(Path::new(&dir), owners, &sink, &OpRecorder::new());
     println!("RESULT {:?}", r.map(drop));
     // 本番の入口は固定の system の探索先だけを見る。user を混ぜると、利用者の所有で別の種別になる。
     let r = verify_net_plugin(&sink, &OpRecorder::new());

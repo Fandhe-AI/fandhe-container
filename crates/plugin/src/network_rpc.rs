@@ -5,19 +5,21 @@
 //! [`crate::runtime_rpc`] と同じ。
 //! ```text
 //! {"attach":{"network":"app","container":"web-1","address":null}}
-//! {"attached":{"network":"app","container":"web-1","address":"10.89.1.2/24","gateway":"10.89.1.1"}}
+//! {"attached":{"network":"app","container":"web-1","address":"10.89.1.2/24","gateway":"10.89.1.1",
+//!   "netns":{"name":"web-1","path":"/run/fandhe/netns/web-1","dev":4,"ino":4026532008}}}
 //! ```
 //! - 信頼境界（SEC-1）: 形式と長さは復号時に newtype が検証する。列の欄を持たないため件数の上限は無い。
 //!   サブネット内か・予約アドレスか等の意味の検証は受け側が行う（core の契約 10）。
-//! - 範囲外（REPAIR-3）: `publish_port`・`unpublish_port` と、`attach` の前提になる `create_netns`。後者は netns の
-//!   同一性（pin のパスと dev・ino）の返し方が core の型で未定のため運ばない（docs/design/network-wiring.md D12・#5822）。
+//! - `attach` は netns の作成から接続までを 1 操作で行い、core の `NetworkPlugin::attach`（netns が無ければ `NOT_FOUND`）
+//!   とは意味が違う（[`NetworkRequest::Attach`]。docs/design/network-wiring.md D12）。`create_netns` の操作は置かない。
+//! - 範囲外（REPAIR-3）: `publish_port`・`unpublish_port`。
 
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::PluginError;
-use crate::runtime_rpc::{RuntimeId, invalid, map_only};
+use crate::runtime_rpc::{RuntimeBundle, RuntimeId, invalid, map_only};
 
 /// ネットワーク名の最大バイト数（core の `NetworkName` と同じ）。
 pub const NETWORK_RPC_NAME_MAX_BYTES: usize = 64;
@@ -117,6 +119,41 @@ impl From<NetworkRpcCidr> for String {
     }
 }
 
+/// netns の pin の絶対パス。形式と長さの規則は [`RuntimeBundle`] と同じ（`/` 始まり・NUL なし・4096 バイト以下）。
+///
+/// 復号できても信頼しない（SEC-1）。`.`・`..` と置き場の配下かは、受け側が core の `AttachedNetns::new` と
+/// `NetnsJoinTarget::new` で確かめる（本 crate は core に依存できない）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct NetworkRpcNetnsPath(RuntimeBundle);
+
+impl NetworkRpcNetnsPath {
+    /// 検証して作る。違反は `InvalidArgument`。
+    pub fn new(path: impl Into<String>) -> Result<Self, PluginError> {
+        RuntimeBundle::new(path).map(Self).map_err(|_| {
+            invalid("netns path must be absolute without NUL and within the length limit")
+        })
+    }
+
+    /// 文字列として返す。
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl TryFrom<String> for NetworkRpcNetnsPath {
+    type Error = PluginError;
+    fn try_from(s: String) -> Result<Self, PluginError> {
+        Self::new(s)
+    }
+}
+
+impl From<NetworkRpcNetnsPath> for String {
+    fn from(v: NetworkRpcNetnsPath) -> String {
+        v.0.into()
+    }
+}
+
 /// ネットワークとサブネット（create_network の要求と応答）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -158,6 +195,20 @@ pub struct NetworkAttachBody {
     pub address: Option<NetworkRpcCidr>,
 }
 
+/// attach が作った netns の同一性（core の `AttachedNetns`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkNetnsBody {
+    /// netns 名（文字と長さの規則はネットワーク名と同じ）。
+    pub name: NetworkRpcName,
+    /// pin のパス。
+    pub path: NetworkRpcNetnsPath,
+    /// netns（nsfs）の device 番号。pin を置いたファイルの番号ではない。
+    pub dev: u64,
+    /// netns（nsfs）の inode 番号。
+    pub ino: u64,
+}
+
 /// attach の応答。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,6 +222,9 @@ pub struct NetworkAttachedBody {
     /// default route のゲートウェイ（判明していれば）。
     #[serde(deserialize_with = "Option::deserialize")]
     pub gateway: Option<IpAddr>,
+    /// 作った netns。受け側は、要求したコンテナのものかも含めて照合してから参加する（SEC-1）。
+    #[serde(deserialize_with = "map_only")]
+    pub netns: NetworkNetnsBody,
 }
 
 /// ネットワーク plugin への要求（PLUG-1）。
@@ -181,7 +235,13 @@ pub struct NetworkAttachedBody {
 pub enum NetworkRequest {
     /// ネットワークの作成。
     CreateNetwork(#[serde(deserialize_with = "map_only")] NetworkBody),
-    /// コンテナの接続。
+    /// netns の作成と、コンテナの接続（1 操作）。
+    ///
+    /// - 前提: ネットワークは作成済み。netns は plugin が作る。netns 名にできないコンテナ ID（`.`・`_` を含む等）は、
+    ///   何も作る前に `INVALID_ARGUMENT`
+    /// - 受け口の実装（REPAIR-3・未実装。#4724）: net の記録つき経路（netns の作成から確定の記録まで）を直接呼ぶ。
+    ///   core の `create_netns` と `attach` を続けて呼ぶと、間で落ちたときに記録の無い pin が残る
+    /// - 再送: 冪等ではない。記録が残っていれば `ALREADY_EXISTS`。戻し方は docs/design/network-wiring.md D12
     Attach(#[serde(deserialize_with = "map_only")] NetworkAttachBody),
     /// コンテナの切り離し。
     Detach(#[serde(deserialize_with = "map_only")] NetworkMemberBody),

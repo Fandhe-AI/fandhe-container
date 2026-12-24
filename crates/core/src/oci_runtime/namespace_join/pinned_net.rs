@@ -1,6 +1,6 @@
 //! init user namespace 所有の netns（置き場へ pin 済み）への参加指定の検証と fd 固定（NET-1・SEC-1・CORE-3・SEC-4）。
 //!
-//! rootful のユーザー定義ネットワーク（bridge）は、`NetworkPlugin::create_netns` 側（init user namespace 所有）が netns を作って置き場へ pin
+//! rootful のユーザー定義ネットワーク（bridge）は、plugin の attach の RPC が init user namespace 所有の netns を作って置き場へ pin
 //! する（`docs/design/network-wiring.md` D12）。supervisor が `LaunchOptions::with_netns_join` で置き場・pin のパス・(dev, ino) を [`NetnsJoinTarget`] として渡し、`start`
 //! が [`PinnedNetnsJoin::pin`] で 1 回だけ開いて fd に固定する。本番 launcher の中間プロセス I は、**user namespace を作る前に** その fd へ `setns(CLONE_NEWNET)`
 //! する（`exec::join_pinned_netns`）。pod の join（`NamespaceJoin`。pod の user namespace 所有の netns に限る）とは別の入口で、`linux.namespaces[].path`
@@ -13,7 +13,7 @@
 //! 受理と拒否は閉じた語彙（[`NetnsJoinOutcome`]）で監査に残す（SEC-4）。置き場の fd 起点の単一要素 `openat` により、配下性（置き場の外へ出ない）
 //! が構造的に成り立つ。
 //!
-//! 未実装・残余（REPAIR-3）: 供給側（`NetworkPlugin::create_netns` の結果を supervisor がこの型へ詰めて渡す配線）は #3074・#4724 の範囲。非 Linux
+//! 未実装・残余（REPAIR-3）: 供給側（attach の応答の netns〔`AttachedNetns`〕を supervisor がこの型へ詰めて渡す配線）は #3074・#4724 の範囲。非 Linux
 //! では固定できず `Unimplemented`（fail-closed。CLI-1）。
 
 #[cfg(target_os = "linux")]
@@ -48,7 +48,7 @@ fn malformed_path() -> TraitError {
 /// 対象は Linux のパス（`/` 区切り）で、ホスト OS に依存せず文字列で検査する（`Path::is_absolute` は Windows で
 /// `/run/n` を絶対と見なさず、`Component::Prefix` の拒否も OS 依存のため使わない。3 OS 対応）。空要素（`//`・末尾の
 /// `/`）はカーネルの解決と同じく畳んで許す。
-fn check_lexical(path: &Path) -> Result<(), TraitError> {
+pub(crate) fn check_lexical(path: &Path) -> Result<(), TraitError> {
     let text = path.to_string_lossy();
     let bad = path.as_os_str().len() > PATH_MAX_BYTES
         || text.contains('\0')
@@ -79,7 +79,7 @@ fn entry_name<'a>(root: &Path, path: &'a Path) -> Result<&'a str, TraitError> {
 
 /// init user namespace 所有の pin 済み netns への参加指定（OS 非依存の純データ。NET-1・SEC-1）。
 ///
-/// supervisor が `NetworkPlugin::create_netns` の結果から作り、[`LaunchOptions::with_netns_join`](
+/// supervisor が attach の応答の netns（`AttachResponse::netns`）から作り、[`LaunchOptions::with_netns_join`](
 /// crate::oci_runtime::LaunchOptions::with_netns_join) で渡す。構築時に字句を検査し（絶対・`..` なし・長さ上限・
 /// pin が置き場の直下の 1 要素）、core は `start` で自前に再検証する。`(dev, ino)` は plugin が pin 時に取った素性で、
 /// 開いた fd と一致しなければ拒否する（差し替えと取り違えの防止）。

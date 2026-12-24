@@ -41,7 +41,7 @@ pub enum LaunchNetworkMode {
     /// 準備処理(`NetnsAttachHook`。holder の保持と pasta の起動は supervisor が #1940 で担う)が成功してから合図を受けて
     /// exec する点だけ。rootless の権限モデルに限り、ビルドの時点で他は拒否される(`ProductionLauncherBuilder::build`)。
     Attachable,
-    /// rootful のユーザー定義ネットワークの netns(init user namespace 所有。`NetworkPlugin::create_netns` が作り置き場へ pin
+    /// rootful のユーザー定義ネットワークの netns(init user namespace 所有。plugin の attach の RPC が作り置き場へ pin
     /// したもの)へ参加する(`docs/design/network-wiring.md` D12。NET-1・SEC-1・CORE-3)。パスと (dev, ino) は
     /// `LaunchOptions::with_netns_join` で対にして渡す。core が 1 回だけ開いて fd に固定し、user namespace を作る**前**に
     /// `setns(CLONE_NEWNET)` する。pod の join(`FromConfig` の path 付き)とは別の入口。

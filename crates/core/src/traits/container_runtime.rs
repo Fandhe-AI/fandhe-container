@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use super::state_store::Annotations;
 use super::types::{ContainerId, ErrorCode, TraitError};
 
-pub use crate::oci_runtime::PodShmSource;
+pub use super::ns_path::PodShmSource;
 
 /// コンテナのライフサイクル（create/start/kill/stop/delete/state）を抽象化する拡張点。
 ///

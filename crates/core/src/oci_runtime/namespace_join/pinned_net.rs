@@ -24,45 +24,24 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 
 use crate::audit_log::NetnsJoinOutcome;
+use crate::traits::ns_path::{check_netns_path, malformed_netns_path};
 use crate::traits::{ErrorCode, TraitError};
 
+#[cfg(target_os = "linux")]
+use crate::traits::ns_path::MALFORMED_NETNS_PATH_MESSAGE;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
-
-/// パス長の上限（`CONFIG_MAX_PATH_BYTES` と同値）。
-const PATH_MAX_BYTES: usize = 4096;
 
 /// init user namespace の固定 inode（カーネルの `include/linux/proc_ns.h` の `PROC_USER_INIT_INO` = `0xEFFFFFFD`。
 /// 3.8 以降の ABI として固定）。`libc` に対応物は無く、`sys` の FFI 宣言でもないため `libc_abi` の照合の対象外。
 #[cfg(target_os = "linux")]
 const PROC_USER_INIT_INO: u64 = 0xEFFF_FFFD;
 
-const MALFORMED_MESSAGE: &str =
-    "a netns join path must be absolute without .. components and within the length limit";
-
-fn malformed_path() -> TraitError {
-    TraitError::new(ErrorCode::InvalidArgument, MALFORMED_MESSAGE)
-}
-
-/// 絶対パスで、`.`・`..` を含まず、上限以内で NUL を含まないこと。
-///
-/// 対象は Linux のパス（`/` 区切り）で、ホスト OS に依存せず文字列で検査する（`Path::is_absolute` は Windows で
-/// `/run/n` を絶対と見なさず、`Component::Prefix` の拒否も OS 依存のため使わない。3 OS 対応）。空要素（`//`・末尾の
-/// `/`）はカーネルの解決と同じく畳んで許す。
-pub(crate) fn check_lexical(path: &Path) -> Result<(), TraitError> {
-    let text = path.to_string_lossy();
-    let bad = path.as_os_str().len() > PATH_MAX_BYTES
-        || text.contains('\0')
-        || !text.starts_with('/')
-        || text.split('/').any(|seg| seg == "." || seg == "..");
-    if bad { Err(malformed_path()) } else { Ok(()) }
-}
-
-/// パスの空でない要素（OS 非依存。`check_lexical` 済みの前提）。
+/// パスの空でない要素（OS 非依存。`check_netns_path` 済みの前提）。
 fn segments(path: &Path) -> Result<Vec<&str>, TraitError> {
-    let text = path.to_str().ok_or_else(malformed_path)?;
+    let text = path.to_str().ok_or_else(malformed_netns_path)?;
     Ok(text.split('/').filter(|s| !s.is_empty()).collect())
 }
 
@@ -96,8 +75,8 @@ pub struct NetnsJoinTarget {
 impl NetnsJoinTarget {
     /// 字句を検査して作る。不合格は `InvalidArgument`（固定文言でパスを含めない）。
     pub fn new(root: PathBuf, path: PathBuf, dev: u64, ino: u64) -> Result<Self, TraitError> {
-        check_lexical(&root)?;
-        check_lexical(&path)?;
+        check_netns_path(&root)?;
+        check_netns_path(&path)?;
         entry_name(&root, &path)?;
         Ok(Self {
             root,
@@ -136,7 +115,7 @@ impl NetnsPinRejection {
         let (code, message) = match outcome {
             // `Accepted` は拒否ではない(呼ばれない)が、網羅のため字句の拒否と同じ扱いにする。
             NetnsJoinOutcome::Accepted | NetnsJoinOutcome::PathMalformed => {
-                (ErrorCode::InvalidArgument, MALFORMED_MESSAGE)
+                (ErrorCode::InvalidArgument, MALFORMED_NETNS_PATH_MESSAGE)
             }
             NetnsJoinOutcome::PathSymlink => (
                 ErrorCode::InvalidArgument,
@@ -281,8 +260,8 @@ impl PinnedNetnsJoin {
             error: e,
             outcome: Some(NetnsJoinOutcome::PathMalformed),
         };
-        check_lexical(&target.root).map_err(malformed)?;
-        check_lexical(&target.path).map_err(malformed)?;
+        check_netns_path(&target.root).map_err(malformed)?;
+        check_netns_path(&target.path).map_err(malformed)?;
         let name = entry_name(&target.root, &target.path).map_err(malformed)?;
         let name_c = std::ffi::CString::new(name)
             .map_err(|_| NetnsPinRejection::audited(NetnsJoinOutcome::PathMalformed))?;
@@ -387,6 +366,7 @@ impl PinnedNetnsJoin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::traits::ns_path::PATH_MAX_BYTES;
 
     fn target(root: &str, path: &str) -> Result<NetnsJoinTarget, TraitError> {
         NetnsJoinTarget::new(PathBuf::from(root), PathBuf::from(path), 5, 4_026_532_008)

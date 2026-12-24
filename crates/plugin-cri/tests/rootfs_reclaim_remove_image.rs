@@ -1,4 +1,5 @@
-//! `RemoveImage` の後に参照の無い展開済み rootfs を回収する配線の結合試験（OCI-7・CRI-2・SEC-5・REPAIR-12。#5395・#5454）。
+//! `RemoveImage` の後に参照の無い展開済み rootfs を回収する配線の結合試験（OCI-7・CRI-2・SEC-5・REPAIR-12。#5395・#5454）と、
+//! CRI の外で消えたイメージの記録を落とす突き合わせの結合試験（CRI-1・#4264）。
 //!
 //! 実際の経路（`CriImageService::remove_image` → `PersistentImageStore::remove_resolving` → 回収のスレッド）を、
 //! 一時ディレクトリの在庫 root だけで通す。レジストリにも root にも出ない。
@@ -17,7 +18,8 @@ use fandhe_container_cri::image_pull::{ImagePuller, PullError, PullRequest, Pull
 use fandhe_container_cri::image_service::{CriImageService, ImageRecord, ImageStore as _};
 use fandhe_container_cri::runtime::v1::{self, image_service_server::ImageService as _};
 use fandhe_container_oci::image_management::{
-    ContainerRefId, ImageStore as OciStore, ImageTagSource, ManifestComposition, TagKey,
+    ContainerRefId, ImageRmOptions, ImageRmTarget, ImageStore as OciStore, ImageTagSource,
+    ManifestComposition, StoppedContainers, TagKey,
 };
 use fandhe_container_oci::layer::extract::ExtractOptions;
 use fandhe_container_oci::reference::{
@@ -522,4 +524,82 @@ async fn oci7_cri2_5424_upsert_after_remove_image_sees_untagged_inventory() {
     let status = svc.image_status(Request::new(req)).await.expect("status");
     assert_eq!(status.into_inner().image, None);
     assert_eq!(store.list().expect("list"), vec![]);
+}
+
+/// oci の `image rm`（CLI と同じ手順）で `GONE_MANIFEST` を在庫から消す。plugin-cri の記録には触らない。
+fn rm_gone_outside_cri(root: &Path) {
+    let oci = OciStore::open(root).expect("open oci");
+    let target = ImageRmTarget::Tag(tag_key(GONE_TAG));
+    oci.lock()
+        .expect("lock")
+        .execute_image_rm(
+            oci.root(),
+            &target,
+            &ImageRmOptions::default(),
+            &StoppedContainers::new(),
+        )
+        .expect("image rm");
+}
+
+const GONE_TAG: &str = "registry.example/lib/gone:1";
+
+/// 本番の組み立てで、コンテナ参照のある `LIVE`（`IMAGE`）と `GONE`（`GONE_TAG`）の記録を入れた状態ルート。
+fn production_with_gone(tag: &str) -> (Tmp, PathBuf, Arc<PersistentImageStore>) {
+    let t = tmp(tag);
+    std::fs::set_permissions(&t.0, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let root = t.0.join(CRI_IMAGE_STORE_SUBDIR);
+    seed_gone(&root, &format!("sha256:{GONE}"), &[GONE_TAG]);
+    let store = production_image_store_in(&t.0, None, None, Some(resolved())).expect("open");
+    for (hex, tag) in [(LIVE, IMAGE), (GONE, GONE_TAG)] {
+        let id = format!("sha256:{hex}");
+        store
+            .upsert(ImageRecord::new(&id, vec![tag.to_owned()], vec![], 4096).expect("record"))
+            .expect("upsert");
+    }
+    (t, root, store)
+}
+
+/// `ListImages` の ID の一覧と、`GONE_TAG` の `ImageStatus` がイメージを返すか。
+async fn seen(store: &Arc<PersistentImageStore>) -> (Vec<String>, bool) {
+    let svc = CriImageService::with_store(Arc::clone(store) as _);
+    let list = svc.list_images(Request::new(v1::ListImagesRequest::default()));
+    let images = list.await.expect("list").into_inner().images;
+    let status = svc.image_status(Request::new(v1::ImageStatusRequest {
+        image: Some(v1::ImageSpec {
+            image: GONE_TAG.to_owned(),
+            ..Default::default()
+        }),
+        verbose: false,
+    }));
+    let found = status.await.expect("status").into_inner().image.is_some();
+    (images.into_iter().map(|i| i.id).collect(), found)
+}
+
+/// CRI-1・CRI-2・OCI-7（#4264）: CRI の外で manifest が消えたイメージは、開き直すと `ListImages`・`ImageStatus` から消える。
+/// 参照の無い木は回収し、コンテナが参照する木と記録は残す。
+#[tokio::test]
+async fn cri1_cri2_oci7_4264_reopen_drops_image_removed_outside_cri() {
+    let (t, root, store) = production_with_gone("reconcile-open");
+    rm_gone_outside_cri(&root);
+    drop(store);
+    let store = production_image_store_in(&t.0, None, None, Some(resolved())).expect("reopen");
+    assert_eq!(seen(&store).await, (vec![format!("sha256:{LIVE}")], false));
+    assert_eq!(store.wait_rootfs_reclaim_idle(WAIT), 1);
+    assert!(!root.join("rootfs").join("sha256").join(GONE).exists());
+    assert!(remains(&root, LIVE));
+}
+
+/// CRI-1・CRI-2・OCI-7（#4264）: 開いたままでも、次の `RemoveImage`（該当なし）の区間で消えた記録を落とし、木を回収する。
+#[tokio::test]
+async fn cri1_cri2_oci7_4264_next_write_drops_image_removed_outside_cri() {
+    let (_t, root, store) = production_with_gone("reconcile-write");
+    rm_gone_outside_cri(&root);
+    let svc = CriImageService::with_store(Arc::clone(&store) as _);
+    remove_image(&svc, "docker.io/library/none:1")
+        .await
+        .expect("absent is ok");
+    assert_eq!(seen(&store).await, (vec![format!("sha256:{LIVE}")], false));
+    assert_eq!(store.wait_rootfs_reclaim_idle(WAIT), 1);
+    assert!(!root.join("rootfs").join("sha256").join(GONE).exists());
+    assert!(remains(&root, LIVE));
 }

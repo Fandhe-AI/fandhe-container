@@ -15,6 +15,7 @@ fandhe-container の実行ファイル（CLI・supervisor・特権ランチャ�
 | `fandhe-container` | CLI | なし（capability も setuid も付けない） |
 | `fandhe-container-supervisor` | コンテナごとの監視プロセス | なし |
 | `fandhe-container-launcher` | rootful の特権ランチャー | file capability（xattr 非対応なら setuid root）。rootful のみ |
+| `fandhe-container-plugin-net` | rootful のユーザー定義ネットワークの plugin（任意） | なし。他の 3 つとは別の固定の場所に置く（「rootful」） |
 
 - CLI と supervisor は起動契約（`FCSUP1`）の版が揃っている必要がある。別々の版を混ぜない
 - `PATH` 上に symlink を置いて起動してもよい。CLI は `/proc/self/exe` の解決結果（実体のパス）を見るため、symlink の置き場所ではなく実体のディレクトリの supervisor を使う。`PATH` 探索・環境変数・引数による上書きは無い
@@ -50,6 +51,17 @@ scripts/install-privileged-launcher.sh \
 - 配置先は根から全要素が root 所有・g/o 書き込み不可の通常ディレクトリでなければならない。満たさないときは補修せず終了コード 3 で止まる
 - 3 ファイルは同じロックのもとで一組として置換し、途中で止まったら旧ファイルへ戻す。launcher にだけ file capability を付け、読み戻して照合する
 - 成功すると stdout に `installed: method=file-capability dest-dir=<path>` の 1 行を出す
+
+rootful のユーザー定義ネットワークの plugin（`fandhe-container-plugin-net`。NET-1・PLUG-11）も置くときは、上のコマンドに次の 2 つを足す。片方だけなら終了コード 2 で止まる。
+
+```bash
+  --plugin-net target/release/fandhe-container-plugin-net --plugin-net-sha256 <plugin-net の sha256>
+```
+
+- 配置先は `/usr/libexec/fandhe-container/plugins/fandhe-container-plugin-net` に固定で、`--dest-dir` では変わらない。supervisor が検証して起動するのは system の探索先 `/usr/libexec/fandhe-container/plugins/` の bin だけなので、CLI などと同じディレクトリに置いても見つからない
+- 権限は root 所有（`root:root`）・`0755`（group / other は書き込み不可）で、capability は付けない。根から配置先までのディレクトリは root 所有・group / other 書き込み不可でなければならず、無ければ `0755` で作る
+- sha256 の照合と属性の検証は、CLI・supervisor・launcher の置換より前に済ませる。plugin-net の置換は最後に行い、そこだけが失敗したときは CLI・supervisor・launcher は新しく、plugin-net は旧のまま（新規なら無いまま）になる。3 つは戻さず、`warning: plugin-net-not-replaced` と終了コード 1 で知らせる。同じコマンドの再実行で揃う
+- 許可済みハッシュ一覧は書かない。置いた後に「plugin の許可済みハッシュ一覧（PLUG-11）」の手順で足す
 
 配置後は非 root で `fandhe-container doctor` を実行し、`"check":"launcher"` の行でランチャーの信頼条件と file capability（または setuid root）が揃っていることを確かめる（#2599。hash / 署名は照合しない）。
 
@@ -225,7 +237,7 @@ plugin は、自分のスコープの許可済みハッシュ一覧に sha256 �
 - `fandhe-container-plugin-net` は system だけに置く（#4725。理由は [privilege-separation.md](../design/privilege-separation.md) 7 章）。特権を引き継いで動くため、supervisor は user の置き場を見ない
 - `fandhe-container-plugin-net` の bin・一覧・それぞれの祖先のディレクトリ（bin や一覧が symlink なら、実体とその祖先も）は、すべて root 所有にする。利用者の所有が 1 つでもあれば supervisor は拒否する。`cp -a` は元の所有者を残すので、`install -o root -g root` で置く
 
-system スコープの例（root が要る。fandhe-container は実行しない）:
+system スコープの例（root が要る。fandhe-container は実行しない）。bin を「rootful」のインストールスクリプトで置いたなら、最初の 2 行は要らない:
 
 ```bash
 sudo install -d -o root -g root -m 0755 /usr/libexec/fandhe-container/plugins

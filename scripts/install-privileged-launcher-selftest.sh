@@ -219,6 +219,8 @@ case "$file" in
     if [ "${mode}" = "supervisor-has-caps" ]; then emit "$caps"; fi ;;
   */fandhe-container | */.cli.*)
     if [ "${mode}" = "cli-has-caps" ]; then emit "$caps"; fi ;;
+  *plugin-net*)
+    if [ "${mode}" = "plugin-net-has-caps" ]; then emit "$caps"; fi ;;
 esac
 exit 0
 EOS
@@ -776,6 +778,111 @@ for mode in garbage two-lines fail; do
   eq "sha256sum ${mode}: files" "OLD-LAUNCHER OLD-SUPERVISOR OLD-CLI" "$(launcher_content) $(supervisor_content) $(cli_content)"
   eq "sha256sum ${mode}: no leftover temp files" 3 "$(dest_count)"
 done
+
+# --- 6c. plugin-net の配置（NET-1・PLUG-11） ---
+# 配置先は system の探索先に固定。sandbox では同じ絶対パスを ${SB} の下に作る。
+PLUGIN_DIR=/usr/libexec/fandhe-container/plugins
+PLUGIN_BIN="${PLUGIN_DIR}/fandhe-container-plugin-net"
+new_plugin_sandbox() { # <old|fresh>
+  new_sandbox
+  printf 'NEW-PLUGIN-NET\n' >"${SB}/src/plugin-net"
+  SHA_P="$(sha256sum "${SB}/src/plugin-net" | cut -d' ' -f1)"
+  if [ "$1" = old ]; then
+    put_old_files
+    mkdir -m 755 "${SB}/usr" "${SB}/usr/libexec" "${SB}/usr/libexec/fandhe-container" "${SB}${PLUGIN_DIR}"
+    printf 'OLD-PLUGIN-NET\n' >"${SB}${PLUGIN_BIN}"
+  fi
+}
+plugin_args() { echo "$(std_args) --plugin-net ${SB}/src/plugin-net --plugin-net-sha256 ${SHA_P}"; }
+all_content() { echo "$(launcher_content) $(supervisor_content) $(cli_content) $(cat "${SB}${PLUGIN_BIN}" 2>/dev/null || echo "<missing>")"; }
+plugin_dir_count() { find "${SB}${PLUGIN_DIR}" -mindepth 1 | wc -l | tr -d ' '; }
+ALL_NEW="NEW-LAUNCHER NEW-SUPERVISOR NEW-CLI NEW-PLUGIN-NET"
+ALL_OLD="OLD-LAUNCHER OLD-SUPERVISOR OLD-CLI OLD-PLUGIN-NET"
+# 配置先と bin 名が、supervisor の検証の探索先・crate の bin 名とずれていない。
+eq "plugin-net: script directory" "${PLUGIN_DIR}" "$(sed -n 's/^PLUGIN_NET_DIR="\(.*\)"$/\1/p' "${target}")"
+eq "plugin-net: directory matches the supervisor search path" 1 \
+  "$(grep -c -F "Some(PathBuf::from(\"${PLUGIN_DIR}\"))" "${repo_root}/crates/supervisor/src/net_plugin_launch.rs")"
+eq "plugin-net: name matches the cargo bin" 1 \
+  "$(sed -n '/^\[\[bin\]\]/,/^path/p' "${repo_root}/crates/plugin-net/Cargo.toml" | grep -c -x "name = \"${PLUGIN_BIN##*/}\"")"
+for pre in fresh old; do
+  new_plugin_sandbox "${pre}"
+  # shellcheck disable=SC2046
+  run_install -- $(plugin_args)
+  eq "plugin-net (${pre}): exit code" 0 "${rc}"
+  eq "plugin-net (${pre}): stdout" "installed: method=file-capability dest-dir=${SB}/dest plugin-net=${SB}${PLUGIN_BIN}" "$(cat "${SB}/out")"
+  eq "plugin-net (${pre}): stderr empty" "" "$(cat "${SB}/err")"
+  eq "plugin-net (${pre}): files" "${ALL_NEW}" "$(all_content)"
+  eq "plugin-net (${pre}): directory and file modes (not group/other writable)" "755 755 755 755 755" \
+    "$(stat -c %a "${SB}/usr" "${SB}/usr/libexec" "${SB}/usr/libexec/fandhe-container" "${SB}${PLUGIN_DIR}" "${SB}${PLUGIN_BIN}" | paste -sd' ' -)"
+  eq "plugin-net (${pre}): owner and mode calls, no setcap" \
+    "chown root:root SB${PLUGIN_DIR}/.plugin-net.TMP|chmod 0755 SB${PLUGIN_DIR}/.plugin-net.TMP" \
+    "$(norm_log | sed -E 's#\.plugin-net\.[A-Za-z0-9]{6}#.plugin-net.TMP#g' | grep -E '^(chown|chmod|setcap) .*plugin-net' | paste -sd'|' -)"
+  eq "plugin-net (${pre}): replaced last" "${SB}${PLUGIN_BIN}" "$(grep '^mv ' "${SB}/calls.log" | tail -n1 | sed 's/.* //')"
+  eq "plugin-net (${pre}): no leftover files, no allowlist written" "3 1" "$(dest_count) $(plugin_dir_count)"
+done
+# 3 つの置換より前に止まる失敗。4 つとも旧のままで、一時ファイルも残らない。
+plugin_stop_case() { # <name> <終了コード> <code> <env 代入>...
+  local name="$1" want="$2" code="$3"
+  shift 3
+  # shellcheck disable=SC2046
+  run_install "$@" -- $(plugin_args)
+  eq "plugin-net ${name}: exit code" "${want}" "${rc}"
+  eq "plugin-net ${name}: stderr code" "error: ${code}:" "$(stderr_head)"
+  eq "plugin-net ${name}: files" "${ALL_OLD}" "$(all_content)"
+  eq "plugin-net ${name}: no replacement" 0 "$(count_log '^mv ')"
+  eq "plugin-net ${name}: no leftover files" "3 1" "$(dest_count) $(plugin_dir_count)"
+}
+new_plugin_sandbox old
+SHA_P="${bad_hash}"
+plugin_stop_case "hash mismatch" 3 source-hash-mismatch
+new_plugin_sandbox old
+rm "${SB}/src/plugin-net"
+plugin_stop_case "missing source" 3 invalid-source
+new_plugin_sandbox old
+chmod 775 "${SB}${PLUGIN_DIR}"
+plugin_stop_case "group-writable directory" 3 untrusted-dest-dir
+new_plugin_sandbox old
+chmod 757 "${SB}/usr/libexec"
+plugin_stop_case "other-writable ancestor" 3 untrusted-dest-dir
+new_plugin_sandbox old
+plugin_stop_case "has capabilities" 1 capability-mismatch STUB_GETCAP_MODE=plugin-net-has-caps
+new_plugin_sandbox old
+mv "${SB}${PLUGIN_BIN}" "${SB}/real-plugin"
+ln -s "${SB}/real-plugin" "${SB}${PLUGIN_BIN}"
+plugin_stop_case "destination is a symlink" 3 untrusted-dest-dir
+# plugin-net の置換だけが失敗・期限超過: 3 つは新しく、plugin-net は旧のまま。終了コード 1 で知らせる。
+# 置換は効いたが応答が返らないときは、読み戻しで置換済みと判定する。
+plugin_replace_case() { # <env 代入> <1 行目の code> <2 行目の code> <plugin-net の中身>
+  new_plugin_sandbox old
+  # shellcheck disable=SC2046
+  run_install "FANDHE_INSTALL_TEST_TIMEOUT_SECS=${SHORT_TIMEOUT}" "$1" -- $(plugin_args)
+  eq "plugin-net $1: exit code" 1 "${rc}"
+  eq "plugin-net $1: injected at the last rename" "${SB}${PLUGIN_BIN}" "$(grep '^mv ' "${SB}/calls.log" | tail -n1 | sed 's/.* //')"
+  eq "plugin-net $1: stderr codes" "error: $2:|warning: $3:" "$(sed -E 's#^((error|warning): [a-z-]+:).*#\1#' "${SB}/err" | paste -sd'|' -)"
+  eq "plugin-net $1: stdout empty" "" "$(cat "${SB}/out")"
+  eq "plugin-net $1: files" "NEW-LAUNCHER NEW-SUPERVISOR NEW-CLI $4" "$(all_content)"
+  eq "plugin-net $1: no leftover files" "3 1" "$(dest_count) $(plugin_dir_count)"
+}
+plugin_replace_case STUB_FAIL=mv:4 install-failed plugin-net-not-replaced OLD-PLUGIN-NET
+plugin_replace_case STUB_HANG=mv:4 operation-timeout plugin-net-not-replaced OLD-PLUGIN-NET
+plugin_replace_case STUB_HANG_AFTER=mv:4 operation-timeout replaced-unverified NEW-PLUGIN-NET
+# 引数の片方だけ・空・形式の誤りは終了コード 2 で、何も変えない。
+new_plugin_sandbox old
+for args in "--plugin-net ${SB}/src/plugin-net" "--plugin-net-sha256 ${SHA_P}" "--plugin-net ${SB}/src/plugin-net --plugin-net-sha256 ${SHA_P:0:63}"; do
+  # shellcheck disable=SC2046,SC2086
+  run_install -- $(std_args) ${args}
+  eq "plugin-net bad arguments '${args//"${SB}"/SB}': exit code" 2 "${rc}"
+done
+# shellcheck disable=SC2046
+run_install -- $(std_args) --plugin-net "" --plugin-net-sha256 ""
+eq "plugin-net empty arguments: exit code" 2 "${rc}"
+eq "plugin-net bad arguments: no mutating calls" 0 "$(count_log "${MUTATING}")"
+# 引数が無ければ plugin の配置先に触らない。
+# shellcheck disable=SC2046
+run_install -- $(std_args)
+eq "plugin-net omitted: exit code" 0 "${rc}"
+eq "plugin-net omitted: files" "NEW-LAUNCHER NEW-SUPERVISOR NEW-CLI OLD-PLUGIN-NET" "$(all_content)"
+eq "plugin-net omitted: plugin directory not touched" 0 "$(count_log "${PLUGIN_DIR}")"
 
 # --- 7. privilege.rs の集合とのドリフト防止 ---
 rust_caps="$(sed -n '/RUNTIME_REQUIRED_CAPABILITIES: \[Capability; [0-9]*\] = \[/,/^\];/p' \

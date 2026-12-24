@@ -13,12 +13,22 @@
 #   （スタブのみの自己テスト。root 不要）。root での実機実行と検証は人間担当（#538・#539）。本スクリプトの中で sudo は呼ばない。
 # 使い方: install-privileged-launcher.sh --launcher <file> --launcher-sha256 <hex> --supervisor <file>
 #   --supervisor-sha256 <hex> --cli <file> --cli-sha256 <hex> [--dest-dir <絶対パス>]
+#   [--plugin-net <file> --plugin-net-sha256 <hex>]
 #   既定の配置先は /usr/local/libexec/fandhe-container。入力元と許可済み sha256（64 桁の 16 進）は 6 つとも必須
 #   （root が作業ツリーの暗黙の既定パスを拾わないため。ハッシュを省く既定も無い。PLUG-11 の方式に倣う）。
+# plugin-net（任意。2 つの引数は組で渡す。NET-1・PLUG-11）: rootful のユーザー定義ネットワークの plugin
+#   （fandhe-container-plugin-net）を PLUGIN_NET_DIR へ root:root 0755・capability なしで置く。
+#   - 配置先を固定し、他の 3 つと同じディレクトリに置かない理由: supervisor は system の探索先（PLUGIN_NET_DIR）だけを
+#     検証して起動する（crates/supervisor/src/net_plugin_launch.rs）。別の場所に置いた bin は見つからない。
+#   - 検証は 3 つの置換より前に済ませ、置換は 3 つの後に行う。plugin-net の置換だけが失敗したら 3 つは戻さず
+#     （新しい 3 つと旧 plugin-net が残る）、`plugin-net-not-replaced` と終了コード 1 で知らせる。再実行で揃う。
+#   - ロックは --dest-dir ごとなので、別の --dest-dir での並行実行は排他しない（置換は rename 1 回で、中身は混ざらない）。
+#   - 許可済みハッシュ一覧（allowed-sha256sums）は書かない。一覧は利用者が作る（docs/setup/linux.md）。
 # 終了コード: 0 成功 / 1 インストール操作の失敗（期限超過を含む） / 2 引数エラー / 3 前提不成立（root でない・Linux でない・
 #   配置先が信頼条件を満たさない・入力元が不正・入力元の sha256 が許可済みの値と一致しない
 #   〔`source-hash-mismatch`〕・sha256sum が無い・同じ配置先へ別のインストールが進行中） / 129・130・143 HUP・INT・TERM による中断。
-# 出力: 成功は stdout に 1 行 `installed: method=file-capability|setuid dest-dir=<path>`。失敗は stderr の 1 行目に原因
+# 出力: 成功は stdout に 1 行 `installed: method=file-capability|setuid dest-dir=<path>`（plugin-net を渡したときは末尾に
+#   ` plugin-net=<path>` が付く）。失敗は stderr の 1 行目に原因
 #   `error: <code>: <message>`（英語）。更新の途中で止まったときと後始末が残ったときだけ、結果を示す行が続く
 #   （どれも `error|warning: <code>: <message>` の 1 行）:
 #     warning: rolled-back        旧 supervisor・旧 CLI へ戻した（新規なら新しいファイルを消した。最終名が旧ファイルの
@@ -26,6 +36,8 @@
 #     error: restore-failed       旧 supervisor または旧 CLI へ戻せなかった。退避ファイルを残し、場所と復元コマンドを示す
 #     error: state-indeterminate  launcher の置換が起きたか確かめられなかった。退避ファイルを残し、確かめ方を示す
 #     warning: replaced-unverified 3 つとも置換済みだが最後の読み戻しを終えていない（再実行で検証できる）
+#     warning: plugin-net-not-replaced 3 つは置換済みだが plugin-net は置換していない（旧ファイルがあればそのまま）。
+#                                 置換を確かめられなかったときは `error: state-indeterminate`
 #     warning: cleanup-incomplete 一時ファイル・退避ファイルを消せなかった（置換の成否には影響しない。成功時は終了コード 0 のまま）
 #   setuid へ切り替えたときは成功でも `warning: setuid-fallback` が出る。
 # 付与する capability: crates/supervisor/src/privilege.rs の RUNTIME_REQUIRED_CAPABILITIES（7 件）に、`elevate` の契約
@@ -77,6 +89,9 @@ LAUNCHER_NAME="fandhe-container-launcher"
 SUPERVISOR_NAME="fandhe-container-supervisor"
 # CLI の配置名は crates/cli/Cargo.toml の [[bin]] 名と一致させる。
 CLI_NAME="fandhe-container"
+# plugin-net の bin 名は crates/plugin-net/Cargo.toml の [[bin]] 名、配置先は Linux の system の探索先と一致させる。
+PLUGIN_NET_NAME="fandhe-container-plugin-net"
+PLUGIN_NET_DIR="/usr/libexec/fandhe-container/plugins"
 LAUNCHER_CAPS="cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_setgid+ep"
 
 # 子プロセス 1 つあたりの期限（秒）と、期限超過後に KILL するまでの猶予（秒）。
@@ -90,6 +105,10 @@ CLI_DST=""
 TMP_LAUNCHER=""
 TMP_SUPERVISOR=""
 TMP_CLI=""
+# 空のとき plugin-net は対象外。TMP_PLUGIN_NET は置換が済むまで空にしない（cleanup が未置換の判定に使う）。
+PLUGIN_NET_DST=""
+TMP_PLUGIN_NET=""
+NEW_PLUGIN_NET_ID=""
 BAK_SUPERVISOR=""
 BAK_CLI=""
 # 置換前に読んだ一時ファイルの inode（dev:inode）。期限超過・中断のあと、最終名が新しい実体かどうかの判定に使う。
@@ -117,7 +136,7 @@ warn() { # <code> <message>
 }
 
 usage() {
-  echo "usage: $0 --launcher <file> --launcher-sha256 <hex> --supervisor <file> --supervisor-sha256 <hex> --cli <file> --cli-sha256 <hex> [--dest-dir <absolute-dir>]" >&2
+  echo "usage: $0 --launcher <file> --launcher-sha256 <hex> --supervisor <file> --supervisor-sha256 <hex> --cli <file> --cli-sha256 <hex> [--dest-dir <absolute-dir>] [--plugin-net <file> --plugin-net-sha256 <hex>]" >&2
   exit 2
 }
 
@@ -153,7 +172,13 @@ timed_out() {
 state_hint() {
   case "${PHASE}" in
     precheck | staged) printf 'no installed file was replaced' ;;
-    committed) printf 'all files are already replaced' ;;
+    committed)
+      if [ -n "${TMP_PLUGIN_NET}" ]; then
+        printf 'the launcher, supervisor and CLI are already replaced; the state of plugin-net is reported below'
+      else
+        printf 'all files are already replaced'
+      fi
+      ;;
     *) printf 'the update was in progress and its outcome is reported below' ;;
   esac
 }
@@ -393,9 +418,22 @@ settle_update() {
   fi
 }
 
+# 3 つの置換が済み、plugin-net の置換を終えていない状態で止まったときに、最終名の状態を inode で確かめて知らせる。
+report_plugin_net() {
+  replaced_state "${PLUGIN_NET_DST}" "${NEW_PLUGIN_NET_ID}"
+  case "${REPLACED}" in
+    yes) TMP_PLUGIN_NET="" ;;
+    no) warn plugin-net-not-replaced "the launcher, supervisor and CLI were replaced but ${PLUGIN_NET_DST} was not (a previous file, if any, is unchanged); rerun the installer" ;;
+    *)
+      printf 'error: state-indeterminate: the launcher, supervisor and CLI were replaced but could not confirm whether %s was replaced; rerun the installer\n' \
+        "${PLUGIN_NET_DST}" >&2
+      ;;
+  esac
+}
+
 # EXIT trap。置換途中なら状態を確定し、一時ファイルと（残す必要のない）退避ファイルを消す。終了コードは変えない。
 cleanup() {
-  local rc=$? f
+  local rc=$? f plugin_net_pending=0
   # 後始末・復元の途中で再度の中断を受けて半端な状態を残さないよう、捕捉可能な信号を無視する（完遂を優先する）。
   trap '' INT HUP TERM
   # 個々の失敗は下で明示的に扱う。想定外の失敗（メッセージの出力失敗など）で後始末を打ち切らない。
@@ -403,13 +441,17 @@ cleanup() {
   case "${PHASE}" in
     cli-replacing | cli-replaced | supervisor-replacing | mid-update | launcher-replacing) settle_update ;;
   esac
-  for f in "${TMP_LAUNCHER}" "${TMP_SUPERVISOR}" "${TMP_CLI}"; do
+  if [ "${rc}" -ne 0 ] && [ "${PHASE}" = "committed" ] && [ -n "${TMP_PLUGIN_NET}" ]; then
+    report_plugin_net
+    [ -z "${TMP_PLUGIN_NET}" ] || plugin_net_pending=1
+  fi
+  for f in "${TMP_LAUNCHER}" "${TMP_SUPERVISOR}" "${TMP_CLI}" "${TMP_PLUGIN_NET}"; do
     [ -n "${f}" ] || continue
     remove_file "${f}" ||
       warn cleanup-incomplete "could not remove the temporary file ${f} (exit code ${BOUNDED_RC}); remove it manually"
   done
   remove_backup
-  if [ "${rc}" -ne 0 ] && [ "${PHASE}" = "committed" ]; then
+  if [ "${rc}" -ne 0 ] && [ "${PHASE}" = "committed" ] && [ "${plugin_net_pending}" -eq 0 ]; then
     warn replaced-unverified "all files were replaced but the final verification did not finish; rerun the installer to verify"
   fi
   exit "${rc}"
@@ -426,6 +468,9 @@ CLI_SRC=""
 LAUNCHER_SHA256=""
 SUPERVISOR_SHA256=""
 CLI_SHA256=""
+PLUGIN_NET_SRC=""
+PLUGIN_NET_SHA256=""
+PLUGIN_NET_ARGS=0
 DEST_DIR="${DEFAULT_DEST_DIR}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -435,18 +480,25 @@ while [ $# -gt 0 ]; do
     --launcher-sha256) [ $# -ge 2 ] || usage; LAUNCHER_SHA256="$2"; shift 2 ;;
     --supervisor-sha256) [ $# -ge 2 ] || usage; SUPERVISOR_SHA256="$2"; shift 2 ;;
     --cli-sha256) [ $# -ge 2 ] || usage; CLI_SHA256="$2"; shift 2 ;;
+    --plugin-net) [ $# -ge 2 ] || usage; PLUGIN_NET_SRC="$2"; PLUGIN_NET_ARGS=1; shift 2 ;;
+    --plugin-net-sha256) [ $# -ge 2 ] || usage; PLUGIN_NET_SHA256="$2"; PLUGIN_NET_ARGS=1; shift 2 ;;
     --dest-dir) [ $# -ge 2 ] || usage; DEST_DIR="$2"; shift 2 ;;
     *) usage ;;
   esac
 done
 [ -n "${LAUNCHER_SRC}" ] && [ -n "${SUPERVISOR_SRC}" ] && [ -n "${CLI_SRC}" ] || usage
 [ -n "${LAUNCHER_SHA256}" ] && [ -n "${SUPERVISOR_SHA256}" ] && [ -n "${CLI_SHA256}" ] || usage
+# 片方だけ・空の値は、plugin-net を黙って飛ばさずに使い方のエラーにする。
+if [ "${PLUGIN_NET_ARGS}" -eq 1 ]; then
+  [ -n "${PLUGIN_NET_SRC}" ] && [ -n "${PLUGIN_NET_SHA256}" ] || usage
+fi
 
 # 許可済み sha256 は 64 桁の 16 進だけを許可リスト方式で受け、小文字へ正規化する（照合と出力で表記を揃える）。
-for hash_opt in launcher supervisor cli; do
+for hash_opt in launcher supervisor cli ${PLUGIN_NET_SRC:+plugin-net}; do
   case "${hash_opt}" in
     launcher) hash_val="${LAUNCHER_SHA256}" ;;
     supervisor) hash_val="${SUPERVISOR_SHA256}" ;;
+    plugin-net) hash_val="${PLUGIN_NET_SHA256}" ;;
     *) hash_val="${CLI_SHA256}" ;;
   esac
   if ! [[ "${hash_val}" =~ ^[0-9a-fA-F]{64}$ ]]; then
@@ -457,6 +509,7 @@ for hash_opt in launcher supervisor cli; do
   case "${hash_opt}" in
     launcher) LAUNCHER_SHA256="${hash_val}" ;;
     supervisor) SUPERVISOR_SHA256="${hash_val}" ;;
+    plugin-net) PLUGIN_NET_SHA256="${hash_val}" ;;
     *) CLI_SHA256="${hash_val}" ;;
   esac
 done
@@ -523,6 +576,7 @@ command -v sha256sum >/dev/null 2>&1 || die 3 sha256sum-unavailable "sha256sum(1
 SRC_FD_LAUNCHER=""
 SRC_FD_SUPERVISOR=""
 SRC_FD_CLI=""
+SRC_FD_PLUGIN_NET=""
 # 親シェル自身が行う open（入力元・ロックファイル）の期限。期限つきの子へ移せない（fd を親が持つ必要がある）ため、
 # 期限を過ぎたら構造化エラーを出して本体を KILL する watchdog を open の間だけ動かす。呼び出すのは一時ファイルも置換も
 # 無い段階に限る（KILL では EXIT trap が走らない）。待ちには外部コマンド（sleep）を使わず read の期限を使う: watchdog を
@@ -561,6 +615,7 @@ open_source() { # <path> <fd 番号を入れる変数名>
 open_source "${LAUNCHER_SRC}" SRC_FD_LAUNCHER
 open_source "${SUPERVISOR_SRC}" SRC_FD_SUPERVISOR
 open_source "${CLI_SRC}" SRC_FD_CLI
+[ -z "${PLUGIN_NET_SRC}" ] || open_source "${PLUGIN_NET_SRC}" SRC_FD_PLUGIN_NET
 
 # 配置先の 1 要素が信頼条件（ディレクトリ・非 symlink・信頼する所有者・g/o 書き込み不可）を満たすか確かめる。
 # 種別・所有者・権限は 1 回の lstat で読む（symlink は種別が `symbolic link` になるので通らない）。
@@ -573,31 +628,35 @@ check_dir() { # <path>
 }
 
 # 根（テスト時は sandbox）から配置先まで検査する。存在しない要素は、既存の祖先がすべて通った後に限り作る。
-if [ -n "${SANDBOX}" ]; then
-  cur="${SANDBOX%/}"
-  rest="${DEST_DIR#"${cur}"/}"
-  check_dir "${cur}"
-else
-  cur=""
-  rest="${DEST_DIR#/}"
-  check_dir "/"
-fi
-old_ifs="${IFS}"
-IFS='/'
-set -f
-# shellcheck disable=SC2206 # 要素分割が目的（文字種は上で許可リスト検証済み。glob は set -f で止めている）
-comps=(${rest})
-set +f
-IFS="${old_ifs}"
-for comp in ${comps[@]+"${comps[@]}"}; do
-  cur="${cur}/${comp}"
-  probe_path "${cur}" || fail_bounded 3 untrusted-dest-dir "stat of ${cur}"
-  if [ "${P_KIND}" = "missing" ]; then
-    # 権限は umask に依らず 0755 に固定する。
-    bounded mkdir -m 0755 -- "${cur}" || fail_bounded 1 install-failed "mkdir of ${cur}"
+ensure_trusted_dir() { # <検証済みの絶対パス>
+  local cur rest comp old_ifs comps
+  if [ -n "${SANDBOX}" ]; then
+    cur="${SANDBOX%/}"
+    rest="${1#"${cur}"/}"
+    check_dir "${cur}"
+  else
+    cur=""
+    rest="${1#/}"
+    check_dir "/"
   fi
-  check_dir "${cur}"
-done
+  old_ifs="${IFS}"
+  IFS='/'
+  set -f
+  # shellcheck disable=SC2206 # 要素分割が目的（文字種は許可リスト検証済みか固定値。glob は set -f で止めている）
+  comps=(${rest})
+  set +f
+  IFS="${old_ifs}"
+  for comp in ${comps[@]+"${comps[@]}"}; do
+    cur="${cur}/${comp}"
+    probe_path "${cur}" || fail_bounded 3 untrusted-dest-dir "stat of ${cur}"
+    if [ "${P_KIND}" = "missing" ]; then
+      # 権限は umask に依らず 0755 に固定する。
+      bounded mkdir -m 0755 -- "${cur}" || fail_bounded 1 install-failed "mkdir of ${cur}"
+    fi
+    check_dir "${cur}"
+  done
+}
+ensure_trusted_dir "${DEST_DIR}"
 
 # 配置先のロックを取る（冒頭の「排他」）。ここから終了まで、同じ配置先を触るインストールはこのプロセスだけになる。
 # ロックファイルは信頼条件を確かめた配置先の中に置く。symlink を追わないよう open の前に lstat で種別を確かめ、
@@ -635,6 +694,13 @@ take_install_lock() {
 }
 take_install_lock
 
+if [ -n "${PLUGIN_NET_SRC}" ]; then
+  # テスト入口では同じ絶対パスを sandbox の下に置く（SANDBOX は本番では空）。
+  PLUGIN_NET_DIR="${SANDBOX%/}${PLUGIN_NET_DIR}"
+  ensure_trusted_dir "${PLUGIN_NET_DIR}"
+  PLUGIN_NET_DST="${PLUGIN_NET_DIR}/${PLUGIN_NET_NAME}"
+fi
+
 LAUNCHER_DST="${DEST_DIR}/${LAUNCHER_NAME}"
 SUPERVISOR_DST="${DEST_DIR}/${SUPERVISOR_NAME}"
 CLI_DST="${DEST_DIR}/${CLI_NAME}"
@@ -647,7 +713,7 @@ check_destinations() {
   local dst
   SUPERVISOR_EXISTS=0
   CLI_EXISTS=0
-  for dst in "${LAUNCHER_DST}" "${SUPERVISOR_DST}" "${CLI_DST}"; do
+  for dst in "${LAUNCHER_DST}" "${SUPERVISOR_DST}" "${CLI_DST}" ${PLUGIN_NET_DST:+"${PLUGIN_NET_DST}"}; do
     probe_path "${dst}" || fail_bounded 3 untrusted-dest-dir "stat of ${dst}"
     if [ "${P_KIND}" = "missing" ]; then
       continue
@@ -734,11 +800,12 @@ expect_stat() { # <file> <mode>
 }
 
 # 一時ファイルを配置先と同じディレクトリに作る。期限超過のときは名前を受け取れていないので、残った可能性を伝える。
-make_temp() { # <接頭辞> <名前を入れる変数名>
-  bounded mktemp "${DEST_DIR}/$1.XXXXXX" ||
-    fail_bounded 1 install-failed "mktemp" "a stray ${DEST_DIR}/$1.* file may remain, remove it manually"
+make_temp() { # <接頭辞> <名前を入れる変数名> [ディレクトリ（既定は DEST_DIR）]
+  local dir="${3:-${DEST_DIR}}"
+  bounded mktemp "${dir}/$1.XXXXXX" ||
+    fail_bounded 1 install-failed "mktemp" "a stray ${dir}/$1.* file may remain, remove it manually"
   case "${BOUNDED_OUT}" in
-    "${DEST_DIR}/$1."??????) ;;
+    "${dir}/$1."??????) ;;
     *) die 1 install-failed "mktemp returned an unexpected name" ;;
   esac
   printf -v "$2" '%s' "${BOUNDED_OUT}"
@@ -750,9 +817,14 @@ PHASE="staged"
 make_temp ".launcher" TMP_LAUNCHER
 make_temp ".supervisor" TMP_SUPERVISOR
 make_temp ".cli" TMP_CLI
+[ -z "${PLUGIN_NET_DST}" ] || make_temp ".plugin-net" TMP_PLUGIN_NET "${PLUGIN_NET_DIR}"
 run_child all dd bs=65536 of="${TMP_LAUNCHER}" <&"${SRC_FD_LAUNCHER}" || fail_bounded 1 install-failed "copy of the launcher"
 run_child all dd bs=65536 of="${TMP_SUPERVISOR}" <&"${SRC_FD_SUPERVISOR}" || fail_bounded 1 install-failed "copy of the supervisor"
 run_child all dd bs=65536 of="${TMP_CLI}" <&"${SRC_FD_CLI}" || fail_bounded 1 install-failed "copy of the CLI"
+if [ -n "${PLUGIN_NET_DST}" ]; then
+  run_child all dd bs=65536 of="${TMP_PLUGIN_NET}" <&"${SRC_FD_PLUGIN_NET}" || fail_bounded 1 install-failed "copy of plugin-net"
+  exec {SRC_FD_PLUGIN_NET}<&-
+fi
 exec {SRC_FD_LAUNCHER}<&- {SRC_FD_SUPERVISOR}<&- {SRC_FD_CLI}<&-
 # 複製した一時ファイルを許可済みの sha256 と照合する。属性を変える前に済ませ、不一致なら何も変えずに止まる（fail-closed）。
 verify_staged_sha256() { # <表示名> <一時ファイル> <期待値（小文字）>
@@ -770,12 +842,17 @@ verify_staged_sha256() { # <表示名> <一時ファイル> <期待値（小文�
 verify_staged_sha256 "launcher" "${TMP_LAUNCHER}" "${LAUNCHER_SHA256}"
 verify_staged_sha256 "supervisor" "${TMP_SUPERVISOR}" "${SUPERVISOR_SHA256}"
 verify_staged_sha256 "CLI" "${TMP_CLI}" "${CLI_SHA256}"
+[ -z "${PLUGIN_NET_DST}" ] || verify_staged_sha256 "plugin-net" "${TMP_PLUGIN_NET}" "${PLUGIN_NET_SHA256}"
 step "chown" chown root:root "${TMP_LAUNCHER}"
 step "chmod" chmod 0755 "${TMP_LAUNCHER}"
 step "chown" chown root:root "${TMP_SUPERVISOR}"
 step "chmod" chmod 0755 "${TMP_SUPERVISOR}"
 step "chown" chown root:root "${TMP_CLI}"
 step "chmod" chmod 0755 "${TMP_CLI}"
+if [ -n "${PLUGIN_NET_DST}" ]; then
+  step "chown" chown root:root "${TMP_PLUGIN_NET}"
+  step "chmod" chmod 0755 "${TMP_PLUGIN_NET}"
+fi
 
 METHOD="file-capability"
 LAUNCHER_MODE=755
@@ -803,6 +880,11 @@ NEW_SUPERVISOR_ID="${P_ID}"
 expect_no_caps "${TMP_CLI}"
 expect_stat "${TMP_CLI}" 755
 NEW_CLI_ID="${P_ID}"
+if [ -n "${PLUGIN_NET_DST}" ]; then
+  expect_no_caps "${TMP_PLUGIN_NET}"
+  expect_stat "${TMP_PLUGIN_NET}" 755
+  NEW_PLUGIN_NET_ID="${P_ID}"
+fi
 
 # 失敗しうる処理がすべて成功してから最終名へ置換する（rename は xattr を保つ）。3 つの置換は一組として扱い、
 # 途中で止まったら旧ファイル（ハードリンクで保持した退避。xattr も保つ）へ戻す（旧 launcher と新 supervisor・新 CLI の
@@ -859,4 +941,11 @@ if [ "${METHOD}" = "setuid" ]; then
 else
   expect_launcher_caps "${LAUNCHER_DST}"
 fi
-printf 'installed: method=%s dest-dir=%s\n' "${METHOD}" "${DEST_DIR}"
+# plugin-net は 3 つの検証まで終えてから置換する（冒頭の「plugin-net」）。
+if [ -n "${PLUGIN_NET_DST}" ]; then
+  bounded mv -f -T -- "${TMP_PLUGIN_NET}" "${PLUGIN_NET_DST}" || fail_bounded 1 install-failed "rename of plugin-net"
+  TMP_PLUGIN_NET=""
+  expect_no_caps "${PLUGIN_NET_DST}"
+  expect_stat "${PLUGIN_NET_DST}" 755
+fi
+printf 'installed: method=%s dest-dir=%s%s\n' "${METHOD}" "${DEST_DIR}" "${PLUGIN_NET_DST:+ plugin-net=${PLUGIN_NET_DST}}"

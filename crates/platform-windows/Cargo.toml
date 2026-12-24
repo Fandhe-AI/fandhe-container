@@ -65,6 +65,12 @@ windows-sys = { workspace = true, features = [
     "Win32_System_SystemInformation",
 ] }
 
+# `sys.rs` の unix 側の自前 FFI 宣言を libc と照合する試験専用の依存（#4666・MVM-4・REPAIR-12。承認は #3216 の
+# 2026-11-13 のオーナー判断 1）。製品の依存には入れない（cargo tree -e normal,build の直接依存に現れない）。
+# 方式は docs/design/ffi-libc-check.md。
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
 # workspace の lint 設定を継承する（ルート Cargo.toml の [workspace.lints]。#1138）。
 [lints]
 workspace = true

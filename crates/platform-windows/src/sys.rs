@@ -14,9 +14,10 @@
 //! - `unsafe` は本モジュール内に閉じ、公開するのは安全な関数・型のみ（`unsafe fn` を外へ出さない）。
 //! - Windows の宣言・構造体レイアウト・定数は承認済みの `windows-sys`（TASK-67.hdep1。`=0.61.2`、
 //!   Windows 限定）のものを使い、手書きしない。
-//! - unix は `libc` クレートに依存せず（dependency-policy「ユーザー承認制」）、std が既にリンクしている libc の
-//!   関数を必要最小限の `extern "C"` 宣言で使う。宣言と定数は `libc` 0.2.189 と照合済み（`libc` にない macOS の
-//!   `acl_get_fd`・`acl_free` は `sys/acl.h` の宣言に基づき、macOS CI の実行結果を根拠とする）。
+//! - unix は製品の依存に `libc` クレートを入れず（dependency-policy「ユーザー承認制」）、std が既にリンクしている libc の
+//!   関数を必要最小限の `extern "C"` 宣言で使う。宣言と定数は dev-dependencies の `libc` と `libc_abi` で `const` 評価により
+//!   照合する（#4666・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。`libc` にない macOS の `acl_get_fd`・
+//!   `acl_free` は `sys/acl.h` の宣言に基づき、macOS CI の実行結果を根拠とする。
 //! - 取得したハンドルは直ちに `std::os::windows::io::OwnedHandle` 等の所有者へ移し、`Drop` で必ず閉じる
 //!   （RAII）。継承可能（`bInheritHandle`）なハンドルは作らない。
 
@@ -1211,6 +1212,17 @@ mod unix {
                     flags: c_int,
                 ) -> c_int;
             }
+            // `libc` との照合（`libc_abi` と同じ形。宣言がこの関数の中にしか見えないためここに置く）。
+            type Setxattr = unsafe extern "C" fn(
+                *const libc::c_char,
+                *const libc::c_char,
+                *const libc::c_void,
+                libc::size_t,
+                libc::c_int,
+            ) -> libc::c_int;
+            const _: Setxattr = setxattr;
+            const _: Setxattr = libc::setxattr;
+
             // posix_acl_xattr 形式（version 2 と {tag, perm, id} の列。リトルエンディアン）:
             // USER_OBJ rw-・USER(65534) r--・GROUP_OBJ r--・MASK r--・OTHER ---。
             let mut blob = 2u32.to_le_bytes().to_vec();
@@ -1243,6 +1255,24 @@ mod unix {
             } else {
                 Err(std::io::Error::last_os_error())
             }
+        }
+
+        /// 自前の FFI 宣言を dev-dependencies の `libc` とコンパイル時に照合する（#4666・MVM-4・REPAIR-12。方式は
+        /// `docs/design/ffi-libc-check.md`）。関数は呼ばず型だけを比べる。試験専用の `setxattr` は宣言が
+        /// `set_test_acl` の中にあるため、照合もそこに置く。`#[repr(C)]` 構造体の宣言は無い。
+        #[cfg(test)]
+        mod libc_abi {
+            const _: () = assert!(super::ENODATA == libc::ENODATA);
+            const _: () = assert!(super::EOPNOTSUPP == libc::EOPNOTSUPP);
+
+            type Fgetxattr = unsafe extern "C" fn(
+                libc::c_int,
+                *const libc::c_char,
+                *mut libc::c_void,
+                libc::size_t,
+            ) -> libc::ssize_t;
+            const _: Fgetxattr = super::fgetxattr;
+            const _: Fgetxattr = libc::fgetxattr;
         }
     }
 
@@ -1284,6 +1314,16 @@ mod unix {
                 acl_free(acl);
             }
             Ok(true)
+        }
+
+        /// 自前の定数を dev-dependencies の `libc` とコンパイル時に照合する（#4666・MVM-4・REPAIR-12。方式は
+        /// `docs/design/ffi-libc-check.md`）。
+        ///
+        /// 対象外: `acl_get_fd`・`acl_free` は `libc` 0.2.189 に宣言が無い（拡張 ACL の API を持たない）。出典は macOS SDK の
+        /// `sys/acl.h` で、`file_with_acl_entry_is_detected` が `chmod +a` した実ファイルで動作を確かめる。
+        #[cfg(test)]
+        mod libc_abi {
+            const _: () = assert!(super::ENOENT == libc::ENOENT);
         }
     }
 

@@ -39,5 +39,6 @@ socket と同名の `<socket 名>.lock` が同じディレクトリに並ぶ。�
 
 - 都度起動の一意名（`oneshot-<pid>-<連番>.sock`）は次の bind を止めない。記録つきの残骸は初期化時の掃除（#1310）が処理する。影響が残るのは固定名の常駐 socket だけ。
 - `@sock/` に移す前の版が直下に残した `oneshot-*.sock`・`resident-*.sock` は、状態の一覧（`list`）を `PERMISSION_DENIED` で失敗させうる。記録つきの `oneshot-*` は次の初期化の掃除が消す。残ったものは上の手順で確かめてから消す。
+- 上の版の socket を消した後も `create` が `revision high-water mark is missing` で失敗し続けるときは、[state-revision-recovery.md](state-revision-recovery.md) を見る（#5850）。
 - runtime directory は Linux では通常 tmpfs（`/run/user/<uid>` はログアウトか再起動、`/run` は再起動）で消える。macOS の `TMPDIR` は再起動で消える保証が無い。
 - 自動回復（二相化・一時名で bind して rename）は採らない。再検討の条件は、常駐 plugin の運用で頻度が問題になったとき。任意の後続として `doctor`（Phase 12・#63）による読み取りだけの検出がありうる。

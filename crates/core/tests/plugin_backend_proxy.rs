@@ -108,12 +108,12 @@ fn host_bundle(unix_path: &str) -> PathBuf {
 }
 
 /// Windows のホストの絶対パスは `/` で始まらず [`RuntimeBundle`]（ゲスト側の位置を文字列で運ぶ）にできないため、
-/// proxy の create は往復せず固定文言の `InvalidArgument` を返す（PLUG-1・SEC-1・#4984）。その値を照合する。
-fn assert_create_unencodable(err: &fandhe_container_core::traits::TraitError) {
+/// proxy の create は往復せず固定文言の `InvalidArgument` を返す（PLUG-1・SEC-1。plugin-backend-wiring.md 4.9）。
+fn assert_create_rejects_host_path(err: &fandhe_container_core::traits::TraitError) {
     assert_eq!(err.code(), ErrorCode::InvalidArgument);
     assert_eq!(
         err.message(),
-        "request cannot be encoded for the plugin backend"
+        "bundle must be a guest absolute path; host paths are not mapped by the plugin backend"
     );
 }
 
@@ -135,7 +135,7 @@ fn status(
 
 /// PLUG-1・CORE-1: create・kill・state・delete・ping が往復し、start は往復せず FailedPrecondition。
 /// create の annotations と、状態の応答のインスタンス識別子が往復して一致する。
-/// Windows のホストでは create は往復せず `InvalidArgument` になり（[`assert_create_unencodable`]）、残りの操作は同じ値で往復する。
+/// Windows のホストでは create は往復せず `InvalidArgument` になり（[`assert_create_rejects_host_path`]）、残りの操作は同じ値で往復する。
 #[test]
 fn plug1_4664_operations_round_trip_with_concrete_values() {
     let h = harness(|req| {
@@ -168,7 +168,7 @@ fn plug1_4664_operations_round_trip_with_concrete_values() {
     if cfg!(windows) {
         // bundle が `/` で始まらないこと（拒否の原因）を具体値で固定する。
         assert_eq!(create.bundle(), PathBuf::from(r"C:\var\lib\b\web"));
-        assert_create_unencodable(&rt.create(&create).unwrap_err());
+        assert_create_rejects_host_path(&rt.create(&create).unwrap_err());
         assert_eq!(h.sent(), Vec::<RuntimeRequest>::new());
     } else {
         let created = rt.create(&create).unwrap();
@@ -314,7 +314,7 @@ fn plug1_4664_mismatched_responses_close_the_session() {
             if cfg!(windows) {
                 assert_eq!(req.bundle(), PathBuf::from(r"C:\b"), "{name}");
                 // 往復しないので応答の違反に届かない。往復 0 件で拒否されることを照合する（#4984）。
-                assert_create_unencodable(&err);
+                assert_create_rejects_host_path(&err);
                 assert_eq!(h.sent().len(), 0, "{name}");
                 continue;
             }

@@ -77,6 +77,21 @@ fn unencodable() -> TraitError {
     )
 }
 
+/// bundle を DTO にする。`/` で始まらない（Windows のホストのパス）ものは理由の分かる固定の文言で拒否する（PLUG-1・SEC-1）。
+///
+/// - 前提: Windows のホストは入口が `UnsupportedHost` で止め、ここへ来ない。ゲストの位置へ写すのは起動役で、
+///   proxy・plugin は写さない（docs/design/plugin-backend-wiring.md 4.9）
+/// - エラー: 文言にパスを載せない。NUL・長さの違反は [`unencodable`]
+fn runtime_bundle(bundle: &str) -> Result<RuntimeBundle, TraitError> {
+    if !bundle.starts_with('/') {
+        return Err(TraitError::new(
+            ErrorCode::InvalidArgument,
+            "bundle must be a guest absolute path; host paths are not mapped by the plugin backend",
+        ));
+    }
+    RuntimeBundle::new(bundle).map_err(|_| unencodable())
+}
+
 fn runtime_id(id: &ContainerId) -> Result<RuntimeId, TraitError> {
     RuntimeId::new(id.as_str()).map_err(|_| unencodable())
 }
@@ -341,7 +356,7 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
             .map(|(k, v)| (k.to_owned(), v.to_owned()));
         let body = CreateBody {
             id: runtime_id(req.id())?,
-            bundle: RuntimeBundle::new(bundle).map_err(|_| unencodable())?,
+            bundle: runtime_bundle(bundle)?,
             annotations: RuntimeAnnotations::new(annotations).map_err(|_| unencodable())?,
             instance: None,
         };
@@ -646,6 +661,30 @@ mod tests {
 
     fn cid() -> ContainerId {
         ContainerId::new("web").unwrap()
+    }
+
+    /// PLUG-1・SEC-1: `/` で始まらない bundle（Windows のホストのパス）は理由の分かる文言で、NUL は固定の
+    /// `unencodable` で拒否し、どちらもパスを載せない。ゲストの絶対パスはそのまま通す。
+    #[test]
+    fn plug1_runtime_bundle_rejects_host_paths() {
+        for host in [r"C:\b", r"\\server\share\b", "b", ""] {
+            let err = runtime_bundle(host).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            assert_eq!(
+                err.message(),
+                "bundle must be a guest absolute path; host paths are not mapped by the plugin backend"
+            );
+        }
+        let err = runtime_bundle("/b\0").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            "request cannot be encoded for the plugin backend"
+        );
+        assert_eq!(
+            runtime_bundle("/mnt/fandhe/b").unwrap().as_str(),
+            "/mnt/fandhe/b"
+        );
     }
 
     fn body(state: RuntimeState, pid: Option<u32>, exit_code: Option<i32>) -> StatusBody {

@@ -231,20 +231,27 @@ mod linux {
         std::process::exit(8);
     }
 
-    /// `exec` で起動される役。標準入力を EOF まで読み、stdout と stderr へ分けて返して終了コード 7 で終わる（#2712）。
+    /// `exec` で起動される役。標準入力を EOF まで読み、cwd と合わせて stdout と stderr へ分けて返して終了コード 7 で終わる（#2712）。
     pub fn exec_echo() -> ! {
         let mut input = String::new();
         let read = std::io::stdin().read_to_string(&mut input);
-        print!("out[{input}]");
+        let cwd = std::env::current_dir().unwrap_or_default();
+        print!("out[{input}] cwd[{}]", cwd.display());
         eprint!("err[{}]", read.is_ok());
         let _ = std::io::stdout().flush();
         std::process::exit(7);
     }
 
     /// 稼働中のコンテナへの `exec` で、標準出力・標準エラー・終了コードがそのまま届き、標準入力は `-i` のときだけ
-    /// 届くことを照合する（SUP-6・CLI-1・#2712）。
-    fn check_exec_stdio(cli: &Path, root_s: &str, id_s: &str) -> Result<(), String> {
-        for (flag, want) in [(None, "out[]"), (Some("-i"), "out[hello\n]")] {
+    /// 届くことを照合する（SUP-6・CLI-1・#2712）。cwd は既定が `process.cwd`（`/tmp`）で、`--cwd` が優先される（OCI-1）。
+    /// 不在の `--cwd` は 3、symlink は 2 で拒否し、コマンドは起動しない（ERR-2）。
+    fn check_exec(cli: &Path, root_s: &str, id_s: &str) -> Result<(), String> {
+        for (flag, want) in [
+            (&[][..], "out[] cwd[/tmp]"),
+            (&["-i"], "out[hello\n] cwd[/tmp]"),
+            (&["--cwd", "/"], "out[] cwd[/]"),
+            (&["--cwd", "/etc"], "out[] cwd[/etc]"),
+        ] {
             let mut args = vec!["--root", root_s, "exec"];
             args.extend(flag);
             args.extend([id_s, "/probe", "--container-exec-echo"]);
@@ -257,8 +264,36 @@ mod linux {
                 ));
             }
         }
+        for (cwd, exit, code) in [
+            ("/missing", 3, "NOT_FOUND"),
+            (CWD_LINK, 2, "INVALID_ARGUMENT"),
+        ] {
+            let args = [
+                "--root",
+                root_s,
+                "exec",
+                "--cwd",
+                cwd,
+                id_s,
+                "/probe",
+                "--container-exec-echo",
+            ];
+            let out = run_cli(cli, &args, START_TIMEOUT)?;
+            let want = format!(
+                "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{code}\",\"message\":\"exec stage working_dir: the working directory is missing, not a directory, or a symlink\"}}\n"
+            );
+            if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(exit), "", &want) {
+                return Err(format!(
+                    "exec --cwd {cwd}: want exit {exit} stderr {want:?}, got exit {:?} stdout {:?} stderr {:?}",
+                    out.code, out.stdout, out.stderr
+                ));
+            }
+        }
         Ok(())
     }
+
+    /// rootfs の中の `/tmp` を指す symlink（`exec --cwd` の拒否の照合用。#2712）。
+    const CWD_LINK: &str = "/tmp-link";
 
     /// rootfs 直下へ新規ファイルを作る試みの errno(成功したら `0` で、作ったファイルは消す。errno が無い失敗は `-1`)。
     fn probe_root_write_errno() -> i32 {
@@ -967,8 +1002,8 @@ mod linux {
                 out.stdout
             ));
         }
-        // 5b. exec の標準入出力（SUP-6・CLI-1・#2712）
-        check_exec_stdio(&cli, &root_s, &id_s)?;
+        // 5b. exec の標準入出力と cwd（OCI-1・SUP-6・CLI-1・#2712）
+        check_exec(&cli, &root_s, &id_s)?;
         let container_log = root.join("@container-logs").join(format!("{id_s}.log"));
         let supervisor_log = root.join("@supervisor-logs").join(format!("{id_s}.log"));
         expect(
@@ -1764,12 +1799,14 @@ mod linux {
             "probe",
             &["proc", "dev", "tmp", "etc"],
         )?;
+        let link = bundle.join("rootfs").join(CWD_LINK.trim_start_matches('/'));
+        std::os::unix::fs::symlink("/tmp", link).map_err(|e| format!("symlink: {e}"))?;
         // uidMappings / gidMappings は書かない（非空は start が INVALID_ARGUMENT で拒否する。手順 15 が照合）。
         // cgroupsPath も書かない（空文字列を含め、指定があれば `check_cgroups_path` が UNIMPLEMENTED で拒否する）。
         let config = format!(
             r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs","readonly":false}},"hostname":"fandhe-ssd",
 "process":{{"user":{{"uid":0,"gid":0}},"args":["/probe","--container-probe"],
-"env":["PATH=/","TERM=dumb","LD_LIBRARY_PATH={ld}"],"cwd":"/"}},
+"env":["PATH=/","TERM=dumb","LD_LIBRARY_PATH={ld}"],"cwd":"/tmp"}},
 "linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"uts"}},{{"type":"ipc"}},{{"type":"user"}}]}}}}"#
         );
         fs::write(bundle.join("config.json"), config).map_err(|e| format!("write config: {e}"))

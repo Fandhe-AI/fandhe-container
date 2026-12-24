@@ -14,8 +14,10 @@
 //! 標準入出力（#2712）: スコープの外側の CLI が利用者の fd とコマンドの間を pipe で中継する。標準入力は `--interactive` のときだけ
 //! （先読みするので、コマンドが読まなかった分は失われる）。利用者の fd（端末・ファイル）はコンテナへ渡さない（`ensure_pipe`）。
 //!
+//! 作業ディレクトリ: `--cwd <絶対パス>`。省略時は `config.json` の `process.cwd`（#2712）。
+//!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - 端末（tty。#5863）の割り当て・cwd・ユーザーの指定（#2712）は無い。
+//! - 端末（tty。#5863）の割り当て・ユーザーの指定（#2712）は無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。担当は #2688）。
 //! - sink が書き始めた後に詰まった失敗通知と、置き場の上限を超えた通知は出し直さない（`UndeliveredNotices`。SEC-4）。
 //! - rootful の起動（`start` が `PERMISSION_DENIED`）は対象外。healthcheck の配線は #2441。非 Linux は plugin 経由（TASK-125）で、
@@ -164,12 +166,16 @@ mod linux {
 
     /// 要求を構築する（`ExecRequest::new` がパスの形・argv・件数・長さ・NUL を検証する）。環境変数は `--env-file`（指定順）、
     /// `--env` の順に、上限を検証して足す（後勝ちなので `--env` が常に勝つ。`create` と同じ優先順）。
+    /// `--cwd` が無ければ `with_cwd` を呼ばない（`/` を渡すと `process.cwd` を上書きする）。
     fn build_request(
         args: &ExecArgs,
         read: impl FnOnce(&[PathBuf]) -> Result<Vec<EnvFile>, TraitError>,
     ) -> Result<ExecRequest, TraitError> {
         let argv = std::iter::once(args.path.clone()).chain(args.args.iter().cloned());
-        let request = ExecRequest::new(args.path.as_str(), argv)?;
+        let mut request = ExecRequest::new(args.path.as_str(), argv)?;
+        if let Some(cwd) = &args.cwd {
+            request = request.with_cwd(cwd)?;
+        }
         read(&args.env_files)?
             .iter()
             .try_fold(request, |r, f| r.with_env(f.vars()))?
@@ -191,6 +197,8 @@ mod linux {
     ///   （通常 125 / 126 / 127）。分離違反の拒否は supervisor 側で層 `entrypoint` の監査に 1 件記録済み。
     /// - 拒否・期限超過・到達不能（`run_command_with_pidfd` の `Err`、pidfd の受け渡しの失敗等）: エラーコードを ERR-2 の
     ///   `OCI_EXIT_*`（1〜10）に写し、stderr に `{"code","message"}` の 1 行を出す。
+    /// - `--cwd`・`process.cwd` の拒否も同じ: 規則に反する値・symlink・非ディレクトリは 2、不在は 3（コンテナの不在と同じ
+    ///   コードで、message の段 `working_dir` で見分ける）。コマンドは起動しない。
     /// - コマンド自身の終了コード 1〜10 は `OCI_EXIT_*` と重なり、**確実には見分けられない**。基盤側の失敗は stderr の
     ///   最後に構造化エラー行を出すが、コマンドの stderr も同じ所へ流れ、同じ形の行を書ける。コマンドの stderr が改行で
     ///   終わらなければ、エラー行はその行の続きに出る。

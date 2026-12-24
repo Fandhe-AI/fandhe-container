@@ -220,7 +220,7 @@ pub async fn run_exec_sync(
     let mut out = Collect::new(stdout);
     let mut err = Collect::new(stderr);
     let mut buf = vec![0u8; 64 * 1024];
-    // 読まないと helper との socketpair が詰まりコマンドが書き込みで止まるため、終了待ちと並行して読む。
+    // 読まないと pipe が詰まりコマンドが書き込みで止まるため、終了待ちと並行して読む。
     let exit_code = tokio::time::timeout(
         deadlines.command,
         poll_fn(|cx| {

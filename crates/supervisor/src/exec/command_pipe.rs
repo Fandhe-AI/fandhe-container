@@ -1,11 +1,11 @@
-//! コンテナ内のコマンドへ標準入出力として渡す pipe（SUP-6・SUP-4・SEC-5）。CLI の `exec` と healthcheck が使う。
+//! コンテナ内のコマンドへ標準入出力として渡す pipe（SUP-6・SUP-4・SEC-5）。CLI の `exec`・CRI の exec・healthcheck が使う。
 //!
 //! - pipe にする理由: socket の fd は `/dev/stdout`・`/proc/self/fd/<n>` で開き直すと、uid によらず `ENXIO` になる。
 //! - mode を変える理由: 所有者は作った側の uid（コンテナ内では root）で、既定の 0600 では root 以外のコマンドが開けない。
 //! - 向きで分ける理由（SEC-5）: 双方向に開けると、fd を継いだ別 uid の子孫（`su` の後など）が stdin へ書いて、親が次に
 //!   読む入力を注入したり、stdout を読んで横取りしたりできる。所有者と `CAP_DAC_OVERRIDE` を持つプロセスは防げない。
-//! - 制限: `CAP_DAC_OVERRIDE` の効かないプロセス（root 以外と、capability を落とした root）は、逆向きと `O_RDWR` では
-//!   開けない（`EACCES`）。
+//! - 制限: `CAP_DAC_OVERRIDE` の効かないプロセス（root 以外、capability を落とした root、所有者の uid が写像されない user
+//!   namespace の root）は、逆向きと `O_RDWR` では開けない（`EACCES`）。
 //! - 前提（SEC-1）: 名前の無い pipe なので、開く経路は fd の継承か `/proc/<pid>/fd` だけ。後者は ptrace と同じ検査を通り、
 //!   ホストの別ユーザーと、pid namespace を共有する pod の兄弟コンテナ（Landlock の境界）は拒否される。
 

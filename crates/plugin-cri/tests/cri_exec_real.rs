@@ -8,8 +8,8 @@
 //!
 //! - 基本（echo・`exit 3`・exec のプロセスの capability / seccomp が init を超えない）と段 4（要求元の異常終了。SUP-6）: `scenario` の doc
 //! - 段 T（tty の往復と resize）・段 P（pod の netns の隔離）・段 F（POD の PortForward）・段 U（hostname と uts）・段 G（pid `TARGET`）・
-//!   段 S（pod の pid ns の共有と保護）・段 L（ログの開き直し）・段 X（ExecSync）: 各段の関数の doc。仕様 ID は CRI-2・CORE-3・NET-3・SEC-1・SEC-5・SUP-1
-//! - 段 P・F・S・U・G・L・X の成功行（`pod-net ok:`・`port-forward ok:`・`pod-pid ok:`・`pod-uts ok:`・`pid-target ok:`・`log-reopen ok:`・`exec-sync ok:`）は CI が
+//!   段 S（pod の pid ns の共有と保護）・段 L（ログの開き直し）・段 X（ExecSync）・段 R（標準入出力の開き直し）: 各段の関数の doc。仕様 ID は CRI-2・CORE-3・NET-3・SEC-1・SEC-5・SUP-1
+//! - 段 P・F・S・U・G・L・X・R の成功行（`pod-net ok:`・`port-forward ok:`・`pod-pid ok:`・`pod-uts ok:`・`pid-target ok:`・`log-reopen ok:`・`exec-sync ok:`・`stdio-reopen ok:`）は CI が
 //!   試験ソースから導出して照合する。いずれも pull は増やさない。
 //!
 //! 失敗後の残骸の回収: 本体を 2 回走らせる（1 回目は StartContainer の直後に注入した失敗、回収、2 回目は同じ metadata で通す）。
@@ -717,7 +717,11 @@ async fn create_started_ns(
     token: &str,
     ledger: &reclaim::Ledger,
 ) -> String {
-    create_started_full(c, sb, name, command, Vec::new(), Some(ns), token, ledger).await
+    let sc = cri::LinuxContainerSecurityContext {
+        namespace_options: Some(ns),
+        ..Default::default()
+    };
+    create_started_full(c, sb, name, command, Vec::new(), Some(sc), token, ledger).await
 }
 
 /// [`create_started`] に CRI の `mounts` を足したもの（段 M の `/dev/shm` の bind）。
@@ -733,7 +737,7 @@ async fn create_started_with_mounts(
     create_started_full(c, sb, name, command, mounts, None, token, ledger).await
 }
 
-// 引数は CRI の作成要求の欄（mounts・namespace_options）と回収の台帳をそのまま並べたもので、段ごとの薄い包み
+// 引数は CRI の作成要求の欄（mounts・security_context）と回収の台帳をそのまま並べたもので、段ごとの薄い包み
 // （`create_started_*`）から 1 か所で組み立てるため構造体にまとめない（試験専用の補助）。
 #[allow(clippy::too_many_arguments)]
 async fn create_started_full(
@@ -742,7 +746,7 @@ async fn create_started_full(
     name: &str,
     command: &[&str],
     mounts: Vec<cri::Mount>,
-    ns: Option<cri::NamespaceOption>,
+    sc: Option<cri::LinuxContainerSecurityContext>,
     token: &str,
     ledger: &reclaim::Ledger,
 ) -> String {
@@ -759,11 +763,8 @@ async fn create_started_full(
                 command: command.iter().map(|s| s.to_string()).collect(),
                 labels: reclaim::config_labels(TEST, token),
                 mounts,
-                linux: ns.map(|o| cri::LinuxContainerConfig {
-                    security_context: Some(cri::LinuxContainerSecurityContext {
-                        namespace_options: Some(o),
-                        ..Default::default()
-                    }),
+                linux: sc.map(|sc| cri::LinuxContainerConfig {
+                    security_context: Some(sc),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -773,7 +774,7 @@ async fn create_started_full(
         long,
     )
     .await
-    .expect("create pod-net container")
+    .unwrap_or_else(|e| panic!("create container {name}: {e:?}"))
     .into_inner()
     .container_id;
     reclaim::record_container(ledger, &id);
@@ -784,7 +785,7 @@ async fn create_started_full(
         long,
     )
     .await
-    .expect("start pod-net container");
+    .unwrap_or_else(|e| panic!("start container {name}: {e:?}"));
     let st = call_with_deadline(
         c.container_status(cri::ContainerStatusRequest {
             container_id: id.clone(),
@@ -1060,6 +1061,33 @@ async fn pod_shm_stage(
     (third, src)
 }
 
+/// コンテナを止めて消し、台帳から外す。
+async fn stop_and_remove_container(
+    c: &mut RuntimeServiceClient<Channel>,
+    id: &str,
+    ledger: &reclaim::Ledger,
+) {
+    let long = Duration::from_secs(120);
+    call_with_deadline(
+        c.stop_container(cri::StopContainerRequest {
+            container_id: id.into(),
+            timeout: 1,
+        }),
+        long,
+    )
+    .await
+    .expect("stop container");
+    call_with_deadline(
+        c.remove_container(cri::RemoveContainerRequest {
+            container_id: id.into(),
+        }),
+        long,
+    )
+    .await
+    .expect("remove container");
+    reclaim::forget_container(ledger, id);
+}
+
 /// 段 P の後始末。成功したら台帳から外す（失敗したら panic し、外側の回収がラベルと台帳で片付ける）。
 async fn remove_pod(
     c: &mut RuntimeServiceClient<Channel>,
@@ -1069,24 +1097,7 @@ async fn remove_pod(
 ) {
     let long = Duration::from_secs(120);
     for cid in cids {
-        call_with_deadline(
-            c.stop_container(cri::StopContainerRequest {
-                container_id: (*cid).into(),
-                timeout: 1,
-            }),
-            long,
-        )
-        .await
-        .expect("stop pod-net container");
-        call_with_deadline(
-            c.remove_container(cri::RemoveContainerRequest {
-                container_id: (*cid).into(),
-            }),
-            long,
-        )
-        .await
-        .expect("remove pod-net container");
-        reclaim::forget_container(ledger, cid);
+        stop_and_remove_container(c, cid, ledger).await;
     }
     call_with_deadline(
         c.stop_pod_sandbox(cri::StopPodSandboxRequest {
@@ -2441,6 +2452,124 @@ async fn exec_sync_stage(c: &RuntimeServiceClient<Channel>, id: &str) {
     let _ = writeln_stderr(EXEC_SYNC_OK_CAP);
 }
 
+// ---- 段 R: 標準入出力をパスで開き直す ----
+
+/// 段 R の成功行 2 行（`check-success-lines.sh` が試験ソースから導出して照合する。プレースホルダは使わない）。
+const REOPEN_OK_SYNC: &str = "production_binary_exec_real: stdio-reopen ok: ExecSync commands as uid 0 and 1000 wrote through /dev/stdout and /dev/stderr";
+const REOPEN_OK_EXEC: &str = "production_binary_exec_real: stdio-reopen ok: Exec commands as uid 0 and 1000 reopened stdin, stdout and stderr by path";
+/// 段 R のコマンド。uid を出してから、出力先をパスで開き直して書く。
+const REOPEN_SCRIPT: &str =
+    "id -u; echo out > /dev/stdout; echo err > /dev/stderr; echo fd > /proc/self/fd/1";
+/// 段 R の Exec だけで続けるコマンド。stdin を開き直して EOF まで読み、最後に逆向き（stdin へ書く・stdout を読む）を試す。
+const REOPEN_STDIN_SCRIPT: &str =
+    "cat /proc/self/fd/0; (: > /proc/self/fd/0) 2>&1; (: < /proc/self/fd/1) 2>&1; exit 0";
+/// 逆向きを拒否されたときの busybox の文言（`CAP_DAC_OVERRIDE` の無い uid 1000 だけ）。
+const REOPEN_DENIED: &str = "/bin/sh: can't create /proc/self/fd/0: Permission denied\n\
+                             /bin/sh: can't open /proc/self/fd/1: Permission denied\n";
+
+/// `script` を stdin つきの Exec で動かし、`in\n` と FIN を送って (stdout, stderr, Status の status) を返す。
+async fn exec_with_stdin(
+    c: &mut RuntimeServiceClient<Channel>,
+    id: &str,
+    script: String,
+) -> (String, String, String) {
+    let url = call_with_deadline(
+        c.exec(cri::ExecRequest {
+            container_id: id.into(),
+            cmd: vec!["/bin/sh".into(), "-c".into(), script],
+            tty: false,
+            stdin: true,
+            stdout: true,
+            stderr: true,
+        }),
+        RPC_DEADLINE,
+    )
+    .await
+    .expect("stdin exec rpc")
+    .into_inner()
+    .url;
+    let (authority, path) = split_url(&url);
+    let addr: SocketAddr = authority.parse().expect("authority");
+    let join = tokio::task::spawn_blocking(move || {
+        let mut s = Spdy::connect(addr, &path, &EXEC_VERSIONS, "v4.channel.k8s.io");
+        s.tcp
+            .set_read_timeout(Some(SPDY_READ_TIMEOUT))
+            .expect("read timeout");
+        let error = s.create_stream(&[("streamtype", "error")]);
+        let stdin = s.create_stream(&[("streamtype", "stdin")]);
+        let stdout = s.create_stream(&[("streamtype", "stdout")]);
+        let stderr = s.create_stream(&[("streamtype", "stderr")]);
+        s.send_data(stdin, b"in\n", true);
+        let [out, err, raw] = [stdout, stderr, error]
+            .map(|id| String::from_utf8(s.read_until_fin(id)).expect("utf-8"));
+        let status = mini_json::parse(&raw).unwrap_or_else(|| panic!("status is not JSON: {raw}"));
+        assert_eq!(s.wait_goaway(), goaway_status::OK);
+        (out, err, status_str(&status, "status").to_owned())
+    });
+    tokio::time::timeout(Duration::from_secs(90), join)
+        .await
+        .expect("stdin exec deadline")
+        .expect("stdin exec join")
+}
+
+/// 段 R（#5876・CRI-6・SUP-6・SEC-5）: ExecSync と Exec のコマンドが、uid 0 と 1000 の両方で標準入出力をパスで開き直せる。
+///
+/// uid 1000 では逆向き（stdin への書き込み・stdout の読み取り）が `EACCES` になることも照合する。uid 1000 のコンテナは
+/// 同じ sandbox に作り、段の終わりに消す。
+async fn stdio_reopen_stage(
+    c: &mut RuntimeServiceClient<Channel>,
+    sb: &str,
+    root_id: &str,
+    token: &str,
+    ledger: &reclaim::Ledger,
+) {
+    // 1000 が写像されていないと uid 1000 のコンテナは作れない。環境の不足と分かる文言で先に落とす。
+    let map = exec_sh(c, root_id, "cat /proc/self/uid_map").await;
+    let mapped = map.lines().any(|line| {
+        let columns: Vec<u32> = line
+            .split_whitespace()
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        matches!(columns[..], [first, _, count] if (first..first.saturating_add(count)).contains(&1000))
+    });
+    assert!(mapped, "uid 1000 is not mapped (test environment): {map:?}");
+    let sc = cri::LinuxContainerSecurityContext {
+        run_as_user: Some(cri::Int64Value { value: 1000 }),
+        namespace_options: Some(cri::NamespaceOption {
+            network: cri::NamespaceMode::Node as i32,
+            pid: cri::NamespaceMode::Container as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let command = ["/bin/sleep", "300"];
+    let user_id =
+        create_started_full(c, sb, "user", &command, Vec::new(), Some(sc), token, ledger).await;
+    let cases = [
+        (root_id, "0", ""),
+        (user_id.as_str(), "1000", REOPEN_DENIED),
+    ];
+
+    for (id, uid, _) in cases {
+        let r = exec_sync(c.clone(), id.into(), &["/bin/sh", "-c", REOPEN_SCRIPT], 10)
+            .await
+            .expect("exec sync reopen");
+        let got = [r.stdout, r.stderr].map(|b| String::from_utf8(b).expect("utf-8"));
+        assert_eq!(got, [format!("{uid}\nout\nfd\n"), "err\n".into()]);
+        assert_eq!(r.exit_code, 0);
+    }
+    let _ = writeln_stderr(REOPEN_OK_SYNC);
+
+    for (id, uid, denied) in cases {
+        let script = format!("{REOPEN_SCRIPT}; {REOPEN_STDIN_SCRIPT}");
+        let (out, err, status) = exec_with_stdin(c, id, script).await;
+        assert_eq!(out, format!("{uid}\nout\nfd\nin\n{denied}"));
+        assert_eq!((err.as_str(), status.as_str()), ("err\n", "Success"));
+    }
+    let _ = writeln_stderr(REOPEN_OK_EXEC);
+    stop_and_remove_container(c, &user_id, ledger).await;
+}
+
 /// 試験本体（sandbox の作成から exec の照合・後始末まで）。`inject` が真なら StartContainer と Running の確認の直後に
 /// 固定文言で panic する（失敗後の回収の自己照合）。作った ID は台帳へ登録し、Remove が成功したら外す。
 ///
@@ -2453,7 +2582,7 @@ async fn exec_sync_stage(c: &RuntimeServiceClient<Channel>, id: &str) {
 /// helper は plugin-cri の子から探し、開始時刻つきで消滅を判定する（plugin-cri の死後は init 等へ再親付けされるため）。
 /// 段 4 の後は再起動した plugin-cri が記録を再採用して後始末する（本物の状態ルートに記録を残さないため）。
 ///
-/// 段 P・F・S・U・G・T・X は各段の関数の doc。
+/// 段 P・F・S・U・G・T・X・R は各段の関数の doc。
 async fn scenario(
     mut c: RuntimeServiceClient<Channel>,
     token: String,
@@ -2665,6 +2794,8 @@ async fn scenario(
     }
     // 段 X: ExecSync。段 4 は plugin-cri を殺すため、その前に置く。
     exec_sync_stage(&c, &id).await;
+    // 段 R（#5876）: 標準入出力をパスで開き直す。
+    stdio_reopen_stage(&mut c, &sb, &id, &token, &ledger).await;
 
     // 段 P: POD ネットワークの pod 内往復。
     let plugin_pid = lock_srv(&srv).guard.0.id();

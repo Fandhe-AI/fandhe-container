@@ -31,12 +31,14 @@ use fandhe_container_cri::streaming::exec::{
 };
 use fandhe_container_cri::streaming::remotecommand::TerminalSize;
 use fandhe_container_supervisor::control::protocol::MAX_EXEC_HOLD_SECS;
+use fandhe_container_supervisor::exec::{command_output_pipe, command_stdin_pipe};
 use fandhe_container_supervisor::stream_exec::channel::{
     ChannelError, HelperMessage, StdioSend, recv_from_helper, send_stdio_handover,
 };
 use fandhe_container_supervisor::stream_exec::helper::{StreamExecArgs, stream_exec_command};
 use fandhe_container_supervisor::stream_exec::wire::{ChildStatus, StdioMask, StreamExecOutcome};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::unix::pipe;
 
 use crate::pod_holder::{VerifiedSupervisorExe, open_supervisor_beside};
 use crate::telemetry::LineSink;
@@ -420,9 +422,9 @@ impl Drop for HelperGuard {
 /// `launch` の blocking 部が返す、tokio へ載せる前の部品。
 struct Launched {
     guard: Arc<HelperGuard>,
-    stdin: Option<StdUnixStream>,
-    stdout: Option<StdUnixStream>,
-    stderr: Option<StdUnixStream>,
+    stdin: Option<OwnedFd>,
+    stdout: Option<OwnedFd>,
+    stderr: Option<OwnedFd>,
     exit: StdUnixStream,
     pty: Option<BridgedPty>,
 }
@@ -628,7 +630,7 @@ impl TerminalResizer for PtyResizer {
 /// 単一スレッドの helper にし、bin は保持役と同じ共通口（`pod_holder::open_supervisor_beside`）で検査し検証済み fd で exec する（PLUG-11）。
 /// コマンドは helper が supervisor の既存の exec 入口（namespace・cgroup・rlimit・capability・NNP・Landlock・seccomp の段）を通して
 /// 実行するため、本 crate は分離を広げない（SEC-1）。パスを持たない socketpair（helper の fd 0）で次をやり取りする。
-/// 1. 要求された stdio の端（`UnixStream::pair` の片側）を `SCM_RIGHTS` で渡す（`send_stdio_handover`。tty のときは送らない。mask 0 は契約）
+/// 1. 要求された stdio の端（pipe の片側。コマンドが `/dev/stdout` をパスで開き直せる。SUP-6・#5876）を `SCM_RIGHTS` で渡す（`send_stdio_handover`。tty のときは送らない。mask 0 は契約）
 /// 2. helper が `Started` を返す（exec の子 cgroup の通知後）。tty のときは続けて `PtyMaster`（ちょうど 1 回）、その後 `Spawned`（高々 1 回）、
 ///    最後に `Result`。順序違反（`Started` 前の `PtyMaster`・`Spawned`、tty で `Started` の次が `PtyMaster` でない、`Result` 待ちの間の
 ///    重複または非 tty の `PtyMaster`）は拒否し helper を kill する（SEC-1）
@@ -834,35 +836,15 @@ impl SupervisorExecLauncher {
         .and_then(|a| if req.tty { a.with_tty() } else { Ok(a) })
         .map_err(|_| CriError::invalid_argument("exec request was rejected"))?;
 
-        // 要求された分だけ socketpair を作る（親側 = plugin-cri、子側 = helper へ渡す端）。
+        // 要求された分だけ pipe を作る（parent = plugin-cri の端、child = helper へ渡す端）。
         *stage = LaunchStage::StdioSetup;
-        let mut parent_stdin = None;
-        let mut parent_stdout = None;
-        let mut parent_stderr = None;
-        let mut child_stdin = None;
-        let mut child_stdout = None;
-        let mut child_stderr = None;
-        if !req.tty {
-            let io_err = |_| CriError::unavailable("exec stdio setup failed");
-            if req.stdin {
-                let (p, c) = StdUnixStream::pair().map_err(io_err)?;
-                let _ = p.shutdown(std::net::Shutdown::Read);
-                parent_stdin = Some(p);
-                child_stdin = Some(c);
-            }
-            if req.stdout {
-                let (p, c) = StdUnixStream::pair().map_err(io_err)?;
-                let _ = p.shutdown(std::net::Shutdown::Write);
-                parent_stdout = Some(p);
-                child_stdout = Some(c);
-            }
-            if req.stderr {
-                let (p, c) = StdUnixStream::pair().map_err(io_err)?;
-                let _ = p.shutdown(std::net::Shutdown::Write);
-                parent_stderr = Some(p);
-                child_stderr = Some(c);
-            }
-        }
+        let io_err = |_| CriError::unavailable("exec stdio setup failed");
+        let make_pipe = |wanted: bool, make: fn() -> std::io::Result<(OwnedFd, OwnedFd)>| {
+            (wanted && !req.tty).then(make).transpose().map_err(io_err)
+        };
+        let (child_stdin, parent_stdin) = make_pipe(req.stdin, command_stdin_pipe)?.unzip();
+        let (parent_stdout, child_stdout) = make_pipe(req.stdout, command_output_pipe)?.unzip();
+        let (parent_stderr, child_stderr) = make_pipe(req.stderr, command_output_pipe)?.unzip();
 
         // 橋渡しと終了を待つ経路は helper の起動より前にそろえる（`spawn_exec_watcher`）。
         *stage = LaunchStage::StdioBridge;
@@ -1025,6 +1007,23 @@ fn to_tokio(s: StdUnixStream) -> Result<tokio::net::UnixStream, CriError> {
     tokio::net::UnixStream::from_std(s).map_err(|_| CriError::internal("exec stdio setup failed"))
 }
 
+/// コマンドの stdin の書き端を tokio へ載せる。閉じた相手への書き込みは `EPIPE` になる。
+///
+/// - 前提: プロセスが `SIGPIPE` を無視している（Rust ランタイムの既定）。socket と違い、書き込みごとには抑止できない。
+/// - EOF は drop で届く（今の tokio の `poll_shutdown` は何もしない）。
+fn pipe_writer(fd: OwnedFd) -> Result<Box<dyn AsyncWrite + Send + Unpin>, CriError> {
+    pipe::Sender::from_owned_fd(fd)
+        .map(|p| Box::new(p) as _)
+        .map_err(|_| CriError::internal("exec stdio setup failed"))
+}
+
+/// コマンドの stdout・stderr の読み端を tokio へ載せる。
+fn pipe_reader(fd: OwnedFd) -> Result<Box<dyn AsyncRead + Send + Unpin>, CriError> {
+    pipe::Receiver::from_owned_fd(fd)
+        .map(|p| Box::new(p) as _)
+        .map_err(|_| CriError::internal("exec stdio setup failed"))
+}
+
 /// pty master と tokio 側の stdio の橋渡し（master → `out`、`inp` → master）。master を待つ 2 本のスレッドを持つ。
 ///
 /// [`Self::connect`] せずに drop すれば、スレッドは何もせずに終わる。
@@ -1180,9 +1179,9 @@ fn into_session(launched: Launched, req: &ExecLaunch) -> Result<ExecSession, Cri
             )
         }
         None => (
-            stdin.map(as_writer).transpose()?,
-            stdout.map(as_reader).transpose()?,
-            stderr.map(as_reader).transpose()?,
+            stdin.map(pipe_writer).transpose()?,
+            stdout.map(pipe_reader).transpose()?,
+            stderr.map(pipe_reader).transpose()?,
             None,
         ),
     };

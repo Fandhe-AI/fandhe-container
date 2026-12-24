@@ -4,7 +4,7 @@
 
 use std::future::poll_fn;
 use std::io::Read as _;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::process::Command;
 use std::sync::mpsc;
@@ -318,6 +318,75 @@ async fn cri6_3761_stdio_selection_bytes_and_exit_code() {
             }
         );
     }
+}
+
+/// SUP-6・SEC-5・#5876: helper へ渡す端は向き別の mode の pipe で、パスで開き直して読み書きできる（socket では `ENXIO`）。
+#[tokio::test]
+async fn sup6_sec5_5876_stdio_can_be_reopened_by_path() {
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+
+    let fx = Fixture::new("reopen");
+    let (seen_tx, seen_rx) = mpsc::channel::<(Vec<(bool, u32)>, Vec<u8>)>();
+    let seen_tx = Mutex::new(seen_tx);
+    let script: Script = Arc::new(move |end, mask| {
+        let fds = recv_stdio_handover(&end, mask, deadline()).expect("handover");
+        let fds = [fds.stdin, fds.stdout, fds.stderr].map(|fd| File::from(fd.expect("fd")));
+        let kinds = fds.iter().map(|f| {
+            let meta = f.metadata().expect("metadata");
+            let mode = meta.permissions().mode() & 0o7777;
+            (meta.file_type().is_fifo(), mode)
+        });
+        let kinds = kinds.collect();
+        let path = |f: &File| format!("/proc/self/fd/{}", f.as_raw_fd());
+        for (f, line) in [(&fds[1], "out\n"), (&fds[2], "err\n")] {
+            let mut again = File::options().write(true).open(path(f)).expect("reopen");
+            again.write_all(line.as_bytes()).expect("write");
+        }
+        send_started(&end, &cg_name(), deadline()).expect("started");
+        let mut got = Vec::new();
+        let mut stdin = File::open(path(&fds[0])).expect("reopen stdin");
+        stdin.read_to_end(&mut got).expect("stdin");
+        seen_tx
+            .lock()
+            .expect("lock")
+            .send((kinds, got))
+            .expect("seen");
+        send_result(&end, &StreamExecOutcome::Exited(0), deadline()).expect("result");
+    });
+    let (launcher, _pids) = fx.launcher(false, script);
+    let mut session = launcher
+        .launch(fx.req("run1", true, true, true, false))
+        .await
+        .expect("launch");
+    let mut stdin = session.stdin.take().expect("stdin");
+    write_all(&mut stdin, b"in\n").await;
+    drop(stdin);
+    let (kinds, got) = seen_rx.recv_timeout(WAIT).expect("seen");
+    assert_eq!(kinds, [(true, 0o444), (true, 0o222), (true, 0o222)]);
+    assert_eq!(got, b"in\n");
+    assert_eq!(read_all(session.stdout.as_mut().unwrap()).await, b"out\n");
+    assert_eq!(read_all(session.stderr.as_mut().unwrap()).await, b"err\n");
+}
+
+/// REPAIR-5・#5876: コマンドが stdin を閉じた後の書き込みは `BrokenPipe` で済み、`SIGPIPE` でプロセスが落ちない。
+#[tokio::test]
+async fn repair5_5876_write_after_the_command_closed_stdin_is_broken_pipe() {
+    let fx = Fixture::new("epipe");
+    let script: Script = Arc::new(|end, mask| {
+        drop(recv_stdio_handover(&end, mask, deadline()).expect("handover"));
+        send_started(&end, &cg_name(), deadline()).expect("started");
+        send_result(&end, &StreamExecOutcome::Exited(0), deadline()).expect("result");
+    });
+    let (launcher, _pids) = fx.launcher(false, script);
+    let mut session = launcher
+        .launch(fx.req("run1", true, false, false, false))
+        .await
+        .expect("launch");
+    let mut stdin = session.stdin.take().expect("stdin");
+    let e = poll_fn(|cx| Pin::new(&mut *stdin).poll_write(cx, b"late\n"))
+        .await
+        .expect_err("the reader is gone");
+    assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
 }
 
 /// セッションの drop で helper が SIGKILL され、回収されて枠が戻る。

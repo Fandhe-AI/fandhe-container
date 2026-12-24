@@ -1215,12 +1215,11 @@ pub fn run_command_with_pidfd_output(
 /// exec のコマンドの標準入出力の指定（SUP-6・CRI-6・#3757）。`None` の番号は検証済みの `/dev/null` のまま。
 ///
 /// 渡す fd は呼び出しプロセスが持つ socket / pipe の子側で、読み手と書き手は呼び出しプロセスの外側にいる前提。
-/// 注意: stdin の相手側が socketpair の場合、コマンドが fd 0 へ書き戻したデータを相手側は解釈してはならない
-/// （本番の `ExecStreamLauncher`〔plugin-cri の `exec_launcher`。#3761〕が socketpair の端を渡す。stdin の stall 期限もそちらが持つ）。
+/// 注意: stdin に双方向の socket を渡す場合、コマンドが fd 0 へ書き戻したデータを相手側は解釈してはならない。
+/// stdin の stall 期限は呼び出し側が持つ。
 ///
-/// コマンドが `/dev/stdout` をパスで開き直せるのは pipe のときだけ（SUP-6・SEC-5）。CLI の `exec` は
-/// [`command_stdin_pipe`] と [`command_output_pipe`]、healthcheck は後者を渡すので、root 以外でも開ける。CRI の exec は socketpair のままで、
-/// uid によらず `ENXIO` になる（#5876）。
+/// コマンドが `/dev/stdout` をパスで開き直せるのは pipe のときだけで、socket では uid によらず `ENXIO` になる（SUP-6・SEC-5）。
+/// CLI の `exec`・CRI の exec（tty 以外）は [`command_stdin_pipe`] と [`command_output_pipe`]、healthcheck は後者を渡す。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExecStdio<'a> {
     /// コマンドの fd 0。

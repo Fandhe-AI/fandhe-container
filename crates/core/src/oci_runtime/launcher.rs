@@ -529,7 +529,8 @@ fn check_attach_hook_pairing(
 /// `JoinPinned` の起動オプションと参加先と、権限モデルの組を `build` で検査する(fork の前・副作用なし。
 /// D12・NET-1・SEC-1・CORE-3)。
 ///
-/// - `JoinPinned` で参加先が無い: `InvalidArgument`
+/// - `JoinPinned` で参加先が無い: `InvalidArgument`(予約の後で渡す印〔`LaunchOptions::with_deferred_netns_join`〕があれば通す。
+///   渡し忘れは `ClaimedNetnsStart::launch` が断る。#3074)
 /// - 参加先があるのに `JoinPinned` でない: `InvalidArgument`(取り違えを黙って無視しない)
 /// - `JoinPinned` が rootless の 2 種(特権ランチャー経由で ambient に `CAP_SYS_ADMIN` を持つ非 root を含む)以外の権限モデル:
 ///   `PermissionDenied`(rootful は `build` の先頭で拒否済みのため、ここには到達しない多重防御)
@@ -546,7 +547,8 @@ fn check_netns_join_pairing(
 ) -> Result<(), TraitError> {
     let pinned = options.is_some_and(|o| o.network() == LaunchNetworkMode::JoinPinned);
     let has_target = options.is_some_and(|o| o.netns_join().is_some());
-    if pinned && !has_target {
+    let deferred = options.is_some_and(LaunchOptions::netns_join_deferred);
+    if pinned && !has_target && !deferred {
         return Err(TraitError::new(
             ErrorCode::InvalidArgument,
             "the pinned network join mode requires a join target",
@@ -1804,6 +1806,18 @@ impl Inner {
                 ErrorCode::FailedPrecondition,
                 "the launch spec was reconciled with a different network mode",
             ));
+        }
+        // 参加先の素性: ラッパーが `netns_join_target` を転送しないと、参加先を持つ launcher でも予約の後の固定
+        // (`claim_start_awaiting_netns`)を通り、別の netns を固定できてしまう(取り違えの防止。NET-1・SEC-1・#3074)。
+        #[cfg(target_os = "linux")]
+        if let (Some(pinned), Some(target)) = (spec.pinned_netns(), options.netns_join()) {
+            let (dev, ino) = target.identity();
+            if pinned.identity() != crate::exec::NetnsIdentity::from_parts(dev, ino) {
+                return Err(TraitError::new(
+                    ErrorCode::FailedPrecondition,
+                    "the launch spec was pinned with a different network namespace identity",
+                ));
+            }
         }
         // pod の共有 `/dev/shm`: spec の固定と自身の起動オプションは対でしか成り立たない。ラッパーが `pod_shm_source` を転送
         // しないと start が固定せず、pod の共有が既定のコンテナごとの tmpfs へ黙って縮退する(fail-closed。CRI-2・SEC-1・#4822)。
@@ -5595,10 +5609,14 @@ mod tests {
         let mode_only = options_with(&[], true, &[], LaunchIpcMode::Private)
             .with_network(LaunchNetworkMode::JoinPinned);
         let plain = options_with(&[], true, &[], LaunchIpcMode::Private);
+        // 参加先を予約の後で渡す印つき(#3074)は、参加先なしでも通る。
+        let deferred =
+            options_with(&[], true, &[], LaunchIpcMode::Private).with_deferred_netns_join();
         for p in [
             IsolationPrivilege::RootlessSingleId,
             IsolationPrivilege::RootlessSubordinateIds,
         ] {
+            assert!(check_netns_join_pairing(p, Some(&deferred)).is_ok());
             let e = check_netns_join_pairing(p, Some(&mode_only)).unwrap_err();
             assert_eq!(e.code(), ErrorCode::InvalidArgument);
             assert_eq!(
@@ -5609,13 +5627,15 @@ mod tests {
             assert!(check_netns_join_pairing(p, Some(&plain)).is_ok());
             assert!(check_netns_join_pairing(p, None).is_ok());
         }
-        let e = check_netns_join_pairing(IsolationPrivilege::RootfulHostRoot, Some(&joined))
-            .unwrap_err();
-        assert_eq!(e.code(), ErrorCode::PermissionDenied);
-        assert_eq!(
-            e.message(),
-            "the rootful privilege model is permanently refused by policy (SEC-5)"
-        );
+        for options in [&joined, &deferred] {
+            let e = check_netns_join_pairing(IsolationPrivilege::RootfulHostRoot, Some(options))
+                .unwrap_err();
+            assert_eq!(e.code(), ErrorCode::PermissionDenied);
+            assert_eq!(
+                e.message(),
+                "the rootful privilege model is permanently refused by policy (SEC-5)"
+            );
+        }
         assert!(
             check_netns_join_pairing(IsolationPrivilege::RootfulHostRoot, Some(&plain)).is_ok()
         );
@@ -5881,6 +5901,56 @@ mod tests {
             "the launch spec was reconciled with a different network mode"
         );
         assert!(!ev.lock().unwrap().iter().any(|e| e.starts_with("spawn")));
+    }
+
+    /// NET-1・SEC-1（#3074）: 固定した netns の素性が起動オプションの参加先と違えば、spawn の前に `FailedPrecondition`。
+    /// 同じ素性か、参加先を後で渡す印つきなら spawn まで進む。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn net1_sec1_3074_pinned_netns_identity_mismatch_is_refused_before_spawn() {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::File::open("/dev/null").expect("open");
+        let meta = file.metadata().expect("metadata");
+        let fd = std::os::fd::OwnedFd::from(file);
+        let join = |ino: u64| {
+            let target = super::super::NetnsJoinTarget::new(
+                "/run/n".into(),
+                "/run/n/web".into(),
+                meta.dev(),
+                ino,
+            )
+            .expect("target");
+            options_with(&[], true, &[], LaunchIpcMode::Private).with_netns_join(target)
+        };
+        let deferred =
+            options_with(&[], true, &[], LaunchIpcMode::Private).with_deferred_netns_join();
+        for (name, options, refused) in [
+            ("other", join(meta.ino() + 1), true),
+            ("same", join(meta.ino()), false),
+            ("deferred", deferred, false),
+        ] {
+            let pinned = super::super::PinnedNetnsJoin::for_test(fd.try_clone().expect("clone"));
+            let spec = spec_for("netns-identity", net_namespaces())
+                .with_pinned_netns(Some(pinned))
+                .with_network(
+                    super::super::EffectiveNetwork::PinnedJoined,
+                    LaunchNetworkMode::JoinPinned,
+                );
+            let ev = events();
+            let mut l = launcher(FakeOps::new(&ev), rootless(), None);
+            l.inner.launch_options = Some(options);
+            let got = l.launch(&spec, Duration::from_secs(1));
+            if refused {
+                let err = got.err().expect("refused");
+                assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{name}");
+                assert_eq!(
+                    err.message(),
+                    "the launch spec was pinned with a different network namespace identity"
+                );
+            }
+            let spawned = ev.lock().unwrap().iter().any(|e| e.starts_with("spawn"));
+            assert_eq!(spawned, !refused, "{name}");
+        }
     }
 
     /// pod の共有 `/dev/shm` の元（試験用。`/proc/1234/ns/mnt` で素性 48:2）。

@@ -41,6 +41,10 @@ use fandhe_container_core::oci_runtime::{
     create, recover_interrupted_start, start,
 };
 #[cfg(target_os = "linux")]
+use fandhe_container_core::oci_runtime::{
+    NetnsJoinTarget, claim_start, claim_start_awaiting_netns,
+};
+#[cfg(target_os = "linux")]
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::tmpfs::TmpfsMountSet;
 #[cfg(target_os = "linux")]
@@ -446,6 +450,73 @@ fn valid_config() -> Value {
 
 fn start_req(id: &str) -> StartRequest {
     StartRequest::new(ContainerId::new(id).expect("id"))
+}
+
+/// NET-1・CORE-2・SEC-1（#3074）: 公開 API だけで、参加先を後から渡す起動を予約し、固定の失敗で予約が残り、参加先なしの
+/// launch が launcher を呼ばずに予約を返し、release の後は通常どおり start できることを通す。
+#[cfg(target_os = "linux")]
+#[test]
+fn net1_core2_3074_claim_awaiting_netns_holds_the_reservation_until_released() {
+    let b = Bundle::ready("await-netns", &valid_config());
+    let store = MemStateStore::new(None);
+    b.create(&store, "it-await");
+    let launcher = FakeLauncher::new();
+    // `JoinPinned` でない launcher は予約の前に拒否する。
+    let err = claim_start_awaiting_netns(&store, launcher.as_ref(), &start_req("it-await"))
+        .expect_err("the mode must be JoinPinned");
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert_eq!(store.status_of("it-await").state(), ContainerState::Created);
+
+    launcher.set_network_mode(LaunchNetworkMode::JoinPinned);
+    let mut claimed = claim_start_awaiting_netns(&store, launcher.as_ref(), &start_req("it-await"))
+        .expect("claim");
+    // 参加先を起動前に渡す入口は、参加先のない `JoinPinned` を今までどおり拒否する。
+    let other = Bundle::ready("await-other", &valid_config());
+    other.create(&store, "it-other");
+    let err = claim_start(&store, launcher.as_ref(), &start_req("it-other")).expect_err("unpaired");
+    assert_eq!(
+        err.message(),
+        "the pinned network join mode and its join target must be given together"
+    );
+
+    let target = NetnsJoinTarget::new(b.dir.clone(), b.dir.join("config.json"), 5, 4_026_532_008)
+        .expect("target");
+    let err = claimed
+        .pin_netns_join(launcher.as_ref(), &target)
+        .expect_err("a regular file is not a namespace");
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    let failure = claimed
+        .launch(
+            &store,
+            &OpRecorder::new(),
+            &dynl(&launcher),
+            &StartTimeouts::default(),
+        )
+        .expect_err("not pinned");
+    assert_eq!(failure.error.code(), ErrorCode::FailedPrecondition);
+    let status = store.status_of("it-await");
+    assert_eq!(
+        (status.state(), status.pid()),
+        (ContainerState::Running, None)
+    );
+    let start_plain = || {
+        launcher.set_network_mode(LaunchNetworkMode::FromConfig);
+        start(
+            &store,
+            &OpRecorder::new(),
+            &dynl(&launcher),
+            &start_req("it-await"),
+            &StartTimeouts::default(),
+        )
+    };
+    let err = start_plain().expect_err("the reservation is still held");
+    assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+    assert_eq!(launcher.launches(), 0);
+    let claim = failure.claim.expect("the reservation is handed back");
+    claim.release(&store).expect("release");
+    let started = start_plain().expect("start after release");
+    assert_eq!(started.record().status().pid(), NonZeroU32::new(7));
+    assert_eq!(launcher.launches(), 1);
 }
 
 /// OCI-4・CORE-1・CORE-2: create → start で Running・pid 7 へ遷移し、起動済みプロセスのハンドルが

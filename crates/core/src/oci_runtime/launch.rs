@@ -1602,6 +1602,7 @@ pub trait ProcessLauncher: Send + Sync {
 
     /// 起動オプションの `JoinPinned` の参加先(NET-1・SEC-1・CORE-3・#3069)。`network_mode()` が `JoinPinned` のときだけ
     /// `Some`(start が対で検査し、食い違いは `InvalidArgument` で拒否する)。start が開いて fd に固定する。
+    /// 参加先を予約の後で渡す起動(`claim_start_awaiting_netns`)では `None` のまま。
     ///
     /// 既定は `None`。ラッパー実装は必ず内側へ転送すること(転送しないと `JoinPinned` の起動が start で拒否される。
     /// 拒否側へ倒れるので安全だが、参加が効かない)。

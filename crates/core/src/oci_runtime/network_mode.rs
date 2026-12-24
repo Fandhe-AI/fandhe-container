@@ -43,7 +43,7 @@ pub enum LaunchNetworkMode {
     Attachable,
     /// rootful のユーザー定義ネットワークの netns(init user namespace 所有。plugin の attach の RPC が作り置き場へ pin
     /// したもの)へ参加する(`docs/design/network-wiring.md` D12。NET-1・SEC-1・CORE-3)。パスと (dev, ino) は
-    /// `LaunchOptions::with_netns_join` で対にして渡す。core が 1 回だけ開いて fd に固定し、user namespace を作る**前**に
+    /// `LaunchOptions::with_netns_join` で対にして渡すか、予約の後で渡す(`with_deferred_netns_join`)。core が 1 回だけ開いて fd に固定し、user namespace を作る**前**に
     /// `setns(CLONE_NEWNET)` する。pod の join(`FromConfig` の path 付き)とは別の入口。
     JoinPinned,
 }

@@ -129,8 +129,8 @@ mod linux {
         ContainerImageRefs, ImageManifestDigest, ImageRefGeneration, ImageRefRegistration,
         ImageRefRelease, LaunchIpcMode, LaunchNetworkMode, LaunchOptions, LaunchStdinMode,
         NetnsAttachHook, PodShmSource, PrePivotHook, PrePivotReport, ProcessExit, ProcessLauncher,
-        ProductionLauncher, StartTimeouts, SubordinateIdSource, create, create_with_image,
-        delete_releasing_image_ref, start,
+        ProductionLauncher, StartTimeouts, SubordinateIdSource, claim_start_awaiting_netns, create,
+        create_with_image, delete_releasing_image_ref, start,
     };
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::tmpfs::{TmpfsMountSet, TmpfsMountSpec};
@@ -1445,7 +1445,8 @@ mod linux {
         scenario_w_net_pod_network_join(&env, tag);
         scenario_w_shm_pod_dev_shm(&env, tag);
         scenario_w_uts_pod_hostname(&env, tag);
-        scenario_pinned_netns_join(&env, tag);
+        scenario_pinned_netns_join(&env, tag, false);
+        scenario_pinned_netns_join(&env, tag, true);
         scenario_l_working_dir(&env, tag);
         scenario_m_n_working_dir_refused(&env, tag);
         scenario_o_user_outside_mapping_refused(&env, tag);
@@ -3929,7 +3930,10 @@ mod linux {
     /// 前提(人間担当・root での準備): 試験プロセスは非 root で ambient に `CAP_SYS_ADMIN` を持つ
     /// (`setpriv --ambient-caps +sys_admin` 等)。前提が欠けるときは `PRECONDITION FAILED` で落とす。
     /// 環境変数が未設定のときは明示の行を出して実行しない(CI の ubuntu では init 所有の netns を作れないため)。
-    fn scenario_pinned_netns_join(env: &Env, tag: u32) {
+    ///
+    /// `deferred` が真なら、参加先を起動権の予約の後で渡す経路(`claim_start_awaiting_netns` →
+    /// `ClaimedNetnsStart::pin_netns_join` → `launch`。CORE-2・#3074)を通し、同じ照合をする。
+    fn scenario_pinned_netns_join(env: &Env, tag: u32, deferred: bool) {
         let Ok(spec) = std::env::var(PINNED_NETNS_ENV) else {
             println!(
                 "production_launcher: pinned netns join case not requested (set {PINNED_NETNS_ENV}=<root>:<pin>)"
@@ -3965,8 +3969,12 @@ mod linux {
         let mut tmpfs = TmpfsMountSet::new();
         tmpfs.ensure_default_dev_shm().expect("default dev shm");
         let options = LaunchOptions::new(tmpfs, InjectedFileSet::new(), LaunchIpcMode::Private)
-            .expect("launch options")
-            .with_netns_join(target);
+            .expect("launch options");
+        let options = if deferred {
+            options.with_deferred_netns_join()
+        } else {
+            options.with_netns_join(target.clone())
+        };
         let launcher: Arc<dyn ProcessLauncher> = Arc::new(
             ProductionLauncher::builder()
                 .privilege(IsolationPrivilege::RootlessSingleId)
@@ -3977,20 +3985,27 @@ mod linux {
         );
         let want_net = format!("net:[{pin_ino}]");
         let host_user = ns_link("self", "user");
-        let bundle = Bundle::new("pinned");
+        let bundle = Bundle::new(if deferred { "pinned-late" } else { "pinned" });
         let ld = make_rootfs(&bundle.rootfs(), true);
         write_config(&bundle, &ld, &["--net-loopback"], json!([]));
-        let id = ContainerId::new(format!("plpin{tag}")).expect("id");
+        let id = ContainerId::new(format!("plpin{}{tag}", if deferred { "late" } else { "" }))
+            .expect("id");
         do_create(env, &bundle, &id);
 
         wait_single_thread();
-        let started = start(
-            &env.store,
-            &env.recorder,
-            &launcher,
-            &StartRequest::new(id.clone()),
-            &timeouts(),
-        )
+        let req = StartRequest::new(id.clone());
+        let started = if deferred {
+            let mut claimed = claim_start_awaiting_netns(&env.store, launcher.as_ref(), &req)
+                .unwrap_or_else(|e| panic!("claim failed: {:?} {}", e.code(), e.message()));
+            claimed
+                .pin_netns_join(launcher.as_ref(), &target)
+                .unwrap_or_else(|e| panic!("pin failed: {:?} {}", e.code(), e.message()));
+            claimed
+                .launch(&env.store, &env.recorder, &launcher, &timeouts())
+                .map_err(|failure| failure.error)
+        } else {
+            start(&env.store, &env.recorder, &launcher, &req, &timeouts())
+        }
         .unwrap_or_else(|e| panic!("start failed: {:?} {}", e.code(), e.message()));
         let mut reader_slot: Option<(mpsc::Receiver<String>, std::thread::JoinHandle<()>)> = None;
         let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4022,7 +4037,8 @@ mod linux {
             "no child may remain after terminate"
         );
         println!(
-            "production_launcher: pinned netns joined before user namespace creation, uid mapped to unprivileged host uid (scenario=pinned-netns)"
+            "production_launcher: pinned netns joined before user namespace creation, uid mapped to unprivileged host uid (scenario=pinned-netns{})",
+            if deferred { "-deferred" } else { "" }
         );
     }
 

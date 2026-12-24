@@ -3,13 +3,14 @@
 //! - 役割: bridge・veth・nftables を操作する netsetup を持ち、本 crate の bin と plugin-cri が共有する
 //! - 境界: netlink・nftables の操作そのものは `fandhe-container-net`、参照カウントと起動の駆動は supervisor（#3074）が持つ
 //! - 依存の向き: plugin-cri → 本 crate の一方向。本 crate は plugin-cri・supervisor に依存しない
-//! - [`rpc`] は RPC の要求を `NetworkPlugin` の実装へ渡すハンドラ（create_network・delete_network・ping）
-//! - 未実装（REPAIR-3）: bin は雛形で、[`rpc`] も [`netsetup`] も使っていない（接続と受信ループは #4723 の残り）。
-//!   attach・detach の受け口は #4724、supervisor からの起動は #3074
+//! - bin は受け口の骨組みまで。[`rpc`] で要求を受け、peer 認証の拒否を [`peer_audit`] でパスを除いて出す
+//! - 未実装（REPAIR-3）: bin は [`netsetup`] を呼ばず、create・delete・attach・detach に `UNIMPLEMENTED` を返す。D11 の
+//!   記録つき経路へのつなぎ込みは #4723 の残り、attach・detach の受け口は #4724、supervisor からの起動は #3074
 
 mod flock_release;
 
 pub mod netsetup;
+pub mod peer_audit;
 pub mod rpc;
 
 // pid と連番だけの名前の一時ディレクトリを残骸に強くする共有部品（REPAIR-12・#3435）。試験専用で製品・rlib に影響しない。

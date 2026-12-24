@@ -213,7 +213,7 @@ fandhe-container-plugin-cri --socket <PATH> \
 
 plugin は、自分のスコープの許可済みハッシュ一覧に sha256 が載っているときだけ起動する（設計は [plugin-hash-allowlist.md](../design/plugin-hash-allowlist.md)、2026-11-13 に #2231 で承認）。
 
-> 現状（REPAIR-3）: Linux の CLI は plugin を起動しないため、一覧を読まない。一覧の読み込みと照合は core に実装済み（#4670・#4671）で、Linux で一覧を使う最初の経路は supervisor による `fandhe-container-plugin-net` の起動である。その bin は雛形だけで（#4673。起動すると `UNIMPLEMENTED` で終了する）、RPC の接続と受信ループ（#4723・#4724。lib に create_network・delete_network・ping のハンドラだけがある）と、起動前の検証と一覧の照合（#4725）は未実装。下の手順は、それらが入ったときに使う一覧の作り方である。
+> 現状（REPAIR-3）: Linux の CLI は plugin を起動しないため、一覧を読まない。一覧の読み込みと照合は core に実装済み（#4670・#4671）で、Linux で一覧を使う最初の経路は supervisor による `fandhe-container-plugin-net` の起動である。その bin は受け口の骨組みまで（本番の bin は create_network・delete_network・attach・detach とも `UNIMPLEMENTED`。D11 の記録つき経路へのつなぎ込みは #4723 の残り）で、attach / detach の受け口（#4724）と、起動前の検証と一覧の照合（#4725）は未実装。下の手順は、それらが入ったときに使う一覧の作り方である。
 
 - 置き場所（固定。フラグ・環境変数・`--root` で変える経路は無い）:
   - system: `/usr/libexec/fandhe-container/plugins/allowed-sha256sums`

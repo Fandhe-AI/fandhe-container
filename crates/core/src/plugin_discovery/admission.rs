@@ -66,9 +66,10 @@ impl ScopedAllowlists {
         Self::load_from(&default_allowlist_paths(), recorder)
     }
 
-    /// 指定した探索先（system / user）の直下の一覧を読む。本番の入口は [`Self::load_default`] だけで、
-    /// これは呼び出し側の試験が隔離した一時ディレクトリを渡すためのもの（#2231 の決定 (3)「試験は core の API に
-    /// パスを渡す」）。検証・分類・記録は [`Self::load_default`] と同じ。
+    /// 指定した探索先（system / user）の直下の一覧を読む。検証・分類・記録は [`Self::load_default`] と同じ。
+    ///
+    /// 使うのは、既定の探索先を system だけに絞る supervisor の `net_plugin_launch` と、一時ディレクトリを渡す試験
+    /// （#2231 の決定 (3)「試験は core の API にパスを渡す」）。本番で既定以外のパス・外部入力のパスを渡さない。
     pub fn load_in(
         dirs: Vec<PluginSearchDir>,
         recorder: &OpRecorder,

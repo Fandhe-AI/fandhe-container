@@ -124,10 +124,12 @@ use crate::traits::{ErrorCode, TraitError};
 
 mod allowlist;
 mod report;
+pub(crate) use allowlist::load_allowlist_owned_by;
 pub use allowlist::{
     ALLOWLIST_LOAD_OP_NAMES, AllowlistLoadError, AllowlistLoadErrorKind, LoadedAllowlist,
     load_allowlist,
 };
+pub(crate) use report::verify_candidate_audited_owned_by;
 pub use report::{record_plugin_trust_rejection, verify_candidate_audited};
 
 /// 検証対象の種別（拒否メッセージと種別チェックの切替に使う）。
@@ -143,7 +145,7 @@ pub enum TrustTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PluginTrustErrorKind {
-    /// 所有者が実効 UID でも root でもない。
+    /// 所有者が [`TrustedOwners`] の許す所有者でない（既定は root か実効 UID）。
     UntrustedOwner,
     /// group または other に書き込みビットがある。
     GroupOrOtherWritable,
@@ -258,6 +260,26 @@ impl From<PluginTrustError> for TraitError {
             | PluginTrustErrorKind::VerificationMethodNotImplemented => ErrorCode::Unimplemented,
         };
         TraitError::new(code, e.to_string())
+    }
+}
+
+/// 検証の対象（ファイル・探索先・全祖先・symlink の実体・一覧）の所有者として許す範囲（PLUG-11・SEC-1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedOwners {
+    /// root か、実行しているプロセスの実効 UID（既定）。
+    RootOrEffectiveUser,
+    /// root だけ。実効 UID の利用者より強い権限で plugin を起動する呼び出し元が使う（その利用者も防ぐ相手になる）。
+    RootOnly,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl TrustedOwners {
+    /// [`check_owner_and_mode`] へ渡す、root のほかに許す uid（`RootOnly` は root 自身）。
+    fn runner_uid(self) -> u32 {
+        match self {
+            Self::RootOrEffectiveUser => crate::sys::effective_uid(),
+            Self::RootOnly => 0,
+        }
     }
 }
 
@@ -722,6 +744,8 @@ mod imp {
     pub struct VerifiedPluginDir {
         fd: OwnedFd,
         path: PathBuf,
+        /// 許す所有者。ファイルと symlink 実体の祖先の検証へ引き継ぐ。
+        owners: TrustedOwners,
         /// 試験用変種の信頼起点。symlink 実体の祖先検証へ引き継ぐ（本番ビルドには存在しない）。
         #[cfg(test)]
         anchor: Option<PathBuf>,
@@ -776,7 +800,15 @@ mod imp {
     /// 所有者・モードが不正（他ユーザー書き込み可能な `/tmp` 等）なら拒否する（PLUG-11）。
     /// `.`・`..` を含むパスは `InvalidPath`。
     pub fn verify_plugin_dir(dir: &Path) -> Result<VerifiedPluginDir, PluginTrustError> {
-        walk_verify(dir, None)
+        verify_plugin_dir_owned_by(dir, TrustedOwners::RootOrEffectiveUser)
+    }
+
+    /// 許す所有者を指定する [`verify_plugin_dir`]。返る値の `verify_file` も同じ範囲で判定する。
+    pub(crate) fn verify_plugin_dir_owned_by(
+        dir: &Path,
+        owners: TrustedOwners,
+    ) -> Result<VerifiedPluginDir, PluginTrustError> {
+        walk_verify(dir, owners, None)
     }
 
     /// [`verify_plugin_dir`] の試験用変種。`anchor`（`dir` の祖先または `dir` 自身）までの
@@ -787,6 +819,7 @@ mod imp {
     pub(super) fn verify_plugin_dir_below(
         anchor: &Path,
         dir: &Path,
+        owners: TrustedOwners,
     ) -> Result<VerifiedPluginDir, PluginTrustError> {
         if !dir.starts_with(anchor) {
             return Err(PluginTrustError::new(
@@ -795,11 +828,12 @@ mod imp {
                 dir,
             ));
         }
-        walk_verify(dir, Some(anchor))
+        walk_verify(dir, owners, Some(anchor))
     }
 
     fn walk_verify(
         dir: &Path,
+        owners: TrustedOwners,
         anchor: Option<&Path>,
     ) -> Result<VerifiedPluginDir, PluginTrustError> {
         let err = |k| PluginTrustError::new(k, TrustTarget::Directory, dir);
@@ -816,7 +850,7 @@ mod imp {
         {
             return Err(err(PluginTrustErrorKind::InvalidPath));
         }
-        let runner_uid = sys::effective_uid();
+        let runner_uid = owners.runner_uid();
         let mut shown = PathBuf::new();
         let mut cur: Option<OwnedFd> = None;
         for comp in dir.components() {
@@ -851,6 +885,7 @@ mod imp {
         Ok(VerifiedPluginDir {
             fd,
             path: dir.to_path_buf(),
+            owners,
             #[cfg(test)]
             anchor: anchor.map(Path::to_path_buf),
         })
@@ -892,7 +927,7 @@ mod imp {
             if md.dev() != probe_md.dev() || md.ino() != probe_md.ino() {
                 return Err(err(PluginTrustErrorKind::Io));
             }
-            check_owner_and_mode(md.uid(), md.mode(), sys::effective_uid()).map_err(err)?;
+            check_owner_and_mode(md.uid(), md.mode(), self.owners.runner_uid()).map_err(err)?;
             Ok(VerifiedPluginFile {
                 file: File::from(rfd),
                 hash_lock: Mutex::new(()),
@@ -931,7 +966,7 @@ mod imp {
                 return Err(err(PluginTrustErrorKind::Io));
             }
             // (3) 判定は実体 inode に対して行う（symlink の lrwxrwxrwx は使わない）。
-            check_owner_and_mode(md.uid(), md.mode(), sys::effective_uid()).map_err(err)?;
+            check_owner_and_mode(md.uid(), md.mode(), self.owners.runner_uid()).map_err(err)?;
             // (4) 実体の正規パスを保持 fd の magic link から得る。
             let magic = PathBuf::from(format!("/proc/thread-self/fd/{}", rfd.as_raw_fd()));
             let resolved = std::fs::read_link(&magic).map_err(|_| err(PluginTrustErrorKind::Io))?;
@@ -953,7 +988,7 @@ mod imp {
             let anchor = self.anchor.as_deref();
             #[cfg(not(test))]
             let anchor: Option<&Path> = None;
-            let real_dir = walk_verify(real_parent, anchor)?;
+            let real_dir = walk_verify(real_parent, self.owners, anchor)?;
             // (6) 検証済み親の下の実体が保持 fd と同一 inode であることを確かめる（保持 fd が
             // 検証済みの祖先連鎖の下にある証明。この fd は fstat のみに使い、引き渡さない）。
             let real_c = CString::new(real_name.as_bytes())
@@ -1001,6 +1036,14 @@ mod imp {
         ))
     }
 
+    /// 所有者の範囲によらず常に拒否する（[`verify_plugin_dir`] と同じ）。
+    pub(crate) fn verify_plugin_dir_owned_by(
+        dir: &Path,
+        _owners: TrustedOwners,
+    ) -> Result<VerifiedPluginDir, PluginTrustError> {
+        verify_plugin_dir(dir)
+    }
+
     impl VerifiedPluginDir {
         /// Linux・macOS 以外では到達しない（`verify_plugin_dir` が常に拒否する）。
         pub fn verify_file(
@@ -1016,6 +1059,7 @@ mod imp {
     }
 }
 
+pub(crate) use imp::verify_plugin_dir_owned_by;
 pub use imp::{VerifiedPluginDir, verify_plugin_dir};
 
 /// 候補 1 件の検証（親ディレクトリ → ファイルの順）。
@@ -1023,6 +1067,14 @@ pub use imp::{VerifiedPluginDir, verify_plugin_dir};
 /// 返る [`VerifiedPluginFile`] の fd を後続が使い、パスを開き直さないこと。
 pub fn verify_candidate(
     candidate: &PluginCandidate,
+) -> Result<VerifiedPluginFile, PluginTrustError> {
+    verify_candidate_owned_by(candidate, TrustedOwners::RootOrEffectiveUser)
+}
+
+/// 許す所有者を指定する [`verify_candidate`]。
+pub(crate) fn verify_candidate_owned_by(
+    candidate: &PluginCandidate,
+    owners: TrustedOwners,
 ) -> Result<VerifiedPluginFile, PluginTrustError> {
     let path = candidate.path();
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -1032,7 +1084,7 @@ pub fn verify_candidate(
             path,
         ));
     };
-    verify_plugin_dir(parent)?.verify_file(name)
+    verify_plugin_dir_owned_by(parent, owners)?.verify_file(name)
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

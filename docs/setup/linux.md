@@ -222,11 +222,14 @@ plugin は、自分のスコープの許可済みハッシュ一覧に sha256 �
 - 形式: `sha256sum` の出力の行。ラベル（ファイル名）部分は照合に使わない
 - 一覧ファイルも plugin と同じ所有者・モード・祖先の検査を受ける
 - 載せる対象は、そのスコープに置く plugin の bin
-- `fandhe-container-plugin-net` は system だけに置く（#3207 の D13-1 (A)・#4725）。特権を引き継いで動くため、supervisor は user の置き場を見ない
+- `fandhe-container-plugin-net` は system だけに置く（#4725。理由は [privilege-separation.md](../design/privilege-separation.md) 7 章）。特権を引き継いで動くため、supervisor は user の置き場を見ない
+- `fandhe-container-plugin-net` の bin・一覧・それぞれの祖先のディレクトリ（bin や一覧が symlink なら、実体とその祖先も）は、すべて root 所有にする。利用者の所有が 1 つでもあれば supervisor は拒否する。`cp -a` は元の所有者を残すので、`install -o root -g root` で置く
 
 system スコープの例（root が要る。fandhe-container は実行しない）:
 
 ```bash
+sudo install -d -o root -g root -m 0755 /usr/libexec/fandhe-container/plugins
+sudo install -o root -g root -m 0755 fandhe-container-plugin-net /usr/libexec/fandhe-container/plugins/
 sha256sum /usr/libexec/fandhe-container/plugins/fandhe-container-plugin-net \
   | sudo tee -a /usr/libexec/fandhe-container/plugins/allowed-sha256sums
 ```

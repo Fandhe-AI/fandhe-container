@@ -65,7 +65,7 @@ PLUG-11 の既定の検証方式は「許可済み sha256 ハッシュ一覧に�
 
 ### 3.6 読む入口とタイミング
 
-`plugin_trust` に一覧の読み込み API を置き、#1869 で設計する「発見 → 検証 → 起動」の core 側の共通入口がそれを呼ぶ。CLI と CRI plugin の起動経路（TASK-114）は同じ入口を使う。supervisor は plugin-net の起動に限り、同じ core の API を `crates/supervisor/src/net_plugin_launch.rs` から呼ぶ（#4725。起動の結線は #3074）。supervisor の plugin は `CAP_SYS_ADMIN` などを引き継ぐため、探索先と一覧は system だけを使い、利用者が書ける user の置き場は見ない（SUP-14・[privilege-separation.md](privilege-separation.md) 7 章）。CORE-1 により**呼び出しごとに読み、キャッシュしない**。
+`plugin_trust` に一覧の読み込み API を置き、#1869 で設計する「発見 → 検証 → 起動」の core 側の共通入口がそれを呼ぶ。CLI と CRI plugin の起動経路（TASK-114）は同じ入口を使う。supervisor は plugin-net の起動に限り、同じ core の API を `crates/supervisor/src/net_plugin_launch.rs` から呼ぶ（#4725。起動の結線は #3074）。supervisor の plugin は `CAP_SYS_ADMIN` などを引き継ぐため、探索先と一覧は system だけを使い、利用者が書ける user の置き場は見ない。実効 UID はその利用者なので、許す所有者も 3.3 と違い root だけにする（`TrustedOwners::RootOnly`。SUP-14・[privilege-separation.md](privilege-separation.md) 7 章）。CORE-1 により**呼び出しごとに読み、キャッシュしない**。
 
 ### 3.7 作り方と更新の手順
 

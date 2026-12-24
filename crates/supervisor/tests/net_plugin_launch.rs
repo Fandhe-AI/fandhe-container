@@ -2,12 +2,12 @@
 //!
 //! 一時ディレクトリを system の探索先として渡し、偽の bin で許可・拒否を具体値で照合する。root は要らない。
 //! - 起動: この試験バイナリの複製を偽の plugin とし、検証済み fd から起動して `ping` を 1 往復させる
-//! - 他 UID 所有の実ファイルは chown（root）が要るため、写像の単体試験と core の実機前提試験で見る
+//! - 所有者: 試験の利用者が持つ実ファイルを使い、既定の範囲では通り、本番の `RootOnly` では拒否されることを見る
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -15,14 +15,18 @@ use std::time::Duration;
 
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
 use fandhe_container_core::observability::OpRecorder;
-use fandhe_container_core::plugin_trust::{HashVerifiedPluginFile, verify_plugin_dir};
+use fandhe_container_core::plugin_trust::{
+    HashVerifiedPluginFile, TrustedOwners, verify_plugin_dir,
+};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 use fandhe_container_plugin::{
     ControlMessage, JsonLinesPeerAuthObserver, MessageId, OneShotTimeout, PLUGIN_SOCKET_ENV,
     PluginLaunchSpec, RpcTimeout, RuntimeRequest, RuntimeResponse, UdsStream, call_once,
     decode_message, encode_message,
 };
-use fandhe_container_supervisor::net_plugin_launch::{NetPluginVerifyError, verify_net_plugin_in};
+use fandhe_container_supervisor::net_plugin_launch::{
+    NetPluginVerifyError, verify_net_plugin, verify_net_plugin_in,
+};
 
 /// 子の期限つき実行（REPAIR-5）。
 #[path = "../../core/tests/support/reap.rs"]
@@ -120,8 +124,15 @@ impl Fixture {
 
     /// 検証の結果と、監査へ記録された件数。
     fn verify(&self) -> (Result<HashVerifiedPluginFile, NetPluginVerifyError>, usize) {
+        self.verify_owned_by(TrustedOwners::RootOrEffectiveUser)
+    }
+
+    fn verify_owned_by(
+        &self,
+        owners: TrustedOwners,
+    ) -> (Result<HashVerifiedPluginFile, NetPluginVerifyError>, usize) {
         let sink = CountSink(AtomicUsize::new(0));
-        let r = verify_net_plugin_in(&self.plugins(), &sink, &OpRecorder::new());
+        let r = verify_net_plugin_in(&self.plugins(), owners, &sink, &OpRecorder::new());
         (r, sink.0.load(Ordering::SeqCst))
     }
 
@@ -284,6 +295,54 @@ fn plug11_4725_writable_plugin_or_dir_is_rejected() {
     );
 }
 
+/// PLUG-11・SEC-1: 本番の範囲（`RootOnly`）では、ハッシュが載っていても利用者が持つ一覧・探索先を信頼しない。
+/// bin と symlink の実体の拒否は core の `plug11_4725_root_only_rejects_files_owned_by_the_runner` で見る。
+#[test]
+fn plug11_4725_runner_owned_files_are_rejected_for_the_privileged_launch() {
+    let f = Fixture::new("owner");
+    let digest = f.plugin(&f.plugins(), b"body");
+    f.write_list(&f.plugins(), &format!("{digest}\n"));
+    let owner = fs::metadata(f.plugins()).expect("metadata").uid();
+    assert_ne!(
+        owner, 0,
+        "PRECONDITION FAILED: run this test as a non-root user"
+    );
+    assert!(f.verify().0.is_ok());
+    let (r, audited) = f.verify_owned_by(TrustedOwners::RootOnly);
+    assert_eq!(
+        (r.map(drop), audited),
+        (Err(NetPluginVerifyError::AllowlistUntrustedOrMalformed), 0)
+    );
+}
+
+/// PLUG-11・ERR-1: 探索先を走査できないときは、走査のコードを保って止まる。
+#[test]
+fn plug11_4725_unscannable_dir_keeps_the_scan_code() {
+    let f = Fixture::new("scan");
+    fs::remove_dir(f.plugins()).expect("rmdir");
+    fs::write(f.plugins(), b"not a directory").expect("write");
+    f.assert_rejected(
+        (
+            NetPluginVerifyError::DiscoveryFailed(ErrorCode::Internal),
+            0,
+        ),
+        ErrorCode::Internal,
+        "network plugin discovery failed",
+    );
+    fs::remove_file(f.plugins()).expect("rm");
+    fs::create_dir(f.plugins()).expect("mkdir");
+    chmod(&f.plugins(), 0o000);
+    f.assert_rejected(
+        (
+            NetPluginVerifyError::DiscoveryFailed(ErrorCode::PermissionDenied),
+            0,
+        ),
+        ErrorCode::PermissionDenied,
+        "network plugin discovery failed",
+    );
+    chmod(&f.plugins(), 0o755);
+}
+
 /// PLUG-11・ERR-1: 一覧が無い・不正・信頼できない・plugin が無い、を別のエラーで返す。
 #[test]
 fn plug11_4725_missing_and_malformed_allowlists_are_distinct() {
@@ -320,11 +379,15 @@ fn env_child() {
         return;
     };
     let sink = CountSink(AtomicUsize::new(0));
-    let r = verify_net_plugin_in(Path::new(&dir), &sink, &OpRecorder::new());
+    let owners = TrustedOwners::RootOrEffectiveUser;
+    let r = verify_net_plugin_in(Path::new(&dir), owners, &sink, &OpRecorder::new());
+    println!("RESULT {:?}", r.map(drop));
+    // 本番の入口は固定の system の探索先だけを見る。user を混ぜると、利用者の所有で別の種別になる。
+    let r = verify_net_plugin(&sink, &OpRecorder::new());
     println!("RESULT {:?}", r.map(drop));
 }
 
-/// PLUG-11・SUP-14: `PATH` 探索を opt-in した環境でも、ハッシュが載った `PATH`・利用者の置き場の bin は使わない。
+/// PLUG-11・SUP-14（前提: このホストの system の探索先に plugin-net が無い）: `PATH` 探索を opt-in した環境でも、ハッシュが載った `PATH`・利用者の置き場の bin は使わない。
 #[test]
 fn plug11_4725_path_and_user_candidates_are_never_used() {
     let _guard = spawn_lock();
@@ -352,5 +415,5 @@ fn plug11_4725_path_and_user_candidates_are_never_used() {
         .lines()
         .filter_map(|l| l.split_once("RESULT ").map(|(_, r)| r))
         .collect();
-    assert_eq!(results, ["Err(NotInstalled)"]);
+    assert_eq!(results, ["Err(NotInstalled)", "Err(NotInstalled)"]);
 }

@@ -2,11 +2,12 @@
 //!
 //! 順序は system の探索先の走査 → 許可済みハッシュ一覧の読み込み → 所有者・モード・祖先・symlink・sha256 の検証。
 //! 通った候補だけを、検証に使った fd を持つ [`HashVerifiedPluginFile`] で返す。起動側は
-//! `HashVerifiedPluginFile::into_launch_target` で起動対象へ変え、パスを開き直さない。
+//! `HashVerifiedPluginFile::into_launch_target`（core の `plugin` feature）で起動対象へ変え、パスを開き直さない。
 //!
 //! - 探索先は system だけ: plugin-net は supervisor の `CAP_SYS_ADMIN` などを引き継ぐ。呼び出し元の利用者が書ける
 //!   user の探索先を認めると、その利用者が任意の bin を特権つきで起動できる（docs/design/privilege-separation.md 7 章）
-//! - 環境変数を読まない: `PATH` 探索の opt-in（`PATH_SEARCH_ENV`）も効かず、`PATH` 由来の候補は現れない
+//! - 所有者は root だけ: supervisor の実効 UID はその利用者なので、利用者が持つ bin・一覧・祖先は拒否する
+//! - 環境変数は結果に影響しない: user の探索先は捨て、`PATH` 探索の opt-in（`PATH_SEARCH_ENV`）も効かない
 //! - 一覧は呼び出しごとに読み、キャッシュしない（CORE-1。docs/design/plugin-hash-allowlist.md 3.6）
 //! - 未配線（REPAIR-3）: plugin-net の起動と attach / detach の結線は #3074 で行う
 
@@ -19,7 +20,7 @@ use fandhe_container_core::plugin_discovery::{
     discover_with_options,
 };
 use fandhe_container_core::plugin_trust::{
-    HashVerifiedPluginFile, LoadedAllowlist, PluginTrustErrorKind,
+    HashVerifiedPluginFile, LoadedAllowlist, PluginTrustErrorKind, TrustedOwners,
 };
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
@@ -31,8 +32,8 @@ const PLUGIN_NAME: &str = "net";
 pub enum NetPluginVerifyError {
     /// このホストは plugin の信頼性検証を行わない。
     TrustNotPerformed,
-    /// system の探索先を走査できない。
-    DiscoveryFailed,
+    /// system の探索先を走査できない。走査のコードを保つ。
+    DiscoveryFailed(ErrorCode),
     /// system の探索先に plugin-net が無い。
     NotInstalled,
     /// 許可済みハッシュ一覧が無い。
@@ -48,7 +49,7 @@ impl NetPluginVerifyError {
     pub fn message(self) -> &'static str {
         match self {
             Self::TrustNotPerformed => "plugin trust verification is not performed on this host",
-            Self::DiscoveryFailed => "network plugin discovery failed",
+            Self::DiscoveryFailed(_) => "network plugin discovery failed",
             Self::NotInstalled => "network plugin is not installed",
             Self::AllowlistMissing => "plugin hash allowlist is missing",
             Self::AllowlistUntrustedOrMalformed => {
@@ -62,7 +63,7 @@ impl NetPluginVerifyError {
     pub fn code(self) -> ErrorCode {
         match self {
             Self::TrustNotPerformed => ErrorCode::Unimplemented,
-            Self::DiscoveryFailed => ErrorCode::Internal,
+            Self::DiscoveryFailed(code) => code,
             Self::NotInstalled | Self::AllowlistMissing => ErrorCode::FailedPrecondition,
             Self::AllowlistUntrustedOrMalformed | Self::Untrusted => ErrorCode::PermissionDenied,
         }
@@ -94,7 +95,7 @@ pub fn verify_net_plugin(
     recorder: &OpRecorder,
 ) -> Result<HashVerifiedPluginFile, NetPluginVerifyError> {
     let dir = default_system_dir().ok_or(NetPluginVerifyError::TrustNotPerformed)?;
-    verify_net_plugin_in(&dir, sink, recorder)
+    verify_net_plugin_in(&dir, TrustedOwners::RootOnly, sink, recorder)
 }
 
 /// 既定の探索先のうち system のもの。plugin を発見しないホスト（Windows など）では `None`。
@@ -107,10 +108,11 @@ fn default_system_dir() -> Option<PathBuf> {
 
 /// `system_dir` を system の探索先として検証する、[`verify_net_plugin`] の本体。
 ///
-/// 試験が一時ディレクトリを渡すためのもの。本番は [`verify_net_plugin`] だけを呼び、外部入力のパスを渡さない。
-/// 検証の中身は同じで、弱めない。
+/// 試験が一時ディレクトリと、root なしで作れる所有者の範囲を渡すためのもの。本番は [`verify_net_plugin`] だけを
+/// 呼ぶ（探索先は固定、`owners` は [`TrustedOwners::RootOnly`]）。
 pub fn verify_net_plugin_in(
     system_dir: &Path,
+    owners: TrustedOwners,
     sink: &dyn AuditSink,
     recorder: &OpRecorder,
 ) -> Result<HashVerifiedPluginFile, NetPluginVerifyError> {
@@ -121,9 +123,10 @@ pub fn verify_net_plugin_in(
     )];
     let registry = discover_with_options(&dirs, None, &DiscoveryOptions::new())
         .and_then(|report| report.registry_without_path())
-        .map_err(|_| E::DiscoveryFailed)?;
+        .map_err(|e| E::DiscoveryFailed(e.code()))?;
     let candidate = registry.get(PLUGIN_NAME).ok_or(E::NotInstalled)?;
-    let lists = ScopedAllowlists::load_in(dirs, recorder).map_err(|e| allowlist_error(e.code()))?;
+    let lists = ScopedAllowlists::load_in_owned_by(dirs, owners, recorder)
+        .map_err(|e| allowlist_error(e.code()))?;
     lists
         .verify_audited(candidate, sink)
         .map_err(|r| rejection_error(r.error.kind(), lists.for_scope(candidate.origin())))
@@ -208,7 +211,7 @@ mod tests {
                 "plugin trust verification is not performed on this host",
             ),
             (
-                E::DiscoveryFailed,
+                E::DiscoveryFailed(ErrorCode::Internal),
                 ErrorCode::Internal,
                 "network plugin discovery failed",
             ),

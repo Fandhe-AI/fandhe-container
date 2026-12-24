@@ -21,7 +21,8 @@ use crate::audit_log::{AuditSink, AuditedRejection};
 use crate::observability::OpRecorder;
 use crate::plugin_trust::{
     AllowlistLoadError, HashVerifiedPluginFile, LoadedAllowlist, PluginTrustError,
-    PluginVerificationMethod, load_allowlist, verify_candidate_audited,
+    PluginVerificationMethod, TrustedOwners, load_allowlist_owned_by,
+    verify_candidate_audited_owned_by,
 };
 use crate::traits::TraitError;
 
@@ -52,6 +53,8 @@ impl DiscoveryReport {
 /// [`LoadedAllowlist::Missing`]（全件拒否）として持つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedAllowlists {
+    /// 許す所有者。一覧の読み込みと候補の検証で同じ範囲を使う。
+    owners: TrustedOwners,
     system: LoadedAllowlist,
     user: LoadedAllowlist,
 }
@@ -60,34 +63,51 @@ impl ScopedAllowlists {
     /// 既定の置き場所（[`default_allowlist_paths`]。上書きの経路は無い。(3)）の一覧を、その都度検証して読む。
     ///
     /// どれか 1 つでも [`AllowlistLoadError`] なら残りを使わず `Err` で止める（登録を止める。(6)）。
-    /// `recorder` へは [`load_allowlist`] が一覧 1 つごとに
+    /// `recorder` へは [`crate::plugin_trust::load_allowlist`] が一覧 1 つごとに
     /// [`crate::plugin_trust::ALLOWLIST_LOAD_OP_NAMES`] の名前で記録する（REPAIR-4）。
     pub fn load_default(recorder: &OpRecorder) -> Result<Self, AllowlistLoadError> {
-        Self::load_from(&default_allowlist_paths(), recorder)
+        Self::load_from(
+            &default_allowlist_paths(),
+            TrustedOwners::RootOrEffectiveUser,
+            recorder,
+        )
     }
 
     /// 指定した探索先（system / user）の直下の一覧を読む。検証・分類・記録は [`Self::load_default`] と同じ。
     ///
-    /// 使うのは、既定の探索先を system だけに絞る supervisor の `net_plugin_launch` と、一時ディレクトリを渡す試験
-    /// （#2231 の決定 (3)「試験は core の API にパスを渡す」）。本番で既定以外のパス・外部入力のパスを渡さない。
+    /// 一時ディレクトリを渡す試験のためのもの（#2231 の決定 (3)）。本番で既定以外のパス・外部入力のパスを渡さない。
     pub fn load_in(
         dirs: Vec<PluginSearchDir>,
         recorder: &OpRecorder,
     ) -> Result<Self, AllowlistLoadError> {
-        Self::load_from(&allowlist_paths_for(dirs), recorder)
+        Self::load_in_owned_by(dirs, TrustedOwners::RootOrEffectiveUser, recorder)
+    }
+
+    /// 許す所有者を指定する [`Self::load_in`]。[`Self::verify_audited`] も同じ範囲で候補を検証する。
+    ///
+    /// 本番で使うのは、特権を引き継ぐ plugin を既定の system の探索先から選ぶ supervisor の `net_plugin_launch`
+    /// （[`TrustedOwners::RootOnly`]）だけ。パスの制約は [`Self::load_in`] と同じ。
+    pub fn load_in_owned_by(
+        dirs: Vec<PluginSearchDir>,
+        owners: TrustedOwners,
+        recorder: &OpRecorder,
+    ) -> Result<Self, AllowlistLoadError> {
+        Self::load_from(&allowlist_paths_for(dirs), owners, recorder)
     }
 
     /// [`Self::load_default`] の本体。`paths` はスコープごとに高々 1 つ（試験は一時ディレクトリを渡す）。
     fn load_from(
         paths: &[PluginAllowlistPath],
+        owners: TrustedOwners,
         recorder: &OpRecorder,
     ) -> Result<Self, AllowlistLoadError> {
         let mut loaded = Self {
+            owners,
             system: LoadedAllowlist::Missing,
             user: LoadedAllowlist::Missing,
         };
         for at in paths {
-            let list = load_allowlist(at, recorder)?;
+            let list = load_allowlist_owned_by(at, owners, recorder)?;
             match at.kind() {
                 PluginDirKind::System => loaded.system = list,
                 PluginDirKind::User => loaded.user = list,
@@ -109,7 +129,7 @@ impl ScopedAllowlists {
 
     /// `candidate` を自分のスコープ（`origin`）の一覧だけで検証し、拒否を `sink` へ 1 件記録する（(2)）。
     ///
-    /// 所有者・モード・祖先・symlink の検証と sha256 の照合は [`verify_candidate_audited`] のまま。
+    /// 所有者・モード・祖先・symlink の検証と sha256 の照合は [`crate::plugin_trust::verify_candidate_audited`] のまま。
     /// 他のスコープの一覧は見ないので、user の一覧に載ったハッシュで system の候補は通らない（逆も同じ）。
     /// `PATH` 由来・一覧が無いスコープの候補は空の一覧で照合するので、所有者・モードの検証を通っても
     /// `HashMismatch` で拒否する（所有者・モードの拒否はその種別のまま）。一覧が無いこと（`allowlist_missing`）は
@@ -124,8 +144,9 @@ impl ScopedAllowlists {
             .cloned()
             .map(LoadedAllowlist::into_hashes)
             .unwrap_or_default();
-        verify_candidate_audited(
+        verify_candidate_audited_owned_by(
             candidate,
+            self.owners,
             &PluginVerificationMethod::Sha256Allowlist(hashes),
             sink,
         )
@@ -311,7 +332,12 @@ mod tests {
 
             t.write_list(PluginDirKind::System, &[usr_body]);
             t.write_list(PluginDirKind::User, &[sys_body]);
-            let crossed = ScopedAllowlists::load_from(&t.paths(), &recorder).expect("load");
+            let crossed = ScopedAllowlists::load_from(
+                &t.paths(),
+                TrustedOwners::RootOrEffectiveUser,
+                &recorder,
+            )
+            .expect("load");
             assert_eq!(
                 check(&crossed, sys_c, &sink),
                 Err(PluginTrustErrorKind::HashMismatch)
@@ -323,7 +349,12 @@ mod tests {
 
             t.write_list(PluginDirKind::System, &[sys_body]);
             t.write_list(PluginDirKind::User, &[usr_body]);
-            let own = ScopedAllowlists::load_from(&t.paths(), &recorder).expect("load");
+            let own = ScopedAllowlists::load_from(
+                &t.paths(),
+                TrustedOwners::RootOrEffectiveUser,
+                &recorder,
+            )
+            .expect("load");
             assert_eq!(check(&own, sys_c, &sink), Ok(digest(sys_body)));
             assert_eq!(check(&own, usr_c, &sink), Ok(digest(usr_body)));
             assert_eq!(
@@ -347,7 +378,12 @@ mod tests {
             let recorder = OpRecorder::new();
             let sink = VecSink::new(false);
 
-            let lists = ScopedAllowlists::load_from(&t.paths(), &recorder).expect("load");
+            let lists = ScopedAllowlists::load_from(
+                &t.paths(),
+                TrustedOwners::RootOrEffectiveUser,
+                &recorder,
+            )
+            .expect("load");
             for k in [PluginDirKind::System, PluginDirKind::User] {
                 assert_eq!(
                     lists.for_scope(k).and_then(LoadedAllowlist::reason),
@@ -362,7 +398,12 @@ mod tests {
 
             // user の置き場所を解決できない（system だけ渡す）ときも、user の候補は全件拒否。
             t.write_list(PluginDirKind::System, &[usr_body]);
-            let no_user = ScopedAllowlists::load_from(&t.paths()[..1], &recorder).expect("load");
+            let no_user = ScopedAllowlists::load_from(
+                &t.paths()[..1],
+                TrustedOwners::RootOrEffectiveUser,
+                &recorder,
+            )
+            .expect("load");
             assert_eq!(
                 no_user.for_scope(PluginDirKind::User),
                 Some(&LoadedAllowlist::Missing)
@@ -374,7 +415,12 @@ mod tests {
 
             t.write_list(PluginDirKind::User, &[usr_body]);
             chmod(&t.dir(PluginDirKind::User).join(ALLOWLIST_FILE_NAME), 0o664);
-            let err = ScopedAllowlists::load_from(&t.paths(), &recorder).expect_err("untrusted");
+            let err = ScopedAllowlists::load_from(
+                &t.paths(),
+                TrustedOwners::RootOrEffectiveUser,
+                &recorder,
+            )
+            .expect_err("untrusted");
             assert_eq!(
                 err.kind(),
                 AllowlistLoadErrorKind::Untrusted(PluginTrustErrorKind::GroupOrOtherWritable)

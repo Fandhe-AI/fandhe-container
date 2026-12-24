@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# CLI のライフサイクル系コマンド(create / start / stop / kill / delete / list / logs / inspect / state。stop --signal・create --cap-drop・create --read-only・create --network / --add-host / --dns の構文を含む)の 3 OS 同一構文・挙動の比較スクリプト（TASK-125.1・CLI-1・MS-6）。
+# CLI のライフサイクル系コマンド(create / start / stop / kill / delete / list / logs / exec / inspect / state。stop --signal・create --cap-drop・create --read-only・create --network / --add-host / --dns の構文を含む)の 3 OS 同一構文・挙動の比較スクリプト（TASK-125.1・CLI-1・MS-6）。
 #
-# 役割: fandhe-container の create / start / stop / kill / delete / list / logs / inspect / state を固定のケース表で
+# 役割: fandhe-container の create / start / stop / kill / delete / list / logs / exec / inspect / state を固定のケース表で
 # 実行し、終了コード・stderr の `code`・stdout の形を正規化して 1 ケース 1 行で記録する（capture）。
 # 別 OS で取った記録同士を突き合わせる（compare）。期待値は「Linux ネイティブ実行と同一」で、
 # 比較の基準は Linux で取った capture ファイルとする。実機での実行・結果の記録・CLI-1 の合否判定は
@@ -42,6 +42,11 @@
 # 意図を立てず restart 方針は既定 no）→ state（B39。種別 q。stopped になるまで期限つきで繰り返す）→ 停止後の kill c3 TERM
 # （B40。5 / FAILED_PRECONDITION で拒否）→ delete（B41）→ list（B42）。start が成功しない環境では B37・B39 は
 # <start-failed>、B38・B40 は 5 / FAILED_PRECONDITION の実データになる（B40 の非 Linux の 5 は plugin 解決失敗との偶然の一致）。
+#
+# exec（B43〜B53。種別 x。#2712・SUP-6・CLI-1）: 稼働中の c2 で実行し、標準出力の中継・--cwd・--user・-i・コマンドの
+# 終了コードと、拒否（created・停止後・不在 ID・不在の cwd・相対の --cwd・名前の --user）を比べる。出力は固定ファイル
+# /etc/parity の中身だけを `exec:parity-ok` と記録する。start が成功しない環境では 5 / FAILED_PRECONDITION の実データになる。
+# 相対の --cwd と名前の --user を A 層に置かないのは、検証が引数解析の後で、非 Linux は plugin 解決の失敗が先になるため。
 #
 # start 済みの inspect（B18〜B25・種別 s / w。#2891・SEC-1・CLI-1）: B18 で `--read-only --cap-drop NET_RAW` つきの
 # コンテナ c2 を起動用 bundle（Linux だけホストの sleep と依存ライブラリを集めた最小 rootfs を持つ）で作り、
@@ -87,12 +92,16 @@ export LC_ALL=C
 
 # Git Bash（MSYS2）か。ネイティブ exe の子孫回収（kill_win_tree）を Windows でだけ行うために使う。
 case "${OSTYPE:-}" in msys* | cygwin*) readonly IS_WINDOWS_HOST=1 ;; *) readonly IS_WINDOWS_HOST=0 ;; esac
+# exec に渡すコンテナ内のパスを、Git Bash がネイティブ exe の引数として Windows のパスへ変換しないようにする。
+export MSYS2_ARG_CONV_EXCL='/bin/;/etc'
 
 readonly FORMAT_HEADER='# fandhe-container-cli-parity v1'
 readonly COLUMNS_LINE=$'case\tlayer\texit\tcode\tstdout'
 readonly MAX_LINES=200
 readonly MAX_LINE_LEN=512
 readonly TAB=$'\t'
+# 起動用 rootfs の /etc/parity の中身（種別 x の exec が読む）。
+readonly EXEC_TEXT='parity-ok'
 
 err() {
   local LC_ALL=C msg
@@ -114,6 +123,7 @@ usage() {
 #     <start-failed> の印にする）、w = s と同じ形で、状態が running でなくなるまで期限つきで繰り返す。
 # p = start 済みコンテナの state（o と同じ正規化。直前の start が失敗したときは <start-failed>）、
 # q = p と同じ形で、状態が running でなくなるまで期限つきで繰り返す。
+# x = 稼働中のコンテナの /etc/parity を読む exec。成功時の stdout が中身と全バイト一致のときだけ exec:parity-ok と記録する。
 # kill c2 TERM は PID 1 が SIGTERM を受けず止まらないため、停止は B22 が担い、停止後の state（q）は B23 の後に置く。
 # kill による停止は c3 の kill c3 KILL（B38）で観測する。
 # B 層は上から順に実行する（状態遷移を観測する）。ID・層はドキュメントのチェックリストと一致させる。
@@ -162,6 +172,17 @@ CASES=(
   'A41|A|n|--root @R@ create --network bridge --bundle @B@ c1'
   'A42|A|n|--root @R@ create --add-host web:999.1.1.1 --bundle @B@ c1'
   'A43|A|n|--root @R@ create --network none --dns 192.0.2.1 --bundle @B@ c1'
+  'A44|A|n|--root @R@ exec'
+  'A45|A|n|--root @R@ exec c1'
+  'A46|A|n|--root @R@ exec --bogus c1 /bin/false'
+  'A47|A|n|--root @R@ exec -i --interactive c1 /bin/false'
+  'A48|A|n|--root @R@ exec -it c1 /bin/false'
+  'A49|A|n|--root @R@ exec --cwd'
+  'A50|A|n|--root @R@ exec --cwd / --cwd / c1 /bin/false'
+  'A51|A|n|--root @R@ exec --user'
+  'A52|A|n|--root @R@ exec --user 0 --user 0 c1 /bin/false'
+  'A53|A|n|--root @R@ exec --timeout 0 c1 /bin/false'
+  'A54|A|n|--root @R@ exec --env KEY c1 /bin/false'
   'B01|B|l|--root @R@ list'
   'B02|B|n|--root @R@ create --bundle @B@ c1'
   'B03|B|l|--root @R@ list'
@@ -169,6 +190,7 @@ CASES=(
   'B26|B|o|--root @R@ state c1'
   'B27|B|n|--root @R@ kill c1'
   'B28|B|n|--root @R@ kill c1 KILL'
+  'B43|B|n|--root @R@ exec c1 /bin/false'
   'B04|B|n|--root @R@ create --bundle @B@ c1'
   'B05|B|n|--root @R@ start c1'
   'B06|B|l|--root @R@ list'
@@ -184,6 +206,7 @@ CASES=(
   'B16|B|n|--root @R@ inspect nonexist'
   'B29|B|n|--root @R@ state nonexist'
   'B30|B|n|--root @R@ kill nonexist'
+  'B44|B|n|--root @R@ exec nonexist /bin/false'
   'B18|B|n|--root @R@ create --read-only --cap-drop NET_RAW --bundle @S@ c2'
   'B19|B|i|--root @R@ inspect c2'
   'B20|B|n|--root @R@ start c2'
@@ -191,9 +214,18 @@ CASES=(
   'B31|B|p|--root @R@ state c2'
   'B32|B|n|--root @R@ kill c2 TERM'
   'B33|B|p|--root @R@ state c2'
+  'B45|B|x|--root @R@ exec c2 /bin/cat /etc/parity'
+  'B46|B|x|--root @R@ exec --cwd /etc c2 /bin/cat parity'
+  'B47|B|x|--root @R@ exec --user 0:0 c2 /bin/cat /etc/parity'
+  'B48|B|x|--root @R@ exec -i c2 /bin/cat /etc/parity'
+  'B49|B|n|--root @R@ exec c2 /bin/false'
+  'B50|B|n|--root @R@ exec --cwd /etc/nope c2 /bin/false'
+  'B51|B|n|--root @R@ exec --cwd etc c2 /bin/false'
+  'B52|B|n|--root @R@ exec --user root c2 /bin/false'
   'B22|B|n|--root @R@ stop --signal KILL c2'
   'B23|B|w|--root @R@ inspect c2'
   'B34|B|q|--root @R@ state c2'
+  'B53|B|x|--root @R@ exec c2 /bin/cat /etc/parity'
   'B24|B|n|--root @R@ delete c2'
   'B25|B|l|--root @R@ list'
   'B35|B|n|--root @R@ create --bundle @S@ c3'
@@ -648,7 +680,7 @@ norm_stdout() {
   if [ ! -s "$tmp_dir/out" ]; then
     norm_stdout_out='-'
     # 成功（終了コード 0）した inspect が何も出さないのは異常。失敗時の空出力は許容する。
-    if { [ "$kind" = "i" ] || [ "$kind" = "o" ] || [ "$kind" = "s" ] || [ "$kind" = "w" ] || [ "$kind" = "p" ] || [ "$kind" = "q" ]; } && [ "$run_exit" = "0" ]; then norm_stdout_out='<unexpected>:0'; fi
+    if { [ "$kind" = "i" ] || [ "$kind" = "o" ] || [ "$kind" = "s" ] || [ "$kind" = "w" ] || [ "$kind" = "p" ] || [ "$kind" = "q" ] || [ "$kind" = "x" ]; } && [ "$run_exit" = "0" ]; then norm_stdout_out='<unexpected>:0'; fi
     return 0
   fi
   raw=$(($(wc -c <"$tmp_dir/out")))
@@ -660,6 +692,15 @@ norm_stdout() {
   # 検査上限を超える出力は先頭が正常でも後続を検査できないため、一致扱いにせず異常として記録する。
   if [ "$raw" -gt 65536 ]; then
     norm_stdout_out='<unexpected>:big'
+    return 0
+  fi
+  if [ "$kind" = "x" ]; then
+    line=""
+    if [ "$raw" -eq $((${#EXEC_TEXT} + 1)) ] && IFS= read -r line <"$tmp_dir/out" && [ "$line" = "$EXEC_TEXT" ]; then
+      norm_stdout_out="exec:$EXEC_TEXT"
+    else
+      norm_stdout_out="<unexpected>:$(($(wc -l <"$tmp_dir/out")))"
+    fi
     return 0
   fi
   if [ "$kind" = "o" ] || [ "$kind" = "p" ] || [ "$kind" = "q" ]; then
@@ -725,48 +766,52 @@ status_is_running() {
 }
 
 # start 済みのケース（B18〜B24）用の最小 rootfs を $1 に組み立てる（Linux のみ）。
-# crates/cli/tests/start_stop_delete_real.rs の make_bundle と同じ方式で、ホストの sleep・ELF インタプリタ・
-# 依存ライブラリを rootfs 内の同じ絶対パスへコピーする。実行ファイルは固定の候補だけを使い PATH を探索しない。
+# crates/cli/tests/start_stop_delete_real.rs の make_bundle と同じ方式で、ホストの sleep・cat・false（後の 2 つは exec 用）と
+# ELF インタプリタ・依存ライブラリを rootfs 内の同じ絶対パスへコピーする。実行ファイルは固定の候補だけを使い PATH を探索しない。
 # 依存は ldd の出力のうち絶対パスの正規表現に合う語だけを使い、eval しない。成功すると標準の変数
 # build_ld にライブラリのディレクトリ（: 区切り）を入れる。失敗は 1 を返す（呼び出し側は注意を出して続行し、
 # start が失敗して B21 / B23 が <start-failed> になる）。
 build_ld=""
 build_start_rootfs() {
-  local rootfs="$1" exe="" cand w lib dir line ldd_bin
+  local rootfs="$1" exe name cand w lib dir line ldd_bin
   # ldd の実行は run_cli の監視下（既定 10 秒。CLI_PARITY_LDD_LIMIT_SECS で 1..60 に変更可）に置く。ローダーが止まっても
   # capture が無期限に待たないため（REPAIR-5）。期限切れ・異常終了は組み立て失敗（return 1）として扱う。
   local ldd_limit="${CLI_PARITY_LDD_LIMIT_SECS:-10}"
   [[ $ldd_limit =~ ^[1-9][0-9]?$ ]] && [ "$ldd_limit" -le 60 ] || ldd_limit=10
   local path_re='^/[A-Za-z0-9._/+-]+$'
   build_ld=""
-  for cand in /bin/sleep /usr/bin/sleep; do
-    if [ -f "$cand" ] && [ -x "$cand" ]; then
-      exe="$cand"
-      break
-    fi
-  done
-  [ -n "$exe" ] || return 1
   ldd_bin="$(command -v ldd 2>/dev/null)" || return 1
   [ -n "$ldd_bin" ] || return 1
   mkdir -p -- "$rootfs/bin" "$rootfs/proc" "$rootfs/dev" "$rootfs/tmp" "$rootfs/etc" || return 1
-  cp -- "$exe" "$rootfs/bin/sleep" || return 1
-  chmod 755 "$rootfs/bin/sleep" || return 1
-  run_cli "$ldd_bin" "$ldd_limit" "$exe"
-  if [ "$run_timed_out" -ne 0 ] || [ "$run_exit" != "0" ]; then
-    return 1
-  fi
-  while IFS= read -r line; do
-    for w in $line; do
-      [[ $w =~ $path_re ]] || continue
-      lib="$w"
-      [ -f "$lib" ] || continue
-      dir="${lib%/*}"
-      mkdir -p -- "$rootfs$dir" || return 1
-      cp -- "$lib" "$rootfs$lib" || return 1
-      chmod 755 "$rootfs$lib" || return 1
-      case ":$build_ld:" in *":$dir:"*) ;; *) build_ld="${build_ld:+$build_ld:}$dir" ;; esac
+  printf '%s\n' "$EXEC_TEXT" >"$rootfs/etc/parity" || return 1
+  for name in sleep cat false; do
+    exe=""
+    for cand in "/bin/$name" "/usr/bin/$name"; do
+      if [ -f "$cand" ] && [ -x "$cand" ]; then
+        exe="$cand"
+        break
+      fi
     done
-  done <"$tmp_dir/out"
+    [ -n "$exe" ] || return 1
+    cp -- "$exe" "$rootfs/bin/$name" || return 1
+    chmod 755 "$rootfs/bin/$name" || return 1
+    run_cli "$ldd_bin" "$ldd_limit" "$exe"
+    if [ "$run_timed_out" -ne 0 ] || [ "$run_exit" != "0" ]; then
+      return 1
+    fi
+    while IFS= read -r line; do
+      for w in $line; do
+        [[ $w =~ $path_re ]] || continue
+        lib="$w"
+        [ -f "$lib" ] || continue
+        dir="${lib%/*}"
+        mkdir -p -- "$rootfs$dir" || return 1
+        cp -- "$lib" "$rootfs$lib" || return 1
+        chmod 755 "$rootfs$lib" || return 1
+        case ":$build_ld:" in *":$dir:"*) ;; *) build_ld="${build_ld:+$build_ld:}$dir" ;; esac
+      done
+    done <"$tmp_dir/out"
+  done
   return 0
 }
 
@@ -980,6 +1025,8 @@ load_capture() {
           elif [ "$k" = "i" ] && [[ $so =~ $so_inspect_re ]]; then
             so_ok=1
           elif [ "$k" = "o" ] && [[ $so =~ $so_state_re ]]; then
+            so_ok=1
+          elif [ "$k" = "x" ] && [ "$so" = "exec:$EXEC_TEXT" ]; then
             so_ok=1
           elif { [ "$k" = "p" ] || [ "$k" = "q" ]; } && { [ "$so" = "<start-failed>" ] || [[ $so =~ $so_state_re ]]; }; then
             so_ok=1

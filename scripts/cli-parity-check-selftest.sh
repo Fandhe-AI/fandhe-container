@@ -12,7 +12,7 @@
 # 構成: capture は約 20 本を同時に起動してから結果を照合する。Git Bash はプロセス生成が遅く、直列では
 # CI の時間枠を圧迫するため。同時実行の負荷は、CLI が即座に終わるときの監視サブシェル停止の競合
 # （cli-parity-check.sh の run_cli を参照）が再発した場合に表面化しやすくするが、確定的な回帰テストではない。
-# inspect（B17）・state（B26）の fixture は、1 行を照合するだけのために 92 ケースを流す capture を避け、
+# inspect（B17）・state（B26）の fixture は、1 行を照合するだけのために 114 ケースを流す capture を避け、
 # compare や漏えい検査に使う full / order の 2 種ずつ（計 4 本）だけを capture（e2e）に残す。残りは
 # cli-parity-check.sh を source して norm_stdout を関数境界で呼び、同じ期待文字列を照合する。
 # 関数境界の結果が e2e の capture と一致することも full で照合する。
@@ -229,6 +229,23 @@ case "$cmd" in
       esac
     done
     [ "$n" -eq 1 ] && valid_id "$id" || bad ;;
+  exec)
+    # 製品 CLI の exec の引数規則（オプションは <id> の前だけ。-i・--cwd・--user・--timeout は 1 回まで。#2712）。
+    cwd=""; user=""; inter=0; tmo=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -i | --interactive) [ "$inter" = 0 ] || bad; inter=1; shift ;;
+        --cwd) [ $# -ge 2 ] && [ -z "$cwd" ] || bad; cwd="$2"; shift 2 ;;
+        --user) [ $# -ge 2 ] && [ -z "$user" ] || bad; user="$2"; shift 2 ;;
+        --env) [ $# -ge 2 ] && [[ "$2" == ?*=* ]] || bad; shift 2 ;;
+        --timeout) [ $# -ge 2 ] && [ "$tmo" = 0 ] || bad; tmo=1
+          [[ "$2" =~ ^[0-9]{1,4}$ ]] && [ "$((10#$2))" -ge 1 ] && [ "$((10#$2))" -le 3600 ] || bad; shift 2 ;;
+        -*) bad ;;
+        *) break ;;
+      esac
+    done
+    [ $# -ge 2 ] && [ -n "$2" ] || bad
+    id="$1"; shift ;;
   list) [ $# -eq 0 ] || bad ;;
   *) bad ;;
 esac
@@ -289,6 +306,21 @@ case "$cmd" in
       else st='created'; pj=''; fi
       printf '{"ociVersion":"1.3.0","id":"%s","status":"%s",%s"bundle":"/home/secret-user/bundle","annotations":{}}\n' "$id" "$st" "$pj"
     fi
+    ;;
+  exec)
+    # 値の検証（引数解析の後）→ 不在 → 非稼働 → 実行の順は製品と同じ。
+    [ -z "$cwd" ] || [ "${cwd#/}" != "$cwd" ] || bad
+    [ -z "$user" ] || [[ "$user" =~ ^[0-9]+(:[0-9]+)?$ ]] || bad
+    [ -e "$root/$id.c" ] || fail_with 3 NOT_FOUND
+    [ -e "$root/$id.started" ] || fail_with 5 FAILED_PRECONDITION
+    case "$cwd" in '' | / | /etc) ;; *) fail_with 3 NOT_FOUND ;; esac
+    case "$1:${2:-}" in
+      /bin/false:) exit 1 ;;
+      /bin/cat:/etc/parity) ;;
+      /bin/cat:parity) [ "$cwd" = /etc ] || exit 1 ;;
+      *) exit 1 ;;
+    esac
+    if [ "$mode" = "noisy" ]; then printf '/home/secret-user/out\n'; else printf 'parity-ok\n'; fi
     ;;
   kill)
     [ -e "$root/$id.c" ] || fail_op 3 NOT_FOUND kill
@@ -481,6 +513,20 @@ mkdir -p "$inspdir/big"
   printf '%s\n' "$tail_ok"
 } >"$inspdir/big/out"
 
+# exec fixture（種別 x の stdout）。関数境界で照合する。
+execdir="$work/exec"
+mkexec() { # <名前> <printf の書式（stdout の全バイト）>
+  mkdir -p "$execdir/$1"
+  # shellcheck disable=SC2059 # 書式は本ファイル内の固定 fixture
+  printf "$2" >"$execdir/$1/out"
+}
+mkexec good 'parity-ok\n'
+mkexec nolf 'parity-ok'
+mkexec crlf 'parity-ok\r\n'
+mkexec extra 'parity-ok\nx\n'
+mkexec other 'parity-no\n'
+mkexec empty ''
+
 # state fixture（B26 の stdout）。1 ケース 1 capture で、B26 の行を具体値で照合する。
 statedir="$work/state"
 mkdir -p "$statedir"
@@ -532,7 +578,7 @@ line_of() { # <名前> <case id>
   done <"$work/$1.txt"
   printf '%s' "$found"
 }
-norm_of() { # <i|o> <fixture 名>。関数境界の正規化結果（stdout 欄）
+norm_of() { # <i|o|x> <fixture 名>。関数境界の正規化結果（stdout 欄）
   local k="$1" n="$2" line found=""
   [ -f "$work/norm.txt" ] || return 0
   while IFS= read -r line; do
@@ -540,7 +586,7 @@ norm_of() { # <i|o> <fixture 名>。関数境界の正規化結果（stdout 欄�
   done <"$work/norm.txt"
   printf '%s' "$found"
 }
-expect_norm() { # <表示名> <i|o> <fixture 名> <期待する stdout 欄>
+expect_norm() { # <表示名> <i|o|x> <fixture 名> <期待する stdout 欄>
   expect_eq "$1" "$4" "$(norm_of "$2" "$3")"
 }
 expect_line() { # <表示名> <名前> <期待する行>
@@ -604,6 +650,12 @@ done
     norm_stdout o
     printf 'o%s%s%s%s\n' "$tab" "$n" "$tab" "$norm_stdout_out"
   done
+  for n in good nolf crlf extra other empty; do
+    tmp_dir="$execdir/$n"
+    run_exit=0
+    norm_stdout x
+    printf 'x%s%s%s%s\n' "$tab" "$n" "$tab" "$norm_stdout_out"
+  done
 ) >"$work/norm.txt" 2>"$work/norm.err" &
 # sigdel: 連鎖中の delete（m1）で 1 回目の TERM、後始末中の delete（m2）で 2 回目の TERM を送る。
 wait_for_file() { # <パス>。最大 60 秒
@@ -653,7 +705,7 @@ count=0
 while IFS= read -r l; do
   case "$l" in [ABD][0-9][0-9]"$tab"*) count=$((count + 1)) ;; esac
 done <"$work/ok.txt"
-expect_eq "capture records 92 cases" 92 "$count"
+expect_eq "capture records 114 cases" 114 "$count"
 expect_line "A02 usage error" ok "A02${tab}A${tab}2${tab}INVALID_ARGUMENT${tab}-"
 expect_line "B01 empty list" ok "B01${tab}B${tab}0${tab}-${tab}list:H"
 expect_line "B03 list after create" ok "B03${tab}B${tab}0${tab}-${tab}list:H;c1,created,-"
@@ -672,7 +724,7 @@ while IFS= read -r l; do
   loc_n=$((loc_n + 1))
   [ "$l" = "C" ] || loc_bad=$((loc_bad + 1))
 done <"$work/locale.txt"
-expect_eq "lcall stub invocations" 92 "$loc_n"
+expect_eq "lcall stub invocations" 114 "$loc_n"
 expect_eq "lcall stub got LC_ALL other than C" 0 "$loc_bad"
 expect_line "A20 unknown stop signal" ok "A20${tab}A${tab}2${tab}INVALID_ARGUMENT${tab}-"
 expect_line "A23 unknown cap-drop name" ok "A23${tab}A${tab}2${tab}INVALID_ARGUMENT${tab}-"
@@ -682,8 +734,9 @@ expect_line "B29 state of a missing container" ok "B29${tab}B${tab}3${tab}NOT_FO
 expect_line "B30 kill of a missing container" ok "B30${tab}B${tab}3${tab}NOT_FOUND${tab}-"
 expect_line "B27 kill of a created container (no pid)" ok "B27${tab}B${tab}5${tab}FAILED_PRECONDITION${tab}-"
 expect_line "B28 kill KILL of a created container (no pid)" ok "B28${tab}B${tab}5${tab}FAILED_PRECONDITION${tab}-"
-for a in A28 A29 A30 A31 A32 A33 A34 A35 A36 A37 A38 A39 A40 A41 A42 A43; do
-  expect_line "$a state / kill usage error" ok "$a${tab}A${tab}2${tab}INVALID_ARGUMENT${tab}-"
+for a in A28 A29 A30 A31 A32 A33 A34 A35 A36 A37 A38 A39 A40 A41 A42 A43 \
+  A44 A45 A46 A47 A48 A49 A50 A51 A52 A53 A54; do
+  expect_line "$a state / kill / create / exec usage error" ok "$a${tab}A${tab}2${tab}INVALID_ARGUMENT${tab}-"
 done
 expect_line "B16 inspect of a missing container" ok "B16${tab}B${tab}3${tab}NOT_FOUND${tab}-"
 expect_line "B15 missing state root" ok "B15${tab}B${tab}3${tab}NOT_FOUND${tab}-"
@@ -763,13 +816,13 @@ cmp_has_prefix() { # <表示名> <cmp.txt のいずれかの行の先頭に現�
 
 compare ok ok
 expect_rc "compare identical is rc 0" 0 $?
-cmp_has "layer A summary" 'layer A (syntax): match=43 mismatch=0 missing=0'
-cmp_has "layer B summary" 'layer B (behavior): match=42 mismatch=0 missing=0'
+cmp_has "layer A summary" 'layer A (syntax): match=54 mismatch=0 missing=0'
+cmp_has "layer B summary" 'layer B (behavior): match=53 mismatch=0 missing=0'
 cmp_has "layer D summary" 'layer D (logs options): match=7 mismatch=0 missing=0'
 compare ok lcall
 expect_rc "compare ok vs lcall is rc 0" 0 $?
-cmp_has "lcall layer A summary" 'layer A (syntax): match=43 mismatch=0 missing=0'
-cmp_has "lcall layer B summary" 'layer B (behavior): match=42 mismatch=0 missing=0'
+cmp_has "lcall layer A summary" 'layer A (syntax): match=54 mismatch=0 missing=0'
+cmp_has "lcall layer B summary" 'layer B (behavior): match=53 mismatch=0 missing=0'
 
 compare ok diff
 expect_rc "compare with changed exit code is rc 1" 1 $?
@@ -778,8 +831,8 @@ cmp_has "unchanged case stays MATCH" 'B01 MATCH'
 
 compare ok nonlinux
 expect_rc "non-linux stub differs in layer B (rc 1)" 1 $?
-cmp_has "non-linux layer A all match" 'layer A (syntax): match=43 mismatch=0 missing=0'
-cmp_has "non-linux layer B mismatches (B05, B08, B27 and B28 coincide at 5; B21, B23, B31, B33, B34, B37 and B39 are not started; B32 differs 0 vs 5; B40 coincides at 5)" 'layer B (behavior): match=5 mismatch=30 missing=0'
+cmp_has "non-linux layer A all match" 'layer A (syntax): match=54 mismatch=0 missing=0'
+cmp_has "non-linux layer B mismatches (B05, B08, B27 and B28 coincide at 5; B21, B23, B31, B33, B34, B37 and B39 are not started; B32 differs 0 vs 5; B40, B43 and B53 coincide at 5)" 'layer B (behavior): match=7 mismatch=39 missing=0'
 
 # ケース欠落は MISSING
 grep -v "^B05${tab}" "$work/ok.txt" >"$work/missing.txt"
@@ -796,7 +849,7 @@ cmp_has_prefix "B05 missing on both sides reported" 'B05 MISSING'
 base_B05="0/-/-" cand_B05="0/-/-" base_ids="B05" cand_os="macos" compare missing missing
 expect_rc "inherited env vars do not hide a missing case (rc 1)" 1 $?
 cmp_has "B05 still MISSING with base_B05/cand_B05 in env" 'B05 MISSING (baseline=absent candidate=absent)'
-cmp_has "layer B counts the missing case" 'layer B (behavior): match=41 mismatch=0 missing=1'
+cmp_has "layer B counts the missing case" 'layer B (behavior): match=52 mismatch=0 missing=1'
 # 想定外 ID（B99）と同名の環境変数があっても重複扱いにならず、片側だけにある ID は MISSING になる。
 {
   cat "$work/ok.txt"
@@ -995,6 +1048,27 @@ expect_line "B40 kill TERM on the stopped c3 is rejected" ok "B40${tab}B${tab}5$
 expect_line "B41 delete of c3" ok "B41${tab}B${tab}0${tab}-${tab}-"
 expect_line "B42 list after the c3 chain" ok "B42${tab}B${tab}0${tab}-${tab}list:H"
 expect_line "B05 start of the empty rootfs bundle fails" ok "B05${tab}B${tab}5${tab}FAILED_PRECONDITION${tab}-"
+# exec（#2712・SUP-6・CLI-1）
+t="$tab"
+expect_line "B43 exec on a created container" ok "B43${t}B${t}5${t}FAILED_PRECONDITION${t}-"
+expect_line "B44 exec on a missing container" ok "B44${t}B${t}3${t}NOT_FOUND${t}-"
+for a in B45 B46 B47 B48; do
+  expect_line "$a exec relays stdout" ok "$a${t}B${t}0${t}-${t}exec:parity-ok"
+  expect_line "nostart $a exec is FAILED_PRECONDITION" nostart "$a${t}B${t}5${t}FAILED_PRECONDITION${t}-"
+  expect_line "noisy $a exec output is not copied" noisy "$a${t}B${t}0${t}-${t}<unexpected>:1"
+done
+expect_norm "exec stdout matches" x good 'exec:parity-ok'
+expect_norm "exec stdout without LF" x nolf '<unexpected>:0'
+expect_norm "exec stdout with CRLF" x crlf '<unexpected>:1'
+expect_norm "exec stdout with an extra line" x extra '<unexpected>:2'
+expect_norm "exec stdout with other text" x other '<unexpected>:1'
+expect_norm "exec stdout empty on success" x empty '<unexpected>:0'
+expect_line "B49 exec returns the command exit code" ok "B49${t}B${t}1${t}-${t}-"
+expect_line "B50 exec with a missing cwd" ok "B50${t}B${t}3${t}NOT_FOUND${t}-"
+expect_line "B51 exec with a relative cwd" ok "B51${t}B${t}2${t}INVALID_ARGUMENT${t}-"
+expect_line "B52 exec with a user name" ok "B52${t}B${t}2${t}INVALID_ARGUMENT${t}-"
+expect_line "B53 exec on a stopped container" ok "B53${t}B${t}5${t}FAILED_PRECONDITION${t}-"
+expect_line "nonlinux B51 fails before the value check" nonlinux "B51${t}B${t}5${t}FAILED_PRECONDITION${t}-"
 # start が成功しない環境（nostart）は印だけを残す。
 expect_line "nostart B20 start fails" nostart "B20${tab}B${tab}5${tab}FAILED_PRECONDITION${tab}-"
 expect_line "nostart B21 is start-failed" nostart "B21${tab}B${tab}0${tab}-${tab}<start-failed>"
@@ -1103,6 +1177,17 @@ expect_rc "state form on the B40 kill case is rejected" 2 $?
 sed "s/^B39${tab}B${tab}0${tab}-${tab}.*/B39${tab}B${tab}0${tab}-${tab}<start-failed>/" "$work/ok.txt" >"$work/k11.txt"
 compare k11 k11
 expect_rc "<start-failed> on B39 is accepted (rc 1, not input error 2)" 1 $?
+# exec の記録（種別 x）: 出力が違えば不一致、固定文字列以外と他の種別への記載は拒否
+sed "s/^B45${tab}.*/B45${tab}B${tab}0${tab}-${tab}<unexpected>:1/" "$work/ok.txt" >"$work/x1.txt"
+compare ok x1
+expect_rc "changed B45 exec output is rc 1" 1 $?
+cmp_has_prefix "B45 changed output is reported" 'B45 '
+sed "s/^B45${tab}.*/B45${tab}B${tab}0${tab}-${tab}exec:other/" "$work/ok.txt" >"$work/x2.txt"
+compare x2 x2
+expect_rc "unknown exec text is rejected" 2 $?
+sed "s/^B49${tab}.*/B49${tab}B${tab}1${tab}-${tab}exec:parity-ok/" "$work/ok.txt" >"$work/x3.txt"
+compare x3 x3
+expect_rc "exec form on a silent exec case is rejected" 2 $?
 # 漏えい検査: state の pid の値と bundle のパスは記録に現れない
 if grep -qE '4242|secret-user' "$work/ok.txt"; then fail "state pid / bundle leaked into the capture"; else pass "state pid / bundle not in the capture"; fi
 # load_capture: started 形式・<start-failed> は種別 s / w にだけ置ける

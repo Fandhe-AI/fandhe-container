@@ -1541,7 +1541,8 @@ enum GuestCommand<'a> {
     Create { bundle: &'a str },
     /// `start`（グローバルの `--guest-cgroup` を付け、systemd を使わない起動にする）。
     Start,
-    /// `stop --signal <番号>`（停止の意図を立てる）。
+    /// `stop --signal <番号>`（停止の意図を立てる。グローバルの `--guest-signal-only` を付け、1 回送って待たずに返らせる。
+    /// 猶予はホストが数え、中継の期限 [`RELAY_MAX_DEADLINE`] に収める）。
     Stop { signal: &'a str },
     /// `kill <id> <番号>`（意図を立てない。シグナルは ID の後ろの位置引数）。
     Kill { signal: &'a str },
@@ -1564,7 +1565,8 @@ fn guest_argv<'a>(cmd: GuestCommand<'a>, id: &'a RuntimeId) -> Vec<&'a [u8]> {
         }
         GuestCommand::Start => argv.extend([b"--guest-cgroup".as_slice(), b"start"]),
         GuestCommand::Stop { signal } => {
-            argv.extend([b"stop".as_slice(), b"--signal", signal.as_bytes()]);
+            argv.extend([b"--guest-signal-only".as_slice(), b"stop"]);
+            argv.extend([b"--signal".as_slice(), signal.as_bytes()]);
         }
         GuestCommand::Kill { signal } => {
             argv.push(b"kill");
@@ -2571,6 +2573,7 @@ mod tests {
                     vec![
                         "--root",
                         GUEST_STATE_ROOT,
+                        "--guest-signal-only",
                         "stop",
                         "--signal",
                         "9",
@@ -3476,10 +3479,10 @@ mod tests {
             assert_eq!(
                 c.relayed[1..],
                 [
-                    guest(&["stop", "--signal", "9", "--", "a"]),
+                    guest(&["--guest-signal-only", "stop", "--signal", "9", "--", "a"]),
                     guest(&["--guest-cgroup", "start", "--", "a"]),
                     guest(&["kill", "--", "a", "2"]),
-                    guest(&["stop", "--signal", "15", "--", "a"]),
+                    guest(&["--guest-signal-only", "stop", "--signal", "15", "--", "a"]),
                     guest(&["state", "--", "a"]),
                 ]
             );

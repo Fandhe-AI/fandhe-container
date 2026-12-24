@@ -1794,6 +1794,7 @@ mod tests {
             plugin_path_search: false,
             pasta: None,
             guest_cgroup: false,
+            guest_signal_only: false,
         }
     }
 

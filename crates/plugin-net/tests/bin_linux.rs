@@ -104,7 +104,8 @@ fn failure(code: PluginErrorCode, message: &str) -> Reply {
     Err((code, message.to_owned()))
 }
 
-/// 切断して正常終了を確かめ、stderr の計測の `(操作名, 成功, 失敗)` を出力順に返す（REPAIR-4）。ほかの行があれば失敗する。
+/// 切断して正常終了を確かめ、stderr の計測の `(操作名, 成功, 失敗)` を出力順に返す（REPAIR-4）。
+/// 計測の取りこぼし（`dropped_records`）か、ほかの行があれば失敗する。
 #[track_caller]
 fn close(stream: UdsStream, running: Running) -> Vec<(String, u64, u64)> {
     drop(stream);
@@ -113,9 +114,16 @@ fn close(stream: UdsStream, running: Running) -> Vec<(String, u64, u64)> {
     for value in ["web", "10.89."] {
         assert!(!stderr.contains(value), "stderr leaks request: {stderr}");
     }
-    stderr
+    let (meta, stats): (Vec<&str>, Vec<&str>) = stderr
         .lines()
-        .filter(|l| !l.starts_with("{\"event\":\"op_stats_meta\",\"ops\":"))
+        .partition(|l| l.starts_with("{\"event\":\"op_stats_meta\",\"ops\":"));
+    // RPC と net の記録器が 1 行ずつ出す。どちらも取りこぼしが無い。
+    assert_eq!(meta.len(), 2, "{stderr}");
+    for line in meta {
+        assert!(line.ends_with(",\"dropped_records\":0}"), "{line}");
+    }
+    stats
+        .into_iter()
         .map(|line| {
             let rest = line
                 .strip_prefix("{\"event\":\"op_stats\",\"op\":\"")

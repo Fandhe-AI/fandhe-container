@@ -2,7 +2,7 @@
 //!
 //! [`crate::adapter::CoreLifecycleRuntime`] の `ContainerRuntime::{start, kill, stop}` が呼ぶ実装部で、CLI の `start` / `stop` と同じ本番経路を plugin
 //! から使えるようにする。実処理は `fandhe-container-supervisor` の公開 API にある（`start_client`・`control::production_signaler` /
-//! `production_stop_signaler`。REPAIR-1）。常駐デーモンは作らず（CORE-1）、コンテナごとの supervisor を委譲 scope で起動し、
+//! `production_stop_signaler`・`graceful_stop`。REPAIR-1）。常駐デーモンは作らず（CORE-1）、コンテナごとの supervisor を委譲 scope で起動し、
 //! 制御チャネル経由でシグナルを届ける。
 //!
 //! # 契約（詳細は各メソッドの doc。子プロセスの回収 D7 は `SupervisedLifecycle` の doc）
@@ -32,18 +32,21 @@ use std::time::{Duration, Instant};
 use crate::pod_holder::{current_euid, open_supervisor_beside_at};
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::oci_runtime::{
-    KillTimeout, LAUNCHER_REPLY_GRACE, LifecycleOp, OciRuntimeError, ProcessSignaler, kill,
+    KillTimeout, LifecycleOp, OciRuntimeError, ProcessSignaler, kill,
 };
-use fandhe_container_core::state_store::STATE_LOCK_TIMEOUT;
 use fandhe_container_core::traits::WaitExitRequest;
 use fandhe_container_core::traits::{
     ContainerId, ContainerLogPath, ContainerState, ContainerStatus, ErrorCode, GetStateRequest,
-    KillRequest, PodShmSource, Signal, StateStore, StdinMode, StopRequest, TraitError,
+    KillRequest, PodShmSource, StateStore, StdinMode, StopRequest, TraitError,
 };
 use fandhe_container_supervisor::control::protocol::MAX_EXIT_WATCH_HOLD;
 use fandhe_container_supervisor::control::{
     ExitNotifier, ExitWatchOutcome, production_exit_notifier, production_signaler,
     production_stop_signaler,
+};
+use fandhe_container_supervisor::graceful_stop::stop_within;
+pub use fandhe_container_supervisor::graceful_stop::{
+    MSG_STOP_BUDGET, MSG_STOP_DEADLINE, STOP_KILL_WAIT,
 };
 use fandhe_container_supervisor::start_client::{
     StartOptions, SupervisorLaunch, production_deadline, start_with_options,
@@ -52,16 +55,12 @@ use fandhe_container_supervisor::start_contract::StdinOption;
 
 /// 追跡する supervisor の子プロセスの上限。超えたら（回収しても空きが無ければ）新しい起動を拒否する（無制限の蓄積を防ぐ）。
 pub const MAX_TRACKED_SUPERVISORS: usize = 1024;
-/// SIGKILL を送った後に Stopped への遷移を待つ上限（REPAIR-5）。
-pub const STOP_KILL_WAIT: Duration = Duration::from_secs(5);
 /// force delete の stop 全体に持たせる予算（REPAIR-5・CRI-2）。
 ///
 /// `PLUGIN_FORCE_DELETE_DEADLINE`（47 秒）から、stop の前の状態の読み取り 1 回（`STATE_LOCK_TIMEOUT` 5 秒）と core の
 /// delete の最悪 20 秒（状態ロック 3 回 + exec 掃除 5 秒）を引いた値。stop を始めた時点からの相対値で、
 /// [`SupervisedLifecycle::stop_within`] が各段の admission に使う。
 pub const FORCE_DELETE_STOP_BUDGET: Duration = Duration::from_secs(22);
-/// 予算を使い切って stop の次の段を始められなかったときの固定文言。
-pub const MSG_STOP_BUDGET: &str = "container stop did not fit in the delete budget";
 /// 終了通知で起きた後、state.json の `Stopped` を読み直す間隔。supervisor は init の回収を通知してから
 /// `Stopped` を書くため、起床の直後は `Running` のままであり得る。
 pub const WAIT_SETTLE_INTERVAL: Duration = Duration::from_millis(5);
@@ -69,16 +68,12 @@ pub const WAIT_SETTLE_INTERVAL: Duration = Duration::from_millis(5);
 pub const WAIT_SETTLE_WINDOW: Duration = Duration::from_secs(2);
 /// `wait_exit` が取り消しを見る刻み（core の既定実装の `CANCEL_SLICE` と同じ）。
 const WAIT_CANCEL_SLICE: Duration = Duration::from_millis(10);
-/// Stopped への遷移を状態ストアで見る間隔。
-const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// 起動の結果の固定文言（記録と報告の不一致。値〔pid・パス〕は載せない。ERR-2）。
 pub const MSG_START_REPORT_MISMATCH: &str =
     "supervisor start report does not match the recorded state";
 /// 追跡数が上限のときの固定文言。
 pub const MSG_TOO_MANY_SUPERVISORS: &str = "too many supervisor processes are tracked";
-/// 猶予後の SIGKILL でも Stopped にならなかったときの固定文言。
-pub const MSG_STOP_DEADLINE: &str = "container did not stop within the deadline";
 
 /// supervisor の起動を行う口（本番は [`ProductionStarter`]。結合試験は偽の systemd-run・supervisor を指す [`FixedLaunchStarter`]）。
 ///
@@ -512,7 +507,10 @@ impl SupervisedLifecycle {
             }
         }
         let pid = result.map_err(TraitError::from)?;
-        let status = read_status(store, id)?;
+        let status = store
+            .get(&GetStateRequest::new(id.clone()))?
+            .status()
+            .clone();
         match (status.state(), status.pid()) {
             (ContainerState::Running, Some(p)) if p == pid => Ok(status),
             // 報告の直後に終了して Stopped が記録済み。呼び出し側（CRI）は終了済みとして扱う。
@@ -573,47 +571,14 @@ impl SupervisedLifecycle {
         budget: Option<Duration>,
     ) -> Result<ContainerStatus, TraitError> {
         self.reap();
-        let budget = StopBudget::start(budget);
-        let id = req.id();
-        let status = read_status_admitted(store, id, &budget)?;
-        match status.state() {
-            // 冪等: 停止済みには何も送らない。
-            ContainerState::Stopped => return Ok(status),
-            ContainerState::Running => {}
-            // 未起動（pid なし）の Created は止めるプロセスが無く、既に停止済みと同じである。記録は書き換えず
-            // 停止済みの状態を返す（削除は core が pid なしの Created を許す。CRI-2・CORE-2）。
-            ContainerState::Created if status.pid().is_none() => {
-                return Ok(ContainerStatus::stopped(id.clone(), None));
-            }
-            // pid つきの Created は生きているため Running と同じく停止する。
-            ContainerState::Created => {}
-            // Creating と、将来追加される状態は送らずに拒否する（fail-closed）。
-            _ => {
-                return Err(TraitError::new(
-                    ErrorCode::FailedPrecondition,
-                    "container is not running",
-                ));
-            }
-        }
-        let term = self.signalers.for_stop(store);
-        let first = KillRequest::new(id.clone(), req.signal());
-        // 送信の失敗後の読み直しで Stopped を観測済みなら、追加の読み取りをせずそれを返す。
-        if let Some(s) = send_or_observe_exit(store, recorder, &term, &first, &budget)? {
-            return Ok(s);
-        }
-        if let Some(s) = wait_stopped(store, id, req.grace(), &budget)? {
-            return Ok(s);
-        }
-        // 意図は最初のシグナルの段階で記録済みのため、SIGKILL は意図なしの signaler で送る。
-        let plain = self.signalers.plain(store);
-        let sigkill = KillRequest::new(id.clone(), Signal::SIGKILL);
-        if let Some(s) = send_or_observe_exit(store, recorder, &plain, &sigkill, &budget)? {
-            return Ok(s);
-        }
-        match wait_stopped(store, id, STOP_KILL_WAIT, &budget)? {
-            Some(s) => Ok(s),
-            None => Err(TraitError::new(ErrorCode::Timeout, MSG_STOP_DEADLINE)),
-        }
+        stop_within(
+            store,
+            recorder,
+            &self.signalers.for_stop(store),
+            &self.signalers.plain(store),
+            req,
+            budget,
+        )
     }
 }
 
@@ -640,39 +605,6 @@ fn sleep_sliced(dur: Duration, cancel: &dyn Fn() -> bool) -> Result<(), TraitErr
     }
 }
 
-/// `stop_within` の予算。stop を始めた時点からの期限を持ち、各段を「残り ≥ その段の最悪の所要」のときだけ許す。
-///
-/// `deadline` が `None` なら予算なし（常に許す）。
-struct StopBudget {
-    deadline: Option<Instant>,
-}
-
-/// 状態の読み取り 1 回の最悪の所要（`StateStore` の呼び出し 1 回 = `STATE_LOCK_TIMEOUT`）。
-const GET_NEED: Duration = STATE_LOCK_TIMEOUT;
-/// シグナル送信 1 段の最悪の所要: core の `kill` の中の `get`（`STATE_LOCK_TIMEOUT`）+ signaler の期限
-/// （`KillTimeout::DEFAULT` + `LAUNCHER_REPLY_GRACE`）。
-const KILL_NEED: Duration = STATE_LOCK_TIMEOUT
-    .saturating_add(KillTimeout::DEFAULT)
-    .saturating_add(LAUNCHER_REPLY_GRACE);
-
-impl StopBudget {
-    fn start(budget: Option<Duration>) -> Self {
-        Self {
-            deadline: budget.and_then(|b| Instant::now().checked_add(b)),
-        }
-    }
-
-    /// 残りが `need` 以上なら許す。足りなければ固定文言の `Timeout`。
-    fn admit(&self, need: Duration) -> Result<(), TraitError> {
-        match self.deadline {
-            Some(d) if d.saturating_duration_since(Instant::now()) < need => {
-                Err(TraitError::new(ErrorCode::Timeout, MSG_STOP_BUDGET))
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
 /// core の `StdinMode` を supervisor の `--stdin` の値へ写す（CRI-6・SUP-7）。
 ///
 /// cri は supervisor に依存しない（依存の向きは PLUG-1 のまま）ため、対応づけは plugin-cri が持つ。`StdinMode` は
@@ -687,83 +619,6 @@ fn stdin_option(mode: StdinMode) -> Result<Option<StdinOption>, TraitError> {
             ErrorCode::Unimplemented,
             "stdin mode is not supported",
         )),
-    }
-}
-
-fn read_status(store: &dyn StateStore, id: &ContainerId) -> Result<ContainerStatus, TraitError> {
-    store
-        .get(&GetStateRequest::new(id.clone()))
-        .map(|r| r.status().clone())
-}
-
-/// 予算の許す範囲で状態を 1 回読む（`StateStore` の呼び出し 1 回 = `STATE_LOCK_TIMEOUT` を数える）。
-fn read_status_admitted(
-    store: &dyn StateStore,
-    id: &ContainerId,
-    budget: &StopBudget,
-) -> Result<ContainerStatus, TraitError> {
-    budget.admit(GET_NEED)?;
-    read_status(store, id)
-}
-
-/// シグナルを 1 回送る。直前に終了していて core が `FAILED_PRECONDITION` を返したときは、記録を読み直し
-/// Stopped ならそれを成功として扱う（stop の競合）。それ以外の失敗はコードを保ったまま返す。
-///
-/// 送信の前に [`KILL_NEED`] を、失敗後の読み直しの前に [`GET_NEED`] を予算に照らす。読み直しを許されなければ
-/// 元の失敗をそのまま返す。
-/// 戻り値の `Some` は読み直しで観測済みの Stopped（呼び出し元は追加の読み取りなしでそれを返す）。
-fn send_or_observe_exit(
-    store: &dyn StateStore,
-    recorder: &OpRecorder,
-    signaler: &Arc<dyn ProcessSignaler>,
-    req: &KillRequest,
-    budget: &StopBudget,
-) -> Result<Option<ContainerStatus>, TraitError> {
-    budget.admit(KILL_NEED)?;
-    match kill(store, recorder, signaler, req, &KillTimeout::default()) {
-        Ok(_) => Ok(None),
-        Err(e) => {
-            let e = TraitError::from(e);
-            // 直前に終了した場合、core は FAILED_PRECONDITION を返し、本番の制御チャネルは supervisor が
-            // ソケットを閉じた後の接続・読み取りの失敗を UNAVAILABLE で返す。どちらも記録を読み直す（CRI-2）。
-            if matches!(
-                e.code(),
-                ErrorCode::FailedPrecondition | ErrorCode::Unavailable
-            ) && let Ok(s) = read_status_admitted(store, req.id(), budget)
-                && s.state() == ContainerState::Stopped
-            {
-                // 観測済みの Stopped を呼び出し元へ返し、追加の読み取りを省く。
-                return Ok(Some(s));
-            }
-            Err(e)
-        }
-    }
-}
-
-/// `within` まで状態ストアを見て、Stopped になれば状態を返す（`within` が 0 なら 1 回だけ見る。REPAIR-5）。
-///
-/// 期限つきのポーリングの最悪は `within + STATE_LOCK_TIMEOUT`（最後の読み取りが期限の直前に始まりうる）。
-/// 各読み取りは予算に照らして許されたときだけ出す。
-fn wait_stopped(
-    store: &dyn StateStore,
-    id: &ContainerId,
-    within: Duration,
-    budget: &StopBudget,
-) -> Result<Option<ContainerStatus>, TraitError> {
-    let deadline = Instant::now().checked_add(within);
-    loop {
-        let status = read_status_admitted(store, id, budget)?;
-        if status.state() == ContainerState::Stopped {
-            return Ok(Some(status));
-        }
-        let remaining = match deadline {
-            Some(d) => d.saturating_duration_since(Instant::now()),
-            None => within,
-        };
-        if remaining.is_zero() {
-            return Ok(None);
-        }
-        std::thread::sleep(remaining.min(STOP_POLL_INTERVAL));
     }
 }
 

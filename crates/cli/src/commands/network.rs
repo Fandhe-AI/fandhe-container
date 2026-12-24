@@ -8,8 +8,8 @@
 //!   は `net_failure` の doc、`rm` の参照コンテナの拒否（D10）は `refuse_if_referenced` の doc。
 //!
 //! 未実装・前提（REPAIR-3）:
-//! - `create --network <名前>` での定義の存在照合は `create_network::require_named_definition` が行う。rootful（bridge）
-//!   の `create` は subnet の pool 予約（D13）が決まるまで `UNIMPLEMENTED`。
+//! - `create --network <名前>` での定義の存在照合は `create_network::require_named_definition` が行う。rootful では
+//!   `network create` が `bridge` の定義を書くだけで、コンテナからの利用は未実装（#5839）。
 //! - 計測（REPAIR-4）: `net_recorder::CliNetRecorder` で定義ストアの操作を `network.store.*`、コマンド全体を `network_create` /
 //!   `network_rm` / `network_ls` の名前で記録し、`FANDHE_CONTAINER_OP_LOG` へ出す。
 
@@ -29,9 +29,7 @@ use fandhe_container_net::network_store::{
 
 use super::CliExit;
 use super::args::{GlobalArgs, NetworkArgs};
-use super::create_network::{
-    MSG_NOT_FOUND, MSG_ROOTFUL, PublishPrivilege, resolve_publish_privilege,
-};
+use super::create_network::{MSG_NOT_FOUND, PublishPrivilege, resolve_publish_privilege};
 use super::create_start::{OP_LOG_ENV, export_ops, open_store};
 use super::list_logs::{record_op, store_open_failure};
 use super::net_recorder::CliNetRecorder;
@@ -124,9 +122,10 @@ fn run_network_recorded(
 /// 判定順（副作用より前に拒否する。D1・D2）:
 /// 1. 名前の検証（予約名・文字種・長さ。3 OS 共通。状態ルートを作る前）
 /// 2. OS の判定（Linux 以外は `UNIMPLEMENTED`。状態ルートも作らない）
-/// 3. `create` のみ権限モデル。rootless は pasta の定義、rootful は subnet の pool 予約（D13・#3207 のオーナー判断待ち）
-///    が無いため `UNIMPLEMENTED`
-/// 4. 状態ルートを開き（`open_store`）、定義ストアを開いて操作する
+/// 3. `create` のみ権限モデル。rootless は pasta の定義、rootful は subnet を pool から取った bridge の定義を書く
+///    （D13。カーネル資源は作らない）
+/// 4. 状態ルートを開き（`open_store`）、定義ストアを開いて操作する。状態ルートは `start` が supervisor へ `--root` で渡し、
+///    plugin-net が `--state-root` で受けるものと同じ（ランチャー経由の rootful も、呼び出し元の uid で解決する）
 /// 5. `rm` のみ、全体の排他ロックを取り、そのロックの下で定義の存在確認（無ければ `NOT_FOUND`）
 ///    → 参照するコンテナの走査（`network_refs`）→ 定義ストアの `remove`。create は定義の照合から状態記録の作成まで
 ///    共有ロックを持つので、その間の rm は待たされ、期限で `TIMEOUT`（REPAIR-5）
@@ -152,21 +151,22 @@ fn run_network_recorded_with_timeout(
             if !cfg!(target_os = "linux") {
                 return unsupported_os();
             }
-            match resolve_privilege() {
-                Ok(PublishPrivilege::Rootless) => {}
-                Ok(PublishPrivilege::Rootful) => return unimplemented(MSG_ROOTFUL),
+            let rootful = match resolve_privilege() {
+                Ok(PublishPrivilege::Rootless) => false,
+                Ok(PublishPrivilege::Rootful) => true,
                 Ok(PublishPrivilege::Unavailable) => return unsupported_os(),
                 Err(e) => return CliExit::Error(CliError::new(e.code(), e.message())),
-            }
-            let def = match NetworkDefinition::pasta(name.as_str()) {
-                Ok(d) => d,
-                Err(e) => return net_failure(e.code(), Op::Create),
             };
             let (_, store) = match open_net_store(global, Op::Create, recorder, lock_timeout) {
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            match store.create(&def) {
+            let created = if rootful {
+                store.create_bridge(&name).map(|_| ())
+            } else {
+                NetworkDefinition::pasta(name.as_str()).and_then(|def| store.create(&def))
+            };
+            match created {
                 Ok(()) => CliExit::Success,
                 Err(e) => net_failure(e.code(), Op::Create),
             }
@@ -405,7 +405,6 @@ mod tests {
             MSG_PERMISSION,
             MSG_TIMEOUT,
             MSG_UNSUPPORTED_OS,
-            MSG_ROOTFUL,
             MSG_INTERNAL,
             MSG_CORRUPTED,
         ] {
@@ -1002,18 +1001,46 @@ mod tests {
             assert!(!base.0.join("state").exists());
         }
 
-        /// NET-6・D13: rootful / 判定不能の create は UNIMPLEMENTED で、状態ルートを作らない。解決の失敗は FAILED_PRECONDITION。
+        /// NET-6・D13（#5826）: rootful の create は bridge の定義を書き、ls に subnet が出る。読めない定義がある間は拒否する。
         #[test]
-        fn net6_network_create_rootful_is_unimplemented() {
+        fn net6_5826_network_create_rootful_reserves_subnet() {
+            let base = Base::new();
+            let g = base.global();
+            let create = |n: &str| {
+                let mut out = Vec::new();
+                let a = NetworkArgs::Create(n.into());
+                let exit = run_network_with(&g, &a, &mut out, || Ok(PublishPrivilege::Rootful));
+                assert!(out.is_empty());
+                exit
+            };
+            assert_eq!(create("n1").exit_code(), 0);
+            assert_eq!(create("n2").exit_code(), 0);
+            let (_, out) = run(&g, NetworkArgs::Ls);
+            assert_eq!(
+                out,
+                "NAME\tMODE\tSUBNET\nn1\tbridge\t10.89.0.0/24\nn2\tbridge\t10.89.1.0/24\n"
+            );
+            std::fs::write(base.0.join("state/@networks/n2/definition"), b"garbage")
+                .expect("corrupt");
+            let exit = create("n3");
+            assert_eq!(
+                stderr_of(&exit),
+                json("FAILED_PRECONDITION", MSG_STORE_PRECONDITION)
+            );
+            assert_eq!(exit.exit_code(), 5);
+            assert!(!base.0.join("state/@networks/n3").exists());
+        }
+
+        /// NET-6: 権限モデルを判定できない create は UNIMPLEMENTED、解決の失敗は FAILED_PRECONDITION。状態ルートを作らない。
+        #[test]
+        fn net6_network_create_without_privilege_model_is_rejected() {
             let base = Base::new();
             let g = base.global();
             let mut out = Vec::new();
             let a = NetworkArgs::Create("n1".into());
-            let exit = run_network_with(&g, &a, &mut out, || Ok(PublishPrivilege::Rootful));
-            assert_eq!(stderr_of(&exit), json("UNIMPLEMENTED", MSG_ROOTFUL));
-            assert_eq!(exit.exit_code(), 8);
             let exit = run_network_with(&g, &a, &mut out, || Ok(PublishPrivilege::Unavailable));
             assert_eq!(stderr_of(&exit), json("UNIMPLEMENTED", MSG_UNSUPPORTED_OS));
+            assert_eq!(exit.exit_code(), 8);
             let exit = run_network_with(&g, &a, &mut out, || {
                 Err(TraitError::new(
                     ErrorCode::FailedPrecondition,

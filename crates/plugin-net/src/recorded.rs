@@ -4,7 +4,7 @@
 //! `fandhe_container_net::network::recorded` を呼ぶ。プロセスが終わっても記録と資源は残り、別の plugin プロセスが切り離し・削除できる。
 //!
 //! - 前提（定義）: `NetworkDefinition` は呼び出し側が先に書く。無ければ `NOT_FOUND` を返し、本実装は定義も置き場も作らない。
-//!   本番で bridge の定義を書く経路（rootful の `network create`）は未実装（REPAIR-3・#5826）
+//!   本番では rootful の `network create` が書く（#5826）
 //! - 前提（netns の置き場）: `<state_root>/@netns`（[`netns_dir`]）。接続のときに無ければ `0700` で作る。shared なマウントの上では
 //!   net が netns の作成を `FAILED_PRECONDITION` で断るため、private にするのは起動側の責務（本実装はマウントを変えない。#5832）
 //! - 前提（権限）: `CAP_NET_ADMIN`（接続・切り離しは netns の作成と pin のため `CAP_SYS_ADMIN` も）は起動側が渡す。無ければ `PERMISSION_DENIED` を返す

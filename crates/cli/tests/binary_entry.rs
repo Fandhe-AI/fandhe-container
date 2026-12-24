@@ -5419,11 +5419,10 @@ mod pasta_flags {
 }
 
 /// NET-6・CLI-1・ERR-1（#3066）: 実バイナリで network create → ls → 重複 create → rm → ls を通す。
-/// 権限モデルは CLI の隣に特権ランチャーが無い rootless（uid 0 の実行は rootful 扱いで create が UNIMPLEMENTED）。
+/// 権限モデルは CLI の隣に特権ランチャーが無い rootless で、定義は pasta（uid 0 の実行は rootful 扱いで bridge）。
 #[cfg(target_os = "linux")]
 #[test]
 fn net6_network_create_ls_rm_flow_on_linux() {
-    use std::os::unix::fs::MetadataExt as _;
     let tmp = TmpDir::new("net6");
     let dir = isolated_cli_dir("net6");
     let cli = dir.join("fandhe-container");
@@ -5434,18 +5433,11 @@ fn net6_network_create_ls_rm_flow_on_linux() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "NAME\tMODE\tSUBNET\n");
 
-    let is_root = std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
-    if is_root {
-        let out = run_isolated(&cli, &["--root", root_s, "network", "create", "n1"]);
-        assert_failure(
-            &out,
-            8,
-            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNIMPLEMENTED\",\"message\":\"user-defined networks on rootful installations are not supported yet\"}\n",
-        );
-        let _ = std::fs::remove_dir_all(dir);
-        return;
-    }
-
+    let (n1, n2) = if is_root() {
+        ("bridge\t10.89.1.0/24", "bridge\t10.89.0.0/24")
+    } else {
+        ("pasta\t-", "pasta\t-")
+    };
     for n in ["n2", "n1"] {
         let out = run_isolated(&cli, &["--root", root_s, "network", "create", n]);
         assert_eq!(
@@ -5465,7 +5457,7 @@ fn net6_network_create_ls_rm_flow_on_linux() {
     let out = run_isolated(&cli, &["--root", root_s, "network", "ls"]);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "NAME\tMODE\tSUBNET\nn1\tpasta\t-\nn2\tpasta\t-\n"
+        format!("NAME\tMODE\tSUBNET\nn1\t{n1}\nn2\t{n2}\n")
     );
     let out = run_isolated(&cli, &["--root", root_s, "network", "rm", "n1"]);
     assert_eq!(out.status.code(), Some(0));
@@ -5478,8 +5470,163 @@ fn net6_network_create_ls_rm_flow_on_linux() {
     let out = run_isolated(&cli, &["--root", root_s, "network", "ls"]);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "NAME\tMODE\tSUBNET\nn2\tpasta\t-\n"
+        format!("NAME\tMODE\tSUBNET\nn2\t{n2}\n")
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 状態ルート `root` にあるネットワークを `network ls` で読み、ヘッダを除いた行を返す。
+#[cfg(target_os = "linux")]
+fn network_rows(cli: &std::path::Path, root: &str) -> Vec<String> {
+    let out = run_isolated(cli, &["--root", root, "network", "ls"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).expect("utf8");
+    text.lines().skip(1).map(str::to_owned).collect()
+}
+
+/// NET-6・CLI-1・ERR-1（#5826）: 隣に特権ランチャーがある rootful の実バイナリで、`network create` が pool の先頭の
+/// /24 を取り、`rm` の後に再利用し、満杯なら定義を書かずに `RESOURCE_EXHAUSTED` になる。
+#[cfg(target_os = "linux")]
+#[test]
+fn net6_5826_rootful_network_create_reserves_and_reuses_subnets() {
+    use fandhe_container_net::netlink_route::IpPrefix;
+    use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
+    let tmp = TmpDir::new("net6-5826");
+    let dir = isolated_cli_dir("net6-5826");
+    let cli = dir.join("fandhe-container");
+    install_fake_exe(&dir, "fandhe-container-launcher", "exit 1");
+    let root = tmp.0.join("state");
+    let root_s = root.to_str().expect("utf8");
+    let net = |args: &[&str]| run_isolated(&cli, &[&["--root", root_s, "network"], args].concat());
+
+    for n in ["n1", "n2", "n3"] {
+        assert_failure_free(&net(&["create", n]));
+    }
+    assert_failure(
+        &net(&["create", "n1"]),
+        4,
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"ALREADY_EXISTS\",\"message\":\"network already exists\"}\n",
+    );
+    assert_failure_free(&net(&["rm", "n2"]));
+    assert_failure_free(&net(&["create", "n4"]));
+    let rows = [
+        "n1\tbridge\t10.89.0.0/24",
+        "n3\tbridge\t10.89.2.0/24",
+        "n4\tbridge\t10.89.1.0/24",
+    ];
+    assert_eq!(network_rows(&cli, root_s), rows);
+
+    // pool 全体を覆う定義を 1 件置いて満杯にする（256 件を作る満杯は net の結合試験が見る）。
+    let all = IpPrefix::new(std::net::Ipv4Addr::new(10, 89, 0, 0).into(), 16).expect("prefix");
+    NetworkStore::open(&root)
+        .and_then(|s| s.create(&NetworkDefinition::bridge("wide", all)?))
+        .expect("wide");
+    assert_failure(
+        &net(&["create", "n5"]),
+        10,
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"RESOURCE_EXHAUSTED\",\"message\":\"network limit reached\"}\n",
+    );
+    assert!(!root.join("@networks/n5").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// NET-6・CLI-1（#5826）: rootful の実バイナリを同時に走らせても、subnet は重ならず先頭から隙間なく取られる。
+#[cfg(target_os = "linux")]
+#[test]
+fn net6_5826_rootful_concurrent_network_create_never_shares_a_subnet() {
+    let tmp = TmpDir::new("net6-5826c");
+    let dir = isolated_cli_dir("net6-5826c");
+    let cli = dir.join("fandhe-container");
+    install_fake_exe(&dir, "fandhe-container-launcher", "exit 1");
+    let root = tmp.0.join("state");
+    let root_s = root.to_str().expect("utf8");
+    // 状態ルートの初期化の競合は対象外なので、先に作っておく。
+    assert_eq!(network_rows(&cli, root_s), Vec::<String>::new());
+
+    thread::scope(|s| {
+        for i in 0..6 {
+            let cli = &cli;
+            s.spawn(move || {
+                let name = format!("n{i}");
+                assert_failure_free(&run_isolated(
+                    cli,
+                    &["--root", root_s, "network", "create", &name],
+                ));
+            });
+        }
+    });
+    let mut subnets: Vec<String> = network_rows(&cli, root_s)
+        .iter()
+        .filter_map(|r| r.split('\t').nth(2).map(str::to_owned))
+        .collect();
+    subnets.sort();
+    let want: Vec<String> = (0..6).map(|i| format!("10.89.{i}.0/24")).collect();
+    assert_eq!(subnets, want);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// NET-6・PLUG-1・SUP-14（#5826）: ランチャー経由の rootful で、`network create` が定義を書くストアと、`start` が
+/// ランチャーへ渡す `--root` を supervisor と同じ手順で開いた先のストアが同じになる。supervisor は、開いた
+/// `host_state_root()` を plugin-net へ `--state-root` で渡す（`net_plugin_rpc`）。
+#[cfg(target_os = "linux")]
+#[test]
+fn net6_plug1_5826_rootful_definition_is_in_the_state_root_passed_to_the_launcher() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::StateStore as _;
+    use fandhe_container_net::network::NetworkName;
+    use fandhe_container_net::network_store::NetworkStore;
+    if is_root() {
+        // uid 0 の `start` は恒久拒否（#4709）で、ランチャーを起動しない。既定の状態ルートもホストの /run になる。
+        return;
+    }
+    let tmp = TmpDir::new("net6-5826r");
+    let dir = isolated_cli_dir("net6-5826r");
+    let cli = dir.join("fandhe-container");
+    let _ = prepare_c1(&tmp, &cli);
+    let bundle = tmp.0.join("bundle");
+    let seen = dir.join("launcher.root");
+    install_fake_supervisor(&dir, "exit 1");
+    install_fake_exe(
+        &dir,
+        "fandhe-container-launcher",
+        &format!(
+            "printf '%s %s' \"$2\" \"$3\" > '{}'\nprintf 'FCSUP1 OK 4242\\n'; exec sleep 1",
+            seen.display()
+        ),
+    );
+    let scope = FakeScope::new(&dir, &tmp);
+    let link = tmp.0.join("link");
+    std::os::unix::fs::symlink(&tmp.0, &link).expect("symlink");
+    let linked = link.join("state2");
+    // 空は既定（`$XDG_RUNTIME_DIR/fandhe-container`）。
+    for prefix in [vec!["--root", linked.to_str().expect("utf8")], Vec::new()] {
+        let run = |args: &[&str]| {
+            let out = scope.run(&cli, &[&prefix[..], args].concat(), &[]);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                "",
+                "{prefix:?} {args:?}"
+            );
+            assert_failure_free(&out);
+        };
+        run(&["network", "create", "n1"]);
+        run(&["create", "--bundle", bundle.to_str().expect("utf8"), "c1"]);
+        run(&["start", "c1"]);
+        let argv = std::fs::read_to_string(&seen).expect("launcher.root");
+        let root = argv.strip_prefix("--root ").expect("--root");
+        let state = FileStateStore::open(StateRoot::from_override(root.into()).expect("root"))
+            .expect("open as the supervisor does");
+        let def = NetworkStore::open_existing(state.host_state_root().expect("host root"))
+            .expect("open store")
+            .expect("store exists")
+            .get(&NetworkName::new("n1").expect("name"))
+            .expect("definition");
+        assert_eq!(
+            def.encode(),
+            b"FCNET1\nname 2\nn1\nmode 6\nbridge\nsubnet 12\n10.89.0.0/24\n",
+            "{prefix:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -5499,13 +5646,7 @@ fn net6_net9_cli1_3529_network_rm_refused_while_referenced_then_succeeds() {
     use fandhe_container_supervisor::container_options::store::{
         self as options_store, GENERATION_ANNOTATION,
     };
-    use std::os::unix::fs::MetadataExt as _;
 
-    let is_root = std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
-    if is_root {
-        // root の実行は rootful 扱いで user-defined network の create が UNIMPLEMENTED（net6 の試験と同じ前提）。
-        return;
-    }
     let tmp = TmpDir::new("net6-3529");
     let dir = isolated_cli_dir("net6-3529");
     let cli = dir.join("fandhe-container");
@@ -5555,7 +5696,11 @@ fn net6_net9_cli1_3529_network_rm_refused_while_referenced_then_succeeds() {
     let out = run_isolated(&cli, &["--root", root_s, "network", "ls"]);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "NAME\tMODE\tSUBNET\nn1\tpasta\t-\n"
+        if is_root() {
+            "NAME\tMODE\tSUBNET\nn1\tbridge\t10.89.0.0/24\n"
+        } else {
+            "NAME\tMODE\tSUBNET\nn1\tpasta\t-\n"
+        }
     );
 
     // 参照するコンテナを消せば rm は成功する。
@@ -6590,7 +6735,7 @@ fn mac4_5437_vm_dir_is_kept_when_plugin_is_missing() {
 /// 応答しない FS は権限なしに作れないため、open を試験用の環境変数で戻らない処理に替える。状態ルートに何も
 /// 作られないことで、期限切れの後に監査や core の書き込みへ進まないことも確かめる（SEC-4）。
 ///
-/// 名前つきネットワークの作成と利用は、rootful（uid 0、または CLI の隣に特権ランチャーがある）ではストアを開く前に
+/// 名前つきネットワークの利用は、rootful（uid 0、または CLI の隣に特権ランチャーがある）ではストアを開く前に
 /// 拒否される。ランチャーの有無は CLI を隔離して揃え、uid 0 では拒否の行を照合する。飛ばすと、開く順が変わって
 /// 止まる経路になっても気づけないため。
 #[cfg(target_os = "linux")]
@@ -6654,16 +6799,12 @@ fn repair5_cli1_4785_stalled_store_open_times_out_in_every_command() {
     ];
     for (store, args) in cases {
         let (exit, line) = match *args {
-            ["network", "create", ..] if is_root() => (
-                8,
-                "\"UNIMPLEMENTED\",\"message\":\"user-defined networks on ",
-            ),
             ["--pasta-path", ..] if is_root() => {
                 (2, "\"INVALID_ARGUMENT\",\"message\":\"--pasta-path and ")
             }
             _ => (7, "\"TIMEOUT\",\"message\":\""),
         };
-        let opens_state = *store == "network" && args[0] == "network" && exit == 7;
+        let opens_state = *store == "network" && args[0] == "network";
         let full = [&["--root", root.to_str().expect("utf8")][..], args].concat();
         let out = run_exe_env(
             &cli,

@@ -34,7 +34,7 @@ use super::args::{CreateNetworkArgs, GlobalArgs};
 
 /// 結線されていない指定(`container:`)の固定拒否文言。
 const NOT_WIRED_MESSAGE: &str = "container: networks are not wired to the launch path yet";
-/// rootful のユーザー定義名の固定拒否文言(D13 の判断待ち。`network create` と共有)。
+/// rootful のユーザー定義名の固定拒否文言(D13 の判断待ち)。
 pub(super) const MSG_ROOTFUL: &str =
     "user-defined networks on rootful installations are not supported yet";
 /// ユーザー定義名の定義が無い(`network create` の `network not found` と同じ文言)。

@@ -3,8 +3,9 @@
 //! # 役割と呼び出し元
 //! stack の `up()` が、参照されるネットワークを名前の昇順に [`ProductionNetworkProvisioner::ensure`] で用意する
 //! （失敗は起動ゼロ）。実装は `network ls` / `network create` と **同じ関数**（`network::run_network_with`）を同じプロセス内で
-//! 呼ぶだけで、名前の検証（予約名 `none` / `host`・文字種・長さ）・権限モデルの判定（rootful は `UNIMPLEMENTED`）・定義ストアの
-//! 排他と期限（REPAIR-5）・op ログは既存の経路をそのまま使う。ロジックの複製は無い。
+//! 呼ぶだけで、名前の検証（予約名 `none` / `host`・文字種・長さ）・権限モデルの判定・定義ストアの排他と期限（REPAIR-5）・
+//! op ログは既存の経路をそのまま使う。ロジックの複製は無い。rootful だけは、`up` がコンテナを bridge へつなげない間、定義を
+//! 残さないよう作る前に `UNIMPLEMENTED` で断る（REPAIR-3・#5847）。
 //!
 //! # 契約
 //! - `external = true`: 存在の確認だけを行い、無ければ `NOT_FOUND`。作らない。
@@ -20,7 +21,7 @@ use fandhe_container_stack::cli::up::{
 
 use super::super::CliExit;
 use super::super::args::{GlobalArgs, NetworkArgs};
-use super::super::create_network::PublishPrivilege;
+use super::super::create_network::{MSG_ROOTFUL, PublishPrivilege};
 use super::super::network::run_network_with;
 
 /// 権限モデルの解決（本番は `create_network::resolve_publish_privilege`。試験は差し替える）。
@@ -73,7 +74,12 @@ impl ProductionNetworkProvisioner<'_> {
         let resolve = self.resolve;
         super::bundle::bounded_io(NETWORK_OP_TIMEOUT, move || {
             let mut buf = Vec::new();
-            let exit = run_network_with(&global, &args, &mut buf, resolve);
+            let exit = run_network_with(&global, &args, &mut buf, || match resolve() {
+                Ok(PublishPrivilege::Rootful) => {
+                    Err(TraitError::new(ErrorCode::Unimplemented, MSG_ROOTFUL))
+                }
+                other => other,
+            });
             Ok((exit, buf))
         })
         .map_err(|e| NetworkProvisionError::new(e.code_str(), msg))
@@ -229,5 +235,6 @@ mod tests {
         let mut p2 = ProductionNetworkProvisioner::new(&g2, rootful);
         let e = p2.ensure(&req("backend", false)).expect_err("rootful");
         assert_eq!(e.code(), "UNIMPLEMENTED");
+        assert_eq!(p2.list().expect("list"), []);
     }
 }

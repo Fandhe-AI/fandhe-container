@@ -44,7 +44,7 @@
 //!
 //! # 未実装（REPAIR-3）
 //! 残った `realized.intent` のカーネル照合（所有トークンでの昇格または巻き戻し）は後続で、それまでは
-//! `network::recorded` が次の操作を拒否する。subnet の pool 予約は D13（#3057）。
+//! `network::recorded` が次の操作を拒否する。
 //! `remove` は `definition`・`@lock` と空の既知ディレクトリ以外の項目があれば拒否するため、記録を誤って消さない。
 //! Linux 以外ではストアの全操作が `Unimplemented`（FCNET1 コーデックは 3 OS で動く）。
 

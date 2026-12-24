@@ -2331,6 +2331,8 @@ mod tests {
     ))]
     #[test]
     fn repair5_connect_unix_nonblocking_returns_wouldblock_when_backlog_is_full() {
+        use std::sync::mpsc::RecvTimeoutError;
+
         let dir = TempDir::new();
         let path = dir.0.join("s");
         let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
@@ -2351,9 +2353,13 @@ mod tests {
             }
             let _ = tx.send((queued, saw));
         });
-        let (queued, saw) = rx
-            .recv_timeout(limit * 2)
-            .expect("connect blocked on a full backlog");
+        let (queued, saw) = match rx.recv_timeout(limit * 2) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => panic!("connect blocked on a full backlog"),
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("the connecting thread panicked before sending its result")
+            }
+        };
         assert_eq!(saw, Some(io::ErrorKind::WouldBlock));
         assert!(
             queued > 0,

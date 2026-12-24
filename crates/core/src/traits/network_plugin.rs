@@ -29,8 +29,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
-use crate::oci_runtime::check_netns_path;
-
+use super::ns_path::check_netns_path;
 use super::types::{ContainerId, ErrorCode, TraitError};
 
 /// [`NetworkPlugin::unpublish_port`] の既定実装が返す固定文言（NET-3・PLUG-1）。

@@ -152,6 +152,13 @@ fn plug11_4725_root_only_rejects_files_owned_by_the_runner() {
             "{}",
             dir.display()
         );
+        // 対照: 同じ条件で所有者の範囲だけを広げると通る（拒否の要因は所有者だけ）。
+        assert_eq!(
+            check(TrustedOwners::RootOrEffectiveUser),
+            Ok(owner),
+            "{}",
+            dir.display()
+        );
     }
 }
 

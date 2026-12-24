@@ -18,6 +18,7 @@
 
 pub mod container_runtime;
 pub mod network_plugin;
+pub(crate) mod ns_path;
 pub mod state_store;
 pub mod types;
 pub mod volume_provider;

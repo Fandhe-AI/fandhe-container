@@ -3,7 +3,7 @@
 //! 公開（`publish_container_ports`・attach 時の公開）は NEWRULE を `NLM_F_ECHO` 付きで送り、echo 応答の
 //! ルールハンドルを [`PublishedPort`] に保持して返す。本モジュールはその [`PublishedPort`] を受けて、
 //! 専用 nft テーブルの DNAT ルール 2 本（`prerouting`・`output`）をハンドル指定で消し、受け口の予約を戻す。
-//! 呼び出し元は plugin-cri の `LinuxNetsetup::unpublish_port`（Linux）と試験。ネットワーク全体の解放
+//! 呼び出し元は plugin-net の `LinuxNetsetup::unpublish_port`（Linux）と試験。ネットワーク全体の解放
 //! （`delete_network`）はテーブルごと行い、本モジュールとは独立している。
 //!
 //! # 手順（`unpublish_ports_with`。OS 非依存。カーネル操作は呼び出し側が渡す）

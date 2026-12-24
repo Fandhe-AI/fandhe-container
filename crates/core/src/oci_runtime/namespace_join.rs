@@ -38,7 +38,6 @@ use crate::audit_log::PodNamespaceJoinOutcome;
 use crate::traits::{ErrorCode, TraitError};
 
 pub use pid_target::PinnedPidTarget;
-pub(crate) use pinned_net::check_lexical as check_netns_path;
 pub use pinned_net::{NetnsJoinTarget, PinnedNetnsJoin};
 pub use pod_shm::{PinnedPodShm, PodShmSource};
 

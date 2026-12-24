@@ -29,10 +29,11 @@ pub use container_runtime::{
     StartRequest, StateRequest, StdinMode, StopRequest, TerminationReason, WaitExitRequest,
 };
 pub use network_plugin::{
-    AttachRequest, AttachResponse, CreateNetnsRequest, CreateNetworkRequest, DeleteNetworkRequest,
-    DeleteNetworkResponse, DetachRequest, DetachResponse, IpCidr, MSG_UNPUBLISH_PORT_UNSUPPORTED,
-    NetnsName, NetnsStatus, NetworkName, NetworkPlugin, NetworkStatus, PortMapping, Protocol,
-    PublishPortRequest, UnpublishPortRequest, UnpublishPortResponse,
+    AttachRequest, AttachResponse, AttachedNetns, CreateNetnsRequest, CreateNetworkRequest,
+    DeleteNetworkRequest, DeleteNetworkResponse, DetachRequest, DetachResponse, IpCidr,
+    MSG_UNPUBLISH_PORT_UNSUPPORTED, NetnsName, NetnsStatus, NetworkName, NetworkPlugin,
+    NetworkStatus, PortMapping, Protocol, PublishPortRequest, UnpublishPortRequest,
+    UnpublishPortResponse,
 };
 pub use state_store::{
     ANNOTATION_MAX_KEY_BYTES, ANNOTATIONS_MAX_ENTRIES, ANNOTATIONS_MAX_TOTAL_BYTES, Annotations,

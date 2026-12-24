@@ -538,7 +538,7 @@ fn check_attach_hook_pairing(
 /// 〔init〕を検証、受理と拒否は層 `netns_join` で監査)、`LaunchSpec::pinned_netns` に載る。中間プロセス I は **user namespace を
 /// 作る前に** `exec::join_pinned_netns` で `setns(CLONE_NEWNET)` する(順序が逆だと init 所有の netns に対する `CAP_SYS_ADMIN` を
 /// 持てず `EPERM`)。分離の集合に `Net` は入れない。exec 直前の同期点(D8)は pin 時の素性との一致を期待する。
-/// pod の join との併用は拒否する。供給側(`NetworkPlugin::create_netns` の結果の配線)は #3074・#4724。
+/// pod の join との併用は拒否する。供給側(attach の応答の netns の配線)は #3074・#4724。
 #[cfg(target_os = "linux")]
 fn check_netns_join_pairing(
     privilege: IsolationPrivilege,

@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use fandhe_container_core::observability::{OpRecorder, OpStats};
-use fandhe_container_core::traits::{ErrorCode, TraitError};
+use fandhe_container_core::oci_runtime::NetnsJoinTarget;
+use fandhe_container_core::traits::{AttachedNetns, ErrorCode, NetnsName, TraitError};
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{EndpointId, NetworkName as NetName};
 use fandhe_container_plugin::frame_loop::{LoopExit, serve_typed_until};
 use fandhe_container_plugin::{
     JsonLinesPeerAuthObserver, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkRequest,
-    NetworkResponse, PluginError, PluginErrorCode, RuntimeId, UdsStream,
+    NetworkResponse, NetworkRpcNetnsPath, PluginError, PluginErrorCode, RuntimeId, UdsStream,
 };
 use fandhe_container_plugin_net::netsetup::{
     AttachFailure, AttachOutcome, CreateFailure, DeleteFailure, NetsetupBackend, NetsetupContainer,
@@ -236,6 +237,38 @@ fn repair3_4723_attach_and_detach_are_unimplemented() {
     assert!(stats[0].latency().is_some());
     assert_eq!(stats[0].latency(), stats[1].latency());
     server.close();
+}
+
+/// NET-1・SEC-1・#5822: attach の応答の netns のパスは DTO と core で同じ長さまで通り、DTO を通る `.`・`..` は core の型が、
+/// 置き場の直下でないパスは参加指定が拒否する。
+#[test]
+fn net1_5822_netns_path_bounds_match_core_and_core_rejects_the_rest() {
+    let root = "/run/fandhe/netns";
+    let to_core = |path: &str| {
+        let dto = NetworkRpcNetnsPath::new(path).map_err(|e| e.code().as_str())?;
+        let name = NetnsName::new("web-1").expect("name");
+        let netns = AttachedNetns::new(name, dto.as_str().into(), 4, 4_026_532_008)
+            .map_err(|_| "attached")?;
+        let (dev, ino) = netns.identity();
+        NetnsJoinTarget::new(root.into(), netns.path().into(), dev, ino).map_err(|_| "join")
+    };
+    let target = to_core("/run/fandhe/netns/web-1").expect("target");
+    assert_eq!(target.path().to_str(), Some("/run/fandhe/netns/web-1"));
+    assert_eq!(target.identity(), (4, 4_026_532_008));
+
+    let longest = format!("{root}/{}", "n".repeat(4096 - root.len() - 1));
+    assert_eq!(longest.len(), 4096);
+    assert_eq!(
+        to_core(&longest).expect("longest").path().as_os_str().len(),
+        4096
+    );
+    assert_eq!(to_core(&format!("{longest}n")), Err("INVALID_ARGUMENT"));
+    for path in ["/run/fandhe/netns/../web-1", "/run/fandhe/netns/./web-1"] {
+        assert_eq!(to_core(path), Err("attached"), "{path}");
+    }
+    for path in ["/run/fandhe/netns", "/run/fandhe/netns/a/b", "/etc/passwd"] {
+        assert_eq!(to_core(path), Err("join"), "{path}");
+    }
 }
 
 /// PLUG-1・REPAIR-2: 壊れたフレーム・上限超過・復号できない本体は、応答も netsetup の呼び出しもせずに切断する。

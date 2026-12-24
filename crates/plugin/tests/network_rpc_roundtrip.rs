@@ -3,8 +3,9 @@
 
 use fandhe_container_plugin::{
     ControlMessage, Frame, MessageId, NetworkAttachBody, NetworkAttachedBody, NetworkBody,
-    NetworkMemberBody, NetworkNameBody, NetworkRequest, NetworkResponse, NetworkRpcCidr,
-    NetworkRpcName, PROTOCOL_VERSION, PluginErrorCode, RuntimeId, decode_message, encode_message,
+    NetworkMemberBody, NetworkNameBody, NetworkNetnsBody, NetworkRequest, NetworkResponse,
+    NetworkRpcCidr, NetworkRpcName, NetworkRpcNetnsPath, PROTOCOL_VERSION, PluginErrorCode,
+    RuntimeId, decode_message, encode_message,
 };
 
 fn name() -> NetworkRpcName {
@@ -23,6 +24,15 @@ fn network() -> NetworkBody {
     NetworkBody {
         name: name(),
         subnet: cidr("10.89.1.0", 24),
+    }
+}
+
+fn netns(path: &str, dev: u64, ino: u64) -> NetworkNetnsBody {
+    NetworkNetnsBody {
+        name: NetworkRpcName::new("web-1").expect("name"),
+        path: NetworkRpcNetnsPath::new(path).expect("path"),
+        dev,
+        ino,
     }
 }
 
@@ -72,12 +82,13 @@ fn requests() -> Vec<(NetworkRequest, &'static str)> {
 
 /// 応答の全 variant と、エンベロープ込みのペイロード（id は 1）。
 fn responses() -> Vec<(NetworkResponse, &'static str)> {
-    let attached = |address, gateway| {
+    let attached = |address, gateway, netns| {
         NetworkResponse::Attached(NetworkAttachedBody {
             network: name(),
             container: container(),
             address,
             gateway,
+            netns,
         })
     };
     vec![
@@ -89,12 +100,13 @@ fn responses() -> Vec<(NetworkResponse, &'static str)> {
             attached(
                 cidr("10.89.1.2", 24),
                 Some("10.89.1.1".parse().expect("gateway")),
+                netns("/run/fandhe/netns/web-1", 4, 4_026_532_008),
             ),
-            r#"{"response":{"id":1,"body":{"attached":{"network":"app","container":"web-1","address":"10.89.1.2/24","gateway":"10.89.1.1"}}}}"#,
+            r#"{"response":{"id":1,"body":{"attached":{"network":"app","container":"web-1","address":"10.89.1.2/24","gateway":"10.89.1.1","netns":{"name":"web-1","path":"/run/fandhe/netns/web-1","dev":4,"ino":4026532008}}}}}"#,
         ),
         (
-            attached(cidr("fd00::2", 64), None),
-            r#"{"response":{"id":1,"body":{"attached":{"network":"app","container":"web-1","address":"fd00::2/64","gateway":null}}}}"#,
+            attached(cidr("fd00::2", 64), None, netns("/n", u64::MAX, 0)),
+            r#"{"response":{"id":1,"body":{"attached":{"network":"app","container":"web-1","address":"fd00::2/64","gateway":null,"netns":{"name":"web-1","path":"/n","dev":18446744073709551615,"ino":0}}}}}"#,
         ),
         (
             NetworkResponse::Detached(member()),
@@ -132,7 +144,7 @@ where
 }
 
 /// PLUG-1・NET-1: 要求と応答の全 variant が、フレームを通して具体的なペイロードと一致し、同じ値に戻る。
-/// attach のネットワーク名・コンテナ ID・アドレス・ゲートウェイも欠けない。フレームの版は 2 のまま。
+/// attach のネットワーク名・コンテナ ID・アドレス・ゲートウェイ・netns の同一性も欠けない（#5822）。フレームの版は 2 のまま。
 #[test]
 fn plug1_4721_all_variants_roundtrip_with_exact_payload() {
     assert_eq!(PROTOCOL_VERSION, 2);
@@ -186,15 +198,15 @@ fn sec1_4721_unknown_and_malformed_bodies_are_rejected() {
     }
     for bad in [
         r#"{"network_created":{"name":"app","subnet":"10.89.1.0/24","x":0}}"#,
-        r#"{"attached":{"network":"app","container":"web-1","address":"10.89.1.2/24","gateway":null,"x":0}}"#,
+        r#"{"attached":{"network":"app","container":"web-1","address":"10.89.1.2/24","gateway":null,"netns":{"name":"web-1","path":"/run/fandhe/netns/web-1","dev":4,"ino":4026532008},"x":0}}"#,
         r#"{"detached":{"network":"app","container":"web-1","x":0}}"#,
         r#"{"network_deleted":{"name":"app","x":0}}"#,
         r#"{"network_created":["app","10.89.1.0/24"]}"#,
-        r#"{"attached":["app","web-1","10.89.1.2/24",null]}"#,
+        r#"{"attached":["app","web-1","10.89.1.2/24",null,{"name":"web-1","path":"/n","dev":4,"ino":5}]}"#,
         r#"{"detached":["app","web-1"]}"#,
         r#"{"network_deleted":["app"]}"#,
-        r#"{"attached":{"network":"app","container":"web-1","address":"10.89.1.2/24"}}"#,
-        r#"{"attached":{"network":"app","container":"web-1","address":null,"gateway":null}}"#,
+        r#"{"attached":{"network":"app","container":"web-1","address":"10.89.1.2/24","netns":{"name":"web-1","path":"/run/fandhe/netns/web-1","dev":4,"ino":4026532008}}}"#,
+        r#"{"attached":{"network":"app","container":"web-1","address":null,"gateway":null,"netns":{"name":"web-1","path":"/run/fandhe/netns/web-1","dev":4,"ino":4026532008}}}"#,
         r#"{"netns_created":{"container":"web-1","name":"web-1"}}"#,
     ] {
         assert_response_rejected(bad);
@@ -232,7 +244,64 @@ fn repair2_4721_limits_accept_boundary_and_reject_over_through_wire() {
 
     for gateway in ["10.89.1.1/24", "gateway", &"1".repeat(4096)] {
         assert_response_rejected(&format!(
-            r#"{{"attached":{{"network":"n","container":"c","address":"10.89.1.2/24","gateway":"{gateway}"}}}}"#
+            r#"{{"attached":{{"network":"n","container":"c","address":"10.89.1.2/24","gateway":"{gateway}","netns":{{"name":"c","path":"/n","dev":4,"ino":5}}}}}}"#
         ));
     }
+}
+
+/// SEC-1・REPAIR-2・#5822: attach の応答の netns は、欄の省略・`null`・未知の欄・配列形・範囲外の数を拒否し、
+/// パスは 4096 バイトちょうどまでの絶対パスだけを受ける。
+#[test]
+fn sec1_5822_attached_netns_is_required_and_bounded() {
+    let body = |netns: &str| {
+        format!(
+            r#"{{"attached":{{"network":"app","container":"web-1","address":"10.89.1.2/24","gateway":null{netns}}}}}"#
+        )
+    };
+    let with_path = |path: &str| {
+        body(&format!(
+            r#","netns":{{"name":"web-1","path":"{path}","dev":4,"ino":5}}"#
+        ))
+    };
+    let longest = format!("/{}", "n".repeat(4095));
+    let wire = format!(
+        r#"{{"response":{{"id":1,"body":{}}}}}"#,
+        with_path(&longest)
+    );
+    assert_eq!(
+        decode_wire::<NetworkResponse>(&wire),
+        Ok(ControlMessage::Response {
+            id: MessageId::new(1),
+            body: NetworkResponse::Attached(NetworkAttachedBody {
+                network: name(),
+                container: container(),
+                address: cidr("10.89.1.2", 24),
+                gateway: None,
+                netns: netns(&longest, 4, 5),
+            }),
+        })
+    );
+    for path in [&format!("{longest}n"), "", "run/n/web-1", r"/run/n\u0000"] {
+        assert_response_rejected(&with_path(path));
+    }
+    for netns in [
+        "",
+        r#","netns":null"#,
+        r#","netns":["web-1","/n",4,5]"#,
+        r#","netns":{"name":"web-1","path":"/n","dev":4,"ino":5,"x":0}"#,
+        r#","netns":{"path":"/n","dev":4,"ino":5}"#,
+        r#","netns":{"name":"web-1","dev":4,"ino":5}"#,
+        r#","netns":{"name":"web-1","path":"/n","ino":5}"#,
+        r#","netns":{"name":"web-1","path":"/n","dev":4}"#,
+        r#","netns":{"name":"../n","path":"/n","dev":4,"ino":5}"#,
+        r#","netns":{"name":"web-1","path":"/n","dev":-1,"ino":5}"#,
+        r#","netns":{"name":"web-1","path":"/n","dev":4,"ino":18446744073709551616}"#,
+    ] {
+        assert_response_rejected(&body(netns));
+    }
+    let secret = NetworkRpcNetnsPath::new("secret/path").expect_err("relative");
+    assert_eq!(
+        secret.message(),
+        "netns path must be absolute without NUL and within the length limit"
+    );
 }

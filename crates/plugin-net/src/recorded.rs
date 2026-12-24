@@ -12,7 +12,8 @@
 //! - 回収できない場合: 所有を証明できない資源（bridge に別名を付ける前に止められたものを含む）、別の boot・network namespace の
 //!   意図記録、作成の失敗で残った請求書。どれも触れずに `FAILED_PRECONDITION` で止まる（手動回収。
 //!   `docs/setup/network-reclaim-recovery.md`）
-//! - 未実装（REPAIR-3）: create_netns・attach・publish_port・detach は `UNIMPLEMENTED`（#4724・#5822）
+//! - 未実装（REPAIR-3）: create_netns・attach・publish_port・detach は `UNIMPLEMENTED`。RPC の attach・detach は #4724 で足し、
+//!   attach は `NetworkPlugin` を通さず記録つきの経路を直接呼ぶ（`NetworkRequest::Attach` の doc）
 
 use std::path::PathBuf;
 use std::sync::Arc;

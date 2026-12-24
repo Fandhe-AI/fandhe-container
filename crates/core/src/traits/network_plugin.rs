@@ -27,6 +27,9 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+
+use crate::oci_runtime::check_netns_path;
 
 use super::types::{ContainerId, ErrorCode, TraitError};
 
@@ -306,7 +309,6 @@ impl TryFrom<String> for NetworkName {
 
 /// 検証済みの netns 識別子。
 ///
-/// netns の実体（パス・fd）は本トレイトの型に含めない（下記 [`NetnsStatus`] の doc）。
 /// この型は plugin が [`ContainerId`] から導出し応答する netns の「名前」のみを表し、
 /// [`NetworkName`] と同じ文字集合・長さ制約（空文字列不可・64 バイト以内・先頭が
 /// ASCII 英数字・2 文字目以降は `[A-Za-z0-9-]`）を共有する。
@@ -576,12 +578,8 @@ impl CreateNetnsRequest {
 /// 保持するのは対象コンテナの ID と、実装（plugin 側）が [`ContainerId`] から
 /// 導出して報告する検証済みの netns 名（[`NetnsName`]）のみである。netns の実体
 /// （パス・fd）の解決と、それに対する配下性・種別・TOCTOU の検証は本トレイトの型に
-/// 含めない。それらは untrusted な plugin 応答を受け取る境界機構
-/// （`fandhe-container-plugin`。PLUG-11・PLUG-12）と runtime 側の実装（TASK-114）の
-/// 責務であり、本 crate（core）のトレイト定義には実装を置かない（契約 4）。
-/// runtime が netns の fd をどう受け取るか（UDS 越しの fd 受け渡し等）は
-/// 人間のアーキテクチャレビュー（#19・TASK-4.h1）でシグネチャとあわせて決める
-/// （REPAIR-3: 実装済みを装わない）。
+/// 含めない。参加先の netns のパスと (dev, ino) は [`AttachResponse::netns`] で返す
+/// （docs/design/network-wiring.md D12）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct NetnsStatus {
@@ -657,6 +655,49 @@ impl AttachRequest {
     }
 }
 
+/// attach が作った netns の同一性（NET-1・SEC-1。docs/design/network-wiring.md D12）。
+///
+/// plugin の応答から作る untrusted な値。参加する側は `NetnsJoinTarget::new` に置き場と一緒に渡し、
+/// core が start で開いた fd と照合する（パスが置き場の直下・nsfs・(dev, ino) の一致・init の所有）。
+/// 別のコンテナの netns でないことは、呼び出し側が netns 名とパスの末尾を要求したコンテナ ID と比べて確かめる。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct AttachedNetns {
+    name: NetnsName,
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl AttachedNetns {
+    /// netns 名・pin のパス・netns（nsfs）の (dev, ino) から作る。
+    ///
+    /// パスが絶対でない・`.` か `..` か NUL を含む・4096 バイトを超えるときは [`ErrorCode::InvalidArgument`]
+    /// （文言にパスを含めない）。
+    pub fn new(name: NetnsName, path: PathBuf, dev: u64, ino: u64) -> Result<Self, TraitError> {
+        check_netns_path(&path)?;
+        Ok(Self {
+            name,
+            path,
+            identity: (dev, ino),
+        })
+    }
+
+    /// netns 名を返す。
+    pub fn name(&self) -> &NetnsName {
+        &self.name
+    }
+
+    /// pin のパスを返す。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// netns（nsfs）の (dev, ino) を返す。pin を置いたファイルの番号ではない。
+    pub fn identity(&self) -> (u64, u64) {
+        self.identity
+    }
+}
+
 /// [`NetworkPlugin::attach`] の応答。実際に割り当てられたアドレスとゲートウェイを返す。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -665,6 +706,7 @@ pub struct AttachResponse {
     container: ContainerId,
     address: IpCidr,
     gateway: Option<IpAddr>,
+    netns: Option<AttachedNetns>,
 }
 
 impl AttachResponse {
@@ -680,7 +722,22 @@ impl AttachResponse {
             container,
             address,
             gateway,
+            netns: None,
         }
+    }
+
+    /// attach の中で作った netns の同一性を載せる。
+    pub fn with_netns(mut self, netns: AttachedNetns) -> Self {
+        self.netns = Some(netns);
+        self
+    }
+
+    /// attach の中で作った netns の同一性を返す。
+    ///
+    /// `None` は、netns を [`NetworkPlugin::create_netns`] で先に作る経路（`NetsetupNetwork`）。
+    /// 値を載せる経路は未実装（REPAIR-3。plugin の RPC の受け口 #4724・呼び出し側 #3074）。
+    pub fn netns(&self) -> Option<&AttachedNetns> {
+        self.netns.as_ref()
     }
 
     /// 接続先ネットワーク名を返す。
@@ -1899,6 +1956,57 @@ mod tests {
         assert_eq!(status.container(), &container);
         assert_eq!(status.name(), &name);
         assert_eq!(status.clone(), NetnsStatus::new(container, name));
+    }
+
+    /// NET-1・SEC-1: attach の応答は netns の名前・パス・(dev, ino) を欠けずに運び、指定しなければ `None`。
+    #[test]
+    fn net1_5822_attach_response_carries_netns_identity() {
+        let response = || {
+            AttachResponse::new(
+                NetworkName::new("app").expect("valid"),
+                sample_container_id(),
+                IpCidr::new(IpAddr::from([10, 89, 1, 2]), 24).expect("valid"),
+                None,
+            )
+        };
+        assert_eq!(response().netns(), None);
+        let netns = AttachedNetns::new(
+            NetnsName::new("web-1").expect("valid"),
+            "/run/fandhe/netns/web-1".into(),
+            4,
+            4_026_532_008,
+        )
+        .expect("valid");
+        let attached = response().with_netns(netns);
+        let got = attached.netns().expect("netns");
+        assert_eq!(got.name().as_str(), "web-1");
+        assert_eq!(got.path(), Path::new("/run/fandhe/netns/web-1"));
+        assert_eq!(got.identity(), (4, 4_026_532_008));
+        assert_ne!(attached, response());
+    }
+
+    /// SEC-1: netns のパスは 4096 バイトちょうどまでの絶対パスで、`.`・`..`・NUL を拒否し、文言にパスを含めない。
+    #[test]
+    fn sec1_5822_attached_netns_rejects_malformed_paths() {
+        let build = |path: String| {
+            AttachedNetns::new(NetnsName::new("n").expect("valid"), path.into(), 1, 2)
+        };
+        assert!(build(format!("/{}", "a".repeat(4095))).is_ok());
+        for bad in [
+            String::new(),
+            "run/n/web".into(),
+            "/run/n/../web".into(),
+            "/run/./web".into(),
+            "/run/n/w\0b".into(),
+            format!("/{}", "a".repeat(4096)),
+        ] {
+            let err = build(bad.clone()).expect_err("must be rejected");
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{bad:?}");
+            assert_eq!(
+                err.message(),
+                "a netns join path must be absolute without .. components and within the length limit"
+            );
+        }
     }
 
     /// NET-1: `IpCidr::new` はアドレスファミリごとの prefix 上限を検証し、

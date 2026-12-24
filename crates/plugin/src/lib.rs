@@ -83,8 +83,8 @@ pub use lifecycle::{
 pub use message::{ControlMessage, MessageId, decode_message, encode_message};
 pub use network_rpc::{
     NETWORK_RPC_CIDR_MAX_BYTES, NETWORK_RPC_NAME_MAX_BYTES, NetworkAttachBody, NetworkAttachedBody,
-    NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkRequest, NetworkResponse,
-    NetworkRpcCidr, NetworkRpcName,
+    NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkNetnsBody, NetworkRequest,
+    NetworkResponse, NetworkRpcCidr, NetworkRpcName, NetworkRpcNetnsPath,
 };
 pub use rss::{RssSample, RssSource};
 pub use runtime_rpc::{

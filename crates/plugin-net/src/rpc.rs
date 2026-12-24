@@ -1,11 +1,10 @@
-//! ネットワーク plugin の RPC の受け口（PLUG-1・NET-1・#4723）。
+//! ネットワーク plugin の RPC の受け口（PLUG-1・NET-1・#4723・#4724）。
 //!
-//! `frame_loop::serve_typed_until` が復号した [`NetworkRequest`] を core の要求型へ写し、[`NetworkPlugin`] の実装
-//! を呼んで応答へ写す。実装へ渡す操作は create_network・delete_network、自分で応えるのは ping。
+//! `frame_loop::serve_typed_until` が復号した [`NetworkRequest`] を core の要求型へ写し、[`RpcNetwork`] の実装
+//! を呼んで応答へ写す。自分で応えるのは ping だけ。
 //!
-//! - 未実装（REPAIR-3）: attach・detach は実装を呼ばずに `UNIMPLEMENTED` を返す（#4724）
-//! - 実装を渡す側の前提: create の成功を返す前に所有情報を永続化する（本番の bin は `recorded` を渡す）。
-//!   本ハンドラは後始末をしないため、メモリだけに状態を持つ実装（`NetsetupNetwork` の単体）を渡すと、プロセスの終了で bridge・nft テーブルの所有情報を失う
+//! - 実装を渡す側の前提: create と attach の成功を返す前に所有情報を永続化する（本番の bin は `recorded` を渡す）。
+//!   本ハンドラは後始末をしないため、メモリだけに状態を持つ実装を渡すと、プロセスの終了で bridge・nft テーブル・veth・netns の所有情報を失う
 //! - 計測（REPAIR-4）: 復号できた全要求（ping と断った要求を含む）を、渡された [`OpRecorder`] に `net.rpc.<操作名>` で数える。
 //!   失敗は `net.rpc.<操作名>.<エラーのコード>` にも同じ所要時間で数える。名前は固定の語彙だけで、入力値を載せない
 //! - 期限（REPAIR-5）: 処理全体の期限は置かず、途中で打ち切らない（打ち切ると実装の巻き戻しが走らない）
@@ -15,21 +14,38 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::traits::{
-    CreateNetworkRequest, DeleteNetworkRequest, IpCidr, NetworkName, NetworkPlugin, TraitError,
+    AttachRequest, AttachResponse, ContainerId, CreateNetworkRequest, DeleteNetworkRequest,
+    DetachRequest, IpCidr, NetworkName, NetworkPlugin, TraitError,
 };
 use fandhe_container_plugin::frame_loop::TypedRequestHandler;
 use fandhe_container_plugin::{
-    NetworkBody, NetworkNameBody, NetworkRequest, NetworkResponse, NetworkRpcCidr, NetworkRpcName,
-    PluginError, PluginErrorCode,
+    NetworkAttachBody, NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkNameBody,
+    NetworkNetnsBody, NetworkRequest, NetworkResponse, NetworkRpcCidr, NetworkRpcName,
+    NetworkRpcNetnsPath, PluginError, PluginErrorCode, RuntimeId,
 };
 
-/// 要求を [`NetworkPlugin`] の実装へ渡すハンドラ。失敗は同じ ID の `Error` 応答になり、接続は続く。
+/// 受け口が呼ぶ操作。create・delete は [`NetworkPlugin`] のまま、コンテナの接続だけを別に持つ。
+///
+/// RPC の attach は netns の作成と接続を 1 操作で行い、netns が未作成なら `NOT_FOUND` とする
+/// [`NetworkPlugin::attach`] とは契約が違う。2 つを続けて呼ぶと、間で落ちたときに記録の無い pin が残る。
+pub trait RpcNetwork: NetworkPlugin {
+    /// netns を作って接続する。成功の応答には [`AttachResponse::netns`] を必ず載せる。
+    ///
+    /// 冪等ではない。接続の記録が残るコンテナには `AlreadyExists` を返し、やり直しは切り離してから行う。1 つのコンテナが
+    /// つなげるネットワークは 1 つで、別のネットワークにつながっているときも `AlreadyExists`（先にそちらから切り離す）。
+    fn attach_member(&self, req: &AttachRequest) -> Result<AttachResponse, TraitError>;
+
+    /// 切り離して netns を消す。接続していなければ（2 回目を含む）`NotFound`。
+    fn detach_member(&self, req: &DetachRequest) -> Result<(), TraitError>;
+}
+
+/// 要求を [`RpcNetwork`] の実装へ渡すハンドラ。失敗は同じ ID の `Error` 応答になり、接続は続く。
 pub struct NetworkRpcHandler<P> {
     plugin: P,
     recorder: Arc<OpRecorder>,
 }
 
-impl<P: NetworkPlugin> NetworkRpcHandler<P> {
+impl<P: RpcNetwork> NetworkRpcHandler<P> {
     /// 呼び出し先の実装と、要求ごとの結果・所要時間の記録先を渡して作る。
     pub fn new(plugin: P, recorder: Arc<OpRecorder>) -> Self {
         Self { plugin, recorder }
@@ -55,10 +71,28 @@ impl<P: NetworkPlugin> NetworkRpcHandler<P> {
                 self.plugin.delete_network(&req).map_err(rpc_error)?;
                 Ok(NetworkResponse::NetworkDeleted(NetworkNameBody { name }))
             }
-            NetworkRequest::Attach(_) | NetworkRequest::Detach(_) => Err(PluginError::new(
-                PluginErrorCode::Unimplemented,
-                "operation is not implemented",
-            )),
+            NetworkRequest::Attach(NetworkAttachBody {
+                network,
+                container,
+                address,
+            }) => {
+                let mut req = AttachRequest::new(core_name(&network)?, core_id(&container)?);
+                if let Some(address) = address {
+                    req = req.with_address(core_cidr(address)?);
+                }
+                let status = self.plugin.attach_member(&req).map_err(rpc_error)?;
+                attached_body(network, container, &status)
+                    .map(NetworkResponse::Attached)
+                    .ok_or_else(invalid_status)
+            }
+            NetworkRequest::Detach(NetworkMemberBody { network, container }) => {
+                let req = DetachRequest::new(core_name(&network)?, core_id(&container)?);
+                self.plugin.detach_member(&req).map_err(rpc_error)?;
+                Ok(NetworkResponse::Detached(NetworkMemberBody {
+                    network,
+                    container,
+                }))
+            }
             NetworkRequest::Ping => Ok(NetworkResponse::Pong),
         }
     }
@@ -83,7 +117,7 @@ fn record(recorder: &OpRecorder, name: String, outcome: OpOutcome, elapsed: Dura
     }
 }
 
-impl<P: NetworkPlugin> TypedRequestHandler for NetworkRpcHandler<P> {
+impl<P: RpcNetwork> TypedRequestHandler for NetworkRpcHandler<P> {
     type Request = NetworkRequest;
     type Response = NetworkResponse;
 
@@ -104,6 +138,33 @@ impl<P: NetworkPlugin> TypedRequestHandler for NetworkRpcHandler<P> {
 
 fn core_name(name: &NetworkRpcName) -> Result<NetworkName, PluginError> {
     NetworkName::new(name.as_str()).map_err(|_| invalid_request())
+}
+
+fn core_id(id: &RuntimeId) -> Result<ContainerId, PluginError> {
+    ContainerId::new(id.as_str()).map_err(|_| invalid_request())
+}
+
+/// attach の結果を応答へ写す。実装が netns を載せていないか、DTO の範囲を外れる値なら `None`。
+fn attached_body(
+    network: NetworkRpcName,
+    container: RuntimeId,
+    status: &AttachResponse,
+) -> Option<NetworkAttachedBody> {
+    let netns = status.netns()?;
+    let (dev, ino) = netns.identity();
+    Some(NetworkAttachedBody {
+        network,
+        container,
+        address: NetworkRpcCidr::new(status.address().addr(), status.address().prefix_len())
+            .ok()?,
+        gateway: status.gateway(),
+        netns: NetworkNetnsBody {
+            name: NetworkRpcName::new(netns.name().as_str()).ok()?,
+            path: NetworkRpcNetnsPath::new(netns.path().to_str()?).ok()?,
+            dev,
+            ino,
+        },
+    })
 }
 
 fn core_cidr(cidr: NetworkRpcCidr) -> Result<IpCidr, PluginError> {
@@ -135,8 +196,7 @@ mod tests {
     use super::*;
     use std::net::IpAddr;
 
-    use fandhe_container_core::traits::{ContainerId, ErrorCode};
-    use fandhe_container_plugin::RuntimeId;
+    use fandhe_container_core::traits::ErrorCode;
 
     /// NET-1・REPAIR-2: 名前とコンテナ ID の境界は DTO と core で一致し、DTO を通った名前は core へ写せる。
     #[test]

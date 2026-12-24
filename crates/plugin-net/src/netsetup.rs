@@ -149,7 +149,7 @@ pub(crate) fn to_net_name(name: &NetworkName) -> Result<NetName, TraitError> {
 }
 
 /// コンテナ ID を net のエンドポイント ID へ変換する（違反は `InvalidArgument`）。
-fn to_endpoint(container: &ContainerId) -> Result<EndpointId, TraitError> {
+pub(crate) fn to_endpoint(container: &ContainerId) -> Result<EndpointId, TraitError> {
     EndpointId::new(container.as_str()).map_err(|e| net_error_to_trait(&e))
 }
 
@@ -158,7 +158,7 @@ fn to_endpoint(container: &ContainerId) -> Result<EndpointId, TraitError> {
 /// net の pin 先は `<netns_dir>/<エンドポイント ID>`（`ContainerAttachSpec::netns_path`）で、返す名前をその
 /// ファイル名と一致させるため ID をそのまま使う（接頭辞・置換・切り詰めは対応を壊し衝突するため行わない）。
 /// `NetnsName` が受けない文字（`.`・`_`）を含む ID は `InvalidArgument`（fail-closed）。
-fn derive_netns_name(container: &ContainerId) -> Result<NetnsName, TraitError> {
+pub(crate) fn derive_netns_name(container: &ContainerId) -> Result<NetnsName, TraitError> {
     NetnsName::new(container.as_str())
 }
 

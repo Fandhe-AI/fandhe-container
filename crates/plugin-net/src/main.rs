@@ -7,7 +7,7 @@
 //! - socket のパスは `PLUGIN_SOCKET_ENV` だけから受ける。引数は `--state-root=<絶対パス>`（必須・1 つだけ・UTF-8）で、
 //!   どちらも既定値は無い。状態ルート自体の所有者・権限・symlink は検証しないので、起動側が保証する（`NetworkStore` が
 //!   検証するのは、その下の `@networks` から先）
-//! - create_network・delete_network は `recorded::RecordedNetwork` が処理する。attach・detach は `UNIMPLEMENTED`（REPAIR-3・#4724）
+//! - create_network・delete_network・attach・detach は `recorded::RecordedNetwork` が処理する
 //! - 終了の契機は相手の切断（EOF）。終了時に資源を解放しない（作成したネットワークは記録とともに残り、後の plugin の
 //!   プロセスが削除する。D13）。途中で止められたときの回収と、手動回収になる場合は `recorded` の doc
 //! - stderr（REPAIR-4・SEC-4）: 失敗は `level=error op=<op> outcome=error code=<CODE> elapsed_us=<整数> message="<固定文言>"` の行、

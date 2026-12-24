@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use fandhe_container_plugin::{
     ControlMessage, FRAME_HEADER_LEN, Frame, FrameHeader, JsonLinesPeerAuthObserver,
-    MAX_PAYLOAD_LEN, MessageId, NetworkAttachBody, NetworkBody, NetworkNameBody, NetworkRequest,
-    NetworkResponse, NetworkRpcCidr, NetworkRpcName, PROTOCOL_VERSION, PluginError,
+    MAX_PAYLOAD_LEN, MessageId, NetworkAttachBody, NetworkBody, NetworkMemberBody, NetworkNameBody,
+    NetworkRequest, NetworkResponse, NetworkRpcCidr, NetworkRpcName, PROTOCOL_VERSION, PluginError,
     PluginErrorCode, RpcTimeout, RuntimeId, UdsListener, UdsStream, decode_message, encode_message,
 };
 
@@ -112,11 +112,24 @@ pub fn delete(network: &str) -> NetworkRequest {
     })
 }
 
+/// コンテナ `c1` の接続。
 pub fn attach(network: &str) -> NetworkRequest {
+    attach_container(network, "c1")
+}
+
+pub fn attach_container(network: &str, container: &str) -> NetworkRequest {
     NetworkRequest::Attach(NetworkAttachBody {
         network: name(network),
-        container: RuntimeId::new("c1").expect("id"),
+        container: RuntimeId::new(container).expect("id"),
         address: None,
+    })
+}
+
+/// コンテナ `c1` の切り離し。
+pub fn detach(network: &str) -> NetworkRequest {
+    NetworkRequest::Detach(NetworkMemberBody {
+        network: name(network),
+        container: RuntimeId::new("c1").expect("id"),
     })
 }
 

@@ -22,7 +22,9 @@ use fandhe_container_plugin::{
     NetworkBody, NetworkNameBody, NetworkRequest, NetworkResponse, PLUGIN_SOCKET_ENV,
     PluginErrorCode, UdsStream,
 };
-use support::{Host, assert_disconnected, attach, call, cidr, create, delete, name};
+use support::{
+    Host, assert_disconnected, attach, attach_container, call, cidr, create, delete, detach, name,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-net");
 /// 製品の bridge の名前の接頭辞（`crates/net/src/network.rs` の `BRIDGE_PREFIX`）。
@@ -145,8 +147,8 @@ fn count(ops: &[(String, u64, u64)], op: &str) -> Option<(u64, u64)> {
     ops.iter().find(|o| o.0 == op).map(|o| (o.1, o.2))
 }
 
-/// PLUG-1・PLUG-12・NET-1・REPAIR-3: 同一 UID の起動側へつながって ping に応える。状態ルートの無い create・delete は、
-/// 何も作らずに `NOT_FOUND`、attach は `UNIMPLEMENTED`。切断で終了コード 0 になり、要求ごとの計測を出す（REPAIR-4）。
+/// PLUG-1・PLUG-12・NET-1・REPAIR-3: 同一 UID の起動側へつながって ping に応える。状態ルートの無い create・attach・
+/// detach・delete は、何も作らずに `NOT_FOUND`。netns 名にできない ID の attach は `INVALID_ARGUMENT`（#4724）。切断で終了コード 0 になり、要求ごとの計測を出す（REPAIR-4）。
 #[test]
 fn plug1_4723_bin_serves_requests_and_exits_0_on_close() {
     let before = bridges();
@@ -158,13 +160,17 @@ fn plug1_4723_bin_serves_requests_and_exits_0_on_close() {
         Ok(NetworkResponse::Pong)
     );
     assert_eq!(
-        call(&mut s, 2, attach("web")),
-        failure(
-            PluginErrorCode::Unimplemented,
-            "operation is not implemented"
-        )
+        call(&mut s, 2, attach_container("web", "a_b"))
+            .expect_err("id")
+            .0,
+        PluginErrorCode::InvalidArgument
     );
-    for (id, request) in [(3, create("web", "10.89.1.0", 24)), (4, delete("web"))] {
+    for (id, request) in [
+        (3, create("web", "10.89.1.0", 24)),
+        (4, attach("web")),
+        (5, detach("web")),
+        (6, delete("web")),
+    ] {
         assert_eq!(
             call(&mut s, id, request),
             failure(PluginErrorCode::NotFound, "network does not exist")
@@ -174,14 +180,17 @@ fn plug1_4723_bin_serves_requests_and_exits_0_on_close() {
     assert_eq!(bridges(), before);
     let ops = close(s, running);
     let expected = [
-        ("net.rpc.attach", 0, 1),
-        ("net.rpc.attach.UNIMPLEMENTED", 0, 1),
+        ("net.rpc.attach", 0, 2),
+        ("net.rpc.attach.INVALID_ARGUMENT", 0, 1),
+        ("net.rpc.attach.NOT_FOUND", 0, 1),
         ("net.rpc.create_network", 0, 1),
         ("net.rpc.create_network.NOT_FOUND", 0, 1),
         ("net.rpc.delete_network", 0, 1),
         ("net.rpc.delete_network.NOT_FOUND", 0, 1),
+        ("net.rpc.detach", 0, 1),
+        ("net.rpc.detach.NOT_FOUND", 0, 1),
         ("net.rpc.ping", 1, 0),
-        ("network.store.open", 2, 0),
+        ("network.store.open", 4, 0),
     ];
     assert_eq!(ops, expected.map(|(op, s, f)| (op.to_owned(), s, f)));
 }

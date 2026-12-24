@@ -239,7 +239,7 @@ pub enum NetworkRequest {
     ///
     /// - 前提: ネットワークは作成済み。netns は plugin が作る。netns 名にできないコンテナ ID（`.`・`_` を含む等）は、
     ///   何も作る前に `INVALID_ARGUMENT`
-    /// - 受け口の実装（REPAIR-3・未実装。#4724）: net の記録つき経路（netns の作成から確定の記録まで）を直接呼ぶ。
+    /// - 受け口の実装（plugin-net の `recorded`）: net の記録つき経路（netns の作成から確定の記録まで）を直接呼ぶ。
     ///   core の `create_netns` と `attach` を続けて呼ぶと、間で落ちたときに記録の無い pin が残る
     /// - 再送: 冪等ではない。記録が残っていれば `ALREADY_EXISTS`。戻し方は docs/design/network-wiring.md D12
     Attach(#[serde(deserialize_with = "map_only")] NetworkAttachBody),

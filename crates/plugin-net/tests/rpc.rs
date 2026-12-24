@@ -1,4 +1,4 @@
-//! 偽の netsetup を使った RPC の受け口の結合試験（NET-1・PLUG-1・PLUG-12・ERR-1・REPAIR-12・#4723）。
+//! 偽の netsetup を使った RPC の受け口の結合試験（NET-1・PLUG-1・PLUG-12・ERR-1・REPAIR-12・#4723・#4724）。
 //!
 //! 試験が起動側として bind し、別スレッドが本番で使う部品（`UdsStream::connect`・`serve_typed_until`・
 //! `NetworkRpcHandler`・`NetsetupNetwork`）で要求を処理する。待ちはすべて期限つき（REPAIR-5）。権限は要らない。
@@ -13,37 +13,51 @@ use std::time::Duration;
 
 use fandhe_container_core::observability::{OpRecorder, OpStats};
 use fandhe_container_core::oci_runtime::NetnsJoinTarget;
-use fandhe_container_core::traits::{AttachedNetns, ErrorCode, NetnsName, TraitError};
+use fandhe_container_core::traits::{
+    AttachRequest, AttachResponse, AttachedNetns, CreateNetnsRequest, CreateNetworkRequest,
+    DeleteNetworkRequest, DeleteNetworkResponse, DetachRequest, DetachResponse, ErrorCode,
+    NetnsName, NetnsStatus, NetworkPlugin, NetworkStatus, PortMapping, PublishPortRequest,
+    TraitError,
+};
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{EndpointId, NetworkName as NetName};
 use fandhe_container_plugin::frame_loop::{LoopExit, serve_typed_until};
 use fandhe_container_plugin::{
-    JsonLinesPeerAuthObserver, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkRequest,
-    NetworkResponse, NetworkRpcNetnsPath, PluginError, PluginErrorCode, RuntimeId, UdsStream,
+    JsonLinesPeerAuthObserver, NetworkAttachedBody, NetworkBody, NetworkMemberBody,
+    NetworkNameBody, NetworkNetnsBody, NetworkRequest, NetworkResponse, NetworkRpcNetnsPath,
+    PluginError, PluginErrorCode, RuntimeId, UdsStream,
 };
 use fandhe_container_plugin_net::netsetup::{
-    AttachFailure, AttachOutcome, CreateFailure, DeleteFailure, NetsetupBackend, NetsetupContainer,
-    NetsetupNetwork,
+    AttachFailure, AttachOutcome, CreateFailure, DeleteFailure, DetachFailure, NetsetupBackend,
+    NetsetupContainer, NetsetupNetwork,
 };
-use fandhe_container_plugin_net::rpc::NetworkRpcHandler;
-use support::{Host, assert_disconnected, attach, call, cidr, create, delete, name};
+use fandhe_container_plugin_net::rpc::{NetworkRpcHandler, RpcNetwork};
+use support::{
+    Host, assert_disconnected, attach, attach_container, call, cidr, create, delete, detach, name,
+};
 
 type Calls = Arc<Mutex<Vec<String>>>;
 
 /// 呼び出しを記録するだけの netsetup。名前が `denied` の作成だけ失敗する。
 struct Fake(Calls);
 
-struct NoContainer;
+impl Fake {
+    fn push(&self, call: String) {
+        self.0.lock().expect("lock").push(call);
+    }
+}
 
-impl NetsetupContainer for NoContainer {
+struct Container(EndpointId);
+
+impl NetsetupContainer for Container {
     fn endpoint_id(&self) -> &str {
-        ""
+        self.0.as_str()
     }
 }
 
 impl NetsetupBackend for Fake {
     type Network = String;
-    type Container = NoContainer;
+    type Container = Container;
     type FailedCreate = ();
     type FailedAttach = ();
 
@@ -53,7 +67,7 @@ impl NetsetupBackend for Fake {
         gateway: IpPrefix,
     ) -> Result<String, CreateFailure<()>> {
         let name = name.as_str();
-        self.0.lock().expect("lock").push(format!(
+        self.push(format!(
             "create {name} {}/{}",
             gateway.addr(),
             gateway.prefix_len()
@@ -70,22 +84,87 @@ impl NetsetupBackend for Fake {
 
     fn attach(
         &self,
-        _network: &mut String,
-        _endpoint: &EndpointId,
-    ) -> Result<AttachOutcome<NoContainer>, AttachFailure<()>> {
-        panic!("attach must not reach the backend");
+        network: &mut String,
+        endpoint: &EndpointId,
+    ) -> Result<AttachOutcome<Container>, AttachFailure<()>> {
+        self.push(format!("attach {network} {}", endpoint.as_str()));
+        Ok(AttachOutcome {
+            container: Container(endpoint.clone()),
+            address: IpPrefix::new("10.89.1.2".parse().expect("addr"), 24).expect("prefix"),
+        })
+    }
+
+    fn detach(
+        &self,
+        network: &mut String,
+        container: Container,
+    ) -> Result<(), DetachFailure<Container, ()>> {
+        self.push(format!("detach {network} {}", container.endpoint_id()));
+        Ok(())
     }
 
     fn delete_network(
         &self,
         network: &mut String,
-        _containers: Vec<NoContainer>,
-    ) -> Result<(), DeleteFailure<NoContainer>> {
-        self.0
-            .lock()
-            .expect("lock")
-            .push(format!("delete {network}"));
+        _containers: Vec<Container>,
+    ) -> Result<(), DeleteFailure<Container>> {
+        self.push(format!("delete {network}"));
         Ok(())
+    }
+}
+
+/// 記録つきの実装の代わり。接続は `NetsetupNetwork` の `create_netns` と `attach` を続けて呼んで作る。
+struct FakeNetwork(NetsetupNetwork<Fake>);
+
+impl NetworkPlugin for FakeNetwork {
+    fn create_network(&self, req: &CreateNetworkRequest) -> Result<NetworkStatus, TraitError> {
+        self.0.create_network(req)
+    }
+
+    fn create_netns(&self, _: &CreateNetnsRequest) -> Result<NetnsStatus, TraitError> {
+        panic!("the rpc must not call create_netns");
+    }
+
+    fn attach(&self, _: &AttachRequest) -> Result<AttachResponse, TraitError> {
+        panic!("the rpc must not call attach");
+    }
+
+    fn publish_port(&self, _: &PublishPortRequest) -> Result<PortMapping, TraitError> {
+        panic!("the rpc must not call publish_port");
+    }
+
+    fn detach(&self, _: &DetachRequest) -> Result<DetachResponse, TraitError> {
+        panic!("the rpc must not call detach");
+    }
+
+    fn delete_network(
+        &self,
+        req: &DeleteNetworkRequest,
+    ) -> Result<DeleteNetworkResponse, TraitError> {
+        self.0.delete_network(req)
+    }
+}
+
+impl RpcNetwork for FakeNetwork {
+    fn attach_member(&self, req: &AttachRequest) -> Result<AttachResponse, TraitError> {
+        if let Some(a) = req.address() {
+            let message = format!("address {}/{}", a.addr(), a.prefix_len());
+            return Err(TraitError::new(ErrorCode::Unimplemented, message));
+        }
+        let (network, id) = (req.network().clone(), req.container().clone());
+        self.0
+            .create_netns(&CreateNetnsRequest::new(network, id.clone()))?;
+        let response = self.0.attach(req)?;
+        if id.as_str() == "no-netns" {
+            return Ok(response);
+        }
+        let path = format!("/state/@netns/{}", id.as_str()).into();
+        let netns = AttachedNetns::new(NetnsName::new(id.as_str())?, path, 4, 4_026_532_008)?;
+        Ok(response.with_netns(netns))
+    }
+
+    fn detach_member(&self, req: &DetachRequest) -> Result<(), TraitError> {
+        self.0.detach(req).map(drop)
     }
 }
 
@@ -108,7 +187,8 @@ impl Server {
         let shared = recorder.clone();
         let (tx, exit) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut handler = NetworkRpcHandler::new(NetsetupNetwork::new(backend), shared);
+            let mut handler =
+                NetworkRpcHandler::new(FakeNetwork(NetsetupNetwork::new(backend)), shared);
             let result = UdsStream::connect(
                 &socket,
                 Duration::from_secs(5),
@@ -204,38 +284,94 @@ fn net1_4723_create_delete_roundtrip_with_fake_netsetup() {
     server.close();
 }
 
-/// REPAIR-3・REPAIR-4: attach・detach は既存のネットワークに対しても `UNIMPLEMENTED` で、netsetup を呼ばない。
-/// 断った要求も、操作とコードの両方に同じ所要時間で数える。
+/// NET-1・ERR-1・REPAIR-4・#4724: create → attach → detach → delete の往復。応答の全欄・呼び出しの順序・計測の件数を
+/// 具体値で照合する。二重の attach は `ALREADY_EXISTS`、二重の detach は `NOT_FOUND` で、どちらも netsetup を呼ばない。
 #[test]
-fn repair3_4723_attach_and_detach_are_unimplemented() {
+fn net1_4724_attach_detach_roundtrip_with_fake_netsetup() {
+    let mut server = Server::start();
+    let s = server.stream();
+    let code = |r: Result<NetworkResponse, (PluginErrorCode, String)>| r.expect_err("error").0;
+    // 未作成のネットワークでは、接続も切り離しも断る。
+    assert_eq!(code(call(s, 1, attach("web"))), PluginErrorCode::NotFound);
+    assert_eq!(code(call(s, 2, detach("web"))), PluginErrorCode::NotFound);
+    call(s, 3, create("web", "10.89.1.0", 24)).expect("create");
+    let attached = || {
+        Ok(NetworkResponse::Attached(NetworkAttachedBody {
+            network: name("web"),
+            container: RuntimeId::new("c1").expect("id"),
+            address: cidr("10.89.1.2", 24),
+            gateway: Some("10.89.1.1".parse().expect("addr")),
+            netns: NetworkNetnsBody {
+                name: name("c1"),
+                path: NetworkRpcNetnsPath::new("/state/@netns/c1").expect("path"),
+                dev: 4,
+                ino: 4_026_532_008,
+            },
+        }))
+    };
+    let detached = || {
+        Ok(NetworkResponse::Detached(NetworkMemberBody {
+            network: name("web"),
+            container: RuntimeId::new("c1").expect("id"),
+        }))
+    };
+    assert_eq!(call(s, 4, attach("web")), attached());
+    assert_eq!(
+        code(call(s, 5, attach("web"))),
+        PluginErrorCode::AlreadyExists
+    );
+    assert_eq!(call(s, 6, detach("web")), detached());
+    assert_eq!(code(call(s, 7, detach("web"))), PluginErrorCode::NotFound);
+    // 切り離した後は接続し直せる。
+    assert_eq!(call(s, 8, attach("web")), attached());
+    assert_eq!(call(s, 9, detach("web")), detached());
+    call(s, 10, delete("web")).expect("delete");
+    assert_eq!(
+        server.calls(),
+        [
+            "create web 10.89.1.1/24",
+            "attach web c1",
+            "detach web c1",
+            "attach web c1",
+            "detach web c1",
+            "delete web",
+        ]
+    );
+    let expected = [
+        ("net.rpc.attach", 2, 2),
+        ("net.rpc.attach.ALREADY_EXISTS", 0, 1),
+        ("net.rpc.attach.NOT_FOUND", 0, 1),
+        ("net.rpc.create_network", 1, 0),
+        ("net.rpc.delete_network", 1, 0),
+        ("net.rpc.detach", 2, 2),
+        ("net.rpc.detach.NOT_FOUND", 0, 2),
+    ];
+    assert_eq!(server.counts(), expected.map(|(n, s, f)| (n.into(), s, f)));
+    server.close();
+}
+
+/// NET-1・ERR-1・#4724: 固定アドレスは値を変えずに実装へ渡り、実装の失敗はコードと文言のまま返る。netns を載せない成功は
+/// `INTERNAL` にして、参加先の分からない接続を成功と見せない。
+#[test]
+fn net1_4724_attach_passes_the_address_and_rejects_a_missing_netns() {
     let mut server = Server::start();
     let s = server.stream();
     call(s, 1, create("web", "10.89.1.0", 24)).expect("create");
-    let detach = NetworkRequest::Detach(NetworkMemberBody {
-        network: name("web"),
-        container: RuntimeId::new("c1").expect("id"),
-    });
-    for (id, body) in [(2, attach("web")), (3, detach)] {
-        assert_eq!(
-            call(s, id, body),
-            Err((
-                PluginErrorCode::Unimplemented,
-                "operation is not implemented".into()
-            ))
-        );
+    let mut request = attach("web");
+    if let NetworkRequest::Attach(body) = &mut request {
+        body.address = Some(cidr("10.89.1.9", 24));
     }
-    assert_eq!(server.calls(), ["create web 10.89.1.1/24"]);
-    let expected = [
-        ("net.rpc.attach", 0, 1),
-        ("net.rpc.attach.UNIMPLEMENTED", 0, 1),
-        ("net.rpc.create_network", 1, 0),
-        ("net.rpc.detach", 0, 1),
-        ("net.rpc.detach.UNIMPLEMENTED", 0, 1),
-    ];
-    assert_eq!(server.counts(), expected.map(|(n, s, f)| (n.into(), s, f)));
-    let stats = server.recorder.snapshot();
-    assert!(stats[0].latency().is_some());
-    assert_eq!(stats[0].latency(), stats[1].latency());
+    assert_eq!(
+        call(s, 2, request),
+        Err((
+            PluginErrorCode::Unimplemented,
+            "address 10.89.1.9/24".into()
+        ))
+    );
+    assert_eq!(
+        call(s, 3, attach_container("web", "no-netns")),
+        Err((PluginErrorCode::Internal, "invalid network status".into()))
+    );
     server.close();
 }
 

@@ -775,6 +775,19 @@ pub fn launch_failed_line(
     )
 }
 
+/// コマンドが起動しなかった exec の 1 行（ExecSync・Exec・shim v2 の exec で共通。REPAIR-4・SUP-6・CRI-6）。
+///
+/// 載せるのは閉じた語彙の `&'static str` だけ。ほかの exec の行と同じく、ID・argv・パス・子の自由文は載せない（SEC-1）。
+pub fn not_started_line(step: Option<ExecChildStep>, code: ErrorCode) -> String {
+    let (stage, message) = step.map_or(("unknown", "the exec command did not start"), |s| {
+        (s.as_str(), s.message())
+    });
+    format!(
+        "{{\"event\":\"cri_exec_not_started\",\"stage\":\"{stage}\",\"code\":\"{}\",\"message\":\"{message}\"}}",
+        code.as_str()
+    )
+}
+
 /// 動いている読み手の数。終了時に上限つきで完了を待つ（REPAIR-5）。
 #[derive(Default)]
 pub struct DiagTracker {

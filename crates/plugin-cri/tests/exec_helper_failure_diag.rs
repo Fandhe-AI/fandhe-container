@@ -17,6 +17,9 @@
 //!   launcher の起動失敗の段 `started_result` の 1 行が出る（#5223）。
 //! - C: 不正な引数（予約済みの stdio ビット）の helper。段名 `helper_args`・errno `none`。
 //! - D: 記録の無いコンテナ ID。段名 `helper_state_get`・`NOT_FOUND`・errno `none`。
+//! - E: コマンドを起動できなかった exec を本番の launcher へ返す。終了コード 127 のまま、段 `open_entrypoint` の
+//!   `cri_exec_not_started` が 1 行出る。コマンド自身の 127 では 1 行も出ない。子の段の失敗は実コンテナが無いと
+//!   起こせないので、この場面だけ `Result` を送る相手を試験のスレッドが演じる。
 //!
 //! errno は OS の errno があるときだけ数値で、状態ストア等の失敗は core の `TraitError` が errno を持たないため `none` になる
 //! （残余。`docs/design/cri-streaming-server.md`）。`require_stdio_kinds`・mask の不一致の場面は kind 6 の成功（稼働中の
@@ -53,7 +56,9 @@ mod linux {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use fandhe_container_core::exec::{ExecCgroupName, ExecChildStep};
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::ErrorCode;
     use fandhe_container_core::traits::{
         ContainerId, ContainerStatus, CreateStateRequest, StateStore, UpdateStateRequest,
     };
@@ -67,10 +72,15 @@ mod linux {
         spawn_helper_command,
     };
     use fandhe_container_plugin_cri::telemetry::LineSink;
+    use fandhe_container_supervisor::stream_exec::channel::{
+        recv_stdio_handover, send_result, send_started,
+    };
     use fandhe_container_supervisor::stream_exec::helper::{
         StreamExecArgs, is_stream_exec_invocation, run_stream_exec_main, stream_exec_command,
     };
-    use fandhe_container_supervisor::stream_exec::wire::StdioMask;
+    use fandhe_container_supervisor::stream_exec::wire::{
+        ChildStatus, StdioMask, StreamExecOutcome,
+    };
 
     use super::exclusive_dir;
 
@@ -331,17 +341,20 @@ mod linux {
         }
     }
 
-    /// 場面 B: 存在しない pid のコンテナを本番の launcher で exec する（supervisor 不在）。
-    fn scene_b_dead_pid_via_launcher() -> Result<(), String> {
-        let dir = TempDir::new();
-        let root = state_root(&dir.0);
+    /// `SENTINEL_ID` の稼働中の記録を作り、`spawner` を結線した本番の launcher と、記録の起動インスタンスを返す。
+    fn launcher_with_record(
+        dir: &Path,
+        spawner: Arc<dyn HelperSpawner>,
+        sink: &LineSink,
+    ) -> Result<(SupervisorExecLauncher, Option<u64>), String> {
+        let root = state_root(dir);
         let store: Arc<dyn StateStore> = Arc::new(
             FileStateStore::open(
                 StateRoot::from_override(root.clone()).map_err(|e| format!("root: {e:?}"))?,
             )
             .map_err(|e| format!("open: {e:?}"))?,
         );
-        let bundle = dir.0.join("bundle");
+        let bundle = dir.join("bundle");
         std::fs::create_dir_all(bundle.join("rootfs")).map_err(|e| format!("bundle: {e}"))?;
         std::fs::write(bundle.join("config.json"), "{}").map_err(|e| format!("config: {e}"))?;
         let id = ContainerId::new(SENTINEL_ID).expect("id");
@@ -358,9 +371,16 @@ mod linux {
             ))
             .map_err(|e| format!("running: {e:?}"))?;
 
+        let launcher =
+            SupervisorExecLauncher::new(root, store, spawner).with_diagnostic_sink(sink.clone());
+        Ok((launcher, created.instance().map(|i| i.value())))
+    }
+
+    /// 場面 B: 存在しない pid のコンテナを本番の launcher で exec する（supervisor 不在）。
+    fn scene_b_dead_pid_via_launcher() -> Result<(), String> {
+        let dir = TempDir::new();
         let (sink, buf) = new_sink();
-        let launcher = SupervisorExecLauncher::new(root, Arc::clone(&store), Arc::new(SelfSpawner))
-            .with_diagnostic_sink(sink.clone());
+        let (launcher, instance) = launcher_with_record(&dir.0, Arc::new(SelfSpawner), &sink)?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -376,7 +396,7 @@ mod linux {
                     stdout: true,
                     stderr: true,
                     // 照合で先に拒否されると helper まで届かない（試験の意図が崩れる）ため、記録の値を渡す。
-                    instance: created.instance().map(|i| i.value()),
+                    instance,
                 }),
             )
             .await
@@ -423,6 +443,87 @@ mod linux {
         Ok(())
     }
 
+    /// `Started` の後に決まった `Result` を返す相手（helper のプロセスは回収の対象として置く `/bin/sleep`）。
+    struct OutcomeSpawner(StreamExecOutcome);
+
+    impl HelperSpawner for OutcomeSpawner {
+        fn spawn(&self, args: &StreamExecArgs) -> Result<SpawnedHelper, CriError> {
+            let (channel, helper_end) = UnixStream::pair().expect("pair");
+            let child = Command::new("/bin/sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("spawn sleep");
+            let (outcome, mask) = (self.0, args.stdio());
+            std::thread::spawn(move || {
+                let until = Instant::now() + CHILD_WAIT;
+                let _stdio = recv_stdio_handover(&helper_end, mask, until).expect("handover");
+                let cgroup = ExecCgroupName::new("exec-5875-0").expect("cgroup name");
+                send_started(&helper_end, &cgroup, until).expect("started");
+                send_result(&helper_end, &outcome, until).expect("result");
+            });
+            Ok(SpawnedHelper {
+                child,
+                channel,
+                diagnostics: None,
+            })
+        }
+
+        fn capabilities(&self) -> HelperCapabilities {
+            HelperCapabilities { tty: false }
+        }
+    }
+
+    /// 場面 E（REPAIR-4・SUP-6・#5875）: 段の行はコマンドを起動できなかった exec でだけ出て、終了コードは変わらない。
+    fn scene_e_not_started_via_launcher() -> Result<(), String> {
+        let not_started = StreamExecOutcome::NotStarted {
+            exit: ChildStatus::Exited(127),
+            step: Some(ExecChildStep::OpenEntrypoint),
+            code: ErrorCode::NotFound,
+        };
+        for (outcome, want) in [
+            (
+                not_started,
+                "{\"event\":\"cri_exec_not_started\",\"stage\":\"open_entrypoint\",\"code\":\"NOT_FOUND\",\"message\":\"the exec child could not open the entrypoint\"}\n",
+            ),
+            (StreamExecOutcome::Exited(127), ""),
+        ] {
+            let dir = TempDir::new();
+            let (sink, buf) = new_sink();
+            let (launcher, instance) =
+                launcher_with_record(&dir.0, Arc::new(OutcomeSpawner(outcome)), &sink)?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("runtime: {e}"))?;
+            let exit = rt
+                .block_on(async {
+                    tokio::time::timeout(LAUNCH_WAIT, async {
+                        let session = launcher
+                            .launch(ExecLaunch {
+                                container_id: SENTINEL_ID.to_string(),
+                                cmd: sentinel_argv(),
+                                tty: false,
+                                stdin: false,
+                                stdout: true,
+                                stderr: true,
+                                instance,
+                            })
+                            .await?;
+                        session.exit.await
+                    })
+                    .await
+                })
+                .map_err(|_| "scene E: exec timed out".to_string())?;
+            assert_eq!(exit.expect("exit code"), 127, "scene E: {outcome:?}");
+            sink.wait_idle(IDLE_WAIT);
+            let text = text_of(&buf);
+            assert_eq!(text, want, "scene E: {outcome:?}");
+            assert_no_secrets("scene E", &text);
+        }
+        Ok(())
+    }
+
     type Scene = fn() -> Result<(), String>;
 
     pub fn main() -> ExitCode {
@@ -433,11 +534,12 @@ mod linux {
             return run_stream_exec_main(args);
         }
         let mut failed = false;
-        let scenes: [(&str, Scene); 4] = [
+        let scenes: [(&str, Scene); 5] = [
             ("fd0_not_socket", scene_a_fd0_not_socket),
             ("dead_pid_via_launcher", scene_b_dead_pid_via_launcher),
             ("invalid_args", scene_c_invalid_args),
             ("missing_record", scene_d_missing_record),
+            ("not_started_via_launcher", scene_e_not_started_via_launcher),
         ];
         for (name, scene) in scenes {
             match std::panic::catch_unwind(scene) {

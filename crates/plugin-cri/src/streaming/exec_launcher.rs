@@ -431,8 +431,11 @@ struct Launched {
 const EXIT_OK: u8 = 0;
 const EXIT_ERR: u8 = 1;
 
-/// `Result` frame の値を終了コードへ写す（SIGNAL は 128 + 番号。`NotStarted` は子の終了状態。純関数）。
-pub fn map_outcome(outcome: StreamExecOutcome) -> Result<i32, CriError> {
+/// `Result` frame の値を終了コードへ写す（SIGNAL は 128 + 番号。`NotStarted` は子の終了状態）。
+///
+/// `NotStarted` のときだけ、失敗した段の 1 行を `emit` へ渡す（REPAIR-4・SUP-6）。コマンド自身が 125〜127 を返しても
+/// `Exited` なので渡さない。`emit` は待たずに戻ること（`Result` を待つスレッドの上で呼ぶ）。
+pub fn map_outcome(outcome: StreamExecOutcome, emit: &dyn Fn(String)) -> Result<i32, CriError> {
     let status = |s: ChildStatus| match s {
         ChildStatus::Exited(n) => i32::from(n),
         ChildStatus::Signaled(sig) => 128 + i32::from(sig.get()),
@@ -440,7 +443,10 @@ pub fn map_outcome(outcome: StreamExecOutcome) -> Result<i32, CriError> {
     match outcome {
         StreamExecOutcome::Exited(n) => Ok(i32::from(n)),
         StreamExecOutcome::Signaled(sig) => Ok(128 + i32::from(sig.get())),
-        StreamExecOutcome::NotStarted { exit, .. } => Ok(status(exit)),
+        StreamExecOutcome::NotStarted { exit, step, code } => {
+            emit(diagnostics::not_started_line(step, code));
+            Ok(status(exit))
+        }
         StreamExecOutcome::Failed(code) => Err(cri_error(code)),
     }
 }
@@ -533,6 +539,7 @@ fn watch_result(
     guard: Weak<HelperGuard>,
     mut exit_w: StdUnixStream,
     deadline: Instant,
+    diag_sink: &LineSink,
 ) {
     // `Spawned`（コマンドのホスト側 pid）は高々 1 回読み捨てて `Result` を待つ。CRI の Exec は pid を使わず、
     // `ExecSession` にも置き場が無い（pid が要るのは shim v2 の経路で、そちらは `task_exec` が記録する）。
@@ -545,7 +552,10 @@ fn watch_result(
                     StreamExecOutcome::Failed(c) => c,
                     _ => ErrorCode::Internal,
                 };
-                break (map_outcome(outcome), code);
+                let emit = |line| {
+                    let _ = diag_sink.submit(line);
+                };
+                break (map_outcome(outcome, &emit), code);
             }
             // 2 回目の `Spawned`・この経路が送らない `Signal` への `SignalAck`・`PtyMaster` はプロトコル違反。
             Ok(_) => {
@@ -633,7 +643,7 @@ pub struct SupervisorExecLauncher {
     store: Arc<dyn StateStore>,
     spawner: Arc<dyn HelperSpawner>,
     shared: Arc<Shared>,
-    /// helper の fd 2 の診断の転送先（既定は共有の stderr sink）。
+    /// helper の fd 2 の診断と、exec の失敗の行の送り先（既定は共有の stderr sink）。
     diag_sink: LineSink,
 }
 
@@ -856,8 +866,9 @@ impl SupervisorExecLauncher {
         *stage = LaunchStage::Watcher;
         let (exit_w, exit_r) =
             StdUnixStream::pair().map_err(|_| CriError::unavailable("exec stdio setup failed"))?;
+        let diag_sink = self.diag_sink.clone();
         let watcher = spawn_exec_watcher(move |(channel, guard, deadline)| {
-            watch_result(channel, guard, exit_w, deadline);
+            watch_result(channel, guard, exit_w, deadline, &diag_sink);
         })?;
 
         *stage = LaunchStage::Spawn;
@@ -946,7 +957,10 @@ impl SupervisorExecLauncher {
             Ok(HelperMessage::Started(_)) => {}
             Ok(HelperMessage::Result(outcome)) => {
                 *stage = LaunchStage::StartedResult;
-                return Err(match map_outcome(outcome) {
+                let emit = |line| {
+                    let _ = self.diag_sink.submit(line);
+                };
+                return Err(match map_outcome(outcome, &emit) {
                     Err(e) => e,
                     Ok(_) => CriError::internal("exec ended before it started"),
                 });

@@ -28,6 +28,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use super::ns_path::check_netns_path;
 use super::types::{ContainerId, ErrorCode, TraitError};
@@ -290,10 +291,10 @@ impl fmt::Display for NetworkName {
     }
 }
 
-impl TryFrom<&str> for NetworkName {
-    type Error = TraitError;
+impl FromStr for NetworkName {
+    type Err = TraitError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::new(value)
     }
 }
@@ -339,10 +340,10 @@ impl fmt::Display for NetnsName {
     }
 }
 
-impl TryFrom<&str> for NetnsName {
-    type Error = TraitError;
+impl FromStr for NetnsName {
+    type Err = TraitError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::new(value)
     }
 }
@@ -1886,16 +1887,16 @@ mod tests {
         }
     }
 
-    /// NET-1: `TryFrom<&str>` / `TryFrom<String>` が `new` と同じ検証結果を返す。
+    /// NET-1: `FromStr` / `TryFrom<String>` が `new` と同じ検証結果を返す。
     #[test]
     fn net1_network_name_try_from_matches_new() {
-        let name = NetworkName::try_from("front-end").expect("valid");
+        let name = "front-end".parse::<NetworkName>().expect("valid");
         assert_eq!(name.as_str(), "front-end");
 
         let name = NetworkName::try_from("front-end".to_string()).expect("valid");
         assert_eq!(name.as_str(), "front-end");
 
-        let err = NetworkName::try_from("-a").expect_err("must be rejected");
+        let err = "-a".parse::<NetworkName>().expect_err("must be rejected");
         assert_eq!(err.code().as_str(), "INVALID_ARGUMENT");
     }
 
@@ -1933,16 +1934,16 @@ mod tests {
         }
     }
 
-    /// CRI-7: `TryFrom<&str>` / `TryFrom<String>` が `NetnsName::new` と同じ検証結果を返す。
+    /// CRI-7: `FromStr` / `TryFrom<String>` が `NetnsName::new` と同じ検証結果を返す。
     #[test]
     fn cri7_netns_name_try_from_matches_new() {
-        let name = NetnsName::try_from("netns-a").expect("valid");
+        let name = "netns-a".parse::<NetnsName>().expect("valid");
         assert_eq!(name.as_str(), "netns-a");
 
         let name = NetnsName::try_from("netns-a".to_string()).expect("valid");
         assert_eq!(name.as_str(), "netns-a");
 
-        let err = NetnsName::try_from("-a").expect_err("must be rejected");
+        let err = "-a".parse::<NetnsName>().expect_err("must be rejected");
         assert_eq!(err.code().as_str(), "INVALID_ARGUMENT");
     }
 

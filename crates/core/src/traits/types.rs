@@ -8,6 +8,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::str::FromStr;
 
 /// コンテナ ID の許容文字数の上限（NAME_MAX 相当。多くの Linux ファイルシステムの
 /// ファイル名長上限に合わせ、状態ファイルのパス要素として安全な範囲に収める）。
@@ -66,10 +67,10 @@ impl fmt::Display for ContainerId {
     }
 }
 
-impl TryFrom<&str> for ContainerId {
-    type Error = TraitError;
+impl FromStr for ContainerId {
+    type Err = TraitError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::new(value)
     }
 }
@@ -524,13 +525,13 @@ mod tests {
         assert!(err.message.capacity() <= TRAIT_ERROR_MESSAGE_MAX_BYTES);
     }
 
-    /// CRI-7: `TryFrom<&str>` は `ContainerId::new` と同じ検証結果を返す。
+    /// CRI-7: `FromStr` は `ContainerId::new` と同じ検証結果を返す。
     #[test]
     fn cri7_container_id_try_from_str_matches_new() {
-        let id = ContainerId::try_from("abc").expect("valid id");
+        let id = "abc".parse::<ContainerId>().expect("valid id");
         assert_eq!(id.as_str(), "abc");
 
-        let err = ContainerId::try_from("a/b").expect_err("must be rejected");
+        let err = "a/b".parse::<ContainerId>().expect_err("must be rejected");
         assert_eq!(err.code().as_str(), "INVALID_ARGUMENT");
     }
 

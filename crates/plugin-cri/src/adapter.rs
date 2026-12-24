@@ -99,7 +99,7 @@ type ExtractResolver =
 /// 本番は `production_bundle_provider`（unix のみ）。`ImageService` は同じ UDS・同じ在庫でサーブし（`image_service`）、在庫は
 /// `production()`（unix）では永続の `PersistentImageStore`、注入と非 unix は `InMemoryImageStore`（プロセス内だけ）。
 /// 展開の所有者・特殊ビットは `extract_options_for` が start と同じ権限モデルの解決から選ぶ。参照の無い rootfs は `RemoveImage` の後と
-/// 起動時に回収する（`crate::rootfs_reclaim`。unix のみ）。未実装: blob の回収は #471 系、稼働中に外で消えた manifest の検知は #4264、取り消しの窓は #4178。pull・展開・回収の計装は oci 専用の
+/// 起動時に回収する（`crate::rootfs_reclaim`。unix のみ）。未実装: blob の回収は #471 系、取り消しの窓は #4178。pull・展開・回収の計装は oci 専用の
 /// `OpRecorder`（[`CriPluginBackends::oci_op_recorder`]）へ記録する（REPAIR-4）。[`UnimplementedBundleProvider`] は試験と非 unix 用に残す。
 /// 状態ルートは既定（`StateRoot::resolve(None)`）に固定し、外部入力から受けない。
 #[derive(Clone)]

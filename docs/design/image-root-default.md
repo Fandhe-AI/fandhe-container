@@ -63,8 +63,8 @@ core と CLI は WSL2 ゲストの中で動く（[windows-execution-layout.md](w
 ## 残余
 
 - 引数なしの `image prune` は、CRI が digest 指定で pull したタグなしのイメージも消しうる。その結果 plugin-cri の
-  `@cri-image-records.json` が古いまま残る。plugin-cri は起動時と次の記録の書き込みのときに、manifest の消えた記録を落とす
-  （[pull-inventory-wiring.md](pull-inventory-wiring.md)）。それまでの間の検知は #4264 で追う
+  `@cri-image-records.json` が古いまま残る。plugin-cri は起動時・次の書き込み・次の読み取りのときに、manifest の消えた記録を落とす
+  （[pull-inventory-wiring.md](pull-inventory-wiring.md)）
 - `/run` は tmpfs のため、既定のストアは再起動で消える（plugin-cri と同じ）
 - 相対パス `.cri/images` は core の `state_store::CRI_IMAGE_STORE_SUBDIR` の 1 か所で定義し、cli と plugin-cri が参照する
   （#4776）。値は core の単体試験と結合試験で固定する

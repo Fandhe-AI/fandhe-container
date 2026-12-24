@@ -89,6 +89,33 @@ CLI の `exec` コマンドが `run_command_with_pidfd` を呼ぶために必要
 - 予算は 2 秒（`PID_TARGET_OBTAIN_BUDGET`）。受け取った後は接続をすぐ閉じる。3.5 の作成通知（exec 子 cgroup の通知）は行わない
 - 対象の supervisor がいない・pidfd を得られないときは `Unavailable` で拒否する（記録から pid を開く縮退経路は作らない。SEC-1）。固定エラーの語彙は [pod-namespace-holder.md](pod-namespace-holder.md) の「実装（T1・#4819）」
 
+### 3.7 拒否理由の区別（`ControlReason` を足さない判断。#4649・SUP-6・SEC-1・REPAIR-4）
+
+**判断**: exec の拒否理由を区別する新しい `ControlReason` は足さない。今の理由コードと supervisor のログの固定語彙で見分ける。
+
+issue #4649 が例に挙げた 3 つの扱い:
+
+| 例 | 今の扱い |
+| -- | -------- |
+| 不正な pidfd | 渡す前の拒否は区別済み: pid の不一致は `PidMismatch`、終了済みは `ContainerExited`、起動ハンドルか複製が無ければ `NoHandle`（3.2）。渡した後の照合は受け手側の `identify_pid1_with_pidfd` が行い、制御チャネルの応答には現れない |
+| 期限切れ | 区別済み: kind 6・7 とも、期限を過ぎた要求は `Timeout`。期限 0 と上限超は、値域の違反として `Malformed` |
+| mask の不一致 | `ControlReason` の対象外: stdio の mask は plugin-cri と stream-exec helper の間のチャネルで照合し（`ChannelError::MaskMismatch`）、制御チャネルを通らない。helper の診断行は段 `helper_stdio_handover` と `code` を出す |
+
+`Malformed` には frame の形・値域の違反のほかに、意味の違う拒否が 2 つ混ざる。どちらも kind 7（作成通知）の名前の所有の照合（3.5 の 3）で、`control_request_rejected`（`reason` は `malformed`）の直前に出る固定語彙のログで見分ける。
+
+| 拒否 | ログの `event` |
+| ---- | -------------- |
+| 名前の pid が接続元の pid と違う | `exec_notify_peer_pid_mismatch` |
+| 生きている別のガードが同じ名前を通知済み | `exec_notify_duplicate_name` |
+
+根拠:
+
+- 受け手の動きが変わらない。CLI の exec と stream-exec helper は、kind 6・7 のどの拒否でも exec を中止する。plugin-cri は `code` を CRI のエラーへ写すだけで、理由では分岐しない
+- 正規のクライアントは、接続した本人の pid と連番で名前を作るので、2 つの拒否を起こさない。起こすのは pid namespace が違う呼び出し元か、同じ UID の別のプログラムで、原因を調べるのは supervisor のログを読む運用者になる
+- 足すと、旧クライアントの表示が悪くなる。未知の値は `ResponseFrame::decode_payload` が `Internal` に倒すため、exec を中止する点は同じでも、`code` が `INVALID_ARGUMENT` から `INTERNAL` に変わり、文言は「the supervisor failed to deliver the signal」になる
+
+見直す条件: 受け手がこの 2 つを区別して動きを変える必要が出たとき（例: 理由ごとに再試行や利用者への案内を変える）。そのときも `VERSION` は上げずに理由コードを足し、旧クライアントが `Internal` に倒す互換と、全理由の具体値を試験で固定する。
+
 ## 4. 信頼境界の評価
 
 - 渡す相手は、コンテナごとの 0700 のディレクトリの 0600 のソケットに、`SO_PEERCRED` の uid が supervisor の実効 uid と一致する接続だけ（サーバ側の既存の uid ゲートの後。クライアントも listen 側の uid を照合する）。

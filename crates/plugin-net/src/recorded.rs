@@ -1,7 +1,7 @@
 //! 記録つきの経路（D11）でネットワークを作成・削除する `NetworkPlugin` の実装（NET-1・PLUG-1・#4723）。Linux 限定。
 //!
-//! 状態をメモリに持たず、要求ごとに `<state_root>/@networks` を開いて `fandhe_container_net::network::recorded` を呼ぶ。
-//! プロセスが終わっても記録と資源は残り、別の plugin プロセスが削除できる。
+//! 呼び出し元は bin（`rpc::NetworkRpcHandler` 経由）。状態をメモリに持たず、要求ごとに `<state_root>/@networks` を開いて
+//! `fandhe_container_net::network::recorded` を呼ぶ。プロセスが終わっても記録と資源は残り、別の plugin プロセスが削除できる。
 //!
 //! - 前提（定義）: `NetworkDefinition` は呼び出し側が先に書く。無ければ `NOT_FOUND` を返し、本実装は定義も置き場も作らない。
 //!   本番で bridge の定義を書く経路（rootful の `network create`）は未実装（REPAIR-3・#5826）
@@ -12,8 +12,7 @@
 //! - 回収できない場合: 所有を証明できない資源（bridge に別名を付ける前に止められたものを含む）、別の boot・network namespace の
 //!   意図記録、作成の失敗で残った請求書。どれも触れずに `FAILED_PRECONDITION` で止まる（手動回収。
 //!   `docs/setup/network-reclaim-recovery.md`）
-//! - 未実装（REPAIR-3）: bin へのつなぎ込み（#4723 の残り）。create_netns・attach・publish_port・detach は
-//!   `UNIMPLEMENTED`（#4724・#5822）
+//! - 未実装（REPAIR-3）: create_netns・attach・publish_port・detach は `UNIMPLEMENTED`（#4724・#5822）
 
 use std::path::PathBuf;
 use std::sync::Arc;

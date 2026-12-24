@@ -1,12 +1,11 @@
 //! rootful の CLI 経路の `NetworkPlugin` 実装の置き場所（NET-1・PLUG-1・SUP-14。`docs/design/network-wiring.md` D13）。
 //!
-//! - 役割: bridge・veth・nftables を操作する netsetup を持ち、本 crate の bin と plugin-cri が共有する
+//! - 役割: bin が使う記録つきの実装（`recorded`。Linux 限定）と、plugin-cri と共有する [`netsetup`] を持つ
 //! - 境界: netlink・nftables の操作そのものは `fandhe-container-net`、参照カウントと起動の駆動は supervisor（#3074）が持つ
 //! - 依存の向き: plugin-cri → 本 crate の一方向。本 crate は plugin-cri・supervisor に依存しない
-//! - bin は受け口の骨組みまで。[`rpc`] で要求を受け、peer 認証の拒否を [`peer_audit`] でパスを除いて出す
-//! - `recorded`（Linux 限定）は、D11 の記録つき経路で作成・削除する実装。bin にはまだつないでいない
-//! - 未実装（REPAIR-3）: bin は [`netsetup`] を呼ばず、create・delete・attach・detach に `UNIMPLEMENTED` を返す。`recorded`
-//!   へのつなぎ込みは #4723 の残り、attach・detach の受け口は #4724、supervisor からの起動は #3074
+//! - bin は [`rpc`] で要求を受け、`recorded` で作成・削除し、peer 認証の拒否を [`peer_audit`] でパスを除いて出す
+//! - 未実装（REPAIR-3）: attach・detach の受け口（`UNIMPLEMENTED` を返す。#4724）、supervisor からの起動（#3074）、
+//!   本番で bridge の定義を書く経路（#5826）
 
 mod flock_release;
 

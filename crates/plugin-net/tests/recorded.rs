@@ -94,6 +94,7 @@ fn detach(plugin: &RecordedNetwork, name: &str, container: &str) -> Outcome {
     );
     plugin
         .detach_member(&request)
+        .map(drop)
         .map_err(|e| (e.code(), e.message().to_owned()))
 }
 

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::traits::{
     AttachRequest, AttachResponse, ContainerId, CreateNetworkRequest, DeleteNetworkRequest,
-    DetachRequest, IpCidr, NetworkName, NetworkPlugin, TraitError,
+    DetachRequest, DetachResponse, IpCidr, NetworkName, NetworkPlugin, TraitError,
 };
 use fandhe_container_plugin::frame_loop::TypedRequestHandler;
 use fandhe_container_plugin::{
@@ -36,7 +36,7 @@ pub trait RpcNetwork: NetworkPlugin {
     fn attach_member(&self, req: &AttachRequest) -> Result<AttachResponse, TraitError>;
 
     /// 切り離して netns を消す。接続していなければ（2 回目を含む）`NotFound`。
-    fn detach_member(&self, req: &DetachRequest) -> Result<(), TraitError>;
+    fn detach_member(&self, req: &DetachRequest) -> Result<DetachResponse, TraitError>;
 }
 
 /// 要求を [`RpcNetwork`] の実装へ渡すハンドラ。失敗は同じ ID の `Error` 応答になり、接続は続く。

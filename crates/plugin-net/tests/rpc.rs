@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use fandhe_container_core::observability::{OpRecorder, OpStats};
+use fandhe_container_core::observability::{LatencySummary, OpRecorder, OpStats};
 use fandhe_container_core::oci_runtime::NetnsJoinTarget;
 use fandhe_container_core::traits::{
     AttachRequest, AttachResponse, AttachedNetns, CreateNetnsRequest, CreateNetworkRequest,
@@ -163,8 +163,8 @@ impl RpcNetwork for FakeNetwork {
         Ok(response.with_netns(netns))
     }
 
-    fn detach_member(&self, req: &DetachRequest) -> Result<(), TraitError> {
-        self.0.detach(req).map(drop)
+    fn detach_member(&self, req: &DetachRequest) -> Result<DetachResponse, TraitError> {
+        self.0.detach(req)
     }
 }
 
@@ -218,6 +218,12 @@ impl Server {
     fn counts(&self) -> Vec<(String, u64, u64)> {
         let count = |s: &OpStats| (s.name().to_string(), s.success(), s.failure());
         self.recorder.snapshot().iter().map(count).collect()
+    }
+
+    /// 記録された操作ごとの所要時間。1 件も測っていない操作があれば失敗する。
+    fn latencies(&self) -> Vec<LatencySummary> {
+        let latency = |s: &OpStats| *s.latency().expect("latency");
+        self.recorder.snapshot().iter().map(latency).collect()
     }
 
     fn exit(&self) -> Result<LoopExit, PluginError> {
@@ -294,6 +300,12 @@ fn net1_4724_attach_detach_roundtrip_with_fake_netsetup() {
     // 未作成のネットワークでは、接続も切り離しも断る。
     assert_eq!(code(call(s, 1, attach("web"))), PluginErrorCode::NotFound);
     assert_eq!(code(call(s, 2, detach("web"))), PluginErrorCode::NotFound);
+    // 失敗 1 件は、操作の行とエラーコードの行に同じ所要時間で載る（attach・detach の順に 2 行ずつ）。
+    let latencies = server.latencies();
+    assert_eq!(latencies.len(), 4);
+    assert_eq!(latencies[0], latencies[1]);
+    assert_eq!(latencies[2], latencies[3]);
+    let s = server.stream();
     call(s, 3, create("web", "10.89.1.0", 24)).expect("create");
     let attached = || {
         Ok(NetworkResponse::Attached(NetworkAttachedBody {
@@ -347,10 +359,11 @@ fn net1_4724_attach_detach_roundtrip_with_fake_netsetup() {
         ("net.rpc.detach.NOT_FOUND", 0, 2),
     ];
     assert_eq!(server.counts(), expected.map(|(n, s, f)| (n.into(), s, f)));
+    assert_eq!(server.latencies().len(), expected.len());
     server.close();
 }
 
-/// NET-1・ERR-1・#4724: 固定アドレスは値を変えずに実装へ渡り、実装の失敗はコードと文言のまま返る。netns を載せない成功は
+/// NET-1・ERR-1・REPAIR-4・#4724: 固定アドレスは値を変えずに実装へ渡り、実装の失敗はコードと文言のまま返る。netns を載せない成功は
 /// `INTERNAL` にして、参加先の分からない接続を成功と見せない。
 #[test]
 fn net1_4724_attach_passes_the_address_and_rejects_a_missing_netns() {
@@ -368,10 +381,22 @@ fn net1_4724_attach_passes_the_address_and_rejects_a_missing_netns() {
             "address 10.89.1.9/24".into()
         ))
     );
+    let latencies = server.latencies();
+    assert_eq!(latencies.len(), 3);
+    assert_eq!(latencies[0], latencies[1]);
+    let s = server.stream();
     assert_eq!(
         call(s, 3, attach_container("web", "no-netns")),
         Err((PluginErrorCode::Internal, "invalid network status".into()))
     );
+    let expected = [
+        ("net.rpc.attach", 0, 2),
+        ("net.rpc.attach.INTERNAL", 0, 1),
+        ("net.rpc.attach.UNIMPLEMENTED", 0, 1),
+        ("net.rpc.create_network", 1, 0),
+    ];
+    assert_eq!(server.counts(), expected.map(|(n, s, f)| (n.into(), s, f)));
+    assert_eq!(server.latencies().len(), expected.len());
     server.close();
 }
 

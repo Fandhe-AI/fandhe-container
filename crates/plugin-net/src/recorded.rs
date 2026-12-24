@@ -247,7 +247,7 @@ impl RpcNetwork for RecordedNetwork {
         })
     }
 
-    fn detach_member(&self, req: &DetachRequest) -> Result<(), TraitError> {
+    fn detach_member(&self, req: &DetachRequest) -> Result<DetachResponse, TraitError> {
         let endpoint = to_endpoint(req.container())?;
         let member = MemberId::new(req.container().as_str()).map_err(store_error)?;
         self.with_locked(req.network(), |_, guard| {
@@ -263,7 +263,7 @@ impl RpcNetwork for RecordedNetwork {
                 &mut PortRegistry::new(),
                 NETSETUP_OPERATION_BUDGET,
             )
-            .map(drop)
+            .map(|_| DetachResponse::new())
             .map_err(|e| {
                 absent_or_recorded_error(guard, e, |e| {
                     with_leftover(net_error_to_trait(&e.error), e.report.leftover.len())

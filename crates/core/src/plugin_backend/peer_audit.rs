@@ -54,6 +54,9 @@ pub const PEER_AUDIT_OP_NAMES: &[&str] = &[RECORD_OP_NAME, DROPPED_OP_NAME];
 pub const PEER_AUDIT_UNDELIVERED_LINE: &str = r#"{"component":"core.plugin_backend","operation":"plugin_peer_audit","outcome":"undelivered"}"#;
 
 /// peer 認証の拒否の記録先（閉じた 2 値。`FileAuditSink` を直接渡せない形にする。モジュール doc）。
+///
+/// 複製は同じ中継を指す（往復ごとに observer を作る呼び出し側が使う）。
+#[derive(Clone)]
 pub enum PeerAuditTarget {
     /// 単一スレッドの時点で作った中継（Linux・macOS）。
     #[cfg(any(target_os = "linux", target_os = "macos"))]

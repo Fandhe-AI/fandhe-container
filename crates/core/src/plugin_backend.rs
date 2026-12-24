@@ -6,6 +6,7 @@
 //! - [`RuntimeRpcSession`]: [`MessageId`] をセッションごとに 1 から採番し、応答（untrusted）の id と
 //!   エンベロープの種別を検証する。違反したらセッションを閉じて（下位の往復の値を drop して子を
 //!   kill・回収させる）`DataLoss` を返し、以後は再利用しない（fail-closed）
+//!   ほかの RPC の型（ネットワーク plugin）は [`RuntimeRpcSession::call_with`] で同じ検証を通す
 //! - [`trait_error_from_plugin`]: `PluginErrorCode` → core の [`ErrorCode`] の対応表。plugin が返した
 //!   `message` は使わず固定文言にする
 //! - [`PluginContainerRuntime`]: `ContainerRuntime` の proxy。core の要求型と DTO を相互に変換し、
@@ -45,6 +46,9 @@ use fandhe_container_plugin::{
 
 use std::sync::Arc;
 use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::observability::{OpName, OpOutcome, OpRecorder};
 use crate::traits::{ErrorCode, TraitError};
@@ -137,6 +141,17 @@ impl<X> std::fmt::Debug for RuntimeRpcSession<X> {
     }
 }
 
+/// [`RuntimeRpcSession::call_with`] の失敗。plugin が要求を断ったのか、結果が分からないのかを分ける。
+///
+/// code だけでは分けられない（plugin も `Timeout` や `Internal` を返せる）ため、別の型で運ぶ。
+#[derive(Debug)]
+pub enum RpcCallError {
+    /// plugin が `Error` の応答を返した（code は plugin のもの、message は固定文言）。
+    Plugin(PluginError),
+    /// 検証に通った応答を得られなかった。plugin が要求を実行したかは分からない。
+    Exchange(PluginError),
+}
+
 fn session_error(code: PluginErrorCode, message: &'static str) -> PluginError {
     PluginError::new(code, message)
 }
@@ -223,25 +238,51 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
         request: RuntimeRequest,
         accept: impl FnOnce(RuntimeResponse) -> Option<T>,
     ) -> Result<T, PluginError> {
+        self.call_recorded(request, accept)
+            .map_err(|(_, error)| error)
+    }
+
+    /// 要求と応答の型を選べる [`Self::call`]（ネットワーク plugin の RPC 用。PLUG-1・NET-1）。
+    ///
+    /// - `accept`: 応答の本体の検査。`None` は復号の失敗と同じ違反（`DataLoss`。セッションを閉じる）
+    /// - エラー: 固定文言と code は [`Self::call`] と同じ。plugin の応答か往復の失敗かを [`RpcCallError`] で分ける
+    pub fn call_with<Req: Serialize, Resp: DeserializeOwned, T>(
+        &mut self,
+        request: Req,
+        accept: impl FnOnce(Resp) -> Option<T>,
+    ) -> Result<T, RpcCallError> {
+        self.call_recorded(request, accept)
+            .map_err(|(failure, error)| match failure {
+                CallFailure::PluginError => RpcCallError::Plugin(error),
+                _ => RpcCallError::Exchange(error),
+            })
+    }
+
+    /// 1 往復の成否と所要時間、失敗の内訳を記録する。
+    fn call_recorded<Req: Serialize, Resp: DeserializeOwned, T>(
+        &mut self,
+        request: Req,
+        accept: impl FnOnce(Resp) -> Option<T>,
+    ) -> Result<T, (CallFailure, PluginError)> {
         let recorder = Arc::clone(&self.recorder);
         // 操作名は固定の定数で検証は失敗しない。
         let result = match OpName::new(CALL_OP_NAME) {
             Ok(name) => recorder.record_op(&name, || self.call_unrecorded(request, accept)),
             Err(_) => self.call_unrecorded(request, accept),
         };
-        result.map_err(|(failure, error)| {
-            if let Ok(name) = OpName::new(failure.op_name()) {
-                let _ = recorder.record(&name, OpOutcome::Failure, Duration::ZERO);
-            }
-            error
-        })
+        if let Err((failure, _)) = &result
+            && let Ok(name) = OpName::new(failure.op_name())
+        {
+            let _ = recorder.record(&name, OpOutcome::Failure, Duration::ZERO);
+        }
+        result
     }
 
     /// [`Self::call`] の計測なしの本体。失敗は記録の内訳つきで返す。
-    fn call_unrecorded<T>(
+    fn call_unrecorded<Req: Serialize, Resp: DeserializeOwned, T>(
         &mut self,
-        request: RuntimeRequest,
-        accept: impl FnOnce(RuntimeResponse) -> Option<T>,
+        request: Req,
+        accept: impl FnOnce(Resp) -> Option<T>,
     ) -> Result<T, (CallFailure, PluginError)> {
         if self.exchange.is_none() {
             return Err((CallFailure::Closed, closed_error()));
@@ -272,7 +313,7 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
                 return Err((CallFailure::ExchangeFailed, exchange_failure(&e)));
             }
         };
-        match decode_message::<RuntimeResponse>(&response) {
+        match decode_message::<Resp>(&response) {
             Ok(ControlMessage::Response { id: got, body }) if got == id => {
                 if let Some(value) = accept(body) {
                     return Ok(value);

@@ -81,17 +81,19 @@ trait CapKernel {
     fn rebind_to_parent(&mut self) -> Result<(), ExecError>;
 }
 
-/// 参加後に呼び出しスレッドを揃える uid・gid（`process.user` の値。名前空間内から見た値。SUP-6・SEC-5・
-/// TASK-163 追補・#1462）。
+/// 参加後に呼び出しスレッドを揃える uid・gid（`process.user` か exec ごとの指定の値。名前空間内から見た値。SUP-6・SEC-5・
+/// TASK-163 追補・#1462・#2712）。値を作っただけでは写像と照合していない。
 ///
 /// rootless の exec（対象の user namespace へ参加した場合）が `Some` で渡す。launch は `process.user` が 0/0 なら
 /// `None`（`uid_map` の結果として既に名前空間内の uid 0・gid 0）、非 root なら `Some` で渡して同じ経路で切り替える
 /// （OCI-1・SEC-5。写像との整合は launcher が fork 前に検査する）。exec の非 root も `exec::reapply` の
 /// `exec_user_from_config` が対象 user namespace の写像と照合したうえで渡す（#2770）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ProcessIds {
-    pub(crate) uid: u32,
-    pub(crate) gid: u32,
+pub struct ProcessIds {
+    /// 名前空間内から見た uid。
+    pub uid: u32,
+    /// 名前空間内から見た gid。
+    pub gid: u32,
 }
 
 /// 正規化済みの補助グループの指定（並べ替えと重複除去が済み、件数が上限以内。OCI-1・SEC-5・CORE-6・#2667・

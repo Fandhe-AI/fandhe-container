@@ -14,7 +14,7 @@
 //! `list` は core の状態ストアを読んで stdout へタブ区切りで一覧を出し、`logs` は存在確認の後に supervisor の
 //! `logs::read_container_log_with` でコンテナログ（`<state_root>/@container-logs`）を古い順に stdout へ出す
 //! （`--follow` / `--tail` / `--stream` / `--escape` つき。TASK-79.3・#640・#1543・#2447。`list_logs` module）。
-//! `exec [-i|--interactive] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--timeout <秒>] <id> <path> [<arg>...]` は稼働中コンテナの中でコマンドを実行する（SUP-6・SEC-4・CLI-1・#2626。`exec` module）。
+//! `exec [-i|--interactive] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--user <UID>[:<GID>]] [--timeout <秒>] <id> <path> [<arg>...]` は稼働中コンテナの中でコマンドを実行する（SUP-6・SEC-4・CLI-1・#2626。`exec` module）。
 //! supervisor の制御チャネルから起動時 pidfd の複製を受け取り（`state.json` の pid からの縮退はしない）、`default_audit_sink` の sink を
 //! 渡して supervisor の `run_command_with_pidfd` を呼ぶ。拒否は `<状態ルート>/@audit.log` に 1 拒否 1 件で残り、sink を作れなければ exec しない。
 //! 終了コードはコマンド自身の値（`Signaled(s)` は `128 + s`。コマンドが起動できなかった場合は子の 125 / 126 / 127）で、基盤側の失敗だけが

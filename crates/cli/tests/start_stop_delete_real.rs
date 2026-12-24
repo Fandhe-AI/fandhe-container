@@ -244,13 +244,15 @@ mod linux {
 
     /// 稼働中のコンテナへの `exec` で、標準出力・標準エラー・終了コードがそのまま届き、標準入力は `-i` のときだけ
     /// 届くことを照合する（SUP-6・CLI-1・#2712）。cwd は既定が `process.cwd`（`/tmp`）で、`--cwd` が優先される（OCI-1）。
-    /// 不在の `--cwd` は 3、symlink は 2 で拒否し、コマンドは起動しない（ERR-2）。
+    /// 不在の `--cwd` は 3、symlink は 2、ID 写像の外の `--user` は 2 で拒否し、コマンドは起動しない（ERR-2・SEC-5）。写像の広さは
+    /// 環境で違うので、`--user` はどの写像にも無い `u32::MAX` で確かめる（受理した後の資格情報は `exec_subordinate_e2e` が照合する）。
     fn check_exec(cli: &Path, root_s: &str, id_s: &str) -> Result<(), String> {
         for (flag, want) in [
             (&[][..], "out[] cwd[/tmp]"),
             (&["-i"], "out[hello\n] cwd[/tmp]"),
             (&["--cwd", "/"], "out[] cwd[/]"),
             (&["--cwd", "/etc"], "out[] cwd[/etc]"),
+            (&["--user", "0:0"], "out[] cwd[/tmp]"),
         ] {
             let mut args = vec!["--root", root_s, "exec"];
             args.extend(flag);
@@ -264,27 +266,32 @@ mod linux {
                 ));
             }
         }
-        for (cwd, exit, code) in [
-            ("/missing", 3, "NOT_FOUND"),
-            (CWD_LINK, 2, "INVALID_ARGUMENT"),
+        let bad_cwd =
+            "working_dir: the working directory is missing, not a directory, or a symlink";
+        let bad_user = "validate: the requested exec user is not mapped in the container user namespace (SEC-5)";
+        for (option, value, exit, code, message) in [
+            ("--cwd", "/missing", 3, "NOT_FOUND", bad_cwd),
+            ("--cwd", CWD_LINK, 2, "INVALID_ARGUMENT", bad_cwd),
+            ("--user", "4294967295", 2, "INVALID_ARGUMENT", bad_user),
+            ("--user", "0:4294967295", 2, "INVALID_ARGUMENT", bad_user),
         ] {
             let args = [
                 "--root",
                 root_s,
                 "exec",
-                "--cwd",
-                cwd,
+                option,
+                value,
                 id_s,
                 "/probe",
                 "--container-exec-echo",
             ];
             let out = run_cli(cli, &args, START_TIMEOUT)?;
             let want = format!(
-                "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{code}\",\"message\":\"exec stage working_dir: the working directory is missing, not a directory, or a symlink\"}}\n"
+                "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{code}\",\"message\":\"exec stage {message}\"}}\n"
             );
             if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(exit), "", &want) {
                 return Err(format!(
-                    "exec --cwd {cwd}: want exit {exit} stderr {want:?}, got exit {:?} stdout {:?} stderr {:?}",
+                    "exec {option} {value}: want exit {exit} stderr {want:?}, got exit {:?} stdout {:?} stderr {:?}",
                     out.code, out.stdout, out.stderr
                 ));
             }
@@ -1002,7 +1009,7 @@ mod linux {
                 out.stdout
             ));
         }
-        // 5b. exec の標準入出力と cwd（OCI-1・SUP-6・CLI-1・#2712）
+        // 5b. exec の標準入出力・cwd・user（OCI-1・SUP-6・CLI-1・#2712）
         check_exec(&cli, &root_s, &id_s)?;
         let container_log = root.join("@container-logs").join(format!("{id_s}.log"));
         let supervisor_log = root.join("@supervisor-logs").join(format!("{id_s}.log"));

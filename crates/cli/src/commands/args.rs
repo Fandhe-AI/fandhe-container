@@ -4,7 +4,7 @@
 //! ファイルシステムにも環境にも触れず、値の意味検証（絶対パス・ID の文字種）は core の型
 //! （`ContainerId`・`CreateRequest`・`StateRoot`）に委ねる（検査の二重実装を避ける。SEC-1）。
 //! 構文は runc 互換: `fandhe-container [--root <dir>] create [--image-root <dir> --image <sha256:digest|name[:tag]> [--unpack|--rootfs-overlay]] --bundle <dir> <id>` / `... start [--audit-policy <best-effort|strict>] <id>` / `... stop [--signal <名前|番号>] <id>` / `... kill <id> [<signal>]` / `... inspect <id>` / `... state <id>` / `... delete [--force] [--image-root <dir>] <id>` / `... list` / `... logs [--follow] [--tail <N>] [--stream <stdout|stderr>] [--escape] <id>`。
-//! `exec`（SUP-6・#2626）は `... exec [-i|--interactive] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
+//! `exec`（SUP-6・#2626）は `... exec [-i|--interactive] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--user <UID>[:<GID>]] [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
 //! イメージ管理（#2221）は `image ls [--image-root <dir>]` / `image rm [--force] [--image-root <dir>] <ref>` / `image tag [--image-root <dir>] <source> <target>` / `image prune [--image-root <dir>]`（#2384）/ `system df [--image-root <dir>]` / `system state-root`（`--image-root` は任意の絶対パス。省略時の既定は `image_root` module）。
 //! ユーザー定義ネットワーク（#3066・NET-6）は `network create <name>` / `network rm <name>` / `network ls`（オプションなし）。
 //! プロジェクト起動（#4638・STACK-8）は `up --file <toml> --image-root <abs> [--project-name <n>] [--profile <p>]... [<service>...]`。
@@ -205,6 +205,8 @@ pub(super) struct ExecArgs {
     /// `--cwd <絶対パス>`（コンテナ内の作業ディレクトリ。省略時は `config.json` の `process.cwd`。検証は supervisor の
     /// `ExecRequest::with_cwd`）。
     pub(super) cwd: Option<PathBuf>,
+    /// `--user <UID>[:<GID>]`（数値だけ。省略時は `config.json` の `process.user`。検証は `exec` の `build_request`）。
+    pub(super) user: Option<String>,
     /// コンテナ内の実行ファイルの絶対パス、または `PATH` で探す名前（検証は supervisor の `ExecRequest::new`）。
     pub(super) path: String,
     /// `argv[0]` を除く引数（argv は `[path, args...]`）。
@@ -736,10 +738,10 @@ pub(super) fn parse_state(args: Vec<OsString>) -> Result<StateArgs, UsageError> 
     })
 }
 
-/// `exec [-i|--interactive] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--timeout <秒>] [--] <id> <path> [<arg>...]` を解析する（SUP-6・CLI-1・#2626）。
+/// `exec [-i|--interactive] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--user <UID>[:<GID>]] [--timeout <秒>] [--] <id> <path> [<arg>...]` を解析する（SUP-6・CLI-1・#2626）。
 ///
 /// オプションは `<id>` より前だけで受ける（`<id>` の後ろはすべてコマンドの引数で、`-l` のようなオプション風の語も
-/// そのまま渡す。docker exec と同じ）。`--env` は何回でも、`--timeout` と `--cwd` は 1 回まで。`--env` の値は `EnvVar::parse` で検証する
+/// そのまま渡す。docker exec と同じ）。`--env` は何回でも、`--timeout`・`--cwd`・`--user` は 1 回まで。`--env` の値は `EnvVar::parse` で検証する
 /// （値なしの `KEY` によるホスト環境の継承・NUL・空のキーは使い方エラー）。`--env-file` は [`MAX_CREATE_ENV_FILES`] 件まで
 /// パスを集めるだけで、ここでは読まない。`--timeout` は `1..=EXEC_MAX_TIMEOUT_SECS` の
 /// 10 進整数。`<path>` は必須（空でないこと以外の検証は supervisor の `ExecRequest::new`）。
@@ -749,11 +751,18 @@ pub(super) fn parse_exec(args: Vec<OsString>) -> Result<ExecArgs, UsageError> {
     let mut timeout: Option<Duration> = None;
     let mut interactive = false;
     let mut cwd: Option<PathBuf> = None;
+    let mut user: Option<String> = None;
     let mut it = args.into_iter();
     let id = loop {
         let a = it.next().ok_or(UsageError)?;
         if a == "--" {
             break it.next().ok_or(UsageError)?;
+        } else if a == "--user" {
+            let value = it.next().ok_or(UsageError)?;
+            let value = value.into_string().map_err(|_| UsageError)?;
+            if user.replace(value).is_some() {
+                return Err(UsageError);
+            }
         } else if a == "--cwd" {
             let value = it.next().ok_or(UsageError)?;
             if cwd.replace(PathBuf::from(value)).is_some() {
@@ -816,6 +825,7 @@ pub(super) fn parse_exec(args: Vec<OsString>) -> Result<ExecArgs, UsageError> {
         timeout: timeout.unwrap_or(Duration::from_secs(EXEC_DEFAULT_TIMEOUT_SECS)),
         interactive,
         cwd,
+        user,
         path,
         args: rest,
     })
@@ -2504,6 +2514,13 @@ mod tests {
         assert_eq!(a.cwd, None);
         assert_eq!(a.args, vec!["--cwd", "/srv"]);
 
+        // `--user`（#2712）。省略時は `None`（`0:0` で埋めると `process.user` を上書きしてしまう）。
+        let a = parse_exec(v(&["--user", "1000:2000", "c1", "/bin/true"])).expect("ok");
+        assert_eq!(a.user.as_deref(), Some("1000:2000"));
+        let a = parse_exec(v(&["c1", "/bin/true", "--user", "0"])).expect("ok");
+        assert_eq!(a.user, None);
+        assert_eq!(a.args, vec!["--user", "0"]);
+
         // `--` の後ろは `<id>` から始まる位置引数（`-` で始まる ID も `--` なら受ける。ID の文字種は core が検証する）。
         let a = parse_exec(v(&["--", "-x", "/bin/true"])).expect("ok");
         assert_eq!((a.id.as_str(), a.path.as_str()), ("-x", "/bin/true"));
@@ -2532,9 +2549,18 @@ mod tests {
             v(&["-it", "c1", "/bin/true"]),
             v(&["--cwd"]),
             v(&["--cwd", "/a", "--cwd", "/a", "c1", "/bin/true"]),
+            v(&["--user"]),
+            v(&["--user", "0", "--user", "0", "c1", "/bin/true"]),
             v(&["--"]),
         ] {
             assert_eq!(parse_exec(bad.clone()), Err(UsageError), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = OsString::from_vec(vec![b'0', 0xff]);
+            let args = vec!["--user".into(), bad, "c1".into(), "/bin/true".into()];
+            assert_eq!(parse_exec(args), Err(UsageError));
         }
         // `--env-file` は上限の件数まで受け、1 件超えると使い方エラー（#4639）。
         let files = |n: usize| {

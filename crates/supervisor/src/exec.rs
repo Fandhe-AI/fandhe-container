@@ -79,9 +79,8 @@
 //!   前に gid → uid を `process.user` の値へ揃えて読み戻す（rootless の exec。同じ user namespace では uid / gid を
 //!   変更しない。launch は `uid_map` の結果として既に root）。`process.user` の非 root と `additionalGids` は
 //!   対象の写像と照合して受け（core の `exec_user_from_config`。写像の外は `InvalidArgument`。#2770）、指定した
-//!   補助グループを持たせた場合は結果が `applied`。`process.user` の非 root と `additionalGids` は
-//!   対象の写像と照合して受け（core の `exec_user_from_config`。写像の外は `InvalidArgument`。#2770）、指定した
-//!   補助グループを持たせた場合は結果が `applied`
+//!   補助グループを持たせた場合は結果が `applied`。[`ExecRequest::with_user`] の指定は `process.user` より優先し、
+//!   同じ照合を通る（`additionalGids` は引き継がない。#2712）
 //! - **`execve` 前の失敗とコマンドの終了を区別する**（REPAIR-3・TASK-163 追補・#1460）: [`ExecOutcome`] の `exit` は
 //!   core の `ExecExit` で、`Command`（コマンドが起動して終了した）と `SetupFailed`（コマンドは起動していない。
 //!   子が `execve` より前の手順か `execve` 自体で失敗した）を分ける。子の終了コード 125 / 126 / 127 は実行された
@@ -241,8 +240,8 @@
 //! - コマンドの標準入出力の受け渡し。stdin・stdout・stderr の個別指定は実装済み（[`ExecStdio`]。#3757・SUP-6・CRI-6）で、
 //!   healthcheck の出力取得は stdout / stderr を結合した 1 本の fd へ付け替える形（[`run_command_with_pidfd_output`]。#2441）。
 //!   指定のない番号は `/dev/null`。pty（tty=true）は [`ExecLaunchIo::pty`] で対応（#4416。worker が再適用の後にコンテナの devpts から割り当て、親は応答者の刻みで master を非ブロッキングに受ける）。CLI の exec は pipe で渡す（端末は未対応）。cwd は `config.json` の `process.cwd` で、[`ExecRequest::with_cwd`] で上書きできる（CLI は `--cwd`。#2712）。ユーザーは `config.json` の
-//!   `process.user`（非 root と `additionalGids` を含む）を対象の写像と照合して受ける（#2770）。exec 要求ごとの
-//!   ユーザーの上書き（CLI の `--user`・CRI の Exec。#2712・#680）は未対応
+//!   `process.user`（非 root と `additionalGids` を含む）を対象の写像と照合して受け（#2770）、[`ExecRequest::with_user`] で
+//!   数値の uid・gid に上書きできる（CLI は `--user`。#2712）。名前での指定（#5864）と、CRI の Exec からの上書き（#680）は未対応
 //! - **コマンドの SIGSYS 終了の補助記録**（SEC-4・ESC-06・REPAIR-5・#2236）: コマンドが SIGSYS で終了した
 //!   （`ExecExit::Command(Signaled(31))`）と worker が回収して結果行で返したとき、親プロセスが層 `exit_signal` の
 //!   レコードを 1 件記録し、結果を [`AuditedOutcome::exit_audit`] で返す（`audit` とは別の欄。結果は覆らない）。
@@ -297,8 +296,8 @@ use fandhe_container_core::exec::{
     EntrypointExecMode, ExecCgroupJoin, ExecCgroupJoinReport, ExecCgroupName, ExecCgroupSweep,
     ExecChildCgroup, ExecChildStep, ExecCommand, ExecError, ExecExit, ExecListenerSender,
     ExecPtyReceiver, ExecPtySender, ExecReady, ExecRestrictionReport, ExecRestrictions,
-    ExecWorkerProof, IsolationStage, ListenerReceipt, NamespaceJoinReport, Pid1Target, PtyMaster,
-    PtyReceipt, SealedCopyUnavailable, SupplementaryGroups, ViolationReason, WindowSize,
+    ExecWorkerProof, IsolationStage, ListenerReceipt, NamespaceJoinReport, Pid1Target, ProcessIds,
+    PtyMaster, PtyReceipt, SealedCopyUnavailable, SupplementaryGroups, ViolationReason, WindowSize,
     emit_diagnostic_line_to, join_cgroup as core_join_cgroup, join_namespaces,
     prepare_cgroup_join as core_prepare_cgroup_join,
     prepare_exec_restrictions as core_prepare_exec_restrictions,
@@ -593,6 +592,7 @@ pub fn prepare_restrictions(
         &rootfs,
         &target.rlimits,
         &target.launch_isolation,
+        None,
     )
     .map_err(from_exec_error)
 }
@@ -628,6 +628,8 @@ pub struct ExecRequest {
     env_bytes: usize,
     /// 作業ディレクトリの上書き。`None` は `config.json` の `process.cwd`。
     cwd: Option<ContainerWorkingDir>,
+    /// uid・gid の上書き。`None` は `config.json` の `process.user`。
+    user: Option<ProcessIds>,
 }
 
 /// env の値は秘密を含み得るため Debug にはキーだけを出す（`EnvVar` の Debug に依存しない多層の防御。SEC-4・#3805）。
@@ -641,6 +643,7 @@ impl std::fmt::Debug for ExecRequest {
             .field("env_keys", &keys)
             .field("env_bytes", &self.env_bytes)
             .field("cwd", &self.cwd)
+            .field("user", &self.user)
             .finish()
     }
 }
@@ -683,6 +686,7 @@ impl ExecRequest {
             env: Vec::new(),
             env_bytes: 0,
             cwd: None,
+            user: None,
         };
         // パス・argv の書式は、環境を足す前の時点で確かめる。名前の探索に要る `PATH` はまだ無いため仮の値を置く
         // （本当の `PATH` の有無は worker が `command` で確かめる）。
@@ -737,6 +741,17 @@ impl ExecRequest {
         })?;
         self.cwd = Some(cwd);
         Ok(self)
+    }
+
+    /// この exec の uid・gid を数値で指定する（省略時は `config.json` の `process.user`。SUP-6・SEC-5・#2712）。
+    ///
+    /// - `process.user` の `additionalGids` は引き継がず、補助グループは空にする。写像が `setgroups` を禁じている（単一 ID）
+    ///   ときは消せず、起動者のものが残る（`additionalGids` の無い `process.user` と同じ。`supplementary_groups` に記録）
+    /// - ここでは検証しない。対象の写像の外の値は、worker がコンテナへ参加する前に `InvalidArgument`（段 `validate`）で拒否する
+    /// - capability の許可集合は変わらない。uid 0 を指定したコマンドは、コンテナに許した集合（launch の記録）を持つ
+    pub fn with_user(mut self, user: ProcessIds) -> Self {
+        self.user = Some(user);
+        self
     }
 
     /// コンテナ内の絶対パス、または `PATH` で探す名前。
@@ -3172,6 +3187,7 @@ fn run_in_child_cgroup(
         &rootfs,
         &target.rlimits,
         &target.launch_isolation,
+        request.user,
     )
     .map_err(from_exec_error_staged)?
     // listener の送り手を付ける。ACK 待ちは全体の期限までに縛る（REPAIR-5）。親は worker の終了を待つ前に受信する。
@@ -3528,7 +3544,7 @@ mod tests {
         assert!(!dbg.contains("s3cr3t-value"), "{dbg}");
         assert_eq!(
             dbg,
-            "ExecRequest { path: \"/bin/echo\", args: [\"echo\", \"hi\"], env_keys: [\"TOKEN\"], env_bytes: 19, cwd: None }"
+            "ExecRequest { path: \"/bin/echo\", args: [\"echo\", \"hi\"], env_keys: [\"TOKEN\"], env_bytes: 19, cwd: None, user: None }"
         );
     }
 

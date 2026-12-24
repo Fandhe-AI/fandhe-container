@@ -42,6 +42,7 @@ use fandhe_container_supervisor::container_options::env::{
 use fandhe_container_supervisor::container_options::{Label, Labels};
 use fandhe_container_supervisor::supervisor_log::{BoundedFailure, run_bounded_waiting};
 
+use super::super::exec::parse_uid_gid;
 use super::super::image::{Stage, trait_failure};
 use super::super::image_refs::{classify_create_image, resolve_create_image};
 use crate::error::CliError;
@@ -446,18 +447,7 @@ fn parse_numeric_user(user: &str) -> Result<(u32, u32), CliError> {
     if user.is_empty() {
         return Ok((0, 0));
     }
-    let num = |s: &str| -> Option<u32> {
-        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| s.parse::<u32>().ok())
-            .flatten()
-    };
-    match user.split_once(':') {
-        None => num(user).map(|u| (u, 0)).ok_or_else(unsupported),
-        Some((u, g)) => match (num(u), num(g)) {
-            (Some(u), Some(g)) => Ok((u, g)),
-            _ => Err(unsupported()),
-        },
-    }
+    parse_uid_gid(user).ok_or_else(unsupported)
 }
 
 #[cfg(test)]

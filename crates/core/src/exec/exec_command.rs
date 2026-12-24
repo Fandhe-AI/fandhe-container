@@ -95,7 +95,7 @@
 //!   （[`spawn_exec_command_with_stdio`]。stdout・stderr を呼び出し側が渡した 1 本の fd へ付け替える。#2441）。
 //!   [`spawn_exec_command`] の既定は launch と同じく `/dev/null` へ固定する（ホスト側の端末・ファイルをコンテナへ
 //!   渡さない。fail-closed）
-//! - exec ごとのユーザーの指定（#2712）。環境変数は
+//! - exec ごとのユーザーの名前での指定（#5864。数値は `prepare_exec_restrictions` の引数で受ける。#2712）。環境変数は
 //!   コンテナ定義（`config.json` の `process.env`）と明示の上書きだけを [`ExecCommand`] の `ContainerEnv` で受け取り、
 //!   exec を起動したプロセスの環境は引き継がない（TASK-163 追補・#1457。`exec/container_env.rs`）
 

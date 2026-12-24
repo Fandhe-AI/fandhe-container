@@ -2476,6 +2476,16 @@ impl StdioNulling {
 /// ため、SUP-5（supervisor 死亡後も稼働継続）を損なわない。出力は失われる（再接続・re-adopt は SUP-8・TASK-165）。
 /// ワークロードが `SIGPIPE` を自前で扱う場合はその設定が優先される。supervisor が生きている間は、sink が失敗しても
 /// 読み取りは EOF まで続くため、コンテナの `write` は詰まらない。
+///
+/// # コンテナ本体の pipe の mode（SUP-7・SEC-5・CRI-6）
+/// [`Self::pipes`]・[`Self::pipes_with_stdin`] は stdin を 0644、stdout・stderr を 0622 にする。既定の 0600 では、所有者
+/// （コンテナの中では root）でない `process.user` が `/dev/stdout`・`/proc/self/fd/<n>` をパスで開き直せない。
+/// - 向きで分ける理由: fd を継いだ別 uid の子孫に、stdin への書き込みと出力の読み取りを許さない
+/// - exec の pipe（supervisor の `exec::command_pipe`。0444・0222）と違える理由: plugin-cri の Attach が、所有者と同じ uid で
+///   stdin の書き込み端を開き直す。0444 では開けず、取り消せない書き込みの経路へ黙って落ちる
+/// - 前提（SEC-1）: 名前の無い pipe なので、開く経路は fd の継承か `/proc/<pid>/fd` だけ。後者は ptrace と同じ検査を通り、
+///   ホストの別ユーザーと pod の兄弟コンテナは拒否される。同じコンテナの同じ uid のプロセスは、継いでいない fd も同じ向きに開ける
+/// - 制限: 所有者でも `CAP_DAC_OVERRIDE` を持つのでもないプロセスは、`O_RDWR`（`exec 3<>/dev/stdout` など）では `EACCES` になる
 #[derive(Debug)]
 pub struct ChildStdio {
     /// stdin（#3757）。exec の個別指定と、launch の `LaunchStdinMode::Pipe`（[`Self::pipes_with_stdin`]。#4069）で
@@ -2490,6 +2500,17 @@ pub struct ChildStdio {
     pty_launch: Option<ExecPtySender>,
 }
 
+/// `mode` を付けた pipe（読み端, 書き端）。両端は同じ inode なので mode は両端に効く。
+///
+/// mode を付けられなければ失敗にし、0600 のまま起動を続けさせない。
+fn pipe_with_mode(mode: u32) -> std::io::Result<(std::io::PipeReader, OwnedFd)> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (reader, writer) = std::io::pipe()?;
+    let writer = std::fs::File::from(OwnedFd::from(writer));
+    writer.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    Ok((reader, writer.into()))
+}
+
 impl ChildStdio {
     /// stdout・stderr それぞれ別のパイプを作り、書き込み側と読み取り側 2 本を返す。
     ///
@@ -2497,15 +2518,15 @@ impl ChildStdio {
     /// 失敗（fd 枯渇等）は `ExecError`（段は `Spawn`）。
     pub fn pipes() -> Result<(Self, std::io::PipeReader, std::io::PipeReader), ExecError> {
         let make = |what: &str| {
-            std::io::pipe().map_err(|e| ExecError::from_io(&e, IsolationStage::Spawn, what))
+            pipe_with_mode(0o622).map_err(|e| ExecError::from_io(&e, IsolationStage::Spawn, what))
         };
         let (out_r, out_w) = make("pipe(stdout)")?;
         let (err_r, err_w) = make("pipe(stderr)")?;
         Ok((
             Self {
                 stdin: None,
-                stdout: Some(OwnedFd::from(out_w)),
-                stderr: Some(OwnedFd::from(err_w)),
+                stdout: Some(out_w),
+                stderr: Some(err_w),
                 controlling_tty: false,
                 pty_launch: None,
             },
@@ -2537,9 +2558,8 @@ impl ChildStdio {
         ExecError,
     > {
         let (mut stdio, out_r, err_r) = Self::pipes()?;
-        let (in_r, in_w) = std::io::pipe()
+        let (in_r, in_w) = pipe_with_mode(0o644)
             .map_err(|e| ExecError::from_io(&e, IsolationStage::Spawn, "pipe(stdin)"))?;
-        let in_w = OwnedFd::from(in_w);
         let lifted = sys::dup_fd_at_least(in_w.as_fd(), 3).map_err(|e| {
             ExecError::from_sys(
                 e,
@@ -5884,6 +5904,28 @@ mod tests {
                 .unwrap()
                 .starts_with("pipe:[")
         );
+    }
+
+    /// SUP-7・SEC-5・CRI-6（#5877）: コンテナ本体の 3 本の pipe は、両端とも stdin が 0644、stdout・stderr が 0622。
+    #[test]
+    fn sup7_sec5_5877_init_pipe_modes_follow_the_direction() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |fd: BorrowedFd<'_>| {
+            let file = std::fs::File::from(fd.try_clone_to_owned().unwrap());
+            file.metadata().unwrap().permissions().mode() & 0o7777
+        };
+        let (stdio, in_w, out_r, err_r) = ChildStdio::pipes_with_stdin().unwrap();
+        let child = [&stdio.stdin, &stdio.stdout, &stdio.stderr]
+            .map(|fd| mode(fd.as_ref().expect("child end").as_fd()));
+        let parent = [in_w.as_fd(), out_r.as_fd(), err_r.as_fd()].map(mode);
+        assert_eq!((child, parent), ([0o644, 0o622, 0o622], child));
+
+        let (stdio, out_r, err_r) = ChildStdio::pipes().unwrap();
+        assert!(stdio.stdin.is_none());
+        let child =
+            [&stdio.stdout, &stdio.stderr].map(|fd| mode(fd.as_ref().expect("child end").as_fd()));
+        let parent = [out_r.as_fd(), err_r.as_fd()].map(mode);
+        assert_eq!((child, parent), ([0o622, 0o622], child));
     }
 
     /// SUP-7・CRI-6(#4069): 親が指定(読み取り側)を drop すると、書き込み側は `BrokenPipe` になる

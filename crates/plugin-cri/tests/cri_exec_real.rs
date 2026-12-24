@@ -721,7 +721,18 @@ async fn create_started_ns(
         namespace_options: Some(ns),
         ..Default::default()
     };
-    create_started_full(c, sb, name, command, Vec::new(), Some(sc), token, ledger).await
+    create_started_full(
+        c,
+        sb,
+        name,
+        command,
+        Vec::new(),
+        Some(sc),
+        "",
+        token,
+        ledger,
+    )
+    .await
 }
 
 /// [`create_started`] に CRI の `mounts` を足したもの（段 M の `/dev/shm` の bind）。
@@ -734,7 +745,7 @@ async fn create_started_with_mounts(
     token: &str,
     ledger: &reclaim::Ledger,
 ) -> String {
-    create_started_full(c, sb, name, command, mounts, None, token, ledger).await
+    create_started_full(c, sb, name, command, mounts, None, "", token, ledger).await
 }
 
 // 引数は CRI の作成要求の欄（mounts・security_context）と回収の台帳をそのまま並べたもので、段ごとの薄い包み
@@ -747,6 +758,7 @@ async fn create_started_full(
     command: &[&str],
     mounts: Vec<cri::Mount>,
     sc: Option<cri::LinuxContainerSecurityContext>,
+    log_path: &str,
     token: &str,
     ledger: &reclaim::Ledger,
 ) -> String {
@@ -763,6 +775,7 @@ async fn create_started_full(
                 command: command.iter().map(|s| s.to_string()).collect(),
                 labels: reclaim::config_labels(TEST, token),
                 mounts,
+                log_path: log_path.into(),
                 linux: sc.map(|sc| cri::LinuxContainerConfig {
                     security_context: Some(sc),
                     ..Default::default()
@@ -2454,7 +2467,8 @@ async fn exec_sync_stage(c: &RuntimeServiceClient<Channel>, id: &str) {
 
 // ---- 段 R: 標準入出力をパスで開き直す ----
 
-/// 段 R の成功行 2 行（`check-success-lines.sh` が試験ソースから導出して照合する。プレースホルダは使わない）。
+/// 段 R の成功行 3 行（`check-success-lines.sh` が試験ソースから導出して照合する。プレースホルダは使わない）。
+const REOPEN_OK_INIT: &str = "production_binary_exec_real: stdio-reopen ok: the container init as uid 1000 wrote to its log through /dev/stdout and /dev/stderr";
 const REOPEN_OK_SYNC: &str = "production_binary_exec_real: stdio-reopen ok: ExecSync commands as uid 0 and 1000 wrote through /dev/stdout and /dev/stderr";
 const REOPEN_OK_EXEC: &str = "production_binary_exec_real: stdio-reopen ok: Exec commands as uid 0 and 1000 reopened stdin, stdout and stderr by path";
 /// 段 R のコマンド。uid を出してから、出力先をパスで開き直して書く。
@@ -2466,6 +2480,31 @@ const REOPEN_STDIN_SCRIPT: &str =
 /// 逆向きを拒否されたときの busybox の文言（`CAP_DAC_OVERRIDE` の無い uid 1000 だけ）。
 const REOPEN_DENIED: &str = "/bin/sh: can't create /proc/self/fd/0: Permission denied\n\
                              /bin/sh: can't open /proc/self/fd/1: Permission denied\n";
+
+/// `path` の CRI ログに stdout が 4 行・stderr が 1 行そろうまで期限つきで待ち、本文を (stdout, stderr) で返す。
+async fn wait_reopen_log(path: &Path) -> (String, String) {
+    let start = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        // 書きかけの最終行を数えないよう、改行で終わる行だけを見る。
+        let body = |stream: &str| -> String {
+            text.split_inclusive('\n')
+                .filter(|l| l.ends_with('\n'))
+                .filter_map(|l| l.split_once(&format!(" {stream} F ")))
+                .map(|(_, body)| body)
+                .collect()
+        };
+        let (out, err) = (body("stdout"), body("stderr"));
+        if out.lines().count() >= 4 && err.lines().count() >= 1 {
+            return (out, err);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "stdio-reopen FAILED: the init log is incomplete after 30s: {text:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
 
 /// `script` を stdin つきの Exec で動かし、`in\n` と FIN を送って (stdout, stderr, Status の status) を返す。
 async fn exec_with_stdin(
@@ -2512,7 +2551,8 @@ async fn exec_with_stdin(
         .expect("stdin exec join")
 }
 
-/// 段 R（#5876・CRI-6・SUP-6・SEC-5）: ExecSync と Exec のコマンドが、uid 0 と 1000 の両方で標準入出力をパスで開き直せる。
+/// 段 R（CRI-6・SUP-6・SUP-7・SEC-5）: ExecSync と Exec のコマンド（uid 0 と 1000。#5876）と、uid 1000 のコンテナ本体
+/// （#5877）が、標準入出力をパスで開き直せる。本体の出力は CRI ログ（`log_dir` の下）で照合する。
 ///
 /// uid 1000 では逆向き（stdin への書き込み・stdout の読み取り）が `EACCES` になることも照合する。uid 1000 のコンテナは
 /// 同じ sandbox に作り、段の終わりに消す。
@@ -2520,6 +2560,7 @@ async fn stdio_reopen_stage(
     c: &mut RuntimeServiceClient<Channel>,
     sb: &str,
     root_id: &str,
+    log_dir: &Path,
     token: &str,
     ledger: &reclaim::Ledger,
 ) {
@@ -2542,9 +2583,27 @@ async fn stdio_reopen_stage(
         }),
         ..Default::default()
     };
-    let command = ["/bin/sleep", "300"];
-    let user_id =
-        create_started_full(c, sb, "user", &command, Vec::new(), Some(sc), token, ledger).await;
+    let script = format!("{REOPEN_SCRIPT}; (: < /proc/self/fd/1) 2>&1; exec /bin/sleep 300");
+    let command = ["/bin/sh", "-c", &script];
+    let log = "user.log";
+    let user_id = create_started_full(
+        c,
+        sb,
+        "user",
+        &command,
+        Vec::new(),
+        Some(sc),
+        log,
+        token,
+        ledger,
+    )
+    .await;
+    let (out, err) = wait_reopen_log(&log_dir.join(log)).await;
+    let denied = "/bin/sh: can't open /proc/self/fd/1: Permission denied\n";
+    assert_eq!(out, format!("1000\nout\nfd\n{denied}"));
+    assert_eq!(err, "err\n");
+    let _ = writeln_stderr(REOPEN_OK_INIT);
+
     let cases = [
         (root_id, "0", ""),
         (user_id.as_str(), "1000", REOPEN_DENIED),
@@ -2592,6 +2651,7 @@ async fn scenario(
     plugin_bin: PathBuf,
     sock2: PathBuf,
 ) {
+    let log_dir = TempDir::new("podlog");
     // core の start が受けられる NODE の network namespace にする（container_grpc.rs の段 C と同じ）。
     let mut run = cri::RunPodSandboxRequest {
         config: Some(cri::PodSandboxConfig {
@@ -2601,6 +2661,7 @@ async fn scenario(
                 namespace: "default".into(),
                 attempt: 0,
             }),
+            log_directory: log_dir.0.to_string_lossy().into_owned(),
             labels: reclaim::config_labels(TEST, &token),
             ..Default::default()
         }),
@@ -2794,8 +2855,8 @@ async fn scenario(
     }
     // 段 X: ExecSync。段 4 は plugin-cri を殺すため、その前に置く。
     exec_sync_stage(&c, &id).await;
-    // 段 R（#5876）: 標準入出力をパスで開き直す。
-    stdio_reopen_stage(&mut c, &sb, &id, &token, &ledger).await;
+    // 段 R（#5876・#5877）: 標準入出力をパスで開き直す。
+    stdio_reopen_stage(&mut c, &sb, &id, &log_dir.0, &token, &ledger).await;
 
     // 段 P: POD ネットワークの pod 内往復。
     let plugin_pid = lock_srv(&srv).guard.0.id();

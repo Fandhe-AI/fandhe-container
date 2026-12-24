@@ -24,9 +24,10 @@
 //! [`REAP_TIMEOUT`] だけ待って `Timeout` を返す（cancel も同じ）。**helper へシグナルは送らない**（再親付けされる子孫を
 //! 作らないため）。残った `exec-*` の子 cgroup は次の exec 開始時の掃除と delete 前の掃除で消える（残余）。
 
-use std::io::Read as _;
+use std::fs::File;
+use std::io::Read;
 use std::num::NonZeroU32;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 #[cfg(test)]
@@ -46,6 +47,7 @@ use super::HealthcheckDefinition;
 use super::exec_helper::{HealthExecArgs, self_exe_command};
 use super::exec_reaper::HEALTH_REAPER_SUBCOMMAND;
 use super::exec_wire::{HealthExecLine, LINE_MAX};
+use crate::exec::command_output_pipe;
 use crate::health::{HealthProbe, ProbeCancel};
 use crate::run::MAX_POLL_INTERVAL;
 
@@ -399,7 +401,7 @@ pub const PUMP_BYTES_MAX: usize = 64 * 1024;
 
 /// 非ブロッキングの読み取りを EOF・`WouldBlock`・[`PUMP_BYTES_MAX`] のいずれかまで行う。EOF なら `true`。
 /// 上限で打ち切った場合は `false` で戻り、呼び出し側のループが期限・cancel を確認してから再度呼ぶ。
-fn pump(stream: &mut UnixStream, mut sink: impl FnMut(&[u8])) -> bool {
+fn pump(stream: &mut impl Read, mut sink: impl FnMut(&[u8])) -> bool {
     let mut buf = [0u8; 2048];
     let mut total = 0usize;
     loop {
@@ -827,23 +829,24 @@ impl ExecHealthProbe {
             Ok(args) => args,
             Err(e) => return finish(report, Err(e)),
         };
-        let pair = |what: &'static str| {
-            UnixStream::pair().map_err(|_| {
-                TraitError::new(
-                    ErrorCode::Internal,
-                    format!("failed to create the healthcheck {what} channel"),
-                )
-            })
+        let channel_error = |what: &'static str| {
+            TraitError::new(
+                ErrorCode::Internal,
+                format!("failed to create the healthcheck {what} channel"),
+            )
         };
-        let (mut out_parent, out_child) = match pair("output") {
-            Ok(p) => p,
-            Err(e) => return finish(report, Err(e)),
+        // 出力はコマンドが `/dev/stdout` で開き直せる pipe、結果は止める合図も運ぶ双方向の socketpair（SUP-4・SUP-6）。
+        let Ok((out_parent, out_child)) = command_output_pipe() else {
+            return finish(report, Err(channel_error("output")));
         };
-        let (mut res_parent, res_child) = match pair("result") {
-            Ok(p) => p,
-            Err(e) => return finish(report, Err(e)),
+        let mut out_parent = File::from(out_parent);
+        let Ok((mut res_parent, res_child)) = UnixStream::pair() else {
+            return finish(report, Err(channel_error("result")));
         };
-        if out_parent.set_nonblocking(true).is_err() || res_parent.set_nonblocking(true).is_err() {
+        // pipe の両端は別の open file description なので、親側だけを非ブロッキングにしてもコマンド側へ漏れない。
+        if crate::sys::set_status_nonblocking(out_parent.as_fd(), true).is_err()
+            || res_parent.set_nonblocking(true).is_err()
+        {
             return finish(
                 report,
                 Err(TraitError::new(
@@ -918,28 +921,24 @@ impl ExecHealthProbe {
                 )),
             );
         }
-        let mut child = match self.spawn_reaper(
-            &helper_args,
-            pidfd,
-            OwnedFd::from(out_child),
-            OwnedFd::from(res_child),
-        ) {
-            Ok(child) => child,
-            Err(e) => {
-                let code = if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    ErrorCode::PermissionDenied
-                } else {
-                    ErrorCode::Internal
-                };
-                return finish(
-                    report,
-                    Err(TraitError::new(
-                        code,
-                        "failed to start the healthcheck exec helper",
-                    )),
-                );
-            }
-        };
+        let mut child =
+            match self.spawn_reaper(&helper_args, pidfd, out_child, OwnedFd::from(res_child)) {
+                Ok(child) => child,
+                Err(e) => {
+                    let code = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        ErrorCode::PermissionDenied
+                    } else {
+                        ErrorCode::Internal
+                    };
+                    return finish(
+                        report,
+                        Err(TraitError::new(
+                            code,
+                            "failed to start the healthcheck exec helper",
+                        )),
+                    );
+                }
+            };
 
         let mut output = OutputSink::default();
         let mut results = ResultSink::default();
@@ -949,7 +948,7 @@ impl ExecHealthProbe {
                         res_eof: &mut bool,
                         output: &mut OutputSink,
                         results: &mut ResultSink,
-                        out_parent: &mut UnixStream,
+                        out_parent: &mut File,
                         res_parent: &mut UnixStream| {
             if !*out_eof {
                 *out_eof = pump(out_parent, |c| output.push(c));
@@ -1271,7 +1270,6 @@ impl Drop for ExecHealthProbe {
 mod tests {
     use super::*;
     use fandhe_container_core::exec::ExecChildStep;
-    use std::os::fd::AsFd as _;
 
     /// REPAIR-5（#2441）: exec の期限は `T - min(T/5, 2s)`。
     #[test]

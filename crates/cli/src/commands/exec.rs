@@ -18,7 +18,8 @@
 //!
 //! ユーザー（#2712・SEC-5）: `--user <UID>[:<GID>]`。数値だけで、GID の省略は 0。`additionalGids` は引き継がない。
 //! 省略時は `process.user`。
-//! root 以外でも `/dev/stdout` や `/proc/self/fd/1` をパスで開き直せる（`reopenable_pipe`）。
+//! root 以外でも `/dev/stdout` や `/proc/self/fd/1` をパスで開き直せる（supervisor の `command_stdin_pipe`・
+//! `command_output_pipe`）。逆向き（stdin への書き込み・stdout の読み取り）と `O_RDWR` では、`CAP_DAC_OVERRIDE` が無ければ開けない。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
 //! - 端末（tty。#5863）の割り当て・ユーザーの名前での指定（#5864）は無い。
@@ -58,8 +59,8 @@ mod linux {
     use std::ffi::{OsStr, OsString};
     use std::io::Read;
     use std::num::NonZeroU8;
-    use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
-    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+    use std::os::fd::{AsFd as _, BorrowedFd};
+    use std::os::unix::fs::FileTypeExt as _;
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -81,8 +82,8 @@ mod linux {
     use fandhe_container_supervisor::control::listener::effective_uid;
     use fandhe_container_supervisor::control::{ExecPidfdSource, production_exec_pidfd_source};
     use fandhe_container_supervisor::exec::{
-        AuditedOutcome, ExecLaunchIo, ExecRequest, ExecStdio, default_audit_sink,
-        run_command_with_pidfd_output_notify,
+        AuditedOutcome, ExecLaunchIo, ExecRequest, ExecStdio, command_output_pipe,
+        command_stdin_pipe, default_audit_sink, run_command_with_pidfd_output_notify,
     };
     use fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS;
     use fandhe_container_supervisor::user_scope::user_manager_env;
@@ -765,28 +766,15 @@ mod linux {
         }
     }
 
-    /// コンテナ内のどの uid からも `/dev/stdout` や `/proc/self/fd/<n>` で開き直せる pipe を作る（SUP-6・SEC-5）。
-    ///
-    /// - 理由: 所有者は CLI の利用者（コンテナ内では root）で既定は 0600。`--user` の UID・GID は所有者とも
-    ///   グループとも一致しないことがあるので 0666 にする。
-    /// - 前提（SEC-1）: 名前の無い pipe だけに使い、利用者から受け取った fd には使わない。開くには `/proc/<pid>/fd` の
-    ///   ptrace と同じ検査を通るので、ホストの別ユーザーは拒否される。同じコンテナの同じ uid のプロセスは開ける。
-    fn reopenable_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-        let (reader, writer) = std::io::pipe()?;
-        let writer = std::fs::File::from(OwnedFd::from(writer));
-        writer.set_permissions(std::fs::Permissions::from_mode(0o666))?;
-        Ok((reader.into(), writer.into()))
-    }
-
-    /// `cmd` を [`reopenable_pipe`] の標準入出力で起動する。標準入力は `interactive` のときだけで、ほかは `/dev/null`。
+    /// `cmd` を、コマンドがパスで開き直せる pipe の標準入出力で起動する。標準入力は `interactive` のときだけで、ほかは `/dev/null`。
     /// `cmd` を消費するのは、子側の端の複製を親に残さないため（残ると中継に EOF も `EPIPE` も届かない）。
     fn spawn_with_pipes(
         mut cmd: Command,
         interactive: bool,
     ) -> std::io::Result<std::process::Child> {
-        let stdin = interactive.then(reopenable_pipe).transpose()?;
-        let (stdout, child_stdout) = reopenable_pipe()?;
-        let (stderr, child_stderr) = reopenable_pipe()?;
+        let stdin = interactive.then(command_stdin_pipe).transpose()?;
+        let (stdout, child_stdout) = command_output_pipe()?;
+        let (stderr, child_stderr) = command_output_pipe()?;
         let (child_stdin, stdin) = stdin.unzip();
         cmd.stdin(child_stdin.map_or_else(Stdio::null, Stdio::from))
             .stdout(child_stdout)

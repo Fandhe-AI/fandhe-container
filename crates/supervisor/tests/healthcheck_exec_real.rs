@@ -10,6 +10,8 @@
 //!
 //! # 照合項目（具体値）
 //! - `echo`: 終了コード 0 → `Healthy`。コマンドの出力は stdout と stderr を結合した `hc-stdout-line\nhc-stderr-line\n`。
+//! - `reopen`: `/dev/stdout`・`/dev/stderr`・`/proc/self/fd/1` をパスで開き直して書いた内容が出力に届く（#5876）。
+//!   コンテナの uid 0 が pipe の所有者なので、pipe であることだけの確認になる（mode は `command_pipe` の単体試験が見る）。
 //! - `cwd`: `process.cwd`（`/tmp`）で動く（OCI-1・#2712）。出力は `/tmp\n`。
 //! - `exit3`: 終了コード 3 → `Unhealthy`（結果行は `Exited { code: 3 }`）。出力は `hc-fail\n`。
 //! - `sleep`: 終わらないコマンド。probe の期限（2 秒）で `Timeout` を返し、コマンドは止まる（心拍ファイルが増えなくなる）。
@@ -224,6 +226,18 @@ mod linux {
                 let _ = out.flush();
                 let _ = err.write_all(b"hc-stderr-line\n");
                 let _ = err.flush();
+                std::process::exit(0);
+            }
+            Some("reopen") => {
+                for path in ["/dev/stdout", "/dev/stderr", "/proc/self/fd/1"] {
+                    let reopened = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)
+                        .and_then(|mut f| writeln!(f, "reopened {path}"));
+                    if let Err(e) = reopened {
+                        println!("{path}: {e}");
+                    }
+                }
                 std::process::exit(0);
             }
             Some("cwd") => {
@@ -560,6 +574,17 @@ mod linux {
             ));
             assert!(rep.helper_reaped);
 
+            // reopen: 継承した fd ではなく、パスで開き直して書いた内容も届く（SUP-4・SUP-6・#5876）。
+            let probe = make_probe(&["/probe", "--hc-cmd", "reopen"]);
+            assert_eq!(
+                probe.probe(Duration::from_secs(10)),
+                Ok(HealthStatus::Healthy)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&probe.last_report().expect("report").output),
+                "reopened /dev/stdout\nreopened /dev/stderr\nreopened /proc/self/fd/1\n"
+            );
+
             // cwd: CRI の Exec と同じ exec の経路で、config の `process.cwd` で動く（OCI-1・SUP-6・#2712）。
             let probe = make_probe(&["/probe", "--hc-cmd", "cwd"]);
             assert_eq!(
@@ -663,7 +688,7 @@ mod linux {
         // 成功行は固定文言（`{}` を含めない）にする。CI の `check-success-lines.sh` が試験ソースの文字列リテラルから
         // 期待行を導出して双方向に照合するため。
         println!(
-            "healthcheck_exec_real: scenario=real-helper echo exit0 healthy, cwd is process.cwd, name resolved in container PATH only, exit3 unhealthy, timeout stopped the command"
+            "healthcheck_exec_real: scenario=real-helper echo exit0 healthy, output reopened by path, cwd is process.cwd, name resolved in container PATH only, exit3 unhealthy, timeout stopped the command"
         );
     }
 }

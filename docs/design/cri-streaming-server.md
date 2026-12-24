@@ -188,7 +188,7 @@ helper を supervisor の bin に置く理由は、exec の領域（healthcheck 
 
 **経路**:
 
-1. plugin-cri が stdio の端と socketpair を作る。stdin・stdout・stderr は `UnixStream::pair` とし、親側は tokio の `UnixStream` にする。pipe にしない理由は healthcheck と同じ（nonblocking・子孫が端を持ち続けても止まらない・core の診断行は AF_UNIX にだけ出る）
+1. plugin-cri が stdio の端と socketpair を作る。stdin・stdout・stderr は `UnixStream::pair` とし、親側は tokio の `UnixStream` にする。socketpair にした理由は、nonblocking で読めることと、子孫が端を持ち続けても止まらないこと。ただし、コマンドが `/dev/stdout` をパスで開き直すと `ENXIO` になる（#5876。healthcheck の出力は pipe に替えた）
 2. helper を `env_clear`・cwd `/`・argv[0] 固定で起動する
 3. helper は次の順で進む。`close_fds_from(3)` と `set_dumpable(false)`、引数の検証（`--root`・`--id`・`--expect-pid`・`--timeout-ms`・stdio のマスク・`--` 以降の argv。argv[0] は絶対パスか `/` を含まない名前で、名前は setns 後にコンテナの `PATH` で探す）、状態記録の照合（Running・pid の一致）、`launch_env_for` の読み取り、`default_audit_sink` の作成（作れなければ exec しない）、kind 6 で pidfd を受ける（期限 5 秒）、stdio の fd を受ける、cgroup の作成直後に kind 7 で通知して ack を受ける（10 秒）、`Started` を返す、worker を fork する、結果を返す
 

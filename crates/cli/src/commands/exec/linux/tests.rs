@@ -1035,24 +1035,6 @@ fn err1_2712_failed_relay_start_abandons_the_stderr_forwarder() {
     child.wait().unwrap();
 }
 
-/// SUP-6・SEC-5・#5869: 中継用の pipe は両端とも mode が 0666 で、片方に書いた内容がもう片方でそのまま読める。
-#[test]
-fn sup6_sec5_5869_reopenable_pipe_is_0666_and_carries_data() {
-    use std::io::Write as _;
-
-    let (reader, writer) = reopenable_pipe().unwrap();
-    let (mut reader, mut writer) = (std::fs::File::from(reader), std::fs::File::from(writer));
-    for (end, file) in [("reader", &reader), ("writer", &writer)] {
-        let mode = file.metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o7777, 0o666, "{end}");
-    }
-    writer.write_all(b"relay\n").unwrap();
-    drop(writer);
-    let mut text = String::new();
-    reader.read_to_string(&mut text).unwrap();
-    assert_eq!(text, "relay\n");
-}
-
 /// SUP-12・SUP-6・#2713・#2626: create の起動オプション文書の env（世代が記録と一致するもの）は、launch と同じく
 /// exec の実行役へ launch 時の env 上書きとして渡る（healthcheck と同じ env の規則）。
 #[test]

@@ -8,7 +8,7 @@
 //! `crates/supervisor/tests/supervisor_bin_real.rs`、scope は `start_scope_real.rs`、cgroup 削除は `delete_cgroup_real.rs`、
 //! 中断された予約の回復は `start_recover_real.rs`。重複させない。
 //!
-//! 同じ実行ファイルが 2 役（親と、コンテナ内のプローブ `--container-probe`）。親は `--ignored` のときだけ実機シナリオ
+//! 同じ実行ファイルが 3 役（親と、コンテナ内のプローブ `--container-probe`、`exec` で起動する `--container-exec-echo`）。親は `--ignored` のときだけ実機シナリオ
 //! を動かす。必要環境: Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2・非 root・非特権 user namespace・`systemd-run --user`。
 //! 試験全体を `systemd-run --user --scope -p Delegate=yes` で包んで実行し（CLI の `delete` は自分の cgroup
 //! から委譲を検出する）、事前に `cargo build -p fandhe-container-supervisor` を行う。CLI と supervisor は作業ディレクトリへ 0755
@@ -50,6 +50,9 @@ fn main() {
 fn main() -> std::process::ExitCode {
     if std::env::args().any(|a| a == "--container-probe") {
         linux::probe();
+    }
+    if std::env::args().any(|a| a == "--container-exec-echo") {
+        linux::exec_echo();
     }
     linux::main()
 }
@@ -226,6 +229,35 @@ mod linux {
             thread::sleep(Duration::from_millis(100));
         }
         std::process::exit(8);
+    }
+
+    /// `exec` で起動される役。標準入力を EOF まで読み、stdout と stderr へ分けて返して終了コード 7 で終わる（#2712）。
+    pub fn exec_echo() -> ! {
+        let mut input = String::new();
+        let read = std::io::stdin().read_to_string(&mut input);
+        print!("out[{input}]");
+        eprint!("err[{}]", read.is_ok());
+        let _ = std::io::stdout().flush();
+        std::process::exit(7);
+    }
+
+    /// 稼働中のコンテナへの `exec` で、標準出力・標準エラー・終了コードがそのまま届き、標準入力は `-i` のときだけ
+    /// 届くことを照合する（SUP-6・CLI-1・#2712）。
+    fn check_exec_stdio(cli: &Path, root_s: &str, id_s: &str) -> Result<(), String> {
+        for (flag, want) in [(None, "out[]"), (Some("-i"), "out[hello\n]")] {
+            let mut args = vec!["--root", root_s, "exec"];
+            args.extend(flag);
+            args.extend([id_s, "/probe", "--container-exec-echo"]);
+            let out = run_cli_with(cli, &args, b"hello\n", START_TIMEOUT)?;
+            if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "err[true]")
+            {
+                return Err(format!(
+                    "exec {flag:?}: want exit 7 stdout {want:?} stderr \"err[true]\", got exit {:?} stdout {:?} stderr {:?}",
+                    out.code, out.stdout, out.stderr
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// rootfs 直下へ新規ファイルを作る試みの errno(成功したら `0` で、作ったファイルは消す。errno が無い失敗は `-1`)。
@@ -935,6 +967,8 @@ mod linux {
                 out.stdout
             ));
         }
+        // 5b. exec の標準入出力（SUP-6・CLI-1・#2712）
+        check_exec_stdio(&cli, &root_s, &id_s)?;
         let container_log = root.join("@container-logs").join(format!("{id_s}.log"));
         let supervisor_log = root.join("@supervisor-logs").join(format!("{id_s}.log"));
         expect(
@@ -1661,17 +1695,35 @@ mod linux {
 
     /// 実バイナリを有限期限内で実行する（REPAIR-5）。試験用の差し替え口は子の環境から外し、本番の解決経路を通す。
     fn run_cli(cli: &Path, args: &[&str], limit: Duration) -> Result<RunOut, String> {
+        run_cli_with(cli, args, b"", limit)
+    }
+
+    /// [`run_cli`] で、標準入力に `input`（pipe に収まる量）を書いて閉じる。
+    fn run_cli_with(
+        cli: &Path,
+        args: &[&str],
+        input: &[u8],
+        limit: Duration,
+    ) -> Result<RunOut, String> {
         let mut child = Command::new(cli)
             .args(args)
             .env_remove("FANDHE_CONTAINER_PLUGIN_PATH_SEARCH")
             .env_remove("FANDHE_CONTAINER_OP_LOG")
             .env_remove("FANDHE_CONTAINER_TEST_SYSTEMD_RUN")
             .env_remove("FANDHE_CONTAINER_TEST_LOGS_FOLLOW_DEADLINE_MS")
-            .stdin(Stdio::null())
+            .stdin(if input.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("spawn cli: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // 読まずに終わる CLI では EPIPE になりうる。届いたかは出力で照合する。
+            let _ = stdin.write_all(input);
+        }
         let out_rx = spawn_reader(child.stdout.take().ok_or("stdout not piped")?);
         let err_rx = spawn_reader(child.stderr.take().ok_or("stderr not piped")?);
         let deadline = Instant::now() + limit;

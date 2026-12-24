@@ -4,7 +4,7 @@
 //! ファイルシステムにも環境にも触れず、値の意味検証（絶対パス・ID の文字種）は core の型
 //! （`ContainerId`・`CreateRequest`・`StateRoot`）に委ねる（検査の二重実装を避ける。SEC-1）。
 //! 構文は runc 互換: `fandhe-container [--root <dir>] create [--image-root <dir> --image <sha256:digest|name[:tag]> [--unpack|--rootfs-overlay]] --bundle <dir> <id>` / `... start [--audit-policy <best-effort|strict>] <id>` / `... stop [--signal <名前|番号>] <id>` / `... kill <id> [<signal>]` / `... inspect <id>` / `... state <id>` / `... delete [--force] [--image-root <dir>] <id>` / `... list` / `... logs [--follow] [--tail <N>] [--stream <stdout|stderr>] [--escape] <id>`。
-//! `exec`（SUP-6・#2626）は `... exec [--env KEY=VALUE]... [--env-file <path>]... [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
+//! `exec`（SUP-6・#2626）は `... exec [-i|--interactive] [--env KEY=VALUE]... [--env-file <path>]... [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
 //! イメージ管理（#2221）は `image ls [--image-root <dir>]` / `image rm [--force] [--image-root <dir>] <ref>` / `image tag [--image-root <dir>] <source> <target>` / `image prune [--image-root <dir>]`（#2384）/ `system df [--image-root <dir>]` / `system state-root`（`--image-root` は任意の絶対パス。省略時の既定は `image_root` module）。
 //! ユーザー定義ネットワーク（#3066・NET-6）は `network create <name>` / `network rm <name>` / `network ls`（オプションなし）。
 //! プロジェクト起動（#4638・STACK-8）は `up --file <toml> --image-root <abs> [--project-name <n>] [--profile <p>]... [<service>...]`。
@@ -200,6 +200,8 @@ pub(super) struct ExecArgs {
     pub(super) env_files: Vec<PathBuf>,
     /// `--timeout <秒>`（準備から終了待ちまでの全体の期限。`1..=EXEC_MAX_TIMEOUT_SECS`）。
     pub(super) timeout: Duration,
+    /// `-i` / `--interactive`（呼び出し側の標準入力をコマンドへ中継する。無ければコマンドの標準入力は空）。
+    pub(super) interactive: bool,
     /// コンテナ内の実行ファイルの絶対パス、または `PATH` で探す名前（検証は supervisor の `ExecRequest::new`）。
     pub(super) path: String,
     /// `argv[0]` を除く引数（argv は `[path, args...]`）。
@@ -742,6 +744,7 @@ pub(super) fn parse_exec(args: Vec<OsString>) -> Result<ExecArgs, UsageError> {
     let mut env: Vec<EnvVar> = Vec::new();
     let mut env_files: Vec<PathBuf> = Vec::new();
     let mut timeout: Option<Duration> = None;
+    let mut interactive = false;
     let mut it = args.into_iter();
     let id = loop {
         let a = it.next().ok_or(UsageError)?;
@@ -774,6 +777,11 @@ pub(super) fn parse_exec(args: Vec<OsString>) -> Result<ExecArgs, UsageError> {
                 return Err(UsageError);
             }
             timeout = Some(Duration::from_secs(secs));
+        } else if a == "-i" || a == "--interactive" {
+            if interactive {
+                return Err(UsageError);
+            }
+            interactive = true;
         } else if is_option_like(&a) {
             return Err(UsageError);
         } else {
@@ -797,6 +805,7 @@ pub(super) fn parse_exec(args: Vec<OsString>) -> Result<ExecArgs, UsageError> {
         env,
         env_files,
         timeout: timeout.unwrap_or(Duration::from_secs(EXEC_DEFAULT_TIMEOUT_SECS)),
+        interactive,
         path,
         args: rest,
     })
@@ -2469,6 +2478,15 @@ mod tests {
         );
         assert_eq!(a.args, vec!["--env-file"]);
 
+        // `-i` / `--interactive`（#2712）。省略時は中継しない。`<id>` の後ろの `-i` はコマンドの引数。
+        for flag in ["-i", "--interactive"] {
+            let a = parse_exec(v(&[flag, "c1", "/bin/cat"])).expect("ok");
+            assert!(a.interactive, "{flag}");
+        }
+        let a = parse_exec(v(&["c1", "/bin/cat", "-i"])).expect("ok");
+        assert!(!a.interactive);
+        assert_eq!(a.args, vec!["-i"]);
+
         // `--` の後ろは `<id>` から始まる位置引数（`-` で始まる ID も `--` なら受ける。ID の文字種は core が検証する）。
         let a = parse_exec(v(&["--", "-x", "/bin/true"])).expect("ok");
         assert_eq!((a.id.as_str(), a.path.as_str()), ("-x", "/bin/true"));
@@ -2493,6 +2511,8 @@ mod tests {
             v(&["--timeout", "-1", "c1", "/bin/true"]),
             v(&["--timeout", "x", "c1", "/bin/true"]),
             v(&["--timeout", "5", "--timeout", "6", "c1", "/bin/true"]),
+            v(&["-i", "--interactive", "c1", "/bin/true"]),
+            v(&["-it", "c1", "/bin/true"]),
             v(&["--"]),
         ] {
             assert_eq!(parse_exec(bad.clone()), Err(UsageError), "{bad:?}");

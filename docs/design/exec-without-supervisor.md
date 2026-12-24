@@ -104,4 +104,4 @@ re-adopt (#514) が満たすべき契約（案）:
 | 孤児の検知 | #513 |
 | 結合試験 | #515 |
 | healthcheck の配線 | #2441 |
-| CLI の exec の stdio 等 | #2712 |
+| CLI の exec の cwd・user（stdio は対応済み） | #2712 |

@@ -806,7 +806,7 @@ fn err1_5671_forwarder_does_not_write_after_the_drain_wait_expires() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the child output before the deadline is forwarded");
     // 書き端を開いたままなので転送は終わらず、待ちは期限で終わる。
-    await_drain(&drained, &forwarding, Duration::from_millis(1));
+    assert!(!await_drain(&drained, &forwarding, Instant::now()));
     assert!(!drained.load(Ordering::SeqCst));
     out.lock().unwrap().extend_from_slice(b"final\n");
     // pipe の容量（Linux の既定 64 KiB）を超えて書く。読み端が閉じれば書き込みは途中で BrokenPipe になり、

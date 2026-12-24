@@ -109,6 +109,17 @@ impl RuntimeDir {
         imp::ensure_under(base)
     }
 
+    /// 本ディレクトリの直下に `name` のディレクトリを解決・作成し、socket の置き場として返す（PLUG-12）。
+    ///
+    /// - 検査: [`RuntimeDir::from_env`] と同じ。無ければ 0700 で作り、既にあれば自 UID 所有・0700・非 symlink を
+    ///   確かめる（違反は `PermissionDenied`。修復しない）。本ディレクトリ自体も開き直して検証する
+    /// - `name`: 単一の通常コンポーネント（違反は `InvalidArgument`）
+    /// - 残骸の掃除: 作った・確かめた子に対しても 1 回行う（best-effort）
+    /// - 非 unix は `Unimplemented`
+    pub fn ensure_subdir(&self, name: &str) -> Result<Self, PluginError> {
+        imp::ensure_subdir(self, name)
+    }
+
     /// 検証済み runtime directory 直下の socket パスを、bind 前に検証して返す（PLUG-12・TASK-123.3・#288）。
     ///
     /// TASK-109（plugin 発見）・#1869 の設計（core 側の `plugin_backend`）が [`crate::UdsListener::bind`] へ渡す前に使い、
@@ -245,16 +256,17 @@ pub(crate) use imp::{BindLock, acquire_bind_lock, clear_stale_socket};
 #[cfg(unix)]
 mod imp {
     use super::{
-        ONE_SHOT_SWEEP_MAX_ENTRIES, ONE_SHOT_SWEEP_MAX_SCAN, OneShotSweep, RUNTIME_DIR_NAME,
-        RuntimeDir, runtime_dir_base, validate_base,
+        ONE_SHOT_SWEEP_MAX_ENTRIES, ONE_SHOT_SWEEP_MAX_SCAN, OneShotSweep, RuntimeDir,
+        runtime_dir_base, validate_base,
     };
     use crate::error::{PluginError, PluginErrorCode};
     use std::fs::{File, Metadata};
     use std::io;
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
-    /// runtime directory 名の C 文字列版（`mkdirat` へ渡す。[`RUNTIME_DIR_NAME`] と一致をテストで照合）。
+    /// runtime directory 名の C 文字列版（`mkdirat` へ渡す。[`super::RUNTIME_DIR_NAME`] と一致をテストで照合）。
     const RUNTIME_DIR_CNAME: &std::ffi::CStr = c"fandhe-container";
 
     /// Linux のフォールバック基底の根（root は直下、非 root は `user/<euid>`）。
@@ -345,6 +357,20 @@ mod imp {
 
     pub(super) fn ensure_under(base: &Path) -> Result<RuntimeDir, PluginError> {
         ensure_dir(base, crate::sys::effective_uid())
+    }
+
+    pub(super) fn ensure_subdir(dir: &RuntimeDir, name: &str) -> Result<RuntimeDir, PluginError> {
+        validate_socket_name(name)?;
+        let name = std::ffi::CString::new(name).map_err(|_| {
+            PluginError::new(
+                PluginErrorCode::InvalidArgument,
+                "runtime directory name must not contain NUL",
+            )
+        })?;
+        let euid = crate::sys::effective_uid();
+        let parent = open_nofollow(&dir.path)?;
+        verify(&fstat(&parent)?, euid)?;
+        create_in_base(&parent, &dir.path, &name, euid)
     }
 
     pub(super) fn socket_path(dir: &RuntimeDir, name: &str) -> Result<PathBuf, PluginError> {
@@ -507,17 +533,19 @@ mod imp {
         // 基底自体と全祖先を先に検証する。他ユーザーが書ける・symlink の基底や祖先では、
         // 検証済みの子を後から rename・差し替えられ配置パスの安全性が失われるため（PLUG-12）。
         let (real_base, base_fd) = resolve_base(base, euid)?;
-        create_in_base(&base_fd, &real_base, euid)
+        create_in_base(&base_fd, &real_base, RUNTIME_DIR_CNAME, euid)
     }
 
-    /// 検証済みの基底 fd 基準で runtime directory を（無ければ）作成し、開き直して検証する。
-    /// `ensure_dir` から呼ばれる。検証と作成の間に基底パスが差し替えられる場合をテストで再現するため分離。
+    /// 検証済みの基底 fd 基準で `name` のディレクトリを（無ければ）作成し、開き直して検証する。
+    /// `name` は単一の通常コンポーネントであること（呼び出し元の `ensure_dir`・`ensure_subdir` が守る）。
+    /// 検証と作成の間に基底パスが差し替えられる場合をテストで再現するため分離。
     fn create_in_base(
         base_fd: &File,
         real_base: &Path,
+        name: &std::ffi::CStr,
         euid: u32,
     ) -> Result<RuntimeDir, PluginError> {
-        let dir = real_base.join(RUNTIME_DIR_NAME);
+        let dir = real_base.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
         match std::fs::symlink_metadata(&dir) {
             // 既存の symlink・非ディレクトリは open を試みる前に拒否する（修復・削除はしない）。
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -530,7 +558,7 @@ mod imp {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // 非再帰。検証済みの基底 fd 基準で作る（#1309）。競合作成（AlreadyExists）は
                 // 下の fd 検証で判定する。
-                match crate::sys::mkdirat(base_fd, RUNTIME_DIR_CNAME, 0o700) {
+                match crate::sys::mkdirat(base_fd, name, 0o700) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(e) if e.kind() == io::ErrorKind::Unsupported => {
@@ -1791,6 +1819,7 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
+        use super::super::RUNTIME_DIR_NAME;
         use super::*;
         use std::fs::DirBuilder;
         use std::os::unix::fs::DirBuilderExt;
@@ -3254,7 +3283,7 @@ mod imp {
             let (real, fd) = resolve_base(&base, euid).unwrap();
             std::fs::rename(&base, &moved).unwrap();
             std::os::unix::fs::symlink(&decoy, &base).unwrap();
-            let err = create_in_base(&fd, &real, euid).unwrap_err();
+            let err = create_in_base(&fd, &real, RUNTIME_DIR_CNAME, euid).unwrap_err();
             assert_eq!(err.code(), PluginErrorCode::PermissionDenied);
             assert!(!decoy.join(RUNTIME_DIR_NAME).exists());
             let mode = std::fs::metadata(moved.join(RUNTIME_DIR_NAME))
@@ -3549,6 +3578,10 @@ mod imp {
     }
 
     pub(super) fn from_env() -> Result<RuntimeDir, PluginError> {
+        Err(unimplemented())
+    }
+
+    pub(super) fn ensure_subdir(_dir: &RuntimeDir, _name: &str) -> Result<RuntimeDir, PluginError> {
         Err(unimplemented())
     }
 

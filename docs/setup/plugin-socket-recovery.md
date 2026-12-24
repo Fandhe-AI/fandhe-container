@@ -20,6 +20,7 @@ symlink や他ユーザー所有のエントリは `PERMISSION_DENIED` の別経
 
 - `$XDG_RUNTIME_DIR/fandhe-container/`
 - `XDG_RUNTIME_DIR` が未設定のとき: Linux の root は `/run/fandhe-container/`、Linux の非 root は `/run/user/<euid>/fandhe-container/`、macOS は `$TMPDIR/fandhe-container/`（TASK-123.4・#289）
+- CLI・保持役が起動するバックエンド plugin（都度起動・常駐の一意名）の socket は、上のディレクトリの下の `@sock/` に置く。直下は既定の状態ルートと同じ場所で、コンテナの状態のエントリと混ざるため（OCI-5・#5843）
 
 socket と同名の `<socket 名>.lock` が同じディレクトリに並ぶ。エラー文言にパスは出さないため、どの socket かは起動した plugin の設定（固定名）から判断する。
 
@@ -37,5 +38,6 @@ socket と同名の `<socket 名>.lock` が同じディレクトリに並ぶ。�
 ## 補足
 
 - 都度起動の一意名（`oneshot-<pid>-<連番>.sock`）は次の bind を止めない。記録つきの残骸は初期化時の掃除（#1310）が処理する。影響が残るのは固定名の常駐 socket だけ。
+- `@sock/` に移す前の版が直下に残した `oneshot-*.sock`・`resident-*.sock` は、状態の一覧（`list`）を `PERMISSION_DENIED` で失敗させうる。記録つきの `oneshot-*` は次の初期化の掃除が消す。残ったものは上の手順で確かめてから消す。
 - runtime directory は Linux では通常 tmpfs（`/run/user/<uid>` はログアウトか再起動、`/run` は再起動）で消える。macOS の `TMPDIR` は再起動で消える保証が無い。
 - 自動回復（二相化・一時名で bind して rename）は採らない。再検討の条件は、常駐 plugin の運用で頻度が問題になったとき。任意の後続として `doctor`（Phase 12・#63）による読み取りだけの検出がありうる。

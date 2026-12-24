@@ -86,7 +86,7 @@
 use std::ffi::{CString, OsStr};
 use std::fmt;
 use std::io::Write as _;
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path};
 use std::time::Duration;
@@ -2996,10 +2996,7 @@ pub(crate) fn open_dir_beneath(rootfs: &Path, names: &[&OsStr]) -> Result<OwnedF
 ///    magic link も symlink なので拒否される。継承 fd 経由の脱出を作らない）
 /// 3. 最後の fd へ `fchdir` する
 ///
-/// `Root` は何もしない（pivot_root が cwd を根にしている）。symlink を含む cwd は追従せず `InvalidArgument` で
-/// 拒否する（Docker / runc とは異なる fail-closed。REPAIR-3）。エラーの message は固定文言で、パス・errno を含めない。
-/// errno の写像: 不在 `ENOENT` → `NotFound`、非ディレクトリ・symlink（`ENOTDIR`・`ELOOP`）→ `InvalidArgument`、
-/// `EACCES`・`EPERM` → `PermissionDenied`、その他 → `Internal`。
+/// `Root` は何もしない（pivot_root が cwd を根にしている）。2 の契約と errno の写像は [`open_working_dir`]。
 pub(crate) fn enter_working_dir(
     report: &PivotReport,
     wd: &crate::oci_runtime::ContainerWorkingDir,
@@ -3008,35 +3005,64 @@ pub(crate) fn enter_working_dir(
     if wd.is_root() {
         return Ok(());
     }
-    let map_err = |e: SysError, what: &'static str| {
-        let code = match e {
-            SysError::Os(sys::ENOENT) => ErrorCode::NotFound,
-            SysError::Os(sys::ENOTDIR) | SysError::Os(sys::ELOOP) => ErrorCode::InvalidArgument,
-            other => errno_to_code(other),
-        };
-        ExecError::new(code, STAGE, what)
-    };
-    let mut cur = sys::open_dir_path_nofollow(None, c"/")
-        .map_err(|e| map_err(e, "cannot open the container root"))?;
-    if fd_mount_id(&cur, STAGE)? != report.new_root_mnt_id {
+    let root = sys::open_dir_path_nofollow(None, c"/")
+        .map_err(|e| working_dir_error(e, "cannot open the container root"))?;
+    if fd_mount_id(&root, STAGE)? != report.new_root_mnt_id {
         return Err(ExecError::new(
             ErrorCode::FailedPrecondition,
             STAGE,
             "/ is not the root prepared by pivot_root",
         ));
     }
+    let dir = open_working_dir(root.as_fd(), wd)?;
+    change_to_working_dir(dir.as_ref().unwrap_or(&root).as_fd())
+}
+
+/// 照合済みの `root` から `wd` を 1 要素ずつ symlink 非追従で開く（launch と exec の共用。OCI-1・SUP-6・SEC-1）。
+///
+/// - 前提: `root` は呼び出し側がコンテナの `/` と照合した fd
+/// - 戻り値: 作業ディレクトリの fd。`wd` が根なら `None`（`root` をそのまま使う）
+/// - エラー（段 `WorkingDir`）: 不在は `NotFound`、非ディレクトリ・symlink は `InvalidArgument`（Docker / runc と異なり
+///   追従しない。REPAIR-3）、`EACCES`・`EPERM` は `PermissionDenied`、その他は `Internal`。message にパス・errno を含めない
+pub(crate) fn open_working_dir(
+    root: BorrowedFd<'_>,
+    wd: &crate::oci_runtime::ContainerWorkingDir,
+) -> Result<Option<OwnedFd>, ExecError> {
+    let mut cur: Option<OwnedFd> = None;
     for name in wd.components() {
         let c = CString::new(name.as_bytes()).map_err(|_| {
             ExecError::new(
                 ErrorCode::InvalidArgument,
-                STAGE,
-                "process.cwd contains an invalid component",
+                IsolationStage::WorkingDir,
+                "the working directory contains an invalid component",
             )
         })?;
-        cur = sys::open_dir_path_nofollow(Some(cur.as_fd()), &c)
-            .map_err(|e| map_err(e, "process.cwd is missing, not a directory, or a symlink"))?;
+        let parent = cur.as_ref().map_or(root, |fd| fd.as_fd());
+        let next = sys::open_dir_path_nofollow(Some(parent), &c).map_err(|e| {
+            working_dir_error(
+                e,
+                "the working directory is missing, not a directory, or a symlink",
+            )
+        })?;
+        cur = Some(next);
     }
-    sys::change_dir_fd(cur.as_fd()).map_err(|e| map_err(e, "cannot change to process.cwd"))
+    Ok(cur)
+}
+
+/// [`open_working_dir`] が開いた fd へ cwd を移す。
+pub(crate) fn change_to_working_dir(dir: BorrowedFd<'_>) -> Result<(), ExecError> {
+    sys::change_dir_fd(dir)
+        .map_err(|e| working_dir_error(e, "cannot change to the working directory"))
+}
+
+/// 作業ディレクトリの段の errno を写す（契約は [`open_working_dir`]）。
+fn working_dir_error(e: SysError, what: &'static str) -> ExecError {
+    let code = match e {
+        SysError::Os(sys::ENOENT) => ErrorCode::NotFound,
+        SysError::Os(sys::ENOTDIR) | SysError::Os(sys::ELOOP) => ErrorCode::InvalidArgument,
+        other => errno_to_code(other),
+    };
+    ExecError::new(code, IsolationStage::WorkingDir, what)
 }
 
 /// [`make_root_read_only`] の結果。将来の拡張（ステージ列・監査ログ）に備えて非網羅の構造体にする。

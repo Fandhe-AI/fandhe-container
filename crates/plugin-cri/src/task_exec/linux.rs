@@ -564,6 +564,8 @@ impl TaskExecLauncher for ShimExecLauncher {
             StdioMask::from_presence(false, false, false),
             spec.args().to_vec(),
         )
+        // 省略すると `process.cwd` になるため、検査済みの spec の cwd（`/`）をはっきり渡す（#2712）。
+        .and_then(|args| args.with_cwd(spec.cwd().into()))
         .map_err(|_| CriError::invalid_argument("exec request was rejected"))?;
 
         // 終了を待つスレッドは helper の起動より前に作る（`spawn_exec_watcher`）。

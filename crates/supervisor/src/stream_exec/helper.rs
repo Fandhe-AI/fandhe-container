@@ -74,9 +74,10 @@ pub fn is_stream_exec_invocation(first: Option<&OsStr>) -> bool {
 
 /// helper の引数（検証済み）。
 ///
-/// 形式: `--root <絶対パス> --id <ContainerId> --expect-pid <n> --timeout-ms <n> --stdio <0..7> [--tty] -- <argv0> [<arg>...]`。
+/// 形式: `--root <絶対パス> --id <ContainerId> --expect-pid <n> --timeout-ms <n> --stdio <0..7> [--tty] [--cwd <絶対パス>] -- <argv0> [<arg>...]`。
 /// `--tty` は値を持たない flag で、指定時は stdio の fd を受けない（`--stdio 0` のみ。併用は拒否）。
-/// 各オプションはちょうど 1 回。未知（`--env` を含む）・重複・欠落・`--` の欠落・空のコマンドは拒否する。コマンドは
+/// `--cwd` の省略時は `config.json` の `process.cwd`（検証は [`ExecRequest::with_cwd`]。#2712）。
+/// 各オプションはちょうど 1 回（`--tty` と `--cwd` は省略できる）。未知（`--env` を含む）・重複・欠落・`--` の欠落・空のコマンドは拒否する。コマンドは
 /// シェルを通さない argv の配列で、先頭は絶対パスか `/` を含まない名前。件数は `ENTRYPOINT_MAX_ARGS`（CLI の exec と同じ上限。CRI の
 /// Exec の cmd も利用者の任意コマンドのため）を超えた時点で集めるのをやめて拒否し、1 要素と合計のサイズ・NUL は
 /// [`ExecRequest::new`] が検証する。
@@ -90,6 +91,8 @@ pub struct StreamExecArgs {
     stdio: StdioMask,
     /// tty の exec か。`true` のとき `stdio` の mask は 0。
     tty: bool,
+    /// 作業ディレクトリの上書き（検証済み）。
+    cwd: Option<PathBuf>,
     command: Vec<String>,
 }
 
@@ -123,18 +126,19 @@ impl StreamExecArgs {
         if command.len() > ENTRYPOINT_MAX_ARGS {
             return Err(invalid());
         }
-        let first = command.first().ok_or_else(invalid)?;
-        // 先頭の形（`/` を含む相対パスの拒否）・1 要素・合計のサイズと NUL は exec 共通関数の要求と同じ規則で確かめる。
-        ExecRequest::new(first.as_str(), command.iter().cloned())?;
-        Ok(Self {
+        let args = Self {
             root,
             id,
             expect_pid,
             timeout,
             stdio,
             tty: false,
+            cwd: None,
             command,
-        })
+        };
+        // 先頭の形（`/` を含む相対パスの拒否）・1 要素・合計のサイズと NUL は exec 共通関数の要求と同じ規則で確かめる。
+        args.request()?;
+        Ok(args)
     }
 
     /// tty の exec にする（`--tty`。CRI-6）。stdio の fd を 1 本でも受ける組（mask が 0 でない）は `InvalidArgument`
@@ -150,6 +154,23 @@ impl StreamExecArgs {
         }
         self.tty = true;
         Ok(self)
+    }
+
+    /// コマンドの作業ディレクトリを指定する（`--cwd`。違反は `InvalidArgument`）。
+    pub fn with_cwd(mut self, cwd: PathBuf) -> Result<Self, TraitError> {
+        self.cwd = Some(cwd);
+        self.request()?;
+        Ok(self)
+    }
+
+    /// exec 共通関数へ渡す要求（検証は [`ExecRequest`] に任せる）。
+    fn request(&self) -> Result<ExecRequest, TraitError> {
+        let first = self.command.first().ok_or_else(invalid)?;
+        let request = ExecRequest::new(first.as_str(), self.command.iter().cloned())?;
+        match &self.cwd {
+            Some(cwd) => request.with_cwd(cwd),
+            None => Ok(request),
+        }
     }
 
     /// tty の exec か。
@@ -174,6 +195,10 @@ impl StreamExecArgs {
         if self.tty {
             out.push("--tty".into());
         }
+        if let Some(cwd) = &self.cwd {
+            out.push("--cwd".into());
+            out.push(cwd.clone().into_os_string());
+        }
         out.push("--".into());
         out.extend(self.command.iter().map(OsString::from));
         out
@@ -192,6 +217,7 @@ impl StreamExecArgs {
         let mut stdio: Option<String> = None;
         let mut command: Vec<String> = Vec::new();
         let mut tty = false;
+        let mut cwd: Option<OsString> = None;
         let mut separated = false;
         while let Some(arg) = iter.next() {
             if arg == OsStr::new("--") {
@@ -221,6 +247,7 @@ impl StreamExecArgs {
                 Some("--expect-pid") => pid.replace(text(value)?).is_some(),
                 Some("--timeout-ms") => timeout_ms.replace(text(value)?).is_some(),
                 Some("--stdio") => stdio.replace(text(value)?).is_some(),
+                Some("--cwd") => cwd.replace(value).is_some(),
                 _ => return Err(invalid()),
             };
             if taken {
@@ -253,7 +280,11 @@ impl StreamExecArgs {
             stdio,
             command,
         )?;
-        if tty { args.with_tty() } else { Ok(args) }
+        let args = if tty { args.with_tty()? } else { args };
+        match cwd {
+            Some(cwd) => args.with_cwd(cwd.into()),
+            None => Ok(args),
+        }
     }
 
     /// 状態ルート。
@@ -500,14 +531,9 @@ pub fn serve_reporting(
         Ok(sink) => sink,
         Err(e) => return early_trait(HelperStage::AuditSink, &e),
     };
-    let request = match args
-        .command()
-        .first()
-        .map(|first| ExecRequest::new(first.as_str(), args.command().iter().cloned()))
-    {
-        Some(Ok(request)) => request,
-        Some(Err(e)) => return early_trait(HelperStage::Request, &e),
-        None => return early(HelperStage::Request, ErrorCode::InvalidArgument, None),
+    let request = match args.request() {
+        Ok(request) => request,
+        Err(e) => return early_trait(HelperStage::Request, &e),
     };
 
     // 接続（`handover`）は exec の後始末が終わるまで保持する。drop が切断で、supervisor は通知済みの exec 子 cgroup を回収する。
@@ -1215,6 +1241,24 @@ mod tests {
         let plain = StreamExecArgs::parse(good()).unwrap();
         assert!(!plain.tty());
         assert!(!plain.to_args().iter().any(|a| a == "--tty"));
+    }
+
+    /// OCI-1・SUP-6・#2712: `--cwd` は往復し、省略時は渡さない。相対・`..`・重複・値の欠落は `InvalidArgument`。
+    #[test]
+    fn oci1_sup6_2712_cwd_flag_roundtrips_and_rejects_invalid() {
+        let parsed = StreamExecArgs::parse(tty_args("0", &["--tty", "--cwd", "/srv"])).unwrap();
+        assert_eq!(parsed.to_args(), tty_args("0", &["--tty", "--cwd", "/srv"]));
+        let plain = StreamExecArgs::parse(good()).unwrap();
+        assert!(!plain.to_args().iter().any(|a| a == "--cwd"));
+        for bad in [
+            &["--cwd", "srv"][..],
+            &["--cwd", "/srv/../etc"],
+            &["--cwd", "/srv", "--cwd", "/srv"],
+            &["--cwd"],
+        ] {
+            let err = StreamExecArgs::parse(tty_args("0", bad)).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{bad:?}");
+        }
     }
 
     /// SEC-1・REPAIR-2: `--tty` と mask が 0 でない組・重複・値つきの形は `InvalidArgument` で拒否する。

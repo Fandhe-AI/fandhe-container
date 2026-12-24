@@ -10,6 +10,7 @@
 //!
 //! # 照合項目（具体値）
 //! - `echo`: 終了コード 0 → `Healthy`。コマンドの出力は stdout と stderr を結合した `hc-stdout-line\nhc-stderr-line\n`。
+//! - `cwd`: `process.cwd`（`/tmp`）で動く（OCI-1・#2712）。出力は `/tmp\n`。
 //! - `exit3`: 終了コード 3 → `Unhealthy`（結果行は `Exited { code: 3 }`）。出力は `hc-fail\n`。
 //! - `sleep`: 終わらないコマンド。probe の期限（2 秒）で `Timeout` を返し、コマンドは止まる（心拍ファイルが増えなくなる）。
 //! - 名前の argv[0]（#4941）: `probe` はコンテナの `PATH=/` で `/probe` に解決されて `Healthy`。ホストの `PATH` にだけある
@@ -225,6 +226,11 @@ mod linux {
                 let _ = err.flush();
                 std::process::exit(0);
             }
+            Some("cwd") => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                println!("{}", cwd.display());
+                std::process::exit(0);
+            }
             Some("exit3") => {
                 let mut out = std::io::stdout();
                 let _ = out.write_all(b"hc-fail\n");
@@ -342,7 +348,7 @@ mod linux {
         format!(
             r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs","readonly":false}},"hostname":"fandhe-hcreal",
 "process":{{"user":{{"uid":0,"gid":0}},"args":["/probe","--container-probe"],
-"env":["PATH=/","TERM=dumb","LD_LIBRARY_PATH={ld}"],"cwd":"/"}},
+"env":["PATH=/","TERM=dumb","LD_LIBRARY_PATH={ld}"],"cwd":"/tmp"}},
 "mounts":[{{"destination":"{DATA_DEST}","type":"bind","source":"{src}","options":["bind","rw"]}}],
 "linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"uts"}},{{"type":"ipc"}},{{"type":"user"}}]}}}}"#
         )
@@ -554,6 +560,14 @@ mod linux {
             ));
             assert!(rep.helper_reaped);
 
+            // cwd: CRI の Exec と同じ exec の経路で、config の `process.cwd` で動く（OCI-1・SUP-6・#2712）。
+            let probe = make_probe(&["/probe", "--hc-cmd", "cwd"]);
+            assert_eq!(
+                probe.probe(Duration::from_secs(10)),
+                Ok(HealthStatus::Healthy)
+            );
+            assert_eq!(probe.last_report().expect("report").output, b"/tmp\n");
+
             // 名前の argv[0]: コンテナの `PATH=/` で `/probe` に解決される（SUP-4・SUP-6・#4941）。
             let probe = make_probe(&["probe", "--hc-cmd", "echo"]);
             assert_eq!(
@@ -649,7 +663,7 @@ mod linux {
         // 成功行は固定文言（`{}` を含めない）にする。CI の `check-success-lines.sh` が試験ソースの文字列リテラルから
         // 期待行を導出して双方向に照合するため。
         println!(
-            "healthcheck_exec_real: scenario=real-helper echo exit0 healthy, name resolved in container PATH only, exit3 unhealthy, timeout stopped the command"
+            "healthcheck_exec_real: scenario=real-helper echo exit0 healthy, cwd is process.cwd, name resolved in container PATH only, exit3 unhealthy, timeout stopped the command"
         );
     }
 }

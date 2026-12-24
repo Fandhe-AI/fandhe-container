@@ -44,6 +44,13 @@ struct FakeSpawner {
 
 impl HelperSpawner for FakeSpawner {
     fn spawn(&self, args: &StreamExecArgs) -> Result<SpawnedHelper, CriError> {
+        // 受理した spec の cwd（`/`）を必ず渡す。省くと helper は config の `process.cwd` で動く（CRI-5・#2712）。
+        let argv = args.to_args();
+        assert!(
+            argv.windows(2)
+                .any(|w| matches!(w, [k, v] if k == "--cwd" && v == "/")),
+            "{argv:?}"
+        );
         let (plugin_end, helper_end) = UnixStream::pair().expect("pair");
         let script_end = helper_end.try_clone().expect("clone");
         let child = Command::new("/bin/sleep")

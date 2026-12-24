@@ -214,7 +214,7 @@ use super::{
 use crate::capabilities::ContainerCapabilities;
 use crate::landlock::{LandlockRuleset, MountedTargets};
 use crate::launch_isolation::{LaunchIsolationRecord, RecordedMountIdentities, RootIdentity};
-use crate::oci_runtime::{OciConfig, RootfsDir};
+use crate::oci_runtime::{ContainerWorkingDir, OciConfig, RootfsDir};
 use crate::rlimits::{Rlimit, RlimitKind, Rlimits};
 use crate::sys;
 use crate::traits::types::ErrorCode;
@@ -229,9 +229,12 @@ use super::capabilities::{
     apply_default_capabilities_with, clear_supplementary_groups_before_join,
 };
 #[cfg(not(test))]
+use super::change_to_working_dir;
+#[cfg(not(test))]
 use super::landlock::apply_landlock_stage_with;
 #[cfg(test)]
 use super::landlock::testing::apply_landlock_stage_with;
+use super::open_working_dir;
 #[cfg(test)]
 use super::seccomp::testing::{
     apply_default_seccomp_with, apply_default_seccomp_with_listener_threads,
@@ -239,6 +242,8 @@ use super::seccomp::testing::{
 #[cfg(not(test))]
 use super::seccomp::{apply_default_seccomp_with, apply_default_seccomp_with_listener_threads};
 use super::seccomp_listener::ExecListenerSender;
+#[cfg(test)]
+use tests::change_to_working_dir;
 
 /// [`prepare_exec_restrictions`] が `setns` の前に確保した再適用の材料一式。[`reapply_restrictions`] が消費する。
 #[must_use = "prepared restrictions do nothing until passed to reapply_restrictions"]
@@ -277,6 +282,8 @@ pub struct ExecRestrictions {
     /// 開いた fd の識別子と照合する。`prepare_exec_restrictions`（本番の入口）が必ず `Some` にし、`None` は
     /// 識別子を持たない結合試験用の観測関数だけ（`Complete` の再適用は `None` を何も適用する前に拒否する）。
     mounts: Option<MountedTargets>,
+    /// コマンドの作業ディレクトリ。既定は `config.json` の `process.cwd`（[`Self::with_working_dir`] で上書き）。
+    working_dir: ContainerWorkingDir,
 }
 
 /// 制限を exec の対象（pid1）へ束縛する材料（SUP-6・SEC-1・TASK-163.4）。
@@ -308,6 +315,12 @@ impl ExecRestrictions {
     /// （段 `Validate`）で拒否する（listener の受け渡しを省く経路を本番に残さない。fail-closed）。
     pub fn with_seccomp_listener(mut self, sender: ExecListenerSender) -> Self {
         self.seccomp_listener = Some(sender);
+        self
+    }
+
+    /// この exec だけの作業ディレクトリを指定する（既定の `process.cwd` を上書きする。OCI-1・SUP-6・#2712）。
+    pub fn with_working_dir(mut self, working_dir: ContainerWorkingDir) -> Self {
+        self.working_dir = working_dir;
         self
     }
 
@@ -363,7 +376,7 @@ impl UnappliedExecRestriction {
 
 /// 適用を終えたプロセスが exec の入口へ持ち越す材料（非公開。[`ExecReady`] だけが保持する）。
 struct ExecCarry {
-    /// 参加後に照合した `/`（`O_PATH`）。コマンドの cwd を照合済みの root へ置く起点。
+    /// 参加後に照合した `/`（`O_PATH`）。pty の割り当ての起点。
     root: OwnedFd,
     /// fork 前の `Threads: 1` 確認に使う、`setns` 前に開いた status fd。
     threads: ThreadCountSource,
@@ -540,14 +553,13 @@ impl ExecReady {
     /// 持ち越した材料を取り出す（exec の入口だけが呼ぶ。`ExecReady` を消費する）。
     pub(super) fn into_parts(self) -> ExecReadyParts {
         let ExecCarry {
-            root,
+            root: _,
             threads,
             owner_pid,
             deferred_fsize,
             seal_policy,
         } = self.carry;
         ExecReadyParts {
-            root,
             threads,
             owner_pid,
             deferred_fsize,
@@ -585,7 +597,6 @@ impl ExecReady {
 
 /// [`ExecReady::into_parts`] が返す持ち越し材料（exec の入口が使う）。
 pub(super) struct ExecReadyParts {
-    pub(super) root: OwnedFd,
     pub(super) threads: ThreadCountSource,
     pub(super) owner_pid: u32,
     /// 子が複製の完成後に適用する `RLIMIT_FSIZE`（[`ExecCarry::deferred_fsize`]）。
@@ -665,12 +676,14 @@ pub fn prepare_exec_restrictions(
         UserNsRelation::Distinct { .. } => Some(target.user_id_maps()?),
     };
     let user = exec_user_from_config(config, &relation, maps.as_ref())?;
+    let working_dir = working_dir_from_config(config)?;
     // 旧記録（識別子なし）の拒否は、不可逆な補助グループの消去より前に行う（#3201）。
     let mounts = recorded_mounts_for_exec(launch)?;
     let mut restrictions = prepare_with_launch(launch, launch.root(), rlimits, binding)?;
     restrictions.mounts = Some(mounts);
     restrictions.ids = user.ids;
     restrictions.groups = user.groups;
+    restrictions.working_dir = working_dir;
     // 準備の最後（ここまでの失敗では何も変えない）に、補助グループを参加の **前** に空にする。対象の user
     // namespace へ入った後では `setgroups` が `deny` で消せず、exec を起動したプロセスのホスト側の補助グループを
     // 持ち込んでしまうため（#1457）。不可逆で、以後このプロセスは exec 専用として使い捨てる。
@@ -686,6 +699,22 @@ pub fn prepare_exec_restrictions(
         PreJoinGroups::DeferredUntilJoin => None,
     };
     Ok(restrictions)
+}
+
+/// `config.json` の `process.cwd` を launch と同じ規則で検証する（OCI-1・SUP-6・#2712）。
+///
+/// 絶対パスでない・`..` を含むなどの値と、`process` が無い config は `InvalidArgument`（段 `Validate`）。
+fn working_dir_from_config(config: &OciConfig) -> Result<ContainerWorkingDir, ExecError> {
+    config
+        .process()
+        .and_then(|process| ContainerWorkingDir::parse(process.cwd()))
+        .ok_or_else(|| {
+            ExecError::new(
+                ErrorCode::InvalidArgument,
+                IsolationStage::Validate,
+                "process.cwd must be a normalized absolute path without .. components",
+            )
+        })
 }
 
 /// 参加前の補助グループの消去を参加後へ回してよいか（副作用の前に判定するテスト可能な純関数。SUP-6・SEC-1・
@@ -1073,6 +1102,7 @@ fn prepare_with_launch(
             .capabilities()
             .unwrap_or_else(ContainerCapabilities::oci_default),
         mounts: None,
+        working_dir: ContainerWorkingDir::root(),
     })
 }
 
@@ -1173,7 +1203,8 @@ fn open_verified_root(expected: RootIdentity) -> Result<OwnedFd, ExecError> {
 /// `join_namespaces` と `join_cgroup` の **後**、準備したプロセス自身から単一スレッドで呼ぶ。
 /// 適用の前に、参加後の mount namespace が準備時に記録した対象のものであること、参加後の `/` が準備時に
 /// 固定したコンテナの rootfs であることをこの順で照合し、不一致なら何も適用せず拒否する（違反記録つき。
-/// SEC-1）。適用順は launch 経路（`StageKind::ORDER`）の相対順と同じで、rlimit は capability 削減（hard の
+/// SEC-1）。続けて cwd を作業ディレクトリへ移す（失敗は段 `WorkingDir` で、まだ何も適用していない）。
+/// 適用順は launch 経路（`StageKind::ORDER`）の相対順と同じで、rlimit は capability 削減（hard の
 /// 引き上げができなくなる）と seccomp（`prlimit64` を許す必要が生じない）の前に置く。Landlock のルールパスは
 /// 照合済みの `/` を起点に辿る。最初の失敗で打ち切る。失敗後の制限は部分的に載った不定状態のため、
 /// 呼び出し側は続行せず終了すること。
@@ -1220,6 +1251,7 @@ fn reapply_inner(
         seccomp_listener,
         capabilities: allowed_capabilities,
         mounts,
+        working_dir,
     } = restrictions;
     if owner_pid != std::process::id() {
         return Err(ExecError::new(
@@ -1251,6 +1283,10 @@ fn reapply_inner(
             "exec restrictions have no seccomp listener channel; refusing to reapply",
         ));
     }
+    // cwd は launch と同じく uid・gid を切り替える前に移す（切り替えた後では、コンテナの root だけが入れる
+    // `process.cwd` へ移れない）。`setns` が付け替えた cwd は未検証なので、根のときも照合済みの `/` へ移す。
+    let dir = open_working_dir(root.as_fd(), &working_dir)?;
+    change_to_working_dir(dir.as_ref().unwrap_or(&root).as_fd())?;
     // 観測用の空集合では syscall を呼ばず、下で未適用の一覧へ `Rlimits` を載せる。通常は全 16 種が入る。
     let rlimits_skipped = rlimits.is_empty();
     // `RLIMIT_FSIZE` だけは子へ持ち越す（封印した複製の書き込みを妨げない。#1531）。実効値は子が複製の完成後・
@@ -1598,6 +1634,24 @@ mod tests {
     use crate::exec::no_new_privs::testing::{fake, take};
     use crate::sys::SysError;
 
+    thread_local! {
+        /// 偽の cwd の移動が受け取ったディレクトリの同一性。
+        static WORKING_DIRS: std::cell::RefCell<Vec<RootIdentity>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// cwd の移動の偽物（cwd はプロセス全体の状態で、libtest はマルチスレッドのため変えない）。順序と移動先を記録する。
+    pub(super) fn change_to_working_dir(dir: BorrowedFd<'_>) -> Result<(), ExecError> {
+        no_new_privs::testing::rec("working_dir");
+        let identity = RootIdentity::of_dir_fd(dir).expect("directory identity");
+        WORKING_DIRS.with(|c| c.borrow_mut().push(identity));
+        Ok(())
+    }
+
+    fn take_working_dirs() -> Vec<RootIdentity> {
+        WORKING_DIRS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+
     fn dir_fd(path: &Path) -> OwnedFd {
         OwnedFd::from(std::fs::File::open(path).expect("open dir"))
     }
@@ -1626,6 +1680,7 @@ mod tests {
             seccomp_listener: Some(test_listener_sender()),
             capabilities: ContainerCapabilities::oci_default(),
             mounts: Some(MountedTargets::new()),
+            working_dir: ContainerWorkingDir::root(),
         }
     }
 
@@ -1742,6 +1797,7 @@ mod tests {
         assert_eq!(
             taken(),
             vec![
+                "working_dir",
                 "rlimits",
                 "capability_drop",
                 "no_new_privs",
@@ -1794,6 +1850,79 @@ mod tests {
         );
     }
 
+    /// OCI-1・SUP-6・#2712: 指定した作業ディレクトリへ、uid・gid の切り替え（capability 削減の段）より前に移る。
+    /// 指定が根のときも、照合済みの `/` へ移る。
+    #[test]
+    fn oci1_sup6_2712_reapply_enters_working_dir_before_any_restriction() {
+        for path in ["/usr/bin", "/"] {
+            let _ = take();
+            let _ = take_working_dirs();
+            let wd = ContainerWorkingDir::parse(Path::new(path)).expect("cwd");
+            let r = restrictions(std::process::id()).with_working_dir(wd);
+            let _ = reapply_restrictions(r).expect("ok");
+            assert_eq!(take_working_dirs(), [identity_of(Path::new(path))]);
+            assert_eq!(
+                taken().get(..3),
+                Some(&["working_dir", "rlimits", "capability_drop"][..])
+            );
+        }
+    }
+
+    /// OCI-1・SUP-6・SEC-1・#2712: 起動後に cwd が消えた・差し替えられたときの exec は、何も適用せず段 `WorkingDir` で
+    /// 拒否する。不在は `NotFound`、symlink・非ディレクトリは `InvalidArgument`。
+    #[test]
+    fn oci1_sec1_2712_reapply_refuses_missing_or_replaced_working_dir() {
+        let (_guard, dir) = temp_dir("cwd");
+        let dir = dir.canonicalize().expect("canonicalize");
+        std::fs::create_dir(dir.join("real")).expect("mkdir");
+        std::fs::write(dir.join("file"), b"x").expect("write");
+        std::os::unix::fs::symlink("real", dir.join("link")).expect("symlink");
+        for (name, code) in [
+            ("gone", ErrorCode::NotFound),
+            ("file", ErrorCode::InvalidArgument),
+            ("link", ErrorCode::InvalidArgument),
+        ] {
+            let _ = take();
+            let wd = ContainerWorkingDir::parse(&dir.join(name)).expect("cwd");
+            let r = restrictions(std::process::id()).with_working_dir(wd);
+            let e = reapply_restrictions(r).expect_err(name);
+            assert_eq!((e.code, e.stage), (code, IsolationStage::WorkingDir));
+            assert_eq!(
+                e.message,
+                "the working directory is missing, not a directory, or a symlink"
+            );
+            assert_eq!(take(), Vec::<&str>::new());
+        }
+    }
+
+    /// OCI-1・SUP-6・#2712: 既定の作業ディレクトリは `process.cwd`。launch と同じ規則に反する値と `process` の無い
+    /// config は `InvalidArgument`。
+    #[test]
+    fn oci1_sup6_2712_default_working_dir_is_process_cwd() {
+        let of = |process: &str| {
+            let text = format!(r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs"}}{process}}}"#);
+            working_dir_from_config(
+                &crate::oci_runtime::parse_config_bytes(text.as_bytes()).expect("config"),
+            )
+        };
+        let with_cwd = |cwd: &str| {
+            of(&format!(
+                r#","process":{{"user":{{"uid":0,"gid":0}},"cwd":"{cwd}","args":["/bin/app"]}}"#
+            ))
+        };
+        assert_eq!(
+            with_cwd("/srv/app").expect("cwd").components(),
+            ["srv", "app"]
+        );
+        assert!(with_cwd("/").expect("root").is_root());
+        for e in [with_cwd("/srv/../etc").unwrap_err(), of("").unwrap_err()] {
+            assert_eq!(
+                (e.code, e.stage),
+                (ErrorCode::InvalidArgument, IsolationStage::Validate)
+            );
+        }
+    }
+
     /// SUP-6・SEC-1・TASK-163.4: 再適用の適用順は、launch 経路の順序表（`StageKind::ORDER`）から cgroup 参加
     /// （exec では `join_cgroup` が再適用の前に済ませる）を除いた並びと一致する。launch 側で段の追加・順序の
     /// 変更があれば、網羅 `match` のコンパイルエラーかこのテストの失敗として検出する（exec だけ別の順序・
@@ -1808,9 +1937,9 @@ mod tests {
             StageKind::Landlock => Some("landlock"),
             StageKind::Seccomp => Some("seccomp"),
         };
-        let expected: Vec<&str> = StageKind::ORDER
-            .into_iter()
-            .filter_map(recorded_name)
+        // 作業ディレクトリへの移動は launch でもステージ列の前（pivot_root の直後）に行う。
+        let expected: Vec<&str> = std::iter::once("working_dir")
+            .chain(StageKind::ORDER.into_iter().filter_map(recorded_name))
             .collect();
         assert_eq!(StageKind::ORDER.first(), Some(&StageKind::CgroupJoin));
         let _ = take();
@@ -1866,6 +1995,7 @@ mod tests {
             taken(),
             vec![
                 "setgroups_before_join",
+                "working_dir",
                 "rlimits",
                 "capability_drop",
                 "no_new_privs",
@@ -1922,7 +2052,10 @@ mod tests {
         r.rlimits = Rlimits::default();
         let report =
             reapply_inner(r, ReapplyMode::ObservationWithoutCapabilityDrop).expect("observation");
-        assert_eq!(taken(), vec!["no_new_privs", "landlock", "seccomp"]);
+        assert_eq!(
+            taken(),
+            vec!["working_dir", "no_new_privs", "landlock", "seccomp"]
+        );
         assert_eq!(report.rlimits_applied(), 0);
         assert_eq!(report.supplementary_groups(), None);
         assert_eq!(
@@ -1947,7 +2080,13 @@ mod tests {
         .expect("observation");
         assert_eq!(
             taken(),
-            vec!["rlimits", "no_new_privs", "landlock", "seccomp"]
+            vec![
+                "working_dir",
+                "rlimits",
+                "no_new_privs",
+                "landlock",
+                "seccomp"
+            ]
         );
         let _ = crate::exec::rlimits::testing::take_sets();
         assert_eq!(
@@ -1965,7 +2104,7 @@ mod tests {
         let e = reapply_restrictions(restrictions(std::process::id())).expect_err("rlimit");
         assert_eq!(e.stage, IsolationStage::Rlimits);
         assert_eq!(e.code, ErrorCode::PermissionDenied);
-        assert_eq!(taken(), vec!["rlimits"]);
+        assert_eq!(taken(), vec!["working_dir", "rlimits"]);
         let _ = crate::exec::rlimits::testing::take_sets();
     }
 
@@ -1979,7 +2118,7 @@ mod tests {
         let e = reapply_restrictions(restrictions(std::process::id())).expect_err("capability");
         assert_eq!(e.stage, IsolationStage::CapabilityDrop);
         assert_eq!(e.code, ErrorCode::PermissionDenied);
-        assert_eq!(taken(), vec!["rlimits", "capability_drop"]);
+        assert_eq!(taken(), vec!["working_dir", "rlimits", "capability_drop"]);
         let _ = crate::exec::rlimits::testing::take_sets();
     }
 
@@ -2027,6 +2166,7 @@ mod tests {
         assert_eq!(
             taken(),
             vec![
+                "working_dir",
                 "rlimits",
                 "capability_drop",
                 "no_new_privs",
@@ -2617,7 +2757,10 @@ mod tests {
         let e = reapply_restrictions(restrictions(std::process::id())).expect_err("nnp fails");
         assert_eq!(e.stage, IsolationStage::NoNewPrivs);
         assert_eq!(e.code, ErrorCode::PermissionDenied);
-        assert_eq!(taken(), vec!["rlimits", "capability_drop", "no_new_privs"]);
+        assert_eq!(
+            taken(),
+            vec!["working_dir", "rlimits", "capability_drop", "no_new_privs"]
+        );
         let _ = crate::exec::rlimits::testing::take_sets();
     }
 
@@ -2634,7 +2777,13 @@ mod tests {
         assert_eq!(e.code, ErrorCode::FailedPrecondition);
         assert_eq!(
             taken(),
-            vec!["rlimits", "capability_drop", "no_new_privs", "landlock"]
+            vec![
+                "working_dir",
+                "rlimits",
+                "capability_drop",
+                "no_new_privs",
+                "landlock"
+            ]
         );
         let _ = crate::exec::rlimits::testing::take_sets();
     }
@@ -2653,6 +2802,7 @@ mod tests {
         assert_eq!(
             taken(),
             vec![
+                "working_dir",
                 "rlimits",
                 "capability_drop",
                 "no_new_privs",

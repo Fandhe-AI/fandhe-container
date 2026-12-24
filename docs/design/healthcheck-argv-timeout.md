@@ -73,8 +73,8 @@ PoC-17（`docs/spec/03-poc/supervisor-model/`）の healthcheck は `execvp`（P
 ### 細部 2: `/` を含む相対パス
 
 - 採用: 拒否（`InvalidArgument`、段 `validate`、`the exec path must be an absolute path or a name without '/'`）
-- 理由: exec の cwd はコンテナの `/` に固定で、cwd 起点の解決に意味のある起点が無い。拒否は後から緩められる
-- 却下: launch と同じ cwd 起点の解決（`Entrypoint::cwd_relative`）。exec では `/` 起点と同じになり、書き方の違いだけで同じものを指す経路が増える
+- 理由: exec の argv[0] の探索は cwd に依らずコンテナの `/` を起点にする。cwd（既定は `process.cwd`。#2712）で探す先が変わる経路を作らない。拒否は後から緩められる
+- 却下: launch と同じ cwd 起点の解決（`Entrypoint::cwd_relative`）。要求ごとの cwd で実行ファイルが変わりうる経路が増える
 
 ### 細部 3: 見つからない・実行できないときの構造化エラー
 

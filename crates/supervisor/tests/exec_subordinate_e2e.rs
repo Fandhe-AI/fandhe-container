@@ -27,7 +27,7 @@
 //! - コンテナ内の pid1（`--container-probe`）: `/data/ready` へ `READY` を書き、親が terminate するまで待つ
 //!   （寿命の上限 60 秒を超えたら終了コード 8。取り残さない。REPAIR-5）
 //! - exec されるコマンド（`--exec-probe <出力先名>`）: コンテナ内の `/proc/self/status` から `Uid:`・`Gid:`・`Groups:`・
-//!   `NoNewPrivs:`・`Seccomp:`・`CapInh:`・`CapPrm:`・`CapEff:`・`CapBnd:`・`CapAmb:` の行を `/data/<出力先名>` へ書く（exec したコマンドの stdio は `/dev/null` で、
+//!   `NoNewPrivs:`・`Seccomp:`・`CapInh:`・`CapPrm:`・`CapEff:`・`CapBnd:`・`CapAmb:` の行と cwd（`Cwd:`）を `/data/<出力先名>` へ書く（exec したコマンドの stdio は `/dev/null` で、
 //!   `ExecOutcome` も出力を持たないため、観測値は bind mount したホストのディレクトリ経由で受ける）
 //!
 //! # 照合項目
@@ -47,6 +47,8 @@
 //!   effective が空になる〔`crates/core/src/exec/reapply.rs`〕。`process.capabilities` は無いので許可集合は OCI 既定。
 //!   core は空でない ambient の指定を拒否する〔#2666〕ため、ambient を与える場面は成り立たない）。期待値が core の定義と
 //!   ずれないよう、マスクを `CapabilitySet::oci_default()` から再計算して突き合わせる
+//! - シナリオ CWD（作業ディレクトリ。OCI-1・SUP-6・SEC-1・#2712）: 既定は `process.cwd`、`with_cwd` の指定が優先。root だけが
+//!   入れる cwd でも非 root の user で動く。消えた・symlink に差し替わった cwd は拒否する（中身は `scenario_cwd` の doc）
 //! - シナリオ B（写像の外の拒否。fail-closed の対照）: 同じコンテナの bundle の `config.json` を、写像の外の uid へ書き換えて
 //!   （exec は呼び出しごとに bundle を読み直す）exec し、`InvalidArgument` で拒否されること・コマンドが起動していないこと
 //!   （出力ファイルが作られない）を照合する。照合後は config を元へ戻す
@@ -212,6 +214,12 @@ mod linux {
     const STATUS_FILE_A: &str = "exec-status";
     const STATUS_FILE_B: &str = "exec-status-b";
     const STATUS_FILE_C: &str = "exec-status-c";
+    /// シナリオ CWD の観測値の出力先と、rootfs に置く作業ディレクトリ。`CWD_ROOT_ONLY` はコンテナの root 所有の 0700。
+    const STATUS_FILE_CWD: &str = "exec-status-cwd";
+    const CWD_DIR: &str = "/workdir";
+    const CWD_ROOT_ONLY: &str = "/root-only";
+    const CWD_REPLACED: &str = "/replaced";
+    const CWD_MISSING: &str = "/missing";
     /// シナリオ OV の観測値の出力先と、lower にだけ置く目印（overlay の top を見ていれば読める）。
     const STATUS_FILE_OV: &str = "exec-status-ov";
     const OV_MARKER_FILE: &str = "ov-marker";
@@ -263,7 +271,7 @@ mod linux {
     /// 終了コード 1 で終わる（待ちが解けない場合に `cargo test --workspace` を止めない。REPAIR-5・#3485）。
     const DEFAULT_PATH_LIMIT: Duration = Duration::from_secs(120);
     /// 段の名前の固定一覧（注入の許可リストを兼ねる）。
-    const STAGES: [&str; 20] = [
+    const STAGES: [&str; 21] = [
         "preconditions",
         "scratch-and-bundle",
         "create",
@@ -272,6 +280,7 @@ mod linux {
         "wait-ready",
         "record-readback",
         "exec-a",
+        "exec-cwd",
         "exec-b",
         "overmount",
         "exec-c",
@@ -852,6 +861,8 @@ mod linux {
                 out.push('\n');
             }
         }
+        let cwd = std::env::current_dir().unwrap_or_default();
+        out.push_str(&format!("Cwd:\t{}\n", cwd.display()));
         let path = format!("{DATA_DEST}/{name}");
         if std::fs::write(&path, out).is_err() {
             std::process::exit(4);
@@ -1462,6 +1473,90 @@ mod linux {
         );
     }
 
+    /// シナリオ CWD（OCI-1・SUP-6・SEC-1・#2712）: 稼働中のコンテナの `config.json` の `process.cwd` を差し替えて exec する
+    /// （exec は呼び出しごとに bundle を読み直す）。
+    /// - 省略時は `process.cwd` で動き、`ExecRequest::with_cwd` の指定が優先される
+    /// - コンテナの root だけが入れる `process.cwd` でも、非 root の user の exec は動く
+    /// - 起動後に消えた・symlink に差し替わった cwd は拒否し、コマンドは起動しない
+    fn scenario_cwd(
+        record: &StateRecord,
+        pidfd: std::os::fd::BorrowedFd<'_>,
+        hostdata: &Path,
+        config_path: &Path,
+        config_a: &str,
+    ) {
+        let rootfs = config_path.with_file_name("rootfs");
+        let host = |p: &str| rootfs.join(p.trim_start_matches('/'));
+        for (dir, mode) in [(CWD_DIR, 0o755), (CWD_ROOT_ONLY, 0o700)] {
+            std::fs::create_dir(host(dir)).expect("create a working directory");
+            std::fs::set_permissions(host(dir), std::fs::Permissions::from_mode(mode))
+                .expect("chmod the working directory");
+        }
+        std::os::unix::fs::symlink(CWD_DIR, host(CWD_REPLACED)).expect("symlink");
+
+        let status = hostdata.join(STATUS_FILE_CWD);
+        let exec = |config_cwd: &str, requested: Option<&str>| {
+            let config = config_a.replace(r#""cwd":"/""#, &format!(r#""cwd":"{config_cwd}""#));
+            std::fs::write(config_path, config).expect("rewrite config.json");
+            let mut request =
+                ExecRequest::new("/probe", ["/probe", "--exec-probe", STATUS_FILE_CWD])
+                    .expect("exec request");
+            if let Some(cwd) = requested {
+                request = request.with_cwd(Path::new(cwd)).expect("exec cwd");
+            }
+            let sink = MemSink(std::sync::Mutex::new(Vec::new()));
+            wait_single_thread();
+            let result = run_command_with_pidfd(record, pidfd, &request, timeout(), &sink);
+            std::fs::write(config_path, config_a).expect("restore config.json");
+            result
+        };
+
+        for (config_cwd, requested, want) in [
+            (CWD_DIR, None, CWD_DIR),
+            (CWD_DIR, Some("/"), "/"),
+            ("/", Some(CWD_DIR), CWD_DIR),
+            (CWD_MISSING, Some("/"), "/"),
+            // uid 1000 では辿れない cwd。移動は launch と同じく user の切り替えの前なので動く。
+            (CWD_ROOT_ONLY, None, CWD_ROOT_ONLY),
+        ] {
+            let outcome = exec(config_cwd, requested).unwrap_or_else(|r| {
+                panic!("exec failed: {:?} {}", r.error.code(), r.error.message())
+            });
+            assert_eq!(
+                outcome.outcome.exit,
+                ExecExit::Command(ChildExit::Exited(0))
+            );
+            let text = std::fs::read_to_string(&status).expect("exec status");
+            assert_eq!(status_value(&text, "Cwd:"), want, "{text:?}");
+            std::fs::remove_file(&status).expect("remove the exec status");
+        }
+        println!(
+            "exec_subordinate_e2e: scenario=exec-cwd default=process.cwd root-only=entered requested cwd overrides it"
+        );
+
+        for (config_cwd, code) in [
+            (CWD_MISSING, ErrorCode::NotFound),
+            (CWD_REPLACED, ErrorCode::InvalidArgument),
+        ] {
+            let refused = match exec(config_cwd, None) {
+                Ok(o) => panic!("cwd {config_cwd} must be refused, got {o:?}"),
+                Err(r) => r,
+            };
+            assert_eq!(refused.error.code(), code);
+            assert_eq!(
+                refused.error.message(),
+                "exec stage working_dir: the working directory is missing, not a directory, or a symlink"
+            );
+            assert!(
+                !status.exists(),
+                "the command must not start in {config_cwd}"
+            );
+        }
+        println!(
+            "exec_subordinate_e2e: scenario=exec-cwd-refused missing=NotFound symlink=InvalidArgument command_started=false"
+        );
+    }
+
     fn scenarios(
         store: &FileStateStore,
         recorder: &OpRecorder,
@@ -1568,6 +1663,9 @@ mod linux {
             println!(
                 "exec_subordinate_e2e: scenario=exec-user-applied uid=1000 gid=1000 groups=2000,3000 via ProductionLauncher create, start and run_command_with_pidfd"
             );
+
+            begin("exec-cwd");
+            scenario_cwd(&record, pidfd, hostdata, config_path, config_a);
 
             begin("exec-b");
             // シナリオ B: 写像の外の uid は exec が拒否し、コマンドは起動しない。uid の範囲の合計 + 1 は写像の外。

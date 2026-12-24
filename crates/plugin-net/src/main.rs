@@ -1,6 +1,6 @@
 //! `fandhe-container-plugin-net` バイナリの入口（PLUG-1・PLUG-11・PLUG-12・NET-1・#4723）。
 //!
-//! 起動側（将来は supervisor。#3074）が bind 済みの UDS へ接続し、`rpc::NetworkRpcHandler` で要求を順に処理する。
+//! 起動側（supervisor の `net_plugin_rpc`）が bind 済みの UDS へ接続し、`rpc::NetworkRpcHandler` で要求を順に処理する。
 //!
 //! - 接続の向き（PLUG-12）: plugin 側は bind / listen を持たない。socket の配置ディレクトリの所有者・権限・symlink は
 //!   起動側の `UdsListener::bind` が検証し、別 UID の相手は `UdsStream::connect` の peer 照合が 1 バイトも送らず切断する

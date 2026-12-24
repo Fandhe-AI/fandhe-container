@@ -1,0 +1,572 @@
+//! plugin-net の RPC の client `net_plugin_rpc` の結合試験（NET-1・PLUG-1・PLUG-12・SEC-1・REPAIR-5・REPAIR-12・#3074）。
+//!
+//! この試験バイナリの複製を偽の plugin として本番と同じ経路（ハッシュの検証・都度起動・UDS）で起動し、台本どおりの応答を
+//! 返させる。root もネットワークの操作も要らない。plugin が受けた要求の順と回数を、偽の plugin が残す記録で照合する。
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU32;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
+use fandhe_container_core::observability::{OpName, OpRecorder};
+use fandhe_container_core::plugin_backend::PeerAuditTarget;
+use fandhe_container_core::plugin_trust::{
+    HashVerifiedPluginFile, TrustedOwners, verify_plugin_dir,
+};
+use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+use fandhe_container_core::traits::{
+    ContainerId, ErrorCode, IpCidr, ListStateRequest, NetworkName, StateStore as _, TraitError,
+};
+use fandhe_container_plugin::{
+    ControlMessage, JsonLinesPeerAuthObserver, NetworkAttachedBody, NetworkNetnsBody,
+    NetworkRequest, NetworkResponse, NetworkRpcCidr, NetworkRpcName, NetworkRpcNetnsPath,
+    OneShotTimeout, PLUGIN_SOCKET_ENV, PluginError, PluginErrorCode, RpcTimeout, RuntimeId,
+    UdsStream, decode_message, encode_message,
+};
+use fandhe_container_supervisor::net_plugin_launch::verify_net_plugin_in_for_test;
+use fandhe_container_supervisor::net_plugin_rpc::{NetPluginClient, NetPluginRpcError};
+
+const FILE: &str = "fandhe-container-plugin-net";
+const IO_WITHIN: Duration = Duration::from_secs(5);
+const DEV: u64 = 4;
+const INO: u64 = 4_026_532_001;
+
+/// bin の複製（書き込み fd を開いている間）と子の起動を重ねない（重なると `ETXTBSY` になりうる）。
+fn spawn_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct NoSink;
+
+impl AuditSink for NoSink {
+    fn record(&self, _record: &AuditRecord) -> Result<(), TraitError> {
+        Ok(())
+    }
+}
+
+fn chmod(p: &Path, mode: u32) {
+    fs::set_permissions(p, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// 検証済みの偽の plugin と、短いパスに置いた状態ルート（macOS の `temp_dir()` は長く `sun_path` を超える）。
+struct Fixture {
+    bin: PathBuf,
+    run: PathBuf,
+    recorder: Arc<OpRecorder>,
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let guard = spawn_lock();
+        let home = if cfg!(target_os = "linux") {
+            PathBuf::from(std::env::var_os("HOME").expect("HOME must be set"))
+        } else {
+            fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp_dir")
+        };
+        if let Err(e) = verify_plugin_dir(&home) {
+            panic!(
+                "PRECONDITION FAILED: {} is not trusted: {:?}",
+                home.display(),
+                e.kind()
+            );
+        }
+        let pid = std::process::id();
+        let bin = home.join(format!("fc-nprb-{pid}-{tag}"));
+        let short = if cfg!(target_os = "linux") {
+            home
+        } else {
+            PathBuf::from("/private/tmp")
+        };
+        let f = Self {
+            bin,
+            run: short.join(format!("fc-npr-{pid}-{tag}")),
+            recorder: Arc::new(OpRecorder::new()),
+            _guard: guard,
+        };
+        for (d, mode) in [(&f.bin, 0o755), (&f.run, 0o700)] {
+            fs::create_dir(d).expect("mkdir");
+            chmod(d, mode);
+        }
+        fs::write(f.log(), "").expect("log");
+        let exe = std::env::current_exe().expect("current_exe");
+        fs::copy(exe, f.bin.join(FILE)).expect("copy exe");
+        chmod(&f.bin.join(FILE), 0o755);
+        f
+    }
+
+    fn state_root(&self) -> PathBuf {
+        self.run.join("s")
+    }
+
+    fn log(&self) -> PathBuf {
+        self.run.join("log")
+    }
+
+    fn store_at(&self, root: PathBuf) -> FileStateStore {
+        FileStateStore::open(StateRoot::resolve(Some(root)).expect("root")).expect("open store")
+    }
+
+    fn plugin(&self) -> HashVerifiedPluginFile {
+        let digest = verify_plugin_dir(&self.bin)
+            .and_then(|d| d.verify_file(FILE.as_ref()))
+            .and_then(|f| f.sha256())
+            .expect("sha256");
+        let list = self.bin.join("allowed-sha256sums");
+        fs::write(&list, format!("{digest}  {FILE}\n")).expect("list");
+        chmod(&list, 0o644);
+        let owners = TrustedOwners::RootOrEffectiveUser;
+        verify_net_plugin_in_for_test(&self.bin, owners, &NoSink, &self.recorder).expect("verify")
+    }
+
+    fn client_at(
+        &self,
+        root: PathBuf,
+        timeout: Duration,
+    ) -> Result<NetPluginClient, NetPluginRpcError> {
+        // libtest は `--` の後をフィルタとして読む。どの試験の名前とも一致しないので、子の実行対象は変わらない。
+        let args = ["fake_plugin_child", "--exact", "--nocapture", "--"];
+        NetPluginClient::new_for_test(
+            self.plugin(),
+            &self.store_at(root),
+            Arc::clone(&self.recorder),
+            args.map(OsString::from).to_vec(),
+            OneShotTimeout::new(timeout).expect("timeout"),
+        )
+    }
+
+    /// 台本 `script`（空白区切り。1 要求で 1 語）を返す偽の plugin への client。前の要求の記録は消す。
+    fn client(&self, script: &str) -> NetPluginClient {
+        fs::write(self.run.join("script"), script).expect("script");
+        fs::write(self.log(), "").expect("log");
+        self.client_at(self.state_root(), OneShotTimeout::default().as_duration())
+            .expect("client")
+    }
+
+    /// plugin が受けた要求の種類を、受けた順で返す。
+    fn requests(&self) -> String {
+        let log = fs::read_to_string(self.log()).expect("read log");
+        log.lines().collect::<Vec<_>>().join(" ")
+    }
+
+    /// 監査へ送ろうとした拒否の件数。client は記録先なし（`Unavailable`）なので、すべて失敗に数えられる。
+    fn audited(&self) -> u64 {
+        let name = OpName::new("plugin_peer_audit").expect("name");
+        self.recorder.snapshot_op(&name).map_or(0, |s| s.failure())
+    }
+
+    /// 記録された plugin-net の操作を (名前, 成功, 失敗) で返す。
+    fn ops(&self) -> Vec<(String, u64, u64)> {
+        self.recorder
+            .snapshot()
+            .iter()
+            .filter(|s| s.name().as_str().starts_with("net_plugin_"))
+            .map(|s| (s.name().as_str().to_owned(), s.success(), s.failure()))
+            .collect()
+    }
+
+    fn attach(&self, script: &str) -> Result<(), NetPluginRpcError> {
+        let client = self.client(script);
+        client.attach(&net(), &app(), Some(fixed())).map(drop)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.bin);
+        let _ = fs::remove_dir_all(&self.run);
+    }
+}
+
+fn net() -> NetworkName {
+    NetworkName::new("front").expect("network")
+}
+
+fn app() -> ContainerId {
+    ContainerId::new("app").expect("container")
+}
+
+fn ip(last: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(10, 88, 0, last))
+}
+
+fn fixed() -> IpCidr {
+    IpCidr::new(ip(9), 24).expect("cidr")
+}
+
+/// 要求への応答を台本の 1 語から作る。`None` は応答せずに切断する。
+fn reply(word: &str, request: NetworkRequest, state_root: &str) -> Option<NetworkResponse> {
+    let name = |s: &str| NetworkRpcName::new(s).expect("name");
+    Some(match (word, request) {
+        ("ok", NetworkRequest::CreateNetwork(b)) => NetworkResponse::NetworkCreated(b),
+        ("ok", NetworkRequest::Detach(b)) => NetworkResponse::Detached(b),
+        ("other", NetworkRequest::CreateNetwork(mut b)) => {
+            b.name = name("other");
+            NetworkResponse::NetworkCreated(b)
+        }
+        ("other", NetworkRequest::Detach(mut b)) => {
+            b.container = RuntimeId::new("other").expect("id");
+            NetworkResponse::Detached(b)
+        }
+        ("pong", _) => NetworkResponse::Pong,
+        ("close", _) => return None,
+        (word, NetworkRequest::Attach(b)) => {
+            let id = b.container.as_str().to_owned();
+            let pin = |p: String| NetworkRpcNetnsPath::new(p).expect("path");
+            let mut body = NetworkAttachedBody {
+                network: b.network,
+                container: b.container,
+                address: b
+                    .address
+                    .unwrap_or(NetworkRpcCidr::new(ip(2), 24).expect("cidr")),
+                gateway: Some(ip(1)),
+                netns: NetworkNetnsBody {
+                    name: name(&id),
+                    path: pin(format!("{state_root}/@netns/{id}")),
+                    dev: DEV,
+                    ino: INO,
+                },
+            };
+            match word {
+                "ok" => {}
+                "network" => body.network = name("other"),
+                "container" => body.container = RuntimeId::new("other").expect("id"),
+                "netns" => body.netns.name = name("other"),
+                "tail" => body.netns.path = pin(format!("{state_root}/@netns/other")),
+                "root" => body.netns.path = pin(format!("/run/other/@netns/{id}")),
+                "address" => body.address = NetworkRpcCidr::new(ip(8), 24).expect("cidr"),
+                other => panic!("unknown script word {other}"),
+            }
+            NetworkResponse::Attached(body)
+        }
+        (word, _) => panic!("script word {word} does not fit the request"),
+    })
+}
+
+/// 偽の plugin の本体。socket を渡されたときだけ動く。
+///
+/// 往復の間に状態ルートを開いて一覧を取り、socket の置き場が状態のエントリに混ざらないことも確かめる。
+#[test]
+fn fake_plugin_child() {
+    let Some(sock) = std::env::var_os(PLUGIN_SOCKET_ENV) else {
+        return;
+    };
+    let args: Vec<String> = std::env::args().collect();
+    let state_root = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--state-root="))
+        .expect("--state-root");
+    let run = Path::new(state_root).parent().expect("parent");
+    let store = StateRoot::resolve(Some(state_root.into())).and_then(FileStateStore::open);
+    let page = ListStateRequest::new(NonZeroU32::MIN).expect("page");
+    let listed = store
+        .and_then(|s| s.list(&page))
+        .expect("the socket must not break the state listing");
+    assert!(listed.records().is_empty());
+
+    let mut s = UdsStream::connect(
+        Path::new(&sock),
+        IO_WITHIN,
+        &mut JsonLinesPeerAuthObserver::new(),
+    )
+    .expect("connect");
+    let t = RpcTimeout::new(IO_WITHIN).expect("timeout");
+    let frame = s.read_frame(t).expect("read");
+    let ControlMessage::Request { id, body } =
+        decode_message::<NetworkRequest>(&frame).expect("decode")
+    else {
+        panic!("expected a request");
+    };
+    let log = run.join("log");
+    let turn = fs::read_to_string(&log).expect("log").lines().count();
+    let kind = match &body {
+        NetworkRequest::CreateNetwork(_) => "create",
+        NetworkRequest::Attach(_) => "attach",
+        NetworkRequest::Detach(_) => "detach",
+        _ => "unexpected",
+    };
+    let mut log = fs::OpenOptions::new().append(true).open(log).expect("open");
+    writeln!(log, "{kind}").expect("append");
+
+    let script = fs::read_to_string(run.join("script")).expect("script");
+    let word = script
+        .split_whitespace()
+        .nth(turn)
+        .expect("more calls than scripted");
+    if word == "hang" {
+        // 応答しない。親が期限で切るまで待つ（子の待ちの上限は親の期限より長い）。
+        let _ = s.read_frame(RpcTimeout::default());
+        return;
+    }
+    let message = match word.strip_prefix("err:") {
+        Some(code) => ControlMessage::Error {
+            id,
+            error: PluginError::new(
+                PluginErrorCode::ALL
+                    .into_iter()
+                    .find(|c| c.as_str() == code)
+                    .expect("known code"),
+                "secret detail from the plugin",
+            ),
+        },
+        None => match reply(word, body, state_root) {
+            Some(body) => ControlMessage::Response { id, body },
+            None => return,
+        },
+    };
+    s.write_frame(&encode_message(&message).expect("encode"), t)
+        .expect("write");
+}
+
+/// NET-1・PLUG-1・REPAIR-4: 作成・接続・切り離しが、それぞれ別の plugin のプロセスで通る。接続の結果は参加先と
+/// アドレスになり、操作ごとに記録される。
+#[test]
+fn net1_3074_create_attach_detach_round_trip() {
+    let f = Fixture::new("ok");
+    let client = f.client("ok ok ok ok");
+    client.create_network(&net(), fixed()).expect("create");
+    let got = client.attach(&net(), &app(), None).expect("attach");
+    let root = fs::canonicalize(f.state_root()).expect("canonicalize");
+    assert_eq!(got.netns.root(), root.join("@netns"));
+    assert_eq!(got.netns.path(), root.join("@netns/app"));
+    assert_eq!(got.netns.identity(), (DEV, INO));
+    assert_eq!(got.address, IpCidr::new(ip(2), 24).expect("cidr"));
+    assert_eq!(got.gateway, Some(ip(1)));
+    client.detach(&net(), &app()).expect("detach");
+    let got = client
+        .attach(&net(), &app(), Some(fixed()))
+        .expect("attach");
+    assert_eq!(got.address, fixed());
+    assert_eq!(f.requests(), "create attach detach attach");
+    assert_eq!(
+        f.ops(),
+        [
+            ("net_plugin_attach".to_owned(), 2, 0),
+            ("net_plugin_create_network".to_owned(), 1, 0),
+            ("net_plugin_detach".to_owned(), 1, 0),
+        ]
+    );
+    let base = fs::metadata(root.join("@plugin-net")).expect("socket base");
+    assert_eq!(base.mode() & 0o7777, 0o700);
+}
+
+/// SEC-1: 応答の network・container・netns 名・pin のパスの末尾と置き場・固定アドレスのどれか 1 つでも要求と違えば、
+/// 1 回切り離し、やり直さずに失敗する。拒否は 1 件ずつ監査へ送る（SEC-4。届いた行は `net_plugin_rpc_audit` が見る）。
+#[test]
+fn sec1_3074_attach_response_for_another_container_is_rejected() {
+    let f = Fixture::new("match");
+    let words = [
+        "network",
+        "container",
+        "netns",
+        "tail",
+        "root",
+        "address",
+        "pong",
+    ];
+    for (audited, word) in (1..).zip(words) {
+        let got = f.attach(&format!("{word} ok"));
+        assert_eq!(got, Err(NetPluginRpcError::ProtocolViolation), "{word}");
+        assert_eq!(f.requests(), "attach detach", "{word}");
+        assert_eq!(f.audited(), audited, "{word}");
+    }
+}
+
+/// REPAIR-5・NET-1: 応答が無いまま期限が切れたら結果不明として 1 回切り離し、やり直さない。応答の前の切断と、
+/// plugin が返した `TIMEOUT` などの、何が残ったか分からないコードも同じ。
+#[test]
+fn repair5_3074_unknown_attach_result_is_detached_once() {
+    let f = Fixture::new("hang");
+    fs::write(f.run.join("script"), "hang ok").expect("script");
+    let client = f
+        .client_at(f.state_root(), Duration::from_secs(5))
+        .expect("client");
+    let got = client.attach(&net(), &app(), None).map(drop);
+    assert_eq!(got, Err(NetPluginRpcError::TimedOut));
+    assert_eq!(f.requests(), "attach detach");
+
+    let got = f.attach("close err:NOT_FOUND");
+    assert_eq!(got, Err(NetPluginRpcError::Unavailable));
+    assert_eq!(f.requests(), "attach detach");
+
+    for (word, code) in [
+        ("TIMEOUT", ErrorCode::Timeout),
+        ("UNAVAILABLE", ErrorCode::Unavailable),
+        ("RESOURCE_EXHAUSTED", ErrorCode::ResourceExhausted),
+    ] {
+        let got = f.attach(&format!("err:{word} ok"));
+        assert_eq!(got, Err(NetPluginRpcError::Rejected(code)));
+        assert_eq!(f.requests(), "attach detach");
+    }
+    // 応答の拒否ではないので、監査へは送らない。
+    assert_eq!(f.audited(), 0);
+}
+
+/// NET-1: `ALREADY_EXISTS`・`INTERNAL` は切り離してから 1 回だけやり直す。切り離しの `NOT_FOUND` は成功と同じに扱う。
+#[test]
+fn net1_3074_already_exists_and_internal_are_detached_and_retried_once() {
+    use {ErrorCode as C, NetPluginRpcError as E};
+    let cases = [
+        ("err:ALREADY_EXISTS ok ok", Ok(()), "attach detach attach"),
+        (
+            "err:ALREADY_EXISTS err:NOT_FOUND ok",
+            Ok(()),
+            "attach detach attach",
+        ),
+        ("err:INTERNAL ok ok", Ok(()), "attach detach attach"),
+        (
+            "err:ALREADY_EXISTS ok err:ALREADY_EXISTS",
+            Err(E::Rejected(C::AlreadyExists)),
+            "attach detach attach",
+        ),
+        (
+            "err:INTERNAL ok err:INTERNAL ok",
+            Err(E::Rejected(C::Internal)),
+            "attach detach attach detach",
+        ),
+        (
+            "err:INTERNAL err:NOT_FOUND err:ALREADY_EXISTS",
+            Err(E::Rejected(C::AlreadyExists)),
+            "attach detach attach",
+        ),
+        (
+            "err:ALREADY_EXISTS ok close ok",
+            Err(E::Unavailable),
+            "attach detach attach detach",
+        ),
+        (
+            "err:INTERNAL ok err:INTERNAL err:INTERNAL",
+            Err(E::MayRemainAttached(C::Internal)),
+            "attach detach attach detach",
+        ),
+    ];
+    let f = Fixture::new("retry");
+    for (script, want, requests) in cases {
+        assert_eq!(f.attach(script), want, "{script}");
+        assert_eq!(f.requests(), requests, "{script}");
+    }
+}
+
+/// NET-1・ERR-1: 切り離しも失敗したら、接続が残りうることが分かる別の種別で返す。code は接続の失敗のもの。
+#[test]
+fn net1_3074_failed_detach_reports_that_the_attachment_may_remain() {
+    use {ErrorCode as C, NetPluginRpcError as E};
+    let cases = [
+        ("err:ALREADY_EXISTS err:INTERNAL", C::AlreadyExists),
+        ("tail other", C::Internal),
+        ("err:TIMEOUT err:TIMEOUT", C::Timeout),
+    ];
+    let f = Fixture::new("remain");
+    for (script, code) in cases {
+        assert_eq!(
+            f.attach(script),
+            Err(E::MayRemainAttached(code)),
+            "{script}"
+        );
+        assert_eq!(f.requests(), "attach detach", "{script}");
+    }
+}
+
+/// ERR-1: 何も作らずに断ったコードは、切り離しもやり直しもせずに返す。plugin の文言は出さない。
+#[test]
+fn err1_3074_rejections_without_side_effects_are_returned_as_is() {
+    use {ErrorCode as C, NetPluginRpcError as E};
+    let f = Fixture::new("reject");
+    for (word, code) in [
+        ("INVALID_ARGUMENT", C::InvalidArgument),
+        ("NOT_FOUND", C::NotFound),
+        ("FAILED_PRECONDITION", C::FailedPrecondition),
+        ("PERMISSION_DENIED", C::PermissionDenied),
+        ("UNIMPLEMENTED", C::Unimplemented),
+    ] {
+        let got = f.attach(&format!("err:{word}")).expect_err("rejected");
+        assert_eq!(got, E::Rejected(code));
+        let t = TraitError::from(got);
+        assert_eq!(
+            (t.code(), t.message()),
+            (code, "network plugin rejected the request")
+        );
+        assert_eq!(f.requests(), "attach");
+    }
+}
+
+/// SEC-1・NET-1: 作成と切り離しの応答も、要求した対象のものかを照合する。切り離しの `NOT_FOUND` は呼び出し側へ返す。
+#[test]
+fn sec1_3074_create_and_detach_responses_are_checked() {
+    let f = Fixture::new("echo");
+    let client = f.client("other other err:NOT_FOUND");
+    assert_eq!(
+        client.create_network(&net(), fixed()),
+        Err(NetPluginRpcError::ProtocolViolation)
+    );
+    assert_eq!(
+        client.detach(&net(), &app()),
+        Err(NetPluginRpcError::ProtocolViolation)
+    );
+    assert_eq!(
+        client.detach(&net(), &app()),
+        Err(NetPluginRpcError::Rejected(ErrorCode::NotFound))
+    );
+    assert_eq!(f.requests(), "create detach detach");
+    assert_eq!(f.audited(), 2);
+}
+
+/// PLUG-12・ERR-2: socket のパスが `sun_path` に収まらない状態ルートは、plugin を起動する前に専用の文言で断る。
+/// 収まる最長（Linux 52・macOS 48 バイト）は通り、1 バイト長いと断る。
+#[test]
+fn plug12_3074_too_long_state_root_is_rejected_before_launch() {
+    let max = if cfg!(target_os = "linux") { 52 } else { 48 };
+    let f = Fixture::new("long");
+    let within = OneShotTimeout::default().as_duration();
+    let used = f.run.as_os_str().len() + 1;
+    assert!(used < max, "PRECONDITION FAILED: HOME is too long");
+    let root = |len: usize| f.run.join("r".repeat(len - used));
+    f.client_at(root(max), within).expect("the longest root");
+    let e = f.client_at(root(max + 1), within).map(drop).unwrap_err();
+    assert_eq!(e, NetPluginRpcError::SocketPathTooLong);
+    // 本番の入口も同じ検査を通る。
+    let (audit, recorder) = (PeerAuditTarget::Unavailable, Arc::clone(&f.recorder));
+    let long = f.store_at(root(max + 1));
+    let got = NetPluginClient::new(f.plugin(), &long, audit, recorder).map(drop);
+    assert_eq!(got, Err(NetPluginRpcError::SocketPathTooLong));
+    let t = TraitError::from(e);
+    assert_eq!(
+        (t.code(), t.message()),
+        (
+            ErrorCode::InvalidArgument,
+            "state root path is too long for the network plugin socket; use a shorter --root"
+        )
+    );
+    assert_eq!(f.requests(), "");
+}
+
+/// PLUG-12・SEC-1: socket の置き場が symlink・他者に開いた権限なら、plugin を起動する前に断る。
+#[test]
+fn plug12_3074_untrusted_socket_dir_is_rejected() {
+    let f = Fixture::new("dir");
+    let within = OneShotTimeout::default().as_duration();
+    drop(f.store_at(f.state_root()));
+    let base = f.state_root().join("@plugin-net");
+
+    let elsewhere = f.run.join("elsewhere");
+    fs::create_dir(&elsewhere).expect("mkdir");
+    chmod(&elsewhere, 0o700);
+    symlink(&elsewhere, &base).expect("symlink");
+    let e = f.client_at(f.state_root(), within).map(drop).unwrap_err();
+    assert_eq!(e, NetPluginRpcError::SocketDirUnavailable);
+
+    fs::remove_file(&base).expect("unlink");
+    fs::create_dir(&base).expect("mkdir");
+    chmod(&base, 0o777);
+    let e = f.client_at(f.state_root(), within).map(drop).unwrap_err();
+    assert_eq!(e, NetPluginRpcError::SocketDirUnavailable);
+    assert_eq!(f.requests(), "");
+}

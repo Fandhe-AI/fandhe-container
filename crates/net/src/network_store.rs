@@ -54,6 +54,7 @@ pub mod ipam_rebuild;
 pub mod member;
 pub mod realized;
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::{NetError, NetErrorCode};
@@ -65,6 +66,13 @@ pub use definition::{
 pub use ipam_rebuild::rebuild_ipam;
 pub use member::{MemberId, MemberIntent, MemberRecord, RecordedPublish};
 pub use realized::{HostGeneration, NetnsIdentity, RealizedIntent, RealizedOp, RealizedRecord};
+
+/// 接続で作る netns の pin の置き場 `<state_root>/@netns`。
+///
+/// plugin-net（pin を置く・消す）と supervisor（参加先のパスを照合する）が同じ値を使う（NET-1・SEC-1）。
+pub fn netns_dir(state_root: &Path) -> PathBuf {
+    state_root.join("@netns")
+}
 
 /// 1 ネットワークに置けるメンバー記録（確定と意図の各々）の最大件数（D13 の /24 と plugin-cri の上限に合わせる）。
 pub const MAX_MEMBERS_PER_NETWORK: usize = 256;

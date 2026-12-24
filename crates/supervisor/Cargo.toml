@@ -114,6 +114,9 @@ exec-test-support = ["fandhe-container-core/exec-test-support"]
 # macOS の VM 保持役（src/vm_keeper.rs）。plugin-macos を core の常駐の入口で起動するため core の `plugin` feature を
 # 有効にする（#2281・MAC-4）。cli は既定の `plugin` feature の下で有効にする（cli の既定のビルドに入り、plugin 無効構成には入らない。PLUG-3）。
 vm-keeper = ["dep:fandhe-container-plugin", "fandhe-container-core/plugin"]
+# net-plugin: plugin-net の RPC の client（src/net_plugin_rpc.rs。NET-1・PLUG-1・#3074）。start から呼ぶまで、有効にするのは
+# 下の自己参照の dev-dependency だけ（cli の既定に入れるかは start への結線で決める）。外部クレートは増えない。
+net-plugin = ["dep:fandhe-container-plugin", "fandhe-container-core/plugin"]
 # start-status-test-support: `SupervisorLaunch::resolve_beside_with_status`（`/proc/self/status` の読み取りだけを差し替える入口）を有効にする。
 # 有効にする経路は試験用だけ: cli の feature `start-status-test-support`・plugin-cri の feature `rootful-test-support`・
 # supervisor 自身の dev-dependency（下記）。製品のビルドには含めない（SEC-5・#4709・REPAIR-12）。依存は増えない。
@@ -127,7 +130,7 @@ cgroup-root-test-support = ["fandhe-container-core/cgroup-root-test-support"]
 # `cargo test --workspace`・`make test-integration` の既定のテスト集合から外れないようにする（TASK-163 追補・#1460）。
 # 通常のビルド（`cargo build`・リリース成果物）は dev-dependency を解決しないため、feature は無効のまま。
 [dev-dependencies]
-fandhe-container-supervisor = { path = ".", features = ["exec-test-support", "vm-keeper", "start-status-test-support", "cgroup-root-test-support"] }
+fandhe-container-supervisor = { path = ".", features = ["exec-test-support", "vm-keeper", "net-plugin", "start-status-test-support", "cgroup-root-test-support"] }
 
 # 自前 FFI 宣言と libc のコンパイル時照合（`src/sys/linux.rs` の `libc_abi`。#1840・#1318・MVM-4・REPAIR-12。
 # 方式は docs/design/ffi-libc-check.md）。dev-dependencies のみで製品コードの依存には入れない。sys は Linux 限定。
@@ -281,6 +284,14 @@ harness = false
 [[test]]
 name = "start_rootfs_pin_audit_relay"
 path = "tests/start_rootfs_pin_audit_relay.rs"
+harness = false
+
+# plugin-net の応答の拒否が、中継（ControlAuditRelay）を通って @audit.log へ届くことの結合試験（SEC-4・SEC-1・NET-1・#3074）。
+# 監査 helper の fork は単一スレッドの呼び出し元を要求するため、単一スレッドの独自 main（harness = false）で動かす。
+# root 不要で既定のテスト集合で実行する（依存は不変）。
+[[test]]
+name = "net_plugin_rpc_audit"
+path = "tests/net_plugin_rpc_audit.rs"
 harness = false
 
 # start の再検証（手順 5 の `load_resource_limits_audited`・手順 8 の `build_spec`）で起きる `mounts[].destination` の

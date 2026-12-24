@@ -9,7 +9,7 @@
 //! - 所有者は root だけ: supervisor の実効 UID はその利用者なので、利用者が持つ bin・一覧・祖先は拒否する
 //! - 環境変数は結果に影響しない: user の探索先は捨て、`PATH` 探索の opt-in（`PATH_SEARCH_ENV`）も効かない
 //! - 一覧は呼び出しごとに読み、キャッシュしない（CORE-1。docs/design/plugin-hash-allowlist.md 3.6）
-//! - 未配線（REPAIR-3）: plugin-net の起動と attach / detach の結線は #3074 で行う
+//! - 起動と attach / detach の往復は `net_plugin_rpc`（feature `net-plugin`）。start への結線は未実装（REPAIR-3・#3074）
 
 use std::path::{Path, PathBuf};
 

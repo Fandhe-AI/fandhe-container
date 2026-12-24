@@ -13,12 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::plugin_backend::{
-    FrameExchange, RUNTIME_RPC_OP_NAMES, RuntimeRpcSession, trait_error_from_plugin,
+    FrameExchange, RUNTIME_RPC_OP_NAMES, RpcCallError, RuntimeRpcSession, trait_error_from_plugin,
 };
 use fandhe_container_core::traits::ErrorCode;
 use fandhe_container_plugin::{
-    ControlMessage, Frame, IdBody, MessageId, PluginError, PluginErrorCode, RuntimeId,
-    RuntimeRequest, RuntimeResponse, decode_message, encode_message,
+    ControlMessage, Frame, IdBody, MessageId, NetworkNameBody, NetworkRequest, NetworkResponse,
+    NetworkRpcName, PluginError, PluginErrorCode, RuntimeId, RuntimeRequest, RuntimeResponse,
+    decode_message, encode_message,
 };
 
 /// 偽の下位経路。応答は前もって積んだフレームを順に返す。
@@ -413,4 +414,96 @@ fn repair4_4663_op_names_are_listed() {
             "plugin_backend_call_encode_failed",
         ]
     );
+}
+
+/// ネットワークの要求だけを受け、積んだ結果を順に返す下位経路。
+struct NetworkExchange(VecDeque<Result<Frame, PluginError>>);
+
+impl FrameExchange for NetworkExchange {
+    fn exchange(&mut self, request: &Frame) -> Result<Frame, PluginError> {
+        let ControlMessage::Request { body, .. } = decode_message::<NetworkRequest>(request)?
+        else {
+            panic!("expected a request envelope");
+        };
+        assert_eq!(body, delete_app());
+        self.0.pop_front().expect("unexpected exchange")
+    }
+}
+
+fn delete_app() -> NetworkRequest {
+    NetworkRequest::DeleteNetwork(NetworkNameBody {
+        name: NetworkRpcName::new("app").unwrap(),
+    })
+}
+
+/// PLUG-1・NET-1・REPAIR-5: ネットワークの型でも同じ検証を通り、同じ `TIMEOUT` でも plugin の応答（セッションは保つ）と
+/// 往復の期限切れ（閉じる）を分けて返す。検査 `accept` の `None` は違反として閉じる。
+#[test]
+fn plug1_3074_call_with_separates_plugin_errors_from_exchange_failures() {
+    let deleted = |id, name: &str| {
+        encode_message(&ControlMessage::Response {
+            id: MessageId::new(id),
+            body: NetworkResponse::NetworkDeleted(NetworkNameBody {
+                name: NetworkRpcName::new(name).unwrap(),
+            }),
+        })
+    };
+    let session = |frames: Vec<Result<Frame, PluginError>>| {
+        RuntimeRpcSession::new(NetworkExchange(frames.into()), Arc::new(OpRecorder::new()))
+    };
+    let call = |s: &mut RuntimeRpcSession<NetworkExchange>| {
+        s.call_with(delete_app(), |r| match r {
+            NetworkResponse::NetworkDeleted(b) if b.name.as_str() == "app" => Some("deleted"),
+            _ => None,
+        })
+        .map_err(|e| match e {
+            RpcCallError::Plugin(e) => ("plugin", e.code(), e.message().to_owned()),
+            RpcCallError::Exchange(e) => ("exchange", e.code(), e.message().to_owned()),
+        })
+    };
+    let closed = || {
+        Err((
+            "exchange",
+            PluginErrorCode::Unavailable,
+            "plugin backend session is closed".to_owned(),
+        ))
+    };
+
+    let mut s = session(vec![
+        Ok(error_response(1, PluginErrorCode::Timeout, "/run/x")),
+        deleted(2, "app"),
+        deleted(3, "other"),
+    ]);
+    assert_eq!(
+        call(&mut s),
+        Err((
+            "plugin",
+            PluginErrorCode::Timeout,
+            "plugin backend returned an error".to_owned()
+        ))
+    );
+    assert_eq!(call(&mut s), Ok("deleted"));
+    assert_eq!(
+        call(&mut s),
+        Err((
+            "exchange",
+            PluginErrorCode::DataLoss,
+            "plugin backend response violated the protocol".to_owned()
+        ))
+    );
+    assert_eq!(call(&mut s), closed());
+
+    let mut s = session(vec![Err(PluginError::new(
+        PluginErrorCode::Timeout,
+        "/run/x",
+    ))]);
+    assert_eq!(
+        call(&mut s),
+        Err((
+            "exchange",
+            PluginErrorCode::Timeout,
+            "plugin backend exchange timed out".to_owned()
+        ))
+    );
+    assert_eq!(call(&mut s), closed());
 }

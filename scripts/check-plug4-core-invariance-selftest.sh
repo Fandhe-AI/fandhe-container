@@ -16,16 +16,16 @@
 #   - PLUG4_BASE_REF 指定時（PR 判定）は HEAD のコミット tree を見る（作業ツリーの未コミット変更を混ぜない）。
 #     未指定時（ローカル実行）は作業ツリーの未コミット変更を含めて複製する
 #   - PLUG4_BASE_REF が解決できなければ失敗する（fail-closed）
-#   - 呼び出し側が増分ビルドを有効にしていても、core のビルドは増分なしで行う（Windows 以外。#5816。小さい
-#     fixture では rlib の揺れが出るとは限らないため、sha256 ではなく build.rs に届く CARGO_INCREMENTAL を見る）
+#   - 呼び出し側が増分ビルドを有効にしていても、core のビルドは増分なしで行う（全 OS。#5816。小さい fixture では
+#     rlib の揺れが出るとは限らないため、sha256 ではなく fixture の build.rs に届く CARGO_INCREMENTAL を見る）
 #   - 空白を含むパスを含む作業ツリー・コミットを複製できる（全 OS）
 #   - symlink を辿らず symlink のまま複製する（Windows 以外）: fixture の core に build.rs を置き、判定
 #     スクリプトが作る一時 workspace（ws）の docs/link が symlink でなければビルドを失敗させる。ローカル
 #     実行（cp -RPp）・PR 判定（git archive | tar）の双方で、symlink が辿られて複製されると成功ケースが
 #     失敗に変わる。fixture の docs/link 自体が symlink にならない環境は前提欠如として失敗する。
 #     Windows の Git Bash は MSYS の既定で `ln -s` がディレクトリの複製になり、実リポの symlink も
-#     core.symlinks=false の checkout では通常ファイルになるため、Windows では build.rs を置かず、
-#     空白を含むパスと複製の経路だけを確かめる（fixture がどちらになったかは実行ログに出す）
+#     core.symlinks=false の checkout では通常ファイルになるため、build.rs は Windows では
+#     symlink を確かめず、空白を含むパスと複製の経路だけを確かめる（fixture がどちらになったかは実行ログに出す）
 #   - Windows runner（core.autocrlf=true）では、git archive が CRLF で展開するため PR 判定のケース 3〜8
 #     （成功・失敗の両経路）が CRLF の ws に対して照合される。ローカル実行（作業ツリー複製）で CRLF の
 #     作業ツリーを照合するのは、ブランチ切り替え後に走る失敗経路のケース 9 だけ（ケース 1 は
@@ -104,13 +104,22 @@ RS
         exit 1
       fi
       echo "fixture: docs/link is a symlink (preservation in the copied workspace is checked by build.rs)"
-      # 判定スクリプトの ws で docs/link が symlink のまま複製されていなければ core のビルドを失敗させる
-      cat >"$fx/crates/core/build.rs" <<'RS'
+      ;;
+  esac
+  # 判定スクリプトの ws で、CARGO_INCREMENTAL が 0 でない（全 OS）か、docs/link が symlink のまま複製されて
+  # いなければ（Windows 以外）、core のビルドを失敗させる
+  cat >"$fx/crates/core/build.rs" <<'RS'
 fn main() {
     println!("cargo::rerun-if-env-changed=CARGO_INCREMENTAL");
     if std::env::var("CARGO_INCREMENTAL").as_deref() != Ok("0") {
         panic!("core must be built with CARGO_INCREMENTAL=0");
     }
+    #[cfg(not(windows))]
+    check_link();
+}
+
+#[cfg(not(windows))]
+fn check_link() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let link = std::path::Path::new(&dir).join("../../docs/link");
     match std::fs::symlink_metadata(&link) {
@@ -119,8 +128,6 @@ fn main() {
     }
 }
 RS
-      ;;
-  esac
   printf 'target/\n' >"$fx/.gitignore"
   cp "$target" "$fx/scripts/check-plug4-core-invariance.sh"
   (cd "$fx" && cargo generate-lockfile --offline >/dev/null 2>&1)

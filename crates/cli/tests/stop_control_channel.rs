@@ -21,6 +21,10 @@ use std::time::{Duration, Instant};
 // kill 後の回収を期限つきにする共有補助（#3303・REPAIR-5）。
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
+// 本物の pull 経路でイメージを作る共有 fixture（使うのは config つきの入口だけ）。
+#[allow(dead_code)]
+#[path = "support/image_fixture.rs"]
+mod image_fixture;
 
 use fandhe_container_cli::commands::run_to;
 use fandhe_container_core::observability::OpRecorder;
@@ -33,6 +37,7 @@ use fandhe_container_core::traits::{
     CgroupScope, ContainerId, ContainerState, ContainerStatus, ExplicitStop, GetStateRequest,
     Signal, StartRequest, StateStore, SupervisionState, TraitError, UpdateStateRequest,
 };
+use fandhe_container_oci::image_management::ImageStore;
 use fandhe_container_supervisor::control::listener::{ControlListener, effective_uid};
 use fandhe_container_supervisor::control::observe::ControlObserver;
 use fandhe_container_supervisor::control::server::{ControlServer, ServeConfig};
@@ -286,8 +291,45 @@ fn argv(root: &Path, rest: &[&str]) -> Vec<OsString> {
 
 /// create → core の start（pid を `pid` に記録）まで進める。
 fn running_container(tag: &str, pid: u32) -> Env {
+    running_container_from(Tmp::new(tag), tag, pid, &[])
+}
+
+/// config 節が `config_section` のイメージから作ったコンテナを [`running_container`] と同じところまで進める。
+fn running_container_with_image(tag: &str, pid: u32, config_section: &str) -> Env {
     let tmp = Tmp::new(tag);
-    let root = tmp.0.join("state");
+    let image = image_args(&tmp, config_section);
+    let image: Vec<&str> = image.iter().map(String::as_str).collect();
+    running_container_from(tmp, tag, pid, &image)
+}
+
+/// config 節が `config_section` のイメージを `tmp` のストアに置き、`create` の `--image-root`・`--image` の引数を返す。
+fn image_args(tmp: &Tmp, config_section: &str) -> Vec<String> {
+    let root = tmp.0.join("images");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = ImageStore::open(&root).unwrap();
+    let image =
+        image_fixture::seed_image_with_config(&store, "stop", &[], None, true, config_section);
+    vec![
+        "--image-root".into(),
+        root.to_str().unwrap().into(),
+        "--image".into(),
+        image.manifest.as_str().into(),
+    ]
+}
+
+/// `create` を本番入口から実行し、終了コードと stderr を返す。
+fn create(root: &Path, bundle: &Path, id: &str, extra: &[&str]) -> (u8, String) {
+    let mut args = vec!["create", "--bundle", bundle.to_str().unwrap()];
+    args.extend(extra);
+    args.push(id);
+    let ex = run_to(argv(root, &args), &mut Vec::new());
+    let mut err = Vec::new();
+    ex.write_stderr(&mut err).unwrap();
+    (ex.exit_code(), String::from_utf8(err).unwrap())
+}
+
+fn make_bundle(tmp: &Tmp) -> PathBuf {
     let bundle = tmp.0.join("bundle");
     std::fs::create_dir_all(bundle.join("rootfs")).unwrap();
     std::fs::write(
@@ -295,23 +337,15 @@ fn running_container(tag: &str, pid: u32) -> Env {
         r#"{"ociVersion":"1.2.0","root":{"path":"rootfs"},"process":{"user":{"uid":0,"gid":0},"args":["/bin/echo","it"],"cwd":"/"},"linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"user"},{"type":"uts"},{"type":"ipc"}]}}"#,
     )
     .unwrap();
-    let mut out = Vec::new();
-    let ex = run_to(
-        argv(
-            &root,
-            &["create", "--bundle", bundle.to_str().unwrap(), tag],
-        ),
-        &mut out,
-    );
+    bundle
+}
+
+fn running_container_from(tmp: Tmp, tag: &str, pid: u32, extra: &[&str]) -> Env {
+    let root = tmp.0.join("state");
+    let bundle = make_bundle(&tmp);
+    let (code, err) = create(&root, &bundle, tag, extra);
     // 失敗時の原因（TIMEOUT か ResourceExhausted か等）を見分けられるよう stderr を assert の文言へ含める（#2834）。
-    let mut err = Vec::new();
-    ex.write_stderr(&mut err).unwrap();
-    assert_eq!(
-        ex.exit_code(),
-        0,
-        "create failed: {}",
-        String::from_utf8_lossy(&err)
-    );
+    assert_eq!(code, 0, "create failed: {err}");
     let id = ContainerId::new(tag).unwrap();
     let store = FileStateStore::open(StateRoot::from_override(root.clone()).unwrap()).unwrap();
     let launcher: Arc<dyn ProcessLauncher> = Arc::new(PidLauncher(pid));
@@ -473,6 +507,91 @@ fn cli1_stop_signal_delivers_the_requested_number_via_supervisor() {
     let (code, out, err) = stop_with_signal(&env, "SIGKILL");
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
     assert_eq!(sup.recorded(), vec![9]);
+}
+
+/// SUP-9・CLI-1・OCI-1: `StopSignal` を持つイメージのコンテナは、`--signal` を省いた stop の最初のシグナルがその値になる。
+#[test]
+fn sup9_cli1_oci1_stop_sends_the_image_stop_signal_first() {
+    let env = running_container_with_image("stopimg", 4250, r#"{"StopSignal":"SIGINT"}"#);
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4250, 2);
+    let (code, out, err) = stop(&env);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    assert_eq!(sup.recorded(), vec![2]);
+    assert_eq!(state_of(&env), (ContainerState::Stopped, Some(130)));
+}
+
+/// SUP-9・CLI-1・OCI-1: `StopSignal` で止まらなければ、猶予の後に SIGKILL へ移る。
+#[test]
+fn sup9_cli1_oci1_image_stop_signal_escalates_to_sigkill() {
+    let env = running_container_with_image("stopimgesc", 4251, r#"{"StopSignal":"SIGQUIT"}"#);
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4251, 9);
+    let (code, out, err) = stop_with(&env, &["--timeout", "0"]);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    assert_eq!(sup.recorded(), vec![3, 9]);
+}
+
+/// SUP-9・CLI-1・OCI-1: `--signal` はイメージの `StopSignal` より優先される。
+#[test]
+fn sup9_cli1_oci1_signal_option_overrides_the_image_stop_signal() {
+    let env = running_container_with_image("stopimgsig", 4252, r#"{"StopSignal":"SIGINT"}"#);
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4252, 10);
+    let (code, out, err) = stop_with_signal(&env, "SIGUSR1");
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    assert_eq!(sup.recorded(), vec![10]);
+}
+
+/// SUP-9・CLI-1・OCI-1: `StopSignal` の無いイメージのコンテナは SIGTERM で止める。
+#[test]
+fn sup9_cli1_oci1_stop_defaults_to_sigterm_without_an_image_stop_signal() {
+    let env = running_container_with_image("stopimgnone", 4253, "{}");
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4253, 15);
+    let (code, out, err) = stop(&env);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    assert_eq!(sup.recorded(), vec![15]);
+}
+
+/// OCI-1・CLI-1・ERR-1: 解釈できない `StopSignal` のイメージの create は `INVALID_ARGUMENT`（2）で、状態を残さない。
+#[test]
+fn oci1_cli1_create_rejects_an_invalid_image_stop_signal() {
+    let tmp = Tmp::new("stopimgbad");
+    let root = tmp.0.join("state");
+    let bundle = make_bundle(&tmp);
+    let image = image_args(&tmp, r#"{"StopSignal":"SIGNOPE"}"#);
+    let image: Vec<&str> = image.iter().map(String::as_str).collect();
+    let (code, err) = create(&root, &bundle, "bad", &image);
+    assert_eq!(code, 2);
+    assert_eq!(
+        err,
+        err_line("create", "INVALID_ARGUMENT", "image stop signal is invalid")
+    );
+    assert!(!root.join("bad").exists());
+}
+
+/// SUP-9・CLI-1・ERR-2: 停止シグナルの記録が壊れていれば何も送らずに失敗し、`--signal` を付ければ止められる。
+#[test]
+fn sup9_err2_stop_rejects_a_broken_stop_signal_record() {
+    let env = running_container_with_image("stopimgrec", 4254, r#"{"StopSignal":"SIGINT"}"#);
+    let path = env.root.join(env.id.as_str()).join("state.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let key = r#""io.fandhe.container.stop-signal":"#;
+    let broken = text.replace(&format!(r#"{key}"2""#), &format!(r#"{key}"0""#));
+    assert_ne!(broken, text);
+    std::fs::write(&path, broken).unwrap();
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4254, 15);
+    let (code, out, err) = stop(&env);
+    assert_eq!((code, out.as_str()), (5, ""));
+    assert_eq!(
+        err,
+        err_line(
+            "stop",
+            "FAILED_PRECONDITION",
+            "the recorded stop signal is invalid"
+        )
+    );
+    assert_eq!(sup.recorded(), Vec::<u8>::new());
+    let (code, _, err) = stop_with_signal(&env, "SIGTERM");
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(sup.recorded(), vec![15]);
 }
 
 /// MAC-4・SUP-9: `--guest-signal-only` の stop は意図つきでシグナルを 1 回だけ送り、動いたままでも成功（0・出力なし）で返る。

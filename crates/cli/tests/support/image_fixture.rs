@@ -101,6 +101,25 @@ pub fn seed_image(
     corrupt_diff_id: Option<usize>,
     record_media_types: bool,
 ) -> SeededImage {
+    seed_image_with_config(
+        store,
+        pull_id,
+        tars,
+        corrupt_diff_id,
+        record_media_types,
+        "{}",
+    )
+}
+
+/// [`seed_image`] に、config 文書の `config` 節（JSON のオブジェクト。例: `{"StopSignal":"SIGINT"}`）を足したもの。
+pub fn seed_image_with_config(
+    store: &ImageStore,
+    pull_id: &str,
+    tars: &[Vec<u8>],
+    corrupt_diff_id: Option<usize>,
+    record_media_types: bool,
+    config_section: &str,
+) -> SeededImage {
     let diff_ids: Vec<String> = tars
         .iter()
         .enumerate()
@@ -114,7 +133,7 @@ pub fn seed_image(
         .collect();
     let ids: Vec<String> = diff_ids.iter().map(|d| format!("\"{d}\"")).collect();
     let config = format!(
-        r#"{{"rootfs":{{"type":"layers","diff_ids":[{}]}}}}"#,
+        r#"{{"config":{config_section},"rootfs":{{"type":"layers","diff_ids":[{}]}}}}"#,
         ids.join(",")
     )
     .into_bytes();

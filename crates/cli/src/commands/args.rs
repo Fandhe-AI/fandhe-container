@@ -148,7 +148,7 @@ pub(super) struct StartArgs {
 pub(super) struct StopArgs {
     pub(super) id: String,
     /// `--signal <名前|番号>` の生の値(未検証。Docker 表記の解釈は `stop_delete` が core の `Signal::parse_notation` に
-    /// 委ねる。未指定は SIGTERM。CLI-1・ERR-1・#2775)。
+    /// 委ねる。未指定は create が記録したイメージの `StopSignal`、無ければ SIGTERM。CLI-1・ERR-1・#2775)。
     pub(super) signal: Option<String>,
     /// `--timeout <秒>`（SIGKILL へ移るまでの猶予。0〜[`STOP_MAX_TIMEOUT_SECS`]。未指定の既定は `stop_delete` が持つ。SUP-9）。
     pub(super) timeout: Option<Duration>,

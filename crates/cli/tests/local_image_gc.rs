@@ -161,16 +161,16 @@ mod linux {
     }
 
     impl Fixture {
-        /// manifest の digest と blob 名は固定の 64 桁の 16 進にする（ストアは blob の内容を digest で照合しない）。
-        /// 先頭 1 つが config、残りが layer。
-        fn new(manifest: char, names: [char; 3], sizes: [usize; 3]) -> Self {
+        /// manifest の digest と layer の blob 名は固定の 64 桁の 16 進にする（ストアは layer の内容を digest で照合しない）。
+        /// 先頭 1 つが config、残りが layer。config は create が読んで照合するので、名前を内容の digest にする。
+        fn new(manifest: char, layers: [char; 2], sizes: [usize; 3]) -> Self {
             let hex = |k: char| std::iter::repeat_n(k, 64).collect::<String>();
             Self {
                 manifest_hex: hex(manifest),
                 blobs: vec![
-                    (hex(names[0]), sizes[0]),
-                    (hex(names[1]), sizes[1]),
-                    (hex(names[2]), sizes[2]),
+                    (config_name(sizes[0]), sizes[0]),
+                    (hex(layers[0]), sizes[1]),
+                    (hex(layers[1]), sizes[2]),
                 ],
             }
         }
@@ -620,7 +620,7 @@ mod linux {
         let (env, mut cleanup) = setup_env()?;
 
         // 在庫: manifest 2 件（共有する blob は無い）と、それぞれにタグ 1 件。
-        let fx_run = Fixture::new('1', ['a', 'b', 'c'], [10, 20, 30]);
+        let fx_run = Fixture::new('1', ['b', 'c'], [10, 20, 30]);
         seed_inventory(&env.images, &fx_run, Some(TAG_RUN))?;
         let img_stop = probe_image(&env)?;
         let fx_stop = &img_stop.fx;
@@ -729,7 +729,7 @@ mod linux {
 
         // D（受け入れ条件 1）: 参照するコンテナが無いイメージは `--force` なしで消え、
         // manifest・config・非共有レイヤーもディスクから消える。
-        let fx_orphan = Fixture::new('3', ['5', '6', '7'], [12, 22, 32]);
+        let fx_orphan = Fixture::new('3', ['6', '7'], [12, 22, 32]);
         seed_inventory(&env.images, &fx_orphan, Some(TAG_ORPHAN))?;
         expect_blobs(&env, &fx_orphan)?;
         let out = run_cli(
@@ -791,7 +791,7 @@ mod linux {
         // prune の後にこの Created のコンテナを start する。
         create_container(&env, &mut cleanup, &id_new, "bundle-new", &fx_stop.digest())?;
         // タグもコンテナ参照も無く、blob も共有しない manifest。prune が空振りでないことを示す。
-        let fx_dangling = Fixture::new('4', ['8', '9', '0'], [13, 23, 33]);
+        let fx_dangling = Fixture::new('4', ['9', '0'], [13, 23, 33]);
         seed_untagged(&env.images, &fx_dangling)?;
         // 別プロセスの store（新規 open）から見えること。永続化されていなければ prune は空振りする。
         expect(
@@ -1003,9 +1003,25 @@ mod linux {
         buf
     }
 
-    /// blob の内容は `noise`。書いた後に `sync_all` で割り当てを確定させる。
+    /// `len` バイトのイメージ config（空の JSON を空白で埋める）。
+    fn config_body(len: usize) -> Vec<u8> {
+        let mut body = b"{}".to_vec();
+        body.resize(len, b' ');
+        body
+    }
+
+    fn config_name(len: usize) -> String {
+        let d = Digest::sha256_of(&config_body(len));
+        d.as_str().trim_start_matches("sha256:").to_string()
+    }
+
+    /// blob の内容は `noise`（名前が [`config_name`] なら [`config_body`]）。書いた後に `sync_all` で割り当てを確定させる。
     fn write_blob(path: &Path, name: &str, len: usize) -> Result<(), String> {
-        let buf = noise(name, len);
+        let buf = if name == config_name(len) {
+            config_body(len)
+        } else {
+            noise(name, len)
+        };
         let mut f = fs::File::create(path).map_err(|e| format!("create blob: {e}"))?;
         f.write_all(&buf).map_err(|e| format!("write blob: {e}"))?;
         f.sync_all().map_err(|e| format!("sync blob: {e}"))

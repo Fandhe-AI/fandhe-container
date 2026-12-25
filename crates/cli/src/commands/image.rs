@@ -75,6 +75,7 @@ const MSG_PRUNE_UNDELETED: &str = "images were pruned but some blob files could 
 const MSG_SCAN_LIMIT: &str = "image store scan limit exceeded";
 const MSG_TAG_LIMIT: &str = "image tag limit exceeded";
 const MSG_REF_LIMIT: &str = "container reference limit exceeded";
+const MSG_CONFIG_LIMIT: &str = "image config limit exceeded";
 pub(super) const MSG_TAG_NOT_FOUND: &str = "image tag not found";
 const MSG_UNPACK_PRECONDITION: &str = "image layers cannot be unpacked; the image layer information may be missing, pull the image again";
 const MSG_UNPACK_DATA_LOSS: &str = "image layer failed verification";
@@ -101,6 +102,8 @@ pub(super) enum Stage {
     Prune,
     /// create / delete のコンテナ参照の登録・解除（`image_refs::StoreImageRefs`。OCI-7）。
     Refs,
+    /// create のイメージ config の読み取り（`image_refs::attach_image_stop_signal`。OCI-1・SUP-9）。
+    Config,
     /// create の `--image` のタグ参照の解決（`image_refs::resolve_create_image`。OCI-7・CLI-1）。
     Resolve,
     /// create `--unpack` のレイヤー展開（`image_unpack::StoreImageRootfsUnpacker`。OCI-7・OCI-1）。
@@ -140,9 +143,10 @@ pub(super) fn failure_message(code: OciErrorCode, stage: Stage) -> &'static str 
         // 参照の登録先は `register_container_ref` の NotFound（manifest が在庫に無い）が主。
         (Stage::Resolve, OciErrorCode::NotFound) => MSG_TAG_NOT_FOUND,
         (Stage::Resolve, OciErrorCode::Timeout) => MSG_LOCKED,
-        (Stage::Refs, OciErrorCode::NotFound) => MSG_IMAGE_NOT_FOUND,
-        (Stage::Refs, OciErrorCode::Timeout) => MSG_LOCKED,
+        (Stage::Refs | Stage::Config, OciErrorCode::NotFound) => MSG_IMAGE_NOT_FOUND,
+        (Stage::Refs | Stage::Config, OciErrorCode::Timeout) => MSG_LOCKED,
         (Stage::Refs, OciErrorCode::ResourceExhausted) => MSG_REF_LIMIT,
+        (Stage::Config, OciErrorCode::ResourceExhausted) => MSG_CONFIG_LIMIT,
         // 展開は在庫の mediaType 未記録・信頼条件違反・検査後の差し替え検出が FailedPrecondition に集まる。
         (Stage::Unpack, OciErrorCode::NotFound) => MSG_IMAGE_NOT_FOUND,
         (Stage::Unpack, OciErrorCode::FailedPrecondition) => MSG_UNPACK_PRECONDITION,
@@ -2136,6 +2140,7 @@ mod tests {
                 Stage::Tag,
                 Stage::Prune,
                 Stage::Refs,
+                Stage::Config,
             ] {
                 let m = failure_message(c, s);
                 assert!(

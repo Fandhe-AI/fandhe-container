@@ -261,8 +261,8 @@ impl ImageStore {
         Ok(body)
     }
 
-    /// 在庫のイメージ（manifest の digest）の config の `config` 節（Entrypoint・Cmd・Env・WorkingDir・User）を返す
-    /// （`stack up` が bundle の `config.json` を組むために呼ぶ。STACK-8・TASK-155・OCI-7・SEC-1・#4638）。
+    /// 在庫のイメージ（manifest の digest）の config の `config` 節（Entrypoint・Cmd・Env・WorkingDir・User・StopSignal）を返す
+    /// （`stack up` が bundle の `config.json` を組むためと、CLI の `create` が StopSignal を記録するために呼ぶ。STACK-8・OCI-1・OCI-7・SEC-1）。
     ///
     /// config blob の信頼条件・上限・digest 照合は [`ImageStore::image_layers`] と同じ。エラー: 在庫に無ければ
     /// `NotFound`、信頼条件違反は `FailedPrecondition`、digest 不一致は `DataLoss`、上限超えは `ResourceExhausted`。

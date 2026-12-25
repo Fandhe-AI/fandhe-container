@@ -8,6 +8,7 @@
 //! - `stop` に `--signal`・`--timeout` を渡さない。create の記録（サービスごとの `stop_signal`・`stop_timeout`）が効く
 //! - 対象は定義の全サービス。ID は `up` と同じ導出（`<project>.<service>`）で、ほかのプロジェクトには触れない
 //! - 削除は戻せない。止まったコンテナの記録・ログ・rootfs（コンテナ内の書き込み）が消える。止める手前で終わる指定は無い
+//! - named volume は中身ごと残し、コンテナへの attach の記録だけを外す（CRI-7）
 //! - ネットワークは、サービスが参照する `external` でない定義だけを最後に消す。使用中なら残して成功
 //! - Linux のみ。非 Linux は `UNIMPLEMENTED`
 
@@ -36,8 +37,10 @@ mod linux {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::state_store::FileStateStore;
     use fandhe_container_core::traits::{ContainerState, ErrorCode, StateRecord};
+    use fandhe_container_core::volume_store::VolumeRoot;
     use fandhe_container_stack::cli::down::{
         DownError, DownFailure, DownStepReport, ServiceStopper, StopError, StopOutcome, down,
     };
@@ -47,6 +50,7 @@ mod linux {
 
     use super::super::args::parse_stop_timeout;
     use super::super::create_network::resolve_publish_privilege;
+    use super::super::create_start::{OP_LOG_ENV, export_ops};
     use super::super::image_refs::STOP_TIMEOUT_ANNOTATION;
     use super::super::image_unpack::UNPACK_DEADLINE;
     use super::super::stop_delete::DEFAULT_STOP_GRACE;
@@ -58,6 +62,7 @@ mod linux {
         LoadedProject, PREPARE_TIMEOUT, check_service_count, child_globals, display_name, err,
         join_names, load_project, open_state, plan_failure_message, write_success,
     };
+    use super::super::up::volumes::detach;
     use super::{CliExit, DownArgs, GlobalArgs, Write};
 
     /// 記録の猶予に足す、子の `stop` を待つ余裕。
@@ -90,6 +95,10 @@ mod linux {
         state_root: PathBuf,
         margin: Duration,
         delete_wait: Duration,
+        /// named volume の管理ルート。決められないとき、または応答が期限を過ぎた後は、その `code`。
+        volume_root: Result<VolumeRoot, ErrorCode>,
+        /// named volume の操作の計測（REPAIR-4）。
+        recorder: Arc<OpRecorder>,
     }
 
     impl ProductionServiceStopper {
@@ -116,8 +125,9 @@ mod linux {
         /// 止まったサービス 1 件のコンテナを削除する。`false` は消す記録が無かった。
         ///
         /// `delete` の `NOT_FOUND` は、記録の image root が無いときにも出る（記録は残る）。記録を読み直し、本当に無い
-        /// ときだけ消えていた扱いにする。どちらの場合も、最後に rootfs の残りを確かめる（[`Self::refuse_residue`]）。
-        fn remove(&self, service: &str) -> Result<bool, ErrorCode> {
+        /// ときだけ消えていた扱いにする。どちらの場合も、最後に rootfs の残りを確かめ（[`Self::refuse_residue`]）、named volume の
+        /// attach の記録を外す（ボリュームは残す。CRI-7）。
+        fn remove(&mut self, service: &str, spec: Option<&Service>) -> Result<bool, ErrorCode> {
             let id = ServiceContainerId::derive(&self.project, service)
                 .map_err(|_| ErrorCode::InvalidArgument)?;
             let absent = || {
@@ -135,7 +145,18 @@ mod linux {
                 }
             };
             self.refuse_residue(&id)?;
-            Ok(removed)
+            // ボリュームを使わない定義では、管理ルートを開けないだけで `down` を失敗にしない。
+            let root = self.volume_root.clone();
+            let detached = root
+                .and_then(|r| detach(r, &self.store, &id, &self.recorder).map_err(|e| e.code()));
+            // 応答しない管理ルートを、残りのサービスの数だけ待たない（REPAIR-5）。
+            if detached == Err(ErrorCode::Timeout) {
+                self.volume_root = Err(ErrorCode::Timeout);
+            }
+            match detached {
+                Err(code) if spec.is_some_and(|s| !s.volumes.is_empty()) => Err(code),
+                _ => Ok(removed),
+            }
         }
 
         /// 記録が無いのに bundle の `rootfs/` が残っていれば `FAILED_PRECONDITION`（消し切れていないのに成功と言わない）。
@@ -237,7 +258,7 @@ mod linux {
         let mut unremoved = Vec::new();
         for step in stopped {
             let service = step.service();
-            let result = match stopper.remove(service) {
+            let result = match stopper.remove(service, toml.services.get(service)) {
                 Ok(true) => "removed",
                 Ok(false) => "absent",
                 Err(code) => {
@@ -394,8 +415,12 @@ mod linux {
             state_root,
             margin: STOP_WAIT_MARGIN,
             delete_wait: DELETE_WAIT,
+            volume_root: VolumeRoot::resolve_default().map_err(|e| e.code()),
+            recorder: Arc::default(),
         };
-        match tear_down(&toml, global, &mut stopper) {
+        let result = tear_down(&toml, global, &mut stopper);
+        export_ops(&stopper.recorder, std::env::var_os(OP_LOG_ENV).as_deref());
+        match result {
             Ok(table) => write_success(stdout, &table),
             Err(e) => e,
         }
@@ -405,11 +430,14 @@ mod linux {
     mod tests {
         use std::time::Instant;
 
+        use fandhe_container_core::observability::OpName;
         use fandhe_container_core::state_store::StateRoot;
         use fandhe_container_core::traits::{
-            Annotations, ContainerId, ContainerStatus, CreateStateRequest, StateStore as _,
-            UpdateStateRequest,
+            AccessMode, Annotations, ContainerId, ContainerStatus, CreateStateRequest, GuestPath,
+            StateStore as _, UpdateStateRequest, VolumeAttachRequest, VolumeCreateRequest,
+            VolumeName, VolumeProvider as _, VolumeSource,
         };
+        use fandhe_container_core::volume_store::FileVolumeStore;
         use fandhe_container_stack::toml_input::parse_compose_toml;
         use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
         use fandhe_container_supervisor::container_options::store::{
@@ -475,6 +503,8 @@ mod linux {
                     state_root,
                     margin,
                     delete_wait: LONG,
+                    volume_root: Ok(VolumeRoot::from_path(&dir.join("volumes")).expect("volumes")),
+                    recorder: Arc::default(),
                 };
                 Self {
                     scratch: Scratch(dir),
@@ -676,6 +706,105 @@ mod linux {
                 std::fs::remove_dir(&rootfs).expect("remove rootfs");
                 assert!(f.down().is_ok(), "{tag}");
             }
+        }
+
+        /// STACK-8・CRI-7・REPAIR-4・#4950: 削除の後に attach の記録だけを外し、ボリュームの中身は残す。外せないときは、
+        /// ボリュームを使うサービスだけを失敗にする。どちらも計測に残る。
+        #[test]
+        fn stack8_cri7_repair4_4950_detach_is_recorded_and_keeps_data() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let mut f = Fixture::new("volumes", "", LONG);
+            let root = f.stopper.volume_root.clone().expect("root");
+            let store = FileVolumeStore::open(&root, f.stopper.store.as_ref(), Arc::default())
+                .expect("store");
+            let volume = VolumeName::new("shop.db").expect("volume");
+            store
+                .create(&VolumeCreateRequest::new(volume.clone()))
+                .expect("create");
+            store
+                .attach(&VolumeAttachRequest::new(
+                    ContainerId::new("shop.web").expect("id"),
+                    VolumeSource::named(volume.clone()),
+                    GuestPath::new("/data").expect("path"),
+                    AccessMode::ReadWrite,
+                ))
+                .expect("attach");
+            let kept = store.data_path(&volume).expect("data").join("kept");
+            std::fs::write(&kept, "user data").expect("write");
+            let attachments = || {
+                std::fs::read_dir(root.path().join("shop.db/_attachments"))
+                    .expect("attachments")
+                    .count()
+            };
+            assert_eq!(attachments(), 1);
+
+            let toml = format!("{TOML}volumes = [\"db:/data\"]\n[volumes.db]\n");
+            let stack = parse_compose_toml(&toml).expect("toml");
+            let table = "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tabsent\ndb\tshop.db\tabsent\n";
+            assert_eq!(f.down_with(&stack).ok().as_deref(), Some(table));
+            assert_eq!(attachments(), 0);
+            assert_eq!(std::fs::read(&kept).expect("kept"), b"user data");
+            let ops = |f: &Fixture, name: &str| {
+                let name = OpName::new(name).expect("op");
+                let stats = f.stopper.recorder.snapshot_op(&name).expect("stats");
+                (stats.success(), stats.failure())
+            };
+            assert_eq!(ops(&f, "volume_detach_container"), (2, 0));
+
+            // 他ユーザーが書ける管理ルートは信頼しない（SEC-4）。`volumes` を持つのは db だけ。
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o777))
+                .expect("chmod");
+            let CliExit::Error(e) = f.down_with(&stack).expect_err("untrusted root") else {
+                panic!("unexpected exit");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (
+                    ErrorCode::PermissionDenied,
+                    "stopped 2 service(s); failed to remove 1 container(s): db"
+                )
+            );
+            assert_eq!(ops(&f, "volume_root_prepare"), (2, 2));
+        }
+
+        /// STACK-8・CRI-7・REPAIR-5・#4950: 管理ルートがまだ無ければ何も作らずに成功する。ロックを取れずに期限が切れたら、
+        /// 残りのサービスでは待ち直さない。失敗にするのは、ボリュームを使うサービスだけ。
+        #[test]
+        fn stack8_cri7_repair5_4950_detach_does_not_wait_twice() {
+            let toml = format!("{TOML}volumes = [\"db:/data\"]\n[volumes.db]\n");
+            let stack = parse_compose_toml(&toml).expect("toml");
+            let mut f = Fixture::new("volumes-wait", "", LONG);
+            let root = f.stopper.volume_root.clone().expect("root");
+            let table = "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tabsent\ndb\tshop.db\tabsent\n";
+            assert_eq!(f.down_with(&stack).ok().as_deref(), Some(table));
+            assert!(!root.path().exists());
+
+            let store = FileVolumeStore::open(&root, f.stopper.store.as_ref(), Arc::default())
+                .expect("store");
+            store
+                .create(&VolumeCreateRequest::new(
+                    VolumeName::new("shop.db").expect("volume"),
+                ))
+                .expect("create");
+            let held = std::fs::File::open(root.path().join("@lock")).expect("lock file");
+            held.lock().expect("lock");
+            let CliExit::Error(e) = f.down_with(&stack).expect_err("locked root") else {
+                panic!("unexpected exit");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (
+                    ErrorCode::Timeout,
+                    "stopped 2 service(s); failed to remove 1 container(s): db"
+                )
+            );
+            let op = OpName::new("volume_detach_container").expect("op");
+            let stats = f.stopper.recorder.snapshot_op(&op).expect("stats");
+            assert_eq!((stats.success(), stats.failure()), (0, 1));
+
+            // 期限切れの後は、ボリュームを使わない定義の `down` を止めない。
+            assert_eq!(f.down().ok().as_deref(), Some(table));
         }
 
         /// STACK-8・ERR-2・#5901・#5908: `stop` が `FAILED_PRECONDITION`（5）で断っても、記録が動いていなければ

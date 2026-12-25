@@ -1117,7 +1117,8 @@ fn down_in(tmp: &Tmp, root: &Path, project: &str, toml: &str) -> (Option<i32>, S
     cmd.arg("--root")
         .arg(root)
         .args(["down", "--project-name", project, "--file"])
-        .arg(&file);
+        .arg(&file)
+        .env("XDG_DATA_HOME", tmp.0.join("data"));
     let out = reap::output_within(&mut cmd, Duration::from_secs(60)).unwrap();
     (
         out.status.code(),

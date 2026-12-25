@@ -146,7 +146,9 @@ impl Dirs {
                 .arg("--root")
                 .arg(&self.state)
                 .args(["down", "--project-name", "shop", "--file"])
-                .arg(file),
+                .arg(file)
+                .env("XDG_DATA_HOME", self.base.join("data"))
+                .env("FANDHE_CONTAINER_OP_LOG", self.base.join("down-op.jsonl")),
         );
         (
             out.status.code(),
@@ -1098,6 +1100,82 @@ fn stack8_5911_second_up_is_already_exists_and_keeps_the_rootfs() {
         )
     );
     assert!(rootfs.join("written").exists());
+}
+
+/// STACK-8・CRI-7・#4950: `down` は消したコンテナの attach の記録だけを外し、ボリュームの中身と、ほかのコンテナの記録は
+/// 残す。記録を外せないときは、ボリュームを使う定義なら失敗を知らせ、使わない定義なら `down` を止めない。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_cri7_4950_down_detaches_and_keeps_volumes() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        AccessMode, ContainerId, GuestPath, VolumeAttachRequest, VolumeCreateRequest, VolumeName,
+        VolumeProvider as _, VolumeSource,
+    };
+    use fandhe_container_core::volume_store::{FileVolumeStore, VolumeRoot};
+
+    let d = Dirs::new("down-volumes");
+    let image = seed(&d);
+    let service =
+        format!("[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\n");
+    let toml = d.write_toml(&service);
+    up_shop(&d, &toml);
+
+    let root = d.base.join("data/fandhe-container/volumes");
+    let state = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("state");
+    let volume_root = VolumeRoot::from_path(&root).expect("root");
+    let store = FileVolumeStore::open(&volume_root, &state, Default::default()).expect("store");
+    let volume = VolumeName::new("shop.db").expect("volume");
+    store
+        .create(&VolumeCreateRequest::new(volume.clone()))
+        .expect("create");
+    for id in ["shop.web", "other.web"] {
+        store
+            .attach(&VolumeAttachRequest::new(
+                ContainerId::new(id).expect("id"),
+                VolumeSource::named(volume.clone()),
+                GuestPath::new("/data").expect("path"),
+                AccessMode::ReadWrite,
+            ))
+            .expect("attach");
+    }
+    let kept = root.join("shop.db/_data/kept");
+    std::fs::write(&kept, "user data").expect("kept");
+    let attachments = || {
+        std::fs::read_dir(root.join("shop.db/_attachments"))
+            .expect("attachments")
+            .count()
+    };
+    assert_eq!(attachments(), 2);
+
+    let (code, stdout, stderr) = d.down(&toml);
+    let table = |result: &str| format!("SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\t{result}\n");
+    assert_eq!((code, stdout), (Some(0), table("removed")), "{stderr}");
+    assert_eq!(attachments(), 1);
+    assert_eq!(std::fs::read(&kept).expect("kept"), b"user data");
+    // 計測は `down` の終わりに書き出す（REPAIR-4）。
+    let ops = std::fs::read_to_string(d.base.join("down-op.jsonl")).expect("op log");
+    let detached = "\"op\":\"volume_detach_container\",\"success\":1,\"failure\":0,\"count\":1,";
+    assert_eq!(ops.matches(detached).count(), 1, "{ops}");
+
+    // 他ユーザーが書ける管理ルートは信頼しない（SEC-4）。
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!((code, stdout), (Some(0), table("absent")), "{stderr}");
+    let toml = d.write_toml(&format!(
+        "{service}volumes = [\"db:/data\"]\n[volumes.db]\n"
+    ));
+    let (code, stdout, stderr) = d.down(&toml);
+    let message = "stopped 1 service(s); failed to remove 1 container(s): web";
+    assert_eq!(
+        (code, stdout, stderr),
+        (
+            Some(6),
+            String::new(),
+            code_line("PERMISSION_DENIED", message)
+        )
+    );
 }
 
 /// STACK-8・NET-6・ERR-1・#5908: 実バイナリの `down` が、参照される定義を消して表に出す。2 回目は `absent`。使用中かを

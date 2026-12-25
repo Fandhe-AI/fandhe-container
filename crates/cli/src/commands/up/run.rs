@@ -652,6 +652,19 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         }
     }
 
+    // `rootfs/` が残る bundle を別の ID の記録が指していれば、作り直して壊す前に断る（STACK-8・SEC-1・#5915）。
+    let scan_store = Arc::clone(&store);
+    let scan_root = state_root.clone();
+    let targets: Vec<(String, String)> = prepared
+        .iter()
+        .map(|(name, p)| (name.clone(), p.id.as_str().to_owned()))
+        .collect();
+    if let Err(e) = super::bundle::bounded_io(PREPARE_TIMEOUT, move || {
+        super::bundle::check_not_shared(scan_store.as_ref(), &scan_root, &targets)
+    }) {
+        return CliExit::Error(e);
+    }
+
     // 4. 副作用はここから。ボリュームは、同じ ID のコンテナが無いと確かめ終えたここで attach する。
     if let Some(root) = volume_root {
         let recorder = Arc::new(OpRecorder::new());

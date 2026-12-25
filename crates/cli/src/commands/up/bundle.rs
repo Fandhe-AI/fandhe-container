@@ -14,22 +14,26 @@
 //!   だけで、network は書かない（ネットワークは `--network` で決まる）。
 //! - 既存の扱い: 残った `rootfs/` は見ず、消しもしない。記録の無い公開済みの木は、続く `create --unpack` の中で core が
 //!   孤児と確かめたときだけ回収し、確かめられなければ `ALREADY_EXISTS` で断る（条件は `docs/design/image-rootfs-lifetime.md`
-//!   の決定 A）。`config.json` と `env/` は作り直す（`delete` は bundle ディレクトリを消さないため、前回の後は
-//!   `config.json` が残っている）。
+//!   の決定 A）。ただし別の ID の記録が指す bundle は、`up` が副作用の前に断る（[`check_not_shared`]）。
+//!   `config.json` と `env/` は作り直す（`delete` は bundle ディレクトリを消さないため、前回の後は `config.json` が残っている）。
 //! - `env/`（資格情報を含みうる）の寿命は `create` の終わりまで。[`EnvDirGuard`] が消し、`up` が SIGKILL されて残った分は
 //!   `delete`（[`remove_env_after_delete`]）か `down`（[`EnvDirGuard::remove`]）が消す。
 
 use std::io::Write as _;
+use std::num::NonZeroU32;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use fandhe_container_core::oci_runtime::parse_config_bytes;
-use fandhe_container_core::traits::ErrorCode;
+use fandhe_container_core::traits::{ErrorCode, ListStateRequest, MAX_PAGE_SIZE, StateStore};
 use fandhe_container_oci::error::OciErrorCode;
 use fandhe_container_oci::layer::extract::ExtractRoot;
 use fandhe_container_stack::cli::up::ProjectName;
 
+use super::super::list_logs::MAX_LIST_PAGES;
 use super::super::stop_delete::warn_up_env_removal;
 use super::prepare::{Prepared, env_file_name};
+use super::run::{display_name, name_pair};
 use crate::error::CliError;
 use crate::json::json_escape;
 
@@ -268,6 +272,75 @@ pub(in crate::commands) fn rootfs_residue(state_root: &Path, id: &str) -> Result
         Some(dir) => dir.child_dir_exists("rootfs").map_err(|e| oci_failure(&e)),
         None => Ok(false),
     }
+}
+
+/// `rootfs/` が残る bundle を別の ID の記録が指していれば `ALREADY_EXISTS` で断る（STACK-8・SEC-1・OCI-7・#5915）。
+///
+/// `services` は（サービス名, コンテナ ID）。[`write_bundle`] は `config.json` と `env/` を作り直すので、手の
+/// `create --bundle` で同じ bundle を使うコンテナがあると、その中身を失う。
+///
+/// - 前提: [`ProjectLock`] の保持中で、`services` の ID の記録が無いと確かめた後、副作用の前に呼ぶ
+/// - 確かめられないとき（一覧の失敗・ページ数の上限・相手の bundle を stat できない）も同じコードで断る。使われて
+///   いないと言えない bundle を壊さないため。同じ条件で core も `rootfs/` を回収せず、続く `create` は必ず失敗する
+///   ので、断って困る構成は無い
+/// - `rootfs/` が無い bundle は見ない（残りは `docs/design/stack-up-wiring.md` の「bundle」）
+pub(super) fn check_not_shared(
+    store: &dyn StateStore,
+    state_root: &Path,
+    services: &[(String, String)],
+) -> Result<(), CliError> {
+    let refuse = |msg: String| Err(CliError::new(ErrorCode::AlreadyExists, msg));
+    let unverified = |service: &str| {
+        refuse(format!(
+            "cannot verify that no other container uses the service bundle ({})",
+            display_name(service)
+        ))
+    };
+    let mut residues = Vec::new();
+    for (service, id) in services {
+        // 調べられない `rootfs`（ディレクトリでない等）も、残っている側として扱う。
+        if !rootfs_residue(state_root, id).unwrap_or(true) {
+            continue;
+        }
+        let path = state_root.join(STACK_DIR).join(BUNDLES_DIR).join(id);
+        match std::fs::metadata(&path) {
+            Ok(m) => residues.push((service, path, (m.dev(), m.ino()))),
+            Err(_) => return unverified(service),
+        }
+    }
+    let Some((first, ..)) = residues.first() else {
+        return Ok(());
+    };
+    let page_size = NonZeroU32::new(MAX_PAGE_SIZE).unwrap_or(NonZeroU32::MIN);
+    let Ok(mut req) = ListStateRequest::new(page_size) else {
+        return unverified(first);
+    };
+    for _ in 0..MAX_LIST_PAGES {
+        let Ok(page) = store.list(&req) else {
+            return unverified(first);
+        };
+        for record in page.records() {
+            let identity = match std::fs::metadata(record.bundle()) {
+                Ok(m) => Some((m.dev(), m.ino())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return unverified(first),
+            };
+            let shared = residues
+                .iter()
+                .find(|(_, path, own)| record.bundle() == path || identity == Some(*own));
+            if let Some((service, ..)) = shared {
+                return refuse(format!(
+                    "the service bundle is used by another container ({})",
+                    name_pair(service, record.id().as_str())
+                ));
+            }
+        }
+        match page.next_cursor() {
+            Some(cursor) => req = req.with_cursor(cursor.clone()),
+            None => return Ok(()),
+        }
+    }
+    unverified(first)
 }
 
 /// bundle の `env/` を木ごと消す（不在は成功）。`env/` が symlink ならリンクだけを消し、先には触れない（SEC-1）。

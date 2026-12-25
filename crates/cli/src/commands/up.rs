@@ -32,19 +32,19 @@ use super::args::{GlobalArgs, UpArgs};
 use crate::error::CliError;
 
 #[cfg(target_os = "linux")]
-mod bundle;
+pub(super) mod bundle;
 #[cfg(target_os = "linux")]
 mod inline_env;
 #[cfg(target_os = "linux")]
-mod launcher;
+pub(super) mod launcher;
 #[cfg(target_os = "linux")]
-mod observe;
+pub(super) mod observe;
 #[cfg(target_os = "linux")]
 mod prepare;
 #[cfg(target_os = "linux")]
 mod provision;
 #[cfg(target_os = "linux")]
-mod run;
+pub(super) mod run;
 
 #[cfg(target_os = "linux")]
 pub(super) use bundle::remove_env_after_delete;

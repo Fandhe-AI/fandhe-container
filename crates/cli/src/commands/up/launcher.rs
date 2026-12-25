@@ -100,42 +100,76 @@ impl ProductionServiceLauncher {
         deadline: Duration,
         phase: Phase,
     ) -> Result<(), LaunchError> {
-        let mut cmd = Command::new(&self.cli_exe);
-        cmd.args(&self.global_args)
-            .args(extra_globals)
-            .args(argv)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
-        // 親（この CLI）が SIGTERM・SIGHUP・SIGKILL 等で終わっても、待ち中の子が残らないようにする（REPAIR-5）。
-        #[cfg(target_os = "linux")]
-        crate::sys::bind_child_to_parent_lifetime(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| phase.failure(ErrorCode::Unavailable, None))?;
-        let limit = Instant::now() + deadline;
-        let status: ExitStatus = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) if Instant::now() >= limit => {
-                    kill_and_reap_bounded(&mut child);
-                    return Err(phase.failure(ErrorCode::Timeout, None));
-                }
-                Ok(None) => std::thread::sleep(POLL_INTERVAL),
-                Err(_) => {
-                    kill_and_reap_bounded(&mut child);
-                    return Err(phase.failure(ErrorCode::Internal, None));
-                }
+        let args = self.global_args.iter().chain(extra_globals).chain(argv);
+        run_cli_child(&self.cli_exe, args, deadline).map_err(|f| phase.failure(f.code, f.exit))
+    }
+}
+
+/// [`run_cli_child`] の失敗。
+pub(in crate::commands) struct ChildFailure {
+    /// 起動できない `UNAVAILABLE`・期限切れ `TIMEOUT`・待ちの失敗とシグナル終了 `INTERNAL`・非ゼロ終了は ERR-2 の表の値。
+    pub(in crate::commands) code: ErrorCode,
+    /// 子の非ゼロの終了コード（終了コードで終わったときだけ）。
+    pub(in crate::commands) exit: Option<std::num::NonZeroU8>,
+}
+
+impl ChildFailure {
+    fn of(code: ErrorCode) -> Self {
+        Self { code, exit: None }
+    }
+}
+
+/// CLI の子プロセスを起動し、`deadline` まで終了を待つ（`up` の `create` / `start`、`down` の `stop`。REPAIR-5）。
+///
+/// - 前提: `exe` は呼び出し元が決めた CLI の実体（`PATH` を探さない）
+/// - 子の入出力: stdin・stdout は `/dev/null`、stderr は継承（子の構造化エラー 1 行が利用者に見える）
+/// - 期限切れ: 子を kill し、回収を [`REAP_DEADLINE`] まで待って `TIMEOUT`
+/// - 親の終了: Linux では `PR_SET_PDEATHSIG` で、待ち中の子も止まる
+pub(in crate::commands) fn run_cli_child<I, S>(
+    exe: &std::path::Path,
+    args: I,
+    deadline: Duration,
+) -> Result<(), ChildFailure>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    // 親（この CLI）が SIGTERM・SIGHUP・SIGKILL 等で終わっても、待ち中の子が残らないようにする（REPAIR-5）。
+    #[cfg(target_os = "linux")]
+    crate::sys::bind_child_to_parent_lifetime(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| ChildFailure::of(ErrorCode::Unavailable))?;
+    let limit = Instant::now() + deadline;
+    let status: ExitStatus = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() >= limit => {
+                kill_and_reap_bounded(&mut child);
+                return Err(ChildFailure::of(ErrorCode::Timeout));
             }
-        };
-        match status.code() {
-            Some(0) => Ok(()),
-            Some(n) => {
-                let code = error_code_for_exit(u8::try_from(n).unwrap_or(1));
-                Err(phase.failure(code, std::num::NonZeroU8::new(u8::try_from(n).unwrap_or(1))))
+            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Err(_) => {
+                kill_and_reap_bounded(&mut child);
+                return Err(ChildFailure::of(ErrorCode::Internal));
             }
-            None => Err(phase.failure(ErrorCode::Internal, None)),
         }
+    };
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(n) => {
+            let exit = u8::try_from(n).unwrap_or(1);
+            Err(ChildFailure {
+                code: error_code_for_exit(exit),
+                exit: std::num::NonZeroU8::new(exit),
+            })
+        }
+        None => Err(ChildFailure::of(ErrorCode::Internal)),
     }
 }
 
@@ -610,6 +644,36 @@ image = "example/db:1"
     fn err2_4638_signaled_child_is_internal() {
         let o = drive("kill -KILL $$", Duration::from_secs(20), false);
         assert_eq!(o.result, Err(("SERVICE_LAUNCH_FAILED".to_owned(), 1)));
+    }
+
+    /// ERR-2・REPAIR-5: 子の終わり方ごとの写し先（成功・非ゼロ終了・起動できない・期限切れ）。
+    #[test]
+    fn err2_repair5_5901_run_cli_child_maps_each_ending() {
+        let sh = std::path::Path::new("/bin/sh");
+        let long = Duration::from_secs(20);
+        let ending = |r: Result<(), ChildFailure>| r.map_err(|f| (f.code, f.exit.map(|n| n.get())));
+        assert_eq!(ending(run_cli_child(sh, ["-c", "exit 0"], long)), Ok(()));
+        assert_eq!(
+            ending(run_cli_child(sh, ["-c", "exit 5"], long)),
+            Err((ErrorCode::FailedPrecondition, Some(5)))
+        );
+        assert_eq!(
+            ending(run_cli_child(sh, ["-c", "exit 200"], long)),
+            Err((ErrorCode::Internal, Some(200)))
+        );
+        let missing = std::path::Path::new("/nonexistent/fandhe-container");
+        assert_eq!(
+            ending(run_cli_child(missing, ["stop"], long)),
+            Err((ErrorCode::Unavailable, None))
+        );
+        assert_eq!(
+            ending(run_cli_child(
+                sh,
+                ["-c", "exec sleep 30"],
+                Duration::from_millis(300)
+            )),
+            Err((ErrorCode::Timeout, None))
+        );
     }
 
     /// REPAIR-5: 親の終了に追従する設定つきでも子は起動でき、通常の終了コードを返す（設定の失敗は spawn の

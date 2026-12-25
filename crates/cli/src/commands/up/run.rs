@@ -27,7 +27,7 @@ use fandhe_container_core::state_store::FileStateStore;
 use fandhe_container_core::traits::{ErrorCode, StateStore as _, TraitError};
 use fandhe_container_stack::cli::up::{
     NetworkPlanError, ProjectName, UpClock, UpError, UpFailure, UpPolicy, UpProject, UpReport,
-    plan_networks, resolve_project_name, up,
+    check_up, plan_networks, resolve_project_name, up,
 };
 use fandhe_container_stack::cli::{MAX_PS_NAME_BYTES, MAX_PS_SERVICES, sanitize_display};
 use fandhe_container_stack::depends_on::wait::DependencyWaitError;
@@ -425,8 +425,8 @@ fn launched_suffix(f: &UpFailure) -> String {
 }
 
 /// 全サービスの `ports` を、子の `create` と同じ検証関数（`check_network_options`）で副作用の前に検証する。
-/// 接続先は stack の `plan_networks` の決定（サービスごとに高々 1 つ）に従う。計画自体の失敗は `up()` の冒頭が
-/// 同じ分類で報告するため、ここでは検証せず委ねる。
+/// 接続先は stack の `plan_networks` の決定（サービスごとに高々 1 つ）に従う。計画自体の失敗は、先に呼ぶ
+/// `check_up` が報告するため、ここでは検証しない。
 fn check_ports(
     services: &BTreeMap<String, Service>,
     networks: &BTreeMap<String, fandhe_container_stack::schema::Network>,
@@ -499,7 +499,7 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
     }
 
     // pasta フラグの整合: ユーザー定義ネットワークに付くサービスが無ければ、ストアに触れる前に拒否する。
-    // 参照名の検証（予約名・未定義）は stack の `plan_networks` が `up()` の冒頭で行う（起動ゼロ）。
+    // 参照名の検証（予約名・未定義）は、下の `check_up` が副作用の前に行う。
     if global.pasta.is_some() && services.values().all(|s| s.networks.is_empty()) {
         return err(
             ErrorCode::InvalidArgument,
@@ -577,7 +577,25 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         prepared.insert(name.clone(), p);
     }
 
-    // 3b. `ports`（`--publish`）の意味検証を副作用の前に行う（構文・ユーザー定義ネットワークとの組・rootless のみ）。
+    // 3b. 起動順（循環・未定義・`completed`）とネットワークの計画を、`up()` の冒頭と同じ検査で副作用の前に確かめる（STACK-8）。
+    let up_project = UpProject {
+        services: &services,
+        networks: &toml.networks,
+    };
+    if let Err(f) = check_up(&up_project) {
+        return failure_exit(&f);
+    }
+    let cli_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => {
+            return err(
+                ErrorCode::FailedPrecondition,
+                "cannot resolve the cli executable path",
+            );
+        }
+    };
+
+    // `ports`（`--publish`）の意味検証を副作用の前に行う（構文・ユーザー定義ネットワークとの組・rootless のみ）。
     // 子の `create` が同じ検証でネットワーク作成後に拒否する事態を防ぐ（STACK-8・NET-9・SEC-1・#4734）。
     if let Err(e) = check_ports(&services, &toml.networks) {
         return CliExit::Error(e);
@@ -643,15 +661,6 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         }
     }
     let ledger: SharedLedger = Rc::new(std::cell::RefCell::new(Ledger::default()));
-    let cli_exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(_) => {
-            return err(
-                ErrorCode::FailedPrecondition,
-                "cannot resolve the cli executable path",
-            );
-        }
-    };
     let (create_deadline, start_deadline) = LauncherConfig::production_deadlines();
     let mut launcher = ProductionServiceLauncher::new(LauncherConfig {
         cli_exe,
@@ -668,10 +677,6 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
     let mut observer = StateObserver::new(std::sync::Arc::clone(&store), Rc::clone(&ledger));
     let mut health = StateHealth::new(std::sync::Arc::clone(&store), Rc::clone(&ledger));
     let mut clock = UpClock::new();
-    let up_project = UpProject {
-        services: &services,
-        networks: &toml.networks,
-    };
     match up(
         &up_project,
         &mut launcher,

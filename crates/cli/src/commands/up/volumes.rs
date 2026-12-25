@@ -13,9 +13,11 @@ use std::sync::Arc;
 
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::oci_runtime::{
-    BindMountSet, DevBindSourceKind, dev_bind_allowlist_kind, parse_config_bytes,
+    BindMountError, BindMountSet, BindMountSpec, DevBindSourceKind, dev_bind_allowlist_kind,
+    parse_config_bytes,
 };
 use fandhe_container_core::state_store::FileStateStore;
+use fandhe_container_core::tmpfs::{DEV_SHM_PATH, TmpfsMountSet};
 use fandhe_container_core::traits::{
     AccessMode, ContainerId, ErrorCode, GuestPath, TraitError, VolumeAttachRequest,
     VolumeCreateRequest, VolumeName, VolumeProvider as _, VolumeSource,
@@ -25,6 +27,7 @@ use fandhe_container_stack::cli::up::{
     ProjectName, ServiceContainerId, VolumePlan, VolumePlanError, plan_volumes,
 };
 use fandhe_container_stack::schema::{Service, Volume};
+use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
 
 use super::super::create_network::PublishPrivilege;
 use super::bundle::{bounded_io, config_json};
@@ -78,7 +81,7 @@ pub(super) fn plan(
     })
 }
 
-/// 計画を `prepared` の bind mount へ写し、`start` が後で断る組（予約先・重複・入れ子・状態ルートとの重なり）を先に断る。
+/// 計画を `prepared` の bind mount へ写し、`start` が後で断る組（予約先・重複・入れ子・状態ルートや tmpfs との重なり）を先に断る。
 ///
 /// - 副作用は無い。失敗の `message` には、該当するサービス名を無害化して添える
 /// - rootful は `UNIMPLEMENTED`（置き場は rootless の利用者ごとにしか決めていない。SEC-5）
@@ -127,6 +130,21 @@ fn bind_service(
     check_binds(p, state_root)
 }
 
+/// 起動時に載る tmpfs（`tmpfs`・`shm_size`・既定の `/dev/shm`）。core の launcher と同じく、`binds` が `/dev/shm` を
+/// 受けるときは既定の `/dev/shm` を除く。
+fn tmpfs_set(p: &Prepared, binds: &BindMountSet) -> Result<TmpfsMountSet, TraitError> {
+    let (shm_size, tmpfs) = (p.spec.shm_size.clone(), p.spec.tmpfs.clone());
+    let set = ContainerOptionsDocument::new(vec![], vec![], None, shm_size, tmpfs)?
+        .to_container_options()?
+        .tmpfs_set()?;
+    let on_shm = |m: &BindMountSpec| m.destination().as_str() == DEV_SHM_PATH;
+    if binds.mounts().iter().any(on_shm) {
+        set.without_default_dev_shm_lenient()
+    } else {
+        Ok(set)
+    }
+}
+
 /// 合成した `config.json` の `mounts` を、core の `start` と同じ検査に通す。
 fn check_binds(p: &Prepared, state_root: &Path) -> Result<(), CliError> {
     let config = parse_config_bytes(config_json(p).as_bytes()).map_err(|_| {
@@ -136,12 +154,13 @@ fn check_binds(p: &Prepared, state_root: &Path) -> Result<(), CliError> {
         )
     })?;
     let state_root = utf8(state_root)?;
-    let set = BindMountSet::from_mounts(config.mounts())
-        .and_then(|set| {
-            set.check_against_protected_trees(&[&state_root])
-                .map(|()| set)
-        })
-        .map_err(|e| CliError::new(e.code(), format!("{} (volumes)", e.message())))?;
+    let rejected =
+        |e: BindMountError| CliError::new(e.code(), format!("{} (volumes)", e.message()));
+    let set = BindMountSet::from_mounts(config.mounts()).map_err(rejected)?;
+    let tmpfs = tmpfs_set(p, &set).map_err(|e| from_trait(&e))?;
+    set.check_against_protected_trees(&[&state_root])
+        .and_then(|()| set.check_against_tmpfs(&tmpfs))
+        .map_err(rejected)?;
     // ボリュームの実体はディレクトリなので、通常ファイルを要る宛先には載らない。
     let file = |d| dev_bind_allowlist_kind(d) == Some(DevBindSourceKind::RegularFile);
     if set.mounts().iter().any(|m| file(m.destination().as_str())) {
@@ -386,6 +405,35 @@ mod tests {
         ] {
             let result = bind(entries, root);
             assert_eq!(result, Err(ErrorCode::InvalidArgument), "{entries} {root}");
+        }
+    }
+
+    /// STACK-8・SEC-1・#4950: サービスの tmpfs と重なる宛先を断る。ボリュームが `/dev/shm` を受けるときに外れるのは、
+    /// 既定の tmpfs だけ（`start` の検査と同じ）。
+    #[test]
+    fn stack8_sec1_4950_bind_service_rejects_tmpfs_overlap() {
+        let bind = |entry: &str, tmpfs: &[&str], shm_size: Option<&str>| {
+            let root = VolumeRoot::from_path(Path::new("/volumes")).expect("root");
+            let (plan, mut p) = web(entry);
+            p.spec.tmpfs = tmpfs.iter().map(|s| (*s).to_owned()).collect();
+            p.spec.shm_size = shm_size.map(str::to_owned);
+            bind_service(&plan, "web", &mut p, &root, Path::new("/state")).map_err(|e| e.code())
+        };
+        for (entry, tmpfs, shm_size) in [
+            ("\"db:/data\"", &["/run", "/database"][..], Some("128m")),
+            ("\"db:/dev/shm/\"", &[], None),
+        ] {
+            assert_eq!(bind(entry, tmpfs, shm_size), Ok(()), "{entry}");
+        }
+        for (entry, tmpfs, shm_size) in [
+            ("\"db:/data\"", &["/data"][..], None),
+            ("\"db:/data\"", &["/data/cache:size=1m"], None),
+            ("\"db:/data/db\"", &["/data"], None),
+            ("\"db:/dev/shm\"", &[], Some("128m")),
+        ] {
+            let result = bind(entry, tmpfs, shm_size);
+            let expected = Err(ErrorCode::InvalidArgument);
+            assert_eq!(result, expected, "{entry} {tmpfs:?} {shm_size:?}");
         }
     }
 }

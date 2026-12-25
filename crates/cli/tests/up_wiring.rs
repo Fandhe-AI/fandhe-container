@@ -568,20 +568,7 @@ fn assert_plan_failure(d: &Dirs, body: &str, exit: i32, code: &str, message: &st
     // JSON の文字列では `\` が `\\` になる。
     assert_eq!(stderr, code_line(code, &message.replace('\\', "\\\\")));
     assert_eq!((got, stdout.as_str()), (exit, ""));
-    let records: Vec<_> = std::fs::read_dir(&d.state)
-        .expect("state")
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.starts_with('@') && n != ".stack")
-        .collect();
-    assert_eq!(records, Vec::<String>::new());
-    // 計画の失敗はプロジェクトのロックの後なので `.stack` はあるが、bundle（ディレクトリ）は無い。
-    let bundles = std::fs::read_dir(d.state.join(".stack"))
-        .expect(".stack")
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .count();
-    assert_eq!(bundles, 0);
+    d.assert_no_side_effects();
 }
 
 /// STACK-8・STACK-2・ERR-1・SEC-1・#5766: 未定義の依存先の名前は、制御文字・bidi 制御・4096 バイト超でも無害化して添える。
@@ -1371,6 +1358,50 @@ fn stack8_sec1_4950_bad_volumes_are_rejected_before_any_side_effect() {
         );
         d.assert_no_side_effects();
         assert!(!d.base.join("data").exists(), "{volumes}");
+    }
+}
+
+/// STACK-8・SEC-1・ERR-1・#4950: 定義だけで決まる失敗（tmpfs との重なり・依存の循環・未対応の `completed`）は、
+/// ボリュームもコンテナも作る前に断る。使えないネットワークは pasta の無い環境では手前で落ちるので、stack の `check_up` の試験で見る。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_4950_definition_errors_are_rejected_before_volumes_are_created() {
+    let d = Dirs::rootless("volumes-static");
+    let image = seed(&d);
+    let base = format!("image = \"{image}\"\ncommand = [\"/bin/true\"]\n");
+    let web = format!("[volumes.db]\n[services.web]\n{base}volumes = [\"db:/data\"]\n");
+    let other = format!("[services.other]\n{base}");
+    for (toml, exit, code, message) in [
+        (
+            format!("{web}tmpfs = [\"/data/cache\"]\n"),
+            2,
+            "INVALID_ARGUMENT",
+            "mounts[0]: bind mount destination overlaps a tmpfs mount (volumes): web",
+        ),
+        (
+            format!(
+                "{web}depends_on = {{ other = \"started\" }}\n{other}depends_on = {{ web = \"started\" }}\n"
+            ),
+            2,
+            "INVALID_ARGUMENT",
+            "depends_on contains a cycle: other -> web -> other",
+        ),
+        (
+            format!("{web}depends_on = {{ other = \"completed\" }}\n{other}"),
+            8,
+            "UNIMPLEMENTED",
+            "dependency condition is not supported yet: web -> other",
+        ),
+    ] {
+        let path = d.write_toml(&toml);
+        let (got, stdout, stderr) = d.up(&path, &["--project-name", "shop"]);
+        assert_eq!(
+            (got, stdout.as_str(), stderr),
+            (exit, "", code_line(code, message)),
+            "{toml}"
+        );
+        d.assert_no_side_effects();
+        assert!(!d.base.join("data").exists(), "{toml}");
     }
 }
 

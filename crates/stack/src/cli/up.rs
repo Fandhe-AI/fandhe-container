@@ -33,7 +33,7 @@ use crate::depends_on::wait::{
 };
 use crate::depends_on::{
     DependsOnError, HealthSource, HealthyWaitOutcome, HealthyWaitPolicy, MonotonicClock, PollClock,
-    StartupStep, plan_startup, require_healthy_dependencies,
+    StartupPlan, StartupStep, plan_startup, require_healthy_dependencies,
 };
 use crate::schema::{DependsOnCondition, Network, Service};
 
@@ -426,6 +426,29 @@ fn precheck(steps: &[StartupStep]) -> Result<(), UpError> {
     Ok(())
 }
 
+/// 定義だけで決まる検査（循環・未定義・`completed`・`[networks]`）を済ませた計画。
+fn plan_all(project: &UpProject<'_>) -> Result<(StartupPlan, NetworkPlan), Box<UpFailure>> {
+    let fail = |error: UpError| {
+        Box::new(UpFailure {
+            error,
+            launched: vec![],
+            networks: vec![],
+        })
+    };
+    let plan = plan_startup(project.services).map_err(|e| fail(UpError::Plan(e)))?;
+    precheck(plan.steps()).map_err(fail)?;
+    let networks =
+        plan_networks(project.services, project.networks).map_err(|e| fail(UpError::Network(e)))?;
+    Ok((plan, networks))
+}
+
+/// [`up`] が冒頭で行う検査だけを行う（STACK-8・TASK-155・MS-12）。副作用は無い。
+///
+/// `up` より前に自分の副作用（ボリュームの作成など）を持つ呼び出し元が、その前に呼ぶ。失敗は `up` と同じ値になる。
+pub fn check_up(project: &UpProject<'_>) -> Result<(), Box<UpFailure>> {
+    plan_all(project).map(|_| ())
+}
+
 /// 依存グラフのトポロジカル順にサービスを起動し、宣言したネットワークへ接続する
 /// （STACK-8・TASK-155.1・TASK-155.2）。
 ///
@@ -450,17 +473,7 @@ where
     C: WaitClock + PollClock,
 {
     let services = project.services;
-    let fail = |error: UpError, launched: Vec<String>| {
-        Box::new(UpFailure {
-            error,
-            launched,
-            networks: vec![],
-        })
-    };
-    let plan = plan_startup(services).map_err(|e| fail(UpError::Plan(e), vec![]))?;
-    precheck(plan.steps()).map_err(|e| fail(e, vec![]))?;
-    let net_plan =
-        plan_networks(services, project.networks).map_err(|e| fail(UpError::Network(e), vec![]))?;
+    let (plan, net_plan) = plan_all(project)?;
 
     let mut report = UpReport::default();
     for request in net_plan.requests() {

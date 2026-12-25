@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use fandhe_container_stack::cli::{
     LaunchError, LaunchRequest, LaunchedService, NetworkPlanError, NetworkProvisionError,
     NetworkProvisioner, NetworkRequest, ProvisionOutcome, ProvisionedNetwork, ServiceLauncher,
-    UpError, UpFailure, UpPolicy, UpProject, UpReport, up,
+    UpError, UpFailure, UpPolicy, UpProject, UpReport, check_up, up,
 };
 use fandhe_container_stack::depends_on::wait::{
     DependencyObservation, DependencyObserver, ObserveError, WaitClock, WaitPolicy,
@@ -273,6 +273,40 @@ fn stack_8_reserved_network_name_launches_nothing() {
     assert_eq!(f.error().code(), "INVALID_NETWORK_NAME");
     assert_eq!(f.error().exit_code().get(), 2);
     assert_nothing_happened(&w);
+}
+
+/// STACK-8・#4950: `check_up` は、定義だけで決まる失敗を `up` と同じ値で返し、使える定義を通す。
+#[test]
+fn stack_8_4950_check_up_reports_what_up_would() {
+    let service = |name: &str, rest: &str| format!("[services.{name}]\nimage = \"x\"\n{rest}");
+    let cycle = service("a", "depends_on = { b = \"started\" }\n")
+        + &service("b", "depends_on = { a = \"started\" }\n");
+    let completed = service("a", "depends_on = { b = \"completed\" }\n") + &service("b", "");
+    for (src, code) in [
+        (cycle, 2),
+        (completed, 8),
+        (single("", "\"nope\""), 2),
+        (single("[networks.host]\n", "\"host\""), 2),
+        (single("[networks.n]\n[networks.m]\n", "\"n\", \"m\""), 8),
+        (single("[networks.n]\ndriver = \"overlay\"\n", "\"n\""), 8),
+    ] {
+        let parsed: ComposeToml = toml::from_str(&src).unwrap();
+        let checked = check_up(&UpProject {
+            services: &parsed.services,
+            networks: &parsed.networks,
+        })
+        .unwrap_err();
+        assert_eq!(checked.error().exit_code().get(), code, "{src}");
+        let (started, w) = run(&src, World::default());
+        assert_eq!(checked, started.unwrap_err(), "{src}");
+        assert_nothing_happened(&w);
+    }
+    let parsed: ComposeToml = toml::from_str(NETWORKED).unwrap();
+    let project = UpProject {
+        services: &parsed.services,
+        networks: &parsed.networks,
+    };
+    assert_eq!(check_up(&project), Ok(()));
 }
 
 /// STACK-8: 用意の失敗は起動ゼロで、用意済み分を報告する。

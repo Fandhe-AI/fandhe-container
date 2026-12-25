@@ -54,7 +54,7 @@ bridge・veth の回収待ちの記録（請求書。NET-1・[network-reclaim-pe
 
 ## 検査の順序（副作用の前に拒否）
 
-引数 → TOML（4 MiB 上限）→ プロジェクト名（`--project-name` > `[project].name` > ディレクトリ名。正規化しない）→ プロファイル → 依存閉包 → pasta 整合 → ストアを開く → 各サービスの事前検査（`create_argv` 空実行・`env_files`・イメージ解決・config 合成・User）→ `up()`。
+引数 → TOML（4 MiB 上限）→ プロジェクト名（`--project-name` > `[project].name` > ディレクトリ名。正規化しない）→ プロファイル → 依存閉包 → pasta 整合 → ストアを開く → 各サービスの事前検査（`create_argv` 空実行・`env_files`・イメージ解決・config 合成・User）→ 起動順とネットワークの計画（`check_up`。循環・`completed`・未定義や使えないネットワーク）→ `ports` → named volume のマウント先 → プロジェクトの lock → ボリュームの作成と attach → `up()`。
 
 `env_files` は project_dir 起点で `RESOLVE_IN_ROOT | NO_SYMLINKS`（oci `read_rootfs_file_if`）で読み、bundle の `env/` に複製して子へ渡す（TOCTOU を閉じる）。所有者が実効 uid か root で、group・other が書けないものだけを受ける（`create --env-file` と同じ判定。#4639）。絶対パスと、`..` でプロジェクトの外へ出る指定は、読む前に拒否する。`openat2` が使えないカーネルは `FAILED_PRECONDITION`。新しい `unsafe` は無い。
 
@@ -80,7 +80,7 @@ STACK-8・CRI-7・SEC-1・SEC-5・#4950。形は `名前:/先[:ro|:rw]`。実装
 | 判断 | 内容 | 理由 |
 | ---- | ---- | ---- |
 | 実体の名前と置き場 | `<project>.<名前>`。`$XDG_DATA_HOME/fandhe-container/volumes`（無ければ `~/.local/share` の下）に、実行ユーザーの所有で作る | プロジェクトどうしで重ならない。状態ルート（`--root`）を変えても同じボリュームを使う |
-| 検査の時期 | 形・名前・宣言の有無と、定義だけで決まる `start` の条件（予約先・重複・入れ子・状態ルートとの重なり）を、副作用の前に見る | ボリュームやネットワークを作った後に落とさない。定義だけで決まらない条件は下の「制限」 |
+| 検査の時期 | 形・名前・宣言の有無と、定義だけで決まる `start` の条件（予約先・重複・入れ子・状態ルートや tmpfs との重なり）を、副作用の前に見る | ボリュームやネットワークを作った後に落とさない。定義だけで決まらない条件は下の「制限」 |
 | 作成と attach | 同じ ID の記録が無いと確かめた後、プロジェクトの lock の中で行う。既にあるボリュームはそのまま使う | 前回の残りの attach の記録を、使用中のものと取り違えずに付け直せる |
 | `up` の失敗 | ボリュームも attach の記録も残す | 作成済みのコンテナが残る。記録を外すと、使用中のボリュームを消せてしまう |
 | `down` | attach の記録だけを外し、ボリュームは残す（[stack-down-wiring.md](stack-down-wiring.md)） | データを `down` をまたいで残す |

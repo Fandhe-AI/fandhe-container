@@ -1524,6 +1524,34 @@ fn stack8_sec1_4950_volume_root_inside_the_state_root_is_rejected() {
     d.assert_no_side_effects();
 }
 
+/// STACK-8・CRI-7・ERR-1・#5930: named volume を使う定義では、UTF-8 でない `--root` を副作用の前に断り、文言が状態ルートを
+/// 指す。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_cri7_err1_5930_non_utf8_state_root_is_named() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut d = Dirs::rootless("volumes-non-utf8-state");
+    d.state = d.base.join(std::ffi::OsStr::from_bytes(b"state\xff"));
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/bin/true\"]\nvolumes = [\"db:/data\"]\n[volumes.db]\n"
+    ));
+    let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    assert_eq!(
+        (code, stdout, stderr),
+        (
+            5,
+            String::new(),
+            code_line(
+                "FAILED_PRECONDITION",
+                "the state root path is not valid UTF-8 (volumes): web"
+            )
+        )
+    );
+    d.assert_no_side_effects();
+    assert!(!d.base.join("data").exists());
+}
+
 /// STACK-8・NET-6・ERR-1・#5908: 実バイナリの `down` が、参照される定義を消して表に出す。2 回目は `absent`。使用中かを
 /// 確かめられない（起動オプションの文書が欠けた記録がある）ときは定義を残して 5 で終わり、その記録を消せば成功する。
 #[cfg(target_os = "linux")]

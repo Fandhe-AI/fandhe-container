@@ -63,6 +63,7 @@ bridge・veth の回収待ちの記録（請求書。NET-1・[network-reclaim-pe
 | `image` / `command` / `entrypoint` / `working_dir` | 写す（`command` 等は `config.json`。compose の意味論） |
 | `env` / `env_files` / `labels` / `cap_drop` / `cap_add` / `ulimits` / `shm_size` / `tmpfs` / `ports` / `networks` | 既存の `create` フラグで写す |
 | `cap_add` の名前 | `compose-convert` は調べずに写し、`up` の事前検査が `create --cap-add` と同じ core の部品で調べる。OCI 既定 14 個の外と `ALL` は `PERMISSION_DENIED`、未知名と `cap_drop` との同名は `INVALID_ARGUMENT`（SEC-1・#3611） |
+| `stop_signal` / `stop_timeout` | `create --stop-signal`・`--stop-timeout`（秒の整数）へ写す。不正なシグナルと 86280 秒超えは、`up` の事前検査が `create` と同じ判定で `INVALID_ARGUMENT` にする（SUP-9・#5899） |
 | `security_opt` | `no-new-privileges` のみ |
 | `container_name` | 拒否（ID 規則 `<project>.<service>` を down / ps / logs と共有するため） |
 | `volumes` / `healthcheck` / `deploy` / `restart` / `stdin_open` / `tty` / `secrets` / `configs` / `devices` | 拒否（`UNIMPLEMENTED`）。`healthcheck` が写らない間、`depends_on: healthy` は期限切れになる |

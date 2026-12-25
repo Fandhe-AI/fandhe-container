@@ -24,7 +24,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use fandhe_container_core::traits::{ErrorCode, TraitError};
+use fandhe_container_core::traits::{ErrorCode, Signal, TraitError};
 use fandhe_container_oci::error::OciErrorCode;
 use fandhe_container_oci::image_management::ImageStore;
 use fandhe_container_oci::layer::read_rootfs_file_if;
@@ -42,6 +42,7 @@ use fandhe_container_supervisor::container_options::env::{
 use fandhe_container_supervisor::container_options::{Label, Labels};
 use fandhe_container_supervisor::supervisor_log::{BoundedFailure, run_bounded_waiting};
 
+use super::super::args::parse_stop_timeout;
 use super::super::create_options::reject_reserved_keys;
 use super::super::exec::parse_uid_gid;
 use super::super::image::{Stage, trait_failure};
@@ -319,8 +320,8 @@ fn env_timeout() -> CliError {
     )
 }
 
-/// `create` が検証する起動オプション（env・env_files の本文・ulimits・shm_size・tmpfs・cap_drop・cap_add・labels）を、
-/// 副作用の前に同じ検証関数（supervisor の `EnvSet` / `ContainerOptionsDocument`・`Labels`）で検証する。
+/// `create` が検証する起動オプション（env・env_files の本文・ulimits・shm_size・tmpfs・cap_drop・cap_add・labels・
+/// stop_signal・stop_timeout）を、副作用の前に同じ検証関数（supervisor の `EnvSet` / `ContainerOptionsDocument`・`Labels`）で検証する。
 fn validate_options(spec: &Service, env_files: &[Vec<u8>]) -> Result<(), CliError> {
     let opt = |e: TraitError| CliError::new(e.code(), e.message());
     let vars = spec
@@ -366,7 +367,15 @@ fn validate_options(spec: &Service, env_files: &[Vec<u8>]) -> Result<(), CliErro
         .map_err(opt)?;
     let resolved = Labels::resolve(labels).map_err(opt)?;
     // 子の `create` と同じ判定で、全サービスの起動前に拒否する。
-    reject_reserved_keys(resolved.annotations()).map_err(opt)
+    reject_reserved_keys(resolved.annotations()).map_err(opt)?;
+    if let Some(signal) = &spec.stop_signal {
+        Signal::parse_notation(signal).map_err(opt)?;
+    }
+    if let Some(secs) = spec.stop_timeout {
+        parse_stop_timeout(&secs.to_string())
+            .ok_or_else(|| invalid("stop timeout is out of range (stop_timeout)".to_owned()))?;
+    }
+    Ok(())
 }
 
 /// `rel`（`project_dir` からの相対。字句の検査は `create_argv` が済ませている）を fd 起点で最大 `max_bytes` まで読む。
@@ -589,6 +598,34 @@ mod tests {
             let e = validate_options(&spec, &[]).expect_err("reserved");
             assert_eq!(e.code(), ErrorCode::InvalidArgument, "{key}");
             assert_eq!(e.message(), "the label key is reserved", "{key}");
+        }
+    }
+
+    /// SUP-9・STACK-8・#5899: 停止の 2 欄は `create` と同じ判定で調べ、上限 86280 秒ちょうどは通す。
+    #[test]
+    fn sup9_stack8_5899_validate_options_checks_stop_fields() {
+        let check = |signal: Option<&str>, secs: Option<u64>| {
+            let spec = Service {
+                stop_signal: signal.map(str::to_owned),
+                stop_timeout: secs,
+                ..service()
+            };
+            validate_options(&spec, &[]).map_err(|e| (e.code(), e.message().to_owned()))
+        };
+        for (signal, secs) in [("SIGINT", 0), ("int", 86_280), ("2", 1), ("RTMIN+3", 1)] {
+            assert_eq!(check(Some(signal), Some(secs)), Ok(()), "{signal} {secs}");
+        }
+        let bad = |message: &str| Err((ErrorCode::InvalidArgument, message.to_owned()));
+        for signal in ["", "SIGBOGUS", "0", "65", "-9", " INT"] {
+            assert_eq!(
+                check(Some(signal), None),
+                bad("signal is invalid"),
+                "{signal}"
+            );
+        }
+        for secs in [86_281, u64::MAX] {
+            let want = bad("stop timeout is out of range (stop_timeout)");
+            assert_eq!(check(None, Some(secs)), want, "{secs}");
         }
     }
 

@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::plugin_discovery::PluginSearchDir;
+use crate::state_store::{FileStateStore, StateRoot};
+use crate::traits::volume_provider::tests::contract;
+use crate::traits::{AccessMode, ContainerId, GuestPath};
 use std::os::unix::fs::{MetadataExt as _, symlink};
 
 /// 正規化済みの作業ディレクトリと後始末の guard。
@@ -17,8 +20,16 @@ fn prepare(root: &Path) -> Result<PathBuf, TraitError> {
         .prepare(&OpRecorder::new())
 }
 
+/// 状態ルートを `root` の隣の `state` にして開く。
 fn open(root: &Path) -> Result<FileVolumeStore, TraitError> {
-    FileVolumeStore::open(&VolumeRoot::from_path(root).expect("root"), Arc::default())
+    open_with_state(root, "state")
+}
+
+fn open_with_state(root: &Path, state: &str) -> Result<FileVolumeStore, TraitError> {
+    let state = StateRoot::from_override(root.with_file_name(state)).expect("state root");
+    let state = FileStateStore::open(state).expect("state store");
+    let root = VolumeRoot::from_path(root).expect("root");
+    FileVolumeStore::open(&root, &state, Arc::default())
 }
 
 fn name(value: &str) -> VolumeName {
@@ -31,6 +42,23 @@ fn create(store: &FileVolumeStore, value: &str) -> Result<VolumeInfo, TraitError
 
 fn inspect(store: &FileVolumeStore, value: &str) -> Result<VolumeInfo, TraitError> {
     store.inspect(&VolumeInspectRequest::new(name(value)))
+}
+
+fn attach(store: &FileVolumeStore, id: &str, volume: &str, to: &str) -> Result<(), TraitError> {
+    let attached = store.attach(&VolumeAttachRequest::new(
+        ContainerId::new(id).expect("id"),
+        VolumeSource::named(name(volume)),
+        GuestPath::new(to).expect("destination"),
+        AccessMode::ReadOnly,
+    ))?;
+    assert_eq!(attached.destination().as_str(), to);
+    Ok(())
+}
+
+fn detach(store: &FileVolumeStore, id: &str, to: &str) -> Result<(), TraitError> {
+    let id = ContainerId::new(id).expect("id");
+    let to = GuestPath::new(to).expect("destination");
+    store.detach(&VolumeDetachRequest::new(id, to)).map(|_| ())
 }
 
 fn mode(path: &Path) -> u32 {
@@ -62,6 +90,7 @@ fn assert_err<T: std::fmt::Debug>(r: Result<T, TraitError>, code: &str, message:
 fn cri7_sec5_4950_create_places_the_volume_under_private_dirs() {
     let (d, _guard) = scratch("create");
     let root = d.join("share").join("fandhe-container").join("volumes");
+    prepare(&root).expect("prepare");
     let store = open(&root).expect("open");
     let info = create(&store, "app.db").expect("create");
     assert_eq!(info.name().as_str(), "app.db");
@@ -324,6 +353,12 @@ fn repair5_4950_lock_wait_is_bounded() {
         "INTERNAL",
         "failed to open the volume lock file",
     );
+    let message = "failed to open the volume lock file";
+    assert_err(inspect(&a, "x"), "INTERNAL", message);
+    assert_err(attach(&a, "c1", "x", "/d"), "INTERNAL", message);
+    assert_err(detach(&a, "c1", "/d"), "INTERNAL", message);
+    let id = ContainerId::new("c1").expect("id");
+    assert_err(a.detach_container(&id), "INTERNAL", message);
     assert!(!d.join("elsewhere").exists());
 }
 
@@ -353,6 +388,123 @@ fn cri7_4950_concurrent_create_has_one_winner() {
         "{codes:?}"
     );
     assert_eq!(names(&root), ["@lock", "db"]);
+}
+
+/// トレイトの契約試験のうち attach・detach の分を、本番の実装に当てる（1 件ごとに新しいストア）。
+#[test]
+fn cri7_4950_attach_contract() {
+    for (i, case) in [
+        contract::create_duplicate_returns_already_exists,
+        contract::inspect_missing_volume_returns_not_found,
+        contract::attach_named_missing_volume_returns_not_found,
+        contract::attach_duplicate_destination_returns_already_exists,
+        contract::detach_missing_attachment_returns_not_found,
+        contract::detach_twice_returns_not_found_on_second_call,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (d, _guard) = scratch(&format!("attach{i}"));
+        case(&open(&d.join("volumes")).expect("open"));
+    }
+}
+
+/// 記録はボリュームの側に 0600 で 1 接続 1 ファイル置き、開き直しても残る。detach で消える。
+#[test]
+fn cri7_4950_attach_leaves_one_private_record() {
+    let (d, _guard) = scratch("record");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    create(&store, "db").expect("create");
+    attach(&store, "c1", "db", "/data").expect("attach");
+    let records = root.join("db").join("_attachments");
+    let found = names(&records);
+    assert_eq!(found.len(), 1);
+    let record = records.join(&found[0]);
+    assert_eq!(mode(&record), 0o600);
+    let body: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record).expect("read")).expect("json");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "version": 1,
+            "state_root": d.join("state").to_str().expect("utf-8"),
+            "container_id": "c1",
+            "destination": "/data",
+            "read_only": true,
+        })
+    );
+    let store = open(&root).expect("reopen");
+    assert_err(
+        attach(&store, "c1", "db", "/data"),
+        "ALREADY_EXISTS",
+        "destination is already attached",
+    );
+    // 書きかけで止まった記録も、名前だけで見分けて外せる。
+    fs::write(&record, b"").expect("truncate");
+    detach(&store, "c1", "/data").expect("detach");
+    assert_eq!(names(&records), [""; 0]);
+    assert_err(
+        detach(&store, "c1", "/data"),
+        "NOT_FOUND",
+        "attachment not found",
+    );
+}
+
+/// SEC-1: 状態ルートが違えば、同じコンテナ ID でも別の接続。一方の detach は他方の記録に触れない。
+#[test]
+fn sec1_4950_records_are_scoped_by_state_root() {
+    let (d, _guard) = scratch("scope");
+    let root = d.join("volumes");
+    let ours = open_with_state(&root, "state-a").expect("open");
+    let theirs = open_with_state(&root, "state-b").expect("open");
+    for volume in ["db", "log"] {
+        create(&ours, volume).expect("create");
+    }
+    for (volume, to) in [("db", "/data"), ("log", "/log")] {
+        attach(&ours, "c1", volume, to).expect("ours");
+        attach(&theirs, "c1", volume, to).expect("theirs");
+    }
+    attach(&ours, "c10", "db", "/data").expect("another container");
+    let id = ContainerId::new("c1").expect("id");
+    let count = |volume: &str| names(&root.join(volume).join("_attachments")).len();
+    assert_eq!((count("db"), count("log")), (3, 2));
+    for _ in 0..2 {
+        ours.detach_container(&id).expect("detach all");
+        assert_eq!((count("db"), count("log")), (2, 1));
+    }
+    detach(&ours, "c10", "/data").expect("the other container is kept");
+    detach(&theirs, "c1", "/data").expect("theirs is kept");
+}
+
+/// ホストのパスの attach は未対応と答え、記録の置き場が壊れていれば attach しない。
+#[test]
+fn cri7_4950_attach_refuses_what_it_cannot_record() {
+    let (d, _guard) = scratch("refuse");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    let bind = VolumeAttachRequest::new(
+        ContainerId::new("c1").expect("id"),
+        VolumeSource::bind("/srv".into()).expect("host path"),
+        GuestPath::new("/data").expect("destination"),
+        AccessMode::ReadWrite,
+    );
+    assert_err(
+        store.attach(&bind),
+        "UNIMPLEMENTED",
+        "attaching a host path is not supported by the volume store",
+    );
+    create(&store, "db").expect("create");
+    let records = root.join("db").join("_attachments");
+    fs::remove_dir(&records).expect("rmdir");
+    symlink(&d, &records).expect("symlink");
+    let before = names(&d);
+    assert_err(
+        attach(&store, "c1", "db", "/data"),
+        "INTERNAL",
+        "volume attachment directory is missing or not a directory",
+    );
+    assert_eq!(names(&d), before);
 }
 
 /// 既定のルートは利用者の plugin 置き場の隣。基点が決まらなければほかの場所へ落とさない。

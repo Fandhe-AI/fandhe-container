@@ -1,0 +1,144 @@
+//! attach の記録（CRI-7・SEC-1・#4950）。`<名前>/_attachments/` の下に 1 接続 1 ファイルで置く。
+//!
+//! - ファイル名は `<状態ルートとコンテナ ID のハッシュ>-<マウント先のハッシュ>`。コンテナ ID は状態ルートごとに分かれるので、
+//!   状態ルートを鍵に含めないと、別の状態ルートにある同名のコンテナの記録を取り違える
+//! - 判定（使用中・二重 attach・detach の対象）は置き場所とファイル名だけで行い、中身は読まない。壊れた記録・
+//!   版の分からない記録・未知のファイルも「使用中」に数える（消す側に倒さない。判定は `remove` の実装で使う）
+//! - 中身は人が調べるための JSON。パスや削除の対象をここから決めてはならない
+
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+
+use super::{internal, sync};
+use crate::state_store::open_nowait;
+use crate::traits::{AccessMode, ContainerId, GuestPath, TraitError, VolumeAttachRequest};
+
+/// 記録の中身の版。
+const RECORD_VERSION: u32 = 1;
+
+#[derive(Serialize)]
+struct Record<'a> {
+    version: u32,
+    state_root: &'a str,
+    container_id: &'a str,
+    destination: &'a str,
+    read_only: bool,
+}
+
+fn hex_digest(parts: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// 1 つのコンテナの記録に共通する、ファイル名の前半（末尾の `-` を含む）。
+pub(super) fn container_prefix(state_root: &Path, id: &ContainerId) -> String {
+    // 区切りの NUL はパスにもコンテナ ID にも現れない。
+    let root = state_root.as_os_str().as_encoded_bytes();
+    format!("{}-", hex_digest(&[root, b"\0", id.as_str().as_bytes()]))
+}
+
+/// 記録のファイル名。
+pub(super) fn file_name(state_root: &Path, id: &ContainerId, destination: &GuestPath) -> String {
+    container_prefix(state_root, id) + &hex_digest(&[destination.as_str().as_bytes()])
+}
+
+/// 記録を新しく置いて永続化する。書けなければ消す（消せずに残っても「使用中」になるだけ）。
+pub(super) fn write(
+    dir: &Path,
+    state_root: &Path,
+    req: &VolumeAttachRequest,
+) -> Result<(), TraitError> {
+    let bytes = serde_json::to_vec(&Record {
+        version: RECORD_VERSION,
+        state_root: &state_root.to_string_lossy(),
+        container_id: req.container_id().as_str(),
+        destination: req.destination().as_str(),
+        read_only: req.access_mode() == AccessMode::ReadOnly,
+    })
+    .map_err(|_| internal("failed to encode the volume attachment record"))?;
+    let path = dir.join(file_name(state_root, req.container_id(), req.destination()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    let mut file = open_nowait(&path, &mut opts)
+        .map_err(|_| internal("failed to create the volume attachment record"))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| internal("failed to write the volume attachment record"))
+        .and_then(|()| sync(dir))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })
+}
+
+/// `root` にある全ボリュームの記録の置き場。形の崩れた項目は飛ばす（そのボリュームの操作だけが失敗する）。
+pub(super) fn dirs(root: &Path) -> Result<Vec<PathBuf>, TraitError> {
+    let failed = |_| internal("failed to list the volumes");
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        // 管理用の `@…` を除く。symlink は辿らない。
+        if entry.file_name().as_encoded_bytes().starts_with(b"@")
+            || !entry.file_type().map_err(failed)?.is_dir()
+        {
+            continue;
+        }
+        let dir = entry.path().join(super::ATTACHMENTS_DIR);
+        if is_real_dir(&dir) {
+            found.push(dir);
+        }
+    }
+    Ok(found)
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// 全ボリュームから名前が `name` の記録を探す。
+pub(super) fn find(root: &Path, name: &str) -> Result<Option<PathBuf>, TraitError> {
+    for dir in dirs(root)? {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(Some(path)),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(internal("failed to inspect a volume attachment record")),
+        }
+    }
+    Ok(None)
+}
+
+/// `dir` の記録のうち、名前が `prefix` で始まるものを消して永続化する。
+pub(super) fn remove_prefixed(dir: &Path, prefix: &str) -> Result<(), TraitError> {
+    let failed = |_| internal("failed to list the volume attachment records");
+    let mut removed = false;
+    for entry in fs::read_dir(dir).map_err(failed)? {
+        let name = entry.map_err(failed)?.file_name();
+        if starts_with(&name, prefix) {
+            remove(&dir.join(&name))?;
+            removed = true;
+        }
+    }
+    if removed { sync(dir) } else { Ok(()) }
+}
+
+fn starts_with(name: &OsStr, prefix: &str) -> bool {
+    name.as_encoded_bytes().starts_with(prefix.as_bytes())
+}
+
+/// 記録を 1 つ消す（永続化は呼び出し側）。
+pub(super) fn remove(path: &Path) -> Result<(), TraitError> {
+    fs::remove_file(path).map_err(|_| internal("failed to remove a volume attachment record"))
+}

@@ -5,7 +5,7 @@
 //! `Command::spawn` が fork から exec までの間に作る fd である。その間、別プロセスの取得は期限切れになり、待たない
 //! `try_lock` は「使用中」「Alive」と誤判定する（#3471 の `StoreGuard`、#1537 の `BundleLock`、#3292 の監査ログ）。
 //!
-//! 本モジュールは `state_store`（`@lock`）と `oci_runtime::image_rootfs`（rootfs 木のロック）から使われる
+//! 本モジュールは `state_store`・`volume_store`（`@lock`）と `oci_runtime::image_rootfs`（rootfs 木のロック）から使われる
 //! crate 内部の部品で、公開 API ではない。点検表は `docs/design/flock-release-audit.md`（#4492・OCI-5・CORE-2・
 //! REPAIR-5）。`unsafe` は使わない（std の `File::unlock`）。
 //!

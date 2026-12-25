@@ -123,6 +123,8 @@ pub use image_refs::{
     ContainerImage, ContainerImageRefs, ImageManifestDigest, ImageRefGeneration,
     ImageRefRegistration, ImageRefRelease,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use image_rootfs::remove_bundle_relative_tree_until;
 pub use image_rootfs::{
     ImageRootfsPrivilege, ImageRootfsUnpacked, ImageRootfsUnpacker, ReapOptions,
     StagingReclamation, UnverifiedReason, reap_stale_unpacks, reap_stale_unpacks_with,

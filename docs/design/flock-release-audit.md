@@ -29,6 +29,7 @@
 | core `image_rootfs.rs` | `reap_one` / `inspect_published` の局所ロック・`Orphan._lock` | (a)（本 PR） | あり（保持中に userns の子を fork） | 回収同士の `Alive` | 修正済み（#4492。同じ型） |
 | core `image_rootfs.rs` | `ChildLocked._lock`（userns の子の中） | (b) | 無し（子の中。`_exit` で OS が外す。親は子を回収してから進む） | - | 無害（親が回収してから進む） |
 | core `volume_store.rs` | `FileVolumeStore` の `@lock` | (a)（`ExplicitUnlockFile`） | あり | 期限つき（`Timeout`） | 無害（作った時点から明示 unlock。#4950） |
+| core `volume_store.rs` | `Trash`（消している途中のボリュームのディレクトリ） | (a)（`ExplicitUnlockFile`） | あり（userns の中の削除の子が継承する） | 待たない（取れなければ `remove` は失敗・残骸の掃除は飛ばす） | 無害（作った時点から明示 unlock。#4950） |
 | core `state_store.rs` `lock_file_until` | 取得の補助 | - | - | - | 対象外（保持は `StoreGuard`） |
 | oci `image_management/create_gate.rs` | `ContainerCreatePass` / `CreateQuiescence` | (a)（`ExplicitUnlockFile`） | あり（create 中に supervisor を spawn） | 期限つき（`Timeout` / `Ok(None)`） | 修正済み（#4513。`oci5_repair5_4513_create_pass_drop_releases_gate_despite_duplicate_fd`・`oci5_repair5_4513_quiescence_drop_releases_gate_despite_duplicate_fd`。guard は参照で渡され fork 子へムーブしない） |
 | oci `image_management/store.rs` | `ImageStoreGuard._file` | (a)（`ExplicitUnlockFile`） | あり | 期限つき | 修正済み（#4513。`oci5_repair5_4513_image_store_guard_drop_releases_lock_despite_duplicate_fd`） |

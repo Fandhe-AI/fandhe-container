@@ -5,7 +5,7 @@ use crate::plugin_discovery::PluginSearchDir;
 use crate::state_store::{FileStateStore, StateRoot};
 use crate::traits::volume_provider::tests::contract;
 use crate::traits::{AccessMode, ContainerId, GuestPath};
-use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::os::unix::fs::symlink;
 
 /// 正規化済みの作業ディレクトリと後始末の guard。
 fn scratch(tag: &str) -> (PathBuf, crate::scratch_root::ScratchDir) {
@@ -59,6 +59,12 @@ fn detach(store: &FileVolumeStore, id: &str, to: &str) -> Result<(), TraitError>
     let id = ContainerId::new(id).expect("id");
     let to = GuestPath::new(to).expect("destination");
     store.detach(&VolumeDetachRequest::new(id, to)).map(|_| ())
+}
+
+fn remove(store: &FileVolumeStore, value: &str, force: bool) -> Result<(), TraitError> {
+    store
+        .remove(&VolumeRemoveRequest::new(name(value)).with_force(force))
+        .map(|_| ())
 }
 
 fn mode(path: &Path) -> u32 {
@@ -189,6 +195,7 @@ fn cri7_io5_4950_names_are_case_sensitive() {
         "NOT_FOUND",
         "volume not found",
     );
+    assert_err(remove(&store, "DB", true), "NOT_FOUND", "volume not found");
     // 試験の FS が区別しても、判定そのものが表記を見ることを確かめる。
     assert!(is_listed(&root, "db").expect("list"));
     assert!(!is_listed(&root, "DB").expect("list"));
@@ -359,6 +366,7 @@ fn repair5_4950_lock_wait_is_bounded() {
     assert_err(detach(&a, "c1", "/d"), "INTERNAL", message);
     let id = ContainerId::new("c1").expect("id");
     assert_err(a.detach_container(&id), "INTERNAL", message);
+    assert_err(remove(&a, "x", true), "INTERNAL", message);
     assert!(!d.join("elsewhere").exists());
 }
 
@@ -505,6 +513,183 @@ fn cri7_4950_attach_refuses_what_it_cannot_record() {
         "volume attachment directory is missing or not a directory",
     );
     assert_eq!(names(&d), before);
+}
+
+/// トレイトの契約試験のうち remove の分を、本番の実装に当てる。
+#[test]
+fn cri7_4950_remove_contract() {
+    for (i, case) in [
+        contract::remove_in_use_returns_failed_precondition,
+        contract::remove_unused_succeeds_without_force,
+        contract::remove_after_detach_succeeds_without_force,
+        contract::remove_missing_volume_returns_not_found,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (d, _guard) = scratch(&format!("remove{i}"));
+        case(&open(&d.join("volumes")).expect("open"));
+    }
+}
+
+/// SEC-1: 使用中か分からないボリュームは force なしで消さない（ほかの状態ルートの記録・読めない記録・置き場の欠落）。
+#[test]
+fn sec1_4950_remove_treats_unknown_records_as_in_use() {
+    let (d, _guard) = scratch("in-use");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    for volume in ["other", "garbage", "empty", "missing"] {
+        create(&store, volume).expect("create");
+    }
+    let theirs = open_with_state(&root, "state-b").expect("open");
+    attach(&theirs, "c1", "other", "/data").expect("attach");
+    fs::write(root.join("garbage/_attachments/x"), b"{").expect("garbage");
+    // attach がファイルを作った直後に止まった跡。
+    fs::write(root.join("empty/_attachments/x"), b"").expect("empty");
+    fs::remove_dir(root.join("missing/_attachments")).expect("rmdir");
+    for volume in ["other", "garbage", "empty", "missing"] {
+        assert_err(
+            remove(&store, volume, false),
+            "FAILED_PRECONDITION",
+            "volume is still attached",
+        );
+        assert!(root.join(volume).join("_data").is_dir());
+        remove(&store, volume, true).expect("force");
+    }
+    assert_eq!(names(&root), ["@lock"]);
+}
+
+/// SEC-1: 中身を再帰的に消すが、中の symlink の先と、名前が symlink のボリュームの先には触れない。
+#[test]
+fn sec1_4950_remove_stays_inside_the_volume() {
+    let (d, _guard) = scratch("inside");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    let outside = d.join("outside");
+    fs::create_dir(&outside).expect("mkdir");
+    fs::write(outside.join("keep"), b"").expect("write");
+    create(&store, "db").expect("create");
+    let data = store.data_path(&name("db")).expect("path");
+    fs::create_dir_all(data.join("a/b")).expect("mkdir");
+    fs::write(data.join("a/b/f"), b"x").expect("write");
+    symlink(&outside, data.join("link")).expect("symlink");
+    remove(&store, "db", false).expect("remove");
+    assert_err(inspect(&store, "db"), "NOT_FOUND", "volume not found");
+
+    symlink(&outside, root.join("alias")).expect("symlink");
+    assert_err(
+        remove(&store, "alias", true),
+        "PERMISSION_DENIED",
+        "volume entry is not a directory",
+    );
+    assert_eq!(names(&outside), ["keep"]);
+    assert_eq!(names(&root), ["@lock", "alias"]);
+}
+
+/// 消し切れなかった中身は名前から外れたまま残り、次の remove が片付ける。ほかが消している途中のものは残す。
+#[test]
+fn repair5_4950_interrupted_remove_is_swept_by_the_next_one() {
+    let (d, _guard) = scratch("trash");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    for volume in ["a", "b", "c"] {
+        create(&store, volume).expect("create");
+        fs::write(root.join(volume).join("_data/f"), b"x").expect("write");
+    }
+    let trash = store.move_to_trash(&root.join("a")).expect("trash");
+    assert_err(
+        store.delete_trash(&trash, Instant::now()),
+        "TIMEOUT",
+        "volume was removed but deleting its data timed out",
+    );
+    assert_err(inspect(&store, "a"), "NOT_FOUND", "volume not found");
+    // `trash` を持っている間は、ほかの remove から見て「消している途中」。
+    remove(&store, "b", false).expect("remove");
+    assert_eq!(names(&root), ["@lock", "@trash-0", "c"]);
+    drop(trash);
+    remove(&store, "c", false).expect("remove");
+    assert_eq!(names(&root), ["@lock"]);
+}
+
+/// 中身を消し切れなかった remove は、同じ名前の再試行（`NotFound`）でも消し残しを片付ける。
+#[test]
+fn repair5_4950_retrying_a_failed_remove_sweeps_the_leftover() {
+    let (d, _guard) = scratch("retry");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    create(&store, "a").expect("create");
+    // 削除の深さの上限（256）を超える木。
+    let deep = "d/".repeat(300);
+    fs::create_dir_all(root.join("a/_data").join(&deep)).expect("mkdir");
+    assert_err(
+        remove(&store, "a", false),
+        "INTERNAL",
+        "volume was removed but its data could not be deleted",
+    );
+    assert_err(remove(&store, "a", false), "NOT_FOUND", "volume not found");
+    assert_eq!(names(&root), ["@lock", "@trash-0"]);
+    let sweeps = store
+        .recorder
+        .snapshot_op(&OpName::new(SWEEP_OP).expect("op"))
+        .expect("recorded");
+    assert_eq!((sweeps.success(), sweeps.failure()), (0, 2));
+
+    let half = root.join("@trash-0/_data").join("d/".repeat(150));
+    fs::rename(half, root.join("@trash-0/half")).expect("flatten");
+    assert_err(remove(&store, "a", false), "NOT_FOUND", "volume not found");
+    assert_eq!(names(&root), ["@lock"]);
+}
+
+/// 同名の同時 remove は 1 つだけが成功し、残りは `NotFound`。消し残しも無い。
+#[test]
+fn cri7_4950_concurrent_remove_has_one_winner() {
+    let (d, _guard) = scratch("remove-race");
+    let root = d.join("volumes");
+    create(&open(&root).expect("open"), "db").expect("create");
+    fs::write(root.join("db/_data/f"), b"x").expect("write");
+    let codes: Vec<String> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(
+                    || match open(&root).and_then(|st| remove(&st, "db", false)) {
+                        Ok(()) => "OK".to_owned(),
+                        Err(e) => e.code().as_str().to_owned(),
+                    },
+                )
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().expect("join"))
+            .collect()
+    });
+    let count = |code: &str| codes.iter().filter(|c| *c == code).count();
+    assert_eq!((count("OK"), count("NOT_FOUND")), (1, 7), "{codes:?}");
+    assert_eq!(names(&root), ["@lock"]);
+}
+
+/// SEC-5: userns の子を fork できない（複数スレッドの）呼び出しは、名前を外す前に断る。
+#[test]
+fn sec5_4950_subordinate_remove_needs_a_single_thread() {
+    let (d, _guard) = scratch("threads");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    create(&store, "db").expect("create");
+    attach(&store, "c1", "db", "/data").expect("attach");
+    let ids = crate::oci_runtime::SubordinateIdSource::system(None).expect("ids");
+    let store = store.with_removal_privilege(ImageRootfsPrivilege::SubordinateIds(ids));
+    // 試験の枠組みによらず 2 本以上にする（送信側を持つ間、相手のスレッドは終わらない）。
+    let (hold, wait) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || wait.recv().is_err());
+    assert_err(
+        remove(&store, "db", true),
+        "FAILED_PRECONDITION",
+        "removing a volume with subordinate ids requires a single-threaded process",
+    );
+    drop(hold);
+    assert!(other.join().expect("join"));
+    assert_eq!(names(&root), ["@lock", "db"]);
+    assert_eq!(names(&root.join("db/_attachments")).len(), 1);
 }
 
 /// 既定のルートは利用者の plugin 置き場の隣。基点が決まらなければほかの場所へ落とさない。

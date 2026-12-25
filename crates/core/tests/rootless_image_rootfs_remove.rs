@@ -14,6 +14,8 @@
 //! - `e`: 展開に失敗した create の後始末（`image_rootfs_cleanup`）
 //! - `g`・`h`・`h2`: イメージの `./` が subuid 所有の create（権限なしは seal で拒否・権限ありは userns
 //!   の中で改名して成功）
+//! - `v`: コンテナが書いた subuid 所有の中身を持つ named volume の remove（権限なしは名前だけ外れて中身が残り、
+//!   権限ありの次の remove が片付ける。CRI-7・#4950）
 //! - `p`: `run_in_subordinate_userns_until` の呼び出し元（`--hold-lock <dir>` で再実行）を SIGKILL すると、userns の
 //!   子も止まり、継承した `flock` が外れる
 //! - 実機前提: `harness = false` の単一スレッド `main`（fork と `CLONE_NEWUSER` の前提）。非特権 user namespace
@@ -72,6 +74,7 @@ mod linux {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use fandhe_container_core::exec::{
@@ -91,8 +94,10 @@ mod linux {
     use fandhe_container_core::traits::{
         CgroupScope, CleanupOutcome, ContainerId, CreateRequest, DeleteRequest, DeleteResponse,
         DeleteStateRequest, ErrorCode, GetStateRequest, ImageRootfsOwnership, StateRevision,
-        StateStore, TraitError,
+        StateStore, TraitError, VolumeCreateRequest, VolumeName, VolumeProvider as _,
+        VolumeRemoveRequest,
     };
+    use fandhe_container_core::volume_store::{FileVolumeStore, VolumeRoot};
     use serde_json::json;
 
     const MANIFEST: &str =
@@ -517,6 +522,42 @@ mod linux {
         assert!(file.is_file());
     }
 
+    /// v: 権限なしの remove は中身を消せずに失敗し、権限ありの次の remove がその残りも消す。
+    fn verify_volume_remove(sub: &ImageRootfsPrivilege) {
+        let sb = Sandbox::new("v");
+        let root = VolumeRoot::from_path(&sb.dir.join("volumes")).expect("volume root");
+        let open = || FileVolumeStore::open(&root, &sb.store(), Arc::default()).expect("open");
+        let name = |v: &str| VolumeName::new(v).expect("volume name");
+        let store = open();
+        for volume in ["a", "b"] {
+            store
+                .create(&VolumeCreateRequest::new(name(volume)))
+                .expect("create volume");
+            populate_via_child(&store.data_path(&name(volume)).expect("data path"));
+        }
+        let err = store
+            .remove(&VolumeRemoveRequest::new(name("a")))
+            .expect_err("host ids cannot delete subordinate-owned data");
+        assert_eq!(
+            (err.code().as_str(), err.message()),
+            (
+                "INTERNAL",
+                "volume was removed but its data could not be deleted"
+            )
+        );
+        let left = sb.dir.join("volumes/@trash-0/_data/sub/f");
+        assert!(left.is_file(), "the data must be kept, not half deleted");
+        open()
+            .with_removal_privilege(sub.clone())
+            .remove(&VolumeRemoveRequest::new(name("b")))
+            .expect("remove in the subordinate userns");
+        let left: Vec<_> = std::fs::read_dir(sb.dir.join("volumes"))
+            .expect("read volume root")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(left, ["@lock"]);
+    }
+
     pub fn run() {
         // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を panic でも消す。
         let _scratch_cleanup = super::scratch_root::ScratchRootCleanup;
@@ -824,6 +865,9 @@ mod linux {
             .collect();
         assert_eq!(leftovers, vec![std::ffi::OsString::from("config.json")]);
         println!("rootless_image_rootfs_remove: scenario e verified");
+
+        verify_volume_remove(&sub);
+        println!("rootless_image_rootfs_remove: scenario v verified");
 
         verify_child_stops_with_its_caller();
         println!("rootless_image_rootfs_remove: scenario p verified");

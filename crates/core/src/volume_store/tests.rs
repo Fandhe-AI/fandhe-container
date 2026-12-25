@@ -147,6 +147,24 @@ fn cri7_4950_existing_volume_is_kept() {
     assert_eq!(fs::read(&file).expect("read"), b"kept");
 }
 
+/// IO-5: 表記だけ違う名前は別のボリュームとして扱う。大文字小文字を区別しない FS でも、`db` を `DB` として返さない。
+#[test]
+fn cri7_io5_4950_names_are_case_sensitive() {
+    let (d, _guard) = scratch("case");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    create(&store, "db").expect("create");
+    assert_err(inspect(&store, "DB"), "NOT_FOUND", "volume not found");
+    assert_err(
+        store.data_path(&name("DB")),
+        "NOT_FOUND",
+        "volume not found",
+    );
+    // 試験の FS が区別しても、判定そのものが表記を見ることを確かめる。
+    assert!(is_listed(&root, "db").expect("list"));
+    assert!(!is_listed(&root, "DB").expect("list"));
+}
+
 /// 作成の途中で止まった `@new/` は次の作成が片付ける。中身があれば消さずに断る。
 #[test]
 fn cri7_4950_unfinished_create_is_cleared_without_recursive_delete() {

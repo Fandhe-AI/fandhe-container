@@ -1,4 +1,4 @@
-//! ディレクトリで管理する named volume の `VolumeProvider` 既定実装（CRI-7・PLUG-1・SEC-5・TASK-4 追補・#4950）。Linux 限定。
+//! ディレクトリで管理する named volume の `VolumeProvider` 既定実装（CRI-7・PLUG-1・SEC-5・TASK-4 追補・MS-12・#4950）。Linux 限定。
 //!
 //! 配置（管理用の名前は `@` で始める。`VolumeName` の文字集合に `@` は無い）:
 //!
@@ -10,7 +10,8 @@
 //!   ルート・その祖先・`<名前>/` は `trusted_dir` の検査（状態ルートと同じ水準）を通す
 //! - 実装状況（REPAIR-3）: `create`・`inspect` だけ。`remove`・`attach`・`detach` は `Unimplemented`（#4950）
 //! - 制約: 期限があるのはロックの待ちだけで、ファイル操作自体は止められない（呼び出し側が期限を付ける。REPAIR-5）。
-//!   容量の上限は無い。大文字小文字を区別しない FS では、表記だけ違う名前が同じボリュームを指す
+//!   容量の上限は無い。大文字小文字を区別しない FS では、表記だけ違う名前を同時に持てない（作成は `AlreadyExists`、
+//!   ほかの操作は `NotFound`。別の名前の実体は返さない。IO-5）
 
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
@@ -185,6 +186,9 @@ impl FileVolumeStore {
             }
             Err(_) => return Err(internal("failed to inspect the volume directory")),
         }
+        if !is_listed(&self.root, name.as_str())? {
+            return Err(err(ErrorCode::NotFound, "volume not found"));
+        }
         if !fs::symlink_metadata(dir.join(DATA_DIR)).is_ok_and(|m| m.is_dir()) {
             return Err(internal(
                 "volume data directory is missing or not a directory",
@@ -304,6 +308,17 @@ fn verify_parent(dir: &Path) -> Result<(), TraitError> {
     }
     // `verify_ancestors` は渡したパス自身を見ないので、`dir` も見るよう 1 段足す。
     VOLUME_DIRS.verify_ancestors(&dir.join("_"))
+}
+
+/// `dir` に `name` が、この表記のとおりにあるか。大文字小文字を区別しない FS では、表記が違っても開けてしまう（IO-5）。
+fn is_listed(dir: &Path, name: &str) -> Result<bool, TraitError> {
+    let failed = |_| internal("failed to list the volumes");
+    for entry in fs::read_dir(dir).map_err(failed)? {
+        if entry.map_err(failed)?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn sync(dir: &Path) -> Result<(), TraitError> {

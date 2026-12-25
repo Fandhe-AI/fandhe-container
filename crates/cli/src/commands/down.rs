@@ -138,9 +138,10 @@ mod linux {
             Ok(removed)
         }
 
-        /// 記録が無いのに bundle の `rootfs/` が残っていれば `FAILED_PRECONDITION`（次の `up` が断る状態）。
+        /// 記録が無いのに bundle の `rootfs/` が残っていれば `FAILED_PRECONDITION`（消し切れていないのに成功と言わない）。
         ///
-        /// 子の `delete` は rootfs を消せなくても警告だけで 0 で終わる。中断された `create` の残りも同じ形（#5911）。
+        /// 子の `delete` は rootfs を消せなくても警告だけで 0 で終わる。中断された `create` の残りも同じ形。`down` は
+        /// 消さない。次の `up` の `create --unpack` が、孤児と確かめたときだけ回収する（OCI-7・#5911）。
         fn refuse_residue(&self, id: &ServiceContainerId) -> Result<(), ErrorCode> {
             let (root, id) = (self.state_root.clone(), id.as_str().to_owned());
             match bounded_io(PREPARE_TIMEOUT, move || rootfs_residue(&root, &id)) {

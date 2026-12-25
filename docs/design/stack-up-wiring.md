@@ -19,7 +19,10 @@ STACK-8・STACK-2・STACK-10・SEC-1・TASK-155・#4638（判断の出典は #46
 `config.json` は手組みして core の `parse_config_bytes` で検証してから書く。rootfs は `create --unpack` が展開する。
 
 - 同じ ID の状態記録がある: `ALREADY_EXISTS`（事前検査で全サービス分を先に見る。再利用は未実装）。
-- 記録は無いが `rootfs/` が残っている: `FAILED_PRECONDITION`。回収は、記録が無いことを確かめたうえで該当 bundle ディレクトリを手動で削除する。
+- 記録は無いが `rootfs/` が残っている（`delete` が消し切れなかった・`create` が公開の後に止まった）: `up` は見ずに進み、子の `create --unpack` の中で core が孤児と確かめたときだけ回収して展開し直す（条件は [image-rootfs-lifetime.md](image-rootfs-lifetime.md) の決定 A。cli は削除のコードを持たない。#5911）。
+  - 確かめられない木（展開の印が無い・別の状態ルートのもの・ほかの記録が同じ bundle を指す・中身を消せない）は残り、その `create` が `ALREADY_EXISTS`（4）で失敗する。回収は、記録が無いことを確かめたうえで該当 bundle ディレクトリを手動で削除する。
+  - この失敗は事前検査では分からない。先のサービスとネットワークが作られた後に落ちる（`up` は巻き戻さない。`down` で片付ける）。
+  - 前提: bundle ディレクトリは `up` の専有。手の `create --bundle` で別の ID が使う構成は支援しない（`up` は `rootfs/` が残っていても `config.json` と `env/` を作り直す。`rootfs/` は上のとおり残る）。
 - 途中で終わった `create` の残り: 下の「中断と回収」。
 
 ### `env/` の寿命（SEC-1・#4787）
@@ -30,8 +33,8 @@ STACK-8・STACK-2・STACK-10・SEC-1・TASK-155・#4638（判断の出典は #46
 - `up` 自身が SIGKILL などで止まるか、上の削除に失敗すると残る。次のどれかが消す。
   - 同じプロジェクトの `down`: 定義の全サービスの分を、lock を持ったまま消す（[stack-down-wiring.md](stack-down-wiring.md)）。
   - 状態記録がある: `delete <ID>`。成功後に、同じプロジェクトの `up` のロックが取れたときだけ消す。取れない・消せないときは `delete` は成功のまま、警告 `up_env_removal_failed` を stderr に 1 行出す。作業スレッドを作れないときも同じ（`code` は `TIMEOUT`）。ただし警告の書き出しもスレッドを使うので、作れない状態が続くと警告は出ない。
-  - 状態記録も `rootfs/` も無い: 同じサービスの次の `up`。bundle の用意で作り直す前に消す。
-- 記録が無く `rootfs/` が残っているときは、`delete` も次の `up` も消さない（`down` は `env/` だけ消し、`FAILED_PRECONDITION` で失敗する）。上の手順で bundle ディレクトリごと消す。
+  - 状態記録が無い: 同じサービスの次の `up`。bundle の用意で作り直す前に消す（`rootfs/` が残っていても同じ）。
+- 記録が無く `rootfs/` が残っているとき、`down` は `env/` だけ消し、`FAILED_PRECONDITION` で失敗する。`rootfs/` は次の `up` が上の条件で回収する。
 - 削除は状態ルートの fd から symlink を辿らずに行う。`env/` が symlink に差し替えられていれば、リンクだけを消す。
 - env の値は起動オプションの文書（[container-options-delivery](container-options-delivery.md)）にも写り、そちらは `delete` まで残る。
 
@@ -44,7 +47,7 @@ STACK-8・STACK-2・STACK-10・SEC-1・TASK-155・#4638（判断の出典は #46
 | ---- | ---- |
 | 起動オプションの文書（状態記録なし） | 同じ ID の次の `create` が、書く前に消す |
 | 展開途中の木（bundle 直下の `.fandhe-unpack-*`） | 同じ bundle の次の `create` が、持ち主のいないことを確かめて消す（確かめられない木は残す） |
-| 展開が終わった `rootfs/`（状態記録なし） | 自動では消さない。`up` は `FAILED_PRECONDITION` にする（上の手順） |
+| 展開が終わった `rootfs/`（状態記録なし） | 同じ bundle の次の `create` が、孤児と確かめたときだけ消す（確かめられない木は残し、`ALREADY_EXISTS`。上の「bundle」） |
 
 `up` の `create` は netns も bridge も作らない。ネットワークの用意は `network create` と同じ定義の作成だけで、netns と pasta は `start` の supervisor が作る。
 bridge・veth の回収待ちの記録（請求書。NET-1・[network-reclaim-persistence](network-reclaim-persistence.md)）は plugin-cri のもので、`up` の中断は受け持たない。

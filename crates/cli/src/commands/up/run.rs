@@ -263,28 +263,6 @@ fn prepare_all_bounded(
     }
 }
 
-/// 前回の bundle の `rootfs/` が残っていれば、副作用の前に拒否する（`write_bundle` の拒否を前倒しする。STACK-8・SEC-1）。
-fn check_bundle_residue(
-    state_root: &Path,
-    id: &fandhe_container_stack::cli::up::ServiceContainerId,
-    name: &str,
-) -> Result<(), CliError> {
-    let (root, idc) = (state_root.to_path_buf(), id.as_str().to_owned());
-    let residue = super::bundle::bounded_io(PREPARE_TIMEOUT, move || {
-        super::bundle::rootfs_residue(&root, &idc)
-    })?;
-    if residue {
-        return Err(CliError::new(
-            ErrorCode::FailedPrecondition,
-            format!(
-                "a previous bundle rootfs remains for the service ({}); see docs/design/stack-up-wiring.md",
-                display_name(name)
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// 有効なサービスと依存閉包を決める（STACK-10・STACK-2）。
 fn select_services(
     toml: &fandhe_container_stack::schema::ComposeToml,
@@ -562,9 +540,6 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
     };
     let mut prepared: BTreeMap<String, Prepared> = BTreeMap::new();
     for (name, p) in prepared_all {
-        if let Err(e) = check_bundle_residue(&state_root, &p.id, &name) {
-            return CliExit::Error(e);
-        }
         match read_status(&store, &p.id) {
             Ok(o)
                 if o.state
@@ -611,9 +586,6 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         Err(e) => return CliExit::Error(e),
     };
     for (name, p) in &prepared {
-        if let Err(e) = check_bundle_residue(&state_root, &p.id, name) {
-            return CliExit::Error(e);
-        }
         match read_status(&store, &p.id) {
             Ok(o)
                 if o.state

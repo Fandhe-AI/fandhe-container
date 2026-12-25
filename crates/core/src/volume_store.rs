@@ -10,6 +10,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use crate::observability::{OpName, OpRecorder};
 use crate::plugin_discovery::{PluginDirKind, default_search_dirs};
 use crate::state_store::sync_dir;
 use crate::traits::{ErrorCode, TraitError};
@@ -20,6 +21,23 @@ const VOLUME_DIRS: TrustedDirs = TrustedDirs {
     dir: "volume directory",
     entry: "volume store entry",
 };
+
+const PREPARE_OP: &str = "volume_root_prepare";
+
+/// この層が [`OpRecorder`] に記録する操作名の全部（REPAIR-4）。呼び出し 1 回ごとに結果と所要時間を記録する。
+pub const VOLUME_OP_NAMES: &[&str] = &[PREPARE_OP];
+
+/// `f` の結果と所要時間を記録する。記録の失敗（種類数の上限など）は結果を変えない。
+fn record<T>(
+    recorder: &OpRecorder,
+    op: &'static str,
+    f: impl FnOnce() -> Result<T, TraitError>,
+) -> Result<T, TraitError> {
+    match OpName::new(op) {
+        Ok(name) => recorder.record_op(&name, f),
+        Err(_) => f(),
+    }
+}
 
 fn err(code: ErrorCode, msg: &'static str) -> TraitError {
     TraitError::new(code, msg)
@@ -76,55 +94,80 @@ impl VolumeRoot {
 
     /// ルートを用意して検査し、正規パスを返す。無ければ、足りない親ごと 0700 で作る。
     ///
-    /// - エラー: ルートか祖先が信頼できなければ `PermissionDenied`（`trusted_dir`）。祖先は何かを作る前に検査し、
-    ///   断るときは何も残さない。既にある祖先のモードは直さない（umask 002 で作られた group 書き込み可の
+    /// - エラー: ルートか祖先が信頼できなければ `PermissionDenied`（`trusted_dir`）。実在する祖先は何かを作る前に
+    ///   検査し、断るときは何も残さない。既にある祖先のモードは直さない（umask 002 で作られた group 書き込み可の
     ///   `~/.local` なども拒む）
-    pub fn prepare(&self) -> Result<PathBuf, TraitError> {
-        create_missing_parents(&self.0)?;
-        match private_dir_builder().create(&self.0) {
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
-                return Err(internal("failed to create the volume root"));
-            }
-            _ => {}
-        }
-        let root = VOLUME_DIRS.resolve_root(&self.0)?;
+    /// - 記録: 結果と所要時間を `recorder` へ `volume_root_prepare` として残す（REPAIR-4）
+    pub fn prepare(&self, recorder: &OpRecorder) -> Result<PathBuf, TraitError> {
+        record(recorder, PREPARE_OP, || self.prepare_unrecorded())
+    }
+
+    fn prepare_unrecorded(&self) -> Result<PathBuf, TraitError> {
+        let (Some(parent), Some(name)) = (self.0.parent(), self.0.file_name()) else {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "volume root must have a parent directory",
+            ));
+        };
+        let parent = prepare_parent(parent)?;
+        let root = parent.join(name);
+        create_dir(&root)?;
+        let root = VOLUME_DIRS.resolve_root(&root)?;
         // 既にあっても同期する（作った側が同期の前に止まった場合を補う）。
-        if let Some(parent) = root.parent() {
-            sync(parent)?;
-        }
+        sync(&parent)?;
         Ok(root)
     }
 }
 
-/// `path` の足りない祖先を上から 0700 で作り、1 段ごとに永続化する。作る前に、実在する祖先をすべて検査する。
-fn create_missing_parents(path: &Path) -> Result<(), TraitError> {
+/// `dir` を足りない分だけ上から作り、symlink を解決したパスを返す。作る前に、実在する祖先をすべて検査する。
+fn prepare_parent(dir: &Path) -> Result<PathBuf, TraitError> {
     let mut missing = Vec::new();
-    for dir in path.ancestors().skip(1) {
+    for existing in dir.ancestors() {
         // symlink は辿る（`~/.local` が symlink の構成もある）。検査と作成は解決した後のパスで行う。
-        let mut base = match fs::canonicalize(dir) {
+        let mut base = match fs::canonicalize(existing) {
             Ok(base) => base,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                missing.extend(dir.file_name());
+                missing.extend(existing.file_name());
                 continue;
             }
             Err(_) => return Err(internal("failed to resolve a parent of the volume root")),
         };
-        // `verify_ancestors` は渡したパス自身を見ないので、`base` も見るよう 1 段足す。
-        VOLUME_DIRS.verify_ancestors(&base.join("_"))?;
+        verify_parent(&base)?;
         for name in missing.into_iter().rev() {
             let next = base.join(name);
-            match private_dir_builder().create(&next) {
-                // 同時に走る別のプロセスが先に作った場合も含む。信頼できるかは後の検査が見る。
-                Err(e) if e.kind() != ErrorKind::AlreadyExists => {
-                    return Err(internal("failed to create a parent of the volume root"));
-                }
-                _ => sync(&base)?,
-            }
+            create_dir(&next)?;
+            sync(&base)?;
+            // sticky の祖先（`/tmp` 等）では他ユーザーが先に作れるので、配下へ進む前に毎回検査する。
+            verify_parent(&next)?;
             base = next;
         }
-        return Ok(());
+        return Ok(base);
     }
-    Ok(())
+    Err(internal("failed to resolve a parent of the volume root"))
+}
+
+/// 0700 で 1 段作る。既にあれば何もしない（信頼できるかは呼び出し元が検査する）。
+fn create_dir(path: &Path) -> Result<(), TraitError> {
+    match private_dir_builder().create(path) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+            Err(internal("failed to create a volume store directory"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `dir` とその祖先を、symlink でないディレクトリで第三者がすり替えられないものに限る。
+fn verify_parent(dir: &Path) -> Result<(), TraitError> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|_| internal("failed to inspect a parent of the volume root"))?;
+    if !meta.is_dir() {
+        return Err(err(
+            ErrorCode::PermissionDenied,
+            "parent of the volume root must be a directory and not a symlink",
+        ));
+    }
+    // `verify_ancestors` は渡したパス自身を見ないので、`dir` も見るよう 1 段足す。
+    VOLUME_DIRS.verify_ancestors(&dir.join("_"))
 }
 
 fn sync(dir: &Path) -> Result<(), TraitError> {

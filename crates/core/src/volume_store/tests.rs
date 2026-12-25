@@ -13,7 +13,9 @@ fn scratch(tag: &str) -> (PathBuf, crate::scratch_root::ScratchDir) {
 }
 
 fn prepare(root: &Path) -> Result<PathBuf, TraitError> {
-    VolumeRoot::from_path(root).expect("root").prepare()
+    VolumeRoot::from_path(root)
+        .expect("root")
+        .prepare(&OpRecorder::new())
 }
 
 fn mode(path: &Path) -> u32 {
@@ -91,6 +93,35 @@ fn sec4_4950_untrusted_root_is_denied() {
         "PERMISSION_DENIED",
         "volume root must be a directory and not a symlink",
     );
+}
+
+/// SEC-4: 祖先を検査した後に第三者が作った親（書き込み可・symlink・ファイル）の配下へは進まない。
+#[test]
+fn sec4_4950_parent_created_by_another_user_is_denied() {
+    let (d, _guard) = scratch("race");
+    let (wide, link, file) = (d.join("wide"), d.join("link"), d.join("file"));
+    fs::create_dir(&wide).expect("mkdir");
+    chmod(&wide, 0o777);
+    symlink("/", &link).expect("symlink");
+    fs::write(&file, "").expect("write");
+    for (path, message) in [
+        (
+            &wide,
+            "ancestor of the volume root must not be writable by group or others",
+        ),
+        (
+            &link,
+            "parent of the volume root must be a directory and not a symlink",
+        ),
+        (
+            &file,
+            "parent of the volume root must be a directory and not a symlink",
+        ),
+    ] {
+        // 先に作られていても作成は成功扱いになり、直後の検査が断る。
+        create_dir(path).expect("already exists");
+        assert_err(verify_parent(path), "PERMISSION_DENIED", message);
+    }
 }
 
 /// 既定のルートは利用者の plugin 置き場の隣。基点が決まらなければほかの場所へ落とさない。

@@ -776,6 +776,9 @@ struct Ctx<'a> {
     fresh_state_chains: Option<Vec<Vec<(u64, u64)>>>,
     /// start の段が検査した保護対象（状態ストアのルート）の実体。空なら照合しない。
     protected: &'a [ProtectedFsRoot],
+    /// `protected` と同じ並びの、ハードリンクの走査の結果。`mount_binds` の 1 回につき保護対象ごとに 1 回だけ走る
+    /// （bind ごとに走らせると、件数に比例して起動の期限に近づく。REPAIR-5）。
+    outside_links: Vec<std::cell::OnceCell<bool>>,
     deps: &'a BindDeps<'a>,
 }
 
@@ -818,6 +821,7 @@ fn mount_binds_at(
         state_chains,
         fresh_state_chains,
         protected,
+        outside_links: vec![std::cell::OnceCell::new(); protected.len()],
         deps,
     };
     // 件数は `BindMountSet`（`CONFIG_MAX_MOUNTS` 以下）で上限が決まっている。
@@ -1418,9 +1422,9 @@ fn check_place_not_protected(
     layers: &ProtectedOverlayLayers,
 ) -> Result<(), ExecError> {
     let PlaceScope { recursive, is_dir } = scope;
-    // ディレクトリ元の配下にある状態ファイルの別名は走査では見つけられない。代わりに start の段が状態ルート側の
-    // 状態ファイルのリンク数を調べており（`has_hard_linked_files`）、別名を持つ状態ファイルがあるなら、同じ FS 上の
-    // ディレクトリ元は別名を含み得るため拒否する（fail-closed。SEC-1）。
+    // ディレクトリ元の配下は走査しない。代わりに状態ルート側を走査し（`has_hard_linked_files`）、状態ルートの中で
+    // 見つからない名前を持つファイルがあるなら、同じ FS 上のディレクトリ元はその別名を含み得るため拒否する
+    // （fail-closed。SEC-1）。見つかった名前が元の配下でないことは、この後の保護対象との照合が確かめる。
     // 再帰 bind では子マウント（別 FS を含む）も一緒に公開されるため、公開されるすべてのデバイスで照合する。
     if is_dir {
         let Some(devs) = exposed_devs(mounts, mnt_id, real, recursive) else {
@@ -1435,7 +1439,9 @@ fn check_place_not_protected(
         };
         if ctx.protected.iter().enumerate().any(|(i, p)| {
             (devs.contains(p.dev()) || layers.state_devs_of(i).any(|d| devs.contains(d)))
-                && p.has_hard_linked_files(Some(own_rootfs))
+                && ctx.outside_links.get(i).is_none_or(|scanned| {
+                    *scanned.get_or_init(|| p.has_hard_linked_files(Some(own_rootfs)))
+                })
         }) {
             return Err(violation(spec, ViolationReason::BindSourceReachesStateRoot));
         }
@@ -3483,7 +3489,21 @@ mod tests {
         assert_eq!(got, None);
     }
 
-    /// SEC-1（#5944）: 自分の rootfs の外に見えるリンクは、別名の置き場所によらず拒否のまま。
+    /// SEC-1・STACK-8（#5946）: ほかのサービスの rootfs の中で閉じたハードリンクでは、ディレクトリ元を拒否しない。
+    #[test]
+    fn sec1_5946_links_closed_inside_another_rootfs_do_not_reject_directory_source() {
+        let (fx, state) = fx_in_state_root();
+        let other = state.join(".stack/bundles/other/rootfs");
+        std::fs::write(other.join("busybox"), b"x").expect("write");
+        std::fs::hard_link(other.join("busybox"), other.join("sh")).expect("link");
+        assert_eq!(bind_with_rootfs_in_state_root(&fx, &state), None);
+        // 状態ファイルの別名がほかのサービスの rootfs の中にあるときも受ける（この bind からは届かない）。
+        std::fs::hard_link(state.join("state.json"), other.join("alias")).expect("link");
+        assert_eq!(bind_with_rootfs_in_state_root(&fx, &state), None);
+    }
+
+    /// SEC-1（#5944・#5946）: 自分の rootfs を除いた状態ルートの中に名前がそろわないリンクは、別名の置き場所によらず
+    /// 拒否のまま。
     #[test]
     fn sec1_5944_hard_links_outside_own_rootfs_are_still_rejected() {
         let bundles = ".stack/bundles";
@@ -3499,10 +3519,14 @@ mod tests {
                 format!("state/{bundles}/own/config.json"),
                 "src/dir/alias".to_owned(),
             ),
-            // 別の bundle の rootfs の中で閉じたリンク。
+            // 別の bundle の rootfs のファイルの別名が、bind の元の中・自分の rootfs の中にある。
             (
                 format!("state/{bundles}/other/rootfs/a"),
-                format!("state/{bundles}/other/rootfs/b"),
+                "src/dir/alias".to_owned(),
+            ),
+            (
+                format!("state/{bundles}/other/rootfs/a"),
+                format!("state/{bundles}/own/rootfs/alias"),
             ),
         ] {
             let (fx, state) = fx_in_state_root();
@@ -5123,6 +5147,7 @@ mod tests {
             state_chains: Vec::new(),
             fresh_state_chains: Some(Vec::new()),
             protected: &[],
+            outside_links: Vec::new(),
             deps: &deps,
         };
         let set = one("/p", &fx.src("dir"), &[]);
@@ -5165,6 +5190,7 @@ mod tests {
             state_chains: Vec::new(),
             fresh_state_chains: Some(Vec::new()),
             protected: &[],
+            outside_links: Vec::new(),
             deps: &deps,
         };
         let set = one("/a/b", &fx.src("dir"), &[]);

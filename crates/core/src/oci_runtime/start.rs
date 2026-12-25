@@ -5997,7 +5997,7 @@ mod tests {
         std::fs::create_dir_all(&sub).expect("mkdir");
         std::fs::write(state.join("plain"), b"x").expect("write");
         std::fs::write(sub.join("f"), b"x").expect("write");
-        std::fs::hard_link(sub.join("f"), sub.join("g")).expect("link");
+        std::fs::hard_link(sub.join("f"), base.join("outside")).expect("link");
         let state_s = state.to_str().expect("utf8").to_owned();
         let sub_s = sub.to_str().expect("utf8").to_owned();
         let state_id = FsIdentity {
@@ -6147,6 +6147,7 @@ mod tests {
     /// （util-linux の `unshare`）の中で、子マウント Y（ハードリンクを持つ tmpfs）を祖先の overmount で隠し、
     /// 本番経路（mountinfo の解釈・`path_mount_id`・`child_is_visible`・`build_protected_roots`）で隠れた子が
     /// 「リンクあり」に固定されることを具体値で照合する。成功行は `ok: sec1_2823_overmount`。
+    /// 同じ名前空間で、状態ルートの中の bind が名前の数え方を崩さないことと、`/proc` が使えないときの拒否も確かめる（#5946）。
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires unprivileged user namespaces and util-linux unshare/mount (SEC-1, CORE-2, #2823)"]
@@ -6251,6 +6252,63 @@ mod tests {
             .expect("x")
             + 1;
         assert!(!roots[xi].has_hard_linked_files(None));
+
+        // #5946: 状態ルート `s` の中に同じ FS の bind があっても、外の別名を見落とさない。
+        let run_mount = |program: &str, args: &[&std::ffi::OsStr]| {
+            let mut cmd = std::process::Command::new(program);
+            cmd.args(args);
+            let out = crate::test_support::run_bounded(cmd, std::time::Duration::from_secs(5))
+                .expect("mount must finish before the deadline");
+            assert!(out.status.success(), "{program} {args:?}: {out:?}");
+        };
+        let bind = |from: &Path, to: &Path| {
+            run_mount("mount", &["--bind".as_ref(), from.as_ref(), to.as_ref()]);
+        };
+        let umount = |at: &Path| run_mount("umount", &[at.as_ref()]);
+        let s = base.join("s");
+        let (real, view, sub) = (s.join("real"), s.join("view"), Path::new("sub"));
+        std::fs::create_dir_all(real.join(sub)).expect("mkdir real");
+        std::fs::create_dir(&view).expect("mkdir view");
+        std::fs::write(real.join("sub/f"), b"x").expect("write");
+        let s_text = s.to_str().expect("utf8").to_owned();
+        // 本番と同じく、`s` の中のマウントを mountinfo から拾って子として渡す。
+        let protected = || {
+            let text = read_mountinfo_bounded("/proc/thread-self/mountinfo").expect("mountinfo");
+            let mounts = parse_mountinfo(&text).expect("parse");
+            let id = fs_identity(&mounts, path_mount_id(&s_text).expect("mnt"), &s_text);
+            let children = mounts_under(&mounts, &s_text);
+            build_protected_roots(&id.expect("id"), &s_text, &children, &child_is_visible)
+        };
+        let linked = || -> Vec<bool> {
+            let scan = |r: &ProtectedFsRoot| r.has_hard_linked_files(None);
+            protected().iter().map(scan).collect()
+        };
+        // 中で閉じたリンクは、bind で 2 か所に見えても「なし」（状態ルート・子の順）。
+        std::fs::hard_link(real.join("sub/f"), real.join("g")).expect("link");
+        bind(&real, &view);
+        assert_eq!(linked(), [false, false]);
+        // 名前 2 つのうち 1 つを外へ移す。bind 越しの同じ名前で埋め合わせない。
+        std::fs::rename(real.join("g"), base.join("outside")).expect("rename");
+        assert_eq!(linked(), [true, true]);
+        // 片方の道だけを別の FS で覆っても、もう片方に見える名前を見落とさない。
+        for side in [&real, &view] {
+            mount_tmpfs(&side.join(sub));
+            assert!(linked()[0], "a name is visible only beside {side:?}");
+            umount(&side.join(sub));
+        }
+        umount(&view);
+        // ファイルへの bind は名前に数えない。
+        let cover = s.join("cover");
+        std::fs::write(&cover, b"").expect("write cover");
+        bind(&real.join("sub/f"), &cover);
+        assert_eq!(linked(), [true, true]);
+        umount(&cover);
+        // `/proc` の magic link を開けなければ、別名が無くても「リンクあり」に倒す。
+        std::fs::rename(base.join("outside"), real.join("g")).expect("rename back");
+        let roots = protected();
+        assert!(!roots[0].has_hard_linked_files(None));
+        mount_tmpfs(Path::new("/proc"));
+        assert!(roots[0].has_hard_linked_files(None));
         println!("ok: sec1_2823_overmount");
 
         fn children_id(children: &[(FsIdentity, String, u64)], p: &str) -> u64 {

@@ -48,7 +48,7 @@ mod linux {
     use super::super::image_refs::STOP_TIMEOUT_ANNOTATION;
     use super::super::image_unpack::UNPACK_DEADLINE;
     use super::super::stop_delete::DEFAULT_STOP_GRACE;
-    use super::super::up::bundle::{EnvDirGuard, ProjectLock, bounded_io};
+    use super::super::up::bundle::{EnvDirGuard, ProjectLock, bounded_io, rootfs_residue};
     use super::super::up::launcher::{ChildFailure, run_cli_child};
     use super::super::up::observe::read_record;
     use super::super::up::run::{
@@ -113,7 +113,7 @@ mod linux {
         /// 止まったサービス 1 件のコンテナを削除する。`false` は消す記録が無かった。
         ///
         /// `delete` の `NOT_FOUND` は、記録の image root が無いときにも出る（記録は残る）。記録を読み直し、本当に無い
-        /// ときだけ消えていた扱いにする。
+        /// ときだけ消えていた扱いにする。どちらの場合も、最後に rootfs の残りを確かめる（[`Self::refuse_residue`]）。
         fn remove(&self, service: &str) -> Result<bool, ErrorCode> {
             let id = ServiceContainerId::derive(&self.project, service)
                 .map_err(|_| ErrorCode::InvalidArgument)?;
@@ -122,13 +122,28 @@ mod linux {
                     .map(|record| record.is_none())
                     .map_err(|e| ErrorCode::from_name(e.code()).unwrap_or(ErrorCode::Internal))
             };
-            if absent()? {
-                return Ok(false);
-            }
-            match self.run("delete", &id, self.delete_wait) {
-                Ok(()) => Ok(true),
-                Err(f) if f.code == ErrorCode::NotFound && absent()? => Ok(false),
-                Err(f) => Err(f.code),
+            let removed = if absent()? {
+                false
+            } else {
+                match self.run("delete", &id, self.delete_wait) {
+                    Ok(()) => true,
+                    Err(f) if f.code == ErrorCode::NotFound && absent()? => false,
+                    Err(f) => return Err(f.code),
+                }
+            };
+            self.refuse_residue(&id)?;
+            Ok(removed)
+        }
+
+        /// 記録が無いのに bundle の `rootfs/` が残っていれば `FAILED_PRECONDITION`（次の `up` が断る状態）。
+        ///
+        /// 子の `delete` は rootfs を消せなくても警告だけで 0 で終わる。中断された `create` の残りも同じ形（#5911）。
+        fn refuse_residue(&self, id: &ServiceContainerId) -> Result<(), ErrorCode> {
+            let (root, id) = (self.state_root.clone(), id.as_str().to_owned());
+            match bounded_io(PREPARE_TIMEOUT, move || rootfs_residue(&root, &id)) {
+                Ok(false) => Ok(()),
+                Ok(true) => Err(ErrorCode::FailedPrecondition),
+                Err(e) => Err(e.code()),
             }
         }
     }
@@ -530,6 +545,36 @@ mod linux {
             f.record("web", Recorded::Running, None);
             f.record("db", Recorded::Running, None);
             assert_eq!(f.down().ok().as_deref(), Some(table));
+        }
+
+        /// STACK-8・OCI-7・ERR-2・#5908・#5911: 子の `delete` が 0 で終わっても（記録が初めから無くても）、bundle の
+        /// `rootfs/` が残っていれば `FAILED_PRECONDITION` で失敗し、残りのサービスは続ける。無くなれば成功する。
+        #[test]
+        fn stack8_oci7_5911_leftover_rootfs_is_a_failure() {
+            for (tag, recorded) in [("residue", true), ("residue-norecord", false)] {
+                let mut f = Fixture::new(tag, "", LONG);
+                if recorded {
+                    f.record("web", Recorded::Running, None);
+                }
+                f.record("db", Recorded::Running, None);
+                let rootfs = f.scratch.0.join("state/.stack/bundles/shop.web/rootfs");
+                std::fs::create_dir_all(&rootfs).expect("rootfs");
+                assert_eq!(
+                    f.down_err(),
+                    (
+                        ErrorCode::FailedPrecondition,
+                        "stopped 2 service(s); failed to remove 1 container(s): web".to_owned()
+                    ),
+                    "{tag}"
+                );
+                assert_eq!(
+                    f.calls().last().map(String::as_str),
+                    Some("--root /r delete -- shop.db"),
+                    "{tag}"
+                );
+                std::fs::remove_dir(&rootfs).expect("remove rootfs");
+                assert!(f.down().is_ok(), "{tag}");
+            }
         }
 
         /// STACK-8・ERR-2・#5901・#5908: `stop` が `FAILED_PRECONDITION`（5）で断っても、記録が動いていなければ

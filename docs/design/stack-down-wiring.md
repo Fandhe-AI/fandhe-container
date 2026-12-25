@@ -55,7 +55,7 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
 
 - 対象は ID（`<project>.<service>`）だけで決め、`up` が作ったものかは見ない。同じ状態ルートに手で `create` した同じ ID のコンテナや、同じプロジェクト名の別の定義から `up` したコンテナも消える。分けるときは `--project-name` を変える
 - `delete` と同じ前提が要る。cgroup の配置を記録したコンテナは、委譲されたスコープの中で `down` を実行しないと消せない
-- rootfs を消せなかったとき、`delete` は警告 `image_rootfs_removal_failed` を出して 0 で終わるので、`down` の表も `removed` になる。残った `rootfs/` は次の `up` が `FAILED_PRECONDITION` で断る（#5911）。回収は [stack-up-wiring.md](stack-up-wiring.md) の手順
+- rootfs を消せなかったとき、`delete` は警告 `image_rootfs_removal_failed` を出して 0 で終わる。`down` は記録の削除の後に bundle の `rootfs/` を見て、残っていれば `FAILED_PRECONDITION`（5）でそのサービスの失敗に数える（次の `up` が断る状態を成功と言わない）。初めから記録が無いサービス（中断された `create` の残り）でも同じ。もう一度 `down` しても消えないので、[stack-up-wiring.md](stack-up-wiring.md) の手順で回収する。自動の回収は #5911
 - `plugin-windows` の期限表の `down` の行は表の最大（24 時間）で、削除を足しても変えない
 
 ネットワークはまだ削除しない（#5908 の続き）。消すときは `network rm <name>` を使う。残しても、次の `up` は同名の定義を使い回す。

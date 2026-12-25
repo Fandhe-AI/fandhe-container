@@ -248,7 +248,7 @@ fn open_bundle(state_root: &Path, id: &str) -> Result<Option<ExtractRoot>, CliEr
 }
 
 /// `<state_root>/.stack/bundles/<id>/rootfs` が残っているか（何も作らず、symlink を辿らず読むだけ）。
-pub(super) fn rootfs_residue(state_root: &Path, id: &str) -> Result<bool, CliError> {
+pub(in crate::commands) fn rootfs_residue(state_root: &Path, id: &str) -> Result<bool, CliError> {
     match open_bundle(state_root, id)? {
         Some(dir) => dir.child_dir_exists("rootfs").map_err(|e| oci_failure(&e)),
         None => Ok(false),

@@ -31,7 +31,7 @@ STACK-8・STACK-2・STACK-10・SEC-1・TASK-155・#4638（判断の出典は #46
   - 同じプロジェクトの `down`: 定義の全サービスの分を、lock を持ったまま消す（[stack-down-wiring.md](stack-down-wiring.md)）。
   - 状態記録がある: `delete <ID>`。成功後に、同じプロジェクトの `up` のロックが取れたときだけ消す。取れない・消せないときは `delete` は成功のまま、警告 `up_env_removal_failed` を stderr に 1 行出す。作業スレッドを作れないときも同じ（`code` は `TIMEOUT`）。ただし警告の書き出しもスレッドを使うので、作れない状態が続くと警告は出ない。
   - 状態記録も `rootfs/` も無い: 同じサービスの次の `up`。bundle の用意で作り直す前に消す。
-- 記録が無く `rootfs/` が残っているときは、`delete` も次の `up` も消さない（`down` は `env/` だけ消す）。上の手順で bundle ディレクトリごと消す。
+- 記録が無く `rootfs/` が残っているときは、`delete` も次の `up` も消さない（`down` は `env/` だけ消し、`FAILED_PRECONDITION` で失敗する）。上の手順で bundle ディレクトリごと消す。
 - 削除は状態ルートの fd から symlink を辿らずに行う。`env/` が symlink に差し替えられていれば、リンクだけを消す。
 - env の値は起動オプションの文書（[container-options-delivery](container-options-delivery.md)）にも写り、そちらは `delete` まで残る。
 

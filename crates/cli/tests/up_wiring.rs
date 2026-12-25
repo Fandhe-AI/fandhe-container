@@ -953,6 +953,50 @@ fn stack8_sec1_5908_down_removes_env_left_by_an_interrupted_up() {
     assert!(env_of("shop2.web").join("0.env").exists());
 }
 
+/// STACK-8・OCI-7・ERR-2・#5908・#5911: 子の `delete` が 0 で終わっても bundle の `rootfs/` が残っていれば、`down` は
+/// `removed` と言わず `FAILED_PRECONDITION`（5）で終わる。記録が消えた 2 回目も同じで、手で消せば成功する。
+///
+/// 記録はイメージの展開の印を持たないので、本物の `delete` は rootfs に触れずに成功する（実行者の権限に依らない）。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_oci7_5911_down_fails_while_a_rootfs_remains() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        ContainerId, ContainerStatus, CreateStateRequest, StateStore as _,
+    };
+    let d = Dirs::new("down-residue");
+    let store = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("store");
+    let status = ContainerStatus::created(ContainerId::new("shop.web").expect("id"), None);
+    let req = CreateStateRequest::new(status, d.base.join("bundle")).expect("request");
+    store.create(&req).expect("record");
+    let rootfs = d.state.join(".stack/bundles/shop.web/rootfs");
+    std::fs::create_dir_all(&rootfs).expect("rootfs");
+    let toml = d.write_toml("[services.web]\nimage = \"i\"\n");
+    for round in ["with a record", "without a record"] {
+        let (code, stdout, stderr) = d.down(&toml);
+        assert_eq!((code, stdout.as_str()), (Some(5), ""), "{round}: {stderr}");
+        assert_eq!(
+            stderr.lines().last(),
+            Some(
+                "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"stopped 1 service(s); failed to remove 1 container(s): web\"}"
+            ),
+            "{round}"
+        );
+        assert!(!d.state.join("shop.web").exists(), "{round}");
+    }
+    std::fs::remove_dir(&rootfs).expect("remove rootfs");
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!(
+        (code, stdout.as_str()),
+        (
+            Some(0),
+            "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tabsent\n"
+        ),
+        "{stderr}"
+    );
+}
+
 /// STACK-8・SEC-1・ERR-1: 中断された `up` が残した `env/` は、そのコンテナの `delete` が消す。同じプロジェクトの `up` が
 /// ロックを持つ間は消さず、delete は成功のまま警告を 1 行出す。
 #[cfg(target_os = "linux")]

@@ -14,7 +14,8 @@
 //! 実装済みを装わない（REPAIR-3）。未実装:
 //! - `completed` 条件の待機（未対応として止める）、`logs`（#622）の logs フラグ
 //! - 1 サービスの複数ネットワーク（CLI の `--network` が 1 回までのため拒否）、rootful（D13 は承認済み・未実装。#5847）
-//! - `healthcheck`・`volumes`・`deploy`・`restart` 等、`create` に写す先の無いフィールド（[`create_argv`] が `UNIMPLEMENTED` で拒否する）
+//! - `healthcheck`・`volumes`・`deploy`・`restart` 等、`create` に写す先の無いフィールド（[`create_argv`] が `UNIMPLEMENTED` で拒否する）。
+//!   `volumes` は計画（[`plan_volumes`]）だけがあり、`up` からは呼ばない（#4950）
 //!
 //! 外部入力の扱い: サービス名と `Service` は TOML 由来。本モジュールはシェルもパスも組み立てずポートへ渡すだけで、
 //! 検証は実装側の責務（契約は [`ServiceLauncher`]）。エラーと報告には `Service` の内容（`env` に資格情報を含みうる）
@@ -38,6 +39,7 @@ use crate::schema::{DependsOnCondition, Network, Service};
 mod create_args;
 mod identity;
 mod network;
+mod volume;
 
 pub use create_args::{
     CreateArgsError, CreateArgvContext, create_argv, process_args, process_cwd, start_argv,
@@ -46,6 +48,9 @@ pub use identity::{IdentityError, ProjectName, ServiceContainerId, resolve_proje
 pub use network::{
     NetworkAttachment, NetworkDriver, NetworkPlan, NetworkPlanError, NetworkProvisionError,
     NetworkProvisioner, NetworkRequest, ProvisionOutcome, ProvisionedNetwork, plan_networks,
+};
+pub use volume::{
+    MAX_PLAN_VOLUMES, MAX_SERVICE_VOLUMES, VolumeMount, VolumePlan, VolumePlanError, plan_volumes,
 };
 
 /// 起動の失敗（[`ServiceLauncher`] が返す）。固定文字列だけを持ち、動的な値は入れない。

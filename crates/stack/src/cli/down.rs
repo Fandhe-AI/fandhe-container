@@ -1,6 +1,6 @@
 //! `down`: 依存グラフの逆トポロジカル順でサービスを停止する（STACK-8・TASK-155.3・#620）。
 //!
-//! 呼び出し元は CLI の `down` サブコマンド（結線は未実装。#5901）。プロジェクトの全サービスを
+//! 呼び出し元は CLI の `down` サブコマンド（cli crate の `commands/down.rs`）。プロジェクトの全サービスを
 //! 渡す想定（docker compose down は profiles に関係なくプロジェクトのコンテナを止める）。
 //! 流れ: `plan_startup`（`up` と同じ計画）→ その steps を逆順にたどり、依存元を先、依存先を後に
 //! [`ServiceStopper::stop`] する。待ちは持たない（`up` の healthy / started 待ちや `completed` の
@@ -13,9 +13,8 @@
 //! - 計画に失敗（循環・未定義の依存先）したら何も止めず失敗する（fail-closed。終了コード 2）。
 //!   計画できない TOML は `up` で起動できていない。名前順へのフォールバックは意味を黙って変えるため採らない。
 //!
-//! 実装済みを装わない（REPAIR-3）。未実装（#5901 で追跡）:
-//! - 本番の [`ServiceStopper`]（CLI の `stop` を子プロセスで呼ぶ）、CLI 結線、TOML parse の入口
-//! - コンテナ・ネットワークの削除、`UpFailure::launched` を使った部分集合の停止
+//! 実装済みを装わない（REPAIR-3）。未実装:
+//! - コンテナ・ネットワークの削除（#5908）、`UpFailure::launched` を使った部分集合の停止
 //!
 //! エラーの `Display` には名前を出さず（フィールドに構造化して持つ。ERR-1・SEC-1）、`Service` の内容（`env` に資格情報を含みうる）は入れない。
 
@@ -68,7 +67,7 @@ pub enum StopOutcome {
     AlreadyStopped,
 }
 
-/// 1 サービスの停止を行う入口（本番は CLI の stop 等を子プロセスで呼ぶ。#5901）。
+/// 1 サービスの停止を行う入口（本番は cli crate が CLI の `stop` を子プロセスで呼ぶ）。
 ///
 /// 実装の契約:
 /// - (a) `service` は TOML 由来の外部入力。ID・パス要素にする前に実装側で検証する（パストラバーサル防止）。

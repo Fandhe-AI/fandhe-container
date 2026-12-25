@@ -675,20 +675,20 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         &mut clock,
         &UpPolicy::default(),
     ) {
-        Ok(report) => {
-            let out = render_success(&report);
-            match stdout
-                .write_all(out.as_bytes())
-                .and_then(|()| stdout.flush())
-            {
-                Ok(()) => CliExit::Success,
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                    CliExit::failed(ErrorCode::Timeout)
-                }
-                Err(_) => CliExit::failed(ErrorCode::Internal),
-            }
-        }
+        Ok(report) => write_success(stdout, &render_success(&report)),
         Err(f) => failure_exit(&f),
+    }
+}
+
+/// 成功の表を `stdout` へ書く。書き込みの期限切れは `TIMEOUT`、ほかの失敗は `INTERNAL`（`up` と `down` で同じ）。
+pub(in crate::commands) fn write_success(stdout: &mut dyn Write, out: &str) -> CliExit {
+    match stdout
+        .write_all(out.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => CliExit::Success,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => CliExit::failed(ErrorCode::Timeout),
+        Err(_) => CliExit::failed(ErrorCode::Internal),
     }
 }
 

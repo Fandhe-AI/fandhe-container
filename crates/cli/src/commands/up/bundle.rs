@@ -192,7 +192,7 @@ pub(in crate::commands) fn bounded_io<T: Send + 'static>(
 }
 
 impl ProjectLock {
-    /// `state_root` 配下で `project` のロックを取る。他の `up` が保持していれば `FAILED_PRECONDITION`。
+    /// `state_root` 配下で `project` のロックを取る。他の `up`・`down` が保持していれば `FAILED_PRECONDITION`。
     pub(in crate::commands) fn acquire(state_root: &Path, project: &str) -> Result<Self, CliError> {
         let fail = || CliError::new(ErrorCode::Internal, "failed to lock the project");
         let root = ExtractRoot::open_existing_dir(state_root).map_err(|e| oci_failure(&e))?;
@@ -214,7 +214,7 @@ impl ProjectLock {
             Ok(()) => Ok(Self { file: Some(file) }),
             Err(std::fs::TryLockError::WouldBlock) => Err(CliError::new(
                 ErrorCode::FailedPrecondition,
-                "another up for the project is in progress",
+                "another up or down for the project is in progress",
             )),
             Err(_) => Err(fail()),
         }

@@ -70,4 +70,4 @@ bridge・veth の回収待ちの記録（請求書。NET-1・[network-reclaim-pe
 
 ## 残余と後続
 
-`down`・`ps`・プロジェクト単位 `logs` の結線、拒否中フィールドの写像、既存コンテナの再利用、イメージ User の名前解決、`up_real`（実機前提の通し試験）と CI 組み込み、既定の TOML ファイル名（spec に定め無し。現状 `--file` 必須）。
+`ps`・プロジェクト単位 `logs` の結線（`down` は [stack-down-wiring.md](stack-down-wiring.md)）、拒否中フィールドの写像、既存コンテナの再利用、イメージ User の名前解決、`up_real`（実機前提の通し試験）と CI 組み込み、既定の TOML ファイル名（spec に定め無し。現状 `--file` 必須）。

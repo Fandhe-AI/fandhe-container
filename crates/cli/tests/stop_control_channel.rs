@@ -343,11 +343,29 @@ fn make_bundle(tmp: &Tmp) -> PathBuf {
 fn running_container_from(tmp: Tmp, tag: &str, pid: u32, extra: &[&str]) -> Env {
     let root = tmp.0.join("state");
     let bundle = make_bundle(&tmp);
-    let (code, err) = create(&root, &bundle, tag, extra);
+    let (id, started) = create_started(&root, &bundle, tag, pid, extra);
+    Env {
+        root,
+        id,
+        _tmp: tmp,
+        _started: started,
+    }
+}
+
+/// `root` に `id` を create し、core の start（pid を `pid` に記録）まで進める。
+fn create_started(
+    root: &Path,
+    bundle: &Path,
+    id: &str,
+    pid: u32,
+    extra: &[&str],
+) -> (ContainerId, StartedContainer) {
+    let (code, err) = create(root, bundle, id, extra);
     // 失敗時の原因（TIMEOUT か ResourceExhausted か等）を見分けられるよう stderr を assert の文言へ含める（#2834）。
     assert_eq!(code, 0, "create failed: {err}");
-    let id = ContainerId::new(tag).unwrap();
-    let store = FileStateStore::open(StateRoot::from_override(root.clone()).unwrap()).unwrap();
+    let id = ContainerId::new(id).unwrap();
+    let store =
+        FileStateStore::open(StateRoot::from_override(root.to_path_buf()).unwrap()).unwrap();
     let launcher: Arc<dyn ProcessLauncher> = Arc::new(PidLauncher(pid));
     let started = start(
         &store,
@@ -357,12 +375,7 @@ fn running_container_from(tmp: Tmp, tag: &str, pid: u32, extra: &[&str]) -> Env 
         &StartTimeouts::default(),
     )
     .unwrap();
-    Env {
-        root,
-        id,
-        _tmp: tmp,
-        _started: started,
-    }
+    (id, started)
 }
 
 fn open_store(env: &Env) -> FileStateStore {
@@ -1051,4 +1064,157 @@ fn sup9_sup3_stop_retries_as_plain_stop_when_the_container_is_running_again() {
         sup.intent.explicit_stop_state(),
         ExplicitStopState::Requested
     );
+}
+
+/// `web`（`db` に依存）と `db` の定義と、同じ状態ルートで起動済みの `<project>.web`（pid 4270）・`<project>.db`（pid 4271）。
+struct Shop {
+    /// プロジェクト名。start の進行中の印がコンテナ ID ごとなので、並行する試験と重ならない名前にする。
+    project: &'static str,
+    tmp: Tmp,
+    root: PathBuf,
+    web: ContainerId,
+    db: ContainerId,
+    _started: [StartedContainer; 2],
+}
+
+const SHOP_TOML: &str = "[services.web]\nimage = \"example/web:1\"\n[services.web.depends_on]\n\
+                         db = \"started\"\n\n[services.db]\nimage = \"example/db:1\"\n";
+
+impl Shop {
+    /// `web_extra`・`db_extra` は各サービスの `create` の追加引数（`up` が写す `--stop-signal`・`--stop-timeout`）。
+    fn new(project: &'static str, web_extra: &[&str], db_extra: &[&str]) -> Self {
+        let tmp = Tmp::new(project);
+        let root = tmp.0.join("state");
+        let started = |service: &str, pid, extra| {
+            let bundle = tmp.0.join(format!("b-{service}"));
+            std::fs::rename(make_bundle(&tmp), &bundle).unwrap();
+            create_started(&root, &bundle, &format!("{project}.{service}"), pid, extra)
+        };
+        let (web, web_started) = started("web", 4270, web_extra);
+        let (db, db_started) = started("db", 4271, db_extra);
+        Self {
+            project,
+            root,
+            web,
+            db,
+            _started: [web_started, db_started],
+            tmp,
+        }
+    }
+
+    /// `toml` を定義にして `down` を実行し、終了コード・stdout・stderr を返す。
+    ///
+    /// `down` は自分の実体を `stop` の子にするので、試験バイナリの中の `run_to` でなく製品のバイナリを起動する。
+    fn down(&self, toml: &str) -> (Option<i32>, String, String) {
+        down_in(&self.tmp, &self.root, self.project, toml)
+    }
+}
+
+fn down_in(tmp: &Tmp, root: &Path, project: &str, toml: &str) -> (Option<i32>, String, String) {
+    let file = tmp.0.join("stack.toml");
+    std::fs::write(&file, toml).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_fandhe-container"));
+    cmd.arg("--root")
+        .arg(root)
+        .args(["down", "--project-name", project, "--file"])
+        .arg(&file);
+    let out = reap::output_within(&mut cmd, Duration::from_secs(60)).unwrap();
+    (
+        out.status.code(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+/// `down` 自身の構造化エラーの 1 行（ERR-1）。
+fn down_err_line(code: &str, message: &str) -> String {
+    format!(
+        "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{code}\",\"message\":\"{message}\"}}\n"
+    )
+}
+
+/// STACK-8・SUP-9・CLI-1・#5901: `down` は依存元から順に止め、サービスごとの `create` の記録（停止シグナル・猶予）が
+/// 効く。止まった後の 2 回目は「既に停止」で成功し、stderr のエラーの行は子の `stop` の断りだけ。
+#[test]
+fn stack8_sup9_cli1_5901_down_stops_each_service_with_its_recorded_defaults() {
+    let shop = Shop::new(
+        "dn",
+        &["--stop-signal", "INT"],
+        &["--stop-signal", "QUIT", "--stop-timeout", "0"],
+    );
+    let web = FakeSupervisor::start_dying_on(&shop.root, &shop.web, 4270, 2);
+    let db = FakeSupervisor::start_dying_on(&shop.root, &shop.db, 4271, 9);
+    let started = Instant::now();
+    assert_eq!(
+        shop.down(SHOP_TOML),
+        (
+            Some(0),
+            "SERVICE\tCONTAINER\tRESULT\nweb\tdn.web\tstopped\ndb\tdn.db\tstopped\n".into(),
+            String::new()
+        )
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(web.recorded(), vec![2]);
+    assert_eq!(db.recorded(), vec![3, 9]);
+
+    drop((web, db));
+    let (code, out, err) = shop.down(SHOP_TOML);
+    assert_eq!(
+        (code, out.as_str()),
+        (
+            Some(0),
+            "SERVICE\tCONTAINER\tRESULT\nweb\tdn.web\talready-stopped\ndb\tdn.db\talready-stopped\n"
+        )
+    );
+    // 子の stderr には操作の記録の行（REPAIR-4）も混じるので、エラーの行だけを比べる。
+    let refused = err_line("stop", "FAILED_PRECONDITION", "container is not running");
+    let errors: Vec<&str> = err
+        .lines()
+        .filter(|l| l.contains("\"level\":\"error\""))
+        .collect();
+    assert_eq!(errors, [refused.trim_end(), refused.trim_end()], "{err}");
+}
+
+/// STACK-8・ERR-1・ERR-2・#5901: 1 件を止められなくても残りを止め、先頭の失敗の `code` と終了コードで終わる
+/// （stdout は空。stderr は子の行の後に `down` の 1 行）。動いている記録への断り（5）は「既に停止」にしない。
+#[test]
+fn stack8_err1_err2_5901_down_keeps_stopping_and_reports_the_first_failure() {
+    let shop = Shop::new("dnfail", &[], &[]);
+    let _web = FakeSupervisor::start(&shop.root, &shop.web, 4270, false);
+    let db = FakeSupervisor::start_dying_on(&shop.root, &shop.db, 4271, 15);
+    let child = err_line(
+        "stop",
+        "FAILED_PRECONDITION",
+        "the supervisor holds no launched process",
+    );
+    let own = down_err_line(
+        "FAILED_PRECONDITION",
+        "failed to stop 1 service(s): web; stopped 1 service(s)",
+    );
+    assert_eq!(
+        shop.down(SHOP_TOML),
+        (Some(5), String::new(), format!("{child}{own}"))
+    );
+    assert_eq!(db.recorded(), vec![15]);
+}
+
+/// STACK-8・ERR-1・#5901: 止める順を決められない定義（循環）は `INVALID_ARGUMENT`（2）で断り、状態ルートに触れない。
+#[test]
+fn stack8_err1_5901_down_rejects_an_unplannable_definition_without_side_effects() {
+    let tmp = Tmp::new("dnplan");
+    let root = tmp.0.join("state");
+    let toml = "[services.a]\nimage = \"i\"\n[services.a.depends_on]\nb = \"started\"\n\n\
+                [services.b]\nimage = \"i\"\n[services.b.depends_on]\na = \"started\"\n";
+    assert_eq!(
+        down_in(&tmp, &root, "dnplan", toml),
+        (
+            Some(2),
+            String::new(),
+            down_err_line(
+                "INVALID_ARGUMENT",
+                "depends_on contains a cycle: a -> b -> a"
+            )
+        )
+    );
+    assert!(!root.exists());
 }

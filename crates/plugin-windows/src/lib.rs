@@ -43,7 +43,8 @@ const STOP_MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60 - 120;
 
 /// サブコマンドごとの中継の期限（REPAIR-5）。どれも有限。
 ///
-/// - `exec`・`logs`・`up`: 対話・追従・長時間のため表の最大 [`MAX_RELAY_TIMEOUT`]（24 時間）
+/// - `exec`・`logs`・`up`・`down`: 対話・追従・長時間のため表の最大 [`MAX_RELAY_TIMEOUT`]（24 時間）。`down` は
+///   サービスごとの `stop`（猶予 + 2 分）を順に待つ
 /// - `image`・`create`: pull を伴いうるため 15 分。`start`・`kill`・`delete`: 2 分
 /// - `stop`: `--timeout` の猶予 + 2 分（上限は [`MAX_RELAY_TIMEOUT`]）。値の検証はゲスト側に任せ、読めない値は 0 とみなす。
 ///   省いたときの猶予は `create --stop-timeout` の記録で決まり、中継からは見えないので `STOP_MAX_TIMEOUT_SECS` とみなす。
@@ -61,7 +62,7 @@ pub fn relay_deadline(args: &[OsString]) -> Duration {
         }
     };
     match sub {
-        Some("exec" | "logs" | "up") => MAX_RELAY_TIMEOUT,
+        Some("exec" | "logs" | "up" | "down") => MAX_RELAY_TIMEOUT,
         Some("image" | "create") => Duration::from_secs(15 * 60),
         Some("stop") => {
             let grace = if it.any(|a| a == "--timeout") {
@@ -939,6 +940,7 @@ mod tests {
         assert_eq!(relay_deadline(&args(&["exec", "c", "sh"])), day);
         assert_eq!(relay_deadline(&args(&["logs", "c"])), day);
         assert_eq!(relay_deadline(&args(&["--root", "exec", "up"])), day);
+        assert_eq!(relay_deadline(&args(&["down", "--file", "s.toml"])), day);
         assert_eq!(relay_deadline(&args(&["create", "c"])), m(900));
         assert_eq!(
             relay_deadline(&args(&["--plugin-path-search", "image", "ls"])),

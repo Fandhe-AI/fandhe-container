@@ -147,7 +147,8 @@ impl Dirs {
                 .arg(&self.state)
                 .args(["down", "--project-name", "shop", "--file"])
                 .arg(file)
-                .env("XDG_DATA_HOME", self.base.join("data")),
+                .env("XDG_DATA_HOME", self.base.join("data"))
+                .env("FANDHE_CONTAINER_OP_LOG", self.base.join("down-op.jsonl")),
         );
         (
             out.status.code(),
@@ -1153,6 +1154,10 @@ fn stack8_cri7_4950_down_detaches_and_keeps_volumes() {
     assert_eq!((code, stdout), (Some(0), table("removed")), "{stderr}");
     assert_eq!(attachments(), 1);
     assert_eq!(std::fs::read(&kept).expect("kept"), b"user data");
+    // 計測は `down` の終わりに書き出す（REPAIR-4）。
+    let ops = std::fs::read_to_string(d.base.join("down-op.jsonl")).expect("op log");
+    let detached = "\"op\":\"volume_detach_container\",\"success\":1,\"failure\":0,\"count\":1,";
+    assert_eq!(ops.matches(detached).count(), 1, "{ops}");
 
     // 他ユーザーが書ける管理ルートは信頼しない（SEC-4）。
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).expect("chmod");

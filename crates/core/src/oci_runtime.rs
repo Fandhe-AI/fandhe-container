@@ -86,13 +86,13 @@ pub const LIFECYCLE_OP_NAMES: &[&str] = &[
     image_rootfs::IMAGE_ROOTFS_REAP_OP_NAME,
 ];
 
-#[cfg(target_os = "linux")]
-pub(crate) use bind_mounts::ProtectedFsRoot;
 pub use bind_mounts::{
     BindMountError, BindMountErrorKind, BindMountSet, BindMountSpec, BindPropagation,
     DevBindSourceKind, audit_bind_mount_error, dev_bind_allowlist_kind,
     is_reserved_bind_destination,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use bind_mounts::{OwnRootfs, ProtectedFsRoot};
 pub use cgroup_requirement::{
     CgroupJoinMeans, CgroupRequirement, launch_after_cgroup_check, require_cgroup_join,
 };

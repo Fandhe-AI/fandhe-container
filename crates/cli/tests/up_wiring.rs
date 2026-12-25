@@ -1006,6 +1006,7 @@ fn stack8_net6_5908_down_removes_networks() {
     use fandhe_container_core::traits::{
         Annotations, ContainerId, ContainerStatus, CreateStateRequest, StateStore as _,
     };
+    use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
     use fandhe_container_supervisor::container_options::store::GENERATION_ANNOTATION;
     let d = Dirs::new("down-net");
     let cli = |args: &[&str]| {
@@ -1018,8 +1019,6 @@ fn stack8_net6_5908_down_removes_networks() {
         assert_eq!(out.status.code(), Some(0), "{args:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    cli(&["network", "create", "app"]);
-    cli(&["network", "create", "keep"]);
     let toml = d.write_toml(
         "[networks.app]\n[networks.keep]\nexternal = true\n\
          [services.web]\nimage = \"i\"\nnetworks = [\"app\", \"keep\"]\n",
@@ -1029,6 +1028,12 @@ fn stack8_net6_5908_down_removes_networks() {
     let entry = (GENERATION_ANNOTATION.to_owned(), "g1".to_owned());
     let store = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
         .expect("store");
+    // 実バイナリの `network create` は、隣に特権ランチャーがあると（ワークスペース全体のビルド）bridge の定義を書く。
+    let networks = NetworkStore::open(&d.state).expect("networks");
+    for name in ["app", "keep"] {
+        let def = NetworkDefinition::pasta(name).expect("definition");
+        networks.create(&def).expect("create");
+    }
     let req = CreateStateRequest::new(ContainerStatus::created(id, None), d.base.join("bundle"))
         .expect("request")
         .with_annotations(Annotations::new([entry]).expect("annotations"));

@@ -72,6 +72,12 @@ pub struct ApMailbox {
     /// 試験用: `wait` が条件変数の待ちへ入る直前（ロックを握ったまま）に数える。待ち到達の同期点（REPAIR-12）。
     #[cfg(test)]
     wait_entries: std::sync::atomic::AtomicU32,
+    /// 試験用: `notify` が呼ばれた回数。
+    #[cfg(test)]
+    notifies: std::sync::atomic::AtomicU32,
+    /// 試験用: 時間切れでも状態の変化でもなく待ちが解けた回数。`notifies` が 0 なら、すべて偽の起床（spurious wakeup）。
+    #[cfg(test)]
+    untimed_wakes: std::sync::atomic::AtomicU32,
 }
 
 impl Default for ApMailbox {
@@ -88,6 +94,10 @@ impl ApMailbox {
             cv: Condvar::new(),
             #[cfg(test)]
             wait_entries: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            notifies: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            untimed_wakes: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -147,16 +157,22 @@ impl ApMailbox {
             }
             #[cfg(test)]
             self.wait_entries.fetch_add(1, Ordering::Release);
-            g = self
+            let woken = self
                 .cv
                 .wait_timeout(g, poll)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+                .unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            if !woken.1.timed_out() && matches!(*woken.0, MailboxState::Empty) {
+                self.untimed_wakes.fetch_add(1, Ordering::Release);
+            }
+            g = woken.0;
         }
     }
 
     /// 待っている AP を起こす（停止の kick から呼ぶ。ロックを取ってから通知し、待ちに入る直前の取りこぼしを避ける）。
     pub fn notify(&self) {
+        #[cfg(test)]
+        self.notifies.fetch_add(1, Ordering::Release);
         drop(self.lock());
         self.cv.notify_all();
     }
@@ -802,7 +818,7 @@ mod tests {
 
     // ---- #4040: 停止経路は kick（cancel → メールボックス notify）だけで成り立つ（WFI の起床の通知なし）----
 
-    use crate::hvf_loop::{LoopStart, VcpuKick, run_loop, spawn_loop, stop_all};
+    use crate::hvf_loop::{LoopStart, VcpuKick, VcpuStopReport, run_loop, spawn_loop, stop_all};
 
     /// 偽の `VcpuCanceller`。`cancel` の回数を数え、`BlockingExec::run`（`hv_vcpu_run` 内の WFI の待ちの模擬）を起こす。
     #[derive(Default)]
@@ -821,17 +837,21 @@ mod tests {
         }
     }
 
+    /// kick がメールボックスにすること。
+    type MailboxKick = fn(&ApMailbox);
+
     /// `hvf::vcpu::HvfKick` の写し（macOS 限定で Linux から使えないため）。cancel → メールボックスの notify の順。
+    /// 陰性対照のため、メールボックスにすることは差し替えられる。
     struct MirrorKick {
         canceller: Arc<FakeCanceller>,
-        mailbox: Option<Arc<ApMailbox>>,
+        mailbox: Option<(Arc<ApMailbox>, MailboxKick)>,
     }
 
     impl VcpuKick for MirrorKick {
         fn kick(&self) -> Result<(), MicrovmError> {
             self.canceller.cancel();
-            if let Some(m) = &self.mailbox {
-                m.notify();
+            if let Some((m, kick)) = &self.mailbox {
+                kick(m);
             }
             Ok(())
         }
@@ -879,14 +899,14 @@ mod tests {
 
     fn spawn_parked_ap(
         mailbox: &Arc<ApMailbox>,
-        with_mailbox_kick: bool,
+        mailbox_kick: Option<MailboxKick>,
         poll: Duration,
     ) -> crate::hvf_loop::LoopHandle<MirrorKick> {
         let m = Arc::clone(mailbox);
         spawn_loop("hvf-ap", LONG, move |start: LoopStart<MirrorKick>| {
             let stop = start.ready(MirrorKick {
                 canceller: Arc::default(),
-                mailbox: with_mailbox_kick.then(|| Arc::clone(&m)),
+                mailbox: mailbox_kick.map(|kick| (Arc::clone(&m), kick)),
             });
             let reason = match m.wait(&stop, poll) {
                 ApWake::Stopped => StopReason::Requested,
@@ -903,7 +923,7 @@ mod tests {
         let c = Arc::new(FakeCanceller::default());
         let m = Arc::new(ApMailbox::new());
         let bsp = spawn_blocked_bsp(&c);
-        let ap = spawn_parked_ap(&m, true, Duration::from_secs(60));
+        let ap = spawn_parked_ap(&m, Some(ApMailbox::notify), Duration::from_secs(60));
         let report = stop_all(vec![bsp, ap], LONG).unwrap();
         assert_eq!(report.reason, StopReason::Requested);
         assert_eq!(report.per_vcpu.len(), 2);
@@ -912,16 +932,48 @@ mod tests {
         assert!(c.count() >= 1);
     }
 
-    /// 陰性対照: メールボックスの notify が無い kick では、見直し間隔の長い parked の AP は期限内に止まらない。
+    /// notify が無い stop の結果を照合する。期限切れか、偽の起床で解けた `Requested` だけを認める。
+    ///
+    /// `Condvar` は通知なしに起きることがあり、停止フラグを見た AP はそこで正しく止まる。「期限内に起きない」は前提にできない。
+    fn assert_not_stopped_without_notify(
+        result: Result<VcpuStopReport, MicrovmError>,
+        m: &ApMailbox,
+    ) {
+        assert_eq!(m.notifies.load(Ordering::Acquire), 0);
+        match result {
+            Err(e) => assert_eq!(e.code(), MicrovmErrorCode::DeadlineExceeded),
+            Ok(report) => {
+                assert_eq!(report.reason, StopReason::Requested);
+                assert!(
+                    m.untimed_wakes.load(Ordering::Acquire) >= 1,
+                    "AP stopped without notify nor spurious wakeup: {report:?}"
+                );
+            }
+        }
+    }
+
+    /// 陰性対照: メールボックスの notify が無い kick では、見直し間隔の長い parked の AP は（偽の起床を除き）期限内に止まらない。
     #[test]
     fn repair5_mvm5_4040_parked_ap_needs_mailbox_notify_not_wfi_wake() {
         let m = Arc::new(ApMailbox::new());
-        let ap = spawn_parked_ap(&m, false, Duration::from_secs(2));
+        let ap = spawn_parked_ap(&m, None, Duration::from_secs(60));
         // AP が `wait` の待ちに入ってから stop する（入る前だと入口で停止フラグを見て即 Requested になり対照が成立しない）。
         m.await_waiting();
-        let e = ap.stop(Duration::from_millis(200)).unwrap_err();
-        assert_eq!(e.code(), MicrovmErrorCode::DeadlineExceeded);
+        let result = ap.stop(Duration::from_millis(200));
+        assert_not_stopped_without_notify(result, &m);
         m.notify();
+    }
+
+    /// 停止フラグの後に偽の起床が来た AP は `Requested` で止まり、上の対照はそれを失敗と数えない（#5895）。
+    /// `notify` を通さず条件変数だけを鳴らして偽の起床を模す。
+    #[test]
+    fn repair5_mvm5_5895_spurious_wake_after_stop_ends_parked_ap() {
+        let m = Arc::new(ApMailbox::new());
+        let ap = spawn_parked_ap(&m, Some(|m| m.cv.notify_all()), Duration::from_secs(60));
+        m.await_waiting();
+        let result = ap.stop(LONG);
+        assert_eq!(result.as_ref().unwrap().reason, StopReason::Requested);
+        assert_not_stopped_without_notify(result, &m);
     }
 
     /// `VmShutdown` の peer を cancel（AP は加えて notify）だけにしても、BSP と AP が両方 `Requested` で終わる。

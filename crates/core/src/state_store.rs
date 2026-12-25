@@ -1747,7 +1747,7 @@ fn sync_with_fallback(
 /// （`O_NONBLOCK`）ように開く（REPAIR-5）。種別の確認は呼び出し側が開いたハンドルの
 /// `metadata`（fstat）で行う。フラグの値はアーキテクチャ別（`sys`）で、対応外アーキテクチャでは
 /// 開かずに `Unsupported`（`open` が先に拒否するため通常は到達しない。fail-closed）。
-fn open_nowait(path: &Path, opts: &mut OpenOptions) -> std::io::Result<File> {
+pub(crate) fn open_nowait(path: &Path, opts: &mut OpenOptions) -> std::io::Result<File> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -2624,7 +2624,7 @@ impl StateDto {
 /// std の `File::try_lock` のみを使うため追加依存なしで 3 OS で動く。ロックは `StoreGuard` の drop の明示 unlock で解放され、
 /// 保持プロセスが死んでも OS が解放する。待ち順は保証しない（公平性は解放側の
 /// `LOCK_HANDOFF_GAP` で補う。期限は変わらない）。
-fn lock_file_until(file: &File, deadline: Instant) -> Result<(), TraitError> {
+pub(crate) fn lock_file_until(file: &File, deadline: Instant) -> Result<(), TraitError> {
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),

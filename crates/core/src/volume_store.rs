@@ -1,20 +1,46 @@
-//! named volume の管理ルートの解決と用意（CRI-7・PLUG-1・SEC-5・TASK-4 追補・#4950）。Linux 限定。
+//! ディレクトリで管理する named volume の `VolumeProvider` 既定実装（CRI-7・PLUG-1・SEC-5・TASK-4 追補・MS-12・#4950）。Linux 限定。
 //!
-//! 管理ルートは利用者ごとに 1 つで、既定は `$XDG_DATA_HOME/fandhe-container/volumes`、無ければ `~/.local/share` の下。
+//! 配置（管理用の名前は `@` で始める。`VolumeName` の文字集合に `@` は無い）:
 //!
-//! - 信頼境界: ルートとその祖先は `trusted_dir` の検査（状態ルートと同じ水準）を通し、足りない分は 0700 で作る
-//! - 実装状況（REPAIR-3）: ルートの用意だけ。`VolumeProvider` の実装は未実装（#4950）
-//! - 制約: ファイル操作自体は止められない（呼び出し側が期限を付ける。REPAIR-5）
+//! - `<ルート>/`（0700）: 既定は `$XDG_DATA_HOME/fandhe-container/volumes`、無ければ `~/.local/share` の下
+//! - `<ルート>/@lock`: ストア全体で 1 本の排他ロック。`<ルート>/@new`: 作成の途中（公開は rename）
+//! - `<ルート>/<名前>/`（0700）: `_data/`（0755。コンテナへ見せる実体）と `_attachments/`（0700。attach の記録）
+//!
+//! - 信頼境界: コンテナへ渡すのは `_data/` だけ。その所有者・モードはコンテナが変えうるので種別しか検査しない。
+//!   ルート・その祖先・`<名前>/` は `trusted_dir` の検査（状態ルートと同じ水準）を通す
+//! - 実装状況（REPAIR-3）: `create`・`inspect` だけ。`remove`・`attach`・`detach` は `Unimplemented`（#4950）
+//! - 制約: 期限があるのはロックの待ちだけで、ファイル操作自体は止められない（呼び出し側が期限を付ける。REPAIR-5）。
+//!   容量の上限は無い。大文字小文字を区別しない FS では、表記だけ違う名前を同時に持てない（作成は `AlreadyExists`、
+//!   ほかの操作は `NotFound`。別の名前の実体は返さない。IO-5）
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, fchown};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use crate::flock_release::ExplicitUnlockFile;
 use crate::observability::{OpName, OpRecorder};
 use crate::plugin_discovery::{PluginDirKind, default_search_dirs};
-use crate::state_store::sync_dir;
-use crate::traits::{ErrorCode, TraitError};
+use crate::state_store::{lock_file_until, open_nowait, sync_dir};
+use crate::traits::{
+    ErrorCode, TraitError, VolumeAttachRequest, VolumeAttachment, VolumeCreateRequest,
+    VolumeDetachRequest, VolumeDetachResponse, VolumeInfo, VolumeInspectRequest, VolumeName,
+    VolumeProvider, VolumeRemoveRequest, VolumeRemoveResponse,
+};
 use crate::trusted_dir::{TrustedDirs, private_dir_builder};
+
+/// ストアのロックを待つ上限時間（REPAIR-5）。
+pub const VOLUME_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+const LOCK_FILE: &str = "@lock";
+const STAGING_DIR: &str = "@new";
+const DATA_DIR: &str = "_data";
+const ATTACHMENTS_DIR: &str = "_attachments";
+
+/// `_data/` のモード。コンテナ内の root 以外の利用者も読めるようにする（ホストからは親の 0700 で閉じる）。
+const DATA_DIR_MODE: u32 = 0o755;
 
 const VOLUME_DIRS: TrustedDirs = TrustedDirs {
     root: "volume root",
@@ -23,9 +49,11 @@ const VOLUME_DIRS: TrustedDirs = TrustedDirs {
 };
 
 const PREPARE_OP: &str = "volume_root_prepare";
+const CREATE_OP: &str = "volume_create";
+const INSPECT_OP: &str = "volume_inspect";
 
 /// この層が [`OpRecorder`] に記録する操作名の全部（REPAIR-4）。呼び出し 1 回ごとに結果と所要時間を記録する。
-pub const VOLUME_OP_NAMES: &[&str] = &[PREPARE_OP];
+pub const VOLUME_OP_NAMES: &[&str] = &[PREPARE_OP, CREATE_OP, INSPECT_OP];
 
 /// `f` の結果と所要時間を記録する。記録の失敗（種類数の上限など）は結果を変えない。
 fn record<T>(
@@ -119,6 +147,118 @@ impl VolumeRoot {
     }
 }
 
+/// ディレクトリで管理する [`VolumeProvider`] の既定実装。
+#[derive(Debug)]
+pub struct FileVolumeStore {
+    /// 検査済みの正規パス。
+    root: PathBuf,
+    recorder: Arc<OpRecorder>,
+}
+
+impl FileVolumeStore {
+    /// 管理ルートを用意して開く（[`VolumeRoot::prepare`]）。操作の結果と所要時間は `recorder` へ残す（REPAIR-4）。
+    pub fn open(root: &VolumeRoot, recorder: Arc<OpRecorder>) -> Result<Self, TraitError> {
+        Ok(Self {
+            root: root.prepare(&recorder)?,
+            recorder,
+        })
+    }
+
+    /// コンテナへ bind する実体（`_data/`）のパス。無いボリュームは `NotFound`。
+    /// 返した後に消されないよう、使う側は attach が成功してから呼ぶ。
+    pub fn data_path(&self, name: &VolumeName) -> Result<PathBuf, TraitError> {
+        Ok(self.volume_dir(name)?.join(DATA_DIR))
+    }
+
+    /// `<名前>/` を開くたびに検査し、そのパスを返す。
+    fn volume_dir(&self, name: &VolumeName) -> Result<PathBuf, TraitError> {
+        let dir = self.root.join(name.as_str());
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => VOLUME_DIRS.verify_dir(&m, &dir)?,
+            Ok(_) => {
+                return Err(err(
+                    ErrorCode::PermissionDenied,
+                    "volume entry is not a directory",
+                ));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(err(ErrorCode::NotFound, "volume not found"));
+            }
+            Err(_) => return Err(internal("failed to inspect the volume directory")),
+        }
+        if !is_listed(&self.root, name.as_str())? {
+            return Err(err(ErrorCode::NotFound, "volume not found"));
+        }
+        if !fs::symlink_metadata(dir.join(DATA_DIR)).is_ok_and(|m| m.is_dir()) {
+            return Err(internal(
+                "volume data directory is missing or not a directory",
+            ));
+        }
+        Ok(dir)
+    }
+
+    fn lock(&self) -> Result<ExplicitUnlockFile, TraitError> {
+        self.lock_until(Instant::now() + VOLUME_LOCK_TIMEOUT)
+    }
+
+    /// ストア全体の排他ロックを期限つきで取る。スレッド間でも効く（ロックは開いたファイルごとに付く）。
+    fn lock_until(&self, deadline: Instant) -> Result<ExplicitUnlockFile, TraitError> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).write(true).mode(0o600);
+        // symlink は `O_NOFOLLOW` で開けない。
+        let file = open_nowait(&self.root.join(LOCK_FILE), &mut opts)
+            .map_err(|_| internal("failed to open the volume lock file"))?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(internal("volume lock file is not a regular file"));
+        }
+        lock_file_until(&file, deadline).map_err(|e| match e.code() {
+            ErrorCode::Timeout => err(
+                ErrorCode::Timeout,
+                "timed out waiting for the volume store lock",
+            ),
+            _ => internal("failed to lock the volume store"),
+        })?;
+        Ok(ExplicitUnlockFile::new(file))
+    }
+
+    /// `@new/` に中身をそろえて永続化する。前提: ロックを保持している（＝残っている `@new/` は前回の残骸）。
+    fn prepare_staging(&self) -> Result<PathBuf, TraitError> {
+        let staging = self.root.join(STAGING_DIR);
+        // 作成の途中では中身が空なので、空のディレクトリだけを消す（再帰削除はしない）。
+        for dir in [
+            staging.join(DATA_DIR),
+            staging.join(ATTACHMENTS_DIR),
+            staging.clone(),
+        ] {
+            match fs::remove_dir(&dir) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    return Err(internal(
+                        "failed to clear the unfinished volume directory @new; remove it manually",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let data = staging.join(DATA_DIR);
+        for dir in [&staging, &staging.join(ATTACHMENTS_DIR), &data] {
+            private_dir_builder()
+                .create(dir)
+                .map_err(|_| internal("failed to create a volume directory"))?;
+        }
+        // umask と親の setgid に左右されないよう、開いた fd に対してグループとモードを付ける。
+        open_nowait(&data, OpenOptions::new().read(true))
+            .and_then(|d: File| {
+                fchown(&d, None, Some(crate::sys::effective_gid()))?;
+                d.set_permissions(fs::Permissions::from_mode(DATA_DIR_MODE))?;
+                d.sync_all()
+            })
+            .map_err(|_| internal("failed to set up the volume data directory"))?;
+        sync(&staging.join(ATTACHMENTS_DIR))?;
+        sync(&staging)?;
+        Ok(staging)
+    }
+}
+
 /// `dir` を足りない分だけ上から作り、symlink を解決したパスを返す。作る前に、実在する祖先をすべて検査する。
 fn prepare_parent(dir: &Path) -> Result<PathBuf, TraitError> {
     let mut missing = Vec::new();
@@ -170,8 +310,71 @@ fn verify_parent(dir: &Path) -> Result<(), TraitError> {
     VOLUME_DIRS.verify_ancestors(&dir.join("_"))
 }
 
+/// `dir` に `name` が、この表記のとおりにあるか。大文字小文字を区別しない FS では、表記が違っても開けてしまう（IO-5）。
+fn is_listed(dir: &Path, name: &str) -> Result<bool, TraitError> {
+    let failed = |_| internal("failed to list the volumes");
+    for entry in fs::read_dir(dir).map_err(failed)? {
+        if entry.map_err(failed)?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn sync(dir: &Path) -> Result<(), TraitError> {
     sync_dir(dir).map_err(|_| internal("failed to sync a volume store directory"))
+}
+
+impl VolumeProvider for FileVolumeStore {
+    /// 公開（rename）の後の同期に失敗すると `Internal` だが、ボリュームはできている（再試行は `AlreadyExists`）。
+    fn create(&self, req: &VolumeCreateRequest) -> Result<VolumeInfo, TraitError> {
+        record(&self.recorder, CREATE_OP, || {
+            let _lock = self.lock()?;
+            let dir = self.root.join(req.name().as_str());
+            match fs::symlink_metadata(&dir) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => return Err(internal("failed to inspect the volume directory")),
+                // 種別や権限がおかしい場合も「ある」と答え、上書きしない（使う側の検査が断る）。
+                // 前の作成が同期の前に止まっていても、「ある」と答える前に永続化する。
+                Ok(_) => {
+                    sync(&self.root)?;
+                    return Err(err(ErrorCode::AlreadyExists, "volume already exists"));
+                }
+            }
+            let staging = self.prepare_staging()?;
+            fs::rename(&staging, &dir).map_err(|_| internal("failed to publish the volume"))?;
+            sync(&self.root)?;
+            Ok(VolumeInfo::new(req.name().clone()))
+        })
+    }
+
+    fn remove(&self, _req: &VolumeRemoveRequest) -> Result<VolumeRemoveResponse, TraitError> {
+        Err(err(
+            ErrorCode::Unimplemented,
+            "volume remove is not implemented",
+        ))
+    }
+
+    fn inspect(&self, req: &VolumeInspectRequest) -> Result<VolumeInfo, TraitError> {
+        record(&self.recorder, INSPECT_OP, || {
+            self.volume_dir(req.name())?;
+            Ok(VolumeInfo::new(req.name().clone()))
+        })
+    }
+
+    fn attach(&self, _req: &VolumeAttachRequest) -> Result<VolumeAttachment, TraitError> {
+        Err(err(
+            ErrorCode::Unimplemented,
+            "volume attach is not implemented",
+        ))
+    }
+
+    fn detach(&self, _req: &VolumeDetachRequest) -> Result<VolumeDetachResponse, TraitError> {
+        Err(err(
+            ErrorCode::Unimplemented,
+            "volume detach is not implemented",
+        ))
+    }
 }
 
 #[cfg(test)]

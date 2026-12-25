@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use fandhe_container_core::observability::{OpName, OpRecorder};
-use fandhe_container_core::volume_store::{VOLUME_OP_NAMES, VolumeRoot};
+use fandhe_container_core::volume_store::VolumeRoot;
 
 #[path = "support/scratch_root.rs"]
 mod scratch_root;
@@ -60,7 +60,6 @@ fn cri7_sec4_4950_prepare_creates_a_private_root_or_leaves_nothing() {
     );
     assert_eq!(fs::read_dir(&shared).expect("read_dir").count(), 0);
 
-    assert_eq!(VOLUME_OP_NAMES, ["volume_root_prepare"]);
     let stats = recorder
         .snapshot_op(&OpName::new("volume_root_prepare").expect("name"))
         .expect("recorded");

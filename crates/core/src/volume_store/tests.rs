@@ -1,9 +1,8 @@
-//! `volume_store` の単体試験（CRI-7・SEC-4・REPAIR-12・#4950）。
+//! `volume_store` の単体試験（CRI-7・SEC-4・SEC-5・REPAIR-5・REPAIR-12・#4950）。
 
 use super::*;
 use crate::plugin_discovery::PluginSearchDir;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
-use std::time::Duration;
+use std::os::unix::fs::{MetadataExt as _, symlink};
 
 /// 正規化済みの作業ディレクトリと後始末の guard。
 fn scratch(tag: &str) -> (PathBuf, crate::scratch_root::ScratchDir) {
@@ -16,6 +15,22 @@ fn prepare(root: &Path) -> Result<PathBuf, TraitError> {
     VolumeRoot::from_path(root)
         .expect("root")
         .prepare(&OpRecorder::new())
+}
+
+fn open(root: &Path) -> Result<FileVolumeStore, TraitError> {
+    FileVolumeStore::open(&VolumeRoot::from_path(root).expect("root"), Arc::default())
+}
+
+fn name(value: &str) -> VolumeName {
+    VolumeName::new(value).expect("name")
+}
+
+fn create(store: &FileVolumeStore, value: &str) -> Result<VolumeInfo, TraitError> {
+    store.create(&VolumeCreateRequest::new(name(value)))
+}
+
+fn inspect(store: &FileVolumeStore, value: &str) -> Result<VolumeInfo, TraitError> {
+    store.inspect(&VolumeInspectRequest::new(name(value)))
 }
 
 fn mode(path: &Path) -> u32 {
@@ -42,6 +57,50 @@ fn assert_err<T: std::fmt::Debug>(r: Result<T, TraitError>, code: &str, message:
     assert_eq!((e.code().as_str(), e.message()), (code, message));
 }
 
+/// SEC-5: 足りない親ごと 0700 で作り、実体は実行した利用者の所有・0755 で置く。
+#[test]
+fn cri7_sec5_4950_create_places_the_volume_under_private_dirs() {
+    let (d, _guard) = scratch("create");
+    let root = d.join("share").join("fandhe-container").join("volumes");
+    let store = open(&root).expect("open");
+    let info = create(&store, "app.db").expect("create");
+    assert_eq!(info.name().as_str(), "app.db");
+    let volume = root.join("app.db");
+    for dir in [
+        &d.join("share"),
+        &d.join("share").join("fandhe-container"),
+        &root,
+        &volume,
+        &volume.join("_attachments"),
+    ] {
+        assert_eq!(mode(dir), 0o700, "{dir:?}");
+    }
+    assert_eq!(mode(&volume.join("_data")), 0o755);
+    assert_eq!(names(&volume), ["_attachments", "_data"]);
+    assert_eq!(names(&root), ["@lock", "app.db"]);
+    let data = store.data_path(&name("app.db")).expect("data path");
+    assert_eq!(data, volume.join("_data"));
+    let meta = fs::metadata(&data).expect("stat");
+    assert_eq!(
+        (meta.uid(), meta.gid()),
+        (crate::sys::effective_uid(), crate::sys::effective_gid())
+    );
+}
+
+/// SEC-5: 管理ルートに setgid があっても、実体に setgid を引き継がず 0755 で作る。
+#[test]
+fn sec5_4950_data_mode_ignores_setgid_root() {
+    let (d, _guard) = scratch("setgid");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    chmod(&root, 0o2700);
+    create(&store, "db").expect("create");
+    let data = store.data_path(&name("db")).expect("path");
+    assert_eq!(mode(&data), 0o755);
+    let gid = fs::metadata(&data).expect("stat").gid();
+    assert_eq!(gid, crate::sys::effective_gid());
+}
+
 /// `~/.local` が symlink でも、解決した先に足りない親ごと 0700 で作る。2 回目も同じ答えを返す。
 #[test]
 fn cri7_4950_missing_parents_follow_a_symlinked_ancestor() {
@@ -57,6 +116,124 @@ fn cri7_4950_missing_parents_follow_a_symlinked_ancestor() {
     assert_eq!(
         (mode(&d.join("real").join("share")), mode(&root)),
         (0o700, 0o700)
+    );
+}
+
+/// 同名の作成は `AlreadyExists` で中身に触らず、照会は開き直しても同じ答えを返す。
+#[test]
+fn cri7_4950_existing_volume_is_kept() {
+    let (d, _guard) = scratch("exists");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    assert_err(inspect(&store, "db"), "NOT_FOUND", "volume not found");
+    assert_err(
+        store.data_path(&name("db")),
+        "NOT_FOUND",
+        "volume not found",
+    );
+    create(&store, "db").expect("create");
+    let file = store.data_path(&name("db")).expect("path").join("f");
+    fs::write(&file, b"kept").expect("write");
+    let store = open(&root).expect("reopen");
+    assert_err(
+        create(&store, "db"),
+        "ALREADY_EXISTS",
+        "volume already exists",
+    );
+    assert_eq!(
+        inspect(&store, "db").expect("inspect").name().as_str(),
+        "db"
+    );
+    assert_eq!(fs::read(&file).expect("read"), b"kept");
+}
+
+/// IO-5: 表記だけ違う名前は別のボリュームとして扱う。大文字小文字を区別しない FS でも、`db` を `DB` として返さない。
+#[test]
+fn cri7_io5_4950_names_are_case_sensitive() {
+    let (d, _guard) = scratch("case");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    create(&store, "db").expect("create");
+    assert_err(inspect(&store, "DB"), "NOT_FOUND", "volume not found");
+    assert_err(
+        store.data_path(&name("DB")),
+        "NOT_FOUND",
+        "volume not found",
+    );
+    // 試験の FS が区別しても、判定そのものが表記を見ることを確かめる。
+    assert!(is_listed(&root, "db").expect("list"));
+    assert!(!is_listed(&root, "DB").expect("list"));
+}
+
+/// 作成の途中で止まった `@new/` は次の作成が片付ける。中身があれば消さずに断る。
+#[test]
+fn cri7_4950_unfinished_create_is_cleared_without_recursive_delete() {
+    let (d, _guard) = scratch("staging");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    let staging = root.join("@new");
+    // 作る順（`@new` → `_attachments` → `_data`）のどこで止まっても片付く。
+    for (volume, residue) in [
+        ("a", &[][..]),
+        ("b", &["_attachments"]),
+        ("c", &["_attachments", "_data"]),
+    ] {
+        fs::create_dir(&staging).expect("residue");
+        for dir in residue {
+            fs::create_dir(staging.join(dir)).expect("residue");
+        }
+        create(&store, volume).expect("create over residue");
+    }
+    assert_eq!(names(&root), ["@lock", "a", "b", "c"]);
+
+    fs::create_dir_all(staging.join("_data").join("x")).expect("residue");
+    assert_err(
+        create(&store, "d"),
+        "INTERNAL",
+        "failed to clear the unfinished volume directory @new; remove it manually",
+    );
+    assert!(staging.join("_data").join("x").is_dir());
+    assert_eq!(names(&root), ["@lock", "@new", "a", "b", "c"]);
+}
+
+/// SEC-4: 開くたびに `<名前>/` を検査し、symlink・種別違い・ゆるい権限を断る。
+#[test]
+fn sec4_4950_volume_directory_is_verified_on_every_use() {
+    let (d, _guard) = scratch("verify");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    create(&store, "real").expect("create");
+    symlink(root.join("real"), root.join("link")).expect("symlink");
+    fs::write(root.join("file"), b"").expect("file");
+    for entry in ["link", "file"] {
+        assert_err(
+            inspect(&store, entry),
+            "PERMISSION_DENIED",
+            "volume entry is not a directory",
+        );
+        assert_err(
+            create(&store, entry),
+            "ALREADY_EXISTS",
+            "volume already exists",
+        );
+    }
+    chmod(&root.join("real"), 0o750);
+    assert_err(
+        store.data_path(&name("real")),
+        "PERMISSION_DENIED",
+        "volume directory must not be accessible by group or others",
+    );
+    chmod(&root.join("real"), 0o700);
+    let data = root.join("real").join("_data");
+    // コンテナが実体のモードを変えても使える。
+    chmod(&data, 0o770);
+    store.data_path(&name("real")).expect("mode of _data");
+    fs::remove_dir(&data).expect("rmdir");
+    symlink(&d, &data).expect("symlink");
+    assert_err(
+        store.data_path(&name("real")),
+        "INTERNAL",
+        "volume data directory is missing or not a directory",
     );
 }
 
@@ -122,6 +299,60 @@ fn sec4_4950_parent_created_by_another_user_is_denied() {
         create_dir(path).expect("already exists");
         assert_err(verify_parent(path), "PERMISSION_DENIED", message);
     }
+}
+
+/// REPAIR-5: ロックを持つ相手がいれば期限で `Timeout`。解放すれば取れる。symlink のロックは辿らない。
+#[test]
+fn repair5_4950_lock_wait_is_bounded() {
+    let (d, _guard) = scratch("lock");
+    let root = d.join("volumes");
+    let (a, b) = (open(&root).expect("open"), open(&root).expect("open"));
+    let held = a.lock().expect("lock");
+    assert_err(
+        b.lock_until(Instant::now()),
+        "TIMEOUT",
+        "timed out waiting for the volume store lock",
+    );
+    drop(held);
+    drop(b.lock().expect("lock after release"));
+    assert_eq!(mode(&root.join("@lock")), 0o600);
+
+    fs::remove_file(root.join("@lock")).expect("remove");
+    symlink(d.join("elsewhere"), root.join("@lock")).expect("symlink");
+    assert_err(
+        create(&a, "x"),
+        "INTERNAL",
+        "failed to open the volume lock file",
+    );
+    assert!(!d.join("elsewhere").exists());
+}
+
+/// 同名の同時作成は 1 つだけが成功する（スレッドごとに別のストアを開く）。
+#[test]
+fn cri7_4950_concurrent_create_has_one_winner() {
+    let (d, _guard) = scratch("race");
+    let root = d.join("volumes");
+    let codes: Vec<String> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| match open(&root).and_then(|st| create(&st, "db")) {
+                    Ok(_) => "OK".to_owned(),
+                    Err(e) => e.code().as_str().to_owned(),
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().expect("join"))
+            .collect()
+    });
+    assert_eq!(codes.iter().filter(|c| *c == "OK").count(), 1, "{codes:?}");
+    assert_eq!(
+        codes.iter().filter(|c| *c == "ALREADY_EXISTS").count(),
+        7,
+        "{codes:?}"
+    );
+    assert_eq!(names(&root), ["@lock", "db"]);
 }
 
 /// 既定のルートは利用者の plugin 置き場の隣。基点が決まらなければほかの場所へ落とさない。

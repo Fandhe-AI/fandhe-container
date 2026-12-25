@@ -3,7 +3,7 @@
 //! `commands::run` が先頭のグローバルオプション（`--root`・`--plugin-path-search`・`--pasta-path`・`--pasta-path-search`。順不同）とサブコマンド名の後ろを渡して呼ぶ純粋関数群。
 //! ファイルシステムにも環境にも触れず、値の意味検証（絶対パス・ID の文字種）は core の型
 //! （`ContainerId`・`CreateRequest`・`StateRoot`）に委ねる（検査の二重実装を避ける。SEC-1）。
-//! 構文は runc 互換: `fandhe-container [--root <dir>] create [--image-root <dir> --image <sha256:digest|name[:tag]> [--unpack|--rootfs-overlay]] --bundle <dir> <id>` / `... start [--audit-policy <best-effort|strict>] <id>` / `... stop [--signal <名前|番号>] <id>` / `... kill <id> [<signal>]` / `... inspect <id>` / `... state <id>` / `... delete [--force] [--image-root <dir>] <id>` / `... list` / `... logs [--follow] [--tail <N>] [--stream <stdout|stderr>] [--escape] <id>`。
+//! 構文は runc 互換: `fandhe-container [--root <dir>] create [--image-root <dir> --image <sha256:digest|name[:tag]> [--unpack|--rootfs-overlay]] --bundle <dir> <id>` / `... start [--audit-policy <best-effort|strict>] <id>` / `... stop [--signal <名前|番号>] [--timeout <秒>] <id>` / `... kill <id> [<signal>]` / `... inspect <id>` / `... state <id>` / `... delete [--force] [--image-root <dir>] <id>` / `... list` / `... logs [--follow] [--tail <N>] [--stream <stdout|stderr>] [--escape] <id>`。
 //! `exec`（SUP-6・#2626）は `... exec [-i|--interactive] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--user <UID>[:<GID>]] [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
 //! イメージ管理（#2221）は `image ls [--image-root <dir>]` / `image rm [--force] [--image-root <dir>] <ref>` / `image tag [--image-root <dir>] <source> <target>` / `image prune [--image-root <dir>]`（#2384）/ `system df [--image-root <dir>]` / `system state-root`（`--image-root` は任意の絶対パス。省略時の既定は `image_root` module）。
 //! ユーザー定義ネットワーク（#3066・NET-6）は `network create <name>` / `network rm <name>` / `network ls`（オプションなし）。
@@ -36,8 +36,8 @@ pub(super) struct GlobalArgs {
     pub(super) guest_cgroup: bool,
     /// `--guest-signal-only`（macOS のゲスト VM 内の CLI 専用。MAC-4・SUP-9）。効くのは `stop` だけ。
     ///
-    /// 停止の意図つきでシグナルを 1 回送り、停止を待たずに返す指定。猶予と SIGKILL はホスト側の stop が数える。
-    /// 今の `stop` は元からこの動きなので、付けても変わらない（`stop` が猶予を持つのは #1545）。
+    /// 停止の意図つきでシグナルを 1 回送り、停止を待たずに返す指定。猶予と SIGKILL はホスト側の stop が受け持つ
+    /// （`--timeout` は無視する）。
     /// - 前提: ゲストの CLI はホストと同じ版を initrd に入れて配る（古いゲストでは使い方エラーで stop が失敗する）
     pub(super) guest_signal_only: bool,
 }
@@ -150,7 +150,15 @@ pub(super) struct StopArgs {
     /// `--signal <名前|番号>` の生の値(未検証。Docker 表記の解釈は `stop_delete` が core の `Signal::parse_notation` に
     /// 委ねる。未指定は SIGTERM。CLI-1・ERR-1・#2775)。
     pub(super) signal: Option<String>,
+    /// `--timeout <秒>`（SIGKILL へ移るまでの猶予。0〜[`STOP_MAX_TIMEOUT_SECS`]。未指定の既定は `stop_delete` が持つ。SUP-9）。
+    pub(super) timeout: Option<Duration>,
 }
+
+/// `stop --timeout` の上限（24 時間 − 2 分 = 86280 秒。REPAIR-5・WIN-1）。
+///
+/// Windows の中継は 24 時間で切れるので、猶予の後の SIGKILL と停止の確認に要る 2 分を残す（plugin-windows の
+/// `relay_deadline` が足す分と同じ）。どの OS でも同じ値にする。
+pub(super) const STOP_MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60 - 120;
 
 /// `kill` の引数（CLI-1・#1902）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -678,16 +686,27 @@ pub(super) fn parse_start(args: Vec<OsString>) -> Result<StartArgs, UsageError> 
     })
 }
 
-/// `stop [--signal <名前|番号>] <id>` を解析する(`--signal` は 1 回まで・`--` 以降は位置引数)。
-/// Docker の `-s` は受けない(`logs -f` と同じく長い形だけ。D06)。値の意味はここでは見ない(core の型に委ねる)。
+/// `stop [--signal <名前|番号>] [--timeout <秒>] <id>` を解析する(オプションは各 1 回まで・`--` 以降は位置引数)。
+/// Docker の `-s`・`-t`・`--time` は受けない(`logs -f` と同じく長い形だけ。D06)。シグナルの意味は見ない(core の型に委ねる)。
+/// `--timeout` は 0〜86280 の整数だけを受け、無期限の `-1` は拒否する(REPAIR-5)。
 pub(super) fn parse_stop(args: Vec<OsString>) -> Result<StopArgs, UsageError> {
     let mut signal: Option<String> = None;
+    let mut timeout: Option<Duration> = None;
     let mut positional: Vec<OsString> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         if a == "--" {
             positional.extend(it.by_ref());
             break;
+        } else if a == "--timeout" {
+            let value = it.next().ok_or(UsageError)?;
+            let secs = value.to_str().and_then(|v| v.parse::<u64>().ok());
+            let secs = secs
+                .filter(|s| *s <= STOP_MAX_TIMEOUT_SECS)
+                .ok_or(UsageError)?;
+            if timeout.replace(Duration::from_secs(secs)).is_some() {
+                return Err(UsageError);
+            }
         } else if a == "--signal" {
             let value = it.next().ok_or(UsageError)?;
             if signal.is_some() {
@@ -703,6 +722,7 @@ pub(super) fn parse_stop(args: Vec<OsString>) -> Result<StopArgs, UsageError> {
     Ok(StopArgs {
         id: single_id(positional)?,
         signal,
+        timeout,
     })
 }
 
@@ -1971,18 +1991,45 @@ mod tests {
             parse_stop(v(&["c1"])),
             Ok(StopArgs {
                 id: "c1".into(),
-                signal: None
+                signal: None,
+                timeout: None,
             })
         );
         assert_eq!(
             parse_stop(v(&["--", "-c"])),
             Ok(StopArgs {
                 id: "-c".into(),
-                signal: None
+                signal: None,
+                timeout: None,
             })
         );
         for a in [v(&[]), v(&["a", "b"]), v(&["--force", "a"]), v(&["-a"])] {
             assert_eq!(parse_stop(a), Err(UsageError));
+        }
+    }
+
+    /// CLI-1・SUP-9: `stop --timeout` は 0〜86280 の整数を 1 回だけ受ける。範囲外・`-1`・`--time`・`-t` は使い方エラー。
+    #[test]
+    fn cli1_sup9_parse_stop_timeout() {
+        let timeout = |a: &[&str]| parse_stop(v(a)).map(|a| a.timeout);
+        for (text, want) in [("0", 0), ("30", 30), ("86280", 86_280)] {
+            let want = Ok(Some(Duration::from_secs(want)));
+            assert_eq!(timeout(&["--timeout", text, "c1"]), want);
+            assert_eq!(timeout(&["c1", "--timeout", text]), want);
+        }
+        for a in [
+            &["--timeout", "c1"][..],
+            &["c1", "--timeout"],
+            &["--timeout", "-1", "c1"],
+            &["--timeout", "86281", "c1"],
+            &["--timeout", "1.5", "c1"],
+            &["--timeout", "10s", "c1"],
+            &["--timeout", "", "c1"],
+            &["--timeout", "1", "--timeout", "1", "c1"],
+            &["--time", "1", "c1"],
+            &["-t", "1", "c1"],
+        ] {
+            assert_eq!(timeout(a), Err(UsageError), "{a:?}");
         }
     }
 
@@ -2030,6 +2077,7 @@ mod tests {
         let want = Ok(StopArgs {
             id: "c1".into(),
             signal: Some("SIGKILL".into()),
+            timeout: None,
         });
         assert_eq!(parse_stop(v(&["--signal", "SIGKILL", "c1"])), want);
         assert_eq!(parse_stop(v(&["c1", "--signal", "SIGKILL"])), want);

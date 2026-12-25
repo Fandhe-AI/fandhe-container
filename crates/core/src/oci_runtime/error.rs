@@ -83,7 +83,7 @@ pub const fn exit_code_for(code: ErrorCode) -> NonZeroU8 {
 
 /// 失敗した OCI Runtime ライフサイクル操作の種別。
 ///
-/// 文字列表現は各操作の `OpRecorder` 操作名（`create`・`start`・`kill`・`delete`）と同一。
+/// 文字列表現は各操作の `OpRecorder` 操作名（`create`・`start`・`kill`・`stop`・`delete`）と同一。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LifecycleOp {
@@ -93,6 +93,8 @@ pub enum LifecycleOp {
     Start,
     /// `kill`（TASK-30.1）。
     Kill,
+    /// `stop`（猶予停止。CLI-1・SUP-9）。
+    Stop,
     /// `delete`（TASK-30.2）。
     Delete,
 }
@@ -104,6 +106,7 @@ impl LifecycleOp {
             Self::Create => "create",
             Self::Start => "start",
             Self::Kill => "kill",
+            Self::Stop => "stop",
             Self::Delete => "delete",
         }
     }

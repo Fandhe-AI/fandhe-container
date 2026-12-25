@@ -55,7 +55,7 @@
 #     --scope --quiet -p Delegate=yes -- fandhe-container-supervisor start --root <R> <id> →
 #     `FCSUP1 OK <pid>` を期限付きで受け、supervisor と init の pid・起動時刻を記録して復帰）。down は
 #     CLI の stop を先に呼び、期限内に止まらない・stop が失敗した場合だけ、記録した pid と起動時刻の一致を
-#     確かめてから SIGKILL を送る（stop は SIGTERM のみで猶予後の SIGKILL が無い。#1545）。止まったものは
+#     確かめてから SIGKILL を送る（supervisor が応答しない・stop が期限で切れる場合のため）。止まったものは
 #     委譲スコープの中で CLI の delete を呼び、状態ルートを削除する。down は supervised と after の間に
 #     呼ぶので、計測区間（before・supervised・after）は変わらない。init を記録できず回収を証明できなければ
 #     非ゼロで返す（SUP-5）。

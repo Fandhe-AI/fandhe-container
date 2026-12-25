@@ -93,7 +93,7 @@
 # 後始末の stop と delete（SUP-9・OCI-6・REPAIR-5）: 計測値の確定後（計測区間の外。observed・supervisor_reported の
 #   区間は変えない）に、CLI の `stop --signal KILL` を期限つきで呼ぶ。明示 stop の意図が supervisor に記録されるので、
 #   --policy always / on-failure とも再起動せず Stopped で終わる（KILL を明示するのは、init が SIGTERM を捨てうることと
-#   猶予後の SIGKILL が未実装〔#1545〕のため）。stop が失敗・無反応・ハングで枠の前半に stopped にならなければ、
+#   猶予〔既定 10 秒〕を待たずに止めるため）。stop が失敗・無反応・ハングで枠の前半に stopped にならなければ、
 #   on-failure に限り、最後のコンテナ側プロセスへ同一性を再照合した SIGKILL を送る fallback に回る（回数を使い切って
 #   いるので RetriesExhausted で Stopped になる）。結果 JSON の cleanup.stop は ok / fallback / failed / skipped。
 #   stopped と launcher の終了を確認できたら、プロセスの回収を確認してから CLI の delete を呼んで状態を消す。

@@ -41,7 +41,10 @@ const GLOBAL_WITH_VALUE: [&str; 2] = ["--root", "--pasta-path"];
 /// サブコマンドごとの中継の期限（REPAIR-5）。どれも有限。
 ///
 /// - `exec`・`logs`・`up`: 対話・追従・長時間のため表の最大 [`MAX_RELAY_TIMEOUT`]（24 時間）
-/// - `image`・`create`: pull を伴いうるため 15 分。`start`・`stop`・`kill`・`delete`: 2 分
+/// - `image`・`create`: pull を伴いうるため 15 分。`start`・`kill`・`delete`: 2 分
+/// - `stop`: `--timeout` の猶予 + 2 分（上限は [`MAX_RELAY_TIMEOUT`]）。止まらないことはゲスト側の `stop` が猶予の
+///   後に見つける（既定の猶予での最悪は 52 秒。SUP-9）。値の検証もゲスト側に任せ、読めない値は 0 とみなす。
+///   CLI が受ける猶予は 86280 秒までなので、受け付けた猶予では 2 分が必ず残る
 /// - それ以外・不明・サブコマンドなし: 60 秒
 pub fn relay_deadline(args: &[OsString]) -> Duration {
     let mut it = args.iter();
@@ -57,7 +60,14 @@ pub fn relay_deadline(args: &[OsString]) -> Duration {
     match sub {
         Some("exec" | "logs" | "up") => MAX_RELAY_TIMEOUT,
         Some("image" | "create") => Duration::from_secs(15 * 60),
-        Some("start" | "stop" | "kill" | "delete") => Duration::from_secs(120),
+        Some("stop") => {
+            let value = it.skip_while(|a| *a != "--timeout").nth(1);
+            let grace = value.and_then(|v| v.to_str()?.parse().ok()).unwrap_or(0);
+            Duration::from_secs(grace)
+                .saturating_add(Duration::from_secs(120))
+                .min(MAX_RELAY_TIMEOUT)
+        }
+        Some("start" | "kill" | "delete") => Duration::from_secs(120),
         _ => Duration::from_secs(60),
     }
 }
@@ -928,7 +938,18 @@ mod tests {
             relay_deadline(&args(&["--root", "/r", "kill", "c"])),
             m(120)
         );
+        // stop は猶予 + 2 分（なし・0・長い猶予・CLI の上限の 86280 秒でも 2 分が残る・ゲストが断る 86400・読めない値）。
         assert_eq!(relay_deadline(&args(&["stop", "c"])), m(120));
+        let stop = |t: &str| relay_deadline(&args(&["--root", "/r", "stop", "--timeout", t, "c"]));
+        assert_eq!(stop("0"), m(120));
+        assert_eq!(stop("3600"), m(3720));
+        assert_eq!(stop("86280"), m(86_400));
+        assert_eq!(stop("86400"), m(86_400));
+        assert_eq!(stop("-1"), m(120));
+        assert_eq!(
+            relay_deadline(&args(&["stop", "c", "--timeout", "600"])),
+            m(720)
+        );
         assert_eq!(relay_deadline(&args(&["list"])), m(60));
         assert_eq!(relay_deadline(&args(&["unknown"])), m(60));
         assert_eq!(relay_deadline(&args(&[])), m(60));

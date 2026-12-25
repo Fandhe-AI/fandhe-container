@@ -134,16 +134,16 @@ pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
     lifecycle_exit(LifecycleOp::Kill, r)
 }
 
-/// 本番入口の macOS の `stop`（成功時は何も出さない）。op は Linux の stop と同じ `kill`（core に stop の op が無い）。
+/// 本番入口の macOS の `stop`（成功時は何も出さない）。
 #[cfg(target_os = "macos")]
 pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
     let r = run(
         global,
-        "kill",
+        "stop",
         || stop_request(args),
-        |k, rec, req| stop_relayed(k, rec, req, STOP_TIMING),
+        |k, rec, (id, signal, grace)| stop_relayed(k, rec, (id, signal), stop_timing(grace)),
     );
-    lifecycle_exit(LifecycleOp::Kill, r)
+    lifecycle_exit(LifecycleOp::Stop, r)
 }
 
 /// 本番入口の macOS の `state`（成功は OCI state の 1 行。失敗は Linux の state と同じ op なしの `cli_error`）。
@@ -909,7 +909,7 @@ impl RouteId for (RuntimeRequest, Expect) {
     }
 }
 
-impl RouteId for (RuntimeId, RuntimeSignal) {
+impl RouteId for (RuntimeId, RuntimeSignal, Duration) {
     fn route_id(&self) -> Option<&str> {
         Some(self.0.as_str())
     }
@@ -1403,21 +1403,24 @@ struct StopTiming {
     interval: Duration,
 }
 
-/// 本番の stop の時間。猶予 10 秒は Docker の `docker stop` の既定に合わせた暫定値で、指定の口（`--time`）は
-/// Linux の stop と同じく #1545 で足す。照会の間隔は core の proxy の stop と同じ 100 ミリ秒。
+/// 本番の stop の時間（猶予は `--timeout`、SIGKILL の後の待ちは Linux の stop と同じ）。照会の間隔は core の proxy の
+/// stop と同じ 100 ミリ秒。
 #[cfg(target_os = "macos")]
-const STOP_TIMING: StopTiming = StopTiming {
-    grace: Duration::from_secs(10),
-    kill_wait: Duration::from_secs(5),
-    interval: Duration::from_millis(100),
-};
+fn stop_timing(grace: Duration) -> StopTiming {
+    StopTiming {
+        grace,
+        kill_wait: fandhe_container_supervisor::graceful_stop::STOP_KILL_WAIT,
+        interval: Duration::from_millis(100),
+    }
+}
 
-/// stop の要求（ID とシグナルは Linux の stop と同じ検査・語彙。`--signal` 未指定は SIGTERM）。
-fn stop_request(args: &StopArgs) -> Result<(RuntimeId, RuntimeSignal), TraitError> {
+/// stop の要求（ID・シグナル・猶予は Linux の stop と同じ検査・語彙・既定）。
+fn stop_request(args: &StopArgs) -> Result<(RuntimeId, RuntimeSignal, Duration), TraitError> {
     let req = build_stop_request(args)?;
     Ok((
         runtime_id(req.id().as_str())?,
         RuntimeSignal::new(req.signal().as_u8()).map_err(|_| unencodable())?,
+        req.grace(),
     ))
 }
 
@@ -2040,21 +2043,26 @@ mod tests {
         );
     }
 
-    /// stop の要求は Linux の stop と同じ検査・語彙で、`--signal` 未指定は SIGTERM（MAC-4・CLI-1）。
+    /// stop の要求は Linux の stop と同じ検査・語彙で、既定は SIGTERM・猶予 10 秒（MAC-4・CLI-1・SUP-9）。
     #[test]
     fn mac4_cli1_2281_stop_request_maps_signal() {
-        let build = |id: &str, signal: Option<&str>| {
+        let build_with = |id: &str, signal: Option<&str>, timeout: Option<u64>| {
             stop_request(&StopArgs {
                 id: id.to_owned(),
                 signal: signal.map(str::to_owned),
+                timeout: timeout.map(Duration::from_secs),
             })
         };
-        for (signal, want) in [(None, 15), (Some("KILL"), 9), (Some("SIGINT"), 2)] {
-            assert_eq!(
-                build("c1", signal),
-                Ok((rid("c1"), RuntimeSignal::new(want).expect("sig"))),
-                "{signal:?}"
-            );
+        let build = |id: &str, signal: Option<&str>| build_with(id, signal, None);
+        let want = |n, grace| {
+            let signal = RuntimeSignal::new(n).expect("sig");
+            Ok((rid("c1"), signal, Duration::from_secs(grace)))
+        };
+        for (signal, n) in [(None, 15), (Some("KILL"), 9), (Some("SIGINT"), 2)] {
+            assert_eq!(build("c1", signal), want(n, 10), "{signal:?}");
+        }
+        for grace in [0, 86_280] {
+            assert_eq!(build_with("c1", None, Some(grace)), want(15, grace));
         }
         for (id, signal) in [("c1", Some("BOGUS")), ("../c1", None)] {
             assert_eq!(
@@ -2708,11 +2716,11 @@ mod tests {
                     Some("stop") => {
                         let a = parse_stop(args).expect("stop args");
                         let build = || stop_request(&a);
-                        let body = |k: &Keeper, rec: &OpRecorder, req| {
-                            stop_relayed(k, rec, req, self.stop)
+                        let body = |k: &Keeper, rec: &OpRecorder, (id, signal, _)| {
+                            stop_relayed(k, rec, (id, signal), self.stop)
                         };
-                        let r = run_with(&global, "kill", build, body, backend, exe, log, w);
-                        lifecycle_exit(LifecycleOp::Kill, r)
+                        let r = run_with(&global, "stop", build, body, backend, exe, log, w);
+                        lifecycle_exit(LifecycleOp::Stop, r)
                     }
                     Some("kill") => {
                         let a = parse_kill(args).expect("kill args");
@@ -2848,7 +2856,7 @@ mod tests {
             assert_eq!(
                 scene.ops(),
                 [
-                    "\"kill\",1,0,1",
+                    "\"stop\",1,0,1",
                     "\"vm_keeper_ensure\",1,0,1",
                     "\"vm_keeper_relay.kill.ok\",1,0,1",
                     "\"vm_keeper_relay.state.ok\",3,0,3",
@@ -2872,7 +2880,7 @@ mod tests {
             assert_eq!(
                 scene.ops(),
                 [
-                    "\"kill\",1,0,1",
+                    "\"stop\",1,0,1",
                     "\"vm_keeper_ensure\",1,0,1",
                     "\"vm_keeper_relay.kill.ok\",2,0,2",
                     "\"vm_keeper_relay.state.ok\",2,0,2",
@@ -2898,12 +2906,12 @@ mod tests {
             };
             assert_eq!(
                 (e.op(), e.code(), e.message()),
-                (LifecycleOp::Kill, ErrorCode::Timeout, STOP_TIMED_OUT)
+                (LifecycleOp::Stop, ErrorCode::Timeout, STOP_TIMED_OUT)
             );
             assert_eq!(
                 scene.ops(),
                 [
-                    "\"kill\",0,1,1",
+                    "\"stop\",0,1,1",
                     "\"vm_keeper_ensure\",1,0,1",
                     "\"vm_keeper_relay.kill.ok\",2,0,2",
                     "\"vm_keeper_relay.state.ok\",2,0,2",
@@ -2922,11 +2930,11 @@ mod tests {
             let CliExit::Runtime(e) = exit else {
                 panic!("a mismatched reply must fail: {exit:?}");
             };
-            assert_eq!((e.op(), e.code()), (LifecycleOp::Kill, ErrorCode::Internal));
+            assert_eq!((e.op(), e.code()), (LifecycleOp::Stop, ErrorCode::Internal));
             assert_eq!(
                 scene.ops(),
                 [
-                    "\"kill\",0,1,1",
+                    "\"stop\",0,1,1",
                     "\"vm_keeper_ensure\",1,0,1",
                     "\"vm_keeper_relay.kill.ok\",1,0,1",
                     "\"vm_keeper_relay.state.mismatch\",0,1,1",
@@ -2949,12 +2957,12 @@ mod tests {
             };
             assert_eq!(
                 (e.op(), e.code()),
-                (LifecycleOp::Kill, ErrorCode::Unavailable)
+                (LifecycleOp::Stop, ErrorCode::Unavailable)
             );
             assert_eq!(
                 scene.ops(),
                 [
-                    "\"kill\",0,1,1",
+                    "\"stop\",0,1,1",
                     "\"vm_keeper_ensure\",1,0,1",
                     "\"vm_keeper_relay.kill.ok\",1,0,1",
                     "\"vm_keeper_relay.state.not_sent\",0,2,2",

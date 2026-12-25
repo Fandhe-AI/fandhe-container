@@ -1180,6 +1180,38 @@ pub(super) fn parse_up(args: Vec<OsString>) -> Result<UpArgs, UsageError> {
     })
 }
 
+/// `down` の引数（#5901・STACK-8）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DownArgs {
+    /// `--file`: プロジェクト定義の TOML（必須・1 回。`up` と同じ）。
+    pub(super) file: PathBuf,
+    /// `--project-name`: プロジェクト名（任意・1 回。`up` と同じ優先順）。
+    pub(super) project_name: Option<String>,
+}
+
+/// `down --file <path> [--project-name <n>]` を解析する。
+///
+/// 対象は定義の全サービスなので、サービス名・`--profile` は受けない（黙って無視しない）。
+pub(super) fn parse_down(args: Vec<OsString>) -> Result<DownArgs, UsageError> {
+    let mut file: Option<PathBuf> = None;
+    let mut project_name: Option<String> = None;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let value = it.next().ok_or(UsageError)?;
+        if a == "--file" && file.is_none() && !value.is_empty() {
+            file = Some(PathBuf::from(value));
+        } else if a == "--project-name" && project_name.is_none() {
+            project_name = Some(value.into_string().map_err(|_| UsageError)?);
+        } else {
+            return Err(UsageError);
+        }
+    }
+    Ok(DownArgs {
+        file: file.ok_or(UsageError)?,
+        project_name,
+    })
+}
+
 /// image 系サブコマンド共通のオプション解析。`--image-root <dir>`（任意・1 回・絶対パスのみ）と、
 /// `allow_force` のときの `--force`（1 回）を読み、残りの位置引数を返す。`--` 以降は位置引数。
 /// 値の意味検証（存在・ディレクトリか）は oci の `ImageStore::open` に委ね、ここでは作らない・辿らない。
@@ -1300,6 +1332,39 @@ mod tests {
         assert_eq!(rest, v(&["start"]));
     }
 
+    /// STACK-8・CLI-1（#5901）: `down` は `--file`（必須）と `--project-name` だけを受ける。
+    #[test]
+    fn stack8_cli1_5901_parse_down() {
+        assert_eq!(
+            parse_down(v(&["--project-name", "shop", "--file", "s.toml"])),
+            Ok(DownArgs {
+                file: PathBuf::from("s.toml"),
+                project_name: Some("shop".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_down(v(&["--file", "/p.toml"])),
+            Ok(DownArgs {
+                file: PathBuf::from("/p.toml"),
+                project_name: None,
+            })
+        );
+        for bad in [
+            &[][..],
+            &["--file"],
+            &["--file", ""],
+            &["--file", "/a", "--file", "/b"],
+            &["--project-name", "p"],
+            &["--file", "/a", "--project-name", "p", "--project-name", "q"],
+            &["--file", "/a", "web"],
+            &["--file", "/a", "--profile", "x"],
+            &["--file", "/a", "--image-root", "/i"],
+            &["--file", "/a", "--", "web"],
+        ] {
+            assert_eq!(parse_down(v(bad)), Err(UsageError), "{bad:?}");
+        }
+    }
+
     /// CLI-1: `--root` の値欠落・重複は使い方エラー。
     #[test]
     fn cli1_parse_global_rejects_missing_and_duplicate() {
@@ -1326,7 +1391,7 @@ mod tests {
         let abs = std::env::temp_dir();
         let abs = abs.to_str().expect("utf-8 temp dir");
         let up = ["--file", "/p.toml", "--image-root", abs];
-        let table: [(&str, &[&str], Parses); 16] = [
+        let table: [(&str, &[&str], Parses); 17] = [
             ("create", &["--bundle", "/b", "c1"], |a| {
                 parse_create(a).is_ok()
             }),
@@ -1343,6 +1408,7 @@ mod tests {
             ("system", &["state-root"], |a| parse_system(a).is_ok()),
             ("network", &["rm", "n"], |a| parse_network(a).is_ok()),
             ("up", &up, |a| parse_up(a).is_ok()),
+            ("down", &["--file", "/p.toml"], |a| parse_down(a).is_ok()),
             ("setup", &[], |a| parse_setup(a).is_ok()),
             ("doctor", &[], |a| parse_doctor(a).is_ok()),
         ];

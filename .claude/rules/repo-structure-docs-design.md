@@ -53,6 +53,7 @@ fandhe-container/
 │   │   ├── pull-inventory-wiring.md  # pull の結果を ImageStore の在庫へ登録する配線の判断記録（入口は cri の OciImagePuller::pull・手順と順序・孤児リースの分析と fsync・subuid のずれの検出方針・スコープ外。#2539・OCI-1・OCI-7・CRI-3）
 │   │   ├── channel-send-resource-audit.md  # supervisor と plugin 4 crate のチャネル send 後の資源保持の点検表（該当は logs.rs のリーダー〔#3507〕と plugin-macos isolate.rs の作業枠〔#3549〕・期限切れ直後の送信値〔#3574〕の 2 件で、いずれも修正済み。PLUG-2・REPAIR-5・SUP-1・SUP-7）
 │   │   ├── flock-release-audit.md  # close だけで flock を外す RAII の点検表（core の image_rootfs を明示 unlock に修正・他 crate は修正 issue #4513〜#4517。#4492・OCI-5・CORE-2・REPAIR-5）
+│   │   ├── stack-down-wiring.md   # `down` の本番配線（CLI の `stop` を子で呼ぶ停止役・期限・失敗と排他・削除を挟む手順。#5901・STACK-8・SUP-9）
 │   │   ├── stack-up-wiring.md     # `up` の本番配線（cli 側アダプタ・bundle・env_files の fd 起点検査・フィールド判断表・残余。#4638・STACK-8・#4630）
 │   │   ├── child-exit-pipe-eof-audit.md  # 子の終了直後に pipe の EOF を即時に要求する判定の点検表（gpu は修正済み・core の read_exec_status は Threads: 1 の fork のため無害。修正箇所なし。#4641・REPAIR-5・REPAIR-12・GPU-2）
 │   │   ├── crate-naming.md        # crate 短縮名・plugin crate 配置の確定内容（TASK-1・REPAIR-1）

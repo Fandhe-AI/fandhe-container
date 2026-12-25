@@ -77,7 +77,7 @@ use fandhe_container_supervisor::supervisor_log::{
 };
 
 /// `stop --timeout` の既定の猶予。Docker の `docker stop` の Linux コンテナの既定（10 秒）と同じで、macOS の stop も使う。
-const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(10);
+pub(super) const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// ID・シグナル・猶予を core の型で検証し、stop の要求を作る（既定は `SIGTERM`・[`DEFAULT_STOP_GRACE`]）。
 /// create の記録は [`run_stop`] が状態ルートを開いた後に [`with_recorded_defaults`] で当てる。

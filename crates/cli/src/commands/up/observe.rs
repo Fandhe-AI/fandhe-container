@@ -75,7 +75,7 @@ impl ReadFailure {
     };
 
     /// 観測エラーの `code` 文字列。
-    fn code(self) -> &'static str {
+    pub(in crate::commands) fn code(self) -> &'static str {
         if self.timed_out {
             "TIMEOUT"
         } else if self.busy {

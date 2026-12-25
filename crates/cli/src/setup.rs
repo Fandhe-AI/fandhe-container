@@ -697,6 +697,12 @@ mod tests {
                     if linux { 3 } else { 8 },
                     "",
                 ),
+                // down も同じ（#5901）。
+                Command::Down => (
+                    vec!["down", "--file", "/nonexistent-dir/stack.toml"],
+                    if linux { 3 } else { 8 },
+                    "",
+                ),
                 Command::Setup | Command::Doctor => continue,
             };
             let (code, out, err) = invoke(&root, &argv);
@@ -720,7 +726,7 @@ mod tests {
             seen,
             [
                 "create", "start", "stop", "kill", "delete", "list", "logs", "exec", "inspect",
-                "state", "image", "system", "network", "up"
+                "state", "image", "system", "network", "up", "down"
             ]
         );
         // 日常操作は OS 固有設定を要求しないが、plugin 拒否の監査記録先（`<状態ルート>/@audit.log`。SEC-4）を

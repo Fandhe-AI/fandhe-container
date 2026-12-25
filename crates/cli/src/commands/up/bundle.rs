@@ -550,8 +550,14 @@ mod tests {
     }
 
     use super::*;
+    use fandhe_container_core::traits::{
+        ContainerId, ContainerStatus, CreateStateRequest, DeleteStateRequest, DeleteStateResponse,
+        GetStateRequest, StateList, StateListCursor, StateRecord, StateRevision, TraitError,
+        UpdateStateRequest,
+    };
     use fandhe_container_stack::cli::up::ServiceContainerId;
     use fandhe_container_stack::schema::Service;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn prepared(args: &[&str], env: &[&str], cwd: &str, env_files: Vec<Vec<u8>>) -> Prepared {
         let id =
@@ -573,7 +579,6 @@ mod tests {
     impl Scratch {
         fn new(tag: &str) -> Self {
             use std::os::unix::fs::PermissionsExt as _;
-            use std::sync::atomic::{AtomicU32, Ordering};
             static N: AtomicU32 = AtomicU32::new(0);
             let p = std::env::temp_dir().join(format!(
                 "fc-up-bundle-{tag}-{}-{}",
@@ -589,6 +594,73 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// `list` が毎回同じ応答を返し、呼ばれた回数を数える偽のストア。ほかの操作は使わない。
+    struct FixedList {
+        reply: Result<StateList, TraitError>,
+        calls: AtomicU32,
+    }
+    impl StateStore for FixedList {
+        fn create(&self, _: &CreateStateRequest) -> Result<StateRecord, TraitError> {
+            unreachable!("create")
+        }
+        fn update(&self, _: &UpdateStateRequest) -> Result<StateRecord, TraitError> {
+            unreachable!("update")
+        }
+        fn get(&self, _: &GetStateRequest) -> Result<StateRecord, TraitError> {
+            unreachable!("get")
+        }
+        fn list(&self, _: &ListStateRequest) -> Result<StateList, TraitError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.reply.clone()
+        }
+        fn delete(&self, _: &DeleteStateRequest) -> Result<DeleteStateResponse, TraitError> {
+            unreachable!("delete")
+        }
+    }
+
+    /// STACK-8・SEC-1・OCI-7・REPAIR-12・#5915: `rootfs/` が残る bundle は、別の ID の記録が指すとき・一覧に失敗したとき・
+    /// 一覧がページ数の上限で終わらないときに `ALREADY_EXISTS` で断る。別の bundle の記録だけなら通す。
+    /// `rootfs/` が無ければ、一覧に失敗するストアでも走査せずに通す。
+    #[test]
+    fn stack8_sec1_oci7_5915_check_not_shared_is_fail_closed() {
+        let s = Scratch::new("shared");
+        let bundle = s.0.join(".stack/bundles/p.web");
+        std::fs::create_dir_all(bundle.join("rootfs")).expect("rootfs");
+        let used_by = |path: &Path| {
+            let status = ContainerStatus::created(ContainerId::new("other").expect("id"), None);
+            let record = StateRecord::new(status, path.to_path_buf(), StateRevision::INITIAL);
+            Ok(StateList::new(vec![record.expect("record")], None))
+        };
+        let cursor = StateListCursor::from_raw("again".to_owned()).expect("cursor");
+        let list_error = || Err(TraitError::new(ErrorCode::Internal, "list failed"));
+        let check = |reply: Result<StateList, TraitError>, id: &str| {
+            let store = FixedList {
+                reply,
+                calls: AtomicU32::new(0),
+            };
+            let result = check_not_shared(&store, &s.0, &[("web".to_owned(), id.to_owned())])
+                .map_err(|e| (e.code(), e.message().to_owned()));
+            (result, store.calls.into_inner())
+        };
+        let refused = |message: &str| Err((ErrorCode::AlreadyExists, message.to_owned()));
+        let unverified = "cannot verify that no other container uses the service bundle (web)";
+
+        assert_eq!(
+            check(used_by(&bundle), "p.web"),
+            (
+                refused("the service bundle is used by another container (web -> other)"),
+                1
+            )
+        );
+        assert_eq!(check(list_error(), "p.web"), (refused(unverified), 1));
+        assert_eq!(
+            check(Ok(StateList::new(Vec::new(), Some(cursor))), "p.web"),
+            (refused(unverified), MAX_LIST_PAGES)
+        );
+        assert_eq!(check(used_by(&s.0), "p.web"), (Ok(()), 1));
+        assert_eq!(check(list_error(), "p.none"), (Ok(()), 0));
     }
 
     /// OCI-4・SEC-1・#4638: 手組みの config.json は core の検証を通り、引数・env・cwd・user が具体値で入る。

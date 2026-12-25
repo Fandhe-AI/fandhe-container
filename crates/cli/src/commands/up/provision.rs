@@ -1,4 +1,5 @@
-//! `up` の本番 `NetworkProvisioner`: ネットワーク定義の存在確認と作成（STACK-8・NET-6・NET-9・SEC-1・REPAIR-5・TASK-155・#4638）。
+//! `up` の本番 `NetworkProvisioner`: ネットワーク定義の存在確認と作成。`down` の削除も置く
+//! （STACK-8・NET-6・NET-9・SEC-1・REPAIR-5・TASK-155・#4638・#5908）。
 //!
 //! # 役割と呼び出し元
 //! stack の `up()` が、参照されるネットワークを名前の昇順に [`ProductionNetworkProvisioner::ensure`] で用意する
@@ -14,27 +15,35 @@
 //! - 確認と作成の間に別プロセスが同名を作った場合（`ALREADY_EXISTS`）は、再確認して `Reused` にする。
 //! - 返すのは今回の呼び出しで行ったことだけ。エラーは固定文言と `code` だけで、ネットワーク名などの値を含めない。
 
+use std::collections::BTreeMap;
+
 use fandhe_container_core::traits::{ErrorCode, TraitError};
+use fandhe_container_net::network_store::DEFAULT_LOCK_TIMEOUT;
 use fandhe_container_stack::cli::up::{
     NetworkProvisionError, NetworkProvisioner, NetworkRequest, ProvisionOutcome, ProvisionedNetwork,
 };
 
 use super::super::CliExit;
 use super::super::args::{GlobalArgs, NetworkArgs};
-use super::super::create_network::{MSG_ROOTFUL, PublishPrivilege};
-use super::super::network::run_network_with;
+use super::super::create_network::{
+    MSG_NOT_FOUND as MSG_RM_NOT_FOUND, MSG_ROOTFUL, PublishPrivilege,
+};
+use super::super::network::{
+    MSG_RM_IN_USE, MSG_RM_NOT_PASTA, remove_definition, run_network_with, validate_name,
+    with_op_log,
+};
 
 /// 権限モデルの解決（本番は `create_network::resolve_publish_privilege`。試験は差し替える）。
-pub(super) type ResolvePrivilege = fn() -> Result<PublishPrivilege, TraitError>;
+pub(in crate::commands) type ResolvePrivilege = fn() -> Result<PublishPrivilege, TraitError>;
 
 /// 本番の [`NetworkProvisioner`]。
-pub(super) struct ProductionNetworkProvisioner<'a> {
+pub(in crate::commands) struct ProductionNetworkProvisioner<'a> {
     global: &'a GlobalArgs,
     resolve: ResolvePrivilege,
 }
 
 impl<'a> ProductionNetworkProvisioner<'a> {
-    pub(super) fn new(global: &'a GlobalArgs, resolve: ResolvePrivilege) -> Self {
+    pub(in crate::commands) fn new(global: &'a GlobalArgs, resolve: ResolvePrivilege) -> Self {
         Self { global, resolve }
     }
 
@@ -83,6 +92,59 @@ impl ProductionNetworkProvisioner<'_> {
             Ok((exit, buf))
         })
         .map_err(|e| NetworkProvisionError::new(e.code_str(), msg))
+    }
+
+    /// `down` の後始末。`targets`（名前 → `external = true` か）を名前の昇順に消し、表の `RESULT` か失敗の `code` を返す
+    /// （NET-6・#5908）。
+    ///
+    /// - `external`: 定義が `external = true` か、`up` が使わない bridge の定義。消さない
+    /// - `in-use`: コンテナが参照している（使用中かは `network rm` が全プロジェクトの記録から判定する）。残して成功
+    /// - 失敗: 参照を確かめられない・ストアの状態が合わない・期限切れなど。1 件の失敗で残りを止めない
+    pub(in crate::commands) fn remove_all(
+        &self,
+        targets: &BTreeMap<String, bool>,
+    ) -> Vec<(String, Result<&'static str, ErrorCode>)> {
+        let code = |e: &NetworkProvisionError| {
+            ErrorCode::from_name(e.code()).unwrap_or(ErrorCode::Internal)
+        };
+        let listed = if targets.values().all(|external| *external) {
+            Ok(Vec::new())
+        } else {
+            self.list().map_err(|e| code(&e))
+        };
+        let remove = |name: &str, external: bool| {
+            if external {
+                return Ok("external");
+            }
+            let defs = listed.as_ref().map_err(|c| *c)?;
+            if !defs.iter().any(|(n, _)| n == name) {
+                return Ok("absent");
+            }
+            // 一覧の後に同名の bridge へ作り直されうるので、種別は一覧でなく削除の排他の中で判定させる。
+            let (global, owned) = (self.global.clone(), name.to_owned());
+            let exit = super::bundle::bounded_io(NETWORK_OP_TIMEOUT, move || {
+                Ok(with_op_log("network_rm", |rec| {
+                    match validate_name(&owned) {
+                        Ok(n) => remove_definition(&global, &n, true, rec, DEFAULT_LOCK_TIMEOUT),
+                        Err(e) => e,
+                    }
+                }))
+            })
+            .map_err(|e| e.code())?;
+            match exit {
+                CliExit::Success => Ok("removed"),
+                // 同じ code に参照を確かめられない失敗も混ざるので、残して成功にするものだけを文言で見分ける。
+                CliExit::Error(e) if e.message() == MSG_RM_NOT_PASTA => Ok("external"),
+                CliExit::Error(e) if e.message() == MSG_RM_IN_USE => Ok("in-use"),
+                CliExit::Error(e) if e.message() == MSG_RM_NOT_FOUND => Ok("absent"),
+                CliExit::Error(e) => Err(e.code()),
+                _ => Err(ErrorCode::Internal),
+            }
+        };
+        targets
+            .iter()
+            .map(|(name, external)| (name.clone(), remove(name, *external)))
+            .collect()
     }
 }
 

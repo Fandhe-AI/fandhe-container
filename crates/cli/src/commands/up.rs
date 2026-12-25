@@ -42,7 +42,7 @@ pub(super) mod observe;
 #[cfg(target_os = "linux")]
 mod prepare;
 #[cfg(target_os = "linux")]
-mod provision;
+pub(super) mod provision;
 #[cfg(target_os = "linux")]
 pub(super) mod run;
 

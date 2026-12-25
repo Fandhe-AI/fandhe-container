@@ -1,6 +1,6 @@
 # `down` の本番配線（cli 側アダプタ）
 
-STACK-8・SUP-9・CLI-1・SEC-1・ERR-1・ERR-2・REPAIR-5・#5901・#5908。実装は `crates/cli/src/commands/down.rs`、止める順と部分失敗の扱いは `crates/stack/src/cli/down.rs`。
+STACK-8・SUP-9・CLI-1・SEC-1・ERR-1・ERR-2・NET-6・REPAIR-5・#5901・#5908。実装は `crates/cli/src/commands/down.rs`、止める順と部分失敗の扱いは `crates/stack/src/cli/down.rs`。
 
 ## 使い方
 
@@ -8,9 +8,9 @@ STACK-8・SUP-9・CLI-1・SEC-1・ERR-1・ERR-2・REPAIR-5・#5901・#5908。実
 fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
 ```
 
-- 全サービスを止め、止まったコンテナを**削除する**（戻せない。下の「コンテナの削除」）
+- 全サービスを止め、止まったコンテナと、使われなくなったネットワークを**削除する**（戻せない。下の「コンテナの削除」「ネットワークの削除」）
 - 対象は定義の全サービス。コンテナ ID の導出（`<project>.<service>`）とプロジェクト名の決め方（flag ＞ `[project].name` ＞ ディレクトリ名）は `up` と同じ関数を使う。ほかのプロジェクトのコンテナには触れない
-- 成功（0）: stdout にタブ区切りの表（`SERVICE`・`CONTAINER`・`RESULT`）を止めた順に出す。`RESULT` は `removed`（コンテナを削除した）か `absent`（記録が無かった）
+- 成功（0）: stdout にタブ区切りの表（`SERVICE`・`CONTAINER`・`RESULT`）を止めた順に出す。`RESULT` は `removed`（コンテナを削除した）か `absent`（記録が無かった）。サービスが参照するネットワークがあれば、空行の後に `NETWORK`・`RESULT` の表が名前の昇順で続く
 - 失敗: stdout は空で、stderr の最後の行が `down` の構造化エラー（ERR-1）
 - Linux で動く。Windows はゲストの cli へ中継し（`plugin-windows` の期限表は `up` と同じ行）、macOS は `UNIMPLEMENTED`
 
@@ -33,8 +33,8 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
   - サービス数が上限（`MAX_PS_SERVICES`）を超える: `RESOURCE_EXHAUSTED`（10）
   - コンテナ ID にできないサービス名がある（全サービスを見る）: `INVALID_ARGUMENT`（2）
   - 計画の失敗（循環・未定義の依存先）: `INVALID_ARGUMENT`（2）
-- 停止・削除の失敗: 残りのサービスも止めて削除する。`code` と終了コードは、停止 → 削除の順で最初の失敗の子の終了コードを ERR-2 の表で戻した値
-- `message` は `failed to stop <n> service(s): <名前>; stopped <m> service(s); failed to remove <k> container(s): <名前>`。失敗の無い段の `failed to ...` は出ない。名前は無害化して先頭 8 件
+- 停止・削除の失敗: 残りのサービスも止めて削除し、ネットワークの削除まで進む。`code` と終了コードは、停止 → コンテナの削除 → ネットワークの削除の順で最初の失敗のもの（子の失敗は終了コードを ERR-2 の表で戻した値）
+- `message` は `failed to stop <n> service(s): <名前>; stopped <m> service(s); failed to remove <k> container(s): <名前>; failed to remove <l> network(s): <名前>`。失敗の無い段の `failed to ...` は出ない。名前は無害化して先頭 8 件
 - 子の stderr は継承する。子の `stop`・`delete` の構造化エラーの行は `down` の行より前に出る。止まっている扱いにしたとき（`stop` の断り）の行も出る
 - 排他: `up` と同じプロジェクトの lock（`<状態ルート>/.stack/up-<project>.lock`）を待たずに取る。取れなければ `FAILED_PRECONDITION`（並行する `up` が起動している途中で止め始めない）
 
@@ -58,8 +58,25 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
 - rootfs を消せなかったとき、`delete` は警告 `image_rootfs_removal_failed` を出して 0 で終わる。`down` は記録の削除の後に bundle の `rootfs/` を見て、残っていれば `FAILED_PRECONDITION`（5）でそのサービスの失敗に数える（次の `up` が断る状態を成功と言わない）。初めから記録が無いサービス（中断された `create` の残り）でも同じ。もう一度 `down` しても消えないので、[stack-up-wiring.md](stack-up-wiring.md) の手順で回収する。自動の回収は #5911
 - `plugin-windows` の期限表の `down` の行は表の最大（24 時間）で、削除を足しても変えない
 
-ネットワークはまだ削除しない（#5908 の続き）。消すときは `network rm <name>` を使う。残しても、次の `up` は同名の定義を使い回す。
+## ネットワークの削除（#5908）
+
+コンテナの削除を試みた後に、`[networks]` に定義があり、どれかのサービスが参照する名前を、名前の昇順に 1 件ずつ消す。`network ls`・`network rm` と同じ本体（1 回 30 秒の期限つき）を同じプロセスの中で呼ぶ。定義の種別（pasta か bridge か）は、一覧ではなく、消すのと同じ排他の中で読んだ定義で決める。一覧の後に同名の bridge へ作り直されても消さない。
+
+| `RESULT` | 意味 | 結果 |
+| ---- | ---- | ---- |
+| `removed` | 定義を消した | 成功 |
+| `in-use` | どれかのコンテナ（ほかのプロジェクト・手で作ったものを含む）の記録が参照している。残した | 成功 |
+| `external` | `external = true` か、同名の定義が bridge（`up` は使わず、作りもしない）。触れない | 成功 |
+| `absent` | 定義が無かった | 成功 |
+| （表に出ず `message` に出る） | 参照を確かめられない（壊れた記録がある）・定義に余分な項目がある・一覧を読めない・期限切れ | 失敗。定義は残る |
+
+- 使用中の判定は `network rm` のもの（全プロジェクトの記録の走査。NET-6・NET-9）で、`down` は数え直さない。`in-use` と「確かめられない」は同じ `FAILED_PRECONDITION` なので、`network rm` の文言の定数で見分ける
+- 削除に失敗したコンテナの記録が残っていれば、そのネットワークは `in-use` で残る。もう一度 `down` すれば続きから進む
+- 一覧を読めないとき（壊れた定義が 1 件でもある）は、`external = true` でない全件を失敗に数える
+- 参照するサービスの無い定義と、定義から消した名前は消さない
+- ネットワークの名前はプロジェクトで分けていない（`up` は同名の定義を使い回す）。**利用者が先に `network create` した pasta の定義も、使用中でなければ消える。** 残すときは `external = true` と書く
+- 別のプロジェクトの `up` が、定義の存在を確かめてから `create` するまでの間に消すと、その `up` は `NOT_FOUND` で失敗する（手で打つ `network rm` にもある窓。`create` は記録と定義の確認を同じ区間で行うので、消えた定義を参照するコンテナは残らない）。もう一度 `up` すれば作り直す
 
 ## 残余と後続
 
-ネットワークの削除（#5908）、`up` が途中で失敗したときの部分集合の停止（`UpFailure::launched`）、`ps`・プロジェクト単位 `logs` の結線。
+rootfs の残りの自動の回収（#5911）、`up` が途中で失敗したときの部分集合の停止（`UpFailure::launched`）、`ps`・プロジェクト単位 `logs` の結線。

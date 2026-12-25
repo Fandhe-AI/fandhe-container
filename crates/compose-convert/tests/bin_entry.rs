@@ -195,10 +195,18 @@ const REJECT_HEAD: &str =
 /// 変換せず 2。stdout は空、stderr はエラー 1 行だけで、走査より前（存在しないディレクトリでも 3 にならない）に止まる。
 #[test]
 fn downgrade_rejected_classes_exit_2_without_conversion() {
-    let cases: [(&str, &str); 5] = [
+    let cases: [(&str, &str); 7] = [
         (
             "services.*.image",
             ",\"class\":\"convert\",\"key_path\":\"services.*.image\",\"index\":\"0\"}\n",
+        ),
+        (
+            "services.*.stop_signal",
+            ",\"class\":\"convert\",\"key_path\":\"services.*.stop_signal\",\"index\":\"0\"}\n",
+        ),
+        (
+            "services.*.stop_grace_period",
+            ",\"class\":\"convert\",\"key_path\":\"services.*.stop_grace_period\",\"index\":\"0\"}\n",
         ),
         (
             "version",

@@ -8,7 +8,7 @@
 //! long syntax のマッピング要素（ports・volumes・secrets・configs・tmpfs・devices）は
 //! [`crate::long_syntax`]（#865）の変換へ回し、表せない要素は要素ごと drop として記録する（結線は #599）。
 //! `depends_on`・`ulimits`・`healthcheck` は `convert/nested.rs`、`deploy.resources` と GPU 予約は
-//! `convert/deploy.rs` が変換する（#3612・STACK-3・STACK-9）。
+//! `convert/deploy.rs` が変換する（#3612・STACK-3・STACK-9）。`stop_grace_period` の期間は `convert/stop.rs`。
 //! `Float` は元の書き方を復元できないため文字列へ直さず drop する（例外: `deploy.resources.limits.cpus` の
 //! 有限の Float は数値の意味だけが重要なので文字列へ写す）。
 //! 制限（REPAIR-3）: `key_scan` が降りない段（`healthcheck`・`depends_on` の long 形・`ulimits`・`limits`）の
@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 
 mod deploy;
 mod nested;
+mod stop;
 
 use fandhe_container_stack::schema::{
     ComposeToml, Config, Network, Project, Secret, Service, Volume,
@@ -42,6 +43,8 @@ const P_CAP_ADD: &str = "services.*.cap_add";
 const P_SECURITY_OPT: &str = "services.*.security_opt";
 const P_STDIN_OPEN: &str = "services.*.stdin_open";
 const P_TTY: &str = "services.*.tty";
+const P_STOP_SIGNAL: &str = "services.*.stop_signal";
+const P_STOP_GRACE_PERIOD: &str = "services.*.stop_grace_period";
 const P_COMMAND: &str = "services.*.command";
 const P_ENTRYPOINT: &str = "services.*.entrypoint";
 const P_ENVIRONMENT: &str = "services.*.environment";
@@ -89,6 +92,8 @@ pub const DROP_KEY_PATHS: &[&str] = &[
     P_SECURITY_OPT,
     P_STDIN_OPEN,
     P_TTY,
+    P_STOP_SIGNAL,
+    P_STOP_GRACE_PERIOD,
     P_COMMAND,
     P_ENTRYPOINT,
     P_ENVIRONMENT,
@@ -542,6 +547,8 @@ pub fn convert_service(service: &ComposeValue, drops: &mut ValueDrops) -> Servic
             "security_opt" => out.security_opt = convert_security_opt(v, drops),
             "stdin_open" => out.stdin_open = convert_bool(v, P_STDIN_OPEN, drops),
             "tty" => out.tty = convert_bool(v, P_TTY, drops),
+            "stop_signal" => out.stop_signal = convert_nonempty_string(v, P_STOP_SIGNAL, drops),
+            "stop_grace_period" => out.stop_timeout = stop::convert_stop_grace_period(v, drops),
             "command" => out.command = convert_argv(v, P_COMMAND, drops),
             "entrypoint" => out.entrypoint = convert_argv(v, P_ENTRYPOINT, drops),
             "environment" => out.env = convert_kv(v, P_ENVIRONMENT, drops),

@@ -146,6 +146,9 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
     // TASK-153.3（STACK-6）: 真偽値のみ。create への写しは未実装（REPAIR-3）。
     ("services.*.stdin_open", KeyClass::Convert),
     ("services.*.tty", KeyClass::Convert),
+    // SUP-9: TOML の stop_signal・stop_timeout へ。シグナルの名前は変換では調べず、`up` の事前検査が拒否する。
+    ("services.*.stop_signal", KeyClass::Convert),
+    ("services.*.stop_grace_period", KeyClass::Convert),
     ("services.*.deploy", KeyClass::Convert),
     ("services.*.deploy.resources", KeyClass::Convert),
     ("services.*.deploy.resources.limits", KeyClass::Convert),
@@ -203,11 +206,6 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
     ("services.*.dns_opt", KeyClass::ErrorUnsupportedYet),
     ("services.*.sysctls", KeyClass::ErrorUnsupportedYet),
     ("services.*.extra_hosts", KeyClass::ErrorUnsupportedYet),
-    ("services.*.stop_signal", KeyClass::ErrorUnsupportedYet),
-    (
-        "services.*.stop_grace_period",
-        KeyClass::ErrorUnsupportedYet,
-    ),
     ("services.*.init", KeyClass::ErrorUnsupportedYet),
     ("services.*.pid", KeyClass::ErrorUnsupportedYet),
     ("services.*.ipc", KeyClass::ErrorUnsupportedYet),
@@ -658,6 +656,8 @@ mod tests {
             "security_opt",
             "stdin_open",
             "tty",
+            "stop_signal",
+            "stop_grace_period",
         ];
         want.sort_unstable();
         assert_eq!(svc, want);

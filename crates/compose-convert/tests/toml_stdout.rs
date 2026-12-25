@@ -217,3 +217,48 @@ fn stack5_3613_output_over_stack_limit_is_rejected() {
     assert!(err.contains("\"toml_output\":\"too-large\""));
     assert!(!err.contains("xxxxxxxx"));
 }
+
+/// SUP-9・STACK-3・#5899: 停止の 2 キーは `stop_signal`・`stop_timeout`（秒）として TOML に出る。
+#[test]
+fn sup9_stack3_5899_stop_keys_are_written() {
+    let s = Scratch::new();
+    s.write(
+        "compose.yaml",
+        "services:\n  web:\n    image: x\n    stop_signal: SIGINT\n    stop_grace_period: 1m30s\n",
+    );
+    let (code, out, err) = run(&[], &s);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        out,
+        "[services.web]\nimage = \"x\"\nstop_signal = \"SIGINT\"\nstop_timeout = 90\n"
+    );
+}
+
+/// SUP-9・STACK-3・SEC-1・#5899: 表せない値は TOML を出さず `value_drops` に数え、値はレポートに載せない。
+#[test]
+fn sup9_stack3_5899_unrepresentable_stop_values_are_dropped() {
+    for (key, value) in [
+        ("stop_grace_period", "1500ms"),
+        ("stop_grace_period", "1.5s"),
+        ("stop_grace_period", "77"),
+        ("stop_grace_period", "\"77\""),
+        ("stop_grace_period", "86281s"),
+        ("stop_grace_period", ""),
+        ("stop_signal", "77"),
+        ("stop_signal", "\"\""),
+        ("stop_signal", ""),
+    ] {
+        let s = Scratch::new();
+        s.write(
+            "compose.yaml",
+            &format!("services:\n  web:\n    image: x\n    {key}: {value}\n"),
+        );
+        let (code, out, err) = run(&[], &s);
+        assert_eq!((code, out.as_str()), (Some(0), ""), "{key}: {value}");
+        let want = format!("\"value_drops\":{{\"services.*.{key}\":1}},\"value_drops_total\":1");
+        assert!(err.contains(&want), "{key}: {value}: {err}");
+        for marker in ["1500ms", "1.5s", "86281s"] {
+            assert!(!err.contains(marker), "{err}");
+        }
+    }
+}

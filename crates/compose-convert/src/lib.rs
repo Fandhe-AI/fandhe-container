@@ -10,6 +10,7 @@
 //! - `container_name`・`working_dir`（TASK-153.1）、`security_opt`・`cap_drop`・`cap_add`（TASK-153.2・#3611）、`stdin_open`・`tty`
 //!   （TASK-153.3）の変換（STACK-6）。
 //!   `stdin_open`・`tty` の `create` への写しは未実装（REPAIR-3）。
+//! - `stop_signal`・`stop_grace_period` の `stop_signal`・`stop_timeout`（秒）への変換（SUP-9・STACK-3・#5899）。
 //! - `input_scan`（TASK-151.5。走査・読み込みとエラーの終了コード対応）・`report`（TASK-151.4。`error_free` 判定）・
 //!   `key_scan`（TASK-151.6。キーパスの走査器）（STACK-3）。
 //! - スカラーと short syntax は `convert`・`shell_split`（TASK-151.3.1・MS-12）、long syntax は `long_syntax`

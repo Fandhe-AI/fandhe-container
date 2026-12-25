@@ -3301,6 +3301,159 @@ mod platform_tests {
     }
 }
 
+/// 状態ルートの信頼検査の文言・コード・呼ぶ順の試験（OCI-5・SEC-4・REPAIR-12・#4950）。Linux と macOS で走る。
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod trust_check_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    /// 正規化済みの作業ディレクトリ（macOS の `temp_dir` は symlink の下にある）と、後始末の guard。
+    fn scratch(tag: &str) -> (PathBuf, crate::scratch_root::ScratchDir) {
+        let guard = crate::scratch_root::ScratchDir::new(
+            &format!("fandhe-ss-trust-{tag}"),
+            Duration::from_secs(10),
+        );
+        (fs::canonicalize(guard.path()).expect("temp dir"), guard)
+    }
+
+    fn mkdir(path: &Path, mode: u32) {
+        fs::create_dir(path).expect("mkdir");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    fn open_at(path: &Path) -> Result<FileStateStore, TraitError> {
+        FileStateStore::open(StateRoot::from_override(path.to_path_buf()).expect("root"))
+    }
+
+    #[track_caller]
+    fn assert_err<T: std::fmt::Debug>(r: Result<T, TraitError>, code: &str, message: &str) {
+        let e = r.unwrap_err();
+        assert_eq!((e.code().as_str(), e.message()), (code, message));
+    }
+
+    const ROOT_KIND: &str = "state root must be a directory and not a symlink";
+    const ROOT_MODE: &str = "state root must not be accessible by group or others";
+    const ANCESTOR_MODE: &str =
+        "ancestor of the state root must not be writable by group or others";
+
+    /// ルート自身の検査（種別 → 権限ビット）の文言。
+    #[test]
+    fn sec4_4950_root_checks_report_fixed_messages() {
+        let (d, _guard) = scratch("root");
+        assert_err(
+            open_at(&d.join("missing").join("root")),
+            "NOT_FOUND",
+            "parent of the state root does not exist",
+        );
+        let real = d.join("real");
+        mkdir(&real, 0o700);
+        symlink(&real, d.join("link")).expect("symlink");
+        assert_err(open_at(&d.join("link")), "PERMISSION_DENIED", ROOT_KIND);
+        fs::write(d.join("file"), b"").expect("file");
+        assert_err(open_at(&d.join("file")), "PERMISSION_DENIED", ROOT_KIND);
+        for mode in [0o750, 0o701, 0o720] {
+            fs::set_permissions(&real, fs::Permissions::from_mode(mode)).expect("chmod");
+            assert_err(open_at(&real), "PERMISSION_DENIED", ROOT_MODE);
+        }
+        assert_eq!(fs::read_dir(&real).expect("read_dir").count(), 0);
+    }
+
+    /// 祖先は group / other の書き込みを拒み、sticky は許す。ルート自身の検査が祖先より先。
+    #[test]
+    fn sec4_4950_ancestor_checks_run_after_root_checks() {
+        let (d, _guard) = scratch("ancestor");
+        for mode in [0o770, 0o707] {
+            let parent = d.join(format!("p{mode:o}"));
+            mkdir(&parent, mode);
+            assert_err(
+                open_at(&parent.join("root")),
+                "PERMISSION_DENIED",
+                ANCESTOR_MODE,
+            );
+            // 2 段上の祖先も見る。
+            mkdir(&parent.join("mid"), 0o700);
+            assert_err(
+                open_at(&parent.join("mid").join("root")),
+                "PERMISSION_DENIED",
+                ANCESTOR_MODE,
+            );
+            mkdir(&parent.join("wide"), 0o755);
+            assert_err(
+                open_at(&parent.join("wide")),
+                "PERMISSION_DENIED",
+                ROOT_MODE,
+            );
+            symlink(parent.join("mid"), parent.join("link")).expect("symlink");
+            assert_err(
+                open_at(&parent.join("link")),
+                "PERMISSION_DENIED",
+                ROOT_KIND,
+            );
+        }
+        let sticky = d.join("sticky");
+        mkdir(&sticky, 0o1777);
+        open_at(&sticky.join("root")).expect("sticky ancestor is accepted");
+    }
+
+    /// 親の symlink は一度だけ解決し、以降は正規パスで操作する。
+    #[test]
+    fn oci5_4950_symlinked_parent_is_resolved_once() {
+        let (d, _guard) = scratch("parent");
+        mkdir(&d.join("real"), 0o700);
+        symlink(d.join("real"), d.join("link")).expect("symlink");
+        let store = open_at(&d.join("link").join("root")).expect("open");
+        assert_eq!(store.root(), d.join("real").join("root"));
+        let mode = fs::metadata(store.root()).expect("stat").permissions();
+        assert_eq!(mode.mode() & 0o7777, 0o700);
+    }
+
+    /// 祖先の検査は、親の symlink を解決した後の本当の親をたどる（リンクの置き場だけを見て通さない）。
+    #[test]
+    fn sec4_4950_ancestors_are_checked_on_the_resolved_path() {
+        let (d, _guard) = scratch("resolved");
+        mkdir(&d.join("open"), 0o770);
+        mkdir(&d.join("open").join("mid"), 0o700);
+        symlink(d.join("open").join("mid"), d.join("link")).expect("symlink");
+        assert_err(
+            open_at(&d.join("link").join("root")),
+            "PERMISSION_DENIED",
+            ANCESTOR_MODE,
+        );
+    }
+
+    /// 記録のディレクトリとロックファイルの検査の文言（`get` と `create` の両方）。
+    #[test]
+    fn sec4_4950_entry_checks_report_fixed_messages() {
+        let (d, _guard) = scratch("entry");
+        let root = d.join("root");
+        let store = open_at(&root).expect("open");
+        let id = ContainerId::new("web").expect("id");
+        let create = CreateStateRequest::new(
+            ContainerStatus::created(id.clone(), None),
+            PathBuf::from("/b"),
+        )
+        .expect("request");
+        mkdir(&root.join("web"), 0o750);
+        let message = "state directory must not be accessible by group or others";
+        assert_err(
+            store.get(&GetStateRequest::new(id.clone())),
+            "PERMISSION_DENIED",
+            message,
+        );
+        assert_err(store.create(&create), "PERMISSION_DENIED", message);
+
+        let lock = root.join(LOCK_FILE_NAME);
+        fs::remove_file(&lock).expect("remove lock");
+        symlink(d.join("elsewhere"), &lock).expect("symlink");
+        assert_err(
+            store.get(&GetStateRequest::new(id)),
+            "PERMISSION_DENIED",
+            "state entry must not be a symlink",
+        );
+        assert!(!d.join("elsewhere").exists());
+    }
+}
+
 /// macOS の信頼境界の検査の試験（OCI-5・SEC-4・CLI-1）。`temp_dir` は `/var` から `/private/var` への
 /// symlink の下にあるため、正規化してから使う。実行時の確認は main の macOS 実行が担う。
 #[cfg(all(test, target_os = "macos"))]

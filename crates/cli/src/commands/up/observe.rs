@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fandhe_container_core::traits::{
-    ContainerId, ContainerState, ErrorCode, GetStateRequest, HealthStatus, StateStore,
+    ContainerId, ContainerState, ErrorCode, GetStateRequest, HealthStatus, StateRecord, StateStore,
 };
 use fandhe_container_stack::cli::up::ServiceContainerId;
 use fandhe_container_stack::depends_on::wait::{
@@ -62,10 +62,10 @@ const STATE_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 状態の読み取りの失敗（固定文言。値は含めない）。`timed_out` は期限切れ（`TIMEOUT` に分類する）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ReadFailure {
-    pub(super) timed_out: bool,
+pub(in crate::commands) struct ReadFailure {
+    pub(in crate::commands) timed_out: bool,
     /// 作業スレッドの枠が満杯（`RESOURCE_EXHAUSTED`）。
-    pub(super) busy: bool,
+    pub(in crate::commands) busy: bool,
 }
 
 impl ReadFailure {
@@ -86,13 +86,13 @@ impl ReadFailure {
     }
 }
 
-/// `id` の記録を読み、状態と health を観測値へ写す。記録が無ければ `Absent`・health なし。
+/// `id` の記録を期限つきで読む。記録が無ければ `None`（`up` の観測と `down` の停止の前後で同じ読み方。REPAIR-5）。
 ///
 /// 記録が無い（`NotFound`）以外の読み取り失敗は [`ReadFailure`]。
-pub(super) fn read_status<S: StateStore + Send + Sync + 'static>(
+pub(in crate::commands) fn read_record<S: StateStore + Send + Sync + 'static>(
     store: &Arc<S>,
     id: &ServiceContainerId,
-) -> Result<Observed, ReadFailure> {
+) -> Result<Option<StateRecord>, ReadFailure> {
     let cid = ContainerId::new(id.as_str()).map_err(|_| ReadFailure::OTHER)?;
     // `get` はロック待ちだけでなく state.json の読み取りも含む。応答しない FS で main が止まらないよう期限つきで行う。
     let st = Arc::clone(store);
@@ -104,29 +104,40 @@ pub(super) fn read_status<S: StateStore + Send + Sync + 'static>(
         busy: e.code() == ErrorCode::ResourceExhausted,
     })?;
     match got {
-        Ok(record) => {
-            let state = match record.status().state() {
-                ContainerState::Creating => DependencyObservation::Creating,
-                ContainerState::Created => DependencyObservation::Created,
-                ContainerState::Running => DependencyObservation::Running,
-                ContainerState::Stopped => DependencyObservation::Stopped,
-                _ => return Err(ReadFailure::OTHER),
-            };
-            let health = match record.health() {
-                None => None,
-                Some(HealthStatus::Starting) => Some(ObservedHealth::Starting),
-                Some(HealthStatus::Healthy) => Some(ObservedHealth::Healthy),
-                Some(HealthStatus::Unhealthy) => Some(ObservedHealth::Unhealthy),
-                Some(_) => return Err(ReadFailure::OTHER),
-            };
-            Ok(Observed { state, health })
-        }
-        Err(e) if e.code() == ErrorCode::NotFound => Ok(Observed {
-            state: DependencyObservation::Absent,
-            health: None,
-        }),
+        Ok(record) => Ok(Some(record)),
+        Err(e) if e.code() == ErrorCode::NotFound => Ok(None),
         Err(_) => Err(ReadFailure::OTHER),
     }
+}
+
+/// `id` の記録を読み、状態と health を観測値へ写す。記録が無ければ `Absent`・health なし。
+///
+/// 記録が無い（`NotFound`）以外の読み取り失敗は [`ReadFailure`]。
+pub(super) fn read_status<S: StateStore + Send + Sync + 'static>(
+    store: &Arc<S>,
+    id: &ServiceContainerId,
+) -> Result<Observed, ReadFailure> {
+    let Some(record) = read_record(store, id)? else {
+        return Ok(Observed {
+            state: DependencyObservation::Absent,
+            health: None,
+        });
+    };
+    let state = match record.status().state() {
+        ContainerState::Creating => DependencyObservation::Creating,
+        ContainerState::Created => DependencyObservation::Created,
+        ContainerState::Running => DependencyObservation::Running,
+        ContainerState::Stopped => DependencyObservation::Stopped,
+        _ => return Err(ReadFailure::OTHER),
+    };
+    let health = match record.health() {
+        None => None,
+        Some(HealthStatus::Starting) => Some(ObservedHealth::Starting),
+        Some(HealthStatus::Healthy) => Some(ObservedHealth::Healthy),
+        Some(HealthStatus::Unhealthy) => Some(ObservedHealth::Unhealthy),
+        Some(_) => return Err(ReadFailure::OTHER),
+    };
+    Ok(Observed { state, health })
 }
 
 /// 台帳にあるサービスの記録を読む（無ければ `Absent` 相当）。

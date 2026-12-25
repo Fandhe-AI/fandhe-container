@@ -23,10 +23,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use fandhe_container_core::observability::OpRecorder;
+use fandhe_container_core::state_store::FileStateStore;
 use fandhe_container_core::traits::{ErrorCode, StateStore as _, TraitError};
 use fandhe_container_stack::cli::up::{
-    NetworkPlanError, UpClock, UpError, UpFailure, UpPolicy, UpProject, UpReport, plan_networks,
-    resolve_project_name, up,
+    NetworkPlanError, ProjectName, UpClock, UpError, UpFailure, UpPolicy, UpProject, UpReport,
+    plan_networks, resolve_project_name, up,
 };
 use fandhe_container_stack::cli::{MAX_PS_NAME_BYTES, MAX_PS_SERVICES, sanitize_display};
 use fandhe_container_stack::depends_on::wait::DependencyWaitError;
@@ -57,7 +58,7 @@ const O_NONBLOCK: i32 = 0o4000;
 /// 失敗の `message` に並べる名前（起動済みのサービス・循環の経路）の最大件数。
 const MAX_INFO_NAMES: usize = 8;
 
-fn err(code: ErrorCode, msg: impl AsRef<str>) -> CliExit {
+pub(in crate::commands) fn err(code: ErrorCode, msg: impl AsRef<str>) -> CliExit {
     CliExit::Error(CliError::new(code, msg))
 }
 
@@ -66,7 +67,7 @@ fn from_trait(e: &TraitError) -> CliExit {
 }
 
 /// 無害化して長さを制限した表示用の名前。
-fn display_name(s: &str) -> String {
+pub(in crate::commands) fn display_name(s: &str) -> String {
     let mut end = s.len().min(MAX_PS_NAME_BYTES);
     while !s.is_char_boundary(end) {
         end -= 1;
@@ -157,15 +158,67 @@ fn read_project_file_blocking(
     read_compose_toml(f).map_err(|e| err(error_code_for_exit(e.exit_code()), e.message()))
 }
 
+/// 読み込んだプロジェクト定義（[`load_project`]）。
+pub(in crate::commands) struct LoadedProject {
+    pub(in crate::commands) toml: fandhe_container_stack::schema::ComposeToml,
+    pub(in crate::commands) project: ProjectName,
+    /// `--file` の親の実体のパス（`env_files` の読み取りの起点）。
+    pub(in crate::commands) project_dir: PathBuf,
+}
+
+/// `--file` を読み、プロジェクト名を決める（`up` と `down` で同じ。副作用なし。STACK-8・CLI-1・REPAIR-5）。
+///
+/// - 戻り値: 解析した TOML・プロジェクト名（flag ＞ `[project].name` ＞ ディレクトリ名）・親ディレクトリの実体のパス
+/// - エラー: パス・ファイル・名前の不正は ERR-1 の構造化エラー（読み取りと実体解決は期限つき）
+pub(in crate::commands) fn load_project(
+    file: &Path,
+    project_name: Option<&str>,
+) -> Result<LoadedProject, CliExit> {
+    let invalid = || err(ErrorCode::InvalidArgument, "project file path is invalid");
+    let file: PathBuf = std::path::absolute(file).map_err(|_| invalid())?;
+    let parent_dir = file.parent().map(Path::to_path_buf).ok_or_else(invalid)?;
+    // `..` や symlink を解決した実体のディレクトリを起点にする（`--file ../stack.toml` でも名前の導出が壊れない。CLI-1）。
+    // env_files は symlink を辿らず読むため、この実体のパスを読み取りの起点にも使う。
+    let project_dir = canonicalize_bounded(&parent_dir)?;
+    let toml = read_project_file(&file)?;
+    let toml_name = toml.project.as_ref().and_then(|p| p.name.as_deref());
+    let project = resolve_project_name(project_name, toml_name, &project_dir)
+        .map_err(|e| err(ErrorCode::InvalidArgument, e.message()))?;
+    Ok(LoadedProject {
+        toml,
+        project,
+        project_dir,
+    })
+}
+
+/// 状態ストアを期限つきで開き、状態ルートの正規パスと返す（`up` と `down` で同じ。REPAIR-5）。
+pub(in crate::commands) fn open_state(
+    global: &GlobalArgs,
+) -> Result<(Arc<FileStateStore>, PathBuf), CliExit> {
+    let open_global = global.clone();
+    let store = match super::bundle::bounded_io(PREPARE_TIMEOUT, move || {
+        Ok(open_store_unbounded(&open_global))
+    }) {
+        Ok(Ok(s)) => Arc::new(s),
+        Ok(Err(e)) => return Err(store_open_failure(&e)),
+        Err(e) => return Err(CliExit::Error(e)),
+    };
+    let Some(state_root) = store.host_state_root().map(Path::to_path_buf) else {
+        return Err(err(ErrorCode::Internal, "state root is unavailable"));
+    };
+    Ok((store, state_root))
+}
+
 /// 事前検査の全体に許す時間（イメージストアの open・参照解決・config の読み取り・env_files）。
-const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(in crate::commands) const PREPARE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(60);
 
 /// 全サービスの事前検査（[`Preparer::prepare`]）を期限つきの作業スレッドで行う（REPAIR-5・STACK-8）。
 ///
 /// サービスは名前順に 1 件ずつ検査し、最初の失敗で打ち切る。イメージストアの操作は `recorder` へ記録する（REPAIR-4）。
 /// 期限切れで戻った後も作業スレッドは記録を足しうる。
 fn prepare_all_bounded(
-    project: &fandhe_container_stack::cli::up::ProjectName,
+    project: &ProjectName,
     project_dir: &Path,
     image_root: &Path,
     services: &BTreeMap<String, Service>,
@@ -281,7 +334,7 @@ fn network_error_code(code: &str) -> ErrorCode {
 }
 
 /// 名前を無害化して `sep` でつなぐ。先頭 [`MAX_INFO_NAMES`] 件だけを出し、残りは件数で示す。
-fn join_names(names: &[String], sep: &str) -> String {
+pub(in crate::commands) fn join_names(names: &[String], sep: &str) -> String {
     let shown: Vec<String> = names
         .iter()
         .take(MAX_INFO_NAMES)
@@ -300,6 +353,19 @@ fn name_pair(from: &str, to: &str) -> String {
     format!("{} -> {}", display_name(from), display_name(to))
 }
 
+/// 起動順の計画の失敗の文言（循環の経路・未定義の依存先の名前を無害化して添える。`up` と `down` で同じ。STACK-2・ERR-1）。
+pub(in crate::commands) fn plan_failure_message(e: &DependsOnError) -> String {
+    let subject = match e {
+        DependsOnError::Cycle { path } => join_names(path, " -> "),
+        DependsOnError::UnknownDependency {
+            service,
+            dependency,
+        } => name_pair(service, dependency),
+        _ => return e.message().to_owned(),
+    };
+    format!("{}: {subject}", e.message())
+}
+
 /// 失敗の固定文言に、該当するサービス名・ネットワーク名を添える（STACK-8・ERR-1・SEC-1）。
 ///
 /// 名前は TOML 由来で untrusted のため、stack の `Display` には出ない。必ず [`display_name`] を通してここで添える。
@@ -312,12 +378,8 @@ fn failure_message(e: &UpError) -> String {
         UpError::NetworkProvision { network, source } => {
             format!("{} ({})", display_name(network), source.message())
         }
-        UpError::Plan(DependsOnError::Cycle { path }) => join_names(path, " -> "),
-        UpError::Plan(DependsOnError::UnknownDependency {
-            service,
-            dependency,
-        })
-        | UpError::Wait(
+        UpError::Plan(plan) => return plan_failure_message(plan),
+        UpError::Wait(
             DependencyWaitError::WaitTimeout {
                 service,
                 dependency,
@@ -412,7 +474,7 @@ fn pasta_args(global: &GlobalArgs) -> Vec<OsString> {
 }
 
 /// 子の CLI に前置きするグローバルオプション（`--root`・`--plugin-path-search`）。
-fn child_globals(global: &GlobalArgs) -> Vec<OsString> {
+pub(in crate::commands) fn child_globals(global: &GlobalArgs) -> Vec<OsString> {
     let mut v = Vec::new();
     if let Some(root) = &global.root {
         v.push("--root".into());
@@ -427,32 +489,17 @@ fn child_globals(global: &GlobalArgs) -> Vec<OsString> {
 /// `up` の本体。成功出力は注入された書き込み先 `stdout` へ書く。`commands::run` が渡す process の stdout は期限つきの
 /// 書き手（`BoundedStdout`）で、満杯の pipe / socket での無期限停止を防ぐ（REPAIR-5・#4734）。
 pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write) -> CliExit {
-    // 1. 入力。
-    let file: PathBuf = match std::path::absolute(&args.file) {
+    // 1. 入力とプロジェクト名。
+    let LoadedProject {
+        toml,
+        project,
+        project_dir,
+    } = match load_project(&args.file, args.project_name.as_deref()) {
         Ok(p) => p,
-        Err(_) => return err(ErrorCode::InvalidArgument, "project file path is invalid"),
-    };
-    let Some(parent_dir) = file.parent().map(Path::to_path_buf) else {
-        return err(ErrorCode::InvalidArgument, "project file path is invalid");
-    };
-    // `..` や symlink を解決した実体のディレクトリを起点にする（`--file ../stack.toml` でも名前の導出が壊れない。CLI-1）。
-    // env_files は symlink を辿らず読むため、この実体のパスを読み取りの起点にも使う。
-    let project_dir = match canonicalize_bounded(&parent_dir) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    let toml = match read_project_file(&file) {
-        Ok(t) => t,
         Err(e) => return e,
     };
 
-    // 2. プロジェクト名・有効サービス・依存閉包。
-    let toml_name = toml.project.as_ref().and_then(|p| p.name.as_deref());
-    let project = match resolve_project_name(args.project_name.as_deref(), toml_name, &project_dir)
-    {
-        Ok(p) => p,
-        Err(e) => return err(ErrorCode::InvalidArgument, e.message()),
-    };
+    // 2. 有効サービス・依存閉包。
     let services = match select_services(&toml, args) {
         Ok(s) => s,
         Err(e) => return e,
@@ -487,16 +534,9 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
     }
 
     // 3. ストアを開き、全サービスを事前検査する。
-    let open_global = global.clone();
-    let store = match super::bundle::bounded_io(PREPARE_TIMEOUT, move || {
-        Ok(open_store_unbounded(&open_global))
-    }) {
-        Ok(Ok(s)) => std::sync::Arc::new(s),
-        Ok(Err(e)) => return store_open_failure(&e),
-        Err(e) => return CliExit::Error(e),
-    };
-    let Some(state_root) = store.host_state_root().map(Path::to_path_buf) else {
-        return err(ErrorCode::Internal, "state root is unavailable");
+    let (store, state_root) = match open_state(global) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     // イメージストアの open・参照解決・config の読み取りと env_files の読み取りは、応答しない FS で main が止まらないよう
     // 全体を期限つきの作業スレッドで行う（REPAIR-5・STACK-8）。期限切れの作業は CLI の終了で破棄される。

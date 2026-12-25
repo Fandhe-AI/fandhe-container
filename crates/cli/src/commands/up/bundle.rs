@@ -107,7 +107,7 @@ pub(super) fn write_private(dir: &ExtractRoot, name: &str, body: &[u8]) -> Resul
 /// 後行を待たせずに `ABORTED` 相当の `FAILED_PRECONDITION` で拒否する（待ちが無いため期限は不要）。
 /// drop（プロセス終了を含む）で解放される。
 #[derive(Debug)]
-pub(super) struct ProjectLock {
+pub(in crate::commands) struct ProjectLock {
     file: Option<std::fs::File>,
 }
 
@@ -154,7 +154,7 @@ impl<T> Drop for Finished<T> {
 ///
 /// 期限切れは `TIMEOUT`、同時実行枠の満杯は `RESOURCE_EXHAUSTED`。期限切れの作業は止められないため、
 /// [`ABANDONED_WORK`] を立ててプロジェクトのロックを手放さない。
-pub(super) fn bounded_io<T: Send + 'static>(
+pub(in crate::commands) fn bounded_io<T: Send + 'static>(
     timeout: std::time::Duration,
     f: impl FnOnce() -> Result<T, CliError> + Send + 'static,
 ) -> Result<T, CliError> {
@@ -193,7 +193,7 @@ pub(super) fn bounded_io<T: Send + 'static>(
 
 impl ProjectLock {
     /// `state_root` 配下で `project` のロックを取る。他の `up` が保持していれば `FAILED_PRECONDITION`。
-    pub(super) fn acquire(state_root: &Path, project: &str) -> Result<Self, CliError> {
+    pub(in crate::commands) fn acquire(state_root: &Path, project: &str) -> Result<Self, CliError> {
         let fail = || CliError::new(ErrorCode::Internal, "failed to lock the project");
         let root = ExtractRoot::open_existing_dir(state_root).map_err(|e| oci_failure(&e))?;
         root.ensure_child_dir(STACK_DIR, 0o700)

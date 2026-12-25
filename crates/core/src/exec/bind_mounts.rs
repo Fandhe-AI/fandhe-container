@@ -106,14 +106,14 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::oci_runtime::ProtectedFsRoot;
 use crate::oci_runtime::mountinfo_identity::{
     FsIdentity, MOUNTINFO_MAX_LINES, MountRow, dir_identity_chain, dir_identity_chain_with_mnt_id,
     exposed_devs, fs_identity, mounts_under, parse_mountinfo, path_mount_id, source_contains,
     source_reaches,
 };
 use crate::oci_runtime::{
-    BindMountSet, BindMountSpec, BindPropagation, DevBindSourceKind, dev_bind_allowlist_kind,
+    BindMountSet, BindMountSpec, BindPropagation, DevBindSourceKind, OwnRootfs, ProtectedFsRoot,
+    dev_bind_allowlist_kind,
 };
 use crate::rootless::parse_id_map;
 use crate::sys::{
@@ -765,6 +765,8 @@ struct Ctx<'a> {
     root: BorrowedFd<'a>,
     /// rootfs のホスト側実パス（移動検査用。メッセージ・監査には載せない）。
     host_root: PathBuf,
+    /// `root` 自身の `(st_dev, st_ino)`（`rootfs_ids` と違い、祖先も覆われた宛先も含まない）。
+    root_id: (u64, u64),
     /// rootfs とその祖先の `(st_dev, st_ino)`。
     rootfs_ids: Vec<(u64, u64)>,
     /// start の段が固定した状態ルートの inode の鎖（自身が先頭、`/` が末尾。SEC-1・#2066）。
@@ -807,9 +809,11 @@ fn mount_binds_at(
     let fresh_state_chains = resolve_fresh_state_chains(protected);
     let mut rootfs_ids = rootfs_identity_chain(root)?;
     rootfs_ids.extend(covered);
+    let root_stat = fstat_fd(root).map_err(|e| ExecError::from_sys(e, STAGE, "fstat(rootfs)"))?;
     let ctx = Ctx {
         root,
         host_root: root_display(root),
+        root_id: (root_stat.dev, root_stat.ino),
         rootfs_ids,
         state_chains,
         fresh_state_chains,
@@ -1425,9 +1429,13 @@ fn check_place_not_protected(
                 "the pinned bind mount source cannot be located in mountinfo",
             ));
         };
+        let own_rootfs = OwnRootfs {
+            path: &ctx.host_root,
+            id: ctx.root_id,
+        };
         if ctx.protected.iter().enumerate().any(|(i, p)| {
             (devs.contains(p.dev()) || layers.state_devs_of(i).any(|d| devs.contains(d)))
-                && p.has_hard_linked_files()
+                && p.has_hard_linked_files(Some(own_rootfs))
         }) {
             return Err(violation(spec, ViolationReason::BindSourceReachesStateRoot));
         }
@@ -3429,6 +3437,116 @@ mod tests {
         r.expect("no hard linked state files is applied");
     }
 
+    /// 状態ルート `state` の中に bundle を置いた配置（`up` と同じ。STACK-8）で、`fx.src/dir` の bind の適用を試す。
+    /// 戻り値は拒否の理由（`None` は適用できた）。
+    fn bind_with_rootfs_in_state_root(fx: &Fx, state: &Path) -> Option<ViolationReason> {
+        let state = std::fs::canonicalize(state).expect("canonical state root");
+        let root = ProtectedFsRoot::new("0:1".to_owned(), "/srv/state".to_owned(), true)
+            .with_scan_root(state.to_str().expect("utf8").to_owned(), Vec::new());
+        let set = one("/mnt/d", &fx.src("dir"), &[]).with_protected_roots(pinned(vec![root]));
+        let info = ideal_mountinfo(200, false, false);
+        let knobs = Knobs {
+            mountinfo: Some(format!("1 0 0:1 / / rw - tmpfs none rw\n{info}")),
+            ..Knobs::default()
+        };
+        match run(fx, &set, &knobs).0 {
+            Ok(_) => None,
+            Err(e) => Some(reason_of(&e).unwrap_or_else(|| panic!("unexpected error: {e}"))),
+        }
+    }
+
+    /// `up` と同じ配置の [`Fx`]（`<tmp>/state/.stack/bundles/own/rootfs`）と状態ルートを作る。
+    fn fx_in_state_root() -> (Fx, PathBuf) {
+        let mut fx = fx();
+        let state = fx.tmp.path().join("state");
+        fx.rootfs = state.join(".stack/bundles/own/rootfs");
+        std::fs::create_dir_all(&fx.rootfs).expect("own rootfs");
+        std::fs::create_dir_all(state.join(".stack/bundles/other/rootfs")).expect("other rootfs");
+        std::fs::write(state.join("state.json"), b"{}").expect("state file");
+        (fx, state)
+    }
+
+    /// SEC-1・STACK-8（#5944）: 自分の rootfs の中で閉じたハードリンクと読めないディレクトリでは、ディレクトリ元を拒否しない。
+    #[test]
+    fn sec1_5944_own_rootfs_inside_state_root_does_not_reject_directory_source() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (fx, state) = fx_in_state_root();
+        std::fs::write(fx.rootfs.join("busybox"), b"x").expect("write");
+        std::fs::hard_link(fx.rootfs.join("busybox"), fx.rootfs.join("sh")).expect("link");
+        assert_eq!(bind_with_rootfs_in_state_root(&fx, &state), None);
+        // 後から載った `rootfs/proc` の代わり（uid 0 では権限が効かず、上と同じ確認になる）。
+        let locked = fx.rootfs.join("proc");
+        std::fs::create_dir(&locked).expect("mkdir");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let got = bind_with_rootfs_in_state_root(&fx, &state);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(got, None);
+    }
+
+    /// SEC-1（#5944）: 自分の rootfs の外に見えるリンクは、別名の置き場所によらず拒否のまま。
+    #[test]
+    fn sec1_5944_hard_links_outside_own_rootfs_are_still_rejected() {
+        let bundles = ".stack/bundles";
+        for (target, alias) in [
+            // 状態ファイルの別名が、状態ルートの外（bind の元の中）・自分の rootfs の中にある。
+            ("state/state.json".to_owned(), "src/dir/alias".to_owned()),
+            (
+                "state/state.json".to_owned(),
+                format!("state/{bundles}/own/rootfs/alias"),
+            ),
+            // bundle の直下（rootfs の隣）。
+            (
+                format!("state/{bundles}/own/config.json"),
+                "src/dir/alias".to_owned(),
+            ),
+            // 別の bundle の rootfs の中で閉じたリンク。
+            (
+                format!("state/{bundles}/other/rootfs/a"),
+                format!("state/{bundles}/other/rootfs/b"),
+            ),
+        ] {
+            let (fx, state) = fx_in_state_root();
+            assert_eq!(bind_with_rootfs_in_state_root(&fx, &state), None);
+            let target = fx.tmp.path().join(target);
+            std::fs::write(&target, b"x").expect("write");
+            std::fs::hard_link(&target, fx.tmp.path().join(&alias)).expect("link");
+            assert_eq!(
+                bind_with_rootfs_in_state_root(&fx, &state),
+                Some(ViolationReason::BindSourceReachesStateRoot),
+                "{} -> {alias}",
+                target.display()
+            );
+        }
+    }
+
+    /// SEC-1（#5944）: 自分の rootfs の外の読めないディレクトリは拒否のまま（fail-closed）。
+    #[test]
+    fn sec1_5944_unreadable_directory_outside_own_rootfs_is_still_rejected() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if sys::effective_uid() == 0 {
+            // uid 0 では権限が効かず、読めないディレクトリを作れない。
+            println!("skipped: uid 0 can read every directory");
+            return;
+        }
+        let (fx, state) = fx_in_state_root();
+        for dir in [".stack/bundles/own/locked", ".stack/bundles/other/rootfs"] {
+            let locked = state.join(dir);
+            std::fs::create_dir_all(&locked).expect("mkdir");
+            let chmod = |mode| {
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode))
+                    .expect("chmod");
+            };
+            chmod(0o000);
+            let got = bind_with_rootfs_in_state_root(&fx, &state);
+            chmod(0o700);
+            assert_eq!(
+                got,
+                Some(ViolationReason::BindSourceReachesStateRoot),
+                "{dir}"
+            );
+        }
+    }
+
     /// SEC-1・OCI-4（#1915）: 再帰 bind のときだけ、元の配下のマウント（状態ルートの実体）を理由に拒否する。
     #[test]
     fn sec1_nested_state_mount_is_rejected_only_for_rbind_at_apply() {
@@ -5000,6 +5118,7 @@ mod tests {
         let ctx = Ctx {
             root: fd.as_fd(),
             host_root: fx.rootfs.clone(),
+            root_id: (0, 0),
             rootfs_ids: Vec::new(),
             state_chains: Vec::new(),
             fresh_state_chains: Some(Vec::new()),
@@ -5041,6 +5160,7 @@ mod tests {
         let ctx = Ctx {
             root: fd.as_fd(),
             host_root: fx.rootfs.clone(),
+            root_id: (0, 0),
             rootfs_ids: Vec::new(),
             state_chains: Vec::new(),
             fresh_state_chains: Some(Vec::new()),

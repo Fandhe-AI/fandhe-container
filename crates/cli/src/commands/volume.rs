@@ -52,8 +52,8 @@ mod linux {
 
     use super::super::CliExit;
     use super::super::args::GlobalArgs;
-    use super::super::create_network::{PublishPrivilege, resolve_publish_privilege};
     use super::super::create_start::{OP_LOG_ENV, export_ops, open_store};
+    use super::super::install_privilege::{InstallPrivilege, resolve_install_privilege};
     use super::super::list_logs::store_open_failure;
     use crate::error::CliError;
 
@@ -69,7 +69,7 @@ mod linux {
             name,
             VolumeRoot::resolve_default(),
             &recorder,
-            resolve_publish_privilege,
+            resolve_install_privilege,
             removal_privilege,
         );
         export_ops(&recorder, std::env::var_os(OP_LOG_ENV).as_deref());
@@ -115,11 +115,11 @@ mod linux {
         name: &VolumeName,
         root: Result<VolumeRoot, TraitError>,
         recorder: &Arc<OpRecorder>,
-        privilege: impl FnOnce() -> Result<PublishPrivilege, TraitError>,
+        privilege: impl FnOnce() -> Result<InstallPrivilege, TraitError>,
         removal: impl FnOnce() -> Result<ImageRootfsPrivilege, TraitError>,
     ) -> CliExit {
         match privilege() {
-            Ok(PublishPrivilege::Rootless) => {}
+            Ok(InstallPrivilege::Rootless) => {}
             Ok(_) => return CliExit::Error(CliError::new(ErrorCode::Unimplemented, MSG_ROOTFUL)),
             Err(e) => return fail(&e),
         }
@@ -211,7 +211,7 @@ mod linux {
                     &VolumeName::new(name).expect("name"),
                     Ok(self.root()),
                     recorder,
-                    || Ok(PublishPrivilege::Rootless),
+                    || Ok(InstallPrivilege::Rootless),
                     || Ok(ImageRootfsPrivilege::HostEffectiveIds),
                 );
                 (exit.exit_code(), exit.code())
@@ -278,7 +278,7 @@ mod linux {
                 &name,
                 Ok(dir.root()),
                 &Arc::default(),
-                || Ok(PublishPrivilege::Rootless),
+                || Ok(InstallPrivilege::Rootless),
                 || Ok(ImageRootfsPrivilege::HostEffectiveIds),
             );
             assert_eq!(exit.exit_code(), 5);
@@ -304,7 +304,7 @@ mod linux {
                 )
             };
             let removal_asked = Cell::new(0);
-            let run = |privilege: Result<PublishPrivilege, TraitError>, removal_ok: bool| {
+            let run = |privilege: Result<InstallPrivilege, TraitError>, removal_ok: bool| {
                 let exit = remove(
                     &dir.global_at("unopened"),
                     &name,
@@ -324,7 +324,7 @@ mod linux {
             };
             // 管理ルートが無い: 状態ルートも管理ルートも作らない。
             assert_eq!(
-                run(Ok(PublishPrivilege::Rootless), true),
+                run(Ok(InstallPrivilege::Rootless), true),
                 (3, json("NOT_FOUND", "volume not found"))
             );
             assert_eq!(removal_asked.get(), 0);
@@ -334,7 +334,7 @@ mod linux {
             let rootful = "named volumes on rootful installations are not supported yet";
             for (privilege, removal_ok, exit, code, message, asked) in [
                 (
-                    Ok(PublishPrivilege::Rootful),
+                    Ok(InstallPrivilege::Rootful),
                     true,
                     8,
                     "UNIMPLEMENTED",
@@ -342,7 +342,7 @@ mod linux {
                     0,
                 ),
                 (
-                    Ok(PublishPrivilege::Unavailable),
+                    Ok(InstallPrivilege::Unavailable),
                     true,
                     8,
                     "UNIMPLEMENTED",
@@ -358,7 +358,7 @@ mod linux {
                     0,
                 ),
                 (
-                    Ok(PublishPrivilege::Rootless),
+                    Ok(InstallPrivilege::Rootless),
                     false,
                     5,
                     "FAILED_PRECONDITION",
@@ -386,7 +386,7 @@ mod linux {
                 &VolumeName::new("shop.db").expect("name"),
                 Ok(dir.root()),
                 &Arc::default(),
-                || Ok(PublishPrivilege::Rootless),
+                || Ok(InstallPrivilege::Rootless),
                 || removal_for((IsolationPrivilege::RootlessSubordinateIds, ids())),
             );
             drop(hold);

@@ -31,6 +31,7 @@ use fandhe_container_supervisor::container_options::network_definition::{
 };
 
 use super::args::{CreateNetworkArgs, GlobalArgs};
+use super::install_privilege::InstallPrivilege;
 
 /// 結線されていない指定(`container:`)の固定拒否文言。
 const NOT_WIRED_MESSAGE: &str = "container: networks are not wired to the launch path yet";
@@ -51,60 +52,12 @@ pub(super) const PUBLISH_ROOTFUL_MESSAGE: &str =
 /// `-p` の権限モデルを解決できない環境の固定拒否文言(非 Linux)。
 const PUBLISH_UNAVAILABLE_MESSAGE: &str = "port publishing is not supported on this platform yet";
 
-/// `-p` の可否を決める権限モデル(NET-9・D13)。rootless の pasta だけが対象。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PublishPrivilege {
-    /// rootless のインストール(CLI の隣に特権ランチャーが無い)。
-    // 非 Linux の本番解決は構築しない(Linux の解決と試験が使う)。
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    Rootless,
-    /// rootful のインストール(uid 0、または信頼できるランチャーが隣にある)。
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    Rootful,
-    /// 権限モデルを判定できない環境(network 系の結線が無い OS)。
-    // Linux の本番解決は構築しない(非 Linux の解決と試験が使う)。
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
-    Unavailable,
-}
-
-/// 本番の権限モデルの解決。`start` と同じ `classify_launcher_beside` を使い、規則を重ねて書かない(SUP-14)。
-///
-/// ランチャーが在るのに信頼できない場合は rootless へ黙って落とさず `FailedPrecondition` にする。
-#[cfg(target_os = "linux")]
-pub(super) fn resolve_publish_privilege() -> Result<PublishPrivilege, TraitError> {
-    use crate::user_scope::{Identity, identity_from_status, read_self_status};
-    use fandhe_container_supervisor::start_client::{LauncherPresence, classify_launcher_beside};
-    let fail = |m: &'static str| TraitError::new(ErrorCode::FailedPrecondition, m);
-    let euid = match read_self_status()
-        .as_deref()
-        .map_or(Identity::Unreadable, identity_from_status)
-    {
-        Identity::Rootless { euid } => euid,
-        Identity::Rootful => return Ok(PublishPrivilege::Rootful),
-        Identity::Unreadable => return Err(fail("process status is unreadable")),
-    };
-    let exe =
-        std::env::current_exe().map_err(|_| fail("the cli executable path cannot be resolved"))?;
-    match classify_launcher_beside(&exe, euid) {
-        Ok(LauncherPresence::Absent) => Ok(PublishPrivilege::Rootless),
-        Ok(LauncherPresence::Trusted(_)) => Ok(PublishPrivilege::Rootful),
-        Ok(_) => Err(fail("privileged launcher is not a trusted executable")),
-        Err(_) => Err(fail("the cli executable path cannot be resolved")),
-    }
-}
-
-/// 本番の権限モデルの解決(非 Linux は network 系が未結線のため判定しない)。
-#[cfg(not(target_os = "linux"))]
-pub(super) fn resolve_publish_privilege() -> Result<PublishPrivilege, TraitError> {
-    Ok(PublishPrivilege::Unavailable)
-}
-
 /// 4 つのフラグを作成前に検証する。指定が無ければ `Ok(())`、不正は `InvalidArgument`、
 /// 正しくても指定があれば `Unimplemented`(D3)。`resolve_privilege` は `-p` がユーザー定義名と組のときだけ呼ぶ。
 #[cfg(test)]
 pub(super) fn validate_network_options(
     args: &CreateNetworkArgs,
-    resolve_privilege: impl FnOnce() -> Result<PublishPrivilege, TraitError>,
+    resolve_privilege: impl FnOnce() -> Result<InstallPrivilege, TraitError>,
 ) -> Result<(), TraitError> {
     check_network_options(args, resolve_privilege)?;
     reject_unwired_network(args, cfg!(target_os = "linux"))
@@ -129,7 +82,7 @@ pub(super) fn validate_network_options(
 ///    解決の失敗は `FAILED_PRECONDITION`。
 pub(super) fn check_network_options(
     args: &CreateNetworkArgs,
-    resolve_privilege: impl FnOnce() -> Result<PublishPrivilege, TraitError>,
+    resolve_privilege: impl FnOnce() -> Result<InstallPrivilege, TraitError>,
 ) -> Result<Option<NetworkName>, TraitError> {
     let choice = args
         .network
@@ -172,14 +125,14 @@ pub(super) fn check_network_options(
             ));
         }
         match resolve_privilege()? {
-            PublishPrivilege::Rootless => {}
-            PublishPrivilege::Rootful => {
+            InstallPrivilege::Rootless => {}
+            InstallPrivilege::Rootful => {
                 return Err(TraitError::new(
                     ErrorCode::Unimplemented,
                     PUBLISH_ROOTFUL_MESSAGE,
                 ));
             }
-            PublishPrivilege::Unavailable => {
+            InstallPrivilege::Unavailable => {
                 return Err(TraitError::new(
                     ErrorCode::Unimplemented,
                     PUBLISH_UNAVAILABLE_MESSAGE,
@@ -337,7 +290,7 @@ mod tests {
     /// 権限モデルの解決を差し替えて判定し、解決が呼ばれた回数も返す。
     fn run(
         args: &CreateNetworkArgs,
-        p: Result<PublishPrivilege, TraitError>,
+        p: Result<InstallPrivilege, TraitError>,
     ) -> (Option<ErrorCode>, usize) {
         let calls = std::cell::Cell::new(0);
         let r = validate_network_options(args, || {
@@ -347,8 +300,8 @@ mod tests {
         (r.err().map(|e| e.code()), calls.get())
     }
 
-    fn rootless() -> Result<PublishPrivilege, TraitError> {
-        Ok(PublishPrivilege::Rootless)
+    fn rootless() -> Result<InstallPrivilege, TraitError> {
+        Ok(InstallPrivilege::Rootless)
     }
 
     fn code(args: &CreateNetworkArgs) -> Option<ErrorCode> {
@@ -471,7 +424,7 @@ mod tests {
     #[test]
     fn net9_publish_rootful_is_unimplemented() {
         let e = validate_network_options(&ap(Some("web"), &["8080:80"]), || {
-            Ok(PublishPrivilege::Rootful)
+            Ok(InstallPrivilege::Rootful)
         })
         .expect_err("rootful");
         assert_eq!(e.code(), ErrorCode::Unimplemented);
@@ -480,7 +433,7 @@ mod tests {
             "port publishing on rootful installations is not supported yet"
         );
         let e = validate_network_options(&ap(Some("web"), &["8080:80"]), || {
-            Ok(PublishPrivilege::Unavailable)
+            Ok(InstallPrivilege::Unavailable)
         })
         .expect_err("unavailable");
         assert_eq!(e.code(), ErrorCode::Unimplemented);
@@ -490,7 +443,7 @@ mod tests {
     #[test]
     fn net9_publish_without_user_defined_network_is_invalid() {
         for n in [None, Some("none"), Some("host"), Some("container:x")] {
-            for p in [rootless(), Ok(PublishPrivilege::Rootful)] {
+            for p in [rootless(), Ok(InstallPrivilege::Rootful)] {
                 assert_eq!(run(&ap(n, &["8080:80"]), p), (INV, 0), "{n:?}");
             }
         }

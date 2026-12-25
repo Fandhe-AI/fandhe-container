@@ -4,7 +4,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +32,41 @@ fn stat(path: &Path) -> (u32, u32) {
 fn assert_err<T: std::fmt::Debug>(r: Result<T, TraitError>, code: &str, message: &str) {
     let e = r.unwrap_err();
     assert_eq!((e.code().as_str(), e.message()), (code, message));
+}
+
+/// REPAIR-4: 中身を消し損ねた remove は同じ木を再試行せず、残骸の片付けは次の remove の 1 件だけ記録する（CRI-7・#5927）。
+#[test]
+fn cri7_repair4_5927_failed_remove_is_not_retried_in_the_same_call() {
+    let guard = scratch_root::ScratchDir::new("fandhe-vol-retry", Duration::from_secs(10));
+    let base = fs::canonicalize(guard.path()).expect("canonicalize");
+    let root = VolumeRoot::from_path(&base.join("volumes")).expect("root");
+    let recorder = Arc::new(OpRecorder::new());
+    let state = StateRoot::from_override(base.join("state")).expect("state root");
+    let state = FileStateStore::open(state).expect("state store");
+    let store = FileVolumeStore::open(&root, &state, Arc::clone(&recorder)).expect("open");
+    let db = VolumeName::new("db").expect("name");
+    let remove = || store.remove(&VolumeRemoveRequest::new(db.clone()));
+    // (成功, 失敗)。記録が無ければ 0 件。
+    let sweeps = || {
+        recorder
+            .snapshot_op(&OpName::new("volume_trash_sweep").expect("op name"))
+            .map_or((0, 0), |s| (s.success(), s.failure()))
+    };
+    store
+        .create(&VolumeCreateRequest::new(db.clone()))
+        .expect("create");
+    // 削除の深さの上限（256）を超える木は消し切れない。
+    let data = store.data_path(&db).expect("data path");
+    fs::create_dir_all(data.join("d/".repeat(300))).expect("mkdir");
+    assert_err(
+        remove(),
+        "INTERNAL",
+        "volume was removed but its data could not be deleted",
+    );
+    assert!(base.join("volumes/@trash-0").is_dir());
+    assert_eq!(sweeps(), (0, 0));
+    assert_err(remove(), "NOT_FOUND", "volume not found");
+    assert_eq!(sweeps(), (0, 1));
 }
 
 /// 作ったボリュームは別に開いたストアからも見え、実体は実行した利用者の所有になる。二重の作成と無い名前は断る。
@@ -126,4 +161,38 @@ fn cri7_sec5_4950_created_volume_is_visible_to_another_store() {
             ("volume_trash_sweep", 0, 0),
         ]
     );
+}
+
+/// SEC-4: 作成の残骸 `@new` が symlink なら断り、リンクと、その先の空のディレクトリに触れない（CRI-7・#5920）。
+#[test]
+fn cri7_sec4_5920_create_refuses_a_symlinked_staging_directory() {
+    let guard = scratch_root::ScratchDir::new("fandhe-vol-staging", Duration::from_secs(10));
+    let base = fs::canonicalize(guard.path()).expect("canonicalize");
+    let root = VolumeRoot::from_path(&base.join("volumes")).expect("root");
+    let state = StateRoot::from_override(base.join("state")).expect("state root");
+    let state = FileStateStore::open(state).expect("state store");
+    let store = FileVolumeStore::open(&root, &state, Arc::default()).expect("open");
+    let create = || {
+        let name = VolumeName::new("db").expect("name");
+        store.create(&VolumeCreateRequest::new(name)).map(|_| ())
+    };
+    let (outside, staging) = (base.join("outside"), base.join("volumes/@new"));
+    for dir in ["_attachments", "_data"] {
+        fs::create_dir_all(outside.join(dir)).expect("mkdir");
+    }
+    symlink(&outside, &staging).expect("symlink");
+    assert_err(
+        create(),
+        "INTERNAL",
+        "failed to clear the unfinished volume directory @new; remove it manually",
+    );
+    for dir in ["_attachments", "_data"] {
+        assert!(outside.join(dir).is_dir(), "{dir}");
+    }
+    assert_eq!(fs::read_link(&staging).expect("read link"), outside);
+    assert!(!base.join("volumes/db").exists());
+
+    fs::remove_file(&staging).expect("unlink @new");
+    create().expect("create after @new is gone");
+    assert!(base.join("volumes/db/_data").is_dir());
 }

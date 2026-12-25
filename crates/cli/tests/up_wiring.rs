@@ -1274,6 +1274,109 @@ fn cri7_err1_5921_volume_rm_refuses_attached_and_missing_volumes() {
     assert_eq!(std::fs::read(&kept).expect("kept"), b"user data");
 }
 
+/// SUP-14・SEC-5・REPAIR-1・#5934: CLI の隣の特権ランチャーから決まる拒否は、`volume rm`・`up`・`create -p`・
+/// `network create` でそろう。信頼できないランチャーは rootless へ落とさず `FAILED_PRECONDITION`（5）、信頼できる
+/// ランチャーは rootful として、未対応の操作だけを `UNIMPLEMENTED`（8）で断る。拒否した操作は何も作らない。
+#[cfg(target_os = "linux")]
+#[test]
+fn sup14_sec5_5934_launcher_beside_cli_decides_every_refusal() {
+    let d = Dirs::rootless("launcher");
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[volumes.db]\n[services.web]\nimage = \"{image}\"\ncommand = [\"/bin/true\"]\nvolumes = [\"db:/data\"]\n"
+    ));
+    let launcher = LauncherFile(d.cli.with_file_name("fandhe-container-launcher"));
+    std::fs::write(&launcher.0, "#!/bin/sh\nexit 1\n").expect("launcher");
+    let run = |args: &[&str]| {
+        let out = output_bounded(
+            Command::new(&d.cli)
+                .arg("--root")
+                .arg(&d.state)
+                .args(args)
+                .env("XDG_DATA_HOME", d.base.join("data")),
+        );
+        assert!(out.stdout.is_empty(), "{args:?}");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let publish = [
+        "create",
+        "--bundle",
+        "/nonexistent-bundle",
+        "--network",
+        "web",
+        "-p",
+        "8080:80",
+        "c1",
+    ];
+    let create_line = |code: &str, message: &str| {
+        code_line(code, message).replace(
+            "\"event\":\"cli_error\",",
+            "\"event\":\"oci_runtime_error\",\"op\":\"create\",",
+        )
+    };
+    let refused = |mode: u32, exit: i32, code: &str, [volume, up, create]: [&str; 3]| {
+        std::fs::set_permissions(&launcher.0, std::fs::Permissions::from_mode(mode))
+            .expect("chmod");
+        assert_eq!(
+            run(&["volume", "rm", "shop.db"]),
+            (Some(exit), code_line(code, volume)),
+            "{mode:o}"
+        );
+        assert_eq!(
+            d.up(&toml, &["--project-name", "shop"]),
+            (exit, String::new(), code_line(code, up)),
+            "{mode:o}"
+        );
+        assert_eq!(
+            run(&publish),
+            (Some(exit), create_line(code, create)),
+            "{mode:o}"
+        );
+        d.assert_no_side_effects();
+        assert!(!d.base.join("data").exists(), "{mode:o}");
+    };
+
+    // group が書けるランチャーは信頼しない。
+    let untrusted = "privileged launcher is not a trusted executable";
+    let untrusted_up = format!("{untrusted} (volumes)");
+    refused(
+        0o775,
+        5,
+        "FAILED_PRECONDITION",
+        [untrusted, &untrusted_up, untrusted],
+    );
+    assert_eq!(
+        run(&["network", "create", "web"]),
+        (Some(5), code_line("FAILED_PRECONDITION", untrusted))
+    );
+    d.assert_no_side_effects();
+
+    refused(
+        0o755,
+        8,
+        "UNIMPLEMENTED",
+        [
+            "named volumes on rootful installations are not supported yet",
+            "named volumes on rootful installations are not supported yet (volumes)",
+            "port publishing on rootful installations is not supported yet",
+        ],
+    );
+}
+
+/// 置いた偽のランチャーを、失敗しても消す（`Dirs` が CLI のディレクトリを消せるように、先に落とす）。
+#[cfg(target_os = "linux")]
+struct LauncherFile(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for LauncherFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// 試験用の named volume の管理ルート（`XDG_DATA_HOME` の下）。
 #[cfg(target_os = "linux")]
 fn volume_root(d: &Dirs) -> PathBuf {
@@ -1522,6 +1625,34 @@ fn stack8_sec1_4950_volume_root_inside_the_state_root_is_rejected() {
         )
     );
     d.assert_no_side_effects();
+}
+
+/// STACK-8・CRI-7・ERR-1・#5930: named volume を使う定義では、UTF-8 でない `--root` を副作用の前に断り、文言が状態ルートを
+/// 指す。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_cri7_err1_5930_non_utf8_state_root_is_named() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut d = Dirs::rootless("volumes-non-utf8-state");
+    d.state = d.base.join(std::ffi::OsStr::from_bytes(b"state\xff"));
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/bin/true\"]\nvolumes = [\"db:/data\"]\n[volumes.db]\n"
+    ));
+    let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    assert_eq!(
+        (code, stdout, stderr),
+        (
+            5,
+            String::new(),
+            code_line(
+                "FAILED_PRECONDITION",
+                "the state root path is not valid UTF-8 (volumes): web"
+            )
+        )
+    );
+    d.assert_no_side_effects();
+    assert!(!d.base.join("data").exists());
 }
 
 /// STACK-8・NET-6・ERR-1・#5908: 実バイナリの `down` が、参照される定義を消して表に出す。2 回目は `absent`。使用中かを

@@ -2657,7 +2657,7 @@ mod tests {
                     (r.dev(), r.path()),
                     (identity.dev.as_str(), identity.path.as_str())
                 );
-                assert!(!r.has_hard_linked_files(), "{path:?}");
+                assert!(!r.has_hard_linked_files(None), "{path:?}");
                 assert!(!r.is_containment_only(), "{path:?}");
                 path
             })
@@ -6016,11 +6016,11 @@ mod tests {
         assert_eq!(roots.len(), 2);
         assert_eq!(roots[0].dev(), "8:1");
         assert!(
-            !roots[0].has_hard_linked_files(),
+            !roots[0].has_hard_linked_files(None),
             "other FS link must not count"
         );
         assert_eq!(roots[1].dev(), "8:2");
-        assert!(roots[1].has_hard_linked_files());
+        assert!(roots[1].has_hard_linked_files(None));
         // 同じ FS（同じ dev）の子マウントは枝刈りしない（リンクは状態ルート側でも見つかる）。
         let same = vec![(
             FsIdentity {
@@ -6031,7 +6031,7 @@ mod tests {
             31,
         )];
         let roots = build_protected_roots(&state_id, &state_s, &same, &|_, _| true);
-        assert!(roots[0].has_hard_linked_files());
+        assert!(roots[0].has_hard_linked_files(None));
     }
 
     /// SEC-1（#1915）: 同じマウントポイントに複数のマウントが重なる子は走査で確定できないため「リンクあり」に固定する。
@@ -6064,8 +6064,8 @@ mod tests {
             &[child("8:2"), child("8:3")],
             &|_, _| true,
         );
-        assert!(roots[1].has_hard_linked_files());
-        assert!(roots[2].has_hard_linked_files());
+        assert!(roots[1].has_hard_linked_files(None));
+        assert!(roots[2].has_hard_linked_files(None));
     }
 
     /// SEC-1・CORE-2（#2823）: 祖先の overmount で隠れた子は走査せず「リンクあり」に固定し、他の走査の枝刈りから外す。
@@ -6095,7 +6095,7 @@ mod tests {
             ProtectedFsRoot::new("C".to_owned(), "/".to_owned(), true)
         );
         #[cfg(target_os = "linux")]
-        assert!(roots[1].has_hard_linked_files());
+        assert!(roots[1].has_hard_linked_files(None));
         // Y は自分の point を走査根にする。
         assert_eq!(
             roots[2],
@@ -6138,9 +6138,9 @@ mod tests {
             )]
         };
         let roots = build_protected_roots(&state_id, "/state", &child(mnt), &child_is_visible);
-        assert!(!roots[1].has_hard_linked_files());
+        assert!(!roots[1].has_hard_linked_files(None));
         let roots = build_protected_roots(&state_id, "/state", &child(mnt + 1), &child_is_visible);
-        assert!(roots[1].has_hard_linked_files());
+        assert!(roots[1].has_hard_linked_files(None));
     }
 
     /// SEC-1・CORE-2（#2823）の実マウント結合試験（実機前提・`--ignored`）。非特権 user / mount namespace
@@ -6241,7 +6241,7 @@ mod tests {
         let roots = build_protected_roots(&state_id, &base_s, &children, &child_is_visible);
         let idx = children.iter().position(|c| c.2 == hidden.2).expect("pos") + 1;
         assert!(
-            roots[idx].has_hard_linked_files(),
+            roots[idx].has_hard_linked_files(None),
             "hidden child must be fixed to linked"
         );
         // 覆っている x は見えていて、走査してもリンクは無い。
@@ -6250,7 +6250,7 @@ mod tests {
             .position(|c| c.1.ends_with("/x"))
             .expect("x")
             + 1;
-        assert!(!roots[xi].has_hard_linked_files());
+        assert!(!roots[xi].has_hard_linked_files(None));
         println!("ok: sec1_2823_overmount");
 
         fn children_id(children: &[(FsIdentity, String, u64)], p: &str) -> u64 {

@@ -29,7 +29,7 @@ use fandhe_container_stack::cli::up::{
 use fandhe_container_stack::schema::{Service, Volume};
 use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
 
-use super::super::create_network::PublishPrivilege;
+use super::super::install_privilege::InstallPrivilege;
 use super::bundle::{bounded_io, config_json};
 use super::prepare::Prepared;
 use super::run::{PREPARE_TIMEOUT, display_name, name_pair};
@@ -45,16 +45,19 @@ pub(super) struct VolumeBind {
     pub(super) read_only: bool,
 }
 
+/// [`utf8`] の `subject`: ボリュームの管理ルート。
+const VOLUME_ROOT: &str = "volume root";
+
 fn from_trait(e: &TraitError) -> CliError {
     CliError::new(e.code(), format!("{} (volumes)", e.message()))
 }
 
-/// ホストのパスを `config.json` に書ける文字列にする。
-fn utf8(path: &Path) -> Result<String, CliError> {
+/// ホストのパスを文字列にする。UTF-8 でなければ `FAILED_PRECONDITION` で、`message` は直す場所（`subject`）を指す。
+fn utf8(path: &Path, subject: &'static str) -> Result<String, CliError> {
     path.to_str().map(str::to_owned).ok_or_else(|| {
         CliError::new(
             ErrorCode::FailedPrecondition,
-            "the volume root path is not valid UTF-8 (volumes)",
+            format!("the {subject} path is not valid UTF-8 (volumes)"),
         )
     })
 }
@@ -90,12 +93,12 @@ pub(super) fn bind_all(
     plan: &VolumePlan,
     prepared: &mut BTreeMap<String, Prepared>,
     state_root: &Path,
-    privilege: impl FnOnce() -> Result<PublishPrivilege, TraitError>,
+    privilege: impl FnOnce() -> Result<InstallPrivilege, TraitError>,
 ) -> Result<Option<VolumeRoot>, CliError> {
     if plan.required().next().is_none() {
         return Ok(None);
     }
-    if privilege().map_err(|e| from_trait(&e))? != PublishPrivilege::Rootless {
+    if privilege().map_err(|e| from_trait(&e))? != InstallPrivilege::Rootless {
         return Err(CliError::new(
             ErrorCode::Unimplemented,
             "named volumes on rootful installations are not supported yet (volumes)",
@@ -121,7 +124,10 @@ fn bind_service(
     for m in plan.mounts_for(service) {
         let volume = VolumeName::new(m.volume()).map_err(|e| from_trait(&e))?;
         p.volumes.push(VolumeBind {
-            source: utf8(&root.path().join(volume.as_str()).join("_data"))?,
+            source: utf8(
+                &root.path().join(volume.as_str()).join("_data"),
+                VOLUME_ROOT,
+            )?,
             volume,
             destination: GuestPath::new(m.destination()).map_err(|e| from_trait(&e))?,
             read_only: m.read_only(),
@@ -153,7 +159,7 @@ fn check_binds(p: &Prepared, state_root: &Path) -> Result<(), CliError> {
             "the volume mounts were rejected by config validation (volumes)",
         )
     })?;
-    let state_root = utf8(state_root)?;
+    let state_root = utf8(state_root, "state root")?;
     let rejected =
         |e: BindMountError| CliError::new(e.code(), format!("{} (volumes)", e.message()));
     let set = BindMountSet::from_mounts(config.mounts()).map_err(rejected)?;
@@ -230,7 +236,7 @@ fn attach(
         ))
         .map_err(|e| from_trait(&e))?;
     let source = store.data_path(&bind.volume).map_err(|e| from_trait(&e))?;
-    bind.source = utf8(&source)?;
+    bind.source = utf8(&source, VOLUME_ROOT)?;
     Ok(())
 }
 
@@ -278,7 +284,7 @@ mod tests {
             let mut asked = false;
             let result = bind_all(&plan, &mut BTreeMap::new(), Path::new("/state"), || {
                 asked = true;
-                Ok(PublishPrivilege::Rootful)
+                Ok(InstallPrivilege::Rootful)
             });
             let result = result.map(|root| root.is_some());
             (
@@ -405,6 +411,38 @@ mod tests {
         ] {
             let result = bind(entries, root);
             assert_eq!(result, Err(ErrorCode::InvalidArgument), "{entries} {root}");
+        }
+    }
+
+    /// STACK-8・CRI-7・ERR-1・#5930: UTF-8 でないパスの文言は、管理ルートと状態ルートのうち悪い方を指す。
+    #[test]
+    fn stack8_cri7_err1_5930_non_utf8_path_names_the_root_to_fix() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let bad = Path::new(OsStr::from_bytes(b"/bad\xff"));
+        let bind = |root: &Path, state_root: &Path| {
+            let root = VolumeRoot::from_path(root).expect("root");
+            let (plan, mut p) = web("\"db:/data\"");
+            let e = bind_service(&plan, "web", &mut p, &root, state_root).expect_err("rejected");
+            (e.code(), e.message().to_owned())
+        };
+        for (root, state_root, message) in [
+            (
+                bad,
+                Path::new("/state"),
+                "the volume root path is not valid UTF-8 (volumes)",
+            ),
+            (
+                Path::new("/volumes"),
+                bad,
+                "the state root path is not valid UTF-8 (volumes)",
+            ),
+        ] {
+            assert_eq!(
+                bind(root, state_root),
+                (ErrorCode::FailedPrecondition, message.to_owned())
+            );
         }
     }
 

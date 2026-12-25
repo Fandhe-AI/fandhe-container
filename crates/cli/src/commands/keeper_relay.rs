@@ -412,7 +412,7 @@ fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, Tra
     // `-p` の権限モデルは解決しない。どの解決でも下の判定で `UNIMPLEMENTED` になり、解決の `UNIMPLEMENTED` が
     // 起動オプションの形式の不正より先に出るのを避けるため。
     let named = super::create_network::check_network_options(&args.options.network, || {
-        Ok(super::create_network::PublishPrivilege::Rootless)
+        Ok(super::install_privilege::InstallPrivilege::Rootless)
     })?;
     // `-p` の形式は上で検査済み。`with_publish` は pasta の記録を要し、記録なしの文書では正しい `-p` も
     // 断られるため、`-p` を除いた指定で文書の形式だけを確かめる。

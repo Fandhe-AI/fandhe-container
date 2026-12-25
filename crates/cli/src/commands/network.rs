@@ -29,8 +29,9 @@ use fandhe_container_net::network_store::{
 
 use super::CliExit;
 use super::args::{GlobalArgs, NetworkArgs};
-use super::create_network::{MSG_NOT_FOUND, PublishPrivilege, resolve_publish_privilege};
+use super::create_network::MSG_NOT_FOUND;
 use super::create_start::{OP_LOG_ENV, export_ops, open_store};
+use super::install_privilege::{InstallPrivilege, resolve_install_privilege};
 use super::list_logs::{record_op, store_open_failure};
 use super::net_recorder::CliNetRecorder;
 use super::network_refs;
@@ -71,7 +72,7 @@ pub(super) fn run_network(
     args: &NetworkArgs,
     stdout: &mut dyn Write,
 ) -> CliExit {
-    run_network_with(global, args, stdout, resolve_publish_privilege)
+    run_network_with(global, args, stdout, resolve_install_privilege)
 }
 
 /// 権限モデルの解決を差し替えられる本体（試験用。`create` のときだけ呼ぶ）。
@@ -79,7 +80,7 @@ pub(super) fn run_network_with(
     global: &GlobalArgs,
     args: &NetworkArgs,
     stdout: &mut dyn Write,
-    resolve_privilege: impl FnOnce() -> Result<PublishPrivilege, TraitError>,
+    resolve_privilege: impl FnOnce() -> Result<InstallPrivilege, TraitError>,
 ) -> CliExit {
     let op_name = match args {
         NetworkArgs::Create(_) => "network_create",
@@ -114,7 +115,7 @@ fn run_network_recorded(
     global: &GlobalArgs,
     args: &NetworkArgs,
     stdout: &mut dyn Write,
-    resolve_privilege: impl FnOnce() -> Result<PublishPrivilege, TraitError>,
+    resolve_privilege: impl FnOnce() -> Result<InstallPrivilege, TraitError>,
     recorder: &Arc<OpRecorder>,
 ) -> CliExit {
     run_network_recorded_with_timeout(
@@ -149,7 +150,7 @@ fn run_network_recorded_with_timeout(
     global: &GlobalArgs,
     args: &NetworkArgs,
     stdout: &mut dyn Write,
-    resolve_privilege: impl FnOnce() -> Result<PublishPrivilege, TraitError>,
+    resolve_privilege: impl FnOnce() -> Result<InstallPrivilege, TraitError>,
     recorder: &Arc<OpRecorder>,
     lock_timeout: Duration,
 ) -> CliExit {
@@ -163,9 +164,9 @@ fn run_network_recorded_with_timeout(
                 return unsupported_os();
             }
             let rootful = match resolve_privilege() {
-                Ok(PublishPrivilege::Rootless) => false,
-                Ok(PublishPrivilege::Rootful) => true,
-                Ok(PublishPrivilege::Unavailable) => return unsupported_os(),
+                Ok(InstallPrivilege::Rootless) => false,
+                Ok(InstallPrivilege::Rootful) => true,
+                Ok(InstallPrivilege::Unavailable) => return unsupported_os(),
                 Err(e) => return CliExit::Error(CliError::new(e.code(), e.message())),
             };
             let (_, store) = match open_net_store(global, Op::Create, recorder, lock_timeout) {
@@ -536,8 +537,8 @@ mod tests {
             }
         }
 
-        fn rootless() -> Result<PublishPrivilege, TraitError> {
-            Ok(PublishPrivilege::Rootless)
+        fn rootless() -> Result<InstallPrivilege, TraitError> {
+            Ok(InstallPrivilege::Rootless)
         }
 
         fn run(g: &GlobalArgs, a: NetworkArgs) -> (CliExit, String) {
@@ -1040,7 +1041,7 @@ mod tests {
             let create = |n: &str| {
                 let mut out = Vec::new();
                 let a = NetworkArgs::Create(n.into());
-                let exit = run_network_with(&g, &a, &mut out, || Ok(PublishPrivilege::Rootful));
+                let exit = run_network_with(&g, &a, &mut out, || Ok(InstallPrivilege::Rootful));
                 assert!(out.is_empty());
                 exit
             };
@@ -1069,7 +1070,7 @@ mod tests {
             let g = base.global();
             let mut out = Vec::new();
             let a = NetworkArgs::Create("n1".into());
-            let exit = run_network_with(&g, &a, &mut out, || Ok(PublishPrivilege::Unavailable));
+            let exit = run_network_with(&g, &a, &mut out, || Ok(InstallPrivilege::Unavailable));
             assert_eq!(stderr_of(&exit), json("UNIMPLEMENTED", MSG_UNSUPPORTED_OS));
             assert_eq!(exit.exit_code(), 8);
             let exit = run_network_with(&g, &a, &mut out, || {

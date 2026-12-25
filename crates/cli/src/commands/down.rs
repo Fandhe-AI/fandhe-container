@@ -52,10 +52,10 @@ mod linux {
     use fandhe_container_stack::schema::{ComposeToml, Service};
 
     use super::super::args::parse_stop_timeout;
-    use super::super::create_network::resolve_publish_privilege;
     use super::super::create_start::{OP_LOG_ENV, export_ops};
     use super::super::image_refs::STOP_TIMEOUT_ANNOTATION;
     use super::super::image_unpack::UNPACK_DEADLINE;
+    use super::super::install_privilege::resolve_install_privilege;
     use super::super::stop_delete::DEFAULT_STOP_GRACE;
     use super::super::up::bundle::{EnvDirGuard, ProjectLock, bounded_io, rootfs_residue};
     use super::super::up::launcher::{ChildFailure, run_cli_child};
@@ -324,7 +324,7 @@ mod linux {
         if !targets.is_empty() {
             table.push_str("\nNETWORK\tRESULT\n");
         }
-        let networks = ProductionNetworkProvisioner::new(global, resolve_publish_privilege);
+        let networks = ProductionNetworkProvisioner::new(global, resolve_install_privilege);
         for (name, result) in networks.remove_all(&targets) {
             match result {
                 Ok(result) => table.push_str(&format!("{}\t{result}\n", display_name(&name))),
@@ -515,7 +515,7 @@ mod linux {
         };
 
         use super::super::super::args::NetworkArgs;
-        use super::super::super::create_network::PublishPrivilege;
+        use super::super::super::install_privilege::InstallPrivilege;
         use super::super::super::network::run_network_with;
         use super::*;
 
@@ -644,16 +644,16 @@ mod linux {
             }
 
             /// `network <args>` を実行し、stdout を返す（`create` は `privilege` の種類の定義を作る）。
-            fn network(&self, args: NetworkArgs, privilege: PublishPrivilege) -> String {
+            fn network(&self, args: NetworkArgs, privilege: InstallPrivilege) -> String {
                 let mut out = Vec::new();
                 let exit = match privilege {
-                    PublishPrivilege::Rootful => {
+                    InstallPrivilege::Rootful => {
                         run_network_with(&self.global(), &args, &mut out, || {
-                            Ok(PublishPrivilege::Rootful)
+                            Ok(InstallPrivilege::Rootful)
                         })
                     }
                     _ => run_network_with(&self.global(), &args, &mut out, || {
-                        Ok(PublishPrivilege::Rootless)
+                        Ok(InstallPrivilege::Rootless)
                     }),
                 };
                 assert_eq!(exit.exit_code(), 0);
@@ -1140,9 +1140,9 @@ mod linux {
         fn stack8_net6_5908_networks_are_removed_unless_external_or_in_use() {
             let mut f = Fixture::new("nets", "", LONG);
             for name in ["app", "shared", "ext", "unused", "undefined"] {
-                f.network(NetworkArgs::Create(name.into()), PublishPrivilege::Rootless);
+                f.network(NetworkArgs::Create(name.into()), InstallPrivilege::Rootless);
             }
-            f.network(NetworkArgs::Create("lb".into()), PublishPrivilege::Rootful);
+            f.network(NetworkArgs::Create("lb".into()), InstallPrivilege::Rootful);
             f.other_project(Some("shared"));
             f.record("web", Recorded::Running, None);
             let stack = parse_compose_toml(NETWORKS).expect("toml");
@@ -1155,7 +1155,7 @@ mod linux {
                 )
             );
             assert_eq!(
-                f.network(NetworkArgs::Ls, PublishPrivilege::Rootless),
+                f.network(NetworkArgs::Ls, InstallPrivilege::Rootless),
                 "NAME\tMODE\tSUBNET\next\tpasta\t-\nlb\tbridge\t10.89.0.0/24\nshared\tpasta\t-\n\
                  undefined\tpasta\t-\nunused\tpasta\t-\n"
             );
@@ -1195,7 +1195,7 @@ mod linux {
             ] {
                 let mut f = Fixture::new(tag, behavior, LONG);
                 for name in ["app", "back"] {
-                    f.network(NetworkArgs::Create(name.into()), PublishPrivilege::Rootless);
+                    f.network(NetworkArgs::Create(name.into()), InstallPrivilege::Rootless);
                 }
                 f.record("web", Recorded::Running, None);
                 let networks = f.stopper.state_root.join("@networks");
@@ -1217,7 +1217,7 @@ mod linux {
             let mut f = Fixture::new("netext", "", LONG);
             f.network(
                 NetworkArgs::Create("ext".into()),
-                PublishPrivilege::Rootless,
+                InstallPrivilege::Rootless,
             );
             let definition = f.stopper.state_root.join("@networks/ext/definition");
             std::fs::write(&definition, "garbage").expect("corrupt");

@@ -153,7 +153,7 @@ pub enum Command {
     /// STACK-8・TASK-155・#4638。`up` module。Linux の rootless のみ。`ps`・プロジェクト単位の `logs` は未結線）。
     Up,
     /// プロジェクト定義の全サービスを依存の逆順に止め、コンテナを削除する（`down --file <toml>`。STACK-8・SUP-9・#5901・
-    /// #5908。`down` module。記録・ログ・rootfs も消え、戻せない。ネットワークは削除しない）。
+    /// #5908。`down` module。記録・ログ・rootfs も消え、戻せない。ネットワークは、使用中と external を残して削除する）。
     Down,
     /// OS 固有設定のセットアップ（TASK-80.1・CLI-2。日常操作ではない）。
     Setup,

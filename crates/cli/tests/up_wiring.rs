@@ -997,6 +997,72 @@ fn stack8_oci7_5911_down_fails_while_a_rootfs_remains() {
     );
 }
 
+/// STACK-8・NET-6・ERR-1・#5908: 実バイナリの `down` が、参照される定義を消して表に出す。2 回目は `absent`。使用中かを
+/// 確かめられない（起動オプションの文書が欠けた記録がある）ときは定義を残して 5 で終わり、その記録を消せば成功する。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_net6_5908_down_removes_networks() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        Annotations, ContainerId, ContainerStatus, CreateStateRequest, StateStore as _,
+    };
+    use fandhe_container_supervisor::container_options::store::GENERATION_ANNOTATION;
+    let d = Dirs::new("down-net");
+    let cli = |args: &[&str]| {
+        let out = output_bounded(
+            Command::new(env!("CARGO_BIN_EXE_fandhe-container"))
+                .arg("--root")
+                .arg(&d.state)
+                .args(args),
+        );
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    cli(&["network", "create", "app"]);
+    cli(&["network", "create", "keep"]);
+    let toml = d.write_toml(
+        "[networks.app]\n[networks.keep]\nexternal = true\n\
+         [services.web]\nimage = \"i\"\nnetworks = [\"app\", \"keep\"]\n",
+    );
+
+    let id = ContainerId::new("other.api").expect("id");
+    let entry = (GENERATION_ANNOTATION.to_owned(), "g1".to_owned());
+    let store = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("store");
+    let req = CreateStateRequest::new(ContainerStatus::created(id, None), d.base.join("bundle"))
+        .expect("request")
+        .with_annotations(Annotations::new([entry]).expect("annotations"));
+    store.create(&req).expect("record");
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!((code, stdout.as_str()), (Some(5), ""), "{stderr}");
+    assert_eq!(
+        stderr.lines().last(),
+        Some(
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"stopped 1 service(s); failed to remove 1 network(s): app\"}"
+        )
+    );
+    assert!(cli(&["network", "ls"]).contains("app\tpasta\t"));
+
+    cli(&["delete", "other.api"]);
+    for result in ["removed", "absent"] {
+        let (code, stdout, stderr) = d.down(&toml);
+        assert_eq!(
+            (code, stdout),
+            (
+                Some(0),
+                format!(
+                    "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tabsent\n\nNETWORK\tRESULT\napp\t{result}\nkeep\texternal\n"
+                )
+            ),
+            "{stderr}"
+        );
+    }
+    assert_eq!(
+        cli(&["network", "ls"]),
+        "NAME\tMODE\tSUBNET\nkeep\tpasta\t-\n"
+    );
+}
+
 /// STACK-8・SEC-1・ERR-1: 中断された `up` が残した `env/` は、そのコンテナの `delete` が消す。同じプロジェクトの `up` が
 /// ロックを持つ間は消さず、delete は成功のまま警告を 1 行出す。
 #[cfg(target_os = "linux")]

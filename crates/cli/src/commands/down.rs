@@ -1,4 +1,5 @@
-//! `down`: プロジェクト定義の全サービスを依存の逆順に止め、コンテナを削除する（STACK-8・SUP-9・CLI-1・#5901・#5908）。
+//! `down`: プロジェクト定義の全サービスを依存の逆順に止め、コンテナとネットワークを削除する
+//! （STACK-8・SUP-9・CLI-1・NET-6・#5901・#5908）。
 //!
 //! `commands::run` が `down --file <toml> [--project-name <n>]` を解析して [`run_down`] を呼ぶ。止める順と部分失敗の
 //! 扱いは stack の `down`（`fandhe_container_stack::cli::down`）、1 件の停止と削除は CLI 自身の `stop <id>`・
@@ -7,7 +8,7 @@
 //! - `stop` に `--signal`・`--timeout` を渡さない。create の記録（サービスごとの `stop_signal`・`stop_timeout`）が効く
 //! - 対象は定義の全サービス。ID は `up` と同じ導出（`<project>.<service>`）で、ほかのプロジェクトには触れない
 //! - 削除は戻せない。止まったコンテナの記録・ログ・rootfs（コンテナ内の書き込み）が消える。止める手前で終わる指定は無い
-//! - 未実装: ネットワークの削除（#5908。`docs/design/stack-down-wiring.md`）
+//! - ネットワークは、サービスが参照する `external` でない定義だけを最後に消す。使用中なら残して成功
 //! - Linux のみ。非 Linux は `UNIMPLEMENTED`
 
 use std::io::Write;
@@ -42,15 +43,17 @@ mod linux {
     };
     use fandhe_container_stack::cli::up::{ProjectName, ServiceContainerId};
     use fandhe_container_stack::depends_on::{DependsOnError, plan_startup};
-    use fandhe_container_stack::schema::Service;
+    use fandhe_container_stack::schema::{ComposeToml, Service};
 
     use super::super::args::parse_stop_timeout;
+    use super::super::create_network::resolve_publish_privilege;
     use super::super::image_refs::STOP_TIMEOUT_ANNOTATION;
     use super::super::image_unpack::UNPACK_DEADLINE;
     use super::super::stop_delete::DEFAULT_STOP_GRACE;
     use super::super::up::bundle::{EnvDirGuard, ProjectLock, bounded_io, rootfs_residue};
     use super::super::up::launcher::{ChildFailure, run_cli_child};
     use super::super::up::observe::read_record;
+    use super::super::up::provision::ProductionNetworkProvisioner;
     use super::super::up::run::{
         LoadedProject, PREPARE_TIMEOUT, check_service_count, child_globals, display_name, err,
         join_names, load_project, open_state, plan_failure_message, write_success,
@@ -207,7 +210,7 @@ mod linux {
         err(ErrorCode::InvalidArgument, plan_failure_message(e))
     }
 
-    /// 全サービスを止めた後、止まったものを同じ順に 1 件ずつ削除する。戻り値は成功時の stdout。
+    /// 全サービスを止めた後、止まったものを同じ順に 1 件ずつ削除し、最後にネットワークを消す。戻り値は成功時の stdout。
     ///
     /// - 前提: プロジェクトの lock を保持している（`up` が `env/` を使っていない）
     /// - 途中で止まった `up` の `env/`（資格情報を含みうる）は、停止の成否によらず最初に消す。子の `delete` は lock を
@@ -215,15 +218,16 @@ mod linux {
     /// - どこで失敗しても残りを続ける。止められなかったサービスのコンテナは消さない（動いているかもしれない）
     /// - 削除を全件の停止の後に置くので、依存先を止め終える前に記録が欠けることはない
     fn tear_down(
-        services: &BTreeMap<String, Service>,
+        toml: &ComposeToml,
+        global: &GlobalArgs,
         stopper: &mut ProductionServiceStopper,
     ) -> Result<String, CliExit> {
-        for name in services.keys() {
+        for name in toml.services.keys() {
             if let Ok(id) = ServiceContainerId::derive(&stopper.project, name) {
                 EnvDirGuard::new(&stopper.state_root, id.as_str()).remove();
             }
         }
-        let result = down(services, stopper);
+        let result = down(&toml.services, stopper);
         let (stopped, stop_failure): (&[DownStepReport], _) = match &result {
             Ok(report) => (report.steps(), None),
             Err(f) => (f.stopped(), Some(f)),
@@ -244,20 +248,52 @@ mod linux {
                 .map_or_else(|_| "-".to_owned(), |id| display_name(id.as_str()));
             table.push_str(&format!("{}\t{id}\t{result}\n", display_name(service)));
         }
-        if stop_failure.is_none() && unremoved.is_empty() {
+        let mut kept_networks = Vec::new();
+        let targets = network_targets(toml);
+        if !targets.is_empty() {
+            table.push_str("\nNETWORK\tRESULT\n");
+        }
+        let networks = ProductionNetworkProvisioner::new(global, resolve_publish_privilege);
+        for (name, result) in networks.remove_all(&targets) {
+            match result {
+                Ok(result) => table.push_str(&format!("{}\t{result}\n", display_name(&name))),
+                Err(code) => kept_networks.push((name, code)),
+            }
+        }
+        if stop_failure.is_none() && unremoved.is_empty() && kept_networks.is_empty() {
             return Ok(table);
         }
-        Err(failure_exit(stop_failure, stopped.len(), &unremoved))
+        Err(failure_exit(
+            stop_failure,
+            stopped.len(),
+            &unremoved,
+            &kept_networks,
+        ))
+    }
+
+    /// 後始末の対象のネットワーク（名前 → `external = true` か）。`[networks]` に定義があり、サービスが参照するもの。
+    ///
+    /// `up` の `plan_networks` は使わない。起動しない profile のサービスの不備でも失敗し、後始末が止まるため。
+    fn network_targets(toml: &ComposeToml) -> BTreeMap<String, bool> {
+        toml.services
+            .values()
+            .flat_map(|service| &service.networks)
+            .filter_map(|name| {
+                let def = toml.networks.get(name)?;
+                Some((name.clone(), def.external.unwrap_or(false)))
+            })
+            .collect()
     }
 
     /// 停止と削除の失敗を構造化エラー 1 件へ写す（ERR-1・ERR-2）。
     ///
-    /// - `code`: 停止 → 削除の順で先頭の失敗の `code`（子の終了コード由来）。未知の名前は `INTERNAL`
+    /// - `code`: 停止 → コンテナの削除 → ネットワークの削除の順で先頭の失敗の `code`。未知の名前は `INTERNAL`
     /// - `message`: 失敗したサービス名（無害化・件数を制限）と、止められた件数。失敗の無い段の句は出さない
     fn failure_exit(
         stop: Option<&DownFailure>,
         stopped: usize,
-        unremoved: &[(String, ErrorCode)],
+        containers: &[(String, ErrorCode)],
+        networks: &[(String, ErrorCode)],
     ) -> CliExit {
         let errors = stop.map_or(&[][..], DownFailure::errors);
         let code = match errors.first() {
@@ -266,7 +302,11 @@ mod linux {
                 ErrorCode::from_name(source.code()).unwrap_or(ErrorCode::Internal)
             }
             Some(_) => ErrorCode::Internal,
-            None => unremoved.first().map_or(ErrorCode::Internal, |(_, c)| *c),
+            None => containers
+                .iter()
+                .chain(networks)
+                .next()
+                .map_or(ErrorCode::Internal, |(_, c)| *c),
         };
         let failed: Vec<String> = errors
             .iter()
@@ -286,10 +326,13 @@ mod linux {
             ));
         }
         parts.push(format!("stopped {stopped} service(s)"));
-        if !unremoved.is_empty() {
-            let names: Vec<String> = unremoved.iter().map(|(name, _)| name.clone()).collect();
+        for (kind, failures) in [("container", containers), ("network", networks)] {
+            if failures.is_empty() {
+                continue;
+            }
+            let names: Vec<String> = failures.iter().map(|(name, _)| name.clone()).collect();
             parts.push(format!(
-                "failed to remove {} container(s): {}",
+                "failed to remove {} {kind}(s): {}",
                 names.len(),
                 join_names(&names, ", ")
             ));
@@ -300,7 +343,8 @@ mod linux {
     /// `down` の本体。成功の表は `stdout`（`commands::run` の期限つきの書き手）へ書く。
     ///
     /// 副作用の順序: 定義の読み込みと事前検査（サービス数の上限・全サービス名がコンテナ ID になること・計画。
-    /// 拒否は副作用なし）→ 状態ストアを開く → プロジェクトの排他 → 残った `env/` の削除 → 停止 → コンテナの削除。
+    /// 拒否は副作用なし）→ 状態ストアを開く → プロジェクトの排他 → 残った `env/` の削除 → 停止 → コンテナの削除 →
+    /// ネットワークの削除。
     pub(in crate::commands) fn run_down(
         global: &GlobalArgs,
         args: &DownArgs,
@@ -350,7 +394,7 @@ mod linux {
             margin: STOP_WAIT_MARGIN,
             delete_wait: DELETE_WAIT,
         };
-        match tear_down(&toml.services, &mut stopper) {
+        match tear_down(&toml, global, &mut stopper) {
             Ok(table) => write_success(stdout, &table),
             Err(e) => e,
         }
@@ -366,7 +410,14 @@ mod linux {
             UpdateStateRequest,
         };
         use fandhe_container_stack::toml_input::parse_compose_toml;
+        use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
+        use fandhe_container_supervisor::container_options::store::{
+            self as options_store, GENERATION_ANNOTATION,
+        };
 
+        use super::super::super::args::NetworkArgs;
+        use super::super::super::create_network::PublishPrivilege;
+        use super::super::super::network::run_network_with;
         use super::*;
 
         const TOML: &str = "[services.web]\nimage = \"example/web:1\"\n[services.web.depends_on]\n\
@@ -466,7 +517,56 @@ mod linux {
 
             fn down(&mut self) -> Result<String, CliExit> {
                 let stack = parse_compose_toml(TOML).expect("toml");
-                tear_down(&stack.services, &mut self.stopper)
+                self.down_with(&stack)
+            }
+
+            fn down_with(&mut self, stack: &ComposeToml) -> Result<String, CliExit> {
+                tear_down(stack, &self.global(), &mut self.stopper)
+            }
+
+            fn global(&self) -> GlobalArgs {
+                GlobalArgs {
+                    root: Some(self.stopper.state_root.clone()),
+                    ..GlobalArgs::default()
+                }
+            }
+
+            /// `network <args>` を実行し、stdout を返す（`create` は `privilege` の種類の定義を作る）。
+            fn network(&self, args: NetworkArgs, privilege: PublishPrivilege) -> String {
+                let mut out = Vec::new();
+                let exit = match privilege {
+                    PublishPrivilege::Rootful => {
+                        run_network_with(&self.global(), &args, &mut out, || {
+                            Ok(PublishPrivilege::Rootful)
+                        })
+                    }
+                    _ => run_network_with(&self.global(), &args, &mut out, || {
+                        Ok(PublishPrivilege::Rootless)
+                    }),
+                };
+                assert_eq!(exit.exit_code(), 0);
+                String::from_utf8(out).expect("utf8")
+            }
+
+            /// ほかのプロジェクトのコンテナ `other.api` の記録。`network` があれば参照の文書も書く。無ければ文書の
+            /// 欠けた記録になり、`network rm` は参照を確かめられない。
+            fn other_project(&self, network: Option<&str>) {
+                let id = ContainerId::new("other.api").expect("id");
+                let entry = (GENERATION_ANNOTATION.to_owned(), "g1".to_owned());
+                let status = ContainerStatus::created(id.clone(), None);
+                let req = CreateStateRequest::new(status, self.scratch.0.join("bundle-other"))
+                    .expect("req")
+                    .with_annotations(Annotations::new([entry]).expect("annotations"));
+                self.stopper.store.create(&req).expect("create");
+                let Some(network) = network else { return };
+                let pasta =
+                    "20260120 2049 131074 1234567 1760000000 123456789 -5 0 0 755\n/usr/bin/pasta";
+                let doc = ContainerOptionsDocument::default()
+                    .with_network(Some(network.to_owned()), vec![], vec![])
+                    .and_then(|d| d.with_pasta(Some(pasta.to_owned())))
+                    .and_then(|d| d.with_generation("g1".to_owned()))
+                    .expect("doc");
+                options_store::write_new(&self.stopper.state_root, &id, &doc).expect("write doc");
             }
 
             /// 失敗する `down` の `code` と `message`。
@@ -730,6 +830,111 @@ mod linux {
             assert_eq!(DELETE_WAIT, Duration::from_secs(630));
         }
 
+        const NETWORKS: &str = "[networks.app]\n[networks.shared]\n[networks.gone]\n[networks.lb]\n\
+            [networks.ext]\nexternal = true\n[networks.unused]\n\
+            [services.web]\nimage = \"i\"\nnetworks = [\"shared\", \"app\", \"gone\"]\n\
+            [services.web.depends_on]\ndb = \"started\"\n\
+            [services.db]\nimage = \"i\"\nnetworks = [\"app\", \"lb\", \"ext\", \"undefined\"]\n";
+
+        /// STACK-8・NET-6・#5908: コンテナの後に、サービスが参照する定義を名前の昇順に消す。`external = true`・bridge・
+        /// ほかのプロジェクトが使用中の定義は残して成功し、参照されない定義と、`[networks]` に無い名前には触れない。
+        #[test]
+        fn stack8_net6_5908_networks_are_removed_unless_external_or_in_use() {
+            let mut f = Fixture::new("nets", "", LONG);
+            for name in ["app", "shared", "ext", "unused", "undefined"] {
+                f.network(NetworkArgs::Create(name.into()), PublishPrivilege::Rootless);
+            }
+            f.network(NetworkArgs::Create("lb".into()), PublishPrivilege::Rootful);
+            f.other_project(Some("shared"));
+            f.record("web", Recorded::Running, None);
+            let stack = parse_compose_toml(NETWORKS).expect("toml");
+            assert_eq!(
+                f.down_with(&stack).ok().as_deref(),
+                Some(
+                    "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tremoved\ndb\tshop.db\tabsent\n\
+                     \nNETWORK\tRESULT\napp\tremoved\next\texternal\ngone\tabsent\nlb\texternal\n\
+                     shared\tin-use\n"
+                )
+            );
+            assert_eq!(
+                f.network(NetworkArgs::Ls, PublishPrivilege::Rootless),
+                "NAME\tMODE\tSUBNET\next\tpasta\t-\nlb\tbridge\t10.89.0.0/24\nshared\tpasta\t-\n\
+                 undefined\tpasta\t-\nunused\tpasta\t-\n"
+            );
+        }
+
+        /// STACK-8・NET-6・ERR-1・#5908: 参照を確かめられない・一覧を読めないネットワークは消さずに失敗へ数え、`code` は
+        /// 停止 → コンテナ → ネットワークの順で最初の失敗。コンテナの削除が失敗してもネットワークの段は行う。
+        #[test]
+        fn stack8_net6_err1_5908_network_failures_are_reported_last() {
+            let toml = "[networks.app]\n[networks.back]\n[networks.ext]\nexternal = true\n\
+                        [services.web]\nimage = \"i\"\nnetworks = [\"app\", \"back\", \"ext\"]\n";
+            let stack = parse_compose_toml(toml).expect("toml");
+            let broken_delete = "case \"$*\" in *\" delete \"*) exit 9;; esac";
+            for (tag, behavior, corrupt, code, message) in [
+                (
+                    "netunverified",
+                    "",
+                    false,
+                    ErrorCode::FailedPrecondition,
+                    "stopped 1 service(s); failed to remove 2 network(s): app, back",
+                ),
+                (
+                    "netcorrupt",
+                    "",
+                    true,
+                    ErrorCode::Internal,
+                    "stopped 1 service(s); failed to remove 2 network(s): app, back",
+                ),
+                (
+                    "netorder",
+                    broken_delete,
+                    false,
+                    ErrorCode::Unavailable,
+                    "stopped 1 service(s); failed to remove 1 container(s): web; \
+                     failed to remove 2 network(s): app, back",
+                ),
+            ] {
+                let mut f = Fixture::new(tag, behavior, LONG);
+                for name in ["app", "back"] {
+                    f.network(NetworkArgs::Create(name.into()), PublishPrivilege::Rootless);
+                }
+                f.record("web", Recorded::Running, None);
+                let networks = f.stopper.state_root.join("@networks");
+                if corrupt {
+                    std::fs::write(networks.join("back/definition"), "garbage").expect("corrupt");
+                } else {
+                    f.other_project(None);
+                }
+                let Err(CliExit::Error(e)) = f.down_with(&stack) else {
+                    panic!("structured error expected: {tag}");
+                };
+                assert_eq!((e.code(), e.message()), (code, message), "{tag}");
+                for name in ["app", "back"] {
+                    assert!(networks.join(name).join("definition").exists(), "{tag}");
+                }
+            }
+
+            // 使うネットワークが external だけなら、一覧が読めなくても失敗しない。
+            let mut f = Fixture::new("netext", "", LONG);
+            f.network(
+                NetworkArgs::Create("ext".into()),
+                PublishPrivilege::Rootless,
+            );
+            let definition = f.stopper.state_root.join("@networks/ext/definition");
+            std::fs::write(&definition, "garbage").expect("corrupt");
+            let toml = "[networks.ext]\nexternal = true\n\
+                        [services.web]\nimage = \"i\"\nnetworks = [\"ext\"]\n";
+            assert_eq!(
+                f.down_with(&parse_compose_toml(toml).expect("toml"))
+                    .ok()
+                    .as_deref(),
+                Some(
+                    "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tabsent\n\nNETWORK\tRESULT\next\texternal\n"
+                )
+            );
+        }
+
         /// STACK-8・ERR-1・#5901: 計画できない定義は `INVALID_ARGUMENT`（2）で、子を呼ばない。
         #[test]
         fn stack8_err1_5901_plan_failure_is_invalid_argument() {
@@ -737,7 +942,7 @@ mod linux {
                         [services.b]\nimage = \"i\"\n[services.b.depends_on]\na = \"started\"\n";
             let stack = parse_compose_toml(toml).expect("toml");
             let mut f = Fixture::new("cycle", "", LONG);
-            let Err(CliExit::Error(e)) = tear_down(&stack.services, &mut f.stopper) else {
+            let Err(CliExit::Error(e)) = f.down_with(&stack) else {
                 panic!("structured error expected");
             };
             assert_eq!(e.code(), ErrorCode::InvalidArgument);

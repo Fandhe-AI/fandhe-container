@@ -43,7 +43,7 @@ const MSG_RESERVED: &str = MSG_RESERVED_NETWORK_NAME;
 const MSG_INVALID: &str = "invalid network name";
 const MSG_ALREADY_EXISTS: &str = "network already exists";
 const MSG_RM_PRECONDITION: &str = "network cannot be removed in its current state";
-const MSG_RM_IN_USE: &str =
+pub(super) const MSG_RM_IN_USE: &str =
     "network is in use by a container; delete the containers that use it first";
 const MSG_RM_UNVERIFIED: &str =
     "network references could not be verified; inspect or delete broken containers first";

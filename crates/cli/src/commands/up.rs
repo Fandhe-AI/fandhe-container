@@ -45,6 +45,8 @@ mod prepare;
 pub(super) mod provision;
 #[cfg(target_os = "linux")]
 pub(super) mod run;
+#[cfg(target_os = "linux")]
+pub(super) mod volumes;
 
 #[cfg(target_os = "linux")]
 pub(super) use bundle::remove_env_after_delete;

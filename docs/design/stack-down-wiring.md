@@ -51,6 +51,7 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
 | `env/`（[寿命](stack-up-wiring.md)） | lock を取った後、停止の前に、`down` が定義の全サービスの分を自分で消す。記録が無い・止められないサービスの分も消える | 子の `delete` は `down` が持つプロジェクトの lock を取れず、`env/` を残す（SEC-1）。`down` は lock の保持者なので、使用中の `env/` を消すことは無い |
 | `env/` を消せない | 結果を変えず、警告 `up_env_removal_failed` を stderr に出す | `up`・`delete` と同じ扱い |
 | 子の待ちの期限 | 10 分 30 秒。過ぎたら子を kill して `TIMEOUT` | 大半は rootfs の木の削除。同じ木を展開する `up` の `create` の期限に合わせる（REPAIR-5） |
+| named volume（CRI-7・#4950） | コンテナが消えた後に attach の記録だけを外し、ボリュームは中身ごと残す。外せないときは、`volumes` を書いたサービスなら失敗に数え、書いていなければ `down` を止めない | データは `down` をまたいで残す。コンテナがあるうちに外すと、使用中のボリュームを消せてしまう |
 | 定義から消したサービス | 削除しない | 対象は定義にあるサービスだけ。`--remove-orphans` は無い |
 
 - 対象は ID（`<project>.<service>`）だけで決め、`up` が作ったものかは見ない。同じ状態ルートに手で `create` した同じ ID のコンテナや、同じプロジェクト名の別の定義から `up` したコンテナも消える。分けるときは `--project-name` を変える

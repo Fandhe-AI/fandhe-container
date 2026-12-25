@@ -8,6 +8,7 @@
 //! - `stop` に `--signal`・`--timeout` を渡さない。create の記録（サービスごとの `stop_signal`・`stop_timeout`）が効く
 //! - 対象は定義の全サービス。ID は `up` と同じ導出（`<project>.<service>`）で、ほかのプロジェクトには触れない
 //! - 削除は戻せない。止まったコンテナの記録・ログ・rootfs（コンテナ内の書き込み）が消える。止める手前で終わる指定は無い
+//! - named volume は中身ごと残し、コンテナへの attach の記録だけを外す（CRI-7）
 //! - ネットワークは、サービスが参照する `external` でない定義だけを最後に消す。使用中なら残して成功
 //! - Linux のみ。非 Linux は `UNIMPLEMENTED`
 
@@ -38,6 +39,7 @@ mod linux {
 
     use fandhe_container_core::state_store::FileStateStore;
     use fandhe_container_core::traits::{ContainerState, ErrorCode, StateRecord};
+    use fandhe_container_core::volume_store::VolumeRoot;
     use fandhe_container_stack::cli::down::{
         DownError, DownFailure, DownStepReport, ServiceStopper, StopError, StopOutcome, down,
     };
@@ -58,6 +60,7 @@ mod linux {
         LoadedProject, PREPARE_TIMEOUT, check_service_count, child_globals, display_name, err,
         join_names, load_project, open_state, plan_failure_message, write_success,
     };
+    use super::super::up::volumes::detach;
     use super::{CliExit, DownArgs, GlobalArgs, Write};
 
     /// 記録の猶予に足す、子の `stop` を待つ余裕。
@@ -90,6 +93,8 @@ mod linux {
         state_root: PathBuf,
         margin: Duration,
         delete_wait: Duration,
+        /// named volume の管理ルート。決められないとき、または応答が期限を過ぎた後は、その `code`。
+        volume_root: Result<VolumeRoot, ErrorCode>,
     }
 
     impl ProductionServiceStopper {
@@ -116,8 +121,9 @@ mod linux {
         /// 止まったサービス 1 件のコンテナを削除する。`false` は消す記録が無かった。
         ///
         /// `delete` の `NOT_FOUND` は、記録の image root が無いときにも出る（記録は残る）。記録を読み直し、本当に無い
-        /// ときだけ消えていた扱いにする。どちらの場合も、最後に rootfs の残りを確かめる（[`Self::refuse_residue`]）。
-        fn remove(&self, service: &str) -> Result<bool, ErrorCode> {
+        /// ときだけ消えていた扱いにする。どちらの場合も、最後に rootfs の残りを確かめ（[`Self::refuse_residue`]）、named volume の
+        /// attach の記録を外す（ボリュームは残す。CRI-7）。
+        fn remove(&mut self, service: &str, spec: Option<&Service>) -> Result<bool, ErrorCode> {
             let id = ServiceContainerId::derive(&self.project, service)
                 .map_err(|_| ErrorCode::InvalidArgument)?;
             let absent = || {
@@ -135,7 +141,17 @@ mod linux {
                 }
             };
             self.refuse_residue(&id)?;
-            Ok(removed)
+            // ボリュームを使わない定義では、管理ルートを開けないだけで `down` を失敗にしない。
+            let root = self.volume_root.clone();
+            let detached = root.and_then(|r| detach(r, &self.store, &id).map_err(|e| e.code()));
+            // 応答しない管理ルートを、残りのサービスの数だけ待たない（REPAIR-5）。
+            if detached == Err(ErrorCode::Timeout) {
+                self.volume_root = Err(ErrorCode::Timeout);
+            }
+            match detached {
+                Err(code) if spec.is_some_and(|s| !s.volumes.is_empty()) => Err(code),
+                _ => Ok(removed),
+            }
         }
 
         /// 記録が無いのに bundle の `rootfs/` が残っていれば `FAILED_PRECONDITION`（消し切れていないのに成功と言わない）。
@@ -237,7 +253,7 @@ mod linux {
         let mut unremoved = Vec::new();
         for step in stopped {
             let service = step.service();
-            let result = match stopper.remove(service) {
+            let result = match stopper.remove(service, toml.services.get(service)) {
                 Ok(true) => "removed",
                 Ok(false) => "absent",
                 Err(code) => {
@@ -394,6 +410,7 @@ mod linux {
             state_root,
             margin: STOP_WAIT_MARGIN,
             delete_wait: DELETE_WAIT,
+            volume_root: VolumeRoot::resolve_default().map_err(|e| e.code()),
         };
         match tear_down(&toml, global, &mut stopper) {
             Ok(table) => write_success(stdout, &table),
@@ -475,6 +492,7 @@ mod linux {
                     state_root,
                     margin,
                     delete_wait: LONG,
+                    volume_root: Ok(VolumeRoot::from_path(&dir.join("volumes")).expect("volumes")),
                 };
                 Self {
                     scratch: Scratch(dir),

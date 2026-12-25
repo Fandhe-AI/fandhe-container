@@ -1275,6 +1275,13 @@ mod control_ffi {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// 真なら次の [`recv_with_fds`] 1 回だけ、制御データの長さを受信領域いっぱいとして解析させる（SUP-6）。
+        /// fd が 2 本なら、後ろの 8 バイトの 0 が足りないヘッダになって解析が失敗する。
+        pub(super) static PARSE_WHOLE_CONTROL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// `sock` から最大 `buf.len()` バイトと、添えられた `SCM_RIGHTS` の fd（最大 4 本）を 1 回の `recvmsg` で受ける。
     /// 受け取った fd は close-on-exec で、`OwnedFd` として返す（呼び出し側が不要なら drop で閉じる）。
     /// `EINTR` は再試行せず `Interrupted` のまま返す（呼び出し側が絶対期限を確認して再試行する。REPAIR-5）。
@@ -1307,6 +1314,12 @@ mod control_ffi {
             usize::try_from(n).map_err(|_| io::Error::from_raw_os_error(22))?
         };
         let used = msg.msg_controllen.min(RECV_CONTROL_LEN);
+        #[cfg(test)]
+        let used = if PARSE_WHOLE_CONTROL.take() {
+            RECV_CONTROL_LEN
+        } else {
+            used
+        };
         let raw = control.0.get(..used).unwrap_or(&[]);
         // 解析が途中で失敗しても、それまでに読めた fd は `OwnedFd` にして drop で閉じる（fd の漏れを防ぐ）。
         let mut raw_fds = Vec::new();
@@ -2183,6 +2196,43 @@ mod tests {
             let err = control_ffi::parse_rights_into(&control, &mut fds).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert_eq!(fds, kept);
+        }
+    }
+
+    /// SUP-6・#5887: 解析が途中で失敗しても、`recv_with_fds` は受け取った fd を全部閉じる
+    /// （渡した fd の対の相手側が EOF になる）。
+    #[cfg(any(
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        all(target_arch = "aarch64", target_pointer_width = "64")
+    ))]
+    #[test]
+    fn sup6_5887_recv_with_fds_closes_received_fds_when_parsing_fails() {
+        use std::io::Read as _;
+        use std::os::fd::AsFd as _;
+        // REPAIR-5: 閉じ漏れがあっても無期限に待たないよう、読みに期限を付ける。
+        let pair = || {
+            let (near, far) = UnixStream::pair().unwrap();
+            near.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            (near, far)
+        };
+        let (b, a) = pair();
+        let (mut peer1, passed1) = pair();
+        let (mut peer2, passed2) = pair();
+        assert_eq!(
+            send_with_fds(a.as_fd(), b"x", &[passed1.as_fd(), passed2.as_fd()]).unwrap(),
+            1
+        );
+        // 残る書き端を、受け手が受け取った複製だけにする。
+        drop((passed1, passed2));
+        control_ffi::PARSE_WHOLE_CONTROL.set(true);
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            recv_with_fds(b.as_fd(), &mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        for peer in [&mut peer1, &mut peer2] {
+            assert_eq!(peer.read(&mut buf).expect("EOF within the deadline"), 0);
         }
     }
 

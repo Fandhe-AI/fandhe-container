@@ -11,6 +11,8 @@
 //!   `cat` が EOF で終わること（Status `Success`・`CONTAINER_EXITED`・終了コード 0）、終了後の Attach の `FAILED_PRECONDITION`
 //! - 場面 B（tty）: tty の不一致の拒否（D7。`MSG_ATTACH_TTY_MISMATCH`）、`echo` の往復、resize の反映（`stty size` の出力が
 //!   送った寸法と一致）、`exit` による終了
+//! - 場面 C（非 tty・uid 1000）: 本体が stdin を `/dev/stdin`・`/proc/self/fd/0` から開き直して読めること、書きの向きでは
+//!   `Permission denied` になること（SUP-7・SEC-5）
 //!
 //! 失敗後の残骸の回収: 本体を 2 回走らせる（1 回目は場面 A の StartContainer の直後に注入した失敗、回収、2 回目は同じ metadata で通す）。
 //! 注入では plugin-cri を SIGKILL してから panic させ、外側の回収が死活を判定して起動し直して回収する（共有部品 `reclaim_restarting`。
@@ -230,6 +232,10 @@ const ATTACH_VERSIONS: [&str; 3] = [
 ];
 /// 出力待ち・状態照会の全体期限（REPAIR-5）。
 const OUTPUT_DEADLINE: Duration = Duration::from_secs(60);
+/// 場面 C の本体。stdin を 2 つのパスで開き直して 1 行ずつ読み、書きの向きでも試す。
+const STDIN_REOPEN_SCRIPT: &str = "read a < /dev/stdin; id -u; echo dev $a; read b < /proc/self/fd/0; echo fd $b; (: > /dev/stdin) 2>&1; (: > /proc/self/fd/0) 2>&1; cat > /dev/null";
+/// 場面 C の stdout。
+const STDIN_REOPEN_OUTPUT: &str = "1000\ndev one\nfd two\n/bin/sh: can't create /dev/stdin: Permission denied\n/bin/sh: can't create /proc/self/fd/0: Permission denied\n";
 // ---- 補助 ----
 
 /// resize ストリームへ送る JSON（kubelet の `TerminalSize`。キーは `Width`・`Height`）。
@@ -398,7 +404,8 @@ async fn create_and_start(
     (token, ledger): (&str, &reclaim::Ledger),
     sb: &str,
     name: &str,
-    cmd: &str,
+    cmd: &[&str],
+    uid: Option<i64>,
     (stdin, stdin_once, tty): (bool, bool, bool),
 ) -> String {
     let long = Duration::from_secs(120);
@@ -411,11 +418,22 @@ async fn create_and_start(
                     attempt: 0,
                 }),
                 image: Some(image_spec(IMAGE)),
-                command: vec![cmd.into()],
+                command: cmd.iter().map(|s| s.to_string()).collect(),
                 labels: reclaim::config_labels(TEST, token),
                 stdin,
                 stdin_once,
                 tty,
+                linux: uid.map(|value| cri::LinuxContainerConfig {
+                    security_context: Some(cri::LinuxContainerSecurityContext {
+                        run_as_user: Some(cri::Int64Value { value }),
+                        namespace_options: Some(cri::NamespaceOption {
+                            network: cri::NamespaceMode::Node as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             sandbox_config: None,
@@ -505,7 +523,7 @@ async fn restart_plugin(srv: &SharedSrv, bin: &Path, sock: &Path) -> RuntimeServ
     RuntimeServiceClient::new(ch)
 }
 
-/// 試験本体（sandbox の作成から場面 A・B の照合・後始末まで）。`inject` が真なら場面 A の StartContainer の直後に固定文言で
+/// 試験本体（sandbox の作成から場面 A・B・C の照合・後始末まで）。`inject` が真なら場面 A の StartContainer の直後に固定文言で
 /// panic する（失敗後の回収の自己照合）。作った ID は台帳へ登録し、Remove が成功したら外す。
 async fn scenario(
     mut c: RuntimeServiceClient<Channel>,
@@ -552,7 +570,8 @@ async fn scenario(
         (&token, &ledger),
         &sb,
         "cat",
-        "/bin/cat",
+        &["/bin/cat"],
+        None,
         (true, true, false),
     )
     .await;
@@ -603,7 +622,8 @@ async fn scenario(
         (&token, &ledger),
         &sb,
         "sh",
-        "/bin/sh",
+        &["/bin/sh"],
+        None,
         (true, false, true),
     )
     .await;
@@ -644,6 +664,38 @@ async fn scenario(
         .await
         .expect("scene B deadline")
         .expect("scene B join");
+    assert_eq!(exited_exit_code(&mut c, &id).await, 0);
+    remove(&mut c, &ledger, &id).await;
+
+    // ---- 場面 C: 非 tty・uid 1000（stdin の開き直し） ----
+    let id = create_and_start(
+        &mut c,
+        (&token, &ledger),
+        &sb,
+        "reopen",
+        &["/bin/sh", "-c", STDIN_REOPEN_SCRIPT],
+        Some(1000),
+        (true, true, false),
+    )
+    .await;
+    let url = attach_url(&mut c, attach_request(&id, true, true, true, false)).await;
+    let join = tokio::task::spawn_blocking(move || {
+        let mut s = connect_spdy(&url);
+        let error = s.create_stream(&[("streamtype", "error")]);
+        let stdin = s.create_stream(&[("streamtype", "stdin")]);
+        let stdout = s.create_stream(&[("streamtype", "stdout")]);
+        let stderr = s.create_stream(&[("streamtype", "stderr")]);
+        // 本体は最初の行を読むまで何も出さないため、Attach の前の出力の取りこぼしは起きない。
+        s.send_data(stdin, b"one\ntwo\n", true);
+        let [out, err] =
+            [stdout, stderr].map(|id| String::from_utf8(s.read_until_fin(id)).expect("utf-8"));
+        assert_eq!((out.as_str(), err.as_str()), (STDIN_REOPEN_OUTPUT, ""));
+        assert_success_end(&mut s, error);
+    });
+    tokio::time::timeout(Duration::from_secs(120), join)
+        .await
+        .expect("scene C deadline")
+        .expect("scene C join");
     assert_eq!(exited_exit_code(&mut c, &id).await, 0);
     remove(&mut c, &ledger, &id).await;
 
@@ -702,7 +754,7 @@ async fn scenario(
 ///
 /// 失敗後の回収: 本体（[`scenario`]）を 2 回走らせる。1 回目は場面 A の StartContainer の直後に固定文言で panic させ
 /// （注入）、回収が `containers=1 sandboxes=1 left=0` で旧 ID を `NOT_FOUND` にすることを照合する。2 回目は同じ metadata で
-/// 場面 A・B を最後まで通し、`ALREADY_EXISTS` にならないことを機械照合する。回収にも失敗したら残った ID と回収手順の
+/// 場面 A・B・C を最後まで通し、`ALREADY_EXISTS` にならないことを機械照合する。回収にも失敗したら残った ID と回収手順の
 /// 文書を 1 行で出す（uid にトークンが入るので次の実行は守られる）。
 ///
 /// `#[ignore]` の理由（既定の集合から分ける）: (1) StartContainer と Attach は supervisor 経由の本番経路で、`systemd --user` の
@@ -824,7 +876,7 @@ async fn production_binary_attach_real() {
         }
         eprintln!("{TEST}: injected failure reclaimed containers=1 sandboxes=1");
 
-        // 試行 2（本番）: 同じトークン（同じ metadata）で場面 A・B を最後まで通す。回収が効いていなければ ALREADY_EXISTS で落ちる。
+        // 試行 2（本番）: 同じトークン（同じ metadata）で場面 A・B・C を最後まで通す。回収が効いていなければ ALREADY_EXISTS で落ちる。
         // 残りが試行 2 に足りなければ始めず、回収（予約済み）を先に走らせて期限超過で失敗させる。
         let r2 = match reclaim::attempt2_budget(started.elapsed(), WATCHDOG, STARTUP_DEADLINE) {
             Some(b2) => {

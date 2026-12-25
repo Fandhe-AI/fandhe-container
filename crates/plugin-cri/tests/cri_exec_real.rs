@@ -1812,10 +1812,48 @@ fn pod_init_of_pid_ns(want: &str) -> u32 {
     *init
 }
 
+/// 段 S の sandbox に、uid 1000 で `/bin/sleep 621`・`/bin/sleep 622` を動かす兄弟コンテナを作る（SEC-5・SUP-7）。
+/// uid 1000 が写像されていることは、先に走る段 R が確かめている。
+async fn uid_1000_siblings(
+    c: &mut RuntimeServiceClient<Channel>,
+    sb: &str,
+    token: &str,
+    ledger: &reclaim::Ledger,
+) -> [String; 2] {
+    let mut ids = [String::new(), String::new()];
+    for (id, (name, secs)) in ids.iter_mut().zip([("pid-u1", "621"), ("pid-u2", "622")]) {
+        let sc = cri::LinuxContainerSecurityContext {
+            run_as_user: Some(cri::Int64Value { value: 1000 }),
+            namespace_options: Some(cri::NamespaceOption {
+                network: cri::NamespaceMode::Node as i32,
+                pid: cri::NamespaceMode::Pod as i32,
+                ipc: cri::NamespaceMode::Pod as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let command = ["/bin/sleep", secs];
+        *id = create_started_full(
+            c,
+            sb,
+            name,
+            &command,
+            Vec::new(),
+            Some(sc),
+            "",
+            token,
+            ledger,
+        )
+        .await;
+    }
+    ids
+}
+
 /// 段 S（CRI-2・SEC-1・SEC-5・SUP-1・REPAIR-12）。pid・ipc を `POD` にした sandbox（保持役が pod の pid ns と pod-init を持つ）で、
 /// 次の 5 点を照合する。成功行 5 行（`pod-pid ok:`）は CI が試験ソースから導出して照合する。pull は増やさない。
 /// - pod 内 2 コンテナが同じ pid ns に入り互いの pid が見える。
 /// - 兄弟コンテナと pod-init（pod の PID 1）の `/proc/<pid>/root`・`environ`・`fd` を開けない（Landlock の ptrace の境界・non-dumpable）。
+///   uid 1000 どうしの兄弟も、相手の標準入出力（`/proc/<pid>/fd/0`〜`2`）を開けない（SUP-7）。
 /// - 同じ uid の signal が兄弟の init へ届く（`USR1` の trap で終了コード 42）。
 /// - init が終わると孤児（`/bin/sleep 613`）が止まり、兄弟 B は pid と開始時刻を変えずに running のまま残る（kill-all はコンテナの cgroup に限る）。
 /// - pod-init を SIGKILL すると sandbox が `SANDBOX_NOTREADY` になる。
@@ -1891,6 +1929,20 @@ async fn pod_pid_stage(
             exec_sh(c, &b, &script).await,
             "done",
             "/proc/{target} must not be readable from the sibling"
+        );
+    }
+    // uid 1000 どうしでも開けない。fd の一覧と Uid が読めることで、拒否が所有者の違いによるものでないと分かる。
+    let [u1, u2] = uid_1000_siblings(c, &sb, token, ledger).await;
+    let u1_pid = pid_in_pod(c, &u2, "sleep 62[1]").await;
+    let u2_pid = pid_in_pod(c, &u1, "sleep 62[2]").await;
+    for (viewer, target) in [(&u1, &u2_pid), (&u2, &u1_pid)] {
+        let script = format!(
+            "echo own > /proc/self/fd/1; awk '/^Uid:/ {{ print $2 }}' /proc/{target}/status; for f in /proc/{target}/fd/[0-2]; do echo ${{f##*/}}; readlink $f >/dev/null 2>&1 && echo OPEN link; (: < $f) 2>/dev/null && echo OPEN read; (: > $f) 2>/dev/null && echo OPEN write; done; echo done"
+        );
+        assert_eq!(
+            exec_sh(c, viewer, &script).await,
+            "own\n1000\n0\n1\n2\ndone",
+            "the stdio of a uid 1000 sibling must not be opened"
         );
     }
     let _ = writeln_stderr(POD_PID_OK_PROC);
@@ -1989,7 +2041,7 @@ async fn pod_pid_stage(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let _ = writeln_stderr(POD_PID_OK_NOTREADY);
-    remove_pod(c, ledger, &sb, &[&a, &b, &o]).await;
+    remove_pod(c, ledger, &sb, &[&a, &b, &o, &u1, &u2]).await;
 }
 
 /// 段 G の成功行 2 行（`check-success-lines.sh` が試験ソースから導出して照合する）。

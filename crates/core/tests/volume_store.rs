@@ -90,7 +90,8 @@ fn cri7_sec5_4950_created_volume_is_visible_to_another_store() {
     other.detach(&detach).expect("detach");
     assert_err(other.detach(&detach), "NOT_FOUND", "attachment not found");
     other.attach(&request).expect("attach again");
-    assert_eq!(open().detach_container(&id).expect("detach all"), 1);
+    open().detach_container(&id).expect("detach all");
+    assert_err(other.detach(&detach), "NOT_FOUND", "attachment not found");
 
     let counts: Vec<_> = VOLUME_OP_NAMES
         .iter()
@@ -108,7 +109,7 @@ fn cri7_sec5_4950_created_volume_is_visible_to_another_store() {
             ("volume_create", 1, 1),
             ("volume_inspect", 1, 1),
             ("volume_attach", 2, 1),
-            ("volume_detach", 1, 1),
+            ("volume_detach", 1, 2),
             ("volume_detach_container", 1, 0),
         ]
     );

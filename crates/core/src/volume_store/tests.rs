@@ -467,10 +467,12 @@ fn sec1_4950_records_are_scoped_by_state_root() {
     }
     attach(&ours, "c10", "db", "/data").expect("another container");
     let id = ContainerId::new("c1").expect("id");
-    assert_eq!(ours.detach_container(&id).expect("detach all"), 2);
-    assert_eq!(ours.detach_container(&id).expect("again"), 0);
     let count = |volume: &str| names(&root.join(volume).join("_attachments")).len();
-    assert_eq!((count("db"), count("log")), (2, 1));
+    assert_eq!((count("db"), count("log")), (3, 2));
+    for _ in 0..2 {
+        ours.detach_container(&id).expect("detach all");
+        assert_eq!((count("db"), count("log")), (2, 1));
+    }
     detach(&ours, "c10", "/data").expect("the other container is kept");
     detach(&theirs, "c1", "/data").expect("theirs is kept");
 }

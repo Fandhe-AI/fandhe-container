@@ -199,19 +199,18 @@ impl FileVolumeStore {
         Ok(self.volume_dir(name)?.join(DATA_DIR))
     }
 
-    /// `id` の attach をすべて外し、外した数を返す。マウント先を知らなくてよい（定義が変わった後の片付け用）。
+    /// `id` の attach をすべて外す（無ければ何もしない）。マウント先を知らなくてよい（定義が変わった後の片付け用）。
     ///
     /// - 前提: コンテナの記録が消えた後（か、同じ ID のコンテナが無いと確かめた後）に呼ぶ。生きているコンテナの
     ///   記録を外すと、使用中のボリュームを `remove` が消せてしまう
-    pub fn detach_container(&self, id: &ContainerId) -> Result<usize, TraitError> {
+    pub fn detach_container(&self, id: &ContainerId) -> Result<VolumeDetachResponse, TraitError> {
         record(&self.recorder, DETACH_CONTAINER_OP, || {
             let _lock = self.lock()?;
             let prefix = attachments::container_prefix(&self.state_root, id);
-            let mut removed = 0;
             for dir in attachments::dirs(&self.root)? {
-                removed += attachments::remove_prefixed(&dir, &prefix)?;
+                attachments::remove_prefixed(&dir, &prefix)?;
             }
-            Ok(removed)
+            Ok(VolumeDetachResponse::new())
         })
     }
 

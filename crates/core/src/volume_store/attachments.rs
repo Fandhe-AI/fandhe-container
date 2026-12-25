@@ -121,20 +121,17 @@ pub(super) fn find(root: &Path, name: &str) -> Result<Option<PathBuf>, TraitErro
 }
 
 /// `dir` の記録のうち、名前が `prefix` で始まるものを消して永続化する。
-pub(super) fn remove_prefixed(dir: &Path, prefix: &str) -> Result<usize, TraitError> {
+pub(super) fn remove_prefixed(dir: &Path, prefix: &str) -> Result<(), TraitError> {
     let failed = |_| internal("failed to list the volume attachment records");
-    let mut removed = 0;
+    let mut removed = false;
     for entry in fs::read_dir(dir).map_err(failed)? {
         let name = entry.map_err(failed)?.file_name();
         if starts_with(&name, prefix) {
             remove(&dir.join(&name))?;
-            removed += 1;
+            removed = true;
         }
     }
-    if removed > 0 {
-        sync(dir)?;
-    }
-    Ok(removed)
+    if removed { sync(dir) } else { Ok(()) }
 }
 
 fn starts_with(name: &OsStr, prefix: &str) -> bool {

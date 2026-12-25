@@ -1,4 +1,4 @@
-//! ディレクトリで管理する named volume の `VolumeProvider` 既定実装（CRI-7・PLUG-1・SEC-5・TASK-4 追補・#4950）。Linux 限定。
+//! ディレクトリで管理する named volume の `VolumeProvider` 既定実装（CRI-7・PLUG-1・SEC-5・TASK-4 追補・MS-12・#4950）。Linux 限定。
 //!
 //! 配置（管理用の名前は `@` で始める。`VolumeName` の文字集合に `@` は無い）:
 //!

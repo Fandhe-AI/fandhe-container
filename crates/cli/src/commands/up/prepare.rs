@@ -69,6 +69,8 @@ pub(super) struct Prepared {
     pub(super) gid: u32,
     /// `env_files` の内容（`spec.env_files` と同じ並び。`env/<n>.env` に書く）。
     pub(super) env_files: Vec<Vec<u8>>,
+    /// named volume の bind mount。`volumes::bind_all` が埋める。
+    pub(super) volumes: Vec<super::volumes::VolumeBind>,
 }
 
 /// 1 サービスが持てる `env_files` の件数の上限（無制限確保の防止。SEC-1）。
@@ -187,6 +189,7 @@ impl Preparer<'_> {
             uid,
             gid,
             env_files,
+            volumes: Vec::new(),
         };
         // 4. 合成した config.json を core の検証に通す（起動後に初めて INTERNAL で見つかる事態を防ぐ）。
         super::bundle::validate_config(&prepared)?;
@@ -515,6 +518,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 env_files: vec![],
+                volumes: vec![],
             }
         };
         validate_create_argv(&prepared(63)).expect("63 labels");
@@ -539,6 +543,7 @@ mod tests {
             uid: 0,
             gid: 0,
             env_files: vec![],
+            volumes: vec![],
         };
         validate_create_argv(&prepared(None)).expect("default");
         // macOS は `vm`（#5437）・`shared-vm` とも子の create へ渡す。

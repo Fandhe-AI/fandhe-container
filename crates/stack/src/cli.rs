@@ -37,5 +37,5 @@ pub use up::{
     NetworkAttachment, NetworkDriver, NetworkPlan, NetworkPlanError, NetworkProvisionError,
     NetworkProvisioner, NetworkRequest, ProvisionOutcome, ProvisionedNetwork, ServiceLauncher,
     UpClock, UpError, UpFailure, UpPolicy, UpProject, UpReport, UpStepReport, VolumeMount,
-    VolumePlan, VolumePlanError, plan_networks, plan_volumes, up,
+    VolumePlan, VolumePlanError, check_up, plan_networks, plan_volumes, up,
 };

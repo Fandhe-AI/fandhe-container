@@ -8,7 +8,7 @@
 //! 3. 状態ストアとイメージストアを開き、全サービスを [`Preparer`] で事前検査する。同じ ID の記録が既にあれば
 //!    `ALREADY_EXISTS`（再利用は未実装）。
 //! 4. pasta のフラグがあるのにユーザー定義ネットワークを持つサービスが無ければ `INVALID_ARGUMENT`。
-//! 5. ここで初めて `up()` を呼び、ネットワークの用意・bundle の作成・子プロセスの起動を行う。
+//! 5. named volume を作って attach し（計画と検査は 3 までに済ませる。CRI-7）、`up()` を呼んでネットワークの用意・bundle の作成・子プロセスの起動を行う。
 //!
 //! 出力: 成功時は stdout に `SERVICE\tCONTAINER\tNETWORK` と起動順の行（名前は表示用に無害化し、長さと件数を制限する。#3651）。
 //! 失敗時は ERR-1 の構造化エラー 1 行（stderr の最後の行）で、`message` に該当するサービス名・ネットワーク名（[`failure_message`]）、末尾に先に起動済みのサービス名（最大 8 件）を添える（stderr へ直接書かず main の期限つき出力経路に載せる。#4734）。
@@ -27,7 +27,7 @@ use fandhe_container_core::state_store::FileStateStore;
 use fandhe_container_core::traits::{ErrorCode, StateStore as _, TraitError};
 use fandhe_container_stack::cli::up::{
     NetworkPlanError, ProjectName, UpClock, UpError, UpFailure, UpPolicy, UpProject, UpReport,
-    plan_networks, resolve_project_name, up,
+    check_up, plan_networks, resolve_project_name, up,
 };
 use fandhe_container_stack::cli::{MAX_PS_NAME_BYTES, MAX_PS_SERVICES, sanitize_display};
 use fandhe_container_stack::depends_on::wait::DependencyWaitError;
@@ -51,6 +51,7 @@ use super::launcher::{LauncherConfig, ProductionServiceLauncher};
 use super::observe::{Ledger, SharedLedger, StateHealth, StateObserver, read_status};
 use super::prepare::{EnvReadBudget, Prepared, Preparer};
 use super::provision::ProductionNetworkProvisioner;
+use super::volumes;
 use crate::error::CliError;
 
 /// `O_NONBLOCK`（Linux の x86_64 / aarch64 とも 0o4000）。FIFO を開いて止まらないために使う。
@@ -333,7 +334,7 @@ pub(in crate::commands) fn join_names(names: &[String], sep: &str) -> String {
 }
 
 /// 参照元と参照先の名前（`web -> db`）。
-fn name_pair(from: &str, to: &str) -> String {
+pub(super) fn name_pair(from: &str, to: &str) -> String {
     format!("{} -> {}", display_name(from), display_name(to))
 }
 
@@ -424,8 +425,8 @@ fn launched_suffix(f: &UpFailure) -> String {
 }
 
 /// 全サービスの `ports` を、子の `create` と同じ検証関数（`check_network_options`）で副作用の前に検証する。
-/// 接続先は stack の `plan_networks` の決定（サービスごとに高々 1 つ）に従う。計画自体の失敗は `up()` の冒頭が
-/// 同じ分類で報告するため、ここでは検証せず委ねる。
+/// 接続先は stack の `plan_networks` の決定（サービスごとに高々 1 つ）に従う。計画自体の失敗は、先に呼ぶ
+/// `check_up` が報告するため、ここでは検証しない。
 fn check_ports(
     services: &BTreeMap<String, Service>,
     networks: &BTreeMap<String, fandhe_container_stack::schema::Network>,
@@ -484,13 +485,21 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
     };
 
     // 2. 有効サービス・依存閉包。
-    let services = match select_services(&toml, args) {
+    let mut services = match select_services(&toml, args) {
         Ok(s) => s,
         Err(e) => return e,
     };
+    let volume_plan = match volumes::plan(&project, &services, &toml.volumes) {
+        Ok(p) => p,
+        Err(e) => return CliExit::Error(e),
+    };
+    // 計画に写したので外す（`create_argv` は、写す先の無いフィールドとして `volumes` を断る）。
+    for spec in services.values_mut() {
+        spec.volumes.clear();
+    }
 
     // pasta フラグの整合: ユーザー定義ネットワークに付くサービスが無ければ、ストアに触れる前に拒否する。
-    // 参照名の検証（予約名・未定義）は stack の `plan_networks` が `up()` の冒頭で行う（起動ゼロ）。
+    // 参照名の検証（予約名・未定義）は、下の `check_up` が副作用の前に行う。
     if global.pasta.is_some() && services.values().all(|s| s.networks.is_empty()) {
         return err(
             ErrorCode::InvalidArgument,
@@ -568,11 +577,40 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         prepared.insert(name.clone(), p);
     }
 
-    // 3b. `ports`（`--publish`）の意味検証を副作用の前に行う（構文・ユーザー定義ネットワークとの組・rootless のみ）。
+    // 3b. 起動順（循環・未定義・`completed`）とネットワークの計画を、`up()` の冒頭と同じ検査で副作用の前に確かめる（STACK-8）。
+    let up_project = UpProject {
+        services: &services,
+        networks: &toml.networks,
+    };
+    if let Err(f) = check_up(&up_project) {
+        return failure_exit(&f);
+    }
+    let cli_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => {
+            return err(
+                ErrorCode::FailedPrecondition,
+                "cannot resolve the cli executable path",
+            );
+        }
+    };
+
+    // `ports`（`--publish`）の意味検証を副作用の前に行う（構文・ユーザー定義ネットワークとの組・rootless のみ）。
     // 子の `create` が同じ検証でネットワーク作成後に拒否する事態を防ぐ（STACK-8・NET-9・SEC-1・#4734）。
     if let Err(e) = check_ports(&services, &toml.networks) {
         return CliExit::Error(e);
     }
+
+    // 3c. named volume の bind mount も、`start` で初めて落ちないよう副作用の前に検査する（STACK-8・SEC-1）。
+    let volume_root = match volumes::bind_all(
+        &volume_plan,
+        &mut prepared,
+        &state_root,
+        resolve_publish_privilege,
+    ) {
+        Ok(r) => r,
+        Err(e) => return CliExit::Error(e),
+    };
 
     // 同じプロジェクトの並行する `up` を排他する。ロックファイルは状態ルートに `.stack` を作るため、拒否経路（事前検査）が
     // すべて済んでから取る（拒否は副作用ゼロ。STACK-8・SEC-1・#4734）。取った後に、待っていた間に別の `up` が
@@ -613,17 +651,16 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         }
     }
 
-    // 4. 副作用はここから。
-    let ledger: SharedLedger = Rc::new(std::cell::RefCell::new(Ledger::default()));
-    let cli_exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(_) => {
-            return err(
-                ErrorCode::FailedPrecondition,
-                "cannot resolve the cli executable path",
-            );
+    // 4. 副作用はここから。ボリュームは、同じ ID のコンテナが無いと確かめ終えたここで attach する。
+    if let Some(root) = volume_root {
+        let recorder = Arc::new(OpRecorder::new());
+        let provisioned = volumes::provision(root, &mut prepared, &store, &recorder);
+        export_ops(&recorder, std::env::var_os(OP_LOG_ENV).as_deref());
+        if let Err(e) = provisioned {
+            return CliExit::Error(e);
         }
-    };
+    }
+    let ledger: SharedLedger = Rc::new(std::cell::RefCell::new(Ledger::default()));
     let (create_deadline, start_deadline) = LauncherConfig::production_deadlines();
     let mut launcher = ProductionServiceLauncher::new(LauncherConfig {
         cli_exe,
@@ -640,10 +677,6 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
     let mut observer = StateObserver::new(std::sync::Arc::clone(&store), Rc::clone(&ledger));
     let mut health = StateHealth::new(std::sync::Arc::clone(&store), Rc::clone(&ledger));
     let mut clock = UpClock::new();
-    let up_project = UpProject {
-        services: &services,
-        networks: &toml.networks,
-    };
     match up(
         &up_project,
         &mut launcher,

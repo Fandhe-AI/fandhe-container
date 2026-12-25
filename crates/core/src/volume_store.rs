@@ -10,7 +10,7 @@
 //! - 信頼境界: コンテナへ渡すのは `_data/` だけ。その所有者・モードはコンテナが変えうるので種別しか検査しない。
 //!   ルートとその祖先は開くときに、`<名前>/` は attach・remove・inspect・`data_path` のたびに `trusted_dir` の検査
 //!   （状態ルートと同じ水準）を通す。detach は 0700 のルートの下の記録の名前だけを見る
-//! - 実装状況（REPAIR-3）: `up` からは未接続（#4950）。ホストのパスの attach（`VolumeSource::Bind`）は `Unimplemented`
+//! - 実装状況（REPAIR-3）: ホストのパスの attach（`VolumeSource::Bind`）は `Unimplemented`
 //! - 制約: 期限があるのはロックの待ちと中身の削除で、ほかのファイル操作は止められない（呼び出し側が期限を付ける。REPAIR-5）。
 //!   容量の上限は無い。大文字小文字を区別しない FS では、表記だけ違う名前を同時に持てない（作成は `AlreadyExists`、
 //!   ほかの操作は `NotFound`。別の名前の実体は返さない。IO-5）。

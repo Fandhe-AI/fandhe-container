@@ -12,10 +12,12 @@
 //! | `DependencyObserver` / `HealthSource` | [`observe`]: 今回の `up` が作ったものに限り、状態ストアの記録を読む |
 //! | `NetworkProvisioner` | [`provision`]: `network ls` / `network create` と同じ経路で定義の存在確認と作成 |
 //!
+//! named volume はポートを使わず、`up()` を呼ぶ前に [`volumes`] が用意して `config.json` の `mounts` に載せる。
+//!
 //! # 実装済みを装わない（REPAIR-3）
 //! - `ps`・プロジェクト単位の `logs` の CLI 結線は未実装（後続 issue）。ID の導出（`ServiceContainerId::derive`）と
 //!   プロジェクト名の解決（`resolve_project_name`）は stack の同じ関数を使うため、結線時に食い違わない（`down` は結線済み）。
-//! - `healthcheck`・`volumes`・`deploy`・`restart` 等、`create` に写す先が無いフィールドは `UNIMPLEMENTED` で拒否する
+//! - `healthcheck`・`deploy`・`restart` 等、`create` に写す先が無いフィールドは `UNIMPLEMENTED` で拒否する
 //!   （詳細は `docs/design/stack-up-wiring.md`）。このため `depends_on: healthy` は健康状態が書かれず期限切れになる。
 //! - 既存コンテナの再利用（compose の冪等な `up`）は無い。同じ ID の記録があれば `ALREADY_EXISTS` で失敗する。
 //! - イメージは pull しない（pull 済みが前提。`--image-root` 必須）。イメージの `User` が名前のときは `UNIMPLEMENTED`。

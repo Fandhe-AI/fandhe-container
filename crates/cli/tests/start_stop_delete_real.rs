@@ -23,7 +23,8 @@
 //!
 //! 起動オプション・cap・read-only の観測は `scenario_body`・`check_expected_masks`・`OPT_ROOT_RO_LINE` の doc、`state` と `kill` は
 //! `expect_state` の doc、成功行と失敗行の書式は `main` の doc、プローブの寿命と SIGTERM は `probe` の doc、
-//! named volume の中身と所有者（CRI-7・STACK-8・SEC-5・#4950）は `check_volume` の doc を参照。
+//! named volume の中身と所有者（CRI-7・STACK-8・SEC-5・#4950）は `check_volume`、`up` → `down --volumes`（#5938）は
+//! `check_down_volumes` の doc を参照。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -105,6 +106,18 @@ mod precondition;
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
+// 本試験が使うのは 1 層のイメージの公開だけ（ほかの項目は共有先の別の試験が使う）。
+#[allow(dead_code)]
+#[path = "support/image_fixture.rs"]
+mod image_fixture;
+
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 mod linux {
     use std::fs;
     use std::io::{ErrorKind, Read, Write as _};
@@ -125,12 +138,15 @@ mod linux {
         VolumeProvider as _, VolumeSource,
     };
     use fandhe_container_core::volume_store::{FileVolumeStore, VolumeRoot};
+    use fandhe_container_oci::image_management::ImageStore;
     use fandhe_container_supervisor::container_options::store::GENERATION_ANNOTATION;
     use fandhe_container_supervisor::start_entry::resolve_self_launch_privilege;
 
-    /// `start` を待つ上限（CLI 自身の受信期限より長く取る。REPAIR-5）。
+    use super::image_fixture::{Entry, seed_image, tar_of};
+
+    /// `start` と、子の CLI を順に呼ぶ `up`・`down` を待つ上限（CLI 自身の受信期限より長く取る。REPAIR-5）。
     const START_TIMEOUT: Duration = Duration::from_secs(90);
-    /// `start` 以外の CLI を待つ上限（REPAIR-5）。
+    /// それ以外の CLI を待つ上限（REPAIR-5）。
     const CLI_TIMEOUT: Duration = Duration::from_secs(30);
     /// kill 後の回収・出力収集の上限（REPAIR-5）。
     const REAP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -191,6 +207,8 @@ mod linux {
     /// named volume の実体名（`up` と同じ `<project>.<名前>`）と、コンテナ内のマウント先（CRI-7・#4950）。
     const VOLUME_NAME: &str = "ssd.data";
     const VOLUME_DESTINATION: &str = "/vol";
+    /// `up --project-name ssd` のサービス `web` のコンテナ ID（#5938）。ボリューム `data` の実体名は [`VOLUME_NAME`] になる。
+    const UP_CONTAINER: &str = "ssd.web";
     /// コンテナの uid 1 が持つ、named volume の中の書き込み不可のディレクトリ（SEC-5・#5921）。
     /// 中のファイルはホストの実効 uid では消せない（親が実行ユーザーのものでも、この木は `EACCES` になる）。
     const SUBORDINATE_DIR: &str = "subordinate";
@@ -513,6 +531,9 @@ mod linux {
                 );
                 println!(
                     "start_stop_delete_real: cli start mounted one named volume into 5 containers in turn; the lines they wrote as uid 0 survived each delete, owned by the host user; volume rm refused the volume while attached and removed it after detach"
+                );
+                println!(
+                    "start_stop_delete_real: cli start under up wrote a named volume; down --volumes stopped and removed the container, then removed the volume and left only the lock in the volume root"
                 );
                 println!(
                     "start_stop_delete_real: cli start ran the container under the production launcher; stop recorded Stopped(43); delete left no cgroup, state dir, control socket or logs"
@@ -1632,6 +1653,9 @@ mod linux {
         // 17. named volume の中身（CRI-7・STACK-8・SEC-5・#4950）
         check_volume(&cli, &root_s, &data_home, &volumes, &volume_data, &id)?;
         cleanup.armed = false;
+        // 18. `up` → `down --volumes`（STACK-8・CRI-7・SEC-5・#5938）
+        check_down_volumes(&mut cleanup, &data_home, &volume_data)?;
+        wait_supervisor_exit(&sup_needle, &root_needle, "the up supervisor to exit")?;
         Ok(scope_present)
     }
 
@@ -2005,18 +2029,7 @@ mod linux {
         if owner != uid {
             return Err(format!("volume file is owned by uid {owner}"));
         }
-        // 範囲の写像で起動する環境では、実行ユーザーが消せない木が 1 つある（`start` と同じ解決で見分ける）。
-        let ranged = matches!(
-            resolve_self_launch_privilege(),
-            Ok((IsolationPrivilege::RootlessSubordinateIds, _))
-        );
-        let foreign = fs::metadata(data.join(SUBORDINATE_DIR))
-            .is_ok_and(|m| m.is_dir() && m.uid() != uid && m.mode() & 0o222 == 0);
-        if foreign != ranged {
-            return Err(format!(
-                "subordinate tree: want {ranged} (ranged mapping), got {foreign}"
-            ));
-        }
+        let ranged = check_subordinate_tree(data)?;
         if !ranged {
             println!(
                 "start_stop_delete_real: volume rm of a tree owned by a subordinate id not applicable (single id mapping)"
@@ -2050,13 +2063,135 @@ mod linux {
             .detach_container(id)
             .map_err(|e| format!("detach the volume: {e:?}"))?;
         expect_ok(&rm()?, "volume rm")?;
-        let root = data_home.join("fandhe-container/volumes");
-        let mut left = list_prefixed(&root, "")?;
-        left.sort();
-        if left != ["@lock"] {
-            return Err(format!("volume root after volume rm: {left:?}"));
-        }
+        expect_empty_volume_root(data_home, "volume rm")?;
         refused(&rm()?, 3, "NOT_FOUND", "volume not found")
+    }
+
+    /// 範囲の写像で起動する環境では、実行ユーザーが消せない木がボリュームに 1 つある（`start` と同じ解決で見分ける）。
+    /// 戻り値は範囲の写像か。
+    fn check_subordinate_tree(data: &Path) -> Result<bool, String> {
+        let uid = effective_uid()?;
+        let ranged = matches!(
+            resolve_self_launch_privilege(),
+            Ok((IsolationPrivilege::RootlessSubordinateIds, _))
+        );
+        let foreign = fs::metadata(data.join(SUBORDINATE_DIR))
+            .is_ok_and(|m| m.is_dir() && m.uid() != uid && m.mode() & 0o222 == 0);
+        if foreign != ranged {
+            return Err(format!(
+                "subordinate tree: want {ranged} (ranged mapping), got {foreign}"
+            ));
+        }
+        Ok(ranged)
+    }
+
+    /// ボリュームの置き場に `@lock` だけが残っていること（消し残しの `@trash-<番号>` も無い）。
+    fn expect_empty_volume_root(data_home: &Path, what: &str) -> Result<(), String> {
+        let left = list_prefixed(&data_home.join("fandhe-container/volumes"), "")?;
+        if left != ["@lock"] {
+            return Err(format!("volume root after {what}: {left:?}"));
+        }
+        Ok(())
+    }
+
+    /// STACK-8・CRI-7・SEC-5・#5938: `up` のコンテナが subuid の所有の木を置いた named volume を、実バイナリの
+    /// `down --volumes` が、コンテナを止めて削除した後に消すこと。表に `removed` が並び、終了コードは 0。
+    ///
+    /// - 前提: 同じ名前のボリュームは無い（[`check_volume`] が消した後に呼ぶ）
+    /// - stderr は照合しない。`down` は `stop` の直後に `delete` を呼ぶので、supervisor が終わる前ならログの削除の警告が
+    ///   出うる（終了コードは 0 のまま）
+    fn check_down_volumes(c: &mut Cleanup, data_home: &Path, data: &Path) -> Result<(), String> {
+        let images = c.work.join("images");
+        let (image, ld) = seed_probe_image(&images)?;
+        let project = c.work.join("project");
+        fs::create_dir(&project).map_err(|e| format!("mkdir project: {e}"))?;
+        let file = project.join("stack.toml");
+        let toml = format!(
+            "[services.web]\nimage = \"{image}\"\ncommand = [\"/probe\", \"--container-probe\"]\n\
+             volumes = [\"data:{VOLUME_DESTINATION}\"]\n\
+             [services.web.env]\nLD_LIBRARY_PATH = \"{ld}\"\n[volumes.data]\n"
+        );
+        fs::write(&file, toml).map_err(|e| format!("write stack.toml: {e}"))?;
+        let (cli, root) = (c.cli.clone(), c.root.clone());
+        let file = file.to_str().ok_or("project path is not UTF-8")?;
+        let images = images.to_str().ok_or("image root is not UTF-8")?;
+        let record = Path::new(&root).join(UP_CONTAINER);
+        let run = |command: &str, extra: &[&str]| {
+            let head = ["--root", &root, command, "--project-name", "ssd", "--file"];
+            run_cli_env(
+                &cli,
+                &[&head, &[file][..], extra].concat(),
+                &[("XDG_DATA_HOME", data_home)],
+                b"",
+                START_TIMEOUT,
+            )
+        };
+        let expect_table = |out: &RunOut, what: &str, want: &str| {
+            expect(
+                out.code == Some(0) && out.stdout == want,
+                &format!(
+                    "{what}: want exit 0 with {want:?}, got {:?} stdout={:?} stderr={:?}",
+                    out.code, out.stdout, out.stderr
+                ),
+            )
+        };
+
+        c.id = UP_CONTAINER.to_string();
+        let out = run("up", &["--image-root", images]);
+        // 記録ができていれば、ここからの失敗で後始末がコンテナを止めて消す。
+        c.armed = record.exists();
+        let want = format!("SERVICE\tCONTAINER\tNETWORK\nweb\t{UP_CONTAINER}\t-\n");
+        expect_table(&out?, "up", &want)?;
+
+        // `READY_TERM` は、ボリュームへの書き込みと SIGTERM のハンドラの登録を終えた印。
+        let mut last = String::new();
+        wait_until(STATE_TIMEOUT, "logs to contain READY_TERM (up)", || {
+            let out = run_cli(&cli, &["--root", &root, "logs", UP_CONTAINER], CLI_TIMEOUT);
+            last = out.map_or_else(|e| e, |o| format!("{}{}", o.stdout, o.stderr));
+            last.lines().any(|l| l == "stdout READY_TERM")
+        })
+        .map_err(|e| format!("{e}; last logs: {last:?}"))?;
+        check_subordinate_tree(data)?;
+
+        let out = run("down", &["--volumes"]);
+        c.armed = record.exists();
+        let want = format!(
+            "SERVICE\tCONTAINER\tRESULT\nweb\t{UP_CONTAINER}\tremoved\n\n\
+             VOLUME\tRESULT\n{VOLUME_NAME}\tremoved\n"
+        );
+        expect_table(&out?, "down --volumes", &want)?;
+        expect(!c.armed, "state dir remains after down --volumes")?;
+        expect_empty_volume_root(data_home, "down --volumes")
+    }
+
+    /// `/probe`（本試験の実行ファイル）とローダ・共有ライブラリだけの 1 層のイメージを `images` へ公開する。
+    /// 戻り値は digest と `LD_LIBRARY_PATH` の値。
+    fn seed_probe_image(images: &Path) -> Result<(String, String), String> {
+        use super::minimal_rootfs::loader_deps;
+        fs::create_dir(images).map_err(|e| format!("mkdir images: {e}"))?;
+        set_mode(images, 0o700)?;
+        let read = |path: &Path| fs::read(path).map_err(|e| format!("read {path:?}: {e}"));
+        let exe = std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(|e| format!("current_exe: {e}"))?;
+        let probe = read(&exe)?;
+        let libs = loader_deps::loaded_libraries(&exe).map_err(|e| format!("read maps: {e}"))?;
+        let mut paths = libs.clone();
+        paths.extend(loader_deps::elf_interp(&probe).map(PathBuf::from));
+        paths.sort();
+        paths.dedup();
+        let mut files = vec![("probe".to_string(), probe)];
+        for path in &paths {
+            let name = path.to_str().ok_or("library path is not UTF-8")?;
+            files.push((name.trim_start_matches('/').to_string(), read(path)?));
+        }
+        let dirs = ["proc", "dev", "tmp", "etc", "vol"].map(Entry::Dir);
+        let files = files.iter().map(|(name, data)| Entry::Exec(name, data));
+        let layer = tar_of(&dirs.into_iter().chain(files).collect::<Vec<_>>());
+        let store = ImageStore::open(images).map_err(|e| format!("open image store: {e:?}"))?;
+        let seeded = seed_image(&store, "ssd-probe", &[layer], None, true);
+        let ld = loader_deps::ld_library_path(&libs);
+        Ok((seeded.manifest.as_str().to_string(), ld))
     }
 
     /// bundle（`config.json` と最小 rootfs）を作る。`/probe` は本試験の実行ファイルのコピー。

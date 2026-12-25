@@ -126,6 +126,7 @@ use crate::traits::{
     StateRecord, StateRevision, StateStore, SupervisionState, TerminationReason, TraitError,
     UpdateStateRequest,
 };
+use crate::trusted_dir::{TrustedDirs, private_dir_builder};
 
 /// 各コンテナの状態ファイル名（OCI-5）。
 pub const STATE_FILE_NAME: &str = "state.json";
@@ -287,6 +288,13 @@ const REVISION_FILE: &str = "@revision";
 const REVISION_INIT_PREFIX: &str = "@revision.init-";
 /// `@revision` として読み込む最大バイト数（u64 の 10 進表現は 20 桁）。
 const MAX_REVISION_FILE_BYTES: u64 = 32;
+
+/// 信頼検査のエラー文言に出す、状態ルートとその下の呼び名。
+const STATE_DIRS: TrustedDirs = TrustedDirs {
+    root: "state root",
+    dir: "state directory",
+    entry: "state entry",
+};
 
 fn err(code: ErrorCode, msg: &'static str) -> TraitError {
     TraitError::new(code, msg)
@@ -604,11 +612,9 @@ impl FileStateStore {
             }
             Err(_) => return Err(internal("failed to create the state root")),
         };
-        verify_root(&path)?;
         // 親パスの symlink を一度だけ解決して固定し、以降はその正規パスで操作する。
-        // 祖先ディレクトリの書き込み権限も検査する（親すり替え対策。詳細は verify_ancestors）。
-        let root = canonical_root(&path)?;
-        verify_ancestors(&root)?;
+        // 祖先ディレクトリの書き込み権限も検査する（親すり替え対策。詳細は `trusted_dir`）。
+        let root = STATE_DIRS.resolve_root(&path)?;
         // 作ったルートの dirent を永続化する（クラッシュでルートごと消えないように）。
         if created && let Some(parent) = root.parent() {
             sync_dir(parent)?;
@@ -677,7 +683,7 @@ impl FileStateStore {
             file: None,
         };
         let path = self.root.join(LOCK_FILE_NAME);
-        reject_symlink(&path)?;
+        STATE_DIRS.reject_symlink(&path)?;
         let mut opts = OpenOptions::new();
         opts.create(true).truncate(false).write(true);
         // state.json・@revision と同じ 0600 で作る（他ユーザーによるロック占有 DoS の防止）。
@@ -711,7 +717,7 @@ impl FileStateStore {
     fn record_file(&self, id: &ContainerId) -> Result<RecordEntry, TraitError> {
         let dir = self.record_dir(id);
         match fs::symlink_metadata(&dir) {
-            Ok(m) if m.is_dir() => verify_record_dir(&m, &dir)?,
+            Ok(m) if m.is_dir() => STATE_DIRS.verify_dir(&m, &dir)?,
             Ok(_) => {
                 return Ok(RecordEntry::Malformed(err(
                     ErrorCode::PermissionDenied,
@@ -1088,7 +1094,7 @@ impl StateStore for FileStateStore {
                 // 残骸ディレクトリの再利用。symlink などは read_record が拒否済みだが、
                 // 種別を再確認してから書く（多重防御）。
                 match fs::symlink_metadata(&dir) {
-                    Ok(m) if m.is_dir() => verify_record_dir(&m, &dir)?,
+                    Ok(m) if m.is_dir() => STATE_DIRS.verify_dir(&m, &dir)?,
                     _ => {
                         return Err(err(
                             ErrorCode::PermissionDenied,
@@ -1444,170 +1450,6 @@ fn ensure_supported_platform() -> Result<(), TraitError> {
     ))
 }
 
-/// macOS の拡張 ACL（mode bits を迂回して他者に書き込みを許せる）が `path` に付いていたら拒否する。
-/// 中身は解釈しない（付いているだけで拒否。fail-closed）。symlink は辿らない。
-/// 制約: 既定で deny の ACL が付いた場所（ホームディレクトリ等）の下には状態ルートを置けない。
-/// 前提: 検査するのはディレクトリ（祖先・ルート・`<id>/`）だけで、`state.json`・ロックファイル等の
-/// ファイル単位の ACL は見ない。ファイルは ACL の無い 0700 のディレクトリの下に本ストアが作るため、
-/// 継承される ACL は無く、後から ACL を付けられるのは所有者（自分）と root に限られる。
-#[cfg(target_os = "macos")]
-fn reject_extended_acl(path: &Path, message: &'static str) -> Result<(), TraitError> {
-    match crate::sys::has_extended_acl(path) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(err(ErrorCode::PermissionDenied, message)),
-        Err(_) => Err(internal("failed to inspect the ACL of a state entry")),
-    }
-}
-
-/// macOS 以外では拡張 ACL の検査は不要（Linux は mode bits と所有者で判定する）。
-#[cfg(not(target_os = "macos"))]
-fn reject_extended_acl(path: &Path, message: &'static str) -> Result<(), TraitError> {
-    let _ = (path, message);
-    Ok(())
-}
-
-/// 0700（unix）でディレクトリを作る builder。`let mut` が OS ごとに不要になる警告を避けるため
-/// 関数に切り出している。
-fn private_dir_builder() -> fs::DirBuilder {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-}
-
-/// 最終要素を除く親パスを正規化して結合し直す（最終要素は symlink でないこと検査済み）。
-fn canonical_root(path: &Path) -> Result<PathBuf, TraitError> {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(err(
-            ErrorCode::InvalidArgument,
-            "state root must have a parent directory",
-        ));
-    };
-    let parent = fs::canonicalize(parent)
-        .map_err(|_| internal("failed to resolve the state root parent"))?;
-    Ok(parent.join(name))
-}
-
-/// 祖先ディレクトリが第三者にすり替えられないか検査する。
-///
-/// 各祖先は、group / other 書き込み不可（sticky ビット付きは許可。`/tmp` 等）であり、
-/// root か現在のユーザーの所有でなければ（macOS は拡張 ACL があっても）`PermissionDenied`。Windows は `open` が先に
-/// 拒否するため本検査に到達しない（`#[cfg(unix)]` の枝は macOS でも型検査のためにコンパイルされる）。
-///
-/// 制約（未実装。REPAIR-3）: 検査と使用の間の TOCTOU を閉じるには、ディレクトリ fd を基点に
-/// `openat` 系で操作する必要がある。std には無く `sys` の unsafe ラッパーが要るため、
-/// 別タスクで扱う。現状は「正規パスの固定＋祖先の権限検査」による緩和にとどまる。
-fn verify_ancestors(root: &Path) -> Result<(), TraitError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        for ancestor in root.ancestors().skip(1) {
-            let meta = fs::metadata(ancestor)
-                .map_err(|_| internal("failed to inspect an ancestor of the state root"))?;
-            let mode = meta.mode();
-            if mode & 0o022 != 0 && mode & 0o1000 == 0 {
-                return Err(err(
-                    ErrorCode::PermissionDenied,
-                    "ancestor of the state root must not be writable by group or others",
-                ));
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if meta.uid() != 0 && meta.uid() != crate::sys::effective_uid() {
-                return Err(err(
-                    ErrorCode::PermissionDenied,
-                    "ancestor of the state root must be owned by root or the current user",
-                ));
-            }
-            reject_extended_acl(
-                ancestor,
-                "ancestor of the state root must not have an extended ACL",
-            )?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = root;
-    Ok(())
-}
-
-/// 状態ルートが信頼できるか検査する（symlink・種別・所有者・権限ビット）。
-///
-/// 既存のルートも新規作成時と同じ 0700 に限る（group / other の権限ビットが 1 つでもあれば拒否）。
-/// 読み取り・実行ビットだけでも、他ユーザーがコンテナ ID を列挙できてしまうため（OCI-5 の配置）。
-fn verify_root(path: &Path) -> Result<(), TraitError> {
-    let meta =
-        fs::symlink_metadata(path).map_err(|_| internal("failed to inspect the state root"))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(err(
-            ErrorCode::PermissionDenied,
-            "state root must be a directory and not a symlink",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o077 != 0 {
-            return Err(err(
-                ErrorCode::PermissionDenied,
-                "state root must not be accessible by group or others",
-            ));
-        }
-        // 所有者検査は euid を取れる Linux・macOS のみ。他 OS は `open` が先に拒否する。
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if meta.uid() != crate::sys::effective_uid() {
-            return Err(err(
-                ErrorCode::PermissionDenied,
-                "state root must be owned by the current user",
-            ));
-        }
-    }
-    reject_extended_acl(path, "state root must not have an extended ACL")?;
-    Ok(())
-}
-
-/// レコードディレクトリ `<id>/` が第三者に改変されないか検査する。
-///
-/// group / other の権限ビットが 1 つでもあれば（0700 限定）、または所有者が現在のユーザーで
-/// なければ `PermissionDenied`（残存ディレクトリの再利用・読み取り前に呼ぶ。`state.json` 改変・
-/// bundle すり替えの防止。OCI-5）。macOS は拡張 ACL があっても拒否する。Windows は `open` が先に拒否するため
-/// 本検査に到達しない。
-fn verify_record_dir(meta: &fs::Metadata, path: &Path) -> Result<(), TraitError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o077 != 0 {
-            return Err(err(
-                ErrorCode::PermissionDenied,
-                "state directory must not be accessible by group or others",
-            ));
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if meta.uid() != crate::sys::effective_uid() {
-            return Err(err(
-                ErrorCode::PermissionDenied,
-                "state directory must be owned by the current user",
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = meta;
-    reject_extended_acl(path, "state directory must not have an extended ACL")?;
-    Ok(())
-}
-
-fn reject_symlink(path: &Path) -> Result<(), TraitError> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(err(
-            ErrorCode::PermissionDenied,
-            "state entry must not be a symlink",
-        )),
-        _ => Ok(()),
-    }
-}
-
 /// `bundle` を `state.json` に書ける値か検証し、UTF-8 の文字列として返す（バイト長の上限・UTF-8）。
 ///
 /// 書き込み（`from_record`）・読み込み（`into_record`）・`create` のロック前検証で共通に使う。
@@ -1743,7 +1585,7 @@ fn write_and_rename(
     file.sync_all()
         .map_err(|_| internal("failed to sync the temporary file"))?;
     drop(file);
-    reject_symlink(dest)?;
+    STATE_DIRS.reject_symlink(dest)?;
     fs::rename(tmp, dest).map_err(|_| internal("failed to replace the state file"))
 }
 
@@ -3298,6 +3140,159 @@ mod platform_tests {
         assert!(!e.message_truncated());
         assert!(!root.exists());
         assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+    }
+}
+
+/// 状態ルートの信頼検査の文言・コード・呼ぶ順の試験（OCI-5・SEC-4・REPAIR-12・#4950）。Linux と macOS で走る。
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod trust_check_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    /// 正規化済みの作業ディレクトリ（macOS の `temp_dir` は symlink の下にある）と、後始末の guard。
+    fn scratch(tag: &str) -> (PathBuf, crate::scratch_root::ScratchDir) {
+        let guard = crate::scratch_root::ScratchDir::new(
+            &format!("fandhe-ss-trust-{tag}"),
+            Duration::from_secs(10),
+        );
+        (fs::canonicalize(guard.path()).expect("temp dir"), guard)
+    }
+
+    fn mkdir(path: &Path, mode: u32) {
+        fs::create_dir(path).expect("mkdir");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    fn open_at(path: &Path) -> Result<FileStateStore, TraitError> {
+        FileStateStore::open(StateRoot::from_override(path.to_path_buf()).expect("root"))
+    }
+
+    #[track_caller]
+    fn assert_err<T: std::fmt::Debug>(r: Result<T, TraitError>, code: &str, message: &str) {
+        let e = r.unwrap_err();
+        assert_eq!((e.code().as_str(), e.message()), (code, message));
+    }
+
+    const ROOT_KIND: &str = "state root must be a directory and not a symlink";
+    const ROOT_MODE: &str = "state root must not be accessible by group or others";
+    const ANCESTOR_MODE: &str =
+        "ancestor of the state root must not be writable by group or others";
+
+    /// ルート自身の検査（種別 → 権限ビット）の文言。
+    #[test]
+    fn sec4_4950_root_checks_report_fixed_messages() {
+        let (d, _guard) = scratch("root");
+        assert_err(
+            open_at(&d.join("missing").join("root")),
+            "NOT_FOUND",
+            "parent of the state root does not exist",
+        );
+        let real = d.join("real");
+        mkdir(&real, 0o700);
+        symlink(&real, d.join("link")).expect("symlink");
+        assert_err(open_at(&d.join("link")), "PERMISSION_DENIED", ROOT_KIND);
+        fs::write(d.join("file"), b"").expect("file");
+        assert_err(open_at(&d.join("file")), "PERMISSION_DENIED", ROOT_KIND);
+        for mode in [0o750, 0o701, 0o720] {
+            fs::set_permissions(&real, fs::Permissions::from_mode(mode)).expect("chmod");
+            assert_err(open_at(&real), "PERMISSION_DENIED", ROOT_MODE);
+        }
+        assert_eq!(fs::read_dir(&real).expect("read_dir").count(), 0);
+    }
+
+    /// 祖先は group / other の書き込みを拒み、sticky は許す。ルート自身の検査が祖先より先。
+    #[test]
+    fn sec4_4950_ancestor_checks_run_after_root_checks() {
+        let (d, _guard) = scratch("ancestor");
+        for mode in [0o770, 0o707] {
+            let parent = d.join(format!("p{mode:o}"));
+            mkdir(&parent, mode);
+            assert_err(
+                open_at(&parent.join("root")),
+                "PERMISSION_DENIED",
+                ANCESTOR_MODE,
+            );
+            // 2 段上の祖先も見る。
+            mkdir(&parent.join("mid"), 0o700);
+            assert_err(
+                open_at(&parent.join("mid").join("root")),
+                "PERMISSION_DENIED",
+                ANCESTOR_MODE,
+            );
+            mkdir(&parent.join("wide"), 0o755);
+            assert_err(
+                open_at(&parent.join("wide")),
+                "PERMISSION_DENIED",
+                ROOT_MODE,
+            );
+            symlink(parent.join("mid"), parent.join("link")).expect("symlink");
+            assert_err(
+                open_at(&parent.join("link")),
+                "PERMISSION_DENIED",
+                ROOT_KIND,
+            );
+        }
+        let sticky = d.join("sticky");
+        mkdir(&sticky, 0o1777);
+        open_at(&sticky.join("root")).expect("sticky ancestor is accepted");
+    }
+
+    /// 親の symlink は一度だけ解決し、以降は正規パスで操作する。
+    #[test]
+    fn oci5_4950_symlinked_parent_is_resolved_once() {
+        let (d, _guard) = scratch("parent");
+        mkdir(&d.join("real"), 0o700);
+        symlink(d.join("real"), d.join("link")).expect("symlink");
+        let store = open_at(&d.join("link").join("root")).expect("open");
+        assert_eq!(store.root(), d.join("real").join("root"));
+        let mode = fs::metadata(store.root()).expect("stat").permissions();
+        assert_eq!(mode.mode() & 0o7777, 0o700);
+    }
+
+    /// 祖先の検査は、親の symlink を解決した後の本当の親をたどる（リンクの置き場だけを見て通さない）。
+    #[test]
+    fn sec4_4950_ancestors_are_checked_on_the_resolved_path() {
+        let (d, _guard) = scratch("resolved");
+        mkdir(&d.join("open"), 0o770);
+        mkdir(&d.join("open").join("mid"), 0o700);
+        symlink(d.join("open").join("mid"), d.join("link")).expect("symlink");
+        assert_err(
+            open_at(&d.join("link").join("root")),
+            "PERMISSION_DENIED",
+            ANCESTOR_MODE,
+        );
+    }
+
+    /// 記録のディレクトリとロックファイルの検査の文言（`get` と `create` の両方）。
+    #[test]
+    fn sec4_4950_entry_checks_report_fixed_messages() {
+        let (d, _guard) = scratch("entry");
+        let root = d.join("root");
+        let store = open_at(&root).expect("open");
+        let id = ContainerId::new("web").expect("id");
+        let create = CreateStateRequest::new(
+            ContainerStatus::created(id.clone(), None),
+            PathBuf::from("/b"),
+        )
+        .expect("request");
+        mkdir(&root.join("web"), 0o750);
+        let message = "state directory must not be accessible by group or others";
+        assert_err(
+            store.get(&GetStateRequest::new(id.clone())),
+            "PERMISSION_DENIED",
+            message,
+        );
+        assert_err(store.create(&create), "PERMISSION_DENIED", message);
+
+        let lock = root.join(LOCK_FILE_NAME);
+        fs::remove_file(&lock).expect("remove lock");
+        symlink(d.join("elsewhere"), &lock).expect("symlink");
+        assert_err(
+            store.get(&GetStateRequest::new(id)),
+            "PERMISSION_DENIED",
+            "state entry must not be a symlink",
+        );
+        assert!(!d.join("elsewhere").exists());
     }
 }
 

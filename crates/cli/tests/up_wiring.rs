@@ -192,6 +192,12 @@ impl Dirs {
         )
     }
 
+    /// 手で作った `.stack` を、`up` が作るのと同じ 0700 にする（緩いと状態ストアの一覧が失敗する）。
+    fn seal_stack_dir(&self) {
+        let mode = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(self.state.join(".stack"), mode).expect("chmod");
+    }
+
     /// 拒否の後も、bundle・ネットワーク定義・コンテナの記録が一切作られていない。
     fn assert_no_side_effects(&self) {
         assert!(
@@ -1080,6 +1086,7 @@ fn stack8_oci7_sec1_5911_up_keeps_a_rootfs_it_cannot_verify() {
     let rootfs = d.state.join(".stack/bundles/shop.web/rootfs");
     std::fs::create_dir_all(&rootfs).expect("rootfs");
     std::fs::write(rootfs.join("kept"), "user data").expect("kept");
+    d.seal_stack_dir();
 
     let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
     assert_eq!((code, stdout.as_str()), (4, ""), "{stderr}");
@@ -1098,6 +1105,69 @@ fn stack8_oci7_sec1_5911_up_keeps_a_rootfs_it_cannot_verify() {
         b"user data"
     );
     assert!(!d.state.join("shop.web").exists());
+}
+
+/// STACK-8・SEC-1・OCI-7・#5915: `rootfs/` が残る bundle を別の ID の記録が指していれば、`up` は副作用の前に
+/// `ALREADY_EXISTS`（4）で断り、`config.json`・`env/`・`rootfs/` に触れない。別名の経路でも、相手の bundle を
+/// 確かめられないときも同じ。先に起動するサービス（`app`）の bundle と記録、ボリュームも作らない。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_oci7_5915_up_keeps_a_bundle_used_by_another_container() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        ContainerId, ContainerStatus, CreateStateRequest, StateStore as _,
+    };
+    let d = Dirs::rootless("up-foreign");
+    let image = seed(&d);
+    let service = format!("image = \"{image}\"\ncommand = [\"/no-such-command\"]\n");
+    let toml = d.write_toml(&format!(
+        "[services.app]\n{service}volumes = [\"db:/data\"]\n[services.web]\n{service}[volumes.db]\n"
+    ));
+    let store = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("store");
+    let other = ContainerId::new("other").expect("id");
+    let record = |bundle: &Path| {
+        let status = ContainerStatus::created(other.clone(), None);
+        let req = CreateStateRequest::new(status, bundle.to_path_buf()).expect("request");
+        store.create(&req).expect("record");
+    };
+    let bundle = d.state.join(".stack/bundles/shop.web");
+    let files = ["config.json", "env/mine.env", "rootfs/kept"];
+    for f in files {
+        let f = bundle.join(f);
+        std::fs::create_dir_all(f.parent().expect("parent")).expect("bundle");
+        std::fs::write(f, "user data").expect("file");
+    }
+    d.seal_stack_dir();
+    let alias = d.base.join("alias");
+    std::os::unix::fs::symlink(&bundle, &alias).expect("alias");
+    // 通常ファイルの下の経路は、実行者の権限に依らず `NotFound` 以外で stat に失敗する。
+    let unreadable = toml.join("bundle");
+
+    let used = "the service bundle is used by another container (web -> other)";
+    let unverified = "cannot verify that no other container uses the service bundle (web)";
+    for (path, message) in [(&bundle, used), (&alias, used), (&unreadable, unverified)] {
+        record(path);
+        let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+        assert_eq!(
+            (code, stdout.as_str(), stderr.as_str()),
+            (4, "", code_line("ALREADY_EXISTS", message).as_str()),
+            "{path:?}"
+        );
+        for f in files {
+            let body = std::fs::read(bundle.join(f)).expect(f);
+            assert_eq!(body, b"user data", "{path:?}: {f}");
+        }
+        assert!(!d.state.join(".stack/bundles/shop.app").exists());
+        assert!(!d.state.join("shop.app").exists());
+        assert!(!volume_root(&d).join("shop.db").exists());
+        std::fs::remove_dir_all(d.state.join("other")).expect("remove the record");
+    }
+
+    // 相手の bundle がもう無ければ別物とみなし、断らずに進む（`app` の create まで届く）。
+    record(&d.base.join("gone"));
+    d.up(&toml, &["--project-name", "shop"]);
+    assert!(d.state.join("shop.app").exists());
 }
 
 /// STACK-8・#5911: 起動済みのプロジェクトへの 2 回目の `up` は、記録があるので `ALREADY_EXISTS`（4）で断る。

@@ -1005,7 +1005,9 @@ mod linux {
 
     /// `len` バイトのイメージ config（空の JSON を空白で埋める）。
     fn config_body(len: usize) -> Vec<u8> {
-        format!("{:<len$}", "{}").into_bytes()
+        let mut body = b"{}".to_vec();
+        body.resize(len, b' ');
+        body
     }
 
     fn config_name(len: usize) -> String {

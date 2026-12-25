@@ -867,10 +867,14 @@ mod linux {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.subsec_nanos())
                 .unwrap_or(0);
-            let dir = scratch_root().join(format!(
+            Self::at(scratch_root().join(format!(
                 "fandhe-prodlaunch-{tag}-{}-{nanos}",
                 std::process::id()
-            ));
+            )))
+        }
+
+        /// `dir` に作る（親は既にあること）。
+        fn at(dir: PathBuf) -> Self {
             std::fs::create_dir(&dir).expect("exclusively create bundle dir");
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                 .expect("chmod bundle dir");
@@ -1183,7 +1187,7 @@ mod linux {
 
     struct Env {
         store: FileStateStore,
-        _root: Bundle,
+        state_dir: Bundle,
         launcher: Arc<dyn ProcessLauncher>,
         recorder: OpRecorder,
     }
@@ -1390,7 +1394,7 @@ mod linux {
         let launcher: Arc<dyn ProcessLauncher> = Arc::new(launcher);
         let env = Env {
             store,
-            _root: state_dir,
+            state_dir,
             launcher,
             recorder: OpRecorder::new(),
         };
@@ -1406,7 +1410,8 @@ mod linux {
         scenario_b_failed_launch_leaves_nothing(&env, tag);
         scenario_c_multithreaded_refused(&env, tag);
         scenario_dropped_handle_confirmed(&env, tag);
-        scenario_d_bind_mount(&env, tag);
+        scenario_d_bind_mount(&env, tag, false);
+        scenario_d_bind_mount(&env, tag, true);
         scenario_u_rslave_bind(&env, tag);
         scenario_dev_binds(&env, tag, false);
         scenario_dev_binds(&env, tag, true);
@@ -1735,10 +1740,24 @@ mod linux {
     /// シナリオ D: `mounts[]` の `/data` の bind mount（`rw`）が start と本番 launcher を通って適用される（OCI-4・IO-8・SEC-1）。
     /// コンテナ内が bind 先へ書いた内容がホスト側の元に完全一致で現れ、mountinfo 上の `/data` のオプションに
     /// `rw`・`nosuid`・`nodev` が含まれる。
-    fn scenario_d_bind_mount(env: &Env, tag: u32) {
+    ///
+    /// `in_state_root` では `up` と同じく bundle を状態ルートの中に置き、rootfs の中で閉じたハードリンクも作る（STACK-8・#5944）。
+    /// bind の適用の時点では `rootfs/proc` が載っており、状態ルートの走査がそこへ降りると拒否になる。
+    fn scenario_d_bind_mount(env: &Env, tag: u32, in_state_root: bool) {
         let src = Bundle::new("d-src");
-        let bundle = Bundle::new("d");
+        let bundle = if in_state_root {
+            let bundles = env.state_dir.dir.join("state/.stack/bundles");
+            std::fs::create_dir_all(&bundles).expect("create bundles dir");
+            Bundle::at(bundles.join("d"))
+        } else {
+            Bundle::new("d")
+        };
         let ld = make_rootfs(&bundle.rootfs(), true);
+        if in_state_root {
+            let file = bundle.rootfs().join("tmp/linked");
+            std::fs::write(&file, b"x").expect("write linked file");
+            std::fs::hard_link(&file, bundle.rootfs().join("tmp/alias")).expect("hard link");
+        }
         let mounts = json!([{
             "destination": BIND_DEST,
             "type": "bind",
@@ -1746,7 +1765,8 @@ mod linux {
             "options": ["bind", "rw"]
         }]);
         write_config(&bundle, &ld, &["--with-bind"], mounts);
-        let id = ContainerId::new(format!("pld{tag}")).expect("id");
+        let id = ContainerId::new(format!("pld{}{tag}", if in_state_root { "s" } else { "" }))
+            .expect("id");
         do_create(env, &bundle, &id);
 
         wait_single_thread();
@@ -1781,9 +1801,15 @@ mod linux {
             assert!(opts.contains(&"nodev"), "{opts:?}");
             let on_host = std::fs::read_to_string(src.dir.join(BIND_FILE)).expect("host file");
             assert_eq!(on_host, BIND_CONTENT);
-            println!(
-                "production_launcher: scenario=bind-mount pid={pid} dest={BIND_DEST} visible on host, nosuid+nodev"
-            );
+            if in_state_root {
+                println!(
+                    "production_launcher: scenario=bind-mount pid={pid} dest={BIND_DEST} with the bundle inside the state root"
+                );
+            } else {
+                println!(
+                    "production_launcher: scenario=bind-mount pid={pid} dest={BIND_DEST} visible on host, nosuid+nodev"
+                );
+            }
         }));
         let (_record, process) = started.into_parts();
         let terminated = process.terminate(timeout());
@@ -3374,7 +3400,7 @@ mod linux {
             Arc::new(build_subordinate_launcher().expect("build subordinate launcher"));
         let env = Env {
             store,
-            _root: state_dir,
+            state_dir,
             launcher: Arc::clone(&launcher),
             recorder: OpRecorder::new(),
         };
@@ -3423,7 +3449,7 @@ mod linux {
     /// start 後の改名・別の bind mount による別名は、namespace 内の mount 権限が要るため本試験の範囲外
     /// （`exec::mount_binds` の単体試験が inode の鎖で照合する）。
     fn scenario_e_state_root_bind_refused(env: &Env, tag: u32) {
-        let state_root = env._root.dir.join("state");
+        let state_root = env.state_dir.dir.join("state");
         let alias_dir = Bundle::new("e-alias");
         let alias = alias_dir.dir.join("state-alias");
         std::os::unix::fs::symlink(&state_root, &alias).expect("symlink alias of state root");
@@ -3628,8 +3654,8 @@ mod linux {
         let id = ContainerId::new(format!("plh{tag}")).expect("id");
         do_create(env, &bundle, &id);
 
-        let state_root = env._root.dir.join("state");
-        let moved = env._root.dir.join("state-moved");
+        let state_root = env.state_dir.dir.join("state");
+        let moved = env.state_dir.dir.join("state-moved");
         {
             let (from, to) = (state_root.clone(), moved.clone());
             *PRE_SPAWN_HOOK
@@ -5600,7 +5626,7 @@ mod linux {
     /// ホストの権限で変わるため照合しない。
     fn scenario_q_exit_signal_via_relay(env: &Env, container: &Arc<ContainerCgroup>, tag: u32) {
         const SIGSYS: i32 = 31;
-        let log = env._root.dir.join("state").join(AUDIT_LOG_FILE_NAME);
+        let log = env.state_dir.dir.join("state").join(AUDIT_LOG_FILE_NAME);
         wait_single_thread();
         let relay = Arc::new(
             ControlAuditRelay::spawn(FileAuditSink::in_state_store(&env.store))

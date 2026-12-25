@@ -409,10 +409,13 @@ impl ProtectedFsRoot {
     #[cfg(target_os = "linux")]
     ///
     /// `scan_root` があれば呼び出しのたびに走査し直す。走査できない・項目数が多すぎる場合は「持つ」とみなす（fail-closed）。
-    pub(crate) fn has_hard_linked_files(&self) -> bool {
+    /// `own_rootfs` は [`state_tree_has_hard_links`] へそのまま渡す。
+    pub(crate) fn has_hard_linked_files(&self, own_rootfs: Option<OwnRootfs<'_>>) -> bool {
         match &self.scan_root {
-            Some(root) => state_tree_has_hard_links(std::path::Path::new(root), &self.scan_prune)
-                .unwrap_or(true),
+            Some(root) => {
+                state_tree_has_hard_links(std::path::Path::new(root), &self.scan_prune, own_rootfs)
+                    .unwrap_or(true)
+            }
             None => self.has_hard_linked_files,
         }
     }
@@ -434,12 +437,30 @@ impl ProtectedFsRoot {
 #[cfg(target_os = "linux")]
 const STATE_SCAN_MAX_ENTRIES: usize = 100_000;
 
+/// 起動中のコンテナ自身の rootfs（固定した fd から取ったホスト側パスと `(st_dev, st_ino)`）。
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) struct OwnRootfs<'a> {
+    pub(crate) path: &'a std::path::Path,
+    pub(crate) id: (u64, u64),
+}
+
 /// 状態ルート配下に、リンク数 2 以上の通常ファイルがあるかを調べる（SEC-1）。
 /// symlink は辿らない。読めない・項目数が `STATE_SCAN_MAX_ENTRIES` を超える場合は `None`（呼び出し側が「持つ」とみなす）。
 /// 走査から attach までの間に追加されるハードリンクは検出できない（残る競合。状態ルートへの書き込み権限が前提）。
 #[cfg(target_os = "linux")]
 /// `prune` に一致するパスのディレクトリには降りない（別 FS のマウントを、この FS の判定に混ぜない）。
-fn state_tree_has_hard_links(root: &std::path::Path, prune: &[String]) -> Option<bool> {
+///
+/// `own_rootfs` にも降りない（`up` の bundle は状態ルートの中にあり、`rootfs/proc` などは読めない。STACK-8）。
+/// - 条件: パスと `(st_dev, st_ino)` の両方が一致したディレクトリだけ（overlayfs では inode だけだと重なりうる）
+/// - 前提: rootfs の中のファイルが外に名前を持たないことは、起動のたびに `check_no_external_hardlinks` が先に確かめる
+///   （overlay では `mount_overlay_rootfs` が層ごとに）。状態ファイルの別名は rootfs の外の本体のリンク数で見つかる
+/// - 残余: `docs/api/bind-mounts.md`「制約と未対応」
+fn state_tree_has_hard_links(
+    root: &std::path::Path,
+    prune: &[String],
+    own_rootfs: Option<OwnRootfs<'_>>,
+) -> Option<bool> {
     use std::os::unix::fs::MetadataExt as _;
     let mut stack = vec![root.to_path_buf()];
     let mut seen = 0usize;
@@ -453,7 +474,10 @@ fn state_tree_has_hard_links(root: &std::path::Path, prune: &[String]) -> Option
             let meta = std::fs::symlink_metadata(entry.path()).ok()?;
             if meta.is_dir() {
                 let path = entry.path();
-                if prune.iter().any(|p| path == std::path::Path::new(p)) {
+                if prune.iter().any(|p| path == std::path::Path::new(p))
+                    || own_rootfs
+                        .is_some_and(|r| path == r.path && (meta.dev(), meta.ino()) == r.id)
+                {
                     continue;
                 }
                 stack.push(path);
@@ -1431,5 +1455,47 @@ mod tests {
         let r = audit_bind_mount_error(e, &many, None, &bad);
         assert!(matches!(r.error.kind(), BindMountErrorKind::TooMany { .. }));
         assert_ne!(r.delivery, AuditDelivery::Recorded);
+    }
+
+    /// SEC-1（#5944）: 走査が降りないのは、パスと `(st_dev, st_ino)` の両方が一致した自分の rootfs だけ。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec1_5944_scan_skips_own_rootfs_only_when_path_and_inode_match() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (_scratch, base) = crate::test_support::scratch_child("fandhe-oci-own", "state");
+        let id_of = |p: &std::path::Path| {
+            let m = std::fs::metadata(p).expect("metadata");
+            (m.dev(), m.ino())
+        };
+        let (own, other) = (base.join("own"), base.join("other"));
+        std::fs::create_dir(&own).expect("own");
+        std::fs::create_dir(&other).expect("other");
+        std::fs::write(own.join("a"), b"x").expect("write");
+        std::fs::hard_link(own.join("a"), own.join("b")).expect("link");
+        for (path, id, expected) in [
+            (&own, id_of(&own), false),
+            (&own, id_of(&other), true),
+            (&other, id_of(&own), true),
+        ] {
+            assert_eq!(
+                state_tree_has_hard_links(&base, &[], Some(OwnRootfs { path, id })),
+                Some(expected),
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(state_tree_has_hard_links(&base, &[], None), Some(true));
+        // 走査根そのものが自分の rootfs のときは外さない。
+        assert_eq!(
+            state_tree_has_hard_links(
+                &own,
+                &[],
+                Some(OwnRootfs {
+                    path: &own,
+                    id: id_of(&own)
+                })
+            ),
+            Some(true)
+        );
     }
 }

@@ -207,6 +207,9 @@ mod linux {
     const VOLUME_DESTINATION: &str = "/vol";
     /// `up --project-name ssd` のサービス `web` のコンテナ ID（#5938）。ボリューム `data` の実体名は [`VOLUME_NAME`] になる。
     const UP_CONTAINER: &str = "ssd.web";
+    /// 同じ `up` で `web` の後に起動するサービス `zeb` のコンテナ ID と、ボリューム `other` の実体名（#5946）。
+    const UP_SECOND_CONTAINER: &str = "ssd.zeb";
+    const UP_SECOND_VOLUME: &str = "ssd.other";
     /// コンテナの uid 1 が持つ、named volume の中の書き込み不可のディレクトリ（SEC-5・#5921）。
     /// 中のファイルはホストの実効 uid では消せない（親が実行ユーザーのものでも、この木は `EACCES` になる）。
     const SUBORDINATE_DIR: &str = "subordinate";
@@ -2095,6 +2098,9 @@ mod linux {
     /// STACK-8・CRI-7・SEC-5・#5938: `up` のコンテナが subuid の所有の木を置いた named volume を、実バイナリの
     /// `down --volumes` が、コンテナを止めて削除した後に消すこと。表に `removed` が並び、終了コードは 0。
     ///
+    /// サービスは 2 つで、イメージの層にハードリンクが 1 組ある。先に起動した `web` の rootfs の中のリンクが、後の `zeb` の
+    /// named volume の bind を拒否させないこと（STACK-8・CRI-7・SEC-1・#5946）も、`up` の成功で確かめる。
+    ///
     /// - 前提: 同じ名前のボリュームは無い（[`check_volume`] が消した後に呼ぶ）
     /// - stderr は照合しない。`down` は `stop` の直後に `delete` を呼ぶので、supervisor が終わる前ならログの削除の警告が
     ///   出うる（終了コードは 0 のまま）
@@ -2104,11 +2110,14 @@ mod linux {
         let project = c.work.join("project");
         fs::create_dir(&project).map_err(|e| format!("mkdir project: {e}"))?;
         let file = project.join("stack.toml");
-        let toml = format!(
-            "[services.web]\nimage = \"{image}\"\ncommand = [\"/probe\", \"--container-probe\"]\n\
-             volumes = [\"data:{VOLUME_DESTINATION}\"]\n\
-             [services.web.env]\nLD_LIBRARY_PATH = \"{ld}\"\n[volumes.data]\n"
-        );
+        let service = |name: &str, volume: &str| {
+            format!(
+                "[services.{name}]\nimage = \"{image}\"\ncommand = [\"/probe\", \"--container-probe\"]\n\
+                 volumes = [\"{volume}:{VOLUME_DESTINATION}\"]\n\
+                 [services.{name}.env]\nLD_LIBRARY_PATH = \"{ld}\"\n[volumes.{volume}]\n"
+            )
+        };
+        let toml = service("web", "data") + &service("zeb", "other");
         fs::write(&file, toml).map_err(|e| format!("write stack.toml: {e}"))?;
         let (cli, root) = (c.cli.clone(), c.root.clone());
         let file = file.to_str().ok_or("project path is not UTF-8")?;
@@ -2135,34 +2144,39 @@ mod linux {
         };
 
         c.id = UP_CONTAINER.to_string();
-        let out = run("up", &["--image-root", images]);
-        // 記録ができていれば、ここからの失敗で後始末がコンテナを止めて消す。
-        c.armed = record.exists();
-        let want = format!("SERVICE\tCONTAINER\tNETWORK\nweb\t{UP_CONTAINER}\t-\n");
-        expect_table(&out?, "up", &want)?;
-
-        // `READY_TERM` は、ボリュームへの書き込みと SIGTERM のハンドラの登録を終えた印。
-        let mut last = String::new();
-        wait_until(STATE_TIMEOUT, "logs to contain READY_TERM (up)", || {
-            let out = run_cli(&cli, &["--root", &root, "logs", UP_CONTAINER], CLI_TIMEOUT);
-            last = out.map_or_else(|e| e, |o| format!("{}{}", o.stdout, o.stderr));
-            last.lines().any(|l| l == "stdout READY_TERM")
-        })
-        .map_err(|e| format!("{e}; last logs: {last:?}"))?;
-        check_subordinate_tree(data)?;
-
+        let up = || {
+            let want = format!(
+                "SERVICE\tCONTAINER\tNETWORK\nweb\t{UP_CONTAINER}\t-\nzeb\t{UP_SECOND_CONTAINER}\t-\n"
+            );
+            expect_table(&run("up", &["--image-root", images])?, "up", &want)?;
+            // `READY_TERM` は、ボリュームへの書き込みと SIGTERM のハンドラの登録を終えた印。
+            for id in [UP_CONTAINER, UP_SECOND_CONTAINER] {
+                let mut last = String::new();
+                wait_until(STATE_TIMEOUT, "logs to contain READY_TERM (up)", || {
+                    let out = run_cli(&cli, &["--root", &root, "logs", id], CLI_TIMEOUT);
+                    last = out.map_or_else(|e| e, |o| format!("{}{}", o.stdout, o.stderr));
+                    last.lines().any(|l| l == "stdout READY_TERM")
+                })
+                .map_err(|e| format!("{id}: {e}; last logs: {last:?}"))?;
+            }
+            check_subordinate_tree(data)
+        };
+        let started = up();
+        // `down` は起動の成否によらず呼ぶ（後始末の `Cleanup` は `web` しか知らない）。残っていれば後始末が止めて消す。
         let out = run("down", &["--volumes"]);
         c.armed = record.exists();
+        started?;
         let want = format!(
-            "SERVICE\tCONTAINER\tRESULT\nweb\t{UP_CONTAINER}\tremoved\n\n\
-             VOLUME\tRESULT\n{VOLUME_NAME}\tremoved\n"
+            "SERVICE\tCONTAINER\tRESULT\nzeb\t{UP_SECOND_CONTAINER}\tremoved\n\
+             web\t{UP_CONTAINER}\tremoved\n\n\
+             VOLUME\tRESULT\n{VOLUME_NAME}\tremoved\n{UP_SECOND_VOLUME}\tremoved\n"
         );
         expect_table(&out?, "down --volumes", &want)?;
         expect(!c.armed, "state dir remains after down --volumes")?;
         expect_empty_volume_root(data_home, "down --volumes")
     }
 
-    /// `/probe`（本試験の実行ファイル）とローダ・共有ライブラリだけの 1 層のイメージを `images` へ公開する。
+    /// `/probe`（本試験の実行ファイル。ハードリンク 1 つつき）とローダ・共有ライブラリだけの 1 層のイメージを `images` へ公開する。
     /// 戻り値は digest と `LD_LIBRARY_PATH` の値。
     fn seed_probe_image(images: &Path) -> Result<(String, String), String> {
         use super::minimal_rootfs::loader_deps;
@@ -2185,7 +2199,15 @@ mod linux {
         }
         let dirs = ["proc", "dev", "tmp", "etc", "vol"].map(Entry::Dir);
         let files = files.iter().map(|(name, data)| Entry::Exec(name, data));
-        let layer = tar_of(&dirs.into_iter().chain(files).collect::<Vec<_>>());
+        // 層の中で閉じたハードリンク（busybox などのイメージと同じ形。#5946）。
+        let link = [Entry::HardLink("probe-alias", "probe")];
+        let layer = tar_of(
+            &dirs
+                .into_iter()
+                .chain(files)
+                .chain(link)
+                .collect::<Vec<_>>(),
+        );
         let store = ImageStore::open(images).map_err(|e| format!("open image store: {e:?}"))?;
         let seeded = seed_image(&store, "ssd-probe", &[layer], None, true);
         let ld = loader_deps::ld_library_path(&libs);

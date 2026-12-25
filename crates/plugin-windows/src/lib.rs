@@ -46,7 +46,7 @@ const STOP_MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60 - 120;
 /// - `exec`・`logs`・`up`: 対話・追従・長時間のため表の最大 [`MAX_RELAY_TIMEOUT`]（24 時間）
 /// - `image`・`create`: pull を伴いうるため 15 分。`start`・`kill`・`delete`: 2 分
 /// - `stop`: `--timeout` の猶予 + 2 分（上限は [`MAX_RELAY_TIMEOUT`]）。値の検証はゲスト側に任せ、読めない値は 0 とみなす。
-///   省いたときの猶予は `create --stop-timeout` の記録で決まり、中継からは見えないので [`STOP_MAX_TIMEOUT_SECS`] とみなす。
+///   省いたときの猶予は `create --stop-timeout` の記録で決まり、中継からは見えないので `STOP_MAX_TIMEOUT_SECS` とみなす。
 ///   止まらないことはゲスト側の `stop` が猶予の後に見つける（SUP-9）
 /// - それ以外・不明・サブコマンドなし: 60 秒
 pub fn relay_deadline(args: &[OsString]) -> Duration {

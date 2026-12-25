@@ -84,6 +84,7 @@
 //!   3 OS でコンパイルされるが使えるのは Linux・macOS で、Windows ホストの `FileStateStore::open` は設計上の恒久拒否
 //!   （`FailedPrecondition`。状態はゲスト内の Linux パスに置く。fail-closed）。
 //!   CLI と supervisor の書き込み排他（`@lock`＋期限つき `try_lock`＋revision による楽観的排他）の検証・明文化は TASK-157.9
+//! - `trusted_dir`: 自分だけが触れるディレクトリの所有者・モード・symlink・祖先・拡張 ACL の検査（`state_store` が使う。OCI-5・SEC-4）
 //! - `cgroups`: 委譲 cgroup v2 の検出・コンテナ用子 cgroup 作成・自プロセス退避の検証・controller 有効化・
 //!   `memory.max` / `memory.swap.max` / `cpu.max` 設定（Linux 限定。TASK-32.1・TASK-32.2・TASK-32.3・CORE-3）。
 //!   fork 後の子の `cgroup.procs` 参加フック `CgroupJoin`（TASK-32.4）と本番 launcher 側の受け口
@@ -209,6 +210,7 @@ mod flock_release_cases;
 mod flock_release_with_cases;
 pub mod tmpfs;
 pub mod traits;
+mod trusted_dir;
 
 /// 非 Linux ビルドの確認（CORE-1・TASK-27.5）。
 ///

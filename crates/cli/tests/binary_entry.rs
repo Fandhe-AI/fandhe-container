@@ -712,7 +712,7 @@ fn oci7_oci1_2377_create_unpack_through_the_real_entry() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // lock の 4 回は、残骸の回収（確定済みの読み取り・未確定の探索）と参照の登録・確定（#4781）。
+    // lock の 5 回は、config の参照（`StopSignal`）、残骸の回収（確定済みの読み取り・未確定の探索）、参照の登録・確定（#4781）。
     assert_op_log_groups(
         &log,
         &[&[
@@ -720,7 +720,7 @@ fn oci7_oci1_2377_create_unpack_through_the_real_entry() {
             ("image_ref_bind", 1, 0),
             ("image_ref_reclaim", 1, 0),
             ("image_ref_register", 1, 0),
-            ("oci.store.lock", 4, 0),
+            ("oci.store.lock", 5, 0),
         ]],
     );
 
@@ -4974,9 +4974,7 @@ fn oci7_image_failures_keep_state_on_linux() {
 #[cfg(target_os = "linux")]
 #[test]
 fn oci7_create_with_tag_ref_resolves_persisted_tag_on_linux() {
-    use fandhe_container_oci::image_management::{
-        ImageStore, ImageTagSource, ManifestComposition, TagKey,
-    };
+    use fandhe_container_oci::image_management::{ImageStore, ImageTagSource, TagKey};
     use fandhe_container_oci::reference::{Digest, ImageReference, Reference};
 
     let tmp = TmpDir::new("oci7-tag-ref");
@@ -5001,30 +4999,22 @@ fn oci7_create_with_tag_ref_resolves_persisted_tag_on_linux() {
             .expect("chmod");
     }
     let store_s = store_dir.to_str().expect("utf8");
-    let manifest = format!("sha256:{}", "a1".repeat(32));
-    let cfg = Digest::parse(&format!("sha256:{}", "c".repeat(64))).expect("cfg");
     let tag = "registry.example/lib/app:v1";
-    {
+    let manifest = {
         let store = ImageStore::open(&store_dir).expect("store");
-        store
-            .lock()
-            .expect("lock")
-            .register_manifest(
-                Digest::parse(&manifest).expect("d"),
-                ManifestComposition::new(cfg, vec![]).expect("comp"),
-            )
-            .expect("register");
+        let manifest = image_fixture::seed_image(&store, "tag-create", &[], None, true).manifest;
         let r = ImageReference::parse(tag).expect("ref");
         let Reference::Tag(t) = r.reference() else {
             panic!("tag expected")
         };
         store
             .tag_image(
-                &ImageTagSource::Manifest(Digest::parse(&manifest).expect("d")),
+                &ImageTagSource::Manifest(manifest.clone()),
                 TagKey::new(r.registry().clone(), r.repository().clone(), t.clone()),
             )
             .expect("tag");
-    }
+        manifest.as_str().to_owned()
+    };
 
     // 存在しないタグ: NOT_FOUND（3）・状態は作られない。
     let log = tmp.0.join("missing-tag.jsonl");
@@ -5066,7 +5056,7 @@ fn oci7_create_with_tag_ref_resolves_persisted_tag_on_linux() {
         ],
         &[("FANDHE_CONTAINER_OP_LOG", log.as_os_str())],
     ));
-    // lock の 5 回は、タグの解決 1 回と、digest 指定と同じ 4 回（残骸の回収 2 回・参照の登録と確定）。
+    // lock の 6 回は、タグの解決 1 回と、digest 指定と同じ 5 回（config の参照・残骸の回収 2 回・参照の登録と確定）。
     assert_op_log_groups(
         &log,
         &[&[
@@ -5074,7 +5064,7 @@ fn oci7_create_with_tag_ref_resolves_persisted_tag_on_linux() {
             ("image_ref_bind", 1, 0),
             ("image_ref_reclaim", 1, 0),
             ("image_ref_register", 1, 0),
-            ("oci.store.lock", 5, 0),
+            ("oci.store.lock", 6, 0),
         ]],
     );
     assert!(root.join("c1").join("state.json").exists());

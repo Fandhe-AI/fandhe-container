@@ -27,7 +27,7 @@ use fandhe_container_core::oci_runtime::{
     ImageRefRelease,
 };
 use fandhe_container_core::traits::{
-    Annotations, ContainerId, CreateRequest, StateStore, TraitError,
+    Annotations, ContainerId, CreateRequest, Signal, StateStore, TraitError,
 };
 use fandhe_container_oci::error::OciError;
 use fandhe_container_oci::image_management::{
@@ -187,15 +187,49 @@ pub(super) fn attach_image_root(
         .root()
         .to_str()
         .ok_or_else(|| TraitError::new(ErrorCode::InvalidArgument, MSG_IMAGE_ROOT_NOT_UTF8))?;
+    with_annotation(req, IMAGE_ROOT_ANNOTATION, root)
+}
+
+/// create 時に決めた停止シグナルを状態記録の annotations に残す予約キー（SUP-9・CLI-1・OCI-1）。
+///
+/// - 値: Linux のシグナル番号の 10 進。記録が無ければ stop は SIGTERM を使う
+/// - `--signal` を省いた stop だけが読む。利用者の `--label` では書けない（`create_options::labels_of` が拒否する）
+pub(super) const STOP_SIGNAL_ANNOTATION: &str = "io.fandhe.container.stop-signal";
+
+/// イメージ config の `StopSignal` を [`STOP_SIGNAL_ANNOTATION`] に記録した要求を返す（空なら足さない。OCI-1）。
+///
+/// - エラー: 解釈できない値は CRI の CreateContainer と同じ `INVALID_ARGUMENT`。config を信頼条件つきで
+///   読めないときも失敗する。どちらも状態を作る前に返す（SIGTERM へ落とさない）
+pub(super) fn attach_image_stop_signal(
+    req: &CreateRequest,
+    store: &ImageStore,
+    manifest: &ImageManifestDigest,
+) -> Result<CreateRequest, TraitError> {
+    let digest = Digest::parse(manifest.as_str())
+        .map_err(|_| TraitError::new(ErrorCode::Internal, "image digest is invalid"))?;
+    let config = store
+        .image_process_config(&digest)
+        .map_err(|e| trait_failure(&e, Stage::Refs))?;
+    if config.stop_signal().is_empty() {
+        return Ok(req.clone());
+    }
+    let signal = Signal::parse_notation(config.stop_signal())
+        .map_err(|_| TraitError::new(ErrorCode::InvalidArgument, "image stop signal is invalid"))?;
+    with_annotation(req, STOP_SIGNAL_ANNOTATION, &signal.as_u8().to_string())
+}
+
+/// `req` の annotations に 1 件足した要求を返す（同じキーの既存値は置き換える。上限の超過は `INVALID_ARGUMENT`）。
+fn with_annotation(
+    req: &CreateRequest,
+    key: &str,
+    value: &str,
+) -> Result<CreateRequest, TraitError> {
     let entries = req
         .annotations()
         .iter()
-        .filter(|(k, _)| *k != IMAGE_ROOT_ANNOTATION)
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .chain(std::iter::once((
-            IMAGE_ROOT_ANNOTATION.to_owned(),
-            root.to_owned(),
-        )));
+        .filter(|(k, _)| *k != key)
+        .chain(std::iter::once((key, value)))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
     let annotations = Annotations::new(entries)?;
     Ok(req.clone().with_annotations(annotations))
 }
@@ -330,7 +364,7 @@ impl ContainerImageRefs for StoreImageRefs<'_> {
 
 // Windows ホストは設計上 `ImageStore` を開けない（#4333）ため、ストアを使う試験とその補助は個別に unix に限る。
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     /// `@rep:<1 文字>:<回数>` を繰り返しに展開する（共有 fixture の表記。plugin-cri の試験と同じ規則）。
     fn expand_rep(field: &str) -> String {
         match field.split_once("@rep:") {
@@ -405,6 +439,19 @@ mod tests {
     const SCOPE: &str = "00000000000000000000000000000001";
     #[cfg(unix)]
     const CONFIG: &str = "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+
+    /// `root` のイメージストアに config blob を置き、その digest を返す（create が config を読む試験の共有 fixture）。
+    #[cfg(unix)]
+    pub(crate) fn put_config_blob(root: &std::path::Path, body: &str) -> Digest {
+        use std::os::unix::fs::PermissionsExt;
+        let digest = Digest::sha256_of(body.as_bytes());
+        let dir = root.join("blobs").join("sha256");
+        std::fs::create_dir_all(&dir).expect("blobs");
+        let path = dir.join(digest.as_str().trim_start_matches("sha256:"));
+        std::fs::write(&path, body).expect("write config");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        digest
+    }
 
     /// 一意な一時ディレクトリ（終了時に削除）。
     #[cfg(unix)]
@@ -730,6 +777,65 @@ mod tests {
             req.annotations().get(IMAGE_ROOT_ANNOTATION),
             store.root().to_str()
         );
+    }
+
+    /// SUP-9・OCI-1・CLI-1: `StopSignal` は番号で記録し、未指定なら何も足さず、不正値は固定文言で拒否する。
+    /// 本文が digest と違う config は、既定へ落とさず失敗する。
+    #[cfg(unix)]
+    #[test]
+    fn sup9_oci1_attach_image_stop_signal_records_the_number() {
+        let tmp = Tmp::new("attach-signal");
+        let store = ImageStore::open(tmp.path()).expect("open");
+        let base = CreateRequest::new(
+            ContainerId::new("c1").expect("id"),
+            std::env::temp_dir().join("bundle"),
+        )
+        .expect("req")
+        .with_annotations(Annotations::new([("k".to_string(), "v".to_string())]).expect("ann"));
+        let attach = |name: &str, config: Digest| {
+            let manifest = Digest::sha256_of(name.as_bytes());
+            store
+                .lock()
+                .expect("lock")
+                .register_manifest(
+                    manifest.clone(),
+                    fandhe_container_oci::image_management::ManifestComposition::new(
+                        config,
+                        vec![],
+                    )
+                    .expect("comp"),
+                )
+                .expect("register");
+            let manifest = ImageManifestDigest::new(manifest.as_str()).expect("digest");
+            attach_image_stop_signal(&base, &store, &manifest)
+        };
+        for (text, want) in [
+            (Some("SIGINT"), Some("2")),
+            (Some("quit"), Some("3")),
+            (Some("37"), Some("37")),
+            (Some(""), None),
+            (None, None),
+        ] {
+            let body = text.map_or("{}".to_owned(), |t| {
+                format!(r#"{{"config":{{"StopSignal":"{t}"}}}}"#)
+            });
+            let config = put_config_blob(tmp.path(), &body);
+            let req = attach(&format!("m-{text:?}"), config).expect("attach");
+            assert_eq!(req.annotations().get(STOP_SIGNAL_ANNOTATION), want);
+            assert_eq!(req.annotations().get("k"), Some("v"));
+        }
+        for bad in ["SIGNOPE", "0", "65", "32"] {
+            let body = format!(r#"{{"config":{{"StopSignal":"{bad}"}}}}"#);
+            let config = put_config_blob(tmp.path(), &body);
+            let e = attach(&format!("m-{bad}"), config).expect_err("must fail");
+            assert_eq!(e.code(), ErrorCode::InvalidArgument, "{bad}");
+            assert_eq!(e.message(), "image stop signal is invalid");
+        }
+        let config = put_config_blob(tmp.path(), r#"{"tampered":0}"#);
+        let hex = config.as_str().trim_start_matches("sha256:");
+        std::fs::write(tmp.path().join("blobs/sha256").join(hex), "{}").expect("tamper");
+        let e = attach("m-tampered", config).expect_err("must fail");
+        assert_eq!(e.code(), ErrorCode::Internal);
     }
 
     /// OCI-7: root の記録を足すと annotations の合計上限を超える場合は `INVALID_ARGUMENT` で、状態を作る前に失敗する。

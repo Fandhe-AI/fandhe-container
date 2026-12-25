@@ -146,7 +146,15 @@ struct Blob {
 
 impl Blob {
     fn new(name: &str, len: usize) -> Self {
-        let data = content(name, len);
+        Self::of(content(name, len))
+    }
+
+    /// create が読むイメージ config（JSON。名前で内容を分け、末尾を空白で `len` に揃える）。
+    fn config(name: &str, len: usize) -> Self {
+        Self::of(format!("{:<len$}", format!(r#"{{"name":"{name}"}}"#)).into_bytes())
+    }
+
+    fn of(data: Vec<u8>) -> Self {
         let digest = Digest::sha256_of(&data);
         let hex = digest
             .to_string()
@@ -168,7 +176,7 @@ impl Image {
     fn new(name: &str, layers: Vec<Blob>) -> Self {
         Self {
             manifest: Digest::sha256_of(format!("manifest/{name}").as_bytes()),
-            config: Blob::new(&format!("{name}/config"), BLOB_LEN),
+            config: Blob::config(name, BLOB_LEN),
             layers,
         }
     }

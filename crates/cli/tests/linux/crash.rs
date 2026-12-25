@@ -207,11 +207,19 @@ fn common() -> Common {
         },
         cref: Img {
             manifest: hexn(0xe4, 0),
-            config: hexn(0xc1, 0),
+            config: create_config_hex(),
             layers: (1..=3).map(|i| hexn(0xc1, i)).collect(),
         },
         shared,
     }
+}
+
+/// create が読む config の本文（コンテナが参照するイメージ C だけが使う）。
+const CREATE_CONFIG: &[u8] = b"{}";
+
+fn create_config_hex() -> String {
+    let d = Digest::sha256_of(CREATE_CONFIG);
+    d.as_str().trim_start_matches("sha256:").to_string()
 }
 
 fn write_blobs<'a>(dir: &Path, names: impl Iterator<Item = &'a String>) -> Result<(), String> {
@@ -224,7 +232,12 @@ fn write_blobs<'a>(dir: &Path, names: impl Iterator<Item = &'a String>) -> Resul
             .mode(0o600)
             .open(blobs.join(n))
             .map_err(|e| format!("create blob {n}: {e}"))?;
-        f.write_all(format!("fandhe-crash-blob/{n}\n").as_bytes())
+        let body = if *n == create_config_hex() {
+            CREATE_CONFIG.to_vec()
+        } else {
+            format!("fandhe-crash-blob/{n}\n").into_bytes()
+        };
+        f.write_all(&body)
             .map_err(|e| format!("write blob {n}: {e}"))?;
     }
     Ok(())

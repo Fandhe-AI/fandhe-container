@@ -134,11 +134,15 @@ pub(super) fn labels_of(options: &CreateOptionArgs) -> Result<Annotations, Trait
     // 予約キー(作成世代)は CLI が足す。利用者の指定を受けると、文書が無いのに世代だけが記録され
     // start が拒否される。
     // イメージストア root の記録(`IMAGE_ROOT_ANNOTATION`)も同じ予約キー。偽装すると delete が別のストアを開く。
+    // 停止シグナルの記録(`STOP_SIGNAL_ANNOTATION`)も予約キー。検証済みの番号だけを記録に残す。
     if annotations
         .get(fandhe_container_supervisor::container_options::store::GENERATION_ANNOTATION)
         .is_some()
         || annotations
             .get(super::image_refs::IMAGE_ROOT_ANNOTATION)
+            .is_some()
+        || annotations
+            .get(super::image_refs::STOP_SIGNAL_ANNOTATION)
             .is_some()
     {
         return Err(TraitError::new(
@@ -451,6 +455,18 @@ mod tests {
     fn oci7_create_options_rejects_reserved_image_root_label() {
         let a = CreateOptionArgs {
             labels: vec!["io.fandhe.container.image-root=/x".into()],
+            ..args()
+        };
+        let e = labels_of(&a).expect_err("reserved");
+        assert_eq!(e.code(), ErrorCode::InvalidArgument);
+        assert_eq!(e.message(), "the label key is reserved");
+    }
+
+    /// SUP-9・CLI-1: 停止シグナルの記録の予約キーも利用者の label として受けない。
+    #[test]
+    fn sup9_create_options_rejects_reserved_stop_signal_label() {
+        let a = CreateOptionArgs {
+            labels: vec!["io.fandhe.container.stop-signal=9".into()],
             ..args()
         };
         let e = labels_of(&a).expect_err("reserved");

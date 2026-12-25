@@ -32,8 +32,8 @@ use super::create_options;
 use super::image::{Stage, open_image_store_for_lifecycle, record_store_ops, trait_failure};
 use super::image_overlay;
 use super::image_refs::{
-    StoreImageRefs, attach_image_root, classify_create_image, legacy_scope, resolve_create_image,
-    state_scope,
+    StoreImageRefs, attach_image_root, attach_image_stop_signal, classify_create_image,
+    legacy_scope, resolve_create_image, state_scope,
 };
 use super::image_unpack::StoreImageRootfsUnpacker;
 use super::ref_reconcile::reclaim_stale_ref_recorded;
@@ -178,8 +178,11 @@ pub(super) fn create_container_with_image_reclaiming(
 ) -> Result<StateRecord, OciRuntimeError> {
     // create 時のイメージストア root を状態記録へ残す。`--image-root` を省いた delete が、この記録から参照を解除する
     // （OCI-7・CLI-1）。状態を作る前に付けるので、状態の作成と同時に原子的に永続化される。
+    // イメージの `StopSignal` も同じく残し、`--signal` を省いた stop が使う（SUP-9・OCI-1）。
     let started = Instant::now();
-    let req = &match attach_image_root(req, &image.store) {
+    let recorded = attach_image_root(req, &image.store)
+        .and_then(|r| attach_image_stop_signal(&r, &image.store, &image.manifest));
+    let req = &match recorded {
         Ok(r) => r,
         Err(e) => {
             record_pre_core_failure(&rt.recorder, "create", started);
@@ -2199,7 +2202,7 @@ mod tests {
                     .expect("chmod");
             }
             let store = ImageStore::open(&root).expect("store");
-            let cfg = Digest::parse(&format!("sha256:{}", "c".repeat(64))).expect("cfg");
+            let cfg = crate::commands::image_refs::tests::put_config_blob(&root, "{}");
             for m in [IMG_DIGEST, IMG_DIGEST_2] {
                 store
                     .lock()
@@ -2306,9 +2309,9 @@ mod tests {
             );
         }
 
-        /// REPAIR-4・OCI-1・OCI-7（#4781）: イメージつき create の 1 回が create = (1, 0) と `oci.store.lock` = (4, 0) に載る。
+        /// REPAIR-4・OCI-1・OCI-7（#4781）: イメージつき create の 1 回が create = (1, 0) と `oci.store.lock` = (5, 0) に載る。
         ///
-        /// 4 回の内訳: 残骸の回収が確定済みの登録の読み取りと未確定の登録の探索で 2 回、core の create が参照の
+        /// 5 回の内訳: `StopSignal` のための config の在庫の参照が 1 回、残骸の回収が確定済みの登録の読み取りと未確定の登録の探索で 2 回、core の create が参照の
         /// 登録と確定で 2 回。create ゲートは別のファイルのロックで、この件数に入らない。
         #[test]
         fn repair4_4781_create_with_image_records_create_and_store_locks() {
@@ -2333,7 +2336,7 @@ mod tests {
                     .map(|s| (s.success(), s.failure()))
             };
             assert_eq!(count("create"), Some((1, 0)));
-            assert_eq!(count("oci.store.lock"), Some((4, 0)));
+            assert_eq!(count("oci.store.lock"), Some((5, 0)));
         }
 
         /// REPAIR-4・OCI-7（#5776）: タグの解決は `oci.store.lock` を 1 回だけ記録し、digest 指定は 0 回。
@@ -2354,13 +2357,8 @@ mod tests {
         }
 
         fn gate_test_image(base: &TmpDir) -> CreateImage {
-            let root = base.0.join("images");
-            std::fs::create_dir_all(&root).expect("mkdir");
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-                    .expect("chmod");
-            }
+            // create はゲートより前に config を読むので、在庫の永続化にタグを 1 件付ける。
+            let root = seed_images(base, &[("registry.example/lib/app:v1", IMG_DIGEST)]);
             CreateImage {
                 store: ImageStore::open(&root).expect("store"),
                 manifest: ImageManifestDigest::new(IMG_DIGEST).expect("digest"),

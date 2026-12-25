@@ -49,7 +49,8 @@ use super::create_start::{
 };
 use super::image::{open_image_store_for_lifecycle, record_store_ops};
 use super::image_refs::{
-    IMAGE_ROOT_ANNOTATION, StoreImageRefs, fail, legacy_scope, ref_key, state_scope,
+    IMAGE_ROOT_ANNOTATION, STOP_SIGNAL_ANNOTATION, StoreImageRefs, fail, legacy_scope, ref_key,
+    state_scope,
 };
 use super::kill_signal::parse_kill_signal;
 use fandhe_container_oci::image_management::{ContainerRefId, ContainerRefRelease, ImageStore};
@@ -79,6 +80,7 @@ use fandhe_container_supervisor::supervisor_log::{
 const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// ID・シグナル・猶予を core の型で検証し、stop の要求を作る（既定は `SIGTERM`・[`DEFAULT_STOP_GRACE`]）。
+/// 記録のシグナルは [`run_stop`] が状態ルートを開いた後に [`with_recorded_signal`] で当てる。
 ///
 /// `--signal <名前|番号>`（Docker の表記）は core の `Signal::parse_notation`（CRI と共有する語彙）で解釈し、
 /// 不正値・範囲外は `INVALID_ARGUMENT`（CLI-1・ERR-1。固定文言・値を含めない）。状態ルートを開く前に終わるので、
@@ -90,6 +92,31 @@ pub(super) fn build_stop_request(args: &StopArgs) -> Result<StopRequest, TraitEr
     };
     let grace = args.timeout.unwrap_or(DEFAULT_STOP_GRACE);
     Ok(StopRequest::new(ContainerId::new(args.id.as_str())?, grace)?.with_signal(signal))
+}
+
+/// `--signal` が無ければ、create の記録（[`STOP_SIGNAL_ANNOTATION`]）のシグナルに差し替える（SUP-9・CLI-1・OCI-1）。
+///
+/// - 優先順位: `--signal` → create の記録 → `SIGTERM`（記録が無い）
+/// - エラー: 記録を解釈できなければ `FAILED_PRECONDITION`。何も送らない（`--signal` を付ければ止められる）
+fn with_recorded_signal(
+    store: &dyn StateStore,
+    args: &StopArgs,
+    req: StopRequest,
+) -> Result<StopRequest, TraitError> {
+    if args.signal.is_some() {
+        return Ok(req);
+    }
+    let record = store.get(&GetStateRequest::new(req.id().clone()))?;
+    let Some(recorded) = record.annotations().get(STOP_SIGNAL_ANNOTATION) else {
+        return Ok(req);
+    };
+    let signal = Signal::parse_notation(recorded).map_err(|_| {
+        TraitError::new(
+            ErrorCode::FailedPrecondition,
+            "the recorded stop signal is invalid",
+        )
+    })?;
+    Ok(req.with_signal(signal))
 }
 
 /// ID とシグナルを検証し、`kill` の要求を作る（`<signal>` 省略は `SIGTERM`。CLI-1）。
@@ -293,7 +320,8 @@ pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
         canceller: canceller.as_ref(),
     };
     let signal_only = global.guest_signal_only;
-    let result = stop_or_cancel_restart(store, &rt.recorder, &channels, &req, signal_only);
+    let result = with_recorded_signal(store, args, req)
+        .and_then(|req| stop_or_cancel_restart(store, &rt.recorder, &channels, &req, signal_only));
     record_stop(&rt.recorder, result.is_ok(), started);
     export_ops(&rt.recorder, std::env::var_os(OP_LOG_ENV).as_deref());
     match result {
@@ -2947,10 +2975,7 @@ mod tests {
                     .register_manifest(
                         Digest::parse(REF_MANIFEST).expect("digest"),
                         ManifestComposition::new(
-                            Digest::parse(
-                                "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
-                            )
-                            .expect("config"),
+                            crate::commands::image_refs::tests::put_config_blob(&root, "{}"),
                             vec![],
                         )
                         .expect("comp"),

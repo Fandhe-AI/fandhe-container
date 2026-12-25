@@ -18,6 +18,13 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+/// 停止の猶予（[`Service::stop_timeout`]・`stop --timeout`・`create --stop-timeout`）の上限（24 時間 − 2 分 = 86280 秒。
+/// REPAIR-5・WIN-1）。CLI と `compose-convert` が参照する。
+///
+/// Windows の中継は 24 時間で切れるので、猶予の後の SIGKILL と停止の確認に要る 2 分を残す（plugin-windows の
+/// `relay_deadline` が足す分と同じ）。どの OS でも同じ値にする。
+pub const STOP_MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60 - 120;
+
 /// 独自 TOML スキーマのトップレベル（STACK-1）。
 ///
 /// map は `BTreeMap` とし、出力順を決定的にして往復比較（STACK-5・#587）を安定させる。
@@ -213,7 +220,8 @@ pub struct Service {
     pub stop_signal: Option<String>,
     /// SIGKILL へ移るまでの停止の猶予（秒。SUP-9・STACK-8・CLI-1）。
     ///
-    /// `up` が `create --stop-timeout` へ写す。上限は `up` の事前検査が `create` と同じ判定で調べる。
+    /// `up` が `create --stop-timeout` へ写す。上限（[`STOP_MAX_TIMEOUT_SECS`]）は `up` の事前検査が
+    /// `create` と同じ判定で調べる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_timeout: Option<u64>,
 }

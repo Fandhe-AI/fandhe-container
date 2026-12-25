@@ -619,6 +619,58 @@ fn sup9_stack8_5899_invalid_stop_fields_are_rejected_before_any_service_is_creat
     }
 }
 
+/// `db` は正しいイメージ、後の `web` は `config_section` のイメージの 2 サービスで `up` を呼び、`db` も作らずに
+/// `exit`・`code`・`message` で拒否することを照合する。`web_extra` は `web` の表に足す行。
+#[cfg(target_os = "linux")]
+fn assert_later_image_rejected(
+    tag: &str,
+    config_section: &str,
+    web_extra: &str,
+    (exit, code, message): (i32, &str, &str),
+) {
+    let d = Dirs::new(tag);
+    let image = seed(&d);
+    let store =
+        fandhe_container_oci::image_management::ImageStore::open(&d.images).expect("open images");
+    let tars = image_fixture::three_layer_tars();
+    let bad =
+        image_fixture::seed_image_with_config(&store, "up-bad", &tars, None, true, config_section);
+    let toml = d.write_toml(&format!(
+        "{}[services.web]\nimage = \"{}\"\ncommand = [\"/bin/true\"]\n{web_extra}\ndepends_on = {{ db = \"started\" }}\n",
+        service_toml(&image, "db", &[]),
+        bad.manifest.as_str(),
+    ));
+    let (got, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    let want = code_line(code, message);
+    assert_eq!((got, stdout.as_str(), stderr), (exit, "", want), "{tag}");
+    d.assert_no_side_effects();
+}
+
+/// OCI-1・SUP-9・STACK-8・#5902: 後のサービスのイメージの `StopSignal` が不正なら、TOML の `stop_signal` の有無に
+/// よらず、先のサービスを 1 つも作らずに `create` と同じ文言で拒否する。
+#[cfg(target_os = "linux")]
+#[test]
+fn oci1_sup9_5902_invalid_image_stop_signal_is_rejected_before_any_service_is_created() {
+    let want = (2, "INVALID_ARGUMENT", "image stop signal is invalid");
+    let section = r#"{"StopSignal":"SIGNOPE"}"#;
+    assert_later_image_rejected("image-signal", section, "", want);
+    let toml_signal = "stop_signal = \"SIGINT\"";
+    assert_later_image_rejected("image-signal-toml", section, toml_signal, want);
+}
+
+/// ERR-1・OCI-1・STACK-8・#5898: イメージの config の上限超えは、在庫の走査の上限ではなく config の上限の文言になる。
+#[cfg(target_os = "linux")]
+#[test]
+fn err1_oci1_5898_image_config_limit_is_reported_as_the_config_limit() {
+    let pad = "x".repeat(fandhe_container_oci::config::MAX_CONFIG_BYTES as usize);
+    assert_later_image_rejected(
+        "image-config-limit",
+        &format!(r#"{{"WorkingDir":"/{pad}"}}"#),
+        "",
+        (10, "RESOURCE_EXHAUSTED", "image config limit exceeded"),
+    );
+}
+
 /// SUP-9・STACK-8・CLI-1・#5899: 停止の 2 欄は本物の `create` に渡り、`stop` が既定に使う状態記録に残る。
 ///
 /// `start` の失敗の仕方は環境で変わるので照合しない（イメージに `command` の実体が無い）。

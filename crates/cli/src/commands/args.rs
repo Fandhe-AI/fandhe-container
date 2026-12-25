@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use fandhe_container_stack::schema::Isolation;
+use fandhe_container_stack::schema::{Isolation, STOP_MAX_TIMEOUT_SECS};
 use fandhe_container_supervisor::container_options::env::EnvVar;
 
 /// グローバルオプション（サブコマンドより前）。
@@ -158,12 +158,6 @@ pub(super) struct StopArgs {
     /// `--stop-timeout` の記録、無ければ `stop_delete` の既定。SUP-9）。
     pub(super) timeout: Option<Duration>,
 }
-
-/// `stop --timeout`・`create --stop-timeout` の上限（24 時間 − 2 分 = 86280 秒。REPAIR-5・WIN-1）。
-///
-/// Windows の中継は 24 時間で切れるので、猶予の後の SIGKILL と停止の確認に要る 2 分を残す（plugin-windows の
-/// `relay_deadline` が足す分と同じ）。どの OS でも同じ値にする。
-pub(super) const STOP_MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60 - 120;
 
 /// 停止の猶予の秒数（10 進の整数。0〜[`STOP_MAX_TIMEOUT_SECS`]）を読む。範囲外・数でない値は `None`（SUP-9・REPAIR-5）。
 ///

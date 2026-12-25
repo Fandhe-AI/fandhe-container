@@ -232,6 +232,37 @@ fn cri7_4950_unfinished_create_is_cleared_without_recursive_delete() {
     assert_eq!(names(&root), ["@lock", "@new", "a", "b", "c"]);
 }
 
+/// SEC-4: `@new` がディレクトリでなければ配下へ触れる前に断り、symlink の先の空のディレクトリを消さない。
+#[test]
+fn cri7_sec4_5920_staging_that_is_not_a_directory_is_refused() {
+    let (d, _guard) = scratch("staging-kind");
+    let root = d.join("volumes");
+    let store = open(&root).expect("open");
+    let staging = root.join("@new");
+    let outside = d.join("outside");
+    for dir in ["_attachments", "_data"] {
+        fs::create_dir_all(outside.join(dir)).expect("mkdir");
+    }
+    let refused = |case: &str| {
+        assert_err(
+            create(&store, "db"),
+            "INTERNAL",
+            "failed to clear the unfinished volume directory @new; remove it manually",
+        );
+        assert_eq!(names(&outside), ["_attachments", "_data"], "{case}");
+        assert_eq!(names(&root), ["@lock", "@new"], "{case}");
+        fs::remove_file(&staging).expect("unlink @new");
+    };
+    symlink(&outside, &staging).expect("symlink");
+    refused("symlink to a directory");
+    symlink(d.join("missing"), &staging).expect("symlink");
+    refused("dangling symlink");
+    fs::write(&staging, b"").expect("write");
+    refused("regular file");
+    create(&store, "db").expect("create after @new is gone");
+    assert_eq!(names(&root), ["@lock", "db"]);
+}
+
 /// SEC-4: 開くたびに `<名前>/` を検査し、symlink・種別違い・ゆるい権限を断る。
 #[test]
 fn sec4_4950_volume_directory_is_verified_on_every_use() {

@@ -299,6 +299,14 @@ impl FileVolumeStore {
     /// `@new/` に中身をそろえて永続化する。前提: ロックを保持している（＝残っている `@new/` は前回の残骸）。
     fn prepare_staging(&self) -> Result<PathBuf, TraitError> {
         let staging = self.root.join(STAGING_DIR);
+        let not_cleared =
+            || internal("failed to clear the unfinished volume directory @new; remove it manually");
+        // `@new` が symlink だと配下のパスはルートの外を指すので、触れる前に断る（SEC-4）。
+        match fs::symlink_metadata(&staging) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            _ => return Err(not_cleared()),
+        }
         // 作成の途中では中身が空なので、空のディレクトリだけを消す（再帰削除はしない）。
         for dir in [
             staging.join(DATA_DIR),
@@ -306,11 +314,7 @@ impl FileVolumeStore {
             staging.clone(),
         ] {
             match fs::remove_dir(&dir) {
-                Err(e) if e.kind() != ErrorKind::NotFound => {
-                    return Err(internal(
-                        "failed to clear the unfinished volume directory @new; remove it manually",
-                    ));
-                }
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(not_cleared()),
                 _ => {}
             }
         }

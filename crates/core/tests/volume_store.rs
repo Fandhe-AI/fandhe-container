@@ -4,7 +4,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -161,4 +161,38 @@ fn cri7_sec5_4950_created_volume_is_visible_to_another_store() {
             ("volume_trash_sweep", 0, 0),
         ]
     );
+}
+
+/// SEC-4: 作成の残骸 `@new` が symlink なら断り、リンクと、その先の空のディレクトリに触れない（CRI-7・#5920）。
+#[test]
+fn cri7_sec4_5920_create_refuses_a_symlinked_staging_directory() {
+    let guard = scratch_root::ScratchDir::new("fandhe-vol-staging", Duration::from_secs(10));
+    let base = fs::canonicalize(guard.path()).expect("canonicalize");
+    let root = VolumeRoot::from_path(&base.join("volumes")).expect("root");
+    let state = StateRoot::from_override(base.join("state")).expect("state root");
+    let state = FileStateStore::open(state).expect("state store");
+    let store = FileVolumeStore::open(&root, &state, Arc::default()).expect("open");
+    let create = || {
+        let name = VolumeName::new("db").expect("name");
+        store.create(&VolumeCreateRequest::new(name)).map(|_| ())
+    };
+    let (outside, staging) = (base.join("outside"), base.join("volumes/@new"));
+    for dir in ["_attachments", "_data"] {
+        fs::create_dir_all(outside.join(dir)).expect("mkdir");
+    }
+    symlink(&outside, &staging).expect("symlink");
+    assert_err(
+        create(),
+        "INTERNAL",
+        "failed to clear the unfinished volume directory @new; remove it manually",
+    );
+    for dir in ["_attachments", "_data"] {
+        assert!(outside.join(dir).is_dir(), "{dir}");
+    }
+    assert_eq!(fs::read_link(&staging).expect("read link"), outside);
+    assert!(!base.join("volumes/db").exists());
+
+    fs::remove_file(&staging).expect("unlink @new");
+    create().expect("create after @new is gone");
+    assert!(base.join("volumes/db/_data").is_dir());
 }

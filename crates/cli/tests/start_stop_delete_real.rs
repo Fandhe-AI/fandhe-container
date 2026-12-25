@@ -117,15 +117,16 @@ mod linux {
 
     use fandhe_container_core::capabilities::{Capability, OCI_DEFAULT_CAPABILITIES};
     use fandhe_container_core::cgroups::CgroupName;
-    use fandhe_container_core::exec::SIGTERM_HANDLER_EXIT_CODE_FOR_TEST;
+    use fandhe_container_core::exec::{IsolationPrivilege, SIGTERM_HANDLER_EXIT_CODE_FOR_TEST};
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::traits::{
-        AccessMode, ContainerId, ContainerState, ErrorCode, ExplicitStop, GetStateRequest,
-        GuestPath, StateRecord, StateStore, VolumeAttachRequest, VolumeCreateRequest, VolumeName,
-        VolumeProvider as _, VolumeRemoveRequest, VolumeSource,
+        AccessMode, ContainerId, ContainerState, ExplicitStop, GetStateRequest, GuestPath,
+        StateRecord, StateStore, VolumeAttachRequest, VolumeCreateRequest, VolumeName,
+        VolumeProvider as _, VolumeSource,
     };
     use fandhe_container_core::volume_store::{FileVolumeStore, VolumeRoot};
     use fandhe_container_supervisor::container_options::store::GENERATION_ANNOTATION;
+    use fandhe_container_supervisor::start_entry::resolve_self_launch_privilege;
 
     /// `start` を待つ上限（CLI 自身の受信期限より長く取る。REPAIR-5）。
     const START_TIMEOUT: Duration = Duration::from_secs(90);
@@ -190,6 +191,9 @@ mod linux {
     /// named volume の実体名（`up` と同じ `<project>.<名前>`）と、コンテナ内のマウント先（CRI-7・#4950）。
     const VOLUME_NAME: &str = "ssd.data";
     const VOLUME_DESTINATION: &str = "/vol";
+    /// コンテナの uid 1 が持つ、named volume の中の書き込み不可のディレクトリ（SEC-5・#5921）。
+    /// 中のファイルはホストの実効 uid では消せない（親が実行ユーザーのものでも、この木は `EACCES` になる）。
+    const SUBORDINATE_DIR: &str = "subordinate";
 
     /// コンテナ内で動くプローブ。SIGTERM のハンドラ（`_exit(43)` のみ）を登録してから `READY_TERM` を出して待つ。
     ///
@@ -250,7 +254,19 @@ mod linux {
             .append(true)
             .open(Path::new(VOLUME_DESTINATION).join("written"))?;
         let uid = effective_uid().map_err(std::io::Error::other)?;
-        writeln!(file, "container uid {uid}")
+        writeln!(file, "container uid {uid}")?;
+        // 範囲の写像があるときだけ、コンテナの uid 1 の木を 1 つ置く（ホストでは subuid の所有。#5921）。
+        let mapped = |file| maps_id(std::process::id(), file, 1).map_err(std::io::Error::other);
+        let dir = Path::new(VOLUME_DESTINATION).join(SUBORDINATE_DIR);
+        if !(mapped("uid_map")? && mapped("gid_map")?) || dir.exists() {
+            return Ok(());
+        }
+        fs::create_dir(&dir)?;
+        let file = dir.join("f");
+        fs::write(&file, "")?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555))?;
+        std::os::unix::fs::chown(&file, Some(1), Some(1))?;
+        std::os::unix::fs::chown(&dir, Some(1), Some(1))
     }
 
     /// `exec` で起動される役。標準入力を EOF まで読み、cwd と合わせて stdout と stderr へ分けて返して終了コード 7 で終わる（#2712）。
@@ -496,7 +512,7 @@ mod linux {
                     "start_stop_delete_real: scenario ok scope_present_before_delete={scope_present}"
                 );
                 println!(
-                    "start_stop_delete_real: cli start mounted one named volume into 5 containers in turn; the lines they wrote as uid 0 survived each delete, owned by the host user; the volume was removed only after detach"
+                    "start_stop_delete_real: cli start mounted one named volume into 5 containers in turn; the lines they wrote as uid 0 survived each delete, owned by the host user; volume rm refused the volume while attached and removed it after detach"
                 );
                 println!(
                     "start_stop_delete_real: cli start ran the container under the production launcher; stop recorded Stopped(43); delete left no cgroup, state dir, control socket or logs"
@@ -771,7 +787,7 @@ mod linux {
         }
     }
 
-    /// 失敗時の後始末。CLI の `stop`・`delete` を期限つきで呼び、作業ディレクトリを消す。
+    /// 失敗時の後始末。CLI の `stop`・`delete`・`volume rm` を期限つきで呼び、作業ディレクトリを消す。
     /// `state.json` の pid へ生の kill は送らない（PID 再利用で無関係なプロセスを止めない。SEC-1）。
     /// プローブは寿命 60 秒で自ら終わり、supervisor も続いて終わる。
     struct Cleanup {
@@ -821,6 +837,9 @@ mod linux {
                     );
                     return;
                 }
+            }
+            if let Err(e) = remove_left_volume(&self.cli, &self.root, &self.work, &self.id) {
+                eprintln!("start_stop_delete_real: cleanup volume rm failed: {e}");
             }
             if let Err(e) = fs::remove_dir_all(&self.work) {
                 eprintln!("start_stop_delete_real: cleanup remove work dir failed: {e}");
@@ -935,7 +954,8 @@ mod linux {
         set_mode(&root, 0o700)?;
         let bundle = work.join("bundle");
         let id = ContainerId::new(id_s.clone()).map_err(|e| format!("id: {e:?}"))?;
-        let (volumes, volume_data) = make_volume(&work, &root, &id)?;
+        let data_home = work.join("data");
+        let (volumes, volume_data) = make_volume(&data_home, &root, &id)?;
         make_bundle(&bundle, &volume_data)?;
         let bundle_s = bundle.to_str().ok_or("bundle path is not UTF-8")?;
 
@@ -1610,7 +1630,7 @@ mod linux {
             "state dir remains after delete (init)",
         )?;
         // 17. named volume の中身（CRI-7・STACK-8・SEC-5・#4950）
-        check_volume(&volumes, &volume_data, &id)?;
+        check_volume(&cli, &root_s, &data_home, &volumes, &volume_data, &id)?;
         cleanup.armed = false;
         Ok(scope_present)
     }
@@ -1835,8 +1855,20 @@ mod linux {
         input: &[u8],
         limit: Duration,
     ) -> Result<RunOut, String> {
+        run_cli_env(cli, args, &[], input, limit)
+    }
+
+    /// [`run_cli_with`] に環境変数 `envs` を足して起動する。
+    fn run_cli_env(
+        cli: &Path,
+        args: &[&str],
+        envs: &[(&str, &Path)],
+        input: &[u8],
+        limit: Duration,
+    ) -> Result<RunOut, String> {
         let mut child = Command::new(cli)
             .args(args)
+            .envs(envs.iter().copied())
             .env_remove("FANDHE_CONTAINER_PLUGIN_PATH_SEARCH")
             .env_remove("FANDHE_CONTAINER_OP_LOG")
             .env_remove("FANDHE_CONTAINER_TEST_SYSTEMD_RUN")
@@ -1886,19 +1918,50 @@ mod linux {
 
     // ---- bundle の用意（rootfs の部品は core の tests/support/minimal_rootfs.rs と共有。REPAIR-1） ----
 
-    /// `up` と同じ形で named volume を作り、`id` へ attach する。戻り値はストアと実体のパス。
-    fn make_volume(
-        work: &Path,
-        state_root: &Path,
-        id: &ContainerId,
-    ) -> Result<(FileVolumeStore, PathBuf), String> {
-        let volume = VolumeName::new(VOLUME_NAME).map_err(|e| format!("volume name: {e:?}"))?;
-        let volumes = VolumeRoot::from_path(&work.join("volumes"))
+    /// `<data_home>/fandhe-container/volumes` を置き場にしてボリュームのストアを開く。
+    fn open_volumes(data_home: &Path, state_root: &Path) -> Result<FileVolumeStore, String> {
+        VolumeRoot::from_path(&data_home.join("fandhe-container/volumes"))
             .and_then(|r| {
                 let state = FileStateStore::open(StateRoot::from_override(state_root.into())?)?;
                 FileVolumeStore::open(&r, &state, std::sync::Arc::default())
             })
-            .map_err(|e| format!("open the volume store: {e:?}"))?;
+            .map_err(|e| format!("open the volume store: {e:?}"))
+    }
+
+    /// 失敗時の後始末。残った named volume を、attach の記録を外してから実バイナリの `volume rm` に消させる。
+    /// subuid の所有の木は実行ユーザーの `remove_dir_all` では消せないため（#5921）。
+    fn remove_left_volume(cli: &Path, root_s: &str, work: &Path, id: &str) -> Result<(), String> {
+        let data_home = work.join("data");
+        if !data_home
+            .join("fandhe-container/volumes")
+            .join(VOLUME_NAME)
+            .exists()
+        {
+            return Ok(());
+        }
+        let id = ContainerId::new(id).map_err(|e| format!("id: {e:?}"))?;
+        open_volumes(&data_home, Path::new(root_s))?
+            .detach_container(&id)
+            .map_err(|e| format!("detach the volume: {e:?}"))?;
+        let out = run_cli_env(
+            cli,
+            &["--root", root_s, "volume", "rm", VOLUME_NAME],
+            &[("XDG_DATA_HOME", &data_home)],
+            b"",
+            CLI_TIMEOUT,
+        )?;
+        expect_ok(&out, "volume rm")
+    }
+
+    /// `up` と同じ形（置き場は `<data_home>/fandhe-container/volumes`）で named volume を作り、`id` へ attach する。
+    /// 戻り値はストアと実体のパス。
+    fn make_volume(
+        data_home: &Path,
+        state_root: &Path,
+        id: &ContainerId,
+    ) -> Result<(FileVolumeStore, PathBuf), String> {
+        let volume = VolumeName::new(VOLUME_NAME).map_err(|e| format!("volume name: {e:?}"))?;
+        let volumes = open_volumes(data_home, state_root)?;
         volumes
             .create(&VolumeCreateRequest::new(volume.clone()))
             .map_err(|e| format!("create the volume: {e:?}"))?;
@@ -1918,9 +1981,13 @@ mod linux {
         Ok((volumes, data))
     }
 
-    /// CRI-7・STACK-8・SEC-5: コンテナが named volume に書いた行が `delete` の後も残り、次のコンテナが追記できていること。
-    /// 実体は実行ユーザーの所有で、attach の記録を外せば強制なしで中身ごと消せる。
+    /// CRI-7・STACK-8・SEC-5・#5921: コンテナが named volume に書いた行が `delete` の後も残り、次のコンテナが追記できていること。
+    /// 実バイナリの `volume rm` は、attach の記録がある間は断り、外した後は subuid の所有の木ごと消す。
+    /// 範囲の写像が無い環境ではその木を置けないので `not applicable` の行を出し、CI はそれを禁止行にする。
     fn check_volume(
+        cli: &Path,
+        root_s: &str,
+        data_home: &Path,
         volumes: &FileVolumeStore,
         data: &Path,
         id: &ContainerId,
@@ -1931,25 +1998,65 @@ mod linux {
         if lines != "container uid 0\n".repeat(5) {
             return Err(format!("unexpected lines in the volume: {lines:?}"));
         }
+        let uid = effective_uid()?;
         let owner = fs::metadata(&written)
             .map_err(|e| format!("stat the volume file: {e}"))?
             .uid();
-        if owner != effective_uid()? {
+        if owner != uid {
             return Err(format!("volume file is owned by uid {owner}"));
         }
-        let volume = VolumeName::new(VOLUME_NAME).map_err(|e| format!("volume name: {e:?}"))?;
-        let request = VolumeRemoveRequest::new(volume);
-        expect(
-            volumes
-                .remove(&request)
-                .is_err_and(|e| e.code() == ErrorCode::FailedPrecondition),
-            "an attached volume must not be removed without force",
-        )?;
+        // 範囲の写像で起動する環境では、実行ユーザーが消せない木が 1 つある（`start` と同じ解決で見分ける）。
+        let ranged = matches!(
+            resolve_self_launch_privilege(),
+            Ok((IsolationPrivilege::RootlessSubordinateIds, _))
+        );
+        let foreign = fs::metadata(data.join(SUBORDINATE_DIR))
+            .is_ok_and(|m| m.is_dir() && m.uid() != uid && m.mode() & 0o222 == 0);
+        if foreign != ranged {
+            return Err(format!(
+                "subordinate tree: want {ranged} (ranged mapping), got {foreign}"
+            ));
+        }
+        if !ranged {
+            println!(
+                "start_stop_delete_real: volume rm of a tree owned by a subordinate id not applicable (single id mapping)"
+            );
+        }
+
+        let rm = || {
+            run_cli_env(
+                cli,
+                &["--root", root_s, "volume", "rm", VOLUME_NAME],
+                &[("XDG_DATA_HOME", data_home)],
+                b"",
+                CLI_TIMEOUT,
+            )
+        };
+        let refused = |out: &RunOut, code: i32, name: &str, message: &str| {
+            let line = format!(
+                "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{name}\",\"message\":\"{message}\"}}\n"
+            );
+            expect(
+                out.code == Some(code) && out.stdout.is_empty() && out.stderr == line,
+                &format!(
+                    "volume rm: want {code} {name}, got {:?} stdout={:?} stderr={:?}",
+                    out.code, out.stdout, out.stderr
+                ),
+            )
+        };
+        refused(&rm()?, 5, "FAILED_PRECONDITION", "volume is still attached")?;
+        expect(written.exists(), "an attached volume lost its data")?;
         volumes
             .detach_container(id)
-            .and_then(|_| volumes.remove(&request))
-            .map_err(|e| format!("remove the volume: {e:?}"))?;
-        expect(!data.exists(), "volume data remains after remove")
+            .map_err(|e| format!("detach the volume: {e:?}"))?;
+        expect_ok(&rm()?, "volume rm")?;
+        let root = data_home.join("fandhe-container/volumes");
+        let mut left = list_prefixed(&root, "")?;
+        left.sort();
+        if left != ["@lock"] {
+            return Err(format!("volume root after volume rm: {left:?}"));
+        }
+        refused(&rm()?, 3, "NOT_FOUND", "volume not found")
     }
 
     /// bundle（`config.json` と最小 rootfs）を作る。`/probe` は本試験の実行ファイルのコピー。

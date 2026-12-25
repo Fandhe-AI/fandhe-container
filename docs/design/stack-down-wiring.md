@@ -42,7 +42,7 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
 
 **既定で削除し、戻せない。** 止まったコンテナの記録・ログ・起動オプション・rootfs（コンテナの中で書いたもの）が消える。止めるだけの指定は無い。止めるだけにするときは `stop <project>.<service>` をサービスごとに呼ぶ。
 
-全サービスの停止を試みた後に、止まったものを同じ順（依存元が先）で 1 件ずつ、CLI 自身の `delete -- <id>` を子プロセスで呼んで削除する。`up` は同じ ID の記録と `rootfs/` の残りを断るので、この削除で `up` → `down` → `up` が間に `delete` を挟まずに通る。
+全サービスの停止を試みた後に、止まったものを同じ順（依存元が先）で 1 件ずつ、CLI 自身の `delete -- <id>` を子プロセスで呼んで削除する。`up` は同じ ID の記録を断るので、この削除で `up` → `down` → `up` が間に `delete` を挟まずに通る。
 
 | 判断 | 内容 | 理由 |
 | ---- | ---- | ---- |
@@ -55,7 +55,7 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
 
 - 対象は ID（`<project>.<service>`）だけで決め、`up` が作ったものかは見ない。同じ状態ルートに手で `create` した同じ ID のコンテナや、同じプロジェクト名の別の定義から `up` したコンテナも消える。分けるときは `--project-name` を変える
 - `delete` と同じ前提が要る。cgroup の配置を記録したコンテナは、委譲されたスコープの中で `down` を実行しないと消せない
-- rootfs を消せなかったとき、`delete` は警告 `image_rootfs_removal_failed` を出して 0 で終わる。`down` は記録の削除の後に bundle の `rootfs/` を見て、残っていれば `FAILED_PRECONDITION`（5）でそのサービスの失敗に数える（次の `up` が断る状態を成功と言わない）。初めから記録が無いサービス（中断された `create` の残り）でも同じ。もう一度 `down` しても消えないので、[stack-up-wiring.md](stack-up-wiring.md) の手順で回収する。自動の回収は #5911
+- rootfs を消せなかったとき、`delete` は警告 `image_rootfs_removal_failed` を出して 0 で終わる。`down` は記録の削除の後に bundle の `rootfs/` を見て、残っていれば `FAILED_PRECONDITION`（5）でそのサービスの失敗に数える（消し切れていないのに成功と言わない）。初めから記録が無いサービス（中断された `create` の残り）でも同じ。もう一度 `down` しても消えない。次の `up` が、孤児と確かめられた木だけを回収して作り直す（確かめられない木の扱いと手の回収は [stack-up-wiring.md](stack-up-wiring.md) の「bundle」。#5911）
 - `plugin-windows` の期限表の `down` の行は表の最大（24 時間）で、削除を足しても変えない
 
 ## ネットワークの削除（#5908）
@@ -79,4 +79,4 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
 
 ## 残余と後続
 
-rootfs の残りの自動の回収（#5911）、`up` が途中で失敗したときの部分集合の停止（`UpFailure::launched`）、`ps`・プロジェクト単位 `logs` の結線。
+`up` が途中で失敗したときの部分集合の停止（`UpFailure::launched`）、`ps`・プロジェクト単位 `logs` の結線。

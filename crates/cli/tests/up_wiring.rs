@@ -841,7 +841,7 @@ fn stack8_sec1_4787_real_create_receives_env_and_env_dir_is_gone() {
 }
 
 /// STACK-8・OCI-7・#5908: `up` → `down` → `up` が、間に `delete` を挟まずに通る。`down` は記録と rootfs を消し、
-/// 2 回目の `up` は `ALREADY_EXISTS`（記録）でも `FAILED_PRECONDITION`（rootfs の残り）でも断られずに作り直す。
+/// 2 回目の `up` は `ALREADY_EXISTS`（記録・rootfs の残り）で断られずに作り直す。
 ///
 /// `start` の失敗の仕方は環境で変わるので、2 回の `up` の結果が同じことだけを照合する（イメージに `command` の実体が無い）。
 #[cfg(target_os = "linux")]
@@ -995,6 +995,109 @@ fn stack8_oci7_5911_down_fails_while_a_rootfs_remains() {
         ),
         "{stderr}"
     );
+}
+
+/// 本物の `up` を 1 回行い、(終了コード, stderr の最後の行) を返す。`create` の子は成功していること。
+///
+/// イメージに `command` の実体が無く、`start` の失敗の仕方は環境で変わるので、呼び出し側は 2 回の結果の一致だけを見る。
+#[cfg(target_os = "linux")]
+fn up_shop(d: &Dirs, toml: &Path) -> (i32, Option<String>) {
+    let (code, _, stderr) = d.up(toml, &["--project-name", "shop"]);
+    assert!(!stderr.contains("create subprocess"), "{stderr}");
+    (code, stderr.lines().last().map(str::to_owned))
+}
+
+/// STACK-8・OCI-7・#5911: 記録だけが消えて `rootfs/` が残った（rootfs を消し切る前に止まった `delete` と同じ形）後、
+/// `down` は 5 で失敗を知らせ、次の `up` は断らずに通る。core が孤児と確かめた木を回収し、展開し直す。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_oci7_5911_up_reclaims_a_rootfs_left_without_a_record() {
+    let d = Dirs::new("up-reclaim");
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\n"
+    ));
+    let rootfs = d.state.join(".stack/bundles/shop.web/rootfs");
+    let first = up_shop(&d, &toml);
+    std::fs::write(rootfs.join("written"), "by the container").expect("written");
+    std::fs::remove_dir_all(d.state.join("shop.web")).expect("remove the record");
+
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!((code, stdout.as_str()), (Some(5), ""), "{stderr}");
+    assert!(rootfs.join("written").exists());
+
+    assert_eq!(up_shop(&d, &toml), first);
+    assert!(d.state.join("shop.web").exists());
+    assert_eq!(
+        std::fs::read(rootfs.join("etc/os")).expect("rootfs"),
+        b"upper"
+    );
+    assert!(!rootfs.join("written").exists());
+}
+
+/// STACK-8・OCI-7・SEC-1・#5911: 展開の印が無い `rootfs/`（core が作ったと確かめられない木）は、`up` が消さない。
+/// 子の `create` が `ALREADY_EXISTS`（4）で断り、中身は残り、記録は作られない。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_oci7_sec1_5911_up_keeps_a_rootfs_it_cannot_verify() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    let d = Dirs::new("up-unverified");
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\n"
+    ));
+    // 状態ルートは本物のストアに作らせる（手で作ると権限の検査で先に断られる）。
+    FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root")).expect("store");
+    let rootfs = d.state.join(".stack/bundles/shop.web/rootfs");
+    std::fs::create_dir_all(&rootfs).expect("rootfs");
+    std::fs::write(rootfs.join("kept"), "user data").expect("kept");
+
+    let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    assert_eq!((code, stdout.as_str()), (4, ""), "{stderr}");
+    assert_eq!(
+        stderr.lines().last(),
+        Some(
+            code_line(
+                "ALREADY_EXISTS",
+                "failed to launch a service: web (the create subprocess failed)"
+            )
+            .trim_end()
+        )
+    );
+    assert_eq!(
+        std::fs::read(rootfs.join("kept")).expect("kept"),
+        b"user data"
+    );
+    assert!(!d.state.join("shop.web").exists());
+}
+
+/// STACK-8・#5911: 起動済みのプロジェクトへの 2 回目の `up` は、記録があるので `ALREADY_EXISTS`（4）で断る。
+/// 使用中の `rootfs/` を残りと取り違えず、触れない。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_5911_second_up_is_already_exists_and_keeps_the_rootfs() {
+    let d = Dirs::new("up-twice");
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\n"
+    ));
+    let rootfs = d.state.join(".stack/bundles/shop.web/rootfs");
+    up_shop(&d, &toml);
+    std::fs::write(rootfs.join("written"), "by the container").expect("written");
+
+    let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    assert_eq!((code, stdout.as_str()), (4, ""), "{stderr}");
+    assert_eq!(
+        stderr.lines().last(),
+        Some(
+            code_line(
+                "ALREADY_EXISTS",
+                "a container for the service already exists (web)"
+            )
+            .trim_end()
+        )
+    );
+    assert!(rootfs.join("written").exists());
 }
 
 /// STACK-8・NET-6・ERR-1・#5908: 実バイナリの `down` が、参照される定義を消して表に出す。2 回目は `absent`。使用中かを

@@ -12,9 +12,10 @@
 //! - `config.json` は `json_escape` で手組みし、**書く前に** core の `parse_config_bytes` で検証する（不合格は書かず
 //!   `INTERNAL`。手組みの誤りを core の検証に頼って fail-closed にする）。namespaces は pid・mount・uts・ipc・user の既定集合
 //!   だけで、network は書かない（ネットワークは `--network` で決まる）。
-//! - 既存の扱い: `rootfs/` が残っていれば前回の残骸として `FAILED_PRECONDITION`（`create --unpack` は既存 rootfs を
-//!   `ALREADY_EXISTS` で拒否する。回収手順は `docs/design/stack-up-wiring.md`）。`config.json` と `env/` は作り直す
-//!   （`delete` は bundle ディレクトリを消さないため、前回の後は `config.json` が残っている）。
+//! - 既存の扱い: 残った `rootfs/` は見ず、消しもしない。記録の無い公開済みの木は、続く `create --unpack` の中で core が
+//!   孤児と確かめたときだけ回収し、確かめられなければ `ALREADY_EXISTS` で断る（条件は `docs/design/image-rootfs-lifetime.md`
+//!   の決定 A）。`config.json` と `env/` は作り直す（`delete` は bundle ディレクトリを消さないため、前回の後は
+//!   `config.json` が残っている）。
 //! - `env/`（資格情報を含みうる）の寿命は `create` の終わりまで。[`EnvDirGuard`] が消し、`up` が SIGKILL されて残った分は
 //!   `delete`（[`remove_env_after_delete`]）か `down`（[`EnvDirGuard::remove`]）が消す。
 
@@ -374,16 +375,7 @@ pub(super) fn write_bundle(state_root: &Path, p: &Prepared) -> Result<BundlePath
         .map_err(|e| oci_failure(&e))?
         .ok_or_else(missing)?;
 
-    // 前回の rootfs が残っていれば残骸として拒否する（create --unpack は既存を ALREADY_EXISTS にする）。
-    if dir
-        .child_dir_exists("rootfs")
-        .map_err(|e| oci_failure(&e))?
-    {
-        return Err(CliError::new(
-            ErrorCode::FailedPrecondition,
-            "a previous bundle rootfs remains; see docs/design/stack-up-wiring.md",
-        ));
-    }
+    // 残った `rootfs/` には触れない。消してよい木かは、続く `create --unpack` の中で core が確かめる（OCI-7）。
     dir.unlink_child_file("config.json")
         .map_err(|e| oci_failure(&e))?;
     dir.remove_child_tree(ENV_DIR)
@@ -560,7 +552,7 @@ mod tests {
     }
 
     /// STACK-8・SEC-1・#4638: bundle は 0700 のディレクトリ、config.json と env は 0600 で作られ、
-    /// 2 回目は config.json と env を作り直し、rootfs が残っていれば `FAILED_PRECONDITION`。
+    /// 2 回目は config.json と env を作り直す。残った rootfs は拒否せず、中身にも触れない（OCI-7・#5911）。
     #[test]
     fn stack8_4638_write_bundle_layout_modes_and_rewrite() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -593,10 +585,14 @@ mod tests {
         );
         assert!(!paths.env_dir.join("1.env").exists());
 
-        // 前回の rootfs が残っていれば拒否。
+        // 前回の rootfs が残っていても用意は通り、木はそのまま残る（回収は `create --unpack` の中の core）。
         std::fs::create_dir(paths.bundle.join("rootfs")).expect("rootfs");
-        let e = write_bundle(&s.0, &p2).expect_err("residue");
-        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+        std::fs::write(paths.bundle.join("rootfs/kept"), "data").expect("kept");
+        write_bundle(&s.0, &p2).expect("leftover rootfs");
+        assert_eq!(
+            std::fs::read(paths.bundle.join("rootfs/kept")).expect("kept"),
+            b"data"
+        );
     }
 
     /// SEC-1・#4638: `.stack` が symlink に差し替えられていたら辿らずに拒否する。

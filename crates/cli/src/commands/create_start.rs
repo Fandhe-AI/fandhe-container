@@ -909,7 +909,7 @@ pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
         // ネットワーク関連フラグは状態ストアを開く・イメージストアを開く・env-file を読むより前に検証する(NET-12)。
         let named = super::create_network::check_network_options(
             &args.options.network,
-            super::create_network::resolve_publish_privilege,
+            super::install_privilege::resolve_install_privilege,
         )?;
         // pasta の場所の判定・解決・検証(NET-9)。形式の不正より後、`UNIMPLEMENTED` より前。
         // ユーザー定義名の定義は、インストールの種別の判定の後・pasta の解決の前に、何も作らずに照合する(D2)。

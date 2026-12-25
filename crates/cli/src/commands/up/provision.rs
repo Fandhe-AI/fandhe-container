@@ -25,16 +25,15 @@ use fandhe_container_stack::cli::up::{
 
 use super::super::CliExit;
 use super::super::args::{GlobalArgs, NetworkArgs};
-use super::super::create_network::{
-    MSG_NOT_FOUND as MSG_RM_NOT_FOUND, MSG_ROOTFUL, PublishPrivilege,
-};
+use super::super::create_network::{MSG_NOT_FOUND as MSG_RM_NOT_FOUND, MSG_ROOTFUL};
+use super::super::install_privilege::InstallPrivilege;
 use super::super::network::{
     MSG_RM_IN_USE, MSG_RM_NOT_PASTA, remove_definition, run_network_with, validate_name,
     with_op_log,
 };
 
-/// 権限モデルの解決（本番は `create_network::resolve_publish_privilege`。試験は差し替える）。
-pub(in crate::commands) type ResolvePrivilege = fn() -> Result<PublishPrivilege, TraitError>;
+/// 権限モデルの解決（本番は `install_privilege::resolve_install_privilege`。試験は差し替える）。
+pub(in crate::commands) type ResolvePrivilege = fn() -> Result<InstallPrivilege, TraitError>;
 
 /// 本番の [`NetworkProvisioner`]。
 pub(in crate::commands) struct ProductionNetworkProvisioner<'a> {
@@ -84,7 +83,7 @@ impl ProductionNetworkProvisioner<'_> {
         super::bundle::bounded_io(NETWORK_OP_TIMEOUT, move || {
             let mut buf = Vec::new();
             let exit = run_network_with(&global, &args, &mut buf, || match resolve() {
-                Ok(PublishPrivilege::Rootful) => {
+                Ok(InstallPrivilege::Rootful) => {
                     Err(TraitError::new(ErrorCode::Unimplemented, MSG_ROOTFUL))
                 }
                 other => other,
@@ -238,11 +237,11 @@ mod tests {
         }
     }
 
-    fn rootless() -> Result<PublishPrivilege, TraitError> {
-        Ok(PublishPrivilege::Rootless)
+    fn rootless() -> Result<InstallPrivilege, TraitError> {
+        Ok(InstallPrivilege::Rootless)
     }
-    fn rootful() -> Result<PublishPrivilege, TraitError> {
-        Ok(PublishPrivilege::Rootful)
+    fn rootful() -> Result<InstallPrivilege, TraitError> {
+        Ok(InstallPrivilege::Rootful)
     }
 
     fn global(s: &Scratch) -> GlobalArgs {

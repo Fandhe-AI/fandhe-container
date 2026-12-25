@@ -29,7 +29,7 @@ use fandhe_container_stack::cli::up::{
 use fandhe_container_stack::schema::{Service, Volume};
 use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
 
-use super::super::create_network::PublishPrivilege;
+use super::super::install_privilege::InstallPrivilege;
 use super::bundle::{bounded_io, config_json};
 use super::prepare::Prepared;
 use super::run::{PREPARE_TIMEOUT, display_name, name_pair};
@@ -93,12 +93,12 @@ pub(super) fn bind_all(
     plan: &VolumePlan,
     prepared: &mut BTreeMap<String, Prepared>,
     state_root: &Path,
-    privilege: impl FnOnce() -> Result<PublishPrivilege, TraitError>,
+    privilege: impl FnOnce() -> Result<InstallPrivilege, TraitError>,
 ) -> Result<Option<VolumeRoot>, CliError> {
     if plan.required().next().is_none() {
         return Ok(None);
     }
-    if privilege().map_err(|e| from_trait(&e))? != PublishPrivilege::Rootless {
+    if privilege().map_err(|e| from_trait(&e))? != InstallPrivilege::Rootless {
         return Err(CliError::new(
             ErrorCode::Unimplemented,
             "named volumes on rootful installations are not supported yet (volumes)",
@@ -284,7 +284,7 @@ mod tests {
             let mut asked = false;
             let result = bind_all(&plan, &mut BTreeMap::new(), Path::new("/state"), || {
                 asked = true;
-                Ok(PublishPrivilege::Rootful)
+                Ok(InstallPrivilege::Rootful)
             });
             let result = result.map(|root| root.is_some());
             (

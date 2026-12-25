@@ -60,7 +60,7 @@ fn utf8(path: &Path) -> Result<String, CliError> {
 }
 
 /// サービスの `volumes` を計画する。失敗の `message` には、該当するサービス名・ボリューム名を無害化して添える。
-pub(super) fn plan(
+pub(in crate::commands) fn plan(
     project: &ProjectName,
     services: &BTreeMap<String, Service>,
     volumes: &BTreeMap<String, Volume>,

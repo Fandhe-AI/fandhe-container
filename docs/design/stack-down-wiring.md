@@ -1,16 +1,17 @@
 # `down` の本番配線（cli 側アダプタ）
 
-STACK-8・SUP-9・CLI-1・SEC-1・ERR-1・ERR-2・NET-6・REPAIR-5・#5901・#5908。実装は `crates/cli/src/commands/down.rs`、止める順と部分失敗の扱いは `crates/stack/src/cli/down.rs`。
+STACK-8・SUP-9・CLI-1・CRI-7・SEC-1・ERR-1・ERR-2・NET-6・REPAIR-5・#5901・#5908・#5921。実装は `crates/cli/src/commands/down.rs`、止める順と部分失敗の扱いは `crates/stack/src/cli/down.rs`。
 
 ## 使い方
 
 ```text
-fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
+fandhe-container [--root <dir>] down --file <toml> [--project-name <name>] [--volumes]
 ```
 
 - 全サービスを止め、止まったコンテナと、使われなくなったネットワークを**削除する**（戻せない。下の「コンテナの削除」「ネットワークの削除」）
+- `--volumes`（値を取らない・1 回）を付けると、サービスが使う named volume も**中身ごと削除する**（戻せない。下の「ボリュームの削除」）。付けなければボリュームは残る
 - 対象は定義の全サービス。コンテナ ID の導出（`<project>.<service>`）とプロジェクト名の決め方（flag ＞ `[project].name` ＞ ディレクトリ名）は `up` と同じ関数を使う。ほかのプロジェクトのコンテナには触れない
-- 成功（0）: stdout にタブ区切りの表（`SERVICE`・`CONTAINER`・`RESULT`）を止めた順に出す。`RESULT` は `removed`（コンテナを削除した）か `absent`（記録が無かった）。サービスが参照するネットワークがあれば、空行の後に `NETWORK`・`RESULT` の表が名前の昇順で続く
+- 成功（0）: stdout にタブ区切りの表（`SERVICE`・`CONTAINER`・`RESULT`）を止めた順に出す。`RESULT` は `removed`（コンテナを削除した）か `absent`（記録が無かった）。サービスが参照するネットワークがあれば、空行の後に `NETWORK`・`RESULT` の表が名前の昇順で続く。`--volumes` で消す対象があれば、さらに空行の後に `VOLUME`・`RESULT` の表が続く
 - 失敗: stdout は空で、stderr の最後の行が `down` の構造化エラー（ERR-1）
 - Linux で動く。Windows はゲストの cli へ中継し（`plugin-windows` の期限表は `up` と同じ行）、macOS は `UNIMPLEMENTED`
 
@@ -33,9 +34,10 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
   - サービス数が上限（`MAX_PS_SERVICES`）を超える: `RESOURCE_EXHAUSTED`（10）
   - コンテナ ID にできないサービス名がある（全サービスを見る）: `INVALID_ARGUMENT`（2）
   - 計画の失敗（循環・未定義の依存先）: `INVALID_ARGUMENT`（2）
-- 停止・削除の失敗: 残りのサービスも止めて削除し、ネットワークの削除まで進む。`code` と終了コードは、停止 → コンテナの削除 → ネットワークの削除の順で最初の失敗のもの（子の失敗は終了コードを ERR-2 の表で戻した値）
-- `message` は `failed to stop <n> service(s): <名前>; stopped <m> service(s); failed to remove <k> container(s): <名前>; failed to remove <l> network(s): <名前>`。失敗の無い段の `failed to ...` は出ない。名前は無害化して先頭 8 件
-- 子の stderr は継承する。子の `stop`・`delete` の構造化エラーの行は `down` の行より前に出る。止まっている扱いにしたとき（`stop` の断り）の行も出る
+  - `--volumes` を付けたときだけ、`up` と同じボリュームの計画の失敗（`up` と同じ code。例: `external = true` は `UNIMPLEMENTED`〔8〕）
+- 停止・削除の失敗: 残りのサービスも止めて削除し、ネットワークの削除（`--volumes` ならボリュームの削除）まで進む。`code` と終了コードは、停止 → コンテナの削除 → ネットワークの削除 → ボリュームの削除の順で最初の失敗のもの（子の失敗は終了コードを ERR-2 の表で戻した値）
+- `message` は `failed to stop <n> service(s): <名前>; stopped <m> service(s); failed to remove <k> container(s): <名前>; failed to remove <l> network(s): <名前>; failed to remove <v> volume(s): <名前>`。失敗の無い段の `failed to ...` は出ない。名前は無害化して先頭 8 件
+- 子の stderr は継承する。子の `stop`・`delete`・`volume rm` の構造化エラーの行は `down` の行より前に出る。止まっている扱いにしたとき（`stop` の断り）の行も出る
 - 排他: `up` と同じプロジェクトの lock（`<状態ルート>/.stack/up-<project>.lock`）を待たずに取る。取れなければ `FAILED_PRECONDITION`（並行する `up` が起動している途中で止め始めない）
 
 ## コンテナの削除（#5908）
@@ -51,7 +53,7 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
 | `env/`（[寿命](stack-up-wiring.md)） | lock を取った後、停止の前に、`down` が定義の全サービスの分を自分で消す。記録が無い・止められないサービスの分も消える | 子の `delete` は `down` が持つプロジェクトの lock を取れず、`env/` を残す（SEC-1）。`down` は lock の保持者なので、使用中の `env/` を消すことは無い |
 | `env/` を消せない | 結果を変えず、警告 `up_env_removal_failed` を stderr に出す | `up`・`delete` と同じ扱い |
 | 子の待ちの期限 | 10 分 30 秒。過ぎたら子を kill して `TIMEOUT` | 大半は rootfs の木の削除。同じ木を展開する `up` の `create` の期限に合わせる（REPAIR-5） |
-| named volume（CRI-7・#4950） | コンテナが消えた後に attach の記録だけを外し、ボリュームは中身ごと残す。外せないときは、`volumes` を書いたサービスなら失敗に数え、書いていなければ `down` を止めない | データは `down` をまたいで残す。コンテナがあるうちに外すと、使用中のボリュームを消せてしまう |
+| named volume（CRI-7・#4950） | コンテナが消えた後に attach の記録だけを外し、ボリュームは中身ごと残す（消すのは `--volumes` を付けたときだけ）。外せないときは、`volumes` を書いたサービスなら失敗に数え、書いていなければ `down` を止めない | データは `down` をまたいで残す。コンテナがあるうちに外すと、使用中のボリュームを消せてしまう |
 | 定義から消したサービス | 削除しない | 対象は定義にあるサービスだけ。`--remove-orphans` は無い |
 
 - 対象は ID（`<project>.<service>`）だけで決め、`up` が作ったものかは見ない。同じ状態ルートに手で `create` した同じ ID のコンテナや、同じプロジェクト名の別の定義から `up` したコンテナも消える。分けるときは `--project-name` を変える
@@ -77,6 +79,25 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
 - 参照するサービスの無い定義と、定義から消した名前は消さない
 - ネットワークの名前はプロジェクトで分けていない（`up` は同名の定義を使い回す）。**利用者が先に `network create` した pasta の定義も、使用中でなければ消える。** 残すときは `external = true` と書く
 - 別のプロジェクトの `up` が、定義の存在を確かめてから `create` するまでの間に消すと、その `up` は `NOT_FOUND` で失敗する（手で打つ `network rm` にもある窓。`create` は記録と定義の確認を同じ区間で行うので、消えた定義を参照するコンテナは残らない）。もう一度 `up` すれば作り直す
+
+## ボリュームの削除（`--volumes`・#5921）
+
+`--volumes` を付けたときだけ、ネットワークの削除を試みた後に、named volume を名前の昇順に 1 件ずつ**中身ごと消す（戻せない）**。1 件の削除は、CLI 自身の `volume rm -- <名前>` の子プロセス（本体と制限は [stack-up-wiring.md](stack-up-wiring.md) の「named volume」）。
+
+- 対象は、`up` が作るのと同じ名前（`<project>.<名前>`）。`[volumes]` に定義があり、どれかのサービスの `volumes` が参照するものを、`up` と同じ計画（stack の `plan_volumes`）で決める。参照するサービスの無い定義・定義から消した名前・ほかのプロジェクトのボリュームには触れない
+- `up` が断る定義（`external = true`・`local` 以外の driver・宣言の無い名前など）では、何も止めずに `up` と同じ code で断る。`--volumes` を外せば、ボリュームの定義を読まずに止められる
+- 置き場に無いボリュームは、子を呼ばずに `absent`（置き場が無ければ作らない）
+
+| `RESULT` | 意味 | 結果 |
+| ---- | ---- | ---- |
+| `removed` | 子の `volume rm` が 0 で終わった | 成功 |
+| `absent` | 置き場に無かった。または、見た後に消えていた（子が `NOT_FOUND`） | 成功 |
+| （表に出ず `message` に出る） | 子が断った・失敗した・期限を過ぎた | 失敗。code は子の終了コードを ERR-2 の表で戻した値 |
+
+- 使用中の判定は `volume rm`（core の attach の記録）のもので、`down` は数え直さない。attach の記録が残るボリュームは `FAILED_PRECONDITION`（5）で中身ごと残る。記録が残るのは、止められなかった・消せなかったサービスのコンテナと、定義の外のコンテナ（定義から消したサービス・手で作ったもの。#5932）
+- ネットワークと違い、使用中で残したときも失敗にする（消すと明示した指定を、黙って成功にしない）
+- 子の待ちの期限は 185 秒（`volume rm` のロックの待ち 5 秒 + 中身の削除 120 秒に、子の起動と状態ストアを開く待ちの 60 秒を足す）。過ぎたら子を kill して `TIMEOUT` にし、残りのボリュームは待たずに同じ `TIMEOUT` に数える（REPAIR-5）
+- 子が名前から外した後で中身を消し切れなかったとき（`TIMEOUT`・`INTERNAL`）、そのボリュームは置き場の `@trash-<番号>` に残る。次の `down --volumes` では `absent` と出るが、その中で走る `volume rm`（ほかのボリュームの分）か、手で打つ `volume rm` が続きから消す
 
 ## 残余と後続
 

@@ -20,6 +20,12 @@ use crate::schema::{Service, Volume};
 /// 実体名の最大バイト数。SSOT は core の `VolumeName`（`crates/core/src/traits/volume_provider.rs`）。
 const MAX_VOLUME_NAME_LEN: usize = 255;
 
+/// 1 つのサービスの `volumes` の件数の上限。SSOT は core の `CONFIG_MAX_MOUNTS`（`crates/core/src/oci_runtime/config.rs`）。
+pub const MAX_SERVICE_VOLUMES: usize = 1024;
+
+/// 計画全体（全サービスの合計）のマウントの件数の上限。
+pub const MAX_PLAN_VOLUMES: usize = 4096;
+
 /// サービスの 1 つのボリュームのマウント。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeMount {
@@ -61,15 +67,18 @@ pub enum VolumePlanError {
     InvalidName { volume: String },
     /// `external = true` か、`local` 以外の driver。
     UnsupportedVolume { volume: String },
+    /// `volumes` の件数が [`MAX_SERVICE_VOLUMES`] か、合計が [`MAX_PLAN_VOLUMES`] を超えた。
+    TooManyVolumes { service: String },
 }
 
 impl VolumePlanError {
     /// 機械可読なエラーコード。
     pub fn code(&self) -> &'static str {
         match self {
-            Self::InvalidEntry { .. } | Self::NotDefined { .. } | Self::InvalidName { .. } => {
-                "INVALID_ARGUMENT"
-            }
+            Self::InvalidEntry { .. }
+            | Self::NotDefined { .. }
+            | Self::InvalidName { .. }
+            | Self::TooManyVolumes { .. } => "INVALID_ARGUMENT",
             Self::UnsupportedEntry { .. } | Self::UnsupportedVolume { .. } => "UNIMPLEMENTED",
         }
     }
@@ -86,13 +95,17 @@ impl VolumePlanError {
             Self::UnsupportedVolume { .. } => {
                 "external volumes and drivers other than local are not supported"
             }
+            Self::TooManyVolumes { .. } => "too many service volumes",
         }
     }
 
     /// 非ゼロ終了コード（ERR-2 の表: `UNIMPLEMENTED` は 8、`INVALID_ARGUMENT` は 2）。
     pub fn exit_code(&self) -> NonZeroU8 {
         let n = match self {
-            Self::InvalidEntry { .. } | Self::NotDefined { .. } | Self::InvalidName { .. } => 2,
+            Self::InvalidEntry { .. }
+            | Self::NotDefined { .. }
+            | Self::InvalidName { .. }
+            | Self::TooManyVolumes { .. } => 2,
             Self::UnsupportedEntry { .. } | Self::UnsupportedVolume { .. } => 8,
         };
         NonZeroU8::new(n).unwrap_or(NonZeroU8::MIN)
@@ -135,7 +148,15 @@ pub fn plan_volumes(
     volumes: &BTreeMap<String, Volume>,
 ) -> Result<VolumePlan, VolumePlanError> {
     let mut plan = VolumePlan::default();
+    let mut total = 0usize;
     for (service, spec) in services {
+        // 件数は TOML 由来で untrusted。確保の前に上限で断る。
+        total = total.saturating_add(spec.volumes.len());
+        if spec.volumes.len() > MAX_SERVICE_VOLUMES || total > MAX_PLAN_VOLUMES {
+            return Err(VolumePlanError::TooManyVolumes {
+                service: service.clone(),
+            });
+        }
         let mut mounts = Vec::with_capacity(spec.volumes.len());
         for entry in &spec.volumes {
             let (name, destination, read_only) = parse_entry(service, entry)?;
@@ -393,6 +414,33 @@ mod tests {
                 8,
                 "external volumes and drivers other than local are not supported",
             );
+        }
+    }
+
+    /// SEC-1: サービスごとの件数と合計を上限で断る（上限ちょうどは通す）。
+    #[test]
+    fn stack_8_4950_volume_counts_are_bounded() {
+        let services = |counts: &[usize]| {
+            let mut src = String::from("[volumes.db]\n");
+            for (i, n) in counts.iter().enumerate() {
+                let entries = "'db:/d',".repeat(*n);
+                src += &format!("[services.s{i}]\nimage=\"x\"\nvolumes=[{entries}]\n");
+            }
+            plan(&src)
+        };
+        let max = MAX_SERVICE_VOLUMES;
+        assert_eq!(MAX_PLAN_VOLUMES, max * 4);
+        let ok = services(&[max; 4]).expect("at the limits");
+        assert_eq!(ok.mounts_for("s3").len(), max);
+        for (counts, service) in [(vec![max + 1], "s0"), (vec![max, max, max, max, 1], "s4")] {
+            let e = services(&counts);
+            assert_eq!(
+                e,
+                Err(VolumePlanError::TooManyVolumes {
+                    service: service.to_owned()
+                })
+            );
+            assert_err(e, "INVALID_ARGUMENT", 2, "too many service volumes");
         }
     }
 

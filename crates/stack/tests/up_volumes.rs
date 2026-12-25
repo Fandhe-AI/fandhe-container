@@ -75,3 +75,17 @@ fn stack_8_4950_rejected_volumes_have_a_code_and_an_exit_code() {
         );
     }
 }
+
+/// SEC-1: 1 サービスの件数が上限を超えたら、計画を作らずに断る。
+#[test]
+fn stack_8_4950_too_many_volumes_are_rejected() {
+    let entries = "\"db:/data\",".repeat(1025);
+    let e = plan(&format!(
+        "[services.a]\nimage = \"x\"\nvolumes = [{entries}]\n[volumes.db]\n"
+    ))
+    .unwrap_err();
+    assert_eq!(
+        (e.code(), e.exit_code().get(), e.message()),
+        ("INVALID_ARGUMENT", 2, "too many service volumes")
+    );
+}

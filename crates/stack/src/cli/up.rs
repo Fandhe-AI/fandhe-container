@@ -49,7 +49,9 @@ pub use network::{
     NetworkAttachment, NetworkDriver, NetworkPlan, NetworkPlanError, NetworkProvisionError,
     NetworkProvisioner, NetworkRequest, ProvisionOutcome, ProvisionedNetwork, plan_networks,
 };
-pub use volume::{VolumeMount, VolumePlan, VolumePlanError, plan_volumes};
+pub use volume::{
+    MAX_PLAN_VOLUMES, MAX_SERVICE_VOLUMES, VolumeMount, VolumePlan, VolumePlanError, plan_volumes,
+};
 
 /// 起動の失敗（[`ServiceLauncher`] が返す）。固定文字列だけを持ち、動的な値は入れない。
 #[derive(Debug, Clone, PartialEq, Eq)]

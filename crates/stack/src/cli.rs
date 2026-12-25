@@ -33,9 +33,9 @@ pub use up::{
     create_argv, process_args, process_cwd, resolve_project_name, start_argv,
 };
 pub use up::{
-    LaunchError, LaunchRequest, LaunchedService, NetworkAttachment, NetworkDriver, NetworkPlan,
-    NetworkPlanError, NetworkProvisionError, NetworkProvisioner, NetworkRequest, ProvisionOutcome,
-    ProvisionedNetwork, ServiceLauncher, UpClock, UpError, UpFailure, UpPolicy, UpProject,
-    UpReport, UpStepReport, VolumeMount, VolumePlan, VolumePlanError, plan_networks, plan_volumes,
-    up,
+    LaunchError, LaunchRequest, LaunchedService, MAX_PLAN_VOLUMES, MAX_SERVICE_VOLUMES,
+    NetworkAttachment, NetworkDriver, NetworkPlan, NetworkPlanError, NetworkProvisionError,
+    NetworkProvisioner, NetworkRequest, ProvisionOutcome, ProvisionedNetwork, ServiceLauncher,
+    UpClock, UpError, UpFailure, UpPolicy, UpProject, UpReport, UpStepReport, VolumeMount,
+    VolumePlan, VolumePlanError, plan_networks, plan_volumes, up,
 };

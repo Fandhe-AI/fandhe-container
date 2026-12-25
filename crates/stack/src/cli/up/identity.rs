@@ -18,7 +18,7 @@ const MAX_PROJECT_NAME_LEN: usize = 63;
 /// コンテナ ID の最大バイト数（core の `ContainerId` と同じ）。
 const MAX_CONTAINER_ID_LEN: usize = 255;
 /// ID に使えるサービス名の最大バイト数（ID 全体の上限からプロジェクト名と区切りを引いた値）。
-const MAX_SERVICE_PART_LEN: usize = MAX_CONTAINER_ID_LEN - MAX_PROJECT_NAME_LEN - 1;
+pub(super) const MAX_SERVICE_PART_LEN: usize = MAX_CONTAINER_ID_LEN - MAX_PROJECT_NAME_LEN - 1;
 
 /// 識別子の検証失敗。入力の値は運ばない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

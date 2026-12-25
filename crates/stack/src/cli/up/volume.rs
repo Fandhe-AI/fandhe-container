@@ -1,10 +1,11 @@
-//! `up` のボリュームの計画（STACK-1・STACK-8・CRI-7・#4950）。副作用の無い純関数。
+//! `up` のボリュームの計画（STACK-1・STACK-8・CRI-7・TASK-155・MS-12・#4950）。副作用の無い純関数。
 //!
 //! `[volumes.<name>]` と `[services.<name>].volumes` を起動前に検証し、作るボリュームの実体名と、サービスごとの
 //! マウントを決める。作成と attach は core に依存する cli が行う（`stack -> core` の辺は張らない）。
 //!
 //! - 受けるのは宣言済みの名前だけで、形は `名前:/先`・`名前:/先:ro`・`名前:/先:rw`。ホストのパス・匿名・ほかの
 //!   オプション・`external`・`local` 以外の driver は `UNIMPLEMENTED`（黙って捨てない）
+//! - サービス名・要素・実体名の長さと件数は、複製や確保の前に上限で断る（SEC-1）
 //! - 実体名は `<project>.<名前>`。`ProjectName` は `.` を含まないので、別のプロジェクトと重ならない
 //! - マウント先は絶対パスであることだけを見る。正規化・重複・予約先の検査は後続の配線で core の部品が行う
 //! - 未実装（REPAIR-3）: `up` への配線。[`create_argv`](super::create_argv) は今も `volumes` を断る。
@@ -14,11 +15,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU8;
 
-use super::identity::ProjectName;
+use super::identity::{MAX_SERVICE_PART_LEN, ProjectName};
 use crate::schema::{Service, Volume};
 
 /// 実体名の最大バイト数。SSOT は core の `VolumeName`（`crates/core/src/traits/volume_provider.rs`）。
 const MAX_VOLUME_NAME_LEN: usize = 255;
+
+/// マウント先の最大バイト数。SSOT は core の `CONFIG_MAX_PATH_BYTES`（`crates/core/src/oci_runtime/config.rs`）。
+const MAX_DESTINATION_LEN: usize = 4096;
+
+/// `volumes` の要素 1 つの最大バイト数（`名前:/先:ro`）。
+const MAX_ENTRY_LEN: usize = MAX_VOLUME_NAME_LEN + 1 + MAX_DESTINATION_LEN + ":ro".len();
 
 /// 1 つのサービスの `volumes` の件数の上限。SSOT は core の `CONFIG_MAX_MOUNTS`（`crates/core/src/oci_runtime/config.rs`）。
 pub const MAX_SERVICE_VOLUMES: usize = 1024;
@@ -69,6 +76,8 @@ pub enum VolumePlanError {
     UnsupportedVolume { volume: String },
     /// `volumes` の件数が [`MAX_SERVICE_VOLUMES`] か、合計が [`MAX_PLAN_VOLUMES`] を超えた。
     TooManyVolumes { service: String },
+    /// サービス名か `volumes` の要素が長すぎる。値は複製しない。
+    TooLong,
 }
 
 impl VolumePlanError {
@@ -78,7 +87,8 @@ impl VolumePlanError {
             Self::InvalidEntry { .. }
             | Self::NotDefined { .. }
             | Self::InvalidName { .. }
-            | Self::TooManyVolumes { .. } => "INVALID_ARGUMENT",
+            | Self::TooManyVolumes { .. }
+            | Self::TooLong => "INVALID_ARGUMENT",
             Self::UnsupportedEntry { .. } | Self::UnsupportedVolume { .. } => "UNIMPLEMENTED",
         }
     }
@@ -96,6 +106,7 @@ impl VolumePlanError {
                 "external volumes and drivers other than local are not supported"
             }
             Self::TooManyVolumes { .. } => "too many service volumes",
+            Self::TooLong => "service name or service volume is too long",
         }
     }
 
@@ -105,7 +116,8 @@ impl VolumePlanError {
             Self::InvalidEntry { .. }
             | Self::NotDefined { .. }
             | Self::InvalidName { .. }
-            | Self::TooManyVolumes { .. } => 2,
+            | Self::TooManyVolumes { .. }
+            | Self::TooLong => 2,
             Self::UnsupportedEntry { .. } | Self::UnsupportedVolume { .. } => 8,
         };
         NonZeroU8::new(n).unwrap_or(NonZeroU8::MIN)
@@ -150,7 +162,12 @@ pub fn plan_volumes(
     let mut plan = VolumePlan::default();
     let mut total = 0usize;
     for (service, spec) in services {
-        // 件数は TOML 由来で untrusted。確保の前に上限で断る。
+        // 長さと件数は TOML 由来で untrusted。複製と確保の前に上限で断る。
+        if service.len() > MAX_SERVICE_PART_LEN
+            || spec.volumes.iter().any(|v| v.len() > MAX_ENTRY_LEN)
+        {
+            return Err(VolumePlanError::TooLong);
+        }
         total = total.saturating_add(spec.volumes.len());
         if spec.volumes.len() > MAX_SERVICE_VOLUMES || total > MAX_PLAN_VOLUMES {
             return Err(VolumePlanError::TooManyVolumes {
@@ -225,19 +242,18 @@ fn parse_entry<'a>(
 
 /// 実体名を作る。名前の部分は空・先頭の `.` を拒み、文字集合と長さは core の `VolumeName` に合わせる。
 fn volume_id(project: &ProjectName, name: &str) -> Result<String, VolumePlanError> {
-    let id = format!("{}.{name}", project.as_str());
     let valid = !name.is_empty()
         && !name.starts_with('.')
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        && id.len() <= MAX_VOLUME_NAME_LEN;
+        && project.as_str().len() + 1 + name.len() <= MAX_VOLUME_NAME_LEN;
     if !valid {
         return Err(VolumePlanError::InvalidName {
             volume: name.to_owned(),
         });
     }
-    Ok(id)
+    Ok(format!("{}.{name}", project.as_str()))
 }
 
 #[cfg(test)]
@@ -441,6 +457,26 @@ mod tests {
                 })
             );
             assert_err(e, "INVALID_ARGUMENT", 2, "too many service volumes");
+        }
+    }
+
+    /// SEC-1: サービス名と要素の長さを上限で断る（上限ちょうどは通す）。
+    #[test]
+    fn stack_8_4950_string_lengths_are_bounded() {
+        let run = |service: usize, destination: usize| {
+            let (service, dir) = ("s".repeat(service), "d".repeat(destination - 1));
+            // 実体名は `app.` を足して 255 バイト。
+            let name = "v".repeat(MAX_VOLUME_NAME_LEN - 4);
+            let p = plan(&format!(
+                "[services.{service}]\nimage=\"x\"\nvolumes=['{name}:/{dir}:ro']\n[volumes.{name}]\n"
+            ))?;
+            Ok(p.mounts_for(&service)[0].destination().len())
+        };
+        // 名前の部分は `app.` の 4 バイトぶん短いので、要素の上限までに先の側が 4 バイト余る。
+        let max = MAX_DESTINATION_LEN + 4;
+        assert_eq!(run(MAX_SERVICE_PART_LEN, max), Ok(max));
+        for (service, destination) in [(MAX_SERVICE_PART_LEN + 1, 1), (1, max + 1)] {
+            assert_eq!(run(service, destination), Err(VolumePlanError::TooLong));
         }
     }
 

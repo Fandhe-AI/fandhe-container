@@ -89,3 +89,25 @@ fn stack_8_4950_too_many_volumes_are_rejected() {
         ("INVALID_ARGUMENT", 2, "too many service volumes")
     );
 }
+
+/// SEC-1: 長すぎるサービス名と `volumes` の要素は、計画を作らずに断る。
+#[test]
+fn stack_8_4950_too_long_values_are_rejected() {
+    for (service, dir) in [
+        ("s".repeat(192), "d".into()),
+        ("a".into(), "d".repeat(5000)),
+    ] {
+        let e = plan(&format!(
+            "[services.{service}]\nimage = \"x\"\nvolumes = [\"db:/{dir}\"]\n[volumes.db]\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            (e.code(), e.exit_code().get(), e.message()),
+            (
+                "INVALID_ARGUMENT",
+                2,
+                "service name or service volume is too long"
+            )
+        );
+    }
+}

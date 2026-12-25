@@ -1203,16 +1203,23 @@ pub(super) struct DownArgs {
     pub(super) file: PathBuf,
     /// `--project-name`: プロジェクト名（任意・1 回。`up` と同じ優先順）。
     pub(super) project_name: Option<String>,
+    /// `--volumes`: サービスが使う named volume も中身ごと消す（任意・1 回。戻せない。#5921）。
+    pub(super) volumes: bool,
 }
 
-/// `down --file <path> [--project-name <n>]` を解析する。
+/// `down --file <path> [--project-name <n>] [--volumes]` を解析する。
 ///
 /// 対象は定義の全サービスなので、サービス名・`--profile` は受けない（黙って無視しない）。
 pub(super) fn parse_down(args: Vec<OsString>) -> Result<DownArgs, UsageError> {
     let mut file: Option<PathBuf> = None;
     let mut project_name: Option<String> = None;
+    let mut volumes = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
+        if a == "--volumes" && !volumes {
+            volumes = true;
+            continue;
+        }
         let value = it.next().ok_or(UsageError)?;
         if a == "--file" && file.is_none() && !value.is_empty() {
             file = Some(PathBuf::from(value));
@@ -1225,6 +1232,7 @@ pub(super) fn parse_down(args: Vec<OsString>) -> Result<DownArgs, UsageError> {
     Ok(DownArgs {
         file: file.ok_or(UsageError)?,
         project_name,
+        volumes,
     })
 }
 
@@ -1348,7 +1356,7 @@ mod tests {
         assert_eq!(rest, v(&["start"]));
     }
 
-    /// STACK-8・CLI-1（#5901）: `down` は `--file`（必須）と `--project-name` だけを受ける。
+    /// STACK-8・CLI-1（#5901・#5921）: `down` は `--file`（必須）・`--project-name`・値を取らない `--volumes` だけを受ける。
     #[test]
     fn stack8_cli1_5901_parse_down() {
         assert_eq!(
@@ -1356,15 +1364,23 @@ mod tests {
             Ok(DownArgs {
                 file: PathBuf::from("s.toml"),
                 project_name: Some("shop".to_owned()),
+                volumes: false,
             })
         );
-        assert_eq!(
-            parse_down(v(&["--file", "/p.toml"])),
-            Ok(DownArgs {
-                file: PathBuf::from("/p.toml"),
-                project_name: None,
-            })
-        );
+        for args in [
+            &["--file", "/p.toml", "--volumes"][..],
+            &["--volumes", "--file", "/p.toml"],
+        ] {
+            assert_eq!(
+                parse_down(v(args)),
+                Ok(DownArgs {
+                    file: PathBuf::from("/p.toml"),
+                    project_name: None,
+                    volumes: true,
+                }),
+                "{args:?}"
+            );
+        }
         for bad in [
             &[][..],
             &["--file"],
@@ -1376,6 +1392,10 @@ mod tests {
             &["--file", "/a", "--profile", "x"],
             &["--file", "/a", "--image-root", "/i"],
             &["--file", "/a", "--", "web"],
+            &["--volumes"],
+            &["--file", "/a", "--volumes", "--volumes"],
+            &["--file", "/a", "--volumes", "db"],
+            &["--file", "/a", "--volumes=true"],
         ] {
             assert_eq!(parse_down(v(bad)), Err(UsageError), "{bad:?}");
         }

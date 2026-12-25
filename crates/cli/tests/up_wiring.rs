@@ -1552,3 +1552,105 @@ fn stack8_sec1_4787_delete_removes_env_left_by_an_interrupted_up() {
     );
     assert!(env_of("shop.db").join("0.env").exists());
 }
+
+/// `down --project-name shop --volumes` を実行し (終了コード, stdout, stderr) を返す。
+#[cfg(target_os = "linux")]
+fn down_volumes(d: &Dirs, file: &Path) -> (Option<i32>, String, String) {
+    let out = output_bounded(
+        Command::new(&d.cli)
+            .arg("--root")
+            .arg(&d.state)
+            .args(["down", "--project-name", "shop", "--volumes", "--file"])
+            .arg(file)
+            .env("XDG_DATA_HOME", d.base.join("data")),
+    );
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// STACK-8・CRI-7・ERR-1・#5921: `down --volumes` は、`up` が断るボリュームの定義では何にも触れずに同じ理由で断る。
+/// 無いボリュームは置き場を作らずに `absent`。定義の外のコンテナが使っているボリュームは中身ごと残して 5 で知らせ、
+/// サービスが参照しない定義のボリュームには触れない。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_cri7_err1_5921_down_volumes_keeps_volumes_in_use() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        AccessMode, ContainerId, GuestPath, VolumeAttachRequest, VolumeCreateRequest, VolumeName,
+        VolumeProvider as _, VolumeSource,
+    };
+    use fandhe_container_core::volume_store::{FileVolumeStore, VolumeRoot};
+
+    let d = Dirs::rootless("down-rm-volumes");
+    let service = "[services.web]\nimage = \"example/web:1\"\n\
+                   volumes = [\"db:/data\", \"cache:/cache\"]\n[volumes.db]\n[volumes.unused]\n";
+    let services = "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tabsent\n";
+
+    let toml = d.write_toml(&format!("{service}[volumes.cache]\nexternal = true\n"));
+    let unsupported = "external volumes and drivers other than local are not supported: cache";
+    assert_eq!(
+        down_volumes(&d, &toml),
+        (
+            Some(8),
+            String::new(),
+            code_line("UNIMPLEMENTED", unsupported)
+        )
+    );
+    assert!(!d.base.join("data").exists() && !d.state.exists());
+    // `--volumes` が無ければ、ボリュームの定義は読まない。
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!((code, stdout), (Some(0), services.to_owned()), "{stderr}");
+
+    let toml = d.write_toml(&format!("{service}[volumes.cache]\n"));
+    let absent = format!("{services}\nVOLUME\tRESULT\nshop.cache\tabsent\nshop.db\tabsent\n");
+    assert_eq!(
+        down_volumes(&d, &toml),
+        (Some(0), absent, String::new()),
+        "no child runs for a volume that does not exist"
+    );
+    assert!(!d.base.join("data").exists());
+
+    let root = volume_root(&d);
+    let state = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("state");
+    let volume_root = VolumeRoot::from_path(&root).expect("root");
+    let store = FileVolumeStore::open(&volume_root, &state, Default::default()).expect("store");
+    for name in ["shop.db", "shop.unused"] {
+        let name = VolumeName::new(name).expect("volume");
+        store
+            .create(&VolumeCreateRequest::new(name))
+            .expect("create");
+    }
+    store
+        .attach(&VolumeAttachRequest::new(
+            ContainerId::new("other.web").expect("id"),
+            VolumeSource::named(VolumeName::new("shop.db").expect("volume")),
+            GuestPath::new("/data").expect("path"),
+            AccessMode::ReadWrite,
+        ))
+        .expect("attach");
+    let kept = root.join("shop.db/_data/kept");
+    std::fs::write(&kept, "user data").expect("kept");
+
+    // 子の `volume rm` の行が先、`down` の行が最後（ERR-1）。
+    let message = "stopped 1 service(s); failed to remove 1 volume(s): shop.db";
+    let lines = [
+        code_line("FAILED_PRECONDITION", "volume is still attached"),
+        code_line("FAILED_PRECONDITION", message),
+    ];
+    assert_eq!(
+        down_volumes(&d, &toml),
+        (Some(5), String::new(), lines.concat())
+    );
+    let mut names: Vec<_> = std::fs::read_dir(&root)
+        .expect("volume root")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["@lock", "shop.db", "shop.unused"]);
+    assert_eq!(attachments(&d, "shop.db"), 1);
+    assert_eq!(std::fs::read(&kept).expect("kept"), b"user data");
+}

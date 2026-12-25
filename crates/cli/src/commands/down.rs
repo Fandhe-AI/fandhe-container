@@ -1,14 +1,15 @@
 //! `down`: プロジェクト定義の全サービスを依存の逆順に止め、コンテナとネットワークを削除する
 //! （STACK-8・SUP-9・CLI-1・NET-6・#5901・#5908）。
 //!
-//! `commands::run` が `down --file <toml> [--project-name <n>]` を解析して [`run_down`] を呼ぶ。止める順と部分失敗の
-//! 扱いは stack の `down`（`fandhe_container_stack::cli::down`）、1 件の停止と削除は CLI 自身の `stop <id>`・
+//! `commands::run` が `down --file <toml> [--project-name <n>] [--volumes]` を解析して [`run_down`] を呼ぶ。止める順と
+//! 部分失敗の扱いは stack の `down`（`fandhe_container_stack::cli::down`）、1 件の停止と削除は CLI 自身の `stop <id>`・
 //! `delete <id>` の子プロセス。
 //!
 //! - `stop` に `--signal`・`--timeout` を渡さない。create の記録（サービスごとの `stop_signal`・`stop_timeout`）が効く
 //! - 対象は定義の全サービス。ID は `up` と同じ導出（`<project>.<service>`）で、ほかのプロジェクトには触れない
 //! - 削除は戻せない。止まったコンテナの記録・ログ・rootfs（コンテナ内の書き込み）が消える。止める手前で終わる指定は無い
-//! - named volume は中身ごと残し、コンテナへの attach の記録だけを外す（CRI-7）
+//! - named volume は中身ごと残し、コンテナへの attach の記録だけを外す（CRI-7）。`--volumes` を付けたときだけ、
+//!   サービスが使うボリュームを最後に `volume rm <名前>` の子プロセスで消す（戻せない。使用中のものは消えない。#5921）
 //! - ネットワークは、サービスが参照する `external` でない定義だけを最後に消す。使用中なら残して成功
 //! - Linux のみ。非 Linux は `UNIMPLEMENTED`
 
@@ -39,8 +40,10 @@ mod linux {
 
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::state_store::FileStateStore;
-    use fandhe_container_core::traits::{ContainerState, ErrorCode, StateRecord};
-    use fandhe_container_core::volume_store::VolumeRoot;
+    use fandhe_container_core::traits::{ContainerState, ErrorCode, StateRecord, VolumeName};
+    use fandhe_container_core::volume_store::{
+        VOLUME_LOCK_TIMEOUT, VOLUME_REMOVE_TIMEOUT, VolumeRoot,
+    };
     use fandhe_container_stack::cli::down::{
         DownError, DownFailure, DownStepReport, ServiceStopper, StopError, StopOutcome, down,
     };
@@ -62,7 +65,7 @@ mod linux {
         LoadedProject, PREPARE_TIMEOUT, check_service_count, child_globals, display_name, err,
         join_names, load_project, open_state, plan_failure_message, write_success,
     };
-    use super::super::up::volumes::detach;
+    use super::super::up::volumes::{detach, plan};
     use super::{CliExit, DownArgs, GlobalArgs, Write};
 
     /// 記録の猶予に足す、子の `stop` を待つ余裕。
@@ -77,12 +80,19 @@ mod linux {
     /// 削除）を足した、`up` の `create` の期限と同じ長さにする（REPAIR-5）。
     const DELETE_WAIT: Duration = UNPACK_DEADLINE.saturating_add(Duration::from_secs(30));
 
+    /// 子の `volume rm` を待つ期限。
+    ///
+    /// `volume rm` 自身の上限（ロックの待ち + 中身の削除）に、子の起動と状態ストアを開く待ちの 60 秒を足す（REPAIR-5）。
+    const VOLUME_REMOVE_WAIT: Duration = VOLUME_LOCK_TIMEOUT
+        .saturating_add(VOLUME_REMOVE_TIMEOUT)
+        .saturating_add(Duration::from_secs(60));
+
     /// 本番の [`ServiceStopper`] と、止まったコンテナの削除役。CLI 自身の `stop <id>`・`delete <id>` を子プロセスで
     /// 期限つきに呼ぶ。
     ///
     /// - 対象: `ServiceContainerId::derive` の ID だけ（サービス名の検証を含む。ほかのプロジェクトに届かない）
-    /// - 期限: `stop` は記録の猶予（[`recorded_grace`]）+ `margin`、`delete` は `delete_wait`。過ぎた子は kill して
-    ///   `TIMEOUT`（REPAIR-5）
+    /// - 期限: `stop` は記録の猶予（[`recorded_grace`]）+ `margin`、`delete` は `delete_wait`、`volume rm` は
+    ///   `volume_wait`。過ぎた子は kill して `TIMEOUT`（REPAIR-5）
     /// - 既に停止: 記録が無い。または `stop` が断った後の記録が動いていない（[`is_idle`]）
     /// - 失敗の `code`: 子の終了コードを ERR-2 の表で戻した名前
     struct ProductionServiceStopper {
@@ -95,6 +105,7 @@ mod linux {
         state_root: PathBuf,
         margin: Duration,
         delete_wait: Duration,
+        volume_wait: Duration,
         /// named volume の管理ルート。決められないとき、または応答が期限を過ぎた後は、その `code`。
         volume_root: Result<VolumeRoot, ErrorCode>,
         /// named volume の操作の計測（REPAIR-4）。
@@ -114,12 +125,47 @@ mod linux {
             id: &ServiceContainerId,
             deadline: Duration,
         ) -> Result<(), ChildFailure> {
+            self.run_args(&[verb, "--", id.as_str()], deadline)
+        }
+
+        /// 子の CLI を、グローバルオプションに `args` を続けて `deadline` まで待つ。
+        fn run_args(&self, args: &[&str], deadline: Duration) -> Result<(), ChildFailure> {
             let argv = self
                 .global_args
                 .iter()
                 .map(OsString::as_os_str)
-                .chain([verb, "--", id.as_str()].map(OsStr::new));
+                .chain(args.iter().map(OsStr::new));
             run_cli_child(&self.cli_exe, argv, deadline)
+        }
+
+        /// named volume 1 件を中身ごと消す（`--volumes`。戻せない）。`false` は無かった。
+        ///
+        /// - 使用中の判定と消し方は子の `volume rm` のもの。attach の記録が残るボリュームは `FAILED_PRECONDITION` で残る
+        /// - 無いボリュームでは子を呼ばない（子の `NOT_FOUND` の行を stderr に出さない）
+        /// - 期限切れの後は、残りのボリュームを待たずに `TIMEOUT` で断る（REPAIR-5）
+        fn remove_volume(&mut self, name: &str) -> Result<bool, ErrorCode> {
+            let root = self.volume_root.clone()?;
+            let entry = VolumeName::new(name).map(|n| root.path().join(n.as_str()));
+            let entry = entry.map_err(|e| e.code())?;
+            let absent = bounded_io(PREPARE_TIMEOUT, move || {
+                Ok(
+                    matches!(entry.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                )
+            });
+            let removed = absent.map_err(|e| e.code()).and_then(|absent| {
+                if absent {
+                    return Ok(false);
+                }
+                match self.run_args(&["volume", "rm", "--", name], self.volume_wait) {
+                    Ok(()) => Ok(true),
+                    Err(f) if f.code == ErrorCode::NotFound => Ok(false),
+                    Err(f) => Err(f.code),
+                }
+            });
+            if removed == Err(ErrorCode::Timeout) {
+                self.volume_root = Err(ErrorCode::Timeout);
+            }
+            removed
         }
 
         /// 止まったサービス 1 件のコンテナを削除する。`false` は消す記録が無かった。
@@ -232,8 +278,10 @@ mod linux {
         err(ErrorCode::InvalidArgument, plan_failure_message(e))
     }
 
-    /// 全サービスを止めた後、止まったものを同じ順に 1 件ずつ削除し、最後にネットワークを消す。戻り値は成功時の stdout。
+    /// 全サービスを止めた後、止まったものを同じ順に 1 件ずつ削除し、ネットワーク、`volumes` の順に消す。戻り値は成功時の
+    /// stdout。
     ///
+    /// - `volumes`: 消す named volume の実体名（`--volumes` が無ければ空）
     /// - 前提: プロジェクトの lock を保持している（`up` が `env/` を使っていない）
     /// - 途中で止まった `up` の `env/`（資格情報を含みうる）は、停止の成否によらず最初に消す。子の `delete` は lock を
     ///   取れず残すため（SEC-1）
@@ -243,6 +291,7 @@ mod linux {
         toml: &ComposeToml,
         global: &GlobalArgs,
         stopper: &mut ProductionServiceStopper,
+        volumes: &[String],
     ) -> Result<String, CliExit> {
         for name in toml.services.keys() {
             if let Ok(id) = ServiceContainerId::derive(&stopper.project, name) {
@@ -282,15 +331,26 @@ mod linux {
                 Err(code) => kept_networks.push((name, code)),
             }
         }
-        if stop_failure.is_none() && unremoved.is_empty() && kept_networks.is_empty() {
+        let mut kept_volumes = Vec::new();
+        if !volumes.is_empty() {
+            table.push_str("\nVOLUME\tRESULT\n");
+        }
+        for name in volumes {
+            match stopper.remove_volume(name) {
+                Ok(true) => table.push_str(&format!("{}\tremoved\n", display_name(name))),
+                Ok(false) => table.push_str(&format!("{}\tabsent\n", display_name(name))),
+                Err(code) => kept_volumes.push((name.clone(), code)),
+            }
+        }
+        let removals = [
+            ("container", &unremoved[..]),
+            ("network", &kept_networks[..]),
+            ("volume", &kept_volumes[..]),
+        ];
+        if stop_failure.is_none() && removals.iter().all(|(_, failures)| failures.is_empty()) {
             return Ok(table);
         }
-        Err(failure_exit(
-            stop_failure,
-            stopped.len(),
-            &unremoved,
-            &kept_networks,
-        ))
+        Err(failure_exit(stop_failure, stopped.len(), &removals))
     }
 
     /// 後始末の対象のネットワーク（名前 → `external = true` か）。`[networks]` に定義があり、サービスが参照するもの。
@@ -309,13 +369,13 @@ mod linux {
 
     /// 停止と削除の失敗を構造化エラー 1 件へ写す（ERR-1・ERR-2）。
     ///
-    /// - `code`: 停止 → コンテナの削除 → ネットワークの削除の順で先頭の失敗の `code`。未知の名前は `INTERNAL`
+    /// - `removals`: 削除の段ごとの（種類の名前・失敗した名前と `code`）。段の順に並べる
+    /// - `code`: 停止 → `removals` の順で先頭の失敗の `code`。未知の名前は `INTERNAL`
     /// - `message`: 失敗したサービス名（無害化・件数を制限）と、止められた件数。失敗の無い段の句は出さない
     fn failure_exit(
         stop: Option<&DownFailure>,
         stopped: usize,
-        containers: &[(String, ErrorCode)],
-        networks: &[(String, ErrorCode)],
+        removals: &[(&str, &[(String, ErrorCode)])],
     ) -> CliExit {
         let errors = stop.map_or(&[][..], DownFailure::errors);
         let code = match errors.first() {
@@ -324,9 +384,9 @@ mod linux {
                 ErrorCode::from_name(source.code()).unwrap_or(ErrorCode::Internal)
             }
             Some(_) => ErrorCode::Internal,
-            None => containers
+            None => removals
                 .iter()
-                .chain(networks)
+                .flat_map(|(_, failures)| failures.iter())
                 .next()
                 .map_or(ErrorCode::Internal, |(_, c)| *c),
         };
@@ -348,7 +408,7 @@ mod linux {
             ));
         }
         parts.push(format!("stopped {stopped} service(s)"));
-        for (kind, failures) in [("container", containers), ("network", networks)] {
+        for (kind, failures) in removals {
             if failures.is_empty() {
                 continue;
             }
@@ -364,9 +424,9 @@ mod linux {
 
     /// `down` の本体。成功の表は `stdout`（`commands::run` の期限つきの書き手）へ書く。
     ///
-    /// 副作用の順序: 定義の読み込みと事前検査（サービス数の上限・全サービス名がコンテナ ID になること・計画。
-    /// 拒否は副作用なし）→ 状態ストアを開く → プロジェクトの排他 → 残った `env/` の削除 → 停止 → コンテナの削除 →
-    /// ネットワークの削除。
+    /// 副作用の順序: 定義の読み込みと事前検査（サービス数の上限・全サービス名がコンテナ ID になること・計画・
+    /// `--volumes` なら `up` と同じボリュームの計画。拒否は副作用なし）→ 状態ストアを開く → プロジェクトの排他 →
+    /// 残った `env/` の削除 → 停止 → コンテナの削除 → ネットワークの削除 → `--volumes` ならボリュームの削除。
     pub(in crate::commands) fn run_down(
         global: &GlobalArgs,
         args: &DownArgs,
@@ -389,6 +449,15 @@ mod linux {
         if let Err(e) = plan_startup(&toml.services) {
             return plan_exit(&e);
         }
+        // 消すのは `up` が作る名前（`<project>.<名前>`）だけ。`up` が断る定義では、何も止めずに同じ理由で断る。
+        let volumes: Vec<String> = if args.volumes {
+            match plan(&project, &toml.services, &toml.volumes) {
+                Ok(plan) => plan.required().map(str::to_owned).collect(),
+                Err(e) => return CliExit::Error(e),
+            }
+        } else {
+            Vec::new()
+        };
         let (store, state_root) = match open_state(global) {
             Ok(v) => v,
             Err(e) => return e,
@@ -415,10 +484,11 @@ mod linux {
             state_root,
             margin: STOP_WAIT_MARGIN,
             delete_wait: DELETE_WAIT,
+            volume_wait: VOLUME_REMOVE_WAIT,
             volume_root: VolumeRoot::resolve_default().map_err(|e| e.code()),
             recorder: Arc::default(),
         };
-        let result = tear_down(&toml, global, &mut stopper);
+        let result = tear_down(&toml, global, &mut stopper, &volumes);
         export_ops(&stopper.recorder, std::env::var_os(OP_LOG_ENV).as_deref());
         match result {
             Ok(table) => write_success(stdout, &table),
@@ -503,6 +573,7 @@ mod linux {
                     state_root,
                     margin,
                     delete_wait: LONG,
+                    volume_wait: LONG,
                     volume_root: Ok(VolumeRoot::from_path(&dir.join("volumes")).expect("volumes")),
                     recorder: Arc::default(),
                 };
@@ -552,7 +623,17 @@ mod linux {
             }
 
             fn down_with(&mut self, stack: &ComposeToml) -> Result<String, CliExit> {
-                tear_down(stack, &self.global(), &mut self.stopper)
+                self.down_volumes(stack, &[])
+            }
+
+            /// `--volumes` つきの `down`（`volumes` は消すボリュームの実体名）。
+            fn down_volumes(
+                &mut self,
+                stack: &ComposeToml,
+                volumes: &[&str],
+            ) -> Result<String, CliExit> {
+                let volumes: Vec<String> = volumes.iter().map(|v| (*v).to_owned()).collect();
+                tear_down(stack, &self.global(), &mut self.stopper, &volumes)
             }
 
             fn global(&self) -> GlobalArgs {
@@ -766,6 +847,93 @@ mod linux {
                 )
             );
             assert_eq!(ops(&f, "volume_root_prepare"), (2, 2));
+        }
+
+        /// STACK-8・CRI-7・ERR-1・REPAIR-5・#5921: `--volumes` は、コンテナの後に、渡された名前を順に `volume rm -- <名前>` の
+        /// 子で消す。無いボリュームは子を呼ばずに `absent`。子の失敗は最後の段の失敗として知らせ、期限切れの後は残りを待たない。
+        #[test]
+        fn stack8_cri7_err1_5921_volumes_are_removed_last_by_volume_rm() {
+            let stack = parse_compose_toml(TOML).expect("toml");
+            let fixture = |tag: &str, behavior: &str, volumes: &[&str]| {
+                let f = Fixture::new(tag, behavior, LONG);
+                let root = f.stopper.volume_root.clone().expect("root");
+                let store = FileVolumeStore::open(&root, f.stopper.store.as_ref(), Arc::default())
+                    .expect("store");
+                for name in volumes {
+                    let name = VolumeName::new(*name).expect("volume");
+                    store
+                        .create(&VolumeCreateRequest::new(name))
+                        .expect("create");
+                }
+                f
+            };
+            let failure = |result: Result<String, CliExit>| match result {
+                Err(CliExit::Error(e)) => (e.code(), e.message().to_owned()),
+                _ => panic!("structured error expected"),
+            };
+            let both = ["shop.cache", "shop.db"];
+            let rm = |name: &str| format!("--root /r volume rm -- {name}");
+
+            let mut f = fixture("rm-volumes", "", &["shop.db"]);
+            f.record("web", Recorded::Running, None);
+            let table = "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tremoved\ndb\tshop.db\tabsent\n\n\
+                         VOLUME\tRESULT\nshop.cache\tabsent\nshop.db\tremoved\n";
+            assert_eq!(f.down_volumes(&stack, &both).ok().as_deref(), Some(table));
+            let calls = [
+                "--root /r stop -- shop.web".to_owned(),
+                "--root /r delete -- shop.web".to_owned(),
+                rm("shop.db"),
+            ];
+            assert_eq!(f.calls(), calls);
+
+            // 子が断ったボリューム（使用中は 5）だけを失敗に数え、残りは続ける。
+            let busy = "case \"$*\" in *\" shop.cache\") exit 5;; esac";
+            let mut f = fixture("rm-volumes-busy", busy, &both);
+            assert_eq!(
+                failure(f.down_volumes(&stack, &both)),
+                (
+                    ErrorCode::FailedPrecondition,
+                    "stopped 2 service(s); failed to remove 1 volume(s): shop.cache".to_owned()
+                )
+            );
+            assert_eq!(f.calls(), [rm("shop.cache"), rm("shop.db")]);
+
+            // 見た後に消えていた（子が `NOT_FOUND`）ものは `absent`。
+            let gone = "case \"$*\" in *\" volume \"*) exit 3;; esac";
+            let mut f = fixture("rm-volumes-gone", gone, &["shop.db"]);
+            let table = "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tabsent\ndb\tshop.db\tabsent\n\n\
+                         VOLUME\tRESULT\nshop.db\tabsent\n";
+            assert_eq!(
+                f.down_volumes(&stack, &["shop.db"]).ok().as_deref(),
+                Some(table)
+            );
+
+            let slow = "case \"$*\" in *\" volume \"*) exec sleep 30;; esac";
+            let mut f = fixture("rm-volumes-slow", slow, &both);
+            f.stopper.volume_wait = Duration::from_millis(200);
+            let started = Instant::now();
+            assert_eq!(
+                failure(f.down_volumes(&stack, &both)),
+                (
+                    ErrorCode::Timeout,
+                    "stopped 2 service(s); failed to remove 2 volume(s): shop.cache, shop.db"
+                        .to_owned()
+                )
+            );
+            assert!(started.elapsed() < Duration::from_secs(15));
+            assert_eq!(f.calls(), [rm("shop.cache")]);
+
+            // 名前にならない値では、置き場を見ず、子も呼ばない。
+            let mut f = fixture("rm-volumes-name", "", &both);
+            assert_eq!(
+                failure(f.down_volumes(&stack, &["../shop.db"])),
+                (
+                    ErrorCode::InvalidArgument,
+                    "stopped 2 service(s); failed to remove 1 volume(s): ../shop.db".to_owned()
+                )
+            );
+            assert_eq!(f.calls(), Vec::<String>::new());
+            assert_eq!(VOLUME_REMOVE_WAIT, Duration::from_secs(185));
         }
 
         /// STACK-8・CRI-7・REPAIR-5・#4950: 管理ルートがまだ無ければ何も作らずに成功する。ロックを取れずに期限が切れたら、

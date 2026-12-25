@@ -190,3 +190,282 @@ fn wait_stopped(
         std::thread::sleep(remaining.min(STOP_POLL_INTERVAL));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::sync::Mutex;
+
+    use fandhe_container_core::traits::{
+        CreateStateRequest, DeleteStateRequest, DeleteStateResponse, ListStateRequest, StateList,
+        StateRecord, StateRevision, UpdateStateRequest,
+    };
+
+    use super::*;
+
+    /// signaler の種別（stop の意図つきか、意図なしか）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Stop,
+        Plain,
+    }
+
+    /// 状態ストアと signaler が共有する模擬の世界。時間でなく、読み取りの回数とシグナルで状態を進める。
+    struct World {
+        status: ContainerStatus,
+        gets: u32,
+        sent: Vec<(Kind, Signal)>,
+        /// この回数目の `get` から Stopped を返す。
+        stop_on_get: Option<u32>,
+        /// このシグナルを受けたら Stopped にする。
+        stop_on_signal: Option<Signal>,
+        /// 送信をこのコードで失敗させる。
+        fail: Option<ErrorCode>,
+    }
+
+    fn cid() -> ContainerId {
+        ContainerId::new("c1").unwrap()
+    }
+
+    fn running() -> ContainerStatus {
+        ContainerStatus::running(cid(), NonZeroU32::new(4242))
+    }
+
+    fn exited() -> ContainerStatus {
+        ContainerStatus::stopped(cid(), Some(143))
+    }
+
+    impl World {
+        fn new(status: ContainerStatus) -> Self {
+            Self {
+                status,
+                gets: 0,
+                sent: Vec::new(),
+                stop_on_get: None,
+                stop_on_signal: None,
+                fail: None,
+            }
+        }
+    }
+
+    struct FakeStore(Arc<Mutex<World>>);
+
+    fn unused<T>() -> Result<T, TraitError> {
+        Err(TraitError::new(ErrorCode::Unimplemented, "unused"))
+    }
+
+    impl StateStore for FakeStore {
+        fn create(&self, _: &CreateStateRequest) -> Result<StateRecord, TraitError> {
+            unused()
+        }
+        fn get(&self, _: &GetStateRequest) -> Result<StateRecord, TraitError> {
+            let mut w = self.0.lock().unwrap();
+            w.gets += 1;
+            if w.stop_on_get.is_some_and(|n| w.gets >= n) {
+                w.status = exited();
+            }
+            StateRecord::new(
+                w.status.clone(),
+                std::env::temp_dir().join("b"),
+                StateRevision::INITIAL,
+            )
+        }
+        fn update(&self, _: &UpdateStateRequest) -> Result<StateRecord, TraitError> {
+            unused()
+        }
+        fn delete(&self, _: &DeleteStateRequest) -> Result<DeleteStateResponse, TraitError> {
+            unused()
+        }
+        fn list(&self, _: &ListStateRequest) -> Result<StateList, TraitError> {
+            unused()
+        }
+    }
+
+    struct FakeSignaler(Kind, Arc<Mutex<World>>);
+
+    impl ProcessSignaler for FakeSignaler {
+        fn signal(
+            &self,
+            _: &ContainerId,
+            _: NonZeroU32,
+            signal: Signal,
+            _: Instant,
+        ) -> Result<(), TraitError> {
+            let mut w = self.1.lock().unwrap();
+            w.sent.push((self.0, signal));
+            if w.stop_on_signal == Some(signal) {
+                w.status = exited();
+            }
+            match w.fail {
+                Some(code) => Err(TraitError::new(code, "injected signaler failure")),
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// `stop_within` の結果・`get` の回数・送信の記録。
+    type Outcome = (
+        Result<ContainerStatus, (ErrorCode, String)>,
+        u32,
+        Vec<(Kind, Signal)>,
+    );
+
+    /// `stop_within` を 1 回呼び、呼び終えた後の [`Outcome`] を返す。
+    fn stop(world: World, grace: Duration, budget: Option<Duration>) -> Outcome {
+        let world = Arc::new(Mutex::new(world));
+        let intent: Arc<dyn ProcessSignaler> =
+            Arc::new(FakeSignaler(Kind::Stop, Arc::clone(&world)));
+        let plain: Arc<dyn ProcessSignaler> =
+            Arc::new(FakeSignaler(Kind::Plain, Arc::clone(&world)));
+        let result = stop_within(
+            &FakeStore(Arc::clone(&world)),
+            &OpRecorder::new(),
+            &intent,
+            &plain,
+            &StopRequest::new(cid(), grace).unwrap(),
+            budget,
+        )
+        .map_err(|e| (e.code(), e.message().to_string()));
+        let w = world.lock().unwrap();
+        (result, w.gets, w.sent.clone())
+    }
+
+    /// 試験の間に使い切らない猶予（`StopRequest` の上限の 24 時間）。
+    const LONG_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// SUP-9・CRI-2: 停止済みと未起動（pid なし）の Created は、何も送らず 1 回の読み取りで Stopped を返す。
+    #[test]
+    fn sup9_cri2_nothing_to_stop_returns_stopped_without_sending() {
+        let already = ContainerStatus::stopped(cid(), Some(3));
+        assert_eq!(
+            stop(World::new(already.clone()), LONG_GRACE, None),
+            (Ok(already), 1, vec![])
+        );
+        assert_eq!(
+            stop(
+                World::new(ContainerStatus::created(cid(), None)),
+                LONG_GRACE,
+                None
+            ),
+            (Ok(ContainerStatus::stopped(cid(), None)), 1, vec![])
+        );
+    }
+
+    /// SUP-9: Creating には何も送らず FAILED_PRECONDITION で拒否する（fail-closed）。
+    #[test]
+    fn sup9_creating_is_rejected_without_sending() {
+        assert_eq!(
+            stop(
+                World::new(ContainerStatus::creating(cid())),
+                LONG_GRACE,
+                None
+            ),
+            (
+                Err((
+                    ErrorCode::FailedPrecondition,
+                    "container is not running".to_string()
+                )),
+                1,
+                vec![]
+            )
+        );
+    }
+
+    /// SUP-9: pid つきの Created と Running は、猶予の途中で Stopped になれば意図つきの SIGTERM 1 回だけで終わる。
+    /// 読み取りは入口・core の kill・猶予の間の 3 回の計 5 回（5 回目で Stopped）。
+    #[test]
+    fn sup9_stops_within_grace_without_sigkill() {
+        for status in [
+            running(),
+            ContainerStatus::created(cid(), NonZeroU32::new(4242)),
+        ] {
+            let mut world = World::new(status);
+            world.stop_on_get = Some(5);
+            assert_eq!(
+                stop(world, LONG_GRACE, None),
+                (Ok(exited()), 5, vec![(Kind::Stop, Signal::SIGTERM)])
+            );
+        }
+    }
+
+    /// SUP-9・REPAIR-5: 猶予（0）で止まらなければ、意図なしの signaler で SIGKILL へ切り替える。
+    /// 読み取りは入口・SIGTERM の kill・猶予後・SIGKILL の kill・SIGKILL 後の 5 回。
+    #[test]
+    fn sup9_repair5_escalates_to_plain_sigkill_after_grace() {
+        let mut world = World::new(running());
+        world.stop_on_signal = Some(Signal::SIGKILL);
+        assert_eq!(
+            stop(world, Duration::ZERO, None),
+            (
+                Ok(exited()),
+                5,
+                vec![
+                    (Kind::Stop, Signal::SIGTERM),
+                    (Kind::Plain, Signal::SIGKILL)
+                ]
+            )
+        );
+    }
+
+    /// REPAIR-5: 予算が次の段の最悪の所要（読み取り 5 秒・送信 11 秒）に足りなければ、その段を始めず TIMEOUT。
+    #[test]
+    fn repair5_short_budget_refuses_the_next_stage() {
+        for (budget_secs, gets) in [(0, 0), (10, 1)] {
+            assert_eq!(
+                stop(
+                    World::new(running()),
+                    LONG_GRACE,
+                    Some(Duration::from_secs(budget_secs))
+                ),
+                (
+                    Err((
+                        ErrorCode::Timeout,
+                        "container stop did not fit in the delete budget".to_string()
+                    )),
+                    gets,
+                    vec![]
+                ),
+                "budget {budget_secs}s"
+            );
+        }
+    }
+
+    /// SUP-9・CRI-2: 送信が終了と競合して失敗しても、読み直して Stopped なら成功。追加の読み取りはしない。
+    #[test]
+    fn sup9_cri2_send_failure_rereads_and_accepts_stopped() {
+        for code in [ErrorCode::FailedPrecondition, ErrorCode::Unavailable] {
+            let mut world = World::new(running());
+            world.stop_on_signal = Some(Signal::SIGTERM);
+            world.fail = Some(code);
+            assert_eq!(
+                stop(world, LONG_GRACE, None),
+                (Ok(exited()), 3, vec![(Kind::Stop, Signal::SIGTERM)]),
+                "{code:?}"
+            );
+        }
+    }
+
+    /// SUP-9: 読み直しても Running なら元の失敗を返し、SIGKILL へ進まない。競合を表さないコードは、記録が
+    /// Stopped でも読み直さない。
+    #[test]
+    fn sup9_send_failure_is_kept_when_not_an_exit_race() {
+        for (code, stop_on_signal, gets) in [
+            (ErrorCode::FailedPrecondition, None, 3),
+            (ErrorCode::Unavailable, None, 3),
+            (ErrorCode::Internal, Some(Signal::SIGTERM), 2),
+        ] {
+            let mut world = World::new(running());
+            world.stop_on_signal = stop_on_signal;
+            world.fail = Some(code);
+            assert_eq!(
+                stop(world, LONG_GRACE, None),
+                (
+                    Err((code, "injected signaler failure".to_string())),
+                    gets,
+                    vec![(Kind::Stop, Signal::SIGTERM)]
+                ),
+                "{code:?}"
+            );
+        }
+    }
+}

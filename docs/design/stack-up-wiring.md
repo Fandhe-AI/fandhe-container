@@ -91,8 +91,22 @@ STACK-8・CRI-7・SEC-1・SEC-5・#4950。形は `名前:/先[:ro|:rw]`。実装
 - イメージにあるマウント先の中身は、空のボリュームへ写さない。実体は root（コンテナの uid 0）の 0755 なので、`USER` が root でないイメージは書けない
 - rootful は `UNIMPLEMENTED`
 - 次は `start` で初めて落ちる（ボリュームは空のまま残る）: 置き場の FS が `noexec`、置き場の祖先の symlink が状態ルートの中を指す、イメージの中のマウント先が symlink か通常ファイル
-- ボリュームを消す CLI は無い（#5921）。コンテナの uid 0 以外が書いたファイルは subuid の所有になり、ホストの `rm` では消せない
-- `down` を使わずに `delete` でコンテナを消すと、attach の記録は次の `up` か `down` まで残る。先に定義からサービスを消した場合は、使用中の扱いのまま残る（#5921）
+- コンテナの uid 0 以外が書いたファイルは subuid の所有になり、ホストの `rm` では消せない。消すのは下の `volume rm`
+- `down` を使わずに `delete` でコンテナを消すと、attach の記録は次の `up` か `down` まで残る。先に定義からサービスを消した場合は、使用中の扱いのまま残り、`volume rm` でも消せない（#5932）
+
+### ボリュームの削除（`volume rm`）
+
+CRI-7・SEC-5・SEC-1・CLI-1・#5921。`volume rm <実体の名前>`（例: `volume rm shop.db`）。実装は `crates/cli/src/commands/volume.rs`。
+
+- 判定の順: 名前の検査（`INVALID_ARGUMENT`・2）→ rootful は `UNIMPLEMENTED`（8）→ 置き場が無ければ何も作らず `NOT_FOUND`（3）→ 状態ストアを開く → core の `remove`
+- attach の記録が 1 件でもあれば、消さずに `FAILED_PRECONDITION`（5）。先に `down` で記録を外す。使用中でも消す指定は無い（#5932）
+- 中身は `start` と同じ解決で決めた権限で消す。subuid・subgid の範囲があれば user namespace の中（subuid の所有のファイルも消せる）、無ければ実行ユーザーのまま
+- 使う権限は、呼び出し元の uid とその subuid・subgid の範囲だけ（前提: CLI を setuid などで導入しない）
+- 名前から外した後に消し切れないと `TIMEOUT`（7。中身の削除は 120 秒まで）か `INTERNAL`（1）で終わる。ボリュームはもう無く（再試行は `NOT_FOUND`）、残りは置き場の直下の `@trash-<番号>` にある
+  - 次の `volume rm`（無い名前でもよい）が、結果によらず続きから消す。1 回で消すのは 100 万件までで、超える木は繰り返して消す
+  - それでも残るのは、深さ 256 を超える木と、subuid・subgid の範囲があるのに `newuidmap`・`newgidmap` を使えないホストの木。後者は名前から外した後に失敗する（事前には確かめない）
+  - 残った木は、ほかの `volume rm` が動いていないことを確かめたうえで、`<置き場>/@trash-<番号>` を手で消す（subuid の所有のファイルを含むなら root 権限が要る）
+- Linux 以外は `UNIMPLEMENTED`（#5922）。一覧を出すサブコマンドは無い
 
 ## 残余と後続
 

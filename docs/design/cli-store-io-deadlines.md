@@ -57,7 +57,7 @@ Linux v6.12 の `fs/fuse/dev.c`（`request_wait_answer`）では、デーモン�
 
 | 対象 | 入口 | コマンド | 期限 |
 | ---- | ---- | ---- | ---- |
-| 状態ストア | `create_start.rs` `open_store` | `create`・`start`・`stop`・`kill`・`delete`・`list`・`logs`・`exec`・`inspect`・`state`・`network`・`image rm`・`image prune` | 10 秒 |
+| 状態ストア | `create_start.rs` `open_store` | `create`・`start`・`stop`・`kill`・`delete`・`list`・`logs`・`exec`・`inspect`・`state`・`network`・`image rm`・`image prune`・`volume rm` | 10 秒 |
 | イメージストア | `image.rs` `open_image_store_for_lifecycle`・`open_image_store` | `create`・`delete`・`image`・`system df` | 10 秒 |
 | ネットワークストア | `network.rs` `open_net_store`、`create_network.rs` | `network`・`create` | 10 秒 |
 
@@ -81,6 +81,7 @@ Linux v6.12 の `fs/fuse/dev.c`（`request_wait_answer`）では、デーモン�
 | `--env-file` | `exec` | 10 秒（`--timeout` が短ければその値） | `TIMEOUT`（コマンドは実行しない） |
 | 前のコンテナログの回収 | `create` | 5 秒 | `TIMEOUT`（core に進まない） |
 | 参照の走査 | `network rm` | 10 秒 | `TIMEOUT` |
+| ボリュームのロック待ち・中身の削除（core の `volume_store`） | `volume rm` | 5 秒・120 秒 | `TIMEOUT`（削除の途中なら、残りは次の `volume rm` が消す） |
 | 後始末（ログ・起動オプション文書・`/etc` の生成物・pasta・`up` の env） | `delete` | 各 5〜10 秒 | 警告だけ（`delete` の結果は変えない） |
 | 定義ファイル・`env_file` の読み取り | `up` | 各 10 秒 | `TIMEOUT` |
 | 事前検査・状態ストアを開く・プロジェクトのロック | `up` | 各 60 秒 | `TIMEOUT` |

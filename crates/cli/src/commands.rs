@@ -79,6 +79,7 @@ mod image_overlay;
 mod image_refs;
 mod image_root;
 mod image_unpack;
+mod install_privilege;
 mod isolation;
 // macOS の create・start・stop・kill・state・delete の VM 保持役への中継（#2281・MAC-4）。本番の呼び出し元は macOS だけ。試験は unix でも
 // 組み、Linux の PR の CI で回す（保持役の窓口は unix の UDS で、OS 固有の処理は本番入口の側にだけある）。

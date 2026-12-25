@@ -40,10 +40,11 @@ use fandhe_container_stack::toml_input::read_compose_toml;
 
 use super::super::CliExit;
 use super::super::args::{CreateNetworkArgs, GlobalArgs, PastaSource, UpArgs};
-use super::super::create_network::{check_network_options, resolve_publish_privilege};
+use super::super::create_network::check_network_options;
 use super::super::create_pasta::{decide as decide_pasta, detect_install, resolve_source};
 use super::super::create_start::{OP_LOG_ENV, export_ops, open_store_unbounded};
 use super::super::image::{open_image_store_unbounded, record_store_ops};
+use super::super::install_privilege::resolve_install_privilege;
 use super::super::list_logs::store_open_failure;
 use super::bundle::ProjectLock;
 use super::error_code_for_exit;
@@ -443,7 +444,7 @@ fn check_ports(
             publish: spec.ports.clone(),
             ..CreateNetworkArgs::default()
         };
-        check_network_options(&args, resolve_publish_privilege)
+        check_network_options(&args, resolve_install_privilege)
             .map_err(|e| CliError::new(e.code(), e.message()))?;
     }
     Ok(())
@@ -606,7 +607,7 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         &volume_plan,
         &mut prepared,
         &state_root,
-        resolve_publish_privilege,
+        resolve_install_privilege,
     ) {
         Ok(r) => r,
         Err(e) => return CliExit::Error(e),
@@ -673,7 +674,7 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         create_deadline,
         start_deadline,
     });
-    let mut provisioner = ProductionNetworkProvisioner::new(global, resolve_publish_privilege);
+    let mut provisioner = ProductionNetworkProvisioner::new(global, resolve_install_privilege);
     let mut observer = StateObserver::new(std::sync::Arc::clone(&store), Rc::clone(&ledger));
     let mut health = StateHealth::new(std::sync::Arc::clone(&store), Rc::clone(&ledger));
     let mut clock = UpClock::new();

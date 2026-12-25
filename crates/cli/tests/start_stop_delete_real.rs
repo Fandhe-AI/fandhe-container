@@ -22,7 +22,8 @@
 //! ```
 //!
 //! 起動オプション・cap・read-only の観測は `scenario_body`・`check_expected_masks`・`OPT_ROOT_RO_LINE` の doc、`state` と `kill` は
-//! `expect_state` の doc、成功行と失敗行の書式は `main` の doc、プローブの寿命と SIGTERM は `probe` の doc を参照。
+//! `expect_state` の doc、成功行と失敗行の書式は `main` の doc、プローブの寿命と SIGTERM は `probe` の doc、
+//! named volume の中身と所有者（CRI-7・STACK-8・SEC-5・#4950）は `check_volume` の doc を参照。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -119,8 +120,11 @@ mod linux {
     use fandhe_container_core::exec::SIGTERM_HANDLER_EXIT_CODE_FOR_TEST;
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::traits::{
-        ContainerId, ContainerState, ExplicitStop, GetStateRequest, StateRecord, StateStore,
+        AccessMode, ContainerId, ContainerState, ErrorCode, ExplicitStop, GetStateRequest,
+        GuestPath, StateRecord, StateStore, VolumeAttachRequest, VolumeCreateRequest, VolumeName,
+        VolumeProvider as _, VolumeRemoveRequest, VolumeSource,
     };
+    use fandhe_container_core::volume_store::{FileVolumeStore, VolumeRoot};
     use fandhe_container_supervisor::container_options::store::GENERATION_ANNOTATION;
 
     /// `start` を待つ上限（CLI 自身の受信期限より長く取る。REPAIR-5）。
@@ -183,6 +187,10 @@ mod linux {
     /// `kill` に渡すシグナル。TERM はプローブのハンドラが終了コード 43 で終わるため、init への到達が終了コードで分かる。
     const KILL_SIGNAL: &str = "TERM";
 
+    /// named volume の実体名（`up` と同じ `<project>.<名前>`）と、コンテナ内のマウント先（CRI-7・#4950）。
+    const VOLUME_NAME: &str = "ssd.data";
+    const VOLUME_DESTINATION: &str = "/vol";
+
     /// コンテナ内で動くプローブ。SIGTERM のハンドラ（`_exit(43)` のみ）を登録してから `READY_TERM` を出して待つ。
     ///
     /// 親は `READY_TERM` を待つ。最大 60 秒（`PROBE_LIFETIME`）で終了コード 8 になる。
@@ -193,6 +201,10 @@ mod linux {
     pub fn probe() -> ! {
         let mut out = std::io::stdout();
         let pid = std::process::id();
+        if let Err(e) = append_to_volume() {
+            let _ = writeln!(out, "VOLUME_WRITE_FAILED {e}");
+            std::process::exit(9);
+        }
         if pid != 1 {
             let _ = writeln!(
                 out,
@@ -229,6 +241,16 @@ mod linux {
             thread::sleep(Duration::from_millis(100));
         }
         std::process::exit(8);
+    }
+
+    /// named volume のファイルへ 1 行足す（#4950）。結果はホスト側の [`check_volume`] が見る。
+    fn append_to_volume() -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(Path::new(VOLUME_DESTINATION).join("written"))?;
+        let uid = effective_uid().map_err(std::io::Error::other)?;
+        writeln!(file, "container uid {uid}")
     }
 
     /// `exec` で起動される役。標準入力を EOF まで読み、cwd と合わせて stdout と stderr へ分けて返して終了コード 7 で終わる（#2712）。
@@ -472,6 +494,9 @@ mod linux {
                 );
                 println!(
                     "start_stop_delete_real: scenario ok scope_present_before_delete={scope_present}"
+                );
+                println!(
+                    "start_stop_delete_real: cli start mounted one named volume into 5 containers in turn; the lines they wrote as uid 0 survived each delete, owned by the host user; the volume was removed only after detach"
                 );
                 println!(
                     "start_stop_delete_real: cli start ran the container under the production launcher; stop recorded Stopped(43); delete left no cgroup, state dir, control socket or logs"
@@ -909,10 +934,10 @@ mod linux {
         fs::create_dir(&root).map_err(|e| format!("mkdir state root: {e}"))?;
         set_mode(&root, 0o700)?;
         let bundle = work.join("bundle");
-        make_bundle(&bundle)?;
-        let bundle_s = bundle.to_str().ok_or("bundle path is not UTF-8")?;
-
         let id = ContainerId::new(id_s.clone()).map_err(|e| format!("id: {e:?}"))?;
+        let (volumes, volume_data) = make_volume(&work, &root, &id)?;
+        make_bundle(&bundle, &volume_data)?;
+        let bundle_s = bundle.to_str().ok_or("bundle path is not UTF-8")?;
 
         // 1. create
         let out = run_cli(
@@ -1584,6 +1609,8 @@ mod linux {
             !root.join(&init_id_s).exists(),
             "state dir remains after delete (init)",
         )?;
+        // 17. named volume の中身（CRI-7・STACK-8・SEC-5・#4950）
+        check_volume(&volumes, &volume_data, &id)?;
         cleanup.armed = false;
         Ok(scope_present)
     }
@@ -1859,22 +1886,91 @@ mod linux {
 
     // ---- bundle の用意（rootfs の部品は core の tests/support/minimal_rootfs.rs と共有。REPAIR-1） ----
 
+    /// `up` と同じ形で named volume を作り、`id` へ attach する。戻り値はストアと実体のパス。
+    fn make_volume(
+        work: &Path,
+        state_root: &Path,
+        id: &ContainerId,
+    ) -> Result<(FileVolumeStore, PathBuf), String> {
+        let volume = VolumeName::new(VOLUME_NAME).map_err(|e| format!("volume name: {e:?}"))?;
+        let volumes = VolumeRoot::from_path(&work.join("volumes"))
+            .and_then(|r| {
+                let state = FileStateStore::open(StateRoot::from_override(state_root.into())?)?;
+                FileVolumeStore::open(&r, &state, std::sync::Arc::default())
+            })
+            .map_err(|e| format!("open the volume store: {e:?}"))?;
+        volumes
+            .create(&VolumeCreateRequest::new(volume.clone()))
+            .map_err(|e| format!("create the volume: {e:?}"))?;
+        let destination =
+            GuestPath::new(VOLUME_DESTINATION).map_err(|e| format!("destination: {e:?}"))?;
+        volumes
+            .attach(&VolumeAttachRequest::new(
+                id.clone(),
+                VolumeSource::named(volume.clone()),
+                destination,
+                AccessMode::ReadWrite,
+            ))
+            .map_err(|e| format!("attach the volume: {e:?}"))?;
+        let data = volumes
+            .data_path(&volume)
+            .map_err(|e| format!("volume path: {e:?}"))?;
+        Ok((volumes, data))
+    }
+
+    /// CRI-7・STACK-8・SEC-5: コンテナが named volume に書いた行が `delete` の後も残り、次のコンテナが追記できていること。
+    /// 実体は実行ユーザーの所有で、attach の記録を外せば強制なしで中身ごと消せる。
+    fn check_volume(
+        volumes: &FileVolumeStore,
+        data: &Path,
+        id: &ContainerId,
+    ) -> Result<(), String> {
+        let written = data.join("written");
+        let lines = fs::read_to_string(&written).map_err(|e| format!("read the volume: {e}"))?;
+        // 起動した 5 つ（手順 1・13 の 2 つ・14・16）が 1 行ずつ。
+        if lines != "container uid 0\n".repeat(5) {
+            return Err(format!("unexpected lines in the volume: {lines:?}"));
+        }
+        let owner = fs::metadata(&written)
+            .map_err(|e| format!("stat the volume file: {e}"))?
+            .uid();
+        if owner != effective_uid()? {
+            return Err(format!("volume file is owned by uid {owner}"));
+        }
+        let volume = VolumeName::new(VOLUME_NAME).map_err(|e| format!("volume name: {e:?}"))?;
+        let request = VolumeRemoveRequest::new(volume);
+        expect(
+            volumes
+                .remove(&request)
+                .is_err_and(|e| e.code() == ErrorCode::FailedPrecondition),
+            "an attached volume must not be removed without force",
+        )?;
+        volumes
+            .detach_container(id)
+            .and_then(|_| volumes.remove(&request))
+            .map_err(|e| format!("remove the volume: {e:?}"))?;
+        expect(!data.exists(), "volume data remains after remove")
+    }
+
     /// bundle（`config.json` と最小 rootfs）を作る。`/probe` は本試験の実行ファイルのコピー。
-    fn make_bundle(bundle: &Path) -> Result<(), String> {
+    fn make_bundle(bundle: &Path, volume: &Path) -> Result<(), String> {
         super::minimal_rootfs::mkdir(bundle)?;
         let ld = super::minimal_rootfs::install_binary_at(
             &bundle.join("rootfs"),
             "probe",
-            &["proc", "dev", "tmp", "etc"],
+            &["proc", "dev", "tmp", "etc", "vol"],
         )?;
         let link = bundle.join("rootfs").join(CWD_LINK.trim_start_matches('/'));
         std::os::unix::fs::symlink("/tmp", link).map_err(|e| format!("symlink: {e}"))?;
+        let volume = volume.to_str().ok_or("volume path is not UTF-8")?;
+        check_json_plain(volume, "volume path")?;
         // uidMappings / gidMappings は書かない（非空は start が INVALID_ARGUMENT で拒否する。手順 15 が照合）。
         // cgroupsPath も書かない（空文字列を含め、指定があれば `check_cgroups_path` が UNIMPLEMENTED で拒否する）。
         let config = format!(
             r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs","readonly":false}},"hostname":"fandhe-ssd",
 "process":{{"user":{{"uid":0,"gid":0}},"args":["/probe","--container-probe"],
 "env":["PATH=/","TERM=dumb","LD_LIBRARY_PATH={ld}"],"cwd":"/tmp"}},
+"mounts":[{{"destination":"{VOLUME_DESTINATION}","type":"bind","source":"{volume}","options":["bind","rw"]}}],
 "linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"uts"}},{{"type":"ipc"}},{{"type":"user"}}]}}}}"#
         );
         fs::write(bundle.join("config.json"), config).map_err(|e| format!("write config: {e}"))

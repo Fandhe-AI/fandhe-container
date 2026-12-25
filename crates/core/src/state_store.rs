@@ -1696,7 +1696,7 @@ fn sweep_stale_control_socket(_dir: &Path) {}
 /// ディレクトリを fsync して dirent の変更（作成・rename・unlink）を永続化する。
 /// open は `open_nowait` で待たず、開いた実体がディレクトリでなければ拒否する。
 /// Windows は `open` が先に拒否するため、非 unix の枝は型検査のためだけに残す。
-fn sync_dir(dir: &Path) -> Result<(), TraitError> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), TraitError> {
     #[cfg(unix)]
     {
         let d = open_nowait(dir, OpenOptions::new().read(true))

@@ -303,6 +303,13 @@ pub(super) enum NetworkArgs {
     Ls,
 }
 
+/// `volume` サブコマンドの引数（CRI-7・CLI-1・#5921。オプションは持たず位置引数だけ）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum VolumeArgs {
+    /// `volume rm <name>`（名前の意味検証は core の `VolumeName::new` に委ねる）。
+    Rm(String),
+}
+
 /// `image tag` の引数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ImageTagArgs {
@@ -1078,6 +1085,15 @@ pub(super) fn parse_network(args: Vec<OsString>) -> Result<NetworkArgs, UsageErr
     }
 }
 
+/// `volume rm <name>` を解析する（サブコマンド無し・未知・位置引数の過不足・オプションは使い方エラー。CRI-7・CLI-1）。
+pub(super) fn parse_volume(args: Vec<OsString>) -> Result<VolumeArgs, UsageError> {
+    let mut it = args.into_iter();
+    if it.next().ok_or(UsageError)? != "rm" {
+        return Err(UsageError);
+    }
+    Ok(VolumeArgs::Rm(single_positional(it.collect())?))
+}
+
 /// `system df [--image-root <dir>]` / `system state-root` を解析する。
 pub(super) fn parse_system(args: Vec<OsString>) -> Result<SystemArgs, UsageError> {
     let mut it = args.into_iter();
@@ -1391,7 +1407,7 @@ mod tests {
         let abs = std::env::temp_dir();
         let abs = abs.to_str().expect("utf-8 temp dir");
         let up = ["--file", "/p.toml", "--image-root", abs];
-        let table: [(&str, &[&str], Parses); 17] = [
+        let table: [(&str, &[&str], Parses); 18] = [
             ("create", &["--bundle", "/b", "c1"], |a| {
                 parse_create(a).is_ok()
             }),
@@ -1407,6 +1423,7 @@ mod tests {
             ("image", &["ls"], |a| parse_image(a).is_ok()),
             ("system", &["state-root"], |a| parse_system(a).is_ok()),
             ("network", &["rm", "n"], |a| parse_network(a).is_ok()),
+            ("volume", &["rm", "v"], |a| parse_volume(a).is_ok()),
             ("up", &up, |a| parse_up(a).is_ok()),
             ("down", &["--file", "/p.toml"], |a| parse_down(a).is_ok()),
             ("setup", &[], |a| parse_setup(a).is_ok()),
@@ -2771,6 +2788,26 @@ mod tests {
         // 上限ちょうどは受ける。
         let a = parse_exec(v(&["--timeout", "3600", "c1", "/bin/true"])).expect("ok");
         assert_eq!(a.timeout, Duration::from_secs(EXEC_MAX_TIMEOUT_SECS));
+    }
+
+    /// CRI-7・CLI-1（#5921）: `volume rm` は名前 1 個だけを受け、ほかのサブコマンド・オプション・過不足は使い方エラー。
+    #[test]
+    fn cli1_cri7_5921_parse_volume() {
+        let v = |a: &[&str]| parse_volume(a.iter().map(OsString::from).collect());
+        assert_eq!(v(&["rm", "shop.db"]), Ok(VolumeArgs::Rm("shop.db".into())));
+        assert_eq!(v(&["rm", "--", "-x"]), Ok(VolumeArgs::Rm("-x".into())));
+        for bad in [
+            &[][..],
+            &["rm"],
+            &["rm", "a", "b"],
+            &["rm", "--force", "a"],
+            &["rm", "-f", "a"],
+            &["ls"],
+            &["create", "a"],
+            &["prune"],
+        ] {
+            assert_eq!(v(bad), Err(UsageError), "{bad:?}");
+        }
     }
 
     /// NET-6・CLI-1（#3066）: `network` の正常系（`--` 以降は位置引数）。

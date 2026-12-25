@@ -685,6 +685,8 @@ mod tests {
                     if linux { 0 } else { 8 },
                     if linux { "NAME\tMODE\tSUBNET\n" } else { "" },
                 ),
+                // volume は管理用の項目の名前を、置き場を開く前に INVALID_ARGUMENT(2) で拒否する（#5921・CRI-7）。
+                Command::Volume => (vec!["volume", "rm", "@lock"], 2, ""),
                 // up は存在しない TOML を副作用の前に NOT_FOUND(3) で拒否する（非 Linux は UNIMPLEMENTED(8)。#4638）。
                 Command::Up => (
                     vec![
@@ -726,7 +728,7 @@ mod tests {
             seen,
             [
                 "create", "start", "stop", "kill", "delete", "list", "logs", "exec", "inspect",
-                "state", "image", "system", "network", "up", "down"
+                "state", "image", "system", "network", "volume", "up", "down"
             ]
         );
         // 日常操作は OS 固有設定を要求しないが、plugin 拒否の監査記録先（`<状態ルート>/@audit.log`。SEC-4）を

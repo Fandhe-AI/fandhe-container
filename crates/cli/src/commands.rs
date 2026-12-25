@@ -99,6 +99,7 @@ mod plugin_backend;
 mod stop_delete;
 mod store_open;
 mod up;
+mod volume;
 // Windows ホストから隣の補助への中継（#4675）。判定と起動は std だけのため試験は全 OS で回す。
 #[cfg(any(windows, test))]
 mod windows_host;
@@ -109,7 +110,7 @@ mod supervisor_start;
 use args::{
     parse_create, parse_delete, parse_doctor, parse_down, parse_exec, parse_global, parse_image,
     parse_inspect, parse_kill, parse_list, parse_logs, parse_network, parse_setup, parse_start,
-    parse_state, parse_stop, parse_system, parse_up,
+    parse_state, parse_stop, parse_system, parse_up, parse_volume,
 };
 
 /// コマンドの区分（CLI-2・TASK-80.2）。日常操作は OS 固有設定を持たず、OS 固有設定は `setup` にのみ置く。
@@ -149,6 +150,8 @@ pub enum Command {
     System,
     /// ユーザー定義ネットワークの定義管理（`network create|rm|ls`。#3066・NET-6・CLI-1。サブコマンドは `args::NetworkArgs`）。
     Network,
+    /// named volume を中身ごと消す（`volume rm <名前>`。#5921・CRI-7・CLI-1。`volume` module。Linux の rootless のみ）。
+    Volume,
     /// プロジェクト定義（TOML）のサービスを依存順に create → start する（`up --file <toml> --image-root <abs>`。
     /// STACK-8・TASK-155・#4638。`up` module。Linux の rootless のみ。`ps`・プロジェクト単位の `logs` は未結線）。
     Up,
@@ -163,7 +166,7 @@ pub enum Command {
 
 impl Command {
     /// 全コマンド（コマンド名の列挙順の SSOT）。
-    pub const ALL: [Command; 17] = [
+    pub const ALL: [Command; 18] = [
         Command::Create,
         Command::Start,
         Command::Stop,
@@ -177,6 +180,7 @@ impl Command {
         Command::Image,
         Command::System,
         Command::Network,
+        Command::Volume,
         Command::Up,
         Command::Down,
         Command::Setup,
@@ -184,7 +188,7 @@ impl Command {
     ];
 
     /// 日常操作コマンドのみ（`ALL` から `Setup` と `Doctor` を除いたもの。分離の照合の列挙元。TASK-80.2・TASK-80.3）。
-    pub const DAILY: [Command; 15] = [
+    pub const DAILY: [Command; 16] = [
         Command::Create,
         Command::Start,
         Command::Stop,
@@ -198,6 +202,7 @@ impl Command {
         Command::Image,
         Command::System,
         Command::Network,
+        Command::Volume,
         Command::Up,
         Command::Down,
     ];
@@ -218,6 +223,7 @@ impl Command {
             | Command::Image
             | Command::System
             | Command::Network
+            | Command::Volume
             | Command::Up
             | Command::Down => CommandKind::Daily,
             Command::Setup => CommandKind::Setup,
@@ -241,6 +247,7 @@ impl Command {
             Command::Image => "image",
             Command::System => "system",
             Command::Network => "network",
+            Command::Volume => "volume",
             Command::Up => "up",
             Command::Down => "down",
             Command::Setup => "setup",
@@ -395,7 +402,7 @@ impl CliExit {
     }
 }
 
-const USAGE_MESSAGE: &str = "usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|up|down|setup|doctor>";
+const USAGE_MESSAGE: &str = "usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|volume|up|down|setup|doctor>";
 const STATE_ROOT_PARENT_NOT_FOUND_MESSAGE: &str = "parent of the state root not found";
 /// 回復手段（core の `purge_corrupted`）を管理操作名で示す。通常ファイルの entry や中身のある state.json ディレクトリは core が FailedPrecondition で拒否するため、拒否時は管理者による確認・手動回復を促す（core の削除防御は維持）。CLI に purge サブコマンドは無い（実在しない名を案内しない）。
 const STATE_STORE_CORRUPTED_MESSAGE: &str = "state store has a corrupted record; recover it with the purge_corrupted management operation, or if that is refused, ask an administrator to inspect and repair it manually";
@@ -691,6 +698,10 @@ pub fn run_to<I: IntoIterator<Item = OsString>>(args: I, stdout: &mut dyn Write)
             Ok(a) => network::run_network(&global, &a, stdout),
             Err(_) => usage(),
         },
+        Command::Volume => match parse_volume(tail) {
+            Ok(a) => volume::run_volume(&global, &a),
+            Err(_) => usage(),
+        },
         Command::Up => match parse_up(tail) {
             Ok(a) => up::run_up(&global, &a, stdout),
             Err(_) => usage(),
@@ -798,11 +809,12 @@ mod tests {
         assert_eq!(Command::parse("image"), Some(Command::Image));
         assert_eq!(Command::parse("system"), Some(Command::System));
         assert_eq!(Command::parse("network"), Some(Command::Network));
+        assert_eq!(Command::parse("volume"), Some(Command::Volume));
         assert_eq!(Command::parse("setup"), Some(Command::Setup));
         assert_eq!(Command::parse("doctor"), Some(Command::Doctor));
     }
 
-    /// CLI-2: `setup` だけが `Setup` 区分、`doctor` だけが `Diagnostic` 区分で、他 15 件は日常操作。
+    /// CLI-2: `setup` だけが `Setup` 区分、`doctor` だけが `Diagnostic` 区分で、他 16 件は日常操作。
     #[test]
     fn cli2_command_kind_classification() {
         let daily: Vec<&str> = Command::ALL
@@ -814,7 +826,7 @@ mod tests {
             daily,
             [
                 "create", "start", "stop", "kill", "delete", "list", "logs", "exec", "inspect",
-                "state", "image", "system", "network", "up", "down"
+                "state", "image", "system", "network", "volume", "up", "down"
             ]
         );
         assert_eq!(Command::Setup.kind(), CommandKind::Setup);
@@ -829,7 +841,7 @@ mod tests {
             names,
             [
                 "create", "start", "stop", "kill", "delete", "list", "logs", "exec", "inspect",
-                "state", "image", "system", "network", "up", "down"
+                "state", "image", "system", "network", "volume", "up", "down"
             ]
         );
         let rest: Vec<Command> = Command::ALL
@@ -847,7 +859,7 @@ mod tests {
             names,
             [
                 "create", "start", "stop", "kill", "delete", "list", "logs", "exec", "inspect",
-                "state", "image", "system", "network", "up", "down", "setup", "doctor"
+                "state", "image", "system", "network", "volume", "up", "down", "setup", "doctor"
             ]
         );
     }
@@ -922,7 +934,7 @@ mod tests {
     /// ワイルドカード無しの match で、コマンド追加時に argv の割り当て漏れをコンパイルエラーにする。
     #[test]
     fn err1_all_commands_error_exit_is_structured_and_nonzero() {
-        let usage_line = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|up|down|setup|doctor>\"}\n";
+        let usage_line = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|volume|up|down|setup|doctor>\"}\n";
         let mut covered = Vec::new();
         for command in Command::ALL {
             // 状態ストアを開く前（引数解析）で失敗する argv。OS に依存しない。
@@ -940,6 +952,7 @@ mod tests {
                 Command::Image => vec!["image", "bogus"],
                 Command::System => vec!["system", "bogus"],
                 Command::Network => vec!["network", "bogus"],
+                Command::Volume => vec!["volume", "ls"],
                 Command::Up => vec!["up"],
                 Command::Down => vec!["down"],
                 Command::Setup => vec!["setup", "x"],
@@ -955,7 +968,7 @@ mod tests {
             covered,
             [
                 "create", "start", "stop", "kill", "delete", "list", "logs", "exec", "inspect",
-                "state", "image", "system", "network", "up", "down", "setup", "doctor"
+                "state", "image", "system", "network", "volume", "up", "down", "setup", "doctor"
             ]
         );
     }
@@ -1020,7 +1033,7 @@ mod tests {
         for (exit, line) in [
             (
                 CliExit::usage(),
-                "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|up|down|setup|doctor>\"}\n",
+                "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|volume|up|down|setup|doctor>\"}\n",
             ),
             (
                 CliExit::unimplemented(),
@@ -1670,6 +1683,13 @@ mod tests {
                         SYSTEM_DF_EMPTY,
                     ),
                     Command::Network => (vec!["network", "ls"], 0, None, "NAME\tMODE\tSUBNET\n"),
+                    // 管理用の項目の名前は、置き場を開く前に INVALID_ARGUMENT（#5921）。
+                    Command::Volume => (
+                        vec!["volume", "rm", "@lock"],
+                        2,
+                        Some("INVALID_ARGUMENT"),
+                        "",
+                    ),
                     // 存在しない TOML は副作用の前に NOT_FOUND（#4638）。
                     Command::Up => (
                         vec![
@@ -1717,7 +1737,8 @@ mod tests {
                 covered,
                 [
                     "create", "start", "stop", "kill", "delete", "list", "logs", "exec", "inspect",
-                    "state", "image", "system", "network", "up", "down", "setup", "doctor"
+                    "state", "image", "system", "network", "volume", "up", "down", "setup",
+                    "doctor"
                 ]
             );
         }

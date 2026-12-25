@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(fallback_bytes(true, b"", &usage), expected);
         assert_eq!(
             String::from_utf8(line).unwrap(),
-            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|up|down|setup|doctor>\"}\n"
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|volume|up|down|setup|doctor>\"}\n"
         );
     }
 

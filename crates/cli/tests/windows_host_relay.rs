@@ -34,7 +34,7 @@ mod windows {
         "{\"step\":\"wslconfig-virtiofs\",\"requires_admin\":false,\"status\":\"manual\",\"instructions\":\"No administrator needed. In %UserProfile%\\\\.wslconfig, add virtiofs=true under [wsl2] (put comments on their own lines), then run wsl --shutdown so the setting takes effect. fandhe-container does not edit .wslconfig. See docs/setup/windows.md\"}\n"
     );
     /// 使い方の誤りの stderr（ERR-1）。
-    const USAGE_STDERR: &str = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|up|down|setup|doctor>\"}\n";
+    const USAGE_STDERR: &str = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|volume|up|down|setup|doctor>\"}\n";
     /// 子の終了を待つ上限（REPAIR-5）。
     const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
     /// 偽の補助に制御イベントを待たせる引数と、受け渡しの印のファイル（#5249）。

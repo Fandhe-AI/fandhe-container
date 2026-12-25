@@ -7156,7 +7156,9 @@ fn repair5_cli1_4785_stalled_store_open_times_out_in_every_command() {
 }
 
 /// CLI-1・CRI-7・ERR-1（#5921）: `volume` は `rm <名前>` だけを受ける。使い方の誤りは使い方エラー、管理用の項目やパスを
-/// 指す名前は、置き場を開く前に `INVALID_ARGUMENT`（3 OS 共通）。
+/// 指す名前は、置き場を開く前に `INVALID_ARGUMENT`。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
+#[cfg(not(windows))]
 #[test]
 fn cli1_cri7_5921_volume_rm_rejects_bad_usage_and_names() {
     for argv in [

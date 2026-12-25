@@ -100,6 +100,8 @@ mod windows {
                 &["create", "--isolation", "shared-vm", "c1"][..],
                 "create\n--isolation\nshared-vm\nc1\n",
             ),
+            // `volume` の名前の検査もホストでは行わない（#5921）。
+            (&["volume", "rm", "@lock"][..], "volume\nrm\n@lock\n"),
         ] {
             let out = run(&cli, args, b"");
             assert_eq!(out.status.code(), Some(42), "{args:?}");

@@ -1,11 +1,13 @@
-//! `down`: プロジェクト定義の全サービスを依存の逆順に止める（STACK-8・SUP-9・CLI-1・#5901）。
+//! `down`: プロジェクト定義の全サービスを依存の逆順に止め、コンテナを削除する（STACK-8・SUP-9・CLI-1・#5901・#5908）。
 //!
 //! `commands::run` が `down --file <toml> [--project-name <n>]` を解析して [`run_down`] を呼ぶ。止める順と部分失敗の
-//! 扱いは stack の `down`（`fandhe_container_stack::cli::down`）、1 件の停止は CLI 自身の `stop <id>` の子プロセス。
+//! 扱いは stack の `down`（`fandhe_container_stack::cli::down`）、1 件の停止と削除は CLI 自身の `stop <id>`・
+//! `delete <id>` の子プロセス。
 //!
 //! - `stop` に `--signal`・`--timeout` を渡さない。create の記録（サービスごとの `stop_signal`・`stop_timeout`）が効く
-//! - 対象は定義の全サービス。ID は `up` と同じ導出（`<project>.<service>`）で、ほかのプロジェクトは止めない
-//! - 停止まで。コンテナとネットワークは削除しない（もう一度 `up` する前の手順は `docs/design/stack-down-wiring.md`）
+//! - 対象は定義の全サービス。ID は `up` と同じ導出（`<project>.<service>`）で、ほかのプロジェクトには触れない
+//! - 削除は戻せない。止まったコンテナの記録・ログ・rootfs（コンテナ内の書き込み）が消える。止める手前で終わる指定は無い
+//! - 未実装: ネットワークの削除（#5908。`docs/design/stack-down-wiring.md`）
 //! - Linux のみ。非 Linux は `UNIMPLEMENTED`
 
 use std::io::Write;
@@ -27,6 +29,7 @@ pub(super) fn run_down(_: &GlobalArgs, _: &DownArgs, _: &mut dyn Write) -> CliEx
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::collections::BTreeMap;
     use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -35,7 +38,7 @@ mod linux {
     use fandhe_container_core::state_store::FileStateStore;
     use fandhe_container_core::traits::{ContainerState, ErrorCode, StateRecord};
     use fandhe_container_stack::cli::down::{
-        DownError, DownFailure, DownReport, ServiceStopper, StopError, StopOutcome, down,
+        DownError, DownFailure, DownStepReport, ServiceStopper, StopError, StopOutcome, down,
     };
     use fandhe_container_stack::cli::up::{ProjectName, ServiceContainerId};
     use fandhe_container_stack::depends_on::{DependsOnError, plan_startup};
@@ -43,9 +46,10 @@ mod linux {
 
     use super::super::args::parse_stop_timeout;
     use super::super::image_refs::STOP_TIMEOUT_ANNOTATION;
+    use super::super::image_unpack::UNPACK_DEADLINE;
     use super::super::stop_delete::DEFAULT_STOP_GRACE;
-    use super::super::up::bundle::{ProjectLock, bounded_io};
-    use super::super::up::launcher::run_cli_child;
+    use super::super::up::bundle::{EnvDirGuard, ProjectLock, bounded_io};
+    use super::super::up::launcher::{ChildFailure, run_cli_child};
     use super::super::up::observe::read_record;
     use super::super::up::run::{
         LoadedProject, PREPARE_TIMEOUT, check_service_count, child_globals, display_name, err,
@@ -59,10 +63,18 @@ mod linux {
     /// plugin-windows の中継の表の `stop` の行（猶予 + 2 分）と同じ値。
     const STOP_WAIT_MARGIN: Duration = Duration::from_secs(120);
 
-    /// 本番の [`ServiceStopper`]。CLI 自身の `stop <id>` を子プロセスで期限つきに呼ぶ。
+    /// 子の `delete` を待つ期限。
+    ///
+    /// 大半は rootfs の木の削除で、`delete` 自身は期限を持たない。同じ木を書く展開の期限と 30 秒（子の起動・記録の
+    /// 削除）を足した、`up` の `create` の期限と同じ長さにする（REPAIR-5）。
+    const DELETE_WAIT: Duration = UNPACK_DEADLINE.saturating_add(Duration::from_secs(30));
+
+    /// 本番の [`ServiceStopper`] と、止まったコンテナの削除役。CLI 自身の `stop <id>`・`delete <id>` を子プロセスで
+    /// 期限つきに呼ぶ。
     ///
     /// - 対象: `ServiceContainerId::derive` の ID だけ（サービス名の検証を含む。ほかのプロジェクトに届かない）
-    /// - 期限: 記録の猶予（[`recorded_grace`]）+ `margin`。過ぎた子は kill して `TIMEOUT`（REPAIR-5）
+    /// - 期限: `stop` は記録の猶予（[`recorded_grace`]）+ `margin`、`delete` は `delete_wait`。過ぎた子は kill して
+    ///   `TIMEOUT`（REPAIR-5）
     /// - 既に停止: 記録が無い。または `stop` が断った後の記録が動いていない（[`is_idle`]）
     /// - 失敗の `code`: 子の終了コードを ERR-2 の表で戻した名前
     struct ProductionServiceStopper {
@@ -71,13 +83,53 @@ mod linux {
         global_args: Vec<OsString>,
         project: ProjectName,
         store: Arc<FileStateStore>,
+        /// 開いた状態ストアの正規パス（bundle の置き場の根）。
+        state_root: PathBuf,
         margin: Duration,
+        delete_wait: Duration,
     }
 
     impl ProductionServiceStopper {
         fn read(&self, id: &ServiceContainerId) -> Result<Option<StateRecord>, StopError> {
             read_record(&self.store, id)
                 .map_err(|f| StopError::new(f.code(), "container state could not be read"))
+        }
+
+        /// 子の `<verb> -- <id>` を `deadline` まで待つ。
+        fn run(
+            &self,
+            verb: &str,
+            id: &ServiceContainerId,
+            deadline: Duration,
+        ) -> Result<(), ChildFailure> {
+            let argv = self
+                .global_args
+                .iter()
+                .map(OsString::as_os_str)
+                .chain([verb, "--", id.as_str()].map(OsStr::new));
+            run_cli_child(&self.cli_exe, argv, deadline)
+        }
+
+        /// 止まったサービス 1 件のコンテナを削除する。`false` は消す記録が無かった。
+        ///
+        /// `delete` の `NOT_FOUND` は、記録の image root が無いときにも出る（記録は残る）。記録を読み直し、本当に無い
+        /// ときだけ消えていた扱いにする。
+        fn remove(&self, service: &str) -> Result<bool, ErrorCode> {
+            let id = ServiceContainerId::derive(&self.project, service)
+                .map_err(|_| ErrorCode::InvalidArgument)?;
+            let absent = || {
+                self.read(&id)
+                    .map(|record| record.is_none())
+                    .map_err(|e| ErrorCode::from_name(e.code()).unwrap_or(ErrorCode::Internal))
+            };
+            if absent()? {
+                return Ok(false);
+            }
+            match self.run("delete", &id, self.delete_wait) {
+                Ok(()) => Ok(true),
+                Err(f) if f.code == ErrorCode::NotFound && absent()? => Ok(false),
+                Err(f) => Err(f.code),
+            }
         }
     }
 
@@ -92,13 +144,8 @@ mod linux {
             let Some(record) = self.read(&id)? else {
                 return Ok(StopOutcome::AlreadyStopped);
             };
-            let argv = self
-                .global_args
-                .iter()
-                .map(OsString::as_os_str)
-                .chain(["stop", "--", id.as_str()].map(OsStr::new));
             let deadline = recorded_grace(&record).saturating_add(self.margin);
-            let Err(failure) = run_cli_child(&self.cli_exe, argv, deadline) else {
+            let Err(failure) = self.run("stop", &id, deadline) else {
                 return Ok(StopOutcome::Stopped);
             };
             // `stop` は止めるものが無いと `FAILED_PRECONDITION`、並行する `delete` の後は `NOT_FOUND` で断る。
@@ -145,20 +192,68 @@ mod linux {
         err(ErrorCode::InvalidArgument, plan_failure_message(e))
     }
 
-    /// 停止の失敗を構造化エラー 1 件へ写す（ERR-1・ERR-2）。
+    /// 全サービスを止めた後、止まったものを同じ順に 1 件ずつ削除する。戻り値は成功時の stdout。
     ///
-    /// - `code`: 先頭の失敗の `code`（子の終了コード由来）。未知の名前は `INTERNAL`
-    /// - `message`: 失敗したサービス名（無害化・件数を制限）と、止められた件数
-    fn failure_exit(f: &DownFailure) -> CliExit {
-        let code = match f.errors().first() {
+    /// - 前提: プロジェクトの lock を保持している（`up` が `env/` を使っていない）
+    /// - 途中で止まった `up` の `env/`（資格情報を含みうる）は、停止の成否によらず最初に消す。子の `delete` は lock を
+    ///   取れず残すため（SEC-1）
+    /// - どこで失敗しても残りを続ける。止められなかったサービスのコンテナは消さない（動いているかもしれない）
+    /// - 削除を全件の停止の後に置くので、依存先を止め終える前に記録が欠けることはない
+    fn tear_down(
+        services: &BTreeMap<String, Service>,
+        stopper: &mut ProductionServiceStopper,
+    ) -> Result<String, CliExit> {
+        for name in services.keys() {
+            if let Ok(id) = ServiceContainerId::derive(&stopper.project, name) {
+                EnvDirGuard::new(&stopper.state_root, id.as_str()).remove();
+            }
+        }
+        let result = down(services, stopper);
+        let (stopped, stop_failure): (&[DownStepReport], _) = match &result {
+            Ok(report) => (report.steps(), None),
+            Err(f) => (f.stopped(), Some(f)),
+        };
+        let mut table = String::from("SERVICE\tCONTAINER\tRESULT\n");
+        let mut unremoved = Vec::new();
+        for step in stopped {
+            let service = step.service();
+            let result = match stopper.remove(service) {
+                Ok(true) => "removed",
+                Ok(false) => "absent",
+                Err(code) => {
+                    unremoved.push((service.to_owned(), code));
+                    continue;
+                }
+            };
+            let id = ServiceContainerId::derive(&stopper.project, service)
+                .map_or_else(|_| "-".to_owned(), |id| display_name(id.as_str()));
+            table.push_str(&format!("{}\t{id}\t{result}\n", display_name(service)));
+        }
+        if stop_failure.is_none() && unremoved.is_empty() {
+            return Ok(table);
+        }
+        Err(failure_exit(stop_failure, stopped.len(), &unremoved))
+    }
+
+    /// 停止と削除の失敗を構造化エラー 1 件へ写す（ERR-1・ERR-2）。
+    ///
+    /// - `code`: 停止 → 削除の順で先頭の失敗の `code`（子の終了コード由来）。未知の名前は `INTERNAL`
+    /// - `message`: 失敗したサービス名（無害化・件数を制限）と、止められた件数。失敗の無い段の句は出さない
+    fn failure_exit(
+        stop: Option<&DownFailure>,
+        stopped: usize,
+        unremoved: &[(String, ErrorCode)],
+    ) -> CliExit {
+        let errors = stop.map_or(&[][..], DownFailure::errors);
+        let code = match errors.first() {
             Some(DownError::Plan(e)) => return plan_exit(e),
             Some(DownError::Stop { source, .. }) => {
                 ErrorCode::from_name(source.code()).unwrap_or(ErrorCode::Internal)
             }
-            _ => ErrorCode::Internal,
+            Some(_) => ErrorCode::Internal,
+            None => unremoved.first().map_or(ErrorCode::Internal, |(_, c)| *c),
         };
-        let failed: Vec<String> = f
-            .errors()
+        let failed: Vec<String> = errors
             .iter()
             .filter_map(|e| match e {
                 DownError::Stop { service, .. } | DownError::Internal { service } => {
@@ -167,40 +262,30 @@ mod linux {
                 _ => None,
             })
             .collect();
-        err(
-            code,
-            format!(
-                "failed to stop {} service(s): {}; stopped {} service(s)",
+        let mut parts = Vec::new();
+        if stop.is_some() {
+            parts.push(format!(
+                "failed to stop {} service(s): {}",
                 failed.len(),
-                join_names(&failed, ", "),
-                f.stopped().len()
-            ),
-        )
-    }
-
-    /// 成功時の stdout（ヘッダと停止順の行。LF 固定）。
-    fn render_success(project: &ProjectName, report: &DownReport) -> String {
-        let mut out = String::from("SERVICE\tCONTAINER\tRESULT\n");
-        for step in report.steps() {
-            let id = ServiceContainerId::derive(project, step.service())
-                .map_or_else(|_| "-".to_owned(), |id| display_name(id.as_str()));
-            let result = match step.outcome() {
-                StopOutcome::Stopped => "stopped",
-                StopOutcome::AlreadyStopped => "already-stopped",
-                _ => "unknown",
-            };
-            out.push_str(&format!(
-                "{}\t{id}\t{result}\n",
-                display_name(step.service())
+                join_names(&failed, ", ")
             ));
         }
-        out
+        parts.push(format!("stopped {stopped} service(s)"));
+        if !unremoved.is_empty() {
+            let names: Vec<String> = unremoved.iter().map(|(name, _)| name.clone()).collect();
+            parts.push(format!(
+                "failed to remove {} container(s): {}",
+                names.len(),
+                join_names(&names, ", ")
+            ));
+        }
+        err(code, parts.join("; "))
     }
 
     /// `down` の本体。成功の表は `stdout`（`commands::run` の期限つきの書き手）へ書く。
     ///
     /// 副作用の順序: 定義の読み込みと事前検査（サービス数の上限・全サービス名がコンテナ ID になること・計画。
-    /// 拒否は副作用なし）→ 状態ストアを開く → プロジェクトの排他 → 停止。
+    /// 拒否は副作用なし）→ 状態ストアを開く → プロジェクトの排他 → 残った `env/` の削除 → 停止 → コンテナの削除。
     pub(in crate::commands) fn run_down(
         global: &GlobalArgs,
         args: &DownArgs,
@@ -227,10 +312,10 @@ mod linux {
             Ok(v) => v,
             Err(e) => return e,
         };
-        // 並行する `up` と排他する（作りかけのサービスを取りこぼさない）。停止の終わりまで保持する。
-        let lock_project = project.as_str().to_owned();
+        // 並行する `up` と排他する（作りかけのサービスを取りこぼさない）。削除の終わりまで保持する。
+        let (lock_root, lock_project) = (state_root.clone(), project.as_str().to_owned());
         let _project_lock = match bounded_io(PREPARE_TIMEOUT, move || {
-            ProjectLock::acquire(&state_root, &lock_project)
+            ProjectLock::acquire(&lock_root, &lock_project)
         }) {
             Ok(l) => l,
             Err(e) => return CliExit::Error(e),
@@ -246,11 +331,13 @@ mod linux {
             global_args: child_globals(global),
             project,
             store,
+            state_root,
             margin: STOP_WAIT_MARGIN,
+            delete_wait: DELETE_WAIT,
         };
-        match down(&toml.services, &mut stopper) {
-            Ok(report) => write_success(stdout, &render_success(&stopper.project, &report)),
-            Err(f) => failure_exit(&f),
+        match tear_down(&toml.services, &mut stopper) {
+            Ok(table) => write_success(stdout, &table),
+            Err(e) => e,
         }
     }
 
@@ -311,13 +398,16 @@ mod linux {
                     log.display()
                 );
                 std::fs::write(&script, body).expect("script");
-                let root = StateRoot::from_override(dir.join("state")).expect("root");
+                let state_root = dir.join("state");
+                let root = StateRoot::from_override(state_root.clone()).expect("root");
                 let stopper = ProductionServiceStopper {
                     cli_exe: PathBuf::from("/bin/sh"),
                     global_args: vec![script.into_os_string(), "--root".into(), "/r".into()],
                     project: ProjectName::new("shop").expect("project"),
                     store: Arc::new(FileStateStore::open(root).expect("open")),
+                    state_root,
                     margin,
+                    delete_wait: LONG,
                 };
                 Self {
                     scratch: Scratch(dir),
@@ -359,134 +449,215 @@ mod linux {
                     .collect()
             }
 
-            fn down(&mut self) -> Result<DownReport, DownFailure> {
+            fn down(&mut self) -> Result<String, CliExit> {
                 let stack = parse_compose_toml(TOML).expect("toml");
-                down(&stack.services, &mut self.stopper)
+                tear_down(&stack.services, &mut self.stopper)
             }
-        }
 
-        fn outcomes(report: &DownReport) -> Vec<(&str, StopOutcome)> {
-            report
-                .steps()
-                .iter()
-                .map(|s| (s.service(), s.outcome()))
-                .collect()
+            /// 失敗する `down` の `code` と `message`。
+            fn down_err(&mut self) -> (ErrorCode, String) {
+                match self.down() {
+                    Err(CliExit::Error(e)) => (e.code(), e.message().to_owned()),
+                    _ => panic!("structured error expected"),
+                }
+            }
+
+            /// 途中で止まった `up` が残した `env/` を作り、そのパスを返す。
+            fn leftover_env(&self, id: &str) -> PathBuf {
+                let env = self
+                    .scratch
+                    .0
+                    .join("state/.stack/bundles")
+                    .join(id)
+                    .join("env");
+                std::fs::create_dir_all(&env).expect("env");
+                std::fs::write(env.join("0.env"), "TOKEN=dummy\n").expect("0.env");
+                env
+            }
         }
 
         const LONG: Duration = Duration::from_secs(20);
 
-        /// STACK-8・SUP-9・#5901: 依存元から順に `stop -- <project>.<service>` だけを呼ぶ（`--signal`・`--timeout` を
-        /// 渡さないので、サービスごとの記録が効く）。成功の表は停止順。
+        /// STACK-8・SUP-9・#5901・#5908: 依存元から順に全件を `stop` した後、同じ順に `delete` する。渡すのは
+        /// `<project>.<service>` だけ（`--signal`・`--timeout` を渡さないので、サービスごとの記録が効く）。
         #[test]
-        fn stack8_sup9_5901_stop_is_called_in_reverse_order_without_overrides() {
+        fn stack8_sup9_5908_all_stops_precede_deletes_in_the_same_order() {
             let mut f = Fixture::new("order", "", LONG);
             f.record("web", Recorded::Running, Some("3"));
             f.record("db", Recorded::Running, None);
-            let report = f.down().expect("down");
+            assert_eq!(
+                f.down().ok().as_deref(),
+                Some("SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tremoved\ndb\tshop.db\tremoved\n")
+            );
             assert_eq!(
                 f.calls(),
-                ["--root /r stop -- shop.web", "--root /r stop -- shop.db"]
-            );
-            assert_eq!(
-                render_success(&f.stopper.project, &report),
-                "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tstopped\ndb\tshop.db\tstopped\n"
-            );
-        }
-
-        /// STACK-8・#5901: 記録の無いサービスは子を呼ばずに「既に停止」。
-        #[test]
-        fn stack8_5901_missing_record_is_already_stopped_without_a_child() {
-            // `db` 以外への呼び出しは 9 で失敗させる（`web` を呼べば down が失敗する）。
-            let behavior = "case \"$*\" in *shop.db) exit 0;; esac\nexit 9";
-            let mut f = Fixture::new("absent", behavior, LONG);
-            f.record("db", Recorded::Unstarted, None);
-            let report = f.down().expect("down");
-            assert_eq!(
-                outcomes(&report),
                 [
-                    ("web", StopOutcome::AlreadyStopped),
-                    ("db", StopOutcome::Stopped)
+                    "--root /r stop -- shop.web",
+                    "--root /r stop -- shop.db",
+                    "--root /r delete -- shop.web",
+                    "--root /r delete -- shop.db"
                 ]
             );
-            assert_eq!(f.calls(), ["--root /r stop -- shop.db"]);
         }
 
-        /// STACK-8・ERR-2・#5901: `stop` が `FAILED_PRECONDITION`（5）で断っても、記録が動いていなければ「既に停止」。
-        /// 動いている記録では失敗のままにする。
+        /// STACK-8・#5901・#5908: 記録の無いサービスは子を呼ばず `absent`。`delete` が `NOT_FOUND`（3）で断ったときは、
+        /// 記録が消えていれば（並行する `delete` が先に消した）`absent`、残っていれば（記録の image root が無い）失敗。
         #[test]
-        fn stack8_err2_5901_refused_stop_is_already_stopped_only_when_idle() {
+        fn stack8_5908_missing_record_is_absent() {
+            let mut f = Fixture::new("absent", "", LONG);
+            f.record("db", Recorded::Unstarted, None);
+            let table = "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tabsent\ndb\tshop.db\tremoved\n";
+            assert_eq!(f.down().ok().as_deref(), Some(table));
+            assert_eq!(
+                f.calls(),
+                ["--root /r stop -- shop.db", "--root /r delete -- shop.db"]
+            );
+
+            let refused = "case \"$*\" in *\"delete -- shop.web\") exit 3;; esac";
+            let mut f = Fixture::new("kept", refused, LONG);
+            f.record("web", Recorded::Running, None);
+            f.record("db", Recorded::Running, None);
+            assert_eq!(
+                f.down_err(),
+                (
+                    ErrorCode::NotFound,
+                    "stopped 2 service(s); failed to remove 1 container(s): web".to_owned()
+                )
+            );
+            let raced = "case \"$*\" in *\"delete -- shop.web\") \
+                         rm -r \"${0%/*}/state/shop.web\"; exit 3;; esac";
+            let mut f = Fixture::new("raced", raced, LONG);
+            f.record("web", Recorded::Running, None);
+            f.record("db", Recorded::Running, None);
+            assert_eq!(f.down().ok().as_deref(), Some(table));
+        }
+
+        /// STACK-8・ERR-2・#5901・#5908: `stop` が `FAILED_PRECONDITION`（5）で断っても、記録が動いていなければ
+        /// 止まっている扱いで削除へ進む。動いている記録では失敗のままにし、削除しない。
+        #[test]
+        fn stack8_err2_5908_refused_stop_proceeds_to_delete_only_when_idle() {
+            let behavior = "case \"$*\" in *\" stop \"*) exit 5;; esac";
             for (tag, web, db) in [
                 ("idle1", Recorded::Unstarted, Recorded::Stopped),
                 ("idle2", Recorded::Stopped, Recorded::Unstarted),
             ] {
-                let mut f = Fixture::new(tag, "exit 5", LONG);
+                let mut f = Fixture::new(tag, behavior, LONG);
                 f.record("web", web, None);
                 f.record("db", db, None);
-                let report = f.down().expect("down");
                 assert_eq!(
-                    render_success(&f.stopper.project, &report),
-                    "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\talready-stopped\ndb\tshop.db\talready-stopped\n"
+                    f.down().ok().as_deref(),
+                    Some(
+                        "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tremoved\ndb\tshop.db\tremoved\n"
+                    )
                 );
-                assert_eq!(f.calls().len(), 2);
+                assert_eq!(f.calls().len(), 4);
             }
 
-            let mut f = Fixture::new("busy", "exit 5", LONG);
+            let mut f = Fixture::new("busy", behavior, LONG);
             f.record("web", Recorded::Running, None);
             f.record("db", Recorded::Stopped, None);
-            let failure = f.down().expect_err("running container was refused");
-            let CliExit::Error(e) = failure_exit(&failure) else {
-                panic!("structured error expected");
-            };
-            assert_eq!(e.code(), ErrorCode::FailedPrecondition);
             assert_eq!(
-                e.message(),
-                "failed to stop 1 service(s): web; stopped 1 service(s)"
+                f.down_err(),
+                (
+                    ErrorCode::FailedPrecondition,
+                    "failed to stop 1 service(s): web; stopped 1 service(s)".to_owned()
+                )
+            );
+            assert_eq!(
+                f.calls(),
+                [
+                    "--root /r stop -- shop.web",
+                    "--root /r stop -- shop.db",
+                    "--root /r delete -- shop.db"
+                ]
             );
         }
 
-        /// STACK-8・ERR-1・ERR-2・#5901: 1 件の失敗で残りを止めない。`code` は先頭の失敗の子の終了コードに対応し、
-        /// `message` は失敗したサービス名と止められた件数。
+        /// STACK-8・ERR-1・ERR-2・#5901・#5908: 1 件の失敗で残りを止めない。`code` は停止 → 削除の順で先頭の失敗の
+        /// 子の終了コードに対応する。止められなかったサービスは削除しない。
         #[test]
-        fn stack8_err1_5901_failure_keeps_stopping_and_reports_the_first_code() {
-            let behavior = "case \"$*\" in *shop.web) exit 9;; *shop.db) exit 0;; esac";
-            let mut f = Fixture::new("partial", behavior, LONG);
+        fn stack8_err1_5908_failures_keep_going_and_report_the_first_code() {
+            let stops = ["--root /r stop -- shop.web", "--root /r stop -- shop.db"];
+            let (del_web, del_db) = (
+                "--root /r delete -- shop.web",
+                "--root /r delete -- shop.db",
+            );
+            for (tag, behavior, code, message, deletes) in [
+                (
+                    "stop",
+                    "case \"$*\" in *\"stop -- shop.web\") exit 9;; esac",
+                    ErrorCode::Unavailable,
+                    "failed to stop 1 service(s): web; stopped 1 service(s)",
+                    vec![del_db],
+                ),
+                (
+                    "delete",
+                    "case \"$*\" in *\"delete -- shop.web\") exit 9;; esac",
+                    ErrorCode::Unavailable,
+                    "stopped 2 service(s); failed to remove 1 container(s): web",
+                    vec![del_web, del_db],
+                ),
+                (
+                    "deletes",
+                    "case \"$*\" in *\"delete -- shop.web\") exit 9;; *\" delete \"*) exit 10;; esac",
+                    ErrorCode::Unavailable,
+                    "stopped 2 service(s); failed to remove 2 container(s): web, db",
+                    vec![del_web, del_db],
+                ),
+                (
+                    "both",
+                    "case \"$*\" in *\"stop -- shop.db\") exit 9;; *\" delete \"*) exit 10;; esac",
+                    ErrorCode::Unavailable,
+                    "failed to stop 1 service(s): db; stopped 1 service(s); \
+                     failed to remove 1 container(s): web",
+                    vec![del_web],
+                ),
+            ] {
+                let mut f = Fixture::new(tag, behavior, LONG);
+                f.record("web", Recorded::Running, None);
+                f.record("db", Recorded::Running, None);
+                assert_eq!(f.down_err(), (code, message.to_owned()), "{tag}");
+                assert_eq!(f.calls(), [&stops[..], &deletes[..]].concat(), "{tag}");
+            }
+        }
+
+        /// STACK-8・SEC-1・#5908: 途中で止まった `up` の `env/`（資格情報を含みうる）は、最初に消す。記録の無い
+        /// サービスと止められなかったサービスの分も消す。定義に無い ID・ほかのプロジェクトの分は触らない。
+        #[test]
+        fn stack8_sec1_5908_leftover_env_is_removed_before_any_child() {
+            let dir_check = "[ -e \"${0%/*}/state/.stack/bundles/shop.web/env\" ] && exit 9";
+            let mut f = Fixture::new("env", dir_check, LONG);
+            f.record("web", Recorded::Stopped, None);
+            let [web, db, extra, other] =
+                ["shop.web", "shop.db", "shop.extra", "shop2.web"].map(|id| f.leftover_env(id));
+            assert_eq!(
+                f.down().ok().as_deref(),
+                Some("SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tremoved\ndb\tshop.db\tabsent\n")
+            );
+            assert_eq!((web.exists(), db.exists()), (false, false));
+            assert!(web.parent().is_some_and(std::path::Path::exists));
+            assert!(extra.join("0.env").exists() && other.join("0.env").exists());
+
+            let mut f = Fixture::new("envbusy", "exit 5", LONG);
             f.record("web", Recorded::Running, None);
-            f.record("db", Recorded::Running, None);
-            let failure = f.down().expect_err("web fails");
-            assert_eq!(f.calls().len(), 2, "{:?}", f.calls());
-            assert_eq!(
-                failure.errors(),
-                [DownError::Stop {
-                    service: "web".to_owned(),
-                    source: StopError::new("UNAVAILABLE", "the stop command failed"),
-                }]
-            );
-            let CliExit::Error(e) = failure_exit(&failure) else {
-                panic!("structured error expected");
-            };
-            assert_eq!(e.code(), ErrorCode::Unavailable);
-            assert_eq!(
-                e.message(),
-                "failed to stop 1 service(s): web; stopped 1 service(s)"
-            );
+            let web = f.leftover_env("shop.web");
+            assert_eq!(f.down_err().0, ErrorCode::FailedPrecondition);
+            assert!(!web.exists());
         }
 
-        /// REPAIR-5・SUP-9・#5901: 子の待ちの期限は「記録の猶予 + 余裕」。過ぎた子は kill して `TIMEOUT`。
+        /// REPAIR-5・SUP-9・#5901・#5908: `stop` の待ちの期限は「記録の猶予 + 余裕」、`delete` は `delete_wait`。
+        /// 過ぎた子は kill して `TIMEOUT`。
         #[test]
-        fn repair5_sup9_5901_child_deadline_is_recorded_grace_plus_margin() {
+        fn repair5_sup9_5908_child_deadlines_are_bounded() {
             let mut f = Fixture::new("deadline", "exec sleep 30", Duration::from_millis(200));
             f.record("web", Recorded::Running, Some("1"));
             let started = Instant::now();
-            let failure = f.down().expect_err("child hangs");
+            assert_eq!(f.down_err().0, ErrorCode::Timeout);
             let waited = started.elapsed();
             assert!(
                 waited >= Duration::from_millis(1200) && waited < Duration::from_secs(15),
                 "{waited:?}"
             );
-            let CliExit::Error(e) = failure_exit(&failure) else {
-                panic!("structured error expected");
-            };
-            assert_eq!(e.code(), ErrorCode::Timeout);
 
             let grace = |service: &str| {
                 let id = ServiceContainerId::derive(&f.stopper.project, service).expect("id");
@@ -495,7 +666,23 @@ mod linux {
             f.record("db", Recorded::Running, None);
             assert_eq!(grace("web"), Duration::from_secs(1));
             assert_eq!(grace("db"), Duration::from_secs(10));
+
+            let behavior = "case \"$*\" in *\" delete \"*) exec sleep 30;; esac";
+            let mut f = Fixture::new("deldeadline", behavior, LONG);
+            f.stopper.delete_wait = Duration::from_millis(200);
+            f.record("web", Recorded::Running, None);
+            let started = Instant::now();
+            assert_eq!(
+                f.down_err(),
+                (
+                    ErrorCode::Timeout,
+                    "stopped 2 service(s); failed to remove 1 container(s): web".to_owned()
+                )
+            );
+            assert!(started.elapsed() < Duration::from_secs(15));
+
             assert_eq!(STOP_WAIT_MARGIN, Duration::from_secs(120));
+            assert_eq!(DELETE_WAIT, Duration::from_secs(630));
         }
 
         /// STACK-8・ERR-1・#5901: 計画できない定義は `INVALID_ARGUMENT`（2）で、子を呼ばない。
@@ -505,8 +692,7 @@ mod linux {
                         [services.b]\nimage = \"i\"\n[services.b.depends_on]\na = \"started\"\n";
             let stack = parse_compose_toml(toml).expect("toml");
             let mut f = Fixture::new("cycle", "", LONG);
-            let failure = down(&stack.services, &mut f.stopper).expect_err("cycle");
-            let CliExit::Error(e) = failure_exit(&failure) else {
+            let Err(CliExit::Error(e)) = tear_down(&stack.services, &mut f.stopper) else {
                 panic!("structured error expected");
             };
             assert_eq!(e.code(), ErrorCode::InvalidArgument);

@@ -191,8 +191,9 @@ mod linux {
     /// named volume の実体名（`up` と同じ `<project>.<名前>`）と、コンテナ内のマウント先（CRI-7・#4950）。
     const VOLUME_NAME: &str = "ssd.data";
     const VOLUME_DESTINATION: &str = "/vol";
-    /// コンテナの uid 1 が持つ、named volume の中のファイル（ホストの `rm` では消せない。SEC-5・#5921）。
-    const SUBORDINATE_FILE: &str = "subordinate";
+    /// コンテナの uid 1 が持つ、named volume の中の書き込み不可のディレクトリ（SEC-5・#5921）。
+    /// 中のファイルはホストの実効 uid では消せない（親が実行ユーザーのものでも、この木は `EACCES` になる）。
+    const SUBORDINATE_DIR: &str = "subordinate";
 
     /// コンテナ内で動くプローブ。SIGTERM のハンドラ（`_exit(43)` のみ）を登録してから `READY_TERM` を出して待つ。
     ///
@@ -254,14 +255,18 @@ mod linux {
             .open(Path::new(VOLUME_DESTINATION).join("written"))?;
         let uid = effective_uid().map_err(std::io::Error::other)?;
         writeln!(file, "container uid {uid}")?;
-        // 範囲の写像があるときだけ、コンテナの uid 1 のファイルを 1 つ置く（ホストでは subuid の所有。#5921）。
+        // 範囲の写像があるときだけ、コンテナの uid 1 の木を 1 つ置く（ホストでは subuid の所有。#5921）。
         let mapped = |file| maps_id(std::process::id(), file, 1).map_err(std::io::Error::other);
-        let subordinate = Path::new(VOLUME_DESTINATION).join(SUBORDINATE_FILE);
-        if !(mapped("uid_map")? && mapped("gid_map")?) || subordinate.exists() {
+        let dir = Path::new(VOLUME_DESTINATION).join(SUBORDINATE_DIR);
+        if !(mapped("uid_map")? && mapped("gid_map")?) || dir.exists() {
             return Ok(());
         }
-        fs::write(&subordinate, "")?;
-        std::os::unix::fs::chown(&subordinate, Some(1), Some(1))
+        fs::create_dir(&dir)?;
+        let file = dir.join("f");
+        fs::write(&file, "")?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555))?;
+        std::os::unix::fs::chown(&file, Some(1), Some(1))?;
+        std::os::unix::fs::chown(&dir, Some(1), Some(1))
     }
 
     /// `exec` で起動される役。標準入力を EOF まで読み、cwd と合わせて stdout と stderr へ分けて返して終了コード 7 で終わる（#2712）。
@@ -782,7 +787,7 @@ mod linux {
         }
     }
 
-    /// 失敗時の後始末。CLI の `stop`・`delete` を期限つきで呼び、作業ディレクトリを消す。
+    /// 失敗時の後始末。CLI の `stop`・`delete`・`volume rm` を期限つきで呼び、作業ディレクトリを消す。
     /// `state.json` の pid へ生の kill は送らない（PID 再利用で無関係なプロセスを止めない。SEC-1）。
     /// プローブは寿命 60 秒で自ら終わり、supervisor も続いて終わる。
     struct Cleanup {
@@ -832,6 +837,9 @@ mod linux {
                     );
                     return;
                 }
+            }
+            if let Err(e) = remove_left_volume(&self.cli, &self.root, &self.work, &self.id) {
+                eprintln!("start_stop_delete_real: cleanup volume rm failed: {e}");
             }
             if let Err(e) = fs::remove_dir_all(&self.work) {
                 eprintln!("start_stop_delete_real: cleanup remove work dir failed: {e}");
@@ -1910,6 +1918,41 @@ mod linux {
 
     // ---- bundle の用意（rootfs の部品は core の tests/support/minimal_rootfs.rs と共有。REPAIR-1） ----
 
+    /// `<data_home>/fandhe-container/volumes` を置き場にしてボリュームのストアを開く。
+    fn open_volumes(data_home: &Path, state_root: &Path) -> Result<FileVolumeStore, String> {
+        VolumeRoot::from_path(&data_home.join("fandhe-container/volumes"))
+            .and_then(|r| {
+                let state = FileStateStore::open(StateRoot::from_override(state_root.into())?)?;
+                FileVolumeStore::open(&r, &state, std::sync::Arc::default())
+            })
+            .map_err(|e| format!("open the volume store: {e:?}"))
+    }
+
+    /// 失敗時の後始末。残った named volume を、attach の記録を外してから実バイナリの `volume rm` に消させる。
+    /// subuid の所有の木は実行ユーザーの `remove_dir_all` では消せないため（#5921）。
+    fn remove_left_volume(cli: &Path, root_s: &str, work: &Path, id: &str) -> Result<(), String> {
+        let data_home = work.join("data");
+        if !data_home
+            .join("fandhe-container/volumes")
+            .join(VOLUME_NAME)
+            .exists()
+        {
+            return Ok(());
+        }
+        let id = ContainerId::new(id).map_err(|e| format!("id: {e:?}"))?;
+        open_volumes(&data_home, Path::new(root_s))?
+            .detach_container(&id)
+            .map_err(|e| format!("detach the volume: {e:?}"))?;
+        let out = run_cli_env(
+            cli,
+            &["--root", root_s, "volume", "rm", VOLUME_NAME],
+            &[("XDG_DATA_HOME", &data_home)],
+            b"",
+            CLI_TIMEOUT,
+        )?;
+        expect_ok(&out, "volume rm")
+    }
+
     /// `up` と同じ形（置き場は `<data_home>/fandhe-container/volumes`）で named volume を作り、`id` へ attach する。
     /// 戻り値はストアと実体のパス。
     fn make_volume(
@@ -1918,12 +1961,7 @@ mod linux {
         id: &ContainerId,
     ) -> Result<(FileVolumeStore, PathBuf), String> {
         let volume = VolumeName::new(VOLUME_NAME).map_err(|e| format!("volume name: {e:?}"))?;
-        let volumes = VolumeRoot::from_path(&data_home.join("fandhe-container/volumes"))
-            .and_then(|r| {
-                let state = FileStateStore::open(StateRoot::from_override(state_root.into())?)?;
-                FileVolumeStore::open(&r, &state, std::sync::Arc::default())
-            })
-            .map_err(|e| format!("open the volume store: {e:?}"))?;
+        let volumes = open_volumes(data_home, state_root)?;
         volumes
             .create(&VolumeCreateRequest::new(volume.clone()))
             .map_err(|e| format!("create the volume: {e:?}"))?;
@@ -1944,8 +1982,8 @@ mod linux {
     }
 
     /// CRI-7・STACK-8・SEC-5・#5921: コンテナが named volume に書いた行が `delete` の後も残り、次のコンテナが追記できていること。
-    /// 実バイナリの `volume rm` は、attach の記録がある間は断り、外した後は subuid の所有のファイルごと消す。
-    /// 範囲の写像が無い環境ではそのファイルを置けないので `not applicable` の行を出し、CI はそれを禁止行にする。
+    /// 実バイナリの `volume rm` は、attach の記録がある間は断り、外した後は subuid の所有の木ごと消す。
+    /// 範囲の写像が無い環境ではその木を置けないので `not applicable` の行を出し、CI はそれを禁止行にする。
     fn check_volume(
         cli: &Path,
         root_s: &str,
@@ -1967,20 +2005,21 @@ mod linux {
         if owner != uid {
             return Err(format!("volume file is owned by uid {owner}"));
         }
-        // 範囲の写像で起動する環境では、実行ユーザーのものでないファイルが 1 つある（`start` と同じ解決で見分ける）。
+        // 範囲の写像で起動する環境では、実行ユーザーが消せない木が 1 つある（`start` と同じ解決で見分ける）。
         let ranged = matches!(
             resolve_self_launch_privilege(),
             Ok((IsolationPrivilege::RootlessSubordinateIds, _))
         );
-        let foreign = fs::metadata(data.join(SUBORDINATE_FILE)).is_ok_and(|m| m.uid() != uid);
+        let foreign = fs::metadata(data.join(SUBORDINATE_DIR))
+            .is_ok_and(|m| m.is_dir() && m.uid() != uid && m.mode() & 0o222 == 0);
         if foreign != ranged {
             return Err(format!(
-                "subordinate file: want {ranged} (ranged mapping), got {foreign}"
+                "subordinate tree: want {ranged} (ranged mapping), got {foreign}"
             ));
         }
         if !ranged {
             println!(
-                "start_stop_delete_real: volume rm of a file owned by a subordinate id not applicable (single id mapping)"
+                "start_stop_delete_real: volume rm of a tree owned by a subordinate id not applicable (single id mapping)"
             );
         }
 

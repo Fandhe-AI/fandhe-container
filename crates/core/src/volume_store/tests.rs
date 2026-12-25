@@ -611,7 +611,7 @@ fn repair5_4950_interrupted_remove_is_swept_by_the_next_one() {
     assert_eq!(names(&root), ["@lock"]);
 }
 
-/// 中身を消し切れなかった remove は、同じ名前の再試行（`NotFound`）でも消し残しを片付ける。
+/// REPAIR-4: 中身を消し切れなかった remove は、その場では同じ木を再試行せず、同じ名前の再試行（`NotFound`）が片付ける（#5927）。
 #[test]
 fn repair5_4950_retrying_a_failed_remove_sweeps_the_leftover() {
     let (d, _guard) = scratch("retry");
@@ -626,18 +626,23 @@ fn repair5_4950_retrying_a_failed_remove_sweeps_the_leftover() {
         "INTERNAL",
         "volume was removed but its data could not be deleted",
     );
+    // 記録が無ければ 0 件。
+    let sweeps = || {
+        store
+            .recorder
+            .snapshot_op(&OpName::new(SWEEP_OP).expect("op"))
+            .map_or((0, 0), |s| (s.success(), s.failure()))
+    };
+    assert_eq!(sweeps(), (0, 0));
     assert_err(remove(&store, "a", false), "NOT_FOUND", "volume not found");
     assert_eq!(names(&root), ["@lock", "@trash-0"]);
-    let sweeps = store
-        .recorder
-        .snapshot_op(&OpName::new(SWEEP_OP).expect("op"))
-        .expect("recorded");
-    assert_eq!((sweeps.success(), sweeps.failure()), (0, 2));
+    assert_eq!(sweeps(), (0, 1));
 
     let half = root.join("@trash-0/_data").join("d/".repeat(150));
     fs::rename(half, root.join("@trash-0/half")).expect("flatten");
     assert_err(remove(&store, "a", false), "NOT_FOUND", "volume not found");
     assert_eq!(names(&root), ["@lock"]);
+    assert_eq!(sweeps(), (1, 1));
 }
 
 /// 同名の同時 remove は 1 つだけが成功し、残りは `NotFound`。消し残しも無い。

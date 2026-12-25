@@ -4,7 +4,8 @@
 //!
 //! - `<ルート>/`（0700）: 既定は `$XDG_DATA_HOME/fandhe-container/volumes`、無ければ `~/.local/share` の下
 //! - `<ルート>/@lock`: ストア全体で 1 本の排他ロック。`<ルート>/@new`: 作成の途中（公開は rename）。
-//!   `<ルート>/@trash-<番号>`: 削除の途中（名前から外した後。消している間はそのディレクトリの `flock` を持つ）
+//!   `<ルート>/@trash-<番号>`: 削除の途中（名前から外した後。消している間と、外した `remove` が終わるまでは、
+//!   そのディレクトリの `flock` を持つ）
 //! - `<ルート>/<名前>/`（0700）: `_data/`（0755。コンテナへ見せる実体）と `_attachments/`（0700。attach の記録）
 //!
 //! - 信頼境界: コンテナへ渡すのは `_data/` だけ。その所有者・モードはコンテナが変えうるので種別しか検査しない。
@@ -531,6 +532,8 @@ impl VolumeProvider for FileVolumeStore {
 
     /// 名前から外した（rename の）後に中身を消し切れないと `Timeout` か `Internal` だが、ボリュームはもう無い
     /// （再試行は `NotFound`）。消し残しは、再試行を含む次の `remove` が、結果によらず片付ける。
+    /// 同じ呼び出しの中では再試行しない。この呼び出しが名前から外した木の `flock` は、前の消し残しを片付け終わるまで
+    /// 持つ。その間に走った別の `remove` は、その木を飛ばす。
     fn remove(&self, req: &VolumeRemoveRequest) -> Result<VolumeRemoveResponse, TraitError> {
         record(&self.recorder, REMOVE_OP, || {
             // 名前を外した後では戻せないので、fork できない呼び出しは先に断る。
@@ -543,9 +546,13 @@ impl VolumeProvider for FileVolumeStore {
                 ));
             }
             // 中身の削除は長くかかりうるので、ストアのロックの外で行う。
-            let trash = self.unlink(req);
+            let unlinked = self.unlink(req);
             let deadline = Instant::now() + VOLUME_REMOVE_TIMEOUT;
-            let result = trash.and_then(|trash| self.delete_trash(&trash, deadline));
+            // `_trash` の `flock` を `sweep_trash` の後まで持ち、いま消し損ねた木を残骸として拾わせない。
+            let (result, _trash) = match unlinked {
+                Ok(trash) => (self.delete_trash(&trash, deadline), Some(trash)),
+                Err(e) => (Err(e), None),
+            };
             self.sweep_trash(deadline);
             result.map(|()| VolumeRemoveResponse::new())
         })

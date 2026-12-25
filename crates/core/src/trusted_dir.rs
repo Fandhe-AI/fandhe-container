@@ -1,6 +1,6 @@
 //! 自分だけが触れるディレクトリの信頼検査（OCI-5・SEC-4・SEC-5・PLUG-1）。
 //!
-//! 所有者・モード・symlink・祖先・macOS の拡張 ACL を検査する。`state_store` の状態ルートが使う。
+//! 所有者・モード・symlink・祖先・macOS の拡張 ACL を検査する。`state_store` の状態ルートと `volume_store` の管理ルートが使う。
 //! エラーの文言は [`TrustedDirs`] の呼び名だけが変わり、検査の内容は呼び出し元で変えられない。
 //!
 //! - 対象は、本 crate だけが触る管理用のディレクトリに限る（コンテナが所有者やモードを変えうる場所には使わない）
@@ -83,8 +83,8 @@ impl TrustedDirs {
     /// 祖先ディレクトリが第三者にすり替えられないか検査する。
     ///
     /// 各祖先は、group / other 書き込み不可（sticky ビット付きは許可。`/tmp` 等）であり、root か現在のユーザーの
-    /// 所有でなければ（macOS は拡張 ACL があっても）`PermissionDenied`。
-    fn verify_ancestors(&self, root: &Path) -> Result<(), TraitError> {
+    /// 所有でなければ（macOS は拡張 ACL があっても）`PermissionDenied`。`root` 自身は見ない。正規パスを渡すこと。
+    pub(crate) fn verify_ancestors(&self, root: &Path) -> Result<(), TraitError> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;

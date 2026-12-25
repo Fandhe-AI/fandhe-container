@@ -597,6 +597,55 @@ fn stack8_sup9_5889_reserved_label_is_rejected_before_any_service_is_created() {
     }
 }
 
+/// SUP-9・STACK-8・ERR-1・#5899: 後のサービスの停止の 2 欄が不正なら、先のサービスを 1 つも作らずに拒否する。
+#[cfg(target_os = "linux")]
+#[test]
+fn sup9_stack8_5899_invalid_stop_fields_are_rejected_before_any_service_is_created() {
+    let d = Dirs::new("stop-fields-bad");
+    let image = seed(&d);
+    let range = "stop timeout is out of range (stop_timeout)";
+    for (field, message) in [
+        ("stop_signal = \"SIGBOGUS\"", "signal is invalid"),
+        ("stop_timeout = 86281", range),
+    ] {
+        let toml = d.write_toml(&format!(
+            "{}[services.web]\nimage = \"{image}\"\ncommand = [\"/bin/true\"]\n{field}\ndepends_on = {{ db = \"started\" }}\n",
+            service_toml(&image, "db", &[]),
+        ));
+        let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+        let want = code_line("INVALID_ARGUMENT", message);
+        assert_eq!((code, stdout.as_str(), stderr), (2, "", want), "{field}");
+        d.assert_no_side_effects();
+    }
+}
+
+/// SUP-9・STACK-8・CLI-1・#5899: 停止の 2 欄は本物の `create` に渡り、`stop` が既定に使う状態記録に残る。
+///
+/// `start` の失敗の仕方は環境で変わるので照合しない（イメージに `command` の実体が無い）。
+#[cfg(target_os = "linux")]
+#[test]
+fn sup9_stack8_5899_stop_fields_reach_the_state_record() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{ContainerId, GetStateRequest, StateStore as _};
+    let d = Dirs::new("stop-fields");
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\nstop_signal = \"SIGINT\"\nstop_timeout = 90\n"
+    ));
+    let (_, _, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    assert!(!stderr.contains("create subprocess"), "{stderr}");
+    let root = StateRoot::from_override(d.state.clone()).expect("root");
+    let store = FileStateStore::open(root).expect("store");
+    let id = ContainerId::new("shop.web").expect("id");
+    let record = store.get(&GetStateRequest::new(id)).expect("record");
+    let get = |key: &str| record.annotations().get(key).map(ToString::to_string);
+    assert_eq!(get("io.fandhe.container.stop-signal").as_deref(), Some("2"));
+    assert_eq!(
+        get("io.fandhe.container.stop-timeout").as_deref(),
+        Some("90")
+    );
+}
+
 /// STACK-8・STACK-2・ERR-1・#5766: 循環の経路（先頭 8 件まで）と、未対応の `completed` の依存先を実バイナリの message で示す。
 #[cfg(target_os = "linux")]
 #[test]

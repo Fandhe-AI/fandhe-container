@@ -206,6 +206,16 @@ pub struct Service {
     /// OS ごとに受けるかは CLI が決める。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<Isolation>,
+    /// 停止のシグナル（名前か Linux の番号の文字列。例: `"SIGINT"`・`"2"`。SUP-9・STACK-8・CLI-1）。
+    ///
+    /// `up` が `create --stop-signal` へ写す。ここでは検証せず、`up` の事前検査が core の `Signal::parse_notation` で調べる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+    /// SIGKILL へ移るまでの停止の猶予（秒。SUP-9・STACK-8・CLI-1）。
+    ///
+    /// `up` が `create --stop-timeout` へ写す。上限は `up` の事前検査が `create` と同じ判定で調べる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_timeout: Option<u64>,
 }
 
 /// 分離の方式（CLI-1・STACK-1・MAC-4・MVM-1・WIN-1・#2283）。CLI の `create --isolation` と同じ綴り。
@@ -808,6 +818,32 @@ devices = ["nvidia.com/gpu=0", "nvidia.com/gpu=all"]
         assert_eq!(none.services["s"].isolation, None);
     }
 
+    /// SUP-9・STACK-8・#5899: 停止の 2 欄は文字列と 0 以上の整数だけを受け、往復で保つ。キー無しは `None`。
+    #[test]
+    fn sup9_stack8_5899_stop_fields_types() {
+        let doc = "[services.s]\nstop_signal = \"2\"\nstop_timeout = 0\n";
+        let parsed: ComposeToml = toml::from_str(doc).expect("valid");
+        let s = &parsed.services["s"];
+        assert_eq!(
+            (s.stop_signal.as_deref(), s.stop_timeout),
+            (Some("2"), Some(0))
+        );
+        assert_eq!(toml::to_string(&parsed).expect("serialize"), doc);
+        for bad in [
+            "stop_signal = 2",
+            "stop_timeout = -1",
+            "stop_timeout = 1.5",
+            "stop_timeout = \"10\"",
+            "stop_grace_period = \"10s\"",
+        ] {
+            let doc = format!("[services.s]\n{bad}\n");
+            assert!(toml::from_str::<ComposeToml>(&doc).is_err(), "{bad}");
+        }
+        let none: ComposeToml = toml::from_str("[services.s]\n").expect("valid");
+        let s = &none.services["s"];
+        assert_eq!((&s.stop_signal, s.stop_timeout), (&None, None));
+    }
+
     /// STACK-1・TASK-149.3: `command = []` は `Some(vec![])` で保たれ、キー無しは `None`。
     #[test]
     fn stack_1_command_empty_list_is_preserved() {
@@ -1003,6 +1039,8 @@ nproc = "-1"
                 }),
             }),
             isolation: Some(Isolation::SharedVm),
+            stop_signal: Some("SIGINT".into()),
+            stop_timeout: Some(90),
         };
         let worker = Service {
             image: None,
@@ -1039,6 +1077,8 @@ nproc = "-1"
             }),
             deploy: Some(Deploy { resources: None }),
             isolation: None,
+            stop_signal: None,
+            stop_timeout: None,
         };
         ComposeToml {
             project: Some(Project {

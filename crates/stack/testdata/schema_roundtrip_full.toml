@@ -25,6 +25,8 @@ tmpfs = ["/run:size=64m"]
 devices = ["nvidia.com/gpu=all"]
 profiles = ["dev", "gpu"]
 isolation = "shared-vm"
+stop_signal = "SIGINT"
+stop_timeout = 90
 
 [services.web.env]
 MODE = "dummy"

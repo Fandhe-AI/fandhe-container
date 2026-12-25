@@ -26,6 +26,8 @@ ports = ["8080:80"]
 shm_size = "64m"
 cap_drop = ["ALL"]
 cap_add = ["NET_BIND_SERVICE", "chown"]
+stop_signal = "SIGUSR1"
+stop_timeout = 30
 [services.web.env]
 MODE = "-prod"
 [services.web.ulimits]
@@ -95,6 +97,10 @@ fn stack8_toml_to_create_and_start_argv_is_exact() {
         "/run",
         "--publish",
         "8080:80",
+        "--stop-signal",
+        "SIGUSR1",
+        "--stop-timeout",
+        "30",
         "--bundle",
         &bundle.to_string_lossy(),
         "--image-root",

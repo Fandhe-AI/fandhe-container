@@ -146,6 +146,8 @@ pub fn create_argv(
         healthcheck,
         deploy,
         isolation,
+        stop_signal,
+        stop_timeout,
     } = spec;
 
     let image = image
@@ -209,6 +211,14 @@ pub fn create_argv(
     if let Some(isolation) = isolation {
         args.push("--isolation".into());
         args.push(isolation.as_str().into());
+    }
+    if let Some(signal) = stop_signal {
+        args.push("--stop-signal".into());
+        args.push(signal.into());
+    }
+    if let Some(secs) = stop_timeout {
+        args.push("--stop-timeout".into());
+        args.push(secs.to_string().into());
     }
     args.push("--bundle".into());
     args.push(ctx.bundle.as_os_str().to_owned());
@@ -339,6 +349,8 @@ mod tests {
         s.security_opt.push("no-new-privileges:true".into());
         s.stdin_open = Some(false);
         s.isolation = Some(crate::schema::Isolation::Vm);
+        s.stop_signal = Some("SIGINT".into());
+        s.stop_timeout = Some(90);
         let id = id();
         let bundle = root().join("b");
         let image_root = root();
@@ -373,6 +385,10 @@ mod tests {
             "8080:80",
             "--isolation",
             "vm",
+            "--stop-signal",
+            "SIGINT",
+            "--stop-timeout",
+            "90",
             "--bundle",
             &bundle.to_string_lossy(),
             "--image-root",

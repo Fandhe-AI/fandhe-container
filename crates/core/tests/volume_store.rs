@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fandhe_container_core::observability::{OpName, OpRecorder};
+use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
-    TraitError, VolumeCreateRequest, VolumeInspectRequest, VolumeName, VolumeProvider,
+    AccessMode, ContainerId, GuestPath, TraitError, VolumeAttachRequest, VolumeCreateRequest,
+    VolumeDetachRequest, VolumeInspectRequest, VolumeName, VolumeProvider, VolumeSource,
 };
 use fandhe_container_core::volume_store::{FileVolumeStore, VOLUME_OP_NAMES, VolumeRoot};
 
@@ -39,7 +41,9 @@ fn cri7_sec5_4950_created_volume_is_visible_to_another_store() {
     let owner = fs::metadata(&base).expect("stat").uid();
     let root = VolumeRoot::from_path(&base.join("volumes")).expect("root");
     let recorder = Arc::new(OpRecorder::new());
-    let open = || FileVolumeStore::open(&root, Arc::clone(&recorder)).expect("open");
+    let state = StateRoot::from_override(base.join("state")).expect("state root");
+    let state = FileStateStore::open(state).expect("state store");
+    let open = || FileVolumeStore::open(&root, &state, Arc::clone(&recorder)).expect("open");
     let name = |v: &str| VolumeName::new(v).expect("name");
 
     let created = open()
@@ -68,21 +72,44 @@ fn cri7_sec5_4950_created_volume_is_visible_to_another_store() {
         "volume not found",
     );
 
+    let id = ContainerId::new("c1").expect("id");
+    let to = GuestPath::new("/data").expect("destination");
+    let request = VolumeAttachRequest::new(
+        id.clone(),
+        VolumeSource::named(name("db")),
+        to.clone(),
+        AccessMode::ReadWrite,
+    );
+    other.attach(&request).expect("attach");
+    assert_err(
+        open().attach(&request),
+        "ALREADY_EXISTS",
+        "destination is already attached",
+    );
+    let detach = VolumeDetachRequest::new(id.clone(), to);
+    other.detach(&detach).expect("detach");
+    assert_err(other.detach(&detach), "NOT_FOUND", "attachment not found");
+    other.attach(&request).expect("attach again");
+    assert_eq!(open().detach_container(&id).expect("detach all"), 1);
+
     let counts: Vec<_> = VOLUME_OP_NAMES
         .iter()
         .map(|op| {
-            let stats = recorder
+            // 片付ける消し残しが無かった操作は記録も無い。
+            recorder
                 .snapshot_op(&OpName::new(*op).expect("op name"))
-                .expect("recorded");
-            (*op, stats.success(), stats.failure())
+                .map_or((*op, 0, 0), |s| (*op, s.success(), s.failure()))
         })
         .collect();
     assert_eq!(
         counts,
         [
-            ("volume_root_prepare", 2, 0),
+            ("volume_root_prepare", 4, 0),
             ("volume_create", 1, 1),
-            ("volume_inspect", 1, 1)
+            ("volume_inspect", 1, 1),
+            ("volume_attach", 2, 1),
+            ("volume_detach", 1, 1),
+            ("volume_detach_container", 1, 0),
         ]
     );
 }

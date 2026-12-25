@@ -630,7 +630,7 @@ impl VolumeDetachResponse {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex};
@@ -1054,13 +1054,8 @@ mod tests {
     /// 実装非依存の契約テスト（REPAIR-12: 挙動とテストの対応を機械照合する）。
     ///
     /// ここに置く関数は `&dyn VolumeProvider` を受け取り、実装の型を問わず同じ契約
-    /// （create/attach/detach/remove の状態遷移）を検証する。スタブ自身の実装を呼ぶだけの
-    /// テストでは、将来の core 側実装が契約に違反しても検出できない。現時点で本契約テストを通る実装は
-    /// [`super::StubVolumeProvider`] のみだが、関数を `&dyn VolumeProvider` 引数の形で
-    /// 独立させたことで、将来の core 側実装（本 crate に実装を置く方針は module doc の
-    /// 「core 側に実装を置く理由」を参照）が追加された際は同じ関数をそのまま呼んで契約を
-    /// 機械照合できる（REPAIR-3: 実装済みを装わない。契約の対象拡大自体は将来の実装 PR で
-    /// 行う）。
+    /// （create/attach/detach/remove の状態遷移）を検証する。`StubVolumeProvider` と
+    /// `volume_store::FileVolumeStore`（`volume_store/tests.rs`。remove の分は未実装）が通る。
     pub(crate) mod contract {
         use super::*;
 

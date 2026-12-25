@@ -7,8 +7,9 @@
 //! - `<ルート>/<名前>/`（0700）: `_data/`（0755。コンテナへ見せる実体）と `_attachments/`（0700。attach の記録）
 //!
 //! - 信頼境界: コンテナへ渡すのは `_data/` だけ。その所有者・モードはコンテナが変えうるので種別しか検査しない。
-//!   ルート・その祖先・`<名前>/` は `trusted_dir` の検査（状態ルートと同じ水準）を通す
-//! - 実装状況（REPAIR-3）: `create`・`inspect` だけ。`remove`・`attach`・`detach` は `Unimplemented`（#4950）
+//!   ルートとその祖先は開くときに、`<名前>/` は attach・inspect・`data_path` のたびに `trusted_dir` の検査
+//!   （状態ルートと同じ水準）を通す。detach は 0700 のルートの下の記録の名前だけを見る
+//! - 実装状況（REPAIR-3）: `up` からは未接続（#4950）。`remove` とホストのパスの attach（`VolumeSource::Bind`）は `Unimplemented`
 //! - 制約: 期限があるのはロックの待ちだけで、ファイル操作自体は止められない（呼び出し側が期限を付ける。REPAIR-5）。
 //!   容量の上限は無い。大文字小文字を区別しない FS では、表記だけ違う名前を同時に持てない（作成は `AlreadyExists`、
 //!   ほかの操作は `NotFound`。別の名前の実体は返さない。IO-5）
@@ -25,11 +26,14 @@ use crate::observability::{OpName, OpRecorder};
 use crate::plugin_discovery::{PluginDirKind, default_search_dirs};
 use crate::state_store::{lock_file_until, open_nowait, sync_dir};
 use crate::traits::{
-    ErrorCode, TraitError, VolumeAttachRequest, VolumeAttachment, VolumeCreateRequest,
-    VolumeDetachRequest, VolumeDetachResponse, VolumeInfo, VolumeInspectRequest, VolumeName,
-    VolumeProvider, VolumeRemoveRequest, VolumeRemoveResponse,
+    ContainerId, ErrorCode, StateStore, TraitError, VolumeAttachRequest, VolumeAttachment,
+    VolumeCreateRequest, VolumeDetachRequest, VolumeDetachResponse, VolumeInfo,
+    VolumeInspectRequest, VolumeName, VolumeProvider, VolumeRemoveRequest, VolumeRemoveResponse,
+    VolumeSource,
 };
 use crate::trusted_dir::{TrustedDirs, private_dir_builder};
+
+mod attachments;
 
 /// ストアのロックを待つ上限時間（REPAIR-5）。
 pub const VOLUME_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -51,9 +55,19 @@ const VOLUME_DIRS: TrustedDirs = TrustedDirs {
 const PREPARE_OP: &str = "volume_root_prepare";
 const CREATE_OP: &str = "volume_create";
 const INSPECT_OP: &str = "volume_inspect";
+const ATTACH_OP: &str = "volume_attach";
+const DETACH_OP: &str = "volume_detach";
+const DETACH_CONTAINER_OP: &str = "volume_detach_container";
 
 /// この層が [`OpRecorder`] に記録する操作名の全部（REPAIR-4）。呼び出し 1 回ごとに結果と所要時間を記録する。
-pub const VOLUME_OP_NAMES: &[&str] = &[PREPARE_OP, CREATE_OP, INSPECT_OP];
+pub const VOLUME_OP_NAMES: &[&str] = &[
+    PREPARE_OP,
+    CREATE_OP,
+    INSPECT_OP,
+    ATTACH_OP,
+    DETACH_OP,
+    DETACH_CONTAINER_OP,
+];
 
 /// `f` の結果と所要時間を記録する。記録の失敗（種類数の上限など）は結果を変えない。
 fn record<T>(
@@ -153,14 +167,29 @@ pub struct FileVolumeStore {
     /// 検査済みの正規パス。
     root: PathBuf,
     recorder: Arc<OpRecorder>,
+    /// attach の記録の鍵にする状態ルート（コンテナ ID が一意な範囲）。
+    state_root: PathBuf,
 }
 
 impl FileVolumeStore {
     /// 管理ルートを用意して開く（[`VolumeRoot::prepare`]）。操作の結果と所要時間は `recorder` へ残す（REPAIR-4）。
-    pub fn open(root: &VolumeRoot, recorder: Arc<OpRecorder>) -> Result<Self, TraitError> {
+    ///
+    /// - 前提: `state` は attach するコンテナの状態を持つストア。状態ルートを示せなければ `FailedPrecondition`
+    pub fn open(
+        root: &VolumeRoot,
+        state: &dyn StateStore,
+        recorder: Arc<OpRecorder>,
+    ) -> Result<Self, TraitError> {
+        let state_root = state.host_state_root().ok_or_else(|| {
+            err(
+                ErrorCode::FailedPrecondition,
+                "volume store requires a state store with a host state root",
+            )
+        })?;
         Ok(Self {
             root: root.prepare(&recorder)?,
             recorder,
+            state_root: state_root.to_path_buf(),
         })
     }
 
@@ -168,6 +197,22 @@ impl FileVolumeStore {
     /// 返した後に消されないよう、使う側は attach が成功してから呼ぶ。
     pub fn data_path(&self, name: &VolumeName) -> Result<PathBuf, TraitError> {
         Ok(self.volume_dir(name)?.join(DATA_DIR))
+    }
+
+    /// `id` の attach をすべて外し、外した数を返す。マウント先を知らなくてよい（定義が変わった後の片付け用）。
+    ///
+    /// - 前提: コンテナの記録が消えた後（か、同じ ID のコンテナが無いと確かめた後）に呼ぶ。生きているコンテナの
+    ///   記録を外すと、使用中のボリュームを `remove` が消せてしまう
+    pub fn detach_container(&self, id: &ContainerId) -> Result<usize, TraitError> {
+        record(&self.recorder, DETACH_CONTAINER_OP, || {
+            let _lock = self.lock()?;
+            let prefix = attachments::container_prefix(&self.state_root, id);
+            let mut removed = 0;
+            for dir in attachments::dirs(&self.root)? {
+                removed += attachments::remove_prefixed(&dir, &prefix)?;
+            }
+            Ok(removed)
+        })
     }
 
     /// `<名前>/` を開くたびに検査し、そのパスを返す。
@@ -357,23 +402,61 @@ impl VolumeProvider for FileVolumeStore {
 
     fn inspect(&self, req: &VolumeInspectRequest) -> Result<VolumeInfo, TraitError> {
         record(&self.recorder, INSPECT_OP, || {
+            // 検査の途中で `remove` が名前を外すと「壊れている」に見えるため、照会もロックを取る。
+            let _lock = self.lock()?;
             self.volume_dir(req.name())?;
             Ok(VolumeInfo::new(req.name().clone()))
         })
     }
 
-    fn attach(&self, _req: &VolumeAttachRequest) -> Result<VolumeAttachment, TraitError> {
-        Err(err(
-            ErrorCode::Unimplemented,
-            "volume attach is not implemented",
-        ))
+    /// `VolumeSource::Bind` は記録を置く場所が無いので `Unimplemented`（ホストのパスは使用中の判定の対象でもない）。
+    fn attach(&self, req: &VolumeAttachRequest) -> Result<VolumeAttachment, TraitError> {
+        record(&self.recorder, ATTACH_OP, || {
+            let VolumeSource::Named(name) = req.source() else {
+                return Err(err(
+                    ErrorCode::Unimplemented,
+                    "attaching a host path is not supported by the volume store",
+                ));
+            };
+            let (id, destination) = (req.container_id(), req.destination());
+            let _lock = self.lock()?;
+            let records = self.volume_dir(name)?.join(ATTACHMENTS_DIR);
+            match fs::symlink_metadata(&records) {
+                Ok(m) if m.is_dir() => VOLUME_DIRS.verify_dir(&m, &records)?,
+                _ => {
+                    return Err(internal(
+                        "volume attachment directory is missing or not a directory",
+                    ));
+                }
+            }
+            let record = attachments::file_name(&self.state_root, id, destination);
+            if attachments::find(&self.root, &record)?.is_some() {
+                return Err(err(
+                    ErrorCode::AlreadyExists,
+                    "destination is already attached",
+                ));
+            }
+            attachments::write(&records, &self.state_root, req)?;
+            Ok(VolumeAttachment::new(
+                id.clone(),
+                destination.clone(),
+                req.access_mode(),
+            ))
+        })
     }
 
-    fn detach(&self, _req: &VolumeDetachRequest) -> Result<VolumeDetachResponse, TraitError> {
-        Err(err(
-            ErrorCode::Unimplemented,
-            "volume detach is not implemented",
-        ))
+    /// 前提: コンテナの記録が消えた後に呼ぶ（[`FileVolumeStore::detach_container`] と同じ）。
+    fn detach(&self, req: &VolumeDetachRequest) -> Result<VolumeDetachResponse, TraitError> {
+        record(&self.recorder, DETACH_OP, || {
+            let _lock = self.lock()?;
+            let record =
+                attachments::file_name(&self.state_root, req.container_id(), req.destination());
+            let path = attachments::find(&self.root, &record)?
+                .ok_or_else(|| err(ErrorCode::NotFound, "attachment not found"))?;
+            attachments::remove(&path)?;
+            path.parent().map_or(Ok(()), sync)?;
+            Ok(VolumeDetachResponse::new())
+        })
     }
 }
 

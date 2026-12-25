@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
+use fandhe_container_net::network_store::DEFAULT_LOCK_TIMEOUT;
 use fandhe_container_stack::cli::up::{
     NetworkProvisionError, NetworkProvisioner, NetworkRequest, ProvisionOutcome, ProvisionedNetwork,
 };
@@ -27,7 +28,10 @@ use super::super::args::{GlobalArgs, NetworkArgs};
 use super::super::create_network::{
     MSG_NOT_FOUND as MSG_RM_NOT_FOUND, MSG_ROOTFUL, PublishPrivilege,
 };
-use super::super::network::{MSG_RM_IN_USE, run_network_with};
+use super::super::network::{
+    MSG_RM_IN_USE, MSG_RM_NOT_PASTA, remove_definition, run_network_with, validate_name,
+    with_op_log,
+};
 
 /// 権限モデルの解決（本番は `create_network::resolve_publish_privilege`。試験は差し替える）。
 pub(in crate::commands) type ResolvePrivilege = fn() -> Result<PublishPrivilege, TraitError>;
@@ -113,17 +117,24 @@ impl ProductionNetworkProvisioner<'_> {
                 return Ok("external");
             }
             let defs = listed.as_ref().map_err(|c| *c)?;
-            match defs.iter().find(|(n, _)| n == name) {
-                None => return Ok("absent"),
-                Some((_, mode)) if mode != "pasta" => return Ok("external"),
-                Some(_) => {}
+            if !defs.iter().any(|(n, _)| n == name) {
+                return Ok("absent");
             }
-            let (exit, _) = self
-                .run_bounded(NetworkArgs::Rm(name.to_owned()), MSG_REMOVE)
-                .map_err(|e| code(&e))?;
+            // 一覧の後に同名の bridge へ作り直されうるので、種別は一覧でなく削除の排他の中で判定させる。
+            let (global, owned) = (self.global.clone(), name.to_owned());
+            let exit = super::bundle::bounded_io(NETWORK_OP_TIMEOUT, move || {
+                Ok(with_op_log("network_rm", |rec| {
+                    match validate_name(&owned) {
+                        Ok(n) => remove_definition(&global, &n, true, rec, DEFAULT_LOCK_TIMEOUT),
+                        Err(e) => e,
+                    }
+                }))
+            })
+            .map_err(|e| e.code())?;
             match exit {
                 CliExit::Success => Ok("removed"),
-                // 同じ code に参照を確かめられない失敗も混ざるので、残して成功にする 2 つだけを文言で見分ける。
+                // 同じ code に参照を確かめられない失敗も混ざるので、残して成功にするものだけを文言で見分ける。
+                CliExit::Error(e) if e.message() == MSG_RM_NOT_PASTA => Ok("external"),
                 CliExit::Error(e) if e.message() == MSG_RM_IN_USE => Ok("in-use"),
                 CliExit::Error(e) if e.message() == MSG_RM_NOT_FOUND => Ok("absent"),
                 CliExit::Error(e) => Err(e.code()),
@@ -138,7 +149,6 @@ impl ProductionNetworkProvisioner<'_> {
 }
 
 const MSG_LIST: &str = "failed to list network definitions";
-const MSG_REMOVE: &str = "failed to remove the network definition";
 const MSG_CREATE: &str = "failed to create the network definition";
 const MSG_NOT_FOUND: &str = "network definition was not found";
 const MSG_INCOMPATIBLE: &str = "network exists with an incompatible definition";

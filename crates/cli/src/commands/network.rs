@@ -45,6 +45,7 @@ const MSG_ALREADY_EXISTS: &str = "network already exists";
 const MSG_RM_PRECONDITION: &str = "network cannot be removed in its current state";
 pub(super) const MSG_RM_IN_USE: &str =
     "network is in use by a container; delete the containers that use it first";
+pub(super) const MSG_RM_NOT_PASTA: &str = "network is not a rootless definition";
 const MSG_RM_UNVERIFIED: &str =
     "network references could not be verified; inspect or delete broken containers first";
 const MSG_STORE_PRECONDITION: &str = "network store is not in the expected state";
@@ -80,14 +81,24 @@ pub(super) fn run_network_with(
     stdout: &mut dyn Write,
     resolve_privilege: impl FnOnce() -> Result<PublishPrivilege, TraitError>,
 ) -> CliExit {
-    let started = Instant::now();
-    let recorder = Arc::new(OpRecorder::new());
-    let exit = run_network_recorded(global, args, stdout, resolve_privilege, &recorder);
     let op_name = match args {
         NetworkArgs::Create(_) => "network_create",
         NetworkArgs::Rm(_) => "network_rm",
         NetworkArgs::Ls => "network_ls",
     };
+    with_op_log(op_name, |recorder| {
+        run_network_recorded(global, args, stdout, resolve_privilege, recorder)
+    })
+}
+
+/// 1 操作を記録器つきで実行し、成否と所要時間を op ログへ出す（REPAIR-4）。
+pub(super) fn with_op_log(
+    op_name: &'static str,
+    run: impl FnOnce(&Arc<OpRecorder>) -> CliExit,
+) -> CliExit {
+    let started = Instant::now();
+    let recorder = Arc::new(OpRecorder::new());
+    let exit = run(&recorder);
     record_op(
         &recorder,
         op_name,
@@ -179,27 +190,7 @@ fn run_network_recorded_with_timeout(
             if !cfg!(target_os = "linux") {
                 return unsupported_os();
             }
-            let (state, store) = match open_net_store(global, Op::Rm, recorder, lock_timeout) {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            // 参照の判定から削除までを全体の排他ロックの下で行う(create は定義の照合から状態記録の作成までを共有
-            // ロックで持つので、その間の rm はここで待たされ、期限で TIMEOUT になる。D10)。
-            let guard = match store.lock_global_exclusive() {
-                Ok(g) => g,
-                Err(e) => return net_failure(e.code(), Op::Rm),
-            };
-            // 定義が無い名前は、古いコンテナが参照していても NOT_FOUND(走査しない)。
-            if let Err(e) = guard.get(&name) {
-                return net_failure(e.code(), Op::Rm);
-            }
-            if let Some(exit) = refuse_if_referenced(state, &name, recorder) {
-                return exit;
-            }
-            match guard.remove(&name) {
-                Ok(()) => CliExit::Success,
-                Err(e) => net_failure(e.code(), Op::Rm),
-            }
+            remove_definition(global, &name, false, recorder, lock_timeout)
         }
         NetworkArgs::Ls => {
             if !cfg!(target_os = "linux") {
@@ -239,8 +230,48 @@ fn run_network_recorded_with_timeout(
     }
 }
 
+/// 定義を 1 件消す（`network rm` と `down` の共通の本体）。`name` は検証済みであること。
+///
+/// `pasta_only` なら、消すのと同じ排他の中で読んだ定義が pasta でないとき、消さずに [`MSG_RM_NOT_PASTA`] で断る（NET-6）。
+pub(super) fn remove_definition(
+    global: &GlobalArgs,
+    name: &NetworkName,
+    pasta_only: bool,
+    recorder: &Arc<OpRecorder>,
+    lock_timeout: Duration,
+) -> CliExit {
+    let (state, store) = match open_net_store(global, Op::Rm, recorder, lock_timeout) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    // 参照の判定から削除までを全体の排他ロックの下で行う(create は定義の照合から状態記録の作成までを共有
+    // ロックで持つので、その間の rm はここで待たされ、期限で TIMEOUT になる。D10)。
+    let guard = match store.lock_global_exclusive() {
+        Ok(g) => g,
+        Err(e) => return net_failure(e.code(), Op::Rm),
+    };
+    // 定義が無い名前は、古いコンテナが参照していても NOT_FOUND(走査しない)。
+    let def = match guard.get(name) {
+        Ok(d) => d,
+        Err(e) => return net_failure(e.code(), Op::Rm),
+    };
+    if pasta_only && !matches!(def.install(), InstallMode::Pasta) {
+        return CliExit::Error(CliError::new(
+            ErrorCode::FailedPrecondition,
+            MSG_RM_NOT_PASTA,
+        ));
+    }
+    if let Some(exit) = refuse_if_referenced(state, name, recorder) {
+        return exit;
+    }
+    match guard.remove(name) {
+        Ok(()) => CliExit::Success,
+        Err(e) => net_failure(e.code(), Op::Rm),
+    }
+}
+
 /// 名前を検証する。予約名と文字種・長さの違反は `INVALID_ARGUMENT`（副作用より前。D2）。
-fn validate_name(name: &str) -> Result<NetworkName, CliExit> {
+pub(super) fn validate_name(name: &str) -> Result<NetworkName, CliExit> {
     if is_reserved_network_name(name) {
         return Err(invalid(MSG_RESERVED));
     }

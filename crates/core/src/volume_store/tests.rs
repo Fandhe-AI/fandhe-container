@@ -722,3 +722,49 @@ fn cri7_4950_default_root_is_next_to_the_user_plugin_dir() {
         );
     }
 }
+
+/// CRI-7・REPAIR-12・#5924: 状態ルートを示せない `StateStore` では開かず、管理ルートも作らない。
+#[test]
+fn cri7_5924_open_requires_a_host_state_root() {
+    use crate::traits::{
+        CreateStateRequest, DeleteStateRequest, DeleteStateResponse, GetStateRequest,
+        ListStateRequest, StateList, StateRecord, UpdateStateRequest,
+    };
+
+    /// `host_state_root` が既定（`None`）のままのストア。ほかの操作は使わない。
+    struct Rootless;
+    fn unused<T>() -> Result<T, TraitError> {
+        Err(err(ErrorCode::Unimplemented, "unused"))
+    }
+    impl StateStore for Rootless {
+        fn create(&self, _: &CreateStateRequest) -> Result<StateRecord, TraitError> {
+            unused()
+        }
+        fn update(&self, _: &UpdateStateRequest) -> Result<StateRecord, TraitError> {
+            unused()
+        }
+        fn get(&self, _: &GetStateRequest) -> Result<StateRecord, TraitError> {
+            unused()
+        }
+        fn list(&self, _: &ListStateRequest) -> Result<StateList, TraitError> {
+            unused()
+        }
+        fn delete(&self, _: &DeleteStateRequest) -> Result<DeleteStateResponse, TraitError> {
+            unused()
+        }
+    }
+
+    let (d, _guard) = scratch("no-state-root");
+    let root = d.join("volumes");
+    let opened = FileVolumeStore::open(
+        &VolumeRoot::from_path(&root).expect("root"),
+        &Rootless,
+        Arc::default(),
+    );
+    assert_err(
+        opened,
+        "FAILED_PRECONDITION",
+        "volume store requires a state store with a host state root",
+    );
+    assert_eq!(names(&d), Vec::<String>::new());
+}

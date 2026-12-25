@@ -48,8 +48,8 @@ mod linux {
     use super::super::up::launcher::run_cli_child;
     use super::super::up::observe::read_record;
     use super::super::up::run::{
-        LoadedProject, PREPARE_TIMEOUT, child_globals, display_name, err, join_names, load_project,
-        open_state, plan_failure_message, write_success,
+        LoadedProject, PREPARE_TIMEOUT, check_service_count, child_globals, display_name, err,
+        join_names, load_project, open_state, plan_failure_message, write_success,
     };
     use super::{CliExit, DownArgs, GlobalArgs, Write};
 
@@ -199,7 +199,8 @@ mod linux {
 
     /// `down` の本体。成功の表は `stdout`（`commands::run` の期限つきの書き手）へ書く。
     ///
-    /// 副作用の順序: 定義の読み込みと計画の検査（拒否は副作用なし）→ 状態ストアを開く → プロジェクトの排他 → 停止。
+    /// 副作用の順序: 定義の読み込みと事前検査（サービス数の上限・全サービス名がコンテナ ID になること・計画。
+    /// 拒否は副作用なし）→ 状態ストアを開く → プロジェクトの排他 → 停止。
     pub(in crate::commands) fn run_down(
         global: &GlobalArgs,
         args: &DownArgs,
@@ -210,6 +211,15 @@ mod linux {
                 Ok(p) => p,
                 Err(e) => return e,
             };
+        if let Err(e) = check_service_count(toml.services.len()) {
+            return e;
+        }
+        // 途中まで止めてから名前で失敗しないよう、`up` の事前検査と同じ検査を全件へ先に通す。
+        for name in toml.services.keys() {
+            if let Err(e) = ServiceContainerId::derive(&project, name) {
+                return err(ErrorCode::InvalidArgument, e.message());
+            }
+        }
         if let Err(e) = plan_startup(&toml.services) {
             return plan_exit(&e);
         }

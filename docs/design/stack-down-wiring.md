@@ -28,7 +28,10 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>]
 
 ## 失敗と排他
 
-- 計画の失敗（循環・未定義の依存先）: 状態ルートに触れる前に `INVALID_ARGUMENT`（2）で断り、何も止めない
+- 事前検査の失敗: 状態ルートに触れる前に断り、何も止めない。検査は次の順で、code と文言は `up` と同じ
+  - サービス数が上限（`MAX_PS_SERVICES`）を超える: `RESOURCE_EXHAUSTED`（10）
+  - コンテナ ID にできないサービス名がある（全サービスを見る）: `INVALID_ARGUMENT`（2）
+  - 計画の失敗（循環・未定義の依存先）: `INVALID_ARGUMENT`（2）
 - 停止の失敗: 残りのサービスも止める。`code` と終了コードは、最初に失敗したサービスの子の終了コードを ERR-2 の表で戻した値。`message` は `failed to stop <n> service(s): <名前>; stopped <m> service(s)`（名前は無害化して先頭 8 件）
 - 子の stderr は継承する。子の `stop` の構造化エラーの行は `down` の行より前に出る。`already-stopped` と判定したときの断りの行も出る
 - 排他: `up` と同じプロジェクトの lock（`<状態ルート>/.stack/up-<project>.lock`）を待たずに取る。取れなければ `FAILED_PRECONDITION`（並行する `up` が起動している途中で止め始めない）

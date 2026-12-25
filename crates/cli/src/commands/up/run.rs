@@ -305,13 +305,19 @@ fn select_services(
     let selected = enabled.select(&toml.services);
     let closure = dependency_closure(&selected, enabled.targets())
         .map_err(|e| err(ErrorCode::InvalidArgument, e.message()))?;
-    if closure.len() > MAX_PS_SERVICES {
+    check_service_count(closure.len())?;
+    Ok(closure)
+}
+
+/// 扱うサービス数が `MAX_PS_SERVICES` を超えるなら `RESOURCE_EXHAUSTED` で断る（`up`・`down` 共通）。
+pub(in crate::commands) fn check_service_count(count: usize) -> Result<(), CliExit> {
+    if count > MAX_PS_SERVICES {
         return Err(err(
             ErrorCode::ResourceExhausted,
             "too many services in the project",
         ));
     }
-    Ok(closure)
+    Ok(())
 }
 
 /// 成功時の stdout（ヘッダと起動順の行。LF 固定）。

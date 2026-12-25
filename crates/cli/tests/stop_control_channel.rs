@@ -1218,3 +1218,46 @@ fn stack8_err1_5901_down_rejects_an_unplannable_definition_without_side_effects(
     );
     assert!(!root.exists());
 }
+
+/// STACK-8・ERR-1・#5901: サービス数が上限（1024）を超える定義は、`up` と同じ `RESOURCE_EXHAUSTED` で断り、
+/// 状態ルートに触れない。
+#[test]
+fn stack8_err1_5901_down_rejects_too_many_services_without_side_effects() {
+    let tmp = Tmp::new("dnmany");
+    let root = tmp.0.join("state");
+    let toml: String = (0..=1024)
+        .map(|i| format!("[services.s{i}]\nimage = \"i\"\n"))
+        .collect();
+    assert_eq!(
+        down_in(&tmp, &root, "dnmany", &toml),
+        (
+            Some(10),
+            String::new(),
+            down_err_line("RESOURCE_EXHAUSTED", "too many services in the project")
+        )
+    );
+    assert!(!root.exists());
+}
+
+/// STACK-8・ERR-1・#5901: コンテナ ID にできないサービス名（長すぎる）を含む定義は、`up` と同じ `INVALID_ARGUMENT`
+/// で断る。止める順が先のサービスにも何も送らず、プロジェクトの lock も取らない。
+#[test]
+fn stack8_err1_5901_down_rejects_an_invalid_service_name_before_stopping_anything() {
+    let shop = Shop::new("dnname", &[], &[]);
+    let web = FakeSupervisor::start_dying_on(&shop.root, &shop.web, 4270, 15);
+    let db = FakeSupervisor::start_dying_on(&shop.root, &shop.db, 4271, 15);
+    let toml = format!(
+        "{SHOP_TOML}\n[services.{}]\nimage = \"i\"\n",
+        "a".repeat(192)
+    );
+    assert_eq!(
+        shop.down(&toml),
+        (
+            Some(2),
+            String::new(),
+            down_err_line("INVALID_ARGUMENT", "service name is invalid")
+        )
+    );
+    assert_eq!((web.recorded(), db.recorded()), (vec![], vec![]));
+    assert!(!shop.root.join(".stack").exists());
+}

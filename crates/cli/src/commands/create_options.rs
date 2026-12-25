@@ -131,26 +131,31 @@ pub(super) fn labels_of(options: &CreateOptionArgs) -> Result<Annotations, Trait
         .map(|s| Label::parse(s))
         .collect::<Result<Vec<_>, _>>()?;
     let annotations = Labels::resolve(labels)?.annotations().clone();
-    // 予約キー(作成世代)は CLI が足す。利用者の指定を受けると、文書が無いのに世代だけが記録され
-    // start が拒否される。
-    // イメージストア root の記録(`IMAGE_ROOT_ANNOTATION`)も同じ予約キー。偽装すると delete が別のストアを開く。
-    // 停止シグナルの記録(`STOP_SIGNAL_ANNOTATION`)も予約キー。検証済みの番号だけを記録に残す。
-    if annotations
-        .get(fandhe_container_supervisor::container_options::store::GENERATION_ANNOTATION)
-        .is_some()
-        || annotations
-            .get(super::image_refs::IMAGE_ROOT_ANNOTATION)
-            .is_some()
-        || annotations
-            .get(super::image_refs::STOP_SIGNAL_ANNOTATION)
-            .is_some()
-    {
+    reject_reserved_keys(&annotations)?;
+    Ok(annotations)
+}
+
+/// 利用者の label に、CLI が状態記録へ自分で書く予約キーがあれば `INVALID_ARGUMENT` で拒否する(SEC-1・SUP-9)。
+///
+/// - 作成世代: 文書が無いのに世代だけが記録され、start が拒否される
+/// - イメージストア root: 偽装すると delete が別のストアを開く
+/// - 停止のシグナル・猶予: 検証済みの値だけを記録に残す
+///
+/// `up` の事前検査も、全サービスの起動前に同じ判定で拒否するために使う。
+pub(super) fn reject_reserved_keys(labels: &Annotations) -> Result<(), TraitError> {
+    let reserved = [
+        fandhe_container_supervisor::container_options::store::GENERATION_ANNOTATION,
+        super::image_refs::IMAGE_ROOT_ANNOTATION,
+        super::image_refs::STOP_SIGNAL_ANNOTATION,
+        super::image_refs::STOP_TIMEOUT_ANNOTATION,
+    ];
+    if reserved.iter().any(|key| labels.get(key).is_some()) {
         return Err(TraitError::new(
             ErrorCode::InvalidArgument,
             "the label key is reserved",
         ));
     }
-    Ok(annotations)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -462,16 +467,21 @@ mod tests {
         assert_eq!(e.message(), "the label key is reserved");
     }
 
-    /// SUP-9・CLI-1: 停止シグナルの記録の予約キーも利用者の label として受けない。
+    /// SUP-9・CLI-1: 停止のシグナル・猶予の記録の予約キーも利用者の label として受けない。
     #[test]
-    fn sup9_create_options_rejects_reserved_stop_signal_label() {
-        let a = CreateOptionArgs {
-            labels: vec!["io.fandhe.container.stop-signal=9".into()],
-            ..args()
-        };
-        let e = labels_of(&a).expect_err("reserved");
-        assert_eq!(e.code(), ErrorCode::InvalidArgument);
-        assert_eq!(e.message(), "the label key is reserved");
+    fn sup9_create_options_rejects_reserved_stop_labels() {
+        for label in [
+            "io.fandhe.container.stop-signal=9",
+            "io.fandhe.container.stop-timeout=5",
+        ] {
+            let a = CreateOptionArgs {
+                labels: vec![label.into()],
+                ..args()
+            };
+            let e = labels_of(&a).expect_err("reserved");
+            assert_eq!(e.code(), ErrorCode::InvalidArgument, "{label}");
+            assert_eq!(e.message(), "the label key is reserved");
+        }
     }
 
     /// NET-9・SUP-12: pasta の記録があるときだけ network 系も文書へ載り、本文は記録のとおりになる。

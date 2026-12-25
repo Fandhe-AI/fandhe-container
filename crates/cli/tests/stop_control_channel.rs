@@ -594,6 +594,106 @@ fn sup9_err2_stop_rejects_a_broken_stop_signal_record() {
     assert_eq!(sup.recorded(), vec![15]);
 }
 
+/// SUP-9・CLI-1・OCI-1・#5889: 停止シグナルは `stop --signal` → `create --stop-signal` → イメージの `StopSignal` の順で決まる。
+#[test]
+fn sup9_cli1_5889_create_stop_signal_is_the_default_of_stop() {
+    let env = running_container_from(Tmp::new("csig"), "csig", 4260, &["--stop-signal", "INT"]);
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4260, 2);
+    assert_eq!(stop(&env), (0, String::new(), String::new()));
+    assert_eq!(sup.recorded(), vec![2]);
+
+    for (tag, pid, opts, want) in [
+        ("csigimg", 4261, &[][..], 10),
+        ("csigarg", 4262, &["--signal", "SIGQUIT"][..], 3),
+    ] {
+        let tmp = Tmp::new(tag);
+        let mut extra = image_args(&tmp, r#"{"StopSignal":"SIGINT"}"#);
+        extra.extend(["--stop-signal".into(), "10".into()]);
+        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let env = running_container_from(tmp, tag, pid, &extra);
+        let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, pid, want);
+        assert_eq!(stop_with(&env, opts), (0, String::new(), String::new()));
+        assert_eq!(sup.recorded(), vec![want], "{tag}");
+    }
+}
+
+/// SUP-9・CLI-1・#5889: 猶予は `stop --timeout` → `create --stop-timeout` の順で決まる。
+///
+/// 記録の猶予 0 では既定の 10 秒を待たずに SIGKILL へ移り、長い猶予の記録は `--timeout 0` が上書きする
+/// （上書きされなければ 24 時間近く待つ）。
+#[test]
+fn sup9_cli1_5889_create_stop_timeout_is_the_default_of_stop() {
+    let created = |tag: &str, pid, secs| {
+        running_container_from(Tmp::new(tag), tag, pid, &["--stop-timeout", secs])
+    };
+    let env = created("cgrace0", 4263, "0");
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4263, 9);
+    let started = Instant::now();
+    assert_eq!(stop(&env), (0, String::new(), String::new()));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(sup.recorded(), vec![15, 9]);
+
+    let env = created("cgracemax", 4264, "86280");
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4264, 9);
+    let got = stop_with(&env, &["--timeout", "0"]);
+    assert_eq!(got, (0, String::new(), String::new()));
+    assert_eq!(sup.recorded(), vec![15, 9]);
+}
+
+/// SUP-9・CLI-1・ERR-1・#5889: 不正なシグナル・範囲外の秒数・予約キーの label の create は 2 で終わり、記録を作らない。
+/// `--stop-signal` を付けても、イメージの不正な `StopSignal` は拒否する。
+#[test]
+fn sup9_cli1_err1_5889_create_rejects_invalid_stop_defaults_before_any_record() {
+    let tmp = Tmp::new("cbad");
+    let root = tmp.0.join("state");
+    let bundle = make_bundle(&tmp);
+    let invalid = |message| err_line("create", "INVALID_ARGUMENT", message);
+    for signal in ["SIGNOPE", "0", "65", ""] {
+        let got = create(&root, &bundle, "bad", &["--stop-signal", signal]);
+        assert_eq!(got, (2, invalid("signal is invalid")), "{signal:?}");
+    }
+    for label in [
+        "io.fandhe.container.stop-signal=9",
+        "io.fandhe.container.stop-timeout=5",
+    ] {
+        let got = create(&root, &bundle, "bad", &["--label", label]);
+        assert_eq!(got, (2, invalid("the label key is reserved")), "{label}");
+    }
+    for secs in ["86281", "-1", "10s"] {
+        let (code, err) = create(&root, &bundle, "bad", &["--stop-timeout", secs]);
+        assert_eq!(code, 2, "{secs}");
+        assert!(err.contains(r#""code":"INVALID_ARGUMENT""#), "{err}");
+    }
+    assert!(!root.exists());
+
+    let mut extra = image_args(&tmp, r#"{"StopSignal":"SIGNOPE"}"#);
+    extra.extend(["--stop-signal".into(), "INT".into()]);
+    let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let got = create(&root, &bundle, "bad", &extra);
+    assert_eq!(got, (2, invalid("image stop signal is invalid")));
+    assert!(!root.join("bad").exists());
+}
+
+/// SUP-9・CLI-1・ERR-2・#5889: 猶予の記録が壊れていれば何も送らずに失敗し、`--timeout` を付ければ止められる。
+#[test]
+fn sup9_err2_5889_stop_rejects_a_broken_stop_timeout_record() {
+    let env = running_container_from(Tmp::new("crec"), "crec", 4265, &["--stop-timeout", "7"]);
+    let path = env.root.join(env.id.as_str()).join("state.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let key = r#""io.fandhe.container.stop-timeout":"#;
+    let broken = text.replace(&format!(r#"{key}"7""#), &format!(r#"{key}"86281""#));
+    assert_ne!(broken, text);
+    std::fs::write(&path, broken).unwrap();
+    let sup = FakeSupervisor::start_dying_on(&env.root, &env.id, 4265, 15);
+    let message = "the recorded stop timeout is invalid";
+    let want = err_line("stop", "FAILED_PRECONDITION", message);
+    assert_eq!(stop(&env), (5, String::new(), want));
+    assert_eq!(sup.recorded(), Vec::<u8>::new());
+    let got = stop_with(&env, &["--timeout", "30"]);
+    assert_eq!(got, (0, String::new(), String::new()));
+    assert_eq!(sup.recorded(), vec![15]);
+}
+
 /// MAC-4・SUP-9: `--guest-signal-only` の stop は意図つきでシグナルを 1 回だけ送り、動いたままでも成功（0・出力なし）で返る。
 #[test]
 fn mac4_sup9_guest_signal_only_stop_sends_once_without_waiting() {

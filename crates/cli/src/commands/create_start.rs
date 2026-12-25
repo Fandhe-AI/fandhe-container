@@ -23,7 +23,7 @@ use fandhe_container_core::oci_runtime::{
 };
 use fandhe_container_core::state_store::FileStateStore;
 use fandhe_container_core::traits::{
-    ContainerId, CreateRequest, StartRequest, StateRecord, StateStore, TraitError,
+    ContainerId, CreateRequest, Signal, StartRequest, StateRecord, StateStore, TraitError,
 };
 
 use super::CliExit;
@@ -32,8 +32,9 @@ use super::create_options;
 use super::image::{Stage, open_image_store_for_lifecycle, record_store_ops, trait_failure};
 use super::image_overlay;
 use super::image_refs::{
-    StoreImageRefs, attach_image_root, attach_image_stop_signal, classify_create_image,
-    legacy_scope, resolve_create_image, state_scope,
+    STOP_SIGNAL_ANNOTATION, STOP_TIMEOUT_ANNOTATION, StoreImageRefs, attach_image_root,
+    attach_image_stop_signal, classify_create_image, legacy_scope, resolve_create_image,
+    state_scope, with_annotation,
 };
 use super::image_unpack::StoreImageRootfsUnpacker;
 use super::ref_reconcile::reclaim_stale_ref_recorded;
@@ -178,7 +179,7 @@ pub(super) fn create_container_with_image_reclaiming(
 ) -> Result<StateRecord, OciRuntimeError> {
     // create 時のイメージストア root を状態記録へ残す。`--image-root` を省いた delete が、この記録から参照を解除する
     // （OCI-7・CLI-1）。状態を作る前に付けるので、状態の作成と同時に原子的に永続化される。
-    // イメージの `StopSignal` も同じく残し、`--signal` を省いた stop が使う（SUP-9・OCI-1）。
+    // イメージの `StopSignal` も、`--stop-signal` が無ければ同じく残す（SUP-9・OCI-1）。
     let started = Instant::now();
     let recorded = attach_image_root(req, &image.store)
         .and_then(|r| attach_image_stop_signal(&r, &image.store, &image.manifest));
@@ -249,11 +250,22 @@ fn build_create(
 }
 
 /// ID の文字種と bundle の絶対パスを core の型で検証する（相対パスの解決・canonicalize はしない。SEC-1）。
+///
+/// `--stop-signal`・`--stop-timeout` は検証して予約キーに記録し、stop の既定にする（SUP-9・CLI-1）。不正なシグナルは
+/// `INVALID_ARGUMENT` で、状態ルートを開く前に終わる。
 pub(super) fn build_create_request(args: &CreateArgs) -> Result<CreateRequest, TraitError> {
     let id = ContainerId::new(args.id.as_str())?;
     // `--label` は検証して状態記録の annotations へ直接書く(supervisor を通らない)。
     let annotations = create_options::labels_of(&args.options)?;
-    Ok(CreateRequest::new(id, args.bundle.clone())?.with_annotations(annotations))
+    let mut req = CreateRequest::new(id, args.bundle.clone())?.with_annotations(annotations);
+    if let Some(text) = &args.options.stop_signal {
+        let signal = Signal::parse_notation(text)?.as_u8().to_string();
+        req = with_annotation(&req, STOP_SIGNAL_ANNOTATION, &signal)?;
+    }
+    if let Some(grace) = args.options.stop_timeout {
+        req = with_annotation(&req, STOP_TIMEOUT_ANNOTATION, &grace.as_secs().to_string())?;
+    }
+    Ok(req)
 }
 
 pub(super) fn build_start_request(args: &StartArgs) -> Result<StartRequest, TraitError> {

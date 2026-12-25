@@ -43,14 +43,14 @@ use fandhe_container_core::traits::{CgroupPlacement, CgroupScope, StateRevision}
 use fandhe_container_core::traits::{ContainerStatus, UpdateStateRequest};
 
 use super::CliExit;
-use super::args::{DeleteArgs, GlobalArgs, KillArgs, StopArgs};
+use super::args::{DeleteArgs, GlobalArgs, KillArgs, StopArgs, parse_stop_timeout};
 use super::create_start::{
     OP_LOG_ENV, export_ops, production_runtime, record_pre_core_failure, require_local_backend,
 };
 use super::image::{open_image_store_for_lifecycle, record_store_ops};
 use super::image_refs::{
-    IMAGE_ROOT_ANNOTATION, STOP_SIGNAL_ANNOTATION, StoreImageRefs, fail, legacy_scope, ref_key,
-    state_scope,
+    IMAGE_ROOT_ANNOTATION, STOP_SIGNAL_ANNOTATION, STOP_TIMEOUT_ANNOTATION, StoreImageRefs, fail,
+    legacy_scope, ref_key, state_scope,
 };
 use super::kill_signal::parse_kill_signal;
 use fandhe_container_oci::image_management::{ContainerRefId, ContainerRefRelease, ImageStore};
@@ -80,7 +80,7 @@ use fandhe_container_supervisor::supervisor_log::{
 const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// ID・シグナル・猶予を core の型で検証し、stop の要求を作る（既定は `SIGTERM`・[`DEFAULT_STOP_GRACE`]）。
-/// 記録のシグナルは [`run_stop`] が状態ルートを開いた後に [`with_recorded_signal`] で当てる。
+/// create の記録は [`run_stop`] が状態ルートを開いた後に [`with_recorded_defaults`] で当てる。
 ///
 /// `--signal <名前|番号>`（Docker の表記）は core の `Signal::parse_notation`（CRI と共有する語彙）で解釈し、
 /// 不正値・範囲外は `INVALID_ARGUMENT`（CLI-1・ERR-1。固定文言・値を含めない）。状態ルートを開く前に終わるので、
@@ -94,29 +94,36 @@ pub(super) fn build_stop_request(args: &StopArgs) -> Result<StopRequest, TraitEr
     Ok(StopRequest::new(ContainerId::new(args.id.as_str())?, grace)?.with_signal(signal))
 }
 
-/// `--signal` が無ければ、create の記録（[`STOP_SIGNAL_ANNOTATION`]）のシグナルに差し替える（SUP-9・CLI-1・OCI-1）。
+/// 省いた `--signal`・`--timeout` を、create の記録（[`STOP_SIGNAL_ANNOTATION`]・[`STOP_TIMEOUT_ANNOTATION`]）で
+/// 差し替える（SUP-9・CLI-1・OCI-1）。
 ///
-/// - 優先順位: `--signal` → create の記録 → `SIGTERM`（記録が無い）
-/// - エラー: 記録を解釈できなければ `FAILED_PRECONDITION`。何も送らない（`--signal` を付ければ止められる）
-fn with_recorded_signal(
+/// - 優先順位: 引数 → create の記録 → [`build_stop_request`] の既定（記録が無い）
+/// - エラー: 使う記録を解釈できなければ `FAILED_PRECONDITION`。何も送らない（その引数を付ければ止められる）
+fn with_recorded_defaults(
     store: &dyn StateStore,
     args: &StopArgs,
     req: StopRequest,
 ) -> Result<StopRequest, TraitError> {
-    if args.signal.is_some() {
+    if args.signal.is_some() && args.timeout.is_some() {
         return Ok(req);
     }
     let record = store.get(&GetStateRequest::new(req.id().clone()))?;
-    let Some(recorded) = record.annotations().get(STOP_SIGNAL_ANNOTATION) else {
-        return Ok(req);
-    };
-    let signal = Signal::parse_notation(recorded).map_err(|_| {
-        TraitError::new(
-            ErrorCode::FailedPrecondition,
-            "the recorded stop signal is invalid",
-        )
-    })?;
-    Ok(req.with_signal(signal))
+    let broken = |message| TraitError::new(ErrorCode::FailedPrecondition, message);
+    let mut signal = req.signal();
+    if args.signal.is_none()
+        && let Some(text) = record.annotations().get(STOP_SIGNAL_ANNOTATION)
+    {
+        signal = Signal::parse_notation(text)
+            .map_err(|_| broken("the recorded stop signal is invalid"))?;
+    }
+    let mut grace = req.grace();
+    if args.timeout.is_none()
+        && let Some(text) = record.annotations().get(STOP_TIMEOUT_ANNOTATION)
+    {
+        grace = parse_stop_timeout(text)
+            .ok_or_else(|| broken("the recorded stop timeout is invalid"))?;
+    }
+    Ok(StopRequest::new(req.id().clone(), grace)?.with_signal(signal))
 }
 
 /// ID とシグナルを検証し、`kill` の要求を作る（`<signal>` 省略は `SIGTERM`。CLI-1）。
@@ -320,7 +327,7 @@ pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
         canceller: canceller.as_ref(),
     };
     let signal_only = global.guest_signal_only;
-    let result = with_recorded_signal(store, args, req)
+    let result = with_recorded_defaults(store, args, req)
         .and_then(|req| stop_or_cancel_restart(store, &rt.recorder, &channels, &req, signal_only));
     record_stop(&rt.recorder, result.is_ok(), started);
     export_ops(&rt.recorder, std::env::var_os(OP_LOG_ENV).as_deref());

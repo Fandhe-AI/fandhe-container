@@ -92,6 +92,10 @@ pub(super) struct CreateOptionArgs {
     pub(super) read_only: bool,
     /// `--init`(値を取らないフラグ。1 回まで。PID 1 を自前の最小 init にする。SUP-8・CLI-1)。
     pub(super) init: bool,
+    /// `--stop-signal <名前|番号>`(1 回まで。未検証。`stop --signal` を省いたときの既定になる。SUP-9・CLI-1)。
+    pub(super) stop_signal: Option<String>,
+    /// `--stop-timeout <秒>`(1 回まで。0〜[`STOP_MAX_TIMEOUT_SECS`]。`stop --timeout` を省いたときの既定になる。SUP-9・CLI-1)。
+    pub(super) stop_timeout: Option<Duration>,
     /// `--network`・`--add-host`・`--dns`(未検証の文字列。意味検証は `create_network`。NET-12・CLI-1・#1871)。
     pub(super) network: CreateNetworkArgs,
 }
@@ -148,17 +152,26 @@ pub(super) struct StartArgs {
 pub(super) struct StopArgs {
     pub(super) id: String,
     /// `--signal <名前|番号>` の生の値(未検証。Docker 表記の解釈は `stop_delete` が core の `Signal::parse_notation` に
-    /// 委ねる。未指定は create が記録したイメージの `StopSignal`、無ければ SIGTERM。CLI-1・ERR-1・#2775)。
+    /// 委ねる。未指定は create の記録（`--stop-signal` かイメージの `StopSignal`）、無ければ SIGTERM。CLI-1・ERR-1・#2775)。
     pub(super) signal: Option<String>,
-    /// `--timeout <秒>`（SIGKILL へ移るまでの猶予。0〜[`STOP_MAX_TIMEOUT_SECS`]。未指定の既定は `stop_delete` が持つ。SUP-9）。
+    /// `--timeout <秒>`（SIGKILL へ移るまでの猶予。0〜[`STOP_MAX_TIMEOUT_SECS`]。未指定は create の
+    /// `--stop-timeout` の記録、無ければ `stop_delete` の既定。SUP-9）。
     pub(super) timeout: Option<Duration>,
 }
 
-/// `stop --timeout` の上限（24 時間 − 2 分 = 86280 秒。REPAIR-5・WIN-1）。
+/// `stop --timeout`・`create --stop-timeout` の上限（24 時間 − 2 分 = 86280 秒。REPAIR-5・WIN-1）。
 ///
 /// Windows の中継は 24 時間で切れるので、猶予の後の SIGKILL と停止の確認に要る 2 分を残す（plugin-windows の
 /// `relay_deadline` が足す分と同じ）。どの OS でも同じ値にする。
 pub(super) const STOP_MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60 - 120;
+
+/// 停止の猶予の秒数（10 進の整数。0〜[`STOP_MAX_TIMEOUT_SECS`]）を読む。範囲外・数でない値は `None`（SUP-9・REPAIR-5）。
+///
+/// 引数（`stop`・`create`）と状態記録の値を、同じ判定で受けるために共有する。
+pub(super) fn parse_stop_timeout(text: &str) -> Option<Duration> {
+    let secs = text.parse::<u64>().ok()?;
+    (secs <= STOP_MAX_TIMEOUT_SECS).then(|| Duration::from_secs(secs))
+}
 
 /// `kill` の引数（CLI-1・#1902）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -475,6 +488,22 @@ pub(super) fn parse_create(args: Vec<OsString>) -> Result<CreateArgs, UsageError
                 return Err(UsageError);
             }
             options.init = true;
+        } else if a == "--stop-signal" {
+            let value = it.next().ok_or(UsageError)?;
+            let value = value.into_string().map_err(|_| UsageError)?;
+            if options.stop_signal.replace(value).is_some() {
+                return Err(UsageError);
+            }
+        } else if a == "--stop-timeout" {
+            let value = it.next().ok_or(UsageError)?;
+            let grace = value.to_str().and_then(parse_stop_timeout);
+            if options
+                .stop_timeout
+                .replace(grace.ok_or(UsageError)?)
+                .is_some()
+            {
+                return Err(UsageError);
+            }
         } else if a == "--bundle" {
             let value = it.next().ok_or(UsageError)?;
             if bundle.is_some() {
@@ -700,11 +729,8 @@ pub(super) fn parse_stop(args: Vec<OsString>) -> Result<StopArgs, UsageError> {
             break;
         } else if a == "--timeout" {
             let value = it.next().ok_or(UsageError)?;
-            let secs = value.to_str().and_then(|v| v.parse::<u64>().ok());
-            let secs = secs
-                .filter(|s| *s <= STOP_MAX_TIMEOUT_SECS)
-                .ok_or(UsageError)?;
-            if timeout.replace(Duration::from_secs(secs)).is_some() {
+            let grace = value.to_str().and_then(parse_stop_timeout);
+            if timeout.replace(grace.ok_or(UsageError)?).is_some() {
                 return Err(UsageError);
             }
         } else if a == "--signal" {
@@ -1698,6 +1724,8 @@ mod tests {
                 cap_add: Vec::new(),
                 read_only: false,
                 init: false,
+                stop_signal: None,
+                stop_timeout: None,
                 network: CreateNetworkArgs::default(),
             }
         );
@@ -2005,6 +2033,36 @@ mod tests {
         );
         for a in [v(&[]), v(&["a", "b"]), v(&["--force", "a"]), v(&["-a"])] {
             assert_eq!(parse_stop(a), Err(UsageError));
+        }
+    }
+
+    /// CLI-1・SUP-9: `create --stop-signal`・`--stop-timeout` は各 1 回だけ受ける。秒数の範囲は `stop --timeout` と同じ。
+    #[test]
+    fn cli1_sup9_parse_create_stop_defaults() {
+        let parse = |a: &[&str]| {
+            let args = [&["--bundle", "/b"], a, &["c1"]].concat();
+            parse_create(v(&args)).map(|a| (a.options.stop_signal, a.options.stop_timeout))
+        };
+        assert_eq!(parse(&[]), Ok((None, None)));
+        for (text, want) in [("0", 0), ("86280", 86_280)] {
+            assert_eq!(
+                parse(&["--stop-signal", "SIGINT", "--stop-timeout", text]),
+                Ok((Some("SIGINT".into()), Some(Duration::from_secs(want))))
+            );
+        }
+        for a in [
+            &["--stop-timeout", "86281"][..],
+            &["--stop-timeout", "-1"],
+            &["--stop-timeout", "10s"],
+            &["--stop-timeout", ""],
+            &["--stop-timeout", "1", "--stop-timeout", "1"],
+            &["--stop-signal", "2", "--stop-signal", "2"],
+        ] {
+            assert_eq!(parse(a), Err(UsageError), "{a:?}");
+        }
+        for name in ["--stop-signal", "--stop-timeout"] {
+            let missing = v(&["--bundle", "/b", "c1", name]);
+            assert_eq!(parse_create(missing), Err(UsageError), "{name}");
         }
     }
 

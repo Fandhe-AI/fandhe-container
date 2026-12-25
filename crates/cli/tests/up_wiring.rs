@@ -578,6 +578,25 @@ fn stack8_5766_undefined_dependency_is_named_and_sanitized() {
     }
 }
 
+/// STACK-8・SUP-9・SEC-1・#5889: 後のサービスの label が予約キーなら、先のサービスを 1 つも作らずに拒否する。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sup9_5889_reserved_label_is_rejected_before_any_service_is_created() {
+    let d = Dirs::new("reserved-label");
+    let image = seed(&d);
+    for key in ["stop-signal", "stop-timeout"] {
+        let toml = d.write_toml(&format!(
+            "{}{}[services.web.labels]\n\"io.fandhe.container.{key}\" = \"9\"\n",
+            service_toml(&image, "db", &[]),
+            service_toml(&image, "web", &[("db", "started")]),
+        ));
+        let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+        let want = code_line("INVALID_ARGUMENT", "the label key is reserved");
+        assert_eq!((code, stdout.as_str(), stderr), (2, "", want), "{key}");
+        d.assert_no_side_effects();
+    }
+}
+
 /// STACK-8・STACK-2・ERR-1・#5766: 循環の経路（先頭 8 件まで）と、未対応の `completed` の依存先を実バイナリの message で示す。
 #[cfg(target_os = "linux")]
 #[test]

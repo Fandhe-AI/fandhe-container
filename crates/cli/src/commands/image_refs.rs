@@ -209,7 +209,7 @@ pub(super) fn attach_image_stop_signal(
         .map_err(|_| TraitError::new(ErrorCode::Internal, "image digest is invalid"))?;
     let config = store
         .image_process_config(&digest)
-        .map_err(|e| trait_failure(&e, Stage::Refs))?;
+        .map_err(|e| trait_failure(&e, Stage::Config))?;
     if config.stop_signal().is_empty() {
         return Ok(req.clone());
     }
@@ -836,6 +836,34 @@ pub(super) mod tests {
         std::fs::write(tmp.path().join("blobs/sha256").join(hex), "{}").expect("tamper");
         let e = attach("m-tampered", config).expect_err("must fail");
         assert_eq!(e.code(), ErrorCode::Internal);
+    }
+
+    /// OCI-1・ERR-1・SUP-9: config の上限超えは、コンテナ参照の上限ではなく config の上限の固定文言で拒否する。
+    #[cfg(unix)]
+    #[test]
+    fn oci1_err1_attach_image_stop_signal_reports_the_config_limit() {
+        let tmp = Tmp::new("attach-signal-limit");
+        let store = ImageStore::open(tmp.path()).expect("open");
+        let over = fandhe_container_oci::config::MAX_CONFIG_BYTES as usize + 1;
+        let config = put_config_blob(tmp.path(), &" ".repeat(over));
+        store
+            .lock()
+            .expect("lock")
+            .register_manifest(
+                Digest::parse(MANIFEST).expect("digest"),
+                fandhe_container_oci::image_management::ManifestComposition::new(config, vec![])
+                    .expect("comp"),
+            )
+            .expect("register");
+        let req = CreateRequest::new(
+            ContainerId::new("c1").expect("id"),
+            std::env::temp_dir().join("bundle"),
+        )
+        .expect("req");
+        let manifest = ImageManifestDigest::new(MANIFEST).expect("digest");
+        let e = attach_image_stop_signal(&req, &store, &manifest).expect_err("must fail");
+        assert_eq!(e.code(), ErrorCode::ResourceExhausted);
+        assert_eq!(e.message(), "image config limit exceeded");
     }
 
     /// OCI-7: root の記録を足すと annotations の合計上限を超える場合は `INVALID_ARGUMENT` で、状態を作る前に失敗する。

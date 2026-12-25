@@ -13,7 +13,8 @@ use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
     AccessMode, ContainerId, GuestPath, TraitError, VolumeAttachRequest, VolumeCreateRequest,
-    VolumeDetachRequest, VolumeInspectRequest, VolumeName, VolumeProvider, VolumeSource,
+    VolumeDetachRequest, VolumeInspectRequest, VolumeName, VolumeProvider, VolumeRemoveRequest,
+    VolumeSource,
 };
 use fandhe_container_core::volume_store::{FileVolumeStore, VOLUME_OP_NAMES, VolumeRoot};
 
@@ -86,12 +87,22 @@ fn cri7_sec5_4950_created_volume_is_visible_to_another_store() {
         "ALREADY_EXISTS",
         "destination is already attached",
     );
+    assert_err(
+        open().remove(&VolumeRemoveRequest::new(name("db"))),
+        "FAILED_PRECONDITION",
+        "volume is still attached",
+    );
     let detach = VolumeDetachRequest::new(id.clone(), to);
     other.detach(&detach).expect("detach");
     assert_err(other.detach(&detach), "NOT_FOUND", "attachment not found");
     other.attach(&request).expect("attach again");
     open().detach_container(&id).expect("detach all");
     assert_err(other.detach(&detach), "NOT_FOUND", "attachment not found");
+    fs::write(data.join("f"), b"x").expect("write");
+    other
+        .remove(&VolumeRemoveRequest::new(name("db")))
+        .expect("remove");
+    assert!(!base.join("volumes/db").exists());
 
     let counts: Vec<_> = VOLUME_OP_NAMES
         .iter()
@@ -105,12 +116,14 @@ fn cri7_sec5_4950_created_volume_is_visible_to_another_store() {
     assert_eq!(
         counts,
         [
-            ("volume_root_prepare", 4, 0),
+            ("volume_root_prepare", 5, 0),
             ("volume_create", 1, 1),
             ("volume_inspect", 1, 1),
             ("volume_attach", 2, 1),
             ("volume_detach", 1, 2),
             ("volume_detach_container", 1, 0),
+            ("volume_remove", 1, 1),
+            ("volume_trash_sweep", 0, 0),
         ]
     );
 }

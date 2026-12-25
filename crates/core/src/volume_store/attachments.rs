@@ -3,7 +3,7 @@
 //! - ファイル名は `<状態ルートとコンテナ ID のハッシュ>-<マウント先のハッシュ>`。コンテナ ID は状態ルートごとに分かれるので、
 //!   状態ルートを鍵に含めないと、別の状態ルートにある同名のコンテナの記録を取り違える
 //! - 判定（使用中・二重 attach・detach の対象）は置き場所とファイル名だけで行い、中身は読まない。壊れた記録・
-//!   版の分からない記録・未知のファイルも「使用中」に数える（消す側に倒さない。判定は `remove` の実装で使う）
+//!   版の分からない記録・未知のファイルも「使用中」に数える（消す側に倒さない）
 //! - 中身は人が調べるための JSON。パスや削除の対象をここから決めてはならない
 
 use std::ffi::OsStr;
@@ -118,6 +118,11 @@ pub(super) fn find(root: &Path, name: &str) -> Result<Option<PathBuf>, TraitErro
         }
     }
     Ok(None)
+}
+
+/// 記録が 1 つでもあるか。置き場が無い・読めない場合も「ある」と答える。
+pub(super) fn in_use(dir: &Path) -> bool {
+    !is_real_dir(dir) || fs::read_dir(dir).map_or(true, |mut entries| entries.next().is_some())
 }
 
 /// `dir` の記録のうち、名前が `prefix` で始まるものを消して永続化する。

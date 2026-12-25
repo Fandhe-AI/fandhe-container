@@ -268,7 +268,7 @@ pub(super) struct CreatedRootfs {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub(super) enum RecordedRootfsRemoval {
+pub(crate) enum RecordedRootfsRemoval {
     /// 記録の実体を消した。
     Removed,
     /// 既に無かった（どの段でも `ENOENT`）。冪等な再実行として成功扱いにする。
@@ -735,15 +735,17 @@ pub(super) fn remove_recorded_rootfs_until(
     imp::remove_recorded(bundle, rec, privilege, deadline)
 }
 
-/// bundle 相対の木（overlay の upper・work）を消す（OCI-2・SEC-1・#5395）。
+/// bundle 相対の木（overlay の upper・work）を消す（OCI-2・SEC-1・#5395）。`volume_store` も、管理ルートを `bundle` として使う
+/// （エラーの文言は image rootfs の語なので、呼び出し側で言い換える）。
 ///
-/// - 前提: `bundle` はロック済みの bundle の実体の fd。`rel` は Normal 要素だけ（`RootfsOverlayRecord` の規則）
+/// - 前提: `bundle` はロック済みの bundle の実体の fd（`volume_store` はルートでなく、消す木の `flock` を持つ）。
+///   `rel` は Normal 要素だけ（`RootfsOverlayRecord` の規則）
 /// - 中間の要素は辿らず（symlink・ディレクトリでないものは拒否）、末尾はその場で開いた実体が `expected`
 ///   （作成時の (dev, ino)）のときだけ消す。違えば何も消さず `FailedPrecondition`
 /// - 木の消し方は記録の rootfs と同じ（マウントを跨がず、末尾がマウントポイントなら拒否。`work/work` の mode 0 も補って消す）
 /// - 戻り値: 末尾か中間が無ければ `NotPresent`
 #[cfg(target_os = "linux")]
-pub(super) fn remove_bundle_relative_tree_until(
+pub(crate) fn remove_bundle_relative_tree_until(
     bundle: std::os::fd::BorrowedFd<'_>,
     rel: &Path,
     expected: (u64, u64),

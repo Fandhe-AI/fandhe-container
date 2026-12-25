@@ -1055,7 +1055,7 @@ pub(crate) mod tests {
     ///
     /// ここに置く関数は `&dyn VolumeProvider` を受け取り、実装の型を問わず同じ契約
     /// （create/attach/detach/remove の状態遷移）を検証する。`StubVolumeProvider` と
-    /// `volume_store::FileVolumeStore`（`volume_store/tests.rs`。remove の分は未実装）が通る。
+    /// `volume_store::FileVolumeStore`（`volume_store/tests.rs`）が通る。
     pub(crate) mod contract {
         use super::*;
 

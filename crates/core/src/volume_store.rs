@@ -3,26 +3,30 @@
 //! 配置（管理用の名前は `@` で始める。`VolumeName` の文字集合に `@` は無い）:
 //!
 //! - `<ルート>/`（0700）: 既定は `$XDG_DATA_HOME/fandhe-container/volumes`、無ければ `~/.local/share` の下
-//! - `<ルート>/@lock`: ストア全体で 1 本の排他ロック。`<ルート>/@new`: 作成の途中（公開は rename）
+//! - `<ルート>/@lock`: ストア全体で 1 本の排他ロック。`<ルート>/@new`: 作成の途中（公開は rename）。
+//!   `<ルート>/@trash-<番号>`: 削除の途中（名前から外した後。消している間はそのディレクトリの `flock` を持つ）
 //! - `<ルート>/<名前>/`（0700）: `_data/`（0755。コンテナへ見せる実体）と `_attachments/`（0700。attach の記録）
 //!
 //! - 信頼境界: コンテナへ渡すのは `_data/` だけ。その所有者・モードはコンテナが変えうるので種別しか検査しない。
-//!   ルートとその祖先は開くときに、`<名前>/` は attach・inspect・`data_path` のたびに `trusted_dir` の検査
+//!   ルートとその祖先は開くときに、`<名前>/` は attach・remove・inspect・`data_path` のたびに `trusted_dir` の検査
 //!   （状態ルートと同じ水準）を通す。detach は 0700 のルートの下の記録の名前だけを見る
-//! - 実装状況（REPAIR-3）: `up` からは未接続（#4950）。`remove` とホストのパスの attach（`VolumeSource::Bind`）は `Unimplemented`
-//! - 制約: 期限があるのはロックの待ちだけで、ファイル操作自体は止められない（呼び出し側が期限を付ける。REPAIR-5）。
+//! - 実装状況（REPAIR-3）: `up` からは未接続（#4950）。ホストのパスの attach（`VolumeSource::Bind`）は `Unimplemented`
+//! - 制約: 期限があるのはロックの待ちと中身の削除で、ほかのファイル操作は止められない（呼び出し側が期限を付ける。REPAIR-5）。
 //!   容量の上限は無い。大文字小文字を区別しない FS では、表記だけ違う名前を同時に持てない（作成は `AlreadyExists`、
-//!   ほかの操作は `NotFound`。別の名前の実体は返さない。IO-5）
+//!   ほかの操作は `NotFound`。別の名前の実体は返さない。IO-5）。
+//!   深さ 256 を超える木は `remove` が消し切れず `@trash-<番号>` に残る（浅くすれば次の `remove` が消す）
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, fchown};
+use std::os::fd::AsFd as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, fchown};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::flock_release::ExplicitUnlockFile;
 use crate::observability::{OpName, OpRecorder};
+use crate::oci_runtime::{ImageRootfsPrivilege, remove_bundle_relative_tree_until};
 use crate::plugin_discovery::{PluginDirKind, default_search_dirs};
 use crate::state_store::{lock_file_until, open_nowait, sync_dir};
 use crate::traits::{
@@ -38,8 +42,12 @@ mod attachments;
 /// ストアのロックを待つ上限時間（REPAIR-5）。
 pub const VOLUME_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 1 回の `remove` で中身の削除に使う上限時間（REPAIR-5）。残りは次の `remove`（どの名前でもよい）が続きから消す。
+pub const VOLUME_REMOVE_TIMEOUT: Duration = Duration::from_secs(120);
+
 const LOCK_FILE: &str = "@lock";
 const STAGING_DIR: &str = "@new";
+const TRASH_PREFIX: &str = "@trash-";
 const DATA_DIR: &str = "_data";
 const ATTACHMENTS_DIR: &str = "_attachments";
 
@@ -58,8 +66,11 @@ const INSPECT_OP: &str = "volume_inspect";
 const ATTACH_OP: &str = "volume_attach";
 const DETACH_OP: &str = "volume_detach";
 const DETACH_CONTAINER_OP: &str = "volume_detach_container";
+const REMOVE_OP: &str = "volume_remove";
+const SWEEP_OP: &str = "volume_trash_sweep";
 
-/// この層が [`OpRecorder`] に記録する操作名の全部（REPAIR-4）。呼び出し 1 回ごとに結果と所要時間を記録する。
+/// この層が [`OpRecorder`] に記録する操作名の全部（REPAIR-4）。呼び出し 1 回ごとに結果と所要時間を記録する
+/// （`volume_trash_sweep` は、消し残し 1 つごと）。
 pub const VOLUME_OP_NAMES: &[&str] = &[
     PREPARE_OP,
     CREATE_OP,
@@ -67,6 +78,8 @@ pub const VOLUME_OP_NAMES: &[&str] = &[
     ATTACH_OP,
     DETACH_OP,
     DETACH_CONTAINER_OP,
+    REMOVE_OP,
+    SWEEP_OP,
 ];
 
 /// `f` の結果と所要時間を記録する。記録の失敗（種類数の上限など）は結果を変えない。
@@ -169,6 +182,8 @@ pub struct FileVolumeStore {
     recorder: Arc<OpRecorder>,
     /// attach の記録の鍵にする状態ルート（コンテナ ID が一意な範囲）。
     state_root: PathBuf,
+    /// ボリュームの中身を消す権限。
+    privilege: ImageRootfsPrivilege,
 }
 
 impl FileVolumeStore {
@@ -190,7 +205,16 @@ impl FileVolumeStore {
             root: root.prepare(&recorder)?,
             recorder,
             state_root: state_root.to_path_buf(),
+            privilege: ImageRootfsPrivilege::HostEffectiveIds,
         })
+    }
+
+    /// 中身を消す権限を指定する。コンテナの root 以外が書いた（subuid 所有の）中身を消すには `SubordinateIds` が要り、
+    /// その場合の `remove` は単一スレッドのプロセスから呼ぶ（userns の子を fork するため。違えば何も変えずに
+    /// `FailedPrecondition`）。
+    pub fn with_removal_privilege(mut self, privilege: ImageRootfsPrivilege) -> Self {
+        self.privilege = privilege;
+        self
     }
 
     /// コンテナへ bind する実体（`_data/`）のパス。無いボリュームは `NotFound`。
@@ -214,8 +238,19 @@ impl FileVolumeStore {
         })
     }
 
-    /// `<名前>/` を開くたびに検査し、そのパスを返す。
+    /// `<名前>/` を検査し、そのパスを返す。中の `_data/` があることも確かめる。
     fn volume_dir(&self, name: &VolumeName) -> Result<PathBuf, TraitError> {
+        let dir = self.entry_dir(name)?;
+        if !fs::symlink_metadata(dir.join(DATA_DIR)).is_ok_and(|m| m.is_dir()) {
+            return Err(internal(
+                "volume data directory is missing or not a directory",
+            ));
+        }
+        Ok(dir)
+    }
+
+    /// `<名前>/` を開くたびに検査し、そのパスを返す（中身は見ない）。
+    fn entry_dir(&self, name: &VolumeName) -> Result<PathBuf, TraitError> {
         let dir = self.root.join(name.as_str());
         match fs::symlink_metadata(&dir) {
             Ok(m) if m.is_dir() => VOLUME_DIRS.verify_dir(&m, &dir)?,
@@ -232,11 +267,6 @@ impl FileVolumeStore {
         }
         if !is_listed(&self.root, name.as_str())? {
             return Err(err(ErrorCode::NotFound, "volume not found"));
-        }
-        if !fs::symlink_metadata(dir.join(DATA_DIR)).is_ok_and(|m| m.is_dir()) {
-            return Err(internal(
-                "volume data directory is missing or not a directory",
-            ));
         }
         Ok(dir)
     }
@@ -300,6 +330,113 @@ impl FileVolumeStore {
         sync(&staging.join(ATTACHMENTS_DIR))?;
         sync(&staging)?;
         Ok(staging)
+    }
+
+    /// `dir` を `@trash-<番号>` へ移して名前から外す。前提: ストアのロックを保持している。
+    fn move_to_trash(&self, dir: &Path) -> Result<Trash, TraitError> {
+        // 名前を外す前に `flock` を取る。ほかの `remove` が、消している途中のものを残骸と見分ける。
+        let trash = Trash::lock(dir)?
+            .ok_or_else(|| internal("volume directory is locked by another process"))?;
+        let mut number = 0u64;
+        let path = loop {
+            let path = self.root.join(format!("{TRASH_PREFIX}{number}"));
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => break path,
+                Err(_) => return Err(internal("failed to inspect the volume trash")),
+                Ok(_) => number += 1,
+            }
+        };
+        fs::rename(dir, &path).map_err(|_| internal("failed to unlink the volume"))?;
+        sync(&self.root)?;
+        Ok(Trash { path, ..trash })
+    }
+
+    /// 使用中でない（か force の）ボリュームを名前から外す。
+    fn unlink(&self, req: &VolumeRemoveRequest) -> Result<Trash, TraitError> {
+        let _lock = self.lock()?;
+        let dir = self.entry_dir(req.name())?;
+        if !req.force() && attachments::in_use(&dir.join(ATTACHMENTS_DIR)) {
+            return Err(err(
+                ErrorCode::FailedPrecondition,
+                "volume is still attached",
+            ));
+        }
+        self.move_to_trash(&dir)
+    }
+
+    /// 名前から外した木を消す。マウントを跨がず、固定した実体と違うものには触れない。
+    fn delete_trash(&self, trash: &Trash, deadline: Instant) -> Result<(), TraitError> {
+        let root = open_nowait(&self.root, OpenOptions::new().read(true))
+            .map_err(|_| internal("failed to open the volume root"))?;
+        let name = trash
+            .path
+            .file_name()
+            .ok_or_else(|| internal("volume trash has no name"))?;
+        remove_bundle_relative_tree_until(
+            root.as_fd(),
+            Path::new(name),
+            trash.identity,
+            &self.privilege,
+            Some(deadline),
+        )
+        .map_err(|e| match e.code() {
+            ErrorCode::Timeout => err(
+                ErrorCode::Timeout,
+                "volume was removed but deleting its data timed out",
+            ),
+            _ => internal("volume was removed but its data could not be deleted"),
+        })?;
+        sync(&self.root)
+    }
+
+    /// これまでの `remove` が消し残した木を片付ける。消せないものは残し、失敗は記録だけに出す。
+    fn sweep_trash(&self, deadline: Instant) {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(TRASH_PREFIX.as_bytes())
+            {
+                continue;
+            }
+            if let Ok(Some(trash)) = Trash::lock(&entry.path()) {
+                let _ = record(&self.recorder, SWEEP_OP, || {
+                    self.delete_trash(&trash, deadline)
+                });
+            }
+        }
+    }
+}
+
+/// 削除の途中の木。値がある間は、そのディレクトリの `flock` を持つ。
+struct Trash {
+    path: PathBuf,
+    /// 固定した実体の (dev, ino)。
+    identity: (u64, u64),
+    _lock: ExplicitUnlockFile,
+}
+
+impl Trash {
+    /// `path` のディレクトリを開いて `flock` を待たずに取る。ほかが持っていれば `None`。
+    fn lock(path: &Path) -> Result<Option<Self>, TraitError> {
+        let failed = || internal("failed to open the volume directory");
+        let file = open_nowait(path, OpenOptions::new().read(true)).map_err(|_| failed())?;
+        let meta = file.metadata().map_err(|_| failed())?;
+        if !meta.is_dir() {
+            return Err(failed());
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self {
+                path: path.to_path_buf(),
+                identity: (meta.dev(), meta.ino()),
+                _lock: ExplicitUnlockFile::new(file),
+            })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(_)) => Err(internal("failed to lock the volume directory")),
+        }
     }
 }
 
@@ -392,11 +529,26 @@ impl VolumeProvider for FileVolumeStore {
         })
     }
 
-    fn remove(&self, _req: &VolumeRemoveRequest) -> Result<VolumeRemoveResponse, TraitError> {
-        Err(err(
-            ErrorCode::Unimplemented,
-            "volume remove is not implemented",
-        ))
+    /// 名前から外した（rename の）後に中身を消し切れないと `Timeout` か `Internal` だが、ボリュームはもう無い
+    /// （再試行は `NotFound`）。消し残しは、再試行を含む次の `remove` が、結果によらず片付ける。
+    fn remove(&self, req: &VolumeRemoveRequest) -> Result<VolumeRemoveResponse, TraitError> {
+        record(&self.recorder, REMOVE_OP, || {
+            // 名前を外した後では戻せないので、fork できない呼び出しは先に断る。
+            if matches!(self.privilege, ImageRootfsPrivilege::SubordinateIds(_))
+                && !crate::sys::self_is_single_threaded()
+            {
+                return Err(err(
+                    ErrorCode::FailedPrecondition,
+                    "removing a volume with subordinate ids requires a single-threaded process",
+                ));
+            }
+            // 中身の削除は長くかかりうるので、ストアのロックの外で行う。
+            let trash = self.unlink(req);
+            let deadline = Instant::now() + VOLUME_REMOVE_TIMEOUT;
+            let result = trash.and_then(|trash| self.delete_trash(&trash, deadline));
+            self.sweep_trash(deadline);
+            result.map(|()| VolumeRemoveResponse::new())
+        })
     }
 
     fn inspect(&self, req: &VolumeInspectRequest) -> Result<VolumeInfo, TraitError> {

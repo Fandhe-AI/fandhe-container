@@ -16,7 +16,7 @@
 //!   `ALREADY_EXISTS` で拒否する。回収手順は `docs/design/stack-up-wiring.md`）。`config.json` と `env/` は作り直す
 //!   （`delete` は bundle ディレクトリを消さないため、前回の後は `config.json` が残っている）。
 //! - `env/`（資格情報を含みうる）の寿命は `create` の終わりまで。[`EnvDirGuard`] が消し、`up` が SIGKILL されて残った分は
-//!   `delete` が [`remove_env_after_delete`] で消す。
+//!   `delete`（[`remove_env_after_delete`]）か `down`（[`EnvDirGuard::remove`]）が消す。
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -248,7 +248,7 @@ fn open_bundle(state_root: &Path, id: &str) -> Result<Option<ExtractRoot>, CliEr
 }
 
 /// `<state_root>/.stack/bundles/<id>/rootfs` が残っているか（何も作らず、symlink を辿らず読むだけ）。
-pub(super) fn rootfs_residue(state_root: &Path, id: &str) -> Result<bool, CliError> {
+pub(in crate::commands) fn rootfs_residue(state_root: &Path, id: &str) -> Result<bool, CliError> {
     match open_bundle(state_root, id)? {
         Some(dir) => dir.child_dir_exists("rootfs").map_err(|e| oci_failure(&e)),
         None => Ok(false),
@@ -271,20 +271,20 @@ const ENV_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// - 前提: [`ProjectLock`] の保持中に、[`write_bundle`] より前に作る（途中の失敗でも書いた分を消すため）
 /// - 失敗: `up` の結果は変えず、警告 `up_env_removal_failed` を stderr に 1 行出す（ERR-1）
 #[derive(Debug)]
-pub(super) struct EnvDirGuard {
+pub(in crate::commands) struct EnvDirGuard {
     /// 状態ルートとコンテナ ID。削除を試みたら `None`。
     target: Option<(PathBuf, String)>,
 }
 
 impl EnvDirGuard {
-    pub(super) fn new(state_root: &Path, id: &str) -> Self {
+    pub(in crate::commands) fn new(state_root: &Path, id: &str) -> Self {
         Self {
             target: Some((state_root.to_path_buf(), id.to_owned())),
         }
     }
 
     /// `env/` を今消す。失敗したら警告を出す。
-    pub(super) fn remove(mut self) {
+    pub(in crate::commands) fn remove(mut self) {
         self.remove_or_warn();
     }
 

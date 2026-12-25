@@ -1133,8 +1133,8 @@ fn down_err_line(code: &str, message: &str) -> String {
     )
 }
 
-/// STACK-8・SUP-9・CLI-1・#5901: `down` は依存元から順に止め、サービスごとの `create` の記録（停止シグナル・猶予）が
-/// 効く。止まった後の 2 回目は「既に停止」で成功し、stderr のエラーの行は子の `stop` の断りだけ。
+/// STACK-8・SUP-9・CLI-1・#5901・#5908: `down` は依存元から順に止め、サービスごとの `create` の記録（停止シグナル・
+/// 猶予）が効く。止めた後に記録を削除するので、2 回目は何も呼ばず `absent` で成功する。
 #[test]
 fn stack8_sup9_cli1_5901_down_stops_each_service_with_its_recorded_defaults() {
     let shop = Shop::new(
@@ -1149,7 +1149,7 @@ fn stack8_sup9_cli1_5901_down_stops_each_service_with_its_recorded_defaults() {
         shop.down(SHOP_TOML),
         (
             Some(0),
-            "SERVICE\tCONTAINER\tRESULT\nweb\tdn.web\tstopped\ndb\tdn.db\tstopped\n".into(),
+            "SERVICE\tCONTAINER\tRESULT\nweb\tdn.web\tremoved\ndb\tdn.db\tremoved\n".into(),
             String::new()
         )
     );
@@ -1158,25 +1158,18 @@ fn stack8_sup9_cli1_5901_down_stops_each_service_with_its_recorded_defaults() {
     assert_eq!(db.recorded(), vec![3, 9]);
 
     drop((web, db));
-    let (code, out, err) = shop.down(SHOP_TOML);
     assert_eq!(
-        (code, out.as_str()),
+        shop.down(SHOP_TOML),
         (
             Some(0),
-            "SERVICE\tCONTAINER\tRESULT\nweb\tdn.web\talready-stopped\ndb\tdn.db\talready-stopped\n"
+            "SERVICE\tCONTAINER\tRESULT\nweb\tdn.web\tabsent\ndb\tdn.db\tabsent\n".into(),
+            String::new()
         )
     );
-    // 子の stderr には操作の記録の行（REPAIR-4）も混じるので、エラーの行だけを比べる。
-    let refused = err_line("stop", "FAILED_PRECONDITION", "container is not running");
-    let errors: Vec<&str> = err
-        .lines()
-        .filter(|l| l.contains("\"level\":\"error\""))
-        .collect();
-    assert_eq!(errors, [refused.trim_end(), refused.trim_end()], "{err}");
 }
 
-/// STACK-8・ERR-1・ERR-2・#5901: 1 件を止められなくても残りを止め、先頭の失敗の `code` と終了コードで終わる
-/// （stdout は空。stderr は子の行の後に `down` の 1 行）。動いている記録への断り（5）は「既に停止」にしない。
+/// STACK-8・ERR-1・ERR-2・#5901・#5908: 1 件を止められなくても残りを止めて削除し、先頭の失敗の `code` と終了コードで
+/// 終わる（stdout は空。stderr は子の行の後に `down` の 1 行）。止められなかったコンテナの記録は残す。
 #[test]
 fn stack8_err1_err2_5901_down_keeps_stopping_and_reports_the_first_failure() {
     let shop = Shop::new("dnfail", &[], &[]);
@@ -1196,6 +1189,9 @@ fn stack8_err1_err2_5901_down_keeps_stopping_and_reports_the_first_failure() {
         (Some(5), String::new(), format!("{child}{own}"))
     );
     assert_eq!(db.recorded(), vec![15]);
+    let store = FileStateStore::open(StateRoot::from_override(shop.root.clone()).unwrap()).unwrap();
+    let exists = |id: &ContainerId| store.get(&GetStateRequest::new(id.clone())).is_ok();
+    assert_eq!((exists(&shop.web), exists(&shop.db)), (true, false));
 }
 
 /// STACK-8・ERR-1・#5901: 止める順を決められない定義（循環）は `INVALID_ARGUMENT`（2）で断り、状態ルートに触れない。

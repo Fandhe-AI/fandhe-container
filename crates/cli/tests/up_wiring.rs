@@ -139,6 +139,22 @@ impl Dirs {
         )
     }
 
+    /// `down --project-name shop` を実行し (終了コード, stdout, stderr) を返す。
+    fn down(&self, file: &Path) -> (Option<i32>, String, String) {
+        let out = output_bounded(
+            Command::new(env!("CARGO_BIN_EXE_fandhe-container"))
+                .arg("--root")
+                .arg(&self.state)
+                .args(["down", "--project-name", "shop", "--file"])
+                .arg(file),
+        );
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
     /// 拒否の後も、bundle・ネットワーク定義・コンテナの記録が一切作られていない。
     fn assert_no_side_effects(&self) {
         assert!(
@@ -822,6 +838,163 @@ fn stack8_sec1_4787_real_create_receives_env_and_env_dir_is_gone() {
         b"upper"
     );
     assert!(bundle.join("env").symlink_metadata().is_err());
+}
+
+/// STACK-8・OCI-7・#5908: `up` → `down` → `up` が、間に `delete` を挟まずに通る。`down` は記録と rootfs を消し、
+/// 2 回目の `up` は `ALREADY_EXISTS`（記録）でも `FAILED_PRECONDITION`（rootfs の残り）でも断られずに作り直す。
+///
+/// `start` の失敗の仕方は環境で変わるので、2 回の `up` の結果が同じことだけを照合する（イメージに `command` の実体が無い）。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_oci7_5908_up_down_up_needs_no_delete() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{ContainerId, GetStateRequest, StateStore as _};
+    let d = Dirs::new("up-down-up");
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\n"
+    ));
+    let bundle = d.state.join(".stack/bundles/shop.web");
+    let up = || {
+        let (code, _, stderr) = d.up(&toml, &["--project-name", "shop"]);
+        assert!(!stderr.contains("create subprocess"), "{stderr}");
+        assert_eq!(
+            std::fs::read(bundle.join("rootfs/etc/os")).expect("rootfs"),
+            b"upper"
+        );
+        (code, stderr.lines().last().map(str::to_owned))
+    };
+    let first = up();
+    std::fs::write(bundle.join("rootfs/marker"), "written").expect("marker");
+    // 起動できなかったコンテナには子の `stop` の断りの行が出るので、stderr は警告が無いことだけを見る。
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!(
+        (code, stdout.as_str()),
+        (
+            Some(0),
+            "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tremoved\n"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("\"level\":\"warn\""), "{stderr}");
+    assert!(!bundle.join("rootfs").exists());
+    let store = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("store");
+    let get = GetStateRequest::new(ContainerId::new("shop.web").expect("id"));
+    assert!(store.get(&get).is_err());
+
+    assert_eq!(up(), first);
+    assert!(store.get(&get).is_ok());
+    assert!(!bundle.join("rootfs/marker").exists());
+}
+
+/// STACK-8・OCI-7・ERR-2・#5908: 記録の image root が無いと子の `delete` は記録を残したまま `NOT_FOUND` で断る。
+/// `down` はこれを「消えていた」にせず失敗（3）で終わり、戻せば次の `down` が消す。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_oci7_err2_5908_down_fails_while_the_image_root_is_missing() {
+    let d = Dirs::new("down-no-images");
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\n"
+    ));
+    d.up(&toml, &["--project-name", "shop"]);
+    let rootfs = d.state.join(".stack/bundles/shop.web/rootfs");
+    let moved = d.base.join("moved");
+    std::fs::rename(&d.images, &moved).expect("move images");
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!((code, stdout.as_str()), (Some(3), ""), "{stderr}");
+    assert_eq!(
+        stderr.lines().last(),
+        Some(
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"NOT_FOUND\",\"message\":\"stopped 1 service(s); failed to remove 1 container(s): web\"}"
+        )
+    );
+    assert!(rootfs.exists());
+
+    std::fs::rename(&moved, &d.images).expect("restore images");
+    let (code, _, stderr) = d.down(&toml);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!rootfs.exists());
+}
+
+/// STACK-8・SEC-1・#5908: 中断された `up` が残した `env/` は `down` が消す。`down` 自身がプロジェクトの lock を持つ間も
+/// 残さず、警告も出さない。ほかのプロジェクトの `env/` は触らない。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_5908_down_removes_env_left_by_an_interrupted_up() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        ContainerId, ContainerStatus, CreateStateRequest, StateStore as _,
+    };
+    let d = Dirs::new("down-env");
+    let store = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("store");
+    let env_of = |id: &str| d.state.join(".stack/bundles").join(id).join("env");
+    for id in ["shop.web", "shop2.web"] {
+        let status = ContainerStatus::created(ContainerId::new(id).expect("id"), None);
+        let req = CreateStateRequest::new(status, d.base.join("bundle")).expect("request");
+        store.create(&req).expect("record");
+        std::fs::create_dir_all(env_of(id)).expect("env");
+        std::fs::write(env_of(id).join("0.env"), "TOKEN=dummy\n").expect("0.env");
+    }
+    let toml = d.write_toml("[services.web]\nimage = \"i\"\n");
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!(
+        (code, stdout.as_str()),
+        (
+            Some(0),
+            "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tremoved\n"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("up_env_removal_failed"), "{stderr}");
+    assert!(!env_of("shop.web").exists());
+    assert!(env_of("shop2.web").join("0.env").exists());
+}
+
+/// STACK-8・OCI-7・ERR-2・#5908・#5911: 子の `delete` が 0 で終わっても bundle の `rootfs/` が残っていれば、`down` は
+/// `removed` と言わず `FAILED_PRECONDITION`（5）で終わる。記録が消えた 2 回目も同じで、手で消せば成功する。
+///
+/// 記録はイメージの展開の印を持たないので、本物の `delete` は rootfs に触れずに成功する（実行者の権限に依らない）。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_oci7_5911_down_fails_while_a_rootfs_remains() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        ContainerId, ContainerStatus, CreateStateRequest, StateStore as _,
+    };
+    let d = Dirs::new("down-residue");
+    let store = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("store");
+    let status = ContainerStatus::created(ContainerId::new("shop.web").expect("id"), None);
+    let req = CreateStateRequest::new(status, d.base.join("bundle")).expect("request");
+    store.create(&req).expect("record");
+    let rootfs = d.state.join(".stack/bundles/shop.web/rootfs");
+    std::fs::create_dir_all(&rootfs).expect("rootfs");
+    let toml = d.write_toml("[services.web]\nimage = \"i\"\n");
+    for round in ["with a record", "without a record"] {
+        let (code, stdout, stderr) = d.down(&toml);
+        assert_eq!((code, stdout.as_str()), (Some(5), ""), "{round}: {stderr}");
+        assert_eq!(
+            stderr.lines().last(),
+            Some(
+                "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"stopped 1 service(s); failed to remove 1 container(s): web\"}"
+            ),
+            "{round}"
+        );
+        assert!(!d.state.join("shop.web").exists(), "{round}");
+    }
+    std::fs::remove_dir(&rootfs).expect("remove rootfs");
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!(
+        (code, stdout.as_str()),
+        (
+            Some(0),
+            "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tabsent\n"
+        ),
+        "{stderr}"
+    );
 }
 
 /// STACK-8・SEC-1・ERR-1: 中断された `up` が残した `env/` は、そのコンテナの `delete` が消す。同じプロジェクトの `up` が

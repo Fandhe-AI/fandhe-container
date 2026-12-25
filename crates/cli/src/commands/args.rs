@@ -1180,7 +1180,7 @@ pub(super) fn parse_up(args: Vec<OsString>) -> Result<UpArgs, UsageError> {
     })
 }
 
-/// `down` の引数（#5901・STACK-8）。
+/// `down` の引数（#5901・STACK-8）。止めたコンテナの削除（戻せない）を外す指定は無い（#5908）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DownArgs {
     /// `--file`: プロジェクト定義の TOML（必須・1 回。`up` と同じ）。

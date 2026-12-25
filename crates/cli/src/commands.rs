@@ -152,8 +152,8 @@ pub enum Command {
     /// プロジェクト定義（TOML）のサービスを依存順に create → start する（`up --file <toml> --image-root <abs>`。
     /// STACK-8・TASK-155・#4638。`up` module。Linux の rootless のみ。`ps`・プロジェクト単位の `logs` は未結線）。
     Up,
-    /// プロジェクト定義の全サービスを依存の逆順に止める（`down --file <toml>`。STACK-8・SUP-9・#5901。`down` module。
-    /// 停止まで。コンテナとネットワークは削除しない）。
+    /// プロジェクト定義の全サービスを依存の逆順に止め、コンテナを削除する（`down --file <toml>`。STACK-8・SUP-9・#5901・
+    /// #5908。`down` module。記録・ログ・rootfs も消え、戻せない。ネットワークは削除しない）。
     Down,
     /// OS 固有設定のセットアップ（TASK-80.1・CLI-2。日常操作ではない）。
     Setup,

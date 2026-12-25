@@ -46,7 +46,7 @@ use super::super::args::parse_stop_timeout;
 use super::super::create_options::reject_reserved_keys;
 use super::super::exec::parse_uid_gid;
 use super::super::image::{Stage, trait_failure};
-use super::super::image_refs::{classify_create_image, resolve_create_image};
+use super::super::image_refs::{classify_create_image, image_stop_signal, resolve_create_image};
 use crate::error::CliError;
 
 /// 検査済みの 1 サービス。launcher が bundle と子プロセスの argv を作る入力。
@@ -165,13 +165,15 @@ impl Preparer<'_> {
                     "image is not in the image store; pull it first (image)",
                 )
             } else {
-                from_trait(&trait_failure(&e, Stage::Read))
+                from_trait(&trait_failure(&e, Stage::Config))
             }
         })?;
         let args = process_args(spec, cfg.entrypoint(), cfg.cmd()).map_err(from_args)?;
         let cwd = process_cwd(spec, cfg.working_dir()).map_err(from_args)?;
         let (uid, gid) = parse_numeric_user(cfg.user())?;
         validate_start_limits(spec, &env_files, cfg.env(), &args, &cwd)?;
+        // TOML の `stop_signal` が優先されるときも調べる（子の `create` と同じ。SUP-9・OCI-1）。
+        image_stop_signal(&cfg).map_err(|e| from_trait(&e))?;
 
         let mut rewritten = spec.clone();
         rewritten.image = Some(manifest.as_str().to_owned());

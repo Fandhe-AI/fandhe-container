@@ -29,6 +29,7 @@ use fandhe_container_core::oci_runtime::{
 use fandhe_container_core::traits::{
     Annotations, ContainerId, CreateRequest, Signal, StateStore, TraitError,
 };
+use fandhe_container_oci::config::ImageProcessConfig;
 use fandhe_container_oci::error::OciError;
 use fandhe_container_oci::image_management::{
     ContainerRefGeneration, ContainerRefId, ContainerRefRegistration, ContainerRefRelease,
@@ -203,6 +204,19 @@ pub(super) const STOP_SIGNAL_ANNOTATION: &str = "io.fandhe.container.stop-signal
 /// - 利用者の `--label` では書けない（[`STOP_SIGNAL_ANNOTATION`] と同じ）
 pub(super) const STOP_TIMEOUT_ANNOTATION: &str = "io.fandhe.container.stop-timeout";
 
+/// イメージ config の `StopSignal`。空なら `None`、解釈できない値は `INVALID_ARGUMENT`（OCI-1・SUP-9）。
+///
+/// `create` と `up` の事前検査が同じ判定・同じ文言で拒否するために共有する。
+pub(super) fn image_stop_signal(config: &ImageProcessConfig) -> Result<Option<Signal>, TraitError> {
+    let text = config.stop_signal();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Signal::parse_notation(text)
+        .map(Some)
+        .map_err(|_| TraitError::new(ErrorCode::InvalidArgument, "image stop signal is invalid"))
+}
+
 /// イメージ config の `StopSignal` を [`STOP_SIGNAL_ANNOTATION`] に記録した要求を返す（OCI-1）。
 ///
 /// - 空の値と、`create --stop-signal` の記録が既にあるときは足さない
@@ -219,11 +233,9 @@ pub(super) fn attach_image_stop_signal(
     let config = store
         .image_process_config(&digest)
         .map_err(|e| trait_failure(&e, Stage::Config))?;
-    if config.stop_signal().is_empty() {
+    let Some(signal) = image_stop_signal(&config)? else {
         return Ok(req.clone());
-    }
-    let signal = Signal::parse_notation(config.stop_signal())
-        .map_err(|_| TraitError::new(ErrorCode::InvalidArgument, "image stop signal is invalid"))?;
+    };
     if req.annotations().get(STOP_SIGNAL_ANNOTATION).is_some() {
         return Ok(req.clone());
     }

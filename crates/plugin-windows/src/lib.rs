@@ -38,7 +38,7 @@ pub const GUEST_CLI: &str = "/usr/local/libexec/fandhe-container/fandhe-containe
 /// 値を 1 つ取る CLI のグローバルオプション（crates/cli の `parse_global` と揃える）。
 const GLOBAL_WITH_VALUE: [&str; 2] = ["--root", "--pasta-path"];
 
-/// CLI が受ける停止の猶予の上限（秒。crates/cli の同名の定数と揃える）。2 分を足しても [`MAX_RELAY_TIMEOUT`] に収まる。
+/// CLI が受ける停止の猶予の上限（秒。crates/stack の同名の定数と揃える）。2 分を足しても [`MAX_RELAY_TIMEOUT`] に収まる。
 const STOP_MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60 - 120;
 
 /// サブコマンドごとの中継の期限（REPAIR-5）。どれも有限。
@@ -954,8 +954,9 @@ mod tests {
             relay_deadline(&args(&["stop", "--signal", "INT", "c"])),
             m(86_400)
         );
+        // plugin-windows は stack に依存しないため定数の複製を持つ。字面で一致を確かめる。
         assert!(
-            include_str!("../../cli/src/commands/args.rs")
+            include_str!("../../stack/src/schema.rs")
                 .contains("const STOP_MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60 - 120;")
         );
         // stop は猶予 + 2 分（値なし・0・長い猶予・CLI の上限の 86280 秒でも 2 分が残る・ゲストが断る 86400・読めない値）。

@@ -2,13 +2,12 @@
 //!
 //! 呼び出し元は [`super::convert_service`]。秒の整数で表せない値は丸めず、drop として数える（fail-closed）。
 
+use fandhe_container_stack::schema::STOP_MAX_TIMEOUT_SECS;
+
 use super::{P_STOP_GRACE_PERIOD, ValueDrops};
 use crate::compose_convert::ComposeValue;
 
-/// 猶予の上限（秒）。CLI の `create --stop-timeout` の上限と同じ値（一致は試験で照合する）。
-const MAX_SECS: u64 = 24 * 60 * 60 - 120;
-
-/// compose-spec の期間の単位とマイクロ秒での大きさ。大きい順に並べる。
+/// 受ける期間の単位とマイクロ秒での大きさ。
 const UNITS: [(&str, u64); 5] = [
     ("h", 3_600_000_000),
     ("m", 60_000_000),
@@ -19,7 +18,7 @@ const UNITS: [(&str, u64); 5] = [
 
 /// `stop_grace_period`（例: `1m30s` は 90）。
 ///
-/// 数値・小数・単位なし・秒ちょうどでない値・[`MAX_SECS`] を超える値は `None` にして drop を記録する。
+/// 数値・小数・単位なし・秒ちょうどでない値・[`STOP_MAX_TIMEOUT_SECS`] を超える値は `None` にして drop を記録する。
 pub(super) fn convert_stop_grace_period(v: &ComposeValue, drops: &mut ValueDrops) -> Option<u64> {
     let secs = v.as_str().and_then(parse_whole_secs);
     if secs.is_none() {
@@ -28,24 +27,23 @@ pub(super) fn convert_stop_grace_period(v: &ComposeValue, drops: &mut ValueDrops
     secs
 }
 
-/// `<整数><単位>` の並びを秒へ直す。単位は大きい順に 1 回ずつだけ受ける。
+/// `<整数><単位>` の並びを秒へ直す。単位の順と繰り返しは問わない（Go の duration の書式と同じ）。
 fn parse_whole_secs(text: &str) -> Option<u64> {
     if text.is_empty() {
         return None;
     }
-    let mut units = UNITS.iter();
     let mut rest = text;
     let mut total_us = 0u64;
     while !rest.is_empty() {
         let (number, tail) = split_while(rest, |b| b.is_ascii_digit());
         let (unit, next) = split_while(tail, |b| b.is_ascii_alphabetic());
-        let (_, unit_us) = units.find(|(name, _)| *name == unit)?;
+        let (_, unit_us) = UNITS.iter().find(|(name, _)| *name == unit)?;
         let part_us = number.parse::<u64>().ok()?.checked_mul(*unit_us)?;
         total_us = total_us.checked_add(part_us)?;
         rest = next;
     }
     let secs = total_us / 1_000_000;
-    (total_us.is_multiple_of(1_000_000) && secs <= MAX_SECS).then_some(secs)
+    (total_us.is_multiple_of(1_000_000) && secs <= STOP_MAX_TIMEOUT_SECS).then_some(secs)
 }
 
 /// 先頭から `pred` を満たす ASCII の並びと残りに分ける。
@@ -68,6 +66,10 @@ mod tests {
             ("1500ms500000us", 2),
             ("23h58m", 86_280),
             ("86280s", 86_280),
+            ("30s1m", 90),
+            ("1s1s", 2),
+            ("500ms1m500ms", 61),
+            ("120s23h56m", 86_280),
         ] {
             assert_eq!(parse_whole_secs(text), Some(want), "{text}");
         }
@@ -91,8 +93,8 @@ mod tests {
             " 1s",
             "1s ",
             "1m 30s",
-            "30s1m",
-            "1s1s",
+            "1us1s",
+            "86280s1s",
             "1S",
             "1d",
             "1µs",
@@ -101,18 +103,10 @@ mod tests {
             "18446744073709551616s",
             "18446744073709551615h",
             "18446744073709551615us1us",
+            // 各項は桁あふれせず、合計だけがあふれる（折り返すと 0 秒として通ってしまう組）。
+            "9223372036854775808us9223372036854775808us",
         ] {
             assert_eq!(parse_whole_secs(text), None, "{text:?}");
         }
-    }
-
-    /// SUP-9・REPAIR-12・#5899: 上限が CLI の `STOP_MAX_TIMEOUT_SECS` と同じ。
-    #[test]
-    fn sup9_5899_limit_matches_cli() {
-        assert_eq!(MAX_SECS, 86_280);
-        assert!(
-            include_str!("../../../cli/src/commands/args.rs")
-                .contains("const STOP_MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60 - 120;")
-        );
     }
 }

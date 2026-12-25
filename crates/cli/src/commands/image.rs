@@ -102,7 +102,7 @@ pub(super) enum Stage {
     Prune,
     /// create / delete のコンテナ参照の登録・解除（`image_refs::StoreImageRefs`。OCI-7）。
     Refs,
-    /// create のイメージ config の読み取り（`image_refs::attach_image_stop_signal`。OCI-1・SUP-9）。
+    /// create と `up` の事前検査のイメージ config の読み取り（`ImageStore::image_process_config`。OCI-1・SUP-9・STACK-8）。
     Config,
     /// create の `--image` のタグ参照の解決（`image_refs::resolve_create_image`。OCI-7・CLI-1）。
     Resolve,

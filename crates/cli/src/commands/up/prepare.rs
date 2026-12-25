@@ -42,6 +42,7 @@ use fandhe_container_supervisor::container_options::env::{
 use fandhe_container_supervisor::container_options::{Label, Labels};
 use fandhe_container_supervisor::supervisor_log::{BoundedFailure, run_bounded_waiting};
 
+use super::super::create_options::reject_reserved_keys;
 use super::super::exec::parse_uid_gid;
 use super::super::image::{Stage, trait_failure};
 use super::super::image_refs::{classify_create_image, resolve_create_image};
@@ -364,21 +365,8 @@ fn validate_options(spec: &Service, env_files: &[Vec<u8>]) -> Result<(), CliErro
         .collect::<Result<Vec<_>, _>>()
         .map_err(opt)?;
     let resolved = Labels::resolve(labels).map_err(opt)?;
-    // 予約キーは既存 create の `labels_of` と同じ規則で、全サービスの起動前に拒否する。
-    let annotations = resolved.annotations();
-    if annotations
-        .get(fandhe_container_supervisor::container_options::store::GENERATION_ANNOTATION)
-        .is_some()
-        || annotations
-            .get(super::super::image_refs::IMAGE_ROOT_ANNOTATION)
-            .is_some()
-    {
-        return Err(CliError::new(
-            ErrorCode::InvalidArgument,
-            "the label key is reserved",
-        ));
-    }
-    Ok(())
+    // 子の `create` と同じ判定で、全サービスの起動前に拒否する。
+    reject_reserved_keys(resolved.annotations()).map_err(opt)
 }
 
 /// `rel`（`project_dir` からの相対。字句の検査は `create_argv` が済ませている）を fd 起点で最大 `max_bytes` まで読む。
@@ -584,6 +572,24 @@ mod tests {
         );
         // 正常な本文は通る。
         validate_options(&ok, &[b"# c\nA=b\n".to_vec()]).expect("valid file");
+    }
+
+    /// STACK-8・SUP-9・SEC-1: CLI が記録に使う予約キーの label は、`create --label` と同じコード・文言で拒否する。
+    #[test]
+    fn stack8_sup9_validate_options_rejects_reserved_labels() {
+        for key in [
+            "options-generation",
+            "image-root",
+            "stop-signal",
+            "stop-timeout",
+        ] {
+            let mut spec = service();
+            let label = format!("io.fandhe.container.{key}");
+            spec.labels.insert(label, "9".to_owned());
+            let e = validate_options(&spec, &[]).expect_err("reserved");
+            assert_eq!(e.code(), ErrorCode::InvalidArgument, "{key}");
+            assert_eq!(e.message(), "the label key is reserved", "{key}");
+        }
     }
 
     /// STACK-6・SEC-1・#3611: `cap_add` は `create --cap-add` と同じコード・文言で拒否し、既定の範囲で戻す形は通す。

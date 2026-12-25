@@ -192,12 +192,21 @@ pub(super) fn attach_image_root(
 
 /// create 時に決めた停止シグナルを状態記録の annotations に残す予約キー（SUP-9・CLI-1・OCI-1）。
 ///
-/// - 値: Linux のシグナル番号の 10 進。記録が無ければ stop は SIGTERM を使う
-/// - `--signal` を省いた stop だけが読む。利用者の `--label` では書けない（`create_options::labels_of` が拒否する）
+/// - 値: Linux のシグナル番号の 10 進。`create --stop-signal`、無ければイメージの `StopSignal`
+/// - `--signal` を省いた stop だけが読む。記録が無ければ stop は SIGTERM を使う
+/// - 利用者の `--label` では書けない（`create_options::reject_reserved_keys` が拒否する）
 pub(super) const STOP_SIGNAL_ANNOTATION: &str = "io.fandhe.container.stop-signal";
 
-/// イメージ config の `StopSignal` を [`STOP_SIGNAL_ANNOTATION`] に記録した要求を返す（空なら足さない。OCI-1）。
+/// `create --stop-timeout` の猶予を状態記録の annotations に残す予約キー（SUP-9・CLI-1）。
 ///
+/// - 値: 秒の 10 進。`--timeout` を省いた stop だけが読む。記録が無ければ stop の既定の猶予を使う
+/// - 利用者の `--label` では書けない（[`STOP_SIGNAL_ANNOTATION`] と同じ）
+pub(super) const STOP_TIMEOUT_ANNOTATION: &str = "io.fandhe.container.stop-timeout";
+
+/// イメージ config の `StopSignal` を [`STOP_SIGNAL_ANNOTATION`] に記録した要求を返す（OCI-1）。
+///
+/// - 空の値と、`create --stop-signal` の記録が既にあるときは足さない
+/// - イメージの値は、使わないときも検証する（CRI の CreateContainer と同じ）
 /// - エラー: 解釈できない値は CRI の CreateContainer と同じ `INVALID_ARGUMENT`。config を信頼条件つきで
 ///   読めないときも失敗する。どちらも状態を作る前に返す（SIGTERM へ落とさない）
 pub(super) fn attach_image_stop_signal(
@@ -215,11 +224,14 @@ pub(super) fn attach_image_stop_signal(
     }
     let signal = Signal::parse_notation(config.stop_signal())
         .map_err(|_| TraitError::new(ErrorCode::InvalidArgument, "image stop signal is invalid"))?;
+    if req.annotations().get(STOP_SIGNAL_ANNOTATION).is_some() {
+        return Ok(req.clone());
+    }
     with_annotation(req, STOP_SIGNAL_ANNOTATION, &signal.as_u8().to_string())
 }
 
 /// `req` の annotations に 1 件足した要求を返す（同じキーの既存値は置き換える。上限の超過は `INVALID_ARGUMENT`）。
-fn with_annotation(
+pub(super) fn with_annotation(
     req: &CreateRequest,
     key: &str,
     value: &str,
@@ -792,7 +804,7 @@ pub(super) mod tests {
         )
         .expect("req")
         .with_annotations(Annotations::new([("k".to_string(), "v".to_string())]).expect("ann"));
-        let attach = |name: &str, config: Digest| {
+        let attach_to = |base: &CreateRequest, name: &str, config: Digest| {
             let manifest = Digest::sha256_of(name.as_bytes());
             store
                 .lock()
@@ -807,8 +819,11 @@ pub(super) mod tests {
                 )
                 .expect("register");
             let manifest = ImageManifestDigest::new(manifest.as_str()).expect("digest");
-            attach_image_stop_signal(&base, &store, &manifest)
+            attach_image_stop_signal(base, &store, &manifest)
         };
+        let attach = |name: &str, config: Digest| attach_to(&base, name, config);
+        // `create --stop-signal` の記録があれば保つ。
+        let explicit = with_annotation(&base, STOP_SIGNAL_ANNOTATION, "10").expect("explicit");
         for (text, want) in [
             (Some("SIGINT"), Some("2")),
             (Some("quit"), Some("3")),
@@ -823,12 +838,18 @@ pub(super) mod tests {
             let req = attach(&format!("m-{text:?}"), config).expect("attach");
             assert_eq!(req.annotations().get(STOP_SIGNAL_ANNOTATION), want);
             assert_eq!(req.annotations().get("k"), Some("v"));
+            let config = put_config_blob(tmp.path(), &body);
+            let req = attach_to(&explicit, &format!("e-{text:?}"), config).expect("attach");
+            assert_eq!(req.annotations().get(STOP_SIGNAL_ANNOTATION), Some("10"));
         }
         for bad in ["SIGNOPE", "0", "65", "32"] {
             let body = format!(r#"{{"config":{{"StopSignal":"{bad}"}}}}"#);
             let config = put_config_blob(tmp.path(), &body);
             let e = attach(&format!("m-{bad}"), config).expect_err("must fail");
             assert_eq!(e.code(), ErrorCode::InvalidArgument, "{bad}");
+            assert_eq!(e.message(), "image stop signal is invalid");
+            let config = put_config_blob(tmp.path(), &body);
+            let e = attach_to(&explicit, &format!("e-{bad}"), config).expect_err("must fail");
             assert_eq!(e.message(), "image stop signal is invalid");
         }
         let config = put_config_blob(tmp.path(), r#"{"tampered":0}"#);

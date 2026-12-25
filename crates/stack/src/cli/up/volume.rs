@@ -7,9 +7,8 @@
 //!   オプション・`external`・`local` 以外の driver は `UNIMPLEMENTED`（黙って捨てない）
 //! - サービス名・要素・実体名の長さと件数は、複製や確保の前に上限で断る（SEC-1）
 //! - 実体名は `<project>.<名前>`。`ProjectName` は `.` を含まないので、別のプロジェクトと重ならない
-//! - マウント先は絶対パスであることだけを見る。正規化・重複・予約先の検査は後続の配線で core の部品が行う
-//! - 未実装（REPAIR-3）: `up` への配線。[`create_argv`](super::create_argv) は今も `volumes` を断る。
-//!   driver の `io-share`（I/O 共有層への結線）も未対応で、`UNIMPLEMENTED` を返す
+//! - マウント先は絶対パスであることだけを見る。正規化・重複・予約先の検査は cli が core の部品で行う
+//! - 未実装（REPAIR-3）: driver の `io-share`（I/O 共有層への結線）。`UNIMPLEMENTED` を返す
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

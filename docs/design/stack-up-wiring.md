@@ -70,7 +70,29 @@ bridge・veth の回収待ちの記録（請求書。NET-1・[network-reclaim-pe
 | `stop_signal` / `stop_timeout` | `create --stop-signal`・`--stop-timeout`（秒の整数）へ写す。不正なシグナルと 86280 秒超えは、`up` の事前検査が `create` と同じ判定で `INVALID_ARGUMENT` にする。イメージの `StopSignal` も、読み済みの config から `create` と同じ判定で調べる（`stop_signal` があるときも）。`compose-convert` は `stop_grace_period` を秒へ直し（単位 `h`・`m`・`s`・`ms`・`us` の順と繰り返しは問わない）、秒の整数で表せない値は丸めず `value_drops` に数える（SUP-9・#5899） |
 | `security_opt` | `no-new-privileges` のみ |
 | `container_name` | 拒否（ID 規則 `<project>.<service>` を down / ps / logs と共有するため） |
-| `volumes` / `healthcheck` / `deploy` / `restart` / `stdin_open` / `tty` / `secrets` / `configs` / `devices` | 拒否（`UNIMPLEMENTED`）。`healthcheck` が写らない間、`depends_on: healthy` は期限切れになる |
+| `volumes` | 宣言した named volume だけを bind mount で写す（下の「named volume」）。ホストのパス・匿名・`ro` / `rw` 以外のオプション・`external`・`local` 以外の driver は `UNIMPLEMENTED` |
+| `healthcheck` / `deploy` / `restart` / `stdin_open` / `tty` / `secrets` / `configs` / `devices` | 拒否（`UNIMPLEMENTED`）。`healthcheck` が写らない間、`depends_on: healthy` は期限切れになる |
+
+## named volume
+
+STACK-8・CRI-7・SEC-1・SEC-5・#4950。形は `名前:/先[:ro|:rw]`。実装は `crates/cli/src/commands/up/volumes.rs`、置き場と操作は core の `volume_store`。
+
+| 判断 | 内容 | 理由 |
+| ---- | ---- | ---- |
+| 実体の名前と置き場 | `<project>.<名前>`。`$XDG_DATA_HOME/fandhe-container/volumes`（無ければ `~/.local/share` の下）に、実行ユーザーの所有で作る | プロジェクトどうしで重ならない。状態ルート（`--root`）を変えても同じボリュームを使う |
+| 検査の時期 | 形・名前・宣言の有無と、定義だけで決まる `start` の条件（予約先・重複・入れ子・状態ルートとの重なり）を、副作用の前に見る | ボリュームやネットワークを作った後に落とさない。定義だけで決まらない条件は下の「制限」 |
+| 作成と attach | 同じ ID の記録が無いと確かめた後、プロジェクトの lock の中で行う。既にあるボリュームはそのまま使う | 前回の残りの attach の記録を、使用中のものと取り違えずに付け直せる |
+| `up` の失敗 | ボリュームも attach の記録も残す | 作成済みのコンテナが残る。記録を外すと、使用中のボリュームを消せてしまう |
+| `down` | attach の記録だけを外し、ボリュームは残す（[stack-down-wiring.md](stack-down-wiring.md)） | データを `down` をまたいで残す |
+
+制限:
+
+- 容量の上限は無い。コンテナはホストのディスクを使い切れる
+- イメージにあるマウント先の中身は、空のボリュームへ写さない。実体は root（コンテナの uid 0）の 0755 なので、`USER` が root でないイメージは書けない
+- rootful は `UNIMPLEMENTED`
+- 次は `start` で初めて落ちる（ボリュームは空のまま残る）: 置き場の FS が `noexec`、置き場の祖先の symlink が状態ルートの中を指す、イメージの中のマウント先が symlink か通常ファイル
+- ボリュームを消す CLI は無い（#5921）。コンテナの uid 0 以外が書いたファイルは subuid の所有になり、ホストの `rm` では消せない
+- `down` を使わずに `delete` でコンテナを消すと、attach の記録は次の `up` か `down` まで残る。先に定義からサービスを消した場合は、使用中の扱いのまま残る（#5921）
 
 ## 残余と後続
 

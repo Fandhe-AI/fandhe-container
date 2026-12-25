@@ -8,7 +8,7 @@
 //! 3. 状態ストアとイメージストアを開き、全サービスを [`Preparer`] で事前検査する。同じ ID の記録が既にあれば
 //!    `ALREADY_EXISTS`（再利用は未実装）。
 //! 4. pasta のフラグがあるのにユーザー定義ネットワークを持つサービスが無ければ `INVALID_ARGUMENT`。
-//! 5. ここで初めて `up()` を呼び、ネットワークの用意・bundle の作成・子プロセスの起動を行う。
+//! 5. named volume を作って attach し（計画と検査は 3 までに済ませる。CRI-7）、`up()` を呼んでネットワークの用意・bundle の作成・子プロセスの起動を行う。
 //!
 //! 出力: 成功時は stdout に `SERVICE\tCONTAINER\tNETWORK` と起動順の行（名前は表示用に無害化し、長さと件数を制限する。#3651）。
 //! 失敗時は ERR-1 の構造化エラー 1 行（stderr の最後の行）で、`message` に該当するサービス名・ネットワーク名（[`failure_message`]）、末尾に先に起動済みのサービス名（最大 8 件）を添える（stderr へ直接書かず main の期限つき出力経路に載せる。#4734）。
@@ -51,6 +51,7 @@ use super::launcher::{LauncherConfig, ProductionServiceLauncher};
 use super::observe::{Ledger, SharedLedger, StateHealth, StateObserver, read_status};
 use super::prepare::{EnvReadBudget, Prepared, Preparer};
 use super::provision::ProductionNetworkProvisioner;
+use super::volumes;
 use crate::error::CliError;
 
 /// `O_NONBLOCK`（Linux の x86_64 / aarch64 とも 0o4000）。FIFO を開いて止まらないために使う。
@@ -333,7 +334,7 @@ pub(in crate::commands) fn join_names(names: &[String], sep: &str) -> String {
 }
 
 /// 参照元と参照先の名前（`web -> db`）。
-fn name_pair(from: &str, to: &str) -> String {
+pub(super) fn name_pair(from: &str, to: &str) -> String {
     format!("{} -> {}", display_name(from), display_name(to))
 }
 
@@ -484,10 +485,18 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
     };
 
     // 2. 有効サービス・依存閉包。
-    let services = match select_services(&toml, args) {
+    let mut services = match select_services(&toml, args) {
         Ok(s) => s,
         Err(e) => return e,
     };
+    let volume_plan = match volumes::plan(&project, &services, &toml.volumes) {
+        Ok(p) => p,
+        Err(e) => return CliExit::Error(e),
+    };
+    // 計画に写したので外す（`create_argv` は、写す先の無いフィールドとして `volumes` を断る）。
+    for spec in services.values_mut() {
+        spec.volumes.clear();
+    }
 
     // pasta フラグの整合: ユーザー定義ネットワークに付くサービスが無ければ、ストアに触れる前に拒否する。
     // 参照名の検証（予約名・未定義）は stack の `plan_networks` が `up()` の冒頭で行う（起動ゼロ）。
@@ -574,6 +583,17 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         return CliExit::Error(e);
     }
 
+    // 3c. named volume の bind mount も、`start` で初めて落ちないよう副作用の前に検査する（STACK-8・SEC-1）。
+    let volume_root = match volumes::bind_all(
+        &volume_plan,
+        &mut prepared,
+        &state_root,
+        resolve_publish_privilege,
+    ) {
+        Ok(r) => r,
+        Err(e) => return CliExit::Error(e),
+    };
+
     // 同じプロジェクトの並行する `up` を排他する。ロックファイルは状態ルートに `.stack` を作るため、拒否経路（事前検査）が
     // すべて済んでから取る（拒否は副作用ゼロ。STACK-8・SEC-1・#4734）。取った後に、待っていた間に別の `up` が
     // 記録を作っていないかを再確認する。create / start の完了（この関数の終わり）まで保持する。
@@ -613,7 +633,15 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         }
     }
 
-    // 4. 副作用はここから。
+    // 4. 副作用はここから。ボリュームは、同じ ID のコンテナが無いと確かめ終えたここで attach する。
+    if let Some(root) = volume_root {
+        let recorder = Arc::new(OpRecorder::new());
+        let provisioned = volumes::provision(root, &mut prepared, &store, &recorder);
+        export_ops(&recorder, std::env::var_os(OP_LOG_ENV).as_deref());
+        if let Err(e) = provisioned {
+            return CliExit::Error(e);
+        }
+    }
     let ledger: SharedLedger = Rc::new(std::cell::RefCell::new(Ledger::default()));
     let cli_exe = match std::env::current_exe() {
         Ok(p) => p,

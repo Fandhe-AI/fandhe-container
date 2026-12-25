@@ -351,6 +351,7 @@ image = "example/db:1"
             uid: 0,
             gid: 0,
             env_files: vec![],
+            volumes: vec![],
         }
     }
 

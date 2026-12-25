@@ -14,8 +14,9 @@
 //! 実装済みを装わない（REPAIR-3）。未実装:
 //! - `completed` 条件の待機（未対応として止める）、`logs`（#622）の logs フラグ
 //! - 1 サービスの複数ネットワーク（CLI の `--network` が 1 回までのため拒否）、rootful（D13 は承認済み・未実装。#5847）
-//! - `healthcheck`・`volumes`・`deploy`・`restart` 等、`create` に写す先の無いフィールド（[`create_argv`] が `UNIMPLEMENTED` で拒否する）。
-//!   `volumes` は計画（[`plan_volumes`]）だけがあり、`up` からは呼ばない（#4950）
+//! - `healthcheck`・`deploy`・`restart` 等、`create` に写す先の無いフィールド（[`create_argv`] が `UNIMPLEMENTED` で拒否する）。
+//!
+//! `volumes` は [`plan_volumes`] が計画し、作成と attach は cli が [`up`] の前に済ませる（ポートは持たない。#4950）。
 //!
 //! 外部入力の扱い: サービス名と `Service` は TOML 由来。本モジュールはシェルもパスも組み立てずポートへ渡すだけで、
 //! 検証は実装側の責務（契約は [`ServiceLauncher`]）。エラーと報告には `Service` の内容（`env` に資格情報を含みうる）

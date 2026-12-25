@@ -72,11 +72,24 @@ pub(super) fn config_json(p: &Prepared) -> String {
             .collect::<Vec<_>>()
             .join(",")
     };
+    let mounts = p
+        .volumes
+        .iter()
+        .map(|v| {
+            let access = if v.read_only { "ro" } else { "rw" };
+            format!(
+                "{{\"destination\":\"{}\",\"type\":\"bind\",\"source\":\"{}\",\"options\":[\"bind\",\"{access}\"]}}",
+                json_escape(v.destination.as_str()),
+                json_escape(&v.source),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
         concat!(
             "{{\"ociVersion\":\"{ver}\",\"root\":{{\"path\":\"rootfs\",\"readonly\":false}},",
             "\"process\":{{\"terminal\":false,\"user\":{{\"uid\":{uid},\"gid\":{gid}}},",
-            "\"args\":[{args}],\"env\":[{env}],\"cwd\":\"{cwd}\"}},",
+            "\"args\":[{args}],\"env\":[{env}],\"cwd\":\"{cwd}\"}},\"mounts\":[{mounts}],",
             "\"linux\":{{\"namespaces\":[{{\"type\":\"pid\"}},{{\"type\":\"mount\"}},",
             "{{\"type\":\"uts\"}},{{\"type\":\"ipc\"}},{{\"type\":\"user\"}}]}}}}"
         ),
@@ -86,6 +99,7 @@ pub(super) fn config_json(p: &Prepared) -> String {
         args = list(&p.args),
         env = list(&p.image_env),
         cwd = json_escape(&p.cwd),
+        mounts = mounts,
     )
 }
 
@@ -478,6 +492,7 @@ mod tests {
             uid: 1000,
             gid: 2000,
             env_files,
+            volumes: vec![],
         }
     }
 

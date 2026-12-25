@@ -81,6 +81,8 @@ fn output_bounded(cmd: &mut Command) -> std::process::Output {
 
 #[cfg(target_os = "linux")]
 struct Dirs {
+    /// 起動する CLI。
+    cli: PathBuf,
     base: PathBuf,
     state: PathBuf,
     images: PathBuf,
@@ -100,11 +102,26 @@ impl Dirs {
         let project = base.join("project");
         std::fs::create_dir_all(&project).expect("project");
         Self {
+            cli: PathBuf::from(env!("CARGO_BIN_EXE_fandhe-container")),
             state: base.join("state"),
             images,
             project,
             base,
         }
+    }
+
+    /// CLI を特権ランチャーの無いディレクトリへ置き直す。`target/debug` にランチャーもビルドされていると、CLI は
+    /// rootful のインストールとみなして named volume を断るため（SUP-14）。
+    fn rootless(tag: &str) -> Self {
+        let mut d = Self::new(tag);
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("fc-up-wiring-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("cli dir");
+        let cli = dir.join("fandhe-container");
+        std::fs::hard_link(&d.cli, &cli).expect("link the cli");
+        d.cli = cli;
+        d
     }
 
     fn write_toml(&self, body: &str) -> PathBuf {
@@ -121,7 +138,7 @@ impl Dirs {
     /// [`Dirs::up`] に環境変数 `envs` を足して起動する。
     fn up_env(&self, file: &Path, extra: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
         let out = output_bounded(
-            Command::new(env!("CARGO_BIN_EXE_fandhe-container"))
+            Command::new(&self.cli)
                 .arg("--root")
                 .arg(&self.state)
                 .arg("up")
@@ -130,6 +147,7 @@ impl Dirs {
                 .arg("--image-root")
                 .arg(&self.images)
                 .args(extra)
+                .env("XDG_DATA_HOME", self.base.join("data"))
                 .envs(envs.iter().copied()),
         );
         (
@@ -142,7 +160,7 @@ impl Dirs {
     /// `down --project-name shop` を実行し (終了コード, stdout, stderr) を返す。
     fn down(&self, file: &Path) -> (Option<i32>, String, String) {
         let out = output_bounded(
-            Command::new(env!("CARGO_BIN_EXE_fandhe-container"))
+            Command::new(&self.cli)
                 .arg("--root")
                 .arg(&self.state)
                 .args(["down", "--project-name", "shop", "--file"])
@@ -181,6 +199,11 @@ impl Dirs {
 impl Drop for Dirs {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.base);
+        // `rootless` が置き直した CLI だけを消す（元の CLI は `CARGO_TARGET_TMPDIR` の外にある）。
+        if self.cli.starts_with(env!("CARGO_TARGET_TMPDIR")) {
+            let _ = std::fs::remove_file(&self.cli);
+            let _ = self.cli.parent().map(std::fs::remove_dir);
+        }
     }
 }
 
@@ -1121,7 +1144,7 @@ fn stack8_cri7_4950_down_detaches_and_keeps_volumes() {
     let toml = d.write_toml(&service);
     up_shop(&d, &toml);
 
-    let root = d.base.join("data/fandhe-container/volumes");
+    let root = volume_root(&d);
     let state = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
         .expect("state");
     let volume_root = VolumeRoot::from_path(&root).expect("root");
@@ -1142,17 +1165,12 @@ fn stack8_cri7_4950_down_detaches_and_keeps_volumes() {
     }
     let kept = root.join("shop.db/_data/kept");
     std::fs::write(&kept, "user data").expect("kept");
-    let attachments = || {
-        std::fs::read_dir(root.join("shop.db/_attachments"))
-            .expect("attachments")
-            .count()
-    };
-    assert_eq!(attachments(), 2);
+    assert_eq!(attachments(&d, "shop.db"), 2);
 
     let (code, stdout, stderr) = d.down(&toml);
     let table = |result: &str| format!("SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\t{result}\n");
     assert_eq!((code, stdout), (Some(0), table("removed")), "{stderr}");
-    assert_eq!(attachments(), 1);
+    assert_eq!(attachments(&d, "shop.db"), 1);
     assert_eq!(std::fs::read(&kept).expect("kept"), b"user data");
     // 計測は `down` の終わりに書き出す（REPAIR-4）。
     let ops = std::fs::read_to_string(d.base.join("down-op.jsonl")).expect("op log");
@@ -1176,6 +1194,212 @@ fn stack8_cri7_4950_down_detaches_and_keeps_volumes() {
             code_line("PERMISSION_DENIED", message)
         )
     );
+}
+
+/// 試験用の named volume の管理ルート（`XDG_DATA_HOME` の下）。
+#[cfg(target_os = "linux")]
+fn volume_root(d: &Dirs) -> PathBuf {
+    d.base.join("data/fandhe-container/volumes")
+}
+
+/// `volume` の attach の記録の件数。
+#[cfg(target_os = "linux")]
+fn attachments(d: &Dirs, volume: &str) -> usize {
+    std::fs::read_dir(volume_root(d).join(volume).join("_attachments"))
+        .expect("attachments")
+        .count()
+}
+
+/// STACK-8・CRI-7・#4950: `up` は宣言した named volume を `<project>.<名前>` で作り、`config.json` に bind mount として
+/// 載せ、コンテナごとに 1 件の attach を記録する。`down` は記録だけを外して中身を残し、次の `up` は同じ中身を使う。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_cri7_4950_volumes_outlive_down() {
+    let d = Dirs::rootless("volumes");
+    let image = seed(&d);
+    let service = |name: &str, volumes: &str| {
+        format!(
+            "[services.{name}]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\nvolumes = [{volumes}]\n"
+        )
+    };
+    let both = format!(
+        "{}[volumes.db]\n[volumes.cache]\n",
+        service("web", "\"db:/data\", \"cache:/var/cache/:ro\"")
+    );
+    let toml = d.write_toml(&both);
+    let log = d.base.join("op.jsonl");
+    let envs = [("FANDHE_CONTAINER_OP_LOG", log.to_str().expect("utf8"))];
+    let (_, _, stderr) = d.up_env(&toml, &["--project-name", "shop"], &envs);
+    assert!(!stderr.contains("create subprocess"), "{stderr}");
+    let root = std::fs::canonicalize(volume_root(&d)).expect("volume root");
+    let config = || {
+        std::fs::read_to_string(d.state.join(".stack/bundles/shop.web/config.json"))
+            .expect("config.json")
+    };
+    let mount = |destination: &str, volume: &str, access: &str| {
+        format!(
+            "{{\"destination\":\"{destination}\",\"type\":\"bind\",\"source\":\"{}/{volume}/_data\",\"options\":[\"bind\",\"{access}\"]}}",
+            root.display()
+        )
+    };
+    let mounts = format!(
+        "\"mounts\":[{},{}]",
+        mount("/data", "shop.db", "rw"),
+        mount("/var/cache", "shop.cache", "ro")
+    );
+    assert!(config().contains(&mounts), "{}", config());
+    assert_eq!(
+        (attachments(&d, "shop.db"), attachments(&d, "shop.cache")),
+        (1, 1)
+    );
+    let ops = std::fs::read_to_string(&log).expect("op log");
+    assert!(
+        ops.contains("\"op\":\"volume_attach\",\"success\":2,\"failure\":0"),
+        "{ops}"
+    );
+
+    let kept = root.join("shop.db/_data/kept");
+    std::fs::write(&kept, "user data").expect("kept");
+    // 既にコンテナがある間の `up` は、マウント先が変わっていても attach の記録に触れない。
+    let records = || {
+        let mut names: Vec<_> = std::fs::read_dir(root.join("shop.db/_attachments"))
+            .expect("attachments")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = records();
+    let moved = d.write_toml(&format!("{}[volumes.db]\n", service("web", "\"db:/srv\"")));
+    let (code, _, stderr) = d.up(&moved, &["--project-name", "shop"]);
+    let exists = "a container for the service already exists (web)";
+    assert_eq!((code, stderr), (4, code_line("ALREADY_EXISTS", exists)));
+    assert_eq!(records(), before);
+    let toml = d.write_toml(&both);
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!(
+        (code, stdout.as_str()),
+        (
+            Some(0),
+            "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tremoved\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        (attachments(&d, "shop.db"), attachments(&d, "shop.cache")),
+        (0, 0)
+    );
+    assert_eq!(std::fs::read(&kept).expect("kept"), b"user data");
+
+    // 記録を残したままコンテナだけが消えても、次の `up` が付け直す（マウント先が変わっていても残さない）。
+    up_shop(&d, &toml);
+    std::fs::remove_dir_all(d.state.join("shop.web")).expect("remove the record");
+    let toml = d.write_toml(&format!("{}[volumes.db]\n", service("web", "\"db:/srv\"")));
+    up_shop(&d, &toml);
+    assert_eq!(
+        (attachments(&d, "shop.db"), attachments(&d, "shop.cache")),
+        (1, 0)
+    );
+    assert!(config().contains(&mount("/srv", "shop.db", "rw")));
+    assert_eq!(std::fs::read(&kept).expect("kept"), b"user data");
+}
+
+/// STACK-8・SEC-1・ERR-1・#4950: 使えない `volumes` は、ボリュームもコンテナも作る前に断る。`start` の検査で落ちる
+/// マウント先（予約先・重複・入れ子・遡り）も同じ。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_4950_bad_volumes_are_rejected_before_any_side_effect() {
+    let d = Dirs::rootless("bad-volumes");
+    let image = seed(&d);
+    let absolute = "service volume must be <name>:<absolute path>[:ro|:rw]: web";
+    let too_long = format!("\"db:/{}\"", "d".repeat(5000));
+    let unsupported = "host paths, anonymous volumes, and mount options other than ro and rw are not supported: web";
+    for (volumes, exit, code, message) in [
+        ("\"db\"", 2, "INVALID_ARGUMENT", absolute),
+        ("\"/srv:/data\"", 8, "UNIMPLEMENTED", unsupported),
+        (
+            "\"nope:/data\"",
+            2,
+            "INVALID_ARGUMENT",
+            "service references an undefined volume: web -> nope",
+        ),
+        (
+            too_long.as_str(),
+            2,
+            "INVALID_ARGUMENT",
+            "service name or service volume is too long",
+        ),
+        (
+            "\"db:/proc/x\"",
+            2,
+            "INVALID_ARGUMENT",
+            "mounts[0]: bind mount destination is reserved (/proc, /sys or /dev) (volumes): web",
+        ),
+        (
+            "\"db:/dev/termination-log\"",
+            2,
+            "INVALID_ARGUMENT",
+            "a volume cannot be mounted on /dev/termination-log (volumes): web",
+        ),
+        (
+            "\"db:/data\", \"db:/data/\"",
+            2,
+            "INVALID_ARGUMENT",
+            "mounts[1]: duplicate bind mount destination (volumes): web",
+        ),
+        (
+            "\"db:/data\", \"db:/data/sub\"",
+            2,
+            "INVALID_ARGUMENT",
+            "mounts[1]: nested bind mount destinations (volumes): web",
+        ),
+        (
+            "\"db:/data/../etc\"",
+            2,
+            "INVALID_ARGUMENT",
+            "guest path must not contain a \\\"..\\\" segment (volumes): web",
+        ),
+    ] {
+        let toml = d.write_toml(&format!(
+            "[services.web]\nimage = \"{image}\"\ncommand = [\"/bin/true\"]\nvolumes = [{volumes}]\n[volumes.db]\n"
+        ));
+        let (got, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+        assert_eq!(
+            (got, stdout.as_str(), stderr),
+            (exit, "", code_line(code, message)),
+            "{volumes}"
+        );
+        d.assert_no_side_effects();
+        assert!(!d.base.join("data").exists(), "{volumes}");
+    }
+}
+
+/// STACK-8・SEC-1・#4950: 状態ルートと重なる管理ルートのボリュームは、`start` まで進まずに断る。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_4950_volume_root_inside_the_state_root_is_rejected() {
+    let d = Dirs::rootless("volumes-in-state");
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/bin/true\"]\nvolumes = [\"db:/data\"]\n[volumes.db]\n"
+    ));
+    let state = d.state.to_str().expect("utf8");
+    let (code, _, stderr) = d.up_env(
+        &toml,
+        &["--project-name", "shop"],
+        &[("XDG_DATA_HOME", state)],
+    );
+    assert_eq!(
+        (code, stderr),
+        (
+            2,
+            code_line(
+                "INVALID_ARGUMENT",
+                "mounts[0]: bind mount source is a forbidden host path (volumes): web"
+            )
+        )
+    );
+    d.assert_no_side_effects();
 }
 
 /// STACK-8・NET-6・ERR-1・#5908: 実バイナリの `down` が、参照される定義を消して表に出す。2 回目は `absent`。使用中かを

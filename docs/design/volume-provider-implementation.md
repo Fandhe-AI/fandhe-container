@@ -2,7 +2,7 @@
 
 `VolumeProvider` の core 側実装を、どの TASK で・いつ行うかをオーナーが決めるための判断材料を整理する。
 
-> 位置づけ: **オーナー承認待ち（#2451）**。本書は判断材料であり決定ではない。決まるまで core に実装は無く（REPAIR-3）、IO-7 の比較ベンチは named volume を「ランタイム管理ディレクトリに置く相当構成」で計測する。
+> 位置づけ: **決定済み（#2451）**。担当は TASK-4 の追補（案 T2）、時期は MS-12（案 S2）、#110 は相当構成のまま（既存決定どおり）。実装は #4950。1〜9 節は決定時の判断材料で、当時の記述のまま残す。実装した範囲は 10 節。
 
 - 対象ビヘイビア: CRI-7・PLUG-1・IO-7（関連: D-14・REPAIR-3・OCI-5・STACK-1・REPAIR-5・SEC-5）
 - タスク: TASK-4（トレイト定義）・TASK-114（plugin 側。実装は core 側に残すと記載）・TASK-24.1 / 24.2（IO-7 比較）
@@ -75,3 +75,18 @@
 ## 9. spec 側で扱う事項
 
 新 TASK 番号の付与・CRI-7 カバレッジ表の更新（案 T1 の場合）。spec 側の変更は本リポでは決めず、オーナーへ報告する（spec-reference.md）。
+
+## 10. 実装した範囲（#4950）
+
+- core: `volume_store`（Linux 限定）。作成・照会・削除・attach・detach と、attach の記録。配置・信頼境界・制約はモジュールの doc
+- cli: `up` の `[volumes.<name>]` と、サービスの `volumes`（[stack-up-wiring.md](stack-up-wiring.md)「named volume」）。`down` は記録だけを外す
+- 置き場は rootless だけ。rootful の `up` が未実装（#5847）で、使う所が無い
+
+見送ったもの:
+
+| 項目 | 理由 |
+| ---- | ---- |
+| core から io への結線 | Linux の named volume は bind mount で、コンテナの読み書きはホストのカーネルへ直接届く。間に I/O 共有層を挟む所が無い。要るのは、実体を VM の境界の向こうに置く macOS / Windows だけ |
+| 実体での IO-7 の再計測 | 実体は「ランタイム管理ディレクトリへの bind mount」で、#110 が測る相当構成と経路が同じ。測り直しても新しい差は出ない |
+| 非 Linux | `UNIMPLEMENTED` のまま。実体の置き場は #5922 で決める |
+| ホストのパスの bind・`external`・`io-share` | `up` は `UNIMPLEMENTED` で断る |

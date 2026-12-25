@@ -106,8 +106,6 @@ mod precondition;
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-// 本試験が使うのは 1 層のイメージの公開だけ（ほかの項目は共有先の別の試験が使う）。
-#[allow(dead_code)]
 #[path = "support/image_fixture.rs"]
 mod image_fixture;
 

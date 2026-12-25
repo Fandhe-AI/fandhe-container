@@ -20,9 +20,11 @@ pub const MEDIA_TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 /// tar の 1 エントリ。
 pub enum Entry<'a> {
     /// 通常ファイル（パス・内容）。`.wh.<name>` の名前で whiteout になる。
+    // `start_stop_delete_real` は実行ファイルとディレクトリだけの層を組むので使わない。
+    #[allow(dead_code)]
     File(&'a str, &'a [u8]),
     /// 実行ビットつき（0755）の通常ファイル（パス・内容）。
-    // 組むのはコンテナを start する `local_image_gc` だけ。
+    // 組むのはコンテナを start する試験（`local_image_gc`・`start_stop_delete_real`）だけ。
     #[allow(dead_code)]
     Exec(&'a str, &'a [u8]),
     /// ディレクトリ（パス）。
@@ -172,6 +174,8 @@ pub fn seed_image_with_config(
 }
 
 /// 3 層の標準イメージの tar。下位の `etc/os` を 2 層目が上書きし、3 層目が `old/gone.txt` を whiteout で消す。
+// `start_stop_delete_real` は自前の 1 層だけを公開するので呼ばない。
+#[allow(dead_code)]
 #[cfg(target_os = "linux")]
 pub fn three_layer_tars() -> Vec<Vec<u8>> {
     vec![

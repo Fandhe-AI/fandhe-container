@@ -175,6 +175,23 @@ impl Dirs {
         )
     }
 
+    /// `volume rm <name>` を実行し (終了コード, stdout, stderr) を返す。計測は `volume-op.jsonl` へ書き出させる。
+    fn volume_rm(&self, name: &str) -> (Option<i32>, String, String) {
+        let out = output_bounded(
+            Command::new(&self.cli)
+                .arg("--root")
+                .arg(&self.state)
+                .args(["volume", "rm", name])
+                .env("XDG_DATA_HOME", self.base.join("data"))
+                .env("FANDHE_CONTAINER_OP_LOG", self.base.join("volume-op.jsonl")),
+        );
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
     /// 拒否の後も、bundle・ネットワーク定義・コンテナの記録が一切作られていない。
     fn assert_no_side_effects(&self) {
         assert!(
@@ -1181,6 +1198,80 @@ fn stack8_cri7_4950_down_detaches_and_keeps_volumes() {
             code_line("PERMISSION_DENIED", message)
         )
     );
+}
+
+/// CRI-7・ERR-1・SEC-4・#5921: 実バイナリの `volume rm` は、使用中のボリュームを消さずに `FAILED_PRECONDITION`（5）で
+/// 断り、無い名前・無い管理ルートは何も作らずに `NOT_FOUND`（3）で返す。他ユーザーが書ける管理ルートには触れない。
+/// 未使用のボリュームを消す経路は user namespace が要るので、実機前提の試験が確かめる。
+#[cfg(target_os = "linux")]
+#[test]
+fn cri7_err1_5921_volume_rm_refuses_attached_and_missing_volumes() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        AccessMode, ContainerId, GuestPath, VolumeAttachRequest, VolumeCreateRequest, VolumeName,
+        VolumeProvider as _, VolumeSource,
+    };
+    use fandhe_container_core::volume_store::{FileVolumeStore, VolumeRoot};
+
+    let d = Dirs::rootless("volume-rm");
+    let not_found = code_line("NOT_FOUND", "volume not found");
+    let refused = |name: &str, code: i32, line: &str| {
+        assert_eq!(
+            d.volume_rm(name),
+            (Some(code), String::new(), line.to_owned()),
+            "{name}"
+        );
+    };
+    refused("shop.db", 3, &not_found);
+    assert!(!d.base.join("data").exists() && !d.state.exists());
+
+    let root = volume_root(&d);
+    let state = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("state");
+    let volume_root = VolumeRoot::from_path(&root).expect("root");
+    let store = FileVolumeStore::open(&volume_root, &state, Default::default()).expect("store");
+    let volume = VolumeName::new("shop.db").expect("volume");
+    store
+        .create(&VolumeCreateRequest::new(volume.clone()))
+        .expect("create");
+    store
+        .attach(&VolumeAttachRequest::new(
+            ContainerId::new("shop.web").expect("id"),
+            VolumeSource::named(volume),
+            GuestPath::new("/data").expect("path"),
+            AccessMode::ReadWrite,
+        ))
+        .expect("attach");
+    let kept = root.join("shop.db/_data/kept");
+    std::fs::write(&kept, "user data").expect("kept");
+    let entries = || {
+        let mut names: Vec<_> = std::fs::read_dir(&root)
+            .expect("volume root")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = entries();
+
+    let attached = code_line("FAILED_PRECONDITION", "volume is still attached");
+    refused("shop.db", 5, &attached);
+    // 計測は `volume rm` の終わりに書き出す（REPAIR-4）。
+    let ops = std::fs::read_to_string(d.base.join("volume-op.jsonl")).expect("op log");
+    let failed = "\"op\":\"volume_remove\",\"success\":0,\"failure\":1,\"count\":1,";
+    assert_eq!(ops.matches(failed).count(), 1, "{ops}");
+    refused("shop.none", 3, &not_found);
+
+    // 他ユーザーが書ける管理ルートは信頼しない（SEC-4）。
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let exposed = "volume root must not be accessible by group or others";
+    refused("shop.db", 6, &code_line("PERMISSION_DENIED", exposed));
+    assert_eq!(
+        (entries(), attachments(&d, "shop.db")),
+        (before, 1),
+        "nothing is removed or left behind"
+    );
+    assert_eq!(std::fs::read(&kept).expect("kept"), b"user data");
 }
 
 /// 試験用の named volume の管理ルート（`XDG_DATA_HOME` の下）。

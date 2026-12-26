@@ -810,6 +810,7 @@ mod linux {
     }
 
     /// 失敗時の後始末。CLI の `stop`・`delete`・`volume rm` を期限つきで呼び、作業ディレクトリを消す。
+    /// 1 つでも削除を確かめられないコンテナがあれば、作業ディレクトリを残す（回収に必要な記録を失わない）。
     /// `state.json` の pid へ生の kill は送らない（PID 再利用で無関係なプロセスを止めない。SEC-1）。
     /// プローブは寿命 60 秒で自ら終わり、supervisor も続いて終わる。
     struct Cleanup {
@@ -818,49 +819,53 @@ mod linux {
         root: String,
         id: String,
         armed: bool,
+        /// `up` が作ったコンテナのうち、消えたことを確かめていないもの。
+        up_ids: Vec<&'static str>,
+    }
+
+    impl Cleanup {
+        /// コンテナを止めて消す。戻り値は、削除を確かめられたか。
+        fn stop_and_delete(&self, id: &str) -> bool {
+            if let Err(e) = run_cli(&self.cli, &["--root", &self.root, "stop", id], CLI_TIMEOUT) {
+                eprintln!("start_stop_delete_real: cleanup stop failed ({id}): {e}");
+            }
+            // stop が失敗していても回収を試みるため、delete は成功（終了コード 0）まで期限内で再試行する。
+            let mut last = String::from("not attempted");
+            let ok = wait_until(STATE_TIMEOUT, "cleanup delete to succeed", || {
+                match run_cli(
+                    &self.cli,
+                    &["--root", &self.root, "delete", id],
+                    CLI_TIMEOUT,
+                ) {
+                    Ok(o) if o.code == Some(0) => return true,
+                    Ok(o) => last = format!("exit {:?} stderr={:?}", o.code, o.stderr),
+                    Err(e) => last = e,
+                }
+                false
+            });
+            if let Err(e) = &ok {
+                eprintln!(
+                    "start_stop_delete_real: cleanup delete failed ({id}: {e}; last: {last}); leaving {} for diagnosis",
+                    self.work.display()
+                );
+            }
+            ok.is_ok()
+        }
     }
 
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            if self.armed {
-                if let Err(e) = run_cli(
-                    &self.cli,
-                    &["--root", &self.root, "stop", &self.id],
-                    CLI_TIMEOUT,
-                ) {
-                    eprintln!("start_stop_delete_real: cleanup stop failed: {e}");
-                }
-                // stop が失敗していても回収を試みるため、delete は成功（終了コード 0）まで期限内で再試行する。
-                // 回収できなければ状態ルートを残して診断先を示す（回収に必要な記録を失わない）。
-                let mut last = String::from("not attempted");
-                let ok = wait_until(
-                    STATE_TIMEOUT,
-                    "cleanup delete to succeed",
-                    || match run_cli(
-                        &self.cli,
-                        &["--root", &self.root, "delete", &self.id],
-                        CLI_TIMEOUT,
-                    ) {
-                        Ok(o) if o.code == Some(0) => true,
-                        Ok(o) => {
-                            last = format!("exit {:?} stderr={:?}", o.code, o.stderr);
-                            false
-                        }
-                        Err(e) => {
-                            last = e;
-                            false
-                        }
-                    },
-                );
-                if let Err(e) = ok {
-                    eprintln!(
-                        "start_stop_delete_real: cleanup delete failed ({e}; last: {last}); leaving {} for diagnosis",
-                        self.work.display()
-                    );
-                    return;
-                }
+            let id = self.armed.then_some(self.id.as_str());
+            // 1 つが失敗しても残りの回収は試みる。
+            let left = id
+                .into_iter()
+                .chain(self.up_ids.iter().copied())
+                .filter(|id| !self.stop_and_delete(id))
+                .count();
+            if left > 0 {
+                return;
             }
-            if let Err(e) = remove_left_volume(&self.cli, &self.root, &self.work, &self.id) {
+            if let Err(e) = remove_left_volumes(&self.cli, &self.root, &self.work, &self.id) {
                 eprintln!("start_stop_delete_real: cleanup volume rm failed: {e}");
             }
             if let Err(e) = fs::remove_dir_all(&self.work) {
@@ -954,6 +959,7 @@ mod linux {
             root: root_s.clone(),
             id: id_s.clone(),
             armed: false,
+            up_ids: Vec::new(),
         };
 
         // CLI と supervisor を 0755 でコピーする。特権ランチャーは置かない（置くと rootful 経路に入る）。
@@ -1955,27 +1961,32 @@ mod linux {
 
     /// 失敗時の後始末。残った named volume を、attach の記録を外してから実バイナリの `volume rm` に消させる。
     /// subuid の所有の木は実行ユーザーの `remove_dir_all` では消せないため（#5921）。
-    fn remove_left_volume(cli: &Path, root_s: &str, work: &Path, id: &str) -> Result<(), String> {
+    ///
+    /// - 前提: `id` と `up` のコンテナは、どれも削除済みか未作成
+    fn remove_left_volumes(cli: &Path, root_s: &str, work: &Path, id: &str) -> Result<(), String> {
         let data_home = work.join("data");
-        if !data_home
-            .join("fandhe-container/volumes")
-            .join(VOLUME_NAME)
-            .exists()
-        {
-            return Ok(());
+        let place = data_home.join("fandhe-container/volumes");
+        for name in [VOLUME_NAME, UP_SECOND_VOLUME] {
+            if !place.join(name).exists() {
+                continue;
+            }
+            let volumes = open_volumes(&data_home, Path::new(root_s))?;
+            for id in [id, UP_CONTAINER, UP_SECOND_CONTAINER] {
+                let id = ContainerId::new(id).map_err(|e| format!("id: {e:?}"))?;
+                volumes
+                    .detach_container(&id)
+                    .map_err(|e| format!("detach the volume: {e:?}"))?;
+            }
+            let out = run_cli_env(
+                cli,
+                &["--root", root_s, "volume", "rm", name],
+                &[("XDG_DATA_HOME", &data_home)],
+                b"",
+                CLI_TIMEOUT,
+            )?;
+            expect_ok(&out, "volume rm")?;
         }
-        let id = ContainerId::new(id).map_err(|e| format!("id: {e:?}"))?;
-        open_volumes(&data_home, Path::new(root_s))?
-            .detach_container(&id)
-            .map_err(|e| format!("detach the volume: {e:?}"))?;
-        let out = run_cli_env(
-            cli,
-            &["--root", root_s, "volume", "rm", VOLUME_NAME],
-            &[("XDG_DATA_HOME", &data_home)],
-            b"",
-            CLI_TIMEOUT,
-        )?;
-        expect_ok(&out, "volume rm")
+        Ok(())
     }
 
     /// `up` と同じ形（置き場は `<data_home>/fandhe-container/volumes`）で named volume を作り、`id` へ attach する。
@@ -2122,7 +2133,6 @@ mod linux {
         let (cli, root) = (c.cli.clone(), c.root.clone());
         let file = file.to_str().ok_or("project path is not UTF-8")?;
         let images = images.to_str().ok_or("image root is not UTF-8")?;
-        let record = Path::new(&root).join(UP_CONTAINER);
         let run = |command: &str, extra: &[&str]| {
             let head = ["--root", &root, command, "--project-name", "ssd", "--file"];
             run_cli_env(
@@ -2143,7 +2153,7 @@ mod linux {
             )
         };
 
-        c.id = UP_CONTAINER.to_string();
+        c.up_ids = vec![UP_CONTAINER, UP_SECOND_CONTAINER];
         let up = || {
             let want = format!(
                 "SERVICE\tCONTAINER\tNETWORK\nweb\t{UP_CONTAINER}\t-\nzeb\t{UP_SECOND_CONTAINER}\t-\n"
@@ -2162,9 +2172,10 @@ mod linux {
             check_subordinate_tree(data)
         };
         let started = up();
-        // `down` は起動の成否によらず呼ぶ（後始末の `Cleanup` は `web` しか知らない）。残っていれば後始末が止めて消す。
+        // `down` は起動の成否によらず呼ぶ。記録が無いと言い切れないコンテナは、後始末が止めて消す。
         let out = run("down", &["--volumes"]);
-        c.armed = record.exists();
+        c.up_ids
+            .retain(|id| !matches!(Path::new(&root).join(id).try_exists(), Ok(false)));
         started?;
         let want = format!(
             "SERVICE\tCONTAINER\tRESULT\nzeb\t{UP_SECOND_CONTAINER}\tremoved\n\
@@ -2172,7 +2183,10 @@ mod linux {
              VOLUME\tRESULT\n{VOLUME_NAME}\tremoved\n{UP_SECOND_VOLUME}\tremoved\n"
         );
         expect_table(&out?, "down --volumes", &want)?;
-        expect(!c.armed, "state dir remains after down --volumes")?;
+        expect(
+            c.up_ids.is_empty(),
+            &format!("state dirs remain after down --volumes: {:?}", c.up_ids),
+        )?;
         expect_empty_volume_root(data_home, "down --volumes")
     }
 

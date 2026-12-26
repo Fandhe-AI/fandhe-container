@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use fandhe_container_core::oci_runtime::{
     BundleWriteLock, lock_bundle_for_write, parse_config_bytes,
 };
+use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{ErrorCode, ListStateRequest, MAX_PAGE_SIZE, StateStore};
 use fandhe_container_oci::error::OciErrorCode;
 use fandhe_container_oci::layer::extract::ExtractRoot;
@@ -35,7 +36,7 @@ use fandhe_container_stack::cli::up::ProjectName;
 use super::super::list_logs::MAX_LIST_PAGES;
 use super::super::stop_delete::warn_up_env_removal;
 use super::prepare::{Prepared, env_file_name};
-use super::run::{display_name, name_pair};
+use super::run::{PREPARE_TIMEOUT, display_name, name_pair};
 use crate::error::CliError;
 use crate::json::json_escape;
 
@@ -405,7 +406,7 @@ fn scan_bundle_users(store: &dyn StateStore, targets: &[ScanTarget<'_>]) -> Vec<
     uses
 }
 
-/// `ids` のうち、`env/` が残り、別の ID の記録が使っていると確かめられた bundle の ID を返す（`down` 用。SEC-1・#5949）。
+/// `ids` のうち、`env/` が残り、別の ID の記録が使っていると確かめられた bundle の ID を返す（SEC-1・#5949）。
 ///
 /// - 前提: [`ProjectLock`] の保持中に、`env/` を消す前に呼ぶ
 /// - 確かめられない bundle は含めない。`env/` は `up` が残した資格情報を含みうるので、消す側へ倒す
@@ -483,24 +484,46 @@ impl Drop for EnvDirGuard {
 /// `delete` の成功後に、ガードが走らず（`up` の SIGKILL 等）残った `env/` を消す（STACK-8・SEC-1）。
 ///
 /// - 対象: `up` の ID（`<project>.<service>`）で `env/` が残っているときだけ。ほかは何も作らずに成功
-/// - エラー: 同じプロジェクトの `up` が実行中なら、使用中の `env/` を消さないよう `FAILED_PRECONDITION`
-/// - 期限: [`bounded_io`] で待つ（REPAIR-5）。作業スレッドを作れないときも panic せず、期限切れと同じ `TIMEOUT`
-///   （共有の `BoundedFailure::Unfinished` が両者を区別しないため）
+/// - エラー: 同じプロジェクトの `up`・`down` が実行中なら `FAILED_PRECONDITION`、別の ID の記録が bundle を使っていれば
+///   `ALREADY_EXISTS`。どちらも `env/` を残す
+/// - 走査を期限切れを含めて終えられない・確かめられないときは、資格情報を残さないよう消す（`down` と同じ規則。#5956）
+/// - 期限: [`bounded_io`] で待つ（REPAIR-5）。作業スレッドを作れないときも panic せず `TIMEOUT`
 pub(in crate::commands) fn remove_env_after_delete(
     state_root: &Path,
     id: &str,
 ) -> Result<(), CliError> {
-    let (root, id) = (state_root.to_path_buf(), id.to_owned());
-    bounded_io(ENV_CLEANUP_TIMEOUT, move || remove_leftover_env(&root, &id))
+    let target = || (state_root.to_path_buf(), id.to_owned());
+    let (root, name) = target();
+    let Some(_lock) = bounded_io(ENV_CLEANUP_TIMEOUT, move || lock_leftover_env(&root, &name))?
+    else {
+        return Ok(());
+    };
+    // 走査は記録の数だけ伸びるので、削除の期限に含めない。ストアは作業スレッドの中で開き直す。
+    let (root, name) = target();
+    let foreign = bounded_io(PREPARE_TIMEOUT, move || {
+        let store = StateRoot::from_override(root.clone())
+            .and_then(FileStateStore::open)
+            .map_err(CliError::from)?;
+        Ok(env_dirs_in_foreign_use(&store, &root, &[name]))
+    })
+    .unwrap_or_default();
+    if !foreign.is_empty() {
+        return Err(CliError::new(
+            ErrorCode::AlreadyExists,
+            "the service bundle is used by another container",
+        ));
+    }
+    let (root, name) = target();
+    bounded_io(ENV_CLEANUP_TIMEOUT, move || remove_env_dir(&root, &name))
 }
 
-/// [`remove_env_after_delete`] の本体（ブロックしうる）。
-fn remove_leftover_env(state_root: &Path, id: &str) -> Result<(), CliError> {
+/// `up` の ID で `env/` が残っていれば、プロジェクトのロックを取って返す（ブロックしうる）。消すものが無ければ `None`。
+fn lock_leftover_env(state_root: &Path, id: &str) -> Result<Option<ProjectLock>, CliError> {
     let Some(project) = id
         .split_once('.')
         .and_then(|(p, _)| ProjectName::new(p).ok())
     else {
-        return Ok(());
+        return Ok(None);
     };
     // 種別が違う（symlink 等）ときも残骸として消す側へ進む。
     let absent = match open_bundle(state_root, id)? {
@@ -508,10 +531,9 @@ fn remove_leftover_env(state_root: &Path, id: &str) -> Result<(), CliError> {
         None => true,
     };
     if absent {
-        return Ok(());
+        return Ok(None);
     }
-    let _lock = ProjectLock::acquire(state_root, project.as_str())?;
-    remove_env_dir(state_root, id)
+    ProjectLock::acquire(state_root, project.as_str()).map(Some)
 }
 
 /// `<state_root>/.stack/bundles/<id>` を無ければ作り、fd 起点（symlink を辿らない）で開く。
@@ -1042,6 +1064,36 @@ mod tests {
         assert_eq!(e.code(), ErrorCode::FailedPrecondition);
         assert!(env.join("0.env").exists());
         drop(lock);
+        remove_env_after_delete(&s.0, "shop.web").expect("removed");
+        assert!(!env.exists());
+    }
+
+    /// STACK-8・SEC-1・#5956: 別の ID の記録が使う bundle でも、状態ストアを開けず確かめられなければ `delete` は `env/` を
+    /// 消す。開ければ残して `ALREADY_EXISTS`。
+    #[test]
+    fn stack8_sec1_5956_env_removal_after_delete_when_the_store_cannot_be_opened() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let s = Scratch::new("delete-foreign");
+        let chmod = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        chmod(&s.0, 0o700);
+        // 採番の初期化は空のルートでだけ行われるので、`.stack` より先に開く。
+        let store = FileStateStore::open(StateRoot::from_override(s.0.clone()).expect("root"))
+            .expect("store");
+        let env = leftover_env(&s.0, "shop.web");
+        chmod(&s.0.join(STACK_DIR), 0o700);
+        let status = ContainerStatus::created(ContainerId::new("other").expect("id"), None);
+        let bundle = env.parent().expect("bundle").to_path_buf();
+        let req = CreateStateRequest::new(status, bundle).expect("request");
+        store.create(&req).expect("record");
+
+        let e = remove_env_after_delete(&s.0, "shop.web").expect_err("shared");
+        assert_eq!(e.code(), ErrorCode::AlreadyExists);
+        assert!(env.join("0.env").exists());
+
+        // 0700 でない状態ルートは、ストアが開くのを断る。
+        chmod(&s.0, 0o755);
         remove_env_after_delete(&s.0, "shop.web").expect("removed");
         assert!(!env.exists());
     }

@@ -2020,6 +2020,71 @@ fn stack8_sec1_4787_delete_removes_env_left_by_an_interrupted_up() {
     assert!(env_of("shop.db").join("0.env").exists());
 }
 
+/// STACK-8・SEC-1・ERR-1・#5956: 別の ID の記録が使う bundle の `env/` は `delete` が残し、`ALREADY_EXISTS` の警告を 1 行
+/// 出す。終了コードは変わらない。別の bundle のとき・確かめられないとき（相手を stat できない・一覧の失敗）は消す。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_5956_delete_keeps_env_of_a_bundle_used_by_another_container() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        ContainerId, ContainerStatus, CreateStateRequest, StateStore as _,
+    };
+    let d = Dirs::new("delete-foreign");
+    let store = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("store");
+    let record = |id: &str, bundle: &Path| {
+        let status = ContainerStatus::stopped(ContainerId::new(id).expect("id"), Some(0));
+        let req = CreateStateRequest::new(status, bundle.to_path_buf()).expect("request");
+        store.create(&req).expect("record");
+    };
+    let bundle = d.state.join(".stack/bundles/shop.web");
+    let env = bundle.join("env");
+    std::fs::create_dir_all(&bundle).expect("bundle");
+    let alias = d.base.join("alias");
+    std::os::unix::fs::symlink(&bundle, &alias).expect("alias");
+    let elsewhere = d.base.join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("elsewhere");
+    // 通常ファイルの下の経路は、実行者の権限に依らず `NotFound` 以外で stat に失敗する。
+    let file = d.base.join("file");
+    std::fs::write(&file, "x").expect("file");
+    let unreadable = file.join("bundle");
+    let other = d.state.join("other");
+
+    let warning = "{\"level\":\"warn\",\"event\":\"up_env_removal_failed\",\"code\":\"ALREADY_EXISTS\",\"message\":\"service env files removal failed; leftover files may remain\"}\n";
+    for (path, broken, kept) in [
+        (&bundle, false, true),
+        (&alias, false, true),
+        (&elsewhere, false, false),
+        (&unreadable, false, false),
+        (&bundle, true, false),
+    ] {
+        let case = format!("{path:?} broken={broken}");
+        std::fs::create_dir_all(&env).expect("env");
+        std::fs::write(env.join("mine.env"), "TOKEN=dummy\n").expect("mine.env");
+        d.seal_stack_dir();
+        record("shop.web", &bundle);
+        record("other", path);
+        if broken {
+            let entry = std::fs::read_dir(&other).expect("record dir").next();
+            let entry = entry.expect("record file").expect("entry").path();
+            std::fs::write(entry, "broken").expect("break the record");
+        }
+        let out = output_bounded(
+            Command::new(env!("CARGO_BIN_EXE_fandhe-container"))
+                .arg("--root")
+                .arg(&d.state)
+                .args(["delete", "shop.web"]),
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let expected = if kept { warning } else { "" };
+        assert_eq!((out.status.code(), &*stderr), (Some(0), expected), "{case}");
+        assert_eq!(env.join("mine.env").exists(), kept, "{case}");
+        assert_eq!(env.exists(), kept, "{case}");
+        assert!(other.exists(), "{case}");
+        std::fs::remove_dir_all(&other).expect("remove the record");
+    }
+}
+
 /// `down --project-name shop --volumes` を実行し (終了コード, stdout, stderr) を返す。
 #[cfg(target_os = "linux")]
 fn down_volumes(d: &Dirs, file: &Path) -> (Option<i32>, String, String) {

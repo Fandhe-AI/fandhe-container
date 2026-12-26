@@ -652,7 +652,7 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         }
     }
 
-    // `rootfs/` が残る bundle を別の ID の記録が指していれば、作り直して壊す前に断る（STACK-8・SEC-1・#5915）。
+    // サービスの bundle を別の ID の記録が指していれば、作り直して壊す前に断る（STACK-8・SEC-1・#5949）。
     let scan_store = Arc::clone(&store);
     let scan_root = state_root.clone();
     let targets: Vec<(String, String)> = prepared

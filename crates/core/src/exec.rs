@@ -4419,32 +4419,45 @@ mod tests {
         );
     }
 
-    /// CORE-1: rootfs の祖先に実行権限のみ（読み取り不可）の
-    /// ディレクトリがあっても、マウント先まで辿って fd を固定できる。mount(2) を呼ばない
-    /// 走査部だけを検証する。uid 0 では DAC を迂回して判別力がないため、適用外と記録する（#5958）。
-    #[test]
-    fn open_dir_beneath_traverses_execute_only_ancestor() {
-        if crate::test_support::skip_if_uid0(
-            "open_dir_beneath_traverses_execute_only_ancestor",
-            "uid 0 can read execute-only directories",
-        ) {
-            return;
-        }
+    /// 実行権限のみ（0o100）の `xonly` の下に `root/proc` を作り、`xonly` のパスと合わせて返す。
+    fn execute_only_ancestor(label: &str) -> (TempTree, PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
-        let mut t = TempTree::new("xonly");
+        let mut t = TempTree::new(label);
         let xonly = t.base.join("xonly");
-        let root = xonly.join("root");
-        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::create_dir_all(xonly.join("root/proc")).unwrap();
         std::fs::set_permissions(&xonly, std::fs::Permissions::from_mode(0o100)).unwrap();
         t.restore.push(xonly.clone());
-        // 前提の確認: 読み取りで開く方式ではこの祖先を開けない（修正前の失敗条件）。
-        let err = std::fs::read_dir(&xonly).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        (t, xonly)
+    }
+
+    /// CORE-1: rootfs の祖先に実行権限のみ（読み取り不可）の
+    /// ディレクトリがあっても、マウント先まで辿って fd を固定できる。mount(2) を呼ばない
+    /// 走査部だけを検証する（uid 0 で実行されてもホストにマウントしないため）。uid 0 では DAC を
+    /// 迂回するが、走査と fd の参照先の照合は uid によらず行う。
+    #[test]
+    fn open_dir_beneath_traverses_execute_only_ancestor() {
+        let (_t, xonly) = execute_only_ancestor("xonly");
+        let root = xonly.join("root");
         let fd = open_dir_beneath(&root, &[OsStr::new("proc")]).unwrap();
         assert_eq!(
             std::fs::read_link(format!("/proc/thread-self/fd/{}", fd.as_raw_fd())).unwrap(),
             root.join("proc")
         );
+    }
+
+    /// CORE-1: 上の試験の前提。読み取りで開く方式では実行権限のみの祖先を開けない（修正前の失敗条件）。
+    /// uid 0 では権限が効かず確かめられないので、別の試験にして適用外と記録する（#5958）。
+    #[test]
+    fn core1_execute_only_ancestor_is_not_readable() {
+        if crate::test_support::skip_if_uid0(
+            "core1_execute_only_ancestor_is_not_readable",
+            "uid 0 can read execute-only directories",
+        ) {
+            return;
+        }
+        let (_t, xonly) = execute_only_ancestor("xonly-read");
+        let err = std::fs::read_dir(&xonly).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     /// 走査の途中に symlink があれば、実体がディレクトリでも拒否する（パス差し替え対策）。

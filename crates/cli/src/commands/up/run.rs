@@ -682,6 +682,7 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         pasta_args: pasta_args(global),
         image_root: args.image_root.clone(),
         state_root,
+        store: store.clone(),
         prepared,
         ledger: Rc::clone(&ledger),
         create_deadline,

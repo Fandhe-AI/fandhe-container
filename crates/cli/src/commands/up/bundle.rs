@@ -24,7 +24,9 @@ use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use fandhe_container_core::oci_runtime::parse_config_bytes;
+use fandhe_container_core::oci_runtime::{
+    BundleWriteLock, lock_bundle_for_write, parse_config_bytes,
+};
 use fandhe_container_core::traits::{ErrorCode, ListStateRequest, MAX_PAGE_SIZE, StateStore};
 use fandhe_container_oci::error::OciErrorCode;
 use fandhe_container_oci::layer::extract::ExtractRoot;
@@ -279,7 +281,8 @@ pub(in crate::commands) fn rootfs_residue(state_root: &Path, id: &str) -> Result
 /// `services` は（サービス名, コンテナ ID）。[`write_bundle`] は `config.json` と `env/` を作り直すので、手の
 /// `create --bundle` で同じ bundle を使うコンテナがあると、その中身を失う。
 ///
-/// - 前提: [`ProjectLock`] の保持中で、`services` の ID の記録が無いと確かめた後、副作用の前に呼ぶ
+/// - 前提: [`ProjectLock`] の保持中で、`services` の ID の記録が無いと確かめた後に呼ぶ。1 回目は副作用の前に全サービス
+///   を、2 回目は [`lock_bundle`] の保持中・書き込みの前にそのサービスだけを見る（間にできた記録を見つける。#5949）
 /// - 確かめられないとき（一覧の失敗・ページ数の上限・相手の bundle を stat できない）も同じコードで断る。使われて
 ///   いないと言えない bundle を壊さないため。同じ条件で core も `rootfs/` を回収せず、続く `create` は必ず失敗する
 ///   ので、断って困る構成は無い
@@ -520,6 +523,34 @@ fn remove_leftover_env(state_root: &Path, id: &str) -> Result<(), CliError> {
     remove_env_dir(state_root, id)
 }
 
+/// `<state_root>/.stack/bundles/<id>` を無ければ作り、fd 起点（symlink を辿らない）で開く。
+fn ensure_bundle_dir(state_root: &Path, id: &str) -> Result<ExtractRoot, CliError> {
+    let mut dir = ExtractRoot::open_existing_dir(state_root).map_err(|e| oci_failure(&e))?;
+    for name in [STACK_DIR, BUNDLES_DIR, id] {
+        dir.ensure_child_dir(name, 0o700)
+            .map_err(|e| oci_failure(&e))?;
+        dir = dir
+            .open_child_dir(name)
+            .map_err(|e| oci_failure(&e))?
+            .ok_or_else(|| {
+                CliError::new(ErrorCode::Internal, "failed to prepare the service bundle")
+            })?;
+    }
+    Ok(dir)
+}
+
+/// `id` の bundle のディレクトリを用意し、書き換えの間持つ所有ロックを取る（SEC-1・STACK-8・#5949）。
+///
+/// - 効果: 保持中は、手の `create --bundle` が同じ bundle を指す記録を作れない。[`check_not_shared`] をもう一度通してから
+///   書けば、検査と書き込みの間に記録ができることは無い（展開中でまだ記録の無い `create --unpack` は見えない）
+/// - 前提: 子の `create` を呼ぶ前に drop する（`create` も同じロックを取る）
+/// - エラー: 1 秒待っても取れなければ `FAILED_PRECONDITION`
+pub(super) fn lock_bundle(state_root: &Path, id: &str) -> Result<BundleWriteLock, CliError> {
+    ensure_bundle_dir(state_root, id)?;
+    lock_bundle_for_write(&state_root.join(STACK_DIR).join(BUNDLES_DIR).join(id))
+        .map_err(|e| CliError::new(e.code(), "failed to lock the service bundle"))
+}
+
 /// `state_root` 配下に `p` の bundle を用意する。`state_root` は開いた状態ストアの正規パス。
 pub(super) fn write_bundle(state_root: &Path, p: &Prepared) -> Result<BundlePaths, CliError> {
     // 書く前に core の検証へ通す（手組みの誤りを fail-closed にする）。
@@ -531,29 +562,8 @@ pub(super) fn write_bundle(state_root: &Path, p: &Prepared) -> Result<BundlePath
         )
     })?;
 
-    let missing = || CliError::new(ErrorCode::Internal, "failed to prepare the service bundle");
-    let root = ExtractRoot::open_existing_dir(state_root).map_err(|e| oci_failure(&e))?;
-    root.ensure_child_dir(STACK_DIR, 0o700)
-        .map_err(|e| oci_failure(&e))?;
-    let stack = root
-        .open_child_dir(STACK_DIR)
-        .map_err(|e| oci_failure(&e))?
-        .ok_or_else(missing)?;
-    stack
-        .ensure_child_dir(BUNDLES_DIR, 0o700)
-        .map_err(|e| oci_failure(&e))?;
-    let bundles = stack
-        .open_child_dir(BUNDLES_DIR)
-        .map_err(|e| oci_failure(&e))?
-        .ok_or_else(missing)?;
     let id = p.id.as_str();
-    bundles
-        .ensure_child_dir(id, 0o700)
-        .map_err(|e| oci_failure(&e))?;
-    let dir = bundles
-        .open_child_dir(id)
-        .map_err(|e| oci_failure(&e))?
-        .ok_or_else(missing)?;
+    let dir = ensure_bundle_dir(state_root, id)?;
 
     // 残った `rootfs/` には触れない。消してよい木かは、続く `create --unpack` の中で core が確かめる（OCI-7）。
     dir.unlink_child_file("config.json")
@@ -565,7 +575,9 @@ pub(super) fn write_bundle(state_root: &Path, p: &Prepared) -> Result<BundlePath
     let env = dir
         .open_child_dir(ENV_DIR)
         .map_err(|e| oci_failure(&e))?
-        .ok_or_else(missing)?;
+        .ok_or_else(|| {
+            CliError::new(ErrorCode::Internal, "failed to prepare the service bundle")
+        })?;
     for (n, body) in p.env_files.iter().enumerate() {
         write_private(&env, &env_file_name(n), body)?;
     }

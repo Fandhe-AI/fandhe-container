@@ -641,16 +641,10 @@ jobs:
           && '[{"os": "ubuntu-latest", "part": "all", "name": "platform-ci (ubuntu-latest)"},
           {"os": "windows-latest", "part": "all", "name": "platform-ci (windows-latest)"}]'
           || github.event_name == 'workflow_dispatch'
-          && '[{"os": "ubuntu-latest", "part": "checks", "name": "platform-ci (ubuntu-latest)"},
-          {"os": "ubuntu-latest", "part": "cargo-test", "name": "platform-ci (ubuntu-latest, cargo-test)"},
-          {"os": "ubuntu-latest", "part": "integration", "name": "platform-ci (ubuntu-latest, integration)"},
-          {"os": "ubuntu-latest", "part": "real-machine", "name": "platform-ci (ubuntu-latest, real-machine)"},
-          {"os": "macos-latest", "part": "checks+integration", "name": "platform-ci (macos-latest)"},
-          {"os": "macos-latest", "part": "cargo-test+real-machine", "name": "platform-ci (macos-latest, cargo-test)"},
-          {"os": "windows-latest", "part": "checks+integration", "name": "platform-ci (windows-latest)"},
-          {"os": "windows-latest", "part": "cargo-test+real-machine", "name": "platform-ci (windows-latest, cargo-test)"},
-          {"os": "ubuntu-24.04-arm", "part": "checks+integration", "name": "platform-ci (ubuntu-24.04-arm)"},
-          {"os": "ubuntu-24.04-arm", "part": "cargo-test+real-machine", "name": "platform-ci (ubuntu-24.04-arm, cargo-test)"}]'
+          && '[{"os": "ubuntu-latest", "part": "all", "name": "platform-ci (ubuntu-latest)"},
+          {"os": "macos-latest", "part": "all", "name": "platform-ci (macos-latest)"},
+          {"os": "windows-latest", "part": "all", "name": "platform-ci (windows-latest)"},
+          {"os": "ubuntu-24.04-arm", "part": "all", "name": "platform-ci (ubuntu-24.04-arm)"}]'
           || github.event_name == 'pull_request'
           && '[{"os": "ubuntu-latest", "part": "checks", "name": "platform-ci (ubuntu-latest)"},
           {"os": "ubuntu-latest", "part": "integration", "name": "platform-ci (ubuntu-latest, integration)"},

@@ -308,7 +308,10 @@ mod tests {
         let e = acquire_instance_lock_in(&t.0, Duration::ZERO).expect_err("busy");
         assert_eq!(e.code(), ErrorCode::Timeout);
         assert_eq!(e.message(), MSG_INSTANCE_LOCK_BUSY);
-        drop(dup);
+        // close に頼らず明示 unlock で外す。並行する試験の `Command::spawn` の子は exec まで fd の複製を持ち、
+        // close だけでは待ち 0 の次の取得が `Timeout` になりうる（#5939）。`dup` は試験の終わりまで開いたままにし、
+        // unlock を外すと必ず落ちるようにする。
+        dup.unlock().expect("unlock plain");
 
         let l = acquire_instance_lock_in(&t.0, Duration::ZERO).expect("acquire");
         let dup = l.clone_file_for_test();

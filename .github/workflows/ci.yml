@@ -656,9 +656,11 @@ jobs:
           {"os": "macos-latest", "part": "checks+integration", "name": "platform-ci (macos-latest)"},
           {"os": "macos-latest", "part": "cargo-test+real-machine", "name": "platform-ci (macos-latest, cargo-test)"},
           {"os": "windows-latest", "part": "checks+integration", "name": "platform-ci (windows-latest)"},
-          {"os": "windows-latest", "part": "cargo-test+real-machine", "name": "platform-ci (windows-latest, cargo-test)"},
+          {"os": "windows-latest", "part": "cargo-test+real-machine",
+          "name": "platform-ci (windows-latest, cargo-test)"},
           {"os": "ubuntu-24.04-arm", "part": "checks+integration", "name": "platform-ci (ubuntu-24.04-arm)"},
-          {"os": "ubuntu-24.04-arm", "part": "cargo-test+real-machine", "name": "platform-ci (ubuntu-24.04-arm, cargo-test)"}]') }}
+          {"os": "ubuntu-24.04-arm", "part": "cargo-test+real-machine",
+          "name": "platform-ci (ubuntu-24.04-arm, cargo-test)"}]') }}
     runs-on: ${{ matrix.os }}
     # ハングしたジョブの無期限実行を防ぐ多層防御。ubuntu は 35 分、macOS・Windows は 60 分（#3505）。
     # ubuntu ではランナー VM ごと止まる間欠事象があり、止まるとステップの timeout-minutes が効かず
@@ -1517,7 +1519,9 @@ jobs:
       # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由）。
       # 本ステップは arm64 の Linux の leg（main への push と workflow_dispatch）で実行する
       - name: 期限つき実行補助の自己テスト（#3505。arm64 の Linux。x86_64 の ubuntu は bench-regression）
-        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
+        if: >-
+          runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
+          && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make run-with-deadline-selftest
 
@@ -1525,7 +1529,9 @@ jobs:
       # Linux のステップからしか呼ばれない補助（systemd の user manager 専用・setsid 使用）のため ubuntu のみ。
       # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（期限つき実行補助の自己テストと同じ）
       - name: 委譲スコープ実行補助の自己テスト（#3486。arm64 の Linux。x86_64 の ubuntu は bench-regression）
-        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
+        if: >-
+          runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
+          && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make run-in-user-scope-selftest
 
@@ -1533,7 +1539,9 @@ jobs:
       # 期限切れ・正常終了・終了コードとシグナルの透過。スタブの子のみ。既存ジョブのステップ（check-run 件数は不変）
       # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（期限つき実行補助の自己テストと同じ）
       - name: 試験バイナリ watchdog の自己テスト（#3504。arm64 の Linux。x86_64 の ubuntu は bench-regression）
-        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
+        if: >-
+          runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
+          && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make test-bin-watchdog-selftest
 

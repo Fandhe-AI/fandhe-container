@@ -266,7 +266,7 @@ fi
 # 部分のフラグの決定（platform-ci-part-flags.sh）の出力を検証スクリプトへ渡すと、部分名 × 変更のパスの判定の
 # どの組でも合格する（ci.yml の 2 ステップの組み合わせ。省略は pull_request に限る）
 flagger="${here}/platform-ci-part-flags.sh"
-for part in all checks cargo-test integration real-machine; do
+for part in all checks cargo-test integration real-machine checks+integration cargo-test+real-machine; do
   for run in true false ''; do
     if [ "${run}" = false ] && [ "${part}" = all ]; then
       continue
@@ -323,14 +323,14 @@ else
 fi
 
 # 本物のワークフローで全部の部分名が合格する
-expect 0 "+ で束ねた部分" "${work}/os-split.yml" checks+integration true false true false
-expect 0 "+ で束ねた部分（残り）" "${work}/os-split.yml" cargo-test+real-machine false true false true
-expect 1 "束ねた部分のフラグの欠け" "${work}/os-split.yml" checks+integration true false false false "want true"
-expect 1 "束ねた部分の未知の名前" "${work}/os-split.yml" checks+integ true false false false "unknown platform-ci part"
-expect 1 "束ねた部分の重複" "${work}/os-split.yml" checks+checks true false false false "unknown platform-ci part"
-expect 1 "束ねた部分の空の要素" "${work}/os-split.yml" checks+ true false false false "unknown platform-ci part"
-expect 1 "ubuntu 以外の OS の部分の欠け" "${work}/os-split-missing.yml" all true true true true "macos-latest parts are"
-expect 1 "ubuntu 以外の OS の部分の重複" "${work}/os-split-dup.yml" all true true true true "macos-latest parts are"
+expect 0 "joined parts" "${work}/os-split.yml" checks+integration true false true false
+expect 0 "joined parts (rest)" "${work}/os-split.yml" cargo-test+real-machine false true false true
+expect 1 "joined part with a missing flag" "${work}/os-split.yml" checks+integration true false false false "want true"
+expect 1 "joined part with an unknown name" "${work}/os-split.yml" checks+integ true false false false "unknown platform-ci part"
+expect 1 "joined part with a duplicate" "${work}/os-split.yml" checks+checks true false false false "unknown platform-ci part"
+expect 1 "joined part with an empty segment" "${work}/os-split.yml" checks+ true false false false "unknown platform-ci part"
+expect 1 "missing part on a non-ubuntu OS" "${work}/os-split-missing.yml" all true true true true "macos-latest parts are"
+expect 1 "duplicate part on a non-ubuntu OS" "${work}/os-split-dup.yml" all true true true true "macos-latest parts are"
 expect 0 "real ci.yml: all" "${real_workflow}" all true true true true
 expect 0 "real ci.yml: checks+integration" "${real_workflow}" checks+integration true false true false
 expect 0 "real ci.yml: cargo-test+real-machine" "${real_workflow}" cargo-test+real-machine false true false true

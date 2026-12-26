@@ -961,7 +961,7 @@ pub(super) fn warn_up_env_removal(code: ErrorCode) {
     );
 }
 
-/// `down` が、定義に無いコンテナの attach の記録を外せなかったことを期限つきで stderr に 1 行出す（CRI-7・STACK-8）。
+/// `down` が、コンテナの attach の記録を外せなかったことを期限つきで stderr に 1 行出す（CRI-7・STACK-8）。
 ///
 /// `message` に入れる ID は呼び出し側が無害化する。呼び出し元の結果は変えない。
 #[cfg(target_os = "linux")]

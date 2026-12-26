@@ -40,7 +40,10 @@ use crate::traits::{
 use crate::trusted_dir::{TrustedDirs, private_dir_builder};
 
 mod attachments;
+mod host_id;
 mod store_id;
+
+use attachments::{Current, Owner};
 
 /// ストアのロックを待つ上限時間（REPAIR-5）。
 pub const VOLUME_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,6 +65,17 @@ const VOLUME_DIRS: TrustedDirs = TrustedDirs {
     dir: "volume directory",
     entry: "volume store entry",
 };
+
+/// 別のホストで付けた記録か、確かめられない記録を外さずに断るエラー（SEC-1・#5966）。`dir` は記録の置き場。
+fn other_host(dir: &Path) -> TraitError {
+    let volume = dir.parent().and_then(Path::file_name);
+    let volume = volume.and_then(|n| VolumeName::new(n.to_str()?).ok());
+    let volume = volume.as_ref().map_or("a volume", VolumeName::as_str);
+    let message = format!(
+        "attachments of {volume} were recorded on another host or cannot be verified; see docs/setup/volume-attachment-recovery.md"
+    );
+    TraitError::new(ErrorCode::FailedPrecondition, message)
+}
 
 /// [`FileVolumeStore::attached_containers`] が持つ ID の数の上限（記録の数だけメモリを使わない。SEC-1）。
 pub const MAX_ATTACHED_CONTAINERS: usize = 1024;
@@ -190,6 +204,8 @@ pub struct FileVolumeStore {
     recorder: Arc<OpRecorder>,
     /// attach の記録の鍵にする状態ルート（コンテナ ID が一意な範囲）。
     state_root: PathBuf,
+    /// 今のホストの値（[`host_id`]）。取れなければ `None`。
+    host_id: Option<String>,
     /// ボリュームの中身を消す権限。
     privilege: ImageRootfsPrivilege,
 }
@@ -213,6 +229,7 @@ impl FileVolumeStore {
             root: root.prepare(&recorder)?,
             recorder,
             state_root: state_root.to_path_buf(),
+            host_id: host_id::read(),
             privilege: ImageRootfsPrivilege::HostEffectiveIds,
         })
     }
@@ -235,11 +252,10 @@ impl FileVolumeStore {
     ///
     /// - 前提: コンテナの記録が消えた後（か、同じ ID のコンテナが無いと確かめた後）に呼ぶ。生きているコンテナの
     ///   記録を外すと、使用中のボリュームを `remove` が消せてしまう
+    /// - エラー: 別のホストで付けた記録か、確かめられない記録が 1 件でもあれば、何も外さずに `FailedPrecondition`
+    ///   （ホームを共有する別のホストで使用中かもしれない。SEC-1・#5966。判定は `attachments::Current::allows`）
     pub fn detach_container(&self, id: &ContainerId) -> Result<VolumeDetachResponse, TraitError> {
-        record(&self.recorder, DETACH_CONTAINER_OP, || {
-            let _lock = self.lock()?;
-            self.remove_records(&attachments::container_prefix(&self.state_root, id))
-        })
+        self.detach_accepted(id, other_host, |current, owner| current.allows(owner))
     }
 
     /// [`Self::detach_container`] と同じだが、今の状態ルートで付けたと確かめられない記録が 1 件でもあれば、何も外さずに
@@ -250,28 +266,43 @@ impl FileVolumeStore {
         &self,
         id: &ContainerId,
     ) -> Result<VolumeDetachResponse, TraitError> {
+        let refused = |_: &Path| {
+            let message = "volume attachments were not recorded by this state store";
+            err(ErrorCode::FailedPrecondition, message)
+        };
+        self.detach_accepted(id, refused, |current, owner| current.owns(owner))
+    }
+
+    /// `id` の記録がすべて `accept` を満たすときだけ、全部外す。1 件でも満たさなければ何も外さず、`refused`（記録の置き場を渡す）で断る。
+    fn detach_accepted(
+        &self,
+        id: &ContainerId,
+        refused: impl Fn(&Path) -> TraitError,
+        accept: impl Fn(&Current<'_>, Option<&Owner>) -> bool,
+    ) -> Result<VolumeDetachResponse, TraitError> {
         record(&self.recorder, DETACH_CONTAINER_OP, || {
             let _lock = self.lock()?;
             let prefix = attachments::container_prefix(&self.state_root, id);
             let store_id = store_id::read(&self.state_root);
+            let current = self.current(store_id.as_deref());
+            let accept = |owner: Option<&Owner>| accept(&current, owner);
+            let mut found = Vec::new();
             for dir in attachments::dirs(&self.root)? {
-                if !attachments::all_owned(&dir?, &prefix, store_id.as_deref())? {
-                    return Err(err(
-                        ErrorCode::FailedPrecondition,
-                        "volume attachments were not recorded by this state store",
-                    ));
+                let dir = dir?;
+                if !attachments::collect_accepted(&dir, &prefix, accept, &mut found)? {
+                    return Err(refused(&dir));
                 }
             }
-            self.remove_records(&prefix)
+            attachments::remove_all(&found)?;
+            Ok(VolumeDetachResponse::new())
         })
     }
 
-    /// 名前が `prefix` で始まる記録を全ボリュームから消す。ロックの中で呼ぶ。
-    fn remove_records(&self, prefix: &str) -> Result<VolumeDetachResponse, TraitError> {
-        for dir in attachments::dirs(&self.root)? {
-            attachments::remove_prefixed(&dir?, prefix)?;
+    fn current<'a>(&'a self, store_id: Option<&'a str>) -> Current<'a> {
+        Current {
+            store_id,
+            host_id: self.host_id.as_deref(),
         }
-        Ok(VolumeDetachResponse::new())
     }
 
     /// 開いている状態ルートのコンテナのうち、attach の記録を持つものの ID（読むだけ）。
@@ -651,7 +682,8 @@ impl VolumeProvider for FileVolumeStore {
             }
             // 識別子を用意できなくても attach は止めない（その記録は `detach_owned_container` が外さないだけ）。
             let store_id = store_id::ensure(&self.state_root);
-            attachments::write(&records, &self.state_root, store_id.as_deref(), req)?;
+            let current = self.current(store_id.as_deref());
+            attachments::write(&records, &self.state_root, &current, req)?;
             Ok(VolumeAttachment::new(
                 id.clone(),
                 destination.clone(),
@@ -660,7 +692,7 @@ impl VolumeProvider for FileVolumeStore {
         })
     }
 
-    /// 前提: コンテナの記録が消えた後に呼ぶ（[`FileVolumeStore::detach_container`] と同じ）。
+    /// 前提と、別のホストの記録を断る条件は [`FileVolumeStore::detach_container`] と同じ。
     fn detach(&self, req: &VolumeDetachRequest) -> Result<VolumeDetachResponse, TraitError> {
         record(&self.recorder, DETACH_OP, || {
             let _lock = self.lock()?;
@@ -668,8 +700,17 @@ impl VolumeProvider for FileVolumeStore {
                 attachments::file_name(&self.state_root, req.container_id(), req.destination());
             let path = attachments::find(&self.root, &record)?
                 .ok_or_else(|| err(ErrorCode::NotFound, "attachment not found"))?;
-            attachments::remove(&path)?;
-            path.parent().map_or(Ok(()), sync)?;
+            let store_id = store_id::read(&self.state_root);
+            if !self
+                .current(store_id.as_deref())
+                .allows(attachments::read_owner(&path).as_ref())
+            {
+                return Err(path.parent().map_or_else(
+                    || internal("failed to inspect a volume attachment record"),
+                    other_host,
+                ));
+            }
+            attachments::remove_all(&[path])?;
             Ok(VolumeDetachResponse::new())
         })
     }

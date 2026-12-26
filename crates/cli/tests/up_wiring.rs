@@ -1918,6 +1918,83 @@ fn stack8_cri7_4950_volumes_outlive_down() {
     assert_eq!(std::fs::read(&kept).expect("kept"), b"user data");
 }
 
+/// STACK-8・CRI-7・SEC-1・#5966: 別のホストで付けた attach の記録は、`up` も `down` も外さずに 5 で断り、`down --volumes` も
+/// 中身を消さない。同じホストの再起動の後（状態ルートと `@store-id` が消えた後）は、今までどおり通る。
+///
+/// ホストの値（`/etc/machine-id` 由来）が無い環境でも同じ結果になる（別のホストの記録は、記録の側にだけ値がある場合になり、
+/// 再起動の後は、記録にも今のホストにも値が無い場合を通る）。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_cri7_sec1_5966_records_of_another_host_are_kept() {
+    let d = Dirs::rootless("other-host");
+    let image = seed(&d);
+    let body = format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\nvolumes = [\"db:/data\"]\n[volumes.db]\n"
+    );
+    let toml = d.write_toml(&body);
+    let first = up_shop(&d, &toml);
+    let volume = volume_root(&d).join("shop.db");
+    let kept = volume.join("_data/kept");
+    std::fs::write(&kept, "user data").expect("kept");
+    let mut records = std::fs::read_dir(volume.join("_attachments")).expect("records");
+    let record = records.next().expect("record").expect("entry").path();
+    let own = std::fs::read_to_string(&record).expect("read");
+    let (common, _) = own.split_once(",\"store_id\":").expect("store id");
+    let other = "0".repeat(32);
+    let foreign = format!("{common},\"store_id\":\"{other}\",\"host_id\":\"{other}\"}}");
+
+    // このホストには、状態ルートの中身が何も無い。
+    std::fs::remove_dir_all(&d.state).expect("remove the state root");
+    std::fs::write(&record, &foreign).expect("rewrite");
+    let assert_kept = |what: &str| {
+        assert_eq!(attachments(&d, "shop.db"), 1, "{what}");
+        let text = std::fs::read_to_string(&record).expect(what);
+        assert_eq!(text, foreign, "{what}");
+        assert_eq!(std::fs::read(&kept).expect(what), b"user data", "{what}");
+    };
+    let refused = "attachments of shop.db were recorded on another host or cannot be verified; see docs/setup/volume-attachment-recovery.md (volumes): shop.web";
+    let warning = format!(
+        "{{\"level\":\"warn\",\"event\":\"volume_detach_failed\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"{refused}\"}}\n"
+    );
+    let failed = "stopped 1 service(s); failed to remove 1 container(s): web";
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!((code, stdout.as_str()), (Some(5), ""));
+    let line = code_line("FAILED_PRECONDITION", failed);
+    assert_eq!(stderr, format!("{warning}{line}"));
+    assert_kept("down");
+    let (code, stdout, stderr) = down_volumes(&d, &toml);
+    assert_eq!((code, stdout.as_str()), (Some(5), ""), "{stderr}");
+    assert!(stderr.starts_with(&warning), "{stderr}");
+    assert_kept("down --volumes");
+    // 定義に `volumes` が無いサービスなら、警告だけ出して `down` は成功する。
+    let without = d.write_toml("[services.web]\nimage = \"i\"\n");
+    let table = "SERVICE\tCONTAINER\tRESULT\nweb\tshop.web\tabsent\n";
+    assert_eq!(d.down(&without), (Some(0), table.to_owned(), warning));
+    assert_kept("down without volumes");
+    let toml = d.write_toml(&body);
+    let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    assert_eq!((code, stdout.as_str()), (5, ""));
+    assert_eq!(stderr, code_line("FAILED_PRECONDITION", refused));
+    assert_kept("up");
+
+    // 同じホストの再起動の後。
+    for (what, up) in [("up", true), ("down", false)] {
+        std::fs::remove_dir_all(&d.state).expect("remove the state root");
+        std::fs::write(&record, &own).expect("restore");
+        if up {
+            assert_eq!(up_shop(&d, &toml), first, "{what}");
+            assert_eq!(attachments(&d, "shop.db"), 1, "{what}");
+            let text = std::fs::read_to_string(&record).expect(what);
+            assert_ne!(text, own, "the record has the new store id");
+        } else {
+            let (code, _, stderr) = d.down(&toml);
+            assert_eq!((code, stderr.as_str()), (Some(0), ""), "{what}");
+            assert_eq!(attachments(&d, "shop.db"), 0, "{what}");
+        }
+    }
+    assert_eq!(std::fs::read(&kept).expect("kept"), b"user data");
+}
+
 /// STACK-8・SEC-1・ERR-1・#4950: 使えない `volumes` は、ボリュームもコンテナも作る前に断る。`start` の検査で落ちる
 /// マウント先（予約先・重複・入れ子・遡り）も同じ。
 #[cfg(target_os = "linux")]

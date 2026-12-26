@@ -4419,29 +4419,45 @@ mod tests {
         );
     }
 
-    /// CORE-1: rootfs の祖先に実行権限のみ（読み取り不可）の
-    /// ディレクトリがあっても、マウント先まで辿って fd を固定できる。mount(2) を呼ばない
-    /// 走査部だけを検証する（root で実行されてもホストにマウントしないため）。root では DAC を
-    /// 迂回するため判別力はないが失敗もしない。
-    #[test]
-    fn open_dir_beneath_traverses_execute_only_ancestor() {
+    /// 実行権限のみ（0o100）の `xonly` の下に `root/proc` を作り、`xonly` のパスと合わせて返す。
+    fn execute_only_ancestor(label: &str) -> (TempTree, PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
-        let mut t = TempTree::new("xonly");
+        let mut t = TempTree::new(label);
         let xonly = t.base.join("xonly");
-        let root = xonly.join("root");
-        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::create_dir_all(xonly.join("root/proc")).unwrap();
         std::fs::set_permissions(&xonly, std::fs::Permissions::from_mode(0o100)).unwrap();
         t.restore.push(xonly.clone());
-        if sys::effective_uid() != 0 {
-            // 前提の確認: 読み取りで開く方式ではこの祖先を開けない（修正前の失敗条件）。
-            let err = std::fs::read_dir(&xonly).unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        }
+        (t, xonly)
+    }
+
+    /// CORE-1: rootfs の祖先に実行権限のみ（読み取り不可）の
+    /// ディレクトリがあっても、マウント先まで辿って fd を固定できる。mount(2) を呼ばない
+    /// 走査部だけを検証する（uid 0 で実行されてもホストにマウントしないため）。uid 0 では DAC を
+    /// 迂回するが、走査と fd の参照先の照合は uid によらず行う。
+    #[test]
+    fn open_dir_beneath_traverses_execute_only_ancestor() {
+        let (_t, xonly) = execute_only_ancestor("xonly");
+        let root = xonly.join("root");
         let fd = open_dir_beneath(&root, &[OsStr::new("proc")]).unwrap();
         assert_eq!(
             std::fs::read_link(format!("/proc/thread-self/fd/{}", fd.as_raw_fd())).unwrap(),
             root.join("proc")
         );
+    }
+
+    /// CORE-1: 上の試験の前提。読み取りで開く方式では実行権限のみの祖先を開けない（修正前の失敗条件）。
+    /// uid 0 では権限が効かず確かめられないので、別の試験にして適用外と記録する（#5958）。
+    #[test]
+    fn core1_execute_only_ancestor_is_not_readable() {
+        if crate::test_support::skip_if_uid0(
+            "core1_execute_only_ancestor_is_not_readable",
+            "uid 0 can read execute-only directories",
+        ) {
+            return;
+        }
+        let (_t, xonly) = execute_only_ancestor("xonly-read");
+        let err = std::fs::read_dir(&xonly).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     /// 走査の途中に symlink があれば、実体がディレクトリでも拒否する（パス差し替え対策）。
@@ -4747,7 +4763,7 @@ mod tests {
         }
     }
 
-    /// SEC-4: システムエラー（syscall 失敗・mountinfo の書式不正・権限不足）と hostname の
+    /// SEC-4: システムエラー（syscall 失敗・mountinfo の書式不正）と hostname の
     /// 書式エラーには違反記録を付けない。
     #[test]
     fn sec4_system_errors_have_no_violation_record() {
@@ -4757,22 +4773,30 @@ mod tests {
         let err = mount_is_shared_in("22 1 8:1 / / rw\n", 22).unwrap_err();
         assert_eq!(err.violation, None);
         assert_eq!(Hostname::new("a_b").unwrap_err().violation, None);
-        if sys::effective_uid() != 0 {
-            // search 権限の無い祖先: 走査・rootfs の正規化とも権限不足のシステムエラー。
-            use std::os::unix::fs::PermissionsExt as _;
-            let mut t = TempTree::new("sec4-eacces");
-            let locked = t.base.join("locked");
-            std::fs::create_dir_all(locked.join("root/proc")).unwrap();
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-            t.restore.push(locked.clone());
-            let err = open_dir_beneath(&locked.join("root"), &[OsStr::new("proc")]).unwrap_err();
-            assert_eq!(err.code, ErrorCode::PermissionDenied);
-            assert_eq!(err.violation, None);
-            let err =
-                mount_proc_verified(&locked.join("root"), &locked.join("root/proc")).unwrap_err();
-            assert_eq!(err.code, ErrorCode::PermissionDenied);
-            assert_eq!(err.violation, None);
+    }
+
+    /// SEC-4: search 権限の無い祖先は、走査・rootfs の正規化とも権限不足のシステムエラーで、違反記録を付けない。
+    /// uid 0 では権限が効かず確かめられないので、別の試験にして適用外と記録する（#5958）。
+    #[test]
+    fn sec4_permission_denied_ancestor_has_no_violation_record() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if crate::test_support::skip_if_uid0(
+            "sec4_permission_denied_ancestor_has_no_violation_record",
+            "uid 0 can search mode 0o000 directories",
+        ) {
+            return;
         }
+        let mut t = TempTree::new("sec4-eacces");
+        let locked = t.base.join("locked");
+        std::fs::create_dir_all(locked.join("root/proc")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        t.restore.push(locked.clone());
+        let err = open_dir_beneath(&locked.join("root"), &[OsStr::new("proc")]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_eq!(err.violation, None);
+        let err = mount_proc_verified(&locked.join("root"), &locked.join("root/proc")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_eq!(err.violation, None);
     }
 
     /// rootfs の検証後の差し替え: rootfs 自体・祖先の symlink や非ディレクトリは

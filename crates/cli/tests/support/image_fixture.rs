@@ -27,6 +27,10 @@ pub enum Entry<'a> {
     // 組むのはコンテナを start する試験（`local_image_gc`・`start_stop_delete_real`）だけ。
     #[allow(dead_code)]
     Exec(&'a str, &'a [u8]),
+    /// 同じ層の先のエントリへのハードリンク（パス・リンク先）。
+    // 組むのは `start_stop_delete_real` だけ（STACK-8・#5946）。
+    #[allow(dead_code)]
+    HardLink(&'a str, &'a str),
     /// ディレクトリ（パス）。
     // Dir を作るのは Linux 専用の `three_layer_tars` だけ（macOS 向けの lib test では未構築になる）。
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -40,7 +44,7 @@ fn octal(field: &mut [u8], value: u64) {
     field[width] = 0;
 }
 
-fn header(name: &str, size: u64, typeflag: u8, mode: u64) -> [u8; 512] {
+fn header(name: &str, size: u64, typeflag: u8, mode: u64, link: &str) -> [u8; 512] {
     let mut h = [0u8; 512];
     h[..name.len()].copy_from_slice(name.as_bytes());
     octal(&mut h[100..108], mode);
@@ -50,6 +54,7 @@ fn header(name: &str, size: u64, typeflag: u8, mode: u64) -> [u8; 512] {
     octal(&mut h[136..148], 0);
     h[148..156].copy_from_slice(b"        ");
     h[156] = typeflag;
+    h[157..157 + link.len()].copy_from_slice(link.as_bytes());
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
     let sum: u64 = h.iter().map(|b| u64::from(*b)).sum();
@@ -69,13 +74,16 @@ pub fn tar_of(entries: &[Entry<'_>]) -> Vec<u8> {
                 } else {
                     0o644
                 };
-                out.extend_from_slice(&header(name, data.len() as u64, b'0', mode));
+                out.extend_from_slice(&header(name, data.len() as u64, b'0', mode, ""));
                 out.extend_from_slice(data);
                 out.resize(out.len().div_ceil(512) * 512, 0);
             }
+            Entry::HardLink(name, target) => {
+                out.extend_from_slice(&header(name, 0, b'1', 0o755, target));
+            }
             Entry::Dir(name) => {
                 let dir = format!("{}/", name.trim_end_matches('/'));
-                out.extend_from_slice(&header(&dir, 0, b'5', 0o755));
+                out.extend_from_slice(&header(&dir, 0, b'5', 0o755, ""));
             }
         }
     }

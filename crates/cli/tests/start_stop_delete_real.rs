@@ -205,6 +205,11 @@ mod linux {
     /// named volume の実体名（`up` と同じ `<project>.<名前>`）と、コンテナ内のマウント先（CRI-7・#4950）。
     const VOLUME_NAME: &str = "ssd.data";
     const VOLUME_DESTINATION: &str = "/vol";
+    /// 同じ named volume の 2 つ目のマウント先と、それをプローブへ渡す環境変数（#5947）。
+    const SECOND_DESTINATION: &str = "/vol2";
+    const SECOND_DESTINATION_ENV: &str = "FANDHE_SECOND_VOLUME";
+    /// 2 つのマウント先に同じ中身が見えたときにプローブが出す行。
+    const SECOND_VOLUME_SAME: &str = "SECOND_VOLUME_SAME";
     /// `up --project-name ssd` のサービス `web` のコンテナ ID（#5938）。ボリューム `data` の実体名は [`VOLUME_NAME`] になる。
     const UP_CONTAINER: &str = "ssd.web";
     /// 同じ `up` で `web` の後に起動するサービス `zeb` のコンテナ ID と、ボリューム `other` の実体名（#5946）。
@@ -273,7 +278,16 @@ mod linux {
             .append(true)
             .open(Path::new(VOLUME_DESTINATION).join("written"))?;
         let uid = effective_uid().map_err(std::io::Error::other)?;
-        writeln!(file, "container uid {uid}")?;
+        let line = format!("container uid {uid}\n");
+        file.write_all(line.as_bytes())?;
+        // 2 か所目が渡されていれば、同じ中身が見えることも確かめる（#5947）。
+        if let Some(second) = std::env::var_os(SECOND_DESTINATION_ENV) {
+            let seen = fs::read_to_string(Path::new(&second).join("written"))?;
+            if !seen.ends_with(&line) {
+                return Err(std::io::Error::other("the second mount shows other data"));
+            }
+            writeln!(std::io::stdout(), "{SECOND_VOLUME_SAME}")?;
+        }
         // 範囲の写像があるときだけ、コンテナの uid 1 の木を 1 つ置く（ホストでは subuid の所有。#5921）。
         let mapped = |file| maps_id(std::process::id(), file, 1).map_err(std::io::Error::other);
         let dir = Path::new(VOLUME_DESTINATION).join(SUBORDINATE_DIR);
@@ -2110,7 +2124,8 @@ mod linux {
     /// `down --volumes` が、コンテナを止めて削除した後に消すこと。表に `removed` が並び、終了コードは 0。
     ///
     /// サービスは 2 つで、イメージの層にハードリンクが 1 組ある。先に起動した `web` の rootfs の中のリンクが、後の `zeb` の
-    /// named volume の bind を拒否させないこと（STACK-8・CRI-7・SEC-1・#5946）も、`up` の成功で確かめる。
+    /// named volume の bind を拒否させないこと（STACK-8・CRI-7・SEC-1・#5946）も、`up` の成功で確かめる。`web` は同じ
+    /// ボリュームを 2 か所へ載せ、プローブが両方に同じ中身を見る（1 件目の bind が 2 件目を拒否させないこと。#5947）。
     ///
     /// - 前提: 同じ名前のボリュームは無い（[`check_volume`] が消した後に呼ぶ）
     /// - stderr は照合しない。`down` は `stop` の直後に `delete` を呼ぶので、supervisor が終わる前ならログの削除の警告が
@@ -2121,14 +2136,17 @@ mod linux {
         let project = c.work.join("project");
         fs::create_dir(&project).map_err(|e| format!("mkdir project: {e}"))?;
         let file = project.join("stack.toml");
-        let service = |name: &str, volume: &str| {
+        let service = |name: &str, volume: &str, extra_volume: &str, extra_env: &str| {
             format!(
                 "[services.{name}]\nimage = \"{image}\"\ncommand = [\"/probe\", \"--container-probe\"]\n\
-                 volumes = [\"{volume}:{VOLUME_DESTINATION}\"]\n\
-                 [services.{name}.env]\nLD_LIBRARY_PATH = \"{ld}\"\n[volumes.{volume}]\n"
+                 volumes = [{extra_volume}\"{volume}:{VOLUME_DESTINATION}\"]\n\
+                 [services.{name}.env]\nLD_LIBRARY_PATH = \"{ld}\"\n{extra_env}[volumes.{volume}]\n"
             )
         };
-        let toml = service("web", "data") + &service("zeb", "other");
+        let second_volume = format!("\"data:{SECOND_DESTINATION}\", ");
+        let second_env = format!("{SECOND_DESTINATION_ENV} = \"{SECOND_DESTINATION}\"\n");
+        let toml =
+            service("web", "data", &second_volume, &second_env) + &service("zeb", "other", "", "");
         fs::write(&file, toml).map_err(|e| format!("write stack.toml: {e}"))?;
         let (cli, root) = (c.cli.clone(), c.root.clone());
         let file = file.to_str().ok_or("project path is not UTF-8")?;
@@ -2168,6 +2186,11 @@ mod linux {
                     last.lines().any(|l| l == "stdout READY_TERM")
                 })
                 .map_err(|e| format!("{id}: {e}; last logs: {last:?}"))?;
+                let same = format!("stdout {SECOND_VOLUME_SAME}");
+                expect(
+                    last.lines().any(|l| l == same) == (id == UP_CONTAINER),
+                    &format!("{id}: want {same:?} only from {UP_CONTAINER}, got {last:?}"),
+                )?;
             }
             check_subordinate_tree(data)
         };

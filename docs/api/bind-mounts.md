@@ -85,21 +85,7 @@ runc・moby の既定 config にある `/proc`・`/dev`・`/dev/pts`・`/dev/shm
 
 ## `/sys` の sysfs（bind 以外に受ける種類）
 
-OCI の既定 config にある `{"destination":"/sys","type":"sysfs"}` を受け、コンテナの `/sys` に**読み取り専用**の sysfs を供給する（SEC-2・OCI-4・TASK-29 追補・#2020）。
-
-| 項目 | 内容 |
-| ---- | ---- |
-| 宛先 | `/sys` のみ。それ以外の宛先の sysfs は `INVALID_ARGUMENT` で拒否する |
-| `source` | 無指定または `sysfs` のみ（ホストのパスとしては使わない） |
-| 受けるオプション | `ro`・`nosuid`・`nodev`・`noexec`（いずれも常に付くので指定しても同じ） |
-| 拒否するオプション | `rw`・`suid`・`dev`・`exec`（黙って読み取り専用に丸めず拒否する）、伝播系（`shared`・`private` など）、`defaults`・`rro` など許可集合外すべて |
-| 件数 | sysfs は 1 件まで（2 件目は拒否） |
-| 供給方式 | 初期 user namespace（ホスト root の試験経路）は新しい sysfs。user namespace の中（本番の `start` 経路）はホストの `/sys` を再帰 bind し、切り離したまま再帰で `ro`・`nosuid`・`nodev`・`noexec` を付けてから載せる |
-| 事後検証 | 載せた後に mountinfo で、`/sys` が sysfs であり、`/sys` とその配下のすべてのマウントが `ro,nosuid,nodev,noexec` であることを確かめる。満たさなければ起動しない |
-
-方式は結果ではなく user namespace で事前に決め、失敗しても別の方式へ縮退しない（想定外の拒否を隠さないため）。コンテナは自前の network namespace を持たないため、user namespace の中では新しい sysfs を載せられず、本番では常にホストの `/sys` の読み取り専用の再帰 bind になる。この場合、ホストの `/sys` とその配下のマウント（cgroup2・securityfs・bpf・debugfs・tracefs など）が読み取り専用で見える。sysfs を供給する構成では、`/sys/devices/virtual/powercap`・`/sys/firmware`・`/sys/devices/system/cpu/cpuN/thermal_throttle`（`possible` が示す CPU のうち存在するもの。上限 8192 件。存在しないものは飛ばす）を読み取り専用の空 tmpfs で覆う（moby の既定の覆いと同じ集合。#2014）。sysfs を供給しない構成では覆わない。debugfs・tracefs・securityfs・bpf 等の擬似 FS は覆わない（moby も覆わず、rootless ではコンテナ内 root がホストの非特権 UID に写り、すべて読み取り専用のため。範囲を広げるかはオーナー判断待ち）。`/sys` 配下への tmpfs・注入ファイルは #2233 で扱う。Landlock には `/sys` のルールを足さない（実効の権利は root と同じで、書き込みの禁止は VFS の `ro` が担う）。
-
-Docker / runc との差: 本実装は方式を事前に決め、縮退しない。runc・moby が rootless で sysfs をどの条件で bind に差し替えるかは一次資料の確認が済んでおらず（未確認）、確定したら本節を更新する。
+`{"destination":"/sys","type":"sysfs"}` は読み取り専用で受ける。受ける条件・供給方式・覆うパスは [sysfs-mounts.md](sysfs-mounts.md)（SEC-2・OCI-4）。
 
 ## Docker / runc と異なる既定
 
@@ -129,6 +115,10 @@ Docker / runc との差: 本実装は方式を事前に決め、縮退しない�
   - 残余 1: その検査から bind の適用までの間に作られた、自分の rootfs と状態ルートの外をつなぐリンクは見逃す。作れるのはホストの同じ uid か root だけで、得られるのは自分の rootfs への書き込みまでである
   - 残余 2: 状態ファイルの別名がほかのコンテナの rootfs の中にある場合は、起動する側の bind からは届かないため受ける。その rootfs を使うコンテナの起動は `check_no_external_hardlinks` が拒否する
   - 残余 3: fd で辿った後に残る競合は、走査の最中に名前（またはそれを含むディレクトリ）を移すことだけである（二重に数えるか、1 回も見えない）。コンテナが移せるのは自分の rootfs に名前を持つファイルだけで、状態ファイルの名前を移せるのはホストの同じ uid か root だけである。走査の後に外へ足されたリンクも見えない
+- 同じ元（祖先・子孫を含む）を 1 つのコンテナの複数の宛先へ載せられる（SEC-1・STACK-8・CRI-7・#5947）
+  - 適用の段は状態ルートの下のマウントを守る対象に足すが、同じ起動の中で自分が載せて事後検証を通った bind だけは、マウント ID で除く。同じ場所に載った別のマウントや、載せた bind の下に増えたマウントは守る対象のまま
+  - 残余: 載せた後に同じ mount namespace の中で自分のマウントを状態ルートの別の場所へ動かされても、除いたままになる（できるのはホストの同じ uid か root だけ。見えるのは照合済みの元のままで、状態ファイルは増えない）
+  - 残余: `rbind` が連れてきた子マウントは除かない。rootfs が状態ルートの中にある構成（`up` など）で、先の `rbind` の子マウントの実体と重なる元は、後の bind が `bind` でも別の元でも拒否する（`up` の named volume は `bind` で子を連れてこないので当たらない）
 - 疑似 FS の拒否は拒否リストの方式のため、リストにない未知の疑似 FS は受ける。許可リスト方式にすると zfs・ceph・9p・virtiofs などを壊すため採らず、リストの見直しはカーネルの版を上げるときに行う（SEC-1・#2129）。実機での確認は #1916
 - FUSE（`fuse`・`fuseblk`・`fuse.lxcfs` などの派生名）はデータを持つ FS として受ける。FUSE デーモンが見せる中身は検出しない。中身はデーモンの資格情報の範囲を超えないためである
 - overlayfs 上の元は、付け替えた木の mountinfo の super_options（`lowerdir`・`lowerdir+`・`datadir+`・`upperdir`・`workdir`）の層を `/` から辿り、rootfs・状態ルートと同一・祖先・子孫でないことを inode で照合する（`rbind` では配下の overlay も対象。SEC-1・#2166）。次の場合は `FAILED_PRECONDITION` で拒否する。(1) 層を現在の mount namespace で解決できない（相対パス・消えた層・symlink・ディレクトリでない層）。たとえば Docker のコンテナ内のように `/` が overlay で下層が見えない環境では、その overlay 上の元を拒否する。(2) super_options を解析できない、または上限（層 500・1 層 4096 バイト・1 件の bind で合計 4096 層）を超える。(3) 層が別の overlay の上にある（入れ子。再帰的には照合しない）。層は inode の鎖に加え、層の属するマウントの ID から求めた mountinfo の `(dev, path)` でも保護対象・子マウントと照合する（bind mount を挟んだ祖先関係の検出）。(4) 上の照合に通っても、overlay の元は拒否する。開き直した層のパスは overlay が保持する実際の backing directory と同一とは限らず（作成後に lowerdir のパスを別の bind mount で覆う等）、同一性を保証できる識別情報が無いため fail-closed とする。違反の記録には層のパスを載せない

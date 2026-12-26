@@ -25,7 +25,8 @@ fandhe-container/
 │   │   ├── port-publish.md        # `create` の `-p` / `--publish`（rootless の pasta のみ）の書き方・rootful の `PortPublish` との差・現状の `UNIMPLEMENTED`（#3200・NET-9・NET-3・CLI-1）
 │   │   ├── isolation.md           # `create --isolation <shared-vm|vm>`・TOML の `isolation` の書き方と OS ごとの既定・`UNIMPLEMENTED`（#2283・CLI-1・STACK-1・MAC-4・MVM-1・WIN-1）
 │   │   ├── id-mappings.md         # config の `linux.uidMappings` / `gidMappings` を受けない（`INVALID_ARGUMENT`・固定文言・空配列は受ける）理由と Docker / runc との差（#4711・#2240・SEC-5・CORE-6）
-│   │   └── bind-mounts.md         # `config.json` の `mounts[]` の bind mount の書き方・受けるオプション・Docker / runc との差（TASK-29 追補・#1915・OCI-4）
+│   │   ├── bind-mounts.md         # `config.json` の `mounts[]` の bind mount の書き方・受けるオプション・Docker / runc との差（TASK-29 追補・#1915・OCI-4）
+│   │   └── sysfs-mounts.md        # `config.json` の `mounts[]` の `/sys` の sysfs（読み取り専用）の受ける条件・供給方式・覆うパス（#2020・SEC-2・OCI-4）
 │   ├── design/                    # 設計決定・拡張点・リソース効率目標
 │   ├── setup/                     # 利用者向けセットアップ手順
 │   │   ├── linux.md               # Linux の配置手順（CLI・supervisor・launcher を同じディレクトリに置く。rootful はインストールスクリプト、rootless は利用者所有のディレクトリ。`PATH` 上の symlink。#2068・SUP-14・CORE-6）

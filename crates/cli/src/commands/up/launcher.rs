@@ -630,10 +630,10 @@ image = "example/db:1"
         }
     }
 
-    /// 一覧のたびに、`bundle` の所有ロックが取られているかを控える偽のストア（記録は 0 件）。ほかの操作は使わない。
+    /// 一覧のたびに、`bundles` の下で所有ロックが取られている bundle を控える偽のストア（記録は 0 件）。ほかの操作は使わない。
     struct LockProbe {
-        bundle: PathBuf,
-        locked: std::sync::Mutex<Vec<bool>>,
+        bundles: PathBuf,
+        locked: std::sync::Mutex<Vec<Vec<&'static str>>>,
     }
     impl StateStore for LockProbe {
         fn create(&self, _: &CreateStateRequest) -> Result<StateRecord, TraitError> {
@@ -646,9 +646,12 @@ image = "example/db:1"
             unreachable!("get")
         }
         fn list(&self, _: &ListStateRequest) -> Result<StateList, TraitError> {
-            let dir = std::fs::File::open(&self.bundle).expect("bundle");
-            let busy = matches!(dir.try_lock(), Err(std::fs::TryLockError::WouldBlock));
-            self.locked.lock().expect("probe").push(busy);
+            let mut ids = vec!["shop.db", "shop.web"];
+            ids.retain(|id| {
+                let dir = std::fs::File::open(self.bundles.join(id)).expect("bundle");
+                matches!(dir.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+            });
+            self.locked.lock().expect("probe").push(ids);
             Ok(StateList::new(Vec::new(), None))
         }
         fn delete(&self, _: &DeleteStateRequest) -> Result<DeleteStateResponse, TraitError> {
@@ -712,12 +715,15 @@ image = "example/db:1"
         );
 
         let probe = Arc::new(LockProbe {
-            bundle,
+            bundles: state_root.join(".stack/bundles"),
             locked: std::sync::Mutex::default(),
         });
         assert!(drive_on(probe.clone()).result.is_ok());
-        // `rootfs/` がある shop.db だけが、ロックの保持中に 1 回検査される。
-        assert_eq!(*probe.locked.lock().expect("probe"), [true]);
+        // `rootfs/` の有無（shop.web には無い）によらず、それぞれ自分のロックの保持中に 1 回検査される。
+        assert_eq!(
+            *probe.locked.lock().expect("probe"),
+            [["shop.db"], ["shop.web"]]
+        );
     }
 
     /// STACK-8・SEC-1・ERR-1: `env/` を消せないとき、`up` は成功のまま警告を 1 行ずつ出す。Drop の経路も同じ行を出す。

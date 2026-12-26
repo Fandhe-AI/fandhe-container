@@ -1224,6 +1224,73 @@ fn stack8_sec1_oci7_5915_up_keeps_a_bundle_used_by_another_container() {
     assert!(d.state.join("shop.app").exists());
 }
 
+/// STACK-8・SEC-1・OCI-7・#5949: `rootfs/` が無くても、別の ID の記録が指す bundle なら `up` は副作用の前に
+/// `ALREADY_EXISTS`（4）で断り、`config.json` と `env/` に触れない（別名の経路でも、ディレクトリがまだ無くても）。
+/// 相手の bundle を確かめられないだけなら、断らずに進む。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_oci7_5949_up_keeps_a_shared_bundle_without_rootfs() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        ContainerId, ContainerStatus, CreateStateRequest, StateStore as _,
+    };
+    let d = Dirs::rootless("up-foreign-no-rootfs");
+    let image = seed(&d);
+    let service = format!("image = \"{image}\"\ncommand = [\"/no-such-command\"]\n");
+    let toml = d.write_toml(&format!(
+        "[services.app]\n{service}volumes = [\"db:/data\"]\n[services.web]\n{service}[volumes.db]\n"
+    ));
+    let store = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("store");
+    let other = ContainerId::new("other").expect("id");
+    let record = |bundle: &Path| {
+        let status = ContainerStatus::created(other.clone(), None);
+        let req = CreateStateRequest::new(status, bundle.to_path_buf()).expect("request");
+        store.create(&req).expect("record");
+    };
+    let bundle = d.state.join(".stack/bundles/shop.web");
+    let files = ["config.json", "env/mine.env"];
+    let alias = d.base.join("alias");
+    std::os::unix::fs::symlink(&bundle, &alias).expect("alias");
+    let refused = |path: &Path, present: bool| {
+        record(path);
+        let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+        let message = "the service bundle is used by another container (web -> other)";
+        assert_eq!(
+            (code, stdout.as_str(), stderr.as_str()),
+            (4, "", code_line("ALREADY_EXISTS", message).as_str()),
+            "{path:?}"
+        );
+        assert_eq!(bundle.exists(), present, "{path:?}");
+        assert!(!d.state.join(".stack/bundles/shop.app").exists());
+        assert!(!d.state.join("shop.app").exists());
+        assert!(!volume_root(&d).join("shop.db").exists());
+        std::fs::remove_dir_all(d.state.join("other")).expect("remove the record");
+    };
+
+    refused(&bundle, false);
+
+    for f in files {
+        let f = bundle.join(f);
+        std::fs::create_dir_all(f.parent().expect("parent")).expect("bundle");
+        std::fs::write(f, "user data").expect("file");
+    }
+    d.seal_stack_dir();
+    for path in [&bundle, &alias] {
+        refused(path, true);
+        for f in files {
+            let body = std::fs::read(bundle.join(f)).expect(f);
+            assert_eq!(body, b"user data", "{path:?}: {f}");
+        }
+        assert!(!bundle.join("rootfs").exists());
+    }
+
+    // 通常ファイルの下の経路は、実行者の権限に依らず `NotFound` 以外で stat に失敗する。
+    record(&toml.join("bundle"));
+    d.up(&toml, &["--project-name", "shop"]);
+    assert!(d.state.join("shop.app").exists());
+}
+
 /// STACK-8・SEC-1・OCI-7・#5949: 別のプロセスが bundle の所有ロックを持つ間（手の `create` が記録を作る間など）、`up` は
 /// `config.json` と `env/` を書き換えず、`rootfs/` も展開しない。ロックが空けば同じ bundle で通る。
 ///

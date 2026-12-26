@@ -92,7 +92,7 @@ pub use bind_mounts::{
     is_reserved_bind_destination,
 };
 #[cfg(target_os = "linux")]
-pub(crate) use bind_mounts::{OwnRootfs, ProtectedFsRoot};
+pub(crate) use bind_mounts::{OwnRootfs, ProtectedFsRoot, STATE_RESCAN_WINDOW};
 pub use cgroup_requirement::{
     CgroupJoinMeans, CgroupRequirement, launch_after_cgroup_check, require_cgroup_join,
 };

@@ -276,52 +276,41 @@ pub(in crate::commands) fn rootfs_residue(state_root: &Path, id: &str) -> Result
     }
 }
 
-/// `rootfs/` が残る bundle を別の ID の記録が指していれば `ALREADY_EXISTS` で断る（STACK-8・SEC-1・OCI-7・#5915）。
+/// bundle を別の ID の記録が指していれば `ALREADY_EXISTS` で断る（STACK-8・SEC-1・OCI-7・#5949）。
 ///
 /// `services` は（サービス名, コンテナ ID）。[`write_bundle`] は `config.json` と `env/` を作り直すので、手の
 /// `create --bundle` で同じ bundle を使うコンテナがあると、その中身を失う。
 ///
 /// - 前提: [`ProjectLock`] の保持中で、`services` の ID の記録が無いと確かめた後に呼ぶ。1 回目は副作用の前に全サービス
-///   を、2 回目は [`lock_bundle`] の保持中・書き込みの前にそのサービスだけを見る（間にできた記録を見つける。#5949）
-/// - 確かめられないとき（一覧の失敗・ページ数の上限・相手の bundle を stat できない）も同じコードで断る。使われて
-///   いないと言えない bundle を壊さないため。同じ条件で core も `rootfs/` を回収せず、続く `create` は必ず失敗する
-///   ので、断って困る構成は無い
-/// - `rootfs/` が無い bundle は見ない（残りは `docs/design/stack-up-wiring.md` の「bundle」）
+///   を、2 回目は [`lock_bundle`] の保持中・書き込みの前にそのサービスだけを見る（間にできた記録を見つける）
+/// - 確かめられないとき（一覧の失敗・ページ数の上限・相手の bundle を stat できない）: `rootfs/` が残る bundle は同じ
+///   コードで断る。core も `rootfs/` を回収せず `create` は必ず失敗するので、断って困る構成は無い
+/// - `rootfs/` が無ければ、確かめられなくても通す。無関係な記録 1 件のために、初めての `up` まで止めないため
 pub(super) fn check_not_shared(
     store: &dyn StateStore,
     state_root: &Path,
     services: &[(String, String)],
 ) -> Result<(), CliError> {
     let refuse = |msg: String| Err(CliError::new(ErrorCode::AlreadyExists, msg));
-    let unverified = |service: &str| {
-        refuse(format!(
-            "cannot verify that no other container uses the service bundle ({})",
-            display_name(service)
-        ))
-    };
-    let mut residues = Vec::new();
-    let mut targets = Vec::new();
-    for (service, id) in services {
-        // 調べられない `rootfs`（ディレクトリでない等）も、残っている側として扱う。
-        if !rootfs_residue(state_root, id).unwrap_or(true) {
-            continue;
+    let targets: Vec<_> = services
+        .iter()
+        .map(|(_, id)| ScanTarget::new(state_root, id, None))
+        .collect();
+    let uses = scan_bundle_users(store, &targets);
+    for (((service, id), target), used) in services.iter().zip(&targets).zip(uses) {
+        if let BundleUse::Shared(other) = used {
+            return refuse(format!(
+                "the service bundle is used by another container ({})",
+                name_pair(service, &other)
+            ));
         }
-        let Some(target) = ScanTarget::new(state_root, id, None) else {
-            return unverified(service);
-        };
-        residues.push(service);
-        targets.push(target);
-    }
-    for (service, used) in residues.into_iter().zip(scan_bundle_users(store, &targets)) {
-        match used {
-            BundleUse::NotShared => {}
-            BundleUse::Unverified => return unverified(service),
-            BundleUse::Shared(other) => {
-                return refuse(format!(
-                    "the service bundle is used by another container ({})",
-                    name_pair(service, &other)
-                ));
-            }
+        let verified = used == BundleUse::NotShared && target.identity.is_some();
+        // 調べられない `rootfs`（ディレクトリでない等）も、残っている側として扱う。
+        if !verified && rootfs_residue(state_root, id).unwrap_or(true) {
+            return refuse(format!(
+                "cannot verify that no other container uses the service bundle ({})",
+                display_name(service)
+            ));
         }
     }
     Ok(())
@@ -330,22 +319,23 @@ pub(super) fn check_not_shared(
 /// [`scan_bundle_users`] で調べる 1 つの bundle。
 struct ScanTarget<'a> {
     path: PathBuf,
-    /// `path` の (dev, ino)。別名の経路で同じ bundle を指す記録を見つける。
-    identity: (u64, u64),
+    /// `path` の (dev, ino)。別名の経路で同じ bundle を指す記録を見つける。まだ無い・stat できない bundle では
+    /// `None` で、文字列の一致だけを見る。
+    identity: Option<(u64, u64)>,
     /// 使っていても共有に数えない記録の ID。
     own: Option<&'a str>,
 }
 
 impl<'a> ScanTarget<'a> {
-    /// `id` の bundle を対象にする。stat できなければ `None`。
-    fn new(state_root: &Path, id: &str, own: Option<&'a str>) -> Option<Self> {
+    /// `id` の bundle を対象にする。
+    fn new(state_root: &Path, id: &str, own: Option<&'a str>) -> Self {
         let path = state_root.join(STACK_DIR).join(BUNDLES_DIR).join(id);
-        let m = std::fs::metadata(&path).ok()?;
-        Some(Self {
+        let identity = std::fs::metadata(&path).ok().map(|m| (m.dev(), m.ino()));
+        Self {
             path,
-            identity: (m.dev(), m.ino()),
+            identity,
             own,
-        })
+        }
     }
 }
 
@@ -392,7 +382,8 @@ fn scan_bundle_users(store: &dyn StateStore, targets: &[ScanTarget<'_>]) -> Vec<
                 if target.own == Some(id) || matches!(used, BundleUse::Shared(_)) {
                     continue;
                 }
-                if record.bundle() == target.path || identity == Ok(Some(target.identity)) {
+                let same_inode = matches!(identity, Ok(Some(_))) && identity == Ok(target.identity);
+                if record.bundle() == target.path || same_inode {
                     *used = BundleUse::Shared(id.to_owned());
                 } else if identity.is_err() {
                     *used = BundleUse::Unverified;
@@ -430,7 +421,7 @@ pub(in crate::commands) fn env_dirs_in_foreign_use(
             Ok(Some(dir)) => !matches!(dir.child_dir_exists(ENV_DIR), Ok(false)),
             _ => false,
         })
-        .filter_map(|id| Some((id, ScanTarget::new(state_root, id, Some(id))?)))
+        .map(|id| (id, ScanTarget::new(state_root, id, Some(id))))
         .unzip();
     kept.into_iter()
         .zip(scan_bundle_users(store, &targets))
@@ -727,7 +718,6 @@ mod tests {
 
     /// STACK-8・SEC-1・OCI-7・REPAIR-12・#5915: `rootfs/` が残る bundle は、別の ID の記録が指すとき・一覧に失敗したとき・
     /// 一覧がページ数の上限で終わらないときに `ALREADY_EXISTS` で断る。別の bundle の記録だけなら通す。
-    /// `rootfs/` が無ければ、一覧に失敗するストアでも走査せずに通す。
     #[test]
     fn stack8_sec1_oci7_5915_check_not_shared_is_fail_closed() {
         let s = Scratch::new("shared");
@@ -765,7 +755,56 @@ mod tests {
             (refused(unverified), MAX_LIST_PAGES)
         );
         assert_eq!(check(used_by(&s.0), "p.web"), (Ok(()), 1));
-        assert_eq!(check(list_error(), "p.none"), (Ok(()), 0));
+    }
+
+    /// STACK-8・SEC-1・OCI-7・REPAIR-12・#5949: `rootfs/` が無い bundle も、別の ID の記録が指していれば断る。経路の文字列は
+    /// ディレクトリが無くても、別名は (dev, ino) で見つける。確かめられないだけ（一覧の失敗・ページ数の上限・相手を
+    /// stat できない）なら通す。
+    #[test]
+    fn stack8_sec1_oci7_5949_check_not_shared_without_rootfs() {
+        let s = Scratch::new("shared-no-rootfs");
+        let bundles = s.0.join(".stack/bundles");
+        let (web, none) = (bundles.join("p.web"), bundles.join("p.none"));
+        std::fs::create_dir_all(&web).expect("bundle");
+        let alias = s.0.join("alias");
+        std::os::unix::fs::symlink(&web, &alias).expect("alias");
+        let file = s.0.join("file");
+        std::fs::write(&file, "x").expect("file");
+        let used_by = |path: &Path| {
+            let status = ContainerStatus::created(ContainerId::new("other").expect("id"), None);
+            let record = StateRecord::new(status, path.to_path_buf(), StateRevision::INITIAL);
+            Ok(StateList::new(vec![record.expect("record")], None))
+        };
+        // サービス名は ID と同じにする。2 件目が当たっても見つかる。
+        let check = |reply: Result<StateList, TraitError>| {
+            let store = FixedList {
+                reply,
+                calls: AtomicU32::new(0),
+            };
+            let services = ["p.web", "p.none"].map(|id| (id.to_owned(), id.to_owned()));
+            let result = check_not_shared(&store, &s.0, &services)
+                .map_err(|e| (e.code(), e.message().to_owned()));
+            (result, store.calls.into_inner())
+        };
+        let refused = |service: &str| {
+            let message =
+                format!("the service bundle is used by another container ({service} -> other)");
+            Err((ErrorCode::AlreadyExists, message))
+        };
+
+        assert_eq!(check(used_by(&web)), (refused("p.web"), 1));
+        assert_eq!(check(used_by(&alias)), (refused("p.web"), 1));
+        assert_eq!(check(used_by(&none)), (refused("p.none"), 1));
+
+        assert_eq!(check(used_by(&s.0.join("gone"))), (Ok(()), 1));
+        assert_eq!(check(used_by(&file.join("bundle"))), (Ok(()), 1));
+        let failed = Err(TraitError::new(ErrorCode::Internal, "list failed"));
+        assert_eq!(check(failed), (Ok(()), 1));
+        let cursor = StateListCursor::from_raw("again".to_owned()).expect("cursor");
+        assert_eq!(
+            check(Ok(StateList::new(Vec::new(), Some(cursor)))),
+            (Ok(()), MAX_LIST_PAGES)
+        );
     }
 
     /// STACK-8・SEC-1・REPAIR-12・#5949: `down` が `env/` を残すのは、別の ID の記録が使うと確かめられた bundle だけ。

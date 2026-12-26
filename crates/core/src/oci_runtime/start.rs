@@ -2657,7 +2657,7 @@ mod tests {
                     (r.dev(), r.path()),
                     (identity.dev.as_str(), identity.path.as_str())
                 );
-                assert!(!r.has_hard_linked_files(None), "{path:?}");
+                assert!(!r.has_hard_linked_files(None, Instant::now()), "{path:?}");
                 assert!(!r.is_containment_only(), "{path:?}");
                 path
             })
@@ -6016,11 +6016,11 @@ mod tests {
         assert_eq!(roots.len(), 2);
         assert_eq!(roots[0].dev(), "8:1");
         assert!(
-            !roots[0].has_hard_linked_files(None),
+            !roots[0].has_hard_linked_files(None, Instant::now()),
             "other FS link must not count"
         );
         assert_eq!(roots[1].dev(), "8:2");
-        assert!(roots[1].has_hard_linked_files(None));
+        assert!(roots[1].has_hard_linked_files(None, Instant::now()));
         // 同じ FS（同じ dev）の子マウントは枝刈りしない（リンクは状態ルート側でも見つかる）。
         let same = vec![(
             FsIdentity {
@@ -6031,7 +6031,7 @@ mod tests {
             31,
         )];
         let roots = build_protected_roots(&state_id, &state_s, &same, &|_, _| true);
-        assert!(roots[0].has_hard_linked_files(None));
+        assert!(roots[0].has_hard_linked_files(None, Instant::now()));
     }
 
     /// SEC-1（#1915）: 同じマウントポイントに複数のマウントが重なる子は走査で確定できないため「リンクあり」に固定する。
@@ -6064,8 +6064,8 @@ mod tests {
             &[child("8:2"), child("8:3")],
             &|_, _| true,
         );
-        assert!(roots[1].has_hard_linked_files(None));
-        assert!(roots[2].has_hard_linked_files(None));
+        assert!(roots[1].has_hard_linked_files(None, Instant::now()));
+        assert!(roots[2].has_hard_linked_files(None, Instant::now()));
     }
 
     /// SEC-1・CORE-2（#2823）: 祖先の overmount で隠れた子は走査せず「リンクあり」に固定し、他の走査の枝刈りから外す。
@@ -6095,7 +6095,7 @@ mod tests {
             ProtectedFsRoot::new("C".to_owned(), "/".to_owned(), true)
         );
         #[cfg(target_os = "linux")]
-        assert!(roots[1].has_hard_linked_files(None));
+        assert!(roots[1].has_hard_linked_files(None, Instant::now()));
         // Y は自分の point を走査根にする。
         assert_eq!(
             roots[2],
@@ -6138,9 +6138,9 @@ mod tests {
             )]
         };
         let roots = build_protected_roots(&state_id, "/state", &child(mnt), &child_is_visible);
-        assert!(!roots[1].has_hard_linked_files(None));
+        assert!(!roots[1].has_hard_linked_files(None, Instant::now()));
         let roots = build_protected_roots(&state_id, "/state", &child(mnt + 1), &child_is_visible);
-        assert!(roots[1].has_hard_linked_files(None));
+        assert!(roots[1].has_hard_linked_files(None, Instant::now()));
     }
 
     /// SEC-1・CORE-2（#2823）の実マウント結合試験（実機前提・`--ignored`）。非特権 user / mount namespace
@@ -6242,7 +6242,7 @@ mod tests {
         let roots = build_protected_roots(&state_id, &base_s, &children, &child_is_visible);
         let idx = children.iter().position(|c| c.2 == hidden.2).expect("pos") + 1;
         assert!(
-            roots[idx].has_hard_linked_files(None),
+            roots[idx].has_hard_linked_files(None, Instant::now()),
             "hidden child must be fixed to linked"
         );
         // 覆っている x は見えていて、走査してもリンクは無い。
@@ -6251,7 +6251,7 @@ mod tests {
             .position(|c| c.1.ends_with("/x"))
             .expect("x")
             + 1;
-        assert!(!roots[xi].has_hard_linked_files(None));
+        assert!(!roots[xi].has_hard_linked_files(None, Instant::now()));
 
         // #5946: 状態ルート `s` の中に同じ FS の bind があっても、外の別名を見落とさない。
         let run_mount = |program: &str, args: &[&std::ffi::OsStr]| {
@@ -6280,7 +6280,9 @@ mod tests {
             build_protected_roots(&id.expect("id"), &s_text, &children, &child_is_visible)
         };
         let linked = || -> Vec<bool> {
-            let scan = |r: &ProtectedFsRoot| r.has_hard_linked_files(None);
+            // やり直しても判定は変わらない（#5952）。
+            let until = Instant::now() + Duration::from_secs(60);
+            let scan = |r: &ProtectedFsRoot| r.has_hard_linked_files(None, until);
             protected().iter().map(scan).collect()
         };
         // 中で閉じたリンクは、bind で 2 か所に見えても「なし」（状態ルート・子の順）。
@@ -6306,9 +6308,9 @@ mod tests {
         // `/proc` の magic link を開けなければ、別名が無くても「リンクあり」に倒す。
         std::fs::rename(base.join("outside"), real.join("g")).expect("rename back");
         let roots = protected();
-        assert!(!roots[0].has_hard_linked_files(None));
+        assert!(!roots[0].has_hard_linked_files(None, Instant::now()));
         mount_tmpfs(Path::new("/proc"));
-        assert!(roots[0].has_hard_linked_files(None));
+        assert!(roots[0].has_hard_linked_files(None, Instant::now()));
         println!("ok: sec1_2823_overmount");
 
         fn children_id(children: &[(FsIdentity, String, u64)], p: &str) -> u64 {

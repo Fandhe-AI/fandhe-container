@@ -2130,27 +2130,39 @@ mod tests {
         assert!(TargetPid::new(i32::MAX as u32 + 1).is_err());
         assert_eq!(TargetPid::new(42).expect("pid").get(), 42);
         assert!(HelperPaths::new(Path::new("newuidmap"), Path::new("/usr/bin/newgidmap")).is_err());
-        // 一時ファイルは呼び出しユーザー所有（root 所有ではない）ため拒否される。
-        if sys::effective_uid() != 0 {
-            let scratch = crate::scratch_root::ScratchDir::new(
-                "fandhe-rootless",
-                std::time::Duration::from_secs(10),
-            );
-            let f = scratch.path().join("helper");
-            std::fs::write(&f, b"x").expect("write");
-            let e = HelperPaths::new(&f, &f).expect_err("not root owned");
-            assert_eq!(
-                (e.code, e.stage),
-                (ErrorCode::PermissionDenied, RootlessStage::ResolveHelper)
-            );
+    }
+
+    /// 呼び出しユーザー所有（root 所有ではない）のヘルパーは拒否する。
+    /// uid 0 では作ったファイルが root 所有になり確かめられないので、別の試験にして適用外と記録する（#5958）。
+    #[test]
+    fn core6_helper_paths_rejects_non_root_owned_file() {
+        if crate::test_support::skip_if_uid0(
+            "core6_helper_paths_rejects_non_root_owned_file",
+            "uid 0 owns the helper file it creates",
+        ) {
+            return;
         }
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-rootless",
+            std::time::Duration::from_secs(10),
+        );
+        let f = scratch.path().join("helper");
+        std::fs::write(&f, b"x").expect("write");
+        let e = HelperPaths::new(&f, &f).expect_err("not root owned");
+        assert_eq!(
+            (e.code, e.stage),
+            (ErrorCode::PermissionDenied, RootlessStage::ResolveHelper)
+        );
     }
 
     /// PLUG-11 相当: 祖先ディレクトリが呼び出しユーザー所有（差し替え可能）なら root 所有の
-    /// ヘルパーでも拒否する。root 実行時は検証できないためスキップ相当（所有者が一致するため）。
+    /// ヘルパーでも拒否する。uid 0 では所有者が一致して検証できないため、適用外と記録する（#5958）。
     #[test]
     fn core6_helper_rejects_non_root_parent_directory() {
-        if sys::effective_uid() == 0 {
+        if crate::test_support::skip_if_uid0(
+            "core6_helper_rejects_non_root_parent_directory",
+            "uid 0 owns the parent directory it creates",
+        ) {
             return;
         }
         // /usr/bin/env は root 所有だが、親が非 root のディレクトリへ置いた場合の拒否を

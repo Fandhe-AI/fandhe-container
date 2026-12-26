@@ -10545,27 +10545,43 @@ mod tests {
         assert_eq!(fd_flags(&dir) & consts::O_PATH, consts::O_PATH);
     }
 
-    /// CORE-1（レビュー指摘の回帰）: 実行権限のみ（読み取り不可）のディレクトリを
-    /// 起点・経由として辿れる。root では DAC を迂回するため判別力はないが失敗もしない。
-    #[test]
-    fn core1_open_dir_path_nofollow_traverses_execute_only_dir() {
+    /// 実行権限のみ（0o100）の `xonly` の下に `inner` を作り、`xonly` のパスと合わせて返す。
+    fn execute_only_dir(label: &str) -> (TempTree, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
-        let mut t = TempTree::new("xonly");
+        let mut t = TempTree::new(label);
         let xonly = t.base.join("xonly");
         std::fs::create_dir_all(xonly.join("inner")).unwrap();
         std::fs::set_permissions(&xonly, std::fs::Permissions::from_mode(0o100)).unwrap();
         t.restore.push(xonly.clone());
-        if effective_uid() != 0 {
-            // 前提の確認: 読み取りで開く従来の方式ではこのディレクトリを開けない。
-            let err = std::fs::read_dir(&xonly).unwrap_err();
-            assert_eq!(err.raw_os_error(), Some(EACCES));
-        }
+        (t, xonly)
+    }
+
+    /// CORE-1（レビュー指摘の回帰）: 実行権限のみ（読み取り不可）のディレクトリを
+    /// 起点・経由として辿れる。uid 0 では DAC を迂回するが、走査と fd の参照先の照合は uid によらず行う。
+    #[test]
+    fn core1_open_dir_path_nofollow_traverses_execute_only_dir() {
+        let (_t, xonly) = execute_only_dir("xonly");
         let fd = open_dir_path_nofollow(None, &c(&xonly)).unwrap();
         let inner = open_dir_path_nofollow(Some(fd.as_fd()), c"inner").unwrap();
         assert_eq!(
             std::fs::read_link(format!("/proc/self/fd/{}", inner.as_raw_fd())).unwrap(),
             xonly.join("inner")
         );
+    }
+
+    /// CORE-1: 上の試験の前提。読み取りで開く従来の方式では実行権限のみのディレクトリを開けない。
+    /// uid 0 では権限が効かず確かめられないので、別の試験にして適用外と記録する（#5958）。
+    #[test]
+    fn core1_execute_only_dir_is_not_readable() {
+        if crate::test_support::skip_if_uid0(
+            "core1_execute_only_dir_is_not_readable",
+            "uid 0 can read execute-only directories",
+        ) {
+            return;
+        }
+        let (_t, xonly) = execute_only_dir("xonly-read");
+        let err = std::fs::read_dir(&xonly).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(EACCES));
     }
 
     /// CORE-1（TASK-27.6）: 文字デバイス種別・EEXIST の具体値と `makedev` のビット配置

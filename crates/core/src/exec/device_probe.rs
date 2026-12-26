@@ -129,12 +129,14 @@ mod tests {
         assert_eq!(make_char_device_errno(Path::new(nul), 1, 3), Some(-1));
     }
 
-    /// 非 root では `mknodat(2)` が `EPERM`（1）になりノードが残らない。root では前提が崩れるため理由を出して
-    /// 抜ける（root の経路は `tests/device_cgroup_layers.rs` が実機で照合する）。
+    /// 非 root では `mknodat(2)` が `EPERM`（1）になりノードが残らない。uid 0 では前提が崩れるため適用外の 1 行を出して
+    /// 抜ける（uid 0 の経路は `tests/device_cgroup_layers.rs` が実機で照合する）。
     #[test]
     fn sec1_task32_make_char_device_errno_eperm_without_cap_mknod() {
-        if sys::effective_uid() == 0 {
-            eprintln!("skipped: running as root (CAP_MKNOD present)");
+        if crate::test_support::skip_if_uid0(
+            "sec1_task32_make_char_device_errno_eperm_without_cap_mknod",
+            "uid 0 may have CAP_MKNOD",
+        ) {
             return;
         }
         let scratch = crate::scratch_root::ScratchDir::new(

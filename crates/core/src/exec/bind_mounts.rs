@@ -2732,7 +2732,7 @@ mod tests {
     use crate::exec::tmpfs::tests::{CHMOD_FAIL, mode_of, reran_with_umask_077, set_mode};
     use crate::exec::{ViolationKind, audit_mount_violation};
     use crate::oci_runtime::parse_config_bytes;
-    use crate::test_support::TestTempDir;
+    use crate::test_support::{TestTempDir, skip_if_uid0};
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
 
@@ -3495,15 +3495,28 @@ mod tests {
         (fx, state)
     }
 
-    /// SEC-1・STACK-8（#5944）: 自分の rootfs の中で閉じたハードリンクと読めないディレクトリでは、ディレクトリ元を拒否しない。
+    /// SEC-1・STACK-8（#5944）: 自分の rootfs の中で閉じたハードリンクでは、ディレクトリ元を拒否しない。
     #[test]
     fn sec1_5944_own_rootfs_inside_state_root_does_not_reject_directory_source() {
-        use std::os::unix::fs::PermissionsExt as _;
         let (fx, state) = fx_in_state_root();
         std::fs::write(fx.rootfs.join("busybox"), b"x").expect("write");
         std::fs::hard_link(fx.rootfs.join("busybox"), fx.rootfs.join("sh")).expect("link");
         assert_eq!(bind_with_rootfs_in_state_root(&fx, &state), None);
-        // 後から載った `rootfs/proc` の代わり（uid 0 では権限が効かず、上と同じ確認になる）。
+    }
+
+    /// SEC-1・STACK-8（#5944）: 自分の rootfs の中の読めないディレクトリでは、ディレクトリ元を拒否しない。
+    #[test]
+    fn sec1_5944_unreadable_directory_in_own_rootfs_does_not_reject_directory_source() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // uid 0 では権限が効かず、読めないディレクトリを作れない。
+        if skip_if_uid0(
+            "sec1_5944_unreadable_directory_in_own_rootfs_does_not_reject_directory_source",
+            "uid 0 can read every directory",
+        ) {
+            return;
+        }
+        let (fx, state) = fx_in_state_root();
+        // 後から載った `rootfs/proc` の代わり。
         let locked = fx.rootfs.join("proc");
         std::fs::create_dir(&locked).expect("mkdir");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
@@ -3570,9 +3583,11 @@ mod tests {
     #[test]
     fn sec1_5944_unreadable_directory_outside_own_rootfs_is_still_rejected() {
         use std::os::unix::fs::PermissionsExt as _;
-        if sys::effective_uid() == 0 {
-            // uid 0 では権限が効かず、読めないディレクトリを作れない。
-            println!("skipped: uid 0 can read every directory");
+        // uid 0 では権限が効かず、読めないディレクトリを作れない。
+        if skip_if_uid0(
+            "sec1_5944_unreadable_directory_outside_own_rootfs_is_still_rejected",
+            "uid 0 can read every directory",
+        ) {
             return;
         }
         let (fx, state) = fx_in_state_root();

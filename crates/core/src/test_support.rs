@@ -54,6 +54,23 @@ impl Drop for TestTempDir {
     }
 }
 
+/// uid 0 なら、適用外の 1 行 `<試験名>: SKIPPED <理由>` を標準エラーへ出して `true` を返す（REPAIR-12・#5951）。
+///
+/// 権限で拒否されることを確かめる試験は、権限が効かない uid 0 では何も確かめられない。libtest は成功した試験の
+/// `println!` / `eprintln!` を隠すため、隠されない `stderr()` へ直接書く（`tests/support/nproc_limit.rs` と同じ）。
+/// 前提の欠如を失敗にする `tests/support/precondition.rs` は、skip へ分ける経路を作らない契約なので使わない。
+#[cfg(target_os = "linux")]
+pub(crate) fn skip_if_uid0(test: &str, reason: &str) -> bool {
+    use std::io::Write as _;
+    let skip = crate::sys::effective_uid() == 0;
+    if skip {
+        std::io::stderr()
+            .write_all(format!("{test}: SKIPPED {reason}\n").as_bytes())
+            .expect("report the skipped test");
+    }
+    skip
+}
+
 /// 実行中のカーネルの版が `major.minor` 以上か（`/proc/sys/kernel/osrelease`。Linux のみ。TASK-163 追補・#1531）。
 ///
 /// `AT_EXECVE_CHECK`（6.14+）のようにカーネル版で結果が分かれる試験が、両方の分岐で具体値を照合するための

@@ -204,9 +204,17 @@ mod linux {
         }
 
         /// `id` の attach の記録を外す（ボリュームは残す）。前提: `id` の状態の記録が無い。
+        ///
+        /// 別のホストの記録か、確かめられない記録で断られたときは、理由を警告で知らせる（結果の表と `message` には出ない。#5966）。
         fn detach(&mut self, id: &ServiceContainerId) -> Result<(), ErrorCode> {
             let root = self.volume_root.clone()?;
-            let detached = detach(root, &self.store, id, &self.recorder).map_err(|e| e.code());
+            let detached = detach(root, &self.store, id, &self.recorder).map_err(|e| {
+                if e.code() == ErrorCode::FailedPrecondition {
+                    let message = format!("{}: {}", e.message(), display_name(id.as_str()));
+                    warn_volume_detach(e.code(), &message);
+                }
+                e.code()
+            });
             self.note_volume_timeout(detached)
         }
 

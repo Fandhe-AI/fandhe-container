@@ -15,7 +15,16 @@ use crate::state_store::{open_nowait, publish_new_file};
 use crate::sys::effective_uid;
 
 const STORE_ID_FILE: &str = "@store-id";
-const STORE_ID_LEN: usize = 32;
+/// 識別子の長さ。ホストの値（[`super::host_id`]）も揃える。
+pub(super) const ID_LEN: usize = 32;
+
+/// 識別子の形（小文字 16 進 [`ID_LEN`] 文字）か。
+pub(super) fn is_id(bytes: &[u8]) -> bool {
+    bytes.len() == ID_LEN
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
 
 /// 今の識別子。symlink・通常ファイル以外・他人の所有・0600 より緩い権限・形式違いは `None`。
 pub(super) fn read(state_root: &Path) -> Option<String> {
@@ -26,14 +35,8 @@ pub(super) fn read(state_root: &Path) -> Option<String> {
         return None;
     }
     let mut id = String::new();
-    file.take(STORE_ID_LEN as u64 + 1)
-        .read_to_string(&mut id)
-        .ok()?;
-    let valid = id.len() == STORE_ID_LEN
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    valid.then_some(id)
+    file.take(ID_LEN as u64 + 1).read_to_string(&mut id).ok()?;
+    is_id(id.as_bytes()).then_some(id)
 }
 
 /// 識別子を読む。無ければ作る。同時に作っても、先に公開された 1 つに揃う。

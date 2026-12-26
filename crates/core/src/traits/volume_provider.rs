@@ -86,7 +86,8 @@ pub trait VolumeProvider: Send + Sync {
 
     /// ボリュームをコンテナから切り離す。
     ///
-    /// 前提: 対象の attach が存在すること。存在しなければ [`ErrorCode::NotFound`] を返す。
+    /// 前提: 対象の attach が存在すること。存在しなければ [`ErrorCode::NotFound`] を返す。別のホストで付けた attach か、
+    /// 付けたホストを確かめられない attach なら、外さずに [`ErrorCode::FailedPrecondition`] を返す（SEC-1・#5966）。
     fn detach(&self, req: &VolumeDetachRequest) -> Result<VolumeDetachResponse, TraitError>;
 }
 

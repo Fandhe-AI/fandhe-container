@@ -32,6 +32,18 @@ fn open_with_state(root: &Path, state: &str) -> Result<FileVolumeStore, TraitErr
     FileVolumeStore::open(&root, &state, Arc::default())
 }
 
+/// 今のホストの値を差し替えたストア（試験を動かす環境の machine-id によらない）。
+fn on_host(mut store: FileVolumeStore, host: Option<&str>) -> FileVolumeStore {
+    store.host_id = host.map(str::to_owned);
+    store
+}
+
+fn other_host_message(volume: &str) -> String {
+    format!(
+        "attachments of {volume} were recorded on another host or cannot be verified; see docs/setup/volume-attachment-recovery.md"
+    )
+}
+
 fn name(value: &str) -> VolumeName {
     VolumeName::new(value).expect("name")
 }
@@ -453,6 +465,8 @@ fn cri7_4950_attach_contract() {
 fn cri7_4950_attach_leaves_one_private_record() {
     let (d, _guard) = scratch("record");
     let root = d.join("volumes");
+    let host = "a".repeat(32);
+    let open = |root: &Path| open(root).map(|store| on_host(store, Some(&host)));
     let store = open(&root).expect("open");
     create(&store, "db").expect("create");
     attach(&store, "c1", "db", "/data").expect("attach");
@@ -472,6 +486,7 @@ fn cri7_4950_attach_leaves_one_private_record() {
             "destination": "/data",
             "read_only": true,
             "store_id": fs::read_to_string(d.join("state/@store-id")).expect("store id"),
+            "host_id": host,
         })
     );
     let store = open(&root).expect("reopen");
@@ -480,8 +495,15 @@ fn cri7_4950_attach_leaves_one_private_record() {
         "ALREADY_EXISTS",
         "destination is already attached",
     );
-    // 書きかけで止まった記録も、名前だけで見分けて外せる。
+    // 書きかけで止まった記録は、どのホストのものか確かめられないので外さない（#5966）。
+    let written = fs::read(&record).expect("read");
     fs::write(&record, b"").expect("truncate");
+    assert_err(
+        detach(&store, "c1", "/data"),
+        "FAILED_PRECONDITION",
+        &other_host_message("db"),
+    );
+    fs::write(&record, written).expect("restore");
     detach(&store, "c1", "/data").expect("detach");
     assert_eq!(names(&records), [""; 0]);
     assert_err(
@@ -681,6 +703,155 @@ fn sec1_5932_detach_owned_container_requires_the_recorded_store_id() {
 
     store.detach_owned_container(&c1).expect("owned");
     assert_eq!(dirs.each_ref().map(|dir| names(dir).len()), [0, 0]);
+}
+
+/// SEC-1・CRI-7・#5966: 別のホストで付けた記録と、確かめられない記録は、1 件でもあれば何も外さない。同じホストの記録は、
+/// 状態ルートの識別子が変わっても（再起動の後）外せる。
+#[test]
+fn sec1_cri7_5966_detach_refuses_records_of_another_host() {
+    let (d, _guard) = scratch("host");
+    let root = d.join("volumes");
+    let id_file = d.join("state/@store-id");
+    let c1 = ContainerId::new("c1").expect("id");
+    let (a, b) = ("a".repeat(32), "b".repeat(32));
+    let (a, b) = (Some(a.as_str()), Some(b.as_str()));
+    let store = |host| on_host(open_with_state(&root, "state").expect("open"), host);
+    for volume in ["db", "log"] {
+        create(&store(a), volume).expect("create");
+    }
+    let dirs = ["db", "log"].map(|volume| root.join(volume).join("_attachments"));
+    let count = || dirs.each_ref().map(|dir| names(dir).len());
+
+    // (記録のホスト, 今のホスト, 状態ルートの識別子が同じか, 外せるか)
+    for case in [
+        (a, a, true, true),
+        (a, a, false, true),
+        (a, b, true, false),
+        (a, b, false, false),
+        (a, None, true, true),
+        (a, None, false, false),
+        (None, b, true, true),
+        (None, b, false, false),
+        (None, None, true, true),
+        (None, None, false, true),
+    ] {
+        let (recorded, current, same_store, allowed) = case;
+        // 2 件のうち `log` だけが `recorded` の記録。
+        attach(&store(current), "c1", "db", "/db").expect("attach");
+        attach(&store(recorded), "c1", "log", "/log").expect("attach");
+        let record = dirs[1].join(&names(&dirs[1])[0]);
+        let original = fs::read_to_string(&record).expect("record");
+        if !same_store {
+            let id = fs::read_to_string(&id_file).expect("store id");
+            let text = original.replace(&id, &"0".repeat(32));
+            assert_ne!(text, original);
+            fs::write(&record, text).expect("rewrite");
+        }
+        let now = store(current);
+        if !allowed {
+            let refused = |r| assert_err(r, "FAILED_PRECONDITION", &other_host_message("log"));
+            refused(now.detach_container(&c1).map(|_| ()));
+            refused(detach(&now, "c1", "/log"));
+            assert_eq!(count(), [1, 1], "{case:?}");
+            assert_err(
+                now.detach_owned_container(&c1),
+                "FAILED_PRECONDITION",
+                "volume attachments were not recorded by this state store",
+            );
+            assert_eq!(count(), [1, 1], "{case:?}");
+            fs::write(&record, original).expect("restore");
+            // 付けたホストからは外せる。
+            detach(&store(recorded), "c1", "/log").expect("own host");
+        }
+        now.detach_container(&c1).expect("detach");
+        assert_eq!(count(), [0, 0], "{case:?}");
+    }
+
+    // 読めない記録は、記録の値が無いのとは違い、今のホストに値が無くても断る。
+    attach(&store(None), "c1", "log", "/log").expect("attach");
+    let record = dirs[1].join(&names(&dirs[1])[0]);
+    let original = fs::read_to_string(&record).expect("record");
+    let next_version = original.replace("\"version\":1", "\"version\":2");
+    assert_ne!(next_version, original);
+    let too_big = format!("{original}{}", " ".repeat(64 * 1024));
+    for text in ["", "{", next_version.as_str(), too_big.as_str()] {
+        fs::write(&record, text).expect("break");
+        for host in [a, None] {
+            let refused = store(host).detach_container(&c1).map(|_| ());
+            assert_err(refused, "FAILED_PRECONDITION", &other_host_message("log"));
+            assert_eq!(count(), [0, 1]);
+        }
+    }
+    // symlink は、指す先が正しい記録でも読まない。
+    fs::write(d.join("copy"), &original).expect("copy");
+    fs::remove_file(&record).expect("unlink");
+    symlink(d.join("copy"), &record).expect("symlink");
+    let refused = store(None).detach_container(&c1);
+    assert_err(refused, "FAILED_PRECONDITION", &other_host_message("log"));
+    fs::remove_file(&record).expect("unlink");
+    fs::write(&record, original).expect("restore");
+    store(None).detach_container(&c1).expect("detach");
+    assert_eq!(count(), [0, 0]);
+}
+
+/// SEC-1・#5966: 1 つのコンテナの記録は 1024 件まで一度に外せ、超えれば 1 件も外さない。
+#[test]
+fn sec1_5966_detach_container_is_bounded() {
+    let (d, _guard) = scratch("detach-bound");
+    let root = d.join("volumes");
+    let store = on_host(open_with_state(&root, "state").expect("open"), None);
+    let state = fs::canonicalize(d.join("state")).expect("state root");
+    let c1 = ContainerId::new("c1").expect("id");
+    create(&store, "db").expect("create");
+    let records = root.join("db/_attachments");
+    let put = |n: usize| {
+        let to = GuestPath::new(format!("/data{n}")).expect("destination");
+        let file = attachments::file_name(&state, &c1, &to);
+        fs::write(records.join(file), r#"{"version":1,"container_id":"c1"}"#).expect("record");
+    };
+    (0..1025).for_each(put);
+    assert_err(
+        store.detach_container(&c1),
+        "RESOURCE_EXHAUSTED",
+        "too many volume attachment records for a container",
+    );
+    let left = names(&records);
+    assert_eq!(left.len(), 1025);
+    fs::remove_file(records.join(&left[0])).expect("unlink");
+    store.detach_container(&c1).expect("at the limit");
+    assert_eq!(names(&records), [""; 0]);
+}
+
+/// SEC-1・#5966: ホストの値は machine-id のハッシュで、生の値を含まない。形式の違う machine-id は値なし。
+#[test]
+fn sec1_5966_host_id_is_a_hash_of_a_valid_machine_id() {
+    let (d, _guard) = scratch("machine-id");
+    let file = d.join("machine-id");
+    let id = "0123456789abcdef0123456789abcdef";
+    let read = |text: &str| {
+        fs::write(&file, text).expect("write");
+        host_id::from_file(&file)
+    };
+    // sha256("fandhe-container volume attachment host\0" + id) の先頭 32 文字。
+    let expected = Some("56c539a0460a100ca3d54d99cf0877af".to_owned());
+    assert_eq!(read(&format!("{id}\n")), expected);
+    assert_eq!(read(id), expected);
+    let link = d.join("link");
+    symlink(&file, &link).expect("symlink");
+    assert_eq!(host_id::from_file(&link), expected);
+    for text in [
+        "",
+        "\n",
+        "uninitialized\n",
+        &"0".repeat(32),
+        &id[1..],
+        &format!("{id}0"),
+        &format!("{id}\n\n"),
+        &id.to_uppercase(),
+    ] {
+        assert_eq!(read(text), None, "{text:?}");
+    }
+    assert_eq!(host_id::from_file(&d.join("none")), None);
 }
 
 /// SEC-1・#5932: 識別子を同時に作っても、全員が先に公開された 1 つを使い、一時ファイルを残さない。

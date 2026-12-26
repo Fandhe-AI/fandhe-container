@@ -182,6 +182,7 @@ fn check_binds(p: &Prepared, state_root: &Path) -> Result<(), CliError> {
 ///
 /// - 前提: プロジェクトのロックを持ち、`prepared` のどのコンテナにも状態の記録が無いことを確かめた後に呼ぶ
 ///   （前回の残りの attach の記録を外すため）
+/// - 別のホストで付けた記録か、確かめられない記録があれば、そのコンテナの記録を何も変えずに `FAILED_PRECONDITION`（SEC-1・#5966）
 /// - 既にあるボリュームはそのまま使う。途中で失敗しても、作ったボリュームと記録は残す
 /// - 期限: [`PREPARE_TIMEOUT`]（REPAIR-5）
 pub(super) fn provision(
@@ -200,7 +201,11 @@ pub(super) fn provision(
             FileVolumeStore::open(&root, state.as_ref(), recorder).map_err(|e| from_trait(&e))?;
         for (id, binds) in &mut targets {
             let id = ContainerId::new(id.as_str()).map_err(|e| from_trait(&e))?;
-            store.detach_container(&id).map_err(|e| from_trait(&e))?;
+            store.detach_container(&id).map_err(|e| {
+                let e = from_trait(&e);
+                let message = format!("{}: {}", e.message(), display_name(id.as_str()));
+                CliError::new(e.code(), message)
+            })?;
             for bind in binds {
                 attach(&store, &id, bind)?;
             }
@@ -243,6 +248,7 @@ fn attach(
 /// 消したコンテナの attach の記録を外す（`down` 用）。ボリュームは残す。
 ///
 /// - 前提: `id` の状態の記録が無い
+/// - 別のホストで付けた記録か、確かめられない記録があれば、何も外さずに `FAILED_PRECONDITION`（SEC-1・#5966）
 /// - 管理ルートがまだ無ければ何も作らずに成功する
 /// - 計測は `recorder` へ記録し、呼び出し側が出力する（REPAIR-4）
 pub(in crate::commands) fn detach(

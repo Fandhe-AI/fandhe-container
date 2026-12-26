@@ -19,8 +19,8 @@ name: CI
 # 2026-12-09 のオーナー判断で main への push と workflow_dispatch だけで回し、pull_request の matrix に置かない
 # （PR の `--all-features` の test は rust-ci が回す。ci.md「x86_64 の ubuntu の leg の分割」）。
 # push（main）では platform-ci に cargo-test と macOS・Windows・arm64 の Linux が、rust-ci に arm64 の Linux が
-# 加わって 28 件（platform-ci (ubuntu-latest, cargo-test) の 1 件と、platform-ci (<os>)・platform-ci (<os>, cargo-test)
-# の macos-latest・windows-latest・ubuntu-24.04-arm の 6 件と
+# 加わって 27 件（platform-ci (ubuntu-latest, cargo-test) の 1 件と、platform-ci (<os>)・platform-ci (<os>, cargo-test)
+# の windows-latest・ubuntu-24.04-arm の 4 件と platform-ci (macos-latest) の 1 件と
 # rust-ci (ubuntu-24.04-arm) / * の 5 件が加わる。arm64 は #4771 の決定・#4807、rust-ci の arm64 は
 # ci.md「arm64 の `--all-features` の分離」）。workflow_dispatch では入力 legs（既定 ubuntu）で選んだ OS だけを回す
 # （2026-12-09 のオーナー判断。手動実行で全 OS を毎回回さない。ci.md「3 OS CI」）。platform-ci は分けない 1〜4 件
@@ -621,10 +621,10 @@ jobs:
         # 置かない 3 要素（オーナー判断 2026-12-09。上の platform-ci の冒頭のコメント参照）。部分 checks は従来の名前
         # `platform-ci (ubuntu-latest)` を保ち、ほかは `platform-ci (ubuntu-latest, <部分名>)`。各ステップは下の env の
         # PART_* のフラグで自分の部分だけを実行し、フラグを持たない準備のステップ（checkout・toolchain・manifest の
-        # 検証・cargo build）は全部の leg で実行する。main への push の macOS・Windows・arm64 の Linux は、壁時計を
+        # 検証・cargo build）は全部の leg で実行する。main への push の Windows・arm64 の Linux は、壁時計を
         # 縮めるため 2 つの leg（`checks+integration` と `cargo-test+real-machine`）に分ける。従来の名前
-        # `platform-ci (<os>)` は前者が保ち、後者は `platform-ci (<os>, cargo-test)`。workflow_dispatch は全 OS とも
-        # 部分 all の 1 本で全ステップを実行する（ハングプローブ・繰り返しの入力とジョブ上限の式は分けない 1 本の前提）。
+        # `platform-ci (<os>)` は前者が保ち、後者は `platform-ci (<os>, cargo-test)`。macOS（同時実行の枠が少ない）と
+        # workflow_dispatch の全 OS は部分 all の 1 本で全ステップを実行する（ハングプローブ・繰り返しの入力とジョブ上限の式は分けない 1 本の前提）。
         # 部分名とフラグの整合は先頭の「platform-ci の部分の指定の検証」が fail-closed に確かめる。
         # `&&` / `||` の三項相当は各分岐とも空でない文字列リテラルのため取り違えない。
         # github.event_name は GitHub が設定する値で、利用者の入力を含まない。inputs.legs は値の比較にだけ使う
@@ -653,8 +653,7 @@ jobs:
           {"os": "ubuntu-latest", "part": "cargo-test", "name": "platform-ci (ubuntu-latest, cargo-test)"},
           {"os": "ubuntu-latest", "part": "integration", "name": "platform-ci (ubuntu-latest, integration)"},
           {"os": "ubuntu-latest", "part": "real-machine", "name": "platform-ci (ubuntu-latest, real-machine)"},
-          {"os": "macos-latest", "part": "checks+integration", "name": "platform-ci (macos-latest)"},
-          {"os": "macos-latest", "part": "cargo-test+real-machine", "name": "platform-ci (macos-latest, cargo-test)"},
+          {"os": "macos-latest", "part": "all", "name": "platform-ci (macos-latest)"},
           {"os": "windows-latest", "part": "checks+integration", "name": "platform-ci (windows-latest)"},
           {"os": "windows-latest", "part": "cargo-test+real-machine",
           "name": "platform-ci (windows-latest, cargo-test)"},

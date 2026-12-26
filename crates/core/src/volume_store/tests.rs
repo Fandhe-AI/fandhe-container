@@ -471,6 +471,7 @@ fn cri7_4950_attach_leaves_one_private_record() {
             "container_id": "c1",
             "destination": "/data",
             "read_only": true,
+            "store_id": fs::read_to_string(d.join("state/@store-id")).expect("store id"),
         })
     );
     let store = open(&root).expect("reopen");
@@ -514,6 +515,195 @@ fn sec1_4950_records_are_scoped_by_state_root() {
     }
     detach(&ours, "c10", "/data").expect("the other container is kept");
     detach(&theirs, "c1", "/data").expect("theirs is kept");
+}
+
+/// SEC-1・#5932: 一覧は、中身の ID とファイル名の合う、この状態ルートの記録だけを返し、何も変えない。壊れた記録・版の
+/// 違う記録・ほかの ID を騙る記録・大きすぎる記録・symlink は返さない。
+#[test]
+fn sec1_5932_attached_containers_returns_only_verified_records() {
+    let (d, _guard) = scratch("list");
+    let root = d.join("volumes");
+    let ours = open_with_state(&root, "state-a").expect("open");
+    let theirs = open_with_state(&root, "state-b").expect("open");
+    for volume in ["db", "log"] {
+        create(&ours, volume).expect("create");
+        attach(&ours, "c1", volume, &format!("/{volume}")).expect("ours");
+    }
+    let dir = root.join("db/_attachments");
+    let state = |s: &str| fs::canonicalize(d.join(s)).expect("state root");
+    let file = |id: &str| {
+        let id = ContainerId::new(id).expect("id");
+        let to = GuestPath::new("/data").expect("destination");
+        dir.join(attachments::file_name(&state("state-a"), &id, &to))
+    };
+    let json =
+        |version: u32, id: &str| format!("{{\"version\":{version},\"container_id\":\"{id}\"}}");
+    fs::write(file("good"), json(1, "good")).expect("same shape as the refused ones");
+    fs::write(file("broken"), "{").expect("broken");
+    fs::write(file("version"), json(2, "version")).expect("version");
+    fs::write(file("claimed"), json(1, "victim")).expect("claimed");
+    fs::write(file("huge"), json(1, "huge") + &" ".repeat(64 * 1024)).expect("huge");
+    fs::write(d.join("target"), json(1, "link")).expect("target");
+    symlink(d.join("target"), file("link")).expect("symlink");
+    fs::write(dir.join("x"), json(1, "unnamed")).expect("unknown name");
+    attach(&theirs, "theirs", "db", "/data").expect("theirs");
+
+    let before = names(&dir);
+    let listed = |store: &FileVolumeStore| {
+        let found = store.attached_containers().expect("list");
+        let mut ids: Vec<_> = found.iter().map(|id| id.as_str().to_owned()).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(listed(&ours), ["c1", "good"]);
+    assert_eq!(listed(&theirs), ["theirs"]);
+    assert_eq!(names(&dir), before);
+}
+
+/// SEC-1・#5932: 一覧は上限ちょうどまで返し、1 件でも超えたら途中までの結果を返さず、記録も変えない。
+#[test]
+fn sec1_5932_attached_containers_is_bounded() {
+    let (d, _guard) = scratch("bound");
+    let root = d.join("volumes");
+    let store = open_with_state(&root, "state").expect("open");
+    let state = fs::canonicalize(d.join("state")).expect("state root");
+    let put = |volume: &str, id: usize| {
+        let id = ContainerId::new(format!("c{id}")).expect("id");
+        let to = GuestPath::new("/data").expect("destination");
+        let file = attachments::file_name(&state, &id, &to);
+        let json = format!("{{\"version\":1,\"container_id\":\"{}\"}}", id.as_str());
+        fs::write(root.join(volume).join("_attachments").join(file), json).expect("record");
+    };
+    for volume in ["db", "log"] {
+        create(&store, volume).expect("create");
+    }
+    (0..1024).for_each(|id| put("db", id));
+    // 同じコンテナの 2 件目は数えない。
+    put("log", 0);
+    assert_eq!(
+        store.attached_containers().expect("at the limit").len(),
+        1024
+    );
+
+    put("log", 1024);
+    let dirs = ["db", "log"].map(|volume| root.join(volume).join("_attachments"));
+    let before = dirs.each_ref().map(|dir| names(dir));
+    assert_err(
+        store.attached_containers(),
+        "RESOURCE_EXHAUSTED",
+        "too many containers have volume attachments",
+    );
+    assert_eq!(dirs.each_ref().map(|dir| names(dir)), before);
+}
+
+/// SEC-1・CRI-7・#5932: 掃除用の detach は、全記録の識別子が状態ルートの `@store-id` と一致するときだけ外す。確かめられなければ
+/// 1 件も外さず、識別子も作らない・書き直さない。
+#[test]
+fn sec1_5932_detach_owned_container_requires_the_recorded_store_id() {
+    let (d, _guard) = scratch("owned");
+    let root = d.join("volumes");
+    let store = open_with_state(&root, "state").expect("open");
+    let id_file = d.join("state/@store-id");
+    let c1 = ContainerId::new("c1").expect("id");
+    // 記録が無ければ、識別子が無くても成功し、作らない。
+    store.detach_owned_container(&c1).expect("nothing to do");
+    assert!(!id_file.exists());
+
+    for volume in ["db", "log"] {
+        create(&store, volume).expect("create");
+        attach(&store, "c1", volume, &format!("/{volume}")).expect("attach");
+    }
+    let id = fs::read_to_string(&id_file).expect("store id");
+    assert_eq!((id.len(), mode(&id_file)), (32, 0o600));
+    let dirs = ["db", "log"].map(|volume| root.join(volume).join("_attachments"));
+    let record = dirs[1].join(&names(&dirs[1])[0]);
+    let original = fs::read_to_string(&record).expect("record");
+    let field = format!(",\"store_id\":\"{id}\"");
+    assert!(original.contains(&field), "{original}");
+    let refused = |what: &str| {
+        let e = store.detach_owned_container(&c1).expect_err(what);
+        assert_eq!(
+            (e.code().as_str(), e.message()),
+            (
+                "FAILED_PRECONDITION",
+                "volume attachments were not recorded by this state store"
+            ),
+            "{what}"
+        );
+        assert_eq!(
+            dirs.each_ref().map(|dir| names(dir).len()),
+            [1, 1],
+            "{what}"
+        );
+    };
+
+    // 2 件のうち 1 件だけが確かめられない。
+    let other = "0".repeat(32);
+    for (what, text) in [
+        ("another store", original.replace(&id, &other)),
+        ("no store id", original.replace(&field, "")),
+        ("broken record", "{".to_owned()),
+    ] {
+        fs::write(&record, text).expect("rewrite");
+        refused(what);
+    }
+    fs::write(&record, &original).expect("restore");
+
+    let saved = d.join("saved-id");
+    fs::rename(&id_file, &saved).expect("save");
+    refused("missing id file");
+    assert!(!id_file.exists());
+    symlink(&saved, &id_file).expect("symlink");
+    refused("symlink id file");
+    fs::remove_file(&id_file).expect("unlink");
+    for text in [
+        "",
+        &id[1..],
+        &format!("{id}\n"),
+        &id.to_uppercase().replace('0', "G"),
+    ] {
+        fs::write(&id_file, text).expect("broken id");
+        fs::set_permissions(&id_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+        refused("broken id file");
+        // 壊れた識別子は attach を止めず、書き直しもしない。
+        attach(&store, "c2", "db", "/c2").expect("attach");
+        assert_eq!(fs::read_to_string(&id_file).expect("id"), text);
+        let c2 = ContainerId::new("c2").expect("id");
+        store
+            .detach_owned_container(&c2)
+            .expect_err("unknown owner");
+        store.detach_container(&c2).expect("by name");
+    }
+    fs::write(&id_file, &id).expect("id");
+    fs::set_permissions(&id_file, fs::Permissions::from_mode(0o644)).expect("chmod");
+    refused("loose mode");
+    fs::set_permissions(&id_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    store.detach_owned_container(&c1).expect("owned");
+    assert_eq!(dirs.each_ref().map(|dir| names(dir).len()), [0, 0]);
+}
+
+/// SEC-1・#5932: 識別子を同時に作っても、全員が先に公開された 1 つを使い、一時ファイルを残さない。
+#[test]
+fn sec1_5932_concurrent_store_ids_converge() {
+    let (d, _guard) = scratch("store-id");
+    let start = std::sync::Barrier::new(8);
+    let ids: std::collections::HashSet<_> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    start.wait();
+                    store_id::ensure(&d).expect("id")
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().expect("worker"))
+            .collect()
+    });
+    assert_eq!(ids.len(), 1);
+    assert_eq!(names(&d), ["@store-id"]);
 }
 
 /// ホストのパスの attach は未対応と答え、記録の置き場が壊れていれば attach しない。

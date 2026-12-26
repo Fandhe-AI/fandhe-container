@@ -961,6 +961,22 @@ pub(super) fn warn_up_env_removal(code: ErrorCode) {
     );
 }
 
+/// `down` が、定義に無いコンテナの attach の記録を外せなかったことを期限つきで stderr に 1 行出す（CRI-7・STACK-8）。
+///
+/// `message` に入れる ID は呼び出し側が無害化する。呼び出し元の結果は変えない。
+#[cfg(target_os = "linux")]
+pub(super) fn warn_volume_detach(code: ErrorCode, message: &str) {
+    let entries = [
+        ("code", LogValue::Str(code.as_str())),
+        ("message", LogValue::Str(message)),
+    ];
+    emit_warning_bounded(
+        warn_line(EVT_VOLUME_DETACH, &entries),
+        write_warning_to_stderr,
+        WARNING_WRITE_TIMEOUT,
+    );
+}
+
 /// core の `delete` が成功した後に、中断された `up` が残した env ファイル(資格情報を含みうる)を消す(STACK-8・SEC-1)。
 ///
 /// 対象・排他・期限は `up::remove_env_after_delete` の doc。失敗しても delete の結果は変えず警告を 1 行だけ出す。
@@ -1130,6 +1146,8 @@ const EVT_OPTIONS_REMOVAL: LogEvent = warn_event("container_options_removal_fail
 const EVT_ETC_FILES_REMOVAL: LogEvent = warn_event("etc_files_removal_failed");
 const EVT_PASTA_REMOVAL: LogEvent = warn_event("pasta_run_dir_removal_failed");
 const EVT_UP_ENV_REMOVAL: LogEvent = warn_event("up_env_removal_failed");
+#[cfg(target_os = "linux")]
+const EVT_VOLUME_DETACH: LogEvent = warn_event("volume_detach_failed");
 
 /// 警告行（level `warn`）を LF 終端の文字列で組む。符号化に失敗したら空文字列（出さない。delete の成功は変えない）。
 ///

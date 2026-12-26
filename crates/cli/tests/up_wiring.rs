@@ -1426,10 +1426,13 @@ fn stack8_cri7_4950_down_detaches_and_keeps_volumes() {
     let detached = "\"op\":\"volume_detach_container\",\"success\":1,\"failure\":0,\"count\":1,";
     assert_eq!(ops.matches(detached).count(), 1, "{ops}");
 
-    // 他ユーザーが書ける管理ルートは信頼しない（SEC-4）。
+    // 他ユーザーが書ける管理ルートは信頼しない（SEC-4）。定義に無いサービスの記録を確かめられないことは警告で知らせる（#5932）。
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-    let (code, stdout, stderr) = d.down(&toml);
-    assert_eq!((code, stdout), (Some(0), table("absent")), "{stderr}");
+    let warning = "{\"level\":\"warn\",\"event\":\"volume_detach_failed\",\"code\":\"PERMISSION_DENIED\",\"message\":\"volume attachments could not be checked\"}\n";
+    assert_eq!(
+        d.down(&toml),
+        (Some(0), table("absent"), warning.to_owned())
+    );
     let toml = d.write_toml(&format!(
         "{service}volumes = [\"db:/data\"]\n[volumes.db]\n"
     ));
@@ -1440,9 +1443,194 @@ fn stack8_cri7_4950_down_detaches_and_keeps_volumes() {
         (
             Some(6),
             String::new(),
-            code_line("PERMISSION_DENIED", message)
+            warning.to_owned() + &code_line("PERMISSION_DENIED", message)
         )
     );
+}
+
+/// STACK-8・CRI-7・SEC-1・#5932: `down` は、定義から消したサービスの attach の記録を、コンテナがもう無いと確かめられた
+/// ときだけ外す。状態の記録がある・壊れている・`rootfs/` が残る・ほかの状態ルートやプロジェクトの記録・今の状態ルートで付けたと
+/// 確かめられない記録（識別子の不一致・記録や状態ルートに識別子が無い・壊れている・symlink）は残し、
+/// `volume rm`・`down --volumes` は中身を消さずに 5 で断る。終了コードと stdout は変えない。
+///
+/// ボリュームは記録の持ち主の ID と同じ名前にする。消せるようになったボリュームの `volume rm` の成功は、user namespace が
+/// 要るので実機前提の試験が確かめる。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_cri7_sec1_5932_down_detaches_services_removed_from_the_definition() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        AccessMode, ContainerId, ContainerStatus, CreateStateRequest, GuestPath, StateStore as _,
+        VolumeAttachRequest, VolumeCreateRequest, VolumeName, VolumeProvider as _, VolumeSource,
+    };
+    use fandhe_container_core::volume_store::{FileVolumeStore, VolumeRoot};
+
+    let d = Dirs::rootless("down-stale");
+    let root = volume_root(&d);
+    let open = |state: &Path| {
+        FileStateStore::open(StateRoot::from_override(state.to_path_buf()).expect("root"))
+            .expect("state")
+    };
+    let states = open(&d.state);
+    let attach = |state: &FileStateStore, id: &str, volume: &str| {
+        let place = VolumeRoot::from_path(&root).expect("root");
+        let store = FileVolumeStore::open(&place, state, Default::default()).expect("store");
+        let volume = VolumeName::new(volume).expect("volume");
+        store
+            .create(&VolumeCreateRequest::new(volume.clone()))
+            .expect("create");
+        store
+            .attach(&VolumeAttachRequest::new(
+                ContainerId::new(id).expect("id"),
+                VolumeSource::named(volume.clone()),
+                GuestPath::new("/data").expect("path"),
+                AccessMode::ReadWrite,
+            ))
+            .expect("attach");
+        let kept = store.data_path(&volume).expect("data").join("kept");
+        std::fs::write(kept, "user data").expect("kept");
+    };
+    let kept = [
+        "shop.live",
+        "shop.broken",
+        "shop.foreign",
+        "shop.legacy",
+        "shop.rest",
+        "other.old",
+    ];
+    for id in kept.iter().chain(&["shop.old"]) {
+        attach(&states, id, id);
+    }
+    attach(&open(&d.base.join("state-b")), "shop.old", "shop.elsewhere");
+    for id in ["shop.live", "shop.broken"] {
+        let status = ContainerStatus::created(ContainerId::new(id).expect("id"), None);
+        let req = CreateStateRequest::new(status, d.base.join("bundle")).expect("request");
+        states.create(&req).expect("record");
+    }
+    std::fs::write(d.state.join("shop.broken/state.json"), "{").expect("break the record");
+    std::fs::create_dir_all(d.state.join(".stack/bundles/shop.rest/rootfs")).expect("rootfs");
+    d.seal_stack_dir();
+    // 別のホストの同じパスの状態ルートで付けた記録と、識別子の項目が無い古い記録。
+    let id_file = d.state.join("@store-id");
+    let id = std::fs::read_to_string(&id_file).expect("store id");
+    let field = format!(",\"store_id\":\"{id}\"");
+    let foreign = field.replace(&id, &"0".repeat(32));
+    for (volume, with) in [("shop.foreign", foreign.as_str()), ("shop.legacy", "")] {
+        let mut dir = std::fs::read_dir(root.join(volume).join("_attachments")).expect("records");
+        let record = dir.next().expect("record").expect("entry").path();
+        let text = std::fs::read_to_string(&record).expect("read");
+        assert!(text.contains(&field), "{text}");
+        std::fs::write(&record, text.replace(&field, with)).expect("rewrite");
+    }
+    let assert_kept = |what: &str| {
+        for volume in kept.iter().chain(&["shop.elsewhere"]) {
+            assert_eq!(attachments(&d, volume), 1, "{what}: {volume}");
+            let data = std::fs::read(root.join(volume).join("_data/kept"));
+            assert_eq!(data.expect("kept"), b"user data", "{what}: {volume}");
+        }
+    };
+
+    // 全サービスを消した定義。
+    let down = |kept: &str| {
+        let warning = format!(
+            "{{\"level\":\"warn\",\"event\":\"volume_detach_failed\",\"code\":\"UNAVAILABLE\",\"message\":\"volume attachments of containers outside the project file were kept: {kept}; if nothing uses them, add the services back to the project file and run down\"}}\n"
+        );
+        let table = "SERVICE\tCONTAINER\tRESULT\n".to_owned();
+        assert_eq!(d.down(&d.write_toml("")), (Some(0), table, warning));
+    };
+    // 状態ルートの識別子を確かめられない間は、どれも外さず、識別子も作らない。
+    let all = "shop.broken, shop.foreign, shop.legacy, shop.old, shop.rest";
+    let saved = d.base.join("saved-id");
+    std::fs::rename(&id_file, &saved).expect("save");
+    down(all);
+    assert!(!id_file.exists());
+    std::os::unix::fs::symlink(&saved, &id_file).expect("symlink");
+    down(all);
+    std::fs::remove_file(&id_file).expect("unlink");
+    std::fs::copy(&saved, &id_file).expect("same mode");
+    std::fs::write(&id_file, "broken").expect("broken id");
+    down(all);
+    assert_eq!(attachments(&d, "shop.old"), 1);
+    std::fs::rename(&saved, &id_file).expect("restore");
+
+    down("shop.broken, shop.foreign, shop.legacy, shop.rest");
+    assert_eq!(attachments(&d, "shop.old"), 0);
+    assert_kept("down");
+    let attached = code_line("FAILED_PRECONDITION", "volume is still attached");
+    for volume in kept.iter().chain(&["shop.elsewhere"]) {
+        let refused = (Some(5), String::new(), attached.clone());
+        assert_eq!(d.volume_rm(volume), refused, "{volume}");
+    }
+    assert_ne!(d.volume_rm("shop.old").0, Some(5));
+
+    // 定義にあるサービスの `rootfs/` の残りは、今までどおり失敗に数え、記録も残す（#5911）。
+    let (code, _, stderr) = d.down(&d.write_toml("[services.rest]\nimage = \"i\"\n"));
+    let message = "stopped 1 service(s); failed to remove 1 container(s): rest";
+    assert_eq!(code, Some(5), "{stderr}");
+    assert!(
+        stderr.ends_with(&code_line("FAILED_PRECONDITION", message)),
+        "{stderr}"
+    );
+    // 定義の外で動きうるコンテナが使うボリュームは、`--volumes` でも消えない。
+    let toml = "[services.web]\nimage = \"i\"\nvolumes = [\"live:/data\"]\n[volumes.live]\n";
+    let (code, _, stderr) = down_volumes(&d, &d.write_toml(toml));
+    assert_eq!(code, Some(5), "{stderr}");
+    assert!(stderr.contains(&attached), "{stderr}");
+    assert_kept("after all");
+
+    // 警告の案内どおり、サービスを定義に戻して `down` すると外れる。
+    let toml = "[services.legacy]\nimage = \"i\"\nvolumes = [\"legacy:/data\"]\n[volumes.legacy]\n";
+    let (code, _, stderr) = d.down(&d.write_toml(toml));
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(attachments(&d, "shop.legacy"), 0);
+}
+
+/// STACK-8・SEC-1・#5932: 記録を持つコンテナが上限（1024 件）を超えると、`down` は 1 件も外さずに警告を 1 行出し、成功で終わる。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_5932_down_detaches_nothing_over_the_listing_limit() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        AccessMode, ContainerId, GuestPath, VolumeAttachRequest, VolumeCreateRequest, VolumeName,
+        VolumeProvider as _, VolumeSource,
+    };
+    use fandhe_container_core::volume_store::{
+        FileVolumeStore, MAX_ATTACHED_CONTAINERS, VolumeRoot,
+    };
+
+    let d = Dirs::rootless("down-limit");
+    let state = StateRoot::from_override(d.state.clone()).expect("root");
+    let state = FileStateStore::open(state).expect("state");
+    let place = VolumeRoot::from_path(&volume_root(&d)).expect("root");
+    let store = FileVolumeStore::open(&place, &state, Default::default()).expect("store");
+    let volume = VolumeName::new("shop.db").expect("volume");
+    store
+        .create(&VolumeCreateRequest::new(volume.clone()))
+        .expect("create");
+    let id = |n: usize| ContainerId::new(format!("shop.old{n}")).expect("id");
+    for n in 0..=MAX_ATTACHED_CONTAINERS {
+        store
+            .attach(&VolumeAttachRequest::new(
+                id(n),
+                VolumeSource::named(volume.clone()),
+                GuestPath::new("/data").expect("path"),
+                AccessMode::ReadWrite,
+            ))
+            .expect("attach");
+    }
+    let table = "SERVICE\tCONTAINER\tRESULT\n";
+    let warning = "{\"level\":\"warn\",\"event\":\"volume_detach_failed\",\"code\":\"RESOURCE_EXHAUSTED\",\"message\":\"volume attachments could not be checked\"}\n";
+    let file = d.write_toml("");
+    assert_eq!(
+        d.down(&file),
+        (Some(0), table.to_owned(), warning.to_owned())
+    );
+    assert_eq!(attachments(&d, "shop.db"), 1025);
+
+    // 上限ちょうどなら全部外す。
+    store.detach_container(&id(0)).expect("detach one");
+    assert_eq!(d.down(&file), (Some(0), table.to_owned(), String::new()));
+    assert_eq!(attachments(&d, "shop.db"), 0);
 }
 
 /// CRI-7・ERR-1・SEC-4・#5921: 実バイナリの `volume rm` は、使用中のボリュームを消さずに `FAILED_PRECONDITION`（5）で

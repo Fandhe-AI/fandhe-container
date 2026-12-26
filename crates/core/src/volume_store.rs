@@ -17,6 +17,7 @@
 //!   ほかの操作は `NotFound`。別の名前の実体は返さない。IO-5）。
 //!   深さ 256 を超える木は `remove` が消し切れず `@trash-<番号>` に残る（浅くすれば次の `remove` が消す）
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::os::fd::AsFd as _;
@@ -39,6 +40,7 @@ use crate::traits::{
 use crate::trusted_dir::{TrustedDirs, private_dir_builder};
 
 mod attachments;
+mod store_id;
 
 /// ストアのロックを待つ上限時間（REPAIR-5）。
 pub const VOLUME_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -61,12 +63,16 @@ const VOLUME_DIRS: TrustedDirs = TrustedDirs {
     entry: "volume store entry",
 };
 
+/// [`FileVolumeStore::attached_containers`] が持つ ID の数の上限（記録の数だけメモリを使わない。SEC-1）。
+pub const MAX_ATTACHED_CONTAINERS: usize = 1024;
+
 const PREPARE_OP: &str = "volume_root_prepare";
 const CREATE_OP: &str = "volume_create";
 const INSPECT_OP: &str = "volume_inspect";
 const ATTACH_OP: &str = "volume_attach";
 const DETACH_OP: &str = "volume_detach";
 const DETACH_CONTAINER_OP: &str = "volume_detach_container";
+const LIST_CONTAINERS_OP: &str = "volume_list_containers";
 const REMOVE_OP: &str = "volume_remove";
 const SWEEP_OP: &str = "volume_trash_sweep";
 
@@ -79,6 +85,7 @@ pub const VOLUME_OP_NAMES: &[&str] = &[
     ATTACH_OP,
     DETACH_OP,
     DETACH_CONTAINER_OP,
+    LIST_CONTAINERS_OP,
     REMOVE_OP,
     SWEEP_OP,
 ];
@@ -231,11 +238,55 @@ impl FileVolumeStore {
     pub fn detach_container(&self, id: &ContainerId) -> Result<VolumeDetachResponse, TraitError> {
         record(&self.recorder, DETACH_CONTAINER_OP, || {
             let _lock = self.lock()?;
+            self.remove_records(&attachments::container_prefix(&self.state_root, id))
+        })
+    }
+
+    /// [`Self::detach_container`] と同じだが、今の状態ルートで付けたと確かめられない記録が 1 件でもあれば、何も外さずに
+    /// `FailedPrecondition`（ホームを共有する別のホストで使用中かもしれない。SEC-1）。
+    ///
+    /// 記録の識別子を、状態ルートの `@store-id` と照合する。無ければ作らない（どの記録も確かめられない扱い）。
+    pub fn detach_owned_container(
+        &self,
+        id: &ContainerId,
+    ) -> Result<VolumeDetachResponse, TraitError> {
+        record(&self.recorder, DETACH_CONTAINER_OP, || {
+            let _lock = self.lock()?;
             let prefix = attachments::container_prefix(&self.state_root, id);
+            let store_id = store_id::read(&self.state_root);
             for dir in attachments::dirs(&self.root)? {
-                attachments::remove_prefixed(&dir, &prefix)?;
+                if !attachments::all_owned(&dir?, &prefix, store_id.as_deref())? {
+                    return Err(err(
+                        ErrorCode::FailedPrecondition,
+                        "volume attachments were not recorded by this state store",
+                    ));
+                }
             }
-            Ok(VolumeDetachResponse::new())
+            self.remove_records(&prefix)
+        })
+    }
+
+    /// 名前が `prefix` で始まる記録を全ボリュームから消す。ロックの中で呼ぶ。
+    fn remove_records(&self, prefix: &str) -> Result<VolumeDetachResponse, TraitError> {
+        for dir in attachments::dirs(&self.root)? {
+            attachments::remove_prefixed(&dir?, prefix)?;
+        }
+        Ok(VolumeDetachResponse::new())
+    }
+
+    /// 開いている状態ルートのコンテナのうち、attach の記録を持つものの ID（読むだけ）。
+    ///
+    /// - 用途: 定義から消えたコンテナの記録を外す候補を見つける。コンテナがまだあるかは呼び出し側が確かめる
+    /// - 中身とファイル名の合わない記録は返さない（「使用中」のまま残る）
+    /// - [`MAX_ATTACHED_CONTAINERS`] 件を超えたら、途中までの結果を返さずに `ResourceExhausted`
+    pub fn attached_containers(&self) -> Result<HashSet<ContainerId>, TraitError> {
+        record(&self.recorder, LIST_CONTAINERS_OP, || {
+            let _lock = self.lock()?;
+            let mut found = HashSet::new();
+            for dir in attachments::dirs(&self.root)? {
+                attachments::collect_ids(&dir?, &self.state_root, &mut found)?;
+            }
+            Ok(found)
         })
     }
 
@@ -598,7 +649,9 @@ impl VolumeProvider for FileVolumeStore {
                     "destination is already attached",
                 ));
             }
-            attachments::write(&records, &self.state_root, req)?;
+            // 識別子を用意できなくても attach は止めない（その記録は `detach_owned_container` が外さないだけ）。
+            let store_id = store_id::ensure(&self.state_root);
+            attachments::write(&records, &self.state_root, store_id.as_deref(), req)?;
             Ok(VolumeAttachment::new(
                 id.clone(),
                 destination.clone(),

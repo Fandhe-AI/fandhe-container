@@ -2210,7 +2210,28 @@ mod linux {
             c.up_ids.is_empty(),
             &format!("state dirs remain after down --volumes: {:?}", c.up_ids),
         )?;
-        expect_empty_volume_root(data_home, "down --volumes")
+        expect_empty_volume_root(data_home, "down --volumes")?;
+
+        // #5932: 定義から消したサービス（コンテナはもう無い）の記録は、次の `down` が外し、`volume rm` が通る。
+        let gone = ContainerId::new(UP_CONTAINER).map_err(|e| format!("id: {e:?}"))?;
+        make_volume(data_home, Path::new(&root), &gone)?;
+        fs::write(file, "").map_err(|e| format!("write stack.toml: {e}"))?;
+        expect_table(
+            &run("down", &[])?,
+            "down without services",
+            "SERVICE\tCONTAINER\tRESULT\n",
+        )?;
+        expect_ok(
+            &run_cli_env(
+                &cli,
+                &["--root", &root, "volume", "rm", VOLUME_NAME],
+                &[("XDG_DATA_HOME", data_home)],
+                b"",
+                CLI_TIMEOUT,
+            )?,
+            "volume rm after down without services",
+        )?;
+        expect_empty_volume_root(data_home, "down without services")
     }
 
     /// `/probe`（本試験の実行ファイル。ハードリンク 1 つつき）とローダ・共有ライブラリだけの 1 層のイメージを `images` へ公開する。

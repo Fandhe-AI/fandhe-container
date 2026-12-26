@@ -564,7 +564,7 @@ pub(super) fn reap_published_orphan(
 
 /// 作成世代の所有トークン（OS の乱数 128 bit・小文字 16 進 32 文字）を作る。overlay の層の印も使う。
 #[cfg(target_os = "linux")]
-pub(super) fn new_owner_token() -> Result<String, TraitError> {
+pub(crate) fn new_owner_token() -> Result<String, TraitError> {
     imp::new_token()
 }
 

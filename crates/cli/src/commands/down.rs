@@ -45,7 +45,6 @@ mod linux {
     use fandhe_container_core::volume_store::{
         VOLUME_LOCK_TIMEOUT, VOLUME_REMOVE_TIMEOUT, VolumeRoot,
     };
-    use fandhe_container_stack::cli::MAX_PS_SERVICES;
     use fandhe_container_stack::cli::down::{
         DownError, DownFailure, DownStepReport, ServiceStopper, StopError, StopOutcome, down,
     };
@@ -69,7 +68,7 @@ mod linux {
         LoadedProject, PREPARE_TIMEOUT, check_service_count, child_globals, display_name, err,
         join_names, load_project, open_state, plan_failure_message, write_success,
     };
-    use super::super::up::volumes::{attached_containers, detach, plan};
+    use super::super::up::volumes::{attached_containers, detach, detach_owned, plan};
     use super::{CliExit, DownArgs, GlobalArgs, Write};
 
     /// 記録の猶予に足す、子の `stop` を待つ余裕。
@@ -222,10 +221,10 @@ mod linux {
         /// 定義に無いサービスのコンテナ（`<project>.<名前>`）が残した attach の記録を外す（CRI-7・STACK-8・SEC-1・#5932）。
         ///
         /// - 前提: プロジェクトの lock を保持している（`up` が attach と `create` の間にいない）
-        /// - 外すのは、状態の記録も bundle の `rootfs/` も無いと確かめられた ID だけ。定義にあるサービスは
+        /// - 外すのは、状態の記録も bundle の `rootfs/` も無く、今の状態ルートで付けた記録だと確かめられた ID だけ。定義にあるサービスは
         ///   [`Self::remove`] の判定に任せる
         /// - 一覧を読めない・確かめられない・外せないときは、残して警告を 1 行出し、`down` の結果は変えない。置き場が
-        ///   無ければ黙って何もしない。1 回に見るのは [`MAX_PS_SERVICES`] 件まで
+        ///   無ければ黙って何もしない。一覧の上限（core の `MAX_ATTACHED_CONTAINERS`）を超えたら 1 件も外さない
         fn detach_undefined(&mut self, toml: &ComposeToml) {
             let listed = self.volume_root.clone().and_then(|root| {
                 attached_containers(root, &self.store, &self.recorder).map_err(|e| e.code())
@@ -247,7 +246,7 @@ mod linux {
                 .filter(|service| !toml.services.contains_key(*service))
                 .collect();
             let (mut kept, mut first) = (Vec::new(), None);
-            for service in undefined.into_iter().take(MAX_PS_SERVICES) {
+            for service in undefined {
                 let id = match ServiceContainerId::derive(&self.project, service) {
                     Ok(id) if id.as_str().strip_prefix(&prefix) == Some(service) => id,
                     _ => continue,
@@ -263,19 +262,22 @@ mod linux {
             if let Some(code) = first {
                 let kept = join_names(&kept, ", ");
                 let message = format!(
-                    "volume attachments of containers outside the project file were kept: {kept}"
+                    "volume attachments of containers outside the project file were kept: {kept}; \
+                     if nothing uses them, add the services back to the project file and run down"
                 );
                 warn_volume_detach(code, &message);
             }
         }
 
-        /// 状態の記録があれば何もしない。記録も `rootfs/` も無ければ attach の記録を外す。
+        /// 状態の記録があれば何もしない。記録も `rootfs/` も無ければ、今の状態ルートで付けた attach の記録を外す。
         fn detach_if_gone(&mut self, id: &ServiceContainerId) -> Result<(), ErrorCode> {
             if !self.absent(id)? {
                 return Ok(());
             }
             self.refuse_residue(id)?;
-            self.detach(id)
+            let root = self.volume_root.clone()?;
+            let detached = detach_owned(root, &self.store, id, &self.recorder);
+            self.note_volume_timeout(detached.map_err(|e| e.code()))
         }
 
         /// 記録が無いのに bundle の `rootfs/` が残っていれば `FAILED_PRECONDITION`（消し切れていないのに成功と言わない）。

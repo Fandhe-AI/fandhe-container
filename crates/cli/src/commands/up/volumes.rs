@@ -258,6 +258,20 @@ pub(in crate::commands) fn detach(
     })
 }
 
+/// [`detach`] と同じだが、今の状態ルートで付けたと確かめられない記録があれば、何も外さずに失敗する（SEC-1・#5932）。
+pub(in crate::commands) fn detach_owned(
+    root: VolumeRoot,
+    state: &Arc<FileStateStore>,
+    id: &ServiceContainerId,
+    recorder: &Arc<OpRecorder>,
+) -> Result<(), CliError> {
+    let id = id.clone();
+    with_existing_store(root, state, recorder, move |store| {
+        store.detach_owned_container(&ContainerId::new(id.as_str())?)?;
+        Ok(())
+    })
+}
+
 /// この状態ルートで attach の記録を持つコンテナの ID（`down` 用。読むだけで、管理ルートが無ければ空）。
 pub(in crate::commands) fn attached_containers(
     root: VolumeRoot,

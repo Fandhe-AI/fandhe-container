@@ -4,8 +4,8 @@
 //!   状態ルートを鍵に含めないと、別の状態ルートにある同名のコンテナの記録を取り違える
 //! - 判定（使用中・二重 attach・detach の対象）は置き場所とファイル名だけで行う。壊れた記録・版の分からない記録・
 //!   未知のファイルも「使用中」に数える（消す側に倒さない）
-//! - 中身の JSON を読むのは、記録を持つコンテナの候補を見つけるとき（[`collect_ids`]）だけ。ファイル名と合う ID だけを
-//!   返し、パスや削除の対象は中身から決めず、必ず名前で決める
+//! - 中身の JSON を読むのは、定義から消えたコンテナの掃除（[`collect_ids`]・[`all_owned`]）だけ。候補はファイル名と合う ID に
+//!   限り、外すかは今の状態ルートの識別子（[`super::store_id`]）と一致するかで狭める。パスや削除の対象は必ず名前で決める
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -17,9 +17,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::{internal, sync};
+use super::{MAX_ATTACHED_CONTAINERS, err, internal, sync};
 use crate::state_store::{open_nowait, read_limited};
-use crate::traits::{AccessMode, ContainerId, GuestPath, TraitError, VolumeAttachRequest};
+use crate::traits::{
+    AccessMode, ContainerId, ErrorCode, GuestPath, TraitError, VolumeAttachRequest,
+};
 
 /// 記録の中身の版。
 const RECORD_VERSION: u32 = 1;
@@ -34,13 +36,24 @@ struct Record<'a> {
     container_id: &'a str,
     destination: &'a str,
     read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store_id: Option<&'a str>,
 }
 
-/// 候補を見つけるために読む項目だけの [`Record`]。
+/// 掃除のために読む項目だけの [`Record`]。
 #[derive(Deserialize)]
 struct Owner {
     version: u32,
     container_id: String,
+    /// 識別子を記録する前の版の記録には無い。
+    store_id: Option<String>,
+}
+
+/// 記録の持ち主を読む。読めない・壊れた・大きすぎる・版の違う記録は `None`。
+fn read_owner(path: &Path) -> Option<Owner> {
+    let bytes = read_limited(path, MAX_RECORD_BYTES).ok().flatten()?;
+    let owner: Owner = serde_json::from_slice(&bytes).ok()?;
+    (owner.version == RECORD_VERSION).then_some(owner)
 }
 
 fn hex_digest(parts: &[&[u8]]) -> String {
@@ -71,6 +84,7 @@ pub(super) fn file_name(state_root: &Path, id: &ContainerId, destination: &Guest
 pub(super) fn write(
     dir: &Path,
     state_root: &Path,
+    store_id: Option<&str>,
     req: &VolumeAttachRequest,
 ) -> Result<(), TraitError> {
     let bytes = serde_json::to_vec(&Record {
@@ -79,6 +93,7 @@ pub(super) fn write(
         container_id: req.container_id().as_str(),
         destination: req.destination().as_str(),
         read_only: req.access_mode() == AccessMode::ReadOnly,
+        store_id,
     })
     .map_err(|_| internal("failed to encode the volume attachment record"))?;
     let path = dir.join(file_name(state_root, req.container_id(), req.destination()));
@@ -95,30 +110,32 @@ pub(super) fn write(
         })
 }
 
-/// `root` にある全ボリュームの記録の置き場。形の崩れた項目は飛ばす（そのボリュームの操作だけが失敗する）。
-pub(super) fn dirs(root: &Path) -> Result<Vec<PathBuf>, TraitError> {
+/// `root` にある全ボリュームの記録の置き場を、ためずに 1 つずつ返す。形の崩れた項目は飛ばす（そのボリュームの操作だけが
+/// 失敗する）。
+pub(super) fn dirs(
+    root: &Path,
+) -> Result<impl Iterator<Item = Result<PathBuf, TraitError>>, TraitError> {
     let failed = |_| internal("failed to list the volumes");
-    let mut found = Vec::new();
-    for entry in fs::read_dir(root).map_err(failed)? {
-        let entry = entry.map_err(failed)?;
-        // 管理用の `@…` を除く。symlink は辿らない。
-        if entry.file_name().as_encoded_bytes().starts_with(b"@")
-            || !entry.file_type().map_err(failed)?.is_dir()
-        {
-            continue;
-        }
-        let dir = entry.path().join(super::ATTACHMENTS_DIR);
-        if is_real_dir(&dir) {
-            found.push(dir);
-        }
-    }
-    Ok(found)
+    let entries = fs::read_dir(root).map_err(failed)?;
+    Ok(entries.filter_map(move |entry| {
+        let found = entry.and_then(|entry| {
+            // 管理用の `@…` を除く。symlink は辿らない。
+            if entry.file_name().as_encoded_bytes().starts_with(b"@")
+                || !entry.file_type()?.is_dir()
+            {
+                return Ok(None);
+            }
+            let dir = entry.path().join(super::ATTACHMENTS_DIR);
+            Ok(is_real_dir(&dir).then_some(dir))
+        });
+        found.map_err(failed).transpose()
+    }))
 }
 
 /// `dir` の記録を持つコンテナのうち、状態ルートが `state_root` のものの ID を `found` へ足す（読むだけ）。
 ///
 /// 中身の ID から計算し直した前半がファイル名と合うものだけを足す。読めない・壊れた・版の違う・ほかの状態ルートの
-/// 記録は飛ばす（「使用中」のまま残る）。
+/// 記録は飛ばす（「使用中」のまま残る）。`found` が [`MAX_ATTACHED_CONTAINERS`] 件を超えるなら `ResourceExhausted`。
 pub(super) fn collect_ids(
     dir: &Path,
     state_root: &Path,
@@ -127,14 +144,17 @@ pub(super) fn collect_ids(
     let failed = |_| internal("failed to list the volume attachment records");
     for entry in fs::read_dir(dir).map_err(failed)? {
         let name = entry.map_err(failed)?.file_name();
-        let id = read_limited(&dir.join(&name), MAX_RECORD_BYTES)
-            .ok()
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice::<Owner>(&bytes).ok())
-            .filter(|owner| owner.version == RECORD_VERSION)
+        let id = read_owner(&dir.join(&name))
             .and_then(|owner| ContainerId::new(owner.container_id).ok())
             .filter(|id| starts_with(&name, &container_prefix(state_root, id)));
-        found.extend(id);
+        let Some(id) = id else { continue };
+        if found.len() >= MAX_ATTACHED_CONTAINERS && !found.contains(&id) {
+            return Err(err(
+                ErrorCode::ResourceExhausted,
+                "too many containers have volume attachments",
+            ));
+        }
+        found.insert(id);
     }
     Ok(())
 }
@@ -146,7 +166,7 @@ fn is_real_dir(path: &Path) -> bool {
 /// 全ボリュームから名前が `name` の記録を探す。
 pub(super) fn find(root: &Path, name: &str) -> Result<Option<PathBuf>, TraitError> {
     for dir in dirs(root)? {
-        let path = dir.join(name);
+        let path = dir?.join(name);
         match fs::symlink_metadata(&path) {
             Ok(_) => return Ok(Some(path)),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -159,6 +179,27 @@ pub(super) fn find(root: &Path, name: &str) -> Result<Option<PathBuf>, TraitErro
 /// 記録が 1 つでもあるか。置き場が無い・読めない場合も「ある」と答える。
 pub(super) fn in_use(dir: &Path) -> bool {
     !is_real_dir(dir) || fs::read_dir(dir).map_or(true, |mut entries| entries.next().is_some())
+}
+
+/// `dir` の記録のうち、名前が `prefix` で始まるものがすべて `store_id` の状態ルートのものか（無ければ真）。
+///
+/// `store_id` が `None`、または記録に識別子が無い・読めないときは、帰属を確かめられないので偽。
+pub(super) fn all_owned(
+    dir: &Path,
+    prefix: &str,
+    store_id: Option<&str>,
+) -> Result<bool, TraitError> {
+    let failed = |_| internal("failed to list the volume attachment records");
+    for entry in fs::read_dir(dir).map_err(failed)? {
+        let name = entry.map_err(failed)?.file_name();
+        if starts_with(&name, prefix) {
+            let recorded = read_owner(&dir.join(&name)).and_then(|owner| owner.store_id);
+            if recorded.is_none() || recorded.as_deref() != store_id {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// `dir` の記録のうち、名前が `prefix` で始まるものを消して永続化する。

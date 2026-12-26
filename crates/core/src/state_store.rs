@@ -14,6 +14,7 @@
 //!                         $XDG_RUNTIME_DIR/fandhe-container（未設定なら fail-closed）
 //! ├── @lock               ストア全体の排他用ロックファイル
 //! ├── @revision           次に払い出す revision（10 進 ASCII）
+//! ├── @store-id           状態ルートの識別子（ボリュームの attach が作る。ストアは触れない。#5932・SEC-1）
 //! ├── @audit.log          監査ログ（`FileAuditSink` が追記。TASK-163 追補・#1594。open 後にのみ作られる）
 //! ├── @container-logs/    コンテナログ（supervisor が書く・CLI の logs が読む。ストアは触れない。#1543・SUP-7）
 //! ├── @supervisor-logs/   supervisor の構造化ログ（supervisor が書く。ストアは触れない。#2067・REPAIR-4）
@@ -286,6 +287,8 @@ pub(crate) const PLUGIN_SOCKET_SUBDIR: &str = "@sock";
 const REVISION_FILE: &str = "@revision";
 /// `@revision` の初期化途中の一時ファイル名の接頭辞（新規ストア判定で無視する）。
 const REVISION_INIT_PREFIX: &str = "@revision.init-";
+/// 新規作成の一時ファイル名の区切り（[`publish_new_file`]。[`REVISION_INIT_PREFIX`] はこの形）。
+const INIT_INFIX: &str = ".init-";
 /// `@revision` として読み込む最大バイト数（u64 の 10 進表現は 20 桁）。
 const MAX_REVISION_FILE_BYTES: u64 = 32;
 
@@ -1490,18 +1493,38 @@ pub(crate) fn read_limited(path: &Path, max: u64) -> Result<Option<Vec<u8>>, Tra
 }
 
 /// `@revision` を初期値で新規作成する（既にあれば何もしない）。
-///
-/// 一時ファイルへ内容を書いて fsync し、`hard_link` で `@revision` として公開する。
-/// `hard_link` は既存の宛先を上書きしないため、複数プロセスの同時 `open` が競合しても
-/// 先に作った側の内容が残り、途中まで書かれた `@revision` が現れることもない。
 fn init_revision_file(root: &Path) -> Result<(), TraitError> {
+    publish_new_file(
+        root,
+        REVISION_FILE,
+        StateRevision::INITIAL.value().to_string().as_bytes(),
+        [
+            "failed to create the revision file",
+            "failed to write the revision file",
+            "failed to publish the revision file",
+        ],
+    )
+}
+
+/// `dir/name` を 0600 で新規作成する（既にあれば、種別を問わず触れずに成功する）。
+///
+/// 一時ファイル（`<name>.init-<pid>-<seq>`。`O_EXCL`）へ内容を書いて fsync し、`hard_link` で公開する。
+/// `hard_link` は既存の宛先を上書きしないため、複数プロセスが競合しても先に作った側の内容が残り、
+/// 途中まで書かれたファイルが現れることもない。`messages` は作成・書き込み・公開の失敗の文言。
+pub(crate) fn publish_new_file(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    messages: [&'static str; 3],
+) -> Result<(), TraitError> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp = root.join(format!(
-        "{REVISION_INIT_PREFIX}{}-{}",
+    let [create, write, publish] = messages;
+    let tmp = dir.join(format!(
+        "{name}{INIT_INFIX}{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let dest = root.join(REVISION_FILE);
+    let dest = dir.join(name);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -1509,24 +1532,20 @@ fn init_revision_file(root: &Path) -> Result<(), TraitError> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|_| internal("failed to create the revision file"))?;
-    let written = file
-        .write_all(StateRevision::INITIAL.value().to_string().as_bytes())
-        .and_then(|()| file.sync_all());
+    let mut file = opts.open(&tmp).map_err(|_| internal(create))?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     let linked = match written {
         Ok(()) => match fs::hard_link(&tmp, &dest) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(_) => Err(internal("failed to publish the revision file")),
+            Err(_) => Err(internal(publish)),
         },
-        Err(_) => Err(internal("failed to write the revision file")),
+        Err(_) => Err(internal(write)),
     };
     let _ = fs::remove_file(&tmp);
     linked?;
-    sync_dir(root)
+    sync_dir(dir)
 }
 
 /// 一時ファイル名の区切り。`<name>.tmp-<pid>-<seq>` 形式にする（旧形式の固定名 `<name>.tmp` は

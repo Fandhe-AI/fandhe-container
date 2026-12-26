@@ -10546,20 +10546,24 @@ mod tests {
     }
 
     /// CORE-1（レビュー指摘の回帰）: 実行権限のみ（読み取り不可）のディレクトリを
-    /// 起点・経由として辿れる。root では DAC を迂回するため判別力はないが失敗もしない。
+    /// 起点・経由として辿れる。uid 0 では DAC を迂回して判別力がないため、適用外と記録する（#5958）。
     #[test]
     fn core1_open_dir_path_nofollow_traverses_execute_only_dir() {
         use std::os::unix::fs::PermissionsExt as _;
+        if crate::test_support::skip_if_uid0(
+            "core1_open_dir_path_nofollow_traverses_execute_only_dir",
+            "uid 0 can read execute-only directories",
+        ) {
+            return;
+        }
         let mut t = TempTree::new("xonly");
         let xonly = t.base.join("xonly");
         std::fs::create_dir_all(xonly.join("inner")).unwrap();
         std::fs::set_permissions(&xonly, std::fs::Permissions::from_mode(0o100)).unwrap();
         t.restore.push(xonly.clone());
-        if effective_uid() != 0 {
-            // 前提の確認: 読み取りで開く従来の方式ではこのディレクトリを開けない。
-            let err = std::fs::read_dir(&xonly).unwrap_err();
-            assert_eq!(err.raw_os_error(), Some(EACCES));
-        }
+        // 前提の確認: 読み取りで開く従来の方式ではこのディレクトリを開けない。
+        let err = std::fs::read_dir(&xonly).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(EACCES));
         let fd = open_dir_path_nofollow(None, &c(&xonly)).unwrap();
         let inner = open_dir_path_nofollow(Some(fd.as_fd()), c"inner").unwrap();
         assert_eq!(

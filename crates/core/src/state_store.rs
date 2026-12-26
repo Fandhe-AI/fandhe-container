@@ -1473,7 +1473,7 @@ fn check_bundle(bundle: &Path) -> Result<&str, TraitError> {
 /// 通常ファイルを上限つきで読む。上限を超えたら `Ok(None)`（無制限確保の防止）。
 /// 開く・読むの失敗（権限・I/O）と、開いた実体が通常ファイルでない（呼び出し側の種別検査の後に
 /// FIFO 等へ置き換わった）場合は `Err`（内容の問題とは区別する）。open は `open_nowait` で待たない。
-fn read_limited(path: &Path, max: u64) -> Result<Option<Vec<u8>>, TraitError> {
+pub(crate) fn read_limited(path: &Path, max: u64) -> Result<Option<Vec<u8>>, TraitError> {
     let file = open_nowait(path, OpenOptions::new().read(true))
         .map_err(|_| internal("failed to open the state file"))?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {

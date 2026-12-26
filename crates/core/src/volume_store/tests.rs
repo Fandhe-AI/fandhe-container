@@ -516,6 +516,49 @@ fn sec1_4950_records_are_scoped_by_state_root() {
     detach(&theirs, "c1", "/data").expect("theirs is kept");
 }
 
+/// SEC-1・#5932: 一覧は、中身の ID とファイル名の合う、この状態ルートの記録だけを返し、何も変えない。壊れた記録・版の
+/// 違う記録・ほかの ID を騙る記録・大きすぎる記録・symlink は返さない。
+#[test]
+fn sec1_5932_attached_containers_returns_only_verified_records() {
+    let (d, _guard) = scratch("list");
+    let root = d.join("volumes");
+    let ours = open_with_state(&root, "state-a").expect("open");
+    let theirs = open_with_state(&root, "state-b").expect("open");
+    for volume in ["db", "log"] {
+        create(&ours, volume).expect("create");
+        attach(&ours, "c1", volume, &format!("/{volume}")).expect("ours");
+    }
+    let dir = root.join("db/_attachments");
+    let state = |s: &str| fs::canonicalize(d.join(s)).expect("state root");
+    let file = |id: &str| {
+        let id = ContainerId::new(id).expect("id");
+        let to = GuestPath::new("/data").expect("destination");
+        dir.join(attachments::file_name(&state("state-a"), &id, &to))
+    };
+    let json =
+        |version: u32, id: &str| format!("{{\"version\":{version},\"container_id\":\"{id}\"}}");
+    fs::write(file("good"), json(1, "good")).expect("same shape as the refused ones");
+    fs::write(file("broken"), "{").expect("broken");
+    fs::write(file("version"), json(2, "version")).expect("version");
+    fs::write(file("claimed"), json(1, "victim")).expect("claimed");
+    fs::write(file("huge"), json(1, "huge") + &" ".repeat(64 * 1024)).expect("huge");
+    fs::write(d.join("target"), json(1, "link")).expect("target");
+    symlink(d.join("target"), file("link")).expect("symlink");
+    fs::write(dir.join("x"), json(1, "unnamed")).expect("unknown name");
+    attach(&theirs, "theirs", "db", "/data").expect("theirs");
+
+    let before = names(&dir);
+    let listed = |store: &FileVolumeStore| {
+        let found = store.attached_containers().expect("list");
+        let mut ids: Vec<_> = found.iter().map(|id| id.as_str().to_owned()).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(listed(&ours), ["c1", "good"]);
+    assert_eq!(listed(&theirs), ["theirs"]);
+    assert_eq!(names(&dir), before);
+}
+
 /// ホストのパスの attach は未対応と答え、記録の置き場が壊れていれば attach しない。
 #[test]
 fn cri7_4950_attach_refuses_what_it_cannot_record() {

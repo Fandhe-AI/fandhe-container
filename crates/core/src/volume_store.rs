@@ -17,6 +17,7 @@
 //!   ほかの操作は `NotFound`。別の名前の実体は返さない。IO-5）。
 //!   深さ 256 を超える木は `remove` が消し切れず `@trash-<番号>` に残る（浅くすれば次の `remove` が消す）
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::os::fd::AsFd as _;
@@ -67,6 +68,7 @@ const INSPECT_OP: &str = "volume_inspect";
 const ATTACH_OP: &str = "volume_attach";
 const DETACH_OP: &str = "volume_detach";
 const DETACH_CONTAINER_OP: &str = "volume_detach_container";
+const LIST_CONTAINERS_OP: &str = "volume_list_containers";
 const REMOVE_OP: &str = "volume_remove";
 const SWEEP_OP: &str = "volume_trash_sweep";
 
@@ -79,6 +81,7 @@ pub const VOLUME_OP_NAMES: &[&str] = &[
     ATTACH_OP,
     DETACH_OP,
     DETACH_CONTAINER_OP,
+    LIST_CONTAINERS_OP,
     REMOVE_OP,
     SWEEP_OP,
 ];
@@ -236,6 +239,21 @@ impl FileVolumeStore {
                 attachments::remove_prefixed(&dir, &prefix)?;
             }
             Ok(VolumeDetachResponse::new())
+        })
+    }
+
+    /// 開いている状態ルートのコンテナのうち、attach の記録を持つものの ID（読むだけ）。
+    ///
+    /// - 用途: 定義から消えたコンテナの記録を外す候補を見つける。コンテナがまだあるかは呼び出し側が確かめる
+    /// - 中身とファイル名の合わない記録は返さない（「使用中」のまま残る）
+    pub fn attached_containers(&self) -> Result<HashSet<ContainerId>, TraitError> {
+        record(&self.recorder, LIST_CONTAINERS_OP, || {
+            let _lock = self.lock()?;
+            let mut found = HashSet::new();
+            for dir in attachments::dirs(&self.root)? {
+                attachments::collect_ids(&dir, &self.state_root, &mut found)?;
+            }
+            Ok(found)
         })
     }
 

@@ -8,7 +8,8 @@
 //! - `stop` に `--signal`・`--timeout` を渡さない。create の記録（サービスごとの `stop_signal`・`stop_timeout`）が効く
 //! - 対象は定義の全サービス。ID は `up` と同じ導出（`<project>.<service>`）で、ほかのプロジェクトには触れない
 //! - 削除は戻せない。止まったコンテナの記録・ログ・rootfs（コンテナ内の書き込み）が消える。止める手前で終わる指定は無い
-//! - named volume は中身ごと残し、コンテナへの attach の記録だけを外す（CRI-7）。`--volumes` を付けたときだけ、
+//! - named volume は中身ごと残し、コンテナへの attach の記録だけを外す（CRI-7）。定義から消したサービスの分も、
+//!   コンテナがもう無いと確かめられれば外す（#5932）。`--volumes` を付けたときだけ、
 //!   サービスが使うボリュームを最後に `volume rm <名前>` の子プロセスで消す（戻せない。使用中のものは消えない。#5921）
 //! - ネットワークは、サービスが参照する `external` でない定義だけを最後に消す。使用中なら残して成功
 //! - Linux のみ。非 Linux は `UNIMPLEMENTED`
@@ -32,7 +33,7 @@ pub(super) fn run_down(_: &GlobalArgs, _: &DownArgs, _: &mut dyn Write) -> CliEx
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -44,6 +45,7 @@ mod linux {
     use fandhe_container_core::volume_store::{
         VOLUME_LOCK_TIMEOUT, VOLUME_REMOVE_TIMEOUT, VolumeRoot,
     };
+    use fandhe_container_stack::cli::MAX_PS_SERVICES;
     use fandhe_container_stack::cli::down::{
         DownError, DownFailure, DownStepReport, ServiceStopper, StopError, StopOutcome, down,
     };
@@ -56,7 +58,7 @@ mod linux {
     use super::super::image_refs::STOP_TIMEOUT_ANNOTATION;
     use super::super::image_unpack::UNPACK_DEADLINE;
     use super::super::install_privilege::resolve_install_privilege;
-    use super::super::stop_delete::{DEFAULT_STOP_GRACE, warn_up_env_removal};
+    use super::super::stop_delete::{DEFAULT_STOP_GRACE, warn_up_env_removal, warn_volume_detach};
     use super::super::up::bundle::{
         EnvDirGuard, ProjectLock, bounded_io, env_dirs_in_foreign_use, rootfs_residue,
     };
@@ -67,7 +69,7 @@ mod linux {
         LoadedProject, PREPARE_TIMEOUT, check_service_count, child_globals, display_name, err,
         join_names, load_project, open_state, plan_failure_message, write_success,
     };
-    use super::super::up::volumes::{detach, plan};
+    use super::super::up::volumes::{attached_containers, detach, plan};
     use super::{CliExit, DownArgs, GlobalArgs, Write};
 
     /// 記録の猶予に足す、子の `stop` を待つ余裕。
@@ -118,6 +120,13 @@ mod linux {
         fn read(&self, id: &ServiceContainerId) -> Result<Option<StateRecord>, StopError> {
             read_record(&self.store, id)
                 .map_err(|f| StopError::new(f.code(), "container state could not be read"))
+        }
+
+        /// `id` の状態の記録が無いか。読めなければその `code`（無いとは言わない）。
+        fn absent(&self, id: &ServiceContainerId) -> Result<bool, ErrorCode> {
+            self.read(id)
+                .map(|record| record.is_none())
+                .map_err(|e| ErrorCode::from_name(e.code()).unwrap_or(ErrorCode::Internal))
         }
 
         /// 子の `<verb> -- <id>` を `deadline` まで待つ。
@@ -178,33 +187,95 @@ mod linux {
         fn remove(&mut self, service: &str, spec: Option<&Service>) -> Result<bool, ErrorCode> {
             let id = ServiceContainerId::derive(&self.project, service)
                 .map_err(|_| ErrorCode::InvalidArgument)?;
-            let absent = || {
-                self.read(&id)
-                    .map(|record| record.is_none())
-                    .map_err(|e| ErrorCode::from_name(e.code()).unwrap_or(ErrorCode::Internal))
-            };
-            let removed = if absent()? {
+            let removed = if self.absent(&id)? {
                 false
             } else {
                 match self.run("delete", &id, self.delete_wait) {
                     Ok(()) => true,
-                    Err(f) if f.code == ErrorCode::NotFound && absent()? => false,
+                    Err(f) if f.code == ErrorCode::NotFound && self.absent(&id)? => false,
                     Err(f) => return Err(f.code),
                 }
             };
             self.refuse_residue(&id)?;
             // ボリュームを使わない定義では、管理ルートを開けないだけで `down` を失敗にしない。
-            let root = self.volume_root.clone();
-            let detached = root
-                .and_then(|r| detach(r, &self.store, &id, &self.recorder).map_err(|e| e.code()));
-            // 応答しない管理ルートを、残りのサービスの数だけ待たない（REPAIR-5）。
-            if detached == Err(ErrorCode::Timeout) {
-                self.volume_root = Err(ErrorCode::Timeout);
-            }
-            match detached {
+            match self.detach(&id) {
                 Err(code) if spec.is_some_and(|s| !s.volumes.is_empty()) => Err(code),
                 _ => Ok(removed),
             }
+        }
+
+        /// `id` の attach の記録を外す（ボリュームは残す）。前提: `id` の状態の記録が無い。
+        fn detach(&mut self, id: &ServiceContainerId) -> Result<(), ErrorCode> {
+            let root = self.volume_root.clone()?;
+            let detached = detach(root, &self.store, id, &self.recorder).map_err(|e| e.code());
+            self.note_volume_timeout(detached)
+        }
+
+        /// 期限切れなら、応答しない管理ルートを残りの件数だけ待たないよう、以後の操作を断る（REPAIR-5）。
+        fn note_volume_timeout<T>(&mut self, result: Result<T, ErrorCode>) -> Result<T, ErrorCode> {
+            if matches!(result, Err(ErrorCode::Timeout)) {
+                self.volume_root = Err(ErrorCode::Timeout);
+            }
+            result
+        }
+
+        /// 定義に無いサービスのコンテナ（`<project>.<名前>`）が残した attach の記録を外す（CRI-7・STACK-8・SEC-1・#5932）。
+        ///
+        /// - 前提: プロジェクトの lock を保持している（`up` が attach と `create` の間にいない）
+        /// - 外すのは、状態の記録も bundle の `rootfs/` も無いと確かめられた ID だけ。定義にあるサービスは
+        ///   [`Self::remove`] の判定に任せる
+        /// - 一覧を読めない・確かめられない・外せないときは、残して警告を 1 行出し、`down` の結果は変えない。置き場が
+        ///   無ければ黙って何もしない。1 回に見るのは [`MAX_PS_SERVICES`] 件まで
+        fn detach_undefined(&mut self, toml: &ComposeToml) {
+            let listed = self.volume_root.clone().and_then(|root| {
+                attached_containers(root, &self.store, &self.recorder).map_err(|e| e.code())
+            });
+            let ids = match self.note_volume_timeout(listed) {
+                Ok(ids) => ids,
+                Err(code) => {
+                    // 置き場のパスを決められない（`HOME` が無いなど）だけなら、ボリュームも作れないので黙る。
+                    if self.volume_root.is_ok() || code == ErrorCode::Timeout {
+                        warn_volume_detach(code, "volume attachments could not be checked");
+                    }
+                    return;
+                }
+            };
+            let prefix = format!("{}.", self.project.as_str());
+            let undefined: BTreeSet<&str> = ids
+                .iter()
+                .filter_map(|id| id.as_str().strip_prefix(&prefix))
+                .filter(|service| !toml.services.contains_key(*service))
+                .collect();
+            let (mut kept, mut first) = (Vec::new(), None);
+            for service in undefined.into_iter().take(MAX_PS_SERVICES) {
+                let id = match ServiceContainerId::derive(&self.project, service) {
+                    Ok(id) if id.as_str().strip_prefix(&prefix) == Some(service) => id,
+                    _ => continue,
+                };
+                if let Err(code) = self.detach_if_gone(&id) {
+                    kept.push(id.as_str().to_owned());
+                    first.get_or_insert(code);
+                    if code == ErrorCode::Timeout {
+                        break;
+                    }
+                }
+            }
+            if let Some(code) = first {
+                let kept = join_names(&kept, ", ");
+                let message = format!(
+                    "volume attachments of containers outside the project file were kept: {kept}"
+                );
+                warn_volume_detach(code, &message);
+            }
+        }
+
+        /// 状態の記録があれば何もしない。記録も `rootfs/` も無ければ attach の記録を外す。
+        fn detach_if_gone(&mut self, id: &ServiceContainerId) -> Result<(), ErrorCode> {
+            if !self.absent(id)? {
+                return Ok(());
+            }
+            self.refuse_residue(id)?;
+            self.detach(id)
         }
 
         /// 記録が無いのに bundle の `rootfs/` が残っていれば `FAILED_PRECONDITION`（消し切れていないのに成功と言わない）。
@@ -317,6 +388,7 @@ mod linux {
     /// - 途中で止まった `up` の `env/`（資格情報を含みうる）は、停止の成否によらず最初に消す
     ///   （[`ProductionServiceStopper::remove_env_dirs`]）。子の `delete` は lock を取れず残すため（SEC-1）
     /// - どこで失敗しても残りを続ける。止められなかったサービスのコンテナは消さない（動いているかもしれない）
+    /// - 定義に無いサービスの attach の記録は、ボリュームを消す前に外す（[`ProductionServiceStopper::detach_undefined`]）
     /// - 削除を全件の停止の後に置くので、依存先を止め終える前に記録が欠けることはない
     fn tear_down(
         toml: &ComposeToml,
@@ -346,6 +418,7 @@ mod linux {
                 .map_or_else(|_| "-".to_owned(), |id| display_name(id.as_str()));
             table.push_str(&format!("{}\t{id}\t{result}\n", display_name(service)));
         }
+        stopper.detach_undefined(toml);
         let mut kept_networks = Vec::new();
         let targets = network_targets(toml);
         if !targets.is_empty() {
@@ -453,7 +526,8 @@ mod linux {
     ///
     /// 副作用の順序: 定義の読み込みと事前検査（サービス数の上限・全サービス名がコンテナ ID になること・計画・
     /// `--volumes` なら `up` と同じボリュームの計画。拒否は副作用なし）→ 状態ストアを開く → プロジェクトの排他 →
-    /// 残った `env/` の削除 → 停止 → コンテナの削除 → ネットワークの削除 → `--volumes` ならボリュームの削除。
+    /// 残った `env/` の削除 → 停止 → コンテナの削除 → 定義に無いサービスの attach の記録を外す → ネットワークの削除 →
+    /// `--volumes` ならボリュームの削除。
     pub(in crate::commands) fn run_down(
         global: &GlobalArgs,
         args: &DownArgs,
@@ -873,7 +947,7 @@ mod linux {
                     "stopped 2 service(s); failed to remove 1 container(s): db"
                 )
             );
-            assert_eq!(ops(&f, "volume_root_prepare"), (2, 2));
+            assert_eq!(ops(&f, "volume_root_prepare"), (3, 3));
         }
 
         /// STACK-8・CRI-7・ERR-1・REPAIR-5・#5921: `--volumes` は、コンテナの後に、渡された名前を順に `volume rm -- <名前>` の
@@ -1000,6 +1074,15 @@ mod linux {
 
             // 期限切れの後は、ボリュームを使わない定義の `down` を止めない。
             assert_eq!(f.down().ok().as_deref(), Some(table));
+
+            // 定義に無いサービスの一覧が期限切れになっても `down` は成功し、以後のボリュームの操作だけを断る（#5932）。
+            f.stopper.volume_root = Ok(root);
+            let empty = parse_compose_toml("").expect("empty toml");
+            assert!(f.down_with(&empty).is_ok());
+            assert_eq!(
+                f.stopper.volume_root.as_ref().err(),
+                Some(&ErrorCode::Timeout)
+            );
         }
 
         /// STACK-8・ERR-2・#5901・#5908: `stop` が `FAILED_PRECONDITION`（5）で断っても、記録が動いていなければ

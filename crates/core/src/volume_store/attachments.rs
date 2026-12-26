@@ -2,25 +2,30 @@
 //!
 //! - ファイル名は `<状態ルートとコンテナ ID のハッシュ>-<マウント先のハッシュ>`。コンテナ ID は状態ルートごとに分かれるので、
 //!   状態ルートを鍵に含めないと、別の状態ルートにある同名のコンテナの記録を取り違える
-//! - 判定（使用中・二重 attach・detach の対象）は置き場所とファイル名だけで行い、中身は読まない。壊れた記録・
-//!   版の分からない記録・未知のファイルも「使用中」に数える（消す側に倒さない）
-//! - 中身は人が調べるための JSON。パスや削除の対象をここから決めてはならない
+//! - 判定（使用中・二重 attach・detach の対象）は置き場所とファイル名だけで行う。壊れた記録・版の分からない記録・
+//!   未知のファイルも「使用中」に数える（消す側に倒さない）
+//! - 中身の JSON を読むのは、記録を持つコンテナの候補を見つけるとき（[`collect_ids`]）だけ。ファイル名と合う ID だけを
+//!   返し、パスや削除の対象は中身から決めず、必ず名前で決める
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::{internal, sync};
-use crate::state_store::open_nowait;
+use crate::state_store::{open_nowait, read_limited};
 use crate::traits::{AccessMode, ContainerId, GuestPath, TraitError, VolumeAttachRequest};
 
 /// 記録の中身の版。
 const RECORD_VERSION: u32 = 1;
+
+/// 読む記録の大きさの上限。超えるものは候補にしない（パス 2 つと短い項目だけなので、書いた記録は届かない）。
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
 
 #[derive(Serialize)]
 struct Record<'a> {
@@ -29,6 +34,13 @@ struct Record<'a> {
     container_id: &'a str,
     destination: &'a str,
     read_only: bool,
+}
+
+/// 候補を見つけるために読む項目だけの [`Record`]。
+#[derive(Deserialize)]
+struct Owner {
+    version: u32,
+    container_id: String,
 }
 
 fn hex_digest(parts: &[&[u8]]) -> String {
@@ -101,6 +113,30 @@ pub(super) fn dirs(root: &Path) -> Result<Vec<PathBuf>, TraitError> {
         }
     }
     Ok(found)
+}
+
+/// `dir` の記録を持つコンテナのうち、状態ルートが `state_root` のものの ID を `found` へ足す（読むだけ）。
+///
+/// 中身の ID から計算し直した前半がファイル名と合うものだけを足す。読めない・壊れた・版の違う・ほかの状態ルートの
+/// 記録は飛ばす（「使用中」のまま残る）。
+pub(super) fn collect_ids(
+    dir: &Path,
+    state_root: &Path,
+    found: &mut HashSet<ContainerId>,
+) -> Result<(), TraitError> {
+    let failed = |_| internal("failed to list the volume attachment records");
+    for entry in fs::read_dir(dir).map_err(failed)? {
+        let name = entry.map_err(failed)?.file_name();
+        let id = read_limited(&dir.join(&name), MAX_RECORD_BYTES)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Owner>(&bytes).ok())
+            .filter(|owner| owner.version == RECORD_VERSION)
+            .and_then(|owner| ContainerId::new(owner.container_id).ok())
+            .filter(|id| starts_with(&name, &container_prefix(state_root, id)));
+        found.extend(id);
+    }
+    Ok(())
 }
 
 fn is_real_dir(path: &Path) -> bool {

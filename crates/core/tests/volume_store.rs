@@ -131,6 +131,8 @@ fn cri7_sec5_4950_created_volume_is_visible_to_another_store() {
     other.detach(&detach).expect("detach");
     assert_err(other.detach(&detach), "NOT_FOUND", "attachment not found");
     other.attach(&request).expect("attach again");
+    let attached = other.attached_containers().expect("list");
+    assert_eq!(attached.iter().collect::<Vec<_>>(), [&id]);
     open().detach_container(&id).expect("detach all");
     assert_err(other.detach(&detach), "NOT_FOUND", "attachment not found");
     fs::write(data.join("f"), b"x").expect("write");
@@ -157,6 +159,7 @@ fn cri7_sec5_4950_created_volume_is_visible_to_another_store() {
             ("volume_attach", 2, 1),
             ("volume_detach", 1, 2),
             ("volume_detach_container", 1, 0),
+            ("volume_list_containers", 1, 0),
             ("volume_remove", 1, 1),
             ("volume_trash_sweep", 0, 0),
         ]

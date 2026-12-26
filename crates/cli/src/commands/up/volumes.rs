@@ -7,7 +7,7 @@
 //! 起動に失敗しても attach の記録は外さない（作成済みのコンテナが残り、外すと使用中のボリュームを消せてしまう）。
 //! 残った記録は次の [`provision`] か `down` が外す。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -251,18 +251,38 @@ pub(in crate::commands) fn detach(
     id: &ServiceContainerId,
     recorder: &Arc<OpRecorder>,
 ) -> Result<(), CliError> {
-    let (state, id, recorder) = (Arc::clone(state), id.clone(), Arc::clone(recorder));
+    let id = id.clone();
+    with_existing_store(root, state, recorder, move |store| {
+        store.detach_container(&ContainerId::new(id.as_str())?)?;
+        Ok(())
+    })
+}
+
+/// この状態ルートで attach の記録を持つコンテナの ID（`down` 用。読むだけで、管理ルートが無ければ空）。
+pub(in crate::commands) fn attached_containers(
+    root: VolumeRoot,
+    state: &Arc<FileStateStore>,
+    recorder: &Arc<OpRecorder>,
+) -> Result<HashSet<ContainerId>, CliError> {
+    with_existing_store(root, state, recorder, |store| store.attached_containers())
+}
+
+/// ボリュームのストアを開いて `f` を期限つきで行う（REPAIR-5）。管理ルートが無ければ何も作らず既定値を返す。
+fn with_existing_store<T: Default + Send + 'static>(
+    root: VolumeRoot,
+    state: &Arc<FileStateStore>,
+    recorder: &Arc<OpRecorder>,
+    f: impl FnOnce(&FileVolumeStore) -> Result<T, TraitError> + Send + 'static,
+) -> Result<T, CliError> {
+    let (state, recorder) = (Arc::clone(state), Arc::clone(recorder));
     bounded_io(PREPARE_TIMEOUT, move || {
-        let run = || {
-            match root.path().symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                _ => {}
-            }
-            FileVolumeStore::open(&root, state.as_ref(), recorder)?
-                .detach_container(&ContainerId::new(id.as_str())?)?;
-            Ok(())
-        };
-        run().map_err(|e: TraitError| from_trait(&e))
+        match root.path().symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+            _ => {}
+        }
+        FileVolumeStore::open(&root, state.as_ref(), recorder)
+            .and_then(|store| f(&store))
+            .map_err(|e| from_trait(&e))
     })
 }
 

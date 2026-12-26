@@ -56,8 +56,10 @@ mod linux {
     use super::super::image_refs::STOP_TIMEOUT_ANNOTATION;
     use super::super::image_unpack::UNPACK_DEADLINE;
     use super::super::install_privilege::resolve_install_privilege;
-    use super::super::stop_delete::DEFAULT_STOP_GRACE;
-    use super::super::up::bundle::{EnvDirGuard, ProjectLock, bounded_io, rootfs_residue};
+    use super::super::stop_delete::{DEFAULT_STOP_GRACE, warn_up_env_removal};
+    use super::super::up::bundle::{
+        EnvDirGuard, ProjectLock, bounded_io, env_dirs_in_foreign_use, rootfs_residue,
+    };
     use super::super::up::launcher::{ChildFailure, run_cli_child};
     use super::super::up::observe::read_record;
     use super::super::up::provision::ProductionNetworkProvisioner;
@@ -217,6 +219,35 @@ mod linux {
                 Err(e) => Err(e.code()),
             }
         }
+
+        /// 定義の全サービスの bundle の `env/` を消す（SEC-1・STACK-8）。失敗は警告だけで、`down` の結果は変えない。
+        ///
+        /// 別の ID の記録が使っていると確かめられた bundle の分は残し、`ALREADY_EXISTS` の警告を出す（手の
+        /// `create --bundle` のものを消さない。#5949）。期限切れを含め、確かめられなければ資格情報を残さないよう消す。
+        fn remove_env_dirs(&self, toml: &ComposeToml) {
+            let ids: Vec<String> = toml
+                .services
+                .keys()
+                .filter_map(|name| ServiceContainerId::derive(&self.project, name).ok())
+                .map(|id| id.as_str().to_owned())
+                .collect();
+            let (store, root, scanned) = (
+                Arc::clone(&self.store),
+                self.state_root.clone(),
+                ids.clone(),
+            );
+            let foreign = bounded_io(PREPARE_TIMEOUT, move || {
+                Ok(env_dirs_in_foreign_use(&*store, &root, &scanned))
+            })
+            .unwrap_or_default();
+            for id in &ids {
+                if foreign.contains(id) {
+                    warn_up_env_removal(ErrorCode::AlreadyExists);
+                } else {
+                    EnvDirGuard::new(&self.state_root, id).remove();
+                }
+            }
+        }
     }
 
     impl ServiceStopper for ProductionServiceStopper {
@@ -283,8 +314,8 @@ mod linux {
     ///
     /// - `volumes`: 消す named volume の実体名（`--volumes` が無ければ空）
     /// - 前提: プロジェクトの lock を保持している（`up` が `env/` を使っていない）
-    /// - 途中で止まった `up` の `env/`（資格情報を含みうる）は、停止の成否によらず最初に消す。子の `delete` は lock を
-    ///   取れず残すため（SEC-1）
+    /// - 途中で止まった `up` の `env/`（資格情報を含みうる）は、停止の成否によらず最初に消す
+    ///   （[`ProductionServiceStopper::remove_env_dirs`]）。子の `delete` は lock を取れず残すため（SEC-1）
     /// - どこで失敗しても残りを続ける。止められなかったサービスのコンテナは消さない（動いているかもしれない）
     /// - 削除を全件の停止の後に置くので、依存先を止め終える前に記録が欠けることはない
     fn tear_down(
@@ -293,11 +324,7 @@ mod linux {
         stopper: &mut ProductionServiceStopper,
         volumes: &[String],
     ) -> Result<String, CliExit> {
-        for name in toml.services.keys() {
-            if let Ok(id) = ServiceContainerId::derive(&stopper.project, name) {
-                EnvDirGuard::new(&stopper.state_root, id.as_str()).remove();
-            }
-        }
+        stopper.remove_env_dirs(toml);
         let result = down(&toml.services, stopper);
         let (stopped, stop_failure): (&[DownStepReport], _) = match &result {
             Ok(report) => (report.steps(), None),

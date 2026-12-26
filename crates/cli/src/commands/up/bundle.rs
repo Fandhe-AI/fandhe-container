@@ -297,50 +297,143 @@ pub(super) fn check_not_shared(
         ))
     };
     let mut residues = Vec::new();
+    let mut targets = Vec::new();
     for (service, id) in services {
         // 調べられない `rootfs`（ディレクトリでない等）も、残っている側として扱う。
         if !rootfs_residue(state_root, id).unwrap_or(true) {
             continue;
         }
-        let path = state_root.join(STACK_DIR).join(BUNDLES_DIR).join(id);
-        match std::fs::metadata(&path) {
-            Ok(m) => residues.push((service, path, (m.dev(), m.ino()))),
-            Err(_) => return unverified(service),
-        }
-    }
-    let Some((first, ..)) = residues.first() else {
-        return Ok(());
-    };
-    let page_size = NonZeroU32::new(MAX_PAGE_SIZE).unwrap_or(NonZeroU32::MIN);
-    let Ok(mut req) = ListStateRequest::new(page_size) else {
-        return unverified(first);
-    };
-    for _ in 0..MAX_LIST_PAGES {
-        let Ok(page) = store.list(&req) else {
-            return unverified(first);
+        let Some(target) = ScanTarget::new(state_root, id, None) else {
+            return unverified(service);
         };
-        for record in page.records() {
-            let identity = match std::fs::metadata(record.bundle()) {
-                Ok(m) => Some((m.dev(), m.ino())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => return unverified(first),
-            };
-            let shared = residues
-                .iter()
-                .find(|(_, path, own)| record.bundle() == path || identity == Some(*own));
-            if let Some((service, ..)) = shared {
+        residues.push(service);
+        targets.push(target);
+    }
+    for (service, used) in residues.into_iter().zip(scan_bundle_users(store, &targets)) {
+        match used {
+            BundleUse::NotShared => {}
+            BundleUse::Unverified => return unverified(service),
+            BundleUse::Shared(other) => {
                 return refuse(format!(
                     "the service bundle is used by another container ({})",
-                    name_pair(service, record.id().as_str())
+                    name_pair(service, &other)
                 ));
             }
         }
-        match page.next_cursor() {
-            Some(cursor) => req = req.with_cursor(cursor.clone()),
-            None => return Ok(()),
+    }
+    Ok(())
+}
+
+/// [`scan_bundle_users`] で調べる 1 つの bundle。
+struct ScanTarget<'a> {
+    path: PathBuf,
+    /// `path` の (dev, ino)。別名の経路で同じ bundle を指す記録を見つける。
+    identity: (u64, u64),
+    /// 使っていても共有に数えない記録の ID。
+    own: Option<&'a str>,
+}
+
+impl<'a> ScanTarget<'a> {
+    /// `id` の bundle を対象にする。stat できなければ `None`。
+    fn new(state_root: &Path, id: &str, own: Option<&'a str>) -> Option<Self> {
+        let path = state_root.join(STACK_DIR).join(BUNDLES_DIR).join(id);
+        let m = std::fs::metadata(&path).ok()?;
+        Some(Self {
+            path,
+            identity: (m.dev(), m.ino()),
+            own,
+        })
+    }
+}
+
+/// bundle 1 つについての [`scan_bundle_users`] の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BundleUse {
+    /// 全記録を見て、使っている記録が無かった。
+    NotShared,
+    /// この ID の記録が使っている（複数あれば最初の 1 件）。
+    Shared(String),
+    /// 使っている記録は見つからず、見られなかった記録がある。
+    Unverified,
+}
+
+/// `targets` のそれぞれを使う記録があるかを、全記録を 1 回走査して `targets` と同じ順に返す（SEC-1・STACK-8）。
+///
+/// - 共有: 記録の bundle の文字列か (dev, ino) が一致する。相手の bundle がもう無ければ別物とみなす
+/// - 確かめられない: 一覧の失敗・ページ数の上限・相手の bundle を stat できない。断るか進むかは呼び出し元が決める
+/// - `targets` が空なら一覧を呼ばない
+fn scan_bundle_users(store: &dyn StateStore, targets: &[ScanTarget<'_>]) -> Vec<BundleUse> {
+    let mut uses = vec![BundleUse::NotShared; targets.len()];
+    if targets.is_empty() {
+        return uses;
+    }
+    let mut complete = false;
+    let page_size = NonZeroU32::new(MAX_PAGE_SIZE).unwrap_or(NonZeroU32::MIN);
+    let mut next = ListStateRequest::new(page_size).ok();
+    for _ in 0..MAX_LIST_PAGES {
+        let Some(page) = next.take().and_then(|req| {
+            let page = store.list(&req).ok()?;
+            next = page.next_cursor().map(|c| req.with_cursor(c.clone()));
+            Some(page)
+        }) else {
+            break;
+        };
+        for record in page.records() {
+            let identity = match std::fs::metadata(record.bundle()) {
+                Ok(m) => Ok(Some((m.dev(), m.ino()))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(()),
+            };
+            let id = record.id().as_str();
+            for (target, used) in targets.iter().zip(&mut uses) {
+                if target.own == Some(id) || matches!(used, BundleUse::Shared(_)) {
+                    continue;
+                }
+                if record.bundle() == target.path || identity == Ok(Some(target.identity)) {
+                    *used = BundleUse::Shared(id.to_owned());
+                } else if identity.is_err() {
+                    *used = BundleUse::Unverified;
+                }
+            }
+        }
+        if next.is_none() {
+            complete = true;
+            break;
         }
     }
-    unverified(first)
+    if !complete {
+        for used in &mut uses {
+            if *used == BundleUse::NotShared {
+                *used = BundleUse::Unverified;
+            }
+        }
+    }
+    uses
+}
+
+/// `ids` のうち、`env/` が残り、別の ID の記録が使っていると確かめられた bundle の ID を返す（`down` 用。SEC-1・#5949）。
+///
+/// - 前提: [`ProjectLock`] の保持中に、`env/` を消す前に呼ぶ
+/// - 確かめられない bundle は含めない。`env/` は `up` が残した資格情報を含みうるので、消す側へ倒す
+/// - `env/` がどれにも残っていなければ、記録を走査しない
+pub(in crate::commands) fn env_dirs_in_foreign_use(
+    store: &dyn StateStore,
+    state_root: &Path,
+    ids: &[String],
+) -> Vec<String> {
+    let (kept, targets): (Vec<&String>, Vec<_>) = ids
+        .iter()
+        .filter(|id| match open_bundle(state_root, id) {
+            Ok(Some(dir)) => !matches!(dir.child_dir_exists(ENV_DIR), Ok(false)),
+            _ => false,
+        })
+        .filter_map(|id| Some((id, ScanTarget::new(state_root, id, Some(id))?)))
+        .unzip();
+    kept.into_iter()
+        .zip(scan_bundle_users(store, &targets))
+        .filter(|(_, used)| matches!(used, BundleUse::Shared(_)))
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// bundle の `env/` を木ごと消す（不在は成功）。`env/` が symlink ならリンクだけを消し、先には触れない（SEC-1）。
@@ -661,6 +754,75 @@ mod tests {
         );
         assert_eq!(check(used_by(&s.0), "p.web"), (Ok(()), 1));
         assert_eq!(check(list_error(), "p.none"), (Ok(()), 0));
+    }
+
+    /// STACK-8・SEC-1・REPAIR-12・#5949: `down` が `env/` を残すのは、別の ID の記録が使うと確かめられた bundle だけ。
+    /// 自分の ID の記録・別の bundle の記録・一覧の失敗・ページ数の上限・相手を stat できないときは残さない。
+    /// 見られない記録があっても、ほかの記録で共有と分かった bundle は残す。`env/` が無ければ走査しない。
+    #[test]
+    fn stack8_sec1_5949_env_in_foreign_use_needs_proof() {
+        let s = Scratch::new("env-foreign");
+        let web = leftover_env(&s.0, "p.web");
+        let web = web.parent().expect("bundle");
+        leftover_env(&s.0, "p.db");
+        std::fs::create_dir(s.0.join(".stack/bundles/p.clean")).expect("clean");
+        let file = s.0.join("file");
+        std::fs::write(&file, "x").expect("file");
+        let unreadable = file.join("bundle");
+        let records = |list: &[(&str, &Path)], cursor: Option<StateListCursor>| {
+            let list = list.iter().map(|(id, path)| {
+                let status = ContainerStatus::created(ContainerId::new(*id).expect("id"), None);
+                StateRecord::new(status, path.to_path_buf(), StateRevision::INITIAL)
+                    .expect("record")
+            });
+            Ok(StateList::new(list.collect(), cursor))
+        };
+        let again = || Some(StateListCursor::from_raw("again".to_owned()).expect("cursor"));
+        let kept = |reply: Result<StateList, TraitError>, ids: &[&str]| {
+            let store = FixedList {
+                reply,
+                calls: AtomicU32::new(0),
+            };
+            let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+            let kept = env_dirs_in_foreign_use(&store, &s.0, &ids);
+            (kept, store.calls.into_inner())
+        };
+        let all = ["p.db", "p.web", "p.clean", "p.none"];
+        let only_web = vec!["p.web".to_owned()];
+        let none = Vec::<String>::new();
+
+        assert_eq!(
+            kept(records(&[("other", web)], None), &all),
+            (only_web.clone(), 1)
+        );
+        // 同じプロジェクトのほかのサービスの記録も、別の ID として数える。
+        assert_eq!(
+            kept(records(&[("p.db", web)], None), &all),
+            (only_web.clone(), 1)
+        );
+        assert_eq!(
+            kept(records(&[("x", &unreadable), ("other", web)], None), &all),
+            (only_web.clone(), 1)
+        );
+        assert_eq!(
+            kept(records(&[("other", web)], again()), &all),
+            (only_web, MAX_LIST_PAGES)
+        );
+        assert_eq!(
+            kept(records(&[("p.web", web), ("other", &s.0)], None), &all),
+            (none.clone(), 1)
+        );
+        assert_eq!(
+            kept(records(&[("x", &unreadable)], None), &all),
+            (none.clone(), 1)
+        );
+        assert_eq!(
+            kept(records(&[], again()), &all),
+            (none.clone(), MAX_LIST_PAGES)
+        );
+        let failed = Err(TraitError::new(ErrorCode::Internal, "list failed"));
+        assert_eq!(kept(failed.clone(), &all), (none.clone(), 1));
+        assert_eq!(kept(failed, &["p.clean", "p.none"]), (none, 0));
     }
 
     /// OCI-4・SEC-1・#4638: 手組みの config.json は core の検証を通り、引数・env・cwd・user が具体値で入る。

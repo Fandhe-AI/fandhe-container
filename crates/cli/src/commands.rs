@@ -1,16 +1,16 @@
-//! 統一 CLI の基本コマンド（create / start / stop / delete / list / logs / inspect / state / image / system）の入口（TASK-79.1・TASK-79.2.1・TASK-79.2.2・CLI-1・MS-6）。
+//! 統一 CLI の基本コマンド（create / start / stop / kill / delete / list / logs / exec / inspect / state / image / system / network / volume / up / down）の入口（TASK-79.1・TASK-79.2.1・TASK-79.2.2・CLI-1・MS-6）。
 //!
 //! `main.rs`（bin `fandhe-container`）から [`run`] が呼ばれ、argv の先頭（グローバル `--root` の後）をコマンド名として判定する。
-//! `create` / `start` は core の `oci_runtime::create` / `start` を直接呼ぶ（TASK-79.2.1・#866。`create_start` module）。
-//! ただし `start` は core を呼ばず、CLI と同じディレクトリの supervisor の bin を起動して結果の 1 行を期限付きで受け取る
-//! （#1718・`supervisor_start` module）。supervisor は core の本番 launcher（#1715・#1819）でコンテナのプロセスを起動する（rootless のみ。
-//! rootful（uid 0）で対象 ID が存在し権限検査に到達した start は `PERMISSION_DENIED`（6。方針による恒久拒否・#2241）。実機での通し確認は #2062）。対象 ID が無ければ `NOT_FOUND`（3）、同じディレクトリに supervisor が無ければ `FAILED_PRECONDITION`（5）で失敗する（REPAIR-3）。
+//! `create` は core の `oci_runtime::create` を直接呼ぶ（TASK-79.2.1・#866。`create_start` module）。
+//! `start` は core を呼ばず、CLI と同じディレクトリの supervisor の bin を起動して結果の 1 行を期限付きで受け取る
+//! （#1718・`supervisor_start` module）。supervisor は core の本番 launcher（#1715・#1819）でコンテナのプロセスを起動する（隣に信頼できる特権ランチャーがあれば
+//! それを経由する。uid 0 で対象 ID が存在し権限検査に到達した start は `PERMISSION_DENIED`（6。方針による恒久拒否・#2241）。実機での通し確認は #2062）。対象 ID が無ければ `NOT_FOUND`（3）、同じディレクトリに supervisor が無ければ `FAILED_PRECONDITION`（5）で失敗する（REPAIR-3）。
 //! `kill <id> [<signal>]`（#1902）は同じ core の `kill` を意図なしの `production_signaler` で呼び、シグナルを 1 回送るだけ（`stop_delete` module）。
 //! `stop` は停止の信号（`--signal` → `create --stop-signal` → イメージの `StopSignal` → SIGTERM の順で決める）→ 猶予
 //! （`--timeout` → `create --stop-timeout` → 10 秒）→ SIGKILL で止まるのを確かめ（SUP-9）、
 //! `delete` は core の `oci_runtime::delete` を直接呼ぶ（TASK-79.2.2・#867。`stop_delete` module）。
-//! `stop` の本番 `ProcessSignaler` は supervisor の制御チャネル経由（`stop_delete::production_signaler`。#2059・SEC-1）で、
-//! supervisor に届かなければ構造化エラー（UNAVAILABLE 等）で失敗する。非 Linux は `UNIMPLEMENTED`（8）で fail-closed（REPAIR-3）。
+//! `stop` の本番 `ProcessSignaler` は supervisor の制御チャネル経由（supervisor の `control::production_stop_signaler`。#2059・SEC-1）で、
+//! supervisor に届かなければ構造化エラー（UNAVAILABLE 等）で失敗する。非 Linux は下の「macOS / Windows」の項のとおり（REPAIR-3）。
 //! `inspect <id>` は supervisor の `inspect::inspect` が整形した 1 行 JSON（起動時に適用した capability 集合を含む。#2775）を
 //! stdout へ出す（`list_logs` module）。`create --cap-drop <CAP>`・`create --cap-add <CAP>`・`create --read-only`・`create --init` は起動オプション文書（`create_options`）経由で launch に届く。
 //! `list` は core の状態ストアを読んで stdout へタブ区切りで一覧を出し、`logs` は存在確認の後に supervisor の
@@ -37,7 +37,7 @@
 //!
 //! 将来仕様（本実装の範囲外）:
 //! - start: uid 0 の起動（`RootfulHostRoot`。方針による恒久拒否で `PERMISSION_DENIED`。#2241 で決定済み）。
-//! - list の JSON 出力: serde 系の配線か core の公開ライタが前提（`list_logs` module の doc 参照。TASK-95・TASK-98）。
+//! - list の JSON 出力（`list_logs` module の doc 参照）。
 //! - macOS / Windows は plugin 発見機構経由（TASK-79.4・#641・PLUG-4。`plugin_backend` module）。発見 → 登録 → 信頼性検証までを
 //!   配線済みで、platform-* へは直接依存しない（`make check-cli-backend-deps`）。信頼性検証（PLUG-11）は macOS が実装済み（拒否は
 //!   `PERMISSION_DENIED`（6））、Windows はホストで検証しない（`--plugin-path-search` で候補があると `UNIMPLEMENTED`（8））。

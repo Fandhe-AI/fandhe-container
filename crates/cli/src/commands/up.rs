@@ -21,7 +21,8 @@
 //!   （詳細は `docs/design/stack-up-wiring.md`）。このため `depends_on: healthy` は健康状態が書かれず期限切れになる。
 //! - 既存コンテナの再利用（compose の冪等な `up`）は無い。同じ ID の記録があれば `ALREADY_EXISTS` で失敗する。
 //! - イメージは pull しない（pull 済みが前提。`--image-root` 必須）。イメージの `User` が名前のときは `UNIMPLEMENTED`。
-//! - Linux の rootless のみ。非 Linux は `UNIMPLEMENTED`、rootful は子の `create` が `UNIMPLEMENTED`。
+//! - Linux のみ。非 Linux は `UNIMPLEMENTED`。rootful ではネットワークの作成（#5847）と named volume を `up` が
+//!   `UNIMPLEMENTED` で断る。
 
 use std::io::Write;
 

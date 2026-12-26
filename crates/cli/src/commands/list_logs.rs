@@ -14,12 +14,11 @@
 //! 未実装・簡易実装（REPAIR-3）:
 //! - logs: 利用者向けの期限フラグ（`--until` 等）は v0.1 では足さない（決定（2026-12-10、窓口の判断）。理由は supervisor の
 //!   `logs::reader` の module doc）。追従の遅延の短縮（inotify / kqueue）は行わない。
-//! - list の JSON 出力・bundle 列: JSON を手組みしない（REPAIR-2）ため serde 系の配線か core の公開ライタが前提（TASK-95・
-//!   TASK-98）。
+//! - list に JSON 出力・bundle 列は無い（1 件ずつの機械可読な形は `inspect` / `state`。bundle を出さない理由は `run_list` の doc）。
 //! - macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4・TASK-125。設計は docs/design/plugin-backend-wiring.md。
-//!   W1 の DTO〔#4662〕に logs の操作は無い）。非 Linux では状態ストアを開けず core 側が失敗を返す（fail-closed）。
-//!   `plugin_backend` の固定文言表の失敗（候補なし 5・検証の拒否 6・Windows でホストが検証しない場合 8・起動未実装 8）
-//!   がそのまま届く。
+//!   W1 の DTO〔#4662〕に logs の操作は無い）。非 Linux の `list` / `logs` / `inspect` は状態ストアを開かず、`plugin_backend` の固定文言表
+//!   （`BackendFailure`）の失敗で終わる（fail-closed。macOS で検証と死活確認が通っても 5）。macOS の `state` だけは
+//!   `keeper_relay` が VM 保持役へ中継する。
 
 use std::io::Write;
 use std::num::NonZeroU32;

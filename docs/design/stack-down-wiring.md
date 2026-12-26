@@ -51,6 +51,8 @@ fandhe-container [--root <dir>] down --file <toml> [--project-name <name>] [--vo
 | 止められなかったサービス | 削除しない | まだ動いているかもしれない。もう一度 `down` すれば続きから進む |
 | 記録が無い | `absent`（成功）。`delete` が `NOT_FOUND`（3）で断ったときは記録を読み直し、無ければ `absent`、残っていれば失敗 | `up` していない・ほかで `delete` 済みのサービスを失敗にしない。`delete` は記録の image root が無いときも `NOT_FOUND` で断り、そのとき記録と rootfs は残る |
 | `env/`（[寿命](stack-up-wiring.md)） | lock を取った後、停止の前に、`down` が定義の全サービスの分を自分で消す。記録が無い・止められないサービスの分も消える | 子の `delete` は `down` が持つプロジェクトの lock を取れず、`env/` を残す（SEC-1）。`down` は lock の保持者なので、使用中の `env/` を消すことは無い |
+| 別の ID の記録が使う bundle の `env/`（#5949） | 消さずに残し、結果を変えず、警告 `up_env_removal_failed`（`code` は `ALREADY_EXISTS`）を stderr に出す。`env/` が残るサービスがあるときだけ全記録を 1 回見る（判定は `up` の「共有の検査」と同じ） | 手の `create --bundle` で使う bundle の `env/` は利用者のもの。続く子の `delete` も同じ警告を出しうる |
+| 使われているか確かめられない（一覧の失敗・ページ数の上限・相手の bundle を stat できない・期限切れ） | `env/` を消す | `up` が残した資格情報を残さない（SEC-1）。`up` は逆に断る側へ倒す |
 | `env/` を消せない | 結果を変えず、警告 `up_env_removal_failed` を stderr に出す | `up`・`delete` と同じ扱い |
 | 子の待ちの期限 | 10 分 30 秒。過ぎたら子を kill して `TIMEOUT` | 大半は rootfs の木の削除。同じ木を展開する `up` の `create` の期限に合わせる（REPAIR-5） |
 | named volume（CRI-7・#4950） | コンテナが消えた後に attach の記録だけを外し、ボリュームは中身ごと残す（消すのは `--volumes` を付けたときだけ）。外せないときは、`volumes` を書いたサービスなら失敗に数え、書いていなければ `down` を止めない | データは `down` をまたいで残す。コンテナがあるうちに外すと、使用中のボリュームを消せてしまう |

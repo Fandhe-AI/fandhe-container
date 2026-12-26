@@ -988,6 +988,60 @@ fn stack8_sec1_5908_down_removes_env_left_by_an_interrupted_up() {
     assert!(env_of("shop2.web").join("0.env").exists());
 }
 
+/// STACK-8・SEC-1・#5949: 別の ID の記録が使う bundle の `env/` は `down` が残し、`ALREADY_EXISTS` の警告を出す。
+/// 終了コードと結果の表は変わらない。相手の bundle を確かめられないとき・別の bundle のときは今までどおり消す。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_5949_down_keeps_env_of_a_bundle_used_by_another_container() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        ContainerId, ContainerStatus, CreateStateRequest, StateStore as _,
+    };
+    let d = Dirs::new("down-foreign");
+    let store = FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root"))
+        .expect("store");
+    let record = |id: &str, bundle: &Path| {
+        let status = ContainerStatus::created(ContainerId::new(id).expect("id"), None);
+        let req = CreateStateRequest::new(status, bundle.to_path_buf()).expect("request");
+        store.create(&req).expect("record");
+    };
+    let toml = d.write_toml("[services.app]\nimage = \"i\"\n[services.web]\nimage = \"i\"\n");
+    let bundles = d.state.join(".stack/bundles");
+    let bundle = bundles.join("shop.web");
+    let (app_env, web_env) = (bundles.join("shop.app/env"), bundle.join("env"));
+    std::fs::create_dir_all(&bundle).expect("bundle");
+    let alias = d.base.join("alias");
+    std::os::unix::fs::symlink(&bundle, &alias).expect("alias");
+    // 通常ファイルの下の経路は、実行者の権限に依らず `NotFound` 以外で stat に失敗する。
+    let unreadable = toml.join("bundle");
+    let elsewhere = d.base.join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("elsewhere");
+
+    let warning = "\"event\":\"up_env_removal_failed\",\"code\":\"ALREADY_EXISTS\"";
+    for (path, kept) in [
+        (&bundle, true),
+        (&alias, true),
+        (&unreadable, false),
+        (&elsewhere, false),
+    ] {
+        for env in [&app_env, &web_env] {
+            std::fs::create_dir_all(env).expect("env");
+            std::fs::write(env.join("mine.env"), "TOKEN=dummy\n").expect("mine.env");
+        }
+        d.seal_stack_dir();
+        record("shop.web", &bundle);
+        record("other", path);
+        let (code, stdout, stderr) = d.down(&toml);
+        assert_eq!(code, Some(0), "{path:?}: {stderr}");
+        assert!(stdout.contains("web\tshop.web\tremoved\n"), "{stdout}");
+        assert_eq!(web_env.join("mine.env").exists(), kept, "{path:?}");
+        assert_eq!(stderr.contains(warning), kept, "{path:?}: {stderr}");
+        assert!(!app_env.exists(), "{path:?}");
+        assert!(d.state.join("other").exists(), "{path:?}");
+        std::fs::remove_dir_all(d.state.join("other")).expect("remove the record");
+    }
+}
+
 /// STACK-8・OCI-7・ERR-2・#5908・#5911: 子の `delete` が 0 で終わっても bundle の `rootfs/` が残っていれば、`down` は
 /// `removed` と言わず `FAILED_PRECONDITION`（5）で終わる。記録が消えた 2 回目も同じで、手で消せば成功する。
 ///

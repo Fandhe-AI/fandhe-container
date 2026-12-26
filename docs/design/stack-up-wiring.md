@@ -26,7 +26,8 @@ STACK-8・STACK-2・STACK-10・SEC-1・TASK-155・#4638（判断の出典は #46
   - 理由: 進むと `config.json` と `env/` を作り直し、別の ID のコンテナの中身を失わせる。created のままなら、次の `start` は書き直された `config.json` で起動する。
   - 前提: 使われていないと確かめられないとき（一覧の失敗・ページ数の上限・相手の bundle を stat できない）も 4 で断る。同じ条件で core も `rootfs/` を回収せず `create` は必ず失敗するので、断って新しく困る構成は無い。相手の bundle がもう無ければ別物とみなす。期限切れは `TIMEOUT`（7）。
   - 直し方: 文言に出る ID を `delete` で消すか、別の bundle で作り直す。
-  - 残り（#5949）: `rootfs/` が無い bundle は、別の ID の記録が指していても作り直す（いま成功する構成なので変えない）。検査の後、bundle を書くまでの間に手の `create` が記録を作ると防げない。`down` は、別の ID の記録が指す bundle の `env/` も消す。
+  - 残り（#5949）: `rootfs/` が無い bundle は、別の ID の記録が指していても作り直す（いま成功する構成なので変えない）。検査の後、bundle を書くまでの間に手の `create` が記録を作ると防げない。
+  - 残り（手の `create --unpack` の側）: 展開の後の再検証は root の経路の一致しか見ないので、`up` が書いた `config.json` のまま別の ID の記録ができうる。直すなら core の側。
 - 途中で終わった `create` の残り: 下の「中断と回収」。
 
 ### `env/` の寿命（SEC-1・#4787）
@@ -35,9 +36,14 @@ STACK-8・STACK-2・STACK-10・SEC-1・TASK-155・#4638（判断の出典は #46
 
 - `create` の子が終わった時点（成功・失敗・期限切れ）と、bundle の書き込みが失敗した時点で、`up` が `env/` を木ごと消す。消せないときは `up` の結果を変えず、警告 `up_env_removal_failed` を stderr に 1 行出す。
 - `up` 自身が SIGKILL などで止まるか、上の削除に失敗すると残る。次のどれかが消す。
-  - 同じプロジェクトの `down`: 定義の全サービスの分を、lock を持ったまま消す（[stack-down-wiring.md](stack-down-wiring.md)）。
+  - 同じプロジェクトの `down`: 定義の全サービスの分を、lock を持ったまま消す。別の ID の記録が使う bundle の分は残す（下。[stack-down-wiring.md](stack-down-wiring.md)）。
   - 状態記録がある: `delete <ID>`。成功後に、同じプロジェクトの `up` のロックが取れたときだけ消す。取れない・消せないときは `delete` は成功のまま、警告 `up_env_removal_failed` を stderr に 1 行出す。作業スレッドを作れないときも同じ（`code` は `TIMEOUT`）。ただし警告の書き出しもスレッドを使うので、作れない状態が続くと警告は出ない。
   - 状態記録が無い: 同じサービスの次の `up`。bundle の用意で作り直す前に消す（`rootfs/` が残っていても同じ。「共有の検査」で断ったときは触れず、残る）。
+- 別の ID の記録が使う bundle（#5949）: 手で置いた `env/` かもしれないので、`down` は消さず警告を出す。
+  - 直し方: `up` が SIGKILL などで `env/` を残した後に別の ID の記録がその bundle を指すと、`down` は残し、`rootfs/` があれば `up` も断るので、資格情報を含みうる `env/` を誰も消さない。別の ID を `delete` してから `down` をやり直すと消える。
+  - 残り: 状態ストアの一覧が失敗する間（壊れた記録が 1 件でもあるときなど）は確かめられず、`down` は消す。
+  - 残り: `down` は bundle のロックを持たないので、走査と削除の間に手の `create` が記録を作ると、その `env/` を消す（失うのは手で置いた `env/` だけ）。
+  - 残り（#5956）: `delete <ID>` は記録を見ずに消す。
 - 記録が無く `rootfs/` が残っているとき、`down` は `env/` だけ消し、`FAILED_PRECONDITION` で失敗する。`rootfs/` は次の `up` が上の条件で回収する。
 - 削除は状態ルートの fd から symlink を辿らずに行う。`env/` が symlink に差し替えられていれば、リンクだけを消す。
 - env の値は起動オプションの文書（[container-options-delivery](container-options-delivery.md)）にも写り、そちらは `delete` まで残る。

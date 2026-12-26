@@ -99,6 +99,11 @@ sed 's/"AGENTS.md"/"CLAUDE.md"/' "${work}/ok.yml" >"${work}/globs-diff.yml"
 # rust-ci の skip-globs が main 向けの PR に限らない（base_ref の条件が無い）
 sed "s/github.base_ref == 'main' && join/join/" "${work}/ok.yml" >"${work}/globs-anybase.yml"
 grep -v '^  CI_ALWAYS_RUN_GLOBS' "${work}/ok.yml" | grep -vx '    .claude/hooks/\*\*' >"${work}/globs-noenv.yml"
+# ubuntu 以外の OS も部分を `+` で束ねて分けられる。欠けと重複は OS ごとに落とす
+two='{"os":"macos-latest","part":"checks+integration"},{"os":"macos-latest","part":"cargo-test+real-machine"}'
+sed "s/{\"os\":\"macos-latest\",\"part\":\"all\"}]') }}/${two}]') }}/" "${work}/ok.yml" >"${work}/os-split.yml"
+sed 's/"cargo-test+real-machine"/"cargo-test"/' "${work}/os-split.yml" >"${work}/os-split-missing.yml"
+sed 's/"cargo-test+real-machine"/"cargo-test+real-machine+checks"/' "${work}/os-split.yml" >"${work}/os-split-dup.yml"
 # コメントにだけ書かれたフラグは参照に数えない
 { grep -v 'PART_CARGO_TEST' "${work}/ok.yml"; echo '      # env.PART_CARGO_TEST == true'; } >"${work}/commentonly.yml"
 
@@ -318,7 +323,17 @@ else
 fi
 
 # 本物のワークフローで全部の部分名が合格する
+expect 0 "+ で束ねた部分" "${work}/os-split.yml" checks+integration true false true false
+expect 0 "+ で束ねた部分（残り）" "${work}/os-split.yml" cargo-test+real-machine false true false true
+expect 1 "束ねた部分のフラグの欠け" "${work}/os-split.yml" checks+integration true false false false "want true"
+expect 1 "束ねた部分の未知の名前" "${work}/os-split.yml" checks+integ true false false false "unknown platform-ci part"
+expect 1 "束ねた部分の重複" "${work}/os-split.yml" checks+checks true false false false "unknown platform-ci part"
+expect 1 "束ねた部分の空の要素" "${work}/os-split.yml" checks+ true false false false "unknown platform-ci part"
+expect 1 "ubuntu 以外の OS の部分の欠け" "${work}/os-split-missing.yml" all true true true true "macos-latest parts are"
+expect 1 "ubuntu 以外の OS の部分の重複" "${work}/os-split-dup.yml" all true true true true "macos-latest parts are"
 expect 0 "real ci.yml: all" "${real_workflow}" all true true true true
+expect 0 "real ci.yml: checks+integration" "${real_workflow}" checks+integration true false true false
+expect 0 "real ci.yml: cargo-test+real-machine" "${real_workflow}" cargo-test+real-machine false true false true
 expect 0 "real ci.yml: checks" "${real_workflow}" checks true false false false
 expect 0 "real ci.yml: cargo-test" "${real_workflow}" cargo-test false true false false
 expect 0 "real ci.yml: integration" "${real_workflow}" integration false false true false

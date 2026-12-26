@@ -4,7 +4,7 @@
 # 「x86_64 の ubuntu の leg の分割」）。部分の指定の誤りで、ステップが黙ってどの leg からも抜けることを防ぐ。
 #
 # 入力（環境変数。ci.yml の platform-ci のジョブ env が渡す）:
-#   PLATFORM_CI_PART      必須。all・checks・cargo-test・integration・real-machine のどれか
+#   PLATFORM_CI_PART      必須。all か、checks・cargo-test・integration・real-machine を `+` で 1 つ以上束ねた名前
 #   PART_CHECKS・PART_CARGO_TEST・PART_INTEGRATION・PART_REAL_MACHINE
 #                         必須。true か false
 #   PLATFORM_CI_PATHS_SKIP 任意（既定 false）。true か false。true は変更のパスによる省略（ci.yml の「部分の
@@ -14,19 +14,19 @@
 #   PLATFORM_CI_WORKFLOW  任意。照合するワークフロー（既定 .github/workflows/ci.yml。リポジトリルート基準）
 #
 # 判定（1 つでも外れれば失敗）:
-#   1. PLATFORM_CI_PART が既知の部分名である
-#   2. フラグが true / false のどちらかで、all はすべて true、ほかは部分名に対応する 1 つだけが true
-#      （部分どうしが重ならず、全部で網羅する）。変更のパスによる省略（PLATFORM_CI_PATHS_SKIP=true）では
+#   1. PLATFORM_CI_PART が all か、既知の部分名を `+` で重複なく束ねたものである
+#   2. フラグが true / false のどちらかで、all はすべて true、ほかは部分名に含まれるものだけが true。変更のパスによる省略（PLATFORM_CI_PATHS_SKIP=true）では
 #      pull_request の all 以外の部分に限り、すべて false
 #   3. ワークフローのコメント以外の行が参照する `env.PART_*` がすべて既知のフラグで、既知のフラグはどれも
 #      1 回以上参照される（フラグ名の誤記で、どの部分でも真にならないステップを作らない）
-#   4. ワークフローの matrix に書いた部分名（`"part": "<名>"`）がすべて既知の部分名で、all 以外の既知の
-#      部分名がすべて 1 回以上現れる（部分の leg が matrix から抜けて、その部分のステップが黙って
+#   4. ワークフローの matrix に書いた部分名（`"part": "<名>"`。`+` で分けて数える）がすべて既知の部分名で、all 以外の
+#      既知の部分名がすべて 1 回以上現れる（部分の leg が matrix から抜けて、その部分のステップが黙って
 #      どの leg でも実行されなくなることを防ぐ）
 #   5. platform-ci の matrix の include の式に書いたイベントごとの JSON（単一引用符の文字列。workflow_dispatch の分岐
 #      〔入力 legs の選択肢ごと〕の数 + pull_request の 1 つ + push の 1 つちょうど）を 1 つずつ読み、
-#      それぞれの ubuntu-latest の部分の集合が「all だけ」か「all 以外の 4 部分ちょうど」であること。
-#      ただし pull_request の JSON（dispatch の分岐の直後）は「cargo-test を除く 3 部分ちょうど」とする（部分 cargo-test は
+#      それぞれに ubuntu-latest があり、OS ごとの部分の集合（`+` で分けたもの）が「all だけ」か
+#      「all 以外の 4 部分がちょうど 1 回ずつ」であること。
+#      ただし pull_request の JSON（dispatch の分岐の直後）の ubuntu-latest は「cargo-test を除く 3 部分ちょうど」とする（部分 cargo-test は
 #      main への push と workflow_dispatch だけで回す。2026-12-09 のオーナー判断）。部分名の出現を
 #      ファイル全体で数えるだけでは、あるイベント（例: pull_request）の JSON から部分が抜けても、別のイベントの
 #      JSON に同じ名前があるため見逃す。JSON が読めないときも失敗にする（jq が必要）
@@ -90,12 +90,29 @@ fail() {
   failures=$((failures + 1))
 }
 
+# 部分名が all か、既知の部分名を `+` で重複なく束ねたものなら 0
+valid_part() {
+  local rest="$1+" seg seen=" "
+  [ "$1" = all ] && return 0
+  while [ -n "${rest}" ]; do
+    seg="${rest%%+*}"
+    rest="${rest#*+}"
+    flag_of "${seg}" >/dev/null || return 1
+    case "${seen}" in *" ${seg} "*) return 1 ;; esac
+    seen="${seen}${seg} "
+  done
+}
+
 part="${PLATFORM_CI_PART}"
-want=""
-if [ "${part}" != all ]; then
-  if ! want="$(flag_of "${part}")"; then
-    fail "unknown platform-ci part: '${part}' (known: all ${parts})"
-  fi
+want=" "
+if ! valid_part "${part}"; then
+  fail "unknown platform-ci part: '${part}' (known: all ${parts}, joined by '+')"
+elif [ "${part}" != all ]; then
+  rest="${part}+"
+  while [ -n "${rest}" ]; do
+    want="${want}$(flag_of "${rest%%+*}") "
+    rest="${rest#*+}"
+  done
 fi
 paths_skip="${PLATFORM_CI_PATHS_SKIP:-false}"
 case "${paths_skip}" in
@@ -124,10 +141,11 @@ for f in ${flags}; do
     expected=false
   elif [ "${part}" = all ]; then
     expected=true
-  elif [ -n "${want}" ] && [ "${f}" = "${want}" ]; then
-    expected=true
   else
-    expected=false
+    case "${want}" in
+      *" ${f} "*) expected=true ;;
+      *) expected=false ;;
+    esac
   fi
   if [ "${v}" != "${expected}" ]; then
     fail "${f}=${v} for part '${part}', want ${expected}"
@@ -155,12 +173,13 @@ else
     fail "no matrix part (\"part\": \"<name>\") found in the workflow"
   fi
   for n in ${names}; do
-    if [ "${n}" != all ] && ! flag_of "${n}" >/dev/null; then
+    if ! valid_part "${n}"; then
       fail "workflow matrix has unknown part '${n}'"
     fi
   done
+  segments="$(tr '+' '\n' <<<"${names}")"
   for p in ${parts}; do
-    if ! grep -qx -- "${p}" <<<"${names}"; then
+    if ! grep -qx -- "${p}" <<<"${segments}"; then
       fail "workflow matrix lacks part '${p}'"
     fi
   done
@@ -195,17 +214,21 @@ else
   while IFS= read -r lit; do
     [ -n "${lit}" ] || continue
     n=$((n + 1))
-    if ! got="$(printf '%s' "${lit}" | jq_lf -er '[.[] | select(.os == "ubuntu-latest") | .part] | sort | join(",")' 2>/dev/null)"; then
+    # OS ごとに「<os> <部分の集合>」を 1 行で出す
+    if ! got="$(printf '%s' "${lit}" | jq_lf -er 'group_by(.os)[] | .[0].os + " " + ([.[].part | split("+")[]] | sort | join(","))' 2>/dev/null)" ||
+      ! grep -q '^ubuntu-latest ' <<<"${got}"; then
       fail "matrix include literal #${n} is not valid JSON with ubuntu-latest entries"
       continue
     fi
-    if [ "${n}" -eq "${pr_index}" ]; then
-      if [ "${got}" != "${want_pr}" ]; then
-        fail "matrix include literal #${n} (pull_request): ubuntu-latest parts are '${got}', want '${want_pr}'"
+    while read -r os set; do
+      if [ "${n}" -eq "${pr_index}" ] && [ "${os}" = ubuntu-latest ]; then
+        if [ "${set}" != "${want_pr}" ]; then
+          fail "matrix include literal #${n} (pull_request): ubuntu-latest parts are '${set}', want '${want_pr}'"
+        fi
+      elif [ "${set}" != all ] && [ "${set}" != "${want_split}" ]; then
+        fail "matrix include literal #${n}: ${os} parts are '${set}', want 'all' or '${want_split}'"
       fi
-    elif [ "${got}" != all ] && [ "${got}" != "${want_split}" ]; then
-      fail "matrix include literal #${n}: ubuntu-latest parts are '${got}', want 'all' or '${want_split}'"
-    fi
+    done <<<"${got}"
   done <<EOT
 ${literals}
 EOT

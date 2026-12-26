@@ -4,7 +4,7 @@
 # - 入力: PLATFORM_CI_PART（必須。matrix の部分名）・PATHS_RUN（changed-paths の run。false のときだけ省略）・
 #   PATHS_REASON（通知に出すだけ）・GITHUB_ENV（書き出し先。未設定なら標準出力）
 # - 出力: PART_CHECKS・PART_CARGO_TEST・PART_INTEGRATION・PART_REAL_MACHINE・PLATFORM_CI_PATHS_SKIP の 5 行。
-#   部分 all はすべて true、ほかは部分名に対応する 1 つだけ true、省略ではすべて false
+#   部分 all はすべて true、ほかは部分名（`+` で複数を束ねられる）に含まれるものだけ true、省略ではすべて false
 # - 部分名とフラグの整合（未知の部分名を含む）は直後のステップの scripts/check-platform-ci-parts.sh が確かめる
 # - 終了コード: 0 書き出した / 2 引数・必須入力の不足
 # 自己テストは scripts/check-platform-ci-parts-selftest.sh（出力を検証スクリプトへ渡して照合する）。
@@ -33,8 +33,8 @@ fi
   for pair in checks:PART_CHECKS cargo-test:PART_CARGO_TEST integration:PART_INTEGRATION real-machine:PART_REAL_MACHINE; do
     value=false
     if [ "${skip}" = false ]; then
-      case "${PLATFORM_CI_PART}" in
-        all | "${pair%%:*}") value=true ;;
+      case "+${PLATFORM_CI_PART}+" in
+        +all+ | *"+${pair%%:*}+"*) value=true ;;
       esac
     fi
     echo "${pair#*:}=${value}"

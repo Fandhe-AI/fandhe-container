@@ -19,8 +19,8 @@ name: CI
 # 2026-12-09 のオーナー判断で main への push と workflow_dispatch だけで回し、pull_request の matrix に置かない
 # （PR の `--all-features` の test は rust-ci が回す。ci.md「x86_64 の ubuntu の leg の分割」）。
 # push（main）では platform-ci に cargo-test と macOS・Windows・arm64 の Linux が、rust-ci に arm64 の Linux が
-# 加わって 25 件（platform-ci (ubuntu-latest, cargo-test)・platform-ci (macos-latest)・platform-ci (windows-latest)・
-# platform-ci (ubuntu-24.04-arm) の 4 件と
+# 加わって 28 件（platform-ci (ubuntu-latest, cargo-test) の 1 件と、platform-ci (<os>)・platform-ci (<os>, cargo-test)
+# の macos-latest・windows-latest・ubuntu-24.04-arm の 6 件と
 # rust-ci (ubuntu-24.04-arm) / * の 5 件が加わる。arm64 は #4771 の決定・#4807、rust-ci の arm64 は
 # ci.md「arm64 の `--all-features` の分離」）。workflow_dispatch では入力 legs（既定 ubuntu）で選んだ OS だけを回す
 # （2026-12-09 のオーナー判断。手動実行で全 OS を毎回回さない。ci.md「3 OS CI」）。platform-ci は分けない 1〜4 件
@@ -621,7 +621,9 @@ jobs:
         # 置かない 3 要素（オーナー判断 2026-12-09。上の platform-ci の冒頭のコメント参照）。部分 checks は従来の名前
         # `platform-ci (ubuntu-latest)` を保ち、ほかは `platform-ci (ubuntu-latest, <部分名>)`。各ステップは下の env の
         # PART_* のフラグで自分の部分だけを実行し、フラグを持たない準備のステップ（checkout・toolchain・manifest の
-        # 検証・cargo build）は全部の leg で実行する。macOS・Windows・arm64 の Linux と workflow_dispatch の ubuntu は
+        # 検証・cargo build）は全部の leg で実行する。main への push の macOS・Windows・arm64 の Linux は、壁時計を
+        # 縮めるため 2 つの leg（`checks+integration` と `cargo-test+real-machine`）に分ける。従来の名前
+        # `platform-ci (<os>)` は前者が保ち、後者は `platform-ci (<os>, cargo-test)`。workflow_dispatch は全 OS とも
         # 部分 all の 1 本で全ステップを実行する（ハングプローブ・繰り返しの入力とジョブ上限の式は分けない 1 本の前提）。
         # 部分名とフラグの整合は先頭の「platform-ci の部分の指定の検証」が fail-closed に確かめる。
         # `&&` / `||` の三項相当は各分岐とも空でない文字列リテラルのため取り違えない。
@@ -651,9 +653,12 @@ jobs:
           {"os": "ubuntu-latest", "part": "cargo-test", "name": "platform-ci (ubuntu-latest, cargo-test)"},
           {"os": "ubuntu-latest", "part": "integration", "name": "platform-ci (ubuntu-latest, integration)"},
           {"os": "ubuntu-latest", "part": "real-machine", "name": "platform-ci (ubuntu-latest, real-machine)"},
-          {"os": "macos-latest", "part": "all", "name": "platform-ci (macos-latest)"},
-          {"os": "windows-latest", "part": "all", "name": "platform-ci (windows-latest)"},
-          {"os": "ubuntu-24.04-arm", "part": "all", "name": "platform-ci (ubuntu-24.04-arm)"}]') }}
+          {"os": "macos-latest", "part": "checks+integration", "name": "platform-ci (macos-latest)"},
+          {"os": "macos-latest", "part": "cargo-test+real-machine", "name": "platform-ci (macos-latest, cargo-test)"},
+          {"os": "windows-latest", "part": "checks+integration", "name": "platform-ci (windows-latest)"},
+          {"os": "windows-latest", "part": "cargo-test+real-machine", "name": "platform-ci (windows-latest, cargo-test)"},
+          {"os": "ubuntu-24.04-arm", "part": "checks+integration", "name": "platform-ci (ubuntu-24.04-arm)"},
+          {"os": "ubuntu-24.04-arm", "part": "cargo-test+real-machine", "name": "platform-ci (ubuntu-24.04-arm, cargo-test)"}]') }}
     runs-on: ${{ matrix.os }}
     # ハングしたジョブの無期限実行を防ぐ多層防御。ubuntu は 35 分、macOS・Windows は 60 分（#3505）。
     # ubuntu ではランナー VM ごと止まる間欠事象があり、止まるとステップの timeout-minutes が効かず
@@ -812,7 +817,7 @@ jobs:
       # --target なしで実行する型検査で、検査の範囲は変わらない）。本ステップは arm64 の Linux の leg（main への push と
       # workflow_dispatch）で実行する
       - name: 試験用 feature 無効の -p 単独 lib/bin の clippy（#2640・REPAIR-12。arm64 の Linux。x86_64 は cross-target-check）
-        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest'
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.PART_CHECKS == 'true'
         timeout-minutes: 10
         run: make check-standalone-clippy
       # pull_request では部分 cargo-test の leg が無いため実行しない（main への push と workflow_dispatch のみ。
@@ -835,11 +840,11 @@ jobs:
       # arm64 は main・dispatch の rust-ci (ubuntu-24.04-arm)。ci.md「arm64 の `--all-features` の分離」）。
       # timeout-minutes は reusable の clippy / test ジョブの既定値（各 30 分）に合わせる
       - name: cargo clippy（--all-features。macOS・Windows のみ）
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' && env.PART_CARGO_TEST == 'true'
         timeout-minutes: 30
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: cargo test（--all-features。macOS・Windows のみ）
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' && env.PART_CARGO_TEST == 'true'
         timeout-minutes: 30
         run: cargo test --workspace --all-features
       # rustdoc の警告（壊れた intra-doc リンク・private 項目へのリンク等）を -D warnings で fail
@@ -1311,7 +1316,7 @@ jobs:
       # クリティカルパスの platform-ci (ubuntu-latest) を短くするため。#4475 と同じ形）。本ステップは macOS・Windows・
       # arm64 の Linux の leg（main への push と workflow_dispatch）で実行する。x86_64 の ubuntu の検証範囲は変わらない
       - name: PLUG-4 判定スクリプトの自己テスト（TASK-109.4・REPAIR-12。macos・windows・arm64。ubuntu は bench-regression）
-        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make plug4-core-invariance-selftest
 
@@ -1325,7 +1330,7 @@ jobs:
       # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由・同じ形）。
       # x86_64 の ubuntu では本ステップが動かないため、直後の所要時間のステップは「not run」を Step Summary に出す
       - name: CLI 3 OS 比較スクリプトの自己テスト（TASK-125.1・CLI-1。macos・windows・arm64。ubuntu は bench-regression）
-        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest' && env.PART_CHECKS == 'true'
         # 本ステップだけ timeout-minutes 10（他の自己テストは 5。#3238）。Windows の Git Bash はプロセス生成が遅く、
         # 実測は 2:25〜5:08（最悪 5:08 で timeout 5 を超過）。10 分なら最悪値でも上限比 51%。ジョブ上限（Windows は 60 分）の範囲内
         # #3378・#3399 の後の main の Windows は 149〜152 秒（上限比 25%。件数 92。#3378 単体は 76 秒・件数 84）。
@@ -1372,7 +1377,7 @@ jobs:
       # platform-ci のクリティカルパスだったため。本ステップは macOS・Windows（main への push と
       # workflow_dispatch）だけで実行する。ubuntu の検証範囲は変わらない
       - name: CLI 比較スクリプトの期限・回収の自己テスト（#1688・REPAIR-5・REPAIR-12。macos・windows。ubuntu は bench-regression）
-        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make cli-parity-native-reclaim-selftest
 
@@ -1394,7 +1399,7 @@ jobs:
       # 3 OS で実行する。新ジョブは check-run 名が増えるため既存ジョブのステップとする（件数は不変）
       # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由・同じ形）
       - name: ゲストカーネルのビルドスクリプトの自己テスト（#1874・MAC-1。macos・windows・arm64。ubuntu は bench-regression）
-        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make guest-kernel-build-selftest
 
@@ -1402,7 +1407,7 @@ jobs:
       # （#4660・SEC-5・REPAIR-12）。スタブの tar.xz・make・コンパイラ・curl だけを使い、ネットワーク・実ビルドは使わない。
       # 形と 3 OS で回す理由はゲストカーネルの自己テストと同じ。x86_64 の ubuntu は bench-regression の並列グループで実行する
       - name: subid helper のビルドスクリプトの自己テスト（#4660・SEC-5。macos・windows・arm64。ubuntu は bench-regression）
-        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make guest-subid-build-selftest
 
@@ -1413,7 +1418,7 @@ jobs:
       # x86_64 の ubuntu の実行は bench-regression の直列のステップへ移した（PLUG-4 の自己テストと同じ理由。並列グループに
       # 入れない理由は bench-regression の同名のステップのコメント）
       - name: ゲスト initrd 梱包スクリプトの自己テスト（#1878・MAC-1。macos・windows・arm64。ubuntu は bench-regression）
-        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make guest-initrd-build-selftest
 
@@ -1423,7 +1428,7 @@ jobs:
       # x86_64 の ubuntu の実行は bench-regression の直列のステップへ移した（PLUG-4 の自己テストと同じ理由。並列グループに
       # 入れない理由は bench-regression の同名のステップのコメント）
       - name: microVM 最小 initrd 生成スクリプトの自己テスト（#3770・MVM-1。macos・windows・arm64。ubuntu は bench-regression）
-        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make microvm-test-initrd-build-selftest
 
@@ -1459,7 +1464,7 @@ jobs:
       # ubuntu の実行は bench-regression ジョブ（run-parallel の並列グループ）へ移した: 待ちが大半で約 60 秒
       # クリティカルパスだったため（#4475）。macOS の /bin/bash 3.2 での確認は従来どおり本ステップで行う
       - name: scripts/lib.sh の判定の回帰テスト（macos・windows。ubuntu は bench-regression）
-        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make lib-selftest
 
@@ -1468,7 +1473,7 @@ jobs:
       # ubuntu は bench-regression で実行済み。Windows は macOS の Docker Desktop 向けの
       # 計測で対象外）。スタブの docker と一時ディレクトリだけを使う。既存ジョブのステップ（check-run 件数は不変）
       - name: mac-small-files 自己テスト（/bin/bash 3.2 と /usr/bin/perl を含む。#3104・#3354・MAC-3・REPAIR-12。macos）
-        if: env.HANG_PROBE != 'true' && runner.os == 'macOS'
+        if: env.HANG_PROBE != 'true' && runner.os == 'macOS' && env.PART_CHECKS == 'true'
         timeout-minutes: 10
         run: make mac-small-files-selftest
 
@@ -1504,7 +1509,7 @@ jobs:
       # 既存ジョブのステップ（check-run 件数は不変）
       # ubuntu の実行は待ちが大半で約 87 秒クリティカルパスだったため bench-regression へ移した（#4475）
       - name: 試験の繰り返し実行スクリプトの自己テスト（#2538・#4475・REPAIR-12。macos・windows。ubuntu は bench-regression）
-        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make repeat-test-selftest
 
@@ -1512,7 +1517,7 @@ jobs:
       # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由）。
       # 本ステップは arm64 の Linux の leg（main への push と workflow_dispatch）で実行する
       - name: 期限つき実行補助の自己テスト（#3505。arm64 の Linux。x86_64 の ubuntu は bench-regression）
-        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make run-with-deadline-selftest
 
@@ -1520,7 +1525,7 @@ jobs:
       # Linux のステップからしか呼ばれない補助（systemd の user manager 専用・setsid 使用）のため ubuntu のみ。
       # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（期限つき実行補助の自己テストと同じ）
       - name: 委譲スコープ実行補助の自己テスト（#3486。arm64 の Linux。x86_64 の ubuntu は bench-regression）
-        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make run-in-user-scope-selftest
 
@@ -1528,7 +1533,7 @@ jobs:
       # 期限切れ・正常終了・終了コードとシグナルの透過。スタブの子のみ。既存ジョブのステップ（check-run 件数は不変）
       # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（期限つき実行補助の自己テストと同じ）
       - name: 試験バイナリ watchdog の自己テスト（#3504。arm64 の Linux。x86_64 の ubuntu は bench-regression）
-        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make test-bin-watchdog-selftest
 

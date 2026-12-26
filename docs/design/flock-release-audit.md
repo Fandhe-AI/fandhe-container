@@ -51,6 +51,7 @@
 | platform-windows `wsl2/owner_lock.rs` | `OwnerLock`（所有者ごとの共有のロック。WIN-1） | (a)（`Drop` で `File::unlock`） | - | 期限つき（`Timeout`） | 無害（明示 unlock） |
 | plugin `sys.rs` | listener のロック | (b) | あり | - | 無害（fork した子も listener を持つので、ロック保持と listener 生存の対応が崩れない設計。`sys.rs` 1592 行付近の doc） |
 | core `oci_runtime/image_rootfs.rs` の `#[cfg(test)]`（`oci7_lock_held_by_other_is_reported_as_alive_not_deleted`） | 素の `File`（試験の保持者） | (a)（#4541 で `File::unlock`） | あり（core の lib 試験バイナリの他の試験が `sys::fork_single_threaded*`・`Command::spawn` を行う） | 待たない再取得（`kept_alive` に倒れる） | 修正済み（#4541。試験の保持者を明示 unlock。製品の誤判定ではなかった） |
+| plugin-cri `instance_lock.rs` の `#[cfg(test)]`（`cri2_repair5_4516_instance_lock_drop_releases_despite_duplicate_fd` の陽性対照） | 素の `File` とその複製（試験の保持者） | (a)（#5939 で `File::unlock`） | あり（plugin-cri の lib 試験バイナリの他の試験が `Command::spawn` を行う） | 待たない再取得（`Timeout` に倒れる） | 修正済み（#5939。対照の複製を明示 unlock。製品の誤判定ではなかった） |
 
 ## 複製の一致の照合（#4532 の判断・#4566）
 

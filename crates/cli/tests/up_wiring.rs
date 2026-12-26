@@ -1224,6 +1224,60 @@ fn stack8_sec1_oci7_5915_up_keeps_a_bundle_used_by_another_container() {
     assert!(d.state.join("shop.app").exists());
 }
 
+/// STACK-8・SEC-1・OCI-7・#5949: 別のプロセスが bundle の所有ロックを持つ間（手の `create` が記録を作る間など）、`up` は
+/// `config.json` と `env/` を書き換えず、`rootfs/` も展開しない。ロックが空けば同じ bundle で通る。
+///
+/// 終了コードだけでは判定しない。書き換えた後に子の `create` が同じロックで断られても 5 になるため。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_sec1_oci7_5949_up_does_not_write_into_a_locked_bundle() {
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    let d = Dirs::new("up-locked");
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\n"
+    ));
+    FileStateStore::open(StateRoot::from_override(d.state.clone()).expect("root")).expect("store");
+    let bundle = d.state.join(".stack/bundles/shop.web");
+    let files = ["config.json", "env/mine.env"];
+    for f in files {
+        let f = bundle.join(f);
+        std::fs::create_dir_all(f.parent().expect("parent")).expect("bundle");
+        std::fs::write(f, "user data").expect("file");
+    }
+    d.seal_stack_dir();
+    let holder = std::fs::File::open(&bundle).expect("bundle");
+    holder.try_lock().expect("lock");
+
+    let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    for f in files {
+        assert_eq!(
+            std::fs::read(bundle.join(f)).ok().as_deref(),
+            Some(&b"user data"[..]),
+            "{f}: {stderr}"
+        );
+    }
+    assert!(!bundle.join("rootfs").exists(), "{stderr}");
+    assert!(!d.state.join("shop.web").exists(), "{stderr}");
+    assert_eq!((code, stdout.as_str()), (5, ""), "{stderr}");
+    assert_eq!(
+        stderr.lines().last(),
+        Some(
+            code_line(
+                "FAILED_PRECONDITION",
+                "failed to launch a service: web (failed to prepare the service bundle)"
+            )
+            .trim_end()
+        )
+    );
+
+    drop(holder);
+    up_shop(&d, &toml);
+    assert!(d.state.join("shop.web").exists());
+    assert!(bundle.join("rootfs").exists());
+    assert!(!bundle.join("env").exists());
+}
+
 /// STACK-8・#5911: 起動済みのプロジェクトへの 2 回目の `up` は、記録があるので `ALREADY_EXISTS`（4）で断る。
 /// 使用中の `rootfs/` を残りと取り違えず、触れない。
 #[cfg(target_os = "linux")]

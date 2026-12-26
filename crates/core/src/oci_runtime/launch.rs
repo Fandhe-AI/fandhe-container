@@ -500,10 +500,45 @@ impl BundleLock {
     }
 }
 
-/// 再 launch が bundle の所有ロックを待つ上限（再 launch の失敗は再試行されない。SUP-3・REPAIR-5）。
-const RELAUNCH_LOCK_WAIT: Duration = Duration::from_secs(1);
-/// 再 launch が所有ロックを取り直す間隔。
-const RELAUNCH_LOCK_POLL: Duration = Duration::from_millis(50);
+/// 再 launch と `up` の bundle の書き込みが所有ロックを待つ上限（どちらの失敗も再試行されない。SUP-3・REPAIR-5）。
+const BUNDLE_LOCK_WAIT: Duration = Duration::from_secs(1);
+/// 所有ロックを取り直す間隔。
+const BUNDLE_LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// `acquire` を、ほかの保持者が居る間（`FailedPrecondition`）だけ `limit` まで取り直す。1 回は必ず試す。
+fn acquire_waiting(
+    limit: Duration,
+    mut acquire: impl FnMut() -> Result<BundleLock, TraitError>,
+) -> Result<BundleLock, TraitError> {
+    let started = std::time::Instant::now();
+    loop {
+        match acquire() {
+            Err(e) if e.code() == ErrorCode::FailedPrecondition && started.elapsed() < limit => {
+                std::thread::sleep(BUNDLE_LOCK_POLL);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// bundle の中身を書き換える間持つ所有ロック（[`lock_bundle_for_write`]）。drop で外れる。
+#[derive(Debug)]
+#[must_use = "the bundle is unlocked when this is dropped"]
+pub struct BundleWriteLock {
+    _bundle: BundleLock,
+}
+
+/// create を呼ぶ前に bundle を用意する側（cli の `up`）が、書き換えの間持つ所有ロックを取る（SEC-1・STACK-8・#5949）。
+///
+/// - 効果: 保持している間、同じ bundle を指す create は状態の記録を作れず、start・delete も進まない
+/// - 前提: 自分の create を呼ぶ前に drop する（持ったままだと、その create が断られる）
+/// - 待ち: ほかの保持者が短ければやり過ごすため、1 秒（`BUNDLE_LOCK_WAIT`）まで
+/// - エラー: 待っても取れなければ `FailedPrecondition`。`bundle` が絶対パスでない・symlink を経由するなら `InvalidArgument`。
+///   Linux 以外は `Unimplemented`
+pub fn lock_bundle_for_write(bundle: &Path) -> Result<BundleWriteLock, TraitError> {
+    acquire_waiting(BUNDLE_LOCK_WAIT, || BundleLock::acquire(bundle))
+        .map(|lock| BundleWriteLock { _bundle: lock })
+}
 
 /// 再 launch の間持つ bundle の所有ロック（[`LaunchSpec::lock_for_relaunch`]）。drop で外れる。
 #[derive(Debug)]
@@ -629,26 +664,19 @@ impl LaunchSpec {
     ///
     /// - 前提: supervisor の再 launch が launch の前に呼び、launch と失敗時の後始末から戻るまで戻り値を保持する
     /// - 対象: overlay の仕様だけ。並んだ組み立てが upper を共有するのを防ぐ。ほかの仕様では何も取らない
-    /// - 待ち: ほかの保持者（create・delete・tmpfiles の走査）が短ければやり過ごすため、`wait` と 1 秒（`RELAUNCH_LOCK_WAIT`）の短い方まで
+    /// - 待ち: ほかの保持者（create・delete・tmpfiles の走査）が短ければやり過ごすため、`wait` と 1 秒（`BUNDLE_LOCK_WAIT`）の短い方まで
     /// - エラー: 待っても取れなければ、副原因 [`ErrorDetail::BundleLockBusy`] を付けた `FailedPrecondition`（launch しない。fail-closed）
     pub fn lock_for_relaunch(&self, wait: Duration) -> Result<RelaunchLock, TraitError> {
         let Some(pins) = self.rootfs_overlay() else {
             return Ok(RelaunchLock { _bundle: None });
         };
-        let started = std::time::Instant::now();
-        let limit = wait.min(RELAUNCH_LOCK_WAIT);
-        loop {
-            match pins.lock_bundle() {
-                Ok(l) => return Ok(RelaunchLock { _bundle: Some(l) }),
-                // `lock_bundle` の `FailedPrecondition` は、ほかの保持者が居るときだけ返る。
-                Err(e) if e.code() == ErrorCode::FailedPrecondition => {
-                    if started.elapsed() >= limit {
-                        return Err(e.with_detail(ErrorDetail::BundleLockBusy));
-                    }
-                    std::thread::sleep(RELAUNCH_LOCK_POLL);
-                }
-                Err(e) => return Err(e),
+        match acquire_waiting(wait.min(BUNDLE_LOCK_WAIT), || pins.lock_bundle()) {
+            Ok(l) => Ok(RelaunchLock { _bundle: Some(l) }),
+            // `lock_bundle` の `FailedPrecondition` は、ほかの保持者が居るときだけ返る。
+            Err(e) if e.code() == ErrorCode::FailedPrecondition => {
+                Err(e.with_detail(ErrorDetail::BundleLockBusy))
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -1784,6 +1812,58 @@ mod tests {
             Err(std::fs::TryLockError::WouldBlock)
         ));
         drop(dup);
+    }
+
+    /// SEC-1・REPAIR-5・#5949: 所有ロックは、ほかの保持者が放せば取れ、上限を過ぎれば `FailedPrecondition`。ほかの
+    /// 失敗は取り直さない。`lock_bundle_for_write` の保持中は create と同じ取り方が断られ、drop で取れる。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec1_repair5_5949_bundle_lock_is_waited_for_and_released() {
+        let scratch = crate::scratch_root::ScratchDir::new(
+            "fandhe-bundle-lock-write",
+            std::time::Duration::from_secs(10),
+        );
+        let dir = scratch.path().join("bundle");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let busy = |bundle: &Path| BundleLock::acquire_resolved(bundle).map_err(|e| e.code());
+
+        let held = lock_bundle_for_write(&dir).expect("write lock");
+        assert_eq!(busy(&dir).expect_err("held"), ErrorCode::FailedPrecondition);
+        drop(held);
+        drop(busy(&dir).expect("released"));
+
+        let blocker = BundleLock::acquire(&dir).expect("blocker");
+        let mut blocker = Some(blocker);
+        let mut calls = 0;
+        // 3 回目の前に保持者が放す。上限は、遅い環境でも届かない長さ。
+        let lock = acquire_waiting(Duration::from_secs(600), || {
+            calls += 1;
+            if calls == 3 {
+                blocker = None;
+            }
+            BundleLock::acquire(&dir)
+        });
+        assert!(lock.is_ok());
+        assert_eq!(calls, 3);
+
+        let tries = |limit, path: &Path| {
+            let mut calls = 0;
+            let code = acquire_waiting(limit, || {
+                calls += 1;
+                BundleLock::acquire(path)
+            })
+            .expect_err("refused")
+            .code();
+            (code, calls)
+        };
+        assert_eq!(
+            tries(Duration::ZERO, &dir),
+            (ErrorCode::FailedPrecondition, 1)
+        );
+        assert_eq!(
+            tries(Duration::from_secs(600), Path::new("relative")),
+            (ErrorCode::InvalidArgument, 1)
+        );
     }
 
     /// REPAIR-5: 上限は 0 と `START_TIMEOUT_MAX` 超過を拒否し、境界値は受理する。

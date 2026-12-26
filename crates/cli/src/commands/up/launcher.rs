@@ -1,9 +1,10 @@
 //! `up` の本番 `ServiceLauncher`: bundle を用意して CLI 自身の `create --unpack` → `start` を子プロセスで呼ぶ
 //! （STACK-8・SUP-1・SEC-1・REPAIR-5・TASK-155・TASK-157）。
 //!
-//! stack の `up()` が依存順に 1 サービスずつ [`ProductionServiceLauncher::launch`] を呼ぶ。サービスごとに (1) `bundle::write_bundle`
-//! で `config.json` と `env/` を置く、(2) stack の `create_argv` で `create` の argv を組む、(3) CLI 自身（`current_exe()`）
-//! を子プロセスで起動して `create` を期限つきで待つ、(4) 成功したら台帳へ記録してから `start_argv` で `start` を
+//! stack の `up()` が依存順に 1 サービスずつ [`ProductionServiceLauncher::launch`] を呼ぶ。サービスごとに (1) bundle の
+//! 所有ロックの下で共有の検査をやり直し、`bundle::write_bundle` で `config.json` と `env/` を置く、(2) stack の
+//! `create_argv` で `create` の argv を組む、(3) CLI 自身（`current_exe()`）を子プロセスで起動して `create` を
+//! 期限つきで待つ、(4) 成功したら台帳へ記録してから `start_argv` で `start` を
 //! 期限つきで待つ。状態ストアの作成・supervisor の起動は子の `create` / `start` が既存の経路で行うため、
 //! `up` は同じ前提・同じ検査（rootless のみ・rootful は `UNIMPLEMENTED` 等）をそのまま継承する。
 //!
@@ -13,16 +14,17 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fandhe_container_core::traits::ErrorCode;
+use fandhe_container_core::traits::{ErrorCode, StateStore};
 use fandhe_container_stack::cli::up::{
     CreateArgvContext, LaunchError, LaunchRequest, LaunchedService, ServiceLauncher, create_argv,
     start_argv,
 };
 
 use super::super::image_unpack::UNPACK_DEADLINE;
-use super::bundle::{EnvDirGuard, bounded_io, write_bundle};
+use super::bundle::{EnvDirGuard, bounded_io, check_not_shared, lock_bundle, write_bundle};
 use super::error_code_for_exit;
 use super::inline_env::{argv_spec, write_inline_env};
 use super::observe::SharedLedger;
@@ -47,6 +49,8 @@ pub(super) struct ProductionServiceLauncher {
     image_root: PathBuf,
     /// 開いた状態ストアの正規パス（bundle の置き場の根）。
     state_root: PathBuf,
+    /// `state_root` の状態ストア。書く直前に、bundle がほかのコンテナに使われていないかを確かめる。
+    store: Arc<dyn StateStore>,
     prepared: BTreeMap<String, Prepared>,
     ledger: SharedLedger,
     create_deadline: Duration,
@@ -60,6 +64,7 @@ pub(super) struct LauncherConfig {
     pub(super) pasta_args: Vec<OsString>,
     pub(super) image_root: PathBuf,
     pub(super) state_root: PathBuf,
+    pub(super) store: Arc<dyn StateStore>,
     pub(super) prepared: BTreeMap<String, Prepared>,
     pub(super) ledger: SharedLedger,
     pub(super) create_deadline: Duration,
@@ -85,6 +90,7 @@ impl ProductionServiceLauncher {
             pasta_args: c.pasta_args,
             image_root: c.image_root,
             state_root: c.state_root,
+            store: c.store,
             prepared: c.prepared,
             ledger: c.ledger,
             create_deadline: c.create_deadline,
@@ -250,7 +256,13 @@ impl ServiceLauncher for ProductionServiceLauncher {
         // bundle と生成 env ファイルの書き込み・fsync は応答しない状態ルートで無期限に止まりうるため、期限つきの作業
         // スレッドで行う（REPAIR-5）。期限切れの作業は止められないので、その間はプロジェクトのロックを手放さない。
         let (root, prepared) = (self.state_root.clone(), p.clone());
+        let store = Arc::clone(&self.store);
+        let target = [(service.to_owned(), p.id.as_str().to_owned())];
         let (paths, env_guard) = bounded_io(BUNDLE_WRITE_TIMEOUT, move || {
+            // `up` の最初の検査の後にできた記録を、記録を作れないようにしてから見つける。ロックはこの作業の終わりに
+            // 外れ、子の create が取り直す。ガードは検査の後に作る（先に作ると、断るときに相手の env/ を消す。SEC-1）。
+            let _bundle_lock = lock_bundle(&root, prepared.id.as_str())?;
+            check_not_shared(&*store, &root, &target)?;
             // 書く前にガードを持ち、書き込みの失敗と create の終了（成功・失敗・期限切れ）のどれでも env/ を消す（SEC-1）。
             let env_guard = EnvDirGuard::new(&root, prepared.id.as_str());
             let paths = write_bundle(&root, &prepared)?;
@@ -293,6 +305,11 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+    use fandhe_container_core::traits::{
+        ContainerId, ContainerStatus, CreateStateRequest, DeleteStateRequest, DeleteStateResponse,
+        GetStateRequest, ListStateRequest, StateList, StateRecord, TraitError, UpdateStateRequest,
+    };
     use fandhe_container_stack::cli::up::{
         NetworkProvisionError, NetworkProvisioner, NetworkRequest, ProjectName, ProvisionOutcome,
         ProvisionedNetwork, ServiceContainerId, UpClock, UpPolicy, UpProject, up,
@@ -414,9 +431,37 @@ image = "example/db:1"
         customize: fn(&mut Prepared),
     ) -> Outcome {
         let s = Scratch::new("drive");
-        let state_root = s.0.join("state");
-        std::fs::create_dir(&state_root).expect("state");
-        let (script, log) = fake_cli(&s, behavior);
+        let (state_root, store) = open_store(&s);
+        drive_in(
+            &s,
+            state_root,
+            store,
+            behavior,
+            create_deadline,
+            pasta,
+            customize,
+        )
+    }
+
+    /// `s` の下に状態ルートを作り、その正規パスと状態ストアを返す。
+    fn open_store(s: &Scratch) -> (PathBuf, Arc<FileStateStore>) {
+        let root = StateRoot::from_override(s.0.join("state")).expect("root");
+        let store = FileStateStore::open(root).expect("store");
+        let root = store.host_state_root().expect("host root").to_path_buf();
+        (root, Arc::new(store))
+    }
+
+    /// [`drive_with`] を、呼び出し側が用意した状態ルートで行う（`s` は呼び出し側が消す）。
+    fn drive_in(
+        s: &Scratch,
+        state_root: PathBuf,
+        store: Arc<dyn StateStore>,
+        behavior: &str,
+        create_deadline: Duration,
+        pasta: bool,
+        customize: fn(&mut Prepared),
+    ) -> Outcome {
+        let (script, log) = fake_cli(s, behavior);
         let project = ProjectName::new("shop").expect("project");
         let ledger: SharedLedger = Rc::new(RefCell::new(Ledger::default()));
         let mut prepared = BTreeMap::new();
@@ -435,6 +480,7 @@ image = "example/db:1"
             },
             image_root: PathBuf::from("/imgroot"),
             state_root: state_root.clone(),
+            store,
             prepared,
             ledger: ledger.clone(),
             create_deadline,
@@ -464,18 +510,16 @@ image = "example/db:1"
             .lines()
             .map(str::to_owned)
             .collect();
-        // state_root は Scratch の Drop で消えるため、確認に要る名前だけ返す。
+        // state_root は、drive_with では Scratch の Drop で消えるため、確認に要る名前だけ返す。
         let env_left = std::fs::read_dir(state_root.join(".stack/bundles"))
             .expect("bundles")
             .map(|e| e.expect("entry").path().join("env"))
             .filter(|p| p.symlink_metadata().is_ok())
             .collect();
-        let keep = state_root.clone();
-        drop(s);
         Outcome {
             result,
             calls,
-            state_root: keep,
+            state_root,
             env_left,
         }
     }
@@ -584,6 +628,96 @@ image = "example/db:1"
             assert_eq!(seen(&o), ["env: shop.db/env/0.env"], "{end}");
             assert_eq!(o.env_left, Vec::<PathBuf>::new(), "{end}");
         }
+    }
+
+    /// 一覧のたびに、`bundle` の所有ロックが取られているかを控える偽のストア（記録は 0 件）。ほかの操作は使わない。
+    struct LockProbe {
+        bundle: PathBuf,
+        locked: std::sync::Mutex<Vec<bool>>,
+    }
+    impl StateStore for LockProbe {
+        fn create(&self, _: &CreateStateRequest) -> Result<StateRecord, TraitError> {
+            unreachable!("create")
+        }
+        fn update(&self, _: &UpdateStateRequest) -> Result<StateRecord, TraitError> {
+            unreachable!("update")
+        }
+        fn get(&self, _: &GetStateRequest) -> Result<StateRecord, TraitError> {
+            unreachable!("get")
+        }
+        fn list(&self, _: &ListStateRequest) -> Result<StateList, TraitError> {
+            let dir = std::fs::File::open(&self.bundle).expect("bundle");
+            let busy = matches!(dir.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+            self.locked.lock().expect("probe").push(busy);
+            Ok(StateList::new(Vec::new(), None))
+        }
+        fn delete(&self, _: &DeleteStateRequest) -> Result<DeleteStateResponse, TraitError> {
+            unreachable!("delete")
+        }
+    }
+
+    /// STACK-8・SEC-1・OCI-7・#5949: `up` の最初の検査の後に別の ID の記録ができていれば、launcher は書く前に
+    /// `ALREADY_EXISTS`（4）で止まる。所有ロックを取れなければ `FAILED_PRECONDITION`（5）。どちらも `create` を呼ばず、
+    /// `config.json`・`env/`・`rootfs/` に触れない。記録が消えロックも空けば、同じ bundle へ書いて進む。検査はロックの保持中に行う。
+    ///
+    /// launcher を直接動かすので、最初の検査（`run_up` の中）は通っていない。
+    #[test]
+    fn stack8_sec1_oci7_5949_launcher_rechecks_the_bundle_under_its_lock() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let s = Scratch::new("recheck");
+        let (state_root, store) = open_store(&s);
+        let bundle = state_root.join(".stack/bundles/shop.db");
+        let files = ["config.json", "env/mine.env", "rootfs/kept"];
+        for f in files {
+            let f = bundle.join(f);
+            // 状態ルートの配下は 0700 でないと、一覧が失敗して「確かめられない」側の 4 になる。
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(f.parent().expect("parent"))
+                .expect("bundle");
+            std::fs::write(f, "user data").expect("file");
+        }
+        let drive_on = |store: Arc<dyn StateStore>| {
+            let (root, limit) = (state_root.clone(), Duration::from_secs(20));
+            drive_in(&s, root, store, "", limit, false, |_| {})
+        };
+        let drive = || drive_on(store.clone());
+        let refused = |exit: u8| {
+            let o = drive();
+            assert_eq!(o.result, Err(("SERVICE_LAUNCH_FAILED".to_owned(), exit)));
+            assert_eq!(o.calls, Vec::<String>::new(), "{exit}");
+            for f in files {
+                let body = std::fs::read(bundle.join(f)).expect(f);
+                assert_eq!(body, b"user data", "{exit}: {f}");
+            }
+        };
+
+        let status = ContainerStatus::created(ContainerId::new("other").expect("id"), None);
+        let req = CreateStateRequest::new(status, bundle.clone()).expect("request");
+        store.create(&req).expect("record");
+        refused(4);
+        std::fs::remove_dir_all(state_root.join("other")).expect("remove the record");
+
+        let holder = std::fs::File::open(&bundle).expect("bundle");
+        holder.try_lock().expect("lock");
+        refused(5);
+        drop(holder);
+
+        assert_eq!(drive().result, Ok(vec!["db".to_owned(), "web".to_owned()]));
+        assert!(!bundle.join("env").exists());
+        assert_ne!(
+            std::fs::read(bundle.join("config.json")).expect("config"),
+            b"user data"
+        );
+
+        let probe = Arc::new(LockProbe {
+            bundle,
+            locked: std::sync::Mutex::default(),
+        });
+        assert!(drive_on(probe.clone()).result.is_ok());
+        // `rootfs/` がある shop.db だけが、ロックの保持中に 1 回検査される。
+        assert_eq!(*probe.locked.lock().expect("probe"), [true]);
     }
 
     /// STACK-8・SEC-1・ERR-1: `env/` を消せないとき、`up` は成功のまま警告を 1 行ずつ出す。Drop の経路も同じ行を出す。

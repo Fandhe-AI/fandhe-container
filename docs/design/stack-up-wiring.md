@@ -26,7 +26,11 @@ STACK-8・STACK-2・STACK-10・SEC-1・TASK-155・#4638（判断の出典は #46
   - 理由: 進むと `config.json` と `env/` を作り直し、別の ID のコンテナの中身を失わせる。created のままなら、次の `start` は書き直された `config.json` で起動する。
   - 前提: 使われていないと確かめられないとき（一覧の失敗・ページ数の上限・相手の bundle を stat できない）も 4 で断る。同じ条件で core も `rootfs/` を回収せず `create` は必ず失敗するので、断って新しく困る構成は無い。相手の bundle がもう無ければ別物とみなす。期限切れは `TIMEOUT`（7）。
   - 直し方: 文言に出る ID を `delete` で消すか、別の bundle で作り直す。
-  - 残り（#5949）: `rootfs/` が無い bundle は、別の ID の記録が指していても作り直す（いま成功する構成なので変えない）。検査の後、bundle を書くまでの間に手の `create` が記録を作ると防げない。
+  - 書く直前の再検査（#5949）: 最初の検査の後にできた記録を見つけるため、サービスごとに、bundle のディレクトリの用意 → bundle の所有ロック（core の create・start・delete と同じ flock。1 秒まで待つ）→ そのサービスだけ同じ規則で検査 → `config.json` と `env/` の書き込み → ロックを放す → 子の `create` の順に進む。ロックの間は、手の `create` が同じ bundle の記録を作れない。
+    - 使われている・確かめられないときは `ALREADY_EXISTS`（4）、ロックを取れないときは `FAILED_PRECONDITION`（5）。どちらもその bundle には書かない。先のサービスは作られた後なので、`down` で片付ける。
+    - 文言は `failed to prepare the service bundle` で、相手の ID は出ない。`down` の後にもう一度 `up` すると、4 のときは最初の検査が ID を出す。
+  - 残り（#5949）: `rootfs/` が無い bundle は、別の ID の記録が指していても作り直す（いま成功する構成なので変えない）。
+  - 残り: ロックを放してから子の `create` が記録を作るまでの間に、手の `create` が先に記録を作ることはありうる。このときも書き換えで失うものは無いが、手の `create` は `up` が書いた `config.json` を使う（次の項目と同じ形）。
   - 残り（手の `create --unpack` の側）: 展開の後の再検証は root の経路の一致しか見ないので、`up` が書いた `config.json` のまま別の ID の記録ができうる。直すなら core の側。
 - 途中で終わった `create` の残り: 下の「中断と回収」。
 
@@ -64,7 +68,7 @@ bridge・veth の回収待ちの記録（請求書。NET-1・[network-reclaim-pe
 
 ## 検査の順序（副作用の前に拒否）
 
-引数 → TOML（4 MiB 上限）→ プロジェクト名（`--project-name` > `[project].name` > ディレクトリ名。正規化しない）→ プロファイル → 依存閉包 → pasta 整合 → ストアを開く → 各サービスの事前検査（`create_argv` 空実行・`env_files`・イメージ解決・config 合成・User）→ 起動順とネットワークの計画（`check_up`。循環・`completed`・未定義や使えないネットワーク）→ `ports` → named volume のマウント先 → プロジェクトの lock → 共有の検査（上の「bundle」）→ ボリュームの作成と attach → `up()`。
+引数 → TOML（4 MiB 上限）→ プロジェクト名（`--project-name` > `[project].name` > ディレクトリ名。正規化しない）→ プロファイル → 依存閉包 → pasta 整合 → ストアを開く → 各サービスの事前検査（`create_argv` 空実行・`env_files`・イメージ解決・config 合成・User）→ 起動順とネットワークの計画（`check_up`。循環・`completed`・未定義や使えないネットワーク）→ `ports` → named volume のマウント先 → プロジェクトの lock → 共有の検査（上の「bundle」）→ ボリュームの作成と attach → `up()`（サービスごとに、書く直前の再検査）。
 
 `env_files` は project_dir 起点で `RESOLVE_IN_ROOT | NO_SYMLINKS`（oci `read_rootfs_file_if`）で読み、bundle の `env/` に複製して子へ渡す（TOCTOU を閉じる）。所有者が実効 uid か root で、group・other が書けないものだけを受ける（`create --env-file` と同じ判定。#4639）。絶対パスと、`..` でプロジェクトの外へ出る指定は、読む前に拒否する。`openat2` が使えないカーネルは `FAILED_PRECONDITION`。新しい `unsafe` は無い。
 

@@ -409,14 +409,20 @@ impl ProtectedFsRoot {
     #[cfg(target_os = "linux")]
     ///
     /// `scan_root` があれば呼び出しのたびに走査し直す。走査できない・項目数が多すぎる場合は「持つ」とみなす（fail-closed）。
-    /// `own_rootfs` は [`state_tree_has_outside_links`] へそのまま渡す。
-    pub(crate) fn has_hard_linked_files(&self, own_rootfs: Option<OwnRootfs<'_>>) -> bool {
+    /// `own_rootfs`・`rescan_until` は [`state_tree_has_outside_links`] へそのまま渡す。
+    pub(crate) fn has_hard_linked_files(
+        &self,
+        own_rootfs: Option<OwnRootfs<'_>>,
+        rescan_until: std::time::Instant,
+    ) -> bool {
         match &self.scan_root {
             Some(root) => state_tree_has_outside_links(
                 std::path::Path::new(root),
                 &self.scan_prune,
                 own_rootfs,
                 STATE_SCAN_MAX_ENTRIES,
+                rescan_until,
+                &mut |_, _| {},
             )
             .unwrap_or(true),
             None => self.has_hard_linked_files,
@@ -438,14 +444,27 @@ impl ProtectedFsRoot {
 
 /// 状態ルート配下の走査で見る項目数の上限（全 bundle の合算。超過は `None`）。
 ///
-/// 走査は `mount_binds` の 1 回につき保護対象ごとに 1 回で、起動の期限（`StartTimeouts::DEFAULT_LAUNCH`）の中に
-/// 収める必要があるため、rootfs 側の上限（`check_no_external_hardlinks`）より小さくする。
+/// 走査は `mount_binds` の 1 回につき保護対象ごとに最大 3 回で（[`STATE_RESCAN_WINDOW`]）、起動の期限
+/// （`StartTimeouts::DEFAULT_LAUNCH`）の中に収める必要があるため、rootfs 側の上限（`check_no_external_hardlinks`）より
+/// 小さくする。
 #[cfg(target_os = "linux")]
 const STATE_SCAN_MAX_ENTRIES: usize = 1_000_000;
 
 /// 状態ルート配下の走査で降りる深さの上限（超過は `None`）。1 段ごとに fd を 2 つ使う。
 #[cfg(target_os = "linux")]
 const STATE_SCAN_MAX_DEPTH: usize = 256;
+
+/// 疑わしいファイルが残ったときに走査をやり直す回数の上限（#5952）。
+///
+/// 回数を増やすほど、名前を移して 1 回でも見えなくする競合を試せる回数も増える。
+#[cfg(target_os = "linux")]
+const STATE_SCAN_MAX_RESCANS: usize = 2;
+
+/// やり直しを始めてよい期間（`mount_binds` の 1 回の始まりから。保護対象の全部で 1 つ。#5952）。
+///
+/// 始めた走査は切らないので、最後のやり直しの分を足しても起動の期限（`StartTimeouts::DEFAULT_LAUNCH`）に余る長さにする。
+#[cfg(target_os = "linux")]
+pub(crate) const STATE_RESCAN_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 起動中のコンテナ自身の rootfs（固定した fd から取ったホスト側パスと `(st_dev, st_ino)`）。
 #[cfg(target_os = "linux")]
@@ -468,33 +487,51 @@ struct LinkNames {
     /// 数えた名前（親ディレクトリの実体・名前）のハッシュ。衝突は数え足りない側（拒否）に倒れる。
     names: std::collections::HashSet<u64>,
     hasher: std::hash::RandomState,
+    /// 名前の数によらず、この回では決められない実体。
+    unsettled: std::collections::HashSet<FileId>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinkNames {
-    /// 名前を 1 つ数える。同じ名前は 2 回数えない。リンク数が前に見た値と違えば `None`（走査の最中に変わった）。
-    fn add(&mut self, id: FileId, nlink: u64, dir: FileId, name: &std::ffi::OsStr) -> Option<()> {
+    /// 名前を 1 つ数える。同じ名前は 2 回数えない。リンク数が前に見た値と違えば決められない（走査の最中に変わった）。
+    fn add(&mut self, id: FileId, nlink: u64, dir: FileId, name: &std::ffi::OsStr) {
         use std::hash::BuildHasher as _;
         let slot = self.files.entry(id).or_insert((nlink, 0));
         if slot.0 != nlink {
-            return None;
+            self.unsettled.insert(id);
         }
         slot.1 += u64::from(self.names.insert(self.hasher.hash_one((dir, name))));
-        Some(())
     }
 
-    /// 見つけた名前の数がリンク数と一致しないファイルがあるか。
-    fn any_missing(&self) -> bool {
-        self.files.values().any(|(nlink, found)| nlink != found)
+    /// 疑わしい実体（見つけた名前の数がリンク数と一致しないか、この回では決められない）。
+    fn into_suspects(self) -> std::collections::HashSet<FileId> {
+        let missing = self.files.into_iter().filter(|(_, (n, found))| n != found);
+        let mut suspects = self.unsettled;
+        suspects.extend(missing.map(|(id, _)| id));
+        suspects
     }
+}
+
+/// 走査の途中の、ほかのプロセスの書き込みが割り込める所（試験が差し込む関数へ渡す）。
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScanStep {
+    /// 一覧で名前を得た後、stat の前。
+    Listed,
+    /// stat で名前が無かった後、確かめ直す前。
+    Vanished,
+    /// ディレクトリと分かった後、開く前。
+    OpenDir,
 }
 
 /// 状態ルート配下の通常ファイルが、走査で見つからない名前（ハードリンクの別名）を持つかを調べる（SEC-1）。
 ///
-/// - 判定: 実体ごとに見つけた名前の数が `st_nlink` と一致しなければ `Some(true)`。見つけた名前は保護対象の配下に
+/// - 判定: 実体ごとに見つけた名前の数が `st_nlink` と一致しなければ疑わしい。見つけた名前は保護対象の配下に
 ///   あり、元がそこと重ならないことは呼び出し側が別に照合する
-/// - `None`（呼び出し側は「持つ」とみなす）: 読めない・件数か深さの上限を超えた・途中でリンク数が変わった・ファイルへの bind
-/// - 降りない場所: `prune`（別 FS のマウント）と、パスと実体の両方が一致した `own_rootfs`（`proc` などは読めない。STACK-8）
+/// - やり直し（#5952）: 動いているコンテナの普通の書き込みでも一時的に疑わしく見えるので、走査し直して、どの回でも
+///   疑わしかった実体だけを残す。残れば `Some(true)`。外に別名がある状態ファイルは毎回疑わしいので必ず残る。
+///   `rescan_until` を過ぎたらやり直さない（1 回目は切らない）
+/// - `None`（呼び出し側は「持つ」とみなす）: 読めない・件数か深さの上限を超えた・回の間で走査根が替わった
 /// - 残余: `docs/api/bind-mounts.md`「制約と未対応」
 #[cfg(target_os = "linux")]
 fn state_tree_has_outside_links(
@@ -502,37 +539,78 @@ fn state_tree_has_outside_links(
     prune: &[String],
     own_rootfs: Option<OwnRootfs<'_>>,
     max_entries: usize,
+    rescan_until: std::time::Instant,
+    hook: &mut dyn FnMut(ScanStep, &std::ffi::OsStr),
 ) -> Option<bool> {
+    let (root_id, mut suspects) = scan_link_suspects(root, prune, own_rootfs, max_entries, hook)?;
+    for _ in 0..STATE_SCAN_MAX_RESCANS {
+        if suspects.is_empty() || std::time::Instant::now() >= rescan_until {
+            break;
+        }
+        let (id, again) = scan_link_suspects(root, prune, own_rootfs, max_entries, hook)?;
+        if id != root_id {
+            return None;
+        }
+        suspects.retain(|suspect| again.contains(suspect));
+    }
+    Some(!suspects.is_empty())
+}
+
+/// [`state_tree_has_outside_links`] の 1 回分。走査根の実体と、疑わしい実体の集合を返す。
+///
+/// - 降りない場所: `prune`（別 FS のマウント）と、パスと実体の両方が一致した `own_rootfs`（`proc` などは読めない。STACK-8）
+/// - 走査の最中に消えた名前は数えずに続ける。消えたと見なすのは、固定した親の fd からの `openat` が `ENOENT` のときだけ
+///   （`/proc` を覆われたときの `ENOENT` と取り違えない）
+#[cfg(target_os = "linux")]
+fn scan_link_suspects(
+    root: &std::path::Path,
+    prune: &[String],
+    own_rootfs: Option<OwnRootfs<'_>>,
+    max_entries: usize,
+    hook: &mut dyn FnMut(ScanStep, &std::ffi::OsStr),
+) -> Option<(FileId, std::collections::HashSet<FileId>)> {
+    use crate::sys::{self, SysError};
     use std::ffi::{CString, OsStr};
     use std::fs::File;
+    use std::io::ErrorKind::NotFound;
     use std::os::fd::{AsFd as _, AsRawFd as _};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{DirEntryExt as _, MetadataExt as _};
     use std::path::Path;
     // symlink は辿らない。動いているコンテナが自分の rootfs のディレクトリを symlink へ差し替えると、状態ルートの外の
-    // 別名を中の名前として数えてしまう。
+    // 別名を中の名前として数えてしまう。`Some(None)` は、名前がもう無い。
     let open = |parent: Option<&File>, name: &OsStr| {
         let name = CString::new(name.as_bytes()).ok()?;
-        let dir = crate::sys::open_dir_path_nofollow(parent.map(|p| p.as_fd()), &name).ok()?;
-        let dir = File::from(dir);
+        let dir = match sys::open_dir_path_nofollow(parent.map(|p| p.as_fd()), &name) {
+            Ok(dir) => File::from(dir),
+            Err(SysError::Os(sys::ENOENT)) => return Some(None),
+            Err(_) => return None,
+        };
         let meta = dir.metadata().ok()?;
         let entries = std::fs::read_dir(format!("/proc/thread-self/fd/{}", dir.as_raw_fd()));
-        Some((dir, (meta.dev(), meta.ino()), entries.ok()?))
+        Some(Some((dir, (meta.dev(), meta.ino()), entries.ok()?)))
     };
     // ホストのパスは、飛ばす場所の祖先である間だけ持つ（中身の深さに比例してメモリを使わない）。
     let leads_to_skipped = |path: &std::path::PathBuf| {
         prune.iter().any(|p| Path::new(p).starts_with(path))
             || own_rootfs.is_some_and(|r| r.path.starts_with(path))
     };
-    let mut stack = vec![(open(None, root.as_os_str())?, Some(root.to_path_buf()))];
+    let top = open(None, root.as_os_str())??;
+    let root_id = top.1;
+    let mut stack = vec![(top, Some(root.to_path_buf()))];
     let mut links = LinkNames::default();
     let mut seen = 0usize;
     loop {
         let depth = stack.len();
         let Some(((dir, dir_id, entries), path)) = stack.last_mut() else {
-            return Some(links.any_missing());
+            return Some((root_id, links.into_suspects()));
         };
-        let Some(entry) = entries.next() else {
+        let entry = match entries.next() {
+            // 読んでいる途中で消されたディレクトリの `ENOENT` は、読み終わりと同じ（libc が先に読み終わりへ畳むこともある）。
+            Some(Err(e)) if e.kind() == NotFound => None,
+            entry => entry,
+        };
+        let Some(entry) = entry else {
             stack.pop();
             continue;
         };
@@ -541,10 +619,27 @@ fn state_tree_has_outside_links(
         if seen > max_entries {
             return None;
         }
-        // 項目は固定した fd からの 1 要素として見る（`fstatat(AT_SYMLINK_NOFOLLOW)` と同じ）。
-        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
-        let id = (meta.dev(), meta.ino());
         let name = entry.file_name();
+        hook(ScanStep::Listed, &name);
+        // 項目は固定した fd からの 1 要素として見る（`fstatat(AT_SYMLINK_NOFOLLOW)` と同じ）。
+        let meta = match std::fs::symlink_metadata(entry.path()) {
+            Err(e) if e.kind() == NotFound => {
+                hook(ScanStep::Vanished, &name);
+                let name = CString::new(name.as_bytes()).ok()?;
+                match sys::open_path_nofollow_at(dir.as_fd(), &name) {
+                    // 同じ名前で作り直された。
+                    Ok(file) => File::from(file).metadata().ok()?,
+                    Err(SysError::Os(sys::ENOENT)) => {
+                        // 移されただけかもしれないので、その実体は次の回でも見る。
+                        links.unsettled.insert((dir_id.0, entry.ino()));
+                        continue;
+                    }
+                    Err(_) => return None,
+                }
+            }
+            meta => meta.ok()?,
+        };
+        let id = (meta.dev(), meta.ino());
         if meta.is_dir() {
             let path = path.as_ref().map(|p| p.join(&name));
             let path = path.filter(leads_to_skipped);
@@ -557,16 +652,19 @@ fn state_tree_has_outside_links(
             if depth >= STATE_SCAN_MAX_DEPTH {
                 return None;
             }
+            hook(ScanStep::OpenDir, &name);
             // 実体が同じディレクトリ（bind）にも降りる。片方だけ別のマウントで覆われていると、もう片方にしか
             // 見えない名前がある。
-            let child = open(Some(dir), &name)?;
-            stack.push((child, path));
-        } else if meta.is_file() && meta.nlink() > 1 {
-            // ファイルへの bind は名前ではない（readdir と stat の実体が食い違う）。
-            if id != (dir_id.0, entry.ino()) {
-                return None;
+            if let Some(child) = open(Some(dir), &name)? {
+                stack.push((child, path));
             }
-            links.add(id, meta.nlink(), *dir_id, &name)?;
+        } else if meta.is_file() && meta.nlink() > 1 {
+            if id == (dir_id.0, entry.ino()) {
+                links.add(id, meta.nlink(), *dir_id, &name);
+            } else {
+                // 一覧の後に別の実体へ置き換わったか、ファイルへの bind（名前ではない。どの回でも食い違うので残る）。
+                links.unsettled.insert(id);
+            }
         }
     }
 }
@@ -1539,6 +1637,17 @@ mod tests {
         assert_ne!(r.delivery, AuditDelivery::Recorded);
     }
 
+    /// 差し込みも、やり直しも無い 1 回の走査。
+    #[cfg(target_os = "linux")]
+    fn scan_once(
+        root: &std::path::Path,
+        own_rootfs: Option<OwnRootfs<'_>>,
+        max_entries: usize,
+    ) -> Option<bool> {
+        let now = std::time::Instant::now();
+        state_tree_has_outside_links(root, &[], own_rootfs, max_entries, now, &mut |_, _| {})
+    }
+
     /// SEC-1・STACK-8（#5946）: 名前が状態ルートの中に全部あるリンクは「なし」、1 つでも外にあれば「あり」。
     #[cfg(target_os = "linux")]
     #[test]
@@ -1549,14 +1658,11 @@ mod tests {
         std::fs::write(state.join("f"), b"x").expect("write");
         std::fs::hard_link(state.join("f"), state.join("a/f")).expect("link");
         std::fs::hard_link(state.join("f"), state.join("a/b/g")).expect("link");
-        let scan = || state_tree_has_outside_links(&state, &[], None, 100);
+        let scan = || scan_once(&state, None, 100);
         assert_eq!(scan(), Some(false));
         // 項目は f・a・a/f・a/b・a/b/g の 5 つ。上限を 1 つでも超えれば打ち切る。
-        assert_eq!(
-            state_tree_has_outside_links(&state, &[], None, 5),
-            Some(false)
-        );
-        assert_eq!(state_tree_has_outside_links(&state, &[], None, 4), None);
+        assert_eq!(scan_once(&state, None, 5), Some(false));
+        assert_eq!(scan_once(&state, None, 4), None);
         std::fs::hard_link(state.join("f"), base.join("outside")).expect("link");
         assert_eq!(scan(), Some(true));
         std::fs::remove_file(base.join("outside")).expect("remove");
@@ -1570,26 +1676,25 @@ mod tests {
             deep.push("d");
         }
         std::fs::create_dir_all(&deep).expect("mkdir");
-        assert_eq!(
-            state_tree_has_outside_links(&state, &[], None, 999),
-            Some(true)
-        );
+        assert_eq!(scan_once(&state, None, 999), Some(true));
         std::fs::create_dir(deep.join("d")).expect("mkdir");
-        assert_eq!(state_tree_has_outside_links(&state, &[], None, 999), None);
+        assert_eq!(scan_once(&state, None, 999), None);
     }
 
-    /// SEC-1（#5946）: 同じ名前は 1 回だけ数え、走査の最中にリンク数が変わったファイルは判定しない。
+    /// SEC-1（#5946）: 同じ名前は 1 回だけ数え、走査の最中にリンク数が変わったファイルは疑わしいまま。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec1_5946_link_names_are_counted_once_and_reject_a_changed_count() {
-        let (file, dir, name) = ((1, 10), (1, 2), std::ffi::OsStr::new("f"));
+        let (dir, name) = ((1, 2), std::ffi::OsStr::new("f"));
+        let (file, other, changed) = ((1, 10), (1, 11), (1, 12));
         let mut links = LinkNames::default();
-        assert_eq!(links.add(file, 2, dir, name), Some(()));
-        assert_eq!(links.add(file, 2, dir, name), Some(()));
-        assert!(links.any_missing());
-        assert_eq!(links.add(file, 2, (1, 3), name), Some(()));
-        assert!(!links.any_missing());
-        assert_eq!(links.add(file, 3, (1, 4), name), None);
+        links.add(file, 2, dir, name);
+        links.add(file, 2, dir, name);
+        links.add(other, 2, dir, std::ffi::OsStr::new("g"));
+        links.add(other, 2, (1, 3), name);
+        links.add(changed, 2, dir, std::ffi::OsStr::new("h"));
+        links.add(changed, 3, (1, 4), name);
+        assert_eq!(links.into_suspects(), [file, changed].into());
     }
 
     /// SEC-1（#5946）: 走査の最中にディレクトリを symlink へ差し替えられても、外の別名を中の名前として数えない。
@@ -1616,12 +1721,171 @@ mod tests {
                 }
             });
             for _ in 0..20_000 {
-                hidden +=
-                    u32::from(state_tree_has_outside_links(&state, &[], None, 100) == Some(false));
+                hidden += u32::from(scan_once(&state, None, 100) == Some(false));
             }
             stop.store(true, Ordering::Relaxed);
         });
         assert_eq!(hidden, 0, "the outside name was missed");
+    }
+
+    /// 走査の最中の書き込みの場面 `case` を起こす。
+    #[cfg(target_os = "linux")]
+    fn change(case: &str, state: &std::path::Path, step: ScanStep, name: &str) {
+        use ScanStep::{Listed, OpenDir, Vanished};
+        use std::fs::{hard_link, remove_file, write};
+        let (h, new) = (state.join("d/h"), state.join("d/new"));
+        let outside = state.with_file_name("outside");
+        let done = match (case, step, name) {
+            ("file removed", Listed, "h") => remove_file(&h),
+            ("directory removed while read", Listed, "h") => {
+                std::fs::remove_dir_all(state.join("d"))
+            }
+            ("directory removed before open", OpenDir, "e") => std::fs::remove_dir(state.join("e")),
+            ("directory replaced by a file", OpenDir, "e") => {
+                std::fs::remove_dir(state.join("e")).and_then(|()| write(state.join("e"), b""))
+            }
+            ("name added after the listing", Listed, "h") if !new.exists() => hard_link(&h, &new),
+            // `f`・`g`（同じ実体）のうち、先に見る方で印を置き、後に見る方の直前で増やす。
+            ("link count changed", Listed, "f" | "g") if !new.exists() => write(&new, b""),
+            ("link count changed", Listed, "f" | "g") if !state.join("d/f3").exists() => {
+                hard_link(state.join("f"), state.join("d/f3"))
+            }
+            ("replaced by a linked file", Listed, "h") if !new.exists() => write(&new, b"y")
+                .and_then(|()| remove_file(&h))
+                .and_then(|()| hard_link(&new, &h)),
+            ("created again", Listed, "h") => remove_file(&h),
+            ("created again", Vanished, "h") => write(&h, b"y"),
+            ("created again as an outside name", Listed, "h") => {
+                write(&outside, b"y").and_then(|()| remove_file(&h))
+            }
+            ("created again as an outside name", Vanished, "h") => hard_link(&outside, &h),
+            ("name added every time", Listed, "h") => {
+                let n = std::fs::read_dir(state.join("d")).expect("read").count();
+                hard_link(&h, state.join(format!("d/{n}")))
+            }
+            // 毎回別のファイルに外の別名が増え、前の回の別名は消える。
+            ("another file every time", Listed, "e") => {
+                let n = std::fs::read_dir(state.join("e")).expect("read").count();
+                let _ = std::fs::remove_file(&outside);
+                let file = state.join(format!("e/{n}"));
+                write(&file, b"").and_then(|()| hard_link(&file, &outside))
+            }
+            ("root replaced", Listed, "h") => remove_file(&h)
+                .and_then(|()| std::fs::rename(state, state.with_file_name("old")))
+                .and_then(|()| std::fs::create_dir(state)),
+            _ => Ok(()),
+        };
+        done.unwrap_or_else(|e| panic!("{case}: {step:?} {name}: {e}"));
+    }
+
+    /// 状態ルート（`f` と `sub/g` は同じ実体）を作り、`case` を起こしながら走査する。戻り値は判定と走査の回数。
+    #[cfg(target_os = "linux")]
+    fn scan_during(case: &str, alias: bool, window_secs: u64) -> (Option<bool>, u32) {
+        let (_scratch, base) = crate::test_support::scratch_child("fandhe-oci-change", "d");
+        let state = base.join("state");
+        for dir in ["sub", "d", "e"] {
+            std::fs::create_dir_all(state.join(dir)).expect("mkdir");
+        }
+        for file in ["f", "d/h", "state.json"] {
+            std::fs::write(state.join(file), b"x").expect("write");
+        }
+        std::fs::hard_link(state.join("f"), state.join("sub/g")).expect("link");
+        if alias {
+            std::fs::hard_link(state.join("state.json"), base.join("alias")).expect("link");
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(window_secs);
+        let mut rounds = 0;
+        let got = state_tree_has_outside_links(&state, &[], None, 100, until, &mut |step, name| {
+            rounds += u32::from((step, name.as_encoded_bytes()) == (ScanStep::Listed, b"f"));
+            change(case, &state, step, name.to_str().expect("utf8"));
+        });
+        (got, rounds)
+    }
+
+    /// SEC-1・STACK-8・CRI-7（#5952）: 走査の最中の普通の書き込みでは拒否せず、外に別名がある状態ファイルは、
+    /// 同じ書き込みが重なっても必ず拒否する。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec1_5952_changes_during_the_scan_reject_only_with_an_outside_name() {
+        for (case, linked, rounds) in [
+            ("nothing", false, 1),
+            ("file removed", false, 2),
+            ("directory removed while read", false, 2),
+            ("directory removed before open", false, 1),
+            ("name added after the listing", false, 2),
+            ("link count changed", false, 2),
+            ("replaced by a linked file", false, 2),
+            ("created again", false, 1),
+            ("another file every time", false, 2),
+            ("created again as an outside name", true, 3),
+            ("name added every time", true, 3),
+        ] {
+            let got = scan_during(case, false, 60);
+            assert_eq!(got, (Some(linked), rounds), "{case}");
+            assert_eq!(scan_during(case, true, 60), (Some(true), 3), "{case}");
+        }
+    }
+
+    /// SEC-1・REPAIR-5（#5952）: やり直しは回数と期限で止まる。1 回目で疑わしいものが無ければ、期限を過ぎていても通す。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec1_5952_rescans_stop_at_the_count_and_the_deadline() {
+        assert!(STATE_RESCAN_WINDOW * 5 <= crate::oci_runtime::StartTimeouts::DEFAULT_LAUNCH);
+        assert_eq!(scan_during("nothing", false, 0), (Some(false), 1));
+        assert_eq!(scan_during("nothing", true, 0), (Some(true), 1));
+        assert_eq!(scan_during("file removed", false, 0), (Some(true), 1));
+        // 読めない・走査根が替わったときは、やり直さない（やり直せば `e` はもうファイルで `Some` になる。回数は `f` と
+        // `e` の並び順で変わるので見ない）。
+        let case = "directory replaced by a file";
+        assert_eq!(scan_during(case, false, 60).0, None);
+        assert_eq!(scan_during("root replaced", false, 60), (None, 1));
+    }
+
+    /// SEC-1（#5952）: ほかの rootfs で作成・リンク・改名・削除が続いても、状態ファイルの外の別名を 1 回も見落とさない。
+    /// 別名が無いときの拒否は 0 にはならないので数えるだけにする（減らしたことは差し込みの試験が確かめる）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec1_5952_busy_rootfs_never_hides_an_outside_name() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_scratch, base) = crate::test_support::scratch_child("fandhe-oci-busy", "d");
+        let (state, rootfs) = (base.join("state"), base.join("state/other/rootfs"));
+        std::fs::create_dir_all(&rootfs).expect("mkdir");
+        std::fs::write(state.join("f"), b"x").expect("write");
+        // 判定ごとの回数（別名なし・別名あり・確かめられない）。
+        let count = |rounds: u32| {
+            let mut counts = [0u32; 3];
+            for _ in 0..rounds {
+                let until = std::time::Instant::now() + STATE_RESCAN_WINDOW;
+                let got =
+                    state_tree_has_outside_links(&state, &[], None, 100, until, &mut |_, _| {});
+                counts[got.map_or(2, usize::from)] += 1;
+            }
+            counts
+        };
+        let stop = AtomicBool::new(false);
+        let (unlinked, linked) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let (d, t, u) = (rootfs.join("d"), rootfs.join("t"), rootfs.join("u"));
+                while !stop.load(Ordering::Relaxed) {
+                    let round = std::fs::create_dir(&d)
+                        .and_then(|()| std::fs::write(&t, b"y"))
+                        .and_then(|()| std::fs::hard_link(&t, &u))
+                        .and_then(|()| std::fs::remove_file(&t))
+                        .and_then(|()| std::fs::rename(&u, d.join("v")))
+                        .and_then(|()| std::fs::remove_dir_all(&d));
+                    round.expect("change the rootfs");
+                }
+            });
+            let unlinked = count(5_000);
+            std::fs::hard_link(state.join("f"), base.join("alias")).expect("link");
+            let linked = count(20_000);
+            stop.store(true, Ordering::Relaxed);
+            (unlinked, linked)
+        });
+        println!("without an alias: {unlinked:?}, with an alias: {linked:?}");
+        assert!(unlinked[0] > 0 && linked[1] > 0, "{unlinked:?} {linked:?}");
+        assert_eq!(unlinked[2] + linked[2], 0, "{unlinked:?} {linked:?}");
+        assert_eq!(linked[0], 0, "the outside name was missed: {linked:?}");
     }
 
     /// SEC-1（#5944）: 走査が降りないのは、パスと `(st_dev, st_ino)` の両方が一致した自分の rootfs だけ。
@@ -1645,21 +1909,17 @@ mod tests {
             (&other, id_of(&own), true),
         ] {
             assert_eq!(
-                state_tree_has_outside_links(&base, &[], Some(OwnRootfs { path, id }), 100),
+                scan_once(&base, Some(OwnRootfs { path, id }), 100),
                 Some(expected),
                 "{}",
                 path.display()
             );
         }
-        assert_eq!(
-            state_tree_has_outside_links(&base, &[], None, 100),
-            Some(true)
-        );
+        assert_eq!(scan_once(&base, None, 100), Some(true));
         // 走査根そのものが自分の rootfs のときは外さない。
         assert_eq!(
-            state_tree_has_outside_links(
+            scan_once(
                 &own,
-                &[],
                 Some(OwnRootfs {
                     path: &own,
                     id: id_of(&own)

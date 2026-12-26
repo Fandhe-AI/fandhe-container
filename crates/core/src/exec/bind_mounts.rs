@@ -113,7 +113,7 @@ use crate::oci_runtime::mountinfo_identity::{
 };
 use crate::oci_runtime::{
     BindMountSet, BindMountSpec, BindPropagation, DevBindSourceKind, OwnRootfs, ProtectedFsRoot,
-    dev_bind_allowlist_kind,
+    STATE_RESCAN_WINDOW, dev_bind_allowlist_kind,
 };
 use crate::rootless::parse_id_map;
 use crate::sys::{
@@ -780,6 +780,8 @@ struct Ctx<'a> {
     /// `protected` と同じ並びの、ハードリンクの走査の結果。`mount_binds` の 1 回につき保護対象ごとに 1 回だけ走る
     /// （bind ごとに走らせると、件数に比例して起動の期限に近づく。REPAIR-5）。
     outside_links: Vec<std::cell::OnceCell<bool>>,
+    /// ハードリンクの走査のやり直しを始めてよい期限（保護対象の全部で 1 つ。REPAIR-5・#5952）。
+    rescan_until: std::time::Instant,
     /// この呼び出しが載せ、事後検証を全部通った bind の最上位のマウント ID（`check_place_not_protected` が守る対象から外す）。
     /// `Applied::mounted` の fd が呼び出しの終わりまでマウントを参照するため、その間に同じ ID は再利用されない（SEC-1・#5947）。
     own_binds: RefCell<Vec<u64>>,
@@ -826,6 +828,7 @@ fn mount_binds_at(
         fresh_state_chains,
         protected,
         outside_links: vec![std::cell::OnceCell::new(); protected.len()],
+        rescan_until: std::time::Instant::now() + STATE_RESCAN_WINDOW,
         own_binds: RefCell::default(),
         deps,
     };
@@ -1447,7 +1450,8 @@ fn check_place_not_protected(
         if ctx.protected.iter().enumerate().any(|(i, p)| {
             (devs.contains(p.dev()) || layers.state_devs_of(i).any(|d| devs.contains(d)))
                 && ctx.outside_links.get(i).is_none_or(|scanned| {
-                    *scanned.get_or_init(|| p.has_hard_linked_files(Some(own_rootfs)))
+                    *scanned
+                        .get_or_init(|| p.has_hard_linked_files(Some(own_rootfs), ctx.rescan_until))
                 })
         }) {
             return Err(violation(spec, ViolationReason::BindSourceReachesStateRoot));
@@ -5186,6 +5190,7 @@ mod tests {
             fresh_state_chains: Some(Vec::new()),
             protected: &[],
             outside_links: Vec::new(),
+            rescan_until: std::time::Instant::now(),
             own_binds: RefCell::default(),
             deps: &deps,
         };
@@ -5230,6 +5235,7 @@ mod tests {
             fresh_state_chains: Some(Vec::new()),
             protected: &[],
             outside_links: Vec::new(),
+            rescan_until: std::time::Instant::now(),
             own_binds: RefCell::default(),
             deps: &deps,
         };

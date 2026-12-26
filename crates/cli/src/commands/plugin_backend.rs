@@ -12,8 +12,9 @@
 //!
 //! - 監査（SEC-4・PLUG-11）・記録先・探索先・macOS の入口（`plugin` feature あり）は `unavailable` の doc、
 //!   段階ごとの失敗の写像は `backend_failure` の doc。
-//! - 現状（REPAIR-3。実装済みを装わない）: CLI 経由の 3 OS 最終確認は TASK-125。RPC を配線する際は REPAIR-5 の
-//!   タイムアウトを必須とする。したがって [`backend_failure`] は現状必ず失敗を返す。
+//! - 現状（REPAIR-3。実装済みを装わない）: macOS（`plugin` feature あり）は起動と期限つきの死活確認まで進むが、
+//!   `keeper_relay` を使わないコマンドは [`unavailable`] が必ず失敗にする。Windows と feature 無しの macOS は起動を
+//!   持たず、[`backend_failure`] が必ず失敗を返す。CLI 経由の 3 OS 最終確認は TASK-125。
 //! - `list` / `logs` の失敗は `list_logs::store_open_failure` が [`BackendFailure::classify`] で表との完全一致を確かめたときだけ
 //!   同じ定数を出す（発見の失敗だけは走査の 3 コードも受け、コードは元のまま）。表に無い失敗は汎用文言に
 //!   落とし、core の `TraitError::message` を出力へ流さない。`PluginTrustError` の `Display` と `From<PluginTrustError> for TraitError` は
@@ -72,7 +73,7 @@ pub(super) enum BackendFailure {
     /// 死活確認の応答がプロトコルに違反した（core の probe の `ProtocolViolation`。設計 4.10）。
     ProtocolViolation,
     /// 検証を通過して死活確認も通ったが、保持役（設計 4.4 の B）へまだ配線していないコマンドで止める。
-    /// 都度起動ではコマンドをまたいでコンテナを保てないため（配線済みは start・kill。`keeper_relay`）。
+    /// 都度起動ではコマンドをまたいでコンテナを保てないため（配線済みは create・start・stop・kill・state・delete。`keeper_relay`）。
     DetachedLifecycleUnsupported,
     /// 起動の配線を持たない構成（`plugin` feature 無効の macOS・Windows）で検証を通過した。
     /// `plugin` feature 有効の macOS は core の入口を通るため返さない。

@@ -23,9 +23,11 @@
 //!
 //! 未実装・簡易実装（REPAIR-3）:
 //! - 端末（tty。#5863）の割り当て・ユーザーの名前での指定（#5864）は無い。
-//! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。担当は #2688）。
+//! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。方式は
+//!   `docs/design/exec-without-supervisor.md` でオーナー承認待ち）。
 //! - sink が書き始めた後に詰まった失敗通知と、置き場の上限を超えた通知は出し直さない（`UndeliveredNotices`。SEC-4）。
-//! - rootful の起動（`start` が `PERMISSION_DENIED`）は対象外。healthcheck の配線は #2441。非 Linux は plugin 経由（TASK-125）で、
+//! - rootful の起動（`start` が `PERMISSION_DENIED`）は対象外。healthcheck は本 module を通らず supervisor が実行するが、
+//!   `create` に定義を渡す口が無い。非 Linux は plugin 経由（TASK-125）で、
 //!   現状は fail-closed で失敗する。
 //! - 起動オプション文書の読み取りは期限つきの作業スレッドで包まない（単一スレッドの前提を保つため。REPAIR-5）。
 //!   全体の期限は委譲スコープの親が `--timeout` と猶予（`PARENT_GRACE`）で縛る

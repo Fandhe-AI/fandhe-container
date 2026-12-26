@@ -18,8 +18,8 @@
 //!   起動時に回収される。OCI-7）。省略時の既定は plugin-cri のキャッシュと同じ位置で、
 //!   永続の置き場は未決（`docs/design/image-root-default.md`）。
 //! - macOS / Windows はイメージキャッシュの置き場が未決のため、ローカルの oci を呼ばず他コマンドと同じ plugin
-//!   解決の失敗（`list_logs::store_open_failure`）で fail-closed に失敗する。`system df` の containers・staging・展開後サイズは oci
-//!   が未計測のため出さない（#2222）。
+//!   解決の失敗（`list_logs::store_open_failure`）で fail-closed に失敗する。`system df` は containers・staging・展開後サイズを
+//!   出さない（oci の `DiskUsage` に項目はあるが、CLI は containers・展開後サイズを測って合成せず、staging も表に写さない）。
 //! - oci の `OciOpRecorder` は `oci_recorder::CliOciRecorder` で CLI の `OpRecorder` へ橋渡しして各 `ImageStore` に付ける（`oci.*` の
 //!   名前で記録。REPAIR-4・OCI-1）。
 

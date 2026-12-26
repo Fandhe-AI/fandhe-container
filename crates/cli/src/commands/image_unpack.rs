@@ -10,13 +10,13 @@
 //! は `StoreImageRootfsUnpacker` の doc。
 //!
 //! 未実装・簡易実装（実装済みを装わない。REPAIR-3）:
-//! - rootless の user namespace の中での展開（`OwnershipPolicy::ChownInUserNamespace`）と `ImageRootfsPrivilege::SubordinateIds` の配線は
-//!   未実装（#482・#2792）。subuid 範囲の写像が要るイメージ（root 以外の所有者を持つ層）を、
-//!   イメージ由来の所有者のまま展開する経路は無い
+//! - rootless の user namespace の中での展開（`OwnershipPolicy::ChownInUserNamespace`）と `ImageRootfsPrivilege::SubordinateIds` は
+//!   本展開器に配線していない。root 以外の所有者を持つ層も所有者は `Keep` で展開する。イメージ由来の所有者を
+//!   subuid 範囲へ写す展開は `create --rootfs-overlay`（`image_overlay`）だけが行う
 //! - 展開の省略（共有下位層の overlay）は `create --rootfs-overlay`（`image_overlay`）の側。本展開器は create ごとに展開する
 //! - 置き場所は暫定。#2315 の判断（`docs/design/image-store-adapter-placement.md` の論点 2。オーナー承認待ち）が出たら、
 //!   `image_refs::StoreImageRefs` と同じくこの module をそのまま移せる
-//! - CRI・plugin 経由の create への配線は #2791
+//! - CRI の create は本展開器を使わない（plugin-cri が cri の `ImageRootfsSource` で展開する）
 
 use std::path::Path;
 use std::sync::Arc;

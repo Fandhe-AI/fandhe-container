@@ -19,7 +19,7 @@
 //!   `CGROUP_NOT_DOMAIN`（threaded 等）は通知（0 に寄与）、cgroup v2 が無い `CGROUP_V2_UNAVAILABLE`（CORE-4）は Warning、
 //!   判定できなければ `CGROUP_INCONCLUSIVE`（4）。
 //!
-//! 未実装（REPAIR-3）: `delete` が検出に失敗したときに記録の経路へ回すこと（`commands::stop_delete` の doc 参照）。
+//! 範囲外（REPAIR-3）: `delete` は検出に失敗しても記録の経路へ回さない（#2156 の決定。`commands::stop_delete` の doc 参照）。
 
 #[cfg(target_os = "linux")]
 use std::time::Instant;

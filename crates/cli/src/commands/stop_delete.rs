@@ -12,11 +12,13 @@
 //!   stderr へ出す（終了コードは 0 のまま）。詳細は `run_delete`・`finish_delete`・`cleanup_warnings` の doc。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - `delete` の逃げ道（`--force` 等）の要否、`kill` の moby 互換（SIGKILL か StopSignal のとき再起動を止める）、
-//!   cgroup の検出失敗を記録の経路へ回すかは、オーナー判断待ち。
+//! - `delete --force` は受けるが、生きているコンテナは core が `UNIMPLEMENTED` で拒否する（止めてから消す処理は無い）。
+//! - `kill` の moby 互換（SIGKILL か StopSignal のとき再起動を止める）はオーナー判断待ち（#3109）。記録のイメージストアを
+//!   失ったコンテナを消す逃げ道の要否も未決（`delete_with_recorded_image_root` の doc）。
+//! - cgroup の検出の失敗は記録の経路へ回さず fail-closed のままにする（#2156 の決定。回避策は `run_delete` の doc）。
 //! - macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4）。非 Linux では `production_runtime` が `plugin_backend` を呼び、
 //!   現状は必ず fail-closed で失敗する（macOS は起動と死活確認の後、都度起動の段階 1 の `DetachedLifecycleUnsupported` で
-//!   止まる。macOS の start・stop・kill・state は `keeper_relay` が VM 保持役へ中継する。設計は docs/design/plugin-backend-wiring.md 4.4）。
+//!   止まる。macOS の stop・kill・delete はここを通らず `keeper_relay` が VM 保持役へ中継する。設計は docs/design/plugin-backend-wiring.md 4.4）。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -405,7 +407,7 @@ pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
 ///   失敗する（fail-closed。OCI-6・CORE-3・SEC-1）。検出したスコープと記録が食い違う場合は、core の `delete` が記録の
 ///   配置を `remove_recorded` へ渡し、`cgroups::RecordedCgroupScope` が fd 起点で検証つきに開いて消す（検証に失敗すれば何も
 ///   消さない）。検出自体の失敗は記録の経路へ回さない（回すには core の契約 `scope()?` の変更が要る。
-///   回すかはオーナー判断待ち）。非 Linux では `UnavailableCgroupRemover` が `Unimplemented` で失敗する。
+///   現状維持は #2156 の決定）。非 Linux では `UnavailableCgroupRemover` が `Unimplemented` で失敗する。
 /// - 通常のログインセッション（`session-N.scope` が root 所有）から `delete` すると cgroup の検出が失敗し、
 ///   cgroup の配置を記録したコンテナは消せない（`doctor` の `CGROUP_NOT_DELEGATED` で事前に確かめられる）。
 ///   回避策は委譲されたスコープの中で実行すること（`systemd-run --user --scope -p Delegate=yes -- fandhe-container delete <id>`。
@@ -491,7 +493,7 @@ const MSG_RECORDED_IMAGE_ROOT_INVALID: &str = "the recorded image root is invali
 ///
 /// `--image-root` は任意。ストアは core に入る前に開き、開けない・記録と食い違うときは状態を消さずに失敗する。
 /// 記録の root を消したり移したりしたコンテナは、元のパスにストアを戻すか同じパスに空の 0700 ディレクトリを
-/// 作れば delete できる。逃げ道（`--force` 等）の要否は未決。照合（`ref_reconcile` の module doc）は、
+/// 作れば delete できる（`--force` では消せない）。逃げ道の要否は未決。照合（`ref_reconcile` の module doc）は、
 /// 記録を持たない古いコンテナや core 到達後に失敗した解除の残りを後追いで回収する。
 pub(super) fn delete_with_recorded_image_root(
     store: &dyn StateStore,

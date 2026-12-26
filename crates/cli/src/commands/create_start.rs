@@ -9,7 +9,7 @@
 //! 依存（状態ストア・計測器）は [`Runtime`] で注入でき、単体テストではフェイクを差せる。
 //!
 //! - `create` の mount 監査と残ったコンテナログの回収は `run_create` の doc。未実装・簡易実装（REPAIR-3）はイメージつき
-//!   create（#482・#2792・#2791）が `create_container_with_image`、`start`（実機での通し確認は未実施 #2062）が `run_start`、
+//!   create が `create_container_with_image`、`start`（実機での通し確認は未実施 #2062）が `run_start`、
 //!   計測のファイル出力が `export_ops`、非 Linux（TASK-125・W8・#4705）が `production_runtime` の doc。
 
 use std::sync::Arc;
@@ -118,7 +118,7 @@ impl PendingImage {
 /// `--image-root <abs> --image <sha256:digest|name[:tag]>` つきの `create` は core の `create_with_image` でイメージ参照（OCI-7）
 /// を `image_refs::StoreImageRefs` に登録・確定する。レイヤーの展開は `--unpack` のときだけ行う（opt-in。
 /// 付けないときは bundle の rootfs が展開済みの前提。`--unpack` で既存の rootfs があれば `ALREADY_EXISTS`）。
-/// rootless の user namespace 内の展開は #482・#2792、CRI・plugin 経由の配線は #2791 で未実装。pull していない root では
+/// `--unpack` は user namespace 内の展開を行わない（`image_unpack` の module doc。REPAIR-3）。pull していない root では
 /// 在庫が空のため `register` は `NOT_FOUND` になる。`--image` の判別規則は `image_refs` の doc。core 呼び出しの前に同じ参照
 /// キーの残骸を回収し（契機 A）、呼び出し全体を create ゲートの共有で包む（`ref_reconcile`・
 /// `docs/design/container-ref-reconcile.md`）。
@@ -291,7 +291,7 @@ pub(super) fn build_audit_policy(
 ///
 /// macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4。TASK-125）。非 Linux では `production_runtime` が状態ストアの
 /// 代わりに plugin の発見・信頼性検証を試み、現状は必ず fail-closed で失敗する（macOS は都度起動の段階 1 の
-/// `DetachedLifecycleUnsupported` で止まる。macOS の start・kill はここを通らず `keeper_relay` が中継する。
+/// `DetachedLifecycleUnsupported` で止まる。macOS の create・start・stop・kill・state・delete はここを通らず `keeper_relay` が中継する。
 /// 設計は docs/design/plugin-backend-wiring.md 4.4）。
 pub(super) fn production_runtime<R>(
     global: &GlobalArgs,

@@ -6,7 +6,7 @@
 //! `create_argv` で `create` の argv を組む、(3) CLI 自身（`current_exe()`）を子プロセスで起動して `create` を
 //! 期限つきで待つ、(4) 成功したら台帳へ記録してから `start_argv` で `start` を
 //! 期限つきで待つ。状態ストアの作成・supervisor の起動は子の `create` / `start` が既存の経路で行うため、
-//! `up` は同じ前提・同じ検査（rootless のみ・rootful は `UNIMPLEMENTED` 等）をそのまま継承する。
+//! `up` は同じ前提・同じ検査をそのまま継承する。
 //!
 //! 契約（`ServiceLauncher` の契約への対応）・子の終了コード・残余は `ProductionServiceLauncher::launch` の doc。
 

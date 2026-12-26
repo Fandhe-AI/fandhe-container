@@ -738,6 +738,7 @@ struct Applied<'a> {
     /// この呼び出しが作った空ファイル（末尾の要素）の `(st_dev, st_ino)`。
     created_file: Option<(u64, u64)>,
     /// 付け替えた「自分のマウントのルート」を指す fd（付け替え直後に保持し、事後検証に通らなくても外せる）。
+    /// 呼び出しの終わりまで閉じない。`Ctx::own_binds` のマウント ID が再利用されない根拠でもある（SEC-1・#5947）。
     mounted: Option<OwnedFd>,
 }
 
@@ -779,6 +780,9 @@ struct Ctx<'a> {
     /// `protected` と同じ並びの、ハードリンクの走査の結果。`mount_binds` の 1 回につき保護対象ごとに 1 回だけ走る
     /// （bind ごとに走らせると、件数に比例して起動の期限に近づく。REPAIR-5）。
     outside_links: Vec<std::cell::OnceCell<bool>>,
+    /// この呼び出しが載せ、事後検証を全部通った bind の最上位のマウント ID（`check_place_not_protected` が守る対象から外す）。
+    /// `Applied::mounted` の fd が呼び出しの終わりまでマウントを参照するため、その間に同じ ID は再利用されない（SEC-1・#5947）。
+    own_binds: RefCell<Vec<u64>>,
     deps: &'a BindDeps<'a>,
 }
 
@@ -822,6 +826,7 @@ fn mount_binds_at(
         fresh_state_chains,
         protected,
         outside_links: vec![std::cell::OnceCell::new(); protected.len()],
+        own_binds: RefCell::default(),
         deps,
     };
     // 件数は `BindMountSet`（`CONFIG_MAX_MOUNTS` 以下）で上限が決まっている。
@@ -1029,6 +1034,8 @@ fn apply_one(
     }
     // 付け替えた木の overlayfs の層（lowerdir・upperdir・workdir）が rootfs・状態ルートの別名でないかを照合する（#2166）。
     check_overlay_layers(ctx, spec, &info, observed.own_mnt_id)?;
+    // 検証を全部通ったものだけを自分の bind と数える（`rbind` が連れてきた子は fd を持たないため数えない）。
+    ctx.own_binds.borrow_mut().push(observed.own_mnt_id);
     Ok(kind)
 }
 
@@ -1471,9 +1478,13 @@ fn check_place_not_protected(
                 ));
             }
             targets.push(fresh);
+            // 自分が載せた bind の元は状態ルートへ届かないことを照合済みのため、同じ元を 2 か所へ載せられるよう除く。
+            // パスでは除かない（同じ場所に載った別のマウントまで外れる。SEC-1・#5947）。
+            let own_binds = ctx.own_binds.borrow();
             targets.extend(
                 mounts_under(mounts, chain_path)
                     .into_iter()
+                    .filter(|(_, _, mnt_id)| !own_binds.contains(mnt_id))
                     .map(|(id, _, _)| id),
             );
         }
@@ -2812,6 +2823,9 @@ mod tests {
         clone_flags: Option<i64>,
         observe_mod: Option<fn(BindObservation) -> BindObservation>,
         mountinfo: Option<String>,
+        /// N 回目に読まれたときに見せる mountinfo（`mountinfo` より優先。1 件の bind につき事前の照合と事後検証の 2 回）。
+        /// 空でなければ、自分のマウント ID も 1 件ごとに 200・201… と変える。前提: 保護対象が 1 つ以上ある（無いと事前に読まない）。
+        mountinfo_seq: Vec<String>,
         /// 真なら、保護対象の dev の行が無い mountinfo をそのまま渡す（#2536 の拒否の試験）。既定では、保護対象の dev ごとに
         /// overlay ではない行を `with_protected_dev_rows` で足す（既存の試験の意図を保つため。足した行は配下・祖先の判定に入らない）。
         strict_protected_dev: bool,
@@ -2871,6 +2885,7 @@ mod tests {
         let attrs = Cell::new((false, false));
         let src_id = Cell::new((0u64, 0u64));
         let shared_calls = Cell::new(0usize);
+        let info_reads = Cell::new(0usize);
         let push = |s: String| log.borrow_mut().push(s);
         let deps = BindDeps {
             is_shared: &|_| {
@@ -2923,10 +2938,15 @@ mod tests {
             observe: &|_, _, _| {
                 push("observe".into());
                 let (ro, ne) = attrs.get();
+                let own = if k.mountinfo_seq.is_empty() {
+                    200
+                } else {
+                    200 + u64::try_from(info_reads.get() / 2).expect("count")
+                };
                 let o = BindObservation {
                     before_mnt_id: 100,
-                    after_mnt_id: 200,
-                    own_mnt_id: 200,
+                    after_mnt_id: own,
+                    own_mnt_id: own,
                     flags: MountFlags::from_bits(bits(ro, ne)),
                     dev_ino: src_id.get(),
                 };
@@ -2935,9 +2955,12 @@ mod tests {
             mountinfo: &|| {
                 push("mountinfo".into());
                 let (ro, ne) = attrs.get();
+                let nth = info_reads.replace(info_reads.get() + 1);
                 let info = k
-                    .mountinfo
-                    .clone()
+                    .mountinfo_seq
+                    .get(nth)
+                    .or(k.mountinfo.as_ref())
+                    .cloned()
                     .unwrap_or_else(|| ideal_mountinfo(200, ro, ne));
                 Ok(if k.strict_protected_dev {
                     info
@@ -5148,6 +5171,7 @@ mod tests {
             fresh_state_chains: Some(Vec::new()),
             protected: &[],
             outside_links: Vec::new(),
+            own_binds: RefCell::default(),
             deps: &deps,
         };
         let set = one("/p", &fx.src("dir"), &[]);
@@ -5191,6 +5215,7 @@ mod tests {
             fresh_state_chains: Some(Vec::new()),
             protected: &[],
             outside_links: Vec::new(),
+            own_binds: RefCell::default(),
             deps: &deps,
         };
         let set = one("/a/b", &fx.src("dir"), &[]);
@@ -5456,6 +5481,111 @@ mod tests {
             reason_of(&r.expect_err("rejected")),
             Some(ViolationReason::BindSourceReachesStateRoot)
         );
+    }
+
+    /// 状態ルートの中に rootfs がある配置（`up` と同じ）で、`sources` を順に `/v0`・`/v1`… へ載せる。
+    ///
+    /// - `seen_by_last`: 最後の 1 件の事前の照合にだけ見せる行（`{id} {parent} {dev} {root} {point}` の形。`$S` は元の親、
+    ///   `$R` は rootfs）。`None` なら、それまでに載せた bind の行
+    /// - 戻り値: 拒否の理由（`None` は全部載った）。最後の 1 件より前が載らなければ panic する
+    fn bind_in_turn(sources: &[&str], seen_by_last: Option<&[&str]>) -> Option<ViolationReason> {
+        let (fx, state) = fx_in_state_root();
+        std::fs::create_dir(fx.src.join("dir/sub")).expect("sub");
+        let abs = |p: &Path| {
+            let p = std::fs::canonicalize(p).expect("canonicalize");
+            p.to_str().expect("utf8").to_owned()
+        };
+        let (src, rootfs, state) = (abs(&fx.src), abs(&fx.rootfs), abs(&state));
+        let info = |rows: &[String]| {
+            rows.iter()
+                .fold("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n".to_owned(), |s, r| {
+                    let r = r.replace("$S", &src).replace("$R", &rootfs);
+                    s + &format!("{r} rw,nosuid,nodev - ext4 /dev/sda1 rw\n")
+                })
+        };
+        let own: Vec<String> = (0..)
+            .zip(sources)
+            .map(|(i, s)| format!("{} 1 8:1 $S/{s} $R/v{i}", 200 + i))
+            .collect();
+        let last = sources.len() - 1;
+        let mut seq: Vec<String> = (0..=last)
+            .flat_map(|i| [info(&own[..i]), info(&own[..=i])])
+            .collect();
+        if let Some(rows) = seen_by_last {
+            let rows: Vec<String> = rows.iter().map(|r| (*r).to_owned()).collect();
+            seq[2 * last] = info(&rows);
+        }
+        let knobs = Knobs {
+            mountinfo_seq: seq,
+            ..Knobs::default()
+        };
+        let chain = dir_identity_chain(&state).expect("chain");
+        let mounts = (0..)
+            .zip(sources)
+            .map(|(i, s)| m(&format!("/v{i}"), &format!("{src}/{s}"), &[]))
+            .collect();
+        let set = set_of(mounts).with_protected_roots(vec![
+            ProtectedFsRoot::new("8:1".to_owned(), state.clone(), false)
+                .with_inode_chain(state, chain),
+        ]);
+        let (r, log) = run(&fx, &set, &knobs);
+        let attached = log.iter().filter(|l| l.starts_with("move_mount")).count();
+        match r {
+            Ok(_) => {
+                assert_eq!(attached, sources.len());
+                None
+            }
+            Err(e) => {
+                assert_eq!(
+                    attached, last,
+                    "the last bind must be the rejected one: {e}"
+                );
+                Some(reason_of(&e).unwrap_or_else(|| panic!("unexpected error: {e}")))
+            }
+        }
+    }
+
+    /// SEC-1・STACK-8・CRI-7（#5947）: 同じ元・祖先・子孫の元を 2 か所以上へ載せられる。
+    #[test]
+    fn sec1_5947_overlapping_sources_are_bound_repeatedly() {
+        let cases: [&[&str]; 4] = [
+            &["dir", "dir"],
+            &["dir", "dir/sub"],
+            &["dir/sub", "dir"],
+            // 除くのは直前の 1 件だけではない。
+            &["dir", "dir", "dir"],
+        ];
+        for sources in cases {
+            assert_eq!(bind_in_turn(sources, None), None, "{sources:?}");
+        }
+    }
+
+    /// SEC-1（#5947）: 自分が載せたもの以外のマウントは、rootfs の下でも守る対象のまま。
+    #[test]
+    fn sec1_5947_other_mounts_under_rootfs_are_still_protected() {
+        let own = "200 1 8:1 $S/dir $R/v0";
+        let cases: [(&str, &[&str]); 4] = [
+            (
+                "mounted elsewhere under the rootfs",
+                &[own, "300 1 8:1 $S/dir $R/other"],
+            ),
+            (
+                "mounted below the own bind",
+                &[own, "300 200 8:1 $S/dir/sub $R/v0/x"],
+            ),
+            (
+                "mounted over the own bind",
+                &[own, "300 200 8:1 $S/dir $R/v0"],
+            ),
+            ("replaced at the same place", &["300 1 8:1 $S/dir $R/v0"]),
+        ];
+        for (what, rows) in cases {
+            assert_eq!(
+                bind_in_turn(&["dir", "dir"], Some(rows)),
+                Some(ViolationReason::BindSourceReachesStateRoot),
+                "{what}"
+            );
+        }
     }
 
     /// SEC-1・#2166: 作り直せない・dev が記録と食い違う場合は `FAILED_PRECONDITION`（fail-closed）。

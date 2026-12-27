@@ -59,7 +59,7 @@ one_fandhe() {
     s="$("${cli[@]}" inspect "$2")" || die run_failed "fandhe inspect $2 failed" 1
     case "${s}" in *'"status":"stopped"'*) break ;; esac
   done
-  "${cli[@]}" delete "$2" || die run_failed "fandhe delete $2 failed" 1
+  fandhe_delete "$2" "${cli[@]}" || die run_failed "fandhe delete $2 failed" 1
   rm -r "${b}"
   t1="${EPOCHREALTIME/./}"
   [ "$(jq -r .exitCode <<<"${s}")" = 42 ] || die run_failed "fandhe $2 did not exit with 42: ${s}" 1
@@ -151,6 +151,7 @@ jq -r 'def r($p): . * $p | round / $p;
   "  The files are tiny, so the cost of copying them (copy) hardly shows; a real image would copy more.",
   "- Docker and Kiri: one `docker run --rm` with the same docker CLI. fandhe: bundle setup, then `create`, `start`,",
   "  `inspect` until stopped, `delete` (one CLI process each) and bundle removal, all inside the measured time.",
+  "  A failed `delete` is retried up to 3 times inside the measured time and logged in run.log.",
   "- Not the same setup: Docker and Kiri run as root daemons that stay up (both were up for every column) and use no",
   "  user namespace by default (Kiri: from its own docs, not verified here). fandhe has no daemon and runs rootless with",
   "  a user namespace and one supervisor process per container. Default isolation settings of each were kept."

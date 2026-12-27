@@ -160,8 +160,9 @@ same mem-ok "$(jq -c '[.docker, .kiri, .fandhe_copy, .fandhe_overlay
   | [.median_kib, .runtime_median_kib, .containers_median_kib, .processes_median, (.trials | length)]]' "${dir}/res/memory.json")" \
   "[[1720,1700,20,6,2],[320,300,20,3,2],[120,100,20,4,2],[120,100,20,4,2]]"
 same mem-ok "$(grep -c '^delete memory-' "${dir}/calls") $(grep -c '^kill memory-.* KILL$' "${dir}/calls") $(grep -c ' rm memory-' "${dir}/calls")" "8 8 4"
-STUB_FAIL=memory-kiri-1-2 memory mem-fail
+STUB_LEFT=kiri STUB_FAIL=memory-kiri-1-2 memory mem-fail
 no_memory mem-fail "kiri run failed"
+same mem-fail "$(grep ' rm [0-9]' "${dir}/calls")" "kiri rm 0123456789ab" # 残ったコンテナを消す
 STUB_MISSING=memory-docker-2-1 memory mem-missing
 no_memory mem-missing "docker: 1 waiting, 1 counted, want 2"
 STUB_KIRI_CGROUP=/system.slice/other.service memory mem-outside
@@ -173,9 +174,12 @@ expect mem-busy 0 "## 2 idle containers"
 same mem-busy "$(grep -c 'attempt . of 3' "${dir}/res/memory.log")" 2
 STUB_BUSY=memory-copy-1-2 STUB_BUSY_TIMES=3 memory mem-stuck
 no_memory mem-stuck "fandhe delete memory-copy-1-2 failed"
+same mem-stuck "$(grep -c '^kill memory-copy-1-2 KILL$' "${dir}/calls")" 2 # 計測の中と、失敗の後の片付け
 invoke mem-order "${script_dir}/memory_vs_docker_kiri.sh" "${tmp}/none" "${tmp}/mem-order/res"
 expect mem-order 3 "run startup_vs_docker_kiri.sh first"
 
+STUB_BUSY=startup-copy-1 STUB_BUSY_TIMES=1 compare busy
+expect busy 0 "attempt 1 of 3"
 STUB_FAIL=startup-kiri-3 compare engine-fail
 expect engine-fail 1 "kiri run startup-kiri-3 exited with 125, want 42"
 no_result engine-fail

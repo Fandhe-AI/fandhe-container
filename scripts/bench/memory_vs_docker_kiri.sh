@@ -21,6 +21,7 @@ source "${SCRIPTS}/lib.sh"
 die() { err_code "$1" "$2"; exit "$3"; }
 
 IMAGE=fandhe-startup-bench:local # startup_vs_docker_kiri.sh が両エンジンへ入れた名前
+LABEL=fandhe-memory-bench
 COUNT="${MEMORY_VS_COUNT:-50}"
 TRIALS="${MEMORY_VS_TRIALS:-3}"
 SETTLE="${MEMORY_VS_SETTLE:-5}"
@@ -101,12 +102,27 @@ engine() {
   docker=(timeout --foreground --kill-after=5 120 docker -H "unix://${sock}")
   for i in $(seq 1 "${COUNT}"); do
     ids+=("memory-$1-$2-${i}")
-    "${docker[@]}" run -d --name "memory-$1-$2-${i}" --pull never --network none "${IMAGE}" /exit42 wait &
+    "${docker[@]}" run -d --name "memory-$1-$2-${i}" --label "${LABEL}=${work}" --pull never --network none "${IMAGE}" /exit42 wait &
     pids+=("$!")
   done
   wait_all "$1 run" "${pids[@]}"
   sample "$1"
   "${docker[@]}" rm -f "${ids[@]}" || die run_failed "$1 rm failed" 1
+}
+# 失敗・中断で残ったものを片付ける。エンジンは印（この <work-dir>）の付いたコンテナだけを消す。fandhe は start が別の scope へ
+# 出すため、bundle が残る ID に KILL を送る（起動前・終了済みなら失敗してよい。状態は <work-dir> に残る）
+cleanup() {
+  local sock ids b
+  for b in "${work}"/bundle-memory-*; do
+    [ ! -d "${b}" ] || timeout --kill-after=5 10 "${work}/bin/fandhe-container" --root "${work}/state" \
+      kill "${b##*/bundle-}" KILL >/dev/null 2>&1 || true
+  done
+  for sock in /var/run/docker.sock /run/kiri/docker.sock; do
+    # shellcheck disable=SC2086 # ID の並びを引数に分ける
+    { ids="$(timeout --kill-after=5 60 docker -H "unix://${sock}" ps -a -q --filter "label=${LABEL}=${work}")" &&
+      { [ -z "${ids}" ] || timeout --kill-after=5 120 docker -H "unix://${sock}" rm -f ${ids} >/dev/null; }; } ||
+      err_code cleanup_failed "containers labelled ${LABEL}=${work} may remain in ${sock}"
+  done
 }
 fandhe() {
   local cli=("${work}/bin/fandhe-container" --root "${work}/state") image=() i id b s pids=()
@@ -132,13 +148,7 @@ fandhe() {
       case "${s}" in *'"status":"stopped"'*) break ;; esac
       sleep 0.05
     done
-    # stopped の記録の直後は supervisor の cgroup の片付けと重なり、delete が INTERNAL で失敗することがある。計測の後なので 3 回まで試す
-    for s in 1 2 3; do
-      if "${cli[@]}" delete "${id}"; then break; fi
-      echo "warning: fandhe delete ${id} failed (attempt ${s} of 3)" >&2
-      [ "${s}" != 3 ] || die run_failed "fandhe delete ${id} failed" 1
-      sleep 0.2
-    done
+    fandhe_delete "${id}" "${cli[@]}" || die run_failed "fandhe delete ${id} failed" 1
     rm -r "${work}/bundle-${id}"
   done
 }
@@ -170,6 +180,7 @@ docker_versions="$("${SCRIPTS}/bench/docker_latest.sh" versions)" || die precond
 kiri_versions="$("${SCRIPTS}/bench/kiri_fixed.sh" versions)" || die precondition "kiri versions" 3
 mkdir -p "${out}"
 
+trap cleanup EXIT
 "${SCRIPTS}/run-in-user-scope.sh" --name memory_vs_docker_kiri --deadline 1080 --log "${out}/memory.log" -- \
   "${SELF}" --measure "${work}" || die run_failed "measurement failed (see memory.log)" 1
 

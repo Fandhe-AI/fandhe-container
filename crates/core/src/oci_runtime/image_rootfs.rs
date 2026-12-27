@@ -90,8 +90,9 @@ const CLEANUP_MAX_DEPTH: usize = 256;
 ///
 /// 呼び出し元: create は [`crate::oci_runtime::ContainerImage::with_rootfs_privilege`]（記録の
 /// `imageRootfs.ownership` にも反映）、delete は [`crate::oci_runtime::DeleteOptions`]、展開途中の回収は
-/// [`ReapOptions`] で渡す。既定は `HostEffectiveIds`。CLI / CRI / supervisor からの配線は
-/// #2315・#2243 の範囲で未実装（REPAIR-3）。Linux 以外は `HostEffectiveIds` だけ（作成自体が `Unimplemented`）。
+/// [`ReapOptions`] で渡す。既定は `HostEffectiveIds`。CLI の delete は、overlay の記録のときだけ
+/// `SubordinateIds` を渡す（#5999）。ほかの CLI / CRI / supervisor の配線は #2315・#2243 の範囲で未実装（REPAIR-3）。
+/// Linux 以外は `HostEffectiveIds` だけ（作成自体が `Unimplemented`）。
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub enum ImageRootfsPrivilege {

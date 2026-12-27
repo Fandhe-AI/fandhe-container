@@ -65,6 +65,11 @@ delete の rootfs 削除の失敗は `DeleteResponse` の `image_rootfs`（`Clea
 レイヤーをコンテナごとに rootfs へ展開せず、展開済みのレイヤーを overlay の下位層（lowerdir）に重ねて展開を省く最適化は、
 v0.1 では採らない（2026-12-10 の利用者の判断）。
 
+**改め（2026-12-28 の利用者の決定）**: イメージ単位の 1 層の共有（[shared-rootfs-overlay.md](shared-rootfs-overlay.md)）を既定にする。
+`up` から切り替え（#5999）、CRI は別の件にする。`unsafe` は 2026-12-10 に個別承認済み。レイヤーごとの積み重ねは採らないまま。
+理由はメモリ: npm ci 10 並列の山が、コンテナごとの展開では Docker の約 1.29 倍、共有では約 0.84 倍（#5395）。
+以下は 2026-12-10 の時点の記録。
+
 - 理由: overlay を組むには `mount(2)` の呼び出しが要り、性能目的の `unsafe` は事前承認の範囲外で個別のユーザー承認が要る
   （`.claude/rules/coding-rust.md`「unsafe・FFI・syscall」）。v0.1 は今の展開（コンテナごとの rootfs）で足りる
 - 見積もり: 単発の展開の所要時間は記録済み（`measurements/oci-pull-e2e-local.md` の結果表の extract。alpine 931 ms・

@@ -28,8 +28,8 @@ use fandhe_container_core::logging::{
 };
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::{
-    ContainerCgroupRemover, KillTimeout, LifecycleOp, OciRuntimeError, ProcessSignaler, delete,
-    delete_releasing_image_ref, kill,
+    ContainerCgroupRemover, DeleteOptions, KillTimeout, LifecycleOp, OciRuntimeError,
+    ProcessSignaler, delete_releasing_image_ref_with_options, delete_with_options, kill,
 };
 use fandhe_container_core::traits::{
     CleanupOutcome, CleanupTarget, ContainerId, ContainerState, DeleteRequest, DeleteResponse,
@@ -50,6 +50,7 @@ use super::create_start::{
     OP_LOG_ENV, export_ops, production_runtime, record_pre_core_failure, require_local_backend,
 };
 use super::image::{open_image_store_for_lifecycle, record_store_ops};
+use super::image_overlay::overlay_delete_options;
 use super::image_refs::{
     IMAGE_ROOT_ANNOTATION, STOP_SIGNAL_ANNOTATION, STOP_TIMEOUT_ANNOTATION, StoreImageRefs, fail,
     legacy_scope, ref_key, state_scope,
@@ -282,8 +283,9 @@ pub(super) fn delete_container(
     recorder: &OpRecorder,
     cgroups: &dyn ContainerCgroupRemover,
     req: &DeleteRequest,
+    options: &DeleteOptions,
 ) -> Result<DeleteResponse, OciRuntimeError> {
-    delete(store, recorder, cgroups, req)
+    delete_with_options(store, recorder, cgroups, req, options)
 }
 
 /// [`delete_container`] に、OCI-7 のイメージ参照の解除を後置したもの。
@@ -296,9 +298,10 @@ pub(super) fn delete_container_releasing_image_ref(
     images: &ImageStore,
     scope: &str,
     req: &DeleteRequest,
+    options: &DeleteOptions,
 ) -> Result<DeleteResponse, OciRuntimeError> {
     let refs = StoreImageRefs::new(images, scope);
-    delete_releasing_image_ref(store, recorder, cgroups, &refs, req)
+    delete_releasing_image_ref_with_options(store, recorder, cgroups, &refs, req, options)
 }
 
 /// 本番入口の `stop`。成功時は何も出力しない（OCI の kill 互換）。
@@ -506,11 +509,17 @@ pub(super) fn delete_with_recorded_image_root(
 ) -> Result<DeleteResponse, OciRuntimeError> {
     // 記録が無い（NOT_FOUND）ときだけ「記録なし」として core に任せる。ロック競合の Timeout 等の読み取り失敗を
     // 「記録なし」に畳むと、参照を解除せず状態だけを消してしまうため、core に入る前に失敗させる（OCI-7・REPAIR-4）。
+    let mut options = DeleteOptions::new();
     let recorded = match store.get(&GetStateRequest::new(req.id().clone())) {
-        Ok(r) => r
-            .annotations()
-            .get(IMAGE_ROOT_ANNOTATION)
-            .map(str::to_owned),
+        Ok(r) => {
+            // 書き込みの層を持つ記録だけ、範囲写像の消し方を解決する（ほかの記録では user namespace を作らない）。
+            if r.rootfs_overlay().is_some() {
+                options = overlay_delete_options();
+            }
+            r.annotations()
+                .get(IMAGE_ROOT_ANNOTATION)
+                .map(str::to_owned)
+        }
         Err(e) if e.code() == ErrorCode::NotFound => None,
         Err(e) => return Err(pre_core_delete_failure(recorder, started, e)),
     };
@@ -540,8 +549,9 @@ pub(super) fn delete_with_recorded_image_root(
                 Ok(s) => s,
                 Err(e) => return Err(pre_core_delete_failure(recorder, started, e)),
             };
-            let result =
-                delete_container_releasing_image_ref(store, recorder, cgroups, images, &scope, req);
+            let result = delete_container_releasing_image_ref(
+                store, recorder, cgroups, images, &scope, req, &options,
+            );
             // 字面由来の scope のキーで残った参照も外す（コンテナは消えた後なので無条件に外してよく、
             // 字面由来の scope のキーは新規に作られない）。
             // 結果は応答へ反映し、失敗は `Kept` として警告と計測に渡す（REPAIR-4）。
@@ -556,7 +566,7 @@ pub(super) fn delete_with_recorded_image_root(
                 (result, _) => result,
             }
         }
-        None => delete_container(store, recorder, cgroups, req),
+        None => delete_container(store, recorder, cgroups, req, &options),
     }
 }
 
@@ -1974,7 +1984,7 @@ mod tests {
         ) -> Result<DeleteResponse, OciRuntimeError> {
             let req = build_delete_request(&delete_args(name, force)).expect("req");
             let remover = DetectedCgroupRemover::new(|| Ok(FakeCgroup::default()));
-            delete_container(store, rec, &remover, &req)
+            delete_container(store, rec, &remover, &req, &DeleteOptions::new())
         }
 
         const FAKE_SCOPE: &str = "/user.slice/x.scope";
@@ -2440,7 +2450,7 @@ mod tests {
             let fake = Arc::new(FakeCgroup::default());
             let remover = counted(&fake, &detects);
             let req = build_delete_request(&delete_args("c1", false)).expect("req");
-            delete_container(&st, &rec, &remover, &req).expect("delete");
+            delete_container(&st, &rec, &remover, &req, &DeleteOptions::new()).expect("delete");
             assert_eq!(detects.load(Ordering::SeqCst), 0);
             assert!(fake.calls.lock().expect("lock").is_empty());
             let e = st.get(&GetStateRequest::new(id("c1"))).expect_err("gone");
@@ -2457,7 +2467,14 @@ mod tests {
             let fake = Arc::new(FakeCgroup::default());
             let remover = counted(&fake, &detects);
             let req = build_delete_request(&delete_args("c1", false)).expect("req");
-            delete_container(&st, &OpRecorder::new(), &remover, &req).expect("delete");
+            delete_container(
+                &st,
+                &OpRecorder::new(),
+                &remover,
+                &req,
+                &DeleteOptions::new(),
+            )
+            .expect("delete");
             assert_eq!(detects.load(Ordering::SeqCst), 1);
             assert_eq!(
                 *fake.calls.lock().expect("lock"),
@@ -2481,7 +2498,14 @@ mod tests {
             let detects = Arc::new(AtomicUsize::new(0));
             let remover = counted(&fake, &detects);
             let req = build_delete_request(&delete_args("c1", false)).expect("req");
-            delete_container(&st, &OpRecorder::new(), &remover, &req).expect("delete");
+            delete_container(
+                &st,
+                &OpRecorder::new(),
+                &remover,
+                &req,
+                &DeleteOptions::new(),
+            )
+            .expect("delete");
             assert_eq!(
                 *fake.calls.lock().expect("lock"),
                 vec![("remove_recorded", rev.value())]
@@ -2511,8 +2535,14 @@ mod tests {
             let detects = Arc::new(AtomicUsize::new(0));
             let remover = counted(&fake, &detects);
             let req = build_delete_request(&delete_args("c1", false)).expect("req");
-            let e =
-                delete_container(&st, &OpRecorder::new(), &remover, &req).expect_err("recorded");
+            let e = delete_container(
+                &st,
+                &OpRecorder::new(),
+                &remover,
+                &req,
+                &DeleteOptions::new(),
+            )
+            .expect_err("recorded");
             assert_eq!(e.code(), ErrorCode::FailedPrecondition);
             assert_eq!(e.exit_code().get(), 5);
             assert_eq!(fake.calls.lock().expect("lock").len(), 1);
@@ -2529,7 +2559,14 @@ mod tests {
                 Err(detect_error(ErrorCode::PermissionDenied))
             });
             let req = build_delete_request(&delete_args("c1", false)).expect("req");
-            let e = delete_container(&st, &OpRecorder::new(), &remover, &req).expect_err("denied");
+            let e = delete_container(
+                &st,
+                &OpRecorder::new(),
+                &remover,
+                &req,
+                &DeleteOptions::new(),
+            )
+            .expect_err("denied");
             assert_eq!(e.code(), ErrorCode::PermissionDenied);
             assert_eq!(e.exit_code().get(), 6);
             st.get(&GetStateRequest::new(id("c1"))).expect("kept");
@@ -2549,7 +2586,14 @@ mod tests {
             let detects = Arc::new(AtomicUsize::new(0));
             let remover = counted(&fake, &detects);
             let req = build_delete_request(&delete_args("c1", false)).expect("req");
-            let e = delete_container(&st, &OpRecorder::new(), &remover, &req).expect_err("remove");
+            let e = delete_container(
+                &st,
+                &OpRecorder::new(),
+                &remover,
+                &req,
+                &DeleteOptions::new(),
+            )
+            .expect_err("remove");
             assert_eq!(e.code(), ErrorCode::FailedPrecondition);
             st.get(&GetStateRequest::new(id("c1"))).expect("kept");
         }
@@ -3076,6 +3120,7 @@ mod tests {
                 &image.store,
                 &image.scope,
                 &req,
+                &DeleteOptions::new(),
             )
             .expect("delete");
             assert_eq!(container_refs(&image.store), Vec::<String>::new());
@@ -3399,6 +3444,7 @@ mod tests {
                 &image.store,
                 &crate::commands::image_refs::state_scope(&store_b).expect("scope b"),
                 &req,
+                &DeleteOptions::new(),
             )
             .expect("delete in b");
             assert_eq!(

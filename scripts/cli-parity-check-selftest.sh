@@ -1101,7 +1101,7 @@ expect_norm "exec stdout empty on success" x empty '<unexpected>:0'
 expect_line "B49 exec returns the command exit code" ok "B49${t}B${t}1${t}-${t}-"
 expect_line "B50 exec with a missing cwd" ok "B50${t}B${t}3${t}NOT_FOUND${t}-"
 expect_line "B51 exec with a relative cwd" ok "B51${t}B${t}2${t}INVALID_ARGUMENT${t}-"
-expect_line "B52 exec with a user name" ok "B52${t}B${t}2${t}INVALID_ARGUMENT${t}-"
+expect_line "B52 exec with an unknown user name" ok "B52${t}B${t}2${t}INVALID_ARGUMENT${t}-"
 expect_line "B53 exec on a stopped container" ok "B53${t}B${t}5${t}FAILED_PRECONDITION${t}-"
 expect_line "nonlinux B51 fails before the value check" nonlinux "B51${t}B${t}5${t}FAILED_PRECONDITION${t}-"
 # start が成功しない環境（nostart）は印だけを残す。

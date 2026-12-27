@@ -1,6 +1,7 @@
 //! rootfs の `/etc/passwd`・`/etc/group` から、`user[:group]` の指定を uid・gid へ解決する部品（SEC-1・SEC-5・OCI-1・CRI-2・#5864）。
 //!
-//! - 呼び出し元: `fandhe-container-cri` の `ImageRootfsSource`（イメージの User・`run_as_username`・補助グループ）
+//! - 呼び出し元: `fandhe-container-cri` の `ImageRootfsSource`（イメージの User・`run_as_username`・補助グループ）と、
+//!   `fandhe-container-cli` の `exec --user`
 //! - 信頼境界: rootfs の中身は信用しない。読み取りは [`read_rootfs_file_in`] の fd 起点で、symlink を辿らず、バイト数と行数に
 //!   上限を付ける。上限を超えた本文は切り捨てずエラーにする
 //! - 名前は行の第 1 フィールドとの完全一致の比較にだけ使い、パス要素にしない

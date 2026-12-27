@@ -18,13 +18,16 @@
 //!
 //! 作業ディレクトリ: `--cwd <絶対パス>`。省略時は `config.json` の `process.cwd`（#2712）。
 //!
-//! ユーザー（#2712・SEC-5）: `--user <UID>[:<GID>]`。数値だけで、GID の省略は 0。`additionalGids` は引き継がない。
-//! 省略時は `process.user`。
+//! ユーザー（#2712・#5864・SEC-5）: `--user <ユーザー>[:<グループ>]`。それぞれ数値か名前。省略時は `process.user`。
+//! - 名前を含むときは、コンテナの rootfs の `/etc/passwd`・`/etc/group` から引く（`resolve_named_user`）。グループの省略は
+//!   passwd の主グループ
+//! - 数値だけならファイルを読まず、GID の省略は 0（Docker は passwd の主グループを使う）
+//! - 補助グループは付けない（Docker は `/etc/group` で属するものを付ける）。`additionalGids` も引き継がない
+//!
 //! root 以外でも `/dev/stdout` や `/proc/self/fd/1` をパスで開き直せる（supervisor の `command_stdin_pipe`・
 //! `command_output_pipe`）。逆向き（stdin への書き込み・stdout の読み取り）と `O_RDWR` では、`CAP_DAC_OVERRIDE` が無ければ開けない。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - ユーザーの名前での指定（#5864）は無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。方式は
 //!   `docs/design/exec-without-supervisor.md` でオーナー承認待ち）。
 //! - sink が書き始めた後に詰まった失敗通知と、置き場の上限を超えた通知は出し直さない（`UndeliveredNotices`。SEC-4）。
@@ -63,7 +66,7 @@ mod linux {
     use std::ffi::{OsStr, OsString};
     use std::io::{IsTerminal as _, Read};
     use std::num::NonZeroU8;
-    use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+    use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
     use std::os::unix::fs::FileTypeExt as _;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::ExitStatusExt as _;
@@ -83,13 +86,17 @@ mod linux {
         ContainerId, ContainerState, ErrorCode, GetStateRequest, StateRecord, StateStore,
         TraitError,
     };
+    use fandhe_container_oci::layer::extract::ExtractRoot;
+    use fandhe_container_oci::layer::rootfs_user::{
+        EtcReadError, UserLookup, UserLookupError, parse_user_lookup, resolve_user,
+    };
     use fandhe_container_supervisor::container_options::env::EnvFile;
     use fandhe_container_supervisor::container_options::store::launch_env_for;
     use fandhe_container_supervisor::control::listener::effective_uid;
     use fandhe_container_supervisor::control::{ExecPidfdSource, production_exec_pidfd_source};
     use fandhe_container_supervisor::exec::{
         AuditedOutcome, ExecLaunchIo, ExecPtyEvent, ExecPtyHook, ExecRequest, ExecStdio,
-        command_output_pipe, command_stdin_pipe, default_audit_sink,
+        command_output_pipe, command_stdin_pipe, default_audit_sink, identify_pid1_with_pidfd,
         run_command_with_pidfd_output_notify,
     };
     use fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS;
@@ -218,9 +225,82 @@ mod linux {
         Some((num(uid)?, num(gid)?))
     }
 
+    /// 名前を含む `--user` の、解決するまでの仮の ID。どの ID 写像にも入らない値なので、解決しないまま実行役へ渡っても
+    /// 拒否される（`process.user` で動かない。SEC-5）。
+    const UNRESOLVED_USER: ProcessIds = ProcessIds {
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+
+    const MSG_USER_ROOT_UNREADABLE: &str =
+        "cannot open the container root filesystem to look up the exec user";
+
+    /// 名前を含む `--user` の形を解く。数値だけの指定と、形に合わない値は `None`。
+    fn parse_named_user(user: &str) -> Option<UserLookup> {
+        match parse_uid_gid(user) {
+            Some(_) => None,
+            None => parse_user_lookup(user),
+        }
+    }
+
+    /// 名前を含む `--user` を、コンテナの PID 1 の根（`/proc/<pid>/root`）の passwd・group で解決する（SEC-1・SEC-5・#5864）。
+    ///
+    /// - 前提: 根を開いた後に、`pidfd` のプロセスが記録の pid のまま生きていることを確かめる（pid の再利用で別の根を読まない）
+    /// - 確かめられなければ仮の ID のまま返す。実行役が同じ検査で拒否し、違反なら監査に 1 件残す（SEC-4）
+    /// - エラー: 名前が無い・ファイルを安全に読めない。どちらもコマンドは起動しない
+    fn resolve_named_user(
+        record: &StateRecord,
+        pidfd: BorrowedFd<'_>,
+        lookup: &UserLookup,
+    ) -> Result<ProcessIds, TraitError> {
+        let pid = record.status().pid().map_or(0, u32::from);
+        let root = std::fs::File::open(format!("/proc/{pid}/root"));
+        if identify_pid1_with_pidfd(record, pidfd).is_err() {
+            return Ok(UNRESOLVED_USER);
+        }
+        let root = root.map_err(|_| {
+            TraitError::new(ErrorCode::FailedPrecondition, MSG_USER_ROOT_UNREADABLE)
+        })?;
+        lookup_user_in(&root, lookup)
+    }
+
+    /// 開いたディレクトリ `root` の passwd・group で `lookup` を解決する。利用者の値は message に入れない。
+    fn lookup_user_in(root: &std::fs::File, lookup: &UserLookup) -> Result<ProcessIds, TraitError> {
+        let link = format!("/proc/self/fd/{}", root.as_raw_fd());
+        let root = ExtractRoot::open_proc_fd_link(Path::new(&link)).map_err(|e| {
+            TraitError::new(
+                super::super::image::map_code(e.code()),
+                MSG_USER_ROOT_UNREADABLE,
+            )
+        })?;
+        let (uid, gid) = resolve_user(&root, lookup).map_err(|e| {
+            let (code, message) = match e {
+                UserLookupError::UserNotFound => (
+                    ErrorCode::InvalidArgument,
+                    "the exec user is not in /etc/passwd of the container",
+                ),
+                UserLookupError::GroupNotFound => (
+                    ErrorCode::InvalidArgument,
+                    "the exec group is not in /etc/group of the container",
+                ),
+                UserLookupError::Unreadable(EtcReadError::Untrusted) => (
+                    ErrorCode::FailedPrecondition,
+                    "/etc/passwd or /etc/group of the container is not a readable plain file within the size limit",
+                ),
+                UserLookupError::Unreadable(EtcReadError::Unsupported) => (
+                    ErrorCode::Unimplemented,
+                    "this host cannot read /etc/passwd of the container safely",
+                ),
+            };
+            TraitError::new(code, message)
+        })?;
+        Ok(ProcessIds { uid, gid })
+    }
+
     /// 要求を構築する（`ExecRequest::new` がパスの形・argv・件数・長さ・NUL を検証する）。環境変数は `--env-file`（指定順）、
     /// `--env` の順に、上限を検証して足す（後勝ちなので `--env` が常に勝つ。`create` と同じ優先順）。
     /// `--cwd` が無ければ `with_cwd` を呼ばない（`/` を渡すと `process.cwd` を上書きする）。`--user` も同じ。
+    /// 名前を含む `--user` は [`UNRESOLVED_USER`] にしておき、`run_exec_inner` が実行役の直前に解決する。
     fn build_request(
         args: &ExecArgs,
         read: impl FnOnce(&[PathBuf]) -> Result<Vec<EnvFile>, TraitError>,
@@ -231,13 +311,17 @@ mod linux {
             request = request.with_cwd(cwd)?;
         }
         if let Some(user) = &args.user {
-            let (uid, gid) = parse_uid_gid(user).ok_or_else(|| {
-                TraitError::new(
-                    ErrorCode::InvalidArgument,
-                    "the exec user must be a numeric UID or UID:GID",
-                )
-            })?;
-            request = request.with_user(ProcessIds { uid, gid });
+            let ids = match parse_uid_gid(user) {
+                Some((uid, gid)) => ProcessIds { uid, gid },
+                None if parse_named_user(user).is_some() => UNRESOLVED_USER,
+                None => {
+                    return Err(TraitError::new(
+                        ErrorCode::InvalidArgument,
+                        "the exec user must be user[:group], each a name or a numeric ID",
+                    ));
+                }
+            };
+            request = request.with_user(ids);
         }
         if args.tty {
             request = request.with_terminal(terminal::initial_size());
@@ -265,7 +349,8 @@ mod linux {
     ///   `OCI_EXIT_*`（1〜10）に写し、stderr に `{"code","message"}` の 1 行を出す。
     /// - `--cwd`・`process.cwd` の拒否も同じ: 規則に反する値・symlink・非ディレクトリは 2、不在は 3（コンテナの不在と同じ
     ///   コードで、message の段 `working_dir` で見分ける）。コマンドは起動しない。
-    /// - `--user` の拒否は 2（数値の `UID[:GID]` でない・コンテナの ID 写像の外）。コマンドは起動しない。
+    /// - `--user` の拒否は 2（形に合わない・passwd / group に無い名前・コンテナの ID 写像の外）。passwd / group が symlink・
+    ///   上限超えなどで読めなければ 5。コマンドは起動しない。
     /// - コマンド自身の終了コード 1〜10 は `OCI_EXIT_*` と重なり、**確実には見分けられない**。基盤側の失敗は stderr の
     ///   最後に構造化エラー行を出すが、コマンドの stderr も同じ所へ流れ、同じ形の行を書ける。コマンドの stderr が改行で
     ///   終わらなければ、エラー行はその行の続きに出る。
@@ -1185,7 +1270,15 @@ mod linux {
             }
         };
         let run: &Runner<'_> = &|record, pidfd, request, ctx, timeout, audit| {
-            production_runner(record, pidfd, request, ctx, timeout, audit, io)
+            let Some(lookup) = args.user.as_deref().and_then(parse_named_user) else {
+                return production_runner(record, pidfd, request, ctx, timeout, audit, io);
+            };
+            let started = Instant::now();
+            let ids = resolve_named_user(record, pidfd, &lookup)
+                .map_err(AuditedRejection::not_applicable)?;
+            let request = request.clone().with_user(ids);
+            let timeout = timeout.saturating_sub(started.elapsed());
+            production_runner(record, pidfd, &request, ctx, timeout, audit, io)
         };
         let source = production_exec_pidfd_source(&store);
         let (source, runner): (&dyn ExecPidfdSource, &Runner<'_>) = (source.as_ref(), run);

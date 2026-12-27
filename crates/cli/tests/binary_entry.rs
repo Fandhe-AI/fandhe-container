@@ -1989,25 +1989,27 @@ fn oci1_sup6_2712_cwd_is_validated_before_the_rerun() {
     assert!(stderr.ends_with(REJECTED_JSON), "{stderr}");
 }
 
-/// SUP-6・SEC-5・CLI-1（#2712）: `--user` の数値でない値は、委譲スコープでの再実行より前に INVALID_ARGUMENT（2）。
-/// 数値は再実行した内側の実行役（拒否を返す偽物）まで届く。
+/// SUP-6・SEC-5・CLI-1（#2712）: `--user` の形に合わない値は、委譲スコープでの再実行より前に INVALID_ARGUMENT（2）。
+/// 数値と名前（#5864）は再実行した内側の実行役（拒否を返す偽物）まで届く。
 #[cfg(target_os = "linux")]
 #[test]
 fn sup6_sec5_2712_user_is_validated_before_the_rerun() {
     let t = ExecRerun::new("rr-user");
     let inner = "FANDHE_CONTAINER_TEST_EXEC_REJECT=1 exec \"$@\"";
-    let invalid = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"the exec user must be a numeric UID or UID:GID\"}\n";
-    for bad in ["", "nobody", "1000:", "4294967296"] {
+    let invalid = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"the exec user must be user[:group], each a name or a numeric ID\"}\n";
+    for bad in ["", "app/x", "1000:", "4294967296"] {
         // 再実行に進めば 97 で終わるので、外側で止まったと分かる。
         let out = t.run_with("exit 97", &["--user", bad]);
         assert_eq!(out.status.code(), Some(2), "{bad:?}");
         assert!(out.stdout.is_empty(), "{bad:?}");
         assert_eq!(String::from_utf8_lossy(&out.stderr), invalid, "{bad:?}");
     }
-    let out = t.run_with(inner, &["--user", "1000:2000"]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(6), "{stderr}");
-    assert!(stderr.ends_with(REJECTED_JSON), "{stderr}");
+    for user in ["1000:2000", "nobody", "0:root"] {
+        let out = t.run_with(inner, &["--user", user]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(6), "{user}: {stderr}");
+        assert!(stderr.ends_with(REJECTED_JSON), "{user}: {stderr}");
+    }
 }
 
 /// 自プロセスの上限を下げ、以後は子もスレッドも作れなくするシナリオの 1 行（#4929）。

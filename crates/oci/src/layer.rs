@@ -23,6 +23,7 @@ pub mod extract;
 pub mod extract_identity;
 pub mod idmap;
 mod rootfs_read;
+pub mod rootfs_user;
 
 pub use rootfs_read::{read_rootfs_file, read_rootfs_file_if, read_rootfs_file_in};
 

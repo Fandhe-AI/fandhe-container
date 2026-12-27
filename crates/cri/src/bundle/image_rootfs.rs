@@ -45,9 +45,11 @@ use fandhe_container_oci::layer::extract::{
     ExtractBudget, ExtractLimits, ExtractOptions, ExtractRoot, ImageLayer,
     extract_image_layers_confined_in,
 };
-use fandhe_container_oci::layer::{
-    BlobFileFacts, VerifiedLayerBlob, check_blob_trust, read_rootfs_file_in,
+use fandhe_container_oci::layer::rootfs_user::{
+    EtcReadError, IdPart, UserLookup, group_memberships, parse_id_part, parse_user_lookup,
+    passwd_entry, passwd_name_of, read_etc, resolve_user,
 };
+use fandhe_container_oci::layer::{BlobFileFacts, VerifiedLayerBlob, check_blob_trust};
 use fandhe_container_oci::manifest::MAX_LAYERS;
 use fandhe_container_oci::reference::Digest;
 
@@ -66,14 +68,6 @@ use crate::runtime::v1::ImageSpec;
 pub const DEFAULT_ROOTFS_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// `ImageSpec.annotations` の件数上限（本実装は使わないが、確保前に上限を検証する）。
 const MAX_ANNOTATIONS: usize = 64;
-/// イメージの User の数値 1 項目の最大桁数（`u32` の 10 桁）。
-const MAX_ID_DIGITS: usize = 10;
-/// `/etc/passwd`・`/etc/group` 1 ファイルの読み取り上限（REPAIR-5・SEC-1）。
-const MAX_ETC_FILE_BYTES: u64 = 1 << 20;
-/// 上記ファイルの行数の上限（超過は未解決。切り捨てない）。
-const MAX_ETC_LINES: usize = 65_536;
-/// 名前 1 件の最大バイト数。
-const MAX_NAME_BYTES: usize = 256;
 
 /// 展開に使う設定の束。`PullConfig` の対応する項目と同じ値を渡せる（pull と create で展開設定が食い違うと、
 /// 記録の照合で `FAILED_PRECONDITION` になるため、1 か所から配る。本番の値の配線の前提は #2534 の記述を参照）。
@@ -553,132 +547,17 @@ fn parse_user(user: &str) -> Result<(Option<(u32, u32)>, bool), CriError> {
         return Ok((None, false));
     }
     let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let id = |s: &str| -> Result<u32, CriError> {
-        if s.len() > MAX_ID_DIGITS {
-            return Err(CriError::invalid_argument("image user is invalid"));
-        }
-        s.parse::<u32>()
-            .map_err(|_| CriError::invalid_argument("image user is invalid"))
-    };
     match user.split_once(':') {
-        Some((u, g)) if numeric(u) && numeric(g) => Ok((Some((id(u)?, id(g)?)), false)),
+        Some((u, g)) if numeric(u) && numeric(g) => match parse_user_lookup(user) {
+            Some(UserLookup {
+                user: IdPart::Id(uid),
+                group: Some(IdPart::Id(gid)),
+            }) => Ok((Some((uid, gid)), false)),
+            _ => Err(CriError::invalid_argument("image user is invalid")),
+        },
         // 名前・uid のみ・名前つきの組は、passwd / group の解決が要るため未解決（拒否される）。
         _ => Ok((None, true)),
     }
-}
-
-/// User の 1 項目（uid / gid のどちらでも使う）。名前は passwd / group で引く。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum IdPart {
-    Id(u32),
-    Name(String),
-}
-
-/// 解決が要る User の指定（`user[:group]`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UserLookup {
-    user: IdPart,
-    group: Option<IdPart>,
-}
-
-fn parse_id_part(s: &str) -> Option<IdPart> {
-    if s.is_empty() {
-        return None;
-    }
-    if s.bytes().all(|b| b.is_ascii_digit()) {
-        if s.len() > MAX_ID_DIGITS {
-            return None;
-        }
-        return s.parse::<u32>().ok().map(IdPart::Id);
-    }
-    if s.len() > MAX_NAME_BYTES || s.bytes().any(|b| matches!(b, 0 | b':' | b'\n' | b'/')) {
-        return None;
-    }
-    Some(IdPart::Name(s.to_owned()))
-}
-
-/// 形式が不正なら `None`（未解決のまま拒否される）。
-fn parse_user_lookup(user: &str) -> Option<UserLookup> {
-    match user.split_once(':') {
-        None => Some(UserLookup {
-            user: parse_id_part(user)?,
-            group: None,
-        }),
-        Some((u, g)) => Some(UserLookup {
-            user: parse_id_part(u)?,
-            group: Some(parse_id_part(g)?),
-        }),
-    }
-}
-
-/// passwd / group の行を走査する。空行・コメント・NIS（`+` `-`）行・UTF-8 でない行は読み飛ばす。
-fn etc_fields(body: &[u8]) -> impl Iterator<Item = Vec<&str>> {
-    body.split(|b| *b == b'\n')
-        .filter_map(|l| std::str::from_utf8(l).ok())
-        .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| !l.is_empty() && !l.starts_with(['#', '+', '-']))
-        .map(|l| l.split(':').collect::<Vec<_>>())
-}
-
-/// passwd から `(uid, gid)` を引く（`by_name` か uid）。形式が崩れた行は読み飛ばし、最初の一致を採る。
-fn passwd_entry(body: &[u8], key: &IdPart) -> Option<(u32, u32)> {
-    etc_fields(body).find_map(|f| {
-        let (name, uid, gid) = (
-            f.first()?,
-            f.get(2)?.parse::<u32>().ok()?,
-            f.get(3)?.parse::<u32>().ok()?,
-        );
-        match key {
-            IdPart::Name(n) if n == name => Some((uid, gid)),
-            IdPart::Id(u) if *u == uid => Some((uid, gid)),
-            _ => None,
-        }
-    })
-}
-
-/// group から gid を名前で引く。
-fn group_gid(body: &[u8], name: &str) -> Option<u32> {
-    etc_fields(body).find_map(|f| {
-        if *f.first()? == name {
-            f.get(2)?.parse::<u32>().ok()
-        } else {
-            None
-        }
-    })
-}
-
-/// passwd から uid の最初の一致の名前を引く（形式が崩れた行は読み飛ばす）。
-fn passwd_name_of(body: &[u8], uid: u32) -> Option<String> {
-    etc_fields(body).find_map(|f| {
-        let (name, id) = (f.first()?, f.get(2)?.parse::<u32>().ok()?);
-        // 空の名前は不正エントリとして除く（空名が group の空メンバーに一致するのを防ぐ。#2667・SEC-5）。
-        (id == uid && !name.is_empty()).then(|| (*name).to_owned())
-    })
-}
-
-/// group から、第 4 フィールド（メンバー一覧）に `user` を含む行の gid を行順に集める（重複は除く）。
-///
-/// グループ名が `user` と同じ行は除く（containerd の `WithAdditionalGIDs` と同じ。#2667）。形式が崩れた行は読み飛ばす。
-fn group_memberships(body: &[u8], user: &str) -> Vec<u32> {
-    // 空の検索名は空メンバー（`root:x:0:`）に一致して無関係な gid を混入させるため、何も返さない。
-    if user.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<u32> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for f in etc_fields(body) {
-        let (Some(name), Some(gid), Some(members)) = (
-            f.first(),
-            f.get(2).and_then(|g| g.parse::<u32>().ok()),
-            f.get(3),
-        ) else {
-            continue;
-        };
-        if *name != user && members.split(',').any(|m| m == user) && seen.insert(gid) {
-            out.push(gid);
-        }
-    }
-    out
 }
 
 /// `read_etc` の失敗を CRI のエラーへ写す（`Unsupported` は `UNIMPLEMENTED`、`Untrusted` は `FAILED_PRECONDITION`。
@@ -761,33 +640,6 @@ fn resolve_image_groups(
         .unwrap_or_default())
 }
 
-/// rootfs の `etc/<file>` を、根の fd 起点（`read_rootfs_file_in`）で読む。`Ok(None)` は不在、`Err` は読めない（呼び出し側が未解決にする）。
-fn read_etc(rootfs: &ExtractRoot, file: &str) -> Result<Option<Vec<u8>>, EtcReadError> {
-    let body = read_rootfs_file_in(rootfs, &["etc", file], MAX_ETC_FILE_BYTES).map_err(|e| {
-        if e.code() == OciErrorCode::Unimplemented {
-            EtcReadError::Unsupported
-        } else {
-            EtcReadError::Untrusted
-        }
-    })?;
-    // 行数上限を超える本文は切り捨てず未解決にする（後続行の取りこぼしで gid が 0 に落ちるのを防ぐ）。
-    if let Some(b) = &body
-        && b.split(|c| *c == b'\n').count() > MAX_ETC_LINES
-    {
-        return Err(EtcReadError::Untrusted);
-    }
-    Ok(body)
-}
-
-/// `read_etc` の失敗の種類。`run_as_username` は両者でエラーコードを分ける（#2664）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EtcReadError {
-    /// `openat2` 不可・非対応 OS など、安全に読む手段が無い（`UNIMPLEMENTED`）。
-    Unsupported,
-    /// symlink・FIFO・上限超過など、安全に読めない（`FAILED_PRECONDITION`）。
-    Untrusted,
-}
-
 /// CRI の `run_as_username` を rootfs の `/etc/passwd` で `(uid, gid)` へ解決する（#2664・CRI-2・SEC-5）。
 ///
 /// 名前は passwd の第 1 フィールドとの完全一致比較にだけ使い、パス要素にしない。見つからない・passwd が無い場合は
@@ -814,35 +666,6 @@ fn resolve_run_as_username(rootfs: &ExtractRoot, name: &str) -> Result<(u32, u32
     body.as_deref()
         .and_then(|b| passwd_entry(b, &key))
         .ok_or_else(|| CriError::invalid_argument("run_as_username is not present in the image"))
-}
-
-/// 名前・uid のみの User を `(uid, gid)` へ解決する。解決できなければ `None`（未解決）。
-///
-/// uid のみで passwd に行が無い（または passwd が無い）ときは gid 0（runc / containerd と同じ。uid は root にしない）。
-/// passwd / group が読めない（symlink・FIFO・上限超過等）ときは gid 0 へ落とさず未解決にする。
-fn resolve_user(rootfs: &ExtractRoot, lookup: &UserLookup) -> Option<(u32, u32)> {
-    let passwd = match &lookup.user {
-        IdPart::Id(_) if matches!(lookup.group, Some(IdPart::Id(_))) => None,
-        _ => Some(read_etc(rootfs, "passwd").ok()?),
-    };
-    let found = passwd
-        .as_ref()
-        .and_then(|b| b.as_deref())
-        .and_then(|b| passwd_entry(b, &lookup.user));
-    let uid = match (&lookup.user, found) {
-        (_, Some((uid, _))) => uid,
-        (IdPart::Id(u), None) => *u,
-        (IdPart::Name(_), None) => return None,
-    };
-    let gid = match &lookup.group {
-        Some(IdPart::Id(g)) => *g,
-        Some(IdPart::Name(n)) => {
-            let body = read_etc(rootfs, "group").ok()??;
-            group_gid(&body, n)?
-        }
-        None => found.map_or(0, |(_, g)| g),
-    };
-    Some((uid, gid))
 }
 
 impl RootfsSource for ImageRootfsSource {
@@ -996,7 +819,7 @@ impl RootfsSource for ImageRootfsSource {
                 if user.run_as_username.is_none()
                     && defaults.user_unresolved
                     && let Some(lookup) = parse_user_lookup(process.user())
-                    && let Some(ids) = resolve_user(&root, &lookup)
+                    && let Ok(ids) = resolve_user(&root, &lookup)
                 {
                     defaults.user = Some(ids);
                     defaults.user_unresolved = false;
@@ -1073,6 +896,21 @@ impl RootfsSource for ImageRootfsSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fandhe_container_oci::layer::rootfs_user::MAX_NAME_BYTES;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    use fandhe_container_oci::layer::rootfs_user::{self, MAX_ETC_LINES};
+
+    /// 本番と同じく、失敗の種類を区別せず未解決にする。
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn resolve_user(rootfs: &ExtractRoot, lookup: &UserLookup) -> Option<(u32, u32)> {
+        rootfs_user::resolve_user(rootfs, lookup).ok()
+    }
 
     fn process(user: &str, wd: &str) -> ImageProcessConfig {
         let body = format!(r#"{{"config":{{"User":"{user}","WorkingDir":"{wd}"}}}}"#);
@@ -1093,6 +931,10 @@ mod tests {
         assert_eq!(get("1000:staff").unwrap(), (None, true));
         assert_eq!(
             get("4294967296:0").unwrap_err().code(),
+            crate::error::CriErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            get("00000000001:0").unwrap_err().code(),
             crate::error::CriErrorCode::InvalidArgument
         );
         assert_eq!(get("4294967295:1").unwrap(), (Some((u32::MAX, 1)), false));
@@ -1301,6 +1143,59 @@ mod tests {
         std::os::unix::fs::symlink("/etc/passwd", r.join("etc/passwd")).unwrap();
         assert_eq!(resolve_user(&r, &parse_user_lookup("1000").unwrap()), None);
         assert_eq!(resolve_user(&r, &parse_user_lookup("root").unwrap()), None);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// REPAIR-5・SEC-1・SEC-5: 1 MiB ちょうどの passwd は読み、1 バイトでも超えれば切り詰めずに未解決・拒否にする。
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn repair5_passwd_over_byte_limit_is_unresolved() {
+        const LIMIT: usize = 1 << 20;
+        let entry = "app:x:1000:1001::/h:/bin/sh\n";
+        let padded = |len: usize| format!("{entry}#{}", "a".repeat(len - entry.len() - 1));
+        let r = lookup_rootfs(Some(&padded(LIMIT)), None);
+        let app = parse_user_lookup("app").unwrap();
+        assert_eq!(resolve_user(&r, &app), Some((1000, 1001)));
+        assert_eq!(resolve_run_as_username(&r, "app").unwrap(), (1000, 1001));
+        std::fs::write(r.join("etc/passwd"), padded(LIMIT + 1)).unwrap();
+        assert_eq!(resolve_user(&r, &app), None);
+        assert_eq!(
+            resolve_run_as_username(&r, "app").unwrap_err().code(),
+            crate::error::CriErrorCode::FailedPrecondition
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// SEC-1・SEC-5: group が無い・symlink・通常ファイルでない・上限超えなら、グループ名は未解決。数値の GID は group を読まない。
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn sec1_unreadable_group_is_unresolved() {
+        let r = lookup_rootfs(Some(PASSWD), None);
+        let group = r.join("etc/group");
+        let check = |what: &str| {
+            let get = |u: &str| resolve_user(&r, &parse_user_lookup(u).unwrap());
+            assert_eq!(get("app:staff"), None, "{what}");
+            assert_eq!(get("1000:staff"), None, "{what}");
+            assert_eq!(get("app:60"), Some((1000, 60)), "{what}");
+        };
+        check("absent");
+        std::fs::write(r.join("outside"), GROUP).unwrap();
+        std::os::unix::fs::symlink(r.join("outside"), &group).unwrap();
+        check("symlink");
+        std::fs::remove_file(&group).unwrap();
+        std::fs::create_dir(&group).unwrap();
+        check("directory");
+        std::fs::remove_dir(&group).unwrap();
+        std::fs::write(&group, format!("{GROUP}#{}", "a".repeat(1 << 20))).unwrap();
+        check("over the byte limit");
+        std::fs::write(&group, format!("{GROUP}{}", "\n".repeat(MAX_ETC_LINES))).unwrap();
+        check("over the line limit");
         let _ = std::fs::remove_dir_all(&r);
     }
 

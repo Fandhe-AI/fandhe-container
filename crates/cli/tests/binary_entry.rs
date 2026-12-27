@@ -1724,7 +1724,7 @@ fn sup6_cli1_5863_interactive_terminal_is_raw_and_restored() {
 }
 
 /// SUP-6・CLI-1（#5863）: `--tty` は利用者の端末の始めの大きさを内側へ渡し、途中で変えた大きさをコンテナの端末へ写して
-/// コマンドへ `SIGWINCH` を届ける。どちらも端末でなければ大きさを渡さない。
+/// コマンドへ `SIGWINCH` を届ける。どちらも端末でなければ大きさを渡さず、起動した環境に残る同名の変数も継承しない（#5983）。
 #[cfg(target_os = "linux")]
 #[test]
 fn sup6_cli1_5863_window_size_is_passed_and_followed() {
@@ -1751,9 +1751,14 @@ fn sup6_cli1_5863_window_size_is_passed_and_followed() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "45 132\r\n", "{flag}");
         assert_eq!(out.status.code(), Some(3), "{flag}");
     }
-    let out = t.run_with(&scenario("lines"), &["-t"]);
-    assert_eq!(out.status.code(), Some(3));
-    assert_eq!(std::fs::read_to_string(&seen).expect("seen"), "unset");
+    for inherited in [None, Some("50 200")] {
+        let mut command = t.command(&scenario("lines"), &["-t"]);
+        command.envs(inherited.map(|size| ("FANDHE_CONTAINER_EXEC_WINDOW_SIZE", size)));
+        let out = collect(command.spawn().expect("spawn"));
+        assert_eq!(out.status.code(), Some(3), "{inherited:?}");
+        let passed = std::fs::read_to_string(&seen).expect("seen");
+        assert_eq!(passed, "unset", "{inherited:?}");
+    }
 }
 
 /// CLI-1・ERR-1（#5863）: 標準入力が端末でない `-i -t` は、再実行の前に FAILED_PRECONDITION（5）で断る（docker/cli と同じ）。

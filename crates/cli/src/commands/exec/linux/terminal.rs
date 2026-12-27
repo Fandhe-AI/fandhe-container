@@ -85,11 +85,14 @@ pub(super) struct Window {
 }
 
 impl Window {
-    /// 今の大きさを、内側が始めの大きさに使うよう `cmd` へ渡す。
+    /// 今の大きさを、内側が始めの大きさに使うよう `cmd` へ渡す。大きさが分からなければ、CLI を起動した環境に残る同名の
+    /// 変数を内側へ継承させない（継承すると、その値がコンテナの端末の始めの大きさになる。#5983）。
     pub(super) fn start(cmd: &mut Command) -> Self {
         let applied = user_size();
         if let Some(size) = applied {
             cmd.env(WINDOW_SIZE_ENV, format!("{} {}", size.rows(), size.cols()));
+        } else {
+            cmd.env_remove(WINDOW_SIZE_ENV);
         }
         Self {
             applied,

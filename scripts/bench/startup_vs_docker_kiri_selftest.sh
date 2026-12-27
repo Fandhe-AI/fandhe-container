@@ -30,7 +30,7 @@ mk() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$1"; chmod +x "$1"; }
   mk "${stub}/journalctl" 'echo "kiri-journal"'
   mk "${stub}/systemctl" 'echo "systemctl $*" >>"${SELFTEST_LOG}"; [ "$1" != --user ]'
   mk "${stub}/systemd-run" 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
-  mk "${stub}/cc" 'while [ "$1" != -o ]; do shift; done; printf 12345 >"$2"'
+  mk "${stub}/cc" 'cat >/dev/null; while [ "$1" != -o ]; do shift; done; printf 12345 >"$2"'
   mk "${stub}/docker" 'kind=docker
 if [ "$1" = -H ]; then case "$2" in */kiri/*) kind=kiri ;; esac; shift 2; fi
 case "$1" in

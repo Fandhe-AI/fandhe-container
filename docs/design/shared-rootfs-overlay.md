@@ -4,9 +4,9 @@
 ファイル由来のページ（Pss_File）を 1 組にする設計案（#5395・#4655。OCI-2・CORE-8・CORE-9・SEC-1・OCI-4・IO-5・SEC-5・OCI-7）。
 
 > **位置づけ**: `unsafe` の個別承認（D2）は 2026-12-10 に出た（[PR #5396 のコメント](https://github.com/Fandhe-AI/fandhe-container/pull/5396#issuecomment-7577581762)）。
-> 本方式は既定で無効の opt-in（`create --image ... --rootfs-overlay`。D3）として入っており、
-> 既定の経路はコンテナごとの展開（[image-rootfs-lifetime.md](image-rootfs-lifetime.md)）のまま。
-> 2026-12-28 に、共有を既定にすると利用者が決めた（下の「判断事項」）。`up` から切り替える（#5999）。
+> 2026-12-28 に、共有を既定にすると利用者が決めた（下の「判断事項」）。`up` は本方式が既定で、
+> `up --unpack` がコンテナごとの展開（[image-rootfs-lifetime.md](image-rootfs-lifetime.md)）に戻す（#5999）。
+> CRI の既定はコンテナごとの展開のまま。`create` は方式を引数で選ぶ（`--rootfs-overlay` か `--unpack`）。
 
 ## 困りごと
 
@@ -55,7 +55,7 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 | 層の渡し方 | 下位層・上位層・workdir は固定済みの `O_PATH` fd を `/proc/thread-self/fd/<n>` の文字列で渡す。文字列は整数から作り、利用者の文字列を含めない（`,`・`:` の注入が無い） |
 | 固定のオプション | `redirect_dir=nofollow`・`metacopy=off`・`index=off`・`xino=off`・`nfs_export=off` を値つきで渡し、モジュールパラメータや Kconfig の既定に頼らない（`redirect_dir=off` は Kconfig によって追従が残るため `nofollow`）。`userxattr` は常に付ける（入れ子の user namespace で動く rootful も `trusted.*` を書けないため）。組み合わせの受理は実装の PR で確かめる |
 | マウントの属性 | `fsmount` の attr で最初から `nodev` を付ける。overlay のマウントの属性は自分の vfsmount の flag だけで決まり、層のマウントの `nosuid`・`noexec` は見ない（exec の検査も overlay のマウントの flag を見る）。そこで lower と upper の `fstatfs` の `ST_NOSUID`・`ST_NOEXEC` の OR を attr へ写す（どちらか一方の層の属性も落とさない。core の `exec/overlay_rootfs.rs`） |
-| 有効化 | 既定は無効の opt-in（D3）。使えない環境では明示エラーにし、黙って展開の経路へ戻さない |
+| 有効化 | `up` は既定で有効（#5999。`--unpack` で外す）、CRI は既定で無効。使えない環境では明示エラーにし、黙って展開の経路へ戻さない |
 
 ## 安全の見直し
 

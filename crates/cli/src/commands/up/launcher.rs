@@ -1,4 +1,4 @@
-//! `up` の本番 `ServiceLauncher`: bundle を用意して CLI 自身の `create --unpack` → `start` を子プロセスで呼ぶ
+//! `up` の本番 `ServiceLauncher`: bundle を用意して CLI 自身の `create` → `start` を子プロセスで呼ぶ
 //! （STACK-8・SUP-1・SEC-1・REPAIR-5・TASK-155・TASK-157）。
 //!
 //! stack の `up()` が依存順に 1 サービスずつ [`ProductionServiceLauncher::launch`] を呼ぶ。サービスごとに (1) bundle の
@@ -7,6 +7,9 @@
 //! 期限つきで待つ、(4) 成功したら台帳へ記録してから `start_argv` で `start` を
 //! 期限つきで待つ。状態ストアの作成・supervisor の起動は子の `create` / `start` が既存の経路で行うため、
 //! `up` は同じ前提・同じ検査をそのまま継承する。
+//!
+//! rootfs は既定で同じイメージの下位層を共有し（`create --rootfs-overlay`）、`up --unpack` ならサービスごとに複製する
+//! （OCI-2・#5999）。共有の失敗を黙って複製へ戻さず、`start` の失敗の文言で `--unpack` を案内する。
 //!
 //! 契約（`ServiceLauncher` の契約への対応）・子の終了コード・残余は `ProductionServiceLauncher::launch` の doc。
 
@@ -47,6 +50,8 @@ pub(super) struct ProductionServiceLauncher {
     /// ユーザー定義名のネットワークに付くサービスの `create` にだけ足すグローバルオプション（pasta）。
     pasta_args: Vec<OsString>,
     image_root: PathBuf,
+    /// `up --unpack`（[`CreateArgvContext::unpack`]）。
+    unpack: bool,
     /// 開いた状態ストアの正規パス（bundle の置き場の根）。
     state_root: PathBuf,
     /// `state_root` の状態ストア。書く直前に、bundle がほかのコンテナに使われていないかを確かめる。
@@ -63,6 +68,7 @@ pub(super) struct LauncherConfig {
     pub(super) global_args: Vec<OsString>,
     pub(super) pasta_args: Vec<OsString>,
     pub(super) image_root: PathBuf,
+    pub(super) unpack: bool,
     pub(super) state_root: PathBuf,
     pub(super) store: Arc<dyn StateStore>,
     pub(super) prepared: BTreeMap<String, Prepared>,
@@ -89,6 +95,7 @@ impl ProductionServiceLauncher {
             global_args: c.global_args,
             pasta_args: c.pasta_args,
             image_root: c.image_root,
+            unpack: c.unpack,
             state_root: c.state_root,
             store: c.store,
             prepared: c.prepared,
@@ -205,6 +212,8 @@ enum Phase {
     Bundle,
     Create,
     Start,
+    /// 共有の rootfs（`create --rootfs-overlay`）の `start`。
+    StartShared,
 }
 
 impl Phase {
@@ -212,7 +221,12 @@ impl Phase {
         let message = match self {
             Phase::Bundle => "failed to prepare the service bundle",
             Phase::Create => "the create subprocess failed",
-            Phase::Start => "the start subprocess failed",
+            // 段の名前は子の構造化エラーの行に出る（stderr は継承。`up` は中身を読まない）。
+            Phase::StartShared if exit.is_some() => {
+                "the start subprocess failed; if it failed in the prepare_rootfs stage, \
+                 the state root may not support a shared rootfs: run down, then up with --unpack"
+            }
+            Phase::Start | Phase::StartShared => "the start subprocess failed",
         };
         let e = LaunchError::new(code.as_str(), message);
         match exit {
@@ -276,7 +290,7 @@ impl ServiceLauncher for ProductionServiceLauncher {
             project_dir: &paths.env_dir,
             bundle: &paths.bundle,
             image_root: &self.image_root,
-            unpack: true,
+            unpack: self.unpack,
         };
         let create = create_argv(&argv_spec(&p.spec), request.network(), &ctx)
             .map_err(|e| e.to_launch_error())?;
@@ -294,7 +308,12 @@ impl ServiceLauncher for ProductionServiceLauncher {
             .try_borrow_mut()
             .map_err(|_| Phase::Create.failure(ErrorCode::Internal, None))?
             .record(service, p.id.clone());
-        self.run_child(&[], &start_argv(&p.id), self.start_deadline, Phase::Start)?;
+        let phase = if self.unpack {
+            Phase::Start
+        } else {
+            Phase::StartShared
+        };
+        self.run_child(&[], &start_argv(&p.id), self.start_deadline, phase)?;
         Ok(LaunchedService::new(service, p.id.as_str()))
     }
 }
@@ -479,6 +498,7 @@ image = "example/db:1"
                 vec![]
             },
             image_root: PathBuf::from("/imgroot"),
+            unpack: false,
             state_root: state_root.clone(),
             store,
             prepared,
@@ -545,17 +565,33 @@ image = "example/db:1"
             o.calls,
             vec![
                 format!(
-                    "--root /r create --bundle {} --image-root /imgroot --image example/db:1 --unpack -- shop.db",
+                    "--root /r create --bundle {} --image-root /imgroot --image example/db:1 --rootfs-overlay -- shop.db",
                     b("shop.db")
                 ),
                 "--root /r start -- shop.db".to_owned(),
                 format!(
-                    "--root /r --pasta-path-search create --bundle {} --image-root /imgroot --image example/web:1 --unpack --network backend -- shop.web",
+                    "--root /r --pasta-path-search create --bundle {} --image-root /imgroot --image example/web:1 --rootfs-overlay --network backend -- shop.web",
                     b("shop.web")
                 ),
                 "--root /r start -- shop.web".to_owned(),
             ]
         );
+    }
+
+    /// ERR-1・STACK-8・#5999: `--unpack` の案内は、共有の rootfs で `start` の子が自分で失敗したときだけ出す。
+    /// 複製・期限切れ（終了コードなし）・`create` の失敗では出さない。
+    #[test]
+    fn err1_5999_unpack_hint_only_for_a_failed_shared_start() {
+        let exit = std::num::NonZeroU8::new(5);
+        for (phase, exit, hinted) in [
+            (Phase::StartShared, exit, true),
+            (Phase::StartShared, None, false),
+            (Phase::Start, exit, false),
+            (Phase::Create, exit, false),
+        ] {
+            let e = phase.failure(ErrorCode::FailedPrecondition, exit);
+            assert_eq!(e.message().contains("--unpack"), hinted, "{}", e.message());
+        }
     }
 
     /// ERR-2・STACK-8: 子の `create` の終了コード 3（NOT_FOUND）で以降は呼ばれず、`up` の終了コードに運ばれる。

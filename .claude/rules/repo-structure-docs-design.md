@@ -99,7 +99,7 @@ fandhe-container/
 │   │   ├── cli-store-io-deadlines.md  # CLI のストア I/O の期限の一覧と、開いた後をローカル FS の前提に頼る理由・残余（#4785・REPAIR-5・CLI-1・ERR-1）
 │   │   ├── container-log-removal-wait.md  # コンテナログ削除で sink の閉鎖を期限つきで待つ方式と、失敗のコード別内訳の観測・`RemoveContainer` の全体の上限と kubelet の期限（#2634・#3027・#3142・SUP-7・CRI-2・REPAIR-4・REPAIR-5）
 │   │   ├── image-rootfs-lifetime.md  # イメージ由来 rootfs（core が create_with_image で作ったもの）の所有・delete での削除・失敗時の扱い（#2378・OCI-7・OCI-5）
-│   │   ├── shared-rootfs-overlay.md  # 同じイメージのコンテナ間で展開済みの木を overlay の下位層として共有する設計（見積もり・安全の見直し・unsafe の範囲〔D2 は 2026-12-10 承認〕・採らない案・計測の前提。既定は無効の opt-in。#5395・#4655・OCI-2・CORE-9・SEC-1）
+│   │   ├── shared-rootfs-overlay.md  # 同じイメージのコンテナ間で展開済みの木を overlay の下位層として共有する設計（見積もり・安全の見直し・unsafe の範囲〔D2 は 2026-12-10 承認〕・採らない案・計測の前提。`up` の既定。#5395・#4655・OCI-2・CORE-9・SEC-1）
 │   │   ├── exec-without-supervisor.md  # supervisor 不在時（孤児化・再起動後）の exec の方式（起動時の同一性の証跡と re-adopt での pidfd の取り直し）の判断記録（#2688・SUP-4・SUP-6・SUP-8・SEC-1。オーナー承認待ち）
 │   │   ├── init-mechanism.md      # init 相当機構（ゾンビ回収・シグナル転送・孤児の re-adopt / 終了）の方式の比較と採用案（supervisor 内蔵＋自前の最小 init の opt-in。孤児の既定は終了〔supervisor 不在の間は止めない〕。#510・TASK-165・SUP-8。D1〜D4 は 2026-12-16 窓口の決定）
 │   │   ├── mount-propagation.md   # mount の propagation（rslave を受け rshared を受けない理由・事前複製の方式・却下案・rshared の緩和点・残余。#2669・CRI-2・OCI-4・SEC-1）

@@ -7,7 +7,7 @@
 //! `exec`（SUP-6・#2626）は `... exec [-i|--interactive] [-t|--tty] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--user <ユーザー>[:<グループ>]] [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
 //! イメージ管理（#2221）は `image ls [--image-root <dir>]` / `image rm [--force] [--image-root <dir>] <ref>` / `image tag [--image-root <dir>] <source> <target>` / `image prune [--image-root <dir>]`（#2384）/ `system df [--image-root <dir>]` / `system state-root`（`--image-root` は任意の絶対パス。省略時の既定は `image_root` module）。
 //! ユーザー定義ネットワーク（#3066・NET-6）は `network create <name>` / `network rm <name>` / `network ls`（オプションなし）。
-//! プロジェクト起動（#4638・STACK-8）は `up --file <toml> --image-root <abs> [--project-name <n>] [--profile <p>]... [<service>...]`。
+//! プロジェクト起動（#4638・STACK-8）は `up --file <toml> --image-root <abs> [--project-name <n>] [--profile <p>]... [--unpack] [<service>...]`。
 //! 解析失敗の理由は呼び出し元で固定文言に落とし、引数値を出力へ埋め込まない（インジェクション回避）。
 
 use std::ffi::OsString;
@@ -1147,11 +1147,13 @@ pub(super) struct UpArgs {
     pub(super) project_name: Option<String>,
     /// `--profile`（複数可。上限は stack の `MAX_ACTIVE_PROFILES`。意味検証は stack）。
     pub(super) profiles: Vec<OsString>,
+    /// `--unpack`: rootfs をサービスごとに複製する（任意・1 回。無ければ同じイメージで共有する。OCI-2・#5999）。
+    pub(super) unpack: bool,
     /// 明示対象のサービス名（位置引数。上限は stack の `MAX_TARGET_SERVICES`。空なら有効な全サービス）。
     pub(super) services: Vec<String>,
 }
 
-/// `up --file <path> --image-root <abs> [--project-name <n>] [--profile <p>]... [--] [<service>...]` を解析する。
+/// `up --file <path> --image-root <abs> [--project-name <n>] [--profile <p>]... [--unpack] [--] [<service>...]` を解析する。
 ///
 /// 値の意味検証（TOML の中身・名前の文字種・profile 名）は実行側が stack の型に委ねる。ここでは形・重複・件数だけを見る。
 pub(super) fn parse_up(args: Vec<OsString>) -> Result<UpArgs, UsageError> {
@@ -1160,6 +1162,7 @@ pub(super) fn parse_up(args: Vec<OsString>) -> Result<UpArgs, UsageError> {
     let mut image_root: Option<PathBuf> = None;
     let mut project_name: Option<String> = None;
     let mut profiles: Vec<OsString> = Vec::new();
+    let mut unpack = false;
     let mut services: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -1200,6 +1203,8 @@ pub(super) fn parse_up(args: Vec<OsString>) -> Result<UpArgs, UsageError> {
                 return Err(UsageError);
             }
             profiles.push(value);
+        } else if a == "--unpack" && !unpack {
+            unpack = true;
         } else if is_option_like(&a) {
             return Err(UsageError);
         } else {
@@ -1214,6 +1219,7 @@ pub(super) fn parse_up(args: Vec<OsString>) -> Result<UpArgs, UsageError> {
         image_root: image_root.ok_or(UsageError)?,
         project_name,
         profiles,
+        unpack,
         services,
     })
 }
@@ -1365,6 +1371,33 @@ mod tests {
         let ok = parse_up(build(MAX_TARGET_SERVICES)).expect("at cap");
         assert_eq!(ok.services.len(), MAX_TARGET_SERVICES);
         assert!(parse_up(build(MAX_TARGET_SERVICES + 1)).is_err());
+    }
+
+    /// CLI-1・STACK-8・#5999: `up` の rootfs は既定で共有し、複製は値を取らない `--unpack` を 1 回書いたときだけ。
+    #[test]
+    fn stack8_5999_parse_up_unpack_is_opt_in() {
+        let root = std::env::temp_dir();
+        let base = [
+            "--file",
+            "/p.toml",
+            "--image-root",
+            root.to_str().expect("utf-8"),
+        ];
+        let parse = |extra: &[&str]| {
+            parse_up(v(&[&base[..], extra].concat())).map(|a| (a.unpack, a.services))
+        };
+        assert_eq!(parse(&["web"]), Ok((false, vec!["web".to_owned()])));
+        assert_eq!(
+            parse(&["--unpack", "web"]),
+            Ok((true, vec!["web".to_owned()]))
+        );
+        // `--` の後ろはサービス名。
+        assert_eq!(
+            parse(&["--", "--unpack"]),
+            Ok((false, vec!["--unpack".to_owned()]))
+        );
+        assert_eq!(parse(&["--unpack", "--unpack"]), Err(UsageError));
+        assert_eq!(parse(&["--unpack=true"]), Err(UsageError));
     }
 
     /// CLI-1: グローバル `--root` は先頭のみ読み、残りを返す。

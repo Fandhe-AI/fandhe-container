@@ -360,15 +360,20 @@ mod linux {
         std::process::exit(7);
     }
 
-    /// `exec --tty` で起動される役。fd 0〜2 が端末かを標準出力へ、もう 1 行を標準エラーへ書いて終了コード 7 で終わる（#5863）。
+    /// `exec --tty` で起動される役。fd 0〜2 が端末か・始めの大きさ・`TERM` を標準出力へ、もう 1 行を標準エラーへ書いて
+    /// 終了コード 7 で終わる（#5863）。
     pub fn exec_tty() -> ! {
         use std::io::IsTerminal as _;
+        use std::os::fd::AsFd as _;
         let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
         let stderr = std::io::stderr().is_terminal();
+        let size = fandhe_container_core::exec::WindowSize::of_terminal(stdin.as_fd())
+            .map(|s| (s.rows(), s.cols()));
         println!(
-            "tty[{} {} {stderr}]",
+            "tty[{} {} {stderr}] size[{size:?}] term[{:?}]",
             stdin.is_terminal(),
-            stdout.is_terminal()
+            stdout.is_terminal(),
+            std::env::var("TERM")
         );
         eprintln!("err");
         std::process::exit(7);
@@ -411,10 +416,12 @@ mod linux {
             }
         }
         // `--tty`: コマンドの fd 0〜2 はコンテナの端末で、標準エラーも標準出力へ届く（#5863）。CLI の標準入出力は pipe のまま。
+        // `TERM` は、コンテナ定義に無ければ `xterm`。CLI を起動した環境の値は届かない（SEC-1）。
         let args = ["--root", root_s, "exec", "-t", id_s, "/probe"];
         let args = [&args[..], &["--container-exec-tty"]].concat();
-        let out = run_cli(cli, &args, START_TIMEOUT)?;
-        let want = "tty[true true true]\r\nerr\r\n";
+        let host_term = [("TERM", Path::new("vt52"))];
+        let out = run_cli_env(cli, &args, &host_term, &[], START_TIMEOUT)?;
+        let want = "tty[true true true] size[Ok((0, 0))] term[Ok(\"xterm\")]\r\nerr\r\n";
         if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "") {
             return Err(format!(
                 "exec -t: want exit 7 stdout {want:?}, got exit {:?} stdout {:?} stderr {:?}",
@@ -435,6 +442,20 @@ mod linux {
         if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "") {
             return Err(format!(
                 "exec -i -t: want exit 7 stdout {want:?}, got exit {:?} stdout {:?} stderr {:?}",
+                out.code, out.stdout, out.stderr
+            ));
+        }
+        // 利用者の端末の大きさは、コマンドの起動時にはもうコンテナの端末に入っている。明示の `TERM` はそのまま（#5863）。
+        super::pty::stty(&path, &["rows", "31", "cols", "97"]);
+        let slave = fs::File::options().read(true).write(true).open(&path);
+        let slave = slave.map_err(|e| format!("slave: {e}"))?;
+        let args = ["--root", root_s, "exec", "-it", "--env", "TERM=vt100", id_s];
+        let args = [&args[..], &["/probe", "--container-exec-tty"]].concat();
+        let out = run_cli_stdin(cli, &args, &[], slave.into(), &[], START_TIMEOUT)?;
+        let want = "tty[true true true] size[Ok((31, 97))] term[Ok(\"vt100\")]\r\nerr\r\n";
+        if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "") {
+            return Err(format!(
+                "exec -it with a window size: want exit 7 stdout {want:?}, got exit {:?} stdout {:?} stderr {:?}",
                 out.code, out.stdout, out.stderr
             ));
         }
@@ -2364,11 +2385,12 @@ mod linux {
         let volume = volume.to_str().ok_or("volume path is not UTF-8")?;
         check_json_plain(volume, "volume path")?;
         // uidMappings / gidMappings は書かない（非空は start が INVALID_ARGUMENT で拒否する。手順 15 が照合）。
+        // `TERM` も書かない（`exec -t` の既定を `check_exec` が照合する）。
         // cgroupsPath も書かない（空文字列を含め、指定があれば `check_cgroups_path` が UNIMPLEMENTED で拒否する）。
         let config = format!(
             r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs","readonly":false}},"hostname":"fandhe-ssd",
 "process":{{"user":{{"uid":0,"gid":0}},"args":["/probe","--container-probe"],
-"env":["PATH=/","TERM=dumb","LD_LIBRARY_PATH={ld}"],"cwd":"/tmp"}},
+"env":["PATH=/","LD_LIBRARY_PATH={ld}"],"cwd":"/tmp"}},
 "mounts":[{{"destination":"{VOLUME_DESTINATION}","type":"bind","source":"{volume}","options":["bind","rw"]}}],
 "linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"uts"}},{{"type":"ipc"}},{{"type":"user"}}]}}}}"#
         );

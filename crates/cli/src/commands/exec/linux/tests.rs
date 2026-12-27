@@ -726,6 +726,21 @@ fn oci1_sup6_2712_build_request_passes_cwd() {
     }
 }
 
+/// SUP-6・CLI-1・#5863: `--tty` のときだけ、要求を端末の要求にする（始めの大きさは外側が渡さなければ 0 行 0 列）。
+#[test]
+fn sup6_cli1_5863_build_request_marks_a_terminal() {
+    use fandhe_container_core::exec::WindowSize;
+    let build = |a: &[&str]| {
+        let argv = a.iter().map(std::ffi::OsString::from).collect();
+        let args = super::super::super::args::parse_exec(argv).expect("parse");
+        build_request(&args, read_env_files_inline).expect("request")
+    };
+    let plain = ExecRequest::new("/bin/true", ["/bin/true"]).expect("request");
+    assert!(build(&["-i", "c1", "/bin/true"]) == plain);
+    let got = build(&["-t", "c1", "/bin/true"]);
+    assert!(got == plain.with_terminal(WindowSize::new(0, 0)), "{got:?}");
+}
+
 /// SUP-6・SEC-5・CLI-1・#2712: `--user` は数値の uid・gid として要求へ渡り（GID の省略は 0）、省略時は指定なし（`process.user` で
 /// 動く）。形に合わない値は `--env-file` を読む前に InvalidArgument。
 #[test]

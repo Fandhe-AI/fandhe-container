@@ -6,6 +6,7 @@
 //! （`CreateStateRequest::with_cgroup_scope`）、`state.json` の `cgroupScope` が検出した委譲パスと一致することも
 //! 確かめる（delete はこの記録と削除側のスコープが一致するときだけ cgroup を削除・不存在確認する）。
 //! cgroup は記録された instance を含む名前（`fc-<id>@<instance>`）で作る。
+//! 続けて、別の主体（systemd によるスコープの回収など）の `rmdir` と競わせても削除が成功することを確かめる（#5993）。
 //!
 //! # 実機前提テストとしての分離
 //! 一時領域は `support/scratch_root.rs` の `ScratchDir` の子に作る（#3026・tmpfiles の flock 走査から守るため）。
@@ -39,16 +40,18 @@ mod linux {
         crate::precondition::self_check();
     }
 
-    use fandhe_container_core::cgroups::CgroupName;
+    use fandhe_container_core::cgroups::{CgroupName, DelegatedCgroup};
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{ContainerCgroupRemover, delete};
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::traits::{
-        ContainerId, ContainerStatus, CreateStateRequest, DeleteRequest, ErrorCode, StateStore,
+        ContainerId, ContainerStatus, CreateStateRequest, DeleteRequest, ErrorCode, StateRevision,
+        StateStore,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::Barrier;
 
     /// CORE-3・OCI-6（受入基準 1・2）: delete の後、`fc-<id>@<instance>` と `state.json` が消え、2 回目は `NotFound`。
     #[test]
@@ -115,6 +118,49 @@ mod linux {
             .expect_err("second delete");
         assert_eq!(err.code(), ErrorCode::NotFound);
 
+        removal_racing_with_rmdir_succeeds(&delegated, &id, instance, &cgroup_dir);
+
         let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    /// 競わせる回数。base では数十回に 1 回以上失敗するため、取りこぼさない回数にする。
+    const RACE_ROUNDS: usize = 2_000;
+
+    /// OCI-6・#5993: 別の主体がコンテナ cgroup を子（`exec-*`）から順に消している最中の削除は、どこで重なっても成功し、
+    /// cgroup は残らない。
+    fn removal_racing_with_rmdir_succeeds(
+        delegated: &DelegatedCgroup,
+        id: &ContainerId,
+        instance: StateRevision,
+        cgroup_dir: &Path,
+    ) {
+        let exec_dir = cgroup_dir.join("exec-1-1");
+        let failures: Vec<_> = (0..RACE_ROUNDS)
+            .filter_map(|round| {
+                fs::create_dir(cgroup_dir).expect("mkdir container cgroup");
+                if round % 2 == 0 {
+                    fs::create_dir(&exec_dir).expect("mkdir exec child cgroup");
+                }
+                let start = Barrier::new(2);
+                let removed = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        start.wait();
+                        // delete が先に消していれば失敗してよい。
+                        let _ = fs::remove_dir(&exec_dir);
+                        let _ = fs::remove_dir(cgroup_dir);
+                    });
+                    start.wait();
+                    delegated.remove(id, instance)
+                });
+                assert!(!cgroup_dir.exists(), "cgroup remains at round {round}");
+                removed.err().map(|e| (round, e))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {RACE_ROUNDS} removals failed; first: {:?}",
+            failures.len(),
+            failures.first()
+        );
     }
 }

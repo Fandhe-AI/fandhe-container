@@ -120,6 +120,14 @@ case "$1" in
   leadzero010) run_limited 010 sleep 30 || rc=$? ;;
   badlimit0) run_limited 0 touch "${RL_DIR}/ran" || rc=$? ;;
   badlimitabc) run_limited abc touch "${RL_DIR}/ran" || rc=$? ;;
+  abortspawn)
+    # fork の後・pid を控える前に run_limited_abort を差し込む（終了 signal の種類は TERM / KILL のどちらでもよい）
+    set -T
+    trap 'case "${BASH_COMMAND}" in "local pid="*) trap - DEBUG; run_limited_abort ;; esac' DEBUG
+    run_limited 10 sleep 30 || rc=$?
+    case "${rc}" in 137 | 143) extra=stopped ;; esac
+    rc=0
+    ;;
   nodir) unset RUN_LIMITED_DIR; run_limited 5 touch "${RL_DIR}/ran" || rc=$? ;;
 esac
 if [ -e "${RL_DIR}/ran" ]; then extra="${extra}ran"; fi
@@ -156,6 +164,7 @@ check_rl true 0 0 2 ""
 check_rl func 5 0 2 ""
 check_rl timeout 124 1 8 ""
 check_rl grandchild 124 1 10 "gone"
+check_rl abortspawn 0 0 5 "stopped"
 # 先頭ゼロは 10 進として扱う（08 でも期限が効き、010 は 8 秒でなく 10 秒）
 check_rl leadzero08 124 8 14 ""
 check_rl leadzero010 124 10 16 ""

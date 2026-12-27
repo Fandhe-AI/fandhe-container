@@ -95,6 +95,52 @@ grep -q 'leftover_processes name=orphan' "${work}/out" "${work}/err" || fail "or
 grep -q 'systemctl --user stop fandhe-ci-orphan-[0-9]*.scope' "${work}/calls" || fail "orphan: stop not called"
 cleanup_orphan
 
+# 4b. 子の起動の途中で TERM を受けても子を残さない（#5995・REPAIR-5・REPAIR-7）。
+# run_limited が子を待ち始めるまでの各コマンドの直前で、自分へ TERM を送る。全ての位置を並列に試す（時間に頼らない）。
+# 子の残存は、子が継承した fifo の書き込み端が閉じるか（EOF）で見る。
+cat >"${work}/term-at.sh" <<'HOOK'
+set -T
+_term_at() {
+  [ "${FUNCNAME[1]:-}" = run_limited ] && [ "${BASH_SUBSHELL}" = 0 ] || return 0
+  _step=$((${_step:-0} + 1))
+  echo "$1" >>"${TERM_STEPS}"
+  [ "${_step}" != "${TERM_AT}" ] || kill -TERM "$$"
+}
+[ "${0##*/}" != run-in-user-scope.sh ] || trap '_term_at "${BASH_COMMAND}"' DEBUG
+HOOK
+term_run() { # <位置（0 は送らない）> <子の秒数>
+  local d="${work}/term-$1"
+  mkdir -p "${d}"
+  # shellcheck disable=SC2016 # $$ と $1 は子の bash 側で展開させる
+  BASH_ENV="${work}/term-at.sh" TERM_AT="$1" TERM_STEPS="${d}/steps" PATH="${work}/bin:${PATH}" STUB_CALLS="${d}/calls" \
+    "${target}" --name term --deadline 60 --log "${d}/log" -- \
+    env -u BASH_ENV bash -c 'echo "$$" >"$1"; exec sleep "$2"' _ "${d}/pid" "$2" >/dev/null 2>&1
+}
+term_case() { # <位置> : 結果を result へ書く
+  local d="${work}/term-$1" pid rc=0 left=no
+  mkdir -p "${d}"
+  mkfifo "${d}/alive"
+  term_run "$1" 60 9>"${d}/alive" &
+  pid=$!
+  timeout 10 cat "${d}/alive" >/dev/null || left=yes
+  wait "${pid}" || rc=$?
+  if [ "${left}" = yes ]; then kill "$(cat "${d}/pid")" 2>/dev/null; fi
+  echo "rc=${rc} left=${left}" >"${d}/result"
+}
+term_run 0 0
+steps="$(grep -n -m1 '^wait ' "${work}/term-0/steps" | cut -d: -f1)"
+[ "${steps:-0}" -ge 10 ] || fail "term: cannot locate the steps of run_limited (got '${steps}')"
+term_pids=()
+for k in $(seq 1 "${steps:-0}"); do
+  term_case "${k}" &
+  term_pids+=("$!")
+done
+wait ${term_pids[@]+"${term_pids[@]}"}
+for k in $(seq 1 "${steps:-0}"); do
+  expect_eq "term: TERM before '$(sed -n "${k}p" "${work}/term-0/steps")'" "rc=143 left=no" "$(cat "${work}/term-${k}/result")"
+done
+echo "term: ${steps:-0} positions"
+
 # 5. 入力不正は 2。
 for bad in \
   "--name BAD --deadline 5 --log /x -- true" \

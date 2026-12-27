@@ -2118,6 +2118,7 @@ dk_spawn() { # <trial>
   local i=0 id
   dk_cpids=()
   dk_cstart=()
+  dk_spawn_at=$SECONDS
   dk_active=1
   while [ "$i" -lt "$count" ]; do
     id="${id_prefix}-$1-$((i + 1))"
@@ -2134,12 +2135,40 @@ dk_spawn() { # <trial>
   done
 }
 
+# 期限で打ち切った docker run の原因を絞る記録を stderr へ出す（#5994・CORE-10）。合否は変えない。
+# 作成・開始の時刻（docker 側の記録）と打ち切りの時刻を並べ、作成の前・開始の前・CLI の応答のどこで止まったかを読めるようにする。
+# cid=no は作成の応答が無かった、inspect=failed は docker が 5 秒以内に答えなかったか想定外の出力。コンテナ ID は出さない。
+dk_report_timeout() { # <id> <起動からの経過秒>
+  local cid="" out="" st created started cf="$tmpdir/cid/$1.cid" state="cid=no"
+  local re='^(created|running|paused|restarting|removing|exited|dead) [0-9TZ:.+-]+ [0-9TZ:.+-]+$'
+  if [ -f "$cf" ] && [ ! -L "$cf" ]; then { IFS= read -r cid <"$cf"; } 2>/dev/null || true; fi
+  if [[ "$cid" =~ $hex64_re ]]; then
+    out="$(timeout --kill-after=1 5 "$docker" inspect -f '{{.State.Status}} {{.Created}} {{.State.StartedAt}}' "$cid" 2>/dev/null)" || out=""
+    state="cid=yes inspect=failed"
+    if [[ "$out" =~ $re ]]; then
+      read -r st created started <<<"$out"
+      state="cid=yes state=${st} created=${created} started=${started}"
+    fi
+  fi
+  err "docker-run-timeout" "id=$1 elapsed_secs=$2 now=$(date -u +%Y-%m-%dT%H:%M:%SZ) ${state}"
+}
+
+# 期限切れがあった試行のホストの混み具合（負荷と、CPU・I/O・メモリ待ちの割合）を 1 行ずつ出す。無い項目は飛ばす。
+dk_report_host_load() { # <trial>
+  local f line
+  for f in loadavg pressure/cpu pressure/io pressure/memory; do
+    line=""
+    { IFS= read -r line <"$proc/$f"; } 2>/dev/null || true
+    [ -z "$line" ] || err "docker-run-timeout-host" "trial=$1 ${f}: $(sanitize "$line")"
+  done
+}
+
 # docker run クライアントの終了を期限つきで待って回収する。期限を過ぎたものは TERM を送る（送信は
 # sig_same_proc 経由で、起動時刻と親 pid が一致する場合だけ。timeout は TERM を docker CLI へ中継し、
 # --kill-after 後に SIGKILL する）。失敗は件数と先頭数件の stderr 末尾（無害化）を報告する。
 # ここで回収するのは timeout プロセスまでで、docker CLI を含む残りの終了確認は dk_stop が行う。
 dk_wait_clients() { # <trial>
-  local p i alive rc failed=0 shown=0 id line deadline
+  local p i alive rc failed=0 shown=0 timed_out=0 id line deadline
   deadline=$((SECONDS + timeout_s))
   while :; do
     alive=0
@@ -2163,12 +2192,20 @@ dk_wait_clients() { # <trial>
         shown=$((shown + 1))
         id="${id_prefix}-$1-$((i + 1))"
         err "docker-run-failed" "id=${id} exit=${rc}"
+        # 124 = timeout の期限切れ、137 = --kill-after の SIGKILL、143 = 上の TERM。
+        case "$rc" in
+          124 | 137 | 143)
+            timed_out=1
+            dk_report_timeout "$id" "$((SECONDS - dk_spawn_at))"
+            ;;
+        esac
         while IFS= read -r line; do
           err "docker-run-log" "${id}: $(sanitize "$line")"
         done < <(tail -n "$MAX_LOG_TAIL" "$tmpdir/cid/$id.err" 2>/dev/null || true)
       fi
     fi
   done
+  if [ "$timed_out" -eq 1 ]; then dk_report_host_load "$1"; fi
   dk_cpids=()
   dk_cstart=()
   # 呼び出し元（dk_trials）が失敗試行を公開しないよう、失敗件数を DK_CLIENT_FAILED へ返す。

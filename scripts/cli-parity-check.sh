@@ -176,7 +176,7 @@ CASES=(
   'A45|A|n|--root @R@ exec c1'
   'A46|A|n|--root @R@ exec --bogus c1 /bin/false'
   'A47|A|n|--root @R@ exec -i --interactive c1 /bin/false'
-  'A48|A|n|--root @R@ exec -it c1 /bin/false'
+  'A48|A|n|--root @R@ exec -it -t c1 /bin/false'
   'A49|A|n|--root @R@ exec --cwd'
   'A50|A|n|--root @R@ exec --cwd / --cwd / c1 /bin/false'
   'A51|A|n|--root @R@ exec --user'

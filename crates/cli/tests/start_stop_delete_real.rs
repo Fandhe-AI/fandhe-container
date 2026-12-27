@@ -119,6 +119,16 @@ mod image_fixture;
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
+#[path = "support/pty.rs"]
+mod pty;
+
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 mod linux {
     use std::fs;
     use std::io::{ErrorKind, Read, Write as _};
@@ -397,6 +407,23 @@ mod linux {
         if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "") {
             return Err(format!(
                 "exec -t: want exit 7 stdout {want:?}, got exit {:?} stdout {:?} stderr {:?}",
+                out.code, out.stdout, out.stderr
+            ));
+        }
+        // `-i -t`: 利用者の端末に打った行と EOF（Ctrl-D）が、コンテナの端末を通ってコマンドへ届く（#5863）。
+        // 先に打っても文字が変わらないよう、利用者の端末は初めから raw にする（切り替えと復元は binary_entry が照合する）。
+        let (master, path, slave) = super::pty::open_pty();
+        super::pty::stty(&path, &["raw"]);
+        let mut user = fs::File::from(master.into_owned_fd());
+        user.write_all(b"hello\r\x04")
+            .map_err(|e| format!("type: {e}"))?;
+        let args = ["--root", root_s, "exec", "-i", "-t", id_s, "/probe"];
+        let args = [&args[..], &["--container-exec-echo"]].concat();
+        let out = run_cli_stdin(cli, &args, &[], slave.into(), &[], START_TIMEOUT)?;
+        let want = "hello\r\nout[hello\r\nerr[true]] cwd[/tmp] reopened reopened";
+        if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "") {
+            return Err(format!(
+                "exec -i -t: want exit 7 stdout {want:?}, got exit {:?} stdout {:?} stderr {:?}",
                 out.code, out.stdout, out.stderr
             ));
         }
@@ -1939,6 +1966,23 @@ mod linux {
         input: &[u8],
         limit: Duration,
     ) -> Result<RunOut, String> {
+        let stdin = if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        };
+        run_cli_stdin(cli, args, envs, stdin, input, limit)
+    }
+
+    /// [`run_cli_env`] で、標準入力を呼び出し側が選ぶ。`input` は `stdin` が pipe のときだけ書く。
+    fn run_cli_stdin(
+        cli: &Path,
+        args: &[&str],
+        envs: &[(&str, &Path)],
+        stdin: Stdio,
+        input: &[u8],
+        limit: Duration,
+    ) -> Result<RunOut, String> {
         let mut child = Command::new(cli)
             .args(args)
             .envs(envs.iter().copied())
@@ -1946,11 +1990,7 @@ mod linux {
             .env_remove("FANDHE_CONTAINER_OP_LOG")
             .env_remove("FANDHE_CONTAINER_TEST_SYSTEMD_RUN")
             .env_remove("FANDHE_CONTAINER_TEST_LOGS_FOLLOW_DEADLINE_MS")
-            .stdin(if input.is_empty() {
-                Stdio::null()
-            } else {
-                Stdio::piped()
-            })
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

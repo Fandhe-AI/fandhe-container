@@ -4,7 +4,7 @@
 //! ファイルシステムにも環境にも触れず、値の意味検証（絶対パス・ID の文字種）は core の型
 //! （`ContainerId`・`CreateRequest`・`StateRoot`）に委ねる（検査の二重実装を避ける。SEC-1）。
 //! 構文は runc 互換: `fandhe-container [--root <dir>] create [--image-root <dir> --image <sha256:digest|name[:tag]> [--unpack|--rootfs-overlay]] --bundle <dir> <id>` / `... start [--audit-policy <best-effort|strict>] <id>` / `... stop [--signal <名前|番号>] [--timeout <秒>] <id>` / `... kill <id> [<signal>]` / `... inspect <id>` / `... state <id>` / `... delete [--force] [--image-root <dir>] <id>` / `... list` / `... logs [--follow] [--tail <N>] [--stream <stdout|stderr>] [--escape] <id>`。
-//! `exec`（SUP-6・#2626）は `... exec [-i|--interactive | -t|--tty] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--user <UID>[:<GID>]] [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
+//! `exec`（SUP-6・#2626）は `... exec [-i|--interactive] [-t|--tty] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--user <UID>[:<GID>]] [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
 //! イメージ管理（#2221）は `image ls [--image-root <dir>]` / `image rm [--force] [--image-root <dir>] <ref>` / `image tag [--image-root <dir>] <source> <target>` / `image prune [--image-root <dir>]`（#2384）/ `system df [--image-root <dir>]` / `system state-root`（`--image-root` は任意の絶対パス。省略時の既定は `image_root` module）。
 //! ユーザー定義ネットワーク（#3066・NET-6）は `network create <name>` / `network rm <name>` / `network ls`（オプションなし）。
 //! プロジェクト起動（#4638・STACK-8）は `up --file <toml> --image-root <abs> [--project-name <n>] [--profile <p>]... [<service>...]`。
@@ -223,7 +223,7 @@ pub(super) struct ExecArgs {
     pub(super) timeout: Duration,
     /// `-i` / `--interactive`（呼び出し側の標準入力をコマンドへ中継する。無ければコマンドの標準入力は空）。
     pub(super) interactive: bool,
-    /// `-t` / `--tty`（コンテナの端末でコマンドを動かし、その出力を中継する。`interactive` との併用は未実装で使い方エラー。#5863）。
+    /// `-t` / `--tty`（コンテナの端末でコマンドを動かし、その出力を中継する。`-it`・`-ti` は `interactive` との併用。#5863）。
     pub(super) tty: bool,
     /// `--cwd <絶対パス>`（コンテナ内の作業ディレクトリ。省略時は `config.json` の `process.cwd`。検証は supervisor の
     /// `ExecRequest::with_cwd`）。
@@ -799,7 +799,7 @@ pub(super) fn parse_state(args: Vec<OsString>) -> Result<StateArgs, UsageError> 
     })
 }
 
-/// `exec [-i|--interactive | -t|--tty] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--user <UID>[:<GID>]] [--timeout <秒>] [--] <id> <path> [<arg>...]` を解析する（SUP-6・CLI-1・#2626）。
+/// `exec [-i|--interactive] [-t|--tty] [--env KEY=VALUE]... [--env-file <path>]... [--cwd <絶対パス>] [--user <UID>[:<GID>]] [--timeout <秒>] [--] <id> <path> [<arg>...]` を解析する（SUP-6・CLI-1・#2626）。
 ///
 /// オプションは `<id>` より前だけで受ける（`<id>` の後ろはすべてコマンドの引数で、`-l` のようなオプション風の語も
 /// そのまま渡す。docker exec と同じ）。`--env` は何回でも、`--timeout`・`--cwd`・`--user` は 1 回まで。`--env` の値は `EnvVar::parse` で検証する
@@ -867,16 +867,17 @@ pub(super) fn parse_exec(args: Vec<OsString>) -> Result<ExecArgs, UsageError> {
                 return Err(UsageError);
             }
             tty = true;
+        } else if a == "-it" || a == "-ti" {
+            if interactive || tty {
+                return Err(UsageError);
+            }
+            (interactive, tty) = (true, true);
         } else if is_option_like(&a) {
             return Err(UsageError);
         } else {
             break a;
         }
     };
-    // 端末への入力の中継（raw モード）が無いので、併用は黙って片方を無視せず断る（REPAIR-3・#5863）。
-    if interactive && tty {
-        return Err(UsageError);
-    }
     let id = id.into_string().map_err(|_| UsageError)?;
     let path = it
         .next()
@@ -2764,6 +2765,12 @@ mod tests {
         assert!(!a.tty);
         assert_eq!(a.args, vec!["-t"]);
 
+        // `-i` と `-t` の併用（#5863）。連結した `-it`・`-ti` も受ける。
+        for flags in [&["-i", "-t"][..], &["--tty", "-i"], &["-it"], &["-ti"]] {
+            let a = parse_exec(v(&[flags, &["c1", "/bin/sh"]].concat())).expect("ok");
+            assert!(a.tty && a.interactive, "{flags:?}");
+        }
+
         // `--cwd`（#2712）。省略時は `None`（`/` で埋めると `process.cwd` を上書きしてしまう）。
         let a = parse_exec(v(&["--cwd", "/srv", "c1", "/bin/true"])).expect("ok");
         assert_eq!(a.cwd, Some(PathBuf::from("/srv")));
@@ -2803,10 +2810,10 @@ mod tests {
             v(&["--timeout", "x", "c1", "/bin/true"]),
             v(&["--timeout", "5", "--timeout", "6", "c1", "/bin/true"]),
             v(&["-i", "--interactive", "c1", "/bin/true"]),
-            v(&["-it", "c1", "/bin/true"]),
             v(&["-t", "--tty", "c1", "/bin/true"]),
-            v(&["-i", "-t", "c1", "/bin/true"]),
-            v(&["--tty", "--interactive", "c1", "/bin/true"]),
+            v(&["-it", "-t", "c1", "/bin/true"]),
+            v(&["-i", "-ti", "c1", "/bin/true"]),
+            v(&["-itt", "c1", "/bin/true"]),
             v(&["--cwd"]),
             v(&["--cwd", "/a", "--cwd", "/a", "c1", "/bin/true"]),
             v(&["--user"]),

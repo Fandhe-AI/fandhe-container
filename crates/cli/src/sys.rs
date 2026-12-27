@@ -16,12 +16,12 @@
 //! - `unsafe fn` も、任意の関数ポインタをハンドラとして受け取る API も公開しない。登録できるハンドラは
 //!   本モジュール内の固定の `extern "C" fn` に限り、その本体が async-signal-safe（割り当て・ロック・panic・
 //!   添字アクセスをしない）:
-//!   - `forward_and_reraise`: `fandhe_container_plugin::forward_to_running_plugins`（atomic の load と `kill(2)` のみ）と
-//!     `raise(3)` だけを呼ぶ
+//!   - `forward_and_reraise`: `fandhe_container_plugin::forward_to_running_plugins`（atomic の load と `kill(2)` のみ）・
+//!     `raise(3)`、`exec` の raw モード中の `tcsetattr(3)`（[`RawStdin`]。Linux）だけを呼ぶ
 //!   - `record_for_test`（feature `signal-test-support` のときだけ。結合試験の plugin 役用）: 受信番号を `AtomicI32` へ store するだけ
 //! - 転送の条件（登録したプロセス自身だけが転送する・`sa_mask`）は `forward_and_reraise` の doc。
 //!   公開は安全な `pub(crate)` の [`install_forwarding_handler`]・[`reset_child_signal_if_ignored`]・
-//!   `set_parent_death_sigkill`（Linux。`exec` の再実行の入口）・`bind_child_to_parent_lifetime`（Linux。`up` の子）と、
+//!   `RawStdin`（Linux。`exec -i -t` の端末）・`set_parent_death_sigkill`（Linux。`exec` の再実行の入口）・`bind_child_to_parent_lifetime`（Linux。`up` の子）と、
 //!   feature `signal-test-support` の試験用 API のみ。
 
 #![cfg(unix)]
@@ -32,6 +32,12 @@ pub(crate) mod op_log_macos;
 
 /// 転送対象のシグナル番号（SIGHUP・SIGINT・SIGTERM。Linux・macOS 共通）。`signals` と `sa_mask` の共通の源。
 pub(crate) const FORWARDED_SIGNALS: [i32; 3] = [1, 2, 15];
+
+/// ハンドラの実行中に止めるシグナル。転送対象の 3 つと `SIGTTOU`（22。Linux・macOS 共通）。
+/// `SIGTTOU` を止めないと、背景ジョブのハンドラが端末の設定を戻す所で停止し、シグナルで終われない。
+/// 代わりに、背景にいる `exec -i -t` がシグナルで終わると、前景のプログラムの端末の設定を上書きしうる（表示の乱れだけ）。
+#[allow(dead_code)] // 構造体レイアウト未確認の OS では使わない（fail-closed の `Unsupported` 経路）
+const HANDLER_MASK: [i32; 4] = [1, 2, 15, 22];
 
 /// [`reset_child_signal_if_ignored`] の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,12 +188,16 @@ mod layout {
     )
 ))]
 mod layout_libc_abi {
-    use super::{FORWARDED_SIGNALS, layout};
+    use super::{FORWARDED_SIGNALS, HANDLER_MASK, layout};
     use std::mem::{align_of, offset_of, size_of};
 
     const _: () = assert!(FORWARDED_SIGNALS[0] == libc::SIGHUP);
     const _: () = assert!(FORWARDED_SIGNALS[1] == libc::SIGINT);
     const _: () = assert!(FORWARDED_SIGNALS[2] == libc::SIGTERM);
+    const _: () = assert!(HANDLER_MASK[0] == libc::SIGHUP);
+    const _: () = assert!(HANDLER_MASK[1] == libc::SIGINT);
+    const _: () = assert!(HANDLER_MASK[2] == libc::SIGTERM);
+    const _: () = assert!(HANDLER_MASK[3] == libc::SIGTTOU);
     const _: () = assert!(layout::SA_RESTART == libc::SA_RESTART);
     const _: () = assert!(layout::SA_NOCLDWAIT == libc::SA_NOCLDWAIT);
     const _: () = assert!(layout::SA_RESETHAND == libc::SA_RESETHAND);
@@ -243,7 +253,7 @@ mod layout_libc_abi {
     )
 ))]
 mod imp {
-    use super::{ChildSignal, Disposition, FORWARDED_SIGNALS, layout};
+    use super::{ChildSignal, Disposition, HANDLER_MASK, layout};
     #[cfg(feature = "plugin")]
     use fandhe_container_plugin::{ForwardSignal, forward_to_running_plugins};
     use std::io;
@@ -284,13 +294,15 @@ mod imp {
     /// 受けたシグナルを plugin へ転送し、既定動作へ戻った同じシグナルを自分へ再送する固定ハンドラ（PLUG-7）。
     /// `SA_RESETHAND` で進入時に既定動作へ戻っており、ハンドラ中は当該シグナルがブロックされるため、
     /// 再送は保留され、戻った時点で配送されて既定動作（終了）になる。errno は再送で終了するため退避しない。
-    /// async-signal-safe な操作（atomic・`kill`・`raise`）だけを行う。
+    /// async-signal-safe な操作（atomic・`kill`・`raise`・`tcsetattr`）だけを行う。
     ///
     /// 登録したプロセス自身（[`OWNER_PID`]）でだけ転送する。fork した子（exec 前）は親の登録表のコピーを
     /// 持ち、`setpgid` 前の窓で端末の Ctrl-C を受け得るため、誤配送を避けて転送せずに再送だけを行う。
     /// pid の取得は `std::process::id()`（glibc 2.25 以降は pid をキャッシュせず syscall で取得するため、
-    /// fork 後の子でも正しい）。`sa_mask` に転送対象の 3 シグナルを入れてあるため、実行中に別の転送対象は割り込まない。
+    /// fork 後の子でも正しい）。`sa_mask`（[`HANDLER_MASK`]）に転送対象の 3 シグナルを入れてあるため、実行中に別の転送対象は割り込まない。
     extern "C" fn forward_and_reraise(sig: i32) {
+        #[cfg(target_os = "linux")]
+        restore_terminal();
         // `std::process::id()` は `getpid(2)` の直接呼び出しで async-signal-safe（割り当て・ロックなし）。
         // plugin feature が無効なら転送先が無く、再送だけを行う（PLUG-3）。ハンドラの登録と継承した
         // SIGCHLD の SIG_IGN の解除は feature に関係なく残す（子の自動回収で wait できなくなるのを防ぐ）。
@@ -347,6 +359,83 @@ mod imp {
         }
     }
 
+    /// `struct termios` の入れ物（Linux の glibc・musl とも 60 バイト・4 バイト境界）。中身は読まず、変更は libc に任せる。
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Termios([u32; 15]);
+
+    // SAFETY（宣言そのものの妥当性）: POSIX の `int tcgetattr(int, struct termios *)`・
+    // `int tcsetattr(int, int, const struct termios *)` と、glibc・musl の `void cfmakeraw(struct termios *)`。
+    // `Termios` の大きさと境界は libc の `struct termios` と同じ（`libc_abi` で照合）。
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" {
+        fn tcgetattr(fd: i32, termios: *mut Termios) -> i32;
+        fn tcsetattr(fd: i32, actions: i32, termios: *const Termios) -> i32;
+        fn cfmakeraw(termios: *mut Termios);
+    }
+
+    #[cfg(target_os = "linux")]
+    const STDIN_FILENO: i32 = 0;
+    /// 待たずに反映する（出力の詰まった端末で止まらない）。
+    #[cfg(target_os = "linux")]
+    const TCSANOW: i32 = 0;
+
+    /// raw モードにする前の標準入力の端末の設定。ハンドラが読むので、一度入れたら変えない。
+    #[cfg(target_os = "linux")]
+    static SAVED_TERMINAL: std::sync::OnceLock<Termios> = std::sync::OnceLock::new();
+
+    /// 保存した設定があれば端末へ戻す。ハンドラからも呼ぶ（`OnceLock::get` はブロックせず、`tcsetattr` は POSIX の
+    /// async-signal-safe の一覧にある）。失敗は端末が消えたときで、できることが無いので捨てる。
+    #[cfg(target_os = "linux")]
+    fn restore_terminal() {
+        if let Some(saved) = SAVED_TERMINAL.get() {
+            // SAFETY: `saved` は `tcgetattr` が埋めた `'static` の領域で、入れた後は誰も書かない。`tcsetattr` は読むだけ。
+            let _ = unsafe { tcsetattr(STDIN_FILENO, TCSANOW, saved) };
+        }
+    }
+
+    /// 標準入力の端末を raw モードにしている間の印。drop で元の設定へ戻す（SUP-6・#5863）。
+    ///
+    /// - SIGINT・SIGTERM・SIGHUP で終わるときは [`forward_and_reraise`] が戻す
+    /// - SIGKILL と、ハンドラの無いほかのシグナルで終わったときは戻せない（利用者が `stty sane` で直す）
+    #[cfg(target_os = "linux")]
+    pub(crate) struct RawStdin(());
+
+    #[cfg(target_os = "linux")]
+    impl RawStdin {
+        /// 標準入力の端末を raw モードにする。
+        /// - 前提: プロセスで 1 回だけ、中継のスレッドを作る前に呼ぶ（別のスレッドのハンドラが戻した後に raw にしない）
+        /// - エラー: 標準入力が端末でない・2 回目の呼び出し
+        pub(crate) fn enter() -> io::Result<Self> {
+            let mut saved = Termios([0; 15]);
+            // SAFETY: `saved` は呼び出し中有効で書き込み可能な、`struct termios` と同じ大きさ・境界の領域。
+            if unsafe { tcgetattr(STDIN_FILENO, &mut saved) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut raw = saved;
+            // SAFETY: `raw` は `tcgetattr` が埋めた値の写しで、呼び出し中有効かつ書き込み可能。
+            unsafe { cfmakeraw(&mut raw) };
+            // 設定を変える前に保存する（変えた直後のシグナルでもハンドラが戻せる）。
+            SAVED_TERMINAL
+                .set(saved)
+                .map_err(|_| io::Error::from(io::ErrorKind::AlreadyExists))?;
+            let guard = Self(());
+            // SAFETY: `raw` は初期化済みで呼び出し中有効。`tcsetattr` は読むだけ。
+            if unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &raw) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(guard)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for RawStdin {
+        fn drop(&mut self) {
+            restore_terminal();
+        }
+    }
+
     /// `sig` に転送用の固定ハンドラ（`forward_and_reraise`）を登録する（[`install`] の規則に従う）。
     pub(crate) fn install_forwarding_handler(sig: i32) -> io::Result<Disposition> {
         // ハンドラが動き得るようになる前に所有者を記録する（照合が常に「所有者あり」で始まるように）。
@@ -378,13 +467,13 @@ mod imp {
     /// ハンドラに限る（非公開。外から任意の関数を渡せないようにする）。
     ///
     /// `respect_ignored` が false のときは継承した `SIG_IGN` も上書きする（試験専用の登録だけが使う）。
-    /// `sa_mask` には転送対象の 3 シグナルを入れる（記録ハンドラにも同じマスクが入るが害はない）。
+    /// `sa_mask` には [`HANDLER_MASK`] を入れる（記録ハンドラにも同じマスクが入るが害はない）。
     fn install(
         sig: i32,
         handler: extern "C" fn(i32),
         respect_ignored: bool,
     ) -> io::Result<Disposition> {
-        let mask = layout::mask_of(&FORWARDED_SIGNALS)
+        let mask = layout::mask_of(&HANDLER_MASK)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         let mut old = layout::empty();
         // SAFETY: `act` は NULL（取得のみ）、`old` は呼び出し中有効なスタック上の書き込み可能な領域。
@@ -402,7 +491,7 @@ mod imp {
         // `extern "C" fn(i32)` で、シグナルハンドラの ABI と一致する。登録したハンドラは任意のスレッドに
         // 割り込んで実行されるため、async-signal-safe が不変条件になる。`handler` は本モジュール内の固定の
         // 関数（`forward_and_reraise`・`record_for_test`）に限られ、いずれも割り当て・ロック・panic・添字アクセスを
-        // せず atomic・`kill`・`raise` だけを使う（モジュール冒頭の契約）。固定ハンドラの追加・変更でも保つこと。
+        // せず atomic・`kill`・`raise`・`tcsetattr` だけを使う（モジュール冒頭の契約）。固定ハンドラの追加・変更でも保つこと。
         if unsafe { sigaction(sig, &act, std::ptr::null_mut()) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -616,7 +705,7 @@ mod imp {
     /// （関数ポインタ定数への代入で型だけを照合する）、新しい `unsafe` は無い。食い違いが出たら試験を合わせず
     /// 宣言の誤りとして直す。方式は `docs/design/ffi-libc-check.md`。対象外: `REAP_LIMIT`（FFI ではない）、
     /// `mask_of` のビット規則（照合に `sigaddset` 等の呼び出しが要り方針に反する。読み戻し試験
-    /// `plug7_installed_handler_reads_back_with_forwarded_signal_mask` が 0x4003 で検証する）。ハンドラは `libc` に
+    /// `plug7_installed_handler_reads_back_with_forwarded_signal_mask` が 0x204003 で検証する）。ハンドラは `libc` に
     /// 型付きのハンドラ型が無いため、引数の型 `c_int` だけを照合する。
     #[cfg(test)]
     mod libc_abi {
@@ -654,6 +743,36 @@ mod imp {
         const _: unsafe extern "C" fn(libc::c_int, ...) -> libc::c_int = super::prctl;
         #[cfg(target_os = "linux")]
         const _: unsafe extern "C" fn(libc::c_int, ...) -> libc::c_int = libc::prctl;
+        // 端末（Linux）。`Termios` は中身を読まない入れ物なので、大きさと境界だけを照合する。
+        #[cfg(target_os = "linux")]
+        const _: () = {
+            assert!(size_of::<super::Termios>() == size_of::<libc::termios>());
+            assert!(align_of::<super::Termios>() == align_of::<libc::termios>());
+            assert!(super::STDIN_FILENO == libc::STDIN_FILENO);
+            assert!(super::TCSANOW == libc::TCSANOW);
+        };
+        #[cfg(target_os = "linux")]
+        const _: unsafe extern "C" fn(libc::c_int, *mut super::Termios) -> libc::c_int =
+            super::tcgetattr;
+        #[cfg(target_os = "linux")]
+        const _: unsafe extern "C" fn(libc::c_int, *mut libc::termios) -> libc::c_int =
+            libc::tcgetattr;
+        #[cfg(target_os = "linux")]
+        const _: unsafe extern "C" fn(
+            libc::c_int,
+            libc::c_int,
+            *const super::Termios,
+        ) -> libc::c_int = super::tcsetattr;
+        #[cfg(target_os = "linux")]
+        const _: unsafe extern "C" fn(
+            libc::c_int,
+            libc::c_int,
+            *const libc::termios,
+        ) -> libc::c_int = libc::tcsetattr;
+        #[cfg(target_os = "linux")]
+        const _: unsafe extern "C" fn(*mut super::Termios) = super::cfmakeraw;
+        #[cfg(target_os = "linux")]
+        const _: unsafe extern "C" fn(*mut libc::termios) = libc::cfmakeraw;
         const _: unsafe extern "C" fn(libc::c_int) -> libc::c_int = super::raise;
         const _: unsafe extern "C" fn(libc::c_int) -> libc::c_int = libc::raise;
         const _: extern "C" fn(libc::c_int) = super::forward_and_reraise;
@@ -720,6 +839,17 @@ mod imp {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
+    /// 確認していない OS・libc では raw モードにしない（fail-closed。値は作れない）。
+    #[cfg(target_os = "linux")]
+    pub(crate) struct RawStdin(());
+
+    #[cfg(target_os = "linux")]
+    impl RawStdin {
+        pub(crate) fn enter() -> io::Result<Self> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
     /// 構造体レイアウトを確認していない OS・アーキテクチャでは登録しない（fail-closed）。
     #[cfg(feature = "signal-test-support")]
     pub(crate) fn install_recording_handler(_sig: i32) -> io::Result<Disposition> {
@@ -757,7 +887,7 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use imp::set_parent_death_sigkill;
+pub(crate) use imp::{RawStdin, set_parent_death_sigkill};
 #[cfg(feature = "signal-test-support")]
 pub(crate) use imp::{
     fork_and_raise_for_test, ignore_child_signal_for_test, install_recording_handler,
@@ -855,15 +985,15 @@ mod tests {
         assert_eq!(flags & want, want);
     }
 
-    /// PLUG-7: 登録後に読み戻した `sa_mask` に転送対象 3 シグナル（SIGHUP・SIGINT・SIGTERM）だけが
-    /// 入っている。両 OS とも 0x4003（bit 0・1・14）。
+    /// PLUG-7・SUP-6: 登録後に読み戻した `sa_mask` に転送対象 3 シグナル（SIGHUP・SIGINT・SIGTERM）と SIGTTOU だけが
+    /// 入っている。両 OS とも 0x204003（bit 0・1・14・21）。
     #[test]
     fn plug7_installed_handler_reads_back_with_forwarded_signal_mask() {
         const SIGPROF: i32 = 27;
         install_forwarding_handler(SIGPROF).unwrap();
         // 先頭 word だけを照合する（残りの word は読み戻し API が返さない）。
         let word = imp::current_mask(SIGPROF).unwrap();
-        assert_eq!(word, 0x4003);
+        assert_eq!(word, 0x20_4003);
         // 自分自身（SIGPROF = 27）は含まない（sa_mask は追加で止めるシグナルだけ）。
         assert_eq!(word & (1 << (SIGPROF - 1)), 0);
         // 範囲外の番号は立てられない。

@@ -13,7 +13,8 @@
 //!
 //! 標準入出力（#2712）: スコープの外側の CLI が利用者の fd とコマンドの間を pipe で中継する。標準入力は `--interactive` のときだけ
 //! （先読みするので、コマンドが読まなかった分は失われる）。利用者の fd（端末・ファイル）はコンテナへ渡さない（`ensure_pipe`）。
-//! 端末（`--tty`。#5863）: コンテナの端末の出力を中継する（`terminal` module）。`--interactive` との併用は未実装。
+//! 端末（`--tty`。#5863）: コンテナの端末の出力を中継する。`--interactive` も付ければ、利用者の端末を raw モードにして入力も中継する
+//! （`terminal` module）。
 //!
 //! 作業ディレクトリ: `--cwd <絶対パス>`。省略時は `config.json` の `process.cwd`（#2712）。
 //!
@@ -23,7 +24,7 @@
 //! `command_output_pipe`）。逆向き（stdin への書き込み・stdout の読み取り）と `O_RDWR` では、`CAP_DAC_OVERRIDE` が無ければ開けない。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - `--tty` と `--interactive` の併用・窓の大きさの受け渡し（#5863）、ユーザーの名前での指定（#5864）は無い。
+//! - 端末の窓の大きさの受け渡し（#5863）、ユーザーの名前での指定（#5864）は無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。方式は
 //!   `docs/design/exec-without-supervisor.md` でオーナー承認待ち）。
 //! - sink が書き始めた後に詰まった失敗通知と、置き場の上限を超えた通知は出し直さない（`UndeliveredNotices`。SEC-4）。
@@ -60,7 +61,7 @@ pub(super) fn run_exec(
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::{OsStr, OsString};
-    use std::io::Read;
+    use std::io::{IsTerminal as _, Read};
     use std::num::NonZeroU8;
     use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
     use std::os::unix::fs::FileTypeExt as _;
@@ -100,9 +101,13 @@ mod linux {
     use super::super::list_logs::{record_op, store_open_failure};
     use super::super::supervisor_start::locate as locate_systemd_run;
     use crate::error::CliError;
+    use crate::sys::RawStdin;
 
     mod terminal;
     use terminal::TerminalChannel;
+
+    /// `--tty` の中継の材料: master を受ける口・期限・利用者の端末の入力（`--interactive` のとき）。
+    type TerminalRelay = (UnixStream, Instant, Option<std::fs::File>);
 
     /// pidfd の受け渡しに割り当てる上限（全体の期限の内側で打ち切る。REPAIR-5）。
     const HANDOVER_BUDGET: Duration = Duration::from_secs(5);
@@ -726,12 +731,12 @@ mod linux {
         /// 中継を始める。標準入力（`child.stdin` があるときだけ）は終わりを待たない（端末の read で止まっていてよく、
         /// プロセスの終了で消える）。失敗はスレッドか fd の複製を作れないときで、呼び出し側が子を回収する。先に始めた
         /// 標準エラーの転送は切り離すので、回収中の子の出力は最終のエラー行より後に出ない（ERR-1）。
-        /// `terminal`（`--tty` のとき）は master を受ける口と期限で、標準出力の pipe の代わりに端末の出力を写す。
+        /// `terminal`（`--tty` のとき）があれば、標準出力の pipe の代わりに端末の出力を写す。
         fn start(
             &self,
             child: &mut std::process::Child,
             nonce: String,
-            terminal: Option<(UnixStream, Instant)>,
+            terminal: Option<TerminalRelay>,
         ) -> std::io::Result<()> {
             self.spawn_all(child, nonce, terminal)
                 .inspect_err(|_| self.stderr_guard.abandon())
@@ -741,7 +746,7 @@ mod linux {
             &self,
             child: &mut std::process::Child,
             nonce: String,
-            terminal: Option<(UnixStream, Instant)>,
+            terminal: Option<TerminalRelay>,
         ) -> std::io::Result<()> {
             let spawn = |name: &str, job: Box<dyn FnOnce() + Send>| {
                 std::thread::Builder::new()
@@ -765,8 +770,8 @@ mod linux {
             )?;
             let to = raw_stdio(std::io::stdout().as_fd())?;
             let output: Box<dyn FnOnce() -> Result<(), &'static str> + Send> = match terminal {
-                Some((channel, deadline)) => {
-                    Box::new(move || terminal::relay_output(channel, deadline, to))
+                Some((channel, deadline, input)) => {
+                    Box::new(move || terminal::relay_output(channel, deadline, input, to))
                 }
                 None => {
                     let from = child.stdout.take().ok_or_else(missing)?;
@@ -898,8 +903,21 @@ mod linux {
             .checked_add(timeout)
             .and_then(|d| d.checked_add(parent_grace()))
             .unwrap_or(started);
+        // 子と中継のスレッドを作る前に raw モードにする。どの return でも drop が元の設定へ戻す。
+        let enter_raw = || -> std::io::Result<(RawStdin, std::fs::File)> {
+            Ok((RawStdin::enter()?, raw_stdio(std::io::stdin().as_fd())?))
+        };
+        let raw = (args.tty && args.interactive).then(enter_raw).transpose();
+        let Ok(raw) = raw else {
+            return fail(
+                ErrorCode::Unavailable,
+                "failed to set the terminal to raw mode",
+            );
+        };
+        let (_raw, input) = raw.unzip();
         let spawned = if args.tty {
-            spawn_with_terminal(cmd).map(|(child, channel)| (child, Some((channel, deadline))))
+            spawn_with_terminal(cmd)
+                .map(|(child, channel)| (child, Some((channel, deadline, input))))
         } else {
             spawn_with_pipes(cmd, args.interactive).map(|child| (child, None))
         };
@@ -1046,6 +1064,16 @@ mod linux {
             Err(e) => return (store_open_failure(&e), false),
         };
         if !in_scope {
+            // raw モードにできる端末が無ければ、入力を黙って変えずに断る（docker/cli と同じ）。
+            if args.tty && args.interactive && !std::io::stdin().is_terminal() {
+                return (
+                    failure(&TraitError::new(
+                        ErrorCode::FailedPrecondition,
+                        "the standard input must be a terminal when --interactive and --tty are used together",
+                    )),
+                    false,
+                );
+            }
             // 早期の拒否（不在・非稼働）は再実行の前に返す。
             match store.get(&GetStateRequest::new(id.clone())) {
                 Err(e) => return (failure(&e), false),

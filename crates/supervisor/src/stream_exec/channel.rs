@@ -384,7 +384,7 @@ pub fn try_recv_signal(stream: &UnixStream) -> Result<Option<ExecSignal>, Channe
     }
 }
 
-/// plugin-cri 側: helper からの frame（`Started`・`PtyMaster`・`Result`・`SignalAck`・`Spawned`）を 1 つ受ける。`PtyMaster` の fd は
+/// plugin-cri 側（CLI の `exec --tty` の外側も `PtyMaster` だけを受ける。#5863）: helper からの frame（`Started`・`PtyMaster`・`Result`・`SignalAck`・`Spawned`）を 1 つ受ける。`PtyMaster` の fd は
 /// pty master であることを確かめ、違えば fd を閉じて `NotPtyMaster` で拒否する。失敗後は channel を再利用しない。
 pub fn recv_from_helper(
     stream: &UnixStream,

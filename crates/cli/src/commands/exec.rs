@@ -13,6 +13,7 @@
 //!
 //! 標準入出力（#2712）: スコープの外側の CLI が利用者の fd とコマンドの間を pipe で中継する。標準入力は `--interactive` のときだけ
 //! （先読みするので、コマンドが読まなかった分は失われる）。利用者の fd（端末・ファイル）はコンテナへ渡さない（`ensure_pipe`）。
+//! 端末（`--tty`。#5863）: コンテナの端末の出力を中継する（`terminal` module）。`--interactive` との併用は未実装。
 //!
 //! 作業ディレクトリ: `--cwd <絶対パス>`。省略時は `config.json` の `process.cwd`（#2712）。
 //!
@@ -22,7 +23,7 @@
 //! `command_output_pipe`）。逆向き（stdin への書き込み・stdout の読み取り）と `O_RDWR` では、`CAP_DAC_OVERRIDE` が無ければ開けない。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - 端末（tty。#5863）の割り当て・ユーザーの名前での指定（#5864）は無い。
+//! - `--tty` と `--interactive` の併用・窓の大きさの受け渡し（#5863）、ユーザーの名前での指定（#5864）は無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。方式は
 //!   `docs/design/exec-without-supervisor.md` でオーナー承認待ち）。
 //! - sink が書き始めた後に詰まった失敗通知と、置き場の上限を超えた通知は出し直さない（`UndeliveredNotices`。SEC-4）。
@@ -61,8 +62,9 @@ mod linux {
     use std::ffi::{OsStr, OsString};
     use std::io::Read;
     use std::num::NonZeroU8;
-    use std::os::fd::{AsFd as _, BorrowedFd};
+    use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
     use std::os::unix::fs::FileTypeExt as _;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -84,8 +86,9 @@ mod linux {
     use fandhe_container_supervisor::control::listener::effective_uid;
     use fandhe_container_supervisor::control::{ExecPidfdSource, production_exec_pidfd_source};
     use fandhe_container_supervisor::exec::{
-        AuditedOutcome, ExecLaunchIo, ExecRequest, ExecStdio, command_output_pipe,
-        command_stdin_pipe, default_audit_sink, run_command_with_pidfd_output_notify,
+        AuditedOutcome, ExecLaunchIo, ExecPtyEvent, ExecPtyHook, ExecRequest, ExecStdio,
+        command_output_pipe, command_stdin_pipe, default_audit_sink,
+        run_command_with_pidfd_output_notify,
     };
     use fandhe_container_supervisor::start_contract::USER_SCOPE_WRAPPER_ARGS;
     use fandhe_container_supervisor::user_scope::user_manager_env;
@@ -97,6 +100,9 @@ mod linux {
     use super::super::list_logs::{record_op, store_open_failure};
     use super::super::supervisor_start::locate as locate_systemd_run;
     use crate::error::CliError;
+
+    mod terminal;
+    use terminal::TerminalChannel;
 
     /// pidfd の受け渡しに割り当てる上限（全体の期限の内側で打ち切る。REPAIR-5）。
     const HANDOVER_BUDGET: Duration = Duration::from_secs(5);
@@ -146,8 +152,17 @@ mod linux {
             .map(|s| Box::new(s.with_undelivered_notices(&UNDELIVERED)) as Box<dyn AuditSink>)
     }
 
+    /// コマンドの標準入出力。supervisor は pipe と端末の併用を断るので、どちらか一方だけを表す。
+    #[derive(Clone, Copy)]
+    enum CommandIo<'a> {
+        /// [`scoped_stdio`] が pipe と確かめた fd（指定の無い番号は `/dev/null`）。
+        Pipes(ExecStdio<'a>),
+        /// コンテナの端末（`--tty`）。master をフックへ渡す。
+        Terminal(&'a ExecPtyHook<'a>),
+    }
+
     /// 本番の実行役: supervisor の通しの入口（launch 時 env を重ねる版。healthcheck と同じ env の規則）。
-    /// 作成通知つきの入口を使う。`stdio` は [`scoped_stdio`] が pipe と確かめた fd（指定の無い番号は `/dev/null`）。
+    /// 作成通知つきの入口を使う。
     fn production_runner(
         record: &StateRecord,
         pidfd: BorrowedFd<'_>,
@@ -155,8 +170,12 @@ mod linux {
         ctx: &RunContext<'_>,
         timeout: Duration,
         audit: &dyn AuditSink,
-        stdio: ExecStdio<'_>,
+        io: CommandIo<'_>,
     ) -> Result<ExecExit, AuditedRejection<TraitError>> {
+        let (stdio, pty) = match io {
+            CommandIo::Pipes(stdio) => (stdio, None),
+            CommandIo::Terminal(hook) => (ExecStdio::default(), Some(hook)),
+        };
         run_command_with_pidfd_output_notify(
             record,
             pidfd,
@@ -169,7 +188,7 @@ mod linux {
                 on_created: Some(ctx.on_created),
                 cancel: None,
                 signal: None,
-                pty: None,
+                pty,
             },
         )
         .map(|AuditedOutcome { outcome, .. }| outcome.exit)
@@ -707,12 +726,23 @@ mod linux {
         /// 中継を始める。標準入力（`child.stdin` があるときだけ）は終わりを待たない（端末の read で止まっていてよく、
         /// プロセスの終了で消える）。失敗はスレッドか fd の複製を作れないときで、呼び出し側が子を回収する。先に始めた
         /// 標準エラーの転送は切り離すので、回収中の子の出力は最終のエラー行より後に出ない（ERR-1）。
-        fn start(&self, child: &mut std::process::Child, nonce: String) -> std::io::Result<()> {
-            self.spawn_all(child, nonce)
+        /// `terminal`（`--tty` のとき）は master を受ける口と期限で、標準出力の pipe の代わりに端末の出力を写す。
+        fn start(
+            &self,
+            child: &mut std::process::Child,
+            nonce: String,
+            terminal: Option<(UnixStream, Instant)>,
+        ) -> std::io::Result<()> {
+            self.spawn_all(child, nonce, terminal)
                 .inspect_err(|_| self.stderr_guard.abandon())
         }
 
-        fn spawn_all(&self, child: &mut std::process::Child, nonce: String) -> std::io::Result<()> {
+        fn spawn_all(
+            &self,
+            child: &mut std::process::Child,
+            nonce: String,
+            terminal: Option<(UnixStream, Instant)>,
+        ) -> std::io::Result<()> {
             let spawn = |name: &str, job: Box<dyn FnOnce() + Send>| {
                 std::thread::Builder::new()
                     .name(name.into())
@@ -733,14 +763,24 @@ mod linux {
                     done.store(true, Ordering::SeqCst);
                 }),
             )?;
-            let from = child.stdout.take().ok_or_else(missing)?;
             let to = raw_stdio(std::io::stdout().as_fd())?;
+            let output: Box<dyn FnOnce() -> Result<(), &'static str> + Send> = match terminal {
+                Some((channel, deadline)) => {
+                    Box::new(move || terminal::relay_output(channel, deadline, to))
+                }
+                None => {
+                    let from = child.stdout.take().ok_or_else(missing)?;
+                    Box::new(move || {
+                        relay(from, to).map_err(|_| "failed to write the command output")
+                    })
+                }
+            };
             let (done, failure) = (Arc::clone(&self.stdout_done), Arc::clone(&self.failure));
             spawn(
                 "exec-stdout",
                 Box::new(move || {
-                    if relay(from, to).is_err() {
-                        let _ = failure.set("failed to write the command output");
+                    if let Err(message) = output() {
+                        let _ = failure.set(message);
                     }
                     done.store(true, Ordering::SeqCst);
                 }),
@@ -788,6 +828,19 @@ mod linux {
         Ok(child)
     }
 
+    /// `cmd` を `--tty` 用に起動する。標準入力は端末の master を受ける socket で、もう一方の端を返す。コマンドの出力は端末から
+    /// 届くので、標準出力は `/dev/null`。標準エラー（内側の開始行とエラー行）は pipe。
+    fn spawn_with_terminal(mut cmd: Command) -> std::io::Result<(std::process::Child, UnixStream)> {
+        let (channel, inner) = UnixStream::pair()?;
+        let (stderr, child_stderr) = command_output_pipe()?;
+        cmd.stdin(OwnedFd::from(inner))
+            .stdout(Stdio::null())
+            .stderr(child_stderr);
+        let mut child = cmd.spawn()?;
+        child.stderr = Some(stderr.into());
+        Ok((child, channel))
+    }
+
     /// 呼び出しプロセスを user マネージャの委譲スコープへ移すため、自分自身を `systemd-run --user --scope` で
     /// 再実行する。
     ///
@@ -802,7 +855,7 @@ mod linux {
     ///   前提（systemd-run・user マネージャ）が満たせないときは exec せず失敗する（fail-closed）。
     /// - 戻り値の後ろは「計測を子が行った」かどうか（起動前の失敗・wrapper の失敗・親の期限切れは親が計測する。
     ///   REPAIR-4）。
-    fn rerun_in_user_scope(timeout: Duration, interactive: bool) -> (CliExit, bool) {
+    fn rerun_in_user_scope(timeout: Duration, args: &ExecArgs) -> (CliExit, bool) {
         let started = Instant::now();
         let start_ms = monotonic_now_ms();
         let fail = |code: ErrorCode, msg: &str| (CliExit::Error(CliError::new(code, msg)), false);
@@ -841,8 +894,17 @@ mod linux {
             cmd.env(DEADLINE_MS_ENV, deadline.to_string());
         }
         cmd.env(PARENT_PID_ENV, std::process::id().to_string());
-        let mut child = match spawn_with_pipes(cmd, interactive) {
-            Ok(c) => c,
+        let deadline = started
+            .checked_add(timeout)
+            .and_then(|d| d.checked_add(parent_grace()))
+            .unwrap_or(started);
+        let spawned = if args.tty {
+            spawn_with_terminal(cmd).map(|(child, channel)| (child, Some((channel, deadline))))
+        } else {
+            spawn_with_pipes(cmd, args.interactive).map(|child| (child, None))
+        };
+        let (mut child, terminal) = match spawned {
+            Ok(s) => s,
             Err(_) => {
                 return fail(
                     ErrorCode::Unavailable,
@@ -852,7 +914,7 @@ mod linux {
         };
         let relays = Relays::default();
         // 中継を始められなければ panic させず、起動済みの子を止めて回収してから構造化エラーにする。
-        if relays.start(&mut child, start_nonce).is_err() {
+        if relays.start(&mut child, start_nonce, terminal).is_err() {
             let _ = kill_and_reap(&mut child);
             let _ = std::fs::remove_file(&marker);
             return fail(
@@ -860,10 +922,6 @@ mod linux {
                 "failed to relay the standard streams of the user scope command",
             );
         }
-        let deadline = started
-            .checked_add(timeout)
-            .and_then(|d| d.checked_add(parent_grace()))
-            .unwrap_or(started);
         let mut waited = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(Ok(status)),
@@ -1006,24 +1064,31 @@ mod linux {
             let Some(remaining) = remaining_budget(args.timeout, started.elapsed()) else {
                 return (budget_exhausted(), false);
             };
-            return rerun_in_user_scope(remaining, args.interactive);
+            return rerun_in_user_scope(remaining, args);
         }
         // 親の絶対期限が読めない場合に備え、入口からの残りを上限にする（`scoped_timeout` はさらに小さい方を採る）。
         let Some(remaining) = remaining_budget(args.timeout, started.elapsed()) else {
             return (budget_exhausted(), false);
         };
         let (stdin, stdout, stderr) = (std::io::stdin(), std::io::stdout(), std::io::stderr());
-        let stdio = match scoped_stdio(
-            args.interactive,
-            stdin.as_fd(),
-            stdout.as_fd(),
-            stderr.as_fd(),
-        ) {
-            Ok(s) => s,
-            Err(e) => return (failure(&e), false),
+        let channel = args.tty.then(|| TerminalChannel::new(stdin.as_fd()));
+        let hook = |event: ExecPtyEvent<'_>| match &channel {
+            Some(Ok(channel)) => channel.hand_over(event),
+            _ => Ok(()),
+        };
+        let io = match &channel {
+            Some(Ok(_)) => CommandIo::Terminal(&hook),
+            Some(Err(e)) => return (failure(e), false),
+            None => {
+                let (stdout, stderr) = (stdout.as_fd(), stderr.as_fd());
+                match scoped_stdio(args.interactive, stdin.as_fd(), stdout, stderr) {
+                    Ok(stdio) => CommandIo::Pipes(stdio),
+                    Err(e) => return (failure(&e), false),
+                }
+            }
         };
         let run: &Runner<'_> = &|record, pidfd, request, ctx, timeout, audit| {
-            production_runner(record, pidfd, request, ctx, timeout, audit, stdio)
+            production_runner(record, pidfd, request, ctx, timeout, audit, io)
         };
         let source = production_exec_pidfd_source(&store);
         let (source, runner): (&dyn ExecPidfdSource, &Runner<'_>) = (source.as_ref(), run);

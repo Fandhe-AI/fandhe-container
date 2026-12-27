@@ -1025,7 +1025,7 @@ fn err1_2712_failed_relay_start_abandons_the_stderr_forwarder() {
         .spawn()
         .unwrap();
     let relays = Relays::default();
-    let err = relays.start(&mut child, "n1".into()).unwrap_err();
+    let err = relays.start(&mut child, "n1".into(), None).unwrap_err();
     assert_eq!(err.to_string(), "the child pipe is missing");
     assert!(child.stderr.is_none(), "the forwarder owns the stderr pipe");
     assert!(matches!(

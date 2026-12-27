@@ -489,6 +489,10 @@ fn cli1_exec_usage_errors() {
         &["exec", "--env", "KEY", "c1", "/bin/true"],
         &["exec", "--env-file"],
         &["exec", "-i", "--interactive", "c1", "/bin/true"],
+        &["exec", "-t", "--tty", "c1", "/bin/true"],
+        &["exec", "-i", "-t", "c1", "/bin/true"],
+        &["exec", "-t", "-i", "c1", "/bin/true"],
+        &["exec", "-it", "c1", "/bin/true"],
         &["exec", "--cwd"],
         &["exec", "--cwd", "/a", "--cwd", "/b", "c1", "/bin/true"],
         &["exec", "--user"],
@@ -1537,6 +1541,145 @@ fn err1_2712_unwritable_stderr_is_reported() {
     );
     assert_eq!(out.status.code(), Some(9));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");
+}
+
+/// [`exec_terminal_role`] に場面を渡す環境変数。
+#[cfg(target_os = "linux")]
+const TERMINAL_ROLE_ENV: &str = "FANDHE_CONTAINER_TEST_TERMINAL_ROLE";
+
+/// 端末の試験で、内側の CLI とコマンドの代わりをする役（環境変数が無ければ何もしない）。master を標準入力の socket へ送って
+/// 手放し、slave へ書く。`lines` は 20000 行で終わり、`endless` は書けなくなる（`EIO`）まで書く。
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_terminal_role() {
+    use fandhe_container_core::exec::{WindowSize, open_host_pty_for_test};
+    use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+
+    let Ok(mode) = std::env::var(TERMINAL_ROLE_ENV) else {
+        return;
+    };
+    let (master, slave) = open_host_pty_for_test(WindowSize::new(0, 0)).expect("pty");
+    let path = std::fs::read_dir("/proc/self/fd")
+        .expect("fds")
+        .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+        .find(|p| p.starts_with("/dev/pts") && !p.ends_with("ptmx"))
+        .expect("slave path");
+    let mut terminal = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("slave");
+    drop(slave);
+    let channel = std::io::stdin().as_fd().try_clone_to_owned().expect("dup");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    fandhe_container_supervisor::stream_exec::channel::send_pty_master(
+        &channel.into(),
+        master.as_fd(),
+        deadline,
+    )
+    .expect("send");
+    drop(master);
+    if mode == "lines" {
+        terminal
+            .write_all(&b"line\n".repeat(20_000))
+            .expect("write");
+        return;
+    }
+    let error = loop {
+        if let Err(e) = terminal.write_all(b"y\n") {
+            break e;
+        }
+    };
+    assert_eq!(error.raw_os_error(), Some(5), "{error}");
+}
+
+/// [`exec_terminal_role`] を `mode` で走らせるシナリオの断片。
+#[cfg(target_os = "linux")]
+fn terminal_role(mode: &str) -> String {
+    let exe = std::env::current_exe().expect("current_exe");
+    format!(
+        "{TERMINAL_ROLE_ENV}={mode} '{}' --exact exec_terminal_role --test-threads=1",
+        exe.display()
+    )
+}
+
+/// SUP-6・CLI-1（#5863）: `--tty` は、利用者の標準入出力が端末でなくても、内側から受けた端末の出力（改行は CRLF）を最後まで
+/// 標準出力へ写し、終了コードを返す。内側の標準出力は混ぜず、標準エラー（内側のエラー行）は標準エラーへ届く。
+#[cfg(target_os = "linux")]
+#[test]
+fn sup6_cli1_5863_rerun_relays_the_terminal_output() {
+    let t = ExecRerun::new("rr-tty");
+    let scenario = format!(
+        "start; echo hidden; {} || exit 90; printf warn >&2; marker; exit 3",
+        terminal_role("lines")
+    );
+    for flag in ["-t", "--tty"] {
+        let out = t.run_with(&scenario, &[flag]);
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "warn", "{flag}");
+        assert_eq!(out.status.code(), Some(3), "{flag}");
+        assert_eq!(out.stdout.len(), 120_000, "{flag}");
+        assert!(out.stdout == b"line\r\n".repeat(20_000), "{flag}");
+    }
+}
+
+/// REPAIR-5・SUP-6（#5863）: 標準出力の読み手が先に閉じたら端末も閉じ、書き続けるコマンドは期限を待たずに終わる。
+#[cfg(target_os = "linux")]
+#[test]
+fn repair5_sup6_5863_rerun_hangs_up_when_the_reader_closes() {
+    let t = ExecRerun::new("rr-ttyhup");
+    let scenario = format!(
+        "start; {} || exit 90; marker; exit 5",
+        terminal_role("endless")
+    );
+    let mut child = t
+        .command(&scenario, &["-t", "--timeout", "20"])
+        .spawn()
+        .expect("spawn");
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut first = [0u8; 3];
+    stdout.read_exact(&mut first).expect("first line");
+    assert_eq!(&first, b"y\r\n");
+    drop(stdout);
+    let out = collect(child);
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(5));
+}
+
+/// ERR-1・ERR-2・SEC-1（#5863）: 端末を渡す前に内側が終われば内側の終了コードをそのまま返し、壊れた frame は成功に見せない。
+/// 内側は、標準入力が socket でなければ実行役へ渡さず拒否する。
+#[cfg(target_os = "linux")]
+#[test]
+fn err1_sec1_5863_terminal_handover_failures() {
+    let t = ExecRerun::new("rr-ttyerr");
+    let error = |code: &str, message: &str| {
+        format!(
+            "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{code}\",\"message\":\"{message}\"}}\n"
+        )
+    };
+    let inner = "FANDHE_CONTAINER_TEST_EXEC_REJECT=1 exec \"$@\"";
+    for (scenario, code, stderr) in [
+        ("start; echo why >&2; marker; exit 4", 4, "why\n".to_owned()),
+        (
+            "start; head -c 4096 /dev/zero >&0; marker; exit 0",
+            9,
+            error("UNAVAILABLE", "failed to receive the exec terminal"),
+        ),
+        (
+            &format!("{inner} < /dev/null"),
+            5,
+            error(
+                "FAILED_PRECONDITION",
+                "the terminal channel inside the user scope must be a socket",
+            ),
+        ),
+        (inner, 6, REJECTED_JSON.to_owned()),
+    ] {
+        let out = t.run_with(scenario, &["-t"]);
+        let got = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{scenario}: {got}");
+        assert!(got.ends_with(&stderr), "{scenario}: {got}");
+        assert!(out.stdout.is_empty(), "{scenario}");
+    }
 }
 
 /// SEC-1・SUP-6（#2712）: 委譲スコープの内側は、標準入出力が pipe でなければ実行役へ渡さず拒否する（目印の環境変数を手で

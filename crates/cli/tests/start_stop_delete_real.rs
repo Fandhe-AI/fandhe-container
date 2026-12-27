@@ -8,7 +8,7 @@
 //! `crates/supervisor/tests/supervisor_bin_real.rs`、scope は `start_scope_real.rs`、cgroup 削除は `delete_cgroup_real.rs`、
 //! 中断された予約の回復は `start_recover_real.rs`。重複させない。
 //!
-//! 同じ実行ファイルが 3 役（親と、コンテナ内のプローブ `--container-probe`、`exec` で起動する `--container-exec-echo`）。親は `--ignored` のときだけ実機シナリオ
+//! 同じ実行ファイルが 4 役（親と、コンテナ内のプローブ `--container-probe`、`exec` で起動する `--container-exec-echo`・`--container-exec-tty`）。親は `--ignored` のときだけ実機シナリオ
 //! を動かす。必要環境: Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2・非 root・非特権 user namespace・`systemd-run --user`。
 //! 試験全体を `systemd-run --user --scope -p Delegate=yes` で包んで実行し（CLI の `delete` は自分の cgroup
 //! から委譲を検出する）、事前に `cargo build -p fandhe-container-supervisor` を行う。CLI と supervisor は作業ディレクトリへ 0755
@@ -55,6 +55,9 @@ fn main() -> std::process::ExitCode {
     }
     if std::env::args().any(|a| a == "--container-exec-echo") {
         linux::exec_echo();
+    }
+    if std::env::args().any(|a| a == "--container-exec-tty") {
+        linux::exec_tty();
     }
     linux::main()
 }
@@ -336,6 +339,20 @@ mod linux {
         std::process::exit(7);
     }
 
+    /// `exec --tty` で起動される役。fd 0〜2 が端末かを標準出力へ、もう 1 行を標準エラーへ書いて終了コード 7 で終わる（#5863）。
+    pub fn exec_tty() -> ! {
+        use std::io::IsTerminal as _;
+        let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
+        let stderr = std::io::stderr().is_terminal();
+        println!(
+            "tty[{} {} {stderr}]",
+            stdin.is_terminal(),
+            stdout.is_terminal()
+        );
+        eprintln!("err");
+        std::process::exit(7);
+    }
+
     /// 稼働中のコンテナへの `exec` で、標準出力・標準エラー・終了コードがそのまま届き、標準入力は `-i` のときだけ
     /// 届くことを照合する（SUP-6・CLI-1・#2712）。cwd は既定が `process.cwd`（`/tmp`）で、`--cwd` が優先される（OCI-1）。
     /// 不在の `--cwd` は 3、symlink は 2、ID 写像の外の `--user` は 2 で拒否し、コマンドは起動しない（ERR-2・SEC-5）。写像の広さは
@@ -371,6 +388,17 @@ mod linux {
                     out.code, out.stdout, out.stderr
                 ));
             }
+        }
+        // `--tty`: コマンドの fd 0〜2 はコンテナの端末で、標準エラーも標準出力へ届く（#5863）。CLI の標準入出力は pipe のまま。
+        let args = ["--root", root_s, "exec", "-t", id_s, "/probe"];
+        let args = [&args[..], &["--container-exec-tty"]].concat();
+        let out = run_cli(cli, &args, START_TIMEOUT)?;
+        let want = "tty[true true true]\r\nerr\r\n";
+        if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "") {
+            return Err(format!(
+                "exec -t: want exit 7 stdout {want:?}, got exit {:?} stdout {:?} stderr {:?}",
+                out.code, out.stdout, out.stderr
+            ));
         }
         let bad_cwd =
             "working_dir: the working directory is missing, not a directory, or a symlink";

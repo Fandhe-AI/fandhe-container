@@ -198,10 +198,13 @@ pub(super) struct DeleteArgs {
     pub(super) image_root: Option<PathBuf>,
 }
 
-/// `exec` の既定の全体期限（秒。pidfd の受け渡しから終了待ちまで。REPAIR-5・SUP-6・#2626）。
+/// `exec` の既定の全体期限（秒。準備から終了待ちまで。`--tty` のときは [`EXEC_MAX_TIMEOUT_SECS`]。REPAIR-5・SUP-6・#2626）。
 pub(super) const EXEC_DEFAULT_TIMEOUT_SECS: u64 = 60;
 
 /// `exec --timeout` に指定できる秒数の上限（超える値は使い方エラー。無制限に長い期限を受けない。REPAIR-5・#2626）。
+///
+/// `--tty` で `--timeout` を省略したときの既定でもある（#5863）。人が操作するシェルを 60 秒で切らないため。Docker と違って
+/// 時間切れなしにはならず、1 時間で切れる（supervisor が exec の cgroup を見張る期限 `MAX_EXEC_HOLD_SECS` が同じ長さ）。
 pub(super) const EXEC_MAX_TIMEOUT_SECS: u64 = 3600;
 
 /// `exec` の引数（SUP-6・CLI-1・#2626）。
@@ -219,7 +222,8 @@ pub(super) struct ExecArgs {
     pub(super) env: Vec<EnvVar>,
     /// `--env-file <path>`（最大 [`MAX_CREATE_ENV_FILES`] 件。argv に載るのはパスだけ。`env` が常に勝つ。SEC-1・#4639）。
     pub(super) env_files: Vec<PathBuf>,
-    /// `--timeout <秒>`（準備から終了待ちまでの全体の期限。`1..=EXEC_MAX_TIMEOUT_SECS`）。
+    /// `--timeout <秒>`（準備から終了待ちまでの全体の期限。`1..=EXEC_MAX_TIMEOUT_SECS`）。省略時は 60 秒、`--tty` なら上限の
+    /// 3600 秒で、どちらも過ぎればコマンドを止める。
     pub(super) timeout: Duration,
     /// `-i` / `--interactive`（呼び出し側の標準入力をコマンドへ中継する。無ければコマンドの標準入力は空）。
     pub(super) interactive: bool,
@@ -894,7 +898,11 @@ pub(super) fn parse_exec(args: Vec<OsString>) -> Result<ExecArgs, UsageError> {
         id,
         env,
         env_files,
-        timeout: timeout.unwrap_or(Duration::from_secs(EXEC_DEFAULT_TIMEOUT_SECS)),
+        timeout: timeout.unwrap_or(Duration::from_secs(if tty {
+            EXEC_MAX_TIMEOUT_SECS
+        } else {
+            EXEC_DEFAULT_TIMEOUT_SECS
+        })),
         interactive,
         tty,
         cwd,
@@ -2769,6 +2777,18 @@ mod tests {
         for flags in [&["-i", "-t"][..], &["--tty", "-i"], &["-it"], &["-ti"]] {
             let a = parse_exec(v(&[flags, &["c1", "/bin/sh"]].concat())).expect("ok");
             assert!(a.tty && a.interactive, "{flags:?}");
+        }
+
+        // 期限の既定（#5863）は端末のときだけ上限の 3600 秒。`--timeout` を明示すればその値。
+        for (options, secs) in [
+            (&["-i"][..], 60),
+            (&["-t"], 3600),
+            (&["-it"], 3600),
+            (&["-t", "--timeout", "5"], 5),
+            (&["--timeout", "60", "-it"], 60),
+        ] {
+            let a = parse_exec(v(&[options, &["c1", "/bin/sh"]].concat())).expect("ok");
+            assert_eq!(a.timeout, Duration::from_secs(secs), "{options:?}");
         }
 
         // `--cwd`（#2712）。省略時は `None`（`/` で埋めると `process.cwd` を上書きしてしまう）。

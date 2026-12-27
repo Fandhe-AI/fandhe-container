@@ -1827,6 +1827,73 @@ fn repair5_sup6_5863_rerun_hangs_up_when_the_reader_closes() {
     }
 }
 
+/// 端末が外側へ渡るまでの上限（本番は 60 秒）を短くする（試験専用 feature `start-test-support` の環境変数）。
+/// 偽の内側が立ち上がって端末を渡し終えるには十分な長さにする。
+#[cfg(target_os = "linux")]
+const FAST_HANDOVER: (&str, Duration) = (
+    "FANDHE_CONTAINER_TEST_EXEC_HANDOVER_MS",
+    Duration::from_secs(3),
+);
+
+/// REPAIR-5・ERR-1（#5863）: 端末が渡らなければ、全体の期限（`-t` の既定は 1 時間）を待たずに子を SIGKILL して回収し、
+/// TIMEOUT（7）で終わる。利用者の端末の設定も元に戻す。
+#[cfg(target_os = "linux")]
+#[test]
+fn repair5_err1_5863_rerun_times_out_without_the_terminal() {
+    let t = ExecRerun::new("rr-ttylate");
+    let (_user, path, slave) = pty::open_pty();
+    let before = pty::stty(&path, &["-g"]);
+    let out = collect(
+        t.command(
+            "echo $$ > \"$d/child.pid\"; start; exec sleep 300",
+            &["-it"],
+        )
+        .env(FAST_HANDOVER.0, FAST_HANDOVER.1.as_millis().to_string())
+        .stdin(slave)
+        .spawn()
+        .expect("spawn"),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"TIMEOUT\",\"message\":\"exec timed out waiting for the user scope command\"}\n"
+    );
+    assert_eq!(out.status.code(), Some(7));
+    let pid = std::fs::read_to_string(t.dir.join("child.pid")).expect("pidfile");
+    let pid: u32 = pid.trim().parse().expect("pid");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "child {pid} must be killed and reaped"
+    );
+    assert_eq!(pty::stty(&path, &["-g"]), before);
+}
+
+/// REPAIR-5・SUP-6（#5863）: 端末が渡った後は、渡るまでの上限を過ぎてもコマンドが続き、出力が届く。
+#[cfg(target_os = "linux")]
+#[test]
+fn repair5_sup6_5863_rerun_outlives_the_handover_limit() {
+    let t = ExecRerun::new("rr-ttylong");
+    let scenario = format!(
+        "start; {} || exit 90; marker; exit 5",
+        terminal_role("endless")
+    );
+    let mut child = t
+        .command(&scenario, &["-t"])
+        .env(FAST_HANDOVER.0, FAST_HANDOVER.1.as_millis().to_string())
+        .spawn()
+        .expect("spawn");
+    assert_eq!(read_first(&mut child, 3), b"y\r\n");
+    // 出力が届いた時刻は外側が計り始めた後なので、ここから数えれば上限を必ず過ぎる。2 秒の上乗せは、打ち切った外側が
+    // 残りの出力を流す時間（1 秒）より長くするため。打ち切られていれば出力が途切れ、`read_first` が失敗する。
+    let past = Instant::now() + FAST_HANDOVER.1 + Duration::from_secs(2);
+    while Instant::now() < past {
+        assert_eq!(read_first(&mut child, 30_000), b"y\r\n".repeat(10_000));
+    }
+    drop(child.stdout.take());
+    let out = collect(child);
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(5));
+}
+
 /// ERR-1・ERR-2・SEC-1（#5863）: 端末を渡す前に内側が終われば内側の終了コードをそのまま返し、壊れた frame は成功に見せない。
 /// 内側は、標準入力が socket でなければ実行役へ渡さず拒否する。
 #[cfg(target_os = "linux")]

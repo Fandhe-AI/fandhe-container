@@ -14,7 +14,7 @@
 //! 標準入出力（#2712）: スコープの外側の CLI が利用者の fd とコマンドの間を pipe で中継する。標準入力は `--interactive` のときだけ
 //! （先読みするので、コマンドが読まなかった分は失われる）。利用者の fd（端末・ファイル）はコンテナへ渡さない（`ensure_pipe`）。
 //! 端末（`--tty`。#5863）: コンテナの端末の出力と窓の大きさを中継する。`--interactive` も付ければ、利用者の端末を raw モードにして
-//! 入力も中継する（`terminal` module）。
+//! 入力も中継する（`terminal` module）。`--timeout` を省略すると 1 時間で切れる（Docker と違い、時間切れなしにはならない）。
 //!
 //! 作業ディレクトリ: `--cwd <絶対パス>`。省略時は `config.json` の `process.cwd`（#2712）。
 //!
@@ -500,14 +500,19 @@ mod linux {
     /// 親が子の自前の Timeout 報告を待つ猶予（本番は [`PARENT_GRACE`] 固定）。
     fn parent_grace() -> Duration {
         #[cfg(feature = "start-test-support")]
-        if let Some(ms) = std::env::var(TEST_PARENT_GRACE_MS_ENV)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            return Duration::from_millis(ms);
+        if let Some(grace) = test_millis(TEST_PARENT_GRACE_MS_ENV) {
+            return grace;
         }
         PARENT_GRACE
     }
+
+    /// 試験専用: 期限を差し替える環境変数 `name`（10 進ミリ秒）の値。無い・読めないときは `None`（本番の値を使う）。
+    #[cfg(feature = "start-test-support")]
+    fn test_millis(name: &str) -> Option<Duration> {
+        let ms = std::env::var(name).ok()?.parse().ok()?;
+        Some(Duration::from_millis(ms))
+    }
+
     /// 親が子を `SIGKILL` した後の回収待ちの上限（無期限に待たない。REPAIR-5）。
     const REAP_BOUND: Duration = Duration::from_secs(2);
     /// systemd-run の stderr を一度に読む量と、子の後に残った出力を流す時間の下限。
@@ -997,9 +1002,12 @@ mod linux {
             );
         }
         let mut waited = loop {
+            let limit = window
+                .as_ref()
+                .map_or(deadline, |w| w.deadline(started, deadline));
             match child.try_wait() {
                 Ok(Some(status)) => break Some(Ok(status)),
-                Ok(None) if Instant::now() >= deadline => break None,
+                Ok(None) if Instant::now() >= limit => break None,
                 Ok(None) => {
                     if let Some(window) = &mut window {
                         window.follow();

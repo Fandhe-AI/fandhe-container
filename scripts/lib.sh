@@ -338,6 +338,11 @@ bench_args_for() {
 #   期限切れ時: 子のプロセスグループ全体へ TERM → 2 秒後に KILL を送り、最大 5 秒グループの消滅を確認する。
 _run_limited_child_pid=""
 _run_limited_wd_pid=""
+# fork から pid を控えるまでに signal を受けても run_limited_abort が子を止められるように、起動前の `$!` を持つ。
+_run_limited_spawning=0
+_run_limited_prev_bg=""
+# 直近の背景の子の pid（まだ無ければ空）。bash 3.2 は `${!:-}` でも set -u で落ちるため外して読む。
+_last_bg_pid() { (set +u; echo "$!"); }
 run_limited() {
   local limit="$1"
   shift
@@ -354,12 +359,15 @@ run_limited() {
   fi
   local marker="${RUN_LIMITED_DIR}/timeout-marker"
   rm -f "${marker}"
+  _run_limited_prev_bg="$(_last_bg_pid)"
+  _run_limited_spawning=1
   # 子は job control で独立したプロセスグループにする（グループ宛ての kill で子孫ごと止める）。
   set -m
   "$@" &
   local pid=$!
   set +m
   _run_limited_child_pid="${pid}"
+  _run_limited_spawning=0
   (
     # 親の EXIT / TERM trap（呼び出し元の cleanup）を引き継がない
     trap - EXIT INT TERM
@@ -413,6 +421,12 @@ fandhe_delete() {
 # run_limited_abort: 実行中の run_limited の子（プロセスグループ）と見張り役を止める。冪等。
 # 呼び出し元の EXIT trap（cleanup）から呼ぶ。送る相手は run_limited 自身が起動したものだけ。
 run_limited_abort() {
+  if [ -z "${_run_limited_child_pid}" ] && [ "${_run_limited_spawning}" -eq 1 ]; then
+    # 起動の途中: `$!` が起動前から変わっていれば、それが控える前の子。
+    _run_limited_child_pid="$(_last_bg_pid)"
+    [ "${_run_limited_child_pid}" != "${_run_limited_prev_bg}" ] || _run_limited_child_pid=""
+  fi
+  _run_limited_spawning=0
   if [ -n "${_run_limited_child_pid}" ]; then
     kill -TERM -- "-${_run_limited_child_pid}" 2>/dev/null || true
     kill -KILL -- "-${_run_limited_child_pid}" 2>/dev/null || true

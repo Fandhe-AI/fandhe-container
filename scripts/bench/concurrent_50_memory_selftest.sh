@@ -1296,6 +1296,7 @@ expect_has "help-mentions-task-50-2" "$out" "TASK-50.2"
 #   STUB_DK_EXIT_AFTER=<n>: 1 番目のコンテナが n 回目の inspect の後に exited を報告する（集計中の終了の模擬）
 #   STUB_DK_ZERO_PSS=1 / STUB_DK_BAD_PSS=<文字列> / STUB_DK_NO_SMAPS=1: 値の異常 / STUB_DK_SHIM_COMM=<名前>: shim の comm
 #   STUB_DK_RM_FAIL=1: docker rm -f が何もせず失敗する / STUB_DK_RUN_SLEEP=<秒>: docker run が作成前に待つ
+#   STUB_DK_RUN_HANG_I=<i>: i 番目の docker run がコンテナを作って cidfile を書いた後、終わらない
 #   STUB_DK_RUN_IGNORE_TERM=1: docker run が TERM を無視する（待機中の sleep も無視を継承する）
 #   STUB_DK_FOREIGN_LATE=1 / STUB_DK_FOREIGN_AFTER_RM=1: 集計後 / 1 試行目の後始末後に別コンテナが稼働している
 #   STUB_SEED_EXTRA_DAEMON=<comm>: 疑似 /proc に 2 つ目のデーモン（別 pid）を置く
@@ -1389,10 +1390,16 @@ case "$cmd" in
       printf '%s %s' "$shim" "$init" >"$st/c/$id/pids"
     fi
     [ "${STUB_DK_NO_CIDFILE_I:-}" = "$idx" ] || printf '%s' "$id" >"$cidfile"
+    [ "${STUB_DK_RUN_HANG_I:-}" != "$idx" ] || exec sleep 60
     echo "$id"
     exit 0
     ;;
   inspect)
+    if [ "$2" = '{{.State.Status}} {{.Created}} {{.State.StartedAt}}' ]; then
+      read -r state _ <"$st/c/$3/state"
+      echo "$state ${STUB_DK_CREATED:-2026-01-02T03:04:05.6Z} 0001-01-01T00:00:00Z"
+      exit 0
+    fi
     [ "$1" = "-f" ] && [ "$2" = '{{.State.Status}} {{.State.Pid}}' ] || { echo "stub: unexpected inspect format" >&2; exit 1; }
     id="$3"
     [ -d "$st/c/$id" ] || { echo "stub: no such container" >&2; exit 1; }
@@ -1453,6 +1460,7 @@ dk_reset() {
 run_dk() { # <計測スクリプトへの引数...>
   rc=0
   dk_reset
+  ${DK_SEED:-:}
   : >"$out"; : >"$errf"
   STUB_DK_DIR="$work/dk" FAKE_PROC="$work/fake" FANDHE_CONCURRENT_MEMORY_SELFTEST=1 \
     "${run_wrap[@]}" "$bash_bin" "$target" --mode docker --docker "$dkstub" --target docker --settle 0 --proc-root "$work/fake" "$@" >"$out" 2>"$errf" || rc=$?
@@ -1559,6 +1567,20 @@ STUB_DK_RUN_SLEEP=30 run_dk --count 3 --trials 1 --timeout 2
 expect_eq "dk-timeout-exit1" 1 "$rc"
 if [ $((SECONDS - start)) -le 25 ]; then pass "dk-timeout-bounded-time"; else fail "dk-timeout-bounded-time"; fi
 expect_eq "dk-timeout-no-residual" 0 "$(dk_remaining)"
+expect_eq "dk-timeout-before-create-reported" 1 "$(grep -cE 'docker-run-timeout: id=fc-bench50-1-1 elapsed_secs=[0-9]* now=[0-9TZ:-]* cid=no' "$errf")"
+
+# 作成の後で止まった docker run → 期限切れの記録に docker 側の状態と時刻・ホストの負荷が残る（合否は exit 1 のまま。#5994）
+dk_hang_load() { mkdir -p "$work/fake/pressure"; echo "1.50 2.00 3.00 1/200 999" >"$work/fake/loadavg"; echo "some avg10=12.00" >"$work/fake/pressure/io"; }
+DK_SEED=dk_hang_load STUB_DK_RUN_HANG_I=2 run_dk --count 3 --trials 1 --timeout 2
+expect_eq "dk-hang-exit1" 1 "$rc"
+expect_eq "dk-hang-state" 1 "$(grep -cE 'docker-run-timeout: id=fc-bench50-1-2 elapsed_secs=[0-9]* now=[0-9TZ:-]* cid=yes state=running created=2026-01-02T03:04:05.6Z started=0001-01-01T00:00:00Z' "$errf")"
+expect_eq "dk-hang-only-timed-out" 1 "$(grep -c 'docker-run-timeout:' "$errf")"
+expect_has "dk-hang-loadavg" "$errf" "docker-run-timeout-host: trial=1 loadavg: 1.50 2.00 3.00 1/200 999"
+expect_has "dk-hang-pressure" "$errf" "docker-run-timeout-host: trial=1 pressure/io: some avg10=12.00"
+expect_eq "dk-hang-no-container-id-leak" 0 "$(grep -c -E '[0-9a-f]{64}' "$errf" || true)"
+expect_eq "dk-hang-no-residual" 0 "$(dk_remaining)"
+STUB_DK_CREATED='bad;value' STUB_DK_RUN_HANG_I=1 run_dk --count 1 --trials 1 --timeout 2
+expect_eq "dk-hang-bad-inspect" 1 "$(grep -cE 'docker-run-timeout: id=fc-bench50-1-1 .*cid=yes inspect=failed' "$errf")"
 
 # --- D5. 値の異常は合算せず exit 1 ---
 STUB_DK_ZERO_PSS=1 run_dk --count 3 --trials 1

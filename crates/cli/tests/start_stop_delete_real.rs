@@ -416,9 +416,11 @@ mod linux {
             }
         }
         // `--tty`: コマンドの fd 0〜2 はコンテナの端末で、標準エラーも標準出力へ届く（#5863）。CLI の標準入出力は pipe のまま。
+        // `TERM` は、コンテナ定義に無ければ `xterm`。CLI を起動した環境の値は届かない（SEC-1）。
         let args = ["--root", root_s, "exec", "-t", id_s, "/probe"];
         let args = [&args[..], &["--container-exec-tty"]].concat();
-        let out = run_cli(cli, &args, START_TIMEOUT)?;
+        let host_term = [("TERM", Path::new("vt52"))];
+        let out = run_cli_env(cli, &args, &host_term, &[], START_TIMEOUT)?;
         let want = "tty[true true true] size[Ok((0, 0))] term[Ok(\"xterm\")]\r\nerr\r\n";
         if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "") {
             return Err(format!(
@@ -2383,11 +2385,12 @@ mod linux {
         let volume = volume.to_str().ok_or("volume path is not UTF-8")?;
         check_json_plain(volume, "volume path")?;
         // uidMappings / gidMappings は書かない（非空は start が INVALID_ARGUMENT で拒否する。手順 15 が照合）。
+        // `TERM` も書かない（`exec -t` の既定を `check_exec` が照合する）。
         // cgroupsPath も書かない（空文字列を含め、指定があれば `check_cgroups_path` が UNIMPLEMENTED で拒否する）。
         let config = format!(
             r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs","readonly":false}},"hostname":"fandhe-ssd",
 "process":{{"user":{{"uid":0,"gid":0}},"args":["/probe","--container-probe"],
-"env":["PATH=/","TERM=dumb","LD_LIBRARY_PATH={ld}"],"cwd":"/tmp"}},
+"env":["PATH=/","LD_LIBRARY_PATH={ld}"],"cwd":"/tmp"}},
 "mounts":[{{"destination":"{VOLUME_DESTINATION}","type":"bind","source":"{volume}","options":["bind","rw"]}}],
 "linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"uts"}},{{"type":"ipc"}},{{"type":"user"}}]}}}}"#
         );

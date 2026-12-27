@@ -254,7 +254,7 @@ npm-ci-compare-selftest: ## npm ci 10 並列の fandhe / Docker 比較スクリ�
 docker-latest-selftest: ## Docker を最新の安定版へ入れ替えるスクリプトの install の自己テスト（REPAIR-12。Linux。実の apt・Docker 不要。#5529）
 	@scripts/bench/docker_latest_selftest.sh
 
-startup-vs-docker-kiri-selftest: ## Docker・Kiri・fandhe の起動時間の比較と Kiri の導入スクリプトの自己テスト（REPAIR-12。Linux。実の Docker・Kiri 不要。#5985）
+startup-vs-docker-kiri-selftest: ## Docker・Kiri・fandhe の起動時間・メモリの比較と Kiri の導入スクリプトの自己テスト（REPAIR-12。Linux。実の Docker・Kiri 不要。#5985）
 	@scripts/with-tools.sh jq scripts/bench/startup_vs_docker_kiri_selftest.sh
 
 mac-small-files-selftest: ## MAC-3 小ファイル多数計測スクリプトの自己テスト（REPAIR-12。実 Docker Desktop 不要。#1880）

@@ -6,7 +6,8 @@
 #   inspect が stopped になるまで照会 → delete → bundle の削除。network はどれも none
 # - 1 個ずつ、回ごとに 4 側を 1 巡し、先頭を 1 つずつずらす。WARMUP 巡を捨て RUNS 巡の中央値・最小・最大を出す
 # - 1 回でも失敗したら表を出さずに 1（出力は <out-dir>/run.log）
-# 前提: docker_latest.sh・kiri_fixed.sh の install、AppArmor の緩和、非 root、cc。作ったものは消さない（使い捨ての runner）
+# 前提: docker_latest.sh・kiri_fixed.sh の install、AppArmor の緩和、非 root、cc。作ったものは消さない（使い捨ての runner。
+#   <work-dir> とイメージは続けて memory_vs_docker_kiri.sh が使う）
 # 使い方: startup_vs_docker_kiri.sh <cli-dir> <work-dir>（存在しない絶対パス） <out-dir>（絶対パス。result.json・summary.md）
 # 内部用: startup_vs_docker_kiri.sh --measure <work-dir>（委譲スコープの中で全部を測る）
 # 終了コード: 0 成功 / 1 計測の失敗 / 2 使い方の誤り / 3 前提の欠如
@@ -58,7 +59,7 @@ one_fandhe() {
     s="$("${cli[@]}" inspect "$2")" || die run_failed "fandhe inspect $2 failed" 1
     case "${s}" in *'"status":"stopped"'*) break ;; esac
   done
-  "${cli[@]}" delete "$2" || die run_failed "fandhe delete $2 failed" 1
+  fandhe_delete "$2" "${cli[@]}" || die run_failed "fandhe delete $2 failed" 1
   rm -r "${b}"
   t1="${EPOCHREALTIME/./}"
   [ "$(jq -r .exitCode <<<"${s}")" = 42 ] || die run_failed "fandhe $2 did not exit with 42: ${s}" 1
@@ -105,7 +106,9 @@ mkdir -m 0700 "${work}" "${work}/state" "${work}/images"
 mkdir -p "${work}/bin" "${work}/rootfs"/{proc,dev,sys,etc,tmp}
 # 特権ランチャーは置かない（隣にあると rootful の経路に入る）
 cp "${cli_dir}/fandhe-container" "${cli_dir}/fandhe-container-supervisor" "${work}/bin/"
-echo 'int main(void) { return 42; }' | cc -static -O2 -x c -o "${work}/rootfs/exit42" -
+# 引数を付けると終わらずに待つ（memory_vs_docker_kiri.sh が同じ rootfs を使う）
+printf '#include <unistd.h>\nint main(int c, char **v) { (void)v; while (c > 1) pause(); return 42; }\n' |
+  cc -static -O2 -x c -o "${work}/rootfs/exit42" -
 jq -n '{ociVersion: "1.2.0", root: {path: "rootfs", readonly: false},
   process: {user: {uid: 0, gid: 0}, args: ["/exit42"], env: ["PATH=/"], cwd: "/"},
   linux: {namespaces: [{type: "pid"}, {type: "mount"}, {type: "uts"}, {type: "ipc"}, {type: "user"}]}
@@ -148,6 +151,7 @@ jq -r 'def r($p): . * $p | round / $p;
   "  The files are tiny, so the cost of copying them (copy) hardly shows; a real image would copy more.",
   "- Docker and Kiri: one `docker run --rm` with the same docker CLI. fandhe: bundle setup, then `create`, `start`,",
   "  `inspect` until stopped, `delete` (one CLI process each) and bundle removal, all inside the measured time.",
+  "  A failed `delete` is retried up to 3 times inside the measured time and logged in run.log.",
   "- Not the same setup: Docker and Kiri run as root daemons that stay up (both were up for every column) and use no",
   "  user namespace by default (Kiri: from its own docs, not verified here). fandhe has no daemon and runs rootless with",
   "  a user namespace and one supervisor process per container. Default isolation settings of each were kept."

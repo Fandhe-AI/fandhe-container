@@ -9,7 +9,8 @@ name: Bench vs Docker
 #   入力 npm-rootfs で fandhe の rootfs の道（copy / overlay / both。OCI-2・#5395）を選ぶ。
 #   ID の写し方は runner の既定の subuid・subgid の行による範囲写像（SEC-5・#5494）
 # - startup-compare: コンテナ 1 個の起動から片付けまでの時間を Docker・Kiri・fandhe（複製 / overlay）で比べる（#5985。
-#   scripts/bench/startup_vs_docker_kiri.sh）。Kiri は固定した版を SHA-256 で確かめて入れる（scripts/bench/kiri_fixed.sh）
+#   scripts/bench/startup_vs_docker_kiri.sh）。Kiri は固定した版を SHA-256 で確かめて入れる（scripts/bench/kiri_fixed.sh）。
+#   続けて待機中の 50 コンテナのメモリ（PSS）も同じ 4 列で比べる（scripts/bench/memory_vs_docker_kiri.sh）
 # 4 ジョブとも計測の前に Docker を公式の最新の安定版へ入れ替え、版を Step Summary と artifact の
 # docker-versions.json（npm-ci-compare と startup-compare は result.json の docker_versions も）に残す
 # （#5529。scripts/bench/docker_latest.sh）
@@ -186,7 +187,7 @@ jobs:
 
   startup-compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -194,7 +195,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
-      # sudo の用途はこの緩和と、Docker の入れ替えと、Kiri の導入とログの読み取りだけ
+      # sudo の用途はこの緩和と、Docker の入れ替えと、Kiri の導入とログの読み取りと、PSS の読み取りだけ
       - name: AppArmor の非特権 user namespace 制限を緩和（CORE-1・SEC-5）
         timeout-minutes: 2
         run: sudo scripts/relax-apparmor-userns.sh
@@ -226,6 +227,13 @@ jobs:
           USER="$(id -un)" scripts/bench/startup_vs_docker_kiri.sh target/release \
             "${RUNNER_TEMP}/startup-work" "${RUNNER_TEMP}/startup-out"
           cat "${RUNNER_TEMP}/startup-out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: 待機中の 50 コンテナのメモリ（PSS。CI の仮想機での参考値）
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          USER="$(id -un)" scripts/bench/memory_vs_docker_kiri.sh \
+            "${RUNNER_TEMP}/startup-work" "${RUNNER_TEMP}/startup-out"
+          cat "${RUNNER_TEMP}/startup-out/memory.md" >> "$GITHUB_STEP_SUMMARY"
       - name: 失敗したときの Kiri のログ
         if: failure()
         timeout-minutes: 2

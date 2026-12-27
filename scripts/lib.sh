@@ -397,6 +397,19 @@ run_limited() {
   return "${rc}"
 }
 
+# fandhe_delete <id> <CLI...>: 止まったコンテナを消す。だめなら 3 回まで試し、失敗は毎回 stderr に残す。
+# stopped の記録の直後は supervisor の cgroup の片付けと重なり、delete が INTERNAL で失敗することがある
+fandhe_delete() {
+  local id="$1" n
+  shift
+  for n in 1 2 3; do
+    if "$@" delete "${id}"; then return 0; fi
+    echo "warning: fandhe delete ${id} failed (attempt ${n} of 3)" >&2
+    sleep 0.05
+  done
+  return 1
+}
+
 # run_limited_abort: 実行中の run_limited の子（プロセスグループ）と見張り役を止める。冪等。
 # 呼び出し元の EXIT trap（cleanup）から呼ぶ。送る相手は run_limited 自身が起動したものだけ。
 run_limited_abort() {

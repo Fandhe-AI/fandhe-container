@@ -1555,6 +1555,7 @@ mod pty;
 
 /// 端末の試験で、内側の CLI とコマンドの代わりをする役（環境変数が無ければ何もしない）。master を標準入力の socket へ送って
 /// 手放し、slave を使う。`lines` は 20000 行で終わり、`endless` は書けなくなる（`EIO`）まで書き、`input` は 1 行読んで返す。
+/// `winch` は slave を制御端末にしたシェルで、`SIGWINCH` を受けたら端末の大きさを書いて終わる。
 #[cfg(target_os = "linux")]
 #[test]
 fn exec_terminal_role() {
@@ -1578,6 +1579,16 @@ fn exec_terminal_role() {
         terminal
             .write_all(&b"line\n".repeat(20_000))
             .expect("write");
+        return;
+    }
+    if mode == "winch" {
+        let script = "trap 'stty size; exit 0' WINCH; echo ready; while sleep 0.05; do :; done";
+        let stdio = || terminal.try_clone().expect("dup");
+        let mut shell = Command::new("setsid");
+        shell.args(["--ctty", "--wait", "sh", "-c", script]);
+        shell.stdin(stdio()).stdout(stdio()).stderr(stdio());
+        let status = reap::run_within(&mut shell, reap::reap_within());
+        assert!(status.is_ok_and(|s| s.success()));
         return;
     }
     if mode == "input" {
@@ -1710,6 +1721,39 @@ fn sup6_cli1_5863_interactive_terminal_is_raw_and_restored() {
         assert!(!raw.is_empty() && raw != before, "{case}: not raw: {raw}");
         assert_eq!(pty::stty(&path, &["-g"]), before, "{case}");
     }
+}
+
+/// SUP-6・CLI-1（#5863）: `--tty` は利用者の端末の始めの大きさを内側へ渡し、途中で変えた大きさをコンテナの端末へ写して
+/// コマンドへ `SIGWINCH` を届ける。どちらも端末でなければ大きさを渡さない。
+#[cfg(target_os = "linux")]
+#[test]
+fn sup6_cli1_5863_window_size_is_passed_and_followed() {
+    let t = ExecRerun::new("rr-ttysize");
+    let seen = t.dir.join("seen");
+    let scenario = |mode: &str| {
+        format!(
+            "printf %s \"${{FANDHE_CONTAINER_EXEC_WINDOW_SIZE-unset}}\" > \"$d/seen\"; start; {} || exit 90; marker; exit 3",
+            terminal_role(mode)
+        )
+    };
+    let (_user, path, slave) = pty::open_pty();
+    for flag in ["-t", "-it"] {
+        pty::stty(&path, &["rows", "31", "cols", "97"]);
+        let mut child = t
+            .command(&scenario("winch"), &[flag, "--timeout", "20"])
+            .stdin(slave.try_clone().expect("dup"))
+            .spawn()
+            .expect("spawn");
+        assert_eq!(read_first(&mut child, 7), b"ready\r\n", "{flag}");
+        assert_eq!(std::fs::read_to_string(&seen).expect("seen"), "31 97");
+        pty::stty(&path, &["rows", "45", "cols", "132"]);
+        let out = collect(child);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "45 132\r\n", "{flag}");
+        assert_eq!(out.status.code(), Some(3), "{flag}");
+    }
+    let out = t.run_with(&scenario("lines"), &["-t"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(std::fs::read_to_string(&seen).expect("seen"), "unset");
 }
 
 /// CLI-1・ERR-1（#5863）: 標準入力が端末でない `-i -t` は、再実行の前に FAILED_PRECONDITION（5）で断る（docker/cli と同じ）。

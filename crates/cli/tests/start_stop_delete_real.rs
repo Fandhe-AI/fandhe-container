@@ -360,15 +360,20 @@ mod linux {
         std::process::exit(7);
     }
 
-    /// `exec --tty` で起動される役。fd 0〜2 が端末かを標準出力へ、もう 1 行を標準エラーへ書いて終了コード 7 で終わる（#5863）。
+    /// `exec --tty` で起動される役。fd 0〜2 が端末か・始めの大きさ・`TERM` を標準出力へ、もう 1 行を標準エラーへ書いて
+    /// 終了コード 7 で終わる（#5863）。
     pub fn exec_tty() -> ! {
         use std::io::IsTerminal as _;
+        use std::os::fd::AsFd as _;
         let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
         let stderr = std::io::stderr().is_terminal();
+        let size = fandhe_container_core::exec::WindowSize::of_terminal(stdin.as_fd())
+            .map(|s| (s.rows(), s.cols()));
         println!(
-            "tty[{} {} {stderr}]",
+            "tty[{} {} {stderr}] size[{size:?}] term[{:?}]",
             stdin.is_terminal(),
-            stdout.is_terminal()
+            stdout.is_terminal(),
+            std::env::var("TERM")
         );
         eprintln!("err");
         std::process::exit(7);
@@ -414,7 +419,7 @@ mod linux {
         let args = ["--root", root_s, "exec", "-t", id_s, "/probe"];
         let args = [&args[..], &["--container-exec-tty"]].concat();
         let out = run_cli(cli, &args, START_TIMEOUT)?;
-        let want = "tty[true true true]\r\nerr\r\n";
+        let want = "tty[true true true] size[Ok((0, 0))] term[Ok(\"xterm\")]\r\nerr\r\n";
         if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "") {
             return Err(format!(
                 "exec -t: want exit 7 stdout {want:?}, got exit {:?} stdout {:?} stderr {:?}",
@@ -435,6 +440,20 @@ mod linux {
         if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "") {
             return Err(format!(
                 "exec -i -t: want exit 7 stdout {want:?}, got exit {:?} stdout {:?} stderr {:?}",
+                out.code, out.stdout, out.stderr
+            ));
+        }
+        // 利用者の端末の大きさは、コマンドの起動時にはもうコンテナの端末に入っている。明示の `TERM` はそのまま（#5863）。
+        super::pty::stty(&path, &["rows", "31", "cols", "97"]);
+        let slave = fs::File::options().read(true).write(true).open(&path);
+        let slave = slave.map_err(|e| format!("slave: {e}"))?;
+        let args = ["--root", root_s, "exec", "-it", "--env", "TERM=vt100", id_s];
+        let args = [&args[..], &["/probe", "--container-exec-tty"]].concat();
+        let out = run_cli_stdin(cli, &args, &[], slave.into(), &[], START_TIMEOUT)?;
+        let want = "tty[true true true] size[Ok((31, 97))] term[Ok(\"vt100\")]\r\nerr\r\n";
+        if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(7), want, "") {
+            return Err(format!(
+                "exec -it with a window size: want exit 7 stdout {want:?}, got exit {:?} stdout {:?} stderr {:?}",
                 out.code, out.stdout, out.stderr
             ));
         }

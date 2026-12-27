@@ -8,18 +8,21 @@
 //!   端末が渡るまでに打った文字は溜まり、後で届く。その間は Ctrl-C で中断できず、`--timeout` で止まる。
 //! - `--tty` だけなら標準入力を中継せず、端末でなくても受ける。コマンドが端末から読むと、入力が来ないまま `--timeout` まで待つ。
 //! - 利用者の端末の設定は、正常終了・エラー・SIGINT・SIGTERM・SIGHUP で元へ戻す。SIGKILL では戻せない。
-//!
-//! 未実装（REPAIR-3・#5863）: 窓の大きさの受け渡し（0 行 0 列のまま）。
+//! - 窓の大きさ: 始めの大きさは環境変数で内側へ渡し、コマンドの起動前に設定する。その後は、外側が子を待つ刻みごとに利用者の
+//!   端末の大きさを読み、変わっていれば master に設定する（[`Window`]）。カーネルがコマンドへ `SIGWINCH` を届ける。
+//!   利用者側の `SIGWINCH` は受けない。待ちは元から刻みで回っていて、読むだけなら登録前の変更も取りこぼさない。
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::net::UnixStream;
+use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
+use fandhe_container_core::exec::{PtyMaster, WindowSize};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 use fandhe_container_supervisor::exec::ExecPtyEvent;
 use fandhe_container_supervisor::stream_exec::channel::{
@@ -30,6 +33,72 @@ use super::{HANDOVER_BUDGET, relay, relay_user_input};
 
 /// slave がすべて閉じた後の master の read が返す errno（`include/uapi/asm-generic/errno-base.h`）。
 const EIO: i32 = 5;
+
+/// 利用者の端末の始めの大きさ（`<行> <列>`）を内側へ渡す環境変数。
+const WINDOW_SIZE_ENV: &str = "FANDHE_CONTAINER_EXEC_WINDOW_SIZE";
+
+/// 内側の CLI: 外側が渡した始めの大きさ。無い・壊れているときは 0 行 0 列（大きさが不明な端末と同じ）。
+pub(super) fn initial_size() -> WindowSize {
+    std::env::var(WINDOW_SIZE_ENV)
+        .ok()
+        .and_then(|v| parse_size(&v))
+        .unwrap_or(WindowSize::new(0, 0))
+}
+
+fn parse_size(text: &str) -> Option<WindowSize> {
+    let (rows, cols) = text.split_once(' ')?;
+    Some(WindowSize::new(rows.parse().ok()?, cols.parse().ok()?))
+}
+
+/// 利用者の端末の大きさ。標準出力、標準入力の順に、端末である方から読む。どちらも端末でなければ `None`。
+fn user_size() -> Option<WindowSize> {
+    WindowSize::of_terminal(std::io::stdout().as_fd())
+        .or_else(|_| WindowSize::of_terminal(std::io::stdin().as_fd()))
+        .ok()
+}
+
+/// 外側の CLI: 利用者の端末の大きさを、コンテナの端末へ写し続ける役。
+pub(super) struct Window {
+    /// コンテナの端末に設定済みの大きさ。
+    applied: Option<WindowSize>,
+    /// [`relay_output`] が受けた master。強い参照は持たない（読み手が閉じたら端末を閉じるため）。
+    master: Arc<OnceLock<Weak<File>>>,
+}
+
+impl Window {
+    /// 今の大きさを、内側が始めの大きさに使うよう `cmd` へ渡す。
+    pub(super) fn start(cmd: &mut Command) -> Self {
+        let applied = user_size();
+        if let Some(size) = applied {
+            cmd.env(WINDOW_SIZE_ENV, format!("{} {}", size.rows(), size.cols()));
+        }
+        Self {
+            applied,
+            master: Arc::default(),
+        }
+    }
+
+    /// [`relay_output`] が受けた master を置く場所。
+    pub(super) fn slot(&self) -> Arc<OnceLock<Weak<File>>> {
+        Arc::clone(&self.master)
+    }
+
+    /// 大きさが変わっていれば master に設定する。master が届く前の変更は、届いた後の呼び出しで設定する。
+    /// 設定の失敗は次の変更まで放す（表示が崩れるだけで、コマンドの結果に影響しない）。
+    pub(super) fn follow(&mut self) {
+        let now = user_size();
+        if now == self.applied {
+            return;
+        }
+        if let (Some(size), Some(master)) = (now, self.master.get().and_then(Weak::upgrade)) {
+            let master = master.as_fd().try_clone_to_owned().ok();
+            if let Some(master) = master.and_then(|fd| PtyMaster::from_received(fd).ok()) {
+                let _ = master.resize(size);
+            }
+            self.applied = now;
+        }
+    }
+}
 
 /// 内側の CLI が master を外側へ渡す口。
 pub(super) struct TerminalChannel(UnixStream);
@@ -105,6 +174,7 @@ fn relay_input(mut from: impl Read, to: &Weak<File>) -> std::io::Result<()> {
 /// とき。読めるかの確認が済んだ印と組）があれば、別のスレッドで master へ写す（[`relay_input`]。終わりは待たない）。
 ///
 /// - 戻ると master を閉じる。コマンドが残っていれば `SIGHUP` が届く（`exec -t ... | head -1` で書き続けさせない）
+/// - 受けた master への弱い参照を `slot` に置く（[`Window`] が大きさの設定に使う）
 /// - 入力を読めなくなったら `failure` に記録する。コマンドは止めず（出力は最後まで写す）、終わった後に呼び出し側がエラーにする
 /// - 渡す前に内側が終わったときは成功。失敗の理由は内側の終了コードとエラー行が示す
 /// - エラー: 利用者へ出す固定文言
@@ -113,6 +183,7 @@ pub(super) fn relay_output(
     deadline: Instant,
     input: Option<(File, Sender<()>)>,
     to: impl Write,
+    slot: &OnceLock<Weak<File>>,
     failure: Arc<OnceLock<&'static str>>,
 ) -> Result<(), &'static str> {
     let master = match recv_from_helper(&channel, deadline) {
@@ -121,6 +192,7 @@ pub(super) fn relay_output(
         _ => return Err("failed to receive the exec terminal"),
     };
     let master = Arc::new(File::from(master.into_owned_fd()));
+    let _ = slot.set(Arc::downgrade(&master));
     if let Some((from, checked)) = input {
         let to = Arc::downgrade(&master);
         std::thread::Builder::new()
@@ -135,10 +207,9 @@ pub(super) fn relay_output(
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsFd as _;
     use std::time::Duration;
 
-    use fandhe_container_core::exec::{WindowSize, open_host_pty_for_test};
+    use fandhe_container_core::exec::open_host_pty_for_test;
 
     use super::*;
 
@@ -167,8 +238,19 @@ mod tests {
         let failed = TraitError::new(ErrorCode::Internal, "no terminal");
         channel.hand_over(ExecPtyEvent::Failed(&failed)).unwrap();
         drop(channel);
-        let relayed = relay_output(outer, deadline, None, Vec::new(), Arc::default());
+        let slot = OnceLock::new();
+        let relayed = relay_output(outer, deadline, None, Vec::new(), &slot, Arc::default());
         assert_eq!(relayed, Ok(()));
+        assert!(slot.get().is_none());
+    }
+
+    /// CLI-1・#5863: 始めの大きさは `<行> <列>` だけを受け、壊れた値・範囲外は大きさ不明にする。
+    #[test]
+    fn cli1_5863_initial_size_format() {
+        assert_eq!(parse_size("30 100"), Some(WindowSize::new(30, 100)));
+        for bad in ["", "30", "30x100", "30 65536", "-1 80", "30 100 1"] {
+            assert_eq!(parse_size(bad), None, "{bad:?}");
+        }
     }
 
     /// ERR-1・#5863: 入力の終わりは成功、読み取りの失敗（ディレクトリの read は `EISDIR`）はエラーと区別する。

@@ -323,7 +323,7 @@ mod linux {
                             format!("ident {fd0} tty_nr={tty_nr}")
                         }
                         "size" => {
-                            match fandhe_container_core::exec::terminal_window_size_for_test(
+                            match fandhe_container_core::exec::WindowSize::of_terminal(
                                 stdin.as_fd(),
                             ) {
                                 Ok(sz) => format!("{} {}", sz.rows(), sz.cols()),
@@ -1307,7 +1307,7 @@ mod linux {
     /// devpts）で制御端末（`tty_nr` が 0 でない）を持つ。master を `TIOCSWINSZ` で 30 行 100 列に resize すると、コマンドの
     /// 端末サイズの読み取り（`stty size` と同じ形式 `<rows> <cols>`）が `30 100` になる。`stty size` の代わりにコマンド自身が
     /// `TIOCGWINSZ` を読む理由: 最小 rootfs に `stty` もシェルも無く、ホストの `stty`（uutils）は共有ライブラリを引くため
-    /// コピーが不安定なため（試験専用入口 `terminal_window_size_for_test`）。終了は `exit` 行で `Result(Exited(0))`。
+    /// コピーが不安定なため（`WindowSize::of_terminal`）。終了は `exit` 行で `Result(Exited(0))`。
     fn tty(ctx: &Ctx) {
         use fandhe_container_core::exec::WindowSize;
         let args = StreamExecArgs::new(

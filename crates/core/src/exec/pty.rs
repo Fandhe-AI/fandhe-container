@@ -80,6 +80,13 @@ impl WindowSize {
         Self { rows, cols }
     }
 
+    /// 端末 `fd` の現在の大きさを `TIOCGWINSZ` で読む。端末でなければ段 `Exec` の `ExecError`。
+    pub fn of_terminal(fd: BorrowedFd<'_>) -> Result<Self, ExecError> {
+        sys::window_size(fd)
+            .map(|(rows, cols)| Self::new(rows, cols))
+            .map_err(|e| ExecError::from_sys(e, STAGE, "ioctl(TIOCGWINSZ)"))
+    }
+
     /// 行数。
     #[must_use]
     pub const fn rows(self) -> u16 {
@@ -110,9 +117,7 @@ impl PtyMaster {
 
     /// 現在の端末サイズを `TIOCGWINSZ` で読む。
     pub fn window_size(&self) -> Result<WindowSize, ExecError> {
-        sys::window_size(self.0.as_fd())
-            .map(|(rows, cols)| WindowSize::new(rows, cols))
-            .map_err(|e| ExecError::from_sys(e, STAGE, "ioctl(TIOCGWINSZ)"))
+        WindowSize::of_terminal(self.0.as_fd())
     }
 
     /// fd の借用。
@@ -162,9 +167,7 @@ pub struct PtySlave(OwnedFd);
 impl PtySlave {
     /// 端末サイズを読む（試験と診断用）。
     pub fn window_size(&self) -> Result<WindowSize, ExecError> {
-        sys::window_size(self.0.as_fd())
-            .map(|(rows, cols)| WindowSize::new(rows, cols))
-            .map_err(|e| ExecError::from_sys(e, STAGE, "ioctl(TIOCGWINSZ)"))
+        WindowSize::of_terminal(self.0.as_fd())
     }
 
     /// fd の借用(所有者の補正の `fchown`。`/dev/console` の bind 元の検証は [`bind_console`])。
@@ -433,16 +436,6 @@ pub fn open_host_pty_for_test(size: WindowSize) -> Result<(PtyMaster, PtySlave),
     let master = PtyMaster(master);
     master.resize(size)?;
     Ok((master, PtySlave(slave)))
-}
-
-/// 試験専用: fd の端末サイズ（`TIOCGWINSZ`）を読む。コンテナ内の試験コマンドが `stty size` の代わりに使う
-/// （最小 rootfs に `stty` が無いため）。`exec-test-support` feature の下だけに存在する。
-#[cfg(any(test, feature = "exec-test-support"))]
-#[doc(hidden)]
-pub fn terminal_window_size_for_test(fd: BorrowedFd<'_>) -> Result<WindowSize, ExecError> {
-    sys::window_size(fd)
-        .map(|(rows, cols)| WindowSize::new(rows, cols))
-        .map_err(|e| ExecError::from_sys(e, STAGE, "ioctl(TIOCGWINSZ)"))
 }
 
 /// worker 側の master の送信口（[`spawn_exec_worker_with_listener_and_pty`](super::spawn_exec_worker_with_listener_and_pty)

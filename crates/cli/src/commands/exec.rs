@@ -13,8 +13,8 @@
 //!
 //! 標準入出力（#2712）: スコープの外側の CLI が利用者の fd とコマンドの間を pipe で中継する。標準入力は `--interactive` のときだけ
 //! （先読みするので、コマンドが読まなかった分は失われる）。利用者の fd（端末・ファイル）はコンテナへ渡さない（`ensure_pipe`）。
-//! 端末（`--tty`。#5863）: コンテナの端末の出力を中継する。`--interactive` も付ければ、利用者の端末を raw モードにして入力も中継する
-//! （`terminal` module）。
+//! 端末（`--tty`。#5863）: コンテナの端末の出力と窓の大きさを中継する。`--interactive` も付ければ、利用者の端末を raw モードにして
+//! 入力も中継する（`terminal` module）。
 //!
 //! 作業ディレクトリ: `--cwd <絶対パス>`。省略時は `config.json` の `process.cwd`（#2712）。
 //!
@@ -24,7 +24,7 @@
 //! `command_output_pipe`）。逆向き（stdin への書き込み・stdout の読み取り）と `O_RDWR` では、`CAP_DAC_OVERRIDE` が無ければ開けない。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - 端末の窓の大きさの受け渡し（#5863）、ユーザーの名前での指定（#5864）は無い。
+//! - ユーザーの名前での指定（#5864）は無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。方式は
 //!   `docs/design/exec-without-supervisor.md` でオーナー承認待ち）。
 //! - sink が書き始めた後に詰まった失敗通知と、置き場の上限を超えた通知は出し直さない（`UndeliveredNotices`。SEC-4）。
@@ -71,7 +71,7 @@ mod linux {
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
-    use std::sync::{Arc, LazyLock, OnceLock};
+    use std::sync::{Arc, LazyLock, OnceLock, Weak};
     use std::time::{Duration, Instant};
 
     use fandhe_container_core::audit_log::{AuditSink, AuditedRejection, UndeliveredNotices};
@@ -105,10 +105,15 @@ mod linux {
     use crate::sys::RawStdin;
 
     mod terminal;
-    use terminal::TerminalChannel;
+    use terminal::{TerminalChannel, Window};
 
-    /// `--tty` の中継の材料: master を受ける口・期限・利用者の端末の入力（`--interactive` のとき）。
-    type TerminalRelay = (UnixStream, Instant, Option<std::fs::File>);
+    /// `--tty` の中継の材料: master を受ける口・期限・利用者の端末の入力（`--interactive` のとき）・受けた master を置く場所。
+    type TerminalRelay = (
+        UnixStream,
+        Instant,
+        Option<std::fs::File>,
+        Arc<OnceLock<Weak<std::fs::File>>>,
+    );
 
     /// pidfd の受け渡しに割り当てる上限（全体の期限の内側で打ち切る。REPAIR-5）。
     const HANDOVER_BUDGET: Duration = Duration::from_secs(5);
@@ -233,6 +238,9 @@ mod linux {
                 )
             })?;
             request = request.with_user(ProcessIds { uid, gid });
+        }
+        if args.tty {
+            request = request.with_terminal(terminal::initial_size());
         }
         read(&args.env_files)?
             .iter()
@@ -804,10 +812,12 @@ mod linux {
             self.input_checked = Some(input_checked);
             let to = raw_stdio(std::io::stdout().as_fd())?;
             let output: Box<dyn FnOnce() -> Result<(), &'static str> + Send> = match terminal {
-                Some((channel, deadline, input)) => {
+                Some((channel, deadline, input, slot)) => {
                     let failure = Arc::clone(&self.failure);
                     let input = input.map(|from| (from, checked.clone()));
-                    Box::new(move || terminal::relay_output(channel, deadline, input, to, failure))
+                    Box::new(move || {
+                        terminal::relay_output(channel, deadline, input, to, &slot, failure)
+                    })
                 }
                 None => {
                     let from = child.stdout.take().ok_or_else(missing)?;
@@ -960,9 +970,10 @@ mod linux {
             );
         };
         let (_raw, input) = raw.unzip();
-        let spawned = if args.tty {
+        let mut window = args.tty.then(|| Window::start(&mut cmd));
+        let spawned = if let Some(window) = &window {
             spawn_with_terminal(cmd)
-                .map(|(child, channel)| (child, Some((channel, deadline, input))))
+                .map(|(child, channel)| (child, Some((channel, deadline, input, window.slot()))))
         } else {
             spawn_with_pipes(cmd, args.interactive).map(|child| (child, None))
         };
@@ -989,7 +1000,12 @@ mod linux {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(Ok(status)),
                 Ok(None) if Instant::now() >= deadline => break None,
-                Ok(None) => std::thread::sleep(WAIT_POLL),
+                Ok(None) => {
+                    if let Some(window) = &mut window {
+                        window.follow();
+                    }
+                    std::thread::sleep(WAIT_POLL);
+                }
                 Err(e) => break Some(Err(e)),
             }
         };

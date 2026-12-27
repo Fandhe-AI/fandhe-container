@@ -64,8 +64,8 @@
 //!   渡せず**、worker が対象の bundle の `config.json` の `process.env`（コンテナ定義。launch がエントリポイントへ
 //!   渡すのと同じ出所）から組み立てる。呼び出し側が足せるのは、利用者がその exec に対して明示した値
 //!   （`ExecRequest::with_env`。検証済みの `EnvVar`）だけで、`execveat` の envp はこの 2 つだけから作る。exec を
-//!   起動したプロセス（CLI・supervisor）の環境は 1 つも渡らず、既定値の補完もしない（入口が `std::env::vars()` を
-//!   渡す形は型で書けない。core の `exec/container_env.rs`）。補助グループは launch と同じく空にする（core の
+//!   起動したプロセス（CLI・supervisor）の環境は 1 つも渡らず、既定値の補完は端末の `TERM` だけ
+//!   （`ExecRequest::with_terminal`。入口が `std::env::vars()` を渡す形は型で書けない。core の `exec/container_env.rs`）。補助グループは launch と同じく空にする（core の
 //!   capability 削減が `setgroups(0)` を呼ぶ。exec を起動したプロセスのホスト側の補助グループを持ち越さない）。
 //!   **消去は namespace へ参加する前にも行う**（[`prepare_restrictions`]・[`run_command_with_pidfd`] の準備の最後。不可逆。
 //!   worker の証跡 `ExecWorkerProof` がなければ呼べない。#1532）:
@@ -634,6 +634,8 @@ pub struct ExecRequest {
     cwd: Option<ContainerWorkingDir>,
     /// uid・gid の上書き。`None` は `config.json` の `process.user`。
     user: Option<ProcessIds>,
+    /// 端末の初期の大きさ（[`Self::with_terminal`]）。`None` は [`EXEC_PTY_INITIAL_SIZE`]。
+    terminal: Option<WindowSize>,
 }
 
 /// env の値は秘密を含み得るため Debug にはキーだけを出す（`EnvVar` の Debug に依存しない多層の防御。SEC-4・#3805）。
@@ -648,6 +650,7 @@ impl std::fmt::Debug for ExecRequest {
             .field("env_bytes", &self.env_bytes)
             .field("cwd", &self.cwd)
             .field("user", &self.user)
+            .field("terminal", &self.terminal)
             .finish()
     }
 }
@@ -691,6 +694,7 @@ impl ExecRequest {
             env_bytes: 0,
             cwd: None,
             user: None,
+            terminal: None,
         };
         // パス・argv の書式は、環境を足す前の時点で確かめる。名前の探索に要る `PATH` はまだ無いため仮の値を置く
         // （本当の `PATH` の有無は worker が `command` で確かめる）。
@@ -758,6 +762,15 @@ impl ExecRequest {
         self
     }
 
+    /// 端末で動かすコマンドの、端末の初期の大きさを指定する（SUP-6・#5863）。[`ExecLaunchIo::pty`] と一緒に使う。
+    ///
+    /// - 大きさはコマンドの fork より前に設定する。起動直後に 1 回だけ大きさを読むコマンド（`ls` 等）にも正しく見える
+    /// - `TERM` がコンテナ定義・launch 時の上書き・[`Self::with_env`] のどれにも無ければ `TERM=xterm` を足す（Docker と同じ）
+    pub fn with_terminal(mut self, size: WindowSize) -> Self {
+        self.terminal = Some(size);
+        self
+    }
+
     /// コンテナ内の絶対パス、または `PATH` で探す名前。
     pub fn path(&self) -> &std::path::Path {
         &self.path
@@ -765,13 +778,16 @@ impl ExecRequest {
 
     /// `base`（コンテナ定義の環境）へ明示の上書きを重ねて、core のコマンドを組み立てる。
     fn command(&self, base: &ContainerEnv) -> Result<ExecCommand, TraitError> {
-        let env = self
+        let mut env = self
             .env
             .iter()
             .try_fold(base.clone(), |env, var| {
                 env.with_var(var.key(), var.value())
             })
             .map_err(from_exec_error)?;
+        if self.terminal.is_some() && env.get("TERM").is_none() {
+            env = env.with_var("TERM", "xterm").map_err(from_exec_error)?;
+        }
         ExecCommand::new(&self.path, &self.args, &env).map_err(from_exec_error)
     }
 }
@@ -1272,7 +1288,7 @@ pub enum ExecPtyEvent<'e> {
     Failed(&'e TraitError),
 }
 
-/// tty の exec の初期の端末サイズ（0 行 0 列）。CRI の最初の resize（kubelet が送る）で決まる前提の既定値で、
+/// tty の exec の初期の端末サイズの既定（0 行 0 列。[`ExecRequest::with_terminal`] が無いとき）。CRI の最初の resize（kubelet が送る）で決まる前提の既定値で、
 /// launch の init の pty の初期値（core の `LAUNCH_PTY_INITIAL_SIZE`）と揃える（`docs/design/cri-streaming-server.md` D6）。
 const EXEC_PTY_INITIAL_SIZE: WindowSize = WindowSize::new(0, 0);
 
@@ -3245,7 +3261,7 @@ fn run_in_child_cgroup(
             )
         })?;
         let (master, slave) = ready
-            .allocate_pty(EXEC_PTY_INITIAL_SIZE)
+            .allocate_pty(request.terminal.unwrap_or(EXEC_PTY_INITIAL_SIZE))
             .map_err(from_exec_error_staged)?;
         sender.hand_over(master).map_err(from_exec_error_staged)?;
         ChildStdio::from_pty_slave(slave).map_err(from_exec_error_staged)?
@@ -3551,7 +3567,7 @@ mod tests {
         assert!(!dbg.contains("s3cr3t-value"), "{dbg}");
         assert_eq!(
             dbg,
-            "ExecRequest { path: \"/bin/echo\", args: [\"echo\", \"hi\"], env_keys: [\"TOKEN\"], env_bytes: 19, cwd: None, user: None }"
+            "ExecRequest { path: \"/bin/echo\", args: [\"echo\", \"hi\"], env_keys: [\"TOKEN\"], env_bytes: 19, cwd: None, user: None, terminal: None }"
         );
     }
 
@@ -4156,6 +4172,36 @@ mod tests {
                 .unwrap(),
             ExecCommand::new("/bin/app", ["app"], &base).unwrap()
         );
+    }
+
+    /// SUP-6・CLI-1・#5863: 端末の要求は、コンテナ定義にも明示の env にも `TERM` が無いときだけ `TERM=xterm` を足す。
+    #[test]
+    fn sup6_cli1_5863_terminal_request_defaults_term() {
+        use crate::container_options::env::EnvVar;
+        let env = |term: Option<&str>| {
+            let env = ContainerEnv::empty().with_var("A", "1").unwrap();
+            term.map_or(env.clone(), |t| env.with_var("TERM", t).unwrap())
+        };
+        let plain = ExecRequest::new("/bin/app", ["app"]).unwrap();
+        let terminal = plain.clone().with_terminal(WindowSize::new(24, 80));
+        let explicit = terminal
+            .clone()
+            .with_env(&[EnvVar::parse("TERM=vt100").unwrap()])
+            .unwrap();
+        for (request, defined, want) in [
+            (&plain, None, None),
+            (&terminal, None, Some("xterm")),
+            (&terminal, Some("dumb"), Some("dumb")),
+            (&terminal, Some(""), Some("")),
+            (&explicit, None, Some("vt100")),
+            (&explicit, Some("dumb"), Some("vt100")),
+        ] {
+            assert_eq!(
+                request.command(&env(defined)).unwrap(),
+                ExecCommand::new("/bin/app", ["app"], &env(want)).unwrap(),
+                "{defined:?} {want:?}"
+            );
+        }
     }
 
     /// SUP-6・SUP-4・#4941: 名前の要求は受け、探索に使う `PATH` はコンテナ定義へ明示の env を重ねた最終の値。

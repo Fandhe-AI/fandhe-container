@@ -332,6 +332,9 @@ impl fmt::Display for CgroupError {
 impl std::error::Error for CgroupError {}
 
 /// errno を `ErrorCode` へ写す。
+///
+/// `ENODEV` は、開いた後に cgroup の削除が始まったとき（systemd によるスコープの回収など）にカーネルが返す。
+/// `ENOENT` と同じ「もう無い」として `NotFound` にする（OCI-6）。`io.max` の無いデバイスの `ENODEV` は `io_max` が先に写す。
 fn errno_code(errno: i32) -> ErrorCode {
     if errno == sys::EPERM || errno == sys::EACCES {
         ErrorCode::PermissionDenied
@@ -339,7 +342,7 @@ fn errno_code(errno: i32) -> ErrorCode {
         ErrorCode::FailedPrecondition
     } else if errno == sys::EEXIST {
         ErrorCode::AlreadyExists
-    } else if errno == sys::ENOENT {
+    } else if errno == sys::ENOENT || errno == io_max::ENODEV {
         ErrorCode::NotFound
     } else {
         ErrorCode::Internal
@@ -2487,6 +2490,8 @@ mod tests {
         assert_eq!(errno_code(sys::EBUSY), ErrorCode::FailedPrecondition);
         assert_eq!(errno_code(sys::EEXIST), ErrorCode::AlreadyExists);
         assert_eq!(errno_code(sys::ENOENT), ErrorCode::NotFound);
+        // 削除が始まった cgroup のファイルを読むと `ENODEV` になる（OCI-6・#5993）。
+        assert_eq!(errno_code(io_max::ENODEV), ErrorCode::NotFound);
         assert_eq!(errno_code(sys::EINVAL), ErrorCode::Internal);
     }
 

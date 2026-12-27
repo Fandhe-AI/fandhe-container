@@ -652,8 +652,9 @@ fn sweep_exec_children_inner(
     if mode == SweepMode::KillAll
         && let Err(e) = require_container_stopped(container)
     {
-        // 並行して削除済みなら配下に残骸は無い（列挙の `NotFound` と同じ扱い。OCI-6）。
-        if e.code == ErrorCode::NotFound && container_removed(container) {
+        // 並行して削除された（途中を含む）なら掃除するものは無い（OCI-6）。途中は `cgroup.events` をまだ開けることがあるため
+        // `container_removed` では確かめない。何も止めずに戻り、プロセスが残っていれば続く `rmdir` をカーネルが拒否する。
+        if e.code == ErrorCode::NotFound {
             return Ok(ExecChildSweep::default());
         }
         return Err(e);
@@ -699,6 +700,8 @@ fn sweep_one(
             match kill_wait_remove(container, name, entry.as_fd(), left) {
                 Ok(ExecChildRemoval::Removed) => ChildDisposition::Removed,
                 Ok(ExecChildRemoval::Absent) => ChildDisposition::Absent,
+                // 開いた後に並行して削除された。残っていれば続く親の `rmdir` をカーネルが拒否する（OCI-6）。
+                Err(e) if e.code == ErrorCode::NotFound => ChildDisposition::Absent,
                 Err(e) => ChildDisposition::Failed(e.code),
             }
         }
@@ -1110,6 +1113,18 @@ mod tests {
             let out = sweep_exec_children_at(fd.as_fd(), mode, deadline, None).unwrap();
             assert_eq!(out, ExecChildSweep::default(), "{mode:?}");
         }
+    }
+
+    /// OCI-6・#5993: 削除の途中（`cgroup.procs` は消え、`cgroup.events` はまだ開ける）でも、delete 前の掃除は残骸 0 件を返す。
+    #[test]
+    fn oci6_5993_kill_all_treats_container_being_removed_as_zero_children() {
+        let (_scratch, d) = tmp("removing");
+        std::fs::write(d.join("cgroup.events"), "populated 0\n").unwrap();
+        let fd = OwnedFd::from(File::open(&d).unwrap());
+        assert!(!container_removed(fd.as_fd()));
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let out = sweep_exec_children_at(fd.as_fd(), SweepMode::KillAll, deadline, None).unwrap();
+        assert_eq!(out, ExecChildSweep::default());
     }
 
     /// OCI-6: 生きているコンテナ cgroup（`cgroup.events` が開ける）は削除済みとみなさない。

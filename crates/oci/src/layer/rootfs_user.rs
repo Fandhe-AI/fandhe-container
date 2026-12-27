@@ -86,17 +86,18 @@ pub fn passwd_entry(body: &[u8], key: &IdPart) -> Option<(u32, u32)> {
             f.get(3)?.parse::<u32>().ok()?,
         );
         match key {
-            IdPart::Name(n) if n == name => Some((uid, gid)),
+            // 空の名前は、崩れた行（`:x:0:0::/:`）に一致させない（SEC-5）。
+            IdPart::Name(n) if !n.is_empty() && n == name => Some((uid, gid)),
             IdPart::Id(u) if *u == uid => Some((uid, gid)),
             _ => None,
         }
     })
 }
 
-/// group から gid を名前で引く。
+/// group から gid を名前で引く（空の名前はどの行にも一致しない）。
 fn group_gid(body: &[u8], name: &str) -> Option<u32> {
     etc_fields(body).find_map(|f| {
-        if *f.first()? == name {
+        if !name.is_empty() && *f.first()? == name {
             f.get(2)?.parse::<u32>().ok()
         } else {
             None
@@ -244,6 +245,31 @@ mod tests {
             let want = Err(Unreadable(EtcReadError::Untrusted));
             assert_eq!(get("app:staff"), want, "{file:?}");
         }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// SEC-5・OCI-1・#5990: 空の名前は、第 1 フィールドが空の崩れた行に一致しない。uid で引く結果は変わらない。
+    #[test]
+    fn sec5_5990_empty_name_matches_no_entry() {
+        let passwd = b":x:0:7::/:\napp:x:1000:1001::/h:/bin/sh\n";
+        let name = |n: &str| IdPart::Name(n.to_owned());
+        assert_eq!(passwd_entry(passwd, &name("")), None);
+        assert_eq!(passwd_entry(passwd, &name("app")), Some((1000, 1001)));
+        assert_eq!(passwd_entry(passwd, &IdPart::Id(0)), Some((0, 7)));
+
+        let path = std::env::temp_dir().join(format!("fc-rootfs-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let root = ExtractRoot::create_private_dir(&path).unwrap();
+        std::fs::create_dir(path.join("etc")).unwrap();
+        std::fs::write(path.join("etc/passwd"), passwd).unwrap();
+        std::fs::write(path.join("etc/group"), ":x:0:\n").unwrap();
+        let get = |user, group| resolve_user(&root, &UserLookup { user, group });
+        assert_eq!(get(name(""), None), Err(UserLookupError::UserNotFound));
+        assert_eq!(
+            get(name("app"), Some(name(""))),
+            Err(UserLookupError::GroupNotFound)
+        );
+        assert_eq!(get(IdPart::Id(0), None), Ok((0, 7)));
         let _ = std::fs::remove_dir_all(&path);
     }
 }

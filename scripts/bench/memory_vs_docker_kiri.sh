@@ -26,12 +26,13 @@ COUNT="${MEMORY_VS_COUNT:-50}"
 TRIALS="${MEMORY_VS_TRIALS:-3}"
 SETTLE="${MEMORY_VS_SETTLE:-5}"
 LIMIT="${MEMORY_VS_LIMIT:-60}" # COUNT 個がそろうまでの上限（秒）
+CLEANUP="${MEMORY_VS_CLEANUP:-30}" # 片付けの 1 段（fandhe・各エンジン）の上限（秒）
 PROC="${MEMORY_VS_PROC_DIR:-/proc}"
-for v in "${COUNT}" "${TRIALS}" "${LIMIT}"; do
-  int_in_range "${v}" 1 200 || die usage "MEMORY_VS_COUNT, MEMORY_VS_TRIALS and MEMORY_VS_LIMIT must be 1..200" 2
+for v in "${COUNT}" "${TRIALS}" "${LIMIT}" "${CLEANUP}"; do
+  int_in_range "${v}" 1 200 || die usage "MEMORY_VS_COUNT, MEMORY_VS_TRIALS, MEMORY_VS_LIMIT and MEMORY_VS_CLEANUP must be 1..200" 2
 done
 int_in_range "${SETTLE}" 0 60 || die usage "MEMORY_VS_SETTLE must be 0..60" 2
-COUNT=$((10#${COUNT})) TRIALS=$((10#${TRIALS})) SETTLE=$((10#${SETTLE})) LIMIT=$((10#${LIMIT}))
+COUNT=$((10#${COUNT})) TRIALS=$((10#${TRIALS})) SETTLE=$((10#${SETTLE})) LIMIT=$((10#${LIMIT})) CLEANUP=$((10#${CLEANUP}))
 
 # SAMPLER <proc> <docker|kiri|copy|overlay> <COUNT> <SETTLE> <LIMIT>: PSS（KiB）の内訳を JSON で 1 行出す。root で動かす
 SAMPLER='import json, os, sys, time
@@ -109,19 +110,42 @@ engine() {
   sample "$1"
   "${docker[@]}" rm -f "${ids[@]}" || die run_failed "$1 rm failed" 1
 }
-# 失敗・中断で残ったものを片付ける。エンジンは印（この <work-dir>）の付いたコンテナだけを消す。fandhe は start が別の scope へ
-# 出すため、bundle が残る ID に KILL を送る（起動前・終了済みなら失敗してよい。状態は <work-dir> に残る）
+# cleanup <終了コード>: 失敗・中断で残ったものを消す（EXIT trap）。使い捨ての runner で動くため最善の努力で、残っても error を出すだけ。
+# 値と合否は変えない。runner ごと止まるとき（ジョブの取り消し）は通らないことがあるが、仮想機ごと捨てられる。
+# - INT・TERM・HUP は下の trap で、以後のシグナルを無視してから exit に変え、ここを通す（二重の中断で途中で止めない）
+# - 先に計測を止め、起動中の CLI が後からコンテナを増やさないようにする
+# - fandhe は start が supervisor を別の scope へ出す。bundle の残る ID へ、この状態ディレクトリのプロセスが無くなるまで KILL を送る
+# - エンジンは印（この <work-dir>）の付いたコンテナだけを消す。daemon は CLI が止まった後も作成を続けるので、失敗のときは
+#   無い状態が quiet 秒続くまで見る
 cleanup() {
-  local sock ids b
-  for b in "${work}"/bundle-memory-*; do
-    [ ! -d "${b}" ] || timeout --kill-after=5 10 "${work}/bin/fandhe-container" --root "${work}/state" \
-      kill "${b##*/bundle-}" KILL >/dev/null 2>&1 || true
+  trap '' INT TERM HUP
+  local end sock ids b quiet=0 since
+  [ "$1" = 0 ] || quiet=$((CLEANUP / 6))
+  for b in $(jobs -p); do
+    kill -TERM "${b}" 2>/dev/null || true
+    wait "${b}" || true
+  done
+  end=$((SECONDS + CLEANUP))
+  # 探す文字列は stdin で渡す（引数に置くと grep 自身に当たる）
+  while grep -q -s -F -f /dev/stdin "${PROC}"/[0-9]*/cmdline <<<"${work}/state"; do
+    for b in "${work}"/bundle-memory-*; do
+      [ "${SECONDS}" -lt "${end}" ] || { err_code cleanup_failed "fandhe processes of ${work}/state may remain"; break 2; }
+      [ ! -d "${b}" ] || timeout --kill-after=1 5 "${work}/bin/fandhe-container" --root "${work}/state" \
+        kill "${b##*/bundle-}" KILL >/dev/null 2>&1 || true
+    done
+    sleep 0.2
   done
   for sock in /var/run/docker.sock /run/kiri/docker.sock; do
-    # shellcheck disable=SC2086 # ID の並びを引数に分ける
-    { ids="$(timeout --kill-after=5 60 docker -H "unix://${sock}" ps -a -q --filter "label=${LABEL}=${work}")" &&
-      { [ -z "${ids}" ] || timeout --kill-after=5 120 docker -H "unix://${sock}" rm -f ${ids} >/dev/null; }; } ||
-      err_code cleanup_failed "containers labelled ${LABEL}=${work} may remain in ${sock}"
+    end=$((SECONDS + CLEANUP)) since="${SECONDS}"
+    while ids="$(timeout --kill-after=1 20 docker -H "unix://${sock}" ps -a -q --filter "label=${LABEL}=${work}")" || ids=unknown
+      [ -n "${ids}" ] || [ $((SECONDS - since)) -lt "${quiet}" ]; do
+      if [ -z "${ids}" ]; then sleep 0.2; continue; fi
+      [ "${SECONDS}" -lt "${end}" ] || { err_code cleanup_failed "containers labelled ${LABEL}=${work} may remain in ${sock}"; break; }
+      # shellcheck disable=SC2086 # ID の並びを引数に分ける
+      [ "${ids}" = unknown ] || timeout --kill-after=1 60 docker -H "unix://${sock}" rm -f ${ids} >/dev/null || true
+      since="${SECONDS}"
+      sleep 0.2
+    done
   done
 }
 fandhe() {
@@ -180,9 +204,14 @@ docker_versions="$("${SCRIPTS}/bench/docker_latest.sh" versions)" || die precond
 kiri_versions="$("${SCRIPTS}/bench/kiri_fixed.sh" versions)" || die precondition "kiri versions" 3
 mkdir -p "${out}"
 
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
+trap 'trap "" INT TERM HUP; exit 130' INT
+trap 'trap "" INT TERM HUP; exit 143' TERM
+trap 'trap "" INT TERM HUP; exit 129' HUP
+# 背景で動かして wait する（前面だと、終わるまでシグナルの trap が動かない）
 "${SCRIPTS}/run-in-user-scope.sh" --name memory_vs_docker_kiri --deadline 1080 --log "${out}/memory.log" -- \
-  "${SELF}" --measure "${work}" || die run_failed "measurement failed (see memory.log)" 1
+  "${SELF}" --measure "${work}" &
+wait "$!" || die run_failed "measurement failed (see memory.log)" 1
 
 jq -s -e --argjson count "${COUNT}" --argjson trials "${TRIALS}" --argjson settle "${SETTLE}" \
   --argjson docker "${docker_versions}" --argjson kiri "${kiri_versions}" '
@@ -212,7 +241,8 @@ jq -r 'def r($p): . * $p | round / $p;
   row("Processes counted"; .processes_median),
   row("Median / Docker"; .median_kib / $o.docker.median_kib | r(1000)),
   row("Median / Kiri"; .median_kib / $o.kiri.median_kib | r(1000)), "",
-  "- Each container is one small static binary that only waits, so nearly all of the total is the runtime itself.",
+  "- Each container is one small static binary that only waits. In the copy column every container has its own copy of the",
+  "  file, so its pages are not shared between containers; in the other columns they are.",
   "- Runtime processes: dockerd, containerd and one shim per container (Docker); the kiri.service cgroup (Kiri, no shim);",
   "  one supervisor per container (fandhe, no daemon).",
   "- PSS splits shared pages among the processes sharing them. Kernel memory and page cache outside PSS are not counted.",

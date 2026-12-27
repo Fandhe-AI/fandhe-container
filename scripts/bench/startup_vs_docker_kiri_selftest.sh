@@ -57,19 +57,25 @@ case "$1" in
     fi
     exit 42 ;;
   rm) echo "${kind} rm ${*:3}" >>"${SELFTEST_LOG}"; rm -r "${MEMORY_VS_PROC_DIR}"/[123]0[0-9] ;;
-  ps) [ "${kind}" != "${STUB_LEFT:-}" ] || echo 0123456789ab ;;
+  ps) [ "${kind}" = "${STUB_LEFT:-}" ] || exit 0
+    if [ -n "${STUB_LATE:-}" ]; then # 1 回目の一覧の後に現れ、rm で消える
+      [ -e "${SELFTEST_LOG}.ps" ] || { : >"${SELFTEST_LOG}.ps"; exit 0; }
+      ! grep -q "rm 0123456789ab" "${SELFTEST_LOG}" || exit 0
+    fi
+    echo 0123456789ab ;;
 esac'
-  mk "${cli}/fandhe-container" 'shift 2; id="${!#}"
+  mk "${cli}/fandhe-container" 'root="$2"; shift 2; id="${!#}"
 case "$1" in
   create) case "$*" in *--rootfs-overlay*) k=overlay ;; *) k=copy; [ -e "$5/rootfs/exit42" ] || exit 1 ;; esac
     echo "${k} create ${id}" >>"${SELFTEST_LOG}" ;;
   inspect) f="${SELFTEST_LOG}.${id}"
     if [ -e "${f}" ]; then printf "{\"id\":\"%s\",\"status\":\"stopped\",\"exitCode\":%s}\n" "${id}" "${STUB_CODE:-42}"
     else : >"${f}"; echo "{\"id\":\"${id}\",\"status\":\"running\",\"exitCode\":null}"; fi ;;
-  start) case "${id}" in memory-*) n="${id##*-}"
-      proc "40${n}" 1 fandhe-containe /u 50 /w/bin/fandhe-container-supervisor x; proc "50${n}" "40${n}" exit42 /u 10 /exit42 wait ;;
+  start) case "${id}" in "${STUB_TERM:-}")
+      until [ -s "${MEMORY_VS_PROC_DIR}/401/cmdline" ]; do sleep 0.05; done; kill -TERM "$(cat "${SELFTEST_LOG}.pid")" ;; memory-*) n="${id##*-}"
+      proc "40${n}" 1 fandhe-containe /u 50 /w/bin/fandhe-container-supervisor start --root "${root}" "${id}"; proc "50${n}" "40${n}" exit42 /u 10 /exit42 wait ;;
     esac ;;
-  kill) echo "kill $2 $3" >>"${SELFTEST_LOG}"; rm -r "${MEMORY_VS_PROC_DIR}"/[45]0"${2##*-}" ;;
+  kill) echo "kill $2 $3" >>"${SELFTEST_LOG}"; [ -n "${STUB_KILL_IGNORED:-}" ] || rm -r "${MEMORY_VS_PROC_DIR}"/[45]0"${2##*-}" ;;
   *) echo "$1 ${id}" >>"${SELFTEST_LOG}"
     [ "${id}" != "${STUB_BUSY:-}" ] || [ "$(grep -c "^delete ${id}$" "${SELFTEST_LOG}")" -gt "${STUB_BUSY_TIMES}" ] ;;
 esac'
@@ -145,8 +151,9 @@ memory() {
   "${stub}/proc" 2 1 dockerd /system.slice/docker.service 1000 dockerd
   "${stub}/proc" 3 1 containerd /system.slice/containerd.service 500 containerd
   "${stub}/proc" 4 1 kiri /system.slice/kiri.service 300 kiri
-  MEMORY_VS_COUNT=2 MEMORY_VS_TRIALS=2 MEMORY_VS_SETTLE=0 MEMORY_VS_LIMIT=1 \
-    invoke "$1" "${script_dir}/memory_vs_docker_kiri.sh" "${tmp}/$1/work" "${tmp}/$1/res"
+  # shellcheck disable=SC2016 # 計測の pid を残して exec する（STUB_TERM の送り先）
+  MEMORY_VS_COUNT=2 MEMORY_VS_TRIALS=2 MEMORY_VS_SETTLE=0 MEMORY_VS_LIMIT="${LIMIT:-1}" MEMORY_VS_CLEANUP="${CLEANUP:-1}" \
+    invoke "$1" bash -c 'echo "$$" >"${SELFTEST_LOG}.pid"; exec "$@"' _ "${script_dir}/memory_vs_docker_kiri.sh" "${tmp}/$1/work" "${tmp}/$1/res"
 }
 no_memory() {
   expect "$1" 1 "error: code=run_failed message=measurement failed"
@@ -160,9 +167,9 @@ same mem-ok "$(jq -c '[.docker, .kiri, .fandhe_copy, .fandhe_overlay
   | [.median_kib, .runtime_median_kib, .containers_median_kib, .processes_median, (.trials | length)]]' "${dir}/res/memory.json")" \
   "[[1720,1700,20,6,2],[320,300,20,3,2],[120,100,20,4,2],[120,100,20,4,2]]"
 same mem-ok "$(grep -c '^delete memory-' "${dir}/calls") $(grep -c '^kill memory-.* KILL$' "${dir}/calls") $(grep -c ' rm memory-' "${dir}/calls")" "8 8 4"
-STUB_LEFT=kiri STUB_FAIL=memory-kiri-1-2 memory mem-fail
+CLEANUP=6 STUB_LATE=1 STUB_LEFT=kiri STUB_FAIL=memory-kiri-1-2 memory mem-fail
 no_memory mem-fail "kiri run failed"
-same mem-fail "$(grep ' rm [0-9]' "${dir}/calls")" "kiri rm 0123456789ab" # 残ったコンテナを消す
+same mem-fail "$(grep ' rm [0-9]' "${dir}/calls")" "kiri rm 0123456789ab" # 一覧の後に現れたコンテナも消す
 STUB_MISSING=memory-docker-2-1 memory mem-missing
 no_memory mem-missing "docker: 1 waiting, 1 counted, want 2"
 STUB_KIRI_CGROUP=/system.slice/other.service memory mem-outside
@@ -174,7 +181,16 @@ expect mem-busy 0 "## 2 idle containers"
 same mem-busy "$(grep -c 'attempt . of 3' "${dir}/res/memory.log")" 2
 STUB_BUSY=memory-copy-1-2 STUB_BUSY_TIMES=3 memory mem-stuck
 no_memory mem-stuck "fandhe delete memory-copy-1-2 failed"
-same mem-stuck "$(grep -c '^kill memory-copy-1-2 KILL$' "${dir}/calls")" 2 # 計測の中と、失敗の後の片付け
+# 中断: 計測を止めてから、動いている fandhe のコンテナを止める。sampler の上限（30 秒）は待たない
+LIMIT=30 STUB_TERM=memory-copy-1-2 memory mem-term
+expect mem-term 143 ""
+same mem-term "$(grep '^kill' "${dir}/calls") $(cat "${MEMORY_VS_PROC_DIR}"/40*/cmdline 2>/dev/null)" "kill memory-copy-1-1 KILL
+kill memory-copy-1-2 KILL "
+! grep -q cleanup_failed "${dir}/err" || fail "mem-term: the cleanup reported leftovers"
+STUB_KILL_IGNORED=1 STUB_LEFT=docker memory mem-left
+no_memory mem-left "kiri: 4 waiting, 2 counted, want 2"
+grep -q 'code=cleanup_failed message=fandhe processes' "${dir}/err" || fail "mem-left: fandhe leftovers are not reported"
+grep -q 'code=cleanup_failed message=containers labelled .* /var/run/docker.sock' "${dir}/err" || fail "mem-left: docker leftovers are not reported"
 invoke mem-order "${script_dir}/memory_vs_docker_kiri.sh" "${tmp}/none" "${tmp}/mem-order/res"
 expect mem-order 3 "run startup_vs_docker_kiri.sh first"
 

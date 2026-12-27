@@ -5,7 +5,7 @@
 //! - 標準エラーは標準出力と混ざる（コマンドの fd 1 と 2 は同じ端末）。改行は端末の設定どおり CRLF で届く。
 //! - `--interactive` との併用では、利用者の端末を raw モードにし（`sys::RawStdin`）、読んだバイトをそのまま master へ写す。
 //!   Ctrl-C なども文字として届き、コンテナの端末がシグナルにする。標準入力が端末でなければ拒否する（docker/cli と同じ）。
-//!   端末が渡るまでに打った文字は溜まり、後で届く。その間は Ctrl-C で中断できず、`--timeout` で止まる。
+//!   端末が渡るまでに打った文字は溜まり、後で届く。その間は Ctrl-C で中断できず、`--timeout` か [`HANDOVER_LIMIT`] で止まる。
 //! - `--tty` だけなら標準入力を中継せず、端末でなくても受ける。コマンドが端末から読むと、入力が来ないまま `--timeout` まで待つ。
 //! - 利用者の端末の設定は、正常終了・エラー・SIGINT・SIGTERM・SIGHUP で元へ戻す。SIGKILL では戻せない。
 //! - 窓の大きさ: 始めの大きさは環境変数で内側へ渡し、コマンドの起動前に設定する。その後は、外側が子を待つ刻みごとに利用者の
@@ -20,7 +20,7 @@ use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fandhe_container_core::exec::{PtyMaster, WindowSize};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
@@ -33,6 +33,10 @@ use super::{HANDOVER_BUDGET, relay, relay_user_input};
 
 /// slave がすべて閉じた後の master の read が返す errno（`include/uapi/asm-generic/errno-base.h`）。
 const EIO: i32 = 5;
+
+/// 端末が外側へ渡るまでの上限（REPAIR-5）。raw モードの利用者は Ctrl-C で抜けられないので、起動が詰まったときに
+/// `--tty` の既定の期限（1 時間）まで待たせない。
+const HANDOVER_LIMIT: Duration = Duration::from_secs(60);
 
 /// 利用者の端末の始めの大きさ（`<行> <列>`）を内側へ渡す環境変数。
 const WINDOW_SIZE_ENV: &str = "FANDHE_CONTAINER_EXEC_WINDOW_SIZE";
@@ -81,6 +85,14 @@ impl Window {
     /// [`relay_output`] が受けた master を置く場所。
     pub(super) fn slot(&self) -> Arc<OnceLock<Weak<File>>> {
         Arc::clone(&self.master)
+    }
+
+    /// 子を待つ期限。master が届くまでは、`started` から [`HANDOVER_LIMIT`] と全体の期限 `total` の早い方。届けば `total`。
+    pub(super) fn deadline(&self, started: Instant, total: Instant) -> Instant {
+        match started.checked_add(HANDOVER_LIMIT) {
+            Some(limit) if self.master.get().is_none() => limit.min(total),
+            _ => total,
+        }
     }
 
     /// 大きさが変わっていれば master に設定する。master が届く前の変更は、届いた後の呼び出しで設定する。
@@ -207,8 +219,6 @@ pub(super) fn relay_output(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use fandhe_container_core::exec::open_host_pty_for_test;
 
     use super::*;
@@ -242,6 +252,21 @@ mod tests {
         let relayed = relay_output(outer, deadline, None, Vec::new(), &slot, Arc::default());
         assert_eq!(relayed, Ok(()));
         assert!(slot.get().is_none());
+    }
+
+    /// REPAIR-5・#5863: 端末が渡るまでは 60 秒で打ち切り、渡った後は全体の期限まで待つ。
+    #[test]
+    fn repair5_5863_deadline_is_short_until_the_handover() {
+        let window = Window {
+            applied: None,
+            master: Arc::default(),
+        };
+        let started = Instant::now();
+        let after = |secs| started + Duration::from_secs(secs);
+        assert_eq!(window.deadline(started, after(3600)), after(60));
+        assert_eq!(window.deadline(started, after(5)), after(5));
+        window.slot().set(Weak::new()).expect("empty slot");
+        assert_eq!(window.deadline(started, after(3600)), after(3600));
     }
 
     /// CLI-1・#5863: 始めの大きさは `<行> <列>` だけを受け、壊れた値・範囲外は大きさ不明にする。

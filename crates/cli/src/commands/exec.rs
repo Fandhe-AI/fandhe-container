@@ -14,7 +14,7 @@
 //! 標準入出力（#2712）: スコープの外側の CLI が利用者の fd とコマンドの間を pipe で中継する。標準入力は `--interactive` のときだけ
 //! （先読みするので、コマンドが読まなかった分は失われる）。利用者の fd（端末・ファイル）はコンテナへ渡さない（`ensure_pipe`）。
 //! 端末（`--tty`。#5863）: コンテナの端末の出力と窓の大きさを中継する。`--interactive` も付ければ、利用者の端末を raw モードにして
-//! 入力も中継する（`terminal` module）。
+//! 入力も中継する（`terminal` module）。`--timeout` を省略すると 1 時間で切れる（Docker と違い、時間切れなしにはならない）。
 //!
 //! 作業ディレクトリ: `--cwd <絶対パス>`。省略時は `config.json` の `process.cwd`（#2712）。
 //!
@@ -997,9 +997,12 @@ mod linux {
             );
         }
         let mut waited = loop {
+            let limit = window
+                .as_ref()
+                .map_or(deadline, |w| w.deadline(started, deadline));
             match child.try_wait() {
                 Ok(Some(status)) => break Some(Ok(status)),
-                Ok(None) if Instant::now() >= deadline => break None,
+                Ok(None) if Instant::now() >= limit => break None,
                 Ok(None) => {
                     if let Some(window) = &mut window {
                         window.follow();

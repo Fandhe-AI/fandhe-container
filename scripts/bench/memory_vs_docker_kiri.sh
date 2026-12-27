@@ -96,8 +96,9 @@ wait_all() {
 }
 # engine <docker|kiri> <回>・fandhe <copy|overlay> <回>: COUNT 個を起動して採り、全部消す
 engine() {
-  local docker=(docker -H unix:///var/run/docker.sock) i ids=() pids=()
-  [ "$1" = docker ] || docker=(docker -H unix:///run/kiri/docker.sock)
+  local sock=/var/run/docker.sock docker i ids=() pids=()
+  [ "$1" = docker ] || sock=/run/kiri/docker.sock
+  docker=(timeout --foreground --kill-after=5 120 docker -H "unix://${sock}")
   for i in $(seq 1 "${COUNT}"); do
     ids+=("memory-$1-$2-${i}")
     "${docker[@]}" run -d --name "memory-$1-$2-${i}" --pull never --network none "${IMAGE}" /exit42 wait &

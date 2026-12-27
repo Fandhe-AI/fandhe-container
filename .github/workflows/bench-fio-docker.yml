@@ -231,7 +231,8 @@ jobs:
         timeout-minutes: 20
         run: |
           set -euo pipefail
-          USER="$(id -un)" scripts/bench/memory_vs_docker_kiri.sh "${RUNNER_TEMP}/startup-work" "${RUNNER_TEMP}/startup-out"
+          USER="$(id -un)" scripts/bench/memory_vs_docker_kiri.sh \
+            "${RUNNER_TEMP}/startup-work" "${RUNNER_TEMP}/startup-out"
           cat "${RUNNER_TEMP}/startup-out/memory.md" >> "$GITHUB_STEP_SUMMARY"
       - name: 失敗したときの Kiri のログ
         if: failure()

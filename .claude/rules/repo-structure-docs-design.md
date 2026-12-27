@@ -32,6 +32,7 @@ fandhe-container/
 │   │   ├── small-files-bench.md   # 小ファイル多数の files/s 計測ハーネスの計測定義（TASK-189・IO-6・IO-7・REPAIR-8。2 経路 wire〔UDS〕/ server-api・ゲートは wire〔#2074〕。metrics.json・BENCH_NAMES 登録済み・baseline 未登録）
 │   │   ├── mac-small-files-bench.md  # MAC-3 小ファイル多数ワークロードの計測定義（Docker Desktop 基準。p95 の取り方はオーナー確認待ち・own 側は CLI 契約で実装済み（`make mac-small-files-own`・#3106。実経路は後続）。TASK-70 準備・#1880）
 │   │   ├── startup-latency-bench.md  # 起動レイテンシ p95 ベンチの計測定義（TASK-190・REPAIR-8・CORE-10。実機前提・ゲート未登録）
+│   │   ├── rust-container-tools-survey.md  # Kiri・Kern など Rust 製の似た道具の公開値・速い理由と fandhe の値の対応、改善の候補（採否は #5395。#5984・CORE-9・CORE-10）
 │   │   ├── bench-calibration.md   # ベンチ基準値の校正記録・試行ログ（TASK-88.2・REPAIR-8。実測は前提ベンチ未実装のため保留）
 │   │   ├── measurements/
 │   │   │   ├── guest-initrd-size.md  # ゲスト initrd へ cli・supervisor を入れた梱包の配置とサイズの実測（#2275・#4773・MAC-4・TASK-191）

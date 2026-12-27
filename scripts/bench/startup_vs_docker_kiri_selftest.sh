@@ -70,7 +70,8 @@ case "$1" in
       proc "40${n}" 1 fandhe-containe /u 50 /w/bin/fandhe-container-supervisor x; proc "50${n}" "40${n}" exit42 /u 10 /exit42 wait ;;
     esac ;;
   kill) echo "kill $2 $3" >>"${SELFTEST_LOG}"; rm -r "${MEMORY_VS_PROC_DIR}"/[45]0"${2##*-}" ;;
-  *) echo "$1 ${id}" >>"${SELFTEST_LOG}" ;;
+  *) echo "$1 ${id}" >>"${SELFTEST_LOG}"
+    [ "${id}" != "${STUB_BUSY:-}" ] || [ "$(grep -c "^delete ${id}$" "${SELFTEST_LOG}")" -gt "${STUB_BUSY_TIMES}" ] ;;
 esac'
   mk "${cli}/fandhe-container-supervisor" 'exit 1'
   mk "${cli}/examples/seed_rootfs_image" '[ -f "$2" ] && printf "sha256:%064d\n" 1'
@@ -167,6 +168,11 @@ STUB_KIRI_CGROUP=/system.slice/other.service memory mem-outside
 no_memory mem-outside "kiri: 2 waiting, 0 counted, want 2"
 STUB_PSS=none memory mem-unreadable
 no_memory mem-unreadable "no Pss for live pid 20"
+STUB_BUSY=memory-copy-1-2 STUB_BUSY_TIMES=2 memory mem-busy
+expect mem-busy 0 "## 2 idle containers"
+same mem-busy "$(grep -c 'attempt . of 3' "${dir}/res/memory.log")" 2
+STUB_BUSY=memory-copy-1-2 STUB_BUSY_TIMES=3 memory mem-stuck
+no_memory mem-stuck "fandhe delete memory-copy-1-2 failed"
 invoke mem-order "${script_dir}/memory_vs_docker_kiri.sh" "${tmp}/none" "${tmp}/mem-order/res"
 expect mem-order 3 "run startup_vs_docker_kiri.sh first"
 

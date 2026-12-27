@@ -132,7 +132,13 @@ fandhe() {
       case "${s}" in *'"status":"stopped"'*) break ;; esac
       sleep 0.05
     done
-    "${cli[@]}" delete "${id}" || die run_failed "fandhe delete ${id} failed" 1
+    # stopped の記録の直後は supervisor の cgroup の片付けと重なり、delete が INTERNAL で失敗することがある。計測の後なので 3 回まで試す
+    for s in 1 2 3; do
+      if "${cli[@]}" delete "${id}"; then break; fi
+      echo "warning: fandhe delete ${id} failed (attempt ${s} of 3)" >&2
+      [ "${s}" != 3 ] || die run_failed "fandhe delete ${id} failed" 1
+      sleep 0.2
+    done
     rm -r "${work}/bundle-${id}"
   done
 }

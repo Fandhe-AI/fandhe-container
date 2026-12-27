@@ -1304,6 +1304,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r);
     }
 
+    /// REPAIR-5・SEC-1・SEC-5: 1 MiB ちょうどの passwd は読み、1 バイトでも超えれば切り詰めずに未解決・拒否にする。
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn repair5_passwd_over_byte_limit_is_unresolved() {
+        const LIMIT: usize = 1 << 20;
+        let entry = "app:x:1000:1001::/h:/bin/sh\n";
+        let padded = |len: usize| format!("{entry}#{}", "a".repeat(len - entry.len() - 1));
+        let r = lookup_rootfs(Some(&padded(LIMIT)), None);
+        let app = parse_user_lookup("app").unwrap();
+        assert_eq!(resolve_user(&r, &app), Some((1000, 1001)));
+        assert_eq!(resolve_run_as_username(&r, "app").unwrap(), (1000, 1001));
+        std::fs::write(r.join("etc/passwd"), padded(LIMIT + 1)).unwrap();
+        assert_eq!(resolve_user(&r, &app), None);
+        assert_eq!(
+            resolve_run_as_username(&r, "app").unwrap_err().code(),
+            crate::error::CriErrorCode::FailedPrecondition
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// SEC-1・SEC-5: group が無い・symlink・通常ファイルでない・上限超えなら、グループ名は未解決。数値の GID は group を読まない。
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn sec1_unreadable_group_is_unresolved() {
+        let r = lookup_rootfs(Some(PASSWD), None);
+        let group = r.join("etc/group");
+        let check = |what: &str| {
+            let get = |u: &str| resolve_user(&r, &parse_user_lookup(u).unwrap());
+            assert_eq!(get("app:staff"), None, "{what}");
+            assert_eq!(get("1000:staff"), None, "{what}");
+            assert_eq!(get("app:60"), Some((1000, 60)), "{what}");
+        };
+        check("absent");
+        std::fs::write(r.join("outside"), GROUP).unwrap();
+        std::os::unix::fs::symlink(r.join("outside"), &group).unwrap();
+        check("symlink");
+        std::fs::remove_file(&group).unwrap();
+        std::fs::create_dir(&group).unwrap();
+        check("directory");
+        std::fs::remove_dir(&group).unwrap();
+        std::fs::write(&group, format!("{GROUP}#{}", "a".repeat(1 << 20))).unwrap();
+        check("over the byte limit");
+        std::fs::write(&group, format!("{GROUP}{}", "\n".repeat(MAX_ETC_LINES))).unwrap();
+        check("over the line limit");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
     /// passwd 側の名前長の上限が CRI の変換側の上限と一致することを固定する。
     #[test]
     fn cri2_username_limit_matches_spec() {

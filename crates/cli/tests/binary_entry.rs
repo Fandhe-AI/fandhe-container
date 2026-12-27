@@ -1607,6 +1607,29 @@ fn terminal_role(mode: &str) -> String {
     )
 }
 
+/// `child` の標準出力の先頭 `n` バイトを期限つきで読み、残りを読めるよう標準出力を `child` へ戻す。読めなければ `child` を
+/// 止めて回収し、失敗させる（REPAIR-5）。
+#[cfg(target_os = "linux")]
+fn read_first(child: &mut std::process::Child, n: usize) -> Vec<u8> {
+    let mut stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = vec![0u8; n];
+        let read = stdout.read_exact(&mut buf);
+        let _ = tx.send(read.map(|()| (stdout, buf)));
+    });
+    match rx.recv_timeout(CHILD_TIMEOUT) {
+        Ok(Ok((stdout, buf))) => {
+            child.stdout = Some(stdout);
+            buf
+        }
+        other => {
+            reap::reap_or_report(child, reap::reap_within());
+            panic!("the first {n} bytes of the output: {other:?}");
+        }
+    }
+}
+
 /// SUP-6・CLI-1（#5863）: `--tty` は、利用者の標準入出力が端末でなくても、内側から受けた端末の出力（改行は CRLF）を最後まで
 /// 標準出力へ写し、終了コードを返す。内側の標準出力は混ぜず、標準エラー（内側のエラー行）は標準エラーへ届く。
 #[cfg(target_os = "linux")]
@@ -1661,26 +1684,23 @@ fn sup6_cli1_5863_interactive_terminal_is_raw_and_restored() {
             .stdin(slave.try_clone().expect("dup"))
             .spawn()
             .expect("spawn");
-        let mut stdout = child.stdout.take().expect("stdout");
-        let mut output = String::new();
         if code != Some(9) {
-            let mut ready = [0u8; 7];
-            stdout.read_exact(&mut ready).expect("ready");
-            assert_eq!(&ready, b"ready\r\n", "{case}");
+            assert_eq!(read_first(&mut child, 7), b"ready\r\n", "{case}");
         }
         if let Some((name, _)) = signal {
-            let kill = Command::new("kill")
-                .args([name, &child.id().to_string()])
-                .status()
-                .expect("kill");
-            assert!(kill.success(), "{case}");
+            let mut kill = Command::new("kill");
+            kill.args([name, &child.id().to_string()]);
+            let kill = reap::run_within(&mut kill, reap::reap_within());
+            assert!(kill.is_ok_and(|s| s.success()), "{case}");
         } else if code == Some(3) {
             // raw モードなので Enter は CR のまま渡り、コンテナ側の端末が改行にする。
             user.write_all(b"hello\r").expect("type");
-            stdout.read_to_string(&mut output).expect("output");
-            assert_eq!(output, "hello\r\ngot hello\r\n", "{case}");
         }
         let out = collect(child);
+        if code == Some(3) {
+            let output = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(output, "hello\r\ngot hello\r\n", "{case}");
+        }
         assert_eq!(out.status.code(), code, "{case}");
         assert_eq!(out.status.signal(), signal.map(|(_, n)| n), "{case}");
         let raw = std::fs::read_to_string(&seen).expect("seen");
@@ -1703,6 +1723,41 @@ fn cli1_err1_5863_interactive_terminal_needs_a_terminal() {
     assert!(!t.dir.join("started").exists());
 }
 
+/// ERR-1・ERR-2（#5863）: 利用者の端末を読めなければ、出力を最後まで写しコマンドが成功しても、UNAVAILABLE（9）で終わる
+/// （入力の終わりと取り違えない）。
+#[cfg(target_os = "linux")]
+#[test]
+fn err1_5863_unreadable_terminal_input_is_reported() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let t = ExecRerun::new("rr-ttyin");
+    let (_master, path, _slave) = pty::open_pty();
+    // 書き込み専用で開いた端末の read は EBADF になる。0o400 は `O_NOCTTY`。
+    let unreadable = std::fs::File::options()
+        .write(true)
+        .custom_flags(0o400)
+        .open(&path)
+        .expect("slave");
+    // 入力のスレッドは出力の中継より先に作られる。出力が終わった後、どちらのスレッドも消えるまで待ってからコマンドを終える
+    // （名前が付く前の入力のスレッドは、作り手の `exec-stdout` の名前を持つ）。
+    let scenario = format!(
+        "start; {} || exit 90; \
+         while grep -qsxE 'exec-std(in|out)' /proc/$PPID/task/*/comm; do :; done; marker; exit 0",
+        terminal_role("lines")
+    );
+    let out = collect(
+        t.command(&scenario, &["-it", "--timeout", "20"])
+            .stdin(unreadable)
+            .spawn()
+            .expect("spawn"),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNAVAILABLE\",\"message\":\"failed to read the standard input\"}\n"
+    );
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.stdout.len(), 120_000);
+}
+
 /// REPAIR-5・SUP-6（#5863）: 標準出力の読み手が先に閉じたら端末も閉じ、書き続けるコマンドは期限を待たずに終わる。
 /// 入力を中継していても（`-it`。利用者は何も打たない）同じ。
 #[cfg(target_os = "linux")]
@@ -1720,11 +1775,8 @@ fn repair5_sup6_5863_rerun_hangs_up_when_the_reader_closes() {
             .stdin(slave.try_clone().expect("dup"))
             .spawn()
             .expect("spawn");
-        let mut stdout = child.stdout.take().expect("stdout");
-        let mut first = [0u8; 3];
-        stdout.read_exact(&mut first).expect("first line");
-        assert_eq!(&first, b"y\r\n", "{flag}");
-        drop(stdout);
+        assert_eq!(read_first(&mut child, 3), b"y\r\n", "{flag}");
+        drop(child.stdout.take());
         let out = collect(child);
         assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{flag}");
         assert_eq!(out.status.code(), Some(5), "{flag}");

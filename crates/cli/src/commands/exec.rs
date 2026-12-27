@@ -771,7 +771,8 @@ mod linux {
             let to = raw_stdio(std::io::stdout().as_fd())?;
             let output: Box<dyn FnOnce() -> Result<(), &'static str> + Send> = match terminal {
                 Some((channel, deadline, input)) => {
-                    Box::new(move || terminal::relay_output(channel, deadline, input, to))
+                    let failure = Arc::clone(&self.failure);
+                    Box::new(move || terminal::relay_output(channel, deadline, input, to, failure))
                 }
                 None => {
                     let from = child.stdout.take().ok_or_else(missing)?;

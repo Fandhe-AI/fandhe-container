@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
@@ -78,21 +78,24 @@ impl Read for MasterOutput<'_> {
 ///
 /// master は書く間だけ持つ。読み待ちの間も持つと、出力の読み手が閉じても端末が閉じない。
 /// コマンドが読まない入力で書き込みが詰まっている間は閉じられず、`--timeout` で止まる。
-fn relay_input(mut from: impl Read, to: &Weak<File>) {
+///
+/// エラーは `from` を読めないときだけ（終わりと区別する。ERR-1）。master へ書けないのはコマンド側が閉じたときで、
+/// 結果はコマンドの終了コードが示す。
+fn relay_input(mut from: impl Read, to: &Weak<File>) -> std::io::Result<()> {
     let mut buf = [0u8; 4096];
     loop {
         let n = match from.read(&mut buf) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            other => other.unwrap_or(0),
+            other => other?,
         };
         let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
-            return;
+            return Ok(());
         };
         let Some(master) = to.upgrade() else {
-            return;
+            return Ok(());
         };
         if (&*master).write_all(chunk).is_err() {
-            return;
+            return Ok(());
         }
     }
 }
@@ -101,6 +104,7 @@ fn relay_input(mut from: impl Read, to: &Weak<File>) {
 /// とき）があれば、別のスレッドで master へ写す（[`relay_input`]。終わりは待たない）。
 ///
 /// - 戻ると master を閉じる。コマンドが残っていれば `SIGHUP` が届く（`exec -t ... | head -1` で書き続けさせない）
+/// - 入力を読めなくなったら `failure` に記録する。コマンドは止めず（出力は最後まで写す）、終わった後に呼び出し側がエラーにする
 /// - 渡す前に内側が終わったときは成功。失敗の理由は内側の終了コードとエラー行が示す
 /// - エラー: 利用者へ出す固定文言
 pub(super) fn relay_output(
@@ -108,6 +112,7 @@ pub(super) fn relay_output(
     deadline: Instant,
     input: Option<File>,
     to: impl Write,
+    failure: Arc<OnceLock<&'static str>>,
 ) -> Result<(), &'static str> {
     let master = match recv_from_helper(&channel, deadline) {
         Ok(HelperMessage::PtyMaster(master)) => master,
@@ -119,7 +124,11 @@ pub(super) fn relay_output(
         let to = Arc::downgrade(&master);
         std::thread::Builder::new()
             .name("exec-stdin".into())
-            .spawn(move || relay_input(from, &to))
+            .spawn(move || {
+                if relay_input(from, &to).is_err() {
+                    let _ = failure.set("failed to read the standard input");
+                }
+            })
             .map_err(|_| "failed to relay the standard input")?;
     }
     relay(MasterOutput(&master), to).map_err(|_| "failed to write the command output")
@@ -159,6 +168,14 @@ mod tests {
         let failed = TraitError::new(ErrorCode::Internal, "no terminal");
         channel.hand_over(ExecPtyEvent::Failed(&failed)).unwrap();
         drop(channel);
-        assert_eq!(relay_output(outer, deadline, None, Vec::new()), Ok(()));
+        let relayed = relay_output(outer, deadline, None, Vec::new(), Arc::default());
+        assert_eq!(relayed, Ok(()));
+    }
+
+    /// ERR-1・#5863: 入力の終わりは成功、読み取りの失敗（ディレクトリの read は `EISDIR`）はエラーと区別する。
+    #[test]
+    fn err1_5863_input_failure_is_not_the_end_of_input() {
+        assert!(relay_input(std::io::empty(), &Weak::new()).is_ok());
+        assert!(relay_input(File::open("/").unwrap(), &Weak::new()).is_err());
     }
 }

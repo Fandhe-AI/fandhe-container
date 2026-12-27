@@ -122,6 +122,17 @@ mod image_fixture;
 #[path = "support/pty.rs"]
 mod pty;
 
+// `pty` が使う、子を期限つきで待つ共有補助（REPAIR-5）。
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
 #[cfg(all(
     target_os = "linux",
     all(

@@ -7,7 +7,7 @@ Kiri など Rust 製のコンテナの道具が「速い」と言う項目・値
 ## 要点
 
 - **起動**: 公開値で最速は Kern の 3.6 ms（rootless・常駐なし・ネットなし）と Kiri のエンジン分 約 10 ms（常駐デーモンあり）。fandhe は未計測で、勝ち負けはまだ言えない
-- **Kiri の「Docker Engine の 3.4 倍速い」**（README の Linux の節）: `docker run` 188 ms の大半は docker CLI 自身の起動（185〜190 ms の環境）。CLI を除いた API 直では 33〜47 ms 対 531 ms で、差はさらに大きい
+- **Kiri の「Docker Engine の 3.4 倍速い」**（README の Linux の節。下の表の値では 697 ÷ 188 で 3.7 倍）: `docker run` 188 ms の大半は docker CLI 自身の起動（185〜190 ms の環境）。CLI を除いた API 直では 33〜47 ms 対 531 ms で、差はさらに大きい
 - **メモリ**: fandhe は 50 コンテナ待機で Docker の約 0.16 倍。同じ項目の公開値を出している Rust 製の道具は見つからなかった
 - **作りの違いで効きそうなもの**: rootfs の共有、起動ごとの systemd scope の取得、rootless のネットの用意（下の「改善の候補」）
 - どの道具にも Docker か crun に負ける項目、または測っていない項目がある
@@ -17,6 +17,7 @@ Kiri など Rust 製のコンテナの道具が「速い」と言う項目・値
 - **自己申告** = 各プロジェクトの公開文書の値。こちらでは再現していない。機械・版・相手が道具ごとに違うので、**道具の間で値を直接比べない**
 - **自前の計測** = 本リポの CI（GitHub ホステッドの `ubuntu-latest`）か開発機で測った参考値。合否には使わない
 - **目標・見積もり** = 測った値ではないと出典が書いているもの
+- 倍率は表の値どうしの割り算で、出典の倍率を引くときはその旨を書く
 - 理由のうち、出典に書かれているか計測で切り分けられているもの以外は「推測」と書く
 
 ## 対象とライセンス
@@ -80,13 +81,14 @@ Kern は v0.9.35 と v0.10.0 の間の開発版で、今の版より古い。出
 | ---- | ---- | ---- | ---- |
 | 低レベル runtime: 作成から最初の出力 | 19 ms | runc 40・youki 26・**crun 9** ms | crun に**負け**。root・2 CPU の VM・40 回の中央値 |
 | 低レベル runtime: `docker run`（ネットなし） | 106 ms | runc 142・crun 103 ms | crun とほぼ同じ。20 回 |
-| Docker 互換エンジン: 短い仕事（ネットなし） | 160.9 ms | docker 117.9 ms | **負け**（1.30 倍の時間） |
-| 同（既定の bridge） | 386.5 ms | docker 165.5 ms | **負け**（2.27 倍の時間） |
+| Docker 互換エンジン: 短い仕事（ネットなし） | 160.9 ms | docker 117.9 ms | **負け**（1.36 倍の時間） |
+| 同（既定の bridge） | 386.5 ms | docker 165.5 ms | **負け**（2.34 倍の時間） |
 | 同 exec | 87.0 ms | docker 52.2 ms | **負け** |
 | 同 デーモンの準備 | 215 ms | docker 781 ms | 勝ち |
 
 出典は [README](https://github.com/sig-id/nucleus/blob/v0.11.0/README.md) と
 [benches/engine.md](https://github.com/sig-id/nucleus/blob/v0.11.0/benches/engine.md)（2026-12-26・Docker 29.10.1・2 vCPU・4 GiB の VM・root）。
+出典はエンジンの倍率を 1.296 倍（ネットなし）・2.274 倍（bridge）と書くが、回ごとの比の中央値なので、表の中央値どうしの割り算とは違う。
 
 ### 値が限られる道具
 

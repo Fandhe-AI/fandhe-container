@@ -3797,6 +3797,11 @@ jobs:
       # （2026-10-11 実測: concurrent-memory 125 秒・supervisor-independence 52 秒・startup-latency 40 秒 ほか）だった。
       # 経過秒を照合する自己テストがあるため、全並列にせず同時実行数を 3 に絞る（ubuntu-latest は 4 vCPU）。
       # 長いものを先に並べる。ターゲットごとのログは `::group::` で出力し、1 つでも失敗すれば失敗する。
+      # 並び順は main の直近 5 件の成功した run（2026-12-26）の `::group::make <target> (exit 0, Ns)` の秒数の中央値の
+      # 降順（上位: mac-small-files 243・concurrent-memory 239・repeat-test 129・install-launcher 118・
+      # supervisor-independence 116・cli-parity-native-reclaim 91・npm-ci-compare 79 秒。合計は約 1430 秒）。長いものが
+      # 後ろにあると最後の 1 本だけが残って全体が伸びる。自己テストを足すときは、秒数に見合う位置に入れる
+      # （末尾に足さない）。
       # 対象: fio-bench・fio-baseline-ratio（TASK-25.1・25.2・IO-8）・bench-check・bench-baseline（REPAIR-8・TASK-88.1）・
       # startup-latency（TASK-46.1・CORE-10）・net-setup-timing（TASK-139.5・NET-4。実測は TASK-140）・
       # net-throughput-rtt（TASK-140 準備・#1882・NET-2・NET-3。スタブのみ。実測は #319）・
@@ -3826,37 +3831,37 @@ jobs:
         timeout-minutes: 15
         run: >-
           scripts/run-parallel.sh 3
+          mac-small-files-selftest
           concurrent-memory-selftest
-          cli-parity-native-reclaim-selftest
           repeat-test-selftest
+          install-launcher-selftest
           supervisor-independence-selftest
+          cli-parity-native-reclaim-selftest
+          npm-ci-compare-selftest
           startup-latency-selftest
           restart-latency-selftest
-          crictl-smoke-selftest
-          install-launcher-selftest
           lib-selftest
+          net-throughput-rtt-selftest
+          fio-bench-selftest
           cli-parity-selftest
           test-bin-watchdog-selftest
-          guest-kernel-build-selftest
+          fio-bind-compare-selftest
           guest-subid-build-selftest
-          run-with-deadline-selftest
-          plug4-core-invariance-selftest
-          run-in-user-scope-selftest
-          idle-memory-selftest
-          idle-memory-supervised-selftest
-          supervisor-pss-selftest
-          fio-bench-selftest
-          fio-baseline-ratio-selftest
-          bench-check-selftest
-          bench-baseline-selftest
-          net-setup-timing-selftest
-          net-throughput-rtt-selftest
+          guest-kernel-build-selftest
           dns-helper-measure-selftest
           small-files-compare-selftest
-          fio-bind-compare-selftest
-          npm-ci-compare-selftest
+          run-with-deadline-selftest
+          idle-memory-supervised-selftest
+          bench-check-selftest
+          plug4-core-invariance-selftest
+          run-in-user-scope-selftest
+          net-setup-timing-selftest
+          crictl-smoke-selftest
+          idle-memory-selftest
+          supervisor-pss-selftest
+          fio-baseline-ratio-selftest
+          bench-baseline-selftest
           docker-latest-selftest
-          mac-small-files-selftest
       # platform-ci の x86_64 の ubuntu から移した initrd 生成スクリプトの自己テスト 2 件は、並列グループに入れず
       # 直列で実行する（platform-ci と同じく、ほかの自己テストと同時に動かさない）。上限は platform-ci と同じ 5 分。
       # どちらも cpio を `set -o pipefail` の下の `tail -c +N | head -c M` で読む照合を持ち、head が先に終わると

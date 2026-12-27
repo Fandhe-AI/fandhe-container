@@ -5,7 +5,8 @@
 
 > **位置づけ**: `unsafe` の個別承認（D2）は 2026-12-10 に出た（[PR #5396 のコメント](https://github.com/Fandhe-AI/fandhe-container/pull/5396#issuecomment-7577581762)）。
 > 本方式は既定で無効の opt-in（`create --image ... --rootfs-overlay`。D3）として入っており、
-> 既定の経路はコンテナごとの展開（[image-rootfs-lifetime.md](image-rootfs-lifetime.md)）のまま。既定の見直しは再計測の後に判断する。
+> 既定の経路はコンテナごとの展開（[image-rootfs-lifetime.md](image-rootfs-lifetime.md)）のまま。
+> 2026-12-28 に、共有を既定にすると利用者が決めた（下の「判断事項」）。`up` から切り替える（#5999）。
 
 ## 困りごと
 
@@ -127,7 +128,8 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
     upper・work の木の削除は rootfs の `rmdir` の後のため、そこで止まる（途中のマウント・権限）と、一部が消えた状態で `Kept` になる。
     期限（REPAIR-5）は入口と最初の削除の直前で確かめ、過ぎていれば何も消さず `Timeout`。木の削除中に過ぎると、一部が消えた状態で `Timeout` になる
   - 残り: 印を消してから `.fandhe-overlay` を `rmdir` するまでに落ちると、空の `.fandhe-overlay` が残り、同じ bundle の次の create は `AlreadyExists` になる（手動で消す）
-  - 制約: CLI の delete は既定の権限（ホストの実効 ID）で消すため、範囲写像のコンテナが upper に subuid 所有の物を残すと `Kept` になる
+  - 権限: CLI の delete は、overlay の記録で範囲写像を使える環境なら user namespace の子の中で消す（コンテナの uid 0 以外が書いた物は subuid の所有で、
+    ホストの実効 ID では消せない。SEC-5・#5999）。子に入れなければホストの権限で消し直さず `Kept` にする
 - **作成世代の証跡**（`RootfsOverlayOwner`。core の `with_bundle_rootfs_overlay` の経路だけ）: create は upper・work を作った後に
   `.fandhe-overlay/.fandhe-overlay-owner`（中身はトークン 1 行・umask に依らず 0400・リンク非追従の排他作成・ファイルと親ディレクトリを sync。`.fandhe-overlay`・work も umask に依らず 0700、rootfs・upper は 0755）を書き、トークンと upper・work・rootfs の
   (dev, ino) を state.json の `rootfsOverlay.owner` に記録する。rootfs は mkdir の直後（overlay を載せる前）の下のディレクトリの値。印は upper・work の外に置き、コンテナから見えない
@@ -291,6 +293,14 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
 - exec は pivot 後の `/` の (dev, ino) を root の識別子として記録し、それと照合する（rootfs のディレクトリの識別子は overlay の下段で、top と違うため）
 
 ## 判断事項
+
+**2026-12-28 の利用者の決定（D1・D3 の改め）**: 共有を既定にする（[#5395 の案 1](https://github.com/Fandhe-AI/fandhe-container/issues/5395#issuecomment-8126265080)）。
+
+- 順序は `up`（#5999）、次に CRI（別の件）。`create` は今のまま、方式を引数で選ぶ
+- 複製（コンテナごとの展開）に戻す指定を残す。共有を使えない環境では、黙って複製へ戻さず、その指定を案内して止める
+- 起動時間をさらに縮める案（同じコメントの案 2）は、起動の内訳を測ってから決める
+
+表は 2026-12-10 の時点の推奨。
 
 | ID | 内容 | 推奨 |
 | ---- | ---- | ---- |

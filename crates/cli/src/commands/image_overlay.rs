@@ -8,8 +8,8 @@
 //!
 //! 範囲写像の未展開の下位層は user namespace の子の中で展開する（[`extract_in_userns`]。SEC-5・#5494）。
 //!
-//! delete は upper・work・空の rootfs を消す（core の `remove_overlay_dirs`）。CLI の delete は既定の権限
-//! （ホストの実効 ID）で消すため、範囲写像のコンテナが upper に subuid 所有の物を残すと消さずに残す。
+//! delete は upper・work・空の rootfs を消す（core の `remove_overlay_dirs`）。範囲写像のコンテナは upper に subuid 所有の
+//! 物を残しうるので、CLI の delete は user namespace の子の中で消す（[`delete_options_for`]。#5999）。
 //!
 //! `image rm`・`image prune` の後の回収は [`reclaim_after_image_gc`]（範囲写像の木は user namespace の子の中で消す）。
 
@@ -19,9 +19,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::OpRecorder;
+use fandhe_container_core::oci_runtime::{
+    DeleteOptions, ImageManifestDigest, LifecycleOp, OciRuntimeError,
+};
 #[cfg(target_os = "linux")]
-use fandhe_container_core::oci_runtime::UsernsChildCode;
-use fandhe_container_core::oci_runtime::{ImageManifestDigest, LifecycleOp, OciRuntimeError};
+use fandhe_container_core::oci_runtime::{ImageRootfsPrivilege, UsernsChildCode};
 use fandhe_container_core::traits::{ErrorCode, StateRecord, TraitError};
 use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::{
@@ -415,6 +417,31 @@ fn subordinate_source() -> Option<SubordinateSource> {
 #[cfg(not(target_os = "linux"))]
 fn subordinate_source() -> Option<SubordinateSource> {
     None
+}
+
+/// `record` のコンテナを delete するときの設定（OCI-7・SEC-5・#5999）。
+///
+/// 共有の rootfs（書き込みの層）を持ち、範囲写像なら user namespace の子の中で消す。前提: 呼び出しプロセスは単一スレッド
+/// （CLI の delete）。満たさない・子に入れないときは、core が層を残して `Kept` を返す（delete は警告を出して成功する）。
+pub(super) fn delete_options_for(record: &StateRecord) -> DeleteOptions {
+    delete_options_with(record, subordinate_source)
+}
+
+/// [`delete_options_for`] の本体。`source`（範囲写像の入力元）は、書き込みの層を持つ記録のときだけ解決する。
+fn delete_options_with(
+    record: &StateRecord,
+    source: impl FnOnce() -> Option<SubordinateSource>,
+) -> DeleteOptions {
+    let options = DeleteOptions::new();
+    #[cfg(target_os = "linux")]
+    if record.rootfs_overlay().is_some()
+        && let Some(source) = source()
+    {
+        return options.with_rootfs_privilege(ImageRootfsPrivilege::SubordinateIds(source));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (record, source);
+    options
 }
 
 /// 回収の本体。消し方は [`TreeRemoval`]。

@@ -46,7 +46,8 @@ install_fixed() {
   mkdir -p "${ETC}/systemd/system/kiri.service.d"
   printf '[Service]\nEnvironment=KIRI_SOCKET_GROUP=docker\n' >"${ETC}/systemd/system/kiri.service.d/bench.conf"
   systemctl daemon-reload || die install "daemon-reload failed" 1
-  if systemctl start kiri; then
+  # 導入の時点で起動済みでも drop-in を反映させるため、start でなく restart にする
+  if systemctl restart kiri; then
     for _ in $(seq 1 30); do
       ! kiri 5 version >/dev/null 2>&1 || return 0
       sleep "${KIRI_FIXED_POLL:-1}"

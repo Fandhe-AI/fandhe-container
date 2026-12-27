@@ -64,7 +64,7 @@ invoke() {
   mkdir -p "${dir}"
   : >"${dir}/calls"
   STUB_SHA="${STUB_SHA:-${SHA}}" SELFTEST_LOG="${dir}/calls" KIRI_FIXED_ETC_DIR="${dir}/etc" KIRI_FIXED_POLL=0 \
-    STARTUP_VS_WARMUP=1 STARTUP_VS_RUNS=2 PATH="${stub}:${PATH}" "$@" >"${dir}/out" 2>"${dir}/err" || rc=$?
+    STARTUP_VS_WARMUP="${WARMUP:-1}" STARTUP_VS_RUNS="${RUNS:-2}" PATH="${stub}:${PATH}" "$@" >"${dir}/out" 2>"${dir}/err" || rc=$?
 }
 kiri() { local n="$1"; shift; invoke "${n}" "${script_dir}/kiri_fixed.sh" "$@"; }
 compare() { invoke "$1" "${script_dir}/startup_vs_docker_kiri.sh" "${cli}" "${tmp}/$1/work" "${tmp}/$1/res"; }
@@ -80,7 +80,7 @@ expect install 0 ""
 same install "$(cat "${dir}/calls")" "curl https://github.com/libracoder/kiri/releases/download/v0.3.4/kiri-lite_0.3.4_amd64.deb
 dpkg -i
 systemctl daemon-reload
-systemctl start kiri"
+systemctl restart kiri"
 same install "$(cat "${dir}/etc/systemd/system/kiri.service.d/bench.conf")" "[Service]
 Environment=KIRI_SOCKET_GROUP=docker"
 STUB_UID=0 STUB_SHA=0000 kiri sha install
@@ -108,6 +108,11 @@ grep -qxF "kiri --rm --name startup-kiri-1 --pull never --network none fandhe-st
   fail "ok: unexpected kiri run arguments"
 same ok "$(grep -c '^delete ' "${dir}/calls")" 6
 same ok "$(find "${dir}/work" -maxdepth 1 -name 'bundle-*' | wc -l | tr -d ' ')" 0
+
+# 先頭ゼロの回数は 10 進で数える
+WARMUP=00 RUNS=08 compare zero
+expect zero 0 "8 runs per column"
+same zero "$(jq -c '[.warmup, .runs, (.docker, .kiri, .fandhe_copy, .fandhe_overlay | .samples_ms | length)]' "${dir}/res/result.json")" "[0,8,8,8,8,8]"
 
 no_result() { [ ! -e "${dir}/res/result.json" ] && [ ! -e "${dir}/res/summary.md" ] || fail "$1: a result was written"; }
 STUB_FAIL=startup-kiri-3 compare engine-fail

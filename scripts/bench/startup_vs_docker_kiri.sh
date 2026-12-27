@@ -26,6 +26,8 @@ if ! int_in_range "${WARMUP}" 0 100 || ! int_in_range "${RUNS}" 1 1000; then
   err_code usage "STARTUP_VS_WARMUP must be 0..100 and STARTUP_VS_RUNS 1..1000"
   exit 2
 fi
+# 先頭ゼロ（08・010）を 10 進にそろえる。算術展開は 8 進と読み、JSON の数値にもならない
+WARMUP=$((10#${WARMUP})) RUNS=$((10#${RUNS}))
 
 die() { err_code "$1" "$2"; exit "$3"; }
 host_of() { if [ "$1" = kiri ]; then echo unix:///run/kiri/docker.sock; else echo unix:///var/run/docker.sock; fi; }

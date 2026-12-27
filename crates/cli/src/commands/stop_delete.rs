@@ -50,7 +50,7 @@ use super::create_start::{
     OP_LOG_ENV, export_ops, production_runtime, record_pre_core_failure, require_local_backend,
 };
 use super::image::{open_image_store_for_lifecycle, record_store_ops};
-use super::image_overlay::overlay_delete_options;
+use super::image_overlay::delete_options_for;
 use super::image_refs::{
     IMAGE_ROOT_ANNOTATION, STOP_SIGNAL_ANNOTATION, STOP_TIMEOUT_ANNOTATION, StoreImageRefs, fail,
     legacy_scope, ref_key, state_scope,
@@ -512,10 +512,7 @@ pub(super) fn delete_with_recorded_image_root(
     let mut options = DeleteOptions::new();
     let recorded = match store.get(&GetStateRequest::new(req.id().clone())) {
         Ok(r) => {
-            // 書き込みの層を持つ記録だけ、範囲写像の消し方を解決する（ほかの記録では user namespace を作らない）。
-            if r.rootfs_overlay().is_some() {
-                options = overlay_delete_options();
-            }
+            options = delete_options_for(&r);
             r.annotations()
                 .get(IMAGE_ROOT_ANNOTATION)
                 .map(str::to_owned)

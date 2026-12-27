@@ -36,9 +36,9 @@ use fandhe_container_oci::manifest::Descriptor;
 use fandhe_container_oci::reference::Digest;
 
 use super::{
-    RECLAIM_BUDGET, TreeRemoval, begin_overlay_pull, reclaim_rootfs, reclaim_warning,
-    run_overlay_create, run_overlay_create_with, unpack_left_warning, userns_child,
-    userns_extract_result, userns_extract_sample, userns_removal_result,
+    RECLAIM_BUDGET, TreeRemoval, begin_overlay_pull, delete_options_with, reclaim_rootfs,
+    reclaim_warning, run_overlay_create, run_overlay_create_with, unpack_left_warning,
+    userns_child, userns_extract_result, userns_extract_sample, userns_removal_result,
 };
 use crate::commands::image_refs::{StoreImageRefs, state_scope};
 use image_fixture::{Entry, SeededImage, seed_image, tar_of};
@@ -872,4 +872,43 @@ fn repair4_5717_unpack_left_warning_only_after_success_without_close() {
     assert_eq!(unpack_left_warning(true, &ok), None);
     assert_eq!(unpack_left_warning(false, &Err::<(), ()>(())), None);
     assert_eq!(unpack_left_warning(true, &Err::<(), ()>(())), None);
+}
+
+/// OCI-7・SEC-5・#5999: delete は、書き込みの層を持つ記録で範囲写像の入力元があるときだけ user namespace の子の中で消す。
+/// 層の無い記録では入力元を解決しない。入力元が無ければホストの実効 ID のまま。
+#[test]
+fn oci7_sec5_5999_delete_options_follow_the_record_and_the_id_mapping() {
+    use fandhe_container_core::oci_runtime::SubordinateIdSource;
+    use fandhe_container_core::traits::{
+        ContainerStatus, RootfsOverlayRecord, StateRecord, StateRevision,
+    };
+    let plain = StateRecord::new(
+        ContainerStatus::stopped(ContainerId::new("c1").expect("id"), Some(0)),
+        PathBuf::from("/b"),
+        StateRevision::from_raw(1),
+    )
+    .expect("record");
+    let overlay = plain.clone().with_rootfs_overlay(
+        RootfsOverlayRecord::new("/lower".into(), "o/upper".into(), "o/work".into())
+            .expect("overlay"),
+    );
+    let ids = Path::new("/nonexistent-5999");
+    let mapped = || SubordinateIdSource::with_id_files(Some("alice".into()), ids, ids).ok();
+    for (tag, record, mapping, want, want_resolved) in [
+        ("overlay, mapped", &overlay, true, "SubordinateIds(", 1),
+        ("overlay, unmapped", &overlay, false, "HostEffectiveIds", 1),
+        ("no overlay, mapped", &plain, true, "HostEffectiveIds", 0),
+    ] {
+        let resolved = Cell::new(0);
+        let options = delete_options_with(record, || {
+            resolved.set(resolved.get() + 1);
+            mapping.then(|| mapped().expect("source"))
+        });
+        let shown = format!("{options:?}");
+        assert!(
+            shown.contains(&format!("rootfs_privilege: {want}")),
+            "{tag}: {shown}"
+        );
+        assert_eq!(resolved.get(), want_resolved, "{tag}");
+    }
 }

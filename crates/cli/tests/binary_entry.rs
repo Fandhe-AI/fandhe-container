@@ -490,9 +490,7 @@ fn cli1_exec_usage_errors() {
         &["exec", "--env-file"],
         &["exec", "-i", "--interactive", "c1", "/bin/true"],
         &["exec", "-t", "--tty", "c1", "/bin/true"],
-        &["exec", "-i", "-t", "c1", "/bin/true"],
-        &["exec", "-t", "-i", "c1", "/bin/true"],
-        &["exec", "-it", "c1", "/bin/true"],
+        &["exec", "-it", "-t", "c1", "/bin/true"],
         &["exec", "--cwd"],
         &["exec", "--cwd", "/a", "--cwd", "/b", "c1", "/bin/true"],
         &["exec", "--user"],
@@ -1489,18 +1487,21 @@ fn err1_repair5_2712_incomplete_relay_is_reported() {
         error("UNAVAILABLE", "failed to write the command output")
     );
 
-    // ディレクトリの read は EISDIR になる。
-    let out = collect(
-        t.command("start; cat; marker; exit 0", &["-i"])
-            .stdin(std::fs::File::open("/").expect("open /"))
-            .spawn()
-            .expect("spawn"),
-    );
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        error("UNAVAILABLE", "failed to read the standard input")
-    );
+    // ディレクトリの read は EISDIR になる。標準入力を読まずにすぐ終わるコマンドでも同じ（#5863）。
+    for command in ["cat", ":"] {
+        let out = collect(
+            t.command(&format!("start; {command}; marker; exit 0"), &["-i"])
+                .stdin(std::fs::File::open("/").expect("open /"))
+                .spawn()
+                .expect("spawn"),
+        );
+        assert_eq!(out.status.code(), Some(9), "{command}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            error("UNAVAILABLE", "failed to read the standard input"),
+            "{command}"
+        );
+    }
 
     // 読み手の pipe（64 KiB）を超え、中継の pipe と合わせれば収まる量。子は終わるが、中継は期限まで詰まる。
     let mut child = t
@@ -1547,29 +1548,23 @@ fn err1_2712_unwritable_stderr_is_reported() {
 #[cfg(target_os = "linux")]
 const TERMINAL_ROLE_ENV: &str = "FANDHE_CONTAINER_TEST_TERMINAL_ROLE";
 
+/// 利用者の端末の代わりの pty。
+#[cfg(target_os = "linux")]
+#[path = "support/pty.rs"]
+mod pty;
+
 /// 端末の試験で、内側の CLI とコマンドの代わりをする役（環境変数が無ければ何もしない）。master を標準入力の socket へ送って
-/// 手放し、slave へ書く。`lines` は 20000 行で終わり、`endless` は書けなくなる（`EIO`）まで書く。
+/// 手放し、slave を使う。`lines` は 20000 行で終わり、`endless` は書けなくなる（`EIO`）まで書き、`input` は 1 行読んで返す。
 #[cfg(target_os = "linux")]
 #[test]
 fn exec_terminal_role() {
-    use fandhe_container_core::exec::{WindowSize, open_host_pty_for_test};
-    use std::io::Write as _;
+    use std::io::{BufRead as _, Write as _};
     use std::os::fd::AsFd as _;
 
     let Ok(mode) = std::env::var(TERMINAL_ROLE_ENV) else {
         return;
     };
-    let (master, slave) = open_host_pty_for_test(WindowSize::new(0, 0)).expect("pty");
-    let path = std::fs::read_dir("/proc/self/fd")
-        .expect("fds")
-        .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
-        .find(|p| p.starts_with("/dev/pts") && !p.ends_with("ptmx"))
-        .expect("slave path");
-    let mut terminal = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .expect("slave");
-    drop(slave);
+    let (master, _path, mut terminal) = pty::open_pty();
     let channel = std::io::stdin().as_fd().try_clone_to_owned().expect("dup");
     let deadline = Instant::now() + Duration::from_secs(10);
     fandhe_container_supervisor::stream_exec::channel::send_pty_master(
@@ -1583,6 +1578,18 @@ fn exec_terminal_role() {
         terminal
             .write_all(&b"line\n".repeat(20_000))
             .expect("write");
+        return;
+    }
+    if mode == "input" {
+        terminal.write_all(b"ready\n").expect("write");
+        let mut line = String::new();
+        // 外側がシグナルで終わると端末が閉じ、読み取りは空かエラーで戻る。
+        if std::io::BufReader::new(&terminal)
+            .read_line(&mut line)
+            .is_ok_and(|n| n > 0)
+        {
+            write!(terminal, "got {line}").expect("write");
+        }
         return;
     }
     let error = loop {
@@ -1601,6 +1608,29 @@ fn terminal_role(mode: &str) -> String {
         "{TERMINAL_ROLE_ENV}={mode} '{}' --exact exec_terminal_role --test-threads=1",
         exe.display()
     )
+}
+
+/// `child` の標準出力の先頭 `n` バイトを期限つきで読み、残りを読めるよう標準出力を `child` へ戻す。読めなければ `child` を
+/// 止めて回収し、失敗させる（REPAIR-5）。
+#[cfg(target_os = "linux")]
+fn read_first(child: &mut std::process::Child, n: usize) -> Vec<u8> {
+    let mut stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = vec![0u8; n];
+        let read = stdout.read_exact(&mut buf);
+        let _ = tx.send(read.map(|()| (stdout, buf)));
+    });
+    match rx.recv_timeout(CHILD_TIMEOUT) {
+        Ok(Ok((stdout, buf))) => {
+            child.stdout = Some(stdout);
+            buf
+        }
+        other => {
+            reap::reap_or_report(child, reap::reap_within());
+            panic!("the first {n} bytes of the output: {other:?}");
+        }
+    }
 }
 
 /// SUP-6・CLI-1（#5863）: `--tty` は、利用者の標準入出力が端末でなくても、内側から受けた端末の出力（改行は CRLF）を最後まで
@@ -1622,27 +1652,135 @@ fn sup6_cli1_5863_rerun_relays_the_terminal_output() {
     }
 }
 
+/// SUP-6・CLI-1・REPAIR-5（#5863）: `-i -t` は利用者の端末を raw モードにして入力を中継し、正常終了・エラー・SIGINT・
+/// SIGTERM・SIGHUP のどれで終わっても、端末の設定を始める前とまったく同じに戻す。
+#[cfg(target_os = "linux")]
+#[test]
+fn sup6_cli1_5863_interactive_terminal_is_raw_and_restored() {
+    use std::io::Write as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    let t = ExecRerun::new("rr-ttyraw");
+    let (master, path, slave) = pty::open_pty();
+    let mut user = std::fs::File::from(master.into_owned_fd());
+    // 既定と違う設定から始める（決まった値へ「戻す」実装を見逃さない）。
+    pty::stty(&path, &["-ixon", "erase", "^H"]);
+    let before = pty::stty(&path, &["-g"]);
+    let seen = t.dir.join("seen");
+    let session = format!(
+        "start; {} || exit 90; marker; exit 3",
+        terminal_role("input")
+    );
+    // (内側のシナリオ, 送るシグナル, 終了コード)
+    for (inner, signal, code) in [
+        (session.as_str(), None, Some(3)),
+        ("noise; exit 7", None, Some(9)),
+        (&session, Some(("-INT", 2)), None),
+        (&session, Some(("-TERM", 15)), None),
+        (&session, Some(("-HUP", 1)), None),
+    ] {
+        let case = format!("{signal:?} {code:?}");
+        let mut child = t
+            .command(
+                &format!("stty -F {path} -g > \"$d/seen\"; {inner}"),
+                &["-it", "--timeout", "20"],
+            )
+            .stdin(slave.try_clone().expect("dup"))
+            .spawn()
+            .expect("spawn");
+        if code != Some(9) {
+            assert_eq!(read_first(&mut child, 7), b"ready\r\n", "{case}");
+        }
+        if let Some((name, _)) = signal {
+            let mut kill = Command::new("kill");
+            kill.args([name, &child.id().to_string()]);
+            let kill = reap::run_within(&mut kill, reap::reap_within());
+            assert!(kill.is_ok_and(|s| s.success()), "{case}");
+        } else if code == Some(3) {
+            // raw モードなので Enter は CR のまま渡り、コンテナ側の端末が改行にする。
+            user.write_all(b"hello\r").expect("type");
+        }
+        let out = collect(child);
+        if code == Some(3) {
+            let output = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(output, "hello\r\ngot hello\r\n", "{case}");
+        }
+        assert_eq!(out.status.code(), code, "{case}");
+        assert_eq!(out.status.signal(), signal.map(|(_, n)| n), "{case}");
+        let raw = std::fs::read_to_string(&seen).expect("seen");
+        assert!(!raw.is_empty() && raw != before, "{case}: not raw: {raw}");
+        assert_eq!(pty::stty(&path, &["-g"]), before, "{case}");
+    }
+}
+
+/// CLI-1・ERR-1（#5863）: 標準入力が端末でない `-i -t` は、再実行の前に FAILED_PRECONDITION（5）で断る（docker/cli と同じ）。
+#[cfg(target_os = "linux")]
+#[test]
+fn cli1_err1_5863_interactive_terminal_needs_a_terminal() {
+    let t = ExecRerun::new("rr-ttyno");
+    let out = t.run_with(": > \"$d/started\"", &["-i", "-t"]);
+    assert_eq!(out.status.code(), Some(5));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"the standard input must be a terminal when --interactive and --tty are used together\"}\n"
+    );
+    assert!(!t.dir.join("started").exists());
+}
+
+/// ERR-1・ERR-2（#5863）: 利用者の端末を読めなければ、出力を最後まで写しコマンドが成功しても、UNAVAILABLE（9）で終わる
+/// （入力の終わりと取り違えない）。標準入力を読まずにすぐ終わるコマンドでも同じ。
+#[cfg(target_os = "linux")]
+#[test]
+fn err1_5863_unreadable_terminal_input_is_reported() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let t = ExecRerun::new("rr-ttyin");
+    let (_master, path, _slave) = pty::open_pty();
+    // 書き込み専用で開いた端末の read は EBADF になる。0o400 は `O_NOCTTY`。
+    let unreadable = std::fs::File::options()
+        .write(true)
+        .custom_flags(0o400)
+        .open(&path)
+        .expect("slave");
+    let scenario = format!(
+        "start; {} || exit 90; marker; exit 0",
+        terminal_role("lines")
+    );
+    let out = collect(
+        t.command(&scenario, &["-it", "--timeout", "20"])
+            .stdin(unreadable)
+            .spawn()
+            .expect("spawn"),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNAVAILABLE\",\"message\":\"failed to read the standard input\"}\n"
+    );
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.stdout.len(), 120_000);
+}
+
 /// REPAIR-5・SUP-6（#5863）: 標準出力の読み手が先に閉じたら端末も閉じ、書き続けるコマンドは期限を待たずに終わる。
+/// 入力を中継していても（`-it`。利用者は何も打たない）同じ。
 #[cfg(target_os = "linux")]
 #[test]
 fn repair5_sup6_5863_rerun_hangs_up_when_the_reader_closes() {
     let t = ExecRerun::new("rr-ttyhup");
+    let (_user, _path, slave) = pty::open_pty();
     let scenario = format!(
         "start; {} || exit 90; marker; exit 5",
         terminal_role("endless")
     );
-    let mut child = t
-        .command(&scenario, &["-t", "--timeout", "20"])
-        .spawn()
-        .expect("spawn");
-    let mut stdout = child.stdout.take().expect("stdout");
-    let mut first = [0u8; 3];
-    stdout.read_exact(&mut first).expect("first line");
-    assert_eq!(&first, b"y\r\n");
-    drop(stdout);
-    let out = collect(child);
-    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
-    assert_eq!(out.status.code(), Some(5));
+    for flag in ["-t", "-it"] {
+        let mut child = t
+            .command(&scenario, &[flag, "--timeout", "20"])
+            .stdin(slave.try_clone().expect("dup"))
+            .spawn()
+            .expect("spawn");
+        assert_eq!(read_first(&mut child, 3), b"y\r\n", "{flag}");
+        drop(child.stdout.take());
+        let out = collect(child);
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{flag}");
+        assert_eq!(out.status.code(), Some(5), "{flag}");
+    }
 }
 
 /// ERR-1・ERR-2・SEC-1（#5863）: 端末を渡す前に内側が終われば内側の終了コードをそのまま返し、壊れた frame は成功に見せない。

@@ -128,7 +128,7 @@ TASK-125（共同タスク）の確認記録の雛形。実機での実行・結
 | A45 | `exec <id>`（コマンドの欠落） | 2 / `INVALID_ARGUMENT` | | | | 未確認（#2712 で追加） | |
 | A46 | `exec --bogus <id> /bin/false`（未知オプション） | 2 / `INVALID_ARGUMENT` | | | | 未確認（#2712 で追加） | |
 | A47 | `exec -i --interactive <id> /bin/false`（`-i` の重複） | 2 / `INVALID_ARGUMENT` | | | | 未確認（#2712 で追加） | |
-| A48 | `exec -it <id> /bin/false`（短縮形の連結は受けない） | 2 / `INVALID_ARGUMENT` | | | | 未確認（#2712 で追加） | tty は #5863 |
+| A48 | `exec -it -t <id> /bin/false`（`-t` の重複） | 2 / `INVALID_ARGUMENT` | | | | 未確認（#5863 で引数を変更） | |
 | A49 | `exec --cwd`（値の欠落） | 2 / `INVALID_ARGUMENT` | | | | 未確認（#2712 で追加） | |
 | A50 | `exec --cwd / --cwd / <id> /bin/false`（重複） | 2 / `INVALID_ARGUMENT` | | | | 未確認（#2712 で追加） | |
 | A51 | `exec --user`（値の欠落） | 2 / `INVALID_ARGUMENT` | | | | 未確認（#2712 で追加） | |

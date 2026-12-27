@@ -1024,7 +1024,7 @@ fn err1_2712_failed_relay_start_abandons_the_stderr_forwarder() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let relays = Relays::default();
+    let mut relays = Relays::default();
     let err = relays.start(&mut child, "n1".into(), None).unwrap_err();
     assert_eq!(err.to_string(), "the child pipe is missing");
     assert!(child.stderr.is_none(), "the forwarder owns the stderr pipe");
@@ -1033,6 +1033,45 @@ fn err1_2712_failed_relay_start_abandons_the_stderr_forwarder() {
         GuardedWrite::Abandoned
     ));
     child.wait().unwrap();
+}
+
+/// ERR-1・ERR-2（#5863）: 出力の中継が終わった後に入力の読み取りが失敗しても、`finish` はその記録を待ってから戻る
+/// （短く終わるコマンドで、失敗を記録する前に成功と決めない）。
+#[test]
+fn err1_5863_finish_waits_for_the_input_check() {
+    /// `finish` が標準エラーの転送を切り離すのを見届けてから失敗する入力。
+    struct FailsLate(LateWriteGuard);
+    impl Read for FailsLate {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            while !matches!(
+                self.0.write_locked(std::io::sink(), b""),
+                GuardedWrite::Abandoned
+            ) {
+                std::thread::yield_now();
+            }
+            Err(std::io::ErrorKind::IsADirectory.into())
+        }
+    }
+    let (checked, input_checked) = channel();
+    let relays = Relays {
+        input_checked: Some(input_checked),
+        ..Relays::default()
+    };
+    relays.stdout_done.store(true, Ordering::SeqCst);
+    relays.stderr_done.store(true, Ordering::SeqCst);
+    let input = FailsLate(relays.stderr_guard.clone());
+    let failure = Arc::clone(&relays.failure);
+    let thread = std::thread::spawn(move || {
+        relay_user_input(input, checked, &failure, |_| {
+            panic!("an unreadable input must not be forwarded")
+        });
+    });
+    assert!(relays.finish(Instant::now()));
+    assert_eq!(
+        relays.failure.get(),
+        Some(&"failed to read the standard input")
+    );
+    thread.join().unwrap();
 }
 
 /// SUP-12・SUP-6・#2713・#2626: create の起動オプション文書の env（世代が記録と一致するもの）は、launch と同じく

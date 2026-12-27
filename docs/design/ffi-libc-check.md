@@ -41,7 +41,7 @@ crates/cli では `layout_libc_abi`（転送対象のシグナル番号と `layo
 ## 対象外の書き方
 
 `libc` に対応物が無いもの（カーネル ABI の構造体、raw syscall 専用の定数など）、名前が違うもの、FFI でないもの、照合に関数の呼び出しが要るものは、黙って省かず、理由と一次情報（ヘッダ名・バージョン）を照合モジュールのコメントに書く。
-crates/cli の対象外: `REAP_LIMIT`（`Duration`。FFI ではない）、`mask_of` のビット規則（照合に `sigaddset` の呼び出しが要る。読み戻し試験が 0x4003 で検証している）。
+crates/cli の対象外: `REAP_LIMIT`（`Duration`。FFI ではない）、`mask_of` のビット規則（照合に `sigaddset` の呼び出しが要る。読み戻し試験が 0x204003 で検証している）。
 試験関数内のローカル定数（`SIGPROF`・26）は項目として参照できないため、`libc` 側の値を assert して該当する試験名をコメントに書く。
 
 ## 食い違いが見つかったとき
@@ -90,7 +90,7 @@ supervisor・cli の aarch64 musl の照合（#4825。gnu 限定だった項目�
 | 場所 | 照合 | 対象外と理由 |
 | ---- | ---- | ------------ |
 | supervisor `sys/linux.rs` の `control_ffi` の `libc_abi` | 構造体 2 種（`Msghdr`・`Cmsghdr`） | `Cmsghdr` の境界の完全一致（core の `CmsgHdr` と同じ理由で、自前が musl 以上であることを比べる） |
-| cli `sys.rs` の `layout_libc_abi` | 定数 7 件（`FORWARDED_SIGNALS` の 3・`SA_*` 3・`SIGCHLD`）、構造体 1 種（`SigAction`） | なし |
+| cli `sys.rs` の `layout_libc_abi` | 定数 11 件（`FORWARDED_SIGNALS` の 3・`HANDLER_MASK` の 4・`SA_*` 3・`SIGCHLD`）、構造体 1 種（`SigAction`） | なし |
 | cli `sys.rs` の `imp` の `libc_abi` と `tests` の `libc_abi_fixtures` | 全部（gnu と同じ。#5071） | なし |
 
 cli の aarch64 musl の製品は、gnu と同じ `layout` と `imp` を使う（#5071）。x86_64 musl は `Unsupported` を返す `imp` のまま。

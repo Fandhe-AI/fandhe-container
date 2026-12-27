@@ -13,7 +13,8 @@
 //!
 //! 標準入出力（#2712）: スコープの外側の CLI が利用者の fd とコマンドの間を pipe で中継する。標準入力は `--interactive` のときだけ
 //! （先読みするので、コマンドが読まなかった分は失われる）。利用者の fd（端末・ファイル）はコンテナへ渡さない（`ensure_pipe`）。
-//! 端末（`--tty`。#5863）: コンテナの端末の出力を中継する（`terminal` module）。`--interactive` との併用は未実装。
+//! 端末（`--tty`。#5863）: コンテナの端末の出力を中継する。`--interactive` も付ければ、利用者の端末を raw モードにして入力も中継する
+//! （`terminal` module）。
 //!
 //! 作業ディレクトリ: `--cwd <絶対パス>`。省略時は `config.json` の `process.cwd`（#2712）。
 //!
@@ -23,7 +24,7 @@
 //! `command_output_pipe`）。逆向き（stdin への書き込み・stdout の読み取り）と `O_RDWR` では、`CAP_DAC_OVERRIDE` が無ければ開けない。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - `--tty` と `--interactive` の併用・窓の大きさの受け渡し（#5863）、ユーザーの名前での指定（#5864）は無い。
+//! - 端末の窓の大きさの受け渡し（#5863）、ユーザーの名前での指定（#5864）は無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。方式は
 //!   `docs/design/exec-without-supervisor.md` でオーナー承認待ち）。
 //! - sink が書き始めた後に詰まった失敗通知と、置き場の上限を超えた通知は出し直さない（`UndeliveredNotices`。SEC-4）。
@@ -60,7 +61,7 @@ pub(super) fn run_exec(
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::{OsStr, OsString};
-    use std::io::Read;
+    use std::io::{IsTerminal as _, Read};
     use std::num::NonZeroU8;
     use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
     use std::os::unix::fs::FileTypeExt as _;
@@ -69,6 +70,7 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, LazyLock, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -100,9 +102,13 @@ mod linux {
     use super::super::list_logs::{record_op, store_open_failure};
     use super::super::supervisor_start::locate as locate_systemd_run;
     use crate::error::CliError;
+    use crate::sys::RawStdin;
 
     mod terminal;
     use terminal::TerminalChannel;
+
+    /// `--tty` の中継の材料: master を受ける口・期限・利用者の端末の入力（`--interactive` のとき）。
+    type TerminalRelay = (UnixStream, Instant, Option<std::fs::File>);
 
     /// pidfd の受け渡しに割り当てる上限（全体の期限の内側で打ち切る。REPAIR-5）。
     const HANDOVER_BUDGET: Duration = Duration::from_secs(5);
@@ -687,6 +693,34 @@ mod linux {
         }
     }
 
+    /// 利用者の入力 `from` を `forward` で写し、読めなければ `failure` に記録する（`-i` と `-it` の入力のスレッドの本体）。
+    ///
+    /// 写す前に長さ 0 の read で、始めから読めない入力（書き込み専用の fd の `EBADF`・ディレクトリの `EISDIR` など）を見つけ、
+    /// 結果を記録してから `checked` を捨てる。[`Relays::finish`] がこれを待つので、短く終わるコマンドでも失敗を成功に見せない。
+    /// データは消費しない。長さ 0 を受けない fd（eventfd の `EINVAL`）などは失敗と決めず、本物の read に任せる。
+    fn relay_user_input<R: Read>(
+        mut from: R,
+        checked: Sender<()>,
+        failure: &OnceLock<&'static str>,
+        forward: impl FnOnce(R) -> std::io::Result<()>,
+    ) {
+        use std::io::ErrorKind::{Interrupted, InvalidInput, WouldBlock};
+        let readable = match from.read(&mut []) {
+            Err(e) => matches!(e.kind(), Interrupted | InvalidInput | WouldBlock),
+            Ok(_) => true,
+        };
+        let fail = || {
+            let _ = failure.set("failed to read the standard input");
+        };
+        if !readable {
+            fail();
+        }
+        drop(checked);
+        if readable && forward(from).is_err() {
+            fail();
+        }
+    }
+
     /// 自プロセスの標準入出力の複製（std のバッファを通さずに読み書きする）。
     fn raw_stdio(fd: BorrowedFd<'_>) -> std::io::Result<std::fs::File> {
         fd.try_clone_to_owned().map(std::fs::File::from)
@@ -720,28 +754,31 @@ mod linux {
         stderr_guard: LateWriteGuard,
         /// 利用者側の読み書きの失敗（最初の 1 件の固定文言）。黙って欠けた入出力を成功に見せないため。
         failure: Arc<OnceLock<&'static str>>,
+        /// 入力を読めるかの確認が済むと切れる（[`relay_user_input`]）。入力が無い・スレッドを作れない・master が届かない
+        /// ときも、送り手が捨てられて切れる。
+        input_checked: Option<Receiver<()>>,
     }
 
     impl Relays {
         /// 中継を始める。標準入力（`child.stdin` があるときだけ）は終わりを待たない（端末の read で止まっていてよく、
         /// プロセスの終了で消える）。失敗はスレッドか fd の複製を作れないときで、呼び出し側が子を回収する。先に始めた
         /// 標準エラーの転送は切り離すので、回収中の子の出力は最終のエラー行より後に出ない（ERR-1）。
-        /// `terminal`（`--tty` のとき）は master を受ける口と期限で、標準出力の pipe の代わりに端末の出力を写す。
+        /// `terminal`（`--tty` のとき）があれば、標準出力の pipe の代わりに端末の出力を写す。
         fn start(
-            &self,
+            &mut self,
             child: &mut std::process::Child,
             nonce: String,
-            terminal: Option<(UnixStream, Instant)>,
+            terminal: Option<TerminalRelay>,
         ) -> std::io::Result<()> {
             self.spawn_all(child, nonce, terminal)
                 .inspect_err(|_| self.stderr_guard.abandon())
         }
 
         fn spawn_all(
-            &self,
+            &mut self,
             child: &mut std::process::Child,
             nonce: String,
-            terminal: Option<(UnixStream, Instant)>,
+            terminal: Option<TerminalRelay>,
         ) -> std::io::Result<()> {
             let spawn = |name: &str, job: Box<dyn FnOnce() + Send>| {
                 std::thread::Builder::new()
@@ -763,10 +800,14 @@ mod linux {
                     done.store(true, Ordering::SeqCst);
                 }),
             )?;
+            let (checked, input_checked) = channel();
+            self.input_checked = Some(input_checked);
             let to = raw_stdio(std::io::stdout().as_fd())?;
             let output: Box<dyn FnOnce() -> Result<(), &'static str> + Send> = match terminal {
-                Some((channel, deadline)) => {
-                    Box::new(move || terminal::relay_output(channel, deadline, to))
+                Some((channel, deadline, input)) => {
+                    let failure = Arc::clone(&self.failure);
+                    let input = input.map(|from| (from, checked.clone()));
+                    Box::new(move || terminal::relay_output(channel, deadline, input, to, failure))
                 }
                 None => {
                     let from = child.stdout.take().ok_or_else(missing)?;
@@ -792,19 +833,28 @@ mod linux {
                     "exec-stdin",
                     Box::new(move || {
                         // `&to` を渡し、失敗を記録してから書き端を閉じる（EOF で終わった子を成功と見せない）。
-                        if relay(from, &to).is_err() {
-                            let _ = failure.set("failed to read the standard input");
-                        }
+                        relay_user_input(from, checked, &failure, |from| relay(from, &to));
                     }),
                 )?;
             }
             Ok(())
         }
 
-        /// 出力の中継の終わりを `deadline` まで待ち、流し切れたかを返す。
+        /// 出力の中継の終わりを `deadline` まで待ち、流し切れたかを返す。戻った後に `failure` を見て成否を決める（ERR-1）。
+        ///
+        /// 入力は、始めから読めない失敗が記録されるまで待つ。途中の失敗は、コマンドへ入力の終わりを伝える前に記録される
+        /// （端末では終わりを伝えないので、コマンドは入力を待ったまま残る）。コマンドが終わった後の入力は結果に影響しないので、中継は止めずに残す（止めると、途中で切れた入力をコマンドが
+        /// 終わりと取り違える・利用者の次のシェルへ渡る文字を捨てる、が起きうる）。
+        ///
+        /// 確認が [`DRAIN_WAIT`] で済まないのは、別のプロセスが同じ端末を読んでいて順番を待つとき（`exec -i ... | less` 等）。
+        /// 読み取りの失敗ではないので、エラーにしない。
         fn finish(&self, deadline: Instant) -> bool {
             let stdout = wait_flag(&self.stdout_done, deadline);
-            await_drain(&self.stderr_done, &self.stderr_guard, deadline) && stdout
+            let drained = await_drain(&self.stderr_done, &self.stderr_guard, deadline);
+            if let Some(checked) = &self.input_checked {
+                let _ = checked.recv_timeout(DRAIN_WAIT);
+            }
+            drained && stdout
         }
     }
 
@@ -898,8 +948,21 @@ mod linux {
             .checked_add(timeout)
             .and_then(|d| d.checked_add(parent_grace()))
             .unwrap_or(started);
+        // 子と中継のスレッドを作る前に raw モードにする。どの return でも drop が元の設定へ戻す。
+        let enter_raw = || -> std::io::Result<(RawStdin, std::fs::File)> {
+            Ok((RawStdin::enter()?, raw_stdio(std::io::stdin().as_fd())?))
+        };
+        let raw = (args.tty && args.interactive).then(enter_raw).transpose();
+        let Ok(raw) = raw else {
+            return fail(
+                ErrorCode::Unavailable,
+                "failed to set the terminal to raw mode",
+            );
+        };
+        let (_raw, input) = raw.unzip();
         let spawned = if args.tty {
-            spawn_with_terminal(cmd).map(|(child, channel)| (child, Some((channel, deadline))))
+            spawn_with_terminal(cmd)
+                .map(|(child, channel)| (child, Some((channel, deadline, input))))
         } else {
             spawn_with_pipes(cmd, args.interactive).map(|child| (child, None))
         };
@@ -912,7 +975,7 @@ mod linux {
                 );
             }
         };
-        let relays = Relays::default();
+        let mut relays = Relays::default();
         // 中継を始められなければ panic させず、起動済みの子を止めて回収してから構造化エラーにする。
         if relays.start(&mut child, start_nonce, terminal).is_err() {
             let _ = kill_and_reap(&mut child);
@@ -1046,6 +1109,16 @@ mod linux {
             Err(e) => return (store_open_failure(&e), false),
         };
         if !in_scope {
+            // raw モードにできる端末が無ければ、入力を黙って変えずに断る（docker/cli と同じ）。
+            if args.tty && args.interactive && !std::io::stdin().is_terminal() {
+                return (
+                    failure(&TraitError::new(
+                        ErrorCode::FailedPrecondition,
+                        "the standard input must be a terminal when --interactive and --tty are used together",
+                    )),
+                    false,
+                );
+            }
             // 早期の拒否（不在・非稼働）は再実行の前に返す。
             match store.get(&GetStateRequest::new(id.clone())) {
                 Err(e) => return (failure(&e), false),

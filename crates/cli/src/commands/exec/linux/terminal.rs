@@ -38,6 +38,19 @@ const EIO: i32 = 5;
 /// `--tty` の既定の期限（1 時間）まで待たせない。
 const HANDOVER_LIMIT: Duration = Duration::from_secs(60);
 
+/// 試験専用: [`HANDOVER_LIMIT`] を差し替える環境変数（10 進ミリ秒。feature `start-test-support` のときだけ読む）。
+#[cfg(feature = "start-test-support")]
+const TEST_HANDOVER_MS_ENV: &str = "FANDHE_CONTAINER_TEST_EXEC_HANDOVER_MS";
+
+/// 端末が外側へ渡るまでの上限（本番は [`HANDOVER_LIMIT`] 固定）。
+fn handover_limit() -> Duration {
+    #[cfg(feature = "start-test-support")]
+    if let Some(limit) = super::test_millis(TEST_HANDOVER_MS_ENV) {
+        return limit;
+    }
+    HANDOVER_LIMIT
+}
+
 /// 利用者の端末の始めの大きさ（`<行> <列>`）を内側へ渡す環境変数。
 const WINDOW_SIZE_ENV: &str = "FANDHE_CONTAINER_EXEC_WINDOW_SIZE";
 
@@ -67,6 +80,8 @@ pub(super) struct Window {
     applied: Option<WindowSize>,
     /// [`relay_output`] が受けた master。強い参照は持たない（読み手が閉じたら端末を閉じるため）。
     master: Arc<OnceLock<Weak<File>>>,
+    /// master が届くまでの上限（[`handover_limit`]）。
+    handover: Duration,
 }
 
 impl Window {
@@ -79,6 +94,7 @@ impl Window {
         Self {
             applied,
             master: Arc::default(),
+            handover: handover_limit(),
         }
     }
 
@@ -87,9 +103,9 @@ impl Window {
         Arc::clone(&self.master)
     }
 
-    /// 子を待つ期限。master が届くまでは、`started` から [`HANDOVER_LIMIT`] と全体の期限 `total` の早い方。届けば `total`。
+    /// 子を待つ期限。master が届くまでは、`started` から [`handover_limit`] と全体の期限 `total` の早い方。届けば `total`。
     pub(super) fn deadline(&self, started: Instant, total: Instant) -> Instant {
-        match started.checked_add(HANDOVER_LIMIT) {
+        match started.checked_add(self.handover) {
             Some(limit) if self.master.get().is_none() => limit.min(total),
             _ => total,
         }
@@ -260,6 +276,7 @@ mod tests {
         let window = Window {
             applied: None,
             master: Arc::default(),
+            handover: HANDOVER_LIMIT,
         };
         let started = Instant::now();
         let after = |secs| started + Duration::from_secs(secs);

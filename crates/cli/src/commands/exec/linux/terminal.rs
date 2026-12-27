@@ -16,6 +16,7 @@ use std::io::{Read, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
@@ -25,7 +26,7 @@ use fandhe_container_supervisor::stream_exec::channel::{
     ChannelError, HelperMessage, recv_from_helper, send_pty_master,
 };
 
-use super::{HANDOVER_BUDGET, relay};
+use super::{HANDOVER_BUDGET, relay, relay_user_input};
 
 /// slave がすべて閉じた後の master の read が返す errno（`include/uapi/asm-generic/errno-base.h`）。
 const EIO: i32 = 5;
@@ -101,7 +102,7 @@ fn relay_input(mut from: impl Read, to: &Weak<File>) -> std::io::Result<()> {
 }
 
 /// 外側の CLI: `channel` から master を受け、コマンド側が端末を閉じるまで出力を `to` へ写す。`input`（`--interactive` の
-/// とき）があれば、別のスレッドで master へ写す（[`relay_input`]。終わりは待たない）。
+/// とき。読めるかの確認が済んだ印と組）があれば、別のスレッドで master へ写す（[`relay_input`]。終わりは待たない）。
 ///
 /// - 戻ると master を閉じる。コマンドが残っていれば `SIGHUP` が届く（`exec -t ... | head -1` で書き続けさせない）
 /// - 入力を読めなくなったら `failure` に記録する。コマンドは止めず（出力は最後まで写す）、終わった後に呼び出し側がエラーにする
@@ -110,7 +111,7 @@ fn relay_input(mut from: impl Read, to: &Weak<File>) -> std::io::Result<()> {
 pub(super) fn relay_output(
     channel: UnixStream,
     deadline: Instant,
-    input: Option<File>,
+    input: Option<(File, Sender<()>)>,
     to: impl Write,
     failure: Arc<OnceLock<&'static str>>,
 ) -> Result<(), &'static str> {
@@ -120,14 +121,12 @@ pub(super) fn relay_output(
         _ => return Err("failed to receive the exec terminal"),
     };
     let master = Arc::new(File::from(master.into_owned_fd()));
-    if let Some(from) = input {
+    if let Some((from, checked)) = input {
         let to = Arc::downgrade(&master);
         std::thread::Builder::new()
             .name("exec-stdin".into())
             .spawn(move || {
-                if relay_input(from, &to).is_err() {
-                    let _ = failure.set("failed to read the standard input");
-                }
+                relay_user_input(from, checked, &failure, |from| relay_input(from, &to));
             })
             .map_err(|_| "failed to relay the standard input")?;
     }

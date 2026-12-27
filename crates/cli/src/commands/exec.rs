@@ -70,6 +70,7 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, LazyLock, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -692,6 +693,34 @@ mod linux {
         }
     }
 
+    /// 利用者の入力 `from` を `forward` で写し、読めなければ `failure` に記録する（`-i` と `-it` の入力のスレッドの本体）。
+    ///
+    /// 写す前に長さ 0 の read で、始めから読めない入力（書き込み専用の fd の `EBADF`・ディレクトリの `EISDIR` など）を見つけ、
+    /// 結果を記録してから `checked` を捨てる。[`Relays::finish`] がこれを待つので、短く終わるコマンドでも失敗を成功に見せない。
+    /// データは消費しない。長さ 0 を受けない fd（eventfd の `EINVAL`）などは失敗と決めず、本物の read に任せる。
+    fn relay_user_input<R: Read>(
+        mut from: R,
+        checked: Sender<()>,
+        failure: &OnceLock<&'static str>,
+        forward: impl FnOnce(R) -> std::io::Result<()>,
+    ) {
+        use std::io::ErrorKind::{Interrupted, InvalidInput, WouldBlock};
+        let readable = match from.read(&mut []) {
+            Err(e) => matches!(e.kind(), Interrupted | InvalidInput | WouldBlock),
+            Ok(_) => true,
+        };
+        let fail = || {
+            let _ = failure.set("failed to read the standard input");
+        };
+        if !readable {
+            fail();
+        }
+        drop(checked);
+        if readable && forward(from).is_err() {
+            fail();
+        }
+    }
+
     /// 自プロセスの標準入出力の複製（std のバッファを通さずに読み書きする）。
     fn raw_stdio(fd: BorrowedFd<'_>) -> std::io::Result<std::fs::File> {
         fd.try_clone_to_owned().map(std::fs::File::from)
@@ -725,6 +754,9 @@ mod linux {
         stderr_guard: LateWriteGuard,
         /// 利用者側の読み書きの失敗（最初の 1 件の固定文言）。黙って欠けた入出力を成功に見せないため。
         failure: Arc<OnceLock<&'static str>>,
+        /// 入力を読めるかの確認が済むと切れる（[`relay_user_input`]）。入力が無い・スレッドを作れない・master が届かない
+        /// ときも、送り手が捨てられて切れる。
+        input_checked: Option<Receiver<()>>,
     }
 
     impl Relays {
@@ -733,7 +765,7 @@ mod linux {
         /// 標準エラーの転送は切り離すので、回収中の子の出力は最終のエラー行より後に出ない（ERR-1）。
         /// `terminal`（`--tty` のとき）があれば、標準出力の pipe の代わりに端末の出力を写す。
         fn start(
-            &self,
+            &mut self,
             child: &mut std::process::Child,
             nonce: String,
             terminal: Option<TerminalRelay>,
@@ -743,7 +775,7 @@ mod linux {
         }
 
         fn spawn_all(
-            &self,
+            &mut self,
             child: &mut std::process::Child,
             nonce: String,
             terminal: Option<TerminalRelay>,
@@ -768,10 +800,13 @@ mod linux {
                     done.store(true, Ordering::SeqCst);
                 }),
             )?;
+            let (checked, input_checked) = channel();
+            self.input_checked = Some(input_checked);
             let to = raw_stdio(std::io::stdout().as_fd())?;
             let output: Box<dyn FnOnce() -> Result<(), &'static str> + Send> = match terminal {
                 Some((channel, deadline, input)) => {
                     let failure = Arc::clone(&self.failure);
+                    let input = input.map(|from| (from, checked.clone()));
                     Box::new(move || terminal::relay_output(channel, deadline, input, to, failure))
                 }
                 None => {
@@ -798,19 +833,28 @@ mod linux {
                     "exec-stdin",
                     Box::new(move || {
                         // `&to` を渡し、失敗を記録してから書き端を閉じる（EOF で終わった子を成功と見せない）。
-                        if relay(from, &to).is_err() {
-                            let _ = failure.set("failed to read the standard input");
-                        }
+                        relay_user_input(from, checked, &failure, |from| relay(from, &to));
                     }),
                 )?;
             }
             Ok(())
         }
 
-        /// 出力の中継の終わりを `deadline` まで待ち、流し切れたかを返す。
+        /// 出力の中継の終わりを `deadline` まで待ち、流し切れたかを返す。戻った後に `failure` を見て成否を決める（ERR-1）。
+        ///
+        /// 入力は、始めから読めない失敗が記録されるまで待つ。途中の失敗は、コマンドへ入力の終わりを伝える前に記録される
+        /// （端末では終わりを伝えないので、コマンドは入力を待ったまま残る）。コマンドが終わった後の入力は結果に影響しないので、中継は止めずに残す（止めると、途中で切れた入力をコマンドが
+        /// 終わりと取り違える・利用者の次のシェルへ渡る文字を捨てる、が起きうる）。
+        ///
+        /// 確認が [`DRAIN_WAIT`] で済まないのは、別のプロセスが同じ端末を読んでいて順番を待つとき（`exec -i ... | less` 等）。
+        /// 読み取りの失敗ではないので、エラーにしない。
         fn finish(&self, deadline: Instant) -> bool {
             let stdout = wait_flag(&self.stdout_done, deadline);
-            await_drain(&self.stderr_done, &self.stderr_guard, deadline) && stdout
+            let drained = await_drain(&self.stderr_done, &self.stderr_guard, deadline);
+            if let Some(checked) = &self.input_checked {
+                let _ = checked.recv_timeout(DRAIN_WAIT);
+            }
+            drained && stdout
         }
     }
 
@@ -931,7 +975,7 @@ mod linux {
                 );
             }
         };
-        let relays = Relays::default();
+        let mut relays = Relays::default();
         // 中継を始められなければ panic させず、起動済みの子を止めて回収してから構造化エラーにする。
         if relays.start(&mut child, start_nonce, terminal).is_err() {
             let _ = kill_and_reap(&mut child);

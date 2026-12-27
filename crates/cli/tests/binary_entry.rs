@@ -1487,18 +1487,21 @@ fn err1_repair5_2712_incomplete_relay_is_reported() {
         error("UNAVAILABLE", "failed to write the command output")
     );
 
-    // ディレクトリの read は EISDIR になる。
-    let out = collect(
-        t.command("start; cat; marker; exit 0", &["-i"])
-            .stdin(std::fs::File::open("/").expect("open /"))
-            .spawn()
-            .expect("spawn"),
-    );
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        error("UNAVAILABLE", "failed to read the standard input")
-    );
+    // ディレクトリの read は EISDIR になる。標準入力を読まずにすぐ終わるコマンドでも同じ（#5863）。
+    for command in ["cat", ":"] {
+        let out = collect(
+            t.command(&format!("start; {command}; marker; exit 0"), &["-i"])
+                .stdin(std::fs::File::open("/").expect("open /"))
+                .spawn()
+                .expect("spawn"),
+        );
+        assert_eq!(out.status.code(), Some(9), "{command}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            error("UNAVAILABLE", "failed to read the standard input"),
+            "{command}"
+        );
+    }
 
     // 読み手の pipe（64 KiB）を超え、中継の pipe と合わせれば収まる量。子は終わるが、中継は期限まで詰まる。
     let mut child = t
@@ -1724,7 +1727,7 @@ fn cli1_err1_5863_interactive_terminal_needs_a_terminal() {
 }
 
 /// ERR-1・ERR-2（#5863）: 利用者の端末を読めなければ、出力を最後まで写しコマンドが成功しても、UNAVAILABLE（9）で終わる
-/// （入力の終わりと取り違えない）。
+/// （入力の終わりと取り違えない）。標準入力を読まずにすぐ終わるコマンドでも同じ。
 #[cfg(target_os = "linux")]
 #[test]
 fn err1_5863_unreadable_terminal_input_is_reported() {
@@ -1737,11 +1740,8 @@ fn err1_5863_unreadable_terminal_input_is_reported() {
         .custom_flags(0o400)
         .open(&path)
         .expect("slave");
-    // 入力のスレッドは出力の中継より先に作られる。出力が終わった後、どちらのスレッドも消えるまで待ってからコマンドを終える
-    // （名前が付く前の入力のスレッドは、作り手の `exec-stdout` の名前を持つ）。
     let scenario = format!(
-        "start; {} || exit 90; \
-         while grep -qsxE 'exec-std(in|out)' /proc/$PPID/task/*/comm; do :; done; marker; exit 0",
+        "start; {} || exit 90; marker; exit 0",
         terminal_role("lines")
     );
     let out = collect(

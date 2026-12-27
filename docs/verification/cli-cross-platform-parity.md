@@ -153,7 +153,7 @@ B 層は上から順に実行し、状態遷移を直後の `list` で観測す�
 | `kill` | `kill <id> [<signal>]` | 終了コード・`code`・stdout 空・実行中の対象への成功は 0（B32・B38 の KILL による停止）・停止後は 5（B40）・不在 ID は `NOT_FOUND`（3）・実行中でなければ `FAILED_PRECONDITION`（5。B27・B28）。シグナルの語彙は標準 31 個の名前（`SIG` 接頭辞は任意）と 1〜64 の番号で、名前は大文字小文字を区別する。構文は A32〜A38 |
 | `state` | `state <id>` | 終了コード・`code`・正規化した 1 行 JSON（B26。種別 `o`）・不在 ID は `NOT_FOUND`（3。B29）。構文は A28〜A31・start 済みの対象は B31・B33・B34・B37・B39（種別 `p` / `q`） |
 | `logs` | `logs [--follow] [--tail <N>] [--stream <stdout\|stderr>] [--escape] <id>` | 終了コード・`code`・不在 ID は `NOT_FOUND`（3）。オプションの構文は D 層（#2447・SUP-7） |
-| `exec` | `exec [-i] [--env <K=V>] [--env-file <path>] [--cwd <abs>] [--user <UID>[:<GID>]] [--timeout <秒>] <id> <path> [args...]` | 終了コード（コマンドの終了コードを引き継ぐ。B49）・`code`・stdout の中継（種別 `x`。B45〜B48）・不在 ID は `NOT_FOUND`（3。B44）・稼働中でなければ `FAILED_PRECONDITION`（5。B43・B53）・不在の `--cwd` は 3（B50）・相対の `--cwd` と名前の `--user` は 2（B51・B52）。構文は A44〜A54 |
+| `exec` | `exec [-i] [--env <K=V>] [--env-file <path>] [--cwd <abs>] [--user <user>[:<group>]] [--timeout <秒>] <id> <path> [args...]` | 終了コード（コマンドの終了コードを引き継ぐ。B49）・`code`・stdout の中継（種別 `x`。B45〜B48）・不在 ID は `NOT_FOUND`（3。B44）・稼働中でなければ `FAILED_PRECONDITION`（5。B43・B53）・不在の `--cwd` は 3（B50）・相対の `--cwd` と passwd に無い名前の `--user` は 2（B51・B52）。構文は A44〜A54 |
 
 ### ケース別チェックリスト
 
@@ -203,7 +203,7 @@ B 層は上から順に実行し、状態遷移を直後の `list` で観測す�
 | B49 | `exec c2 /bin/false` | 1 / `-` / `-` | | 前提未達 | 前提未達 | | コマンドの終了コードの引き継ぎ。#2712 で追加 |
 | B50 | `exec --cwd /etc/nope c2 /bin/false`（不在の cwd） | 3 / `NOT_FOUND` / `-` | | 前提未達 | 前提未達 | | コマンドは起動しない。#2712 で追加 |
 | B51 | `exec --cwd etc c2 /bin/false`（相対パス） | 2 / `INVALID_ARGUMENT` / `-` | | 前提未達 | 前提未達 | | 検証は引数解析の後で、非 Linux は plugin 解決の失敗が先になるため A 層に置かない。#2712 で追加 |
-| B52 | `exec --user root c2 /bin/false`（名前。受けるのは数値だけ） | 2 / `INVALID_ARGUMENT` / `-` | | 前提未達 | 前提未達 | | B51 と同じ。user 名は #5864。#2712 で追加 |
+| B52 | `exec --user root c2 /bin/false`（名前。起動用 rootfs に `/etc/passwd` が無い） | 2 / `INVALID_ARGUMENT` / `-` | | 前提未達 | 前提未達 | | B51 と同じ。名前が引けるときの照合は実機前提試験（#5864）。#2712 で追加 |
 | B22 | `stop --signal KILL c2` | 0 / `-` / `-`（B20 が成功した場合） | | 前提未達 | 前提未達 | | PID 1 は SIGTERM の既定動作を受けないため KILL で決定的に止める。B20 が失敗していれば 5 / `FAILED_PRECONDITION` |
 | B23 | `inspect c2`（状態が running でなくなるまで期限つきで繰り返し、最後の出力を記録。種別 `w`） | 0 / `-` / `started:c2,stopped,pid=-,sup=<値>,cg=<set>,health=-,audit=<set>,idmap=<set>,stop=<語彙>,caps=13,ro=true,exited=<set>` | | 前提未達 | 前提未達 | | stop の直後の delete が Running で 5 になる競合を避けるための待ち。期限切れは `<timeout>`。`sup=`・`stop=` は supervisor の記録経路に依る参考値 |
 | B34 | `state c2`（B23 の後。running でなくなるまで期限つきで繰り返す。種別 `q`） | 0 / `-` / `state:c2,stopped,ver=1.3.0,keys=ociVersion+id+status+bundle+annotations,ann=-` | | 前提未達 | 前提未達 | | 期限切れは `<timeout>`。#3098 で追加 |

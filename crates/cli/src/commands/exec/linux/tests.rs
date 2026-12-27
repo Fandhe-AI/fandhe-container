@@ -7,7 +7,7 @@
 //! 「状態ストアの `host_state_root` が sink の生成口へそのまま渡り、実行役へ渡る」配線を具体値で固定する。
 
 use std::num::NonZeroU32;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -741,7 +741,7 @@ fn sup6_cli1_5863_build_request_marks_a_terminal() {
     assert!(got == plain.with_terminal(WindowSize::new(0, 0)), "{got:?}");
 }
 
-/// SUP-6・SEC-5・CLI-1・#2712: `--user` は数値の uid・gid として要求へ渡り（GID の省略は 0）、省略時は指定なし（`process.user` で
+/// SUP-6・SEC-5・CLI-1・#2712: 数値の `--user` はそのまま要求へ渡り（GID の省略は 0）、省略時は指定なし（`process.user` で
 /// 動く）。形に合わない値は `--env-file` を読む前に InvalidArgument。
 #[test]
 fn sup6_sec5_2712_build_request_passes_user() {
@@ -770,12 +770,7 @@ fn sup6_sec5_2712_build_request_passes_user() {
         "1000:",
         ":1000",
         "1:2:3",
-        "nobody",
-        "0:root",
-        "+1",
-        "-1",
-        " 1",
-        "0x1",
+        "app/x",
         "4294967296",
         "0:4294967296",
     ] {
@@ -783,9 +778,57 @@ fn sup6_sec5_2712_build_request_passes_user() {
         assert_eq!(e.code(), ErrorCode::InvalidArgument, "{bad:?}");
         assert_eq!(
             e.message(),
-            "the exec user must be a numeric UID or UID:GID"
+            "the exec user must be user[:group], each a name or a numeric ID"
         );
     }
+    // #5864: 名前を含む指定は、解決するまでどの ID 写像にも入らない ID を持つ（`process.user` で動かない）。
+    for named in ["nobody", "0:root", "app:1000", "+1"] {
+        let got = build_request(&build(named), read_env_files_inline).expect(named);
+        assert!(
+            got == plain().with_user(UNRESOLVED_USER),
+            "{named}: {got:?}"
+        );
+        assert!(parse_named_user(named).is_some(), "{named}");
+    }
+    assert_eq!(parse_named_user("1000:2000"), None);
+}
+
+/// SEC-1・SEC-5・ERR-2・#5864: 名前は rootfs の passwd・group から引く。無い名前と、安全に読めないファイル（symlink・上限超え）
+/// は、利用者の値を含まない固定文のエラーになる。
+#[test]
+fn sec1_sec5_5864_lookup_user_in_rootfs() {
+    const NO_USER: &str = "the exec user is not in /etc/passwd of the container";
+    const NO_GROUP: &str = "the exec group is not in /etc/group of the container";
+    const UNREADABLE: &str = "/etc/passwd or /etc/group of the container is not a readable plain file within the size limit";
+    let dir = TmpDir::new("user-lookup");
+    let etc = dir.0.join("etc");
+    std::fs::create_dir(&etc).expect("mkdir");
+    let root = std::fs::File::open(&dir.0).expect("open");
+    let get = |user: &str| {
+        lookup_user_in(&root, &parse_named_user(user).expect(user))
+            .map(|ids| (ids.uid, ids.gid))
+            .map_err(|e| (e.code(), e.message().to_owned()))
+    };
+    let err = |code, message: &str| Err((code, message.to_owned()));
+    // passwd が無い rootfs（distroless 等）。
+    assert_eq!(get("app"), err(ErrorCode::InvalidArgument, NO_USER));
+    std::fs::write(etc.join("passwd"), "app:x:1000:1001::/:/bin/sh\n").expect("write");
+    std::fs::write(etc.join("group"), "app:x:1001:\nstaff:x:50:app\n").expect("write");
+    assert_eq!(get("app"), Ok((1000, 1001)));
+    assert_eq!(get("app:staff"), Ok((1000, 50)));
+    assert_eq!(get("app:7"), Ok((1000, 7)));
+    assert_eq!(get("7:staff"), Ok((7, 50)));
+    assert_eq!(get("nobody"), err(ErrorCode::InvalidArgument, NO_USER));
+    assert_eq!(get("app:none"), err(ErrorCode::InvalidArgument, NO_GROUP));
+    // 根の外を指す symlink と、上限（1 MiB）を超えるファイル。
+    std::fs::rename(etc.join("passwd"), dir.0.join("real")).expect("rename");
+    std::os::unix::fs::symlink(dir.0.join("real"), etc.join("passwd")).expect("symlink");
+    assert_eq!(get("app"), err(ErrorCode::FailedPrecondition, UNREADABLE));
+    std::fs::remove_file(etc.join("passwd")).expect("remove");
+    let mut big = b"app:x:1000:1001::/:/bin/sh\n".to_vec();
+    big.resize((1 << 20) + 1, b'\n');
+    std::fs::write(etc.join("passwd"), big).expect("write");
+    assert_eq!(get("app"), err(ErrorCode::FailedPrecondition, UNREADABLE));
 }
 
 /// SEC-1・SUP-12・#4639: `--env-file` は指定順、`--env` は引数の位置に関わらず最後に重なる（後勝ち）。不正な行は行番号だけを出し、

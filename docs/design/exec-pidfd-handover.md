@@ -116,6 +116,15 @@ issue #4649 が例に挙げた 3 つの扱い:
 
 見直す条件: 受け手がこの 2 つを区別して動きを変える必要が出たとき（例: 理由ごとに再試行や利用者への案内を変える）。そのときも `VERSION` は上げずに理由コードを足し、旧クライアントが `Internal` に倒す互換と、全理由の具体値を試験で固定する。
 
+### 3.8 `--user` の名前の解決（SEC-1・SEC-5・#5864）
+
+- 内側の CLI が、実行役を呼ぶ直前に `/proc/<pid>/root` を開き、その後で pidfd の照合（`identify_pid1_with_pidfd`）をしてから、開いた fd を起点に `/etc/passwd`・`/etc/group` を読む。照合に失敗したら解決せず、どの ID 写像にも入らない ID のまま実行役へ渡す（実行役が同じ照合で拒否し、違反を監査に残す。SEC-4）
+- rootfs の中身は信用しない。読み方は oci の `rootfs_user`（symlink をたどらない・マウントを越えない・大きさと行数の上限）
+- 拒否の終了コード（どれもコマンドは起動しない）: 形に合わない・名前が無い・ID 写像の外は 2、symlink・上限超えなどで読めなければ 5
+- 解決にかかった時間は `--timeout` に含める
+- Docker との違い: 数値だけの `--user <UID>` は passwd を読まず GID 0（Docker は passwd の主グループ）。補助グループは付けない（Docker は `/etc/group` で属するものを付ける）
+- 限界: 読むのは PID 1 の今の根なので、PID 1 が自分で chroot していればその中の passwd になる。CLI の UID で読めない passwd と、passwd だけを bind マウントしたものは 5 で断る
+
 ## 4. 信頼境界の評価
 
 - 渡す相手は、コンテナごとの 0700 のディレクトリの 0600 のソケットに、`SO_PEERCRED` の uid が supervisor の実効 uid と一致する接続だけ（サーバ側の既存の uid ゲートの後。クライアントも listen 側の uid を照合する）。
@@ -129,7 +138,6 @@ issue #4649 が例に挙げた 3 つの扱い:
 
 | 項目 | 担当 |
 | ---- | ---- |
-| ユーザーの名前での指定（標準入出力と `--tty` の端末の入出力・窓の大きさは中継済み、cwd は `--cwd`、数値のユーザーは `--user` で対応済み） | #5864 |
 | supervisor 不在（孤児化・再起動後）の exec | #2688 |
 | healthcheck の sink の配線 | #2441 で実装済み（exec 専用 helper が `FileAuditSink` を直接使い、pidfd の複製は helper の stdin へ execve 越しに渡す） |
 | 非 Linux の exec（plugin 経由） | #1869 の設計・TASK-125 |

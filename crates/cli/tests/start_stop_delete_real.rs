@@ -385,18 +385,37 @@ mod linux {
     /// 環境で違うので、`--user` はどの写像にも無い `u32::MAX` で確かめる（受理した後の資格情報は `exec_subordinate_e2e` が照合する）。
     /// root 以外での `/dev/stdout`・`/dev/stderr` の開き直し（SEC-5・#5869）は、写像が 1000 を含むときだけ照合する。含まなければ
     /// `not applicable` の行を出し、CI はそれを禁止行にする。
-    fn check_exec(cli: &Path, root_s: &str, id_s: &str, pid: u32) -> Result<(), String> {
+    /// 名前の `--user`（#5864）は、rootfs の `etc`（bundle 側）に passwd・group を置いて照合する。
+    fn check_exec(
+        cli: &Path,
+        root_s: &str,
+        id_s: &str,
+        pid: u32,
+        etc: &Path,
+    ) -> Result<(), String> {
+        let write = |name: &str, body: &[u8]| {
+            fs::write(etc.join(name), body).map_err(|e| format!("write {name}: {e}"))
+        };
+        write(
+            "passwd",
+            b"root:x:0:0::/:\napp:x:1000:1000::/:\nfar:x:4294967294:0::/:\n",
+        )?;
+        write("group", b"root:x:0:\napp:x:1000:\n")?;
         let mut cases = vec![
             (&[][..], "out[] cwd[/tmp] reopened"),
             (&["-i"], "out[hello\n] cwd[/tmp] reopened"),
             (&["--cwd", "/"], "out[] cwd[/] reopened"),
             (&["--cwd", "/etc"], "out[] cwd[/etc] reopened"),
             (&["--user", "0:0"], "out[] cwd[/tmp] reopened"),
+            (&["--user", "root"], "out[] cwd[/tmp] reopened"),
+            (&["--user", "0:root"], "out[] cwd[/tmp] reopened"),
         ];
         if maps_id(pid, "uid_map", 1000)? && maps_id(pid, "gid_map", 1000)? {
             cases.push((&["--user", "1000"], "out[] cwd[/tmp] reopened"));
             cases.push((&["--user", "1000:1000"], "out[] cwd[/tmp] reopened"));
             cases.push((&["-i", "--user", "1000"], "out[hello\n] cwd[/tmp] reopened"));
+            cases.push((&["--user", "app"], "out[] cwd[/tmp] reopened"));
+            cases.push((&["--user", "app:app"], "out[] cwd[/tmp] reopened"));
         } else {
             println!(
                 "start_stop_delete_real: exec as a non-root user not applicable (id 1000 is not mapped)"
@@ -459,28 +478,17 @@ mod linux {
                 out.code, out.stdout, out.stderr
             ));
         }
-        let bad_cwd =
-            "working_dir: the working directory is missing, not a directory, or a symlink";
-        let bad_user = "validate: the requested exec user is not mapped in the container user namespace (SEC-5)";
-        for (option, value, exit, code, message) in [
-            ("--cwd", "/missing", 3, "NOT_FOUND", bad_cwd),
-            ("--cwd", CWD_LINK, 2, "INVALID_ARGUMENT", bad_cwd),
-            ("--user", "4294967295", 2, "INVALID_ARGUMENT", bad_user),
-            ("--user", "0:4294967295", 2, "INVALID_ARGUMENT", bad_user),
-        ] {
-            let args = [
-                "--root",
-                root_s,
-                "exec",
-                option,
-                value,
-                id_s,
-                "/probe",
-                "--container-exec-echo",
-            ];
+        let bad_cwd = "exec stage working_dir: the working directory is missing, not a directory, or a symlink";
+        let bad_user = "exec stage validate: the requested exec user is not mapped in the container user namespace (SEC-5)";
+        let bad_name = "the exec user is not in /etc/passwd of the container";
+        let bad_group = "the exec group is not in /etc/group of the container";
+        let bad_file = "/etc/passwd or /etc/group of the container is not a readable plain file within the size limit";
+        let reject = |option: &str, value: &str, exit: i32, code: &str, message: &str| {
+            let args = ["--root", root_s, "exec", option, value, id_s, "/probe"];
+            let args = [&args[..], &["--container-exec-echo"]].concat();
             let out = run_cli(cli, &args, START_TIMEOUT)?;
             let want = format!(
-                "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{code}\",\"message\":\"exec stage {message}\"}}\n"
+                "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{code}\",\"message\":\"{message}\"}}\n"
             );
             if (out.code, out.stdout.as_str(), out.stderr.as_str()) != (Some(exit), "", &want) {
                 return Err(format!(
@@ -488,7 +496,27 @@ mod linux {
                     out.code, out.stdout, out.stderr
                 ));
             }
+            Ok(())
+        };
+        reject("--cwd", "/missing", 3, "NOT_FOUND", bad_cwd)?;
+        for (option, value, message) in [
+            ("--cwd", CWD_LINK, bad_cwd),
+            ("--user", "4294967295", bad_user),
+            ("--user", "0:4294967295", bad_user),
+            ("--user", "far", bad_user),
+            ("--user", "nobody", bad_name),
+            ("--user", "root:nobody", bad_group),
+        ] {
+            reject(option, value, 2, "INVALID_ARGUMENT", message)?;
         }
+        // 信用しない passwd（#5864・SEC-1）: 上限（1 MiB）超えと、正しい中身を指す symlink は読まない。
+        write("passwd", &[b'\n'; (1 << 20) + 1])?;
+        reject("--user", "root", 5, "FAILED_PRECONDITION", bad_file)?;
+        write("real", b"root:x:0:0::/:\n")?;
+        fs::remove_file(etc.join("passwd")).map_err(|e| format!("remove: {e}"))?;
+        std::os::unix::fs::symlink("/etc/real", etc.join("passwd"))
+            .map_err(|e| format!("symlink: {e}"))?;
+        reject("--user", "root", 5, "FAILED_PRECONDITION", bad_file)?;
         // 不在のコマンド: 終了コードは 127 のまま、最後の行が失敗した段を示す（ERR-1・#5865）。前の行は子の自由文。
         let args = ["--root", root_s, "exec", id_s, "/missing-command"];
         let out = run_cli(cli, &args, START_TIMEOUT)?;
@@ -1245,7 +1273,7 @@ mod linux {
             ));
         }
         // 5b. exec の標準入出力・cwd・user（OCI-1・SUP-6・CLI-1・#2712）
-        check_exec(&cli, &root_s, &id_s, pid)?;
+        check_exec(&cli, &root_s, &id_s, pid, &bundle.join("rootfs/etc"))?;
         let container_log = root.join("@container-logs").join(format!("{id_s}.log"));
         let supervisor_log = root.join("@supervisor-logs").join(format!("{id_s}.log"));
         expect(

@@ -70,7 +70,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::exec::IdMapping;
+use crate::exec::{IdMapping, wait_exit_until};
 use crate::sanitize::{is_display_unsafe_char, push_sanitized_bounded};
 use crate::sys::{self, NsFlag, SysError};
 use crate::traits::types::ErrorCode;
@@ -957,25 +957,27 @@ fn run_helper(
         });
         rx
     });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(RootlessError::new(
+    // helper は 1 ms ほどで終わるので、一定間隔の見直しでなく終了の知らせ（pidfd）で起きる（#6006・CORE-10）。
+    // 未回収の子の pid なので、開いた pidfd は必ずこの helper を指す。開けなければ見直しへ退避する。
+    let pidfd = sys::pidfd_open(child.id()).ok();
+    let waited = wait_exit_until(
+        pidfd.as_ref().map(std::os::fd::AsFd::as_fd),
+        Instant::now() + timeout,
+        || child.try_wait(),
+    );
+    let status = match waited {
+        Ok(Some(status)) => status,
+        unfinished => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(match unfinished {
+                Err(e) => io_error(stage, "wait id map helper", &e),
+                Ok(_) => RootlessError::new(
                     ErrorCode::Timeout,
                     stage,
                     format!("id map helper for {} timed out", kind.map_file()),
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io_error(stage, "wait id map helper", &e));
-            }
+                ),
+            });
         }
     };
     if status.success() {
@@ -2130,6 +2132,63 @@ mod tests {
         assert!(TargetPid::new(i32::MAX as u32 + 1).is_err());
         assert_eq!(TargetPid::new(42).expect("pid").get(), 42);
         assert!(HelperPaths::new(Path::new("newuidmap"), Path::new("/usr/bin/newgidmap")).is_err());
+    }
+
+    /// root 所有の実行ファイル `program` を helper に見立て、本番の [`run_helper`] を自プロセス宛ての pid 渡しで呼ぶ。
+    /// 引数は `<自分の pid> 0 1000 1` になる。戻り値は結果と、その間に呼び出しスレッドが眠った回数。
+    fn run_stand_in_helper(program: &str, timeout: Duration) -> (Result<(), RootlessError>, u64) {
+        fn sleeps() -> u64 {
+            let status = std::fs::read_to_string("/proc/thread-self/status").expect("status");
+            let line = status
+                .lines()
+                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+                .expect("voluntary_ctxt_switches");
+            line.trim().parse().expect("number")
+        }
+        let program = Path::new(program);
+        let paths = HelperPaths::new(program, program).expect("root-owned program");
+        let handle =
+            ProcHandle::open(TargetPid::new(std::process::id()).expect("pid")).expect("fd");
+        let (keep, _peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let target = HelperTarget::HeldPid {
+            handle: &handle,
+            keepalive: std::os::fd::AsFd::as_fd(&keep),
+        };
+        let set = single_id_mapping(1000).expect("single");
+        let before = sleeps();
+        let r = run_helper(&paths, target, &set, IdKind::Uid, timeout);
+        (r, sleeps() - before)
+    }
+
+    /// REPAIR-5・CORE-10・#6006: 終わらない helper は期限で止めて `Timeout` を返し、待つ間は一定間隔で起きない。
+    /// `sleep` は引数の合計（自分の pid + 1001 秒）だけ動くので、期限の前には終わらない。
+    #[test]
+    fn repair5_6006_helper_wait_ends_at_the_deadline_without_periodic_wakeups() {
+        let timeout = Duration::from_secs(1);
+        let started = Instant::now();
+        let (r, slept) = run_stand_in_helper("/usr/bin/sleep", timeout);
+        assert!(started.elapsed() >= timeout);
+        let e = r.expect_err("the helper never ends by itself");
+        assert_eq!(
+            (e.code, e.stage),
+            (ErrorCode::Timeout, RootlessStage::Helper)
+        );
+        // 10 ms ごとの見直しなら 100 回ほど眠る。終了の知らせで待てば、起動・待ち・kill 後の回収の数回で済む。
+        assert!(slept < 30, "slept {slept} times");
+    }
+
+    /// CORE-10・CORE-6・#6006: すぐ終わる helper は期限を待たずに、終了状態どおりの結果を返す。
+    #[test]
+    fn core10_6006_helper_wait_returns_when_the_helper_exits() {
+        let started = Instant::now();
+        let (ok, _) = run_stand_in_helper("/usr/bin/true", MAX_HELPER_TIMEOUT);
+        let (failed, _) = run_stand_in_helper("/usr/bin/false", MAX_HELPER_TIMEOUT);
+        assert!(started.elapsed() < MAX_HELPER_TIMEOUT);
+        ok.expect("exit 0");
+        assert_eq!(
+            failed.expect_err("exit 1").code,
+            ErrorCode::PermissionDenied
+        );
     }
 
     /// 呼び出しユーザー所有（root 所有ではない）のヘルパーは拒否する。

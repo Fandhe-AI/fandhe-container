@@ -281,7 +281,9 @@ pub use process::{
     EXIT_EXEC_NOT_FOUND, EXIT_SETUP_FAILED, Entrypoint, ExecChildStep, ExecExit,
     LaunchPidfdUnavailable, SignalDelivery, exec_entrypoint,
 };
-pub(crate) use process::{ConfigPaths, PrePivotSetup, PreparedLaunchFailure, RootfsOverlaySetup};
+pub(crate) use process::{
+    ConfigPaths, PrePivotSetup, PreparedLaunchFailure, RootfsOverlaySetup, wait_exit_until,
+};
 /// 結合試験 `tests/exec_child_setup.rs` 専用の再公開（SUP-6・TASK-163 追補。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(all(feature = "exec-test-support", not(test)))]
 #[doc(hidden)]

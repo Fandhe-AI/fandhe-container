@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# scripts/bench/startup_vs_docker_kiri.sh・memory_vs_docker_kiri.sh・kiri_fixed.sh の自己テスト（#5985・REPAIR-12）。
+# scripts/bench/startup_vs_docker_kiri.sh・memory_vs_docker_kiri.sh・startup_breakdown.sh・kiri_fixed.sh の自己テスト（#5985・REPAIR-12）。
 # 実の Docker・Kiri・systemd・cc・CLI を使わず、PATH のスタブで次を照合する。
 # - Kiri: 正常時の呼び出しの順・ハッシュの不一致で dpkg を呼ばない・起動しなければログを出して 1・版の不一致で 1
 # - 比較: 4 側の件数・巡の順・表。途中の失敗・終了コードの違い・片付け残しで表も値も出さずに 1
 # - メモリ: 偽の /proc で 4 側の合計と内訳。個数の不足・集合の外のコンテナ・読めない PSS で表も値も出さずに 1
+# - 内訳: 作ったトレースで段・割合・fsync・眠りの値。取りこぼし・印の不足・余分なプロセスで値を出さずに 1。
+#   途中の失敗では残ったコンテナを消し、消せなければ状態ルートを残す
 # 前提: Linux（bash 5・timeout・jq・tar・python3）・非 root でも root でもよい。呼び出し元は Makefile と ci.yml の `bench-regression`
 set -euo pipefail
 
@@ -30,8 +32,9 @@ mk() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$1"; chmod +x "$1"; }
   mk "${stub}/dpkg" 'echo "dpkg $1" >>"${SELFTEST_LOG}"'
   mk "${stub}/journalctl" 'echo "kiri-journal"'
   mk "${stub}/systemctl" 'echo "systemctl $*" >>"${SELFTEST_LOG}"; [ "$1" != --user ]'
-  mk "${stub}/systemd-run" 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
+  mk "${stub}/systemd-run" 'while [ "$1" != -- ]; do shift; done; shift; STUB_SCOPE=1 exec "$@"'
   mk "${stub}/cc" 'cat >/dev/null; while [ "$1" != -o ]; do shift; done; printf 12345 >"$2"'
+  mk "${stub}/stat" 'echo tmpfs'
   mk "${stub}/sudo" '[ "$1" = -n ] && shift; exec "$@"'
   # proc <pid> <ppid> <comm> <cgroup> <Pss（KiB）> <argv...>: 偽の /proc に 1 件足す
   mk "${stub}/proc" 'd="${MEMORY_VS_PROC_DIR}/$1"; mkdir -p "${d}"
@@ -67,7 +70,7 @@ esac'
   mk "${cli}/fandhe-container" 'root="$2"; shift 2; id="${!#}"
 case "$1" in
   create) case "$*" in *--rootfs-overlay*) k=overlay ;; *) k=copy; [ -e "$5/rootfs/exit42" ] || exit 1 ;; esac
-    echo "${k} create ${id}" >>"${SELFTEST_LOG}" ;;
+    mkdir -p "${root}/${id}"; echo "${k} create ${id}" >>"${SELFTEST_LOG}" ;;
   inspect) f="${SELFTEST_LOG}.${id}"
     if [ -e "${f}" ]; then printf "{\"id\":\"%s\",\"status\":\"stopped\",\"exitCode\":%s}\n" "${id}" "${STUB_CODE:-42}"
     else : >"${f}"; echo "{\"id\":\"${id}\",\"status\":\"running\",\"exitCode\":null}"; fi ;;
@@ -77,7 +80,10 @@ case "$1" in
     esac ;;
   kill) echo "kill $2 $3" >>"${SELFTEST_LOG}"; [ -n "${STUB_KILL_IGNORED:-}" ] || rm -r "${MEMORY_VS_PROC_DIR}"/[45]0"${2##*-}" ;;
   *) echo "$1 ${id}" >>"${SELFTEST_LOG}"
-    [ "${id}" != "${STUB_BUSY:-}" ] || [ "$(grep -c "^delete ${id}$" "${SELFTEST_LOG}")" -gt "${STUB_BUSY_TIMES}" ] ;;
+    [ -z "${STUB_TRACE:-}" ] || cp "${STUB_TRACE}" "${STARTUP_BREAKDOWN_TRACEFS}/instances/fandhe-startup/trace"
+    [ "${id}" != "${STUB_BUSY:-}" ] || [ "$(grep -c "^delete ${id}$" "${SELFTEST_LOG}")" -gt "${STUB_BUSY_TIMES}" ] || exit 1
+    [ -n "${STUB_SCOPE:-}" ] || exit 1 # 実物は委譲スコープの外の delete を拒む
+    rm -r "${root:?}/${id}" ;;
 esac'
   mk "${cli}/fandhe-container-supervisor" 'exit 1'
   mk "${cli}/examples/seed_rootfs_image" '[ -f "$2" ] && printf "sha256:%064d\n" 1'
@@ -193,6 +199,95 @@ grep -q 'code=cleanup_failed message=fandhe processes' "${dir}/err" || fail "mem
 grep -q 'code=cleanup_failed message=containers labelled .* /var/run/docker.sock' "${dir}/err" || fail "mem-left: docker leftovers are not reported"
 invoke mem-order "${script_dir}/memory_vs_docker_kiri.sh" "${tmp}/none" "${tmp}/mem-order/res"
 expect mem-order 3 "run startup_vs_docker_kiri.sh first"
+
+# breakdown <ケース> [<トレースから除く行の正規表現> [<足す行>]]: compare ok の結果の続きで測り、トレースは下で作ったものを返す
+# 段の長さは順に 1..11 ms（計 66 ms）。create に重なる fsync 2 件（計 1.5 ms）と fsync に一部重なる眠り、start の CLI に
+# 報告まで続く眠り（数えない）、delete に閉じないまま終わる眠りを置く。copy の 2 巡目は delete をやり直す。
+# 1 巡目は捨てる巡で、段の長さを 9 倍にする
+breakdown() {
+  mkdir -p "${tmp}/$1/fs/instances" "${tmp}/$1/res"
+  cp -a "${tmp}/ok/work" "${tmp}/$1/work"
+  cp "${tmp}/ok/res/result.json" "${tmp}/$1/res/"
+  python3 - "${tmp}/$1/work/bin/fandhe-container" >"${tmp}/$1/full" <<'PY'
+import sys
+cli, t, pid, out = sys.argv[1], 1000.0, 100, []
+def ev(at, p, text): out.append((at, f"  a b-{p} [000] ..... {at / 1000:.6f}: {text}"))
+def fork(at, parent):
+    global pid
+    pid += 1
+    ev(at, parent, f"sched_process_fork: comm=a b pid={parent} child_comm=a b child_pid={pid}")
+    return pid
+def ex(at, p, name): ev(at, p, f"sched_process_exec: filename={name} pid={p} old_pid={p}")
+def end(at, p): ev(at, p, f"sched_process_exit: comm=a b pid={p} prio=120 group_dead=true")
+def run(at, name):
+    p = fork(at, 100)
+    ex(at + .01, p, name)
+    return p
+sides = ["copy", "overlay", "copy_tmpfs", "overlay_tmpfs"]
+for number in range(3):
+    for side in sides:
+        k, m = 9 if number == 0 else 1, [t]
+        for i in range(1, 12): m.append(m[-1] + i * k)
+        for i in range(3 if side.startswith("copy") else 2): run(t + i * .1, "/usr/bin/" + ("cp" if i else "mkdir"))
+        create = run(m[1], cli)
+        thread = fork(m[1] + .02, create)
+        for p, a, b, call in (create, .1, 1.1, "fsync(fd: 3)"), (thread, .6, 1.6, "fdatasync(fd: 4)"), (create, 1.2, 1.9, "clock_nanosleep(x: 1)"):
+            ev(m[1] + a, p, "sys_" + call)
+            ev(m[1] + b, p, "sys_" + call.split("(")[0] + " -> 0x0")
+        start = run(m[2], cli)
+        sup = fork(m[2] + .1, start)
+        ex(m[3], sup, "/usr/bin/systemd-run")
+        ev(m[3] + .1, start, "sys_clock_nanosleep(x: 1)")
+        ex(m[4], sup, cli + "-supervisor")
+        mid = fork(m[5], sup)
+        ev(m[6], mid, "sys_unshare(unshare_flags: 0x1)")
+        ex(m[7], fork(m[6] + .1, mid), "/dev/fd/6")
+        ev(m[8] - .1, start, "sys_clock_nanosleep -> 0x0")
+        run(m[8], cli), run(m[8] + 1, cli)
+        delete = run(m[9], cli)
+        ev(m[9] + 1, delete, "sys_clock_nanosleep(x: 1)")
+        end(m[9] + 4, delete)
+        if (number, side) == (1, "copy"): run(m[9] + 5, "/usr/bin/sleep"), run(m[9] + 6, cli)
+        end(m[11], run(m[10], "/usr/bin/rm"))
+        t = m[11] + 1
+    sides = sides[1:] + sides[:1]
+print(f"# entries-in-buffer/entries-written: {len(out)}/{len(out)}   #P:4")
+print("\n".join(text for _, text in sorted(out)))
+PY
+  { grep -vE -- "${2:-^$}" "${tmp}/$1/full"; [ -z "${3:-}" ] || echo "$3"; } >"${tmp}/$1/trace"
+  STUB_TRACE="${tmp}/$1/trace" STARTUP_BREAKDOWN_TRACEFS="${tmp}/$1/fs" STARTUP_BREAKDOWN_CLEANUP="${CLEANUP:-10}" XDG_RUNTIME_DIR="${tmp}/$1" \
+    invoke "$1" "${script_dir}/startup_breakdown.sh" "${tmp}/$1/work" "${tmp}/$1/res"
+}
+no_breakdown() {
+  expect "$1" 1 "$2"
+  [ ! -e "${dir}/res/breakdown.json" ] && [ ! -e "${dir}/res/breakdown.md" ] || fail "$1: a result was written"
+}
+STUB_BUSY=breakdown-copy-2 STUB_BUSY_TIMES=1 breakdown stages
+expect stages 0 "| \`create\` | 2.0 (3%) | 2.0 (3%) | 2.0 (3%) | 2.0 (3%) |"
+# + 0: jq の版によらず 2.0 を 2 と書かせる
+same stages "$(jq -c '[.runs, .delete_retries, (.sides | length)], ([.sides[] | [.[] | .median_ms + 0]] | unique[])' "${dir}/res/breakdown.json")" \
+  "[2,1,4]
+[66,1,2,3,4,5,6,7,8,9,10,11]"
+same stages "$(jq -c '[.sides[] | [.total, .create, .report, .delete | .fsync_median_ms, .fsync_calls_median, .sleep_median_ms | . + 0]] | unique' \
+  "${dir}/res/breakdown.json")" "[[1.5,2,3.3,1.5,2,0.3,0,0,0,0,0,3]]"
+same stages "$(cat "${dir}/fs/instances/fandhe-startup/trace_clock") $(find "${dir}" -name 'fandhe-breakdown.*' | wc -l | tr -d ' ')" "mono 0"
+breakdown lost '^# entries' '# entries-in-buffer/entries-written: 10/11   #P:4'
+no_breakdown lost "events were lost: ('10', '11')"
+breakdown no-scope 'filename=/usr/bin/systemd-run '
+no_breakdown no-scope "0 candidates for systemd-run, want 1"
+breakdown extra '^$' '  x-100 [000] ..... 9.000000: sched_process_fork: comm=x pid=100 child_comm=x child_pid=9999'
+no_breakdown extra "1 commands after the last run"
+STUB_CODE=0 breakdown code
+no_breakdown code "measurement failed (see breakdown.log)"
+# 片付け: 残った記録は消えるまで delete をやり直す。期限までに消えなければ、状態ルートを残して場所を出す
+STUB_BUSY=breakdown-copy_tmpfs-1 STUB_BUSY_TIMES=4 breakdown stuck
+no_breakdown stuck "measurement failed (see breakdown.log)"
+same stuck "$(grep -c '^delete breakdown-copy_tmpfs-1$' "${dir}/calls") $(grep -c '^kill breakdown-copy_tmpfs-1 KILL$' "${dir}/calls")" "5 2"
+same stuck "$(find "${dir}" -name 'fandhe-breakdown.*' | wc -l | tr -d ' ')" 0
+CLEANUP=1 STUB_BUSY=breakdown-copy_tmpfs-1 STUB_BUSY_TIMES=999 breakdown kept
+no_breakdown kept "error: code=cleanup_failed message=containers may remain; their state is kept in ${dir}/work/state and ${dir}/fandhe-breakdown."
+expect kept 1 "error: breakdown-copy_tmpfs-1 remains in ${dir}/fandhe-breakdown."
+same kept "$(find "${dir}"/fandhe-breakdown.* -mindepth 1 -printf '%f\n')" breakdown-copy_tmpfs-1
 
 STUB_BUSY=startup-copy-1 STUB_BUSY_TIMES=1 compare busy
 expect busy 0 "attempt 1 of 3"

@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# scripts/bench/startup_vs_docker_kiri.sh と kiri_fixed.sh の自己テスト（#5985・REPAIR-12）。
+# scripts/bench/startup_vs_docker_kiri.sh・memory_vs_docker_kiri.sh・kiri_fixed.sh の自己テスト（#5985・REPAIR-12）。
 # 実の Docker・Kiri・systemd・cc・CLI を使わず、PATH のスタブで次を照合する。
 # - Kiri: 正常時の呼び出しの順・ハッシュの不一致で dpkg を呼ばない・起動しなければログを出して 1・版の不一致で 1
 # - 比較: 4 側の件数・巡の順・表。途中の失敗・終了コードの違い・片付け残しで表も値も出さずに 1
-# 前提: Linux（bash 5・timeout・jq・tar）・非 root でも root でもよい。呼び出し元は Makefile と ci.yml の `bench-regression`
+# - メモリ: 偽の /proc で 4 側の合計と内訳。個数の不足・集合の外のコンテナ・読めない PSS で表も値も出さずに 1
+# 前提: Linux（bash 5・timeout・jq・tar・python3）・非 root でも root でもよい。呼び出し元は Makefile と ci.yml の `bench-regression`
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib.sh
 source "${script_dir}/../lib.sh"
 [ "$#" -eq 0 ] || { echo "usage: startup_vs_docker_kiri_selftest.sh (no arguments)" >&2; exit 2; }
-for c in timeout jq; do command -v "${c}" >/dev/null 2>&1 || { err_code precondition "${c} is required"; exit 3; }; done
+for c in timeout jq python3; do command -v "${c}" >/dev/null 2>&1 || { err_code precondition "${c} is required"; exit 3; }; done
 
 failures=0
 tmp="$(mktemp -d)"
@@ -31,6 +32,12 @@ mk() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$1"; chmod +x "$1"; }
   mk "${stub}/systemctl" 'echo "systemctl $*" >>"${SELFTEST_LOG}"; [ "$1" != --user ]'
   mk "${stub}/systemd-run" 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
   mk "${stub}/cc" 'cat >/dev/null; while [ "$1" != -o ]; do shift; done; printf 12345 >"$2"'
+  mk "${stub}/sudo" '[ "$1" = -n ] && shift; exec "$@"'
+  # proc <pid> <ppid> <comm> <cgroup> <Pss（KiB）> <argv...>: 偽の /proc に 1 件足す
+  mk "${stub}/proc" 'd="${MEMORY_VS_PROC_DIR}/$1"; mkdir -p "${d}"
+echo "$1 ($3) S $2 0" >"${d}/stat"; echo "0::$4" >"${d}/cgroup"
+if [ "$5" = none ]; then : >"${d}/smaps_rollup"; else echo "Pss: $5 kB" >"${d}/smaps_rollup"; fi
+printf "%s\\0" "${@:6}" >"${d}/cmdline"'
   mk "${stub}/docker" 'kind=docker
 if [ "$1" = -H ]; then case "$2" in */kiri/*) kind=kiri ;; esac; shift 2; fi
 case "$1" in
@@ -41,7 +48,15 @@ case "$1" in
   import) echo "import ${kind}" >>"${SELFTEST_LOG}" ;;
   run) echo "${kind} ${*:2}" >>"${SELFTEST_LOG}"
     [ "$4" != "${STUB_FAIL:-}" ] || exit 125
+    if [ "$2" = -d ]; then
+      n="${4##*-}"
+      [ "$4" != "${STUB_MISSING:-}" ] || exit 0
+      if [ "${kind}" = kiri ]; then proc "30${n}" 1 exit42 "${STUB_KIRI_CGROUP:-/system.slice/kiri.service/c${n}}" 10 /exit42 wait
+      else proc "10${n}" 1 containerd-shim /x 100 shim; proc "20${n}" "10${n}" exit42 /x "${STUB_PSS:-10}" /exit42 wait; fi
+      exit 0
+    fi
     exit 42 ;;
+  rm) echo "${kind} rm ${*:3}" >>"${SELFTEST_LOG}"; rm -r "${MEMORY_VS_PROC_DIR}"/[123]0[0-9] ;;
   ps) [ "${kind}" != "${STUB_LEFT:-}" ] || echo 0123456789ab ;;
 esac'
   mk "${cli}/fandhe-container" 'shift 2; id="${!#}"
@@ -51,6 +66,10 @@ case "$1" in
   inspect) f="${SELFTEST_LOG}.${id}"
     if [ -e "${f}" ]; then printf "{\"id\":\"%s\",\"status\":\"stopped\",\"exitCode\":%s}\n" "${id}" "${STUB_CODE:-42}"
     else : >"${f}"; echo "{\"id\":\"${id}\",\"status\":\"running\",\"exitCode\":null}"; fi ;;
+  start) case "${id}" in memory-*) n="${id##*-}"
+      proc "40${n}" 1 fandhe-containe /u 50 /w/bin/fandhe-container-supervisor x; proc "50${n}" "40${n}" exit42 /u 10 /exit42 wait ;;
+    esac ;;
+  kill) echo "kill $2 $3" >>"${SELFTEST_LOG}"; rm -r "${MEMORY_VS_PROC_DIR}"/[45]0"${2##*-}" ;;
   *) echo "$1 ${id}" >>"${SELFTEST_LOG}" ;;
 esac'
   mk "${cli}/fandhe-container-supervisor" 'exit 1'
@@ -115,6 +134,42 @@ expect zero 0 "8 runs per column"
 same zero "$(jq -c '[.warmup, .runs, (.docker, .kiri, .fandhe_copy, .fandhe_overlay | .samples_ms | length)]' "${dir}/res/result.json")" "[0,8,8,8,8,8]"
 
 no_result() { [ ! -e "${dir}/res/result.json" ] && [ ! -e "${dir}/res/summary.md" ] || fail "$1: a result was written"; }
+
+# memory <ケース>: compare ok の <work-dir> の写しで測る。常駐は dockerd・containerd・kiri と、数えない 1 件
+memory() {
+  mkdir -p "${tmp}/$1"
+  cp -a "${tmp}/ok/work" "${tmp}/$1/work"
+  export MEMORY_VS_PROC_DIR="${tmp}/$1/proc"
+  "${stub}/proc" 1 0 systemd / 9999 init
+  "${stub}/proc" 2 1 dockerd /system.slice/docker.service 1000 dockerd
+  "${stub}/proc" 3 1 containerd /system.slice/containerd.service 500 containerd
+  "${stub}/proc" 4 1 kiri /system.slice/kiri.service 300 kiri
+  MEMORY_VS_COUNT=2 MEMORY_VS_TRIALS=2 MEMORY_VS_SETTLE=0 MEMORY_VS_LIMIT=1 \
+    invoke "$1" "${script_dir}/memory_vs_docker_kiri.sh" "${tmp}/$1/work" "${tmp}/$1/res"
+}
+no_memory() {
+  expect "$1" 1 "error: code=run_failed message=measurement failed"
+  grep -qF -- "$2" "${dir}/res/memory.log" || fail "$1: '$2' is not in the log: $(cat "${dir}/res/memory.log")"
+  [ ! -e "${dir}/res/memory.json" ] && [ ! -e "${dir}/res/memory.md" ] || fail "$1: a result was written"
+}
+memory mem-ok
+expect mem-ok 0 "## 2 idle containers: memory (PSS) of Docker, Kiri and fandhe"
+# 合計・ランタイム・コンテナ・プロセス数
+same mem-ok "$(jq -c '[.docker, .kiri, .fandhe_copy, .fandhe_overlay
+  | [.median_kib, .runtime_median_kib, .containers_median_kib, .processes_median, (.trials | length)]]' "${dir}/res/memory.json")" \
+  "[[1720,1700,20,6,2],[320,300,20,3,2],[120,100,20,4,2],[120,100,20,4,2]]"
+same mem-ok "$(grep -c '^delete memory-' "${dir}/calls") $(grep -c '^kill memory-.* KILL$' "${dir}/calls") $(grep -c ' rm memory-' "${dir}/calls")" "8 8 4"
+STUB_FAIL=memory-kiri-1-2 memory mem-fail
+no_memory mem-fail "kiri run failed"
+STUB_MISSING=memory-docker-2-1 memory mem-missing
+no_memory mem-missing "docker: 1 waiting, 1 counted, want 2"
+STUB_KIRI_CGROUP=/system.slice/other.service memory mem-outside
+no_memory mem-outside "kiri: 2 waiting, 0 counted, want 2"
+STUB_PSS=none memory mem-unreadable
+no_memory mem-unreadable "no Pss for live pid 20"
+invoke mem-order "${script_dir}/memory_vs_docker_kiri.sh" "${tmp}/none" "${tmp}/mem-order/res"
+expect mem-order 3 "run startup_vs_docker_kiri.sh first"
+
 STUB_FAIL=startup-kiri-3 compare engine-fail
 expect engine-fail 1 "kiri run startup-kiri-3 exited with 125, want 42"
 no_result engine-fail

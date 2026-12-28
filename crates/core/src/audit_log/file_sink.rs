@@ -237,10 +237,10 @@ mod pending {
 /// fork した子を指す OS 固有の保持物（Linux は fork 直後に開いた pidfd。開けなければ `None`。macOS は pidfd が
 /// 無いため空）。回収後に pid が再利用されても元の子を指し続ける用途で、`run_isolated_until` と [`pending`] が持つ。
 #[cfg(target_os = "linux")]
-type ChildHandle = Option<std::os::fd::OwnedFd>;
+pub(super) type ChildHandle = Option<std::os::fd::OwnedFd>;
 /// macOS には pidfd が無い。pid の再利用は fork の前の `child_signal_auto_reaps` 検査で閉じる（`run_isolated_until`）。
 #[cfg(target_os = "macos")]
-struct ChildHandle;
+pub(super) struct ChildHandle;
 
 /// fork 直後（回収前）に子の保持物を開く。
 #[cfg(target_os = "linux")]
@@ -275,9 +275,10 @@ fn kill_via_handle(_handle: &ChildHandle) -> bool {
 /// 子の終了か `deadline` まで待つ（REPAIR-5）。戻り値は `waitpid` の status で、期限なら `None`。
 /// `None` は「未回収の自分の子だと直前に確かめた」ことも表す（kill の前提）。失敗は `waitpid` のもの。
 ///
-/// 書き込みは 1 ms かからず終わるので、一定間隔の見直しでなく終了の知らせ（pidfd）で起きる（CORE-10・#6010）。
+/// 書き込みも中継の helper（[`super::ControlAuditRelay`]）の後始末も 1 ms かからず終わるので、一定間隔の見直しでなく
+/// 終了の知らせ（pidfd）で起きる（CORE-10・#6010）。
 #[cfg(target_os = "linux")]
-fn wait_child(
+pub(super) fn wait_child(
     pid: u32,
     handle: &ChildHandle,
     deadline: Instant,
@@ -290,7 +291,7 @@ fn wait_child(
 
 /// macOS には pidfd が無いので [`POLL_INTERVAL`] ごとに確かめる（戻り値は Linux 版と同じ）。
 #[cfg(target_os = "macos")]
-fn wait_child(
+pub(super) fn wait_child(
     pid: u32,
     _handle: &ChildHandle,
     deadline: Instant,

@@ -2,17 +2,14 @@
 //!
 //! `exec.rs` の `collect_worker_result`（worker の結果 1 行）・`netns_holder.rs` の `drain_stderr`
 //! （回収済み holder の stderr）・`start_client.rs` の `receive_report`（起動結果の 1 行）が使う。書き込み端の複製を持つ並行 spawn の子が残っても、読み取りが
-//! 期限で戻るようにする。`poll(2)` を `timeout = 0` で見て読める（データか HUP 系）ときだけ `read` するので
-//! `read` はブロックせず、`unsafe` を足さない（`sys::poll_revents_now`）。
+//! 期限で戻るようにする。`poll(2)` で期限まで待ち、読める（データか HUP 系）ときだけ `read` するので
+//! `read` はブロックせず、`unsafe` を足さない（`sys::poll_revents`）。届けばすぐ起き、一定間隔の見直しはしない（CORE-10）。
 
 use std::io::{self, Read};
 use std::os::fd::AsFd;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use crate::sys::{POLL_GONE_MASK, POLL_IN, POLL_RDHUP, poll_revents_now};
-
-/// 読めるまでの待ちの刻み。
-const POLL_STEP: Duration = Duration::from_millis(5);
+use crate::sys::{POLL_GONE_MASK, POLL_IN, POLL_RDHUP, poll_revents};
 
 /// 期限つき読み取りの中断理由。
 #[derive(Debug)]
@@ -44,13 +41,14 @@ pub(crate) fn read_capped_until(
     let mut buf = [0u8; 512];
     while (out.len() as u64) < max {
         let now = Instant::now();
-        match poll_revents_now(r.as_fd(), POLL_IN | POLL_RDHUP) {
-            Ok(rev) if rev & (POLL_IN | POLL_GONE_MASK) != 0 => {}
+        // 期限を過ぎていれば残りは 0 で、待たずに 1 回だけ見る。
+        let left = until.saturating_duration_since(now);
+        match poll_revents([r.as_fd()], POLL_IN | POLL_RDHUP, left) {
+            Ok([rev]) if rev & (POLL_IN | POLL_GONE_MASK) != 0 => {}
             Ok(_) => {
                 if now >= until {
                     return Err(ReadStop::TimedOut(out));
                 }
-                std::thread::sleep(POLL_STEP.min(until - now));
                 continue;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
@@ -99,7 +97,7 @@ pub(crate) fn read_capped_until(
 /// EOF 待ちに戻っても書き込み端が独立に閉じて呼び出しが戻り、各試験が経過時間の assert で失敗を報告できる
 /// （試験バイナリ全体の監視に頼らない。REPAIR-5）。
 #[cfg(test)]
-pub(crate) fn close_after<W: Send + 'static>(w: W, after: Duration) -> CloseAfter {
+pub(crate) fn close_after<W: Send + 'static>(w: W, after: std::time::Duration) -> CloseAfter {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let handle = std::thread::spawn(move || {
         let _ = rx.recv_timeout(after);
@@ -126,7 +124,7 @@ impl Drop for CloseAfter {
 }
 
 /// 試験用: `as_fd` の回数を数える読み手。[`read_capped_until`] は `poll` のたびに 1 回呼び、待つと必ず `poll` し直すので、
-/// 「待たずに戻った」ことを経過時間に頼らず照合できる（REPAIR-5・#4921）。
+/// 「待たずに戻った」「待つ間に一定間隔で起きない」ことを経過時間に頼らず照合できる（REPAIR-5・#4921）。
 #[cfg(test)]
 pub(crate) struct CountPolls<R>(pub(crate) R, pub(crate) std::cell::Cell<u32>);
 
@@ -149,6 +147,7 @@ impl<R: AsFd> AsFd for CountPolls<R> {
 mod tests {
     use super::*;
     use std::io::Write as _;
+    use std::time::Duration;
 
     const T: Duration = Duration::from_millis(200);
     /// 書き込み端を独立に閉じるまでの時間（期待する読み取りの期限より十分後）。
@@ -170,11 +169,29 @@ mod tests {
         assert!(el >= T && el < Duration::from_secs(2), "{el:?}");
     }
 
-    /// REPAIR-5: 何も書かれず writer が残る場合も期限で戻る。
+    /// CORE-10・REPAIR-5: 後から届く行を、待ちの `poll` 1 回で受け取る（5 ms ごとの見直しなら約 10 回見る）。
+    #[test]
+    fn core10_repair5_late_line_wakes_the_wait_at_once() {
+        let (r, mut w) = std::io::pipe().unwrap();
+        let writer = std::thread::spawn(move || {
+            // 読み手を先に待たせるための間。先に届いても `poll` は 1 回で、結果は変わらない。
+            std::thread::sleep(Duration::from_millis(50));
+            w.write_all(b"ok\n").unwrap();
+            w
+        });
+        let mut r = CountPolls(r, Default::default());
+        let got = read_capped_until(&mut r, 4096, Instant::now() + GUARD, true).unwrap();
+        drop(writer.join().unwrap());
+        assert_eq!(got, b"ok\n");
+        assert_eq!(r.1.get(), 1);
+    }
+
+    /// REPAIR-5・CORE-10: 何も書かれず writer が残る場合も期限で戻り、待つ間に一定間隔で起きない。
     #[test]
     fn repair5_4733_silent_writer_times_out_empty() {
-        let (mut r, w) = std::io::pipe().unwrap();
+        let (r, w) = std::io::pipe().unwrap();
         let _w = close_after(w, GUARD);
+        let mut r = CountPolls(r, Default::default());
         let t0 = Instant::now();
         let got = read_capped_until(&mut r, 4096, t0 + T, false);
         let el = t0.elapsed();
@@ -183,6 +200,8 @@ mod tests {
             "{got:?}"
         );
         assert!(el >= T && el < Duration::from_secs(2), "{el:?}");
+        // 期限までの待ちと、期限の後の 1 回だけ。
+        assert_eq!(r.1.get(), 2);
     }
 
     /// 改行まで書けば writer が残っていても即座に返り、改行より後ろは読み越して捨てる（契約）。

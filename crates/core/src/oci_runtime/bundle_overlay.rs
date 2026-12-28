@@ -132,7 +132,7 @@ mod imp {
         RootfsOverlayOwner, RootfsOverlayRecord, TraitError, overlay_plan,
     };
     use crate::oci_runtime::config::load_config;
-    use crate::oci_runtime::image_rootfs::{new_owner_token, remove_bundle_relative_tree_until};
+    use crate::oci_runtime::image_rootfs::{new_owner_token, remove_bundle_relative_trees_until};
     use crate::sys::{self, SysError};
 
     /// `.fandhe-overlay` の直下の印のファイル名（中身はトークン 1 行。0400）。
@@ -185,11 +185,9 @@ mod imp {
             (rec.upper(), owner.upper_identity()),
             (rec.work(), owner.work_identity()),
         ];
-        for (layer, id) in layers {
-            match remove_bundle_relative_tree_until(bundle, layer, id, privilege, deadline)? {
-                RecordedRootfsRemoval::Removed => removed = true,
-                RecordedRootfsRemoval::NotPresent => {}
-            }
+        match remove_bundle_relative_trees_until(bundle, &layers, privilege, deadline)? {
+            RecordedRootfsRemoval::Removed => removed = true,
+            RecordedRootfsRemoval::NotPresent => {}
         }
         match sys::remove_file_at(overlay.as_fd(), &c_name(OWNER_FILE)?) {
             Ok(()) => removed = true,

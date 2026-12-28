@@ -2385,6 +2385,7 @@ mod linux {
     /// 同じ bundle で作り直せること（`down` → `up` と同じ形）。
     ///
     /// - `flag`: `create` の rootfs の用意のしかた。`written`: プローブの `/vol` への書き込みが残る、bundle からの経路
+    /// - 共有（`--rootfs-overlay`）では upper・work を user namespace の子 1 つで消し、共有の lower に触れない（#6017）
     /// - 範囲の写像が無い環境では、実行ユーザーの所有の木で同じ手順を通す
     fn check_rootfs_recreate(
         c: &mut Cleanup,
@@ -2413,6 +2414,13 @@ mod linux {
                 "--bundle", bundle_s, id];
             expect_ok(&run(&create)?, &format!("{round} create {flag}"))?;
             c.up_ids = vec![id];
+            let cid = ContainerId::new(id).map_err(|e| format!("id: {e:?}"))?;
+            let record = get_record(&open_store(Path::new(&root))?, &cid)?;
+            let lower = record.rootfs_overlay().map(|o| o.lower().to_path_buf());
+            expect(
+                lower.is_some() == (flag == "--rootfs-overlay"),
+                "only --rootfs-overlay records a shared lower",
+            )?;
             expect_ok(&run(&["start", id])?, &format!("start ({id})"))?;
             wait_until(
                 STATE_TIMEOUT,
@@ -2434,6 +2442,13 @@ mod linux {
                     "bundle after {round} delete ({flag}): {left:?}; stderr={:?}",
                     out.stderr
                 ));
+            }
+            if let Some(lower) = lower {
+                expect(
+                    lower.join("probe").is_file()
+                        && list_prefixed(&lower.join("vol"), "")?.is_empty(),
+                    "delete must keep the shared lower as it was",
+                )?;
             }
         }
         Ok(())

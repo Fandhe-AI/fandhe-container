@@ -154,7 +154,7 @@ pub enum Command {
     /// named volume を中身ごと消す（`volume rm <名前>`。#5921・CRI-7・CLI-1。`volume` module。Linux の rootless のみ）。
     Volume,
     /// プロジェクト定義（TOML）のサービスを依存順に create → start する（`up --file <toml> --image-root <abs>`。
-    /// STACK-8・TASK-155・#4638。`up` module。Linux の rootless のみ。`ps`・プロジェクト単位の `logs` は未結線）。
+    /// rootfs は同じイメージのサービスで共有し、`--unpack` なら複製する〔#5999〕。STACK-8・TASK-155・#4638。`up` module。Linux の rootless のみ。`ps`・プロジェクト単位の `logs` は未結線）。
     Up,
     /// プロジェクト定義の全サービスを依存の逆順に止め、コンテナを削除する（`down --file <toml>`。STACK-8・SUP-9・#5901・
     /// #5908。`down` module。記録・ログ・rootfs も消え、戻せない。ネットワークは、使用中と external を残して削除する）。

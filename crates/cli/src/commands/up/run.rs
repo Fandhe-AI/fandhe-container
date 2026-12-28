@@ -681,6 +681,7 @@ pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write)
         global_args: child_globals(global),
         pasta_args: pasta_args(global),
         image_root: args.image_root.clone(),
+        unpack: args.unpack,
         state_root,
         store: store.clone(),
         prepared,

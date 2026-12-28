@@ -99,7 +99,8 @@ pub struct CreateArgvContext<'a> {
     pub bundle: &'a Path,
     /// `--image-root` に渡すイメージストアの root。絶対パス。
     pub image_root: &'a Path,
-    /// `true` なら `--unpack` を付け、イメージを bundle の `rootfs/` へ展開させる（`up` の本番は常に `true`）。
+    /// rootfs の作り方。`false`（`up` の既定）は `--rootfs-overlay`（同じイメージで下位層を共有）、`true` は `--unpack`
+    /// （サービスごとに bundle の `rootfs/` へ複製）を付ける。どちらも付けない形は作らない（OCI-2・#5999）。
     pub unpack: bool,
 }
 
@@ -226,9 +227,14 @@ pub fn create_argv(
     args.push(ctx.image_root.as_os_str().to_owned());
     args.push("--image".into());
     args.push(image.into());
-    if ctx.unpack {
-        args.push("--unpack".into());
-    }
+    args.push(
+        if ctx.unpack {
+            "--unpack"
+        } else {
+            "--rootfs-overlay"
+        }
+        .into(),
+    );
     if let Some(network) = network {
         args.extend(network.create_option_args());
     }
@@ -395,6 +401,7 @@ mod tests {
             &image_root.to_string_lossy(),
             "--image",
             "busybox:1.36",
+            "--rootfs-overlay",
             "--network",
             "backend",
             "--",
@@ -533,24 +540,24 @@ mod tests {
         assert_eq!(le.code(), "UNIMPLEMENTED");
     }
 
-    /// STACK-8・#4638: `unpack` で `--image` の直後に `--unpack` が出る。
+    /// STACK-8・OCI-2・#4638・#5999: `--image` の直後に、`unpack` なら `--unpack`、でなければ `--rootfs-overlay` だけが出る。
     #[test]
-    fn stack8_4638_unpack_flag_follows_image() {
+    fn stack8_oci2_5999_rootfs_flag_follows_image() {
         let id = id();
         let bundle = root().join("b");
         let image_root = root();
-        let ctx = CreateArgvContext {
-            id: &id,
-            project_dir: Path::new("proj"),
-            bundle: &bundle,
-            image_root: &image_root,
-            unpack: true,
-        };
-        let got = strs(&create_argv(&base(), None, &ctx).unwrap());
-        let at = got.iter().position(|a| a == "--image").unwrap();
-        assert_eq!(got[at + 1], "busybox:1.36");
-        assert_eq!(got[at + 2], "--unpack");
-        assert_eq!(got[at + 3], "--");
+        for (unpack, flag) in [(true, "--unpack"), (false, "--rootfs-overlay")] {
+            let ctx = CreateArgvContext {
+                id: &id,
+                project_dir: Path::new("proj"),
+                bundle: &bundle,
+                image_root: &image_root,
+                unpack,
+            };
+            let got = strs(&create_argv(&base(), None, &ctx).unwrap());
+            let at = got.iter().position(|a| a == "--image").unwrap();
+            assert_eq!(got[at + 1..at + 4], ["busybox:1.36", flag, "--"]);
+        }
     }
 
     /// STACK-8・#4638: command / entrypoint / working_dir は create の argv に出ず、拒否もされない。

@@ -21,6 +21,7 @@
 
 mod bind_mounts;
 mod bundle_overlay;
+pub use bundle_overlay::OVERLAY_DIR as BUNDLE_OVERLAY_DIR;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use bundle_overlay::remove_overlay_dirs_in;
 mod cgroup_requirement;

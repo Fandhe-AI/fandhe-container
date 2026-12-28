@@ -1,14 +1,14 @@
 //! `up`: プロジェクト定義（TOML）のサービスを依存順に create → start する（STACK-8・STACK-2・STACK-10・SEC-1・TASK-155）。
 //!
 //! # 役割と呼び出し元
-//! `commands::run` が `up --file <toml> --image-root <abs> [--project-name <n>] [--profile <p>]... [<service>...]` を
-//! 解析して [`run_up`] を呼ぶ。純ロジック（依存順の計画・待ち・`create` / `start` の argv の組み立て・プロジェクト名と
+//! `commands::run` が `up --file <toml> --image-root <abs> [--project-name <n>] [--profile <p>]... [--unpack]
+//! [<service>...]` を解析して [`run_up`] を呼ぶ。純ロジック（依存順の計画・待ち・`create` / `start` の argv の組み立て・プロジェクト名と
 //! コンテナ ID の規則・依存閉包）は stack crate（`fandhe_container_stack::cli::up`）にあり、本 module は stack が注入点
 //! として定義した 4 つのポートの本番アダプタを cli 側に置く（`stack -> core` の辺を張らない）。
 //!
 //! | ポート | 本番アダプタ |
 //! | ------ | ------------ |
-//! | `ServiceLauncher` | [`launcher`]: bundle を用意して CLI 自身の `create --unpack` → `start` を子プロセスで期限つきに呼ぶ |
+//! | `ServiceLauncher` | [`launcher`]: bundle を用意して CLI 自身の `create`（rootfs は共有。`--unpack` なら複製）→ `start` を子プロセスで期限つきに呼ぶ |
 //! | `DependencyObserver` / `HealthSource` | [`observe`]: 今回の `up` が作ったものに限り、状態ストアの記録を読む |
 //! | `NetworkProvisioner` | [`provision`]: `network ls` / `network create` と同じ経路で定義の存在確認と作成 |
 //!

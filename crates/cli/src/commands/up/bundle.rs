@@ -3,8 +3,8 @@
 //! # 役割と呼び出し元
 //! CLI の `create` は `--bundle` が必須で、`<bundle>/config.json` を core が検証する。TOML には `image` しか無いため、
 //! launcher（`launcher::ProductionServiceLauncher`）が `<状態ルート>/.stack/bundles/<コンテナ ID>/` に
-//! `config.json` を組んで置き、`create --unpack` にイメージの rootfs を `rootfs/` へ展開させる（前例は CRI の
-//! `<状態ルート>/.cri/bundles`）。`env_files` の内容の複製（`env/<n>.env`）もここに置く。
+//! `config.json` を組んで置き、`create` に rootfs を用意させる（既定は共有の層、`up --unpack` なら `rootfs/` への複製。
+//! 前例は CRI の `<状態ルート>/.cri/bundles`）。`env_files` の内容の複製（`env/<n>.env`）もここに置く。
 //!
 //! # 安全性
 //! - ディレクトリ操作は oci の `ExtractRoot`（fd 起点・`RESOLVE_NO_SYMLINKS`）だけで行う。パスで開き直さず、symlink を辿らない。
@@ -14,7 +14,7 @@
 //!   だけで、network は書かない（ネットワークは `--network` で決まる）。
 //! - 既存の扱い: 残った `rootfs/` は見ず、消しもしない。記録の無い公開済みの木は、続く `create --unpack` の中で core が
 //!   孤児と確かめたときだけ回収し、確かめられなければ `ALREADY_EXISTS` で断る（条件は `docs/design/image-rootfs-lifetime.md`
-//!   の決定 A）。ただし別の ID の記録が指す bundle は、`up` が副作用の前に断る（[`check_not_shared`]）。
+//!   の決定 A）。共有の `create` は回収せず、`rootfs/` か層が残っていれば `ALREADY_EXISTS` で断る。ただし別の ID の記録が指す bundle は、`up` が副作用の前に断る（[`check_not_shared`]）。
 //!   `config.json` と `env/` は作り直す（`delete` は bundle ディレクトリを消さないため、前回の後は `config.json` が残っている）。
 //! - `env/`（資格情報を含みうる）の寿命は `create` の終わりまで。[`EnvDirGuard`] が消し、`up` が SIGKILL されて残った分は
 //!   `delete`（[`remove_env_after_delete`]）か `down`（[`EnvDirGuard::remove`]）が消す。
@@ -25,7 +25,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use fandhe_container_core::oci_runtime::{
-    BundleWriteLock, lock_bundle_for_write, parse_config_bytes,
+    BUNDLE_OVERLAY_DIR, BundleWriteLock, lock_bundle_for_write, parse_config_bytes,
 };
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{ErrorCode, ListStateRequest, MAX_PAGE_SIZE, StateStore};
@@ -269,10 +269,16 @@ fn open_bundle(state_root: &Path, id: &str) -> Result<Option<ExtractRoot>, CliEr
     Ok(Some(dir))
 }
 
-/// `<state_root>/.stack/bundles/<id>/rootfs` が残っているか（何も作らず、symlink を辿らず読むだけ）。
+/// `<state_root>/.stack/bundles/<id>` に `rootfs/` か、共有の rootfs の層（[`BUNDLE_OVERLAY_DIR`]）が残っているか
+/// （何も作らず、symlink を辿らず読むだけ）。どちらが残っても、次の共有の `create` は `ALREADY_EXISTS` で断る（#5999）。
 pub(in crate::commands) fn rootfs_residue(state_root: &Path, id: &str) -> Result<bool, CliError> {
     match open_bundle(state_root, id)? {
-        Some(dir) => dir.child_dir_exists("rootfs").map_err(|e| oci_failure(&e)),
+        Some(dir) => Ok(dir
+            .child_dir_exists("rootfs")
+            .map_err(|e| oci_failure(&e))?
+            || dir
+                .child_dir_exists(BUNDLE_OVERLAY_DIR)
+                .map_err(|e| oci_failure(&e))?),
         None => Ok(false),
     }
 }
@@ -284,9 +290,9 @@ pub(in crate::commands) fn rootfs_residue(state_root: &Path, id: &str) -> Result
 ///
 /// - 前提: [`ProjectLock`] の保持中で、`services` の ID の記録が無いと確かめた後に呼ぶ。1 回目は副作用の前に全サービス
 ///   を、2 回目は [`lock_bundle`] の保持中・書き込みの前にそのサービスだけを見る（間にできた記録を見つける）
-/// - 確かめられないとき（一覧の失敗・ページ数の上限・相手の bundle を stat できない）: `rootfs/` が残る bundle は同じ
-///   コードで断る。core も `rootfs/` を回収せず `create` は必ず失敗するので、断って困る構成は無い
-/// - `rootfs/` が無ければ、確かめられなくても通す。無関係な記録 1 件のために、初めての `up` まで止めないため
+/// - 確かめられないとき（一覧の失敗・ページ数の上限・相手の bundle を stat できない）: `rootfs/` か共有の層が残る bundle は同じ
+///   コードで断る。core もどちらも回収せず `create` は必ず失敗するので、断って困る構成は無い
+/// - どちらも無ければ、確かめられなくても通す。無関係な記録 1 件のために、初めての `up` まで止めないため
 pub(super) fn check_not_shared(
     store: &dyn StateStore,
     state_root: &Path,
@@ -578,7 +584,7 @@ pub(super) fn write_bundle(state_root: &Path, p: &Prepared) -> Result<BundlePath
     let id = p.id.as_str();
     let dir = ensure_bundle_dir(state_root, id)?;
 
-    // 残った `rootfs/` には触れない。消してよい木かは、続く `create --unpack` の中で core が確かめる（OCI-7）。
+    // 残った `rootfs/`・共有の層には触れない。消してよい木かは、続く `create` の中で core が決める（OCI-7）。
     dir.unlink_child_file("config.json")
         .map_err(|e| oci_failure(&e))?;
     dir.remove_child_tree(ENV_DIR)
@@ -661,8 +667,13 @@ mod tests {
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         assert!(!rootfs_residue(&base, "p.s").expect("none"));
         assert!(!base.join(".stack").exists());
-        std::fs::create_dir_all(base.join(".stack/bundles/p.s/rootfs")).expect("rootfs");
-        assert!(rootfs_residue(&base, "p.s").expect("some"));
+        for left in ["rootfs", ".fandhe-overlay"] {
+            let left = base.join(".stack/bundles/p.s").join(left);
+            std::fs::create_dir_all(&left).expect("residue");
+            assert!(rootfs_residue(&base, "p.s").expect("some"), "{left:?}");
+            std::fs::remove_dir(&left).expect("remove");
+            assert!(!rootfs_residue(&base, "p.s").expect("gone"), "{left:?}");
+        }
         assert!(!rootfs_residue(&base, "p.t").expect("other"));
         let _ = std::fs::remove_dir_all(&base);
     }

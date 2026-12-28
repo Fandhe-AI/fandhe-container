@@ -107,6 +107,7 @@ fn stack8_toml_to_create_and_start_argv_is_exact() {
         &root().to_string_lossy(),
         "--image",
         "example/web:1",
+        "--rootfs-overlay",
         "--",
         "shop.web",
     ]
@@ -210,7 +211,7 @@ impl ServiceLauncher for Recorder {
             project_dir: Path::new("proj"),
             bundle: &bundle,
             image_root: &image_root,
-            unpack: true,
+            unpack: false,
         };
         if self.fail_on == Some(request.service()) {
             return Err(LaunchError::new("INTERNAL", "boom")
@@ -302,7 +303,7 @@ fn stack8_4638_up_creates_and_starts_in_dependency_order() {
             .position(|a| a == "--network")
             .expect("network");
         assert_eq!(create[at + 1], "backend");
-        assert!(create.iter().any(|a| a == "--unpack"));
+        assert!(create.iter().any(|a| a == "--rootfs-overlay"));
     }
 }
 

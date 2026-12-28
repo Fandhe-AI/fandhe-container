@@ -551,6 +551,15 @@ fn cli1_4638_usage_errors_exit_2() {
         vec!["up", "--file", "a", "--file", "b", "--image-root", "/abs"],
         vec!["up", "--file", "a", "--image-root", "rel"],
         vec!["up", "--file", "a", "--image-root", "/abs", "--bogus"],
+        vec![
+            "up",
+            "--file",
+            "a",
+            "--image-root",
+            "/abs",
+            "--unpack",
+            "--unpack",
+        ],
     ] {
         let out = output_bounded(Command::new(bin).args(&argv));
         assert_eq!(out.status.code(), Some(2), "{argv:?}");
@@ -735,7 +744,7 @@ fn sup9_stack8_5899_stop_fields_reach_the_state_record() {
     let toml = d.write_toml(&format!(
         "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\nstop_signal = \"SIGINT\"\nstop_timeout = 90\n"
     ));
-    let (_, _, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    let (_, _, stderr) = d.up(&toml, &["--project-name", "shop", "--unpack"]);
     assert!(!stderr.contains("create subprocess"), "{stderr}");
     let root = StateRoot::from_override(d.state.clone()).expect("root");
     let store = FileStateStore::open(root).expect("store");
@@ -860,7 +869,7 @@ fn stack8_sec1_4787_real_create_receives_env_and_env_dir_is_gone() {
     let toml = d.write_toml(&format!(
         "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\nenv_files = [\"app.env\"]\n[services.web.env]\nMODE = \"inline\"\n"
     ));
-    let (_, _, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    let (_, _, stderr) = d.up(&toml, &["--project-name", "shop", "--unpack"]);
     assert!(!stderr.contains("create subprocess"), "{stderr}");
     assert!(!stderr.contains("up_env_removal_failed"), "{stderr}");
 
@@ -891,7 +900,7 @@ fn stack8_oci7_5908_up_down_up_needs_no_delete() {
     ));
     let bundle = d.state.join(".stack/bundles/shop.web");
     let up = || {
-        let (code, _, stderr) = d.up(&toml, &["--project-name", "shop"]);
+        let (code, _, stderr) = d.up(&toml, &["--project-name", "shop", "--unpack"]);
         assert!(!stderr.contains("create subprocess"), "{stderr}");
         assert_eq!(
             std::fs::read(bundle.join("rootfs/etc/os")).expect("rootfs"),
@@ -933,7 +942,7 @@ fn stack8_oci7_err2_5908_down_fails_while_the_image_root_is_missing() {
     let toml = d.write_toml(&format!(
         "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\n"
     ));
-    d.up(&toml, &["--project-name", "shop"]);
+    d.up(&toml, &["--project-name", "shop", "--unpack"]);
     let rootfs = d.state.join(".stack/bundles/shop.web/rootfs");
     let moved = d.base.join("moved");
     std::fs::rename(&d.images, &moved).expect("move images");
@@ -1042,8 +1051,8 @@ fn stack8_sec1_5949_down_keeps_env_of_a_bundle_used_by_another_container() {
     }
 }
 
-/// STACK-8・OCI-7・ERR-2・#5908・#5911: 子の `delete` が 0 で終わっても bundle の `rootfs/` が残っていれば、`down` は
-/// `removed` と言わず `FAILED_PRECONDITION`（5）で終わる。記録が消えた 2 回目も同じで、手で消せば成功する。
+/// STACK-8・OCI-7・ERR-2・#5908・#5911・#5999: 子の `delete` が 0 で終わっても bundle の `rootfs/`（共有なら
+/// `.fandhe-overlay`）が残っていれば、`down` は `removed` と言わず `FAILED_PRECONDITION`（5）で終わる。記録が消えた 2 回目も同じで、手で消せば成功する。
 ///
 /// 記録はイメージの展開の印を持たないので、本物の `delete` は rootfs に触れずに成功する（実行者の権限に依らない）。
 #[cfg(target_os = "linux")]
@@ -1075,6 +1084,11 @@ fn stack8_oci7_5911_down_fails_while_a_rootfs_remains() {
         assert!(!d.state.join("shop.web").exists(), "{round}");
     }
     std::fs::remove_dir(&rootfs).expect("remove rootfs");
+    let layers = d.state.join(".stack/bundles/shop.web/.fandhe-overlay");
+    std::fs::create_dir(&layers).expect("layers");
+    let (code, stdout, stderr) = d.down(&toml);
+    assert_eq!((code, stdout.as_str()), (Some(5), ""), "{stderr}");
+    std::fs::remove_dir(&layers).expect("remove layers");
     let (code, stdout, stderr) = d.down(&toml);
     assert_eq!(
         (code, stdout.as_str()),
@@ -1086,14 +1100,55 @@ fn stack8_oci7_5911_down_fails_while_a_rootfs_remains() {
     );
 }
 
-/// 本物の `up` を 1 回行い、(終了コード, stderr の最後の行) を返す。`create` の子は成功していること。
+/// 本物の `up --unpack` を 1 回行い、(終了コード, stderr の最後の行) を返す。`create` の子は成功していること
+/// （共有の `create` は、user namespace に入れないホストでは断られるので使わない）。
 ///
 /// イメージに `command` の実体が無く、`start` の失敗の仕方は環境で変わるので、呼び出し側は 2 回の結果の一致だけを見る。
 #[cfg(target_os = "linux")]
 fn up_shop(d: &Dirs, toml: &Path) -> (i32, Option<String>) {
-    let (code, _, stderr) = d.up(toml, &["--project-name", "shop"]);
+    let (code, _, stderr) = d.up(toml, &["--project-name", "shop", "--unpack"]);
     assert!(!stderr.contains("create subprocess"), "{stderr}");
     (code, stderr.lines().last().map(str::to_owned))
+}
+
+/// STACK-8・OCI-2・OCI-7・ERR-1・#5999: 既定の `up` は rootfs を共有し（bundle の `rootfs/` は空で、層は `.fandhe-overlay`）、
+/// `down` の後にもう一度通る。`start` が失敗したら `--unpack` を案内する。`up --unpack` は複製し、案内しない。
+///
+/// user namespace に入れないホストでは、共有の `create` が残骸を残さずに断る。どちらになるかは実行環境で決まる。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack8_oci2_oci7_5999_up_shares_the_rootfs_unless_unpack() {
+    let d = Dirs::new("up-shared");
+    let image = seed(&d);
+    let toml = d.write_toml(&format!(
+        "[services.web]\nimage = \"{image}\"\ncommand = [\"/no-such-command\"]\n"
+    ));
+    let bundle = d.state.join(".stack/bundles/shop.web");
+    let hint = "up with --unpack";
+    for round in 0..2 {
+        let (code, _, stderr) = d.up(&toml, &["--project-name", "shop"]);
+        if !stderr.contains("create subprocess") {
+            assert!(bundle.join(".fandhe-overlay/upper").is_dir(), "{stderr}");
+            let mut rootfs = std::fs::read_dir(bundle.join("rootfs")).expect("rootfs");
+            assert!(rootfs.next().is_none(), "{round}");
+            assert!(stderr.contains(hint), "{stderr}");
+            let (code, _, stderr) = d.down(&toml);
+            assert_eq!(code, Some(0), "{round}: {stderr}");
+        } else {
+            assert_eq!(code, 5, "{stderr}");
+            let refused = "cannot extract image layers in a user namespace";
+            assert!(stderr.contains(refused), "{stderr}");
+        }
+        for left in ["rootfs", ".fandhe-overlay"] {
+            assert!(!bundle.join(left).exists(), "{round}: {left}");
+        }
+    }
+
+    let (_, last) = up_shop(&d, &toml);
+    assert!(!last.expect("start fails").contains(hint));
+    assert!(!bundle.join(".fandhe-overlay").exists());
+    let body = std::fs::read(bundle.join("rootfs/etc/os")).expect("rootfs");
+    assert_eq!(body, b"upper");
 }
 
 /// STACK-8・OCI-7・#5911: 記録だけが消えて `rootfs/` が残った（rootfs を消し切る前に止まった `delete` と同じ形）後、
@@ -1142,7 +1197,7 @@ fn stack8_oci7_sec1_5911_up_keeps_a_rootfs_it_cannot_verify() {
     std::fs::write(rootfs.join("kept"), "user data").expect("kept");
     d.seal_stack_dir();
 
-    let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop"]);
+    let (code, stdout, stderr) = d.up(&toml, &["--project-name", "shop", "--unpack"]);
     assert_eq!((code, stdout.as_str()), (4, ""), "{stderr}");
     assert_eq!(
         stderr.lines().last(),
@@ -1220,7 +1275,7 @@ fn stack8_sec1_oci7_5915_up_keeps_a_bundle_used_by_another_container() {
 
     // 相手の bundle がもう無ければ別物とみなし、断らずに進む（`app` の create まで届く）。
     record(&d.base.join("gone"));
-    d.up(&toml, &["--project-name", "shop"]);
+    d.up(&toml, &["--project-name", "shop", "--unpack"]);
     assert!(d.state.join("shop.app").exists());
 }
 
@@ -1287,7 +1342,7 @@ fn stack8_sec1_oci7_5949_up_keeps_a_shared_bundle_without_rootfs() {
 
     // 通常ファイルの下の経路は、実行者の権限に依らず `NotFound` 以外で stat に失敗する。
     record(&toml.join("bundle"));
-    d.up(&toml, &["--project-name", "shop"]);
+    d.up(&toml, &["--project-name", "shop", "--unpack"]);
     assert!(d.state.join("shop.app").exists());
 }
 
@@ -1843,7 +1898,7 @@ fn stack8_cri7_4950_volumes_outlive_down() {
     let toml = d.write_toml(&both);
     let log = d.base.join("op.jsonl");
     let envs = [("FANDHE_CONTAINER_OP_LOG", log.to_str().expect("utf8"))];
-    let (_, _, stderr) = d.up_env(&toml, &["--project-name", "shop"], &envs);
+    let (_, _, stderr) = d.up_env(&toml, &["--project-name", "shop", "--unpack"], &envs);
     assert!(!stderr.contains("create subprocess"), "{stderr}");
     let root = std::fs::canonicalize(volume_root(&d)).expect("volume root");
     let config = || {

@@ -288,10 +288,10 @@ mod linux {
             self.note_volume_timeout(detached.map_err(|e| e.code()))
         }
 
-        /// 記録が無いのに bundle の `rootfs/` が残っていれば `FAILED_PRECONDITION`（消し切れていないのに成功と言わない）。
+        /// 記録が無いのに bundle の `rootfs/` か共有の rootfs の層が残っていれば `FAILED_PRECONDITION`（消し切れていないのに成功と言わない）。
         ///
         /// 子の `delete` は rootfs を消せなくても警告だけで 0 で終わる。中断された `create` の残りも同じ形。`down` は
-        /// 消さない。次の `up` の `create --unpack` が、孤児と確かめたときだけ回収する（OCI-7・#5911）。
+        /// 消さない。`rootfs/` は次の `up --unpack` の `create` が、孤児と確かめたときだけ回収する（OCI-7・#5911）。
         fn refuse_residue(&self, id: &ServiceContainerId) -> Result<(), ErrorCode> {
             let (root, id) = (self.state_root.clone(), id.as_str().to_owned());
             match bounded_io(PREPARE_TIMEOUT, move || rootfs_residue(&root, &id)) {

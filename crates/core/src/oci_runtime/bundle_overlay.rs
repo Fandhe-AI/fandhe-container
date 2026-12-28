@@ -15,8 +15,8 @@ use super::image_rootfs::{ImageRootfsPrivilege, RecordedRootfsRemoval};
 use super::launch::BundleLock;
 use crate::traits::{ErrorCode, RootfsOverlayOwner, RootfsOverlayRecord, TraitError};
 
-/// upper・work の親（`root.path` と重ねない予約名）。
-const OVERLAY_DIR: &str = ".fandhe-overlay";
+/// upper・work の親（`root.path` と重ねない予約名）。CLI は、消し切れなかった残りを見つけるのに使う。
+pub const OVERLAY_DIR: &str = ".fandhe-overlay";
 
 /// bundle 直下の名前 1 つの `root.path` と、lower から状態の記録を作る。
 ///

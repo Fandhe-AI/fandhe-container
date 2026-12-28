@@ -70,7 +70,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::exec::IdMapping;
+use crate::exec::{IdMapping, wait_exit_until};
 use crate::sanitize::{is_display_unsafe_char, push_sanitized_bounded};
 use crate::sys::{self, NsFlag, SysError};
 use crate::traits::types::ErrorCode;
@@ -957,25 +957,28 @@ fn run_helper(
         });
         rx
     });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(RootlessError::new(
+    // helper は 1 ms ほどで終わるので、一定間隔の見直しでなく終了の知らせ（pidfd）で起きる（#6006・CORE-10。
+    // `tests/rootless_helper_wait.rs`）。
+    // 未回収の子の pid なので、開いた pidfd は必ずこの helper を指す。開けなければ見直しへ退避する。
+    let pidfd = sys::pidfd_open(child.id()).ok();
+    let waited = wait_exit_until(
+        pidfd.as_ref().map(std::os::fd::AsFd::as_fd),
+        Instant::now() + timeout,
+        || child.try_wait(),
+    );
+    let status = match waited {
+        Ok(Some(status)) => status,
+        unfinished => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(match unfinished {
+                Err(e) => io_error(stage, "wait id map helper", &e),
+                Ok(_) => RootlessError::new(
                     ErrorCode::Timeout,
                     stage,
                     format!("id map helper for {} timed out", kind.map_file()),
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io_error(stage, "wait id map helper", &e));
-            }
+                ),
+            });
         }
     };
     if status.success() {

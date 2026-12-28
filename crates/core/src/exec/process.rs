@@ -5085,25 +5085,36 @@ impl ContainerChild {
         Ok(None)
     }
 
-    /// `deadline` まで回収を待つ。観測できれば `Some`、期限なら `None`。
-    ///
-    /// アイドル時に CPU を使わないよう、子の終了か期限まで pidfd で待つ（CORE-8・SUP-1）。待てるのは 1 回だけで、
-    /// 戻った後も回収できず期限も残っていれば（pidfd の異常）ポーリングへ退避し、空回りしない。
+    /// `deadline` まで回収を待つ。観測できれば `Some`、期限なら `None`（待ち方は [`wait_exit_until`]）。
     fn poll_until(&self, deadline: Instant) -> Result<Option<Observed>, ExecError> {
-        let mut pidfd = self.pidfd();
-        loop {
-            if let Some(observed) = self.try_reap()? {
-                return Ok(Some(observed));
-            }
-            // シグナル割り込み（EINTR）でも期限は必ず確認する（連続 EINTR で SIGKILL 未到達を防ぐ）。
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(None);
-            }
-            match pidfd.take().map(|fd| wait_readable(fd, deadline)) {
-                Some(Ok(_)) => {}
-                Some(Err(_)) | None => std::thread::sleep(WAIT_POLL_INTERVAL.min(deadline - now)),
-            }
+        wait_exit_until(self.pidfd(), deadline, || self.try_reap())
+    }
+}
+
+/// `try_reap` が子の終了を観測する（`Some`）か `deadline` になる（`None`）まで待つ。期限後の kill と
+/// 回収は呼び出し側が行う（REPAIR-5）。
+///
+/// 子の終了ですぐ起き、アイドル時に CPU を使わないよう、`pidfd`（未回収の間に開いたもの）で待つ（CORE-8・SUP-1）。
+/// 待てるのは 1 回だけで、戻った後も回収できず期限も残っていれば（pidfd の異常）ポーリングへ退避し、空回りしない。
+/// pidfd を開けなかった環境（`None`）も同じポーリングになる。コンテナの子（[`ContainerChild`]）と
+/// `newuidmap` / `newgidmap`（`crate::rootless`。#6006）が共用する。
+pub(crate) fn wait_exit_until<T, E>(
+    mut pidfd: Option<BorrowedFd<'_>>,
+    deadline: Instant,
+    mut try_reap: impl FnMut() -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
+    loop {
+        if let Some(observed) = try_reap()? {
+            return Ok(Some(observed));
+        }
+        // シグナル割り込み（EINTR）でも期限は必ず確認する（連続 EINTR で SIGKILL 未到達を防ぐ）。
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        match pidfd.take().map(|fd| wait_readable(fd, deadline)) {
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => std::thread::sleep(WAIT_POLL_INTERVAL.min(deadline - now)),
         }
     }
 }

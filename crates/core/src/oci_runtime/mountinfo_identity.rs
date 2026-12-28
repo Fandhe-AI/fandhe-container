@@ -37,13 +37,19 @@ pub(crate) enum MountinfoReadError {
     TooLarge,
 }
 
+/// `r` を終わりまで読む。`capacity` バイトの器を先に取り、小さい procfs のファイルでの `read` の回数を減らす
+/// （CORE-10）。`capacity` は上限ではない（超えた分は器を伸ばして読む）。量の制限は呼び出し側が `take` で行う。
+fn read_text_presized(mut r: impl std::io::Read, capacity: usize) -> std::io::Result<String> {
+    let mut text = String::with_capacity(capacity);
+    r.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// `path`（`/proc/thread-self/mountinfo` 等）を [`MOUNTINFO_MAX_BYTES`] までだけ読む。超過は `TooLarge`（fail-closed）。
 pub(crate) fn read_mountinfo_bounded(path: &str) -> Result<String, MountinfoReadError> {
     let file = std::fs::File::open(path).map_err(|_| MountinfoReadError::Unreadable)?;
-    let mut text = String::new();
     // 上限 + 1 バイトまで読み、超えたら拒否する（確保量は上限で頭打ち）。
-    file.take(MOUNTINFO_MAX_BYTES + 1)
-        .read_to_string(&mut text)
+    let text = read_text_presized(file.take(MOUNTINFO_MAX_BYTES + 1), 8 * 1024)
         .map_err(|_| MountinfoReadError::Unreadable)?;
     if u64::try_from(text.len()).map_or(true, |n| n > MOUNTINFO_MAX_BYTES) {
         return Err(MountinfoReadError::TooLarge);
@@ -96,11 +102,9 @@ pub(crate) fn parse_fdinfo_mnt_id(fdinfo: &str) -> Result<u64, FdinfoMountIdErro
 /// `r` を [`FDINFO_MAX_BYTES`] までだけ読む。超過は `TooLarge`（fail-closed）。
 #[cfg(target_os = "linux")]
 fn read_fdinfo_bounded(r: impl std::io::Read) -> Result<String, FdinfoMountIdError> {
-    let mut text = String::new();
     // 上限 + 1 バイトまで読み、超えたら拒否する（確保量は上限で頭打ち）。
-    r.take(FDINFO_MAX_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(FdinfoMountIdError::Read)?;
+    let text =
+        read_text_presized(r.take(FDINFO_MAX_BYTES + 1), 512).map_err(FdinfoMountIdError::Read)?;
     if u64::try_from(text.len()).map_or(true, |n| n > FDINFO_MAX_BYTES) {
         return Err(FdinfoMountIdError::TooLarge);
     }
@@ -602,6 +606,29 @@ mod tests {
             read_mountinfo_bounded(dir.join("none").to_str().expect("utf8")),
             Err(MountinfoReadError::Unreadable)
         );
+    }
+
+    /// CORE-10: 器に収まる内容は、本文と終わりの確かめの 2 回の `read` で読み切る。器を超える内容も欠けない。
+    #[test]
+    fn core10_read_text_presized_needs_two_reads() {
+        for (len, capacity, max_reads) in [(60, 512, 2), (4_000, 8_192, 2), (20_000, 512, 64)] {
+            let text = "a".repeat(len);
+            let mut reads = 0;
+            let source = CountingReader(text.as_bytes(), &mut reads);
+            assert_eq!(read_text_presized(source, capacity).unwrap(), text);
+            assert!(reads <= max_reads, "{len} bytes took {reads} reads");
+        }
+        assert!(read_text_presized(&b"\xff"[..], 8).is_err());
+    }
+
+    /// 渡された器を埋められるだけ埋め、`read` の回数を数える。
+    struct CountingReader<'a>(&'a [u8], &'a mut u32);
+
+    impl std::io::Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            *self.1 += 1;
+            self.0.read(buf)
+        }
     }
 
     /// REPAIR-5: `path_mount_id` は FIFO を開かず（ブロックせず）`None` を返す。通常ファイルは特定できる。

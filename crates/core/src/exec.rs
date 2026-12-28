@@ -1505,7 +1505,7 @@ impl ThreadCountSource {
         use std::io::{Seek as _, SeekFrom};
         match self {
             ThreadCountSource::ProcSelf => {
-                let status = std::fs::read_to_string("/proc/self/status").ok()?;
+                let status = sys::read_self_status().ok()?;
                 status_threads(&status)
             }
             ThreadCountSource::PreOpened(file) => {
@@ -1679,7 +1679,7 @@ impl MountIsolation {
             // /proc を読む前に拒否する（PID 1 でないことは getpid だけで確定する）。
             return Err(violation(ViolationReason::EstablishNotPid1));
         }
-        let status = std::fs::read_to_string("/proc/self/status")
+        let status = sys::read_self_status()
             .map_err(|_| fail("cannot read /proc/self/status to verify the PID namespace"))?;
         let pid_ns_identity = PidNsIdentity::of_current_thread()
             .map_err(|_| fail("cannot read or parse /proc/thread-self/ns/pid"))?;
@@ -1734,7 +1734,7 @@ impl MountIsolation {
         }
         // getpid に加え、procfs 側の NSpid 末尾も 1 であることを確かめる（procfs を再マウント
         // した後も NSpid の末尾は最も内側の namespace の PID）。
-        let status = std::fs::read_to_string("/proc/self/status")
+        let status = sys::read_self_status()
             .map_err(|_| fail("cannot read /proc/self/status to verify the PID"))?;
         if nspid_innermost(&status) != Some(1) {
             return Err(ExecError::from_violation_at(

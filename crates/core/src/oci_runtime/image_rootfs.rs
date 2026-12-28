@@ -90,8 +90,9 @@ const CLEANUP_MAX_DEPTH: usize = 256;
 ///
 /// 呼び出し元: create は [`crate::oci_runtime::ContainerImage::with_rootfs_privilege`]（記録の
 /// `imageRootfs.ownership` にも反映）、delete は [`crate::oci_runtime::DeleteOptions`]、展開途中の回収は
-/// [`ReapOptions`] で渡す。既定は `HostEffectiveIds`。CLI の delete は、overlay の記録のときだけ
-/// `SubordinateIds` を渡す（#5999）。ほかの CLI / CRI / supervisor の配線は #2315・#2243 の範囲で未実装（REPAIR-3）。
+/// [`ReapOptions`] で渡す。既定は `HostEffectiveIds`。CLI の delete は、overlay の記録と
+/// 起動した複製の記録のときだけ `SubordinateIds` を渡す（#5999・#6005）。ほかの CLI / CRI / supervisor の配線は
+/// #2315・#2243 の範囲で未実装（REPAIR-3）。
 /// Linux 以外は `HostEffectiveIds` だけ（作成自体が `Unimplemented`）。
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -115,7 +116,7 @@ impl ImageRootfsPrivilege {
     }
 }
 
-/// 既定の権限（ホストの実効 ID）。記録がホスト所有なら、呼び出し元の権限に依らずこれで消す。
+/// 既定の権限（ホストの実効 ID）。
 pub(super) static HOST_PRIVILEGE: ImageRootfsPrivilege = ImageRootfsPrivilege::HostEffectiveIds;
 
 /// [`reap_stale_unpacks_with`] の設定（将来の拡張に備え非網羅）。
@@ -711,7 +712,8 @@ pub(super) fn remove_recorded_rootfs(
 ///
 /// 記録の `ownership` が `SubordinateIds`（subuid 所有の inode を含む）なのに `privilege` が
 /// `HostEffectiveIds` のときは、ホストの ID では消せないので木に触れず `FailedPrecondition` で拒否する
-/// （部分削除で印だけ消える順序依存を避ける）。ホスト所有の記録は、権限に依らずホストの ID で消す。
+/// （部分削除で印だけ消える順序依存を避ける）。ホスト所有の記録は `privilege` のとおりに消す（起動したコンテナは
+/// subuid 所有の物を足しうる。#6005）。
 #[cfg(all(test, target_os = "linux"))]
 pub(super) fn remove_recorded_rootfs_with(
     bundle: &Path,
@@ -827,8 +829,7 @@ mod imp {
         remove_failed,
     };
     use super::{
-        HOST_PRIVILEGE, ImageRootfsPrivilege, USERNS_FINALIZE_BUDGET, USERNS_REMOVE_BUDGET,
-        UsernsChildCode,
+        ImageRootfsPrivilege, USERNS_FINALIZE_BUDGET, USERNS_REMOVE_BUDGET, UsernsChildCode,
     };
     use crate::exec::{
         ChildExit, IsolationConfig, Namespace, NamespaceSet, isolate_rootless_subordinate,
@@ -2644,19 +2645,15 @@ mod imp {
         deadline: Option<Instant>,
     ) -> Result<RecordedRootfsRemoval, TraitError> {
         // 記録が subuid 所有を示すのに権限が無ければ、ホストの ID では消せないので木に触れず拒否する。
-        // ホスト所有の記録は、権限に依らずホストの ID で消す（不要な userns を作らない）。
-        let effective = match (rec.ownership(), privilege) {
-            (ImageRootfsOwnership::SubordinateIds, ImageRootfsPrivilege::SubordinateIds(_)) => {
-                privilege
-            }
-            (ImageRootfsOwnership::SubordinateIds, _) => {
-                return Err(TraitError::new(
-                    ErrorCode::FailedPrecondition,
-                    "rootfs is owned by subordinate ids; a subordinate id privilege is required",
-                ));
-            }
-            _ => &HOST_PRIVILEGE,
-        };
+        // 記録は作成時の所有者で、起動したコンテナは subuid 所有の物を足しうる。ホスト所有の記録も渡された権限で消す。
+        if rec.ownership() == ImageRootfsOwnership::SubordinateIds
+            && !matches!(privilege, ImageRootfsPrivilege::SubordinateIds(_))
+        {
+            return Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "rootfs is owned by subordinate ids; a subordinate id privilege is required",
+            ));
+        }
         // FIFO 等への差し替えでも open でブロックしない（`O_DIRECTORY`）。差し替えは拒否として扱う。
         let mut cur = match open_bundle(bundle) {
             Ok(fd) => fd,
@@ -2671,7 +2668,7 @@ mod imp {
             let name = cstr(part)?;
             if parts.peek().is_none() {
                 return remove_tree_priv_until(
-                    effective,
+                    privilege,
                     cur.as_fd(),
                     &name,
                     rec.identity(),
@@ -2884,7 +2881,11 @@ mod imp {
         #[test]
         fn route_foreign_host_effective_ids_stays_on_host() {
             assert!(matches!(
-                finalize_route(Some(100_000), 1000, &HOST_PRIVILEGE),
+                finalize_route(
+                    Some(100_000),
+                    1000,
+                    &crate::oci_runtime::image_rootfs::HOST_PRIVILEGE
+                ),
                 FinalizeRoute::Host { foreign: true }
             ));
         }

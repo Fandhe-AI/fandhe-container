@@ -51,8 +51,9 @@ pub(super) const UNPACK_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// 記録する（REPAIR-4・OCI-1）。
 ///
 /// 所有者と特殊ビット（SEC-5）: 展開の選択肢は既定の `ExtractOptions::new()`（所有者は `Keep`、特殊ビットは `Strip`）で、
-/// cri の本番の既定と同じ。木は実行ユーザー（実効 uid）所有になるため、core の後始末・回収の権限は既定の
-/// `ImageRootfsPrivilege::HostEffectiveIds`（`ContainerImage`・`DeleteOptions`・`ReapOptions` の既定）と一致する。
+/// cri の本番の既定と同じ。木は実行ユーザー（実効 uid）所有になるため、create の後始末・回収の権限は既定の
+/// `ImageRootfsPrivilege::HostEffectiveIds`（`ContainerImage`・`ReapOptions` の既定）と一致する。起動した後の delete は
+/// 別で、`image_overlay::delete_options_for` が決める（コンテナが subuid 所有の物を足しうる。#6005）。
 /// rootful でイメージ由来の所有者・setuid をホストへ持ち込まない。
 pub(super) struct StoreImageRootfsUnpacker<'a> {
     store: &'a ImageStore,

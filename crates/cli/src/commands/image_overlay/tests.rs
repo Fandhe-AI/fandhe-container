@@ -874,13 +874,13 @@ fn repair4_5717_unpack_left_warning_only_after_success_without_close() {
     assert_eq!(unpack_left_warning(true, &Err::<(), ()>(())), None);
 }
 
-/// OCI-7・SEC-5・#5999: delete は、書き込みの層を持つ記録で範囲写像の入力元があるときだけ user namespace の子の中で消す。
-/// 層の無い記録では入力元を解決しない。入力元が無ければホストの実効 ID のまま。
+/// OCI-7・SEC-5・#5999・#6005: delete は、書き込みの層を持つ記録か、起動したことのある複製の記録で、範囲写像の入力元が
+/// あるときだけ user namespace の子の中で消す。ほかの記録では入力元を解決しない。入力元が無ければホストの実効 ID のまま。
 #[test]
 fn oci7_sec5_5999_delete_options_follow_the_record_and_the_id_mapping() {
     use fandhe_container_core::oci_runtime::SubordinateIdSource;
     use fandhe_container_core::traits::{
-        ContainerStatus, RootfsOverlayRecord, StateRecord, StateRevision,
+        ContainerStatus, ImageRootfsRecord, RootfsOverlayRecord, StateRecord, StateRevision,
     };
     let plain = StateRecord::new(
         ContainerStatus::stopped(ContainerId::new("c1").expect("id"), Some(0)),
@@ -892,12 +892,24 @@ fn oci7_sec5_5999_delete_options_follow_the_record_and_the_id_mapping() {
         RootfsOverlayRecord::new("/lower".into(), "o/upper".into(), "o/work".into())
             .expect("overlay"),
     );
+    let copy = || ImageRootfsRecord::new("rootfs".into(), 1, 2).expect("image rootfs");
+    let copied = plain.clone().with_image_rootfs(copy());
+    let unstarted = StateRecord::new(
+        ContainerStatus::created(ContainerId::new("c1").expect("id"), None),
+        PathBuf::from("/b"),
+        StateRevision::from_raw(1),
+    )
+    .expect("record")
+    .with_image_rootfs(copy());
     let ids = Path::new("/nonexistent-5999");
     let mapped = || SubordinateIdSource::with_id_files(Some("alice".into()), ids, ids).ok();
     for (tag, record, mapping, want, want_resolved) in [
         ("overlay, mapped", &overlay, true, "SubordinateIds(", 1),
         ("overlay, unmapped", &overlay, false, "HostEffectiveIds", 1),
-        ("no overlay, mapped", &plain, true, "HostEffectiveIds", 0),
+        ("copied, mapped", &copied, true, "SubordinateIds(", 1),
+        ("copied, unmapped", &copied, false, "HostEffectiveIds", 1),
+        ("unstarted, mapped", &unstarted, true, "HostEffectiveIds", 0),
+        ("user rootfs, mapped", &plain, true, "HostEffectiveIds", 0),
     ] {
         let resolved = Cell::new(0);
         let options = delete_options_with(record, || {

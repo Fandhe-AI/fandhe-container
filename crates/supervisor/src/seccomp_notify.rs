@@ -29,7 +29,6 @@ use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::audit_log::{
@@ -37,6 +36,8 @@ use fandhe_container_core::audit_log::{
     record_seccomp_denial_for_until,
 };
 use fandhe_container_core::traits::{ContainerId, ErrorCode, ErrorDetail, TraitError};
+
+use crate::notified_thread::NotifiedThread;
 
 /// 1 件の応答を待つ記録の完了の上限（既定。REPAIR-5）。
 pub const NOTIFY_RESPONSE_DEADLINE: Duration = Duration::from_secs(1);
@@ -54,8 +55,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// `/proc/<tid>/status` を読む量の上限（`NSpid` は先頭付近。無制限に読まない）。
 const PROC_STATUS_READ_LIMIT: u64 = 64 * 1024;
-/// スレッドの終了を待つ間隔。
-const JOIN_STEP: Duration = Duration::from_millis(5);
 
 /// ループの設定。既定は本番の値。試験は短い期限などを注入する。
 #[derive(Debug, Clone, Copy)]
@@ -756,21 +755,14 @@ fn submit_record(
 struct Live {
     stop: Arc<AtomicBool>,
     wake: Option<Box<dyn Fn() + Send>>,
-    listener: JoinHandle<()>,
-    recorder: JoinHandle<()>,
+    listener: NotifiedThread,
+    recorder: NotifiedThread,
     counters: Arc<Counters>,
 }
 
-/// `handle` の終了を `timeout` まで待つ。終了したら回収して `true`。間に合わなければ放置して `false`。
-fn join_within(handle: JoinHandle<()>, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while !handle.is_finished() {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(JOIN_STEP);
-    }
-    handle.join().is_ok()
+/// `thread` の終了を `timeout` まで待つ。終了したら回収して `true`。間に合わなければ放置して `false`。
+fn join_within(thread: NotifiedThread, timeout: Duration) -> bool {
+    thread.finished_within(timeout) && thread.join().is_ok()
 }
 
 /// seccomp の listener ループの所有者。start と restart の再 launch で同じものを使い、listener を差し替える。
@@ -835,28 +827,26 @@ impl SeccompNotifyHub {
             let sink = Arc::clone(&self.sink);
             let id = self.container_id.clone();
             let counters = Arc::clone(&counters);
-            std::thread::Builder::new()
-                .name("seccomp-audit-rec".into())
-                .spawn(move || recorder_main(&jobs_rx, &sink, &id, &counters))
-                .map_err(thread_err)?
+            NotifiedThread::spawn("seccomp-audit-rec", move || {
+                recorder_main(&jobs_rx, &sink, &id, &counters);
+            })
+            .map_err(thread_err)?
         };
         let listener = {
             let config = self.config;
             let counters = Arc::clone(&counters);
             let stop = Arc::clone(&stop);
-            std::thread::Builder::new()
-                .name("seccomp-notify".into())
-                .spawn(move || {
-                    listener_main(
-                        &source, &resolve, config, &jobs_tx, &counters, &stop, idle_wait,
-                    );
-                    // source（listener fd）と jobs_tx をここで閉じる。以後カーネルは待機中の syscall を ENOSYS にする。
-                })
-                .map_err(thread_err)
-                .inspect_err(|_| {
-                    // recorder は sender（jobs_tx）が listener 用の move で作れず残るため、ここで終わらせる手段が無い。
-                    // jobs_tx は closure と共に破棄済みなので、recorder の recv は Err で終わる。
-                })?
+            NotifiedThread::spawn("seccomp-notify", move || {
+                listener_main(
+                    &source, &resolve, config, &jobs_tx, &counters, &stop, idle_wait,
+                );
+                // source（listener fd）と jobs_tx をここで閉じる。以後カーネルは待機中の syscall を ENOSYS にする。
+            })
+            .map_err(thread_err)
+            .inspect_err(|_| {
+                // recorder は sender（jobs_tx）が listener 用の move で作れず残るため、ここで終わらせる手段が無い。
+                // jobs_tx は closure と共に破棄済みなので、recorder の recv は Err で終わる。
+            })?
         };
         *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(Live {
             stop,
@@ -1403,16 +1393,8 @@ mod tests {
         h.attach_with(fake, resolve).unwrap();
         // 台本が尽きると Closed でスレッドが終わる。終わる前に finish（停止要求）を出すと、毎反復の停止確認で
         // 台本を処理し切る前に抜けるので、先に終了を待つ。
-        let end = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < end
-            && !h
-                .live
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_none_or(|l| l.listener.is_finished())
-        {
-            std::thread::sleep(Duration::from_millis(2));
+        if let Some(live) = h.live.lock().unwrap().as_ref() {
+            live.listener.finished_within(Duration::from_secs(10));
         }
         h.finish(Duration::from_secs(10)).expect("live")
     }
@@ -1509,6 +1491,53 @@ mod tests {
         sink.open();
         let snap = h.finish(Duration::from_secs(10)).expect("live");
         assert_eq!(snap.late, 2);
+    }
+
+    /// CORE-10・SUP-1: 停止の合図ですぐ終わる 2 本を、一定間隔（5 ms）眠り切らずに回収して戻る。
+    /// 混んだ機械では 1 回ごとの時間が延びるので、いちばん短い回で見る（眠り切る実装は、待った回が 5 ms 以上かかる）。
+    #[test]
+    fn core10_sup1_finish_returns_as_soon_as_the_threads_end() {
+        /// 合図が来るまで待ち、来たら 1 ms 回ってから戻る供給元（finish が先に待ち始めるだけの間）。
+        struct Woken(SyncSender<()>, Mutex<Receiver<()>>);
+        impl NotifySource for Woken {
+            type Id = u64;
+            fn wait(&self, _: Duration) -> Result<Ready, SourceError> {
+                let _ = self.1.lock().unwrap().recv();
+                let end = Instant::now() + Duration::from_millis(1);
+                while Instant::now() < end {
+                    std::hint::spin_loop();
+                }
+                Ok(Ready::Idle)
+            }
+            fn waker(&self) -> Option<Box<dyn Fn() + Send>> {
+                let tx = self.0.clone();
+                Some(Box::new(move || {
+                    let _ = tx.try_send(());
+                }))
+            }
+            fn receive(&self) -> Result<Option<(u64, Notified)>, SourceError> {
+                Ok(None)
+            }
+            fn is_pending(&self, _: u64) -> Result<bool, SourceError> {
+                Ok(false)
+            }
+            fn deny_eperm(&self, _: u64) -> Result<Responded, SourceError> {
+                Ok(Responded::TargetGone)
+            }
+        }
+        let fastest = (0..20)
+            .map(|_| {
+                let h = hub(Arc::new(Sink::default()), NotifyConfig::default());
+                let (tx, rx) = sync_channel(1);
+                h.attach_with(Woken(tx, Mutex::new(rx)), identity())
+                    .unwrap();
+                let start = Instant::now();
+                h.finish(Duration::from_secs(10)).expect("live");
+                start.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(fastest < Duration::from_millis(5), "{fastest:?}");
     }
 
     /// #2025: sink の失敗は `unrecorded` に数え、応答は止めない。

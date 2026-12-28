@@ -16,6 +16,7 @@ use fandhe_container_core::traits::{
 };
 
 use crate::control::client::ListenerProbe;
+use crate::notified_thread::NotifiedThread;
 
 /// [`detect_orphan`] の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,7 +342,7 @@ pub(crate) const STARTUP_SCAN_JOIN_LIMIT: Duration = SCAN_BUDGET
 /// 起動時の走査の受け渡し（入口が arm → 監視権の取得の後に start → 再 launch・終了の前に join）。
 enum StartupScan {
     Armed(Box<dyn FnOnce() + Send>),
-    Running(std::thread::JoinHandle<()>),
+    Running(NotifiedThread),
 }
 
 /// 預けた走査をコンテナ ID ごとに持つ（無い ID は何も預けていない）。supervisor は 1 つの ID しか預けないので数件で済む。
@@ -390,11 +391,8 @@ pub(crate) fn start_startup_scan(id: &ContainerId) {
     else {
         return;
     };
-    match std::thread::Builder::new()
-        .name("fandhe-orphan-scan".into())
-        .spawn(task)
-    {
-        Ok(handle) => scans.push((id.clone(), StartupScan::Running(handle))),
+    match NotifiedThread::spawn("fandhe-orphan-scan", task) {
+        Ok(thread) => scans.push((id.clone(), StartupScan::Running(thread))),
         Err(_) => {
             let e = TraitError::new(ErrorCode::Internal, "spawn failed");
             emit(&log_line("startup_scan", Err(&e), Duration::ZERO));
@@ -409,19 +407,16 @@ pub(crate) fn join_startup_scan(id: &ContainerId, limit: Duration) -> bool {
     let taken = take_startup_scan(&mut startup_scans(), id, |s| {
         matches!(s, StartupScan::Running(_))
     });
-    let Some(StartupScan::Running(handle)) = taken else {
+    let Some(StartupScan::Running(thread)) = taken else {
         return true;
     };
-    while !handle.is_finished() {
-        if started.elapsed() >= limit {
-            startup_scans().push((id.clone(), StartupScan::Running(handle)));
-            let e = TraitError::new(ErrorCode::Timeout, "join timed out");
-            emit(&log_line("startup_scan", Err(&e), started.elapsed()));
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    if !thread.finished_within(limit) {
+        startup_scans().push((id.clone(), StartupScan::Running(thread)));
+        let e = TraitError::new(ErrorCode::Timeout, "join timed out");
+        emit(&log_line("startup_scan", Err(&e), started.elapsed()));
+        return false;
     }
-    if handle.join().is_err() {
+    if thread.join().is_err() {
         let e = TraitError::new(ErrorCode::Internal, "panicked");
         emit(&log_line("startup_scan", Err(&e), started.elapsed()));
     }
@@ -724,6 +719,69 @@ mod tests {
         start_startup_scan(&own);
         assert!(join_startup_scan(&own, Duration::from_secs(10)));
         assert_eq!(rx.try_recv(), Ok(()));
+    }
+
+    /// CORE-10・SUP-1・SUP-8: 待ち始めてすぐ終わる走査を、一定間隔（5 ms）眠り切らずに回収して戻る。
+    /// 混んだ機械では 1 回ごとの時間が延びるので、いちばん短い回で見る（眠り切る実装は、待った回が 5 ms 以上かかる）。
+    #[test]
+    fn core10_sup8_join_returns_as_soon_as_the_scan_ends() {
+        let id = ContainerId::new("scanfast").unwrap();
+        let fastest = (0..20)
+            .map(|_| {
+                let (go, started) = mpsc::channel::<()>();
+                arm_startup_scan(
+                    id.clone(),
+                    Box::new(move || {
+                        let _ = started.recv();
+                        // join が先に待ち始めるだけの間、終わらずに回る。
+                        let end = Instant::now() + Duration::from_millis(1);
+                        while Instant::now() < end {
+                            std::hint::spin_loop();
+                        }
+                    }),
+                );
+                start_startup_scan(&id);
+                let start = Instant::now();
+                go.send(()).unwrap();
+                assert!(join_startup_scan(&id, Duration::from_secs(10)));
+                start.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(fastest < Duration::from_millis(5), "{fastest:?}");
+    }
+
+    /// REPAIR-5・SUP-8: 終わらない走査は期限で `false` に戻り、待つ間に一定間隔で起きない。放せば次の join で回収できる。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repair5_sup8_join_gives_up_at_the_deadline_without_polling() {
+        let sleeps = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/status")
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap()
+        };
+        let id = ContainerId::new("scanstuck").unwrap();
+        let (release, gate) = mpsc::channel::<()>();
+        arm_startup_scan(
+            id.clone(),
+            Box::new(move || {
+                let _ = gate.recv();
+            }),
+        );
+        start_startup_scan(&id);
+        let limit = Duration::from_millis(500);
+        let (start, before) = (Instant::now(), sleeps());
+        assert!(!join_startup_scan(&id, limit));
+        let (took, slept) = (start.elapsed(), sleeps() - before);
+        assert!(took >= limit, "{took:?}");
+        assert!(took < limit + Duration::from_secs(2), "{took:?}");
+        // 5 ms ごとの見直しなら約 100 回眠る。
+        assert!(slept < 30, "slept {slept} times");
+        drop(release);
+        assert!(join_startup_scan(&id, Duration::from_secs(10)));
     }
 
     /// SUP-8・REPAIR-4: 走査のスレッドが panic しても join は `true` を返し（supervisor は続く）、預けは残らない。

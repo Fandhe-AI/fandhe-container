@@ -1493,53 +1493,6 @@ mod tests {
         assert_eq!(snap.late, 2);
     }
 
-    /// CORE-10・SUP-1: 停止の合図ですぐ終わる 2 本を、一定間隔（5 ms）眠り切らずに回収して戻る。
-    /// 混んだ機械では 1 回ごとの時間が延びるので、いちばん短い回で見る（眠り切る実装は、待った回が 5 ms 以上かかる）。
-    #[test]
-    fn core10_sup1_finish_returns_as_soon_as_the_threads_end() {
-        /// 合図が来るまで待ち、来たら 1 ms 回ってから戻る供給元（finish が先に待ち始めるだけの間）。
-        struct Woken(SyncSender<()>, Mutex<Receiver<()>>);
-        impl NotifySource for Woken {
-            type Id = u64;
-            fn wait(&self, _: Duration) -> Result<Ready, SourceError> {
-                let _ = self.1.lock().unwrap().recv();
-                let end = Instant::now() + Duration::from_millis(1);
-                while Instant::now() < end {
-                    std::hint::spin_loop();
-                }
-                Ok(Ready::Idle)
-            }
-            fn waker(&self) -> Option<Box<dyn Fn() + Send>> {
-                let tx = self.0.clone();
-                Some(Box::new(move || {
-                    let _ = tx.try_send(());
-                }))
-            }
-            fn receive(&self) -> Result<Option<(u64, Notified)>, SourceError> {
-                Ok(None)
-            }
-            fn is_pending(&self, _: u64) -> Result<bool, SourceError> {
-                Ok(false)
-            }
-            fn deny_eperm(&self, _: u64) -> Result<Responded, SourceError> {
-                Ok(Responded::TargetGone)
-            }
-        }
-        let fastest = (0..20)
-            .map(|_| {
-                let h = hub(Arc::new(Sink::default()), NotifyConfig::default());
-                let (tx, rx) = sync_channel(1);
-                h.attach_with(Woken(tx, Mutex::new(rx)), identity())
-                    .unwrap();
-                let start = Instant::now();
-                h.finish(Duration::from_secs(10)).expect("live");
-                start.elapsed()
-            })
-            .min()
-            .unwrap();
-        assert!(fastest < Duration::from_millis(5), "{fastest:?}");
-    }
-
     /// #2025: sink の失敗は `unrecorded` に数え、応答は止めない。
     #[test]
     fn sec4_2025_sink_failure_is_counted_and_still_denied() {

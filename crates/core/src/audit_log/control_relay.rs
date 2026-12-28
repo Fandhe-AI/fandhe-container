@@ -40,6 +40,9 @@ use std::time::{Duration, Instant};
 use crate::sys;
 use crate::traits::{ContainerId, ErrorCode, ErrorDetail, TraitError};
 
+#[cfg(target_os = "macos")]
+use super::file_sink::ChildHandle;
+use super::file_sink::wait_child;
 use super::{
     AUDIT_PATH_MAX_BYTES, AuditEvent, AuditPath, AuditPid, AuditRecord, AuditSignal, AuditSink,
     AuditSyscallArch, AuditSyscallNr, AuditTimestamp, ControlPeerRejection, FileAuditSink,
@@ -1088,17 +1091,16 @@ impl AuditSink for ControlAuditRelay {
 impl Drop for ControlAuditRelay {
     fn drop(&mut self) {
         self.kill_helper();
-        let pid = self.pid;
-        let Ok(reaped) = self.reaped.get_mut() else {
+        // 回収済み・poison なら pid に触れない（[`poll_unless_reaped`]・`kill_helper` と同じ。fail-closed）。
+        if !matches!(self.reaped.get_mut(), Ok(false)) {
             return;
-        };
-        let end = Instant::now() + REAP_WAIT;
-        while Instant::now() < end {
-            if !poll_unless_reaped(reaped, || sys::wait_pid_nohang(pid)) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
         }
+        #[cfg(target_os = "linux")]
+        let handle = &self.pidfd;
+        #[cfg(target_os = "macos")]
+        let handle = &ChildHandle;
+        // 回収・`ECHILD`・期限のどれでも、できることは残っていない（pid はこの後使わない）。
+        let _ = wait_child(self.pid, handle, Instant::now() + REAP_WAIT);
     }
 }
 
@@ -1195,6 +1197,80 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code(), ErrorCode::Timeout);
         assert!(peer.read(&mut buf).is_err());
+    }
+
+    /// 実の子 `child` を helper に見立てた中継（`pidfd` は子の終了の知らせを受ける fd）。
+    #[cfg(target_os = "linux")]
+    fn relay_for(child: &std::process::Child, pidfd: OwnedFd) -> ControlAuditRelay {
+        ControlAuditRelay {
+            state: Mutex::new(State {
+                stream: UnixStream::pair().unwrap().0,
+                broken: false,
+            }),
+            pid: child.id(),
+            reaped: Mutex::new(false),
+            pidfd: Some(pidfd),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap()
+    }
+
+    /// CORE-10・SUP-1: drop は、すぐ終わる helper を一定間隔（5 ms）眠り切らずに回収して戻る。
+    /// 混んだ機械では 1 回ごとの時間が延びるので、いちばん短い回で見る（眠り切る実装は、どの回も 5 ms 以上かかる）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn core10_sup1_drop_returns_as_soon_as_the_helper_exits() {
+        let fastest = (0..20)
+            .map(|_| {
+                let mut child = sleeper();
+                let relay = relay_for(&child, sys::pidfd_open(child.id()).unwrap());
+                let start = Instant::now();
+                drop(relay);
+                let took = start.elapsed();
+                // drop が回収済みなので、もう自分の子ではない。
+                let again = child.wait().map_err(|e| e.raw_os_error());
+                assert_eq!(again, Err(Some(sys::ECHILD)));
+                took
+            })
+            .min()
+            .unwrap();
+        assert!(fastest < Duration::from_millis(5), "{fastest:?}");
+    }
+
+    /// REPAIR-5・SUP-1: helper が終わらなくても drop は [`REAP_WAIT`] で戻り、待つ間に一定間隔で起きない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repair5_sup1_drop_gives_up_at_the_deadline_without_polling() {
+        let sleeps = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/status")
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap()
+        };
+        let mut child = sleeper();
+        // pidfd の代わりに、書き手を残した pipe を渡す。SIGKILL は送れず（`EBADF`）、終了の知らせも来ない。
+        let (reader, writer) = std::io::pipe().unwrap();
+        let relay = relay_for(&child, reader.into());
+        let (start, before) = (Instant::now(), sleeps());
+        drop(relay);
+        let (took, slept) = (start.elapsed(), sleeps() - before);
+        drop(writer);
+        let alive = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(alive, "the stand-in helper must outlive the drop");
+        assert!(took >= REAP_WAIT, "{took:?}");
+        assert!(took < REAP_WAIT + Duration::from_secs(2), "{took:?}");
+        // 5 ms ごとの見直しなら約 200 回眠る。
+        assert!(slept < 30, "slept {slept} times");
     }
 
     /// SUP-1・SEC-4・#4689: 未回収（`Ok(None)`）の間は毎回確かめ、印は立てない。

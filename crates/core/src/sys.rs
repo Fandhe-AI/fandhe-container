@@ -4338,6 +4338,13 @@ pub(crate) fn change_dir_fd(fd: BorrowedFd<'_>) -> Result<(), SysError> {
     if rc == -1 { Err(last_error()) } else { Ok(()) }
 }
 
+/// 自プロセスの `/proc/self/status` の内容。器を先に取り、`read` の回数を減らす（CORE-10）。
+pub(crate) fn read_self_status() -> std::io::Result<String> {
+    let mut status = String::with_capacity(4 * 1024);
+    std::io::Read::read_to_string(&mut std::fs::File::open("/proc/self/status")?, &mut status)?;
+    Ok(status)
+}
+
 /// `/proc/self/status` の内容から `Threads:` が 1（シングルスレッド）かを判定する純関数。
 /// 行が無い・数値でない場合は `false`（fail-closed）。`crate::exec` の `status_threads` は
 /// 上位モジュールのため呼ばず（依存方向を保つ）、ここに最小の解析を持つ。
@@ -4358,7 +4365,7 @@ fn status_thread_count(status: &str) -> Option<u64> {
 /// `crate::audit_log` の `FileAuditSink` が、通知の出し直しスレッドを join した後にスレッド数が元へ戻るのを
 /// 上限付きで待つために使う（join の完了からスレッドの解放までの短い間は増えたまま読めるため。REPAIR-5・SUP-6）。
 pub(crate) fn current_thread_count() -> Option<u64> {
-    std::fs::read_to_string("/proc/self/status")
+    read_self_status()
         .ok()
         .and_then(|status| status_thread_count(&status))
 }
@@ -4366,7 +4373,7 @@ pub(crate) fn current_thread_count() -> Option<u64> {
 /// 自プロセスのスレッド数が 1 かを `/proc/self/status` で判定する（読めなければ `false`。fail-closed）。
 /// [`fork_single_threaded`] と同じ判定を、注入つきの [`fork_single_threaded_with`] の呼び出し側へ公開する。
 pub(crate) fn self_is_single_threaded() -> bool {
-    std::fs::read_to_string("/proc/self/status").is_ok_and(|status| threads_is_one(&status))
+    read_self_status().is_ok_and(|status| threads_is_one(&status))
 }
 
 /// `child` をシングルスレッドの呼び出し元から `fork(2)` した子で実行し、親には子の PID を返す。
@@ -4386,7 +4393,7 @@ pub(crate) fn fork_single_threaded<F: FnOnce() -> i32>(
     panic_exit: i32,
 ) -> Result<u32, SysError> {
     fork_single_threaded_with(
-        || std::fs::read_to_string("/proc/self/status").is_ok_and(|status| threads_is_one(&status)),
+        || read_self_status().is_ok_and(|status| threads_is_one(&status)),
         child,
         panic_exit,
     )
@@ -4423,7 +4430,7 @@ pub(crate) fn fork_single_threaded_no_flush<F: FnOnce() -> i32>(
     panic_exit: i32,
 ) -> Result<u32, SysError> {
     fork_checked(
-        || std::fs::read_to_string("/proc/self/status").is_ok_and(|status| threads_is_one(&status)),
+        || read_self_status().is_ok_and(|status| threads_is_one(&status)),
         child,
         panic_exit,
         false,
@@ -10167,6 +10174,16 @@ mod tests {
         assert!(!threads_is_one("Name:\tx\n"));
         assert!(!threads_is_one("Threads:\tmany\n"));
         assert!(!threads_is_one(""));
+    }
+
+    /// CORE-1: まとめて読んだ `/proc/self/status` に、判定に使う行がそろっている。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn core1_read_self_status_has_the_fields_checked_before_fork() {
+        let status = read_self_status().unwrap();
+        for field in ["Threads:", "NSpid:", "Seccomp:"] {
+            assert_eq!(status.lines().filter(|l| l.starts_with(field)).count(), 1);
+        }
     }
 
     /// REPAIR-5・SUP-6・#1616: `Threads:` の値を数で読み、行が無い・数値でなければ `None`。

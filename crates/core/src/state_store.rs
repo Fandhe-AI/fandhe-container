@@ -38,9 +38,10 @@
 //!   排他は上記の `@lock` が担い、同じ ID への同時 `update` は直列化され、後着は古い `expected_revision` のため
 //!   `FAILED_PRECONDITION` になる（黙って上書きしない）。
 //!   後着側は `get` で最新の revision を取り直して再試行する（再試行の方針は呼び出し側の責務）。
-//!   同じプロセスが続けて取り直すときは、解放から `LOCK_HANDOFF_GAP`
-//!   を空けて別プロセスへ譲る（待ち順の仕組みが無く飢えるため。期限は変わらない。複数の待ち手の間の FIFO
-//!   は保証しない）。ロックはストア全体で 1 つで、保持は 1 操作の間だけ。保持プロセスが死ねば OS が解放する
+//!   同じプロセスが続けて取り直すときは、待ち手がいれば解放から `LOCK_HANDOFF_GAP` を空けて譲る（待ち順の
+//!   仕組みが無く飢えるため。期限は変わらない。複数の待ち手の間の FIFO は保証しない）。別プロセスの待ち手は、待つ間だけ
+//!   状態ルートのディレクトリに共有の `flock` を掛けて知らせる（`lock_file_announcing`。`@lock` の外の印で、排他には使わない）。
+//!   ロックはストア全体で 1 つで、保持は 1 操作の間だけ。保持プロセスが死ねば OS が解放する
 //! - 既存のエントリ（`@lock`・`@revision`・`state.json`・fsync するディレクトリ）は `O_NOFOLLOW | O_NONBLOCK`
 //!   で開き（`open_nowait`）、開いた実体の種別を fstat で確かめる。FIFO 等に置き換わっていても `open(2)`
 //!   自体が相手を待って止まらない（REPAIR-5）
@@ -147,13 +148,14 @@ pub const STATE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// ロック再試行の間隔。
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
-/// 同じプロセスが `@lock` を解放してから取り直すまでに空ける最小の間隔（SUP-1・REPAIR-5）。
+/// 待ち手がいるときに、同じプロセスが `@lock` を解放してから取り直すまでに空ける最小の間隔（SUP-1・REPAIR-5）。
 ///
 /// `@lock` には待ち順の仕組みが無く、別プロセス（CLI と supervisor。TASK-157.9）は
 /// [`LOCK_RETRY_INTERVAL`] ごとにしか `try_lock` を打てない。連続して操作するプロセスが解放の
 /// 数十 µs 後に取り直すと、その空き時間に当たらない待ち手が飢える。解放側が再試行間隔の 2 倍だけ
 /// 譲れば、待ち手は少なくとも 1 回は `try_lock` を打てる。譲る時間は期限（`STATE_LOCK_TIMEOUT`）
 /// までの残りで頭打ちにするため、待ちが無期限になることはない。複数の待ち手の間の FIFO は保証しない。
+/// 待ち手がいなければ空けない（起動・削除は 1 プロセスで続けて取り直すため。CORE-10・#6010）。
 ///
 /// 間隔を長くすると get から update までの窓が延びて revision 競合（`FAILED_PRECONDITION`）が増える
 /// （10ms では既存の同一 ID 競合試験が成立しなかった）ため、再試行間隔を 1ms に下げて間隔を 2ms に抑える。
@@ -163,8 +165,8 @@ const LOCK_HANDOFF_GAP: Duration = Duration::from_millis(2);
 /// 状態ルートごとに、プロセス内の全インスタンスで共有する取得ゲート（SUP-1）。
 ///
 /// 同じ状態ルートを開いた別インスタンス（CLI は複数回開く）の間でも、`@lock` の保持中は
-/// 次の取得を待たせ、解放から `LOCK_HANDOFF_GAP` が経つまで取得させない。`held` はファイルロックの
-/// 取得前から解放後（`StoreGuard` の drop）まで立て続け、解放時刻の確認と取得を原子的に直列化する。
+/// 次の取得を待たせ、プロセス内の待ち手がいれば解放から `LOCK_HANDOFF_GAP` が経つまで新しい取得をさせない。
+/// `held` はファイルロックの取得前から解放後（`StoreGuard` の drop）まで立て続け、解放時刻の確認と取得を原子的に直列化する。
 #[derive(Debug, Default)]
 struct RootGate {
     state: Mutex<GateState>,
@@ -174,29 +176,39 @@ struct RootGate {
 struct GateState {
     held: bool,
     last_release: Option<Instant>,
+    /// 保持中に来て、まだ取れていないプロセス内の待ち手の数。
+    waiting: usize,
 }
 
 impl RootGate {
-    /// ゲートを取る。保持中、または解放から `LOCK_HANDOFF_GAP` 未満なら待つ。`deadline` で `Timeout`（REPAIR-5）。
-    fn acquire(&self, deadline: Instant) -> Result<(), TraitError> {
+    /// ゲートを取る。保持中なら待ち、プロセス内の先の待ち手がいれば間隔を空けて譲る。`deadline` で `Timeout`（REPAIR-5）。
+    ///
+    /// 戻り値は間隔の残り。0 でなければ、呼び出し側が別プロセスの待ち手（[`others_waiting`]）を確かめて譲る
+    /// （ファイル I/O をこの `Mutex` の下で行わない）。
+    fn acquire(&self, deadline: Instant) -> Result<Duration, TraitError> {
+        let mut waited = false;
         loop {
             let pause = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.held {
                     if Instant::now() >= deadline {
+                        st.waiting -= usize::from(waited);
                         return Err(err(
                             ErrorCode::Timeout,
                             "timed out waiting for the state lock",
                         ));
                     }
+                    st.waiting += usize::from(!waited);
+                    waited = true;
                     LOCK_RETRY_INTERVAL
                 } else {
-                    let wait = handoff_wait(st.last_release, Instant::now(), deadline);
-                    if wait.is_zero() {
+                    let gap = handoff_wait(st.last_release, Instant::now(), deadline);
+                    if gap.is_zero() || waited || st.waiting == 0 {
                         st.held = true;
-                        return Ok(());
+                        st.waiting -= usize::from(waited);
+                        return Ok(gap);
                     }
-                    wait
+                    gap
                 }
             };
             std::thread::sleep(pause);
@@ -242,8 +254,8 @@ fn prune_idle_gates(map: &mut BTreeMap<PathBuf, Arc<RootGate>>, keep: &Path, now
 
 /// 前回の解放から `LOCK_HANDOFF_GAP` が経つまでの残り時間を返す（結果は `deadline` までの残りで頭打ち）。
 ///
-/// `FileStateStore::lock` が `@lock` の最初の `try_lock` の前に眠る長さを決める純関数。
-/// 期限を過ぎていれば 0 を返し、期限切れの判定は `lock_file_until` に任せる（REPAIR-5）。
+/// `FileStateStore::lock` が、待ち手がいるときに `@lock` の最初の `try_lock` の前に眠る長さを決める純関数。
+/// 期限を過ぎていれば 0 を返し、期限切れの判定は `lock_file_announcing` に任せる（REPAIR-5）。
 fn handoff_wait(last_release: Option<Instant>, now: Instant, deadline: Instant) -> Duration {
     let Some(released) = last_release else {
         return Duration::ZERO;
@@ -678,13 +690,17 @@ impl FileStateStore {
                 }
             }
         };
-        // 同じ状態ルートの他インスタンスとも直列化し、直前の解放から間隔を空ける。
-        self.gate.acquire(deadline)?;
+        // 同じ状態ルートの他インスタンスとも直列化する。
+        let gap = self.gate.acquire(deadline)?;
         let mut guard = StoreGuard {
             process,
             gate: Arc::clone(&self.gate),
             file: None,
         };
+        // 直前に解放したばかりなら、待っている別プロセスへ譲る。
+        if !gap.is_zero() && others_waiting(&self.root) {
+            std::thread::sleep(gap);
+        }
         let path = self.root.join(LOCK_FILE_NAME);
         STATE_DIRS.reject_symlink(&path)?;
         let mut opts = OpenOptions::new();
@@ -702,7 +718,7 @@ impl FileStateStore {
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             return Err(internal("state lock file is not a regular file"));
         }
-        lock_file_until(&file, deadline)?;
+        lock_file_announcing(&file, &self.root, deadline)?;
         guard.file = Some(file);
         Ok(guard)
     }
@@ -2638,12 +2654,22 @@ impl StateDto {
 
 /// 期限つきでファイルの排他ロックを取る（REPAIR-5）。
 ///
-/// `FileStateStore::lock` から呼ばれ、`@lock` を別プロセス（CLI・supervisor。TASK-157.9・SUP-1）が
-/// 保持している間は [`LOCK_RETRY_INTERVAL`]（1ms）間隔で再試行し、`deadline` を過ぎたら `Timeout` で失敗する（無期限に待たない）。
+/// `volume_store` が使う（`FileStateStore` は、待ち手の印も出す [`lock_file_announcing`]）。別プロセスが保持している間は
+/// [`LOCK_RETRY_INTERVAL`]（1ms）間隔で再試行し、`deadline` を過ぎたら `Timeout` で失敗する（無期限に待たない）。
 /// std の `File::try_lock` のみを使うため追加依存なしで 3 OS で動く。ロックは `StoreGuard` の drop の明示 unlock で解放され、
 /// 保持プロセスが死んでも OS が解放する。待ち順は保証しない（公平性は解放側の
 /// `LOCK_HANDOFF_GAP` で補う。期限は変わらない）。
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn lock_file_until(file: &File, deadline: Instant) -> Result<(), TraitError> {
+    lock_file_with(file, deadline, || {})
+}
+
+/// 期限つきの取得の本体。取れずに眠る前に毎回 `on_wait` を呼ぶ（`on_wait` は待ってはならない）。
+fn lock_file_with(
+    file: &File,
+    deadline: Instant,
+    mut on_wait: impl FnMut(),
+) -> Result<(), TraitError> {
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),
@@ -2654,6 +2680,7 @@ pub(crate) fn lock_file_until(file: &File, deadline: Instant) -> Result<(), Trai
                         "timed out waiting for the state lock",
                     ));
                 }
+                on_wait();
                 std::thread::sleep(LOCK_RETRY_INTERVAL);
             }
             Err(std::fs::TryLockError::Error(_)) => {
@@ -2661,6 +2688,41 @@ pub(crate) fn lock_file_until(file: &File, deadline: Instant) -> Result<(), Trai
             }
         }
     }
+}
+
+/// `deadline` までに `@lock` を取り（超えたら `Timeout`）、待つ間だけ待ち手がいることを [`others_waiting`] へ知らせる（SUP-1）。
+///
+/// 印は状態ルート `root` のディレクトリの共有 `flock`。ルートは 0700 で同じ UID しか開けず、待ち手が死ねば OS が外す。
+/// 掛けられなければ次の再試行で掛け直し、掛からないままでも取得と期限は変わらない（譲られないだけ）。
+fn lock_file_announcing(file: &File, root: &Path, deadline: Instant) -> Result<(), TraitError> {
+    let mut notice = None;
+    let locked = lock_file_with(file, deadline, || {
+        if notice.is_none() {
+            notice = open_nowait(root, OpenOptions::new().read(true))
+                .ok()
+                .filter(|dir| dir.try_lock_shared().is_ok());
+        }
+    });
+    if let Some(dir) = notice {
+        // fork した子が複製を持っていても外れるよう、明示 unlock する。失敗しても譲る回数が増えるだけ。
+        let _ = release_lock_file(dir);
+    }
+    locked
+}
+
+/// 別プロセスが `@lock` を待っているか（[`lock_file_announcing`] の印があるか）を、待たずに確かめる。
+///
+/// 確かめられなければ `true`（譲る側に倒す。SUP-1）。確かめた直後に来た待ち手は、次の取り直しで見える。
+/// 印を知らない古いバイナリの待ち手は見えない（その間は譲らず、1 ms ごとの再試行だけになる）。
+fn others_waiting(root: &Path) -> bool {
+    let Ok(dir) = open_nowait(root, OpenOptions::new().read(true)) else {
+        return true;
+    };
+    if dir.try_lock().is_err() {
+        return true;
+    }
+    let _ = release_lock_file(dir);
+    false
 }
 
 /// 3 OS 共通の試験（状態ルートの解決規則と、Windows での fail-closed。OCI-5・CLI-1）。
@@ -2789,21 +2851,76 @@ mod platform_tests {
         assert_eq!(handoff_wait(Some(now), now, now), Duration::ZERO);
     }
 
-    /// SUP-1: 同じ状態ルートを共有するゲートは、保持中は取れず、解放後も間隔が経つまで取れない。
+    /// SUP-1・REPAIR-5: 保持中は期限で `Timeout` になり、期限切れの待ち手は数えたまま残らない。
     #[test]
-    fn sup1_2229_root_gate_enforces_gap_across_acquirers() {
+    fn sup1_2229_root_gate_times_out_while_held() {
         let gate = RootGate::default();
-        let far = || Instant::now() + STATE_LOCK_TIMEOUT;
-        gate.acquire(far()).unwrap();
-        // 保持中は期限で Timeout になる。
+        gate.acquire(Instant::now() + STATE_LOCK_TIMEOUT).unwrap();
         let short = Instant::now() + Duration::from_millis(5);
         assert_eq!(code(gate.acquire(short)), "TIMEOUT");
+        assert_eq!(gate.state.lock().unwrap().waiting, 0);
         gate.release();
-        // 解放直後の取得は、少なくとも間隔の残りだけ待たされる。
-        let start = Instant::now();
-        gate.acquire(far()).unwrap();
-        assert!(start.elapsed() >= LOCK_HANDOFF_GAP - Duration::from_micros(500));
+    }
+
+    /// SUP-1: プロセス内の待ち手がいれば、新しく来た側は解放から間隔が経つまで取れない。
+    #[test]
+    fn sup1_2229_root_gate_yields_to_an_earlier_waiter() {
+        let gate = RootGate::default();
+        gate.acquire(Instant::now() + STATE_LOCK_TIMEOUT).unwrap();
+        gate.state.lock().unwrap().waiting = 1;
         gate.release();
+        let released = gate.state.lock().unwrap().last_release.unwrap();
+        let gap = gate.acquire(Instant::now() + STATE_LOCK_TIMEOUT).unwrap();
+        assert_eq!(gap, Duration::ZERO);
+        assert!(released.elapsed() >= LOCK_HANDOFF_GAP);
+        gate.release();
+    }
+
+    /// SUP-1・REPAIR-5・#6010: `@lock` の待ち手は待つ間だけ印を出し、取れても期限切れでも外す。
+    #[cfg(unix)]
+    #[test]
+    fn sup1_repair5_6010_waiter_is_visible_only_while_waiting() {
+        let (scratch, _) = scratch_lock_file("notice6010");
+        // `ScratchDir` は自分のディレクトリに共有 flock を持つので、状態ルートの代役はその子にする。
+        let root = scratch.path().join("state");
+        fs::create_dir(&root).unwrap();
+        let path = root.join(LOCK_FILE_NAME);
+        let holder = open_lock(&path);
+        holder.try_lock().unwrap();
+        assert!(!others_waiting(&root));
+
+        let e = lock_file_announcing(
+            &open_lock(&path),
+            &root,
+            Instant::now() + Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert_eq!(e.code().as_str(), "TIMEOUT");
+        assert!(!others_waiting(&root), "a timed out waiter left its notice");
+
+        let waiter = std::thread::spawn({
+            let (root, file) = (root.clone(), open_lock(&path));
+            move || {
+                let locked =
+                    lock_file_announcing(&file, &root, Instant::now() + Duration::from_secs(20));
+                file.unlock().unwrap();
+                locked
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !others_waiting(&root) {
+            assert!(Instant::now() < deadline, "the waiter never announced");
+            std::thread::sleep(LOCK_RETRY_INTERVAL);
+        }
+        holder.unlock().unwrap();
+        waiter.join().unwrap().unwrap();
+        assert!(!others_waiting(&root), "a finished waiter left its notice");
+    }
+
+    /// SUP-1: 印を確かめられないときは、待ち手がいるものとして譲る。
+    #[test]
+    fn sup1_6010_unreadable_root_counts_as_waiting() {
+        assert!(others_waiting(Path::new("/nonexistent-6010/state")));
     }
 
     /// SUP-1: 同じ正規ルートは同じゲートを共有し、別ルートは別ゲートになる。

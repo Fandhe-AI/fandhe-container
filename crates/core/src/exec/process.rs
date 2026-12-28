@@ -5096,8 +5096,8 @@ impl ContainerChild {
 ///
 /// 子の終了ですぐ起き、アイドル時に CPU を使わないよう、`pidfd`（未回収の間に開いたもの）で待つ（CORE-8・SUP-1）。
 /// 待てるのは 1 回だけで、戻った後も回収できず期限も残っていれば（pidfd の異常）ポーリングへ退避し、空回りしない。
-/// pidfd を開けなかった環境（`None`）も同じポーリングになる。コンテナの子（[`ContainerChild`]）と
-/// `newuidmap` / `newgidmap`（`crate::rootless`。#6006）が共用する。
+/// pidfd を開けなかった環境（`None`）も同じポーリングになる。コンテナの子（[`ContainerChild`]）・
+/// `newuidmap` / `newgidmap`（`crate::rootless`）・監査の書き込みの子（`crate::audit_log`）が共用する。
 pub(crate) fn wait_exit_until<T, E>(
     mut pidfd: Option<BorrowedFd<'_>>,
     deadline: Instant,

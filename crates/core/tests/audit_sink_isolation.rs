@@ -402,7 +402,8 @@ mod imp {
         let _ = std::fs::remove_file(&marker);
     }
 
-    /// REPAIR-5・SEC-4・TASK-163: 主経路が無期限に止まっても期限内に代替経路へ進み、スレッドを残さない。
+    /// REPAIR-5・SEC-4・TASK-163・CORE-10: 主経路が無期限に止まっても期限内に代替経路へ進み、スレッドを残さない。
+    /// Linux では、待つ間に一定間隔で起きない。
     fn stuck_primary_falls_back_within_the_limit() {
         let primary: Primary = Arc::new(|_, _| hang());
         let (sink, seen) = sink_with_limit(
@@ -413,7 +414,12 @@ mod imp {
             SHORT_LIMIT,
         );
         let start = Instant::now();
+        #[cfg(target_os = "linux")]
+        let before = sleeps();
         sink.record(&record()).unwrap();
+        // 5 ms ごとの見直しなら 100 回ほど眠る。終了の知らせで待てば、起動・待ち・kill 後の回収の数回で済む（#6010）。
+        #[cfg(target_os = "linux")]
+        assert!(sleeps() - before < 30, "slept {} times", sleeps() - before);
         let took = start.elapsed();
         assert!(took >= Duration::from_millis(400), "{took:?}");
         assert!(took < Duration::from_secs(5), "{took:?}");
@@ -424,11 +430,22 @@ mod imp {
         wait_single_threaded();
     }
 
+    /// 呼び出しスレッドがこれまでに眠った回数（カーネルの計数）。
+    #[cfg(target_os = "linux")]
+    fn sleeps() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/status")
+            .expect("read status")
+            .lines()
+            .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("voluntary_ctxt_switches")
+    }
+
     /// `record_until` が絶対期限を過ぎてから戻るまでに許す超過分（REPAIR-5・SEC-4）。
     ///
     /// この試験の経路（主経路が止まり、期限が尽きる）では、期限後に残る待ちは回収待ちが `hard`（期限）へ
     /// 絞られて 0 回になり、代替経路・失敗通知・出し直しスレッドの join にも到達しない（`seen` が空であることで
-    /// 確定的に照合する）。実装が持つ有界の待ちは `POLL_INTERVAL`（5 ms）の端数だけである。
+    /// 確定的に照合する）。実装が持つ有界の待ちは、macOS の `POLL_INTERVAL`（5 ms）の端数だけである。
     /// 残りは実装が上限を課せないスケジューリングの遅れ（最後の `sleep` の起床遅れ・期限をまたぐ fork / kill /
     /// waitpid / poll / read の中断できない syscall・戻り後の `Instant::now()` までの遅れ）。
     /// 検出したい退行は「主経路の待ちが期限へ絞られず `GENEROUS_LIMIT`（5 秒）まで待つ」ことで、

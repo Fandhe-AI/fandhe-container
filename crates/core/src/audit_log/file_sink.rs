@@ -58,8 +58,8 @@ pub const NOTIFY_WAIT: Duration = Duration::from_millis(200);
 
 /// kill 後に子の回収を待つ上限。SIGKILL が効かない子（D 状態）は PID を [`pending`] に保持して諦める。
 const KILL_REAP_WAIT: Duration = Duration::from_secs(1);
-/// 子の終了を確認するポーリング間隔。
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+/// 子の終了を確認するポーリング間隔（pidfd が無い macOS。Linux は終了の知らせで待つ。[`wait_child`]）。
+#[cfg(target_os = "macos")]
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// 同時に未完了でいられる通知の出し直しスレッド数の上限（子で出せたと確認できなかったときの出し直し。
@@ -272,6 +272,41 @@ fn kill_via_handle(_handle: &ChildHandle) -> bool {
     false
 }
 
+/// 子の終了か `deadline` まで待つ（REPAIR-5）。戻り値は `waitpid` の status で、期限なら `None`。
+/// `None` は「未回収の自分の子だと直前に確かめた」ことも表す（kill の前提）。失敗は `waitpid` のもの。
+///
+/// 書き込みは 1 ms かからず終わるので、一定間隔の見直しでなく終了の知らせ（pidfd）で起きる（CORE-10・#6010）。
+#[cfg(target_os = "linux")]
+fn wait_child(
+    pid: u32,
+    handle: &ChildHandle,
+    deadline: Instant,
+) -> Result<Option<i32>, sys::SysError> {
+    use std::os::fd::AsFd;
+    crate::exec::wait_exit_until(handle.as_ref().map(AsFd::as_fd), deadline, || {
+        sys::wait_pid_nohang(pid)
+    })
+}
+
+/// macOS には pidfd が無いので [`POLL_INTERVAL`] ごとに確かめる（戻り値は Linux 版と同じ）。
+#[cfg(target_os = "macos")]
+fn wait_child(
+    pid: u32,
+    _handle: &ChildHandle,
+    deadline: Instant,
+) -> Result<Option<i32>, sys::SysError> {
+    loop {
+        if let Some(status) = sys::wait_pid_nohang(pid)? {
+            return Ok(Some(status));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(POLL_INTERVAL.min(left));
+    }
+}
+
 /// 子が結果（終了コード 1 バイト）を返す pipe を作る。戻り値は `(読み取り側, 書き込み側)`（両端とも
 /// close-on-exec・3 以上の番号）。
 ///
@@ -423,27 +458,20 @@ fn run_isolated_until(
     let handle = open_child_handle(pid);
     let clamp = |t: Instant| hard.map_or(t, |h| t.min(h));
     let deadline = clamp(Instant::now() + timeout);
-    loop {
-        match sys::wait_pid_nohang(pid) {
-            Ok(Some(status)) => return settle(&rx, decode_status(status)),
-            Ok(None) => {}
-            Err(sys::SysError::Os(e)) if e == sys::ECHILD => {
-                // 自動回収（`SIGCHLD` の `SIG_IGN`・`SA_NOCLDWAIT`）か他の回収者。終了済みなので kill しない。
-                return settle(&rx, IsolatedOutcome::Failed);
-            }
-            Err(_) => {
-                // 想定外の失敗（`WNOHANG` では `EINTR` にならず、実際には到達しない）。`Ok(None)` を確かめる前は
-                // pidfd が自分の子を指すとは限らない（fork から `pidfd_open` までに自動回収・pid 再利用が起き得る）
-                // ため、pidfd へも生の pid へも送らず、追跡して後続の呼び出しで回収する。
-                pending::track(pid, handle);
-                return settle(&rx, IsolatedOutcome::Failed);
-            }
+    match wait_child(pid, &handle, deadline) {
+        Ok(Some(status)) => return settle(&rx, decode_status(status)),
+        Ok(None) => {}
+        Err(sys::SysError::Os(e)) if e == sys::ECHILD => {
+            // 自動回収（`SIGCHLD` の `SIG_IGN`・`SA_NOCLDWAIT`）か他の回収者。終了済みなので kill しない。
+            return settle(&rx, IsolatedOutcome::Failed);
         }
-        if Instant::now() >= deadline {
-            break;
+        Err(_) => {
+            // 想定外の失敗（`WNOHANG` では `EINTR` にならず、実際には到達しない）。`Ok(None)` を確かめる前は
+            // pidfd が自分の子を指すとは限らない（fork から `pidfd_open` までに自動回収・pid 再利用が起き得る）
+            // ため、pidfd へも生の pid へも送らず、追跡して後続の呼び出しで回収する。
+            pending::track(pid, handle);
+            return settle(&rx, IsolatedOutcome::Failed);
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(POLL_INTERVAL.min(left));
     }
     // 期限超過。保持物（Linux の pidfd）経由で送る。送れなければ未回収の自分の子であることを確かめてから kill(2) する。
     if !kill_via_handle(&handle) {
@@ -456,12 +484,8 @@ fn run_isolated_until(
         }
     }
     let reap_deadline = clamp(Instant::now() + KILL_REAP_WAIT);
-    while Instant::now() < reap_deadline {
-        if !matches!(sys::wait_pid_nohang(pid), Ok(None)) {
-            return settle(&rx, IsolatedOutcome::TimedOut);
-        }
-        let left = reap_deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(POLL_INTERVAL.min(left));
+    if !matches!(wait_child(pid, &handle, reap_deadline), Ok(None)) {
+        return settle(&rx, IsolatedOutcome::TimedOut);
     }
     // SIGKILL でも回収できない子（D 状態等）。追跡して後続の呼び出しで回収する。
     pending::track(pid, handle);

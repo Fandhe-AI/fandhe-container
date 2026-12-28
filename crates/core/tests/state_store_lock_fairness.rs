@@ -10,7 +10,8 @@
 //! 上限を設け、超えたら kill して出力を失敗メッセージに含める（REPAIR-5・#2001）。
 //! `FileStateStore` は Linux 限定のため、全体を Linux 限定にする（他 OS の `open` は `Unimplemented`。
 //! `state_store` のモジュール doc「対応プラットフォーム」）。root 不要で既定のテスト集合で動く。
-//! 計測結果は `docs/design/measurements/state-lock-contention.md` に記録する。
+//! 計測結果は `docs/design/measurements/state-lock-contention.md` に記録する。待ち手がいないときに
+//! 間隔を空けないこと（CORE-10・#6010）も、ここで照合する。
 
 #[path = "support/reap.rs"]
 mod reap;
@@ -210,5 +211,45 @@ mod linux {
             "waiter starved: max wait {max:?}"
         );
         assert!(hammer_ok >= 1, "tight-loop writer made no progress");
+    }
+
+    /// 呼び出しスレッドがこれまでに眠った回数（カーネルの計数）。
+    fn sleeps() -> u64 {
+        fs::read_to_string("/proc/thread-self/status")
+            .expect("read status")
+            .lines()
+            .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("voluntary_ctxt_switches")
+    }
+
+    /// CORE-10・SUP-1・#6010: 続けての取り直しは、待ち手がいなければ眠らず、待ち手の印（状態ルートの
+    /// ディレクトリの共有 `flock`）があれば今までどおり間隔を空ける。
+    #[test]
+    fn core10_sup1_6010_reacquire_sleeps_only_while_another_process_waits() {
+        const OPS: u64 = 100;
+        let scratch =
+            crate::scratch_root::ScratchDir::new("fandhe-lock-idle", Duration::from_secs(10));
+        let root = scratch.path().join("state");
+        let store = open(&root);
+        create(&store, "web");
+        let request = GetStateRequest::new(cid("web"));
+        let slept = || {
+            let before = sleeps();
+            for _ in 0..OPS {
+                store.get(&request).unwrap();
+            }
+            sleeps() - before
+        };
+
+        let idle = slept();
+        let notice = fs::File::open(&root).unwrap();
+        notice.try_lock_shared().unwrap();
+        let contended = slept();
+        notice.unlock().unwrap();
+
+        // 毎回空けるなら約 100 回眠る。割り込みで 2 ms 以上止まった回は空けずに済むので、半分で分ける。
+        assert!(idle < OPS / 2, "slept {idle} times without a waiter");
+        assert!(contended >= OPS / 2, "slept only {contended} times");
     }
 }

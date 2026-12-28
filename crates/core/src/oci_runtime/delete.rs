@@ -160,6 +160,7 @@ impl DeleteOptions {
     /// 状態レコードの `imageRootfs.ownership` が `subordinate`（rootless の userns 展開で subuid 所有の
     /// inode を含む）のコンテナは、`SubordinateIds` でないと消せない。権限が無いとき、delete は状態を消した
     /// うえで木を残し、`image_rootfs_remove` の失敗として記録する。
+    /// ホスト所有の記録でも、範囲写像で起動したコンテナは subuid 所有の物を足しうるので `SubordinateIds` を渡す（#6005）。
     pub fn with_rootfs_privilege(mut self, privilege: ImageRootfsPrivilege) -> Self {
         self.rootfs_privilege = privilege;
         self

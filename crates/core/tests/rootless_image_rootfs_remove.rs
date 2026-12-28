@@ -8,6 +8,7 @@
 //!
 //! # シナリオ（成功時に `rootless_image_rootfs_remove: scenario <x> verified` を出す。各照合は `run` の各冒頭のコメント）
 //! - `a`・`b`: 記録が subordinate の木の delete（権限なしは残して `image_rootfs_remove` の失敗を記録・権限ありは消す）
+//! - `w`: 記録がホスト所有の木に、後から subuid 所有の中身が入ったとき（コンテナの書き込み）の delete（#6005）
 //! - `c`・`i2`・`i`: 公開済みで状態の無い木の孤児回収。確かめられないものは残して `AlreadyExists`
 //!   で拒否する（fail-closed）
 //! - `d`・`d2`・`f`: 展開途中の木の回収（`d2` は最上位自身が subuid 所有・0700 で、権限なしは `LockError`）
@@ -611,6 +612,28 @@ mod linux {
         assert_eq!(counts(&rec, "image_rootfs_remove"), (1, 0));
         assert!(!sb.rootfs().exists());
         println!("rootless_image_rootfs_remove: scenario b verified");
+        drop(store);
+        drop(sb);
+
+        // w: ホストの ID で作った記録（複製の create）でも、中身に subuid 所有の物が混ざれば、権限ありの delete は
+        // userns の中で消す（OCI-7・SEC-5・#6005）。
+        let sb = Sandbox::new("w");
+        let store = sb.store();
+        create(&sb, &store, &OpRecorder::new(), &host, false).expect("create (host)");
+        let record = store
+            .get(&GetStateRequest::new(ContainerId::new("c1").expect("id")))
+            .expect("state");
+        assert_eq!(
+            record.image_rootfs().map(|r| r.ownership()),
+            Some(ImageRootfsOwnership::HostIds)
+        );
+        assert_tree_is_subordinate_owned(&sb.rootfs());
+        let rec = OpRecorder::new();
+        let resp = delete(&store, &rec, sub.clone()).expect("delete");
+        assert_eq!(resp.image_rootfs(), CleanupOutcome::Removed);
+        assert_eq!(counts(&rec, "image_rootfs_remove"), (1, 0));
+        assert!(!sb.rootfs().exists());
+        println!("rootless_image_rootfs_remove: scenario w verified");
         drop(store);
         drop(sb);
 

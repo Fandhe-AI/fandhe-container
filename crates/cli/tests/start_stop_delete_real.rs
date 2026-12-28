@@ -24,7 +24,7 @@
 //! 起動オプション・cap・read-only の観測は `scenario_body`・`check_expected_masks`・`OPT_ROOT_RO_LINE` の doc、`state` と `kill` は
 //! `expect_state` の doc、成功行と失敗行の書式は `main` の doc、プローブの寿命と SIGTERM は `probe` の doc、
 //! named volume の中身と所有者（CRI-7・STACK-8・SEC-5・#4950）は `check_volume`、`up` → `down --volumes`（#5938）は
-//! `check_down_volumes`、共有の rootfs の作り直し（#5999）は `check_overlay_recreate` の doc を参照。
+//! `check_down_volumes`、共有・複製の rootfs の作り直し（#5999・#6005）は `check_rootfs_recreate` の doc を参照。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -244,6 +244,8 @@ mod linux {
     const SUBORDINATE_DIR: &str = "subordinate";
     /// `create --rootfs-overlay` のコンテナ ID（#5999）。
     const OVERLAY_CONTAINER: &str = "ssd.overlay";
+    /// `create --unpack` のコンテナ ID（#6005）。
+    const UNPACK_CONTAINER: &str = "ssd.unpack";
 
     /// コンテナ内で動くプローブ。SIGTERM のハンドラ（`_exit(43)` のみ）を登録してから `READY_TERM` を出して待つ。
     ///
@@ -668,7 +670,7 @@ mod linux {
                     "start_stop_delete_real: cli start under up wrote a named volume; down --volumes stopped and removed the container, then removed the volume and left only the lock in the volume root"
                 );
                 println!(
-                    "start_stop_delete_real: cli start wrote into a shared rootfs overlay; delete removed the write layer, including files of another uid when ids are mapped, and the same bundle was created again"
+                    "start_stop_delete_real: cli start wrote into a shared rootfs overlay and into an unpacked rootfs; delete removed both, including files of another uid when ids are mapped, and the same bundle was created again"
                 );
                 println!(
                     "start_stop_delete_real: cli start ran the container under the production launcher; stop recorded Stopped(43); delete left no cgroup, state dir, control socket or logs"
@@ -1797,9 +1799,18 @@ mod linux {
         // 18. `up` → `down --volumes`（STACK-8・CRI-7・SEC-5・#5938）
         check_down_volumes(&mut cleanup, &data_home, &volume_data)?;
         wait_supervisor_exit(&sup_needle, &root_needle, "the up supervisor to exit")?;
-        // 19. rootfs を共有するコンテナの作り直し（OCI-7・SEC-5・#5999）
-        check_overlay_recreate(&mut cleanup)?;
-        wait_supervisor_exit(&sup_needle, &root_needle, "the overlay supervisor to exit")?;
+        // 19. rootfs を共有・複製するコンテナの作り直し（OCI-7・SEC-5・#5999・#6005）
+        for (id, flag, written) in [
+            (
+                OVERLAY_CONTAINER,
+                "--rootfs-overlay",
+                ".fandhe-overlay/upper/vol",
+            ),
+            (UNPACK_CONTAINER, "--unpack", "rootfs/vol"),
+        ] {
+            check_rootfs_recreate(&mut cleanup, id, flag, written)?;
+            wait_supervisor_exit(&sup_needle, &root_needle, &format!("the {id} supervisor"))?;
+        }
         Ok(scope_present)
     }
 
@@ -2370,16 +2381,21 @@ mod linux {
         expect_empty_volume_root(data_home, "down without services")
     }
 
-    /// OCI-7・SEC-5・#5999: rootfs を共有するコンテナが subuid の所有の木を書き込みの層に残しても、`delete` が層ごと消し、
+    /// OCI-7・SEC-5・#5999・#6005: コンテナが subuid の所有の木を rootfs に残しても、`delete` が全部消し、
     /// 同じ bundle で作り直せること（`down` → `up` と同じ形）。
     ///
-    /// ボリュームを載せないので、プローブの `/vol` への書き込みは書き込みの層に残る。範囲の写像が無い環境では、
-    /// 実行ユーザーの所有の木で同じ手順を通す。
-    fn check_overlay_recreate(c: &mut Cleanup) -> Result<(), String> {
-        let images = c.work.join("overlay-images");
+    /// - `flag`: `create` の rootfs の用意のしかた。`written`: プローブの `/vol` への書き込みが残る、bundle からの経路
+    /// - 範囲の写像が無い環境では、実行ユーザーの所有の木で同じ手順を通す
+    fn check_rootfs_recreate(
+        c: &mut Cleanup,
+        id: &'static str,
+        flag: &str,
+        written: &str,
+    ) -> Result<(), String> {
+        let images = c.work.join(format!("{id}-images"));
         let (image, ld) = seed_probe_image(&images)?;
-        let bundle = c.work.join("overlay-bundle");
-        fs::create_dir(&bundle).map_err(|e| format!("mkdir overlay bundle: {e}"))?;
+        let bundle = c.work.join(format!("{id}-bundle"));
+        fs::create_dir(&bundle).map_err(|e| format!("mkdir {id} bundle: {e}"))?;
         let config = format!(
             r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs"}},
 "process":{{"user":{{"uid":0,"gid":0}},"args":["/probe","--container-probe"],"env":["LD_LIBRARY_PATH={ld}"],"cwd":"/"}},
@@ -2393,29 +2409,29 @@ mod linux {
             |args: &[&str]| run_cli(&cli, &[&["--root", &root], args].concat(), START_TIMEOUT);
         for round in ["first", "second"] {
             #[rustfmt::skip]
-            let create = ["create", "--image-root", images, "--image", &image, "--rootfs-overlay",
-                "--bundle", bundle_s, OVERLAY_CONTAINER];
-            expect_ok(&run(&create)?, &format!("{round} create --rootfs-overlay"))?;
-            c.up_ids = vec![OVERLAY_CONTAINER];
-            expect_ok(&run(&["start", OVERLAY_CONTAINER])?, "start (overlay)")?;
+            let create = ["create", "--image-root", images, "--image", &image, flag,
+                "--bundle", bundle_s, id];
+            expect_ok(&run(&create)?, &format!("{round} create {flag}"))?;
+            c.up_ids = vec![id];
+            expect_ok(&run(&["start", id])?, &format!("start ({id})"))?;
             wait_until(
                 STATE_TIMEOUT,
-                "logs to contain READY_TERM (overlay)",
+                &format!("logs to contain READY_TERM ({id})"),
                 || {
-                    run(&["logs", OVERLAY_CONTAINER])
+                    run(&["logs", id])
                         .is_ok_and(|o| o.stdout.lines().any(|l| l == "stdout READY_TERM"))
                 },
             )?;
-            check_subordinate_tree(&bundle.join(".fandhe-overlay/upper/vol"))?;
-            expect_ok(&run(&["stop", OVERLAY_CONTAINER])?, "stop (overlay)")?;
-            let out = run(&["delete", OVERLAY_CONTAINER])?;
+            check_subordinate_tree(&bundle.join(written))?;
+            expect_ok(&run(&["stop", id])?, &format!("stop ({id})"))?;
+            let out = run(&["delete", id])?;
             // stderr は照合しない（supervisor が終わる前なら、ログの削除の警告が出うる）。
-            expect_ok_code(&out, "delete (overlay)")?;
+            expect_ok_code(&out, &format!("delete ({id})"))?;
             c.up_ids.clear();
             let left = list_prefixed(&bundle, "")?;
             if left != ["config.json"] {
                 return Err(format!(
-                    "bundle after {round} delete: {left:?}; stderr={:?}",
+                    "bundle after {round} delete ({flag}): {left:?}; stderr={:?}",
                     out.stderr
                 ));
             }

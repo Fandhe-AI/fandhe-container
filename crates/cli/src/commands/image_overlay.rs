@@ -9,7 +9,7 @@
 //! 範囲写像の未展開の下位層は user namespace の子の中で展開する（[`extract_in_userns`]。SEC-5・#5494）。
 //!
 //! delete は upper・work・空の rootfs を消す（core の `remove_overlay_dirs`）。範囲写像のコンテナは upper に subuid 所有の
-//! 物を残しうるので、CLI の delete は user namespace の子の中で消す（[`delete_options_for`]。#5999）。
+//! 物を残しうるので、CLI の delete は user namespace の子の中で消す（複製の rootfs も同じ。[`delete_options_for`]。#5999）。
 //!
 //! `image rm`・`image prune` の後の回収は [`reclaim_after_image_gc`]（範囲写像の木は user namespace の子の中で消す）。
 
@@ -24,6 +24,8 @@ use fandhe_container_core::oci_runtime::{
 };
 #[cfg(target_os = "linux")]
 use fandhe_container_core::oci_runtime::{ImageRootfsPrivilege, UsernsChildCode};
+#[cfg(target_os = "linux")]
+use fandhe_container_core::traits::ContainerState;
 use fandhe_container_core::traits::{ErrorCode, StateRecord, TraitError};
 use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::{
@@ -421,20 +423,25 @@ fn subordinate_source() -> Option<SubordinateSource> {
 
 /// `record` のコンテナを delete するときの設定（OCI-7・SEC-5・#5999）。
 ///
-/// 共有の rootfs（書き込みの層）を持ち、範囲写像なら user namespace の子の中で消す。前提: 呼び出しプロセスは単一スレッド
-/// （CLI の delete）。満たさない・子に入れないときは、core が層を残して `Kept` を返す（delete は警告を出して成功する）。
+/// 範囲写像なら、共有の rootfs の書き込みの層と、起動した複製（`create --unpack`）の rootfs を user namespace の子の中で
+/// 消す。前提: 呼び出しプロセスは単一スレッド（CLI の delete）。満たさない・子に入れないときは、core が木を残して `Kept` を
+/// 返す（delete は警告を出して成功する）。
 pub(super) fn delete_options_for(record: &StateRecord) -> DeleteOptions {
     delete_options_with(record, subordinate_source)
 }
 
-/// [`delete_options_for`] の本体。`source`（範囲写像の入力元）は、書き込みの層を持つ記録のときだけ解決する。
+/// [`delete_options_for`] の本体。`source`（範囲写像の入力元）は、subuid 所有の物が混ざりうる記録のときだけ解決する。
+///
+/// 複製は実行ユーザーの所有で展開するので、起動する前（`Created`）はホストの実効 ID で消せる。user namespace に
+/// 入れないホストでも、起動していない複製を消せるようにここで分ける（#6005）。
 fn delete_options_with(
     record: &StateRecord,
     source: impl FnOnce() -> Option<SubordinateSource>,
 ) -> DeleteOptions {
     let options = DeleteOptions::new();
     #[cfg(target_os = "linux")]
-    if record.rootfs_overlay().is_some()
+    if (record.rootfs_overlay().is_some()
+        || (record.image_rootfs().is_some() && record.status().state() != ContainerState::Created))
         && let Some(source) = source()
     {
         return options.with_rootfs_privilege(ImageRootfsPrivilege::SubordinateIds(source));

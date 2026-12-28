@@ -86,6 +86,7 @@ pub mod net_plugin_rpc;
 pub mod netns_dial;
 #[cfg(target_os = "linux")]
 pub mod netns_holder;
+mod notified_thread;
 #[cfg(target_os = "linux")]
 pub mod pasta_attach;
 mod pid_share;

@@ -2615,12 +2615,12 @@ jobs:
           }
           code='[A-Z][A-Za-z]+'
           # 二者択一（rslave-bind・p2/r3/r4 の start refused）と root 専用の行は select に入れない。
-          # --min は導出件数の見込み（A 31〔W-net を #2875、W-shm を #4822、DV の 2 行を #4888、W-uts を #4609、
-          # OV を #5395 で追加。実測は CI の --summary で確認〕・
-          # B 9・C 2・D 2・E 1）で、select の書き損じによる取りこぼしを防ぐ。
+          # --min は導出件数の見込み（A 32〔W-net を #2875、W-shm を #4822、DV の 2 行を #4888、W-uts を #4609、
+          # OV を #5395、B3 を #6022 で追加。実測は CI の --summary で確認〕・
+          # B 10・C 2・D 2・E 1）で、select の書き損じによる取りこぼしを防ぐ。
           # 定数の出典は production_launcher.rs の const（HOSTNAME・BIND_DEST・LO_TMPFS_DEST・WANT・EXIT_CODE）と scenario_k の配列。
           # A: 位置プレースホルダの無い行（最終行・正常系・説明行）。rslave-bind は到達だけを --require で照合する
-          sel_a='^production_launcher: (pid1, default |scenario=(ok|bind-mount|multithreaded-refused|j|k'
+          sel_a='^production_launcher: (pid1, default |scenario=(ok|bind-mount|multithreaded-refused|j|k|pids-max-one'
           sel_a+='|working-dir|dropped-handle-confirmed'
           sel_a+='|bare-name|cwd-relative|user-applied|groups-applied) |launch options |readonly rootfs '
           sel_a+='|injected secret '
@@ -2633,11 +2633,11 @@ jobs:
             --subst WANT=4194304 --subst-re host_before='[0-9]+' --subst EXIT_CODE=7 \
             --subst name=unshare,ptrace,kexec_load \
             --subst-re host_uid='[0-9]+' --subst-re host_gids='[0-9]+,[0-9]+' \
-            --require 'production_launcher: scenario=rslave-bind host=' --min 31 --summary
+            --require 'production_launcher: scenario=rslave-bind host=' --min 32 --summary
           # B: code={:?} が 1 つの拒否系。exec-failure の case/code/phase の組は --require で値まで照合する
           ef='production_launcher: scenario=exec-failure'
           ef_tail='state=created audit=0 children=0'
-          sel_b='^production_launcher: scenario=(failed-launch|bind-over-protected-path-refused'
+          sel_b='^production_launcher: scenario=(failed-launch|vanished-cgroup|bind-over-protected-path-refused'
           sel_b+='|state-root-moved-after-start'
           sel_b+='|working-dir-refused|user-unmapped-refused|groups-single-id-refused|exec-failure) '
           check --select "${sel_b}" \
@@ -2645,7 +2645,7 @@ jobs:
             --subst-re case='[a-z-]+' --subst-re phase='[a-z]+' \
             --require "${ef} case=loader-missing code=NotFound phase=prepare ${ef_tail}" \
             --require "${ef} case=not-executable code=PermissionDenied phase=execveat ${ef_tail}" \
-            --require "${ef} case=garbage code=InvalidArgument phase=execveat ${ef_tail}" --min 9
+            --require "${ef} case=garbage code=InvalidArgument phase=execveat ${ef_tail}" --min 10
           # C / D: {label} の値の集合が異なるので別呼び出し
           check --select '^production_launcher: scenario=state-root-bind-refused ' \
             --subst label=direct,symlink --subst-pos-re "${code}" --min 2

@@ -2384,7 +2384,8 @@ mod linux {
     /// 同じ bundle で作り直せること（`down` → `up` と同じ形）。
     ///
     /// - `flag`: `create` の rootfs の用意のしかた。`written`: プローブの `/vol` への書き込みが残る、bundle からの経路
-    /// - 共有（`--rootfs-overlay`）では upper・work を user namespace の子 1 つで消し、共有の lower に触れない（#6017）
+    /// - 共有（`--rootfs-overlay`）では upper・work の subuid の所有の物を user namespace の子 1 つで消し、共有の lower に
+    ///   触れない（#6017・#6045）
     /// - 範囲の写像が無い環境では、実行ユーザーの所有の木で同じ手順を通す
     /// - 2 回とも同じコンテナ ID を使う。1 回目のログが残ると 2 回目の `READY_TERM` の待ちが早く通るため、supervisor
     ///   （`sup_needle`）の終わりを待ってから `delete` し、ログの削除の警告が無いことも照合する（REPAIR-12・#6003）

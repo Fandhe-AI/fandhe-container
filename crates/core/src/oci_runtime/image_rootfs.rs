@@ -759,7 +759,13 @@ pub(crate) fn remove_bundle_relative_tree_until(
 }
 
 /// 複数の木（相対経路と作成時の (dev, ino)）を、並べた順に [`remove_bundle_relative_tree_until`] と同じ規則で消す。
-/// `SubordinateIds` でも、user namespace の子は全部で 1 つだけ作る（CORE-10・OCI-2・SEC-5）。
+///
+/// `SubordinateIds` の実行場所（CORE-10・OCI-2・SEC-5・#6045）:
+///
+/// - まずホストの実効 ID で、実効 uid の所有の物だけを消す。全部消せれば user namespace の子を作らない
+///   （コンテナの uid 0 は実効 uid に写るので、子の中で消すのと結果は同じ。照合・マウント・期限の確かめも同じ）
+/// - 別の uid の物に当たったら触らずに止め、残りを子に渡す。子は全部で 1 つだけ作る
+/// - 子に入れないホストでは、実効 uid の所有の物だけが消えた状態で失敗を返すことがある
 ///
 /// - 照合: 全部の木を消し始める前に確かめ、どれかが違えば何も消さない。消す直前にも 1 つずつ照合し直す
 /// - 途中の木で失敗・期限切れになったら、そこで止める（先の木は消えている）
@@ -902,6 +908,23 @@ mod imp {
         Unchecked,
         /// 記録のトークンと照合する。`None`（記録欠落）は拒否する。
         Token(Option<&'a str>),
+    }
+
+    /// 木を消す走査の条件と、見た項目の数。
+    struct Walk {
+        root_dev: u64,
+        root_mnt: u64,
+        /// `Some` なら、この uid の所有でない物に当たったところで触らずに止まる（SEC-5）。
+        only_uid: Option<u32>,
+        deadline: Option<Instant>,
+        seen: usize,
+    }
+
+    impl Walk {
+        /// `fd` の実体に手を付けてよいか。所有者を読めなければ付けない。
+        fn may_touch(&self, fd: BorrowedFd<'_>) -> bool {
+            self.only_uid.is_none_or(|uid| fd_owner(fd) == Some(uid))
+        }
     }
 
     pub(super) fn token(b: &Backing) -> Result<String, TraitError> {
@@ -2298,7 +2321,7 @@ mod imp {
             ImageRootfsPrivilege::SubordinateIds(source) => {
                 remove_tree_in_userns(source, parent, name, identity, owner, deadline)
             }
-            _ => remove_tree_at_until(parent, name, identity, owner, deadline),
+            _ => remove_tree_at_until(parent, name, identity, owner, None, deadline),
         }
     }
 
@@ -2550,7 +2573,7 @@ mod imp {
                 }
             }
             remove_exit_code(remove_tree_at_until(
-                parent, name, identity, owner, deadline,
+                parent, name, identity, owner, None, deadline,
             ))
         })
         .map_err(removal_spawn_error)?;
@@ -2595,16 +2618,17 @@ mod imp {
         identity: (u64, u64),
         owner: Owner<'_>,
     ) -> Result<RecordedRootfsRemoval, TraitError> {
-        remove_tree_at_until(parent, name, identity, owner, None)
+        remove_tree_at_until(parent, name, identity, owner, None, None)
     }
 
     /// [`remove_tree_at`] に絶対期限を足したもの。木の走査はエントリごとに期限を確かめ、過ぎたら
-    /// [`ErrorCode::Timeout`] で止まる（REPAIR-5）。
+    /// [`ErrorCode::Timeout`] で止まる（REPAIR-5）。`only_uid` は [`Walk::only_uid`]。
     fn remove_tree_at_until(
         parent: BorrowedFd<'_>,
         name: &CString,
         identity: (u64, u64),
         owner: Owner<'_>,
+        only_uid: Option<u32>,
         deadline: Option<Instant>,
     ) -> Result<RecordedRootfsRemoval, TraitError> {
         // 所有トークン照合の一時的な chmod など、木に手を入れる前に確かめる。
@@ -2629,6 +2653,16 @@ mod imp {
         if mount_id(parent) != Some(root_mnt) {
             return Err(refuse());
         }
+        let mut walk = Walk {
+            root_dev,
+            root_mnt,
+            only_uid,
+            deadline,
+            seen: 0,
+        };
+        if !walk.may_touch(root.as_fd()) {
+            return Err(remove_failed());
+        }
         // 作成世代の照合（inode の再利用で作り直された別のディレクトリを消さない）。記録欠落・不一致・
         // 印の欠落はいずれも拒否する（fail-closed）。
         if let Owner::Token(expected) = owner {
@@ -2652,8 +2686,7 @@ mod imp {
                 return Err(refuse());
             }
         }
-        let mut seen = 0usize;
-        remove_children(root.as_fd(), root_dev, root_mnt, 0, &mut seen, deadline)?;
+        remove_children(root.as_fd(), 0, &mut walk)?;
         match sys::remove_dir_at(parent, name) {
             Ok(()) => Ok(RecordedRootfsRemoval::Removed),
             Err(SysError::Os(n)) if n == sys::ENOENT => Ok(RecordedRootfsRemoval::Removed),
@@ -2726,23 +2759,46 @@ mod imp {
                 // 待ちの上限は木ごとに足す（1 つずつ子を作るのと同じ長さ）。
                 let count = u32::try_from(trees.len()).unwrap_or(u32::MAX);
                 let budget = USERNS_REMOVE_BUDGET.saturating_mul(count);
-                let code =
-                    spawn_in_userns_until(source, budget, deadline, || remove_exit_code(remove()))
-                        .map_err(removal_spawn_error)?;
-                removal_outcome(code, false)?.into_removal()
+                remove_owned_first(sys::effective_uid(), budget, deadline, remove, || {
+                    let code = spawn_in_userns_until(source, budget, deadline, || {
+                        remove_exit_code(remove(None, deadline))
+                    })
+                    .map_err(removal_spawn_error)?;
+                    removal_outcome(code, false)?.into_removal()
+                })
             }
-            _ => remove(),
+            _ => remove(None, deadline),
         })
     }
+
+    /// 呼び出し元の権限で `euid` の所有の物だけを消し、消し切れなければ残りを `child` に渡して、その結果を返す。
+    ///
+    /// `child`（user namespace の子。作るだけで約 3 ms かかる）を、subuid の所有の物が無い木では作らない（CORE-10・SEC-5）。
+    /// 期限切れは渡さずに返す。`deadline` が無くても、子と同じ `budget` で止める（REPAIR-5）。
+    fn remove_owned_first(
+        euid: u32,
+        budget: std::time::Duration,
+        deadline: Option<Instant>,
+        remove: &RemoveTrees<'_>,
+        child: impl FnOnce() -> Result<RecordedRootfsRemoval, TraitError>,
+    ) -> Result<RecordedRootfsRemoval, TraitError> {
+        let limit = Instant::now() + budget;
+        match remove(Some(euid), Some(deadline.map_or(limit, |d| d.min(limit)))) {
+            Err(e) if e.code() != ErrorCode::Timeout => child(),
+            done => done,
+        }
+    }
+
+    /// 照合済みの木を消す処理。引数は [`Walk::only_uid`] と期限。
+    type RemoveTrees<'a> =
+        dyn Fn(Option<u32>, Option<Instant>) -> Result<RecordedRootfsRemoval, TraitError> + 'a;
 
     /// 全部の木を照合してから、残っている木を消す処理を `run` へ 1 回だけ渡す（どれも無ければ呼ばない）。
     fn remove_relative_trees_with(
         bundle: BorrowedFd<'_>,
         trees: &[(&Path, (u64, u64))],
         deadline: Option<Instant>,
-        run: impl FnOnce(
-            &dyn Fn() -> Result<RecordedRootfsRemoval, TraitError>,
-        ) -> Result<RecordedRootfsRemoval, TraitError>,
+        run: impl FnOnce(&RemoveTrees<'_>) -> Result<RecordedRootfsRemoval, TraitError>,
     ) -> Result<RecordedRootfsRemoval, TraitError> {
         let mut found = Vec::with_capacity(trees.len());
         for &(rel, expected) in trees {
@@ -2757,12 +2813,13 @@ mod imp {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(deadline_exceeded());
         }
-        run(&|| {
+        run(&|only_uid, deadline| {
             let mut outcome = RecordedRootfsRemoval::NotPresent;
             for (parent, name, identity) in &found {
                 let parent = parent.as_ref().map_or(bundle, |f| f.as_fd());
+                let owner = Owner::Unchecked;
                 let removed =
-                    remove_tree_at_until(parent, name, *identity, Owner::Unchecked, deadline)?;
+                    remove_tree_at_until(parent, name, *identity, owner, only_uid, deadline)?;
                 if matches!(removed, RecordedRootfsRemoval::Removed) {
                     outcome = removed;
                 }
@@ -2823,11 +2880,8 @@ mod imp {
     /// 列挙と chmod は `/proc/self/fd/N` 経由（magic link は fd の実体へ解決され、経路は再解決されない）。
     fn remove_children(
         dir: BorrowedFd<'_>,
-        root_dev: u64,
-        root_mnt: u64,
         depth: usize,
-        seen: &mut usize,
-        deadline: Option<Instant>,
+        walk: &mut Walk,
     ) -> Result<(), TraitError> {
         if depth > CLEANUP_MAX_DEPTH {
             return Err(remove_failed());
@@ -2835,7 +2889,7 @@ mod imp {
         let proc_path = format!("/proc/self/fd/{}", dir.as_raw_fd());
         let (dev, _, is_dir, mode) = fstat(dir).map_err(|_| remove_failed())?;
         // 別ファイルシステム・別マウント（同一 FS の bind mount を含む）を跨がない。
-        if !is_dir || dev != root_dev || mount_id(dir) != Some(root_mnt) {
+        if !is_dir || dev != walk.root_dev || mount_id(dir) != Some(walk.root_mnt) {
             return Err(remove_failed());
         }
         if mode & 0o700 != 0o700 {
@@ -2847,42 +2901,26 @@ mod imp {
         let mut marker_deferred = false;
         for entry in std::fs::read_dir(&proc_path).map_err(|_| remove_failed())? {
             let entry = entry.map_err(|_| remove_failed())?;
-            *seen += 1;
-            if *seen > CLEANUP_MAX_ENTRIES {
+            walk.seen += 1;
+            if walk.seen > CLEANUP_MAX_ENTRIES {
                 return Err(remove_failed());
             }
             // 期限を過ぎたらここで止める。木と最上位の印は残り、再実行で続きから消せる（REPAIR-5）。
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            if walk.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(deadline_exceeded());
             }
             if depth == 0 && entry.file_name() == OsStr::new(super::OWNER_TOKEN_FILE) {
                 marker_deferred = true;
                 continue;
             }
-            remove_entry(
-                dir,
-                &entry.file_name(),
-                root_dev,
-                root_mnt,
-                depth,
-                seen,
-                deadline,
-            )?;
+            remove_entry(dir, &entry.file_name(), depth, walk)?;
         }
         if marker_deferred {
             // 印は最後に消す。ここで期限が過ぎていれば印を残す（次の回収が木を見分けられる）。
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            if walk.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(deadline_exceeded());
             }
-            remove_entry(
-                dir,
-                OsStr::new(super::OWNER_TOKEN_FILE),
-                root_dev,
-                root_mnt,
-                depth,
-                seen,
-                deadline,
-            )?;
+            remove_entry(dir, OsStr::new(super::OWNER_TOKEN_FILE), depth, walk)?;
         }
         Ok(())
     }
@@ -2891,11 +2929,8 @@ mod imp {
     fn remove_entry(
         dir: BorrowedFd<'_>,
         file_name: &OsStr,
-        root_dev: u64,
-        root_mnt: u64,
         depth: usize,
-        seen: &mut usize,
-        deadline: Option<Instant>,
+        walk: &mut Walk,
     ) -> Result<(), TraitError> {
         let name = cstr(file_name)?;
         let child = match sys::open_path_nofollow_at(dir, &name) {
@@ -2903,14 +2938,14 @@ mod imp {
             Err(SysError::Os(n)) if n == sys::ENOENT => return Ok(()),
             Err(_) => return Err(remove_failed()),
         };
-        if mount_id(child.as_fd()) != Some(root_mnt) {
+        if mount_id(child.as_fd()) != Some(walk.root_mnt) || !walk.may_touch(child.as_fd()) {
             return Err(remove_failed());
         }
         let is_child_dir = fstat(child.as_fd())
             .map(|(_, _, d, _)| d)
             .map_err(|_| remove_failed())?;
         if is_child_dir {
-            remove_children(child.as_fd(), root_dev, root_mnt, depth + 1, seen, deadline)?;
+            remove_children(child.as_fd(), depth + 1, walk)?;
             sys::remove_dir_at(dir, &name).map_err(|_| remove_failed())?;
         } else {
             sys::remove_file_at(dir, &name).map_err(|_| remove_failed())?;
@@ -3122,7 +3157,7 @@ mod imp {
             let bundle = File::open(dir).unwrap();
             let r = remove_relative_trees_with(bundle.as_fd(), &trees, deadline, |remove| {
                 runs.set(runs.get() + 1);
-                remove()
+                remove(None, deadline)
             });
             let r = r
                 .map(|r| matches!(r, RecordedRootfsRemoval::Removed))
@@ -3179,19 +3214,98 @@ mod imp {
             reopen(&dir);
         }
 
+        /// 写像を解決できない（user namespace の子を作れない）`SubordinateIds` で消す。
+        fn remove_without_userns(
+            dir: &Path,
+            ids: [(u64, u64); 2],
+        ) -> Result<RecordedRootfsRemoval, TraitError> {
+            let none = Path::new("/nonexistent/subid");
+            let source = SubordinateIdSource::with_id_files(None, none, none).unwrap();
+            remove_relative_trees(
+                File::open(dir).unwrap().as_fd(),
+                &[(Path::new(TREES[0]), ids[0]), (Path::new(TREES[1]), ids[1])],
+                &ImageRootfsPrivilege::SubordinateIds(source),
+                None,
+            )
+        }
+
         /// 消す木が無い再実行の delete は、写像を解決できないホストでも成功のまま。
         #[test]
         fn oci2_sec5_missing_trees_need_no_user_namespace() {
             let (_s, dir) = crate::test_support::scratch_child("fandhe-rel-trees", "none");
-            let none = Path::new("/nonexistent/subid");
-            let source = SubordinateIdSource::with_id_files(None, none, none).unwrap();
-            let r = remove_relative_trees(
-                File::open(&dir).unwrap().as_fd(),
-                &[(Path::new(TREES[0]), (1, 1)), (Path::new(TREES[1]), (1, 2))],
-                &ImageRootfsPrivilege::SubordinateIds(source),
-                None,
-            );
+            let r = remove_without_userns(&dir, [(1, 1), (1, 2)]);
             assert!(matches!(r, Ok(RecordedRootfsRemoval::NotPresent)), "{r:?}");
+        }
+
+        /// 実効 uid の所有だけの木は、user namespace の子を作らずに消す。
+        #[test]
+        fn core10_sec5_trees_of_the_effective_uid_need_no_user_namespace() {
+            let (_s, dir) = bundle();
+            let r = remove_without_userns(&dir, ids(&dir));
+            assert!(matches!(r, Ok(RecordedRootfsRemoval::Removed)), "{r:?}");
+            assert_eq!(left(&dir), [false, false]);
+        }
+
+        /// `euid` を実効 uid と見なして、先にその所有の物だけを消す。`child` を呼んだ回数と、その時点で残る木も返す。
+        fn owned_first(
+            dir: &Path,
+            euid: u32,
+            deadline: Option<Instant>,
+        ) -> (Result<bool, ErrorCode>, Vec<[bool; 2]>) {
+            let mut children = Vec::new();
+            let ids = ids(dir);
+            let trees = [(Path::new(TREES[0]), ids[0]), (Path::new(TREES[1]), ids[1])];
+            let bundle = File::open(dir).unwrap();
+            let r = remove_relative_trees_with(bundle.as_fd(), &trees, None, |remove| {
+                remove_owned_first(euid, USERNS_REMOVE_BUDGET, deadline, remove, || {
+                    children.push(left(dir));
+                    remove(None, None)
+                })
+            });
+            let r = r
+                .map(|r| matches!(r, RecordedRootfsRemoval::Removed))
+                .map_err(|e| e.code());
+            (r, children)
+        }
+
+        /// 別の uid の所有の木には触らず（モードも変えない）、1 つの子に全部渡す。
+        #[test]
+        fn sec5_trees_of_another_uid_are_left_to_one_child() {
+            let (_s, dir) = bundle();
+            let other = sys::effective_uid() + 1;
+            assert_eq!(owned_first(&dir, other, None), (Ok(true), vec![[true; 2]]));
+            assert_eq!(left(&dir), [false, false]);
+        }
+
+        /// 走査の途中で会った別の uid の物は、ファイルもディレクトリも消さず、モードも変えない。
+        #[test]
+        fn sec5_entries_of_another_uid_are_not_touched() {
+            let (_s, dir) = bundle();
+            for (tree, name) in [("o/upper", "f"), ("o/work", "work")] {
+                let fd = File::open(dir.join(tree)).unwrap();
+                let before = std::fs::symlink_metadata(dir.join(tree).join(name)).unwrap();
+                let mut walk = Walk {
+                    root_dev: before.dev(),
+                    root_mnt: mount_id(fd.as_fd()).unwrap(),
+                    only_uid: Some(sys::effective_uid() + 1),
+                    deadline: None,
+                    seen: 0,
+                };
+                assert!(remove_children(fd.as_fd(), 0, &mut walk).is_err());
+                let after = std::fs::symlink_metadata(dir.join(tree).join(name)).unwrap();
+                assert_eq!((before.ino(), before.mode()), (after.ino(), after.mode()));
+            }
+            reopen(&dir);
+        }
+
+        /// 期限切れは子に渡さない。
+        #[test]
+        fn repair5_an_expired_deadline_is_not_handed_to_a_child() {
+            let (_s, dir) = bundle();
+            let r = owned_first(&dir, sys::effective_uid(), Some(Instant::now()));
+            assert_eq!(r, (Err(ErrorCode::Timeout), vec![]));
+            assert_eq!(left(&dir), [true, true]);
+            reopen(&dir);
         }
     }
 

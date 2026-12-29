@@ -130,6 +130,9 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
   - 残り: 印を消してから `.fandhe-overlay` を `rmdir` するまでに落ちると、空の `.fandhe-overlay` が残り、同じ bundle の次の create は `AlreadyExists` になる（手動で消す）
   - 権限: CLI の delete は、overlay の記録で範囲写像を使える環境なら user namespace の子の中で消す（コンテナの uid 0 以外が書いた物は subuid の所有で、
     ホストの実効 ID では消せない。SEC-5・#5999）。子に入れなければホストの権限で消し直さず `Kept` にする
+    - upper・work は、先にホストの実効 ID で、実効 uid の所有の物だけを消す（CORE-10・#6045）。コンテナの uid 0 は実効 uid に写るので、
+      子の中で消すのと結果は同じで、照合・マウント・期限の確かめも同じ。全部消せれば子を作らない（子 1 つに約 3 ms かかる）
+    - 別の uid の物に当たったら触らずに止め、残りを子に渡す。このとき子に入れなければ、実効 uid の所有の物の一部が消えた状態で `Kept` になる
 - **作成世代の証跡**（`RootfsOverlayOwner`。core の `with_bundle_rootfs_overlay` の経路だけ）: create は upper・work を作った後に
   `.fandhe-overlay/.fandhe-overlay-owner`（中身はトークン 1 行・umask に依らず 0400・リンク非追従の排他作成・ファイルと親ディレクトリを sync。`.fandhe-overlay`・work も umask に依らず 0700、rootfs・upper は 0755）を書き、トークンと upper・work・rootfs の
   (dev, ino) を state.json の `rootfsOverlay.owner` に記録する。rootfs は mkdir の直後（overlay を載せる前）の下のディレクトリの値。印は upper・work の外に置き、コンテナから見えない

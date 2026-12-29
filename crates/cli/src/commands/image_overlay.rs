@@ -10,6 +10,7 @@
 //!
 //! delete は upper・work・空の rootfs を消す（core の `remove_overlay_dirs`）。範囲写像のコンテナは upper に subuid 所有の
 //! 物を残しうるので、CLI の delete は user namespace の子の中で消す（複製の rootfs も同じ。[`delete_options_for`]。#5999）。
+//! upper・work に実効 uid の所有の物しか無ければ、core は子を作らずに消す（#6045）。
 //!
 //! `image rm`・`image prune` の後の回収は [`reclaim_after_image_gc`]（範囲写像の木は user namespace の子の中で消す）。
 
@@ -425,7 +426,7 @@ fn subordinate_source() -> Option<SubordinateSource> {
 ///
 /// 範囲写像なら、共有の rootfs の書き込みの層と、起動した複製（`create --unpack`）の rootfs を user namespace の子の中で
 /// 消す。前提: 呼び出しプロセスは単一スレッド（CLI の delete）。満たさない・子に入れないときは、core が木を残して `Kept` を
-/// 返す（delete は警告を出して成功する）。
+/// 返す（delete は警告を出して成功する）。書き込みの層のうち実効 uid の所有の物は、core が子を作る前に消す（#6045）。
 pub(super) fn delete_options_for(record: &StateRecord) -> DeleteOptions {
     delete_options_with(record, subordinate_source)
 }

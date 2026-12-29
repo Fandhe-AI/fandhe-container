@@ -27,10 +27,10 @@
 use std::path::Path;
 
 use super::{
-    FailedAttachClaim, HostGeneration, MemberId, NetError, NetErrorCode, NetOpKind, NetnsDirRecord,
-    NetworkDeleteReport, NetworkLockGuard, PortRegistry, RecordedError, check_member_owned,
-    precondition, record_net_op, require_exclusive_guard, require_no_attach_claim,
-    settled_realized,
+    CreatedPin, FailedAttachClaim, HostGeneration, MemberId, NetError, NetErrorCode, NetOpKind,
+    NetnsDirRecord, NetworkDeleteReport, NetworkLockGuard, PortRegistry, RecordedError,
+    check_member_owned, precondition, record_net_op, require_exclusive_guard,
+    require_no_attach_claim, settled_realized,
 };
 
 /// 記録だけからメンバー 1 件を、再起動をまたいで切り離す本体（OS 非依存。カーネルの照会・pin の除去は `run`）。
@@ -107,7 +107,10 @@ where
         realized.token(),
         rec.endpoint(),
         rec.token(),
-        rec.pin(),
+        rec.pin().map(|id| CreatedPin {
+            id,
+            dir: dir.dir_id(),
+        }),
         true,
         true,
         false,

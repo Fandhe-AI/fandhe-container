@@ -114,7 +114,7 @@ pub(super) fn format_prefix(p: &IpPrefix) -> String {
 }
 
 /// `dev:ino` の正準形（10 進・先頭 0 なし）を読む。
-pub(super) fn parse_dir_id(s: &str) -> Result<(u64, u64), NetError> {
+pub(crate) fn parse_dir_id(s: &str) -> Result<(u64, u64), NetError> {
     let malformed = || bad("network record directory id is malformed");
     let (dev, ino) = s.split_once(':').ok_or_else(malformed)?;
     let dev: u64 = dev.parse().map_err(|_| malformed())?;

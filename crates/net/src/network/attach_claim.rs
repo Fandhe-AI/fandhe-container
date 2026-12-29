@@ -9,23 +9,27 @@
 //!
 //! # 記録の版
 //!
-//! - v1: 資源のフラグ（veth・netns の pin・quarantine）だけ。DNAT ルールを持たない請求書は常に v1 で符号化し、
+//! - v1: 資源のフラグ（veth・netns の pin・quarantine）だけ。DNAT ルールも置き場も持たない請求書は v1 で符号化し、
 //!   保存済みの v1 を復号して再び符号化してもバイト単位で同じになる（内容照合の削除・比較交換を壊さない）。
 //! - v2: v1 の 9 行に、`table-handle=`（DNAT ルールを投入した専用テーブルのハンドル）と `rule=`（公開 1 件の
 //!   受け口と `prerouting`・`output` のルールハンドル。1〜`MAX_PORT_PUBLISHES` 行）を足す。`detach_container` の
 //!   公開の個別解除が失敗して DNAT ルールが残りうるときだけ載り、再起動後も `reclaim_failed_attach` が
 //!   テーブルの所有と実体の同一性を確かめてからハンドル指定で消す。旧バイナリは v2 を版の不一致として拒否する
 //!   （fail-closed。v2 から v1 への引き戻しは非対応）。
-//! - attach の巻き戻し（`from_error`）の請求書は常に v1（NET-1・NET-3）。投入が成功すれば attach は `Ok` で
+//! - v3: v1 の 9 行に、`pin-dir=`（pin を作った置き場の `st_dev:st_ino`）を足す。DNAT ルールが無く、pin の
+//!   識別子を控えられた請求書だけに載る。別のディレクトリを見て「pin は無い」と取り違えないための記録で、
+//!   照合はまだ実装していない（NET-1・SEC-1）。旧バイナリは v2 と同じく版の不一致として拒否する。
+//! - attach の巻き戻し（`from_error`）の請求書は DNAT ルールを持たない（NET-1・NET-3）。投入が成功すれば attach は `Ok` で
 //!   巻き戻す後段が無く、結果不明の投入は `NftApplyFailure` がハンドルを持たず、記録の無い経路もテーブル
 //!   ハンドルを持たない（`ClaimedRules` はテーブルハンドルが必須）。世代を証明できないハンドルで DELRULE を
 //!   送ると別のルールを消しうるため、自動回収はせず quarantine と手動回収に倒す。
 //!
 //! 記録は信頼しない入力として扱い、最終的な所有の判定はカーネル側の別名（`host_owner_token`）と
-//! master の一致で行う。netns の pin の置き場は記録に載せず、呼び出し側の固定設定から受ける。
+//! master の一致で行う。netns の pin の置き場のパスは記録に載せず、呼び出し側の固定設定から受ける。
 
 use crate::error::NetError;
 use crate::network_store::member::{PublishState, RecordedPublish, check_publishes};
+use crate::network_store::parse_dir_id;
 use crate::nftables_batch::NftTableHandle;
 
 use super::{
@@ -37,6 +41,8 @@ use super::{
 const ATTACH_RECORD_VERSION_LINE: &str = "fandhe-net-attach-claim v1";
 /// DNAT ルールのハンドルを持つ記録の先頭行（版。#3285）。
 const ATTACH_RECORD_VERSION_LINE_V2: &str = "fandhe-net-attach-claim v2";
+/// pin の置き場の識別子を持つ記録の先頭行（版。#5834）。
+const ATTACH_RECORD_VERSION_LINE_V3: &str = "fandhe-net-attach-claim v3";
 
 /// 請求書が指す、取り残した DNAT ルール（公開 1 件ごとの受け口とルールハンドル）と、それを投入した専用
 /// テーブルのハンドル（NET-1・NET-3・#3285）。
@@ -113,6 +119,15 @@ impl PinIdentity {
     }
 }
 
+/// 作成した pin の識別子と、それを作った置き場の識別子 (st_dev, st_ino)。
+///
+/// 2 つは同じ作成の記録から組で取る。別々に取ると、別の置き場の識別子が請求書に載りうる（NET-1・SEC-1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CreatedPin {
+    pub(crate) id: PinIdentity,
+    pub(crate) dir: (u64, u64),
+}
+
 /// attach の巻き戻しで取り残した資源の請求書。
 ///
 /// フィールドは非公開で、構築口は `ContainerAttachError::reclaim_claim`・[`FailedAttachClaim::from_record`]
@@ -129,6 +144,8 @@ pub struct FailedAttachClaim {
     netns: bool,
     /// netns の pin の実体の識別子。`netns` を含む請求書で、作成した pin を特定できたときだけ持つ。
     pin: Option<PinIdentity>,
+    /// pin を作った置き場の識別子 (st_dev, st_ino)。`pin` があり `rules` が無いときだけ持つ（v3。#5834）。
+    pin_dir: Option<(u64, u64)>,
     quarantine: bool,
     /// 取り残した DNAT ルール（`detach_container` の公開の解除の失敗だけが載せる。あれば `quarantine` は真。#3285）。
     rules: Option<ClaimedRules>,
@@ -142,7 +159,7 @@ impl FailedAttachClaim {
         token: &str,
         endpoint: &EndpointId,
         generation: &str,
-        pin: Option<PinIdentity>,
+        pin: Option<CreatedPin>,
         err: &ContainerAttachError,
     ) -> Option<Self> {
         let has = |f: fn(&AttachResource) -> bool| err.rollback.leftover.iter().any(|(r, _)| f(r));
@@ -165,7 +182,8 @@ impl FailedAttachClaim {
             generation: generation.to_owned(),
             veth,
             netns,
-            pin,
+            pin: pin.map(|p| p.id),
+            pin_dir: pin.map(|p| p.dir),
             quarantine,
             rules: None,
         })
@@ -184,7 +202,7 @@ impl FailedAttachClaim {
         token: &str,
         endpoint: &EndpointId,
         host_token: &str,
-        pin: Option<PinIdentity>,
+        pin: Option<CreatedPin>,
         veth: bool,
         netns: bool,
         quarantine: bool,
@@ -198,6 +216,7 @@ impl FailedAttachClaim {
             .rfind("/g/")
             .map(|i| &host_token[i + 3..])
             .filter(|g| is_valid_generation(g))?;
+        let pin = if netns { pin } else { None };
         Some(Self {
             network: network.clone(),
             token: token.to_owned(),
@@ -205,7 +224,9 @@ impl FailedAttachClaim {
             generation: generation.to_owned(),
             veth,
             netns,
-            pin: if netns { pin } else { None },
+            pin: pin.map(|p| p.id),
+            // v2 は置き場の行を持たない。
+            pin_dir: pin.filter(|_| rules.is_none()).map(|p| p.dir),
             quarantine,
             rules,
         })
@@ -213,10 +234,12 @@ impl FailedAttachClaim {
 
     /// 永続化記録（固定のテキスト。LF・ASCII）へ符号化する。
     ///
-    /// DNAT ルールを持たない請求書は v1、持つ請求書だけ v2（モジュール doc）。
+    /// DNAT ルールを持てば v2、pin の置き場を持てば v3、どちらも無ければ v1（モジュール doc）。
     pub fn to_record(&self) -> String {
         let version = if self.rules.is_some() {
             ATTACH_RECORD_VERSION_LINE_V2
+        } else if self.pin_dir.is_some() {
+            ATTACH_RECORD_VERSION_LINE_V3
         } else {
             ATTACH_RECORD_VERSION_LINE
         };
@@ -236,6 +259,8 @@ impl FailedAttachClaim {
             for p in &rules.ports {
                 out.push_str(&format!("rule={}\n", p.encode()));
             }
+        } else if let Some((dev, ino)) = self.pin_dir {
+            out.push_str(&format!("pin-dir={dev}:{ino}\n"));
         }
         out
     }
@@ -247,9 +272,10 @@ impl FailedAttachClaim {
             return Err(invalid("attach claim record too long"));
         }
         let mut lines = record.strip_suffix('\n').unwrap_or("").split('\n');
-        let v2 = match lines.next() {
-            Some(ATTACH_RECORD_VERSION_LINE) if record.ends_with('\n') => false,
-            Some(ATTACH_RECORD_VERSION_LINE_V2) if record.ends_with('\n') => true,
+        let (v2, v3) = match lines.next() {
+            Some(ATTACH_RECORD_VERSION_LINE) if record.ends_with('\n') => (false, false),
+            Some(ATTACH_RECORD_VERSION_LINE_V2) if record.ends_with('\n') => (true, false),
+            Some(ATTACH_RECORD_VERSION_LINE_V3) if record.ends_with('\n') => (false, true),
             _ => return Err(invalid("attach claim record version mismatch")),
         };
         let mut field = |key: &str| -> Result<&str, NetError> {
@@ -270,6 +296,13 @@ impl FailedAttachClaim {
             v => Some(PinIdentity::decode(v)?),
         };
         let quarantine = parse_flag(field("quarantine")?)?;
+        let pin_dir = if v3 {
+            let dir = parse_dir_id(field("pin-dir")?)
+                .map_err(|_| invalid("attach claim record pin directory invalid"))?;
+            Some(dir)
+        } else {
+            None
+        };
         let table_handle = if v2 {
             Some(decode_table_handle(field("table-handle")?)?)
         } else {
@@ -319,6 +352,9 @@ impl FailedAttachClaim {
         if pin.is_some() && !netns {
             return Err(invalid("attach claim record pin without netns"));
         }
+        if pin_dir.is_some() && pin.is_none() {
+            return Err(invalid("attach claim record pin directory without pin"));
+        }
         Ok(Self {
             network,
             token: token.to_owned(),
@@ -327,6 +363,7 @@ impl FailedAttachClaim {
             veth,
             netns,
             pin,
+            pin_dir,
             quarantine,
             rules,
         })
@@ -365,6 +402,7 @@ impl FailedAttachClaim {
             veth: false,
             netns: false,
             pin: None,
+            pin_dir: None,
             rules: None,
             ..self.clone()
         })
@@ -413,6 +451,7 @@ impl FailedAttachClaim {
             veth,
             netns,
             pin: netns.then_some(TEST_PIN),
+            pin_dir: None,
             quarantine,
             rules: None,
         }
@@ -444,17 +483,17 @@ pub(crate) const TEST_PIN: PinIdentity = PinIdentity {
 
 /// 請求書の記録の `pin=` 行の値（特定できなければ `-`）。
 pub(super) fn pin_record_value(path: &std::path::Path) -> String {
-    pin_identity_of(path).map_or_else(|| "-".to_owned(), PinIdentity::encode)
+    pin_identity_of(path).map_or_else(|| "-".to_owned(), |p| p.id.encode())
 }
 
-/// 取り残した pin のパスから、作成した pin の識別子を控える（Linux のみ。他 OS は常に `None`）。
+/// 取り残した pin のパスから、作成した pin とその置き場の識別子を控える（Linux のみ。他 OS は常に `None`）。
 #[cfg(target_os = "linux")]
-pub(super) fn pin_identity_of(path: &std::path::Path) -> Option<PinIdentity> {
+pub(super) fn pin_identity_of(path: &std::path::Path) -> Option<CreatedPin> {
     crate::netns::pin_identity(path).ok().flatten()
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn pin_identity_of(_path: &std::path::Path) -> Option<PinIdentity> {
+pub(super) fn pin_identity_of(_path: &std::path::Path) -> Option<CreatedPin> {
     None
 }
 
@@ -705,6 +744,119 @@ mod tests {
         let rec = c.to_record();
         assert!(rec.len() <= CLAIM_RECORD_MAX_LEN, "{}", rec.len());
         assert_eq!(rec.len(), 5666, "最悪値の長さ（上限の根拠の確認）");
+        assert_eq!(FailedAttachClaim::from_record(&rec), Ok(c));
+    }
+
+    /// 切り離しの失敗から、置き場 `9:10` の pin を持つ請求書を組む。
+    fn detach_claim(netns: bool, rules: Option<ClaimedRules>) -> FailedAttachClaim {
+        FailedAttachClaim::from_detach(
+            &n("web"),
+            "fandhe-net:web:1:2:3",
+            &e("c1"),
+            &format!("fandhe-net:web:1:2:3/ep/c1/g/{GEN}"),
+            Some(CreatedPin {
+                id: TEST_PIN,
+                dir: (9, 10),
+            }),
+            true,
+            netns,
+            true,
+            rules,
+        )
+        .unwrap()
+    }
+
+    const V3_REC: &str = "fandhe-net-attach-claim v3\nnetwork=web\nendpoint=c1\ntoken=fandhe-net:web:1:2:3\ngeneration=0123456789abcdef0123456789abcdef\nveth=1\nnetns=1\npin=1:2:3\nquarantine=1\npin-dir=9:10\n";
+
+    /// NET-1・SEC-1・#5834: pin の置き場を持つ請求書は v3 で符号化され、完全一致し、往復で等しくなる。
+    #[test]
+    fn net1_5834_attach_claim_v3_record_roundtrip() {
+        let c = detach_claim(true, None);
+        assert_eq!(c.to_record(), V3_REC);
+        assert_eq!(FailedAttachClaim::from_record(V3_REC), Ok(c));
+    }
+
+    /// NET-1・#5834: 置き場を持たない v1 は、復号して再び符号化してもバイト単位で変わらず、v3 と等しくならない。
+    #[test]
+    fn net1_5834_attach_claim_v1_with_pin_is_unchanged() {
+        let v1 = V3_REC
+            .replace(" v3\n", " v1\n")
+            .replace("pin-dir=9:10\n", "");
+        let c = FailedAttachClaim::from_record(&v1).unwrap();
+        assert_eq!(c.to_record(), v1);
+        assert_ne!(c, detach_claim(true, None));
+    }
+
+    /// NET-1・#5834: 置き場は、pin を取り残し DNAT ルールが無い請求書だけに載る。
+    #[test]
+    fn net1_5834_attach_claim_pin_dir_only_with_pin_and_without_rules() {
+        let rules = ClaimedRules::new(th(99), vec![rp(8080, 2, 3)]).unwrap();
+        let v2 = detach_claim(true, Some(rules));
+        let no_pin = detach_claim(false, None);
+        let quarantine = detach_claim(true, None).quarantine_only().unwrap();
+        for (c, version) in [(v2, "v2"), (no_pin, "v1"), (quarantine, "v1")] {
+            let rec = c.to_record();
+            let head = format!("fandhe-net-attach-claim {version}\n");
+            assert!(rec.starts_with(&head), "{rec}");
+            assert!(!rec.contains("pin-dir="), "{rec}");
+            assert_eq!(FailedAttachClaim::from_record(&rec), Ok(c));
+        }
+    }
+
+    /// NET-1・SEC-1・#5834: 不正な v3 の記録は `InvalidArgument` で拒否する。
+    #[test]
+    fn net1_5834_attach_claim_v3_rejects_malformed() {
+        let dir = |v: &str| V3_REC.replace("pin-dir=9:10", &format!("pin-dir={v}"));
+        let cases = [
+            // 置き場の欠落・空・非正準・範囲外・要素の過不足。
+            V3_REC.replace("pin-dir=9:10\n", ""),
+            dir(""),
+            dir("-"),
+            dir("9"),
+            dir("09:10"),
+            dir("+9:10"),
+            dir("9:10:11"),
+            dir("9:18446744073709551616"),
+            // 重複・余分な行・順序違い・CRLF。
+            format!("{V3_REC}pin-dir=9:10\n"),
+            format!("{V3_REC}table-handle=99\nrule=tcp 192.0.2.10:8080 80 2 3\n"),
+            V3_REC.replace(
+                "quarantine=1\npin-dir=9:10\n",
+                "pin-dir=9:10\nquarantine=1\n",
+            ),
+            V3_REC.replace('\n', "\r\n"),
+            // pin が無い・ほかの版に置き場がある・未知の版。
+            V3_REC.replace("pin=1:2:3", "pin=-"),
+            V3_REC.replace("netns=1\npin=1:2:3", "netns=0\npin=-"),
+            V3_REC.replace(" v3\n", " v1\n"),
+            V3_REC.replace(" v3\n", " v2\n"),
+            V3_REC.replace(" v3\n", " v4\n"),
+        ];
+        for r in cases {
+            let err = FailedAttachClaim::from_record(&r).unwrap_err();
+            assert_eq!(err.code(), NetErrorCode::InvalidArgument, "{r:?}");
+        }
+    }
+
+    /// NET-1・REPAIR-12・#5834: 最悪値の v3 の記録が `CLAIM_RECORD_MAX_LEN` に収まり、復号できる。
+    #[test]
+    fn net1_5834_attach_claim_v3_worst_case_fits() {
+        let name = "a".repeat(64);
+        let prefix = format!("fandhe-net:{name}:");
+        let token = format!("{prefix}{}", "1".repeat(CLAIM_TOKEN_MAX_LEN - prefix.len()));
+        let max = u64::MAX;
+        let mut c = detach_claim(true, None);
+        c.network = n(&name);
+        c.endpoint = e(&"b".repeat(64));
+        c.token = token;
+        c.pin = Some(PinIdentity {
+            dev: max,
+            ino: max,
+            serial: max,
+        });
+        c.pin_dir = Some((max, max));
+        let rec = c.to_record();
+        assert!(rec.len() <= CLAIM_RECORD_MAX_LEN, "{}", rec.len());
         assert_eq!(FailedAttachClaim::from_record(&rec), Ok(c));
     }
 }

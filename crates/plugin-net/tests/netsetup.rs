@@ -817,43 +817,63 @@ fn net1_failed_create_claim_survives_plugin_restart() {
 }
 
 /// NET-1・NET-6・REPAIR-12: 記録ファイルの置き場・名前・中身を具体値で固定する。過去の版が書いたファイルを
-/// 読み戻せ、保存は同じ場所へ同じバイト列を書く（中身は net の請求書の符号化 v1）。
+/// 読み戻せ、保存は同じ場所へ同じバイト列を書く（中身は net の請求書の符号化 v1 と、pin の置き場つきの v3）。
 #[test]
 fn net1_reclaim_store_file_format_is_stable() {
     const CLAIM: &str =
         "fandhe-net-claim v1\nnetwork=web\ntoken=fandhe-net:web:1:2:3\nbridge=1\ntable=0\n";
     const ATTACH: &str = "fandhe-net-attach-claim v1\nnetwork=web\nendpoint=c1\ntoken=fandhe-net:web:1:2:3\ngeneration=0123456789abcdef0123456789abcdef\nveth=1\nnetns=0\npin=-\nquarantine=1\n";
+    const ATTACH_V3: &str = "fandhe-net-attach-claim v3\nnetwork=web\nendpoint=c2\ntoken=fandhe-net:web:1:2:3\ngeneration=0123456789abcdef0123456789abcdef\nveth=1\nnetns=1\npin=8:12:77\nquarantine=0\npin-dir=8:9\n";
     let root = temp_state_root("format");
     let store = ReclaimStore::open(&root).expect("store");
     let claim_file = root.join(".cri/net/pending-reclaim/web.claim");
     let attach_file = root.join(".cri/net/pending-reclaim/attach/c1.attach");
+    let attach_v3_file = root.join(".cri/net/pending-reclaim/attach/c2.attach");
 
     // 読み込み: 移設前の版が残したファイルに見立て、直接置いたファイルを読む。
     std::fs::write(&claim_file, CLAIM).expect("write claim");
     std::fs::write(&attach_file, ATTACH).expect("write attach");
+    std::fs::write(&attach_v3_file, ATTACH_V3).expect("write attach v3");
     let expected = LoadReport {
         claims: vec![StoredClaim {
             name: "web".into(),
             record: Some(CLAIM.into()),
         }],
         unrecognized: 0,
-        attach_claims: vec![StoredClaim {
-            name: "c1".into(),
-            record: Some(ATTACH.into()),
-        }],
+        attach_claims: vec![
+            StoredClaim {
+                name: "c1".into(),
+                record: Some(ATTACH.into()),
+            },
+            StoredClaim {
+                name: "c2".into(),
+                record: Some(ATTACH_V3.into()),
+            },
+        ],
         attach_unrecognized: 0,
     };
-    assert_eq!(store.load().expect("load"), expected);
+    let mut loaded = store.load().expect("load");
+    loaded.attach_claims.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(loaded, expected);
     FailedCreateClaim::from_record(CLAIM).expect("net decodes the claim");
-    FailedAttachClaim::from_record(ATTACH).expect("net decodes the attach claim");
+    for rec in [ATTACH, ATTACH_V3] {
+        let claim = FailedAttachClaim::from_record(rec).expect("net decodes the attach claim");
+        assert_eq!(claim.to_record(), rec);
+    }
 
     // 書き込み: 消してから保存し直すと、同じファイルに同じバイト列が戻る。
     std::fs::remove_file(&claim_file).expect("rm claim");
     std::fs::remove_file(&attach_file).expect("rm attach");
+    std::fs::remove_file(&attach_v3_file).expect("rm attach v3");
     store.save("web", CLAIM).expect("save");
     store.save_attach("c1", ATTACH).expect("save attach");
+    store.save_attach("c2", ATTACH_V3).expect("save attach v3");
     assert_eq!(std::fs::read_to_string(&claim_file).expect("read"), CLAIM);
     assert_eq!(std::fs::read_to_string(&attach_file).expect("read"), ATTACH);
+    assert_eq!(
+        std::fs::read_to_string(&attach_v3_file).expect("read"),
+        ATTACH_V3
+    );
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
 

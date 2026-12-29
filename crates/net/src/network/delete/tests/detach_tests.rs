@@ -384,18 +384,26 @@ fn net1_detach_unpin_failure_keeps_address() {
 /// （パス上の pin が作り直されても、古いハンドルの請求書が新世代の識別子を取り込まない）。
 #[test]
 fn net1_detach_claim_uses_pin_identity_fixed_at_attach() {
-    use crate::network::attach_claim::TEST_PIN;
+    use crate::network::attach_claim::{CreatedPin, TEST_PIN};
     let (net, mut ipam, mut ports) = setup();
     let mut c1 = attached(&mut ipam, "c1");
     // 接続時に控えた識別子。テストのパスには実在の pin が無く、採り直せば `None` になる。
-    c1.pin_identity = Some(TEST_PIN);
+    c1.pin_identity = Some(CreatedPin {
+        id: TEST_PIN,
+        dir: (9, 10),
+    });
     let fake = Fake {
         veth_delete_err: Some(NetErrorCode::Internal),
         ..Fake::default()
     };
     let e = detach::detach_container_with(&fake, &net, c1, Vec::new(), &mut ipam, &mut ports)
         .unwrap_err();
-    assert_eq!(e.reclaim_claim().unwrap().pin(), Some(TEST_PIN));
+    let claim = e.reclaim_claim().unwrap();
+    assert_eq!(claim.pin(), Some(TEST_PIN));
+    // 置き場も接続時の値で載る（#5834）。
+    let rec = claim.to_record();
+    assert!(rec.starts_with("fandhe-net-attach-claim v3\n"), "{rec}");
+    assert!(rec.ends_with("\npin-dir=9:10\n"), "{rec}");
 
     // 識別子を控えていない接続は、パスから採り直さず `None` のまま。
     let mut c2 = attached(&mut ipam, "c2");

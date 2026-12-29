@@ -59,6 +59,7 @@ use std::time::Duration;
 
 use crate::error::{NetError, NetErrorCode};
 pub use codec::RECORD_MAX_BYTES;
+pub(crate) use codec::parse_dir_id;
 #[cfg(target_os = "linux")]
 pub(crate) use codec::token_is_sane;
 pub use definition::{

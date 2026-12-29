@@ -171,7 +171,7 @@ supervisor 経由の接続では、この文言は届かず `network attach fail
 ネットワーク（bridge・テーブル・他のメンバー）は削除しない。対象 endpoint の資源だけを回収する。
 
 1. `members/<id>` があれば中止し、通常の detach を使う（接続が稼働中のことがあり、意図記録と同じトークンを持つので下の照合を通る）。無ければ `members-intent/<id>` の `endpoint`・`address`・`token`・`netns-dir` を読む
-2. 対象 endpoint の host 側 veth（`ip -o link show` で探す。bridge につながる前に落ちていれば master は無い）と netns の pin（`<netns置き場>/<endpoint>`。置き場は意図記録の `netns-dir`）を、次の条件で消す。pin は `umount` してから、空になったファイルと `.owned/<endpoint>` を消す。pin の置き場は全ネットワークで共通なので、pin があるだけでは消さない
+2. 対象 endpoint の host 側 veth（`ip -o link show` で探す。bridge につながる前に落ちていれば master は無い）と netns の pin（`<netns置き場>/<endpoint>`。置き場は意図記録の `netns-dir`）を、次の条件で消す。どの場合も、先に `lsns -t net` でその netns の利用者がいないことを確かめ、いれば消さない。pin は `umount` してから、空になったファイルと `.owned/<endpoint>` を消す。pin の置き場は全ネットワークで共通なので、pin があるだけでは消さない
    - veth: 別名の全体が、意図記録の `token` と一致する
    - pin: `<netns置き場>/.owned/<endpoint>` の `token=` が、意図記録の `token` と一致する
    - 別名や `token=` があって一致しないもの: ほかの接続の持ち物なので消さない（veth の名前は endpoint だけから決まり、状態ルートが違っても同じ名前になる）。資源には触れず、手順 3 と 4 で意図記録だけを片付ける
@@ -182,7 +182,7 @@ supervisor 経由の接続では、この文言は届かず `network attach fail
 記録が壊れている場合（`DATA_LOSS`）:
 
 - 壊れた意図記録のコンテナに `members/<id>` があれば、接続は確定している。detach せず、壊れた `members-intent/<id>` のファイルだけを消す（detach すると稼働中の接続が切れる）
-- `members/<id>` が無ければ、`token` や `address` を読めない限り所有を照合できない。その endpoint の veth も pin も無く、`nft list table ip fandhe_net_<名前>` の DNAT がすべて確定メンバーのアドレス宛てだと確かめたときだけ、`members-intent/<id>` を消す。確かめられなければ残す
+- `members/<id>` が無ければ、`token` や `address` を読めない限り所有を照合できない。その endpoint（plugin 経由の接続ではファイル名 `<id>` と同じ）の veth も pin も請求書（`pending-reclaim/attach/<endpoint>`）も無く、`nft list table ip fandhe_net_<名前>` の DNAT がすべて確定メンバーのアドレス宛てだと確かめたときだけ、`members-intent/<id>` を消す。確かめられなければ残す
 
 root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・veth・テーブルを巻き込まないよう、名前・別名・ifindex を確認してから実行する。
 

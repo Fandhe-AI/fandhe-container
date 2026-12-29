@@ -968,15 +968,20 @@ fn verify_joined(pid: u32, text: &str) -> Result<(), CgroupError> {
 impl CgroupJoin {
     /// PID 1 をこの cgroup の中に作るための fd（`CLONE_INTO_CGROUP` 用の複製）を返す（CORE-3・CORE-10・#6022）。
     ///
-    /// `None` は「従来どおり、作ってから参加する」で、CPU の上限が [`START_INSIDE_MIN_CPU_MILLIS`] 未満のときだけ。
+    /// `None` は「従来どおり、作ってから参加する」で、CPU の上限が [`START_INSIDE_MIN_CPU_MILLIS`] 未満のときと、
+    /// libc が musl のとき（[`sys::CLONE_INTO_CGROUP_USABLE`]）だけ。
     /// `Some` を返した後は、呼び出し側はその fd で PID 1 を作るか、起動を失敗させる（参加の段はもう書き込まない）。
     /// 見るのは自分の `cpu.max` だけで、親の cgroup の上限は見ない（親が小さいときに延びるのは起動時間だけ）。
     /// `cpu.max` が無いのは、cpu controller が無効（上限なし）か cgroup が消えたとき。後者は `clone3` が断る。
     pub(crate) fn start_inside(&mut self) -> Result<Option<OwnedFd>, CgroupError> {
+        if !sys::CLONE_INTO_CGROUP_USABLE {
+            return Ok(None);
+        }
         let step = CgroupStep::JoinContainer;
         match read_iface(step, self.fd.as_fd(), "cpu.max", SMALL_FILE_LIMIT) {
             Ok(text) => {
-                if !cpu::CpuMax::parse(&text)?.allows_millis(START_INSIDE_MIN_CPU_MILLIS) {
+                let limit = cpu::CpuMax::parse(&text).map_err(|e| CgroupError { step, ..e })?;
+                if !limit.allows_millis(START_INSIDE_MIN_CPU_MILLIS) {
                     return Ok(None);
                 }
             }
@@ -2403,6 +2408,7 @@ mod tests {
     }
 
     /// SUP-13・CORE-3・#6022: CPU の上限が 0.5 以上（または上限なし）のときだけ PID 1 を cgroup の中に作る。
+    #[cfg(not(target_env = "musl"))]
     #[test]
     fn sup13_6022_start_inside_is_split_at_half_a_cpu() {
         let tmp = TmpDir::new("inside");
@@ -2411,7 +2417,7 @@ mod tests {
                 std::fs::write(tmp.0.join("cpu.max"), text).unwrap();
             }
             let mut join = join_for(&tmp.0);
-            let fd = join.start_inside().map_err(|e| e.code)?;
+            let fd = join.start_inside().map_err(|e| (e.code, e.step))?;
             assert_eq!(fd.is_some(), join.started_inside);
             Ok(fd.is_some())
         };
@@ -2422,10 +2428,28 @@ mod tests {
         assert_eq!(inside(Some("49999 100000\n")), Ok(false));
         assert_eq!(inside(Some("5000 10000\n")), Ok(true));
         assert_eq!(inside(Some("4999 10000\n")), Ok(false));
-        assert_eq!(inside(Some("broken\n")), Err(ErrorCode::FailedPrecondition));
+        assert_eq!(
+            inside(Some("broken\n")),
+            Err((ErrorCode::FailedPrecondition, CgroupStep::JoinContainer))
+        );
+    }
+
+    /// SEC-1・CORE-3・#6022: musl では PID 1 を中に作らず（従来の参加のまま）、`clone3` の入口も子を作らずに断る。
+    #[cfg(target_env = "musl")]
+    #[test]
+    fn sec1_6022_musl_never_starts_inside() {
+        let tmp = TmpDir::new("musl");
+        let mut join = join_for(&tmp.0);
+        assert!(join.start_inside().unwrap().is_none());
+        assert!(!join.started_inside);
+        assert_eq!(
+            sys::fork_single_threaded_into_cgroup_no_flush(Some(join.fd.as_fd()), || 0, 1),
+            Err(SysError::Unsupported)
+        );
     }
 
     /// CORE-3・SEC-6・#6022: 中に作った後の参加の段は書き込まず、自 PID が読み戻せなければ失敗する（fail-closed）。
+    #[cfg(not(target_env = "musl"))]
     #[test]
     fn core3_6022_join_after_start_inside_only_verifies() {
         let tmp = TmpDir::new("verify");

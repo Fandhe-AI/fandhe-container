@@ -464,7 +464,7 @@ fn pid1_fork_error(into_cgroup: bool, err: sys::SysError) -> ExecError {
 
 /// 結合試験 `tests/production_launcher.rs` 専用: 本番の PID 1 と同じ作り方で、`cgroup` の中に `child` を作る(#6022)。
 ///
-/// 子を回収して終わり方を返す。CPU の上限が小さく、中に作らない設定なら `FailedPrecondition`。
+/// 子を回収して終わり方を返す。中に作らない設定（CPU の上限が小さい・libc が musl）なら `FailedPrecondition`。
 #[cfg(feature = "exec-test-support")]
 pub fn fork_into_cgroup_for_test<F: FnOnce() -> i32>(
     cgroup: &crate::cgroups::ContainerCgroup,
@@ -475,7 +475,7 @@ pub fn fork_into_cgroup_for_test<F: FnOnce() -> i32>(
         return Err(ExecError::new(
             ErrorCode::FailedPrecondition,
             IsolationStage::CgroupJoin,
-            "the cpu limit of the cgroup is too small to start inside",
+            "pid 1 is not started inside this cgroup",
         ));
     };
     ContainerChild::new(fork_pid1(Some(fd), child)?).wait_timeout(Duration::from_secs(10))

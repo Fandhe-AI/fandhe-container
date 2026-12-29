@@ -352,6 +352,7 @@ macro_rules! libc_musl_ioctl_eq {
 /// - Landlock: `LANDLOCK_CREATE_RULESET_VERSION`・`LANDLOCK_RULE_PATH_BENEATH`・
 ///   `LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON`（include/uapi/linux/landlock.h）
 /// - `LINUX_CAPABILITY_VERSION_3`（include/uapi/linux/capability.h の `_LINUX_CAPABILITY_VERSION_3`）
+/// - `CLONE_INTO_CGROUP`（include/uapi/linux/sched.h。gnu の `libc` は `c_int` で宣言し、値が入らない。#6022）
 ///
 /// 環境（`target_env`）で `libc` の型が変わる `Ioctl` 型（`NS_GET_*`・`TIOCGPTN`・`TIOCSPTLCK`）・
 /// `RLIMIT_*`・`PTRACE_CONT` は、gnu と aarch64 musl の節に分けて照合する（x86_64 musl は対象外。
@@ -4511,9 +4512,17 @@ struct CloneArgs {
     cgroup: u64,
 }
 
+/// `clone3` で cgroup の中に子を作ってよい libc か（#6022）。
+///
+/// musl の `abort` は、控えているスレッド番号へ SIGABRT を送る（`src/exit/abort.c`・`src/signal/raise.c`）。`clone3` の
+/// 子では控えが親の番号のままなので、共有の PID namespace（pod）にいる別のプロセスへ届きうる（SEC-1）。glibc は送る前に
+/// `gettid` で番号を取り直す（`nptl/pthread_kill.c`）。
+pub(crate) const CLONE_INTO_CGROUP_USABLE: bool = cfg!(not(target_env = "musl"));
+
 /// fork の共通本体。`flush_stdio` が真のときだけ fork 前に stdout / stderr を flush する。
 ///
 /// `into_cgroup` があれば `fork` の代わりに `clone3` で子をその cgroup の中に作る。どちらも子は同じ分岐を通る。
+/// [`CLONE_INTO_CGROUP_USABLE`] が偽の libc では、子を作らずに `Unsupported` を返す。
 fn fork_checked<F: FnOnce() -> i32>(
     is_single_threaded: impl FnOnce() -> bool,
     child: F,
@@ -4521,7 +4530,7 @@ fn fork_checked<F: FnOnce() -> i32>(
     flush_stdio: bool,
     into_cgroup: Option<BorrowedFd<'_>>,
 ) -> Result<u32, SysError> {
-    if !consts::SUPPORTED {
+    if !consts::SUPPORTED || (into_cgroup.is_some() && !CLONE_INTO_CGROUP_USABLE) {
         return Err(SysError::Unsupported);
     }
     if !is_single_threaded() {
@@ -4551,9 +4560,8 @@ fn fork_checked<F: FnOnce() -> i32>(
         // - 古いスレッド番号: libc の `fork` を通らないため、子の `pthread_self()` が控えるスレッド番号は親のまま。子は
         //   （exec せずに残る `--init` の PID 1 も）スレッドを作らず、`raise`・`pthread_kill` を呼ばない。libc の再帰ロック
         //   （panic の巻き戻しが通るものを含む）は、取るときも外すときも同じ古い番号を使うので、単一スレッドなら破綻しない。
-        //   Rust の std のロック・確保・`getpid`・`fork`・`exec` は控えに頼らない。`abort`（二重の panic・確保の失敗）は
-        //   戻らずに終わるが、musl では古い番号へ SIGABRT を送るため、同じ PID namespace（pod の共有を含む）の同じ番号の
-        //   プロセスに届きうる。
+        //   Rust の std のロック・確保・`getpid`・`fork`・`exec` は控えに頼らない。`abort`（二重の panic・確保の失敗）は、
+        //   glibc では `gettid` で取り直した自分の番号へ送る。控えの番号へ送る musl は、この関数の先頭で断っている。
         // - 子は下の分岐で `child` を実行して `_exit` し、呼び出し元のフレームへ戻らない。親は戻り値の pid だけを使う。
         unsafe { ffi_syscall!(nr, &raw const args, size_of::<CloneArgs>()) }
     } else {

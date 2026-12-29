@@ -1711,11 +1711,17 @@ mod linux {
         ) else {
             panic!("start must fail when the container cgroup is gone")
         };
-        // `clone3` が断られ、PID 1 は作られない（cgroup の外で作り直さない）。
-        assert_eq!(err.code(), ErrorCode::NotFound, "{}", err.message());
+        // glibc では `clone3` が断られ、PID 1 は作られない（cgroup の外で作り直さない）。作ってから参加する musl では、
+        // PID 1 が listener を渡す前に終わるため、親には段 `seccomp` の失敗として見える。
+        let (code, stage) = if STARTS_INSIDE {
+            (ErrorCode::NotFound, "cgroup_join")
+        } else {
+            (ErrorCode::Internal, "seccomp")
+        };
+        assert_eq!(err.code(), code, "{}", err.message());
         assert_eq!(
             err.message(),
-            "container launch failed in the cgroup_join stage"
+            format!("container launch failed in the {stage} stage")
         );
         assert_eq!(state_of(&env.store, &id), ContainerState::Created);
         assert!(!launcher.last_launch_may_have_left_process());
@@ -1732,6 +1738,9 @@ mod linux {
             err.code()
         );
     }
+
+    /// PID 1 を最初から cgroup の中に作る libc か（musl は作ってから参加する。SEC-1・#6022）。
+    const STARTS_INSIDE: bool = cfg!(not(target_env = "musl"));
 
     /// シナリオ B3 が上限を書く controller。
     const B3_CONTROLLERS: [Controller; 3] = [Controller::Pids, Controller::Memory, Controller::Cpu];
@@ -1762,7 +1771,11 @@ mod linux {
         };
         set_pids_max(PidsMax::count(1).expect("pids.max of 1"));
         set_memory_and_cpu(MemoryLimit::Bytes(16 << 20), CpuQuota::Micros(cpu_quota_us));
-        assert_pid1_child_of_clone3(container, expected_cgroup, cpu_quota_us >= 50_000);
+        assert_pid1_child_of_clone3(
+            container,
+            expected_cgroup,
+            STARTS_INSIDE && cpu_quota_us >= 50_000,
+        );
         let bundle = Bundle::new(&format!("b3{cpu_quota_us}"));
         let ld = make_rootfs(&bundle.rootfs(), true);
         write_config(&bundle, &ld, &[], json!([]));

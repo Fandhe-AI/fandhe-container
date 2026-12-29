@@ -72,6 +72,7 @@ echo sync >>"${STUB_LOG}"
 EOF
 cat >"${stub}/df" <<'EOF'
 #!/usr/bin/env bash
+[ "${STUB_DF_NOT_GNU:-0}" = 0 ] || exit 1
 printf 'Avail\n%s\n' "${STUB_DF_AVAIL:-1000000000000}"
 EOF
 cat >"${stub}/systemctl" <<'EOF'
@@ -302,11 +303,21 @@ if expect_rc 1 import-fail; then
   pass "import-fail"
 fi
 
-# 7. 前提の欠如は 3（Docker の daemon・Landlock ABI）
+# 7. 前提の欠如は 3（Docker の daemon・Landlock ABI・GNU の df・numfmt）
 run STUB_DOCKER_INFO_RC=1
 if expect_rc 3 no-docker; then has "${case_dir}/stderr" "code=precondition" "no-docker"; pass "no-docker"; fi
 run STUB_LANDLOCK_ABI=5
 if expect_rc 3 landlock; then has "${case_dir}/stderr" "Landlock ABI >= 6 (got 5)" "landlock"; pass "landlock"; fi
+run STUB_DF_NOT_GNU=1
+if expect_rc 3 no-gnu-df; then has "${case_dir}/stderr" "code=precondition message=GNU df (--output) is required" "no-gnu-df"; pass "no-gnu-df"; fi
+# numfmt だけを除いた PATH。同じ名前は先のディレクトリを残す（後の ln の失敗は無視する）
+mkdir "${tmp}/no-numfmt"
+IFS=: read -r -a path_dirs <<<"${PATH}"
+for d in "${path_dirs[@]}"; do
+  find -H "${d}" -maxdepth 1 ! -type d ! -name numfmt -exec ln -s -t "${tmp}/no-numfmt" {} + 2>/dev/null || true
+done
+run PATH="${stub}:${tmp}/no-numfmt"
+if expect_rc 3 no-numfmt; then has "${case_dir}/stderr" "code=precondition message=numfmt is required" "no-numfmt"; pass "no-numfmt"; fi
 
 # 7b. 空き容量: 要る量（256 MiB x 4 + 2 GiB x 4 + 512 MiB）ちょうどなら測り、1 バイト足りなければ何も作らず 3
 need=10200547328

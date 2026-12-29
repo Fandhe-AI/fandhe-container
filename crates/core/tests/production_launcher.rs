@@ -6016,7 +6016,8 @@ mod linux {
     /// 残らず、専用の記録先に監査の記録が 0 件。
     /// メッセージは `Exec` 段の固定文言で、`R` の前後の経路は公開 API から区別できない
     /// （成功行の `phase` は設計上の経路の表示）。
-    /// - (1) ローダ欠落: rootfs 内の `PT_INTERP` のローダを消すと `NotFound`。ローダは `R` の前の `prepare_exec_child`
+    /// - (1) ローダ欠落: rootfs 内の `PT_INTERP` のローダを消すと `NotFound`（静的リンクの試験バイナリでは、不在の
+    ///   インタープリタを指すシェバン）。ローダは `R` の前の `prepare_exec_child`
     ///   （`pin_interpreter`）で `O_PATH` で開かれ、不在はそこで拒否される（`E <step> NOT_FOUND`）。実カーネルで `R` の後に
     ///   `ENOENT` を決定的に起こす手段は無く、`R` の後の `NOT_FOUND` は単体試験
     ///   `sec4_2716_launch_fails_on_execveat_failure_after_ready_and_on_silence_after_ready` が担う
@@ -6065,14 +6066,26 @@ mod linux {
             let root = bundle.rootfs();
             let entry = match case {
                 "loader-missing" => {
-                    // 動的ローダを rootfs から消す。ローダのパスは試験バイナリの `PT_INTERP`（静的リンクなら前提欠如で失敗）。
+                    // 動的ローダを rootfs から消す。静的リンク（musl）の試験バイナリは `PT_INTERP` が無いため、
+                    // 不在のインタープリタを指すシェバンで、同じ `pin_interpreter` の経路を通す。
                     let exe = std::fs::read(std::env::current_exe().expect("current_exe"))
                         .expect("read the test binary");
-                    let interp = real_entry::elf_interp(&exe)
-                        .expect("the test binary must be dynamically linked (PT_INTERP)");
-                    std::fs::remove_file(root.join(interp.trim_start_matches('/')))
-                        .expect("remove the loader from the rootfs");
-                    "/probe"
+                    if let Some(interp) = real_entry::elf_interp(&exe) {
+                        std::fs::remove_file(root.join(interp.trim_start_matches('/')))
+                            .expect("remove the loader from the rootfs");
+                        "/probe"
+                    } else if cfg!(target_env = "musl") {
+                        std::fs::write(root.join("probe-script"), b"#!/missing-loader\n")
+                            .expect("write the script entrypoint");
+                        std::fs::set_permissions(
+                            root.join("probe-script"),
+                            std::fs::Permissions::from_mode(0o755),
+                        )
+                        .expect("chmod 0755");
+                        "/probe-script"
+                    } else {
+                        panic!("the test binary must be dynamically linked (PT_INTERP)");
+                    }
                 }
                 "not-executable" => {
                     std::fs::copy(root.join("probe"), root.join("probe-noexec"))

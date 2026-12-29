@@ -742,7 +742,7 @@ where
 ///
 /// - 前提: 排他ロックと世代は確認済み。`members` は全メンバーの確定記録で、`member_id` を含まない
 /// - 戻り値: `run`（所有の証明と、host veth・pin の削除）の後に、予約・意図記録（= アドレス）を解放した結果
-/// - エラー: 意図記録も無ければ `NotFound`。意図記録を読めない、請求書が残る、置き場が違う、ほかの記録が同じ endpoint を持つときは
+/// - エラー: 意図記録も無ければ `NotFound`。意図記録かその置き場を読めない、請求書が残る、置き場が違う、ほかの記録が同じ endpoint を持つときは
 ///   `run` を呼ばずに `FailedPrecondition`。`run` が失敗したら意図記録を残す（再実行で収束する）
 fn detach_unfinished<E, U>(
     guard: &NetworkLockGuard<'_>,
@@ -3906,9 +3906,9 @@ mod tests {
         assert_eq!(n.member_intents().unwrap().len(), 1);
     }
 
-    /// NET-1・SEC-1・#5833: 記録の無いメンバーは、ほかのメンバーの意図記録が壊れていても `NotFound`。
+    /// NET-1・SEC-1・#5833: 記録が無いと分かるメンバーは、ほかのメンバーの意図記録が壊れていても `NotFound`。
     #[test]
-    fn net1_5833_broken_intents_are_refused_only_when_the_member_has_one() {
+    fn net1_5833_unreadable_intents_are_refused_unless_the_member_has_none() {
         let t = Tmp::new("unf-broken");
         let store = setup(&t);
         let g = store.lock_global_exclusive().unwrap();
@@ -3924,11 +3924,19 @@ mod tests {
         assert_eq!(r.unwrap_err().store_code(), Some(NetErrorCode::NotFound));
         assert!(!ran);
 
-        // 置き場を開けないときも、記録があるとは示せないので `NotFound` のまま。
+        // 置き場を開けないときは記録の有無が分からないので、無いとは答えずに断る。
         chmod_intents(&t, 0o755);
-        assert!(n.member_intents().is_err());
         let (r, ran) = detach_unfinished_c1(&n, NETNS_DIR, &mut PortRegistry::new(), Ok(()));
-        assert_eq!(r.unwrap_err().store_code(), Some(NetErrorCode::NotFound));
+        let Err(RecordedError::Store(e)) = r else {
+            panic!("expected Store error");
+        };
+        assert_eq!(
+            (e.code(), e.message()),
+            (
+                NetErrorCode::FailedPrecondition,
+                "unfinished attach record cannot be read (PERMISSION_DENIED); manual reclaim required"
+            )
+        );
         assert!(!ran);
         chmod_intents(&t, 0o700);
 

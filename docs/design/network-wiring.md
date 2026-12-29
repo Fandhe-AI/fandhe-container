@@ -275,7 +275,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
     - 意図記録だけで pin・veth が残る、または有無を判定できない: `detach` してから attach をやり直す。detach は、意図記録の所有トークンで自分のものと証明できた veth と pin だけを消す（`crates/net/src/network/reconcile/pending.rs`・#5833）
       - 1 つでも証明できなければ何も消さず、`FAILED_PRECONDITION`（`manual reclaim required`）を返す。手動回収（[network-reclaim-recovery.md](../setup/network-reclaim-recovery.md)）の後にやり直す
       - 証明した後の削除に失敗したら `INTERNAL`。意図記録は残り、もう一度 `detach` すれば続きから片付く
-      - どの記録も無ければ、`detach` は `NOT_FOUND`
+      - どの記録も無ければ、`detach` は `NOT_FOUND`。意図記録の置き場 `members-intent` を開けないときは有無が分からないので、何も消さず `FAILED_PRECONDITION`
   - コンテナ ID: netns 名は ID と同じにする。netns 名にできない ID（`.`・`_` を含む等）は、受け口が何も作る前に `INVALID_ARGUMENT` で断る（接続した後に応答を組めなくなるのを防ぐ）。
   - 信頼境界（SEC-1）: DTO は絶対パス・NUL なし・4096 バイト以下まで、`AttachedNetns::new` は `.`・`..` の拒否まで、`NetnsJoinTarget::new` は置き場の直下までを確かめる。nsfs・(dev, ino)・所有者は start が開いた fd で確かめる。これらは応答の値どうしの整合しか見ないので、応答の network・container・netns 名・パスの末尾が要求したコンテナのものかは、supervisor の `net_plugin_rpc` が参加の前に照合する。
   - `PROTOCOL_VERSION` は 2 のまま。未知の欄と欄の省略を拒否するため、新旧の食い違いは復号の失敗になる。
@@ -294,7 +294,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
     | `INVALID_ARGUMENT`・`NOT_FOUND`・`FAILED_PRECONDITION`・`PERMISSION_DENIED`・`UNIMPLEMENTED` | この attach の分を何も残さない失敗（作る前の拒否か、巻き戻しの済んだもの。以前の残りが理由のことはある）。そのまま返す |
 
   - 前提: 失敗の後の detach は、同じコンテナ ID の接続を誰のものか区別せずに外す。安全なのは、呼び出し側が起動権（`claim_start`）を握り、そのコンテナが動いていない間だけ。start への結線はこの順序を守る。
-  - 残り: detach の `NOT_FOUND` は、確定記録も意図記録も見つからないことを示す（意図記録の置き場 `members-intent` の権限・所有者が壊れて開けないときも同じ）。意図記録の pin・veth を自分のものと証明できないときは `FAILED_PRECONDITION` になり、`MayRemainAttached` で返る（上の手動回収）。
+  - 残り: detach の `NOT_FOUND` は、確定記録も意図記録も無いことを示す。意図記録の pin・veth を自分のものと証明できないときと、意図記録の置き場 `members-intent` を開けず有無が分からないときは `FAILED_PRECONDITION` になり、`MayRemainAttached` で返る（上の手動回収）。
   - 監査（SEC-4）: 照合の不一致と壊れた応答は、参加の前に拒否し、peer 認証の拒否と同じ中継（`PeerAuditTarget`）で `@audit.log` へ 1 件ずつ記録する。層は `plugin_peer`、理由は `plugin_peer_response_violation`。載せるのは socket の置き場と要求したコンテナ ID だけで（create_network はコンテナ ID なし）、plugin が返した値は載せない。切断・期限切れ・plugin が返したエラーは応答の拒否ではないので記録しない。記録の失敗は結果を変えず、`plugin_peer_audit` の失敗として数える。
   - 未実装（REPAIR-3）: 割り当てられたアドレスとゲートウェイが subnet に合うかは見ない。start への結線（#3074）で決める。
 

@@ -147,7 +147,7 @@ detach も回収できないもの（`FAILED_PRECONDITION`。何も消さず、�
 | `unfinished attach left resources: netns pin ownership not proven ...` | pin の所有記録に接続のトークンが無い（旧いバイナリの pin）・一致しない（ほかのネットワークの接続の pin を含む）、所有記録を書き終える前に落ちた（`ns=-`）、置き場が差し替わった |
 | `unfinished attach left resources: host veth ...` | veth の別名が接続のトークンと一致しない（別名を付ける前に落ちたものを含む）、別の bridge につながっている、照会に失敗した |
 | `unfinished attach left resources: record ...` | 意図記録に置き場の識別子が無い、別のネットワークのトークンを持つ |
-| `unfinished attach record cannot be read ...` | 意図記録（同じネットワークのほかのメンバーのものを含む）が壊れている。手順 B の「記録が壊れている場合」で片付ける。壊れた記録がある間、同じネットワークの attach と delete も `DATA_LOSS` で失敗する |
+| `unfinished attach record cannot be read ...` | 意図記録（同じネットワークのほかのメンバーのものを含む）が壊れているか、記録や置き場 `members-intent` を開けない。`(DATA_LOSS)` なら手順 B の「記録が壊れている場合」で片付ける。ほかは手順 B の「記録や置き場を開けない場合」で直す。壊れた記録がある間、同じネットワークの attach と delete も `DATA_LOSS` で失敗する |
 | `unfinished attach used another netns directory ...` | 接続したときと `netns_dir` の設定が違う。同じ設定で detach し直す。意図記録に `netns-dir` が無い旧形式も同じ文言で、これは手順 B |
 | `unfinished attach shares its endpoint with another member ...` | ほかのメンバーの記録が同じ endpoint を持つ |
 
@@ -183,6 +183,12 @@ supervisor 経由の接続では、この文言は届かず `network attach fail
 
 - 壊れた意図記録のコンテナに `members/<id>` があれば、接続は確定している。detach せず、壊れた `members-intent/<id>` のファイルだけを消す（detach すると稼働中の接続が切れる）
 - `members/<id>` が無ければ、`token` や `address` を読めない限り所有を照合できない。その endpoint（plugin 経由の接続ではファイル名 `<id>` と同じ）の veth も pin も請求書（`pending-reclaim/attach/<endpoint>`）も無く、`nft list table ip fandhe_net_<名前>` の DNAT がすべて確定メンバーのアドレス宛てだと確かめたときだけ、`members-intent/<id>` を消す。確かめられなければ残す
+
+記録や置き場 `members-intent` を開けない場合（`DATA_LOSS` 以外）:
+
+- `RESOURCE_EXHAUSTED`（fd やメモリの不足）なら、原因を除いて detach をやり直す
+- `ls -ld <状態ルート>/@networks/<名前>/members-intent` で、本物のディレクトリ（symlink でない）で、所有者が plugin の実行ユーザー、権限が `0700` かを見る。中の記録は通常ファイルで `0600`。所有者か権限だけが違うなら、誰が変えたかを確かめてから戻し、detach をやり直す
+- symlink やほかの種別に変わっていれば、差し替えられている。中の記録を信用せず、元の置き場を戻せるまで何も消さない
 
 root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・veth・テーブルを巻き込まないよう、名前・別名・ifindex を確認してから実行する。
 

@@ -345,9 +345,9 @@ impl NetworkLockGuard<'_> {
     }
 
     /// `id` の意図記録があるか。中身は検証せず、ほかのメンバーの記録も読まない。
-    /// 置き場を開けない（権限・所有者・種別の異常）ときは、あると示せないので `false`。
+    /// 置き場が無ければ `false`。開けない（権限・所有者・種別の異常など）ときは有無が分からないのでエラー。
     pub(crate) fn has_member_intent(&self, id: &MemberId) -> Result<bool, NetError> {
-        let Ok(Some(dir)) = self.dir.open_subdir_opt(MEMBER_INTENTS_DIR) else {
+        let Some(dir) = self.dir.open_subdir_opt(MEMBER_INTENTS_DIR)? else {
             return Ok(false);
         };
         Ok(dir.read_record(id.as_str())?.is_some())

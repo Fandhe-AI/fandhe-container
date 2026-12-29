@@ -456,6 +456,20 @@ fn net1_5833_unprovable_unfinished_attach_needs_manual_reclaim() {
         detach(&plugin, "web", "c2"),
         failure(ErrorCode::NotFound, "member not found")
     );
+    // 意図記録の置き場を開けなければ、記録の無い c2 も「無い」とは答えずに断る。
+    let intents = root.0.join("@networks/web/members-intent");
+    let chmod = |mode| {
+        std::fs::set_permissions(&intents, std::fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    chmod(0o755);
+    assert_eq!(
+        detach(&plugin, "web", "c2"),
+        failure(
+            ErrorCode::FailedPrecondition,
+            "unfinished attach record cannot be read (PERMISSION_DENIED); manual reclaim required"
+        )
+    );
+    chmod(0o700);
 
     assert!(dir.join("c1").exists());
     let global = store.lock_global_exclusive().expect("global lock");

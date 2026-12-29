@@ -271,7 +271,7 @@ impl NoneModeOps for LinuxNoneModeOps<'_> {
         dir: &Path,
         id: &EndpointId,
     ) -> Result<(ContainerNetns, (u64, u64)), NetnsFailure> {
-        netns::create_pinned(dir, id, self.timeout, self.recorder)
+        netns::create_pinned(dir, id, None, self.timeout, self.recorder)
     }
 
     fn unpin_netns(&self, ns: ContainerNetns) -> Result<(), UnpinFailure<ContainerNetns>> {

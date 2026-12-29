@@ -24,15 +24,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{FileId, PinDir, check_base_dir_attrs, io_error, sys_error};
 use crate::error::{NetError, NetErrorCode};
+use crate::network_store::token_is_sane;
 use crate::sys::{self, SysError};
 
 /// 置き場ディレクトリ直下の所有記録ディレクトリ名。`EndpointId` は `.` で始まらないため pin 名と衝突しない。
 const OWNED_DIR_NAME: &std::ffi::CStr = c".owned";
 
-/// 記録ファイル 1 件の最大バイト数（無制限確保の防止）。通常は 100 バイト前後。
-const MAX_RECORD_BYTES: u64 = 256;
+/// 記録ファイル 1 件の最大バイト数（無制限確保の防止）。各項目が上限の長さでも 481 バイトに収まる。
+const MAX_RECORD_BYTES: u64 = 512;
 
-const HEADER: &str = "fandhe-net-pin-owner v1";
+/// 接続の所有トークンを持たない記録（none モード・事前作成の netns・旧いバイナリ）の版の行。
+const HEADER_V1: &str = "fandhe-net-pin-owner v1";
+/// 末尾に `token=` を持つ記録の版の行。
+const HEADER_V2: &str = "fandhe-net-pin-owner v2";
 
 /// 一時ファイル名の連番。
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -48,6 +52,9 @@ pub(super) struct OwnerRecord {
     pub ns: Option<FileId>,
     /// 作成の連番（請求書の `pin=` の第 3 要素）。
     pub serial: u64,
+    /// pin を作った接続の所有トークン（host veth の別名・意図記録と同じ値。世代つき）。
+    /// `None` はどの接続のものか証明できない pin（v1）。
+    pub token: Option<String>,
 }
 
 fn fmt_id(id: FileId) -> String {
@@ -67,11 +74,15 @@ fn parse_id(s: &str) -> Option<FileId> {
 }
 
 impl OwnerRecord {
-    /// 固定テキスト形式へ符号化する（LF・ASCII）。
+    /// 固定テキスト形式へ符号化する（LF・ASCII）。`token` が無ければ v1、あれば v2。
     pub(super) fn to_text(&self) -> String {
         let ns = self.ns.map_or_else(|| "-".to_owned(), fmt_id);
+        let (header, token) = match &self.token {
+            None => (HEADER_V1, String::new()),
+            Some(t) => (HEADER_V2, format!("token={t}\n")),
+        };
         format!(
-            "{HEADER}\nendpoint={}\nfile={}\nns={ns}\nserial={}\n",
+            "{header}\nendpoint={}\nfile={}\nns={ns}\nserial={}\n{token}",
             self.endpoint,
             fmt_id(self.file),
             self.serial
@@ -87,9 +98,11 @@ impl OwnerRecord {
         let text = std::str::from_utf8(bytes).ok()?;
         let body = text.strip_suffix('\n')?;
         let mut lines = body.split('\n');
-        if lines.next()? != HEADER {
-            return None;
-        }
+        let has_token = match lines.next()? {
+            HEADER_V1 => false,
+            HEADER_V2 => true,
+            _ => return None,
+        };
         let endpoint = lines.next()?.strip_prefix("endpoint=")?;
         let file = parse_id(lines.next()?.strip_prefix("file=")?)?;
         let ns_text = lines.next()?.strip_prefix("ns=")?;
@@ -99,6 +112,15 @@ impl OwnerRecord {
             Some(parse_id(ns_text)?)
         };
         let serial = parse_u64(lines.next()?.strip_prefix("serial=")?)?;
+        let token = if has_token {
+            let t = lines.next()?.strip_prefix("token=")?;
+            if !token_is_sane(t) {
+                return None;
+            }
+            Some(t.to_owned())
+        } else {
+            None
+        };
         if lines.next().is_some() || endpoint != expect_endpoint {
             return None;
         }
@@ -107,6 +129,7 @@ impl OwnerRecord {
             file,
             ns,
             serial,
+            token,
         })
     }
 }
@@ -251,7 +274,50 @@ mod tests {
             file: (64768, 12345),
             ns: Some((4, 4026531992)),
             serial: 1_700_000_000_123_456_789,
+            token: None,
         }
+    }
+
+    /// NET-1・SEC-1・#5833: 接続のトークンつきは v2 で往復する。トークンの欠落・空・空白入り・長すぎる値・
+    /// 重複と、版との食い違いは復号を拒否する。各項目が上限の長さでも読める。
+    #[test]
+    fn net1_5833_owner_record_token_roundtrip_and_rejects() {
+        let r = OwnerRecord {
+            token: Some("fandhe-net:web:1/ep/web-1/g/0a".to_owned()),
+            ..sample()
+        };
+        let good = r.to_text();
+        assert_eq!(
+            good,
+            "fandhe-net-pin-owner v2\nendpoint=web-1\nfile=64768:12345\nns=4:4026531992\nserial=1700000000123456789\ntoken=fandhe-net:web:1/ep/web-1/g/0a\n"
+        );
+        assert_eq!(OwnerRecord::parse(good.as_bytes(), "web-1"), Some(r));
+        let line = "token=fandhe-net:web:1/ep/web-1/g/0a\n";
+        for (what, text) in [
+            ("v1 with token", good.replace("v2", "v1")),
+            ("missing", good.replace(line, "")),
+            ("empty", good.replace(line, "token=\n")),
+            ("space", good.replace(line, "token=a b\n")),
+            (
+                "too long",
+                good.replace(line, &format!("token={}\n", "a".repeat(257))),
+            ),
+            ("twice", format!("{good}{line}")),
+        ] {
+            assert_eq!(OwnerRecord::parse(text.as_bytes(), "web-1"), None, "{what}");
+        }
+        let max = OwnerRecord {
+            endpoint: "a".repeat(64),
+            file: (u64::MAX, u64::MAX),
+            ns: Some((u64::MAX, u64::MAX)),
+            serial: u64::MAX,
+            token: Some("t".repeat(256)),
+        };
+        assert_eq!(max.to_text().len(), 481);
+        assert_eq!(
+            OwnerRecord::parse(max.to_text().as_bytes(), &max.endpoint),
+            Some(max.clone())
+        );
     }
 
     /// NET-1・REPAIR-3: 符号化結果は固定テキストで、復号で元に戻る。

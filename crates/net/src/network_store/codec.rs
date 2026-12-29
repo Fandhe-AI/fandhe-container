@@ -126,6 +126,6 @@ pub(super) fn parse_dir_id(s: &str) -> Result<(u64, u64), NetError> {
 }
 
 /// 所有トークンとして許す文字列か（ASCII の図形文字のみ・256 バイト以下）。
-pub(super) fn token_is_sane(t: &str) -> bool {
+pub(crate) fn token_is_sane(t: &str) -> bool {
     !t.is_empty() && t.len() <= 256 && t.bytes().all(|b| b.is_ascii_graphic())
 }

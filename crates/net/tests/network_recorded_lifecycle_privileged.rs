@@ -17,6 +17,8 @@
 //!   （[`linux::IntentWatch`]）・確定記録・veth の別名と一致する（SEC-1）。IPAM を記録から組み直すと使用中の件数が一致する
 //! - detach c1: c1 の記録・veth・pin・DNAT が消え c2 は残る（`detach_sibling=kept`）。detach c2 で `members` が空になる。delete:
 //!   `realized` が消え、bridge とテーブルが `NotFound`、`pending-reclaim` が空
+//! - 請求書の残る接続（#5834）: `detach_container_recorded` が `FAILED_PRECONDITION` で断り、記録・veth・pin が残る。メンバー記録を
+//!   外すと `reclaim_attach_recorded` が実物の veth・pin・所有記録・請求書を消す（NET-1・SEC-1・REPAIR-4）
 //! - `/tmp` 配下の flock が systemd-tmpfiles の aging と競合しうる点は `docs/design/measurements/production-launcher-tmpfiles-flock.md`
 //!   を参照（間欠失敗したときの追跡先）
 
@@ -60,19 +62,19 @@ mod linux {
     use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
     use fandhe_container_net::netns::ContainerNetns;
     use fandhe_container_net::network::recorded::{
-        attach_container_recorded, create_network_recorded, delete_network_recorded,
-        detach_container_recorded,
+        RecordedError, attach_container_recorded, create_network_recorded, delete_network_recorded,
+        detach_container_recorded, reclaim_attach_recorded,
     };
     use fandhe_container_net::network::{
-        AttachedContainer, ContainerAttachSpec, EndpointId, NetworkCreateSpec, NetworkName,
-        PortProtocol, PortPublish, PortRegistry,
+        AttachedContainer, ContainerAttachSpec, EndpointId, FailedAttachClaim, NetworkCreateSpec,
+        NetworkName, PortProtocol, PortPublish, PortRegistry,
     };
     use fandhe_container_net::network_store::{
         MemberId, MemberIntent, NetworkDefinition, NetworkStore, rebuild_ipam,
     };
     use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
 
-    const OK_LINE: &str = "network_recorded_lifecycle_privileged: ok create=recorded attach=recorded detach=recorded detach_sibling=kept delete=recorded";
+    const OK_LINE: &str = "network_recorded_lifecycle_privileged: ok create=recorded attach=recorded detach=recorded detach_sibling=kept detach_claimed=refused claim=reclaimed delete=recorded";
 
     fn timeout() -> Duration {
         let secs = std::env::var("FANDHE_CONTAINER_TEST_TIMEOUT_SECS")
@@ -496,6 +498,59 @@ mod linux {
                     || !spin.exists())
             {
                 return Err("sibling record, veth or pin was removed by detach".into());
+            }
+        }
+
+        // --- 請求書の残る接続: detach は断り、メンバー記録が無ければ請求書から回収する ---
+        {
+            let store = NetworkStore::open(&dir).map_err(e)?;
+            let g = store.lock_global_exclusive().map_err(e)?;
+            let n = g.lock_network(&name).map_err(e)?;
+            let ep = EndpointId::new(m1.as_str()).map_err(e)?;
+            let spec = ContainerAttachSpec::new(ep.clone(), &created, ns_dir.clone()).map_err(e)?;
+            let a = attach_container_recorded(route, nft, &n, &m1, &spec, &[], &mut ports, t)
+                .map_err(|x| format!("attach_container_recorded(claimed c1): {x:?}"))?;
+            let (veth, pin) = (a.host_veth.as_str().to_owned(), a.netns_path.clone());
+            let owned = ns_dir.join(".owned").join(ep.as_str());
+            let (token, generation) = a
+                .host_token
+                .split_once("/ep/c1/g/")
+                .ok_or("host token has no generation")?;
+            let claim = FailedAttachClaim::from_record(&format!(
+                "fandhe-net-attach-claim v1\nnetwork=reclife\nendpoint=c1\ntoken={token}\n\
+                 generation={generation}\nveth=1\nnetns=1\npin={}\nquarantine=0\n",
+                a.netns_pin_record_value()
+            ))
+            .map_err(e)?;
+            n.save_reclaim_attach(&claim).map_err(e)?;
+
+            match detach_container_recorded(route, nft, &n, &m1, a, Vec::new(), &mut ports, t) {
+                Err(RecordedError::Store(x))
+                    if x.code() == NetErrorCode::FailedPrecondition
+                        && x.message()
+                            .contains("endpoint has a pending reclaim record") => {}
+                other => return Err(format!("detach with a claim must be refused: {other:?}")),
+            }
+            if !n.members().map_err(e)?.iter().any(|m| m.id() == &m1)
+                || n.reclaim_records().map_err(e)?.attach != [claim]
+                || link_line(&veth)?.is_none()
+                || !pin.exists()
+                || !owned.exists()
+            {
+                return Err("the refused detach changed a record, veth or pin".into());
+            }
+
+            if !n.remove_member(&m1).map_err(e)? {
+                return Err("member record is missing after the refused detach".into());
+            }
+            reclaim_attach_recorded(route, nft, &n, &ep, &ns_dir, t)
+                .map_err(|x| format!("reclaim_attach_recorded: {x:?}"))?;
+            if !n.reclaim_records().map_err(e)?.attach.is_empty()
+                || link_line(&veth)?.is_some()
+                || pin.exists()
+                || owned.exists()
+            {
+                return Err("claim, veth or pin remains after the reclaim".into());
             }
         }
 

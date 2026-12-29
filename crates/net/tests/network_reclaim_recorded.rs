@@ -1,0 +1,366 @@
+//! 請求書（接続の失敗で残った回収待ちの記録）の回収 `reclaim_attach_recorded` の結合試験
+//! （NET-1・SEC-1・REPAIR-4・REPAIR-5・#5834）。
+//!
+//! 公開 API だけで、実物のストア・netlink ソケット・pin の置き場に対して回収・拒否・再実行を照合する。root 不要で
+//! 既定の集合で動く: veth は「既に無い」状態、pin は netns を mount する前の実物のファイルで表し、ホストの link と
+//! nft は読むだけ。実物の veth と mount 済みの pin は `network_recorded_lifecycle_privileged` が見る。
+//! pin を消せない失敗は置き場の権限で起こすため、その 1 件は root では前提を満たさず失敗する。Linux のみ。
+
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use fandhe_container_net::error::{NetError, NetErrorCode};
+use fandhe_container_net::instrument::{NetOpRecorder, NetOpSample};
+use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
+use fandhe_container_net::netns::ContainerNetns;
+use fandhe_container_net::network::recorded::{RecordedError, reclaim_attach_recorded};
+use fandhe_container_net::network::{
+    DeleteResource, DeleteStep, EndpointId, FailedAttachClaim, NetworkDeleteError,
+    NetworkDeleteReport, NetworkName, NetworkResourceNames,
+};
+use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore, RealizedRecord};
+use fandhe_container_net::nftables_batch::NetlinkNetfilterSocket;
+
+const NETWORK: &str = "it5834";
+/// ホストに実在する veth と名前が重ならない endpoint。
+const ENDPOINT: &str = "it5834-reclaim-c1";
+const BRIDGE_TOKEN: &str = "fandhe-net:it5834:1:0:0";
+const GENERATION: &str = "00000000000000000000000000000001";
+const SERIAL: u64 = 7;
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+type Reclaimed = Result<
+    NetworkDeleteReport,
+    RecordedError<Box<NetworkDeleteError<ContainerNetns>>, NetworkDeleteReport>,
+>;
+
+fn mkdir(path: &Path) {
+    fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// `armed` のとき、次の netlink の往復（veth の照会）で請求書の置き場 `dir` を閉じる計測の受け口。
+/// 置き場はそれより前に読まれるので、「資源を消した後に請求書を消せない」失敗を決まった位置で起こせる。
+struct CloseClaims {
+    dir: PathBuf,
+    armed: AtomicBool,
+}
+
+impl NetOpRecorder for CloseClaims {
+    fn record_net_op(&self, _: &NetOpSample) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            chmod(&self.dir, 0o500);
+        }
+    }
+}
+
+/// 請求書 1 件を持つ、作成済みのネットワーク 1 つ。
+struct Fixture {
+    base: PathBuf,
+    close_claims: Arc<CloseClaims>,
+    route: NetlinkRouteSocket,
+    nft: NetlinkNetfilterSocket,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let base = std::env::temp_dir().join(format!("fc-reclaim-it-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for dir in ["", "store", "ns", "ns/.owned"] {
+            mkdir(&base.join(dir));
+        }
+        let close_claims = Arc::new(CloseClaims {
+            dir: base.join("store/@networks/it5834/pending-reclaim/attach"),
+            armed: AtomicBool::new(false),
+        });
+        let fx = Self {
+            base,
+            route: NetlinkRouteSocket::open_with_recorder(close_claims.clone()).unwrap(),
+            close_claims,
+            nft: NetlinkNetfilterSocket::open().unwrap(),
+        };
+        let subnet = IpPrefix::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 24).unwrap();
+        let store = NetworkStore::open(&fx.base.join("store")).unwrap();
+        store
+            .create(&NetworkDefinition::bridge(NETWORK, subnet).unwrap())
+            .unwrap();
+        let guard = store.lock_global_exclusive().unwrap();
+        guard
+            .lock_network(&NetworkName::new(NETWORK).unwrap())
+            .unwrap()
+            .commit_realized(&fx.realized())
+            .unwrap();
+        fx
+    }
+
+    /// 今のホストの世代の `realized`（`CreatedNetwork` は外から作れないため復号経由）。
+    fn realized(&self) -> RealizedRecord {
+        let names = NetworkResourceNames::derive(&NetworkName::new(NETWORK).unwrap()).unwrap();
+        let host = self.nft.host_generation().unwrap();
+        let netns = format!("{}:{}", host.netns().dev(), host.netns().ino());
+        let mut text = String::from("FCREA1\n");
+        for (k, v) in [
+            ("name", NETWORK),
+            ("bridge", names.bridge().as_str()),
+            ("ifindex", "7"),
+            ("token", BRIDGE_TOKEN),
+            ("table", names.table().as_str()),
+            ("table-handle", "42"),
+            ("boot-id", host.boot_id()),
+            ("netns", &netns),
+            ("gateway", "10.0.0.1/24"),
+            ("subnet", "10.0.0.0/24"),
+        ] {
+            text.push_str(&format!("{k} {}\n{v}\n", v.len()));
+        }
+        RealizedRecord::decode(text.as_bytes()).unwrap()
+    }
+
+    fn ns_dir(&self) -> PathBuf {
+        self.base.join("ns")
+    }
+    fn pin(&self) -> PathBuf {
+        self.ns_dir().join(ENDPOINT)
+    }
+    fn owned(&self) -> PathBuf {
+        self.ns_dir().join(".owned").join(ENDPOINT)
+    }
+
+    /// netns を mount する前に落ちた接続の pin（空・0400）を置く。`token` があれば、その接続の所有記録も置く。
+    fn put_pin(&self, token: Option<&str>) -> u64 {
+        let create = |path: &Path, mode| {
+            let mut new = fs::OpenOptions::new();
+            new.write(true).create_new(true).mode(mode);
+            new.open(path).unwrap()
+        };
+        let meta = create(&self.pin(), 0o400).metadata().unwrap();
+        if let Some(token) = token {
+            let (dev, ino) = (meta.dev(), meta.ino());
+            write!(
+                create(&self.owned(), 0o600),
+                "fandhe-net-pin-owner v2\nendpoint={ENDPOINT}\nfile={dev}:{ino}\nns=-\nserial={SERIAL}\ntoken={token}\n"
+            )
+            .unwrap();
+        }
+        meta.ino()
+    }
+
+    /// 請求書（veth と pin が残ったかもしれない接続）を保存する。`dev` は控えた pin のファイルシステム。
+    fn save_claim(&self, dev: u64, ino: u64, quarantine: u8) {
+        let claim = FailedAttachClaim::from_record(&format!(
+            "fandhe-net-attach-claim v1\nnetwork={NETWORK}\nendpoint={ENDPOINT}\ntoken={BRIDGE_TOKEN}\n\
+             generation={GENERATION}\nveth=1\nnetns=1\npin={dev}:{ino}:{SERIAL}\nquarantine={quarantine}\n"
+        ))
+        .unwrap();
+        let store = NetworkStore::open(&self.base.join("store")).unwrap();
+        let guard = store.lock_global_exclusive().unwrap();
+        guard
+            .lock_network(claim.network())
+            .unwrap()
+            .save_reclaim_attach(&claim)
+            .unwrap();
+    }
+
+    fn ns_dev(&self) -> u64 {
+        fs::metadata(self.ns_dir()).unwrap().dev()
+    }
+
+    /// ストアを開き直して回収する（別の起動からの再実行と同じ条件）。
+    fn reclaim(&self, timeout: Duration) -> Reclaimed {
+        let store = NetworkStore::open(&self.base.join("store")).unwrap();
+        let guard = store.lock_global_exclusive().unwrap();
+        let network = guard
+            .lock_network(&NetworkName::new(NETWORK).unwrap())
+            .unwrap();
+        reclaim_attach_recorded(
+            &self.route,
+            &self.nft,
+            &network,
+            &EndpointId::new(ENDPOINT).unwrap(),
+            &self.ns_dir(),
+            timeout,
+        )
+    }
+
+    /// (請求書, 所有記録, pin の inode)。無いものは `None`。
+    fn left(&self) -> (Option<String>, Option<String>, Option<u64>) {
+        (
+            fs::read_to_string(self.close_claims.dir.join(ENDPOINT)).ok(),
+            fs::read_to_string(self.owned()).ok(),
+            fs::symlink_metadata(self.pin()).ok().map(|m| m.ino()),
+        )
+    }
+
+    /// 回収が成功し、veth と pin の両方を報告し、請求書・所有記録・pin が消えたことを確かめる。
+    fn assert_reclaims(&self, case: &str) {
+        let report = self
+            .reclaim(TIMEOUT)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert!(
+            matches!(&report.removed[..], [DeleteResource::Veth(_), DeleteResource::Netns(p)] if *p == self.pin()),
+            "{case}: {report:?}"
+        );
+        assert!(report.leftover.is_empty(), "{case}: {report:?}");
+        assert_eq!(self.left(), (None, None, None), "{case}");
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for dir in [&self.ns_dir(), &self.close_claims.dir] {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn connection_token() -> String {
+    format!("{BRIDGE_TOKEN}/ep/{ENDPOINT}/g/{GENERATION}")
+}
+
+/// 回収の手順 `step` の失敗であることを確かめ、原因を返す。
+fn op_failure(result: Reclaimed, step: DeleteStep, case: &str) -> NetError {
+    match result {
+        Err(RecordedError::Op(e)) if e.step == step => e.error,
+        other => panic!("{case}: {other:?}"),
+    }
+}
+
+/// NET-1・SEC-1・REPAIR-4・REPAIR-5・#5834: 期限切れでは何も変えず、期限内の再実行で pin・所有記録・請求書を消す。
+/// 回収済みの endpoint は `NOT_FOUND`。
+#[test]
+fn net1_5834_public_reclaim_removes_a_proven_pin_and_the_claim() {
+    let fx = Fixture::new("ok");
+    let ino = fx.put_pin(Some(&connection_token()));
+    fx.save_claim(fx.ns_dev(), ino, 0);
+    let before = fx.left();
+    assert!(before.0.is_some() && before.1.is_some() && before.2 == Some(ino));
+
+    let e = op_failure(fx.reclaim(Duration::ZERO), DeleteStep::Validate, "expired");
+    assert_eq!(e.code(), NetErrorCode::Timeout);
+    assert_eq!(e.message(), "reclaim deadline exceeded");
+    assert_eq!(fx.left(), before);
+
+    fx.assert_reclaims("in time");
+    match fx.reclaim(TIMEOUT) {
+        Err(RecordedError::Store(e)) => {
+            assert_eq!(e.code(), NetErrorCode::NotFound);
+            assert_eq!(e.message(), "endpoint has no pending reclaim record");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// NET-1・REPAIR-4・#5834: 資源が既に無く請求書だけが残っていても回収できる。
+#[test]
+fn net1_5834_public_reclaim_clears_a_claim_whose_resources_are_gone() {
+    let fx = Fixture::new("gone");
+    fx.save_claim(fx.ns_dev(), 1, 0);
+    fx.assert_reclaims("gone");
+}
+
+/// NET-1・NET-3・SEC-1・#5834: 所有を証明できなければ断り、pin・所有記録・請求書のどれも変えない。
+#[test]
+fn net1_5834_public_reclaim_refuses_what_it_cannot_prove() {
+    let own = connection_token();
+    let other = own.replace(
+        "/g/00000000000000000000000000000001",
+        "/g/00000000000000000000000000000002",
+    );
+    let not_owned = "netns pin ownership not proven (FAILED_PRECONDITION)";
+    for (case, token, other_fs, quarantine, reason) in [
+        ("no-owner-record", None, false, 0, not_owned),
+        ("other-connection", Some(&other), false, 0, not_owned),
+        (
+            "other-filesystem",
+            Some(&own),
+            true,
+            0,
+            "netns directory is not the recorded one",
+        ),
+        (
+            "address-held",
+            Some(&own),
+            false,
+            1,
+            "address or port rules are held",
+        ),
+    ] {
+        let fx = Fixture::new(case);
+        let ino = fx.put_pin(token.map(String::as_str));
+        fx.save_claim(fx.ns_dev() + u64::from(other_fs), ino, quarantine);
+        let before = fx.left();
+        assert!(before.0.is_some(), "{case}");
+        assert_eq!(
+            (before.1.is_some(), before.2),
+            (token.is_some(), Some(ino)),
+            "{case}"
+        );
+
+        let e = op_failure(fx.reclaim(TIMEOUT), DeleteStep::Validate, case);
+        assert_eq!(e.code(), NetErrorCode::FailedPrecondition, "{case}");
+        assert_eq!(
+            e.message(),
+            format!("unfinished attach left resources: {reason}; manual reclaim required"),
+            "{case}"
+        );
+        assert_eq!(fx.left(), before, "{case}");
+    }
+}
+
+/// NET-1・REPAIR-4・#5834: pin を消せずに失敗したら pin・所有記録・請求書を残し、原因が消えた後の再実行で収束する。
+#[test]
+fn net1_5834_public_reclaim_converges_after_the_pin_could_not_be_removed() {
+    let fx = Fixture::new("pin-fails");
+    let ino = fx.put_pin(Some(&connection_token()));
+    fx.save_claim(fx.ns_dev(), ino, 0);
+    let before = fx.left();
+
+    chmod(&fx.ns_dir(), 0o500);
+    assert!(
+        symlink("x", fx.ns_dir().join("probe")).is_err(),
+        "PRECONDITION FAILED: this test must run as a non-root user"
+    );
+    let e = op_failure(fx.reclaim(TIMEOUT), DeleteStep::UnpinNetns, "read-only");
+    assert_eq!(e.code(), NetErrorCode::PermissionDenied);
+    assert_eq!(fx.left(), before);
+
+    chmod(&fx.ns_dir(), 0o700);
+    fx.assert_reclaims("retry");
+}
+
+/// NET-1・REPAIR-4・#5834: 資源を消した後に請求書を消せなければ `Uncommitted` で請求書を残し、再実行で収束する。
+#[test]
+fn net1_5834_public_reclaim_converges_after_the_claim_could_not_be_removed() {
+    let fx = Fixture::new("claim-fails");
+    let ino = fx.put_pin(Some(&connection_token()));
+    fx.save_claim(fx.ns_dev(), ino, 0);
+    let claim = fx.left().0;
+    assert!(claim.is_some());
+
+    fx.close_claims.armed.store(true, Ordering::SeqCst);
+    match fx.reclaim(TIMEOUT) {
+        Err(RecordedError::Uncommitted { error, value }) => {
+            assert_eq!(error.code(), NetErrorCode::PermissionDenied);
+            assert_eq!(error.message(), "network store directory mode must be 0700");
+            assert_eq!(value.removed.len(), 2, "{value:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fx.left(), (claim, None, None));
+
+    chmod(&fx.close_claims.dir, 0o700);
+    fx.assert_reclaims("retry");
+}

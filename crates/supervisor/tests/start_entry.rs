@@ -1649,6 +1649,42 @@ fn repair5_sup1_launch_runs_on_the_calling_thread() {
     drop(running);
 }
 
+/// CORE-1・REPAIR-5・#6024: 準備の作業スレッド以外のスレッドが終わりかけで残っていても、`SelfBounded` の launch は
+/// それが消えてから呼ぶ（本番 launcher は 2 本以上あると拒否するため）。
+///
+/// 残りかけのスレッドの代わりに、launch の直前の段（`build`）を見てから 200ms 生きるスレッドを置く。
+#[test]
+fn core1_launch_waits_for_every_leftover_thread() {
+    let env = Env::new("leftover");
+    env.create(&env.id);
+    let calls = new_calls();
+    let seen = Arc::clone(&calls);
+    let leftover = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !calls_of(&seen).contains(&"build") {
+            assert!(std::time::Instant::now() < until, "build was not reached");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        calls_of(&seen)
+    });
+    let mut fl = FakeLauncher::new(&calls);
+    fl.self_bounded = true;
+    let (d, _l) = deps(&calls, fl);
+    let running =
+        start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new()).expect("started");
+    assert_eq!(
+        leftover.join().expect("the leftover thread"),
+        ["check", "prepare", "audit", "build"],
+        "launch must not run while another thread is alive"
+    );
+    assert_eq!(
+        calls_of(&calls),
+        ["check", "prepare", "audit", "build", "launch"]
+    );
+    drop(running);
+}
+
 /// CORE-1・CORE-2・#1819: 単一スレッドの要求を満たさない呼び出しは launcher が拒否する（`FailedPrecondition`・
 /// 子なし）。報告は FAILED_PRECONDITION、状態は Created に戻り（pid なしの Running を残さない）、cgroup は解放され、
 /// 終了コードは FAILED_PRECONDITION の写像のまま（後始末は確かめられた）。

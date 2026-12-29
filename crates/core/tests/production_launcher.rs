@@ -115,12 +115,13 @@ mod linux {
     };
     use fandhe_container_core::capabilities::OCI_DEFAULT_CAPABILITIES;
     use fandhe_container_core::cgroups::{
-        CgroupName, ContainerCgroup, Controller, ControllerSet, PidsMax,
+        CgroupName, ContainerCgroup, Controller, ControllerSet, CpuMax, CpuQuota, MemoryLimit,
+        MemoryLimits, PidsMax,
     };
     use fandhe_container_core::exec::{
-        DevptsGidSource, EscapeSyscallProbe, IsolationPrivilege, ProbeOutcome, SeccompProbeRecord,
-        emit_diagnostic_line, escape_probe_mount, probe_denied_syscalls_for_test,
-        probe_escape_syscall, probe_kcmp_self_for_test,
+        ChildExit, DevptsGidSource, EscapeSyscallProbe, IsolationPrivilege, ProbeOutcome,
+        SeccompProbeRecord, emit_diagnostic_line, escape_probe_mount, fork_into_cgroup_for_test,
+        probe_denied_syscalls_for_test, probe_escape_syscall, probe_kcmp_self_for_test,
     };
     use fandhe_container_core::injected_files::{
         InjectedContent, InjectedFileMode, InjectedFileSet, InjectedFileSpec,
@@ -1311,6 +1312,15 @@ mod linux {
         // 前提（委譲 cgroup・範囲写像の helper ケースの `uidmap`・subuid / subgid・`USER`）の欠如は、回帰と見分けられる
         // `PRECONDITION FAILED` の 1 行目で失敗させる（REPAIR-12）。失敗の範囲は変えない。
         let delegated = real_entry::precondition::delegated_cgroup();
+        if !B3_CONTROLLERS
+            .iter()
+            .all(|c| delegated.controllers().contains(*c))
+        {
+            real_entry::precondition::failed(
+                real_entry::precondition::Kind::DelegatedCgroup,
+                "the pids, memory and cpu controllers are not all delegated",
+            );
+        }
         if subordinate_requested() && !root {
             real_entry::precondition::require_subordinate_ids(own_ids().0);
         }
@@ -1330,10 +1340,10 @@ mod linux {
 
         // 後始末は成否に関わらず行う（panic でも cgroup と一時領域を残さない）。
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // シナリオ B3 が子 cgroup の `pids.max` を設定する。
+            // シナリオ B3 が子 cgroup の上限を設定する。
             delegated
-                .enable_controllers(&proof, &ControllerSet::of(&[Controller::Pids]))
-                .expect("enable pids controller");
+                .enable_controllers(&proof, &ControllerSet::of(&B3_CONTROLLERS))
+                .expect("enable the pids, memory and cpu controllers");
             // 参加が必ず失敗する源（シナリオ B2・CDI-H）: 作って消した cgroup の fd。
             let gone_id = ContainerId::new(format!("pl{tag}gone")).expect("container id");
             let gone_name = CgroupName::new(&gone_id).expect("cgroup name");
@@ -1415,7 +1425,9 @@ mod linux {
         scenario_a_normal(&env, expected_cgroup, tag);
         scenario_b_failed_launch_leaves_nothing(&env, tag);
         scenario_b2_vanished_cgroup_leaves_nothing(&env, gone, tag);
-        scenario_b3_pids_max_one(&env, container, expected_cgroup, tag);
+        for cpu_quota_us in [50_000, 49_999] {
+            scenario_b3_pids_max_one(&env, container, expected_cgroup, cpu_quota_us, tag);
+        }
         scenario_c_multithreaded_refused(&env, tag);
         scenario_dropped_handle_confirmed(&env, tag);
         scenario_d_bind_mount(&env, tag, false);
@@ -1699,11 +1711,11 @@ mod linux {
         ) else {
             panic!("start must fail when the container cgroup is gone")
         };
-        // PID 1 が listener を渡す前に終わるため、親には段 `seccomp` の失敗として見える（#6022 で `cgroup_join` にする）。
-        assert_eq!(err.code(), ErrorCode::Internal, "{}", err.message());
+        // `clone3` が断られ、PID 1 は作られない（cgroup の外で作り直さない）。
+        assert_eq!(err.code(), ErrorCode::NotFound, "{}", err.message());
         assert_eq!(
             err.message(),
-            "container launch failed in the seccomp stage"
+            "container launch failed in the cgroup_join stage"
         );
         assert_eq!(state_of(&env.store, &id), ContainerState::Created);
         assert!(!launcher.last_launch_may_have_left_process());
@@ -1721,22 +1733,40 @@ mod linux {
         );
     }
 
-    /// シナリオ B3（SUP-13・CORE-3・#6022）: `pids.max` が 1 の cgroup でもコンテナは起動し、PID 1 がその 1 つに数えられ、
-    /// 終了後に何も残らない（中間プロセスは枠を使わない）。
+    /// シナリオ B3 が上限を書く controller。
+    const B3_CONTROLLERS: [Controller; 3] = [Controller::Pids, Controller::Memory, Controller::Cpu];
+
+    /// シナリオ B3（SUP-13・CORE-3・#6022）: `pids.max` が 1・`memory.max` が 16 MiB の cgroup でもコンテナは起動し、PID 1 がその
+    /// 1 つに数えられ、終了後に何も残らない（中間プロセスは枠を使わない）。CPU の上限 `cpu_quota_us`（周期 100 ms）は、PID 1 を
+    /// cgroup の中に作る 0.5 と、作ってから参加する 0.5 未満の両方で呼ぶ。
     fn scenario_b3_pids_max_one(
         env: &Env,
         container: &ContainerCgroup,
         expected_cgroup: &str,
+        cpu_quota_us: u64,
         tag: u32,
     ) {
         let set_pids_max = |limit: PidsMax| {
             assert_eq!(container.set_pids_max(&env.recorder, &limit), Ok(limit));
         };
+        let set_memory_and_cpu = |memory_max: MemoryLimit, quota: CpuQuota| {
+            let limits = MemoryLimits {
+                memory_max,
+                swap_max: None,
+            };
+            container
+                .set_memory_limits(&env.recorder, &ControllerSet::of(&B3_CONTROLLERS), &limits)
+                .expect("set memory.max");
+            let limit = CpuMax::new(quota, CpuMax::DEFAULT_PERIOD_US).expect("cpu.max");
+            assert_eq!(container.set_cpu_max(&env.recorder, &limit), Ok(limit));
+        };
         set_pids_max(PidsMax::count(1).expect("pids.max of 1"));
-        let bundle = Bundle::new("b3");
+        set_memory_and_cpu(MemoryLimit::Bytes(16 << 20), CpuQuota::Micros(cpu_quota_us));
+        assert_pid1_child_of_clone3(container, expected_cgroup, cpu_quota_us >= 50_000);
+        let bundle = Bundle::new(&format!("b3{cpu_quota_us}"));
         let ld = make_rootfs(&bundle.rootfs(), true);
         write_config(&bundle, &ld, &[], json!([]));
-        let id = ContainerId::new(format!("plb3{tag}")).expect("id");
+        let id = ContainerId::new(format!("plb3{cpu_quota_us}{tag}")).expect("id");
         do_create(env, &bundle, &id);
         wait_single_thread();
         let started = start(
@@ -1763,7 +1793,33 @@ mod linux {
         finish_started(started, verified);
         // 後のシナリオは同じ cgroup に複数のプロセスを入れるため、上限を戻す。
         set_pids_max(PidsMax::unlimited());
+        set_memory_and_cpu(MemoryLimit::Max, CpuQuota::Unlimited);
         println!("production_launcher: scenario=pids-max-one started and reaped");
+    }
+
+    /// PID 1 と同じ作り方（`clone3`）の子の終わり方（CORE-3・#6022）: 生まれた時から目的の cgroup にいて、確保とファイルの
+    /// 読み出しができ、panic は準備の失敗の終了コード 125 になる。`inside` が偽なら、中には作らない。
+    fn assert_pid1_child_of_clone3(container: &ContainerCgroup, cgroup: &str, inside: bool) {
+        wait_single_thread();
+        let exit = fork_into_cgroup_for_test(container, || {
+            let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            let sum: usize = vec![1_usize; 1 << 17].iter().sum();
+            if own.trim() == cgroup && sum == 1 << 17 {
+                7
+            } else {
+                1
+            }
+        });
+        if !inside {
+            assert_eq!(
+                exit.expect_err("must not start inside").code,
+                ErrorCode::FailedPrecondition
+            );
+            return;
+        }
+        assert_eq!(exit, Ok(ChildExit::Exited(7)));
+        let exit = fork_into_cgroup_for_test(container, || panic!("expected panic in the child"));
+        assert_eq!(exit, Ok(ChildExit::Exited(125)));
     }
 
     /// シナリオ C: 補助スレッドが生きている状態の start は fork 前に `FailedPrecondition`（単一スレッド要求。

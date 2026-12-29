@@ -6,7 +6,7 @@
 //! 呼び出しプロセス C（`Threads: 1` の supervisor。child subreaper の証跡を持つ）は次の順で動く。
 //!
 //! ```text
-//! C --fork--> I(中間プロセス) : isolate(plan。範囲写像では mapper を fork し、応答まで待つ) -> fork -> PID 1(child_main) / 報告 pipe へ "K <pid>" -> _exit
+//! C --fork--> I(中間プロセス) : isolate(plan。範囲写像では mapper を fork し、応答まで待つ) -> fork(cgroup があれば clone3。#6022) -> PID 1(child_main) / 報告 pipe へ "K <pid>" -> _exit
 //! C : 報告 pipe を期限つきで読む -> adopt_reparented(pid) で PID 1 の pidfd を開く -> I を回収する
 //!   -> 状態 pipe(pivot 前段の結果)を読み、監査(C だけが sink に触る)・判定 -> 失敗なら PID 1 を kill_and_reap
 //!   -> (listener の受け渡しの後)状態 pipe の 2 行目(exec 前の `R`/`E`。entrypoint 系の違反)を読み、同様に記録・判定(#2624)
@@ -75,12 +75,13 @@
 
 use std::io::Write as _;
 use std::num::NonZeroU32;
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::audit_log::AuditedRejection;
+use crate::cgroups::CgroupJoin;
 use crate::sys;
 use crate::traits::types::ErrorCode;
 
@@ -131,7 +132,7 @@ pub(super) enum IntermediatePhase {
     Spawn,
     /// PID 1 をコンテナの cgroup の中に作れなかった(CORE-3・SEC-6)。
     ///
-    /// 参加は今は PID 1 自身が行うため、本番の `spawn_pid1` はまだこの段を返さない(#6022)。
+    /// PID 1 が作った後に自分で参加する道(CPU の上限が小さいコンテナ。#6022)の失敗は、この段でなく PID 1 の段で出る。
     CgroupJoin,
 }
 
@@ -431,6 +432,55 @@ fn close_inherited(fd: RawFd) -> Result<(), sys::SysError> {
     }
 }
 
+/// PID 1 を作り、`child` を実行させる。`cgroup` があれば最初からその中に作る(CORE-3・CORE-10・#6022)。
+///
+/// 親(I)の stdio バッファを子が二重に出力しないよう flush しない経路を使う。子は `_exit` するだけ。`cgroup` の複製は
+/// 子の先頭で閉じる(`--init` の PID 1 に残さない)。`clone3` が断られても、cgroup の外で作り直さない。
+fn fork_pid1<F: FnOnce() -> i32>(cgroup: Option<OwnedFd>, child: F) -> Result<u32, ExecError> {
+    let cgroup_fd = cgroup.as_ref().map(AsRawFd::as_raw_fd);
+    sys::fork_single_threaded_into_cgroup_no_flush(
+        cgroup.as_ref().map(AsFd::as_fd),
+        move || {
+            if cgroup_fd.is_some_and(|fd| close_inherited(fd).is_err()) {
+                return EXIT_SETUP_FAILED;
+            }
+            child()
+        },
+        EXIT_SETUP_FAILED,
+    )
+    .map_err(|e| pid1_fork_error(cgroup.is_some(), e))
+}
+
+/// PID 1 を作れなかった理由を段へ分ける。`fork` でも起きる理由(複数スレッド・プロセス数の上限・メモリ不足)は `Spawn` の
+/// まま、それ以外の `clone3` の失敗は cgroup に入れなかったものとして `CgroupJoin`(消えた cgroup は `NotFound`)。
+fn pid1_fork_error(into_cgroup: bool, err: sys::SysError) -> ExecError {
+    match err {
+        sys::SysError::Os(errno) if into_cgroup && errno != sys::EAGAIN && errno != sys::ENOMEM => {
+            ExecError::from_cgroup(CgroupJoin::start_inside_error(err))
+        }
+        _ => ExecError::from_sys(err, IsolationStage::Spawn, "fork"),
+    }
+}
+
+/// 結合試験 `tests/production_launcher.rs` 専用: 本番の PID 1 と同じ作り方で、`cgroup` の中に `child` を作る(#6022)。
+///
+/// 子を回収して終わり方を返す。CPU の上限が小さく、中に作らない設定なら `FailedPrecondition`。
+#[cfg(feature = "exec-test-support")]
+pub fn fork_into_cgroup_for_test<F: FnOnce() -> i32>(
+    cgroup: &crate::cgroups::ContainerCgroup,
+    child: F,
+) -> Result<super::ChildExit, ExecError> {
+    let mut join = cgroup.join_hook().map_err(ExecError::from_cgroup)?;
+    let Some(fd) = join.start_inside().map_err(ExecError::from_cgroup)? else {
+        return Err(ExecError::new(
+            ErrorCode::FailedPrecondition,
+            IsolationStage::CgroupJoin,
+            "the cpu limit of the cgroup is too small to start inside",
+        ));
+    };
+    ContainerChild::new(fork_pid1(Some(fd), child)?).wait_timeout(Duration::from_secs(10))
+}
+
 /// PID 1 側の開始ゲート: C の許可(1 行)を期限つきで待つ。C が許可せずに閉じた(EOF)・期限切れ・読み取り失敗は
 /// 失敗で、PID 1 は exec せずに終了する。C は許可の直前まで失敗経路で PID 1 を kill・回収するため、期限は
 /// 最後の砦(孤児が無期限に残らない)。CORE-2。
@@ -553,32 +603,29 @@ impl IntermediateOps for RealIntermediateOps<'_> {
         // なるため、PID 1 を作らずに失敗させる(fail-closed。CORE-2)。
         sys::set_process_comm(self.tag.comm_bytes())
             .map_err(|e| ExecError::from_sys(e, IsolationStage::Spawn, "set the launch tag"))?;
-        // 親(I)の stdio バッファを子が二重に出力しないよう flush しない経路を使う。子は `_exit` するだけ。
-        sys::fork_single_threaded_no_flush(
-            move || {
-                // PID 1 は報告 pipe の書き込み側を継承している。持ち続けると、K の報告前に I が終了しても
-                // C が EOF を観測できず期限まで待つ。開始ゲート待ちの前に閉じる(CORE-2・REPAIR-5)。
-                if close_inherited(report_fd).is_err() {
-                    return EXIT_SETUP_FAILED;
-                }
-                if await_start_gate(gate_r, START_GATE_TIMEOUT).is_err() {
-                    return EXIT_SETUP_FAILED;
-                }
-                // exec 直前の同期点(NET-6・SEC-1・#3206): pivot と資格情報の切り替え(`CapabilityDrop` 段)より前に、
-                // 自分の netns(Attachable は続けて user namespace)を C へ渡して検証済みの ACK を待つ。ACK が無ければ
-                // (EOF・期限切れ・拒否・呼び出し側のフックの失敗)exec しない。
-                if let Some(sender) = netns_sender
-                    && sender
-                        .hand_over(netns_handover, NETNS_SYNC_ACK_TIMEOUT)
-                        .is_err()
-                {
-                    return EXIT_SETUP_FAILED;
-                }
-                child_main(rootfs, entry, stages, Some(setup), stdio)
-            },
-            EXIT_SETUP_FAILED,
-        )
-        .map_err(|e| ExecError::from_sys(e, IsolationStage::Spawn, "fork"))
+        // 中に作るか、作ってから参加するか(#6022)。読めなければ PID 1 を作らない(fail-closed)。
+        let cgroup = stages.start_inside_cgroup()?;
+        fork_pid1(cgroup, move || {
+            // PID 1 は報告 pipe の書き込み側を継承している。持ち続けると、K の報告前に I が終了しても
+            // C が EOF を観測できず期限まで待つ。開始ゲート待ちの前に閉じる(CORE-2・REPAIR-5)。
+            if close_inherited(report_fd).is_err() {
+                return EXIT_SETUP_FAILED;
+            }
+            if await_start_gate(gate_r, START_GATE_TIMEOUT).is_err() {
+                return EXIT_SETUP_FAILED;
+            }
+            // exec 直前の同期点(NET-6・SEC-1・#3206): pivot と資格情報の切り替え(`CapabilityDrop` 段)より前に、
+            // 自分の netns(Attachable は続けて user namespace)を C へ渡して検証済みの ACK を待つ。ACK が無ければ
+            // (EOF・期限切れ・拒否・呼び出し側のフックの失敗)exec しない。
+            if let Some(sender) = netns_sender
+                && sender
+                    .hand_over(netns_handover, NETNS_SYNC_ACK_TIMEOUT)
+                    .is_err()
+            {
+                return EXIT_SETUP_FAILED;
+            }
+            child_main(rootfs, entry, stages, Some(setup), stdio)
+        })
     }
 
     fn report(&mut self, report: &IntermediateReport) -> Result<(), ExecError> {
@@ -2092,6 +2139,30 @@ mod tests {
             ContainerChild::new(pid).wait_timeout(Duration::from_secs(10)),
             Ok(ChildExit::Exited(EXIT_SETUP_FAILED))
         );
+    }
+
+    /// CORE-3・#6022: `fork` でも起きる理由は段 `Spawn` のまま、ほかの `clone3` の失敗は段 `CgroupJoin` にする。
+    #[test]
+    fn core3_6022_pid1_fork_errors_are_split_by_stage() {
+        use sys::SysError::{MultiThreaded, Os};
+        const ENODEV: i32 = 19;
+        let stage_of = |inside, err| {
+            let e = pid1_fork_error(inside, err);
+            (e.code, e.stage)
+        };
+        assert_eq!(
+            stage_of(true, Os(ENODEV)),
+            (ErrorCode::NotFound, IsolationStage::CgroupJoin)
+        );
+        assert_eq!(
+            stage_of(true, Os(sys::ENOSYS)).1,
+            IsolationStage::CgroupJoin
+        );
+        for err in [Os(sys::EAGAIN), Os(sys::ENOMEM), MultiThreaded] {
+            assert_eq!(stage_of(true, err), stage_of(false, err));
+            assert_eq!(stage_of(true, err).1, IsolationStage::Spawn);
+        }
+        assert_eq!(stage_of(false, Os(ENODEV)).1, IsolationStage::Spawn);
     }
 
     // ---- 起動入口(フォークあり。中間プロセスの動作を注入) ----

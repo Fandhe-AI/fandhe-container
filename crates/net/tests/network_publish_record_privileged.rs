@@ -681,7 +681,8 @@ mod linux {
 
     const MEMDET_NET: &str = "memdet";
 
-    /// (8) の孫: 作成済みの `memdet` に m1（公開 8101）と m2（公開 8102）を attach して、detach せずに終わる。
+    /// (8) の孫: 作成済みの `memdet` に m1（公開 8111）と m2（公開 8112）を attach して、detach せずに終わる。
+    /// 先行の `tomb` が 8101・8102 を公開したまま残すため、別の受け口を使う（同じ受け口は `AlreadyExists` になる）。
     fn member_attach_only(
         route: &NetlinkRouteSocket,
         nft: &NetlinkNetfilterSocket,
@@ -701,7 +702,7 @@ mod linux {
             .ok_or("realized missing")?
             .to_created(fandhe_container_net::etc_hosts::NameResolution::default());
         let mut ports = PortRegistry::new();
-        for (id, host_port) in [("m1", 8101u16), ("m2", 8102)] {
+        for (id, host_port) in [("m1", 8111u16), ("m2", 8112)] {
             let publish = PortPublish::new(
                 PortProtocol::Tcp,
                 Ipv4Addr::new(192, 0, 2, 10),
@@ -789,7 +790,7 @@ mod linux {
         if veth_count()? != veth_before + 2 {
             return Err("two host veths must exist after the attach-only child".to_owned());
         }
-        if dnat_count(&table, 8101)? != 2 || dnat_count(&table, 8102)? != 2 {
+        if dnat_count(&table, 8111)? != 2 || dnat_count(&table, 8112)? != 2 {
             return Err("both published ports must have 2 DNAT rules".to_owned());
         }
         let owned = |id: &str| ns_dir.join(".owned").join(id);
@@ -840,7 +841,7 @@ mod linux {
         if m1_path.exists() || ns_dir.join("m1").exists() || owned("m1").exists() {
             return Err("m1 record, pin and .owned record must be gone".to_owned());
         }
-        if dnat_count(&table, 8101)? != 0 || dnat_count(&table, 8102)? != 2 {
+        if dnat_count(&table, 8111)? != 0 || dnat_count(&table, 8112)? != 2 {
             return Err("only m1's DNAT rules must be removed".to_owned());
         }
         if veth_count()? != veth_before + 1 {
@@ -902,10 +903,12 @@ mod linux {
         let old_real =
             RealizedRecord::from_created(&created, real.subnet(), real.table_handle(), old_boot)
                 .map_err(e)?;
+        // `commit_realized` は既存の記録を上書きしないため、先に消す。
+        n.remove_realized().map_err(e)?;
         n.commit_realized(&old_real).map_err(e)?;
         let mut reg = PortRegistry::new();
         let veth_before = run("ip", &["-o", "link", "show", "type", "veth"])?;
-        let dnat_before = dnat_count(&table, 8102)?;
+        let dnat_before = dnat_count(&table, 8112)?;
         match detach_member_recorded_after_reboot(route, nft, &n, &mid, &ns_dir, &mut reg, t) {
             Err(RecordedError::Op(_)) => {}
             other => {
@@ -917,7 +920,7 @@ mod linux {
         }
         let veth_after = run("ip", &["-o", "link", "show", "type", "veth"])?;
         if veth_after != veth_before
-            || dnat_count(&table, 8102)? != dnat_before
+            || dnat_count(&table, 8112)? != dnat_before
             || dnat_before != 2
             || !ns_dir.join("m2").exists()
             || !owned.exists()

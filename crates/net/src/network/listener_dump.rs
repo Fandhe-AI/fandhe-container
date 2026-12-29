@@ -258,7 +258,8 @@ pub(crate) fn recognize_dnat_listener(
                     }
                 }
             }
-            _ => {}
+            // 読み込んだ値を書き換えうる式（bitwise・meta・map 等）の後の cmp は、元の項目の照合とみなさない。
+            _ => loaded = None,
         }
     }
     let (Some(host_addr), Some(proto), Some(host_port)) = (daddr, proto, dport) else {
@@ -488,11 +489,12 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
-    use crate::netlink::NlMsgBuilder;
+    use crate::netlink::{AttrIter, NlMsgBuilder};
     use crate::nftables_batch::{NFGENMSG_LEN, NfGenMsg, NftFamily};
     use crate::nftables_rules::{
-        NFTA_NAT_FAMILY, NFTA_NAT_FLAGS, NFTA_NAT_REG_PROTO_MIN, NFTA_RULE_CHAIN, NFTA_RULE_TABLE,
-        NftDataValue, NftExprAttr, NftExprName, NftMasq, NftNat,
+        NFTA_NAT_FAMILY, NFTA_NAT_FLAGS, NFTA_NAT_REG_PROTO_MIN, NFTA_RULE_CHAIN,
+        NFTA_RULE_EXPRESSIONS, NFTA_RULE_TABLE, NftDataValue, NftExprAttr, NftExprName, NftMasq,
+        NftNat,
     };
 
     fn name(s: &str) -> NftName {
@@ -556,6 +558,87 @@ mod tests {
     fn dumped(table: &str, exprs: &NftRuleExprs) -> DumpedRule {
         DumpedRule::decode(&rule_payload(table, exprs), NftFamily::Ipv4, &name(table))
             .expect("decode")
+    }
+
+    /// 実カーネル（Linux 7.2 aarch64）の NEWRULE 応答。tcp 192.0.2.10:8091 → 10.232.0.2:80。
+    /// 入れ子の属性に `NLA_F_NESTED` が無い。
+    const KERNEL_DNAT: &[u8] = b"\
+        \x02\0\0\x09\x16\0\x01\0fandhe_net_dnatrc\0\0\0\x0b\0\x02\0output\0\0\x0c\0\x03\0\0\0\0\0\0\0\0\x06\xc4\x01\x04\0\
+        4\0\x01\0\x0c\0\x01\0payload\0\x24\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\x01\x08\0\x03\0\0\0\0\x10\x08\0\x04\0\0\0\0\x04\
+        \x2c\0\x01\0\x08\0\x01\0cmp\0\x20\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\0\x0c\0\x03\0\x08\0\x01\0\xc0\0\x02\x0a\
+        4\0\x01\0\x0c\0\x01\0payload\0\x24\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\x01\x08\0\x03\0\0\0\0\x09\x08\0\x04\0\0\0\0\x01\
+        \x2c\0\x01\0\x08\0\x01\0cmp\0\x20\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\0\x0c\0\x03\0\x05\0\x01\0\x06\0\0\0\
+        4\0\x01\0\x0c\0\x01\0payload\0\x24\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\x02\x08\0\x03\0\0\0\0\x02\x08\0\x04\0\0\0\0\x02\
+        \x2c\0\x01\0\x08\0\x01\0cmp\0\x20\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\0\x0c\0\x03\0\x06\0\x01\0\x1f\x9b\0\0\
+        \x2c\0\x01\0\x0e\0\x01\0immediate\0\0\0\x18\0\x02\0\x08\0\x01\0\0\0\0\x01\x0c\0\x02\0\x08\0\x01\0\x0a\xe8\0\x02\
+        \x2c\0\x01\0\x0e\0\x01\0immediate\0\0\0\x18\0\x02\0\x08\0\x01\0\0\0\0\x02\x0c\0\x02\0\x06\0\x01\0\0P\0\0\
+        H\0\x01\0\x08\0\x01\0nat\0\x3c\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\x02\x08\0\x03\0\0\0\0\x01\x08\0\x04\0\0\0\0\x01\x08\0\x05\0\0\0\0\x02\x08\0\x06\0\0\0\0\x02\x08\0\x07\0\0\0\0\x03";
+
+    /// NET-3・NET-1・SEC-1・#6050: 印の無い実カーネルの応答も、印のある応答も、同じ受け口と転送先に読め、
+    /// 同じ受け口の公開は `AlreadyExists` になる。
+    #[test]
+    fn net3_kernel_dnat_without_nested_flags_conflicts() {
+        let table = name("fandhe_net_dnatrc");
+        let unflagged = DumpedRule::decode(KERNEL_DNAT, NftFamily::Ipv4, &table).expect("decode");
+        // 投入側のエンコーダは、すべての入れ子に印を付ける。
+        let flagged_payload = rule_payload(table.as_str(), unflagged.exprs());
+        let marked = |payload: &[u8]| {
+            let attrs = payload.get(NFGENMSG_LEN..).expect("attrs");
+            AttrIter::new(attrs)
+                .map(|a| a.expect("attr"))
+                .find(|a| a.attr_type() == NFTA_RULE_EXPRESSIONS)
+                .map(|a| a.is_nested())
+        };
+        assert_eq!(
+            (marked(KERNEL_DNAT), marked(&flagged_payload)),
+            (Some(false), Some(true))
+        );
+        let flagged = DumpedRule::decode(&flagged_payload, NftFamily::Ipv4, &table).expect("flag");
+        assert_eq!(flagged.exprs(), unflagged.exprs());
+        for rule in [unflagged, flagged] {
+            assert_eq!(
+                recognize_dnat_target(rule.exprs()).expect("target"),
+                Some(Ipv4Addr::new(10, 232, 0, 2))
+            );
+            let found = scan_with(
+                || Ok(vec![table.clone()]),
+                |_| Ok(vec![rule.clone()]),
+                || false,
+            )
+            .expect("scan");
+            let same = port(PortProtocol::Tcp, [192, 0, 2, 10], 8091);
+            let e = ensure_no_listener_conflict(&found, &[same]).expect_err("conflict");
+            assert_eq!(e.code(), NetErrorCode::AlreadyExists);
+            let other = port(PortProtocol::Tcp, [192, 0, 2, 10], 8092);
+            ensure_no_listener_conflict(&found, &[other]).expect("no conflict");
+        }
+    }
+
+    /// NET-3・SEC-1・#6050: 読み込みと cmp の間でレジスタが書き換わりうる DNAT は、別の受け口と読まずに断る。
+    #[test]
+    fn net3_overwritten_register_is_not_a_listener() {
+        let src = ours(&port(PortProtocol::Tcp, [192, 0, 2, 0], 8080));
+        let mask = NftBitwise::and_mask(
+            NftRegister::REG_1,
+            NftDataValue::new(&[255, 255, 255, 128]).expect("mask"),
+        )
+        .expect("bitwise");
+        let lookup = NftExpr::new(NftExprName::new("lookup").expect("n"), vec![]).expect("lookup");
+        // 式の並びは payload・cmp の 3 組（daddr・protocol・dport）。各 payload の直後に挟む。
+        for extra in [mask.to_expr().expect("e"), lookup] {
+            for at in [0, 2, 4] {
+                let mut r = NftRuleExprs::new();
+                for (i, e) in src.exprs().iter().enumerate() {
+                    r.push(e.clone()).expect("push");
+                    if i == at {
+                        assert_eq!(e.name().as_str(), PAYLOAD_EXPR);
+                        r.push(extra.clone()).expect("push");
+                    }
+                }
+                let e = recognize_dnat_listener(&r).expect_err("reject");
+                assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
+            }
+        }
     }
 
     /// NET-3: 自分の形の DNAT から受け口を取り出せる（tcp・192.0.2.10:8080）。

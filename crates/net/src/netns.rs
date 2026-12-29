@@ -1662,6 +1662,25 @@ mod tests {
         cleanup_scratch(&base);
     }
 
+    /// NET-1・SEC-1・#5833: 記録に載せられない所有トークンは、置き場に何も作る前に拒否する。
+    #[test]
+    fn net1_5833_create_pinned_rejects_invalid_token_before_creating() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = scratch_dir("bad-token");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let id = EndpointId::new("web-1").unwrap();
+        let long = "a".repeat(257);
+        for token in ["", " ", "a b", "a\nb", "a\tb", "\u{3042}", &long] {
+            let t = Duration::from_secs(1);
+            let e = create_pinned(&base, &id, Some(token), t, &noop_recorder()).unwrap_err();
+            assert_eq!(e.error.code(), NetErrorCode::InvalidArgument, "{token:?}");
+            assert_eq!(e.error.message(), "netns owner token is invalid");
+            assert_eq!(e.leftover, None, "{token:?}");
+            assert_eq!(fs::read_dir(&base).unwrap().count(), 0, "{token:?}");
+        }
+        cleanup_scratch(&base);
+    }
+
     /// NET-1・SEC-1: 再起動後の回収用の解除は、未マウントで所有記録と識別子が一致する空の pin だけを消し、
     /// pin ファイルと所有記録の両方が無くなる。無ければ冪等に成功する。
     #[test]

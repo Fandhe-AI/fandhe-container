@@ -13,7 +13,8 @@
 //!   記録がディスクで確定していることを確かめる
 //! - create: `realized` が確定し意図記録が無い。トークン・テーブル handle・userdata・gateway・subnet が実体と一致する
 //! - attach（c1 は TCP 公開つき、c2）: `members` の endpoint・address・token が結果と一致し、host 側 veth が bridge に属して up、
-//!   pin が存在し、意図記録が無い。IPAM を記録から組み直すと使用中の件数が一致する
+//!   pin が存在し、意図記録が無い。pin の所有記録（`.owned/<endpoint>`）は v2 で、`token=` が、veth の作成時点の意図記録
+//!   （[`linux::IntentWatch`]）・確定記録・veth の別名と一致する（SEC-1）。IPAM を記録から組み直すと使用中の件数が一致する
 //! - detach c1: c1 の記録・veth・pin・DNAT が消え c2 は残る（`detach_sibling=kept`）。detach c2 で `members` が空になる。delete:
 //!   `realized` が消え、bridge とテーブルが `NotFound`、`pending-reclaim` が空
 //! - `/tmp` 配下の flock が systemd-tmpfiles の aging と競合しうる点は `docs/design/measurements/production-launcher-tmpfiles-flock.md`
@@ -51,9 +52,11 @@ mod linux {
     use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use fandhe_container_net::error::NetErrorCode;
+    use fandhe_container_net::instrument::{NetOpKind, NetOpRecorder, NetOpSample};
     use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
     use fandhe_container_net::netns::ContainerNetns;
     use fandhe_container_net::network::recorded::{
@@ -65,7 +68,7 @@ mod linux {
         PortProtocol, PortPublish, PortRegistry,
     };
     use fandhe_container_net::network_store::{
-        MemberId, NetworkDefinition, NetworkStore, rebuild_ipam,
+        MemberId, MemberIntent, NetworkDefinition, NetworkStore, rebuild_ipam,
     };
     use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
 
@@ -230,13 +233,19 @@ mod linux {
         let base = std::env::args()
             .find_map(|a| a.strip_prefix("--base=").map(PathBuf::from))
             .unwrap_or_else(|| fail("missing --base (run via the launcher)"));
-        let route = NetlinkRouteSocket::open().unwrap_or_else(|x| fail(&x.to_string()));
+        let watch = Arc::new(IntentWatch {
+            intents: base.join("store/@networks/reclife/members-intent"),
+            owned: base.join("ns/.owned"),
+            seen: Mutex::new(Vec::new()),
+        });
+        let route = NetlinkRouteSocket::open_with_recorder(watch.clone())
+            .unwrap_or_else(|x| fail(&x.to_string()));
         let nft = NetlinkNetfilterSocket::open().unwrap_or_else(|x| fail(&x.to_string()));
         // pin の bind mount を host へ漏らさない。
         if let Err(x) = run("mount", &["--make-rprivate", "/"]) {
             fail(&x);
         }
-        if let Err(x) = scenario(&route, &nft, &base, timeout()) {
+        if let Err(x) = scenario(&route, &nft, &base, &watch, timeout()) {
             fail(&x);
         }
         println!("{OK_LINE}");
@@ -271,12 +280,46 @@ mod linux {
             .count())
     }
 
+    /// 意図記録は attach の成功後に消えるため、途中（link の作成の直後）のディスク上の内容を控える計測の受け口。
+    /// この時点で pin と所有記録は書き終わっている。bridge の作成時は意図記録が無いので何も控えない。
+    struct IntentWatch {
+        intents: PathBuf,
+        owned: PathBuf,
+        /// (意図記録, 同じ endpoint の所有記録)。
+        seen: Mutex<Vec<(Vec<u8>, String)>>,
+    }
+
+    impl NetOpRecorder for IntentWatch {
+        fn record_net_op(&self, sample: &NetOpSample) {
+            if sample.kind() != NetOpKind::LinkCreate {
+                return;
+            }
+            for ent in fs::read_dir(&self.intents).into_iter().flatten().flatten() {
+                let intent = fs::read(ent.path()).unwrap_or_default();
+                let owned = fs::read_to_string(self.owned.join(ent.file_name()));
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((intent, owned.unwrap_or_default()));
+            }
+        }
+    }
+
+    /// 所有記録の版の行と `token=` の値。
+    fn owner_version_and_token(record: &str) -> (Option<&str>, Option<&str>) {
+        (
+            record.lines().next(),
+            record.lines().find_map(|l| l.strip_prefix("token=")),
+        )
+    }
+
     type Attached = Vec<(MemberId, AttachedContainer<ContainerNetns>)>;
 
     fn scenario(
         route: &NetlinkRouteSocket,
         nft: &NetlinkNetfilterSocket,
         base: &Path,
+        watch: &IntentWatch,
         t: Duration,
     ) -> Result<(), String> {
         let dir = base.join("store");
@@ -361,7 +404,23 @@ mod linux {
                     members.len()
                 ));
             }
-            for (mid, a) in &attached {
+            let seen = watch.seen.lock().map_err(e)?;
+            if seen.len() != attached.len() {
+                return Err(format!("saw {} intents during attach, want 2", seen.len()));
+            }
+            for ((mid, a), (intent, owned_during)) in attached.iter().zip(seen.iter()) {
+                let intent = MemberIntent::decode(intent).map_err(e)?;
+                let owned_after = fs::read_to_string(watch.owned.join(a.endpoint.as_str()))
+                    .map_err(|x| format!("read the pin owner record: {x}"))?;
+                if intent.id() != mid || intent.token() != a.host_token {
+                    return Err(format!("intent differs for {}", mid.as_str()));
+                }
+                for owned in [owned_during, &owned_after] {
+                    let want = (Some("fandhe-net-pin-owner v2"), Some(intent.token()));
+                    if owner_version_and_token(owned) != want {
+                        return Err(format!("pin owner record is not the intent's: {owned}"));
+                    }
+                }
                 let rec = members
                     .iter()
                     .find(|m| m.id() == mid)

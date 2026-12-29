@@ -14,7 +14,8 @@
 //!   - (b) `nsenter --net=<pin>` 越しの `/proc/net/dev` に veth が現れない（lo とフォールバックトンネルのみ）
 //!   - (c) `nsenter --net=<pin> <exe> --probe <addr>...`: loopback の TCP 疎通が成立し、TEST-NET-1・他コンテナ・
 //!     bridge gateway への connect が `ENETUNREACH` で失敗し、`/proc/net/route` に loopback の 127.0.0.0/8 以外の経路が無いこと
-//!   - (d) `release_none_netns` 後に pin ファイルが消え、`unpin_path` の再実行が `Ok` になること（冪等）
+//!   - (d) pin の所有記録が、所有トークンの無い v1 であること（SEC-1）
+//!   - (e) `release_none_netns` 後に pin ファイルが消え、`unpin_path` の再実行が `Ok` になること（冪等）
 //!
 //! 待ちはすべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る（REPAIR-5）。前提（root・
 //! 外部コマンド）を満たさない場合は skip せず失敗する。
@@ -409,8 +410,16 @@ mod linux {
             return Err(fail(format!("unexpected probe output: {out}")));
         }
 
-        // (d) 解放: pin が消え、unpin_path の再実行は冪等に Ok。
+        // (d) 接続に属さない pin の所有記録は、所有トークンの無い v1（SEC-1）。
         let pin = none.netns_path.clone();
+        let name = pin.file_name().ok_or_else(|| fail("pin has no name"))?;
+        let owned = std::fs::read_to_string(pin.with_file_name(".owned").join(name))
+            .map_err(|e| fail(format!("read the pin owner record: {e}")))?;
+        if owned.lines().next() != Some("fandhe-net-pin-owner v1") || owned.contains("token=") {
+            return Err(fail(format!("unexpected pin owner record: {owned}")));
+        }
+
+        // (e) 解放: pin が消え、unpin_path の再実行は冪等に Ok。
         release_none_netns(none).map_err(|e| fail(format!("release_none_netns failed: {e}")))?;
         if pin.exists() {
             return Err(fail("pin file still exists after release"));

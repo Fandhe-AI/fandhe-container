@@ -55,6 +55,7 @@ use crate::netlink_route::{NetlinkRouteSocket, classify_errno};
 use crate::network::attach_claim::PinIdentity;
 use crate::network::delete::PinCheckError;
 use crate::network::{EndpointId, NetnsFailure, ResourceState, UnpinFailure};
+use crate::network_store::token_is_sane;
 use crate::sys::{self, SysError};
 
 mod owner_record;
@@ -519,13 +520,26 @@ fn forget_ledger(dir: &PinDir, name: &std::ffi::OsStr, rec: Option<PinRecord>) {
 /// 置き場ディレクトリは検査時に開いた fd で固定し（[`open_pin_dir`]）、pin ファイルの作成・伝播検査・
 /// 失敗時や時間切れ後の後始末はすべて `/proc/self/fd/<dirfd>/<名前>` 経由で同じ実体に対して行う。
 /// 検査後に `base` やその祖先が差し替えられても、検査していない場所に pin を作ったり消したりしない。
+///
+/// `owner_token` は pin を作る接続の所有トークン（意図記録と同じ値）。所有記録に載せ、[`unpin_owned_in`] が
+/// 照合する。接続に属さない netns（none モード・事前作成）は `None`。
 pub(crate) fn create_pinned(
     base: &Path,
     id: &EndpointId,
+    owner_token: Option<&str>,
     timeout: Duration,
     recorder: &Arc<dyn NetOpRecorder>,
 ) -> Result<(ContainerNetns, FileId), NetnsFailure> {
     let fail = |error: NetError, leftover: Option<ResourceState>| NetnsFailure { error, leftover };
+    if owner_token.is_some_and(|t| !token_is_sane(t)) {
+        return Err(fail(
+            NetError::new(
+                NetErrorCode::InvalidArgument,
+                "netns owner token is invalid",
+            ),
+            None,
+        ));
+    }
     let dir = Arc::new(open_pin_dir(base).map_err(|e| fail(e, None))?);
     let name = std::ffi::OsStr::new(id.as_str());
     // 呼び出し側へ返す pin パス（runtime の join・`unpin_path` に使う名前）。
@@ -572,6 +586,7 @@ pub(crate) fn create_pinned(
                 file: fid,
                 ns,
                 serial,
+                token: owner_token.map(str::to_owned),
             },
         )
     };
@@ -804,6 +819,69 @@ pub(crate) fn unpin_stale_path_expecting(
     unpin_path_checked(pin, Some(expected), MountPolicy::Refuse)
 }
 
+/// 意図記録だけが残った接続の pin を外す（NET-1・SEC-1・#5833）。
+///
+/// - 前提: `dir_id`・`token` は意図記録の値（置き場の (st_dev, st_ino) と、世代つきの所有トークン）。稼働中の接続の
+///   pin も証明に通るので、排他ロック・確定記録が無いこと・コンテナが動いていないことは呼び出し元が確かめる
+/// - 外す条件: 置き場の実体が `dir_id`、所有記録のトークンが `token`、記録の識別子がカーネルの実体と一致
+/// - 戻り値: 外した、または pin が既に無ければ `Ok`
+/// - エラー: 1 つでも証明できなければ何も変えない。トークンの無い所有記録（v1）も証明できない扱い。マウントの
+///   下の pin ファイルは umount 後にしか確かめられず、違えばファイルと記録を残して失敗する
+///
+/// 呼び出し元（記録だけの detach）の結線は後続（#5833・REPAIR-3）。
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn unpin_owned_in(
+    dir: &Path,
+    dir_id: FileId,
+    id: &EndpointId,
+    token: &str,
+) -> Result<(), NetError> {
+    unpin_owned_checked(dir, dir_id, id, token, MountPolicy::Unmount)
+}
+
+/// [`unpin_owned_in`] が外せる pin か、または pin が無いことを確かめる。何も変えない。
+/// ほかの資源（host veth）を消す前に、pin の所有も証明できることを確かめるために使う。マウントの下のファイルと
+/// umount の成否は確かめられないので、`Ok` の後でも [`unpin_owned_in`] は失敗しうる。
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn prove_owned_in(
+    dir: &Path,
+    dir_id: FileId,
+    id: &EndpointId,
+    token: &str,
+) -> Result<(), NetError> {
+    unpin_owned_checked(dir, dir_id, id, token, MountPolicy::ProveOnly)
+}
+
+fn unpin_owned_checked(
+    dir: &Path,
+    dir_id: FileId,
+    id: &EndpointId,
+    token: &str,
+    policy: MountPolicy,
+) -> Result<(), NetError> {
+    let dir = open_recorded_pin_dir(dir, dir_id)?;
+    let name = std::ffi::OsStr::new(id.as_str());
+    match fs::symlink_metadata(dir.entry(name)) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_error("stat netns pin", &e)),
+    }
+    let ledger = OwnedDir::open(&dir, false)?.read(id.as_str())?;
+    if ledger.token.as_deref() != Some(token) {
+        return Err(NetError::new(
+            NetErrorCode::FailedPrecondition,
+            "netns pin is not owned by this attach",
+        ));
+    }
+    // 照合した記録の識別子に固定する。以後に作り直された pin は `unpin_in_dir` が拒否する。
+    let expected = PinIdentity {
+        dev: ledger.file.0,
+        ino: ledger.file.1,
+        serial: ledger.serial,
+    };
+    unpin_in_dir(&dir, name, Some(expected), policy)
+}
+
 /// pin にマウントがあったときの扱い。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MountPolicy {
@@ -811,6 +889,8 @@ enum MountPolicy {
     Unmount,
     /// マウントがあれば umount の前に拒否する（前の boot の残骸の回収）。
     Refuse,
+    /// 所有の証明だけを行い、umount も削除もしない。
+    ProveOnly,
 }
 
 fn unpin_path_checked(
@@ -957,6 +1037,9 @@ fn unpin_in_dir(
             if Some(current) != r.ns {
                 return Err(not_our_pin());
             }
+            if policy == MountPolicy::ProveOnly {
+                return Ok(());
+            }
             let c_via = CString::new(via.as_os_str().as_bytes()).map_err(|_| {
                 NetError::new(NetErrorCode::InvalidArgument, "netns path contains NUL")
             })?;
@@ -999,6 +1082,9 @@ fn unpin_in_dir(
             id
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if policy == MountPolicy::ProveOnly {
+                return Ok(());
+            }
             if let Some(r) = record {
                 forget_pin(r.file);
                 forget_ledger(dir, name, Some(r));
@@ -1007,6 +1093,9 @@ fn unpin_in_dir(
         }
         Err(e) => return Err(io_error("stat netns pin", &e)),
     };
+    if policy == MountPolicy::ProveOnly {
+        return Ok(());
+    }
     match fs::remove_file(&via) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1142,6 +1231,18 @@ fn open_pin_dir(parent: &Path) -> Result<PinDir, NetError> {
     })
 }
 
+/// [`open_pin_dir`] に加え、開いた実体が記録した識別子 `dir_id` と同じことを確かめる（差し替えの拒否）。
+fn open_recorded_pin_dir(dir: &Path, dir_id: FileId) -> Result<PinDir, NetError> {
+    let pinned = open_pin_dir(dir)?;
+    if pinned.id != dir_id {
+        return Err(NetError::new(
+            NetErrorCode::FailedPrecondition,
+            "netns directory differs from the one used at attach",
+        ));
+    }
+    Ok(pinned)
+}
+
 /// 接続時に記録した置き場 `dir`（識別子 `dir_id`）の直下に `id` 名の pin が残っているかを返す
 /// （`network::delete_network` の preflight。TASK-139.4・NET-1）。何も変更しない。
 ///
@@ -1155,13 +1256,7 @@ pub(crate) fn pin_exists_in(
     dir_id: (u64, u64),
     id: &EndpointId,
 ) -> Result<bool, PinCheckError> {
-    let pinned = open_pin_dir(dir).map_err(PinCheckError::Dir)?;
-    if pinned.id != dir_id {
-        return Err(PinCheckError::Dir(NetError::new(
-            NetErrorCode::FailedPrecondition,
-            "netns directory differs from the one used at attach",
-        )));
-    }
+    let pinned = open_recorded_pin_dir(dir, dir_id).map_err(PinCheckError::Dir)?;
     match fs::symlink_metadata(pinned.entry(std::ffi::OsStr::new(id.as_str()))) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -1423,6 +1518,11 @@ mod tests {
     /// `create_pinned` と同じ手順（pin ファイルの作成 → メモリの記録 → 永続の所有記録）で、未マウントの pin を作る。
     /// 実 netns を作らないため `ns` は `None`（非 root の試験用）。請求書に控える識別子を返す。
     fn make_ledgered_pin(base: &Path, name: &str) -> PinIdentity {
+        make_pin_with_token(base, name, None)
+    }
+
+    /// [`make_ledgered_pin`] の所有記録に、接続の所有トークンを載せたもの。
+    fn make_pin_with_token(base: &Path, name: &str, token: Option<&str>) -> PinIdentity {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = open_pin_dir(base).unwrap();
         let owned = OwnedDir::open(&dir, true).unwrap();
@@ -1440,6 +1540,7 @@ mod tests {
                     file: fid,
                     ns: None,
                     serial,
+                    token: token.map(str::to_owned),
                 },
             )
             .unwrap();
@@ -1476,6 +1577,107 @@ mod tests {
         unpin_path_expecting(&pin, want).unwrap();
         assert!(!pin.exists());
         assert!(!ledger_path(&base, "web-1").exists());
+        cleanup_scratch(&base);
+    }
+
+    const TOKEN: &str = "fandhe-net:web:1/ep/web-1/g/0a";
+    /// 同じ endpoint の別の世代の接続。
+    const OTHER_TOKEN: &str = "fandhe-net:web:1/ep/web-1/g/0b";
+
+    /// NET-1・SEC-1・#5833: 所有記録のトークンが意図記録と一致する pin は、作成プロセスの終了後も外せる。
+    /// 証明だけの確認は何も変えない。pin が無ければどちらも成功する。
+    #[test]
+    fn net1_5833_unpin_owned_removes_pin_of_the_same_attach() {
+        let base = scratch_dir("owned-ok");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let (id, dir_id) = (EndpointId::new("web-1").unwrap(), pin_dir_id_of(&base));
+        make_pin_with_token(&base, "web-1", Some(TOKEN));
+        let (pin, ledger) = (base.join("web-1"), ledger_path(&base, "web-1"));
+        simulate_restart(&pin);
+        let before = fs::read(&ledger).unwrap();
+        prove_owned_in(&base, dir_id, &id, TOKEN).unwrap();
+        assert!(pin.exists());
+        assert_eq!(fs::read(&ledger).unwrap(), before);
+        unpin_owned_in(&base, dir_id, &id, TOKEN).unwrap();
+        assert!(!pin.exists());
+        assert!(!ledger.exists());
+        prove_owned_in(&base, dir_id, &id, TOKEN).unwrap();
+        unpin_owned_in(&base, dir_id, &id, TOKEN).unwrap();
+        cleanup_scratch(&base);
+    }
+
+    /// NET-1・SEC-1・#5833: 証明の要素が 1 つでも欠ければ、証明も解除も拒否し、pin と所有記録を残す。
+    #[test]
+    fn net1_5833_unpin_owned_keeps_anything_unproven() {
+        let base = scratch_dir("owned-bad");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let (id, dir_id) = (EndpointId::new("web-1").unwrap(), pin_dir_id_of(&base));
+        let (pin, ledger) = (base.join("web-1"), ledger_path(&base, "web-1"));
+        let rejected = |dir_id: FileId, token: &str, message: &str, what: &str| {
+            let before = fs::read(&ledger).ok();
+            for f in [prove_owned_in, unpin_owned_in] {
+                let e = f(&base, dir_id, &id, token).unwrap_err();
+                assert_eq!(e.code(), NetErrorCode::FailedPrecondition, "{what}");
+                assert_eq!(e.message(), message, "{what}");
+                assert!(pin.exists(), "{what}");
+                assert_eq!(fs::read(&ledger).ok(), before, "{what}");
+            }
+        };
+        let not_owned = "netns pin is not owned by this attach";
+        // トークンの無い記録（旧いバイナリ・none モード・事前作成）。同じプロセスが作った直後でも証明できない。
+        make_ledgered_pin(&base, "web-1");
+        rejected(dir_id, TOKEN, not_owned, "v1 record in process");
+        simulate_restart(&pin);
+        rejected(dir_id, TOKEN, not_owned, "v1 record");
+        fs::remove_file(&pin).unwrap();
+        // 同じ名前で作り直した、別の世代の接続の pin。
+        make_pin_with_token(&base, "web-1", Some(OTHER_TOKEN));
+        simulate_restart(&pin);
+        rejected(dir_id, TOKEN, not_owned, "other generation");
+        // 置き場の差し替え（識別子の不一致）。
+        rejected(
+            (dir_id.0, dir_id.1 + 1),
+            OTHER_TOKEN,
+            "netns directory differs from the one used at attach",
+            "replaced directory",
+        );
+        // トークンは一致するが、pin の実体が記録と違う（退避した記録の実体は残るので inode は再利用されない）。
+        fs::rename(&pin, base.join("moved")).unwrap();
+        fs::write(&pin, b"").unwrap();
+        fs::set_permissions(&pin, fs::Permissions::from_mode(0o400)).unwrap();
+        rejected(
+            dir_id,
+            OTHER_TOKEN,
+            "path is not a netns pin created by this process",
+            "replaced pin file",
+        );
+        // 所有記録の欠落。
+        fs::remove_file(&ledger).unwrap();
+        rejected(
+            dir_id,
+            OTHER_TOKEN,
+            "netns pin has no valid ownership record",
+            "missing record",
+        );
+        cleanup_scratch(&base);
+    }
+
+    /// NET-1・SEC-1・#5833: 記録に載せられない所有トークンは、置き場に何も作る前に拒否する。
+    #[test]
+    fn net1_5833_create_pinned_rejects_invalid_token_before_creating() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = scratch_dir("bad-token");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let id = EndpointId::new("web-1").unwrap();
+        let long = "a".repeat(257);
+        for token in ["", " ", "a b", "a\nb", "a\tb", "\u{3042}", &long] {
+            let t = Duration::from_secs(1);
+            let e = create_pinned(&base, &id, Some(token), t, &noop_recorder()).unwrap_err();
+            assert_eq!(e.error.code(), NetErrorCode::InvalidArgument, "{token:?}");
+            assert_eq!(e.error.message(), "netns owner token is invalid");
+            assert_eq!(e.leftover, None, "{token:?}");
+            assert_eq!(fs::read_dir(&base).unwrap().count(), 0, "{token:?}");
+        }
         cleanup_scratch(&base);
     }
 
@@ -2189,6 +2391,7 @@ mod tests {
         let (_ns, _dir_id) = create_pinned(
             Path::new(&base),
             &id,
+            None,
             Duration::from_secs(10),
             &noop_recorder(),
         )
@@ -2377,7 +2580,8 @@ mod tests {
         let link = real.with_extension("link");
         symlink(&real, &link).unwrap();
         let id = EndpointId::new("web-1").unwrap();
-        let f = create_pinned(&link, &id, Duration::from_secs(1), &noop_recorder()).unwrap_err();
+        let f =
+            create_pinned(&link, &id, None, Duration::from_secs(1), &noop_recorder()).unwrap_err();
         assert_eq!(f.error.code(), NetErrorCode::FailedPrecondition);
         assert_eq!(f.leftover, None);
         assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
@@ -2406,7 +2610,8 @@ mod tests {
         let id = EndpointId::new("web-1").unwrap();
         let pin = dir.join("web-1");
         fs::write(&pin, b"keep").unwrap();
-        let f = create_pinned(&dir, &id, Duration::from_secs(1), &noop_recorder()).unwrap_err();
+        let f =
+            create_pinned(&dir, &id, None, Duration::from_secs(1), &noop_recorder()).unwrap_err();
         assert_eq!(f.error.code(), NetErrorCode::AlreadyExists);
         assert_eq!(f.leftover, None);
         assert_eq!(fs::read(&pin).unwrap(), b"keep");

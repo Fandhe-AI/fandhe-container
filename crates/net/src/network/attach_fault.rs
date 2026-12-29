@@ -122,8 +122,9 @@ impl<O: AttachOps> AttachOps for FaultyAttachOps<O> {
         &self,
         dir: &Path,
         id: &EndpointId,
+        owner_token: &str,
     ) -> Result<(Self::Netns, (u64, u64)), NetnsFailure> {
-        self.inner.create_netns(dir, id)
+        self.inner.create_netns(dir, id, owner_token)
     }
     fn unpin_netns(&self, ns: Self::Netns) -> Result<(), UnpinFailure<Self::Netns>> {
         match self.fault.unpin {

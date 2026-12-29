@@ -1659,12 +1659,14 @@ pub(crate) trait AttachOps {
     /// netns ハンドル（Linux では fd と pin パス）。
     type Netns;
     /// `dir` 直下に `id` 名で pin した新しい netns を作る。失敗時は自分が作った部分資源を片付けてある。
+    /// `owner_token` はこの接続の所有トークンで、pin の所有記録に載せる（#5833）。
     /// 成功時は netns ハンドルと、検査して開いた置き場ディレクトリの識別子 (st_dev, st_ino) を返す。
     /// 識別子は IPAM へ記録し、`delete_network` が置き場の差し替えを検出するのに使う（TASK-139.4）。
     fn create_netns(
         &self,
         dir: &Path,
         id: &EndpointId,
+        owner_token: &str,
     ) -> Result<(Self::Netns, (u64, u64)), NetnsFailure>;
     /// pin を外す（umount → ファイル削除）。失敗時は `ns` を [`UnpinFailure`] で返し、呼び出し側が
     /// 再試行できるようにする。
@@ -1928,11 +1930,12 @@ fn attach_with_source<O: AttachOps>(
     };
 
     let pin = spec.netns_path();
+    let host_token = host_owner_token(&spec.bridge_token, &spec.endpoint, generation);
     // 事前作成の netns を使う場合は、失敗しても unpin せず呼び出し側へ返す。
     let keep_netns = source.is_some();
     let (mut netns, pin_dir_id) = match source {
         Some(p) => (p.netns, p.pin_dir_id),
-        None => match ops.create_netns(&spec.netns_dir, &spec.endpoint) {
+        None => match ops.create_netns(&spec.netns_dir, &spec.endpoint, &host_token) {
             Ok(created) => created,
             Err(f) => {
                 let mut report = AttachRollbackReport::default();
@@ -2008,7 +2011,6 @@ fn attach_with_source<O: AttachOps>(
     };
 
     // ifindex は再利用されうるため、削除時に元の veth と照合できるよう所有トークンを刻む。
-    let host_token = host_owner_token(&spec.bridge_token, &spec.endpoint, generation);
     let attach = || {
         ops.set_owner_token(host_index, &host_token)
             .map_err(|e| (e, AttachStep::SetOwnerToken))?;
@@ -2465,8 +2467,15 @@ impl AttachOps for LinuxAttachOps<'_> {
         &self,
         dir: &Path,
         id: &EndpointId,
+        owner_token: &str,
     ) -> Result<(ContainerNetns, (u64, u64)), NetnsFailure> {
-        netns::create_pinned(dir, id, self.timeout, self.route.recorder())
+        netns::create_pinned(
+            dir,
+            id,
+            Some(owner_token),
+            self.timeout,
+            self.route.recorder(),
+        )
     }
 
     fn unpin_netns(&self, ns: ContainerNetns) -> Result<(), UnpinFailure<ContainerNetns>> {
@@ -2756,7 +2765,7 @@ pub fn create_container_netns(
             retained: None,
         });
     }
-    match netns::create_pinned(netns_dir, endpoint, timeout, route.recorder()) {
+    match netns::create_pinned(netns_dir, endpoint, None, timeout, route.recorder()) {
         Ok((netns, pin_dir_id)) => {
             // 契約どおり作成時点で `lo` を up にする。失敗したら作った netns を unpin して回収する
             // （回収もできなければ pin が残るため `leftover` で報告する）。
@@ -4159,8 +4168,12 @@ mod attach_tests {
             &self,
             dir: &Path,
             id: &EndpointId,
+            owner_token: &str,
         ) -> Result<((), (u64, u64)), NetnsFailure> {
-            self.rec(format!("create_netns {}", dir.join(id.as_str()).display()));
+            self.rec(format!(
+                "create_netns {} {owner_token}",
+                dir.join(id.as_str()).display()
+            ));
             match self.fail_netns {
                 Some((c, leftover)) => Err(NetnsFailure {
                     error: err(c),
@@ -4447,7 +4460,8 @@ mod attach_tests {
             f.calls(),
             [
                 format!("link_index {}", created().bridge.as_str()),
-                format!("create_netns {}", pin_of("web-1").display()),
+                // pin の所有記録に載せるトークンは、host veth の別名と同じ値（NET-1・SEC-1・#5833）。
+                format!("create_netns {} fandhe-net:web:1:0:0/ep/web-1/g/0123456789abcdef0123456789abcdef", pin_of("web-1").display()),
                 format!("create_veth {} {}", n.host().as_str(), n.peer().as_str()),
                 format!("link_index {}", n.host().as_str()),
                 format!("link_index {}", n.peer().as_str()),

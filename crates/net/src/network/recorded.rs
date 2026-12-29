@@ -52,7 +52,8 @@
 //! - 記録の無い孤児 veth（意図記録も無いもの）の回収（link の全件 dump が前提）。残った `realized.intent` /
 //!   `members-intent/*` の照合は `network::reconcile` が Linux ラッパーの先頭で行う
 //! - 同じ boot で network namespace だけ違う記録の detach（資源が別 namespace で生きうる。手動回収）
-//! - `@networks` の経路で保留中の請求書を回収する結線は後続（#3075 系）
+//! - `@networks` の経路で保留中の請求書を回収する結線は後続（#5834）。残る間は、その endpoint の接続・
+//!   記録だけからの切り離しと、ネットワークの削除を断る
 //!
 //! # 再起動後の PortRegistry の組み直し（NET-3・REPAIR-4・REPAIR-5）
 //! `rebuild_port_registry_recorded` が、全ネットワークのメンバー記録の `publish` 行（Active・解除中・墓標のすべて）と、
@@ -206,6 +207,24 @@ fn unreconciled() -> NetError {
     precondition("network has an unreconciled operation")
 }
 
+/// `endpoint` に回収待ちの請求書（`pending-reclaim/attach/`）が無いことを確かめる。読み取りだけで、何も変えない（NET-1・SEC-1）。
+///
+/// 請求書が残るまま接続すると、接続には成功し、以後の記録だけからの切り離しと削除が請求書を理由に断られ続ける。
+/// 接続（`attach_container_recorded`）と記録だけからの切り離し（`detach_member_recorded` と再起動後の版）は自分で確かめる。
+/// 呼び出し側が使うのは、それより前に資源（netns の置き場など）を作るときか、記録の無い `NotFound` より先に断るときに限る。
+///
+/// - エラー: 残っていれば `FailedPrecondition`。記録を読めなければその分類
+pub fn require_no_attach_claim(
+    guard: &NetworkLockGuard<'_>,
+    endpoint: &EndpointId,
+) -> Result<(), NetError> {
+    let reclaim = guard.reclaim_records()?;
+    if reclaim.attach.iter().any(|c| c.endpoint() == endpoint) {
+        return Err(precondition("endpoint has a pending reclaim record"));
+    }
+    Ok(())
+}
+
 /// `realized` を読み、未完了の操作が無いことを確かめる。
 fn settled_realized(guard: &NetworkLockGuard<'_>) -> Result<RealizedRecord, NetError> {
     let realized = guard
@@ -317,6 +336,7 @@ where
             "attach spec does not belong to the network",
         )));
     }
+    require_no_attach_claim(guard, spec.endpoint()).map_err(RecordedError::Store)?;
     // 生きたテーブルのハンドルが `realized` の記録と一致しなければ、カーネル資源を作る前に断る。食い違うまま
     // attach すると新しいルールに古いハンドルが束縛され、個別解除も detach も `StaleHandles` で拒否され続ける
     // （NET-3・SEC-1・#3068）。照会はテーブルの所有トークンの照合も兼ねる（読み取りのみ）。
@@ -663,16 +683,7 @@ where
         );
     };
     check_member_owned(&realized, rec).map_err(RecordedError::Store)?;
-    let reclaim = guard.reclaim_records().map_err(RecordedError::Store)?;
-    if reclaim
-        .attach
-        .iter()
-        .any(|c| c.endpoint() == rec.endpoint())
-    {
-        return Err(RecordedError::Store(precondition(
-            "endpoint has a pending reclaim record",
-        )));
-    }
+    require_no_attach_claim(guard, rec.endpoint()).map_err(RecordedError::Store)?;
     let dir = rec.netns_dir_record();
     if dir.path() != netns_dir {
         return Err(RecordedError::Store(NetError::new(
@@ -778,12 +789,7 @@ where
         .find(|i| i.id() == member_id)
         .ok_or_else(not_found)?;
     let endpoint = intent.endpoint();
-    let reclaim = guard.reclaim_records().map_err(RecordedError::Store)?;
-    if reclaim.attach.iter().any(|c| c.endpoint() == endpoint) {
-        return Err(RecordedError::Store(precondition(
-            "endpoint has a pending reclaim record",
-        )));
-    }
+    require_no_attach_claim(guard, endpoint).map_err(RecordedError::Store)?;
     if intent.netns_dir() != Some(netns_dir) {
         return Err(RecordedError::Store(precondition(
             "unfinished attach used another netns directory; manual reclaim required",
@@ -1886,6 +1892,58 @@ mod tests {
             again.unwrap_err().store_code(),
             Some(NetErrorCode::AlreadyExists)
         );
+    }
+
+    /// NET-1・SEC-1・#5834: 回収待ちの請求書が残る endpoint の接続は、カーネルの照会も接続もせずに断り、意図記録を書かず
+    /// 請求書を残す。ほかの endpoint の接続は断らない。
+    #[test]
+    fn net1_5834_attach_is_refused_while_its_claim_is_pending() {
+        let t = Tmp::new("attach-claim");
+        let store = setup(&t);
+        let g = store.lock_global_exclusive().unwrap();
+        let n = g.lock_network(&name()).unwrap();
+        realize(&n);
+        let claim = FailedAttachClaim::from_record(
+            "fandhe-net-attach-claim v1\nnetwork=web\nendpoint=c1\n\
+             token=fandhe-net:web:1:0:0\ngeneration=00000000000000000000000000000001\n\
+             veth=0\nnetns=1\npin=-\nquarantine=0\n",
+        )
+        .unwrap();
+        n.save_reclaim_attach(&claim).unwrap();
+
+        let refused = attach_recorded_with(
+            &host(),
+            &n,
+            &mid("c1"),
+            &spec("c1"),
+            &[],
+            |_| panic!("the table must not be queried while a claim is pending"),
+            ok_run(&spec("c1")),
+        );
+        let Err(RecordedError::Store(e)) = refused else {
+            panic!("expected Store error");
+        };
+        assert_eq!(
+            (e.code(), e.message()),
+            (
+                NetErrorCode::FailedPrecondition,
+                "endpoint has a pending reclaim record"
+            )
+        );
+        assert!(n.member_intents().unwrap().is_empty());
+        assert!(n.members().unwrap().is_empty());
+
+        let other = attach_recorded_with(
+            &host(),
+            &n,
+            &mid("c2"),
+            &spec("c2"),
+            &[],
+            live_table(42),
+            ok_run(&spec("c2")),
+        );
+        assert_eq!(other.unwrap().address, pfx([10, 0, 0, 2], 24));
+        assert_eq!(n.reclaim_records().unwrap().attach, [claim]);
     }
 
     /// 名前つきの spec（NET-5・#3531）。

@@ -29,7 +29,8 @@ use std::path::Path;
 use super::{
     FailedAttachClaim, HostGeneration, MemberId, NetError, NetErrorCode, NetOpKind, NetnsDirRecord,
     NetworkDeleteReport, NetworkLockGuard, PortRegistry, RecordedError, check_member_owned,
-    precondition, record_net_op, require_exclusive_guard, settled_realized,
+    precondition, record_net_op, require_exclusive_guard, require_no_attach_claim,
+    settled_realized,
 };
 
 /// 記録だけからメンバー 1 件を、再起動をまたいで切り離す本体（OS 非依存。カーネルの照会・pin の除去は `run`）。
@@ -91,16 +92,7 @@ where
         )));
     };
     check_member_owned(&realized, rec).map_err(RecordedError::Store)?;
-    let reclaim = guard.reclaim_records().map_err(RecordedError::Store)?;
-    if reclaim
-        .attach
-        .iter()
-        .any(|c| c.endpoint() == rec.endpoint())
-    {
-        return Err(RecordedError::Store(precondition(
-            "endpoint has a pending reclaim record",
-        )));
-    }
+    require_no_attach_claim(guard, rec.endpoint()).map_err(RecordedError::Store)?;
     let dir = rec.netns_dir_record();
     if dir.path() != netns_dir {
         return Err(RecordedError::Store(NetError::new(

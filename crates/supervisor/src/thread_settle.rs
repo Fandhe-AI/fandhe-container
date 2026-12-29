@@ -4,7 +4,8 @@
 //! 要求する（fork 時点で他スレッドがロックや fd を握っていない前提。CORE-5・SEC-1）。`pthread_join` はカーネルが
 //! スレッド ID を消した時点で返り、スレッド数の減算はそれより少し後になり得るため、restart の再 launch の直前に
 //! `LauncherRelauncher` が止めた常駐スレッド（捕捉・seccomp 通知・stderr の専用スレッド・制御チャネル）の消滅を
-//! 有界に待つ。呼び出し元: `restart::LauncherRelauncher::relaunch`（`with_single_thread_launch` のとき）と、
+//! 有界に待つ。呼び出し元: `restart::LauncherRelauncher::relaunch`（`with_single_thread_launch` のとき）、
+//! `start_entry` の最初の launch の直前（入口が `join` した準備のスレッドの消滅を待つ）と、
 //! `supervisor_log::run_bounded_with_slot`（作業スレッドの join 後。起動前が単一スレッドだった呼び出しだけ。
 //! CLI の create が core の監査 sink の fork へ進む直前の窓を閉じる。SEC-4・SUP-6・REPAIR-5・#2766）。
 //! 待ちの中ではログを出さない（`stderr_sink` の専用スレッドを作ると前提を壊すため）。

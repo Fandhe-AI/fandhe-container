@@ -31,7 +31,8 @@
 //! 本番 launcher（`oci_runtime::ProductionLauncher`）は `LaunchMode::SelfBounded` を宣言し、fork の前に呼び出し
 //! プロセスが単一スレッドであることを確かめる（満たさなければ副作用なしで `FailedPrecondition`）。そのため手順 3〜7
 //! だけを作業スレッドで行い、作業スレッドを `join` で終了させてから、入口スレッドが手順 8 を直接呼ぶ
-//! （`join` が返った直後は `/proc/self/task` にまだ残り得るため、`SelfBounded` の launcher の前に短く待つ）。
+//! （`join` が返った直後はスレッド数にまだ数えられ得るため、`SelfBounded` の launcher の前に、作業スレッドだけでなく
+//! 手順 2b・2c のスレッドも含めて自分だけになるのを [`crate::thread_settle`] で短く待つ。#6024）。
 //! 状態の読み取り・bundle の検証・所有ロック・起動権の予約（`claim_start`。`StateStore` と bundle のファイル I/O）は
 //! 作業スレッドの末尾で行うため、入口は期限で待ち切れる（FUSE 上の bundle が止まっても報告できる。REPAIR-5）。入口
 //! スレッドが行うのは launcher の呼び出しと Running の記録（`launch_claimed`）だけで、launch の後の状態 I/O は
@@ -88,7 +89,6 @@
 
 use std::io::Write;
 use std::num::{NonZeroU8, NonZeroU32};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -116,6 +116,7 @@ use crate::run::{MonitorConfig, StderrLogObserver, StopToken};
 use crate::seccomp_notify::SeccompNotifyHub;
 use crate::start_contract::{StartReport, launch_step_budget};
 use crate::state::SupervisedState;
+use crate::thread_settle::{SETTLE_LIMIT, wait_single_threaded};
 
 /// 監視ループの 1 回の `wait` の上限（restart レイテンシに効くため短くする）。
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -792,24 +793,24 @@ pub fn run_start_until_observing(
 /// 手順 8 の前に、期限内に手順 8 の見込み（[`launch_step_budget`]）が残っているか。
 ///
 /// 残り時間は `deadline − REPORT_RESERVE`（報告の書き込みに残す幅）まで。見込みは手順 8 の予算に、launch の前の
-/// 作業スレッド消滅の待ち（[`START_WORKER_EXIT_WAIT`]）を加えたもの。期限が無ければ（加算があふれる巨大な
+/// スレッドの消滅の待ち（[`SETTLE_LIMIT`]）を加えたもの。期限が無ければ（加算があふれる巨大な
 /// 上限）常に残っているとみなす。
 fn has_launch_budget(deadline: Option<Instant>, timeouts: &StartTimeouts) -> bool {
     let Some(deadline) = deadline else {
         return true;
     };
     let limit = deadline.checked_sub(REPORT_RESERVE).unwrap_or(deadline);
-    // launch の前に作業スレッドの消滅を最大 START_WORKER_EXIT_WAIT まで待つため、その分も見込みに含める。
+    // launch の前にスレッドの消滅を最大 SETTLE_LIMIT まで待つため、その分も見込みに含める。
     Instant::now()
         .checked_add(launch_step_budget(timeouts))
-        .and_then(|t| t.checked_add(START_WORKER_EXIT_WAIT))
+        .and_then(|t| t.checked_add(SETTLE_LIMIT))
         .is_some_and(|end| end <= limit)
 }
 
 /// 準備の結果から手順 8 を行う（入口スレッドで呼ぶ。作業スレッドは終了済み）。
 fn launch_after_prepare(
     outcome: PrepareOutcome,
-    (worker_exited, worker_tid): (bool, Option<NonZeroU32>),
+    worker_exited: bool,
     store: &Arc<dyn StateStore>,
     recorder: &Arc<OpRecorder>,
     timeouts: &StartTimeouts,
@@ -845,7 +846,9 @@ fn launch_after_prepare(
         };
     }
     if prepared.launcher.launch_mode() == LaunchMode::SelfBounded {
-        wait_task_gone(worker_tid, START_WORKER_EXIT_WAIT);
+        // 手順 2b・2c のスレッドも `join` の後に残り得るので、作業スレッドだけでなく全部を待つ。
+        // 戻り値は見ない: 残っていれば launcher が副作用なしで拒否する（CORE-5・SEC-1）。
+        let _ = wait_single_threaded(SETTLE_LIMIT);
     }
     launch_prepared(prepared, store, recorder, timeouts, deadline)
 }
@@ -1209,15 +1212,10 @@ enum WorkerSlot {
 struct StartWorker {
     shared: Arc<(Mutex<WorkerSlot>, Condvar)>,
     handle: std::thread::JoinHandle<()>,
-    /// 作業スレッドの tid（作業スレッドが最初に書く。0 は不明。`join` の後に `/proc/self/task` から消えるのを待つため）。
-    tid: Arc<AtomicU32>,
 }
 
 /// 作業スレッドのスレッド名。
 const START_WORKER_NAME: &str = "supervisor-start";
-
-/// `join` の後も `/proc/self/task` に作業スレッドが残り得る間の待ちの上限（通常は数十 µs で消える）。
-const START_WORKER_EXIT_WAIT: Duration = Duration::from_secs(1);
 
 impl StartWorker {
     fn spawn(
@@ -1230,14 +1228,11 @@ impl StartWorker {
         let shared = Arc::new((Mutex::new(WorkerSlot::Pending), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
         let (store, recorder, req) = (Arc::clone(store), Arc::clone(recorder), req.clone());
-        let tid = Arc::new(AtomicU32::new(0));
-        let worker_tid = Arc::clone(&tid);
         // 準備は作業スレッドが行い、入口は Condvar で待つだけでロックを持たない。手順 8 は作業スレッドの終了後に
         // 入口スレッドが行う（単一スレッドの要求。core の launch の別スレッド実行は CallerBounded の launcher だけ）。
         let handle = std::thread::Builder::new()
             .name(START_WORKER_NAME.into())
             .spawn(move || {
-                worker_tid.store(current_tid(), Ordering::Release);
                 let mut deps = deps;
                 let outcome = prepare_start(deps.as_mut(), &store, &recorder, &req, &timeouts);
                 let (lock, cvar) = &*worker_shared;
@@ -1253,18 +1248,12 @@ impl StartWorker {
             .map_err(|_| {
                 TraitError::new(ErrorCode::Internal, "failed to spawn the start worker")
             })?;
-        Ok(Self {
-            shared,
-            handle,
-            tid,
-        })
+        Ok(Self { shared, handle })
     }
 
-    /// 作業スレッドの終了を待つ。結果を渡した直後に終わるため待ちは短い。返り値は正常に終わったかと、作業スレッドの tid
-    /// （不明なら `None`）。異常終了（panic）なら正常でない。
-    fn join(self) -> (bool, Option<NonZeroU32>) {
-        let tid = NonZeroU32::new(self.tid.load(Ordering::Acquire));
-        (self.handle.join().is_ok(), tid)
+    /// 作業スレッドの終了を待つ。結果を渡した直後に終わるため待ちは短い。返り値は正常に終わったか（panic なら `false`）。
+    fn join(self) -> bool {
+        self.handle.join().is_ok()
     }
 
     /// `until` まで結果を待ち、出ていれば取り出す（`None` は無期限）。
@@ -1320,52 +1309,6 @@ impl StartWorker {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-    }
-}
-
-/// 呼び出しスレッドの tid（Linux の `/proc/thread-self` の指す `<pid>/task/<tid>` から取る。取れなければ 0）。
-#[cfg(target_os = "linux")]
-fn current_tid() -> u32 {
-    std::fs::read_link("/proc/thread-self")
-        .ok()
-        .and_then(|p| p.file_name().and_then(|n| n.to_str()?.parse::<u32>().ok()))
-        .unwrap_or(0)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn current_tid() -> u32 {
-    0
-}
-
-/// tid のスレッドが自プロセスの `/proc/self/task` に残っているか（Linux 以外では常に `false`）。
-///
-/// `pthread_join` はカーネルがスレッド ID を消した時点で返り、タスクの解放（スレッド数の減算）は少し後になり得る。
-/// 本番 launcher は `/proc/self/status` のスレッド数が 1 であることを要求するため、launch の前に消えるのを待つ。
-#[cfg(target_os = "linux")]
-fn task_present(tid: NonZeroU32) -> bool {
-    std::path::Path::new("/proc/self/task")
-        .join(tid.to_string())
-        .exists()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn task_present(_tid: NonZeroU32) -> bool {
-    false
-}
-
-/// 作業スレッド（`tid`）が消えるまで、最大 `limit` だけ短く待つ（消えなくても進む。拒否の判断は launcher が行う）。
-///
-/// 待ちの中では [`log_event`] を呼ばない（`stderr_sink` の常駐スレッドを作ると単一スレッドの前提を壊すため）。
-fn wait_task_gone(tid: Option<NonZeroU32>, limit: Duration) {
-    let Some(tid) = tid else {
-        return;
-    };
-    let until = Instant::now().checked_add(limit);
-    while task_present(tid) {
-        if until.is_some_and(|u| Instant::now() >= u) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -6691,6 +6634,7 @@ mod tests {
     use fandhe_container_core::traits::{
         CreateStateRequest, DeleteStateRequest, DeleteStateResponse, ListStateRequest, StateList,
     };
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// 試験用の cgroup 記録（世代の識別子 instance = 7）。
     fn test_placement() -> fandhe_container_core::traits::CgroupPlacement {

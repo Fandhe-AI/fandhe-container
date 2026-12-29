@@ -55,7 +55,7 @@ crates/cli の対象外: `REAP_LIMIT`（`Duration`。FFI ではない）、`mask
 | x86_64-unknown-linux-gnu | `rust-ci`（clippy・test の `--all-features`）・`platform-ci`（ubuntu の `make lint`・`make test`） | コンパイル時検査（試験の実行を含む） |
 | aarch64-unknown-linux-gnu | `cross-target-check`（`cargo check`・`cargo clippy` の `--all-targets --all-features`） | 型検査（const の評価は行われる。試験は実行しない） |
 | aarch64-unknown-linux-musl（製品のゲストのターゲット。guest-init と core・supervisor・cli・net） | `cross-target-check` の `cargo check` / `cargo clippy -p fandhe-container-guest-init --all-targets` と、core・supervisor・cli・net の `--all-targets --all-features` の check / clippy・core・supervisor・cli の `--lib --bins` の単独 clippy（MAC-4・#2274・#4827） | 型検査（`cfg(test)` の const の評価は行われる。試験は実行しない） |
-| x86_64-unknown-linux-musl | なし（対象外。決定は「musl の扱い（#3103）」・#3216 の判断 3） | 配布物が無いため評価しない |
+| x86_64-unknown-linux-musl | なし（対象外。決定は「musl の扱い（#3103）」・#3216 の判断 3） | 配布物が無いため評価しない（core・supervisor の試験の実行だけは main への push の `platform-ci` にある。#6031） |
 | aarch64-apple-darwin | `cross-target-check`（既定 feature の clippy を含む）・main の `platform-ci`（macos。ネイティブ） | PR では型検査、main ではネイティブ |
 | x86_64-apple-darwin | なし（対象外。2026-12-10 の利用者の判断・#2656） | macOS の対応範囲は Apple シリコンだけのため評価しない。CI の負荷を上げないため型検査も足さない |
 | Windows | 対象外 | `sys` は `cfg(unix)`。Windows API の自前宣言は #1837 の範囲外 |
@@ -65,6 +65,8 @@ crates/cli の対象外: `REAP_LIMIT`（`Duration`。FFI ではない）、`mask
 決定（#4772・2026-11-13 のオーナー承認。MVM-4・REPAIR-7・REPAIR-12）: gnu に限っていた照合に `aarch64-unknown-linux-musl` の節を足す。ゲスト向けの cli・supervisor（#2275・MAC-4）が musl の静的リンクで core・net をリンクし、自前の宣言を musl の libc に渡すため。core は #4824、supervisor・cli は #4825、net は #4827 で足した。#3216 の判断 3 は net の musl の `--all-targets` を対象外としていたが、net をリンクする musl の配布物が加わったため改めた。
 
 - `x86_64-unknown-linux-musl` は対象外。再検討の条件は、x86_64 musl の配布物が加わったとき
+  - 照合・配布は対象外のまま、試験だけを `scripts/test-musl-x86.sh` で実行する（main への push の `platform-ci` の部分 `real-machine`。CORE-3・SEC-1・#6031）。musl だけが通る「PID 1 を作ってから cgroup へ参加させる」経路を x86_64 の実機で確かめるため
+  - 確かめた結果: core・supervisor の試験と、起動時の cgroup 参加の実機シナリオは通る。cli は `src/sys.rs` の `imp` が `Unsupported` を返し起動時に終わる（fail-closed）ため、このスクリプトの対象は core・supervisor とし、cli は拒否の終了コードとエラーを `crates/cli/tests/x86_64_musl_refused.rs` で照合する
 - musl の節は `cfg(all(target_env = "musl", target_arch = "aarch64"))` に限る
 - 評価は `cross-target-check` の型検査で行う（新しいジョブ・check-run は足さない）。`compile_error!` 等で musl のビルドを禁じることはしない
 - supervisor の `time_t` の照合は musl でも残し、非推奨警告は `cfg_attr` で許す

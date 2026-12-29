@@ -3573,6 +3573,7 @@ find dev -xdev -type l -exec cp -P --parents -t "$2" {} +"#;
                 "PRECONDITION: the rootfs template must be a real directory"
             );
         } else {
+            super::rootfs::add_host_sh_libraries(&rootfs);
             usr_merge_rootfs(&rootfs);
             // hook の実行ファイルと祖先は group / other が書けると拒否される。umask に依らせない。
             for path in [&bundle, &rootfs, &rootfs.join("probe")] {

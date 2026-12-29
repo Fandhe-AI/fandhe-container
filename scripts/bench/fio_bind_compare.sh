@@ -10,7 +10,7 @@
 #   1.5〜2.2 倍遅く、使い回しのブロックと混ざると比が 0.66〜1.25 と動く。ホスト直の fio でも同じ
 # - 順番の影響を打ち消すため、1 回ごとに sync して待ち、2 巡目は fandhe を先に測る。測ったデータは最後まで
 #   消さない（空いたブロックの使い回しが次の計測の速さを変えうるため。計約 9 GiB）。それぞれの直しより前の値とは比べられない
-# - 前提: Linux・非 root・fio・jq・docker・rootless の範囲写像・systemd の user manager・Landlock ABI 6・
+# - 前提: Linux・非 root・fio・jq・docker・numfmt・GNU の df（--output）・rootless の範囲写像・systemd の user manager・Landlock ABI 6・
 #   空き容量 約 9.5 GiB。欠ければ終了コード 3。AppArmor の非特権 userns の緩和（sudo）は呼び出し側が先に行う
 # - fandhe 側の /data はカーネルの bind mount で、I/O 共有プロトコル（IO-1）は通らない
 # - 合否は出さない。結果は CI の仮想機での参考値。ホスト名・資格情報は出力しない
@@ -161,9 +161,10 @@ SBIN="${FIO_BIND_COMPARE_SBIN_DIR:-/usr/bin}"
 ETC="${FIO_BIND_COMPARE_ETC_DIR:-/etc}"
 [ "$(uname -s)" = Linux ] || die precondition "Linux is required" 3
 [ "$(id -u)" != 0 ] || die precondition "must run as non-root" 3
-for c in fio jq docker ldd timeout systemd-run systemctl python3; do
+for c in fio jq docker ldd timeout systemd-run systemctl python3 numfmt; do
   command -v "${c}" >/dev/null 2>&1 || die precondition "${c} is required" 3
 done
+df -B1 --output=avail / >/dev/null 2>&1 || die precondition "GNU df (--output) is required" 3
 # rootless の範囲写像・委譲スコープ・Landlock の前提（ci.yml の前提確認と同じ判定）
 user="$(id -un)"
 for f in "${SBIN}/newuidmap" "${SBIN}/newgidmap"; do

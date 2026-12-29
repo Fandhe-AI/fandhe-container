@@ -2168,7 +2168,7 @@ dk_report_host_load() { # <trial>
 # --kill-after 後に SIGKILL する）。失敗は件数と先頭数件の stderr 末尾（無害化）を報告する。
 # ここで回収するのは timeout プロセスまでで、docker CLI を含む残りの終了確認は dk_stop が行う。
 dk_wait_clients() { # <trial>
-  local p i alive rc failed=0 shown=0 timed_out=0 id line deadline
+  local p i alive rc failed=0 shown=0 timed_out=0 expired id line deadline
   deadline=$((SECONDS + timeout_s))
   while :; do
     alive=0
@@ -2188,17 +2188,15 @@ dk_wait_clients() { # <trial>
     wait "$p" 2>/dev/null || rc=$?
     if [ "$rc" -ne 0 ]; then
       failed=$((failed + 1))
+      # 124 = timeout の期限切れ、137 = --kill-after の SIGKILL、143 = 上の TERM。
+      # 表示の上限より後ろの期限切れでもホストの負荷を残すため、上限の判定の外で数える（CORE-10）。
+      expired=0
+      case "$rc" in 124 | 137 | 143) expired=1 timed_out=1 ;; esac
       if [ "$shown" -lt "$MAX_REPORT_IDS" ]; then
         shown=$((shown + 1))
         id="${id_prefix}-$1-$((i + 1))"
         err "docker-run-failed" "id=${id} exit=${rc}"
-        # 124 = timeout の期限切れ、137 = --kill-after の SIGKILL、143 = 上の TERM。
-        case "$rc" in
-          124 | 137 | 143)
-            timed_out=1
-            dk_report_timeout "$id" "$((SECONDS - dk_spawn_at))"
-            ;;
-        esac
+        if [ "$expired" -eq 1 ]; then dk_report_timeout "$id" "$((SECONDS - dk_spawn_at))"; fi
         while IFS= read -r line; do
           err "docker-run-log" "${id}: $(sanitize "$line")"
         done < <(tail -n "$MAX_LOG_TAIL" "$tmpdir/cid/$id.err" 2>/dev/null || true)

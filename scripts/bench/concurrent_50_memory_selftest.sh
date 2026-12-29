@@ -1290,7 +1290,7 @@ expect_has "help-mentions-task-50-2" "$out" "TASK-50.2"
 #   FAKE_PROC: 疑似 /proc のルート。コンテナごとに shim（comm=containerd-shim）と init（shim の子）を書く
 #   STUB_DK_INIT_BY_TRIAL: 試行ごとの init の Pss（kB。カンマ区切り。既定 1000）。shim の Pss は STUB_DK_SHIM_PSS（既定 100）
 #   STUB_DK_NO_IMAGE=1: image inspect を失敗させる / STUB_DK_FOREIGN=1: 計測前から他のコンテナが稼働している
-#   STUB_DK_RUN_FAIL_I=<i>: i 番目の docker run が失敗する / STUB_DK_EXITED_I=<i>: i 番目が exited で起動する
+#   STUB_DK_RUN_FAIL_I=<i ...>: i 番目（空白区切りで複数可）の docker run が失敗する / STUB_DK_EXITED_I=<i>: i 番目が exited で起動する
 #   STUB_DK_NO_CIDFILE_I=<i>: i 番目はコンテナを作るが cidfile を書かない（所有を証明できないコンテナの模擬）
 #   STUB_DK_REMOTE=1: running を報告するが Pid がローカルの /proc に無い（リモートデーモンの模擬）
 #   STUB_DK_EXIT_AFTER=<n>: 1 番目のコンテナが n 回目の inspect の後に exited を報告する（集計中の終了の模擬）
@@ -1367,7 +1367,7 @@ case "$cmd" in
     trial="${rest##*-}"
     [ -z "${STUB_DK_RUN_IGNORE_TERM:-}" ] || trap '' TERM
     [ -z "${STUB_DK_RUN_SLEEP:-}" ] || sleep "$STUB_DK_RUN_SLEEP"
-    if [ "${STUB_DK_RUN_FAIL_I:-}" = "$idx" ]; then echo "stub: run failed" >&2; exit 125; fi
+    if [[ " ${STUB_DK_RUN_FAIL_I:-} " = *" $idx "* ]]; then echo "stub: run failed" >&2; exit 125; fi
     id="$(printf '%016x%016x%016x%016x' "$BASHPID" "${EPOCHREALTIME//./}" "$RANDOM" "$RANDOM")"
     mkdir -p "$st/c/$id"
     printf '%s' "$label" >"$st/c/$id/label"
@@ -1581,6 +1581,14 @@ expect_eq "dk-hang-no-container-id-leak" 0 "$(grep -c -E '[0-9a-f]{64}' "$errf" 
 expect_eq "dk-hang-no-residual" 0 "$(dk_remaining)"
 STUB_DK_CREATED='bad;value' STUB_DK_RUN_HANG_I=1 run_dk --count 1 --trials 1 --timeout 2
 expect_eq "dk-hang-bad-inspect" 1 "$(grep -cE 'docker-run-timeout: id=fc-bench50-1-1 .*cid=yes inspect=failed' "$errf")"
+# 先頭 5 件（表示の上限）が通常の失敗で 6 件目だけが期限切れ → 個別の行は出ず、ホストの負荷は残る（#5998）
+DK_SEED=dk_hang_load STUB_DK_RUN_FAIL_I="1 2 3 4 5" STUB_DK_RUN_HANG_I=6 run_dk --count 6 --trials 1 --timeout 2
+expect_eq "dk-late-timeout-exit1" 1 "$rc"
+expect_has "dk-late-timeout-failed" "$errf" "docker-run-failed: trial=1 failed=6/6"
+expect_eq "dk-late-timeout-shown" 5 "$(grep -c 'docker-run-failed: id=.* exit=125' "$errf")"
+expect_eq "dk-late-timeout-no-id-line" 0 "$(grep -c 'docker-run-timeout:' "$errf" || true)"
+expect_has "dk-late-timeout-loadavg" "$errf" "docker-run-timeout-host: trial=1 loadavg: 1.50 2.00 3.00 1/200 999"
+expect_eq "dk-late-timeout-no-residual" 0 "$(dk_remaining)"
 
 # --- D5. 値の異常は合算せず exit 1 ---
 STUB_DK_ZERO_PSS=1 run_dk --count 3 --trials 1

@@ -69,6 +69,8 @@ install_latest() {
   apt-mark unhold "${PKGS[@]}" >/dev/null
   apt-get install -y -qq --no-install-recommends -o Dpkg::Options::=--force-confold "${spec[@]}" ||
     die install "apt-get install failed" 1
+  # 導入の中の起動と重なって起動の回数の上限に当たらないよう、数えを戻す。戻せなくても、起動の可否は次の restart で決まる
+  systemctl reset-failed docker.service || true
   systemctl restart docker || die install "docker restart failed" 1
   for p in "${spec[@]}"; do
     got="$(dpkg-query -W -f '${Version}' "${p%%=*}")"

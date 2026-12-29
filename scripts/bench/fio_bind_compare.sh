@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # fandhe（rootless の bind mount）と Docker（bind mount）で fio 4K ランダム write を同じ条件で測り、
 # Docker 比を出す（#5056・IO-8）。.github/workflows/bench-fio-docker.yml（dispatch のみ）が呼ぶ。
-# - 条件: scripts/fio-randwrite-4k.sh の契約（direct=1 と direct=0。他は既定値）。比は scripts/fio-baseline-ratio.sh
+# - 条件: scripts/fio-randwrite-4k.sh の契約（direct=1 と direct=0。size だけ下の理由で変え、他は既定値）。
+#   比は scripts/fio-baseline-ratio.sh
+# - direct=0 の size は 2 GiB（#6032）。256 MiB では AWS の runner で書き込みと end_fsync が 0.1〜0.9 秒で終わり、
+#   IOPS がディスクの短い山（続けて 2 回目に書く側は fsync が 2.5〜7.8 倍かかる）で決まる。ホスト直の fio を続けても
+#   同じ形になるため、コンテナの差ではない。direct=1 は過去の AWS の 5 回で差が出ていないので 256 MiB のまま
+# - 順番の影響を打ち消すため、1 回ごとに sync して待ち、2 巡目は fandhe を先に測る。測ったデータは最後まで
+#   消さない（空いたブロックの使い回しが次の計測の速さを変えうるため。計約 9 GiB）。size を変える前の値とは比べられない
 # - 前提: Linux・非 root・fio・jq・docker・rootless の範囲写像・systemd の user manager・Landlock ABI 6。
 #   欠ければ終了コード 3。AppArmor の非特権 userns の緩和（sudo）は呼び出し側が先に行う
 # - fandhe 側の /data はカーネルの bind mount で、I/O 共有プロトコル（IO-1）は通らない
@@ -26,16 +32,24 @@ FIO_DEADLINE=90
 # 応答待ち 1 回の上限。自己テストが FIO_BIND_COMPARE_CLI_TIMEOUT で縮める
 CLI_TIMEOUT="${FIO_BIND_COMPARE_CLI_TIMEOUT:-60}"
 int_in_range "${CLI_TIMEOUT}" 1 600 || { err_code usage "FIO_BIND_COMPARE_CLI_TIMEOUT must be 1..600"; exit 2; }
+# 測る直前に sync してから待つ秒数。自己テストが FIO_BIND_COMPARE_SETTLE で縮める
+SETTLE="${FIO_BIND_COMPARE_SETTLE:-5}"
+int_in_range "${SETTLE}" 0 60 || { err_code usage "FIO_BIND_COMPARE_SETTLE must be 0..60"; exit 2; }
 NAME=fandhe-fio-randwrite-4k
 
 die() { err_code "$1" "$2"; exit "$3"; }
 # lim <秒> <コマンド...>: 期限で TERM、TERM を無視されても 5 秒後に KILL（REPAIR-5。net_throughput_rtt.sh と同じ形）
 lim() { local s="$1"; shift; timeout --foreground --kill-after=5 "${s}" "$@"; }
 
+# 前の計測と準備（rootfs の複製など）の書き込みを、測る区間へ持ち込まない
+settle() { lim "${CLI_TIMEOUT}" sync; sleep "${SETTLE}"; }
+# fio_size <direct>: 理由は冒頭の「条件」
+fio_size() { if [ "$1" = 0 ]; then echo 2g; else echo 256m; fi; }
+
 # fio のコマンド（rootfs の /fio）。job options は fio-randwrite-4k.sh の許可リスト 13 項目だけ
 fio_cmd() {
   printf '%s\n' /fio "--name=${NAME}" --directory=/data "--filename=${NAME}.dat" --rw=randwrite \
-    --bs=4k --ioengine=psync "--direct=$1" --size=256m --runtime=30 --iodepth=1 --numjobs=1 \
+    --bs=4k --ioengine=psync "--direct=$1" "--size=$(fio_size "$1")" --runtime=30 --iodepth=1 --numjobs=1 \
     --end_fsync=1 --group_reporting=1 --output-format=json --output=/data/fio.json
 }
 
@@ -58,6 +72,7 @@ fandhe_one() {
     linux: {namespaces: [{type: "pid"}, {type: "mount"}, {type: "uts"}, {type: "ipc"}, {type: "user"}]}
   }' > "${bundle}/config.json"
 
+  settle
   : >"${work}/fandhe-d${direct}.owned"
   lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" create --bundle "${bundle}" "${id}"
   lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" start "${id}"
@@ -227,44 +242,70 @@ tar -C "${rootfs}" -c . | lim "${CLI_TIMEOUT}" docker import - "${image}" >/dev/
   die fio_failed "docker import failed" 1
 imported=1
 
-for d in 1 0; do
-  # Docker（io-fio-bench.md の docker_bind_mount の手順）
-  data="${work}/docker-d${d}"
+# convert <docker|fandhe> <direct> <round>: 生の fio の JSON を残して results.json の形へ変換し、測ったデータを次の巡の邪魔にならない名前へ移す
+convert() {
+  local raw="${out}/raw-$1-d$2-r$3.json"
+  cp "${work}/$1-d$2/fio.json" "${raw}"
+  bash "${SCRIPTS}/fio-randwrite-4k.sh" --from-json "${raw}" --label "$1_bind_mount" \
+    --direct "$2" --size "$(fio_size "$2")" --output "${out}/$1-d$2-r$3.json" >/dev/null
+  mv "${work}/$1-d$2" "${work}/done-$1-d$2-r$3"
+  if [ "$1" = fandhe ]; then mv "${work}/bundle-d$2" "${work}/done-bundle-d$2-r$3"; fi
+}
+
+# Docker（io-fio-bench.md の docker_bind_mount の手順）
+measure_docker() {
+  local d="$1" data="${work}/docker-d$1" a cmd=()
   mkdir "${data}"
-  cmd=()
   while IFS= read -r a; do cmd+=("${a}"); done < <(fio_cmd "${d}")
+  settle
   # 失敗時の回収は main_cleanup が cidfile の ID だけで行う
   lim "${FIO_DEADLINE}" docker run --rm --name "fandhe-fio-bench-${run_id}-d${d}" \
     --cidfile "${work}/docker-d${d}.cid" --network none --user "$(id -u):$(id -g)" \
     -v "${data}:/data" "${image}" "${cmd[@]}" || die fio_failed "docker fio run failed (direct=${d})" 1
   docker_reclaim "${d}" || exit 4
-  bash "${SCRIPTS}/fio-randwrite-4k.sh" --from-json "${data}/fio.json" --label docker_bind_mount \
-    --direct "${d}" --output "${out}/docker-d${d}.json" >/dev/null
+  convert docker "${d}" "$2"
+}
 
-  # fandhe（委譲スコープの中で CLI を動かす）
+# fandhe（委譲スコープの中で CLI を動かす）
+measure_fandhe() {
+  local d="$1"
   "${SCRIPTS}/run-in-user-scope.sh" --name "fio_bind_d${d}" --deadline $((FIO_DEADLINE + 120)) \
     --log "${work}/fandhe-d${d}.log" -- "${SELF}" --fandhe-one "${d}" "${work}" ||
     { cat "${work}/fandhe-d${d}.log" >&2; die fio_failed "fandhe fio run failed (direct=${d})" 1; }
-  bash "${SCRIPTS}/fio-randwrite-4k.sh" --from-json "${work}/fandhe-d${d}/fio.json" --label fandhe_bind_mount \
-    --direct "${d}" --output "${out}/fandhe-d${d}.json" >/dev/null
+  convert fandhe "${d}" "$2"
+}
 
-  "${SCRIPTS}/fio-baseline-ratio.sh" --baseline "${out}/docker-d${d}.json" \
-    --candidate "${out}/fandhe-d${d}.json" > "${out}/ratio-d${d}.json"
+for r in 1 2; do
+  for d in 1 0; do
+    if [ "${r}" = 1 ]; then order=(docker fandhe); else order=(fandhe docker); fi
+    for who in "${order[@]}"; do "measure_${who}" "${d}" "${r}"; done
+    "${SCRIPTS}/fio-baseline-ratio.sh" --baseline "${out}/docker-d${d}-r${r}.json" \
+      --candidate "${out}/fandhe-d${d}-r${r}.json" > "${out}/ratio-d${d}-r${r}.json"
+  done
 done
 
 {
   echo "## fio 4K random write: fandhe vs Docker (bind mount)"
   echo
-  echo "Reference values on a CI virtual machine. One run each; no pass/fail."
+  echo "Reference values on a CI virtual machine. Two rounds, order swapped; no pass/fail."
   echo "fandhe's /data is a kernel bind mount (the I/O sharing protocol, IO-1, is not used)."
-  echo "fio $(jq -r .fio_version "${out}/docker-d1.json"), GitHub-hosted ubuntu runner."
+  echo "fio $(jq -r .fio_version "${out}/docker-d1-r1.json"), GitHub-hosted ubuntu runner."
   echo
-  echo "| direct | Docker IOPS | fandhe IOPS | fandhe / Docker (IOPS) | fandhe / Docker (lat mean) |"
-  echo "| ---- | ---- | ---- | ---- | ---- |"
+  echo "size is 256m for direct=1 and 2g for direct=0 (direct=0 was 256m before #6032; not comparable)."
+  echo "The mean row is the mean IOPS and latency of both rounds, then the ratio."
+  echo
+  echo "| direct | round (first) | Docker IOPS | fandhe IOPS | fandhe / Docker (IOPS) | fandhe / Docker (lat mean) |"
+  echo "| ---- | ---- | ---- | ---- | ---- | ---- |"
   for d in 1 0; do
-    jq -r --arg d "${d}" '"| \($d) | \(.baseline.iops | floor) | \(.candidate.iops | floor) | " +
-      "\(.ratios.iops.value * 1000 | round / 1000) | \(.ratios.lat_mean_us.value * 1000 | round / 1000) |"' \
-      "${out}/ratio-d${d}.json"
+    jq -r -s --arg d "${d}" 'def r3: . * 1000 | round / 1000;
+      def v($m): .metrics["fio_randwrite_4k_" + $m].value;
+      def row($n; $b; $c): "| \($d) | \($n) | \($b[0] | floor) | \($c[0] | floor) | " +
+        "\($c[0] / $b[0] | r3) | \($c[1] / $b[1] | r3) |";
+      map([v("iops"), v("lat_mean_us")]) as [$d1, $f1, $d2, $f2]
+      | row("1 (docker)"; $d1; $f1), row("2 (fandhe)"; $d2; $f2),
+        row("mean"; [$d1, $d2] | transpose | map(add / 2); [$f1, $f2] | transpose | map(add / 2))' \
+      "${out}/docker-d${d}-r1.json" "${out}/fandhe-d${d}-r1.json" \
+      "${out}/docker-d${d}-r2.json" "${out}/fandhe-d${d}-r2.json"
   done
 } > "${out}/summary.md"
 cat "${out}/summary.md"

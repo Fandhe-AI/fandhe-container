@@ -1,7 +1,9 @@
 name: Bench vs Docker
 
 # fandhe と Docker を同じ runner で測り Docker 比を出す。CI の仮想機での参考値で合否は出さない。
-# - fio-bind-compare: fio 4K ランダム write の IOPS（#5056・IO-8。scripts/bench/fio_bind_compare.sh）
+# - fio-bind-compare: fio 4K ランダム write の IOPS（#5056・IO-8。scripts/bench/fio_bind_compare.sh）。
+#   direct=0 は 2 GiB を書き、順番を入れ替えて 2 巡測る。256 MiB・Docker が先の 1 回では、AWS の runner で
+#   後に測る側（fandhe）がディスクの都合で遅く出た（#6032）。#6032 の直しより前の direct=0 の値とは比べられない
 # - concurrent-memory: 50 コンテナ同時起動の集約 PSS とアイドル時の CPU（#5057・#5058・CORE-9・SUP-1。
 #   scripts/bench/concurrent_50_memory.sh と concurrent_memory_vs_docker.sh。N 件そろわなければ失敗）
 # - npm-ci-compare: npm ci を 10 コンテナで同時に走らせ全部が終わるまでの時間・メモリ・CPU（#5332・#5383。

@@ -42,10 +42,11 @@ for f in newuidmap newgidmap; do : >"${sbin}/${f}"; chmod 4755 "${sbin}/${f}"; d
 for f in subuid subgid; do echo "$(id -un):100000:65536" >"${etc}/${f}"; done
 : >"${tmp}/libstub.so"
 
-# fio の JSON（fixture の direct と iops だけ差し替える）を $1 へ書く
+# fio の JSON（fixture の direct・size・iops だけ差し替える）を $1 へ書く
 cat >"${stub}/write-fio-json" <<EOF
 #!/usr/bin/env bash
-jq --arg d "\$2" --argjson iops "\$3" '.jobs[0]."job options".direct = \$d | .jobs[0].write.iops = \$iops' \\
+jq --arg d "\$2" --argjson iops "\$3" --arg size "\$4" \\
+  '.jobs[0]."job options" += {direct: \$d, size: \$size} | .jobs[0].write.iops = \$iops' \\
   "${fixture}" >"\$1"
 EOF
 
@@ -81,19 +82,20 @@ case "$1" in
   ps) [ ! -e "${STUB_STATE}/docker-${6#id=}" ] || echo "${6#id=}" ;;
   rm) [ "${STUB_DOCKER_RM_FAIL:-0}" = 0 ] || exit 1; rm -f "${STUB_STATE}/docker-$3" ;;
   run)
-    cidfile="" data="" direct=""
+    cidfile="" data="" direct="" size=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --cidfile) cidfile="$2"; shift ;;
         -v) data="${2%%:*}"; shift ;;
         --direct=*) direct="${1#--direct=}" ;;
+        --size=*) size="${1#--size=}" ;;
       esac
       shift
     done
     cid="$(printf '%063d%s' 0 "${direct}")"
     echo "${cid}" >"${cidfile}"
     [ "${STUB_DOCKER_RUN_FAIL:-0}" = 0 ] || { : >"${STUB_STATE}/docker-${cid}"; exit 1; }
-    write-fio-json "${data}/fio.json" "${direct}" 1000
+    write-fio-json "${data}/fio.json" "${direct}" 1000 "${size}"
     # STUB_LOCK_WORK=1: 書き込み権の無いディレクトリを残し、work-dir の rm -rf を失敗させる
     [ "${STUB_LOCK_WORK:-0}" = 0 ] || { mkdir -p "${data}/locked"; : >"${data}/locked/f"; chmod 0500 "${data}/locked"; }
     ;;
@@ -110,7 +112,11 @@ case "$1" in
     cfg="$(cat "${root}/$2.bundle")/config.json"
     data="$(jq -r '.mounts[0].source' "${cfg}")"
     direct="$(jq -r '.process.args[] | select(startswith("--direct=")) | ltrimstr("--direct=")' "${cfg}")"
-    write-fio-json "${data}/fio.json" "${direct}" 900
+    size="$(jq -r '.process.args[] | select(startswith("--size=")) | ltrimstr("--size=")' "${cfg}")"
+    # 2 巡目（fandhe が先）だけ 1100 を返し、巡ごとの行と平均の行を見分ける
+    iops=900
+    [ "$(grep -c "start $2\$" "${STUB_LOG}")" = 1 ] || iops=1100
+    write-fio-json "${data}/fio.json" "${direct}" "${iops}" "${size}"
     echo "${STUB_FANDHE_START_STATUS:-stopped}" >"${root}/$2.status"
     ;;
   state)
@@ -145,7 +151,8 @@ start_case() {
   : >"${log}"
   t0="${SECONDS}"
   env PATH="${stub}:${PATH}" XDG_RUNTIME_DIR="${xdg}" STUB_LOG="${log}" STUB_STATE="${case_dir}" \
-    USER="$(id -un)" FIO_BIND_COMPARE_SBIN_DIR="${sbin}" FIO_BIND_COMPARE_ETC_DIR="${etc}" "$@" \
+    USER="$(id -un)" FIO_BIND_COMPARE_SBIN_DIR="${sbin}" FIO_BIND_COMPARE_ETC_DIR="${etc}" \
+    FIO_BIND_COMPARE_SETTLE=0 "$@" \
     setsid bash "${target}" "${cli}" "${work}" "${out}" >"${case_dir}/stdout" 2>"${case_dir}/stderr" &
   pid=$!
 }
@@ -166,20 +173,28 @@ reclaimed() {
   [ ! -e "${work}" ] || fail "$1: work-dir removed"
 }
 
-# 1. 正常: 表の値（Docker 1000・fandhe 900・比 0.9）・後始末（rmi・work の削除・rm -f と kill なし）
+# 1. 正常: 表の値（Docker 1000・fandhe は 1 巡目 900 / 2 巡目 1100）・順番の入れ替え・size・後始末（rmi・work の削除・rm -f と kill なし）
 run
 if expect_rc 0 ok; then
-  for row in "| 1 | 1000 | 900 | 0.9 | 1 |" "| 0 | 1000 | 900 | 0.9 | 1 |"; do
-    has "${out}/summary.md" "${row}" "ok: summary row"
+  for d in 1 0; do
+    for row in "| 1 (docker) | 1000 | 900 | 0.9 | 1 |" "| 2 (fandhe) | 1000 | 1100 | 1.1 | 1 |" "| mean | 1000 | 1000 | 1 | 1 |"; do
+      has "${out}/summary.md" "| ${d} ${row}" "ok: summary row"
+    done
   done
+  # 測る順（1 巡目は Docker、2 巡目は fandhe が先）と、direct ごとの size（#6032）
+  order="$(grep -oE '^docker run|start fio-d[01]|--direct=[01]|--size=[0-9a-z]+' "${log}" | tr '\n' ' ')"
+  want="docker run --direct=1 --size=256m start fio-d1 docker run --direct=0 --size=2g start fio-d0"
+  want="${want} start fio-d1 docker run --direct=1 --size=256m start fio-d0 docker run --direct=0 --size=2g "
+  [ "${order}" = "${want}" ] || fail "ok: order: ${order}"
+  [ "$(jq -r .params.size "${out}/fandhe-d0-r2.json")" = 2g ] || fail "ok: fandhe size"
   has "${out}/summary.md" "Reference values on a CI virtual machine." "ok: reference-value note"
-  [ "$(grep -c '^docker run .*--cidfile' "${log}")" = 2 ] || fail "ok: docker run with --cidfile x2"
+  [ "$(grep -c '^docker run .*--cidfile' "${log}")" = 4 ] || fail "ok: docker run with --cidfile x4"
   has "${log}" "docker rmi fandhe-fio-bench:" "ok: image removed"
   lacks "${log}" "docker rm " "ok: no docker rm on success"
   for d in 1 0; do has "${log}" "delete fio-d${d}" "ok: fandhe delete"; done
   lacks "${log}" "kill fio-d" "ok: no kill on success"
   [ ! -e "${work}" ] || fail "ok: work-dir removed"
-  for f in docker-d1 docker-d0 fandhe-d1 fandhe-d0 ratio-d1 ratio-d0; do
+  for f in {docker,fandhe,ratio,raw-docker,raw-fandhe}-d{1,0}-r{1,2}; do
     [ -s "${out}/${f}.json" ] || fail "ok: ${f}.json"
   done
   pass "ok"

@@ -314,7 +314,7 @@ fn precondition(msg: &'static str) -> NetError {
     NetError::new(NetErrorCode::FailedPrecondition, msg)
 }
 
-fn state_of(code: NetErrorCode) -> ResourceState {
+pub(super) fn state_of(code: NetErrorCode) -> ResourceState {
     if is_indeterminate(code) {
         ResourceState::Unknown
     } else {
@@ -338,7 +338,7 @@ impl Failures {
 
 /// 何も変更せずに失敗する場合のエラーを作る。渡された `containers` は netns ハンドルごと `retry` へ返し、
 /// 呼び出し側が pin 解除の経路を失わないようにする。
-fn fail<N>(
+pub(super) fn fail<N>(
     error: NetError,
     step: DeleteStep,
     report: NetworkDeleteReport,
@@ -1247,7 +1247,7 @@ pub(super) struct LinuxDeleteOps<'a> {
 #[cfg(target_os = "linux")]
 impl LinuxDeleteOps<'_> {
     /// 1 件のカーネル要求に渡す期限（全体の期限があれば残り時間を超えない。残りが 0 なら送信側が `Timeout`）。
-    fn request_timeout(&self) -> Duration {
+    pub(super) fn request_timeout(&self) -> Duration {
         self.deadline
             .as_ref()
             .map_or(self.timeout, |d| self.timeout.min(d.remaining()))

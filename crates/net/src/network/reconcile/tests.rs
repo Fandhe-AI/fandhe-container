@@ -12,6 +12,8 @@ use crate::network_store::{
 };
 use crate::nftables_rules::NftRuleHandle;
 
+mod pending;
+
 const TOKEN: &str = "fandhe-net:web:1:0:0";
 const OTHER_TOKEN: &str = "fandhe-net:web:9:9:9";
 const NETNS_DIR: &str = "/run/fc-test-ns";

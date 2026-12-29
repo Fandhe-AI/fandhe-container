@@ -36,7 +36,8 @@
 //!   （`reclaim_failed_attach` と同じ規則）で DNAT ルール → host veth → netns の pin を外し、ポート予約とメンバー記録
 //!   （= IPAM のアドレス）を解放する。pin の三者照合のため、メンバー記録は pin の識別子を持つ（FCMEM1 の `pin`。無ければ
 //!   pin が残っているとき `Unknown` の取り残しで手動回収）。所有トークン・世代・回収待ちの請求書・置き場・解除の印を、
-//!   カーネル操作の前に fail-closed で確かめる。世代（boot ID・network namespace）が違うと断る
+//!   カーネル操作の前に fail-closed で確かめる。世代（boot ID・network namespace）が違うと断る。確定記録が無く
+//!   意図記録だけが残る（接続の途中で落ちた）ときは、所有トークンで証明できた veth と pin だけを消す（`reconcile::pending`）
 //! - `detach_member_recorded_after_reboot`: boot ID が違う記録（前の boot の残り）を回収する。ルールハンドルは使わず
 //!   （DELRULE を送らない）、カーネルに同名の bridge・テーブル・host veth・pin のマウントが無いことを照会で確かめてから、
 //!   残った空の pin ファイルと所有記録、ポート予約（Active・解除中・墓標）、メンバー記録だけを片付ける
@@ -598,46 +599,68 @@ where
 /// 入力で、再実行は冪等に収束する）。成功したのに予約の解放・記録の削除に失敗したときは [`RecordedError::Uncommitted`]
 /// （記録は残るので、再実行で収束する）。
 /// 記録に pin の識別子が無い場合は、pin が無ければ回収済み、残っていれば `Unknown` の取り残しで手動回収になる。
+///
+/// 確定記録が無く意図記録だけがある（接続の途中で落ちた）ときは、`run_unfinished` で回収する（[`detach_unfinished`]）。
+/// どちらの記録も無ければ `NotFound`。
 // 実機の呼び出し（公開ラッパー）は Linux 限定。他 OS では試験だけが使う。
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn detach_member_recorded_with<E, F>(
+pub(crate) fn detach_member_recorded_with<E, F, U>(
     host: &HostGeneration,
     guard: &NetworkLockGuard<'_>,
     member_id: &MemberId,
     netns_dir: &Path,
     ports: &mut PortRegistry,
     run: F,
+    run_unfinished: U,
 ) -> Result<NetworkDeleteReport, RecordedError<E, NetworkDeleteReport>>
 where
     F: FnOnce(&FailedAttachClaim, &NetnsDirRecord) -> Result<NetworkDeleteReport, E>,
+    U: FnOnce(&RealizedRecord, &MemberIntent) -> Result<NetworkDeleteReport, E>,
 {
     // 検証拒否・回収失敗・記録の削除失敗・成功のすべてを 1 件の操作として結果と所要時間を記録する（REPAIR-4）。
     record_net_op(
         guard.net_op_recorder(),
         NetOpKind::MemberDetachRecorded,
-        || detach_member_recorded_inner(host, guard, member_id, netns_dir, ports, run),
+        || {
+            detach_member_recorded_inner(
+                host,
+                guard,
+                member_id,
+                netns_dir,
+                ports,
+                run,
+                run_unfinished,
+            )
+        },
     )
 }
 
-fn detach_member_recorded_inner<E, F>(
+fn detach_member_recorded_inner<E, F, U>(
     host: &HostGeneration,
     guard: &NetworkLockGuard<'_>,
     member_id: &MemberId,
     netns_dir: &Path,
     ports: &mut PortRegistry,
     run: F,
+    run_unfinished: U,
 ) -> Result<NetworkDeleteReport, RecordedError<E, NetworkDeleteReport>>
 where
     F: FnOnce(&FailedAttachClaim, &NetnsDirRecord) -> Result<NetworkDeleteReport, E>,
+    U: FnOnce(&RealizedRecord, &MemberIntent) -> Result<NetworkDeleteReport, E>,
 {
     require_exclusive_guard(guard)?;
     let realized = require_settled_current(guard, host)?;
     let members = guard.members().map_err(RecordedError::Store)?;
     let Some(rec) = members.iter().find(|m| m.id() == member_id) else {
-        return Err(RecordedError::Store(NetError::new(
-            NetErrorCode::NotFound,
-            "member not found",
-        )));
+        return detach_unfinished(
+            guard,
+            &realized,
+            &members,
+            member_id,
+            netns_dir,
+            ports,
+            run_unfinished,
+        );
     };
     check_member_owned(&realized, rec).map_err(RecordedError::Store)?;
     let reclaim = guard.reclaim_records().map_err(RecordedError::Store)?;
@@ -708,6 +731,80 @@ where
         .and_then(|_| guard.remove_member_intent(member_id).map(|_| ()));
     match finished {
         Ok(()) => Ok(report),
+        Err(error) => Err(RecordedError::Uncommitted {
+            error,
+            value: Box::new(report),
+        }),
+    }
+}
+
+/// 確定記録の無いメンバー `member_id` を、意図記録だけから回収する（NET-1・SEC-1・REPAIR-4）。
+///
+/// - 前提: 排他ロックと世代は確認済み。`members` は全メンバーの確定記録で、`member_id` を含まない
+/// - 戻り値: `run`（所有の証明と、host veth・pin の削除）の後に、予約・意図記録（= アドレス）を解放した結果
+/// - エラー: 意図記録も無ければ `NotFound`。意図記録かその置き場を読めない、請求書が残る、置き場が違う、ほかの記録が同じ endpoint を持つときは
+///   `run` を呼ばずに `FailedPrecondition`。`run` が失敗したら意図記録を残す（再実行で収束する）
+fn detach_unfinished<E, U>(
+    guard: &NetworkLockGuard<'_>,
+    realized: &RealizedRecord,
+    members: &[MemberRecord],
+    member_id: &MemberId,
+    netns_dir: &Path,
+    ports: &mut PortRegistry,
+    run: U,
+) -> Result<NetworkDeleteReport, RecordedError<E, NetworkDeleteReport>>
+where
+    U: FnOnce(&RealizedRecord, &MemberIntent) -> Result<NetworkDeleteReport, E>,
+{
+    let not_found =
+        || RecordedError::Store(NetError::new(NetErrorCode::NotFound, "member not found"));
+    // 記録を読めなければ所有を証明できない。
+    let unreadable = |e: NetError| {
+        RecordedError::Store(NetError::new(
+            NetErrorCode::FailedPrecondition,
+            format!(
+                "unfinished attach record cannot be read ({}); manual reclaim required",
+                e.code().as_str()
+            ),
+        ))
+    };
+    // ほかのメンバーの壊れた意図記録で、記録の無いメンバーの `NotFound` を変えない。
+    if !guard.has_member_intent(member_id).map_err(unreadable)? {
+        return Err(not_found());
+    }
+    let intents = guard.member_intents().map_err(unreadable)?;
+    let intent = intents
+        .iter()
+        .find(|i| i.id() == member_id)
+        .ok_or_else(not_found)?;
+    let endpoint = intent.endpoint();
+    let reclaim = guard.reclaim_records().map_err(RecordedError::Store)?;
+    if reclaim.attach.iter().any(|c| c.endpoint() == endpoint) {
+        return Err(RecordedError::Store(precondition(
+            "endpoint has a pending reclaim record",
+        )));
+    }
+    if intent.netns_dir() != Some(netns_dir) {
+        return Err(RecordedError::Store(precondition(
+            "unfinished attach used another netns directory; manual reclaim required",
+        )));
+    }
+    // 予約は endpoint 単位で解放するので、ほかのメンバーの分を巻き込まない。
+    if members.iter().any(|m| m.endpoint() == endpoint)
+        || intents
+            .iter()
+            .any(|i| i.id() != member_id && i.endpoint() == endpoint)
+    {
+        return Err(RecordedError::Store(precondition(
+            "unfinished attach shares its endpoint with another member; manual reclaim required",
+        )));
+    }
+    let report = run(realized, intent).map_err(RecordedError::Op)?;
+    match ports
+        .release(realized.name(), endpoint)
+        .and_then(|_| guard.remove_member_intent(member_id))
+    {
+        Ok(_) => Ok(report),
         Err(error) => Err(RecordedError::Uncommitted {
             error,
             value: Box::new(report),
@@ -1258,7 +1355,9 @@ mod linux {
     use crate::network::delete::member_after_reboot::reclaim_member_after_reboot;
     use crate::network::delete::member_detach::reclaim_member;
     use crate::network::delete::{ContainerDetachError, NetworkDeleteError};
-    use crate::network::reconcile::{delete_completed_by_reconcile, reconcile_with_sockets};
+    use crate::network::reconcile::{
+        delete_completed_by_reconcile, reclaim_pending_attach, reconcile_with_sockets,
+    };
     use crate::network::unpublish::{linux_delete_rule, linux_delete_rules, linux_table_info};
     use crate::network::{
         LinuxAttachOps, LinuxNetworkOps, NetworkCreateSpec, PortRegistry, PublishedPort,
@@ -1458,7 +1557,8 @@ mod linux {
     /// 記録だけからメンバー 1 件を切り離して `members/<id>` を消す（再起動後の detach の入口。NET-1・NET-6・REPAIR-4・#3347）。
     ///
     /// 生きた `AttachedContainer` を取らない。`netns_dir` は接続時と同じ呼び出し側の固定設定で、記録の置き場と
-    /// 一致しなければ断る。手順・関門・失敗時の規則は `detach_member_recorded_with`。`timeout` は切り離し全体の
+    /// 一致しなければ断る。手順・関門・失敗時の規則は `detach_member_recorded_with`（接続の途中で落ちて意図記録だけが
+    /// 残ったメンバーの回収を含む）。`timeout` は切り離し全体の
     /// 1 つの期限（REPAIR-5）。`CAP_NET_ADMIN`・`CAP_SYS_ADMIN` は呼び出し側の責務。
     pub fn detach_member_recorded(
         route: &NetlinkRouteSocket,
@@ -1473,9 +1573,17 @@ mod linux {
         RecordedError<Box<NetworkDeleteError<ContainerNetns>>, NetworkDeleteReport>,
     > {
         let host = nft.host_generation().map_err(RecordedError::Store)?;
-        detach_member_recorded_with(&host, guard, member_id, netns_dir, ports, |claim, dir| {
-            reclaim_member(route, nft, claim, dir, timeout).map_err(Box::new)
-        })
+        detach_member_recorded_with(
+            &host,
+            guard,
+            member_id,
+            netns_dir,
+            ports,
+            |claim, dir| reclaim_member(route, nft, claim, dir, timeout).map_err(Box::new),
+            |realized, intent| {
+                reclaim_pending_attach(route, nft, realized, intent, timeout).map_err(Box::new)
+            },
+        )
     }
 
     /// ホストの再起動（boot ID の違い）をまたいで、記録だけからメンバー 1 件を切り離す（NET-1・NET-3・SEC-1・REPAIR-4）。
@@ -3589,13 +3697,297 @@ mod tests {
         run_result: Result<(), ()>,
     ) -> (DetachOut, Option<super::super::FailedAttachClaim>) {
         let seen = std::cell::RefCell::new(None);
-        let r = detach_member_recorded_with(&host(), n, &mid(id), Path::new(dir), reg, |c, d| {
-            assert_eq!(d.path(), Path::new(NETNS_DIR));
-            assert_eq!(d.dir_id(), (8, 9));
-            *seen.borrow_mut() = Some(c.clone());
-            run_result.map(|()| NetworkDeleteReport::default())
-        });
+        let r = detach_member_recorded_with(
+            &host(),
+            n,
+            &mid(id),
+            Path::new(dir),
+            reg,
+            |c, d| {
+                assert_eq!(d.path(), Path::new(NETNS_DIR));
+                assert_eq!(d.dir_id(), (8, 9));
+                *seen.borrow_mut() = Some(c.clone());
+                run_result.map(|()| NetworkDeleteReport::default())
+            },
+            |_, _| panic!("a committed member must not take the unfinished path"),
+        );
         (r, seen.into_inner())
+    }
+
+    /// 意図記録だけの `c1`（10.0.0.2・ポート予約つき）を残し、`dir` で切り離す。回収の結果は `run_result`。
+    /// 戻り値の 2 つ目は、回収が呼ばれたか。
+    fn detach_unfinished_c1(
+        n: &NetworkLockGuard<'_>,
+        dir: &str,
+        reg: &mut PortRegistry,
+        run_result: Result<(), ()>,
+    ) -> (DetachOut, bool) {
+        let ran = std::cell::Cell::new(false);
+        let r = detach_member_recorded_with(
+            &host(),
+            n,
+            &mid("c1"),
+            Path::new(dir),
+            reg,
+            |_, _| panic!("no committed member"),
+            |realized, intent| {
+                ran.set(true);
+                assert_eq!(realized.token(), BRIDGE_TOKEN);
+                assert_eq!(intent.address(), pfx([10, 0, 0, 2], 24));
+                run_result.map(|()| NetworkDeleteReport::default())
+            },
+        );
+        (r, ran.get())
+    }
+
+    fn unfinished(n: &NetworkLockGuard<'_>, id: &str, endpoint: &str, last: u8) {
+        let ep = EndpointId::new(endpoint).unwrap();
+        let token = host_owner_token(BRIDGE_TOKEN, &ep, &new_generation());
+        let intent = MemberIntent::new(mid(id), ep, pfx([10, 0, 0, last], 24), &token)
+            .and_then(|i| i.with_netns_dir(Path::new(NETNS_DIR)))
+            .and_then(|i| i.with_netns_dir_id((8, 9)))
+            .unwrap();
+        n.write_member_intent(&intent).unwrap();
+    }
+
+    fn chmod_intents(t: &Tmp, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = t.0.join("@networks/web/members-intent");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// NET-1・REPAIR-4・#5833: 回収の後に意図記録を消せなければ `Uncommitted`。記録は残り、再実行で収束する。
+    #[test]
+    fn net1_5833_unfinished_detach_reports_an_uncommitted_record() {
+        let t = Tmp::new("unf-uncommitted");
+        let store = setup(&t);
+        let g = store.lock_global_exclusive().unwrap();
+        let n = g.lock_network(&name()).unwrap();
+        realize(&n);
+        unfinished(&n, "c1", "c1", 2);
+        let r: DetachOut = detach_member_recorded_with(
+            &host(),
+            &n,
+            &mid("c1"),
+            Path::new(NETNS_DIR),
+            &mut PortRegistry::new(),
+            |_, _| panic!("no committed member"),
+            |_, _| {
+                chmod_intents(&t, 0o755);
+                Ok(NetworkDeleteReport::default())
+            },
+        );
+        assert!(matches!(r, Err(RecordedError::Uncommitted { .. })));
+        chmod_intents(&t, 0o700);
+        assert_eq!(n.member_intents().unwrap().len(), 1);
+        let (r, ran) = detach_unfinished_c1(&n, NETNS_DIR, &mut PortRegistry::new(), Ok(()));
+        assert!(r.is_ok() && ran);
+        assert!(n.member_intents().unwrap().is_empty());
+    }
+
+    /// NET-1・REPAIR-4・#5833: 意図記録だけが残って断られる接続は、切り離しの後に同じアドレスでやり直せる。
+    /// 回収が失敗したときは意図記録と予約を残し、再実行で収束する。
+    #[test]
+    fn net1_5833_unfinished_attach_can_be_detached_and_retried() {
+        let t = Tmp::new("unfinished");
+        let store = setup(&t);
+        let g = store.lock_global_exclusive().unwrap();
+        let n = g.lock_network(&name()).unwrap();
+        realize(&n);
+        unfinished(&n, "c1", "c1", 2);
+        let c1 = EndpointId::new("c1").unwrap();
+        let mut reg = PortRegistry::new();
+        reg.reserve(&name(), &c1, &[web_publish()]).unwrap();
+        let s = spec("c1");
+        let attach =
+            || attach_recorded_with(&host(), &n, &mid("c1"), &s, &[], live_table(42), ok_run(&s));
+        assert_eq!(
+            attach().unwrap_err().store_code(),
+            Some(NetErrorCode::AlreadyExists)
+        );
+
+        let (r, ran) = detach_unfinished_c1(&n, NETNS_DIR, &mut reg, Err(()));
+        assert!(matches!(r, Err(RecordedError::Op(()))) && ran);
+        assert_eq!(n.member_intents().unwrap().len(), 1);
+        let other = EndpointId::new("c9").unwrap();
+        assert_eq!(
+            reg.reserve(&name(), &other, &[web_publish()])
+                .unwrap_err()
+                .code(),
+            NetErrorCode::AlreadyExists
+        );
+
+        let (r, ran) = detach_unfinished_c1(&n, NETNS_DIR, &mut reg, Ok(()));
+        assert!(r.is_ok() && ran);
+        assert!(n.member_intents().unwrap().is_empty());
+        reg.reserve(&name(), &other, &[web_publish()]).unwrap();
+        assert_eq!(attach().unwrap().address, pfx([10, 0, 0, 2], 24));
+        assert_eq!(n.members().unwrap().len(), 1);
+    }
+
+    /// NET-1・SEC-1・#5833: 共有ロック・請求書が残る・置き場が違う・ほかのメンバーが同じ endpoint を持つ、のどれでも、
+    /// 回収を呼ばずに断り、意図記録を残す。
+    #[test]
+    fn net1_5833_unfinished_attach_is_refused_before_reclaim() {
+        let refuse = |tag: &str, dir: &str, message: &str, prepare: &dyn Fn(&NetworkLockGuard)| {
+            let t = Tmp::new(tag);
+            let store = setup(&t);
+            let g = store.lock_global_exclusive().unwrap();
+            let n = g.lock_network(&name()).unwrap();
+            realize(&n);
+            prepare(&n);
+            unfinished(&n, "c1", "c1", 2);
+            let intents = n.member_intents().unwrap();
+            let (r, ran) = detach_unfinished_c1(&n, dir, &mut PortRegistry::new(), Ok(()));
+            let Err(RecordedError::Store(e)) = r else {
+                panic!("{tag}: expected Store error");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (NetErrorCode::FailedPrecondition, message),
+                "{tag}"
+            );
+            assert!(!ran, "{tag}");
+            assert_eq!(n.member_intents().unwrap(), intents, "{tag}");
+        };
+        refuse(
+            "unf-claim",
+            NETNS_DIR,
+            "endpoint has a pending reclaim record",
+            &|n| {
+                let claim = FailedAttachClaim::from_record(
+                    "fandhe-net-attach-claim v1\nnetwork=web\nendpoint=c1\n\
+                     token=fandhe-net:web:1:0:0\ngeneration=00000000000000000000000000000001\n\
+                     veth=0\nnetns=1\npin=-\nquarantine=0\n",
+                )
+                .unwrap();
+                n.save_reclaim_attach(&claim).unwrap();
+            },
+        );
+        refuse(
+            "unf-dir",
+            "/run/other-ns",
+            "unfinished attach used another netns directory; manual reclaim required",
+            &|_| {},
+        );
+        refuse(
+            "unf-endpoint",
+            NETNS_DIR,
+            "unfinished attach shares its endpoint with another member; manual reclaim required",
+            &|n| unfinished(n, "c2", "c1", 3),
+        );
+        refuse(
+            "unf-endpoint-committed",
+            NETNS_DIR,
+            "unfinished attach shares its endpoint with another member; manual reclaim required",
+            &|n| {
+                let s = spec("c1");
+                attach_recorded_with(&host(), n, &mid("c2"), &s, &[], live_table(42), ok_run(&s))
+                    .unwrap();
+            },
+        );
+
+        let t = Tmp::new("unf-shared");
+        let store = setup(&t);
+        {
+            let g = store.lock_global_exclusive().unwrap();
+            let n = g.lock_network(&name()).unwrap();
+            realize(&n);
+            unfinished(&n, "c1", "c1", 2);
+        }
+        let g = store.lock_global_shared().unwrap();
+        let n = g.lock_network_shared(&name()).unwrap();
+        let (r, ran) = detach_unfinished_c1(&n, NETNS_DIR, &mut PortRegistry::new(), Ok(()));
+        assert_eq!(
+            r.unwrap_err().store_code(),
+            Some(NetErrorCode::FailedPrecondition)
+        );
+        assert!(!ran);
+        assert_eq!(n.member_intents().unwrap().len(), 1);
+    }
+
+    /// NET-1・SEC-1・#5833: 記録が無いと分かるメンバーは、ほかのメンバーの意図記録が壊れていても `NotFound`。
+    #[test]
+    fn net1_5833_unreadable_intents_are_refused_unless_the_member_has_none() {
+        let t = Tmp::new("unf-broken");
+        let store = setup(&t);
+        let g = store.lock_global_exclusive().unwrap();
+        let n = g.lock_network(&name()).unwrap();
+        realize(&n);
+        unfinished(&n, "c2", "c2", 3);
+        std::fs::write(t.0.join("@networks/web/members-intent/c2"), b"broken").unwrap();
+        assert_eq!(
+            n.member_intents().unwrap_err().code(),
+            NetErrorCode::DataLoss
+        );
+        let (r, ran) = detach_unfinished_c1(&n, NETNS_DIR, &mut PortRegistry::new(), Ok(()));
+        assert_eq!(r.unwrap_err().store_code(), Some(NetErrorCode::NotFound));
+        assert!(!ran);
+
+        // 置き場を開けないときは記録の有無が分からないので、無いとは答えずに断る。
+        chmod_intents(&t, 0o755);
+        let (r, ran) = detach_unfinished_c1(&n, NETNS_DIR, &mut PortRegistry::new(), Ok(()));
+        let Err(RecordedError::Store(e)) = r else {
+            panic!("expected Store error");
+        };
+        assert_eq!(
+            (e.code(), e.message()),
+            (
+                NetErrorCode::FailedPrecondition,
+                "unfinished attach record cannot be read (PERMISSION_DENIED); manual reclaim required"
+            )
+        );
+        assert!(!ran);
+        chmod_intents(&t, 0o700);
+
+        // 自分の意図記録があれば、自分のものとほかのもののどちらが壊れていても、証明できないので断る。
+        unfinished(&n, "c1", "c1", 2);
+        for broken in ["c2", "c1"] {
+            std::fs::write(
+                t.0.join("@networks/web/members-intent").join(broken),
+                b"broken",
+            )
+            .unwrap();
+            let (r, ran) = detach_unfinished_c1(&n, NETNS_DIR, &mut PortRegistry::new(), Ok(()));
+            let Err(RecordedError::Store(e)) = r else {
+                panic!("{broken}: expected Store error");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (
+                    NetErrorCode::FailedPrecondition,
+                    "unfinished attach record cannot be read (DATA_LOSS); manual reclaim required"
+                ),
+                "{broken}"
+            );
+            assert!(!ran && n.has_member_intent(&mid("c1")).unwrap(), "{broken}");
+        }
+    }
+
+    /// NET-1・SEC-1・#5833: 確定記録があれば、意図記録が残っていても通常の切り離しだけを通る。
+    #[test]
+    fn net1_5833_committed_member_never_takes_the_unfinished_path() {
+        let t = Tmp::new("unf-committed");
+        attach_two(&t);
+        let store = NetworkStore::open(&t.0).unwrap();
+        let g = store.lock_global_exclusive().unwrap();
+        let n = g.lock_network(&name()).unwrap();
+        unfinished(&n, "c1", "c1", 2);
+        let r: DetachOut = detach_member_recorded_with(
+            &host(),
+            &n,
+            &mid("c1"),
+            Path::new(NETNS_DIR),
+            &mut PortRegistry::new(),
+            |claim, _| {
+                assert_eq!(claim.endpoint().as_str(), "c1");
+                Err(())
+            },
+            |_, _| panic!("a committed member is not unfinished"),
+        );
+        assert!(matches!(r, Err(RecordedError::Op(()))));
+        assert_eq!(n.members().unwrap().len(), 2);
+        assert_eq!(n.member_intents().unwrap().len(), 1);
     }
 
     /// NET-1・NET-6・REPAIR-4・#3347: 再起動後（開き直したストア）でも、記録だけから請求書を合成し、成功したら
@@ -3914,7 +4306,7 @@ mod tests {
         )
         .unwrap();
         let ran = std::cell::Cell::new(false);
-        let r = detach_member_recorded_with::<(), _>(
+        let r = detach_member_recorded_with::<(), _, _>(
             &other,
             &n,
             &mid("c1"),
@@ -3924,6 +4316,7 @@ mod tests {
                 ran.set(true);
                 Ok(NetworkDeleteReport::default())
             },
+            |_, _| panic!("generation is checked first"),
         );
         let Err(RecordedError::Store(e)) = r else {
             panic!("expected Store error");

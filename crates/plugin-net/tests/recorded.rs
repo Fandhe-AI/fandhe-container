@@ -4,7 +4,7 @@
 #![cfg(target_os = "linux")]
 
 use std::net::IpAddr;
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,11 +15,11 @@ use fandhe_container_core::traits::{
 };
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{
-    self, FailedAttachClaim, FailedCreateClaim, NetworkResourceNames,
+    self, EndpointId, FailedAttachClaim, FailedCreateClaim, NetworkResourceNames,
 };
 use fandhe_container_net::network_store::{
-    HostGeneration, NetnsIdentity, NetworkDefinition, NetworkStore, RealizedIntent, RealizedOp,
-    RealizedRecord,
+    HostGeneration, MemberId, MemberIntent, NetnsIdentity, NetworkDefinition, NetworkStore,
+    RealizedIntent, RealizedOp, RealizedRecord,
 };
 use fandhe_container_plugin_net::recorded::{RecordedNetwork, netns_dir};
 use fandhe_container_plugin_net::rpc::RpcNetwork as _;
@@ -406,4 +406,73 @@ fn net1_4724_pending_attach_claim_blocks_only_its_container() {
     assert_eq!(guard.reclaim_records().expect("reclaim").attach, [claim]);
     assert!(guard.members().expect("members").is_empty());
     assert!(guard.member_intents().expect("intents").is_empty());
+}
+
+/// NET-1・SEC-1・REPAIR-4・#5833: 接続の途中で落ちて意図記録だけが残り、残った pin を自分のものと証明できないコンテナの
+/// 切り離しは、`NotFound` ではなく `FailedPrecondition` で手動の回収へ案内し、記録も pin も残す。
+#[test]
+fn net1_5833_unprovable_unfinished_attach_needs_manual_reclaim() {
+    let root = Root::new("unfinished");
+    let store = NetworkStore::open(&root.0).expect("store");
+    let subnet = prefix("10.89.1.0", 24);
+    store
+        .create(&NetworkDefinition::bridge("web", subnet).expect("definition"))
+        .expect("create");
+    let dir = netns_dir(&root.0);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .expect("netns dir");
+    // 所有記録の無い pin。権限の有無によらず、自分のものと証明できない。
+    std::fs::write(dir.join("c1"), "").expect("pin");
+    let meta = std::fs::metadata(&dir).expect("netns dir");
+    let intent = MemberIntent::new(
+        MemberId::new("c1").expect("member"),
+        EndpointId::new("c1").expect("endpoint"),
+        prefix("10.89.1.2", 24),
+        "fandhe-net:web:1:0:0/ep/c1/g/00000000000000000000000000000001",
+    )
+    .and_then(|i| i.with_netns_dir(&dir))
+    .and_then(|i| i.with_netns_dir_id((meta.dev(), meta.ino())))
+    .expect("intent");
+    let name = network::NetworkName::new("web").expect("name");
+    {
+        let global = store.lock_global_exclusive().expect("global lock");
+        let guard = global.lock_network(&name).expect("lock");
+        let now = HostGeneration::current().expect("generation");
+        guard.commit_realized(&realized(&now)).expect("commit");
+        guard.write_member_intent(&intent).expect("write intent");
+    }
+
+    let plugin = RecordedNetwork::new(root.0.clone(), Arc::new(OpRecorder::new()));
+    let (code, message) = detach(&plugin, "web", "c1").expect_err("unprovable");
+    assert_eq!(code, ErrorCode::FailedPrecondition, "{message}");
+    assert!(
+        message.starts_with("unfinished attach left resources: ")
+            && message.ends_with("; manual reclaim required"),
+        "{message}"
+    );
+    assert_eq!(
+        detach(&plugin, "web", "c2"),
+        failure(ErrorCode::NotFound, "member not found")
+    );
+    // 意図記録の置き場を開けなければ、記録の無い c2 も「無い」とは答えずに断る。
+    let intents = root.0.join("@networks/web/members-intent");
+    let chmod = |mode| {
+        std::fs::set_permissions(&intents, std::fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    chmod(0o755);
+    assert_eq!(
+        detach(&plugin, "web", "c2"),
+        failure(
+            ErrorCode::FailedPrecondition,
+            "unfinished attach record cannot be read (PERMISSION_DENIED); manual reclaim required"
+        )
+    );
+    chmod(0o700);
+
+    assert!(dir.join("c1").exists());
+    let global = store.lock_global_exclusive().expect("global lock");
+    let guard = global.lock_network(&name).expect("lock");
+    assert_eq!(guard.member_intents().expect("intents"), [intent]);
 }

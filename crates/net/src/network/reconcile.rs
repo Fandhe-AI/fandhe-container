@@ -49,6 +49,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 mod pending;
+pub(crate) use pending::reclaim_pending_attach;
 
 use super::delete::{LinkAttachment, LinuxDeleteOps, TableProof, judge_table_info};
 use super::{

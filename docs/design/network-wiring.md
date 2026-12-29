@@ -248,7 +248,7 @@
 | masquerade と `ip_forward` | net に `bitwise` / `meta` の expr と、postrouting の masquerade（出口が bridge 以外）を足す。host の `ip_forward` は net が変更しない方針のまま（NET-10 の診断で案内する） |
 | `eth0` へのリネーム | attach で peer を netns へ移した後、`IFLA_IFNAME` で `eth0` に変える（`LinkSet` に足す） |
 
-D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.intent` のカーネル照合と実体の無い `members-intent/*` の掃除は `crates/net/src/network/reconcile.rs` が行い、`recorded` の Linux ラッパー 4 本の先頭と公開入口 `reconcile_network_recorded` から呼ぶ。判定表と残余は同ファイルのモジュール doc を正とする。表の記述との差は 3 点ある。(1) 巻き戻しに失敗したときは、`FailedCreateClaim` 相当の請求書へ移さず意図記録を残して次の照合が再試行する（`@networks` 経路で請求書を消費する結線が未実装で、移すと別の記録で同じく止まるだけのため）。(2) `RealizedIntent`（FCRIN1）に gateway を必須項目として足した（昇格で `realized` を組み直すため。出荷済みの書き込み側が無いので magic は変えず、旧形式は `DataLoss`）。(3) pin の不存在確認に置き場が要るため、`attach` が仕様の `netns_dir` を `members-intent`（FCMIN1 の任意項目 `netns-dir`）に記録し、掃除は意図記録ごとの置き場で確かめる（接続ごとに置き場が違いうるため、呼び出しごとの単一の置き場は使わない。置き場の無い旧形式は `PinUnknown` で残す）。`delete_network_recorded` の先頭の照合が前回途中で落ちた削除を完了させたときは、それを成功として返す。`members-intent` は、確定記録・attach の請求書・host veth・pin・DNAT の帳尻のいずれかで実体の存在を否定できないものを消さない。手動回収は `docs/setup/network-reclaim-recovery.md`。
+D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.intent` のカーネル照合と実体の無い `members-intent/*` の掃除は `crates/net/src/network/reconcile.rs` が行い、`recorded` の Linux ラッパー 4 本の先頭と公開入口 `reconcile_network_recorded` から呼ぶ。判定表と残余は同ファイルのモジュール doc を正とする。表の記述との差は 3 点ある。(1) 巻き戻しに失敗したときは、`FailedCreateClaim` 相当の請求書へ移さず意図記録を残して次の照合が再試行する（`@networks` 経路で請求書を消費する結線が未実装で、移すと別の記録で同じく止まるだけのため）。(2) `RealizedIntent`（FCRIN1）に gateway を必須項目として足した（昇格で `realized` を組み直すため。出荷済みの書き込み側が無いので magic は変えず、旧形式は `DataLoss`）。(3) pin の不存在確認に置き場が要るため、`attach` が仕様の `netns_dir` を `members-intent`（FCMIN1 の任意項目 `netns-dir`）に記録し、掃除は意図記録ごとの置き場で確かめる（接続ごとに置き場が違いうるため、呼び出しごとの単一の置き場は使わない。置き場の無い旧形式は `PinUnknown` で残す）。`delete_network_recorded` の先頭の照合が前回途中で落ちた削除を完了させたときは、それを成功として返す。`members-intent` は、確定記録・attach の請求書・host veth・pin・DNAT の帳尻のいずれかで実体の存在を否定できないものを消さない。掃除が消さずに残した意図記録のうち、自分のものと証明できた host veth・pin だけが残ったものは、同じコンテナの detach が回収する（D12 の「再送」。#5833）。手動回収は `docs/setup/network-reclaim-recovery.md`。
 
 ### D12 netns への参加方法（rootful bridge）
 
@@ -268,11 +268,14 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   - `claim` が `None` の失敗（launch の上限超過・子が残り得る・終了の失敗）は、プロセスが netns を使っている可能性がある。その場では detach せず、中断回復（`recover_interrupted_start`）の後に起動権を取り直して行う。
 - **供給側の契約（#5822）**: 応答は `crates/plugin/src/network_rpc.rs` の `NetworkAttachedBody::netns`（必須）、core の型は `AttachResponse::netns`（`AttachedNetns`）。`create_netns` の RPC は置かない。
   - RPC の attach は core の `NetworkPlugin::attach` に写さない。トレイトの契約（netns が未作成なら `NOT_FOUND`）は変えず、受け口（#4724。`crates/plugin-net/src/recorded.rs` の `RpcNetwork`）は net の `attach_container_recorded`（意図の記録・netns の作成・接続・確定の記録を 1 つのロックの下で行う）を直接呼ぶ。netns の置き場は `<状態ルート>/@netns`（`netns_dir`）で、shared なマウントの上にあると net が断る（private にするのは起動側。#5832）。
-  - **理由**: `create_netns` を別の RPC にするか、受け口の中でトレイトの `create_netns` と `attach` を続けて呼ぶと、間で plugin が落ちたときにメンバーの意図記録の無い pin が残り、次の操作の照合（D11）で拾えない。1 操作にして得られるのは、残った pin の追跡とアドレスの保持まで。pin や veth が残った意図記録は自動では消えない（下の再送）。
+  - **理由**: `create_netns` を別の RPC にするか、受け口の中でトレイトの `create_netns` と `attach` を続けて呼ぶと、間で plugin が落ちたときにメンバーの意図記録の無い pin が残り、次の操作の照合（D11）で拾えない。1 操作にして得られるのは、残った pin の追跡とアドレスの保持まで。pin や veth が残った意図記録は、照合では消えず、detach が回収する（下の再送）。
   - 再送: attach は冪等ではない。同じコンテナの確定記録か意図記録がある間は `ALREADY_EXISTS`（DNS 名の衝突でも同じコードになり、やり直しでは解けない）。応答を受け取れなかったときや失敗したときの戻し方は、残った記録で決まる。
     - 確定記録（`members`）がある（`DnsNotLoaded` で失敗したときを含む）: `detach` してから attach をやり直す
     - 意図記録（`members-intent`）だけで実体が無い: 照合（D11）が消した後に attach をやり直す
-    - 意図記録だけで pin・veth が残る、または有無を判定できない: `detach` は `NOT_FOUND`、attach は `ALREADY_EXISTS` のままになる。手動回収（[network-reclaim-recovery.md](../setup/network-reclaim-recovery.md)）の後にやり直す
+    - 意図記録だけで pin・veth が残る、または有無を判定できない: `detach` してから attach をやり直す。detach は、意図記録の所有トークンで自分のものと証明できた veth と pin だけを消す（`crates/net/src/network/reconcile/pending.rs`・#5833）
+      - 1 つでも証明できなければ何も消さず、`FAILED_PRECONDITION`（`manual reclaim required`）を返す。手動回収（[network-reclaim-recovery.md](../setup/network-reclaim-recovery.md)）の後にやり直す
+      - 証明した後の削除に失敗したら `INTERNAL`。意図記録は残り、もう一度 `detach` すれば続きから片付く
+      - どの記録も無ければ、`detach` は `NOT_FOUND`。意図記録の置き場 `members-intent` を開けないときは有無が分からないので、何も消さず `FAILED_PRECONDITION`
   - コンテナ ID: netns 名は ID と同じにする。netns 名にできない ID（`.`・`_` を含む等）は、受け口が何も作る前に `INVALID_ARGUMENT` で断る（接続した後に応答を組めなくなるのを防ぐ）。
   - 信頼境界（SEC-1）: DTO は絶対パス・NUL なし・4096 バイト以下まで、`AttachedNetns::new` は `.`・`..` の拒否まで、`NetnsJoinTarget::new` は置き場の直下までを確かめる。nsfs・(dev, ino)・所有者は start が開いた fd で確かめる。これらは応答の値どうしの整合しか見ないので、応答の network・container・netns 名・パスの末尾が要求したコンテナのものかは、supervisor の `net_plugin_rpc` が参加の前に照合する。
   - `PROTOCOL_VERSION` は 2 のまま。未知の欄と欄の省略を拒否するため、新旧の食い違いは復号の失敗になる。
@@ -291,7 +294,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
     | `INVALID_ARGUMENT`・`NOT_FOUND`・`FAILED_PRECONDITION`・`PERMISSION_DENIED`・`UNIMPLEMENTED` | この attach の分を何も残さない失敗（作る前の拒否か、巻き戻しの済んだもの。以前の残りが理由のことはある）。そのまま返す |
 
   - 前提: 失敗の後の detach は、同じコンテナ ID の接続を誰のものか区別せずに外す。安全なのは、呼び出し側が起動権（`claim_start`）を握り、そのコンテナが動いていない間だけ。start への結線はこの順序を守る。
-  - 残り: detach の `NOT_FOUND` は確定記録が無いことだけを示す。意図記録と pin・veth が残ったときは、次の attach が `ALREADY_EXISTS` で断られ、上の手動回収になる。そのため、期限切れや、`INTERNAL` の後のやり直しの `ALREADY_EXISTS` で返ったときも、残りがありうる。
+  - 残り: detach の `NOT_FOUND` は、確定記録も意図記録も無いことを示す。意図記録の pin・veth を自分のものと証明できないときと、意図記録の置き場 `members-intent` を開けず有無が分からないときは `FAILED_PRECONDITION` になり、`MayRemainAttached` で返る（上の手動回収）。
   - 監査（SEC-4）: 照合の不一致と壊れた応答は、参加の前に拒否し、peer 認証の拒否と同じ中継（`PeerAuditTarget`）で `@audit.log` へ 1 件ずつ記録する。層は `plugin_peer`、理由は `plugin_peer_response_violation`。載せるのは socket の置き場と要求したコンテナ ID だけで（create_network はコンテナ ID なし）、plugin が返した値は載せない。切断・期限切れ・plugin が返したエラーは応答の拒否ではないので記録しない。記録の失敗は結果を変えず、`plugin_peer_audit` の失敗として数える。
   - 未実装（REPAIR-3）: 割り当てられたアドレスとゲートウェイが subnet に合うかは見ない。start への結線（#3074）で決める。
 

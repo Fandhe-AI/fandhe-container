@@ -240,7 +240,7 @@ impl NetPluginClient {
     ///   前提が無いと動いているコンテナの接続を外す
     /// - 結果が分からない失敗: 1 回切り離し、やり直さずに返す
     /// - `ALREADY_EXISTS`・`INTERNAL`: 切り離してから 1 回だけやり直す
-    /// - 切り離しも失敗: [`NetPluginRpcError::MayRemainAttached`]。ほかの失敗でも、確定の記録が無い残りはありうる（D12）
+    /// - 切り離しも失敗（途中で落ちた接続の残りを証明できないときを含む）: [`NetPluginRpcError::MayRemainAttached`]
     pub fn attach(
         &self,
         network: &NetworkName,
@@ -264,7 +264,7 @@ impl NetPluginClient {
                 AfterAttachFailure::Detach => false,
                 AfterAttachFailure::DetachAndRetry => true,
             };
-            // `NOT_FOUND` は確定の記録が無いことだけを示す。意図の記録と pin が残るときは次の接続が断られる（#5833）。
+            // `NOT_FOUND` は確定の記録も意図の記録も無いことを示す。残りを回収できなければほかの失敗になる。
             match self.detach(network, container) {
                 Ok(()) | Err(E::Rejected(ErrorCode::NotFound)) if retry => retried = true,
                 Ok(()) | Err(E::Rejected(ErrorCode::NotFound)) => return Err(error),
@@ -357,7 +357,7 @@ enum AfterAttachFailure {
 fn after_attach_failure(error: NetPluginRpcError, retried: bool) -> AfterAttachFailure {
     use {AfterAttachFailure as A, ErrorCode as C, NetPluginRpcError as E};
     match error {
-        // 切り離しで外せない衝突（別のネットワークへの接続・DNS 名・意図の記録の残り）。もう一度切り離しても変わらない。
+        // 切り離しで外せない衝突（別のネットワークへの接続・DNS 名）。もう一度切り離しても変わらない。
         E::Rejected(C::AlreadyExists) if retried => A::Return,
         E::Rejected(C::AlreadyExists | C::Internal) if !retried => A::DetachAndRetry,
         // この接続の分を何も残さない失敗のコード（作る前の拒否か、巻き戻しの済んだもの）。

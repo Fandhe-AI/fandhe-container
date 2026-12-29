@@ -113,7 +113,7 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・ハンドルを確か�
 
 ## 未完了の操作の記録（`realized.intent`）と接続の意図記録（`members-intent`）（#3346）
 
-状態ストア（`<状態ルート>/@networks/<名前>/`）の `realized.intent` は作成・削除のカーネル操作の途中で、`members-intent/<id>` は attach の途中で落ちたことを示す記録である。残っている間、`create` / `attach` / `detach` / `delete` は `network has an unreconciled operation`（`FailedPrecondition`）、`delete` は `network still has members` で拒否される。次の記録つきの操作の先頭、または `reconcile_network_recorded` が、所有トークンでカーネルを照合して自動で処理する。
+状態ストア（`<状態ルート>/@networks/<名前>/`）の `realized.intent` は作成・削除のカーネル操作の途中で、`members-intent/<id>` は attach の途中で落ちたことを示す記録である。`realized.intent` が残っている間、`create` / `attach` / `detach` / `delete` は `network has an unreconciled operation`（`FailedPrecondition`）で拒否される。`members-intent/<id>` が残っている間は、同じコンテナの `attach` が `member already exists`、`delete` が `network still has members` で拒否される。次の記録つきの操作の先頭、または `reconcile_network_recorded` が、所有トークンでカーネルを照合して自動で処理する。
 
 自動で処理されるもの:
 
@@ -126,7 +126,9 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・ハンドルを確か�
 | 確定記録（`members/<id>`）と同一の `members-intent` | 意図記録だけ消す |
 | 実体の無い `members-intent`（attach の請求書・host veth・pin が無く、DNAT が公開の記録で説明でき、そのアドレス宛ての DNAT が残っていない） | 消す（アドレスは次の操作で再び払い出せる） |
 
-自動で処理されないもの（意図記録を残す。見分け方は `ReconcileReport` の `Unresolved` / `IntentKeep` と、上のエラー）:
+照合が残した `members-intent` のうち、自分の host veth・pin だけが残ったものは、同じコンテナの detach（`detach_member_recorded`。plugin の `Detach`）が回収する（#5833）。supervisor の接続は、`ALREADY_EXISTS` のときに detach してから 1 回やり直すので、手動の操作は要らない。
+
+照合で処理されないもの（意図記録を残す。見分け方は `ReconcileReport` の `Unresolved` / `IntentKeep` と、上のエラー）:
 
 | 状況 | 理由 |
 | ---- | ---- |
@@ -134,8 +136,24 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・ハンドルを確か�
 | 巻き戻しの取り残し（`RollbackIncomplete`） | 次の照合が再試行する。繰り返すときは原因（権限・カーネルのエラー）を確認する |
 | 旧形式（gateway の無い）の `realized.intent` | 復号が `DataLoss` で失敗する。下の手順で手動回収する |
 | attach の請求書（`pending-reclaim/attach/<endpoint>`）が残る `members-intent`（`AttachClaim`） | quarantine または取り残しの追跡中。先に請求書の回収（上の「attach の取り残し」）を行う |
-| host veth が残る（`VethPresent`）・判定不能（`VethUnproven`）、pin が残る（`PinPresent`）・判定不能（`PinUnknown`、置き場が与えられない場合を含む） | 実体が生きている可能性がある |
+| host veth が残る（`VethPresent`）・判定不能（`VethUnproven`）、pin が残る（`PinPresent`）・判定不能（`PinUnknown`、置き場が与えられない場合を含む） | 照合では消さない。detach が所有を証明できれば消す。できなければ下の表 |
 | DNAT の受け口が公開の記録で説明できない、または候補のアドレス宛ての DNAT が残っている・転送先を読めない（`DnatUnaccounted`） | 残った DNAT がそのアドレスへ転送し続けうるため、再割り当てしない |
+
+detach も回収できないもの（`FAILED_PRECONDITION`。何も消さず、意図記録も残す）は、下の手順 B で手動回収する:
+
+| 拒否の文言（`message`） | 意味 |
+| ---- | ---- |
+| `unfinished attach left resources: port rules ...` | そのアドレス宛ての DNAT が残る、またはルールを読めない |
+| `unfinished attach left resources: netns pin ownership not proven ...` | pin の所有記録に接続のトークンが無い（旧いバイナリの pin）・一致しない（ほかのネットワークの接続の pin を含む）、所有記録を書き終える前に落ちた（`ns=-`）、置き場が差し替わった |
+| `unfinished attach left resources: host veth ...` | veth の別名が接続のトークンと一致しない（別名を付ける前に落ちたものを含む）、別の bridge につながっている、照会に失敗した |
+| `unfinished attach left resources: record ...` | 意図記録に置き場の識別子が無い、別のネットワークのトークンを持つ |
+| `unfinished attach record cannot be read ...` | 意図記録（同じネットワークのほかのメンバーのものを含む）が壊れているか、記録や置き場 `members-intent` を開けない。`(DATA_LOSS)` なら手順 B の「記録が壊れている場合」で片付ける。ほかは手順 B の「記録や置き場を開けない場合」で直す。壊れた記録がある間、同じネットワークの attach と delete も `DATA_LOSS` で失敗する |
+| `unfinished attach used another netns directory ...` | 接続したときと `netns_dir` の設定が違う。同じ設定で detach し直す。意図記録に `netns-dir` が無い旧形式も同じ文言で、これは手順 B |
+| `unfinished attach shares its endpoint with another member ...` | ほかのメンバーの記録が同じ endpoint を持つ |
+
+supervisor 経由の接続では、この文言は届かず `network attach failed and the container may still be attached; detach it before retrying` になる。`members-intent/<id>` が残っているかで見分け、文言は plugin の `Detach` を直接呼んで確かめる。
+
+文言の途中に `(CODE)` があれば、証明できなかった原因の分類である。`PERMISSION_DENIED`・`TIMEOUT` なら、原因を除いて detach をやり直せばよい。
 
 手動回収の手順は、壊れているものによって 2 つに分ける。他の確定メンバーが稼働中のネットワークでは、ネットワーク全体の手順を使わない（テーブルと bridge の削除で、他メンバーの DNAT・masquerade・接続も失われる）。
 
@@ -148,14 +166,29 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・ハンドルを確か�
 3. 別名がトークンと一致する資源だけを消す: `nft delete table ip fandhe_net_<名前>`、bridge は `ip link delete <bridge名>`。別名が空・他のトークンの link は触らない
 4. 資源を片付けたら、`realized.intent`（delete の途中なら `realized` も）を手で消し、plugin を再起動してメモリ上の登録を捨てる
 
-### B. メンバー単体の回復（`members-intent/<id>` だけが残った場合）
+### B. メンバー単体の回復（`members-intent/<id>` だけが残り、detach も断る場合）
 
 ネットワーク（bridge・テーブル・他のメンバー）は削除しない。対象 endpoint の資源だけを回収する。
 
-1. `members-intent/<id>` の `endpoint`・`address`・`token` を読む
-2. 対象 endpoint の host 側 veth（`ip -o link show master <bridge名>` で別名が `/ep/<endpoint>/g/` を含むもの）と netns の pin（`<netns置き場>/<endpoint>`）だけを確認し、あれば消す。別名が一致しない veth・他の endpoint の資源は触らない
+1. `members/<id>` があれば中止し、通常の detach を使う（接続が稼働中のことがあり、意図記録と同じトークンを持つので下の照合を通る）。無ければ `members-intent/<id>` の `endpoint`・`address`・`token`・`netns-dir` を読む
+2. 対象 endpoint の host 側 veth（`ip -o link show` で探す。bridge につながる前に落ちていれば master は無い）と netns の pin（`<netns置き場>/<endpoint>`。置き場は意図記録の `netns-dir`）を、次の条件で消す。どの場合も、先に `lsns -t net` でその netns の利用者がいないことを確かめ、いれば消さない。pin は `umount` してから、空になったファイルと `.owned/<endpoint>` を消す。pin の置き場は全ネットワークで共通なので、pin があるだけでは消さない
+   - veth: 別名の全体が、意図記録の `token` と一致する
+   - pin: `<netns置き場>/.owned/<endpoint>` の `token=` が、意図記録の `token` と一致する
+   - 別名や `token=` があって一致しないもの: ほかの接続の持ち物なので消さない（veth の名前は endpoint だけから決まり、状態ルートが違っても同じ名前になる）。資源には触れず、手順 3 と 4 で意図記録だけを片付ける
+   - 別名や `token=` が無いもの: 持ち主が分からない。このホストのすべての状態ルートで、`@networks/*/` の `members/*`・`members-intent/*`・`pending-reclaim/attach/*` と `.cri/net/pending-reclaim/attach/` に同じ endpoint の記録がほかに無く、`lsns -t net` と `findmnt` でその netns の利用者がいないと確かめたときだけ消す。確かめられなければ消さず、意図記録も残す。別名を付ける前に落ちた veth は master も無い（名前は `fcvh` + 11 桁の 16 進）
 3. `nft list table ip fandhe_net_<名前>` で `dnat to <意図記録のアドレス>` のルールが残っていないことを確かめる。残っていれば、そのルールだけを `nft -a` で出るハンドルを指定して `nft delete rule ip fandhe_net_<名前> <chain> handle <N>` で消す（確定メンバーの DNAT・masquerade・テーブルは消さない。宛先が意図記録のアドレスのものに限る）。判別できなければ消さず、意図記録も残す
 4. 上の確認がすべて済み、`pending-reclaim/attach/<endpoint>` が無いときだけ `members-intent/<id>` を手で消し、plugin を再起動してメモリ上の登録を捨てる
+
+記録が壊れている場合（`DATA_LOSS`）:
+
+- 壊れた意図記録のコンテナに `members/<id>` があれば、接続は確定している。detach せず、壊れた `members-intent/<id>` のファイルだけを消す（detach すると稼働中の接続が切れる）
+- `members/<id>` が無ければ、`token` や `address` を読めない限り所有を照合できない。その endpoint（plugin 経由の接続ではファイル名 `<id>` と同じ）の veth も pin も請求書（`pending-reclaim/attach/<endpoint>`）も無く、`nft list table ip fandhe_net_<名前>` の DNAT がすべて確定メンバーのアドレス宛てだと確かめたときだけ、`members-intent/<id>` を消す。確かめられなければ残す
+
+記録や置き場 `members-intent` を開けない場合（`DATA_LOSS` 以外）:
+
+- `RESOURCE_EXHAUSTED`（fd やメモリの不足）なら、原因を除いて detach をやり直す
+- `ls -ld <状態ルート>/@networks/<名前>/members-intent` で、本物のディレクトリ（symlink でない）で、所有者が plugin の実行ユーザー、権限が `0700` かを見る。中の記録は通常ファイルで `0600`。所有者か権限だけが違うなら、誰が変えたかを確かめてから戻し、detach をやり直す
+- symlink やほかの種別に変わっていれば、差し替えられている。中の記録を信用せず、元の置き場を戻せるまで何も消さない
 
 root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・veth・テーブルを巻き込まないよう、名前・別名・ifindex を確認してから実行する。
 
@@ -174,7 +207,7 @@ root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・vet
 
 - メンバー記録が残っている場合は、`detach_member_recorded`（記録だけから行う入口）を同じメンバー ID で呼ぶ。排他ロック・世代の一致・回収待ちの請求書が無いことが前提で、`netns_dir` は接続時と同じ固定設定を渡す。失敗しても記録は残り、再実行で収束する。`pending-reclaim/attach` に同じ endpoint の請求書があるときは先に `reclaim_failed_attach` で回収する。公開に解除の印が残るときは先に `unpublish_port_recorded` を呼ぶ
 - ホストの再起動をまたいで世代が違う場合（`realized` の boot ID が現在と違う）は、`detach_member_recorded_after_reboot` を呼ぶ（次の「再起動をまたいだ記録の回収」）。同じ boot で network namespace だけ違う場合、カーネルに同名の資源が残る場合、置き場に pin が残る場合は、入口が断るので手動回収のままにする
-- 記録が無い（`member not found`）場合は、記録から回収できない。「記録の無いコンテナの手動回収」の手順で回収する
+- 確定記録が無く `members-intent/<id>` だけがある場合も、`detach_member_recorded` が回収する（上の「未完了の操作の記録」）。どちらの記録も無い（`member not found`）場合は、記録から回収できない。「記録の無いコンテナの手動回収」の手順で回収する
 - 旧形式の記録（`pin` 項目が無い）は pin が残っていると `Unknown` の取り残しで断られる。手動回収の後に、同じ入口を再実行すると記録が消える
 
 ## 再起動をまたいだ記録の回収（NET-1・NET-3・SEC-1・REPAIR-4・#3412）

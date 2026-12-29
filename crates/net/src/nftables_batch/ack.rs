@@ -11,9 +11,9 @@
 //! - バッチは all-or-nothing。本体にエラーがあっても処理は止まらず、全エラーを積んだうえでバッチ全体を
 //!   abort し、ACK / エラー列を送信順に配送する。よって他の本体の errno 0 の ACK は「適用済み」を意味せず、
 //!   1 件でも失敗があれば [`NftBatchOutcome::Aborted`]（何も適用されていない）になる
-//! - 権限不足（`CAP_NET_ADMIN` なし）の `-EPERM` や `-ENOMEM`・commit の失敗はバッチ先頭（BEGIN）の seq に
-//!   対して返る。BEGIN / END の非 0 errno は [`NftBatchPosition::Begin`] / [`NftBatchPosition::End`] として
-//!   記録し、バッチ全体の失敗なので本体の判定が揃っていなくても「判定済み」（[`Progress::Decided`]）にする。
+//! - commit の失敗は最初の本体の seq に返り、同じ seq の errno 0 と重なるため `Unknown` になる（安全側）
+//! - 権限不足（`CAP_NET_ADMIN` なし）の `-EPERM` や `-ENOMEM` はバッチ先頭（BEGIN）の seq に対して返る。
+//!   BEGIN / END の非 0 errno は [`NftBatchPosition::Begin`] / [`NftBatchPosition::End`] として記録し、バッチ全体の失敗なので本体の判定が揃っていなくても「判定済み」（[`Progress::Decided`]）にする。
 //!   ただし即座には確定せず、同期点まで読んで後続や別データグラムの失敗も `failures()` に集める（NET-11）
 //! - BEGIN / END への errno 0 の ACK は許容して無視する（カーネル版数で返る場合がある）
 //! - 判定済みの条件は「本体の全 seq に判定が揃う」または「BEGIN / END が失敗した」。END は `NLM_F_ACK` を
@@ -48,8 +48,11 @@
 //!   欠ける、(2) 受信キューのあふれは要求元に `ENOBUFS`（`socket` が `ResourceExhausted`・`Unknown` にする）、
 //!   (3) バッチの失敗（本体のエラー・commit の失敗）は abort で echo が出ない（`-EAGAIN` の replay では最後の
 //!   1 回分だけ届く）。(1) が黙って起きるため、「同期点までに要求した echo が揃わなければ `Unknown`」が必須の守り
-//! - BEGIN には `NLM_F_ECHO` を付けない前提: commit 後の NEWGEN 通知は BEGIN の `NLM_F_ECHO` を見るため、付けると
-//!   BEGIN の seq に NEWGEN が届き `DataLoss` になる
+//! - commit の NEWGEN: commit 後の世代の通知（`nf_tables_gen_notify`）は、`nfnetlink_rcv_skb_batch` が BEGIN を
+//!   読み進めた後の skb の先頭、つまり最初の本体の seq と `NLM_F_ECHO` を見る。最初の本体が echo を要求していれば、
+//!   その seq で NEWGEN が 1 通、echo の後・ACK の前に届く。受けるのはこの 1 通だけで、それ以外の本体・BEGIN / END・
+//!   echo を要求していない場合・2 通目・version / family の不一致は `DataLoss`。通知用 skb の確保失敗で欠けうるため、
+//!   届かなくても成功の判定は変えない
 //!
 //! ## 検証の規則
 //!
@@ -61,7 +64,7 @@
 //! 欠落 / 重複 / 8 バイト以外 / 0（`NftRuleHandle::from_rule_attrs`）・nfgenmsg の version が `NFNETLINK_V0` 以外
 //! （解釈の前提が崩れた応答）。比べるのは version・family の各 1 バイトと 2 つの名前だけで、`res_id`・flags・
 //! 他の属性は見ない。エラーメッセージに名前や受信バイト列は載せない。echo を要求した本体のハンドルが同期点まで
-//! に揃わない場合と、失敗を集めたのに echo を受けていた（矛盾する応答）場合も `Unknown`（コミット済みかもしれ
+//! に揃わない場合と、失敗を集めたのに echo や commit の NEWGEN を受けていた（矛盾する応答）場合も `Unknown`（コミット済みかもしれ
 //! ないがハンドルが不明。上位は quarantine に倒す）。
 //!
 //! # カーネル版との照合（REPAIR-3）
@@ -281,6 +284,8 @@ pub(crate) struct NftBatchAckCollector {
     /// 本体ごとの echo 要求（`NftBatchBytes::body_echo`）と、受理した echo のルールハンドル。
     echo_expected: Vec<Option<RuleEchoExpect>>,
     rule_handles: Vec<Option<NftRuleHandle>>,
+    /// commit の NEWGEN（最初の本体の seq に届く）を受けたか。
+    commit_gen_seen: bool,
     failures: Vec<NftMessageFailure>,
     /// BEGIN / END の非 0 errno を受けたか（本体の判定を待たずに判定済みにする）。
     marker_failed: bool,
@@ -309,6 +314,7 @@ impl NftBatchAckCollector {
                 .collect(),
             rule_handles: vec![None; body_seqs.len()],
             body_seqs,
+            commit_gen_seen: false,
             failures: Vec::new(),
             marker_failed: false,
             barrier_seq: None,
@@ -377,6 +383,10 @@ impl NftBatchAckCollector {
             }
             if h.msg_type() == NEWRULE_TYPE {
                 self.feed_rule_echo(position, h.seq(), &msg)?;
+                continue;
+            }
+            if h.msg_type() == NEWGEN_TYPE {
+                self.feed_commit_gen(position, h.seq(), msg.payload())?;
                 continue;
             }
             if h.msg_type() != NLMSG_ERROR {
@@ -448,8 +458,13 @@ impl NftBatchAckCollector {
             )));
         };
         if !self.failures.is_empty() {
-            // 失敗を集めたバッチはカーネルが abort しており echo は出ないはず。受けていたら矛盾する応答で、
-            // 適用状態を断定できない。
+            // 失敗を集めたバッチはカーネルが abort しており echo も commit の NEWGEN も出ないはず。
+            // 受けていたら矛盾する応答で、適用状態を断定できない。
+            if self.commit_gen_seen {
+                return Err(self.unknown(data_loss(
+                    "commit generation reply received for a batch the kernel rejected",
+                )));
+            }
             if self.rule_handles.iter().any(Option::is_some) {
                 return Err(self.unknown(data_loss(
                     "rule echo received for a batch the kernel rejected",
@@ -541,6 +556,40 @@ impl NftBatchAckCollector {
         Ok(())
     }
 
+    /// commit の NEWGEN 1 通を受ける。受ける条件はモジュール doc「commit の NEWGEN」。
+    fn feed_commit_gen(
+        &mut self,
+        position: NftBatchPosition,
+        seq: u32,
+        payload: &[u8],
+    ) -> Result<(), NftBatchError> {
+        let expected = position == NftBatchPosition::Body { index: 0 }
+            && matches!(self.echo_expected.first(), Some(Some(_)));
+        if !expected || self.commit_gen_seen {
+            return Err(self.unknown(data_loss(format!(
+                "unexpected or duplicate commit generation reply for batch seq {seq}"
+            ))));
+        }
+        self.check_gen_header("commit", seq, payload)?;
+        self.commit_gen_seen = true;
+        Ok(())
+    }
+
+    /// NEWGEN の nfgenmsg を echo と同じ粒度で照合する（version 0・family 0。res_id・属性は見ない）。
+    fn check_gen_header(&self, what: &str, seq: u32, payload: &[u8]) -> Result<(), NftBatchError> {
+        let nfg = NfGenMsg::decode(payload).map_err(|e| self.unknown(e))?;
+        let field = if nfg.version() != NFNETLINK_V0 {
+            "nfnetlink version"
+        } else if nfg.family() != NFPROTO_UNSPEC {
+            "family"
+        } else {
+            return Ok(());
+        };
+        Err(self.unknown(data_loss(format!(
+            "{what} generation reply for seq {seq} has unexpected {field}"
+        ))))
+    }
+
     /// 同期点の seq を持つ 1 メッセージを判定する（応答は NEWGEN → errno 0 の ACK の順）。
     ///
     /// NEWGEN は nfgenmsg の version が `NFNETLINK_V0`・family が `NFPROTO_UNSPEC` であることを照合し、
@@ -563,18 +612,7 @@ impl NftBatchAckCollector {
                         "duplicate or late generation reply for sync seq {seq}"
                     ))));
                 }
-                // nfgenmsg は echo と同じ粒度で照合する（version 0・family 0。res_id・属性は見ない）。
-                let nfg = NfGenMsg::decode(payload).map_err(|e| self.unknown(e))?;
-                if nfg.version() != NFNETLINK_V0 {
-                    return Err(self.unknown(data_loss(format!(
-                        "sync generation reply for seq {seq} has unexpected nfnetlink version"
-                    ))));
-                }
-                if nfg.family() != NFPROTO_UNSPEC {
-                    return Err(self.unknown(data_loss(format!(
-                        "sync generation reply for seq {seq} has unexpected family"
-                    ))));
-                }
+                self.check_gen_header("sync", seq, payload)?;
                 self.barrier_gen_seen = true;
                 Ok(())
             }
@@ -1256,6 +1294,81 @@ mod tests {
             assert_eq!(ack.rule_handle(0), handle(2));
             assert_eq!(ack.rule_handle(1), None);
             assert_eq!(ack.rule_handle(2), None);
+        }
+    }
+
+    /// NET-3・#6050: 最初の本体が echo を要求すると、commit の NEWGEN が最初の本体の seq で echo と ACK の間に届く。
+    #[test]
+    fn net3_commit_newgen_on_first_echo_body_is_accepted() {
+        let mut c = NftBatchAckCollector::new(&echo_batch([true, true]));
+        let dgrams = [
+            rule_echo(101, 2),
+            rule_echo(102, 3),
+            newgen(101),
+            ok(101),
+            ok(102),
+        ];
+        assert_eq!(c.feed(&cat(&dgrams)).expect("feed"), Progress::Decided);
+        reach_barrier(&mut c, 104, 0);
+        let ack = c.conclude().expect("ack");
+        assert_eq!(
+            (ack.rule_handle(0), ack.rule_handle(1)),
+            (handle(2), handle(3))
+        );
+    }
+
+    /// NET-3・SEC-1・#6050: commit の NEWGEN は 1 通だけ、echo を要求した最初の本体の seq でだけ受ける。
+    #[test]
+    fn net3_sec1_other_commit_newgen_is_data_loss() {
+        let unexpected =
+            |seq| format!("unexpected or duplicate commit generation reply for batch seq {seq}");
+        let cases = [
+            (
+                [true, true],
+                cat(&[newgen(101), newgen(101)]),
+                unexpected(101),
+            ),
+            ([true, true], newgen(102), unexpected(102)),
+            ([false, true], newgen(101), unexpected(101)),
+            ([true, true], newgen(100), unexpected(100)),
+            ([true, true], newgen(103), unexpected(103)),
+            (
+                [true, true],
+                newgen_with(101, &[0, 1, 0, 0]),
+                "commit generation reply for seq 101 has unexpected nfnetlink version".into(),
+            ),
+            (
+                [true, true],
+                newgen_with(101, &[2, 0, 0, 0]),
+                "commit generation reply for seq 101 has unexpected family".into(),
+            ),
+        ];
+        for (echo, dgrams, want) in cases {
+            let mut c = NftBatchAckCollector::new(&echo_batch(echo));
+            let e = c.feed(&dgrams).expect_err(&want);
+            assert_eq!(e.code(), NetErrorCode::DataLoss);
+            assert_eq!(e.outcome(), NftBatchOutcome::Unknown);
+            assert_eq!(e.message(), want);
+        }
+    }
+
+    /// NET-3・SEC-1・#6050: commit の NEWGEN は echo の代わりにならず、失敗したバッチで届けば Aborted と断定しない。
+    #[test]
+    fn net3_sec1_commit_newgen_does_not_decide_the_batch() {
+        for (errno, want) in [
+            (0, "1 requested rule echo(es) missing at the sync reply"),
+            (
+                17,
+                "commit generation reply received for a batch the kernel rejected",
+            ),
+        ] {
+            let mut c = NftBatchAckCollector::new(&echo_batch([true, false]));
+            c.feed(&cat(&[newgen(101), err_dgram(101, errno, 101), ok(102)]))
+                .expect("feed");
+            reach_barrier(&mut c, 104, 0);
+            let e = c.conclude().expect_err(want);
+            assert_eq!(e.outcome(), NftBatchOutcome::Unknown);
+            assert_eq!(e.message(), want);
         }
     }
 

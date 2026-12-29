@@ -35,6 +35,8 @@
 //! - 子属性列はエンコード後の合計サイズ（[`MAX_EXPR_ATTRS_ENCODED_LEN`]）を構築時に検証し、超過は `InvalidArgument`
 //!   （[`NftExprAttr::nested`]・[`NftExpr::new`]）
 //! - デコードは kernel 応答も untrusted として扱い、重複・欠落・未知属性・想定外フラグを `DataLoss` で拒否する（fail-closed）
+//! - kernel は入れ子の属性に `NLA_F_NESTED` を付けずに返す（`nla_nest_start_noflag`。v5.15・v6.8・v6.17 で確認）。
+//!   expr 列・expr・`nft_data`（`carries_nft_data`）は印が無くても入れ子として読み、子の列でなければ `DataLoss` にする
 //! - 1 ルールの `NFTA_RULE_EXPRESSIONS` 全体は rtattr の u16 長（65535 バイト）に収まる必要があり、超過は `InvalidArgument`
 //!   （ビルダーは巻き戻され半端な属性を残さない）
 //!
@@ -261,19 +263,19 @@ impl NftExprAttr {
         }
     }
 
-    /// `depth_left` は残りに許すネスト段数。
-    fn decode(attr: Attr<'_>, depth_left: usize) -> Result<Self, NetError> {
+    /// `depth_left` は残りに許すネスト段数。`nested` は、印が無くても入れ子として読む種別か。
+    fn decode(attr: Attr<'_>, depth_left: usize, nested: bool) -> Result<Self, NetError> {
         if attr.is_net_byteorder() {
             return Err(data_loss("unexpected NLA_F_NET_BYTEORDER in expr data"));
         }
         let attr_type = attr.attr_type();
-        if attr.is_nested() {
+        if nested || attr.is_nested() {
             let left = depth_left
                 .checked_sub(1)
                 .ok_or_else(|| data_loss("expr data nesting too deep"))?;
             let mut children = Vec::new();
             for child in attr.nested() {
-                children.push(Self::decode(child?, left)?);
+                children.push(Self::decode(child?, left, false)?);
             }
             Ok(Self {
                 attr_type,
@@ -286,6 +288,17 @@ impl NftExprAttr {
             })
         }
     }
+}
+
+/// `struct nft_data` を運ぶ入れ子の属性か（kernel の `nft_data_dump` が書く属性のうち、型付き expr が読むもの）。
+/// ほかの属性は印どおりに読む。型付き expr が読むのはスカラーだけで、入れ子なら拒否する。
+fn carries_nft_data(expr: &NftExprName, attr_type: u16) -> bool {
+    matches!(
+        (expr.as_str(), attr_type),
+        ("cmp", NFTA_CMP_DATA)
+            | ("immediate", NFTA_IMMEDIATE_DATA)
+            | ("bitwise", NFTA_BITWISE_MASK | NFTA_BITWISE_XOR)
+    )
 }
 
 /// 1 つの expr（名前と固有データ）。
@@ -326,13 +339,13 @@ impl NftExpr {
         })
     }
 
-    /// `NFTA_LIST_ELEM` 1 件を復号する。違反は `DataLoss`。
+    /// `NFTA_LIST_ELEM` 1 件を復号する（`NLA_F_NESTED` の有無は問わない）。違反は `DataLoss`。
     pub fn decode(attr: Attr<'_>) -> Result<Self, NetError> {
-        if attr.attr_type() != NFTA_LIST_ELEM || !attr.is_nested() || attr.is_net_byteorder() {
-            return Err(data_loss("expected nested NFTA_LIST_ELEM"));
+        if attr.attr_type() != NFTA_LIST_ELEM || attr.is_net_byteorder() {
+            return Err(data_loss("expected NFTA_LIST_ELEM"));
         }
         let mut name: Option<NftExprName> = None;
-        let mut data: Option<Vec<NftExprAttr>> = None;
+        let mut data: Option<Attr<'_>> = None;
         for child in attr.nested() {
             let child = child?;
             if child.is_net_byteorder() {
@@ -353,23 +366,22 @@ impl NftExpr {
                     name = Some(NftExprName::new(s).map_err(|_| data_loss("invalid expr name"))?);
                 }
                 NFTA_EXPR_DATA => {
-                    if data.is_some() || !child.is_nested() {
-                        return Err(data_loss("duplicate or non-nested NFTA_EXPR_DATA"));
+                    if data.replace(child).is_some() {
+                        return Err(data_loss("duplicate NFTA_EXPR_DATA"));
                     }
-                    let mut attrs = Vec::new();
-                    for a in child.nested() {
-                        attrs.push(NftExprAttr::decode(a?, MAX_EXPR_NEST_DEPTH)?);
-                    }
-                    data = Some(attrs);
                 }
                 _ => return Err(data_loss("unknown attribute in NFTA_LIST_ELEM")),
             }
         }
         let name = name.ok_or_else(|| data_loss("missing NFTA_EXPR_NAME"))?;
-        Ok(Self {
-            name,
-            data: data.unwrap_or_default(),
-        })
+        // 入れ子の種別は expr 名で決まるため、名前が揃ってから読む。
+        let mut attrs = Vec::new();
+        for a in data.iter().flat_map(Attr::nested) {
+            let a = a?;
+            let nested = carries_nft_data(&name, a.attr_type());
+            attrs.push(NftExprAttr::decode(a, MAX_EXPR_NEST_DEPTH, nested)?);
+        }
+        Ok(Self { name, data: attrs })
     }
 }
 
@@ -416,11 +428,10 @@ impl NftRuleExprs {
         })
     }
 
-    /// `NFTA_RULE_EXPRESSIONS` 属性を復号する。違反は `DataLoss`。
+    /// `NFTA_RULE_EXPRESSIONS` 属性を復号する（`NLA_F_NESTED` の有無は問わない）。違反は `DataLoss`。
     pub fn decode(attr: Attr<'_>) -> Result<Self, NetError> {
-        if attr.attr_type() != NFTA_RULE_EXPRESSIONS || !attr.is_nested() || attr.is_net_byteorder()
-        {
-            return Err(data_loss("expected nested NFTA_RULE_EXPRESSIONS"));
+        if attr.attr_type() != NFTA_RULE_EXPRESSIONS || attr.is_net_byteorder() {
+            return Err(data_loss("expected NFTA_RULE_EXPRESSIONS"));
         }
         let mut exprs = Vec::new();
         for child in attr.nested() {
@@ -711,11 +722,6 @@ mod tests {
             b.put_nested(NFTA_EXPR_DATA, |_| Ok(()))?;
             b.put_nested(NFTA_EXPR_DATA, |_| Ok(()))
         }));
-        // DATA が非ネスト
-        assert_data_loss(elem_of(|b| {
-            b.put_attr(NFTA_EXPR_NAME, b"a\0")?;
-            b.put_attr(NFTA_EXPR_DATA, &[])
-        }));
         // 未知属性
         assert_data_loss(elem_of(|b| {
             b.put_attr(NFTA_EXPR_NAME, b"a\0")?;
@@ -727,7 +733,7 @@ mod tests {
         // NUL 終端なし
         assert_data_loss(elem_of(|b| b.put_attr(NFTA_EXPR_NAME, b"a")));
         assert_data_loss(elem_of(|b| b.put_attr(NFTA_EXPR_NAME, &[0xff, 0])));
-        // LIST_ELEM が非ネスト
+        // LIST_ELEM が空（NAME 欠落）
         assert_data_loss(decode_built(|b| {
             b.put_nested(NFTA_RULE_EXPRESSIONS, |b| b.put_attr(NFTA_LIST_ELEM, &[]))
         }));
@@ -756,6 +762,48 @@ mod tests {
             b.put_nested(NFTA_EXPR_DATA, |b| nest(b, MAX_EXPR_NEST_DEPTH))
         });
         assert_eq!(ok.expect("max depth ok").len(), 1);
+    }
+
+    /// 印の有無を選んで組む 1 属性（ビルダーは入れ子に必ず印を付けるため、手で組む）。
+    fn raw_attr(ty: u16, payload: &[u8]) -> Vec<u8> {
+        let mut v = u16ne(4 + payload.len() as u16).to_vec();
+        v.extend_from_slice(&u16ne(ty));
+        v.extend_from_slice(payload);
+        v.resize(v.len().next_multiple_of(4), 0);
+        v
+    }
+
+    /// NET-3・SEC-1・#6050: 入れ子であるべき属性が子の列として読めなければ、印の有無によらず `DataLoss`。
+    #[test]
+    fn sec1_broken_nested_attrs_are_rejected() {
+        let decode = |bytes: &[u8]| {
+            NftRuleExprs::decode(AttrIter::new(bytes).next().expect("one").expect("attr"))
+        };
+        for flag in [0, NLA_F_NESTED] {
+            let rule_of = |p: &[u8]| raw_attr(NFTA_RULE_EXPRESSIONS | flag, p);
+            let elem = |p: &[u8]| rule_of(&raw_attr(NFTA_LIST_ELEM | flag, p));
+            let data = |p: &[u8]| raw_attr(NFTA_EXPR_DATA | flag, p);
+            // 端数・ヘッダ未満の長さ・残りを超える長さ・生の値（IPv4 アドレス）
+            let broken: [&[u8]; 4] = [&[1, 2], &[3, 0, 1, 0], &[9, 0, 1, 0], &[10, 232, 0, 2]];
+            for bad in broken {
+                assert_data_loss(decode(&rule_of(bad)));
+                assert_data_loss(decode(&elem(bad)));
+                let name = raw_attr(NFTA_EXPR_NAME, b"masq\0");
+                assert_data_loss(decode(&elem(&[name, data(bad)].concat())));
+                for (name, ty) in [
+                    (&b"cmp\0"[..], NFTA_CMP_DATA),
+                    (b"immediate\0", NFTA_IMMEDIATE_DATA),
+                    (b"bitwise\0", NFTA_BITWISE_MASK),
+                    (b"bitwise\0", NFTA_BITWISE_XOR),
+                ] {
+                    let name = raw_attr(NFTA_EXPR_NAME, name);
+                    let data = data(&raw_attr(ty | flag, bad));
+                    assert_data_loss(decode(&elem(&[&name[..], &data].concat())));
+                    // NAME が DATA の後でも入れ子として読む。
+                    assert_data_loss(decode(&elem(&[&data[..], &name].concat())));
+                }
+            }
+        }
     }
 
     /// 切り詰めた入力でも panic せず Ok / Err を返す。
@@ -813,5 +861,40 @@ mod tests {
         assert_eq!(NftMeta::from_expr(&exprs[3]).expect("m"), meta);
         assert_eq!(NftCmp::from_expr(&exprs[4]).expect("c"), not_bridge);
         assert_eq!(NftMasq::from_expr(&exprs[5]).expect("q"), masq);
+    }
+
+    /// NET-1・NET-11・#6050: 実カーネル（Linux 7.2 aarch64）が返す masquerade の `NFTA_RULE_EXPRESSIONS`。
+    /// 入れ子に `NLA_F_NESTED` が無く、masq の `NFTA_EXPR_DATA` は空。印つきに組み直したものと同じ値に読める。
+    #[test]
+    fn net1_kernel_masquerade_without_nested_flags_is_decoded() {
+        let bytes = b"\
+        \x20\x01\x04\0\
+        4\0\x01\0\x0c\0\x01\0payload\0\x24\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\x01\x08\0\x03\0\0\0\0\x0c\x08\0\x04\0\0\0\0\x04\
+        L\0\x01\0\x0c\0\x01\0bitwise\0\x3c\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\x01\x08\0\x03\0\0\0\0\x04\x08\0\x06\0\0\0\0\0\x0c\0\x04\0\x08\0\x01\0\xff\xff\xff\0\x0c\0\x05\0\x08\0\x01\0\0\0\0\0\
+        \x2c\0\x01\0\x08\0\x01\0cmp\0\x20\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\0\x0c\0\x03\0\x08\0\x01\0\x0a\xe8\0\0\
+        \x24\0\x01\0\x09\0\x01\0meta\0\0\0\0\x14\0\x02\0\x08\0\x02\0\0\0\0\x07\x08\0\x01\0\0\0\0\x01\
+        8\0\x01\0\x08\0\x01\0cmp\0\x2c\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\x01\x18\0\x03\0\x14\0\x01\0fcbr8349602a799\0\
+        \x14\0\x01\0\x09\0\x01\0masq\0\0\0\0\x04\0\x02\0";
+        let attr = AttrIter::new(bytes).next().expect("one").expect("attr");
+        assert!(!attr.is_nested());
+        let r = NftRuleExprs::decode(attr).expect("decode");
+        let names: Vec<_> = r.exprs().iter().map(|e| e.name().as_str()).collect();
+        assert_eq!(names, ["payload", "bitwise", "cmp", "meta", "cmp", "masq"]);
+        let reg = NftRegister::REG_1;
+        let value = |b: &[u8]| NftDataValue::new(b).expect("value");
+        assert_eq!(
+            NftBitwise::from_expr(&r.exprs()[1]).expect("bitwise"),
+            NftBitwise::and_mask(reg, value(&[255, 255, 255, 0])).expect("mask")
+        );
+        assert_eq!(
+            NftCmp::from_expr(&r.exprs()[2]).expect("cmp"),
+            NftCmp::eq(reg, value(&[10, 232, 0, 0])).expect("net")
+        );
+        assert_eq!(
+            NftCmp::from_expr(&r.exprs()[4]).expect("cmp"),
+            NftCmp::new(reg, NftCmpOp::Neq, value(b"fcbr8349602a799\0")).expect("ifname")
+        );
+        assert!(r.exprs()[5].data().is_empty());
+        assert_eq!(decode_msg(&encode(&r)).expect("flagged"), r);
     }
 }

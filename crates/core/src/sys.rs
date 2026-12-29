@@ -4563,6 +4563,7 @@ fn fork_checked<F: FnOnce() -> i32>(
         //   Rust の std のロック・確保・`getpid`・`fork`・`exec` は控えに頼らない。`abort`（二重の panic・確保の失敗）は、
         //   glibc では `gettid` で取り直した自分の番号へ送る。控えの番号へ送る musl は、この関数の先頭で断っている。
         // - 子は下の分岐で `child` を実行して `_exit` し、呼び出し元のフレームへ戻らない。親は戻り値の pid だけを使う。
+        // 承認（性能のための unsafe）: https://github.com/Fandhe-AI/fandhe-container/pull/6028#issuecomment-8175310371
         unsafe { ffi_syscall!(nr, &raw const args, size_of::<CloneArgs>()) }
     } else {
         // SAFETY: 直前に呼び出し側の判定で `Threads: 1` を確認済みで、fork した子には呼び出しスレッドだけが複製される

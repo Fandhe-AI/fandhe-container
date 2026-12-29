@@ -42,6 +42,11 @@ fn main() {
     )
 ))]
 fn main() -> std::process::ExitCode {
+    // 起動する CLI が x86_64 musl では `Unsupported` で終わる（`src/sys.rs` の代替の `imp`）ため、対象から外す。
+    if cfg!(all(target_env = "musl", target_arch = "x86_64")) {
+        println!("local_image_gc: the CLI is Unsupported on x86_64 musl, not applicable");
+        return std::process::ExitCode::SUCCESS;
+    }
     if std::env::args().any(|a| a == "--container-probe") {
         linux::probe();
     }

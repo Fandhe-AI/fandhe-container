@@ -2,6 +2,7 @@
 //!
 //! 自身の実行ファイルを holder として再実行する（第 1 引数 `netns-holder` なら `run_netns_holder_main`）ため
 //! `harness = false`。root も user namespace も要らない（負の場面は `setns` が失敗する前提の入力だけを使う）。
+//! 外側の seccomp が `setns` を断る環境（Docker の既定など）では `PRECONDITION FAILED` で失敗する（`require_setns`）。
 //! 参加の成功・capability の破棄・`/proc/<holder>/ns/*` の読み取りは非特権 user namespace を要するため
 //! `netns_holder_userns`（`--ignored`）が担う。待ちはすべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で
 //! 期限を切る（REPAIR-5）。
@@ -119,8 +120,8 @@ mod linux {
         })
     }
 
-    /// 生のバイト列と fd を送り、holder が `code` の Error を返して非 0 終了し、stderr が固定の 1 行だけであることを照合する。
-    fn expect_rejected(name: &str, bytes: &[u8], fds: &[&File], code: NetErrorCode, message: &str) {
+    /// 生のバイト列と fd を送り、holder が返した Error の code・終了状態・stderr を返す。
+    fn send_and_finish(bytes: &[u8], fds: &[&File]) -> (NetErrorCode, ExitStatus, String) {
         let (ch, child_end) = NetnsHolderChannel::pair().expect("pair");
         let child = spawn_holder(Stdio::from(child_end), &[]);
         let borrowed: Vec<_> = fds.iter().map(|f| f.as_fd()).collect();
@@ -128,10 +129,49 @@ mod linux {
         let err = ch
             .wait_ready(&any_sent(), READY_TIMEOUT)
             .expect_err("holder must report an error");
-        assert_eq!(err.code(), code, "{name}: error frame code");
         let (status, text, _) = finish(child, limit());
+        (err.code(), status, text)
+    }
+
+    /// holder が `code` の Error を返して非 0 終了し、stderr が固定の 1 行だけであることを照合する。
+    fn expect_rejected(name: &str, bytes: &[u8], fds: &[&File], code: NetErrorCode, message: &str) {
+        let (actual, status, text) = send_and_finish(bytes, fds);
+        assert_eq!(actual, code, "{name}: error frame code");
         assert_eq!(status.code(), Some(1), "{name}: exit code");
         assert_eq!(text, stderr_line(code.as_str(), message), "{name}: stderr");
+    }
+
+    /// 外側の seccomp filter（`Seccomp:` が 2）が `setns` を断ったと言い切れるか。
+    /// namespace でない fd への `setns` は、カーネルなら権限を見る前に `EINVAL` を返す。
+    fn setns_denied_by_outer_filter(code: NetErrorCode, seccomp: &str) -> bool {
+        code == NetErrorCode::PermissionDenied && seccomp == "2"
+    }
+
+    /// `setns` を断る環境（Docker の既定の seccomp など）なら、前提欠如と分かる 1 行目で失敗させる
+    /// （飛ばさない。AGENTS.md の `make docker-ci` の注意）。言い切れない失敗は、後の照合が回帰として落とす。
+    fn require_setns(bytes: &[u8], not_namespaces: &[&File]) {
+        let denied = NetErrorCode::PermissionDenied;
+        assert!(setns_denied_by_outer_filter(denied, "2"));
+        assert!(!setns_denied_by_outer_filter(denied, "0"));
+        assert!(!setns_denied_by_outer_filter(
+            NetErrorCode::FailedPrecondition,
+            "2"
+        ));
+
+        let (code, _, _) = send_and_finish(bytes, not_namespaces);
+        let status = std::fs::read_to_string("/proc/self/status").expect("own status");
+        let seccomp = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Seccomp:"))
+            .map_or("unknown", str::trim);
+        assert!(
+            !setns_denied_by_outer_filter(code, seccomp),
+            "netns_holder_process: PRECONDITION FAILED (test environment, not a netns holder regression): \
+             setns(2) was denied before the kernel checked the descriptor (Seccomp: {seccomp}).\n\
+             hint: an outer seccomp filter denies setns (e.g. Docker's default seccomp profile under make docker-ci); \
+             run it on a Linux host (cargo test -p fandhe-container-net --test netns_holder_process) or rely on CI.\n\
+             See AGENTS.md netns_holder_process."
+        );
     }
 
     fn open_ns(name: &str) -> File {
@@ -184,6 +224,7 @@ mod linux {
             NetErrorCode::FailedPrecondition,
             "the namespace descriptors are not distinct namespaces on one filesystem",
         );
+        require_setns(namespaces.as_bytes(), &[&devnull, &devzero]);
         expect_rejected(
             "not namespaces",
             namespaces.as_bytes(),

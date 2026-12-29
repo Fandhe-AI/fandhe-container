@@ -837,6 +837,24 @@ pub(crate) fn reclaim_attach_recorded_with<E, F>(
 where
     F: FnOnce(&RealizedRecord, &FailedAttachClaim) -> Result<NetworkDeleteReport, E>,
 {
+    // 検証拒否・回収失敗・請求書の削除失敗・成功のすべてを 1 件の操作として結果と所要時間を記録する（REPAIR-4）。
+    record_net_op(
+        guard.net_op_recorder(),
+        NetOpKind::AttachReclaimRecorded,
+        || reclaim_attach_recorded_inner(host, guard, endpoint, run),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn reclaim_attach_recorded_inner<E, F>(
+    host: &HostGeneration,
+    guard: &NetworkLockGuard<'_>,
+    endpoint: &EndpointId,
+    run: F,
+) -> Result<NetworkDeleteReport, RecordedError<E, NetworkDeleteReport>>
+where
+    F: FnOnce(&RealizedRecord, &FailedAttachClaim) -> Result<NetworkDeleteReport, E>,
+{
     require_exclusive_guard(guard)?;
     let realized = require_settled_current(guard, host)?;
     let claims = guard.reclaim_records().map_err(RecordedError::Store)?;

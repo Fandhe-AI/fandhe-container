@@ -96,6 +96,9 @@ pub enum NetOpKind {
     /// ホストの再起動（boot ID の違い）をまたぐ記録だけからの切り離し全体
     /// （`detach_member_after_reboot_with`。NET-1・NET-3・REPAIR-4）。
     MemberDetachAfterReboot,
+    /// 接続の失敗で残った請求書 1 件の回収全体（検証拒否・回収・請求書の削除を含む。
+    /// `reclaim_attach_recorded_with`。NET-1・SEC-1・REPAIR-4）。
+    AttachReclaimRecorded,
 }
 
 impl NetOpKind {
@@ -134,6 +137,7 @@ impl NetOpKind {
             NetOpKind::DnsHelperReload => "dns.helper.reload",
             NetOpKind::MemberDetachRecorded => "network.member.detach_recorded",
             NetOpKind::MemberDetachAfterReboot => "network.member.detach_after_reboot",
+            NetOpKind::AttachReclaimRecorded => "network.attach.reclaim_recorded",
         }
     }
 }
@@ -308,7 +312,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    const ALL_KINDS: [NetOpKind; 32] = [
+    const ALL_KINDS: [NetOpKind; 33] = [
         NetOpKind::NetlinkOpen,
         NetOpKind::NetlinkSend,
         NetOpKind::NetlinkRecv,
@@ -341,6 +345,7 @@ mod tests {
         NetOpKind::DnsHelperReload,
         NetOpKind::MemberDetachRecorded,
         NetOpKind::MemberDetachAfterReboot,
+        NetOpKind::AttachReclaimRecorded,
     ];
 
     /// REPAIR-4: 操作名は安定した固定文字列。
@@ -403,6 +408,10 @@ mod tests {
         assert_eq!(
             NetOpKind::MemberDetachAfterReboot.as_str(),
             "network.member.detach_after_reboot"
+        );
+        assert_eq!(
+            NetOpKind::AttachReclaimRecorded.as_str(),
+            "network.attach.reclaim_recorded"
         );
         assert_eq!(NetOpKind::PastaStart.as_str(), "pasta.start");
         assert_eq!(NetOpKind::PastaStop.as_str(), "pasta.stop");

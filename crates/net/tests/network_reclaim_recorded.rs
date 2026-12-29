@@ -14,12 +14,12 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fandhe_container_net::error::{NetError, NetErrorCode};
-use fandhe_container_net::instrument::{NetOpRecorder, NetOpSample};
+use fandhe_container_net::instrument::{NetOpKind, NetOpOutcome, NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
 use fandhe_container_net::netns::ContainerNetns;
 use fandhe_container_net::network::recorded::{RecordedError, reclaim_attach_recorded};
@@ -66,10 +66,23 @@ impl NetOpRecorder for CloseClaims {
     }
 }
 
+/// 回収 1 件ごとの結果を順に控える計測の受け口。
+#[derive(Default)]
+struct Outcomes(Mutex<Vec<NetOpOutcome>>);
+
+impl NetOpRecorder for Outcomes {
+    fn record_net_op(&self, sample: &NetOpSample) {
+        if sample.kind() == NetOpKind::AttachReclaimRecorded {
+            self.0.lock().unwrap().push(sample.outcome());
+        }
+    }
+}
+
 /// 請求書 1 件を持つ、作成済みのネットワーク 1 つ。
 struct Fixture {
     base: PathBuf,
     close_claims: Arc<CloseClaims>,
+    outcomes: Arc<Outcomes>,
     route: NetlinkRouteSocket,
     nft: NetlinkNetfilterSocket,
 }
@@ -89,6 +102,7 @@ impl Fixture {
             base,
             route: NetlinkRouteSocket::open_with_recorder(close_claims.clone()).unwrap(),
             close_claims,
+            outcomes: Arc::default(),
             nft: NetlinkNetfilterSocket::open().unwrap(),
         };
         let subnet = IpPrefix::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 24).unwrap();
@@ -179,7 +193,9 @@ impl Fixture {
 
     /// ストアを開き直して回収する（別の起動からの再実行と同じ条件）。
     fn reclaim(&self, timeout: Duration) -> Reclaimed {
-        let store = NetworkStore::open(&self.base.join("store")).unwrap();
+        let store =
+            NetworkStore::open_with_recorder(&self.base.join("store"), self.outcomes.clone())
+                .unwrap();
         let guard = store.lock_global_exclusive().unwrap();
         let network = guard
             .lock_network(&NetworkName::new(NETWORK).unwrap())
@@ -192,6 +208,11 @@ impl Fixture {
             &self.ns_dir(),
             timeout,
         )
+    }
+
+    /// ここまでの回収の結果（1 回につき 1 件）。
+    fn outcomes(&self) -> Vec<NetOpOutcome> {
+        self.outcomes.0.lock().unwrap().clone()
     }
 
     /// (請求書, 所有記録, pin の inode)。無いものは `None`。
@@ -261,6 +282,14 @@ fn net1_5834_public_reclaim_removes_a_proven_pin_and_the_claim() {
         }
         other => panic!("{other:?}"),
     }
+    assert_eq!(
+        fx.outcomes(),
+        [
+            NetOpOutcome::Failure,
+            NetOpOutcome::Success,
+            NetOpOutcome::Failure
+        ]
+    );
 }
 
 /// NET-1・REPAIR-4・#5834: 資源が既に無く請求書だけが残っていても回収できる。
@@ -317,6 +346,7 @@ fn net1_5834_public_reclaim_refuses_what_it_cannot_prove() {
             "{case}"
         );
         assert_eq!(fx.left(), before, "{case}");
+        assert_eq!(fx.outcomes(), [NetOpOutcome::Failure], "{case}");
     }
 }
 
@@ -363,4 +393,8 @@ fn net1_5834_public_reclaim_converges_after_the_claim_could_not_be_removed() {
 
     chmod(&fx.close_claims.dir, 0o700);
     fx.assert_reclaims("retry");
+    assert_eq!(
+        fx.outcomes(),
+        [NetOpOutcome::Failure, NetOpOutcome::Success]
+    );
 }

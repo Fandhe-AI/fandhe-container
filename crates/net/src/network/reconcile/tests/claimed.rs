@@ -3,6 +3,8 @@
 
 use super::pending::Kernel;
 use super::*;
+use crate::instrument::testing::Collect;
+use crate::instrument::{NetOpKind, NetOpOutcome};
 use crate::network::attach_claim::PinIdentity;
 use crate::network::reconcile::pending::reclaim_claimed_attach_with;
 use crate::network::recorded::reclaim_attach_recorded_with;
@@ -293,4 +295,73 @@ fn net1_5834_claimed_attach_is_refused_before_the_kernel() {
         assert!(claims_of(n).is_empty());
         assert_eq!(n.member_intents().unwrap(), [member_intent("c1", 2)]);
     });
+}
+
+/// REPAIR-4・NET-1・#5834: 早い拒否・回収の失敗・請求書の削除の失敗・成功のどれでも、呼び出し 1 回につき
+/// `network.attach.reclaim_recorded` が 1 件だけ記録される。
+#[test]
+fn repair4_5834_claimed_attach_records_every_outcome() {
+    let t = Tmp::new("claim-instr");
+    drop(setup(&t));
+    let c = std::sync::Arc::new(Collect::default());
+    let store = NetworkStore::open_with_recorder(&t.0, c.clone()).unwrap();
+    let g = store.lock_global_exclusive().unwrap();
+    let n = &g.lock_network(&name()).unwrap();
+    n.commit_realized(&realized_rec()).unwrap();
+    let mut seen = 0;
+    let mut recorded = || {
+        let all: Vec<NetOpOutcome> = c
+            .kinds()
+            .into_iter()
+            .filter(|(k, _)| *k == NetOpKind::AttachReclaimRecorded)
+            .map(|(_, o)| o)
+            .collect();
+        let new = all[seen..].to_vec();
+        seen = all.len();
+        new
+    };
+    let never = |_: &RealizedRecord, _: &FailedAttachClaim| -> Result<_, Box<NetworkDeleteError>> {
+        panic!("the kernel must not be touched")
+    };
+    let kernel = Kernel::crashed(Some(Some(BRIDGE)), true);
+    let failure = [NetOpOutcome::Failure];
+
+    reclaim(n, &kernel, dir()).unwrap_err();
+    assert_eq!(recorded(), failure, "no claim");
+
+    n.save_reclaim_attach(&both()).unwrap();
+    let old = HostGeneration::new(
+        "00000000-0000-4000-8000-000000000000",
+        NetnsIdentity::new(1, 1),
+    )
+    .unwrap();
+    reclaim_attach_recorded_with(&old, n, &ep("c1"), never).unwrap_err();
+    assert_eq!(recorded(), failure, "another generation");
+
+    n.commit_member(&member_rec("c1", 2)).unwrap();
+    reclaim_attach_recorded_with(&host(), n, &ep("c1"), never).unwrap_err();
+    assert_eq!(recorded(), failure, "still a member");
+    n.remove_member(&mid("c1")).unwrap();
+
+    kernel.expires_after.set(0);
+    reclaim(n, &kernel, dir()).unwrap_err();
+    assert_eq!(recorded(), failure, "deadline");
+    kernel.expires_after.set(usize::MAX);
+
+    let outcome = reclaim_attach_recorded_with(&host(), n, &ep("c1"), |_, claim| {
+        assert!(n.remove_reclaim_attach_if(claim).unwrap());
+        Ok::<_, Box<NetworkDeleteError>>(NetworkDeleteReport::default())
+    });
+    assert!(matches!(outcome, Err(RecordedError::Uncommitted { .. })));
+    assert_eq!(recorded(), failure, "claim not removed");
+
+    let held = claim(TOKEN, true, true, true, DIR_ID.0);
+    n.save_reclaim_attach(&held).unwrap();
+    reclaim(n, &kernel, dir()).unwrap_err();
+    assert_eq!(recorded(), failure, "quarantined");
+    assert!(n.remove_reclaim_attach_if(&held).unwrap());
+
+    n.save_reclaim_attach(&both()).unwrap();
+    reclaim(n, &kernel, dir()).unwrap();
+    assert_eq!(recorded(), [NetOpOutcome::Success], "reclaimed");
 }

@@ -1137,10 +1137,6 @@ fn down_err_line(code: &str, message: &str) -> String {
 /// STACK-8・SUP-9・CLI-1・#5901・#5908: `down` は依存元から順に止め、サービスごとの `create` の記録（停止シグナル・
 /// 猶予）が効く。止めた後に記録を削除するので、2 回目は何も呼ばず `absent` で成功する。
 #[test]
-#[cfg_attr(
-    all(target_env = "musl", target_arch = "x86_64"),
-    ignore = "sys: Unsupported"
-)]
 fn stack8_sup9_cli1_5901_down_stops_each_service_with_its_recorded_defaults() {
     let shop = Shop::new(
         "dn",
@@ -1176,10 +1172,6 @@ fn stack8_sup9_cli1_5901_down_stops_each_service_with_its_recorded_defaults() {
 /// STACK-8・ERR-1・ERR-2・#5901・#5908: 1 件を止められなくても残りを止めて削除し、先頭の失敗の `code` と終了コードで
 /// 終わる（stdout は空。stderr は子の行の後に `down` の 1 行）。止められなかったコンテナの記録は残す。
 #[test]
-#[cfg_attr(
-    all(target_env = "musl", target_arch = "x86_64"),
-    ignore = "sys: Unsupported"
-)]
 fn stack8_err1_err2_5901_down_keeps_stopping_and_reports_the_first_failure() {
     let shop = Shop::new("dnfail", &[], &[]);
     let _web = FakeSupervisor::start(&shop.root, &shop.web, 4270, false);
@@ -1205,10 +1197,6 @@ fn stack8_err1_err2_5901_down_keeps_stopping_and_reports_the_first_failure() {
 
 /// STACK-8・ERR-1・#5901: 止める順を決められない定義（循環）は `INVALID_ARGUMENT`（2）で断り、状態ルートに触れない。
 #[test]
-#[cfg_attr(
-    all(target_env = "musl", target_arch = "x86_64"),
-    ignore = "sys: Unsupported"
-)]
 fn stack8_err1_5901_down_rejects_an_unplannable_definition_without_side_effects() {
     let tmp = Tmp::new("dnplan");
     let root = tmp.0.join("state");
@@ -1231,10 +1219,6 @@ fn stack8_err1_5901_down_rejects_an_unplannable_definition_without_side_effects(
 /// STACK-8・ERR-1・#5901: サービス数が上限（1024）を超える定義は、`up` と同じ `RESOURCE_EXHAUSTED` で断り、
 /// 状態ルートに触れない。
 #[test]
-#[cfg_attr(
-    all(target_env = "musl", target_arch = "x86_64"),
-    ignore = "sys: Unsupported"
-)]
 fn stack8_err1_5901_down_rejects_too_many_services_without_side_effects() {
     let tmp = Tmp::new("dnmany");
     let root = tmp.0.join("state");
@@ -1255,10 +1239,6 @@ fn stack8_err1_5901_down_rejects_too_many_services_without_side_effects() {
 /// STACK-8・ERR-1・#5901: コンテナ ID にできないサービス名（長すぎる）を含む定義は、`up` と同じ `INVALID_ARGUMENT`
 /// で断る。止める順が先のサービスにも何も送らず、プロジェクトの lock も取らない。
 #[test]
-#[cfg_attr(
-    all(target_env = "musl", target_arch = "x86_64"),
-    ignore = "sys: Unsupported"
-)]
 fn stack8_err1_5901_down_rejects_an_invalid_service_name_before_stopping_anything() {
     let shop = Shop::new("dnname", &[], &[]);
     let web = FakeSupervisor::start_dying_on(&shop.root, &shop.web, 4270, 15);

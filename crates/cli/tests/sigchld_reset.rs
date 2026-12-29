@@ -20,8 +20,6 @@
 //! 待ちはすべて有限の期限付き（REPAIR-5）。
 
 #![cfg(unix)]
-// x86_64 musl では CLI が起動時に `Unsupported` で終わる（`src/sys.rs` の代替の `imp`。配布物が無い）ため、対象から外す。
-#![cfg(not(all(target_env = "musl", target_arch = "x86_64")))]
 
 use fandhe_container_plugin::{
     Frame, JsonLinesPeerAuthObserver, OneShotTimeout, PLUGIN_SOCKET_ENV, PluginLaunchSpec,

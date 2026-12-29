@@ -3731,7 +3731,7 @@ jobs:
       # x86_64 musl（配布物は無い。docs/design/ffi-libc-check.md「musl の扱い」）の試験（CORE-3・SEC-1・#6031）。
       # musl は PID 1 を「作ってから cgroup へ参加させる」経路を通り、glibc の試験では通らない。
       # main への push だけ: PR を重くしない。dispatch は 1 本で全部分を回し、ジョブ上限 35 分に余裕が無い。
-      - name: x86_64 musl の試験と起動時の cgroup 参加（core・supervisor・cli。CORE-3・SEC-1・REPAIR-7・#6031）
+      - name: x86_64 musl の試験と起動時の cgroup 参加（core・supervisor。CORE-3・SEC-1・REPAIR-7・#6031）
         if: github.event_name == 'push' && matrix.os == 'ubuntu-latest' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 18
         run: scripts/test-musl-x86.sh

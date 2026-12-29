@@ -551,10 +551,6 @@ image = "example/db:1"
     /// STACK-8・SUP-1: 依存順（db → web）に `create`・`start` を子プロセスで呼び、argv の列が具体値で一致する。
     /// pasta のフラグはユーザー定義ネットワークに付く web の `create` にだけ前置される。
     #[test]
-    #[cfg_attr(
-        all(target_env = "musl", target_arch = "x86_64"),
-        ignore = "sys: Unsupported"
-    )]
     fn stack8_4638_launcher_runs_create_then_start_in_dependency_order() {
         let o = drive("", Duration::from_secs(20), true);
         assert_eq!(o.result, Ok(vec!["db".to_owned(), "web".to_owned()]));
@@ -600,10 +596,6 @@ image = "example/db:1"
 
     /// ERR-2・STACK-8: 子の `create` の終了コード 3（NOT_FOUND）で以降は呼ばれず、`up` の終了コードに運ばれる。
     #[test]
-    #[cfg_attr(
-        all(target_env = "musl", target_arch = "x86_64"),
-        ignore = "sys: Unsupported"
-    )]
     fn err2_4638_child_exit_code_is_carried_and_stops_the_rest() {
         let o = drive(
             "case \"$*\" in *' create '*) exit 3;; esac",
@@ -617,10 +609,6 @@ image = "example/db:1"
 
     /// REPAIR-5: 期限を過ぎた子は kill され、`TIMEOUT`（7）で失敗する（ハングしない）。
     #[test]
-    #[cfg_attr(
-        all(target_env = "musl", target_arch = "x86_64"),
-        ignore = "sys: Unsupported"
-    )]
     fn repair5_4638_child_past_its_deadline_is_killed_with_timeout() {
         let started = Instant::now();
         let o = drive("exec sleep 30", Duration::from_millis(300), false);
@@ -632,10 +620,6 @@ image = "example/db:1"
     /// STACK-8・SEC-1: `create` の間は `env/` があり、終わった後（成功・失敗・期限切れ）と `start` の時点では無い。
     /// `env_files` だけのサービスでも同じ。
     #[test]
-    #[cfg_attr(
-        all(target_env = "musl", target_arch = "x86_64"),
-        ignore = "sys: Unsupported"
-    )]
     fn stack8_sec1_4787_env_dir_is_gone_once_create_ends() {
         // 呼び出しのたびに、その時点で bundle にある env ファイルを 1 行で記録する。
         const SEEN: &str = r#"d=$(dirname "$0"); (cd "$d/state/.stack/bundles" && echo "env:" $(ls -d */env/* 2>/dev/null)) >> "$d/calls.log""#;
@@ -717,10 +701,6 @@ image = "example/db:1"
     ///
     /// launcher を直接動かすので、最初の検査（`run_up` の中）は通っていない。
     #[test]
-    #[cfg_attr(
-        all(target_env = "musl", target_arch = "x86_64"),
-        ignore = "sys: Unsupported"
-    )]
     fn stack8_sec1_oci7_5949_launcher_rechecks_the_bundle_under_its_lock() {
         use std::os::unix::fs::DirBuilderExt as _;
         let s = Scratch::new("recheck");
@@ -786,10 +766,6 @@ image = "example/db:1"
     ///
     /// 本物の stderr を照合するため、自分自身を子として起動し直す。
     #[test]
-    #[cfg_attr(
-        all(target_env = "musl", target_arch = "x86_64"),
-        ignore = "sys: Unsupported"
-    )]
     fn stack8_sec1_err1_4787_env_removal_failure_is_warned_and_up_succeeds() {
         const CHILD: &str = "FANDHE_TEST_4787_ENV_WARNING_CHILD";
         if std::env::var_os(CHILD).is_some() {
@@ -842,10 +818,6 @@ image = "example/db:1"
 
     /// REPAIR-3: シグナルで終わった子は INTERNAL（終了コード 1）。
     #[test]
-    #[cfg_attr(
-        all(target_env = "musl", target_arch = "x86_64"),
-        ignore = "sys: Unsupported"
-    )]
     fn err2_4638_signaled_child_is_internal() {
         let o = drive("kill -KILL $$", Duration::from_secs(20), false);
         assert_eq!(o.result, Err(("SERVICE_LAUNCH_FAILED".to_owned(), 1)));
@@ -853,10 +825,6 @@ image = "example/db:1"
 
     /// ERR-2・REPAIR-5: 子の終わり方ごとの写し先（成功・非ゼロ終了・起動できない・期限切れ）。
     #[test]
-    #[cfg_attr(
-        all(target_env = "musl", target_arch = "x86_64"),
-        ignore = "sys: Unsupported"
-    )]
     fn err2_repair5_5901_run_cli_child_maps_each_ending() {
         let sh = std::path::Path::new("/bin/sh");
         let long = Duration::from_secs(20);
@@ -889,10 +857,6 @@ image = "example/db:1"
     /// 失敗になる）。
     #[cfg(target_os = "linux")]
     #[test]
-    #[cfg_attr(
-        all(target_env = "musl", target_arch = "x86_64"),
-        ignore = "sys: Unsupported"
-    )]
     fn repair5_4734_child_bound_to_parent_lifetime_still_runs() {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "exit 3"]).stdin(Stdio::null());

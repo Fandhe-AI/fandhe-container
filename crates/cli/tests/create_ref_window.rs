@@ -17,8 +17,6 @@
 //!   通った後に落ちる。照合は弱めず、頻度を記録して止め方を見直す。
 
 #![cfg(target_os = "linux")]
-// x86_64 musl では CLI が起動時に `Unsupported` で終わる（`src/sys.rs` の代替の `imp`。配布物が無い）ため、対象から外す。
-#![cfg(not(all(target_env = "musl", target_arch = "x86_64")))]
 
 use std::collections::BTreeSet;
 use std::fs::File;

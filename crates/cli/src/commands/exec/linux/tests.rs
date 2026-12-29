@@ -1216,10 +1216,6 @@ fn wait_pid_file(path: &Path) -> u32 {
 /// leaf が本物の `bind_to_parent_lifetime` を呼んで待つ。mid を殺して leaf の消滅を期限つきで確かめる。
 /// 併せて、親 pid の環境変数が実際の親と違えば fail-closed で `Unavailable`（"the exec parent is gone"）になる。
 #[test]
-#[cfg_attr(
-    all(target_env = "musl", target_arch = "x86_64"),
-    ignore = "sys: Unsupported"
-)]
 fn sup6_cli1_child_stops_when_parent_dies() {
     let role = std::env::var(PDEATH_ROLE_ENV).ok();
     let test_name = format!("{}::sup6_cli1_child_stops_when_parent_dies", module_path!());

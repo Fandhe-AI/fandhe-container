@@ -819,10 +819,6 @@ mod linux {
         /// STACK-8・SUP-9・#5901・#5908: 依存元から順に全件を `stop` した後、同じ順に `delete` する。渡すのは
         /// `<project>.<service>` だけ（`--signal`・`--timeout` を渡さないので、サービスごとの記録が効く）。
         #[test]
-        #[cfg_attr(
-            all(target_env = "musl", target_arch = "x86_64"),
-            ignore = "sys: Unsupported"
-        )]
         fn stack8_sup9_5908_all_stops_precede_deletes_in_the_same_order() {
             let mut f = Fixture::new("order", "", LONG);
             f.record("web", Recorded::Running, Some("3"));
@@ -845,10 +841,6 @@ mod linux {
         /// STACK-8・#5901・#5908: 記録の無いサービスは子を呼ばず `absent`。`delete` が `NOT_FOUND`（3）で断ったときは、
         /// 記録が消えていれば（並行する `delete` が先に消した）`absent`、残っていれば（記録の image root が無い）失敗。
         #[test]
-        #[cfg_attr(
-            all(target_env = "musl", target_arch = "x86_64"),
-            ignore = "sys: Unsupported"
-        )]
         fn stack8_5908_missing_record_is_absent() {
             let mut f = Fixture::new("absent", "", LONG);
             f.record("db", Recorded::Unstarted, None);
@@ -881,10 +873,6 @@ mod linux {
         /// STACK-8・OCI-7・ERR-2・#5908・#5911: 子の `delete` が 0 で終わっても（記録が初めから無くても）、bundle の
         /// `rootfs/` が残っていれば `FAILED_PRECONDITION` で失敗し、残りのサービスは続ける。無くなれば成功する。
         #[test]
-        #[cfg_attr(
-            all(target_env = "musl", target_arch = "x86_64"),
-            ignore = "sys: Unsupported"
-        )]
         fn stack8_oci7_5911_leftover_rootfs_is_a_failure() {
             for (tag, recorded) in [("residue", true), ("residue-norecord", false)] {
                 let mut f = Fixture::new(tag, "", LONG);
@@ -975,10 +963,6 @@ mod linux {
         /// STACK-8・CRI-7・ERR-1・REPAIR-5・#5921: `--volumes` は、コンテナの後に、渡された名前を順に `volume rm -- <名前>` の
         /// 子で消す。無いボリュームは子を呼ばずに `absent`。子の失敗は最後の段の失敗として知らせ、期限切れの後は残りを待たない。
         #[test]
-        #[cfg_attr(
-            all(target_env = "musl", target_arch = "x86_64"),
-            ignore = "sys: Unsupported"
-        )]
         fn stack8_cri7_err1_5921_volumes_are_removed_last_by_volume_rm() {
             let stack = parse_compose_toml(TOML).expect("toml");
             let fixture = |tag: &str, behavior: &str, volumes: &[&str]| {
@@ -1114,10 +1098,6 @@ mod linux {
         /// STACK-8・ERR-2・#5901・#5908: `stop` が `FAILED_PRECONDITION`（5）で断っても、記録が動いていなければ
         /// 止まっている扱いで削除へ進む。動いている記録では失敗のままにし、削除しない。
         #[test]
-        #[cfg_attr(
-            all(target_env = "musl", target_arch = "x86_64"),
-            ignore = "sys: Unsupported"
-        )]
         fn stack8_err2_5908_refused_stop_proceeds_to_delete_only_when_idle() {
             let behavior = "case \"$*\" in *\" stop \"*) exit 5;; esac";
             for (tag, web, db) in [
@@ -1159,10 +1139,6 @@ mod linux {
         /// STACK-8・ERR-1・ERR-2・#5901・#5908: 1 件の失敗で残りを止めない。`code` は停止 → 削除の順で先頭の失敗の
         /// 子の終了コードに対応する。止められなかったサービスは削除しない。
         #[test]
-        #[cfg_attr(
-            all(target_env = "musl", target_arch = "x86_64"),
-            ignore = "sys: Unsupported"
-        )]
         fn stack8_err1_5908_failures_keep_going_and_report_the_first_code() {
             let stops = ["--root /r stop -- shop.web", "--root /r stop -- shop.db"];
             let (del_web, del_db) = (
@@ -1211,10 +1187,6 @@ mod linux {
         /// STACK-8・SEC-1・#5908: 途中で止まった `up` の `env/`（資格情報を含みうる）は、最初に消す。記録の無い
         /// サービスと止められなかったサービスの分も消す。定義に無い ID・ほかのプロジェクトの分は触らない。
         #[test]
-        #[cfg_attr(
-            all(target_env = "musl", target_arch = "x86_64"),
-            ignore = "sys: Unsupported"
-        )]
         fn stack8_sec1_5908_leftover_env_is_removed_before_any_child() {
             let dir_check = "[ -e \"${0%/*}/state/.stack/bundles/shop.web/env\" ] && exit 9";
             let mut f = Fixture::new("env", dir_check, LONG);
@@ -1239,10 +1211,6 @@ mod linux {
         /// REPAIR-5・SUP-9・#5901・#5908: `stop` の待ちの期限は「記録の猶予 + 余裕」、`delete` は `delete_wait`。
         /// 過ぎた子は kill して `TIMEOUT`。
         #[test]
-        #[cfg_attr(
-            all(target_env = "musl", target_arch = "x86_64"),
-            ignore = "sys: Unsupported"
-        )]
         fn repair5_sup9_5908_child_deadlines_are_bounded() {
             let mut f = Fixture::new("deadline", "exec sleep 30", Duration::from_millis(200));
             f.record("web", Recorded::Running, Some("1"));
@@ -1289,10 +1257,6 @@ mod linux {
         /// STACK-8・NET-6・#5908: コンテナの後に、サービスが参照する定義を名前の昇順に消す。`external = true`・bridge・
         /// ほかのプロジェクトが使用中の定義は残して成功し、参照されない定義と、`[networks]` に無い名前には触れない。
         #[test]
-        #[cfg_attr(
-            all(target_env = "musl", target_arch = "x86_64"),
-            ignore = "sys: Unsupported"
-        )]
         fn stack8_net6_5908_networks_are_removed_unless_external_or_in_use() {
             let mut f = Fixture::new("nets", "", LONG);
             for name in ["app", "shared", "ext", "unused", "undefined"] {
@@ -1320,10 +1284,6 @@ mod linux {
         /// STACK-8・NET-6・ERR-1・#5908: 参照を確かめられない・一覧を読めないネットワークは消さずに失敗へ数え、`code` は
         /// 停止 → コンテナ → ネットワークの順で最初の失敗。コンテナの削除が失敗してもネットワークの段は行う。
         #[test]
-        #[cfg_attr(
-            all(target_env = "musl", target_arch = "x86_64"),
-            ignore = "sys: Unsupported"
-        )]
         fn stack8_net6_err1_5908_network_failures_are_reported_last() {
             let toml = "[networks.app]\n[networks.back]\n[networks.ext]\nexternal = true\n\
                         [services.web]\nimage = \"i\"\nnetworks = [\"app\", \"back\", \"ext\"]\n";

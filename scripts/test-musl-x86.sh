@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# x86_64 musl（静的リンク）で core・supervisor・cli の試験と、起動時の cgroup 参加の実機シナリオを実行する
+# x86_64 musl（静的リンク）で core・supervisor の試験と、起動時の cgroup 参加の実機シナリオを実行する
 # （CORE-3・SEC-1・REPAIR-7。#6031）。musl は PID 1 を「作ってから cgroup へ参加させる」経路を通り、glibc の試験では通らない。
 #
 # 呼び出し元: ci.yml の platform-ci の部分 real-machine（main への push だけ）。
@@ -25,7 +25,11 @@ export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 # 既定の試験。`.cargo/config.toml` の期限つき runner は gnu だけなので、同じものを渡す。
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER="${root}/scripts/test-bin-watchdog.sh" \
   cargo test --target "${target}" --no-fail-fast \
-  -p fandhe-container-core -p fandhe-container-supervisor -p fandhe-container-cli
+  -p fandhe-container-core -p fandhe-container-supervisor
+
+# cli は x86_64 musl では起動時に拒否する（`crates/cli/src/sys.rs` の `imp`。fail-closed）。その拒否を具体値で照合する。
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER="${root}/scripts/test-bin-watchdog.sh" \
+  cargo test --target "${target}" -p fandhe-container-cli --test x86_64_musl_refused
 
 # 実機シナリオ。期限つきの包みを runner にし、包みの中では試験バイナリだけを動かす（委譲スコープに cargo を入れない）。
 # 引数: <crate の短縮名> <試験名> <包み> <成功時に必ず出る行の一部>

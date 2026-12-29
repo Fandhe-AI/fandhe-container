@@ -9,8 +9,6 @@
 //! （`cgroup.procs` の欠落を core は並行削除済みと読み、そのまま `rmdir` する）。プロセスの所属・kill は試せない。
 
 #![cfg(target_os = "linux")]
-// x86_64 musl では CLI が起動時に `Unsupported` で終わる（`src/sys.rs` の代替の `imp`。配布物が無い）ため、対象から外す。
-#![cfg(not(all(target_env = "musl", target_arch = "x86_64")))]
 
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;

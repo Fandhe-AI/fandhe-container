@@ -2,9 +2,6 @@
 //!
 //! 実バイナリを起動し、終了コード・stderr の 1 行 JSON・stdout が空であることを具体値で照合する。
 
-// x86_64 musl では CLI が起動時に `Unsupported` で終わる（`src/sys.rs` の代替の `imp`。配布物が無い）ため、対象から外す。
-#![cfg(not(all(target_env = "musl", target_arch = "x86_64")))]
-
 // 「1 行 1 JSON」の共有検査器（ERR-4・#3122。plugin 配下の試験部品。cli は serde_json を持たない）。
 #[path = "../../plugin/tests/support/json_lines_contract.rs"]
 mod json_lines_contract;

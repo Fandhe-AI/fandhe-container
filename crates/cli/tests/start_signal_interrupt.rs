@@ -10,8 +10,6 @@
 //! 注意: 実行環境が SIGINT / SIGHUP を `SIG_IGN` で継承していると CLI はハンドラを入れず無視するため、
 //! 試験は期限で失敗する（`signal_forward.rs` と同じ前提。CI のランナーでは成立する）。
 #![cfg(target_os = "linux")]
-// x86_64 musl では CLI が起動時に `Unsupported` で終わる（`src/sys.rs` の代替の `imp`。配布物が無い）ため、対象から外す。
-#![cfg(not(all(target_env = "musl", target_arch = "x86_64")))]
 
 use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};

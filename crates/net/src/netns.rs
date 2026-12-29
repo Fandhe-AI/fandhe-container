@@ -828,8 +828,7 @@ pub(crate) fn unpin_stale_path_expecting(
 /// - エラー: 1 つでも証明できなければ何も変えない。トークンの無い所有記録（v1）も証明できない扱い。マウントの
 ///   下の pin ファイルは umount 後にしか確かめられず、違えばファイルと記録を残して失敗する
 ///
-/// 呼び出し元（記録だけの detach）の結線は後続（#5833・REPAIR-3）。
-#[cfg_attr(not(test), expect(dead_code))]
+/// 呼び出し元は `network::reconcile::pending`。
 pub(crate) fn unpin_owned_in(
     dir: &Path,
     dir_id: FileId,
@@ -842,7 +841,6 @@ pub(crate) fn unpin_owned_in(
 /// [`unpin_owned_in`] が外せる pin か、または pin が無いことを確かめる。何も変えない。
 /// ほかの資源（host veth）を消す前に、pin の所有も証明できることを確かめるために使う。マウントの下のファイルと
 /// umount の成否は確かめられないので、`Ok` の後でも [`unpin_owned_in`] は失敗しうる。
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn prove_owned_in(
     dir: &Path,
     dir_id: FileId,
@@ -1371,7 +1369,7 @@ impl Drop for InflightGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn noop_recorder() -> Arc<dyn NetOpRecorder> {
@@ -2406,7 +2404,7 @@ mod tests {
 
     /// 子の終了と stdout / stderr の収集に期限を設ける（REPAIR-5）。超過したら kill して回収し panic する。
     /// `Command::output()` は子の終了と EOF を無期限に待つため試験では使わない。
-    pub(in crate::netns) fn output_bounded(
+    pub(crate) fn output_bounded(
         cmd: &mut std::process::Command,
         limit: Duration,
     ) -> std::process::Output {

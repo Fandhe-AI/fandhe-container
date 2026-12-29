@@ -48,6 +48,8 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+mod pending;
+
 use super::delete::{LinkAttachment, LinuxDeleteOps, TableProof, judge_table_info};
 use super::{
     CreatedNetwork, EndpointId, FailedCreateClaim, NetnsDirRecord, NetworkResourceNames,
@@ -577,7 +579,7 @@ impl ReconcileOps for LinuxReconcileOps<'_> {
     fn dnat_listeners(&self, table: &NftName) -> Result<Vec<PublishedListener>, NetError> {
         let rules = self.inner.nft.dump_rules(
             &RuleDump::new(NftFamily::Ipv4, table.clone()),
-            self.inner.timeout,
+            self.inner.request_timeout(),
         )?;
         if rules.len() > MAX_DUMP_RULES {
             return Err(NetError::new(
@@ -597,7 +599,7 @@ impl ReconcileOps for LinuxReconcileOps<'_> {
     fn dnat_targets(&self, table: &NftName) -> Result<Vec<Ipv4Addr>, NetError> {
         let rules = self.inner.nft.dump_rules(
             &RuleDump::new(NftFamily::Ipv4, table.clone()),
-            self.inner.timeout,
+            self.inner.request_timeout(),
         )?;
         if rules.len() > MAX_DUMP_RULES {
             return Err(NetError::new(

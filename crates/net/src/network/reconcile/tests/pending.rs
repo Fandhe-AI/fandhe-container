@@ -1,0 +1,239 @@
+//! 意図記録だけが残った接続の回収（`reconcile::pending`）の単体試験（NET-1・SEC-1・REPAIR-4・#5833）。
+
+use super::*;
+use crate::network::reconcile::pending::{PendingAttachOps, reclaim_pending_attach_with};
+use crate::network::{
+    DeleteResource, DeleteStep, NetworkDeleteError, NetworkDeleteReport, ResourceState,
+};
+
+/// host veth の ifindex と、bridge の ifindex（[`Fake`] と同じ）。
+const VETH: u32 = 10;
+const BRIDGE: u32 = 7;
+
+/// 消せる資源を持つカーネルの代役。`log` は状態を変えた操作の順序。
+struct Kernel {
+    base: Fake,
+    /// host veth の別名と master。
+    veth: RefCell<Option<(Option<String>, Option<u32>)>>,
+    /// pin の所有トークン。
+    pin: RefCell<Option<String>>,
+    /// 失敗させる操作（`veth` / `pin`）と、その分類。
+    fails: Cell<Option<(&'static str, NetErrorCode)>>,
+    log: RefCell<Vec<String>>,
+}
+
+impl Kernel {
+    /// 接続のどこで落ちたかを、残った veth の master（`None` は veth なし）と pin の有無で表す。
+    fn crashed(veth: Option<Option<u32>>, pin: bool) -> Self {
+        Self {
+            base: Fake::owned(),
+            veth: RefCell::new(veth.map(|master| (Some(member_token("c1")), master))),
+            pin: RefCell::new(pin.then(|| member_token("c1"))),
+            fails: Cell::new(None),
+            log: RefCell::new(Vec::new()),
+        }
+    }
+    fn change(&self, what: &'static str) -> Result<(), NetError> {
+        if let Some((op, code)) = self.fails.get()
+            && op == what
+        {
+            return Err(err(code));
+        }
+        self.log.borrow_mut().push(what.to_owned());
+        Ok(())
+    }
+    fn reclaim(&self, intent: &MemberIntent) -> Result<NetworkDeleteReport, NetworkDeleteError> {
+        reclaim_pending_attach_with(self, &realized_rec(), intent)
+    }
+}
+
+impl ReconcileOps for Kernel {
+    fn link_attachment(&self, link: &IfName) -> Result<LinkAttachment, NetError> {
+        match &*self.veth.borrow() {
+            Some((alias, master)) if link == VethNames::derive(&ep("c1")).unwrap().host() => {
+                Ok(LinkAttachment {
+                    index: IfIndex::new(VETH).unwrap(),
+                    master: master.map(|m| IfIndex::new(m).unwrap()),
+                    alias: alias.clone(),
+                })
+            }
+            _ => self.base.link_attachment(link),
+        }
+    }
+    fn dnat_targets(&self, table: &NftName) -> Result<Vec<Ipv4Addr>, NetError> {
+        self.base.dnat_targets(table)
+    }
+    fn table_info(&self, _: &NftName) -> Result<TableInfo, NetError> {
+        unreachable!()
+    }
+    fn rollback(&self, _: &FailedCreateClaim) -> Result<(), NetError> {
+        unreachable!()
+    }
+    fn pin_absent(&self, _: &NetnsDirRecord, _: &EndpointId) -> Result<bool, NetError> {
+        unreachable!()
+    }
+    fn dnat_listeners(&self, _: &NftName) -> Result<Vec<PublishedListener>, NetError> {
+        unreachable!()
+    }
+}
+
+impl PendingAttachOps for Kernel {
+    fn prove_pin(&self, dir: &NetnsDirRecord, _: &EndpointId, token: &str) -> Result<(), NetError> {
+        assert_eq!(dir.path(), std::path::Path::new(NETNS_DIR));
+        let owned = self.pin.borrow().as_deref().is_none_or(|t| t == token);
+        if dir.dir_id() == self.base.pin_dir_actual.get() && owned {
+            return Ok(());
+        }
+        Err(err(NetErrorCode::FailedPrecondition))
+    }
+    fn unpin(&self, dir: &NetnsDirRecord, id: &EndpointId, token: &str) -> Result<(), NetError> {
+        self.prove_pin(dir, id, token)?;
+        self.change("pin")?;
+        *self.pin.borrow_mut() = None;
+        Ok(())
+    }
+    fn delete_link(&self, link: IfIndex) -> Result<(), NetError> {
+        assert_eq!(link, IfIndex::new(VETH).unwrap());
+        self.change("veth")?;
+        *self.veth.borrow_mut() = None;
+        Ok(())
+    }
+}
+
+/// NET-1・#5833: 接続のどこで落ちても、自分の veth と pin をこの順に消し、もう一度呼んでも成功する。
+#[test]
+fn net1_5833_pending_attach_is_reclaimed_at_each_crash_point() {
+    let intent = member_intent("c1", 2);
+    let removed = vec![
+        DeleteResource::Veth(VethNames::derive(&ep("c1")).unwrap().host().clone()),
+        DeleteResource::Netns(PathBuf::from("/run/fc-test-ns/c1")),
+    ];
+    for (tag, veth, pin, log) in [
+        ("before the pin", None, false, &["pin"][..]),
+        ("after the pin", None, true, &["pin"]),
+        ("after the veth", Some(None), true, &["veth", "pin"]),
+        (
+            "after the bridge",
+            Some(Some(BRIDGE)),
+            true,
+            &["veth", "pin"],
+        ),
+    ] {
+        let kernel = Kernel::crashed(veth, pin);
+        let report = kernel.reclaim(&intent).expect(tag);
+        assert_eq!(*kernel.log.borrow(), log, "{tag}");
+        assert_eq!(
+            (report.removed, report.leftover),
+            (removed.clone(), vec![]),
+            "{tag}"
+        );
+        assert!(kernel.reclaim(&intent).is_ok(), "{tag}");
+    }
+}
+
+/// NET-1・SEC-1・#5833: 1 つでも証明できなければ、証明できたものも含めて何も消さずに断る。
+#[test]
+fn net1_5833_pending_attach_changes_nothing_unless_all_is_proven() {
+    type Prepare = fn(&Kernel);
+    let cases: [(&str, Prepare); 12] = [
+        ("host veth ownership not proven", |k| {
+            *k.veth.borrow_mut() = Some((None, None));
+        }),
+        ("host veth ownership not proven", |k| {
+            let other = member_token("c1").replace("0001", "0002");
+            *k.veth.borrow_mut() = Some((Some(other), Some(BRIDGE)));
+        }),
+        ("host veth is attached elsewhere", |k| {
+            *k.veth.borrow_mut() = Some((Some(member_token("c1")), Some(8)));
+        }),
+        ("host veth is attached elsewhere", |k| {
+            *k.base.bridge.borrow_mut() = Br::Alias(Some(OTHER_TOKEN.to_owned()));
+        }),
+        ("host veth is attached elsewhere", |k| {
+            *k.base.bridge.borrow_mut() = Br::Absent;
+        }),
+        ("host veth cannot be read (TIMEOUT)", |k| {
+            *k.veth.borrow_mut() = None;
+            k.base.veth_err.set(Some(NetErrorCode::Timeout));
+        }),
+        (
+            "netns pin ownership not proven (FAILED_PRECONDITION)",
+            |k| *k.pin.borrow_mut() = Some(member_token("c2")),
+        ),
+        (
+            "netns pin ownership not proven (FAILED_PRECONDITION)",
+            |k| k.base.pin_dir_actual.set((7, 12)),
+        ),
+        ("port rules remain", |k| {
+            *k.base.dnat_targets.borrow_mut() = Ok(vec![Ipv4Addr::new(10, 0, 0, 2)]);
+        }),
+        ("port rules cannot be read (DATA_LOSS)", |k| {
+            *k.base.dnat_targets.borrow_mut() = Err(NetErrorCode::DataLoss);
+        }),
+        ("record has no netns directory identity", |_| {}),
+        ("record is from another network", |_| {}),
+    ];
+    for (what, prepare) in cases {
+        let kernel = Kernel::crashed(Some(Some(BRIDGE)), true);
+        prepare(&kernel);
+        let intent = match what {
+            "record has no netns directory identity" => member_intent_nodir("c1", 2),
+            "record is from another network" => {
+                let token = member_token("c1").replace(TOKEN, OTHER_TOKEN);
+                MemberIntent::new(mid("c1"), ep("c1"), pfx([10, 0, 0, 2], 24), &token).unwrap()
+            }
+            _ => member_intent("c1", 2),
+        };
+        let failure = kernel.reclaim(&intent).expect_err(what);
+        assert_eq!(failure.code(), NetErrorCode::FailedPrecondition, "{what}");
+        assert_eq!(
+            failure.error.message(),
+            format!("unfinished attach left resources: {what}; manual reclaim required")
+        );
+        assert_eq!(failure.step, DeleteStep::Validate, "{what}");
+        assert_eq!(failure.report, NetworkDeleteReport::default(), "{what}");
+        assert!(kernel.log.borrow().is_empty(), "{what}");
+    }
+}
+
+/// NET-1・#5833: 別のメンバー宛ての DNAT は妨げない。
+#[test]
+fn net1_5833_pending_attach_ignores_port_rules_of_other_members() {
+    let kernel = Kernel::crashed(None, true);
+    *kernel.base.dnat_targets.borrow_mut() = Ok(vec![Ipv4Addr::new(10, 0, 0, 3)]);
+    assert!(kernel.reclaim(&member_intent("c1", 2)).is_ok());
+}
+
+/// NET-1・REPAIR-4・#5833: 証明の後の削除の失敗は、手順と取り残しを報告する。原因が消えれば再実行で収束する。
+#[test]
+fn net1_5833_pending_attach_reports_leftovers_and_converges() {
+    let intent = member_intent("c1", 2);
+    let host = VethNames::derive(&ep("c1")).unwrap().host().clone();
+    let pin = DeleteResource::Netns(PathBuf::from("/run/fc-test-ns/c1"));
+    for (op, code, step, leftover) in [
+        (
+            "veth",
+            NetErrorCode::Timeout,
+            DeleteStep::DeleteVeth,
+            vec![
+                (DeleteResource::Veth(host), ResourceState::Unknown),
+                (pin.clone(), ResourceState::Unknown),
+            ],
+        ),
+        (
+            "pin",
+            NetErrorCode::PermissionDenied,
+            DeleteStep::UnpinNetns,
+            vec![(pin, ResourceState::Present)],
+        ),
+    ] {
+        let kernel = Kernel::crashed(Some(None), true);
+        kernel.fails.set(Some((op, code)));
+        let failure = kernel.reclaim(&intent).expect_err(op);
+        assert_eq!((failure.code(), failure.step), (code, step), "{op}");
+        assert_eq!(failure.report.leftover, leftover, "{op}");
+        kernel.fails.set(None);
+        assert!(kernel.reclaim(&intent).is_ok(), "{op}");
+        assert_eq!(*kernel.log.borrow(), ["veth", "pin"], "{op}");
+    }
+}

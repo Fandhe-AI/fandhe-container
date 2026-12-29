@@ -89,19 +89,19 @@ pub fn install_binary_at(rootfs: &Path, dest_name: &str, dirs: &[&str]) -> Resul
 /// ホストの `/bin/sh` のローダと共有ライブラリを、rootfs の同じ絶対パスへ置く。rootfs で `/bin/sh` を動かす試験用。
 ///
 /// 静的リンク（musl）の試験バイナリでは [`install_binary_at`] が何も置かず、動的リンクの `/bin/sh` の exec が
-/// `ENOENT` になる。
+/// `ENOENT` になる。`run` は子を期限つきで実行して回収する（取り込み元の `reap::output_within`。REPAIR-5）。
 #[allow(dead_code)] // 使うのは supervisor_bin_real だけ
-pub fn install_host_sh_libraries(rootfs: &Path) -> Result<(), String> {
+pub fn install_host_sh_libraries(
+    rootfs: &Path,
+    run: impl FnOnce(&mut std::process::Command) -> Result<std::process::Output, String>,
+) -> Result<(), String> {
     let sh = std::fs::canonicalize("/bin/sh").map_err(|e| format!("canonicalize sh: {e}"))?;
     let bytes = std::fs::read(&sh).map_err(|e| format!("read sh: {e}"))?;
     // 組み込みだけで読み、別のプログラムでなく sh 自身の maps を得る。
-    let out = std::process::Command::new(&sh)
-        .args([
-            "-c",
-            r#"while read -r l; do echo "$l"; done </proc/self/maps"#,
-        ])
-        .output()
-        .map_err(|e| format!("run sh: {e}"))?;
+    let out = run(std::process::Command::new(&sh).args([
+        "-c",
+        r#"while read -r l; do echo "$l"; done </proc/self/maps"#,
+    ]))?;
     let maps = String::from_utf8(out.stdout).map_err(|e| format!("sh maps: {e}"))?;
     if !out.status.success() || maps.is_empty() {
         return Err(format!("read the maps of sh: {}", out.status));

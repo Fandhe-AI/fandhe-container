@@ -48,9 +48,22 @@ MVP のリソース制限が cgroups v2 単独対応であることと、非対�
 
 - PID 1 は `clone3` の `CLONE_INTO_CGROUP` で、最初からコンテナの cgroup の中に作る。作ってから `cgroup.procs` へ書く形は、カーネルの RCU の待ちで起動が数 ms 延びるため。参加の段は読み戻しの確認だけを行い、自分の PID が無ければ exec しない
 - CPU の上限が 0.5 未満のコンテナだけは、作ってから参加する。中に作ると準備の CPU 時間も上限に数えられ、`--cpus 0.05` で 25〜128 ms 延びたため。境は `crates/core/src/cgroups.rs` の `START_INSIDE_MIN_CPU_MILLIS`
+- メモリの上限（`memory.max`）が 16 MiB 未満のコンテナも、作ってから参加する。中に作ると準備のメモリも上限に数えられ、起動できる下限が上がるため（下の計測）。境は同じファイルの `START_INSIDE_MIN_MEMORY_BYTES`
 - libc が musl のとき（macOS のゲスト向けのバイナリ）も、作ってから参加する（SEC-1）。musl の `abort` は控えのスレッド番号へ SIGABRT を送り、`clone3` の子では控えが親の番号のままなので、PID namespace を共有する pod の別のプロセスに届きうるため。glibc は番号を取り直すので当たらない。musl での起動の短縮は無い
 - `clone3` が断られたら起動を失敗させ（段 `cgroup_join`。消えた cgroup は `NOT_FOUND`）、cgroup の外で作り直さない。プロセス数の上限とメモリ不足は `fork` でも起きるので段 `spawn`
-- 中に作る場合、rootfs の準備のメモリと CPU 時間もコンテナの分に数えられる。`memory.max` がごく小さいと、準備の途中でメモリ不足になり起動が失敗しうる（16 MiB で起動することは `production_launcher` のシナリオ B3 で確かめている。それ未満は未確認）
+- 中に作る場合、rootfs の準備のメモリと CPU 時間もコンテナの分に数えられる。境の 16 MiB で起動することは `production_launcher` のシナリオ B3 で確かめている
+
+起動できる `memory.max` の下限の計測（#6029。[run](https://github.com/Fandhe-AI/fandhe-container/actions/runs/52498213501)。GitHub の runner 4 台: x86_64 3 台・arm64 1 台、カーネル 7.0。終了コードを返すだけの静的な実行ファイルを、台ごとに各 10 回起動）。値は 4 台とも 10 回全部が起動した最小の大きさで、これより小さいと失敗が混ざる。
+
+| 条件 | 作ってから参加 | 最初から中に作る |
+| ---- | ---- | ---- |
+| 複製の rootfs | 128 KiB | 512 KiB |
+| overlay の rootfs | 160 KiB | 512 KiB |
+| overlay・swap なし | 160 KiB | 512 KiB |
+| overlay・`--init` | 512 KiB | 1 MiB |
+| overlay・bind mount 40 個 | 160 KiB | 1 MiB |
+
+準備のメモリはマウントの数などで増えるため、全部起動した 1 MiB ではなく、余裕を見て 16 MiB を境にした。
 
 ## exec 用の子 cgroup と `cgroup.kill`（SUP-6・SUP-4・TASK-163 追補・#1466）
 

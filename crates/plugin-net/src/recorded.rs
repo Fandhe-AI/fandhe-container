@@ -40,11 +40,9 @@ use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
 use fandhe_container_net::netns::ContainerNetns;
 use fandhe_container_net::network::recorded::{
     RecordedError, attach_container_recorded, create_network_recorded, delete_network_recorded,
-    detach_member_recorded,
+    detach_member_recorded, require_no_attach_claim,
 };
-use fandhe_container_net::network::{
-    ContainerAttachSpec, EndpointId, NetworkCreateSpec, PortRegistry,
-};
+use fandhe_container_net::network::{ContainerAttachSpec, NetworkCreateSpec, PortRegistry};
 pub use fandhe_container_net::network_store::netns_dir;
 use fandhe_container_net::network_store::{
     HostGeneration, InstallMode, MemberId, NetworkDefinition, NetworkLockGuard, NetworkStore,
@@ -207,7 +205,8 @@ impl RpcNetwork for RecordedNetwork {
                     }
                 });
             };
-            check_no_claim(guard, &endpoint)?;
+            // net の接続も同じ判定をするが、断るときに netns の置き場を作らないよう先に確かめる。
+            require_no_attach_claim(guard, &endpoint).map_err(store_error)?;
             let (route, nft) = self.open_sockets()?;
             check_same_netns(guard, &nft.host_generation().map_err(store_error)?)?;
             ensure_dir(&dir)?;
@@ -247,7 +246,8 @@ impl RpcNetwork for RecordedNetwork {
         let endpoint = to_endpoint(req.container())?;
         let member = MemberId::new(req.container().as_str()).map_err(store_error)?;
         self.with_locked(req.network(), |_, guard| {
-            check_no_claim(guard, &endpoint)?;
+            // メンバーの記録が無くても、請求書が残る間は「接続していない」（`NotFound`）と答えない。
+            require_no_attach_claim(guard, &endpoint).map_err(store_error)?;
             let (route, nft) = self.open_sockets()?;
             detach_member_recorded(
                 &route,
@@ -284,19 +284,6 @@ fn ensure_dir(dir: &Path) -> Result<(), TraitError> {
         )),
         _ => Ok(()),
     }
-}
-
-/// 接続の失敗の請求書が残るコンテナを断る。net の接続は請求書を見ないため、通すと接続には成功し、以後の切り離しと削除が
-/// 請求書を理由に断られ続ける（#5834）。切り離しでは「接続していない」（`NotFound`）と区別する。
-fn check_no_claim(guard: &NetworkLockGuard<'_>, endpoint: &EndpointId) -> Result<(), TraitError> {
-    let reclaim = guard.reclaim_records().map_err(store_error)?;
-    if reclaim.attach.iter().any(|c| c.endpoint() == endpoint) {
-        return Err(TraitError::new(
-            ErrorCode::FailedPrecondition,
-            "endpoint has a pending reclaim record",
-        ));
-    }
-    Ok(())
 }
 
 /// 作成済みの記録があるのにカーネルの bridge・テーブルが無い接続の失敗を `FailedPrecondition` にする。`NotFound` のままだと、

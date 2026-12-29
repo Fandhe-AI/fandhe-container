@@ -925,6 +925,12 @@ impl ContainerCgroup {
 /// 数で増えるため、余裕を見て 0.5 を境にする。これ未満は、準備の後に参加する従来の順のままにする。
 const START_INSIDE_MIN_CPU_MILLIS: u64 = 500;
 
+/// PID 1 を最初からコンテナの cgroup の中に作る、`memory.max` の下限（バイト。SUP-13・CORE-10・#6029）。
+///
+/// 中に作ると準備のメモリも上限に数えられ、起動できる下限が上がる（計測は `docs/design/cgroups.md`）。準備の量は
+/// マウントの数で増えるため、前後とも全部起動した 1 MiB より広く取る。これ未満は、作ってから参加する順のままにする。
+const START_INSIDE_MIN_MEMORY_BYTES: u64 = 16 << 20;
+
 /// fork 後の子プロセスが自分自身をコンテナ用子 cgroup へ参加させるためのフック（CORE-3・TASK-32.4）。
 ///
 /// 本番の起動は、可能なら `start_inside` で PID 1 を最初から cgroup の中に作る（#6022）。そのとき参加の段は
@@ -968,11 +974,12 @@ fn verify_joined(pid: u32, text: &str) -> Result<(), CgroupError> {
 impl CgroupJoin {
     /// PID 1 をこの cgroup の中に作るための fd（`CLONE_INTO_CGROUP` 用の複製）を返す（CORE-3・CORE-10・#6022）。
     ///
-    /// `None` は「従来どおり、作ってから参加する」で、CPU の上限が [`START_INSIDE_MIN_CPU_MILLIS`] 未満のときと、
-    /// libc が musl のとき（[`sys::CLONE_INTO_CGROUP_USABLE`]）だけ。
+    /// `None` は「従来どおり、作ってから参加する」で、CPU の上限が [`START_INSIDE_MIN_CPU_MILLIS`] 未満のとき、
+    /// メモリの上限が [`START_INSIDE_MIN_MEMORY_BYTES`] 未満のとき、libc が musl のとき
+    /// （[`sys::CLONE_INTO_CGROUP_USABLE`]）だけ。
     /// `Some` を返した後は、呼び出し側はその fd で PID 1 を作るか、起動を失敗させる（参加の段はもう書き込まない）。
-    /// 見るのは自分の `cpu.max` だけで、親の cgroup の上限は見ない（親が小さいときに延びるのは起動時間だけ）。
-    /// `cpu.max` が無いのは、cpu controller が無効（上限なし）か cgroup が消えたとき。後者は `clone3` が断る。
+    /// 見るのは自分の `cpu.max` と `memory.max` だけで、親の cgroup の上限は見ない（親にはどちらの順でも数えられる）。
+    /// ファイルが無いのは、controller が無効（上限なし）か cgroup が消えたとき。後者は `clone3` が断る。
     pub(crate) fn start_inside(&mut self) -> Result<Option<OwnedFd>, CgroupError> {
         if !sys::CLONE_INTO_CGROUP_USABLE {
             return Ok(None);
@@ -982,6 +989,16 @@ impl CgroupJoin {
             Ok(text) => {
                 let limit = cpu::CpuMax::parse(&text).map_err(|e| CgroupError { step, ..e })?;
                 if !limit.allows_millis(START_INSIDE_MIN_CPU_MILLIS) {
+                    return Ok(None);
+                }
+            }
+            Err(e) if e.code == ErrorCode::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match read_iface(step, self.fd.as_fd(), "memory.max", SMALL_FILE_LIMIT) {
+            Ok(text) => {
+                let limit = parse_kernel_limit(&text).map_err(|e| CgroupError { step, ..e })?;
+                if matches!(limit, MemoryLimit::Bytes(n) if n < START_INSIDE_MIN_MEMORY_BYTES) {
                     return Ok(None);
                 }
             }
@@ -2432,6 +2449,31 @@ mod tests {
             inside(Some("broken\n")),
             Err((ErrorCode::FailedPrecondition, CgroupStep::JoinContainer))
         );
+    }
+
+    /// SUP-13・CORE-3・#6029: メモリの上限が 16 MiB 以上（または上限なし）のときだけ PID 1 を cgroup の中に作る。
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn sup13_6029_start_inside_is_split_at_16_mib() {
+        let tmp = TmpDir::new("inside-memory");
+        let inside = |memory_max: &str| {
+            std::fs::write(tmp.0.join("memory.max"), memory_max).unwrap();
+            let mut join = join_for(&tmp.0);
+            let fd = join.start_inside().map_err(|e| (e.code, e.step))?;
+            assert_eq!(fd.is_some(), join.started_inside);
+            Ok(fd.is_some())
+        };
+        assert_eq!(inside("max\n"), Ok(true));
+        assert_eq!(inside("16777216\n"), Ok(true));
+        assert_eq!(inside("16773120\n"), Ok(false));
+        assert_eq!(inside("0\n"), Ok(false));
+        assert_eq!(
+            inside("broken\n"),
+            Err((ErrorCode::FailedPrecondition, CgroupStep::JoinContainer))
+        );
+        // CPU の上限が小さければ、メモリの上限が無くても中に作らない。
+        std::fs::write(tmp.0.join("cpu.max"), "49999 100000\n").unwrap();
+        assert_eq!(inside("max\n"), Ok(false));
     }
 
     /// SEC-1・CORE-3・#6022: musl では PID 1 を中に作らず（従来の参加のまま）、`clone3` の入口も子を作らずに断る。

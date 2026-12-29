@@ -1425,8 +1425,13 @@ mod linux {
         scenario_a_normal(&env, expected_cgroup, tag);
         scenario_b_failed_launch_leaves_nothing(&env, tag);
         scenario_b2_vanished_cgroup_leaves_nothing(&env, gone, tag);
-        for cpu_quota_us in [50_000, 49_999] {
-            scenario_b3_pids_max_one(&env, container, expected_cgroup, cpu_quota_us, tag);
+        for (cpu_quota_us, memory_max, inside) in [
+            (50_000, 16 << 20, true),
+            (49_999, 16 << 20, false),
+            (50_000, (16 << 20) - (64 << 10), false),
+        ] {
+            let limits = (cpu_quota_us, memory_max);
+            scenario_b3_pids_max_one(&env, container, expected_cgroup, limits, inside, tag);
         }
         scenario_c_multithreaded_refused(&env, tag);
         scenario_dropped_handle_confirmed(&env, tag);
@@ -1745,14 +1750,15 @@ mod linux {
     /// シナリオ B3 が上限を書く controller。
     const B3_CONTROLLERS: [Controller; 3] = [Controller::Pids, Controller::Memory, Controller::Cpu];
 
-    /// シナリオ B3（SUP-13・CORE-3・#6022）: `pids.max` が 1・`memory.max` が 16 MiB の cgroup でもコンテナは起動し、PID 1 がその
-    /// 1 つに数えられ、終了後に何も残らない（中間プロセスは枠を使わない）。CPU の上限 `cpu_quota_us`（周期 100 ms）は、PID 1 を
-    /// cgroup の中に作る 0.5 と、作ってから参加する 0.5 未満の両方で呼ぶ。
+    /// シナリオ B3（SUP-13・CORE-3・#6022・#6029）: `pids.max` が 1 の cgroup でもコンテナは起動し、PID 1 がその 1 つに数えられ、
+    /// 終了後に何も残らない（中間プロセスは枠を使わない）。CPU の上限（周期 100 ms の µs）と `memory.max`（バイト）は、PID 1 を
+    /// cgroup の中に作る境（0.5 CPU・16 MiB。`inside` が真）と、作ってから参加するそれぞれの直下で呼ぶ。
     fn scenario_b3_pids_max_one(
         env: &Env,
         container: &ContainerCgroup,
         expected_cgroup: &str,
-        cpu_quota_us: u64,
+        (cpu_quota_us, memory_bytes): (u64, u64),
+        inside: bool,
         tag: u32,
     ) {
         let set_pids_max = |limit: PidsMax| {
@@ -1770,16 +1776,15 @@ mod linux {
             assert_eq!(container.set_cpu_max(&env.recorder, &limit), Ok(limit));
         };
         set_pids_max(PidsMax::count(1).expect("pids.max of 1"));
-        set_memory_and_cpu(MemoryLimit::Bytes(16 << 20), CpuQuota::Micros(cpu_quota_us));
-        assert_pid1_child_of_clone3(
-            container,
-            expected_cgroup,
-            STARTS_INSIDE && cpu_quota_us >= 50_000,
+        set_memory_and_cpu(
+            MemoryLimit::Bytes(memory_bytes),
+            CpuQuota::Micros(cpu_quota_us),
         );
-        let bundle = Bundle::new(&format!("b3{cpu_quota_us}"));
+        assert_pid1_child_of_clone3(container, expected_cgroup, STARTS_INSIDE && inside);
+        let bundle = Bundle::new(&format!("b3{cpu_quota_us}m{memory_bytes}"));
         let ld = make_rootfs(&bundle.rootfs(), true);
         write_config(&bundle, &ld, &[], json!([]));
-        let id = ContainerId::new(format!("plb3{cpu_quota_us}{tag}")).expect("id");
+        let id = ContainerId::new(format!("plb3{cpu_quota_us}m{memory_bytes}t{tag}")).expect("id");
         do_create(env, &bundle, &id);
         wait_single_thread();
         let started = start(

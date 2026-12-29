@@ -53,7 +53,7 @@
 //!
 //! pivot 後はホストの `/sys/fs/cgroup` が見えないため、参加フックは fork 前に確保した cgroup ディレクトリの `OwnedFd`
 //! 経由で `cgroup.procs` へ書く。本番 launcher からの結線は `ProductionLauncher` の `cgroup_join_source`。
-//! 本番は、CPU の上限が小さくない限り PID 1 を最初から cgroup の中に作り（[`StagePipeline::start_inside_cgroup`]。#6022）、
+//! 本番は、CPU とメモリの上限が小さくない限り PID 1 を最初から cgroup の中に作り（[`StagePipeline::start_inside_cgroup`]。#6022）、
 //! この段は書き込まずに読み戻しの確認だけを行う。
 
 use std::fmt;

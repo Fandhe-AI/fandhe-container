@@ -11,25 +11,28 @@ const VETH: u32 = 10;
 const BRIDGE: u32 = 7;
 
 /// 消せる資源を持つカーネルの代役。`log` は状態を変えた操作の順序。
-struct Kernel {
-    base: Fake,
+pub(super) struct Kernel {
+    pub(super) base: Fake,
     /// host veth の別名と master。
-    veth: RefCell<Option<(Option<String>, Option<u32>)>>,
+    pub(super) veth: RefCell<Option<(Option<String>, Option<u32>)>>,
     /// pin の所有トークン。
-    pin: RefCell<Option<String>>,
+    pub(super) pin: RefCell<Option<String>>,
     /// 失敗させる操作（`veth` / `pin`）と、その分類。
-    fails: Cell<Option<(&'static str, NetErrorCode)>>,
-    log: RefCell<Vec<String>>,
+    pub(super) fails: Cell<Option<(&'static str, NetErrorCode)>>,
+    /// 状態を変える操作をこの回数だけ済ませたら、全体の期限を過ぎたことにする。
+    pub(super) expires_after: Cell<usize>,
+    pub(super) log: RefCell<Vec<String>>,
 }
 
 impl Kernel {
     /// 接続のどこで落ちたかを、残った veth の master（`None` は veth なし）と pin の有無で表す。
-    fn crashed(veth: Option<Option<u32>>, pin: bool) -> Self {
+    pub(super) fn crashed(veth: Option<Option<u32>>, pin: bool) -> Self {
         Self {
             base: Fake::owned(),
             veth: RefCell::new(veth.map(|master| (Some(member_token("c1")), master))),
             pin: RefCell::new(pin.then(|| member_token("c1"))),
             fails: Cell::new(None),
+            expires_after: Cell::new(usize::MAX),
             log: RefCell::new(Vec::new()),
         }
     }
@@ -97,6 +100,9 @@ impl PendingAttachOps for Kernel {
         self.change("veth")?;
         *self.veth.borrow_mut() = None;
         Ok(())
+    }
+    fn deadline_exceeded(&self) -> bool {
+        self.log.borrow().len() >= self.expires_after.get()
     }
 }
 

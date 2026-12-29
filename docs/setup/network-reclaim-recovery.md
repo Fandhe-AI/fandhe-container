@@ -198,7 +198,7 @@ root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・vet
 
 見分け方（すべてが当てはまると、この拒否で資源が残っている）:
 
-1. 戻り値が `RecordedError::Store` で、`message` が `container does not match the member record` / `network has an unreconciled operation` / `recorded nft handles belong to another boot or network namespace` / `network operations need the exclusive network lock` / `member not found` のいずれか
+1. 戻り値が `RecordedError::Store` で、`message` が `container does not match the member record` / `network has an unreconciled operation` / `recorded nft handles belong to another boot or network namespace` / `network operations need the exclusive network lock` / `member not found` / `endpoint has a pending reclaim record`（同じ endpoint の請求書も残っている）のいずれか
 2. `<状態ルート>/…/@networks/<ネットワーク名>/members/<メンバー ID>` が残っている（`member not found` は無い）
 3. `<netns_dir>/<endpoint>`（nsfs のマウント）と `<netns_dir>/.owned/<endpoint>` が残っている
 4. host veth の別名が `<token>/ep/<endpoint>/g/<世代>` のまま残っている（`ip -o link show` の `alias`）

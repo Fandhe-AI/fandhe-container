@@ -1,20 +1,21 @@
-//! 接続の途中で落ち、意図記録だけが残ったメンバーの回収（NET-1・SEC-1・REPAIR-4）。
+//! 接続の途中で落ちて残った host veth と netns の pin の回収（NET-1・SEC-1・REPAIR-4）。
 //!
-//! 役割: `network::recorded` の記録だけからの detach が、確定記録は無く意図記録があるときに呼ぶ。
-//! - 消すのは host veth と netns の pin だけ。どちらも、意図記録の所有トークン（接続ごとに違う）と一致するものに限る
+//! 役割: `network::recorded` が、確定記録の無い接続の残りを片付けるときに呼ぶ。入力は次のどちらか。
+//! - 意図記録（[`reclaim_pending_attach`]）と、接続の失敗で残った請求書（[`reclaim_claimed_attach`]）
+//! - 消すのは host veth と pin だけ。どちらも、その接続の所有トークン（接続ごとに違う）と一致するものに限る
 //! - 先に全部を証明し、1 つでも証明できなければ何も変えずに `FailedPrecondition` で断る（手動回収は
 //!   `docs/setup/network-reclaim-recovery.md`）
-//! - 途中で失敗しても意図記録は残る。各段は「既に無い」を回収済みとして扱うので、再実行で収束する
+//! - 途中で失敗しても記録は残る。各段は「既に無い」を回収済みとして扱うので、再実行で収束する
 //!
-//! 前提（呼び出し元が確かめる）: 排他ロック、`realized` の世代が現在と同じ、確定記録も請求書も無い。
+//! 前提（呼び出し元が確かめる）: 排他ロック、`realized` の世代が現在と同じ、確定記録が無い（意図記録なら請求書も）。
 //! 稼働中の接続の pin と veth も所有の証明には通るため、確定記録があるメンバーに使ってはならない。
 
 use super::*;
 use crate::netns::{self, ContainerNetns};
 use crate::network::delete::{DeleteOps as _, fail, state_of};
 use crate::network::{
-    DeleteResource, DeleteStep, NetworkDeleteError, NetworkDeleteReport, ResourceState,
-    host_token_is_for,
+    DeleteResource, DeleteStep, FailedAttachClaim, NetworkDeleteError, NetworkDeleteReport,
+    ResourceState, host_owner_token, host_token_is_for,
 };
 use crate::network_store::MemberIntent;
 
@@ -36,6 +37,8 @@ pub(super) trait PendingAttachOps: ReconcileOps {
     ) -> Result<(), NetError>;
     /// ifindex 指定で link を消す（veth は peer も消える）。
     fn delete_link(&self, link: IfIndex) -> Result<(), NetError>;
+    /// 全体の期限を過ぎたか（REPAIR-5）。
+    fn deadline_exceeded(&self) -> bool;
 }
 
 impl PendingAttachOps for LinuxReconcileOps<'_> {
@@ -60,6 +63,10 @@ impl PendingAttachOps for LinuxReconcileOps<'_> {
     fn delete_link(&self, link: IfIndex) -> Result<(), NetError> {
         self.inner.delete_link(link)
     }
+
+    fn deadline_exceeded(&self) -> bool {
+        self.inner.deadline_exceeded()
+    }
 }
 
 /// 証明できなかったときの拒否。`what` は固定文言で、アドレス・トークン・名前を載せない。
@@ -71,21 +78,24 @@ fn unproven(what: &str, cause: Option<&NetError>) -> NetError {
     )
 }
 
-/// 所有の証明を終えた回収の対象。
-struct Proven {
-    names: VethNames,
-    /// 残っている host veth。無ければ `None`。
-    veth: Option<IfIndex>,
-    dir: NetnsDirRecord,
+/// 所有の証明を終えた回収の対象。`None` は、記録が残りとして挙げていない資源。
+struct Proven<'a> {
+    endpoint: &'a EndpointId,
+    /// 接続の所有トークン。
+    token: &'a str,
+    /// host veth の名前と、残っていればその ifindex。
+    veth: Option<(IfName, Option<IfIndex>)>,
+    /// pin の置き場。
+    dir: Option<NetnsDirRecord>,
 }
 
-fn prove<O: PendingAttachOps>(
+/// 意図記録の接続の残りを証明する。
+fn prove_intent<'a, O: PendingAttachOps>(
     ops: &O,
     realized: &RealizedRecord,
-    intent: &MemberIntent,
-) -> Result<Proven, NetError> {
+    intent: &'a MemberIntent,
+) -> Result<Proven<'a>, NetError> {
     let network = NetworkResourceNames::derive(realized.name())?;
-    let names = VethNames::derive(intent.endpoint())?;
     if !host_token_is_for(realized.token(), intent.endpoint(), intent.token()) {
         return Err(unproven("record is from another network", None));
     }
@@ -100,28 +110,159 @@ fn prove<O: PendingAttachOps>(
     if !matches!(intent.address().addr(), std::net::IpAddr::V4(a) if !targets.contains(&a)) {
         return Err(unproven("port rules remain", None));
     }
+    prove_resources(
+        ops,
+        realized,
+        intent.endpoint(),
+        intent.token(),
+        true,
+        Some(dir),
+    )
+}
 
-    ops.prove_pin(&dir, intent.endpoint(), intent.token())
-        .map_err(|e| unproven("netns pin ownership not proven", Some(&e)))?;
-
-    let veth = match ops.link_attachment(names.host()) {
-        Err(e) if e.code() == NetErrorCode::NotFound => None,
-        Err(e) => return Err(unproven("host veth cannot be read", Some(&e))),
-        Ok(link) => {
-            if link.alias.as_deref() != Some(intent.token()) {
-                return Err(unproven("host veth ownership not proven", None));
-            }
-            // bridge へつなぐ前に落ちていれば master は無い。あれば自分の bridge に限る。
-            if let Some(master) = link.master
-                && !matches!(prove_bridge(ops, network.bridge(), realized.token()),
-                    Proof::Owned(bridge) if bridge == master)
-            {
-                return Err(unproven("host veth is attached elsewhere", None));
-            }
-            Some(link.index)
+/// 請求書の接続の残りを証明する。`token` は請求書から組んだ接続の所有トークン、`dir` は固定設定の置き場の今の識別子
+/// （検査に通らなければ `None`）。条件と理由は `docs/design/network-wiring.md` の D11「請求書の回収」。
+fn prove_claim<'a, O: PendingAttachOps>(
+    ops: &O,
+    realized: &RealizedRecord,
+    claim: &'a FailedAttachClaim,
+    token: &'a str,
+    dir: Option<NetnsDirRecord>,
+) -> Result<Proven<'a>, NetError> {
+    if claim.token() != realized.token() {
+        return Err(unproven("record is from another network", None));
+    }
+    // アドレス・ポート予約・DNAT が残りうる。消してよいかを請求書だけでは決められない（NET-3）。
+    if claim.includes_quarantine() {
+        return Err(unproven("address or port rules are held", None));
+    }
+    let dir = if claim.includes_netns() {
+        let dir = dir.ok_or_else(|| unproven("netns directory cannot be verified", None))?;
+        // 別の置き場を見て「pin は無い」と誤らないよう、控えた pin と同じファイルシステムかを見る。
+        let pin = claim
+            .pin()
+            .ok_or_else(|| unproven("record has no netns pin identity", None))?;
+        if pin.dev != dir.dir_id().0 {
+            return Err(unproven("netns directory is not the recorded one", None));
         }
+        Some(dir)
+    } else {
+        None
     };
-    Ok(Proven { names, veth, dir })
+    prove_resources(
+        ops,
+        realized,
+        claim.endpoint(),
+        token,
+        claim.includes_veth(),
+        dir,
+    )
+}
+
+/// pin（`dir` があるとき）と host veth（`veth` のとき）が、`token` の接続のものか、または無いことを確かめる。何も変えない。
+fn prove_resources<'a, O: PendingAttachOps>(
+    ops: &O,
+    realized: &RealizedRecord,
+    endpoint: &'a EndpointId,
+    token: &'a str,
+    veth: bool,
+    dir: Option<NetnsDirRecord>,
+) -> Result<Proven<'a>, NetError> {
+    let names = VethNames::derive(endpoint)?;
+    if let Some(dir) = &dir {
+        ops.prove_pin(dir, endpoint, token)
+            .map_err(|e| unproven("netns pin ownership not proven", Some(&e)))?;
+    }
+    let veth = if veth {
+        Some((
+            names.host().clone(),
+            prove_veth(ops, realized, names.host(), token)?,
+        ))
+    } else {
+        None
+    };
+    Ok(Proven {
+        endpoint,
+        token,
+        veth,
+        dir,
+    })
+}
+
+/// 名前 `host` の link が `token` の接続の host veth なら ifindex、無ければ `None`。
+fn prove_veth<O: PendingAttachOps>(
+    ops: &O,
+    realized: &RealizedRecord,
+    host: &IfName,
+    token: &str,
+) -> Result<Option<IfIndex>, NetError> {
+    let link = match ops.link_attachment(host) {
+        Err(e) if e.code() == NetErrorCode::NotFound => return Ok(None),
+        Err(e) => return Err(unproven("host veth cannot be read", Some(&e))),
+        Ok(link) => link,
+    };
+    if link.alias.as_deref() != Some(token) {
+        return Err(unproven("host veth ownership not proven", None));
+    }
+    // bridge へつなぐ前に落ちていれば master は無い。あれば自分の bridge に限る。
+    let network = NetworkResourceNames::derive(realized.name())?;
+    if let Some(master) = link.master
+        && !matches!(prove_bridge(ops, network.bridge(), realized.token()),
+            Proof::Owned(bridge) if bridge == master)
+    {
+        return Err(unproven("host veth is attached elsewhere", None));
+    }
+    Ok(Some(link.index))
+}
+
+/// 証明を終えた資源を host veth → pin の順に消す。既に無いものは消したものとして報告する。
+///
+/// - エラー: 失敗した手順と取り残し。`expired` が真なら pin を外す前に `Timeout` で止める
+fn remove_proven<O: PendingAttachOps, N>(
+    ops: &O,
+    proven: Proven<'_>,
+    expired: impl Fn() -> bool,
+) -> Result<NetworkDeleteReport, NetworkDeleteError<N>> {
+    let mut report = NetworkDeleteReport::default();
+    let pin = proven.dir.map(|dir| {
+        let path = dir.path().join(proven.endpoint.as_str());
+        (dir, DeleteResource::Netns(path))
+    });
+    if let Some((host, index)) = proven.veth {
+        let link = DeleteResource::Veth(host);
+        match index.map_or(Ok(()), |index| ops.delete_link(index)) {
+            Err(e) if e.code() != NetErrorCode::NotFound => {
+                report.leftover.push((link, state_of(e.code())));
+                if let Some((_, pin)) = pin {
+                    report.leftover.push((pin, ResourceState::Unknown));
+                }
+                return Err(fail(e, DeleteStep::DeleteVeth, report, Vec::new()));
+            }
+            _ => report.removed.push(link),
+        }
+    }
+    let Some((dir, pin)) = pin else {
+        return Ok(report);
+    };
+    let unpinned = if expired() {
+        Err(timed_out())
+    } else {
+        ops.unpin(&dir, proven.endpoint, proven.token)
+    };
+    match unpinned {
+        Ok(()) => {
+            report.removed.push(pin);
+            Ok(report)
+        }
+        Err(e) => {
+            report.leftover.push((pin, state_of(e.code())));
+            Err(fail(e, DeleteStep::UnpinNetns, report, Vec::new()))
+        }
+    }
+}
+
+fn timed_out() -> NetError {
+    NetError::new(NetErrorCode::Timeout, "reclaim deadline exceeded")
 }
 
 /// 意図記録 `intent` の host veth と pin を、所有を証明してから消す（OS 非依存の手順）。前提はモジュール doc。
@@ -133,30 +274,37 @@ pub(super) fn reclaim_pending_attach_with<O: PendingAttachOps, N>(
     realized: &RealizedRecord,
     intent: &MemberIntent,
 ) -> Result<NetworkDeleteReport, NetworkDeleteError<N>> {
-    let mut report = NetworkDeleteReport::default();
-    let Proven { names, veth, dir } = match prove(ops, realized, intent) {
-        Ok(proven) => proven,
-        Err(e) => return Err(fail(e, DeleteStep::Validate, report, Vec::new())),
-    };
-    let link = DeleteResource::Veth(names.host().clone());
-    let pin = DeleteResource::Netns(dir.path().join(intent.endpoint().as_str()));
-    match veth.map_or(Ok(()), |index| ops.delete_link(index)) {
-        Err(e) if e.code() != NetErrorCode::NotFound => {
-            report.leftover.push((link, state_of(e.code())));
-            report.leftover.push((pin, ResourceState::Unknown));
-            return Err(fail(e, DeleteStep::DeleteVeth, report, Vec::new()));
-        }
-        _ => report.removed.push(link),
+    match prove_intent(ops, realized, intent) {
+        Ok(proven) => remove_proven(ops, proven, || false),
+        Err(e) => Err(rejected(e)),
     }
-    match ops.unpin(&dir, intent.endpoint(), intent.token()) {
-        Ok(()) => {
-            report.removed.push(pin);
-            Ok(report)
-        }
-        Err(e) => {
-            report.leftover.push((pin, state_of(e.code())));
-            Err(fail(e, DeleteStep::UnpinNetns, report, Vec::new()))
-        }
+}
+
+/// 何も変えずに断るときの失敗。
+fn rejected<N>(e: NetError) -> NetworkDeleteError<N> {
+    let report = NetworkDeleteReport::default();
+    fail(e, DeleteStep::Validate, report, Vec::new())
+}
+
+/// 接続の失敗で残った請求書 `claim` の host veth と pin を、全部の所有を証明してから消す（OS 非依存の手順）。
+///
+/// - 前提: モジュール doc。`dir` は [`prove_claim`]
+/// - 戻り値: 消したもの、または既に無かったものの報告。請求書は呼び出し元が消す
+/// - エラー: 証明できない、または証明の間に期限を過ぎたら、何も変えず `DeleteStep::Validate`。後の失敗は手順と取り残し
+pub(super) fn reclaim_claimed_attach_with<O: PendingAttachOps, N>(
+    ops: &O,
+    realized: &RealizedRecord,
+    claim: &FailedAttachClaim,
+    dir: Option<NetnsDirRecord>,
+) -> Result<NetworkDeleteReport, NetworkDeleteError<N>> {
+    let token = host_owner_token(claim.token(), claim.endpoint(), claim.generation());
+    let proven = prove_claim(ops, realized, claim, &token, dir);
+    if ops.deadline_exceeded() {
+        return Err(rejected(timed_out()));
+    }
+    match proven {
+        Ok(proven) => remove_proven(ops, proven, || ops.deadline_exceeded()),
+        Err(e) => Err(rejected(e)),
     }
 }
 
@@ -170,13 +318,38 @@ pub(crate) fn reclaim_pending_attach(
     intent: &MemberIntent,
     timeout: Duration,
 ) -> Result<NetworkDeleteReport, NetworkDeleteError<ContainerNetns>> {
-    let ops = LinuxReconcileOps {
+    reclaim_pending_attach_with(&bounded_ops(route, nft, timeout), realized, intent)
+}
+
+/// [`reclaim_claimed_attach_with`] の Linux 実装。`netns_dir` は接続時と同じ固定設定、`timeout` は全体で 1 つの期限（REPAIR-5）。
+///
+/// 権限は [`reclaim_pending_attach`] と同じ。
+pub(crate) fn reclaim_claimed_attach(
+    route: &NetlinkRouteSocket,
+    nft: &NetlinkNetfilterSocket,
+    realized: &RealizedRecord,
+    claim: &FailedAttachClaim,
+    netns_dir: &std::path::Path,
+    timeout: Duration,
+) -> Result<NetworkDeleteReport, NetworkDeleteError<ContainerNetns>> {
+    let ops = bounded_ops(route, nft, timeout);
+    let dir =
+        netns::pin_dir_identity(netns_dir).map(|id| NetnsDirRecord::new(netns_dir.to_owned(), id));
+    reclaim_claimed_attach_with(&ops, realized, claim, dir)
+}
+
+/// 今から `timeout` を全体の期限とするカーネル操作。
+fn bounded_ops<'a>(
+    route: &'a NetlinkRouteSocket,
+    nft: &'a NetlinkNetfilterSocket,
+    timeout: Duration,
+) -> LinuxReconcileOps<'a> {
+    LinuxReconcileOps {
         inner: LinuxDeleteOps {
             route,
             nft,
             timeout,
             deadline: Some(crate::sys::Deadline::after(timeout)),
         },
-    };
-    reclaim_pending_attach_with(&ops, realized, intent)
+    }
 }

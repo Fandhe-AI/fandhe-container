@@ -46,14 +46,14 @@
 //! - `detach_container_recorded` が記録との照合で拒否した場合、渡された `AttachedContainer` は破棄され、netns の pin・
 //!   host veth・DNAT は残る（fd が閉じるだけ）。渡されたコンテナと記録が同じものと証明できず、外すと別メンバーの pin を
 //!   外しうるため、あえて外さない。見分け方と回収は `docs/setup/network-reclaim-recovery.md`。メンバー記録が残る拒否は
-//!   `detach_member_recorded` で回収に収束できる
+//!   `detach_member_recorded` で回収に収束できる（同じ endpoint の請求書が残るときを除く）
 //!
 //! # 未実装範囲（REPAIR-3）
 //! - 記録の無い孤児 veth（意図記録も無いもの）の回収（link の全件 dump が前提）。残った `realized.intent` /
 //!   `members-intent/*` の照合は `network::reconcile` が Linux ラッパーの先頭で行う
 //! - 同じ boot で network namespace だけ違う記録の detach（資源が別 namespace で生きうる。手動回収）
-//! - `@networks` の経路で保留中の請求書を回収する結線は後続（#5834）。残る間は、その endpoint の接続・
-//!   記録だけからの切り離しと、ネットワークの削除を断る
+//! - `@networks` の経路で保留中の請求書を回収する `reclaim_attach_recorded` は、まだどこからも呼ばれない（結線は
+//!   後続。#5834）。請求書が残る間は、その endpoint の接続・切り離しと、ネットワークの削除を断る
 //!
 //! # 再起動後の PortRegistry の組み直し（NET-3・REPAIR-4・REPAIR-5）
 //! `rebuild_port_registry_recorded` が、全ネットワークのメンバー記録の `publish` 行（Active・解除中・墓標のすべて）と、
@@ -210,7 +210,7 @@ fn unreconciled() -> NetError {
 /// `endpoint` に回収待ちの請求書（`pending-reclaim/attach/`）が無いことを確かめる。読み取りだけで、何も変えない（NET-1・SEC-1）。
 ///
 /// 請求書が残るまま接続すると、接続には成功し、以後の記録だけからの切り離しと削除が請求書を理由に断られ続ける。
-/// 接続（`attach_container_recorded`）と記録だけからの切り離し（`detach_member_recorded` と再起動後の版）は自分で確かめる。
+/// 接続（`attach_container_recorded`）と切り離し（`detach_container_recorded`・`detach_member_recorded` と再起動後の版）は自分で確かめる。
 /// 呼び出し側が使うのは、それより前に資源（netns の置き場など）を作るときか、記録の無い `NotFound` より先に断るときに限る。
 ///
 /// - エラー: 残っていれば `FailedPrecondition`。記録を読めなければその分類
@@ -541,7 +541,8 @@ fn commit_attached<N>(
 ///
 /// 成功したらメンバー記録（と残っていれば意図記録）を消す。失敗して請求書があれば保存し、メンバー記録は残す
 /// （切り離しが完了していないため）。`CreatedNetwork::name_resolution` は記録に無いので既定値で復元する
-/// （切り離しは参照しない）。
+/// （切り離しは参照しない）。請求書を読めないか、同じ endpoint のものが残るときは
+/// `run` を呼ばずに断る（NET-1）。
 pub(crate) fn detach_recorded_with<E, F>(
     host: &HostGeneration,
     guard: &NetworkLockGuard<'_>,
@@ -572,6 +573,8 @@ where
             "container does not match the member record",
         )));
     }
+    // 確定記録だけを消すと、同じ接続の請求書が残って後の接続・削除を断り続ける。
+    require_no_attach_claim(guard, recorded.endpoint()).map_err(RecordedError::Store)?;
     let mut ipam = rebuild_ipam(&realized, &members, &intents).map_err(RecordedError::Store)?;
     let created = realized.to_created(NameResolution::default());
     match run(&created, &mut ipam) {
@@ -811,6 +814,57 @@ where
         .and_then(|_| guard.remove_member_intent(member_id))
     {
         Ok(_) => Ok(report),
+        Err(error) => Err(RecordedError::Uncommitted {
+            error,
+            value: Box::new(report),
+        }),
+    }
+}
+
+/// `endpoint` に残った請求書（接続の失敗で残った回収待ちの記録）を回収する本体（OS 非依存。NET-1・SEC-1・REPAIR-4）。
+///
+/// - 前提: `run` は、残りの全部を請求書の接続のものと証明してから消す（`reconcile::reclaim_claimed_attach`）
+/// - 戻り値: `run` の報告。請求書は消してある。意図記録が残っていれば触らず、記録だけからの切り離しに任せる
+/// - エラー: 請求書が無ければ `NotFound`。排他ロックでない・世代が違う・確定記録がある（稼働中の資源も証明に通る）
+///   ときは `run` を呼ばずに断る。`run` か請求書の削除に失敗したら請求書を残す（再実行で収束する）
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn reclaim_attach_recorded_with<E, F>(
+    host: &HostGeneration,
+    guard: &NetworkLockGuard<'_>,
+    endpoint: &EndpointId,
+    run: F,
+) -> Result<NetworkDeleteReport, RecordedError<E, NetworkDeleteReport>>
+where
+    F: FnOnce(&RealizedRecord, &FailedAttachClaim) -> Result<NetworkDeleteReport, E>,
+{
+    require_exclusive_guard(guard)?;
+    let realized = require_settled_current(guard, host)?;
+    let claims = guard.reclaim_records().map_err(RecordedError::Store)?;
+    let claim = claims
+        .attach
+        .iter()
+        .find(|c| c.endpoint() == endpoint)
+        .ok_or_else(|| {
+            RecordedError::Store(NetError::new(
+                NetErrorCode::NotFound,
+                "endpoint has no pending reclaim record",
+            ))
+        })?;
+    let members = guard.members().map_err(RecordedError::Store)?;
+    if members.iter().any(|m| m.endpoint() == endpoint) {
+        return Err(RecordedError::Store(precondition(
+            "endpoint with a pending reclaim record is still a member; manual reclaim required",
+        )));
+    }
+    let report = run(&realized, claim).map_err(RecordedError::Op)?;
+    let removed = guard.remove_reclaim_attach_if(claim).and_then(|removed| {
+        // ロックを取らない書き手が途中で替えた。
+        removed
+            .then_some(())
+            .ok_or_else(|| precondition("pending reclaim record changed during reclaim"))
+    });
+    match removed {
+        Ok(()) => Ok(report),
         Err(error) => Err(RecordedError::Uncommitted {
             error,
             value: Box::new(report),
@@ -1362,7 +1416,8 @@ mod linux {
     use crate::network::delete::member_detach::reclaim_member;
     use crate::network::delete::{ContainerDetachError, NetworkDeleteError};
     use crate::network::reconcile::{
-        delete_completed_by_reconcile, reclaim_pending_attach, reconcile_with_sockets,
+        delete_completed_by_reconcile, reclaim_claimed_attach, reclaim_pending_attach,
+        reconcile_with_sockets,
     };
     use crate::network::unpublish::{linux_delete_rule, linux_delete_rules, linux_table_info};
     use crate::network::{
@@ -1592,6 +1647,29 @@ mod linux {
         )
     }
 
+    /// 接続の失敗で残った `endpoint` の請求書を、残りの全部を自分のものと証明してから回収する（NET-1・SEC-1・REPAIR-4・#5834）。
+    ///
+    /// 手順・関門・失敗時の規則は `reclaim_attach_recorded_with`、証明の条件は `docs/design/network-wiring.md` の D11。
+    /// `netns_dir` は接続時と同じ呼び出し側の固定設定、`timeout` は回収全体の 1 つの期限（REPAIR-5）。
+    /// `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` は呼び出し側の責務。まだ呼び出し元は無い（REPAIR-3）。
+    pub fn reclaim_attach_recorded(
+        route: &NetlinkRouteSocket,
+        nft: &NetlinkNetfilterSocket,
+        guard: &NetworkLockGuard<'_>,
+        endpoint: &EndpointId,
+        netns_dir: &Path,
+        timeout: Duration,
+    ) -> Result<
+        NetworkDeleteReport,
+        RecordedError<Box<NetworkDeleteError<ContainerNetns>>, NetworkDeleteReport>,
+    > {
+        let host = nft.host_generation().map_err(RecordedError::Store)?;
+        reclaim_attach_recorded_with(&host, guard, endpoint, |realized, claim| {
+            reclaim_claimed_attach(route, nft, realized, claim, netns_dir, timeout)
+                .map_err(Box::new)
+        })
+    }
+
     /// ホストの再起動（boot ID の違い）をまたいで、記録だけからメンバー 1 件を切り離す（NET-1・NET-3・SEC-1・REPAIR-4）。
     ///
     /// カーネル資源は消さない（照会だけ。DELRULE も送らない）。前の boot の資源が今の boot に無いと確かめられた
@@ -1650,7 +1728,8 @@ mod linux {
 pub use linux::{
     attach_container_recorded, create_network_recorded, delete_network_recorded,
     detach_container_recorded, detach_member_recorded, detach_member_recorded_after_reboot,
-    restore_published_ports, restore_unpublished_ports, unpublish_port_recorded,
+    reclaim_attach_recorded, restore_published_ports, restore_unpublished_ports,
+    unpublish_port_recorded,
 };
 
 #[cfg(test)]
@@ -2245,6 +2324,65 @@ mod tests {
         assert!(matches!(r, Err(RecordedError::Uncommitted { .. })));
         assert_eq!(n.member_intents().unwrap().len(), 1);
         assert!(n.members().unwrap().is_empty());
+    }
+
+    /// NET-1・SEC-1・#5834: 請求書と確定記録の両方があるメンバーの切り離しは、カーネル操作を始めずに断り、両方を残す。
+    /// 請求書が無くなれば切り離せる。
+    #[test]
+    fn net1_5834_detach_is_refused_while_its_claim_is_pending() {
+        let t = Tmp::new("detach-claim");
+        let store = setup(&t);
+        let g = store.lock_global_exclusive().unwrap();
+        let n = g.lock_network(&name()).unwrap();
+        realize(&n);
+        let s = spec("c1");
+        attach_recorded_with(&host(), &n, &mid("c1"), &s, &[], live_table(42), ok_run(&s)).unwrap();
+        let generation = "00000000000000000000000000000001";
+        let endpoint = EndpointId::new("c1").unwrap();
+        let claim = FailedAttachClaim::for_test(
+            name(),
+            endpoint,
+            BRIDGE_TOKEN,
+            generation,
+            true,
+            false,
+            false,
+        );
+        n.save_reclaim_attach(&claim).unwrap();
+
+        let ran = std::cell::Cell::new(0usize);
+        let o = own(&n, "c1");
+        let detach = || {
+            detach_recorded_with::<Box<ContainerDetachErrorUnit>, _>(
+                &host(),
+                &n,
+                &mid("c1"),
+                ident(&o),
+                |_, _| {
+                    ran.set(ran.get() + 1);
+                    Ok(NetworkDeleteReport::default())
+                },
+            )
+        };
+        let Err(RecordedError::Store(e)) = detach() else {
+            panic!("expected Store error");
+        };
+        assert_eq!(
+            (e.code(), e.message()),
+            (
+                NetErrorCode::FailedPrecondition,
+                "endpoint has a pending reclaim record"
+            )
+        );
+        assert_eq!((ran.get(), n.members().unwrap().len()), (0, 1));
+        assert_eq!(
+            n.reclaim_records().unwrap().attach,
+            std::slice::from_ref(&claim)
+        );
+
+        assert!(n.remove_reclaim_attach_if(&claim).unwrap());
+        assert!(detach().is_ok());
+        assert_eq!((ran.get(), n.members().unwrap().len()), (1, 0));
     }
 
     /// detach の成功後にメンバー記録が消え、次の attach が同じアドレスを再び払い出す。

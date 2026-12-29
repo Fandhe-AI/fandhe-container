@@ -167,6 +167,12 @@ for b in fandhe-container fandhe-container-supervisor; do
   [ -x "${cli_dir}/${b}" ] || die precondition "${cli_dir}/${b} is missing" 3
 done
 lim "${CLI_TIMEOUT}" docker info >/dev/null 2>&1 || die precondition "docker daemon is not reachable" 3
+# 測ったデータは最後まで残すので、2 側 x 2 巡の全部が入ること。512 MiB は rootfs の複製と余裕
+need=$((512 * 1024 * 1024))
+for d in 1 0; do size="$(fio_size "${d}")"; need=$((need + 4 * $(numfmt --from=iec "${size^^}"))); done
+avail="$(df -B1 --output=avail "$(dirname "${work}")" | tail -n 1 | tr -d ' ')" || avail=""
+case "${avail}" in ''|*[!0-9]*) die precondition "cannot read free space of $(dirname "${work}")" 3 ;; esac
+[ "${avail}" -ge "${need}" ] || die precondition "need ${need} bytes free in $(dirname "${work}") (got ${avail})" 3
 
 # image の tag・コンテナ名は実行ごとに一意にし、同じ daemon の他の資源に触れない
 run_id="$(date +%s)-$$"
@@ -297,15 +303,15 @@ done
   echo "| direct | round (first) | Docker IOPS | fandhe IOPS | fandhe / Docker (IOPS) | fandhe / Docker (lat mean) |"
   echo "| ---- | ---- | ---- | ---- | ---- | ---- |"
   for d in 1 0; do
+    # 巡ごとの比は ratio の JSON から読み、ここで計算するのは平均の行だけにする
     jq -r -s --arg d "${d}" 'def r3: . * 1000 | round / 1000;
-      def v($m): .metrics["fio_randwrite_4k_" + $m].value;
-      def row($n; $b; $c): "| \($d) | \($n) | \($b[0] | floor) | \($c[0] | floor) | " +
-        "\($c[0] / $b[0] | r3) | \($c[1] / $b[1] | r3) |";
-      map([v("iops"), v("lat_mean_us")]) as [$d1, $f1, $d2, $f2]
-      | row("1 (docker)"; $d1; $f1), row("2 (fandhe)"; $d2; $f2),
-        row("mean"; [$d1, $d2] | transpose | map(add / 2); [$f1, $f2] | transpose | map(add / 2))' \
-      "${out}/docker-d${d}-r1.json" "${out}/fandhe-d${d}-r1.json" \
-      "${out}/docker-d${d}-r2.json" "${out}/fandhe-d${d}-r2.json"
+      def row($n; $b; $c; $iops; $lat): "| \($d) | \($n) | \($b | floor) | \($c | floor) | \($iops | r3) | \($lat | r3) |";
+      def round_row($n): row($n; .baseline.iops; .candidate.iops; .ratios.iops.value; .ratios.lat_mean_us.value);
+      def mean($i; $m): (.[$i].metrics[$m].value + .[$i + 1].metrics[$m].value) / 2;
+      "fio_randwrite_4k_iops" as $io | "fio_randwrite_4k_lat_mean_us" as $la
+      | (.[0] | round_row("1 (docker)")), (.[1] | round_row("2 (fandhe)")),
+        row("mean"; mean(2; $io); mean(4; $io); mean(4; $io) / mean(2; $io); mean(4; $la) / mean(2; $la))' \
+      "${out}"/{ratio,docker,fandhe}-d"${d}"-r{1,2}.json
   done
 } > "${out}/summary.md"
 cat "${out}/summary.md"

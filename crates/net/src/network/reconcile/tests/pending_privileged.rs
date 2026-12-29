@@ -1,4 +1,4 @@
-//! 意図記録だけが残った接続の回収を、実物の veth・netns の pin・nftables で確かめる実機前提の試験（NET-1・SEC-1・REPAIR-4）。
+//! 意図記録だけが残った接続の detach を、実物の veth・netns の pin・nftables で確かめる実機前提の試験（NET-1・SEC-1・REPAIR-4）。
 //!
 //! root・`unshare --net --mount`・`ip` を要するため `#[ignore]` で分ける。実行方法は `docs/verification/real-machine-tests.md`。
 
@@ -7,8 +7,9 @@ use std::process::Command;
 
 use super::*;
 use crate::netns::tests::output_bounded;
-use crate::network::reconcile::pending::reclaim_pending_attach;
-use crate::network::recorded::{attach_container_recorded, create_network_recorded};
+use crate::network::recorded::{
+    attach_container_recorded, create_network_recorded, detach_member_recorded,
+};
 use crate::network::{
     ContainerAttachSpec, DeleteResource, DeleteStep, IpPrefix, NetworkCreateSpec, PortRegistry,
 };
@@ -65,7 +66,8 @@ fn uncommit(guard: &NetworkLockGuard<'_>, id: &MemberId) -> MemberIntent {
 }
 
 /// NET-1・SEC-1・REPAIR-4・#5833: 全部・pin だけ・bridge につながる前の veth のどれが残っても回収でき、同じアドレスで
-/// 接続し直せる。veth の別名・master・pin の所有記録のどれかが違えば何も消さない。ポートを公開した別の接続は残る。
+/// 接続し直せる。実体が無く記録だけのときも成功する。
+/// veth の別名・master・pin の所有記録のどれかが違えば何も消さない。ポートを公開した別の接続は残る。
 #[test]
 #[ignore = "needs root, unshare --net --mount and ip; NET-1・SEC-1・#5833. See AGENTS.md real-machine tests"]
 fn net1_5833_real_pending_attach_is_reclaimed_or_kept() {
@@ -106,7 +108,6 @@ fn child(base: &Path) {
     let guard = global.lock_network(&name()).unwrap();
     let spec = NetworkCreateSpec::new(name(), prefix(1)).unwrap();
     let net = create_network_recorded(&route, &nft, &guard, &def, &spec, T).unwrap();
-    let realized = guard.realized().unwrap().unwrap();
 
     let mut ports = PortRegistry::new();
     let mut attach = |id: &str, publishes: Vec<PortPublish>| {
@@ -125,8 +126,11 @@ fn child(base: &Path) {
     let veth = VethNames::derive(&ep("c1")).unwrap().host().clone();
     let veth = veth.as_str();
     let (pin, owned) = (ns_dir.join("c1"), ns_dir.join(".owned/c1"));
-    let reclaim =
-        |intent: &MemberIntent| reclaim_pending_attach(&route, &nft, &realized, intent, T);
+    let detach = || {
+        // c1 はポートを公開しないので、解放する予約は無い。
+        let mut ports = PortRegistry::new();
+        detach_member_recorded(&route, &nft, &guard, &c1, &ns_dir, &mut ports, T)
+    };
 
     let mut address = None;
     for crash in ["all", "pin-only", "no-master"] {
@@ -141,7 +145,9 @@ fn child(base: &Path) {
             _ => {
                 let refused = |what: &str| {
                     let before = (link(veth), std::fs::read(&owned).unwrap());
-                    let e = reclaim(&intent).unwrap_err();
+                    let Err(RecordedError::Op(e)) = detach() else {
+                        panic!("{what}: not refused");
+                    };
                     assert_eq!(
                         (e.step, e.error.code(), e.error.message()),
                         (
@@ -181,7 +187,7 @@ fn child(base: &Path) {
             }
         }
 
-        let report = reclaim(&intent).unwrap_or_else(|e| panic!("{crash}: {:?}", e.error));
+        let report = detach().unwrap_or_else(|e| panic!("{crash}: {e:?}"));
         assert_eq!(
             report.removed,
             [
@@ -192,7 +198,11 @@ fn child(base: &Path) {
         );
         assert_eq!(link(veth), None, "{crash}");
         assert!(!pin.exists() && !owned.exists(), "{crash}");
-        assert!(guard.remove_member_intent(&c1).unwrap());
+        assert!(guard.member_intents().unwrap().is_empty(), "{crash}");
+        // 記録だけが残り実体が無いときも成功し、記録を消す。
+        guard.write_member_intent(&intent).unwrap();
+        detach().unwrap_or_else(|e| panic!("{crash}: {e:?}"));
+        assert!(guard.member_intents().unwrap().is_empty(), "{crash}");
         assert_eq!(link(sibling.host_veth.as_str()), sibling_link, "{crash}");
         assert!(ns_dir.join("c2").exists() && ns_dir.join(".owned/c2").exists());
     }

@@ -14,8 +14,8 @@
 //! - 回収できない場合: 所有を証明できない資源（bridge に別名を付ける前に止められたものを含む）、別の boot・network namespace の
 //!   意図記録、作成・接続の失敗で残った請求書、つないだままホストが再起動したコンテナの記録（#5834）。どれも触れずに `FAILED_PRECONDITION` で止まる（手動回収。
 //!   `docs/setup/network-reclaim-recovery.md`）
-//! - 接続のやり直し: 記録が残る間は `ALREADY_EXISTS`。確定の記録があれば切り離してからやり直す。意図記録だけがあり netns・veth が
-//!   残る（または有無を確かめられない）ときは切り離しも `NOT_FOUND` になり、手動回収になる（#5833）
+//! - 接続のやり直し: 記録が残る間は `ALREADY_EXISTS`。切り離してからやり直す。意図記録だけが残るとき（接続の途中で落ちた）の
+//!   切り離しは、自分のものと証明できた veth・netns だけを消す。できなければ何も消さずに `FAILED_PRECONDITION`（手動回収）
 //! - 1 つのコンテナがつなげるネットワークは 1 つ。netns の pin をコンテナの ID で置くため、2 つ目への接続は `ALREADY_EXISTS`
 //! - 切り離し: 記録だけで行うため、接続したのと別のプロセスでもできる。別の boot の記録は `FAILED_PRECONDITION`
 //! - 未実装（REPAIR-3）: `NetworkPlugin` の create_netns・attach・publish_port・detach は `UNIMPLEMENTED`。RPC の接続・切り離しは

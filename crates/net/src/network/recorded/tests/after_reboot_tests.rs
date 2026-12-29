@@ -147,13 +147,14 @@ fn net1_3412_after_reboot_accepts_unpublishing_mark() {
     n.replace_member(&rec.with_unpublishing(&web_publish()).unwrap())
         .unwrap();
     // 通常の入口は世代違いで断る（印の有無の前に）。
-    let normal = detach_member_recorded_with::<(), _>(
+    let normal = detach_member_recorded_with::<(), _, _>(
         &host(),
         &n,
         &mid("c1"),
         Path::new(NETNS_DIR),
         &mut PortRegistry::new(),
         |_, _| Ok(NetworkDeleteReport::default()),
+        |_, _| panic!("a committed member never takes the unfinished path"),
     );
     assert_eq!(
         normal.unwrap_err().store_code(),

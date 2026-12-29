@@ -1,6 +1,6 @@
 //! 接続の途中で落ち、意図記録だけが残ったメンバーの回収（NET-1・SEC-1・REPAIR-4）。
 //!
-//! 役割: 記録だけからの detach が、確定記録は無く意図記録があるときに使う手順。detach からの呼び出しは後続（#5833・REPAIR-3）。
+//! 役割: `network::recorded` の記録だけからの detach が、確定記録は無く意図記録があるときに呼ぶ。
 //! - 消すのは host veth と netns の pin だけ。どちらも、意図記録の所有トークン（接続ごとに違う）と一致するものに限る
 //! - 先に全部を証明し、1 つでも証明できなければ何も変えずに `FailedPrecondition` で断る（手動回収は
 //!   `docs/setup/network-reclaim-recovery.md`）
@@ -163,7 +163,6 @@ pub(super) fn reclaim_pending_attach_with<O: PendingAttachOps, N>(
 /// [`reclaim_pending_attach_with`] の Linux 実装。`timeout` は全体で 1 つの期限（REPAIR-5）。
 ///
 /// `CAP_NET_ADMIN`（と unpin の `CAP_SYS_ADMIN`）は呼び出し側の責務。
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn reclaim_pending_attach(
     route: &NetlinkRouteSocket,
     nft: &NetlinkNetfilterSocket,

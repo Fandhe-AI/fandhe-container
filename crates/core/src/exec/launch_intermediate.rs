@@ -2043,6 +2043,23 @@ mod tests {
         );
     }
 
+    /// CORE-1・#6022: fork した子の panic は呼び出し元へ戻らず、固定の終了コード(`EXIT_SETUP_FAILED`)で終わる。
+    #[test]
+    fn core1_6022_forked_child_panic_exits_with_the_setup_failure_code() {
+        let _serial = serialize_forks();
+        // `resume_unwind` は panic hook(stderr のロック)を通らない。ほかのスレッドがいる試験でも子が止まらない。
+        let pid = sys::fork_single_threaded_with_no_flush(
+            || true,
+            || std::panic::resume_unwind(Box::new(())),
+            EXIT_SETUP_FAILED,
+        )
+        .expect("fork");
+        assert_eq!(
+            ContainerChild::new(pid).wait_timeout(Duration::from_secs(10)),
+            Ok(ChildExit::Exited(EXIT_SETUP_FAILED))
+        );
+    }
+
     // ---- 起動入口(フォークあり。中間プロセスの動作を注入) ----
 
     struct VecSink(Mutex<Vec<AuditRecord>>);

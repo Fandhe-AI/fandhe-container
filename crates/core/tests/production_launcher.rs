@@ -6,7 +6,7 @@
 //! ErrorCode は各 `scenario_*` の doc、成功行（CI が試験ソースの文字列から導出して照合）はコードにある。
 //!
 //! # シナリオ
-//! - 起動: A（正常）・B（失敗で何も残さない）・C（複数スレッドは拒否）・dropped-handle・
+//! - 起動: A（正常）・B（失敗で何も残さない）・B2（消えた cgroup）・B3（`pids.max` が 1）・C（複数スレッドは拒否）・dropped-handle・
 //!   P・R（entrypoint の解決）・S・X（entrypoint の拒否）
 //! - mount: D・DV・U（bind）・E・F・G・H（bind の拒否）・Y（読み取り専用 rootfs）・OV（overlay の rootfs）・
 //!   S（起動オプション）・V（sysctls）
@@ -114,7 +114,9 @@ mod linux {
         AUDIT_LOG_FILE_NAME, AuditLayer, AuditRecord, AuditSink, ControlAuditRelay, FileAuditSink,
     };
     use fandhe_container_core::capabilities::OCI_DEFAULT_CAPABILITIES;
-    use fandhe_container_core::cgroups::{CgroupName, ContainerCgroup};
+    use fandhe_container_core::cgroups::{
+        CgroupName, ContainerCgroup, Controller, ControllerSet, PidsMax,
+    };
     use fandhe_container_core::exec::{
         DevptsGidSource, EscapeSyscallProbe, IsolationPrivilege, ProbeOutcome, SeccompProbeRecord,
         emit_diagnostic_line, escape_probe_mount, probe_denied_syscalls_for_test,
@@ -1316,7 +1318,7 @@ mod linux {
         let cg_id = ContainerId::new(format!("pl{tag}")).expect("container id");
         let cg_name = CgroupName::new(&cg_id).expect("cgroup name");
         // detect / prepare / join_hook は isolate（pivot）より前。pivot 後はホストの cgroupfs が見えない。
-        let (container, _proof) = delegated
+        let (container, proof) = delegated
             .prepare(&cg_name)
             .expect("prepare container cgroup");
         let container: Arc<ContainerCgroup> = Arc::new(container);
@@ -1328,7 +1330,11 @@ mod linux {
 
         // 後始末は成否に関わらず行う（panic でも cgroup と一時領域を残さない）。
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // 参加が必ず失敗する源（シナリオ CDI-H）: 作って消した cgroup の fd。
+            // シナリオ B3 が子 cgroup の `pids.max` を設定する。
+            delegated
+                .enable_controllers(&proof, &ControllerSet::of(&[Controller::Pids]))
+                .expect("enable pids controller");
+            // 参加が必ず失敗する源（シナリオ B2・CDI-H）: 作って消した cgroup の fd。
             let gone_id = ContainerId::new(format!("pl{tag}gone")).expect("container id");
             let gone_name = CgroupName::new(&gone_id).expect("cgroup name");
             let gone_dir = Path::new("/sys/fs/cgroup")
@@ -1408,6 +1414,8 @@ mod linux {
         }
         scenario_a_normal(&env, expected_cgroup, tag);
         scenario_b_failed_launch_leaves_nothing(&env, tag);
+        scenario_b2_vanished_cgroup_leaves_nothing(&env, gone, tag);
+        scenario_b3_pids_max_one(&env, container, expected_cgroup, tag);
         scenario_c_multithreaded_refused(&env, tag);
         scenario_dropped_handle_confirmed(&env, tag);
         scenario_d_bind_mount(&env, tag, false);
@@ -1653,6 +1661,109 @@ mod linux {
             "production_launcher: scenario=failed-launch code={:?} state=created children=0",
             err.code()
         );
+    }
+
+    /// 参加の源だけを差し替えた本番 launcher（hook・`--init` なし）。
+    fn launcher_joining(cgroup: &Arc<ContainerCgroup>) -> Arc<dyn ProcessLauncher> {
+        let cgroup = Arc::clone(cgroup);
+        Arc::new(
+            ProductionLauncher::builder()
+                .privilege(IsolationPrivilege::RootlessSingleId)
+                .audit_sink(Arc::new(MemSink(std::sync::Mutex::new(Vec::new()))))
+                .cgroup_join_source(move || cgroup.join_hook())
+                .build()
+                .expect("build a launcher joining the given cgroup"),
+        )
+    }
+
+    /// シナリオ B2（CORE-3・CORE-2・SEC-6・#6022）: 消えた cgroup への起動は失敗し、workload を実行せず、PID 1 も中間
+    /// プロセスも残さず、状態は Created に戻る（hook がある起動はシナリオ CDI-H）。
+    fn scenario_b2_vanished_cgroup_leaves_nothing(
+        env: &Env,
+        gone: &Arc<ContainerCgroup>,
+        tag: u32,
+    ) {
+        let bundle = Bundle::new("b2");
+        let ld = make_rootfs(&bundle.rootfs(), true);
+        write_config(&bundle, &ld, &[], json!([]));
+        let id = ContainerId::new(format!("plb2{tag}")).expect("id");
+        do_create(env, &bundle, &id);
+        wait_single_thread();
+        let launcher = launcher_joining(gone);
+        let Err(err) = start(
+            &env.store,
+            &env.recorder,
+            &launcher,
+            &StartRequest::new(id.clone()),
+            &timeouts(),
+        ) else {
+            panic!("start must fail when the container cgroup is gone")
+        };
+        // PID 1 が listener を渡す前に終わるため、親には段 `seccomp` の失敗として見える（#6022 で `cgroup_join` にする）。
+        assert_eq!(err.code(), ErrorCode::Internal, "{}", err.message());
+        assert_eq!(
+            err.message(),
+            "container launch failed in the seccomp stage"
+        );
+        assert_eq!(state_of(&env.store, &id), ContainerState::Created);
+        assert!(!launcher.last_launch_may_have_left_process());
+        launcher
+            .confirm_no_process(&id, timeout())
+            .expect("confirm_no_process must be Ok when the cgroup is gone");
+        assert!(
+            eventually(|| children_of_self().is_empty()),
+            "no intermediate process or PID 1 may remain: {:?}",
+            children_of_self()
+        );
+        println!(
+            "production_launcher: scenario=vanished-cgroup code={:?} state=created children=0",
+            err.code()
+        );
+    }
+
+    /// シナリオ B3（SUP-13・CORE-3・#6022）: `pids.max` が 1 の cgroup でもコンテナは起動し、PID 1 がその 1 つに数えられ、
+    /// 終了後に何も残らない（中間プロセスは枠を使わない）。
+    fn scenario_b3_pids_max_one(
+        env: &Env,
+        container: &ContainerCgroup,
+        expected_cgroup: &str,
+        tag: u32,
+    ) {
+        let set_pids_max = |limit: PidsMax| {
+            assert_eq!(container.set_pids_max(&env.recorder, &limit), Ok(limit));
+        };
+        set_pids_max(PidsMax::count(1).expect("pids.max of 1"));
+        let bundle = Bundle::new("b3");
+        let ld = make_rootfs(&bundle.rootfs(), true);
+        write_config(&bundle, &ld, &[], json!([]));
+        let id = ContainerId::new(format!("plb3{tag}")).expect("id");
+        do_create(env, &bundle, &id);
+        wait_single_thread();
+        let started = start(
+            &env.store,
+            &env.recorder,
+            &env.launcher,
+            &StartRequest::new(id),
+            &timeouts(),
+        )
+        .unwrap_or_else(|e| panic!("start failed: {:?} {}", e.code(), e.message()));
+        let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let lines = wait_probe_lines(&started);
+            assert_eq!(value_of(&lines, "PID"), "1");
+            assert_eq!(value_of(&lines, "CGROUP"), expected_cgroup);
+            let dir = Path::new("/sys/fs/cgroup").join(expected_cgroup.trim_start_matches("0::/"));
+            let read = |f: &str| std::fs::read_to_string(dir.join(f)).expect("read a pids file");
+            assert_eq!(read("pids.max").trim(), "1");
+            assert_eq!(read("pids.current").trim(), "1");
+            assert_eq!(
+                read("cgroup.procs").trim(),
+                started.process().pid().to_string()
+            );
+        }));
+        finish_started(started, verified);
+        // 後のシナリオは同じ cgroup に複数のプロセスを入れるため、上限を戻す。
+        set_pids_max(PidsMax::unlimited());
+        println!("production_launcher: scenario=pids-max-one started and reaped");
     }
 
     /// シナリオ C: 補助スレッドが生きている状態の start は fork 前に `FailedPrecondition`（単一スレッド要求。

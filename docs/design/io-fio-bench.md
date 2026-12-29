@@ -274,7 +274,13 @@ IOPS 倍率（candidate ÷ baseline。`make fio-baseline-ratio` の `ratios.iops
 
 ### CI の仮想機での参考計測（#5056）
 
-`.github/workflows/bench-fio-docker.yml`（`workflow_dispatch` のみ）が `scripts/bench/fio_bind_compare.sh` で、ubuntu の GitHub ホステッド runner 上の `docker_bind_mount` と `fandhe_bind_mount`（rootless の CLI で起動したコンテナのカーネルの bind mount）を `direct=1`・`direct=0` で 1 回ずつ測り、IOPS と Docker 比を Step Summary と artifact に出す。両側とも runner の同じ fio のバイナリを rootfs に入れて使う。fandhe 側は I/O 共有プロトコル（IO-1）を通らないため、上の表の `fandhe_shared_mount` 行は埋めない。仮想機での 1 回の値は参考値で、合否・目標値の判定には使わない。
+`.github/workflows/bench-fio-docker.yml`（`workflow_dispatch` のみ）が `scripts/bench/fio_bind_compare.sh` で、ubuntu の GitHub ホステッド runner 上の `docker_bind_mount` と `fandhe_bind_mount`（rootless の CLI で起動したコンテナのカーネルの bind mount）を `direct=1`・`direct=0` で 2 巡測り（1 巡目は Docker、2 巡目は fandhe が先）、巡ごとと平均の IOPS・Docker 比を Step Summary に、fio の生の JSON も含めて artifact に出す。両側とも runner の同じ fio のバイナリを rootfs に入れて使う。fandhe 側は I/O 共有プロトコル（IO-1）を通らないため、上の表の `fandhe_shared_mount` 行は埋めない。仮想機での値は参考値で、合否・目標値の判定には使わない。
+
+`direct=0` の `size` は 2 GiB で、上記の契約の既定（256 MiB）と違う（#6032）。256 MiB では AWS の runner で書き込みと `end_fsync` が 0.1〜0.9 秒で終わり、IOPS がディスクの短い山で決まる。4k 書き込みの遅延の合計は両側とも約 85 ms で同じだが、後に測る側の残りの時間（`end_fsync` を含む）が 2.5〜7.8 倍かかる。順番を逆にすると遅い側も入れ替わり、コンテナを使わないホスト直の fio を続けても 2 回目以降が遅くなるため、fandhe の差ではなく計測の条件の差である。2 GiB では 1 回が 6〜9 秒になり、順番を変えても fandhe ÷ Docker は AWS で 1.03〜1.10 に収まった（run 52492186267）。
+
+- 測る直前に `sync` して 5 秒待つ。測ったデータは最後まで消さない（空いたブロックの使い回しが次の計測の速さを変えうるため）。使う容量は計約 9 GiB
+- `direct=1` は 256 MiB のまま
+- #6032 の直しより前の `direct=0` の値（256 MiB・Docker が先の 1 回）とは比べられない
 
 ### 参考値（条件が違うため比較できない）
 

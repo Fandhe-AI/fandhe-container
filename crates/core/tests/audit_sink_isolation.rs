@@ -348,6 +348,12 @@ mod imp {
         MARKER_DIR
             .set(scratch.path().to_path_buf())
             .expect("MARKER_DIR is set once");
+        #[cfg(target_os = "linux")]
+        if std::env::args().nth(1).as_deref() == Some(SIGINT_IGNORED) {
+            assert_eq!(sig_ign(std::process::id()) & STOP_MASK, 1 << (2 - 1));
+            control_relay_stop_signal_disposition_of_the_helper();
+            return;
+        }
         healthy_primary_is_persisted_by_the_child();
         stuck_primary_falls_back_within_the_limit();
         record_until_returns_within_the_deadline();
@@ -366,6 +372,7 @@ mod imp {
             control_relay_reports_fork_again_of_the_helper();
             control_relay_persists_exec_target_from_a_multi_threaded_process();
             control_relay_stop_signal_disposition_of_the_helper();
+            control_relay_stop_signal_disposition_under_ignored_sigint();
         }
         // 中継は macOS でも同じ場面を回す（親が何本のスレッドを持っていても中継の子が書ける。#4689）。
         control_relay_persists_from_a_multi_threaded_process();
@@ -1054,7 +1061,8 @@ mod imp {
     }
 
     /// SEC-4・REPAIR-5・#3300: `spawn_ignoring_stop_signals` の helper は SIGTERM・SIGINT を無視し、従来の `spawn`
-    /// の helper は無視しない（挙動不変の固定）。どちらも drop で SIGKILL され回収される。
+    /// の helper は呼び出し元の処分のまま（挙動不変の固定）。どちらも drop で SIGKILL され回収される。
+    /// 起動元が SIGINT を無視していると（非対話シェルの `&` など）本プロセスも継ぐため、0 とは比べない。
     #[cfg(target_os = "linux")]
     fn control_relay_stop_signal_disposition_of_the_helper() {
         // fork の直後は子がまだ closure を実行していない可能性があるため、probe の往復（結果は問わない）の後に読む。
@@ -1070,9 +1078,27 @@ mod imp {
         wait_single_threaded();
         let plain = ControlAuditRelay::spawn(healthy("stop-plain")).unwrap();
         let _ = plain.probe();
-        assert_eq!(sig_ign(plain.pid()) & STOP_MASK, 0);
+        assert_eq!(
+            sig_ign(plain.pid()) & STOP_MASK,
+            sig_ign(std::process::id()) & STOP_MASK
+        );
         drop(plain);
         wait_single_threaded();
+    }
+
+    /// `run` が、SIGINT を無視した状態で処分の照合だけを行う再入の引数。
+    #[cfg(target_os = "linux")]
+    const SIGINT_IGNORED: &str = "--sigint-ignored";
+
+    /// SEC-4・REPAIR-12: 処分の照合は、起動元が SIGINT を無視していても成り立つ。
+    #[cfg(target_os = "linux")]
+    fn control_relay_stop_signal_disposition_under_ignored_sigint() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "trap '' INT; exec \"$0\" \"$1\""])
+            .arg(std::env::current_exe().unwrap())
+            .arg(SIGINT_IGNORED);
+        let st = crate::reap::run_within(&mut cmd, crate::reap::reap_within()).unwrap();
+        assert!(st.success(), "{SIGINT_IGNORED}: {st}");
     }
 
     fn sink_for_late(marker: &Path) -> FileAuditSink {

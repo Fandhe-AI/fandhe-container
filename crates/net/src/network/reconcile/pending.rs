@@ -163,7 +163,7 @@ pub(super) fn reclaim_pending_attach_with<O: PendingAttachOps, N>(
 /// [`reclaim_pending_attach_with`] の Linux 実装。`timeout` は全体で 1 つの期限（REPAIR-5）。
 ///
 /// `CAP_NET_ADMIN`（と unpin の `CAP_SYS_ADMIN`）は呼び出し側の責務。
-#[expect(dead_code)]
+#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn reclaim_pending_attach(
     route: &NetlinkRouteSocket,
     nft: &NetlinkNetfilterSocket,

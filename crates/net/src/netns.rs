@@ -1369,7 +1369,7 @@ impl Drop for InflightGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn noop_recorder() -> Arc<dyn NetOpRecorder> {
@@ -2404,7 +2404,7 @@ mod tests {
 
     /// 子の終了と stdout / stderr の収集に期限を設ける（REPAIR-5）。超過したら kill して回収し panic する。
     /// `Command::output()` は子の終了と EOF を無期限に待つため試験では使わない。
-    pub(in crate::netns) fn output_bounded(
+    pub(crate) fn output_bounded(
         cmd: &mut std::process::Command,
         limit: Duration,
     ) -> std::process::Output {

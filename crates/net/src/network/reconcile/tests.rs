@@ -13,6 +13,7 @@ use crate::network_store::{
 use crate::nftables_rules::NftRuleHandle;
 
 mod pending;
+mod pending_privileged;
 
 const TOKEN: &str = "fandhe-net:web:1:0:0";
 const OTHER_TOKEN: &str = "fandhe-net:web:9:9:9";

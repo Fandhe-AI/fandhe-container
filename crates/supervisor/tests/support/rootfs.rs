@@ -35,3 +35,9 @@ pub fn make_rootfs(rootfs: &Path, proc_dir: ProcDir) -> String {
     };
     minimal_rootfs::install_binary_at(rootfs, "probe", dirs).unwrap_or_else(|e| panic!("{e}"))
 }
+
+/// ホストの `/bin/sh` を rootfs で動かすためのローダと共有ライブラリを足す。
+#[allow(dead_code)] // exec_subordinate_e2e は使わない（supervisor_bin_real のシナリオ O が使う）
+pub fn add_host_sh_libraries(rootfs: &Path) {
+    minimal_rootfs::install_host_sh_libraries(rootfs).unwrap_or_else(|e| panic!("{e}"));
+}

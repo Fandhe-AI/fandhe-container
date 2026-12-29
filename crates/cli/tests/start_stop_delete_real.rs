@@ -1808,8 +1808,7 @@ mod linux {
             ),
             (UNPACK_CONTAINER, "--unpack", "rootfs/vol"),
         ] {
-            check_rootfs_recreate(&mut cleanup, id, flag, written)?;
-            wait_supervisor_exit(&sup_needle, &root_needle, &format!("the {id} supervisor"))?;
+            check_rootfs_recreate(&mut cleanup, &sup_needle, id, flag, written)?;
         }
         Ok(scope_present)
     }
@@ -2387,8 +2386,11 @@ mod linux {
     /// - `flag`: `create` の rootfs の用意のしかた。`written`: プローブの `/vol` への書き込みが残る、bundle からの経路
     /// - 共有（`--rootfs-overlay`）では upper・work を user namespace の子 1 つで消し、共有の lower に触れない（#6017）
     /// - 範囲の写像が無い環境では、実行ユーザーの所有の木で同じ手順を通す
+    /// - 2 回とも同じコンテナ ID を使う。1 回目のログが残ると 2 回目の `READY_TERM` の待ちが早く通るため、supervisor
+    ///   （`sup_needle`）の終わりを待ってから `delete` し、ログの削除の警告が無いことも照合する（REPAIR-12・#6003）
     fn check_rootfs_recreate(
         c: &mut Cleanup,
+        sup_needle: &[u8],
         id: &'static str,
         flag: &str,
         written: &str,
@@ -2432,9 +2434,13 @@ mod linux {
             )?;
             check_subordinate_tree(&bundle.join(written))?;
             expect_ok(&run(&["stop", id])?, &format!("stop ({id})"))?;
+            wait_supervisor_exit(
+                sup_needle,
+                root.as_bytes(),
+                &format!("the {round} {id} supervisor to exit"),
+            )?;
             let out = run(&["delete", id])?;
-            // stderr は照合しない（supervisor が終わる前なら、ログの削除の警告が出うる）。
-            expect_ok_code(&out, &format!("delete ({id})"))?;
+            expect_ok(&out, &format!("delete ({id})"))?;
             c.up_ids.clear();
             let left = list_prefixed(&bundle, "")?;
             if left != ["config.json"] {

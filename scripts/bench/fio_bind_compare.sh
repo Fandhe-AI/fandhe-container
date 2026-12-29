@@ -5,11 +5,13 @@
 #   比は scripts/fio-baseline-ratio.sh
 # - direct=0 の size は 2 GiB（#6032）。256 MiB では AWS の runner で書き込みと end_fsync が 0.1〜0.9 秒で終わり、
 #   IOPS がディスクの短い山（続けて 2 回目に書く側は fsync が 2.5〜7.8 倍かかる）で決まる。ホスト直の fio を続けても
-#   同じ形になるため、コンテナの差ではない。direct=1 は過去の AWS の 5 回で差が出ていないので 256 MiB のまま
+#   同じ形になるため、コンテナの差ではない
+# - direct=1 は 256 MiB のまま、測る直前にファイル全体へ 1 度書く（#6036）。runner のディスクは初めて書くブロックが
+#   1.5〜2.2 倍遅く、使い回しのブロックと混ざると比が 0.66〜1.25 と動く。ホスト直の fio でも同じ
 # - 順番の影響を打ち消すため、1 回ごとに sync して待ち、2 巡目は fandhe を先に測る。測ったデータは最後まで
-#   消さない（空いたブロックの使い回しが次の計測の速さを変えうるため。計約 9 GiB）。size を変える前の値とは比べられない
-# - 前提: Linux・非 root・fio・jq・docker・rootless の範囲写像・systemd の user manager・Landlock ABI 6。
-#   欠ければ終了コード 3。AppArmor の非特権 userns の緩和（sudo）は呼び出し側が先に行う
+#   消さない（空いたブロックの使い回しが次の計測の速さを変えうるため。計約 9 GiB）。それぞれの直しより前の値とは比べられない
+# - 前提: Linux・非 root・fio・jq・docker・rootless の範囲写像・systemd の user manager・Landlock ABI 6・
+#   空き容量 約 9.5 GiB。欠ければ終了コード 3。AppArmor の非特権 userns の緩和（sudo）は呼び出し側が先に行う
 # - fandhe 側の /data はカーネルの bind mount で、I/O 共有プロトコル（IO-1）は通らない
 # - 合否は出さない。結果は CI の仮想機での参考値。ホスト名・資格情報は出力しない
 # 使い方: fio_bind_compare.sh <cli-dir> <work-dir> <out-dir>
@@ -46,6 +48,17 @@ settle() { lim "${CLI_TIMEOUT}" sync; sleep "${SETTLE}"; }
 # fio_size <direct>: 理由は冒頭の「条件」
 fio_size() { if [ "$1" = 0 ]; then echo 2g; else echo 256m; fi; }
 
+# lay <direct> <data>: direct=1 だけ、測るファイルの全ブロックをホストの fio で 1 度書く（理由は冒頭）。
+# 測る fio は同じ大きさのファイルがあれば作り直さず上書きする
+lay() {
+  [ "$1" = 1 ] || return 0
+  lim "${CLI_TIMEOUT}" fio --name=lay "--directory=$2" "--filename=${NAME}.dat" --rw=write --bs=1m \
+    --ioengine=psync --direct=1 "--size=$(fio_size "$1")" --end_fsync=1 --output=/dev/null ||
+    die fio_failed "laying out the data file failed" 1
+  # fandhe の uid 0 がどの uid に写っても書けるようにする
+  chmod 0666 "$2/${NAME}.dat"
+}
+
 # fio のコマンド（rootfs の /fio）。job options は fio-randwrite-4k.sh の許可リスト 13 項目だけ
 fio_cmd() {
   printf '%s\n' /fio "--name=${NAME}" --directory=/data "--filename=${NAME}.dat" --rw=randwrite \
@@ -72,6 +85,7 @@ fandhe_one() {
     linux: {namespaces: [{type: "pid"}, {type: "mount"}, {type: "uts"}, {type: "ipc"}, {type: "user"}]}
   }' > "${bundle}/config.json"
 
+  lay "${direct}" "${data}"
   settle
   : >"${work}/fandhe-d${direct}.owned"
   lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" create --bundle "${bundle}" "${id}"
@@ -263,6 +277,7 @@ measure_docker() {
   local d="$1" data="${work}/docker-d$1" a cmd=()
   mkdir "${data}"
   while IFS= read -r a; do cmd+=("${a}"); done < <(fio_cmd "${d}")
+  lay "${d}" "${data}"
   settle
   # 失敗時の回収は main_cleanup が cidfile の ID だけで行う
   lim "${FIO_DEADLINE}" docker run --rm --name "fandhe-fio-bench-${run_id}-d${d}" \
@@ -298,6 +313,7 @@ done
   echo "fio $(jq -r .fio_version "${out}/docker-d1-r1.json"), GitHub-hosted ubuntu runner."
   echo
   echo "size is 256m for direct=1 and 2g for direct=0 (direct=0 was 256m before #6032; not comparable)."
+  echo "For direct=1 every block is written once before measuring (since #6036; earlier values are not comparable)."
   echo "The mean row is the mean IOPS and latency of both rounds, then the ratio."
   echo
   echo "| direct | round (first) | Docker IOPS | fandhe IOPS | fandhe / Docker (IOPS) | fandhe / Docker (lat mean) |"

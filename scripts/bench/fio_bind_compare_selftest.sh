@@ -50,9 +50,13 @@ jq --arg d "\$2" --argjson iops "\$3" --arg size "\$4" \\
   "${fixture}" >"\$1"
 EOF
 
+# ホストの fio（direct=1 の先書き）: 引数を記録し、ファイルを作る
 cat >"${stub}/fio" <<'EOF'
 #!/usr/bin/env bash
-exit 0
+echo "lay $*" >>"${STUB_LOG}"
+[ "${STUB_LAY_FAIL:-0}" = 0 ] || exit 1
+for a in "$@"; do case "${a}" in --directory=*) dir="${a#*=}" ;; --filename=*) file="${a#*=}" ;; esac; done
+: >"${dir}/${file}"
 EOF
 cat >"${stub}/ldd" <<EOF
 #!/usr/bin/env bash
@@ -61,6 +65,14 @@ EOF
 cat >"${stub}/python3" <<EOF
 #!/usr/bin/env bash
 case "\$*" in *syscall\(444*) echo "\${STUB_LANDLOCK_ABI:-6}" ;; *) exec "${real_python}" "\$@" ;; esac
+EOF
+cat >"${stub}/sync" <<'EOF'
+#!/usr/bin/env bash
+echo sync >>"${STUB_LOG}"
+EOF
+cat >"${stub}/df" <<'EOF'
+#!/usr/bin/env bash
+printf 'Avail\n%s\n' "${STUB_DF_AVAIL:-1000000000000}"
 EOF
 cat >"${stub}/systemctl" <<'EOF'
 #!/usr/bin/env bash
@@ -181,12 +193,18 @@ if expect_rc 0 ok; then
       has "${out}/summary.md" "| ${d} ${row}" "ok: summary row"
     done
   done
-  # 測る順（1 巡目は Docker、2 巡目は fandhe が先）と、direct ごとの size（#6032）
-  order="$(grep -oE '^docker run|start fio-d[01]|--direct=[01]|--size=[0-9a-z]+' "${log}" | tr '\n' ' ')"
-  want="docker run --direct=1 --size=256m start fio-d1 docker run --direct=0 --size=2g start fio-d0"
-  want="${want} start fio-d1 docker run --direct=1 --size=256m start fio-d0 docker run --direct=0 --size=2g "
+  # 測る順（1 巡目は Docker、2 巡目は fandhe が先）・毎回の直前の sync・direct ごとの size（#6032）・
+  # direct=1 だけ sync の前に同じ size で全体を書く（#6036）
+  order="$(grep -oE '^lay|^sync|^docker run|start fio-d[01]|--direct=[01]|--size=[0-9a-z]+' "${log}" | tr '\n' ' ')"
+  D1="lay --direct=1 --size=256m sync docker run --direct=1 --size=256m " D0="sync docker run --direct=0 --size=2g "
+  F1="lay --direct=1 --size=256m sync start fio-d1 " F0="sync start fio-d0 "
+  want="${D1}${F1}${D0}${F0}${F1}${D1}${F0}${D0}"
   [ "${order}" = "${want}" ] || fail "ok: order: ${order}"
   [ "$(jq -r .params.size "${out}/fandhe-d0-r2.json")" = 2g ] || fail "ok: fandhe size"
+  # 書く先は、測る側がそのまま上書きするファイル
+  for who in docker fandhe; do
+    has "${log}" "--directory=${work}/${who}-d1 --filename=fandhe-fio-randwrite-4k.dat --rw=write" "ok: lay ${who}"
+  done
   has "${out}/summary.md" "Reference values on a CI virtual machine." "ok: reference-value note"
   [ "$(grep -c '^docker run .*--cidfile' "${log}")" = 4 ] || fail "ok: docker run with --cidfile x4"
   has "${log}" "docker rmi fandhe-fio-bench:" "ok: image removed"
@@ -221,6 +239,15 @@ if expect_rc 1 docker-fail; then
   has "${log}" "docker rmi fandhe-fio-bench:" "docker-fail"
   lacks "${log}" "fandhe " "docker-fail: fandhe not started"
   pass "docker-fail"
+fi
+
+# 3b. 先書きの失敗は 1。測らずに終わる
+run STUB_LAY_FAIL=1
+if expect_rc 1 lay-fail; then
+  has "${case_dir}/stderr" "code=fio_failed message=laying out the data file failed" "lay-fail"
+  lacks "${log}" "docker run" "lay-fail"
+  [ ! -e "${work}" ] || fail "lay-fail: work-dir removed"
+  pass "lay-fail"
 fi
 
 # 4. 応答待ちが TERM を無視しても期限 1 秒 + KILL の猶予 5 秒で打ち切り、running のコンテナを回収する
@@ -281,7 +308,26 @@ if expect_rc 3 no-docker; then has "${case_dir}/stderr" "code=precondition" "no-
 run STUB_LANDLOCK_ABI=5
 if expect_rc 3 landlock; then has "${case_dir}/stderr" "Landlock ABI >= 6 (got 5)" "landlock"; pass "landlock"; fi
 
-# 8. 使い方の誤り（相対の work-dir）は 2
+# 7b. 空き容量: 要る量（256 MiB x 4 + 2 GiB x 4 + 512 MiB）ちょうどなら測り、1 バイト足りなければ何も作らず 3
+need=10200547328
+run STUB_DF_AVAIL="${need}"
+if expect_rc 0 disk-enough; then pass "disk-enough"; fi
+run STUB_DF_AVAIL=$((need - 1))
+if expect_rc 3 disk-short; then
+  has "${case_dir}/stderr" "code=precondition message=need ${need} bytes free" "disk-short"
+  lacks "${log}" "docker import" "disk-short"
+  [ ! -e "${work}" ] || fail "disk-short: work-dir not created"
+  pass "disk-short"
+fi
+
+# 8. 使い方の誤り（FIO_BIND_COMPARE_SETTLE の範囲外・相対の work-dir）は 2
+for v in 61 -1 x; do
+  run FIO_BIND_COMPARE_SETTLE="${v}"
+  if expect_rc 2 "settle=${v}"; then
+    has "${case_dir}/stderr" "FIO_BIND_COMPARE_SETTLE must be 0..60" "settle=${v}"
+    pass "settle=${v}"
+  fi
+done
 f0="${failures}" rc=0
 bash "${target}" "${cli}" relative "${tmp}/o" >/dev/null 2>&1 || rc=$?
 if [ "${rc}" = 2 ]; then pass "usage"; else fail "usage: rc=${rc} want 2"; fi

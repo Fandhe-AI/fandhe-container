@@ -5,11 +5,13 @@
 #   比は scripts/fio-baseline-ratio.sh
 # - direct=0 の size は 2 GiB（#6032）。256 MiB では AWS の runner で書き込みと end_fsync が 0.1〜0.9 秒で終わり、
 #   IOPS がディスクの短い山（続けて 2 回目に書く側は fsync が 2.5〜7.8 倍かかる）で決まる。ホスト直の fio を続けても
-#   同じ形になるため、コンテナの差ではない。direct=1 は過去の AWS の 5 回で差が出ていないので 256 MiB のまま
+#   同じ形になるため、コンテナの差ではない
+# - direct=1 は 256 MiB のまま、測る直前にファイル全体へ 1 度書く（#6036）。runner のディスクは初めて書くブロックが
+#   1.5〜2.2 倍遅く、使い回しのブロックと混ざると比が 0.66〜1.25 と動く。ホスト直の fio でも同じ
 # - 順番の影響を打ち消すため、1 回ごとに sync して待ち、2 巡目は fandhe を先に測る。測ったデータは最後まで
-#   消さない（空いたブロックの使い回しが次の計測の速さを変えうるため。計約 9 GiB）。size を変える前の値とは比べられない
-# - 前提: Linux・非 root・fio・jq・docker・rootless の範囲写像・systemd の user manager・Landlock ABI 6。
-#   欠ければ終了コード 3。AppArmor の非特権 userns の緩和（sudo）は呼び出し側が先に行う
+#   消さない（空いたブロックの使い回しが次の計測の速さを変えうるため。計約 9 GiB）。それぞれの直しより前の値とは比べられない
+# - 前提: Linux・非 root・fio・jq・docker・rootless の範囲写像・systemd の user manager・Landlock ABI 6・
+#   空き容量 約 9.5 GiB。欠ければ終了コード 3。AppArmor の非特権 userns の緩和（sudo）は呼び出し側が先に行う
 # - fandhe 側の /data はカーネルの bind mount で、I/O 共有プロトコル（IO-1）は通らない
 # - 合否は出さない。結果は CI の仮想機での参考値。ホスト名・資格情報は出力しない
 # 使い方: fio_bind_compare.sh <cli-dir> <work-dir> <out-dir>
@@ -46,6 +48,17 @@ settle() { lim "${CLI_TIMEOUT}" sync; sleep "${SETTLE}"; }
 # fio_size <direct>: 理由は冒頭の「条件」
 fio_size() { if [ "$1" = 0 ]; then echo 2g; else echo 256m; fi; }
 
+# lay <direct> <data>: direct=1 だけ、測るファイルの全ブロックをホストの fio で 1 度書く（理由は冒頭）。
+# 測る fio は同じ大きさのファイルがあれば作り直さず上書きする
+lay() {
+  [ "$1" = 1 ] || return 0
+  lim "${CLI_TIMEOUT}" fio --name=lay "--directory=$2" "--filename=${NAME}.dat" --rw=write --bs=1m \
+    --ioengine=psync --direct=1 "--size=$(fio_size "$1")" --end_fsync=1 --output=/dev/null ||
+    die fio_failed "laying out the data file failed" 1
+  # fandhe の uid 0 がどの uid に写っても書けるようにする
+  chmod 0666 "$2/${NAME}.dat"
+}
+
 # fio のコマンド（rootfs の /fio）。job options は fio-randwrite-4k.sh の許可リスト 13 項目だけ
 fio_cmd() {
   printf '%s\n' /fio "--name=${NAME}" --directory=/data "--filename=${NAME}.dat" --rw=randwrite \
@@ -72,6 +85,7 @@ fandhe_one() {
     linux: {namespaces: [{type: "pid"}, {type: "mount"}, {type: "uts"}, {type: "ipc"}, {type: "user"}]}
   }' > "${bundle}/config.json"
 
+  lay "${direct}" "${data}"
   settle
   : >"${work}/fandhe-d${direct}.owned"
   lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" create --bundle "${bundle}" "${id}"
@@ -167,6 +181,12 @@ for b in fandhe-container fandhe-container-supervisor; do
   [ -x "${cli_dir}/${b}" ] || die precondition "${cli_dir}/${b} is missing" 3
 done
 lim "${CLI_TIMEOUT}" docker info >/dev/null 2>&1 || die precondition "docker daemon is not reachable" 3
+# 測ったデータは最後まで残すので、2 側 x 2 巡の全部が入ること。512 MiB は rootfs の複製と余裕
+need=$((512 * 1024 * 1024))
+for d in 1 0; do size="$(fio_size "${d}")"; need=$((need + 4 * $(numfmt --from=iec "${size^^}"))); done
+avail="$(df -B1 --output=avail "$(dirname "${work}")" | tail -n 1 | tr -d ' ')" || avail=""
+case "${avail}" in ''|*[!0-9]*) die precondition "cannot read free space of $(dirname "${work}")" 3 ;; esac
+[ "${avail}" -ge "${need}" ] || die precondition "need ${need} bytes free in $(dirname "${work}") (got ${avail})" 3
 
 # image の tag・コンテナ名は実行ごとに一意にし、同じ daemon の他の資源に触れない
 run_id="$(date +%s)-$$"
@@ -257,6 +277,7 @@ measure_docker() {
   local d="$1" data="${work}/docker-d$1" a cmd=()
   mkdir "${data}"
   while IFS= read -r a; do cmd+=("${a}"); done < <(fio_cmd "${d}")
+  lay "${d}" "${data}"
   settle
   # 失敗時の回収は main_cleanup が cidfile の ID だけで行う
   lim "${FIO_DEADLINE}" docker run --rm --name "fandhe-fio-bench-${run_id}-d${d}" \
@@ -292,20 +313,21 @@ done
   echo "fio $(jq -r .fio_version "${out}/docker-d1-r1.json"), GitHub-hosted ubuntu runner."
   echo
   echo "size is 256m for direct=1 and 2g for direct=0 (direct=0 was 256m before #6032; not comparable)."
+  echo "For direct=1 every block is written once before measuring (since #6036; earlier values are not comparable)."
   echo "The mean row is the mean IOPS and latency of both rounds, then the ratio."
   echo
   echo "| direct | round (first) | Docker IOPS | fandhe IOPS | fandhe / Docker (IOPS) | fandhe / Docker (lat mean) |"
   echo "| ---- | ---- | ---- | ---- | ---- | ---- |"
   for d in 1 0; do
+    # 巡ごとの比は ratio の JSON から読み、ここで計算するのは平均の行だけにする
     jq -r -s --arg d "${d}" 'def r3: . * 1000 | round / 1000;
-      def v($m): .metrics["fio_randwrite_4k_" + $m].value;
-      def row($n; $b; $c): "| \($d) | \($n) | \($b[0] | floor) | \($c[0] | floor) | " +
-        "\($c[0] / $b[0] | r3) | \($c[1] / $b[1] | r3) |";
-      map([v("iops"), v("lat_mean_us")]) as [$d1, $f1, $d2, $f2]
-      | row("1 (docker)"; $d1; $f1), row("2 (fandhe)"; $d2; $f2),
-        row("mean"; [$d1, $d2] | transpose | map(add / 2); [$f1, $f2] | transpose | map(add / 2))' \
-      "${out}/docker-d${d}-r1.json" "${out}/fandhe-d${d}-r1.json" \
-      "${out}/docker-d${d}-r2.json" "${out}/fandhe-d${d}-r2.json"
+      def row($n; $b; $c; $iops; $lat): "| \($d) | \($n) | \($b | floor) | \($c | floor) | \($iops | r3) | \($lat | r3) |";
+      def round_row($n): row($n; .baseline.iops; .candidate.iops; .ratios.iops.value; .ratios.lat_mean_us.value);
+      def mean($i; $m): (.[$i].metrics[$m].value + .[$i + 1].metrics[$m].value) / 2;
+      "fio_randwrite_4k_iops" as $io | "fio_randwrite_4k_lat_mean_us" as $la
+      | (.[0] | round_row("1 (docker)")), (.[1] | round_row("2 (fandhe)")),
+        row("mean"; mean(2; $io); mean(4; $io); mean(4; $io) / mean(2; $io); mean(4; $la) / mean(2; $la))' \
+      "${out}"/{ratio,docker,fandhe}-d"${d}"-r{1,2}.json
   done
 } > "${out}/summary.md"
 cat "${out}/summary.md"

@@ -3,6 +3,7 @@
 # 実の apt・gpg・curl・systemd・Docker と /etc を使わず、PATH のスタブと一時ディレクトリの /etc で次を具体値で照合する。
 # - 正常時の呼び出しの順・apt のソースの中身・鍵の置き場所・runner が置いた docker.list だけを外すこと
 # - 既存の docker のソースが無くても進むこと・sources.list.d が読めないときは 1
+# - 起動の回数の上限に当たった状態からも再起動まで進むこと・再起動の失敗は 1（#6021）
 # - 鍵の指紋・update の失敗・候補の配布元・入った版・動いている Engine の版の不一致で、入れ替えの手前で 1
 # 前提: Linux（timeout）。呼び出し元は Makefile の `docker-latest-selftest` と ci.yml の `bench-regression`。
 set -euo pipefail
@@ -40,7 +41,13 @@ printf "sub:-:4096:1:7EA0A9C3F273FCD8:1487792064:::-:::s:\nfpr:::::::::D3306A018
   mk dpkg 'echo "dpkg $*" >>"${SELFTEST_LOG}"; echo amd64'
   mk apt-get 'echo "apt-get $*" >>"${SELFTEST_LOG}"; [ "$1" != update ] || exit "${STUB_UPDATE_RC:-0}"'
   mk apt-mark 'echo "apt-mark $*" >>"${SELFTEST_LOG}"'
-  mk systemctl 'echo "systemctl $*" >>"${SELFTEST_LOG}"'
+  # STUB_START_LIMIT=1: reset-failed が先に無い restart は失敗する（起動の回数の上限の模擬）
+  mk systemctl 'echo "systemctl $*" >>"${SELFTEST_LOG}"
+case "$1" in
+  reset-failed) exit "${STUB_RESET_RC:-0}" ;;
+  restart) [ "${STUB_START_LIMIT:-0}" = 0 ] || grep -qx "systemctl reset-failed docker.service" "${SELFTEST_LOG}" || exit 1
+    exit "${STUB_RESTART_RC:-0}" ;;
+esac'
   # madison は実物と同じく版の列を右詰めにし、配布元の古い版の行も混ぜる
   mk apt-cache 'echo "apt-cache $*" >>"${SELFTEST_LOG}"
 case "$2" in containerd.io) v="${V_CTD}" ;; *) v="${V_CE}" ;; esac
@@ -90,6 +97,7 @@ apt-cache policy containerd.io
 apt-cache madison containerd.io
 apt-mark unhold docker-ce docker-ce-cli containerd.io
 apt-get install -y -qq --no-install-recommends -o Dpkg::Options::=--force-confold docker-ce=${V_CE} docker-ce-cli=${V_CE} containerd.io=${V_CTD}
+systemctl reset-failed docker.service
 systemctl restart docker
 dpkg-query -W -f \${Version} docker-ce
 dpkg-query -W -f \${Version} docker-ce-cli
@@ -121,6 +129,18 @@ rm "${etc}/apt/sources.list.d/docker.list"
 invoke
 if [ "${rc}" = 0 ] && [ "$(cat "${dir}/calls")" = "${calls_ok}" ]; then echo "PASS: no-docker-list"
 else fail "no-docker-list: rc ${rc}: $(cat "${dir}/err")"; fi
+
+# 起動の回数の上限に当たっていても、数えを戻せなくても（restart が通れば）最後まで進む
+for v in STUB_START_LIMIT STUB_RESET_RC; do
+  prepare "${v}"
+  invoke "${v}=1"
+  if [ "${rc}" = 0 ] && [ "$(cat "${dir}/calls")" = "${calls_ok}" ]; then echo "PASS: ${v}"
+  else fail "${v}: rc ${rc}: $(cat "${dir}/err")"; fi
+done
+
+prepare restart
+invoke STUB_RESTART_RC=1
+expect_stop restart 1 "error: code=install message=docker restart failed" "dpkg-query"
 
 prepare unreadable
 rm -r "${etc}/apt/sources.list.d"

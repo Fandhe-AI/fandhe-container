@@ -44,6 +44,14 @@ MVP のリソース制限が cgroups v2 単独対応であることと、非対�
 - `verify_cgroup2`: `/sys/fs/cgroup` と対象 cgroup が cgroup2 ファイルシステム（`CGROUP2_SUPER_MAGIC`）であることを `fstatfs` で確認する（段 `CgroupStep::VerifyCgroup2`）
 - 対応するユニットテスト: `core4_sec6_task32_1_parse_self_cgroup_v2_rejects_hybrid`
 
+## 起動時の参加（CORE-3・CORE-10・SEC-6・SUP-13・#6022）
+
+- PID 1 は `clone3` の `CLONE_INTO_CGROUP` で、最初からコンテナの cgroup の中に作る。作ってから `cgroup.procs` へ書く形は、カーネルの RCU の待ちで起動が数 ms 延びるため。参加の段は読み戻しの確認だけを行い、自分の PID が無ければ exec しない
+- CPU の上限が 0.5 未満のコンテナだけは、作ってから参加する。中に作ると準備の CPU 時間も上限に数えられ、`--cpus 0.05` で 25〜128 ms 延びたため。境は `crates/core/src/cgroups.rs` の `START_INSIDE_MIN_CPU_MILLIS`
+- libc が musl のとき（macOS のゲスト向けのバイナリ）も、作ってから参加する（SEC-1）。musl の `abort` は控えのスレッド番号へ SIGABRT を送り、`clone3` の子では控えが親の番号のままなので、PID namespace を共有する pod の別のプロセスに届きうるため。glibc は番号を取り直すので当たらない。musl での起動の短縮は無い
+- `clone3` が断られたら起動を失敗させ（段 `cgroup_join`。消えた cgroup は `NOT_FOUND`）、cgroup の外で作り直さない。プロセス数の上限とメモリ不足は `fork` でも起きるので段 `spawn`
+- 中に作る場合、rootfs の準備のメモリと CPU 時間もコンテナの分に数えられる。`memory.max` がごく小さいと、準備の途中でメモリ不足になり起動が失敗しうる（16 MiB で起動することは `production_launcher` のシナリオ B3 で確かめている。それ未満は未確認）
+
 ## exec 用の子 cgroup と `cgroup.kill`（SUP-6・SUP-4・TASK-163 追補・#1466）
 
 exec のコマンドは、コンテナ cgroup（`<scope>/fc-<id>@<instance>`）の直下に exec ごとに作る子 cgroup `exec-<nonce>` へ入れて実行し、期限切れ・中断・worker 異常終了のいずれでも `cgroup.kill` で子孫ごと停止して削除する。

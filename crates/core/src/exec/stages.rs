@@ -53,6 +53,8 @@
 //!
 //! pivot 後はホストの `/sys/fs/cgroup` が見えないため、参加フックは fork 前に確保した cgroup ディレクトリの `OwnedFd`
 //! 経由で `cgroup.procs` へ書く。本番 launcher からの結線は `ProductionLauncher` の `cgroup_join_source`。
+//! 本番は、CPU の上限が小さくない限り PID 1 を最初から cgroup の中に作り（[`StagePipeline::start_inside_cgroup`]。#6022）、
+//! この段は書き込まずに読み戻しの確認だけを行う。
 
 use std::fmt;
 
@@ -443,6 +445,18 @@ impl StagePipeline {
             self.cgroup_joined = true;
         }
         Ok(())
+    }
+
+    /// PID 1 を最初からコンテナの cgroup の中に作るための fd（[`CgroupJoin::start_inside`]。#6022）。
+    ///
+    /// `None` は参加の登録が無いか、従来どおり段で参加する場合。エラーは段 `CgroupJoin` で、PID 1 を作らない。
+    pub(crate) fn start_inside_cgroup(
+        &mut self,
+    ) -> Result<Option<std::os::fd::OwnedFd>, ExecError> {
+        self.cgroup_join
+            .as_mut()
+            .map_or(Ok(None), CgroupJoin::start_inside)
+            .map_err(ExecError::from_cgroup)
     }
 
     /// 登録された cgroup 参加を 1 回実行する。戻り値は登録があったか。エラーは段 `CgroupJoin`。

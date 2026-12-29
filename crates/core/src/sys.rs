@@ -352,6 +352,7 @@ macro_rules! libc_musl_ioctl_eq {
 /// - Landlock: `LANDLOCK_CREATE_RULESET_VERSION`・`LANDLOCK_RULE_PATH_BENEATH`・
 ///   `LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON`（include/uapi/linux/landlock.h）
 /// - `LINUX_CAPABILITY_VERSION_3`（include/uapi/linux/capability.h の `_LINUX_CAPABILITY_VERSION_3`）
+/// - `CLONE_INTO_CGROUP`（include/uapi/linux/sched.h。gnu の `libc` は `c_int` で宣言し、値が入らない。#6022）
 ///
 /// 環境（`target_env`）で `libc` の型が変わる `Ioctl` 型（`NS_GET_*`・`TIOCGPTN`・`TIOCSPTLCK`）・
 /// `RLIMIT_*`・`PTRACE_CONT` は、gnu と aarch64 musl の節に分けて照合する（x86_64 musl は対象外。
@@ -945,6 +946,9 @@ mod consts {
     pub const SYS_IO_URING_SETUP: ArchSysNo = ArchSysNo::new(425);
     // `socket`（x86_64 は syscall_64.tbl の 41）。seccomp の AF_VSOCK 拒否の観測用（#2277）。
     pub const SYS_SOCKET: ArchSysNo = ArchSysNo::new(41);
+    // `clone3`（syscall_64.tbl の 435）と include/uapi/linux/sched.h の `CLONE_INTO_CGROUP`（#6022）。
+    pub const SYS_CLONE3: ArchSysNo = ArchSysNo::new(435);
+    pub const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
     pub const KCMP_VM: i64 = 1;
     // include/uapi/linux/capability.h の `_LINUX_CAPABILITY_VERSION_3`（2 語・64 bit 形式）。
     pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
@@ -994,7 +998,7 @@ mod consts {
     ///
     /// 値の読み出しは既存の `ArchSysNo::get` と試験専用の `SyscallNumber::raw` だけを使い、
     /// 型の保証（対応外 arch では番号を取り出せない）は変えない。名前は小文字化で `libc` の
-    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。32 件すべて照合）。
+    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。33 件すべて照合）。
     /// 対象外: 対応外 arch の `consts` と `seccomp_notify` の対応外側は `ArchSysNo::UNSUPPORTED` で
     /// 番号を持たず、照合する値が無い（#1619）。x32・ILP32 は `target_pointer_width = "64"` の cfg で
     /// 対応外（`libc` の x32 の番号は `__X32_SYSCALL_BIT` 付きで別物）。
@@ -1015,6 +1019,7 @@ mod consts {
         const _: () = {
             assert!(nr(super::SYS_PIVOT_ROOT) == libc::SYS_pivot_root);
             assert!(nr(super::SYS_CLOSE_RANGE) == libc::SYS_close_range);
+            assert!(nr(super::SYS_CLONE3) == libc::SYS_clone3);
             assert!(nr(super::SYS_MOVE_MOUNT) == libc::SYS_move_mount);
             assert!(nr(super::SYS_FSOPEN) == libc::SYS_fsopen);
             assert!(nr(super::SYS_FSCONFIG) == libc::SYS_fsconfig);
@@ -1392,6 +1397,9 @@ mod consts {
     pub const SYS_IO_URING_SETUP: ArchSysNo = ArchSysNo::new(425);
     // `socket`（arm64 は include/uapi/asm-generic/unistd.h の 198）。seccomp の AF_VSOCK 拒否の観測用（#2277）。
     pub const SYS_SOCKET: ArchSysNo = ArchSysNo::new(198);
+    // `clone3`（asm-generic/unistd.h の 435）と include/uapi/linux/sched.h の `CLONE_INTO_CGROUP`（#6022）。
+    pub const SYS_CLONE3: ArchSysNo = ArchSysNo::new(435);
+    pub const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
     pub const KCMP_VM: i64 = 1;
     // include/uapi/linux/capability.h の `_LINUX_CAPABILITY_VERSION_3`（2 語・64 bit 形式）。
     pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
@@ -1441,7 +1449,7 @@ mod consts {
     ///
     /// 値の読み出しは既存の `ArchSysNo::get` と試験専用の `SyscallNumber::raw` だけを使い、
     /// 型の保証（対応外 arch では番号を取り出せない）は変えない。名前は小文字化で `libc` の
-    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。32 件すべて照合）。
+    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。33 件すべて照合）。
     /// 対象外: 対応外 arch の `consts` と `seccomp_notify` の対応外側は `ArchSysNo::UNSUPPORTED` で
     /// 番号を持たず、照合する値が無い（#1619）。x32・ILP32 は `target_pointer_width = "64"` の cfg で
     /// 対応外（`libc` の x32 の番号は `__X32_SYSCALL_BIT` 付きで別物）。
@@ -1462,6 +1470,7 @@ mod consts {
         const _: () = {
             assert!(nr(super::SYS_PIVOT_ROOT) == libc::SYS_pivot_root);
             assert!(nr(super::SYS_CLOSE_RANGE) == libc::SYS_close_range);
+            assert!(nr(super::SYS_CLONE3) == libc::SYS_clone3);
             assert!(nr(super::SYS_MOVE_MOUNT) == libc::SYS_move_mount);
             assert!(nr(super::SYS_FSOPEN) == libc::SYS_fsopen);
             assert!(nr(super::SYS_FSCONFIG) == libc::SYS_fsconfig);
@@ -1730,6 +1739,8 @@ mod consts {
     pub const SYS_KCMP: ArchSysNo = ArchSysNo::UNSUPPORTED;
     pub const SYS_IO_URING_SETUP: ArchSysNo = ArchSysNo::UNSUPPORTED;
     pub const SYS_SOCKET: ArchSysNo = ArchSysNo::UNSUPPORTED;
+    pub const SYS_CLONE3: ArchSysNo = ArchSysNo::UNSUPPORTED;
+    pub const CLONE_INTO_CGROUP: u64 = 0;
     pub const KCMP_VM: i64 = 0;
     // include/uapi/linux/capability.h の `_LINUX_CAPABILITY_VERSION_3`（2 語・64 bit 形式）。
     pub const LINUX_CAPABILITY_VERSION_3: u32 = 0;
@@ -4415,7 +4426,7 @@ pub(crate) fn fork_single_threaded_with<F: FnOnce() -> i32>(
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
     }
-    fork_checked(is_single_threaded, child, panic_exit, true)
+    fork_checked(is_single_threaded, child, panic_exit, true, None)
 }
 
 /// [`fork_single_threaded`] と同じ強制（`Threads: 1` の確認・子は `_exit`）だが、**fork 前に親で
@@ -4434,6 +4445,26 @@ pub(crate) fn fork_single_threaded_no_flush<F: FnOnce() -> i32>(
         child,
         panic_exit,
         false,
+        None,
+    )
+}
+
+/// [`fork_single_threaded_no_flush`] と同じ強制で、`cgroup` があれば子を最初からその cgroup の中に作る
+/// （`clone3` の `CLONE_INTO_CGROUP`。CORE-3・CORE-10・#6022）。
+///
+/// `cgroup` は cgroup v2 のディレクトリの fd（`O_PATH` でよい）。断られたら子を作らずに errno を返し、cgroup の外で
+/// 作り直さない（fail-closed）。`None` は従来の `fork`。子で呼んでよいものは [`fork_checked`] の `// SAFETY:` に書く。
+pub(crate) fn fork_single_threaded_into_cgroup_no_flush<F: FnOnce() -> i32>(
+    cgroup: Option<BorrowedFd<'_>>,
+    child: F,
+    panic_exit: i32,
+) -> Result<u32, SysError> {
+    fork_checked(
+        || read_self_status().is_ok_and(|status| threads_is_one(&status)),
+        child,
+        panic_exit,
+        false,
+        cgroup,
     )
 }
 
@@ -4449,7 +4480,7 @@ pub(crate) fn fork_single_threaded_with_no_flush<F: FnOnce() -> i32>(
     child: F,
     panic_exit: i32,
 ) -> Result<u32, SysError> {
-    fork_checked(is_single_threaded, child, panic_exit, false)
+    fork_checked(is_single_threaded, child, panic_exit, false, None)
 }
 
 /// 呼び出しプロセスを `code` で直ちに終える（`_exit(2)`。REPAIR-5・SUP-8・#5519）。
@@ -4462,14 +4493,44 @@ pub(crate) fn exit_without_flush(code: i32) -> ! {
     unsafe { _exit(code) }
 }
 
+/// `clone3(2)` の `struct clone_args`（include/uapi/linux/sched.h。`CLONE_ARGS_SIZE_VER2` = 88 バイト）。
+///
+/// 組み立てるのは [`fork_checked`] だけで、`flags`・`exit_signal`・`cgroup` 以外は 0 に固定する。
+#[repr(C)]
+#[derive(Default)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+}
+
+/// `clone3` で cgroup の中に子を作ってよい libc か（#6022）。
+///
+/// musl の `abort` は、控えているスレッド番号へ SIGABRT を送る（`src/exit/abort.c`・`src/signal/raise.c`）。`clone3` の
+/// 子では控えが親の番号のままなので、共有の PID namespace（pod）にいる別のプロセスへ届きうる（SEC-1）。glibc は送る前に
+/// `gettid` で番号を取り直す（`nptl/pthread_kill.c`）。
+pub(crate) const CLONE_INTO_CGROUP_USABLE: bool = cfg!(not(target_env = "musl"));
+
 /// fork の共通本体。`flush_stdio` が真のときだけ fork 前に stdout / stderr を flush する。
+///
+/// `into_cgroup` があれば `fork` の代わりに `clone3` で子をその cgroup の中に作る。どちらも子は同じ分岐を通る。
+/// [`CLONE_INTO_CGROUP_USABLE`] が偽の libc では、子を作らずに `Unsupported` を返す。
 fn fork_checked<F: FnOnce() -> i32>(
     is_single_threaded: impl FnOnce() -> bool,
     child: F,
     panic_exit: i32,
     flush_stdio: bool,
+    into_cgroup: Option<BorrowedFd<'_>>,
 ) -> Result<u32, SysError> {
-    if !consts::SUPPORTED {
+    if !consts::SUPPORTED || (into_cgroup.is_some() && !CLONE_INTO_CGROUP_USABLE) {
         return Err(SysError::Unsupported);
     }
     if !is_single_threaded() {
@@ -4480,10 +4541,36 @@ fn fork_checked<F: FnOnce() -> i32>(
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
     }
-    // SAFETY: 直前に呼び出し側の判定で `Threads: 1` を確認済みで、fork した子には呼び出しスレッドだけが複製される
-    // ため、他スレッドが保持していたロック・ヒープの不整合を子が引き継がない。子は下の分岐で
-    // `child` を実行して `_exit` し、呼び出し元のフレームへ戻らない。親は戻り値の pid だけを使う。
-    let pid = unsafe { fork() };
+    let pid = if let Some(cgroup) = into_cgroup {
+        let args = CloneArgs {
+            flags: consts::CLONE_INTO_CGROUP,
+            exit_signal: u64::try_from(consts::SIGCHLD).map_err(|_| SysError::Os(EINVAL))?,
+            cgroup: u64::try_from(cgroup.as_raw_fd()).map_err(|_| SysError::Os(EINVAL))?,
+            ..CloneArgs::default()
+        };
+        let nr = consts::SYS_CLONE3.get()?;
+        // SAFETY: 起動の短縮のための unsafe（根拠と計測:
+        // https://github.com/Fandhe-AI/fandhe-container/issues/6022#issuecomment-8156854862）。
+        // - 引数: `args` は `libc::clone_args` と照合済みの配置（`libc_abi`）で、呼び出しの間生きている。カーネルは渡した
+        //   大きさだけを読み、書かない（`pidfd`・`child_tid`・`parent_tid` は 0）。`cgroup` は生存中の `BorrowedFd`。
+        // - メモリ: `CLONE_VM` が無く、子は親と別の写しで動く（書き込み時複製）。`stack` が 0 なので、`fork` と同じく
+        //   同じスタックの写しの上でこの呼び出しから戻る。`CLONE_VFORK`・`CLONE_SETTLS` も渡さず、TLS は写しのまま使える。
+        // - ロック: 直前に `Threads: 1` を確認済みで、他スレッドが持っていたロック・ヒープの不整合を子は引き継がない。
+        //   libc の `fork` が行う確保のロックの取り直し・atfork の呼び出しは、単一スレッドでは要らない。
+        // - 古いスレッド番号: libc の `fork` を通らないため、子の `pthread_self()` が控えるスレッド番号は親のまま。子は
+        //   （exec せずに残る `--init` の PID 1 も）スレッドを作らず、`raise`・`pthread_kill` を呼ばない。libc の再帰ロック
+        //   （panic の巻き戻しが通るものを含む）は、取るときも外すときも同じ古い番号を使うので、単一スレッドなら破綻しない。
+        //   Rust の std のロック・確保・`getpid`・`fork`・`exec` は控えに頼らない。`abort`（二重の panic・確保の失敗）は、
+        //   glibc では `gettid` で取り直した自分の番号へ送る。控えの番号へ送る musl は、この関数の先頭で断っている。
+        // - 子は下の分岐で `child` を実行して `_exit` し、呼び出し元のフレームへ戻らない。親は戻り値の pid だけを使う。
+        // 承認（性能のための unsafe）: https://github.com/Fandhe-AI/fandhe-container/pull/6028#issuecomment-8175310371
+        unsafe { ffi_syscall!(nr, &raw const args, size_of::<CloneArgs>()) }
+    } else {
+        // SAFETY: 直前に呼び出し側の判定で `Threads: 1` を確認済みで、fork した子には呼び出しスレッドだけが複製される
+        // ため、他スレッドが保持していたロック・ヒープの不整合を子が引き継がない。子は下の分岐で
+        // `child` を実行して `_exit` し、呼び出し元のフレームへ戻らない。親は戻り値の pid だけを使う。
+        i64::from(unsafe { fork() })
+    };
     if pid < 0 {
         return Err(last_error());
     }
@@ -6424,6 +6511,25 @@ mod libc_abi {
         assert!(offset_of!(super::MountAttr, userns_fd) == offset_of!(libc::mount_attr, userns_fd));
     };
 
+    // `CloneArgs`: `libc::clone_args`(Linux 5.7 の `cgroup` までの 88 バイト。#6022)。
+    const _: () = {
+        use super::CloneArgs as Own;
+        use libc::clone_args as Lib;
+        assert!(size_of::<Own>() == size_of::<Lib>());
+        assert!(align_of::<Own>() == align_of::<Lib>());
+        assert!(offset_of!(Own, flags) == offset_of!(Lib, flags));
+        assert!(offset_of!(Own, pidfd) == offset_of!(Lib, pidfd));
+        assert!(offset_of!(Own, child_tid) == offset_of!(Lib, child_tid));
+        assert!(offset_of!(Own, parent_tid) == offset_of!(Lib, parent_tid));
+        assert!(offset_of!(Own, exit_signal) == offset_of!(Lib, exit_signal));
+        assert!(offset_of!(Own, stack) == offset_of!(Lib, stack));
+        assert!(offset_of!(Own, stack_size) == offset_of!(Lib, stack_size));
+        assert!(offset_of!(Own, tls) == offset_of!(Lib, tls));
+        assert!(offset_of!(Own, set_tid) == offset_of!(Lib, set_tid));
+        assert!(offset_of!(Own, set_tid_size) == offset_of!(Lib, set_tid_size));
+        assert!(offset_of!(Own, cgroup) == offset_of!(Lib, cgroup));
+    };
+
     // `SockFprog`: `libc::sock_fprog`。`filter` は自前が `*const BpfInstruction`、`libc` が `*mut sock_filter`
     // で、ポインタの可変性とポインタ先の型だけが違う(オフセットとサイズは同じ)。`BpfInstruction` は
     // フィールドが非公開のためサイズ・アラインメントだけを `libc::sock_filter` と照合する。
@@ -7788,6 +7894,19 @@ mod tests {
         assert_eq!(consts::SOCK_STREAM, 1);
         assert_eq!(consts::KCMP_VM, 1);
         assert_eq!(consts::KEXEC_SEGMENT_MAX, 16);
+    }
+
+    /// CORE-3・#6022: `clone3` の番号・フラグ・構造体の大きさの固定値照合（どちらの arch でも同じ値）。
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn core3_6022_clone3_abi_is_exact() {
+        assert_eq!(consts::SYS_CLONE3.get().map(SyscallNumber::raw), Ok(435));
+        assert_eq!(consts::CLONE_INTO_CGROUP, 1 << 33);
+        assert_eq!(std::mem::size_of::<CloneArgs>(), 88);
+        assert_eq!(std::mem::offset_of!(CloneArgs, cgroup), 80);
     }
 
     /// CORE-5・TASK-38.4: プローブ用定数の固定値照合（aarch64）。

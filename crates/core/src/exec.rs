@@ -226,14 +226,15 @@ pub use landlock::{
 pub(crate) use landlock::{landlock_ruleset_from_config_with_dev, launch_isolation_from_ruleset};
 #[cfg(test)]
 pub(crate) use landlock::{ruleset_from_detection, ruleset_from_detection_with_dev};
-/// 結合試験 `tests/rootfs_overlay_mount.rs` 専用の再公開（OCI-2・SEC-1・#5467。通常の利用者は呼ばない）。
-#[cfg(feature = "exec-test-support")]
-#[doc(hidden)]
-pub use launch_intermediate::receive_overlay_root_for_test;
 pub(crate) use launch_intermediate::{
     IntermediatePlan, IntermediateSpec, LaunchTag, Rescan, rescan_unreported_init,
     spawn_container_via_intermediate,
 };
+/// 結合試験 `tests/production_launcher.rs`（#6022）と `tests/rootfs_overlay_mount.rs`（OCI-2・SEC-1・#5467）専用の
+/// 再公開（通常の利用者は呼ばない）。
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub use launch_intermediate::{fork_into_cgroup_for_test, receive_overlay_root_for_test};
 pub(crate) use launch_status::LaunchAudit;
 /// 結合試験 `tests/launch_userns_audit.rs` 専用の再公開（SEC-4。entrypoint 系の違反の往復。通常の利用者は呼ばない）。
 #[cfg(feature = "exec-test-support")]

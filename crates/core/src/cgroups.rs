@@ -917,7 +917,18 @@ impl ContainerCgroup {
     }
 }
 
+/// PID 1 を最初からコンテナの cgroup の中に作る、CPU の上限の下限（1 CPU = 1000。SUP-13・CORE-10・#6022）。
+///
+/// 中に作ると、rootfs の準備から exec までの PID 1 の CPU 時間もコンテナの上限に数えられ、上限が小さいと準備の途中で
+/// 止められて起動が延びる。計測では `--cpus 0.05` で 25〜128 ms 延び、0.1 と 0.5 では遅れが見えなかった
+/// （<https://github.com/Fandhe-AI/fandhe-container/issues/6022#issuecomment-8156854862>）。準備の CPU 時間は機械とマウントの
+/// 数で増えるため、余裕を見て 0.5 を境にする。これ未満は、準備の後に参加する従来の順のままにする。
+const START_INSIDE_MIN_CPU_MILLIS: u64 = 500;
+
 /// fork 後の子プロセスが自分自身をコンテナ用子 cgroup へ参加させるためのフック（CORE-3・TASK-32.4）。
+///
+/// 本番の起動は、可能なら `start_inside` で PID 1 を最初から cgroup の中に作る（#6022）。そのとき参加の段は
+/// 書き込みを省き、読み戻しの検査だけを行う。
 ///
 /// [`ContainerCgroup::join_hook`] が親で作り、`exec::StagePipeline` の `CgroupJoin` 段へ登録する。
 /// 検証済みの O_PATH ディレクトリ fd（`O_CLOEXEC`）だけを保持し、パス文字列では再解決しない
@@ -929,6 +940,8 @@ impl ContainerCgroup {
 pub struct CgroupJoin {
     name: CgroupName,
     fd: OwnedFd,
+    /// PID 1 をこの cgroup の中に作る（[`CgroupJoin::start_inside`] が fd を渡した）。
+    started_inside: bool,
 }
 
 impl fmt::Debug for CgroupJoin {
@@ -953,19 +966,56 @@ fn verify_joined(pid: u32, text: &str) -> Result<(), CgroupError> {
 }
 
 impl CgroupJoin {
-    /// 自プロセスの TGID を `cgroup.procs` へ書き、読み戻して参加を確認する。
+    /// PID 1 をこの cgroup の中に作るための fd（`CLONE_INTO_CGROUP` 用の複製）を返す（CORE-3・CORE-10・#6022）。
+    ///
+    /// `None` は「従来どおり、作ってから参加する」で、CPU の上限が [`START_INSIDE_MIN_CPU_MILLIS`] 未満のときと、
+    /// libc が musl のとき（[`sys::CLONE_INTO_CGROUP_USABLE`]）だけ。
+    /// `Some` を返した後は、呼び出し側はその fd で PID 1 を作るか、起動を失敗させる（参加の段はもう書き込まない）。
+    /// 見るのは自分の `cpu.max` だけで、親の cgroup の上限は見ない（親が小さいときに延びるのは起動時間だけ）。
+    /// `cpu.max` が無いのは、cpu controller が無効（上限なし）か cgroup が消えたとき。後者は `clone3` が断る。
+    pub(crate) fn start_inside(&mut self) -> Result<Option<OwnedFd>, CgroupError> {
+        if !sys::CLONE_INTO_CGROUP_USABLE {
+            return Ok(None);
+        }
+        let step = CgroupStep::JoinContainer;
+        match read_iface(step, self.fd.as_fd(), "cpu.max", SMALL_FILE_LIMIT) {
+            Ok(text) => {
+                let limit = cpu::CpuMax::parse(&text).map_err(|e| CgroupError { step, ..e })?;
+                if !limit.allows_millis(START_INSIDE_MIN_CPU_MILLIS) {
+                    return Ok(None);
+                }
+            }
+            Err(e) if e.code == ErrorCode::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let fd = self
+            .fd
+            .try_clone()
+            .map_err(|e| io_error(step, "duplicate cgroup fd", &e))?;
+        self.started_inside = true;
+        Ok(Some(fd))
+    }
+
+    /// PID 1 を cgroup の中に作れなかった errno を、参加の失敗と同じ分類にする（消えた cgroup は `NotFound`。#6022）。
+    pub(crate) fn start_inside_error(err: SysError) -> CgroupError {
+        sys_error(CgroupStep::JoinContainer, "clone3 into the cgroup", err)
+    }
+
+    /// 自プロセスの TGID を `cgroup.procs` へ書き、読み戻して参加を確認する（中に作られていれば確認だけ）。
     ///
     /// 呼び出し元: `exec::stages` の `CgroupJoin` 段（fork 後・capability 削減前の子。pivot 後、hook がある起動では hook の直前）。
     /// カーネルは書き手の PID namespace で解決するため、新 PID ns の PID 1 でも自分自身を指す。
     pub(crate) fn join_current_process(&mut self) -> Result<(), CgroupError> {
         let step = CgroupStep::JoinContainer;
         let pid = std::process::id();
-        let procs = cstring(step, "cgroup.procs")?;
-        let wfd = sys::open_write_at(self.fd.as_fd(), &procs)
-            .map_err(|e| sys_error(step, "cgroup.procs", e))?;
-        File::from(wfd)
-            .write_all(pid.to_string().as_bytes())
-            .map_err(|e| io_error(step, "cgroup.procs", &e))?;
+        if !self.started_inside {
+            let procs = cstring(step, "cgroup.procs")?;
+            let wfd = sys::open_write_at(self.fd.as_fd(), &procs)
+                .map_err(|e| sys_error(step, "cgroup.procs", e))?;
+            File::from(wfd)
+                .write_all(pid.to_string().as_bytes())
+                .map_err(|e| io_error(step, "cgroup.procs", &e))?;
+        }
         verify_joined(
             pid,
             &read_iface(step, self.fd.as_fd(), "cgroup.procs", PROCS_LIMIT)?,
@@ -975,7 +1025,11 @@ impl CgroupJoin {
     /// テスト用: 任意のディレクトリ fd から組み立てる。
     #[cfg(test)]
     pub(crate) fn from_dir_for_test(name: CgroupName, fd: OwnedFd) -> Self {
-        Self { name, fd }
+        Self {
+            name,
+            fd,
+            started_inside: false,
+        }
     }
 }
 
@@ -993,6 +1047,7 @@ impl ContainerCgroup {
         Ok(CgroupJoin {
             name: self.name.clone(),
             fd,
+            started_inside: false,
         })
     }
 }
@@ -2350,6 +2405,63 @@ mod tests {
         let err = join.join_current_process().unwrap_err();
         assert_eq!(err.code, ErrorCode::NotFound);
         assert_eq!(err.step, CgroupStep::JoinContainer);
+    }
+
+    /// SUP-13・CORE-3・#6022: CPU の上限が 0.5 以上（または上限なし）のときだけ PID 1 を cgroup の中に作る。
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn sup13_6022_start_inside_is_split_at_half_a_cpu() {
+        let tmp = TmpDir::new("inside");
+        let inside = |cpu_max: Option<&str>| {
+            if let Some(text) = cpu_max {
+                std::fs::write(tmp.0.join("cpu.max"), text).unwrap();
+            }
+            let mut join = join_for(&tmp.0);
+            let fd = join.start_inside().map_err(|e| (e.code, e.step))?;
+            assert_eq!(fd.is_some(), join.started_inside);
+            Ok(fd.is_some())
+        };
+        // cpu controller が無効なら `cpu.max` は無い。
+        assert_eq!(inside(None), Ok(true));
+        assert_eq!(inside(Some("max 100000\n")), Ok(true));
+        assert_eq!(inside(Some("50000 100000\n")), Ok(true));
+        assert_eq!(inside(Some("49999 100000\n")), Ok(false));
+        assert_eq!(inside(Some("5000 10000\n")), Ok(true));
+        assert_eq!(inside(Some("4999 10000\n")), Ok(false));
+        assert_eq!(
+            inside(Some("broken\n")),
+            Err((ErrorCode::FailedPrecondition, CgroupStep::JoinContainer))
+        );
+    }
+
+    /// SEC-1・CORE-3・#6022: musl では PID 1 を中に作らず（従来の参加のまま）、`clone3` の入口も子を作らずに断る。
+    #[cfg(target_env = "musl")]
+    #[test]
+    fn sec1_6022_musl_never_starts_inside() {
+        let tmp = TmpDir::new("musl");
+        let mut join = join_for(&tmp.0);
+        assert!(join.start_inside().unwrap().is_none());
+        assert!(!join.started_inside);
+        assert_eq!(
+            sys::fork_single_threaded_into_cgroup_no_flush(Some(join.fd.as_fd()), || 0, 1),
+            Err(SysError::Unsupported)
+        );
+    }
+
+    /// CORE-3・SEC-6・#6022: 中に作った後の参加の段は書き込まず、自 PID が読み戻せなければ失敗する（fail-closed）。
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn core3_6022_join_after_start_inside_only_verifies() {
+        let tmp = TmpDir::new("verify");
+        let procs = tmp.0.join("cgroup.procs");
+        let mut join = join_for(&tmp.0);
+        assert!(join.start_inside().unwrap().is_some());
+        std::fs::write(&procs, "1\n").unwrap();
+        let err = join.join_current_process().unwrap_err();
+        assert_eq!(err.code, ErrorCode::FailedPrecondition);
+        assert_eq!(std::fs::read_to_string(&procs).unwrap(), "1\n");
+        std::fs::write(&procs, format!("{}\n", std::process::id())).unwrap();
+        join.join_current_process().unwrap();
     }
 
     /// CORE-3・TASK-32.4: 読み戻しに自 PID が無ければ成功扱いしない（fail-closed）。

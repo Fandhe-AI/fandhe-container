@@ -178,8 +178,18 @@ impl CpuMax {
         }
     }
 
+    /// 使える CPU の割合（quota ÷ period）が `millis`（1 CPU = 1000）以上か。無制限は常に真（CORE-10・#6022）。
+    pub(super) fn allows_millis(self, millis: u64) -> bool {
+        match self.quota {
+            CpuQuota::Unlimited => true,
+            CpuQuota::Micros(q) => {
+                u128::from(q) * 1_000 >= u128::from(millis) * u128::from(self.period_us)
+            }
+        }
+    }
+
     /// 読み戻した `cpu.max`（カーネル応答）の解析。形式不正・範囲外は `FailedPrecondition`。
-    fn parse(text: &str) -> Result<Self, CgroupError> {
+    pub(super) fn parse(text: &str) -> Result<Self, CgroupError> {
         let bad = |why: &str| {
             CgroupError::precondition(
                 CgroupStep::SetCpuMax,

@@ -67,8 +67,8 @@ use crate::exec::{
     ChildStdio, ChildSubreaper, ConfigPaths, ContainerChild, Entrypoint, ExecError, Hostname,
     IntermediatePlan, IntermediateSpec, IsolationConfig, IsolationPrivilege, IsolationStage,
     LaunchAudit, LaunchTag, Namespace, NamespaceSet, NormalizedGroups, PrePivotSetup,
-    PreparedLaunchFailure, Rescan, StageKind, StagePipeline, SysctlPlan, plan,
-    plan_rootless_subordinate, rescan_unreported_init, spawn_container_via_intermediate,
+    PreparedLaunchFailure, Rescan, StagePipeline, SysctlPlan, plan, plan_rootless_subordinate,
+    rescan_unreported_init, spawn_container_via_intermediate,
 };
 #[cfg(target_os = "linux")]
 use crate::injected_files::InjectedFileSet;
@@ -2020,7 +2020,7 @@ impl Inner {
                 )
             })?;
             stages = stages
-                .with_hook(StageKind::CgroupJoin, join)
+                .with_cgroup_join(join)
                 .map_err(|e| to_trait_error(&e))?;
         }
         // `--ulimit` の指定を 16 種へ補完し、`Rlimits` 段と `state.json` の記録の両方へ同じ集合を渡す(exec の再適用が

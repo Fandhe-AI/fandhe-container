@@ -68,6 +68,7 @@ use super::seccomp::{apply_default_seccomp, apply_default_seccomp_with_listener}
 use super::seccomp_listener::ListenerSender;
 use super::{CapabilityReport, ExecError, IsolationStage, no_new_privs, rlimits};
 use crate::capabilities::ContainerCapabilities;
+use crate::cgroups::CgroupJoin;
 // テストでは本物（`Threads: 1` を要求）の代わりに偽カーネルで走る関数へ差し替える。
 #[cfg(test)]
 use super::capabilities::testing::apply_default_capabilities_ids;
@@ -299,7 +300,7 @@ impl<F: FnMut() -> Result<(), ExecError>> StageHook for F {
 }
 
 /// cgroup 参加（TASK-32.4）。fork 後の子（capability 削減前）でのみ呼ばれる契約。
-impl StageHook for crate::cgroups::CgroupJoin {
+impl StageHook for CgroupJoin {
     fn apply(&mut self) -> Result<(), ExecError> {
         self.join_current_process().map_err(ExecError::from_cgroup)
     }
@@ -341,6 +342,9 @@ impl StageReport {
 /// exec の fail-closed（証跡要求）は変わらない。
 pub struct StagePipeline {
     hooks: [Option<Box<dyn StageHook>>; 6],
+    /// 本番の cgroup 参加（[`Self::with_cgroup_join`]）。中間プロセスが PID 1 の fork の前に cgroup の fd を
+    /// 取り出せるよう、`hooks` の型消去された箱ではなく型つきで持つ（CORE-3・#6022）。
+    cgroup_join: Option<CgroupJoin>,
     rlimits: Option<Rlimits>,
     /// core の Landlock 適用（`with_landlock`）。これだけが `LandlockApplied` 証跡を作れる。
     landlock: Option<LandlockRuleset>,
@@ -384,7 +388,8 @@ impl fmt::Debug for StagePipeline {
                 d.field(kind.as_str(), &"builtin");
                 continue;
             }
-            let registered = self.hooks.get(kind.index()).is_some_and(Option::is_some);
+            let registered = self.has_hook(kind)
+                || (kind == StageKind::CgroupJoin && self.cgroup_join.is_some());
             if kind == StageKind::Landlock {
                 let state = if self.landlock.is_some() {
                     "ruleset"
@@ -408,6 +413,7 @@ impl StagePipeline {
     pub fn new() -> Self {
         Self {
             hooks: [None, None, None, None, None, None],
+            cgroup_join: None,
             rlimits: None,
             landlock: None,
             mounts: MountedTargets::new(),
@@ -429,18 +435,45 @@ impl StagePipeline {
     /// - 失敗したら登録を残す（続けて `run_then` を呼んでも段は `Skipped` にならず、もう一度参加を試みる）
     /// - エラー: 段 `CgroupJoin` の `ExecError`（`run_then` での失敗と同じ）。呼び出し側は hook を走らせない
     pub(crate) fn join_cgroup_before_hook(&mut self) -> Result<(), ExecError> {
-        let kind = StageKind::CgroupJoin;
-        let Some(slot) = self.hooks.get_mut(kind.index()) else {
-            return Ok(());
-        };
-        let Some(hook) = slot.as_mut() else {
-            return Ok(());
-        };
-        hook.apply()
-            .map_err(|e| e.at_stage(kind.isolation_stage()))?;
-        *slot = None;
-        self.cgroup_joined = true;
+        if self.apply_cgroup_join()? {
+            self.cgroup_join = None;
+            if let Some(slot) = self.hooks.get_mut(StageKind::CgroupJoin.index()) {
+                *slot = None;
+            }
+            self.cgroup_joined = true;
+        }
         Ok(())
+    }
+
+    /// 登録された cgroup 参加を 1 回実行する。戻り値は登録があったか。エラーは段 `CgroupJoin`。
+    fn apply_cgroup_join(&mut self) -> Result<bool, ExecError> {
+        let kind = StageKind::CgroupJoin;
+        let applied = if let Some(join) = self.cgroup_join.as_mut() {
+            join.apply()
+        } else if let Some(Some(hook)) = self.hooks.get_mut(kind.index()) {
+            hook.apply()
+        } else {
+            return Ok(false);
+        };
+        applied.map_err(|e| e.at_stage(kind.isolation_stage()))?;
+        Ok(true)
+    }
+
+    /// 段に独自のフックが登録されているか。
+    fn has_hook(&self, kind: StageKind) -> bool {
+        self.hooks.get(kind.index()).is_some_and(Option::is_some)
+    }
+
+    /// 本番の cgroup 参加を `CgroupJoin` 段へ登録する（CORE-3・SEC-6）。
+    ///
+    /// - 実行位置と失敗の扱いは `with_hook(StageKind::CgroupJoin, …)` と同じ
+    /// - エラー: 独自の `CgroupJoin` フックとは排他で、2 回目の登録は `InvalidArgument`（`Validate` 段）
+    pub(crate) fn with_cgroup_join(mut self, join: CgroupJoin) -> Result<Self, ExecError> {
+        if self.cgroup_join.is_some() || self.has_hook(StageKind::CgroupJoin) {
+            return Err(Self::already_registered(StageKind::CgroupJoin));
+        }
+        self.cgroup_join = Some(join);
+        Ok(self)
     }
 
     /// PID 1 を自前の最小 init にする(`--init`。本番 launcher だけが呼ぶ。SUP-8)。
@@ -576,11 +609,7 @@ impl StagePipeline {
     /// `ruleset` は検出済みの Landlock ABI（`MIN_LANDLOCK_ABI` 以上）からしか作れないため、ABI 不足の
     /// カーネルでは本関数へ到達する前に `landlock_ruleset_from_config` が起動を拒否する。
     pub fn with_landlock(mut self, ruleset: LandlockRuleset) -> Result<Self, ExecError> {
-        let hook_set = self
-            .hooks
-            .get(StageKind::Landlock.index())
-            .is_some_and(Option::is_some);
-        if self.landlock.is_some() || hook_set {
+        if self.landlock.is_some() || self.has_hook(StageKind::Landlock) {
             return Err(Self::already_registered(StageKind::Landlock));
         }
         self.landlock = Some(ruleset);
@@ -630,7 +659,9 @@ impl StagePipeline {
                 ),
             ));
         }
-        if kind == StageKind::Landlock && self.landlock.is_some() {
+        if (kind == StageKind::Landlock && self.landlock.is_some())
+            || (kind == StageKind::CgroupJoin && self.cgroup_join.is_some())
+        {
             return Err(Self::already_registered(kind));
         }
         let slot = self.hooks.get_mut(kind.index()).ok_or_else(|| {
@@ -743,11 +774,9 @@ impl StagePipeline {
                 }
                 StageKind::CgroupJoin if self.cgroup_joined => {}
                 StageKind::CgroupJoin => {
-                    let Some(Some(hook)) = self.hooks.get_mut(idx) else {
+                    if !self.apply_cgroup_join()? {
                         continue;
-                    };
-                    hook.apply()
-                        .map_err(|e| e.at_stage(kind.isolation_stage()))?;
+                    }
                 }
             }
             if let Some(s) = statuses.get_mut(idx) {
@@ -1322,6 +1351,56 @@ mod tests {
         for err in [early, late] {
             assert_eq!(err.code, ErrorCode::PermissionDenied);
             assert_eq!(err.stage, IsolationStage::CgroupJoin);
+        }
+    }
+
+    /// 参加が必ず失敗する型つきの登録（cgroup でないディレクトリの fd。`cgroup.procs` が無い）。
+    fn join_of_non_cgroup() -> CgroupJoin {
+        let id = crate::traits::ContainerId::new("c").unwrap();
+        CgroupJoin::from_dir_for_test(
+            crate::cgroups::CgroupName::new(&id).unwrap(),
+            std::fs::File::open("/").unwrap().into(),
+        )
+    }
+
+    /// CORE-3・#6022: 型つきの登録も `CgroupJoin` 段として実行され、失敗は `cgroup_join`・`NotFound` で exec へ進まない。
+    /// hook の前の参加に失敗しても登録は残り、`run_then` は `Skipped` にしない。
+    #[test]
+    fn core3_6022_typed_cgroup_join_runs_in_its_stage_and_fails_closed() {
+        let mut p = StagePipeline::new()
+            .with_cgroup_join(join_of_non_cgroup())
+            .unwrap();
+        assert!(format!("{p:?}").contains("cgroup_join: true"));
+        take();
+        let early = p.join_cgroup_before_hook().unwrap_err();
+        let late = p.run_then(exec_ok).unwrap_err();
+        for err in [early, late] {
+            assert_eq!(err.code, ErrorCode::NotFound);
+            assert_eq!(err.stage, IsolationStage::CgroupJoin);
+        }
+        assert!(take().is_empty(), "no later stage may run");
+    }
+
+    /// CORE-3・#6022: 型つきの登録と独自の `CgroupJoin` フックは排他で、どちらが先でも 2 回目を拒否する。
+    #[test]
+    fn core3_6022_typed_cgroup_join_is_exclusive_with_a_custom_hook() {
+        let typed = || {
+            StagePipeline::new()
+                .with_cgroup_join(join_of_non_cgroup())
+                .unwrap()
+        };
+        let hooked = StagePipeline::new()
+            .with_hook(StageKind::CgroupJoin, ok_hook(StageKind::CgroupJoin))
+            .unwrap();
+        for refused in [
+            typed().with_cgroup_join(join_of_non_cgroup()),
+            typed().with_hook(StageKind::CgroupJoin, ok_hook(StageKind::CgroupJoin)),
+            hooked.with_cgroup_join(join_of_non_cgroup()),
+        ] {
+            let err = refused.unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            assert_eq!(err.stage, IsolationStage::Validate);
+            assert_eq!(err.message, "stage hook already registered: cgroup_join");
         }
     }
 

@@ -38,7 +38,7 @@
 //!   不一致・形式違反は層 `mount` に 1 件記録し、EOF・期限切れを含むどの失敗でも PID 1
 //!   を回収して起動失敗（fail-closed）。C の端は I で閉じるので、C が死ぬと PID 1 は EOF で exec せずに終わる。
 //! - 報告 pipe（REPAIR-2）は ASCII 1 行・LF 終端・最大 [`REPORT_MAX_BYTES`] バイトで、`K <pid>`（1 以上の 10 進）か
-//!   `R <CODE> <phase>`（isolate | spawn）だけを運び、英語メッセージ・パス・errno は運ばない。
+//!   `R <CODE> <phase>`（isolate | spawn | cgroup_join）だけを運び、英語メッセージ・パス・errno は運ばない。
 //!   復号は厳格（単一スペース区切り・フィールド数固定・全トークンが許可リスト内・末尾に余分なバイト無し）。
 //! - 時間上限（REPAIR-5）: `timeout` を入口で 1 つの期限にし、
 //!   報告の読み取りと状態の読み取りは同じ期限から残り時間を導く。
@@ -49,7 +49,7 @@
 //!
 //! ```text
 //! K <pid>\n              PID 1 のホスト側 pid(1 以上の 10 進。先頭 0 なし)
-//! R <CODE> <phase>\n     失敗(<CODE> は ErrorCode、<phase> は isolate | spawn)
+//! R <CODE> <phase>\n     失敗(<CODE> は ErrorCode、<phase> は isolate | spawn | cgroup_join)
 //! ```
 //!
 //! # 未実装・残余（REPAIR-3）
@@ -110,7 +110,7 @@ use super::{
 use crate::launch_isolation::{RecordedMountIdentity, RootIdentity};
 use crate::oci_runtime::NetnsAttachHook;
 
-/// 報告行の最大バイト数(LF を含む)。最長の行(`R FAILED_PRECONDITION isolate\n` 約 30 バイト)より大きい固定上限。
+/// 報告行の最大バイト数(LF を含む)。最長の行(`R FAILED_PRECONDITION cgroup_join\n` 34 バイト)より大きい固定上限。
 pub(super) const REPORT_MAX_BYTES: usize = 48;
 
 /// 報告後に中間プロセスが終了して回収できるまでの待ち上限(REPAIR-5)。超えたら SIGKILL して回収する。
@@ -129,20 +129,33 @@ pub(super) enum IntermediatePhase {
     Isolate,
     /// PID 1 の `fork`。
     Spawn,
+    /// PID 1 をコンテナの cgroup の中に作れなかった(CORE-3・SEC-6)。
+    ///
+    /// 参加は今は PID 1 自身が行うため、本番の `spawn_pid1` はまだこの段を返さない(#6022)。
+    CgroupJoin,
 }
 
 impl IntermediatePhase {
-    const ALL: [Self; 2] = [Self::Isolate, Self::Spawn];
+    const ALL: [Self; 3] = [Self::Isolate, Self::Spawn, Self::CgroupJoin];
 
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Isolate => "isolate",
             Self::Spawn => "spawn",
+            Self::CgroupJoin => "cgroup_join",
         }
     }
 
     fn from_token(token: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.as_str() == token)
+    }
+
+    /// `spawn_pid1` の失敗の段。cgroup の失敗だけを区別し、ほかは `Spawn` にまとめる。
+    fn of_spawn_failure(err: &ExecError) -> Self {
+        match err.stage {
+            IsolationStage::CgroupJoin => Self::CgroupJoin,
+            _ => Self::Spawn,
+        }
     }
 
     /// 親が段名から写す `ExecError` の段と固定メッセージ(パス・errno を含めない)。
@@ -155,6 +168,10 @@ impl IntermediatePhase {
             Self::Spawn => (
                 IsolationStage::Spawn,
                 "the container init could not be created in the intermediate process",
+            ),
+            Self::CgroupJoin => (
+                IsolationStage::CgroupJoin,
+                "the container init could not be created in the container cgroup",
             ),
         }
     }
@@ -387,7 +404,7 @@ pub(super) fn intermediate_body<O: IntermediateOps>(ops: &mut O) -> i32 {
         Err(e) => {
             let _ = ops.report(&IntermediateReport::Failed {
                 code: e.code,
-                phase: IntermediatePhase::Spawn,
+                phase: IntermediatePhase::of_spawn_failure(&e),
             });
             return EXIT_SETUP_FAILED;
         }
@@ -1879,6 +1896,13 @@ mod tests {
                 },
                 &b"R PERMISSION_DENIED spawn\n"[..],
             ),
+            (
+                IntermediateReport::Failed {
+                    code: ErrorCode::NotFound,
+                    phase: IntermediatePhase::CgroupJoin,
+                },
+                &b"R NOT_FOUND cgroup_join\n"[..],
+            ),
         ];
         for (report, bytes) in cases {
             let encoded = report.encode();
@@ -1940,7 +1964,7 @@ mod tests {
     struct RecordingOps {
         calls: Vec<String>,
         isolate_error: Option<ErrorCode>,
-        spawn_result: Option<Result<u32, ErrorCode>>,
+        spawn_result: Option<Result<u32, (ErrorCode, IsolationStage)>>,
         report_fails: bool,
     }
 
@@ -1957,7 +1981,7 @@ mod tests {
             self.calls.push("spawn_pid1".to_owned());
             match self.spawn_result.unwrap_or(Ok(77)) {
                 Ok(pid) => Ok(pid),
-                Err(code) => Err(ExecError::new(code, IsolationStage::Spawn, "x")),
+                Err((code, stage)) => Err(ExecError::new(code, stage, "x")),
             }
         }
 
@@ -2001,18 +2025,28 @@ mod tests {
         assert_eq!(ops.calls, ["isolate", "report R PERMISSION_DENIED isolate"]);
     }
 
-    /// CORE-2: PID 1 の fork が失敗したら段 spawn で報告する。
+    /// CORE-2・CORE-3・#6022: PID 1 を作れなければ、cgroup の失敗は段 cgroup_join、ほかは段 spawn で理由つきに報告する。
     #[test]
-    fn core2_body_spawn_failure_reports_spawn_phase() {
-        let mut ops = RecordingOps {
-            spawn_result: Some(Err(ErrorCode::Internal)),
-            ..RecordingOps::default()
-        };
-        assert_eq!(intermediate_body(&mut ops), EXIT_SETUP_FAILED);
-        assert_eq!(
-            ops.calls,
-            ["isolate", "spawn_pid1", "report R INTERNAL spawn"]
-        );
+    fn core2_body_spawn_failure_reports_its_phase_and_code() {
+        for (code, stage, line) in [
+            (
+                ErrorCode::Internal,
+                IsolationStage::Spawn,
+                "report R INTERNAL spawn",
+            ),
+            (
+                ErrorCode::NotFound,
+                IsolationStage::CgroupJoin,
+                "report R NOT_FOUND cgroup_join",
+            ),
+        ] {
+            let mut ops = RecordingOps {
+                spawn_result: Some(Err((code, stage))),
+                ..RecordingOps::default()
+            };
+            assert_eq!(intermediate_body(&mut ops), EXIT_SETUP_FAILED);
+            assert_eq!(ops.calls, ["isolate", "spawn_pid1", line]);
+        }
     }
 
     /// CORE-2: 報告に失敗したら、C が pid を知らない PID 1 を殺す(残さない)。
@@ -2071,8 +2105,8 @@ mod tests {
         IsolateFails,
         /// 中間プロセスが不正な行を書いて終了する。
         MalformedReport,
-        /// 中間プロセスが PID 1 の fork の失敗(`R <CODE> spawn`)を報告して終了する。
-        SpawnFails,
+        /// 中間プロセスが PID 1 を作れなかったこと(`R <CODE> spawn` か `cgroup_join`)を報告して終了する。
+        SpawnFails(ErrorCode, IntermediatePhase),
         /// 中間プロセスが識別子を継承した mapper 相当(自分のセッションを作り、識別子を持たない helper 相当を起動して
         /// 眠る)を残したまま、isolate の失敗(`R`)を報告して終了する(範囲写像の handshake 失敗。CORE-2・#2009)。
         /// テストへは helper と mapper の pid をこの順で渡す。
@@ -2281,14 +2315,8 @@ mod tests {
                         let _ = w.write_all(b"K 0\n");
                         return EXIT_SETUP_FAILED;
                     }
-                    Behavior::SpawnFails => {
-                        send_report(
-                            report,
-                            &IntermediateReport::Failed {
-                                code: ErrorCode::Unavailable,
-                                phase: IntermediatePhase::Spawn,
-                            },
-                        );
+                    Behavior::SpawnFails(code, phase) => {
+                        send_report(report, &IntermediateReport::Failed { code, phase });
                         return EXIT_SETUP_FAILED;
                     }
                     Behavior::IsolateFailsLeavingMapper => {
@@ -4160,19 +4188,32 @@ mod tests {
         );
     }
 
-    /// CORE-2(#1817): I が PID 1 の fork 失敗(`R ... spawn`)を報告して終了する経路では、子は残らず、探索の
+    /// CORE-2(#1817)・CORE-3(#6022): I が PID 1 を作れなかったこと(`R ... spawn`・`R ... cgroup_join`)を報告して終了する経路では、子は残らず、探索の
     /// 再実行も要らない(`rescans` は空)。I は回収済みで `/proc` に残らない。
     #[test]
     fn core2_via_intermediate_spawn_failure_report_leaves_nothing() {
         let _serial = serialize_forks();
-        let (result, sink, _) = run(Behavior::SpawnFails, Duration::from_secs(10));
-        let failure = result.expect_err("launch must fail");
-        assert_eq!(failure.rejection.error.code, ErrorCode::Unavailable);
-        assert_eq!(failure.rejection.error.stage, IsolationStage::Spawn);
-        assert!(failure.unreaped.is_empty());
-        assert!(failure.reap_error.is_none());
-        assert!(failure.rescans.is_empty());
-        assert!(sink.0.lock().unwrap().is_empty());
+        for (code, phase, stage) in [
+            (
+                ErrorCode::Unavailable,
+                IntermediatePhase::Spawn,
+                IsolationStage::Spawn,
+            ),
+            (
+                ErrorCode::NotFound,
+                IntermediatePhase::CgroupJoin,
+                IsolationStage::CgroupJoin,
+            ),
+        ] {
+            let (result, sink, _) = run(Behavior::SpawnFails(code, phase), Duration::from_secs(10));
+            let failure = result.expect_err("launch must fail");
+            assert_eq!(failure.rejection.error.code, code);
+            assert_eq!(failure.rejection.error.stage, stage);
+            assert!(failure.unreaped.is_empty());
+            assert!(failure.reap_error.is_none());
+            assert!(failure.rescans.is_empty());
+            assert!(sink.0.lock().unwrap().is_empty());
+        }
     }
 
     /// CORE-2: I が識別子つきの mapper(helper つき)を残したまま `R`(isolate 失敗)を報告して

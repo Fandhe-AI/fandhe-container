@@ -1767,7 +1767,7 @@ mod consts {
     pub const IFNAMSIZ: usize = 16;
     pub const NETLINK_AUDIT: i32 = 0;
     pub const POLLIN: i16 = 0;
-    #[cfg_attr(not(feature = "plugin"), allow(dead_code))]
+    #[cfg_attr(not(feature = "plugin"), allow(dead_code))] // `poll_writable` だけが使う。
     pub const POLLOUT: i16 = 0;
     pub const MSG_DONTWAIT: i32 = 0;
     pub const SOL_SOCKET: i32 = 0;

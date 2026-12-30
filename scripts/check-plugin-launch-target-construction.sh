@@ -47,6 +47,8 @@
 #
 # 使い方: check-plugin-launch-target-construction.sh [--root <dir>]（既定はこのスクリプトの 1 つ上）。
 # 終了コード: 0 合格 / 1 違反または fail-closed / 2 usage。bash 3.2・BSD / Git Bash でも動く書き方にする。
+# `--print-production <file>` は判定をせず、試験領域の外の行を、文字列とコメントを空白にして「行番号:コード」で出す
+# （scripts/check-lock-sites.sh が同じ字句解析を使う）。分類できないファイルは 1。
 # 自己テスト: scripts/check-plugin-launch-target-construction-selftest.sh
 set -euo pipefail
 export LC_ALL=C
@@ -63,12 +65,18 @@ usage() {
   exit 2
 }
 
+production=""
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 while [ $# -gt 0 ]; do
   case "$1" in
     --root)
       [ $# -ge 2 ] || usage
       root="$2"
+      shift 2
+      ;;
+    --print-production)
+      [ $# -eq 2 ] || usage
+      production="$2"
       shift 2
       ;;
     *) usage ;;
@@ -212,6 +220,11 @@ BEGIN { all_test = 0; is_fvf = 0; fvf = 0; fvf_d = 0; fvf_seen = 0; cur_fn = "";
     }
   }
   region = (all_test || in_test_line)
+  if (print_production) {
+    if (a_trail) unclassified = 1
+    if (!region) print NR ":" line
+    next
+  }
   if (is_def && !region) {
     # 定義ファイルの試験領域外: 構築関数（戻り値に Self / PluginLaunchTarget を含む fn）・構造体リテラル・
     # 外部ファイルの子モジュールを数える。private フィールドへ触れられるのはこのファイルの中だけのため、
@@ -256,8 +269,15 @@ BEGIN { all_test = 0; is_fvf = 0; fvf = 0; fvf_d = 0; fvf_seen = 0; cur_fn = "";
   else if (region) print NR, "T"
   else print NR, "P"
 }
-END { if (mode != 0) print NR, "U" }
+END {
+  if (print_production) exit (mode != 0 || unclassified)
+  if (mode != 0) print NR, "U"
+}
 '
+
+if [ -n "${production}" ]; then
+  exec awk -v print_production=1 "${scan_awk}" "${production}"
+fi
 
 scanned=0
 def_count=0

@@ -25,7 +25,7 @@ SHELL := /bin/bash
 
 .PHONY: help setup rustup submodule hooks lint-md lint-yaml lint-editorconfig lint-commits lint-docs \
 	check-workspace-manifest fmt fmt-check lint test doc poc-venus-jig-check check-cli-backend-deps \
-	check-stack-deps check-stack-deps-selftest check-launch-target check-launch-target-selftest check-microvm-deps check-microvm-deps-selftest \
+	check-stack-deps check-stack-deps-selftest check-launch-target check-launch-target-selftest check-lock-sites check-lock-sites-selftest check-microvm-deps check-microvm-deps-selftest \
 	check-standalone-clippy check-standalone-clippy-selftest \
 	test-core-no-plugin check-cli-no-plugin plugin-feature-size plug4-core-invariance plug4-core-invariance-selftest \
 	test-integration cli-parity-selftest cli-parity-native-reclaim-check \
@@ -129,6 +129,12 @@ check-launch-target: ## plugin 起動対象の構築口 from_verified_file を�
 
 check-launch-target-selftest: ## check-launch-target の自己テスト（REPAIR-12。fixture のみ）
 	@scripts/check-plugin-launch-target-construction-selftest.sh
+
+check-lock-sites: ## ロックの取得箇所が許可リスト（network-wiring.md D10）と過不足なく一致するか判定する（NET-1・REPAIR-5・#6126）
+	@scripts/check-lock-sites.sh
+
+check-lock-sites-selftest: ## check-lock-sites の自己テスト（REPAIR-12。fixture のみ）
+	@scripts/check-lock-sites-selftest.sh
 
 check-standalone-clippy: ## 試験用 feature 無効の -p 単独 lib/bin ビルドの clippy を全メンバーに回す（CLIPPY_TARGET=<triple> で --target。#2640・REPAIR-12）
 	@scripts/targets/check-standalone-clippy.sh

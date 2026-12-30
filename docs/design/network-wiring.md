@@ -226,7 +226,7 @@
 | 状態ストアの `@lock` | `FileStateStore` の各操作 | 呼び出し側による（葉） | なし |
 | 既知の逆順（#6120）: net 全体と BundleLock | CLI create（`with_named_definition_held` → core の `lock_for_create`）は net 全体（共有）→ BundleLock。start の手順 5（`attach_network`）は BundleLock → net 全体（`bridge_network` は共有、plugin-net は排他） | 左の順のとおり | 下の条件を守る限り、待ち合って止まらない |
 
-取得箇所は `grep -rn 'lock_global_shared\|lock_global_exclusive\|lock_network\|check_pasta_definition\|read_named_definition\|read_definition\|acquire_lock\|BundleLock::acquire' crates` で列挙する（`crates/net` 内部と試験領域を除く）。取得箇所を増やす PR は、この表と上記の試験を更新する。依存の向きにより、葉のロックの保持中に net のロックを取れる経路は構造的に無い（net は core・supervisor に依存しない）。逆順が見つかった場合は、本表に「既知の逆順（追跡 issue）」として足し、修正は別の PR で行う。許可リストを機械判定するスクリプトは後続の課題（infra）。
+取得箇所は `grep -rn 'lock_global_shared\|lock_global_exclusive\|lock_network\|check_pasta_definition\|read_named_definition\|read_definition\|acquire_lock\|BundleLock::acquire' crates` で列挙する（`crates/net` 内部と試験領域を除く）。取得箇所を増やす PR は、この表と上記の試験を更新する。依存の向きにより、葉のロックの保持中に net のロックを取れる経路は構造的に無い（net は core・supervisor に依存しない）。逆順が見つかった場合は、本表に「既知の逆順（追跡 issue）」として足し、修正は別の PR で行う。取得箇所と `acquire_waiting` の呼び出し元は、CI の `make check-lock-sites`（`scripts/check-lock-sites.sh` の許可リスト。#6126）が照合し、増減すると落ちる。
 
 **BundleLock の条件（#6120・NET-1・REPAIR-5）**: net 全体のロックを握ったまま BundleLock を待たない。上の「既知の逆順」が待ち合って止まらないのは、次の 3 つがそろっているからである（コードを読んで確かめた。並べて走らせる試験は無い）。
 
@@ -234,7 +234,7 @@
 - start 側の net のロックの待ちには期限がある（`bridge_network` は接続の期限から作成と接続の分を引いた残り。plugin-net は `DEFAULT_LOCK_TIMEOUT` の 5 秒と RPC の期限）
 - BundleLock を待って取る（`acquire_waiting`。最大 1 秒）のは、`up` の bundle の書き込み（`lock_bundle_for_write`）と supervisor の再 launch（`lock_for_relaunch`）だけで、どちらも net 全体のロックを握っていない
 
-create 側を BundleLock を待つ取り方に変えると、create は net 全体を握って BundleLock を、start は BundleLock を握って net 全体を待ち、期限が切れるまで両方が止まりうる。そのため `lock_for_create` を待つ取り方に変えてはいけない。
+create 側を BundleLock を待つ取り方に変えると、create は net 全体を握って BundleLock を、start は BundleLock を握って net 全体を待ち、期限が切れるまで両方が止まりうる。そのため `lock_for_create` を待つ取り方に変えてはいけない（`net1_repair5_6126_lock_for_create_does_not_wait` と `make check-lock-sites` が落ちる）。
 
 - **理由**: CLI に特権が無くても動き、CORE-1・D-19 と整合する。
 - **却下した案**: 常駐デーモン。core の StateStore への同梱（core の型が変わり、net の状態は plugin 側も使う）。serde / toml（依存の承認が要る）。

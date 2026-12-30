@@ -1762,6 +1762,23 @@ mod tests {
         assert_eq!(store.inner.len(), 0);
     }
 
+    /// NET-1・REPAIR-5(#6126): ほかの保持者が居る間の `lock_for_create` は、待たずに断る（D10）。
+    /// 待つ取り方（`acquire_waiting`）は毎回 50 ms 以上かかる。混んだ環境で遅れても揺れないよう、1 回でも短ければ合格にする。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn net1_repair5_6126_lock_for_create_does_not_wait() {
+        let b = Bundle::new("net1-lock-nowait");
+        let _held = BundleLock::acquire(&b.dir).expect("hold the bundle lock");
+        let refused_at_once = (0..10).any(|_| {
+            let started = std::time::Instant::now();
+            let err = lock_for_create(&b.dir).expect_err("locked");
+            let took = started.elapsed();
+            assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+            took < std::time::Duration::from_millis(50)
+        });
+        assert!(refused_at_once, "lock_for_create waited for the holder");
+    }
+
     /// OCI-7: 状態作成が AlreadyExists で失敗したら参照を外す。
     #[test]
     fn oci7_create_rolls_back_on_state_already_exists() {

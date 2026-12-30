@@ -18,7 +18,8 @@
 //!   （fail-closed。v2 から v1 への引き戻しは非対応）。
 //! - v3: v1 の 9 行に、`pin-dir=`（pin を作った置き場の `st_dev:st_ino`）を足す。DNAT ルールが無く、pin の
 //!   識別子を控えられた請求書だけに載る。別のディレクトリを見て「pin は無い」と取り違えないための記録で、
-//!   照合はまだ実装していない（NET-1・SEC-1）。旧バイナリは v2 と同じく版の不一致として拒否する。
+//!   `recorded::reclaim_attach_recorded` が照合する（`reclaim_failed_attach` はまだ照合しない。NET-1・SEC-1・#6059）。
+//!   旧バイナリは v2 と同じく版の不一致として拒否する。
 //! - attach の巻き戻し（`from_error`）の請求書は DNAT ルールを持たない（NET-1・NET-3）。投入が成功すれば attach は `Ok` で
 //!   巻き戻す後段が無く、結果不明の投入は `NftApplyFailure` がハンドルを持たず、記録の無い経路もテーブル
 //!   ハンドルを持たない（`ClaimedRules` はテーブルハンドルが必須）。世代を証明できないハンドルで DELRULE を
@@ -420,6 +421,12 @@ impl FailedAttachClaim {
         self.pin
     }
 
+    /// 回収側（`reconcile::pending`）が照合する、pin を作った置き場の識別子 (st_dev, st_ino)。v3 の請求書だけが持つ。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn pin_dir(&self) -> Option<(u64, u64)> {
+        self.pin_dir
+    }
+
     /// 回収側（`delete.rs`）が消す DNAT ルール（無ければ `None`。#3285）。
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn port_rules(&self) -> Option<&ClaimedRules> {
@@ -469,6 +476,13 @@ impl FailedAttachClaim {
     #[cfg(test)]
     pub(crate) fn with_pin_for_test(mut self, pin: Option<PinIdentity>) -> Self {
         self.pin = pin;
+        self
+    }
+
+    /// テスト用: pin の置き場の識別子を持たせる（v3）。
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_pin_dir_for_test(mut self, dir: (u64, u64)) -> Self {
+        self.pin_dir = Some(dir);
         self
     }
 }

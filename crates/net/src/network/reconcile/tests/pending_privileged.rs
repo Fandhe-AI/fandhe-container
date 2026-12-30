@@ -1,4 +1,4 @@
-//! 意図記録だけが残った接続の detach を、実物の veth・netns の pin・nftables で確かめる実機前提の試験（NET-1・SEC-1・REPAIR-4）。
+//! 意図記録だけ・請求書だけが残った接続の回収を、実物の veth・netns の pin・nftables で確かめる実機前提の試験（NET-1・SEC-1・REPAIR-4）。
 //!
 //! root・`unshare --net --mount`・`ip` を要するため `#[ignore]` で分ける。実行方法は `docs/verification/real-machine-tests.md`。
 
@@ -9,9 +9,11 @@ use super::*;
 use crate::netns::tests::output_bounded;
 use crate::network::recorded::{
     attach_container_recorded, create_network_recorded, detach_member_recorded,
+    reclaim_attach_recorded,
 };
 use crate::network::{
-    ContainerAttachSpec, DeleteResource, DeleteStep, IpPrefix, NetworkCreateSpec, PortRegistry,
+    ContainerAttachSpec, DeleteResource, DeleteStep, FailedAttachClaim, IpPrefix,
+    NetworkCreateSpec, PortRegistry, host_owner_token,
 };
 use crate::network_store::{MemberId, NetworkLockGuard};
 
@@ -19,7 +21,7 @@ const T: Duration = Duration::from_secs(10);
 /// 子役へ、親の network namespace（子が隔離されたことの確認用）と置き場を渡す。
 const PARENT_NS: &str = "FANDHE_NET_RECLAIM_PARENT_NS";
 const BASE: &str = "FANDHE_NET_RECLAIM_BASE";
-const OK_LINE: &str = "net1_5833: ok reclaimed=3 refused=3 sibling=kept";
+const OK_LINE: &str = "net1_5833: ok reclaimed=3 refused=3 sibling=kept claim=reclaimed";
 
 fn net_ns() -> String {
     let link = std::fs::read_link("/proc/self/ns/net").unwrap();
@@ -65,9 +67,31 @@ fn uncommit(guard: &NetworkLockGuard<'_>, id: &MemberId) -> MemberIntent {
     intent
 }
 
+/// 確定記録を請求書へ置き換え、接続の失敗で veth と pin だけが残った状態にする。
+fn unclaimed(guard: &NetworkLockGuard<'_>, id: &MemberId) -> FailedAttachClaim {
+    let members = guard.members().unwrap();
+    let rec = members.iter().find(|m| m.id() == id).unwrap();
+    let (network, generation) = rec.token().split_once("/ep/c1/g/").unwrap();
+    let claim = FailedAttachClaim::for_test(
+        name(),
+        rec.endpoint().clone(),
+        network,
+        generation,
+        true,
+        true,
+        false,
+    )
+    .with_pin_for_test(rec.pin())
+    .with_pin_dir_for_test(rec.netns_dir_record().dir_id());
+    guard.remove_member(id).unwrap();
+    guard.save_reclaim_attach(&claim).unwrap();
+    claim
+}
+
 /// NET-1・SEC-1・REPAIR-4・#5833: 全部・pin だけ・bridge につながる前の veth のどれが残っても回収でき、同じアドレスで
 /// 接続し直せる。実体が無く記録だけのときも成功する。
 /// veth の別名・master・pin の所有記録のどれかが違えば何も消さない。ポートを公開した別の接続は残る。
+/// 請求書だけが残った接続も同じ（#5834）。期限切れなら何も消さない（REPAIR-5）。
 #[test]
 #[ignore = "needs root, unshare --net --mount and ip; NET-1・SEC-1・#5833. See AGENTS.md real-machine tests"]
 fn net1_5833_real_pending_attach_is_reclaimed_or_kept() {
@@ -206,6 +230,43 @@ fn child(base: &Path) {
         assert_eq!(link(sibling.host_veth.as_str()), sibling_link, "{crash}");
         assert!(ns_dir.join("c2").exists() && ns_dir.join(".owned/c2").exists());
     }
+
+    // 請求書だけが残った接続（#5834）。
+    let attached = attach("c1", Vec::new());
+    assert_eq!(Some(attached.address), address);
+    drop(attached);
+    let claim = unclaimed(&guard, &c1);
+    let alias = host_owner_token(claim.token(), claim.endpoint(), claim.generation());
+    let reclaim =
+        |timeout| reclaim_attach_recorded(&route, &nft, &guard, claim.endpoint(), &ns_dir, timeout);
+    let claims = || guard.reclaim_records().unwrap().attach;
+    let kept = |timeout, code: NetErrorCode| {
+        let before = (link(veth), std::fs::read(&owned).unwrap());
+        let Err(RecordedError::Op(e)) = reclaim(timeout) else {
+            panic!("{code:?}: not refused");
+        };
+        assert_eq!((e.step, e.error.code()), (DeleteStep::Validate, code));
+        assert!(before.0.is_some() && pin.exists(), "{code:?}");
+        assert_eq!((link(veth), std::fs::read(&owned).unwrap()), before);
+        assert_eq!(claims(), std::slice::from_ref(&claim), "{code:?}");
+    };
+    ip_ok(&["link", "set", veth, "alias", "someone-else"]);
+    kept(T, NetErrorCode::FailedPrecondition);
+    ip_ok(&["link", "set", veth, "alias", &alias]);
+    kept(Duration::ZERO, NetErrorCode::Timeout);
+    // 2 回目は、実体が無く請求書だけが残った状態。
+    for _ in 0..2 {
+        let report = reclaim(T).unwrap();
+        assert_eq!((report.removed.len(), report.leftover.len()), (2, 0));
+        assert_eq!(link(veth), None);
+        assert!(!pin.exists() && !owned.exists());
+        assert!(claims().is_empty());
+        guard.save_reclaim_attach(&claim).unwrap();
+    }
+    reclaim(T).unwrap();
+    assert_eq!(link(sibling.host_veth.as_str()), sibling_link);
+    assert!(ns_dir.join("c2").exists() && ns_dir.join(".owned/c2").exists());
+
     let attached = attach("c1", Vec::new());
     assert_eq!(Some(attached.address), address);
     println!("{OK_LINE}");

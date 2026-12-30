@@ -96,7 +96,7 @@ table=<0|1>
   - 読み方: v1・v2・v3 を読める。保存済みの v1 は置き場が分からない請求書として読み、書き直しても v1 のまま変わらない
   - 旧いバイナリとの組み合わせ: 旧いバイナリは v3 を版の不一致として拒否し、回収せずにファイルを残す。手順は `docs/setup/network-reclaim-recovery.md`
   - 計測（REPAIR-4）: 新しい操作は増えない。書き込みは今までどおり `network.store.reclaim_write` で数え、読めない請求書は `net.reclaim_store_load` の失敗に出る
-  - 未実装（REPAIR-3）: 回収はまだこの値を照合しない。照合は #5834 の続きで足す
+  - 照合: `reclaim_attach_recorded` が、開いた置き場の fd の値と照合し、一致しなければ断る（条件と再起動の扱いは `network-wiring.md` の D11「請求書の回収」）。まだどこからも呼ばれない（REPAIR-3）。plugin が使う `reclaim_failed_attach` は照合しない（#6059）
 - 書く時点: attach が取り残し付きで失敗し、請求書があるとき。書けなくてもメモリの記録は保持し、元のエラーに `the reclaim record could not be persisted` を足した `Internal` を返す
 - 消す時点: `detach` または `delete_network` が回収に成功した後、記録ファイルを中身が一致するときだけ消し（別プロセスが書いた新しい記録を消さない）、そのあとでメモリの記録を外す。回収に失敗したら記録・ファイルとも保持して再試行できる
 - 回収の順序: `delete_network` は bridge を解放する前に、attach の取り残しを先に回収する（veth の所有の証明は bridge への所属で、bridge を消すと証明を失うため）。バックエンドでの解放後は bridge が無く証明できないため試みない（手動回収）
@@ -175,7 +175,7 @@ boot ID の不一致だけは信用しない。記録の改ざんや、nftables.
 - 形式（固定テキスト・LF・ASCII。`crates/net/src/netns/owner_record.rs`）: 版の行（接続のトークンが無ければ `fandhe-net-pin-owner v1`、あれば `v2`）の後に `endpoint=<EndpointId>`・`file=<dev>:<ino>`（pin ファイル自身）・`ns=<dev>:<ino>`（マウント後に見える netns。作成の途中は `-`）・`serial=<u64>`、v2 はさらに `token=<所有トークン>` を固定順で書く。版・順序・重複・余分な行・CRLF・桁数（1〜20 桁の 10 進）・`endpoint` とファイル名の一致・長さを検証し、違反はすべて照合不能として扱う。入力値はエラーに載せない
 - 連番: 現在時刻（UNIX epoch からの ns）を下限にプロセス内で単調増加させる。再起動後の値は前のプロセスの値より大きく、古い請求書の連番と衝突しない。この変更では請求書の形式と版（`fandhe-net-attach-claim v1`）を変えていない
 - 書く時点: `create_pinned` が pin ファイルを作って chmod した直後に `ns=-` で置き、netns の固定が成功したら `ns` つきの完全な記録へ置き換える。どちらも一時ファイル（`O_EXCL`・0600）→ rename で原子的に置き換える（前の世代の記録はここで上書きされる）。記録できなければ pin を作らずに（または固定した pin を解除して）失敗する。生きている pin の所有記録は常に完全である
-- 接続のトークン（#5833・SEC-1）: 接続（attach）が作る pin は、host veth の別名・意図記録と同じ所有トークン（世代つき）を v2 で載せる。none モードと事前作成の netns は接続に属さないので v1 のまま。`unpin_owned_in` は、置き場の識別子・トークン・実体の 3 つが意図記録と一致する pin だけを外す。v1 の pin はどの接続のものか証明できず、外さない。`prove_owned_in` は同じ確認だけを行い何も変えない。どちらも、意図記録だけが残った接続の detach（`network::reconcile::pending`）が使う
+- 接続のトークン（#5833・SEC-1）: 接続（attach）が作る pin は、host veth の別名・意図記録と同じ所有トークン（世代つき）を v2 で載せる。none モードと事前作成の netns は接続に属さないので v1 のまま。`unpin_owned_in` は、置き場の識別子・トークン・実体の 3 つが、意図記録か請求書と一致する pin だけを外す。置き場は呼び出し側が先に開いて照合した fd で受け、開き直さない。v1 の pin はどの接続のものか証明できず、外さない。`prove_owned_in` は同じ確認だけを行い何も変えない。どちらも、意図記録だけが残った接続の detach と、請求書の回収 `reclaim_attach_recorded`（どちらも `network::reconcile::pending`）が使う
 - 旧いバイナリとの組み合わせ: 旧いバイナリは v2 を読めず、再起動後の解除を `netns pin has no valid ownership record` で拒否する（消しはしない）。版を戻すときは、先に接続を外す
 - 消す時点: pin の解除に成功した後（`unpin_in_dir` の成功・既に無かった場合、`create_pinned` の失敗時の後始末、期限切れ後にワーカーが行う回収）に、記録の中身が自分の世代（`file` と `serial`）と一致するときだけ消す。新しい世代の記録は消さない。消せなくても解除の成功は維持する。pin の無い古い記録は無害で、次の作成が上書きし、照合では pin の不存在が冪等な成功になる
 - 照合（`unpin_path_expecting` のメモリに記録が無い場合のみ）: 所有記録を読み（欠落・復号の失敗・属性違反は `netns pin has no valid ownership record` で拒否）、`file` と `serial` が請求書の識別子と一致することを確かめる（不一致は `netns pin is not the one this claim was issued for`）。そのうえで既存の判定へ渡す: 未マウントなら pin ファイルの inode が記録と一致し形（実効 UID 所有・0400・空）が合うこと、nsfs なら umount の前に netns の inode が記録の `ns` と一致すること（`ns=-` なら拒否）を確かめ、umount 後の実体が記録の `file` と一致して形が合ってから unlink する。それ以外のマウントは拒否する。識別子を取らない `unpin_path` は、連番で世代を固定できないため再起動後の pin を扱わない

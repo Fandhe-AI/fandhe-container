@@ -12,6 +12,7 @@ use crate::network_store::{
 };
 use crate::nftables_rules::NftRuleHandle;
 
+mod claimed;
 mod pending;
 mod pending_privileged;
 

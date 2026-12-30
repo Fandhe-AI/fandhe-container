@@ -140,6 +140,7 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・別名を確かめて�
 | create の途中で落ち、bridge の名前が変えられている（別名がトークンと一致する link が 1 本） | bridge とテーブルを巻き戻して意図記録を消す |
 | create の途中で落ち、カーネルに何も無い | 意図記録を消す |
 | delete の途中で落ちた | 残った資源を巻き戻して `realized` と意図記録を消す（削除済みなら記録だけ消す） |
+| create / delete の途中で落ちた後にホストを再起動し、同名の bridge・テーブルも、別名がトークンと一致する link も無い | 意図記録と `realized`、同じトークンの作成の請求書を消す。plugin の `Create` か `Delete` を頼み直せば進む（#6093） |
 | 確定記録（`members/<id>`）と同一の `members-intent` | 意図記録だけ消す |
 | 実体の無い `members-intent`（attach の請求書・host veth・pin が無く、DNAT が公開の記録で説明でき、そのアドレス宛ての DNAT が残っていない） | 消す（アドレスは次の操作で再び払い出せる） |
 
@@ -152,6 +153,9 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・別名を確かめて�
 | bridge の別名が空・他のトークン、テーブルの `NFTA_TABLE_USERDATA` が無い・不一致、カーネル照会の失敗 | 所有を証明できないため触れない |
 | 名前を変えられた bridge が、別名の一致する link が 2 本以上で決められない、または ifindex が `realized` の記録と違う | 所有を証明できないため触れない。余分な別名を外せば、次の操作が片付ける |
 | 巻き戻しの取り残し（`RollbackIncomplete`） | 次の照合が再試行する。繰り返すときは原因（権限・カーネルのエラー）を確認する |
+| 再起動の前の `realized.intent` があり、同名の bridge・テーブルか、別名がトークンと一致する link がある、または照会に失敗する（`GenerationMismatch`） | 今の boot のほかの利用者の資源かもしれないため触れない。照会の失敗なら原因を除き、資源があれば手順 A の 2・3 で確かめて片付けると、次の `Create` か `Delete` が進む。記録は手で消さない |
+| 再起動の前の `realized.intent` が `realized` か定義と食い違う、または `pending-reclaim` を読めない（`GenerationMismatch`） | 記録を信用できないため触れない。食い違いは手順 A で手動回収する。`pending-reclaim` を読めないときは、作成のほかの操作が `DATA_LOSS` で断る。先に下の「請求書の回収が断ったとき」で請求書を片付けてから頼み直す |
+| boot ID が同じで network namespace だけが違う（`GenerationMismatch`） | 資源が別の namespace で生きうるため触れない。作ったときの namespace で頼み直す。その namespace がもう無ければ手順 A |
 | 旧形式（gateway の無い）の `realized.intent` | 復号が `DataLoss` で失敗する。下の手順で手動回収する |
 | attach の請求書（`pending-reclaim/attach/<endpoint>`）が残る `members-intent`（`AttachClaim`） | 接続の失敗の取り残しか、quarantine の追跡中。同じコンテナの detach が、請求書、意図記録の順に片付ける。断られたら下の「請求書の回収が断ったとき」 |
 | host veth が残る（`VethPresent`）・判定不能（`VethUnproven`）、pin が残る（`PinPresent`）・判定不能（`PinUnknown`、置き場が与えられない場合を含む） | 照合では消さない。detach が所有を証明できれば消す。できなければ下の表 |
@@ -177,13 +181,14 @@ supervisor 経由の接続では、この文言は届かず `network attach fail
 
 ### A. ネットワークの作成・削除の途中で落ちた場合（`realized.intent`）
 
+再起動の前に落ちたものを含め、ふつうは `Create` か `Delete` を頼み直せば片付く。上の「照合で処理されないもの」に当たり、原因を除いても断られるときだけ行う。
 ネットワーク自体の回復で、メンバーが 1 つも稼働していないことを確かめてから行う（`ip -o link show master <bridge名>` が空、`members/` が空）。
 bridge の名前は変えられていることがあるので、`<bridge名>` は手順 2 で別名から見つけた link の今の名前を使う。
 
 1. 記録を読む: `<状態ルート>/@networks/<名前>/realized.intent` の `op`（create / delete）と `token` を確認する
 2. カーネルの状態を確認する: `ip -o link show` の全件から、`alias` の全体が記録の `token` と一致する link を探す（決まった名前は `fcbr` + 11 桁の 16 進だが、その名前に無くても「無い」としない）。`nft list table ip fandhe_net_<名前>` でテーブルが自分のものかも見る
 3. 別名がトークンと一致する資源だけを消す: `nft delete table ip fandhe_net_<名前>`、bridge は `ip link delete <bridge名>`。別名が空・他のトークンの link は触らない
-4. 資源を片付けたら、`realized.intent`（delete の途中なら `realized` も）を手で消し、plugin を再起動してメモリ上の登録を捨てる
+4. 資源を片付けたら `Create` か `Delete` を頼み直す。それでも断られるときだけ、`realized.intent`（delete の途中なら `realized` も）を手で消し、plugin を再起動してメモリ上の登録を捨てる
 
 ### B. メンバー単体の回復（`members-intent/<id>` だけが残り、detach も断る場合）
 

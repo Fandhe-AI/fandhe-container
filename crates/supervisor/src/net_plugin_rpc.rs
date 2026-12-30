@@ -10,7 +10,7 @@
 //!   `/run/fandhe-container` は 21 バイトで、socket のパスは約 70 バイト）
 //! - 期限: 1 往復は `OneShotTimeout`（既定 10 秒）。別に plugin の終了・回収の待ちがかかる
 //! - 監査（SEC-4）: 壊れた応答と、要求した対象と違う応答は、peer 認証の拒否と同じ中継へ 1 件ずつ記録する
-//! - 未実装（REPAIR-3・#3074）: start からの呼び出し・権限の受け渡し・全体の期限、`delete_network`・孤児の回収
+//! - 未実装（REPAIR-3・#3074）: 本番の呼び出し元はまだ無い。start と終了からの呼び出し・権限の受け渡し・全体の期限・孤児の回収
 //!
 //! 接続の失敗の扱いは docs/design/network-wiring.md D12。
 
@@ -32,7 +32,7 @@ use fandhe_container_core::traits::{
 };
 use fandhe_container_net::network_store::netns_dir;
 use fandhe_container_plugin::{
-    NetworkAttachBody, NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkRequest,
+    NetworkAttachBody, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkRequest,
     NetworkResponse, NetworkRpcCidr, NetworkRpcName, OneShotTimeout, PluginErrorCode,
     PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir, RuntimeId,
 };
@@ -62,7 +62,7 @@ pub enum NetPluginRpcError {
     TimedOut,
     /// 応答が壊れているか、要求したものと違う。
     ProtocolViolation,
-    /// 起動・接続・peer 認証の失敗か、応答の前の切断。
+    /// 起動・接続・peer 認証・子の回収の失敗か、応答の前の切断。plugin が要求を実行したかは分からない。
     Unavailable,
     /// 接続に失敗し、その後の切り離しにも失敗した。接続が残っているかもしれない。code は接続の失敗のもの。
     MayRemainAttached(ErrorCode),
@@ -222,16 +222,8 @@ impl NetPluginClient {
         name: &NetworkName,
         subnet: IpCidr,
     ) -> Result<(), NetPluginRpcError> {
-        let body = NetworkBody {
-            name: rpc_name(name)?,
-            subnet: rpc_cidr(subnet)?,
-        };
-        self.call(
-            "net_plugin_create_network",
-            None,
-            NetworkRequest::CreateNetwork(body.clone()),
-            |r| matches!(r, NetworkResponse::NetworkCreated(got) if got == body).then_some(()),
-        )
+        let request = create_request(name, subnet)?;
+        self.call_echoed("net_plugin_create_network", None, request)
     }
 
     /// netns の作成と接続を行い、応答が要求したコンテナのものかを照合して返す。
@@ -248,11 +240,7 @@ impl NetPluginClient {
         address: Option<IpCidr>,
     ) -> Result<NetPluginAttachment, NetPluginRpcError> {
         use NetPluginRpcError as E;
-        let request = NetworkAttachBody {
-            network: rpc_name(network)?,
-            container: rpc_id(container)?,
-            address: address.map(rpc_cidr).transpose()?,
-        };
+        let request = attach_body(network, container, address)?;
         let mut retried = false;
         loop {
             let error = match self.attach_once(container, &request) {
@@ -264,7 +252,7 @@ impl NetPluginClient {
                 AfterAttachFailure::Detach => false,
                 AfterAttachFailure::DetachAndRetry => true,
             };
-            // `NOT_FOUND` は確定の記録も意図の記録も無いことを示す。残りを回収できなければほかの失敗になる。
+            // `NOT_FOUND` はこのネットワークに確定・意図・請求書のどの記録も無いことを示す。残りを回収できなければほかの失敗になる。
             match self.detach(network, container) {
                 Ok(()) | Err(E::Rejected(ErrorCode::NotFound)) if retry => retried = true,
                 Ok(()) | Err(E::Rejected(ErrorCode::NotFound)) => return Err(error),
@@ -279,16 +267,21 @@ impl NetPluginClient {
         network: &NetworkName,
         container: &ContainerId,
     ) -> Result<(), NetPluginRpcError> {
-        let body = NetworkMemberBody {
-            network: rpc_name(network)?,
-            container: rpc_id(container)?,
-        };
-        self.call(
-            "net_plugin_detach",
-            Some(container),
-            NetworkRequest::Detach(body.clone()),
-            |r| matches!(r, NetworkResponse::Detached(got) if got == body).then_some(()),
-        )
+        let request = detach_request(network, container)?;
+        self.call_echoed("net_plugin_detach", Some(container), request)
+    }
+
+    /// ネットワークのカーネル資源を消す。定義は残る。結果は plugin の code のまま返し、やり直さない。
+    ///
+    /// - `Rejected(NotFound)`: 消すものの記録が無い（状態ルートの指定違いもこれになる）
+    /// - `Rejected(FailedPrecondition)`: メンバーか回収待ちの記録が残るときなど。前の操作が途中で止まった分を片付けられず、一部が
+    ///   消えていることもある
+    /// - `Rejected`（ほかの code）: 途中まで消えたことがある
+    /// - `TimedOut`・`Unavailable`・`ProtocolViolation`: 消えたかは分からない。もう一度頼み、成功か `NotFound` なら消えている。
+    ///   途中で止まった分は、その先頭の照合が片づけるか、手動回収になる（D11）
+    pub fn delete_network(&self, name: &NetworkName) -> Result<(), NetPluginRpcError> {
+        let request = delete_request(name)?;
+        self.call_echoed("net_plugin_delete_network", None, request)
     }
 
     fn attach_once(
@@ -300,11 +293,20 @@ impl NetPluginClient {
             "net_plugin_attach",
             Some(container),
             NetworkRequest::Attach(request.clone()),
-            |r| match r {
-                NetworkResponse::Attached(got) => check_attached(request, got, &self.netns_root),
-                _ => None,
-            },
+            |r| check_attached(request, r, &self.netns_root),
         )
+    }
+
+    /// 要求の対象をそのまま返す操作（attach 以外）を 1 往復する。
+    fn call_echoed(
+        &self,
+        op: &'static str,
+        subject: Option<&ContainerId>,
+        request: NetworkRequest,
+    ) -> Result<(), NetPluginRpcError> {
+        self.call(op, subject, request.clone(), |r| {
+            echoes(&request, &r).then_some(())
+        })
     }
 
     /// plugin を起動して 1 往復する。戻るときには子を回収している（回収の失敗は `Unavailable`）。
@@ -372,14 +374,63 @@ fn after_attach_failure(error: NetPluginRpcError, retried: bool) -> AfterAttachF
     }
 }
 
-/// 応答が要求したコンテナのものかを照合する（SEC-1）。違えば `None`。
+fn create_request(name: &NetworkName, subnet: IpCidr) -> Result<NetworkRequest, NetPluginRpcError> {
+    Ok(NetworkRequest::CreateNetwork(NetworkBody {
+        name: rpc_name(name)?,
+        subnet: rpc_cidr(subnet)?,
+    }))
+}
+
+fn attach_body(
+    network: &NetworkName,
+    container: &ContainerId,
+    address: Option<IpCidr>,
+) -> Result<NetworkAttachBody, NetPluginRpcError> {
+    Ok(NetworkAttachBody {
+        network: rpc_name(network)?,
+        container: rpc_id(container)?,
+        address: address.map(rpc_cidr).transpose()?,
+    })
+}
+
+fn detach_request(
+    network: &NetworkName,
+    container: &ContainerId,
+) -> Result<NetworkRequest, NetPluginRpcError> {
+    Ok(NetworkRequest::Detach(NetworkMemberBody {
+        network: rpc_name(network)?,
+        container: rpc_id(container)?,
+    }))
+}
+
+fn delete_request(name: &NetworkName) -> Result<NetworkRequest, NetPluginRpcError> {
+    Ok(NetworkRequest::DeleteNetwork(NetworkNameBody {
+        name: rpc_name(name)?,
+    }))
+}
+
+/// 応答が要求と同じ操作のもので、要求の対象をそのまま返しているか（SEC-1）。attach は [`check_attached`] で見る。
+fn echoes(request: &NetworkRequest, response: &NetworkResponse) -> bool {
+    use {NetworkRequest as Q, NetworkResponse as R};
+    match (request, response) {
+        (Q::CreateNetwork(want), R::NetworkCreated(got)) => got == want,
+        (Q::Detach(want), R::Detached(got)) => got == want,
+        (Q::DeleteNetwork(want), R::NetworkDeleted(got)) => got == want,
+        _ => false,
+    }
+}
+
+/// 応答が接続の結果で、要求したコンテナのものかを照合する（SEC-1）。違えば `None`。
 ///
 /// network・container・netns 名・pin のパス（置き場の直下でコンテナ ID と同じ名前）と、指定したアドレスを見る。
 fn check_attached(
     request: &NetworkAttachBody,
-    got: NetworkAttachedBody,
+    response: NetworkResponse,
     netns_root: &Path,
 ) -> Option<NetPluginAttachment> {
+    let NetworkResponse::Attached(got) = response else {
+        return None;
+    };
     let id = request.container.as_str();
     let path = PathBuf::from(got.netns.path.as_str());
     let ours = got.network == request.network
@@ -431,7 +482,9 @@ fn rpc_cidr(cidr: IpCidr) -> Result<NetworkRpcCidr, NetPluginRpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fandhe_container_plugin::{NetworkNetnsBody, NetworkRpcNetnsPath, PluginError};
+    use fandhe_container_plugin::{
+        NetworkAttachedBody, NetworkNetnsBody, NetworkRpcNetnsPath, PluginError,
+    };
 
     const ROOT: &str = "/run/fandhe/@netns";
 
@@ -471,7 +524,11 @@ mod tests {
     #[test]
     fn net1_3074_matching_response_becomes_the_join_target() {
         for address in [None, Some(cidr(9))] {
-            let got = check_attached(&request(address), attached(), Path::new(ROOT));
+            let got = check_attached(
+                &request(address),
+                NetworkResponse::Attached(attached()),
+                Path::new(ROOT),
+            );
             let got = got.expect("accepted");
             assert_eq!(got.netns.root(), Path::new(ROOT));
             assert_eq!(got.netns.path(), Path::new("/run/fandhe/@netns/app"));
@@ -518,9 +575,111 @@ mod tests {
         for (what, change) in cases {
             let mut body = attached();
             change(&mut body);
-            let got = check_attached(&request(Some(cidr(9))), body, Path::new(ROOT));
+            let got = check_attached(
+                &request(Some(cidr(9))),
+                NetworkResponse::Attached(body),
+                Path::new(ROOT),
+            );
             assert_eq!(got, None, "{what}");
         }
+    }
+
+    fn name_body(name: &str) -> NetworkNameBody {
+        NetworkNameBody {
+            name: NetworkRpcName::new(name).expect("name"),
+        }
+    }
+
+    fn member(network: &str, container: &str) -> NetworkMemberBody {
+        NetworkMemberBody {
+            network: NetworkRpcName::new(network).expect("name"),
+            container: RuntimeId::new(container).expect("id"),
+        }
+    }
+
+    fn network(name: &str, subnet: NetworkRpcCidr) -> NetworkBody {
+        NetworkBody {
+            name: NetworkRpcName::new(name).expect("name"),
+            subnet,
+        }
+    }
+
+    /// 全種類の正常応答。中身はどれも `front`・`app` への正しいもの。
+    fn responses() -> [NetworkResponse; 5] {
+        [
+            NetworkResponse::NetworkCreated(network("front", cidr(1))),
+            NetworkResponse::Attached(attached()),
+            NetworkResponse::Detached(member("front", "app")),
+            NetworkResponse::NetworkDeleted(name_body("front")),
+            NetworkResponse::Pong,
+        ]
+    }
+
+    /// NET-1: 4 操作の要求は、渡した名前・コンテナ ID・アドレスをそのまま載せる。
+    #[test]
+    fn net1_3074_requests_carry_the_given_target() {
+        let front = NetworkName::new("front").expect("name");
+        let app = ContainerId::new("app").expect("id");
+        let ip = |last| IpCidr::new([10, 88, 0, last].into(), 24).expect("cidr");
+        assert_eq!(
+            create_request(&front, ip(1)),
+            Ok(NetworkRequest::CreateNetwork(network("front", cidr(1))))
+        );
+        assert_eq!(attach_body(&front, &app, None), Ok(request(None)));
+        assert_eq!(
+            attach_body(&front, &app, Some(ip(9))),
+            Ok(request(Some(cidr(9))))
+        );
+        assert_eq!(
+            detach_request(&front, &app),
+            Ok(NetworkRequest::Detach(member("front", "app")))
+        );
+        assert_eq!(
+            delete_request(&front),
+            Ok(NetworkRequest::DeleteNetwork(name_body("front")))
+        );
+    }
+
+    /// NET-1・SEC-1: 削除の応答は、同じ名前の `NetworkDeleted` だけを受ける。別の名前と、ほかの種類の応答は受けない。
+    #[test]
+    fn net1_3074_delete_accepts_only_its_own_response() {
+        let request = NetworkRequest::DeleteNetwork(name_body("front"));
+        let accepted = responses().map(|r| echoes(&request, &r));
+        assert_eq!(accepted, [false, false, false, true, false]);
+        let other = NetworkResponse::NetworkDeleted(name_body("other"));
+        assert!(!echoes(&request, &other));
+    }
+
+    /// NET-1・SEC-1: 作成の応答は、名前と subnet が同じ `NetworkCreated` だけを受ける。
+    #[test]
+    fn net1_3074_create_accepts_only_its_own_response() {
+        let request = NetworkRequest::CreateNetwork(network("front", cidr(1)));
+        let accepted = responses().map(|r| echoes(&request, &r));
+        assert_eq!(accepted, [true, false, false, false, false]);
+        for other in [network("other", cidr(1)), network("front", cidr(2))] {
+            let other = NetworkResponse::NetworkCreated(other);
+            assert!(!echoes(&request, &other), "{other:?}");
+        }
+    }
+
+    /// NET-1・SEC-1: 切り離しの応答は、ネットワークとコンテナが同じ `Detached` だけを受ける。
+    #[test]
+    fn net1_3074_detach_accepts_only_its_own_response() {
+        let request = NetworkRequest::Detach(member("front", "app"));
+        let accepted = responses().map(|r| echoes(&request, &r));
+        assert_eq!(accepted, [false, false, true, false, false]);
+        for other in [member("other", "app"), member("front", "other")] {
+            let other = NetworkResponse::Detached(other);
+            assert!(!echoes(&request, &other), "{other:?}");
+        }
+    }
+
+    /// NET-1・SEC-1: 接続の応答は `Attached` だけを受ける（中身の食い違いは `sec1_3074_response_for_another_target_*`）。
+    #[test]
+    fn net1_3074_attach_accepts_only_its_own_response() {
+        let accepted = responses()
+            .map(|r| check_attached(&request(Some(cidr(9))), r, Path::new(ROOT)).is_some());
+        assert_eq!(accepted, [false, true, false, false, false]);
     }
 
     /// NET-1・REPAIR-5: 接続の失敗の分類。やり直すのは `ALREADY_EXISTS`・`INTERNAL` の 1 回だけで、結果が分からない

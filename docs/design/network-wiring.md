@@ -402,7 +402,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   - コンテナ ID: netns 名は ID と同じにする。netns 名にできない ID（`.`・`_` を含む等）は、受け口が何も作る前に `INVALID_ARGUMENT` で断る（接続した後に応答を組めなくなるのを防ぐ）。
   - 信頼境界（SEC-1）: DTO は絶対パス・NUL なし・4096 バイト以下まで、`AttachedNetns::new` は `.`・`..` の拒否まで、`NetnsJoinTarget::new` は置き場の直下までを確かめる。nsfs・(dev, ino)・所有者は start が開いた fd で確かめる。これらは応答の値どうしの整合しか見ないので、応答の network・container・netns 名・パスの末尾が要求したコンテナのものかは、supervisor の `net_plugin_rpc` が参加の前に照合する。
   - `PROTOCOL_VERSION` は 2 のまま。未知の欄と欄の省略を拒否するため、新旧の食い違いは復号の失敗になる。
-- **RPC の client（#3074）**: `crates/supervisor/src/net_plugin_rpc.rs` の `NetPluginClient`（feature `net-plugin`。既定は無効）。1 要求につき plugin を 1 回起動する。create_network・attach・detach を持ち、start からの呼び出しと delete_network は未実装（#3074）。
+- **RPC の client（#3074）**: `crates/supervisor/src/net_plugin_rpc.rs` の `NetPluginClient`（feature `net-plugin`。既定は無効）。1 要求につき plugin を 1 回起動する。create_network・attach・detach・delete_network を持つ。本番の呼び出し元はまだ無く、start と最後の終了からの呼び出しは未実装（#3074）。
   - 状態ルートの渡し方: `FileStateStore::open` が所有者・権限・symlink を検査した正規パスを `--state-root` で渡す。CLI の引数や環境変数の値をそのまま渡さない。
   - socket の置き場: `<状態ルート>/@plugin-net/fandhe-container/`（どちらも 0700 で作る。既にあれば所有者・種別・権限を検査し、信頼できなければ断る）。`RuntimeDir::from_env` は使わない。**理由**: ランチャーが supervisor へ渡す環境は `PATH` だけで、置き場を環境から決められない。既定の `/run/fandhe-container` は既定の状態ルートと同じ場所で、socket がコンテナの状態のエントリと混ざる。`@` で始まる名前はコンテナ ID に使えないので混ざらない。
   - パスの長さ: socket のパスは「状態ルート + 最大 55 バイト」。`sun_path`（終端の NUL を含めて Linux 108・macOS 104 バイト）に収まる状態ルートは、Linux で 52 バイトまで。既定の状態ルート（21 バイト）では最大 76 バイト。超えるときは plugin を起動する前に `INVALID_ARGUMENT`（`state root path is too long for the network plugin socket; use a shorter --root`）で断る。
@@ -417,8 +417,20 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
     | `INVALID_ARGUMENT`・`NOT_FOUND`・`FAILED_PRECONDITION`・`PERMISSION_DENIED`・`UNIMPLEMENTED` | この attach の分を何も残さない失敗（作る前の拒否か、巻き戻しの済んだもの。以前の残りが理由のことはある）。そのまま返す |
 
   - 前提: 失敗の後の detach は、同じコンテナ ID の接続を誰のものか区別せずに外す。安全なのは、呼び出し側が起動権（`claim_start`）を握り、そのコンテナが動いていない間だけ。start への結線はこの順序を守る。
-  - 残り: detach の `NOT_FOUND` は、確定記録も意図記録も無いことを示す。意図記録の pin・veth を自分のものと証明できないときと、意図記録の置き場 `members-intent` を開けず有無が分からないときは `FAILED_PRECONDITION` になり、`MayRemainAttached` で返る（上の手動回収）。
-  - 監査（SEC-4）: 照合の不一致と壊れた応答は、参加の前に拒否し、peer 認証の拒否と同じ中継（`PeerAuditTarget`）で `@audit.log` へ 1 件ずつ記録する。層は `plugin_peer`、理由は `plugin_peer_response_violation`。載せるのは socket の置き場と要求したコンテナ ID だけで（create_network はコンテナ ID なし）、plugin が返した値は載せない。切断・期限切れ・plugin が返したエラーは応答の拒否ではないので記録しない。記録の失敗は結果を変えず、`plugin_peer_audit` の失敗として数える。
+  - 残り: detach の `NOT_FOUND` は、指定したネットワークに、そのコンテナの記録（確定・意図・請求書）が何も無いことを示す。attach の失敗の後の detach がほかの失敗を返せば、どれも `MayRemainAttached` で返る。detach の応答の意味は D11 の「請求書の回収」と「ホストの再起動の後の切り離し」の表のとおり。`MayRemainAttached` は attach の失敗の code だけを運ぶので、次の違いを知るには detach を頼み直す。
+    - `FAILED_PRECONDITION`: 自分のものと証明できていない残りがあり、それは消していない。多くは手動回収（上の手順）が要る。証明の前の期限切れなら、頼み直せば済むことがある
+    - `INTERNAL` など: 消す途中か、確かめる途中の失敗。多くは頼み直すと続きから片付くか、済んでいれば `NOT_FOUND` になる。読めない記録・権限の不足・置き場の不一致は、原因を直すまで同じ失敗になる
+  - delete_network（#3074）: 1 往復だけで、失敗の後のやり直しはしない。応答の名前を要求と照合し、結果を次のとおり区別して返す。
+
+    | 結果 | 意味 |
+    | ---- | ---- |
+    | 成功 | カーネル資源と記録（`realized`）が無くなった。定義（D10）は残る |
+    | `Rejected(NOT_FOUND)` | 消すものの記録が無い（削除済みのほか、状態ルートの指定違いもこれになる） |
+    | `Rejected(FAILED_PRECONDITION)` | メンバーか回収待ちの記録が残るときなど。前の作成・削除が途中で止まり、先頭の照合で片付かないときも含み、このときは一部が消えていることがある |
+    | `Rejected`（ほかの code） | plugin が失敗を返した。途中まで消えたことがある |
+    | `TimedOut`・`Unavailable`・`ProtocolViolation` | 結果不明。消えたとも残ったとも決めない。もう一度削除を頼み、成功か `NOT_FOUND` なら消えている。途中で止まった分は、その先頭の照合（D11）が片づけるか、手動回収になる |
+
+  - 監査（SEC-4）: 照合の不一致と壊れた応答（JSON やチェックサムの不正・長さの上限超過を含む）は、参加の前に拒否し、peer 認証の拒否と同じ中継（`PeerAuditTarget`）で `@audit.log` へ 1 件ずつ記録する。層は `plugin_peer`、理由は `plugin_peer_response_violation`。載せるのは socket の置き場と要求したコンテナ ID だけで（create_network・delete_network はコンテナ ID なし）、plugin が返した値は載せない。切断・期限切れ・plugin が返したエラーは応答の拒否ではないので記録しない。記録の失敗は結果を変えず、`plugin_peer_audit` の失敗として数える。
   - 未実装（REPAIR-3）: 割り当てられたアドレスとゲートウェイが subnet に合うかは見ない。start への結線（#3074）で決める。
 
 ### D13 rootful のユーザー定義ネットワークの実行主体

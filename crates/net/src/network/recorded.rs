@@ -2641,7 +2641,7 @@ mod tests {
     /// NET-1・REPAIR-4・#6068: 消した記録の置き場のどれかを同期できない間は、意図記録も書かず、接続も削除も始めない。
     #[test]
     fn net1_6068_attach_and_delete_wait_for_removed_records() {
-        let _fault = SyncFault;
+        let _fault = SyncFault::on_this_thread();
         let t = Tmp::new("unsynced-removals");
         let store = setup(&t);
         let g = store.lock_global_exclusive().unwrap();

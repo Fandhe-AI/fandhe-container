@@ -362,7 +362,7 @@ fn net1_3346_create_intent_complete_promotes() {
 /// NET-1・REPAIR-4・#6068: 作成の請求書を消した後の同期に失敗したら、同期が通るまで意図記録を消さず、次の操作へ進まない。
 #[test]
 fn net1_6068_create_intent_is_kept_until_the_claim_removal_is_synced() {
-    let _fault = SyncFault;
+    let _fault = SyncFault::on_this_thread();
     let t = Tmp::new("claimsync");
     let store = setup(&t);
     let g = store.lock_global_exclusive().unwrap();

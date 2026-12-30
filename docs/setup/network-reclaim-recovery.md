@@ -57,6 +57,8 @@ root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・vet
 | 状況 | 理由 | 手順 |
 | ---- | ---- | ---- |
 | 照合できない netns の pin（旧いバイナリの請求書、置き場の `.owned/<endpoint>` の欠落・破損・不一致、`ns=-` のままの pin、none モードの pin） | 請求書と永続の所有記録とカーネルの実状態の三者が一致する pin しか外さない（一致する pin は plugin の再起動後も自動回収される。#2824） | 下の手順 |
+| 請求書の `pin-dir` と設定の置き場が違う（`netns directory differs from the one used at attach`） | 接続のときと別の置き場を見ている。pin が見つからなくても回収済みとは言えない（#6059） | 設定を接続のときの置き場へ戻して頼み直す。戻せなければ下の「v3・v4 の請求書」の手動回収 |
+| 請求書に `pin-dir` が無く、設定の置き場に pin も見つからない（`claim has no netns directory identity; netns pin not confirmed absent`） | 別の置き場を見ているのか、pin を外した後なのかを区別できない（#6059） | 接続のときの置き場が分かり、そこに pin が無いことを確かめてから、下の手順の 4・5 |
 | 別名の無い・別名の異なる veth、bridge に繋がっていない veth | 所有を証明できない | 手動で確認する（`ip -o link show` の `alias fandhe-net:<名前>:...` が `/ep/<endpoint>/g/<32 桁の 16 進>` で終わるものだけが対象。`<32 桁の 16 進>` は接続ごとの世代で、同じ endpoint の再接続では変わる。請求書の `generation` と一致しない veth は別の接続のもので消さない） |
 | 再起動後の bridge・nft テーブル | 作成に成功したネットワークの記録が永続化されていない（#1870 の後続） | 下の「手順（所有トークンを持つ bridge）」 |
 | アドレス・ポート予約と、ルールのハンドルを持てなかった DNAT ルール（quarantine）がカーネル側の回収後も残るとき（`detach` の失敗でルールのハンドルを請求書に載せられた DNAT ルールは、`detach` の回収が消す。#3285） | プロセス内の保持で、`detach` は `released only when the network is deleted` の `FailedPrecondition` を返し登録を保持する（同じコンテナの再 attach は拒否） | `delete_network` を呼ぶとネットワークごと解放される。ネットワークを残す場合は下の「ハンドルを持たない DNAT ルール」 |
@@ -69,7 +71,7 @@ root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・vet
 1. `<状態ルート>/.netns/<endpoint>` を確認する。`findmnt <パス>` で `nsfs` がマウントされているか見る
 2. 他のプロセスがその netns を使っていないことを確かめる（`lsns -t net`）
 3. `umount <パス>` でマウントを外し、空の通常ファイルになったことを確認して `rm <パス>`。所有記録 `<状態ルート>/.netns/.owned/<endpoint>` が残っていれば `rm` してよい（残っていても次の作成が上書きし、無害）
-4. 請求書に veth も含まれる場合は、請求書を手で消さない。pin の削除後に `NetworkPlugin::detach`（同じコンテナ）または `delete_network` を再試行して、残りの veth を自動回収させる
+4. 請求書に veth も含まれる場合は、請求書を手で消さない。pin の削除後に `NetworkPlugin::detach`（同じコンテナ）または `delete_network` を再試行して、残りの veth を自動回収させる。請求書に `pin-dir` が無ければ、veth が消えても応答は失敗のまま（pin が無いことを証明できない）なので、5 へ進む
 5. `ip -o link show` で、その endpoint の host veth（世代が請求書と一致するもの）と pin の両方が無いことを確認してから、`attach/<endpoint>.attach` を手で消す（請求書は全対象資源の回収を確認した後にだけ消す。veth が残ったまま消すと追跡できなくなり、再 attach が `AlreadyExists` になる）
 
 root を要する操作で、ホストの他の netns を巻き込まないよう、必ずパスと endpoint を確認してから実行する。
@@ -83,7 +85,7 @@ root を要する操作で、ホストの他の netns を巻き込まないよ�
 
 見分け方:
 
-1. `pending-reclaim/attach/<endpoint>.attach` が `fandhe-net-attach-claim v1` または `v3` で `quarantine=1`（`head -1` と `grep quarantine`）。記録つきの attach なら `members-intent/<id>` も残る
+1. `pending-reclaim/attach/<endpoint>.attach` が `fandhe-net-attach-claim v1`・`v3`・`v4` のどれかで `quarantine=1`、`rule=` 行が無い（`head -1` と `grep -E 'quarantine|rule'`）。記録つきの attach なら `members-intent/<id>` も残る
 2. `nft -a list table ip fandhe_net_<名前>` に、該当 endpoint のアドレス宛ての `dnat to <アドレス>:<ポート>` が見える
 
 回収:
@@ -113,11 +115,11 @@ attach の請求書の先頭行が `fandhe-net-attach-claim v2`（`head -1`）�
 
 root と `CAP_NET_ADMIN` を要する操作で、名前・ハンドルを確かめてから実行する。
 
-## v3 の請求書が残ったまま旧バイナリへ戻した場合（NET-1・SEC-1・REPAIR-4・#5834）
+## v3・v4 の請求書が残ったまま旧バイナリへ戻した場合（NET-1・SEC-1・REPAIR-4・#5834・#6059）
 
-先頭行が `fandhe-net-attach-claim v3` の記録は、v1 の内容に pin の置き場の識別子（末尾の `pin-dir=<dev>:<ino>`）を足したもので、DNAT ルールのハンドルは載せない。旧バイナリの振る舞い（版の不一致として拒否し、ファイルを残す）と推奨（読めるバイナリへ戻して自動回収させる）は、上の v2 と同じである。
+先頭行が `fandhe-net-attach-claim v3` の記録は、v1 の内容に pin の置き場の識別子（末尾の `pin-dir=<dev>:<ino>`）を足したもので、DNAT ルールのハンドルは載せない。`v4` は、さらに pin を作ったときの boot ID（`boot-id=`）を足したもので、`table-handle=`・`rule=` の行が続くこともある（そのルールは、上の v2 の手動回収の 1〜3 で消す）。旧バイナリの振る舞い（版の不一致として拒否し、ファイルを残す）と推奨（読めるバイナリへ戻して自動回収させる）は、上の v2 と同じである。
 
-止まる範囲も v2 と同じで、`@networks/<名前>/pending-reclaim/attach/` に読めない請求書が 1 件でもあると、そのネットワークのほかの endpoint の接続と、確定記録からの切り離しも `DATA_LOSS` で断られる。v3 はポート公開の無い接続の失敗でも書かれるので、戻す前に `grep -l 'fandhe-net-attach-claim v[23]'` で残りが無いことを確かめる。
+止まる範囲も v2 と同じで、`@networks/<名前>/pending-reclaim/attach/` に読めない請求書が 1 件でもあると、そのネットワークのほかの endpoint の接続と、確定記録からの切り離しも `DATA_LOSS` で断られる。v3・v4 はポート公開の無い接続の失敗でも書かれるので、戻す前に `grep -l 'fandhe-net-attach-claim v[234]'` で残りが無いことを確かめる。
 
 戻せない場合の手動回収（旧バイナリはこの請求書を読めないので、`detach`・`delete_network` の再試行には頼れない）:
 
@@ -234,14 +236,14 @@ supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detac
 
 | 拒否の文言（`message`） | 意味と対処 |
 | ---- | ---- |
-| `unfinished attach left resources: netns directory not proven ...` | 今の設定の置き場が、pin を作った置き場（`pin-dir`）と違うか、開けない。設定の違い・置き場の移動・上への重ねマウントなら、元へ戻して再実行する。戻せなければ上の「v3 の請求書」の手動回収 |
-| `unfinished attach left resources: record has no netns directory identity ...` | 置き場の識別子が無い古い請求書（v1）で、netns を挙げている。上の「v3 の請求書」の手動回収の 2〜5。置き場は接続時の設定から確かめる |
-| `unfinished attach left resources: address or port rules are held ...` | 隔離つき（`quarantine=1`）。アドレスや DNAT が残りうる。上の「ハンドルを持たない DNAT ルール」と、v2 なら「v2 の請求書」 |
+| `unfinished attach left resources: netns directory not proven ...` | 今の設定の置き場が、pin を作った置き場（`pin-dir`）と違うか、開けない。設定の違い・置き場の移動・上への重ねマウントなら、元へ戻して再実行する。戻せなければ上の「v3・v4 の請求書」の手動回収 |
+| `unfinished attach left resources: record has no netns directory identity ...` | 置き場の識別子が無い古い請求書（v1）で、netns を挙げている。上の「v3・v4 の請求書」の手動回収の 2〜5。置き場は接続時の設定から確かめる |
+| `unfinished attach left resources: address or port rules are held ...` | 隔離つき（`quarantine=1`）。アドレスや DNAT が残りうる。上の「ハンドルを持たない DNAT ルール」と、`rule=` 行があれば「v2 の請求書」 |
 | `unfinished attach left resources: netns pin ownership not proven ...`・`host veth ...`・`record is from another network ...` | 上の「未完了の操作の記録」の表と同じ |
 | `unfinished attach left resources: netns pin ownership not proven ...` で、pin はマウントされているのに `.owned/<endpoint>` が無い・壊れている | 所有記録が外から消されたか壊された。netns の番号は使い回されるので、pin を作ったプロセス自身が頼んでも断り、頼み直しても解けない。上の「未完了の操作の記録」の手順 B の 2 の「別名や `token=` が無いもの」の条件を全部確かめられたときだけ、pin を手で外して `Detach` を頼み直す |
 | `unfinished attach left resources: host veth cannot be read (FAILED_PRECONDITION)` | link の一覧を読む間に、ホストの link が増減した。`Detach` を頼み直す |
 | `unfinished attach left resources: host veth ownership token is on several links` | 接続のトークンと同じ別名の link が複数ある。`ip -d link show` で別名の一致する link を並べ、接続の veth（種別が `veth`）でないものの別名を外してから `Detach` を頼み直す。どれが接続のものか決められなければ、何も変えない |
-| `recorded nft handles belong to another boot or network namespace` | `realized` の boot ID が今と違えば、ホストの再起動をまたいだ請求書で、置き場の識別子が一致していても断る。上の「v3 の請求書」の手動回収。boot ID が同じなら network namespace が違う。資源は記録した側の namespace で生きているので、そこで再実行する。今の namespace に veth が見えないことを「無い」の根拠にして請求書を消さない |
+| `recorded nft handles belong to another boot or network namespace` | `realized` の boot ID が今と違えば、ホストの再起動をまたいだ請求書で、置き場の識別子が一致していても断る。上の「v3・v4 の請求書」の手動回収。boot ID が同じなら network namespace が違う。資源は記録した側の namespace で生きているので、そこで再実行する。今の namespace に veth が見えないことを「無い」の根拠にして請求書を消さない |
 | `endpoint with a pending reclaim record is still a member ...` | 確定記録もある。次の節 |
 | `DATA_LOSS` | 同じネットワークに、壊れた請求書か読めない版の請求書が 1 件でもある（ほかの endpoint のものを含む）。`detach_container_recorded`・`detach_member_recorded` も同じ理由で断る。その請求書を上の「attach の取り残し」の表に従って片付けると進める |
 
@@ -254,13 +256,13 @@ supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detac
 出口は、請求書を先に片付けることである。plugin の RPC からは呼べないので、net の API で行うか、手動で行う。
 
 1. コンテナが止まっていることを確かめる。動いていれば止めてから進める（稼働中の接続の veth と pin も、請求書と一致すれば消えるため）
-2. 請求書が `netns=1` なら置き場を確かめる（`netns=0` なら不要）。`reclaim_failed_attach` は置き場を照合せず、別の置き場では pin を残したまま成功を返しうるため（#6059）
-   - `pin-dir` があれば、`stat -c '%d:%i' <pin の置き場>` と一致すること。一致しなければ 3 へ進まず、下の手動の道を使う
-   - `pin-dir` が無ければ、`<pin の置き場>/<endpoint>` があること。無ければ、接続時の設定と同じ置き場であることを確かめる（前の回で pin だけ先に消えていることがある）
+2. 請求書が `netns=1` なら置き場を確かめる（`netns=0` なら不要）。`reclaim_failed_attach` は、接続のときの置き場と確かめられなければ断る（#6059）
+   - `pin-dir` があれば、`stat -c '%d:%i' <pin の置き場>` と一致すること。一致しなくても、`boot-id` が今の `/proc/sys/kernel/random/boot_id` と違い、置き場に `<endpoint>` が無ければ進める（置き場ごと消えていれば、実行ユーザー所有の 0700 で作り直してから）。それ以外は下の手動の道を使う
+   - `pin-dir` が無ければ、`<pin の置き場>/<endpoint>` があること。無ければ下の手動の道を使う（前の回で pin だけ先に消えていることもあるので、接続時の設定と同じ置き場かを確かめる）
 3. ネットワークの排他ロックを持ち、`reclaim_records()` で読んだ請求書を `reclaim_failed_attach` に渡す。`netns_dir` は接続時と同じ設定。成功したら `remove_reclaim_attach_if` で請求書を消す
 4. `detach_member_recorded` で確定記録とアドレス・公開を片付ける。`realized` の boot ID が今と違う（ホストの再起動をまたいだ）ときは断られるので、代わりに `detach_member_recorded_after_reboot` を使う
 
-手動で行うときは、3 の代わりに上の「v3 の請求書」の手動回収の 1〜5 を行い、4 は plugin の `Detach` を呼ぶ（請求書が無くなれば、再起動をまたいだ確定記録もこの `Detach` が片付ける）。`members/<id>` は手で消さない（アドレスと公開の記録が失われる）。
+手動で行うときは、3 の代わりに上の「v3・v4 の請求書」の手動回収の 1〜5 を行い、4 は plugin の `Detach` を呼ぶ（請求書が無くなれば、再起動をまたいだ確定記録もこの `Detach` が片付ける）。`members/<id>` は手で消さない（アドレスと公開の記録が失われる）。
 
 ## 記録の検証で拒否された detach の見分け方と、記録からの回収（#3347）
 
@@ -290,7 +292,7 @@ supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detac
 2. 通常の入口の戻り値が `recorded nft handles belong to another boot or network namespace`
 3. `ip -o link show` に host veth（別名 `<token>/ep/<endpoint>/g/<世代>`）・bridge が無く、`nft list tables` に `fandhe_net_<名前>` が無い
 
-回収: plugin-net の `Detach` を、つながっていたコンテナごとに頼む（#5834）。記録が片付けば、ネットワークの削除も通る。自動で片付くのは、再起動の前に接続が済んでいた（`members/<id>` がある）コンテナだけである。`members-intent/<id>` だけが残るもの（接続の途中で落ちた）と請求書が残るものは、`recorded nft handles belong to another boot or network namespace` を含む文言で断られ、何も消えない。上の「未完了の操作の記録」「v3 の請求書」の手動回収を行う。
+回収: plugin-net の `Detach` を、つながっていたコンテナごとに頼む（#5834）。記録が片付けば、ネットワークの削除も通る。自動で片付くのは、再起動の前に接続が済んでいた（`members/<id>` がある）コンテナだけである。`members-intent/<id>` だけが残るもの（接続の途中で落ちた）と請求書が残るものは、`recorded nft handles belong to another boot or network namespace` を含む文言で断られ、何も消えない。上の「未完了の操作の記録」「v3・v4 の請求書」の手動回収を行う。
 
 net の API で行うときは、`detach_member_recorded_after_reboot`（記録だけから行う再起動後の入口）を、メンバーごとに同じメンバー ID と `netns_dir`（接続時と同じ固定設定）で呼ぶ。
 

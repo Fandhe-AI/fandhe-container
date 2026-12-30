@@ -114,7 +114,7 @@ pub(crate) fn reclaim_member_after_reboot_with<O: DeleteOps>(
         Ok(present) => Ok(present),
         Err(PinCheckError::Dir(_)) => {
             // 置き場が作り直されていて同一性を言えない。設定の置き場に同名の pin が無いと確かめられたときだけ進む。
-            match ops.pin_absent(dir.path(), claim.endpoint()) {
+            match ops.pin_absent(dir.path(), None, claim.endpoint()) {
                 Ok(true) => Ok(false),
                 Ok(false) => Err(precondition(
                     "netns pin remains in a directory that differs from the record",

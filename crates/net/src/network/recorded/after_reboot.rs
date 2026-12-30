@@ -150,6 +150,7 @@ where
         rec.pin().map(|id| CreatedPin {
             id,
             dir: dir.dir_id(),
+            boot: None,
         }),
         true,
         true,

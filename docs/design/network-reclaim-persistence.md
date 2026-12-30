@@ -92,11 +92,23 @@ table=<0|1>
 - pin の置き場の識別子（v3。#5834・NET-1・SEC-1）: v1 の 9 行の後ろに `pin-dir=<dev>:<ino>`（置き場の `st_dev`・`st_ino`。10 進）を 1 行足す
   - 足した理由: 請求書の `pin` は pin ファイルの識別子で、どのディレクトリに作ったかは分からない。回収するときに設定の置き場が別のディレクトリを指していると、そこに pin が無いことを「回収済み」と取り違え、元の pin を残したまま請求書を消しうる。デバイス番号だけでは、同じファイルシステムの別のディレクトリを見分けられない
   - 載せる値: `create_pinned` が pin を作るために開いて固定した fd の値。pin の識別子と同じ作成の記録から組で取り、請求書を書くときにパスから採り直さない
-  - 載せる請求書: pin の識別子を控えられ、DNAT ルールを持たないもの。それ以外は今までどおり v1 か v2 で書く（v2 には置き場の行が無い）
-  - 読み方: v1・v2・v3 を読める。保存済みの v1 は置き場が分からない請求書として読み、書き直しても v1 のまま変わらない
-  - 旧いバイナリとの組み合わせ: 旧いバイナリは v3 を版の不一致として拒否し、回収せずにファイルを残す。手順は `docs/setup/network-reclaim-recovery.md`
+  - 載せる請求書: pin の識別子を控えられ、DNAT ルールを持たないもの。それ以外は今までどおり v1 か v2 で書く（v2 には置き場の行が無い）。boot ID も控えられれば次の v4 で書く
+  - 読み方: v1〜v4 を読める。保存済みの v1 は置き場が分からない請求書として読み、書き直しても v1 のまま変わらない
+  - 旧いバイナリとの組み合わせ: 旧いバイナリは v3・v4 を版の不一致として拒否し、回収せずにファイルを残す。手順は `docs/setup/network-reclaim-recovery.md`
   - 計測（REPAIR-4）: 新しい操作は増えない。書き込みは今までどおり `network.store.reclaim_write` で数え、読めない請求書は `net.reclaim_store_load` の失敗に出る。消した記録の置き場の同期のやり直し（切り離し・接続・ネットワークの削除）だけは `network.store.reclaim_sync` で数える（`network-wiring.md` の D11）
-  - 照合: `reclaim_attach_recorded` が、開いた置き場の fd の値と照合し、一致しなければ断る（条件と再起動の扱いは `network-wiring.md` の D11「請求書の回収」）。plugin-net の切り離しの RPC が呼ぶ。`create_network` からの接続を扱う `NetsetupNetwork` が使う `reclaim_failed_attach` は照合しない（#6059）
+  - 照合: `reclaim_attach_recorded` と `reclaim_failed_attach` が、開いた置き場の fd の値と照合し、一致しなければ断る。前者は plugin-net の切り離しの RPC が呼ぶ（条件と再起動の扱いは `network-wiring.md` の D11「請求書の回収」）。後者は `create_network` からの接続を扱う `NetsetupNetwork` が使う（条件は次の項目）
+- pin を作ったときの boot ID（v4。#6059・NET-1・SEC-1・REPAIR-4）: v3 の 10 行の後ろに `boot-id=<UUID>` を 1 行足す。DNAT ルールを持つ請求書は、その後ろに v2 と同じ `table-handle=`・`rule=` の行を続ける
+  - 足した理由: `st_dev` はホストの再起動で変わりうる。置き場の識別子だけで照合すると、再起動の後は正しい置き場でも断り続ける
+  - 載せる請求書: pin の識別子と boot ID を控えられたもの。DNAT ルールの有無に依らない。boot ID を読めなければ v1〜v3 のまま書く
+- `reclaim_failed_attach` が netns の pin を回収済みとする条件（#6059・NET-1・SEC-1・REPAIR-4）。どれにも当たらなければ断り、請求書を残す
+
+| 請求書 | 設定の置き場 | 扱い |
+| ---- | ---- | ---- |
+| 置き場の識別子あり（v3・v4） | 識別子が一致する | pin があれば所有記録と照合して外す。無ければ回収済み（2 回目の回収も成功する） |
+| 置き場の識別子あり（v3・v4） | 識別子が違う・開けない | 断る。ただし v4 で boot ID が今と違い、同名の pin が無いと確かめられれば回収済み（再起動でマウントは消えている） |
+| 置き場の識別子なし（v1・v2） | 同名の pin がある | pin の識別子があれば、所有記録との照合が置き場の証明になるので外す。無ければ断る |
+| 置き場の識別子なし（v1・v2） | 同名の pin が無い | 断る。別の置き場を見ているのか、外した後なのかを区別できない。片付けは手動（`docs/setup/network-reclaim-recovery.md`） |
+
 - 書く時点: attach が取り残し付きで失敗し、請求書があるとき。書けなくてもメモリの記録は保持し、元のエラーに `the reclaim record could not be persisted` を足した `Internal` を返す
 - 消す時点: `detach` または `delete_network` が回収に成功した後、記録ファイルを中身が一致するときだけ消し（別プロセスが書いた新しい記録を消さない）、そのあとでメモリの記録を外す。回収に失敗したら記録・ファイルとも保持して再試行できる
 - 回収の順序: `delete_network` は bridge を解放する前に、attach の取り残しを先に回収する（veth の所有の証明は bridge への所属で、bridge を消すと証明を失うため）。バックエンドでの解放後は bridge が無く証明できないため試みない（手動回収）
@@ -109,11 +121,11 @@ table=<0|1>
 - 回収できる: 所有を確かめた veth
 - 回収しない: bridge・nft テーブル（記録の無い健全なコンテナがまだ繋がっていないことを証明できず、消すと生きているコンテナの通信を断ち、veth の所有の証明も失うため）。復元したネットワークの `delete_network` は、取り残しを回収し終えたら記録を外し、固定の文言（`MSG_RECOVERED_NETWORK_UNTRACKED`）の `FailedPrecondition` を返して、ネットワーク本体が手動回収であることを知らせる。「ネットワークを丸ごと復旧できる」とは書かない
 - 回収できる（条件つき）: netns の pin。請求書の `pin=` と、置き場の永続の所有記録 `.owned/<endpoint>`（次節・#2824）と、カーネルの実状態の三者が一致するときだけ外す。所有記録が無い・壊れている・一致しない pin（旧い請求書・手動回収後に作り直された別世代・none モードの pin）は `FailedPrecondition` で拒否され、手動回収に残る（fail-closed）
-- 回収できる（条件つき）: detach（`detach_container`。#3062）の失敗時の DNAT ルール（#3285・NET-1・NET-6・REPAIR-4）。請求書は v1 の 9 行に、`table-handle=<u64>` と公開ごとの `rule=<tcp|udp addr:port cport pre out>`（1〜64 行）を足した v2 で符号化する。DNAT ルールを持たない請求書は v1（pin の置き場を控えたものは上の v3）で、保存済みの v1 は復号して再符号化してもバイト単位で同じになる（内容照合の削除・比較交換を壊さない）。旧バイナリは v2 を版の不一致として拒否する（fail-closed。v2 から v1 への引き戻しは非対応）。
+- 回収できる（条件つき）: detach（`detach_container`。#3062）の失敗時の DNAT ルール（#3285・NET-1・NET-6・REPAIR-4）。請求書は v1 の 9 行に、`table-handle=<u64>` と公開ごとの `rule=<tcp|udp addr:port cport pre out>`（1〜64 行）を足した v2 で符号化する。pin も残った請求書は、boot ID を控えられれば上の v4 に同じ行を載せる。DNAT ルールを持たない請求書は v1（pin の置き場を控えたものは上の v3・v4）で、保存済みの v1 は復号して再符号化してもバイト単位で同じになる（内容照合の削除・比較交換を壊さない）。旧バイナリは v2 を版の不一致として拒否する（fail-closed。v2 から v1 への引き戻しは非対応）。
   - 載せる公開: 解除に失敗して残りうる（`Present`・`Unknown`）もので、テーブルハンドルを持つもの。期限切れで要求を送らなかった公開を含む。テーブルハンドルは公開の時点で取れたものだけを載せ、未束縛の公開（ハンドルを取れなかったもの）は請求書に載せない。テーブルのハンドルが 0 のときは同一性を比べられないため、作り直しと読まず DELRULE を送らずに `Unknown` の取り残しにして請求書を保つ。載せない公開: 解除済み、`StaleHandles`（記録した実体はもう無い）、テーブルハンドルが無いもの、載せる公開のテーブルハンドルが食い違うとき（手動回収と quarantine）
   - 回収（`reclaim_failed_attach`。veth より前）: テーブルの `NFTA_TABLE_USERDATA` がトークンと一致（所有）し、生きたテーブルのハンドルが請求書と一致（実体の同一性）するときだけ、ハンドル指定で DELRULE する。テーブルが無い・作り直された場合はルールも無いので回収済み、所有を証明できない場合は何も送らず `Unknown`。2 本の一括削除が ENOENT で中止されたら 1 本ずつ消し直し、片方だけ残る場合も残りを消す（ハンドルはテーブルの寿命の中で再利用されず、実体の同一性を確かめた後なので、ENOENT は「既に無い」と読める）。アドレス・予約の quarantine は `delete_network` が解放する
   - 残余リスク: 所有の証明と DELRULE の間に、同じ権限の者がテーブルを差し替える窓が残る（`unpublish` と同じ水準）。1 件ごとに最大 3 要求を送り、各要求は `timeout` で打ち切る（REPAIR-5）
-  - attach の巻き戻しの請求書は DNAT のハンドルを載せない（v1 か v3。#3413）: 投入が成功すれば attach は `Ok` で巻き戻す後段が無く、結果不明の投入は `NftApplyFailure` がハンドルを持たず、記録の無い attach の経路はテーブルハンドルも持たない（`ClaimedRules` はテーブルハンドル必須）。確定的な失敗（`Aborted`・`NotSent`）ではルールが残らず請求書も無い。具体値は `net1_3413_attach_rollback_claim_carries_no_rule_handles` で固定する。部分的な echo ハンドルを Err 側へ出す案は ACK 判定の契約（REPAIR-2・SEC-1 #2905）に関わるため採らない
+  - attach の巻き戻しの請求書は DNAT のハンドルを載せない（v1・v3・v4 で、`rule=` の行は無い。#3413）: 投入が成功すれば attach は `Ok` で巻き戻す後段が無く、結果不明の投入は `NftApplyFailure` がハンドルを持たず、記録の無い attach の経路はテーブルハンドルも持たない（`ClaimedRules` はテーブルハンドル必須）。確定的な失敗（`Aborted`・`NotSent`）ではルールが残らず請求書も無い。具体値は `net1_3413_attach_rollback_claim_carries_no_rule_handles` で固定する。部分的な echo ハンドルを Err 側へ出す案は ACK 判定の契約（REPAIR-2・SEC-1 #2905）に関わるため採らない
   - テーブルハンドルを持たない公開（記録の無い経路・照合前に断られた公開・テーブルハンドルが食い違う公開）は自動回収しない（#3413）: テーブルを作り直すとルールのハンドルの採番もやり直しになり、古いハンドルの DELRULE は別のルールを消しうる（fail-closed）。quarantine のまま手動回収（`docs/setup/network-reclaim-recovery.md`）に倒す。記録の無い経路は `delete_network` でも解放できるが、記録つきの経路は請求書が残る間 `delete_recorded_with` が `network has pending reclaim records` で拒否するため、対象資源の手動回収と請求書・意図記録の整理を先に行う
 - 回収できる（条件つき）: 記録だけからの detach（`network::recorded::detach_member_recorded`。#3347・NET-1・NET-6・REPAIR-4）。`@networks` の `members/<id>`（FCMEM1）から請求書を合成し、上の DNAT ルール・veth・pin の回収に流す。条件は、世代（boot ID と network namespace）が `realized` と一致すること、同じ endpoint の `pending-reclaim/attach` の請求書が無いこと（あれば先に `reclaim_failed_attach`。detach の失敗で残る請求書は記録に無い追加公開のルールを載せうるため合成で代えない）、解除の印つきの公開が無いこと（先に `unpublish_port_recorded`）、`netns_dir` が記録と一致すること。pin の識別子はメンバー記録の `pin` 項目から取る（無い旧形式は pin が残っていれば `Unknown` で手動回収）。ホストの再起動をまたぐ場合（boot ID が違う記録）は世代が違うため断り、次節の入口（#3412）で回収する。同じ boot で netns だけ違う記録は手動回収に回す
 - 復元したネットワークへの `create_netns`・`attach` は拒否する

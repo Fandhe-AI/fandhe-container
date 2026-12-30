@@ -2,7 +2,7 @@
 //!
 //! 役割: プロセスの再起動後は、生きた `AttachedContainer`（netns の fd・host veth の ifindex）を持てない。
 //! 呼び出し元の `network::recorded::detach_member_recorded_with` は `members/<id>` から請求書
-//! （[`FailedAttachClaim`]）を合成して本モジュールへ渡し、本モジュールは既存の `reclaim_failed_attach_with`
+//! （[`FailedAttachClaim`]）を合成して本モジュールへ渡し、本モジュールは既存の `reclaim_attach_in`
 //! （DNAT ルール → host veth → netns の pin の順。所有の証明はそちらの規則を流用する）で外す。
 //! 呼び出し元の想定は supervisor（#3074）と plugin-cri（#3075。結線は後続）。
 //!
@@ -23,7 +23,7 @@ use std::time::Duration;
 use super::LinuxDeleteOps;
 use super::{
     DeleteOps, DeleteStep, NetworkDeleteError, NetworkDeleteReport, PinCheckError, fail,
-    precondition, reclaim_failed_attach_with,
+    precondition, reclaim_attach_in,
 };
 #[cfg(target_os = "linux")]
 use crate::netlink_route::NetlinkRouteSocket;
@@ -37,7 +37,8 @@ use crate::nftables_batch::NetlinkNetfilterSocket;
 /// 記録から合成した請求書 `claim` の資源を外す（OS 非依存。カーネル操作は `DeleteOps` で差し替える）。
 ///
 /// `dir` は記録した pin の置き場（パスと接続時の実体の識別子）。置き場が同じ実体と確認できなければ、
-/// 何も変更せず [`DeleteStep::Validate`] で断る。確認後は `reclaim_failed_attach_with` に委ねる。
+/// 何も変更せず [`DeleteStep::Validate`] で断る。確認後は、記録の置き場の識別子を渡して
+/// `reclaim_attach_in` に委ねる。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn reclaim_member_with<O: DeleteOps>(
     ops: &O,
@@ -57,7 +58,7 @@ pub(crate) fn reclaim_member_with<O: DeleteOps>(
         // pin の有無を判定できないだけ。置き場の実体は記録どおりなので、回収側が `Unknown` で扱う。
         Err(PinCheckError::Pin(_)) => {}
     }
-    reclaim_failed_attach_with(ops, claim, dir.path())
+    reclaim_attach_in(ops, claim, dir.path(), Some(dir.dir_id()))
 }
 
 /// [`reclaim_member_with`] の Linux 実装（全体で 1 つの期限を持つ。REPAIR-5）。

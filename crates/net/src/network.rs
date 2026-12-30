@@ -1488,7 +1488,7 @@ impl ContainerAttachError {
     /// 取り残した資源（`rollback.leftover`）の回収用の請求書。取り残しが無ければ `None`。
     /// quarantine（アドレス・DNAT ルール・ポート予約）はプロセス内の保持で、カーネル側の回収対象ではない。
     ///
-    /// 請求書は DNAT ルールのハンドルを載せない（v1 か、pin の置き場を控えた v3）。結果不明の投入は `NftApplyFailure` が
+    /// 請求書は DNAT ルールのハンドルを載せない（v1・v3・v4 で `rule=` の行は無い）。結果不明の投入は `NftApplyFailure` が
     /// ハンドルを持たず、記録の無い attach の経路はテーブルハンドルも持たないため、信頼できるハンドルが無い。
     /// 残った DNAT ルールの回収は `delete_network`（テーブルごと）か手動（`docs/setup/network-reclaim-recovery.md`）。
     pub fn reclaim_claim(&self) -> Option<FailedAttachClaim> {
@@ -1498,7 +1498,7 @@ impl ContainerAttachError {
             &o.token,
             &o.endpoint,
             &o.generation,
-            o.pin,
+            o.pin.clone(),
             self,
         )
     }
@@ -4677,17 +4677,17 @@ mod attach_tests {
         );
 
         let mut e = e;
-        // 失敗の時点で控えた pin があれば、その置き場ごと v3 で載る（NET-1・SEC-1・#5834）。
+        // 失敗の時点で控えた pin があれば、その置き場・boot ID ごと v4 で載る（NET-1・SEC-1・#6059）。
+        let boot = "00000000-0000-4000-8000-000000000001";
         e.owner.as_mut().unwrap().pin = Some(attach_claim::CreatedPin {
             id: attach_claim::TEST_PIN,
             dir: (9, 10),
+            boot: Some(crate::dns_helper::identity::BootId::new(boot).unwrap()),
         });
         let rec = e.reclaim_claim().unwrap().to_record();
-        assert!(rec.starts_with("fandhe-net-attach-claim v3\n"), "{rec}");
-        assert!(
-            rec.ends_with("netns=1\npin=1:2:3\nquarantine=0\npin-dir=9:10\n"),
-            "{rec}"
-        );
+        assert!(rec.starts_with("fandhe-net-attach-claim v4\n"), "{rec}");
+        let tail = format!("netns=1\npin=1:2:3\nquarantine=0\npin-dir=9:10\nboot-id={boot}\n");
+        assert!(rec.ends_with(&tail), "{rec}");
         e.owner.as_mut().unwrap().pin = None;
         e.rollback.leftover = vec![
             (

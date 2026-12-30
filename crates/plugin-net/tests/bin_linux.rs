@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 14 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 15 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -23,7 +23,8 @@ use fandhe_container_net::error::NetErrorCode;
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::netns::reuse_netns_id_of_for_test;
 use fandhe_container_net::network::{
-    FailedAttachClaim, FailedCreateClaim, NetworkName, NetworkResourceNames,
+    FailedAttachClaim, FailedCreateClaim, NetworkName, NetworkResourceNames, PortProtocol,
+    PortPublish,
 };
 use fandhe_container_net::network_store::{
     HostGeneration, MemberIntent, MemberRecord, NetnsIdentity, NetworkDefinition, NetworkLockGuard,
@@ -847,7 +848,7 @@ fn net1_5834_claim_of_another_process_is_reclaimed_despite_a_stale_pin_record() 
     let id = |id| ContainerId::new(id).expect("id");
     let old = netns_dir(&root).join("old");
     let request = AttachRequest::new(web(), id("old"));
-    plugin.attach_member(&request).expect("attach old");
+    plugin.attach_member(&request, &[]).expect("attach old");
     run("umount", &[old.to_str().expect("utf8")]);
     reuse_netns_id_of_for_test(&old, &netns_dir(&root).join("c1")).expect("reuse the netns id");
 
@@ -1014,8 +1015,19 @@ impl Rpc {
     fn attach(&self) -> Outcome {
         Self::plain(
             self.0
-                .attach_member(&AttachRequest::new(Self::web(), Self::c1())),
+                .attach_member(&AttachRequest::new(Self::web(), Self::c1()), &[]),
         )
+    }
+
+    /// `container` をつなぎ、`192.0.2.10:host_port` をその 80 番へ公開する。
+    fn publish(&self, network: &str, container: &str, host_port: u16) -> Outcome {
+        let address = std::net::Ipv4Addr::new(192, 0, 2, 10);
+        let port = PortPublish::new(PortProtocol::Tcp, address, host_port, 80).expect("publish");
+        let request = AttachRequest::new(
+            traits::NetworkName::new(network).expect("name"),
+            ContainerId::new(container).expect("id"),
+        );
+        Self::plain(self.0.attach_member(&request, &[port]))
     }
 
     fn detach(&self) -> Outcome {
@@ -1031,6 +1043,73 @@ impl Rpc {
                 .delete_network(&DeleteNetworkRequest::new(Self::web())),
         )
     }
+}
+
+/// NET-1・NET-3・REPAIR-4・#5838（実機前提）: 公開つきの接続は DNAT を入れて確定記録に残し、切り離しが両方を消す。
+/// 記録済みの受け口は、DNAT がもう無い前の boot の記録でも `AlreadyExists` で断り、途中まで作った netns・veth・意図記録を
+/// 残さない。断られたコンテナは、別の受け口ならそのままつなげる。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-3, #5838"]
+fn net3_5838_recorded_ports_stay_reserved_across_a_reboot() {
+    enter_private_mounts();
+    run("ip", &["link", "set", "lo", "up"]);
+    run("ip", &["address", "add", "192.0.2.10/32", "dev", "lo"]);
+    let host = Host::bind();
+    let root = host.state_root();
+    let rpc = Rpc::new(&root);
+    let subnet = prefix("10.89.2.0", 24);
+    define(&root, &NetworkDefinition::bridge("db", subnet).expect("db"));
+    let dnat_rules = || {
+        let out = reap::output_within(Command::new("nft").args(["list", "ruleset"]), DEADLINE);
+        let text = String::from_utf8(out.expect("nft").stdout).expect("utf8");
+        text.matches("dnat to").count()
+    };
+    assert_eq!(rpc.create(), Ok(()));
+    assert_eq!(rpc.publish("web", "c1", 8080), Ok(()));
+    assert_eq!(dnat_rules(), 2, "prerouting and output");
+    let (realized, member) = with_guard(&root, |guard| {
+        let member = guard.members().expect("members").remove(0);
+        (guard.realized().expect("realized").expect("web"), member)
+    });
+    assert_eq!(member.publishes().len(), 1);
+    let taken = |outcome: Outcome| {
+        let (code, message) = outcome.expect_err("the listener is recorded");
+        assert_eq!(code, traits::ErrorCode::AlreadyExists, "{message}");
+    };
+    taken(rpc.publish("web", "c2", 8080));
+    assert_eq!((links(VETH_PREFIX).len(), dnat_rules()), (1, 2));
+    with_guard(&root, |guard| {
+        assert_eq!(
+            guard.members().expect("members"),
+            std::slice::from_ref(&member)
+        );
+        assert_eq!(guard.member_intents().expect("intents"), []);
+    });
+    assert_eq!(rpc.detach(), Ok(()));
+    assert_eq!(dnat_rules(), 0);
+    assert_eq!(rpc.delete(), Ok(()));
+
+    // `web` は記録だけを前の boot のものとして残し、`db` を今の boot で作る。
+    with_guard(&root, |guard| {
+        commit_realized(guard, &realized, &previous_boot());
+        guard.commit_member(&member).expect("commit member");
+    });
+    let subnet = traits::IpCidr::new("10.89.2.0".parse().expect("addr"), 24).expect("cidr");
+    let db = traits::NetworkName::new("db").expect("name");
+    let request = traits::CreateNetworkRequest::new(db, subnet);
+    assert_eq!(Rpc::plain(rpc.0.create_network(&request)), Ok(()));
+    taken(rpc.publish("db", "c2", 8080));
+    assert_eq!((links(VETH_PREFIX).len(), dnat_rules()), (0, 0));
+    assert!(!netns_dir(&root).join("c2").exists());
+    let records = |kind: &str| {
+        std::fs::read_dir(root.join("@networks/db").join(kind)).map_or(0, |entries| entries.count())
+    };
+    assert_eq!(
+        ["members", "members-intent", "pending-reclaim/attach"].map(records),
+        [0; 3]
+    );
+    assert_eq!(rpc.publish("db", "c2", 8081), Ok(()));
+    assert_eq!((records("members"), dnat_rules()), (1, 2));
 }
 
 /// 消した記録の置き場を同期できないので断った。

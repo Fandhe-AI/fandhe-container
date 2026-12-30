@@ -11,7 +11,7 @@
 //! - 終了の契機は相手の切断（EOF）。終了時に資源を解放しない（作成したネットワークは記録とともに残り、後の plugin の
 //!   プロセスが削除する。D13）。途中で止められたときの回収と、手動回収になる場合は `recorded` の doc
 //! - stderr（REPAIR-4・SEC-4）: 失敗は `level=error op=<op> outcome=error code=<CODE> elapsed_us=<整数> message="<固定文言>"` の行、
-//!   peer の拒否は JSON の 1 行、終了時に RPC と net（記録・netlink・nftables）の 2 組の操作ごとの件数と所要時間
+//!   公開の予約表の組み直しで見つけた問題は `op=net.attach.port_rebuild` の件数の 1 行、peer の拒否は JSON の 1 行、終了時に RPC と net（記録・netlink・nftables）の 2 組の操作ごとの件数と所要時間
 //!   （`op_stats`）。引数・パス・要求の値は載せない
 //! - 終了コード: 0 = 相手の切断、1 = Linux 以外（引数によらない）、2 = 不明な引数、状態ルート・socket のパスの未設定・相対・`..`、
 //!   3 = 接続失敗（長すぎるパスの `INVALID_ARGUMENT` を含む）、4 = 受信ループの異常終了

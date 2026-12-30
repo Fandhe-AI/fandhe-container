@@ -20,7 +20,8 @@ use fandhe_container_core::traits::{
 };
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{
-    self, EndpointId, FailedAttachClaim, FailedCreateClaim, NetworkResourceNames,
+    self, EndpointId, FailedAttachClaim, FailedCreateClaim, NetworkResourceNames, PortProtocol,
+    PortPublish,
 };
 use fandhe_container_net::network_store::{
     HostGeneration, MemberId, MemberIntent, MemberRecord, NetnsIdentity, NetworkDefinition,
@@ -87,8 +88,16 @@ fn attach_request(name: &str, container: &str) -> AttachRequest {
 }
 
 fn attach(plugin: &RecordedNetwork, request: &AttachRequest) -> Outcome {
+    attach_published(plugin, request, &[])
+}
+
+fn attach_published(
+    plugin: &RecordedNetwork,
+    request: &AttachRequest,
+    publishes: &[PortPublish],
+) -> Outcome {
     plugin
-        .attach_member(request)
+        .attach_member(request, publishes)
         .map(drop)
         .map_err(|e| (e.code(), e.message().to_owned()))
 }
@@ -950,6 +959,44 @@ fn net1_5834_detach_after_reboot_changes_nothing_it_cannot_prove() {
 const MEMBERS: &[&str] = &["web/members"];
 const INTENTS: &[&str] = &["web/members-intent"];
 const CLAIMS: &[&str] = &["web/pending-reclaim/attach"];
+
+/// NET-3・#5838: 記録から予約表を組み直しきれないときは、公開つきの接続を何も作る前に断る。公開の無い接続は断らない（権限か
+/// 資源が無いので、その先のカーネル操作で失敗する）。時間切れは単体の `net3_5838_*` が見る。
+#[test]
+fn net3_5838_published_attach_is_refused_before_anything_is_created() {
+    let address = std::net::Ipv4Addr::new(192, 0, 2, 10);
+    let port = PortPublish::new(PortProtocol::Tcp, address, 8081, 80).expect("publish");
+    let request = attach_request("web", "c2");
+    let fx = FailedAttach::new("publish-refused");
+    let unpublished = attach(&fx.plugin, &request);
+    let unpublished_code = unpublished.clone().expect_err("no bridge").0;
+    assert!(
+        matches!(
+            unpublished_code,
+            ErrorCode::PermissionDenied | ErrorCode::FailedPrecondition
+        ),
+        "{unpublished:?}"
+    );
+
+    // ほかのネットワークの記録が 1 つ読めないだけでも、受け口の持ち主を確かめきれない。
+    let store = NetworkStore::open(&fx.root.0).expect("store");
+    let subnet = prefix("10.89.2.0", 24);
+    store
+        .create(&NetworkDefinition::bridge("db", subnet).expect("definition"))
+        .expect("create");
+    let broken = fx.root.0.join("@networks/db/realized");
+    std::fs::write(&broken, "broken").expect("break the record");
+    let before = fx.files();
+    assert_eq!(
+        attach_published(&fx.plugin, &request, &[port]),
+        failure(
+            ErrorCode::FailedPrecondition,
+            "published ports cannot be verified against the network records"
+        )
+    );
+    assert_eq!(fx.files(), before);
+    assert_eq!(attach(&fx.plugin, &request), unpublished);
+}
 
 /// 消した記録の置き場を同期できない間の、切り離しの失敗。
 fn unsynced() -> Outcome {

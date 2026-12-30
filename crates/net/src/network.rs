@@ -101,8 +101,7 @@ pub mod unpublish;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use attach_claim::FailedAttachClaim;
 #[cfg(all(feature = "attach-fault-test-support", target_os = "linux"))]
@@ -1250,6 +1249,11 @@ impl VethNames {
     }
 }
 
+/// 公開の照会・投入を始めるのに要る残り時間（[`ContainerAttachSpec::with_publish_deadline`]）。
+///
+/// 手元のカーネルとのやり取りはふつう数ミリ秒で済む。混んだホストでも投入の途中で切れない余裕を見た値。
+const MIN_PUBLISH_TIME: Duration = Duration::from_secs(1);
+
 /// コンテナ接続の入力（検証済み）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerAttachSpec {
@@ -1262,6 +1266,8 @@ pub struct ContainerAttachSpec {
     gateway: IpPrefix,
     table: NftName,
     ports: Vec<PortPublish>,
+    /// 公開の照会と投入の期限（[`ContainerAttachSpec::with_publish_deadline`]）。
+    publish_deadline: Option<Instant>,
     /// DNS ヘルパーが ID に加えて引く名前（コンテナ名。記録つき attach だけが確定記録へ載せる。NET-5）。
     dns_name: Option<DnsName>,
 }
@@ -1288,6 +1294,7 @@ impl ContainerAttachSpec {
             gateway: network.gateway,
             table: network.table.clone(),
             ports: Vec::new(),
+            publish_deadline: None,
             dns_name: None,
         })
     }
@@ -1323,6 +1330,31 @@ impl ContainerAttachSpec {
         }
         self.ports = ports;
         Ok(self)
+    }
+
+    /// 公開の照会と DNAT の投入を `deadline` までに終える（REPAIR-5。既定は要求ごとの期限だけ）。
+    ///
+    /// 残りが 1 秒を切っていれば、照会も投入も始めずに `Timeout` で接続を失敗させ、作った資源を戻す。
+    /// 投入の途中で期限が来ると、DNAT が入ったか分からない残り（結果不明）になるため。戻す操作には効かない。
+    pub fn with_publish_deadline(mut self, deadline: Instant) -> Self {
+        self.publish_deadline = Some(deadline);
+        self
+    }
+
+    /// 公開の照会・投入を始めるだけの時間が残っていなければ `Timeout`。公開の指定か期限が無ければ見ない。
+    pub fn ensure_publish_time(&self) -> Result<(), NetError> {
+        match self.publish_deadline {
+            Some(d)
+                if !self.ports.is_empty()
+                    && d.saturating_duration_since(Instant::now()) < MIN_PUBLISH_TIME =>
+            {
+                Err(NetError::new(
+                    NetErrorCode::Timeout,
+                    "not enough time left to publish ports",
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// 公開指定。
@@ -2054,7 +2086,8 @@ fn attach_with_source<O: AttachOps>(
     let reserved = if spec.ports.is_empty() {
         Ok(())
     } else {
-        ops.host_ipv4_addrs()
+        spec.ensure_publish_time()
+            .and_then(|()| ops.host_ipv4_addrs())
             .and_then(|host| host.ensure_publishable(&spec.ports))
             .and_then(|()| ops.published_listeners())
             .and_then(|published| {
@@ -2199,6 +2232,8 @@ fn configure_in_netns<O: AttachOps>(
                 "container address is not an IPv4 address",
             )));
         };
+        spec.ensure_publish_time()
+            .map_err(step(AttachStep::PublishPorts))?;
         let handles = ops
             .publish_ports(&spec.table, container, &spec.ports)
             .map_err(|f| ConfigureFailure {
@@ -2446,16 +2481,29 @@ fn veth_collision_or(e: NetError) -> NetError {
     }
 }
 
+/// 要求 1 件の期限を、`deadline` までの残りに縮める。過ぎていれば 0（REPAIR-5）。
+#[cfg(any(target_os = "linux", test))]
+fn capped_timeout(limit: Duration, deadline: Option<Instant>, now: Instant) -> Duration {
+    deadline.map_or(limit, |d| limit.min(d.saturating_duration_since(now)))
+}
+
 /// Linux のカーネル実装。各要求に `timeout` を期限として渡す（REPAIR-5）。
 #[cfg(target_os = "linux")]
 struct LinuxAttachOps<'a> {
     route: &'a NetlinkRouteSocket,
     nft: &'a NetlinkNetfilterSocket,
     timeout: Duration,
+    /// 公開の照会と投入だけに効く期限（[`ContainerAttachSpec::with_publish_deadline`]）。
+    publish_deadline: Option<Instant>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxAttachOps<'_> {
+    /// 公開の照会・投入の要求 1 件の期限。
+    fn publish_timeout(&self) -> Duration {
+        capped_timeout(self.timeout, self.publish_deadline, Instant::now())
+    }
+
     /// netns 内の route ソケット（接続処理の途中だけ存在する）。
     fn ns_route(ns: &ContainerNetns) -> Result<&NetlinkRouteSocket, NetError> {
         ns.route_socket().ok_or_else(|| {
@@ -2625,12 +2673,12 @@ impl AttachOps for LinuxAttachOps<'_> {
     }
 
     fn host_ipv4_addrs(&self) -> Result<HostIpv4Addrs, NetError> {
-        let deadline = crate::sys::Deadline::after(self.timeout);
+        let deadline = crate::sys::Deadline::after(self.publish_timeout());
         host_addr::scan_host_ipv4_addrs(self.route, &deadline)
     }
 
     fn published_listeners(&self) -> Result<PublishedListeners, NetError> {
-        published_dnat_listeners(self.nft, self.timeout)
+        published_dnat_listeners(self.nft, self.publish_timeout())
     }
 
     fn publish_ports(
@@ -2639,7 +2687,7 @@ impl AttachOps for LinuxAttachOps<'_> {
         container: Ipv4Addr,
         ports: &[PortPublish],
     ) -> Result<Vec<RuleHandlePair>, NftApplyFailure> {
-        send_dnat_batch(self.nft, self.timeout, table, container, ports)
+        send_dnat_batch(self.nft, self.publish_timeout(), table, container, ports)
     }
 }
 
@@ -2725,6 +2773,7 @@ pub fn attach_container(
             route,
             nft,
             timeout,
+            publish_deadline: spec.publish_deadline,
         },
         spec,
         ipam,
@@ -2868,6 +2917,7 @@ pub fn attach_prepared_container(
             route,
             nft,
             timeout,
+            publish_deadline: spec.publish_deadline,
         },
         spec,
         prepared,
@@ -2894,6 +2944,7 @@ pub fn release_container_netns(
             route,
             nft,
             timeout,
+            publish_deadline: None,
         },
         prepared,
     )
@@ -5580,6 +5631,62 @@ mod attach_tests {
             let scans = fake.calls();
             assert_eq!(scans.iter().filter(|c| *c == "scan_host_addrs").count(), 1);
         }
+    }
+
+    /// NET-1・REPAIR-5・#5838: 公開の期限の残りが足りない接続は、照会も投入も始めずに `Timeout` で断り、作った資源を戻す。
+    /// 照会の後に足りなくなったときも、投入を始めないので結果不明にしない。公開の無い接続には効かない。
+    #[test]
+    fn net1_5838_publish_does_not_start_without_enough_time() {
+        let late = |ports| spec_with_ports("c1", ports).with_publish_deadline(Instant::now());
+        let (fake, mut pool, mut reg) = (Fake::default(), ipam(), PortRegistry::new());
+        let sp = late(vec![port(8080)]);
+        let e = attach_container_with(&fake, &sp, &mut pool, &mut reg).unwrap_err();
+        assert_eq!(
+            (e.step, e.code(), e.error.message()),
+            (
+                AttachStep::PublishPorts,
+                NetErrorCode::Timeout,
+                "not enough time left to publish ports"
+            )
+        );
+        assert!(e.rollback.leftover.is_empty());
+        assert_eq!(e.rollback.removed.len(), 2, "veth and netns are removed");
+        assert_eq!((pool.allocated_count(), reg.len()), (0, 0));
+        assert!(!fake.calls().iter().any(|c| c.starts_with("scan_")));
+
+        let peer = VethNames::derive(&eid("c1")).unwrap().peer().clone();
+        let (gateway, address) = (
+            sp.gateway,
+            IpPrefix::new(IpAddr::V4(Ipv4Addr::new(10, 89, 0, 2)), 24).unwrap(),
+        );
+        let IpAddr::V4(gateway) = gateway.addr() else {
+            panic!("gateway is IPv4")
+        };
+        let eth0 = IfName::new(CONTAINER_IFNAME).unwrap();
+        let f = configure_in_netns(&fake, &sp, &(), (&peer, &eth0), address, gateway);
+        let f = f.expect_err("not enough time");
+        assert_eq!((f.step, f.error.code()), (e.step, e.code()));
+        assert!(!f.ports_unknown);
+        assert!(!fake.calls().iter().any(|c| c.starts_with("publish")));
+
+        attach_container_with(&fake, &late(Vec::new()), &mut pool, &mut reg).unwrap();
+        let soon = Instant::now() + Duration::from_secs(600);
+        let sp = spec_with_ports("c3", vec![port(8080)]).with_publish_deadline(soon);
+        attach_container_with(&fake, &sp, &mut pool, &mut reg).unwrap();
+        assert!(fake.calls().iter().any(|c| c.starts_with("publish")));
+    }
+
+    /// NET-1・REPAIR-5・#5838: 公開の要求 1 件の期限は、公開の期限までの残りを超えない。
+    #[test]
+    fn net1_5838_publish_request_timeout_is_capped_by_the_deadline() {
+        let (limit, now) = (Duration::from_secs(5), Instant::now());
+        let after = |secs| Some(now + Duration::from_secs(secs));
+        assert_eq!(super::capped_timeout(limit, None, now), limit);
+        assert_eq!(super::capped_timeout(limit, after(9), now), limit);
+        let left = super::capped_timeout(limit, after(2), now);
+        assert_eq!(left, Duration::from_secs(2));
+        let past = now + Duration::from_secs(3);
+        assert_eq!(super::capped_timeout(limit, after(2), past), Duration::ZERO);
     }
 
     /// NET-1・SEC-1・#5838: attach 後の公開も、公開先がホストのアドレスでなければ投入せず、予約にも触れない。

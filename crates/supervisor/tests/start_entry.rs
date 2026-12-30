@@ -420,6 +420,8 @@ struct FakeDeps {
 
 /// `attach_network`・`detach_network` の模擬（NET-1・#3074）。
 struct FakeAttach {
+    /// 接続の方式を聞かれたか（start の入口が 1 回だけ聞く）。
+    asked: std::cell::Cell<bool>,
     /// 接続の結果。
     result: Result<NetnsJoinTarget, ErrorCode>,
     /// 接続の所要時間。
@@ -508,10 +510,11 @@ impl StartDeps for FakeDeps {
     }
 
     fn network_attach_mode(&self) -> NetworkAttachMode {
-        match self.attach {
-            Some(_) => NetworkAttachMode::Plugin,
-            None => NetworkAttachMode::None,
-        }
+        let Some(attach) = &self.attach else {
+            return NetworkAttachMode::None;
+        };
+        assert!(!attach.asked.replace(true), "the mode is asked only once");
+        NetworkAttachMode::Plugin
     }
 
     fn attach_network(
@@ -2679,6 +2682,7 @@ fn attaching_deps(
     let (mut d, l) = deps(calls, launcher);
     d.net_hooks = true;
     d.attach = Some(FakeAttach {
+        asked: Default::default(),
         result,
         delay: Duration::ZERO,
         detach_fails: None,
@@ -3001,6 +3005,12 @@ fn net1_core2_3074_pinned_netns_is_kept_on_success_and_detached_on_failure() {
         let (d, l) = attaching_deps(&env, &calls, launcher, Ok(target));
         let got = start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new());
         assert_eq!(l.launches(), 1, "{tag}");
+        // 不在を確かめる経路を通るのは、プロセスが残り得る組だけ。
+        assert_eq!(
+            l.confirms.load(Ordering::SeqCst),
+            usize::from(left),
+            "{tag}"
+        );
         let calls = calls_of(&calls);
         let state = env.record(&env.id).status().state();
         if fails {

@@ -180,7 +180,7 @@ pub trait StartDeps {
         Ok(())
     }
 
-    /// network plugin への接続の方式（NET-1・D12・#3074）。1 回の start の間は同じ値を返す。
+    /// network plugin への接続の方式（NET-1・D12・#3074）。start の入口で 1 回だけ呼び、その値で最後まで進む。
     /// `Plugin` を返す実装は [`Self::attach_network`] と [`Self::detach_network`] の両方を上書きする。
     /// 本番の deps はまだ `Plugin` を返さない（REPAIR-3）。
     fn network_attach_mode(&self) -> NetworkAttachMode {
@@ -189,7 +189,7 @@ pub trait StartDeps {
 
     /// 起動権の予約を握ったままネットワークへ接続し、参加する netns を返す（NET-1・D12）。[`Self::prepare_network`] の後に呼ぶ。
     ///
-    /// - `until`: plugin の結果を待つ期限（REPAIR-5）
+    /// - `until`: plugin の結果を待つ期限。呼び出し元は途中で打ち切らないので、実装が守る（REPAIR-5）
     /// - 失敗でも接続が残り得る。呼び出し元は成否によらず、予約を手放す前に [`Self::detach_network`] を呼ぶ
     fn attach_network(
         &mut self,
@@ -757,23 +757,26 @@ fn network_left_line(code: ErrorCode) -> String {
     )
 }
 
+/// 切り離しを試していないことを知らせる 1 行。切り離しが断られた [`network_left_line`] とは対処が違うので分ける（REPAIR-4・D12）。
+const NETWORK_DETACH_SKIPPED_LINE: &str = concat!(
+    r#"{"component":"supervisor","event":"network_detach_skipped","detail":"the network was not detached because the container may still be running; check its state, or see docs/setup/network-reclaim-recovery.md"}"#,
+    "\n"
+);
+
 /// `safe`（プロセスも並行する start も居ないと確かめた）なら接続を外す。外せず残り得るなら 1 行残して `false`。
 /// 接続を持たない構成では何もせず `true`。
-fn detach_logged(deps: &mut dyn StartDeps, safe: bool) -> bool {
-    match deps.network_attach_mode() {
+fn detach_logged(deps: &mut dyn StartDeps, mode: NetworkAttachMode, safe: bool) -> bool {
+    match mode {
         NetworkAttachMode::None => return true,
         NetworkAttachMode::Plugin => {}
     }
-    let left = if safe {
-        deps.detach_network().map_err(|e| e.code())
-    } else {
-        Err(ErrorCode::FailedPrecondition)
-    };
-    let Err(code) = left else {
-        return true;
-    };
-    tell_network_left(code);
-    false
+    if !safe {
+        let _ = crate::stderr_sink::stderr().emit(NETWORK_DETACH_SKIPPED_LINE.into());
+        return false;
+    }
+    deps.detach_network()
+        .inspect_err(|e| tell_network_left(e.code()))
+        .is_ok()
 }
 
 /// 接続が残り得ることを 1 行出す（単一スレッドの区間では呼ばない）。
@@ -784,6 +787,19 @@ fn tell_network_left(code: ErrorCode) {
 
 /// 切り離し 1 回が最悪かける約 31 秒（往復 10 秒・終了の待ち 9.5 秒・監査の 11.45 秒）に余裕を足した上限（REPAIR-5・D15）。
 const NETWORK_DETACH_LIMIT: Duration = Duration::from_secs(35);
+
+/// 切り離しを含み得る後始末の枠。切り離しを除いた上限 `rest` に、接続を持つ構成なら [`NETWORK_DETACH_LIMIT`] を足す（REPAIR-5）。
+fn with_detach_limit(rest: Duration, mode: NetworkAttachMode) -> Duration {
+    match mode {
+        NetworkAttachMode::None => rest,
+        NetworkAttachMode::Plugin => rest.saturating_add(NETWORK_DETACH_LIMIT),
+    }
+}
+
+/// launch の前の巻き戻し（切り離し・生成ファイルの削除・予約の解放・cgroup の削除）の枠（REPAIR-5・D15）。
+fn discard_claim_limit(timeouts: &StartTimeouts, mode: NetworkAttachMode) -> Duration {
+    with_detach_limit(crate::start_contract::result_deadline(timeouts), mode)
+}
 
 /// [`run_within`] に、確かめられなかったときの知らせを足す。`mode` が接続を持つ構成なら、切り離しが済んだか分からないので
 /// 残り得ることを 1 行出す。済んでいて `f` の後半で止まったときも出る。
@@ -907,8 +923,10 @@ fn has_launch_budget(deadline: Option<Instant>, timeouts: &StartTimeouts) -> boo
         .is_some_and(|end| end <= limit)
 }
 
-/// ネットワークへの接続を待つ期限。後に残る launch の見込み（[`has_launch_budget`] と同じ内訳）を先に取り分ける（REPAIR-5・D15）。
-/// 期限を決められなければ「今」を返す（接続を始めずに `TIMEOUT` になる）。
+/// [`StartDeps::attach_network`] へ渡す期限。後に残る launch の見込み（[`has_launch_budget`] と同じ内訳）を先に取り分ける（REPAIR-5・D15）。
+///
+/// 期限を守るのは deps の実装で、start は接続を途中で打ち切らない。守らずに遅れて戻った接続は、launch せずに外す。
+/// 期限を決められなければ「今」を返す（守る実装なら、接続を始めずに `TIMEOUT` を返す）。
 fn attach_deadline(deadline: Option<Instant>, timeouts: &StartTimeouts) -> Instant {
     let reserved = launch_step_budget(timeouts)
         .saturating_add(SETTLE_LIMIT)
@@ -1023,8 +1041,8 @@ fn start_reporting(
 ) -> Result<Running, NonZeroU8> {
     let started = Instant::now();
     let attach_mode = deps.network_attach_mode();
-    let attach_until = attach_deadline(deadline, timeouts);
-    let worker = match StartWorker::spawn(deps, store, recorder, req, *timeouts, attach_until) {
+    let attach = (attach_mode, attach_deadline(deadline, timeouts));
+    let worker = match StartWorker::spawn(deps, store, recorder, req, *timeouts, attach) {
         Ok(w) => w,
         Err(e) => {
             let err = op_err(e);
@@ -1058,6 +1076,7 @@ fn start_reporting(
                     store,
                     req.id(),
                     timeouts,
+                    attach_mode,
                     &error,
                 ))
             }
@@ -1071,6 +1090,7 @@ fn start_reporting(
                     store,
                     req.id(),
                     timeouts,
+                    attach_mode,
                     out,
                 ) {
                     Ok(r) => r,
@@ -1098,7 +1118,7 @@ fn start_reporting(
             Attempt::Failed { error, cleanup } => {
                 report(out, &StartReport::failed(&error));
                 deps.flush_deferred_logs();
-                if cleanup_after_report(deps, store, req.id(), timeouts, cleanup) {
+                if cleanup_after_report(deps, store, req.id(), timeouts, attach_mode, cleanup) {
                     Err(error.exit_code())
                 } else {
                     Err(exit_code_for(ErrorCode::Internal))
@@ -1119,7 +1139,7 @@ fn start_reporting(
     match worker.wait_or_abandon(late_until) {
         Some((deps, outcome)) => {
             // 報告は TIMEOUT のまま、後始末を確かめられなければ終了コードだけ INTERNAL にする（#3557）。
-            if abandoned_cleanup(deps, store, req.id(), timeouts, outcome) {
+            if abandoned_cleanup(deps, store, req.id(), timeouts, attach_mode, outcome) {
                 return Err(exit_code_for(ErrorCode::Timeout));
             }
         }
@@ -1146,6 +1166,7 @@ fn attach_seccomp_before_report(
     store: &Arc<dyn StateStore>,
     id: &ContainerId,
     timeouts: &StartTimeouts,
+    attach_mode: NetworkAttachMode,
     out: &mut dyn Write,
 ) -> Result<(Running, Box<dyn StartDeps + Send>), NonZeroU8> {
     let Some(hub) = running.seccomp.clone() else {
@@ -1169,7 +1190,15 @@ fn attach_seccomp_before_report(
     report(out, &StartReport::failed(&error));
     // 失敗の早期 return でも積んだログを捨てない。
     deps.flush_deferred_logs();
-    Err(reclaim_launched(running, deps, store, id, timeouts, &error))
+    Err(reclaim_launched(
+        running,
+        deps,
+        store,
+        id,
+        timeouts,
+        attach_mode,
+        &error,
+    ))
 }
 
 /// launch の後に失敗した start のプロセスを回収して `Stopped` を記録し、終了コードを返す（報告の後に呼ぶ）。
@@ -1183,6 +1212,7 @@ fn reclaim_launched(
     store: &Arc<dyn StateStore>,
     id: &ContainerId,
     timeouts: &StartTimeouts,
+    attach_mode: NetworkAttachMode,
     error: &OciRuntimeError,
 ) -> NonZeroU8 {
     let Running {
@@ -1199,13 +1229,13 @@ fn reclaim_launched(
         placement.as_ref(),
     );
     let safe = disposed.0 && kill_ok;
-    let detached = match deps.network_attach_mode() {
+    let detached = match attach_mode {
         NetworkAttachMode::None => Ok(true),
-        mode @ NetworkAttachMode::Plugin => run_or_tell_left(
+        NetworkAttachMode::Plugin => run_or_tell_left(
             "supervisor-net-detach",
             NETWORK_DETACH_LIMIT,
-            mode,
-            move || detach_logged(deps.as_mut(), safe),
+            attach_mode,
+            move || detach_logged(deps.as_mut(), attach_mode, safe),
         ),
     };
     let Ok(detached) = detached else {
@@ -1388,7 +1418,7 @@ impl StartWorker {
         recorder: &Arc<OpRecorder>,
         req: &StartRequest,
         timeouts: StartTimeouts,
-        attach_until: Instant,
+        attach: (NetworkAttachMode, Instant),
     ) -> Result<Self, TraitError> {
         let shared = Arc::new((Mutex::new(WorkerSlot::Pending), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
@@ -1399,19 +1429,13 @@ impl StartWorker {
             .name(START_WORKER_NAME.into())
             .spawn(move || {
                 let mut deps = deps;
-                let outcome = prepare_start(
-                    deps.as_mut(),
-                    &store,
-                    &recorder,
-                    &req,
-                    &timeouts,
-                    attach_until,
-                );
+                let outcome =
+                    prepare_start(deps.as_mut(), &store, &recorder, &req, &timeouts, attach);
                 let (lock, cvar) = &*worker_shared;
                 let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 if matches!(*slot, WorkerSlot::Abandoned) {
                     drop(slot);
-                    abandoned_cleanup(deps, &store, req.id(), &timeouts, outcome);
+                    abandoned_cleanup(deps, &store, req.id(), &timeouts, attach.0, outcome);
                     return;
                 }
                 *slot = WorkerSlot::Done(deps, outcome);
@@ -1503,6 +1527,7 @@ fn abandoned_cleanup(
     store: &Arc<dyn StateStore>,
     id: &ContainerId,
     timeouts: &StartTimeouts,
+    attach_mode: NetworkAttachMode,
     outcome: PrepareOutcome,
 ) -> bool {
     deps.flush_deferred_logs();
@@ -1510,7 +1535,7 @@ fn abandoned_cleanup(
         PrepareOutcome::Ready(prepared) => discard_prepared(prepared),
         PrepareOutcome::Failed { cleanup, .. } => cleanup,
     };
-    cleanup_after_report(deps, store, id, timeouts, cleanup)
+    cleanup_after_report(deps, store, id, timeouts, attach_mode, cleanup)
 }
 
 /// `f`（状態ストア・cgroup への I/O を含む後始末の全体）を作業スレッドで実行し、`limit` まで結果を待つ。
@@ -1597,9 +1622,9 @@ fn cleanup_after_report(
     store: &Arc<dyn StateStore>,
     id: &ContainerId,
     timeouts: &StartTimeouts,
+    attach_mode: NetworkAttachMode,
     cleanup: Cleanup,
 ) -> bool {
-    let attach_mode = deps.network_attach_mode();
     match cleanup {
         Cleanup::Nothing => true,
         // 状態ルートにある hook の作業ディレクトリも消すため、これも期限つきで待つ。
@@ -1614,11 +1639,11 @@ fn cleanup_after_report(
             let store = Arc::clone(store);
             let confirmed = run_or_tell_left(
                 "supervisor-claim-release",
-                crate::start_contract::result_deadline(timeouts),
+                discard_claim_limit(timeouts, attach_mode),
                 attach_mode,
                 move || {
                     // 接続も同じ理由で、予約を握っている間に外す（SEC-1・D12）。
-                    let detached = detach_logged(deps.as_mut(), true);
+                    let detached = detach_logged(deps.as_mut(), attach_mode, true);
                     // 生成物は所有ロック（予約）を握っている間に消す。手放した後だと、並行する start が作り直した
                     // 生成物を消し得る（CORE-2・SEC-1）。失敗はログへ残す。
                     if let Err(e) = deps.release_network() {
@@ -1641,19 +1666,15 @@ fn cleanup_after_report(
         }
         Cleanup::AfterFailure(launcher, pending, late, shared, attachment) => {
             let (store, id, timeouts_owned) = (Arc::clone(store), id.clone(), *timeouts);
-            let detach_limit = match attach_mode {
-                NetworkAttachMode::None => Duration::ZERO,
-                NetworkAttachMode::Plugin => NETWORK_DETACH_LIMIT,
-            };
             let confirmed = run_or_tell_left(
                 "supervisor-cleanup",
-                after_failure_limit(timeouts).saturating_add(detach_limit),
+                with_detach_limit(after_failure_limit(timeouts), attach_mode),
                 attach_mode,
                 move || {
                     let lost = matches!(attachment, FailedAttachment::Lost);
                     let mut detached = true;
                     if let FailedAttachment::Held(claim) = attachment {
-                        detached = detach_logged(deps.as_mut(), true);
+                        detached = detach_logged(deps.as_mut(), attach_mode, true);
                         // 遅れて確定した記録があると失敗する。その記録と予約は直後の確認が直す。
                         if let Err(e) = claim.release(store.as_ref()) {
                             log_event("start_claim_release_failed", Some(e.code()));
@@ -1669,9 +1690,15 @@ fn cleanup_after_report(
                     );
                     if lost {
                         (detached, settled) = if settled {
-                            reclaim_and_detach(deps.as_mut(), store.as_ref(), &launcher, &id)
+                            reclaim_and_detach(
+                                deps.as_mut(),
+                                attach_mode,
+                                store.as_ref(),
+                                &launcher,
+                                &id,
+                            )
                         } else {
-                            (detach_logged(deps.as_mut(), false), false)
+                            (detach_logged(deps.as_mut(), attach_mode, false), false)
                         };
                     }
                     let kill = |p: &CgroupPlacement| {
@@ -1704,13 +1731,14 @@ fn cleanup_after_report(
 /// 戻り値は（接続を外せたか, 予約を戻せたか）。後者が `false` なら予約が残り得るので、cgroup を消さない（CORE-2）。
 fn reclaim_and_detach(
     deps: &mut dyn StartDeps,
+    attach_mode: NetworkAttachMode,
     store: &dyn StateStore,
     launcher: &Arc<dyn ProcessLauncher>,
     id: &ContainerId,
 ) -> (bool, bool) {
     let req = StartRequest::new(id.clone());
     let claim = claim_start_awaiting_netns(store, launcher.as_ref(), &req);
-    let detached = detach_logged(deps, claim.is_ok());
+    let detached = detach_logged(deps, attach_mode, claim.is_ok());
     let released = claim.and_then(|c| c.release(store));
     if let Err(e) = &released {
         log_event("start_claim_release_failed", Some(e.code()));
@@ -1727,7 +1755,7 @@ fn prepare_start(
     recorder: &Arc<OpRecorder>,
     req: &StartRequest,
     timeouts: &StartTimeouts,
-    attach_until: Instant,
+    (attach_mode, attach_until): (NetworkAttachMode, Instant),
 ) -> PrepareOutcome {
     deps.use_recorder(recorder);
     let fail = |e: TraitError, cleanup: Cleanup| PrepareOutcome::Failed {
@@ -1812,7 +1840,7 @@ fn prepare_start(
     let launcher: Arc<dyn ProcessLauncher> = capturing.clone();
     // 起動権の予約（状態の読み取り・bundle の検証・所有ロック・予約の更新）。ファイル I/O を含むため、入口が期限で
     // 待ち切れる作業スレッドで行う。ここまでで launcher は呼ばない（REPAIR-5・CORE-2）。
-    let claimed = match deps.network_attach_mode() {
+    let claimed = match attach_mode {
         NetworkAttachMode::None => {
             claim_start(store, launcher.as_ref(), req).map(|c| Claim::Plain(Box::new(c)))
         }
@@ -6037,6 +6065,7 @@ mod linux {
                 &store,
                 &id,
                 &StartTimeouts::default(),
+                NetworkAttachMode::None,
                 outcome,
             );
             assert!(buffer.take().is_empty());
@@ -7486,16 +7515,14 @@ mod tests {
         assert!(attach_deadline(Some(now), &limits) <= Instant::now());
     }
 
-    /// NET-1・REPAIR-5・D15: 切り離しの上限は、往復 10 秒・終了の待ち 9.5 秒・監査の待ちの合計を下回らず、予約を戻す後始末の
-    /// 枠（既定で 56.9 秒）に収まる。戻らない切り離しは上限で打ち切り、時間切れとして返す。
+    /// NET-1・REPAIR-5・D15: 切り離しの上限は、往復 10 秒・終了の待ち 9.5 秒・監査の待ちの合計を下回らない。
+    /// 戻らない切り離しは上限で打ち切り、時間切れとして返す。
     #[test]
     fn net1_repair5_3074_detach_limit_covers_the_worst_case_and_is_enforced() {
         let worst =
             Duration::from_millis(19_500) + fandhe_container_core::audit_log::RECORD_WAIT_LIMIT;
         assert_eq!(worst, Duration::from_millis(30_950));
         assert!(NETWORK_DETACH_LIMIT > worst);
-        let frame = crate::start_contract::result_deadline(&StartTimeouts::default());
-        assert!(NETWORK_DETACH_LIMIT < frame);
 
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let (limit, mode) = (Duration::from_millis(50), NetworkAttachMode::Plugin);
@@ -7506,11 +7533,32 @@ mod tests {
         drop(release);
     }
 
+    /// NET-1・REPAIR-5・D15: launch の前の巻き戻しの枠は、起動の上限が短くても、切り離しの上限と残りの後始末の両方を収める。
+    /// 接続を持たない構成の枠は変えない。
+    #[test]
+    fn net1_repair5_3074_discard_frame_holds_a_detach_with_short_timeouts() {
+        let ms = Duration::from_millis;
+        let short = StartTimeouts::new(ms(100), ms(1000), ms(500)).unwrap();
+        for limits in [short, StartTimeouts::default()] {
+            let rest = crate::start_contract::result_deadline(&limits);
+            let frame = |mode| discard_claim_limit(&limits, mode);
+            assert_eq!(frame(NetworkAttachMode::None), rest);
+            assert_eq!(
+                frame(NetworkAttachMode::Plugin),
+                rest + NETWORK_DETACH_LIMIT
+            );
+        }
+        // 短い上限では、切り離しの上限だけで元の枠を超える。
+        assert!(crate::start_contract::result_deadline(&short) < NETWORK_DETACH_LIMIT);
+    }
+
     /// 起動の後の失敗と、接続（NET-1・D12）の巻き戻しの順。
     #[cfg(target_os = "linux")]
     mod attached_rollback {
         use super::*;
         use fandhe_container_core::oci_runtime::{LaunchNetworkMode, LaunchSpec, ProcessExit};
+
+        const PLUGIN: NetworkAttachMode = NetworkAttachMode::Plugin;
 
         /// 呼ばれた順と、切り離しの時点の状態の記録。
         type Log = Arc<Mutex<Vec<String>>>;
@@ -7558,9 +7606,6 @@ mod tests {
             }
             fn build_launcher(&mut self) -> Result<Arc<dyn ProcessLauncher>, TraitError> {
                 unreachable!()
-            }
-            fn network_attach_mode(&self) -> NetworkAttachMode {
-                NetworkAttachMode::Plugin
             }
             fn detach_network(&mut self) -> Result<(), TraitError> {
                 push(&self.log, format!("detach {}", state_of(&*self.store)));
@@ -7675,7 +7720,7 @@ mod tests {
                 let cleanup =
                     Cleanup::AfterFailure(self.launcher.clone(), Vec::new(), late, None, left);
                 let limits = StartTimeouts::default();
-                cleanup_after_report(deps, &self.store, &self.id, &limits, cleanup)
+                cleanup_after_report(deps, &self.store, &self.id, &limits, PLUGIN, cleanup)
             }
 
             /// `confirm`（回数は回復の内訳で変わる）を除いた記録と、最後の状態。
@@ -7752,6 +7797,7 @@ mod tests {
                 &case.store,
                 &case.id,
                 &limits,
+                PLUGIN,
                 cleanup
             ));
             assert_eq!(case.result(), (detach(), HELD.into()));
@@ -7783,10 +7829,45 @@ mod tests {
             let update = UpdateStateRequest::new(status, StateRevision::from_raw(1));
             case.store.update(&update).expect("running");
             let mut deps = case.deps(false);
-            let reclaimed =
-                reclaim_and_detach(deps.as_mut(), &*case.store, &case.launcher, &case.id);
+            let reclaimed = reclaim_and_detach(
+                deps.as_mut(),
+                PLUGIN,
+                &*case.store,
+                &case.launcher,
+                &case.id,
+            );
             assert_eq!(reclaimed, (false, false));
             assert_eq!(case.result(), (vec![], "Running/Some(43)".into()));
+        }
+
+        /// NET-1・REPAIR-4: 切り離しを試さなかった 3 つの場合（プロセスの不在を確かめられない・起動権を取り直せない・起動した
+        /// プロセスを回収できない）は、切り離しが断られたときの行ではなく、見送りの行だけを 1 行ずつ出す。
+        /// stderr の行を照合するため、この試験だけを子プロセスで再実行する。
+        #[test]
+        fn net1_repair4_3074_skipped_detach_is_told_apart_from_a_refused_one() {
+            const NAME: &str = "net1_repair4_3074_skipped_detach_is_told_apart_from_a_refused_one";
+            const ROLE: &str = "FANDHE_TEST_3074_DETACH_SKIPPED";
+            if std::env::var_os(ROLE).is_some() {
+                net1_sec1_3074_attachment_is_kept_when_a_process_may_run();
+                let case = Case::new(true);
+                reclaim(&case, false, case.deps(false));
+                let flushed = crate::stderr_sink::flush_stderr(Duration::from_secs(5));
+                assert!(flushed.is_delivered(), "{flushed:?}");
+                return;
+            }
+            let path = module_path!().split_once("::").unwrap().1;
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", &format!("{path}::{NAME}"), "--no-capture"])
+                .env(ROLE, "1");
+            let out = crate::reap::output_within(&mut cmd, Duration::from_secs(60)).unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let ran = String::from_utf8_lossy(&out.stdout).contains("1 passed");
+            assert!(out.status.success() && ran, "{stderr}");
+            let lines: Vec<_> = stderr
+                .lines()
+                .filter(|l| l.contains("_detach_") || l.contains("_attachment_"))
+                .collect();
+            assert_eq!(lines, [NETWORK_DETACH_SKIPPED_LINE.trim_end(); 3]);
         }
 
         /// 回収の結果を選べるプロセス（pid 43）。
@@ -7828,7 +7909,15 @@ mod tests {
             };
             let error = op_err(TraitError::new(ErrorCode::Timeout, "failed after launch"));
             let limits = StartTimeouts::default();
-            reclaim_launched(running, deps, &case.store, &case.id, &limits, &error)
+            reclaim_launched(
+                running,
+                deps,
+                &case.store,
+                &case.id,
+                &limits,
+                PLUGIN,
+                &error,
+            )
         }
 
         /// NET-1・SEC-1・REPAIR-5: 切り離しの結果を得られなければ、まだ動いていて作り直した同じ ID の接続を外し得るので、
@@ -7854,6 +7943,7 @@ mod tests {
                 &case.store,
                 &case.id,
                 &limits,
+                PLUGIN,
                 cleanup
             ));
             assert_eq!(case.result().0, ["detach Running/None"]);
@@ -8045,6 +8135,7 @@ mod tests {
                     &store,
                     &id,
                     &limits,
+                    NetworkAttachMode::None,
                     &mut out,
                 );
                 assert_eq!(got.err().map(NonZeroU8::get), Some(1));
@@ -8081,6 +8172,7 @@ mod tests {
                     &store,
                     &id,
                     &limits,
+                    NetworkAttachMode::None,
                     cleanup
                 ));
                 assert_eq!(calls.load(Ordering::SeqCst), 2);

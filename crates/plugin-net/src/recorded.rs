@@ -670,7 +670,7 @@ mod tests {
         }
     }
 
-    /// NET-1・REPAIR-4・#5834: 頼み直した切り離しは、請求書の置き場を同期できるまで、成功とも `NotFound` とも答えない。
+    /// NET-1・REPAIR-4・#5834: 頼み直した切り離しは、消した記録の置き場を同期できるまで、成功とも `NotFound` とも答えない。
     /// 「済んだ」と読めない失敗は、同期せずにそのまま返す。
     #[test]
     fn net1_5834_detach_is_not_done_until_the_reclaim_is_synced() {

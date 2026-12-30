@@ -1134,7 +1134,8 @@ fn net1_6068_rpc_detach_does_not_succeed_before_removals_are_synced() {
 }
 
 /// NET-1・REPAIR-4・#6068（実機前提）: 途中で落ちた作成の請求書を消した同期に失敗したら、同期が通るまで作成は成功と、削除は
-/// `NotFound` と答えない。接続と切り離しは今までどおり断る。通れば、作成の頼み直しで収束する。
+/// `NotFound` と答えない。接続と切り離しは今までどおり断る。通れば、
+/// 作成は成功、削除は `NotFound` で収束する。
 #[test]
 #[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #6068"]
 fn net1_6068_rpc_create_waits_for_its_claim_removal_to_be_synced() {
@@ -1147,7 +1148,14 @@ fn net1_6068_rpc_create_waits_for_its_claim_removal_to_be_synced() {
         traits::ErrorCode::FailedPrecondition,
         "network is not realized".to_owned(),
     ));
-    for op in [Rpc::create as fn(&Rpc) -> Outcome, Rpc::delete] {
+    let absent: Outcome = Err((
+        traits::ErrorCode::NotFound,
+        "network does not exist".to_owned(),
+    ));
+    for (op, settled) in [
+        (Rpc::create as fn(&Rpc) -> Outcome, Ok(())),
+        (Rpc::delete, absent),
+    ] {
         let _fault = SyncFault;
         with_guard(&root, |guard| {
             let intent = RealizedIntent::new(
@@ -1175,7 +1183,10 @@ fn net1_6068_rpc_create_waits_for_its_claim_removal_to_be_synced() {
             assert_eq!(bridges(), Vec::<String>::new());
         }
         fail_syncs_of_for_test(&[]);
-        assert_eq!(rpc.create(), Ok(()));
+        assert_eq!(op(&rpc), settled);
+        if settled.is_err() {
+            assert_eq!(rpc.create(), Ok(()));
+        }
         assert_eq!(rpc.delete(), Ok(()));
     }
 }

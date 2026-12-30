@@ -8,7 +8,8 @@
 //! - 前提: root と util-linux の `unshare --net`、iproute2 の `ip`。`harness = false` の独自 `main` で、`-- --ignored`
 //!   を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離で、CI
 //!   通過のための弱体化ではない。AppArmor が非特権 user namespace を制限する環境では `unshare -rn`
-//!   が使えず既定のテスト集合に置けない。`AGENTS.md`「実機前提テスト」節）。非 Linux は対象外。待ちは
+//!   が使えず既定のテスト集合に置けない。`AGENTS.md`「実機前提テスト」節）。CI は AppArmor を緩和した後に
+//!   `unshare -r` で包んで実行する。非 Linux は対象外。待ちは
 //!   `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、前提を満たさなければ skip せず失敗する
 //! - ランチャ（root）が `unshare --net -- <自身> --child` で新しい netns の子を起動して終了を待つ。子は次を確認する:
 //!   - (0) 新しい netns であること（`lo` とフォールバックトンネルのみ）
@@ -420,7 +421,9 @@ mod linux {
         {
             fail("create_network bridge does not match the created index or token");
         }
-        delete_network(&route, &nft, &en, Vec::new(), &mut ipam, &mut ports, t)
+        // IPAM はネットワークごとに作る（別のネットワークのものは `delete_network` が断る）。
+        let mut en_ipam = StaticIpam::for_network(&en).unwrap_or_else(|e| fail(&e.to_string()));
+        delete_network(&route, &nft, &en, Vec::new(), &mut en_ipam, &mut ports, t)
             .unwrap_or_else(|e| fail(&format!("delete_network ec: {e}")));
         if echo_supported {
             println!(

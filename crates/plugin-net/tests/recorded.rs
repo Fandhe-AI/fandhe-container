@@ -24,7 +24,7 @@ use fandhe_container_net::network::{
 };
 use fandhe_container_net::network_store::{
     HostGeneration, MemberId, MemberIntent, MemberRecord, NetnsIdentity, NetworkDefinition,
-    NetworkLockGuard, NetworkStore, RealizedIntent, RealizedOp, RealizedRecord,
+    NetworkLockGuard, NetworkStore, RealizedIntent, RealizedOp, RealizedRecord, SyncFault,
     fail_syncs_of_for_test,
 };
 use fandhe_container_plugin_net::recorded::{RecordedNetwork, netns_dir};
@@ -971,15 +971,6 @@ fn unfinished(pins: &Path) -> MemberIntent {
     .and_then(|i| i.with_netns_dir(pins))
     .and_then(|i| i.with_netns_dir_id((dir.dev(), dir.ino())))
     .expect("intent")
-}
-
-/// 故障の口を、試験が途中で落ちても元へ戻す。
-struct SyncFault;
-
-impl Drop for SyncFault {
-    fn drop(&mut self) {
-        fail_syncs_of_for_test(&[]);
-    }
 }
 
 /// NET-1・REPAIR-4・#6068: 確定記録・意図記録・請求書のどれでも、消した後の同期に失敗したら、同期が通るまで切り離しは

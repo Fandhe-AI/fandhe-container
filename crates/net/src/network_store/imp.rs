@@ -148,6 +148,19 @@ pub fn fail_syncs_of_for_test(dirs: &'static [&'static str]) {
     UNSYNCABLE.set(dirs);
 }
 
+/// 試験専用: `fail_syncs_of_for_test` の故障を、試験が途中で落ちても `Drop` で元へ戻す（NET-1・REPAIR-4・#6068）。
+/// 故障はスレッドごとなので、起こしたスレッドで持つ。
+#[cfg(feature = "attach-fault-test-support")]
+#[must_use = "the fault is cleared when this value is dropped"]
+pub struct SyncFault;
+
+#[cfg(feature = "attach-fault-test-support")]
+impl Drop for SyncFault {
+    fn drop(&mut self) {
+        fail_syncs_of_for_test(&[]);
+    }
+}
+
 /// 検査済みのディレクトリ fd。子要素はこの fd 起点で開く。
 #[derive(Debug)]
 struct Dir {
@@ -1054,6 +1067,23 @@ mod tests {
         assert_eq!(store.get(&nn("a")).unwrap(), def);
         store.remove(&nn("a")).unwrap();
         assert_eq!(code(store.get(&nn("a"))), NetErrorCode::NotFound);
+    }
+
+    /// NET-1・REPAIR-4・#6068: 起こした同期の故障は、途中で落ちても `SyncFault` が解き、同じスレッドの後の同期は通る。
+    #[test]
+    fn net1_6098_sync_fault_is_cleared_when_the_test_panics() {
+        let t = Tmp::new("syncfault");
+        let _s = NetworkStore::open(&t.0).unwrap();
+        let nets = open_dir_checked(&t.nets()).unwrap();
+        let panicked = std::panic::catch_unwind(|| {
+            let _fault = SyncFault;
+            fail_syncs_of_for_test(&["@networks"]);
+            let e = nets.sync().unwrap_err();
+            std::panic::panic_any(e.message().to_owned());
+        });
+        let message = panicked.unwrap_err().downcast::<String>().unwrap();
+        assert_eq!(*message, "injected sync failure");
+        nets.sync().unwrap();
     }
 
     /// NET-6: 初期化の同期は成功時に Ok、fsync できない fd（/dev/null）では Err を返す。

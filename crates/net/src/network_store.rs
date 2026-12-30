@@ -227,12 +227,12 @@ pub fn check_socket_meta(
 mod imp;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use imp::fail_next_syncs;
-#[cfg(all(feature = "attach-fault-test-support", target_os = "linux"))]
-pub use imp::fail_syncs_of_for_test;
 #[cfg(target_os = "linux")]
 pub use imp::{GlobalLockGuard, NetworkLockGuard, NetworkStore};
 #[cfg(target_os = "linux")]
 pub(crate) use imp::{NetworkDir, PeerCredFn, peer_cred_errno_word};
+#[cfg(all(feature = "attach-fault-test-support", target_os = "linux"))]
+pub use imp::{SyncFault, fail_syncs_of_for_test};
 
 #[cfg(not(target_os = "linux"))]
 mod stub;

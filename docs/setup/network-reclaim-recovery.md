@@ -156,7 +156,7 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・別名を確かめて�
 | 名前を変えられた bridge が、別名の一致する link が 2 本以上で決められない、または ifindex が `realized` の記録と違う | 所有を証明できないため触れない。余分な別名を外せば、次の操作が片付ける |
 | 巻き戻しの取り残し（`RollbackIncomplete`） | 次の照合が再試行する。繰り返すときは原因（権限・カーネルのエラー）を確認する |
 | 再起動の前の `realized.intent` があり、同名の bridge・テーブルか、別名がトークンと一致する link がある、または照会に失敗する（`GenerationMismatch`） | 今の boot のほかの利用者の資源かもしれないため触れない。照会の失敗なら原因を除き、資源があれば手順 A の 2・3 で確かめて片付けると、次の `Create` か `Delete` が進む。記録は手で消さない |
-| 再起動の前の `realized.intent` が `realized` か定義と食い違う、または `pending-reclaim` を読めない（`GenerationMismatch`） | 記録を信用できないため触れない。食い違いは手順 A で手動回収する。`pending-reclaim` を読めないときは、作成のほかの操作が `DATA_LOSS` で断る。先に下の「請求書の回収が断ったとき」で請求書を片付けてから頼み直す |
+| 再起動の前の `realized.intent` が `realized` か定義と食い違う、または `pending-reclaim` を読めない（`GenerationMismatch`） | 記録を信用できないため触れない。食い違いは手順 A で手動回収する。`pending-reclaim` を読めないときは、作成のほかの操作が読み取りの失敗を返す。`INTERNAL`（`DATA_LOSS: ...`）なら、先に下の「請求書の回収が断ったとき」で請求書を片付けてから頼み直す。`PERMISSION_DENIED`（`... mode must be ...`）か `FAILED_PRECONDITION`（`failed to open ...`・`... not a regular file`）なら、置き場とファイルの権限・種類を直してから頼み直す |
 | boot ID が同じで network namespace だけが違う（`GenerationMismatch`） | 資源が別の namespace で生きうるため触れない。作ったときの namespace で頼み直す。その namespace がもう無ければ手順 A |
 | 旧形式（gateway の無い）の `realized.intent` | 復号が `DataLoss` で失敗する。下の手順で手動回収する |
 | attach の請求書（`pending-reclaim/attach/<endpoint>`）が残る `members-intent`（`AttachClaim`） | 接続の失敗の取り残しか、quarantine の追跡中。同じコンテナの detach が、請求書、意図記録の順に片付ける。断られたら下の「請求書の回収が断ったとき」 |

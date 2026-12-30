@@ -406,7 +406,9 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   - 照会に失敗した、期限が切れた
   - boot ID が同じで network namespace だけが違う（資源が別の namespace で生きうる）
   - 削除の意図記録が `realized` と、または作成の意図記録が定義と食い違う
-- 請求書を読めないときも何も消さない。作成は同じ応答、接続・切り離し・削除は `INTERNAL`（`DATA_LOSS: ...`）
+- 請求書を読めないときも何も消さない。作成は `FAILED_PRECONDITION`（`realized` があれば `ALREADY_EXISTS`）。接続・切り離し・削除は
+  読み取りの失敗をそのまま返す。中身が壊れていれば `INTERNAL`（`DATA_LOSS: ...`）、権限が違えば `PERMISSION_DENIED`、
+  symlink や種類違いで開けなければ `FAILED_PRECONDITION`
 - 片付けの途中の同期に失敗したら `INTERNAL`。直ってから頼み直すと片付く（#6068 と同じ決まり）
 - 前提: 状態ルートを、別のホスト・仮想マシン・systemd-nspawn のコンテナなど、boot ID の違う環境と共有しない。共有は対象外である。
   boot ID の違いを再起動とみなすので、共有すると、向こうで生きているネットワークの意図記録や請求書を、こちらから見えないだけで

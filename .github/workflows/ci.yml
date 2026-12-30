@@ -2361,9 +2361,10 @@ jobs:
       # `unshare -r -m -n` で包み、上で緩和した sysctl を使い回す。sudo・新しい check-run・permissions は増やさない。
       # 同じネットワーク名を使うので 1 件ずつ別の namespace で回す。同じファイルに root 前提の `#[ignore]` 試験があり
       # `--libtest-ignored` は全件を期待するため、試験名と結果行を直接照合する。`/run` の伝播は実機の記録として出す。
+      # 期限の層: 試験ごとの補助 120 秒 × 8 件 = 960 秒 + ビルド < ステップ 20 分。試験を足したら見直す（REPAIR-5）。
       - name: plugin-net の接続と消した記録の同期の実行（実機前提テスト・--ignored。NET-1・#5832・#6068・#6093）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           uname -r

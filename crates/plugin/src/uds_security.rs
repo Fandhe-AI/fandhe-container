@@ -66,7 +66,7 @@ impl OneShotSweep {
     ///
     /// 初期化時の掃除は best-effort で、失敗しても初期化は続ける。その失敗を無通知にしないため、
     /// 初期化経路が stderr へ出すか、呼び出し元へ渡す（[`RuntimeDir::ensure_under_with_notice`]）。stderr へは短い期限で待つのを
-    /// やめるので、詰まっていると届かないことがある（REPAIR-5。成功時は出さない。件数の記録は core 側が
+    /// やめるので、詰まっているときと、書くスレッドを作れないときは届かない（REPAIR-5。成功時は出さない。件数の記録は core 側が
     /// [`RuntimeDir::sweep_one_shot_leftovers`] の結果から行う想定で、未実装）。値は固定文字列・真偽値だけで、
     /// 外部入力（ファイル名等）を埋め込まない。`error_code` は掃除を始められなかった場合の機械可読な
     /// `code`（ERR-1）、`incomplete` は列挙が途中で失敗した場合に `true`。`error_code` は任意の文字列
@@ -112,7 +112,8 @@ impl RuntimeDir {
     /// 環境変数 `XDG_RUNTIME_DIR` と自プロセスの実効 uid から解決・作成する。
     ///
     /// 未設定・空のときは OS・euid ごとのフォールバック基底を使う（`fallback_base` の doc 参照。TASK-123.4）。
-    /// 設定済みの相対パスは `FailedPrecondition`、`..` 含みは `InvalidArgument`。
+    /// 設定済みの相対パスは `FailedPrecondition`、`..` 含みは `InvalidArgument`。残骸の掃除に失敗したときの stderr の扱いは
+    /// [`RuntimeDir::ensure_under`] と同じ。
     pub fn from_env() -> Result<Self, PluginError> {
         imp::from_env()
     }
@@ -123,6 +124,9 @@ impl RuntimeDir {
     /// group/other 書き込み不可の非 symlink ディレクトリ（違反は `PermissionDenied`）で、
     /// 既に存在していなければならない（`NotFound`。基底は作成しない）。
     /// エラーメッセージは固定の英語で、パス・環境変数値を含めない。
+    ///
+    /// 残骸の掃除に失敗すると stderr へ 1 行書く。stderr が詰まっていれば短い期限で戻り、書くスレッドは残る。残せない
+    /// 呼び出し元は [`RuntimeDir::ensure_under_with_notice`] を使う。
     pub fn ensure_under(base: &Path) -> Result<Self, PluginError> {
         imp::ensure_under(base)
     }
@@ -130,8 +134,7 @@ impl RuntimeDir {
     /// [`RuntimeDir::ensure_under`] と同じ処理をし、残骸の掃除の失敗を、stderr へ書かずに `notice` へ渡す（REPAIR-4）。
     /// 掃除できたら呼ばない。
     ///
-    /// `ensure_under` は、stderr が詰まっていると書くスレッドを残して戻る。スレッドを残せない呼び出し元（単一スレッドで
-    /// fork する launch の前など）が使う。
+    /// スレッドを作らないので、残せない呼び出し元（単一スレッドで fork する launch の前など）が使う。
     pub fn ensure_under_with_notice(
         base: &Path,
         notice: &mut dyn FnMut(SweepFailure),
@@ -144,7 +147,8 @@ impl RuntimeDir {
     /// - 検査: [`RuntimeDir::from_env`] と同じ。無ければ 0700 で作り、既にあれば自 UID 所有・0700・非 symlink を
     ///   確かめる（違反は `PermissionDenied`。修復しない）。本ディレクトリ自体も開き直して検証する
     /// - `name`: 単一の通常コンポーネント（違反は `InvalidArgument`）
-    /// - 残骸の掃除: 作った・確かめた子に対しても 1 回行う（best-effort）
+    /// - 残骸の掃除: 作った・確かめた子に対しても 1 回行う（best-effort）。失敗したときの stderr の扱いは
+    ///   [`RuntimeDir::ensure_under`] と同じ
     /// - 非 unix は `Unimplemented`
     pub fn ensure_subdir(&self, name: &str) -> Result<Self, PluginError> {
         imp::ensure_subdir(self, name)

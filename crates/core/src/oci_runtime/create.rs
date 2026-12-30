@@ -159,6 +159,7 @@ fn create_inner(
 /// 検証のエラー（コードと文言）を返す。Linux 以外はロックが未実装（`Unimplemented`）のため排他せず
 /// 進む（Linux 以外は core が rootfs を作らず、delete も rootfs を消さない）。
 fn lock_for_create(bundle: &Path) -> Result<Option<BundleLock>, TraitError> {
+    // 待つ取り方に変えない: cli は net 全体のロックを握って呼び、start は逆順で取る（docs/design/network-wiring.md D10）。
     match BundleLock::acquire_resolved(bundle) {
         Ok(lock) => Ok(Some(lock)),
         Err(e) if e.code() == ErrorCode::FailedPrecondition => Err(e),

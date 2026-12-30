@@ -305,3 +305,103 @@ fn mark_error(_: std::io::Error) -> TraitError {
         "the network attachment mark cannot be read or written",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+
+    use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
+    use fandhe_container_core::observability::OpRecorder;
+    use fandhe_container_core::plugin_backend::PeerAuditTarget;
+    use fandhe_container_core::plugin_trust::{TrustedOwners, verify_plugin_dir};
+    use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+
+    use super::*;
+
+    const PLUGIN: &str = "fandhe-container-plugin-net";
+
+    struct NoSink;
+
+    impl AuditSink for NoSink {
+        fn record(&self, _: &AuditRecord) -> Result<(), TraitError> {
+            Ok(())
+        }
+    }
+
+    /// 試験の終わりに消すディレクトリ。
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(parent: PathBuf, tag: &str, mode: u32) -> Self {
+            let dir = parent.join(format!("fc-6120-{}-{tag}", std::process::id()));
+            fs::create_dir(&dir).expect("mkdir");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).expect("chmod");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 検証は通るが、起動すれば失敗する中身の plugin への client。
+    fn client(bin: &Path, store: &FileStateStore) -> NetPluginClient {
+        let put = |name: &str, text: &str, mode| {
+            let path = bin.join(name);
+            fs::write(&path, text).expect("write");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        put(PLUGIN, "not a program", 0o755);
+        let digest = verify_plugin_dir(bin)
+            .and_then(|d| d.verify_file(PLUGIN.as_ref()))
+            .and_then(|f| f.sha256())
+            .expect("sha256");
+        put(
+            "allowed-sha256sums",
+            &format!("{digest}  {PLUGIN}\n"),
+            0o644,
+        );
+        let recorder = OpRecorder::new();
+        let owners = TrustedOwners::RootOrEffectiveUser;
+        let verify = crate::net_plugin_launch::verify_net_plugin_in_for_test;
+        let plugin = verify(bin, owners, &NoSink, &recorder).expect("verify");
+        NetPluginClient::new(plugin, store, PeerAuditTarget::Unavailable, recorder.into())
+            .expect("client")
+    }
+
+    /// NET-1・REPAIR-5: 期限を過ぎていても、印が自分のものだけなら知らせない。ほかの印があれば `Timeout` を 1 回だけ
+    /// 知らせる。どちらも印は残す。
+    #[test]
+    fn net1_repair5_6120_own_mark_is_not_told_after_the_deadline() {
+        // plugin の祖先は他者が書けない場所、状態ルートは `sun_path` に収まる短い場所に置く。
+        let (home, short) = if cfg!(target_os = "linux") {
+            let home = PathBuf::from(std::env::var_os("HOME").expect("HOME must be set"));
+            (home.clone(), home)
+        } else {
+            let temp = fs::canonicalize(std::env::temp_dir()).expect("temp_dir");
+            (temp, PathBuf::from("/private/tmp"))
+        };
+        let (bin, run) = (Dir::new(home, "b", 0o755), Dir::new(short, "r", 0o700));
+        let root = StateRoot::resolve(Some(run.0.join("s"))).expect("root");
+        let store = FileStateStore::open(root).expect("store");
+        let client = client(&bin.0, &store);
+        let marks = Dir::new(run.0.clone(), "m", 0o700);
+        let network = NetworkName::new("front").expect("name");
+        let own = ContainerId::new("app").expect("id");
+
+        for (id, want) in [("app", vec![]), ("old", vec![ErrorCode::Timeout])] {
+            fs::write(marks.0.join(id), "front exited").expect("mark");
+            let (past, mut notes) = (Instant::now(), vec![]);
+            reclaim_orphans(&client, &store, &marks.0, &network, &own, past, |code| {
+                notes.push(code);
+            });
+            assert_eq!(notes, want, "{id}");
+            let mark = fs::read_to_string(marks.0.join(id)).expect("mark");
+            assert_eq!(mark, "front exited", "{id}");
+        }
+    }
+}

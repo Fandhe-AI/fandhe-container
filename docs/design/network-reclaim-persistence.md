@@ -95,7 +95,7 @@ table=<0|1>
   - 載せる請求書: pin の識別子を控えられ、DNAT ルールを持たないもの。それ以外は今までどおり v1 か v2 で書く（v2 には置き場の行が無い）
   - 読み方: v1・v2・v3 を読める。保存済みの v1 は置き場が分からない請求書として読み、書き直しても v1 のまま変わらない
   - 旧いバイナリとの組み合わせ: 旧いバイナリは v3 を版の不一致として拒否し、回収せずにファイルを残す。手順は `docs/setup/network-reclaim-recovery.md`
-  - 計測（REPAIR-4）: 新しい操作は増えない。書き込みは今までどおり `network.store.reclaim_write` で数え、読めない請求書は `net.reclaim_store_load` の失敗に出る。plugin-net の切り離しが行う置き場の同期だけは `network.store.reclaim_sync` で数える（`network-wiring.md` の D11）
+  - 計測（REPAIR-4）: 新しい操作は増えない。書き込みは今までどおり `network.store.reclaim_write` で数え、読めない請求書は `net.reclaim_store_load` の失敗に出る。消した記録の置き場の同期のやり直し（切り離し・接続・ネットワークの削除）だけは `network.store.reclaim_sync` で数える（`network-wiring.md` の D11）
   - 照合: `reclaim_attach_recorded` が、開いた置き場の fd の値と照合し、一致しなければ断る（条件と再起動の扱いは `network-wiring.md` の D11「請求書の回収」）。plugin-net の切り離しの RPC が呼ぶ。`create_network` からの接続を扱う `NetsetupNetwork` が使う `reclaim_failed_attach` は照合しない（#6059）
 - 書く時点: attach が取り残し付きで失敗し、請求書があるとき。書けなくてもメモリの記録は保持し、元のエラーに `the reclaim record could not be persisted` を足した `Internal` を返す
 - 消す時点: `detach` または `delete_network` が回収に成功した後、記録ファイルを中身が一致するときだけ消し（別プロセスが書いた新しい記録を消さない）、そのあとでメモリの記録を外す。回収に失敗したら記録・ファイルとも保持して再試行できる

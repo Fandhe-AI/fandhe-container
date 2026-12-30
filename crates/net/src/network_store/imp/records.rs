@@ -256,6 +256,12 @@ pub(super) fn remove_known_dirs(net: &Dir) {
     let _ = fs::remove_dir(net.path(RECLAIM_DIR));
 }
 
+/// 前の操作が失敗したかもしれない同期をやり直す。失敗の分類は errno によらず `Internal`（故障が直ってから頼み直す）。
+fn resync(dir: &Dir) -> Result<(), NetError> {
+    dir.sync()
+        .map_err(|e| NetError::new(NetErrorCode::Internal, e.message()))
+}
+
 fn data_loss(msg: &'static str) -> NetError {
     err(NetErrorCode::DataLoss, msg)
 }
@@ -646,13 +652,33 @@ impl NetworkLockGuard<'_> {
     pub fn sync_reclaim_attach(&self) -> Result<(), NetError> {
         record_net_op(&*self.recorder, NetOpKind::NetworkStoreReclaimSync, || {
             self.require_exclusive()?;
-            let Some(reclaim) = self.dir.open_subdir_opt(RECLAIM_DIR)? else {
-                return Ok(());
-            };
-            match reclaim.open_subdir_opt(RECLAIM_ATTACH_DIR)? {
-                Some(attach) => attach.sync(),
-                None => Ok(()),
+            self.sync_attach_claims()
+        })
+    }
+
+    fn sync_attach_claims(&self) -> Result<(), NetError> {
+        let Some(reclaim) = self.dir.open_subdir_opt(RECLAIM_DIR)? else {
+            return Ok(());
+        };
+        match reclaim.open_subdir_opt(RECLAIM_ATTACH_DIR)? {
+            Some(attach) => resync(&attach),
+            None => Ok(()),
+        }
+    }
+
+    /// 確定記録・意図記録・attach の請求書の置き場を同期し直す。無い置き場は飛ばす。
+    ///
+    /// 記録を消した後の同期が失敗していると、もう見えない記録がクラッシュの後に戻りうる。記録が無いことを根拠に「無い」と
+    /// 答える・次の操作へ進む前に呼び、失敗したら根拠にしない（NET-1・REPAIR-4・#6068）。1 回の呼び出しを 1 件と数える。
+    pub fn sync_removed_records(&self) -> Result<(), NetError> {
+        record_net_op(&*self.recorder, NetOpKind::NetworkStoreReclaimSync, || {
+            self.require_exclusive()?;
+            for name in [MEMBERS_DIR, MEMBER_INTENTS_DIR] {
+                if let Some(dir) = self.dir.open_subdir_opt(name)? {
+                    resync(&dir)?;
+                }
             }
+            self.sync_attach_claims()
         })
     }
 }

@@ -183,12 +183,17 @@ fn net1_6069_reclaim_refuses_an_unproven_renamed_veth() {
     for (i, (fake, veth, code, message)) in cases.iter().enumerate() {
         for identified in [true, false] {
             let mut claim = attach_claim(*veth, true, false);
+            let mut want = (*code, *message);
             if !identified {
                 claim = claim.with_pin_for_test(None);
+                // veth を挙げなければ、veth を調べる前に置き場の控えが無いことで断る。
+                if !veth {
+                    want = (failed, UNPROVEN_PIN_DIR);
+                }
             }
             fake.calls.borrow_mut().clear();
             let e = reclaim_failed_attach_with(fake, &claim, &netns_dir()).unwrap_err();
-            assert_eq!((e.code(), e.message()), (*code, *message), "case {i}");
+            assert_eq!((e.code(), e.message()), want, "case {i}");
             assert!(!e.report.leftover.is_empty(), "case {i}");
             assert_eq!(destructive(fake), [""; 0], "case {i}");
         }

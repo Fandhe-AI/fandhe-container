@@ -352,6 +352,8 @@ fn net1_detach_veth_failure_keeps_pin_and_address() {
     // アドレスを保持するため quarantine も含む（回収後に記録を外して再 attach が AlreadyExists になるのを防ぐ）。
     assert!(claim.includes_veth() && claim.includes_netns() && claim.includes_quarantine());
     assert!(claim.quarantine_only().is_some());
+    // 実際の接続と同じく pin の識別子を控えた請求書にする（代役の接続は控えていない）。
+    let claim = claim.with_pin_for_test(Some(crate::network::attach_claim::TEST_PIN));
     let fake2 = Fake::default();
     let report = reclaim_failed_attach_with(&fake2, &claim, &netns_dir());
     assert!(report.is_ok(), "{:?}", fake2.calls());
@@ -391,6 +393,7 @@ fn net1_detach_claim_uses_pin_identity_fixed_at_attach() {
     c1.pin_identity = Some(CreatedPin {
         id: TEST_PIN,
         dir: (9, 10),
+        boot: None,
     });
     let fake = Fake {
         veth_delete_err: Some(NetErrorCode::Internal),

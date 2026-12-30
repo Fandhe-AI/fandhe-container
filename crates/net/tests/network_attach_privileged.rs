@@ -335,12 +335,19 @@ mod linux {
         Ok((index, flags, None))
     }
 
-    /// 請求書が、pin を作った置き場 `base` の識別子つき（v3）で書かれているか（NET-1・SEC-1・#5834）。
+    /// 請求書が、pin を作った置き場 `base` の識別子と今の boot ID つき（v4）で書かれているか（NET-1・SEC-1・#6059）。
     #[cfg(feature = "attach-fault-test-support")]
     fn names_pin_dir(record: &str, base: &Path) -> Result<bool, NetError> {
-        let m = std::fs::metadata(base).map_err(|e| fail(format!("stat {base:?}: {e}")))?;
-        Ok(record.starts_with("fandhe-net-attach-claim v3\n")
-            && record.ends_with(&format!("\npin-dir={}:{}\n", m.dev(), m.ino())))
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|e| fail(format!("read boot_id: {e}")))?;
+        let tail = format!("\n{}boot-id={}\n", pin_dir_line(base)?, boot.trim_end());
+        Ok(record.starts_with("fandhe-net-attach-claim v4\n") && record.ends_with(&tail))
+    }
+
+    /// 置き場 `base` を指す、請求書の `pin-dir=` の行。
+    fn pin_dir_line(base: &Path) -> Result<String, NetError> {
+        let m = fs::metadata(base).map_err(|e| fail(format!("stat {base:?}: {e}")))?;
+        Ok(format!("pin-dir={}:{}\n", m.dev(), m.ino()))
     }
 
     /// 小文字 hex へ符号化する（請求書の記録を環境変数・標準出力で受け渡すため。依存を足さない）。
@@ -384,6 +391,7 @@ mod linux {
         bridge_token: &str,
         host_token: &str,
         pin_value: &str,
+        base: &Path,
     ) -> Result<String, NetError> {
         // 世代は attach の試行ごとに発行されるため、成功ハンドルの所有トークン（`<..>/g/<世代>`）から取る。
         let generation = host_token
@@ -391,7 +399,8 @@ mod linux {
             .map(|(_, g)| g)
             .ok_or_else(|| fail("host_token has no generation"))?;
         Ok(format!(
-            "fandhe-net-attach-claim v1\nnetwork={network}\nendpoint={endpoint}\ntoken={bridge_token}\ngeneration={generation}\nveth=1\nnetns=1\npin={pin_value}\nquarantine=0\n"
+            "fandhe-net-attach-claim v3\nnetwork={network}\nendpoint={endpoint}\ntoken={bridge_token}\ngeneration={generation}\nveth=1\nnetns=1\npin={pin_value}\nquarantine=0\n{}",
+            pin_dir_line(base)?
         ))
     }
 
@@ -461,7 +470,7 @@ mod linux {
             t,
         )
         .map_err(|e| fail(format!("create_network (atx) failed at {:?}: {e}", e.step)))?;
-        let spec = ContainerAttachSpec::new(EndpointId::new("c8")?, &net, base)?;
+        let spec = ContainerAttachSpec::new(EndpointId::new("c8")?, &net, base.clone())?;
         let mut ipam = StaticIpam::for_network(&net)?;
         let mut ports = PortRegistry::new();
         let attached = attach_container(&route, &nft, &spec, &mut ipam, &mut ports, t)
@@ -478,6 +487,7 @@ mod linux {
             &net.bridge_token,
             &attached.host_token,
             &pin_value,
+            &base,
         )?;
         let create_claim = FailedCreateClaim::from_created(&net).to_record();
         // pin のパスは空白を含みうる（TMPDIR 由来）ため hex で符号化して空白区切りの行に載せる。
@@ -1374,17 +1384,15 @@ mod linux {
             .map_err(|e| fail(format!("attach c4 failed at {:?}: {e}", e.step)))?;
         let host4 = attached4.host_veth.clone();
         let pin4 = attached4.netns_path.clone();
-        // 世代は attach の試行ごとに発行されるため、成功ハンドルの所有トークン（`<..>/g/<世代>`）から取る。
-        let generation4 = attached4
-            .host_token
-            .rsplit_once("/g/")
-            .map(|(_, g)| g.to_owned())
-            .ok_or_else(|| fail("host_token has no generation"))?;
         let pin4_value = attached4.netns_pin_record_value();
-        let record = format!(
-            "fandhe-net-attach-claim v1\nnetwork=att\nendpoint=c4\ntoken={}\ngeneration={generation4}\nveth=1\nnetns=1\npin={}\nquarantine=0\n",
-            net.bridge_token, pin4_value
-        );
+        let record = attach_claim_record(
+            "att",
+            "c4",
+            &net.bridge_token,
+            &attached4.host_token,
+            &pin4_value,
+            &base,
+        )?;
         let claim4 = FailedAttachClaim::from_record(&record)?;
         for round in 0..2 {
             // 2 回目は何も残っていない状態での再実行で、冪等に成功する。
@@ -1414,6 +1422,8 @@ mod linux {
             t,
         )?;
         let record5 = record
+            .replace("attach-claim v3", "attach-claim v1")
+            .replace(&pin_dir_line(&base)?, "")
             .replace("endpoint=c4", "endpoint=c5")
             .replace("netns=1", "netns=0")
             .replace(&format!("pin={pin4_value}"), "pin=-");

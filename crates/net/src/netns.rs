@@ -49,10 +49,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use crate::dns_helper::identity::read_boot_id;
 use crate::error::{NetError, NetErrorCode};
 use crate::instrument::NetOpRecorder;
 use crate::netlink_route::{NetlinkRouteSocket, classify_errno};
-use crate::network::attach_claim::{CreatedPin, PinIdentity};
+use crate::network::attach_claim::{CreatedPin, PinIdentity, UNPROVEN_PIN_DIR};
 use crate::network::delete::PinCheckError;
 use crate::network::{EndpointId, NetnsFailure, ResourceState, UnpinFailure};
 use crate::network_store::token_is_sane;
@@ -806,14 +807,40 @@ pub(crate) fn pin_identity(pin: &Path) -> Result<Option<CreatedPin>, NetError> {
             serial: r.serial,
         },
         dir: r.dir,
+        // 記録は本プロセスが作った pin だけなので、今の boot ID が作成時の boot ID になる。
+        boot: read_boot_id().ok(),
     }))
 }
 
 /// [`unpin_path`] に加え、現在の pin が `expected`（請求書に控えた識別子）と同じ作成のものであることを、
 /// 解除の直前に所有記録と照合する。別世代の pin（同じ名前に作り直されたもの）は `FailedPrecondition` で
-/// 拒否し何も解除しない（NET-1）。pin が既に無ければ成功（冪等）。
-pub(crate) fn unpin_path_expecting(pin: &Path, expected: PinIdentity) -> Result<(), NetError> {
-    unpin_path_checked(pin, Some(expected), MountPolicy::Unmount)
+/// 拒否し何も解除しない（NET-1）。
+///
+/// `dir_id` は pin を作った置き場の識別子。`pin` の親が別の実体なら、pin の有無に依らず拒否する。一致すれば、pin が
+/// 既に無くても成功（冪等）。`None`（識別子を控えていない請求書）では、pin が無いことを解除済みと数えず拒否する。
+pub(crate) fn unpin_path_expecting(
+    pin: &Path,
+    dir_id: Option<FileId>,
+    expected: PinIdentity,
+) -> Result<(), NetError> {
+    let (parent, name) = split_pin_path(pin)?;
+    let dir = match dir_id {
+        Some(id) => open_recorded_pin_dir(parent, id)?,
+        None => {
+            let dir = open_pin_dir(parent)?;
+            match fs::symlink_metadata(dir.entry(name)) {
+                Ok(_) => dir,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(NetError::new(
+                        NetErrorCode::FailedPrecondition,
+                        UNPROVEN_PIN_DIR,
+                    ));
+                }
+                Err(e) => return Err(io_error("stat netns pin", &e)),
+            }
+        }
+    };
+    unpin_in_dir(&dir, name, Some(expected), MountPolicy::Unmount)
 }
 
 /// [`unpin_path_expecting`] と同じ照合に加え、マウントが 1 つでもあれば umount せずに拒否する
@@ -889,23 +916,24 @@ enum MountPolicy {
     ProveOnly,
 }
 
+/// pin の絶対パスを置き場と名前に分ける。
+fn split_pin_path(pin: &Path) -> Result<(&Path, &std::ffi::OsStr), NetError> {
+    let bad = |msg| NetError::new(NetErrorCode::InvalidArgument, msg);
+    if !pin.is_absolute() {
+        return Err(bad("netns pin path must be absolute"));
+    }
+    match (pin.parent(), pin.file_name()) {
+        (Some(parent), Some(name)) => Ok((parent, name)),
+        _ => Err(bad("netns pin path must name a file")),
+    }
+}
+
 fn unpin_path_checked(
     pin: &Path,
     expected: Option<PinIdentity>,
     policy: MountPolicy,
 ) -> Result<(), NetError> {
-    if !pin.is_absolute() {
-        return Err(NetError::new(
-            NetErrorCode::InvalidArgument,
-            "netns pin path must be absolute",
-        ));
-    }
-    let (Some(parent), Some(name)) = (pin.parent(), pin.file_name()) else {
-        return Err(NetError::new(
-            NetErrorCode::InvalidArgument,
-            "netns pin path must name a file",
-        ));
-    };
+    let (parent, name) = split_pin_path(pin)?;
     match fs::symlink_metadata(pin) {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1343,8 +1371,16 @@ pub(crate) fn pin_dir_identity(dir: &Path) -> Option<(u64, u64)> {
 /// 置き場は作成時と同じ検査（[`open_pin_dir`]）を通して fd で固定し、固定した fd 経由で `lstat` する。
 /// 不存在（`NotFound`）だけが `Ok(true)`、存在すれば `Ok(false)`、置き場を検査できない・判定できない場合は
 /// `Err`（不存在を証明できないので呼び出し側は何も変更しない）。何も変更しない。
-pub(crate) fn pin_absent_in(dir: &Path, id: &EndpointId) -> Result<bool, NetError> {
-    let pinned = open_pin_dir(dir)?;
+/// `dir_id` があれば、置き場がその実体でないときも `Err`。
+pub(crate) fn pin_absent_in(
+    dir: &Path,
+    dir_id: Option<FileId>,
+    id: &EndpointId,
+) -> Result<bool, NetError> {
+    let pinned = match dir_id {
+        Some(dir_id) => open_recorded_pin_dir(dir, dir_id)?,
+        None => open_pin_dir(dir)?,
+    };
     match fs::symlink_metadata(pinned.entry(std::ffi::OsStr::new(id.as_str()))) {
         Ok(_) => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
@@ -1609,7 +1645,15 @@ pub(crate) mod tests {
         fs::hard_link(made.join("web-1"), other.join("web-1")).unwrap();
         for d in [&made, &other] {
             let got = pin_identity(&d.join("web-1")).unwrap();
-            assert_eq!(got, Some(CreatedPin { id, dir: made_id }));
+            let boot = Some(read_boot_id().unwrap());
+            assert_eq!(
+                got,
+                Some(CreatedPin {
+                    id,
+                    dir: made_id,
+                    boot
+                })
+            );
         }
         assert_eq!(pin_identity(&made.join("web-2")), Ok(None));
         forget_pin((id.dev, id.ino));
@@ -1697,7 +1741,7 @@ pub(crate) mod tests {
                 "path is not a netns pin created by this process",
             ),
             (
-                unpin_path_expecting(&pin, stale),
+                unpin_path_expecting(&pin, None, stale),
                 "netns pin is not the one this claim was issued for",
             ),
         ] {
@@ -1707,7 +1751,7 @@ pub(crate) mod tests {
             assert!(pin.exists());
             assert_eq!(fs::read(&ledger).unwrap(), before);
         }
-        unpin_path_expecting(&pin, want).unwrap();
+        unpin_path_expecting(&pin, None, want).unwrap();
         assert!(!pin.exists() && !ledger.exists());
 
         foreign_pin();
@@ -1741,7 +1785,7 @@ pub(crate) mod tests {
         let want = make_ledgered_pin(&base, "web-1");
         let pin = base.join("web-1");
         simulate_restart(&pin);
-        unpin_path_expecting(&pin, want).unwrap();
+        unpin_path_expecting(&pin, None, want).unwrap();
         assert!(!pin.exists());
         assert!(!ledger_path(&base, "web-1").exists());
         cleanup_scratch(&base);
@@ -1930,7 +1974,7 @@ pub(crate) mod tests {
         let ledger = ledger_path(&base, "web-1");
         let good = fs::read(&ledger).unwrap();
         let expect_rejected = |what: &str| {
-            let e = unpin_path_expecting(&pin, want).unwrap_err();
+            let e = unpin_path_expecting(&pin, None, want).unwrap_err();
             assert_eq!(e.code(), NetErrorCode::FailedPrecondition, "{what}");
             assert_eq!(
                 e.message(),
@@ -1995,7 +2039,7 @@ pub(crate) mod tests {
                 },
             ),
         ] {
-            let e = unpin_path_expecting(&pin, bad).unwrap_err();
+            let e = unpin_path_expecting(&pin, None, bad).unwrap_err();
             assert_eq!(e.code(), NetErrorCode::FailedPrecondition, "{what}");
             assert_eq!(
                 e.message(),
@@ -2005,7 +2049,7 @@ pub(crate) mod tests {
             assert!(pin.exists(), "{what}");
             assert!(ledger_path(&base, "web-1").exists(), "{what}");
         }
-        unpin_path_expecting(&pin, want).unwrap();
+        unpin_path_expecting(&pin, None, want).unwrap();
         cleanup_scratch(&base);
     }
 
@@ -2023,7 +2067,7 @@ pub(crate) mod tests {
         let id2 = make_ledgered_pin(&base, "web-1");
         assert_ne!(id1.serial, id2.serial);
         let rejected = |id: PinIdentity, what: &str| {
-            let e = unpin_path_expecting(&pin, id).unwrap_err();
+            let e = unpin_path_expecting(&pin, None, id).unwrap_err();
             assert_eq!(e.code(), NetErrorCode::FailedPrecondition, "{what}");
             assert_eq!(
                 e.message(),
@@ -2045,7 +2089,7 @@ pub(crate) mod tests {
             },
             "same inode, old serial",
         );
-        unpin_path_expecting(&pin, id2).unwrap();
+        unpin_path_expecting(&pin, None, id2).unwrap();
         assert!(!pin.exists());
         cleanup_scratch(&base);
     }
@@ -2721,18 +2765,18 @@ pub(crate) mod tests {
         let e = unpin_path(&pin).unwrap_err();
         assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
         assert!(pin.exists());
-        unpin_path_expecting(&pin, old).unwrap();
+        unpin_path_expecting(&pin, None, old).unwrap();
         assert!(!pin.exists());
         assert!(!ledger_path(&base, "web-1").exists());
 
         // 2 世代目: 同じ名前の別世代。古い識別子では解除せず、正しい識別子なら解除する。
         let new = spawn_pin_creator(&base, "web-1");
         assert_ne!(new.serial, old.serial);
-        let e = unpin_path_expecting(&pin, old).unwrap_err();
+        let e = unpin_path_expecting(&pin, None, old).unwrap_err();
         assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
         assert!(pin.exists());
         assert_ne!(file_mount_id(&File::open(&pin).unwrap()).unwrap(), base_mnt);
-        unpin_path_expecting(&pin, new).unwrap();
+        unpin_path_expecting(&pin, None, new).unwrap();
         assert!(!pin.exists());
         cleanup_scratch(&base);
     }

@@ -78,7 +78,9 @@
 //!   ときは `Unknown` のまま触れない。名前で見つからなければ別名で探す（下の「veth の所有」）
 //! - pin: 請求書の識別子を `netns::unpin_path_expecting` で所有記録と照合して外す。再起動後も、置き場の
 //!   `.owned/<endpoint>` の所有記録・請求書・カーネルの実状態の三者が一致すれば外せる。照合できない pin は
-//!   拒否されて取り残しになり、手動回収に回る。置き場 `netns_dir` は請求書ではなく呼び出し側の固定設定から受ける
+//!   拒否されて取り残しになり、手動回収に回る。置き場 `netns_dir` は請求書ではなく呼び出し側の固定設定から受け、
+//!   請求書に控えた作成時の置き場と違えば、同名の pin が無くても断る（SEC-1）。例外は、請求書の boot ID が今と違い
+//!   （再起動で pin のマウントは消えている）、設定の置き場に同名の pin も無いときだけ
 //! - DNAT ルール: 請求書（v2）のハンドルは、veth より前に、テーブルの所有と実体の同一性を確かめてから
 //!   ハンドル指定で消す（`reclaim_port_rules`）。所有の証明と DELRULE の間にテーブルが差し替えられる窓は
 //!   `unpublish` と同じ水準で残る
@@ -128,6 +130,9 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
+use crate::dns_helper::identity::BootId;
+#[cfg(target_os = "linux")]
+use crate::dns_helper::identity::read_boot_id;
 use crate::error::{NetError, NetErrorCode};
 use crate::netlink_route::{IfIndex, IfName, IpPrefix};
 #[cfg(target_os = "linux")]
@@ -145,7 +150,7 @@ pub use detach::ContainerDetachError;
 #[cfg(target_os = "linux")]
 pub use detach::detach_container;
 
-use super::attach_claim::PinIdentity;
+use super::attach_claim::{PinIdentity, UNPROVEN_PIN_DIR};
 #[cfg(target_os = "linux")]
 use super::link_ref;
 use super::{
@@ -270,8 +275,16 @@ pub(crate) trait DeleteOps {
     fn unpin_netns(&self, ns: Self::Netns) -> Result<(), UnpinFailure<Self::Netns>>;
     /// ハンドルを持たない pin をパスで外す（attach の取り残しの回収。#2681）。同じプロセスの所有記録に
     /// 照合できない pin、および請求書に控えた識別子 `expected` と別の作成の pin（同じ名前に作り直された新しい
-    /// 世代）は `FailedPrecondition` で拒否される（`netns::unpin_path_expecting`）。
-    fn unpin_path(&self, pin: &Path, expected: PinIdentity) -> Result<(), NetError>;
+    /// 世代）は `FailedPrecondition` で拒否される。`dir_id` は pin を作った置き場の識別子で、`pin` の親が別の
+    /// 実体なら拒否する。`None` なら、pin が無いことを解除済みと数えず拒否する（`netns::unpin_path_expecting`）。
+    fn unpin_path(
+        &self,
+        pin: &Path,
+        dir_id: Option<(u64, u64)>,
+        expected: PinIdentity,
+    ) -> Result<(), NetError>;
+    /// 今のホストの起動が `boot` と違うか。今の boot ID を読めなければ `false`（再起動を証明できない）。
+    fn rebooted_since(&self, boot: &BootId) -> bool;
     /// ホストの再起動をまたぐ回収用に、マウントの無い空の pin ファイルと所有記録だけを消す。マウントが
     /// あれば umount せず `FailedPrecondition` で拒否する（`netns::unpin_stale_path_expecting`。#3412）。
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -285,7 +298,13 @@ pub(crate) trait DeleteOps {
     ) -> Result<bool, PinCheckError>;
     /// 固定設定の置き場 `dir` を検査して開き、直下に `endpoint` 名の pin が無いことを確かめる
     /// （`Ok(true)` が不存在。置き場を検査できない・判定できない場合は `Err`。何も変更しない。#2681）。
-    fn pin_absent(&self, dir: &Path, endpoint: &EndpointId) -> Result<bool, NetError>;
+    /// `dir_id` があれば、置き場がその実体でないときも `Err`。
+    fn pin_absent(
+        &self,
+        dir: &Path,
+        dir_id: Option<(u64, u64)>,
+        endpoint: &EndpointId,
+    ) -> Result<bool, NetError>;
     /// 専用テーブルのハンドルとユーザーデータ（所有トークン）を引く（読み取り専用の照会）。無ければ `NotFound`。
     fn table_info(&self, table: &NftName) -> Result<TableInfo, NetError>;
     /// 専用テーブルをハンドル指定で削除する（配下の chain・ルールも消える）。名前では消さない。
@@ -963,6 +982,18 @@ pub(crate) fn reclaim_failed_attach_with<O: DeleteOps>(
     claim: &FailedAttachClaim,
     netns_dir: &Path,
 ) -> Result<NetworkDeleteReport, NetworkDeleteError<O::Netns>> {
+    reclaim_attach_in(ops, claim, netns_dir, claim.pin_dir())
+}
+
+/// [`reclaim_failed_attach_with`] の本体。`dir_id` は pin を作った置き場の識別子で、控えが無ければ `None`
+/// （pin が見つからないことを回収済みと数えない）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn reclaim_attach_in<O: DeleteOps>(
+    ops: &O,
+    claim: &FailedAttachClaim,
+    netns_dir: &Path,
+    dir_id: Option<(u64, u64)>,
+) -> Result<NetworkDeleteReport, NetworkDeleteError<O::Netns>> {
     let mut report = NetworkDeleteReport::default();
     let mut failures = Failures::default();
     let token = claim.token();
@@ -1052,7 +1083,7 @@ pub(crate) fn reclaim_failed_attach_with<O: DeleteOps>(
         // netns のみの請求書で、請求書が含まない host veth が同じ endpoint に（世代を問わず）居ないかを確かめる。
         // 居る間は成功を返さない。返すと請求書が消費され、veth が bridge 上に追跡外で残って再 attach が
         // AlreadyExists になる（NET-1・REPAIR-3）。veth は請求書の対象外のため、ここでは消さず、手動回収または
-        // 別の請求書に委ねる。pin の識別子の有無に関わらず同じ判定を通す。
+        // 別の請求書に委ねる。
         // 名前を変えられた veth は、この請求書の世代のものだけを見つけられる。
         let uncovered_veth_absent = || match find_host_veth(
             ops,
@@ -1064,20 +1095,16 @@ pub(crate) fn reclaim_failed_attach_with<O: DeleteOps>(
                 "endpoint still has a host veth not covered by the claim; netns pin left in place",
             )),
         };
-        // 識別子を控えていない請求書（`create_pinned` のタイムアウト等）は pin を外せない。ただし固定設定の
-        // 置き場で pin の不存在を安全に確認できたら、回収済みとして冪等に扱う（回収側が既に消した場合に
-        // detach / delete_network が永久に未回収扱いになるのを避ける）。存在する・確認できないなら拒否する。
+        // 識別子を控えていない請求書（`create_pinned` のタイムアウト等）は pin を外せない。ただし作成時の
+        // 置き場と確かめた場所に pin が無ければ、回収済みとして冪等に扱う。存在する・確認できないなら拒否する。
         if claim.pin().is_none() {
-            match ops.pin_absent(netns_dir, claim.endpoint()) {
-                // veth を含む請求書の veth は手順 2 で判定済み（消せなければ失敗が記録されている）。
-                Ok(true) if claim.includes_veth() => report.removed.push(res),
+            match ops.pin_absent(netns_dir, dir_id, claim.endpoint()) {
+                // 置き場を確かめられるのは記録から組んだ請求書（`member_detach`）だけで、必ず veth を含む
+                // （手順 3 で判定済み。消せなければ失敗が記録されている）。
+                Ok(true) if dir_id.is_some() && claim.includes_veth() => report.removed.push(res),
                 Ok(true) => {
-                    // pin は確かに無い。ただし請求書が含まない veth が残るなら、請求書を消費させない。
-                    report.removed.push(res);
-                    if let Err(e) = uncovered_veth_absent() {
-                        report.leftover.push((veth_res, ResourceState::Unknown));
-                        failures.note(e, DeleteStep::UnpinNetns);
-                    }
+                    report.leftover.push((res, ResourceState::Unknown));
+                    failures.note(precondition(UNPROVEN_PIN_DIR), DeleteStep::UnpinNetns);
                 }
                 Ok(false) => {
                     report.leftover.push((res, ResourceState::Unknown));
@@ -1115,7 +1142,15 @@ pub(crate) fn reclaim_failed_attach_with<O: DeleteOps>(
             }
             Ok(()) => match claim.pin().map_or_else(
                 || Err(precondition("claim has no pin identity")),
-                |id| ops.unpin_path(&pin, id),
+                |id| {
+                    // 再起動で pin のマウントは消え、置き場の識別子も変わりうる。設定の置き場に同名の pin が
+                    // 無ければ回収済みとする（`member_after_reboot` と同じ規則）。残っていれば通常の照合に回す。
+                    let rebooted = claim.boot().is_some_and(|b| ops.rebooted_since(b));
+                    if rebooted && ops.pin_absent(netns_dir, None, claim.endpoint()) == Ok(true) {
+                        return Ok(());
+                    }
+                    ops.unpin_path(&pin, dir_id, id)
+                },
             ) {
                 Ok(()) => report.removed.push(res),
                 Err(e) => {
@@ -1451,8 +1486,17 @@ impl DeleteOps for LinuxDeleteOps<'_> {
         netns::unpin(ns)
     }
 
-    fn unpin_path(&self, pin: &Path, expected: PinIdentity) -> Result<(), NetError> {
-        netns::unpin_path_expecting(pin, expected)
+    fn unpin_path(
+        &self,
+        pin: &Path,
+        dir_id: Option<(u64, u64)>,
+        expected: PinIdentity,
+    ) -> Result<(), NetError> {
+        netns::unpin_path_expecting(pin, dir_id, expected)
+    }
+
+    fn rebooted_since(&self, boot: &BootId) -> bool {
+        read_boot_id().is_ok_and(|now| now != *boot)
     }
 
     fn unpin_stale_path(&self, pin: &Path, expected: PinIdentity) -> Result<(), NetError> {
@@ -1467,8 +1511,13 @@ impl DeleteOps for LinuxDeleteOps<'_> {
         netns::pin_exists_in(dir.path(), dir.dir_id(), endpoint)
     }
 
-    fn pin_absent(&self, dir: &Path, endpoint: &EndpointId) -> Result<bool, NetError> {
-        netns::pin_absent_in(dir, endpoint)
+    fn pin_absent(
+        &self,
+        dir: &Path,
+        dir_id: Option<(u64, u64)>,
+        endpoint: &EndpointId,
+    ) -> Result<bool, NetError> {
+        netns::pin_absent_in(dir, dir_id, endpoint)
     }
 
     fn table_info(&self, table: &NftName) -> Result<TableInfo, NetError> {
@@ -1602,7 +1651,8 @@ pub fn reclaim_failed_create(
 /// master が所有を確かめた bridge に一致する場合だけ、照会で得た ifindex で削除する。不一致・判定不能は
 /// 触れずに `Unknown` で報告する（fail-closed）。netns の pin は、請求書の識別子とプロセス内または永続の
 /// 所有記録に一致するものだけを外せる（照合できない pin は `FailedPrecondition` で取り残しになる）。
-/// `netns_dir` は呼び出し側の固定設定で、記録からは受けない。取り残しがあれば `Err` で、`report` に
+/// `netns_dir` は呼び出し側の固定設定で、記録からは受けない。請求書に控えた作成時の置き場と違うとき、控えが無く
+/// pin も見つからないときも同じ扱い。取り残しがあれば `Err` で、`report` に
 /// 解放済みと取り残しを載せる。
 /// `CAP_NET_ADMIN`（と unpin の `CAP_SYS_ADMIN`）は呼び出し側の責務。`timeout` は各カーネル要求の期限（REPAIR-5）。
 #[cfg(target_os = "linux")]
@@ -1678,6 +1728,8 @@ mod tests {
         pin_check_err: bool,
         /// 置き場の現在の識別子。`None` は接続時と同じ `DIR_ID`。
         dir_id_now: Option<(u64, u64)>,
+        /// 請求書の boot ID が今の起動と違うか。
+        rebooted: bool,
         /// 置き場を開けない（消失・検査違反）とみなすときのエラー。
         dir_open_err: Option<NetErrorCode>,
         table_err: Option<(NetErrorCode, NftBatchOutcome)>,
@@ -1796,8 +1848,16 @@ mod tests {
             };
             e.map_or(Ok(()), |c| Err(err(c)))
         }
-        fn unpin_path(&self, pin: &Path, expected: PinIdentity) -> Result<(), NetError> {
+        fn unpin_path(
+            &self,
+            pin: &Path,
+            dir_id: Option<(u64, u64)>,
+            expected: PinIdentity,
+        ) -> Result<(), NetError> {
             self.rec(format!("unpin_path {}", pin.display()));
+            if dir_id.is_some_and(|id| id != self.dir_id_now.unwrap_or(DIR_ID)) {
+                return Err(err(NetErrorCode::FailedPrecondition));
+            }
             // 現在の pin が別世代なら、実装と同じく何も解除せず拒否する。
             if self.pin_now.is_some_and(|now| now != expected) {
                 return Err(err(NetErrorCode::FailedPrecondition));
@@ -1806,6 +1866,9 @@ mod tests {
                 Some(c) => Err(err(c)),
                 None => Ok(()),
             }
+        }
+        fn rebooted_since(&self, _: &BootId) -> bool {
+            self.rebooted
         }
         fn unpin_stale_path(&self, pin: &Path, expected: PinIdentity) -> Result<(), NetError> {
             self.rec(format!("unpin_stale_path {}", pin.display()));
@@ -1847,9 +1910,17 @@ mod tests {
             }
             Ok(self.pins_present.iter().any(|p| p == &path))
         }
-        fn pin_absent(&self, dir: &Path, endpoint: &EndpointId) -> Result<bool, NetError> {
+        fn pin_absent(
+            &self,
+            dir: &Path,
+            dir_id: Option<(u64, u64)>,
+            endpoint: &EndpointId,
+        ) -> Result<bool, NetError> {
             let path = dir.join(endpoint.as_str());
             self.rec(format!("pin_absent {}", path.display()));
+            if dir_id.is_some_and(|id| id != self.dir_id_now.unwrap_or(DIR_ID)) {
+                return Err(err(NetErrorCode::FailedPrecondition));
+            }
             if self.pin_check_err {
                 return Err(err(NetErrorCode::Internal));
             }
@@ -3543,35 +3614,60 @@ mod tests {
         );
     }
 
-    /// NET-1・#2681: 識別子の無い請求書でも、pin の不存在を確認できたら回収済みとして冪等に成功する。
+    /// NET-1・SEC-1・#6059: 識別子の無い請求書は置き場も控えていないので、pin が見つからなくても回収済みとしない。
     #[test]
-    fn net1_reclaim_attach_without_pin_identity_succeeds_when_pin_absent() {
+    fn net1_6059_reclaim_attach_without_pin_identity_is_refused_when_pin_absent() {
         let fake = Fake {
             absent_veths: vec![host_of("c1").as_str().to_owned()],
             ..Default::default()
         };
         let claim = attach_claim(false, true, false).with_pin_for_test(None);
-        let report = reclaim_failed_attach_with(&fake, &claim, &netns_dir()).unwrap();
-        assert_eq!(report.removed, vec![DeleteResource::Netns(pin("c1"))]);
-        assert!(!fake.calls().iter().any(|c| c.starts_with("unpin_path")));
-    }
-
-    /// NET-1・REPAIR-3・#2681: 識別子の無い netns のみの請求書で pin が無くても、請求書が含まない host veth が
-    /// 同じ endpoint に残っていれば成功を返さず（請求書を消費させず）、veth には触れない。
-    #[test]
-    fn net1_reclaim_attach_without_pin_identity_keeps_claim_while_veth_remains() {
-        let fake = Fake::default();
-        let claim = attach_claim(false, true, false).with_pin_for_test(None);
         let e = reclaim_failed_attach_with(&fake, &claim, &netns_dir()).unwrap_err();
         assert_eq!(e.step, DeleteStep::UnpinNetns);
         assert_eq!(e.error.code(), NetErrorCode::FailedPrecondition);
-        assert_eq!(e.report.removed, vec![DeleteResource::Netns(pin("c1"))]);
+        assert_eq!(e.error.message(), UNPROVEN_PIN_DIR);
         assert_eq!(
             e.report.leftover,
-            vec![(DeleteResource::Veth(host_of("c1")), ResourceState::Unknown)]
+            vec![(DeleteResource::Netns(pin("c1")), ResourceState::Unknown)]
         );
-        assert!(!fake.calls().iter().any(|c| c.starts_with("delete_link")));
         assert!(!fake.calls().iter().any(|c| c.starts_with("unpin_path")));
+    }
+
+    /// NET-1・SEC-1・#6059: 置き場が違えば pin だけを断り、独立した veth の回収は進める。再起動の後（v4）は、設定の
+    /// 置き場に同名の pin が無いときだけ回収済みとする。
+    #[test]
+    fn net1_6059_reclaim_attach_in_another_directory() {
+        let v3 = attach_claim(true, true, false).with_pin_dir_for_test(DIR_ID);
+        let v4 = v3.to_record().replace(" v3\n", " v4\n")
+            + "boot-id=00000000-0000-4000-8000-000000000001\n";
+        let v4 = FailedAttachClaim::from_record(&v4).unwrap();
+        for (what, claim, rebooted, present, ok) in [
+            ("no boot id", &v3, true, false, false),
+            ("same boot", &v4, false, false, false),
+            ("rebooted", &v4, true, false, true),
+            ("rebooted, pin present", &v4, true, true, false),
+        ] {
+            let fake = Fake {
+                dir_id_now: Some((8, 10)),
+                rebooted,
+                pins_present: present.then(|| pin("c1")).into_iter().collect(),
+                ..Default::default()
+            };
+            let veth = DeleteResource::Veth(host_of("c1"));
+            let netns = DeleteResource::Netns(pin("c1"));
+            match reclaim_failed_attach_with(&fake, claim, &netns_dir()) {
+                Ok(report) => {
+                    assert!(ok, "{what}");
+                    assert_eq!(report.removed, vec![veth, netns], "{what}");
+                }
+                Err(e) => {
+                    assert!(!ok, "{what}");
+                    assert_eq!(e.error.code(), NetErrorCode::FailedPrecondition, "{what}");
+                    assert_eq!(e.report.removed, vec![veth], "{what}");
+                    assert_eq!(e.report.leftover[0].0, netns, "{what}");
+                }
+            }
+        }
     }
 
     /// NET-1・#2681: 不存在を確認できない（置き場の検査失敗）なら回収済みとせず拒否する。
@@ -3847,40 +3943,32 @@ mod tests {
     }
 
     /// NET-1・REPAIR-3・#2971: `SetUp` の失敗後に veth と pin の両方が残った請求書（pin の識別子なし）は、
-    /// 所有を証明できる veth を消し、pin が実在しなければ回収済みとして成功する。
-    /// pin が実在するなら識別子なしでは外さず、`UnpinNetns` の `Unknown` で取り残す。
+    /// 所有を証明できる veth だけを消す。pin は、実在しても見つからなくても `UnpinNetns` の `Unknown` で取り残す。
     #[test]
     fn net1_reclaim_injected_set_up_veth_and_pin() {
         let claim = injected_claim(true, true, false);
-        let report = reclaim_failed_attach_with(&Fake::default(), &claim, &netns_dir()).unwrap();
-        assert_eq!(
-            report.removed,
-            vec![
-                DeleteResource::Veth(host_of("c1")),
-                DeleteResource::Netns(pin("c1"))
-            ]
-        );
-        assert!(report.leftover.is_empty());
-
-        let fake = Fake {
-            pins_present: vec![pin("c1")],
-            ..Default::default()
-        };
-        let e = reclaim_failed_attach_with(&fake, &claim, &netns_dir()).unwrap_err();
-        assert_eq!(e.step, DeleteStep::UnpinNetns);
-        assert_eq!(e.report.removed, vec![DeleteResource::Veth(host_of("c1"))]);
-        assert_eq!(
-            e.report.leftover,
-            vec![(DeleteResource::Netns(pin("c1")), ResourceState::Unknown)]
-        );
-        assert!(!fake.calls().iter().any(|c| c.starts_with("unpin_path")));
+        for pins_present in [vec![], vec![pin("c1")]] {
+            let fake = Fake {
+                pins_present,
+                ..Default::default()
+            };
+            let e = reclaim_failed_attach_with(&fake, &claim, &netns_dir()).unwrap_err();
+            assert_eq!(e.step, DeleteStep::UnpinNetns);
+            assert_eq!(e.report.removed, vec![DeleteResource::Veth(host_of("c1"))]);
+            assert_eq!(
+                e.report.leftover,
+                vec![(DeleteResource::Netns(pin("c1")), ResourceState::Unknown)]
+            );
+            assert!(!fake.calls().iter().any(|c| c.starts_with("unpin_path")));
+        }
     }
 
     /// NET-1・REPAIR-3・#2971: `AddAddress` の失敗後（quarantine つき）は veth と pin だけを回収し、プロセス内の
     /// 保持（アドレス・予約）には触れない。quarantine は `quarantine_only` の請求書で `delete_network` の解放を待つ。
     #[test]
     fn net1_reclaim_injected_add_address_keeps_quarantine() {
-        let claim = injected_claim(true, true, true);
+        let claim = injected_claim(true, true, true)
+            .with_pin_for_test(Some(crate::network::attach_claim::TEST_PIN));
         assert!(claim.quarantine_only().is_some());
         let report = reclaim_failed_attach_with(&Fake::default(), &claim, &netns_dir()).unwrap();
         assert_eq!(

@@ -147,3 +147,26 @@ fn net1_3347_member_reclaim_without_pin_identity_leaves_pin() {
     );
     assert!(!fake.calls().iter().any(|c| c.starts_with("unpin_path")));
 }
+
+/// NET-1・SEC-1・#6059: 識別子の無い記録でも、記録と同じ置き場に pin が無ければ回収済みになる。最初の照合の後に
+/// 置き場が差し替わっていれば断る。
+#[test]
+fn net1_6059_member_reclaim_without_pin_identity_succeeds_when_pin_absent() {
+    let claim = member_claim().with_pin_for_test(None);
+    let report = reclaim_member_with(&Fake::default(), &claim, &dir()).unwrap();
+    assert_eq!(
+        report.removed,
+        vec![
+            DeleteResource::Veth(host_of("c1")),
+            DeleteResource::Netns(pin("c1"))
+        ]
+    );
+
+    let fake = Fake {
+        dir_id_now: Some((8, 10)),
+        ..Fake::default()
+    };
+    let e = reclaim_attach_in(&fake, &claim, &netns_dir(), Some(DIR_ID)).unwrap_err();
+    assert_eq!(e.step, DeleteStep::UnpinNetns);
+    assert_eq!(e.report.leftover[0].0, DeleteResource::Netns(pin("c1")));
+}

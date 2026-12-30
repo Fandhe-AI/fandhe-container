@@ -529,7 +529,7 @@ fn commit_attached<N>(
         None => r,
     })
     // pin の識別子も控える（再起動後の記録だけからの detach が三者照合に使う。#3347）。
-    .map(|r| match att.pin_identity {
+    .map(|r| match &att.pin_identity {
         Some(pin) => r.with_pin(pin.id),
         None => r,
     });
@@ -730,6 +730,7 @@ where
         rec.pin().map(|id| CreatedPin {
             id,
             dir: dir.dir_id(),
+            boot: None,
         }),
         true,
         true,
@@ -3959,6 +3960,7 @@ mod tests {
             att.pin_identity = Some(CreatedPin {
                 id: PIN,
                 dir: (8, 90),
+                boot: None,
             });
             Ok(att)
         }

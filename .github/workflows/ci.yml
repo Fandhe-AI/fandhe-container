@@ -23,9 +23,9 @@ name: CI
 # platform-ci (ubuntu-24.04-arm) の 4 件と
 # rust-ci (ubuntu-24.04-arm) / * の 5 件が加わる。arm64 は #4771 の決定・#4807、rust-ci の arm64 は
 # ci.md「arm64 の `--all-features` の分離」）。workflow_dispatch では入力 legs（既定 ubuntu）で選んだ OS だけを回す
-# （2026-12-09 のオーナー判断。手動実行で全 OS を毎回回さない。ci.md「3 OS CI」）。platform-ci は分けない 1〜4 件
-# （x86_64 の ubuntu は常に含む）、rust-ci は arm64 の Linux を選んだときだけ 2 要素で、legs=ubuntu は 14 件、
-# legs=ubuntu+macos・ubuntu+windows は 15 件、legs=ubuntu+arm は 20 件、legs=all は 22 件。
+# （2026-12-09 のオーナー判断。手動実行で全 OS を毎回回さない。ci.md「3 OS CI」）。x86_64 の ubuntu は常に含む。
+# legs=all は push と同じ部分に分けて 25 件（繰り返し・ハングプローブの入力があれば分けず 22 件。#6109）。ほかの
+# legs は分けず、ubuntu は 14 件、ubuntu+macos・ubuntu+windows は 15 件、ubuntu+arm は 20 件（rust-ci の arm64 を含む）。
 # 2026-10-10 に macOS ランナーの同時実行枠（1 枠程度）待ちで全 PR の CI が詰まったため、
 # オーナー承認のもとで 3 OS のジョブを 2 段階で再構成した。
 # - 1 段階目（#1724）: rust-ci は ubuntu のみ・rust-ci-default-features と integration-test は
@@ -297,7 +297,7 @@ jobs:
   # 単一値として扱える。rust-ci（pull_request では ubuntu 1 要素、push（main）では arm64 の Linux を足した
   # 2 要素、workflow_dispatch では入力 legs で arm64 を選んだときだけ 2 要素の matrix）・platform-ci（pull_request では
   # x86_64 の ubuntu の部分 cargo-test を除く 3 部分の 3 要素、push（main）では 4 部分に macOS・Windows・
-  # arm64 の Linux を足した 7 要素、workflow_dispatch では入力 legs で選んだ OS の 1〜4 要素の matrix）は
+  # arm64 の Linux を足した 7 要素、workflow_dispatch では入力 legs で選んだ OS の 1〜7 要素の matrix）は
   # matrix の値ごとに別名のチェックが生成される。本 workflow 内の集約ジョブ
   # `ci-complete`（下部）は lint-docs・rust-ci・platform-ci・
   # bench-regression・cross-target-check の結果をまとめて fail-closed 判定する
@@ -467,7 +467,7 @@ jobs:
   # check-run 名は pull_request では `platform-ci (ubuntu-latest)` と、x86_64 の ubuntu を分けた
   # `platform-ci (ubuntu-latest, integration)`・`(ubuntu-latest, real-machine)` の 3 件（2026-12-01。
   # ci.md「x86_64 の ubuntu の leg の分割」）、push（main）ではそれに `platform-ci (ubuntu-latest, cargo-test)` と
-  # `platform-ci (<os>)` の 3 件を足した 7 件、workflow_dispatch では入力 legs で選んだ `platform-ci (<os>)` の 1〜4 件。
+  # `platform-ci (<os>)` の 3 件を足した 7 件、workflow_dispatch では入力 legs により 1〜7 件。
   # ruleset へは PR で出る 3 件だけを登録する（登録は main セッションが行う）。
   # 部分 cargo-test（既定 feature の `cargo test --workspace`）は pull_request の matrix に置かない（2026-12-09 の
   # オーナー判断。GitHub ホステッド runner の同時実行の上限への対策）。PR では `--all-features` の
@@ -615,14 +615,17 @@ jobs:
       matrix:
         # pull_request では ubuntu のみ、push（main）では 3 OS と arm64 の Linux、workflow_dispatch では入力 legs で
         # 選んだ OS（x86_64 の ubuntu は常に含む。上記コメント参照）。dispatch の JSON は legs の選択肢ごとのリテラルで、
-        # 入力値を式へ文字列として埋め込まない。choice の外の値は all と同じ 4 要素（狭めない側）へ倒れる。
+        # 入力値を式へ文字列として埋め込まない。choice の外の値は all と同じ要素（狭めない側）へ倒れる。
         # pull_request と push（main）では、PR のクリティカルパスを縮めるため x86_64 の ubuntu を 4 つの部分（part）に
         # 分ける（ci.md「x86_64 の ubuntu の leg の分割」。利用者の決定 2026-12-01）。pull_request は部分 cargo-test を
         # 置かない 3 要素（オーナー判断 2026-12-09。上の platform-ci の冒頭のコメント参照）。部分 checks は従来の名前
         # `platform-ci (ubuntu-latest)` を保ち、ほかは `platform-ci (ubuntu-latest, <部分名>)`。各ステップは下の env の
         # PART_* のフラグで自分の部分だけを実行し、フラグを持たない準備のステップ（checkout・toolchain・manifest の
-        # 検証・cargo build）は全部の leg で実行する。macOS・Windows・arm64 の Linux と workflow_dispatch の ubuntu は
-        # 部分 all の 1 本で全ステップを実行する（ハングプローブ・繰り返しの入力とジョブ上限の式は分けない 1 本の前提）。
+        # 検証・cargo build）は全部の leg で実行する。macOS・Windows・arm64 の Linux は部分 all の 1 本で全ステップを
+        # 実行する。workflow_dispatch の legs=all は末尾の push（main）のリテラルへ落ちて同じ部分に分かれる（分けない
+        # 1 本は上限の 35 分に届くため。#6109）。繰り返し・ハングプローブの入力があるときと、ほかの legs の ubuntu は
+        # 部分 all の 1 本のまま（それらのステップとジョブ上限の式は分けない 1 本の前提）。この入力の一覧が
+        # timeout-minutes の式の入力を含むことは make check-platform-ci-parts-selftest が確かめる。
         # 部分名とフラグの整合は先頭の「platform-ci の部分の指定の検証」が fail-closed に確かめる。
         # `&&` / `||` の三項相当は各分岐とも空でない文字列リテラルのため取り違えない。
         # github.event_name は GitHub が設定する値で、利用者の入力を含まない。inputs.legs は値の比較にだけ使う
@@ -639,6 +642,9 @@ jobs:
           && '[{"os": "ubuntu-latest", "part": "all", "name": "platform-ci (ubuntu-latest)"},
           {"os": "windows-latest", "part": "all", "name": "platform-ci (windows-latest)"}]'
           || github.event_name == 'workflow_dispatch'
+          && (inputs.repeat-test != '' || inputs.repeat-test-bin != '' || inputs.repeat-parallel
+          || inputs.repeat-filter != '' || inputs.repeat-user-scope || inputs.hang-probe
+          || inputs.reclaim-hang-probe != 'none' || inputs.scope-hang-probe != 'none')
           && '[{"os": "ubuntu-latest", "part": "all", "name": "platform-ci (ubuntu-latest)"},
           {"os": "macos-latest", "part": "all", "name": "platform-ci (macos-latest)"},
           {"os": "windows-latest", "part": "all", "name": "platform-ci (windows-latest)"},
@@ -677,9 +683,10 @@ jobs:
     # 例外は workflow_dispatch で repeat-user-scope と repeat-os=ubuntu-24.04-arm を選んだときの 90 分（#5643）。
     # 委譲スコープの繰り返しはジョブ開始から約 32〜34 分後に始まり、後続が約 5 分（2026-12-20 の main の run 3 件）かかるため。
     # 守る関係: ステップ上限 45 分 <= ジョブ上限 90 分 - 開始 約 34 分 - 後続 約 5 分 - 余裕 約 6 分
-    # x86_64 の ubuntu を部分に分けた leg（pull_request・push。2026-12-01）も上の ubuntu の 35 分のまま。各部分は
-    # 分ける前の 1 本より短く（実測は ci.md「x86_64 の ubuntu の leg の分割」）、上の開始時刻の値は分けない 1 本
-    # （workflow_dispatch）の前提
+    # x86_64 の ubuntu を部分に分けた leg（pull_request・push・workflow_dispatch の legs=all）も上の ubuntu の 35 分の
+    # まま。最長の部分 real-machine は 846〜1039 秒（2026-12-30 時点の main の成功 run の直近 8 件）で 17 分以上残る。
+    # 分けない 1 本は 1764〜2082 秒・打ち切り 1 件（legs=all の 6 件）で余裕が無い（#6109）。上の開始時刻の値は
+    # 分けない 1 本（workflow_dispatch の繰り返し・ハングプローブ）の前提
     # （実機前提のステップも回す〔#4892〕が上限は 60 分のまま。main の run は 1999〜2114 秒・#4810 の検証 run は
     # 2439 秒。container_grpc が約 39.7 分に始まるためハングすると watchdog より先にジョブ上限が効きうる。
     # 再評価条件: 成功 run が 3000 秒超、または行が残らないとき）
@@ -4253,7 +4260,7 @@ jobs:
   # rust-ci（pull_request は ubuntu 1 要素、push（main）は arm64 の Linux を足した 2 要素、workflow_dispatch は
   # 入力 legs で arm64 を選んだときだけ 2 要素）・
   # platform-ci（pull_request は x86_64 の ubuntu の部分 cargo-test を除く 3 部分の 3 要素、push（main）は 4 部分に
-  # macOS・Windows・arm64 の Linux を足した 7 要素、workflow_dispatch は入力 legs で選んだ OS の 1〜4 要素）は
+  # macOS・Windows・arm64 の Linux を足した 7 要素、workflow_dispatch は入力 legs で選んだ OS の 1〜7 要素）は
   # matrix ジョブのため、needs 上では OS ごとの結果ではなく
   # 1 つの result に集約される（いずれかの OS が失敗・キャンセルされれば全体が failure /
   # cancelled になる。fail-fast: false でも集約結果には影響しない）。したがって本ジョブは
@@ -4273,7 +4280,7 @@ jobs:
   # platform-ci (ubuntu-latest[, <部分名>]) 3 + bench-regression 1 + cross-target-check 1 = 16（部分 cargo-test は
   # main・dispatch のみ）、push（main）では
   # platform-ci が 7 件（x86_64 の ubuntu の 4 部分と macOS・Windows・arm64 の Linux）、rust-ci が arm64 の Linux の
-  # 5 件を足して 25、workflow_dispatch では入力 legs により 14（ubuntu）〜22（all）（冒頭コメントと一致させる）。
+  # 5 件を足して 25、workflow_dispatch では入力 legs により 14（ubuntu）〜25（all）（冒頭コメントと一致させる）。
   # 2 段階目の再構成（pull_request で macOS・Windows のネイティブランナーを使わない。オーナー承認）で、
   # ruleset から platform-ci (macos-latest)・platform-ci (windows-latest)・aarch64-linux-check を外し、
   # cross-target-check を足す（差し替えは main セッションが行う）。

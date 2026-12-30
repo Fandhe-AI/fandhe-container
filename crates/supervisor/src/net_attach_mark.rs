@@ -79,16 +79,6 @@ impl AttachMark {
         }
     }
 
-    /// 置き場にある印のコンテナ ID（ID として読めない名前は除く）。
-    pub(crate) fn list(dir: &Path) -> io::Result<Vec<ContainerId>> {
-        let mut ids = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let name = entry?.file_name();
-            ids.extend(name.to_str().and_then(|n| ContainerId::new(n).ok()));
-        }
-        Ok(ids)
-    }
-
     /// 接続先のネットワーク名と、プロセスの回収を確かめた後か。空（接続を頼む前に止まった）なら `None`。
     pub(crate) fn read(&self) -> io::Result<Option<(NetworkName, bool)>> {
         let mut buf = [0; MAX_LEN];

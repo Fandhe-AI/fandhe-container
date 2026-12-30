@@ -2816,6 +2816,31 @@ fn net1_core2_3074_failure_before_attach_never_attaches() {
     }
 }
 
+/// NET-1・CORE-2・SEC-1: 終わったコンテナの記録での start は、予約の前に断られ、接続も切り離しも頼まない。記録は変わらない。
+#[test]
+fn net1_core2_3074_stopped_container_never_attaches() {
+    let env = Env::new("attstopped");
+    let status = ContainerStatus::stopped(cid(&env.id), Some(7));
+    let create = CreateStateRequest::new(status, env.base.join("bundle")).unwrap();
+    env.store.create(&create).unwrap();
+    let calls = new_calls();
+    let launcher = FakeLauncher::new(&calls);
+    let (d, l) = attaching_deps(&env, &calls, launcher, Err(ErrorCode::Internal));
+    let got = start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new());
+    assert_eq!(
+        got.err(),
+        Some(exit_code_for(ErrorCode::FailedPrecondition))
+    );
+    let calls = calls_of(&calls);
+    assert!(!calls.contains(&"attach"), "{calls:?}");
+    assert!(!calls.contains(&"detach"), "{calls:?}");
+    let status = env.record(&env.id).status().clone();
+    assert_eq!(
+        (status.state(), status.exit_code(), l.launches()),
+        (ContainerState::Stopped, Some(7), 0)
+    );
+}
+
 const ENV_DETACH_FAILURE: &str = "FANDHE_TEST_3074_DETACH_FAILURE";
 
 /// NET-1・CORE-2・REPAIR-4・ERR-1: 巻き戻しの切り離しも失敗したら、報告は元の失敗のまま、終了コードは INTERNAL で、手順書を
@@ -2844,7 +2869,7 @@ fn net1_repair4_3074_failed_detach_is_told_and_the_next_start_can_retry() {
     let guide = "docs/setup/network-reclaim-recovery.md";
     let line = |code| {
         format!(
-            r#"{{"component":"supervisor","event":"network_attachment_left","code":"{code}","detail":"the network attachment may remain; start the container again, or see {guide}"}}"#
+            r#"{{"component":"supervisor","event":"network_attachment_left","code":"{code}","detail":"the network attachment may remain; start the container again, or another one on the same network if this one has stopped, or see {guide}"}}"#
         )
     };
     // 切り離しの失敗のコード 3 つと、最後は結果を得られないとき。
@@ -2956,8 +2981,12 @@ fn net1_sup1_3074_last_exit_detaches_once_and_keeps_the_exit_record() {
     let out = reap::output_within(&mut cmd, reap::reap_within()).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(out.status.success(), "{stderr}");
+    // 終わったコンテナは start し直せないので、同じネットワークのほかのコンテナの start も案内する。
+    let guide = "docs/setup/network-reclaim-recovery.md";
     let left = |code| {
-        format!(r#"{{"component":"supervisor","event":"network_attachment_left","code":"{code}""#)
+        format!(
+            r#"{{"component":"supervisor","event":"network_attachment_left","code":"{code}","detail":"the network attachment may remain; start the container again, or another one on the same network if this one has stopped, or see {guide}"}}"#
+        )
     };
     let metrics = |ok, failed| {
         format!(

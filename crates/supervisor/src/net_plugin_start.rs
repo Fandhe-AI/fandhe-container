@@ -21,6 +21,13 @@ const ATTACH_RESERVE: Duration = Duration::from_secs(9);
 /// ほかのコンテナの孤児の回収にかける上限。応答しない孤児があっても、この start の接続の時間を残す。
 const ORPHAN_BUDGET: Duration = Duration::from_secs(4);
 
+/// 孤児を探すとき、1 回の start が見る印の置き場の名前の数の上限（SEC-1・REPAIR-5）。
+///
+/// - 動いているコンテナの印・別のネットワークの印・ID として読めない名前も数える
+/// - 1 ネットワークのコンテナの上限（net の `MAX_MEMBERS_PER_NETWORK`。256）の 16 ネットワーク分。監視プロセスを
+///   1 つずつ持つコンテナが 1 台で同時に動く数より十分大きいので、壊れた置き場でだけ効く
+const MAX_SCANNED_NAMES: usize = 4096;
+
 /// 残り得る接続の持ち主（知らせの文を分けるため）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftBehind {
@@ -48,7 +55,7 @@ impl StartAttachment {
     /// `id` を `network` へ接続し、参加する netns を返す。成功と、残り得る失敗のときだけ接続を覚える。
     ///
     /// - 前提: `id` の起動権の予約を握っている。`store` は `client` と同じ状態ルートのもの
-    /// - `note_left`: 接続が残り得ると分かるたびに、持ち主と code で呼ぶ（人の手での回収が要り得る）。
+    /// - `note_left`: 接続が残り得ると分かったら、持ち主と code で呼ぶ（人の手での回収が要り得る）。`Orphan` は code ごとに 1 回。
     ///   `ThisContainer` の `AlreadyExists` は、別のネットワークに残った接続と DNS 名の衝突の両方で返る
     /// - エラー: 前の supervisor が切り離しを終えていなければ `FailedPrecondition`、印を読めなければ `Internal`。
     ///   どちらも何も頼まない
@@ -81,8 +88,13 @@ impl StartAttachment {
         }
         mark.write(&network).map_err(mark_error)?;
         let orphans_until = before.min(Instant::now() + ORPHAN_BUDGET);
-        reclaim_orphans(&client, store, &dir, &network, orphans_until, |code| {
-            note_left(LeftBehind::Orphan, code);
+        // 知らせは code ごとに 1 回。start のログの枠（64 行）を孤児の数だけ使うと、ほかの行が捨てられる（REPAIR-4）。
+        let mut told = Vec::new();
+        reclaim_orphans(&client, store, &dir, &network, id, orphans_until, |code| {
+            if !told.contains(&code) {
+                told.push(code);
+                note_left(LeftBehind::Orphan, code);
+            }
         });
         let result = client.attach(&network, id, None, until);
         if let Err(E::Rejected(code @ (ErrorCode::FailedPrecondition | ErrorCode::AlreadyExists))) =
@@ -135,7 +147,10 @@ fn detach_from(
     }
 }
 
-/// `network` の孤児を `until` まで順に外す。外せなかった分は `note` へ code を渡し、印を残して次へ進む。
+/// `network` の孤児（`own` の印は除く）を順に外す。外せなかった分は `note` へ code を渡し、印を残して次へ進む。
+///
+/// 印は溜めずに 1 つずつ読んで処理し、`until`（`Timeout`）か [`MAX_SCANNED_NAMES`]（`ResourceExhausted`）で打ち切る。読みながら
+/// 消すので飛ばされる印があり得るが、残った印は次の start が見る。
 ///
 /// 孤児は、印のロックを取れて（持ち主の supervisor が居ない）、プロセスの回収を確かめた印があるか、コンテナの記録が無いもの。
 /// 記録の状態は見ない。`Stopped` でも、起動し直しの途中で supervisor が落ちてプロセスだけが生きていることがある（SEC-1）。
@@ -145,16 +160,29 @@ fn reclaim_orphans(
     store: &dyn StateStore,
     dir: &Path,
     network: &NetworkName,
+    own: &ContainerId,
     until: Instant,
     mut note: impl FnMut(ErrorCode),
 ) {
-    let Ok(ids) = AttachMark::list(dir) else {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return note(ErrorCode::Internal);
     };
-    for id in ids {
+    for (seen, entry) in entries.enumerate() {
+        let Ok(name) = entry.map(|e| e.file_name()) else {
+            return note(ErrorCode::Internal);
+        };
+        if name == own.as_str() {
+            continue;
+        }
+        if seen >= MAX_SCANNED_NAMES {
+            return note(ErrorCode::ResourceExhausted);
+        }
         if Instant::now() >= until {
             return note(ErrorCode::Timeout);
         }
+        let Some(id) = name.to_str().and_then(|n| ContainerId::new(n).ok()) else {
+            continue;
+        };
         let mark = match AttachMark::lock(dir, &id, false, Instant::now()) {
             Ok(Some(mark)) => mark,
             Ok(None) => continue,

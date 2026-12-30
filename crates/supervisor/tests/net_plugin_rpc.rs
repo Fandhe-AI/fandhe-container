@@ -1128,7 +1128,7 @@ fn net1_sec1_3074_unreadable_mark_is_kept_and_told() {
     let f = Fixture::new("badmark");
     let store = f.records();
     drop(start(f.client("err:NOT_FOUND"), &store, "app", ample()));
-    let bad = ("bad", "front exi");
+    let (bad, bad2) = (("bad", "front exi"), ("bad2", "front exi"));
     f.leave_mark(bad.0, bad.1);
 
     let (_, code, notes) = start(f.client(""), &store, "bad", ample());
@@ -1136,13 +1136,60 @@ fn net1_sec1_3074_unreadable_mark_is_kept_and_told() {
     assert_eq!(f.requests(), "");
     assert_eq!(f.marks(), marks(&[bad]));
 
+    // 同じ code の知らせは、印がいくつあっても 1 回だけ。
+    f.leave_mark(bad2.0, bad2.1);
     let (_app, code, notes) = start(f.client("ok"), &store, "app", ample());
     assert_eq!(
         (code, notes),
         (None, vec![(LeftBehind::Orphan, ErrorCode::Internal)])
     );
     assert_eq!(f.targets(), ["attach front/app"]);
-    assert_eq!(f.marks(), marks(&[("app", "front"), bad]));
+    assert_eq!(f.marks(), marks(&[("app", "front"), bad, bad2]));
+}
+
+/// NET-1・SEC-1・REPAIR-4・REPAIR-5: 孤児を探すのは、置き場の名前 4096 個までと期限まで。ID として読めない名前も数える。
+/// 打ち切ったら 1 回だけ知らせて何も消さず、この start の接続は進む。自分の印だけなら、期限を過ぎていても知らせない。
+#[test]
+fn net1_repair5_3074_orphan_scan_stops_at_the_count_and_the_deadline() {
+    let f = Fixture::new("orphanscan");
+    let store = f.records();
+    let tight = || Instant::now() + Duration::from_secs(9);
+    // 印の置き場は最初の接続が作る。
+    let (mut app, code, notes) = start(f.client("ok ok"), &store, "app", ample());
+    assert_eq!((code, notes), (None, vec![]));
+    app.detach().expect("detach app");
+    // (置いておく読めない名前の数, 探す期限が過ぎているか)。自分の印を足して 4096 個までは見終える。
+    let mut names = 0;
+    let mut told = Vec::new();
+    for (total, overdue) in [
+        (0, true),
+        (1, true),
+        (4095, false),
+        (4097, false),
+        (4097, true),
+    ] {
+        for n in names..total {
+            fs::write(f.marks_dir().join(format!("not an id {n}")), "front exited").expect("name");
+        }
+        names = total;
+        let until = if overdue { tight() } else { ample() };
+        let (mut app, code, notes) = start(f.client("ok ok"), &store, "app", until);
+        assert_eq!(code, None, "{total}");
+        assert_eq!(f.targets(), ["attach front/app"], "{total}");
+        app.detach().expect("detach app");
+        let left = fs::read_dir(f.marks_dir()).expect("marks").count();
+        assert_eq!(left, total);
+        told.push((total, notes));
+    }
+    let orphan = |code| vec![(LeftBehind::Orphan, code)];
+    let want = [
+        (0, vec![]),
+        (1, orphan(ErrorCode::Timeout)),
+        (4095, vec![]),
+        (4097, orphan(ErrorCode::ResourceExhausted)),
+        (4097, orphan(ErrorCode::Timeout)),
+    ];
+    assert_eq!(told, want);
 }
 
 /// SEC-1・PLUG-12: 印の置き場が symlink・他者に開いた権限なら、何も頼まずに断る。

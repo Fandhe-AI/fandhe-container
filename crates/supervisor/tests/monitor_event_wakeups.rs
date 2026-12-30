@@ -222,6 +222,7 @@ fn sup1_sleeping_monitor_wakes_on_each_event() {
         seccomp: None,
         kill_all_on_init_exit: false,
         placement: None,
+        network: None,
     };
     let (running, control) = install(&tmp.0, &id, running, &stop, None);
     assert!(

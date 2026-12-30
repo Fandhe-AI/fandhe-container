@@ -23,7 +23,8 @@
 //! - 入口と特権: [`start_entry`]・[`start_contract`]・`id_model`（TASK-157 追補。CORE-6・SEC-5。実機確認は #1621）、
 //!   [`privilege`]（TASK-171.1.2・TASK-171.1.3）、[`launcher`]（TASK-171 追補。hash / 署名照合は v0.1 ではしない決定〔#2661〕。実機検証〔#538・#539〕は未実施）。
 //! - [`net_plugin_launch`]（plugin-net の起動前の検証。#4725。PLUG-11・SUP-14）・`net_plugin_rpc`（その RPC の client。feature `net-plugin`。
-//!   NET-1・PLUG-1）・`net_plugin_start`（start の接続と、失敗したときの切り離し。同 feature）。
+//!   NET-1・PLUG-1）・`net_plugin_start`（start の接続と、失敗・最後の終了・孤児の回収での切り離し。同 feature）・
+//!   `net_attach_mark`（接続ごとの印。同 feature）。
 //! - [`control`]（TASK-157 追補・TASK-63.3 の kind 9。SUP-4・REPAIR-2・SEC-1）・`attach_io`（TASK-63.3。CRI-6・SUP-3）・
 //!   `user_scope`（CORE-3・CORE-4）・`vm_keeper`（TASK-191。plugin-macos を常駐させ VM の喪失を検出する。CLI は macOS の start・kill を中継する〔#2281〕。MAC-4・PLUG-12）。
 
@@ -79,6 +80,8 @@ pub mod launcher_probe;
 pub mod log_pipeline;
 pub mod logs;
 mod monitor_wait;
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "net-plugin"))]
+mod net_attach_mark;
 pub mod net_error;
 pub mod net_plugin_launch;
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "net-plugin"))]

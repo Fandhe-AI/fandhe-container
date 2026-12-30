@@ -242,6 +242,7 @@ fn start_with(tag: &str, policy: &str, gated: bool) -> Rig {
         seccomp: None,
         kill_all_on_init_exit: false,
         placement: None,
+        network: None,
     };
     let (running, handle) = install(&root, &id, running, &stop, None);
     assert!(handle.failure().is_none(), "control channel install failed");

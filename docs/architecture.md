@@ -20,7 +20,7 @@ workspace は次の層に分けられる。
 4. **実行層を使う core 側 crate**: `supervisor`（コンテナごとの監視プロセス）・`oci`（イメージ管理）・`gpu`（CDI）・`net`（netlink/nftables）・`stack`（TOML スキーマ）
 5. **入口**: `cli`（統一 CLI）。独立ツールとして `compose-convert`（`compose.yaml` → TOML 変換）が別枠である
 6. **plugin 境界の外側（バックエンド実装ライブラリ）**: `cri`・`platform-macos`・`platform-windows`・`microvm`。PLUG-1 上は「core」ではなく、対応する plugin バイナリから呼ばれる実装本体
-7. **plugin バイナリ（別プロセス）**: `plugin-cri`・`plugin-macos`・`plugin-microvm`・`plugin-mcp`・`plugin-net`。UDS 境界（PLUG-2）を越えて 6. の実装ライブラリを動かす（`plugin-net` は 4. の `net` を動かす設計で、create_network・delete_network・attach・detach の受け口は実装済み（D11 の記録つき経路。#4723・#4724）。supervisor の start からは attach と失敗のときの detach だけを呼ぶ〔feature `net-plugin`・既定は無効。#3074〕。bridge の定義は rootful の `network create` が書く〔#5826〕）
+7. **plugin バイナリ（別プロセス）**: `plugin-cri`・`plugin-macos`・`plugin-microvm`・`plugin-mcp`・`plugin-net`。UDS 境界（PLUG-2）を越えて 6. の実装ライブラリを動かす（`plugin-net` は 4. の `net` を動かす設計で、create_network・delete_network・attach・detach の受け口は実装済み（D11 の記録つき経路。#4723・#4724）。supervisor は、start の attach と、start の失敗・最後の終了・孤児の回収の detach を呼ぶ〔feature `net-plugin`・既定は無効。create_network・delete_network はまだ呼ばない。#3074〕。bridge の定義は rootful の `network create` が書く〔#5826〕）
 8. **Windows ホストの起動役（plugin 境界の外）**: `plugin-windows`（bin `fandhe-container-windows-host`）。UDS 境界を持たず、`wsl.exe` で WSL2 ゲスト内の CLI へ中継する（#2230 の D2・D7。中継の実装は #4674）
 
 `guest-init`（`fandhe-container-guest-init`）は macOS ゲスト VM の initrd に入れる PID 1 で、ホスト側の層には属さない「ゲスト資産」である（crate-naming.md の表 #20。#1823・#1875）。通常の依存を持たず（std のみ）、`platform-macos` への依存は契約の照合試験（`tests/contract.rs`）のための `[dev-dependencies]` のみ。ホスト側の `plugin-macos` は中継フレーム（`frame` モジュール）を共有するため `guest-init` に通常依存する（#2281）。

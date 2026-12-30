@@ -24,7 +24,8 @@ use fandhe_container_core::plugin_trust::{
 };
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
-    ContainerId, ErrorCode, IpCidr, ListStateRequest, NetworkName, StateStore as _, TraitError,
+    ContainerId, ContainerStatus, CreateStateRequest, ErrorCode, IpCidr, ListStateRequest,
+    NetworkName, StateStore, TraitError,
 };
 use fandhe_container_plugin::{
     ControlMessage, FRAME_HEADER_LEN, Frame, FrameHeader, JsonLinesPeerAuthObserver,
@@ -35,7 +36,7 @@ use fandhe_container_plugin::{
 };
 use fandhe_container_supervisor::net_plugin_launch::verify_net_plugin_in_for_test;
 use fandhe_container_supervisor::net_plugin_rpc::{NetPluginClient, NetPluginRpcError};
-use fandhe_container_supervisor::net_plugin_start::StartAttachment;
+use fandhe_container_supervisor::net_plugin_start::{LeftBehind, StartAttachment};
 #[cfg(target_os = "linux")]
 use fandhe_container_supervisor::privilege::{CapMask, parse_proc_status};
 
@@ -157,6 +158,7 @@ impl Fixture {
     fn client(&self, script: &str) -> NetPluginClient {
         fs::write(self.run.join("script"), script).expect("script");
         fs::write(self.log(), "").expect("log");
+        fs::write(self.run.join("targets"), "").expect("targets");
         self.client_at(self.state_root(), OneShotTimeout::default().as_duration())
             .expect("client")
     }
@@ -165,6 +167,43 @@ impl Fixture {
     fn requests(&self) -> String {
         let log = fs::read_to_string(self.log()).expect("read log");
         log.lines().collect::<Vec<_>>().join(" ")
+    }
+
+    /// plugin が受けた接続と切り離しを、`種類 ネットワーク/コンテナ` の行にして名前の順で返す。
+    fn targets(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.run.join("targets")).expect("read targets");
+        let mut lines: Vec<_> = log.lines().map(str::to_owned).collect();
+        lines.sort();
+        lines
+    }
+
+    /// 接続の印の置き場。
+    fn marks_dir(&self) -> PathBuf {
+        self.state_root().join("@plugin-net/attached")
+    }
+
+    /// 残っている印を (コンテナ ID, 中身) にして名前の順で返す。
+    fn marks(&self) -> Vec<(String, String)> {
+        let entries = fs::read_dir(self.marks_dir()).expect("marks");
+        let mut marks: Vec<_> = entries
+            .map(|e| {
+                let e = e.expect("entry");
+                let name = e.file_name().into_string().expect("name");
+                (name, fs::read_to_string(e.path()).expect("mark"))
+            })
+            .collect();
+        marks.sort();
+        marks
+    }
+
+    /// 前の supervisor が落ちて残した印（ロックは外れている）を置く。
+    fn leave_mark(&self, id: &str, network: &str) {
+        fs::write(self.marks_dir().join(id), network).expect("leave a mark");
+    }
+
+    /// コンテナの記録のストア。偽の plugin が見る状態ルートとは分ける（あちらは空のままと照合する）。
+    fn records(&self) -> FileStateStore {
+        self.store_at(self.run.join("r"))
     }
 
     /// 監査へ送ろうとした拒否の件数。client は記録先なし（`Unavailable`）なので、すべて失敗に数えられる。
@@ -367,6 +406,26 @@ fn fake_plugin_child() {
     };
     let mut log = fs::OpenOptions::new().append(true).open(log).expect("open");
     writeln!(log, "{kind}").expect("append");
+    let target = match &body {
+        NetworkRequest::Attach(b) => Some((&b.network, &b.container)),
+        NetworkRequest::Detach(b) => Some((&b.network, &b.container)),
+        _ => None,
+    };
+    if let Some((network, container)) = target {
+        let targets = run.join("targets");
+        let mut targets = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(targets)
+            .expect("open");
+        writeln!(
+            targets,
+            "{kind} {}/{}",
+            network.as_str(),
+            container.as_str()
+        )
+        .expect("append");
+    }
 
     let script = fs::read_to_string(run.join("script")).expect("script");
     let word = script
@@ -821,21 +880,24 @@ fn plug12_3074_untrusted_socket_dir_is_rejected() {
 }
 
 /// NET-1・SEC-1・REPAIR-5: start の接続は、残り得るときだけ覚えて 1 回だけ外す。前の接続の残りで断られたときだけ手動回収の
-/// 知らせを呼ぶ。切り離しの `NOT_FOUND` は成功、ほかの失敗は残り得るとして返す。
+/// 知らせを呼ぶ。切り離しの `NOT_FOUND` は成功、ほかの失敗は残り得るとして返す。印は、残り得る間だけ残る。
 #[test]
 fn net1_3074_start_attachment_is_detached_once_when_it_may_remain() {
     use ErrorCode::{AlreadyExists, FailedPrecondition, Internal, NotFound, Unavailable};
     let f = Fixture::new("start");
-    // (台本, 接続の結果, 知らせ, 切り離しの結果, plugin が受けた要求)
-    for (script, attached, note, detached, requests) in [
-        ("ok ok", None, None, None, "attach detach"),
-        ("ok err:NOT_FOUND", None, None, None, "attach detach"),
+    let store = f.records();
+    let mark = marks(&[("app", "front exited")]);
+    // (台本, 接続の結果, 知らせ, 切り離しの結果, plugin が受けた要求, 印が残るか)
+    for (script, attached, note, detached, requests, left) in [
+        ("ok ok", None, None, None, "attach detach", false),
+        ("ok err:NOT_FOUND", None, None, None, "attach detach", false),
         (
             "ok err:INTERNAL",
             None,
             None,
             Some(Internal),
             "attach detach",
+            true,
         ),
         // 結果不明の後の切り離しも失敗（`MayRemainAttached`）。巻き戻しでもう一度頼む。
         (
@@ -844,10 +906,18 @@ fn net1_3074_start_attachment_is_detached_once_when_it_may_remain() {
             None,
             None,
             "attach detach detach",
+            false,
         ),
         // client が外し終えた失敗と、何も残さない拒否では、もう切り離さない。
-        ("close ok", Some(Unavailable), None, None, "attach detach"),
-        ("err:NOT_FOUND", Some(NotFound), None, None, "attach"),
+        (
+            "close ok",
+            Some(Unavailable),
+            None,
+            None,
+            "attach detach",
+            false,
+        ),
+        ("err:NOT_FOUND", Some(NotFound), None, None, "attach", false),
         // 切り離してやり直しても断られた（別のネットワークに残った接続など）。外すべき接続は作っていない。
         (
             "err:ALREADY_EXISTS err:NOT_FOUND err:ALREADY_EXISTS",
@@ -855,6 +925,7 @@ fn net1_3074_start_attachment_is_detached_once_when_it_may_remain() {
             Some(AlreadyExists),
             None,
             "attach detach attach",
+            false,
         ),
         (
             "err:FAILED_PRECONDITION err:FAILED_PRECONDITION",
@@ -862,11 +933,14 @@ fn net1_3074_start_attachment_is_detached_once_when_it_may_remain() {
             Some(FailedPrecondition),
             None,
             "attach detach",
+            true,
         ),
     ] {
         let mut start = StartAttachment::default();
         let mut noted = None;
-        let got = start.attach(f.client(script), net(), &app(), ample(), |code| {
+        let client = f.client(script);
+        let got = start.attach(client, &store, net(), &app(), ample(), |whose, code| {
+            assert_eq!(whose, LeftBehind::ThisContainer, "{script}");
             noted = Some(code);
         });
         assert_eq!(got.err().map(|e| e.code()), attached, "{script}");
@@ -876,7 +950,271 @@ fn net1_3074_start_attachment_is_detached_once_when_it_may_remain() {
         // 覚えは 1 回で消える。
         assert!(start.detach().is_ok(), "{script}");
         assert_eq!(f.requests(), requests, "{script}");
+        assert_eq!(
+            f.marks(),
+            if left { mark.clone() } else { vec![] },
+            "{script}"
+        );
+        let _ = fs::remove_file(f.marks_dir().join("app"));
     }
+}
+
+/// 印の一覧の期待値。
+fn marks(want: &[(&str, &str)]) -> Vec<(String, String)> {
+    want.iter()
+        .map(|(id, network)| ((*id).to_owned(), (*network).to_owned()))
+        .collect()
+}
+
+/// `id` を `front` へ接続する。戻り値は、接続の覚え・結果の code・知らせ。
+fn start(
+    client: NetPluginClient,
+    store: &dyn StateStore,
+    id: &str,
+    until: Instant,
+) -> (
+    StartAttachment,
+    Option<ErrorCode>,
+    Vec<(LeftBehind, ErrorCode)>,
+) {
+    let (mut start, mut notes) = (StartAttachment::default(), Vec::new());
+    let id = ContainerId::new(id).expect("id");
+    let got = start.attach(client, store, net(), &id, until, |whose, code| {
+        notes.push((whose, code));
+    });
+    (start, got.err().map(|e| e.code()), notes)
+}
+
+/// NET-1・CORE-1・SEC-1: 次の start は、同じネットワークの孤児（回収を確かめた印があるか、記録が無い）だけを自分の接続の
+/// 前に外す。回収を確かめていないもの（記録が `Stopped` でも、起動し直しの途中で supervisor が落ちてプロセスだけが生きて
+/// いることがある）・持ち主の supervisor が生きているもの・別のネットワークのものには触れない。
+#[test]
+fn net1_sec1_3074_next_start_reclaims_only_the_orphans() {
+    let f = Fixture::new("orphans");
+    let store = f.records();
+    for id in ["exited", "stopped", "running", "held"] {
+        let cid = ContainerId::new(id).expect("id");
+        let status = match id {
+            "running" => ContainerStatus::running(cid, NonZeroU32::new(4242)),
+            _ => ContainerStatus::stopped(cid, Some(0)),
+        };
+        let bundle = f.run.join("bundle");
+        store
+            .create(&CreateStateRequest::new(status, bundle).expect("request"))
+            .expect("record");
+    }
+    // 再起動のバックオフ中と同じ、記録が `Stopped` でも持ち主が生きている接続。
+    let (mut held, code, notes) = start(f.client("ok"), &store, "held", ample());
+    assert_eq!((code, notes), (None, vec![]));
+    // 外さずに終わった supervisor の印は、中身を残したままロックだけが外れる。
+    let (crashed, code, notes) = start(f.client("ok"), &store, "gone", ample());
+    assert_eq!((code, notes), (None, vec![]));
+    drop(crashed);
+    assert_eq!(f.marks(), marks(&[("gone", "front"), ("held", "front")]));
+    for (id, network) in [
+        ("exited", "front exited"),
+        ("stopped", "front"),
+        ("running", "front"),
+        ("elsewhere", "back exited"),
+        ("empty", ""),
+    ] {
+        f.leave_mark(id, network);
+    }
+
+    let (mut app, code, notes) = start(f.client("ok ok ok"), &store, "app", ample());
+    assert_eq!((code, notes), (None, vec![]));
+    assert_eq!(f.requests(), "detach detach attach");
+    assert_eq!(
+        f.targets(),
+        [
+            "attach front/app",
+            "detach front/exited",
+            "detach front/gone"
+        ]
+    );
+    let kept = [
+        ("elsewhere", "back exited"),
+        ("held", "front"),
+        ("running", "front"),
+        ("stopped", "front"),
+    ];
+    assert_eq!(f.marks(), marks(&[&[("app", "front")], &kept[..]].concat()));
+
+    f.client("ok ok");
+    held.detach().expect("detach held");
+    app.detach().expect("detach app");
+    assert_eq!(f.targets(), ["detach front/app", "detach front/held"]);
+    assert_eq!(f.marks(), marks(&[kept[0], kept[2], kept[3]]));
+}
+
+/// NET-1・REPAIR-4・REPAIR-5: 孤児を外せなくても start の接続は進み、code を知らせて印を残す。その次の start が片付ける。
+/// 回収の時間が無ければ孤児には触れず、時間切れを知らせる。
+#[test]
+fn net1_repair5_3074_failed_orphan_is_told_and_left_to_the_next_start() {
+    let f = Fixture::new("orphanfail");
+    let store = f.records();
+    drop(start(f.client("ok"), &store, "gone", ample()));
+    let gone = ("gone", "front");
+    // 回収の後に残す 9 秒しか無い期限と、外すのを断られる場合。
+    let tight = || Instant::now() + Duration::from_secs(9);
+    for (script, until, code) in [
+        ("ok ok", tight(), ErrorCode::Timeout),
+        ("err:INTERNAL ok ok", ample(), ErrorCode::Internal),
+    ] {
+        let (mut app, failed, notes) = start(f.client(script), &store, "app", until);
+        assert_eq!(failed, None, "{script}");
+        assert_eq!(notes, [(LeftBehind::Orphan, code)], "{script}");
+        assert_eq!(f.marks(), marks(&[("app", "front"), gone]), "{script}");
+        app.detach().expect("detach app");
+        assert_eq!(f.marks(), marks(&[gone]), "{script}");
+    }
+
+    let (_app, code, notes) = start(f.client("err:NOT_FOUND ok"), &store, "app", ample());
+    assert_eq!((code, notes), (None, vec![]));
+    assert_eq!(f.targets(), ["attach front/app", "detach front/gone"]);
+    assert_eq!(f.marks(), marks(&[("app", "front")]));
+}
+
+/// NET-1・SEC-1: 同じ ID の前の接続が別のネットワークに残っていれば、先にそこから外す。外せなければ接続せず、印は元の
+/// ネットワークを指したまま残る。前の supervisor が生きている間は、何も頼まずに断る。
+#[test]
+fn net1_sec1_3074_previous_attachment_of_the_same_id_is_settled_first() {
+    let f = Fixture::new("previous");
+    let store = f.records();
+    drop(start(f.client("err:NOT_FOUND"), &store, "app", ample()));
+    assert_eq!(f.marks(), []);
+    f.leave_mark("app", "back");
+    let (_, code, notes) = start(f.client("err:INTERNAL"), &store, "app", ample());
+    assert_eq!(code, Some(ErrorCode::Internal));
+    assert_eq!(notes, [(LeftBehind::ThisContainer, ErrorCode::Internal)]);
+    assert_eq!(f.targets(), ["detach back/app"]);
+    assert_eq!(f.marks(), marks(&[("app", "back")]));
+
+    let (mut first, code, notes) = start(f.client("ok ok"), &store, "app", ample());
+    assert_eq!((code, notes), (None, vec![]));
+    assert_eq!(f.targets(), ["attach front/app", "detach back/app"]);
+    assert_eq!(f.marks(), marks(&[("app", "front")]));
+
+    // 前の持ち主を待つ時間が過ぎている期限。
+    let until = Instant::now() + Duration::from_secs(9);
+    let mut second = StartAttachment::default();
+    let e = second
+        .attach(f.client(""), &store, net(), &app(), until, |_, _| {
+            panic!("nothing is left behind")
+        })
+        .expect_err("the previous owner is alive");
+    assert_eq!(
+        (e.code(), e.message()),
+        (
+            ErrorCode::FailedPrecondition,
+            "the previous supervisor of this container has not finished detaching its network; start it again later"
+        )
+    );
+    assert_eq!(f.requests(), "");
+
+    f.client("ok");
+    first.detach().expect("detach");
+    assert_eq!(f.marks(), []);
+    // 同じネットワークの前の印から始めても、動いている間は「回収を確かめた」と書かれていない。
+    f.leave_mark("app", "front exited");
+    let (_second, code, notes) = start(f.client("ok"), &store, "app", ample());
+    assert_eq!((code, notes), (None, vec![]));
+    assert_eq!(f.marks(), marks(&[("app", "front")]));
+}
+
+/// NET-1・SEC-1・REPAIR-4: 読めない印は、残りの手がかりとして残す。同じ ID の start は何も頼まずに断り、ほかの start は知らせて進む。
+#[test]
+fn net1_sec1_3074_unreadable_mark_is_kept_and_told() {
+    let f = Fixture::new("badmark");
+    let store = f.records();
+    drop(start(f.client("err:NOT_FOUND"), &store, "app", ample()));
+    let (bad, bad2) = (("bad", "front exi"), ("bad2", "front exi"));
+    f.leave_mark(bad.0, bad.1);
+
+    let (_, code, notes) = start(f.client(""), &store, "bad", ample());
+    assert_eq!((code, notes), (Some(ErrorCode::Internal), vec![]));
+    assert_eq!(f.requests(), "");
+    assert_eq!(f.marks(), marks(&[bad]));
+
+    // 同じ code の知らせは、印がいくつあっても 1 回だけ。
+    f.leave_mark(bad2.0, bad2.1);
+    let (_app, code, notes) = start(f.client("ok"), &store, "app", ample());
+    assert_eq!(
+        (code, notes),
+        (None, vec![(LeftBehind::Orphan, ErrorCode::Internal)])
+    );
+    assert_eq!(f.targets(), ["attach front/app"]);
+    assert_eq!(f.marks(), marks(&[("app", "front"), bad, bad2]));
+}
+
+/// NET-1・SEC-1・REPAIR-4・REPAIR-5: 孤児を探すのは、置き場の名前 4096 個までと期限まで。ID として読めない名前も数える。
+/// 打ち切ったら 1 回だけ知らせて何も消さず、この start の接続は進む。自分の印だけなら、期限を過ぎていても知らせない。
+#[test]
+fn net1_repair5_3074_orphan_scan_stops_at_the_count_and_the_deadline() {
+    let f = Fixture::new("orphanscan");
+    let store = f.records();
+    let tight = || Instant::now() + Duration::from_secs(9);
+    // 印の置き場は最初の接続が作る。
+    let (mut app, code, notes) = start(f.client("ok ok"), &store, "app", ample());
+    assert_eq!((code, notes), (None, vec![]));
+    app.detach().expect("detach app");
+    // (置いておく読めない名前の数, 探す期限が過ぎているか)。自分の印を足して 4096 個までは見終える。
+    let mut names = 0;
+    let mut told = Vec::new();
+    for (total, overdue) in [
+        (0, true),
+        (1, true),
+        (4095, false),
+        (4097, false),
+        (4097, true),
+    ] {
+        for n in names..total {
+            fs::write(f.marks_dir().join(format!("not an id {n}")), "front exited").expect("name");
+        }
+        names = total;
+        let until = if overdue { tight() } else { ample() };
+        let (mut app, code, notes) = start(f.client("ok ok"), &store, "app", until);
+        assert_eq!(code, None, "{total}");
+        assert_eq!(f.targets(), ["attach front/app"], "{total}");
+        app.detach().expect("detach app");
+        let left = fs::read_dir(f.marks_dir()).expect("marks").count();
+        assert_eq!(left, total);
+        told.push((total, notes));
+    }
+    let orphan = |code| vec![(LeftBehind::Orphan, code)];
+    let want = [
+        (0, vec![]),
+        (1, orphan(ErrorCode::Timeout)),
+        (4095, vec![]),
+        (4097, orphan(ErrorCode::ResourceExhausted)),
+        (4097, orphan(ErrorCode::Timeout)),
+    ];
+    assert_eq!(told, want);
+}
+
+/// SEC-1・PLUG-12: 印の置き場が symlink・他者に開いた権限なら、何も頼まずに断る。
+#[test]
+fn sec1_3074_untrusted_mark_dir_is_rejected() {
+    let f = Fixture::new("markdir");
+    let store = f.records();
+    let refused = |client| {
+        let (_, code, notes) = start(client, &store, "app", ample());
+        assert_eq!(notes, []);
+        assert_eq!(code, Some(NetPluginRpcError::SocketDirUnavailable.code()));
+        assert_eq!(f.requests(), "");
+    };
+    let client = f.client("");
+    let elsewhere = f.run.join("elsewhere");
+    fs::create_dir(&elsewhere).expect("mkdir");
+    chmod(&elsewhere, 0o700);
+    symlink(&elsewhere, f.marks_dir()).expect("symlink");
+    refused(client);
+
+    fs::remove_file(f.marks_dir()).expect("unlink");
+    fs::create_dir(f.marks_dir()).expect("mkdir");
+    chmod(&f.marks_dir(), 0o777);
+    refused(f.client(""));
+    assert_eq!(fs::read_dir(&elsewhere).expect("dir").count(), 0);
 }
 
 /// 呼び出したスレッドの status。

@@ -87,6 +87,7 @@
 //! フェイクの [`StartDeps`] を使う試験（`tests/start_entry.rs`）が処理順・報告・後始末・relaunch のアダプタを照合し、
 //! 実プロセスでの通し（bin → 本番 launcher → `monitor`）は `tests/supervisor_bin_real.rs`（実機前提・`--ignored`）が照合する。
 
+use std::cell::Cell;
 use std::io::Write;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
@@ -181,7 +182,7 @@ pub trait StartDeps {
     }
 
     /// network plugin への接続の方式（NET-1・D12・#3074）。start の入口で 1 回だけ呼び、その値で最後まで進む。
-    /// `Plugin` を返す実装は [`Self::attach_network`] と [`Self::detach_network`] の両方を上書きする。
+    /// `Plugin` を返す実装は [`Self::attach_network`]・[`Self::detach_network`]・[`Self::hand_over_network`] を上書きする。
     fn network_attach_mode(&self) -> NetworkAttachMode {
         NetworkAttachMode::None
     }
@@ -211,6 +212,18 @@ pub trait StartDeps {
             ErrorCode::Unimplemented,
             "detaching a network is not supported",
         ))
+    }
+
+    /// [`Self::attach_network`] の接続を手放し、最後の終了で 1 回だけ外す操作として返す（NET-1・D13）。start の成功の後に呼び、
+    /// 以後の [`Self::detach_network`] は何もしない。前提と期限は `detach_network` と同じ。
+    /// 既定は `Unimplemented` を返す操作（上書きを忘れた実装の接続を、外したことにしない）。
+    fn hand_over_network(&mut self) -> DetachNetwork {
+        Box::new(|| {
+            Err(TraitError::new(
+                ErrorCode::Unimplemented,
+                "detaching a network is not supported",
+            ))
+        })
     }
 
     /// start の成功後に構造化ログへ残す network モードの固定語彙（host のみ `Some("host")`。#1873・D8）。
@@ -293,6 +306,9 @@ pub trait StartDeps {
     }
 }
 
+/// 接続を外す操作（[`StartDeps::hand_over_network`]）。呼ばずに drop すると接続は残る。
+pub type DetachNetwork = Box<dyn FnOnce() -> Result<(), TraitError> + Send>;
+
 /// 起動に成功したコンテナの、監視に必要なもの。
 #[must_use = "the launched process must be monitored and reaped by its owner"]
 pub struct Running {
@@ -315,6 +331,9 @@ pub struct Running {
     /// start が返したレコードの cgroup の配置（無ければ `None`）。停止の経路の kill-all が、ストアを読み直さずに
     /// この世代の cgroup だけを止めるために使う（同じ ID の削除・再作成で別の世代を止めない。CORE-2・SEC-1・#4811）。
     pub placement: Option<CgroupPlacement>,
+    /// network plugin への接続を外す操作（接続した start だけ `Some`）。`run_supervised` が、再起動も終わった最後の終了で、
+    /// プロセスの回収を確かめてから 1 回だけ呼ぶ（NET-1・D13）。
+    pub network: Option<DetachNetwork>,
 }
 
 /// spec を捕捉できなかったときの再 launch（常に失敗させる。fail-closed）。
@@ -749,9 +768,19 @@ fn release_logged(deps: &mut dyn StartDeps) -> bool {
 }
 
 /// 接続の片付けに人の手が要り得ることと、手順書の場所を知らせる 1 行（固定語彙だけ。NET-1・REPAIR-4・D12）。
+/// 終わった後の切り離しの失敗でも出すので、start し直せないコンテナへの対処も含める。
 fn network_left_line(code: ErrorCode) -> String {
     format!(
-        "{{\"component\":\"supervisor\",\"event\":\"network_attachment_left\",\"code\":\"{}\",\"detail\":\"the network attachment may remain; start the container again, or see docs/setup/network-reclaim-recovery.md\"}}",
+        "{{\"component\":\"supervisor\",\"event\":\"network_attachment_left\",\"code\":\"{}\",\"detail\":\"the network attachment may remain; start the container again, or another one on the same network if this one has stopped, or see docs/setup/network-reclaim-recovery.md\"}}",
+        code.as_str()
+    )
+}
+
+/// 前の supervisor が残した、ほかのコンテナの接続を外せなかったことを知らせる 1 行（NET-1・REPAIR-4・D13）。
+#[cfg(any(test, all(target_os = "linux", feature = "net-plugin")))]
+fn network_orphan_line(code: ErrorCode) -> String {
+    format!(
+        "{{\"component\":\"supervisor\",\"event\":\"network_orphan_left\",\"code\":\"{}\",\"detail\":\"a network attachment of another container that is no longer running may remain; see docs/setup/network-reclaim-recovery.md\"}}",
         code.as_str()
     )
 }
@@ -781,6 +810,32 @@ fn detach_logged(deps: &mut dyn StartDeps, mode: NetworkAttachMode, safe: bool) 
 /// 接続が残り得ることを 1 行出す（単一スレッドの区間では呼ばない）。
 fn tell_network_left(code: ErrorCode) {
     let line = network_left_line(code) + "\n";
+    let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+}
+
+/// 最後の終了の後に接続を外す（NET-1・D13）。`Stopped` の記録の後に呼び、結果は終了コードに含めない。
+///
+/// - `gone`: プロセスの回収を確かめた。`false` なら外さずに 1 行残す（SEC-1）
+/// - 期限: `limit`。外せない・戻らないときは 1 行残して戻る。印から次の start が回収する（REPAIR-5）
+fn detach_after_exit(detach: DetachNetwork, gone: bool, limit: Duration) {
+    if !gone {
+        let _ = crate::stderr_sink::stderr().emit(NETWORK_DETACH_SKIPPED_LINE.into());
+        return;
+    }
+    let started = Instant::now();
+    let detached = run_or_tell_left(
+        "supervisor-net-detach",
+        limit,
+        NetworkAttachMode::Plugin,
+        move || {
+            detach()
+                .inspect_err(|e| tell_network_left(e.code()))
+                .is_ok()
+        },
+    );
+    let recorder = OpRecorder::new();
+    record_op(&recorder, EXIT_DETACH_OP, started, detached == Ok(true));
+    let line = metrics_line("network_detach_metrics", &recorder);
     let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
 }
 
@@ -825,6 +880,9 @@ pub const REPORT_RESERVE: Duration = Duration::from_secs(1);
 
 /// 起動の計測に使う操作名（`OpRecorder`。REPAIR-4）。
 pub const START_OP: &str = "supervisor.start";
+
+/// 最後の終了での切り離しの計測に使う操作名（REPAIR-4・NET-1）。
+const EXIT_DETACH_OP: &str = "supervisor.network_detach";
 
 /// 手順 3〜9（報告まで）と、報告の後の後始末。成功なら `Running`、失敗なら終了コード。
 ///
@@ -983,12 +1041,17 @@ fn launch_after_prepare(
 
 /// 起動の計測を [`START_OP`] に記録する（準備の開始から手順 8 の終わりまで）。
 fn record_start(recorder: &OpRecorder, started: Instant, success: bool) {
+    record_op(recorder, START_OP, started, success);
+}
+
+/// `started` からの所要時間と成否を `op` に記録する（REPAIR-4）。
+fn record_op(recorder: &OpRecorder, op: &str, started: Instant, success: bool) {
     let outcome = if success {
         OpOutcome::Success
     } else {
         OpOutcome::Failure
     };
-    if let Ok(name) = OpName::new(START_OP) {
+    if let Ok(name) = OpName::new(op) {
         let _ = recorder.record(&name, outcome, started.elapsed());
     }
 }
@@ -1098,6 +1161,11 @@ fn start_reporting(
                         return Err(code);
                     }
                 };
+                let (mut running, mut deps) = (running, deps);
+                match attach_mode {
+                    NetworkAttachMode::None => {}
+                    NetworkAttachMode::Plugin => running.network = Some(deps.hand_over_network()),
+                }
                 record_start(recorder, started, true);
                 report(
                     out,
@@ -1995,6 +2063,7 @@ fn launch_prepared(
                             seccomp,
                             kill_all_on_init_exit,
                             placement,
+                            network: None,
                         },
                     };
                 }
@@ -2028,6 +2097,7 @@ fn launch_prepared(
                 seccomp,
                 kill_all_on_init_exit,
                 placement,
+                network: None,
             })
         }
         // Timeout を含むすべての失敗を同じ確認に通す。呼び出し境界の期限超過なら予約（Running・pid なし）が残るので
@@ -2430,6 +2500,7 @@ fn try_persist_explicit_stop(
 /// 監視の結果が返したハンドルの所有者は本入口なので、終了の前に terminate して回収を確かめる。
 /// 回収を確かめられれば、対応する Running の記録を `Stopped` に落とす（`mark_stopped`）。
 /// 回収を確かめられなければ `Internal` の非 0 で終わる。
+/// `running.network` があれば、記録の後に接続を外してから戻る（NET-1・D13。返り値は変えない）。
 ///
 /// コンテナ出力の捕捉（TASK-164 追補・#1471・SUP-7・SUP-1）: `running.logs` があれば、監視の前に初回プロセスの
 /// `take_output` を捕捉ハブへ渡し（読み取りスレッドは `start` の完了後にここで初めて作る）、全終了経路で
@@ -2454,12 +2525,30 @@ pub fn run_supervised(
 pub fn run_supervised_with_health(
     store: Arc<dyn StateStore>,
     id: ContainerId,
-    running: Running,
+    mut running: Running,
     restart: RestartPolicy,
     timeouts: &StartTimeouts,
     stop: &StopToken,
     health: Option<HealthWiring>,
 ) -> u8 {
+    let network = running.network.take();
+    let (code, gone) = supervise_to_last_exit(store, id, running, restart, timeouts, stop, health);
+    if let Some(detach) = network {
+        detach_after_exit(detach, gone, NETWORK_DETACH_LIMIT);
+    }
+    code
+}
+
+/// [`run_supervised_with_health`] の本体（接続の切り離しを除く）。2 つ目の戻り値は、コンテナのプロセスの回収を確かめたか。
+fn supervise_to_last_exit(
+    store: Arc<dyn StateStore>,
+    id: ContainerId,
+    running: Running,
+    restart: RestartPolicy,
+    timeouts: &StartTimeouts,
+    stop: &StopToken,
+    health: Option<HealthWiring>,
+) -> (u8, bool) {
     let Running {
         process,
         relauncher,
@@ -2468,26 +2557,30 @@ pub fn run_supervised_with_health(
         seccomp,
         kill_all_on_init_exit,
         placement,
+        network: _,
     } = running;
+    let supervised = Supervised {
+        id,
+        instance,
+        kill_all_on_init_exit,
+        placement,
+        gone: Cell::new(false),
+    };
     // 捕捉ハブが無いときは読み取り側を取り出さない（取り出して捨てるとコンテナが SIGPIPE を受ける）。
     if let Some(hub) = &logs
         && let Some(output) = process.take_output()
         && let Err(e) = hub.attach(output)
     {
         log_event("log_capture_failed", Some(e.code()));
-        let (disposed, kill_ok) = kill_after_dispose(
-            dispose(Some(process), None, timeouts),
-            kill_all_on_init_exit,
-            &id,
-            placement.as_ref(),
-        );
-        return finish_disposed(
+        let (disposed, kill_ok) = supervised.reap(dispose(Some(process), None, timeouts));
+        let code = finish_disposed(
             &store,
-            &id,
-            instance,
+            &supervised.id,
+            supervised.instance,
             disposed,
             killed_code(kill_ok, exit_code_for(e.code()).get()),
         );
+        return (code, supervised.gone.get());
     }
     // seccomp の listener を取り出して応答ハブへ渡す（応答者のいない USER_NOTIF は拒否対象の syscall を止めるため、
     // 受け取れない・スレッドを作れないときは起動したプロセスを回収して非 0 で終わる。fail-closed。SEC-4・#2025）。
@@ -2504,35 +2597,26 @@ pub fn run_supervised_with_health(
         };
         if let Err(e) = attached {
             log_event("seccomp_notify_failed", Some(e.code()));
-            let (disposed, kill_ok) = kill_after_dispose(
-                dispose(Some(process), None, timeouts),
-                kill_all_on_init_exit,
-                &id,
-                placement.as_ref(),
-            );
+            let (disposed, kill_ok) = supervised.reap(dispose(Some(process), None, timeouts));
             // 捕捉は始まっている。回収で EOF になった末尾の行を書き切ってから終わる（SUP-7・#4946）。
             if let Some(hub) = &logs {
                 let _ = hub.finish(timeouts.terminate());
             }
-            return finish_disposed(
+            let code = finish_disposed(
                 &store,
-                &id,
-                instance,
+                &supervised.id,
+                supervised.instance,
                 disposed,
                 killed_code(kill_ok, exit_code_for(e.code()).get()),
             );
+            return (code, supervised.gone.get());
         }
     }
     let code = supervise_running(
         store,
-        id,
         process,
         relauncher,
-        Supervised {
-            instance,
-            kill_all_on_init_exit,
-            placement,
-        },
+        &supervised,
         restart,
         timeouts,
         stop,
@@ -2546,7 +2630,7 @@ pub fn run_supervised_with_health(
         // 失敗（集計内の error_code を含む）は finish が構造化ログへ報告する。
         let _ = hub.finish(timeouts.terminate());
     }
-    code
+    (code, supervised.gone.get())
 }
 
 /// 起動ハンドルを回収した後の kill-all（pod の pid ns を共有するコンテナだけ。CRI-2・SUP-1・CORE-4・#4811）。
@@ -2577,12 +2661,25 @@ fn killed_code(kill_ok: bool, code: u8) -> u8 {
 
 /// [`supervise_running`] へ渡す、start の結果から決まる値（引数の数を増やさないための束）。
 struct Supervised {
+    id: ContainerId,
     /// start が返したレコードの cgroup の instance（[`Running::instance`]）。
     instance: Option<StateRevision>,
     /// init の終了時と停止時の kill-all（[`Running::kill_all_on_init_exit`]）。
     kill_all_on_init_exit: bool,
     /// start 時の cgroup の配置（[`Running::placement`]）。
     placement: Option<CgroupPlacement>,
+    /// プロセスの回収（と要る場合の kill-all）を確かめたか。接続を外してよいかの判断に使う（SEC-1・D13）。
+    gone: Cell<bool>,
+}
+
+impl Supervised {
+    /// 回収の結果に [`kill_after_dispose`] を通し、[`Self::gone`] に残す。
+    fn reap(&self, disposed: (bool, Vec<NonZeroU32>)) -> ((bool, Vec<NonZeroU32>), bool) {
+        let kill_all = self.kill_all_on_init_exit;
+        let result = kill_after_dispose(disposed, kill_all, &self.id, self.placement.as_ref());
+        self.gone.set(result.0.0 && result.1);
+        result
+    }
 }
 
 /// [`run_supervised`] の監視と回収の本体（出力の捕捉は呼び出し側が担う）。
@@ -2591,34 +2688,23 @@ struct Supervised {
 #[allow(clippy::too_many_arguments)]
 fn supervise_running(
     store: Arc<dyn StateStore>,
-    id: ContainerId,
     process: Box<dyn LaunchedProcess>,
     relauncher: Arc<dyn Relauncher>,
-    supervised: Supervised,
+    supervised: &Supervised,
     restart: RestartPolicy,
     timeouts: &StartTimeouts,
     stop: &StopToken,
     health: Option<&HealthWiring>,
 ) -> u8 {
-    let Supervised {
-        instance,
-        kill_all_on_init_exit,
-        placement,
-    } = supervised;
-    let mut state = match SupervisedState::attach(Arc::clone(&store), id.clone()) {
+    let mut state = match SupervisedState::attach(Arc::clone(&store), supervised.id.clone()) {
         Ok(s) => s,
         Err(e) => {
             log_event("attach_failed", Some(e.code()));
-            let (disposed, kill_ok) = kill_after_dispose(
-                dispose(Some(process), None, timeouts),
-                kill_all_on_init_exit,
-                &id,
-                placement.as_ref(),
-            );
+            let (disposed, kill_ok) = supervised.reap(dispose(Some(process), None, timeouts));
             return finish_disposed(
                 &store,
-                &id,
-                instance,
+                &supervised.id,
+                supervised.instance,
                 disposed,
                 killed_code(kill_ok, exit_code_for(e.code()).get()),
             );
@@ -2630,19 +2716,17 @@ fn supervise_running(
             .map(|r| (m, r))
     });
     let (monitor_config, restart_config) = match configs {
-        Ok((m, r)) => (m.with_kill_all_on_init_exit(kill_all_on_init_exit), r),
+        Ok((m, r)) => (
+            m.with_kill_all_on_init_exit(supervised.kill_all_on_init_exit),
+            r,
+        ),
         Err(e) => {
             log_event("config_invalid", Some(e.code()));
-            let (disposed, kill_ok) = kill_after_dispose(
-                dispose(Some(process), None, timeouts),
-                kill_all_on_init_exit,
-                &id,
-                placement.as_ref(),
-            );
+            let (disposed, kill_ok) = supervised.reap(dispose(Some(process), None, timeouts));
             return finish_disposed(
                 &store,
-                &id,
-                instance,
+                &supervised.id,
+                supervised.instance,
                 disposed,
                 killed_code(kill_ok, exit_code_for(e.code()).get()),
             );
@@ -2664,23 +2748,21 @@ fn supervise_running(
             log_event("supervise_failed", Some(e.code()));
             exit_code_for(e.code()).get()
         }
-        Ok(SuperviseOutcome::Finished { .. }) => 0,
+        Ok(SuperviseOutcome::Finished { .. }) => {
+            supervised.gone.set(true);
+            0
+        }
         Ok(SuperviseOutcome::Stopped {
             process,
             late,
             explicit_stop_pending,
             ..
         }) => {
-            let (disposed, kill_ok) = kill_after_dispose(
-                dispose(process, Some(&late), timeouts),
-                kill_all_on_init_exit,
-                &id,
-                placement.as_ref(),
-            );
+            let (disposed, kill_ok) = supervised.reap(dispose(process, Some(&late), timeouts));
             finish_disposed_explicit(
                 &store,
-                &id,
-                instance,
+                &supervised.id,
+                supervised.instance,
                 disposed,
                 killed_code(kill_ok, 0),
                 explicit_stop_pending,
@@ -2693,16 +2775,11 @@ fn supervise_running(
             ..
         }) => {
             log_relaunch_failed(&error);
-            let (disposed, kill_ok) = kill_after_dispose(
-                dispose(None, Some(&late), timeouts),
-                kill_all_on_init_exit,
-                &id,
-                placement.as_ref(),
-            );
+            let (disposed, kill_ok) = supervised.reap(dispose(None, Some(&late), timeouts));
             finish_disposed_explicit(
                 &store,
-                &id,
-                instance,
+                &supervised.id,
+                supervised.instance,
                 disposed,
                 killed_code(kill_ok, exit_code_for(error.code()).get()),
                 explicit_stop_pending,
@@ -2717,17 +2794,12 @@ fn supervise_running(
             log_event("restart_failed", Some(error.code()));
             // supervise_with_restart の中で終了を確認できた新プロセスも、記録が Running のまま残り得るので
             // 照合つきの Stopped 記録の対象に含める（SUP-1・CORE-2）。
-            let ((ok, mut pids), kill_ok) = kill_after_dispose(
-                dispose(None, Some(&late), timeouts),
-                kill_all_on_init_exit,
-                &id,
-                placement.as_ref(),
-            );
+            let ((ok, mut pids), kill_ok) = supervised.reap(dispose(None, Some(&late), timeouts));
             pids.extend(reaped);
             finish_disposed(
                 &store,
-                &id,
-                instance,
+                &supervised.id,
+                supervised.instance,
                 (ok, pids),
                 killed_code(kill_ok, exit_code_for(error.code()).get()),
             )
@@ -2735,36 +2807,27 @@ fn supervise_running(
         Ok(SuperviseOutcome::ExplicitStopUnrecorded { error, .. }) => {
             // 再起動はしていない。明示 stop を state.json に残せなかったことを非 0 で知らせる（fail-closed。#2440・SUP-9）。
             log_event("explicit_stop_unrecorded", Some(error.code()));
+            supervised.gone.set(true);
             exit_code_for(error.code()).get()
         }
         Ok(SuperviseOutcome::MonitorFailed { process, .. }) => {
             log_event("monitor_failed", None);
-            let (disposed, kill_ok) = kill_after_dispose(
-                dispose(process, None, timeouts),
-                kill_all_on_init_exit,
-                &id,
-                placement.as_ref(),
-            );
+            let (disposed, kill_ok) = supervised.reap(dispose(process, None, timeouts));
             finish_disposed(
                 &store,
-                &id,
-                instance,
+                &supervised.id,
+                supervised.instance,
                 disposed,
                 killed_code(kill_ok, exit_code_for(ErrorCode::Internal).get()),
             )
         }
         Ok(SuperviseOutcome::MonitorError { error, process, .. }) => {
             log_event("monitor_error", Some(error.code()));
-            let (disposed, kill_ok) = kill_after_dispose(
-                dispose(Some(process), None, timeouts),
-                kill_all_on_init_exit,
-                &id,
-                placement.as_ref(),
-            );
+            let (disposed, kill_ok) = supervised.reap(dispose(Some(process), None, timeouts));
             finish_disposed(
                 &store,
-                &id,
-                instance,
+                &supervised.id,
+                supervised.instance,
                 disposed,
                 killed_code(kill_ok, exit_code_for(error.code()).get()),
             )
@@ -4022,6 +4085,7 @@ mod linux {
                     "the network was attached before its prerequisites",
                 ));
             };
+            use crate::net_plugin_start::LeftBehind;
             use fandhe_container_core::state_store::{FileStateStore, StateRoot};
             let network = fandhe_container_core::traits::NetworkName::new(name.as_str())?;
             let plugin =
@@ -4036,14 +4100,23 @@ mod linux {
             // launch の前なので、直接出さずに遅延バッファへ積む。
             let logs = &self.pasta_logs;
             self.net_attachment
-                .attach(client, network, id, until, |code| {
-                    logs.push(network_left_line(code));
+                .attach(client, &store, network, id, until, |whose, code| {
+                    logs.push(match whose {
+                        LeftBehind::ThisContainer => network_left_line(code),
+                        LeftBehind::Orphan => network_orphan_line(code),
+                    });
                 })
         }
 
         #[cfg(feature = "net-plugin")]
         fn detach_network(&mut self) -> Result<(), TraitError> {
             self.net_attachment.detach()
+        }
+
+        #[cfg(feature = "net-plugin")]
+        fn hand_over_network(&mut self) -> DetachNetwork {
+            let mut held = std::mem::take(&mut self.net_attachment);
+            Box::new(move || held.detach())
         }
 
         fn network_log_mode(&self) -> Option<&'static str> {
@@ -7665,6 +7738,29 @@ mod tests {
         });
         assert_eq!(got, Err(ErrorCode::Timeout));
         drop(release);
+
+        // 最後の終了の切り離しも同じで、戻らなくても supervisor は残らない。
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (called, was_called) = std::sync::mpsc::channel();
+        let hung = move || {
+            called.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(30));
+            Ok(())
+        };
+        let started = Instant::now();
+        detach_after_exit(Box::new(hung), true, Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(was_called.recv_timeout(Duration::from_secs(5)), Ok(()));
+        drop(release);
+    }
+
+    /// NET-1・REPAIR-4: 孤児が残ったことの行は、このコンテナの接続が残った行と別の event で、code と手順書を指す。
+    #[test]
+    fn net1_repair4_3074_orphan_line_is_fixed() {
+        assert_eq!(
+            network_orphan_line(ErrorCode::Timeout),
+            r#"{"component":"supervisor","event":"network_orphan_left","code":"TIMEOUT","detail":"a network attachment of another container that is no longer running may remain; see docs/setup/network-reclaim-recovery.md"}"#
+        );
     }
 
     /// NET-1・REPAIR-5・D15: launch の前の巻き戻しの枠は、起動の上限が短くても、切り離しの上限と残りの後始末の両方を収める。
@@ -8040,6 +8136,7 @@ mod tests {
                 seccomp: None,
                 kill_all_on_init_exit: false,
                 placement: None,
+                network: None,
             };
             let error = op_err(TraitError::new(ErrorCode::Timeout, "failed after launch"));
             let limits = StartTimeouts::default();
@@ -8260,6 +8357,7 @@ mod tests {
                     seccomp: Some(Arc::new(hub)),
                     kill_all_on_init_exit: false,
                     placement: None,
+                    network: None,
                 };
                 let mut out = Vec::new();
                 let limits = StartTimeouts::default();

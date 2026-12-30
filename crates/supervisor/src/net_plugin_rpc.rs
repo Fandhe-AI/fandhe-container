@@ -13,8 +13,8 @@
 //! - 監査（SEC-4）: 壊れた応答と、要求した対象と違う応答は、peer 認証の拒否と同じ中継へ 1 件ずつ記録する
 //! - 権限（SEC-1）: plugin に渡す capability は [`NET_PLUGIN_CAPABILITIES`] だけ。往復ごとの専用のスレッドで縮め、縮められなければ
 //!   起動しない。supervisor のほかのスレッドは変えない（docs/design/network-wiring.md D13「plugin に渡す権限」）
-//! - 呼び出し元は start の接続と巻き戻し（`net_plugin_start`）。未実装（REPAIR-3・#3074）: ネットワークの作成と、終了からの
-//!   切り離し・削除の呼び出し、孤児の回収
+//! - 呼び出し元は start の接続と、巻き戻し・最後の終了・孤児の回収の切り離し（`net_plugin_start`）。未実装（REPAIR-3・#3074）:
+//!   ネットワークの作成と削除の呼び出し
 
 use std::ffi::OsString;
 use std::net::IpAddr;
@@ -43,6 +43,8 @@ use fandhe_container_plugin::{
 
 /// 状態ルート直下の socket の置き場。
 const SOCKET_BASE: &str = "@plugin-net";
+/// 接続ごとの印（`net_attach_mark`）の置き場の名前。[`SOCKET_BASE`] の下に置く。
+const MARK_DIR: &str = "attached";
 /// パスの長さを先に確かめるための socket 名（Linux の pid の最大と 4 桁の連番）。連番がさらに伸びて超えたときは、
 /// plugin の起動側が bind の前に断る。
 const LONGEST_SOCKET_NAME: &str = "oneshot-4194304-9999.sock";
@@ -316,6 +318,23 @@ impl NetPluginClient {
         self.call_echoed("net_plugin_delete_network", None, request, None)
     }
 
+    /// 接続ごとの印の置き場（`net_attach_mark`）を 0700 で用意し、symlink・所有者・権限を検査して返す（SEC-1）。
+    /// 親は [`socket_dir`] が検査済みで、所有者だけが書ける。
+    pub(crate) fn mark_dir(&self) -> Result<PathBuf, NetPluginRpcError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let unusable = |_| NetPluginRpcError::SocketDirUnavailable;
+        let dir = self.socket_dir.with_file_name(MARK_DIR);
+        ensure_private_dir(&dir)?;
+        let meta = std::fs::symlink_metadata(&dir).map_err(unusable)?;
+        let owner = std::fs::symlink_metadata(&self.socket_dir)
+            .map_err(unusable)?
+            .uid();
+        if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
+            return Err(NetPluginRpcError::SocketDirUnavailable);
+        }
+        Ok(dir)
+    }
+
     fn attach_once(
         &self,
         container: &ContainerId,
@@ -577,19 +596,24 @@ fn check_attached(
 
 /// socket の置き場を 0700 で用意し、所有者・権限・symlink とパスの長さを検査する（PLUG-12）。
 fn socket_dir(state_root: &Path) -> Result<RuntimeDir, NetPluginRpcError> {
-    use std::os::unix::fs::DirBuilderExt as _;
     let base = state_root.join(SOCKET_BASE);
-    match std::fs::DirBuilder::new().mode(0o700).create(&base) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-            return Err(NetPluginRpcError::SocketDirUnavailable);
-        }
-        _ => {}
-    }
+    ensure_private_dir(&base)?;
     let dir =
         RuntimeDir::ensure_under(&base).map_err(|_| NetPluginRpcError::SocketDirUnavailable)?;
     dir.socket_path(LONGEST_SOCKET_NAME)
         .map_err(|_| NetPluginRpcError::SocketPathTooLong)?;
     Ok(dir)
+}
+
+/// `dir` を 0700 で作る。すでにあるもの（種別・権限）は検査しない。
+fn ensure_private_dir(dir: &Path) -> Result<(), NetPluginRpcError> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            Err(NetPluginRpcError::SocketDirUnavailable)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn rpc_name(name: &NetworkName) -> Result<NetworkRpcName, NetPluginRpcError> {

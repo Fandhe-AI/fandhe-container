@@ -476,6 +476,7 @@ fn run_supervised_once(health: Option<HealthWiring>, store: &Arc<MemStore>) -> u
         seccomp: None,
         kill_all_on_init_exit: false,
         placement: None,
+        network: None,
     };
     let dyn_store: Arc<dyn StateStore> = store.clone();
     let code = run_supervised_with_health(

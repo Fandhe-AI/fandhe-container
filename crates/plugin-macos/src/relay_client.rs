@@ -202,10 +202,12 @@ fn append(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<(), RelayError> {
     Ok(())
 }
 
-/// 残り時間がこれ未満なら期限切れとして扱う（1µs 未満の正の値をタイムアウトへ渡さない。REPAIR-5）。
-const MIN_WAIT: Duration = Duration::from_millis(1);
+/// 残り時間に足す切り上げ分。socket のタイムアウトは 1µs 未満を切り捨てるため、足さないと期限より前に
+/// 切れ得る（REPAIR-5）。
+const ROUND_UP: Duration = Duration::from_micros(1);
 
-/// 読み書きのたびに残り時間をタイムアウトに設定するストリーム（残りが [`MIN_WAIT`] 未満なら `TimedOut`）。
+/// 読み書きのたびに残り時間をタイムアウトに設定するストリーム。
+/// 期限を過ぎていれば読み書きせずに `TimedOut`。期限より前には期限切れを返さない。
 struct Bounded<'a> {
     conn: &'a UnixStream,
     end: Instant,
@@ -215,7 +217,8 @@ impl Bounded<'_> {
     fn left(&self) -> io::Result<Duration> {
         self.end
             .checked_duration_since(Instant::now())
-            .filter(|d| *d >= MIN_WAIT)
+            .filter(|d| !d.is_zero())
+            .map(|d| d.saturating_add(ROUND_UP))
             .ok_or_else(|| io::Error::from(ErrorKind::TimedOut))
     }
 }
@@ -413,7 +416,11 @@ mod tests {
         );
         assert_eq!(got.result, Err(RelayError::Timeout));
         let took = t0.elapsed();
-        assert!(got.elapsed >= Duration::from_millis(300) && got.elapsed <= took);
+        assert!(
+            got.elapsed >= Duration::from_millis(300) && got.elapsed <= took,
+            "elapsed={:?} took={took:?}",
+            got.elapsed
+        );
         assert!(
             took >= Duration::from_millis(300) && took < Duration::from_secs(2),
             "{took:?}"
@@ -440,14 +447,28 @@ mod tests {
         h.join().unwrap();
     }
 
-    /// REPAIR-5: 残りが 1ms 未満なら読み書きせずに `TimedOut`。1ms 以上なら待ちに入る。
+    /// REPAIR-5: 残りが 1ms 未満でも、期限より前に `TimedOut` を返さない。
     #[test]
-    fn repair5_2281_remaining_below_min_wait_times_out_without_io() {
+    fn repair5_6083_short_remaining_never_times_out_before_end() {
+        let (host, _g) = UnixStream::pair().unwrap();
+        for micros in [1, 10, 500, 999] {
+            let end = Instant::now() + Duration::from_micros(micros);
+            let mut io = Bounded { conn: &host, end };
+            let kind = io.read(&mut [0u8; 1]).unwrap_err().kind();
+            let now = Instant::now();
+            assert!(matches!(io_error(kind), RelayError::Timeout), "{kind:?}");
+            assert!(now >= end, "{micros}us: {:?} early", end - now);
+        }
+    }
+
+    /// REPAIR-5: 期限を過ぎたら、読めるデータがあっても読み書きせずに `TimedOut`。期限の前なら読む。
+    #[test]
+    fn repair5_2281_past_end_times_out_without_io() {
         let (host, mut g) = UnixStream::pair().unwrap();
         g.write_all(b"x").unwrap();
         let mut io = Bounded {
             conn: &host,
-            end: Instant::now() + Duration::from_micros(999),
+            end: Instant::now(),
         };
         let mut buf = [0u8; 1];
         assert_eq!(io.read(&mut buf).unwrap_err().kind(), ErrorKind::TimedOut);

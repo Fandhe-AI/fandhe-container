@@ -82,7 +82,7 @@ pub enum NetOpKind {
     NetworkStoreIpamRebuild,
     /// 回収待ちの請求書の書き込み・削除（`pending-reclaim/`。NET-1・REPAIR-4）。
     NetworkStoreReclaimWrite,
-    /// 消した記録の置き場の同期のやり直し（`NetworkLockGuard` の `sync_reclaim_create`・`sync_reclaim_attach`・`sync_removed_records`。NET-1・REPAIR-4）。
+    /// 消した記録の置き場の同期のやり直し（`NetworkLockGuard` の `sync_*`。NET-1・REPAIR-4）。
     NetworkStoreReclaimSync,
     /// DNS ヘルパーの記録（`dns-helper`・`dns-helper.intent`）の書き込み（NET-5・NET-7・REPAIR-4）。
     NetworkStoreDnsHelperWrite,

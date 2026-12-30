@@ -451,15 +451,20 @@ fn check_same_netns(guard: &NetworkLockGuard<'_>, now: &HostGeneration) -> Resul
     }
 }
 
-/// 資源の記録（確定・意図・メンバー・請求書）が 1 つも無いか。照合の後に呼ぶ。読めなければエラー（不在とみなさない）。
+/// 資源の記録（確定・意図・メンバー・請求書）が 1 つも無いか。照合の後に呼ぶ。読めないときと、消した記録の
+/// 置き場を同期できない（クラッシュの後に戻りうる）ときはエラー（不在とみなさない）。
 fn has_no_records(guard: &NetworkLockGuard<'_>) -> Result<bool, TraitError> {
     let reclaim = guard.reclaim_records().map_err(store_error)?;
-    Ok(guard.realized().map_err(store_error)?.is_none()
+    let empty = guard.realized().map_err(store_error)?.is_none()
         && guard.realized_intent().map_err(store_error)?.is_none()
         && guard.members().map_err(store_error)?.is_empty()
         && guard.member_intents().map_err(store_error)?.is_empty()
         && reclaim.create.is_none()
-        && reclaim.attach.is_empty())
+        && reclaim.attach.is_empty();
+    if empty {
+        guard.sync_removed_realized().map_err(store_error)?;
+    }
+    Ok(empty)
 }
 
 fn not_found() -> TraitError {

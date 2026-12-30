@@ -645,6 +645,17 @@ impl NetworkLockGuard<'_> {
         })
     }
 
+    /// `realized` と `realized.intent` の置き場（ネットワークのディレクトリ）を同期し直す。
+    ///
+    /// 消した後の同期が失敗していると、もう見えない記録がクラッシュの後に戻りうる。記録が 1 つも無いことを根拠に
+    /// ネットワークを「無い」と答える前に呼び、失敗したら根拠にしない（NET-1・REPAIR-4・#6068）。
+    pub fn sync_removed_realized(&self) -> Result<(), NetError> {
+        record_net_op(&*self.recorder, NetOpKind::NetworkStoreReclaimSync, || {
+            self.require_exclusive()?;
+            resync(&self.dir)
+        })
+    }
+
     /// 作成の請求書の置き場を同期し直す。置き場が無ければ何もしない。
     ///
     /// 作成の意図記録を消す前に呼ぶ。消した請求書がクラッシュの後に戻ると、片付け済みの資源の回収待ちとして

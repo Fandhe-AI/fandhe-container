@@ -1084,3 +1084,25 @@ fn net1_6068_detach_does_not_succeed_until_earlier_removals_are_synced() {
         );
     }
 }
+
+/// NET-1・REPAIR-4・#6068: 確定記録を消した後の同期に失敗したら、同期が通るまで、記録が 1 つも無いネットワークを「無い」と答えない。
+#[test]
+fn net1_6068_network_is_not_absent_until_its_removal_is_synced() {
+    let fx = FailedAttach::new("unsynced-realized");
+    let answers = || {
+        [
+            delete(&fx.plugin, "web"),
+            attach(&fx.plugin, &attach_request("web", FAILED)),
+            detach(&fx.plugin, "web", FAILED),
+        ]
+    };
+    fail_syncs_of_for_test(&["@networks/web"]);
+    assert!(fx.with_guard(|g| g.remove_realized()).is_err());
+    for _ in 0..2 {
+        let unsynced = failure(ErrorCode::Internal, "injected sync failure");
+        assert_eq!(answers(), [(); 3].map(|()| unsynced.clone()));
+    }
+    fail_syncs_of_for_test(&[]);
+    let absent = failure(ErrorCode::NotFound, ABSENT);
+    assert_eq!(answers(), [(); 3].map(|()| absent.clone()));
+}

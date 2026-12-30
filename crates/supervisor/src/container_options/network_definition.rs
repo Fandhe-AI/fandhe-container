@@ -52,6 +52,16 @@ pub fn check_pasta_definition(
     lock_timeout: Duration,
     recorder: Option<Arc<dyn NetOpRecorder>>,
 ) -> Result<(), DefinitionCheck> {
+    read_definition(state_root, name, lock_timeout, recorder).and_then(|d| require_pasta(&d))
+}
+
+/// `name` の定義を、何も作らずに読む。引数は [`check_pasta_definition`] と同じ。種類は問わない(`NotPasta` は返さない)。
+pub fn read_definition(
+    state_root: &Path,
+    name: &NetworkName,
+    lock_timeout: Duration,
+    recorder: Option<Arc<dyn NetOpRecorder>>,
+) -> Result<NetworkDefinition, DefinitionCheck> {
     let opened = match recorder {
         Some(r) => NetworkStore::open_existing_with_recorder(state_root, r),
         None => NetworkStore::open_existing(state_root),
@@ -60,7 +70,7 @@ pub fn check_pasta_definition(
         Some(s) => s.with_lock_timeout(lock_timeout),
         None => return Err(DefinitionCheck::Missing),
     };
-    classify(store.get(name))
+    found(store.get(name))
 }
 
 /// [`check_pasta_definition`] の、全体のロックを保持したまま照合する版(NET-6・NET-9・CLI-1・REPAIR-5)。
@@ -72,19 +82,23 @@ pub fn check_pasta_definition_locked(
     guard: &GlobalLockGuard<'_>,
     name: &NetworkName,
 ) -> Result<(), DefinitionCheck> {
-    classify(guard.get(name))
+    found(guard.get(name)).and_then(|d| require_pasta(&d))
 }
 
-/// 定義の読み取り結果を分類へ写す(照合の規則の唯一の置き場)。
-fn classify(read: Result<NetworkDefinition, NetError>) -> Result<(), DefinitionCheck> {
-    match read {
-        Ok(def) => match def.install() {
-            InstallMode::Pasta => Ok(()),
-            _ => Err(DefinitionCheck::NotPasta),
-        },
-        Err(e) if e.code() == NetErrorCode::NotFound => Err(DefinitionCheck::Missing),
-        Err(e) => Err(DefinitionCheck::Store(e)),
+/// 定義が pasta 構成か(照合の規則の唯一の置き場)。違えば `NotPasta`。
+pub fn require_pasta(def: &NetworkDefinition) -> Result<(), DefinitionCheck> {
+    match def.install() {
+        InstallMode::Pasta => Ok(()),
+        _ => Err(DefinitionCheck::NotPasta),
     }
+}
+
+/// 読み取りの失敗を分類へ写す。
+fn found(read: Result<NetworkDefinition, NetError>) -> Result<NetworkDefinition, DefinitionCheck> {
+    read.map_err(|e| match e.code() {
+        NetErrorCode::NotFound => DefinitionCheck::Missing,
+        _ => DefinitionCheck::Store(e),
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]

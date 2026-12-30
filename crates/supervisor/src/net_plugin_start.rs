@@ -1,5 +1,8 @@
 //! 1 回の start が plugin-net へ作った接続を覚え、start の失敗と最後の終了で外す（NET-1・REPAIR-5・D12・D13・D15）。
 //!
+//! ネットワークは接続の前に作り（あればそのまま使い）、切り離しの後に削除を頼む。使っているメンバーが居るかは数えず、
+//! plugin が自分の排他ロックの中で判断して断る。
+//!
 //! 接続の前に、前の supervisor が外せずに残した接続（孤児）を片付ける。順序と、外してよい場合の判断は入口
 //! （`StartDeps::detach_network` の前提）が持つ。同じ ID の接続の取り合いは `net_attach_mark` のロックが防ぐ。
 
@@ -8,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_core::oci_runtime::NetnsJoinTarget;
 use fandhe_container_core::traits::{
-    ContainerId, ErrorCode, GetStateRequest, NetworkName, StateStore, TraitError,
+    ContainerId, ErrorCode, GetStateRequest, IpCidr, NetworkName, StateStore, TraitError,
 };
 
 use crate::net_attach_mark::AttachMark;
 use crate::net_plugin_rpc::{NetPluginClient, NetPluginRpcError};
 
-/// 接続の期限を使わない切り離しに渡す長さ（往復の最大 10 秒と子の回収 2 秒）。
+/// 接続の期限を使わない切り離しと、続くネットワークの削除が分け合う長さ（往復の最大 10 秒と子の回収 2 秒）。
+/// 削除にも同じ時刻を渡すので、削除を足しても後始末の最悪の長さは延びない（D15）。
 const DETACH_BUDGET: Duration = Duration::from_secs(12);
 /// 接続の期限のうち、この start の接続のために残す長さ（接続を始めるのに要る 8 秒と余裕）。
 const ATTACH_RESERVE: Duration = Duration::from_secs(9);
@@ -35,40 +39,56 @@ pub enum LeftBehind {
     ThisContainer,
     /// 同じネットワークの、もう動いていないほかのコンテナの接続。
     Orphan,
+    /// このコンテナが前に使っていた、別のネットワークの資源（使う者は居ない）。
+    Network,
 }
 
-/// 外していない接続。印のロックを、外し終えるまで握り続ける。
-struct Attached {
+/// 接続先。`subnet` は定義ストアのもの（plugin が定義と照合する）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeNetwork {
+    /// 名前。
+    pub name: NetworkName,
+    /// サブネット。
+    pub subnet: IpCidr,
+}
+
+/// 後始末の相手。`attached` が無ければ、作成だけを頼んだネットワーク。
+struct Held {
     client: NetPluginClient,
     network: NetworkName,
-    id: ContainerId,
-    mark: AttachMark,
+    /// 外していない接続。印のロックを、外し終えるまで握り続ける。
+    attached: Option<(ContainerId, AttachMark)>,
 }
 
-/// start が作り、まだ外していない接続。外さずに drop すると、印を残してロックだけを外す（次の start が回収する）。
+/// start が作り、まだ外していない接続とネットワーク。外さずに drop すると、印を残してロックだけを外す（次の start が回収する）。
 #[derive(Default)]
 pub struct StartAttachment {
-    attached: Option<Attached>,
+    held: Option<Held>,
 }
 
 impl StartAttachment {
-    /// `id` を `network` へ接続し、参加する netns を返す。成功と、残り得る失敗のときだけ接続を覚える。
+    /// `network` を作り（あればそのまま使い）、`id` を接続して、参加する netns を返す。
+    ///
+    /// 別の supervisor の削除が先に通って接続が断られたら、作成と接続を 1 回だけやり直す。
     ///
     /// - 前提: `id` の起動権の予約を握っている。`store` は `client` と同じ状態ルートのもの
-    /// - `note_left`: 接続が残り得ると分かったら、持ち主と code で呼ぶ（人の手での回収が要り得る）。`Orphan` は code ごとに 1 回。
-    ///   `ThisContainer` の `AlreadyExists` は、別のネットワークに残った接続と DNS 名の衝突の両方で返る
+    /// - `note_left`: 接続が残り得ると分かったら、持ち主と code で呼ぶ（人の手での回収が要り得る）。`Orphan` は code ごとに 1 回
     /// - エラー: 前の supervisor が切り離しを終えていなければ `FailedPrecondition`、印を読めなければ `Internal`。
     ///   どちらも何も頼まない
     pub fn attach(
         &mut self,
         client: NetPluginClient,
         store: &dyn StateStore,
-        network: NetworkName,
+        network: BridgeNetwork,
         id: &ContainerId,
         until: Instant,
         mut note_left: impl FnMut(LeftBehind, ErrorCode),
     ) -> Result<NetnsJoinTarget, TraitError> {
         use NetPluginRpcError as E;
+        let BridgeNetwork {
+            name: network,
+            subnet,
+        } = network;
         let dir = client.mark_dir()?;
         let before = until.checked_sub(ATTACH_RESERVE).ok_or(E::NotEnoughTime)?;
         let mark = AttachMark::lock(&dir, id, true, before)
@@ -85,8 +105,30 @@ impl StartAttachment {
             detach_from(&client, &other, id, before)
                 .inspect_err(|e| note_left(LeftBehind::ThisContainer, e.code()))?;
             mark.clear().map_err(mark_error)?;
+            let _ = delete_unused(&client, &other, before)
+                .inspect_err(|code| note_left(LeftBehind::Network, *code));
         }
         mark.write(&network).map_err(mark_error)?;
+        // `AlreadyExists` は、資源があることまでは示さない。使えるかは接続の結果で決まる。
+        let create = || match client.create_network(&network, subnet, before) {
+            Err(E::Rejected(ErrorCode::AlreadyExists)) => Ok(()),
+            other => other,
+        };
+        if let Err(e) = create() {
+            if fresh {
+                mark.remove();
+            } else {
+                mark.mark_exited(&network);
+            }
+            if e.may_have_run() {
+                self.held = Some(Held {
+                    client,
+                    network,
+                    attached: None,
+                });
+            }
+            return Err(e.into());
+        }
         let orphans_until = before.min(Instant::now() + ORPHAN_BUDGET);
         // 知らせは code ごとに 1 回。start のログの枠（64 行）を孤児の数だけ使うと、ほかの行が捨てられる（REPAIR-4）。
         let mut told = Vec::new();
@@ -96,41 +138,76 @@ impl StartAttachment {
                 note_left(LeftBehind::Orphan, code);
             }
         });
-        let result = client.attach(&network, id, None, until);
+        let mut result = client.attach(&network, id, None, until);
+        if let Err(E::Rejected(ErrorCode::NotFound | ErrorCode::FailedPrecondition)) = result
+            && create().is_ok()
+        {
+            // やり直しを始められなければ、元の失敗を返す。
+            match client.attach(&network, id, None, until) {
+                Err(E::NotEnoughTime) => {}
+                again => result = again,
+            }
+        }
         if let Err(E::Rejected(code @ (ErrorCode::FailedPrecondition | ErrorCode::AlreadyExists))) =
             &result
         {
             note_left(LeftBehind::ThisContainer, *code);
         }
-        match &result {
-            Ok(_) | Err(E::MayRemainAttached(_)) => {
-                self.attached = Some(Attached {
-                    client,
-                    network,
-                    id: id.clone(),
-                    mark,
-                });
+        let attached = match &result {
+            Ok(_) | Err(E::MayRemainAttached(_)) => Some((id.clone(), mark)),
+            Err(e) if fresh && *e != E::Rejected(ErrorCode::FailedPrecondition) => {
+                mark.remove();
+                None
             }
-            Err(e) if fresh && *e != E::Rejected(ErrorCode::FailedPrecondition) => mark.remove(),
             // 前の接続の残りが無いとは言えない。この start はまだ何も起動していない。
-            Err(_) => mark.mark_exited(&network),
-        }
+            Err(_) => {
+                mark.mark_exited(&network);
+                None
+            }
+        };
+        self.held = Some(Held {
+            client,
+            network,
+            attached,
+        });
         Ok(result?.netns)
     }
 
-    /// 覚えている接続を外す（無ければ何もしない）。成否によらず覚えは消える。
+    /// 覚えている接続を外し、続けてネットワークの削除を頼む（覚えが無ければ何もしない）。成否によらず覚えは消える。
     ///
-    /// 前提: コンテナのプロセスが無いと確かめた（SEC-1）。先に印へ書くので、外せなくても次の start が孤児と分かる。
-    /// エラー: 接続が残り得る。印が残り、同じネットワークの次の start が片付けるか、手動回収になる。
-    pub fn detach(&mut self) -> Result<(), TraitError> {
-        let Some(held) = self.attached.take() else {
+    /// - 前提: コンテナのプロセスが無いと確かめた（SEC-1）。先に印へ書くので、外せなくても次の start が孤児と分かる
+    /// - `deleted`: 削除を頼んだときだけ、始めた時刻と結果で呼ぶ。`Err` なら、使う者の居ないネットワークが残り得る。
+    ///   次の start がそのまま使い、その最後の終了がまた削除を頼む
+    /// - エラー: 接続が残り得る。印が残り、同じネットワークの次の start が片付けるか、手動回収になる。削除は頼まない
+    pub fn detach(
+        &mut self,
+        deleted: impl FnOnce(Instant, Result<(), ErrorCode>),
+    ) -> Result<(), TraitError> {
+        let Some(held) = self.held.take() else {
             return Ok(());
         };
-        held.mark.mark_exited(&held.network);
         let until = Instant::now() + DETACH_BUDGET;
-        detach_from(&held.client, &held.network, &held.id, until)?;
-        held.mark.remove();
+        if let Some((id, mark)) = held.attached {
+            mark.mark_exited(&held.network);
+            detach_from(&held.client, &held.network, &id, until)?;
+            mark.remove();
+        }
+        let started = Instant::now();
+        deleted(started, delete_unused(&held.client, &held.network, until));
         Ok(())
+    }
+}
+
+/// ネットワークの削除を頼む。ほかのメンバーが居て断られた（`FailedPrecondition`）のと、もう無い（`NotFound`）のは成功とする。
+fn delete_unused(
+    client: &NetPluginClient,
+    network: &NetworkName,
+    until: Instant,
+) -> Result<(), ErrorCode> {
+    use NetPluginRpcError as E;
+    match client.delete_network(network, until) {
+        Ok(()) | Err(E::Rejected(ErrorCode::FailedPrecondition | ErrorCode::NotFound)) => Ok(()),
+        Err(e) => Err(e.code()),
     }
 }
 

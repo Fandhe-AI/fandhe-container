@@ -8,13 +8,12 @@
 //!   コンテナ ID に使えず、状態の一覧に混ざらない（`RuntimeDir::from_env` の置き場は既定の状態ルートと重なり混ざる）
 //! - 長さ: `sun_path` に収まらない状態ルートは [`NetPluginClient::new`] が断る。Linux は 52 バイトまで（既定の
 //!   `/run/fandhe-container` は 21 バイトで、socket のパスは約 70 バイト）
-//! - 期限: 1 往復は `OneShotTimeout`（既定 10 秒）。別に plugin の終了・回収と監査の記録の待ちがかかる。attach と detach は
-//!   呼び出し側の期限も受け、残りが足りない往復を始めない（docs/design/network-wiring.md D15。接続の失敗の扱いは D12）
+//! - 期限: 1 往復は `OneShotTimeout`（既定 10 秒）。別に plugin の終了・回収と監査の記録の待ちがかかる。呼び出し側の
+//!   期限も受け、残りが足りない往復を始めない（docs/design/network-wiring.md D15。接続の失敗の扱いは D12）
 //! - 監査（SEC-4）: 壊れた応答と、要求した対象と違う応答は、peer 認証の拒否と同じ中継へ 1 件ずつ記録する
 //! - 権限（SEC-1）: plugin に渡す capability は [`NET_PLUGIN_CAPABILITIES`] だけ。往復ごとの専用のスレッドで縮め、縮められなければ
 //!   起動しない。supervisor のほかのスレッドは変えない（docs/design/network-wiring.md D13「plugin に渡す権限」）
-//! - 呼び出し元は start の接続と、巻き戻し・最後の終了・孤児の回収の切り離し（`net_plugin_start`）。未実装（REPAIR-3・#3074）:
-//!   ネットワークの作成と削除の呼び出し
+//! - 呼び出し元は `net_plugin_start`（start の作成と接続、巻き戻し・最後の終了・孤児の回収の切り離しと削除）
 
 use std::ffi::OsString;
 use std::net::IpAddr;
@@ -107,6 +106,23 @@ impl NetPluginRpcError {
             Self::MayRemainAttached(_) => {
                 "network attach failed and the container may still be attached; detach it before retrying"
             }
+        }
+    }
+
+    /// plugin が要求を実行したかもしれない失敗か（起動の前に止まった失敗だけが `false`）。
+    pub(crate) fn may_have_run(self) -> bool {
+        match self {
+            Self::Rejected(_)
+            | Self::TimedOut
+            | Self::ProtocolViolation
+            | Self::Unavailable
+            | Self::MayRemainAttached(_) => true,
+            Self::SocketDirUnavailable
+            | Self::SocketPathTooLong
+            | Self::StateRootNotUtf8
+            | Self::LaunchFailed
+            | Self::InvalidRequest
+            | Self::NotEnoughTime => false,
         }
     }
 
@@ -252,14 +268,18 @@ impl NetPluginClient {
 
     /// ネットワークのカーネル資源を作る。定義は呼び出し側が先に書いておく。
     ///
-    /// 期限切れなどで結果が分からないときは、次の作成・削除の先頭の照合が片づけるか、手動回収になる（D11）。
+    /// - `Rejected(AlreadyExists)`: 作成済みの記録がある（資源があるかは確かめていない）か、記録に無い同名の資源がある
+    /// - `TimedOut`・`Unavailable`・`ProtocolViolation`: 結果は分からない。次の作成・削除の先頭の照合が片づけるか、
+    ///   手動回収になる（D11）
+    /// - `deadline`: 残りが足りなければ、plugin を起動せずに `NotEnoughTime` を返す
     pub fn create_network(
         &self,
         name: &NetworkName,
         subnet: IpCidr,
+        deadline: Instant,
     ) -> Result<(), NetPluginRpcError> {
         let request = create_request(name, subnet)?;
-        self.call_echoed("net_plugin_create_network", None, request, None)
+        self.call_echoed("net_plugin_create_network", None, request, deadline)
     }
 
     /// netns の作成と接続を行い、応答が要求したコンテナのものかを照合して返す。失敗の後の扱いは D12 の表。
@@ -297,12 +317,7 @@ impl NetPluginClient {
         deadline: Instant,
     ) -> Result<(), NetPluginRpcError> {
         let request = detach_request(network, container)?;
-        self.call_echoed(
-            "net_plugin_detach",
-            Some(container),
-            request,
-            Some(deadline),
-        )
+        self.call_echoed("net_plugin_detach", Some(container), request, deadline)
     }
 
     /// ネットワークのカーネル資源を消す。定義は残る。結果は plugin の code のまま返し、やり直さない。
@@ -313,9 +328,14 @@ impl NetPluginClient {
     /// - `Rejected`（ほかの code）: 途中まで消えたことがある
     /// - `TimedOut`・`Unavailable`・`ProtocolViolation`: 消えたかは分からない。もう一度頼み、成功か `NotFound` なら消えている。
     ///   途中で止まった分は、その先頭の照合が片づけるか、手動回収になる（D11）
-    pub fn delete_network(&self, name: &NetworkName) -> Result<(), NetPluginRpcError> {
+    /// - `NotEnoughTime`: `deadline` までの残りが足りず、plugin を起動していない
+    pub fn delete_network(
+        &self,
+        name: &NetworkName,
+        deadline: Instant,
+    ) -> Result<(), NetPluginRpcError> {
         let request = delete_request(name)?;
-        self.call_echoed("net_plugin_delete_network", None, request, None)
+        self.call_echoed("net_plugin_delete_network", None, request, deadline)
     }
 
     /// 接続ごとの印の置き場（`net_attach_mark`）を 0700 で用意し、symlink・所有者・権限を検査して返す（SEC-1）。
@@ -345,7 +365,7 @@ impl NetPluginClient {
             "net_plugin_attach",
             Some(container),
             NetworkRequest::Attach(request.clone()),
-            Some(until),
+            until,
             |r| check_attached(request, r, &self.netns_root),
         )
     }
@@ -356,7 +376,7 @@ impl NetPluginClient {
         op: &'static str,
         subject: Option<&ContainerId>,
         request: NetworkRequest,
-        until: Option<Instant>,
+        until: Instant,
     ) -> Result<(), NetPluginRpcError> {
         self.call(op, subject, request.clone(), until, |r| {
             echoes(&request, &r).then_some(())
@@ -372,19 +392,15 @@ impl NetPluginClient {
         op: &'static str,
         subject: Option<&ContainerId>,
         request: NetworkRequest,
-        until: Option<Instant>,
+        until: Instant,
         accept: impl FnOnce(NetworkResponse) -> Option<T> + Send,
     ) -> Result<T, NetPluginRpcError>
     where
         T: Send,
     {
-        let timeout = match until {
-            Some(until) => {
-                let left = until.saturating_duration_since(Instant::now());
-                exchange_timeout(left, self.timeout).ok_or(NetPluginRpcError::NotEnoughTime)?
-            }
-            None => self.timeout,
-        };
+        let left = until.saturating_duration_since(Instant::now());
+        let timeout =
+            exchange_timeout(left, self.timeout).ok_or(NetPluginRpcError::NotEnoughTime)?;
         let exchange = || {
             let recorder = || Arc::clone(&self.recorder);
             let mut audit = AuditPeerAuthObserver::new(self.audit.clone(), recorder());

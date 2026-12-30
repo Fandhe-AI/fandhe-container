@@ -23,7 +23,8 @@
 //! - `RTM_DELADDR` / `RTM_DELROUTE`（削除）
 //! - `IFA_BROADCAST`・`IFA_LABEL`・`IFA_FLAGS`（u32 拡張フラグ）、`RTA_PRIORITY`（metric）・
 //!   `RTA_PREFSRC`・`RTA_TABLE`（main 以外のテーブル）・マルチパス
-//! - 応答属性の構造体へのパース（デコードは固定ヘッダまで。属性は `NlMsg::attrs` で読む）
+//! - 応答属性の構造体へのパースは IPv4 アドレスの一覧（[`Ipv4IfAddr`]）だけ。ほかは固定ヘッダまでで、
+//!   属性は `NlMsg::attrs` で読む
 //! - `ENETDOWN` / `ENETUNREACH` の errno 分類（現状 `Internal`）
 //! - 操作別の計装種別（現状は `NetOpKind::NetlinkRequest` として記録される。REPAIR-4）
 
@@ -294,6 +295,86 @@ impl IfAddrMsg {
     pub fn index(&self) -> u32 {
         self.index
     }
+}
+
+/// link に付いた IPv4 アドレス 1 件（`RTM_GETADDR` の応答から読む。NET-1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4IfAddr {
+    index: IfIndex,
+    local: Ipv4Addr,
+    prefix_len: u8,
+}
+
+impl Ipv4IfAddr {
+    /// アドレスが付いた link の ifindex。
+    pub fn index(&self) -> IfIndex {
+        self.index
+    }
+
+    /// 自分側のアドレス（`IFA_LOCAL`。point-to-point の相手側 `IFA_ADDRESS` ではない）。
+    pub fn local(&self) -> Ipv4Addr {
+        self.local
+    }
+
+    /// `addr` がこのアドレスのサブネットに入るか。
+    pub fn subnet_contains(&self, addr: Ipv4Addr) -> bool {
+        // `prefix_len` は 32 以下。0 のときだけ桁あふれするので、全アドレスを含むマスク 0 にする。
+        let mask = u32::MAX
+            .checked_shl(32 - u32::from(self.prefix_len))
+            .unwrap_or(0);
+        u32::from(addr) & mask == u32::from(self.local) & mask
+    }
+
+    /// 応答を経ずに作る（ほかのモジュールの単体試験用）。
+    #[cfg(test)]
+    pub(crate) fn for_test(index: IfIndex, local: Ipv4Addr, prefix_len: u8) -> Self {
+        assert!(prefix_len <= 32);
+        Self {
+            index,
+            local,
+            prefix_len,
+        }
+    }
+}
+
+/// `RTM_GETADDR`（`AF_INET`）の dump の応答（メッセージ型とペイロードの列）を読む。
+///
+/// - 前提: `NLMSG_DONE` まで読み終えた列。途中で切れた列は呼び出し側が先にエラーにする
+/// - 戻り値: `IFA_LOCAL` を持つアドレスの全部。1 件も無い netns もあるので、空はエラーにしない
+/// - エラー: 形の合わない応答が 1 件でもあれば `DataLoss`（一部だけの一覧を返さない）
+#[cfg(any(target_os = "linux", test))]
+fn decode_ipv4_addresses<'a>(
+    messages: impl IntoIterator<Item = (u16, &'a [u8])>,
+) -> Result<Vec<Ipv4IfAddr>, NetError> {
+    let mut found = Vec::new();
+    for (msg_type, payload) in messages {
+        if msg_type != RTM_NEWADDR {
+            return Err(data_loss("unexpected message type in the address dump"));
+        }
+        let head = IfAddrMsg::decode(payload)?;
+        if head.family() != AF_INET || head.prefix_len() > 32 {
+            return Err(data_loss("malformed ifaddrmsg in the address dump"));
+        }
+        let index = IfIndex::new(head.index())
+            .map_err(|_| data_loss("invalid ifindex in the address dump"))?;
+        let attrs = payload.get(IFADDRMSG_LEN..).unwrap_or_default();
+        for attr in crate::netlink::AttrIter::new(attrs) {
+            let attr = attr?;
+            if attr.attr_type() != IFA_LOCAL {
+                continue;
+            }
+            let octets: [u8; 4] = attr
+                .payload()
+                .try_into()
+                .map_err(|_| data_loss("IFA_LOCAL is not 4 bytes"))?;
+            found.push(Ipv4IfAddr {
+                index,
+                local: Ipv4Addr::from(octets),
+                prefix_len: head.prefix_len(),
+            });
+        }
+    }
+    Ok(found)
 }
 
 /// `struct rtmsg`（12 バイト）。
@@ -578,8 +659,12 @@ impl RouteSpec {
 mod linux {
     use std::time::Duration;
 
-    use super::{AddressSpec, NEW_ADDR_ROUTE_FLAGS, RTM_NEWADDR, RTM_NEWROUTE, RouteSpec};
+    use super::{
+        AF_INET, AddressSpec, IfAddrMsg, Ipv4IfAddr, NEW_ADDR_ROUTE_FLAGS, RTM_GETADDR,
+        RTM_NEWADDR, RTM_NEWROUTE, RouteSpec, decode_ipv4_addresses,
+    };
     use crate::error::NetError;
+    use crate::netlink::NLM_F_DUMP;
     use crate::netlink_route::{NetlinkReply, NetlinkRouteSocket};
 
     impl NetlinkRouteSocket {
@@ -596,6 +681,20 @@ mod linux {
             self.request(RTM_NEWADDR, NEW_ADDR_ROUTE_FLAGS, timeout, |b| {
                 spec.encode_into(b)
             })
+        }
+
+        /// ソケットの netns の link に付いた IPv4 アドレスの全件を読む（`RTM_GETADDR` の dump。NET-1）。
+        ///
+        /// 全件を読み切れなければエラーで、一部だけの一覧は返さない（コードは `links_by_alias` と同じ）。
+        pub(crate) fn ipv4_addresses(
+            &self,
+            timeout: Duration,
+        ) -> Result<Vec<Ipv4IfAddr>, NetError> {
+            let reply = self.request(RTM_GETADDR, NLM_F_DUMP, timeout, |b| {
+                b.put_fixed(&IfAddrMsg::new(AF_INET, 0, 0, 0, 0).to_bytes())
+            })?;
+            let messages = reply.messages().iter();
+            decode_ipv4_addresses(messages.map(|m| (m.msg_type(), m.payload())))
         }
 
         /// route を追加する（`RTM_NEWROUTE`・`NLM_F_CREATE | NLM_F_EXCL`）。
@@ -668,6 +767,87 @@ mod tests {
                 (IFA_ADDRESS, vec![10, 0, 0, 2])
             ]
         );
+    }
+
+    /// `RTM_NEWADDR` の応答のペイロードを組む。
+    fn addr_reply(head: IfAddrMsg, attrs: &[(u16, &[u8])]) -> Vec<u8> {
+        build(RTM_NEWADDR, IFADDRMSG_LEN, |b| {
+            b.put_fixed(&head.to_bytes())?;
+            attrs.iter().try_for_each(|(t, v)| b.put_attr(*t, v))
+        })
+        .0
+    }
+
+    /// NET-1: 自分側のアドレス（`IFA_LOCAL`）だけを読み、相手側・broadcast（`IFA_ADDRESS`・4）は読まない。
+    #[test]
+    fn ipv4_address_dump_reads_local_address_only() {
+        let eth = addr_reply(
+            IfAddrMsg::new(AF_INET, 24, 0x80, 0, 2),
+            &[
+                (IFA_ADDRESS, &[192, 0, 2, 10]),
+                (IFA_LOCAL, &[192, 0, 2, 10]),
+                (4, &[192, 0, 2, 255]),
+            ],
+        );
+        let ptp = addr_reply(
+            IfAddrMsg::new(AF_INET, 32, 0, 0, 5),
+            &[(IFA_ADDRESS, &[10, 8, 0, 2]), (IFA_LOCAL, &[10, 8, 0, 1])],
+        );
+        let got =
+            decode_ipv4_addresses([(RTM_NEWADDR, eth.as_slice()), (RTM_NEWADDR, ptp.as_slice())])
+                .expect("decode");
+        let view: Vec<_> = got
+            .iter()
+            .map(|a| (a.index().get(), a.local().octets(), a.prefix_len))
+            .collect();
+        assert_eq!(view, vec![(2, [192, 0, 2, 10], 24), (5, [10, 8, 0, 1], 32)]);
+        assert_eq!(decode_ipv4_addresses([]), Ok(vec![]));
+    }
+
+    /// NET-1・REPAIR-5: 形の合わない応答は `DataLoss`。前の件が読めていても一部だけの一覧は返さない。
+    #[test]
+    fn ipv4_address_dump_rejects_malformed_replies() {
+        let local: &[(u16, &[u8])] = &[(IFA_LOCAL, &[192, 0, 2, 10])];
+        let good = addr_reply(IfAddrMsg::new(AF_INET, 24, 0, 0, 2), local);
+        let bad = [
+            (RTM_NEWROUTE, good.clone()),
+            (RTM_NEWADDR, vec![AF_INET, 24, 0]),
+            (
+                RTM_NEWADDR,
+                addr_reply(IfAddrMsg::new(AF_INET6, 24, 0, 0, 2), local),
+            ),
+            (
+                RTM_NEWADDR,
+                addr_reply(IfAddrMsg::new(AF_INET, 33, 0, 0, 2), local),
+            ),
+            (
+                RTM_NEWADDR,
+                addr_reply(IfAddrMsg::new(AF_INET, 24, 0, 0, 0), local),
+            ),
+            (
+                RTM_NEWADDR,
+                addr_reply(
+                    IfAddrMsg::new(AF_INET, 24, 0, 0, 2),
+                    &[(IFA_LOCAL, &[192, 0, 2])],
+                ),
+            ),
+        ];
+        for (i, (msg_type, payload)) in bad.iter().enumerate() {
+            let e = decode_ipv4_addresses([(RTM_NEWADDR, good.as_slice()), (*msg_type, payload)])
+                .expect_err("malformed");
+            assert_eq!(e.code(), NetErrorCode::DataLoss, "case {i}");
+        }
+    }
+
+    /// NET-1: サブネットの判定の境界（/24 の両端・/32・/0）。
+    #[test]
+    fn ipv4_if_addr_subnet_boundaries() {
+        let a = |len| Ipv4IfAddr::for_test(ifx(1), Ipv4Addr::new(10, 89, 0, 1), len);
+        let hit = |len, o: [u8; 4]| a(len).subnet_contains(Ipv4Addr::from(o));
+        assert!(hit(24, [10, 89, 0, 0]) && hit(24, [10, 89, 0, 255]));
+        assert!(!hit(24, [10, 89, 1, 0]) && !hit(24, [10, 88, 255, 255]));
+        assert!(hit(32, [10, 89, 0, 1]) && !hit(32, [10, 89, 0, 2]));
+        assert!(hit(0, [203, 0, 113, 1]));
     }
 
     /// NET-11: IPv6 + NODAD、および host scope。

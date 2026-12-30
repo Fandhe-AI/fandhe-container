@@ -20,7 +20,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 
 use super::{
-    AttachOps, AttachStep, EndpointId, NetnsFailure, NftApplyFailure, PortPublish,
+    AttachOps, AttachStep, EndpointId, HostIpv4Addrs, NetnsFailure, NftApplyFailure, PortPublish,
     PublishedListeners, RuleHandlePair, UnpinFailure, VethCreated,
 };
 use crate::error::{NetError, NetErrorCode};
@@ -196,6 +196,9 @@ impl<O: AttachOps> AttachOps for FaultyAttachOps<O> {
     }
     fn release_netns_socket(&self, ns: &mut Self::Netns) {
         self.inner.release_netns_socket(ns);
+    }
+    fn host_ipv4_addrs(&self) -> Result<HostIpv4Addrs, NetError> {
+        self.inner.host_ipv4_addrs()
     }
     fn published_listeners(&self) -> Result<PublishedListeners, NetError> {
         self.inner.published_listeners()

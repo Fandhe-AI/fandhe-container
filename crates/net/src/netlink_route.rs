@@ -284,7 +284,7 @@ mod socket {
     use crate::netlink_route::{
         IFINFOMSG_LEN, IFLA_IFNAME, IfIndex, IfName, LinkCreate, LinkDelete, LinkSet, RTM_GETLINK,
         RTM_NEWLINK, decode_ifinfomsg_alias, decode_ifinfomsg_index, decode_ifinfomsg_master,
-        select_links_by_alias,
+        decode_link_aliases, select_links_by_alias,
     };
     use crate::nftables_batch::{MAX_BATCH_LEN, NftBatchBytes};
     use crate::sys::{self, Deadline, Readiness, RecvMeta, SysError};
@@ -825,6 +825,18 @@ mod socket {
             })?;
             let messages = reply.messages().iter();
             select_links_by_alias(messages.map(|m| (m.msg_type(), m.payload())), matches)
+        }
+
+        /// 自 netns の全 link の (ifindex, 別名) を読む（NET-1）。エラーは [`Self::links_by_alias`] と同じ。
+        pub(crate) fn link_aliases(
+            &self,
+            timeout: Duration,
+        ) -> Result<Vec<(IfIndex, Option<String>)>, NetError> {
+            let reply = self.request(RTM_GETLINK, NLM_F_DUMP, timeout, |b| {
+                b.put_fixed(&[0u8; IFINFOMSG_LEN])
+            })?;
+            let messages = reply.messages().iter();
+            decode_link_aliases(messages.map(|m| (m.msg_type(), m.payload())))
         }
 
         fn get_link_message(&self, name: &IfName, timeout: Duration) -> Result<Vec<u8>, NetError> {

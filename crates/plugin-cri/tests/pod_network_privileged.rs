@@ -1,7 +1,7 @@
 //! `NetsetupNetwork` + `LinuxNetsetup` の公開途中の失敗の巻き戻しと個別解除の実機結合試験
 //! （NET-3・CRI-2・PLUG-1・#2904）。
 //!
-//! root（`CAP_NET_ADMIN`・`CAP_SYS_ADMIN`）・nf_tables・util-linux の `mount`・`nft` と、専用の net / mount
+//! root（`CAP_NET_ADMIN`・`CAP_SYS_ADMIN`）・nf_tables・util-linux の `mount`・`nft`・`ip` と、専用の net / mount
 //! namespace が要る実機前提テストのため `#[ignore]` で既定の集合から分離する（CI の `platform-ci` には組み込まない。
 //! 実機での実行は人間担当。`AGENTS.md`「実機前提テスト」）。ホストのネットワーク設定を変えないよう、初期の net
 //! namespace で動いていたら panic で拒否する（前提を満たさなければ skip せず失敗にする）。
@@ -149,7 +149,7 @@ fn pod_publish(host_port: i32) -> PodPortPublish {
 
 /// NET-3・CRI-2・#2904: 実 nftables で個別解除と、公開途中の失敗の巻き戻しを通す。
 #[test]
-#[ignore = "requires root (CAP_NET_ADMIN/CAP_SYS_ADMIN), nf_tables, mount/nft and a private net+mount namespace: NET-3, CRI-2, #2904"]
+#[ignore = "requires root (CAP_NET_ADMIN/CAP_SYS_ADMIN), nf_tables, mount/nft/ip and a private net+mount namespace: NET-3, CRI-2, #2904"]
 fn netsetup_unpublish_port_privileged() {
     // ホストの net namespace を触らない（fail-closed）。
     assert_ne!(
@@ -185,6 +185,8 @@ fn netsetup_unpublish_port_privileged() {
     let dir_str = dir.to_str().expect("utf8 path");
     run("mount", &["-t", "tmpfs", "tmpfs", dir_str]);
     let netns_dir = dir.join(".netns");
+    // 公開先はホスト自身のアドレスでなければ断られる（NET-1）。
+    run("ip", &["addr", "add", "192.0.2.10/32", "dev", "lo"]);
 
     let net = NetsetupNetwork::new(LinuxNetsetup::new(netns_dir));
     let subnet = IpCidr::new(IpAddr::V4(Ipv4Addr::new(10, 89, 0, 1)), 24).expect("subnet");

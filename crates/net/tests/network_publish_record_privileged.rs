@@ -173,6 +173,10 @@ mod linux {
             }
             return;
         }
+        // 公開先はホスト自身のアドレスでなければ断られる（NET-1）。netns を共有する孫（上）では足さない。
+        if let Err(e) = run("ip", &["addr", "add", "192.0.2.10/32", "dev", "lo"]) {
+            fail(&e);
+        }
         let result = scenario(&route, &nft, &base, t)
             .and_then(|()| reclaim_scenario(&route, &nft, &base, t))
             .and_then(|()| tombstone_scenario(&route, &nft, &base, t))

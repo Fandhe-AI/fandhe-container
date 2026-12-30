@@ -124,6 +124,8 @@ fn child(base: &Path) {
     }
     let route = NetlinkRouteSocket::open().unwrap();
     let nft = NetlinkNetfilterSocket::open().unwrap();
+    // 公開先はホスト自身のアドレスでなければ断られる（NET-1）。
+    ip_ok(&["addr", "add", "192.0.2.10/32", "dev", "lo"]);
     let prefix = |last| IpPrefix::new(IpAddr::V4(Ipv4Addr::new(10, 232, 0, last)), 24).unwrap();
     let def = NetworkDefinition::bridge("web", prefix(0)).unwrap();
     let store = NetworkStore::open(&store_dir).unwrap();

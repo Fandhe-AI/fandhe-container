@@ -789,6 +789,35 @@ pub(super) fn select_links_by_alias<'a>(
     messages: impl IntoIterator<Item = (u16, &'a [u8])>,
     matches: impl Fn(&str) -> bool,
 ) -> Result<Vec<(IfIndex, Option<IfIndex>, String)>, NetError> {
+    read_link_dump(messages, |payload| {
+        let index = decode_ifinfomsg_index(payload)?;
+        let Some(alias) = decode_ifinfomsg_alias(payload)?.filter(|a| matches(a)) else {
+            return Ok(None);
+        };
+        Ok(Some((index, decode_ifinfomsg_master(payload)?, alias)))
+    })
+}
+
+/// `RTM_GETLINK` の dump の応答から、全 link の (ifindex, 別名) を読む（NET-1）。前提とエラーは
+/// [`select_links_by_alias`] と同じ。
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn decode_link_aliases<'a>(
+    messages: impl IntoIterator<Item = (u16, &'a [u8])>,
+) -> Result<Vec<(IfIndex, Option<String>)>, NetError> {
+    read_link_dump(messages, |payload| {
+        Ok(Some((
+            decode_ifinfomsg_index(payload)?,
+            decode_ifinfomsg_alias(payload)?,
+        )))
+    })
+}
+
+/// link の dump の全メッセージを `read` で読み、`Some` を集める。
+#[cfg(any(target_os = "linux", test))]
+fn read_link_dump<'a, T>(
+    messages: impl IntoIterator<Item = (u16, &'a [u8])>,
+    read: impl Fn(&[u8]) -> Result<Option<T>, NetError>,
+) -> Result<Vec<T>, NetError> {
     let data_loss = |msg: &str| NetError::new(NetErrorCode::DataLoss, msg);
     let mut empty = true;
     let mut found = Vec::new();
@@ -797,10 +826,7 @@ pub(super) fn select_links_by_alias<'a>(
             return Err(data_loss("unexpected message type in the link dump"));
         }
         empty = false;
-        let index = decode_ifinfomsg_index(payload)?;
-        if let Some(alias) = decode_ifinfomsg_alias(payload)?.filter(|a| matches(a)) {
-            found.push((index, decode_ifinfomsg_master(payload)?, alias));
-        }
+        found.extend(read(payload)?);
     }
     if empty {
         return Err(data_loss("link dump returned no links"));
@@ -1528,6 +1554,13 @@ mod tests {
         let second = (index(6), None, token());
         assert_eq!(select(5), std::slice::from_ref(&first));
         assert_eq!(select(6), [first, second]);
+
+        // 全件の一覧は、別名の無い link も落とさない（#5838）。
+        let all = [&payloads[0], &payloads[5]].map(|p| (RTM_NEWLINK, p.as_slice()));
+        assert_eq!(
+            decode_link_aliases(all).unwrap(),
+            [(index(1), None), (index(6), Some(token()))]
+        );
     }
 
     /// NET-1・REPAIR-5・#6063: 読めない link・別の型の応答・0 件の一覧は、「一致なし」にせず `DataLoss`。

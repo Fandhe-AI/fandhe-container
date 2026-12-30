@@ -4706,7 +4706,10 @@ mod tests {
                 calls.set(calls.get() + 1);
                 Ok(vec![(rule(5), rule(6))])
             },
-            || Ok(dump),
+            || {
+                let host = crate::network::host_addr::HostIpv4Addrs::documentation_host();
+                Ok((host, dump))
+            },
             &created(),
             &c2(),
             pfx([10, 0, 0, 3], 24),

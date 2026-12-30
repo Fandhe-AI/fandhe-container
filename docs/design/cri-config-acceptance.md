@@ -485,7 +485,7 @@ CRI の `namespace_options.network` は既定が `POD` で、netns は sandbox �
 
 pod の netns の結線（順 13）の最後で、`port_mappings` を `NetworkPlugin::publish_port`（nft の DNAT）で公開する。
 
-流れ: cri の `parse_port_mappings`（`crates/cri/src/port_mapping.rs`。検証と型への変換）→ `PodNetworkRequest::port_publishes` → plugin-cri `set_up_sandbox`（`attach` の後に公開指定ごとに `publish_port`）→ `NetsetupNetwork::publish_port`（契約 11 の判定）→ net の `publish_container_ports`（受け口の予約 → 専用テーブルの `prerouting` / `output` へ 1 バッチで DNAT）。core の `PublishPortRequest` / `PortMapping` には後方互換の任意欄 `host_ip` を足した（判定キーは従来どおり `(host_port, protocol)`）。
+流れ: cri の `parse_port_mappings`（`crates/cri/src/port_mapping.rs`。検証と型への変換）→ `PodNetworkRequest::port_publishes` → plugin-cri `set_up_sandbox`（`attach` の後に公開指定ごとに `publish_port`）→ `NetsetupNetwork::publish_port`（契約 11 の判定）→ net の `publish_container_ports`（`host_ip` がホスト自身のアドレスかの検査 → 受け口の予約 → 専用テーブルの `prerouting` / `output` へ 1 バッチで DNAT）。core の `PublishPortRequest` / `PortMapping` には後方互換の任意欄 `host_ip` を足した（判定キーは従来どおり `(host_port, protocol)`）。
 
 ### 結果表
 
@@ -496,6 +496,7 @@ pod の netns の結線（順 13）の最後で、`port_mappings` を `NetworkPl
 | `host_port > 0` で SCTP、host_ip が空・`0.0.0.0`・`127.0.0.0/8`・IPv6（IPv4 射影形を除く。互換形 `::a.b.c.d` を含む）、host_ip だけ違う同じ `(protocol, host_port)` | `UNIMPLEMENTED` |
 | 公開する要素があり、provider なし（本番）・`NODE`・`CONTAINER`・`TARGET` | `UNIMPLEMENTED`（RunPodSandbox で資源を作る前に返す。bundle も最終の防壁として同じ判定） |
 | 公開する要素があり、provider ありの `POD` | `set_up` の中で公開。失敗は `delete_network` で一括して戻す |
+| 同上で、`host_ip` がホストに付いていないか、fandhe のネットワークのサブネット内（NET-1・#5838） | `FAILED_PRECONDITION`（`publish_port` が投入の前に断り、上と同じく一括して戻す） |
 
 エラーメッセージは固定文言で、入力値を含めない（REPAIR-4）。
 

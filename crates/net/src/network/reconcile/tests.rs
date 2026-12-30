@@ -16,6 +16,7 @@ use crate::nftables_rules::NftRuleHandle;
 mod claimed;
 mod pending;
 mod pending_privileged;
+mod rebooted;
 
 const TOKEN: &str = "fandhe-net:web:1:0:0";
 const OTHER_TOKEN: &str = "fandhe-net:web:9:9:9";

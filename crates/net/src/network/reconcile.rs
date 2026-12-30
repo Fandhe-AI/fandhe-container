@@ -15,18 +15,23 @@
 //! | op | `realized` | bridge / テーブル | 処理 |
 //! | -- | ---------- | ------------------ | ---- |
 //! | create | あり | トークン一致 | `commit_realized` の後に意図記録だけ残った窓。意図記録を消す（不一致は `DataLoss`） |
-//! | create | なし | 両方所有 | 昇格（同じトークンの `pending-reclaim/create` があるか、bridge の名前が変えられていれば、昇格せず下の巻き戻し。世代の違う delete は据え置き）。意図記録の gateway・subnet と照会で得た ifindex・ハンドルから `realized` を作る |
+//! | create | なし | 両方所有 | 昇格（同じトークンの `pending-reclaim/create` があるか、bridge の名前が変えられていれば、昇格せず下の巻き戻し）。意図記録の gateway・subnet と照会で得た ifindex・ハンドルから `realized` を作る |
 //! | create | なし | 両方不在 | カーネル操作の前に落ちた。意図記録を消す |
 //! | create | なし | 所有と不在の混在 | 所有する資源だけを `reclaim_failed_create_with` で巻き戻して意図記録を消す |
 //! | delete | あり / なし | 両方不在 | 削除は完了済み。`realized`（あれば）と意図記録を消す |
 //! | delete | あり / なし | 所有あり・証明不能なし | 所有する資源を巻き戻して削除を完了する |
-//! | create / delete | なし | 意図記録の世代が現在と違う | 据え置き（別の namespace から開いた可能性。意図記録と請求書を消さない） |
+//! | create / delete | 1 行目を除き、boot ID（`realized` の、無ければ意図記録の）が違う | 両方不在 | 記録だけを消す（create は破棄、delete は完了）。前の boot の資源は残りえない（#6093） |
+//! | create / delete | 同上 | 両方不在と確かめられない、記録が食い違う・読めない | 据え置き。昇格も巻き戻しもしない |
+//! | create / delete | boot ID は同じで network namespace が違う | 照会しない | 据え置き（別の namespace から開いた可能性。意図記録と請求書を消さない） |
 //! | いずれも | | 1 つでも証明不能 | 据え置き（次の操作は `FailedPrecondition`） |
 //!
 //! 巻き戻しに失敗したときは意図記録を消さず、次の照合が再試行する。請求書（`pending-reclaim/create`）へ移さない理由は、
 //! `@networks` 経路で請求書を消費する結線が未実装（#3075 系）で、移すと別の記録で同じく止まるだけになるため。
 //! 同じトークンの `pending-reclaim/create` が残っていれば、巻き戻しの成功後に消す。もう見えなければ置き場を同期し直し、どちらも
 //! 失敗すれば create の意図記録を残す（#6068）。
+//!
+//! boot ID の違いを再起動とみなせるのは、置き場を別のホスト・仮想マシン・systemd-nspawn のコンテナなどと共有しない間だけ
+//! （共有は対象外。`docs/design/network-wiring.md` の「再起動の後の未完了の操作」）。
 //!
 //! # `members-intent/*` の掃除
 //! `realized` が確定していて `realized.intent` が無いときだけ行う。次の順で全部を満たす意図記録だけを消す
@@ -128,8 +133,9 @@ pub enum Unresolved {
     Unproven,
     /// 巻き戻しで取り残しがあった（次の照合が再試行する）。
     RollbackIncomplete,
-    /// 記録した `realized` または意図記録の世代（boot ID・network namespace）が現在と違う。別の namespace から開いた可能性があり、
-    /// カーネル側の不在を信用できないため何も変えない。
+    /// 記録した `realized` または意図記録の世代が現在と違い、片付けてよいと言い切れない。何も変えない。
+    /// - network namespace だけが違う: 別の namespace から開いた可能性があり、カーネル側の不在を信用できない
+    /// - boot ID が違う: bridge とテーブルの両方の不在を確かめられない、または記録が食い違う・読めない
     GenerationMismatch,
 }
 
@@ -293,6 +299,17 @@ fn reconcile_intent<O: ReconcileOps>(
     }
     let names = NetworkResourceNames::derive(intent.name())?;
     let token = intent.token();
+    let generation = realized.map_or(intent.generation(), RealizedRecord::generation);
+    let rebooted = generation.boot_id() != host.boot_id();
+    let undecided = || RealizedReconcile::Unresolved(Unresolved::GenerationMismatch);
+    // 前の boot の未完了の操作は、記録が食い違えば片付けてよいと言い切れない。壊れた記録の失敗にせず、ほかと同じく据え置く。
+    let inconsistent = |message| {
+        if rebooted {
+            Ok(undecided())
+        } else {
+            Err(data_loss(message))
+        }
+    };
     match (intent.op(), realized) {
         (RealizedOp::Create, Some(r)) => {
             if r.token() != token {
@@ -303,33 +320,29 @@ fn reconcile_intent<O: ReconcileOps>(
         }
         (RealizedOp::Delete, Some(r)) => {
             // 不在の判定を信用する前に、操作対象の namespace が記録時と同じであることを確かめる。
-            if r.generation() != host {
-                return Ok(RealizedReconcile::Unresolved(
-                    Unresolved::GenerationMismatch,
-                ));
+            if generation != host && !rebooted {
+                return Ok(undecided());
             }
             if r.token() != token
                 || r.subnet() != intent.subnet()
                 || r.gateway() != intent.gateway()
             {
-                return Err(data_loss("realized intent differs from realized"));
+                return inconsistent("realized intent differs from realized");
             }
         }
-        (RealizedOp::Create | RealizedOp::Delete, None) if intent.generation() != host => {
+        (RealizedOp::Create | RealizedOp::Delete, None) if generation != host && !rebooted => {
             // `realized` が無い操作は、不在の判定を信用する前に、操作を始めた namespace と同じであることを確かめる。
             // 別の namespace から開くと bridge・テーブルが両方不在に見え、元の資源が残ったまま意図記録と同じトークンの
             // 請求書を消して追跡不能にしてしまう（#3346）。
-            return Ok(RealizedReconcile::Unresolved(
-                Unresolved::GenerationMismatch,
-            ));
+            return Ok(undecided());
         }
         (RealizedOp::Create, None) => {
             let definition = guard.definition()?;
             let InstallMode::Bridge { subnet } = *definition.install() else {
-                return Err(data_loss("realized intent needs a bridge definition"));
+                return inconsistent("realized intent needs a bridge definition");
             };
             if subnet != intent.subnet() {
-                return Err(data_loss("realized intent subnet differs from definition"));
+                return inconsistent("realized intent subnet differs from definition");
             }
         }
         (RealizedOp::Delete, None) => {}
@@ -338,6 +351,13 @@ fn reconcile_intent<O: ReconcileOps>(
     let recorded = realized.map(RealizedRecord::bridge_index);
     let bridge = prove_bridge(ops, names.bridge(), token, recorded);
     let table = prove_table(ops, names.table(), token);
+    // 前の boot の資源は残りえない。両方の不在を確かめ、請求書も読めるときだけ片付け、昇格も巻き戻しもしない。
+    if rebooted
+        && (!matches!((&bridge, &table), (Proof::Absent, Proof::Absent))
+            || guard.reclaim_records().is_err())
+    {
+        return Ok(undecided());
+    }
     let (bridge_owned, table_owned) = match (&bridge, &table) {
         (Proof::Unproven, _) | (_, Proof::Unproven) => {
             return Ok(RealizedReconcile::Unresolved(Unresolved::Unproven));

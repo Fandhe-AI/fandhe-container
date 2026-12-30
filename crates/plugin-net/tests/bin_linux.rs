@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 10 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 13 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -26,8 +26,8 @@ use fandhe_container_net::network::{
     FailedAttachClaim, FailedCreateClaim, NetworkName, NetworkResourceNames,
 };
 use fandhe_container_net::network_store::{
-    HostGeneration, MemberIntent, MemberRecord, NetworkDefinition, NetworkLockGuard, NetworkStore,
-    RealizedIntent, RealizedOp, fail_syncs_of_for_test,
+    HostGeneration, MemberIntent, MemberRecord, NetnsIdentity, NetworkDefinition, NetworkLockGuard,
+    NetworkStore, RealizedIntent, RealizedOp, RealizedRecord, fail_syncs_of_for_test,
 };
 use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
 use fandhe_container_plugin::{
@@ -1188,6 +1188,274 @@ fn net1_6068_rpc_create_waits_for_its_claim_removal_to_be_synced() {
             assert_eq!(rpc.create(), Ok(()));
         }
         assert_eq!(rpc.delete(), Ok(()));
+    }
+}
+
+/// 再起動の前に残った印（NET-1・#6093）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Left {
+    /// 作りかけ。同じトークンの作成の請求書もある。
+    Create,
+    /// 消しかけ。作成済みの記録は消えた後。
+    Delete,
+    /// 消しかけ。作成済みの記録が残っている。
+    DeleteWithRealized,
+}
+const ALL_LEFT: [Left; 3] = [Left::Create, Left::Delete, Left::DeleteWithRealized];
+/// 操作の順は、作成・接続・切り離し・削除。
+const OPS: [fn(&Rpc) -> Outcome; 4] = [Rpc::create, Rpc::attach, Rpc::detach, Rpc::delete];
+
+/// 再起動の代わりに、記録の世代を boot ID の違うものにする（本物の再起動はしない）。
+fn previous_boot() -> HostGeneration {
+    let netns = HostGeneration::current().expect("generation").netns();
+    HostGeneration::new("00000000-0000-0000-0000-000000000000", netns).expect("generation")
+}
+
+/// 一度作ってから消したネットワークの、作成済みの記録。
+fn deleted_network(rpc: &Rpc, root: &Path) -> RealizedRecord {
+    assert_eq!(rpc.create(), Ok(()));
+    let record = with_guard(root, |guard| guard.realized().expect("realized"));
+    assert_eq!(rpc.delete(), Ok(()));
+    record.expect("realized")
+}
+
+/// `generation` で `record` を作るか消す途中で落ちた記録を残す。
+fn leave(root: &Path, record: &RealizedRecord, left: Left, generation: &HostGeneration) {
+    with_guard(root, |guard| {
+        if left == Left::DeleteWithRealized {
+            commit_realized(guard, record, generation);
+        }
+        let op = match left {
+            Left::Create => RealizedOp::Create,
+            _ => RealizedOp::Delete,
+        };
+        let intent = RealizedIntent::new(
+            op,
+            record.name().clone(),
+            record.token(),
+            record.subnet(),
+            record.gateway(),
+            generation.clone(),
+        );
+        guard
+            .write_realized_intent(&intent.expect("intent"))
+            .expect("write intent");
+        if left == Left::Create {
+            let claim = format!(
+                "fandhe-net-claim v1\nnetwork=web\ntoken={}\nbridge=1\ntable=1\n",
+                record.token()
+            );
+            guard
+                .save_reclaim_create(&FailedCreateClaim::from_record(&claim).expect("claim"))
+                .expect("save claim");
+        }
+    });
+}
+
+fn commit_realized(
+    guard: &NetworkLockGuard<'_>,
+    record: &RealizedRecord,
+    generation: &HostGeneration,
+) {
+    let created = record.to_created(Default::default());
+    let record = RealizedRecord::from_created(
+        &created,
+        record.subnet(),
+        record.table_handle(),
+        generation.clone(),
+    );
+    guard
+        .commit_realized(&record.expect("record"))
+        .expect("commit realized");
+}
+
+/// `web` の記録の中身。
+fn web_records(root: &Path) -> Vec<Option<Vec<u8>>> {
+    ["realized", "realized.intent", "pending-reclaim/create"]
+        .map(|file| std::fs::read(root.join("@networks/web").join(file)).ok())
+        .to_vec()
+}
+
+/// どの操作も `FAILED_PRECONDITION` で断り、記録も請求書も変えない。
+#[track_caller]
+fn assert_all_refused(rpc: &Rpc, root: &Path, case: &str) {
+    let before = web_records(root);
+    for (i, op) in OPS.iter().enumerate() {
+        let code = op(rpc).map_err(|(code, _)| code);
+        // 作成済みの記録があれば、作成は「もうある」と答える。
+        let expected = if i == 0 && before[0].is_some() {
+            traits::ErrorCode::AlreadyExists
+        } else {
+            traits::ErrorCode::FailedPrecondition
+        };
+        assert_eq!(code, Err(expected), "{case}: op {i}");
+        assert_eq!(web_records(root), before, "{case}: op {i}");
+    }
+}
+
+/// NET-1・REPAIR-4・#6093（実機前提）: 再起動の前の作りかけ・消しかけの印は、bridge もテーブルも無ければ、作成・削除と、
+/// 作成済みの記録が残っているときの接続が片付けて進む。応答は再起動していないときと同じ。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #6093"]
+fn net1_6093_rpc_clears_the_unfinished_operation_of_a_previous_boot() {
+    use traits::ErrorCode::{FailedPrecondition, NotFound};
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    let rpc = Rpc::new(&root);
+    let record = deleted_network(&rpc, &root);
+    // 作成・接続・切り離し・削除の応答。
+    let refused = Err(FailedPrecondition);
+    let table = [
+        (Left::Create, [Ok(()), refused, refused, Err(NotFound)]),
+        (Left::Delete, [Ok(()), refused, refused, Ok(())]),
+        (
+            Left::DeleteWithRealized,
+            [Ok(()), Err(NotFound), refused, Ok(())],
+        ),
+    ];
+    for generation in [previous_boot(), HostGeneration::current().expect("now")] {
+        for (left, expected) in table {
+            for (i, (op, expected)) in OPS.iter().zip(expected).enumerate() {
+                let case = format!("{left:?} op {i} {generation:?}");
+                leave(&root, &record, left, &generation);
+                let before = web_records(&root);
+                assert_eq!(op(&rpc).map_err(|(code, _)| code), expected, "{case}");
+                if expected == refused {
+                    assert_eq!(web_records(&root), before, "{case}");
+                } else if i != 0 {
+                    assert_eq!(web_records(&root), [None, None, None], "{case}");
+                }
+                // どの応答の後も、頼み直しだけで使える状態に戻る。
+                if i != 0 {
+                    assert_eq!(rpc.create(), Ok(()), "{case}");
+                }
+                assert_eq!(bridges().len(), 1, "{case}");
+                assert_eq!(rpc.delete(), Ok(()), "{case}");
+                assert_eq!(bridges(), Vec::<String>::new(), "{case}");
+            }
+        }
+    }
+
+    // 再起動の後の削除が、同名の bridge のせいで 1 回失敗して印を残しても、bridge が無くなれば頼み直しで済む。
+    with_guard(&root, |guard| {
+        commit_realized(guard, &record, &previous_boot())
+    });
+    let created = record.to_created(Default::default());
+    let bridge = created.bridge.as_str();
+    run("ip", &["link", "add", bridge, "type", "bridge"]);
+    let (code, message) = rpc.delete().expect_err("foreign bridge");
+    assert_eq!(code, traits::ErrorCode::Internal, "{message}");
+    assert!(web_records(&root)[1].is_some(), "{message}");
+    assert_all_refused(&rpc, &root, "after the failed delete");
+    run("ip", &["link", "delete", bridge]);
+    assert_eq!(rpc.delete(), Ok(()));
+    assert_eq!(web_records(&root), [None, None, None]);
+}
+
+/// NET-1・SEC-1・#6093（実機前提）: 実物がある・調べられない・再起動の前だと言い切れないときは、何も消さずに断る。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #6093"]
+fn net1_6093_rpc_keeps_the_unfinished_operation_unless_absence_is_proven() {
+    const UNPRIVILEGED: &str = "FC_TEST_UNPRIVILEGED_STATE_ROOT";
+    if let Some(root) = std::env::var_os(UNPRIVILEGED) {
+        let root = PathBuf::from(root);
+        let recorder = Arc::new(OpRecorder::new());
+        let rpc = Rpc(RecordedNetwork::new(root.clone(), recorder));
+        assert_all_refused(&rpc, &root, "unprivileged");
+        return;
+    }
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    let rpc = Rpc::new(&root);
+    let record = deleted_network(&rpc, &root);
+    let created = record.to_created(Default::default());
+    let (bridge, table) = (created.bridge.as_str(), created.table.as_str());
+    let now = HostGeneration::current().expect("generation");
+    let netns = NetnsIdentity::new(now.netns().dev(), now.netns().ino() + 1);
+    let other_netns = HostGeneration::new(now.boot_id(), netns).expect("generation");
+    let link = |name: &str, alias: Option<&str>| {
+        run("ip", &["link", "add", name, "type", "bridge"]);
+        if let Some(alias) = alias {
+            run("ip", &["link", "set", name, "alias", alias]);
+        }
+    };
+    for left in ALL_LEFT {
+        let clean = || {
+            with_guard(&root, |guard| {
+                guard.remove_realized().expect("remove realized");
+                guard.remove_realized_intent().expect("remove intent");
+            });
+        };
+        leave(&root, &record, left, &previous_boot());
+        for (name, alias) in [
+            (bridge, None),
+            (bridge, Some(record.token())),
+            ("renamed0", Some(record.token())),
+        ] {
+            link(name, alias);
+            assert_all_refused(&rpc, &root, &format!("{left:?} {name} {alias:?}"));
+            run("ip", &["link", "delete", name]);
+        }
+        run("nft", &["add", "table", "ip", table]);
+        assert_all_refused(&rpc, &root, &format!("{left:?} table"));
+        run("nft", &["list", "table", "ip", table]);
+        run("nft", &["delete", "table", "ip", table]);
+
+        // 新しい user namespace からは、この network namespace のテーブルを照会できない（EPERM）。
+        let test = "net1_6093_rpc_keeps_the_unfinished_operation_unless_absence_is_proven";
+        let mut again = Command::new("unshare");
+        again
+            .args(["--user", "--map-root-user"])
+            .arg(std::env::current_exe().expect("test binary"))
+            .args(["--ignored", "--exact", test])
+            .env(UNPRIVILEGED, &root);
+        let output = reap::output_within(&mut again, DEADLINE).expect("unshare");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        clean();
+
+        leave(&root, &record, left, &other_netns);
+        assert_all_refused(&rpc, &root, &format!("{left:?} another netns"));
+        clean();
+    }
+}
+
+/// NET-1・REPAIR-4・#6093（実機前提）: 再起動の前の印を片付ける途中の同期に失敗したら `INTERNAL` で、直ってから頼み直すと片付く。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #6093"]
+fn net1_6093_rpc_clearing_a_previous_boot_waits_for_the_sync() {
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    let rpc = Rpc::new(&root);
+    let record = deleted_network(&rpc, &root);
+    let cases: [(Left, &'static [&'static str], &[usize]); 4] = [
+        (Left::Create, &["web/pending-reclaim"], &[0, 3]),
+        (Left::Create, &["@networks/web"], &[0, 3]),
+        (Left::Delete, &["@networks/web"], &[0, 3]),
+        (Left::DeleteWithRealized, &["@networks/web"], &[0, 1, 3]),
+    ];
+    for (left, dir, ops) in cases {
+        for &i in ops {
+            let case = format!("{left:?} {dir:?} op {i}");
+            leave(&root, &record, left, &previous_boot());
+            let fault = SyncFault;
+            fail_syncs_of_for_test(dir);
+            assert_unsynced(OPS[i](&rpc));
+            // 作成と削除は、記録がもう見えなくなっていても、同期が通るまで断り続ける。
+            assert_unsynced(rpc.create());
+            assert_unsynced(rpc.delete());
+            assert_eq!(bridges(), Vec::<String>::new(), "{case}");
+            drop(fault);
+            assert_eq!(rpc.create(), Ok(()), "{case}");
+            assert_eq!(rpc.delete(), Ok(()), "{case}");
+            assert_eq!(web_records(&root), [None, None, None], "{case}");
+        }
     }
 }
 

@@ -2355,14 +2355,16 @@ jobs:
             --forbid ' ... ignored' --forbid 'FAILED' --forbid 'PRECONDITION FAILED' --summary
 
       # plugin-net の接続が、shared なマウントの上の状態ルートでも通ること（#5832）と、消した記録の置き場を同期できない間の
-      # 応答（#6068）の実機前提テスト（`crates/plugin-net/tests/bin_linux.rs` の `#[ignore]` 試験。NET-1・SEC-1・REPAIR-4）。
+      # 応答（#6068）と、再起動の前の未完了の操作の片付け（#6093）の実機前提テスト
+      # （`crates/plugin-net/tests/bin_linux.rs` の `#[ignore]` 試験。NET-1・SEC-1・REPAIR-4）。
       # shared なマウントは試験が自分の mount namespace に作る。
       # `unshare -r -m -n` で包み、上で緩和した sysctl を使い回す。sudo・新しい check-run・permissions は増やさない。
       # 同じネットワーク名を使うので 1 件ずつ別の namespace で回す。同じファイルに root 前提の `#[ignore]` 試験があり
       # `--libtest-ignored` は全件を期待するため、試験名と結果行を直接照合する。`/run` の伝播は実機の記録として出す。
-      - name: plugin-net の接続と消した記録の同期の実行（実機前提テスト・--ignored。NET-1・SEC-1・#5832・#6068）
+      # 期限の層: 試験ごとの補助 120 秒 × 8 件 = 960 秒 + ビルド < ステップ 20 分。試験を足したら見直す（REPAIR-5）。
+      - name: plugin-net の接続と消した記録の同期の実行（実機前提テスト・--ignored。NET-1・#5832・#6068・#6093）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           uname -r
@@ -2379,7 +2381,10 @@ jobs:
             net1_5832_unfinished_bind_is_resumed_and_foreign_mounts_are_refused \
             net1_6068_rpc_waits_for_removals_to_be_synced \
             net1_6068_rpc_detach_does_not_succeed_before_removals_are_synced \
-            net1_6068_rpc_create_waits_for_its_claim_removal_to_be_synced; do
+            net1_6068_rpc_create_waits_for_its_claim_removal_to_be_synced \
+            net1_6093_rpc_clears_the_unfinished_operation_of_a_previous_boot \
+            net1_6093_rpc_keeps_the_unfinished_operation_unless_absence_is_proven \
+            net1_6093_rpc_clearing_a_previous_boot_waits_for_the_sync; do
             log="${RUNNER_TEMP}/${t}.log"
             scripts/run-with-deadline.sh --name "${t:0:48}" --deadline 120 --log "${log}" -- \
               unshare -r -m -n -- "${bins}" --ignored --exact "${t}"

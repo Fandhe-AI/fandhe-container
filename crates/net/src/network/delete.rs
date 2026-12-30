@@ -1372,7 +1372,7 @@ pub(super) struct LinuxDeleteOps<'a> {
     pub(super) timeout: Duration,
     pub(super) deadline: Option<crate::sys::Deadline>,
     /// 前の boot の記録からの削除か。その boot で作った link はもう無いので、別名では探さず名前だけで見る
-    /// （一覧の一時的な失敗で断ると、前の boot の意図記録が残り、照合が受け付けないため。#6069）。
+    /// （残っている link が無いのに、一覧の一時的な失敗で削除を断らないため。#6069）。
     pub(super) rebooted: bool,
 }
 

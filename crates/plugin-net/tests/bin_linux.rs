@@ -1119,13 +1119,13 @@ fn net1_6068_rpc_detach_does_not_succeed_before_removals_are_synced() {
         &[netns_dir(&root).join("c1").to_str().expect("utf8")],
     );
     let test = "net1_6068_rpc_detach_does_not_succeed_before_removals_are_synced";
-    let output = Command::new("unshare")
+    let mut again = Command::new("unshare");
+    again
         .arg("--net")
         .arg(std::env::current_exe().expect("test binary"))
         .args(["--ignored", "--exact", test])
-        .env(REBOOTED, &root)
-        .output()
-        .expect("unshare");
+        .env(REBOOTED, &root);
+    let output = reap::output_within(&mut again, DEADLINE).expect("unshare");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),

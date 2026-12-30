@@ -395,6 +395,8 @@ where
         None => Ok(i),
     })
     .map_err(RecordedError::Store)?;
+    // 消したはずの確定記録・請求書が後で戻ると、同じアドレスと endpoint を新しい接続と取り合う（#6068）。
+    guard.sync_removed_records().map_err(RecordedError::Store)?;
     guard
         .write_member_intent(&intent)
         .map_err(RecordedError::Store)?;
@@ -542,7 +544,8 @@ fn commit_attached<N>(
 /// 成功したらメンバー記録（と残っていれば意図記録）を消す。失敗して請求書があれば保存し、メンバー記録は残す
 /// （切り離しが完了していないため）。`CreatedNetwork::name_resolution` は記録に無いので既定値で復元する
 /// （切り離しは参照しない）。請求書を読めないか、同じ endpoint のものが残るときは
-/// `run` を呼ばずに断る（NET-1）。
+/// `run` を呼ばずに断る（NET-1）。`NotFound` は、前の切り離しが記録を消したことの永続化までは表さない。答えに使う前に
+/// 呼び出し元が `NetworkLockGuard::sync_removed_records` を呼ぶ。
 pub(crate) fn detach_recorded_with<E, F>(
     host: &HostGeneration,
     guard: &NetworkLockGuard<'_>,
@@ -624,7 +627,7 @@ where
 /// 記録に pin の識別子が無い場合は、pin が無ければ回収済み、残っていれば `Unknown` の取り残しで手動回収になる。
 ///
 /// 確定記録が無く意図記録だけがある（接続の途中で落ちた）ときは、`run_unfinished` で回収する（[`detach_unfinished`]）。
-/// どちらの記録も無ければ `NotFound`。
+/// どちらの記録も無ければ `NotFound`（記録を消したことの永続化は [`detach_recorded_with`] と同じく呼び出し元が確かめる）。
 // 実機の呼び出し（公開ラッパー）は Linux 限定。他 OS では試験だけが使う。
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn detach_member_recorded_with<E, F, U>(
@@ -1055,6 +1058,8 @@ where
         realized.generation().clone(),
     )
     .map_err(RecordedError::Store)?;
+    // 消したはずの記録が後で戻ると、bridge が無いので所有を証明できず、手動の回収しか残らない（#6068）。
+    guard.sync_removed_records().map_err(RecordedError::Store)?;
     guard
         .write_realized_intent(&intent)
         .map_err(RecordedError::Store)?;
@@ -1599,6 +1604,7 @@ mod linux {
     /// 記録の検証で拒否した場合、渡した `container` は破棄される（netns の pin・veth・DNAT は残る）。外さない理由、
     /// 見分け方、`detach_member_recorded` での回収はモジュール doc「検証で拒否した `detach_container_recorded`」と
     /// `docs/setup/network-reclaim-recovery.md`。
+    /// `NotFound` は記録を消したことの永続化までは表さない。答えに使う前に [`NetworkLockGuard::sync_removed_records`] を呼ぶ。
     // 理由: 下位の `detach_container` の引数（ソケット 2 本・接続済みコンテナ・公開ポート・予約表・期限）に
     // ガードと ID を足した形で、所有者がばらばらの借用をまとめる型を作ると寿命が呼び出し側へ漏れるため引数で受ける。
     #[allow(clippy::too_many_arguments)]
@@ -1643,6 +1649,7 @@ mod linux {
     /// 一致しなければ断る。手順・関門・失敗時の規則は `detach_member_recorded_with`（接続の途中で落ちて意図記録だけが
     /// 残ったメンバーの回収を含む）。`timeout` は切り離し全体の
     /// 1 つの期限（REPAIR-5）。`CAP_NET_ADMIN`・`CAP_SYS_ADMIN` は呼び出し側の責務。
+    /// `NotFound` は記録を消したことの永続化までは表さない。答えに使う前に [`NetworkLockGuard::sync_removed_records`] を呼ぶ。
     pub fn detach_member_recorded(
         route: &NetlinkRouteSocket,
         nft: &NetlinkNetfilterSocket,
@@ -1716,6 +1723,7 @@ mod linux {
     ///
     /// 前提: `CAP_SYS_ADMIN` による umount は要らないが、nftables の照会は読み取りでも対象 netns の
     /// `CAP_NET_ADMIN` を要する（無いと `PermissionDenied`）。
+    /// `NotFound` は記録を消したことの永続化までは表さない。答えに使う前に [`NetworkLockGuard::sync_removed_records`] を呼ぶ。
     pub fn detach_member_recorded_after_reboot(
         route: &NetlinkRouteSocket,
         nft: &NetlinkNetfilterSocket,
@@ -1787,7 +1795,7 @@ mod tests {
         RollbackReport, VethNames,
     };
     use crate::network::{PortProtocol, PortPublish};
-    use crate::network_store::NetworkStore;
+    use crate::network_store::{NetworkStore, fail_syncs_of_for_test};
     use crate::nftables_batch::NftTableHandle;
     use std::net::Ipv4Addr;
     use std::path::{Path, PathBuf};
@@ -2627,6 +2635,52 @@ mod tests {
             );
             assert!(n.member_intents().unwrap().is_empty());
         }
+    }
+
+    /// NET-1・REPAIR-4・#6068: 消した記録の置き場のどれかを同期できない間は、意図記録も書かず、接続も削除も始めない。
+    #[test]
+    fn net1_6068_attach_and_delete_wait_for_removed_records() {
+        let t = Tmp::new("unsynced-removals");
+        let store = setup(&t);
+        let g = store.lock_global_exclusive().unwrap();
+        let n = g.lock_network(&name()).unwrap();
+        realize(&n);
+        let (s1, s2) = (spec("c1"), spec("c2"));
+        // 3 つの置き場を作ってから、記録を空にする。
+        let failed = failing_run(&s1, veth_leftover());
+        attach_recorded_with(&host(), &n, &mid("c1"), &s1, &[], live_table(42), failed)
+            .unwrap_err();
+        let claim = n.reclaim_records().unwrap().attach.remove(0);
+        n.remove_reclaim_attach_if(&claim).unwrap();
+        attach_recorded_with(
+            &host(),
+            &n,
+            &mid("c2"),
+            &s2,
+            &[],
+            live_table(42),
+            ok_run(&s2),
+        )
+        .unwrap();
+        n.remove_member(&mid("c2")).unwrap();
+
+        let internal = Some(NetErrorCode::Internal);
+        for dir in [
+            &["members"] as &'static [&'static str],
+            &["members-intent"],
+            &["pending-reclaim/attach"],
+        ] {
+            fail_syncs_of_for_test(dir);
+            let attached =
+                attach_recorded_with(&host(), &n, &mid("c1"), &s1, &[], live_table(42), never_run);
+            assert_eq!(attached.unwrap_err().store_code(), internal, "{dir:?}");
+            let deleted = delete_recorded_with::<(), (), _>(&n, |_, _| panic!("{dir:?}"));
+            assert_eq!(deleted.unwrap_err().store_code(), internal, "{dir:?}");
+            fail_syncs_of_for_test(&[]);
+            assert!(n.member_intents().unwrap().is_empty(), "{dir:?}");
+            assert!(n.realized_intent().unwrap().is_none(), "{dir:?}");
+        }
+        delete_recorded_with::<(), (), _>(&n, |_, _| Ok(())).unwrap();
     }
 
     /// NET-1・#3067: 回収待ちの請求書が残るネットワークは削除しない。

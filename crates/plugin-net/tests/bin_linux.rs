@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 7 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 8 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -24,7 +24,8 @@ use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::netns::reuse_netns_id_of_for_test;
 use fandhe_container_net::network::{FailedAttachClaim, NetworkName, NetworkResourceNames};
 use fandhe_container_net::network_store::{
-    MemberIntent, NetworkDefinition, NetworkLockGuard, NetworkStore,
+    MemberIntent, MemberRecord, NetworkDefinition, NetworkLockGuard, NetworkStore,
+    fail_syncs_of_for_test,
 };
 use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
 use fandhe_container_plugin::{
@@ -632,6 +633,20 @@ fn with_guard<T>(root: &Path, run: impl FnOnce(&NetworkLockGuard<'_>) -> T) -> T
     run(&global.lock_network(&web).expect("lock"))
 }
 
+/// `member` を接続する前に書いた意図記録。
+fn intent_of(member: &MemberRecord, pins: &Path) -> MemberIntent {
+    let dir = std::fs::metadata(pins).expect("netns dir");
+    MemberIntent::new(
+        member.id().clone(),
+        member.endpoint().clone(),
+        member.address(),
+        member.token(),
+    )
+    .and_then(|i| i.with_netns_dir(pins))
+    .and_then(|i| i.with_netns_dir_id((dir.dev(), dir.ino())))
+    .expect("intent")
+}
+
 /// 接続済みの c1（唯一のメンバー）の記録を、接続の失敗が残す形（請求書と、`intent` なら意図記録）へ置き換える。
 /// 接続の所有トークン（host veth の別名）を返す。
 fn fail_attach(root: &Path, intent: bool) -> String {
@@ -654,16 +669,9 @@ fn fail_attach(root: &Path, intent: bool) -> String {
         guard.save_reclaim_attach(&claim).expect("save claim");
         assert!(guard.remove_member(member.id()).expect("remove member"));
         if intent {
-            let intent = MemberIntent::new(
-                member.id().clone(),
-                member.endpoint().clone(),
-                member.address(),
-                member.token(),
-            )
-            .and_then(|i| i.with_netns_dir(&pins))
-            .and_then(|i| i.with_netns_dir_id((dir.dev(), dir.ino())))
-            .expect("intent");
-            guard.write_member_intent(&intent).expect("write intent");
+            guard
+                .write_member_intent(&intent_of(&member, &pins))
+                .expect("write intent");
         }
         member.token().to_owned()
     })
@@ -912,6 +920,132 @@ fn net1_5834_member_of_a_previous_boot_is_detached_over_rpc() {
         Some((1, 5))
     );
     assert_eq!(count(&ops, "network.member.detach_recorded"), Some((1, 0)));
+}
+
+/// 受け口を同じプロセスで呼ぶ。失敗は（分類, 本文）。
+struct Rpc(RecordedNetwork);
+
+type Outcome = Result<(), (traits::ErrorCode, String)>;
+
+impl Rpc {
+    /// `web` を定義した状態ルートの受け口。
+    fn new(root: &Path) -> Self {
+        define(root, &bridge_definition("web"));
+        Self(RecordedNetwork::new(
+            root.to_owned(),
+            Arc::new(OpRecorder::new()),
+        ))
+    }
+
+    fn web() -> traits::NetworkName {
+        traits::NetworkName::new("web").expect("name")
+    }
+
+    fn c1() -> ContainerId {
+        ContainerId::new("c1").expect("id")
+    }
+
+    fn plain<T>(result: Result<T, traits::TraitError>) -> Outcome {
+        result
+            .map(drop)
+            .map_err(|e| (e.code(), e.message().to_owned()))
+    }
+
+    fn create(&self) -> Outcome {
+        let subnet = traits::IpCidr::new("10.89.1.0".parse().expect("addr"), 24).expect("cidr");
+        let request = traits::CreateNetworkRequest::new(Self::web(), subnet);
+        Self::plain(self.0.create_network(&request))
+    }
+
+    fn attach(&self) -> Outcome {
+        Self::plain(
+            self.0
+                .attach_member(&AttachRequest::new(Self::web(), Self::c1())),
+        )
+    }
+
+    fn detach(&self) -> Outcome {
+        Self::plain(
+            self.0
+                .detach_member(&DetachRequest::new(Self::web(), Self::c1())),
+        )
+    }
+
+    fn delete(&self) -> Outcome {
+        Self::plain(
+            self.0
+                .delete_network(&DeleteNetworkRequest::new(Self::web())),
+        )
+    }
+}
+
+/// 故障の口を、試験が途中で落ちても元へ戻す。
+struct SyncFault;
+
+impl Drop for SyncFault {
+    fn drop(&mut self) {
+        fail_syncs_of_for_test(&[]);
+    }
+}
+
+/// 消した記録の置き場を同期できないので断った。
+#[track_caller]
+fn assert_unsynced(outcome: Outcome) {
+    let (code, message) = outcome.expect_err("must wait for the sync");
+    assert_eq!(code, traits::ErrorCode::Internal, "{message}");
+    assert!(message.contains("injected sync failure"), "{message}");
+}
+
+/// NET-1・REPAIR-4・#6068（実機前提）: 消した記録の置き場を同期できない間、切り離しは `NotFound` と答えず、接続と
+/// ネットワークの削除は資源に触れる前に断る。同期できるようになれば、頼み直しだけで収束する。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #6068"]
+fn net1_6068_rpc_waits_for_removals_to_be_synced() {
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    let rpc = Rpc::new(&root);
+    // 接続済みの c1 を切り離し、置き場 `dir` の記録を消した同期だけを失敗させる。
+    type Remove = fn(&Rpc, &Path, &'static [&'static str]);
+    let cases: [(&'static [&'static str], Remove); 3] = [
+        (&["web/members"], |rpc, _, dir| {
+            fail_syncs_of_for_test(dir);
+            assert_unsynced(rpc.detach());
+        }),
+        (&["web/members-intent"], |rpc, root, dir| {
+            let member = with_guard(root, |guard| guard.members().expect("members").remove(0));
+            let intent = intent_of(&member, &netns_dir(root));
+            assert_eq!(rpc.detach(), Ok(()));
+            with_guard(root, |guard| {
+                guard.write_member_intent(&intent).expect("write intent");
+                fail_syncs_of_for_test(dir);
+                assert!(guard.remove_member_intent(intent.id()).is_err());
+            });
+        }),
+        (&["web/pending-reclaim/attach"], |rpc, root, dir| {
+            fail_attach(root, false);
+            fail_syncs_of_for_test(dir);
+            assert_unsynced(rpc.detach());
+        }),
+    ];
+    for (dir, remove) in cases {
+        assert_eq!(rpc.create(), Ok(()), "{dir:?}");
+        assert_eq!(rpc.attach(), Ok(()), "{dir:?}");
+        let fault = SyncFault;
+        remove(&rpc, &root, dir);
+        for _ in 0..2 {
+            assert_unsynced(rpc.detach());
+            assert_unsynced(rpc.attach());
+            assert_unsynced(rpc.delete());
+            assert_eq!(links(VETH_PREFIX), Vec::<String>::new(), "{dir:?}");
+            assert_eq!(bridges().len(), 1, "{dir:?}");
+        }
+        drop(fault);
+        let (code, _) = rpc.detach().expect_err("nothing is attached");
+        assert_eq!(code, traits::ErrorCode::NotFound, "{dir:?}");
+        assert_eq!(rpc.delete(), Ok(()), "{dir:?}");
+        assert_eq!(bridges(), Vec::<String>::new(), "{dir:?}");
+    }
 }
 
 /// PLUG-1・REPAIR-2: 壊れたフレーム・上限超過・復号できない本体は、応答せずに切断して終了コード 4 になる。

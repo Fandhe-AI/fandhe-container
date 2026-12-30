@@ -25,6 +25,7 @@ use fandhe_container_net::network::{
 use fandhe_container_net::network_store::{
     HostGeneration, MemberId, MemberIntent, MemberRecord, NetnsIdentity, NetworkDefinition,
     NetworkLockGuard, NetworkStore, RealizedIntent, RealizedOp, RealizedRecord,
+    fail_syncs_of_for_test,
 };
 use fandhe_container_plugin_net::recorded::{RecordedNetwork, netns_dir};
 use fandhe_container_plugin_net::rpc::RpcNetwork as _;
@@ -943,5 +944,100 @@ fn net1_5834_detach_after_reboot_changes_nothing_it_cannot_prove() {
         );
         assert_eq!(fx.files(), before, "{tag}");
         assert_eq!(fx.count("network.member.detach_after_reboot"), (0, 0));
+    }
+}
+
+const MEMBERS: &[&str] = &["web/members"];
+const INTENTS: &[&str] = &["web/members-intent"];
+const CLAIMS: &[&str] = &["web/pending-reclaim/attach"];
+
+/// 消した記録の置き場を同期できない間の、切り離しの失敗。
+fn unsynced() -> Outcome {
+    failure(
+        ErrorCode::Internal,
+        "failed to finish reclaiming the endpoint: injected sync failure (INTERNAL); retry the detach",
+    )
+}
+
+/// 接続の途中で落ちた [`FAILED`] の意図記録。
+fn unfinished(pins: &Path) -> MemberIntent {
+    let dir = std::fs::metadata(pins).expect("netns dir");
+    MemberIntent::new(
+        MemberId::new(FAILED).expect("id"),
+        EndpointId::new(FAILED).expect("endpoint"),
+        prefix("10.89.1.2", 24),
+        &format!("{TOKEN}/ep/{FAILED}/g/{GENERATION}"),
+    )
+    .and_then(|i| i.with_netns_dir(pins))
+    .and_then(|i| i.with_netns_dir_id((dir.dev(), dir.ino())))
+    .expect("intent")
+}
+
+/// NET-1・REPAIR-4・#6068: 確定記録・意図記録・請求書のどれでも、消した後の同期に失敗したら、同期が通るまで切り離しは
+/// `NotFound` と答えず、ネットワークの削除は始まらない。通れば頼み直しで収束する。
+#[test]
+fn net1_6068_absence_is_not_reported_until_the_removal_is_synced() {
+    type Step = fn(&FailedAttach);
+    let cases: [(&str, &'static [&'static str], Step, Step); 3] = [
+        (
+            "member",
+            MEMBERS,
+            |fx| fx.with_guard(|g| g.commit_member(&member(&fx.pins())).expect("commit")),
+            |fx| {
+                let id = MemberId::new(FAILED).expect("id");
+                assert!(fx.with_guard(|g| g.remove_member(&id)).is_err());
+            },
+        ),
+        (
+            "intent",
+            INTENTS,
+            |fx| {
+                fx.with_guard(|g| {
+                    g.write_member_intent(&unfinished(&fx.pins()))
+                        .expect("write")
+                })
+            },
+            |fx| {
+                let id = MemberId::new(FAILED).expect("id");
+                assert!(fx.with_guard(|g| g.remove_member_intent(&id)).is_err());
+            },
+        ),
+        (
+            "claim",
+            CLAIMS,
+            |fx| fx.save_claim(TOKEN, GENERATION, 0, true),
+            |fx| {
+                fx.with_guard(|g| {
+                    let claim = g.reclaim_records().expect("reclaim").attach.remove(0);
+                    assert!(g.remove_reclaim_attach_if(&claim).is_err());
+                });
+            },
+        ),
+    ];
+    for (tag, dir, write, remove) in cases {
+        let fx = FailedAttach::new(&format!("unsynced-{tag}"));
+        write(&fx);
+        fail_syncs_of_for_test(dir);
+        remove(&fx);
+        let before = fx.files();
+        for _ in 0..2 {
+            assert_eq!(detach(&fx.plugin, "web", FAILED), unsynced(), "{tag}");
+            assert_eq!(
+                delete(&fx.plugin, "web"),
+                failure(ErrorCode::Internal, "injected sync failure"),
+                "{tag}"
+            );
+            assert_eq!(fx.files(), before, "{tag}");
+        }
+        fail_syncs_of_for_test(&[]);
+        assert_eq!(
+            detach(&fx.plugin, "web", FAILED),
+            failure(ErrorCode::NotFound, "member not found"),
+            "{tag}"
+        );
+        // 削除はカーネル操作まで進む。権限が無ければ、そこで失敗する。
+        if let Err((_, message)) = delete(&fx.plugin, "web") {
+            assert!(!message.contains("sync"), "{tag}: {message}");
+        }
     }
 }

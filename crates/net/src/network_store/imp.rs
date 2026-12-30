@@ -136,6 +136,18 @@ fn take_sync_failure() -> bool {
     left > 0
 }
 
+#[cfg(feature = "attach-fault-test-support")]
+thread_local! {
+    static UNSYNCABLE: std::cell::Cell<&'static [&'static str]> = const { std::cell::Cell::new(&[]) };
+}
+
+/// 試験専用: このスレッドで、パスの末尾が `dirs` のどれかと一致するディレクトリの同期を失敗させ続ける。空の列で元に戻す
+/// （NET-1・REPAIR-4・#6068）。
+#[cfg(feature = "attach-fault-test-support")]
+pub fn fail_syncs_of_for_test(dirs: &'static [&'static str]) {
+    UNSYNCABLE.set(dirs);
+}
+
 /// 検査済みのディレクトリ fd。子要素はこの fd 起点で開く。
 #[derive(Debug)]
 struct Dir {
@@ -155,6 +167,12 @@ impl Dir {
     fn sync(&self) -> Result<(), NetError> {
         #[cfg(test)]
         if take_sync_failure() {
+            return Err(err(NetErrorCode::Internal, "injected sync failure"));
+        }
+        #[cfg(feature = "attach-fault-test-support")]
+        if fs::read_link(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+            .is_ok_and(|path| UNSYNCABLE.get().iter().any(|dir| path.ends_with(dir)))
+        {
             return Err(err(NetErrorCode::Internal, "injected sync failure"));
         }
         self.file

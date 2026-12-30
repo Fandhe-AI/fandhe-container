@@ -10,7 +10,7 @@
 //!   `/run/fandhe-container` は 21 バイトで、socket のパスは約 70 バイト）
 //! - 期限: 1 往復は `OneShotTimeout`（既定 10 秒）。別に plugin の終了・回収の待ちがかかる
 //! - 監査（SEC-4）: 壊れた応答と、要求した対象と違う応答は、peer 認証の拒否と同じ中継へ 1 件ずつ記録する
-//! - 未実装（REPAIR-3・#3074）: start からの呼び出し・権限の受け渡し・全体の期限、`delete_network`・孤児の回収
+//! - 未実装（REPAIR-3・#3074）: 本番の呼び出し元はまだ無い。start と終了からの呼び出し・権限の受け渡し・全体の期限・孤児の回収
 //!
 //! 接続の失敗の扱いは docs/design/network-wiring.md D12。
 
@@ -32,9 +32,9 @@ use fandhe_container_core::traits::{
 };
 use fandhe_container_net::network_store::netns_dir;
 use fandhe_container_plugin::{
-    NetworkAttachBody, NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkRequest,
-    NetworkResponse, NetworkRpcCidr, NetworkRpcName, OneShotTimeout, PluginErrorCode,
-    PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir, RuntimeId,
+    NetworkAttachBody, NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkNameBody,
+    NetworkRequest, NetworkResponse, NetworkRpcCidr, NetworkRpcName, OneShotTimeout,
+    PluginErrorCode, PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir, RuntimeId,
 };
 
 /// 状態ルート直下の socket の置き場。
@@ -62,7 +62,7 @@ pub enum NetPluginRpcError {
     TimedOut,
     /// 応答が壊れているか、要求したものと違う。
     ProtocolViolation,
-    /// 起動・接続・peer 認証の失敗か、応答の前の切断。
+    /// 起動・接続・peer 認証・子の回収の失敗か、応答の前の切断。plugin が要求を実行したかは分からない。
     Unavailable,
     /// 接続に失敗し、その後の切り離しにも失敗した。接続が残っているかもしれない。code は接続の失敗のもの。
     MayRemainAttached(ErrorCode),
@@ -264,7 +264,7 @@ impl NetPluginClient {
                 AfterAttachFailure::Detach => false,
                 AfterAttachFailure::DetachAndRetry => true,
             };
-            // `NOT_FOUND` は確定の記録も意図の記録も無いことを示す。残りを回収できなければほかの失敗になる。
+            // `NOT_FOUND` はこのネットワークに確定・意図・請求書のどの記録も無いことを示す。残りを回収できなければほかの失敗になる。
             match self.detach(network, container) {
                 Ok(()) | Err(E::Rejected(ErrorCode::NotFound)) if retry => retried = true,
                 Ok(()) | Err(E::Rejected(ErrorCode::NotFound)) => return Err(error),
@@ -288,6 +288,26 @@ impl NetPluginClient {
             Some(container),
             NetworkRequest::Detach(body.clone()),
             |r| matches!(r, NetworkResponse::Detached(got) if got == body).then_some(()),
+        )
+    }
+
+    /// ネットワークのカーネル資源を消す。定義は残る。結果は plugin の code のまま返し、やり直さない。
+    ///
+    /// - `Rejected(NotFound)`: 消すものの記録が無い（状態ルートの指定違いもこれになる）
+    /// - `Rejected(FailedPrecondition)`: メンバーか回収待ちの記録が残るときなど。前の操作が途中で止まった分を片付けられず、一部が
+    ///   消えていることもある
+    /// - `Rejected`（ほかの code）: 途中まで消えたことがある
+    /// - `TimedOut`・`Unavailable`・`ProtocolViolation`: 消えたかは分からない。もう一度頼み、成功か `NotFound` なら消えている。
+    ///   途中で止まった分は、その先頭の照合が片づけるか、手動回収になる（D11）
+    pub fn delete_network(&self, name: &NetworkName) -> Result<(), NetPluginRpcError> {
+        let body = NetworkNameBody {
+            name: rpc_name(name)?,
+        };
+        self.call(
+            "net_plugin_delete_network",
+            None,
+            NetworkRequest::DeleteNetwork(body.clone()),
+            |r| matches!(r, NetworkResponse::NetworkDeleted(got) if got == body).then_some(()),
         )
     }
 

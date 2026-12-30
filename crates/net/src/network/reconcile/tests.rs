@@ -358,9 +358,19 @@ fn net1_3346_create_intent_complete_promotes() {
     assert_eq!(fake.rollback_count(), 0, "昇格ではカーネルを変更しない");
 }
 
+/// 故障の口を、試験が途中で落ちても元へ戻す。
+struct SyncFault;
+
+impl Drop for SyncFault {
+    fn drop(&mut self) {
+        fail_syncs_of_for_test(&[]);
+    }
+}
+
 /// NET-1・REPAIR-4・#6068: 作成の請求書を消した後の同期に失敗したら、同期が通るまで意図記録を消さず、次の操作へ進まない。
 #[test]
 fn net1_6068_create_intent_is_kept_until_the_claim_removal_is_synced() {
+    let _fault = SyncFault;
     let t = Tmp::new("claimsync");
     let store = setup(&t);
     let g = store.lock_global_exclusive().unwrap();

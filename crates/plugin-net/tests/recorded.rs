@@ -973,10 +973,20 @@ fn unfinished(pins: &Path) -> MemberIntent {
     .expect("intent")
 }
 
+/// 故障の口を、試験が途中で落ちても元へ戻す。
+struct SyncFault;
+
+impl Drop for SyncFault {
+    fn drop(&mut self) {
+        fail_syncs_of_for_test(&[]);
+    }
+}
+
 /// NET-1・REPAIR-4・#6068: 確定記録・意図記録・請求書のどれでも、消した後の同期に失敗したら、同期が通るまで切り離しは
 /// `NotFound` と答えず、ネットワークの削除は始まらない。通れば頼み直しで収束する。
 #[test]
 fn net1_6068_absence_is_not_reported_until_the_removal_is_synced() {
+    let _fault = SyncFault;
     type Step = fn(&FailedAttach);
     let cases: [(&str, &'static [&'static str], Step, Step); 3] = [
         (
@@ -1045,6 +1055,7 @@ fn net1_6068_absence_is_not_reported_until_the_removal_is_synced() {
 /// NET-1・REPAIR-4・#6068: 切り離しが資源を片付けても、先に消えていた意図記録の削除を同期できなければ成功と答えない。
 #[test]
 fn net1_6068_detach_does_not_succeed_until_earlier_removals_are_synced() {
+    let _fault = SyncFault;
     type Step = fn(&FailedAttach);
     let cases: [(&str, Step); 2] = [
         // 確定記録を書いた後、意図記録を消した同期だけに失敗した接続。pin は片付いている。
@@ -1088,6 +1099,7 @@ fn net1_6068_detach_does_not_succeed_until_earlier_removals_are_synced() {
 /// NET-1・REPAIR-4・#6068: 確定記録を消した後の同期に失敗したら、同期が通るまで、記録が 1 つも無いネットワークを「無い」と答えない。
 #[test]
 fn net1_6068_network_is_not_absent_until_its_removal_is_synced() {
+    let _fault = SyncFault;
     let fx = FailedAttach::new("unsynced-realized");
     let answers = || {
         [

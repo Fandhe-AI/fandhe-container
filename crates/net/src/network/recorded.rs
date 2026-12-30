@@ -2637,9 +2637,19 @@ mod tests {
         }
     }
 
+    /// 故障の口を、試験が途中で落ちても元へ戻す。
+    struct SyncFault;
+
+    impl Drop for SyncFault {
+        fn drop(&mut self) {
+            fail_syncs_of_for_test(&[]);
+        }
+    }
+
     /// NET-1・REPAIR-4・#6068: 消した記録の置き場のどれかを同期できない間は、意図記録も書かず、接続も削除も始めない。
     #[test]
     fn net1_6068_attach_and_delete_wait_for_removed_records() {
+        let _fault = SyncFault;
         let t = Tmp::new("unsynced-removals");
         let store = setup(&t);
         let g = store.lock_global_exclusive().unwrap();

@@ -49,6 +49,8 @@ pub(crate) enum SysError {
     MultiThreaded,
 }
 
+#[cfg(feature = "plugin")]
+pub(crate) use process::poll_writable;
 #[cfg(feature = "exec-test-support")]
 pub(crate) use process::set_child_signal_ignored_for_test;
 pub(crate) use process::{
@@ -1138,6 +1140,9 @@ pub(crate) mod process {
     const SA_NOCLDWAIT: c_int = 0x0020;
     /// `POLLIN`（`poll.h`）。
     const POLLIN: c_short = 0x0001;
+    /// `POLLOUT`（`poll.h`）。
+    #[cfg(feature = "plugin")]
+    const POLLOUT: c_short = 0x0004;
     /// `PROC_PIDTASKINFO`（`sys/proc_info.h`）。
     const PROC_PIDTASKINFO: c_int = 4;
     /// `PROC_PIDLISTFDS`（`sys/proc_info.h`）。
@@ -1426,12 +1431,27 @@ pub(crate) mod process {
     /// `fd` が読み取り可能になるまで最大 `timeout_ms` ミリ秒待つ。可能なら `true`、時間切れなら `false`。
     /// シグナルによる中断は `Os(EINTR)` で返す（呼び出し側が再試行する）。
     pub(crate) fn poll_readable(fd: BorrowedFd<'_>, timeout_ms: i32) -> Result<bool, SysError> {
+        poll_events(fd, POLLIN, timeout_ms)
+    }
+
+    /// `fd` へ書けるようになるまで最大 `timeout_ms` ミリ秒待つ。戻り値と中断の扱いは [`poll_readable`] と同じ。
+    /// 読み手がいない・`poll` が使えない（`/dev/tty` など）ときも `true`。
+    ///
+    /// 直後の `write` が待たないことは保証しない（別の書き手が空きを埋め得る。名前付き FIFO は 1 バイトの空きでも
+    /// `true` になる）。
+    #[cfg(feature = "plugin")]
+    pub(crate) fn poll_writable(fd: BorrowedFd<'_>, timeout_ms: i32) -> Result<bool, SysError> {
+        poll_events(fd, POLLOUT, timeout_ms)
+    }
+
+    /// [`poll_readable`]・`poll_writable` の共通部。`events` のどれかかエラーの状態になれば `true`。
+    fn poll_events(fd: BorrowedFd<'_>, events: c_short, timeout_ms: i32) -> Result<bool, SysError> {
         if !SUPPORTED_ARCH {
             return Err(SysError::Unsupported);
         }
         let mut pfd = PollFd {
             fd: fd.as_raw_fd(),
-            events: POLLIN,
+            events,
             revents: 0,
         };
         // SAFETY: `pfd` はスタック上の初期化済み 1 要素で、`nfds` = 1 と一致する。カーネルは呼び出しの間だけ
@@ -1576,6 +1596,8 @@ pub(crate) mod process {
             libc_const_eq!(super::SIG_ERR, usize, libc::SIG_ERR, libc::sighandler_t);
             libc_const_eq!(SA_NOCLDWAIT, c_int, c_int);
             libc_const_eq!(POLLIN, i16, libc::c_short);
+            #[cfg(feature = "plugin")]
+            libc_const_eq!(POLLOUT, i16, libc::c_short);
             libc_const_eq!(PROC_PIDTASKINFO, c_int, c_int);
             libc_const_eq!(PROC_PIDLISTFDS, c_int, c_int);
         };

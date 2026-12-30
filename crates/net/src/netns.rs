@@ -628,6 +628,8 @@ pub(crate) fn create_pinned(
             let dir = worker_dir;
             let inflight = inflight;
             let result = unshare_and_pin(&target).map(|(fd, ns_id, sock)| {
+                #[cfg(feature = "attach-fault-test-support")]
+                write_ns_to_stale_record(ns_id);
                 set_pin_ns(fid, ns_id);
                 (fd, sock)
             });
@@ -1162,9 +1164,50 @@ fn register_pin(file: FileId, dir: FileId) {
     });
 }
 
+/// `file` の記録に、固定した netns の識別子 `ns` を書き、同じ `ns` を持つほかの記録からは外す（NET-1・SEC-1・#6061）。
+///
+/// - 前提: `ns` は `file` のために新しく作った netns で、呼び出し元がその fd を握っている。カーネルは生きている
+///   netns の番号を使い回さないので、ほかの記録の `ns` は消えた netns を指す
+/// - 前提: `file` は先に [`register_pin`] で記録してある（記録が無いと、ほかの記録から外すだけになる）
+/// - 外すのは `ns` だけ。umount 済みで pin ファイルが残った記録は、`file` で引いて解除をやり直せる
 fn set_pin_ns(file: FileId, ns: FileId) {
     let mut v = PINS.lock().unwrap_or_else(PoisonError::into_inner);
+    for r in v.iter_mut().filter(|r| r.ns == Some(ns)) {
+        r.ns = None;
+    }
     if let Some(r) = v.iter_mut().find(|r| r.file == file) {
+        r.ns = Some(ns);
+    }
+}
+
+/// 試験専用: 次に作る netns の番号を書き込む、古い pin の記録（[`reuse_next_netns_id_for_test`] が置き、1 回で空になる）。
+#[cfg(feature = "attach-fault-test-support")]
+static STALE_RECORD: Mutex<Option<FileId>> = Mutex::new(None);
+
+/// 試験専用: 次に作る pin の netns が、古い pin `old` と同じ番号を引いた状態を作る（NET-1・SEC-1・#6061）。
+///
+/// - 前提: `old` は本プロセスが作り、umount 済みで pin ファイルが残っている
+/// - 呼び出し元: 結合試験 `netns_pin_reuse_privileged` だけ。書くのは `old` の記録で、照合と解除には手を入れない
+/// - エラー: `old` の記録が無ければ `FailedPrecondition`
+#[cfg(feature = "attach-fault-test-support")]
+pub fn reuse_next_netns_id_for_test(old: &Path) -> Result<(), NetError> {
+    let m = fs::symlink_metadata(old).map_err(|e| io_error("stat netns pin", &e))?;
+    let id = file_id(&m);
+    if lookup_pin(id).is_none_or(|r| r.file != id) {
+        return Err(not_our_pin());
+    }
+    *STALE_RECORD.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
+    Ok(())
+}
+
+#[cfg(feature = "attach-fault-test-support")]
+fn write_ns_to_stale_record(ns: FileId) {
+    let old = STALE_RECORD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let mut v = PINS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(r) = v.iter_mut().find(|r| Some(r.file) == old) {
         r.ns = Some(ns);
     }
 }
@@ -1570,6 +1613,28 @@ pub(crate) mod tests {
             dev: fid.0,
             ino: fid.1,
             serial,
+        }
+    }
+
+    /// NET-1・SEC-1・REPAIR-4・#6061: 消えた netns の識別子が新しい netns に使い回されても、新しい pin の記録が
+    /// 返る。古い記録は pin ファイルの識別子では引け（umount 済みの残りの解除のやり直し）、別の netns の記録は変わらない。
+    #[test]
+    fn net1_6061_reused_netns_id_resolves_to_the_new_pin() {
+        // 実在しない dev を使い、並行する他の試験の記録と重ならないようにする。
+        let id = |ino: u64| (u64::MAX - 6061, ino);
+        let (old, new, other, dir) = (id(1), id(2), id(3), id(4));
+        let (reused_ns, other_ns) = (id(5), id(6));
+        for (file, ns) in [(old, reused_ns), (other, other_ns), (new, reused_ns)] {
+            register_pin(file, dir);
+            set_pin_ns(file, ns);
+        }
+        let got = |key| lookup_pin(key).map(|r| (r.file, r.ns));
+        assert_eq!(got(reused_ns), Some((new, Some(reused_ns))));
+        assert_eq!(got(new), Some((new, Some(reused_ns))));
+        assert_eq!(got(old), Some((old, None)));
+        assert_eq!(got(other_ns), Some((other, Some(other_ns))));
+        for file in [old, new, other] {
+            forget_pin(file);
         }
     }
 

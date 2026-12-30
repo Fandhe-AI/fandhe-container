@@ -11,7 +11,8 @@
 //! - 期限: 1 往復は `OneShotTimeout`（既定 10 秒）。別に plugin の終了・回収と監査の記録の待ちがかかる。attach と detach は
 //!   呼び出し側の期限も受け、残りが足りない往復を始めない（docs/design/network-wiring.md D15。接続の失敗の扱いは D12）
 //! - 監査（SEC-4）: 壊れた応答と、要求した対象と違う応答は、peer 認証の拒否と同じ中継へ 1 件ずつ記録する
-//! - 未実装（REPAIR-3・#3074）: 本番の呼び出し元はまだ無い。start と終了からの呼び出し・権限の受け渡し・孤児の回収
+//! - 呼び出し元は start の接続と巻き戻し（`net_plugin_start`）。未実装（REPAIR-3・#3074）: ネットワークの作成と、終了からの
+//!   切り離し・削除の呼び出し、渡す権限の縮小、孤児の回収
 
 use std::ffi::OsString;
 use std::net::IpAddr;

@@ -374,7 +374,7 @@ impl ContainerOptions {
             LaunchIpcMode::Private
         };
         // ulimit は種別ごとの指定値(launcher が 16 種へ補完)、env は `process.env` への上書き。core は再検証する。
-        LaunchOptions::new(self.tmpfs_set()?, self.injected_files()?, ipc)?
+        let options = LaunchOptions::new(self.tmpfs_set()?, self.injected_files()?, ipc)?
             .with_rlimits(self.rlimits.clone())
             .with_env(self.env.to_env_strings())?
             .with_capability_drop(self.cap_drop)
@@ -382,7 +382,13 @@ impl ContainerOptions {
             .with_root_readonly(self.read_only)
             .with_init(self.init)
             .with_network(network_mode)
-            .with_etc_files(self.network.etc_file_selection())
+            .with_etc_files(self.network.etc_file_selection())?;
+        // bridge の参加先は起動のたびに変わるので、予約の後に固定する（NET-1・D12）。
+        Ok(if self.network.is_bridge() {
+            options.with_deferred_netns_join()
+        } else {
+            options
+        })
     }
 
     /// core の `StagePipeline::with_rlimits` へ渡す集合。
@@ -678,6 +684,22 @@ mod tests {
                 .etc_files()
                 .is_empty()
         );
+    }
+
+    /// NET-1・CORE-2: bridge の構成だけが、参加先を予約の後で渡す指定（`JoinPinned`）になる。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn net1_3074_launch_options_defers_the_netns_only_for_bridge() {
+        use fandhe_container_core::oci_runtime::LaunchNetworkMode;
+        let named = NetworkOptions::parse(Some("web"), &[], &[], &[]).expect("parse");
+        let mode = |network| {
+            let options = ContainerOptions::new().with_network(network);
+            let options = options.launch_options().expect("options");
+            (options.network(), options.netns_join_deferred())
+        };
+        assert_eq!(mode(named.clone()), (LaunchNetworkMode::Attachable, false));
+        let bridge = named.with_bridge().expect("bridge");
+        assert_eq!(mode(bridge), (LaunchNetworkMode::JoinPinned, true));
     }
 
     /// SUP-12・SEC-1: `--ipc=host` は IPC を共有し、`/dev/shm` を載せない。`shareable` は `Private` に写る。

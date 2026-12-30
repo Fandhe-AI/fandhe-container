@@ -33,6 +33,7 @@ use fandhe_container_plugin::{
 };
 use fandhe_container_supervisor::net_plugin_launch::verify_net_plugin_in_for_test;
 use fandhe_container_supervisor::net_plugin_rpc::{NetPluginClient, NetPluginRpcError};
+use fandhe_container_supervisor::net_plugin_start::StartAttachment;
 
 const FILE: &str = "fandhe-container-plugin-net";
 const IO_WITHIN: Duration = Duration::from_secs(5);
@@ -811,4 +812,63 @@ fn plug12_3074_untrusted_socket_dir_is_rejected() {
     let e = f.client_at(f.state_root(), within).map(drop).unwrap_err();
     assert_eq!(e, NetPluginRpcError::SocketDirUnavailable);
     assert_eq!(f.requests(), "");
+}
+
+/// NET-1・SEC-1・REPAIR-5: start の接続は、残り得るときだけ覚えて 1 回だけ外す。前の接続の残りで断られたときだけ手動回収の
+/// 知らせを呼ぶ。切り離しの `NOT_FOUND` は成功、ほかの失敗は残り得るとして返す。
+#[test]
+fn net1_3074_start_attachment_is_detached_once_when_it_may_remain() {
+    use ErrorCode::{AlreadyExists, FailedPrecondition, Internal, NotFound, Unavailable};
+    let f = Fixture::new("start");
+    // (台本, 接続の結果, 知らせ, 切り離しの結果, plugin が受けた要求)
+    for (script, attached, note, detached, requests) in [
+        ("ok ok", None, None, None, "attach detach"),
+        ("ok err:NOT_FOUND", None, None, None, "attach detach"),
+        (
+            "ok err:INTERNAL",
+            None,
+            None,
+            Some(Internal),
+            "attach detach",
+        ),
+        // 結果不明の後の切り離しも失敗（`MayRemainAttached`）。巻き戻しでもう一度頼む。
+        (
+            "close err:INTERNAL ok",
+            Some(Unavailable),
+            None,
+            None,
+            "attach detach detach",
+        ),
+        // client が外し終えた失敗と、何も残さない拒否では、もう切り離さない。
+        ("close ok", Some(Unavailable), None, None, "attach detach"),
+        ("err:NOT_FOUND", Some(NotFound), None, None, "attach"),
+        // 切り離してやり直しても断られた（別のネットワークに残った接続など）。外すべき接続は作っていない。
+        (
+            "err:ALREADY_EXISTS err:NOT_FOUND err:ALREADY_EXISTS",
+            Some(AlreadyExists),
+            Some(AlreadyExists),
+            None,
+            "attach detach attach",
+        ),
+        (
+            "err:FAILED_PRECONDITION err:FAILED_PRECONDITION",
+            Some(FailedPrecondition),
+            Some(FailedPrecondition),
+            None,
+            "attach detach",
+        ),
+    ] {
+        let mut start = StartAttachment::default();
+        let mut noted = None;
+        let got = start.attach(f.client(script), net(), &app(), ample(), |code| {
+            noted = Some(code);
+        });
+        assert_eq!(got.err().map(|e| e.code()), attached, "{script}");
+        assert_eq!(noted, note, "{script}");
+        let got = start.detach();
+        assert_eq!(got.err().map(|e| e.code()), detached, "{script}");
+        // 覚えは 1 回で消える。
+        assert!(start.detach().is_ok(), "{script}");
+        assert_eq!(f.requests(), requests, "{script}");
+    }
 }

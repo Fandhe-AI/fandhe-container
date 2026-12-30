@@ -22,7 +22,7 @@
 - `delete_network` の応答（直接呼び出し時）: `FailedPrecondition` の `manual reclaim required`、または `Internal` の `N resource(s) left behind`
 - 記録ファイル: `ls <状態ルート>/.cri/net/pending-reclaim/`（残っていれば回収待ち）
 - 記録器の失敗件数: `net.delete_network`（回収の失敗）と `net.reclaim_store_load`（起動時に読めなかった記録）
-- supervisor の stderr の `"event":"network_attachment_left"`: rootful のコンテナの start が失敗し、接続が残り得る（NET-1・#3074）。まず同じコンテナをもう一度 start すると、自分のものと証明できる残りは片付く。同じ行が続くときは、`code` が `FAILED_PRECONDITION` なら下の「請求書の回収が断ったとき」（ネットワークに `realized.intent` が残っていれば「未完了の操作の記録」の A）、それ以外なら「attach の取り残し」を見る。`INTERNAL` は、消した記録をディスクに書き切れたか確かめられないだけのこともある。状態ルートのストレージの故障を直してから start し直す
+- supervisor の stderr の `"event":"network_attachment_left"`: rootful のコンテナの start が失敗し、接続が残り得る（NET-1・#3074）。まず同じコンテナをもう一度 start すると、自分のものと証明できる残りは片付く。同じ行が続くときは、`code` が `FAILED_PRECONDITION` なら下の「請求書の回収が断ったとき」（ネットワークに `realized.intent` が残っていれば「未完了の操作の記録」の A）、それ以外なら「attach の取り残し」を見る。`INTERNAL` は、消した記録をディスクに書き切れたか確かめられないだけのこともある。状態ルートのストレージの故障を直してから start し直す。`ALREADY_EXISTS` は、同じ ID の接続が別のネットワークに残っているか、DNS 名がほかのコンテナと重なっている。名前が重なっていなければ、前に使っていたネットワークの記録を同じ節で見る
 - supervisor の stderr の `"event":"network_detach_skipped"`: start が失敗したが、コンテナがまだ動いているかもしれないので、切り離しを試していない（NET-1・SEC-1・#3074）。請求書を調べる前に、`fandhe-container state <id>` と記録の pid でプロセスの有無を見る。別の start が動かしているなら、その接続は使用中なので何もしない。プロセスが残っているだけなら `fandhe-container stop <id>` で止め、終わったことを確かめる。その後、記録が `created` なら start し直し、それ以外なら `delete` して同じ ID で作り直してから start する。同じネットワークの接続の残りは、その start が片付ける。それが `network_attachment_left` を出したら、上の項で見る
 - plugin の stderr の `unusable pending-reclaim record(s)`（件数のみ。ファイル名は出ない）
 - カーネルの資源: bridge は `ip -o link show type bridge`（名前は `fcbr` + 11 桁の 16 進で、ネットワーク名から決まる）。所有の印は行内の `alias fandhe-net:<名前>:...`。nft テーブルは `nft list tables`（`fandhe_net_<名前>`）

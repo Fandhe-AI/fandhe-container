@@ -142,10 +142,28 @@ mod imp {
             }
             assert!(!line.contains(FOREIGN), "{word}: {line}");
         }
+        #[cfg(target_os = "linux")]
+        assert_single_threaded();
         let name = OpName::new("plugin_peer_audit").expect("name");
         let stats = recorder.snapshot_op(&name).expect("recorded");
         assert_eq!((stats.success(), stats.failure()), (3, 0));
         println!("net_plugin_rpc_audit: all scenarios passed");
+    }
+
+    /// NET-1・CORE-2: 往復はスレッドを残さない。start は接続の後に、単一スレッドを要求する launch を呼ぶ。
+    /// 終わったスレッドが数から消えるまでの遅れは、start と同じ 1 秒まで待つ。
+    #[cfg(target_os = "linux")]
+    fn assert_single_threaded() {
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            let status = fs::read_to_string("/proc/self/status").expect("status");
+            let threads = status.lines().find(|l| l.starts_with("Threads:"));
+            if threads == Some("Threads:\t1") {
+                return;
+            }
+            assert!(Instant::now() < until, "{threads:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// 偽の plugin: 切り離しは要求どおりに返し、接続は `word` の指すとおりに外れた応答を返す。

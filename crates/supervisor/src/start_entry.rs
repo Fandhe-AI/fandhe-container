@@ -182,7 +182,6 @@ pub trait StartDeps {
 
     /// network plugin への接続の方式（NET-1・D12・#3074）。start の入口で 1 回だけ呼び、その値で最後まで進む。
     /// `Plugin` を返す実装は [`Self::attach_network`] と [`Self::detach_network`] の両方を上書きする。
-    /// 本番の deps はまだ `Plugin` を返さない（REPAIR-3）。
     fn network_attach_mode(&self) -> NetworkAttachMode {
         NetworkAttachMode::None
     }
@@ -2961,6 +2960,12 @@ mod linux {
         pasta_logs: Arc<crate::pasta_attach::PastaLogBuffer>,
         /// 手順 7 で作った pasta の結線(ユーザー定義名のときだけ `Some`)。手順 4b の準備と後始末が使う。
         pasta: Option<crate::pasta_attach::PastaWiring>,
+        /// plugin-net への接続（rootful のユーザー定義 bridge。NET-1・D12）。
+        #[cfg(feature = "net-plugin")]
+        net_attachment: crate::net_plugin_start::StartAttachment,
+        /// plugin-net の peer 認証と応答の拒否の記録先（`with_peer_audit`。SEC-4）。
+        #[cfg(feature = "net-plugin")]
+        peer_audit: fandhe_container_core::plugin_backend::PeerAuditTarget,
         /// 手順 4b で置き場所の準備を試みたか(`release_network` が回収する対象の有無)。
         pasta_prepare_attempted: bool,
         /// host モードのとき、起動オプションを受けた時点(start の入口の単一スレッド区間)の supervisor の netns。
@@ -3137,6 +3142,10 @@ mod linux {
                 pasta_target: None,
                 pasta_logs: Arc::new(crate::pasta_attach::PastaLogBuffer::new()),
                 pasta: None,
+                #[cfg(feature = "net-plugin")]
+                net_attachment: Default::default(),
+                #[cfg(feature = "net-plugin")]
+                peer_audit: fandhe_container_core::plugin_backend::PeerAuditTarget::Unavailable,
                 pasta_prepare_attempted: false,
                 netns_baseline: None,
                 etc_created: None,
@@ -3308,6 +3317,17 @@ mod linux {
             self
         }
 
+        /// plugin-net の拒否の記録先を設定する（SEC-4）。中継は入口が単一スレッドの間に作ったものを渡す。
+        #[cfg(feature = "net-plugin")]
+        #[must_use]
+        pub fn with_peer_audit(
+            mut self,
+            audit: fandhe_container_core::plugin_backend::PeerAuditTarget,
+        ) -> Self {
+            self.peer_audit = audit;
+            self
+        }
+
         /// seccomp の通知に応答するハブを持たせる。持たせると start の launcher が ERRNO 側を `UserNotif` にし、
         /// 入口が listener をハブへ渡す（SEC-4・REPAIR-5・#2025）。持たせなければ従来の ERRNO 版のまま。
         #[must_use]
@@ -3361,14 +3381,15 @@ mod linux {
             })
         }
 
-        /// ユーザー定義名の `--network` か(rootless の pasta 構成。NET-9)。
+        /// ユーザー定義名の `--network` か(rootless の pasta 構成。rootful の bridge は含めない。NET-9)。
         fn selects_named_network(&self) -> bool {
+            let network = self.container_options.network();
             matches!(
-                self.container_options.network().selection(),
+                network.selection(),
                 Some(crate::container_options::network::NetworkSelection::Named(
                     _
                 ))
-            )
+            ) && !network.is_bridge()
         }
 
         /// 手順 4: pasta 構成の前提を副作用なしで確かめる(固定文言。パス・入力値を含めない。NET-9・ERR-1)。
@@ -3976,6 +3997,55 @@ mod linux {
             pasta.and(etc)
         }
 
+        #[cfg(feature = "net-plugin")]
+        fn network_attach_mode(&self) -> NetworkAttachMode {
+            if self.container_options.network().is_bridge() {
+                NetworkAttachMode::Plugin
+            } else {
+                NetworkAttachMode::None
+            }
+        }
+
+        #[cfg(feature = "net-plugin")]
+        fn attach_network(
+            &mut self,
+            id: &ContainerId,
+            until: Instant,
+        ) -> Result<NetnsJoinTarget, TraitError> {
+            use crate::container_options::network::NetworkSelection;
+            let audit = self.rejection_audit.as_ref().or(self.audit.as_ref());
+            let (Some(NetworkSelection::Named(name)), Some(audit)) =
+                (self.container_options.network().selection(), audit)
+            else {
+                return Err(TraitError::new(
+                    ErrorCode::Internal,
+                    "the network was attached before its prerequisites",
+                ));
+            };
+            use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+            let network = fandhe_container_core::traits::NetworkName::new(name.as_str())?;
+            let plugin =
+                crate::net_plugin_launch::verify_net_plugin(audit.as_ref(), &self.recorder)?;
+            let store = FileStateStore::open(StateRoot::resolve(Some(self.root.clone()))?)?;
+            let client = crate::net_plugin_rpc::NetPluginClient::new(
+                plugin,
+                &store,
+                self.peer_audit.clone(),
+                Arc::clone(&self.recorder),
+            )?;
+            // launch の前なので、直接出さずに遅延バッファへ積む。
+            let logs = &self.pasta_logs;
+            self.net_attachment
+                .attach(client, network, id, until, |code| {
+                    logs.push(network_left_line(code));
+                })
+        }
+
+        #[cfg(feature = "net-plugin")]
+        fn detach_network(&mut self) -> Result<(), TraitError> {
+            self.net_attachment.detach()
+        }
+
         fn network_log_mode(&self) -> Option<&'static str> {
             matches!(
                 self.container_options.network().selection(),
@@ -4295,7 +4365,21 @@ mod linux {
         if let Some(crate::container_options::network::NetworkSelection::Named(name)) =
             options.network().selection()
         {
-            recheck_named_definition(state_root, name, id, logs)?;
+            use crate::container_options::network_definition::DefinitionCheck;
+            match recheck_named_definition(state_root, name, id, logs) {
+                Ok(()) => {}
+                // rootful の bridge（NET-1・D12）。capability の無い経路と、pasta の記録がある文書は従来どおり拒否する。
+                Err(DefinitionCheck::NotPasta)
+                    if cfg!(feature = "net-plugin")
+                        && doc.pasta().is_none()
+                        && crate::logs::cri::deny_elevated_capabilities(&read_self_status()?)
+                            .is_err() =>
+                {
+                    let network = options.network().clone().with_bridge()?;
+                    return Ok(options.with_network(network));
+                }
+                Err(e) => return Err(map_definition_check(e)),
+            }
         }
         let started = Instant::now();
         if doc.pasta().is_some() {
@@ -4359,18 +4443,15 @@ mod linux {
         name: &fandhe_container_net::network::NetworkName,
         id: &ContainerId,
         logs: &crate::pasta_attach::PastaLogBuffer,
-    ) -> Result<(), TraitError> {
+    ) -> Result<(), crate::container_options::network_definition::DefinitionCheck> {
         // 定義ストアの open / get の成否と所要時間を、照合の後に遅延ログへ積む(REPAIR-4)。
         let collector = Arc::new(crate::pasta_attach::CollectNetOps::default());
-        let result =
-            crate::container_options::network_definition::check_pasta_definition(
-                state_root,
-                name,
-                NETWORK_DEFINITION_LOCK_TIMEOUT,
-                Some(Arc::clone(&collector)
-                    as Arc<dyn fandhe_container_net::instrument::NetOpRecorder>),
-            )
-            .map_err(map_definition_check);
+        let result = crate::container_options::network_definition::check_pasta_definition(
+            state_root,
+            name,
+            NETWORK_DEFINITION_LOCK_TIMEOUT,
+            Some(Arc::clone(&collector) as Arc<dyn fandhe_container_net::instrument::NetOpRecorder>),
+        );
         crate::pasta_attach::log_network_store_ops(logs, id.as_str(), &collector.take());
         result
     }
@@ -4682,6 +4763,14 @@ mod linux {
         // 起動前に helper へ保存先を開かせ期限つきで確かめ、開けなければ記録経路なしとして起動を拒否する(SEC-4・#2027)。
         let relay = crate::audit_relay::open_control_audit_relay(Some(args.root.clone()));
         let relay_error = relay.as_ref().err().cloned();
+        let relay = relay.map(Arc::new);
+        #[cfg(feature = "net-plugin")]
+        let peer_audit = {
+            use fandhe_container_core::plugin_backend::PeerAuditTarget;
+            relay.as_ref().map_or(PeerAuditTarget::Unavailable, |r| {
+                PeerAuditTarget::Relay(Arc::clone(r))
+            })
+        };
         // helper は fork 時点で委譲 cgroup に属するため、cgroup の準備（自プロセスの退避）へ同伴プロセスとして宣言し、
         // 一緒に退避リーフへ移す（宣言しないと「他のプロセスがいる」として起動が拒否される。CORE-3・SUP-1）。
         let companions: Vec<u32> = relay.as_ref().map(|r| vec![r.pid()]).unwrap_or_default();
@@ -4692,9 +4781,7 @@ mod linux {
         let audit: Option<Arc<dyn fandhe_container_core::audit_log::AuditSink>> =
             require_seccomp_audit_sink(
                 relay
-                    .map(|relay| {
-                        Arc::new(relay) as Arc<dyn fandhe_container_core::audit_log::AuditSink>
-                    })
+                    .map(|relay| relay as Arc<dyn fandhe_container_core::audit_log::AuditSink>)
                     .map_err(|e| e.code()),
             )
             .ok();
@@ -4708,6 +4795,8 @@ mod linux {
             .with_stdin_option(args.stdin)
             .with_pod_shm(args.pod_shm.clone())
             .with_pid_target(args.pid_target.clone());
+        #[cfg(feature = "net-plugin")]
+        let deps = deps.with_peer_audit(peer_audit);
         // pasta 構成の結線先(コンテナ ID と、ストアの検査済みの状態ルート)。ユーザー定義名のときだけ使われる(#1940)。
         let deps = deps.with_pasta_target(
             args.id.clone(),
@@ -6290,6 +6379,51 @@ mod linux {
                 .expect("rm");
             let err = options_with_verified_pasta(&named, &id, &logs, &root).unwrap_err();
             assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+        }
+
+        /// NET-1・NET-6・CORE-6・SUP-14: bridge の定義を接続の対象にするのは capability を持つ起動だけで、pasta の記録がある文書と
+        /// 持たない起動は従来の文言で拒否する。非 root の実行は後者、root の実行は前者を通る。
+        #[test]
+        fn net1_3074_bridge_is_attached_only_by_a_privileged_start() {
+            use crate::container_options::document::ContainerOptionsDocument;
+            use fandhe_container_net::netlink_route::IpPrefix;
+            use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
+            let scratch = crate::scratch_root::ScratchDir::new(
+                "fcopt-3074",
+                std::time::Duration::from_secs(10),
+            );
+            let root = scratch.path().join("root");
+            std::fs::create_dir(&root).expect("root");
+            std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .expect("chmod");
+            let subnet = IpPrefix::new(std::net::Ipv4Addr::new(10, 89, 1, 0).into(), 24);
+            let definition = NetworkDefinition::bridge("web", subnet.expect("prefix"));
+            let store = NetworkStore::open(&root).expect("open");
+            store.create(&definition.expect("def")).expect("create");
+            let id = ContainerId::new("c1").expect("id");
+            let logs = crate::pasta_attach::PastaLogBuffer::new();
+            let named = ContainerOptionsDocument::default()
+                .with_network(Some("web".into()), vec![], vec![])
+                .expect("doc");
+            let recorded = named
+                .clone()
+                .with_pasta(Some("20260120 0 1 1 1 0 1 0 0 755\n/usr/bin/pasta".into()))
+                .expect("record");
+            let elevated =
+                crate::logs::cri::deny_elevated_capabilities(&read_self_status().expect("status"))
+                    .is_err();
+            for (doc, attaches) in [(&named, elevated), (&recorded, false)] {
+                let got = options_with_verified_pasta(doc, &id, &logs, &root);
+                let got = got.map(|o| o.network().is_bridge());
+                let got = got.map_err(|e| (e.code(), e.message().to_owned()));
+                let refused = "network definition does not match the container".to_owned();
+                let want = if attaches {
+                    Ok(true)
+                } else {
+                    Err((ErrorCode::FailedPrecondition, refused))
+                };
+                assert_eq!(got, want);
+            }
         }
 
         /// NET-6・NET-9・CLI-1・REPAIR-5(#3575・D10 のロック順): 手順 2c は net の全体ロックを待つ間、FCOPT1 の ID ロックを

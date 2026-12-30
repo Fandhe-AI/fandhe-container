@@ -2687,7 +2687,8 @@ pub(crate) mod tests {
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text
             .lines()
-            .find_map(|l| l.strip_prefix("XPROC_IDENT "))
+            // 子も libtest で動き、`--no-capture` では同じ行の先頭に試験名が出るため、行の途中でも拾う。
+            .find_map(|l| l.split_once("XPROC_IDENT ").map(|(_, v)| v))
             .expect("child must print XPROC_IDENT");
         let v: Vec<u64> = line.split(' ').map(|x| x.parse().unwrap()).collect();
         PinIdentity {

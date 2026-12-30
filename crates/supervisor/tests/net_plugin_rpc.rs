@@ -25,9 +25,10 @@ use fandhe_container_core::traits::{
     ContainerId, ErrorCode, IpCidr, ListStateRequest, NetworkName, StateStore as _, TraitError,
 };
 use fandhe_container_plugin::{
-    ControlMessage, JsonLinesPeerAuthObserver, NetworkAttachedBody, NetworkNetnsBody,
-    NetworkRequest, NetworkResponse, NetworkRpcCidr, NetworkRpcName, NetworkRpcNetnsPath,
-    OneShotTimeout, PLUGIN_SOCKET_ENV, PluginError, PluginErrorCode, RpcTimeout, RuntimeId,
+    ControlMessage, FRAME_HEADER_LEN, Frame, FrameHeader, JsonLinesPeerAuthObserver,
+    MAX_PAYLOAD_LEN, MessageId, NetworkAttachedBody, NetworkNetnsBody, NetworkRequest,
+    NetworkResponse, NetworkRpcCidr, NetworkRpcName, NetworkRpcNetnsPath, OneShotTimeout,
+    PLUGIN_SOCKET_ENV, PROTOCOL_VERSION, PluginError, PluginErrorCode, RpcTimeout, RuntimeId,
     UdsStream, decode_message, encode_message,
 };
 use fandhe_container_supervisor::net_plugin_launch::verify_net_plugin_in_for_test;
@@ -216,6 +217,11 @@ fn reply(word: &str, request: NetworkRequest, state_root: &str) -> Option<Networ
             b.container = RuntimeId::new("other").expect("id");
             NetworkResponse::Detached(b)
         }
+        ("ok", NetworkRequest::DeleteNetwork(b)) => NetworkResponse::NetworkDeleted(b),
+        ("other", NetworkRequest::DeleteNetwork(mut b)) => {
+            b.name = name("other");
+            NetworkResponse::NetworkDeleted(b)
+        }
         ("pong", _) => NetworkResponse::Pong,
         ("close", _) => return None,
         (word, NetworkRequest::Attach(b)) => {
@@ -249,6 +255,53 @@ fn reply(word: &str, request: NetworkRequest, state_root: &str) -> Option<Networ
         }
         (word, _) => panic!("script word {word} does not fit the request"),
     })
+}
+
+/// 正しい応答を壊したフレームの生のバイト列。台本の語が壊し方を指す（それ以外は `None`）。
+fn broken(word: &str, id: MessageId, request: NetworkRequest, state_root: &str) -> Option<Vec<u8>> {
+    let good = || {
+        let body = reply("ok", request, state_root).expect("reply");
+        encode_message(&ControlMessage::Response { id, body }).expect("encode")
+    };
+    let framed = |payload: Vec<u8>| Frame::new(payload).expect("frame").encode();
+    Some(match word {
+        "garbage" => framed(b"not json".to_vec()),
+        // フレームは正しく、中の JSON が最後の 1 バイトだけ足りない。
+        "cut" => {
+            let mut payload = good().into_payload();
+            payload.pop();
+            framed(payload)
+        }
+        // JSON は正しく、本体のチェックサムだけが合わない。
+        "flip" => {
+            let mut wire = good().encode();
+            *wire.last_mut().expect("checksum") ^= 1;
+            wire
+        }
+        // フレームの最後の 1 バイトを送らずに切断する。
+        "partial" => {
+            let mut wire = good().encode();
+            wire.pop();
+            wire
+        }
+        "huge" => oversized_header().to_vec(),
+        _ => return None,
+    })
+}
+
+/// 本体の長さだけが上限を 1 バイト超えるフレームヘッダ（版とチェックサムは正しい）。
+fn oversized_header() -> [u8; FRAME_HEADER_LEN] {
+    let [a, b, c, d] = (MAX_PAYLOAD_LEN + 1).to_le_bytes();
+    let prefix = [PROTOCOL_VERSION, a, b, c, d];
+    let crc = !prefix.iter().fold(!0_u32, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+            (crc >> 1) ^ (0x82F6_3B78 * (crc & 1))
+        })
+    });
+    let mut header = [0; FRAME_HEADER_LEN];
+    header[..5].copy_from_slice(&prefix);
+    header[5..].copy_from_slice(&crc.to_le_bytes());
+    header
 }
 
 /// 偽の plugin の本体。socket を渡されたときだけ動く。
@@ -291,7 +344,8 @@ fn fake_plugin_child() {
         NetworkRequest::CreateNetwork(_) => "create",
         NetworkRequest::Attach(_) => "attach",
         NetworkRequest::Detach(_) => "detach",
-        _ => "unexpected",
+        NetworkRequest::DeleteNetwork(_) => "delete",
+        NetworkRequest::Ping => "unexpected",
     };
     let mut log = fs::OpenOptions::new().append(true).open(log).expect("open");
     writeln!(log, "{kind}").expect("append");
@@ -304,6 +358,10 @@ fn fake_plugin_child() {
     if word == "hang" {
         // 応答しない。親が期限で切るまで待つ（子の待ちの上限は親の期限より長い）。
         let _ = s.read_frame(RpcTimeout::default());
+        return;
+    }
+    if let Some(wire) = broken(word, id, body.clone(), state_root) {
+        s.write_all(&wire).expect("write");
         return;
     }
     let message = match word.strip_prefix("err:") {
@@ -326,12 +384,12 @@ fn fake_plugin_child() {
         .expect("write");
 }
 
-/// NET-1・PLUG-1・REPAIR-4: 作成・接続・切り離しが、それぞれ別の plugin のプロセスで通る。接続の結果は参加先と
+/// NET-1・PLUG-1・REPAIR-4: 作成・接続・切り離し・削除が、それぞれ別の plugin のプロセスで通る。接続の結果は参加先と
 /// アドレスになり、操作ごとに記録される。
 #[test]
-fn net1_3074_create_attach_detach_round_trip() {
+fn net1_3074_create_attach_detach_delete_round_trip() {
     let f = Fixture::new("ok");
-    let client = f.client("ok ok ok ok");
+    let client = f.client("ok ok ok ok ok");
     client.create_network(&net(), fixed()).expect("create");
     let got = client.attach(&net(), &app(), None).expect("attach");
     let root = fs::canonicalize(f.state_root()).expect("canonicalize");
@@ -345,12 +403,14 @@ fn net1_3074_create_attach_detach_round_trip() {
         .attach(&net(), &app(), Some(fixed()))
         .expect("attach");
     assert_eq!(got.address, fixed());
-    assert_eq!(f.requests(), "create attach detach attach");
+    client.delete_network(&net()).expect("delete");
+    assert_eq!(f.requests(), "create attach detach attach delete");
     assert_eq!(
         f.ops(),
         [
             ("net_plugin_attach".to_owned(), 2, 0),
             ("net_plugin_create_network".to_owned(), 1, 0),
+            ("net_plugin_delete_network".to_owned(), 1, 0),
             ("net_plugin_detach".to_owned(), 1, 0),
         ]
     );
@@ -380,7 +440,7 @@ fn sec1_3074_attach_response_for_another_container_is_rejected() {
     }
 }
 
-/// REPAIR-5・NET-1: 応答が無いまま期限が切れたら結果不明として 1 回切り離し、やり直さない。応答の前の切断と、
+/// REPAIR-5・NET-1: 応答が無いまま期限が切れたら結果不明として 1 回切り離し、やり直さない。応答の前と途中の切断と、
 /// plugin が返した `TIMEOUT` などの、何が残ったか分からないコードも同じ。
 #[test]
 fn repair5_3074_unknown_attach_result_is_detached_once() {
@@ -393,9 +453,11 @@ fn repair5_3074_unknown_attach_result_is_detached_once() {
     assert_eq!(got, Err(NetPluginRpcError::TimedOut));
     assert_eq!(f.requests(), "attach detach");
 
-    let got = f.attach("close err:NOT_FOUND");
-    assert_eq!(got, Err(NetPluginRpcError::Unavailable));
-    assert_eq!(f.requests(), "attach detach");
+    for script in ["close err:NOT_FOUND", "partial ok"] {
+        let got = f.attach(script);
+        assert_eq!(got, Err(NetPluginRpcError::Unavailable), "{script}");
+        assert_eq!(f.requests(), "attach detach", "{script}");
+    }
 
     for (word, code) in [
         ("TIMEOUT", ErrorCode::Timeout),
@@ -517,6 +579,67 @@ fn sec1_3074_create_and_detach_responses_are_checked() {
     );
     assert_eq!(f.requests(), "create detach detach");
     assert_eq!(f.audited(), 2);
+}
+
+/// SEC-1・SEC-4・NET-1: 読めない応答（JSON でない・JSON が途中で終わる・チェックサム違い・長さの上限超過）は、どの操作でも成功に
+/// しない。接続は結果不明として 1 回切り離し、ほかは 1 往復で返す。拒否は 1 件ずつ監査へ送る。
+#[test]
+fn sec1_3074_unreadable_responses_are_never_a_success() {
+    let e = FrameHeader::from_bytes(oversized_header()).expect_err("over the limit");
+    assert_eq!(e.code(), PluginErrorCode::InvalidArgument);
+
+    let f = Fixture::new("broken");
+    let violation = Err(NetPluginRpcError::ProtocolViolation);
+    for (audited, word) in (1..).step_by(4).zip(["garbage", "cut", "flip", "huge"]) {
+        assert_eq!(f.attach(&format!("{word} ok")), violation, "{word}");
+        assert_eq!(f.requests(), "attach detach", "{word}");
+        assert_eq!(f.audited(), audited, "{word}");
+
+        let client = f.client(&format!("{word} {word} {word}"));
+        assert_eq!(client.create_network(&net(), fixed()), violation, "{word}");
+        assert_eq!(client.detach(&net(), &app()), violation, "{word}");
+        assert_eq!(client.delete_network(&net()), violation, "{word}");
+        assert_eq!(f.requests(), "create detach delete", "{word}");
+        assert_eq!(f.audited(), audited + 3, "{word}");
+    }
+    // 切り離しの応答も読めなければ、接続が残りうることを伝える。
+    assert_eq!(
+        f.attach("huge huge"),
+        Err(NetPluginRpcError::MayRemainAttached(ErrorCode::Internal))
+    );
+    assert_eq!(f.requests(), "attach detach");
+}
+
+/// NET-1・REPAIR-5・ERR-1: 削除の失敗は、別のネットワークの応答・記録なし・メンバーの残り・期限切れ・切断を区別して返し、
+/// どれもやり直さない。
+#[test]
+fn repair5_3074_delete_failures_are_told_apart_and_not_retried() {
+    use {ErrorCode as C, NetPluginRpcError as E};
+    let f = Fixture::new("delete");
+    for (word, want) in [
+        ("other", E::ProtocolViolation),
+        ("pong", E::ProtocolViolation),
+        ("err:NOT_FOUND", E::Rejected(C::NotFound)),
+        (
+            "err:FAILED_PRECONDITION",
+            E::Rejected(C::FailedPrecondition),
+        ),
+        ("err:TIMEOUT", E::Rejected(C::Timeout)),
+        ("close", E::Unavailable),
+        ("partial", E::Unavailable),
+    ] {
+        assert_eq!(f.client(word).delete_network(&net()), Err(want), "{word}");
+        assert_eq!(f.requests(), "delete", "{word}");
+    }
+    assert_eq!(f.audited(), 2);
+
+    fs::write(f.run.join("script"), "hang").expect("script");
+    fs::write(f.log(), "").expect("log");
+    let client = f
+        .client_at(f.state_root(), Duration::from_secs(5))
+        .expect("client");
+    assert_eq!(client.delete_network(&net()), Err(E::TimedOut));
+    assert_eq!(f.requests(), "delete");
 }
 
 /// PLUG-12・ERR-2: socket のパスが `sun_path` に収まらない状態ルートは、plugin を起動する前に専用の文言で断る。

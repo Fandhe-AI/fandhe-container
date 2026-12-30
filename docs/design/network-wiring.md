@@ -308,8 +308,66 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   削除へ進んだときも、請求書の置き場は同期し直さない（#6068）
 - この同期は、請求書の無い切り離しでも毎回 1 回行う（請求書が見えないことは、削除がディスクに届いた証拠にならないため）。計測は
   `network.store.reclaim_sync` に分け、請求書の書き込み・削除の件数（`network.store.reclaim_write`）を増やさない
-- 残余: 請求書を片付けた後の、確定記録の切り離しとネットワークの削除は、名前を変えられた veth・bridge を「無い」と取り違えうる（#6069）
 - 請求書もほかの記録も無いコンテナは、今までどおり `NOT_FOUND`
+
+#### 名前を変えられた veth の切り離し（NET-1・SEC-1・REPAIR-4・#6069）
+
+接続時の名前の link が無ければ、`IFLA_IFALIAS` が接続のトークンと一致する link を全件から探す。道は 2 つある。
+
+- 生きたハンドルからの切り離し（`detach_container`・`detach_container_recorded`）と、`delete_network` に渡した接続。ifindex を
+  持つので、同名の別 link（ifindex も別名も違う）に替わっているときも探す
+- 記録だけからの切り離し（`detach_member_recorded`）と、接続の失敗の回収（`reclaim_failed_attach`）。ifindex を持たないので、
+  同名の link が別名を変えられた自分の veth かを見分けられない。同名の別 link があれば今までどおり断る
+
+| 一致した link | 動き |
+| ---- | ---- |
+| 無い | 「もう無い」として、pin とアドレスの片付けへ進む |
+| 1 本 | 名前で見つけたときと同じ証明（ifindex がハンドルと同じ〔持つ道だけ〕・master がこのネットワークの bridge）を通れば、その ifindex で消す。通らなければ断る |
+| 2 本以上、または一覧を最後まで読めない（上の残余 1 と同じ条件） | 断る |
+
+- 断ったときは link・pin・アドレス・確定記録（回収では請求書）を残す。切り離しでは公開のルールを veth より先に消すので、ルールは
+  もう消えている。plugin-net の RPC の応答は、取り残しがあるので `INTERNAL`
+  （`<理由> (<コード>); N resource(s) left behind`）になる
+- 原因が直ってから頼み直せば片付く。例外は 2 つある
+  - `detach_container_recorded` は失敗のたびに請求書を保存する。一覧の読み取りの一時的な失敗でも、その後は確定記録と請求書の両方が
+    残ったときの手順になる
+  - 生きたハンドルからの切り離しが断られ、請求書の回収へ移ったとき、元の名前を別の link が使っていれば、その link を消すか改名する
+    まで断る
+- 探す手がかりを ifindex でなく別名にした理由: ifindex は使い回されるので、その番号の link があっても自分の veth の証拠に
+  ならず、結局は別名を照らすことになる。別名で探せば 2 本の一致にも気づける。ifindex は、見つけた link の証明の条件にだけ使う
+- 名前で見つかる普段の切り離しでは、一覧を読まない
+- 残余: 見つけられない veth は、上の残余 1 と同じ。`veth=0` の請求書が確かめるのは、その請求書の世代の veth だけである
+- 残余: 古い世代のハンドルを `detach_container` に渡すと、新しい世代の veth の名前が変えられていれば、「別の世代」と気づけず
+  新しい接続の pin を外しうる。記録つきの入口はトークンの照合で断り、plugin-net は接続ごとにハンドルを 1 つしか持たない
+
+#### 名前を変えられた bridge と、渡されていない接続の veth（NET-1・SEC-1・REPAIR-4・#6069）
+
+ネットワークの削除（`delete_network`・`delete_network_recorded`）、作成の失敗の回収（`reclaim_failed_create`）、途中で落ちた作成・削除の
+照合（`reconcile_network_recorded`）は、決まった名前の link が無いか、その別名がネットワークの所有トークンと違えば、`IFLA_IFALIAS` が
+トークンと完全に一致する link を全件から探す。
+
+| 一致した link | 動き |
+| ---- | ---- |
+| 無い | 名前の照会の結果に従う。名前の link も無ければ「もう無い」、別の link があれば今までどおり断る（テーブルは独立に証明して消す） |
+| 1 本 | 記録した ifindex と同じなら（記録がある道だけ）、その ifindex で消す。違えば断る |
+| 2 本以上、または一覧を最後まで読めない | 断る |
+
+- ここで断るときは、コンテナの veth・pin・テーブル・記録のどれも変えない（`Preflight`。照合は `Unresolved(Unproven)`）。
+  `delete_network_recorded` は削除の意図記録を残し、原因が消えるまで接続も削除も断る。消えれば、次の操作の照合が削除を終える
+- 途中で落ちた作成で bridge の名前が変えられていれば、昇格せずに bridge とテーブルを巻き戻す。以後の接続は決まった名前で bridge を
+  引くので、昇格しても使えない
+- `delete_network` は、IPAM に載るのに渡されていない接続の veth が決まった名前で見つからなければ、その接続のトークンを持つ link を
+  世代によらず全件から探す。1 本でもあるか、一覧を最後まで読めなければ、veth が見つかったときと同じく何も変えずに断る
+- 名前を変えられた bridge の下に接続の veth があるときも同じ。渡されていない接続があれば断り、全部渡されていれば veth・テーブル・
+  bridge の順に消す。生きたハンドルからの切り離しは master を ifindex で照らすので、bridge の名前によらず通る
+- 残余: 記録だけからの切り離しと、接続の残りの回収（意図記録・請求書）は、bridge の名前が変えられていると断る。bridge の名前を
+  戻せば片付く。残すだけで取り違えはなく、通すと「断る」以外の応答が変わるので変えていない
+- 残余: 意図記録と請求書は ifindex を持たないので、照合（作成の途中）と作成の失敗の回収では、別名の完全な一致だけが証明になる。
+  トークンはネットワーク名・pid・時刻・連番から作るので、ほかのネットワークの bridge とは一致しない
+- 残余: 別名も変えられた bridge・veth と、別の netns へ移された bridge・veth は見つけられず「無い」とする
+- 直さないと決めた所: 再起動の後の切り離し（`delete/member_after_reboot.rs`）と、前の boot の記録からの `delete_network_recorded` は、
+  名前だけで見る。その boot では接続も bridge も作っていないので、残る link は無い。後者が一覧の一時的な失敗で断ると、前の boot の
+  意図記録が残り、照合が世代の違いで受け付けず、手で消すまで片付かなくなる
 
 #### ホストの再起動の後の切り離し（NET-1・SEC-1・ERR-1・REPAIR-4・REPAIR-5・#5834）
 
@@ -378,7 +436,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   - コンテナ ID: netns 名は ID と同じにする。netns 名にできない ID（`.`・`_` を含む等）は、受け口が何も作る前に `INVALID_ARGUMENT` で断る（接続した後に応答を組めなくなるのを防ぐ）。
   - 信頼境界（SEC-1）: DTO は絶対パス・NUL なし・4096 バイト以下まで、`AttachedNetns::new` は `.`・`..` の拒否まで、`NetnsJoinTarget::new` は置き場の直下までを確かめる。nsfs・(dev, ino)・所有者は start が開いた fd で確かめる。これらは応答の値どうしの整合しか見ないので、応答の network・container・netns 名・パスの末尾が要求したコンテナのものかは、supervisor の `net_plugin_rpc` が参加の前に照合する。
   - `PROTOCOL_VERSION` は 2 のまま。未知の欄と欄の省略を拒否するため、新旧の食い違いは復号の失敗になる。
-- **RPC の client（#3074）**: `crates/supervisor/src/net_plugin_rpc.rs` の `NetPluginClient`（feature `net-plugin`。既定は無効）。1 要求につき plugin を 1 回起動する。create_network・attach・detach を持ち、start からの呼び出しと delete_network は未実装（#3074）。
+- **RPC の client（#3074）**: `crates/supervisor/src/net_plugin_rpc.rs` の `NetPluginClient`（feature `net-plugin`。既定は無効）。1 要求につき plugin を 1 回起動する。create_network・attach・detach・delete_network を持つ。本番の呼び出し元はまだ無く、start と最後の終了からの呼び出しは未実装（#3074）。
   - 状態ルートの渡し方: `FileStateStore::open` が所有者・権限・symlink を検査した正規パスを `--state-root` で渡す。CLI の引数や環境変数の値をそのまま渡さない。
   - socket の置き場: `<状態ルート>/@plugin-net/fandhe-container/`（どちらも 0700 で作る。既にあれば所有者・種別・権限を検査し、信頼できなければ断る）。`RuntimeDir::from_env` は使わない。**理由**: ランチャーが supervisor へ渡す環境は `PATH` だけで、置き場を環境から決められない。既定の `/run/fandhe-container` は既定の状態ルートと同じ場所で、socket がコンテナの状態のエントリと混ざる。`@` で始まる名前はコンテナ ID に使えないので混ざらない。
   - パスの長さ: socket のパスは「状態ルート + 最大 55 バイト」。`sun_path`（終端の NUL を含めて Linux 108・macOS 104 バイト）に収まる状態ルートは、Linux で 52 バイトまで。既定の状態ルート（21 バイト）では最大 76 バイト。超えるときは plugin を起動する前に `INVALID_ARGUMENT`（`state root path is too long for the network plugin socket; use a shorter --root`）で断る。
@@ -393,8 +451,20 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
     | `INVALID_ARGUMENT`・`NOT_FOUND`・`FAILED_PRECONDITION`・`PERMISSION_DENIED`・`UNIMPLEMENTED` | この attach の分を何も残さない失敗（作る前の拒否か、巻き戻しの済んだもの。以前の残りが理由のことはある）。そのまま返す |
 
   - 前提: 失敗の後の detach は、同じコンテナ ID の接続を誰のものか区別せずに外す。安全なのは、呼び出し側が起動権（`claim_start`）を握り、そのコンテナが動いていない間だけ。start への結線はこの順序を守る。
-  - 残り: detach の `NOT_FOUND` は、確定記録も意図記録も無いことを示す。意図記録の pin・veth を自分のものと証明できないときと、意図記録の置き場 `members-intent` を開けず有無が分からないときは `FAILED_PRECONDITION` になり、`MayRemainAttached` で返る（上の手動回収）。
-  - 監査（SEC-4）: 照合の不一致と壊れた応答は、参加の前に拒否し、peer 認証の拒否と同じ中継（`PeerAuditTarget`）で `@audit.log` へ 1 件ずつ記録する。層は `plugin_peer`、理由は `plugin_peer_response_violation`。載せるのは socket の置き場と要求したコンテナ ID だけで（create_network はコンテナ ID なし）、plugin が返した値は載せない。切断・期限切れ・plugin が返したエラーは応答の拒否ではないので記録しない。記録の失敗は結果を変えず、`plugin_peer_audit` の失敗として数える。
+  - 残り: detach の `NOT_FOUND` は、指定したネットワークに、そのコンテナの記録（確定・意図・請求書）が何も無いことを示す。attach の失敗の後の detach がほかの失敗を返せば、どれも `MayRemainAttached` で返る。detach の応答の意味は D11 の「請求書の回収」と「ホストの再起動の後の切り離し」の表のとおり。`MayRemainAttached` は attach の失敗の code だけを運ぶので、次の違いを知るには detach を頼み直す。
+    - `FAILED_PRECONDITION`: 自分のものと証明できていない残りがあり、それは消していない。多くは手動回収（上の手順）が要る。証明の前の期限切れなら、頼み直せば済むことがある
+    - `INTERNAL` など: 消す途中か、確かめる途中の失敗。多くは頼み直すと続きから片付くか、済んでいれば `NOT_FOUND` になる。読めない記録・権限の不足・置き場の不一致は、原因を直すまで同じ失敗になる
+  - delete_network（#3074）: 1 往復だけで、失敗の後のやり直しはしない。応答の名前を要求と照合し、結果を次のとおり区別して返す。
+
+    | 結果 | 意味 |
+    | ---- | ---- |
+    | 成功 | カーネル資源と記録（`realized`）が無くなった。定義（D10）は残る |
+    | `Rejected(NOT_FOUND)` | 消すものの記録が無い（削除済みのほか、状態ルートの指定違いもこれになる） |
+    | `Rejected(FAILED_PRECONDITION)` | メンバーか回収待ちの記録が残るときなど。前の作成・削除が途中で止まり、先頭の照合で片付かないときも含み、このときは一部が消えていることがある |
+    | `Rejected`（ほかの code） | plugin が失敗を返した。途中まで消えたことがある |
+    | `TimedOut`・`Unavailable`・`ProtocolViolation` | 結果不明。消えたとも残ったとも決めない。もう一度削除を頼み、成功か `NOT_FOUND` なら消えている。途中で止まった分は、その先頭の照合（D11）が片づけるか、手動回収になる |
+
+  - 監査（SEC-4）: 照合の不一致と壊れた応答（JSON やチェックサムの不正・長さの上限超過を含む）は、参加の前に拒否し、peer 認証の拒否と同じ中継（`PeerAuditTarget`）で `@audit.log` へ 1 件ずつ記録する。層は `plugin_peer`、理由は `plugin_peer_response_violation`。載せるのは socket の置き場と要求したコンテナ ID だけで（create_network・delete_network はコンテナ ID なし）、plugin が返した値は載せない。切断・期限切れ・plugin が返したエラーは応答の拒否ではないので記録しない。記録の失敗は結果を変えず、`plugin_peer_audit` の失敗として数える。
   - 未実装（REPAIR-3）: 割り当てられたアドレスとゲートウェイが subnet に合うかは見ない。start への結線（#3074）で決める。
 
 ### D13 rootful のユーザー定義ネットワークの実行主体

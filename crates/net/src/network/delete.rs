@@ -10,8 +10,8 @@
 //! コンテナ（[`AttachedContainer`]）を `containers` で渡し、渡されたものの veth と netns の pin を解放する。
 //! IPAM に払い出しがあるのに渡されていない endpoint は、veth が存在する（または有無を判定できない）場合に
 //! 何も変更せず `FailedPrecondition` で拒否する（fail-closed。生存コンテナの veth を bridge から外したまま
-//! 孤児にしない）。veth が無いと確認できた endpoint（quarantine 中のアドレス等）は削除を続けるが、
-//! netns の pin が残っている、または有無を判定できない場合は、アドレスを解放せず保持して取り残しに載せる。
+//! 孤児にしない）。名前を変えられた veth も、別名で見つけて同じく拒否する。
+//! veth が無いと確認できた endpoint（quarantine 中のアドレス等）は削除を続けるが、netns の pin が残っている、または有無を判定できない場合は、アドレスを解放せず保持して取り残しに載せる。
 //!
 //! # pin の置き場の照合
 //!
@@ -47,8 +47,15 @@
 //! 指定で行い、確認後に同名の別テーブルへ差し替えられても巻き込まない。トークンやハンドルが無い・不一致・
 //! 照会できない場合はテーブルに触れず `Unknown` で報告して予約を保持し、手動での確認・解放に委ねる
 //! （fail-closed）。照会でテーブルが無いと確認できれば、前回の削除で解放済みとして成功扱いにする（冪等）。
-//! bridge の所有確認（`IFLA_IFALIAS`）はテーブルとは独立で、bridge の削除にだけ使う。
 //! bridge はテーブルの削除を確認してから消す（テーブルの削除に失敗したら bridge を残す）。
+//!
+//! # bridge の所有
+//!
+//! 決まった名前の link の `IFLA_IFALIAS` が所有トークンと一致すれば自分の bridge とし、`delete_network` は記録した
+//! ifindex との一致も求める。名前の link が無いか、別名が違えば、名前を変えられた bridge を「無い」と取り違えない
+//! よう、トークンを別名に持つ link を全件から探す（`judge_bridge`）。1 本なら同じ証明を通し、2 本以上・全件を
+//! 読み切れない・ifindex が記録と違うときは、コンテナ・テーブルを含めて何も消さずに `Preflight` で断る。
+//! 0 本なら名前の照会の結果に従う。応答の表は `docs/design/network-wiring.md` の D11。
 //!
 //! # 作成失敗の回収
 //!
@@ -68,7 +75,7 @@
 //!
 //! - veth: 別名が endpoint のトークン（`host_owner_token`）に一致し、master が所有を確かめた bridge
 //!   （`owned_bridge_index`）の ifindex に一致するときだけ、照会で得た ifindex で削除する。bridge が無い・不一致の
-//!   ときは `Unknown` のまま触れない
+//!   ときは `Unknown` のまま触れない。名前で見つからなければ別名で探す（下の「veth の所有」）
 //! - pin: 請求書の識別子を `netns::unpin_path_expecting` で所有記録と照合して外す。再起動後も、置き場の
 //!   `.owned/<endpoint>` の所有記録・請求書・カーネルの実状態の三者が一致すれば外せる。照合できない pin は
 //!   拒否されて取り残しになり、手動回収に回る。置き場 `netns_dir` は請求書ではなく呼び出し側の固定設定から受ける
@@ -85,9 +92,12 @@
 //! `IFLA_IFALIAS` へ、接続ごとの世代を含む所有トークン（`AttachedContainer::host_token`。形式は `host_owner_token`）を
 //! 刻み、削除の直前に名前から ifindex・別名・所属先 master を引き直して、ifindex が記録と一致し、別名がトークンと
 //! 一致し、かつ master がこのネットワークの bridge であることを確認する。いずれかを満たさない link は削除せず
-//! `Unknown` で報告する。ifindex が記録と異なり別名もトークンと異なる場合は、同名の別 link への差し替えとみなして
-//! 元の veth は消失済みとして扱う。ifindex だけが異なりトークンが一致する場合は記録と実体の食い違いとして
+//! `Unknown` で報告する。ifindex だけが異なりトークンが一致する場合は記録と実体の食い違いとして
 //! `Unknown`（生存 veth を消失済みとみなして unpin・アドレス解放に進まない）。
+//!
+//! 名前の link が無いか、同名の別 link（ifindex も別名も違う）に差し替わっている場合は、名前を変えられた veth を
+//! 「無い」と取り違えないよう、トークンを別名に持つ link を全件から探す（`links_by_alias`）。1 本なら上と同じ証明を
+//! 通し、0 本なら消失済み、2 本以上か全件を読み切れなければ `Unknown`（`docs/design/network-wiring.md` の D11）。
 //!
 //! `AttachedContainer` のフィールドは呼び出し側が書き換えうるため、照合に使うトークンは入力検証でネットワークの
 //! トークンと endpoint から再導出した値と一致することを確かめる。peer 名・pin のパスも同様で、食い違えば何も
@@ -98,7 +108,9 @@
 //!
 //! - テーブルの所有トークンは `NFTA_TABLE_USERDATA` を保持するカーネルを前提とする。保持しない
 //!   カーネルではトークンが読み戻せず、削除は拒否される（手動解放）
-//! - link の dump API が無いため、IPAM に記録されていない孤児 veth は回収しない。担当 Issue 未確定
+//! - IPAM に記録されていない孤児 veth は回収しない。担当 Issue 未確定
+//! - 名前を変えられた bridge の下の veth は、attach の取り残しの回収と記録だけからの切り離しでは断られる。
+//!   bridge の名前を戻せば消せる
 //! - コンテナ単体の切り離しは `detach_container`（`delete/detach.rs`）。他のコンテナを残したまま
 //!   公開 → veth → pin → アドレスの順に解放する
 //! - `StaticIpam::reserve` で復元した払い出しは pin 置き場の記録を持たず、pin を照合できない（上記のとおり
@@ -110,6 +122,7 @@ mod detach;
 pub(crate) mod member_after_reboot;
 pub(crate) mod member_detach;
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -245,6 +258,10 @@ pub(crate) trait DeleteOps {
     fn link_index(&self, name: &IfName) -> Result<IfIndex, NetError>;
     /// 名前から ifindex・所属先 master（bridge）の ifindex・別名（所有トークン）を引く。veth の所有確認に使う。
     fn link_attachment(&self, name: &IfName) -> Result<LinkAttachment, NetError>;
+    /// 別名が `token` と完全に一致する link の全部（名前は問わない）。link の全件を確かめきれなければ `Err`。
+    fn links_by_alias(&self, token: &str) -> Result<Vec<LinkAttachment>, NetError>;
+    /// ネットワークの所有トークン `bridge_token` の下の接続の veth の別名の全部。確かめきれなければ `Err`。
+    fn veth_aliases(&self, bridge_token: &str) -> Result<Vec<String>, NetError>;
     /// bridge の名前から ifindex を引く。`IFLA_IFALIAS` が `token` と一致しなければ `FailedPrecondition`。
     fn owned_bridge_index(&self, name: &IfName, token: &str) -> Result<IfIndex, NetError>;
     /// ifindex 指定で link を削除する（veth は peer も消える）。
@@ -314,6 +331,38 @@ fn precondition(msg: &'static str) -> NetError {
     NetError::new(NetErrorCode::FailedPrecondition, msg)
 }
 
+/// 接続の host veth の候補。名前の照会 `named` の link があればそれだけ、無ければ `by_alias`（所有トークンを
+/// 別名に持つ link の全部）。
+///
+/// - 戻り値: 空は「残っていない」。名前が変えられていても空にしない（NET-1・SEC-1）。所有の証明は呼び出し元が行う
+/// - エラー: 照会の失敗。link の全件を確かめきれないときも含み、「無い」と扱ってはならない
+/// - 見つけられないもの: 名前を変えられ別名も無いか違う link（別名を付ける前に落ちた接続のものを含む）と、
+///   別の network namespace へ移された link
+pub(super) fn host_veth_candidates(
+    named: Result<LinkAttachment, NetError>,
+    by_alias: impl FnOnce() -> Result<Vec<LinkAttachment>, NetError>,
+) -> Result<Vec<LinkAttachment>, NetError> {
+    match named {
+        Err(e) if e.code() == NetErrorCode::NotFound => by_alias(),
+        link => link.map(|link| vec![link]),
+    }
+}
+
+/// [`host_veth_candidates`] を 1 本に絞る。`None` は残っていない。2 本以上はどれが自分のものか決められず断る。
+fn find_host_veth<O: DeleteOps>(
+    ops: &O,
+    named: Result<LinkAttachment, NetError>,
+    token: &str,
+) -> Result<Option<LinkAttachment>, NetError> {
+    let mut links = host_veth_candidates(named, || ops.links_by_alias(token))?;
+    if links.len() > 1 {
+        return Err(precondition(
+            "veth ownership token is on several links (ownership not proven)",
+        ));
+    }
+    Ok(links.pop())
+}
+
 pub(super) fn state_of(code: NetErrorCode) -> ResourceState {
     if is_indeterminate(code) {
         ResourceState::Unknown
@@ -352,23 +401,76 @@ pub(super) fn fail<N>(
     }
 }
 
-/// bridge の所有確認の結果。nft テーブルの所有の証明にも使う（モジュール doc「nft テーブルの所有」）。
-/// `Gone` は証明にならない。
-enum BridgeProof {
-    /// 所有トークンと ifindex が一致した（このネットワークの bridge が生きている）。
-    Owned,
+/// bridge の所有確認の結果（モジュール doc「bridge の所有」）。
+pub(super) enum BridgeProof {
+    /// 所有トークンが一致した。`renamed` は、決まった名前でなく別名で見つけたか。
+    Owned { index: IfIndex, renamed: bool },
     /// bridge が無い（前回の削除で解放済み）。
     Gone,
-    /// 別 link への差し替え・判定不能。
+    /// 決まった名前の link を自分のものと証明できない、または名前の照会の失敗。
     Unproven(NetError),
+    /// 決まった名前には無く、別名で探しても決められない。呼び出し元は何も消さずに断る。
+    Undecided(NetError),
 }
 
+/// 決まった名前の照会 `named`（別名の不一致は `FailedPrecondition`）から、bridge の所有を判定する。名前で
+/// 見つからなければ `by_alias`（所有トークンを別名に持つ link の全部）で探す（NET-1・SEC-1）。
+pub(super) fn judge_bridge(
+    named: Result<IfIndex, NetError>,
+    by_alias: impl FnOnce() -> Result<Vec<LinkAttachment>, NetError>,
+) -> BridgeProof {
+    let missing = match named {
+        Ok(index) => {
+            return BridgeProof::Owned {
+                index,
+                renamed: false,
+            };
+        }
+        Err(e)
+            if matches!(
+                e.code(),
+                NetErrorCode::NotFound | NetErrorCode::FailedPrecondition
+            ) =>
+        {
+            e
+        }
+        Err(e) => return BridgeProof::Unproven(e),
+    };
+    let links = match by_alias() {
+        Ok(links) => links,
+        Err(e) => return BridgeProof::Undecided(e),
+    };
+    match links.as_slice() {
+        [link] => BridgeProof::Owned {
+            index: link.index,
+            renamed: true,
+        },
+        [] if missing.code() == NetErrorCode::NotFound => BridgeProof::Gone,
+        [] => BridgeProof::Unproven(missing),
+        _ => BridgeProof::Undecided(precondition(
+            "bridge ownership token is on several links (ownership not proven)",
+        )),
+    }
+}
+
+fn prove_bridge_token<O: DeleteOps>(ops: &O, bridge: &IfName, token: &str) -> BridgeProof {
+    judge_bridge(ops.owned_bridge_index(bridge, token), || {
+        ops.links_by_alias(token)
+    })
+}
+
+/// 作成時の記録と ifindex も一致する bridge だけを `Owned` にする。
 fn prove_bridge<O: DeleteOps>(ops: &O, network: &CreatedNetwork) -> BridgeProof {
-    match ops.owned_bridge_index(&network.bridge, &network.bridge_token) {
-        Ok(now) if now == network.bridge_index => BridgeProof::Owned,
-        Ok(_) => BridgeProof::Unproven(precondition("bridge ifindex changed (link was replaced)")),
-        Err(e) if e.code() == NetErrorCode::NotFound => BridgeProof::Gone,
-        Err(e) => BridgeProof::Unproven(e),
+    let changed = || precondition("bridge ifindex changed (link was replaced)");
+    match prove_bridge_token(ops, &network.bridge, &network.bridge_token) {
+        BridgeProof::Owned { index, renamed } if index != network.bridge_index => {
+            if renamed {
+                BridgeProof::Undecided(changed())
+            } else {
+                BridgeProof::Unproven(changed())
+            }
+        }
+        proof => proof,
     }
 }
 
@@ -511,6 +613,15 @@ pub(crate) fn delete_network_with<O: DeleteOps>(
     let mut releasable: Vec<EndpointId> = Vec::new();
     // veth は無いが pin が残っている（または判定できない）endpoint。アドレスを保持して報告する。
     let mut pin_kept: Vec<(DeleteResource, ResourceState, NetError)> = Vec::new();
+    // 名前を変えられた veth も残っていないか。接続の世代は IPAM に無いので問わない。
+    let aliases = OnceCell::new();
+    let renamed_absent = |endpoint: &EndpointId| {
+        let token = &network.bridge_token;
+        aliases
+            .get_or_init(|| ops.veth_aliases(token))
+            .as_ref()
+            .is_ok_and(|all| !all.iter().any(|a| host_token_is_for(token, endpoint, a)))
+    };
     for endpoint in unpassed {
         let names = match VethNames::derive(&endpoint) {
             Ok(n) => n,
@@ -524,7 +635,7 @@ pub(crate) fn delete_network_with<O: DeleteOps>(
             }
         };
         match ops.link_index(names.host()) {
-            Err(e) if e.code() == NetErrorCode::NotFound => {
+            Err(e) if e.code() == NetErrorCode::NotFound && renamed_absent(&endpoint) => {
                 // veth が無くても netns の pin が残っていれば、中のコンテナは生きているかもしれない。
                 // pin は接続時に記録した置き場で確認する（モジュール doc「pin の置き場の照合」）。
                 let Some(dir) = ipam.netns_dir_of(&endpoint) else {
@@ -568,6 +679,11 @@ pub(crate) fn delete_network_with<O: DeleteOps>(
                 ));
             }
         }
+    }
+
+    // 名前を変えられたらしい bridge を決められないなら、何も触らず拒否する。
+    if let BridgeProof::Undecided(e) = prove_bridge(ops, network) {
+        return Err(fail(e, DeleteStep::Preflight, report, containers));
     }
 
     let mut failures = Failures::default();
@@ -772,6 +888,13 @@ pub(crate) fn reclaim_failed_create_with<O: DeleteOps>(
         Err(e) => return Err(fail(e, DeleteStep::Validate, report, Vec::new())),
     };
 
+    // 名前を変えられたらしい bridge を決められないなら、何も触らず拒否する。
+    if claim.includes_bridge()
+        && let BridgeProof::Undecided(e) = prove_bridge_token(ops, names.bridge(), token)
+    {
+        return Err(fail(e, DeleteStep::Preflight, report, Vec::new()));
+    }
+
     // 2. nft テーブル（請求書に載った場合だけ照会する）。
     if claim.includes_table() {
         let table = names.table();
@@ -807,14 +930,14 @@ pub(crate) fn reclaim_failed_create_with<O: DeleteOps>(
     if claim.includes_bridge() {
         let bridge = names.bridge();
         let res = DeleteResource::Bridge(bridge.clone());
-        match ops.owned_bridge_index(bridge, token) {
-            Err(e) if e.code() == NetErrorCode::NotFound => report.removed.push(res),
-            Err(e) => {
+        match prove_bridge_token(ops, bridge, token) {
+            BridgeProof::Gone => report.removed.push(res),
+            BridgeProof::Unproven(e) | BridgeProof::Undecided(e) => {
                 // 別名の不一致・空（トークン未付与の bridge を含む）・判定不能。触れない。
                 report.leftover.push((res, ResourceState::Unknown));
                 failures.note(e, DeleteStep::DeleteBridge);
             }
-            Ok(index) => match ops.delete_link(index) {
+            BridgeProof::Owned { index, .. } => match ops.delete_link(index) {
                 Ok(()) => report.removed.push(res),
                 Err(e) if e.code() == NetErrorCode::NotFound => report.removed.push(res),
                 Err(e) => {
@@ -866,18 +989,17 @@ pub(crate) fn reclaim_failed_attach_with<O: DeleteOps>(
     reclaim_port_rules(ops, claim, names.table(), token, &mut report, &mut failures);
 
     // 3. host 側 veth。別名が endpoint のトークンと一致し、master が所有を確かめた bridge と一致するときだけ、
-    //    照会で得た ifindex で消す。名前では消さない。
+    //    照会で得た ifindex で消す。名前では消さない。名前で見つからなければ別名で探す。
+    let want = host_owner_token(token, claim.endpoint(), claim.generation());
     if claim.includes_veth() {
-        let host = veth_names.host();
-        let res = DeleteResource::Veth(host.clone());
-        match ops.link_attachment(host) {
-            Err(e) if e.code() == NetErrorCode::NotFound => report.removed.push(res),
+        let res = DeleteResource::Veth(veth_names.host().clone());
+        match find_host_veth(ops, ops.link_attachment(veth_names.host()), &want) {
+            Ok(None) => report.removed.push(res),
             Err(e) => {
                 report.leftover.push((res, ResourceState::Unknown));
                 failures.note(e, DeleteStep::DeleteVeth);
             }
-            Ok(att) => {
-                let want = host_owner_token(token, claim.endpoint(), claim.generation());
+            Ok(Some(att)) => {
                 let bridge = ops.owned_bridge_index(names.bridge(), token);
                 match bridge {
                     Err(e) => {
@@ -931,10 +1053,14 @@ pub(crate) fn reclaim_failed_attach_with<O: DeleteOps>(
         // 居る間は成功を返さない。返すと請求書が消費され、veth が bridge 上に追跡外で残って再 attach が
         // AlreadyExists になる（NET-1・REPAIR-3）。veth は請求書の対象外のため、ここでは消さず、手動回収または
         // 別の請求書に委ねる。pin の識別子の有無に関わらず同じ判定を通す。
-        let uncovered_veth_absent = || match ops.link_attachment(veth_names.host()) {
-            Err(e) if e.code() == NetErrorCode::NotFound => Ok(()),
-            Err(e) => Err(e),
-            Ok(_) => Err(precondition(
+        // 名前を変えられた veth は、この請求書の世代のものだけを見つけられる。
+        let uncovered_veth_absent = || match find_host_veth(
+            ops,
+            ops.link_attachment(veth_names.host()),
+            &want,
+        )? {
+            None => Ok(()),
+            Some(_) => Err(precondition(
                 "endpoint still has a host veth not covered by the claim; netns pin left in place",
             )),
         };
@@ -1105,7 +1231,20 @@ fn delete_rule_pair<O: DeleteOps>(
     }
 }
 
+/// `alias` が、所有トークン `token` と同じ endpoint の別世代のトークンか。
+fn is_other_generation(alias: Option<&str>, token: &str) -> bool {
+    alias != Some(token)
+        && token.rfind("/g/").is_some_and(|i| {
+            let (prefix, generation) = token.split_at(i + 3);
+            is_valid_generation(generation)
+                && alias.is_some_and(|a| a.strip_prefix(prefix).is_some_and(is_valid_generation))
+        })
+}
+
 /// veth を ifindex 指定で削除する。消えている（または今回消せた）なら `true`。
+///
+/// 名前の link が無いか、同名の別 link に差し替わっていれば、別名 `token` で探し、同じ証明を通ったものだけを消す。
+/// `expected` は証明の条件にだけ使う（ifindex は使い回されるので、見つける手がかりにも所有の証明にもしない）。
 fn delete_veth<O: DeleteOps>(
     ops: &O,
     host: &IfName,
@@ -1116,55 +1255,45 @@ fn delete_veth<O: DeleteOps>(
     failures: &mut Failures,
 ) -> bool {
     let res = DeleteResource::Veth(host.clone());
-    match ops.link_attachment(host) {
-        Err(e) if e.code() == NetErrorCode::NotFound => {
+    let named = match ops.link_attachment(host) {
+        // 同名の別 link に差し替わっている。別 link は巻き込まず、元の veth が別の名前で残っていないかを見る。
+        Ok(link)
+            if link.index != expected
+                && link.alias.as_deref() != Some(token)
+                && !is_other_generation(link.alias.as_deref(), token) =>
+        {
+            Err(NetError::new(
+                NetErrorCode::NotFound,
+                "host veth name is taken by another link",
+            ))
+        }
+        named => named,
+    };
+    match find_host_veth(ops, named, token).transpose() {
+        None => {
             report.removed.push(res);
             true
         }
-        Err(e) => {
-            // 存在を確認できない。名前では消さない。
+        Some(Err(e)) => {
+            // 存在を確認できないか、候補が複数ある。名前では消さない。
             report.leftover.push((res, ResourceState::Unknown));
             failures.note(e, DeleteStep::DeleteVeth);
             false
         }
-        Ok(LinkAttachment {
-            index: now, alias, ..
-        }) if now != expected => {
-            // 同じ endpoint の別世代のトークン（再接続された新しい veth）。渡された handle は古い世代のもので、
-            // 決定的な pin のパスは新しい接続のものを指すため、消失済みと扱って unpin に進むと現在の pin を
-            // 消してしまう。削除も unpin もしない（fail-closed。#2681・NET-1・NET-6）。
-            let newer_generation = token.rfind("/g/").is_some_and(|i| {
-                let (prefix, generation) = token.split_at(i + 3);
-                is_valid_generation(generation)
-                    && alias
-                        .as_deref()
-                        .is_some_and(|a| a.strip_prefix(prefix).is_some_and(is_valid_generation))
-            });
-            if newer_generation && alias.as_deref() != Some(token) {
-                report.leftover.push((res, ResourceState::Unknown));
-                failures.note(
-                    precondition("veth belongs to a different attach generation"),
-                    DeleteStep::DeleteVeth,
-                );
-                return false;
-            }
-            if alias.as_deref() == Some(token) {
-                // 所有トークンは一致するのに ifindex が記録と異なる。host 側 veth の ifindex は生存中に
-                // 変わらないため、渡された記録（`host_index`）が実体と食い違っている。この link を消失済みと
-                // 扱うと生存 veth を残したまま unpin とアドレス解放に進むので、削除も unpin もしない（fail-closed）。
-                report.leftover.push((res, ResourceState::Unknown));
-                failures.note(
-                    precondition("veth carries the ownership token but its ifindex differs"),
-                    DeleteStep::DeleteVeth,
-                );
-                return false;
-            }
-            // 記録した ifindex の link は消えている（同名の別 link に差し替わった）。別 link は巻き込まず、
-            // 消失済みとして扱い、pin の解除とアドレス解放に進めるようにする。
-            report.removed.push(res);
-            true
+        Some(Ok(link)) if link.index != expected => {
+            // どちらも生存 veth を残したまま unpin とアドレス解放に進まないよう、削除も unpin もしない（fail-closed）。
+            // - 別世代: 渡された handle は古い接続のもので、決定的な pin のパスは新しい接続のものを指す（#2681・NET-6）
+            // - トークン一致: host 側 veth の ifindex は生存中に変わらないため、記録（`host_index`）が実体と食い違う
+            let why = if link.alias.as_deref() == Some(token) {
+                "veth carries the ownership token but its ifindex differs"
+            } else {
+                "veth belongs to a different attach generation"
+            };
+            report.leftover.push((res, ResourceState::Unknown));
+            failures.note(precondition(why), DeleteStep::DeleteVeth);
+            false
         }
-        Ok(LinkAttachment { alias, .. }) if alias.as_deref() != Some(token) => {
+        Some(Ok(link)) if link.alias.as_deref() != Some(token) => {
             // 名前と ifindex は一致するが、所有トークンが一致しない。ifindex は再利用されうるため、
             // 元の veth と証明できない（再利用された別 link・トークンの欠落）。削除しない（fail-closed）。
             report.leftover.push((res, ResourceState::Unknown));
@@ -1174,7 +1303,7 @@ fn delete_veth<O: DeleteOps>(
             );
             false
         }
-        Ok(LinkAttachment { master, .. }) if master != Some(bridge_index) => {
+        Some(Ok(link)) if link.master != Some(bridge_index) => {
             // 名前・ifindex・トークンは一致するが、このネットワークの bridge に属していない。元の接続状態と
             // 異なるので削除しない（fail-closed）。
             report.leftover.push((res, ResourceState::Unknown));
@@ -1184,7 +1313,7 @@ fn delete_veth<O: DeleteOps>(
             );
             false
         }
-        Ok(_) => match ops.delete_link(expected) {
+        Some(Ok(_)) => match ops.delete_link(expected) {
             Ok(()) => {
                 report.removed.push(res);
                 true
@@ -1215,15 +1344,15 @@ fn delete_bridge<O: DeleteOps>(
     let res = DeleteResource::Bridge(network.bridge.clone());
     match proof {
         BridgeProof::Gone => report.removed.push(res),
-        BridgeProof::Unproven(e) => {
+        BridgeProof::Unproven(e) | BridgeProof::Undecided(e) => {
             // トークン不一致・判定不能。別 link を巻き込まない。
             report.leftover.push((res, ResourceState::Unknown));
             failures.note(e, DeleteStep::DeleteBridge);
         }
-        BridgeProof::Owned if !table_gone => {
+        BridgeProof::Owned { .. } if !table_gone => {
             report.leftover.push((res, ResourceState::Present));
         }
-        BridgeProof::Owned => match ops.delete_link(network.bridge_index) {
+        BridgeProof::Owned { index, .. } => match ops.delete_link(index) {
             Ok(()) => report.removed.push(res),
             Err(e) if e.code() == NetErrorCode::NotFound => report.removed.push(res),
             Err(e) => {
@@ -1242,6 +1371,9 @@ pub(super) struct LinuxDeleteOps<'a> {
     pub(super) nft: &'a NetlinkNetfilterSocket,
     pub(super) timeout: Duration,
     pub(super) deadline: Option<crate::sys::Deadline>,
+    /// 前の boot の記録からの削除か。その boot で作った link はもう無いので、別名では探さず名前だけで見る
+    /// （一覧の一時的な失敗で断ると、前の boot の意図記録が残り、照合が受け付けないため。#6069）。
+    pub(super) rebooted: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -1277,6 +1409,31 @@ impl DeleteOps for LinuxDeleteOps<'_> {
             master,
             alias,
         })
+    }
+
+    fn links_by_alias(&self, token: &str) -> Result<Vec<LinkAttachment>, NetError> {
+        if self.rebooted {
+            return Ok(Vec::new());
+        }
+        let links = self
+            .route
+            .links_by_alias(|alias| alias == token, self.request_timeout())?;
+        Ok(links
+            .into_iter()
+            .map(|(index, master, alias)| LinkAttachment {
+                index,
+                master,
+                alias: Some(alias),
+            })
+            .collect())
+    }
+
+    fn veth_aliases(&self, bridge_token: &str) -> Result<Vec<String>, NetError> {
+        let prefix = format!("{bridge_token}/ep/");
+        let links = self
+            .route
+            .links_by_alias(|alias| alias.starts_with(&prefix), self.request_timeout())?;
+        Ok(links.into_iter().map(|(.., alias)| alias).collect())
     }
 
     fn owned_bridge_index(&self, name: &IfName, token: &str) -> Result<IfIndex, NetError> {
@@ -1403,6 +1560,7 @@ pub fn delete_network(
             nft,
             timeout,
             deadline: None,
+            rebooted: false,
         },
         network,
         containers,
@@ -1431,6 +1589,7 @@ pub fn reclaim_failed_create(
             nft,
             timeout,
             deadline: None,
+            rebooted: false,
         },
         claim,
     )
@@ -1460,6 +1619,7 @@ pub fn reclaim_failed_attach(
             nft,
             timeout,
             deadline: None,
+            rebooted: false,
         },
         claim,
         netns_dir,
@@ -1540,6 +1700,10 @@ mod tests {
         /// veth の別名（所有トークン）。`None` は名前に対応する endpoint の正しいトークン（`token_of`）、
         /// `Some(None)` は別名なし。
         veth_alias: Option<Option<String>>,
+        /// 名前を変えられた link の (ifindex, master, 別名)。名前の照会では見えず、別名の照会だけが返す。
+        renamed: Vec<(u32, Option<u32>, String)>,
+        /// 別名の照会（link の全件の読み取り）の失敗。
+        alias_lookup_err: Option<NetErrorCode>,
         bridge_lookup_err: Option<NetErrorCode>,
         bridge_index: Option<u32>,
         bridge_delete_err: Option<NetErrorCode>,
@@ -1589,6 +1753,29 @@ mod tests {
                     .clone()
                     .unwrap_or_else(|| token_for_host(name)),
             })
+        }
+        fn links_by_alias(&self, token: &str) -> Result<Vec<LinkAttachment>, NetError> {
+            self.rec(format!("links_by_alias {token}"));
+            if let Some(c) = self.alias_lookup_err {
+                return Err(err(c));
+            }
+            let links = self.renamed.iter().filter(|(.., alias)| alias == token);
+            Ok(links
+                .map(|(index, master, alias)| LinkAttachment {
+                    index: IfIndex::new(*index).unwrap(),
+                    master: master.map(|m| IfIndex::new(m).unwrap()),
+                    alias: Some(alias.clone()),
+                })
+                .collect())
+        }
+        fn veth_aliases(&self, bridge_token: &str) -> Result<Vec<String>, NetError> {
+            self.rec(format!("veth_aliases {bridge_token}"));
+            if let Some(c) = self.alias_lookup_err {
+                return Err(err(c));
+            }
+            let prefix = format!("{bridge_token}/ep/");
+            let aliases = self.renamed.iter().map(|(.., alias)| alias.clone());
+            Ok(aliases.filter(|a| a.starts_with(&prefix)).collect())
         }
         fn owned_bridge_index(&self, name: &IfName, token: &str) -> Result<IfIndex, NetError> {
             self.rec(format!("owned_bridge_index {}", name.as_str()));
@@ -1830,6 +2017,7 @@ mod tests {
         assert_eq!(
             fake.calls(),
             vec![
+                format!("owned_bridge_index {}", net.bridge.as_str()),
                 format!("link_attachment {}", host.as_str()),
                 "delete_link 21".to_owned(),
                 "unpin_netns".to_owned(),
@@ -2571,6 +2759,7 @@ mod tests {
                 fake.calls(),
                 vec![
                     format!("link_index {}", host_of("q1").as_str()),
+                    format!("veth_aliases {TOKEN}"),
                     format!("pin_exists {}", pin("q1").display()),
                 ]
             );
@@ -2867,6 +3056,7 @@ mod tests {
         assert_eq!(
             fake.calls(),
             vec![
+                format!("owned_bridge_index {}", net.bridge.as_str()),
                 format!("table_info {}", net.table.as_str()),
                 format!("delete_table {} handle=99", net.table.as_str()),
                 format!("owned_bridge_index {}", net.bridge.as_str()),
@@ -3841,4 +4031,6 @@ mod tests {
     mod detach_tests;
     mod member_after_reboot_tests;
     mod member_detach_tests;
+    mod renamed_bridge_tests;
+    mod renamed_veth_tests;
 }

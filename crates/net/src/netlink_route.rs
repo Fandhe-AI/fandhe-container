@@ -808,7 +808,7 @@ mod socket {
             Ok((index, master, alias))
         }
 
-        /// 別名が `alias` と完全に一致する link の (ifindex, master) を、自 netns の link の全件から探す
+        /// 別名が `matches` に合う link の (ifindex, master, 別名) を、自 netns の link の全件から探す
         /// （NET-1・SEC-1）。名前を変えられた link を所有トークンで見つけるために使う。
         ///
         /// - 戻り値: 一致した link の全部。空は、全件を読み終えて一致が無かったことを示す
@@ -817,14 +817,14 @@ mod socket {
         ///   超過は `ResourceExhausted`、壊れた応答は `DataLoss`（REPAIR-5）
         pub(crate) fn links_by_alias(
             &self,
-            alias: &str,
+            matches: impl Fn(&str) -> bool,
             timeout: Duration,
-        ) -> Result<Vec<(IfIndex, Option<IfIndex>)>, NetError> {
+        ) -> Result<Vec<(IfIndex, Option<IfIndex>, String)>, NetError> {
             let reply = self.request(RTM_GETLINK, NLM_F_DUMP, timeout, |b| {
                 b.put_fixed(&[0u8; IFINFOMSG_LEN])
             })?;
             let messages = reply.messages().iter();
-            select_links_by_alias(messages.map(|m| (m.msg_type(), m.payload())), alias)
+            select_links_by_alias(messages.map(|m| (m.msg_type(), m.payload())), matches)
         }
 
         fn get_link_message(&self, name: &IfName, timeout: Duration) -> Result<Vec<u8>, NetError> {

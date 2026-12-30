@@ -77,6 +77,7 @@ pub(crate) fn reclaim_member(
             nft,
             timeout,
             deadline: Some(crate::sys::Deadline::after(timeout)),
+            rebooted: false,
         },
         claim,
         dir,

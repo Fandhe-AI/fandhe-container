@@ -291,6 +291,12 @@ impl RealizedRecord {
         &self.token
     }
 
+    /// 作成時の bridge の ifindex。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bridge_index(&self) -> IfIndex {
+        self.ifindex
+    }
+
     /// テーブルハンドルを採った時点のホストの世代。
     pub fn generation(&self) -> &HostGeneration {
         &self.generation

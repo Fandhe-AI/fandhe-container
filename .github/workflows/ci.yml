@@ -2274,6 +2274,30 @@ jobs:
             --libtest-ignored --libtest-module "${m}" \
             --select '^test [A-Za-z0-9_:]+ \.\.\. ' --summary
 
+      # 名前を変えられた veth・bridge の切り離しと削除の実機前提テスト 2 件
+      # （`crates/net/tests/network_detach_renamed_veth.rs`。NET-1・SEC-1・REPAIR-4・#6069）。
+      # 試験が自分を `unshare -rnm` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。
+      # sudo・新しい check-run・permissions は増やさない。
+      - name: net の名前を変えられた veth・bridge の試験の実行（実機前提テスト・--ignored。NET-1・SEC-1・#6069）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/net-renamed-links-build.json"
+          cargo test -p fandhe-container-net --test network_detach_renamed_veth --no-run \
+            --message-format=json > "${json}"
+          sel='select(.profile.test == true and .target.name == "network_detach_renamed_veth") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::net network_detach_renamed_veth test binary not uniquely identified" >&2
+            exit 1
+          fi
+          log="${RUNNER_TEMP}/net_renamed_links.log"
+          scripts/run-with-deadline.sh --name net_renamed_links --deadline 150 --log "${log}" -- "${bins}" --ignored
+          scripts/check-success-lines.sh --name net_renamed_links \
+            --src crates/net/tests/network_detach_renamed_veth.rs --log "${log}" \
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 2 --summary
+
       # pin 済み netns への参加指定が init 所有でない netns を拒否することの実機前提テスト 1 件（`crates/core/src/oci_runtime/
       # namespace_join/pinned_net.rs` の lib 内 `#[ignore]` 試験 net1_3069_real_child_owned_netns_rejected。NET-1・SEC-1・
       # CORE-3・SEC-4・#3069・#4768）。`unshare -r -m -n` で包む（自分の user namespace 所有の netns を `mount --bind` で pin する）。

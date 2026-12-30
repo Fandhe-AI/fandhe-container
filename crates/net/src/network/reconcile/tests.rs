@@ -373,6 +373,73 @@ fn net1_3346_create_intent_partial_rolls_back_owned_only() {
     assert_eq!(n.realized().unwrap(), None);
 }
 
+/// 名前を変えられた bridge（#6069）。決まった名前は空いているか、他人の link になっている。
+fn renamed_bridge(named: Br, links: RenamedLinks) -> Fake {
+    let fake = Fake::new(named, Tb::Userdata(Some(TOKEN.into())));
+    *fake.renamed.borrow_mut() = links;
+    fake
+}
+
+/// NET-1・SEC-1・REPAIR-4・#6069: 名前を変えられた自分の bridge を「無い」と取り違えない。途中で落ちた作成は
+/// 昇格せずに bridge ごと巻き戻し、途中で落ちた削除も bridge ごと終える。
+#[test]
+fn net1_6069_renamed_bridge_is_rolled_back_not_promoted() {
+    for named in [Br::Absent, Br::Alias(Some("someone-else".into()))] {
+        for op in [RealizedOp::Create, RealizedOp::Delete] {
+            let t = Tmp::new("renamedbr");
+            let store = setup(&t);
+            let g = store.lock_global_exclusive().unwrap();
+            let n = g.lock_network(&name()).unwrap();
+            let done = if op == RealizedOp::Create {
+                RealizedReconcile::RolledBack
+            } else {
+                n.commit_realized(&realized_rec()).unwrap();
+                RealizedReconcile::Completed
+            };
+            n.write_realized_intent(&intent(op, TOKEN)).unwrap();
+            let links = vec![(OTHER_TOKEN.into(), 8, None), (TOKEN.into(), 7, None)];
+            let fake = renamed_bridge(named.clone(), Ok(links));
+            assert_eq!(run(&n, &fake).unwrap().realized, done);
+            assert_eq!(*fake.rollbacks.borrow(), vec![(true, true)]);
+            assert_eq!(n.realized().unwrap(), None);
+            assert_eq!(n.realized_intent().unwrap(), None);
+        }
+    }
+}
+
+/// NET-1・SEC-1・REPAIR-4・REPAIR-5・#6069: 2 本以上・一覧を読み切れない・記録と ifindex が違うときは、何も消さず
+/// 記録も残す。ほかのネットワークの別名しか無ければ、名前の照会の結果に従う。
+#[test]
+fn net1_6069_undecided_renamed_bridge_keeps_the_records() {
+    let own = |index| (TOKEN.to_owned(), index, None);
+    let cases: [(Br, RenamedLinks); 6] = [
+        (Br::Absent, Ok(vec![own(7), own(8)])),
+        (Br::Alias(None), Ok(vec![own(7), own(8)])),
+        (Br::Absent, Ok(vec![own(8)])),
+        (Br::Absent, Err(NetErrorCode::Timeout)),
+        (Br::Absent, Err(NetErrorCode::FailedPrecondition)),
+        (Br::Alias(None), Ok(vec![(OTHER_TOKEN.to_owned(), 7, None)])),
+    ];
+    for (i, (named, links)) in cases.into_iter().enumerate() {
+        let t = Tmp::new("undecidedbr");
+        let store = setup(&t);
+        let g = store.lock_global_exclusive().unwrap();
+        let n = g.lock_network(&name()).unwrap();
+        n.commit_realized(&realized_rec()).unwrap();
+        n.write_realized_intent(&intent(RealizedOp::Delete, TOKEN))
+            .unwrap();
+        let fake = renamed_bridge(named, links);
+        assert_eq!(
+            run(&n, &fake).unwrap().realized,
+            RealizedReconcile::Unresolved(Unresolved::Unproven),
+            "case {i}"
+        );
+        assert_eq!(fake.rollback_count(), 0, "case {i}");
+        assert_eq!(n.realized().unwrap(), Some(realized_rec()), "case {i}");
+        assert!(n.realized_intent().unwrap().is_some(), "case {i}");
+    }
+}
+
 /// NET-1・#3346: 証明できない場合は何も変えず、続く操作は `FailedPrecondition` のまま。
 #[test]
 fn net1_3346_create_intent_unproven_is_fail_closed() {

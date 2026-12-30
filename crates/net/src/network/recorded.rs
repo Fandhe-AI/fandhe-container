@@ -1435,7 +1435,9 @@ mod linux {
     use crate::netns::ContainerNetns;
     use crate::network::delete::member_after_reboot::reclaim_member_after_reboot;
     use crate::network::delete::member_detach::reclaim_member;
-    use crate::network::delete::{ContainerDetachError, NetworkDeleteError};
+    use crate::network::delete::{
+        ContainerDetachError, LinuxDeleteOps, NetworkDeleteError, delete_network_with,
+    };
     use crate::network::reconcile::{
         delete_completed_by_reconcile, reclaim_claimed_attach, reclaim_pending_attach,
         reconcile_with_sockets,
@@ -1443,8 +1445,7 @@ mod linux {
     use crate::network::unpublish::{linux_delete_rule, linux_delete_rules, linux_table_info};
     use crate::network::{
         LinuxAttachOps, LinuxNetworkOps, NetworkCreateSpec, PortRegistry, PublishedPort,
-        attach_container_with_generation, create_network_with_token, delete_network,
-        detach_container,
+        attach_container_with_generation, create_network_with_token, detach_container,
     };
     use crate::nftables_batch::NetlinkNetfilterSocket;
 
@@ -1753,8 +1754,17 @@ mod linux {
         if delete_completed_by_reconcile(&report, guard).map_err(RecordedError::Store)? {
             return Ok(NetworkDeleteReport::default());
         }
+        let host = nft.host_generation().map_err(RecordedError::Store)?;
+        let realized = guard.realized().map_err(RecordedError::Store)?;
+        let ops = LinuxDeleteOps {
+            route,
+            nft,
+            timeout,
+            deadline: None,
+            rebooted: realized.is_some_and(|r| r.generation().boot_id() != host.boot_id()),
+        };
         delete_recorded_with(guard, |created, ipam| {
-            delete_network(route, nft, created, Vec::new(), ipam, ports, timeout).map_err(Box::new)
+            delete_network_with(&ops, created, Vec::new(), ipam, ports).map_err(Box::new)
         })
     }
 }

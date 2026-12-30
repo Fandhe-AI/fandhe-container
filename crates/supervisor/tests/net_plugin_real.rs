@@ -1,0 +1,574 @@
+//! 本物の plugin-net と本番の特権ランチャーで、start → 接続 → 終了 → 切り離し → 削除を通す実機前提試験
+//! （NET-1・CORE-1・SEC-1・REPAIR-4・REPAIR-12・#3074）。
+//!
+//! - 前提: root・使い捨ての network / mount namespace・cgroup v2 の `cpu`・`memory`・`pids` の委譲と、外部コマンドの
+//!   `setcap`・`setpriv`・`nft`・`mount`。plugin-net の bin は [`PLUGIN_ENV`] で渡す。欠ければ `PRECONDITION FAILED` で失敗する
+//! - ホストに残さないもの: 導入先・状態ルートは、自分の mount namespace の `/usr/libexec` に載せた tmpfs に作る
+//! - 実行方法: `docs/verification/real-machine-tests.md`「本物の plugin-net の start から削除まで」
+#![cfg(target_os = "linux")]
+
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+#[path = "support/rootfs.rs"]
+mod rootfs;
+
+use std::io::{BufRead as _, BufReader, Read as _};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use fandhe_container_core::cgroups::DelegatedCgroup;
+use fandhe_container_core::observability::OpRecorder;
+use fandhe_container_core::oci_runtime::{create, delete};
+use fandhe_container_core::plugin_trust::verify_plugin_dir;
+use fandhe_container_core::traits::{ContainerId, CreateRequest, DeleteRequest, GetStateRequest};
+use fandhe_container_net::netlink_route::IpPrefix;
+use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
+use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
+use fandhe_container_supervisor::container_options::store::{bind_generation, prepare_create};
+use fandhe_container_supervisor::init::{OrphanTermination, OrphanTrigger, terminate_orphan};
+use fandhe_container_supervisor::start_contract::StartReport;
+use fandhe_container_supervisor::state::open_default_store;
+
+/// plugin-net の bin の絶対パス（別の crate の bin なので `CARGO_BIN_EXE_*` では引けない）。
+const PLUGIN_ENV: &str = "FANDHE_CONTAINER_TEST_PLUGIN_NET";
+/// 子の役（[`child_role`]）を選ぶ環境変数。
+const ROLE_ENV: &str = "FANDHE_CONTAINER_TEST_NET_REAL_ROLE";
+const PLUGIN: &str = "fandhe-container-plugin-net";
+const INSTALL: &str = "/usr/libexec/fandhe-container";
+/// supervisor を動かす非特権の利用者。
+const USER: u32 = 65534;
+/// ランチャーに付ける capability（`scripts/install-privileged-launcher.sh` と同じ 8 件）。
+const LAUNCHER_CAPS: &str = "cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_setgid+ep";
+const WITHIN: Duration = Duration::from_secs(60);
+const PORT: u16 = 8080;
+const EXIT_CODE: i32 = 7;
+
+/// `ready` が値を返すまで待つ。[`WITHIN`] を過ぎたら `what` を出して失敗する。
+fn wait_until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        if let Some(v) = ready() {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn run(program: &str, args: &[&str]) -> String {
+    let out = reap::output_within(Command::new(program).args(args), WITHIN).expect(program);
+    assert!(out.status.success(), "{program} {args:?}: {out:?}");
+    String::from_utf8(out.stdout).expect("utf8")
+}
+
+/// この試験バイナリを子の役で起動するための引数（`child_role` だけを動かす）。
+const ROLE_ARGS: [&str; 3] = ["--exact", "child_role", "--nocapture"];
+
+/// 子の役。親の試験が環境変数で選んだときだけ動く。
+#[test]
+fn child_role() {
+    let Some(role) = std::env::var_os(ROLE_ENV) else {
+        return;
+    };
+    let role = role.into_string().expect("utf8");
+    match role.split(' ').collect::<Vec<_>>()[..] {
+        ["container"] => container(),
+        ["create", state, bundle, id] => create_container(Path::new(state), Path::new(bundle), id),
+        ["define", state] => {
+            // 状態ルートは状態ストアが先に初期化する（CLI の `network create` と同じ順）。
+            open_default_store(Some(state.into())).expect("store");
+            let subnet = IpPrefix::new("10.89.1.0".parse().expect("addr"), 24).expect("subnet");
+            NetworkStore::open(Path::new(state))
+                .expect("network store")
+                .create(&NetworkDefinition::bridge("web", subnet).expect("definition"))
+                .expect("define");
+        }
+        // supervisor が居ないコンテナへの CLI の `stop` と `delete`。
+        ["stop-orphan-and-delete", state, id] => {
+            let store = open_default_store(Some(state.into())).expect("store");
+            let cgroup = DelegatedCgroup::detect().expect("delegated cgroup");
+            let id = ContainerId::new(id).expect("id");
+            let stopped = terminate_orphan(
+                store.as_ref(),
+                Path::new(state),
+                &id,
+                Instant::now() + WITHIN,
+                OrphanTrigger::ExplicitStop,
+            );
+            assert!(
+                matches!(stopped, Ok(OrphanTermination::Terminated { .. })),
+                "{stopped:?}"
+            );
+            delete(
+                store.as_ref(),
+                &OpRecorder::new(),
+                &cgroup,
+                &DeleteRequest::new(id),
+            )
+            .expect("delete");
+        }
+        ["status", state, id] => {
+            let store = open_default_store(Some(state.into())).expect("store");
+            let id = ContainerId::new(id).expect("id");
+            let record = store.get(&GetStateRequest::new(id)).expect("record");
+            println!(
+                "\nSTATUS {:?} {:?}",
+                record.status().state(),
+                record.status().exit_code()
+            );
+        }
+        ref other => panic!("unknown role {other:?}"),
+    }
+}
+
+/// コンテナの中の役: 自分のアドレスを `/ready` に書いて [`PORT`] で待ち受け、`/stop` ができたら [`EXIT_CODE`] で終わる。
+fn container() {
+    let _listener = TcpListener::bind(("0.0.0.0", PORT)).expect("listen");
+    let route = UdpSocket::bind("0.0.0.0:0").expect("udp");
+    route.connect("10.89.1.1:9").expect("route to the gateway");
+    let addr = route.local_addr().expect("local addr").ip().to_string();
+    std::fs::write("/ready.tmp", addr).expect("write");
+    std::fs::rename("/ready.tmp", "/ready").expect("rename");
+    wait_until("the stop file", || {
+        Path::new("/stop").exists().then_some(())
+    });
+    std::process::exit(EXIT_CODE);
+}
+
+/// CLI の `create --network web`（#5839 まで断られる）と同じ順で、文書と記録を作る。
+fn create_container(state: &Path, bundle: &Path, id: &str) {
+    let store = open_default_store(Some(state.to_owned())).expect("store");
+    let id = ContainerId::new(id).expect("id");
+    let doc = ContainerOptionsDocument::new(vec![], vec![], None, None, vec![])
+        .and_then(|d| d.with_network(Some("web".to_owned()), vec![], vec![]))
+        .expect("document");
+    let req = CreateRequest::new(id.clone(), bundle.to_owned()).expect("request");
+    let (req, doc) = bind_generation(&req, &doc).expect("generation");
+    let _prepared = prepare_create(state, &id, &doc, || true, WITHIN).expect("options");
+    create(store.as_ref(), &OpRecorder::new(), &req).expect("create");
+}
+
+/// 導入済みの一式と、1 つの状態ルート。
+struct Host {
+    work: PathBuf,
+    state: PathBuf,
+    cgroup: PathBuf,
+}
+
+impl Host {
+    /// 前提を確かめ、tmpfs の上に本番と同じ配置で導入する。
+    fn install() -> Self {
+        let precondition = |ok: bool, what: &str| {
+            assert!(
+                ok,
+                "net_plugin_real: PRECONDITION FAILED (test environment, not a regression): {what}"
+            );
+        };
+        let uid = std::fs::metadata("/proc/self").expect("proc").uid();
+        precondition(uid == 0, "requires root");
+        for kind in ["net", "mnt"] {
+            let ns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/{kind}")).expect("ns");
+            precondition(
+                ns("self") != ns("1"),
+                "run in fresh network and mount namespaces",
+            );
+        }
+        let plugin = std::env::var_os(PLUGIN_ENV).map(PathBuf::from);
+        precondition(
+            plugin.as_ref().is_some_and(|p| p.is_file()),
+            "set FANDHE_CONTAINER_TEST_PLUGIN_NET to the plugin-net binary",
+        );
+        let controllers = std::fs::read_to_string("/sys/fs/cgroup/cgroup.subtree_control");
+        let controllers = controllers.expect("cgroup v2");
+        precondition(
+            ["cpu", "memory", "pids"]
+                .iter()
+                .all(|c| controllers.split_whitespace().any(|have| have == *c)),
+            "cpu, memory and pids must be enabled in the root cgroup.subtree_control",
+        );
+        run("mount", &["--make-rprivate", "/"]);
+        run(
+            "mount",
+            &["-t", "tmpfs", "-o", "mode=0755", "tmpfs", "/usr/libexec"],
+        );
+        let (bin, plugins) = (
+            Path::new(INSTALL).join("bin"),
+            Path::new(INSTALL).join("plugins"),
+        );
+        let work = Path::new(INSTALL).join("work");
+        let state = work.join("state");
+        for dir in [&bin, &plugins, &state] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        // umask によらず、信頼性の検査が求める「所有者だけが書ける」形にする。
+        for dir in [Path::new(INSTALL), &bin, &plugins, &work] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        for (from, to) in [
+            (
+                Path::new(env!("CARGO_BIN_EXE_fandhe-container-launcher")),
+                bin.join("fandhe-container-launcher"),
+            ),
+            (
+                Path::new(env!("CARGO_BIN_EXE_fandhe-container-supervisor")),
+                bin.join("fandhe-container-supervisor"),
+            ),
+            (&plugin.expect("checked"), plugins.join(PLUGIN)),
+        ] {
+            std::fs::copy(from, &to).expect("copy a binary");
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let launcher = bin.join("fandhe-container-launcher");
+        run("setcap", &[LAUNCHER_CAPS, launcher.to_str().expect("utf8")]);
+        let digest = verify_plugin_dir(&plugins)
+            .and_then(|d| d.verify_file(PLUGIN.as_ref()))
+            .and_then(|f| f.sha256())
+            .expect("sha256");
+        std::fs::write(
+            plugins.join("allowed-sha256sums"),
+            format!("{digest}  {PLUGIN}\n"),
+        )
+        .expect("allowlist");
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        for dir in [&work, &state] {
+            chown(dir, Some(USER), Some(USER)).expect("chown");
+        }
+        let cgroup = PathBuf::from(format!(
+            "/sys/fs/cgroup/fandhe-net-real-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&cgroup).expect("cgroup");
+        std::fs::write(cgroup.join("cgroup.subtree_control"), "+cpu +memory +pids")
+            .expect("delegate controllers");
+        let host = Self {
+            work,
+            state,
+            cgroup,
+        };
+        precondition(
+            host.inventory().is_empty(),
+            "run each test in its own network and mount namespaces",
+        );
+        host.role("setup", &format!("define {}", host.state.display()));
+        host
+    }
+
+    /// `argv` を、利用者 [`USER`] として、委譲した自分の cgroup `name` の中で起動するコマンド。
+    fn as_user(&self, name: &str) -> Command {
+        let dir = self.cgroup.join(name);
+        if !dir.exists() {
+            std::fs::create_dir(&dir).expect("cgroup");
+            for f in ["", "cgroup.procs", "cgroup.subtree_control"] {
+                chown(dir.join(f), Some(USER), Some(USER)).expect("chown cgroup");
+            }
+        }
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"echo $$ > "$0/cgroup.procs" && u=$1 && shift && exec setpriv --reuid "$u" --regid "$u" --clear-groups -- "$@""#,
+        ])
+        .arg(&dir)
+        .arg(USER.to_string())
+        .stdin(Stdio::null());
+        cmd
+    }
+
+    /// この試験バイナリを利用者として `role` で動かし、stdout を返す。
+    fn role(&self, name: &str, role: &str) -> String {
+        let mut cmd = self.as_user(name);
+        cmd.arg(std::env::current_exe().expect("current_exe"))
+            .args(ROLE_ARGS)
+            .env(ROLE_ENV, role);
+        let out = reap::output_within(&mut cmd, WITHIN).expect("role");
+        assert!(out.status.success(), "{role}: {out:?}");
+        String::from_utf8(out.stdout).expect("utf8")
+    }
+
+    /// bundle とコンテナの記録を作る。
+    fn create(&self, id: &str) {
+        let bundle = self.work.join(id);
+        std::fs::create_dir(&bundle).expect("bundle");
+        let ld = rootfs::make_rootfs(&bundle.join("rootfs"), rootfs::ProcDir::Create);
+        let args = ROLE_ARGS.map(|a| format!("\"{a}\"")).join(",");
+        let config = format!(
+            r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs","readonly":false}},"hostname":"{id}",
+"process":{{"user":{{"uid":0,"gid":0}},"args":["/probe",{args}],
+"env":["PATH=/","{ROLE_ENV}=container","LD_LIBRARY_PATH={ld}"],"cwd":"/"}},
+"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"uts"}},{{"type":"ipc"}},{{"type":"user"}},{{"type":"network"}}]}}}}"#
+        );
+        std::fs::write(bundle.join("config.json"), config).expect("config.json");
+        run(
+            "chown",
+            &[
+                "-R",
+                &format!("{USER}:{USER}"),
+                bundle.to_str().expect("utf8"),
+            ],
+        );
+        self.role(
+            "setup",
+            &format!("create {} {} {id}", self.state.display(), bundle.display()),
+        );
+    }
+
+    /// 本番と同じ引数でランチャーから start し、成功の報告を待つ。
+    fn start(&self, id: &str) -> Running {
+        let log = self.work.join(format!("{id}.stderr"));
+        let mut child = self
+            .as_user(id)
+            .arg(Path::new(INSTALL).join("bin/fandhe-container-launcher"))
+            .arg("start")
+            .arg("--root")
+            .arg(&self.state)
+            .arg(id)
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log).expect("log"))
+            .spawn()
+            .expect("launcher");
+        let stdout = child.stdout.take().expect("piped");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = Vec::new();
+            let _ = BufReader::new(stdout.take(4096)).read_until(b'\n', &mut line);
+            let _ = tx.send(line);
+        });
+        let running = Running {
+            id: id.to_owned(),
+            child,
+            log,
+            rootfs: self.work.join(id).join("rootfs"),
+        };
+        let line = rx.recv_timeout(WITHIN).expect("start report");
+        match StartReport::decode(&line) {
+            Ok(StartReport::Started { .. }) => {}
+            other => panic!("{id}: {other:?}\n{}", running.stderr()),
+        }
+        running
+    }
+
+    /// 終了の記録（状態と終了コード）。
+    fn status(&self, id: &str) -> String {
+        let out = self.role("setup", &format!("status {} {id}", self.state.display()));
+        out.lines()
+            .find_map(|l| l.strip_prefix("STATUS "))
+            .expect("status line")
+            .to_owned()
+    }
+
+    /// ネットワークを作った記録の inode と中身。作り直せば変わる。
+    fn realized(&self) -> (u64, Vec<u8>) {
+        let path = self.state.join("@networks/web/realized");
+        let ino = std::fs::metadata(&path).expect("realized").ino();
+        (ino, std::fs::read(&path).expect("realized"))
+    }
+
+    /// カーネル資源・pin・記録・印。消えるべきものが残っていれば名前で分かる。
+    fn inventory(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        let dev = std::fs::read_to_string("/proc/self/net/dev").expect("net/dev");
+        for name in dev.lines().filter_map(|l| l.split_once(':')) {
+            for (prefix, kind) in [("fcbr", "bridge"), ("fcvh", "veth")] {
+                if name.0.trim().starts_with(prefix) {
+                    found.push(kind.to_owned());
+                }
+            }
+        }
+        for table in run("nft", &["list", "tables"]).lines() {
+            found.push(
+                table
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+        for line in mounts.lines().filter(|l| l.contains(" - nsfs ")) {
+            let at = line.split(' ').nth(4).expect("mount point");
+            found.push(format!("pin {}", at.rsplit('/').next().expect("name")));
+        }
+        let network = self.state.join("@networks/web");
+        for (dir, kind) in [
+            (self.state.join("@plugin-net/attached"), "mark"),
+            (self.state.join("@netns"), "netns"),
+            (network.join("members"), "member"),
+            (network.join("members-intent"), "intent"),
+            (network.join("pending-reclaim"), "claim"),
+        ] {
+            for entry in std::fs::read_dir(dir).into_iter().flatten() {
+                let name = entry.expect("entry").file_name();
+                // 所有の記録の置き場。空のまま残る。
+                if name == ".owned" {
+                    continue;
+                }
+                found.push(format!("{kind} {}", name.to_str().expect("utf8")));
+            }
+        }
+        for name in ["realized", "realized.intent"] {
+            if network.join(name).exists() {
+                found.push(name.to_owned());
+            }
+        }
+        found.sort();
+        found
+    }
+}
+
+impl Drop for Host {
+    /// 失敗したときも、委譲した cgroup に居る子（supervisor とコンテナ）を残さない。
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.cgroup.join("cgroup.kill"), "1");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline
+            && !std::fs::read_to_string(self.cgroup.join("cgroup.events"))
+                .is_ok_and(|e| e.lines().any(|l| l == "populated 0"))
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        remove_cgroups(&self.cgroup);
+    }
+}
+
+fn remove_cgroups(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.path().is_dir() {
+            remove_cgroups(&entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// start に成功した supervisor。
+struct Running {
+    id: String,
+    child: Child,
+    log: PathBuf,
+    rootfs: PathBuf,
+}
+
+impl Running {
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// コンテナの待ち受けへ、ホスト側の bridge から届くこと。
+    fn assert_reachable(&self) {
+        let addr = wait_until("the container address", || {
+            std::fs::read_to_string(self.rootfs.join("ready")).ok()
+        });
+        let to = SocketAddr::new(addr.parse().expect("address"), PORT);
+        TcpStream::connect_timeout(&to, Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("{} at {to}: {e}", self.id));
+    }
+
+    fn stop(&self) {
+        std::fs::write(self.rootfs.join("stop"), "").expect("stop file");
+    }
+
+    /// コンテナを終わらせ、supervisor が成功で終わり、切り離しと削除の依頼が 1 回ずつ成功したことを照合する。
+    ///
+    /// `created` は、この start の作成の依頼が作った側か（作ってあれば `ALREADY_EXISTS` で、失敗 1 件に数える）。
+    fn finish(mut self, created: bool) {
+        self.stop();
+        let status = reap::wait_within(&mut self.child, WITHIN)
+            .unwrap_or_else(|e| panic!("{}: {e}\n{}", self.id, self.stderr()));
+        assert_eq!(status.code(), Some(0), "{}: {}", self.id, self.stderr());
+        let log = format!("{INSTALL}/work/state/@supervisor-logs/{}.log", self.id);
+        let log = std::fs::read_to_string(log).expect("supervisor log");
+        let create = if created { (1, 0) } else { (0, 1) };
+        for (op, (success, failure)) in [
+            ("net_plugin_create_network", create),
+            ("net_plugin_attach", (1, 0)),
+            ("supervisor.network_detach", (1, 0)),
+            ("supervisor.network_delete", (1, 0)),
+        ] {
+            let want = format!(r#"{{"op":"{op}","success":{success},"failure":{failure},"#);
+            assert_eq!(log.matches(&want).count(), 1, "{want}: {log}");
+        }
+    }
+}
+
+/// `ids` がつながっているときの [`Host::inventory`]。
+fn attached(ids: &[&str]) -> Vec<String> {
+    let mut want = ["bridge", "realized", "table ip"]
+        .map(str::to_owned)
+        .to_vec();
+    for id in ids {
+        want.push("veth".to_owned());
+        want.extend(["mark", "member", "netns", "pin"].map(|kind| format!("{kind} {id}")));
+    }
+    want.sort();
+    want
+}
+
+/// 接続が 1 つも無いときの [`Host::inventory`]。
+const NOTHING: [&str; 0] = [];
+
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: NET-1, #3074"]
+fn net1_sec1_3074_real_start_to_delete_leaves_nothing() {
+    let host = Host::install();
+    host.create("c1");
+    assert_eq!(host.inventory(), NOTHING);
+    let c1 = host.start("c1");
+    c1.assert_reachable();
+    assert_eq!(host.inventory(), attached(&["c1"]));
+    c1.finish(true);
+    assert_eq!(host.status("c1"), "Stopped Some(7)");
+    assert_eq!(host.inventory(), NOTHING);
+}
+
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: NET-1, #3074"]
+fn net1_core1_3074_real_network_goes_with_the_last_of_two() {
+    let host = Host::install();
+    host.create("c1");
+    host.create("c2");
+    let c1 = host.start("c1");
+    let realized = host.realized();
+    let c2 = host.start("c2");
+    assert_eq!(host.realized(), realized, "the network is not recreated");
+    assert_eq!(host.inventory(), attached(&["c1", "c2"]));
+    c1.assert_reachable();
+    c2.assert_reachable();
+
+    c1.finish(true);
+    assert_eq!(host.inventory(), attached(&["c2"]));
+    assert_eq!(host.realized(), realized);
+    c2.assert_reachable();
+
+    c2.finish(false);
+    assert_eq!(host.inventory(), NOTHING);
+    assert_eq!(host.status("c1"), "Stopped Some(7)");
+    assert_eq!(host.status("c2"), "Stopped Some(7)");
+}
+
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: NET-1, #3074"]
+fn net1_repair5_3074_real_next_start_reclaims_a_killed_supervisor() {
+    let host = Host::install();
+    host.create("c1");
+    host.create("c2");
+    let mut c1 = host.start("c1");
+    c1.assert_reachable();
+    // start の成功の報告は監視の記録より先に出る。記録の前に落とすと孤児と判定されない（SUP-8）。
+    wait_until("the supervisor to be recorded", || {
+        let record = std::fs::read_to_string(host.state.join("c1/state.json")).expect("record");
+        record.contains("\"supervisorPid\"").then_some(())
+    });
+    c1.child.kill().expect("kill the supervisor");
+    c1.child.wait().expect("reap the supervisor");
+    let stop = format!("stop-orphan-and-delete {} c1", host.state.display());
+    host.role("setup", &stop);
+    assert_eq!(host.inventory(), attached(&["c1"]), "nobody detached c1");
+
+    let c2 = host.start("c2");
+    c2.assert_reachable();
+    assert_eq!(host.inventory(), attached(&["c2"]), "c2 reclaimed c1");
+    c2.finish(false);
+    assert_eq!(host.inventory(), NOTHING);
+}

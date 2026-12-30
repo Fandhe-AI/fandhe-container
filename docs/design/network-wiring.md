@@ -448,10 +448,13 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
     | 期限切れ・切断・壊れた応答・照合の不一致・plugin が返した `TIMEOUT` など | 結果不明。1 回 detach し、やり直さずに失敗で返す |
     | `ALREADY_EXISTS` | detach の後に 1 回だけやり直す。2 回目も同じなら detach せずに返す |
     | `INTERNAL`（`DnsNotLoaded`・(dev, ino) の取得の失敗を含む） | detach の後に 1 回だけやり直す。2 回目も同じなら detach して返す |
-    | `INVALID_ARGUMENT`・`NOT_FOUND`・`FAILED_PRECONDITION`・`PERMISSION_DENIED`・`UNIMPLEMENTED` | この attach の分を何も残さない失敗（作る前の拒否か、巻き戻しの済んだもの。以前の残りが理由のことはある）。そのまま返す |
+    | `FAILED_PRECONDITION` | この attach の分は何も残さないが、前の接続の残り（請求書）が理由のことがある。detach を 1 回だけ頼み、成功したら 1 回だけやり直す。detach も `FAILED_PRECONDITION` で断られた（何も消していない）か `NOT_FOUND` なら、attach の失敗をそのまま返す。detach のほかの失敗（消す途中の `INTERNAL` など）は `MayRemainAttached`。2 回目も同じなら detach せずに返す |
+    | `INVALID_ARGUMENT`・`NOT_FOUND`・`PERMISSION_DENIED`・`UNIMPLEMENTED` | この attach の分を何も残さない失敗（作る前の拒否か、巻き戻しの済んだもの）。そのまま返す |
+    | 期限までの残りが足りない（`NotEnoughTime`。D15） | plugin を起動していない。1 回目の attach ならそのまま返し、やり直しなら 1 回目の失敗を返す。detach なら `MayRemainAttached` |
 
-  - 前提: 失敗の後の detach は、同じコンテナ ID の接続を誰のものか区別せずに外す。安全なのは、呼び出し側が起動権（`claim_start`）を握り、そのコンテナが動いていない間だけ。start への結線はこの順序を守る。
-  - 残り: detach の `NOT_FOUND` は、指定したネットワークに、そのコンテナの記録（確定・意図・請求書）が何も無いことを示す。attach の失敗の後の detach がほかの失敗を返せば、どれも `MayRemainAttached` で返る。detach の応答の意味は D11 の「請求書の回収」と「ホストの再起動の後の切り離し」の表のとおり。`MayRemainAttached` は attach の失敗の code だけを運ぶので、次の違いを知るには detach を頼み直す。
+  - 前提: 失敗の後の detach は、同じコンテナ ID の接続を誰のものか区別せずに外す。安全なのは、呼び出し側が起動権（`claim_start`）を握り、そのコンテナが動いていない間だけ。start への結線はこの順序を守り、client の呼び出しが戻るまで起動権を放さない。
+  - 請求書の残るコンテナ（決定）: attach が `FAILED_PRECONDITION` で断られた後にだけ、上の表のとおり片付ける。毎回 attach の前に detach はしない。**理由**: 片付けなければ同じコンテナの start は断られ続ける。一方、残りの無いふつうの start に、往復 1 回と、要らない切り離しを足さずに済む。自分のものと証明できない残りは detach が断るので消さず、attach の `FAILED_PRECONDITION` を返す。その先は手動回収（上の手順）になる。client は plugin の文言を運ばないので、利用者への案内の文は start への結線で足す（未実装。#3074）。
+  - 残り: detach の `NOT_FOUND` は、指定したネットワークに、そのコンテナの記録（確定・意図・請求書）が何も無いことを示す。attach の失敗の後の detach がほかの失敗を返せば、`MayRemainAttached` で返る（`FAILED_PRECONDITION` の後に detach も `FAILED_PRECONDITION` で断られたときだけは、attach の失敗をそのまま返す）。detach の応答の意味は D11 の「請求書の回収」と「ホストの再起動の後の切り離し」の表のとおり。`MayRemainAttached` は attach の失敗の code だけを運ぶので、次の違いを知るには detach を頼み直す。
     - `FAILED_PRECONDITION`: 自分のものと証明できていない残りがあり、それは消していない。多くは手動回収（上の手順）が要る。証明の前の期限切れなら、頼み直せば済むことがある
     - `INTERNAL` など: 消す途中か、確かめる途中の失敗。多くは頼み直すと続きから片付くか、済んでいれば `NOT_FOUND` になる。読めない記録・権限の不足・置き場の不一致は、原因を直すまで同じ失敗になる
   - delete_network（#3074）: 1 往復だけで、失敗の後のやり直しはしない。応答の名前を要求と照合し、結果を次のとおり区別して返す。
@@ -514,7 +517,7 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 | ---- | ---- | ---------- |
 | 設計文書 | `crate-naming.md`（確定一覧 #21・plugin 系 6・決定 8）、本書の位置づけ・D5・D13、`docs/architecture.md`（確定済み設計判断の表へ移動）、リポジトリ構造（`.claude/rules/repo-structure-crates.md` に予定として記載）、Conventional Commits の scope（`net` に含める） | 実施済み（#4694） |
 | 実装 | 新 crate の雛形、`reclaim_store` の移設、`NetsetupNetwork`・`LinuxNetsetup` の移設、試験の置き場所、RPC の受け口、配置手順 | 雛形・移設と試験の置き場所（#4673・#4681・#4682・#4685）は実施済み。RPC は create_network・delete_network を D11 の記録つき経路で実施済み（#4723。状態ルートは bin の引数 `--state-root=<絶対パス>`）。attach・detach の受け口も同じ経路で実施済み（#4724。netns の作成は attach の RPC の中で行う。D12。実際の netns・veth を作る試験は `#[ignore]` で、実機では未実行）。本番で bridge の定義を書く経路（rootful の `network create`）も実施済み（#5826）。ほかは未実装（#4696） |
-| 結線 | supervisor からの plugin の起動と attach / detach | 起動前の検証（system の探索先と許可済みハッシュ一覧の照合。PLUG-11）は `crates/supervisor/src/net_plugin_launch.rs` に実施済み（#4725）。RPC の client と attach の応答の照合は `crates/supervisor/src/net_plugin_rpc.rs` に実施済み（D12「RPC の client」）。start からの呼び出しと、終了時の detach・delete_network は未実装（#3074） |
+| 結線 | supervisor からの plugin の起動と attach / detach | 起動前の検証（system の探索先と許可済みハッシュ一覧の照合。PLUG-11）は `crates/supervisor/src/net_plugin_launch.rs` に実施済み（#4725）。RPC の client・attach の応答の照合・全体の期限（D15）は `crates/supervisor/src/net_plugin_rpc.rs` に実施済み（D12「RPC の client」）。start からの呼び出しと、終了時の detach・delete_network は未実装（#3074） |
 | 試験 | 新 crate の既定のテスト集合で、`create_network` / `attach` / `detach` / `delete_network` の順序と参照カウント（0→1・1→0）を具体値で照合する。実機前提（`CAP_NET_ADMIN`・init user namespace の netns）の試験は `#[ignore]` で分離し、`AGENTS.md`「実機前提テスト」に実行方法を書く | 実装の各 issue で行う |
 | spec 側 | NET-4 の「作成・削除」の計測区間の文言（D13-3 (a)） | spec 側の課題（オーナーが持ち込む。本リポからは編集しない） |
 
@@ -541,11 +544,21 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 | `network rm` の排他ロック待ち（#3550） | 5 秒（保持中の create が超えれば `TIMEOUT`、`network store lock timed out`。構造化エラーで fail-closed） |
 | `network rm` の排他ロック保持中の走査（#3550） | 10 秒（走査が 5 秒を超えると、並行する create の 2 回目の照合・`network create` が `TIMEOUT` になりうる。有界で再試行で解消） |
 | DNS の ack | 2 秒 |
-| plugin の RPC | 1 往復は既存の `OneShotTimeout`（既定・最大とも 10 秒）。plugin の終了と回収の待ちは別にかかる。attach は失敗後の detach とやり直しで最大 4 往復（約 70 秒）になり、応答を拒否したときは監査の記録の待ち（1 件につき最大 `RECORD_WAIT_LIMIT`。11.45 秒）も加わるので、start の `result_deadline`（56.9 秒）を超えうる。start への結線（#3074）で、全体の期限を渡すか上限を見直す |
+| plugin の RPC | 1 往復は既存の `OneShotTimeout`（既定・最大とも 10 秒）。plugin の終了と回収の待ちは別にかかる。attach と detach は呼び出し側の期限も受け、下の「plugin の RPC の全体の期限」のとおり切り詰める |
 | host / none の照合 | 既存の `MAX_PASSES` で有界（fd 方式〔D8。#3206〕では、子の ACK 待ちが 60 秒、C の受信が launch の単一期限の残り） |
 | supervisor の手順 3〜7 | 既存の `result_deadline` |
 
 launch の前に `launch_step_budget` が残っていることを確かめる（既存）。
+
+plugin の RPC の全体の期限（決定。#3074）: start の `result_deadline`（56.9 秒）は延ばさない。`NetPluginClient` の attach と detach に呼び出し側の期限を渡し、残りの足りない往復を始めない。
+
+- 渡す期限: start は、`result_deadline` から launch の分（`launch_step_budget` と、その前のスレッドの消滅の待ち 1 秒）と報告の書き込みの 1 秒を引いた時刻を渡す。監査の確かめ・cgroup の準備・attach で使えるのは、合わせておよそ 15 秒。start への結線は未実装（#3074）
+- 往復の期限: 残りから子の回収の 2 秒（`PLUGIN_REAP_TIMEOUT`）を引いた長さと 10 秒の短い方。1 秒に足りなければ plugin を起動しない。起動しても途中で止めるだけになり、残りが増えうるため
+- 取り分け: attach の往復（やり直しを含む）は、detach の 5 秒（往復 3 秒と回収 2 秒）をさらに引いて決める。1 回の attach を始めるには 8 秒、detach は 3 秒の残りが要る
+- 監査の待ち: 応答を拒否したときの記録の待ち（1 件につき最大 `RECORD_WAIT_LIMIT`。11.45 秒）は、短く切らない。中継は待ちの期限が切れると helper を止め、同じ start の後の監査も書けなくなるため（SEC-4）。使った時間は次の往復の残りから引かれる。取り分けにこの最悪値は足さない。足すと attach を始められる時間が残らず、ここまで待つのは状態ルートのストレージが止まっているときで、同じ場所へ書く detach も通らない
+- 期限の後に戻ることがある: 始めた往復の後の待ちは切らない。応答した plugin が終わらないときは終了待ち 5 秒・回収 2 秒・stderr の 2.5 秒で最大およそ 9.5 秒待ち、監査が詰まればその分も加わる。start の報告は、入口が自分の期限で行う（既存）。起動権は client の呼び出しが戻るまで放さない
+- 後始末の期限: attach が成功した後に start が失敗したときの detach には、上の期限を使い回さず、新しい有限の期限を渡す。上の期限は launch の失敗の時点で過ぎていて、使い回すと `NotEnoughTime` で切り離しが始まらないため。start の報告の後の後始末（`cleanup_after_report`）の枠で、予約を握ったまま行う。結線は未実装（#3074）
+- 間に合わずに残った接続: plugin の記録（確定・意図・請求書）に残る。同じネットワークへの次の start が、attach を断られた後の detach で片付ける（D12 の表）。片付くのは自分のものと証明できる残りだけで、証明できないものは手動回収になる。別のネットワークで start したときと、二度と start しないコンテナの残りは、孤児の回収（未実装。#3074）を待つ
 
 pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完了 5 秒・停止の各段）は [rootless-network.md](rootless-network.md) 12.9 で決めた。起動側の合計は上の `result_deadline` と `launch_step_budget` に収める。
 

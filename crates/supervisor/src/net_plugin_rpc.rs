@@ -8,16 +8,16 @@
 //!   コンテナ ID に使えず、状態の一覧に混ざらない（`RuntimeDir::from_env` の置き場は既定の状態ルートと重なり混ざる）
 //! - 長さ: `sun_path` に収まらない状態ルートは [`NetPluginClient::new`] が断る。Linux は 52 バイトまで（既定の
 //!   `/run/fandhe-container` は 21 バイトで、socket のパスは約 70 バイト）
-//! - 期限: 1 往復は `OneShotTimeout`（既定 10 秒）。別に plugin の終了・回収の待ちがかかる
+//! - 期限: 1 往復は `OneShotTimeout`（既定 10 秒）。別に plugin の終了・回収と監査の記録の待ちがかかる。attach と detach は
+//!   呼び出し側の期限も受け、残りが足りない往復を始めない（docs/design/network-wiring.md D15。接続の失敗の扱いは D12）
 //! - 監査（SEC-4）: 壊れた応答と、要求した対象と違う応答は、peer 認証の拒否と同じ中継へ 1 件ずつ記録する
-//! - 未実装（REPAIR-3・#3074）: 本番の呼び出し元はまだ無い。start と終了からの呼び出し・権限の受け渡し・全体の期限・孤児の回収
-//!
-//! 接続の失敗の扱いは docs/design/network-wiring.md D12。
+//! - 未実装（REPAIR-3・#3074）: 本番の呼び出し元はまだ無い。start と終了からの呼び出し・権限の受け渡し・孤児の回収
 
 use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::oci_runtime::NetnsJoinTarget;
@@ -33,8 +33,8 @@ use fandhe_container_core::traits::{
 use fandhe_container_net::network_store::netns_dir;
 use fandhe_container_plugin::{
     NetworkAttachBody, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkRequest,
-    NetworkResponse, NetworkRpcCidr, NetworkRpcName, OneShotTimeout, PluginErrorCode,
-    PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir, RuntimeId,
+    NetworkResponse, NetworkRpcCidr, NetworkRpcName, OneShotTimeout, PLUGIN_REAP_TIMEOUT,
+    PluginErrorCode, PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir, RuntimeId,
 };
 
 /// 状態ルート直下の socket の置き場。
@@ -42,6 +42,12 @@ const SOCKET_BASE: &str = "@plugin-net";
 /// パスの長さを先に確かめるための socket 名（Linux の pid の最大と 4 桁の連番）。連番がさらに伸びて超えたときは、
 /// plugin の起動側が bind の前に断る。
 const LONGEST_SOCKET_NAME: &str = "oneshot-4194304-9999.sock";
+/// これより短い期限になる往復は始めない。起動しても途中で止めるだけになり、残りが増えうるため。
+const MIN_EXCHANGE: Duration = Duration::from_secs(1);
+/// 往復を期限で切った後の、子の回収の分。
+const ROUND_SETTLE: Duration = PLUGIN_REAP_TIMEOUT;
+/// [`NetPluginClient::attach`] の期限のうち、失敗の後の切り離しに取り分ける長さ（往復 3 秒と回収 2 秒）。
+const DETACH_RESERVE: Duration = Duration::from_secs(5);
 
 /// [`NetPluginClient`] の失敗（閉じた列挙。ERR-1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +64,8 @@ pub enum NetPluginRpcError {
     InvalidRequest,
     /// plugin が要求を断った。code だけを運ぶ。
     Rejected(ErrorCode),
+    /// 呼び出し側の期限までの残りが足りない。plugin は起動していない。
+    NotEnoughTime,
     /// 往復の期限が切れた。plugin が要求を実行したかは分からない。
     TimedOut,
     /// 応答が壊れているか、要求したものと違う。
@@ -80,6 +88,7 @@ impl NetPluginRpcError {
             Self::LaunchFailed => "network plugin could not be launched",
             Self::InvalidRequest => "request cannot be encoded for the network plugin",
             Self::Rejected(_) => "network plugin rejected the request",
+            Self::NotEnoughTime => "not enough time left to call the network plugin",
             Self::TimedOut => "network plugin call timed out",
             Self::ProtocolViolation => "network plugin response violated the protocol",
             Self::Unavailable => "network plugin call failed",
@@ -97,7 +106,7 @@ impl NetPluginRpcError {
                 ErrorCode::InvalidArgument
             }
             Self::Rejected(code) | Self::MayRemainAttached(code) => code,
-            Self::TimedOut => ErrorCode::Timeout,
+            Self::NotEnoughTime | Self::TimedOut => ErrorCode::Timeout,
             Self::ProtocolViolation => ErrorCode::Internal,
             Self::Unavailable => ErrorCode::Unavailable,
         }
@@ -223,52 +232,50 @@ impl NetPluginClient {
         subnet: IpCidr,
     ) -> Result<(), NetPluginRpcError> {
         let request = create_request(name, subnet)?;
-        self.call_echoed("net_plugin_create_network", None, request)
+        self.call_echoed("net_plugin_create_network", None, request, None)
     }
 
-    /// netns の作成と接続を行い、応答が要求したコンテナのものかを照合して返す。
+    /// netns の作成と接続を行い、応答が要求したコンテナのものかを照合して返す。失敗の後の扱いは D12 の表。
     ///
     /// - 前提: 呼び出し側がコンテナ ID の起動権を持ち、コンテナは動いていない。失敗の後に同じ ID を切り離すため、
-    ///   前提が無いと動いているコンテナの接続を外す
-    /// - 結果が分からない失敗: 1 回切り離し、やり直さずに返す
-    /// - `ALREADY_EXISTS`・`INTERNAL`: 切り離してから 1 回だけやり直す
-    /// - 切り離しも失敗（途中で落ちた接続の残りを証明できないときを含む）: [`NetPluginRpcError::MayRemainAttached`]
+    ///   前提が無いと動いているコンテナの接続を外す。この呼び出しが戻るまで起動権を放さない
+    /// - `deadline`: 切り離しの分を先に引き、足りない往復は始めない。戻るのは期限より後になりうる（D15）
+    /// - この接続の分が残りうる失敗: [`NetPluginRpcError::MayRemainAttached`]
+    /// - `Rejected(FailedPrecondition)`: この接続の分は無い。前の接続の残りはあることも、片付いて次は通ることもある
     pub fn attach(
         &self,
         network: &NetworkName,
         container: &ContainerId,
         address: Option<IpCidr>,
+        deadline: Instant,
     ) -> Result<NetPluginAttachment, NetPluginRpcError> {
-        use NetPluginRpcError as E;
         let request = attach_body(network, container, address)?;
-        let mut retried = false;
-        loop {
-            let error = match self.attach_once(container, &request) {
-                Ok(attachment) => return Ok(attachment),
-                Err(error) => error,
-            };
-            let retry = match after_attach_failure(error, retried) {
-                AfterAttachFailure::Return => return Err(error),
-                AfterAttachFailure::Detach => false,
-                AfterAttachFailure::DetachAndRetry => true,
-            };
-            // `NOT_FOUND` はこのネットワークに確定・意図・請求書のどの記録も無いことを示す。残りを回収できなければほかの失敗になる。
-            match self.detach(network, container) {
-                Ok(()) | Err(E::Rejected(ErrorCode::NotFound)) if retry => retried = true,
-                Ok(()) | Err(E::Rejected(ErrorCode::NotFound)) => return Err(error),
-                Err(_) => return Err(E::MayRemainAttached(error.code())),
-            }
-        }
+        let until = deadline
+            .checked_sub(DETACH_RESERVE)
+            .ok_or(NetPluginRpcError::NotEnoughTime)?;
+        attach_rounds(
+            || self.attach_once(container, &request, until),
+            || self.detach(network, container, deadline),
+        )
     }
 
     /// 切り離して netns を消す。接続していなければ `Rejected(NotFound)`。[`Self::attach`] と別のプロセスからでも呼べる。
+    ///
+    /// `deadline` までの残りが足りなければ、plugin を起動せずに `NotEnoughTime` を返す（接続は残ったまま）。接続の成功の
+    /// 後に start が失敗したときは、接続に渡した期限を使い回さず、新しい期限を渡す（D15）。
     pub fn detach(
         &self,
         network: &NetworkName,
         container: &ContainerId,
+        deadline: Instant,
     ) -> Result<(), NetPluginRpcError> {
         let request = detach_request(network, container)?;
-        self.call_echoed("net_plugin_detach", Some(container), request)
+        self.call_echoed(
+            "net_plugin_detach",
+            Some(container),
+            request,
+            Some(deadline),
+        )
     }
 
     /// ネットワークのカーネル資源を消す。定義は残る。結果は plugin の code のまま返し、やり直さない。
@@ -281,18 +288,20 @@ impl NetPluginClient {
     ///   途中で止まった分は、その先頭の照合が片づけるか、手動回収になる（D11）
     pub fn delete_network(&self, name: &NetworkName) -> Result<(), NetPluginRpcError> {
         let request = delete_request(name)?;
-        self.call_echoed("net_plugin_delete_network", None, request)
+        self.call_echoed("net_plugin_delete_network", None, request, None)
     }
 
     fn attach_once(
         &self,
         container: &ContainerId,
         request: &NetworkAttachBody,
+        until: Instant,
     ) -> Result<NetPluginAttachment, NetPluginRpcError> {
         self.call(
             "net_plugin_attach",
             Some(container),
             NetworkRequest::Attach(request.clone()),
+            Some(until),
             |r| check_attached(request, r, &self.netns_root),
         )
     }
@@ -303,28 +312,36 @@ impl NetPluginClient {
         op: &'static str,
         subject: Option<&ContainerId>,
         request: NetworkRequest,
+        until: Option<Instant>,
     ) -> Result<(), NetPluginRpcError> {
-        self.call(op, subject, request.clone(), |r| {
+        self.call(op, subject, request.clone(), until, |r| {
             echoes(&request, &r).then_some(())
         })
     }
 
     /// plugin を起動して 1 往復する。戻るときには子を回収している（回収の失敗は `Unavailable`）。
     ///
-    /// `subject` は要求の対象。応答を拒否したときの監査の記録に載せる。記録の成否は結果を変えない。
+    /// - `subject`: 要求の対象。応答を拒否したときの監査の記録に載せる。記録の成否は結果を変えない
+    /// - `until`: 往復と回収を終える時刻。往復の期限をここまでに切り詰め、短すぎれば起動せずに `NotEnoughTime`
     fn call<T>(
         &self,
         op: &'static str,
         subject: Option<&ContainerId>,
         request: NetworkRequest,
+        until: Option<Instant>,
         accept: impl FnOnce(NetworkResponse) -> Option<T>,
     ) -> Result<T, NetPluginRpcError> {
+        let timeout = match until {
+            Some(until) => {
+                let left = until.saturating_duration_since(Instant::now());
+                exchange_timeout(left, self.timeout).ok_or(NetPluginRpcError::NotEnoughTime)?
+            }
+            None => self.timeout,
+        };
         let run = || {
             let recorder = || Arc::clone(&self.recorder);
             let mut audit = AuditPeerAuthObserver::new(self.audit.clone(), recorder());
-            let mode = PluginMode::OneShot {
-                timeout: self.timeout,
-            };
+            let mode = PluginMode::OneShot { timeout };
             // 都度起動では、ここでは spawn しない。
             let session = PluginSession::start(&self.spec, mode, &mut audit)
                 .map_err(|_| NetPluginRpcError::Unavailable)?;
@@ -347,12 +364,54 @@ impl NetPluginClient {
     }
 }
 
+/// 残り `left` で始める往復の期限（最大 `max`）。回収の分を引いて [`MIN_EXCHANGE`] に足りなければ `None`。
+fn exchange_timeout(left: Duration, max: OneShotTimeout) -> Option<OneShotTimeout> {
+    let left = left
+        .checked_sub(ROUND_SETTLE)
+        .filter(|l| *l >= MIN_EXCHANGE)?;
+    OneShotTimeout::new(left.min(max.as_duration())).ok()
+}
+
+/// 接続の往復 `attach` を、失敗の後の切り離し `detach` と 1 回までのやり直しを挟んで行う（D12 の表）。
+///
+/// - `attach`・`detach` の `NotEnoughTime`: その往復を始めていない。やり直しを始められなければ、元の失敗を返す
+/// - 切り離しの `NOT_FOUND`: そのネットワークに確定・意図・請求書のどの記録も無い。残りを回収できなければほかの失敗になる
+fn attach_rounds<T>(
+    mut attach: impl FnMut() -> Result<T, NetPluginRpcError>,
+    mut detach: impl FnMut() -> Result<(), NetPluginRpcError>,
+) -> Result<T, NetPluginRpcError> {
+    use {AfterAttachFailure as A, NetPluginRpcError as E};
+    let mut first = None;
+    loop {
+        let error = match attach() {
+            Ok(attachment) => return Ok(attachment),
+            Err(E::NotEnoughTime) => return Err(first.unwrap_or(E::NotEnoughTime)),
+            Err(error) => error,
+        };
+        let next = after_attach_failure(error, first.is_some());
+        if next == A::Return {
+            return Err(error);
+        }
+        match (detach(), next) {
+            (Ok(()), A::DetachAndRetry | A::ClearAndRetry)
+            | (Err(E::Rejected(ErrorCode::NotFound)), A::DetachAndRetry) => first = Some(error),
+            (Ok(()) | Err(E::Rejected(ErrorCode::NotFound)), _)
+            | (Err(E::Rejected(ErrorCode::FailedPrecondition)), A::ClearAndRetry) => {
+                return Err(error);
+            }
+            (Err(_), _) => return Err(E::MayRemainAttached(error.code())),
+        }
+    }
+}
+
 /// 接続の失敗の後にすること。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AfterAttachFailure {
     Return,
     Detach,
     DetachAndRetry,
+    /// 前の接続の残り（請求書）を切り離しで片付け、片付いたときだけやり直す。`FAILED_PRECONDITION` で断られたら接続の失敗をそのまま返す。
+    ClearAndRetry,
 }
 
 /// 接続の失敗を、残りうるものから分類する（docs/design/network-wiring.md D12 の表）。`retried` はやり直した後か。
@@ -362,6 +421,7 @@ fn after_attach_failure(error: NetPluginRpcError, retried: bool) -> AfterAttachF
         // 切り離しで外せない衝突（別のネットワークへの接続・DNS 名）。もう一度切り離しても変わらない。
         E::Rejected(C::AlreadyExists) if retried => A::Return,
         E::Rejected(C::AlreadyExists | C::Internal) if !retried => A::DetachAndRetry,
+        E::Rejected(C::FailedPrecondition) if !retried => A::ClearAndRetry,
         // この接続の分を何も残さない失敗のコード（作る前の拒否か、巻き戻しの済んだもの）。
         E::Rejected(
             C::InvalidArgument
@@ -682,8 +742,8 @@ mod tests {
         assert_eq!(accepted, [false, true, false, false, false]);
     }
 
-    /// NET-1・REPAIR-5: 接続の失敗の分類。やり直すのは `ALREADY_EXISTS`・`INTERNAL` の 1 回だけで、結果が分からない
-    /// 失敗は切り離すだけ、何も残さない拒否はそのまま返す。
+    /// NET-1・REPAIR-5: 接続の失敗の分類。やり直すのは `ALREADY_EXISTS`・`INTERNAL`・`FAILED_PRECONDITION` の 1 回だけで、
+    /// 結果が分からない失敗は切り離すだけ、何も残さない拒否はそのまま返す。
     #[test]
     fn repair5_3074_attach_failures_are_classified() {
         use {AfterAttachFailure as A, ErrorCode as C, NetPluginRpcError as E};
@@ -692,7 +752,11 @@ mod tests {
             (E::Rejected(C::Internal), A::DetachAndRetry, A::Detach),
             (E::Rejected(C::InvalidArgument), A::Return, A::Return),
             (E::Rejected(C::NotFound), A::Return, A::Return),
-            (E::Rejected(C::FailedPrecondition), A::Return, A::Return),
+            (
+                E::Rejected(C::FailedPrecondition),
+                A::ClearAndRetry,
+                A::Return,
+            ),
             (E::Rejected(C::PermissionDenied), A::Return, A::Return),
             (E::Rejected(C::Unimplemented), A::Return, A::Return),
             (E::Rejected(C::Timeout), A::Detach, A::Detach),
@@ -704,6 +768,80 @@ mod tests {
         ] {
             assert_eq!(after_attach_failure(error, false), first, "{error:?}");
             assert_eq!(after_attach_failure(error, true), second, "{error:?}");
+        }
+    }
+
+    /// REPAIR-5: 往復の期限は、残りから回収の 2 秒を引いた長さで、上限を超えない。1 秒に足りなければ始めない。
+    #[test]
+    fn repair5_3074_exchange_timeout_fits_the_time_left() {
+        let ms = Duration::from_millis;
+        let max = OneShotTimeout::default();
+        for (left, want) in [
+            (0, None),
+            (2_999, None),
+            (3_000, Some(1_000)),
+            (5_000, Some(3_000)),
+            (11_999, Some(9_999)),
+            (60_000, Some(10_000)),
+        ] {
+            let got = exchange_timeout(ms(left), max).map(|t| t.as_duration());
+            assert_eq!(got, want.map(ms), "{left}");
+        }
+        let short = OneShotTimeout::new(ms(300)).expect("timeout");
+        assert_eq!(exchange_timeout(ms(3_000), short), Some(short));
+        assert_eq!(exchange_timeout(ms(2_999), short), None);
+    }
+
+    /// NET-1・REPAIR-5: 残りが足りないときは、接続もやり直しも切り離しも始めない。やり直せなければ元の失敗を、切り離せなければ
+    /// 接続が残りうることを返す。
+    #[test]
+    fn repair5_3074_rounds_are_not_started_without_time() {
+        use {ErrorCode as C, NetPluginRpcError as E};
+        let short = Err(E::NotEnoughTime);
+        let rejected = |code| Err(E::Rejected(code));
+        type Rounds = Vec<Result<(), E>>;
+        let cases: [(Rounds, Rounds, Result<(), E>); 7] = [
+            (vec![short], vec![], short),
+            (
+                vec![rejected(C::AlreadyExists), short],
+                vec![Ok(())],
+                rejected(C::AlreadyExists),
+            ),
+            (
+                vec![rejected(C::FailedPrecondition), short],
+                vec![Ok(())],
+                rejected(C::FailedPrecondition),
+            ),
+            (
+                vec![rejected(C::AlreadyExists)],
+                vec![short],
+                Err(E::MayRemainAttached(C::AlreadyExists)),
+            ),
+            (
+                vec![rejected(C::FailedPrecondition)],
+                vec![short],
+                Err(E::MayRemainAttached(C::FailedPrecondition)),
+            ),
+            (
+                vec![Err(E::TimedOut)],
+                vec![short],
+                Err(E::MayRemainAttached(C::Timeout)),
+            ),
+            (
+                vec![rejected(C::Internal), rejected(C::Internal)],
+                vec![Ok(()), short],
+                Err(E::MayRemainAttached(C::Internal)),
+            ),
+        ];
+        for (attach, detach, want) in cases {
+            let what = format!("{attach:?} {detach:?}");
+            let (mut attach, mut detach) = (attach.into_iter(), detach.into_iter());
+            let got = attach_rounds(
+                || attach.next().expect("unexpected attach"),
+                || detach.next().expect("unexpected detach"),
+            );
+            assert_eq!(got, want, "{what}");
+            assert_eq!((attach.len(), detach.len()), (0, 0), "{what}");
         }
     }
 

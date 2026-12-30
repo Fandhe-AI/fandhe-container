@@ -23,7 +23,7 @@ mod imp {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
     use fandhe_container_core::observability::{OpName, OpRecorder};
@@ -42,6 +42,8 @@ mod imp {
 
     const FILE: &str = "fandhe-container-plugin-net";
     const IO_WITHIN: Duration = Duration::from_secs(5);
+    /// 往復の期限を切り詰めない長さの、呼び出し側の期限。
+    const WITHIN: Duration = Duration::from_secs(300);
     /// 偽の plugin が応答に載せる、監査ログへ写してはならない値。
     const FOREIGN: &str = "intruder";
 
@@ -113,7 +115,9 @@ mod imp {
         let lines = || fs::read_to_string(root.join("@audit.log")).unwrap_or_default();
         let attach = |word: &str| {
             fs::write(run.0.join("word"), word).expect("word");
-            client.attach(&net, &app, None).map(drop)
+            client
+                .attach(&net, &app, None, Instant::now() + WITHIN)
+                .map(drop)
         };
 
         // plugin の拒否は応答の拒否ではないので、記録しない。

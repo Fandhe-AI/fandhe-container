@@ -26,7 +26,7 @@
 //!   （fdinfo の `mnt_id`）で `/proc/self/mountinfo` の行を引いて行い（隠れたマウントを取り違えない）、判定できなければ拒否する。
 //! - 解除: pin のマウント判定も pin を開いた fd の mount ID で mountinfo の行を引き（パス照合はしない）、引けなければ
 //!   umount・unlink の前に拒否する。`unpin` が失敗したら `ContainerNetns` を呼び出し側へ返す（再試行可能）。
-//!   `unpin_path` は本プロセスが作成して未解除の pin（所有記録 `PINS` と照合できるもの）だけを対象にし、記録の無い
+//!   `unpin_path` は本プロセスが作成して未解除の pin（`PINS` と `.owned/<endpoint>` を照合できるもの。`find_record`）だけを対象にし、記録の無い
 //!   ファイル・マウントは形が同じでも削除・アンマウントしない（fail-closed）。
 //! - 再起動後の残置 pin: 置き場の `.owned/<endpoint>` の永続の所有記録（`owner_record`）と、attach の取り残しの請求書に控えた
 //!   識別子（`unpin_path_expecting`）の両方に一致し、カーネルの実状態（nsfs の inode は umount の前、pin ファイルの inode と
@@ -628,6 +628,8 @@ pub(crate) fn create_pinned(
             let dir = worker_dir;
             let inflight = inflight;
             let result = unshare_and_pin(&target).map(|(fd, ns_id, sock)| {
+                #[cfg(feature = "attach-fault-test-support")]
+                write_ns_to_stale_record(ns_id);
                 set_pin_ns(fid, ns_id);
                 (fd, sock)
             });
@@ -767,7 +769,9 @@ pub(crate) fn unpin(ns: ContainerNetns) -> Result<(), UnpinFailure<ContainerNetn
 /// - 絶対パスで、親ディレクトリが置き場の検証（symlink でない・group / other 書き込み不可・実効 UID 所有）に通る。
 ///   親は開いた fd で固定し、以降は `/proc/self/fd/<dirfd>/<名前>` 経由で操作する（検査後に差し替えられない）
 /// - 本プロセスの `create_pinned` が作って未解除の pin で、作成時に控えた「pin ファイルの (dev, ino)」（未マウント時）または
-///   「固定した netns の (dev, ino)」（nsfs マウント中）に、操作の直前に stat し直した現在の実体が一致する。記録が無い pin
+///   「固定した netns の (dev, ino)」（nsfs マウント中）に、操作の直前に stat し直した現在の実体が一致する。その作成は、
+///   置き場の所有記録 `.owned/<名前>` の `file`・`serial` とも一致する（番号は使い回されうる。所有記録を読めないときに外せるのは
+///   未マウントの pin ファイルだけ。`find_record`）。記録が無い pin
 ///   （作成プロセスの終了後・再起動後の残置）は、マウントの有無に関わらず umount・削除の前に `FailedPrecondition` で拒否する
 ///   （形だけでは本モジュールが作った pin と証明できず、任意の空ファイルの削除や同一 UID の別プロセスの netns の破棄に
 ///   つながるため）。プロセスをまたぐ清掃は `unpin_path_expecting`（請求書の識別子と置き場の `.owned/<名前>` の
@@ -947,25 +951,7 @@ fn unpin_in_dir(
         file_mount_id(&pin_file).map_err(|e| io_error("read fdinfo of netns pin", &e))?;
     let dir_mnt_id =
         file_mount_id(&dir.file).map_err(|e| io_error("read fdinfo of netns directory", &e))?;
-    // 本プロセスの記録（所有の証明）を引く。nsfs マウントの解除は記録がある場合に限る（下記）。
-    let mut record = lookup_pin(current);
-    // メモリに記録が無く、請求書の識別子が与えられた場合（作成プロセスの終了後・再起動後の pin）は、
-    // 永続の所有記録（`.owned/<name>`）を読んで同じ形の記録として扱う。記録が欠けている・壊れている・
-    // 属性違反は照合不能として、何も外さずに拒否する（fail-closed）。請求書との照合は直後の判定が行い、
-    // 記録と実体の照合（nsfs の inode は umount の前、pin ファイルの inode と形は unlink の前）は
-    // 以降の既存の判定が行う。
-    if record.is_none()
-        && expected.is_some()
-        && let Some(n) = name.to_str()
-    {
-        let ledger = OwnedDir::open(dir, false)?.read(n)?;
-        record = Some(PinRecord {
-            file: ledger.file,
-            ns: ledger.ns,
-            serial: ledger.serial,
-            dir: dir.id,
-        });
-    }
+    let record = find_record(dir, name, current, expected.is_some())?;
     // 請求書に控えた識別子があれば、現在の pin が同じ作成のものでなければ何も解除しない（別世代の pin を守る）。
     if let Some(want) = expected {
         let same = record.is_some_and(|r| {
@@ -1020,8 +1006,7 @@ fn unpin_in_dir(
         PinMount::Nsfs => {
             // 所有を証明できない nsfs マウントは umount 前に拒否する（fail-closed）。umount すると
             // 後続の検査で拒否しても名前空間は既に切り離されており、同一 UID の別プロセスの pin を
-            // 破棄しうる。作成プロセス終了後の清掃は、永続の所有記録（`record` へ読み込み済み）との
-            // 照合を通ったものだけで、ここでも umount の前に nsfs の inode を照合する。
+            // 破棄しうる。`record` は所有記録と照合済みで、ここでは nsfs の inode を照合する。
             let Some(r) = record else {
                 return Err(not_our_pin());
             };
@@ -1100,6 +1085,42 @@ fn unpin_in_dir(
     Ok(())
 }
 
+/// `name` の pin を作った記録を返す（NET-1・SEC-1・#6065）。証明できる記録が無ければ `None` か `Err`。何も変えない。
+///
+/// - 番号（`current`）だけでは決めない。消えた pin の記録がメモリに残り、同じ番号を別のプロセスの pin が引きうる。
+///   名前に結びつく所有記録 `.owned/<name>` を読み、`file` と `serial` が同じ作成のメモリの記録を使う
+/// - メモリに無い作成（別のプロセス・再起動前）は、`claimed`（呼び出し元が請求書の識別子と照合する）のときだけ所有記録から返す
+/// - 所有記録が読めなければ、返すのは未マウントの pin ファイル自身の記録だけ（最初の所有記録を書く前に失敗した残り）。
+///   マウント中の pin は、作った本人のものでも番号だけでは証明できないので断る（手動回収）
+fn find_record(
+    dir: &PinDir,
+    name: &std::ffi::OsStr,
+    current: FileId,
+    claimed: bool,
+) -> Result<Option<PinRecord>, NetError> {
+    let ledger = name
+        .to_str()
+        .ok_or_else(not_our_pin)
+        .and_then(|n| OwnedDir::open(dir, false)?.read(n));
+    match ledger {
+        Ok(l) => Ok(lookup_pin(l.file)
+            .filter(|r| r.file == l.file && r.serial == l.serial)
+            .or_else(|| {
+                claimed.then_some(PinRecord {
+                    file: l.file,
+                    ns: l.ns,
+                    serial: l.serial,
+                    dir: dir.id,
+                })
+            })),
+        Err(e) => match lookup_pin(current) {
+            Some(r) if r.file == current => Ok(Some(r)),
+            None if !claimed => Ok(None),
+            _ => Err(e),
+        },
+    }
+}
+
 fn not_our_pin() -> NetError {
     NetError::new(
         NetErrorCode::FailedPrecondition,
@@ -1162,9 +1183,60 @@ fn register_pin(file: FileId, dir: FileId) {
     });
 }
 
+/// `file` の記録に、固定した netns の識別子 `ns` を書き、同じ `ns` を持つほかの記録からは外す（NET-1・SEC-1・#6061）。
+///
+/// - 前提: `ns` は `file` のために新しく作った netns で、呼び出し元がその fd を握っている。カーネルは生きている
+///   netns の番号を使い回さないので、ほかの記録の `ns` は消えた netns を指す
+/// - 前提: `file` は先に [`register_pin`] で記録してある（記録が無いと、ほかの記録から外すだけになる）
+/// - 外すのは `ns` だけ。umount 済みで pin ファイルが残った記録は、`file` で引いて解除をやり直せる
 fn set_pin_ns(file: FileId, ns: FileId) {
     let mut v = PINS.lock().unwrap_or_else(PoisonError::into_inner);
+    for r in v.iter_mut().filter(|r| r.ns == Some(ns)) {
+        r.ns = None;
+    }
     if let Some(r) = v.iter_mut().find(|r| r.file == file) {
+        r.ns = Some(ns);
+    }
+}
+
+/// 試験専用: 次に作る netns の番号を書き込む、古い pin の記録（[`reuse_next_netns_id_for_test`] が置き、1 回で空になる）。
+#[cfg(feature = "attach-fault-test-support")]
+static STALE_RECORD: Mutex<Option<FileId>> = Mutex::new(None);
+
+/// 試験専用: 次に作る pin の netns が、古い pin `old` と同じ番号を引いた状態を作る（NET-1・SEC-1・#6061）。
+///
+/// - 前提: `old` は本プロセスが作り、umount 済みで pin ファイルが残っている
+/// - 呼び出し元: 結合試験 `netns_pin_reuse_privileged` だけ。書くのは `old` の記録で、照合と解除には手を入れない
+/// - エラー: `old` の記録が無ければ `FailedPrecondition`
+#[cfg(feature = "attach-fault-test-support")]
+pub fn reuse_next_netns_id_for_test(old: &Path) -> Result<(), NetError> {
+    let m = fs::symlink_metadata(old).map_err(|e| io_error("stat netns pin", &e))?;
+    let id = file_id(&m);
+    if lookup_pin(id).is_none_or(|r| r.file != id) {
+        return Err(not_our_pin());
+    }
+    *STALE_RECORD.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
+    Ok(())
+}
+
+/// 試験専用: 既にある pin `other`（別のプロセスが作ったもの）の netns が、古い pin `old` と同じ番号を引いた状態を作る
+/// （NET-1・SEC-1・#6065）。前提・エラー・書く範囲は [`reuse_next_netns_id_for_test`] と同じ。
+#[cfg(feature = "attach-fault-test-support")]
+pub fn reuse_netns_id_of_for_test(old: &Path, other: &Path) -> Result<(), NetError> {
+    let m = fs::symlink_metadata(other).map_err(|e| io_error("stat netns pin", &e))?;
+    reuse_next_netns_id_for_test(old)?;
+    write_ns_to_stale_record(file_id(&m));
+    Ok(())
+}
+
+#[cfg(feature = "attach-fault-test-support")]
+fn write_ns_to_stale_record(ns: FileId) {
+    let old = STALE_RECORD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let mut v = PINS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(r) = v.iter_mut().find(|r| Some(r.file) == old) {
         r.ns = Some(ns);
     }
 }
@@ -1571,6 +1643,77 @@ pub(crate) mod tests {
             ino: fid.1,
             serial,
         }
+    }
+
+    /// NET-1・SEC-1・REPAIR-4・#6061: 消えた netns の識別子が新しい netns に使い回されても、新しい pin の記録が
+    /// 返る。古い記録は pin ファイルの識別子では引け（umount 済みの残りの解除のやり直し）、別の netns の記録は変わらない。
+    #[test]
+    fn net1_6061_reused_netns_id_resolves_to_the_new_pin() {
+        // 実在しない dev を使い、並行する他の試験の記録と重ならないようにする。
+        let id = |ino: u64| (u64::MAX - 6061, ino);
+        let (old, new, other, dir) = (id(1), id(2), id(3), id(4));
+        let (reused_ns, other_ns) = (id(5), id(6));
+        for (file, ns) in [(old, reused_ns), (other, other_ns), (new, reused_ns)] {
+            register_pin(file, dir);
+            set_pin_ns(file, ns);
+        }
+        let got = |key| lookup_pin(key).map(|r| (r.file, r.ns));
+        assert_eq!(got(reused_ns), Some((new, Some(reused_ns))));
+        assert_eq!(got(new), Some((new, Some(reused_ns))));
+        assert_eq!(got(old), Some((old, None)));
+        assert_eq!(got(other_ns), Some((other, Some(other_ns))));
+        for file in [old, new, other] {
+            forget_pin(file);
+        }
+    }
+
+    /// NET-1・SEC-1・REPAIR-4・#6065: 別のプロセスの pin が、このプロセスに残る古い記録と同じ番号を引いても、
+    /// 識別子なしの解除は何も変えずに断り、古い請求書でも断り、正しい請求書と正しいトークンでは外せる。
+    /// 非 root で作れる、pin ファイルの番号の側で確かめる。netns の番号の側は結合試験 `netns_pin_reuse_privileged`。
+    #[test]
+    fn net1_6065_stale_record_does_not_stand_in_for_a_foreign_pin() {
+        let base = scratch_dir("stale-foreign");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let (pin, ledger) = (base.join("web-1"), ledger_path(&base, "web-1"));
+        let dir = open_recorded_pin_dir(&base, pin_dir_id_of(&base)).unwrap();
+        let id = EndpointId::new("web-1").unwrap();
+        // 別のプロセスの pin を作り、同じ番号を持つ別の作成の記録だけをメモリに残す。古い記録の識別子を返す。
+        let foreign_pin = || {
+            let want = make_pin_with_token(&base, "web-1", Some(TOKEN));
+            let file = (want.dev, want.ino);
+            register_pin(file, dir.id);
+            let serial = lookup_pin(file).unwrap().serial;
+            assert_ne!(serial, want.serial);
+            (want, PinIdentity { serial, ..want })
+        };
+
+        let (want, stale) = foreign_pin();
+        let before = fs::read(&ledger).unwrap();
+        for (r, message) in [
+            (
+                unpin_path(&pin),
+                "path is not a netns pin created by this process",
+            ),
+            (
+                unpin_path_expecting(&pin, stale),
+                "netns pin is not the one this claim was issued for",
+            ),
+        ] {
+            let e = r.unwrap_err();
+            assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
+            assert_eq!(e.message(), message);
+            assert!(pin.exists());
+            assert_eq!(fs::read(&ledger).unwrap(), before);
+        }
+        unpin_path_expecting(&pin, want).unwrap();
+        assert!(!pin.exists() && !ledger.exists());
+
+        foreign_pin();
+        prove_owned_in(&dir, &id, TOKEN).unwrap();
+        assert!(pin.exists());
+        unpin_owned_in(&dir, &id, TOKEN).unwrap();
+        assert!(!pin.exists() && !ledger.exists());
+        cleanup_scratch(&base);
     }
 
     /// 再起動の模擬: その pin のメモリの記録だけを外す（`PINS` 全体は並行する他の試験のため消さない）。

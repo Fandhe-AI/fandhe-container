@@ -2,7 +2,7 @@
 //! （NET-1・SEC-1・REPAIR-4・REPAIR-5・#5834）。
 //!
 //! 公開 API だけで、実物のストア・netlink ソケット・pin の置き場に対して回収・拒否・再実行を照合する。root 不要で
-//! 既定の集合で動く: veth は「既に無い」状態、pin は netns を mount する前の実物のファイルで表し、ホストの link と
+//! 既定の集合で動く（実物の veth を使う 1 件だけは非特権 user namespace が要り `#[ignore]` で分ける）: veth は「既に無い」状態、pin は netns を mount する前の実物のファイルで表し、ホストの link と
 //! nft は読むだけ。実物の veth と mount 済みの pin は `network_recorded_lifecycle_privileged` が見る。
 //! pin を消せない失敗は置き場の権限で起こすため、その 1 件は root では前提を満たさず失敗する。Linux のみ。
 
@@ -14,6 +14,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,7 +26,7 @@ use fandhe_container_net::netns::ContainerNetns;
 use fandhe_container_net::network::recorded::{RecordedError, reclaim_attach_recorded};
 use fandhe_container_net::network::{
     DeleteResource, DeleteStep, EndpointId, FailedAttachClaim, NetworkDeleteError,
-    NetworkDeleteReport, NetworkName, NetworkResourceNames,
+    NetworkDeleteReport, NetworkName, NetworkResourceNames, VethNames,
 };
 use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore, RealizedRecord};
 use fandhe_container_net::nftables_batch::NetlinkNetfilterSocket;
@@ -491,4 +492,75 @@ fn net1_5834_public_reclaim_converges_after_the_claim_could_not_be_removed() {
         fx.outcomes(),
         [NetOpOutcome::Failure, NetOpOutcome::Success]
     );
+}
+
+/// 子役へ、親の network namespace（子が隔離されたことの確認用）を渡す。
+const PARENT_NS: &str = "FANDHE_NET_RECLAIM_RENAMED_PARENT_NS";
+const RENAMED_OK: &str = "net1_6063: ok refused=2 reclaimed=1 bystanders=kept";
+
+fn ip(args: &[&str]) -> String {
+    let out = Command::new("ip").args(args).output().unwrap();
+    assert!(out.status.success(), "ip {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// NET-1・SEC-1・REPAIR-4・#6063: 名前を変えられた自分の veth を「無い」と取り違えず、証明できれば消し、
+/// できなければ請求書ごと残す。ほかの接続の別名を持つ link と別名の無い link には触れない。
+#[test]
+#[ignore = "needs an unprivileged user namespace and ip; NET-1・SEC-1・#6063. See AGENTS.md real-machine tests"]
+fn net1_6063_public_reclaim_finds_a_renamed_veth() {
+    let own_ns = fs::read_link("/proc/self/ns/net").unwrap();
+    let Some(parent) = std::env::var_os(PARENT_NS) else {
+        let out = Command::new("timeout")
+            .args(["-k", "5", "60", "unshare", "-rn", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--no-capture"])
+            .arg("net1_6063_public_reclaim_finds_a_renamed_veth")
+            .env(PARENT_NS, own_ns)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "child failed: {out:?}");
+        assert!(stdout.contains(RENAMED_OK), "{stdout}");
+        println!("{RENAMED_OK}");
+        return;
+    };
+    assert_ne!(own_ns.as_os_str(), parent, "run via the parent role");
+
+    let token = connection_token();
+    let other = token.replace("/g/0", "/g/1");
+    let veth = VethNames::derive(&EndpointId::new(ENDPOINT).unwrap()).unwrap();
+    for (name, peer) in [(veth.host().as_str(), "peer0"), ("other0", "plain0")] {
+        ip(&["link", "add", name, "type", "veth", "peer", "name", peer]);
+    }
+    ip(&["link", "set", "other0", "alias", &other]);
+    let bystanders = || ["other0", "plain0"].map(|name| ip(&["-o", "link", "show", name]));
+    let before = bystanders();
+    assert!(before[0].contains(&other) && !before[1].contains("alias"));
+    ip(&["link", "set", veth.host().as_str(), "alias", &token]);
+    ip(&["link", "set", veth.host().as_str(), "name", "moved0"]);
+
+    let fx = Fixture::new("renamed");
+    let ino = fx.put_pin(Some(&token));
+    fx.save_claim(ino);
+    let refused = |reason: &str| {
+        let links = ip(&["-o", "link", "show"]);
+        assert_refused(&fx, reason, reason);
+        assert_eq!(ip(&["-o", "link", "show"]), links, "{reason}");
+    };
+    ip(&["link", "set", "peer0", "alias", &token]);
+    refused("host veth ownership token is on several links");
+    ip(&["link", "set", "peer0", "alias", ""]);
+    ip(&["link", "add", "foreign0", "type", "bridge"]);
+    ip(&["link", "set", "moved0", "master", "foreign0"]);
+    refused("host veth is attached elsewhere");
+    ip(&["link", "set", "moved0", "nomaster"]);
+
+    fx.assert_reclaims("renamed");
+    assert!(!ip(&["-o", "link", "show"]).contains("moved0"));
+    // 自分の veth がもう無く、ほかの link だけがあるとき。
+    fx.save_claim(ino);
+    fx.assert_reclaims("bystanders only");
+    assert_eq!(bystanders(), before);
+    println!("{RENAMED_OK}");
 }

@@ -15,6 +15,7 @@ mod rootfs;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -44,6 +45,8 @@ const USER: u32 = 65534;
 /// ランチャーに付ける capability（`scripts/install-privileged-launcher.sh` と同じ 8 件）。
 const LAUNCHER_CAPS: &str = "cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_setgid+ep";
 const WITHIN: Duration = Duration::from_secs(60);
+/// cgroup の全プロセスを SIGKILL してから止まるまでの上限。
+const STOP_WITHIN: Duration = Duration::from_secs(10);
 const PORT: u16 = 8080;
 const EXIT_CODE: i32 = 7;
 
@@ -56,6 +59,15 @@ fn wait_until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
         }
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `path` を調べた結果。無ければ `None`。ほかの失敗は「無い」と読まずに試験を落とす。
+fn if_present<T>(path: &Path, result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Ok(v) => Some(v),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("{}: {e}", path.display()),
     }
 }
 
@@ -134,7 +146,8 @@ fn container() {
     std::fs::write("/ready.tmp", addr).expect("write");
     std::fs::rename("/ready.tmp", "/ready").expect("rename");
     wait_until("the stop file", || {
-        Path::new("/stop").exists().then_some(())
+        let stop = Path::new("/stop");
+        if_present(stop, std::fs::metadata(stop)).map(drop)
     });
     std::process::exit(EXIT_CODE);
 }
@@ -241,13 +254,17 @@ impl Host {
             std::process::id()
         ));
         std::fs::create_dir(&cgroup).expect("cgroup");
-        std::fs::write(cgroup.join("cgroup.subtree_control"), "+cpu +memory +pids")
-            .expect("delegate controllers");
+        // ここから先で失敗しても `Drop` が cgroup を消す。
         let host = Self {
             work,
             state,
             cgroup,
         };
+        std::fs::write(
+            host.cgroup.join("cgroup.subtree_control"),
+            "+cpu +memory +pids",
+        )
+        .expect("delegate controllers");
         precondition(
             host.inventory().is_empty(),
             "run each test in its own network and mount namespaces",
@@ -259,7 +276,7 @@ impl Host {
     /// `argv` を、利用者 [`USER`] として、委譲した自分の cgroup `name` の中で起動するコマンド。
     fn as_user(&self, name: &str) -> Command {
         let dir = self.cgroup.join(name);
-        if !dir.exists() {
+        if if_present(&dir, std::fs::metadata(&dir)).is_none() {
             std::fs::create_dir(&dir).expect("cgroup");
             for f in ["", "cgroup.procs", "cgroup.subtree_control"] {
                 chown(dir.join(f), Some(USER), Some(USER)).expect("chown cgroup");
@@ -332,8 +349,9 @@ impl Host {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut line = Vec::new();
-            let _ = BufReader::new(stdout.take(4096)).read_until(b'\n', &mut line);
-            let _ = tx.send(line);
+            let read = BufReader::new(stdout.take(4096)).read_until(b'\n', &mut line);
+            // 送れないのは、受け手が期限切れで先に失敗したときだけ。
+            let _ = tx.send(read.map(|_| line));
         });
         let running = Running {
             id: id.to_owned(),
@@ -341,7 +359,10 @@ impl Host {
             log,
             rootfs: self.work.join(id).join("rootfs"),
         };
-        let line = rx.recv_timeout(WITHIN).expect("start report");
+        let line = rx
+            .recv_timeout(WITHIN)
+            .unwrap_or_else(|e| panic!("{id}: no start report: {e}\n{}", running.stderr()))
+            .expect("read the start report");
         match StartReport::decode(&line) {
             Ok(StartReport::Started { .. }) => {}
             other => panic!("{id}: {other:?}\n{}", running.stderr()),
@@ -366,15 +387,19 @@ impl Host {
     }
 
     /// カーネル資源・pin・記録・印。消えるべきものが残っていれば名前で分かる。
+    ///
+    /// 調べられなかったものを「残っていない」と読まない（無いときだけ飛ばし、ほかの失敗は試験を落とす）。
     fn inventory(&self) -> Vec<String> {
         let mut found = Vec::new();
         let dev = std::fs::read_to_string("/proc/self/net/dev").expect("net/dev");
-        for name in dev.lines().filter_map(|l| l.split_once(':')) {
-            for (prefix, kind) in [("fcbr", "bridge"), ("fcvh", "veth")] {
-                if name.0.trim().starts_with(prefix) {
-                    found.push(kind.to_owned());
-                }
-            }
+        let links: Vec<&str> = dev
+            .lines()
+            .filter_map(|l| Some(l.split_once(':')?.0.trim()))
+            .collect();
+        assert!(links.contains(&"lo"), "no loopback in net/dev: {dev}");
+        for (prefix, kind) in [("fcbr", "bridge"), ("fcvh", "veth")] {
+            let left = links.iter().filter(|name| name.starts_with(prefix));
+            found.extend(left.map(|_| kind.to_owned()));
         }
         for table in run("nft", &["list", "tables"]).lines() {
             found.push(
@@ -386,59 +411,131 @@ impl Host {
             );
         }
         let mounts = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+        assert!(
+            mounts.contains(" /usr/libexec "),
+            "the installation is not in mountinfo: {mounts}"
+        );
         for line in mounts.lines().filter(|l| l.contains(" - nsfs ")) {
             let at = line.split(' ').nth(4).expect("mount point");
             found.push(format!("pin {}", at.rsplit('/').next().expect("name")));
         }
+        std::fs::metadata(&self.state).expect("state root");
         let network = self.state.join("@networks/web");
         for (dir, kind) in [
             (self.state.join("@plugin-net/attached"), "mark"),
             (self.state.join("@netns"), "netns"),
+            (self.state.join("@netns/.owned"), "owned"),
             (network.join("members"), "member"),
             (network.join("members-intent"), "intent"),
             (network.join("pending-reclaim"), "claim"),
         ] {
-            for entry in std::fs::read_dir(dir).into_iter().flatten() {
+            for entry in if_present(&dir, std::fs::read_dir(&dir))
+                .into_iter()
+                .flatten()
+            {
                 let name = entry.expect("entry").file_name();
-                // 所有の記録の置き場。空のまま残る。
-                if name == ".owned" {
+                // 所有の記録の置き場。中身は上の `owned` で数える。
+                if kind == "netns" && name == ".owned" {
                     continue;
                 }
                 found.push(format!("{kind} {}", name.to_str().expect("utf8")));
             }
         }
         for name in ["realized", "realized.intent"] {
-            if network.join(name).exists() {
+            let path = network.join(name);
+            if if_present(&path, std::fs::symlink_metadata(&path)).is_some() {
                 found.push(name.to_owned());
             }
         }
         found.sort();
         found
     }
+
+    /// 委譲した cgroup に居る子（supervisor とコンテナ）を止め、cgroup を消す。できなかったことを全部返す。
+    fn stop_and_remove(&self) -> Result<(), String> {
+        let mut failed = Vec::new();
+        let kill = self.cgroup.join("cgroup.kill");
+        if let Err(e) = std::fs::write(&kill, "1") {
+            failed.push(format!("{}: {e}", kill.display()));
+        }
+        let deadline = Instant::now() + STOP_WITHIN;
+        loop {
+            let events = std::fs::read_to_string(self.cgroup.join("cgroup.events"));
+            if matches!(&events, Ok(e) if e.lines().any(|l| l == "populated 0")) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                failed.push(format!(
+                    "not stopped within {STOP_WITHIN:?} ({events:?}): {:?}",
+                    processes(&self.cgroup)
+                ));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        remove_cgroups(&self.cgroup, &mut failed);
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join("\n"))
+        }
+    }
 }
 
 impl Drop for Host {
-    /// 失敗したときも、委譲した cgroup に居る子（supervisor とコンテナ）を残さない。
+    /// 失敗したときも子と cgroup を残さない。後始末の失敗は試験を落とし、巻き戻し中は abort を避けて stderr に出す。
     fn drop(&mut self) {
-        let _ = std::fs::write(self.cgroup.join("cgroup.kill"), "1");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline
-            && !std::fs::read_to_string(self.cgroup.join("cgroup.events"))
-                .is_ok_and(|e| e.lines().any(|l| l == "populated 0"))
-        {
-            std::thread::sleep(Duration::from_millis(20));
+        if let Err(e) = self.stop_and_remove() {
+            let e = format!("left behind in {}:\n{e}", self.cgroup.display());
+            if std::thread::panicking() {
+                eprintln!("{e}");
+            } else {
+                panic!("{e}");
+            }
         }
-        remove_cgroups(&self.cgroup);
     }
 }
 
-fn remove_cgroups(dir: &Path) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry.path().is_dir() {
-            remove_cgroups(&entry.path());
+fn child_cgroups(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            found.push(entry.path());
         }
     }
-    let _ = std::fs::remove_dir(dir);
+    Ok(found)
+}
+
+/// `dir` 以下の cgroup を消し、消せなかった場所と理由を `failed` に足す。
+fn remove_cgroups(dir: &Path, failed: &mut Vec<String>) {
+    match child_cgroups(dir) {
+        Ok(children) => children.iter().for_each(|c| remove_cgroups(c, failed)),
+        Err(e) => failed.push(format!("list {}: {e}", dir.display())),
+    }
+    if let Err(e) = std::fs::remove_dir(dir) {
+        failed.push(format!("remove {}: {e}", dir.display()));
+    }
+}
+
+/// `dir` 以下の cgroup に残るプロセス（失敗の報告用。巻き戻し中にも呼ぶので panic せず、読めなければ理由を載せる）。
+fn processes(dir: &Path) -> Vec<String> {
+    let at = dir.display();
+    let mut found = match std::fs::read_to_string(dir.join("cgroup.procs")) {
+        Ok(pids) => pids
+            .lines()
+            .map(|pid| {
+                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"));
+                format!("{at}: {pid} {comm:?}")
+            })
+            .collect(),
+        Err(e) => vec![format!("{at}: {e}")],
+    };
+    match child_cgroups(dir) {
+        Ok(children) => found.extend(children.iter().flat_map(|c| processes(c))),
+        Err(e) => found.push(format!("{at}: {e}")),
+    }
+    found
 }
 
 /// start に成功した supervisor。
@@ -451,13 +548,15 @@ struct Running {
 
 impl Running {
     fn stderr(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_else(|e| format!("{}: {e}", self.log.display()))
     }
 
     /// コンテナの待ち受けへ、ホスト側の bridge から届くこと。
     fn assert_reachable(&self) {
         let addr = wait_until("the container address", || {
-            std::fs::read_to_string(self.rootfs.join("ready")).ok()
+            let ready = self.rootfs.join("ready");
+            if_present(&ready, std::fs::read_to_string(&ready))
         });
         let to = SocketAddr::new(addr.parse().expect("address"), PORT);
         TcpStream::connect_timeout(&to, Duration::from_secs(5))
@@ -491,6 +590,13 @@ impl Running {
     }
 }
 
+impl Drop for Running {
+    /// 途中で失敗した試験の supervisor を、期限つきで回収する（終わっていれば何もしない）。
+    fn drop(&mut self) {
+        reap::reap_on_drop(&mut self.child);
+    }
+}
+
 /// `ids` がつながっているときの [`Host::inventory`]。
 fn attached(ids: &[&str]) -> Vec<String> {
     let mut want = ["bridge", "realized", "table ip"]
@@ -498,7 +604,7 @@ fn attached(ids: &[&str]) -> Vec<String> {
         .to_vec();
     for id in ids {
         want.push("veth".to_owned());
-        want.extend(["mark", "member", "netns", "pin"].map(|kind| format!("{kind} {id}")));
+        want.extend(["mark", "member", "netns", "owned", "pin"].map(|kind| format!("{kind} {id}")));
     }
     want.sort();
     want
@@ -560,7 +666,9 @@ fn net1_repair5_3074_real_next_start_reclaims_a_killed_supervisor() {
         record.contains("\"supervisorPid\"").then_some(())
     });
     c1.child.kill().expect("kill the supervisor");
-    c1.child.wait().expect("reap the supervisor");
+    let killed = reap::wait_within(&mut c1.child, reap::reap_within())
+        .unwrap_or_else(|e| panic!("{e}; left: {:?}", processes(&host.cgroup)));
+    assert_eq!(killed.signal(), Some(9), "{killed}");
     let stop = format!("stop-orphan-and-delete {} c1", host.state.display());
     host.role("setup", &stop);
     assert_eq!(host.inventory(), attached(&["c1"]), "nobody detached c1");

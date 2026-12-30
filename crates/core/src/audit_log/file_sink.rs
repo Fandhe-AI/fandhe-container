@@ -89,6 +89,8 @@ pub const RECORD_WAIT_LIMIT: Duration = PRIMARY_WRITE_TIMEOUT
 type FallbackFactory = Arc<dyn Fn() -> Box<dyn AuditFallback> + Send + Sync>;
 /// 失敗通知器。第 2 引数は絶対期限（`record_until` 経由のとき `Some`。通知の全段階がこれを超えない）。
 type FailureNotifier = Arc<dyn Fn(&AuditWriteFailure, Option<Instant>) -> Notice + Send + Sync>;
+/// 符号化済みの 1 行を隔離して出す関数。第 2 引数は [`FailureNotifier`] と同じ絶対期限。
+type IsolatedLineEmitter = Arc<dyn Fn(Vec<u8>, Option<Instant>) -> Notice + Send + Sync>;
 /// 主経路の 1 回分の書き込み（パスを開いて 1 件追記）。隔離した子の中で実行される。
 type PrimaryStep = Arc<dyn Fn(&Path, &AuditRecord) -> Result<(), AuditWriteError> + Send + Sync>;
 /// 通知の出力先の生成関数（隔離した子の中で呼ぶ）。返す writer は生存中ずっと出力先の排他を握る
@@ -719,15 +721,23 @@ fn separated(line: &[u8]) -> Vec<u8> {
 /// [`NOTIFY_QUEUE_CAP`] 件で頭打ち。超えた通知は捨てる）。単一スレッドだったプロセスはそれ以後 fork できず、
 /// 以後の exec の worker 生成は拒否される（拒否の向きに倒れる）。
 fn isolated_notifier(out: NotifyOut, wait: Duration) -> FailureNotifier {
-    let threaded = {
-        let out = Arc::clone(&out);
-        thread_line_emitter(move || out(), NOTIFY_QUEUE_CAP, wait)
-    };
+    let emit = isolated_line_emitter(out, wait);
     Arc::new(move |failure, hard| {
         let mut line = Vec::new();
         if failure.write_json_line(&mut line).is_err() {
             return Notice::Settled;
         }
+        emit(line, hard)
+    })
+}
+
+/// [`isolated_notifier`] の、符号化済みの 1 行（LF 終端）を出す部分。
+fn isolated_line_emitter(out: NotifyOut, wait: Duration) -> IsolatedLineEmitter {
+    let threaded = {
+        let out = Arc::clone(&out);
+        thread_line_emitter(move || out(), NOTIFY_QUEUE_CAP, wait)
+    };
+    Arc::new(move |line, hard| {
         if hard.is_some_and(|h| Instant::now() >= h) {
             // 期限が尽きていれば開始しない（呼び出し側は Timeout を返す。REPAIR-5）。
             return Notice::Undelivered {
@@ -749,6 +759,20 @@ fn isolated_notifier(out: NotifyOut, wait: Duration) -> FailureNotifier {
             NotifyRetry::AfterNewline => threaded(line, true, hard),
         }
     })
+}
+
+/// 固定の 1 行（改行を含めない）を、詰まった stderr でも有界の時間で出す（REPAIR-5・REPAIR-4）。
+///
+/// - 呼び出し元: `plugin_backend::peer_audit`（届かなかった拒否があった flush）
+/// - 待ち時間: 失敗通知と同じ（[`RECORD_WAIT_LIMIT`] の内訳の「失敗通知」の分。最大 1.45 秒）
+/// - 期限の中で書き始められなかった行は捨てる。件数は呼び出し側が別に残す。多スレッドで書き始めてから詰まった行は、
+///   書き手のスレッドごと残り、読み手が戻れば後から出る
+/// - 未完了スレッドの上限は、呼び出しごとでなくプロセス全体で数える
+#[cfg(feature = "plugin")]
+pub(crate) fn emit_stderr_line_bounded(line: &str) {
+    static EMIT: std::sync::LazyLock<IsolatedLineEmitter> =
+        std::sync::LazyLock::new(|| isolated_line_emitter(Arc::new(locked_stderr), NOTIFY_WAIT));
+    let _ = EMIT(format!("{line}\n").into_bytes(), None);
 }
 
 /// 本番の通知の出力先。stderr のロックを writer の生存中ずっと握る（[`NotifyOut`] の契約）。

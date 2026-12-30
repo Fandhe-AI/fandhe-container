@@ -41,6 +41,8 @@ pub use coverage::{
     AuditCoveragePolicy, CoverageLayer, DegradeReason, KernelAuditLayerStatus, KernelAuditProbe,
     assess,
 };
+#[cfg(feature = "plugin")]
+pub(crate) use file_sink::emit_stderr_line_bounded;
 pub use file_sink::{AUDIT_LOG_FILE_NAME, FileAuditSink, RECORD_WAIT_LIMIT, UndeliveredNotices};
 pub use file_writer::{
     AUDIT_LINE_MAX_BYTES, AUDIT_LOG_MAX_BYTES, AuditFallback, AuditFileWriter, AuditWriteError,

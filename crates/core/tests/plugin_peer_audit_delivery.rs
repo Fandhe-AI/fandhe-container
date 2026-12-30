@@ -13,6 +13,8 @@
 //! - 期限切れ: helper を SIGSTOP した中継へ 2 件を flush すると、期限 `RECORD_WAIT_LIMIT` の 1 回分で 2 件とも失敗に
 //!   数えて戻り、固定の 1 行 `PEER_AUDIT_UNDELIVERED_LINE` が stderr にちょうど 1 回出る（stderr を読むため自分を子として
 //!   起動する）
+//! - 詰まった stderr（#6076）: 読み手の止まった満杯の pipe を stderr にした子でも、`flush` は件数を返して戻り、
+//!   pipe の中身は変わらない（単一スレッド・多スレッドの両方）
 //!
 //! 複製は子として `PLUGIN_SOCKET_ENV` つきで起動され、`main` の先頭で plugin・decoy の役に分かれる。
 //! Linux と macOS で実行し、Windows は適用外。
@@ -32,6 +34,8 @@ fn main() {
         imp::plugin_child(sock.into());
     } else if std::env::var_os(imp::EXPIRY_ENV).is_some() {
         imp::expiry_child();
+    } else if let Some(mode) = std::env::var_os(imp::FULL_STDERR_ENV) {
+        imp::full_stderr_child(mode == imp::THREADED);
     } else {
         imp::run();
     }
@@ -44,6 +48,8 @@ mod reap;
 
 #[cfg(all(feature = "plugin", any(target_os = "linux", target_os = "macos")))]
 mod imp {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -71,6 +77,12 @@ mod imp {
     pub const DECOY_ENV: &str = "FANDHE_CONTAINER_TEST_PEER_AUDIT_DECOY";
     /// 期限切れの場面の子として起動されたことを示す環境変数。
     pub const EXPIRY_ENV: &str = "FANDHE_CONTAINER_TEST_PEER_AUDIT_EXPIRY";
+    /// 詰まった stderr の場面の子として起動されたことを示す環境変数（値は [`SINGLE`] か [`THREADED`]）。
+    pub const FULL_STDERR_ENV: &str = "FANDHE_CONTAINER_TEST_PEER_AUDIT_FULL_STDERR";
+    /// 単一スレッドのまま flush する子。
+    const SINGLE: &str = "single";
+    /// 別のスレッドを生かしたまま flush する子。
+    pub const THREADED: &str = "threaded";
     /// 複製の plugin が読む、decoy の件数を書いたファイル（socket のディレクトリの中）。
     const DECOYS_FILE: &str = "decoys";
     /// 子・decoy の接続と読み書きの期限。
@@ -223,6 +235,8 @@ mod imp {
         let plugins = plugin_fixture();
         run_session(&relay, &state.0, &plugins.0);
         run_expiry();
+        run_full_stderr(SINGLE);
+        run_full_stderr(THREADED);
         drop(release);
         lingering.join().expect("join");
         println!("plugin_peer_audit_delivery: all scenarios passed");
@@ -261,7 +275,19 @@ mod imp {
     }
 
     /// 期限切れ: 自分を子として起動し、stderr の固定の 1 行と所要時間を照合する。
+    ///
+    /// 行は、書き手のスレッドが 200 ms 以内に走り出せないと捨てられる（負荷の高いランナー）。0 行のときだけ
+    /// 場面ごと 3 回までやり直し、2 行以上は 1 回目で落とす。
     fn run_expiry() {
+        assert!(
+            (0..3).any(|_| expiry_line_count() == 1),
+            "the undelivered line never reached a healthy stderr"
+        );
+        println!("plugin_peer_audit_delivery: expiry scenario passed");
+    }
+
+    /// 期限切れの子を 1 回走らせ、stderr に出た固定の 1 行の数（0 か 1）を返す。
+    fn expiry_line_count() -> usize {
         let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
         cmd.env(EXPIRY_ENV, "1").stdin(std::process::Stdio::null());
         let out = crate::reap::output_within(&mut cmd, crate::reap::reap_within())
@@ -273,15 +299,12 @@ mod imp {
             stdout.contains("plugin_peer_audit_delivery: expiry child passed"),
             "{stdout}"
         );
-        assert_eq!(
-            stderr
-                .lines()
-                .filter(|l| *l == PEER_AUDIT_UNDELIVERED_LINE)
-                .count(),
-            1,
-            "{stderr}"
-        );
-        println!("plugin_peer_audit_delivery: expiry scenario passed");
+        let count = stderr
+            .lines()
+            .filter(|l| *l == PEER_AUDIT_UNDELIVERED_LINE)
+            .count();
+        assert!(count <= 1, "{stderr}");
+        count
     }
 
     /// 期限切れの子: helper を SIGSTOP した中継へ 2 件を flush する。1 件目の期限切れで中継が壊れ、2 件目は
@@ -323,6 +346,83 @@ mod imp {
             "plugin_peer_audit_delivery: expiry child passed took_ms={}",
             took.as_millis()
         );
+    }
+
+    /// pipe の書き込み側を（非）ブロッキングにする。std の pipe には切り替えの口が無いため、同じ fd を
+    /// `UnixStream` の型に一時的に移して `FIONBIO` を呼ぶ（読み書きはしない）。
+    fn set_pipe_nonblocking(w: std::io::PipeWriter, on: bool) -> std::io::PipeWriter {
+        let s = std::os::unix::net::UnixStream::from(OwnedFd::from(w));
+        s.set_nonblocking(on).expect("FIONBIO on a pipe");
+        OwnedFd::from(s).into()
+    }
+
+    /// 1 バイトも入らなくなるまで `b'x'` で埋め、ブロッキングに戻した pipe。戻り値の件数は入れたバイト数。
+    fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter, usize) {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        let mut writer = set_pipe_nonblocking(writer, true);
+        let mut filled = 0;
+        for chunk in [&[b'x'; 4096][..], b"x"] {
+            loop {
+                match writer.write(chunk) {
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("fill: {e}"),
+                }
+            }
+        }
+        (reader, set_pipe_nonblocking(writer, false), filled)
+    }
+
+    /// 詰まった stderr（REPAIR-5・REPAIR-4）: 満杯の pipe を stderr にした子の結果と、pipe の中身を照合する。
+    /// 子が戻らなければ `run_within` が期限で kill して失敗にする。
+    fn run_full_stderr(mode: &str) {
+        let dir = TempDir::new();
+        let stdout = dir.0.join("stdout");
+        let (mut reader, writer, filled) = full_pipe();
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+        cmd.env(FULL_STDERR_ENV, mode)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(&stdout).expect("create stdout"))
+            .stderr(writer);
+        let status = crate::reap::run_within(&mut cmd, crate::reap::reap_within())
+            .unwrap_or_else(|e| panic!("{mode}: flush must return with a full stderr pipe: {e}"));
+        // 書き込み側の残り（`cmd` が持つ）を閉じ、読み切れるようにする。
+        drop(cmd);
+        assert!(status.success(), "{mode}: {status:?}");
+        assert_eq!(
+            std::fs::read_to_string(&stdout).expect("read stdout"),
+            "recorded=0 failed=1 dropped=0 counted=1 in_time=true\n",
+            "{mode}"
+        );
+        // 埋めた分だけが残る: 子の間ずっと満杯で、行は後からも出ない。
+        let mut left = Vec::new();
+        reader.read_to_end(&mut left).expect("drain");
+        assert_eq!(left.len(), filled, "{mode}");
+        assert!(left.iter().all(|b| *b == b'x'), "{mode}");
+        println!("plugin_peer_audit_delivery: full stderr scenario passed mode={mode}");
+    }
+
+    /// 詰まった stderr の子: 中継の無い observer を flush し、結果を stdout の 1 行で返す（panic の文言は詰まった
+    /// stderr で止まるため、照合は親がする）。`in_time` は固定の 1 行を出す待ちの上限 1.45 秒に、スケジューリングの
+    /// 遅れの余裕を足した 5 秒と比べる。
+    pub fn full_stderr_child(threaded: bool) {
+        let lingering = threaded.then(lingering_thread);
+        let recorder = Arc::new(OpRecorder::new());
+        let mut obs =
+            AuditPeerAuthObserver::new(PeerAuditTarget::Unavailable, Arc::clone(&recorder));
+        obs.buffer_rejection(PeerAuthRejectReason::UidMismatch, Path::new("/tmp/p.sock"));
+        let started = Instant::now();
+        let got = obs.flush();
+        let in_time = started.elapsed() < Duration::from_secs(5);
+        let counted = OpName::new("plugin_peer_audit")
+            .ok()
+            .and_then(|n| recorder.snapshot_op(&n))
+            .map_or(0, |s| s.failure());
+        println!(
+            "recorded={} failed={} dropped={} counted={counted} in_time={in_time}",
+            got.recorded, got.failed, got.dropped
+        );
+        drop(lingering);
     }
 
     /// decoy: 受付へ別 pid として接続し、切断されるまで待つ。

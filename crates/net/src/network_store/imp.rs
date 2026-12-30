@@ -149,10 +149,31 @@ pub fn fail_syncs_of_for_test(dirs: &'static [&'static str]) {
 }
 
 /// 試験専用: `fail_syncs_of_for_test` の故障を、試験が途中で落ちても `Drop` で元へ戻す（NET-1・REPAIR-4・#6068）。
-/// 故障はスレッドごとなので、起こしたスレッドで持つ。
+/// 故障はスレッドごとなので、起こしたスレッドで [`SyncFault::on_this_thread`] を呼んで持つ。
+///
+/// 別のスレッドへ渡すと、渡した先の故障を解き、起こしたスレッドの故障が残る。それを型で防ぐため `!Send`・`!Sync` に
+/// している（#6113）。下の 2 つの例の違いは、スレッドへ渡すかどうかだけ。
+///
+/// ```
+/// let fault = fandhe_container_net::network_store::SyncFault::on_this_thread();
+/// (move || drop(fault))();
+/// ```
+///
+/// ```compile_fail,E0277
+/// let fault = fandhe_container_net::network_store::SyncFault::on_this_thread();
+/// std::thread::spawn(move || drop(fault));
+/// ```
 #[cfg(feature = "attach-fault-test-support")]
 #[must_use = "the fault is cleared when this value is dropped"]
-pub struct SyncFault;
+pub struct SyncFault(std::marker::PhantomData<*const ()>);
+
+#[cfg(feature = "attach-fault-test-support")]
+impl SyncFault {
+    /// 呼んだスレッドの同期の故障を、`Drop` で解く値を作る。故障そのものは `fail_syncs_of_for_test` で起こす。
+    pub fn on_this_thread() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
 
 #[cfg(feature = "attach-fault-test-support")]
 impl Drop for SyncFault {
@@ -1076,7 +1097,7 @@ mod tests {
         let _s = NetworkStore::open(&t.0).unwrap();
         let nets = open_dir_checked(&t.nets()).unwrap();
         let panicked = std::panic::catch_unwind(|| {
-            let _fault = SyncFault;
+            let _fault = SyncFault::on_this_thread();
             fail_syncs_of_for_test(&["@networks"]);
             let e = nets.sync().unwrap_err();
             std::panic::panic_any(e.message().to_owned());

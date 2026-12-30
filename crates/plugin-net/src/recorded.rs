@@ -263,10 +263,6 @@ impl RpcNetwork for RecordedNetwork {
             let remaining = || NETSETUP_OPERATION_BUDGET.saturating_sub(started.elapsed());
             let claims = guard.reclaim_records().map_err(store_error)?.attach;
             let claimed = claims.iter().any(|c| c.endpoint() == &endpoint);
-            let sync = |absent| match absent {
-                true => guard.sync_removed_records(),
-                false => guard.sync_reclaim_attach(),
-            };
             let sockets = self.open_sockets();
             let (route, nft) = match claimed {
                 true => sockets.map_err(|e| claim_kept(e.message(), e.code().as_str()))?,
@@ -287,7 +283,7 @@ impl RpcNetwork for RecordedNetwork {
                 .map_err(|e| {
                     recorded_error(e, |e| missing_resource(guard, net_error_to_trait(&e.error)))
                 });
-                return done_after_sync(outcome, sync);
+                return done_after_sync(outcome, || guard.sync_removed_records());
             }
             if claimed {
                 reclaim_claim(|| {
@@ -319,7 +315,7 @@ impl RpcNetwork for RecordedNetwork {
                     })
                 }
             };
-            done_after_sync(outcome, sync)
+            done_after_sync(outcome, || guard.sync_removed_records())
         })
     }
 }
@@ -327,17 +323,17 @@ impl RpcNetwork for RecordedNetwork {
 /// 「済んだ」と読める切り離しの結果（成功と `NotFound`）を、消した記録の置き場の同期が通ったときだけ返す。
 ///
 /// 前の切り離しが記録を消した後の同期に失敗していると、記録はもう見えないが、クラッシュの後に戻りうる。同期できなければ
-/// `Internal`（もう一度頼む）にする。ほかの失敗は「済んだ」と読めないので、そのまま返す。`sync` の引数は `NotFound` か。
+/// `Internal`（もう一度頼む）にする。ほかの失敗は「済んだ」と読めないので、そのまま返す。
 fn done_after_sync<T>(
     outcome: Result<T, TraitError>,
-    sync: impl FnOnce(bool) -> Result<(), NetError>,
+    sync: impl FnOnce() -> Result<(), NetError>,
 ) -> Result<T, TraitError> {
-    let absent = match &outcome {
-        Ok(_) => false,
-        Err(e) if e.code() == ErrorCode::NotFound => true,
-        Err(_) => return outcome,
-    };
-    sync(absent).map_err(|e| partly_reclaimed(e.message(), e.code().as_str()))?;
+    if outcome
+        .as_ref()
+        .map_or_else(|e| e.code() == ErrorCode::NotFound, |_| true)
+    {
+        sync().map_err(|e| partly_reclaimed(e.message(), e.code().as_str()))?;
+    }
     outcome
 }
 
@@ -455,15 +451,20 @@ fn check_same_netns(guard: &NetworkLockGuard<'_>, now: &HostGeneration) -> Resul
     }
 }
 
-/// 資源の記録（確定・意図・メンバー・請求書）が 1 つも無いか。照合の後に呼ぶ。読めなければエラー（不在とみなさない）。
+/// 資源の記録（確定・意図・メンバー・請求書）が 1 つも無いか。照合の後に呼ぶ。読めないときと、消した記録の
+/// 置き場を同期できない（クラッシュの後に戻りうる）ときはエラー（不在とみなさない）。
 fn has_no_records(guard: &NetworkLockGuard<'_>) -> Result<bool, TraitError> {
     let reclaim = guard.reclaim_records().map_err(store_error)?;
-    Ok(guard.realized().map_err(store_error)?.is_none()
+    let empty = guard.realized().map_err(store_error)?.is_none()
         && guard.realized_intent().map_err(store_error)?.is_none()
         && guard.members().map_err(store_error)?.is_empty()
         && guard.member_intents().map_err(store_error)?.is_empty()
         && reclaim.create.is_none()
-        && reclaim.attach.is_empty())
+        && reclaim.attach.is_empty();
+    if empty {
+        guard.sync_removed_realized().map_err(store_error)?;
+    }
+    Ok(empty)
 }
 
 fn not_found() -> TraitError {
@@ -669,7 +670,7 @@ mod tests {
         }
     }
 
-    /// NET-1・REPAIR-4・#5834: 頼み直した切り離しは、請求書の置き場を同期できるまで、成功とも `NotFound` とも答えない。
+    /// NET-1・REPAIR-4・#5834: 頼み直した切り離しは、消した記録の置き場を同期できるまで、成功とも `NotFound` とも答えない。
     /// 「済んだ」と読めない失敗は、同期せずにそのまま返す。
     #[test]
     fn net1_5834_detach_is_not_done_until_the_reclaim_is_synced() {
@@ -685,9 +686,8 @@ mod tests {
             let plain =
                 |r: Result<(), TraitError>| r.map_err(|e| (e.code(), e.message().to_owned()));
             let same = plain(outcome.clone());
-            assert_eq!(plain(done_after_sync(outcome.clone(), |_| Ok(()))), same);
-            let failed = done_after_sync(outcome, |absent| {
-                assert_eq!(absent, same.is_err());
+            assert_eq!(plain(done_after_sync(outcome.clone(), || Ok(()))), same);
+            let failed = done_after_sync(outcome, || {
                 Err(NetError::new(NetErrorCode::Internal, "sync failed"))
             });
             let expected = match on_failure {

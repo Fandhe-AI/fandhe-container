@@ -51,7 +51,9 @@ use std::time::Duration;
 mod pending;
 pub(crate) use pending::{reclaim_claimed_attach, reclaim_pending_attach};
 
-use super::delete::{LinkAttachment, LinuxDeleteOps, TableProof, judge_table_info};
+use super::delete::{
+    LinkAttachment, LinuxDeleteOps, TableProof, host_veth_candidates, judge_table_info,
+};
 use super::{
     CreatedNetwork, EndpointId, FailedCreateClaim, NetnsDirRecord, NetworkResourceNames,
     PortProtocol, PublishedListener, VethNames,
@@ -183,21 +185,13 @@ fn prove_bridge<O: ReconcileOps>(ops: &O, bridge: &IfName, token: &str) -> Proof
     }
 }
 
-/// 接続 `token` の host veth の候補。名前 `host` の link があればそれだけ、無ければ別名が `token` の link の全部。
-///
-/// - 戻り値: 空は「残っていない」。名前が変えられていても空にしない（NET-1・SEC-1）。所有の証明は呼び出し元が行う
-/// - エラー: 照会の失敗。link の全件を確かめきれないときも含み、「無い」と扱ってはならない
-/// - 見つけられないもの: 名前を変えられ別名も無いか違う link（別名を付ける前に落ちた接続のものを含む）と、
-///   別の network namespace へ移された link
+/// 接続 `token` の host veth の候補（`host_veth_candidates`）。空は「残っていない」、所有の証明は呼び出し元が行う。
 fn find_host_veth<O: ReconcileOps>(
     ops: &O,
     host: &IfName,
     token: &str,
 ) -> Result<Vec<LinkAttachment>, NetError> {
-    match ops.link_attachment(host) {
-        Err(e) if e.code() == NetErrorCode::NotFound => ops.links_by_alias(token),
-        link => link.map(|link| vec![link]),
-    }
+    host_veth_candidates(ops.link_attachment(host), || ops.links_by_alias(token))
 }
 
 fn prove_table<O: ReconcileOps>(ops: &O, table: &NftName, token: &str) -> Proof<NftTableHandle> {
@@ -575,18 +569,8 @@ impl ReconcileOps for LinuxReconcileOps<'_> {
     }
 
     fn links_by_alias(&self, token: &str) -> Result<Vec<LinkAttachment>, NetError> {
-        let links = self
-            .inner
-            .route
-            .links_by_alias(token, self.inner.request_timeout())?;
-        Ok(links
-            .into_iter()
-            .map(|(index, master)| LinkAttachment {
-                index,
-                master,
-                alias: Some(token.to_owned()),
-            })
-            .collect())
+        use super::delete::DeleteOps;
+        self.inner.links_by_alias(token)
     }
 
     fn table_info(&self, table: &NftName) -> Result<TableInfo, NetError> {

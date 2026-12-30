@@ -4523,16 +4523,19 @@ mod linux {
 
     /// 定義が bridge の起動を、plugin-net への接続の対象にする（NET-1・SEC-1・D12）。`status` は `/proc/self/status` の本文。
     ///
-    /// - エラー: 接続に要る capability が足りなければ、定義の不一致と同じ `FailedPrecondition`。`status` を読み解けなければ
-    ///   `FailedPrecondition`（接続へ進まない）
+    /// - エラー: 接続に要る capability が足りないときと、`status` を読み解けないときは `FailedPrecondition`（接続へ進まない）。
+    ///   足りないときの文言は、定義の見直しでは直らないと分かるように定義の不一致と分ける。足りない capability の名前は
+    ///   載せない（ERR-1・#6128）
     #[cfg(feature = "net-plugin")]
     fn bridge_options(
         options: ContainerOptions,
         status: &str,
     ) -> Result<ContainerOptions, TraitError> {
-        use crate::container_options::network_definition::DefinitionCheck;
         if !crate::net_plugin_rpc::holds_net_plugin_capabilities(status)? {
-            return Err(map_definition_check(DefinitionCheck::NotPasta));
+            return Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "supervisor lacks the privileges to connect the container network",
+            ));
         }
         let network = options.network().clone().with_bridge()?;
         Ok(options.with_network(network))
@@ -6564,7 +6567,7 @@ mod linux {
             // CAP_NET_ADMIN（12）と CAP_SYS_ADMIN（21）。
             let (net, sys, dac) = (1u64 << 12, 1u64 << 21, 1u64 << 1);
             let both = net | sys;
-            let refused = "network definition does not match the container";
+            let refused = "supervisor lacks the privileges to connect the container network";
             let readable = status(both, both);
             for (text, want) in [
                 (readable.clone(), Ok(true)),
@@ -6592,7 +6595,7 @@ mod linux {
         }
 
         /// NET-1・NET-6・CORE-6・SUP-14: bridge の定義を接続の対象にするのは capability を持つ起動だけで、pasta の記録がある文書と
-        /// 持たない起動は従来の文言で拒否する。非 root の実行は後者、root の実行は前者を通る。
+        /// 持たない起動は、それぞれの理由の文言で拒否する（ERR-1・#6128）。非 root の実行は後者、root の実行は前者を通る。
         #[test]
         fn net1_3074_bridge_is_attached_only_by_a_privileged_start() {
             use crate::container_options::document::ContainerOptionsDocument;
@@ -6623,15 +6626,19 @@ mod linux {
                 &read_self_status().expect("status"),
             )
             .expect("parse");
-            for (doc, attaches) in [(&named, elevated), (&recorded, false)] {
+            let mismatch = "network definition does not match the container";
+            let unprivileged = "supervisor lacks the privileges to connect the container network";
+            for (doc, attaches, refused) in [
+                (&named, elevated, unprivileged),
+                (&recorded, false, mismatch),
+            ] {
                 let got = options_with_verified_pasta(doc, &id, &logs, &root);
                 let got = got.map(|o| o.network().is_bridge());
                 let got = got.map_err(|e| (e.code(), e.message().to_owned()));
-                let refused = "network definition does not match the container".to_owned();
                 let want = if attaches {
                     Ok(true)
                 } else {
-                    Err((ErrorCode::FailedPrecondition, refused))
+                    Err((ErrorCode::FailedPrecondition, refused.to_owned()))
                 };
                 assert_eq!(got, want);
             }

@@ -14,7 +14,8 @@
 //!   数えて戻り、固定の 1 行 `PEER_AUDIT_UNDELIVERED_LINE` が stderr にちょうど 1 回出る（stderr を読むため自分を子として
 //!   起動する）
 //! - 詰まった stderr（#6076）: 読み手の止まった満杯の pipe を stderr にした子でも、`flush` は件数を返して戻り、
-//!   pipe の中身は変わらない（単一スレッド・多スレッドの両方）
+//!   pipe の中身は変わらない（単一スレッド・多スレッドの両方）。空きのある stderr では、単一スレッド（fork した子が書く）
+//!   でも固定の 1 行だけがちょうど 1 回出る（多スレッドは期限切れの場面が見る）
 //!
 //! 複製は子として `PLUGIN_SOCKET_ENV` つきで起動され、`main` の先頭で plugin・decoy の役に分かれる。
 //! Linux と macOS で実行し、Windows は適用外。
@@ -34,8 +35,8 @@ fn main() {
         imp::plugin_child(sock.into());
     } else if std::env::var_os(imp::EXPIRY_ENV).is_some() {
         imp::expiry_child();
-    } else if let Some(mode) = std::env::var_os(imp::FULL_STDERR_ENV) {
-        imp::full_stderr_child(mode == imp::THREADED);
+    } else if let Some(mode) = std::env::var_os(imp::STDERR_ENV) {
+        imp::stderr_child(mode == imp::THREADED);
     } else {
         imp::run();
     }
@@ -77,8 +78,8 @@ mod imp {
     pub const DECOY_ENV: &str = "FANDHE_CONTAINER_TEST_PEER_AUDIT_DECOY";
     /// 期限切れの場面の子として起動されたことを示す環境変数。
     pub const EXPIRY_ENV: &str = "FANDHE_CONTAINER_TEST_PEER_AUDIT_EXPIRY";
-    /// 詰まった stderr の場面の子として起動されたことを示す環境変数（値は [`SINGLE`] か [`THREADED`]）。
-    pub const FULL_STDERR_ENV: &str = "FANDHE_CONTAINER_TEST_PEER_AUDIT_FULL_STDERR";
+    /// stderr の場面（空きあり・満杯）の子として起動されたことを示す環境変数（値は [`SINGLE`] か [`THREADED`]）。
+    pub const STDERR_ENV: &str = "FANDHE_CONTAINER_TEST_PEER_AUDIT_STDERR";
     /// 単一スレッドのまま flush する子。
     const SINGLE: &str = "single";
     /// 別のスレッドを生かしたまま flush する子。
@@ -235,6 +236,7 @@ mod imp {
         let plugins = plugin_fixture();
         run_session(&relay, &state.0, &plugins.0);
         run_expiry();
+        run_open_stderr();
         run_full_stderr(SINGLE);
         run_full_stderr(THREADED);
         drop(release);
@@ -275,19 +277,7 @@ mod imp {
     }
 
     /// 期限切れ: 自分を子として起動し、stderr の固定の 1 行と所要時間を照合する。
-    ///
-    /// 行は、書き手のスレッドが 200 ms 以内に走り出せないと捨てられる（負荷の高いランナー）。0 行のときだけ
-    /// 場面ごと 3 回までやり直し、2 行以上は 1 回目で落とす。
     fn run_expiry() {
-        assert!(
-            (0..3).any(|_| expiry_line_count() == 1),
-            "the undelivered line never reached a healthy stderr"
-        );
-        println!("plugin_peer_audit_delivery: expiry scenario passed");
-    }
-
-    /// 期限切れの子を 1 回走らせ、stderr に出た固定の 1 行の数（0 か 1）を返す。
-    fn expiry_line_count() -> usize {
         let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
         cmd.env(EXPIRY_ENV, "1").stdin(std::process::Stdio::null());
         let out = crate::reap::output_within(&mut cmd, crate::reap::reap_within())
@@ -299,12 +289,15 @@ mod imp {
             stdout.contains("plugin_peer_audit_delivery: expiry child passed"),
             "{stdout}"
         );
-        let count = stderr
-            .lines()
-            .filter(|l| *l == PEER_AUDIT_UNDELIVERED_LINE)
-            .count();
-        assert!(count <= 1, "{stderr}");
-        count
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|l| *l == PEER_AUDIT_UNDELIVERED_LINE)
+                .count(),
+            1,
+            "{stderr}"
+        );
+        println!("plugin_peer_audit_delivery: expiry scenario passed");
     }
 
     /// 期限切れの子: helper を SIGSTOP した中継へ 2 件を flush する。1 件目の期限切れで中継が壊れ、2 件目は
@@ -373,6 +366,21 @@ mod imp {
         (reader, set_pipe_nonblocking(writer, false), filled)
     }
 
+    /// 空きのある stderr（REPAIR-4）: 単一スレッドの子が、固定の 1 行だけをちょうど 1 回出す。
+    fn run_open_stderr() {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+        cmd.env(STDERR_ENV, SINGLE)
+            .stdin(std::process::Stdio::null());
+        let out = crate::reap::output_within(&mut cmd, crate::reap::reap_within())
+            .expect("run the open stderr child");
+        assert!(out.status.success(), "{:?}", out.status);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("{PEER_AUDIT_UNDELIVERED_LINE}\n")
+        );
+        println!("plugin_peer_audit_delivery: open stderr scenario passed");
+    }
+
     /// 詰まった stderr（REPAIR-5・REPAIR-4）: 満杯の pipe を stderr にした子の結果と、pipe の中身を照合する。
     /// 子が戻らなければ `run_within` が期限で kill して失敗にする。
     fn run_full_stderr(mode: &str) {
@@ -380,7 +388,7 @@ mod imp {
         let stdout = dir.0.join("stdout");
         let (mut reader, writer, filled) = full_pipe();
         let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
-        cmd.env(FULL_STDERR_ENV, mode)
+        cmd.env(STDERR_ENV, mode)
             .stdin(std::process::Stdio::null())
             .stdout(std::fs::File::create(&stdout).expect("create stdout"))
             .stderr(writer);
@@ -402,10 +410,10 @@ mod imp {
         println!("plugin_peer_audit_delivery: full stderr scenario passed mode={mode}");
     }
 
-    /// 詰まった stderr の子: 中継の無い observer を flush し、結果を stdout の 1 行で返す（panic の文言は詰まった
-    /// stderr で止まるため、照合は親がする）。`in_time` は固定の 1 行を出す待ちの上限 1.45 秒に、スケジューリングの
-    /// 遅れの余裕を足した 5 秒と比べる。
-    pub fn full_stderr_child(threaded: bool) {
+    /// stderr の場面の子: 中継の無い observer を flush し、結果を stdout の 1 行で返す（panic の文言は詰まった
+    /// stderr で止まるため、照合は親がする）。`in_time` は、満杯なら最大 1.45 秒で見切り、空きがあるとき用の上限
+    /// （5 秒）まで待っていないこと。
+    pub fn stderr_child(threaded: bool) {
         let lingering = threaded.then(lingering_thread);
         let recorder = Arc::new(OpRecorder::new());
         let mut obs =

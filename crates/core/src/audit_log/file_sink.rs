@@ -761,18 +761,59 @@ fn isolated_line_emitter(out: NotifyOut, wait: Duration) -> IsolatedLineEmitter 
     })
 }
 
+/// [`emit_stderr_line_bounded`] が、書き始める時点で空きのあった stderr へ 1 行を書くのを待つ上限（子・スレッドの
+/// それぞれに使う）。
+///
+/// 空きがあれば、遅れの原因は出力先の詰まりではなく書き手（子・スレッド）の実行の遅れなので、[`NOTIFY_WAIT`] で
+/// 見切ると正常な stderr でも高負荷で行が落ちる（REPAIR-4）。通常は書けた時点で戻り、この値まで待つのは、
+/// 見た直後に別の書き手が空きを埋めたときだけ。
+#[cfg(feature = "plugin")]
+const STDERR_LINE_WAIT: Duration = Duration::from_secs(5);
+
 /// 固定の 1 行（改行を含めない）を、詰まった stderr でも有界の時間で出す（REPAIR-5・REPAIR-4）。
 ///
-/// - 呼び出し元: `plugin_backend::peer_audit`（届かなかった拒否があった flush）
-/// - 待ち時間: 失敗通知と同じ（[`RECORD_WAIT_LIMIT`] の内訳の「失敗通知」の分。最大 1.45 秒）
-/// - 期限の中で書き始められなかった行は捨てる。件数は呼び出し側が別に残す。多スレッドで書き始めてから詰まった行は、
-///   書き手のスレッドごと残り、読み手が戻れば後から出る
-/// - 未完了スレッドの上限は、呼び出しごとでなくプロセス全体で数える
+/// - 呼び出し元: `plugin_backend::peer_audit`（届かなかった拒否があった flush）。件数を受け取って出す先が
+///   呼び出し側に無く、利用者に見える跡はこの行だけなので、正常な stderr では負荷が高くても落とさない
+/// - 待ち時間: 詰まっていれば失敗通知と同じ（[`RECORD_WAIT_LIMIT`] の内訳の「失敗通知」の分。最大 1.45 秒。止めた子の
+///   回収も最大 1 秒待ち、戻った後に子が書くのを防ぐ）。空きがあれば書けるまで（上限は [`STDERR_LINE_WAIT`]）。
+///   空きの有無は待ちの長さを選ぶためだけに見て、書き込みは常に隔離して行う
+/// - 期限の中で書き始められなかった行は捨てる。詰まった stderr では、待ち続けて呼び出し側を止めるより
+///   行を失うほうを選ぶ。多スレッドで書き始めてから詰まった行は、書き手のスレッドごと残り、読み手が戻れば後から出る
+/// - 未完了スレッドの上限は、呼び出しごとでなくプロセス全体で（空きの有無ごとに）数える
 #[cfg(feature = "plugin")]
 pub(crate) fn emit_stderr_line_bounded(line: &str) {
-    static EMIT: std::sync::LazyLock<IsolatedLineEmitter> =
-        std::sync::LazyLock::new(|| isolated_line_emitter(Arc::new(locked_stderr), NOTIFY_WAIT));
-    let _ = EMIT(format!("{line}\n").into_bytes(), None);
+    use std::sync::LazyLock;
+    static ROOM: LazyLock<IsolatedLineEmitter> =
+        LazyLock::new(|| bounded_line_emitter(Arc::new(locked_stderr), true));
+    static STUCK: LazyLock<IsolatedLineEmitter> =
+        LazyLock::new(|| bounded_line_emitter(Arc::new(locked_stderr), false));
+    let emit = if stderr_has_room() { &ROOM } else { &STUCK };
+    let _ = emit(format!("{line}\n").into_bytes(), None);
+}
+
+/// [`emit_stderr_line_bounded`] の出し手。`has_room` は、書き始める時点で出力先に空きがあるか。
+#[cfg(feature = "plugin")]
+fn bounded_line_emitter(out: NotifyOut, has_room: bool) -> IsolatedLineEmitter {
+    let wait = if has_room {
+        STDERR_LINE_WAIT
+    } else {
+        NOTIFY_WAIT
+    };
+    isolated_line_emitter(out, wait)
+}
+
+/// stderr に今書けるか。調べられなければ `false`（短い待ちを選ぶ）。Windows は調べる口が無いため常に `true`。
+#[cfg(feature = "plugin")]
+fn stderr_has_room() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::fd::AsFd as _;
+        sys::poll_writable(std::io::stderr().as_fd()) == Ok(true)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        true
+    }
 }
 
 /// 本番の通知の出力先。stderr のロックを writer の生存中ずっと握る（[`NotifyOut`] の契約）。
@@ -1707,6 +1748,54 @@ mod tests {
             .expect("the notify thread did not finish");
         assert_eq!(String::from_utf8_lossy(&out.lock().unwrap()), "final\n");
         assert_eq!(notice, missing(b"notice\n", false));
+    }
+
+    /// REPAIR-4・REPAIR-5・#6076: 空きのある出力先には、書き手が [`NOTIFY_WAIT`] を過ぎてから走り出しても 1 行を
+    /// ちょうど 1 回出す。詰まった出力先では、書き始められない行を出せていない扱いで返す。
+    #[cfg(feature = "plugin")]
+    #[test]
+    fn repair4_6076_late_writer_still_delivers_when_the_output_has_room() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let o = Arc::clone(&out);
+        let late: NotifyOut = Arc::new(move || {
+            // 実行の遅れの代わり。
+            std::thread::sleep(NOTIFY_WAIT * 2);
+            Box::new(Limited {
+                out: Arc::clone(&o),
+                limit: 9,
+                flush_ok: true,
+            })
+        });
+        let emit = bounded_line_emitter(late, true);
+        assert_eq!(emit(b"ab\n".to_vec(), None), Notice::Settled);
+        assert_eq!(String::from_utf8_lossy(&out.lock().unwrap()), "ab\n");
+
+        // 門は `emit` が戻るまで開かないので、必ず期限切れになる。
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let gate_rx = Mutex::new(gate_rx);
+        let stuck: NotifyOut = Arc::new(move || {
+            let _ = gate_rx.lock().unwrap().recv();
+            Box::new(std::io::sink())
+        });
+        let emit = bounded_line_emitter(stuck, false);
+        let started = Instant::now();
+        assert_eq!(emit(b"ab\n".to_vec(), None), missing(b"ab\n", false));
+        assert!(started.elapsed() < STDERR_LINE_WAIT);
+        drop(gate_tx);
+    }
+
+    /// REPAIR-5・#6076: 空きのある fd は書ける、1 バイトも入らない fd は書けないと答える。
+    #[cfg(all(feature = "plugin", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn repair5_6076_poll_writable_tells_a_full_output_from_one_with_room() {
+        use std::os::fd::AsFd as _;
+        let (mut tx, _rx) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(sys::poll_writable(tx.as_fd()), Ok(true));
+        tx.set_nonblocking(true).unwrap();
+        for chunk in [&[b'x'; 4096][..], b"x"] {
+            while tx.write(chunk).is_ok() {}
+        }
+        assert_eq!(sys::poll_writable(tx.as_fd()), Ok(false));
     }
 
     fn missing(line: &[u8], after_fragment: bool) -> Notice {

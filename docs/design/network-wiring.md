@@ -541,7 +541,7 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 | `network rm` の排他ロック待ち（#3550） | 5 秒（保持中の create が超えれば `TIMEOUT`、`network store lock timed out`。構造化エラーで fail-closed） |
 | `network rm` の排他ロック保持中の走査（#3550） | 10 秒（走査が 5 秒を超えると、並行する create の 2 回目の照合・`network create` が `TIMEOUT` になりうる。有界で再試行で解消） |
 | DNS の ack | 2 秒 |
-| plugin の RPC | 1 往復は既存の `OneShotTimeout`（既定・最大とも 10 秒）。plugin の終了と回収の待ちは別にかかる。attach は失敗後の detach とやり直しで最大 4 往復（約 70 秒）になり、応答を拒否したときは監査の記録の待ち（1 件につき最大 `RECORD_WAIT_LIMIT`。11.45 秒）も加わるので、start の `result_deadline`（56.9 秒）を超えうる。start への結線（#3074）で、全体の期限を渡すか上限を見直す |
+| plugin の RPC | 1 往復は既存の `OneShotTimeout`（既定・最大とも 10 秒）。plugin の終了と回収の待ちは別にかかる。attach は失敗後の detach とやり直しで最大 4 往復（約 70 秒）になり、応答を拒否したときは監査の記録の待ち（1 件につき最大 `RECORD_WAIT_LIMIT` の 11.45 秒と、届かなかったことを stderr へ出す待ち〔詰まっていれば最大 1.45 秒〕。#6076）も加わるので、start の `result_deadline`（56.9 秒）を超えうる。start への結線（#3074）で、全体の期限を渡すか上限を見直す |
 | host / none の照合 | 既存の `MAX_PASSES` で有界（fd 方式〔D8。#3206〕では、子の ACK 待ちが 60 秒、C の受信が launch の単一期限の残り） |
 | supervisor の手順 3〜7 | 既存の `result_deadline` |
 

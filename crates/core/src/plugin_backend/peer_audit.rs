@@ -16,7 +16,8 @@
 //!   `record_until` で送る（新しい待ち時間の数値は持たない）。期限切れ・失敗・欠落は数え、1 件でもあれば
 //!   固定の 1 行 [`PEER_AUDIT_UNDELIVERED_LINE`] を stderr へ出す。失敗は再送しない（書けていた場合に 1 拒否
 //!   1 件を破る。audit-delivery.md）
-//! - stderr が詰まっていても flush は戻る（1 行は `emit_stderr_line_bounded` で出し、待ちは最大 1.45 秒を足した分）
+//! - stderr が詰まっていても flush は戻る（1 行は `emit_stderr_line_bounded` で出す。足される待ちは、詰まって
+//!   いれば最大 1.45 秒、空きがあれば書けるまで）
 //! - 成否と所要時間は [`PEER_AUDIT_OP_NAMES`] の名前で `OpRecorder` へ残す
 //!
 //! 限界: シグナル（Ctrl-C など）で呼び出し側のプロセスが終わると、箱に積んだまま flush されていない拒否は
@@ -191,7 +192,7 @@ impl AuditPeerAuthObserver {
     }
 
     /// 積んだ記録を期限 [`RECORD_WAIT_LIMIT`] の 1 回分で記録先へ送る。フックの外（呼び出しが戻った後）で呼ぶ。
-    /// 届かなかった分があれば、固定の 1 行を出す待ち（最大 1.45 秒）が足される。
+    /// 届かなかった分があれば、固定の 1 行を出す待ち（詰まっていれば最大 1.45 秒、空きがあれば書けるまで）が足される。
     // 中継の無い OS（Windows）では `Unavailable` だけになり、記録と期限を使わない。
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos")),
@@ -228,7 +229,7 @@ impl AuditPeerAuthObserver {
             }
         }
         if out.failed > 0 || out.dropped > 0 {
-            // 出せなくても待たない。件数は上の記録器と戻り値に残り、本来の結果は変えない（監査の失敗は判定を覆さない）。
+            // 詰まった stderr は待ち続けない。件数は上の記録器と戻り値に残り、本来の結果は変えない（監査の失敗は判定を覆さない）。
             emit_stderr_line_bounded(PEER_AUDIT_UNDELIVERED_LINE);
         }
         out

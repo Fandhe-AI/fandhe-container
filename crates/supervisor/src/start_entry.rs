@@ -94,9 +94,10 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::{
-    ClaimedStart, LAUNCHER_REPLY_GRACE, LaunchMode, LaunchedProcess, LifecycleOp,
-    NoProcessEvidence, OciRuntimeError, ProcessLauncher, RecordedCgroupOutcome, StartTimeouts,
-    claim_start, exit_code_for, launch_claimed, recover_interrupted_start, take_unreaped_processes,
+    ClaimedNetnsStart, ClaimedStart, LAUNCHER_REPLY_GRACE, LaunchMode, LaunchedProcess,
+    LifecycleOp, NetnsJoinTarget, NoProcessEvidence, OciRuntimeError, ProcessLauncher,
+    RecordedCgroupOutcome, StartTimeouts, claim_start, claim_start_awaiting_netns, exit_code_for,
+    launch_claimed, recover_interrupted_start, take_unreaped_processes,
 };
 use fandhe_container_core::traits::{
     CgroupPlacement, ContainerId, ContainerState, ContainerStatus, ErrorCode, ExitTime,
@@ -164,6 +165,36 @@ pub trait StartDeps {
     /// 生存し得るコンテナの bind 元を消さないため、cgroup を消せなかった経路では呼ばれない。
     /// 起動権の予約を手放した後の失敗（`start` の失敗の後始末）でも呼ばれない（別世代の生成物を消さないため）。
     fn release_network(&mut self) -> Result<(), TraitError> {
+        Ok(())
+    }
+
+    /// 起動のたびに netns を network plugin から受け取る構成か（rootful のユーザー定義 bridge。NET-1・D12・#3074）。
+    /// `true` なら入口は参加先なしで予約し、[`Self::attach_network`] の netns を固定してから launch する。
+    /// 本番の deps はまだ `true` を返さない（REPAIR-3）。
+    fn attaches_network(&self) -> bool {
+        false
+    }
+
+    /// 起動権の予約を握ったままネットワークへ接続し、参加する netns を返す（NET-1・D12）。[`Self::prepare_network`] の後に呼ぶ。
+    ///
+    /// - `until`: plugin の結果を待つ期限（REPAIR-5）
+    /// - 失敗でも接続が残り得る。呼び出し元は成否によらず、予約を手放す前に [`Self::detach_network`] を呼ぶ
+    fn attach_network(
+        &mut self,
+        id: &ContainerId,
+        until: Instant,
+    ) -> Result<NetnsJoinTarget, TraitError> {
+        let _ = (id, until);
+        Err(TraitError::new(
+            ErrorCode::Unimplemented,
+            "attaching a network is not supported",
+        ))
+    }
+
+    /// [`Self::attach_network`] が残した接続を外す（残していなければ何もしない）。期限は実装が新しく取る（REPAIR-5・D15）。
+    ///
+    /// 前提: コンテナのプロセスが残っておらず、同じ ID の別の start が接続していないこと（SEC-1）。
+    fn detach_network(&mut self) -> Result<(), TraitError> {
         Ok(())
     }
 
@@ -702,6 +733,54 @@ fn release_logged(deps: &mut dyn StartDeps) -> bool {
     }
 }
 
+/// 接続の片付けに人の手が要り得ることと、手順書の場所を知らせる 1 行（固定語彙だけ。NET-1・REPAIR-4・D12）。
+fn network_left_line(code: ErrorCode) -> String {
+    format!(
+        "{{\"component\":\"supervisor\",\"event\":\"network_attachment_left\",\"code\":\"{}\",\"detail\":\"the network attachment may remain; start the container again, or see docs/setup/network-reclaim-recovery.md\"}}",
+        code.as_str()
+    )
+}
+
+/// `safe`（プロセスも並行する start も居ないと確かめた）なら接続を外す。外せず残り得るなら 1 行残して `false`。
+/// 接続を持たない構成では何もせず `true`。
+fn detach_logged(deps: &mut dyn StartDeps, safe: bool) -> bool {
+    if !deps.attaches_network() {
+        return true;
+    }
+    let left = if safe {
+        deps.detach_network().map_err(|e| e.code())
+    } else {
+        Err(ErrorCode::FailedPrecondition)
+    };
+    let Err(code) = left else {
+        return true;
+    };
+    tell_network_left(code);
+    false
+}
+
+/// 接続が残り得ることを 1 行出す（単一スレッドの区間では呼ばない）。
+fn tell_network_left(code: ErrorCode) {
+    let line = network_left_line(code) + "\n";
+    let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+}
+
+/// 切り離し 1 回が最悪かける約 31 秒（往復 10 秒・終了の待ち 9.5 秒・監査の 11.45 秒）に余裕を足した上限（REPAIR-5・D15）。
+const NETWORK_DETACH_LIMIT: Duration = Duration::from_secs(35);
+
+/// [`run_within`] に、確かめられなかったときの知らせを足す。`attached`（接続を持つ構成）なら、切り離しが済んだか分からないので
+/// 残り得ることを 1 行出す。済んでいて `f` の後半で止まったときも出る。
+fn run_or_tell_left<F>(name: &str, limit: Duration, attached: bool, f: F) -> Result<bool, ErrorCode>
+where
+    F: FnOnce() -> bool + Send + 'static,
+{
+    run_within(name, limit, f).inspect_err(|code| {
+        if attached {
+            tell_network_left(*code);
+        }
+    })
+}
+
 /// 期限までに起動の結果が出なかったときの報告の message。
 pub const DEADLINE_EXCEEDED_MESSAGE: &str = "start did not finish within the result deadline; the container stays reserved until cleanup ends";
 
@@ -805,6 +884,17 @@ fn has_launch_budget(deadline: Option<Instant>, timeouts: &StartTimeouts) -> boo
         .checked_add(launch_step_budget(timeouts))
         .and_then(|t| t.checked_add(SETTLE_LIMIT))
         .is_some_and(|end| end <= limit)
+}
+
+/// ネットワークへの接続を待つ期限。後に残る launch の見込み（[`has_launch_budget`] と同じ内訳）を先に取り分ける（REPAIR-5・D15）。
+/// 期限を決められなければ「今」を返す（接続を始めずに `TIMEOUT` になる）。
+fn attach_deadline(deadline: Option<Instant>, timeouts: &StartTimeouts) -> Instant {
+    let reserved = launch_step_budget(timeouts)
+        .saturating_add(SETTLE_LIMIT)
+        .saturating_add(REPORT_RESERVE);
+    deadline
+        .and_then(|d| d.checked_sub(reserved))
+        .unwrap_or_else(Instant::now)
 }
 
 /// 準備の結果から手順 8 を行う（入口スレッドで呼ぶ。作業スレッドは終了済み）。
@@ -911,7 +1001,9 @@ fn start_reporting(
     observe: fn() -> fandhe_container_core::legacy_tiocsti::LegacyTiocsti,
 ) -> Result<Running, NonZeroU8> {
     let started = Instant::now();
-    let worker = match StartWorker::spawn(deps, store, recorder, req, *timeouts) {
+    let attached = deps.attaches_network();
+    let attach_until = attach_deadline(deadline, timeouts);
+    let worker = match StartWorker::spawn(deps, store, recorder, req, *timeouts, attach_until) {
         Ok(w) => w,
         Err(e) => {
             let err = op_err(e);
@@ -939,44 +1031,33 @@ fn start_reporting(
                 let error = op_err(error);
                 report(out, &StartReport::failed(&error));
                 deps.flush_deferred_logs();
-                let Running {
-                    process,
-                    instance,
-                    kill_all_on_init_exit,
-                    placement,
-                    ..
-                } = running;
-                let (disposed, kill_ok) = kill_after_dispose(
-                    dispose(Some(process), None, timeouts),
-                    kill_all_on_init_exit,
-                    req.id(),
-                    placement.as_ref(),
-                );
-                let code = finish_disposed(
+                Err(reclaim_launched(
+                    running,
+                    deps,
                     store,
                     req.id(),
-                    instance,
-                    disposed,
-                    killed_code(kill_ok, error.exit_code().get()),
-                );
-                let code =
-                    NonZeroU8::new(code).unwrap_or_else(|| exit_code_for(ErrorCode::Internal));
-                Err(code)
+                    timeouts,
+                    &error,
+                ))
             }
             Attempt::Started(running) => {
                 // 応答ハブの開始を成功報告の前に済ませる（報告の後に失敗すると、CLI へ成功を返したコンテナを
                 // 回収して非 0 で終えることになるため。失敗なら回収して ERR を報告する。ERR-1・ERR-2・SEC-4）。
                 #[cfg(target_os = "linux")]
-                let running =
-                    match attach_seccomp_before_report(running, store, req.id(), timeouts, out) {
-                        Ok(r) => r,
-                        Err(code) => {
-                            record_start(recorder, started, false);
-                            // 失敗の早期 return でも積んだログを捨てない。
-                            deps.flush_deferred_logs();
-                            return Err(code);
-                        }
-                    };
+                let (running, deps) = match attach_seccomp_before_report(
+                    running,
+                    deps,
+                    store,
+                    req.id(),
+                    timeouts,
+                    out,
+                ) {
+                    Ok(r) => r,
+                    Err(code) => {
+                        record_start(recorder, started, false);
+                        return Err(code);
+                    }
+                };
                 record_start(recorder, started, true);
                 report(
                     out,
@@ -1025,6 +1106,9 @@ fn start_reporting(
             // 作業スレッドがまだ戻らない（放棄は待ちの打ち切りと同じロックの下で記した）。以後に戻った結果は
             // 作業スレッドが後始末する（プロセスの終了まで）。
             log_event("start_worker_abandoned", Some(ErrorCode::Timeout));
+            if attached {
+                tell_network_left(ErrorCode::Timeout);
+            }
         }
     }
     Err(exit_code_for(ErrorCode::Internal))
@@ -1036,16 +1120,17 @@ fn start_reporting(
 #[cfg(target_os = "linux")]
 fn attach_seccomp_before_report(
     running: Running,
+    deps: Box<dyn StartDeps + Send>,
     store: &Arc<dyn StateStore>,
     id: &ContainerId,
     timeouts: &StartTimeouts,
     out: &mut dyn Write,
-) -> Result<Running, NonZeroU8> {
+) -> Result<(Running, Box<dyn StartDeps + Send>), NonZeroU8> {
     let Some(hub) = running.seccomp.clone() else {
-        return Ok(running);
+        return Ok((running, deps));
     };
     if hub.is_attached() {
-        return Ok(running);
+        return Ok((running, deps));
     }
     let attached = match running.process.take_seccomp_listener() {
         Some(listener) => hub.attach(listener),
@@ -1055,11 +1140,29 @@ fn attach_seccomp_before_report(
         )),
     };
     let Err(e) = attached else {
-        return Ok(running);
+        return Ok((running, deps));
     };
     log_event("seccomp_notify_failed", Some(e.code()));
     let error = op_err(e);
     report(out, &StartReport::failed(&error));
+    // 失敗の早期 return でも積んだログを捨てない。
+    deps.flush_deferred_logs();
+    Err(reclaim_launched(running, deps, store, id, timeouts, &error))
+}
+
+/// launch の後に失敗した start のプロセスを回収して `Stopped` を記録し、終了コードを返す（報告の後に呼ぶ）。
+///
+/// 接続は、回収を確かめた後・`Stopped` を記録する前に外す。記録した後だと、作り直された同じ ID の接続を外し得る（SEC-1・D12）。
+/// 切り離しが上限までに戻らないときも、まだ動いていて同じことが起き得るので記録しない（REPAIR-5）。
+#[cfg(target_os = "linux")]
+fn reclaim_launched(
+    running: Running,
+    mut deps: Box<dyn StartDeps + Send>,
+    store: &Arc<dyn StateStore>,
+    id: &ContainerId,
+    timeouts: &StartTimeouts,
+    error: &OciRuntimeError,
+) -> NonZeroU8 {
     let Running {
         process,
         instance,
@@ -1073,15 +1176,28 @@ fn attach_seccomp_before_report(
         id,
         placement.as_ref(),
     );
+    let safe = disposed.0 && kill_ok;
+    let detached = if deps.attaches_network() {
+        run_or_tell_left(
+            "supervisor-net-detach",
+            NETWORK_DETACH_LIMIT,
+            true,
+            move || detach_logged(deps.as_mut(), safe),
+        )
+    } else {
+        Ok(true)
+    };
+    let Ok(detached) = detached else {
+        return exit_code_for(ErrorCode::Internal);
+    };
     let code = finish_disposed(
         store,
         id,
         instance,
         disposed,
-        killed_code(kill_ok, error.exit_code().get()),
+        killed_code(kill_ok && detached, error.exit_code().get()),
     );
-    let code = NonZeroU8::new(code).unwrap_or_else(|| exit_code_for(ErrorCode::Internal));
-    Err(code)
+    NonZeroU8::new(code).unwrap_or_else(|| exit_code_for(ErrorCode::Internal))
 }
 
 /// 報告 1 行を書く（失敗はログに出すだけで、監視・後始末は続ける）。
@@ -1155,16 +1271,43 @@ enum Cleanup {
     ///
     /// 第 3 要素は期限で打ち切った状態 I/O の完了待ちと、遅れて成功した記録の受け渡し口。遅れた Running・pid ありの
     /// 記録は、子の回収を確かめてから照合して Created へ戻す（CORE-2・REPAIR-5）。第 4 要素は
-    /// [`ClaimedStart::shared_pid_cgroup`]（[`release_after_failure`]）。
+    /// [`ClaimedStart::shared_pid_cgroup`]（[`release_after_failure`]）。第 5 要素は netns の接続の状態。
     AfterFailure(
         Arc<dyn ProcessLauncher>,
         Vec<Box<dyn LaunchedProcess>>,
         Arc<LateWrites>,
         Option<CgroupPlacement>,
+        FailedAttachment,
     ),
     /// launch しなかった準備済みの起動権の予約を、報告の後に Created へ戻す（`StateStore` の更新は報告を
     /// 止め得るため報告の前に行わない。REPAIR-5）。戻せたら cgroup を消し、戻せなければ消さない。
-    DiscardClaim(Box<ClaimedStart>),
+    DiscardClaim(Claim),
+}
+
+/// 起動権の予約。netns を network plugin から受け取る構成だけが `Netns`（NET-1・D12）。
+enum Claim {
+    Plain(Box<ClaimedStart>),
+    Netns(Box<ClaimedNetnsStart>),
+}
+
+impl Claim {
+    /// 予約を Created へ戻す。`Netns` は接続を外した後に呼ぶ。
+    fn release(self, store: &dyn StateStore) -> Result<(), OciRuntimeError> {
+        match self {
+            Self::Plain(c) => c.release(store),
+            Self::Netns(c) => c.release(store),
+        }
+    }
+}
+
+/// launch の失敗の後に残る接続（`NetnsLaunchFailure::claim` の有無に対応する。NET-1・D12）。
+enum FailedAttachment {
+    /// 接続していない。
+    None,
+    /// 接続済み。プロセスは無く、予約を握っている（その場で外せる）。
+    Held(Box<ClaimedNetnsStart>),
+    /// 接続済み。プロセスが残り得て、予約も手元に無い（回復して起動権を取り直してから外す）。
+    Lost,
 }
 
 /// 手順 8（`oci_runtime::start`）に要るもの。準備（手順 3〜7）の成功の結果。
@@ -1184,7 +1327,7 @@ struct Prepared {
     /// `--stdin` の指定があるか（入出力の振り分けで stdin の書き込み端の到達を期待する。#4074）。
     stdin_expected: bool,
     /// 起動権の予約済みの状態（bundle の検証・所有ロック・予約の更新は作業スレッドで済ませてある。#1819）。
-    claimed: Box<ClaimedStart>,
+    claimed: Claim,
 }
 
 /// 作業スレッドで行った準備（手順 3〜7）の結果。
@@ -1224,6 +1367,7 @@ impl StartWorker {
         recorder: &Arc<OpRecorder>,
         req: &StartRequest,
         timeouts: StartTimeouts,
+        attach_until: Instant,
     ) -> Result<Self, TraitError> {
         let shared = Arc::new((Mutex::new(WorkerSlot::Pending), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
@@ -1234,7 +1378,14 @@ impl StartWorker {
             .name(START_WORKER_NAME.into())
             .spawn(move || {
                 let mut deps = deps;
-                let outcome = prepare_start(deps.as_mut(), &store, &recorder, &req, &timeouts);
+                let outcome = prepare_start(
+                    deps.as_mut(),
+                    &store,
+                    &recorder,
+                    &req,
+                    &timeouts,
+                    attach_until,
+                );
                 let (lock, cvar) = &*worker_shared;
                 let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 if matches!(*slot, WorkerSlot::Abandoned) {
@@ -1354,11 +1505,23 @@ fn run_bounded<F>(name: &str, limit: Duration, f: F) -> bool
 where
     F: FnOnce() -> bool + Send + 'static,
 {
+    run_within(name, limit, f).unwrap_or(false)
+}
+
+/// [`run_bounded`] の本体。`f` の結果を得られなかったときは、時間切れを `Timeout`、panic を `Internal` で返す。
+fn run_within<F>(name: &str, limit: Duration, f: F) -> Result<bool, ErrorCode>
+where
+    F: FnOnce() -> bool + Send + 'static,
+{
+    use std::sync::mpsc::RecvTimeoutError;
     let (tx, rx) = std::sync::mpsc::channel();
     spawn_or_run(name, move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(limit).unwrap_or(false)
+    rx.recv_timeout(limit).map_err(|e| match e {
+        RecvTimeoutError::Timeout => ErrorCode::Timeout,
+        RecvTimeoutError::Disconnected => ErrorCode::Internal,
+    })
 }
 
 /// 後始末が CDI の hook の作業ディレクトリの削除にかける上限（CDI は Linux だけ。GPU-2）。
@@ -1415,6 +1578,7 @@ fn cleanup_after_report(
     timeouts: &StartTimeouts,
     cleanup: Cleanup,
 ) -> bool {
+    let attached = deps.attaches_network();
     match cleanup {
         Cleanup::Nothing => true,
         // 状態ルートにある hook の作業ディレクトリも消すため、これも期限つきで待つ。
@@ -1427,36 +1591,55 @@ fn cleanup_after_report(
             // `release` は `StateStore::update` を同期実行する。解放と、成功した場合の cgroup の削除を同じ作業
             // スレッドで行い、期限後に遅れて解放が成功しても cgroup が Created の記録つきで残らないようにする。
             let store = Arc::clone(store);
-            let confirmed = run_bounded(
+            let confirmed = run_or_tell_left(
                 "supervisor-claim-release",
                 crate::start_contract::result_deadline(timeouts),
+                attached,
                 move || {
+                    // 接続も同じ理由で、予約を握っている間に外す（SEC-1・D12）。
+                    let detached = detach_logged(deps.as_mut(), true);
                     // 生成物は所有ロック（予約）を握っている間に消す。手放した後だと、並行する start が作り直した
                     // 生成物を消し得る（CORE-2・SEC-1）。失敗はログへ残す。
                     if let Err(e) = deps.release_network() {
                         log_event("etc_files_release_failed", Some(e.code()));
                     }
                     if claimed.release(store.as_ref()).is_ok() {
-                        release_logged(deps.as_mut())
+                        release_logged(deps.as_mut()) && detached
                     } else {
                         // 予約が残り得る。cgroup は消さない。
                         log_event("start_claim_release_failed", Some(ErrorCode::Internal));
                         false
                     }
                 },
-            );
+            )
+            .unwrap_or(false);
             if !confirmed {
                 log_event("start_claim_release_unconfirmed", Some(ErrorCode::Internal));
             }
             confirmed
         }
-        Cleanup::AfterFailure(launcher, pending, late, shared) => {
+        Cleanup::AfterFailure(launcher, pending, late, shared, attachment) => {
             let (store, id, timeouts_owned) = (Arc::clone(store), id.clone(), *timeouts);
-            let confirmed = run_bounded(
+            let detach_limit = if attached {
+                NETWORK_DETACH_LIMIT
+            } else {
+                Duration::ZERO
+            };
+            let confirmed = run_or_tell_left(
                 "supervisor-cleanup",
-                after_failure_limit(timeouts),
+                after_failure_limit(timeouts).saturating_add(detach_limit),
+                attached,
                 move || {
-                    let settled = settle_after_late_writes(
+                    let lost = matches!(attachment, FailedAttachment::Lost);
+                    let mut detached = true;
+                    if let FailedAttachment::Held(claim) = attachment {
+                        detached = detach_logged(deps.as_mut(), true);
+                        // 遅れて確定した記録があると失敗する。その記録と予約は直後の確認が直す。
+                        if let Err(e) = claim.release(store.as_ref()) {
+                            log_event("start_claim_release_failed", Some(e.code()));
+                        }
+                    }
+                    let mut settled = settle_after_late_writes(
                         store.as_ref(),
                         &launcher,
                         &id,
@@ -1464,6 +1647,13 @@ fn cleanup_after_report(
                         pending,
                         &late,
                     );
+                    if lost {
+                        (detached, settled) = if settled {
+                            reclaim_and_detach(deps.as_mut(), store.as_ref(), &launcher, &id)
+                        } else {
+                            (detach_logged(deps.as_mut(), false), false)
+                        };
+                    }
                     let kill = |p: &CgroupPlacement| {
                         crate::pid_share::kill_remaining(&id, Some(p)).is_ok()
                     };
@@ -1473,9 +1663,10 @@ fn cleanup_after_report(
                         // 解放済みで、並行する delete → 同じ ID の create / start が作った別世代の bind 元を消し得るため
                         // （CORE-2・CORE-3・SEC-1）。残りは delete か次の start の準備（予約を握って作り直す）が消す。
                         release_cgroup_logged(deps.as_mut())
-                    })
+                    }) && detached
                 },
-            );
+            )
+            .unwrap_or(false);
             if !confirmed {
                 log_event(
                     "start_cleanup_unbounded_or_failed",
@@ -1487,6 +1678,26 @@ fn cleanup_after_report(
     }
 }
 
+/// 回復で手放した起動権を取り直し、握ったまま接続を外して戻す（NET-1・SEC-1・D12）。
+///
+/// 取り直せない（並行する start が居る等）なら外さない。残った接続は次の start の attach が片付ける。
+/// 戻り値は（接続を外せたか, 予約を戻せたか）。後者が `false` なら予約が残り得るので、cgroup を消さない（CORE-2）。
+fn reclaim_and_detach(
+    deps: &mut dyn StartDeps,
+    store: &dyn StateStore,
+    launcher: &Arc<dyn ProcessLauncher>,
+    id: &ContainerId,
+) -> (bool, bool) {
+    let req = StartRequest::new(id.clone());
+    let claim = claim_start_awaiting_netns(store, launcher.as_ref(), &req);
+    let detached = detach_logged(deps, claim.is_ok());
+    let released = claim.and_then(|c| c.release(store));
+    if let Err(e) = &released {
+        log_event("start_claim_release_failed", Some(e.code()));
+    }
+    (detached, released.is_ok())
+}
+
 /// 手順 3〜7（作業スレッドで実行）。後始末は行わず、要る後始末の種類を返す。
 ///
 /// 成功経路では [`log_event`] を呼ばない（手順 8 の前に常駐スレッドを作らない。モジュール doc）。
@@ -1496,6 +1707,7 @@ fn prepare_start(
     recorder: &Arc<OpRecorder>,
     req: &StartRequest,
     timeouts: &StartTimeouts,
+    attach_until: Instant,
 ) -> PrepareOutcome {
     deps.use_recorder(recorder);
     let fail = |e: TraitError, cleanup: Cleanup| PrepareOutcome::Failed {
@@ -1580,8 +1792,13 @@ fn prepare_start(
     let launcher: Arc<dyn ProcessLauncher> = capturing.clone();
     // 起動権の予約（状態の読み取り・bundle の検証・所有ロック・予約の更新）。ファイル I/O を含むため、入口が期限で
     // 待ち切れる作業スレッドで行う。ここまでで launcher は呼ばない（REPAIR-5・CORE-2）。
-    let claimed = match claim_start(store, launcher.as_ref(), req) {
-        Ok(c) => Box::new(c),
+    let claimed = if deps.attaches_network() {
+        claim_start_awaiting_netns(store, launcher.as_ref(), req).map(|c| Claim::Netns(Box::new(c)))
+    } else {
+        claim_start(store, launcher.as_ref(), req).map(|c| Claim::Plain(Box::new(c)))
+    };
+    let mut claimed = match claimed {
+        Ok(c) => c,
         // 予約は取れていない（状態は Created のまま）。作った cgroup だけを消す。
         Err(e) => {
             return PrepareOutcome::Failed {
@@ -1617,6 +1834,19 @@ fn prepare_start(
                 )),
             };
             // 予約は報告の後に戻す（ここでは I/O を足さない）。
+            return PrepareOutcome::Failed {
+                error,
+                cleanup: Cleanup::DiscardClaim(claimed),
+            };
+        }
+    }
+    // ネットワークへの接続と参加先の固定（NET-1・D12）。同じ ID の世代を確かめた後、予約を握ったまま行う。
+    if let Claim::Netns(claim) = &mut claimed {
+        let pinned = deps
+            .attach_network(req.id(), attach_until)
+            .map_err(op_err)
+            .and_then(|target| claim.pin_netns_join(launcher.as_ref(), &target));
+        if let Err(error) = pinned {
             return PrepareOutcome::Failed {
                 error,
                 cleanup: Cleanup::DiscardClaim(claimed),
@@ -1668,9 +1898,26 @@ fn launch_prepared(
     });
     let bounded = DeadlineStore::new(Arc::clone(store_arc), until);
     let late = bounded.late_writes();
-    let shared = claimed.shared_pid_cgroup().cloned();
+    let (shared, launched) = match claimed {
+        Claim::Plain(c) => {
+            let shared = c.shared_pid_cgroup().cloned();
+            let launched = launch_claimed(&bounded, recorder, &launcher, *c, timeouts);
+            (shared, launched.map_err(|e| (e, FailedAttachment::None)))
+        }
+        // pod の pid namespace の共有（`--pid-target`）は特権の経路では拒否済みなので、共有の配置は無い。
+        Claim::Netns(c) => {
+            let launched = c.launch(&bounded, recorder, &launcher, timeouts);
+            let launched = launched.map_err(|f| {
+                let left = f
+                    .claim
+                    .map_or(FailedAttachment::Lost, FailedAttachment::Held);
+                (f.error, left)
+            });
+            (None, launched)
+        }
+    };
     // 8（予約は作業スレッドで済ませてある。ここは launcher の呼び出しと Running の記録だけ）
-    match launch_claimed(&bounded, recorder, &launcher, *claimed, timeouts) {
+    match launched {
         Ok(started) => {
             let kill_all_on_init_exit = started.shares_pod_pid_namespace();
             let (record, process) = started.into_parts();
@@ -1739,9 +1986,9 @@ fn launch_prepared(
         // 記録の失敗後に terminate も失敗・超過した場合、core はハンドルを未回収レジストリに残して返す。
         // レジストリが空でも、core の後始末スレッドがハンドルを保持中・予約が Running のまま残る場合があるため、
         // 報告の後に状態と core の予約の解放を確かめてから cgroup を消す（CORE-1・CORE-2・CORE-3）。
-        Err(e) => Attempt::Failed {
-            error: e,
-            cleanup: Cleanup::AfterFailure(launcher, take_unreaped_processes(), late, shared),
+        Err((error, left)) => Attempt::Failed {
+            error,
+            cleanup: Cleanup::AfterFailure(launcher, take_unreaped_processes(), late, shared, left),
         },
     }
 }
@@ -7204,6 +7451,432 @@ mod tests {
         }
     }
 
+    /// NET-1・REPAIR-5・D15: 接続の期限は、起動の期限から launch の見込み（39.45 秒）・スレッドの消滅の待ち（1 秒）・報告
+    /// （1 秒）を引いた所。既定の上限では起動から 15.45 秒後になる。期限が無い・足りないなら接続を始めさせない。
+    #[test]
+    fn net1_repair5_3074_attach_deadline_leaves_time_to_launch() {
+        let (limits, now) = (StartTimeouts::default(), Instant::now());
+        let total = crate::start_contract::result_deadline(&limits);
+        assert_eq!(total, Duration::from_millis(56_900));
+        let until = attach_deadline(now.checked_add(total), &limits);
+        assert_eq!(until - now, Duration::from_millis(15_450));
+        assert!(attach_deadline(None, &limits) <= Instant::now());
+        assert!(attach_deadline(Some(now), &limits) <= Instant::now());
+    }
+
+    /// NET-1・REPAIR-5・D15: 切り離しの上限は、往復 10 秒・終了の待ち 9.5 秒・監査の待ちの合計を下回らず、予約を戻す後始末の
+    /// 枠（既定で 56.9 秒）に収まる。戻らない切り離しは上限で打ち切り、時間切れとして返す。
+    #[test]
+    fn net1_repair5_3074_detach_limit_covers_the_worst_case_and_is_enforced() {
+        let worst =
+            Duration::from_millis(19_500) + fandhe_container_core::audit_log::RECORD_WAIT_LIMIT;
+        assert_eq!(worst, Duration::from_millis(30_950));
+        assert!(NETWORK_DETACH_LIMIT > worst);
+        let frame = crate::start_contract::result_deadline(&StartTimeouts::default());
+        assert!(NETWORK_DETACH_LIMIT < frame);
+
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let got = run_or_tell_left("test-detach", Duration::from_millis(50), true, move || {
+            blocked.recv().is_ok()
+        });
+        assert_eq!(got, Err(ErrorCode::Timeout));
+        drop(release);
+    }
+
+    /// 起動の後の失敗と、接続（NET-1・D12）の巻き戻しの順。
+    #[cfg(target_os = "linux")]
+    mod attached_rollback {
+        use super::*;
+        use fandhe_container_core::oci_runtime::{LaunchNetworkMode, LaunchSpec, ProcessExit};
+
+        /// 呼ばれた順と、切り離しの時点の状態の記録。
+        type Log = Arc<Mutex<Vec<String>>>;
+
+        fn push(log: &Log, what: impl Into<String>) {
+            log.lock().unwrap().push(what.into());
+        }
+
+        fn state_of(store: &dyn StateStore) -> String {
+            let rec = store
+                .get(&GetStateRequest::new(ContainerId::new("c1").unwrap()))
+                .unwrap();
+            let status = rec.status();
+            format!(
+                "{:?}/{:?}",
+                status.state(),
+                status.pid().map(NonZeroU32::get)
+            )
+        }
+
+        /// 切り離しと cgroup の解放を、そのときの状態の記録とともに控える deps。
+        struct Attached {
+            log: Log,
+            store: Arc<dyn StateStore>,
+            fails: bool,
+            /// `true` なら切り離しが panic する（結果を返さずに終わる）。
+            panics: bool,
+            /// `true` なら切り離しの間に記録の revision が進み、その後の予約の解放が失敗する。
+            overtaken: bool,
+        }
+
+        impl StartDeps for Attached {
+            fn check_launcher_available(&self) -> Result<(), TraitError> {
+                unreachable!()
+            }
+            fn prepare_cgroup(
+                &mut self,
+                _: &dyn StateStore,
+                _: &StateRecord,
+            ) -> Result<Option<StateRevision>, TraitError> {
+                unreachable!()
+            }
+            fn build_audit_sink(&mut self) -> Result<(), TraitError> {
+                unreachable!()
+            }
+            fn build_launcher(&mut self) -> Result<Arc<dyn ProcessLauncher>, TraitError> {
+                unreachable!()
+            }
+            fn attaches_network(&self) -> bool {
+                true
+            }
+            fn detach_network(&mut self) -> Result<(), TraitError> {
+                push(&self.log, format!("detach {}", state_of(&*self.store)));
+                assert!(!self.panics, "detach panicked");
+                if self.overtaken {
+                    let id = ContainerId::new("c1").unwrap();
+                    let rec = self.store.get(&GetStateRequest::new(id))?;
+                    let same = UpdateStateRequest::new(rec.status().clone(), rec.revision());
+                    self.store.update(&same)?;
+                }
+                if self.fails {
+                    return Err(TraitError::new(ErrorCode::Timeout, "detach failed"));
+                }
+                Ok(())
+            }
+            fn release_cgroup(&mut self) -> Result<(), TraitError> {
+                push(&self.log, format!("release {}", state_of(&*self.store)));
+                Ok(())
+            }
+        }
+
+        /// 参加先を後から受け取る launcher。プロセスが残っていないことの確認は `gone` に従う。
+        struct Joining {
+            log: Log,
+            gone: bool,
+        }
+
+        impl ProcessLauncher for Joining {
+            fn network_mode(&self) -> LaunchNetworkMode {
+                LaunchNetworkMode::JoinPinned
+            }
+            fn launch(
+                &self,
+                _: &LaunchSpec,
+                _: Duration,
+            ) -> Result<Box<dyn LaunchedProcess>, TraitError> {
+                unreachable!()
+            }
+            fn confirm_no_process(&self, _: &ContainerId, _: Duration) -> Result<(), TraitError> {
+                push(&self.log, "confirm");
+                if self.gone {
+                    return Ok(());
+                }
+                Err(TraitError::new(ErrorCode::Internal, "cannot confirm"))
+            }
+        }
+
+        /// 作成済みのコンテナと、そのストア・launcher・記録。一時領域は戻り値が持つ。
+        struct Case {
+            store: Arc<dyn StateStore>,
+            launcher: Arc<dyn ProcessLauncher>,
+            log: Log,
+            id: ContainerId,
+            scratch: crate::scratch_root::ScratchDir,
+        }
+
+        impl Case {
+            fn new(gone: bool) -> Self {
+                let scratch =
+                    crate::scratch_root::ScratchDir::new("sup-attached", Duration::from_secs(10));
+                let bundle = scratch.path().join("b");
+                std::fs::create_dir_all(bundle.join("rootfs")).unwrap();
+                std::fs::write(
+                    bundle.join("config.json"),
+                    r#"{"ociVersion":"1.2.0","root":{"path":"rootfs"},
+"process":{"user":{"uid":0,"gid":0},"args":["/bin/true"],"cwd":"/"},
+"linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"user"},{"type":"uts"},{"type":"ipc"}]}}"#,
+                )
+                .unwrap();
+                // 予約はプロセス内で ID ごとに 1 つなので、並行する試験と重ならない ID にする。
+                static NEXT: AtomicU32 = AtomicU32::new(0);
+                let id = format!("attached-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+                let id = ContainerId::new(id).unwrap();
+                let status = ContainerStatus::created(id.clone(), None);
+                let rec = StateRecord::new(status, bundle, StateRevision::from_raw(1)).unwrap();
+                let log = Log::default();
+                Self {
+                    store: Arc::new(OneRecord(Mutex::new(rec.with_cgroup(test_placement())))),
+                    launcher: Arc::new(Joining {
+                        log: log.clone(),
+                        gone,
+                    }),
+                    log,
+                    id,
+                    scratch,
+                }
+            }
+
+            fn claim(&self) -> Box<ClaimedNetnsStart> {
+                let req = StartRequest::new(self.id.clone());
+                let claim = claim_start_awaiting_netns(&*self.store, &*self.launcher, &req);
+                Box::new(claim.expect("claim"))
+            }
+
+            fn deps(&self, fails: bool) -> Box<Attached> {
+                Box::new(Attached {
+                    log: self.log.clone(),
+                    store: self.store.clone(),
+                    fails,
+                    panics: false,
+                    overtaken: false,
+                })
+            }
+
+            /// launch の失敗の後始末。
+            fn clean_up(&self, left: FailedAttachment, detach_fails: bool) -> bool {
+                self.clean_up_with(left, self.deps(detach_fails))
+            }
+
+            fn clean_up_with(&self, left: FailedAttachment, deps: Box<Attached>) -> bool {
+                let late = Arc::new(LateWrites::default());
+                let cleanup =
+                    Cleanup::AfterFailure(self.launcher.clone(), Vec::new(), late, None, left);
+                let limits = StartTimeouts::default();
+                cleanup_after_report(deps, &self.store, &self.id, &limits, cleanup)
+            }
+
+            /// `confirm`（回数は回復の内訳で変わる）を除いた記録と、最後の状態。
+            fn result(&self) -> (Vec<String>, String) {
+                let log = self.log.lock().unwrap();
+                let log = log.iter().filter(|l| *l != "confirm").cloned().collect();
+                (log, state_of(&*self.store))
+            }
+        }
+
+        const HELD: &str = "Running/None";
+
+        /// NET-1・CORE-2・SEC-1: プロセスを残さない launch の失敗では、予約を握ったまま切り離し、予約を戻してから cgroup を
+        /// 消す。切り離しに失敗したら後始末は未完了（終了コードは INTERNAL）だが、予約は戻り、次の起動権を取れる。
+        #[test]
+        fn net1_core2_3074_launch_failure_detaches_while_reserved() {
+            for fails in [false, true] {
+                let case = Case::new(true);
+                let held = FailedAttachment::Held(case.claim());
+                assert_eq!(state_of(&*case.store), HELD);
+                assert_eq!(case.clean_up(held, fails), !fails);
+                let (log, state) = case.result();
+                assert_eq!(log, ["detach Running/None", "release Created/None"]);
+                assert_eq!(state, "Created/None");
+                case.claim().release(&*case.store).expect("release");
+            }
+        }
+
+        /// NET-1・CORE-2・SEC-1: プロセスが残り得る失敗では、不在を確かめて予約を戻し、起動権を取り直して握ってから切り離す。
+        #[test]
+        fn net1_core2_3074_lost_reservation_is_taken_again_before_detach() {
+            for fails in [false, true] {
+                let case = Case::new(true);
+                // 予約の記録だけを残して手元の予約を失う（launch がプロセスを残し得たときと同じ）。
+                drop(case.claim());
+                assert_eq!(state_of(&*case.store), HELD);
+                assert_eq!(case.clean_up(FailedAttachment::Lost, fails), !fails);
+                assert_eq!(case.log.lock().unwrap()[0], "confirm");
+                let (log, state) = case.result();
+                assert_eq!(log, ["detach Running/None", "release Created/None"]);
+                assert_eq!(state, "Created/None");
+            }
+        }
+
+        /// CORE-2・NET-1・SEC-1: 予約を戻せたと確かめられなければ、cgroup を消さない（予約が残るなら cgroup も残る）。
+        #[test]
+        fn core2_net1_3074_cgroup_is_kept_while_the_reservation_may_remain() {
+            let overtaken = |case: &Case| {
+                let mut deps = case.deps(false);
+                deps.overtaken = true;
+                deps
+            };
+            let detach = || vec!["detach Running/None".to_owned()];
+
+            // 取り直した予約を戻せない。
+            let case = Case::new(true);
+            drop(case.claim());
+            assert!(!case.clean_up_with(FailedAttachment::Lost, overtaken(&case)));
+            assert_eq!(case.result(), (detach(), HELD.into()));
+
+            // 予約を取り直せない（bundle が壊れた）。
+            let case = Case::new(true);
+            drop(case.claim());
+            std::fs::remove_file(case.scratch.path().join("b/config.json")).unwrap();
+            assert!(!case.clean_up(FailedAttachment::Lost, false));
+            assert_eq!(case.result(), (vec![], "Created/None".into()));
+
+            // launch の前の失敗で、予約を戻せない。
+            let case = Case::new(true);
+            let cleanup = Cleanup::DiscardClaim(Claim::Netns(case.claim()));
+            let (deps, limits) = (overtaken(&case), StartTimeouts::default());
+            assert!(!cleanup_after_report(
+                deps,
+                &case.store,
+                &case.id,
+                &limits,
+                cleanup
+            ));
+            assert_eq!(case.result(), (detach(), HELD.into()));
+
+            // 握ったままの予約を戻せないときは、直後の確認が戻す。戻せたときだけ cgroup を消す。
+            for gone in [true, false] {
+                let case = Case::new(gone);
+                let held = FailedAttachment::Held(case.claim());
+                assert_eq!(case.clean_up_with(held, overtaken(&case)), gone);
+                let (mut log, mut state) = (detach(), HELD);
+                if gone {
+                    log.push("release Created/None".to_owned());
+                    state = "Created/None";
+                }
+                assert_eq!(case.result(), (log, state.into()));
+            }
+        }
+
+        /// NET-1・SEC-1: プロセスの不在を確かめられない・起動権を取り直せない（別の start が動かしている）なら、切り離さない。
+        #[test]
+        fn net1_sec1_3074_attachment_is_kept_when_a_process_may_run() {
+            let case = Case::new(false);
+            drop(case.claim());
+            assert!(!case.clean_up(FailedAttachment::Lost, false));
+            assert_eq!(case.result(), (vec![], HELD.into()));
+
+            let case = Case::new(true);
+            let status = ContainerStatus::running(case.id.clone(), NonZeroU32::new(43));
+            let update = UpdateStateRequest::new(status, StateRevision::from_raw(1));
+            case.store.update(&update).expect("running");
+            let mut deps = case.deps(false);
+            let reclaimed =
+                reclaim_and_detach(deps.as_mut(), &*case.store, &case.launcher, &case.id);
+            assert_eq!(reclaimed, (false, false));
+            assert_eq!(case.result(), (vec![], "Running/Some(43)".into()));
+        }
+
+        /// 回収の結果を選べるプロセス（pid 43）。
+        struct Launched {
+            log: Log,
+            reaped: bool,
+        }
+
+        impl LaunchedProcess for Launched {
+            fn pid(&self) -> NonZeroU32 {
+                NonZeroU32::new(43).unwrap()
+            }
+            fn wait(&self, _: Duration) -> Result<Option<ProcessExit>, TraitError> {
+                Ok(None)
+            }
+            fn terminate(&self, _: Duration) -> Result<(), TraitError> {
+                push(&self.log, "terminate");
+                if self.reaped {
+                    return Ok(());
+                }
+                Err(TraitError::new(ErrorCode::Timeout, "not reaped"))
+            }
+        }
+
+        /// 起動済み（pid 43）の記録を持つ `case` の、launch の後の失敗の回収。
+        fn reclaim(case: &Case, reaped: bool, deps: Box<Attached>) -> NonZeroU8 {
+            let status = ContainerStatus::running(case.id.clone(), NonZeroU32::new(43));
+            let update = UpdateStateRequest::new(status, StateRevision::from_raw(1));
+            case.store.update(&update).expect("running");
+            let log = case.log.clone();
+            let running = Running {
+                process: Box::new(Launched { log, reaped }),
+                relauncher: Arc::new(NoSpecRelauncher),
+                instance: test_instance(),
+                logs: None,
+                seccomp: None,
+                kill_all_on_init_exit: false,
+                placement: None,
+            };
+            let error = op_err(TraitError::new(ErrorCode::Timeout, "failed after launch"));
+            let limits = StartTimeouts::default();
+            reclaim_launched(running, deps, &case.store, &case.id, &limits, &error)
+        }
+
+        /// NET-1・SEC-1・REPAIR-5: 切り離しの結果を得られなければ、まだ動いていて作り直した同じ ID の接続を外し得るので、
+        /// `Stopped` を記録しない。予約を握った後始末でも未完了とし、予約を手放さない。
+        #[test]
+        fn net1_sec1_3074_unconfirmed_detach_never_gives_up_the_record() {
+            let case = Case::new(true);
+            let mut deps = case.deps(false);
+            deps.panics = true;
+            let got = reclaim(&case, true, deps);
+            assert_eq!(got, exit_code_for(ErrorCode::Internal));
+            let detach = "detach Running/Some(43)";
+            let want = vec!["terminate".to_owned(), detach.to_owned()];
+            assert_eq!(case.result(), (want, "Running/Some(43)".into()));
+
+            let case = Case::new(true);
+            let mut deps = case.deps(false);
+            deps.panics = true;
+            let cleanup = Cleanup::DiscardClaim(Claim::Netns(case.claim()));
+            let limits = StartTimeouts::default();
+            assert!(!cleanup_after_report(
+                deps,
+                &case.store,
+                &case.id,
+                &limits,
+                cleanup
+            ));
+            assert_eq!(case.result().0, ["detach Running/None"]);
+        }
+
+        /// NET-1・SEC-1・CORE-2: launch の後の失敗では、プロセスを回収し、`Stopped` を記録する前に切り離す。回収できなければ
+        /// 切り離さない。切り離しに失敗したら `Stopped` は記録し、終了コードを INTERNAL にする。
+        #[test]
+        fn net1_sec1_3074_launched_process_is_reaped_before_detach() {
+            let timeout = exit_code_for(ErrorCode::Timeout);
+            let internal = exit_code_for(ErrorCode::Internal);
+            let detach = "detach Running/Some(43)";
+            for (reaped, fails, want, code, state) in [
+                (
+                    true,
+                    false,
+                    vec!["terminate", detach],
+                    timeout,
+                    "Stopped/None",
+                ),
+                (
+                    true,
+                    true,
+                    vec!["terminate", detach],
+                    internal,
+                    "Stopped/None",
+                ),
+                (
+                    false,
+                    false,
+                    vec!["terminate", "terminate"],
+                    internal,
+                    "Running/Some(43)",
+                ),
+            ] {
+                let case = Case::new(true);
+                let got = reclaim(&case, reaped, case.deps(fails));
+                assert_eq!(got, code, "{reaped} {fails}");
+                assert_eq!(
+                    case.result(),
+                    (want.iter().map(|s| s.to_string()).collect(), state.into())
+                );
+            }
+        }
+    }
+
     /// プロセス数の上限でスレッドを 1 本も作れないときの回収と記録（SUP-1・CORE-1・SEC-4・REPAIR-5・#5763）。
     /// 上限はプロセス全体に効くため、各試験は自分だけを走らせる子プロセスの中で本体を動かす。
     #[cfg(target_os = "linux")]
@@ -7343,7 +8016,14 @@ mod tests {
                 };
                 let mut out = Vec::new();
                 let limits = StartTimeouts::default();
-                let got = attach_seccomp_before_report(running, &store, &id, &limits, &mut out);
+                let got = attach_seccomp_before_report(
+                    running,
+                    Box::new(Release(calls.clone())),
+                    &store,
+                    &id,
+                    &limits,
+                    &mut out,
+                );
                 assert_eq!(got.err().map(NonZeroU8::get), Some(1));
                 let out = String::from_utf8(out).unwrap();
                 assert_eq!(
@@ -7370,6 +8050,7 @@ mod tests {
                     vec![Box::new(Counted(calls.clone(), 0))],
                     Arc::new(LateWrites::default()),
                     None,
+                    FailedAttachment::None,
                 );
                 let (deps, limits) = (Release(calls.clone()), StartTimeouts::default());
                 assert!(cleanup_after_report(

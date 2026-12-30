@@ -682,9 +682,9 @@ jobs:
     # 上限 35 分のジョブは補助より先に取り消される。分けた部分では約 7〜9 分に始まるため、計算では watchdog は
     # 先に効く。分けない 1 本では約 29〜35 分に始まるため、watchdog よりも先に取り消される（2026-12-30 の実測。#6109）
     # arm64 の Linux の leg（ubuntu-24.04-arm。#4807）は `matrix.os == 'ubuntu-latest'` に当たらないため 60 分になる。
-    # 例外は workflow_dispatch で repeat-user-scope と repeat-os=ubuntu-24.04-arm を選んだときの 90 分（#5643）。
-    # 委譲スコープの繰り返しはジョブ開始から約 32〜34 分後に始まり、後続が約 5 分（2026-12-20 の main の run 3 件）かかるため。
-    # 守る関係: ステップ上限 45 分 <= ジョブ上限 90 分 - 開始 約 34 分 - 後続 約 5 分 - 余裕 約 6 分
+    # 例外は workflow_dispatch で repeat-user-scope と repeat-os=ubuntu-24.04-arm を選んだときの 100 分（#5643・#6109）。
+    # 委譲スコープの繰り返しはジョブ開始から約 35〜37 分後に始まり、後続が約 5 分（2026-12-30 の legs=all の run 3 件）
+    # かかるため。守る関係: ステップ上限 45 分 <= ジョブ上限 100 分 - 開始 約 37 分 - 後続 約 5 分 - 余裕 約 13 分
     # x86_64 の ubuntu を部分に分けた leg（pull_request・push・workflow_dispatch の legs=all）も上の ubuntu の 35 分の
     # まま。最長の部分 real-machine は 846〜1039 秒（2026-12-30 時点の main の成功 run の直近 8 件）で 17 分以上残る。
     # 分けない 1 本は 1764〜2082 秒・打ち切り 1 件（legs=all の 6 件）で余裕が無い（#6109）。上の繰り返しの開始時刻は
@@ -699,7 +699,7 @@ jobs:
       || matrix.os == 'ubuntu-24.04-arm'
       && github.event_name == 'workflow_dispatch' && inputs.repeat-user-scope
       && inputs.repeat-os == 'ubuntu-24.04-arm'
-      && 90
+      && 100
       || (matrix.os == 'ubuntu-latest'
       && !(github.event_name == 'workflow_dispatch'
       && (inputs.repeat-test != '' || inputs.repeat-test-bin != '' || inputs.repeat-parallel || inputs.repeat-user-scope

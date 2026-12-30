@@ -91,7 +91,7 @@ struct Proven<'a, D> {
     endpoint: &'a EndpointId,
     /// 接続の所有トークン。
     token: &'a str,
-    /// host veth の名前と、残っていればその ifindex。
+    /// host veth の接続時の名前（報告用）と、残っていればその ifindex。
     veth: Option<(IfName, Option<IfIndex>)>,
     /// 固定した pin の置き場と、そのパス（報告用）。
     dir: Option<(D, PathBuf)>,
@@ -199,17 +199,24 @@ fn prove_resources<'a, O: PendingAttachOps>(
     })
 }
 
-/// 名前 `host` の link が `token` の接続の host veth なら ifindex、無ければ `None`。
+/// `token` の接続の host veth が残っていれば ifindex、無ければ `None`。`host` から名前を変えられていても見つける。
 fn prove_veth<O: PendingAttachOps>(
     ops: &O,
     realized: &RealizedRecord,
     host: &IfName,
     token: &str,
 ) -> Result<Option<IfIndex>, NetError> {
-    let link = match ops.link_attachment(host) {
-        Err(e) if e.code() == NetErrorCode::NotFound => return Ok(None),
-        Err(e) => return Err(unproven("host veth cannot be read", Some(&e))),
-        Ok(link) => link,
+    let links = find_host_veth(ops, host, token)
+        .map_err(|e| unproven("host veth cannot be read", Some(&e)))?;
+    let link = match links.as_slice() {
+        [] => return Ok(None),
+        [link] => link,
+        _ => {
+            return Err(unproven(
+                "host veth ownership token is on several links",
+                None,
+            ));
+        }
     };
     if link.alias.as_deref() != Some(token) {
         return Err(unproven("host veth ownership not proven", None));

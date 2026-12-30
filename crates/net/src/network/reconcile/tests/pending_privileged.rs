@@ -21,7 +21,7 @@ const T: Duration = Duration::from_secs(10);
 /// 子役へ、親の network namespace（子が隔離されたことの確認用）と置き場を渡す。
 const PARENT_NS: &str = "FANDHE_NET_RECLAIM_PARENT_NS";
 const BASE: &str = "FANDHE_NET_RECLAIM_BASE";
-const OK_LINE: &str = "net1_5833: ok reclaimed=3 refused=3 sibling=kept claim=reclaimed";
+const OK_LINE: &str = "net1_5833: ok reclaimed=4 refused=3 sibling=kept claim=reclaimed";
 
 fn net_ns() -> String {
     let link = std::fs::read_link("/proc/self/ns/net").unwrap();
@@ -88,7 +88,7 @@ fn unclaimed(guard: &NetworkLockGuard<'_>, id: &MemberId) -> FailedAttachClaim {
     claim
 }
 
-/// NET-1・SEC-1・REPAIR-4・#5833: 全部・pin だけ・bridge につながる前の veth のどれが残っても回収でき、同じアドレスで
+/// NET-1・SEC-1・REPAIR-4・#5833: 全部・pin だけ・bridge につながる前の veth・名前を変えられた veth のどれが残っても回収でき、同じアドレスで
 /// 接続し直せる。実体が無く記録だけのときも成功する。
 /// veth の別名・master・pin の所有記録のどれかが違えば何も消さない。ポートを公開した別の接続は残る。
 /// 請求書だけが残った接続も同じ（#5834）。期限切れなら何も消さない（REPAIR-5）。
@@ -157,7 +157,7 @@ fn child(base: &Path) {
     };
 
     let mut address = None;
-    for crash in ["all", "pin-only", "no-master"] {
+    for crash in ["all", "pin-only", "no-master", "renamed"] {
         let attached = attach("c1", Vec::new());
         assert_eq!(*address.get_or_insert(attached.address), attached.address);
         drop(attached);
@@ -166,6 +166,10 @@ fn child(base: &Path) {
         match crash {
             "pin-only" => ip_ok(&["link", "del", veth]),
             "no-master" => ip_ok(&["link", "set", veth, "nomaster"]),
+            "renamed" => {
+                ip_ok(&["link", "set", veth, "name", "moved0"]);
+                assert!(link("moved0").is_some());
+            }
             _ => {
                 let refused = |what: &str| {
                     let before = (link(veth), std::fs::read(&owned).unwrap());
@@ -220,7 +224,7 @@ fn child(base: &Path) {
             ],
             "{crash}"
         );
-        assert_eq!(link(veth), None, "{crash}");
+        assert_eq!((link(veth), link("moved0")), (None, None), "{crash}");
         assert!(!pin.exists() && !owned.exists(), "{crash}");
         assert!(guard.member_intents().unwrap().is_empty(), "{crash}");
         // 記録だけが残り実体が無いときも成功し、記録を消す。

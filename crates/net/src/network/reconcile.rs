@@ -31,7 +31,7 @@
 //! （アドレスは続く `rebuild_ipam` で空きへ戻る）。
 //! 1. 同じ ID の確定記録があり同一性が一致する: 冗長な意図記録（`commit_member` の後に落ちた窓）。確定記録は残す
 //! 2. `pending-reclaim/attach/<endpoint>` の請求書が無い（quarantine・取り残しの追跡中は残す）
-//! 3. host 側 veth が不在と確かめられる（生きた veth・照会の失敗は残す）
+//! 3. host 側 veth が、名前を変えられたものも含めて不在と確かめられる（生きた veth・照会の失敗は残す）
 //! 4. netns の pin が不在と確かめられる（置き場は意図記録に記録した接続時のもの。記録が無ければ掃除しない）
 //! 5. DNAT の帳尻が合う: 専用テーブルの DNAT の受け口が、全メンバー記録の確定した公開（墓標・解除中は含めない。1 件 2 ルール）で
 //!    説明できる。加えて、どの DNAT も候補のアドレスへ転送していない（転送先を直接確かめる。受け口と本数だけでは
@@ -39,7 +39,7 @@
 //!    転送しうるため、候補をすべて残す
 //!
 //! # 残余（REPAIR-3）
-//! - 記録の無い孤児 veth（意図記録も無いもの）の回収は link の全件 dump が前提で未実装
+//! - 記録の無い孤児 veth（意図記録も無いもの）の回収は未実装
 //! - 公開の帳尻は受け口の一致で保守的に判定する（`DumpedRule` はルールハンドルを読まない）。記録の無い公開が
 //!   あると掃除を見送る側に倒れる
 //! - 共有ロックのガードでは何も変えない（各本体が `FailedPrecondition` で断る）
@@ -80,6 +80,8 @@ fn data_loss(msg: &'static str) -> NetError {
 pub(crate) trait ReconcileOps {
     /// 名前で引いた link の ifindex・master・別名。無ければ `NotFound`。
     fn link_attachment(&self, name: &IfName) -> Result<LinkAttachment, NetError>;
+    /// 別名が `token` と完全に一致する link の全部（名前は問わない）。link の全件を確かめきれなければ `Err`。
+    fn links_by_alias(&self, token: &str) -> Result<Vec<LinkAttachment>, NetError>;
     /// 専用テーブルのハンドルとユーザーデータ。無ければ `NotFound`。
     fn table_info(&self, table: &NftName) -> Result<TableInfo, NetError>;
     /// 請求書の対象を、所有を証明してから巻き戻す（`reclaim_failed_create_with`）。取り残しがあれば `Err`。
@@ -178,6 +180,23 @@ fn prove_bridge<O: ReconcileOps>(ops: &O, bridge: &IfName, token: &str) -> Proof
         Err(e) if e.code() == NetErrorCode::NotFound => Proof::Absent,
         Ok(l) if l.alias.as_deref() == Some(token) => Proof::Owned(l.index),
         _ => Proof::Unproven,
+    }
+}
+
+/// 接続 `token` の host veth の候補。名前 `host` の link があればそれだけ、無ければ別名が `token` の link の全部。
+///
+/// - 戻り値: 空は「残っていない」。名前が変えられていても空にしない（NET-1・SEC-1）。所有の証明は呼び出し元が行う
+/// - エラー: 照会の失敗。link の全件を確かめきれないときも含み、「無い」と扱ってはならない
+/// - 見つけられないもの: 名前を変えられ別名も無いか違う link（別名を付ける前に落ちた接続のものを含む）と、
+///   別の network namespace へ移された link
+fn find_host_veth<O: ReconcileOps>(
+    ops: &O,
+    host: &IfName,
+    token: &str,
+) -> Result<Vec<LinkAttachment>, NetError> {
+    match ops.link_attachment(host) {
+        Err(e) if e.code() == NetErrorCode::NotFound => ops.links_by_alias(token),
+        link => link.map(|link| vec![link]),
     }
 }
 
@@ -425,8 +444,8 @@ fn sweep_member_intents<O: ReconcileOps>(
         }
         // 3. host 側 veth。
         let veth = VethNames::derive(it.endpoint())?;
-        match ops.link_attachment(veth.host()) {
-            Err(e) if e.code() == NetErrorCode::NotFound => {}
+        match find_host_veth(ops, veth.host(), it.token()) {
+            Ok(links) if links.is_empty() => {}
             Ok(_) => {
                 report
                     .kept_intents
@@ -553,6 +572,21 @@ impl ReconcileOps for LinuxReconcileOps<'_> {
     fn link_attachment(&self, name: &IfName) -> Result<LinkAttachment, NetError> {
         use super::delete::DeleteOps;
         self.inner.link_attachment(name)
+    }
+
+    fn links_by_alias(&self, token: &str) -> Result<Vec<LinkAttachment>, NetError> {
+        let links = self
+            .inner
+            .route
+            .links_by_alias(token, self.inner.request_timeout())?;
+        Ok(links
+            .into_iter()
+            .map(|(index, master)| LinkAttachment {
+                index,
+                master,
+                alias: Some(token.to_owned()),
+            })
+            .collect())
     }
 
     fn table_info(&self, table: &NftName) -> Result<TableInfo, NetError> {

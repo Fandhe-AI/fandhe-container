@@ -509,6 +509,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
     | `INTERNAL`（`DnsNotLoaded`・(dev, ino) の取得の失敗を含む） | detach の後に 1 回だけやり直す。2 回目も同じなら detach して返す |
     | `FAILED_PRECONDITION` | この attach の分は何も残さないが、前の接続の残り（請求書）が理由のことがある。ネットワークの作成・削除の途中の記録（`realized.intent`）が理由のこともあり、そのときは detach も同じ code で断られる。detach を 1 回だけ頼み、成功したら 1 回だけやり直す。detach も `FAILED_PRECONDITION` で断られた（何も消していない）か `NOT_FOUND` なら、attach の失敗をそのまま返す。detach のほかの失敗（消す途中の `INTERNAL` など）は `MayRemainAttached`。2 回目も同じなら detach せずに返す |
     | `INVALID_ARGUMENT`・`NOT_FOUND`・`PERMISSION_DENIED`・`UNIMPLEMENTED` | この attach の分を何も残さない失敗（作る前の拒否か、巻き戻しの済んだもの）。そのまま返す |
+    | 渡す権限を縮められないか、起動対象にできない（`LaunchFailed`。D13「plugin に渡す権限」） | plugin を起動していない。そのまま返す |
     | 期限までの残りが足りない（`NotEnoughTime`。D15） | plugin を起動していない。1 回目の attach ならそのまま返し、やり直しなら 1 回目の失敗を返す。detach なら `MayRemainAttached` |
 
   - 前提: 失敗の後の detach は、同じコンテナ ID の接続を誰のものか区別せずに外す。安全なのは、呼び出し側が起動権（`claim_start`）を握り、そのコンテナが動いていない間だけ。start への結線はこの順序を守り、client の呼び出しが戻るまで起動権を放さない。
@@ -536,7 +537,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
 - 前提: CLI は特権を持たない。特権を持つのはランチャー経由の supervisor だけ。2026-10-15 の決定で、設定は `NetworkPlugin` の実装（plugin 側）が行う。
 - 流れ:
   1. `network create` は定義（D10）と subnet の予約だけ行う。subnet は pool `10.89.0.0/16` の /24 から、全体のロックの下で空きの先頭を取る（実装済み。#5826。使用中かは保存済みの定義との範囲の重なりだけで決め、ホストの経路や他のツールのネットワークとの重なりは見ない。読めない定義がある間は、subnet を二重に配らないよう `FAILED_PRECONDITION` で断る）
-  2. 最初の attach で supervisor が `NetworkPlugin` の plugin を一回起動し（必要な capability だけを ambient に残す）、`create_network` を呼ぶ。続けて DNS ヘルパーを起動し、attach の RPC を呼ぶ（netns の作成と接続を中で行う。D12）
+  2. 最初の attach で supervisor が `NetworkPlugin` の plugin を一回起動し（要る capability だけを渡す。下の「plugin に渡す権限」）、`create_network` を呼ぶ。続けて DNS ヘルパーを起動し、attach の RPC を呼ぶ（netns の作成と接続を中で行う。D12）
   3. 最後の detach（コンテナの最終終了・stop）で `detach` を呼び、0 件なら `delete_network` を呼んでヘルパーを停止する
   4. CLI の `delete` は特権が無いので、supervisor が異常終了して残った記録を孤児として印を付けるだけにする。回収は次の特権操作（同じネットワークの start）が先頭で行う。`network rm` は孤児があれば拒否し、手動の手順（[network-reclaim-recovery.md](../setup/network-reclaim-recovery.md)）を示す
 - plugin プロセスの置き場所（(A) を採用。(B)・(C) は不採用）:
@@ -576,9 +577,31 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 | ---- | ---- | ---------- |
 | 設計文書 | `crate-naming.md`（確定一覧 #21・plugin 系 6・決定 8）、本書の位置づけ・D5・D13、`docs/architecture.md`（確定済み設計判断の表へ移動）、リポジトリ構造（`.claude/rules/repo-structure-crates.md` に予定として記載）、Conventional Commits の scope（`net` に含める） | 実施済み（#4694） |
 | 実装 | 新 crate の雛形、`reclaim_store` の移設、`NetsetupNetwork`・`LinuxNetsetup` の移設、試験の置き場所、RPC の受け口、配置手順 | 雛形・移設と試験の置き場所（#4673・#4681・#4682・#4685）は実施済み。RPC は create_network・delete_network を D11 の記録つき経路で実施済み（#4723。状態ルートは bin の引数 `--state-root=<絶対パス>`）。attach・detach の受け口も同じ経路で実施済み（#4724。netns の作成は attach の RPC の中で行う。D12。実際の netns・veth を作る試験は `#[ignore]` で、実機では未実行）。本番で bridge の定義を書く経路（rootful の `network create`）も実施済み（#5826）。ほかは未実装（#4696） |
-| 結線 | supervisor からの plugin の起動と attach / detach | 起動前の検証（system の探索先と許可済みハッシュ一覧の照合。PLUG-11）は `crates/supervisor/src/net_plugin_launch.rs` に実施済み（#4725）。RPC の client・attach の応答の照合・全体の期限（D15）は `crates/supervisor/src/net_plugin_rpc.rs` に実施済み（D12「RPC の client」）。start からの attach と失敗の巻き戻しは `start_entry.rs`・`net_plugin_start.rs` に実施済み（feature `net-plugin`。既定は無効）。create_network の呼び出しと、終了時の detach・delete_network は未実装（#3074） |
+| 結線 | supervisor からの plugin の起動と attach / detach | 起動前の検証（system の探索先と許可済みハッシュ一覧の照合。PLUG-11）は `crates/supervisor/src/net_plugin_launch.rs` に実施済み（#4725）。RPC の client・attach の応答の照合・全体の期限（D15）は `crates/supervisor/src/net_plugin_rpc.rs` に実施済み（D12「RPC の client」）。start からの attach と失敗の巻き戻しは `start_entry.rs`・`net_plugin_start.rs` に実施済み（feature `net-plugin`。既定は無効）。渡す capability の縮小も実施済み（下の「plugin に渡す権限」）。create_network の呼び出しと、終了時の detach・delete_network は未実装（#3074） |
 | 試験 | 新 crate の既定のテスト集合で、`create_network` / `attach` / `detach` / `delete_network` の順序と参照カウント（0→1・1→0）を具体値で照合する。実機前提（`CAP_NET_ADMIN`・init user namespace の netns）の試験は `#[ignore]` で分離し、`AGENTS.md`「実機前提テスト」に実行方法を書く | 実装の各 issue で行う |
 | spec 側 | NET-4 の「作成・削除」の計測区間の文言（D13-3 (a)） | spec 側の課題（オーナーが持ち込む。本リポからは編集しない） |
+
+#### plugin に渡す権限（SEC-1・#3074）
+
+supervisor は、起動の仕組みに要る 7 個の capability を ambient で持つ（[privilege-separation.md](privilege-separation.md)）。plugin-net には、そのうち `CAP_NET_ADMIN` と `CAP_SYS_ADMIN` だけを渡す（`NET_PLUGIN_CAPABILITIES`）。
+
+| 操作 | 処理 | `CAP_NET_ADMIN` | `CAP_SYS_ADMIN` | 片方を外したときの応答 |
+| ---- | ---- | --------------- | --------------- | ---------------------- |
+| create_network | bridge・アドレス（netlink）、nftables のテーブル | 要る | 要らない | `PERMISSION_DENIED`。何も作らない |
+| attach | netns の作成（`unshare`）、pin の bind mount と置き場の private 化 | 要らない | 要る | `PERMISSION_DENIED`。veth は残らない |
+| attach | veth の作成・netns への移動・アドレス・経路 | 要る | 要らない | 同上 |
+| detach | veth の削除 | 要る | 要らない | `INTERNAL`。veth も記録も残り、権限があれば頼み直しで片付く |
+| detach | pin の umount | 要らない | 要る | `INTERNAL`。veth は消え、残りは頼み直しで片付く |
+| delete_network | bridge とテーブルの削除 | 要る | 要らない | `INTERNAL`。bridge が残る |
+| すべて | 状態ルートの記録・ロック・socket への接続 | 要らない | 要らない | - |
+
+- 記録のファイルに `CAP_DAC_OVERRIDE` は要らない。状態ルートの所有者は supervisor と同じ uid で、plugin も同じ uid で動く。状態ルートまでのディレクトリは、その uid がたどれること（たどれなければ、起動の前に `UNAVAILABLE` で断る）。
+- plugin の実行ファイルは、supervisor の uid で実行できる権限で置く（`docs/setup/linux.md` の `0755`）。起動の前の検証は `CAP_DAC_OVERRIDE` のあるスレッドで通るが、起動は 2 個の権限で行う。root 所有の `0750` などでは起動だけが失敗し、結果の分からない `UNAVAILABLE` として扱う（attach は detach も失敗するので、残り得ると報告する。実際には何も作らない）。
+- 縮める場所: 往復ごとに作る専用のスレッド（`net_plugin_rpc.rs` の `with_capabilities`）。capability はスレッドごとで、子は起動したスレッドの分を継ぐ。**理由**: supervisor のほかのスレッドと、後から起動する launch の子の権限を変えずに済む。fork と exec の間に処理を足さないので、`crates/plugin` の起動の仕方も、ほかの plugin も変わらない。
+- 縮める順: bounding の余りを落とす → permitted・effective・inheritable を 2 個にする → ambient を空にして 2 個を載せる → 5 つの集合を読み戻し、すべて 2 個ちょうどかを確かめる。bounding も落とすのは、supervisor が uid 0 のときの exec が、permitted を bounding まで満たすため。
+- スレッドは plugin の回収まで生かし、client の呼び出しが戻る前に join する。**理由**: plugin は起動したスレッドの終了で止まる設定（`PR_SET_PDEATHSIG`）で動き、後の launch は単一スレッドを要る。
+- 縮められないとき: plugin を起動せず `LaunchFailed`（`FAILED_PRECONDITION`）で返す。広い権限のまま続けない。何も起動していないので、attach の失敗の後の detach もしない。
+- plugin に `PR_SET_DUMPABLE=0` は設定しない（決定）。**理由**: カーネルは、対象の permitted が呼び出し側の permitted に含まれないとき、同じ uid でも ptrace の権限を断る。権限を持つ plugin には、同じ uid で権限の無いプロセスから `/proc/<pid>/mem`・`maps`・`environ`・`ns` を開くことも、ptrace・`pidfd_getfd` もできない（Linux 7.2 で実測。権限の無いプロセスが相手なら通る）。残るのは開いている fd の番号の一覧と、`oom_score_adj`・`coredump_filter` への書き込み、シグナルで、権限も接続の内容も渡らない。
 
 ### D14 失敗時のロールバック・stop / delete の後始末
 

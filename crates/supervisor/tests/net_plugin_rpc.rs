@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
+#[cfg(target_os = "linux")]
+use fandhe_container_core::capabilities::Capability;
 use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::plugin_backend::PeerAuditTarget;
 use fandhe_container_core::plugin_trust::{
@@ -34,6 +36,8 @@ use fandhe_container_plugin::{
 use fandhe_container_supervisor::net_plugin_launch::verify_net_plugin_in_for_test;
 use fandhe_container_supervisor::net_plugin_rpc::{NetPluginClient, NetPluginRpcError};
 use fandhe_container_supervisor::net_plugin_start::StartAttachment;
+#[cfg(target_os = "linux")]
+use fandhe_container_supervisor::privilege::{CapMask, parse_proc_status};
 
 const FILE: &str = "fandhe-container-plugin-net";
 const IO_WITHIN: Duration = Duration::from_secs(5);
@@ -330,6 +334,8 @@ fn fake_plugin_child() {
         .find_map(|a| a.strip_prefix("--state-root="))
         .expect("--state-root");
     let run = Path::new(state_root).parent().expect("parent");
+    #[cfg(target_os = "linux")]
+    fs::write(run.join("status"), own_status()).expect("status");
     let store = StateRoot::resolve(Some(state_root.into())).and_then(FileStateStore::open);
     let page = ListStateRequest::new(NonZeroU32::MIN).expect("page");
     let listed = store
@@ -871,4 +877,107 @@ fn net1_3074_start_attachment_is_detached_once_when_it_may_remain() {
         assert!(start.detach().is_ok(), "{script}");
         assert_eq!(f.requests(), requests, "{script}");
     }
+}
+
+/// 呼び出したスレッドの status。
+#[cfg(target_os = "linux")]
+fn own_status() -> String {
+    fs::read_to_string("/proc/thread-self/status").expect("status")
+}
+
+/// status の (inheritable, permitted, effective, bounding, ambient)。
+#[cfg(target_os = "linux")]
+fn capabilities(status: &str) -> [CapMask; 5] {
+    let s = parse_proc_status(status).expect("parse");
+    [
+        s.inheritable,
+        s.permitted,
+        s.effective,
+        s.bounding,
+        s.ambient,
+    ]
+}
+
+/// plugin に渡す集合（`CAP_NET_ADMIN` = 12・`CAP_SYS_ADMIN` = 21）。製品の定数を使わずに書く。
+#[cfg(target_os = "linux")]
+const PLUGIN_CAPS: &str = "CapInh:\t0000000000201000\nCapPrm:\t0000000000201000\n\
+    CapEff:\t0000000000201000\nCapBnd:\t0000000000201000\nCapAmb:\t0000000000201000\n";
+
+/// SEC-1・#3074: 渡す権限へ縮められなければ、plugin を起動せずに `FAILED_PRECONDITION` で断る。何も起動していないので、
+/// 接続の失敗の後の切り離しもしない。
+#[cfg(target_os = "linux")]
+#[test]
+fn sec1_3074_plugin_is_not_launched_when_capabilities_cannot_be_reduced() {
+    let before = own_status();
+    let held = capabilities(&before)[1].known();
+    assert!(
+        !held.contains(Capability::NetAdmin) || !held.contains(Capability::SysAdmin),
+        "PRECONDITION FAILED: run without CAP_NET_ADMIN or CAP_SYS_ADMIN"
+    );
+    let f = Fixture::new("nocap");
+    let client = f.client("ok ok ok").restrict_for_test(true);
+    let got = client.attach(&net(), &app(), None, ample()).map(drop);
+    assert_eq!(got, Err(NetPluginRpcError::LaunchFailed));
+    assert_eq!(
+        NetPluginRpcError::LaunchFailed.code(),
+        ErrorCode::FailedPrecondition
+    );
+    assert_eq!(
+        client.create_network(&net(), fixed()),
+        Err(NetPluginRpcError::LaunchFailed)
+    );
+    assert_eq!(f.requests(), "");
+    assert!(!f.run.join("status").exists(), "the plugin must not start");
+    assert_eq!(
+        f.ops(),
+        [
+            ("net_plugin_attach".to_owned(), 0, 1),
+            ("net_plugin_create_network".to_owned(), 0, 1),
+        ]
+    );
+    assert_eq!(capabilities(&own_status()), capabilities(&before));
+}
+
+/// SEC-1・#3074（実機前提）: 起動した plugin の 5 集合は `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` ちょうど。起動した側の権限と、
+/// その後に起動した別の子の権限は変わらない。
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires CAP_NET_ADMIN, CAP_SYS_ADMIN and CAP_SETPCAP (root): SEC-1, #3074"]
+fn sec1_3074_plugin_gets_only_the_listed_capabilities() {
+    let child = || {
+        let out = std::process::Command::new("cat")
+            .arg("/proc/self/status")
+            .output()
+            .expect("cat");
+        capabilities(&String::from_utf8(out.stdout).expect("utf8"))
+    };
+    let (own, own_child) = (capabilities(&own_status()), child());
+    for held in [own, own_child] {
+        let held = held[1].known();
+        for cap in [Capability::NetAdmin, Capability::SysAdmin, Capability::Kill] {
+            assert!(held.contains(cap), "PRECONDITION FAILED: {cap:?}");
+        }
+    }
+    let f = Fixture::new("caps");
+    let status = || fs::read_to_string(f.run.join("status")).expect("plugin status");
+
+    // 縮めなければ、ほかの子と同じ広い権限が渡る。
+    let client = f.client("ok ok ok");
+    client.create_network(&net(), fixed()).expect("create");
+    assert_eq!(capabilities(&status()), own_child);
+
+    let client = client.restrict_for_test(true);
+    let attached = client.attach(&net(), &app(), None, ample());
+    attached.expect("attach");
+    let got = status();
+    let caps: String = got
+        .lines()
+        .filter(|l| l.starts_with("Cap"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_eq!(caps, PLUGIN_CAPS);
+    client.detach(&net(), &app(), ample()).expect("detach");
+    assert_eq!(f.requests(), "create attach detach");
+    assert_eq!(capabilities(&own_status()), own);
+    assert_eq!(child(), own_child);
 }

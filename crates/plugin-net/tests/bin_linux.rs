@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 13 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 14 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -436,6 +436,58 @@ fn net1_4724_attach_is_detached_by_another_plugin_process() {
     assert_eq!(bridges(), Vec::<String>::new());
     let ops = close(s, running);
     assert_eq!(count(&ops, "net.rpc.detach"), Some((1, 1)));
+}
+
+/// NET-1・SEC-1・#3074（実機前提）: 渡された capability だけで動く plugin で、操作ごとに要るものを確かめる。supervisor が渡す
+/// `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` の 2 つですべて通り、片方を外すと、それを要る操作が失敗する。足りない権限で途中まで進んだ
+/// 切り離しも、2 つを渡し直せば片付く。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #3074"]
+fn sec1_3074_operations_need_exactly_the_listed_capabilities() {
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+    // `caps` だけを持つ plugin を起動して 1 往復する。断られたら code を返す。
+    let with = |caps: &str, body| {
+        let mut cmd = Command::new("setpriv");
+        for set in ["--inh-caps", "--ambient-caps", "--bounding-set"] {
+            cmd.arg(format!("{set}=-all,{caps}"));
+        }
+        cmd.arg(BIN);
+        let running = spawn_with(cmd, &host.socket(), &root);
+        let mut s = host.accept();
+        let reply = call(&mut s, 1, body);
+        close(s, running);
+        reply.map(drop).map_err(|(code, _)| code)
+    };
+    const BOTH: &str = "+net_admin,+sys_admin";
+    // 作る側は権限の不足、片付ける側は「残りがある」として返る。
+    let denied = Err(PluginErrorCode::PermissionDenied);
+    let stuck = Err(PluginErrorCode::Internal);
+
+    let create = || create("web", "10.89.1.0", 24);
+    assert_eq!(with("+sys_admin", create()), denied, "create");
+    assert_eq!(bridges(), Vec::<String>::new());
+    assert_eq!(with("+net_admin", create()), Ok(()), "create");
+
+    for caps in ["+sys_admin", "+net_admin"] {
+        assert_eq!(with(caps, attach("web")), denied, "attach {caps}");
+        assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
+    }
+    assert_eq!(with(BOTH, attach("web")), Ok(()), "attach");
+
+    // SYS_ADMIN だけでは veth を消せない。NET_ADMIN だけでは veth は消えるが、netns の pin を外せない。
+    assert_eq!(with("+sys_admin", detach("web")), stuck, "detach");
+    assert_eq!(links(VETH_PREFIX).len(), 1);
+    assert_eq!(with("+net_admin", detach("web")), stuck, "detach");
+    assert_eq!(with(BOTH, detach("web")), Ok(()), "detach");
+    assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
+
+    assert_eq!(with("+sys_admin", delete("web")), stuck, "delete");
+    assert_eq!(bridges().len(), 1);
+    assert_eq!(with("+net_admin", delete("web")), Ok(()), "delete");
+    assert_eq!(bridges(), Vec::<String>::new());
 }
 
 /// 起動側のディレクトリの中に作る、shared な tmpfs。systemd のホストの `/run` の代わり（NET-1・#5832）。

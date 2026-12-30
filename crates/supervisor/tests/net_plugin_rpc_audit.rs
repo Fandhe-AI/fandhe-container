@@ -113,15 +113,24 @@ mod imp {
         let net = NetworkName::new("front").expect("network");
         let app = ContainerId::new("app").expect("container");
         let lines = || fs::read_to_string(root.join("@audit.log")).unwrap_or_default();
-        let attach = |word: &str| {
+        let attach_with = |client: &NetPluginClient, word: &str| {
             fs::write(run.0.join("word"), word).expect("word");
             client
                 .attach(&net, &app, None, Instant::now() + WITHIN)
                 .map(drop)
         };
 
-        // plugin の拒否は応答の拒否ではないので、記録しない。
         let rejected = Err(NetPluginRpcError::Rejected(ErrorCode::NotFound));
+        // 本番の構成は権限を縮める専用のスレッドを使う。縮める権限の無い環境では、起動せずに断る。どちらでも、最後の
+        // `assert_single_threaded` のとおりスレッドを残さない。
+        let got = attach_with(&client, "reject");
+        let refused = cfg!(target_os = "linux") && got == Err(NetPluginRpcError::LaunchFailed);
+        assert!(refused || got == rejected, "{got:?}");
+        assert_eq!(lines(), "");
+
+        let client = client.restrict_for_test(false);
+        let attach = |word: &str| attach_with(&client, word);
+        // plugin の拒否は応答の拒否ではないので、記録しない。
         assert_eq!(attach("reject"), rejected);
         assert_eq!(lines(), "");
 

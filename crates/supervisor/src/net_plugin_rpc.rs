@@ -11,8 +11,10 @@
 //! - 期限: 1 往復は `OneShotTimeout`（既定 10 秒）。別に plugin の終了・回収と監査の記録の待ちがかかる。attach と detach は
 //!   呼び出し側の期限も受け、残りが足りない往復を始めない（docs/design/network-wiring.md D15。接続の失敗の扱いは D12）
 //! - 監査（SEC-4）: 壊れた応答と、要求した対象と違う応答は、peer 認証の拒否と同じ中継へ 1 件ずつ記録する
+//! - 権限（SEC-1）: plugin に渡す capability は [`NET_PLUGIN_CAPABILITIES`] だけ。往復ごとの専用のスレッドで縮め、縮められなければ
+//!   起動しない。supervisor のほかのスレッドは変えない（docs/design/network-wiring.md D13「plugin に渡す権限」）
 //! - 呼び出し元は start の接続と巻き戻し（`net_plugin_start`）。未実装（REPAIR-3・#3074）: ネットワークの作成と、終了からの
-//!   切り離し・削除の呼び出し、渡す権限の縮小、孤児の回収
+//!   切り離し・削除の呼び出し、孤児の回収
 
 use std::ffi::OsString;
 use std::net::IpAddr;
@@ -20,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fandhe_container_core::capabilities::{Capability, CapabilitySet};
 use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::oci_runtime::NetnsJoinTarget;
 use fandhe_container_core::plugin_backend::{
@@ -50,6 +53,12 @@ const ROUND_SETTLE: Duration = PLUGIN_REAP_TIMEOUT;
 /// [`NetPluginClient::attach`] の期限のうち、失敗の後の切り離しに取り分ける長さ（往復 3 秒と回収 2 秒）。
 const DETACH_RESERVE: Duration = Duration::from_secs(5);
 
+/// plugin-net に渡す capability（SEC-1・#3074）。処理ごとの内訳は docs/design/network-wiring.md D13「plugin に渡す権限」。
+///
+/// - `CAP_NET_ADMIN`: bridge・veth・アドレス・経路（netlink）と nftables
+/// - `CAP_SYS_ADMIN`: netns の作成（`unshare`）と、pin の bind mount・umount
+pub const NET_PLUGIN_CAPABILITIES: [Capability; 2] = [Capability::NetAdmin, Capability::SysAdmin];
+
 /// [`NetPluginClient`] の失敗（閉じた列挙。ERR-1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetPluginRpcError {
@@ -59,7 +68,7 @@ pub enum NetPluginRpcError {
     SocketPathTooLong,
     /// 状態ルートが UTF-8 でない（plugin-net の引数は UTF-8 に限る）。
     StateRootNotUtf8,
-    /// 検証済みの plugin を起動対象にできない。
+    /// 検証済みの plugin を起動対象にできないか、渡す権限を縮められない。plugin は起動していない。
     LaunchFailed,
     /// 要求を RPC の型に載せられない。plugin は起動していない。
     InvalidRequest,
@@ -159,6 +168,8 @@ pub struct NetPluginClient {
     socket_dir: PathBuf,
     netns_root: PathBuf,
     timeout: OneShotTimeout,
+    /// plugin に渡す capability。`None`（縮めない）は、権限の無い環境で偽の plugin を動かす試験だけ。
+    capabilities: Option<CapabilitySet>,
     audit: PeerAuditTarget,
     recorder: Arc<OpRecorder>,
 }
@@ -184,7 +195,8 @@ impl NetPluginClient {
         )
     }
 
-    /// 試験専用: 先頭の引数と期限を差し替える（試験バイナリ自身を偽の plugin として起動するため）。
+    /// 試験専用: 先頭の引数と期限を差し替える（試験バイナリ自身を偽の plugin として起動するため）。権限は縮めない
+    /// （[`Self::restrict_for_test`] で本番と同じ縮小に戻せる）。
     #[cfg(feature = "exec-test-support")]
     #[doc(hidden)]
     pub fn new_for_test(
@@ -195,7 +207,18 @@ impl NetPluginClient {
         timeout: OneShotTimeout,
     ) -> Result<Self, NetPluginRpcError> {
         let audit = PeerAuditTarget::Unavailable;
-        Self::build(plugin, store, audit, recorder, leading_args, timeout)
+        let client = Self::build(plugin, store, audit, recorder, leading_args, timeout)?;
+        Ok(client.restrict_for_test(false))
+    }
+
+    /// 試験専用: 本番と同じく [`NET_PLUGIN_CAPABILITIES`] へ縮めてから起動するか。`false` は、縮める権限の無い環境用。
+    #[cfg(feature = "exec-test-support")]
+    #[doc(hidden)]
+    pub fn restrict_for_test(self, restrict: bool) -> Self {
+        Self {
+            capabilities: restrict.then(net_plugin_capabilities),
+            ..self
+        }
     }
 
     fn build(
@@ -219,6 +242,7 @@ impl NetPluginClient {
             socket_dir: dir.path().to_path_buf(),
             netns_root: netns_dir(root),
             timeout,
+            capabilities: Some(net_plugin_capabilities()),
             audit,
             recorder,
         })
@@ -330,8 +354,11 @@ impl NetPluginClient {
         subject: Option<&ContainerId>,
         request: NetworkRequest,
         until: Option<Instant>,
-        accept: impl FnOnce(NetworkResponse) -> Option<T>,
-    ) -> Result<T, NetPluginRpcError> {
+        accept: impl FnOnce(NetworkResponse) -> Option<T> + Send,
+    ) -> Result<T, NetPluginRpcError>
+    where
+        T: Send,
+    {
         let timeout = match until {
             Some(until) => {
                 let left = until.saturating_duration_since(Instant::now());
@@ -339,7 +366,7 @@ impl NetPluginClient {
             }
             None => self.timeout,
         };
-        let run = || {
+        let exchange = || {
             let recorder = || Arc::clone(&self.recorder);
             let mut audit = AuditPeerAuthObserver::new(self.audit.clone(), recorder());
             let mode = PluginMode::OneShot { timeout };
@@ -351,6 +378,7 @@ impl NetPluginClient {
                 .call_with(request, accept)
                 .map_err(NetPluginRpcError::from)
         };
+        let run = || with_capabilities(self.capabilities, exchange);
         let result = match OpName::new(op) {
             Ok(name) => self.recorder.record_op(&name, run),
             Err(_) => run(),
@@ -363,6 +391,41 @@ impl NetPluginClient {
         }
         result
     }
+}
+
+fn net_plugin_capabilities() -> CapabilitySet {
+    NET_PLUGIN_CAPABILITIES
+        .iter()
+        .fold(CapabilitySet::empty(), |s, c| s.with(*c))
+}
+
+/// 往復 `exchange` を、capability を `keep` だけに縮めた専用のスレッドで行う。縮められなければ行わずに `LaunchFailed`。
+///
+/// capability はスレッドごとで、plugin は起動したスレッドの分を継ぐ。スレッドは往復（plugin の回収まで）の間だけ生き、
+/// 戻る前に join する（plugin は親のスレッドの終了で止まり、後の launch は単一スレッドを要るため）。
+/// capability の無い Linux 以外では、縮めるものが無いのでそのまま行う。
+fn with_capabilities<T: Send>(
+    keep: Option<CapabilitySet>,
+    exchange: impl FnOnce() -> Result<T, NetPluginRpcError> + Send,
+) -> Result<T, NetPluginRpcError> {
+    #[cfg(target_os = "linux")]
+    if let Some(keep) = keep {
+        return std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("net-plugin-call".to_owned())
+                .spawn_scoped(scope, || {
+                    crate::privilege::restrict_current_thread(keep)
+                        .map_err(|_| NetPluginRpcError::LaunchFailed)?;
+                    exchange()
+                })
+                .map_err(|_| NetPluginRpcError::LaunchFailed)?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = keep;
+    exchange()
 }
 
 /// 残り `left` で始める往復の期限（最大 `max`）。回収の分を引いて [`MIN_EXCHANGE`] に足りなければ `None`。
@@ -423,8 +486,10 @@ fn after_attach_failure(error: NetPluginRpcError, retried: bool) -> AfterAttachF
         E::Rejected(C::AlreadyExists) if retried => A::Return,
         E::Rejected(C::AlreadyExists | C::Internal) if !retried => A::DetachAndRetry,
         E::Rejected(C::FailedPrecondition) if !retried => A::ClearAndRetry,
-        // この接続の分を何も残さない失敗のコード（作る前の拒否か、巻き戻しの済んだもの）。
-        E::Rejected(
+        // plugin を起動していない（`LaunchFailed`）か、この接続の分を何も残さない失敗のコード（作る前の拒否か、
+        // 巻き戻しの済んだもの）。
+        E::LaunchFailed
+        | E::Rejected(
             C::InvalidArgument
             | C::NotFound
             | C::FailedPrecondition
@@ -766,6 +831,7 @@ mod tests {
             (E::TimedOut, A::Detach, A::Detach),
             (E::ProtocolViolation, A::Detach, A::Detach),
             (E::Unavailable, A::Detach, A::Detach),
+            (E::LaunchFailed, A::Return, A::Return),
         ] {
             assert_eq!(after_attach_failure(error, false), first, "{error:?}");
             assert_eq!(after_attach_failure(error, true), second, "{error:?}");

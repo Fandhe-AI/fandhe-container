@@ -817,7 +817,7 @@ fn parse_thread_count(text: &str) -> Option<u64> {
 /// 各メソッドの失敗は `io::Error`（errno 付き）で返す。capability / keepcaps は呼び出したスレッドのみに効く。
 #[cfg(any(target_os = "linux", test))]
 trait PrivilegeKernel {
-    /// `/proc/self/status` を上限付きで読む。
+    /// 呼び出したスレッドの status（`/proc/thread-self/status`）を上限付きで読む。
     fn read_self_status(&mut self) -> std::io::Result<String>;
     fn clear_groups(&mut self) -> std::io::Result<()>;
     fn set_resgid(&mut self, gid: u32) -> std::io::Result<()>;
@@ -989,7 +989,7 @@ impl PrivilegeKernel for RealKernel {
         use std::io::Read;
         let mut text = String::new();
         let limit = u64::try_from(MAX_STATUS_BYTES + 1).unwrap_or(u64::MAX);
-        std::fs::File::open("/proc/self/status")?
+        std::fs::File::open("/proc/thread-self/status")?
             .take(limit)
             .read_to_string(&mut text)?;
         if text.len() > MAX_STATUS_BYTES {
@@ -1040,6 +1040,57 @@ impl PrivilegeKernel for RealKernel {
     fn get_keep_caps(&mut self) -> std::io::Result<bool> {
         crate::sys::get_keep_caps()
     }
+}
+
+/// 呼び出したスレッドの capability の 5 集合を `keep` ちょうどに縮め、読み戻して確かめる（SEC-1・#3074）。
+///
+/// 縮小は戻せない。plugin を起動するためだけの使い捨てのスレッドから呼び、`Err` なら何も起動せずに終える（途中まで縮んで
+/// いることがある）。uid・gid・補助グループは変えない。bounding も縮めるのは、uid 0 や setuid root の exec が bounding から
+/// permitted を作り直すため。bounding の削除は effective の `CAP_SETPCAP` が要るので、`capset` より先に行う。
+#[cfg(all(target_os = "linux", feature = "net-plugin"))]
+pub(crate) fn restrict_current_thread(keep: CapabilitySet) -> Result<(), PrivilegeError> {
+    restrict_thread_with(&mut RealKernel, keep)
+}
+
+/// [`restrict_current_thread`] の本体。`keep` のどれかを持っていなければ `capset` が拒否される。
+#[cfg(any(all(target_os = "linux", feature = "net-plugin"), test))]
+fn restrict_thread_with<K: PrivilegeKernel>(
+    k: &mut K,
+    keep: CapabilitySet,
+) -> Result<(), PrivilegeError> {
+    fn read<K: PrivilegeKernel>(k: &mut K) -> Result<CredentialSnapshot, PrivilegeError> {
+        let text = k
+            .read_self_status()
+            .map_err(|e| syscall_failed("read thread status", &e))?;
+        parse_proc_status(&text)
+    }
+    let fail = |what: &'static str| move |e: std::io::Error| syscall_failed(what, &e);
+    let want = CapMask::from_set(keep);
+    let excess = read(k)?.bounding.0 & !want.0;
+    for cap in (0..64u8).filter(|c| excess & (1 << c) != 0) {
+        k.drop_bounding(cap).map_err(fail("bounding drop"))?;
+    }
+    k.capset(want.0, want.0, want.0).map_err(fail("capset"))?;
+    k.ambient_clear_all().map_err(fail("ambient clear"))?;
+    for cap in keep.iter() {
+        k.ambient_raise(cap.index())
+            .map_err(fail("ambient raise"))?;
+    }
+    let s = read(k)?;
+    if [
+        s.inheritable,
+        s.permitted,
+        s.effective,
+        s.bounding,
+        s.ambient,
+    ] != [want; 5]
+    {
+        return Err(denied(
+            PrivilegeErrorReason::ExcessCapabilities,
+            "thread capabilities do not match the requested set after reduction",
+        ));
+    }
+    Ok(())
 }
 
 /// 権限を縮退して必要最小集合だけを保持する状態にし、読み戻して検証する入口（SUP-14・SEC-1・TASK-171.1.3・#1475）。
@@ -1924,6 +1975,98 @@ mod tests {
         want.extend([Op::GetKeepCaps, Op::ReadStatus]);
         assert_eq!(k.ops, want);
         assert_eq!(r.held, runtime_required_capabilities());
+    }
+
+    /// `CAP_NET_ADMIN`（12）と `CAP_SYS_ADMIN`（21）。
+    const PLUGIN: &str = "0000000000201000";
+    const PLUGIN_MASK: u64 = 0x20_1000;
+
+    /// 5 集合が (inheritable, permitted, effective, bounding, ambient) のスレッドの status。複数スレッドのプロセスの中。
+    fn thread_caps([inh, prm, eff, bnd, amb]: [&str; 5]) -> String {
+        St {
+            threads: "3",
+            uid: UID,
+            gid: GID,
+            groups: "",
+            inh,
+            prm,
+            eff,
+            bnd,
+            amb,
+            nnp: "0",
+        }
+        .render()
+    }
+
+    fn restrict(k: &mut FakeKernel) -> Result<(), PrivilegeError> {
+        let keep = CapabilitySet::empty()
+            .with(Capability::NetAdmin)
+            .with(Capability::SysAdmin);
+        restrict_thread_with(k, keep)
+    }
+
+    /// supervisor の 7 個から plugin の 2 個へ縮める手順。
+    fn restrict_ops() -> Vec<Op> {
+        let mut want = vec![Op::ReadStatus];
+        // 残す 12・21 以外の、MKNOD・SETPCAP・AUDIT_WRITE・DAC_OVERRIDE・KILL。
+        want.extend([1, 5, 8, 27, 29].map(Op::DropBounding));
+        want.extend([
+            Op::Capset(PLUGIN_MASK, PLUGIN_MASK, PLUGIN_MASK),
+            Op::AmbientClearAll,
+            Op::AmbientRaise(12),
+            Op::AmbientRaise(21),
+            Op::ReadStatus,
+        ]);
+        want
+    }
+
+    /// SEC-1・#3074: supervisor の集合から、5 集合とも `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` だけに縮める。uid・gid は変えない。
+    #[test]
+    fn sec1_3074_thread_is_restricted_to_the_requested_set() {
+        let mut k = FakeKernel::new(vec![thread_caps([MIN; 5]), thread_caps([PLUGIN; 5])]);
+        assert_eq!(restrict(&mut k), Ok(()));
+        assert_eq!(k.ops, restrict_ops());
+    }
+
+    /// SEC-1・#3074: どの手順が失敗しても、続きを行わずに `Err` になる。
+    #[test]
+    fn sec1_3074_every_failed_restriction_step_is_an_error() {
+        let ops = restrict_ops();
+        let steps = ops.len() - 2;
+        assert_eq!(steps, 9);
+        for n in 0..steps {
+            let mut k = FakeKernel::new(vec![thread_caps([MIN; 5]), thread_caps([PLUGIN; 5])]);
+            k.fail_nth = Some((n, EPERM));
+            let e = restrict(&mut k).unwrap_err();
+            assert_eq!(e.reason, PrivilegeErrorReason::SyscallFailed, "{n}");
+            assert_eq!(e.code, ErrorCode::PermissionDenied, "{n}");
+            assert_eq!(k.ops, ops.get(..n + 2).unwrap(), "{n}");
+        }
+    }
+
+    /// SEC-1・#3074: 手順がすべて成功しても、読み戻した 5 集合のどれか 1 つでも多い・足りない・読めないなら `Err` になる。
+    #[test]
+    fn sec1_3074_restriction_is_confirmed_by_reading_back() {
+        for set in 0..5 {
+            for wrong in [MIN, NONE] {
+                let mut after = [PLUGIN; 5];
+                *after.get_mut(set).unwrap() = wrong;
+                let mut k = FakeKernel::new(vec![thread_caps([MIN; 5]), thread_caps(after)]);
+                let e = restrict(&mut k).unwrap_err();
+                assert_eq!(
+                    e.reason,
+                    PrivilegeErrorReason::ExcessCapabilities,
+                    "{set} {wrong}"
+                );
+            }
+        }
+        let mut k = FakeKernel::new(vec![thread_caps([MIN; 5]), "garbage".to_owned()]);
+        let e = restrict(&mut k).unwrap_err();
+        assert_eq!(e.reason, PrivilegeErrorReason::MalformedStatus);
+        let mut k = FakeKernel::new(Vec::new());
+        let e = restrict(&mut k).unwrap_err();
+        assert_eq!(e.message, "read thread status failed (errno 5)");
+        assert_eq!(k.ops, [Op::ReadStatus]);
     }
 
     fn op_name(op: &Op) -> &'static str {

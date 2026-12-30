@@ -2925,3 +2925,103 @@ fn net1_repair5_3074_attach_that_outlives_the_deadline_is_detached() {
     );
     assert_reverted(&env, &l, "overdue");
 }
+
+/// NET-1・CORE-2・SEC-1: 本物の netns を固定できた start は、launch が成功すれば接続を残し、失敗すれば予約を握ったまま
+/// 切り離す。プロセスが残り得る失敗では、不在を確かめて予約を取り直してから切り離す。
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs root (CAP_SYS_ADMIN in the init user namespace); see docs/verification/real-machine-tests.md"]
+fn net1_core2_3074_pinned_netns_is_kept_on_success_and_detached_on_failure() {
+    use std::os::unix::fs::MetadataExt as _;
+    /// init user namespace の固定 inode（`PROC_USER_INIT_INO`。core の `namespace_join::pinned_net` と同じ値）。
+    const INIT_USERNS_INO: u64 = 0xEFFF_FFFD;
+    fn umount(pin: &Path) -> Result<(), String> {
+        let mut cmd = std::process::Command::new("umount");
+        match reap::run_within(cmd.arg(pin), reap::reap_within())? {
+            st if st.success() => Ok(()),
+            st => Err(format!("umount failed: {st}")),
+        }
+    }
+    fn is_mounted(pin: &Path) -> bool {
+        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let pin = pin.to_str().unwrap();
+        table.lines().any(|l| l.split(' ').nth(4) == Some(pin))
+    }
+    /// 試験が途中で失敗しても pin の mount を残さない。最後まで進んだ回は本文が外して確かめる。
+    struct UnmountOnPanic(PathBuf);
+    impl Drop for UnmountOnPanic {
+        fn drop(&mut self) {
+            if std::thread::panicking()
+                && let Err(e) = umount(&self.0)
+            {
+                eprintln!("the netns pin may remain mounted: {e}");
+            }
+        }
+    }
+    const BEFORE: [&str; 7] = [
+        "check", "prepare", "audit", "build", "net", "attach", "launch",
+    ];
+    // launch の後の失敗では、予約を戻した後に cgroup だけを消す（生成ファイルは次の start か delete が消す）。
+    const AFTER: [&str; 2] = ["detach", "release"];
+    assert_eq!(
+        fandhe_container_supervisor::control::listener::effective_uid().unwrap(),
+        0,
+        "PRECONDITION FAILED: run as root in the init user namespace"
+    );
+    assert_eq!(
+        std::fs::metadata("/proc/self/ns/user").unwrap().ino(),
+        INIT_USERNS_INO,
+        "PRECONDITION FAILED: not in the init user namespace"
+    );
+    for (tag, fails, left) in [
+        ("pinok", false, false),
+        ("pinheld", true, false),
+        ("pinlost", true, true),
+    ] {
+        let env = Env::new(tag);
+        env.create(&env.id);
+        let pin = env.base.join("pin");
+        std::fs::write(&pin, b"").unwrap();
+        let _unmount = UnmountOnPanic(pin.clone());
+        let mut unshare = std::process::Command::new("unshare");
+        unshare.arg(format!("--net={}", pin.display())).arg("true");
+        let made = reap::run_within(&mut unshare, reap::reap_within());
+        assert!(
+            made.as_ref().is_ok_and(|st| st.success()),
+            "PRECONDITION FAILED: unshare --net: {made:?}"
+        );
+        assert!(is_mounted(&pin), "{tag}");
+        let meta = std::fs::metadata(&pin).unwrap();
+        let target =
+            NetnsJoinTarget::new(env.base.clone(), pin.clone(), meta.dev(), meta.ino()).unwrap();
+        let calls = new_calls();
+        let mut launcher = FakeLauncher::new(&calls);
+        launcher.launch_error = fails.then_some(ErrorCode::Unavailable);
+        launcher.left_process = left;
+        let (d, l) = attaching_deps(&env, &calls, launcher, Ok(target));
+        let got = start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new());
+        assert_eq!(l.launches(), 1, "{tag}");
+        let calls = calls_of(&calls);
+        let state = env.record(&env.id).status().state();
+        if fails {
+            assert_eq!(
+                got.err(),
+                Some(exit_code_for(ErrorCode::Unavailable)),
+                "{tag}"
+            );
+            assert_eq!(calls, [&BEFORE[..], &AFTER[..]].concat(), "{tag}");
+            assert_eq!(state, ContainerState::Created, "{tag}");
+        } else {
+            assert!(got.is_ok(), "{tag}");
+            assert_eq!(calls, BEFORE, "{tag}");
+            assert_eq!(state, ContainerState::Running, "{tag}");
+            // 再 launch に使う spec が固定した fd を持つ。
+            drop(got);
+        }
+        // 偽の launcher の spec の控えも同じ fd を持つ。これで外せなければ、start がほかの所に fd を残している。
+        drop(l);
+        umount(&pin).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        assert!(!is_mounted(&pin), "{tag}");
+        println!("net1_core2_3074_pinned_netns: {tag} ok");
+    }
+}

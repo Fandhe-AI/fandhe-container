@@ -778,8 +778,8 @@ pub fn decode_ifinfomsg_master(payload: &[u8]) -> Result<Option<IfIndex>, NetErr
     Ok(found)
 }
 
-/// `RTM_GETLINK` の dump の応答（メッセージ型とペイロードの列）から、別名が `alias` と完全に一致する link の
-/// (ifindex, master) を全部取り出す（NET-1・SEC-1）。
+/// `RTM_GETLINK` の dump の応答（メッセージ型とペイロードの列）から、別名が `matches` に合う link の
+/// (ifindex, master, 別名) を全部取り出す（NET-1・SEC-1）。
 ///
 /// - 前提: `NLMSG_DONE` まで読み終えた列。途中で切れた列は呼び出し側が先にエラーにする
 /// - エラー: 1 件でも読めなければ返す（読めない link が一致していたかもしれず、「無い」と言えない）。
@@ -787,8 +787,8 @@ pub fn decode_ifinfomsg_master(payload: &[u8]) -> Result<Option<IfIndex>, NetErr
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn select_links_by_alias<'a>(
     messages: impl IntoIterator<Item = (u16, &'a [u8])>,
-    alias: &str,
-) -> Result<Vec<(IfIndex, Option<IfIndex>)>, NetError> {
+    matches: impl Fn(&str) -> bool,
+) -> Result<Vec<(IfIndex, Option<IfIndex>, String)>, NetError> {
     let data_loss = |msg: &str| NetError::new(NetErrorCode::DataLoss, msg);
     let mut empty = true;
     let mut found = Vec::new();
@@ -798,8 +798,8 @@ pub(super) fn select_links_by_alias<'a>(
         }
         empty = false;
         let index = decode_ifinfomsg_index(payload)?;
-        if decode_ifinfomsg_alias(payload)?.as_deref() == Some(alias) {
-            found.push((index, decode_ifinfomsg_master(payload)?));
+        if let Some(alias) = decode_ifinfomsg_alias(payload)?.filter(|a| matches(a)) {
+            found.push((index, decode_ifinfomsg_master(payload)?, alias));
         }
     }
     if empty {
@@ -1519,12 +1519,15 @@ mod tests {
         ];
         let select = |n: usize| {
             let messages = payloads[..n].iter().map(|p| (RTM_NEWLINK, p.as_slice()));
-            select_links_by_alias(messages, "token").unwrap()
+            select_links_by_alias(messages, |a| a == "token").unwrap()
         };
         let index = |i| IfIndex::new(i).unwrap();
         assert_eq!(select(4), []);
-        assert_eq!(select(5), [(index(5), Some(index(7)))]);
-        assert_eq!(select(6), [(index(5), Some(index(7))), (index(6), None)]);
+        let token = || "token".to_owned();
+        let first = (index(5), Some(index(7)), token());
+        let second = (index(6), None, token());
+        assert_eq!(select(5), std::slice::from_ref(&first));
+        assert_eq!(select(6), [first, second]);
     }
 
     /// NET-1・REPAIR-5・#6063: 読めない link・別の型の応答・0 件の一覧は、「一致なし」にせず `DataLoss`。
@@ -1539,7 +1542,7 @@ mod tests {
             ("duplicate alias", vec![good, (RTM_NEWLINK, &twice)]),
             ("other type", vec![good, (RTM_NEWLINK + 1, good.1)]),
         ] {
-            let e = select_links_by_alias(messages, "token").expect_err(case);
+            let e = select_links_by_alias(messages, |a| a == "token").expect_err(case);
             assert_eq!(e.code(), NetErrorCode::DataLoss, "{case}");
         }
     }

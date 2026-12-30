@@ -423,6 +423,7 @@ pub fn detach_container(
             nft,
             timeout,
             deadline: Some(crate::sys::Deadline::after(timeout)),
+            rebooted: false,
         },
         network,
         container,

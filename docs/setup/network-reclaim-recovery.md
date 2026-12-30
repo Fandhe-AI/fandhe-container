@@ -137,6 +137,7 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・別名を確かめて�
 | ---- | ---- |
 | create の途中で落ち、bridge とテーブルの両方がトークン一致で揃っている | `realized` へ昇格 |
 | create の途中で落ち、片方だけトークン一致で残っている | 残った方を巻き戻して意図記録を消す |
+| create の途中で落ち、bridge の名前が変えられている（別名がトークンと一致する link が 1 本） | bridge とテーブルを巻き戻して意図記録を消す |
 | create の途中で落ち、カーネルに何も無い | 意図記録を消す |
 | delete の途中で落ちた | 残った資源を巻き戻して `realized` と意図記録を消す（削除済みなら記録だけ消す） |
 | 確定記録（`members/<id>`）と同一の `members-intent` | 意図記録だけ消す |
@@ -149,6 +150,7 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・別名を確かめて�
 | 状況 | 理由 |
 | ---- | ---- |
 | bridge の別名が空・他のトークン、テーブルの `NFTA_TABLE_USERDATA` が無い・不一致、カーネル照会の失敗 | 所有を証明できないため触れない |
+| 名前を変えられた bridge が、別名の一致する link が 2 本以上で決められない、または ifindex が `realized` の記録と違う | 所有を証明できないため触れない。余分な別名を外せば、次の操作が片付ける |
 | 巻き戻しの取り残し（`RollbackIncomplete`） | 次の照合が再試行する。繰り返すときは原因（権限・カーネルのエラー）を確認する |
 | 旧形式（gateway の無い）の `realized.intent` | 復号が `DataLoss` で失敗する。下の手順で手動回収する |
 | attach の請求書（`pending-reclaim/attach/<endpoint>`）が残る `members-intent`（`AttachClaim`） | 接続の失敗の取り残しか、quarantine の追跡中。同じコンテナの detach が、請求書、意図記録の順に片付ける。断られたら下の「請求書の回収が断ったとき」 |
@@ -176,9 +178,10 @@ supervisor 経由の接続では、この文言は届かず `network attach fail
 ### A. ネットワークの作成・削除の途中で落ちた場合（`realized.intent`）
 
 ネットワーク自体の回復で、メンバーが 1 つも稼働していないことを確かめてから行う（`ip -o link show master <bridge名>` が空、`members/` が空）。
+bridge の名前は変えられていることがあるので、`<bridge名>` は手順 2 で別名から見つけた link の今の名前を使う。
 
 1. 記録を読む: `<状態ルート>/@networks/<名前>/realized.intent` の `op`（create / delete）と `token` を確認する
-2. カーネルの状態を確認する: `ip -o link show` で bridge（`fcbr` + 11 桁の 16 進）の `alias` が記録の `token` と一致するか、`nft list table ip fandhe_net_<名前>` でテーブルが自分のものか
+2. カーネルの状態を確認する: `ip -o link show` の全件から、`alias` の全体が記録の `token` と一致する link を探す（決まった名前は `fcbr` + 11 桁の 16 進だが、その名前に無くても「無い」としない）。`nft list table ip fandhe_net_<名前>` でテーブルが自分のものかも見る
 3. 別名がトークンと一致する資源だけを消す: `nft delete table ip fandhe_net_<名前>`、bridge は `ip link delete <bridge名>`。別名が空・他のトークンの link は触らない
 4. 資源を片付けたら、`realized.intent`（delete の途中なら `realized` も）を手で消し、plugin を再起動してメモリ上の登録を捨てる
 

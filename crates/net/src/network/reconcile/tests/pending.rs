@@ -66,6 +66,9 @@ impl ReconcileOps for Kernel {
             _ => self.base.link_attachment(link),
         }
     }
+    fn links_by_alias(&self, token: &str) -> Result<Vec<LinkAttachment>, NetError> {
+        self.base.links_by_alias(token)
+    }
     fn dnat_targets(&self, table: &NftName) -> Result<Vec<Ipv4Addr>, NetError> {
         self.base.dnat_targets(table)
     }
@@ -109,6 +112,9 @@ impl PendingAttachOps for Kernel {
         assert_eq!(link, IfIndex::new(VETH).unwrap());
         self.change("veth")?;
         *self.veth.borrow_mut() = None;
+        if let Ok(links) = &mut *self.base.renamed.borrow_mut() {
+            links.retain(|(_, index, _)| *index != VETH);
+        }
         Ok(())
     }
     fn deadline_exceeded(&self) -> bool {
@@ -147,11 +153,37 @@ fn net1_5833_pending_attach_is_reclaimed_at_each_crash_point() {
     }
 }
 
+/// NET-1・SEC-1・#6063: 名前を変えられた自分の veth は別名で見つけて消す。ほかの接続の別名を持つ link には触れない。
+#[test]
+fn net1_6063_pending_attach_reclaims_a_renamed_veth_only() {
+    for master in [None, Some(BRIDGE)] {
+        let kernel = Kernel::crashed(None, true);
+        let others = vec![
+            (member_token("c2"), 11, Some(BRIDGE)),
+            (member_token("c1").replace("0001", "0002"), 12, None),
+            (format!("{}0", member_token("c1")), 13, None),
+        ];
+        let mut links = others.clone();
+        links.insert(1, (member_token("c1"), VETH, master));
+        *kernel.base.renamed.borrow_mut() = Ok(links);
+        // 2 回目は、ほかの接続の link だけが残った状態。
+        for log in [&["veth", "pin"][..], &["veth", "pin", "pin"]] {
+            kernel.reclaim(&member_intent("c1", 2)).unwrap();
+            assert_eq!(*kernel.log.borrow(), log, "{master:?}");
+            assert_eq!(*kernel.base.renamed.borrow(), Ok(others.clone()));
+        }
+    }
+}
+
 /// NET-1・SEC-1・#5833: 1 つでも証明できなければ、証明できたものも含めて何も消さずに断る。
 #[test]
 fn net1_5833_pending_attach_changes_nothing_unless_all_is_proven() {
     type Prepare = fn(&Kernel);
-    let cases: [(&str, Prepare); 12] = [
+    fn rename(k: &Kernel, links: RenamedLinks) {
+        *k.veth.borrow_mut() = None;
+        *k.base.renamed.borrow_mut() = links;
+    }
+    let cases: [(&str, Prepare); 18] = [
         ("host veth ownership not proven", |k| {
             *k.veth.borrow_mut() = Some((None, None));
         }),
@@ -171,6 +203,26 @@ fn net1_5833_pending_attach_changes_nothing_unless_all_is_proven() {
         ("host veth cannot be read (TIMEOUT)", |k| {
             *k.veth.borrow_mut() = None;
             k.base.veth_err.set(Some(NetErrorCode::Timeout));
+        }),
+        // #6063: 接続時の名前の link が無いとき。
+        ("host veth is attached elsewhere", |k| {
+            rename(k, Ok(vec![(member_token("c1"), VETH, Some(8))]));
+        }),
+        ("host veth ownership token is on several links", |k| {
+            let link = |index| (member_token("c1"), index, None);
+            rename(k, Ok(vec![link(VETH), link(11)]));
+        }),
+        ("host veth cannot be read (FAILED_PRECONDITION)", |k| {
+            rename(k, Err(NetErrorCode::FailedPrecondition));
+        }),
+        ("host veth cannot be read (TIMEOUT)", |k| {
+            rename(k, Err(NetErrorCode::Timeout));
+        }),
+        ("host veth cannot be read (RESOURCE_EXHAUSTED)", |k| {
+            rename(k, Err(NetErrorCode::ResourceExhausted));
+        }),
+        ("host veth cannot be read (DATA_LOSS)", |k| {
+            rename(k, Err(NetErrorCode::DataLoss));
         }),
         (
             "netns pin ownership not proven (FAILED_PRECONDITION)",

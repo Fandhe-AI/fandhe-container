@@ -168,11 +168,16 @@ enum Tb {
     Fail(NetErrorCode),
 }
 
+/// link の一覧の代役。(別名, ifindex, master) の列で、`Err` は全件を確かめきれないとき。
+type RenamedLinks = Result<Vec<(String, u32, Option<u32>)>, NetErrorCode>;
+
 struct Fake {
     bridge: RefCell<Br>,
     table: RefCell<Tb>,
     live_veths: RefCell<Vec<String>>,
     veth_err: Cell<Option<NetErrorCode>>,
+    /// 接続時の名前では引けない link。
+    renamed: RefCell<RenamedLinks>,
     pin: RefCell<Result<bool, NetErrorCode>>,
     dnat: RefCell<Result<Vec<PublishedListener>, NetErrorCode>>,
     /// DNAT ルールの転送先アドレス。
@@ -196,6 +201,7 @@ impl Fake {
             table: RefCell::new(table),
             live_veths: RefCell::new(Vec::new()),
             veth_err: Cell::new(None),
+            renamed: RefCell::new(Ok(Vec::new())),
             pin: RefCell::new(Ok(true)),
             dnat: RefCell::new(Ok(Vec::new())),
             dnat_targets: RefCell::new(Ok(Vec::new())),
@@ -250,6 +256,18 @@ impl ReconcileOps for Fake {
             });
         }
         Err(err(NetErrorCode::NotFound))
+    }
+    fn links_by_alias(&self, token: &str) -> Result<Vec<LinkAttachment>, NetError> {
+        let links = self.renamed.borrow();
+        let links = links.as_ref().map_err(|c| err(*c))?.iter();
+        Ok(links
+            .filter(|(alias, ..)| alias == token)
+            .map(|(alias, index, master)| LinkAttachment {
+                index: IfIndex::new(*index).unwrap(),
+                master: master.map(|m| IfIndex::new(m).unwrap()),
+                alias: Some(alias.clone()),
+            })
+            .collect())
     }
     fn table_info(&self, _table: &NftName) -> Result<TableInfo, NetError> {
         match &*self.table.borrow() {
@@ -628,6 +646,23 @@ fn net7_3346_sweep_keeps_intents_with_substance() {
         (
             "veth-query-dataloss",
             Box::new(|f: &Fake| f.veth_err.set(Some(NetErrorCode::DataLoss))),
+            true,
+            IntentKeep::VethUnproven,
+        ),
+        // #6063: 名前を変えられた veth と、link の全件を確かめきれないとき。
+        (
+            "veth-renamed",
+            Box::new(|f: &Fake| {
+                *f.renamed.borrow_mut() = Ok(vec![(member_token("c1"), 10, None)]);
+            }),
+            true,
+            IntentKeep::VethPresent,
+        ),
+        (
+            "veth-list-incomplete",
+            Box::new(|f: &Fake| {
+                *f.renamed.borrow_mut() = Err(NetErrorCode::FailedPrecondition);
+            }),
             true,
             IntentKeep::VethUnproven,
         ),

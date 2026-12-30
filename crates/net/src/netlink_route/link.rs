@@ -778,6 +778,36 @@ pub fn decode_ifinfomsg_master(payload: &[u8]) -> Result<Option<IfIndex>, NetErr
     Ok(found)
 }
 
+/// `RTM_GETLINK` の dump の応答（メッセージ型とペイロードの列）から、別名が `alias` と完全に一致する link の
+/// (ifindex, master) を全部取り出す（NET-1・SEC-1）。
+///
+/// - 前提: `NLMSG_DONE` まで読み終えた列。途中で切れた列は呼び出し側が先にエラーにする
+/// - エラー: 1 件でも読めなければ返す（読めない link が一致していたかもしれず、「無い」と言えない）。
+///   `lo` はどの network namespace にもあるため、0 件の一覧も `DataLoss`
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn select_links_by_alias<'a>(
+    messages: impl IntoIterator<Item = (u16, &'a [u8])>,
+    alias: &str,
+) -> Result<Vec<(IfIndex, Option<IfIndex>)>, NetError> {
+    let data_loss = |msg: &str| NetError::new(NetErrorCode::DataLoss, msg);
+    let mut empty = true;
+    let mut found = Vec::new();
+    for (msg_type, payload) in messages {
+        if msg_type != RTM_NEWLINK {
+            return Err(data_loss("unexpected message type in the link dump"));
+        }
+        empty = false;
+        let index = decode_ifinfomsg_index(payload)?;
+        if decode_ifinfomsg_alias(payload)?.as_deref() == Some(alias) {
+            found.push((index, decode_ifinfomsg_master(payload)?));
+        }
+    }
+    if empty {
+        return Err(data_loss("link dump returned no links"));
+    }
+    Ok(found)
+}
+
 /// `RTM_NEWLINK` 応答（`RTM_GETLINK` の返答）のペイロードから ifindex を取り出す。
 ///
 /// 応答はカーネル由来の外部入力として扱い、添字アクセスを使わず長さ・値を検証する。
@@ -1471,6 +1501,47 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.code(), NetErrorCode::DataLoss);
+    }
+
+    /// NET-1・SEC-1・#6063: 別名が完全に一致する link だけを、名前によらず全部返す。
+    #[test]
+    fn net1_6063_select_links_by_alias_matches_the_whole_alias() {
+        let link = |index, alias, extra: &[(u16, &[u8])]| {
+            link_payload_ext(index, Some(b"any\0"), alias, extra)
+        };
+        let payloads = [
+            link(1, None, &[]),
+            link(2, Some(&b"tok"[..]), &[]),
+            link(3, Some(b"token2\0"), &[]),
+            link(4, Some(b"\xfftoken\0"), &[]),
+            link(5, Some(b"token\0"), &[(IFLA_MASTER, &7u32.to_ne_bytes())]),
+            link(6, Some(b"token\0"), &[]),
+        ];
+        let select = |n: usize| {
+            let messages = payloads[..n].iter().map(|p| (RTM_NEWLINK, p.as_slice()));
+            select_links_by_alias(messages, "token").unwrap()
+        };
+        let index = |i| IfIndex::new(i).unwrap();
+        assert_eq!(select(4), []);
+        assert_eq!(select(5), [(index(5), Some(index(7)))]);
+        assert_eq!(select(6), [(index(5), Some(index(7))), (index(6), None)]);
+    }
+
+    /// NET-1・REPAIR-5・#6063: 読めない link・別の型の応答・0 件の一覧は、「一致なし」にせず `DataLoss`。
+    #[test]
+    fn net1_6063_select_links_by_alias_rejects_an_unreadable_list() {
+        let good = link_payload(1, Some(b"lo\0"), None);
+        let twice = link_payload_ext(2, None, Some(b"a\0"), &[(IFLA_IFALIAS, b"token\0")]);
+        let good = (RTM_NEWLINK, good.as_slice());
+        for (case, messages) in [
+            ("empty", vec![]),
+            ("short", vec![good, (RTM_NEWLINK, &[0u8; 8][..])]),
+            ("duplicate alias", vec![good, (RTM_NEWLINK, &twice)]),
+            ("other type", vec![good, (RTM_NEWLINK + 1, good.1)]),
+        ] {
+            let e = select_links_by_alias(messages, "token").expect_err(case);
+            assert_eq!(e.code(), NetErrorCode::DataLoss, "{case}");
+        }
     }
 
     /// NET-1・#3258: `IFLA_IFNAME` が重複した応答は、値が同じでも違っても `DataLoss`（カーネル応答は外部入力）。

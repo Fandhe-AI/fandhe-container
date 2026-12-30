@@ -284,6 +284,7 @@ mod socket {
     use crate::netlink_route::{
         IFINFOMSG_LEN, IFLA_IFNAME, IfIndex, IfName, LinkCreate, LinkDelete, LinkSet, RTM_GETLINK,
         RTM_NEWLINK, decode_ifinfomsg_alias, decode_ifinfomsg_index, decode_ifinfomsg_master,
+        select_links_by_alias,
     };
     use crate::nftables_batch::{MAX_BATCH_LEN, NftBatchBytes};
     use crate::sys::{self, Deadline, Readiness, RecvMeta, SysError};
@@ -805,6 +806,25 @@ mod socket {
             let master = decode_ifinfomsg_master(&msg)?;
             let alias = decode_ifinfomsg_alias(&msg)?;
             Ok((index, master, alias))
+        }
+
+        /// 別名が `alias` と完全に一致する link の (ifindex, master) を、自 netns の link の全件から探す
+        /// （NET-1・SEC-1）。名前を変えられた link を所有トークンで見つけるために使う。
+        ///
+        /// - 戻り値: 一致した link の全部。空は、全件を読み終えて一致が無かったことを示す
+        /// - エラー: 全件を確かめきれなければ返す。期限切れは `Timeout`、読む間に link が増減した一覧
+        ///   （`NLM_F_DUMP_INTR`）は `FailedPrecondition`、[`MAX_REPLY_BYTES`]・[`MAX_REPLY_MESSAGES`] の
+        ///   超過は `ResourceExhausted`、壊れた応答は `DataLoss`（REPAIR-5）
+        pub(crate) fn links_by_alias(
+            &self,
+            alias: &str,
+            timeout: Duration,
+        ) -> Result<Vec<(IfIndex, Option<IfIndex>)>, NetError> {
+            let reply = self.request(RTM_GETLINK, NLM_F_DUMP, timeout, |b| {
+                b.put_fixed(&[0u8; IFINFOMSG_LEN])
+            })?;
+            let messages = reply.messages().iter();
+            select_links_by_alias(messages.map(|m| (m.msg_type(), m.payload())), alias)
         }
 
         fn get_link_message(&self, name: &IfName, timeout: Duration) -> Result<Vec<u8>, NetError> {

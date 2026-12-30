@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 2 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 3 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -16,8 +16,10 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_net::error::NetErrorCode;
 use fandhe_container_net::netlink_route::IpPrefix;
-use fandhe_container_net::network::{NetworkName, NetworkResourceNames};
-use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
+use fandhe_container_net::network::{FailedAttachClaim, NetworkName, NetworkResourceNames};
+use fandhe_container_net::network_store::{
+    MemberIntent, NetworkDefinition, NetworkLockGuard, NetworkStore,
+};
 use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
 use fandhe_container_plugin::{
     NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkNetnsBody,
@@ -392,6 +394,113 @@ fn net1_4724_attach_is_detached_by_another_plugin_process() {
     assert_eq!(bridges(), Vec::<String>::new());
     let ops = close(s, running);
     assert_eq!(count(&ops, "net.rpc.detach"), Some((1, 1)));
+}
+
+/// NET-1・SEC-1・REPAIR-4・#5834（実機前提）: 接続の失敗の請求書が残っても、RPC だけで再接続とネットワークの削除ができる。
+/// 切り離しは実物の veth・mount 済みの pin・所有記録・請求書を消し、意図記録も残っていれば続けて片付ける。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #5834"]
+fn net1_5834_failed_attach_is_reclaimed_over_rpc() {
+    require_fresh_ns("net");
+    require_fresh_ns("mnt");
+    let mut private = Command::new("mount");
+    private.args(["--make-rprivate", "/"]);
+    let out = reap::output_within(&mut private, DEADLINE).expect("mount");
+    assert!(out.status.success(), "{out:?}");
+
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+    let pins = netns_dir(&root);
+    let with_guard = |run: &dyn Fn(&NetworkLockGuard<'_>)| {
+        let store = NetworkStore::open(&root).expect("store");
+        let global = store.lock_global_exclusive().expect("global lock");
+        let web = NetworkName::new("web").expect("name");
+        run(&global.lock_network(&web).expect("lock"));
+    };
+    // 接続済みの c1 の記録を、接続の失敗が残す形（請求書と、`intent` なら意図記録）へ置き換える。
+    let fail_attach = |intent: bool| {
+        with_guard(&|guard| {
+            let member = guard.members().expect("members").remove(0);
+            let (token, generation) = member.token().split_once("/ep/c1/g/").expect("token");
+            let dir = std::fs::metadata(&pins).expect("netns dir");
+            let owner = std::fs::read_to_string(pins.join(".owned/c1")).expect("owner record");
+            let field = |key| owner.lines().find_map(|l| l.strip_prefix(key)).expect(key);
+            let claim = FailedAttachClaim::from_record(&format!(
+                "fandhe-net-attach-claim v3\nnetwork=web\nendpoint=c1\ntoken={token}\n\
+                 generation={generation}\nveth=1\nnetns=1\npin={}:{}\nquarantine=0\npin-dir={}:{}\n",
+                field("file="),
+                field("serial="),
+                dir.dev(),
+                dir.ino()
+            ))
+            .expect("claim");
+            guard.save_reclaim_attach(&claim).expect("save claim");
+            assert!(guard.remove_member(member.id()).expect("remove member"));
+            if intent {
+                let intent = MemberIntent::new(
+                    member.id().clone(),
+                    member.endpoint().clone(),
+                    member.address(),
+                    member.token(),
+                )
+                .and_then(|i| i.with_netns_dir(&pins))
+                .and_then(|i| i.with_netns_dir_id((dir.dev(), dir.ino())))
+                .expect("intent");
+                guard.write_member_intent(&intent).expect("write intent");
+            }
+        });
+    };
+
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
+    let mut id = 1;
+    let mut rpc = |body| {
+        id += 1;
+        call(&mut s, id, body)
+    };
+    for intent in [false, true] {
+        rpc(attach("web")).expect("attach");
+        fail_attach(intent);
+        assert_eq!(links(VETH_PREFIX).len(), 1);
+        assert_eq!(
+            rpc(attach("web")),
+            failure(
+                PluginErrorCode::FailedPrecondition,
+                "endpoint has a pending reclaim record"
+            )
+        );
+        assert_eq!(
+            rpc(delete("web")),
+            failure(
+                PluginErrorCode::FailedPrecondition,
+                "network has pending reclaim records"
+            )
+        );
+
+        rpc(detach("web")).expect("detach");
+        assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
+        assert!(!pins.join("c1").exists() && !pins.join(".owned/c1").exists());
+        with_guard(&|guard| {
+            assert_eq!(guard.reclaim_records().expect("reclaim").attach, []);
+            assert_eq!(guard.member_intents().expect("intents"), []);
+        });
+        assert_eq!(
+            rpc(detach("web")),
+            failure(PluginErrorCode::NotFound, "member not found")
+        );
+    }
+    let Ok(NetworkResponse::Attached(again)) = rpc(attach("web")) else {
+        panic!("attach after the reclaim");
+    };
+    assert_eq!(again.address, cidr("10.89.1.2", 24));
+    rpc(detach("web")).expect("detach the member");
+    rpc(delete("web")).expect("delete");
+    assert_eq!(bridges(), Vec::<String>::new());
+    let ops = close(s, running);
+    assert_eq!(count(&ops, "net.rpc.detach"), Some((3, 2)));
+    assert_eq!(count(&ops, "network.attach.reclaim_recorded"), Some((2, 0)));
 }
 
 /// PLUG-1・REPAIR-2: 壊れたフレーム・上限超過・復号できない本体は、応答せずに切断して終了コード 4 になる。

@@ -89,7 +89,7 @@ root を要する操作で、ホストの他の netns を巻き込まないよ�
 経路で手段が違う。`@networks/<名前>/` の状態ストアにネットワークの記録がある（記録つきの）ネットワークかどうかで分ける。
 
 - 記録の無い経路（プロセス内の保持だけのネットワーク）: 第一の手段は `delete_network`。テーブルごと消え、アドレスと予約も解放される。quarantine の解放は `delete_network` の後（または plugin の再起動の後）である
-- 記録つきの経路（`@networks/<名前>/pending-reclaim/attach/` の請求書や `members-intent/<id>` が残るもの）: `delete_network` は第一の手段にならない。回収待ちの請求書または意図記録が残る間、`network has pending reclaim records`（または `network has an unreconciled operation` / `network still has members`）の `FailedPrecondition` で拒否される。先に対象資源を手動で回収し、請求書と意図記録を整理してから進める（下の手順）
+- 記録つきの経路（`@networks/<名前>/pending-reclaim/attach/` の請求書や `members-intent/<id>` が残るもの）: `delete_network` は第一の手段にならない。回収待ちの請求書または意図記録が残る間、`network has pending reclaim records`（または `network has an unreconciled operation` / `network still has members`）の `FailedPrecondition` で拒否される。先に、同じコンテナの切り離し（plugin-net の `Detach`）を頼む。残りの全部を自分のものと証明できれば、資源も記録も自動で片付く。`FAILED_PRECONDITION` で断られたときだけ、対象資源を手動で回収し、請求書と意図記録を整理してから進める（下の手順と「請求書の回収が断ったとき」）
 - ネットワークを残すとき、および記録つきの経路では、下の「B. メンバー単体の回復」の手順 3 と同じく、宛先が該当アドレスのルールだけを `nft -a` のハンドルを指定して消す。確定メンバーの DNAT・masquerade・テーブルは消さない。判別できなければ消さない
 - 消したあと、全資源（ルール・veth・pin）が無いことを確かめてから請求書（`pending-reclaim/attach/<endpoint>.attach`）と該当の `members-intent/<id>` を手で消し、plugin を再起動する。そのうえで、ネットワークが不要なら `delete_network` を呼ぶ
 
@@ -151,7 +151,7 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・別名を確かめて�
 | bridge の別名が空・他のトークン、テーブルの `NFTA_TABLE_USERDATA` が無い・不一致、カーネル照会の失敗 | 所有を証明できないため触れない |
 | 巻き戻しの取り残し（`RollbackIncomplete`） | 次の照合が再試行する。繰り返すときは原因（権限・カーネルのエラー）を確認する |
 | 旧形式（gateway の無い）の `realized.intent` | 復号が `DataLoss` で失敗する。下の手順で手動回収する |
-| attach の請求書（`pending-reclaim/attach/<endpoint>`）が残る `members-intent`（`AttachClaim`） | quarantine または取り残しの追跡中。先に請求書の回収（上の「attach の取り残し」）を行う |
+| attach の請求書（`pending-reclaim/attach/<endpoint>`）が残る `members-intent`（`AttachClaim`） | 接続の失敗の取り残しか、quarantine の追跡中。同じコンテナの detach が、請求書、意図記録の順に片付ける。断られたら下の「請求書の回収が断ったとき」 |
 | host veth が残る（`VethPresent`）・判定不能（`VethUnproven`）、pin が残る（`PinPresent`）・判定不能（`PinUnknown`、置き場が与えられない場合を含む） | 照合では消さない。detach が所有を証明できれば消す。できなければ下の表 |
 | DNAT の受け口が公開の記録で説明できない、または候補のアドレス宛ての DNAT が残っている・転送先を読めない（`DnatUnaccounted`） | 残った DNAT がそのアドレスへ転送し続けうるため、再割り当てしない |
 
@@ -208,9 +208,19 @@ supervisor 経由の接続では、この文言は届かず `network attach fail
 
 root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・veth・テーブルを巻き込まないよう、名前・別名・ifindex を確認してから実行する。
 
-## 請求書の回収 `reclaim_attach_recorded` が断ったとき（NET-1・SEC-1・REPAIR-4・#5834）
+## 請求書の回収が断ったとき（NET-1・SEC-1・REPAIR-4・#5834）
 
-`@networks/<名前>/pending-reclaim/attach/<endpoint>` の請求書を、残りの全部を自分のものと証明してから片付ける入口である。まだどこからも呼ばれない（`detach` への結線は後続）。断ったとき（`FAILED_PRECONDITION`）は、何も消さず請求書も残す。条件と理由は `docs/design/network-wiring.md` の D11「請求書の回収」。
+`@networks/<名前>/pending-reclaim/attach/<endpoint>` の請求書は、同じコンテナの切り離し（plugin-net の `Detach`）が、残りの全部を自分のものと証明してから片付ける（net の入口は `reclaim_attach_recorded`）。条件と応答の表は `docs/design/network-wiring.md` の D11「請求書の回収」。
+
+| `Detach` の応答 | すること |
+| ---- | ---- |
+| 成功 | 何も無い。接続し直せる |
+| `INTERNAL` で `failed to finish reclaiming the endpoint: ...; retry the detach` | 消す途中で失敗した。もう一度 `Detach` を頼むと続きから片付く。繰り返すときは、文言の理由とコードから原因（権限・カーネルのエラー）を除く |
+| `FAILED_PRECONDITION` で `endpoint has a pending reclaim record: <理由> (<コード>)` | 何も消していない。`<理由>` を下の表で引く。コードが `TIMEOUT`・`PERMISSION_DENIED` なら、原因を除いて頼み直せばよい |
+| `FAILED_PRECONDITION` で、文言が `endpoint has a pending reclaim record` で始まらない | 請求書の分は片付き、意図記録が残っていることがある。上の「未完了の操作の記録」の表で引く。文言の途中のコードが `TIMEOUT`・`PERMISSION_DENIED` なら、原因を除いて頼み直せばよい |
+| `INTERNAL` で `DATA_LOSS: ...` | 何も消していない。下の表の `DATA_LOSS` の行 |
+
+supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detach してから 1 回やり直す。そこで片付かなかったか、その前に supervisor が落ちて既に残っている請求書は、接続し直すだけでは片付かない（接続は `FAILED_PRECONDITION` で断られ、supervisor は detach しない）。`Detach` を明示して頼む。
 
 | 拒否の文言（`message`） | 意味と対処 |
 | ---- | ---- |
@@ -218,16 +228,16 @@ root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・vet
 | `unfinished attach left resources: record has no netns directory identity ...` | 置き場の識別子が無い古い請求書（v1）で、netns を挙げている。上の「v3 の請求書」の手動回収の 2〜5。置き場は接続時の設定から確かめる |
 | `unfinished attach left resources: address or port rules are held ...` | 隔離つき（`quarantine=1`）。アドレスや DNAT が残りうる。上の「ハンドルを持たない DNAT ルール」と、v2 なら「v2 の請求書」 |
 | `unfinished attach left resources: netns pin ownership not proven ...`・`host veth ...`・`record is from another network ...` | 上の「未完了の操作の記録」の表と同じ |
+| `unfinished attach left resources: netns pin ownership not proven ...` で、`.owned/<endpoint>` の `token=` は請求書と一致している | 別のプロセスが作った pin の netns の番号が、頼んだプロセスに残る古い pin の記録と同じ（#6065）。記録はプロセスの中だけにあるので、plugin を起動し直してから `Detach` を頼み直す |
 | `recorded nft handles belong to another boot or network namespace` | `realized` の boot ID が今と違えば、ホストの再起動をまたいだ請求書で、置き場の識別子が一致していても断る。上の「v3 の請求書」の手動回収。boot ID が同じなら network namespace が違う。資源は記録した側の namespace で生きているので、そこで再実行する。今の namespace に veth が見えないことを「無い」の根拠にして請求書を消さない |
 | `endpoint with a pending reclaim record is still a member ...` | 確定記録もある。次の節 |
-| コードが `DATA_LOSS` | 同じネットワークに、壊れた請求書か読めない版の請求書が 1 件でもある（ほかの endpoint のものを含む）。`detach_container_recorded`・`detach_member_recorded` も同じ理由で断る。その請求書を上の「attach の取り残し」の表に従って片付けると進める |
+| `DATA_LOSS` | 同じネットワークに、壊れた請求書か読めない版の請求書が 1 件でもある（ほかの endpoint のものを含む）。`detach_container_recorded`・`detach_member_recorded` も同じ理由で断る。その請求書を上の「attach の取り残し」の表に従って片付けると進める |
 
-- `TIMEOUT` は全体の期限切れで、同じ引数で再実行すれば続きから片付く
 - 手動で pin を外すときは、`<pin の置き場>/.owned/<endpoint>` の `token=` が、請求書の `token` に `/ep/<endpoint>/g/<generation>` を続けたものと一致するものだけを外す。置き場は全ネットワークで共通なので、同じ名前の pin がほかの接続のものであることがある
 
 ## 確定記録と請求書の両方が残ったとき（NET-1・SEC-1・REPAIR-4・#5834）
 
-切り離しが途中で失敗すると、確定記録 `members/<id>` と請求書 `pending-reclaim/attach/<endpoint>` の両方が残ることがある。この間、`detach_container_recorded`・`detach_member_recorded` は `endpoint has a pending reclaim record`、`reclaim_attach_recorded` は `endpoint with a pending reclaim record is still a member` で断り、ネットワークの削除も断られる。待っても再実行しても解けない。
+切り離しが途中で失敗すると、確定記録 `members/<id>` と請求書 `pending-reclaim/attach/<endpoint>` の両方が残ることがある。この間、plugin-net の `Detach` は `FAILED_PRECONDITION` で断る。net の入口では、`detach_container_recorded`・`detach_member_recorded` は `endpoint has a pending reclaim record`、`reclaim_attach_recorded` は `endpoint with a pending reclaim record is still a member` で断り、ネットワークの削除も断られる。待っても再実行しても解けない。
 
 出口は、請求書を先に片付けることである。plugin の RPC からは呼べないので、net の API で行うか、手動で行う。
 

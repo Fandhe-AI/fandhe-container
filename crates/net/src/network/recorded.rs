@@ -52,8 +52,8 @@
 //! - 記録の無い孤児 veth（意図記録も無いもの）の回収（link の全件 dump が前提）。残った `realized.intent` /
 //!   `members-intent/*` の照合は `network::reconcile` が Linux ラッパーの先頭で行う
 //! - 同じ boot で network namespace だけ違う記録の detach（資源が別 namespace で生きうる。手動回収）
-//! - `@networks` の経路で保留中の請求書を回収する `reclaim_attach_recorded` は、まだどこからも呼ばれない（結線は
-//!   後続。#5834）。請求書が残る間は、その endpoint の接続・切り離しと、ネットワークの削除を断る
+//! - 請求書が残る間、その endpoint の接続・切り離しと、ネットワークの削除は断る（自動では回収しない）。呼び出し側が先に
+//!   `reclaim_attach_recorded` を呼ぶ（plugin-net の切り離しがそうする）
 //!
 //! # 再起動後の PortRegistry の組み直し（NET-3・REPAIR-4・REPAIR-5）
 //! `rebuild_port_registry_recorded` が、全ネットワークのメンバー記録の `publish` 行（Active・解除中・墓標のすべて）と、
@@ -1673,7 +1673,7 @@ mod linux {
     ///
     /// 手順・関門・失敗時の規則は `reclaim_attach_recorded_with`、証明の条件は `docs/design/network-wiring.md` の D11。
     /// `netns_dir` は接続時と同じ呼び出し側の固定設定、`timeout` は回収全体の 1 つの期限（REPAIR-5）。
-    /// `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` は呼び出し側の責務。まだ呼び出し元は無い（REPAIR-3）。
+    /// `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` は呼び出し側の責務。
     pub fn reclaim_attach_recorded(
         route: &NetlinkRouteSocket,
         nft: &NetlinkNetfilterSocket,

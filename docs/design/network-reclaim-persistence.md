@@ -96,7 +96,7 @@ table=<0|1>
   - 読み方: v1・v2・v3 を読める。保存済みの v1 は置き場が分からない請求書として読み、書き直しても v1 のまま変わらない
   - 旧いバイナリとの組み合わせ: 旧いバイナリは v3 を版の不一致として拒否し、回収せずにファイルを残す。手順は `docs/setup/network-reclaim-recovery.md`
   - 計測（REPAIR-4）: 新しい操作は増えない。書き込みは今までどおり `network.store.reclaim_write` で数え、読めない請求書は `net.reclaim_store_load` の失敗に出る
-  - 照合: `reclaim_attach_recorded` が、開いた置き場の fd の値と照合し、一致しなければ断る（条件と再起動の扱いは `network-wiring.md` の D11「請求書の回収」）。まだどこからも呼ばれない（REPAIR-3）。plugin が使う `reclaim_failed_attach` は照合しない（#6059）
+  - 照合: `reclaim_attach_recorded` が、開いた置き場の fd の値と照合し、一致しなければ断る（条件と再起動の扱いは `network-wiring.md` の D11「請求書の回収」）。plugin-net の切り離しの RPC が呼ぶ。`create_network` からの接続を扱う `NetsetupNetwork` が使う `reclaim_failed_attach` は照合しない（#6059）
 - 書く時点: attach が取り残し付きで失敗し、請求書があるとき。書けなくてもメモリの記録は保持し、元のエラーに `the reclaim record could not be persisted` を足した `Internal` を返す
 - 消す時点: `detach` または `delete_network` が回収に成功した後、記録ファイルを中身が一致するときだけ消し（別プロセスが書いた新しい記録を消さない）、そのあとでメモリの記録を外す。回収に失敗したら記録・ファイルとも保持して再試行できる
 - 回収の順序: `delete_network` は bridge を解放する前に、attach の取り残しを先に回収する（veth の所有の証明は bridge への所属で、bridge を消すと証明を失うため）。バックエンドでの解放後は bridge が無く証明できないため試みない（手動回収）
@@ -161,7 +161,7 @@ boot ID の不一致だけは信用しない。記録の改ざんや、nftables.
 ### 残余（この Issue では直さない）
 
 - (a) 再起動前に残った `pending-reclaim/attach` の請求書は、`reclaim_failed_attach` が `HostGeneration` を照合せず、作り直されたテーブルに対してルールハンドルを比べうる（ハンドル再利用の同じ危険）。請求書がある endpoint は、再起動モードでも従来どおり関門で断る
-- (b) 再起動後の請求書（`pending-reclaim/*`）と、前の世代の `members-intent/*` が残ると `delete_recorded_with` は断る（reconcile は世代が違うと掃除しない）。請求書を消費する結線は #3075 系
+- (b) 再起動後の請求書（`pending-reclaim/*`）と、前の世代の `members-intent/*` が残ると `delete_recorded_with` は断る（reconcile は世代が違うと掃除しない）。接続の失敗の請求書は、再起動の前なら plugin-net の切り離しが回収する（#5834）。再起動をまたいだものは手動回収のまま
 - (c) 同じ boot で netns が違う記録、置き場に pin が残る場合、カーネルに同名の資源がある場合は手動回収のまま（`docs/setup/network-reclaim-recovery.md`）
 - 3 の代案「`member not found` のとき、生きた `AttachedContainer` から請求書を作って保存してから破棄する」も検討したが、採らない。保存した請求書は消費する結線（#3075 系）が無いまま `delete_network` とその endpoint の `detach_member_recorded` を止めるうえ、誤った ID の呼び出しで生きたメンバーの資源を消しうる。再評価の条件は、#3075 系で `@networks` の請求書の回収が結線された後とする
 - supervisor（#3074）・plugin-cri（#3075）から本入口を呼ぶ結線は後続。実機（root）での照合は `network_publish_record_privileged` の (10)。実行は #1626 に足す（人間担当）

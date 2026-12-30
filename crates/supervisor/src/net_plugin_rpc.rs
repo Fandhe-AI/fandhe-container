@@ -198,6 +198,7 @@ impl NetPluginClient {
     ///
     /// - `audit`: peer 認証と応答の拒否の記録先（SEC-4）。中継は単一スレッドのうちに作る
     /// - `recorder`: 操作ごとの成否と所要時間（REPAIR-4）
+    /// - 残骸の掃除に失敗すると、stderr へ書くスレッドが残り得る。launch の前は `new_with_notice` を使う
     pub fn new(
         plugin: HashVerifiedPluginFile,
         store: &FileStateStore,

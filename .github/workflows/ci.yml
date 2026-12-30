@@ -2352,7 +2352,8 @@ jobs:
           for t in net1_5832_attach_works_below_a_shared_mount \
             net1_5832_unfinished_bind_is_resumed_and_foreign_mounts_are_refused \
             net1_6068_rpc_waits_for_removals_to_be_synced \
-            net1_6068_rpc_detach_does_not_succeed_before_removals_are_synced; do
+            net1_6068_rpc_detach_does_not_succeed_before_removals_are_synced \
+            net1_6068_rpc_create_waits_for_its_claim_removal_to_be_synced; do
             log="${RUNNER_TEMP}/${t}.log"
             scripts/run-with-deadline.sh --name "${t:0:48}" --deadline 120 --log "${log}" -- \
               unshare -r -m -n -- "${bins}" --ignored --exact "${t}"

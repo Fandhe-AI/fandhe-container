@@ -234,17 +234,17 @@ fn prove_table<O: ReconcileOps>(ops: &O, table: &NftName, token: &str) -> Proof<
     }
 }
 
-/// 同じトークンの `pending-reclaim/create` が残っていれば消す（トークンが違うものには触れない）。
+/// 同じトークンの `pending-reclaim/create` が残っていれば消す（トークンが違うものには触れない）。消したら `true`。
 fn drop_matching_create_claim(
     guard: &NetworkLockGuard<'_>,
     claim: &FailedCreateClaim,
-) -> Result<(), NetError> {
+) -> Result<bool, NetError> {
     if let Some(saved) = guard.reclaim_records()?.create
         && saved.token() == claim.token()
     {
-        guard.remove_reclaim_create_if(&saved)?;
+        return guard.remove_reclaim_create_if(&saved);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// 同じトークンの `pending-reclaim/create` があるか。あれば作成は失敗として確定しており、昇格させず巻き戻す。
@@ -273,7 +273,10 @@ fn roll_back_owned<O: ReconcileOps>(
     if (bridge_owned || table_owned) && ops.rollback(&claim).is_err() {
         return Ok(false);
     }
-    drop_matching_create_claim(guard, &claim)?;
+    // 前の照合が請求書を消した後の同期に失敗していると、請求書はもう見えない。失敗すれば意図記録が残り、次の照合がやり直す。
+    if !drop_matching_create_claim(guard, &claim)? && intent.op() == RealizedOp::Create {
+        guard.sync_reclaim_create()?;
+    }
     Ok(true)
 }
 

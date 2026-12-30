@@ -645,6 +645,20 @@ impl NetworkLockGuard<'_> {
         })
     }
 
+    /// 作成の請求書の置き場を同期し直す。置き場が無ければ何もしない。
+    ///
+    /// 作成の意図記録を消す前に呼ぶ。消した請求書がクラッシュの後に戻ると、片付け済みの資源の回収待ちとして
+    /// 接続と削除を断り続ける（NET-1・REPAIR-4・#6068）。
+    pub(crate) fn sync_reclaim_create(&self) -> Result<(), NetError> {
+        record_net_op(&*self.recorder, NetOpKind::NetworkStoreReclaimSync, || {
+            self.require_exclusive()?;
+            match self.dir.open_subdir_opt(RECLAIM_DIR)? {
+                Some(reclaim) => resync(&reclaim),
+                None => Ok(()),
+            }
+        })
+    }
+
     /// attach の請求書の置き場を同期し直す。置き場が無ければ何もしない。
     ///
     /// 請求書を消した後の同期が失敗していると、もう無い請求書がクラッシュの後に戻りうる。「請求書は無い」を回収済みとして

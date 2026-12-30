@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 9 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 10 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -22,10 +22,12 @@ use fandhe_container_core::traits::{
 use fandhe_container_net::error::NetErrorCode;
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::netns::reuse_netns_id_of_for_test;
-use fandhe_container_net::network::{FailedAttachClaim, NetworkName, NetworkResourceNames};
+use fandhe_container_net::network::{
+    FailedAttachClaim, FailedCreateClaim, NetworkName, NetworkResourceNames,
+};
 use fandhe_container_net::network_store::{
-    MemberIntent, MemberRecord, NetworkDefinition, NetworkLockGuard, NetworkStore,
-    fail_syncs_of_for_test,
+    HostGeneration, MemberIntent, MemberRecord, NetworkDefinition, NetworkLockGuard, NetworkStore,
+    RealizedIntent, RealizedOp, fail_syncs_of_for_test,
 };
 use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
 use fandhe_container_plugin::{
@@ -1129,6 +1131,53 @@ fn net1_6068_rpc_detach_does_not_succeed_before_removals_are_synced() {
         output.status.success() && stdout.contains("1 passed"),
         "{stdout}"
     );
+}
+
+/// NET-1・REPAIR-4・#6068（実機前提）: 途中で落ちた作成の請求書を消した同期に失敗したら、同期が通るまで作成は成功と、削除は
+/// `NotFound` と答えない。接続と切り離しは今までどおり断る。通れば、作成の頼み直しで収束する。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #6068"]
+fn net1_6068_rpc_create_waits_for_its_claim_removal_to_be_synced() {
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    let rpc = Rpc::new(&root);
+    let token = "fandhe-net:web:1:0:0";
+    let not_realized: Outcome = Err((
+        traits::ErrorCode::FailedPrecondition,
+        "network is not realized".to_owned(),
+    ));
+    for op in [Rpc::create as fn(&Rpc) -> Outcome, Rpc::delete] {
+        let _fault = SyncFault;
+        with_guard(&root, |guard| {
+            let intent = RealizedIntent::new(
+                RealizedOp::Create,
+                guard.network().clone(),
+                token,
+                prefix("10.89.1.0", 24),
+                prefix("10.89.1.1", 24),
+                HostGeneration::current().expect("generation"),
+            )
+            .expect("intent");
+            guard.write_realized_intent(&intent).expect("write intent");
+            let claim = FailedCreateClaim::from_record(&format!(
+                "fandhe-net-claim v1\nnetwork=web\ntoken={token}\nbridge=1\ntable=1\n"
+            ))
+            .expect("claim");
+            guard.save_reclaim_create(&claim).expect("save claim");
+            fail_syncs_of_for_test(&["web/pending-reclaim"]);
+            assert!(guard.remove_reclaim_create_if(&claim).is_err());
+        });
+        for _ in 0..2 {
+            assert_unsynced(op(&rpc));
+            assert_eq!(rpc.attach(), not_realized);
+            assert_eq!(rpc.detach(), not_realized);
+            assert_eq!(bridges(), Vec::<String>::new());
+        }
+        fail_syncs_of_for_test(&[]);
+        assert_eq!(rpc.create(), Ok(()));
+        assert_eq!(rpc.delete(), Ok(()));
+    }
 }
 
 /// PLUG-1・REPAIR-2: 壊れたフレーム・上限超過・復号できない本体は、応答せずに切断して終了コード 4 になる。

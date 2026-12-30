@@ -1796,7 +1796,7 @@ mod tests {
         RollbackReport, VethNames,
     };
     use crate::network::{PortProtocol, PortPublish};
-    use crate::network_store::{NetworkStore, fail_syncs_of_for_test};
+    use crate::network_store::{NetworkStore, SyncFault, fail_syncs_of_for_test};
     use crate::nftables_batch::NftTableHandle;
     use std::net::Ipv4Addr;
     use std::path::{Path, PathBuf};
@@ -2635,15 +2635,6 @@ mod tests {
                 Some(NetErrorCode::InvalidArgument)
             );
             assert!(n.member_intents().unwrap().is_empty());
-        }
-    }
-
-    /// 故障の口を、試験が途中で落ちても元へ戻す。
-    struct SyncFault;
-
-    impl Drop for SyncFault {
-        fn drop(&mut self) {
-            fail_syncs_of_for_test(&[]);
         }
     }
 

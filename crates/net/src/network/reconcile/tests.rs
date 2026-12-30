@@ -8,7 +8,7 @@ use super::*;
 use crate::network::recorded::{RecordedError, create_recorded_with};
 use crate::network::{NetworkName, PortProtocol, PortPublish, PublishedListeners};
 use crate::network_store::{
-    MemberIntent, MemberRecord, NetworkDefinition, NetworkStore, RecordedPublish,
+    MemberIntent, MemberRecord, NetworkDefinition, NetworkStore, RecordedPublish, SyncFault,
     fail_syncs_of_for_test,
 };
 use crate::nftables_rules::NftRuleHandle;
@@ -357,15 +357,6 @@ fn net1_3346_create_intent_complete_promotes() {
     assert_eq!(n.realized_intent().unwrap(), None);
     assert_eq!(n.realized().unwrap(), Some(realized_rec()));
     assert_eq!(fake.rollback_count(), 0, "昇格ではカーネルを変更しない");
-}
-
-/// 故障の口を、試験が途中で落ちても元へ戻す。
-struct SyncFault;
-
-impl Drop for SyncFault {
-    fn drop(&mut self) {
-        fail_syncs_of_for_test(&[]);
-    }
 }
 
 /// NET-1・REPAIR-4・#6068: 作成の請求書を消した後の同期に失敗したら、同期が通るまで意図記録を消さず、次の操作へ進まない。

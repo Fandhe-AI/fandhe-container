@@ -27,7 +27,7 @@ use fandhe_container_net::network::{
 };
 use fandhe_container_net::network_store::{
     HostGeneration, MemberIntent, MemberRecord, NetnsIdentity, NetworkDefinition, NetworkLockGuard,
-    NetworkStore, RealizedIntent, RealizedOp, RealizedRecord, fail_syncs_of_for_test,
+    NetworkStore, RealizedIntent, RealizedOp, RealizedRecord, SyncFault, fail_syncs_of_for_test,
 };
 use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
 use fandhe_container_plugin::{
@@ -978,15 +978,6 @@ impl Rpc {
             self.0
                 .delete_network(&DeleteNetworkRequest::new(Self::web())),
         )
-    }
-}
-
-/// 故障の口を、試験が途中で落ちても元へ戻す。
-struct SyncFault;
-
-impl Drop for SyncFault {
-    fn drop(&mut self) {
-        fail_syncs_of_for_test(&[]);
     }
 }
 

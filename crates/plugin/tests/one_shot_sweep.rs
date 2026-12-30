@@ -24,7 +24,8 @@ fn plug7_sweep_requires_unix_transport() {
 #[cfg(unix)]
 mod unix {
     use fandhe_container_plugin::{
-        ONE_SHOT_SWEEP_MAX_ENTRIES, OneShotSweep, RuntimeDir, UdsListener,
+        ONE_SHOT_SWEEP_MAX_ENTRIES, OneShotSweep, PluginErrorCode, RuntimeDir, SweepFailure,
+        UdsListener,
     };
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::os::fd::OwnedFd;
@@ -143,6 +144,7 @@ mod unix {
     }
 
     /// 詰まった stderr の試験の子の入口。初期化を終えたら stdout へ知らせ、stdin が閉じるまで生き続ける。
+    /// 単独で流しても何も確かめない（[`NOTICE_BASE_ENV`] が無ければすぐ戻る）。
     #[test]
     fn notice_child_entry() {
         let Some(base) = std::env::var_os(NOTICE_BASE_ENV) else {
@@ -202,20 +204,17 @@ mod unix {
         }
     }
 
-    /// REPAIR-4: `ensure_under_with_notice` は、掃除できたときは何も渡さず、失敗したときだけ 1 行を呼び出し元へ渡す。
+    /// REPAIR-4: `ensure_under_with_notice` は、掃除できたときは何も渡さず、失敗したときだけ理由を呼び出し元へ渡す。
     #[test]
     fn repair4_6108_sweep_failure_is_handed_to_the_caller() {
         let base = Base::new();
-        let mut lines = Vec::new();
-        let mut notice = |line| lines.push(line);
+        let mut failures = Vec::new();
+        let mut notice = |f: SweepFailure| failures.push((f.error_code, f.incomplete));
         let dir = RuntimeDir::ensure_under_with_notice(&base.0, &mut notice).unwrap();
         std::fs::create_dir(dir.path().join("fcsweep-cursor")).unwrap();
         RuntimeDir::ensure_under_with_notice(&base.0, &mut notice).unwrap();
-        assert_eq!(
-            lines,
-            ["{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
-                 \"error_code\":\"FAILED_PRECONDITION\",\"incomplete\":false}"]
-        );
+        let code = PluginErrorCode::FailedPrecondition;
+        assert_eq!(failures, [(Some(code), false)]);
     }
 
     /// 記録つきロックファイルを手で作る（実在しない同一性。socket とは一致しない）。

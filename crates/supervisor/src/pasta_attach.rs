@@ -154,7 +154,12 @@ impl PastaLogBuffer {
     }
 
     /// 1 行を積む（上限 64 行。超えた分は捨てる。無制限確保を避ける）。
-    pub fn push(&self, line: String) {
+    ///
+    /// 出口は受けたバイト列をそのまま続けて書くので、終端の改行が無ければ補う（1 行 1 JSON。ERR-4）。
+    pub fn push(&self, mut line: String) {
+        if !line.ends_with('\n') {
+            line.push('\n');
+        }
         let mut g = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         if g.len() < 64 {
             g.push(line);

@@ -7,6 +7,8 @@
 //! - 実行方法: `docs/verification/real-machine-tests.md`「本物の plugin-net の start から削除まで」
 #![cfg(target_os = "linux")]
 
+#[path = "../../plugin/tests/support/json_lines_contract.rs"]
+mod json_lines;
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 #[path = "support/rootfs.rs"]
@@ -33,6 +35,7 @@ use fandhe_container_supervisor::container_options::store::{bind_generation, pre
 use fandhe_container_supervisor::init::{OrphanTermination, OrphanTrigger, terminate_orphan};
 use fandhe_container_supervisor::start_contract::StartReport;
 use fandhe_container_supervisor::state::open_default_store;
+use json_lines::Violation;
 
 /// plugin-net の bin の絶対パス（別の crate の bin なので `CARGO_BIN_EXE_*` では引けない）。
 const PLUGIN_ENV: &str = "FANDHE_CONTAINER_TEST_PLUGIN_NET";
@@ -370,6 +373,18 @@ impl Host {
         running
     }
 
+    /// socket の置き場の掃除を失敗させる。走査位置の記録の名前がディレクトリだと、排他を確かめられず始められない。
+    fn block_socket_sweep(&self) {
+        let cursor = self
+            .state
+            .join("@plugin-net/fandhe-container/fcsweep-cursor");
+        if if_present(&cursor, std::fs::symlink_metadata(&cursor)).is_some() {
+            std::fs::remove_file(&cursor).expect("cursor");
+        }
+        std::fs::create_dir(&cursor).expect("cursor");
+        chown(&cursor, Some(USER), Some(USER)).expect("chown cursor");
+    }
+
     /// 終了の記録（状態と終了コード）。
     fn status(&self, id: &str) -> String {
         let out = self.role("setup", &format!("status {} {id}", self.state.display()));
@@ -673,9 +688,33 @@ fn net1_repair5_3074_real_next_start_reclaims_a_killed_supervisor() {
     host.role("setup", &stop);
     assert_eq!(host.inventory(), attached(&["c1"]), "nobody detached c1");
 
+    host.block_socket_sweep();
     let c2 = host.start("c2");
     c2.assert_reachable();
     assert_eq!(host.inventory(), attached(&["c2"]), "c2 reclaimed c1");
     c2.finish(false);
+    // 掃除の失敗は接続を止めず、後に続く行と別の行の JSON で 1 回だけ記録に出る。
+    let log = std::fs::read_to_string(host.state.join("@supervisor-logs/c2.log")).expect("log");
+    let lines: Vec<&str> = log
+        .lines()
+        .map(|line| {
+            let body = line.strip_prefix("stderr ").expect(line);
+            // `event` の無い行・先頭に無い行は、1 つの JSON のオブジェクトとして読めた後にだけこの 2 つになる。
+            let read = json_lines::check_body(body, json_lines::JOURNALD_LINE_MAX_DEFAULT);
+            assert!(
+                matches!(
+                    read,
+                    Ok(_) | Err(Violation::MissingEvent(0) | Violation::BadKeyOrder(0))
+                ),
+                "{read:?}: {line}"
+            );
+            body
+        })
+        .collect();
+    let sweep = r#"{"op":"plugin.sweep_one_shot","success":false,"error_code":"FAILED_PRECONDITION","incomplete":false}"#;
+    let at: Vec<usize> = (0..lines.len()).filter(|&i| lines[i] == sweep).collect();
+    assert_eq!(at.len(), 1, "{log}");
+    let next = r#"{"component":"supervisor","event":"start_metrics","#;
+    assert!(lines[at[0] + 1].starts_with(next), "{log}");
     assert_eq!(host.inventory(), NOTHING);
 }

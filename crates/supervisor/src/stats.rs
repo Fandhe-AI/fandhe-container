@@ -406,7 +406,7 @@ pub fn read_cgroup_stats(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn fail<T: fmt::Debug>(r: Result<T, StatsError>, file: StatsFile) {
@@ -599,7 +599,7 @@ nr_periods 10\nnr_throttled 2\nthrottled_usec 350\n";
 
     /// テスト専用の最小 JSON 値木。
     #[derive(Debug, PartialEq)]
-    enum J {
+    pub(crate) enum J {
         Null,
         Bool(bool),
         Num(String),
@@ -775,7 +775,7 @@ nr_periods 10\nnr_throttled 2\nthrottled_usec 350\n";
         }
     }
 
-    fn parse_json(s: &str) -> Result<J, String> {
+    pub(crate) fn parse_json(s: &str) -> Result<J, String> {
         let mut p = P {
             s: s.as_bytes(),
             i: 0,

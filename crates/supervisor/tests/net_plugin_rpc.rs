@@ -888,23 +888,6 @@ fn plug12_3074_untrusted_socket_dir_is_rejected() {
     assert_eq!(f.requests(), "");
 }
 
-/// REPAIR-4・REPAIR-5: socket の置き場の残骸を掃除できなくても client は作れ、知らせの 1 行は呼び出し元が受け取る。
-#[test]
-fn repair4_6108_sweep_failure_is_handed_to_the_caller() {
-    let f = Fixture::new("sweep");
-    assert_eq!(f.client("").sweep_failure(), None);
-    // 走査位置ヒントの名前がディレクトリだと、排他を確かめられず掃除を始めない。
-    let dir = f.state_root().join("@plugin-net/fandhe-container");
-    fs::create_dir(dir.join("fcsweep-cursor")).expect("mkdir");
-    assert_eq!(
-        f.client("").sweep_failure(),
-        Some(
-            "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
-             \"error_code\":\"FAILED_PRECONDITION\",\"incomplete\":false}"
-        )
-    );
-}
-
 /// NET-1・SEC-1・REPAIR-5: start の接続は、残り得るときだけ覚えて 1 回だけ外す。前の接続の残りで断られたときだけ手動回収の
 /// 知らせを呼ぶ。切り離しの `NOT_FOUND` は成功、ほかの失敗は残り得るとして返す。印は、残り得る間だけ残る。
 ///

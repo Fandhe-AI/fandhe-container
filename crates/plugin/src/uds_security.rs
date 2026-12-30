@@ -84,6 +84,23 @@ impl OneShotSweep {
     }
 }
 
+/// 初期化時の残骸の掃除が完了しなかったこと（REPAIR-4）。初期化は続いている。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SweepFailure {
+    /// 掃除を始められなかった理由（ERR-1）。始められたなら `None`。
+    pub error_code: Option<PluginErrorCode>,
+    /// 走査が途中で失敗し、見ていないエントリが残り得るか。
+    pub incomplete: bool,
+}
+
+impl SweepFailure {
+    /// ログへ出すときの 1 行（[`OneShotSweep::failure_json_line`]。改行なし）。
+    pub fn to_json_line(&self) -> String {
+        OneShotSweep::failure_json_line(self.error_code, self.incomplete)
+    }
+}
+
 /// 検証済みの UDS 配置ディレクトリ（PLUG-12）。生の `PathBuf` ではなく newtype で返し、
 /// 検証を経ていないパスと型で区別する。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,14 +127,14 @@ impl RuntimeDir {
         imp::ensure_under(base)
     }
 
-    /// [`RuntimeDir::ensure_under`] と同じ処理をし、残骸の掃除の失敗の 1 行（[`OneShotSweep::failure_json_line`]）を、stderr へ
-    /// 書かずに `notice` へ渡す（REPAIR-4）。
+    /// [`RuntimeDir::ensure_under`] と同じ処理をし、残骸の掃除の失敗を、stderr へ書かずに `notice` へ渡す（REPAIR-4）。
+    /// 掃除できたら呼ばない。
     ///
     /// `ensure_under` は、stderr が詰まっていると書くスレッドを残して戻る。スレッドを残せない呼び出し元（単一スレッドで
     /// fork する launch の前など）が使う。
     pub fn ensure_under_with_notice(
         base: &Path,
-        notice: &mut dyn FnMut(String),
+        notice: &mut dyn FnMut(SweepFailure),
     ) -> Result<Self, PluginError> {
         imp::ensure_under_with_notice(base, notice)
     }
@@ -270,7 +287,7 @@ pub(crate) use imp::{BindLock, acquire_bind_lock, clear_stale_socket};
 mod imp {
     use super::{
         ONE_SHOT_SWEEP_MAX_ENTRIES, ONE_SHOT_SWEEP_MAX_SCAN, OneShotSweep, RuntimeDir,
-        runtime_dir_base, validate_base,
+        SweepFailure, runtime_dir_base, validate_base,
     };
     use crate::error::{PluginError, PluginErrorCode};
     use std::fs::{File, Metadata};
@@ -384,7 +401,7 @@ mod imp {
 
     pub(super) fn ensure_under_with_notice(
         base: &Path,
-        notice: &mut dyn FnMut(String),
+        notice: &mut dyn FnMut(SweepFailure),
     ) -> Result<RuntimeDir, PluginError> {
         ensure_dir_with_notice(base, crate::sys::effective_uid(), notice)
     }
@@ -562,11 +579,11 @@ mod imp {
         ensure_dir_with_notice(base, euid, &mut write_notice)
     }
 
-    /// [`ensure_dir`] の本体。掃除の失敗の 1 行を `notice` へ渡す。
+    /// [`ensure_dir`] の本体。掃除の失敗を `notice` へ渡す。
     fn ensure_dir_with_notice(
         base: &Path,
         euid: u32,
-        notice: &mut dyn FnMut(String),
+        notice: &mut dyn FnMut(SweepFailure),
     ) -> Result<RuntimeDir, PluginError> {
         validate_base(base)?;
         // 基底自体と全祖先を先に検証する。他ユーザーが書ける・symlink の基底や祖先では、
@@ -583,7 +600,7 @@ mod imp {
         real_base: &Path,
         name: &std::ffi::CStr,
         euid: u32,
-        notice: &mut dyn FnMut(String),
+        notice: &mut dyn FnMut(SweepFailure),
     ) -> Result<RuntimeDir, PluginError> {
         let dir = real_base.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
         match std::fs::symlink_metadata(&dir) {
@@ -627,16 +644,21 @@ mod imp {
             ONE_SHOT_SWEEP_MAX_SKIP,
         );
         // 掃除を始められなかった・列挙が途中で失敗した場合は、初期化は続けるが無通知にしない
-        // （構造化ログの 1 行を `notice` へ渡す。REPAIR-4。届かなくても初期化は続ける）。
-        if let Some(line) = sweep_failure_log(swept.as_ref().map(|(out, _)| out)) {
-            notice(line);
+        // （`notice` へ渡す。REPAIR-4。届かなくても初期化は続ける）。
+        if let Some(failure) = sweep_failure(swept.as_ref().map(|(out, _)| out)) {
+            notice(failure);
         }
         Ok(RuntimeDir { path: dir })
     }
 
-    /// 掃除の失敗の 1 行の既定の出口。stderr へ書き、詰まっていても [`SWEEP_NOTICE_TIMEOUT`] で戻る。
-    fn write_notice(line: String) {
-        write_line_within(io::stderr(), line, SWEEP_NOTICE_TIMEOUT, &SWEEP_NOTICE_BUSY);
+    /// 掃除の失敗の既定の出口。1 行にして stderr へ書き、詰まっていても [`SWEEP_NOTICE_TIMEOUT`] で戻る。
+    fn write_notice(failure: SweepFailure) {
+        write_line_within(
+            io::stderr(),
+            failure.to_json_line(),
+            SWEEP_NOTICE_TIMEOUT,
+            &SWEEP_NOTICE_BUSY,
+        );
     }
 
     /// `line` に改行を付けて `fd` へ書き、`limit` までに戻る（REPAIR-5）。
@@ -680,14 +702,20 @@ mod imp {
         }
     }
 
-    /// 初期化時の掃除結果から、出すべき失敗ログ（[`OneShotSweep::failure_json_line`]）を決める純粋関数。
+    /// 初期化時の掃除結果から、知らせるべき失敗を決める純粋関数。
     /// 末尾まで走査した・上限で打ち切った（次回に続きを走査する正常な経過）場合は `None`。
-    pub(super) fn sweep_failure_log(swept: Result<&OneShotSweep, &PluginError>) -> Option<String> {
-        match swept {
-            Ok(out) if out.incomplete => Some(OneShotSweep::failure_json_line(None, true)),
-            Ok(_) => None,
-            Err(e) => Some(OneShotSweep::failure_json_line(Some(e.code()), false)),
-        }
+    pub(super) fn sweep_failure(
+        swept: Result<&OneShotSweep, &PluginError>,
+    ) -> Option<SweepFailure> {
+        let (error_code, incomplete) = match swept {
+            Ok(out) if out.incomplete => (None, true),
+            Ok(_) => return None,
+            Err(e) => (Some(e.code()), false),
+        };
+        Some(SweepFailure {
+            error_code,
+            incomplete,
+        })
     }
 
     /// 公開メソッドの本体。`RuntimeDir` の保存済みパス（初期化時に祖先の symlink を解決済みの基底 +
@@ -2962,7 +2990,9 @@ mod imp {
                 (true, false, 1)
             );
             assert_eq!(
-                sweep_failure_log(Ok(&failed)).as_deref(),
+                sweep_failure(Ok(&failed))
+                    .map(|f| f.to_json_line())
+                    .as_deref(),
                 Some(
                     "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
                      \"error_code\":null,\"incomplete\":true}"
@@ -2978,7 +3008,7 @@ mod imp {
                  \"error_code\":\"PERMISSION_DENIED\",\"incomplete\":false}"
             );
             assert_eq!(
-                sweep_failure_log(Err(&e)).as_deref(),
+                sweep_failure(Err(&e)).map(|f| f.to_json_line()).as_deref(),
                 Some(
                     "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
                      \"error_code\":\"INTERNAL\",\"incomplete\":false}"
@@ -2992,8 +3022,8 @@ mod imp {
                 (truncated.incomplete, truncated.truncated, truncated.skipped),
                 (false, true, 0)
             );
-            assert_eq!(sweep_failure_log(Ok(&truncated)), None);
-            assert_eq!(sweep_failure_log(Ok(&OneShotSweep::default())), None);
+            assert_eq!(sweep_failure(Ok(&truncated)), None);
+            assert_eq!(sweep_failure(Ok(&OneShotSweep::default())), None);
         }
 
         /// PLUG-12（#1310）: 初期化後に runtime directory の名前が symlink へ差し替えられた場合、公開の掃除は
@@ -3686,7 +3716,7 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    use super::RuntimeDir;
+    use super::{RuntimeDir, SweepFailure};
     use crate::error::{PluginError, PluginErrorCode};
     use std::path::Path;
 
@@ -3711,7 +3741,7 @@ mod imp {
 
     pub(super) fn ensure_under_with_notice(
         _base: &Path,
-        _notice: &mut dyn FnMut(String),
+        _notice: &mut dyn FnMut(SweepFailure),
     ) -> Result<RuntimeDir, PluginError> {
         Err(unimplemented())
     }

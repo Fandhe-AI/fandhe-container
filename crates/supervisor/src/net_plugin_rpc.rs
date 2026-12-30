@@ -38,6 +38,7 @@ use fandhe_container_plugin::{
     NetworkAttachBody, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkRequest,
     NetworkResponse, NetworkRpcCidr, NetworkRpcName, OneShotTimeout, PLUGIN_REAP_TIMEOUT,
     PluginErrorCode, PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir, RuntimeId,
+    SweepFailure,
 };
 
 /// 状態ルート直下の socket の置き場。
@@ -190,7 +191,6 @@ pub struct NetPluginClient {
     capabilities: Option<CapabilitySet>,
     audit: PeerAuditTarget,
     recorder: Arc<OpRecorder>,
-    sweep_failure: Option<String>,
 }
 
 impl NetPluginClient {
@@ -211,6 +211,30 @@ impl NetPluginClient {
             recorder,
             Vec::new(),
             OneShotTimeout::default(),
+            None,
+        )
+    }
+
+    /// [`Self::new`] と同じ。socket の置き場の残骸を掃除できなかったことは、stderr へ書かずに `notice` へ渡す（REPAIR-4）。
+    ///
+    /// launch の前の単一スレッドの区間で使う。詰まった stderr へ書くと、書くスレッドが残り得る（REPAIR-5）。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new_with_notice(
+        plugin: HashVerifiedPluginFile,
+        store: &FileStateStore,
+        audit: PeerAuditTarget,
+        recorder: Arc<OpRecorder>,
+        notice: &mut dyn FnMut(SweepFailure),
+    ) -> Result<Self, NetPluginRpcError> {
+        let timeout = OneShotTimeout::default();
+        Self::build(
+            plugin,
+            store,
+            audit,
+            recorder,
+            Vec::new(),
+            timeout,
+            Some(notice),
         )
     }
 
@@ -226,7 +250,7 @@ impl NetPluginClient {
         timeout: OneShotTimeout,
     ) -> Result<Self, NetPluginRpcError> {
         let audit = PeerAuditTarget::Unavailable;
-        let client = Self::build(plugin, store, audit, recorder, leading_args, timeout)?;
+        let client = Self::build(plugin, store, audit, recorder, leading_args, timeout, None)?;
         Ok(client.restrict_for_test(false))
     }
 
@@ -247,12 +271,13 @@ impl NetPluginClient {
         recorder: Arc<OpRecorder>,
         mut args: Vec<OsString>,
         timeout: OneShotTimeout,
+        notice: Option<&mut dyn FnMut(SweepFailure)>,
     ) -> Result<Self, NetPluginRpcError> {
         use NetPluginRpcError as E;
         let root = store.host_state_root().ok_or(E::SocketDirUnavailable)?;
         let root_arg = root.to_str().ok_or(E::StateRootNotUtf8)?;
         args.push(format!("--state-root={root_arg}").into());
-        let (dir, sweep_failure) = socket_dir(root)?;
+        let dir = socket_dir(root, notice)?;
         let target = plugin.into_launch_target().map_err(|_| E::LaunchFailed)?;
         let spec = PluginLaunchSpec::new(target, args, dir.path().to_path_buf())
             .map_err(|_| E::LaunchFailed)?;
@@ -264,15 +289,7 @@ impl NetPluginClient {
             capabilities: Some(net_plugin_capabilities()),
             audit,
             recorder,
-            sweep_failure,
         })
-    }
-
-    /// socket の置き場の残骸を掃除できなかったことを知らせる 1 行（改行なし。REPAIR-4）。
-    ///
-    /// 単一スレッドの区間で作られるので、ここでは出さない。呼び出し元が、止まらない出口で出す（REPAIR-5）。
-    pub fn sweep_failure(&self) -> Option<&str> {
-        self.sweep_failure.as_deref()
     }
 
     /// ネットワークのカーネル資源を作る。定義は呼び出し側が先に書いておく。
@@ -621,16 +638,21 @@ fn check_attached(
 
 /// socket の置き場を 0700 で用意し、所有者・権限・symlink とパスの長さを検査する（PLUG-12）。
 ///
-/// 残骸の掃除に失敗したら、知らせの 1 行を添えて返す（stderr へは書かない。REPAIR-4・REPAIR-5）。
-fn socket_dir(state_root: &Path) -> Result<(RuntimeDir, Option<String>), NetPluginRpcError> {
+/// 残骸の掃除の失敗は `notice` へ渡す（無ければ [`RuntimeDir::ensure_under`] が stderr へ書く。REPAIR-4）。
+fn socket_dir(
+    state_root: &Path,
+    notice: Option<&mut dyn FnMut(SweepFailure)>,
+) -> Result<RuntimeDir, NetPluginRpcError> {
     let base = state_root.join(SOCKET_BASE);
     ensure_private_dir(&base)?;
-    let mut failure = None;
-    let dir = RuntimeDir::ensure_under_with_notice(&base, &mut |line| failure = Some(line))
-        .map_err(|_| NetPluginRpcError::SocketDirUnavailable)?;
+    let dir = match notice {
+        Some(notice) => RuntimeDir::ensure_under_with_notice(&base, notice),
+        None => RuntimeDir::ensure_under(&base),
+    }
+    .map_err(|_| NetPluginRpcError::SocketDirUnavailable)?;
     dir.socket_path(LONGEST_SOCKET_NAME)
         .map_err(|_| NetPluginRpcError::SocketPathTooLong)?;
-    Ok((dir, failure))
+    Ok(dir)
 }
 
 /// `dir` を 0700 で作る。すでにあるもの（種別・権限）は検査しない。

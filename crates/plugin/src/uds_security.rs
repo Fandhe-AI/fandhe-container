@@ -65,7 +65,8 @@ impl OneShotSweep {
     /// 掃除が完了しなかったことを知らせる構造化ログ（JSON Lines の 1 行。改行なし。REPAIR-4）。
     ///
     /// 初期化時の掃除は best-effort で、失敗しても初期化は続ける。その失敗を無通知にしないため、
-    /// 初期化経路が stderr へ出す（成功時は出さない。件数の記録は core 側が
+    /// 初期化経路が stderr へ出すか、呼び出し元へ渡す（[`RuntimeDir::ensure_under_with_notice`]）。stderr へは短い期限で待つのを
+    /// やめるので、詰まっていると届かないことがある（REPAIR-5。成功時は出さない。件数の記録は core 側が
     /// [`RuntimeDir::sweep_one_shot_leftovers`] の結果から行う想定で、未実装）。値は固定文字列・真偽値だけで、
     /// 外部入力（ファイル名等）を埋め込まない。`error_code` は掃除を始められなかった場合の機械可読な
     /// `code`（ERR-1）、`incomplete` は列挙が途中で失敗した場合に `true`。`error_code` は任意の文字列
@@ -107,6 +108,18 @@ impl RuntimeDir {
     /// エラーメッセージは固定の英語で、パス・環境変数値を含めない。
     pub fn ensure_under(base: &Path) -> Result<Self, PluginError> {
         imp::ensure_under(base)
+    }
+
+    /// [`RuntimeDir::ensure_under`] と同じ処理をし、残骸の掃除の失敗の 1 行（[`OneShotSweep::failure_json_line`]）を、stderr へ
+    /// 書かずに `notice` へ渡す（REPAIR-4）。
+    ///
+    /// `ensure_under` は、stderr が詰まっていると書くスレッドを残して戻る。スレッドを残せない呼び出し元（単一スレッドで
+    /// fork する launch の前など）が使う。
+    pub fn ensure_under_with_notice(
+        base: &Path,
+        notice: &mut dyn FnMut(String),
+    ) -> Result<Self, PluginError> {
+        imp::ensure_under_with_notice(base, notice)
     }
 
     /// 本ディレクトリの直下に `name` のディレクトリを解決・作成し、socket の置き場として返す（PLUG-12）。
@@ -261,16 +274,26 @@ mod imp {
     };
     use crate::error::{PluginError, PluginErrorCode};
     use std::fs::{File, Metadata};
-    use std::io;
+    use std::io::{self, Write as _};
+    use std::os::fd::AsFd;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     /// runtime directory 名の C 文字列版（`mkdirat` へ渡す。[`super::RUNTIME_DIR_NAME`] と一致をテストで照合）。
     const RUNTIME_DIR_CNAME: &std::ffi::CStr = c"fandhe-container";
 
     /// Linux のフォールバック基底の根（root は直下、非 root は `user/<euid>`）。
     const RUN_ROOT: &str = "/run";
+
+    /// 掃除の失敗の 1 行を書き終えるのを待つ上限（REPAIR-5）。
+    const SWEEP_NOTICE_TIMEOUT: Duration = Duration::from_millis(200);
+
+    /// 掃除の失敗の行を書くスレッドが残っている印（[`write_line_within`]）。
+    static SWEEP_NOTICE_BUSY: AtomicBool = AtomicBool::new(false);
 
     const NO_FALLBACK: &str =
         "XDG_RUNTIME_DIR is not set and no fallback runtime directory is available";
@@ -359,6 +382,13 @@ mod imp {
         ensure_dir(base, crate::sys::effective_uid())
     }
 
+    pub(super) fn ensure_under_with_notice(
+        base: &Path,
+        notice: &mut dyn FnMut(String),
+    ) -> Result<RuntimeDir, PluginError> {
+        ensure_dir_with_notice(base, crate::sys::effective_uid(), notice)
+    }
+
     pub(super) fn ensure_subdir(dir: &RuntimeDir, name: &str) -> Result<RuntimeDir, PluginError> {
         validate_socket_name(name)?;
         let name = std::ffi::CString::new(name).map_err(|_| {
@@ -370,7 +400,7 @@ mod imp {
         let euid = crate::sys::effective_uid();
         let parent = open_nofollow(&dir.path)?;
         verify(&fstat(&parent)?, euid)?;
-        create_in_base(&parent, &dir.path, &name, euid)
+        create_in_base(&parent, &dir.path, &name, euid, &mut write_notice)
     }
 
     pub(super) fn socket_path(dir: &RuntimeDir, name: &str) -> Result<PathBuf, PluginError> {
@@ -529,11 +559,20 @@ mod imp {
 
     /// `base/fandhe-container` を解決し、無ければ 0700 で作成して検証する。
     pub(super) fn ensure_dir(base: &Path, euid: u32) -> Result<RuntimeDir, PluginError> {
+        ensure_dir_with_notice(base, euid, &mut write_notice)
+    }
+
+    /// [`ensure_dir`] の本体。掃除の失敗の 1 行を `notice` へ渡す。
+    fn ensure_dir_with_notice(
+        base: &Path,
+        euid: u32,
+        notice: &mut dyn FnMut(String),
+    ) -> Result<RuntimeDir, PluginError> {
         validate_base(base)?;
         // 基底自体と全祖先を先に検証する。他ユーザーが書ける・symlink の基底や祖先では、
         // 検証済みの子を後から rename・差し替えられ配置パスの安全性が失われるため（PLUG-12）。
         let (real_base, base_fd) = resolve_base(base, euid)?;
-        create_in_base(&base_fd, &real_base, RUNTIME_DIR_CNAME, euid)
+        create_in_base(&base_fd, &real_base, RUNTIME_DIR_CNAME, euid, notice)
     }
 
     /// 検証済みの基底 fd 基準で `name` のディレクトリを（無ければ）作成し、開き直して検証する。
@@ -544,6 +583,7 @@ mod imp {
         real_base: &Path,
         name: &std::ffi::CStr,
         euid: u32,
+        notice: &mut dyn FnMut(String),
     ) -> Result<RuntimeDir, PluginError> {
         let dir = real_base.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
         match std::fs::symlink_metadata(&dir) {
@@ -587,12 +627,57 @@ mod imp {
             ONE_SHOT_SWEEP_MAX_SKIP,
         );
         // 掃除を始められなかった・列挙が途中で失敗した場合は、初期化は続けるが無通知にしない
-        // （構造化ログを stderr へ 1 行出す。REPAIR-4。書き込み失敗は初期化に影響させない）。
+        // （構造化ログの 1 行を `notice` へ渡す。REPAIR-4。届かなくても初期化は続ける）。
         if let Some(line) = sweep_failure_log(swept.as_ref().map(|(out, _)| out)) {
-            use std::io::Write;
-            let _ = writeln!(io::stderr(), "{line}");
+            notice(line);
         }
         Ok(RuntimeDir { path: dir })
+    }
+
+    /// 掃除の失敗の 1 行の既定の出口。stderr へ書き、詰まっていても [`SWEEP_NOTICE_TIMEOUT`] で戻る。
+    fn write_notice(line: String) {
+        write_line_within(io::stderr(), line, SWEEP_NOTICE_TIMEOUT, &SWEEP_NOTICE_BUSY);
+    }
+
+    /// `line` に改行を付けて `fd` へ書き、`limit` までに戻る（REPAIR-5）。
+    ///
+    /// - 戻り値: `limit` までに書き終えたら `true`
+    /// - 詰まっているとき: 書くスレッドを残して戻る。行は、プロセスが生きている間に読み手が空ければ届く
+    /// - `busy`: 前の行を書いている印。その間の行は、詰まっていなくても書かずに捨てる（スレッドを増やさない）
+    fn write_line_within(
+        fd: impl AsFd,
+        mut line: String,
+        limit: Duration,
+        busy: &'static AtomicBool,
+    ) -> bool {
+        // 複製した fd へ書く。`io::stderr()` のロックを持ったまま止まると、ほかの出力まで止める。
+        let Ok(fd) = fd.as_fd().try_clone_to_owned() else {
+            return false;
+        };
+        if busy.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        line.push('\n');
+        let (tx, done) = mpsc::channel();
+        let writer = std::thread::Builder::new()
+            .name("plugin-sweep-notice".to_string())
+            .spawn(move || {
+                let written = File::from(fd).write_all(line.as_bytes()).is_ok();
+                busy.store(false, Ordering::Release);
+                let _ = tx.send(written);
+            });
+        let Ok(writer) = writer else {
+            busy.store(false, Ordering::Release);
+            return false;
+        };
+        match done.recv_timeout(limit) {
+            Ok(written) => {
+                // 通知の後は終わるだけなので、待っても止まらない。
+                let _ = writer.join();
+                written
+            }
+            Err(_) => false,
+        }
     }
 
     /// 初期化時の掃除結果から、出すべき失敗ログ（[`OneShotSweep::failure_json_line`]）を決める純粋関数。
@@ -2829,6 +2914,41 @@ mod imp {
             assert_eq!(held.lock().unwrap().len(), 2);
         }
 
+        /// REPAIR-4・REPAIR-5: 読み手がいれば 1 行を書き終えて `true`。満杯なら期限で戻り、残っている間は次の行を
+        /// 捨てる。止まった行は、読み手が空ければ届く。
+        #[test]
+        fn repair5_6108_notice_returns_from_a_full_stderr() {
+            use std::io::{BufRead as _, BufReader};
+            use std::os::unix::net::UnixStream;
+            const LONG: Duration = Duration::from_secs(30);
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            let (mut out, reader) = UnixStream::pair().unwrap();
+            reader.set_read_timeout(Some(LONG)).unwrap();
+            let mut reader = BufReader::new(reader);
+            let mut next = || {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                line
+            };
+            assert!(write_line_within(&out, "a".into(), LONG, &BUSY));
+            assert_eq!(next(), "a\n");
+
+            out.set_nonblocking(true).unwrap();
+            while out.write(&[b'\n'; 4096]).is_ok() {}
+            while out.write(b"\n").is_ok() {}
+            out.set_nonblocking(false).unwrap();
+            let short = Duration::from_millis(1);
+            assert!(!write_line_within(&out, "b".into(), short, &BUSY));
+            // 満杯のうちは前のスレッドが残っているので、長い期限でも待たずに捨てる。
+            assert!(!write_line_within(&out, "c".into(), LONG, &BUSY));
+            assert!(BUSY.load(Ordering::Acquire));
+            drop(out);
+            let rest: Vec<String> = std::iter::from_fn(|| Some(next()).filter(|l| !l.is_empty()))
+                .filter(|l| l != "\n")
+                .collect();
+            assert_eq!(rest, ["b\n"]);
+        }
+
         /// REPAIR-4・PLUG-7（#1310）: 列挙が途中で失敗した掃除は走査完了と区別でき（`incomplete`）、初期化時は
         /// 失敗の構造化ログを出す。末尾まで走査した・上限で打ち切った場合は出さない。
         #[test]
@@ -3283,7 +3403,7 @@ mod imp {
             let (real, fd) = resolve_base(&base, euid).unwrap();
             std::fs::rename(&base, &moved).unwrap();
             std::os::unix::fs::symlink(&decoy, &base).unwrap();
-            let err = create_in_base(&fd, &real, RUNTIME_DIR_CNAME, euid).unwrap_err();
+            let err = create_in_base(&fd, &real, RUNTIME_DIR_CNAME, euid, &mut |_| {}).unwrap_err();
             assert_eq!(err.code(), PluginErrorCode::PermissionDenied);
             assert!(!decoy.join(RUNTIME_DIR_NAME).exists());
             let mode = std::fs::metadata(moved.join(RUNTIME_DIR_NAME))
@@ -3586,6 +3706,13 @@ mod imp {
     }
 
     pub(super) fn ensure_under(_base: &Path) -> Result<RuntimeDir, PluginError> {
+        Err(unimplemented())
+    }
+
+    pub(super) fn ensure_under_with_notice(
+        _base: &Path,
+        _notice: &mut dyn FnMut(String),
+    ) -> Result<RuntimeDir, PluginError> {
         Err(unimplemented())
     }
 

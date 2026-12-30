@@ -26,6 +26,8 @@ mod unix {
     use fandhe_container_plugin::{
         ONE_SHOT_SWEEP_MAX_ENTRIES, OneShotSweep, RuntimeDir, UdsListener,
     };
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
@@ -34,6 +36,10 @@ mod unix {
 
     /// 子へ基底ディレクトリを渡すテスト専用の環境変数。
     const BASE_ENV: &str = "FCSW_BASE";
+    /// 詰まった stderr の試験の子へ基底ディレクトリを渡す環境変数。
+    const NOTICE_BASE_ENV: &str = "FCSW_NOTICE_BASE";
+    /// その子が、初期化から戻ったことを知らせる行。
+    const INITIALIZED: &str = "initialized";
     /// 子が bind 後に基底直下へ書く準備完了マーカー名。
     const READY: &str = "ready";
     /// 子の準備完了を待つ上限。
@@ -133,6 +139,82 @@ mod unix {
         assert_eq!(
             crate::reap::reap(&mut child, Duration::from_secs(10)),
             Ok(())
+        );
+    }
+
+    /// 詰まった stderr の試験の子の入口。初期化を終えたら stdout へ知らせ、stdin が閉じるまで生き続ける。
+    #[test]
+    fn notice_child_entry() {
+        let Some(base) = std::env::var_os(NOTICE_BASE_ENV) else {
+            return;
+        };
+        RuntimeDir::ensure_under(Path::new(&base)).unwrap();
+        println!("\n{INITIALIZED}");
+        let _ = std::io::stdin().read(&mut [0u8; 1]);
+    }
+
+    /// REPAIR-4・REPAIR-5・PLUG-7: 掃除を始められない runtime directory の初期化は、stderr が満杯でも戻る。失敗の 1 行は、
+    /// 読み手が空ければ届く。
+    #[test]
+    fn repair5_6108_initialization_returns_while_stderr_is_full() {
+        for full in [false, true] {
+            let base = Base::new();
+            let dir = RuntimeDir::ensure_under(&base.0).unwrap();
+            // 走査位置ヒントの名前がディレクトリだと、排他を確かめられず掃除を始めない。
+            std::fs::create_dir(dir.path().join("fcsweep-cursor")).unwrap();
+            let (mut theirs, ours) = UnixStream::pair().unwrap();
+            if full {
+                theirs.set_nonblocking(true).unwrap();
+                while theirs.write(&[b'\n'; 4096]).is_ok() {}
+                while theirs.write(b"\n").is_ok() {}
+                theirs.set_nonblocking(false).unwrap();
+            }
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "unix::notice_child_entry", "--nocapture"])
+                .env(NOTICE_BASE_ENV, &base.0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(OwnedFd::from(theirs))
+                .spawn()
+                .unwrap();
+            let stdout = BufReader::new(child.stdout.take().unwrap());
+            let (tx, initialized) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut lines = stdout.lines().map_while(Result::ok);
+                let _ = tx.send(lines.any(|l| l == INITIALIZED));
+            });
+            let returned = initialized.recv_timeout(READY_WAIT);
+            ours.set_read_timeout(Some(READY_WAIT)).unwrap();
+            let line = returned.is_ok().then(|| {
+                let mut lines = BufReader::new(&ours).lines().map_while(Result::ok);
+                lines.find(|l| !l.is_empty())
+            });
+            crate::reap::reap_or_report(&mut child, crate::reap::reap_within());
+            assert_eq!(returned, Ok(true), "full={full}");
+            assert_eq!(
+                line.flatten().as_deref(),
+                Some(
+                    "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
+                     \"error_code\":\"FAILED_PRECONDITION\",\"incomplete\":false}"
+                ),
+                "full={full}"
+            );
+        }
+    }
+
+    /// REPAIR-4: `ensure_under_with_notice` は、掃除できたときは何も渡さず、失敗したときだけ 1 行を呼び出し元へ渡す。
+    #[test]
+    fn repair4_6108_sweep_failure_is_handed_to_the_caller() {
+        let base = Base::new();
+        let mut lines = Vec::new();
+        let mut notice = |line| lines.push(line);
+        let dir = RuntimeDir::ensure_under_with_notice(&base.0, &mut notice).unwrap();
+        std::fs::create_dir(dir.path().join("fcsweep-cursor")).unwrap();
+        RuntimeDir::ensure_under_with_notice(&base.0, &mut notice).unwrap();
+        assert_eq!(
+            lines,
+            ["{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
+                 \"error_code\":\"FAILED_PRECONDITION\",\"incomplete\":false}"]
         );
     }
 

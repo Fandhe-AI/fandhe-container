@@ -4135,6 +4135,9 @@ mod linux {
                 self.peer_audit.clone(),
                 Arc::clone(&self.recorder),
             )?;
+            if let Some(line) = client.sweep_failure() {
+                logs.push(line.to_owned());
+            }
             self.net_attachment
                 .attach(client, &store, network, id, until, |whose, code| {
                     logs.push(match whose {

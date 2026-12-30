@@ -190,6 +190,7 @@ pub struct NetPluginClient {
     capabilities: Option<CapabilitySet>,
     audit: PeerAuditTarget,
     recorder: Arc<OpRecorder>,
+    sweep_failure: Option<String>,
 }
 
 impl NetPluginClient {
@@ -251,7 +252,7 @@ impl NetPluginClient {
         let root = store.host_state_root().ok_or(E::SocketDirUnavailable)?;
         let root_arg = root.to_str().ok_or(E::StateRootNotUtf8)?;
         args.push(format!("--state-root={root_arg}").into());
-        let dir = socket_dir(root)?;
+        let (dir, sweep_failure) = socket_dir(root)?;
         let target = plugin.into_launch_target().map_err(|_| E::LaunchFailed)?;
         let spec = PluginLaunchSpec::new(target, args, dir.path().to_path_buf())
             .map_err(|_| E::LaunchFailed)?;
@@ -263,7 +264,15 @@ impl NetPluginClient {
             capabilities: Some(net_plugin_capabilities()),
             audit,
             recorder,
+            sweep_failure,
         })
+    }
+
+    /// socket の置き場の残骸を掃除できなかったことを知らせる 1 行（改行なし。REPAIR-4）。
+    ///
+    /// 単一スレッドの区間で作られるので、ここでは出さない。呼び出し元が、止まらない出口で出す（REPAIR-5）。
+    pub fn sweep_failure(&self) -> Option<&str> {
+        self.sweep_failure.as_deref()
     }
 
     /// ネットワークのカーネル資源を作る。定義は呼び出し側が先に書いておく。
@@ -611,14 +620,17 @@ fn check_attached(
 }
 
 /// socket の置き場を 0700 で用意し、所有者・権限・symlink とパスの長さを検査する（PLUG-12）。
-fn socket_dir(state_root: &Path) -> Result<RuntimeDir, NetPluginRpcError> {
+///
+/// 残骸の掃除に失敗したら、知らせの 1 行を添えて返す（stderr へは書かない。REPAIR-4・REPAIR-5）。
+fn socket_dir(state_root: &Path) -> Result<(RuntimeDir, Option<String>), NetPluginRpcError> {
     let base = state_root.join(SOCKET_BASE);
     ensure_private_dir(&base)?;
-    let dir =
-        RuntimeDir::ensure_under(&base).map_err(|_| NetPluginRpcError::SocketDirUnavailable)?;
+    let mut failure = None;
+    let dir = RuntimeDir::ensure_under_with_notice(&base, &mut |line| failure = Some(line))
+        .map_err(|_| NetPluginRpcError::SocketDirUnavailable)?;
     dir.socket_path(LONGEST_SOCKET_NAME)
         .map_err(|_| NetPluginRpcError::SocketPathTooLong)?;
-    Ok(dir)
+    Ok((dir, failure))
 }
 
 /// `dir` を 0700 で作る。すでにあるもの（種別・権限）は検査しない。

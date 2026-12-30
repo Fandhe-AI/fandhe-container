@@ -187,8 +187,9 @@ expect mem-busy 0 "## 2 idle containers"
 same mem-busy "$(grep -c 'attempt . of 3' "${dir}/res/memory.log")" 2
 STUB_BUSY=memory-copy-1-2 STUB_BUSY_TIMES=3 memory mem-stuck
 no_memory mem-stuck "fandhe delete memory-copy-1-2 failed"
-# 中断: 計測を止めてから、動いている fandhe のコンテナを止める。sampler の上限（30 秒）は待たない
-LIMIT=30 STUB_TERM=memory-copy-1-2 memory mem-term
+# 中断: 計測を止めてから、動いている fandhe のコンテナを止める。sampler の上限（30 秒）は待たない。
+# 期限は整数の秒で比べるので、1 秒だと KILL の間に秒が変わるだけで切れる。5 秒までなら、無い状態を見続ける時間（期限 / 6）は 0 秒のまま
+CLEANUP=5 LIMIT=30 STUB_TERM=memory-copy-1-2 memory mem-term
 expect mem-term 143 ""
 same mem-term "$(grep '^kill' "${dir}/calls") $(cat "${MEMORY_VS_PROC_DIR}"/40*/cmdline 2>/dev/null)" "kill memory-copy-1-1 KILL
 kill memory-copy-1-2 KILL "

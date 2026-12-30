@@ -220,8 +220,15 @@ impl NetworkOptions {
 
     /// ユーザー定義名を、rootful の bridge への接続として扱う（NET-1・D12）。特権の経路で定義を照合した start だけが呼ぶ。
     ///
-    /// エラー: `-p` があれば `Unimplemented`（bridge のポート公開は未実装。REPAIR-3・#5838。無視して起動しない）
+    /// - エラー: ユーザー定義名でなければ `InvalidArgument`。`-p` があれば `Unimplemented`（bridge のポート公開は未実装。
+    ///   REPAIR-3・#5838。無視して起動しない）
     pub fn with_bridge(mut self) -> Result<Self, TraitError> {
+        if !matches!(self.selection, Some(NetworkSelection::Named(_))) {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "bridge requires a user-defined network",
+            ));
+        }
         if !self.publish.is_empty() {
             return Err(TraitError::new(
                 ErrorCode::Unimplemented,
@@ -397,6 +404,25 @@ mod tests {
             e.message(),
             "publishing ports on a bridge network is not supported yet"
         );
+    }
+
+    /// NET-1・REPAIR-4: ユーザー定義名でない指定（指定なし・`none`・`host`）には bridge の印を付けない。
+    #[test]
+    fn net1_6108_bridge_rejects_anything_but_a_named_network() {
+        for network in [None, Some("none"), Some("host")] {
+            let e = p(network, &[], &[])
+                .expect("parse")
+                .with_bridge()
+                .expect_err("not a user-defined network");
+            assert_eq!(
+                (e.code(), e.message()),
+                (
+                    ErrorCode::InvalidArgument,
+                    "bridge requires a user-defined network"
+                ),
+                "{network:?}"
+            );
+        }
     }
 
     /// NET-12・D1: ユーザー定義名の --dns に loopback 系(mapped・compatible・未指定を含む)は指定できない。

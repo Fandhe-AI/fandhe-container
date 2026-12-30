@@ -606,6 +606,7 @@ supervisor は、起動の仕組みに要る 7 個の capability を ambient で
 
 - 記録のファイルに `CAP_DAC_OVERRIDE` は要らない。状態ルートの所有者は supervisor と同じ uid で、plugin も同じ uid で動く。状態ルートまでのディレクトリは、その uid がたどれること（たどれなければ、起動の前に `UNAVAILABLE` で断る）。
 - plugin の実行ファイルは、supervisor の uid で実行できる権限で置く（`docs/setup/linux.md` の `0755`）。起動の前の検証は `CAP_DAC_OVERRIDE` のあるスレッドで通るが、起動は 2 個の権限で行う。root 所有の `0750` などでは起動だけが失敗し、結果の分からない `UNAVAILABLE` として扱う（attach は detach も失敗するので、残り得ると報告する。実際には何も作らない）。
+- start が接続へ進むのは、supervisor がこの 2 つを permitted と effective の両方に持つときだけ（`net_plugin_rpc.rs` の `holds_net_plugin_capabilities`）。足りなければ、定義が構成に合わないときと同じ文言で断る。`/proc/self/status` を読み解けないときも、理由を添えて断る（持つとはみなさない）。
 - 縮める場所: 往復ごとに作る専用のスレッド（`net_plugin_rpc.rs` の `with_capabilities`）。capability はスレッドごとで、子は起動したスレッドの分を継ぐ。**理由**: supervisor のほかのスレッドと、後から起動する launch の子の権限を変えずに済む。fork と exec の間に処理を足さないので、`crates/plugin` の起動の仕方も、ほかの plugin も変わらない。
 - 縮める順: bounding の余りを落とす → permitted・effective・inheritable を 2 個にする → ambient を空にして 2 個を載せる → 5 つの集合を読み戻し、すべて 2 個ちょうどかを確かめる。bounding も落とすのは、supervisor が uid 0 のときの exec が、permitted を bounding まで満たすため。
 - スレッドは plugin の回収まで生かし、client の呼び出しが戻る前に join する。**理由**: plugin は起動したスレッドの終了で止まる設定（`PR_SET_PDEATHSIG`）で動き、後の launch は単一スレッドを要る。

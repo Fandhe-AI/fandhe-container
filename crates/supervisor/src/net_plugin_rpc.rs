@@ -455,6 +455,19 @@ impl NetPluginClient {
     }
 }
 
+/// `/proc/self/status` の本文から、plugin へ渡す [`NET_PLUGIN_CAPABILITIES`] をすべて持つかを返す（純関数。SEC-1）。
+///
+/// - 戻り値: permitted と effective の両方に全部あるときだけ `true`。ほかの capability の有無は見ない
+/// - エラー: 本文を読み解けなければ `FailedPrecondition`（持つとも持たないとも扱わない）
+#[cfg(target_os = "linux")]
+pub(crate) fn holds_net_plugin_capabilities(status: &str) -> Result<bool, TraitError> {
+    let held = crate::privilege::parse_proc_status(status)?;
+    let needed = net_plugin_capabilities();
+    Ok([held.permitted, held.effective]
+        .into_iter()
+        .all(|mask| needed.is_subset_of(mask.known())))
+}
+
 fn net_plugin_capabilities() -> CapabilitySet {
     NET_PLUGIN_CAPABILITIES
         .iter()

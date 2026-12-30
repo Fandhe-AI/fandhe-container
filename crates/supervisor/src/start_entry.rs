@@ -4492,20 +4492,15 @@ mod linux {
         if let Some(crate::container_options::network::NetworkSelection::Named(name)) =
             options.network().selection()
         {
-            use crate::container_options::network_definition::{DefinitionCheck, require_pasta};
+            use crate::container_options::network_definition;
             let lock_timeout = NETWORK_DEFINITION_LOCK_TIMEOUT;
             let read = read_named_definition(state_root, name, id, logs, lock_timeout);
-            match read.and_then(|d| require_pasta(&d)) {
+            match read.and_then(|d| network_definition::require_pasta(&d)) {
                 Ok(()) => {}
-                // rootful の bridge（NET-1・D12）。capability の無い経路と、pasta の記録がある文書は従来どおり拒否する。
-                Err(DefinitionCheck::NotPasta)
-                    if cfg!(feature = "net-plugin")
-                        && doc.pasta().is_none()
-                        && crate::logs::cri::deny_elevated_capabilities(&read_self_status()?)
-                            .is_err() =>
-                {
-                    let network = options.network().clone().with_bridge()?;
-                    return Ok(options.with_network(network));
+                // rootful の bridge（NET-1・D12）。pasta の記録がある文書は、feature が無いときと同じく拒否する。
+                #[cfg(feature = "net-plugin")]
+                Err(network_definition::DefinitionCheck::NotPasta) if doc.pasta().is_none() => {
+                    return bridge_options(options, &read_self_status()?);
                 }
                 Err(e) => return Err(map_definition_check(e)),
             }
@@ -4540,6 +4535,23 @@ mod linux {
                 Err(te)
             }
         }
+    }
+
+    /// 定義が bridge の起動を、plugin-net への接続の対象にする（NET-1・SEC-1・D12）。`status` は `/proc/self/status` の本文。
+    ///
+    /// - エラー: 接続に要る capability が足りなければ、定義の不一致と同じ `FailedPrecondition`。`status` を読み解けなければ
+    ///   `FailedPrecondition`（接続へ進まない）
+    #[cfg(feature = "net-plugin")]
+    fn bridge_options(
+        options: ContainerOptions,
+        status: &str,
+    ) -> Result<ContainerOptions, TraitError> {
+        use crate::container_options::network_definition::DefinitionCheck;
+        if !crate::net_plugin_rpc::holds_net_plugin_capabilities(status)? {
+            return Err(map_definition_check(DefinitionCheck::NotPasta));
+        }
+        let network = options.network().clone().with_bridge()?;
+        Ok(options.with_network(network))
     }
 
     /// 定義の照合の共有ロックの待ちの上限。2c の予算(5 秒 − 報告の予約 1 秒)に、pasta の `--version`(2 秒)と
@@ -6547,6 +6559,54 @@ mod linux {
             assert_eq!(err.code(), ErrorCode::FailedPrecondition);
         }
 
+        /// NET-1・SEC-1・REPAIR-4: 接続へ進むのは、要る capability を 2 つとも permitted と effective に持つ起動だけ。関係の無い
+        /// capability だけの起動と、`/proc/self/status` を読み解けない起動は、それぞれの理由で断る。
+        #[cfg(feature = "net-plugin")]
+        #[test]
+        fn net1_6108_bridge_needs_both_capabilities_and_a_readable_status() {
+            use crate::container_options::document::ContainerOptionsDocument;
+            let options = ContainerOptionsDocument::default()
+                .with_network(Some("web".into()), vec![], vec![])
+                .expect("doc")
+                .to_container_options()
+                .expect("options");
+            let status = |prm: u64, eff: u64| {
+                format!(
+                    "Name:\tx\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t\nNoNewPrivs:\t0\n\
+                     CapInh:\t0000000000000000\nCapPrm:\t{prm:016x}\nCapEff:\t{eff:016x}\n\
+                     CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n"
+                )
+            };
+            // CAP_NET_ADMIN（12）と CAP_SYS_ADMIN（21）。
+            let (net, sys, dac) = (1u64 << 12, 1u64 << 21, 1u64 << 1);
+            let both = net | sys;
+            let refused = "network definition does not match the container";
+            let readable = status(both, both);
+            for (text, want) in [
+                (readable.clone(), Ok(true)),
+                (status(both | dac, both | dac), Ok(true)),
+                (status(0, 0), Err(refused)),
+                (status(dac, dac), Err(refused)),
+                (status(net, net), Err(refused)),
+                (status(sys, sys), Err(refused)),
+                (status(both, net), Err(refused)),
+                (String::new(), Err("missing field CapInh")),
+                (
+                    readable.replace("CapEff:", "CapXxx:"),
+                    Err("missing field CapEff"),
+                ),
+                (
+                    readable.replace("CapPrm:\t0", "CapPrm:\tz"),
+                    Err("field CapPrm is not a 64-bit hexadecimal mask"),
+                ),
+            ] {
+                let got = bridge_options(options.clone(), &text).map(|o| o.network().is_bridge());
+                let got = got.map_err(|e| (e.code(), e.message().to_owned()));
+                let want = want.map_err(|m| (ErrorCode::FailedPrecondition, m.to_owned()));
+                assert_eq!(got, want, "{text}");
+            }
+        }
+
         /// NET-1・NET-6・CORE-6・SUP-14: bridge の定義を接続の対象にするのは capability を持つ起動だけで、pasta の記録がある文書と
         /// 持たない起動は従来の文言で拒否する。非 root の実行は後者、root の実行は前者を通る。
         #[test]
@@ -6575,9 +6635,10 @@ mod linux {
                 .clone()
                 .with_pasta(Some("20260120 0 1 1 1 0 1 0 0 755\n/usr/bin/pasta".into()))
                 .expect("record");
-            let elevated =
-                crate::logs::cri::deny_elevated_capabilities(&read_self_status().expect("status"))
-                    .is_err();
+            let elevated = crate::net_plugin_rpc::holds_net_plugin_capabilities(
+                &read_self_status().expect("status"),
+            )
+            .expect("parse");
             for (doc, attaches) in [(&named, elevated), (&recorded, false)] {
                 let got = options_with_verified_pasta(doc, &id, &logs, &root);
                 let got = got.map(|o| o.network().is_bridge());

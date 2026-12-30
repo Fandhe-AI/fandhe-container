@@ -2869,7 +2869,7 @@ fn net1_repair4_3074_failed_detach_is_told_and_the_next_start_can_retry() {
     let guide = "docs/setup/network-reclaim-recovery.md";
     let line = |code| {
         format!(
-            r#"{{"component":"supervisor","event":"network_attachment_left","code":"{code}","detail":"the network attachment may remain; start the container again, or another one on the same network if this one has stopped, or see {guide}"}}"#
+            r#"{{"component":"supervisor","event":"network_attachment_left","code":"{code}","detail":"the network attachment, or records of an unfinished network creation, may remain; start the container again, or another one on the same network if this one has stopped, or see {guide}"}}"#
         )
     };
     // 切り離しの失敗のコード 3 つと、最後は結果を得られないとき。
@@ -2985,7 +2985,7 @@ fn net1_sup1_3074_last_exit_detaches_once_and_keeps_the_exit_record() {
     let guide = "docs/setup/network-reclaim-recovery.md";
     let left = |code| {
         format!(
-            r#"{{"component":"supervisor","event":"network_attachment_left","code":"{code}","detail":"the network attachment may remain; start the container again, or another one on the same network if this one has stopped, or see {guide}"}}"#
+            r#"{{"component":"supervisor","event":"network_attachment_left","code":"{code}","detail":"the network attachment, or records of an unfinished network creation, may remain; start the container again, or another one on the same network if this one has stopped, or see {guide}"}}"#
         )
     };
     let metrics = |ok, failed| {

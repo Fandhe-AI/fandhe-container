@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 5 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 7 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -124,10 +124,29 @@ fn bridge_definition(name: &str) -> NetworkDefinition {
 }
 
 /// ホストの namespace では動かない（前提を満たさなければ、何も作る前に失敗する）。
+///
+/// PID 1 の namespace を読めなくても、初期でない user namespace の中（`unshare -r`）の root なら進める。ホストの
+/// namespace への権限が無く、新しい namespace でなければ後の操作が EPERM になる（`unshare -r` だけで流すと、最初の
+/// `mount --make-rprivate /` か bridge の作成で落ち、ホストのマウントもデバイスも変わらない）。
 #[track_caller]
 fn require_fresh_ns(kind: &str) {
-    let ns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/{kind}")).expect("namespace");
-    assert_ne!(ns("self"), ns("1"), "run in a fresh {kind} namespace");
+    let ns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/{kind}"));
+    let is_userns_root = || {
+        let map = std::fs::read_to_string("/proc/self/uid_map").expect("uid_map");
+        let map: Vec<_> = map.split_whitespace().collect();
+        map.first() == Some(&"0") && map != ["0", "0", "4294967295"]
+    };
+    match ns("1") {
+        Ok(host) => assert_ne!(
+            ns("self").expect("namespace"),
+            host,
+            "run in a fresh {kind} namespace"
+        ),
+        Err(e) => assert!(
+            e.kind() == std::io::ErrorKind::PermissionDenied && is_userns_root(),
+            "namespace of PID 1: {e}"
+        ),
+    }
 }
 
 /// 外部コマンドを期限つきで実行し、成功を確かめる。
@@ -137,8 +156,8 @@ fn run(program: &str, args: &[&str]) {
     assert!(out.status.success(), "{program} {args:?}: {out:?}");
 }
 
-/// 新しい network・mount namespace にいることを確かめ、マウントを private にする。net は shared なマウントの上に pin を
-/// 置かない。製品で private にするのは起動側（#5832）。
+/// 新しい network・mount namespace にいることを確かめ、マウントを private にする。shared な親の上で
+/// 動かす試験は、この後に [`SharedParent`] を作る。
 #[track_caller]
 fn enter_private_mounts() {
     require_fresh_ns("net");
@@ -414,6 +433,195 @@ fn net1_4724_attach_is_detached_by_another_plugin_process() {
     assert_eq!(bridges(), Vec::<String>::new());
     let ops = close(s, running);
     assert_eq!(count(&ops, "net.rpc.detach"), Some((1, 1)));
+}
+
+/// 起動側のディレクトリの中に作る、shared な tmpfs。systemd のホストの `/run` の代わり（NET-1・#5832）。
+///
+/// `enter_private_mounts` の後に作るので、ホストへは何も伝わらない。`peer` は同じ peer group の別のマウントで、
+/// 別の mount namespace へ写るはずのマウントがここに現れる。
+struct SharedParent {
+    host: Host,
+    mount: PathBuf,
+    peer: PathBuf,
+}
+
+impl SharedParent {
+    fn new() -> Self {
+        enter_private_mounts();
+        let host = Host::bind();
+        let mount = host.state_root().with_file_name("run");
+        std::fs::create_dir(&mount).expect("mount point");
+        let path = mount.to_str().expect("utf8");
+        run("mount", &["-t", "tmpfs", "-o", "mode=0755", "tmpfs", path]);
+        run("mount", &["--make-shared", path]);
+        let peer = mount.with_file_name("peer");
+        std::fs::create_dir(&peer).expect("peer mount point");
+        run("mount", &["--bind", path, peer.to_str().expect("utf8")]);
+        let parent = Self { host, mount, peer };
+        define(&parent.root(), &bridge_definition("web"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(parent.pins())
+            .expect("netns dir");
+        parent
+    }
+
+    fn root(&self) -> PathBuf {
+        self.mount.join("state")
+    }
+
+    fn pins(&self) -> PathBuf {
+        netns_dir(&self.root())
+    }
+
+    /// `path` に載っているマウントごとの伝播の欄（`shared:N` など。private なら空文字列）。
+    fn propagation(path: &Path) -> Vec<String> {
+        let path = path.to_str().expect("utf8");
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .expect("mountinfo")
+            .lines()
+            .map(|l| l.split(' ').collect::<Vec<_>>())
+            .filter(|f| f[4] == path)
+            .map(|f| f[6..].iter().take_while(|o| **o != "-").copied().collect())
+            .collect()
+    }
+
+    /// `peer` へ写ったマウントの、`peer` から見たパス。
+    fn copied(&self) -> Vec<String> {
+        let peer = format!("{}/", self.peer.to_str().expect("utf8"));
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .expect("mountinfo")
+            .lines()
+            .filter_map(|l| l.split(' ').nth(4)?.strip_prefix(&peer))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// 置き場の (st_dev, st_ino)。記録と請求書が控えるもの。
+    fn identity(&self) -> (u64, u64) {
+        let meta = std::fs::metadata(self.pins()).expect("netns dir");
+        (meta.dev(), meta.ino())
+    }
+}
+
+impl Drop for SharedParent {
+    fn drop(&mut self) {
+        // 配下ごと外し、`Host` がディレクトリを消せるようにする。
+        let mut umount = Command::new("umount");
+        umount.arg("-l").args([&self.peer, &self.mount]);
+        let error = match reap::run_within(&mut umount, DEADLINE) {
+            Ok(status) if status.success() => return,
+            Ok(status) => format!("umount failed: {status}"),
+            Err(e) => e,
+        };
+        // 巻き戻しの中で panic すると abort するので、そのときは stderr に出すだけにする。
+        if std::thread::panicking() {
+            eprintln!("{error}");
+        } else {
+            panic!("{error}");
+        }
+    }
+}
+
+/// `parent` の上で、2 つの plugin プロセスが順に 1 件ずつつなぎ、3 つ目が両方を切り離す。
+/// 置き場の private なマウントは 1 つだけで、親の伝播と置き場の識別子は変わらない。peer へ写るのも置き場の bind だけ。
+#[track_caller]
+fn attach_twice_on(parent: &SharedParent) {
+    let shared = SharedParent::propagation(&parent.mount);
+    assert_eq!(shared.len(), 1);
+    assert!(shared[0].starts_with("shared:"), "{shared:?}");
+    let identity = parent.identity();
+    let (root, pins) = (parent.root(), parent.pins());
+
+    for (step, container) in ["c1", "c2"].into_iter().enumerate() {
+        let running = spawn(&parent.host.socket(), &root);
+        let mut s = parent.host.accept();
+        if step == 0 {
+            call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
+        }
+        call(&mut s, 2, attach_container("web", container)).expect("attach");
+        close(s, running);
+        assert_eq!(SharedParent::propagation(&pins), [""], "{container}");
+        assert_eq!(SharedParent::propagation(&pins.join(container)), [""]);
+        assert_eq!(SharedParent::propagation(&parent.mount), shared);
+        assert_eq!(parent.copied(), ["state/@netns"], "{container}");
+        assert_eq!(parent.identity(), identity);
+    }
+
+    let running = spawn(&parent.host.socket(), &root);
+    let mut s = parent.host.accept();
+    call(&mut s, 1, detach("web")).expect("detach c1");
+    let c2 = NetworkRequest::Detach(NetworkMemberBody {
+        network: name("web"),
+        container: RuntimeId::new("c2").expect("id"),
+    });
+    call(&mut s, 2, c2).expect("detach c2");
+    call(&mut s, 3, delete("web")).expect("delete");
+    close(s, running);
+    assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
+    // 置き場の bind は残る。手で外せば、下の同じディレクトリがそのまま見える。
+    assert_eq!(SharedParent::propagation(&pins), [""]);
+    run("umount", &[pins.to_str().expect("utf8")]);
+    assert_eq!(parent.copied(), Vec::<String>::new());
+    assert_eq!(parent.identity(), identity);
+}
+
+/// NET-1・SEC-1・#5832（実機前提）: 状態ルートが shared なマウントの上にあっても接続できる。private になるのは置き場だけで、
+/// plugin が起動し直しても bind は積み重ならない。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #5832"]
+fn net1_5832_attach_works_below_a_shared_mount() {
+    attach_twice_on(&SharedParent::new());
+}
+
+/// NET-1・SEC-1・#5832（実機前提）: bind だけ済んで止まった置き場は、続きから private にする。隠れる pin がある・別の
+/// ファイルシステムが載っている置き場は、何も変えずに今までと同じコードで断り、除けば続きから進む。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #5832"]
+fn net1_5832_unfinished_bind_is_resumed_and_foreign_mounts_are_refused() {
+    let parent = SharedParent::new();
+    let (root, pins) = (parent.root(), parent.pins());
+    let path = pins.to_str().expect("utf8");
+    let running = spawn(&parent.host.socket(), &root);
+    let mut s = parent.host.accept();
+    call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
+    let mut refused = |id, reason: &str| {
+        let before = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+        let message = format!(
+            "netns directory must not be on a shared mount (make it private first); \
+             the netns directory was not made private: {reason}"
+        );
+        assert_eq!(
+            call(&mut s, id, attach("web")),
+            failure(PluginErrorCode::FailedPrecondition, &message)
+        );
+        let after = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+        assert_eq!(after, before);
+        assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
+    };
+
+    let pin = pins.join("left");
+    std::fs::write(&pin, b"").expect("pin file");
+    let pin = pin.to_str().expect("utf8");
+    run("mount", &["--bind", "/proc/self/ns/net", pin]);
+    refused(2, "mounts remain below the shared netns directory");
+    run("umount", &[pin]);
+    std::fs::remove_file(pin).expect("remove pin file");
+
+    run("mount", &["-t", "tmpfs", "-o", "mode=0700", "tmpfs", path]);
+    run("mount", &["--make-shared", path]);
+    refused(3, "another mount covers the netns directory");
+    run("umount", &[path]);
+
+    call(&mut s, 4, delete("web")).expect("delete");
+    close(s, running);
+
+    run("mount", &["--bind", path, path]);
+    assert_eq!(
+        SharedParent::propagation(&pins),
+        SharedParent::propagation(&parent.mount)
+    );
+    attach_twice_on(&parent);
 }
 
 /// `web` の排他ロックを取って `run` を呼ぶ。

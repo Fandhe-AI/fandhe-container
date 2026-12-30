@@ -164,6 +164,8 @@ mod consts {
     pub const CLONE_NEWNET: i32 = 0x4000_0000;
     /// `mount(2)` の bind マウント（`linux/mount.h` の `MS_BIND`）。
     pub const MS_BIND: core::ffi::c_ulong = 4096;
+    /// `mount(2)` の伝播を private にするフラグ（`linux/mount.h` の `MS_PRIVATE`）。
+    pub const MS_PRIVATE: core::ffi::c_ulong = 0x4_0000;
     /// `umount2(2)` の遅延アンマウント（`linux/fs.h` の `MNT_DETACH`）。
     pub const MNT_DETACH: i32 = 2;
     pub const ENOTDIR: i32 = 20;
@@ -220,6 +222,8 @@ mod consts {
     pub const CLONE_NEWNET: i32 = 0x4000_0000;
     /// `mount(2)` の bind マウント（`linux/mount.h` の `MS_BIND`）。
     pub const MS_BIND: core::ffi::c_ulong = 4096;
+    /// `mount(2)` の伝播を private にするフラグ（`linux/mount.h` の `MS_PRIVATE`）。
+    pub const MS_PRIVATE: core::ffi::c_ulong = 0x4_0000;
     /// `umount2(2)` の遅延アンマウント（`linux/fs.h` の `MNT_DETACH`）。
     pub const MNT_DETACH: i32 = 2;
     pub const ENOTDIR: i32 = 20;
@@ -284,6 +288,7 @@ mod consts {
     pub const EMSGSIZE: i32 = -17;
     pub const CLONE_NEWNET: i32 = 0;
     pub const MS_BIND: core::ffi::c_ulong = 0;
+    pub const MS_PRIVATE: core::ffi::c_ulong = 0;
     pub const MNT_DETACH: i32 = 0;
     pub const ENOTDIR: i32 = -18;
     pub const EISDIR: i32 = -19;
@@ -709,8 +714,8 @@ pub(crate) fn unshare_net() -> Result<(), SysError> {
 
 /// `source` を `target` へ bind マウントする（`mount(source, target, NULL, MS_BIND, NULL)`）。
 ///
-/// netns の pin（`/proc/thread-self/ns/net` を通常ファイルへ重ねる）にだけ使う。fstype・data は
-/// 常に NULL で、他のマウント種別・フラグは公開しない。`CAP_SYS_ADMIN` が必要。
+/// netns の pin（`/proc/thread-self/ns/net` を通常ファイルへ重ねる）と、その置き場の自分自身への bind にだけ使う。
+/// fstype・data は常に NULL で、他のマウント種別・フラグは公開しない。`CAP_SYS_ADMIN` が必要。
 pub(crate) fn bind_mount(source: &CStr, target: &CStr) -> Result<(), SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
@@ -724,6 +729,29 @@ pub(crate) fn bind_mount(source: &CStr, target: &CStr) -> Result<(), SysError> {
             target.as_ptr(),
             core::ptr::null(),
             consts::MS_BIND,
+            core::ptr::null(),
+        )
+    };
+    if rc < 0 { Err(last_error()) } else { Ok(()) }
+}
+
+/// `target` のマウントの伝播を private にする（`mount(NULL, target, NULL, MS_PRIVATE, NULL)`）。
+///
+/// netns の pin の置き場（`crate::netns`）にだけ使う。`MS_REC` は付けず、配下のマウントは変えない。
+/// マウントポイントでない場合は `EINVAL`（それを含むマウントへは作用しない）。`CAP_SYS_ADMIN` が必要。
+pub(crate) fn make_mount_private(target: &CStr) -> Result<(), SysError> {
+    if !consts::SUPPORTED {
+        return Err(SysError::Unsupported);
+    }
+    // SAFETY: `target` は NUL 終端済みの `CStr` で、呼び出しの間は借用により有効。カーネルは文字列を読むだけで
+    // 保持しない。source・fstype・data は NULL（伝播だけを変える呼び出しでは無視される）。フラグは定義済み定数
+    // `MS_PRIVATE` のみで、新しいマウントは作らない。
+    let rc = unsafe {
+        mount(
+            core::ptr::null(),
+            target.as_ptr(),
+            core::ptr::null(),
+            consts::MS_PRIVATE,
             core::ptr::null(),
         )
     };
@@ -893,6 +921,7 @@ mod tests {
         assert_eq!(consts::EOPNOTSUPP, 95);
         assert_eq!(consts::CLONE_NEWNET, 0x4000_0000);
         assert_eq!(consts::MS_BIND, 4096);
+        assert_eq!(consts::MS_PRIVATE, 0x4_0000);
         assert_eq!(consts::MNT_DETACH, 2);
         assert_eq!(consts::ENOTDIR, 20);
         assert_eq!(consts::EISDIR, 21);
@@ -1173,7 +1202,7 @@ mod libc_abi {
     };
     use core::mem::{align_of, offset_of, size_of};
 
-    // 定数（45 件。`AF_NETLINK` は下で別扱い）。
+    // 定数（46 件。`AF_NETLINK` は下で別扱い）。
     const _: () = {
         assert!(consts::SOCK_RAW == libc::SOCK_RAW);
         assert!(consts::SOCK_CLOEXEC == libc::SOCK_CLOEXEC);
@@ -1205,6 +1234,7 @@ mod libc_abi {
         assert!(consts::EMSGSIZE == libc::EMSGSIZE);
         assert!(consts::CLONE_NEWNET == libc::CLONE_NEWNET);
         assert!(consts::MS_BIND == libc::MS_BIND);
+        assert!(consts::MS_PRIVATE == libc::MS_PRIVATE);
         assert!(consts::MNT_DETACH == libc::MNT_DETACH);
         assert!(consts::ENOTDIR == libc::ENOTDIR);
         assert!(consts::EISDIR == libc::EISDIR);

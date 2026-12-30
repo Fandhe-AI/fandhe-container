@@ -2328,6 +2328,35 @@ jobs:
             --require "test ${t} ... ok" --require 'test result: ok. 1 passed; 0 failed;' \
             --forbid ' ... ignored' --forbid 'FAILED' --forbid 'PRECONDITION FAILED' --summary
 
+      # plugin-net の接続が、shared なマウントの上の状態ルートでも通ることの実機前提テスト 2 件（`crates/plugin-net/tests/
+      # bin_linux.rs` の `#[ignore]` 試験。NET-1・SEC-1・#5832）。shared なマウントは試験が自分の mount namespace に作る。
+      # `unshare -r -m -n` で包み、上で緩和した sysctl を使い回す。sudo・新しい check-run・permissions は増やさない。
+      # 同じネットワーク名を使うので 1 件ずつ別の namespace で回す。同じファイルに root 前提の `#[ignore]` 試験があり
+      # `--libtest-ignored` は全件を期待するため、試験名と結果行を直接照合する。`/run` の伝播は実機の記録として出す。
+      - name: plugin-net の shared なマウントの上での接続の実行（実機前提テスト・--ignored。NET-1・SEC-1・#5832）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          uname -r
+          for m in / /run; do findmnt -n -o TARGET,FSTYPE,PROPAGATION --mountpoint "${m}" || true; done
+          json="${RUNNER_TEMP}/plugin-net-bin-linux-build.json"
+          cargo test -p fandhe-container-plugin-net --test bin_linux --no-run --message-format=json > "${json}"
+          sel='select(.profile.test == true and .target.kind == ["test"] and .target.name == "bin_linux") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::plugin-net bin_linux test binary not uniquely identified" >&2
+            exit 1
+          fi
+          for t in net1_5832_attach_works_below_a_shared_mount \
+            net1_5832_unfinished_bind_is_resumed_and_foreign_mounts_are_refused; do
+            log="${RUNNER_TEMP}/${t}.log"
+            scripts/run-with-deadline.sh --name "${t:0:48}" --deadline 120 --log "${log}" -- \
+              unshare -r -m -n -- "${bins}" --ignored --exact "${t}"
+            grep -qxF "test ${t} ... ok" "${log}"
+            grep -qF 'test result: ok. 1 passed; 0 failed;' "${log}"
+          done
+
       # production_launcher・rootless_file_owner・rootless_image_rootfs_remove・seccomp（`crates/core/tests/`。CORE-1・CORE-5・CORE-6・SEC-1・
       # SEC-4・SEC-5・#2376）と、rootless_launch・rootless・rootless_uid_mapping（core）・supervisor_bin_real（supervisor）・
       # start_stop_delete_real（cli）と、start_scope_real・delete_cgroup_real・start_recover_real（cli・#3105。下の専用ステップ）

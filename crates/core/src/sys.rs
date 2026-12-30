@@ -521,6 +521,8 @@ macro_rules! libc_consts_checks {
             libc_const_eq!(IFNAMSIZ, usize, libc::size_t);
             libc_const_eq!(NETLINK_AUDIT, i32, c_int);
             libc_const_eq!(POLLIN, i16, c_short);
+            #[cfg(feature = "plugin")]
+            libc_const_eq!(POLLOUT, i16, c_short);
             libc_const_eq!(MSG_DONTWAIT, i32, c_int);
             libc_const_eq!(SOL_SOCKET, i32, c_int);
             libc_const_eq!(SO_DOMAIN, i32, c_int);
@@ -975,6 +977,9 @@ mod consts {
     pub const IFNAMSIZ: usize = 16;
     pub const NETLINK_AUDIT: i32 = 9;
     pub const POLLIN: i16 = 1;
+    /// `poll_writable` だけが使う。
+    #[cfg(feature = "plugin")]
+    pub const POLLOUT: i16 = 4;
     /// `MSG_DONTWAIT`（送信側を非ブロッキングにする。x86_64・aarch64 とも 0x40）。
     pub const MSG_DONTWAIT: i32 = 0x40;
     // include/uapi/asm-generic/socket.h・linux/socket.h・errno-base.h の値（診断ログの待たない送信。AF_UNIX の判定と
@@ -1426,6 +1431,9 @@ mod consts {
     pub const IFNAMSIZ: usize = 16;
     pub const NETLINK_AUDIT: i32 = 9;
     pub const POLLIN: i16 = 1;
+    /// `poll_writable` だけが使う。
+    #[cfg(feature = "plugin")]
+    pub const POLLOUT: i16 = 4;
     /// `MSG_DONTWAIT`（送信側を非ブロッキングにする。x86_64・aarch64 とも 0x40）。
     pub const MSG_DONTWAIT: i32 = 0x40;
     // include/uapi/asm-generic/socket.h・linux/socket.h・errno-base.h の値（診断ログの待たない送信。AF_UNIX の判定と
@@ -1762,6 +1770,9 @@ mod consts {
     pub const IFNAMSIZ: usize = 16;
     pub const NETLINK_AUDIT: i32 = 0;
     pub const POLLIN: i16 = 0;
+    /// `poll_writable` だけが使う。
+    #[cfg(feature = "plugin")]
+    pub const POLLOUT: i16 = 0;
     pub const MSG_DONTWAIT: i32 = 0;
     pub const SOL_SOCKET: i32 = 0;
     pub const SO_DOMAIN: i32 = 0;
@@ -2358,12 +2369,26 @@ pub(crate) fn netlink_recv(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<(usize,
 /// `fd` が読み取り可能になるまで最大 `timeout_ms` ミリ秒待つ。可能なら `true`、時間切れなら `false`。
 /// シグナルによる中断は `Os(EINTR)` で返す（呼び出し側が残り時間で再試行する）。
 pub(crate) fn poll_readable(fd: BorrowedFd<'_>, timeout_ms: i32) -> Result<bool, SysError> {
+    poll_events(fd, consts::POLLIN, timeout_ms)
+}
+
+/// `fd` へ書けるようになるまで最大 `timeout_ms` ミリ秒待つ。戻り値と中断の扱いは [`poll_readable`] と同じ。
+/// 読み手がいないなど、書けば直ちに失敗する状態も `true`。
+///
+/// 直後の `write` が待たないことは保証しない（同じ出力先の別の書き手が空きを埋め得る）。
+#[cfg(feature = "plugin")]
+pub(crate) fn poll_writable(fd: BorrowedFd<'_>, timeout_ms: i32) -> Result<bool, SysError> {
+    poll_events(fd, consts::POLLOUT, timeout_ms)
+}
+
+/// [`poll_readable`]・`poll_writable` の共通部。`events` のどれかかエラーの状態になれば `true`。
+fn poll_events(fd: BorrowedFd<'_>, events: i16, timeout_ms: i32) -> Result<bool, SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
     }
     let mut pfd = PollFd {
         fd: fd.as_raw_fd(),
-        events: consts::POLLIN,
+        events,
         revents: 0,
     };
     // SAFETY: `pfd` はスタック上の初期化済み 1 要素で、`nfds` = 1 と一致する。カーネルは呼び出しの間だけ

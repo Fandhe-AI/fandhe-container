@@ -16,11 +16,15 @@
 //!   `record_until` で送る（新しい待ち時間の数値は持たない）。期限切れ・失敗・欠落は数え、1 件でもあれば
 //!   固定の 1 行 [`PEER_AUDIT_UNDELIVERED_LINE`] を stderr へ出す。失敗は再送しない（書けていた場合に 1 拒否
 //!   1 件を破る。audit-delivery.md）
+//! - その 1 行は、stderr が書けるようになるのを最大 200 ms（`NOTIFY_WAIT`）待ち、書けなければ捨てる（#6076）。
+//!   件数は記録器と戻り値に残る
 //! - 成否と所要時間は [`PEER_AUDIT_OP_NAMES`] の名前で `OpRecorder` へ残す
 //!
 //! 限界: シグナル（Ctrl-C など）で呼び出し側のプロセスが終わると、箱に積んだまま flush されていない拒否は
 //! 書かれない（drop が走らないため）。`consecutive_rejections`・`backoff_ms` は記録に載せない
 //! （`AuditEvent::PluginPeer` が path と理由だけを持つため）。都度起動の受付ではどちらも常に `None`。
+//! 固定の 1 行の書き込みは、`poll` が書けると答えても、読み手が動くまで戻らないことがある
+//! （`emit_undelivered_line`。#6088）。
 
 use std::io::Write as _;
 use std::path::Path;
@@ -34,8 +38,10 @@ use crate::audit_log::{
     AuditRecord, AuditTimestamp, PluginPeerRejection, RECORD_WAIT_LIMIT, current_pid,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::audit_log::{AuditSink as _, ControlAuditRelay};
+use crate::audit_log::{AuditSink as _, ControlAuditRelay, NOTIFY_WAIT};
 use crate::observability::{OpName, OpOutcome, OpRecorder};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::sys::{self, SysError};
 use crate::traits::ContainerId;
 
 /// 1 回の受付が出しうる拒否の最大件数（上限 + 打ち切りの 1 件）。flush までにためる上限。
@@ -190,6 +196,7 @@ impl AuditPeerAuthObserver {
     }
 
     /// 積んだ記録を期限 [`RECORD_WAIT_LIMIT`] の 1 回分で記録先へ送る。フックの外（呼び出しが戻った後）で呼ぶ。
+    /// 届かなかった分があれば、固定の 1 行のために stderr を待つ時間（最大 200 ms）が足される。
     // 中継の無い OS（Windows）では `Unavailable` だけになり、記録と期限を使わない。
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos")),
@@ -227,7 +234,7 @@ impl AuditPeerAuthObserver {
         }
         if out.failed > 0 || out.dropped > 0 {
             // 出せなくても本来の結果は変えない（監査の失敗は判定を覆さない）。
-            let _ = writeln!(std::io::stderr().lock(), "{PEER_AUDIT_UNDELIVERED_LINE}");
+            emit_undelivered_line();
         }
         out
     }
@@ -240,10 +247,53 @@ impl PeerAuthObserver for AuditPeerAuthObserver {
 }
 
 impl Drop for AuditPeerAuthObserver {
-    /// 往復の途中の panic などで flush されずに残った記録も送る（黙って捨てない）。最悪 `RECORD_WAIT_LIMIT` 待つ。
+    /// 往復の途中の panic などで flush されずに残った記録も送る（黙って捨てない）。待ちは [`Self::flush`] と同じ。
     fn drop(&mut self) {
         if !self.pending.is_empty() || self.dropped > 0 {
             let _ = self.flush();
+        }
+    }
+}
+
+/// [`PEER_AUDIT_UNDELIVERED_LINE`] を stderr へ 1 行出す。書けるようになるのを最大 [`NOTIFY_WAIT`] 待ち、
+/// 書けなければ捨てる（REPAIR-5・#6076）。
+///
+/// - 子やスレッドには書かせない。書き手を作れない・遅れるときに、空きのある stderr でも行が落ちるため
+/// - 待つのは stderr のロックを取る前。詰まった stderr へ書いているスレッドがロックを持ったままでも、ここで戻れる
+/// - 改行まで 1 回の `write_all` で渡す。`writeln!` は文言と改行が別の `write` に割れ得る
+/// - 書けるかは `poll` の答えで決める。読み手が止まっていると、空きが少し残っていても捨てることがある
+/// - 限界（#6088）: 次のときは、`write` が読み手の動くまで戻らないことがある
+///   - 書けると判定した後に、同じ pipe の別の書き手が空きを埋めた
+///   - macOS の名前付き FIFO で、残りの空きが行より小さい（`poll` は 1 バイトでも空きがあれば書けると答える）
+///   - macOS の `/dev/tty` で、端末の出力が止まっている（`poll` が使えず、待たずに書く）
+/// - 対応外の OS では待たずに書く
+fn emit_undelivered_line() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::fd::AsFd as _;
+        let stderr = std::io::stderr();
+        if !writable_within(NOTIFY_WAIT, |ms| sys::poll_writable(stderr.as_fd(), ms)) {
+            return;
+        }
+    }
+    let line = format!("{PEER_AUDIT_UNDELIVERED_LINE}\n");
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+}
+
+/// `poll`（引数は待つミリ秒）を合計 `wait` まで呼び、書き込みへ進んでよいかを返す。
+///
+/// シグナルによる中断は残り時間でやり直す。待てない失敗（対応外のアーキテクチャなど）は `true`（待たずに書く）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn writable_within(wait: Duration, mut poll: impl FnMut(i32) -> Result<bool, SysError>) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match poll(i32::try_from(left.as_millis()).unwrap_or(i32::MAX)) {
+            Ok(ready) => return ready,
+            // 中断は「まだ書けない」ときにだけ返るので、残り時間が無ければ時間切れと同じ。
+            Err(SysError::Os(sys::EINTR)) if left.is_zero() => return false,
+            Err(SysError::Os(sys::EINTR)) => {}
+            Err(_) => return true,
         }
     }
 }
@@ -373,5 +423,97 @@ mod tests {
         obs.buffer_rejection(PeerAuthRejectReason::UidMismatch, Path::new("/tmp/p.sock"));
         drop(obs);
         assert_eq!(counts(&recorder, RECORD_OP_NAME), Some((0, 1)));
+    }
+
+    /// 書けないと判定されるまで埋めた pipe。1 回の量は、書けると判定されれば待たずに入る 512 バイト
+    /// （macOS の `PIPE_BUF`。Linux は 4096）以下にする。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+        use std::os::fd::AsFd as _;
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        assert_eq!(sys::poll_writable(writer.as_fd(), 0), Ok(true));
+        while sys::poll_writable(writer.as_fd(), 0) == Ok(true) {
+            writer.write_all(&[b'x'; 512]).expect("fill");
+        }
+        assert_eq!(sys::poll_writable(writer.as_fd(), 0), Ok(false));
+        (reader, writer)
+    }
+
+    /// REPAIR-5・#6076: `poll_writable` は pipe でも socket でも、満杯なら `false`、空けば `true`。
+    /// 読み手がいない pipe は、書けば直ちに失敗するので `true`。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn repair5_6076_poll_writable_tells_full_from_free() {
+        use std::io::{ErrorKind, Read as _};
+        use std::os::fd::AsFd as _;
+        let (mut reader, writer) = full_pipe();
+        let mut buf = vec![0u8; 1 << 20];
+        assert!(reader.read(&mut buf).expect("drain") > 512);
+        assert_eq!(sys::poll_writable(writer.as_fd(), 0), Ok(true));
+        let (reader, writer) = full_pipe();
+        drop(reader);
+        // 並行する試験の fork した子が読み端の写しを一時的に持ち得るので、閉じるのを待つ。
+        assert_eq!(sys::poll_writable(writer.as_fd(), 10_000), Ok(true));
+
+        let (mut tx, mut rx) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        tx.set_nonblocking(true).expect("nonblocking");
+        rx.set_nonblocking(true).expect("nonblocking");
+        assert_eq!(sys::poll_writable(tx.as_fd(), 0), Ok(true));
+        let full = loop {
+            if let Err(e) = tx.write(&[b'x'; 512]) {
+                break e.kind();
+            }
+        };
+        assert_eq!(full, ErrorKind::WouldBlock);
+        assert_eq!(sys::poll_writable(tx.as_fd(), 0), Ok(false));
+        while rx.read(&mut buf).is_ok_and(|n| n > 0) {}
+        assert_eq!(sys::poll_writable(tx.as_fd(), 0), Ok(true));
+    }
+
+    /// REPAIR-4・REPAIR-5・#6076: 満杯の pipe を待っている間に読み手が空ければ、書き込みへ進む。
+    /// 読み手は、待ちに入る直前（中断のやり直しの後）の合図で動く。待ちの上限は余裕を持って長く取る。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn repair4_6076_line_arrives_when_reader_drains_during_the_wait() {
+        use std::io::Read as _;
+        use std::os::fd::AsFd as _;
+        let (mut reader, mut writer) = full_pipe();
+        let (go, wait_go) = std::sync::mpsc::channel::<()>();
+        let drain = std::thread::spawn(move || {
+            wait_go.recv().expect("go");
+            let mut got = String::new();
+            reader.read_to_string(&mut got).expect("read");
+            got
+        });
+        let mut calls = 0;
+        let ready = writable_within(Duration::from_secs(30), |ms| {
+            calls += 1;
+            assert!(ms > 0, "must wait");
+            if calls == 1 {
+                assert_eq!(sys::poll_writable(writer.as_fd(), 0), Ok(false));
+                return Err(SysError::Os(sys::EINTR));
+            }
+            go.send(()).expect("go");
+            sys::poll_writable(writer.as_fd(), ms)
+        });
+        assert!(ready);
+        assert_eq!(calls, 2);
+        writer.write_all(b"line\n").expect("write");
+        drop(writer);
+        let got = drain.join().expect("join");
+        assert_eq!(got.trim_start_matches('x'), "line\n");
+    }
+
+    /// REPAIR-5・#6076: 中断が続いても合計の待ちで戻る。待てない失敗は書き込みへ進む（前より行を落とさない）。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn repair5_6076_wait_ends_and_unpollable_output_is_written() {
+        let interrupted = || Err(SysError::Os(sys::EINTR));
+        assert!(!writable_within(Duration::from_millis(5), |_| interrupted()));
+        assert!(!writable_within(NOTIFY_WAIT, |ms| {
+            assert!(ms <= 200, "{ms}");
+            Ok(false)
+        }));
+        assert!(writable_within(NOTIFY_WAIT, |_| Err(SysError::Unsupported)));
     }
 }

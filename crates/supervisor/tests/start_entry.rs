@@ -28,8 +28,9 @@ use fandhe_container_core::audit_log::{AuditLayer, AuditRecord, AuditSink, Pasta
 use fandhe_container_core::exec::{PtyMaster, PtySlave, WindowSize, open_host_pty_for_test};
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::oci_runtime::{
-    ContainerStdin, LaunchMode, LaunchSpec, LaunchedProcess, NoProcessEvidence, ProcessExit,
-    ProcessLauncher, RecordedCgroupOutcome, StartTimeouts, create, exit_code_for,
+    ContainerStdin, LaunchMode, LaunchNetworkMode, LaunchSpec, LaunchedProcess, NetnsJoinTarget,
+    NoProcessEvidence, ProcessExit, ProcessLauncher, RecordedCgroupOutcome, StartTimeouts, create,
+    exit_code_for,
 };
 use fandhe_container_core::traits::{
     CgroupScope, ContainerId, ContainerState, ContainerStatus, CreateRequest, CreateStateRequest,
@@ -43,9 +44,9 @@ use fandhe_container_supervisor::restart::{LauncherRelauncher, Relauncher, Resta
 use fandhe_container_supervisor::run::StopToken;
 use fandhe_container_supervisor::start_contract::{StartReport, StdinOption, result_deadline};
 use fandhe_container_supervisor::start_entry::{
-    DEADLINE_EXCEEDED_MESSAGE, LATE_DRAIN_BUDGET, REPORT_RESERVE, Running, START_OP, StartDeps,
-    TAMPER_AUDIT_BUDGET, run_start, run_start_after_options_worker_for_test, run_start_until,
-    run_supervised, start_metrics_line,
+    DEADLINE_EXCEEDED_MESSAGE, LATE_DRAIN_BUDGET, NetworkAttachMode, REPORT_RESERVE, Running,
+    START_OP, StartDeps, TAMPER_AUDIT_BUDGET, run_start, run_start_after_options_worker_for_test,
+    run_start_until, run_supervised, start_metrics_line,
 };
 use fandhe_container_supervisor::state::open_default_store;
 
@@ -230,6 +231,8 @@ struct FakeLauncher {
     pod_shm: Option<fandhe_container_core::oci_runtime::PodShmSource>,
     /// `Some` なら launch のたびに、この bundle の所有ロックを誰かが持っていたかを積む（#5468）。
     bundle_locked: Option<(PathBuf, Arc<Mutex<Vec<bool>>>)>,
+    /// `true` なら、netns の参加先を予約の後で受け取る launcher（`JoinPinned`）を宣言する（NET-1・#3074）。
+    joins_netns: bool,
 }
 
 impl FakeLauncher {
@@ -257,6 +260,7 @@ impl FakeLauncher {
             stdin_readers: Mutex::new(Vec::new()),
             pod_shm: None,
             bundle_locked: None,
+            joins_netns: false,
         }
     }
 
@@ -276,6 +280,14 @@ impl ProcessLauncher for FakeLauncher {
 
     fn last_launch_may_have_left_process(&self) -> bool {
         self.left_process
+    }
+
+    fn network_mode(&self) -> LaunchNetworkMode {
+        if self.joins_netns {
+            LaunchNetworkMode::JoinPinned
+        } else {
+            LaunchNetworkMode::FromConfig
+        }
     }
 
     fn supports_terminal(&self) -> bool {
@@ -402,6 +414,23 @@ struct FakeDeps {
     pasta_logs: Option<Arc<PastaLogBuffer>>,
     /// `stdin_option` の答え（argv の `--stdin`。#4074）。
     stdin: Option<StdinOption>,
+    /// 設定すると、netns を network plugin から受け取る構成になる（NET-1・#3074）。
+    attach: Option<FakeAttach>,
+}
+
+/// `attach_network`・`detach_network` の模擬（NET-1・#3074）。
+struct FakeAttach {
+    /// 接続の結果。
+    result: Result<NetnsJoinTarget, ErrorCode>,
+    /// 接続の所要時間。
+    delay: Duration,
+    /// 切り離しが失敗するときのコード。
+    detach_fails: Option<ErrorCode>,
+    /// `true` なら切り離しが結果を返さずに終わる（panic）。
+    detach_panics: bool,
+    /// 切り離しの時点で起動権の予約（Running・pid なし）が残っているかを見るストア。
+    store: Arc<dyn StateStore>,
+    id: ContainerId,
 }
 
 impl FakeDeps {
@@ -474,6 +503,48 @@ impl StartDeps for FakeDeps {
     fn release_network(&mut self) -> Result<(), TraitError> {
         if self.net_hooks {
             self.step("release_net")?;
+        }
+        Ok(())
+    }
+
+    fn network_attach_mode(&self) -> NetworkAttachMode {
+        match self.attach {
+            Some(_) => NetworkAttachMode::Plugin,
+            None => NetworkAttachMode::None,
+        }
+    }
+
+    fn attach_network(
+        &mut self,
+        id: &ContainerId,
+        _until: std::time::Instant,
+    ) -> Result<NetnsJoinTarget, TraitError> {
+        self.step("attach")?;
+        let attach = self.attach.as_ref().expect("a network is configured");
+        assert_eq!(*id, attach.id);
+        std::thread::sleep(attach.delay);
+        attach
+            .result
+            .clone()
+            .map_err(|code| TraitError::new(code, "attach failed"))
+    }
+
+    fn detach_network(&mut self) -> Result<(), TraitError> {
+        let attach = self.attach.as_ref().expect("a network is configured");
+        let record = attach
+            .store
+            .get(&GetStateRequest::new(attach.id.clone()))
+            .unwrap();
+        let reserved =
+            record.status().state() == ContainerState::Running && record.status().pid().is_none();
+        self.step(if reserved {
+            "detach"
+        } else {
+            "detach_unreserved"
+        })?;
+        assert!(!attach.detach_panics, "detach panicked");
+        if let Some(code) = attach.detach_fails {
+            return Err(TraitError::new(code, "detach failed"));
         }
         Ok(())
     }
@@ -555,6 +626,7 @@ fn deps(calls: &Calls, launcher: FakeLauncher) -> (FakeDeps, Arc<FakeLauncher>) 
             options_error: None,
             pasta_logs: None,
             stdin: None,
+            attach: None,
         },
         launcher,
     )
@@ -2594,4 +2666,262 @@ fn cri6_4074_missing_master_fails_start_and_relaunch() {
     assert_eq!(e.code(), ErrorCode::Internal);
     assert_eq!(e.message(), "the pty master was not delivered");
     assert_eq!(l.terminated.load(Ordering::SeqCst), 1);
+}
+
+/// netns を network plugin から受け取る構成の deps。接続は `result` を返す。
+fn attaching_deps(
+    env: &Env,
+    calls: &Calls,
+    mut launcher: FakeLauncher,
+    result: Result<NetnsJoinTarget, ErrorCode>,
+) -> (FakeDeps, Arc<FakeLauncher>) {
+    launcher.joins_netns = true;
+    let (mut d, l) = deps(calls, launcher);
+    d.net_hooks = true;
+    d.attach = Some(FakeAttach {
+        result,
+        delay: Duration::ZERO,
+        detach_fails: None,
+        detach_panics: false,
+        store: env.store.clone(),
+        id: cid(&env.id),
+    });
+    (d, l)
+}
+
+/// 予約が戻り、launch していないことを確かめる。
+fn assert_reverted(env: &Env, launcher: &FakeLauncher, what: &str) {
+    let rec = env.record(&env.id);
+    assert_eq!(rec.status().state(), ContainerState::Created, "{what}");
+    assert_eq!(rec.status().pid(), None, "{what}");
+    assert_eq!(launcher.launches(), 0, "{what}");
+}
+
+/// NET-1・CORE-2・SEC-1: 接続か参加先の固定が失敗したら、予約を握ったまま切り離し、それから予約と cgroup を戻す。
+/// 報告は元の失敗のまま。netns ファイルでない参加先は、接続が成功した後の固定で断られる。
+#[test]
+fn net1_core2_3074_failed_attach_is_rolled_back_in_reverse_order() {
+    for (tag, attached, code, message) in [
+        ("attfail", false, ErrorCode::Unavailable, "attach failed"),
+        (
+            "attpin",
+            true,
+            ErrorCode::InvalidArgument,
+            "the netns join path is not a namespace file",
+        ),
+    ] {
+        let env = Env::new(tag);
+        env.create(&env.id);
+        std::fs::write(env.base.join("plain"), b"x").unwrap();
+        let target = NetnsJoinTarget::new(env.base.clone(), env.base.join("plain"), 5, 7).unwrap();
+        let result = if attached { Ok(target) } else { Err(code) };
+        let calls = new_calls();
+        let (d, l) = attaching_deps(&env, &calls, FakeLauncher::new(&calls), result);
+        let mut out = Vec::new();
+        let got = start_with(&env, d, &env.id, &short_timeouts(), &mut out);
+        assert_eq!(got.err(), Some(exit_code_for(code)), "{tag}");
+        match report_of(&out) {
+            StartReport::Failed {
+                code: c,
+                message: m,
+                ..
+            } => assert_eq!((c, m.as_str()), (code, message), "{tag}"),
+            other => panic!("unexpected report: {other:?}"),
+        }
+        assert_eq!(
+            calls_of(&calls),
+            [
+                "check",
+                "prepare",
+                "audit",
+                "build",
+                "net",
+                "attach",
+                "detach",
+                "release_net",
+                "release",
+                "release_net"
+            ],
+            "{tag}"
+        );
+        assert_reverted(&env, &l, tag);
+    }
+}
+
+/// NET-1・CORE-2: 接続より前の段で失敗した start は、接続を始めない。予約を取った後の失敗でも同じ順に戻す。
+#[test]
+fn net1_core2_3074_failure_before_attach_never_attaches() {
+    for (step, want) in [
+        (
+            "prepare",
+            vec!["check", "prepare", "release", "release_net"],
+        ),
+        (
+            "build",
+            vec![
+                "check",
+                "prepare",
+                "audit",
+                "build",
+                "release",
+                "release_net",
+            ],
+        ),
+        (
+            "net",
+            vec![
+                "check",
+                "prepare",
+                "audit",
+                "build",
+                "net",
+                "detach",
+                "release_net",
+                "release",
+                "release_net",
+            ],
+        ),
+    ] {
+        let env = Env::new(&format!("before-{step}"));
+        env.create(&env.id);
+        let calls = new_calls();
+        let (mut d, l) = attaching_deps(
+            &env,
+            &calls,
+            FakeLauncher::new(&calls),
+            Err(ErrorCode::Internal),
+        );
+        d.fail_at = Some(step);
+        let got = start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new());
+        assert_eq!(
+            got.err(),
+            Some(exit_code_for(ErrorCode::PermissionDenied)),
+            "{step}"
+        );
+        assert_eq!(calls_of(&calls), want, "{step}");
+        assert_reverted(&env, &l, step);
+    }
+}
+
+const ENV_DETACH_FAILURE: &str = "FANDHE_TEST_3074_DETACH_FAILURE";
+
+/// NET-1・CORE-2・REPAIR-4・ERR-1: 巻き戻しの切り離しも失敗したら、報告は元の失敗のまま、終了コードは INTERNAL で、手順書を
+/// 指す固定の行が stderr に 1 行出る。予約は戻るので、次の start がまた接続まで進める。切り離しの結果を得られないときも同じ行が出る。
+/// stderr の行を照合するため、自分自身を子プロセスとして起動する。
+#[test]
+fn net1_repair4_3074_failed_detach_is_told_and_the_next_start_can_retry() {
+    if std::env::var_os(ENV_DETACH_FAILURE).is_some() {
+        return failed_detach_child();
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "net1_repair4_3074_failed_detach_is_told_and_the_next_start_can_retry",
+        "--test-threads=1",
+        "--no-capture",
+    ])
+    .env(ENV_DETACH_FAILURE, "1");
+    let out = reap::output_within(&mut cmd, reap::reap_within()).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let lines: Vec<_> = stderr
+        .lines()
+        .filter(|l| l.contains("network_attachment_left"))
+        .collect();
+    let guide = "docs/setup/network-reclaim-recovery.md";
+    let line = |code| {
+        format!(
+            r#"{{"component":"supervisor","event":"network_attachment_left","code":"{code}","detail":"the network attachment may remain; start the container again, or see {guide}"}}"#
+        )
+    };
+    // 切り離しの失敗のコード 3 つと、最後は結果を得られないとき。
+    let codes = ["TIMEOUT", "INTERNAL", "FAILED_PRECONDITION", "INTERNAL"];
+    assert_eq!(lines, codes.map(line));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    assert!(root.join(guide).is_file());
+}
+
+/// 上の試験の子。接続と切り離しの両方が 3 通りのコードで失敗し、4 回目は切り離せる。別のコンテナでは切り離しが結果を返さない。
+fn failed_detach_child() {
+    let env = Env::new("detfail");
+    env.create(&env.id);
+    let calls = new_calls();
+    for (detach_fails, exit) in [
+        (Some(ErrorCode::Timeout), ErrorCode::Internal),
+        (Some(ErrorCode::Internal), ErrorCode::Internal),
+        (Some(ErrorCode::FailedPrecondition), ErrorCode::Internal),
+        (None, ErrorCode::Unavailable),
+    ] {
+        let (mut d, l) = attaching_deps(
+            &env,
+            &calls,
+            FakeLauncher::new(&calls),
+            Err(ErrorCode::Unavailable),
+        );
+        d.attach.as_mut().unwrap().detach_fails = detach_fails;
+        let mut out = Vec::new();
+        let got = start_with(&env, d, &env.id, &short_timeouts(), &mut out);
+        assert_eq!(got.err(), Some(exit_code_for(exit)));
+        match report_of(&out) {
+            StartReport::Failed { code, message, .. } => {
+                assert_eq!(code, ErrorCode::Unavailable);
+                assert_eq!(message.as_str(), "attach failed");
+            }
+            other => panic!("unexpected report: {other:?}"),
+        }
+        assert_reverted(&env, &l, "the reservation is released");
+    }
+    let count = |name| calls_of(&calls).iter().filter(|c| **c == name).count();
+    assert_eq!((count("attach"), count("detach")), (4, 4));
+    assert_eq!((count("release"), count("detach_unreserved")), (4, 0));
+
+    let env = Env::new("detpanic");
+    env.create(&env.id);
+    let launcher = FakeLauncher::new(&calls);
+    let (mut d, _l) = attaching_deps(&env, &calls, launcher, Err(ErrorCode::Unavailable));
+    d.attach.as_mut().unwrap().detach_panics = true;
+    let got = start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new());
+    assert_eq!(got.err(), Some(exit_code_for(ErrorCode::Internal)));
+    let flushed = fandhe_container_supervisor::stderr_sink::flush_stderr(Duration::from_secs(5));
+    assert!(flushed.is_delivered(), "{flushed:?}");
+}
+
+/// NET-1・REPAIR-5・CORE-2: 接続が起動の期限を超えて戻ったら launch せず、期限超過を報告した後に、予約を握ったまま切り離す。
+#[test]
+fn net1_repair5_3074_attach_that_outlives_the_deadline_is_detached() {
+    let env = Env::new("attlate");
+    env.create(&env.id);
+    let calls = new_calls();
+    let (mut d, l) = attaching_deps(
+        &env,
+        &calls,
+        FakeLauncher::new(&calls),
+        Err(ErrorCode::Unavailable),
+    );
+    d.attach.as_mut().unwrap().delay = Duration::from_millis(1500);
+    let deadline = std::time::Instant::now().checked_add(Duration::from_millis(1300));
+    let mut out = TimedWriter::default();
+    let got = run_start_until(
+        Box::new(d),
+        &env.store,
+        &Arc::new(OpRecorder::new()),
+        &StartRequest::new(cid(&env.id)),
+        &short_timeouts(),
+        deadline,
+        &mut out,
+    );
+    assert_eq!(got.err(), Some(exit_code_for(ErrorCode::Timeout)));
+    match report_of(&out.bytes()) {
+        StartReport::Failed { code, message, .. } => {
+            assert_eq!(code, ErrorCode::Timeout);
+            assert_eq!(message.as_str(), DEADLINE_EXCEEDED_MESSAGE);
+        }
+        other => panic!("unexpected report: {other:?}"),
+    }
+    let calls = calls_of(&calls);
+    assert_eq!(
+        calls[calls.len() - 5..],
+        ["attach", "detach", "release_net", "release", "release_net"]
+    );
+    assert_reverted(&env, &l, "overdue");
 }

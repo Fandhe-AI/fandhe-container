@@ -49,7 +49,7 @@
 //!   `detach_member_recorded` で回収に収束できる（同じ endpoint の請求書が残るときを除く）
 //!
 //! # 未実装範囲（REPAIR-3）
-//! - 記録の無い孤児 veth（意図記録も無いもの）の回収（link の全件 dump が前提）。残った `realized.intent` /
+//! - 記録の無い孤児 veth（意図記録も無いもの）の回収。残った `realized.intent` /
 //!   `members-intent/*` の照合は `network::reconcile` が Linux ラッパーの先頭で行う
 //! - 同じ boot で network namespace だけ違う記録の detach（資源が別 namespace で生きうる。手動回収）
 //! - 請求書が残る間、その endpoint の接続・切り離しと、ネットワークの削除は断る（自動では回収しない）。呼び出し側が先に

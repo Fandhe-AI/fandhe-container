@@ -82,6 +82,8 @@ pub enum NetOpKind {
     NetworkStoreIpamRebuild,
     /// 回収待ちの請求書の書き込み・削除（`pending-reclaim/`。NET-1・REPAIR-4）。
     NetworkStoreReclaimWrite,
+    /// attach の請求書の置き場の同期のやり直し（`NetworkLockGuard::sync_reclaim_attach`。NET-1・REPAIR-4）。
+    NetworkStoreReclaimSync,
     /// DNS ヘルパーの記録（`dns-helper`・`dns-helper.intent`）の書き込み（NET-5・NET-7・REPAIR-4）。
     NetworkStoreDnsHelperWrite,
     /// DNS ヘルパーの記録の削除（NET-5・NET-7・REPAIR-4）。
@@ -131,6 +133,7 @@ impl NetOpKind {
             NetOpKind::NetworkStoreRealizedRemove => "network.store.realized_remove",
             NetOpKind::NetworkStoreIpamRebuild => "network.store.ipam_rebuild",
             NetOpKind::NetworkStoreReclaimWrite => "network.store.reclaim_write",
+            NetOpKind::NetworkStoreReclaimSync => "network.store.reclaim_sync",
             NetOpKind::NetworkStoreDnsHelperWrite => "network.store.dns_helper_write",
             NetOpKind::NetworkStoreDnsHelperRemove => "network.store.dns_helper_remove",
             NetOpKind::DnsHelperRecover => "dns.helper.recover",
@@ -312,7 +315,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    const ALL_KINDS: [NetOpKind; 33] = [
+    const ALL_KINDS: [NetOpKind; 34] = [
         NetOpKind::NetlinkOpen,
         NetOpKind::NetlinkSend,
         NetOpKind::NetlinkRecv,
@@ -339,6 +342,7 @@ mod tests {
         NetOpKind::NetworkStoreRealizedRemove,
         NetOpKind::NetworkStoreIpamRebuild,
         NetOpKind::NetworkStoreReclaimWrite,
+        NetOpKind::NetworkStoreReclaimSync,
         NetOpKind::NetworkStoreDnsHelperWrite,
         NetOpKind::NetworkStoreDnsHelperRemove,
         NetOpKind::DnsHelperRecover,
@@ -390,6 +394,10 @@ mod tests {
         assert_eq!(
             NetOpKind::NetworkStoreReclaimWrite.as_str(),
             "network.store.reclaim_write"
+        );
+        assert_eq!(
+            NetOpKind::NetworkStoreReclaimSync.as_str(),
+            "network.store.reclaim_sync"
         );
         assert_eq!(
             NetOpKind::NetworkStoreDnsHelperWrite.as_str(),

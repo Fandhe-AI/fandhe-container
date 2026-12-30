@@ -672,15 +672,17 @@ fn net1_5834_detach_reclaims_a_failed_attach_and_unblocks_the_network() {
     assert_eq!(detach(&fx.plugin, "web", FAILED), Ok(()));
     assert_eq!(fx.left(), [false; 3]);
     assert_eq!(fx.reclaims(), (1, 0));
-    let writes = || fx.count("network.store.reclaim_write");
-    let before = writes();
+    let writes = fx.count("network.store.reclaim_write");
+    let syncs = fx.count("network.store.reclaim_sync");
     assert_eq!(
         detach(&fx.plugin, "web", FAILED),
         failure(ErrorCode::NotFound, "member not found")
     );
     assert_eq!(fx.reclaims(), (1, 0));
     // 前の切り離しが削除の同期に失敗していた場合に備えて、「無い」と答える前に置き場を同期し直している。
-    assert_eq!(writes(), (before.0 + 1, before.1));
+    let synced = (syncs.0 + 1, syncs.1);
+    assert_eq!(fx.count("network.store.reclaim_sync"), synced);
+    assert_eq!(fx.count("network.store.reclaim_write"), writes);
 
     // その先のカーネル操作は、権限か bridge が無いので失敗する（成功までは `bin_linux.rs` の実機前提の試験が見る）。
     for later in [attach(&fx.plugin, &request), delete(&fx.plugin, "web")] {

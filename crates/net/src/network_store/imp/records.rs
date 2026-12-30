@@ -642,9 +642,9 @@ impl NetworkLockGuard<'_> {
     /// attach の請求書の置き場を同期し直す。置き場が無ければ何もしない。
     ///
     /// 請求書を消した後の同期が失敗していると、もう無い請求書がクラッシュの後に戻りうる。「請求書は無い」を回収済みとして
-    /// 返す前に呼び、失敗したら回収済みとして扱わない（NET-1・REPAIR-4・#5834）。
+    /// 返す前に呼び、失敗したら回収済みとして扱わない（NET-1・REPAIR-4・#5834）。請求書の書き込み・削除とは別の操作として数える。
     pub fn sync_reclaim_attach(&self) -> Result<(), NetError> {
-        record_net_op(&*self.recorder, NetOpKind::NetworkStoreReclaimWrite, || {
+        record_net_op(&*self.recorder, NetOpKind::NetworkStoreReclaimSync, || {
             self.require_exclusive()?;
             let Some(reclaim) = self.dir.open_subdir_opt(RECLAIM_DIR)? else {
                 return Ok(());

@@ -36,8 +36,8 @@ enum Plan {
 ///
 /// - 前提: 呼び出し側が、同じ置き場への並行の呼び出しと pin の作成を排他する（重なると bind が積み重なりうる）
 /// - 戻り値: 置き場は shared でない。もう shared でなければ何も変えない（slave を含む）
-/// - エラー: 置き場の検査に通らない・下にマウントが残る（bind すると隠れる）・自分の bind でないものが載っているなら、
-///   何も変えずに `FailedPrecondition`。`mount(2)` の失敗は errno のコードで返し、済んだ bind は残す（次の呼び出しが続きから行う）
+/// - エラー: 置き場の検査に通らない・`/` である・下にマウントが残る（bind すると隠れる）・自分の bind でないものが
+///   載っているなら、何も変えずに `FailedPrecondition`。`mount(2)` の失敗は errno のコードで返し、済んだ bind は残す（次の呼び出しが続きから行う）
 pub fn make_dir_private(dir: &Path) -> Result<(), NetError> {
     let mut opened = open_pin_dir(dir)?;
     let mut next = plan_for(&opened)?;
@@ -92,8 +92,11 @@ fn plan_for(dir: &PinDir) -> Result<Plan, NetError> {
 /// 次にすることを mountinfo から決める純粋関数。
 ///
 /// - `mount`・`parent`: 置き場と、その親ディレクトリの mount ID。違えば置き場はマウントポイント
-/// - `path`: 置き場の絶対パス（[`escape`] 済み）
+/// - `path`: 置き場の絶対パス（[`escape`] 済み）。`/` は全部のマウントを覆うので、伝播によらず断る
 fn plan(mountinfo: &[u8], mount: u64, parent: u64, path: &[u8]) -> Result<Plan, NetError> {
+    if path == b"/" {
+        return Err(refuse("the root directory cannot hold netns pins"));
+    }
     match check_propagation(mountinfo, mount) {
         Ok(()) => return Ok(Plan::Ready),
         Err(e) if e.code() != NetErrorCode::FailedPrecondition => return Err(e),
@@ -195,6 +198,26 @@ mod tests {
         }
         let (code, _) = decide("", 99).expect_err("unknown mount");
         assert_eq!(code, NetErrorCode::Internal);
+    }
+
+    /// NET-1・SEC-1・#5832: `/` は、shared でも private でも、配下のマウントの有無によらず断る。
+    #[test]
+    fn net1_5832_plan_refuses_the_root_directory() {
+        for info in [
+            format!("22 1 8:1 / / rw shared:1 - ext4 d rw\n{RUN}"),
+            "22 1 8:1 / / rw shared:1 - ext4 d rw\n".to_owned(),
+            "22 1 8:1 / / rw - ext4 d rw\n".to_owned(),
+        ] {
+            let e = plan(info.as_bytes(), 22, 22, b"/").expect_err("root directory");
+            assert_eq!(
+                (e.code(), e.message()),
+                (
+                    NetErrorCode::FailedPrecondition,
+                    "the root directory cannot hold netns pins"
+                ),
+                "{info}"
+            );
+        }
     }
 
     /// NET-1・#5832: 親のマウントが `/` のとき・それ自体が bind のとき・空白を含むパスでも、自分の bind と分かる。

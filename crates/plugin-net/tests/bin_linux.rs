@@ -126,7 +126,8 @@ fn bridge_definition(name: &str) -> NetworkDefinition {
 /// ホストの namespace では動かない（前提を満たさなければ、何も作る前に失敗する）。
 ///
 /// PID 1 の namespace を読めなくても、初期でない user namespace の中（`unshare -r`）の root なら進める。ホストの
-/// namespace への権限が無く、新しい namespace でなければ後の操作が EPERM になる。
+/// namespace への権限が無く、新しい namespace でなければ後の操作が EPERM になる（`unshare -r` だけで流すと、最初の
+/// `mount --make-rprivate /` か bridge の作成で落ち、ホストのマウントもデバイスも変わらない）。
 #[track_caller]
 fn require_fresh_ns(kind: &str) {
     let ns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/{kind}"));
@@ -506,10 +507,19 @@ impl SharedParent {
 impl Drop for SharedParent {
     fn drop(&mut self) {
         // 配下ごと外し、`Host` がディレクトリを消せるようにする。
-        let _ = Command::new("umount")
-            .arg("-l")
-            .args([&self.peer, &self.mount])
-            .status();
+        let mut umount = Command::new("umount");
+        umount.arg("-l").args([&self.peer, &self.mount]);
+        let error = match reap::run_within(&mut umount, DEADLINE) {
+            Ok(status) if status.success() => return,
+            Ok(status) => format!("umount failed: {status}"),
+            Err(e) => e,
+        };
+        // 巻き戻しの中で panic すると abort するので、そのときは stderr に出すだけにする。
+        if std::thread::panicking() {
+            eprintln!("{error}");
+        } else {
+            panic!("{error}");
+        }
     }
 }
 

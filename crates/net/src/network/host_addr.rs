@@ -29,6 +29,7 @@ impl HostIpv4Addrs {
     ///
     /// `links` に無い link のアドレスは捨てる。2 つの一覧は別々に読むので、間に消えた（または作られた）
     /// fandhe の bridge の gateway を、見分けられないままホストのアドレスとして通さないため。
+    // Linux と試験のほかに呼び出し元が無い（照会は Linux だけ）。
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn new(
         mut addrs: Vec<Ipv4IfAddr>,

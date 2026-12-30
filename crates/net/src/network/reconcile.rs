@@ -10,11 +10,12 @@
 //! 照合の材料はネットワーク名から決まる bridge 名・nft テーブル名と、意図記録の所有トークンだけ。bridge は
 //! `IFLA_IFALIAS`、テーブルは `NFTA_TABLE_USERDATA` がトークンと完全一致するときだけ「所有」とし、無ければ「不在」、
 //! それ以外（空・他者の値・照会の失敗・期限切れ）は「証明できない」として何も変えない（fail-closed）。
+//! 決まった名前で自分の bridge が見つからなければ、名前を変えられたものを別名で探す（`delete::judge_bridge`。#6069）。
 //!
 //! | op | `realized` | bridge / テーブル | 処理 |
 //! | -- | ---------- | ------------------ | ---- |
 //! | create | あり | トークン一致 | `commit_realized` の後に意図記録だけ残った窓。意図記録を消す（不一致は `DataLoss`） |
-//! | create | なし | 両方所有 | 昇格（同じトークンの `pending-reclaim/create` があれば昇格せず下の巻き戻し。世代の違う delete は据え置き）。意図記録の gateway・subnet と照会で得た ifindex・ハンドルから `realized` を作る |
+//! | create | なし | 両方所有 | 昇格（同じトークンの `pending-reclaim/create` があるか、bridge の名前が変えられていれば、昇格せず下の巻き戻し。世代の違う delete は据え置き）。意図記録の gateway・subnet と照会で得た ifindex・ハンドルから `realized` を作る |
 //! | create | なし | 両方不在 | カーネル操作の前に落ちた。意図記録を消す |
 //! | create | なし | 所有と不在の混在 | 所有する資源だけを `reclaim_failed_create_with` で巻き戻して意図記録を消す |
 //! | delete | あり / なし | 両方不在 | 削除は完了済み。`realized`（あれば）と意図記録を消す |
@@ -52,7 +53,8 @@ mod pending;
 pub(crate) use pending::{reclaim_claimed_attach, reclaim_pending_attach};
 
 use super::delete::{
-    LinkAttachment, LinuxDeleteOps, TableProof, host_veth_candidates, judge_table_info,
+    BridgeProof, LinkAttachment, LinuxDeleteOps, TableProof, host_veth_candidates, judge_bridge,
+    judge_table_info,
 };
 use super::{
     CreatedNetwork, EndpointId, FailedCreateClaim, NetnsDirRecord, NetworkResourceNames,
@@ -177,10 +179,40 @@ enum Proof<T> {
     Unproven,
 }
 
-fn prove_bridge<O: ReconcileOps>(ops: &O, bridge: &IfName, token: &str) -> Proof<IfIndex> {
-    match ops.link_attachment(bridge) {
-        Err(e) if e.code() == NetErrorCode::NotFound => Proof::Absent,
-        Ok(l) if l.alias.as_deref() == Some(token) => Proof::Owned(l.index),
+/// 決まった名前の bridge の ifindex。別名が `token` でなければ `FailedPrecondition`。
+fn owned_bridge_index<O: ReconcileOps>(
+    ops: &O,
+    bridge: &IfName,
+    token: &str,
+) -> Result<IfIndex, NetError> {
+    let link = ops.link_attachment(bridge)?;
+    if link.alias.as_deref() == Some(token) {
+        Ok(link.index)
+    } else {
+        Err(NetError::new(
+            NetErrorCode::FailedPrecondition,
+            "bridge ownership token mismatch",
+        ))
+    }
+}
+
+/// 名前を変えられていても見つける。`Owned` の 2 つ目は名前が変えられているか。
+/// `recorded` は `realized` に記録した ifindex で、別名で見つけた link にだけ一致を求める。
+fn prove_bridge<O: ReconcileOps>(
+    ops: &O,
+    bridge: &IfName,
+    token: &str,
+    recorded: Option<IfIndex>,
+) -> Proof<(IfIndex, bool)> {
+    match judge_bridge(owned_bridge_index(ops, bridge, token), || {
+        ops.links_by_alias(token)
+    }) {
+        BridgeProof::Gone => Proof::Absent,
+        BridgeProof::Owned { index, renamed }
+            if !renamed || recorded.is_none_or(|recorded| recorded == index) =>
+        {
+            Proof::Owned((index, renamed))
+        }
         _ => Proof::Unproven,
     }
 }
@@ -299,13 +331,15 @@ fn reconcile_intent<O: ReconcileOps>(
         (RealizedOp::Delete, None) => {}
     }
 
-    let bridge = prove_bridge(ops, names.bridge(), token);
+    let recorded = realized.map(RealizedRecord::bridge_index);
+    let bridge = prove_bridge(ops, names.bridge(), token, recorded);
     let table = prove_table(ops, names.table(), token);
     let (bridge_owned, table_owned) = match (&bridge, &table) {
         (Proof::Unproven, _) | (_, Proof::Unproven) => {
             return Ok(RealizedReconcile::Unresolved(Unresolved::Unproven));
         }
-        (Proof::Owned(index), Proof::Owned(handle))
+        // 名前を変えられた bridge は昇格しない。以後の接続は決まった名前で bridge を引くため、使えない。
+        (Proof::Owned((index, false)), Proof::Owned(handle))
             if intent.op() == RealizedOp::Create
                 && realized.is_none()
                 && !has_matching_create_claim(guard, token)? =>
@@ -653,6 +687,7 @@ pub(crate) fn reconcile_with_sockets(
                 nft,
                 timeout,
                 deadline: None,
+                rebooted: false,
             },
         },
     )

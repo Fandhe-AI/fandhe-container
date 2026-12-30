@@ -183,7 +183,7 @@ fn net1_5833_pending_attach_changes_nothing_unless_all_is_proven() {
         *k.veth.borrow_mut() = None;
         *k.base.renamed.borrow_mut() = links;
     }
-    let cases: [(&str, Prepare); 18] = [
+    let cases: [(&str, Prepare); 19] = [
         ("host veth ownership not proven", |k| {
             *k.veth.borrow_mut() = Some((None, None));
         }),
@@ -199,6 +199,11 @@ fn net1_5833_pending_attach_changes_nothing_unless_all_is_proven() {
         }),
         ("host veth is attached elsewhere", |k| {
             *k.base.bridge.borrow_mut() = Br::Absent;
+        }),
+        // #6069: bridge の名前が変えられているときは、別名が一致しても断る。
+        ("host veth is attached elsewhere", |k| {
+            *k.base.bridge.borrow_mut() = Br::Absent;
+            *k.base.renamed.borrow_mut() = Ok(vec![(TOKEN.to_owned(), BRIDGE, None)]);
         }),
         ("host veth cannot be read (TIMEOUT)", |k| {
             *k.veth.borrow_mut() = None;

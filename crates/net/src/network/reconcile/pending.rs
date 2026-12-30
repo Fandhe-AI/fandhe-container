@@ -221,11 +221,11 @@ fn prove_veth<O: PendingAttachOps>(
     if link.alias.as_deref() != Some(token) {
         return Err(unproven("host veth ownership not proven", None));
     }
-    // bridge へつなぐ前に落ちていれば master は無い。あれば自分の bridge に限る。
+    // bridge へつなぐ前に落ちていれば master は無い。あれば、決まった名前の自分の bridge に限る。
     let network = NetworkResourceNames::derive(realized.name())?;
     if let Some(master) = link.master
-        && !matches!(prove_bridge(ops, network.bridge(), realized.token()),
-            Proof::Owned(bridge) if bridge == master)
+        && !owned_bridge_index(ops, network.bridge(), realized.token())
+            .is_ok_and(|bridge| bridge == master)
     {
         return Err(unproven("host veth is attached elsewhere", None));
     }
@@ -365,6 +365,7 @@ fn bounded_ops<'a>(
             nft,
             timeout,
             deadline: Some(crate::sys::Deadline::after(timeout)),
+            rebooted: false,
         },
     }
 }

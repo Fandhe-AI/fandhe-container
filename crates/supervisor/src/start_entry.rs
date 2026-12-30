@@ -187,10 +187,11 @@ pub trait StartDeps {
         NetworkAttachMode::None
     }
 
-    /// 起動権の予約を握ったままネットワークへ接続し、参加する netns を返す（NET-1・D12）。[`Self::prepare_network`] の後に呼ぶ。
+    /// 起動権の予約を握ったままネットワークを作り（あればそのまま使い）、接続して、参加する netns を返す（NET-1・D12）。
+    /// [`Self::prepare_network`] の後に呼ぶ。
     ///
     /// - `until`: plugin の結果を待つ期限。呼び出し元は途中で打ち切らないので、実装が守る（REPAIR-5）
-    /// - 失敗でも接続が残り得る。呼び出し元は成否によらず、予約を手放す前に [`Self::detach_network`] を呼ぶ
+    /// - 失敗でも接続とネットワークが残り得る。呼び出し元は成否によらず、予約を手放す前に [`Self::detach_network`] を呼ぶ
     fn attach_network(
         &mut self,
         id: &ContainerId,
@@ -203,8 +204,10 @@ pub trait StartDeps {
         ))
     }
 
-    /// [`Self::attach_network`] が残した接続を外す（残していなければ何もしない）。期限は実装が新しく取る（REPAIR-5・D15）。
+    /// [`Self::attach_network`] が残した接続を外し、続けて使われなくなったネットワークの削除を頼む（何も頼んでいなければ
+    /// 何もしない）。期限は実装が新しく取る（REPAIR-5・D15）。
     ///
+    /// 戻り値は接続を外せたか。削除の結果は含めず、実装が知らせる。
     /// 前提: コンテナのプロセスが残っておらず、同じ ID の別の start が接続していないこと（SEC-1）。
     /// 既定は `Unimplemented`（上書きを忘れた実装の接続を、外したことにしない）。
     fn detach_network(&mut self) -> Result<(), TraitError> {
@@ -214,7 +217,7 @@ pub trait StartDeps {
         ))
     }
 
-    /// [`Self::attach_network`] の接続を手放し、最後の終了で 1 回だけ外す操作として返す（NET-1・D13）。start の成功の後に呼び、
+    /// [`Self::attach_network`] の接続を手放し、最後の終了で 1 回だけ外す（続けて削除も頼む）操作として返す（NET-1・D13）。start の成功の後に呼び、
     /// 以後の [`Self::detach_network`] は何もしない。前提と期限は `detach_network` と同じ。
     /// 既定は `Unimplemented` を返す操作（上書きを忘れた実装の接続を、外したことにしない）。
     fn hand_over_network(&mut self) -> DetachNetwork {
@@ -785,6 +788,35 @@ fn network_orphan_line(code: ErrorCode) -> String {
     )
 }
 
+/// 使う者の居ないネットワークの資源を消せたか分からないことを知らせる 1 行（NET-1・REPAIR-4・D13）。
+#[cfg(any(test, all(target_os = "linux", feature = "net-plugin")))]
+fn network_delete_failed_line(code: ErrorCode) -> String {
+    format!(
+        "{{\"component\":\"supervisor\",\"event\":\"network_delete_failed\",\"code\":\"{}\",\"detail\":\"an unused network may remain; the next container on it reuses it and deletes it when it ends; see docs/setup/network-reclaim-recovery.md\"}}",
+        code.as_str()
+    )
+}
+
+/// ネットワークの削除を頼んだ結果の計測の 1 行と、失敗ならそれを知らせる 1 行（REPAIR-4）。ほかのメンバーが居て断られたのは
+/// 成功に数える。
+#[cfg(any(test, all(target_os = "linux", feature = "net-plugin")))]
+fn network_deleted_lines(started: Instant, result: Result<(), ErrorCode>) -> String {
+    let recorder = OpRecorder::new();
+    record_op(&recorder, NETWORK_DELETE_OP, started, result.is_ok());
+    let mut lines = metrics_line("network_delete_metrics", &recorder);
+    if let Err(code) = result {
+        lines += &(network_delete_failed_line(code) + "\n");
+    }
+    lines
+}
+
+/// [`network_deleted_lines`] を出す（単一スレッドの区間では呼ばない）。終了コードと記録は変えない。
+#[cfg(all(target_os = "linux", feature = "net-plugin"))]
+fn tell_network_deleted(started: Instant, result: Result<(), ErrorCode>) {
+    let lines = network_deleted_lines(started, result);
+    let _ = crate::stderr_sink::stderr().emit(lines.into_bytes());
+}
+
 /// 切り離しを試していないことを知らせる 1 行。切り離しが断られた [`network_left_line`] とは対処が違うので分ける（REPAIR-4・D12）。
 const NETWORK_DETACH_SKIPPED_LINE: &str = concat!(
     r#"{"component":"supervisor","event":"network_detach_skipped","detail":"the network was not detached because the container may still be running; check its state, or see docs/setup/network-reclaim-recovery.md"}"#,
@@ -883,6 +915,10 @@ pub const START_OP: &str = "supervisor.start";
 
 /// 最後の終了での切り離しの計測に使う操作名（REPAIR-4・NET-1）。
 const EXIT_DETACH_OP: &str = "supervisor.network_detach";
+
+/// 切り離しの後にネットワークの削除を頼んだ計測に使う操作名（REPAIR-4・NET-1）。
+#[cfg(any(test, all(target_os = "linux", feature = "net-plugin")))]
+const NETWORK_DELETE_OP: &str = "supervisor.network_delete";
 
 /// 手順 3〜9（報告まで）と、報告の後の後始末。成功なら `Running`、失敗なら終了コード。
 ///
@@ -4087,7 +4123,9 @@ mod linux {
             };
             use crate::net_plugin_start::LeftBehind;
             use fandhe_container_core::state_store::{FileStateStore, StateRoot};
-            let network = fandhe_container_core::traits::NetworkName::new(name.as_str())?;
+            // launch の前なので、直接出さずに遅延バッファへ積む。
+            let logs = &self.pasta_logs;
+            let network = bridge_network(&self.root, name, id, logs, until)?;
             let plugin =
                 crate::net_plugin_launch::verify_net_plugin(audit.as_ref(), &self.recorder)?;
             let store = FileStateStore::open(StateRoot::resolve(Some(self.root.clone()))?)?;
@@ -4097,26 +4135,25 @@ mod linux {
                 self.peer_audit.clone(),
                 Arc::clone(&self.recorder),
             )?;
-            // launch の前なので、直接出さずに遅延バッファへ積む。
-            let logs = &self.pasta_logs;
             self.net_attachment
                 .attach(client, &store, network, id, until, |whose, code| {
                     logs.push(match whose {
                         LeftBehind::ThisContainer => network_left_line(code),
                         LeftBehind::Orphan => network_orphan_line(code),
+                        LeftBehind::Network => network_delete_failed_line(code),
                     });
                 })
         }
 
         #[cfg(feature = "net-plugin")]
         fn detach_network(&mut self) -> Result<(), TraitError> {
-            self.net_attachment.detach()
+            self.net_attachment.detach(tell_network_deleted)
         }
 
         #[cfg(feature = "net-plugin")]
         fn hand_over_network(&mut self) -> DetachNetwork {
             let mut held = std::mem::take(&mut self.net_attachment);
-            Box::new(move || held.detach())
+            Box::new(move || held.detach(tell_network_deleted))
         }
 
         fn network_log_mode(&self) -> Option<&'static str> {
@@ -4438,8 +4475,10 @@ mod linux {
         if let Some(crate::container_options::network::NetworkSelection::Named(name)) =
             options.network().selection()
         {
-            use crate::container_options::network_definition::DefinitionCheck;
-            match recheck_named_definition(state_root, name, id, logs) {
+            use crate::container_options::network_definition::{DefinitionCheck, require_pasta};
+            let lock_timeout = NETWORK_DEFINITION_LOCK_TIMEOUT;
+            let read = read_named_definition(state_root, name, id, logs, lock_timeout);
+            match read.and_then(|d| require_pasta(&d)) {
                 Ok(()) => {}
                 // rootful の bridge（NET-1・D12）。capability の無い経路と、pasta の記録がある文書は従来どおり拒否する。
                 Err(DefinitionCheck::NotPasta)
@@ -4510,19 +4549,56 @@ mod linux {
         }
     }
 
-    /// 文書の `network <名前>` の定義を照合し直す(読み取りのみ。`PastaAttachHook` には入れない)。
-    fn recheck_named_definition(
+    /// 接続先のサブネットを定義ストアから読む（NET-1・D12）。plugin が作成のときに同じ定義と照合する。
+    ///
+    /// - `until`: 接続の期限。ロックの待ちは、作成と接続に要る分（[`NETWORK_REQUEST_RESERVE`]）を引いた残りまで（REPAIR-5）
+    /// - エラー: 定義が消えたか bridge でなければ `FailedPrecondition`。何も作らない
+    #[cfg(feature = "net-plugin")]
+    fn bridge_network(
         state_root: &std::path::Path,
         name: &fandhe_container_net::network::NetworkName,
         id: &ContainerId,
         logs: &crate::pasta_attach::PastaLogBuffer,
-    ) -> Result<(), crate::container_options::network_definition::DefinitionCheck> {
+        until: Instant,
+    ) -> Result<crate::net_plugin_start::BridgeNetwork, TraitError> {
+        use crate::container_options::network_definition::DefinitionCheck;
+        use fandhe_container_core::traits::{IpCidr, NetworkName};
+        use fandhe_container_net::network_store::InstallMode;
+        let lock_timeout = until
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(NETWORK_REQUEST_RESERVE);
+        let def = read_named_definition(state_root, name, id, logs, lock_timeout)
+            .map_err(map_definition_check)?;
+        let InstallMode::Bridge { subnet } = def.install() else {
+            return Err(map_definition_check(DefinitionCheck::NotPasta));
+        };
+        Ok(crate::net_plugin_start::BridgeNetwork {
+            name: NetworkName::new(name.as_str())?,
+            subnet: IpCidr::new(subnet.addr(), subnet.prefix_len())?,
+        })
+    }
+
+    /// 接続の期限のうち、作成（始めるのに要る 3 秒）と接続（9 秒）のために残す長さ（D15）。
+    #[cfg(feature = "net-plugin")]
+    const NETWORK_REQUEST_RESERVE: Duration = Duration::from_secs(12);
+
+    /// 文書の `network <名前>` の定義を読み直す(読み取りのみ。`PastaAttachHook` には入れない)。
+    fn read_named_definition(
+        state_root: &std::path::Path,
+        name: &fandhe_container_net::network::NetworkName,
+        id: &ContainerId,
+        logs: &crate::pasta_attach::PastaLogBuffer,
+        lock_timeout: Duration,
+    ) -> Result<
+        fandhe_container_net::network_store::NetworkDefinition,
+        crate::container_options::network_definition::DefinitionCheck,
+    > {
         // 定義ストアの open / get の成否と所要時間を、照合の後に遅延ログへ積む(REPAIR-4)。
         let collector = Arc::new(crate::pasta_attach::CollectNetOps::default());
-        let result = crate::container_options::network_definition::check_pasta_definition(
+        let result = crate::container_options::network_definition::read_definition(
             state_root,
             name,
-            NETWORK_DEFINITION_LOCK_TIMEOUT,
+            lock_timeout,
             Some(Arc::clone(&collector) as Arc<dyn fandhe_container_net::instrument::NetOpRecorder>),
         );
         crate::pasta_attach::log_network_store_ops(logs, id.as_str(), &collector.take());
@@ -6497,6 +6573,34 @@ mod linux {
                 };
                 assert_eq!(got, want);
             }
+            #[cfg(feature = "net-plugin")]
+            {
+                // 作成へ渡すサブネットは定義のもの。定義が無い・bridge でないなら断る。
+                store
+                    .create(&NetworkDefinition::pasta("slirp").expect("def"))
+                    .expect("create");
+                let read = |name| {
+                    let name = fandhe_container_net::network::NetworkName::new(name).expect("name");
+                    bridge_network(&root, &name, &id, &logs, Instant::now())
+                        .map(|n| {
+                            (
+                                n.name.as_str().to_owned(),
+                                n.subnet.addr(),
+                                n.subnet.prefix_len(),
+                            )
+                        })
+                        .map_err(|e| (e.code(), e.message().to_owned()))
+                };
+                let addr = std::net::Ipv4Addr::new(10, 89, 1, 0).into();
+                assert_eq!(read("web"), Ok(("web".to_owned(), addr, 24)));
+                for (name, message) in [
+                    ("gone", "network definition no longer exists"),
+                    ("slirp", "network definition does not match the container"),
+                ] {
+                    let want = (ErrorCode::FailedPrecondition, message.to_owned());
+                    assert_eq!(read(name), Err(want));
+                }
+            }
         }
 
         /// NET-6・NET-9・CLI-1・REPAIR-5(#3575・D10 のロック順): 手順 2c は net の全体ロックを待つ間、FCOPT1 の ID ロックを
@@ -7760,6 +7864,27 @@ mod tests {
         assert_eq!(
             network_orphan_line(ErrorCode::Timeout),
             r#"{"component":"supervisor","event":"network_orphan_left","code":"TIMEOUT","detail":"a network attachment of another container that is no longer running may remain; see docs/setup/network-reclaim-recovery.md"}"#
+        );
+    }
+
+    /// NET-1・REPAIR-4: 削除の結果は計測の 1 行に出し、失敗のときだけ、接続の残りとは別の event で code と手順書を指す。
+    #[test]
+    fn net1_repair4_3074_delete_result_is_counted_and_told() {
+        let lines = |result| network_deleted_lines(Instant::now(), result);
+        let ok = lines(Ok(()));
+        let counted = r#"{"component":"supervisor","event":"network_delete_metrics","ops":[{"op":"supervisor.network_delete","success":1,"failure":0,"#;
+        assert!(ok.starts_with(counted), "{ok}");
+        assert_eq!(ok.lines().count(), 1);
+
+        let failed = lines(Err(ErrorCode::Timeout));
+        let (metrics, told) = failed.split_once('\n').expect("two lines");
+        assert!(metrics.contains(r#""success":0,"failure":1,"#), "{metrics}");
+        assert_eq!(
+            told,
+            concat!(
+                r#"{"component":"supervisor","event":"network_delete_failed","code":"TIMEOUT","detail":"an unused network may remain; the next container on it reuses it and deletes it when it ends; see docs/setup/network-reclaim-recovery.md"}"#,
+                "\n"
+            )
         );
     }
 

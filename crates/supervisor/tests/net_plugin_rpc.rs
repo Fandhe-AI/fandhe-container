@@ -24,8 +24,9 @@ use fandhe_container_core::plugin_trust::{
 };
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
-    ContainerId, ContainerStatus, CreateStateRequest, ErrorCode, IpCidr, ListStateRequest,
-    NetworkName, StateStore, TraitError,
+    ContainerId, ContainerStatus, CreateStateRequest, DeleteStateRequest, DeleteStateResponse,
+    ErrorCode, GetStateRequest, IpCidr, ListStateRequest, NetworkName, StateList, StateRecord,
+    StateStore, TraitError, UpdateStateRequest,
 };
 use fandhe_container_plugin::{
     ControlMessage, FRAME_HEADER_LEN, Frame, FrameHeader, JsonLinesPeerAuthObserver,
@@ -36,7 +37,7 @@ use fandhe_container_plugin::{
 };
 use fandhe_container_supervisor::net_plugin_launch::verify_net_plugin_in_for_test;
 use fandhe_container_supervisor::net_plugin_rpc::{NetPluginClient, NetPluginRpcError};
-use fandhe_container_supervisor::net_plugin_start::{LeftBehind, StartAttachment};
+use fandhe_container_supervisor::net_plugin_start::{BridgeNetwork, LeftBehind, StartAttachment};
 #[cfg(target_os = "linux")]
 use fandhe_container_supervisor::privilege::{CapMask, parse_proc_status};
 
@@ -407,25 +408,19 @@ fn fake_plugin_child() {
     let mut log = fs::OpenOptions::new().append(true).open(log).expect("open");
     writeln!(log, "{kind}").expect("append");
     let target = match &body {
-        NetworkRequest::Attach(b) => Some((&b.network, &b.container)),
-        NetworkRequest::Detach(b) => Some((&b.network, &b.container)),
-        _ => None,
+        NetworkRequest::CreateNetwork(b) => b.name.as_str().to_owned(),
+        NetworkRequest::DeleteNetwork(b) => b.name.as_str().to_owned(),
+        NetworkRequest::Attach(b) => format!("{}/{}", b.network.as_str(), b.container.as_str()),
+        NetworkRequest::Detach(b) => format!("{}/{}", b.network.as_str(), b.container.as_str()),
+        NetworkRequest::Ping => String::new(),
     };
-    if let Some((network, container)) = target {
-        let targets = run.join("targets");
-        let mut targets = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(targets)
-            .expect("open");
-        writeln!(
-            targets,
-            "{kind} {}/{}",
-            network.as_str(),
-            container.as_str()
-        )
-        .expect("append");
-    }
+    let targets = run.join("targets");
+    let mut targets = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(targets)
+        .expect("open");
+    writeln!(targets, "{kind} {target}").expect("append");
 
     let script = fs::read_to_string(run.join("script")).expect("script");
     let word = script
@@ -473,7 +468,9 @@ fn fake_plugin_child() {
 fn net1_3074_create_attach_detach_delete_round_trip() {
     let f = Fixture::new("ok");
     let client = f.client("ok ok ok ok ok");
-    client.create_network(&net(), fixed()).expect("create");
+    client
+        .create_network(&net(), fixed(), ample())
+        .expect("create");
     let got = client
         .attach(&net(), &app(), None, ample())
         .expect("attach");
@@ -488,7 +485,7 @@ fn net1_3074_create_attach_detach_delete_round_trip() {
         .attach(&net(), &app(), Some(fixed()), ample())
         .expect("attach");
     assert_eq!(got.address, fixed());
-    client.delete_network(&net()).expect("delete");
+    client.delete_network(&net(), ample()).expect("delete");
     assert_eq!(f.requests(), "create attach detach attach delete");
     assert_eq!(
         f.ops(),
@@ -715,8 +712,12 @@ fn repair5_3074_nothing_is_launched_without_enough_time() {
         );
     }
     for secs in [0, 2] {
+        let late = Err(NetPluginRpcError::NotEnoughTime);
         let got = client.detach(&net(), &app(), within(secs));
-        assert_eq!(got, Err(NetPluginRpcError::NotEnoughTime), "{secs}");
+        assert_eq!(got, late, "{secs}");
+        let got = client.create_network(&net(), fixed(), within(secs));
+        assert_eq!(got, late, "{secs}");
+        assert_eq!(client.delete_network(&net(), within(secs)), late, "{secs}");
     }
     assert_eq!(f.requests(), "");
     assert_eq!(f.ops(), []);
@@ -751,7 +752,7 @@ fn sec1_3074_create_and_detach_responses_are_checked() {
     let f = Fixture::new("echo");
     let client = f.client("other other err:NOT_FOUND");
     assert_eq!(
-        client.create_network(&net(), fixed()),
+        client.create_network(&net(), fixed(), ample()),
         Err(NetPluginRpcError::ProtocolViolation)
     );
     assert_eq!(
@@ -781,9 +782,13 @@ fn sec1_3074_unreadable_responses_are_never_a_success() {
         assert_eq!(f.audited(), audited, "{word}");
 
         let client = f.client(&format!("{word} {word} {word}"));
-        assert_eq!(client.create_network(&net(), fixed()), violation, "{word}");
+        assert_eq!(
+            client.create_network(&net(), fixed(), ample()),
+            violation,
+            "{word}"
+        );
         assert_eq!(client.detach(&net(), &app(), ample()), violation, "{word}");
-        assert_eq!(client.delete_network(&net()), violation, "{word}");
+        assert_eq!(client.delete_network(&net(), ample()), violation, "{word}");
         assert_eq!(f.requests(), "create detach delete", "{word}");
         assert_eq!(f.audited(), audited + 3, "{word}");
     }
@@ -813,7 +818,11 @@ fn repair5_3074_delete_failures_are_told_apart_and_not_retried() {
         ("close", E::Unavailable),
         ("partial", E::Unavailable),
     ] {
-        assert_eq!(f.client(word).delete_network(&net()), Err(want), "{word}");
+        assert_eq!(
+            f.client(word).delete_network(&net(), ample()),
+            Err(want),
+            "{word}"
+        );
         assert_eq!(f.requests(), "delete", "{word}");
     }
     assert_eq!(f.audited(), 2);
@@ -823,7 +832,7 @@ fn repair5_3074_delete_failures_are_told_apart_and_not_retried() {
     let client = f
         .client_at(f.state_root(), Duration::from_secs(5))
         .expect("client");
-    assert_eq!(client.delete_network(&net()), Err(E::TimedOut));
+    assert_eq!(client.delete_network(&net(), ample()), Err(E::TimedOut));
     assert_eq!(f.requests(), "delete");
 }
 
@@ -881,74 +890,109 @@ fn plug12_3074_untrusted_socket_dir_is_rejected() {
 
 /// NET-1・SEC-1・REPAIR-5: start の接続は、残り得るときだけ覚えて 1 回だけ外す。前の接続の残りで断られたときだけ手動回収の
 /// 知らせを呼ぶ。切り離しの `NOT_FOUND` は成功、ほかの失敗は残り得るとして返す。印は、残り得る間だけ残る。
+///
+/// 作ったネットワークの削除は、接続が残っていないと分かったときにだけ 1 回頼む。「ネットワークが無い」と断られた接続は、
+/// 作成からもう 1 回だけやり直す。
 #[test]
 fn net1_3074_start_attachment_is_detached_once_when_it_may_remain() {
     use ErrorCode::{AlreadyExists, FailedPrecondition, Internal, NotFound, Unavailable};
     let f = Fixture::new("start");
     let store = f.records();
     let mark = marks(&[("app", "front exited")]);
-    // (台本, 接続の結果, 知らせ, 切り離しの結果, plugin が受けた要求, 印が残るか)
-    for (script, attached, note, detached, requests, left) in [
-        ("ok ok", None, None, None, "attach detach", false),
-        ("ok err:NOT_FOUND", None, None, None, "attach detach", false),
+    // (台本, 接続の結果, 知らせ, 切り離しの結果, 削除を頼んだか, plugin が受けた要求, 印が残るか)
+    for (script, attached, note, detached, deletes, requests, left) in [
         (
-            "ok err:INTERNAL",
+            "ok ok ok ok",
+            None,
+            None,
+            None,
+            true,
+            "create attach detach delete",
+            false,
+        ),
+        (
+            "ok ok err:NOT_FOUND ok",
+            None,
+            None,
+            None,
+            true,
+            "create attach detach delete",
+            false,
+        ),
+        // 外せなかったら、使用中のネットワークの削除は頼まない。
+        (
+            "ok ok err:INTERNAL",
             None,
             None,
             Some(Internal),
-            "attach detach",
+            false,
+            "create attach detach",
             true,
         ),
         // 結果不明の後の切り離しも失敗（`MayRemainAttached`）。巻き戻しでもう一度頼む。
         (
-            "close err:INTERNAL ok",
+            "ok close err:INTERNAL ok ok",
             Some(Unavailable),
             None,
             None,
-            "attach detach detach",
+            true,
+            "create attach detach detach delete",
             false,
         ),
-        // client が外し終えた失敗と、何も残さない拒否では、もう切り離さない。
+        // client が外し終えた失敗と、何も残さない拒否では、もう切り離さず、削除だけを頼む。
         (
-            "close ok",
+            "ok close ok ok",
             Some(Unavailable),
             None,
             None,
-            "attach detach",
+            true,
+            "create attach detach delete",
             false,
         ),
-        ("err:NOT_FOUND", Some(NotFound), None, None, "attach", false),
+        (
+            "ok err:NOT_FOUND ok err:NOT_FOUND ok",
+            Some(NotFound),
+            None,
+            None,
+            true,
+            "create attach create attach delete",
+            false,
+        ),
         // 切り離してやり直しても断られた（別のネットワークに残った接続など）。外すべき接続は作っていない。
         (
-            "err:ALREADY_EXISTS err:NOT_FOUND err:ALREADY_EXISTS",
+            "ok err:ALREADY_EXISTS err:NOT_FOUND err:ALREADY_EXISTS ok",
             Some(AlreadyExists),
             Some(AlreadyExists),
             None,
-            "attach detach attach",
+            true,
+            "create attach detach attach delete",
             false,
         ),
         (
-            "err:FAILED_PRECONDITION err:FAILED_PRECONDITION",
+            "ok err:FAILED_PRECONDITION err:FAILED_PRECONDITION \
+             ok err:FAILED_PRECONDITION err:FAILED_PRECONDITION err:FAILED_PRECONDITION",
             Some(FailedPrecondition),
             Some(FailedPrecondition),
             None,
-            "attach detach",
+            true,
+            "create attach detach create attach detach delete",
             true,
         ),
     ] {
         let mut start = StartAttachment::default();
-        let mut noted = None;
+        let mut noted = vec![];
         let client = f.client(script);
-        let got = start.attach(client, &store, net(), &app(), ample(), |whose, code| {
+        let got = start.attach(client, &store, front(), &app(), ample(), |whose, code| {
             assert_eq!(whose, LeftBehind::ThisContainer, "{script}");
-            noted = Some(code);
+            noted.push(code);
         });
         assert_eq!(got.err().map(|e| e.code()), attached, "{script}");
-        assert_eq!(noted, note, "{script}");
-        let got = start.detach();
-        assert_eq!(got.err().map(|e| e.code()), detached, "{script}");
+        assert_eq!(noted, Vec::from_iter(note), "{script}");
+        let (got, deleted) = detach(&mut start);
+        assert_eq!(got, detached, "{script}");
+        assert_eq!(deleted, deletes.then_some(Ok(())), "{script}");
         // 覚えは 1 回で消える。
-        assert!(start.detach().is_ok(), "{script}");
+        assert_eq!(detach(&mut start), (None, None), "{script}");
         assert_eq!(f.requests(), requests, "{script}");
         assert_eq!(
             f.marks(),
@@ -959,11 +1003,181 @@ fn net1_3074_start_attachment_is_detached_once_when_it_may_remain() {
     }
 }
 
+/// NET-1・REPAIR-5: 作成の「もうある」は接続へ進む。断られたか結果不明なら、接続せずにその code を返し、残ったかもしれない
+/// 資源の削除を 1 回頼む。plugin を起動していなければ、削除も頼まない。
+#[test]
+fn net1_repair5_3074_create_results_are_told_apart() {
+    use ErrorCode::{FailedPrecondition, Internal, NotFound, Timeout, Unavailable};
+    let f = Fixture::new("create");
+    let store = f.records();
+    // (台本, start の結果, 削除の結果, 接続先つきの要求)
+    for (script, code, deleted, requests) in [
+        (
+            "err:ALREADY_EXISTS ok ok ok",
+            None,
+            Some(Ok(())),
+            "create attach detach delete",
+        ),
+        (
+            "err:INTERNAL ok",
+            Some(Internal),
+            Some(Ok(())),
+            "create delete",
+        ),
+        (
+            "err:FAILED_PRECONDITION err:FAILED_PRECONDITION",
+            Some(FailedPrecondition),
+            Some(Ok(())),
+            "create delete",
+        ),
+        (
+            "err:NOT_FOUND err:NOT_FOUND",
+            Some(NotFound),
+            Some(Ok(())),
+            "create delete",
+        ),
+        ("close ok", Some(Unavailable), Some(Ok(())), "create delete"),
+        (
+            "garbage err:INTERNAL",
+            Some(Internal),
+            Some(Err(Internal)),
+            "create delete",
+        ),
+    ] {
+        let (mut app, got, notes) = start(f.client(script), &store, "app", ample());
+        assert_eq!((got, notes), (code, vec![]), "{script}");
+        assert_eq!(detach(&mut app), (None, deleted), "{script}");
+        assert_eq!(f.requests(), requests, "{script}");
+        assert_eq!(f.marks(), [], "{script}");
+    }
+    // 接続の 9 秒を残すと、作成を始める 3 秒が無い。
+    let until = Instant::now() + Duration::from_secs(11);
+    let (mut app, code, notes) = start(f.client(""), &store, "app", until);
+    assert_eq!((code, notes), (Some(Timeout), vec![]));
+    assert_eq!(detach(&mut app), (None, None));
+    assert_eq!(f.requests(), "");
+    assert_eq!(f.marks(), []);
+}
+
+/// NET-1・CORE-1: 接続の直前に別の supervisor の削除が通っても、作成からの 1 回のやり直しで接続できる。やり直しの作成が
+/// 失敗したら、最初の失敗を返す。
+#[test]
+fn net1_3074_attach_after_a_concurrent_delete_succeeds_with_one_retry() {
+    let f = Fixture::new("race");
+    let store = f.records();
+    for (script, code, requests) in [
+        (
+            "err:ALREADY_EXISTS err:NOT_FOUND ok ok",
+            None,
+            "create attach create attach",
+        ),
+        (
+            "ok err:FAILED_PRECONDITION err:NOT_FOUND err:ALREADY_EXISTS ok",
+            None,
+            "create attach detach create attach",
+        ),
+        (
+            "ok err:NOT_FOUND err:INTERNAL",
+            Some(ErrorCode::NotFound),
+            "create attach create",
+        ),
+    ] {
+        let (mut app, got, notes) = start(f.client(script), &store, "app", ample());
+        assert_eq!((got, notes), (code, vec![]), "{script}");
+        assert_eq!(f.requests(), requests, "{script}");
+        f.client("ok ok");
+        assert_eq!(detach(&mut app), (None, Some(Ok(()))), "{script}");
+        assert_eq!(f.marks(), [], "{script}");
+    }
+}
+
+/// NET-1・CORE-1・SEC-1: 2 つのコンテナの 1 つが終わっただけでは、plugin が削除を断り、もう 1 つの接続には触れない。
+/// 断られたのは失敗にしない。最後の 1 つの終了の削除が通る。それが失敗しても切り離しは成功のままで、残ったネットワークは
+/// 次の start が使い、その終了がまた消す。
+#[test]
+fn net1_core1_3074_network_is_deleted_by_the_last_container() {
+    let f = Fixture::new("last");
+    let store = f.records();
+    let (mut one, code, notes) = start(f.client("ok ok"), &store, "one", ample());
+    assert_eq!((code, notes), (None, vec![]));
+    assert_eq!(f.targets(), ["attach front/one", "create front"]);
+    let script = "err:ALREADY_EXISTS ok";
+    let (mut two, code, notes) = start(f.client(script), &store, "two", ample());
+    assert_eq!((code, notes), (None, vec![]));
+    assert_eq!(f.targets(), ["attach front/two", "create front"]);
+
+    f.client("ok err:FAILED_PRECONDITION");
+    assert_eq!(detach(&mut one), (None, Some(Ok(()))));
+    assert_eq!(f.targets(), ["delete front", "detach front/one"]);
+    assert_eq!(f.marks(), marks(&[("two", "front")]));
+
+    f.client("ok ok");
+    assert_eq!(detach(&mut two), (None, Some(Ok(()))));
+    assert_eq!(f.targets(), ["delete front", "detach front/two"]);
+    assert_eq!(f.marks(), []);
+
+    for (script, deleted) in [
+        ("ok ok ok err:INTERNAL", Err(ErrorCode::Internal)),
+        ("err:ALREADY_EXISTS ok ok ok", Ok(())),
+    ] {
+        let (mut next, code, notes) = start(f.client(script), &store, "next", ample());
+        assert_eq!((code, notes), (None, vec![]), "{script}");
+        assert_eq!(detach(&mut next), (None, Some(deleted)), "{script}");
+        assert_eq!(f.requests(), "create attach detach delete", "{script}");
+        assert_eq!(f.marks(), [], "{script}");
+    }
+}
+
 /// 印の一覧の期待値。
 fn marks(want: &[(&str, &str)]) -> Vec<(String, String)> {
     want.iter()
         .map(|(id, network)| ((*id).to_owned(), (*network).to_owned()))
         .collect()
+}
+
+/// 接続先（plugin が受ける名前は `front`）。
+fn front() -> BridgeNetwork {
+    BridgeNetwork {
+        name: net(),
+        subnet: fixed(),
+    }
+}
+
+/// 覚えている接続を外す。戻り値は、切り離しの失敗の code と、削除を頼んだときの結果。
+fn detach(start: &mut StartAttachment) -> (Option<ErrorCode>, Option<Result<(), ErrorCode>>) {
+    let mut deleted = None;
+    let got = start.detach(|_, result| deleted = Some(result));
+    (got.err().map(|e| e.code()), deleted)
+}
+
+/// 記録が無いと答えるまでに [`SlowStore::DELAY`] かかる状態ストア。照会のほかは使わない。
+struct SlowStore;
+
+impl SlowStore {
+    const DELAY: Duration = Duration::from_millis(1_200);
+
+    fn refuse<T>() -> Result<T, TraitError> {
+        Err(TraitError::new(ErrorCode::Unimplemented, "not used"))
+    }
+}
+
+impl StateStore for SlowStore {
+    fn create(&self, _: &CreateStateRequest) -> Result<StateRecord, TraitError> {
+        Self::refuse()
+    }
+    fn update(&self, _: &UpdateStateRequest) -> Result<StateRecord, TraitError> {
+        Self::refuse()
+    }
+    fn get(&self, _: &GetStateRequest) -> Result<StateRecord, TraitError> {
+        std::thread::sleep(Self::DELAY);
+        Err(TraitError::new(ErrorCode::NotFound, "no record"))
+    }
+    fn list(&self, _: &ListStateRequest) -> Result<StateList, TraitError> {
+        Self::refuse()
+    }
+    fn delete(&self, _: &DeleteStateRequest) -> Result<DeleteStateResponse, TraitError> {
+        Self::refuse()
+    }
 }
 
 /// `id` を `front` へ接続する。戻り値は、接続の覚え・結果の code・知らせ。
@@ -979,7 +1193,7 @@ fn start(
 ) {
     let (mut start, mut notes) = (StartAttachment::default(), Vec::new());
     let id = ContainerId::new(id).expect("id");
-    let got = start.attach(client, store, net(), &id, until, |whose, code| {
+    let got = start.attach(client, store, front(), &id, until, |whose, code| {
         notes.push((whose, code));
     });
     (start, got.err().map(|e| e.code()), notes)
@@ -1004,10 +1218,10 @@ fn net1_sec1_3074_next_start_reclaims_only_the_orphans() {
             .expect("record");
     }
     // 再起動のバックオフ中と同じ、記録が `Stopped` でも持ち主が生きている接続。
-    let (mut held, code, notes) = start(f.client("ok"), &store, "held", ample());
+    let (mut held, code, notes) = start(f.client("ok ok"), &store, "held", ample());
     assert_eq!((code, notes), (None, vec![]));
     // 外さずに終わった supervisor の印は、中身を残したままロックだけが外れる。
-    let (crashed, code, notes) = start(f.client("ok"), &store, "gone", ample());
+    let (crashed, code, notes) = start(f.client("ok ok"), &store, "gone", ample());
     assert_eq!((code, notes), (None, vec![]));
     drop(crashed);
     assert_eq!(f.marks(), marks(&[("gone", "front"), ("held", "front")]));
@@ -1021,13 +1235,14 @@ fn net1_sec1_3074_next_start_reclaims_only_the_orphans() {
         f.leave_mark(id, network);
     }
 
-    let (mut app, code, notes) = start(f.client("ok ok ok"), &store, "app", ample());
+    let (mut app, code, notes) = start(f.client("ok ok ok ok"), &store, "app", ample());
     assert_eq!((code, notes), (None, vec![]));
-    assert_eq!(f.requests(), "detach detach attach");
+    assert_eq!(f.requests(), "create detach detach attach");
     assert_eq!(
         f.targets(),
         [
             "attach front/app",
+            "create front",
             "detach front/exited",
             "detach front/gone"
         ]
@@ -1040,10 +1255,10 @@ fn net1_sec1_3074_next_start_reclaims_only_the_orphans() {
     ];
     assert_eq!(f.marks(), marks(&[&[("app", "front")], &kept[..]].concat()));
 
-    f.client("ok ok");
-    held.detach().expect("detach held");
-    app.detach().expect("detach app");
-    assert_eq!(f.targets(), ["detach front/app", "detach front/held"]);
+    f.client("ok ok ok ok");
+    assert_eq!(detach(&mut held), (None, Some(Ok(()))));
+    assert_eq!(detach(&mut app), (None, Some(Ok(()))));
+    assert_eq!(f.requests(), "detach delete detach delete");
     assert_eq!(f.marks(), marks(&[kept[0], kept[2], kept[3]]));
 }
 
@@ -1053,30 +1268,34 @@ fn net1_sec1_3074_next_start_reclaims_only_the_orphans() {
 fn net1_repair5_3074_failed_orphan_is_told_and_left_to_the_next_start() {
     let f = Fixture::new("orphanfail");
     let store = f.records();
-    drop(start(f.client("ok"), &store, "gone", ample()));
+    drop(start(f.client("ok ok"), &store, "gone", ample()));
     let gone = ("gone", "front");
-    // 回収の後に残す 9 秒しか無い期限と、外すのを断られる場合。
-    let tight = || Instant::now() + Duration::from_secs(9);
-    for (script, until, code) in [
-        ("ok ok", tight(), ErrorCode::Timeout),
-        ("err:INTERNAL ok ok", ample(), ErrorCode::Internal),
+    // 記録の照会で、回収の 4 秒のうち切り離しを始める 3 秒を使ってしまう場合と、外すのを断られる場合。
+    for (script, store, code) in [
+        (
+            "ok ok ok ok",
+            &SlowStore as &dyn StateStore,
+            ErrorCode::Timeout,
+        ),
+        ("ok err:INTERNAL ok ok ok", &store, ErrorCode::Internal),
     ] {
-        let (mut app, failed, notes) = start(f.client(script), &store, "app", until);
+        let (mut app, failed, notes) = start(f.client(script), store, "app", ample());
         assert_eq!(failed, None, "{script}");
         assert_eq!(notes, [(LeftBehind::Orphan, code)], "{script}");
         assert_eq!(f.marks(), marks(&[("app", "front"), gone]), "{script}");
-        app.detach().expect("detach app");
+        assert_eq!(detach(&mut app), (None, Some(Ok(()))), "{script}");
         assert_eq!(f.marks(), marks(&[gone]), "{script}");
     }
 
-    let (_app, code, notes) = start(f.client("err:NOT_FOUND ok"), &store, "app", ample());
+    let script = "ok err:NOT_FOUND ok";
+    let (_app, code, notes) = start(f.client(script), &store, "app", ample());
     assert_eq!((code, notes), (None, vec![]));
-    assert_eq!(f.targets(), ["attach front/app", "detach front/gone"]);
+    assert_eq!(f.requests(), "create detach attach");
     assert_eq!(f.marks(), marks(&[("app", "front")]));
 }
 
 /// NET-1・SEC-1: 同じ ID の前の接続が別のネットワークに残っていれば、先にそこから外す。外せなければ接続せず、印は元の
-/// ネットワークを指したまま残る。前の supervisor が生きている間は、何も頼まずに断る。
+/// ネットワークを指したまま残る。外せたら、元のネットワークの削除も頼み、消せなくても接続は進む。前の supervisor が生きている間は、何も頼まずに断る。
 #[test]
 fn net1_sec1_3074_previous_attachment_of_the_same_id_is_settled_first() {
     let f = Fixture::new("previous");
@@ -1090,16 +1309,27 @@ fn net1_sec1_3074_previous_attachment_of_the_same_id_is_settled_first() {
     assert_eq!(f.targets(), ["detach back/app"]);
     assert_eq!(f.marks(), marks(&[("app", "back")]));
 
-    let (mut first, code, notes) = start(f.client("ok ok"), &store, "app", ample());
-    assert_eq!((code, notes), (None, vec![]));
-    assert_eq!(f.targets(), ["attach front/app", "detach back/app"]);
+    let script = "ok err:INTERNAL ok ok";
+    let (mut first, code, notes) = start(f.client(script), &store, "app", ample());
+    assert_eq!(code, None);
+    assert_eq!(notes, [(LeftBehind::Network, ErrorCode::Internal)]);
+    assert_eq!(f.requests(), "detach delete create attach");
+    assert_eq!(
+        f.targets(),
+        [
+            "attach front/app",
+            "create front",
+            "delete back",
+            "detach back/app"
+        ]
+    );
     assert_eq!(f.marks(), marks(&[("app", "front")]));
 
     // 前の持ち主を待つ時間が過ぎている期限。
     let until = Instant::now() + Duration::from_secs(9);
     let mut second = StartAttachment::default();
     let e = second
-        .attach(f.client(""), &store, net(), &app(), until, |_, _| {
+        .attach(f.client(""), &store, front(), &app(), until, |_, _| {
             panic!("nothing is left behind")
         })
         .expect_err("the previous owner is alive");
@@ -1112,12 +1342,12 @@ fn net1_sec1_3074_previous_attachment_of_the_same_id_is_settled_first() {
     );
     assert_eq!(f.requests(), "");
 
-    f.client("ok");
-    first.detach().expect("detach");
+    f.client("ok ok");
+    assert_eq!(detach(&mut first), (None, Some(Ok(()))));
     assert_eq!(f.marks(), []);
     // 同じネットワークの前の印から始めても、動いている間は「回収を確かめた」と書かれていない。
     f.leave_mark("app", "front exited");
-    let (_second, code, notes) = start(f.client("ok"), &store, "app", ample());
+    let (_second, code, notes) = start(f.client("ok ok"), &store, "app", ample());
     assert_eq!((code, notes), (None, vec![]));
     assert_eq!(f.marks(), marks(&[("app", "front")]));
 }
@@ -1138,58 +1368,62 @@ fn net1_sec1_3074_unreadable_mark_is_kept_and_told() {
 
     // 同じ code の知らせは、印がいくつあっても 1 回だけ。
     f.leave_mark(bad2.0, bad2.1);
-    let (_app, code, notes) = start(f.client("ok"), &store, "app", ample());
+    let (_app, code, notes) = start(f.client("ok ok"), &store, "app", ample());
     assert_eq!(
         (code, notes),
         (None, vec![(LeftBehind::Orphan, ErrorCode::Internal)])
     );
-    assert_eq!(f.targets(), ["attach front/app"]);
+    assert_eq!(f.targets(), ["attach front/app", "create front"]);
     assert_eq!(f.marks(), marks(&[("app", "front"), bad, bad2]));
 }
 
-/// NET-1・SEC-1・REPAIR-4・REPAIR-5: 孤児を探すのは、置き場の名前 4096 個までと期限まで。ID として読めない名前も数える。
-/// 打ち切ったら 1 回だけ知らせて何も消さず、この start の接続は進む。自分の印だけなら、期限を過ぎていても知らせない。
+/// NET-1・SEC-1・REPAIR-4・REPAIR-5: 孤児を探すのは、置き場の名前 4096 個までと 4 秒まで。ID として読めない名前も数える。
+/// 打ち切ったら 1 回だけ知らせて何も消さず、この start の接続は進む。
 #[test]
 fn net1_repair5_3074_orphan_scan_stops_at_the_count_and_the_deadline() {
     let f = Fixture::new("orphanscan");
     let store = f.records();
-    let tight = || Instant::now() + Duration::from_secs(9);
     // 印の置き場は最初の接続が作る。
-    let (mut app, code, notes) = start(f.client("ok ok"), &store, "app", ample());
-    assert_eq!((code, notes), (None, vec![]));
-    app.detach().expect("detach app");
-    // (置いておく読めない名前の数, 探す期限が過ぎているか)。自分の印を足して 4096 個までは見終える。
+    drop(start(f.client("err:NOT_FOUND"), &store, "app", ample()));
+    // 置いておく読めない名前の数。自分の印を足して 4096 個までは見終える。
     let mut names = 0;
-    let mut told = Vec::new();
-    for (total, overdue) in [
-        (0, true),
-        (1, true),
-        (4095, false),
-        (4097, false),
-        (4097, true),
+    for (total, want) in [
+        (0, vec![]),
+        (4095, vec![]),
+        (
+            4097,
+            vec![(LeftBehind::Orphan, ErrorCode::ResourceExhausted)],
+        ),
     ] {
         for n in names..total {
             fs::write(f.marks_dir().join(format!("not an id {n}")), "front exited").expect("name");
         }
         names = total;
-        let until = if overdue { tight() } else { ample() };
-        let (mut app, code, notes) = start(f.client("ok ok"), &store, "app", until);
-        assert_eq!(code, None, "{total}");
-        assert_eq!(f.targets(), ["attach front/app"], "{total}");
-        app.detach().expect("detach app");
+        let (mut app, code, notes) = start(f.client("ok ok ok ok"), &store, "app", ample());
+        assert_eq!((code, notes), (None, want), "{total}");
+        assert_eq!(f.targets(), ["attach front/app", "create front"], "{total}");
+        assert_eq!(detach(&mut app), (None, Some(Ok(()))), "{total}");
         let left = fs::read_dir(f.marks_dir()).expect("marks").count();
         assert_eq!(left, total);
-        told.push((total, notes));
     }
-    let orphan = |code| vec![(LeftBehind::Orphan, code)];
-    let want = [
-        (0, vec![]),
-        (1, orphan(ErrorCode::Timeout)),
-        (4095, vec![]),
-        (4097, orphan(ErrorCode::ResourceExhausted)),
-        (4097, orphan(ErrorCode::Timeout)),
-    ];
-    assert_eq!(told, want);
+    for n in 0..names {
+        fs::remove_file(f.marks_dir().join(format!("not an id {n}"))).expect("name");
+    }
+
+    // 1 つ目の壊れた印の知らせの間に期限を過ぎると、2 つ目は見ない。
+    let bad = [("bad", "front exi"), ("bad2", "front exi")];
+    bad.iter().for_each(|(id, text)| f.leave_mark(id, text));
+    let (mut app, mut notes) = (StartAttachment::default(), vec![]);
+    let client = f.client("ok ok");
+    let got = app.attach(client, &store, front(), &self::app(), ample(), |_, code| {
+        if code == ErrorCode::Internal {
+            std::thread::sleep(Duration::from_millis(4_100));
+        }
+        notes.push(code);
+    });
+    assert_eq!(got.err().map(|e| e.code()), None);
+    assert_eq!(notes, [ErrorCode::Internal, ErrorCode::Timeout]);
+    assert_eq!(f.marks(), marks(&[("app", "front"), bad[0], bad[1]]));
 }
 
 /// SEC-1・PLUG-12: 印の置き場が symlink・他者に開いた権限なら、何も頼まずに断る。
@@ -1261,7 +1495,7 @@ fn sec1_3074_plugin_is_not_launched_when_capabilities_cannot_be_reduced() {
         ErrorCode::FailedPrecondition
     );
     assert_eq!(
-        client.create_network(&net(), fixed()),
+        client.create_network(&net(), fixed(), ample()),
         Err(NetPluginRpcError::LaunchFailed)
     );
     assert_eq!(f.requests(), "");
@@ -1301,7 +1535,9 @@ fn sec1_3074_plugin_gets_only_the_listed_capabilities() {
 
     // 縮めなければ、ほかの子と同じ広い権限が渡る。
     let client = f.client("ok ok ok");
-    client.create_network(&net(), fixed()).expect("create");
+    client
+        .create_network(&net(), fixed(), ample())
+        .expect("create");
     assert_eq!(capabilities(&status()), own_child);
 
     let client = client.restrict_for_test(true);

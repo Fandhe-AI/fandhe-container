@@ -247,6 +247,10 @@ mod linux {
         if let Err(x) = run("mount", &["--make-rprivate", "/"]) {
             fail(&x);
         }
+        // 公開先はホスト自身のアドレスでなければ断られる（NET-1）。
+        if let Err(x) = run("ip", &["addr", "add", "192.0.2.10/32", "dev", "lo"]) {
+            fail(&x);
+        }
         if let Err(x) = scenario(&route, &nft, &base, &watch, timeout()) {
             fail(&x);
         }

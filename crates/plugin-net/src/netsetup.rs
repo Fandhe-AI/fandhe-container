@@ -2091,12 +2091,12 @@ mod linux {
             container: &Self::Container,
             publish: &PortPublish,
         ) -> Result<(), PublishFailure> {
-            let nft = NetlinkNetfilterSocket::open_with_recorder(Arc::clone(&self.recorder))
-                .map_err(|e| PublishFailure {
-                    error: net_error_to_trait(&e),
-                    rules_unknown: false,
-                })?;
+            let (route, nft) = self.open_sockets().map_err(|error| PublishFailure {
+                error,
+                rules_unknown: false,
+            })?;
             let published = publish_container_ports(
+                &route,
                 &nft,
                 &network.created,
                 container,

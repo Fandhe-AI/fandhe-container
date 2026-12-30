@@ -87,6 +87,7 @@ pub mod attach_claim;
 #[cfg(any(test, all(feature = "attach-fault-test-support", target_os = "linux")))]
 mod attach_fault;
 pub mod delete;
+mod host_addr;
 pub mod ipam;
 pub mod listener_dump;
 mod masquerade;
@@ -117,6 +118,7 @@ pub use delete::reclaim_failed_create;
 pub use delete::{
     ContainerDetachError, DeleteResource, DeleteStep, NetworkDeleteError, NetworkDeleteReport,
 };
+pub(crate) use host_addr::HostIpv4Addrs;
 pub(crate) use ipam::NetnsDirRecord;
 pub use ipam::StaticIpam;
 #[cfg(target_os = "linux")]
@@ -150,6 +152,8 @@ use crate::nftables_rules::RuleCreate;
 
 /// bridge 名のプレフィックス。
 const BRIDGE_PREFIX: &str = "fcbr";
+/// 所有トークン（`IFLA_IFALIAS` に刻む値）の接頭辞。bridge と host 側 veth で共通。
+const OWNER_TOKEN_PREFIX: &str = "fandhe-net:";
 /// nft テーブル名のプレフィックス。
 const TABLE_PREFIX: &str = "fandhe_net_";
 /// ネットワーク名の最大長（バイト）。CLI の `--network` 1 値の argv 上限が参照する（NET-12）。
@@ -753,7 +757,7 @@ pub(crate) fn ownership_token(network: &NetworkName) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     format!(
-        "fandhe-net:{}:{}:{nanos:x}:{}",
+        "{OWNER_TOKEN_PREFIX}{}:{}:{nanos:x}:{}",
         network.as_str(),
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
@@ -765,7 +769,7 @@ pub(crate) fn ownership_token(network: &NetworkName) -> String {
 /// 食い違っていない（別ネットワークのトークンを組み合わせていない）ことの確認に使う。
 pub(crate) fn token_names_network(token: &str, network: &NetworkName) -> bool {
     token
-        .strip_prefix("fandhe-net:")
+        .strip_prefix(OWNER_TOKEN_PREFIX)
         .and_then(|rest| rest.strip_prefix(network.as_str()))
         .is_some_and(|rest| rest.starts_with(':'))
 }
@@ -1712,6 +1716,9 @@ pub(crate) trait AttachOps {
     ) -> Result<(), NetError>;
     /// 接続成功時に netns 内の route ソケットを閉じる（fd を常駐させない。CORE-9）。
     fn release_netns_socket(&self, ns: &mut Self::Netns);
+    /// ホストに付いた IPv4 アドレスを返す（読み取り専用。NET-1）。`published_listeners` の前に呼び、
+    /// ホストのものでない公開先を断る。`ports` が空の接続では呼ばない。
+    fn host_ipv4_addrs(&self) -> Result<HostIpv4Addrs, NetError>;
     /// カーネル上の全 `fandhe_net_*` テーブルの DNAT を dump して、公開済みの受け口を返す
     /// （読み取り専用。NET-3）。`ports.reserve` の前に呼び、他の状態ルートが公開済みの受け口との
     /// 衝突を検出する。`ports` が空の接続では呼ばない。
@@ -2043,10 +2050,13 @@ fn attach_with_source<O: AttachOps>(
     // 接続を失敗させる（nft は重複ルールを拒否せず、後から入れた公開が機能しないため）。予約表は
     // 状態ルートごとのため、先にカーネルの `fandhe_net_*` の DNAT を dump して他の状態ルートが公開済みの
     // 受け口との衝突も検出する（NET-3。照会から投入までの窓は `listener_dump` の未実装範囲）。
+    // 公開先がホスト自身のアドレスであることも、同じく投入の前に確かめる（NET-1。`host_addr`）。
     let reserved = if spec.ports.is_empty() {
         Ok(())
     } else {
-        ops.published_listeners()
+        ops.host_ipv4_addrs()
+            .and_then(|host| host.ensure_publishable(&spec.ports))
+            .and_then(|()| ops.published_listeners())
             .and_then(|published| {
                 listener_dump::ensure_no_listener_conflict(&published, &spec.ports)
             })
@@ -2265,7 +2275,8 @@ impl std::error::Error for PublishPortsError {}
 /// 操作（Linux では `send_dnat_batch`）。
 ///
 /// 手順: 件数と重複の検証 → コンテナのアドレスがネットワークのサブネット内の IPv4 であることの
-/// 再確認（取り違えの多層防御）→ カーネルの `fandhe_net_*` の DNAT の dump と照合（`dump`。他の状態ルートが
+/// 再確認（取り違えの多層防御）→ 公開先がホスト自身のアドレスかの確認（`dump` の 1 つ目。違えば
+/// `FailedPrecondition`。NET-1。`host_addr`）→ カーネルの `fandhe_net_*` の DNAT の dump と照合（`dump` の 2 つ目。他の状態ルートが
 /// 公開済みの受け口との衝突は `AlreadyExists`、dump の失敗・上限超過・期限切れもここで失敗にする。
 /// NET-3）→ 受け口の予約（衝突は `AlreadyExists`。この時点では何も変えない）→
 /// DNAT の 1 バッチ投入。dump の失敗では予約に触れず、投入もしない（`rules_unknown = false`）。確定的な失敗（`Aborted` / `NotSent`）では今回の予約だけを戻し、結果不明では
@@ -2277,7 +2288,7 @@ pub(crate) fn publish_ports_with(
         Ipv4Addr,
         &[PortPublish],
     ) -> Result<Vec<RuleHandlePair>, NftApplyFailure>,
-    dump: impl FnOnce() -> Result<PublishedListeners, NetError>,
+    dump: impl FnOnce() -> Result<(HostIpv4Addrs, PublishedListeners), NetError>,
     network: &CreatedNetwork,
     endpoint: &EndpointId,
     container_addr: IpPrefix,
@@ -2318,7 +2329,8 @@ pub(crate) fn publish_ports_with(
             "container address is outside the network subnet",
         )));
     }
-    let published = dump().map_err(known)?;
+    let (host, published) = dump().map_err(known)?;
+    host.ensure_publishable(ports).map_err(known)?;
     listener_dump::ensure_no_listener_conflict(&published, ports).map_err(known)?;
     registry
         .reserve(&network.name, endpoint, ports)
@@ -2384,8 +2396,11 @@ fn publish_failed(
 /// ハンドルを検証して保持する（応答が欠けた・壊れた場合は結果不明として予約を保持する。NET-3）。
 /// 個別の解除は [`unpublish_container_port`]。
 ///
-/// 予約の前に、カーネルの全 `fandhe_net_*` テーブルの DNAT を dump して受け口の衝突を検出する
-/// （他の状態ルートが公開済みの受け口との衝突は `AlreadyExists`。NET-3。`listener_dump`）。dump と
+/// `route` は `nft` と同じ netns（ホスト）で開いたソケット。予約の前に、公開先がその netns に付いた IPv4
+/// アドレスかを確かめ、違えば `FailedPrecondition` で断る（NET-1・SEC-1。`host_addr`）。
+///
+/// 続けて、カーネルの全 `fandhe_net_*` テーブルの DNAT を dump して受け口の衝突を検出する
+/// （他の状態ルートが公開済みの受け口との衝突は `AlreadyExists`。NET-3。`listener_dump`）。照会と
 /// DNAT の投入は `timeout` の 1 つの期限を共有する。
 ///
 /// # 未実装範囲（REPAIR-3）
@@ -2395,6 +2410,7 @@ fn publish_failed(
 /// 残る（共有ロックと事後確認は未実装。`listener_dump` の未実装範囲）。
 #[cfg(target_os = "linux")]
 pub fn publish_container_ports<N>(
+    route: &NetlinkRouteSocket,
     nft: &NetlinkNetfilterSocket,
     network: &CreatedNetwork,
     container: &AttachedContainer<N>,
@@ -2405,7 +2421,13 @@ pub fn publish_container_ports<N>(
     let deadline = crate::sys::Deadline::after(timeout);
     publish_ports_with(
         |table, addr, ports| send_dnat_batch(nft, deadline.remaining(), table, addr, ports),
-        || listener_dump::scan_published_listeners(nft, &deadline),
+        || {
+            let host = host_addr::scan_host_ipv4_addrs(route, &deadline)?;
+            Ok((
+                host,
+                listener_dump::scan_published_listeners(nft, &deadline)?,
+            ))
+        },
         network,
         &container.endpoint,
         container.address,
@@ -2600,6 +2622,11 @@ impl AttachOps for LinuxAttachOps<'_> {
 
     fn release_netns_socket(&self, ns: &mut ContainerNetns) {
         ns.release_route_socket();
+    }
+
+    fn host_ipv4_addrs(&self) -> Result<HostIpv4Addrs, NetError> {
+        let deadline = crate::sys::Deadline::after(self.timeout);
+        host_addr::scan_host_ipv4_addrs(self.route, &deadline)
     }
 
     fn published_listeners(&self) -> Result<PublishedListeners, NetError> {
@@ -4142,6 +4169,8 @@ mod attach_tests {
         fail_ns: Option<&'static str>,
         /// ポート公開の失敗（原因・バッチ結果）。
         fail_publish: Option<(NetErrorCode, NftBatchOutcome)>,
+        /// ホストのアドレスの照会の応答（None は `port()` の公開先 192.0.2.10 を持つホスト。NET-1）。
+        host_addrs: Option<Result<HostIpv4Addrs, NetErrorCode>>,
         /// カーネルの dump が返す公開済みの受け口（NET-3）。
         kernel_listeners: PublishedListeners,
         /// dump の失敗（原因）。
@@ -4314,6 +4343,13 @@ mod attach_tests {
         }
         fn release_netns_socket(&self, (): &mut ()) {
             self.rec("release_socket");
+        }
+        fn host_ipv4_addrs(&self) -> Result<HostIpv4Addrs, NetError> {
+            self.rec("scan_host_addrs");
+            match &self.host_addrs {
+                Some(r) => r.clone().map_err(err),
+                None => Ok(HostIpv4Addrs::documentation_host()),
+            }
         }
         fn published_listeners(&self) -> Result<PublishedListeners, NetError> {
             self.rec("scan_listeners");
@@ -5097,6 +5133,13 @@ mod attach_tests {
         .unwrap()
     }
 
+    /// attach 後の公開へ渡す照会の応答。ホストは `port()` の公開先を持つ。
+    fn kernel(
+        published: PublishedListeners,
+    ) -> Result<(HostIpv4Addrs, PublishedListeners), NetError> {
+        Ok((HostIpv4Addrs::documentation_host(), published))
+    }
+
     fn spec_with_ports(id: &str, ports: Vec<PortPublish>) -> ContainerAttachSpec {
         spec(id).with_port_publishes(ports).unwrap()
     }
@@ -5454,7 +5497,7 @@ mod attach_tests {
                 calls.borrow_mut().push("publish".to_owned());
                 Ok(test_handles(1))
             },
-            || Ok(PublishedListeners::from_ports_for_test(&[port(8080)])),
+            || kernel(PublishedListeners::from_ports_for_test(&[port(8080)])),
             &created(),
             &eid("c1"),
             ip(2),
@@ -5491,7 +5534,7 @@ mod attach_tests {
                 calls.borrow_mut().push("publish".to_owned());
                 Ok(test_handles(1))
             },
-            || Ok(PublishedListeners::from_ports_for_test(&[port(8080)])),
+            || kernel(PublishedListeners::from_ports_for_test(&[port(8080)])),
             &created(),
             &eid("c1"),
             ip(2),
@@ -5501,6 +5544,61 @@ mod attach_tests {
         .unwrap();
         assert_eq!(calls.borrow().len(), 1);
         assert_eq!(reg.len(), 1);
+    }
+
+    /// NET-1・SEC-1・#5838: 公開先がホストのアドレスでない接続と、照会に失敗した接続は、受け口の dump も投入も
+    /// せずに断り、veth・netns・アドレスを戻す。公開の無い接続では照会しない。
+    #[test]
+    fn net1_attach_rejects_publish_address_not_on_host() {
+        for (host, code) in [
+            (
+                Ok(HostIpv4Addrs::default()),
+                NetErrorCode::FailedPrecondition,
+            ),
+            (Err(NetErrorCode::Timeout), NetErrorCode::Timeout),
+        ] {
+            let fake = Fake {
+                host_addrs: Some(host),
+                ..Default::default()
+            };
+            let (mut pool, mut reg) = (ipam(), PortRegistry::new());
+            let sp = spec_with_ports("c1", vec![port(8080)]);
+            let e = attach_container_with(&fake, &sp, &mut pool, &mut reg).unwrap_err();
+            assert_eq!((e.step, e.code()), (AttachStep::PublishPorts, code));
+            assert!(e.rollback.leftover.is_empty());
+            assert_eq!(e.rollback.removed.len(), 2, "veth and netns are removed");
+            assert_eq!((pool.allocated_count(), reg.len()), (0, 0));
+            let calls = fake.calls();
+            assert!(calls.iter().any(|c| c == "scan_host_addrs"));
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c == "scan_listeners" || c.starts_with("publish"))
+            );
+
+            attach_container_with(&fake, &spec("c2"), &mut pool, &mut reg).unwrap();
+            let scans = fake.calls();
+            assert_eq!(scans.iter().filter(|c| *c == "scan_host_addrs").count(), 1);
+        }
+    }
+
+    /// NET-1・SEC-1・#5838: attach 後の公開も、公開先がホストのアドレスでなければ投入せず、予約にも触れない。
+    #[test]
+    fn net1_publish_rejects_address_not_on_host_before_reserving() {
+        let mut reg = PortRegistry::new();
+        let e = super::publish_ports_with(
+            |_, _, _| panic!("must not publish"),
+            || Ok((HostIpv4Addrs::default(), PublishedListeners::default())),
+            &created(),
+            &eid("c1"),
+            ip(2),
+            &[port(8080)],
+            &mut reg,
+        )
+        .unwrap_err();
+        assert_eq!(e.error.code(), NetErrorCode::FailedPrecondition);
+        assert!(!e.rules_unknown);
+        assert_eq!(reg.len(), 0);
     }
 
     /// NET-1・TASK-139.3: 公開指定の件数上限と受け口の重複は `InvalidArgument`。
@@ -5541,7 +5639,7 @@ mod attach_tests {
                     None => Ok(test_handles(ports.len())),
                 }
             },
-            || Ok(PublishedListeners::default()),
+            || kernel(PublishedListeners::default()),
             &created(),
             &eid("c1"),
             addr,
@@ -5574,7 +5672,7 @@ mod attach_tests {
         let mut reg = PortRegistry::new();
         let e = super::publish_ports_with(
             |_, _, _| Ok(test_handles(1)),
-            || Ok(PublishedListeners::default()),
+            || kernel(PublishedListeners::default()),
             &created(),
             &eid("c1"),
             ip(2),

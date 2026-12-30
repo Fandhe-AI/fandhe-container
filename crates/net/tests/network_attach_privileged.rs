@@ -13,7 +13,7 @@
 //!   名を事前に作って `AlreadyExists` で失敗させ、pin が消え事前作成の veth が残ること（他者のリソースを消さない）
 //!   も確認する
 //! - ポート公開付き（c3）: DNAT が 2 件入り、`unpublish_container_port`（NET-3）で 2 件が消えて予約が空になり、
-//!   同じ受け口を再び公開できる。`detach_container`（NET-1・NET-3）は c11 だけを外し、c12 の公開・veth・IPAM・予約が残る
+//!   同じ受け口を再び公開できる。ホストに付いていないアドレスと fandhe のサブネット内の公開は断る（#5838）。`detach_container`（NET-1・NET-3）は c11 だけを外し、c12 の公開・veth・IPAM・予約が残る
 //! - `reclaim_failed_attach`: c4 を請求書の記録の復号から回収でき（2 回目も成功）、別名のない他者の veth は消えない。
 //!   プロセスをまたぐ回収（NET-1・REPAIR-3）: 子（`--attach-child`）が c8 を接続して SIGKILL で終わり、
 //!   別プロセス（`--reclaim-child`）が回収する（S1）。作り直された新しい pin は古い請求書では外れない（S2）
@@ -65,8 +65,9 @@ mod linux {
     use fandhe_container_net::error::{NetError, NetErrorCode};
     use fandhe_container_net::netlink::AttrIter;
     use fandhe_container_net::netlink_route::{
-        IFF_UP, IFINFOMSG_LEN, IFLA_IFNAME, IFLA_MASTER, IfName, IpPrefix, LinkCreate, LinkDelete,
-        LinkRef, NetlinkRouteSocket, NlMsgBuilder, RTM_GETLINK, RTM_NEWLINK, decode_created_veth,
+        AddrScope, AddressSpec, IFF_UP, IFINFOMSG_LEN, IFLA_IFNAME, IFLA_MASTER, IfName, IpPrefix,
+        LinkCreate, LinkDelete, LinkRef, NetlinkRouteSocket, NlMsgBuilder, RTM_GETLINK,
+        RTM_NEWLINK, decode_created_veth,
     };
     #[cfg(feature = "attach-fault-test-support")]
     use fandhe_container_net::network::{
@@ -988,6 +989,12 @@ mod linux {
         // create / delete が触れないことを後で照合する（NET-1・NET-11・#3348）。
         let foreign = foreign_table_setup(&nft, t)?;
 
+        // 公開先（192.0.2.10）をこの netns 自身のアドレスにする。`lo` の /24 はサブネット全体が local 扱いに
+        // なるので、隣のアドレスを断ることも確かめられる（NET-1）。
+        let lo = route.link_index(&IfName::new("lo")?, t)?;
+        let outer = IpPrefix::new("192.0.2.10".parse().map_err(|_| fail("addr"))?, 24)?;
+        route.add_address(&AddressSpec::new(lo, outer, AddrScope::Universe), t)?;
+
         let net = create_network(
             &route,
             &nft,
@@ -1254,14 +1261,38 @@ mod linux {
             )));
         }
         // 同じ受け口を再び公開できる（予約が戻っている証拠）。
-        let again = publish_container_ports(&nft, &net, &attached3, &[publish], &mut ports, t)
-            .map_err(|e| fail(format!("re-publish failed: {e}")))?;
+        let again =
+            publish_container_ports(&route, &nft, &net, &attached3, &[publish], &mut ports, t)
+                .map_err(|e| fail(format!("re-publish failed: {e}")))?;
         let again_rules = count_dnat()?;
         if again.len() != 1 || again_rules != 2 {
             return Err(fail(format!(
                 "re-publish expected 1 port and 2 DNAT rules, found {} and {again_rules}",
                 again.len()
             )));
+        }
+
+        // --- 公開先の検査（NET-1・SEC-1・#5838）: ホストに付いていないアドレスと fandhe のサブネット内は投入しない ---
+        for (addr, what) in [
+            ("192.0.2.11", "neighbour"),
+            ("192.0.2.255", "subnet broadcast"),
+            ("10.213.0.1", "gateway"),
+            ("10.213.0.77", "container subnet"),
+        ] {
+            let host = addr.parse().map_err(|_| fail("addr"))?;
+            let p = PortPublish::new(PortProtocol::Tcp, host, 8099, 80)?;
+            match publish_container_ports(&route, &nft, &net, &attached3, &[p], &mut ports, t) {
+                Err(e) if e.error.code() == NetErrorCode::FailedPrecondition => {}
+                Err(e) => return Err(fail(format!("publish on the {what} address: {e}"))),
+                Ok(_) => return Err(fail(format!("published on the {what} address"))),
+            }
+            let rules = count_dnat()?;
+            if rules != 2 || ports.len() != 1 {
+                return Err(fail(format!(
+                    "refused publish on the {what} address left {rules} rules and {} reservations",
+                    ports.len()
+                )));
+            }
         }
 
         // --- コンテナ単体の切り離し（NET-1・NET-3・#3062）: c11 だけを外し、c12 の公開・veth・アドレスは残る ---

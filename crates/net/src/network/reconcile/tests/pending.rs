@@ -11,25 +11,31 @@ const VETH: u32 = 10;
 const BRIDGE: u32 = 7;
 
 /// 消せる資源を持つカーネルの代役。`log` は状態を変えた操作の順序。
-struct Kernel {
-    base: Fake,
+pub(super) struct Kernel {
+    pub(super) base: Fake,
     /// host veth の別名と master。
-    veth: RefCell<Option<(Option<String>, Option<u32>)>>,
+    pub(super) veth: RefCell<Option<(Option<String>, Option<u32>)>>,
     /// pin の所有トークン。
-    pin: RefCell<Option<String>>,
+    pub(super) pin: RefCell<Option<String>>,
     /// 失敗させる操作（`veth` / `pin`）と、その分類。
-    fails: Cell<Option<(&'static str, NetErrorCode)>>,
-    log: RefCell<Vec<String>>,
+    pub(super) fails: Cell<Option<(&'static str, NetErrorCode)>>,
+    /// 状態を変える操作をこの回数だけ済ませたら、全体の期限を過ぎたことにする。
+    pub(super) expires_after: Cell<usize>,
+    /// 置き場を開いた回数。
+    pub(super) opened: Cell<usize>,
+    pub(super) log: RefCell<Vec<String>>,
 }
 
 impl Kernel {
     /// 接続のどこで落ちたかを、残った veth の master（`None` は veth なし）と pin の有無で表す。
-    fn crashed(veth: Option<Option<u32>>, pin: bool) -> Self {
+    pub(super) fn crashed(veth: Option<Option<u32>>, pin: bool) -> Self {
         Self {
             base: Fake::owned(),
             veth: RefCell::new(veth.map(|master| (Some(member_token("c1")), master))),
             pin: RefCell::new(pin.then(|| member_token("c1"))),
             fails: Cell::new(None),
+            expires_after: Cell::new(usize::MAX),
+            opened: Cell::new(0),
             log: RefCell::new(Vec::new()),
         }
     }
@@ -78,15 +84,22 @@ impl ReconcileOps for Kernel {
 }
 
 impl PendingAttachOps for Kernel {
-    fn prove_pin(&self, dir: &NetnsDirRecord, _: &EndpointId, token: &str) -> Result<(), NetError> {
+    type PinDir = ();
+    fn open_pin_dir(&self, dir: &NetnsDirRecord) -> Result<(), NetError> {
         assert_eq!(dir.path(), std::path::Path::new(NETNS_DIR));
-        let owned = self.pin.borrow().as_deref().is_none_or(|t| t == token);
-        if dir.dir_id() == self.base.pin_dir_actual.get() && owned {
+        self.opened.set(self.opened.get() + 1);
+        if dir.dir_id() == self.base.pin_dir_actual.get() {
             return Ok(());
         }
         Err(err(NetErrorCode::FailedPrecondition))
     }
-    fn unpin(&self, dir: &NetnsDirRecord, id: &EndpointId, token: &str) -> Result<(), NetError> {
+    fn prove_pin(&self, _: &(), _: &EndpointId, token: &str) -> Result<(), NetError> {
+        if self.pin.borrow().as_deref().is_none_or(|t| t == token) {
+            return Ok(());
+        }
+        Err(err(NetErrorCode::FailedPrecondition))
+    }
+    fn unpin(&self, dir: &(), id: &EndpointId, token: &str) -> Result<(), NetError> {
         self.prove_pin(dir, id, token)?;
         self.change("pin")?;
         *self.pin.borrow_mut() = None;
@@ -97,6 +110,9 @@ impl PendingAttachOps for Kernel {
         self.change("veth")?;
         *self.veth.borrow_mut() = None;
         Ok(())
+    }
+    fn deadline_exceeded(&self) -> bool {
+        self.log.borrow().len() >= self.expires_after.get()
     }
 }
 

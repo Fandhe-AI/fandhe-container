@@ -1453,7 +1453,7 @@ impl RecordStoreOpRecorder for CoreRecordStoreRecorder {
 /// ライフサイクル記録器へ通す net の操作種別（`NetOpKind::as_str` と同じ名前）。
 ///
 /// `LinuxNetsetup` が route・nft のソケットから出す 8 種だけを明示して通し、それ以外は記録しない。
-/// `NetOpKind` は 32 種あり、全種を通すと配線が増えたとき（DNS ヘルパー・pasta・ネットワークストア等）に
+/// `NetOpKind` は 33 種あり、全種を通すと配線が増えたとき（DNS ヘルパー・pasta・ネットワークストア等）に
 /// ライフサイクル記録器の名前数が `MAX_TRACKED_OPS` を超えうるため。種別の配線を足すときは本写像と
 /// 名前数の試験（`repair4_4380_*`）を一緒に直す（REPAIR-4・NET-1・#4380）。
 #[cfg(target_os = "linux")]

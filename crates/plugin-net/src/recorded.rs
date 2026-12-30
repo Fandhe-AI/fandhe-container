@@ -12,12 +12,13 @@
 //!   超えうる。途中で止められても意図記録が残り、次の作成・削除の先頭の照合が所有トークンで完了か巻き戻しを行う（接続は確定記録が
 //!   あるときだけ照合し、無ければ照合せずに断る）。起動側は期限切れを「結果不明」として扱う
 //! - 回収できない場合: 所有を証明できない資源（bridge に別名を付ける前に止められたものを含む）、別の boot・network namespace の
-//!   意図記録、作成の失敗で残った請求書、つないだままホストが再起動したコンテナの記録（#5834）。どれも触れずに `FAILED_PRECONDITION` で止まる（手動回収。
+//!   意図記録・請求書、作成の失敗で残った請求書。どれも触れずに `FAILED_PRECONDITION` で止まる（手動回収。
 //!   `docs/setup/network-reclaim-recovery.md`）
 //! - 接続のやり直し: 記録が残る間は `ALREADY_EXISTS`。切り離してからやり直す。意図記録だけが残るとき（接続の途中で落ちた）の
 //!   切り離しは、自分のものと証明できた veth・netns だけを消す。できなければ何も消さずに `FAILED_PRECONDITION`（手動回収）
 //! - 1 つのコンテナがつなげるネットワークは 1 つ。netns の pin をコンテナの ID で置くため、2 つ目への接続は `ALREADY_EXISTS`
-//! - 切り離し: 記録だけで行うため、接続したのと別のプロセスでもできる。別の boot の記録は `FAILED_PRECONDITION`
+//! - 切り離し: 記録だけで行うため、接続したのと別のプロセスでもできる。ホストの再起動の前に接続が済んでいたコンテナは、
+//!   資源がもう無いと確かめられたときだけ記録を片付ける（#5834）
 //! - 接続の失敗で残った請求書: 切り離しが、残りの全部を自分のものと証明できたときだけ片付ける。残る間は、接続とネットワークの
 //!   削除を断る（応答の表は `docs/design/network-wiring.md` の D11「請求書の回収」）
 //! - 未実装（REPAIR-3）: `NetworkPlugin` の create_netns・attach・publish_port・detach は `UNIMPLEMENTED`。RPC の接続・切り離しは
@@ -42,8 +43,9 @@ use fandhe_container_net::instrument::{NetOpOutcome, NetOpRecorder, NetOpSample}
 use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
 use fandhe_container_net::netns::ContainerNetns;
 use fandhe_container_net::network::recorded::{
-    RecordedError, attach_container_recorded, create_network_recorded, delete_network_recorded,
-    detach_member_recorded, reclaim_attach_recorded, require_no_attach_claim,
+    RecordedError, attach_container_recorded, check_detach_after_reboot, create_network_recorded,
+    delete_network_recorded, detach_member_recorded, detach_member_recorded_after_reboot,
+    reclaim_attach_recorded, require_no_attach_claim,
 };
 use fandhe_container_net::network::{
     ContainerAttachSpec, DeleteStep, NetworkCreateSpec, NetworkDeleteError, PortRegistry,
@@ -248,6 +250,8 @@ impl RpcNetwork for RecordedNetwork {
     }
 
     /// 接続の失敗の請求書が残っていれば先に回収し、続けて確定記録か意図記録を片付ける。期限は両方で 1 つ（REPAIR-5）。
+    ///
+    /// ホストの再起動の前の記録は、回収より前に分けて再起動後の道へ回す。回せない記録は通常の道が世代の照合で断る（SEC-1）。
     fn detach_member(&self, req: &DetachRequest) -> Result<DetachResponse, TraitError> {
         let endpoint = to_endpoint(req.container())?;
         let member = MemberId::new(req.container().as_str()).map_err(store_error)?;
@@ -262,6 +266,23 @@ impl RpcNetwork for RecordedNetwork {
                 true => sockets.map_err(|e| claim_kept(e.message(), e.code().as_str()))?,
                 false => sockets?,
             };
+            if check_detach_after_reboot(&nft, guard, &member, &endpoint, &dir).is_ok() {
+                let ports = &mut PortRegistry::new();
+                let outcome = detach_member_recorded_after_reboot(
+                    &route,
+                    &nft,
+                    guard,
+                    &member,
+                    &dir,
+                    ports,
+                    remaining(),
+                )
+                .map(|_| DetachResponse::new())
+                .map_err(|e| {
+                    recorded_error(e, |e| missing_resource(guard, net_error_to_trait(&e.error)))
+                });
+                return done_after_sync(outcome, || guard.sync_reclaim_attach());
+            }
             if claimed {
                 reclaim_claim(|| {
                     reclaim_attach_recorded(&route, &nft, guard, &endpoint, &dir, remaining())
@@ -373,8 +394,8 @@ fn ensure_dir(dir: &Path) -> Result<(), TraitError> {
     }
 }
 
-/// 作成済みの記録があるのにカーネルの bridge・テーブルが無い接続の失敗を `FailedPrecondition` にする。`NotFound` のままだと、
-/// 呼び出し側がネットワークを未作成と読む（作り直しは `AlreadyExists` になる）。
+/// 作成済みの記録があるのに資源（接続では bridge・テーブル、再起動後の切り離しでは netns の置き場）が無い失敗を
+/// `FailedPrecondition` にする。`NotFound` のままだと、呼び出し側がネットワークを未作成・切り離し済みと読む。
 fn missing_resource(guard: &NetworkLockGuard<'_>, error: TraitError) -> TraitError {
     if error.code() != ErrorCode::NotFound {
         return error;

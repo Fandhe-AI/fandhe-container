@@ -250,7 +250,7 @@ supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detac
 3. ネットワークの排他ロックを持ち、`reclaim_records()` で読んだ請求書を `reclaim_failed_attach` に渡す。`netns_dir` は接続時と同じ設定。成功したら `remove_reclaim_attach_if` で請求書を消す
 4. `detach_member_recorded` で確定記録とアドレス・公開を片付ける。`realized` の boot ID が今と違う（ホストの再起動をまたいだ）ときは断られるので、代わりに `detach_member_recorded_after_reboot` を使う
 
-手動で行うときは、3 の代わりに上の「v3 の請求書」の手動回収の 1〜5 を行い、4 は plugin の `Detach` を呼ぶ（再起動をまたいだときの入口は、まだ plugin から呼べない。#5834）。`members/<id>` は手で消さない（アドレスと公開の記録が失われる）。
+手動で行うときは、3 の代わりに上の「v3 の請求書」の手動回収の 1〜5 を行い、4 は plugin の `Detach` を呼ぶ（請求書が無くなれば、再起動をまたいだ確定記録もこの `Detach` が片付ける）。`members/<id>` は手で消さない（アドレスと公開の記録が失われる）。
 
 ## 記録の検証で拒否された detach の見分け方と、記録からの回収（#3347）
 
@@ -280,7 +280,9 @@ supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detac
 2. 通常の入口の戻り値が `recorded nft handles belong to another boot or network namespace`
 3. `ip -o link show` に host veth（別名 `<token>/ep/<endpoint>/g/<世代>`）・bridge が無く、`nft list tables` に `fandhe_net_<名前>` が無い
 
-回収: `detach_member_recorded_after_reboot`（記録だけから行う再起動後の入口）を、メンバーごとに同じメンバー ID と `netns_dir`（接続時と同じ固定設定）で呼ぶ。
+回収: plugin-net の `Detach` を、つながっていたコンテナごとに頼む（#5834）。記録が片付けば、ネットワークの削除も通る。自動で片付くのは、再起動の前に接続が済んでいた（`members/<id>` がある）コンテナだけである。`members-intent/<id>` だけが残るもの（接続の途中で落ちた）と請求書が残るものは、`recorded nft handles belong to another boot or network namespace` を含む文言で断られ、何も消えない。上の「未完了の操作の記録」「v3 の請求書」の手動回収を行う。
+
+net の API で行うときは、`detach_member_recorded_after_reboot`（記録だけから行う再起動後の入口）を、メンバーごとに同じメンバー ID と `netns_dir`（接続時と同じ固定設定）で呼ぶ。
 
 - 前提: 排他ロック、`realized.intent` と `members-intent/<id>` の残りが無いこと、同じ endpoint の `pending-reclaim/attach` の請求書が無いこと（あれば先に `reclaim_failed_attach`）。解除の印や墓標が残る公開もこの入口が予約ごと解放する
 - この入口はカーネル資源を消さない。bridge・テーブル・host veth が今の boot に無いことを照会で確かめ、残った空の pin ファイルと `.owned/<endpoint>`、ポート予約、メンバー記録（= アドレス）だけを片付ける。DELRULE は送らない

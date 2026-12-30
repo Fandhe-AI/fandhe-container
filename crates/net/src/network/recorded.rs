@@ -97,7 +97,7 @@ use std::path::Path;
 #[cfg(any(target_os = "linux", test))]
 mod after_reboot;
 #[cfg(any(target_os = "linux", test))]
-pub(crate) use after_reboot::detach_member_after_reboot_with;
+pub(crate) use after_reboot::{check_detach_after_reboot_with, detach_member_after_reboot_with};
 
 use super::attach_claim::{ClaimedRules, CreatedPin};
 use super::{
@@ -1691,6 +1691,20 @@ mod linux {
         })
     }
 
+    /// メンバー 1 件の切り離しを [`detach_member_recorded_after_reboot`] へ回せるかを、記録だけで確かめる（NET-1・SEC-1・#5834）。
+    ///
+    /// `Err` なら [`detach_member_recorded`] へ回す。条件は `check_detach_after_reboot_with`。何も変えない。
+    pub fn check_detach_after_reboot(
+        nft: &NetlinkNetfilterSocket,
+        guard: &NetworkLockGuard<'_>,
+        member_id: &MemberId,
+        endpoint: &EndpointId,
+        netns_dir: &Path,
+    ) -> Result<(), NetError> {
+        let host = nft.host_generation()?;
+        check_detach_after_reboot_with(&host, guard, member_id, endpoint, netns_dir)
+    }
+
     /// ホストの再起動（boot ID の違い）をまたいで、記録だけからメンバー 1 件を切り離す（NET-1・NET-3・SEC-1・REPAIR-4）。
     ///
     /// カーネル資源は消さない（照会だけ。DELRULE も送らない）。前の boot の資源が今の boot に無いと確かめられた
@@ -1747,10 +1761,10 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    attach_container_recorded, create_network_recorded, delete_network_recorded,
-    detach_container_recorded, detach_member_recorded, detach_member_recorded_after_reboot,
-    reclaim_attach_recorded, restore_published_ports, restore_unpublished_ports,
-    unpublish_port_recorded,
+    attach_container_recorded, check_detach_after_reboot, create_network_recorded,
+    delete_network_recorded, detach_container_recorded, detach_member_recorded,
+    detach_member_recorded_after_reboot, reclaim_attach_recorded, restore_published_ports,
+    restore_unpublished_ports, unpublish_port_recorded,
 };
 
 #[cfg(test)]

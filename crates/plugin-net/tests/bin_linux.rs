@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 4 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 5 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -50,9 +50,13 @@ type Running = std::thread::JoinHandle<(Option<i32>, String)>;
 
 /// 環境変数を socket のパスだけ、引数を状態ルートだけにして起動する。`output_within` が期限を持つので、`join` も期限内に返る。
 fn spawn(socket: &Path, state_root: &Path) -> Running {
+    spawn_with(Command::new(BIN), socket, state_root)
+}
+
+/// [`spawn`] と同じ。`cmd` は bin を起動するコマンド（`unshare` を前に付けられる）。
+fn spawn_with(mut cmd: Command, socket: &Path, state_root: &Path) -> Running {
     let (socket, state_root) = (socket.to_owned(), state_root.to_owned());
     std::thread::spawn(move || {
-        let mut cmd = Command::new(BIN);
         cmd.arg(format!("--state-root={}", state_root.display()))
             .env_clear()
             .env(PLUGIN_SOCKET_ENV, &socket);
@@ -585,6 +589,121 @@ fn net1_5834_claim_of_another_process_is_reclaimed_despite_a_stale_pin_record() 
     plugin
         .delete_network(&DeleteNetworkRequest::new(web()))
         .expect("delete");
+}
+
+/// NET-1・SEC-1・REPAIR-4・#5834（実機前提）: つないだままホストが再起動しても、RPC だけで切り離し・削除・作り直しができる。
+///
+/// 再起動は、記録の boot ID の書き換え・pin のマウントを外す・新しい network namespace で動かす、の 3 つで表す（本物の
+/// 再起動はしない）。資源が残る・証明できない間は断って記録を変えず、途中の失敗は再実行で収束する。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #5834"]
+fn net1_5834_member_of_a_previous_boot_is_detached_over_rpc() {
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
+    call(&mut s, 2, attach("web")).expect("attach");
+    close(s, running);
+
+    let (pins, records) = (netns_dir(&root), root.join("@networks/web"));
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot id");
+    let realized = std::fs::read_to_string(records.join("realized")).expect("realized");
+    let old = realized.replace(boot.trim(), "00000000-0000-0000-0000-000000000000");
+    assert_ne!(old, realized);
+    std::fs::write(records.join("realized"), old).expect("realized");
+    let owner = pins.join(".owned/c1");
+    let files = || {
+        let read = |path: PathBuf| std::fs::read(path).expect("read");
+        let pin = std::fs::symlink_metadata(pins.join("c1")).expect("pin");
+        let member = read(records.join("members/c1"));
+        (
+            pin.ino(),
+            read(owner.clone()),
+            member,
+            read(records.join("realized")),
+        )
+    };
+    let refused = |s: &mut UdsStream, id, message: &str| {
+        let before = files();
+        let refusal = failure(PluginErrorCode::FailedPrecondition, message);
+        assert_eq!(call(s, id, detach("web")), refusal);
+        assert_eq!(files(), before, "{message}");
+    };
+
+    // 記録の boot ID が違っていても、生きた接続には触れない。
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    refused(
+        &mut s,
+        1,
+        "resources of the recorded network exist in this boot",
+    );
+    assert_eq!((bridges().len(), links(VETH_PREFIX).len()), (1, 1));
+    let ops = close(s, running);
+    assert_eq!(
+        count(&ops, "network.member.detach_after_reboot"),
+        Some((0, 1))
+    );
+
+    // ここからは、bridge・テーブル・veth の無い network namespace で動かす。
+    let mut cmd = Command::new("unshare");
+    cmd.args(["--net", BIN]);
+    let running = spawn_with(cmd, &host.socket(), &root);
+    let mut s = host.accept();
+    refused(&mut s, 1, "netns pin is mounted in this boot");
+    run("umount", &[pins.join("c1").to_str().expect("utf8")]);
+    let good = std::fs::read_to_string(&owner).expect("owner record");
+    std::fs::write(&owner, good.replace("serial=", "serial=9")).expect("owner record");
+    refused(&mut s, 2, "netns pin has no valid ownership record");
+    std::fs::write(&owner, good).expect("owner record");
+    // 置き場ごと無いのは「切り離し済み」ではない。
+    let aside = root.join("aside");
+    std::fs::rename(&pins, &aside).expect("move the netns directory");
+    let (code, message) = call(&mut s, 3, detach("web")).expect_err("no netns directory");
+    assert_eq!(code, PluginErrorCode::FailedPrecondition, "{message}");
+    std::fs::rename(&aside, &pins).expect("restore the netns directory");
+
+    // 確定記録を消せなければ `INTERNAL`。直った後の再実行で済む。
+    let members = records.join("members");
+    let members = members.to_str().expect("utf8");
+    run("mount", &["--bind", members, members]);
+    run("mount", &["-o", "remount,bind,ro", members]);
+    let (code, message) = call(&mut s, 4, detach("web")).expect_err("read-only members");
+    assert_eq!(code, PluginErrorCode::Internal, "{message}");
+    assert!(records.join("members/c1").exists());
+    run("umount", &[members]);
+    let mut id = 4;
+    let mut rpc = |body| {
+        id += 1;
+        call(&mut s, id, body)
+    };
+    rpc(detach("web")).expect("detach");
+    assert_c1_is_gone(&root);
+    assert!(!records.join("members/c1").exists());
+    assert_eq!(
+        rpc(detach("web")),
+        failure(PluginErrorCode::NotFound, "member not found")
+    );
+
+    rpc(delete("web")).expect("delete");
+    assert!(!records.join("realized").exists());
+    rpc(create("web", "10.89.1.0", 24)).expect("create again");
+    let Ok(NetworkResponse::Attached(again)) = rpc(attach("web")) else {
+        panic!("attach after the reboot");
+    };
+    assert_eq!(again.address, cidr("10.89.1.2", 24));
+    rpc(detach("web")).expect("detach the new member");
+    rpc(delete("web")).expect("delete the new network");
+    let ops = close(s, running);
+    assert_eq!(count(&ops, "net.rpc.detach"), Some((2, 5)));
+    assert_eq!(
+        count(&ops, "network.member.detach_after_reboot"),
+        Some((1, 5))
+    );
+    assert_eq!(count(&ops, "network.member.detach_recorded"), Some((1, 0)));
 }
 
 /// PLUG-1・REPAIR-2: 壊れたフレーム・上限超過・復号できない本体は、応答せずに切断して終了コード 4 になる。

@@ -255,7 +255,7 @@ impl Drop for AuditPeerAuthObserver {
     }
 }
 
-/// [`PEER_AUDIT_UNDELIVERED_LINE`] を stderr へ 1 行出す。書けるようになるのを最大 `NOTIFY_WAIT` 待ち、
+/// [`PEER_AUDIT_UNDELIVERED_LINE`] を stderr へ 1 行出す。書けるようになるのを最大 [`NOTIFY_WAIT`] 待ち、
 /// 書けなければ捨てる（REPAIR-5・#6076）。
 ///
 /// - 子やスレッドには書かせない。書き手を作れない・遅れるときに、空きのある stderr でも行が落ちるため

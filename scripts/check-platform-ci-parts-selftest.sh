@@ -317,6 +317,34 @@ else
   echo "ok: checker without flags"
 fi
 
+# platform_inputs <ワークフロー> <include|timeout>: platform-ci の式が見る入力名（inputs.<名前>）を 1 行に 1 つ出す。
+# include は dispatch の最後の分岐（legs=all が分けない 1 本になる条件）だけ、timeout はジョブ上限の式を読む
+platform_inputs() {
+  awk -v what="$2" '
+    /^  platform-ci:/ { job = 1; next }
+    job && /^  [A-Za-z0-9_-]+:/ { exit }
+    !job { next }
+    what == "include" && /^        include: >-/ { on = 1; next }
+    what == "timeout" && /^    timeout-minutes: >-/ { on = 1; next }
+    on { print; if (/}}[[:space:]]*$/) exit }' "$1" | tr '\n' ' ' |
+    awk -v what="$2" '{
+      if (what == "include") { n = split($0, a, "== .workflow_dispatch."); $0 = a[n]; sub(/\047\[.*/, "") }
+      print
+    }' | { grep -oE 'inputs\.[a-z-]+' || true; } | sort -u
+}
+# 分けない 1 本を前提にするジョブ上限の入力（repeat-os は OS の選択だけ）が、分けない条件にすべてある。条件が無いと
+# legs=all が分けない 1 本に戻ってジョブ上限に届き、入力が欠けると繰り返し・プローブが部分の leg で動く（#6109）
+include_inputs="$(platform_inputs "${real_workflow}" include)"
+timeout_inputs="$(platform_inputs "${real_workflow}" timeout | grep -vx 'inputs.repeat-os' || true)"
+missing="$(comm -13 <(printf '%s\n' "${include_inputs}") <(printf '%s\n' "${timeout_inputs}"))"
+label="real ci.yml: legs=all stays unsplit only for repeat/probe inputs"
+if [ -z "${timeout_inputs}" ] || [ -n "${missing}" ]; then
+  echo "FAIL: ${label}: missing ${missing:-(no timeout inputs)}" >&2
+  failures=$((failures + 1))
+else
+  echo "ok: ${label}"
+fi
+
 # 本物のワークフローで全部の部分名が合格する
 expect 0 "real ci.yml: all" "${real_workflow}" all true true true true
 expect 0 "real ci.yml: checks" "${real_workflow}" checks true false false false

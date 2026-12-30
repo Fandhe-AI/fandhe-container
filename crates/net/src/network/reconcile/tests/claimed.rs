@@ -12,7 +12,7 @@ use crate::network::recorded::reclaim_attach_recorded_with;
 use crate::network::{
     DeleteResource, DeleteStep, FailedAttachClaim, NetworkDeleteError, NetworkDeleteReport,
 };
-use crate::network_store::{NetnsIdentity, NetworkLockGuard};
+use crate::network_store::{NetnsIdentity, NetworkLockGuard, fail_next_syncs};
 
 const GENERATION: &str = "00000000000000000000000000000001";
 const BRIDGE: u32 = 7;
@@ -263,6 +263,26 @@ fn net1_5834_claimed_attach_reports_a_replaced_record() {
         };
         assert_eq!(error.code(), NetErrorCode::FailedPrecondition);
         assert_eq!(claims_of(n), [replaced]);
+    });
+}
+
+/// NET-1・REPAIR-4・#5834: 請求書を消した後の同期に失敗したら、請求書がもう無くても、同期が通るまで「無い」と答えない。
+/// 資源は 1 回目に消してあるので、やり直しではカーネルを触らない。
+#[test]
+fn net1_5834_claimed_attach_is_not_absent_until_its_removal_is_synced() {
+    let kernel = Kernel::crashed(Some(Some(BRIDGE)), true);
+    with_claims("resync", &[both()], |n| {
+        fail_next_syncs(2);
+        let Err(RecordedError::Uncommitted { error, .. }) = reclaim(n, &kernel) else {
+            panic!("the first sync must fail");
+        };
+        assert_eq!(error.code(), NetErrorCode::Internal);
+        assert!(claims_of(n).is_empty());
+
+        for code in [NetErrorCode::Internal, NetErrorCode::NotFound] {
+            assert_eq!(reclaim(n, &kernel).unwrap_err().store_code(), Some(code));
+        }
+        assert_eq!(*kernel.log.borrow(), ["veth", "pin"]);
     });
 }
 

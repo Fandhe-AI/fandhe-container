@@ -215,7 +215,7 @@ root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・vet
 | `Detach` の応答 | すること |
 | ---- | ---- |
 | 成功 | 何も無い。接続し直せる |
-| `INTERNAL` で `failed to finish reclaiming the endpoint: ...; retry the detach` | 消す途中で失敗した。もう一度 `Detach` を頼むと続きから片付く。繰り返すときは、文言の理由とコードから原因（権限・カーネルのエラー）を除く |
+| `INTERNAL` で `failed to finish reclaiming the endpoint: ...; retry the detach` | 消す途中で失敗したか、消したことをディスクに書き切れたか確かめられない。もう一度 `Detach` を頼むと続きから片付く（既に全部消えていれば `NOT_FOUND` が返り、それで済んでいる）。接続やネットワークの削除へ進むのは、その後にする。繰り返すときは、文言の理由とコードから原因（権限・カーネルのエラー）を除く |
 | `FAILED_PRECONDITION` で `endpoint has a pending reclaim record: <理由> (<コード>)` | 何も消していない。`<理由>` を下の表で引く。コードが `TIMEOUT`・`PERMISSION_DENIED` なら、原因を除いて頼み直せばよい |
 | `FAILED_PRECONDITION` で、文言が `endpoint has a pending reclaim record` で始まらない | 請求書の分は片付き、意図記録が残っていることがある。上の「未完了の操作の記録」の表で引く。文言の途中のコードが `TIMEOUT`・`PERMISSION_DENIED` なら、原因を除いて頼み直せばよい |
 | `INTERNAL` で `DATA_LOSS: ...` | 何も消していない。下の表の `DATA_LOSS` の行 |

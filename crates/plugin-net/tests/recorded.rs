@@ -631,9 +631,13 @@ impl FailedAttach {
 
     /// 請求書の回収の（成功, 失敗）の件数。
     fn reclaims(&self) -> (u64, u64) {
-        let op = OpName::new("network.attach.reclaim_recorded").expect("op");
+        self.count("network.attach.reclaim_recorded")
+    }
+
+    /// 操作 `name` の（成功, 失敗）の件数。
+    fn count(&self, name: &str) -> (u64, u64) {
         self.ops
-            .snapshot_op(&op)
+            .snapshot_op(&OpName::new(name).expect("op"))
             .map_or((0, 0), |s| (s.success(), s.failure()))
     }
 }
@@ -668,11 +672,15 @@ fn net1_5834_detach_reclaims_a_failed_attach_and_unblocks_the_network() {
     assert_eq!(detach(&fx.plugin, "web", FAILED), Ok(()));
     assert_eq!(fx.left(), [false; 3]);
     assert_eq!(fx.reclaims(), (1, 0));
+    let writes = || fx.count("network.store.reclaim_write");
+    let before = writes();
     assert_eq!(
         detach(&fx.plugin, "web", FAILED),
         failure(ErrorCode::NotFound, "member not found")
     );
     assert_eq!(fx.reclaims(), (1, 0));
+    // 前の切り離しが削除の同期に失敗していた場合に備えて、「無い」と答える前に置き場を同期し直している。
+    assert_eq!(writes(), (before.0 + 1, before.1));
 
     // その先のカーネル操作は、権限か bridge が無いので失敗する（成功までは `bin_linux.rs` の実機前提の試験が見る）。
     for later in [attach(&fx.plugin, &request), delete(&fx.plugin, "web")] {

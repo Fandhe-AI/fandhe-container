@@ -828,9 +828,10 @@ where
 ///
 /// - 前提: `run` は、残りの全部を請求書の接続のものと証明してから消す（`reconcile::reclaim_claimed_attach`）
 /// - 戻り値: `run` の報告。請求書は消してある。意図記録が残っていれば触らず、記録だけからの切り離しに任せる
-/// - エラー: 請求書が無ければ `NotFound`。排他ロックでない・世代が違う・確定記録がある（稼働中の資源も証明に通る）
-///   ときは `run` を呼ばずに断る。`run` か請求書の削除に失敗したら請求書を残す（再実行で収束する）。`Uncommitted` は
-///   資源を片付けた後の失敗で、削除の同期だけの失敗なら請求書はもう無い（再実行の `NotFound` は回収済み）
+/// - エラー: 請求書が無ければ、置き場の同期をやり直してから `NotFound`（同期の失敗はその分類の `Store`）。排他ロックでない・
+///   世代が違う・確定記録がある（稼働中の資源も証明に通る）ときは `run` を呼ばずに断る。`run` か請求書の削除に失敗したら
+///   請求書を残す（再実行で収束する）。`Uncommitted` は資源を片付けた後の失敗で、削除の同期だけの失敗なら請求書はもう無い
+///   （再実行の `NotFound` は、削除の永続化まで済んだ回収済み）
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn reclaim_attach_recorded_with<E, F>(
     host: &HostGeneration,
@@ -862,16 +863,14 @@ where
     require_exclusive_guard(guard)?;
     let realized = require_settled_current(guard, host)?;
     let claims = guard.reclaim_records().map_err(RecordedError::Store)?;
-    let claim = claims
-        .attach
-        .iter()
-        .find(|c| c.endpoint() == endpoint)
-        .ok_or_else(|| {
-            RecordedError::Store(NetError::new(
-                NetErrorCode::NotFound,
-                "endpoint has no pending reclaim record",
-            ))
-        })?;
+    let Some(claim) = claims.attach.iter().find(|c| c.endpoint() == endpoint) else {
+        // 前の呼び出しが、削除の同期だけに失敗していた可能性がある。
+        guard.sync_reclaim_attach().map_err(RecordedError::Store)?;
+        return Err(RecordedError::Store(NetError::new(
+            NetErrorCode::NotFound,
+            "endpoint has no pending reclaim record",
+        )));
+    };
     let members = guard.members().map_err(RecordedError::Store)?;
     if members.iter().any(|m| m.endpoint() == endpoint) {
         return Err(RecordedError::Store(precondition(

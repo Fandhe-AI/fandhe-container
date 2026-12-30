@@ -267,7 +267,7 @@ impl RpcNetwork for RecordedNetwork {
                     reclaim_attach_recorded(&route, &nft, guard, &endpoint, &dir, remaining())
                 })?;
             }
-            match detach_member_recorded(
+            let outcome = match detach_member_recorded(
                 &route,
                 &nft,
                 guard,
@@ -291,14 +291,33 @@ impl RpcNetwork for RecordedNetwork {
                         false => e,
                     })
                 }
-            }
+            };
+            done_after_sync(outcome, || guard.sync_reclaim_attach())
         })
     }
 }
 
+/// 「済んだ」と読める切り離しの結果（成功と `NotFound`）を、請求書の置き場の同期が通ったときだけ返す。
+///
+/// 前の切り離しが請求書を消した後の同期に失敗していると、請求書はもう見えないが、クラッシュの後に戻りうる。同期できなければ
+/// `Internal`（もう一度頼む）にする。ほかの失敗は「済んだ」と読めないので、そのまま返す。
+fn done_after_sync<T>(
+    outcome: Result<T, TraitError>,
+    sync: impl FnOnce() -> Result<(), NetError>,
+) -> Result<T, TraitError> {
+    if outcome
+        .as_ref()
+        .map_or_else(|e| e.code() == ErrorCode::NotFound, |_| true)
+    {
+        sync().map_err(|e| partly_reclaimed(e.message(), e.code().as_str()))?;
+    }
+    outcome
+}
+
 /// 残っていた請求書を `reclaim` で回収する。呼び出し元は、請求書があることをロックの下で確かめてから呼ぶ。
 ///
-/// - 戻り値: 資源と請求書が残っていない。請求書の削除の同期だけに失敗したときは 1 回だけやり直し、もう無ければ回収済みとする
+/// - 戻り値: 資源と請求書が残っていない。請求書の削除の同期だけに失敗したときは 1 回だけやり直す。やり直しの `NotFound` は、
+///   net が置き場を同期し直してから返すので回収済みとする（同期がまた失敗すれば `Internal`）
 /// - エラー: 証明を終える前なら `FailedPrecondition`（期限切れを含む。何も消していない）、消す段に入った後の失敗は `Internal`
 ///   （再実行で収束する）
 fn reclaim_claim<N, T>(
@@ -536,8 +555,9 @@ mod tests {
         );
     }
 
-    /// NET-1・REPAIR-4・#5834: 資源を消した後に請求書を消せたか分からないときは 1 回だけやり直す。もう無ければ回収済み、
-    /// ほかの失敗は消した後なので `Internal`。1 回目の失敗なら何も消していないので、分類によらず `FailedPrecondition`。
+    /// NET-1・REPAIR-4・#5834: 資源を消した後に請求書を消せたか分からないときは 1 回だけやり直す。もう無く、置き場の同期も
+    /// 通った（`NotFound`）なら回収済み、同期の失敗を含むほかの失敗は消した後なので `Internal`。1 回目の失敗なら何も消して
+    /// いないので、分類によらず `FailedPrecondition`。
     #[test]
     fn net1_5834_uncommitted_reclaim_is_retried_once() {
         type Reclaim = Result<(), RecordedError<Box<NetworkDeleteError>, ()>>;
@@ -561,6 +581,11 @@ mod tests {
             (vec![Ok(())], Ok(())),
             (vec![uncommitted(), Ok(())], Ok(())),
             (vec![uncommitted(), store(NetErrorCode::NotFound)], Ok(())),
+            // 請求書はもう無いが、置き場の同期がまた失敗した。
+            (
+                vec![uncommitted(), store(NetErrorCode::Internal)],
+                partly("why (INTERNAL)"),
+            ),
             (
                 vec![uncommitted(), store(NetErrorCode::Timeout)],
                 partly("why (TIMEOUT)"),
@@ -580,6 +605,34 @@ mod tests {
                 .map_err(|e| (e.code(), e.message().to_owned()));
             assert_eq!(outcome, expected);
             assert!(results.next().is_none(), "every result must be consumed");
+        }
+    }
+
+    /// NET-1・REPAIR-4・#5834: 頼み直した切り離しは、請求書の置き場を同期できるまで、成功とも `NotFound` とも答えない。
+    /// 「済んだ」と読めない失敗は、同期せずにそのまま返す。
+    #[test]
+    fn net1_5834_detach_is_not_done_until_the_reclaim_is_synced() {
+        let error = |code| Err(TraitError::new(code, "why"));
+        let unsynced = "failed to finish reclaiming the endpoint: sync failed (INTERNAL); \
+                        retry the detach";
+        for (outcome, on_failure) in [
+            (Ok(()), Some(unsynced)),
+            (error(ErrorCode::NotFound), Some(unsynced)),
+            (error(ErrorCode::FailedPrecondition), None),
+            (error(ErrorCode::Internal), None),
+        ] {
+            let plain =
+                |r: Result<(), TraitError>| r.map_err(|e| (e.code(), e.message().to_owned()));
+            let same = plain(outcome.clone());
+            assert_eq!(plain(done_after_sync(outcome.clone(), || Ok(()))), same);
+            let failed = done_after_sync(outcome, || {
+                Err(NetError::new(NetErrorCode::Internal, "sync failed"))
+            });
+            let expected = match on_failure {
+                Some(message) => Err((ErrorCode::Internal, message.to_owned())),
+                None => same,
+            };
+            assert_eq!(plain(failed), expected);
         }
     }
 }

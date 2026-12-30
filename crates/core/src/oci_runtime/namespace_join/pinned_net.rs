@@ -16,8 +16,8 @@
 //! 固定の時点は 2 つある。参加先を起動オプションで渡せば起動権の予約の前、attach の後で渡すなら予約の後
 //! （`ClaimedNetnsStart::pin_netns_join`）。どちらも fork の前で、検査は同じ [`PinnedNetnsJoin::pin`]。
 //!
-//! 供給側は supervisor の `net_plugin_rpc`（attach の応答を要求と照合してからこの型を作る）。未実装・残余（REPAIR-3）: start が
-//! それを呼んで予約の後で渡す結線は #3074。非 Linux では固定できず `Unimplemented`（fail-closed。CLI-1）。
+//! 供給側は supervisor の `net_plugin_rpc`（attach の応答を要求と照合してからこの型を作る）で、
+//! start が予約の後で渡す。非 Linux では固定できず `Unimplemented`（fail-closed。CLI-1）。
 
 #[cfg(target_os = "linux")]
 use std::path::Component;

@@ -12,7 +12,9 @@
 //! - ユーザー定義名(`Named`)は Linux で `LaunchNetworkMode::Attachable` へ写り、supervisor の `pasta_attach` が
 //!   holder と pasta を結線する。CLI が `network <名前>` と `pasta` を FCOPT1 に書き、start の手順 2c が定義の存在を
 //!   `network_definition::check_pasta_definition` で照合し直す。Linux 以外は `Unimplemented`。
-//!   `container:` 始まりは結線されておらず `Unimplemented`(rootful の参加指定は #3069・#3074)。
+//!   `container:` 始まりは結線されておらず `Unimplemented`。
+//! - rootful の bridge は、start が定義を照合して [`NetworkOptions::with_bridge`] で印を付け、plugin-net の netns へ参加する
+//!   (feature `net-plugin`。既定は無効。CLI の `create` はまだ受けない。#5839)。
 //! - `publish`(`-p`)は検証済みの [`PastaPortForwards`] として保持し、`pasta_attach` が pasta の引数へ連結する(NET-9・NET-3)。
 //! - `add-host`・`dns` の hosts / resolv.conf への反映は start の手順 4b(`etc_files`。D9)。
 //!   種別の決定は [`NetworkOptions::etc_file_selection`]。ユーザー定義名(pasta 構成)は `--dns` の有無に依らず
@@ -72,7 +74,7 @@ pub enum NetworkSelection {
     None,
     /// `host`(ホストの network namespace を共有する)。
     Host,
-    /// ユーザー定義名(検証済み。rootless の pasta 構成は結線済み。rootful の参加指定は #3069・#3074)。
+    /// ユーザー定義名(検証済み。rootless は pasta 構成、rootful は bridge〔[`NetworkOptions::with_bridge`]〕)。
     Named(NetworkName),
 }
 
@@ -85,6 +87,8 @@ pub struct NetworkOptions {
     add_hosts: Vec<AddHostEntry>,
     dns: Vec<IpAddr>,
     publish: PastaPortForwards,
+    /// ユーザー定義名の定義が bridge のもの（[`Self::with_bridge`]）。
+    bridge: bool,
 }
 
 /// net の固定メッセージを保ったまま `TraitError` へ写す(`NetErrorCode` は `#[non_exhaustive]`)。
@@ -210,7 +214,27 @@ impl NetworkOptions {
             add_hosts: entries,
             dns: addrs,
             publish: forwards,
+            bridge: false,
         })
+    }
+
+    /// ユーザー定義名を、rootful の bridge への接続として扱う（NET-1・D12）。特権の経路で定義を照合した start だけが呼ぶ。
+    ///
+    /// エラー: `-p` があれば `Unimplemented`（bridge のポート公開は未実装。REPAIR-3・#5838。無視して起動しない）
+    pub fn with_bridge(mut self) -> Result<Self, TraitError> {
+        if !self.publish.is_empty() {
+            return Err(TraitError::new(
+                ErrorCode::Unimplemented,
+                "publishing ports on a bridge network is not supported yet",
+            ));
+        }
+        self.bridge = true;
+        Ok(self)
+    }
+
+    /// 起動のたびに network plugin から netns を受け取る構成か（[`Self::with_bridge`]）。
+    pub(crate) fn is_bridge(&self) -> bool {
+        self.bridge
     }
 
     /// core の `LaunchNetworkMode` へ写す(D7)。指定なしは `FromConfig`、`none` は `Loopback`(実体の CLONE_NEWNET と
@@ -238,11 +262,13 @@ impl NetworkOptions {
     ///
     /// `none` / `host` で `--add-host` があれば hosts、`--dns` があれば resolv.conf。ユーザー定義名(pasta 構成)は
     /// `--add-host` があれば hosts、resolv.conf は `--dns` の有無に依らず常に生成する(pasta の `--dns-forward` だけでは
-    /// コンテナ内の resolver 設定は変わらないため。12.7・D9)。それ以外(文書なし)は空。生成(start の手順 4b)と
+    /// コンテナ内の resolver 設定は変わらないため。12.7・D9)。bridge は `none` / `host` と同じ。それ以外(文書なし)は空。生成(start の手順 4b)と
     /// bind(`LaunchOptions::with_etc_files`)が同じ関数で決まり、食い違わない。
     pub fn etc_file_selection(&self) -> EtcFileSelection {
         let mut sel = EtcFileSelection::default();
         match self.selection {
+            // bridge には固定の nameserver が無い（DNS ヘルパーは未実装。#5837）。
+            Some(_) if self.bridge && self.dns.is_empty() => {}
             Some(NetworkSelection::None | NetworkSelection::Host) => {
                 if !self.dns.is_empty() {
                     sel = sel.with(EtcFileKind::ResolvConf);
@@ -346,6 +372,30 @@ mod tests {
         assert_eq!(
             sel(Some("web"), &["a:192.0.2.1"], &["192.0.2.53"]),
             vec![EtcFileKind::Hosts, EtcFileKind::ResolvConf]
+        );
+    }
+
+    /// NET-1・NET-12・REPAIR-3: bridge の構成は、`--dns` が無ければ resolv.conf を作らず、`-p` は無視せずに拒否する。
+    #[test]
+    fn net1_3074_bridge_rejects_publish_and_has_no_default_nameserver() {
+        let sel = |dns: &[&str]| {
+            let options = p(Some("web"), &["a:192.0.2.1"], dns).expect("parse");
+            assert!(!options.is_bridge());
+            let options = options.with_bridge().expect("bridge");
+            assert!(options.is_bridge());
+            options.etc_file_selection().kinds()
+        };
+        assert_eq!(sel(&[]), vec![EtcFileKind::Hosts]);
+        assert_eq!(
+            sel(&["192.0.2.53"]),
+            vec![EtcFileKind::Hosts, EtcFileKind::ResolvConf]
+        );
+        let published = pp(Some("web"), &["8080:80"]).expect("parse");
+        let e = published.with_bridge().expect_err("publish");
+        assert_eq!(e.code(), ErrorCode::Unimplemented);
+        assert_eq!(
+            e.message(),
+            "publishing ports on a bridge network is not supported yet"
         );
     }
 

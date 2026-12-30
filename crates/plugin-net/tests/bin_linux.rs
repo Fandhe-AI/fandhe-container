@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 8 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 9 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -1046,6 +1046,89 @@ fn net1_6068_rpc_waits_for_removals_to_be_synced() {
         assert_eq!(rpc.delete(), Ok(()), "{dir:?}");
         assert_eq!(bridges(), Vec::<String>::new(), "{dir:?}");
     }
+}
+
+/// NET-1・REPAIR-4・#6068（実機前提）: 切り離しが残りを片付けて済んだときも、先に消えていた記録の削除を同期できるまで成功と
+/// 答えない。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #6068"]
+fn net1_6068_rpc_detach_does_not_succeed_before_removals_are_synced() {
+    const REBOOTED: &str = "FC_TEST_REBOOTED_STATE_ROOT";
+    if let Some(root) = std::env::var_os(REBOOTED) {
+        let rpc = Rpc(RecordedNetwork::new(
+            root.into(),
+            Arc::new(OpRecorder::new()),
+        ));
+        fail_syncs_of_for_test(&["web/members-intent"]);
+        assert_unsynced(rpc.detach());
+        assert_unsynced(rpc.detach());
+        fail_syncs_of_for_test(&[]);
+        let (code, _) = rpc.detach().expect_err("nothing is attached");
+        assert_eq!(code, traits::ErrorCode::NotFound);
+        assert_eq!(rpc.delete(), Ok(()));
+        return;
+    }
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    let rpc = Rpc::new(&root);
+    assert_eq!(rpc.create(), Ok(()));
+    // 残っていた意図記録: 確定記録を消した同期に失敗して止まり、頼み直しが意図記録の側を片付ける。
+    // 消えていた意図記録: 接続のときに消した同期に失敗し、切り離しはふつうに済む。
+    for (dir, intent_left) in [
+        (&["web/members"] as &'static [&'static str], true),
+        (&["web/members-intent"], false),
+    ] {
+        assert_eq!(rpc.attach(), Ok(()), "{dir:?}");
+        let _fault = SyncFault;
+        with_guard(&root, |guard| {
+            let member = guard.members().expect("members").remove(0);
+            let intent = intent_of(&member, &netns_dir(&root));
+            guard.write_member_intent(&intent).expect("write intent");
+            fail_syncs_of_for_test(dir);
+            let removed = match intent_left {
+                true => guard.remove_member(member.id()),
+                false => guard.remove_member_intent(intent.id()),
+            };
+            assert!(removed.is_err(), "{dir:?}");
+        });
+        for _ in 0..2 {
+            assert_unsynced(rpc.detach());
+            assert_eq!(links(VETH_PREFIX), Vec::<String>::new(), "{dir:?}");
+            assert_c1_is_gone(&root);
+        }
+        fail_syncs_of_for_test(&[]);
+        let (code, _) = rpc.detach().expect_err("nothing is attached");
+        assert_eq!(code, traits::ErrorCode::NotFound, "{dir:?}");
+    }
+    assert_eq!(rpc.delete(), Ok(()));
+
+    // 再起動の前の確定記録: boot ID を書き換えて pin を外し、新しい network namespace でこの試験をもう一度起動して切り離す。
+    assert_eq!(rpc.create(), Ok(()));
+    assert_eq!(rpc.attach(), Ok(()));
+    let path = root.join("@networks/web/realized");
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot id");
+    let realized = std::fs::read_to_string(&path).expect("realized");
+    let old = realized.replace(boot.trim(), "00000000-0000-0000-0000-000000000000");
+    assert_ne!(old, realized);
+    std::fs::write(&path, old).expect("realized");
+    run(
+        "umount",
+        &[netns_dir(&root).join("c1").to_str().expect("utf8")],
+    );
+    let test = "net1_6068_rpc_detach_does_not_succeed_before_removals_are_synced";
+    let output = Command::new("unshare")
+        .arg("--net")
+        .arg(std::env::current_exe().expect("test binary"))
+        .args(["--ignored", "--exact", test])
+        .env(REBOOTED, &root)
+        .output()
+        .expect("unshare");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
 }
 
 /// PLUG-1・REPAIR-2: 壊れたフレーム・上限超過・復号できない本体は、応答せずに切断して終了コード 4 になる。

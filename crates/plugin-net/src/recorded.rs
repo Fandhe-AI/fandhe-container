@@ -263,10 +263,6 @@ impl RpcNetwork for RecordedNetwork {
             let remaining = || NETSETUP_OPERATION_BUDGET.saturating_sub(started.elapsed());
             let claims = guard.reclaim_records().map_err(store_error)?.attach;
             let claimed = claims.iter().any(|c| c.endpoint() == &endpoint);
-            let sync = |absent| match absent {
-                true => guard.sync_removed_records(),
-                false => guard.sync_reclaim_attach(),
-            };
             let sockets = self.open_sockets();
             let (route, nft) = match claimed {
                 true => sockets.map_err(|e| claim_kept(e.message(), e.code().as_str()))?,
@@ -287,7 +283,7 @@ impl RpcNetwork for RecordedNetwork {
                 .map_err(|e| {
                     recorded_error(e, |e| missing_resource(guard, net_error_to_trait(&e.error)))
                 });
-                return done_after_sync(outcome, sync);
+                return done_after_sync(outcome, || guard.sync_removed_records());
             }
             if claimed {
                 reclaim_claim(|| {
@@ -319,7 +315,7 @@ impl RpcNetwork for RecordedNetwork {
                     })
                 }
             };
-            done_after_sync(outcome, sync)
+            done_after_sync(outcome, || guard.sync_removed_records())
         })
     }
 }
@@ -327,17 +323,17 @@ impl RpcNetwork for RecordedNetwork {
 /// 「済んだ」と読める切り離しの結果（成功と `NotFound`）を、消した記録の置き場の同期が通ったときだけ返す。
 ///
 /// 前の切り離しが記録を消した後の同期に失敗していると、記録はもう見えないが、クラッシュの後に戻りうる。同期できなければ
-/// `Internal`（もう一度頼む）にする。ほかの失敗は「済んだ」と読めないので、そのまま返す。`sync` の引数は `NotFound` か。
+/// `Internal`（もう一度頼む）にする。ほかの失敗は「済んだ」と読めないので、そのまま返す。
 fn done_after_sync<T>(
     outcome: Result<T, TraitError>,
-    sync: impl FnOnce(bool) -> Result<(), NetError>,
+    sync: impl FnOnce() -> Result<(), NetError>,
 ) -> Result<T, TraitError> {
-    let absent = match &outcome {
-        Ok(_) => false,
-        Err(e) if e.code() == ErrorCode::NotFound => true,
-        Err(_) => return outcome,
-    };
-    sync(absent).map_err(|e| partly_reclaimed(e.message(), e.code().as_str()))?;
+    if outcome
+        .as_ref()
+        .map_or_else(|e| e.code() == ErrorCode::NotFound, |_| true)
+    {
+        sync().map_err(|e| partly_reclaimed(e.message(), e.code().as_str()))?;
+    }
     outcome
 }
 
@@ -685,9 +681,8 @@ mod tests {
             let plain =
                 |r: Result<(), TraitError>| r.map_err(|e| (e.code(), e.message().to_owned()));
             let same = plain(outcome.clone());
-            assert_eq!(plain(done_after_sync(outcome.clone(), |_| Ok(()))), same);
-            let failed = done_after_sync(outcome, |absent| {
-                assert_eq!(absent, same.is_err());
+            assert_eq!(plain(done_after_sync(outcome.clone(), || Ok(()))), same);
+            let failed = done_after_sync(outcome, || {
                 Err(NetError::new(NetErrorCode::Internal, "sync failed"))
             });
             let expected = match on_failure {

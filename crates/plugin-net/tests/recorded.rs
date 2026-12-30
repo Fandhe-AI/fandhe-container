@@ -1041,3 +1041,46 @@ fn net1_6068_absence_is_not_reported_until_the_removal_is_synced() {
         }
     }
 }
+
+/// NET-1・REPAIR-4・#6068: 切り離しが資源を片付けても、先に消えていた意図記録の削除を同期できなければ成功と答えない。
+#[test]
+fn net1_6068_detach_does_not_succeed_until_earlier_removals_are_synced() {
+    type Step = fn(&FailedAttach);
+    let cases: [(&str, Step); 2] = [
+        // 確定記録を書いた後、意図記録を消した同期だけに失敗した接続。pin は片付いている。
+        ("committed", |fx| {
+            fx.with_guard(|g| {
+                g.write_member_intent(&unfinished(&fx.pins()))
+                    .expect("write");
+                fail_syncs_of_for_test(INTENTS);
+                assert!(g.commit_member(&member(&fx.pins())).is_err());
+            });
+            std::fs::remove_file(fx.pins().join(FAILED)).expect("pin");
+            std::fs::remove_file(fx.pins().join(".owned").join(FAILED)).expect("owner record");
+        }),
+        // 接続に失敗して請求書を残し、意図記録を消した同期に失敗した。
+        ("claimed", |fx| {
+            fx.save_claim(TOKEN, GENERATION, 0, true);
+            fx.with_guard(|g| {
+                let intent = unfinished(&fx.pins());
+                g.write_member_intent(&intent).expect("write");
+                fail_syncs_of_for_test(INTENTS);
+                assert!(g.remove_member_intent(intent.id()).is_err());
+            });
+        }),
+    ];
+    for (tag, prepare) in cases {
+        let fx = FailedAttach::new(&format!("earlier-{tag}"));
+        prepare(&fx);
+        for _ in 0..2 {
+            assert_eq!(detach(&fx.plugin, "web", FAILED), unsynced(), "{tag}");
+            assert_eq!(fx.left(), [false; 3], "{tag}");
+        }
+        fail_syncs_of_for_test(&[]);
+        assert_eq!(
+            detach(&fx.plugin, "web", FAILED),
+            failure(ErrorCode::NotFound, "member not found"),
+            "{tag}"
+        );
+    }
+}

@@ -18,7 +18,7 @@ use fandhe_container_core::traits::{ContainerId, ContainerStatus, CreateStateReq
 use fandhe_container_supervisor::container_options::env::{EnvFile, EnvSet, EnvVar};
 use fandhe_container_supervisor::container_options::{
     ContainerOptions, InjectedFileOption, InjectedFileOptions, InjectedKind, InjectedSource,
-    IpcMode, Label, Labels, MountOptions, ShmSize, TmpfsOption, Ulimit,
+    IpcMode, Label, Labels, MountOptions, NetworkOptions, ShmSize, TmpfsOption, Ulimit,
 };
 
 fn ulimits() -> Vec<Ulimit> {
@@ -230,6 +230,18 @@ fn sup12_task169_5_2_label_reaches_create_request_with_other_options() {
             ("tier", "")
         ]
     );
+}
+
+/// NET-1・REPAIR-4: bridge の印は、ユーザー定義名のネットワークにだけ付く。
+#[test]
+fn net1_6108_bridge_mark_needs_a_user_defined_network() {
+    let parse = |n| NetworkOptions::parse(n, &[], &[], &[]).expect("parse");
+    let named = parse(Some("web"));
+    assert_ne!(named.clone().with_bridge().expect("bridge"), named);
+    for network in [None, Some("none"), Some("host")] {
+        let e = parse(network).with_bridge().expect_err("refused");
+        assert_eq!(e.code(), ErrorCode::InvalidArgument, "{network:?}");
+    }
 }
 
 /// AC: `--ipc=host` と `--shm-size` の併用は適用順によらず InvalidArgument で拒否し、他オプションは読める。

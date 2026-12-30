@@ -162,5 +162,6 @@ void で作成要求の結果には影響しない。このため通知は 0 件
   `net1_decode_created_link_cases`・`net1_decode_created_veth_cases` ほか、`crates/net/tests/link_create.rs`
 - 一次情報（#3293）: 上記「一次情報の確認」のとおり、bridge・veth の newlink の echo 経路・peer の通知・
   stable / Ubuntu の版差を原文で確認済み（前提は一致したため復号の変更なし）。未確認の版は同節に列挙した
-- 実機（root）: bridge は `bridge_owner_token_privileged` の (9)、veth は `network_attach_privileged` の
-  `veth_echo=index` / `veth_echo=fallback`（v6.2 以上かで出し分け）。実行は人間担当（#1626）で、**未検証**
+- 実機（root）: bridge は `bridge_owner_token_privileged` の (9)（CI で実行し `echo=index` を照合する。#6082。
+  v6.2 より前の `echo=fallback` は**未検証**）、veth は `network_attach_privileged` の
+  `veth_echo=index` / `veth_echo=fallback`（v6.2 以上かで出し分け）。veth の実行は人間担当（#1626）で、**未検証**

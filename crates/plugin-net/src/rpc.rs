@@ -35,8 +35,9 @@ pub trait RpcNetwork: NetworkPlugin {
     /// つなげるネットワークは 1 つで、別のネットワークにつながっているときも `AlreadyExists`（先にそちらから切り離す）。
     fn attach_member(&self, req: &AttachRequest) -> Result<AttachResponse, TraitError>;
 
-    /// 切り離して netns を消す。接続していなければ（2 回目を含む）`NotFound`。途中で落ちた接続の残りも消すが、自分のものと
-    /// 証明できなければ何も消さずに `FailedPrecondition`（手動回収）。証明した後の削除に失敗したら `Internal`（やり直せる）。
+    /// 切り離して netns を消す。接続していなければ（2 回目を含む）`NotFound`。途中で落ちた接続と、失敗した接続の残り
+    /// （請求書）も消すが、自分のものと証明できない記録の分は消さずに `FailedPrecondition`（手動回収）。請求書と意図記録は
+    /// 別々に証明するので、請求書の分だけ片付いていることがある。証明した後の削除に失敗したら `Internal`（やり直せる）。
     fn detach_member(&self, req: &DetachRequest) -> Result<DetachResponse, TraitError>;
 }
 

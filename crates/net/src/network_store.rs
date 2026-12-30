@@ -225,6 +225,8 @@ pub fn check_socket_meta(
 
 #[cfg(target_os = "linux")]
 mod imp;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use imp::fail_next_syncs;
 #[cfg(target_os = "linux")]
 pub use imp::{GlobalLockGuard, NetworkLockGuard, NetworkStore};
 #[cfg(target_os = "linux")]

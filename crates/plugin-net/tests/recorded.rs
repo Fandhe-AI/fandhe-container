@@ -1,11 +1,16 @@
 //! 記録つきの `NetworkPlugin` の実装を、実物の記録の置き場で動かす結合試験（NET-1・PLUG-1・ERR-1・#4723・#4724）。Linux だけで動く。
 //!
-//! カーネル資源に触れる前に断る経路だけを、権限なしで照合する。
+//! 権限なしで動く経路だけを照合する。カーネル資源に触れる前に断る経路と、請求書の回収のうち実物の pin のファイルまで
+//! （veth は「既に無い」状態で表す）。実物の veth と mount 済みの pin は `bin_linux.rs` の実機前提の試験が見る。
+//! pin を消せない失敗は置き場の権限で起こすため、その 1 件は root では前提を満たさず失敗する。
 #![cfg(target_os = "linux")]
 
+use std::io::Write as _;
 use std::net::IpAddr;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-use std::path::PathBuf;
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fandhe_container_core::observability::{OpName, OpRecorder};
@@ -18,8 +23,8 @@ use fandhe_container_net::network::{
     self, EndpointId, FailedAttachClaim, FailedCreateClaim, NetworkResourceNames,
 };
 use fandhe_container_net::network_store::{
-    HostGeneration, MemberId, MemberIntent, NetnsIdentity, NetworkDefinition, NetworkStore,
-    RealizedIntent, RealizedOp, RealizedRecord,
+    HostGeneration, MemberId, MemberIntent, MemberRecord, NetnsIdentity, NetworkDefinition,
+    NetworkLockGuard, NetworkStore, RealizedIntent, RealizedOp, RealizedRecord,
 };
 use fandhe_container_plugin_net::recorded::{RecordedNetwork, netns_dir};
 use fandhe_container_plugin_net::rpc::RpcNetwork as _;
@@ -358,8 +363,8 @@ fn net1_4724_attach_and_detach_need_a_realized_network_of_this_netns() {
     );
 }
 
-/// NET-1・SEC-1・#4724: 接続の失敗の請求書が残るコンテナは、接続も切り離しも断って請求書を残す。ほかのコンテナの接続は断らず、
-/// netns の置き場を `0700` で作る（権限か資源が無いので、その先のカーネル操作で失敗する）。
+/// NET-1・SEC-1・#4724・#5834: 接続の失敗の請求書が残るコンテナは接続を断り、残りを証明できなければ切り離しも断って請求書を
+/// 残す。ほかのコンテナの接続は断らず、netns の置き場を `0700` で作る（権限か資源が無いので、その先のカーネル操作で失敗する）。
 #[test]
 fn net1_4724_pending_attach_claim_blocks_only_its_container() {
     let root = Root::new("attach-claim");
@@ -387,7 +392,10 @@ fn net1_4724_pending_attach_claim_blocks_only_its_container() {
         "endpoint has a pending reclaim record",
     );
     assert_eq!(attach(&plugin, &attach_request("web", "c1")), pending);
-    assert_eq!(detach(&plugin, "web", "c1"), pending);
+    assert_eq!(
+        detach(&plugin, "web", "c1"),
+        claim_kept("record has no netns directory identity")
+    );
     assert!(!netns_dir(&root.0).exists());
 
     let error = attach(&plugin, &attach_request("web", "c2")).expect_err("no bridge");
@@ -475,4 +483,347 @@ fn net1_5833_unprovable_unfinished_attach_needs_manual_reclaim() {
     let global = store.lock_global_exclusive().expect("global lock");
     let guard = global.lock_network(&name).expect("lock");
     assert_eq!(guard.member_intents().expect("intents"), [intent]);
+}
+
+/// 証明できない請求書の残る切り離しの失敗。
+fn claim_kept(reason: &str) -> Outcome {
+    failure(
+        ErrorCode::FailedPrecondition,
+        &format!(
+            "endpoint has a pending reclaim record: unfinished attach left resources: {reason}; \
+             manual reclaim required (FAILED_PRECONDITION)"
+        ),
+    )
+}
+
+/// 同じコンテナの確定記録（保存形式 FCMEM1 から組み立てる）。
+fn member(pins: &Path) -> MemberRecord {
+    let dir = std::fs::metadata(pins).expect("netns dir");
+    let mut text = String::from("FCMEM1\n");
+    for (kind, value) in [
+        ("id", FAILED),
+        ("endpoint", FAILED),
+        ("address", "10.89.1.2/24"),
+        ("token", &format!("{TOKEN}/ep/{FAILED}/g/{GENERATION}")),
+        ("netns-dir", pins.to_str().expect("utf8")),
+        ("netns-dir-id", &format!("{}:{}", dir.dev(), dir.ino())),
+    ] {
+        text.push_str(&format!("{kind} {}\n{value}\n", value.len()));
+    }
+    MemberRecord::decode(text.as_bytes()).expect("member record")
+}
+
+/// ホストに実在する veth と名前が重ならないコンテナ。
+const FAILED: &str = "it5834-rpc-c1";
+const TOKEN: &str = "fandhe-net:web:1:0:0";
+const GENERATION: &str = "00000000000000000000000000000001";
+
+/// 作成済みの `web` と、接続に失敗した [`FAILED`] の pin・所有記録・請求書を持つ状態ルート。
+struct FailedAttach {
+    root: Root,
+    ops: Arc<OpRecorder>,
+    plugin: RecordedNetwork,
+}
+
+impl FailedAttach {
+    /// pin は netns を mount する前に失敗した接続の実物（空・0400）。請求書はまだ書かない。
+    fn new(tag: &str) -> Self {
+        let root = Root::new(tag);
+        let store = NetworkStore::open(&root.0).expect("store");
+        let subnet = prefix("10.89.1.0", 24);
+        store
+            .create(&NetworkDefinition::bridge("web", subnet).expect("definition"))
+            .expect("create");
+        let ops = Arc::new(OpRecorder::new());
+        let fx = Self {
+            plugin: RecordedNetwork::new(root.0.clone(), Arc::clone(&ops)),
+            root,
+            ops,
+        };
+        let now = HostGeneration::current().expect("generation");
+        fx.with_guard(|g| g.commit_realized(&realized(&now)).expect("commit"));
+        let mkdir = |dir: &Path| {
+            let mut new = std::fs::DirBuilder::new();
+            new.mode(0o700).create(dir).expect("netns dir");
+        };
+        mkdir(&fx.pins());
+        mkdir(&fx.pins().join(".owned"));
+        let create = |path: PathBuf, mode| {
+            let mut new = std::fs::OpenOptions::new();
+            new.write(true).create_new(true).mode(mode);
+            new.open(path).expect("create")
+        };
+        let pin = create(fx.pins().join(FAILED), 0o400);
+        let pin = pin.metadata().expect("pin");
+        write!(
+            create(fx.pins().join(".owned").join(FAILED), 0o600),
+            "fandhe-net-pin-owner v2\nendpoint={FAILED}\nfile={}:{}\nns=-\nserial=7\n\
+             token={TOKEN}/ep/{FAILED}/g/{GENERATION}\n",
+            pin.dev(),
+            pin.ino()
+        )
+        .expect("owner record");
+        fx
+    }
+
+    fn pins(&self) -> PathBuf {
+        netns_dir(&self.root.0)
+    }
+
+    fn claims(&self) -> PathBuf {
+        self.root.0.join("@networks/web/pending-reclaim/attach")
+    }
+
+    fn with_guard<T>(&self, run: impl FnOnce(&NetworkLockGuard<'_>) -> T) -> T {
+        let store = NetworkStore::open(&self.root.0).expect("store");
+        let global = store.lock_global_exclusive().expect("global lock");
+        let name = network::NetworkName::new("web").expect("name");
+        run(&global.lock_network(&name).expect("lock"))
+    }
+
+    /// 請求書を保存する。`v3` でなければ、置き場の識別子を持たない v1。
+    fn save_claim(&self, token: &str, generation: &str, quarantine: u8, v3: bool) {
+        let pin = std::fs::metadata(self.pins().join(FAILED)).expect("pin");
+        let dir = std::fs::metadata(self.pins()).expect("netns dir");
+        let (version, id) = match v3 {
+            true => (3, format!("pin-dir={}:{}\n", dir.dev(), dir.ino())),
+            false => (1, String::new()),
+        };
+        let claim = FailedAttachClaim::from_record(&format!(
+            "fandhe-net-attach-claim v{version}\nnetwork=web\nendpoint={FAILED}\ntoken={token}\n\
+             generation={generation}\nveth=1\nnetns=1\npin={}:{}:7\nquarantine={quarantine}\n{id}",
+            pin.dev(),
+            pin.ino()
+        ))
+        .expect("claim");
+        self.with_guard(|g| g.save_reclaim_attach(&claim).expect("save claim"));
+    }
+
+    /// 状態ルートの全ファイルの (パス, inode, 内容)。
+    fn files(&self) -> Vec<(PathBuf, u64, Vec<u8>)> {
+        let (mut dirs, mut files) = (vec![self.root.0.clone()], Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                let meta = std::fs::symlink_metadata(&path).expect("metadata");
+                match meta.is_dir() {
+                    true => dirs.push(path),
+                    false => {
+                        let text = std::fs::read(&path).expect("read");
+                        files.push((path, meta.ino(), text));
+                    }
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// pin・所有記録・請求書のうち残っているもの。
+    fn left(&self) -> [bool; 3] {
+        [
+            self.pins().join(FAILED),
+            self.pins().join(".owned").join(FAILED),
+            self.claims().join(FAILED),
+        ]
+        .map(|path| path.exists())
+    }
+
+    /// 請求書の回収の（成功, 失敗）の件数。
+    fn reclaims(&self) -> (u64, u64) {
+        self.count("network.attach.reclaim_recorded")
+    }
+
+    /// 操作 `name` の（成功, 失敗）の件数。
+    fn count(&self, name: &str) -> (u64, u64) {
+        self.ops
+            .snapshot_op(&OpName::new(name).expect("op"))
+            .map_or((0, 0), |s| (s.success(), s.failure()))
+    }
+}
+
+impl Drop for FailedAttach {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(self.pins(), std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// NET-1・SEC-1・REPAIR-4・#5834: 接続の失敗の残りを全部証明できれば、切り離しは pin・所有記録・請求書を消して成功する。
+/// その後の接続とネットワークの削除は、請求書を理由に断られない。初めから何も無い 2 回目は `NotFound`。
+#[test]
+fn net1_5834_detach_reclaims_a_failed_attach_and_unblocks_the_network() {
+    let fx = FailedAttach::new("reclaim");
+    fx.save_claim(TOKEN, GENERATION, 0, true);
+    let pending = "endpoint has a pending reclaim record";
+    let request = attach_request("web", FAILED);
+    assert_eq!(
+        attach(&fx.plugin, &request),
+        failure(ErrorCode::FailedPrecondition, pending)
+    );
+    assert_eq!(
+        delete(&fx.plugin, "web"),
+        failure(
+            ErrorCode::FailedPrecondition,
+            "network has pending reclaim records"
+        )
+    );
+    assert_eq!(fx.left(), [true; 3]);
+
+    assert_eq!(detach(&fx.plugin, "web", FAILED), Ok(()));
+    assert_eq!(fx.left(), [false; 3]);
+    assert_eq!(fx.reclaims(), (1, 0));
+    let writes = fx.count("network.store.reclaim_write");
+    let syncs = fx.count("network.store.reclaim_sync");
+    assert_eq!(
+        detach(&fx.plugin, "web", FAILED),
+        failure(ErrorCode::NotFound, "member not found")
+    );
+    assert_eq!(fx.reclaims(), (1, 0));
+    // 前の切り離しが削除の同期に失敗していた場合に備えて、「無い」と答える前に置き場を同期し直している。
+    let synced = (syncs.0 + 1, syncs.1);
+    assert_eq!(fx.count("network.store.reclaim_sync"), synced);
+    assert_eq!(fx.count("network.store.reclaim_write"), writes);
+
+    // その先のカーネル操作は、権限か bridge が無いので失敗する（成功までは `bin_linux.rs` の実機前提の試験が見る）。
+    for later in [attach(&fx.plugin, &request), delete(&fx.plugin, "web")] {
+        if let Err((_, message)) = later {
+            assert!(!message.contains("reclaim"), "{message}");
+        }
+    }
+}
+
+/// NET-1・REPAIR-4・#5834: 証明した後に pin を消せなければ `Internal` で請求書を残し、原因が消えた後の切り離しで収束する。
+#[test]
+fn net1_5834_detach_retry_finishes_a_partial_reclaim() {
+    let fx = FailedAttach::new("partial");
+    fx.save_claim(TOKEN, GENERATION, 0, true);
+    let chmod = |mode| {
+        std::fs::set_permissions(fx.pins(), std::fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    chmod(0o500);
+    assert!(
+        std::fs::write(fx.pins().join("probe"), "").is_err(),
+        "PRECONDITION FAILED: this test must run as a non-root user"
+    );
+    let (code, message) = detach(&fx.plugin, "web", FAILED).expect_err("read-only");
+    assert_eq!(code, ErrorCode::Internal, "{message}");
+    assert!(
+        message.starts_with("failed to finish reclaiming the endpoint: ")
+            && message.ends_with(" (PERMISSION_DENIED); retry the detach"),
+        "{message}"
+    );
+    assert_eq!(fx.left(), [true; 3]);
+
+    chmod(0o700);
+    assert_eq!(detach(&fx.plugin, "web", FAILED), Ok(()));
+    assert_eq!(fx.left(), [false; 3]);
+    assert_eq!(fx.reclaims(), (1, 1));
+}
+
+/// NET-1・SEC-1・#5834: 請求書と意図記録は別々に証明する。請求書を回収した後に意図記録を証明できなければ、意図記録だけを
+/// 残して断る。
+#[test]
+fn net1_5834_unprovable_intent_is_kept_after_the_claim_is_reclaimed() {
+    let fx = FailedAttach::new("claim-and-intent");
+    fx.save_claim(TOKEN, GENERATION, 0, true);
+    // 置き場の無い意図記録（旧形式）は、カーネルを見る前に証明できないと決まる。
+    let intent = MemberIntent::new(
+        MemberId::new(FAILED).expect("id"),
+        EndpointId::new(FAILED).expect("endpoint"),
+        prefix("10.89.1.2", 24),
+        &format!("{TOKEN}/ep/{FAILED}/g/{GENERATION}"),
+    )
+    .expect("intent");
+    fx.with_guard(|g| g.write_member_intent(&intent).expect("write intent"));
+
+    for _ in 0..2 {
+        assert_eq!(
+            detach(&fx.plugin, "web", FAILED),
+            failure(
+                ErrorCode::FailedPrecondition,
+                "unfinished attach used another netns directory; manual reclaim required"
+            )
+        );
+        assert_eq!(fx.left(), [false; 3]);
+        assert_eq!(fx.reclaims(), (1, 0));
+        let left = fx.with_guard(|g| g.member_intents().expect("intents"));
+        assert_eq!(left, std::slice::from_ref(&intent));
+    }
+}
+
+/// NET-1・NET-3・SEC-1・#5834: 証明できない・隔離つき・確定記録もある・読めない請求書のどれかなら、切り離しは断って何も変えない。
+#[test]
+fn net1_5834_detach_changes_nothing_it_cannot_prove() {
+    let other = "00000000000000000000000000000002";
+    let kept = |tag: &str, fx: &FailedAttach, expected: Outcome| {
+        let before = fx.files();
+        assert_eq!(detach(&fx.plugin, "web", FAILED), expected, "{tag}");
+        assert_eq!(fx.files(), before, "{tag}");
+    };
+    for (tag, token, generation, quarantine, v3, reason) in [
+        (
+            "other-network",
+            "fandhe-net:web:2:0:0",
+            GENERATION,
+            0,
+            true,
+            "record is from another network",
+        ),
+        (
+            "other-connection",
+            TOKEN,
+            other,
+            0,
+            true,
+            "netns pin ownership not proven (FAILED_PRECONDITION)",
+        ),
+        (
+            "quarantine",
+            TOKEN,
+            GENERATION,
+            1,
+            true,
+            "address or port rules are held",
+        ),
+        (
+            "v1",
+            TOKEN,
+            GENERATION,
+            0,
+            false,
+            "record has no netns directory identity",
+        ),
+    ] {
+        let fx = FailedAttach::new(tag);
+        fx.save_claim(token, generation, quarantine, v3);
+        kept(tag, &fx, claim_kept(reason));
+    }
+
+    let fx = FailedAttach::new("still-member");
+    fx.save_claim(TOKEN, GENERATION, 0, true);
+    fx.with_guard(|g| g.commit_member(&member(&fx.pins())).expect("commit member"));
+    kept(
+        "still-member",
+        &fx,
+        failure(
+            ErrorCode::FailedPrecondition,
+            "endpoint has a pending reclaim record: endpoint with a pending reclaim record is still a \
+             member; manual reclaim required (FAILED_PRECONDITION)",
+        ),
+    );
+
+    // 読めないのがほかのコンテナの請求書でも断る。
+    let fx = FailedAttach::new("unreadable");
+    fx.save_claim(TOKEN, GENERATION, 0, true);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(fx.claims().join("c9"))
+        .expect("broken claim");
+    let before = fx.files();
+    let (code, message) = detach(&fx.plugin, "web", FAILED).expect_err("unreadable");
+    assert_eq!(code, ErrorCode::Internal, "{message}");
+    assert!(message.starts_with("DATA_LOSS: "), "{message}");
+    assert_eq!(fx.files(), before);
 }

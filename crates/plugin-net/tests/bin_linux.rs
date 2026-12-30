@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 2 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 4 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -12,19 +12,28 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fandhe_container_core::observability::OpRecorder;
+use fandhe_container_core::traits::{
+    self, AttachRequest, ContainerId, DeleteNetworkRequest, DetachRequest, NetworkPlugin as _,
+};
 use fandhe_container_net::error::NetErrorCode;
 use fandhe_container_net::netlink_route::IpPrefix;
-use fandhe_container_net::network::{NetworkName, NetworkResourceNames};
-use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
+use fandhe_container_net::netns::reuse_netns_id_of_for_test;
+use fandhe_container_net::network::{FailedAttachClaim, NetworkName, NetworkResourceNames};
+use fandhe_container_net::network_store::{
+    MemberIntent, NetworkDefinition, NetworkLockGuard, NetworkStore,
+};
 use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
 use fandhe_container_plugin::{
     NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkNetnsBody,
     NetworkRequest, NetworkResponse, NetworkRpcNetnsPath, PLUGIN_SOCKET_ENV, PluginErrorCode,
     RuntimeId, UdsStream,
 };
-use fandhe_container_plugin_net::recorded::netns_dir;
+use fandhe_container_plugin_net::recorded::{RecordedNetwork, netns_dir};
+use fandhe_container_plugin_net::rpc::RpcNetwork as _;
 use support::{
     Host, assert_disconnected, attach, attach_container, call, cidr, create, delete, detach, name,
 };
@@ -115,6 +124,22 @@ fn bridge_definition(name: &str) -> NetworkDefinition {
 fn require_fresh_ns(kind: &str) {
     let ns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/{kind}")).expect("namespace");
     assert_ne!(ns("self"), ns("1"), "run in a fresh {kind} namespace");
+}
+
+/// 外部コマンドを期限つきで実行し、成功を確かめる。
+#[track_caller]
+fn run(program: &str, args: &[&str]) {
+    let out = reap::output_within(Command::new(program).args(args), DEADLINE).expect(program);
+    assert!(out.status.success(), "{program} {args:?}: {out:?}");
+}
+
+/// 新しい network・mount namespace にいることを確かめ、マウントを private にする。net は shared なマウントの上に pin を
+/// 置かない。製品で private にするのは起動側（#5832）。
+#[track_caller]
+fn enter_private_mounts() {
+    require_fresh_ns("net");
+    require_fresh_ns("mnt");
+    run("mount", &["--make-rprivate", "/"]);
 }
 
 type Reply = Result<NetworkResponse, (PluginErrorCode, String)>;
@@ -308,14 +333,7 @@ fn net1_4723_network_outlives_the_plugin_that_created_it() {
 #[test]
 #[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #4724"]
 fn net1_4724_attach_is_detached_by_another_plugin_process() {
-    require_fresh_ns("net");
-    require_fresh_ns("mnt");
-    // net は shared なマウントの上に pin を置かない。製品で private にするのは起動側（#5832）。
-    let mut private = Command::new("mount");
-    private.args(["--make-rprivate", "/"]);
-    let out = reap::output_within(&mut private, DEADLINE).expect("mount");
-    assert!(out.status.success(), "{out:?}");
-
+    enter_private_mounts();
     let host = Host::bind();
     let root = host.state_root();
     define(&root, &bridge_definition("web"));
@@ -392,6 +410,181 @@ fn net1_4724_attach_is_detached_by_another_plugin_process() {
     assert_eq!(bridges(), Vec::<String>::new());
     let ops = close(s, running);
     assert_eq!(count(&ops, "net.rpc.detach"), Some((1, 1)));
+}
+
+/// `web` の排他ロックを取って `run` を呼ぶ。
+fn with_guard<T>(root: &Path, run: impl FnOnce(&NetworkLockGuard<'_>) -> T) -> T {
+    let store = NetworkStore::open(root).expect("store");
+    let global = store.lock_global_exclusive().expect("global lock");
+    let web = NetworkName::new("web").expect("name");
+    run(&global.lock_network(&web).expect("lock"))
+}
+
+/// 接続済みの c1（唯一のメンバー）の記録を、接続の失敗が残す形（請求書と、`intent` なら意図記録）へ置き換える。
+/// 接続の所有トークン（host veth の別名）を返す。
+fn fail_attach(root: &Path, intent: bool) -> String {
+    let pins = netns_dir(root);
+    with_guard(root, |guard| {
+        let member = guard.members().expect("members").remove(0);
+        let (token, generation) = member.token().split_once("/ep/c1/g/").expect("token");
+        let dir = std::fs::metadata(&pins).expect("netns dir");
+        let owner = std::fs::read_to_string(pins.join(".owned/c1")).expect("owner record");
+        let field = |key| owner.lines().find_map(|l| l.strip_prefix(key)).expect(key);
+        let claim = FailedAttachClaim::from_record(&format!(
+            "fandhe-net-attach-claim v3\nnetwork=web\nendpoint=c1\ntoken={token}\n\
+             generation={generation}\nveth=1\nnetns=1\npin={}:{}\nquarantine=0\npin-dir={}:{}\n",
+            field("file="),
+            field("serial="),
+            dir.dev(),
+            dir.ino()
+        ))
+        .expect("claim");
+        guard.save_reclaim_attach(&claim).expect("save claim");
+        assert!(guard.remove_member(member.id()).expect("remove member"));
+        if intent {
+            let intent = MemberIntent::new(
+                member.id().clone(),
+                member.endpoint().clone(),
+                member.address(),
+                member.token(),
+            )
+            .and_then(|i| i.with_netns_dir(&pins))
+            .and_then(|i| i.with_netns_dir_id((dir.dev(), dir.ino())))
+            .expect("intent");
+            guard.write_member_intent(&intent).expect("write intent");
+        }
+        member.token().to_owned()
+    })
+}
+
+/// c1 の veth・pin・所有記録・請求書・意図記録が残っていない。
+#[track_caller]
+fn assert_c1_is_gone(root: &Path) {
+    let pins = netns_dir(root);
+    assert!(!pins.join("c1").exists() && !pins.join(".owned/c1").exists());
+    with_guard(root, |guard| {
+        assert_eq!(guard.reclaim_records().expect("reclaim").attach, []);
+        assert_eq!(guard.member_intents().expect("intents"), []);
+    });
+}
+
+/// NET-1・SEC-1・REPAIR-4・#5834（実機前提）: 接続の失敗の請求書が残っても、RPC だけで再接続とネットワークの削除ができる。
+/// 切り離しは実物の veth・mount 済みの pin・所有記録・請求書を消し、意図記録も残っていれば続けて片付ける。名前を変えられた
+/// veth も所有トークンで見つけて消し、どれが自分のものか決められなければ、成功と答えず請求書を残す。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #5834"]
+fn net1_5834_failed_attach_is_reclaimed_over_rpc() {
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
+    let mut id = 1;
+    let mut rpc = |body| {
+        id += 1;
+        call(&mut s, id, body)
+    };
+    for (intent, renamed) in [(false, false), (true, false), (false, true)] {
+        rpc(attach("web")).expect("attach");
+        let token = fail_attach(&root, intent);
+        let veth = links(VETH_PREFIX);
+        assert_eq!(veth.len(), 1);
+        assert_eq!(
+            rpc(attach("web")),
+            failure(
+                PluginErrorCode::FailedPrecondition,
+                "endpoint has a pending reclaim record"
+            )
+        );
+        assert_eq!(
+            rpc(delete("web")),
+            failure(
+                PluginErrorCode::FailedPrecondition,
+                "network has pending reclaim records"
+            )
+        );
+        if renamed {
+            run("ip", &["link", "set", &veth[0], "down"]);
+            run("ip", &["link", "set", &veth[0], "name", "moved0"]);
+            run("ip", &["link", "add", "moved1", "type", "bridge"]);
+            run("ip", &["link", "set", "moved1", "alias", &token]);
+            assert_eq!(
+                rpc(detach("web")),
+                failure(
+                    PluginErrorCode::FailedPrecondition,
+                    "endpoint has a pending reclaim record: unfinished attach left resources: \
+                     host veth ownership token is on several links; manual reclaim required \
+                     (FAILED_PRECONDITION)"
+                )
+            );
+            assert_eq!(links("moved").len(), 2);
+            assert!(netns_dir(&root).join("c1").exists());
+            with_guard(&root, |guard| {
+                assert_eq!(guard.reclaim_records().expect("reclaim").attach.len(), 1);
+            });
+            run("ip", &["link", "set", "moved1", "alias", ""]);
+        }
+
+        rpc(detach("web")).expect("detach");
+        assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
+        assert_eq!(links("moved0"), Vec::<String>::new());
+        assert_c1_is_gone(&root);
+        assert_eq!(
+            rpc(detach("web")),
+            failure(PluginErrorCode::NotFound, "member not found")
+        );
+    }
+    let Ok(NetworkResponse::Attached(again)) = rpc(attach("web")) else {
+        panic!("attach after the reclaim");
+    };
+    assert_eq!(again.address, cidr("10.89.1.2", 24));
+    rpc(detach("web")).expect("detach the member");
+    rpc(delete("web")).expect("delete");
+    assert_eq!(bridges(), Vec::<String>::new());
+    let ops = close(s, running);
+    assert_eq!(count(&ops, "net.rpc.detach"), Some((4, 4)));
+    assert_eq!(count(&ops, "network.attach.reclaim_recorded"), Some((3, 1)));
+}
+
+/// NET-1・SEC-1・REPAIR-4・#5834（実機前提）: 別のプロセスが作った pin の netns が、切り離すプロセスに残る古い pin の記録と
+/// 同じ番号でも、正しい請求書があれば回収する。古い pin の切り離しも続けてできる。
+///
+/// 番号の使い回しはカーネル任せで待てないので、net の試験専用の入口で古い記録へ番号を書いて起こす。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #5834"]
+fn net1_5834_claim_of_another_process_is_reclaimed_despite_a_stale_pin_record() {
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
+    call(&mut s, 2, attach("web")).expect("attach c1");
+    close(s, running);
+    fail_attach(&root, false);
+
+    // このプロセスが作った pin のマウントだけを外から外し、pin ファイルとメモリの記録を残す（netns と veth は消える）。
+    let plugin = RecordedNetwork::new(root.clone(), Arc::new(OpRecorder::new()));
+    let web = || traits::NetworkName::new("web").expect("name");
+    let id = |id| ContainerId::new(id).expect("id");
+    let old = netns_dir(&root).join("old");
+    let request = AttachRequest::new(web(), id("old"));
+    plugin.attach_member(&request).expect("attach old");
+    run("umount", &[old.to_str().expect("utf8")]);
+    reuse_netns_id_of_for_test(&old, &netns_dir(&root).join("c1")).expect("reuse the netns id");
+
+    let detach = |container| plugin.detach_member(&DetachRequest::new(web(), id(container)));
+    detach("c1").expect("detach c1");
+    assert_c1_is_gone(&root);
+    detach("old").expect("detach old");
+    assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
+    plugin
+        .delete_network(&DeleteNetworkRequest::new(web()))
+        .expect("delete");
 }
 
 /// PLUG-1・REPAIR-2: 壊れたフレーム・上限超過・復号できない本体は、応答せずに切断して終了コード 4 になる。

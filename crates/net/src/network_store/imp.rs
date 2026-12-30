@@ -118,6 +118,24 @@ fn acquire(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SYNC_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// このスレッドの、次の `count` 回のディレクトリの同期を失敗させる（試験用）。
+#[cfg(test)]
+pub(crate) fn fail_next_syncs(count: u32) {
+    SYNC_FAILURES.set(count);
+}
+
+#[cfg(test)]
+fn take_sync_failure() -> bool {
+    let left = SYNC_FAILURES.get();
+    SYNC_FAILURES.set(left.saturating_sub(1));
+    left > 0
+}
+
 /// 検査済みのディレクトリ fd。子要素はこの fd 起点で開く。
 #[derive(Debug)]
 struct Dir {
@@ -135,6 +153,10 @@ impl Dir {
     }
 
     fn sync(&self) -> Result<(), NetError> {
+        #[cfg(test)]
+        if take_sync_failure() {
+            return Err(err(NetErrorCode::Internal, "injected sync failure"));
+        }
         self.file
             .sync_all()
             .map_err(|e| map_io(&e, "failed to sync network store directory"))

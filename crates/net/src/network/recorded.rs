@@ -49,11 +49,11 @@
 //!   `detach_member_recorded` で回収に収束できる（同じ endpoint の請求書が残るときを除く）
 //!
 //! # 未実装範囲（REPAIR-3）
-//! - 記録の無い孤児 veth（意図記録も無いもの）の回収（link の全件 dump が前提）。残った `realized.intent` /
+//! - 記録の無い孤児 veth（意図記録も無いもの）の回収。残った `realized.intent` /
 //!   `members-intent/*` の照合は `network::reconcile` が Linux ラッパーの先頭で行う
 //! - 同じ boot で network namespace だけ違う記録の detach（資源が別 namespace で生きうる。手動回収）
-//! - `@networks` の経路で保留中の請求書を回収する `reclaim_attach_recorded` は、まだどこからも呼ばれない（結線は
-//!   後続。#5834）。請求書が残る間は、その endpoint の接続・切り離しと、ネットワークの削除を断る
+//! - 請求書が残る間、その endpoint の接続・切り離しと、ネットワークの削除は断る（自動では回収しない）。呼び出し側が先に
+//!   `reclaim_attach_recorded` を呼ぶ（plugin-net の切り離しがそうする）
 //!
 //! # 再起動後の PortRegistry の組み直し（NET-3・REPAIR-4・REPAIR-5）
 //! `rebuild_port_registry_recorded` が、全ネットワークのメンバー記録の `publish` 行（Active・解除中・墓標のすべて）と、
@@ -828,9 +828,10 @@ where
 ///
 /// - 前提: `run` は、残りの全部を請求書の接続のものと証明してから消す（`reconcile::reclaim_claimed_attach`）
 /// - 戻り値: `run` の報告。請求書は消してある。意図記録が残っていれば触らず、記録だけからの切り離しに任せる
-/// - エラー: 請求書が無ければ `NotFound`。排他ロックでない・世代が違う・確定記録がある（稼働中の資源も証明に通る）
-///   ときは `run` を呼ばずに断る。`run` か請求書の削除に失敗したら請求書を残す（再実行で収束する）。`Uncommitted` は
-///   資源を片付けた後の失敗で、削除の同期だけの失敗なら請求書はもう無い（再実行の `NotFound` は回収済み）
+/// - エラー: 請求書が無ければ、置き場の同期をやり直してから `NotFound`（同期の失敗はその分類の `Store`）。排他ロックでない・
+///   世代が違う・確定記録がある（稼働中の資源も証明に通る）ときは `run` を呼ばずに断る。`run` か請求書の削除に失敗したら
+///   請求書を残す（再実行で収束する）。`Uncommitted` は資源を片付けた後の失敗で、削除の同期だけの失敗なら請求書はもう無い
+///   （再実行の `NotFound` は、削除の永続化まで済んだ回収済み）
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn reclaim_attach_recorded_with<E, F>(
     host: &HostGeneration,
@@ -862,16 +863,14 @@ where
     require_exclusive_guard(guard)?;
     let realized = require_settled_current(guard, host)?;
     let claims = guard.reclaim_records().map_err(RecordedError::Store)?;
-    let claim = claims
-        .attach
-        .iter()
-        .find(|c| c.endpoint() == endpoint)
-        .ok_or_else(|| {
-            RecordedError::Store(NetError::new(
-                NetErrorCode::NotFound,
-                "endpoint has no pending reclaim record",
-            ))
-        })?;
+    let Some(claim) = claims.attach.iter().find(|c| c.endpoint() == endpoint) else {
+        // 前の呼び出しが、削除の同期だけに失敗していた可能性がある。
+        guard.sync_reclaim_attach().map_err(RecordedError::Store)?;
+        return Err(RecordedError::Store(NetError::new(
+            NetErrorCode::NotFound,
+            "endpoint has no pending reclaim record",
+        )));
+    };
     let members = guard.members().map_err(RecordedError::Store)?;
     if members.iter().any(|m| m.endpoint() == endpoint) {
         return Err(RecordedError::Store(precondition(
@@ -1673,7 +1672,7 @@ mod linux {
     ///
     /// 手順・関門・失敗時の規則は `reclaim_attach_recorded_with`、証明の条件は `docs/design/network-wiring.md` の D11。
     /// `netns_dir` は接続時と同じ呼び出し側の固定設定、`timeout` は回収全体の 1 つの期限（REPAIR-5）。
-    /// `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` は呼び出し側の責務。まだ呼び出し元は無い（REPAIR-3）。
+    /// `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` は呼び出し側の責務。
     pub fn reclaim_attach_recorded(
         route: &NetlinkRouteSocket,
         nft: &NetlinkNetfilterSocket,

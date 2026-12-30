@@ -12,12 +12,14 @@
 //!   超えうる。途中で止められても意図記録が残り、次の作成・削除の先頭の照合が所有トークンで完了か巻き戻しを行う（接続は確定記録が
 //!   あるときだけ照合し、無ければ照合せずに断る）。起動側は期限切れを「結果不明」として扱う
 //! - 回収できない場合: 所有を証明できない資源（bridge に別名を付ける前に止められたものを含む）、別の boot・network namespace の
-//!   意図記録、作成・接続の失敗で残った請求書、つないだままホストが再起動したコンテナの記録（#5834）。どれも触れずに `FAILED_PRECONDITION` で止まる（手動回収。
+//!   意図記録、作成の失敗で残った請求書、つないだままホストが再起動したコンテナの記録（#5834）。どれも触れずに `FAILED_PRECONDITION` で止まる（手動回収。
 //!   `docs/setup/network-reclaim-recovery.md`）
 //! - 接続のやり直し: 記録が残る間は `ALREADY_EXISTS`。切り離してからやり直す。意図記録だけが残るとき（接続の途中で落ちた）の
 //!   切り離しは、自分のものと証明できた veth・netns だけを消す。できなければ何も消さずに `FAILED_PRECONDITION`（手動回収）
 //! - 1 つのコンテナがつなげるネットワークは 1 つ。netns の pin をコンテナの ID で置くため、2 つ目への接続は `ALREADY_EXISTS`
 //! - 切り離し: 記録だけで行うため、接続したのと別のプロセスでもできる。別の boot の記録は `FAILED_PRECONDITION`
+//! - 接続の失敗で残った請求書: 切り離しが、残りの全部を自分のものと証明できたときだけ片付ける。残る間は、接続とネットワークの
+//!   削除を断る（応答の表は `docs/design/network-wiring.md` の D11「請求書の回収」）
 //! - 未実装（REPAIR-3）: `NetworkPlugin` の create_netns・attach・publish_port・detach は `UNIMPLEMENTED`。RPC の接続・切り離しは
 //!   契約の違う `RpcNetwork` で受ける。固定アドレスの指定も `UNIMPLEMENTED`
 
@@ -26,6 +28,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::traits::{
@@ -40,9 +43,11 @@ use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
 use fandhe_container_net::netns::ContainerNetns;
 use fandhe_container_net::network::recorded::{
     RecordedError, attach_container_recorded, create_network_recorded, delete_network_recorded,
-    detach_member_recorded, require_no_attach_claim,
+    detach_member_recorded, reclaim_attach_recorded, require_no_attach_claim,
 };
-use fandhe_container_net::network::{ContainerAttachSpec, NetworkCreateSpec, PortRegistry};
+use fandhe_container_net::network::{
+    ContainerAttachSpec, DeleteStep, NetworkCreateSpec, NetworkDeleteError, PortRegistry,
+};
 pub use fandhe_container_net::network_store::netns_dir;
 use fandhe_container_net::network_store::{
     HostGeneration, InstallMode, MemberId, NetworkDefinition, NetworkLockGuard, NetworkStore,
@@ -242,31 +247,113 @@ impl RpcNetwork for RecordedNetwork {
         })
     }
 
+    /// 接続の失敗の請求書が残っていれば先に回収し、続けて確定記録か意図記録を片付ける。期限は両方で 1 つ（REPAIR-5）。
     fn detach_member(&self, req: &DetachRequest) -> Result<DetachResponse, TraitError> {
         let endpoint = to_endpoint(req.container())?;
         let member = MemberId::new(req.container().as_str()).map_err(store_error)?;
+        let dir = netns_dir(&self.state_root);
         self.with_locked(req.network(), |_, guard| {
-            // メンバーの記録が無くても、請求書が残る間は「接続していない」（`NotFound`）と答えない。
-            require_no_attach_claim(guard, &endpoint).map_err(store_error)?;
-            let (route, nft) = self.open_sockets()?;
-            detach_member_recorded(
+            let started = Instant::now();
+            let remaining = || NETSETUP_OPERATION_BUDGET.saturating_sub(started.elapsed());
+            let claims = guard.reclaim_records().map_err(store_error)?.attach;
+            let claimed = claims.iter().any(|c| c.endpoint() == &endpoint);
+            let sockets = self.open_sockets();
+            let (route, nft) = match claimed {
+                true => sockets.map_err(|e| claim_kept(e.message(), e.code().as_str()))?,
+                false => sockets?,
+            };
+            if claimed {
+                reclaim_claim(|| {
+                    reclaim_attach_recorded(&route, &nft, guard, &endpoint, &dir, remaining())
+                })?;
+            }
+            let outcome = match detach_member_recorded(
                 &route,
                 &nft,
                 guard,
                 &member,
-                &netns_dir(&self.state_root),
+                &dir,
                 // 受け口はポートを公開しないので、解放する予約は無い。
                 &mut PortRegistry::new(),
-                NETSETUP_OPERATION_BUDGET,
-            )
-            .map(|_| DetachResponse::new())
-            .map_err(|e| {
-                absent_or_recorded_error(guard, e, |e| {
-                    with_leftover(net_error_to_trait(&e.error), e.report.leftover.len())
-                })
-            })
+                remaining(),
+            ) {
+                Ok(_) => Ok(DetachResponse::new()),
+                // 請求書だけが残っていた。その回収で切り離しは済んでいる。
+                Err(RecordedError::Store(e)) if claimed && e.code() == NetErrorCode::NotFound => {
+                    Ok(DetachResponse::new())
+                }
+                Err(e) => {
+                    let e = absent_or_recorded_error(guard, e, |e| {
+                        with_leftover(net_error_to_trait(&e.error), e.report.leftover.len())
+                    });
+                    Err(match claimed && e.code() != ErrorCode::FailedPrecondition {
+                        true => partly_reclaimed(e.message(), e.code().as_str()),
+                        false => e,
+                    })
+                }
+            };
+            done_after_sync(outcome, || guard.sync_reclaim_attach())
         })
     }
+}
+
+/// 「済んだ」と読める切り離しの結果（成功と `NotFound`）を、請求書の置き場の同期が通ったときだけ返す。
+///
+/// 前の切り離しが請求書を消した後の同期に失敗していると、請求書はもう見えないが、クラッシュの後に戻りうる。同期できなければ
+/// `Internal`（もう一度頼む）にする。ほかの失敗は「済んだ」と読めないので、そのまま返す。
+fn done_after_sync<T>(
+    outcome: Result<T, TraitError>,
+    sync: impl FnOnce() -> Result<(), NetError>,
+) -> Result<T, TraitError> {
+    if outcome
+        .as_ref()
+        .map_or_else(|e| e.code() == ErrorCode::NotFound, |_| true)
+    {
+        sync().map_err(|e| partly_reclaimed(e.message(), e.code().as_str()))?;
+    }
+    outcome
+}
+
+/// 残っていた請求書を `reclaim` で回収する。呼び出し元は、請求書があることをロックの下で確かめてから呼ぶ。
+///
+/// - 戻り値: 資源と請求書が残っていない。請求書の削除の同期だけに失敗したときは 1 回だけやり直す。やり直しの `NotFound` は、
+///   net が置き場を同期し直してから返すので回収済みとする（同期がまた失敗すれば `Internal`）
+/// - エラー: 証明を終える前なら `FailedPrecondition`（期限切れを含む。何も消していない）、消す段に入った後の失敗は `Internal`
+///   （再実行で収束する）
+fn reclaim_claim<N, T>(
+    mut reclaim: impl FnMut() -> Result<T, RecordedError<Box<NetworkDeleteError<N>>, T>>,
+) -> Result<(), TraitError> {
+    let error = match reclaim() {
+        Ok(_) => return Ok(()),
+        Err(RecordedError::Store(e)) => return Err(claim_kept(e.message(), e.code().as_str())),
+        Err(RecordedError::Op(e)) if e.step == DeleteStep::Validate => {
+            return Err(claim_kept(e.error.message(), e.error.code().as_str()));
+        }
+        Err(RecordedError::Uncommitted { .. }) => match reclaim() {
+            Ok(_) => return Ok(()),
+            Err(RecordedError::Store(e)) if e.code() == NetErrorCode::NotFound => return Ok(()),
+            Err(e) => e,
+        },
+        Err(e) => e,
+    };
+    let e = recorded_error(error, |e| net_error_to_trait(&e.error));
+    Err(partly_reclaimed(e.message(), e.code().as_str()))
+}
+
+/// 請求書の接続の残りを、何も消さずに断るときの失敗。
+fn claim_kept(reason: &str, code: &str) -> TraitError {
+    TraitError::new(
+        ErrorCode::FailedPrecondition,
+        format!("endpoint has a pending reclaim record: {reason} ({code})"),
+    )
+}
+
+/// 所有を証明して、消す段に入った後の失敗。残りの記録があるので、同じ切り離しの再実行で続きから片付く。
+fn partly_reclaimed(reason: &str, code: &str) -> TraitError {
+    TraitError::new(
+        ErrorCode::Internal,
+        format!("failed to finish reclaiming the endpoint: {reason} ({code}); retry the detach"),
+    )
 }
 
 /// netns の置き場を `0700` で作る。既にあるときの種別・所有者・権限は net が pin の前に検査する（SEC-1）。
@@ -466,5 +553,86 @@ mod tests {
             ]
             .map(|(code, message)| (code, message.to_owned()))
         );
+    }
+
+    /// NET-1・REPAIR-4・#5834: 資源を消した後に請求書を消せたか分からないときは 1 回だけやり直す。もう無く、置き場の同期も
+    /// 通った（`NotFound`）なら回収済み、同期の失敗を含むほかの失敗は消した後なので `Internal`。1 回目の失敗なら何も消して
+    /// いないので、分類によらず `FailedPrecondition`。
+    #[test]
+    fn net1_5834_uncommitted_reclaim_is_retried_once() {
+        type Reclaim = Result<(), RecordedError<Box<NetworkDeleteError>, ()>>;
+        let store = |code| -> Reclaim { Err(RecordedError::Store(NetError::new(code, "why"))) };
+        let uncommitted = || -> Reclaim {
+            Err(RecordedError::Uncommitted {
+                error: NetError::new(NetErrorCode::Internal, "sync failed"),
+                value: Box::new(()),
+            })
+        };
+        let kept = |code| {
+            let message = format!("endpoint has a pending reclaim record: why ({code})");
+            Err((ErrorCode::FailedPrecondition, message))
+        };
+        let partly = |reason: &str| {
+            let message =
+                format!("failed to finish reclaiming the endpoint: {reason}; retry the detach");
+            Err((ErrorCode::Internal, message))
+        };
+        for (results, expected) in [
+            (vec![Ok(())], Ok(())),
+            (vec![uncommitted(), Ok(())], Ok(())),
+            (vec![uncommitted(), store(NetErrorCode::NotFound)], Ok(())),
+            // 請求書はもう無いが、置き場の同期がまた失敗した。
+            (
+                vec![uncommitted(), store(NetErrorCode::Internal)],
+                partly("why (INTERNAL)"),
+            ),
+            (
+                vec![uncommitted(), store(NetErrorCode::Timeout)],
+                partly("why (TIMEOUT)"),
+            ),
+            (
+                vec![uncommitted(), uncommitted()],
+                partly(
+                    "network was changed but its record was not committed: sync failed (INTERNAL) \
+                     (INTERNAL)",
+                ),
+            ),
+            (vec![store(NetErrorCode::Timeout)], kept("TIMEOUT")),
+            (vec![store(NetErrorCode::NotFound)], kept("NOT_FOUND")),
+        ] {
+            let mut results = results.into_iter();
+            let outcome = reclaim_claim(|| results.next().expect("one retry at most"))
+                .map_err(|e| (e.code(), e.message().to_owned()));
+            assert_eq!(outcome, expected);
+            assert!(results.next().is_none(), "every result must be consumed");
+        }
+    }
+
+    /// NET-1・REPAIR-4・#5834: 頼み直した切り離しは、請求書の置き場を同期できるまで、成功とも `NotFound` とも答えない。
+    /// 「済んだ」と読めない失敗は、同期せずにそのまま返す。
+    #[test]
+    fn net1_5834_detach_is_not_done_until_the_reclaim_is_synced() {
+        let error = |code| Err(TraitError::new(code, "why"));
+        let unsynced = "failed to finish reclaiming the endpoint: sync failed (INTERNAL); \
+                        retry the detach";
+        for (outcome, on_failure) in [
+            (Ok(()), Some(unsynced)),
+            (error(ErrorCode::NotFound), Some(unsynced)),
+            (error(ErrorCode::FailedPrecondition), None),
+            (error(ErrorCode::Internal), None),
+        ] {
+            let plain =
+                |r: Result<(), TraitError>| r.map_err(|e| (e.code(), e.message().to_owned()));
+            let same = plain(outcome.clone());
+            assert_eq!(plain(done_after_sync(outcome.clone(), || Ok(()))), same);
+            let failed = done_after_sync(outcome, || {
+                Err(NetError::new(NetErrorCode::Internal, "sync failed"))
+            });
+            let expected = match on_failure {
+                Some(message) => Err((ErrorCode::Internal, message.to_owned())),
+                None => same,
+            };
+            assert_eq!(plain(failed), expected);
+        }
     }
 }

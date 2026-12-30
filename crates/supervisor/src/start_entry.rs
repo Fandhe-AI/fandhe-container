@@ -772,9 +772,10 @@ fn release_logged(deps: &mut dyn StartDeps) -> bool {
 
 /// 接続の片付けに人の手が要り得ることと、手順書の場所を知らせる 1 行（固定語彙だけ。NET-1・REPAIR-4・D12）。
 /// 終わった後の切り離しの失敗でも出すので、start し直せないコンテナへの対処も含める。
+/// 接続は無くネットワークの作成の途中の記録だけが残るときも、plugin の応答では見分けられず出すので、両方を挙げる。
 fn network_left_line(code: ErrorCode) -> String {
     format!(
-        "{{\"component\":\"supervisor\",\"event\":\"network_attachment_left\",\"code\":\"{}\",\"detail\":\"the network attachment may remain; start the container again, or another one on the same network if this one has stopped, or see docs/setup/network-reclaim-recovery.md\"}}",
+        "{{\"component\":\"supervisor\",\"event\":\"network_attachment_left\",\"code\":\"{}\",\"detail\":\"the network attachment, or records of an unfinished network creation, may remain; start the container again, or another one on the same network if this one has stopped, or see docs/setup/network-reclaim-recovery.md\"}}",
         code.as_str()
     )
 }

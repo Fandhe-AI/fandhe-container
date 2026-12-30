@@ -164,7 +164,7 @@ boot ID の不一致だけは信用しない。記録の改ざんや、nftables.
 - (b) 再起動後の請求書（`pending-reclaim/*`）と、前の世代の `members-intent/*` が残ると `delete_recorded_with` は断る（reconcile は世代が違うと掃除しない）。接続の失敗の請求書は、再起動の前なら plugin-net の切り離しが回収する（#5834）。再起動をまたいだものは手動回収のまま
 - (c) 同じ boot で netns が違う記録、置き場に pin が残る場合、カーネルに同名の資源がある場合は手動回収のまま（`docs/setup/network-reclaim-recovery.md`）
 - 3 の代案「`member not found` のとき、生きた `AttachedContainer` から請求書を作って保存してから破棄する」も検討したが、採らない。保存した請求書は消費する結線（#3075 系）が無いまま `delete_network` とその endpoint の `detach_member_recorded` を止めるうえ、誤った ID の呼び出しで生きたメンバーの資源を消しうる。再評価の条件は、#3075 系で `@networks` の請求書の回収が結線された後とする
-- supervisor（#3074）・plugin-cri（#3075）から本入口を呼ぶ結線は後続。実機（root）での照合は `network_publish_record_privileged` の (10)。実行は #1626 に足す（人間担当）
+- 本入口は plugin-net の切り離しの RPC が呼ぶ（#5834。どの記録を回すかと応答は [network-wiring.md](network-wiring.md) の D11「ホストの再起動の後の切り離し」）。plugin-cri（#3075）から呼ぶ結線は後続。実機（root）での照合は `network_publish_record_privileged` の (10)。実行は #1626 に足す（人間担当）
 
 ## netns の pin の所有記録（#2824）
 

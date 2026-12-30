@@ -8,6 +8,7 @@ use super::*;
 use crate::instrument::NetOpOutcome;
 use crate::instrument::testing::Collect;
 use crate::network::FailedAttachClaim;
+use crate::network_store::NetnsIdentity;
 
 /// 前の boot を表す boot ID（現在の boot ID とは必ず違う固定値）。
 const OLD_BOOT: &str = "00000000-0000-4000-8000-000000000000";
@@ -628,4 +629,169 @@ fn net3_repair4_3412_after_reboot_record_removal_failure_converges() {
     assert!(r.is_ok());
     assert_eq!(n.members().unwrap().len(), 1);
     assert_eq!(reg.len(), 2);
+}
+
+/// NET-1・REPAIR-4・#5834: 意図記録も残るメンバーは、意図記録を先に消す。確定記録の削除だけが失敗しても確定記録が残り、
+/// 再実行で両方が消える（意図記録だけが残ると、再起動の後は片付ける入口が無い）。
+#[test]
+fn net1_repair4_5834_after_reboot_removes_the_intent_before_the_record() {
+    let t = Tmp::new("reboot-intent-order");
+    attach_two_in_old_boot(&t);
+    let store = NetworkStore::open(&t.0).unwrap();
+    let g = store.lock_global_exclusive().unwrap();
+    let n = g.lock_network(&name()).unwrap();
+    unfinished(&n, "c2", "c2", 3);
+    let left = || {
+        (
+            n.members().unwrap().len(),
+            n.has_member_intent(&mid("c2")).unwrap(),
+        )
+    };
+    assert_eq!(left(), (2, true));
+    let members = find_members_dir(&t.0).expect("members dir");
+    let mut reg = reserved();
+    let r = after_reboot_injecting(&n, "c2", &mut reg, || set_mode(&members, 0o500));
+    set_mode(&members, 0o700);
+    assert!(matches!(r, Err(RecordedError::Uncommitted { .. })));
+    assert_eq!(left(), (2, false));
+    assert!(after_reboot_injecting(&n, "c2", &mut reg, || {}).is_ok());
+    assert_eq!(left(), (1, false));
+}
+
+/// 再起動後の入口へ回せるかの判定の結果（`Err` は分類と文言）。
+fn check(
+    n: &NetworkLockGuard<'_>,
+    host: &HostGeneration,
+    id: &str,
+    dir: &str,
+) -> Result<(), (NetErrorCode, String)> {
+    let endpoint = EndpointId::new(id).unwrap();
+    check_detach_after_reboot_with(host, n, &mid(id), &endpoint, Path::new(dir))
+        .map_err(|e| (e.code(), e.message().to_owned()))
+}
+
+/// NET-1・SEC-1・#5834: 再起動後の入口へ回すのは、別の boot の確定記録が揃っているか、記録が何も無いときだけ。同じ boot・
+/// 未完了の操作・請求書・意図記録だけ・解除の印・置き場やトークンの違い・読めない記録は、どれも回さない。
+#[test]
+fn net1_sec1_5834_only_provable_records_go_to_the_after_reboot_path() {
+    let refused = |message: &str| Err((NetErrorCode::FailedPrecondition, message.to_owned()));
+    let t = Tmp::new("reboot-check");
+    attach_two_in_old_boot(&t);
+    let store = NetworkStore::open(&t.0).unwrap();
+    let g = store.lock_global_exclusive().unwrap();
+    let n = g.lock_network(&name()).unwrap();
+    // c1 は墓標つき、c2 は公開なし、gone は記録なし。
+    for id in ["c1", "c2", "gone"] {
+        assert_eq!(check(&n, &host(), id, NETNS_DIR), Ok(()), "{id}");
+    }
+
+    let other_netns = HostGeneration::new(OLD_BOOT, NetnsIdentity::new(1, 2)).unwrap();
+    for now in [old_boot(), other_netns] {
+        for id in ["c1", "gone"] {
+            assert_eq!(
+                check(&n, &now, id, NETNS_DIR),
+                refused("network belongs to the current boot"),
+                "{id}"
+            );
+        }
+    }
+    assert_eq!(
+        check(&n, &host(), "c1", "/run/other-ns"),
+        refused("netns directory does not match the member record")
+    );
+
+    unfinished(&n, "half", "half", 9);
+    assert_eq!(
+        check(&n, &host(), "half", NETNS_DIR),
+        refused("unfinished attach belongs to another boot; manual reclaim required")
+    );
+    // 意図記録の有無を読めないときも「記録なし」とみなさない（root は権限で止まらないので、置き場をファイルに替える）。
+    let intents = t.0.join("@networks/web/members-intent");
+    let aside = t.0.join("aside");
+    std::fs::rename(&intents, &aside).unwrap();
+    std::fs::write(&intents, b"").unwrap();
+    check(&n, &host(), "gone", NETNS_DIR).expect_err("unreadable intents");
+    std::fs::remove_file(&intents).unwrap();
+    std::fs::rename(&aside, &intents).unwrap();
+
+    // 請求書は、確定記録があっても（c2）無くても（only）回さない。
+    for id in ["c2", "only"] {
+        n.save_reclaim_attach(&FailedAttachClaim::for_test(
+            name(),
+            EndpointId::new(id).unwrap(),
+            BRIDGE_TOKEN,
+            "0123456789abcdef0123456789abcdef",
+            true,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            check(&n, &host(), id, NETNS_DIR),
+            refused("endpoint has a pending reclaim record"),
+            "{id}"
+        );
+    }
+
+    let c1 = n.members().unwrap().remove(0);
+    n.replace_member(&c1.with_unpublishing(&web_publish()).unwrap())
+        .unwrap();
+    assert_eq!(
+        check(&n, &host(), "c1", NETNS_DIR),
+        refused("member has an unpublishing mark")
+    );
+    n.replace_member(&c1).unwrap();
+
+    let path = t.0.join("@networks/web/members/c1");
+    let good = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        good.replace(BRIDGE_TOKEN, &BRIDGE_TOKEN.replace('a', "b")),
+    )
+    .unwrap();
+    assert_eq!(
+        check(&n, &host(), "c1", NETNS_DIR),
+        Err((
+            NetErrorCode::DataLoss,
+            "member token does not belong to the network".to_owned()
+        ))
+    );
+    std::fs::write(&path, b"broken").unwrap();
+    for id in ["c1", "gone"] {
+        check(&n, &host(), id, NETNS_DIR).expect_err("unreadable member");
+    }
+    std::fs::write(&path, &good).unwrap();
+    assert_eq!(check(&n, &host(), "c1", NETNS_DIR), Ok(()));
+
+    n.write_realized_intent(
+        &RealizedIntent::new(
+            RealizedOp::Delete,
+            name(),
+            BRIDGE_TOKEN,
+            pfx([10, 0, 0, 0], 24),
+            pfx([10, 0, 0, 1], 24),
+            old_boot(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        check(&n, &host(), "c1", NETNS_DIR),
+        refused("network has an unreconciled operation")
+    );
+}
+
+/// NET-1・#5834: 作成の記録が無い・読めないネットワークは、別の boot とみなさない。
+#[test]
+fn net1_5834_a_missing_or_broken_realized_is_not_another_boot() {
+    let t = Tmp::new("reboot-check-realized");
+    attach_two_in_old_boot(&t);
+    let store = NetworkStore::open(&t.0).unwrap();
+    let g = store.lock_global_exclusive().unwrap();
+    let n = g.lock_network(&name()).unwrap();
+    let path = t.0.join("@networks/web/realized");
+    std::fs::write(&path, b"broken").unwrap();
+    check(&n, &host(), "gone", NETNS_DIR).expect_err("broken realized");
+    std::fs::remove_file(&path).unwrap();
+    check(&n, &host(), "gone", NETNS_DIR).expect_err("missing realized");
 }

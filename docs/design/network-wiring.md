@@ -295,6 +295,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
 | 証明した後、消す途中で失敗した（期限切れを含む） | `INTERNAL`（`failed to finish reclaiming the endpoint: ...`） | 請求書か意図記録。もう一度頼むと続きから片付く |
 | 証明できない（上の 1〜6 のどれかが欠ける。隔離つき、確定記録もある場合を含む）。証明を終える前に期限が切れた・権限が無い | `FAILED_PRECONDITION`（`endpoint has a pending reclaim record: <理由> (<コード>)`） | 全部。何も消さない |
 | 同じネットワークに読めない請求書が 1 件でもある | `INTERNAL`（`DATA_LOSS: ...`） | 全部。何も消さない |
+| 請求書の置き場を同期できない。請求書の無い切り離しでも起きる | `INTERNAL` | 切り離しは済んでいて、何も残らない。故障が直ってから頼み直すと `NOT_FOUND` |
 
 - 意図記録も残っていれば、請求書の回収に続けて片付ける。2 つの記録は別々に証明するので、請求書の分を片付けた後に意図記録の分を
   証明できないと、意図記録だけが残って `FAILED_PRECONDITION`（意図記録だけが残る場合と同じ文言）になる。期限は両方で 1 つ
@@ -309,6 +310,38 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   `network.store.reclaim_sync` に分け、請求書の書き込み・削除の件数（`network.store.reclaim_write`）を増やさない
 - 残余: 請求書を片付けた後の、確定記録の切り離しとネットワークの削除は、名前を変えられた veth・bridge を「無い」と取り違えうる（#6069）
 - 請求書もほかの記録も無いコンテナは、今までどおり `NOT_FOUND`
+
+#### ホストの再起動の後の切り離し（NET-1・SEC-1・ERR-1・REPAIR-4・REPAIR-5・#5834）
+
+コンテナをつないだままホストが再起動すると、記録だけが残る。plugin-net の切り離しは、記録が前の boot のものなら
+`detach_member_recorded_after_reboot`（#3412）へ回し、記録を片付ける。全部のコンテナを切り離せば、ネットワークの削除も通る。
+自動で片付くのは、**再起動の前に接続が済んでいたコンテナだけ**である。
+
+どちらの道へ回すかは `check_detach_after_reboot`（`crates/net/src/network/recorded/after_reboot.rs`）が、記録だけで決める。
+請求書の回収も世代の照合で断るので、判定はその前に置く。次の全部を確かめられたときだけ再起動後の道へ回し、1 つでも欠ける・
+読めないときは通常の道へ回す。通常の道は世代の照合で断るので、応答は変わらず、何も消えない。
+
+1. `realized.intent` が無く、`realized` の boot ID が今と違う（排他ロックは RPC の側が必ず取り、再起動後の道の先頭でも確かめる）
+2. 同じ endpoint の請求書が無い
+3. 確定記録があり、所有トークンがこのネットワークのもので、netns の置き場が固定設定と同じで、解除の印（`unpublishing`）つきの
+   公開が無い。または、確定記録も意図記録も無い
+
+| 場面（どれも `realized` の boot ID が今と違う） | 応答 | 残るもの |
+| ---- | ---- | ---- |
+| 確定記録があり、資源がもう無いと確かめて片付けた | 成功。ほかに記録が無ければネットワークを削除できる | なし |
+| そのコンテナの記録が何も無い | `NOT_FOUND` | 何も変えない |
+| 確かめる途中か片付けの途中で失敗した | 原因どおり（`PERMISSION_DENIED`・`TIMEOUT`・`INTERNAL`） | 確定記録。もう一度頼むと続きから片付く |
+| 同名のテーブル・bridge・veth が今の boot にある、pin がマウントされている、pin の所有を証明できない、netns の置き場が無い | `FAILED_PRECONDITION`（理由つき） | 全部。何も消さない |
+| 意図記録だけがある、解除の印がある、記録の所有や置き場が違う | `FAILED_PRECONDITION`（`recorded nft handles belong to another boot or network namespace`） | 全部。何も消さない |
+| 請求書がある（隔離つき・確定記録もある場合を含む） | `FAILED_PRECONDITION`（`endpoint has a pending reclaim record: <上と同じ文言> (FAILED_PRECONDITION)`） | 全部。何も消さない |
+
+- 成功と `NOT_FOUND` は、ほかの切り離しと同じく、請求書の置き場を同期できてから返す
+- 片付けは意図記録、確定記録の順に消す。逆だと、間で落ちたときに意図記録だけが残り、頼み直しても片付かない
+- 改名された veth を別名で探すこと（`links_by_alias`。#6063）は、ここには足さない。この道は link を 1 つも消さず、boot が違えば
+  前の veth は残らないためである。記録の boot ID が誤っていて接続が生きていても、テーブル・bridge の名前の照会と、pin がマウント
+  されていれば断る検査で止まる。取りこぼすのは、そのどれも無く veth だけが別の名前で残るときで、その veth は何にもつながっていない
+- 残余: 確定記録を消した後の同期だけに失敗すると `INTERNAL` を返し、頼み直すと `NOT_FOUND` になる。ふつうの切り離しと同じ穴である（#6068）
+- 残余: 再起動で netns の置き場の `dev`・`inode` が変わり、同名の pin のファイルも残っていると、所有を証明できないので手動で片付ける
 
 ### D12 netns への参加方法（rootful bridge）
 
@@ -531,7 +564,7 @@ pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完�
 | #3575 | cli: network 関連ロックの逆順経路の不在確認（取得箇所の棚卸し）と、start 2c から pasta 起動までの窓の判断（閉じている） | cli-stack-builder | #3550 | 実装済み |
 | #3068 | net: 公開ハンドルとテーブル handle の記録と照合（D11） | net-builder | #3067 | 実装済み（個別解除まで。記録だけでの detach は #3347、`PortRegistry` の組み直しは #3362 で実装済み。下の注） |
 | #3347 | net: 再起動後に記録だけから行う detach の入口（D11。#3068 の残り） | net-builder | #3067・#3068 | 実装済み（`detach_member_recorded`。ホストの再起動をまたぐ回収は #3412。supervisor / plugin-cri の結線は後続。下の注） |
-| #3412 | net: ホスト再起動をまたぐ記録だけの detach・前の世代の予約・破棄された pin の回収の採否（D11。#3347・#3343 の残り） | net-builder | #3347・#3343 | 実装済み（boot ID の違う記録だけ `detach_member_recorded_after_reboot`。破棄された pin は手動回収のまま。supervisor / plugin-cri の結線は後続。下の注） |
+| #3412 | net: ホスト再起動をまたぐ記録だけの detach・前の世代の予約・破棄された pin の回収の採否（D11。#3347・#3343 の残り） | net-builder | #3347・#3343 | 実装済み（boot ID の違う記録だけ `detach_member_recorded_after_reboot`。破棄された pin は手動回収のまま。plugin-net の切り離しが呼ぶ〔#5834〕。plugin-cri の結線は後続。下の注） |
 | #3362 | net: 公開の記録から再起動後の `PortRegistry` を組み直す（D11。#3068 の残り） | net-builder | #3068・#3343 | 実装済み（`rebuild_port_registry_recorded`。supervisor / plugin-cri の起動処理からの呼び出しは #3074・#3075。下の注） |
 | #3433 | net: `PortRegistry` の組み直しの残余（受け口不明の保持・不完全の印のプロセス間伝播）を決める（D11。#3362 の残り） | net-builder | #3362 | 判断済み（dump に任せる・印は伝えず各プロセスが組み直す。挙動は変えず契約と試験で固定。下の注） |
 | #3477 | net: 組み直す前の `reserve` の拒否と不完全の印の共有（形式 v2）の採否を決めて記録する（#3433 の残り） | net-builder | #3433 | 判断済み（状態での拒否を opt-in の構築口で採る・型と既定は採らない・形式 v2 は却下を維持。下の注） |
@@ -569,7 +602,7 @@ Issue #3068 の実装メモ: テーブル handle は create の成功直後に G
 
 Issue #3347 の実装メモ: 再起動後は生きた `AttachedContainer` を持てないため、`detach_member_recorded`（`network::recorded`）が `members/<id>` から請求書を合成し、既存の `reclaim_failed_attach` と同じ規則（DNAT ルール → host veth → netns の pin。所有はテーブルの userdata とハンドル・別名と bridge への所属・pin の三者照合で証明）で外す。pin の三者照合のため FCMEM1 に省略可能な項目 `pin <len>\n<dev:ino:serial>\n`（`netns-dir-id` の直後・`dns` の前）を足した（magic は変えず、無い旧形式はそのまま読める。旧形式の pin は残っていれば `Unknown` で手動回収）。カーネル操作の前に、排他ガード・未完了の操作が無いこと・世代（boot ID と network namespace）の一致・メンバー記録と所有トークン・同じ endpoint の回収待ちの請求書が無いこと・`netns_dir` が記録と一致すること（実体の st_dev・st_ino の照合は回収側）・解除の印つきの公開が無いことを確かめ、満たさなければ何も変えずに断る。成功したらポート予約を解放してメンバー記録（= IPAM のアドレス）を消し、失敗したら記録を残す（再実行は冪等に収束する）。検証で拒否した `detach_container_recorded` が渡されたコンテナの pin を外さない判断と見分け方は [network-reclaim-recovery.md](../setup/network-reclaim-recovery.md)。
 
-Issue #3412 の実装メモ（#3347・#3343 の残り）: 採否は [network-reclaim-persistence.md](network-reclaim-persistence.md)「ホストの再起動をまたぐ記録の回収」に書いた。再起動をまたぐ記録だけの detach と前の世代の予約の解放は `detach_member_recorded_after_reboot`（boot ID が違う記録だけを受け、カーネルに同名の bridge・テーブル・host veth・pin のマウントが無いことを照会で確かめてから、残った空の pin・予約・メンバー記録を片付ける。DELRULE は送らない）で採る。`member not found` で破棄された pin は所有記録が世代に結びつかず帰属を証明できないため採らず、`docs/setup/network-reclaim-recovery.md` の手動回収に残す。実機前提の試験は `network_publish_record_privileged` の (10)（実行は #1626）。
+Issue #3412 の実装メモ（#3347・#3343 の残り）: 採否は [network-reclaim-persistence.md](network-reclaim-persistence.md)「ホストの再起動をまたぐ記録の回収」に書いた。再起動をまたぐ記録だけの detach と前の世代の予約の解放は `detach_member_recorded_after_reboot`（boot ID が違う記録だけを受け、カーネルに同名の bridge・テーブル・host veth・pin のマウントが無いことを照会で確かめてから、残った空の pin・予約・メンバー記録を片付ける。DELRULE は送らない）で採る。plugin-net の切り離しの RPC が呼ぶ（D11「ホストの再起動の後の切り離し」。#5834）。`member not found` で破棄された pin は所有記録が世代に結びつかず帰属を証明できないため採らず、`docs/setup/network-reclaim-recovery.md` の手動回収に残す。実機前提の試験は `network_publish_record_privileged` の (10)（実行は #1626）。
 
 Issue #3343 の実装メモ（#3068 の後続）: DELRULE の成功後に予約の解放が失敗した状態から再試行で抜けられない問題を、`publish` 行の状態として足した墓標（末尾の `unpublished`。解除の意図の印 `unpublishing` と併記しない。magic は FCMEM1 のまま）で解く。解除の順序は「DELRULE → 記録から公開を外す → 予約を解放」とし、記録に受け口の行がある間は予約を解放しない（取り残しは `delete_network` と detach の quarantine が回収する安全側）。予約の解放が失敗したときは墓標を書き戻し（書き戻しに失敗しても取り残しの向き）、墓標と完全に一致する値（受け口・rule handle 2 本・テーブル handle・ネットワーク・所有トークン・ホスト世代）での再試行は、カーネル操作と DELRULE をせずに予約の解放だけを完了する。一致しない値・記録に無い値・別世代は従来どおり記録も予約も変えず `FailedPrecondition`。行を外す書き込みが失敗したときは記録を読み直し、行が残っていれば予約を解放せず `Uncommitted`、消えていれば予約を解放して `Uncommitted`（永続化を確認できていない）を返す。`restore_published_ports` は墓標を返さず（detach に渡すと消えたルールへ DELRULE するため）、墓標は `restore_unpublished_ports` で復元して `unpublish_port_recorded` にだけ渡す。墓標の予約が残ったままの detach は `held_by` により quarantine される。結線は #3074・#3075 の担当。残余: reboot 後は記録全体が世代の照合で断られ、前の起動の予約は `delete_network` が回収する。実機前提の試験への墓標の場面は未追加。
 

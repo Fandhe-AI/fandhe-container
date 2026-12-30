@@ -2,7 +2,7 @@
 //!
 //! 権限なしで動く経路だけを照合する。カーネル資源に触れる前に断る経路と、請求書の回収のうち実物の pin のファイルまで
 //! （veth は「既に無い」状態で表す）。実物の veth と mount 済みの pin は `bin_linux.rs` の実機前提の試験が見る。
-//! pin を消せない失敗は置き場の権限で起こすため、その 1 件は root では前提を満たさず失敗する。
+//! pin を消せない失敗は置き場の権限で、再起動後の `PermissionDenied` は `CAP_NET_ADMIN` が無いことで起こすため、その 2 件は root では失敗する。
 #![cfg(target_os = "linux")]
 
 use std::io::Write as _;
@@ -498,16 +498,27 @@ fn claim_kept(reason: &str) -> Outcome {
 
 /// 同じコンテナの確定記録（保存形式 FCMEM1 から組み立てる）。
 fn member(pins: &Path) -> MemberRecord {
+    member_of(TOKEN, pins, &[])
+}
+
+/// `token` のネットワークの確定記録。`publishes` は公開の行。
+fn member_of(token: &str, pins: &Path, publishes: &[&str]) -> MemberRecord {
     let dir = std::fs::metadata(pins).expect("netns dir");
     let mut text = String::from("FCMEM1\n");
+    let rules = publishes.iter().map(|p| ("publish", *p));
+    let table = publishes.iter().take(1).map(|_| ("table-handle", "9"));
     for (kind, value) in [
         ("id", FAILED),
         ("endpoint", FAILED),
         ("address", "10.89.1.2/24"),
-        ("token", &format!("{TOKEN}/ep/{FAILED}/g/{GENERATION}")),
+        ("token", &format!("{token}/ep/{FAILED}/g/{GENERATION}")),
         ("netns-dir", pins.to_str().expect("utf8")),
         ("netns-dir-id", &format!("{}:{}", dir.dev(), dir.ino())),
-    ] {
+    ]
+    .into_iter()
+    .chain(table)
+    .chain(rules)
+    {
         text.push_str(&format!("{kind} {}\n{value}\n", value.len()));
     }
     MemberRecord::decode(text.as_bytes()).expect("member record")
@@ -528,6 +539,17 @@ struct FailedAttach {
 impl FailedAttach {
     /// pin は netns を mount する前に失敗した接続の実物（空・0400）。請求書はまだ書かない。
     fn new(tag: &str) -> Self {
+        Self::created_by(tag, &HostGeneration::current().expect("generation"))
+    }
+
+    /// 前の boot で作った記録を持つもの。
+    fn before_reboot(tag: &str) -> Self {
+        let now = HostGeneration::current().expect("generation");
+        let old = HostGeneration::new("00000000-0000-0000-0000-000000000000", now.netns());
+        Self::created_by(tag, &old.expect("generation"))
+    }
+
+    fn created_by(tag: &str, generation: &HostGeneration) -> Self {
         let root = Root::new(tag);
         let store = NetworkStore::open(&root.0).expect("store");
         let subnet = prefix("10.89.1.0", 24);
@@ -540,8 +562,7 @@ impl FailedAttach {
             root,
             ops,
         };
-        let now = HostGeneration::current().expect("generation");
-        fx.with_guard(|g| g.commit_realized(&realized(&now)).expect("commit"));
+        fx.with_guard(|g| g.commit_realized(&realized(generation)).expect("commit"));
         let mkdir = |dir: &Path| {
             let mut new = std::fs::DirBuilder::new();
             new.mode(0o700).create(dir).expect("netns dir");
@@ -826,4 +847,101 @@ fn net1_5834_detach_changes_nothing_it_cannot_prove() {
     assert_eq!(code, ErrorCode::Internal, "{message}");
     assert!(message.starts_with("DATA_LOSS: "), "{message}");
     assert_eq!(fx.files(), before);
+}
+
+/// NET-1・ERR-1・#5834: 前の boot のネットワークでも、記録が何も無いコンテナの切り離しは、請求書の置き場を同期してから
+/// `NotFound` を返す。何も変えない。
+#[test]
+fn net1_5834_detach_after_reboot_without_records_is_not_found() {
+    let fx = FailedAttach::before_reboot("reboot-none");
+    let before = fx.files();
+    assert_eq!(
+        detach(&fx.plugin, "web", FAILED),
+        failure(ErrorCode::NotFound, "member not found")
+    );
+    assert_eq!(fx.files(), before);
+    assert_eq!(fx.count("network.member.detach_after_reboot"), (0, 1));
+    assert_eq!(fx.count("network.member.detach_recorded"), (0, 0));
+    assert_eq!(fx.count("network.store.reclaim_sync"), (1, 0));
+}
+
+/// NET-1・SEC-1・ERR-1・#5834: 前の boot の確定記録の切り離しは、資源が無いことを確かめる権限が無ければ `PermissionDenied`。
+/// 「済んだ」と答えないので同期もせず、何も変えない（権限のある成功は `bin_linux.rs` の実機前提の試験が見る）。
+#[test]
+fn net1_5834_detach_after_reboot_reports_why_it_failed() {
+    let fx = FailedAttach::before_reboot("reboot-denied");
+    fx.with_guard(|g| g.commit_member(&member(&fx.pins())).expect("commit member"));
+    let before = fx.files();
+    let (code, message) = detach(&fx.plugin, "web", FAILED).expect_err("no capability");
+    assert_eq!(
+        code,
+        ErrorCode::PermissionDenied,
+        "PRECONDITION: this test must run without CAP_NET_ADMIN: {message}"
+    );
+    assert_eq!(fx.files(), before);
+    assert_eq!(fx.count("network.member.detach_after_reboot"), (0, 1));
+    assert_eq!(fx.count("network.store.reclaim_sync"), (0, 0));
+}
+
+/// NET-1・NET-3・SEC-1・#5834: 前の boot の記録でも、請求書・意図記録だけ・解除の途中の公開・ほかのネットワークや置き場の
+/// 確定記録のどれかなら、再起動後の道へ回さずに断って何も変えない。
+#[test]
+fn net1_5834_detach_after_reboot_changes_nothing_it_cannot_prove() {
+    const OTHER_BOOT: &str = "recorded nft handles belong to another boot or network namespace";
+    type Prepare = fn(&FailedAttach);
+    fn commit(fx: &FailedAttach, member: MemberRecord) {
+        fx.with_guard(|g| g.commit_member(&member).expect("commit member"));
+    }
+    let claimed =
+        format!("endpoint has a pending reclaim record: {OTHER_BOOT} (FAILED_PRECONDITION)");
+    let cases: [(&str, &str, Prepare); 8] = [
+        ("claim", &claimed, |fx| {
+            fx.save_claim(TOKEN, GENERATION, 0, true)
+        }),
+        ("quarantine", &claimed, |fx| {
+            fx.save_claim(TOKEN, GENERATION, 1, true)
+        }),
+        ("claim-and-member", &claimed, |fx| {
+            fx.save_claim(TOKEN, GENERATION, 0, true);
+            commit(fx, member(&fx.pins()));
+        }),
+        ("intent", OTHER_BOOT, |fx| {
+            let dir = std::fs::metadata(fx.pins()).expect("netns dir");
+            let intent = MemberIntent::new(
+                MemberId::new(FAILED).expect("id"),
+                EndpointId::new(FAILED).expect("endpoint"),
+                prefix("10.89.1.2", 24),
+                &format!("{TOKEN}/ep/{FAILED}/g/{GENERATION}"),
+            )
+            .and_then(|i| i.with_netns_dir(&fx.pins()))
+            .and_then(|i| i.with_netns_dir_id((dir.dev(), dir.ino())))
+            .expect("intent");
+            fx.with_guard(|g| g.write_member_intent(&intent).expect("write intent"));
+        }),
+        ("unpublishing", OTHER_BOOT, |fx| {
+            let publish = "tcp 192.0.2.10:8080 80 2 3 unpublishing";
+            commit(fx, member_of(TOKEN, &fx.pins(), &[publish]));
+        }),
+        ("other-network", OTHER_BOOT, |fx| {
+            commit(fx, member_of("fandhe-net:web:2:0:0", &fx.pins(), &[]))
+        }),
+        ("other-dir", OTHER_BOOT, |fx| commit(fx, member(&fx.root.0))),
+        ("unreadable-member", OTHER_BOOT, |fx| {
+            commit(fx, member(&fx.pins()));
+            let path = fx.root.0.join("@networks/web/members").join(FAILED);
+            std::fs::write(path, "broken").expect("break the record");
+        }),
+    ];
+    for (tag, message, prepare) in cases {
+        let fx = FailedAttach::before_reboot(&format!("reboot-{tag}"));
+        prepare(&fx);
+        let before = fx.files();
+        assert_eq!(
+            detach(&fx.plugin, "web", FAILED),
+            failure(ErrorCode::FailedPrecondition, message),
+            "{tag}"
+        );
+        assert_eq!(fx.files(), before, "{tag}");
+        assert_eq!(fx.count("network.member.detach_after_reboot"), (0, 0));
+    }
 }

@@ -6,7 +6,7 @@
 //! それらを回収する。前の boot の bridge・veth・nsfs のマウント・nft テーブルはカーネルから消えているので、
 //! 請求書にルールを載せず（`rules = None`。DELRULE を送らない）、カーネルに同名の資源が無いことの確認と、残った
 //! 空の pin ファイルの除去だけを `run` に任せる（Linux 実装は `delete::member_after_reboot`）。
-//! 呼び出し元の想定は supervisor（#3074）と plugin-cri（#3075）の再起動後の経路。
+//! 呼び出し元は plugin-net の切り離しの RPC（`crates/plugin-net/src/recorded.rs`。先に [`check_detach_after_reboot_with`] を通す）。
 //!
 //! # 関門（カーネル操作の前に、何も変えずに断る。fail-closed）
 //! 通常の入口と同じものを引き継ぐ。
@@ -27,17 +27,57 @@
 use std::path::Path;
 
 use super::{
-    CreatedPin, FailedAttachClaim, HostGeneration, MemberId, NetError, NetErrorCode, NetOpKind,
-    NetnsDirRecord, NetworkDeleteReport, NetworkLockGuard, PortRegistry, RecordedError,
-    check_member_owned, precondition, record_net_op, require_exclusive_guard,
+    CreatedPin, EndpointId, FailedAttachClaim, HostGeneration, MemberId, NetError, NetErrorCode,
+    NetOpKind, NetnsDirRecord, NetworkDeleteReport, NetworkLockGuard, PortRegistry, RecordedError,
+    RecordedPublish, check_member_owned, precondition, record_net_op, require_exclusive_guard,
     require_no_attach_claim, settled_realized,
 };
+
+/// 切り離しを再起動後の入口（[`detach_member_after_reboot_with`]）へ回せるかを、記録だけで確かめる（NET-1・SEC-1・REPAIR-4・#5834）。
+///
+/// - 戻り値: `Ok` なら、boot ID が違い、`member_id` の確定記録が揃っているか、確定記録も意図記録も請求書も無い
+/// - エラー: 1 つでも欠ける・読めない・比べられない。呼び出し元は通常の入口へ回す（世代の照合が断り、何も変えない）
+/// - 本体より厳しく、意図記録だけが残る・解除の印つきの公開を持つメンバーも断る
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn check_detach_after_reboot_with(
+    host: &HostGeneration,
+    guard: &NetworkLockGuard<'_>,
+    member_id: &MemberId,
+    endpoint: &EndpointId,
+    netns_dir: &Path,
+) -> Result<(), NetError> {
+    let realized = settled_realized(guard)?;
+    if realized.generation().boot_id() == host.boot_id() {
+        return Err(precondition("network belongs to the current boot"));
+    }
+    require_no_attach_claim(guard, endpoint)?;
+    let members = guard.members()?;
+    let Some(rec) = members.iter().find(|m| m.id() == member_id) else {
+        return match guard.has_member_intent(member_id)? {
+            true => Err(precondition(
+                "unfinished attach belongs to another boot; manual reclaim required",
+            )),
+            false => Ok(()),
+        };
+    };
+    check_member_owned(&realized, rec)?;
+    require_no_attach_claim(guard, rec.endpoint())?;
+    if rec.netns_dir_record().path() != netns_dir {
+        return Err(precondition(
+            "netns directory does not match the member record",
+        ));
+    }
+    if rec.publishes().iter().any(RecordedPublish::unpublishing) {
+        return Err(precondition("member has an unpublishing mark"));
+    }
+    Ok(())
+}
 
 /// 記録だけからメンバー 1 件を、再起動をまたいで切り離す本体（OS 非依存。カーネルの照会・pin の除去は `run`）。
 ///
 /// 手順は、関門 → 請求書の合成（veth・netns のみ。ルール無し・quarantine 無し）→ `run` →
 /// 解放中の印（publish 行の墓標化）→ ポート予約の解放 →
-/// メンバー記録の削除 → 意図記録の削除（印を書けなければ予約を解放しない）。`run` が失敗したら記録と予約を残して [`RecordedError::Op`]。
+/// 意図記録の削除 → メンバー記録の削除（印を書けなければ予約を解放しない）。`run` が失敗したら記録と予約を残して [`RecordedError::Op`]。
 /// 成功したのに予約の解放・記録の削除に失敗したときは [`RecordedError::Uncommitted`]（再実行で収束する）。
 /// 1 件の操作として結果と所要時間を記録する（REPAIR-4）。
 // 実機の呼び出し（公開ラッパー）は Linux 限定。他 OS では試験だけが使う。
@@ -124,17 +164,18 @@ where
     })?;
     let report = run(&claim, &dir).map_err(RecordedError::Op)?;
     let endpoint = rec.endpoint().clone();
-    // 順序は「解放中の印 → 予約の解放 → メンバー記録の削除 → 意図記録の削除」（NET-3・REPAIR-4）。
+    // 順序は「解放中の印 → 予約の解放 → 意図記録の削除 → メンバー記録の削除」（NET-3・REPAIR-4）。
     // - 印は、全 publish 行を墓標（`unpublished`。ルールが無いと確かめ済みで予約だけが残る状態）にして永続化する。
     //   書けなければ何も解放せずに返す（fail-closed）。
     // - `PortRegistry::release` は冪等（無ければ 0 件で成功）。解放が失敗しても記録と印が残るので、再実行が
     //   印つきの記録から解放をやり直して収束する。共有ファイルの予約だけが記録なしに取り残されることがない。
     // - `rebuild_port_registry_recorded` は墓標の行も予約として登録する（予約を保つ）。解放は本入口の再実行が担う。
+    // - 意図記録を先に消す。逆だと、間で落ちたときに意図記録だけが残り、再実行が片付けられない。
     // - 記録の削除だけが失敗した場合、予約は解放済みで墓標つきの記録が残る。再実行が同じ手順で記録を消す。
     let finished = mark_releasing(guard, rec)
         .and_then(|()| ports.release(realized.name(), &endpoint).map(|_| ()))
-        .and_then(|()| guard.remove_member(member_id).map(|_| ()))
-        .and_then(|()| guard.remove_member_intent(member_id).map(|_| ()));
+        .and_then(|()| guard.remove_member_intent(member_id).map(|_| ()))
+        .and_then(|()| guard.remove_member(member_id).map(|_| ()));
     match finished {
         Ok(()) => Ok(report),
         Err(error) => Err(RecordedError::Uncommitted {

@@ -424,8 +424,8 @@ struct FakeAttach {
     result: Result<NetnsJoinTarget, ErrorCode>,
     /// 接続の所要時間。
     delay: Duration,
-    /// `true` なら切り離しが失敗する。
-    detach_fails: bool,
+    /// 切り離しが失敗するときのコード。
+    detach_fails: Option<ErrorCode>,
     /// `true` なら切り離しが結果を返さずに終わる（panic）。
     detach_panics: bool,
     /// 切り離しの時点で起動権の予約（Running・pid なし）が残っているかを見るストア。
@@ -540,8 +540,8 @@ impl StartDeps for FakeDeps {
             "detach_unreserved"
         })?;
         assert!(!attach.detach_panics, "detach panicked");
-        if attach.detach_fails {
-            return Err(TraitError::new(ErrorCode::Timeout, "detach failed"));
+        if let Some(code) = attach.detach_fails {
+            return Err(TraitError::new(code, "detach failed"));
         }
         Ok(())
     }
@@ -2678,7 +2678,7 @@ fn attaching_deps(
     d.attach = Some(FakeAttach {
         result,
         delay: Duration::ZERO,
-        detach_fails: false,
+        detach_fails: None,
         detach_panics: false,
         store: env.store.clone(),
         id: cid(&env.id),
@@ -2831,17 +2831,24 @@ fn net1_repair4_3074_failed_detach_is_told_and_the_next_start_can_retry() {
             r#"{{"component":"supervisor","event":"network_attachment_left","code":"{code}","detail":"the network attachment may remain; start the container again, or see {guide}"}}"#
         )
     };
-    assert_eq!(lines, [line("TIMEOUT"), line("INTERNAL")]);
+    // 切り離しの失敗のコード 3 つと、最後は結果を得られないとき。
+    let codes = ["TIMEOUT", "INTERNAL", "FAILED_PRECONDITION", "INTERNAL"];
+    assert_eq!(lines, codes.map(line));
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     assert!(root.join(guide).is_file());
 }
 
-/// 上の試験の子。1 回目は接続も切り離しも失敗し、2 回目は切り離せる。別のコンテナでは切り離しが結果を返さない。
+/// 上の試験の子。接続と切り離しの両方が 3 通りのコードで失敗し、4 回目は切り離せる。別のコンテナでは切り離しが結果を返さない。
 fn failed_detach_child() {
     let env = Env::new("detfail");
     env.create(&env.id);
     let calls = new_calls();
-    for (detach_fails, exit) in [(true, ErrorCode::Internal), (false, ErrorCode::Unavailable)] {
+    for (detach_fails, exit) in [
+        (Some(ErrorCode::Timeout), ErrorCode::Internal),
+        (Some(ErrorCode::Internal), ErrorCode::Internal),
+        (Some(ErrorCode::FailedPrecondition), ErrorCode::Internal),
+        (None, ErrorCode::Unavailable),
+    ] {
         let (mut d, l) = attaching_deps(
             &env,
             &calls,
@@ -2862,8 +2869,8 @@ fn failed_detach_child() {
         assert_reverted(&env, &l, "the reservation is released");
     }
     let count = |name| calls_of(&calls).iter().filter(|c| **c == name).count();
-    assert_eq!((count("attach"), count("detach")), (2, 2));
-    assert_eq!((count("release"), count("detach_unreserved")), (2, 0));
+    assert_eq!((count("attach"), count("detach")), (4, 4));
+    assert_eq!((count("release"), count("detach_unreserved")), (4, 0));
 
     let env = Env::new("detpanic");
     env.create(&env.id);

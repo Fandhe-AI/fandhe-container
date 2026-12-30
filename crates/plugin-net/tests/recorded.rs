@@ -973,10 +973,20 @@ fn unfinished(pins: &Path) -> MemberIntent {
     .expect("intent")
 }
 
+/// 故障の口を、試験が途中で落ちても元へ戻す。
+struct SyncFault;
+
+impl Drop for SyncFault {
+    fn drop(&mut self) {
+        fail_syncs_of_for_test(&[]);
+    }
+}
+
 /// NET-1・REPAIR-4・#6068: 確定記録・意図記録・請求書のどれでも、消した後の同期に失敗したら、同期が通るまで切り離しは
 /// `NotFound` と答えず、ネットワークの削除は始まらない。通れば頼み直しで収束する。
 #[test]
 fn net1_6068_absence_is_not_reported_until_the_removal_is_synced() {
+    let _fault = SyncFault;
     type Step = fn(&FailedAttach);
     let cases: [(&str, &'static [&'static str], Step, Step); 3] = [
         (
@@ -1040,4 +1050,71 @@ fn net1_6068_absence_is_not_reported_until_the_removal_is_synced() {
             assert!(!message.contains("sync"), "{tag}: {message}");
         }
     }
+}
+
+/// NET-1・REPAIR-4・#6068: 切り離しが資源を片付けても、先に消えていた意図記録の削除を同期できなければ成功と答えない。
+#[test]
+fn net1_6068_detach_does_not_succeed_until_earlier_removals_are_synced() {
+    let _fault = SyncFault;
+    type Step = fn(&FailedAttach);
+    let cases: [(&str, Step); 2] = [
+        // 確定記録を書いた後、意図記録を消した同期だけに失敗した接続。pin は片付いている。
+        ("committed", |fx| {
+            fx.with_guard(|g| {
+                g.write_member_intent(&unfinished(&fx.pins()))
+                    .expect("write");
+                fail_syncs_of_for_test(INTENTS);
+                assert!(g.commit_member(&member(&fx.pins())).is_err());
+            });
+            std::fs::remove_file(fx.pins().join(FAILED)).expect("pin");
+            std::fs::remove_file(fx.pins().join(".owned").join(FAILED)).expect("owner record");
+        }),
+        // 接続に失敗して請求書を残し、意図記録を消した同期に失敗した。
+        ("claimed", |fx| {
+            fx.save_claim(TOKEN, GENERATION, 0, true);
+            fx.with_guard(|g| {
+                let intent = unfinished(&fx.pins());
+                g.write_member_intent(&intent).expect("write");
+                fail_syncs_of_for_test(INTENTS);
+                assert!(g.remove_member_intent(intent.id()).is_err());
+            });
+        }),
+    ];
+    for (tag, prepare) in cases {
+        let fx = FailedAttach::new(&format!("earlier-{tag}"));
+        prepare(&fx);
+        for _ in 0..2 {
+            assert_eq!(detach(&fx.plugin, "web", FAILED), unsynced(), "{tag}");
+            assert_eq!(fx.left(), [false; 3], "{tag}");
+        }
+        fail_syncs_of_for_test(&[]);
+        assert_eq!(
+            detach(&fx.plugin, "web", FAILED),
+            failure(ErrorCode::NotFound, "member not found"),
+            "{tag}"
+        );
+    }
+}
+
+/// NET-1・REPAIR-4・#6068: 確定記録を消した後の同期に失敗したら、同期が通るまで、記録が 1 つも無いネットワークを「無い」と答えない。
+#[test]
+fn net1_6068_network_is_not_absent_until_its_removal_is_synced() {
+    let _fault = SyncFault;
+    let fx = FailedAttach::new("unsynced-realized");
+    let answers = || {
+        [
+            delete(&fx.plugin, "web"),
+            attach(&fx.plugin, &attach_request("web", FAILED)),
+            detach(&fx.plugin, "web", FAILED),
+        ]
+    };
+    fail_syncs_of_for_test(&["@networks/web"]);
+    assert!(fx.with_guard(|g| g.remove_realized()).is_err());
+    for _ in 0..2 {
+        let unsynced = failure(ErrorCode::Internal, "injected sync failure");
+        assert_eq!(answers(), [(); 3].map(|()| unsynced.clone()));
+    }
+    fail_syncs_of_for_test(&[]);
+    let absent = failure(ErrorCode::NotFound, ABSENT);
+    assert_eq!(answers(), [(); 3].map(|()| absent.clone()));
 }

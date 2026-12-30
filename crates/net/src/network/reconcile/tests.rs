@@ -9,6 +9,7 @@ use crate::network::recorded::{RecordedError, create_recorded_with};
 use crate::network::{NetworkName, PortProtocol, PortPublish, PublishedListeners};
 use crate::network_store::{
     MemberIntent, MemberRecord, NetworkDefinition, NetworkStore, RecordedPublish,
+    fail_syncs_of_for_test,
 };
 use crate::nftables_rules::NftRuleHandle;
 
@@ -355,6 +356,42 @@ fn net1_3346_create_intent_complete_promotes() {
     assert_eq!(n.realized_intent().unwrap(), None);
     assert_eq!(n.realized().unwrap(), Some(realized_rec()));
     assert_eq!(fake.rollback_count(), 0, "昇格ではカーネルを変更しない");
+}
+
+/// 故障の口を、試験が途中で落ちても元へ戻す。
+struct SyncFault;
+
+impl Drop for SyncFault {
+    fn drop(&mut self) {
+        fail_syncs_of_for_test(&[]);
+    }
+}
+
+/// NET-1・REPAIR-4・#6068: 作成の請求書を消した後の同期に失敗したら、同期が通るまで意図記録を消さず、次の操作へ進まない。
+#[test]
+fn net1_6068_create_intent_is_kept_until_the_claim_removal_is_synced() {
+    let _fault = SyncFault;
+    let t = Tmp::new("claimsync");
+    let store = setup(&t);
+    let g = store.lock_global_exclusive().unwrap();
+    let n = g.lock_network(&name()).unwrap();
+    crashed_create(&n);
+    let claim = FailedCreateClaim::for_reconcile(name(), TOKEN, true, true).unwrap();
+    n.save_reclaim_create(&claim).unwrap();
+    let fake = Fake::absent();
+    fail_syncs_of_for_test(&["pending-reclaim"]);
+    for _ in 0..3 {
+        assert_eq!(code(run(&n, &fake)), NetErrorCode::Internal);
+        assert_eq!(n.reclaim_records().unwrap().create, None);
+        assert_eq!(
+            n.realized_intent().unwrap(),
+            Some(intent(RealizedOp::Create, TOKEN))
+        );
+    }
+    fail_syncs_of_for_test(&[]);
+    let report = run(&n, &fake).unwrap();
+    assert_eq!(report.realized, RealizedReconcile::Discarded);
+    assert_eq!(n.realized_intent().unwrap(), None);
 }
 
 /// NET-1・#3346: 混在（bridge だけ所有）は所有する資源だけを巻き戻す。

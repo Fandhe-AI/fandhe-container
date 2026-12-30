@@ -432,7 +432,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
 - **予約の後の固定（#3074）**: attach と detach は、起動権を握りコンテナが動いていない間だけ安全に行える。そのため start は、参加先なしで予約してから attach し、受け取った参加先を固定して起動する。上の「予約の前に固定する」経路（`with_netns_join`・`claim_start`・`start`）は変えない。
   - 手順: `LaunchOptions::with_deferred_netns_join` で launcher を組む → `claim_start_awaiting_netns` → attach → `ClaimedNetnsStart::pin_netns_join` → `ClaimedNetnsStart::launch`。config との衝突（pod の join・network の path・`net.*` の sysctl）は予約の前に、参加先の素性は予約の後に拒否する。検査・文言・監査はどちらの経路も同じ。
   - 失敗の戻し方: core は予約を戻さず呼び出し側へ返す（`NetnsLaunchFailure::claim`）。呼び出し側は detach してから `release` する。**理由**: core が先に予約を戻すと、直後に始まった並行の start の接続を、後からの detach が切りうる。
-  - start の手順と巻き戻し（決定）: `crates/supervisor/src/start_entry.rs`。予約 → 生成ファイル（D9）→ 世代の照合 → attach → pin → launch の順に進め、失敗したら報告を書いた後に次のとおり戻す。detach は、予約を握っているか、`Stopped` をまだ記録していない間にだけ行う。本番の deps はまだこの口（`StartDeps::attach_network`）を実装せず、偽の deps で確かめている（未実装。REPAIR-3・#3074）。
+  - start の手順と巻き戻し（決定）: `crates/supervisor/src/start_entry.rs`。予約 → 生成ファイル（D9）→ 世代の照合 → attach → pin → launch の順に進め、失敗したら報告を書いた後に次のとおり戻す。detach は、予約を握っているか、`Stopped` をまだ記録していない間にだけ行う。本番の deps はまだこの口（`StartDeps::attach_network`）を実装せず、偽の deps で確かめている（未実装。REPAIR-3・#3074）。本物の netns を固定した後の launch 段（成功で残す・失敗で外す）の通しの試験は未実装（REPAIR-3・#3074）。
 
     | 失敗した所 | 予約 | 接続の戻し方 |
     | ---------- | ---- | ------------ |

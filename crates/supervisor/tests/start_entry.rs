@@ -44,9 +44,9 @@ use fandhe_container_supervisor::restart::{LauncherRelauncher, Relauncher, Resta
 use fandhe_container_supervisor::run::StopToken;
 use fandhe_container_supervisor::start_contract::{StartReport, StdinOption, result_deadline};
 use fandhe_container_supervisor::start_entry::{
-    DEADLINE_EXCEEDED_MESSAGE, LATE_DRAIN_BUDGET, NetworkAttachMode, REPORT_RESERVE, Running,
-    START_OP, StartDeps, TAMPER_AUDIT_BUDGET, run_start, run_start_after_options_worker_for_test,
-    run_start_until, run_supervised, start_metrics_line,
+    DEADLINE_EXCEEDED_MESSAGE, DetachNetwork, LATE_DRAIN_BUDGET, NetworkAttachMode, REPORT_RESERVE,
+    Running, START_OP, StartDeps, TAMPER_AUDIT_BUDGET, run_start,
+    run_start_after_options_worker_for_test, run_start_until, run_supervised, start_metrics_line,
 };
 use fandhe_container_supervisor::state::open_default_store;
 
@@ -550,6 +550,15 @@ impl StartDeps for FakeDeps {
             return Err(TraitError::new(code, "detach failed"));
         }
         Ok(())
+    }
+
+    fn hand_over_network(&mut self) -> DetachNetwork {
+        self.step("hand_over").unwrap();
+        let calls = Arc::clone(&self.calls);
+        Box::new(move || {
+            calls.lock().unwrap().push("exit_detach");
+            Ok(())
+        })
     }
 
     fn network_log_mode(&self) -> Option<&'static str> {
@@ -2930,6 +2939,147 @@ fn net1_repair5_3074_attach_that_outlives_the_deadline_is_detached() {
     assert_reverted(&env, &l, "overdue");
 }
 
+const ENV_EXIT_DETACH: &str = "FANDHE_TEST_3074_EXIT_DETACH";
+
+/// NET-1・SUP-1・SUP-3・SEC-1・REPAIR-4・REPAIR-5: 引き渡された接続は、起動し直しでは外さず、最後の終了で `Stopped` と終了コードの
+/// 記録の後に 1 回だけ外す。外すのが失敗しても、記録と supervisor の終了コードは接続を持たないときと同じ。プロセスの回収を
+/// 確かめられなければ外さない。stderr の行を照合するため、自分自身を子プロセスとして起動する。
+#[test]
+fn net1_sup1_3074_last_exit_detaches_once_and_keeps_the_exit_record() {
+    const NAME: &str = "net1_sup1_3074_last_exit_detaches_once_and_keeps_the_exit_record";
+    if std::env::var_os(ENV_EXIT_DETACH).is_some() {
+        return exit_detach_child();
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", NAME, "--test-threads=1", "--no-capture"])
+        .env(ENV_EXIT_DETACH, "1");
+    let out = reap::output_within(&mut cmd, reap::reap_within()).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let left = |code| {
+        format!(r#"{{"component":"supervisor","event":"network_attachment_left","code":"{code}""#)
+    };
+    let metrics = |ok, failed| {
+        format!(
+            r#"{{"component":"supervisor","event":"network_detach_metrics","ops":[{{"op":"supervisor.network_detach","success":{ok},"failure":{failed},"#
+        )
+    };
+    // 接続を持たない最初の 2 組は、何も出さない。
+    let want = [
+        metrics(1, 0),
+        metrics(1, 0),
+        left("TIMEOUT"),
+        metrics(0, 1),
+        left("INTERNAL"),
+        metrics(0, 1),
+        r#"{"component":"supervisor","event":"network_detach_skipped","#.to_owned(),
+    ];
+    let lines: Vec<_> = stderr
+        .lines()
+        .filter(|l| l.contains(r#""event":"network_"#))
+        .collect();
+    assert_eq!(lines.len(), want.len(), "{lines:#?}");
+    for (line, want) in lines.iter().zip(&want) {
+        assert!(line.starts_with(want.as_str()), "{line} / {want}");
+    }
+}
+
+/// 上の試験の子。本物の netns が無いと接続つきの start は成功しないので、引き渡す操作は start の後に差し込む。
+fn exit_detach_child() {
+    /// 引き渡す操作の振る舞い。
+    #[derive(Clone, Copy)]
+    enum Detach {
+        Absent,
+        Succeeds,
+        Fails(ErrorCode),
+        Panics,
+    }
+    let once = RestartPolicy::OnFailure {
+        max_retries: std::num::NonZeroU32::new(1),
+    };
+    let internal = exit_code_for(ErrorCode::Internal).get();
+    let (ok, failure) = (WaitMode::ExitedOk, WaitMode::ExitedFailure);
+    let broken = WaitMode::Error(ErrorCode::Timeout);
+    let no = RestartPolicy::No;
+    // (名前, 切り離し, 終わり方, 再起動の方針, supervisor の終了コード, 起動の回数, 記録された終了コード)。
+    // 最後の組は監視が失敗し、プロセスの回収も確かめられない。
+    for (tag, detach, wait_mode, restart, exit, launches, recorded) in [
+        ("noneok", Detach::Absent, ok, no, 0, 1, Some(0)),
+        ("nonere", Detach::Absent, failure, once, 0, 2, Some(7)),
+        ("exitok", Detach::Succeeds, ok, no, 0, 1, Some(0)),
+        ("exitre", Detach::Succeeds, failure, once, 0, 2, Some(7)),
+        (
+            "exitto",
+            Detach::Fails(ErrorCode::Timeout),
+            failure,
+            no,
+            0,
+            1,
+            Some(7),
+        ),
+        ("exitpanic", Detach::Panics, ok, no, 0, 1, Some(0)),
+        ("exitheld", Detach::Succeeds, broken, no, internal, 1, None),
+    ] {
+        let env = Env::new(tag);
+        env.create(&env.id);
+        let calls = new_calls();
+        let mut fl = FakeLauncher::new(&calls);
+        fl.wait_mode = wait_mode;
+        fl.fail_terminate = matches!(wait_mode, WaitMode::Error(_));
+        let (d, l) = deps(&calls, fl);
+        let mut running =
+            start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new()).expect("started");
+        assert!(running.network.is_none(), "{tag}");
+        // 切り離しが呼ばれた時点の、起動の回数・状態・記録済みの終了コード。
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        if !matches!(detach, Detach::Absent) {
+            let (seen, l) = (Arc::clone(&seen), Arc::clone(&l));
+            let (store, id) = (env.store.clone(), cid(&env.id));
+            running.network = Some(Box::new(move || {
+                let record = store.get(&GetStateRequest::new(id)).unwrap();
+                let status = record.status();
+                seen.lock()
+                    .unwrap()
+                    .push((l.launches(), status.state(), status.exit_code()));
+                match detach {
+                    Detach::Fails(code) => Err(TraitError::new(code, "detach failed")),
+                    Detach::Panics => panic!("detach panicked"),
+                    Detach::Absent | Detach::Succeeds => Ok(()),
+                }
+            }));
+        }
+        let code = run_supervised(
+            env.store.clone(),
+            cid(&env.id),
+            running,
+            restart,
+            &short_timeouts(),
+            &StopToken::new(),
+        );
+        assert_eq!((code, l.launches()), (exit, launches), "{tag}");
+        let last = (launches, ContainerState::Stopped, recorded);
+        let status = env.record(&env.id).status().clone();
+        let held = matches!(wait_mode, WaitMode::Error(_));
+        if held {
+            assert_eq!(status.state(), ContainerState::Running, "{tag}");
+        } else {
+            assert_eq!(
+                (launches, status.state(), status.exit_code()),
+                last,
+                "{tag}"
+            );
+        }
+        let want = if held || matches!(detach, Detach::Absent) {
+            vec![]
+        } else {
+            vec![last]
+        };
+        assert_eq!(*seen.lock().unwrap(), want, "{tag}");
+    }
+    let flushed = fandhe_container_supervisor::stderr_sink::flush_stderr(Duration::from_secs(5));
+    assert!(flushed.is_delivered(), "{flushed:?}");
+}
+
 /// NET-1・CORE-2・SEC-1: 本物の netns を固定できた start は、launch が成功すれば接続を残し、失敗すれば予約を握ったまま
 /// 切り離す。プロセスが残り得る失敗では、不在を確かめて予約を取り直してから切り離す。
 #[cfg(target_os = "linux")]
@@ -2967,6 +3117,8 @@ fn net1_core2_3074_pinned_netns_is_kept_on_success_and_detached_on_failure() {
     ];
     // launch の後の失敗では、予約を戻した後に cgroup だけを消す（生成ファイルは次の start か delete が消す）。
     const AFTER: [&str; 2] = ["detach", "release"];
+    // 成功した start は、接続を最後の終了で外す操作として引き渡す。呼ばれるまで外さない。
+    const HANDED: [&str; 1] = ["hand_over"];
     assert_eq!(
         fandhe_container_supervisor::control::listener::effective_uid().unwrap(),
         0,
@@ -3022,8 +3174,9 @@ fn net1_core2_3074_pinned_netns_is_kept_on_success_and_detached_on_failure() {
             assert_eq!(calls, [&BEFORE[..], &AFTER[..]].concat(), "{tag}");
             assert_eq!(state, ContainerState::Created, "{tag}");
         } else {
-            assert!(got.is_ok(), "{tag}");
-            assert_eq!(calls, BEFORE, "{tag}");
+            let handed = got.as_ref().map(|running| running.network.is_some());
+            assert_eq!(handed.ok(), Some(true), "{tag}");
+            assert_eq!(calls, [&BEFORE[..], &HANDED[..]].concat(), "{tag}");
             assert_eq!(state, ContainerState::Running, "{tag}");
             // 再 launch に使う spec が固定した fd を持つ。
             drop(got);

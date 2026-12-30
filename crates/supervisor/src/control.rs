@@ -647,6 +647,7 @@ mod install {
             seccomp,
             kill_all_on_init_exit,
             placement,
+            network,
         } = running;
         let observer = Arc::new(ControlObserver::new(audit, Some(id.clone())));
         let guards = reclaimer
@@ -675,6 +676,7 @@ mod install {
                     seccomp,
                     kill_all_on_init_exit,
                     placement,
+                    network,
                 };
                 (
                     running,
@@ -694,6 +696,7 @@ mod install {
                     seccomp,
                     kill_all_on_init_exit,
                     placement,
+                    network,
                 };
                 stop.request_stop();
                 let mut handle = failed_handle(TraitError::new(

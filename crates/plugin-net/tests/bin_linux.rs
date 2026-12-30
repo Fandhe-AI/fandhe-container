@@ -1076,7 +1076,7 @@ fn net1_6068_rpc_waits_for_removals_to_be_synced() {
     for (dir, remove) in cases {
         assert_eq!(rpc.create(), Ok(()), "{dir:?}");
         assert_eq!(rpc.attach(), Ok(()), "{dir:?}");
-        let fault = SyncFault;
+        let fault = SyncFault::on_this_thread();
         remove(&rpc, &root, dir);
         for _ in 0..2 {
             assert_unsynced(rpc.detach());
@@ -1125,7 +1125,7 @@ fn net1_6068_rpc_detach_does_not_succeed_before_removals_are_synced() {
         (&["web/members-intent"], false),
     ] {
         assert_eq!(rpc.attach(), Ok(()), "{dir:?}");
-        let _fault = SyncFault;
+        let _fault = SyncFault::on_this_thread();
         with_guard(&root, |guard| {
             let member = guard.members().expect("members").remove(0);
             let intent = intent_of(&member, &netns_dir(&root));
@@ -1199,7 +1199,7 @@ fn net1_6068_rpc_create_waits_for_its_claim_removal_to_be_synced() {
         (Rpc::create as fn(&Rpc) -> Outcome, Ok(())),
         (Rpc::delete, absent),
     ] {
-        let _fault = SyncFault;
+        let _fault = SyncFault::on_this_thread();
         with_guard(&root, |guard| {
             let intent = RealizedIntent::new(
                 RealizedOp::Create,
@@ -1487,7 +1487,7 @@ fn net1_6093_rpc_clearing_a_previous_boot_waits_for_the_sync() {
         for &i in ops {
             let case = format!("{left:?} {dir:?} op {i}");
             leave(&root, &record, left, &previous_boot());
-            let fault = SyncFault;
+            let fault = SyncFault::on_this_thread();
             fail_syncs_of_for_test(dir);
             assert_unsynced(OPS[i](&rpc));
             // 作成と削除は、記録がもう見えなくなっていても、同期が通るまで断り続ける。

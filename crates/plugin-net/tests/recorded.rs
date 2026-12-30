@@ -977,7 +977,7 @@ fn unfinished(pins: &Path) -> MemberIntent {
 /// `NotFound` と答えず、ネットワークの削除は始まらない。通れば頼み直しで収束する。
 #[test]
 fn net1_6068_absence_is_not_reported_until_the_removal_is_synced() {
-    let _fault = SyncFault;
+    let _fault = SyncFault::on_this_thread();
     type Step = fn(&FailedAttach);
     let cases: [(&str, &'static [&'static str], Step, Step); 3] = [
         (
@@ -1046,7 +1046,7 @@ fn net1_6068_absence_is_not_reported_until_the_removal_is_synced() {
 /// NET-1・REPAIR-4・#6068: 切り離しが資源を片付けても、先に消えていた意図記録の削除を同期できなければ成功と答えない。
 #[test]
 fn net1_6068_detach_does_not_succeed_until_earlier_removals_are_synced() {
-    let _fault = SyncFault;
+    let _fault = SyncFault::on_this_thread();
     type Step = fn(&FailedAttach);
     let cases: [(&str, Step); 2] = [
         // 確定記録を書いた後、意図記録を消した同期だけに失敗した接続。pin は片付いている。
@@ -1090,7 +1090,7 @@ fn net1_6068_detach_does_not_succeed_until_earlier_removals_are_synced() {
 /// NET-1・REPAIR-4・#6068: 確定記録を消した後の同期に失敗したら、同期が通るまで、記録が 1 つも無いネットワークを「無い」と答えない。
 #[test]
 fn net1_6068_network_is_not_absent_until_its_removal_is_synced() {
-    let _fault = SyncFault;
+    let _fault = SyncFault::on_this_thread();
     let fx = FailedAttach::new("unsynced-realized");
     let answers = || {
         [

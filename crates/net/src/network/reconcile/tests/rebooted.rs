@@ -207,7 +207,7 @@ fn net1_6093_clearing_waits_for_the_sync_and_resumes() {
         (Left::Delete, &["web"]),
         (Left::DeleteWithRealized, &["web"]),
     ] {
-        let _fault = SyncFault;
+        let _fault = SyncFault::on_this_thread();
         let t = Tmp::new("reboot-sync");
         let store = setup(&t);
         let g = store.lock_global_exclusive().unwrap();

@@ -5,8 +5,8 @@
 //!
 //! - 前提（定義）: `NetworkDefinition` は呼び出し側が先に書く。無ければ `NOT_FOUND` を返し、本実装は定義も置き場も作らない。
 //!   本番では rootful の `network create` が書く（#5826）
-//! - 前提（netns の置き場）: `<state_root>/@netns`（[`netns_dir`]）。接続のときに無ければ `0700` で作る。shared なマウントの上では
-//!   net が netns の作成を `FAILED_PRECONDITION` で断るため、private にするのは起動側の責務（本実装はマウントを変えない。#5832）
+//! - netns の置き場: `<state_root>/@netns`（[`netns_dir`]）。接続のときに無ければ `0700` で作り、shared なマウントの上なら
+//!   置き場だけを自分自身へ bind して private にする（`make_dir_private`。#5832）。できなければ net が `FAILED_PRECONDITION` で断る
 //! - 前提（権限）: `CAP_NET_ADMIN`（接続・切り離しは netns の作成と pin のため `CAP_SYS_ADMIN` も）は起動側が渡す。無ければ `PERMISSION_DENIED` を返す
 //! - 期限（REPAIR-5・D15）: ロック待ちは全体・ネットワークで各 5 秒、カーネル要求は 1 件 5 秒。合計は RPC の上限（10 秒）を
 //!   超えうる。途中で止められても意図記録が残り、次の作成・削除の先頭の照合が所有トークンで完了か巻き戻しを行う（接続は確定記録が
@@ -41,7 +41,7 @@ use fandhe_container_core::traits::{
 use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::instrument::{NetOpOutcome, NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
-use fandhe_container_net::netns::ContainerNetns;
+use fandhe_container_net::netns::{ContainerNetns, make_dir_private};
 use fandhe_container_net::network::recorded::{
     RecordedError, attach_container_recorded, check_detach_after_reboot, create_network_recorded,
     delete_network_recorded, detach_member_recorded, detach_member_recorded_after_reboot,
@@ -217,6 +217,8 @@ impl RpcNetwork for RecordedNetwork {
             let (route, nft) = self.open_sockets()?;
             check_same_netns(guard, &nft.host_generation().map_err(store_error)?)?;
             ensure_dir(&dir)?;
+            // 失敗はここで返さない。置き場が shared のままなら net が pin の前に断るので、応答の種類と順序が変わらない。
+            let private = make_dir_private(&dir);
             let network = realized.to_created(Default::default());
             let spec = ContainerAttachSpec::new(endpoint, &network, dir).map_err(store_error)?;
             let attached = attach_container_recorded(
@@ -233,7 +235,7 @@ impl RpcNetwork for RecordedNetwork {
                 let e = absent_or_recorded_error(guard, e, |e| {
                     with_leftover(net_error_to_trait(&e.error), e.rollback.leftover.len())
                 });
-                missing_resource(guard, e)
+                with_unprepared(missing_resource(guard, e), private)
             })?;
             let identity = netns_identity(&attached.netns)
                 .map_err(|_| attached_but("the netns identity is unavailable"))?;
@@ -394,6 +396,21 @@ fn ensure_dir(dir: &Path) -> Result<(), TraitError> {
     }
 }
 
+/// 接続の失敗に、netns の置き場を private にできなかった理由を足す（コードは変えない）。
+fn with_unprepared(error: TraitError, private: Result<(), NetError>) -> TraitError {
+    match private {
+        Ok(()) => error,
+        Err(e) => TraitError::new(
+            error.code(),
+            format!(
+                "{}; the netns directory was not made private: {}",
+                error.message(),
+                e.message()
+            ),
+        ),
+    }
+}
+
 /// 作成済みの記録があるのに資源（接続では bridge・テーブル、再起動後の切り離しでは netns の置き場）が無い失敗を
 /// `FailedPrecondition` にする。`NotFound` のままだと、呼び出し側がネットワークを未作成・切り離し済みと読む。
 fn missing_resource(guard: &NetworkLockGuard<'_>, error: TraitError) -> TraitError {
@@ -528,6 +545,25 @@ impl NetOpRecorder for NetOpBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NET-1・ERR-1・#5832: 置き場を private にできなかった理由は文言に足すだけで、接続の失敗のコードは変えない。
+    #[test]
+    fn net1_5832_unprepared_reason_keeps_the_attach_code() {
+        let map = |private| {
+            let e = TraitError::new(ErrorCode::FailedPrecondition, "on a shared mount");
+            let e = with_unprepared(e, private);
+            (e.code(), e.message().to_owned())
+        };
+        let denied = NetError::new(NetErrorCode::PermissionDenied, "bind failed: errno 1");
+        assert_eq!(
+            [map(Ok(())), map(Err(denied))],
+            [
+                "on a shared mount",
+                "on a shared mount; the netns directory was not made private: bind failed: errno 1",
+            ]
+            .map(|m| (ErrorCode::FailedPrecondition, m.to_owned()))
+        );
+    }
 
     /// ERR-1: 操作の失敗は元の分類を保ち、カーネルの状態が記録と食い違いうる失敗は分類によらず `Internal` にする。
     #[test]

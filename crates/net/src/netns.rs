@@ -21,8 +21,8 @@
 //! - pin ファイル: `create_new`（`O_EXCL`）で作り、既存物（他者のファイル・symlink）は上書きも削除もしない。bind マウントの
 //!   対象は作成直後に保持した fd の `/proc/self/fd/<n>` で指定し、作成から mount までのパス差し替えを塞ぐ。fd は `O_CLOEXEC`。
 //! - マウント伝播: 置き場を含むマウントが `shared` なら拒否する（fail-closed。pin が peer の mount namespace へ伝播し、unpin 後も
-//!   netns が生き残りうるため）。呼び出し側は置き場を private（または slave）にしておく（例: `mount --bind DIR DIR && mount
-//!   --make-private DIR`）。`ip netns add` のような `MS_SHARED` の自己 bind はしない。判定は置き場を開いた fd の mount ID
+//!   netns が生き残りうるため）。呼び出し側は先に [`make_dir_private`] を呼ぶか、置き場を private（または slave）にしておく。
+//!   `ip netns add` のような `MS_SHARED` の自己 bind はしない。判定は置き場を開いた fd の mount ID
 //!   （fdinfo の `mnt_id`）で `/proc/self/mountinfo` の行を引いて行い（隠れたマウントを取り違えない）、判定できなければ拒否する。
 //! - 解除: pin のマウント判定も pin を開いた fd の mount ID で mountinfo の行を引き（パス照合はしない）、引けなければ
 //!   umount・unlink の前に拒否する。`unpin` が失敗したら `ContainerNetns` を呼び出し側へ返す（再試行可能）。
@@ -59,7 +59,9 @@ use crate::network_store::token_is_sane;
 use crate::sys::{self, SysError};
 
 mod owner_record;
+mod private_dir;
 use owner_record::{OwnedDir, OwnerRecord};
+pub use private_dir::make_dir_private;
 
 /// `ns` ファイルの絶対パス。`unshare` したスレッド自身の netns を指す。
 const THREAD_NS_PATH: &CStr = c"/proc/thread-self/ns/net";

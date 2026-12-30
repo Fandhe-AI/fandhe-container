@@ -418,7 +418,13 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   - 失敗の戻し方: core は予約を戻さず呼び出し側へ返す（`NetnsLaunchFailure::claim`）。呼び出し側は detach してから `release` する。**理由**: core が先に予約を戻すと、直後に始まった並行の start の接続を、後からの detach が切りうる。
   - `claim` が `None` の失敗（launch の上限超過・子が残り得る・終了の失敗）は、プロセスが netns を使っている可能性がある。その場では detach せず、中断回復（`recover_interrupted_start`）の後に起動権を取り直して行う。
 - **供給側の契約（#5822）**: 応答は `crates/plugin/src/network_rpc.rs` の `NetworkAttachedBody::netns`（必須）、core の型は `AttachResponse::netns`（`AttachedNetns`）。`create_netns` の RPC は置かない。
-  - RPC の attach は core の `NetworkPlugin::attach` に写さない。トレイトの契約（netns が未作成なら `NOT_FOUND`）は変えず、受け口（#4724。`crates/plugin-net/src/recorded.rs` の `RpcNetwork`）は net の `attach_container_recorded`（意図の記録・netns の作成・接続・確定の記録を 1 つのロックの下で行う）を直接呼ぶ。netns の置き場は `<状態ルート>/@netns`（`netns_dir`）で、shared なマウントの上にあると net が断る（private にするのは起動側。#5832）。
+  - RPC の attach は core の `NetworkPlugin::attach` に写さない。トレイトの契約（netns が未作成なら `NOT_FOUND`）は変えず、受け口（#4724。`crates/plugin-net/src/recorded.rs` の `RpcNetwork`）は net の `attach_container_recorded`（意図の記録・netns の作成・接続・確定の記録を 1 つのロックの下で行う）を直接呼ぶ。netns の置き場は `<状態ルート>/@netns`（`netns_dir`）。
+  - 置き場の伝播（SEC-1・#5832）: 置き場が shared なマウントの上にある（systemd のホストの `/run`）と、pin が別の mount namespace へ写って外せなくなる。そこで接続のたびに、受け口が全体の排他ロックの下で net の `make_dir_private` を呼び、置き場だけを自分自身へ bind して private にする。`/`・`/run` の伝播は変えない。
+    - 既に shared でなければ何もしないので、plugin を何度起動しても bind は 1 つのまま。bind だけ済んで止まった状態からは、次の接続が続きを行う。
+    - bind は最後の切り離しの後も残る（ホストの再起動まで）。置き場の (dev, ino) は bind の前後で変わらないので、記録と請求書の照合に影響しない。
+    - 前提: 同じ状態ルートを使う plugin と supervisor は、同じ mount namespace で動かす（pin をパスで受け渡すため、元から要る）。違うと、写った bind が相手の側の pin を隠しうる。
+    - 置き場の下に pin が残っている（bind すると隠れる）ときと、自分の bind でないものが載っているときは、マウントを変えない。このときと `mount(2)` に失敗したときは、net の伝播の検査が netns の作成を `FAILED_PRECONDITION` で断り、理由を文言の末尾に足す。
+    - `<状態ルート>` を手で消す前に、置き場の umount が要る（[network-reclaim-recovery.md](../setup/network-reclaim-recovery.md)）。
   - **理由**: `create_netns` を別の RPC にするか、受け口の中でトレイトの `create_netns` と `attach` を続けて呼ぶと、間で plugin が落ちたときにメンバーの意図記録の無い pin が残り、次の操作の照合（D11）で拾えない。1 操作にして得られるのは、残った pin の追跡とアドレスの保持まで。pin や veth が残った意図記録は、照合では消えず、detach が回収する（下の再送）。
   - 再送: attach は冪等ではない。同じコンテナの確定記録か意図記録がある間は `ALREADY_EXISTS`（DNS 名の衝突でも同じコードになり、やり直しでは解けない）。応答を受け取れなかったときや失敗したときの戻し方は、残った記録で決まる。
     - 確定記録（`members`）がある（`DnsNotLoaded` で失敗したときを含む）: `detach` してから attach をやり直す

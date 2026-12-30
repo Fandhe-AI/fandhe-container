@@ -314,6 +314,17 @@ net の API で行うときは、`detach_member_recorded_after_reboot`（記録�
 5. `umount <netns_dir>/<endpoint>` してから、pin ファイルと `<netns_dir>/.owned/<endpoint>` を `rm` で消す
 6. プロセス内の予約表には予約が残る。plugin / supervisor を再起動して、記録から組み直す
 
+## 状態ルートを手で消す前の umount（NET-1・SEC-1・#5832）
+
+状態ルートが shared なマウントの上にあるホスト（systemd の `/run` など）では、最初の接続が `<状態ルート>/@netns` を自分自身へ bind して private にする。この bind は全部のコンテナを切り離した後も残る（ホストの再起動で消える）ので、そのまま `@netns` を消すと `rmdir` が `EBUSY` になる。状態ルートを手で消すときは、root で次を行う。
+
+1. 生きているコンテナが無いことを確かめ、残っている接続は `detach` かこの文書の手順で回収する
+2. `findmnt -rn -o TARGET,FSTYPE | grep -F '<状態ルート>/@netns'` で、置き場と、その下のマウントを確かめる（`findmnt <置き場>` では、置き場自体がマウントでないときに下の pin が出ない）。下に pin（`nsfs`）が残っていれば 1 に戻る。何も出なければ umount は要らない
+3. `umount <状態ルート>/@netns` を 1 回行う。`umount -l` は、残った pin に気づけないので使わない
+4. 2 のコマンドが何も出さないことを確かめてから、状態ルートを消す
+
+umount だけして状態ルートを残しても、次の接続がまた bind するので支障は無い。
+
 ## 予約表の組み直しが不完全なとき（NET-3・REPAIR-4・REPAIR-5・#3362）
 
 再起動後、`rebuild_port_registry_recorded` が記録から `PortRegistry` を組み直す。読めない記録・食い違う記録が 1 件でもあると、予約表に「不完全」の印が立ち、受け口を伴う新規の公開と attach の公開が `FailedPrecondition`（`message` が `port registry is incomplete; rebuild from records failed`）で拒否される。公開なしの attach・detach・解除・ネットワーク削除は止まらない（解放は安全側のため）。

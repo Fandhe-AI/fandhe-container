@@ -12,7 +12,7 @@ use std::num::NonZeroU32;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
 use fandhe_container_core::observability::{OpName, OpRecorder};
@@ -36,6 +36,10 @@ use fandhe_container_supervisor::net_plugin_rpc::{NetPluginClient, NetPluginRpcE
 
 const FILE: &str = "fandhe-container-plugin-net";
 const IO_WITHIN: Duration = Duration::from_secs(5);
+/// 往復の期限を切り詰めない長さの、呼び出し側の期限。
+const AMPLE: Duration = Duration::from_secs(300);
+/// 台本の `slow` が、`ok` を返すまでに待つ長さ。
+const SLOW: Duration = Duration::from_secs(3);
 const DEV: u64 = 4;
 const INO: u64 = 4_026_532_001;
 
@@ -176,7 +180,9 @@ impl Fixture {
 
     fn attach(&self, script: &str) -> Result<(), NetPluginRpcError> {
         let client = self.client(script);
-        client.attach(&net(), &app(), Some(fixed())).map(drop)
+        client
+            .attach(&net(), &app(), Some(fixed()), ample())
+            .map(drop)
     }
 }
 
@@ -189,6 +195,11 @@ impl Drop for Fixture {
 
 fn net() -> NetworkName {
     NetworkName::new("front").expect("network")
+}
+
+/// 切り詰めの起きない期限。
+fn ample() -> Instant {
+    Instant::now() + AMPLE
 }
 
 fn app() -> ContainerId {
@@ -355,6 +366,12 @@ fn fake_plugin_child() {
         .split_whitespace()
         .nth(turn)
         .expect("more calls than scripted");
+    let word = if word == "slow" {
+        std::thread::sleep(SLOW);
+        "ok"
+    } else {
+        word
+    };
     if word == "hang" {
         // 応答しない。親が期限で切るまで待つ（子の待ちの上限は親の期限より長い）。
         let _ = s.read_frame(RpcTimeout::default());
@@ -391,16 +408,18 @@ fn net1_3074_create_attach_detach_delete_round_trip() {
     let f = Fixture::new("ok");
     let client = f.client("ok ok ok ok ok");
     client.create_network(&net(), fixed()).expect("create");
-    let got = client.attach(&net(), &app(), None).expect("attach");
+    let got = client
+        .attach(&net(), &app(), None, ample())
+        .expect("attach");
     let root = fs::canonicalize(f.state_root()).expect("canonicalize");
     assert_eq!(got.netns.root(), root.join("@netns"));
     assert_eq!(got.netns.path(), root.join("@netns/app"));
     assert_eq!(got.netns.identity(), (DEV, INO));
     assert_eq!(got.address, IpCidr::new(ip(2), 24).expect("cidr"));
     assert_eq!(got.gateway, Some(ip(1)));
-    client.detach(&net(), &app()).expect("detach");
+    client.detach(&net(), &app(), ample()).expect("detach");
     let got = client
-        .attach(&net(), &app(), Some(fixed()))
+        .attach(&net(), &app(), Some(fixed()), ample())
         .expect("attach");
     assert_eq!(got.address, fixed());
     client.delete_network(&net()).expect("delete");
@@ -449,7 +468,7 @@ fn repair5_3074_unknown_attach_result_is_detached_once() {
     let client = f
         .client_at(f.state_root(), Duration::from_secs(5))
         .expect("client");
-    let got = client.attach(&net(), &app(), None).map(drop);
+    let got = client.attach(&net(), &app(), None, ample()).map(drop);
     assert_eq!(got, Err(NetPluginRpcError::TimedOut));
     assert_eq!(f.requests(), "attach detach");
 
@@ -545,7 +564,6 @@ fn err1_3074_rejections_without_side_effects_are_returned_as_is() {
     for (word, code) in [
         ("INVALID_ARGUMENT", C::InvalidArgument),
         ("NOT_FOUND", C::NotFound),
-        ("FAILED_PRECONDITION", C::FailedPrecondition),
         ("PERMISSION_DENIED", C::PermissionDenied),
         ("UNIMPLEMENTED", C::Unimplemented),
     ] {
@@ -560,6 +578,107 @@ fn err1_3074_rejections_without_side_effects_are_returned_as_is() {
     }
 }
 
+/// NET-1: 前の接続の残り（請求書）を理由に断られたら、切り離しを 1 回だけ頼み、通ったときだけ 1 回やり直す。切り離しも
+/// 断られたら、消さずに接続の失敗をそのまま返す。切り離しの結果が分からなければ、残りうることを伝える。
+#[test]
+fn net1_3074_leftover_of_an_earlier_attach_is_cleared_once() {
+    use {ErrorCode as C, NetPluginRpcError as E};
+    let rejected = Err(E::Rejected(C::FailedPrecondition));
+    let cases = [
+        (
+            "err:FAILED_PRECONDITION ok ok",
+            Ok(()),
+            "attach detach attach",
+        ),
+        (
+            "err:FAILED_PRECONDITION err:FAILED_PRECONDITION",
+            rejected,
+            "attach detach",
+        ),
+        (
+            "err:FAILED_PRECONDITION err:NOT_FOUND",
+            rejected,
+            "attach detach",
+        ),
+        (
+            "err:FAILED_PRECONDITION err:INTERNAL",
+            Err(E::MayRemainAttached(C::FailedPrecondition)),
+            "attach detach",
+        ),
+        (
+            "err:FAILED_PRECONDITION ok err:FAILED_PRECONDITION",
+            rejected,
+            "attach detach attach",
+        ),
+        (
+            "err:FAILED_PRECONDITION ok close ok",
+            Err(E::Unavailable),
+            "attach detach attach detach",
+        ),
+        (
+            "err:FAILED_PRECONDITION close",
+            Err(E::MayRemainAttached(C::FailedPrecondition)),
+            "attach detach",
+        ),
+    ];
+    let f = Fixture::new("leftover");
+    for (script, want, requests) in cases {
+        assert_eq!(f.attach(script), want, "{script}");
+        assert_eq!(f.requests(), requests, "{script}");
+    }
+}
+
+/// REPAIR-5・ERR-1: 期限までの残りが足りなければ plugin を起動しない。接続は 8 秒（往復 1・回収 2・切り離しの取り分け 5）、
+/// 切り離しは 3 秒を要る。過ぎた期限も同じ。
+#[test]
+fn repair5_3074_nothing_is_launched_without_enough_time() {
+    let f = Fixture::new("short");
+    let client = f.client("");
+    let within = |secs| Instant::now() + Duration::from_secs(secs);
+    for secs in [0, 7] {
+        let got = client.attach(&net(), &app(), None, within(secs)).map(drop);
+        let e = got.expect_err("no time to attach");
+        assert_eq!(e, NetPluginRpcError::NotEnoughTime, "{secs}");
+        let t = TraitError::from(e);
+        assert_eq!(
+            (t.code(), t.message()),
+            (
+                ErrorCode::Timeout,
+                "not enough time left to call the network plugin"
+            )
+        );
+    }
+    for secs in [0, 2] {
+        let got = client.detach(&net(), &app(), within(secs));
+        assert_eq!(got, Err(NetPluginRpcError::NotEnoughTime), "{secs}");
+    }
+    assert_eq!(f.requests(), "");
+    assert_eq!(f.ops(), []);
+}
+
+/// REPAIR-5・NET-1: 応答しない plugin への接続は、切り離しの分を残して期限より前に切られ、残した分で切り離せる。
+#[test]
+fn repair5_3074_attach_leaves_time_for_the_detach() {
+    let f = Fixture::new("reserve");
+    let client = f.client("hang ok");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let got = client.attach(&net(), &app(), None, deadline).map(drop);
+    assert_eq!(got, Err(NetPluginRpcError::TimedOut));
+    assert_eq!(f.requests(), "attach detach");
+}
+
+/// REPAIR-5・NET-1: 切り離しに時間がかかり、残りがやり直しに足りなくなったら、やり直さずに元の失敗を返す。
+#[test]
+fn repair5_3074_retry_is_not_started_without_enough_time() {
+    let f = Fixture::new("late");
+    let client = f.client("err:ALREADY_EXISTS slow");
+    let deadline = Instant::now() + Duration::from_secs(8) + SLOW;
+    let got = client.attach(&net(), &app(), None, deadline).map(drop);
+    let rejected = NetPluginRpcError::Rejected(ErrorCode::AlreadyExists);
+    assert_eq!(got, Err(rejected));
+    assert_eq!(f.requests(), "attach detach");
+}
+
 /// SEC-1・NET-1: 作成と切り離しの応答も、要求した対象のものかを照合する。切り離しの `NOT_FOUND` は呼び出し側へ返す。
 #[test]
 fn sec1_3074_create_and_detach_responses_are_checked() {
@@ -570,11 +689,11 @@ fn sec1_3074_create_and_detach_responses_are_checked() {
         Err(NetPluginRpcError::ProtocolViolation)
     );
     assert_eq!(
-        client.detach(&net(), &app()),
+        client.detach(&net(), &app(), ample()),
         Err(NetPluginRpcError::ProtocolViolation)
     );
     assert_eq!(
-        client.detach(&net(), &app()),
+        client.detach(&net(), &app(), ample()),
         Err(NetPluginRpcError::Rejected(ErrorCode::NotFound))
     );
     assert_eq!(f.requests(), "create detach detach");
@@ -597,7 +716,7 @@ fn sec1_3074_unreadable_responses_are_never_a_success() {
 
         let client = f.client(&format!("{word} {word} {word}"));
         assert_eq!(client.create_network(&net(), fixed()), violation, "{word}");
-        assert_eq!(client.detach(&net(), &app()), violation, "{word}");
+        assert_eq!(client.detach(&net(), &app(), ample()), violation, "{word}");
         assert_eq!(client.delete_network(&net()), violation, "{word}");
         assert_eq!(f.requests(), "create detach delete", "{word}");
         assert_eq!(f.audited(), audited + 3, "{word}");

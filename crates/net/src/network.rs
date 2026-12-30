@@ -1374,9 +1374,9 @@ pub struct AttachedContainer<N> {
     /// attach 時のポート公開で投入した DNAT ルールのハンドル（`ContainerAttachSpec` の公開指定の順。
     /// 個別の解除は `unpublish_container_port`。指定が無ければ空。NET-3）。
     pub published_ports: Vec<PublishedPort>,
-    /// 接続時に固定した pin の識別子（回収用。切り離しの請求書はこれを使い、現在のパスから採り直さない。
+    /// 接続時に固定した pin とその置き場の識別子（回収用。切り離しの請求書はこれを使い、現在のパスから採り直さない。
     /// pin が作り直された場合に新世代の pin を指さないため。NET-1）。特定できなければ `None`。
-    pub(crate) pin_identity: Option<attach_claim::PinIdentity>,
+    pub(crate) pin_identity: Option<attach_claim::CreatedPin>,
 }
 
 impl<N> AttachedContainer<N> {
@@ -1464,8 +1464,8 @@ struct AttachOwner {
     token: String,
     endpoint: EndpointId,
     generation: String,
-    /// 失敗の時点で控えた取り残し pin の実体の識別子（請求書の生成時に採り直さない）。
-    pin: Option<attach_claim::PinIdentity>,
+    /// 失敗の時点で控えた取り残し pin とその置き場の識別子（請求書の生成時に採り直さない）。
+    pin: Option<attach_claim::CreatedPin>,
 }
 
 /// コンテナ接続の失敗（元のエラー・失敗手順・ロールバック結果。ERR-1）。
@@ -1488,7 +1488,7 @@ impl ContainerAttachError {
     /// 取り残した資源（`rollback.leftover`）の回収用の請求書。取り残しが無ければ `None`。
     /// quarantine（アドレス・DNAT ルール・ポート予約）はプロセス内の保持で、カーネル側の回収対象ではない。
     ///
-    /// 請求書は DNAT ルールのハンドルを載せず、常に v1 になる。結果不明の投入は `NftApplyFailure` が
+    /// 請求書は DNAT ルールのハンドルを載せない（v1 か、pin の置き場を控えた v3）。結果不明の投入は `NftApplyFailure` が
     /// ハンドルを持たず、記録の無い attach の経路はテーブルハンドルも持たないため、信頼できるハンドルが無い。
     /// 残った DNAT ルールの回収は `delete_network`（テーブルごと）か手動（`docs/setup/network-reclaim-recovery.md`）。
     pub fn reclaim_claim(&self) -> Option<FailedAttachClaim> {
@@ -4677,6 +4677,18 @@ mod attach_tests {
         );
 
         let mut e = e;
+        // 失敗の時点で控えた pin があれば、その置き場ごと v3 で載る（NET-1・SEC-1・#5834）。
+        e.owner.as_mut().unwrap().pin = Some(attach_claim::CreatedPin {
+            id: attach_claim::TEST_PIN,
+            dir: (9, 10),
+        });
+        let rec = e.reclaim_claim().unwrap().to_record();
+        assert!(rec.starts_with("fandhe-net-attach-claim v3\n"), "{rec}");
+        assert!(
+            rec.ends_with("netns=1\npin=1:2:3\nquarantine=0\npin-dir=9:10\n"),
+            "{rec}"
+        );
+        e.owner.as_mut().unwrap().pin = None;
         e.rollback.leftover = vec![
             (
                 AttachResource::Veth(VethNames::derive(&eid("c1")).unwrap().host().clone()),
@@ -5281,7 +5293,7 @@ mod attach_tests {
         }
     }
 
-    /// NET-1・NET-3・REPAIR-3: attach の巻き戻しの請求書は DNAT ルールのハンドルを載せず、常に v1 で符号化する。
+    /// NET-1・NET-3・REPAIR-3: attach の巻き戻しの請求書は DNAT ルールのハンドルを載せない（pin も残らないので v1）。
     /// 結果不明のバッチ（`Unknown`）は `NftApplyFailure` がハンドルを持たず、記録の無い attach の経路は
     /// テーブルハンドルも持たないため、信頼できるハンドルが存在しない。確定的な失敗（`Aborted` / `NotSent`）は
     /// ルールが残らないので請求書自体が無い。再起動後の回収側は

@@ -52,7 +52,7 @@ use std::time::Duration;
 use crate::error::{NetError, NetErrorCode};
 use crate::instrument::NetOpRecorder;
 use crate::netlink_route::{NetlinkRouteSocket, classify_errno};
-use crate::network::attach_claim::PinIdentity;
+use crate::network::attach_claim::{CreatedPin, PinIdentity};
 use crate::network::delete::PinCheckError;
 use crate::network::{EndpointId, NetnsFailure, ResourceState, UnpinFailure};
 use crate::network_store::token_is_sane;
@@ -566,7 +566,7 @@ pub(crate) fn create_pinned(
             ));
         }
     };
-    register_pin(fid);
+    register_pin(fid, dir.id);
     // 作成時の mode は umask で削られうる（例: umask 0777 → 0000）。`check_pin_file_attrs` が要求する
     // 厳密な 0o400 にするため、保持した fd（fchmod）で明示設定する。パスは再解決しない。
     if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o400)) {
@@ -784,18 +784,22 @@ pub fn unpin_path(pin: &Path) -> Result<(), NetError> {
     unpin_path_checked(pin, None, MountPolicy::Unmount)
 }
 
-/// 現在の pin の識別子（本プロセスの作成記録）を返す。記録が無い・pin が無いときは `None`。何も変更しない。
-/// attach の取り残しの請求書が、どの接続世代の pin を指すかを固定するために使う（NET-1）。
-pub(crate) fn pin_identity(pin: &Path) -> Result<Option<PinIdentity>, NetError> {
+/// 現在の pin の識別子と、それを作った置き場の識別子（本プロセスの作成記録）を返す。記録が無い・pin が
+/// 無いときは `None`。何も変更しない。attach の取り残しの請求書が、どの接続世代の pin を指すかを固定する
+/// ために使う（NET-1）。置き場は作成時に開いた fd の値で、`pin` の親からは採り直さない（SEC-1）。
+pub(crate) fn pin_identity(pin: &Path) -> Result<Option<CreatedPin>, NetError> {
     let m = match fs::symlink_metadata(pin) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error("stat netns pin", &e)),
     };
-    Ok(lookup_pin(file_id(&m)).map(|r| PinIdentity {
-        dev: r.file.0,
-        ino: r.file.1,
-        serial: r.serial,
+    Ok(lookup_pin(file_id(&m)).map(|r| CreatedPin {
+        id: PinIdentity {
+            dev: r.file.0,
+            ino: r.file.1,
+            serial: r.serial,
+        },
+        dir: r.dir,
     }))
 }
 
@@ -971,6 +975,7 @@ fn unpin_in_dir(
             file: ledger.file,
             ns: ledger.ns,
             serial: ledger.serial,
+            dir: dir.id,
         });
     }
     // 請求書に控えた識別子があれば、現在の pin が同じ作成のものでなければ何も解除しない（別世代の pin を守る）。
@@ -1129,6 +1134,8 @@ struct PinRecord {
     /// 作成ごとに払い出す連番（プロセス内で単調増加）。inode 番号は解除後に再利用されうるため、
     /// 同じ名前に作り直された別世代の pin を区別する（請求書の `PinIdentity`。NET-1）。
     serial: u64,
+    /// pin を作った置き場。`create_pinned` が開いて固定した [`PinDir`] の識別子。
+    dir: FileId,
 }
 
 /// pin の作成の連番の払い出し元（直前に払い出した値）。
@@ -1155,7 +1162,7 @@ fn next_pin_serial() -> u64 {
 /// 本プロセスが作成して未解除の pin。`unpin_path` が所有の証明に使う（形の検査だけでは足りないため）。
 static PINS: Mutex<Vec<PinRecord>> = Mutex::new(Vec::new());
 
-fn register_pin(file: FileId) {
+fn register_pin(file: FileId, dir: FileId) {
     let mut v = PINS.lock().unwrap_or_else(PoisonError::into_inner);
     v.retain(|r| r.file != file);
     let serial = next_pin_serial();
@@ -1163,6 +1170,7 @@ fn register_pin(file: FileId) {
         file,
         ns: None,
         serial,
+        dir,
     });
 }
 
@@ -1446,7 +1454,10 @@ pub(crate) mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         fs::write(pin, b"").unwrap();
         fs::set_permissions(pin, fs::Permissions::from_mode(0o400)).unwrap();
-        register_pin(file_id(&fs::symlink_metadata(pin).unwrap()));
+        register_pin(
+            file_id(&fs::symlink_metadata(pin).unwrap()),
+            open_pin_dir(pin.parent().unwrap()).unwrap().id,
+        );
     }
 
     /// NET-1・P0: 形（0400・空・実効 UID 所有の通常ファイル）が pin と異なるファイルは、記録が無くても消さない。
@@ -1484,7 +1495,10 @@ pub(crate) mod tests {
         );
         assert!(pin.exists());
         // 同じ実体を記録した後なら解除できる（拒否の理由が記録の有無だけであることの確認）。
-        register_pin(file_id(&fs::symlink_metadata(&pin).unwrap()));
+        register_pin(
+            file_id(&fs::symlink_metadata(&pin).unwrap()),
+            open_pin_dir(&dir).unwrap().id,
+        );
         unpin_path(&pin).unwrap();
         assert!(!pin.exists());
         fs::remove_dir(&dir).unwrap();
@@ -1519,6 +1533,28 @@ pub(crate) mod tests {
         make_pin_with_token(base, name, None)
     }
 
+    /// NET-1・SEC-1・#5834: 置き場の識別子は pin を作った時の値で、いま見えるパスの親からは採り直さない。
+    /// 別の置き場から同じ pin が見えても、作った置き場の識別子が返る。
+    #[test]
+    fn net1_5834_pin_identity_returns_the_directory_used_at_creation() {
+        let (made, other) = (scratch_dir("dir-made"), scratch_dir("dir-other"));
+        for d in [&made, &other] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let made_id = open_pin_dir(&made).unwrap().id;
+        assert_ne!(made_id, open_pin_dir(&other).unwrap().id);
+        let id = make_ledgered_pin(&made, "web-1");
+        fs::hard_link(made.join("web-1"), other.join("web-1")).unwrap();
+        for d in [&made, &other] {
+            let got = pin_identity(&d.join("web-1")).unwrap();
+            assert_eq!(got, Some(CreatedPin { id, dir: made_id }));
+        }
+        assert_eq!(pin_identity(&made.join("web-2")), Ok(None));
+        forget_pin((id.dev, id.ino));
+        fs::remove_dir_all(&made).unwrap();
+        fs::remove_dir_all(&other).unwrap();
+    }
+
     /// [`make_ledgered_pin`] の所有記録に、接続の所有トークンを載せたもの。
     fn make_pin_with_token(base: &Path, name: &str, token: Option<&str>) -> PinIdentity {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1528,7 +1564,7 @@ pub(crate) mod tests {
         fs::write(&pin, b"").unwrap();
         fs::set_permissions(&pin, fs::Permissions::from_mode(0o400)).unwrap();
         let fid = file_id(&fs::symlink_metadata(&pin).unwrap());
-        register_pin(fid);
+        register_pin(fid, dir.id);
         let serial = lookup_pin(fid).unwrap().serial;
         owned
             .replace(
@@ -2398,7 +2434,8 @@ pub(crate) mod tests {
         let pin = Path::new(&base).join(&name);
         let ident = pin_identity(&pin)
             .unwrap_or_else(|e| panic!("pin_identity failed: {}", e.message()))
-            .unwrap_or_else(|| panic!("pin {} is not registered", pin.display()));
+            .unwrap_or_else(|| panic!("pin {} is not registered", pin.display()))
+            .id;
         println!("XPROC_IDENT {} {} {}", ident.dev, ident.ino, ident.serial);
     }
 

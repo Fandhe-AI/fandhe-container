@@ -18,7 +18,9 @@ use fandhe_container_net::error::NetErrorCode;
 use std::net::{IpAddr, Ipv4Addr};
 
 use fandhe_container_net::netlink_route::IpPrefix;
-use fandhe_container_net::network::{EndpointId, NetworkName, NetworkResourceNames};
+use fandhe_container_net::network::{
+    EndpointId, FailedAttachClaim, NetworkName, NetworkResourceNames,
+};
 use fandhe_container_net::network_store::{
     HostGeneration, InstallMode, MemberId, MemberIntent, MemberRecord, NetnsIdentity,
     NetworkDefinition, NetworkStore, RealizedIntent, RealizedOp, RealizedRecord, rebuild_ipam,
@@ -384,4 +386,55 @@ fn net1_3067_records_persist_across_processes_and_reserve_addresses() {
         ipam.allocate(&EndpointId::new("c").unwrap()).unwrap(),
         pfx(4, 24)
     );
+}
+
+/// NET-1・SEC-1・REPAIR-12・#5834: pin の置き場を持つ請求書（v3）と、過去の版が残した v1 を保存し、別の
+/// `NetworkStore` が同じバイト列で読み戻して、内容が一致するときだけ消せる。
+#[test]
+fn net1_5834_attach_claims_persist_with_and_without_pin_dir() {
+    let v1 = |ep: &str| {
+        format!(
+            "fandhe-net-attach-claim v1\nnetwork=web\nendpoint={ep}\ntoken={BRIDGE_TOKEN}\ngeneration=00000000000000000000000000000001\nveth=1\nnetns=1\npin=8:12:77\nquarantine=0\n"
+        )
+    };
+    let v3 = |ep: &str| format!("{}pin-dir=8:9\n", v1(ep).replace(" v1\n", " v3\n"));
+    let t = Tmp::new("claim-v3");
+    let name = NetworkName::new("web").unwrap();
+    let saved = [v1("a"), v3("b")];
+    {
+        let writer = store(&t.0);
+        writer
+            .create(&NetworkDefinition::bridge("web", pfx(0, 24)).unwrap())
+            .unwrap();
+        let g = writer.lock_global_exclusive().unwrap();
+        let n = g.lock_network(&name).unwrap();
+        for rec in &saved {
+            n.save_reclaim_attach(&FailedAttachClaim::from_record(rec).unwrap())
+                .unwrap();
+        }
+    }
+    let reader = store(&t.0);
+    let g = reader.lock_global_exclusive().unwrap();
+    let n = g.lock_network(&name).unwrap();
+    let read = |n: &fandhe_container_net::network_store::NetworkLockGuard<'_>| {
+        let mut got: Vec<String> = n
+            .reclaim_records()
+            .unwrap()
+            .attach
+            .iter()
+            .map(FailedAttachClaim::to_record)
+            .collect();
+        got.sort();
+        got
+    };
+    assert_eq!(read(&n), saved);
+    // 置き場だけが違う請求書では消えない。
+    let without_dir = FailedAttachClaim::from_record(&v1("b")).unwrap();
+    assert_eq!(n.remove_reclaim_attach_if(&without_dir), Ok(false));
+    assert_eq!(read(&n), saved);
+    for rec in &saved {
+        let claim = FailedAttachClaim::from_record(rec).unwrap();
+        assert_eq!(n.remove_reclaim_attach_if(&claim), Ok(true));
+    }
+    assert_eq!(read(&n), Vec::<String>::new());
 }

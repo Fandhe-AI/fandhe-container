@@ -99,7 +99,7 @@ mod after_reboot;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use after_reboot::detach_member_after_reboot_with;
 
-use super::attach_claim::ClaimedRules;
+use super::attach_claim::{ClaimedRules, CreatedPin};
 use super::{
     AttachedContainer, ContainerAttachError, ContainerAttachSpec, CreatedNetwork,
     FailedAttachClaim, NetnsDirRecord, NetworkCreateError, NetworkDeleteReport, StaticIpam,
@@ -528,7 +528,7 @@ fn commit_attached<N>(
     })
     // pin の識別子も控える（再起動後の記録だけからの detach が三者照合に使う。#3347）。
     .map(|r| match att.pin_identity {
-        Some(pin) => r.with_pin(pin),
+        Some(pin) => r.with_pin(pin.id),
         None => r,
     });
     match rec.and_then(|r| guard.commit_member(&r)) {
@@ -721,7 +721,10 @@ where
         realized.token(),
         rec.endpoint(),
         rec.token(),
-        rec.pin(),
+        rec.pin().map(|id| CreatedPin {
+            id,
+            dir: dir.dir_id(),
+        }),
         true,
         true,
         rules.is_some(),
@@ -1798,7 +1801,7 @@ mod tests {
         move |ipam, generation| {
             let ep = spec.endpoint().clone();
             let address = ipam
-                .allocate_pinned(&ep, NetnsDirRecord::new(PathBuf::from(NETNS_DIR), (8, 9)))
+                .allocate_pinned(&ep, NetnsDirRecord::new(PathBuf::from(NETNS_DIR), (8, 90)))
                 .unwrap();
             let names = VethNames::derive(&ep).unwrap();
             Ok(AttachedContainer {
@@ -3709,7 +3712,10 @@ mod tests {
     {
         move |ipam, generation| {
             let mut att = run_with_publish(spec)(ipam, generation)?;
-            att.pin_identity = Some(PIN);
+            att.pin_identity = Some(CreatedPin {
+                id: PIN,
+                dir: (8, 90),
+            });
             Ok(att)
         }
     }
@@ -3763,7 +3769,7 @@ mod tests {
             reg,
             |c, d| {
                 assert_eq!(d.path(), Path::new(NETNS_DIR));
-                assert_eq!(d.dir_id(), (8, 9));
+                assert_eq!(d.dir_id(), (8, 90));
                 *seen.borrow_mut() = Some(c.clone());
                 run_result.map(|()| NetworkDeleteReport::default())
             },
@@ -3803,7 +3809,7 @@ mod tests {
         let token = host_owner_token(BRIDGE_TOKEN, &ep, &new_generation());
         let intent = MemberIntent::new(mid(id), ep, pfx([10, 0, 0, last], 24), &token)
             .and_then(|i| i.with_netns_dir(Path::new(NETNS_DIR)))
-            .and_then(|i| i.with_netns_dir_id((8, 9)))
+            .and_then(|i| i.with_netns_dir_id((8, 90)))
             .unwrap();
         n.write_member_intent(&intent).unwrap();
     }
@@ -4227,7 +4233,11 @@ mod tests {
             .unwrap();
         let (r, claim) = detach_member(&n, "c1", NETNS_DIR, &mut reg, Ok(()));
         assert!(r.is_ok());
-        assert!(claim.expect("run was called").port_rules().is_none());
+        let claim = claim.expect("run was called");
+        assert!(claim.port_rules().is_none());
+        // pin と、確定記録の置き場が組で載る（NET-1・SEC-1・#5834）。
+        assert!(claim.to_record().contains("\npin=8:9:"));
+        assert!(claim.to_record().ends_with("\npin-dir=8:90\n"));
         assert_eq!(n.members().unwrap().len(), 1);
         assert_eq!(reg.len(), 0);
     }

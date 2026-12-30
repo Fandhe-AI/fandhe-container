@@ -335,6 +335,14 @@ mod linux {
         Ok((index, flags, None))
     }
 
+    /// 請求書が、pin を作った置き場 `base` の識別子つき（v3）で書かれているか（NET-1・SEC-1・#5834）。
+    #[cfg(feature = "attach-fault-test-support")]
+    fn names_pin_dir(record: &str, base: &Path) -> Result<bool, NetError> {
+        let m = std::fs::metadata(base).map_err(|e| fail(format!("stat {base:?}: {e}")))?;
+        Ok(record.starts_with("fandhe-net-attach-claim v3\n")
+            && record.ends_with(&format!("\npin-dir={}:{}\n", m.dev(), m.ino())))
+    }
+
     /// 小文字 hex へ符号化する（請求書の記録を環境変数・標準出力で受け渡すため。依存を足さない）。
     fn hex_encode(bytes: &[u8]) -> String {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -698,9 +706,10 @@ mod linux {
         if !record9.contains("\nveth=1\nnetns=1\n")
             || !record9.contains("\nquarantine=0\n")
             || record9.contains("\npin=-\n")
+            || !names_pin_dir(&record9, base)?
         {
             return Err(fail(format!(
-                "S3: unexpected claim record (pin identity missing?): {record9:?}"
+                "S3: unexpected claim record (pin identity or directory missing?): {record9:?}"
             )));
         }
         // 取り残しの実体: 別名（所有トークン）つきで bridge に繋がった veth、pin、永続の所有記録。
@@ -841,6 +850,7 @@ mod linux {
         if !record13.contains("\nveth=1\nnetns=1\n")
             || !record13.contains("\nquarantine=1\n")
             || record13.contains("\npin=-\n")
+            || !names_pin_dir(&record13, base)?
         {
             return Err(fail(format!("S5: unexpected claim record: {record13:?}")));
         }

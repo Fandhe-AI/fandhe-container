@@ -88,7 +88,7 @@ fn after_reboot(
     let seen = std::cell::RefCell::new(None);
     let r = detach_member_after_reboot_with(&host(), n, &mid(id), Path::new(dir), reg, |c, d| {
         assert_eq!(d.path(), Path::new(NETNS_DIR));
-        assert_eq!(d.dir_id(), (8, 9));
+        assert_eq!(d.dir_id(), (8, 90));
         *seen.borrow_mut() = Some(c.clone());
         run_result.map(|()| NetworkDeleteReport::default())
     });
@@ -118,6 +118,8 @@ fn net1_3412_after_reboot_releases_member_and_reservations() {
     assert!(!claim.includes_quarantine());
     assert!(claim.port_rules().is_none());
     assert_eq!(claim.pin(), Some(PIN));
+    // 置き場は確定記録の値（#5834）。
+    assert!(claim.to_record().ends_with("\npin-dir=8:90\n"));
     let ids: Vec<String> = n
         .members()
         .unwrap()
@@ -434,7 +436,7 @@ fn net1_3412_other_network_untouched() {
             |ipam, generation| {
                 let ep = s.endpoint().clone();
                 let address = ipam
-                    .allocate_pinned(&ep, NetnsDirRecord::new(PathBuf::from(NETNS_DIR), (8, 9)))
+                    .allocate_pinned(&ep, NetnsDirRecord::new(PathBuf::from(NETNS_DIR), (8, 90)))
                     .unwrap();
                 let v = VethNames::derive(&ep).unwrap();
                 Ok(AttachedContainer {

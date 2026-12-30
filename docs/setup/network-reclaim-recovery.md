@@ -76,12 +76,12 @@ root を要する操作で、ホストの他の netns を巻き込まないよ�
 
 次の公開は、ルールのハンドルがどのテーブルの世代のものか証明できないため、再起動後も自動回収されない（テーブルを作り直すとハンドルの採番がやり直しになり、古いハンドルの削除は別のルールを消しうる）。
 
-- `attach` の巻き戻しで DNAT の投入結果が不明だった公開（請求書は v1 で `quarantine=1`。veth・netns を戻せていれば `veth=0`・`netns=0`）
+- `attach` の巻き戻しで DNAT の投入結果が不明だった公開（請求書は `quarantine=1` で、`rule=` 行が無い。veth・netns を戻せていれば `veth=0`・`netns=0`）
 - `detach` の失敗でテーブルハンドルを持たなかった公開、テーブルハンドルが食い違う公開
 
 見分け方:
 
-1. `pending-reclaim/attach/<endpoint>.attach` が `fandhe-net-attach-claim v1` で `quarantine=1`（`head -1` と `grep quarantine`）。記録つきの attach なら `members-intent/<id>` も残る
+1. `pending-reclaim/attach/<endpoint>.attach` が `fandhe-net-attach-claim v1` または `v3` で `quarantine=1`（`head -1` と `grep quarantine`）。記録つきの attach なら `members-intent/<id>` も残る
 2. `nft -a list table ip fandhe_net_<名前>` に、該当 endpoint のアドレス宛ての `dnat to <アドレス>:<ポート>` が見える
 
 回収:
@@ -110,6 +110,22 @@ attach の請求書の先頭行が `fandhe-net-attach-claim v2`（`head -1`）�
 5. 全資源が無いことを確かめてから請求書を手で消し、plugin を再起動する
 
 root と `CAP_NET_ADMIN` を要する操作で、名前・ハンドルを確かめてから実行する。
+
+## v3 の請求書が残ったまま旧バイナリへ戻した場合（NET-1・SEC-1・REPAIR-4・#5834）
+
+先頭行が `fandhe-net-attach-claim v3` の記録は、v1 の内容に pin の置き場の識別子（末尾の `pin-dir=<dev>:<ino>`）を足したもので、DNAT ルールのハンドルは載せない。旧バイナリの振る舞い（版の不一致として拒否し、ファイルを残す）と推奨（読めるバイナリへ戻して自動回収させる）は、上の v2 と同じである。
+
+止まる範囲も v2 と同じで、`@networks/<名前>/pending-reclaim/attach/` に読めない請求書が 1 件でもあると、そのネットワークのほかの endpoint の接続と、確定記録からの切り離しも `DATA_LOSS` で断られる。v3 はポート公開の無い接続の失敗でも書かれるので、戻す前に `grep -l 'fandhe-net-attach-claim v[23]'` で残りが無いことを確かめる。
+
+戻せない場合の手動回収（旧バイナリはこの請求書を読めないので、`detach`・`delete_network` の再試行には頼れない）:
+
+1. pin のある置き場を確かめる。`stat -c '%d:%i' <pin の置き場>` が `pin-dir` と一致すれば、pin を作ったディレクトリである。一致しないときは、設定が別のディレクトリを指しているか、ホストの再起動で `st_dev` が変わったか、置き場が作り直されている。接続したときの置き場が分かり、そこに pin が無いことを確かめられるまでは、請求書を消さない
+2. pin が残っていれば、上の「照合できない pin の手動回収」の 1〜3 に従って外す
+3. `veth=1` なら host 側 veth を確かめる。別名が請求書の `token` に `/ep/<endpoint>/g/<generation>` を続けたものと一致する veth だけを `ip link delete <host側veth名>` で消す。一致しない veth は別の接続のものなので消さない
+4. `quarantine=1` なら、上の「ハンドルを持たない DNAT ルール」の確認も行う
+5. 全資源が無いことを確かめてから請求書を手で消し、plugin を再起動する
+
+root と `CAP_NET_ADMIN` を要する操作で、名前・別名を確かめてから実行する。
 
 ## 未完了の操作の記録（`realized.intent`）と接続の意図記録（`members-intent`）（#3346）
 

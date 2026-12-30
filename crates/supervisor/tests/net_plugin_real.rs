@@ -228,11 +228,10 @@ impl Host {
             .and_then(|d| d.verify_file(PLUGIN.as_ref()))
             .and_then(|f| f.sha256())
             .expect("sha256");
-        std::fs::write(
-            plugins.join("allowed-sha256sums"),
-            format!("{digest}  {PLUGIN}\n"),
-        )
-        .expect("allowlist");
+        let allowlist = plugins.join("allowed-sha256sums");
+        std::fs::write(&allowlist, format!("{digest}  {PLUGIN}\n")).expect("allowlist");
+        std::fs::set_permissions(&allowlist, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod");
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         for dir in [&work, &state] {
             chown(dir, Some(USER), Some(USER)).expect("chown");

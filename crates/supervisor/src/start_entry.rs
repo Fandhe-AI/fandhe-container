@@ -124,6 +124,18 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// `recover_interrupted_start` の再試行間隔。
 const RECOVER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
+/// start が network plugin への接続を伴うか（[`StartDeps::network_attach_mode`]。NET-1・D12）。
+///
+/// 予約と巻き戻しの手順はこの値で決まる。接続の方式を足すときは variant を足し、入口の `match` で手順を決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NetworkAttachMode {
+    /// 接続しない（netns を自分で作る・共有する・pasta へ渡す構成）。
+    None,
+    /// 予約の後に network plugin へ接続し、受け取った netns を固定してから launch する（rootful のユーザー定義 bridge）。
+    Plugin,
+}
+
 /// 起動手順の副作用を持つ部分の注入点（フェイクと本番の差し替えはここ 1 か所）。
 ///
 /// 呼ばれる順は [`run_start`] の doc の手順 4〜7 と §後始末のとおり。
@@ -168,11 +180,11 @@ pub trait StartDeps {
         Ok(())
     }
 
-    /// 起動のたびに netns を network plugin から受け取る構成か（rootful のユーザー定義 bridge。NET-1・D12・#3074）。
-    /// `true` なら入口は参加先なしで予約し、[`Self::attach_network`] の netns を固定してから launch する。
-    /// 本番の deps はまだ `true` を返さない（REPAIR-3）。
-    fn attaches_network(&self) -> bool {
-        false
+    /// network plugin への接続の方式（NET-1・D12・#3074）。1 回の start の間は同じ値を返す。
+    /// `Plugin` を返す実装は [`Self::attach_network`] と [`Self::detach_network`] の両方を上書きする。
+    /// 本番の deps はまだ `Plugin` を返さない（REPAIR-3）。
+    fn network_attach_mode(&self) -> NetworkAttachMode {
+        NetworkAttachMode::None
     }
 
     /// 起動権の予約を握ったままネットワークへ接続し、参加する netns を返す（NET-1・D12）。[`Self::prepare_network`] の後に呼ぶ。
@@ -194,8 +206,12 @@ pub trait StartDeps {
     /// [`Self::attach_network`] が残した接続を外す（残していなければ何もしない）。期限は実装が新しく取る（REPAIR-5・D15）。
     ///
     /// 前提: コンテナのプロセスが残っておらず、同じ ID の別の start が接続していないこと（SEC-1）。
+    /// 既定は `Unimplemented`（上書きを忘れた実装の接続を、外したことにしない）。
     fn detach_network(&mut self) -> Result<(), TraitError> {
-        Ok(())
+        Err(TraitError::new(
+            ErrorCode::Unimplemented,
+            "detaching a network is not supported",
+        ))
     }
 
     /// start の成功後に構造化ログへ残す network モードの固定語彙（host のみ `Some("host")`。#1873・D8）。
@@ -744,8 +760,9 @@ fn network_left_line(code: ErrorCode) -> String {
 /// `safe`（プロセスも並行する start も居ないと確かめた）なら接続を外す。外せず残り得るなら 1 行残して `false`。
 /// 接続を持たない構成では何もせず `true`。
 fn detach_logged(deps: &mut dyn StartDeps, safe: bool) -> bool {
-    if !deps.attaches_network() {
-        return true;
+    match deps.network_attach_mode() {
+        NetworkAttachMode::None => return true,
+        NetworkAttachMode::Plugin => {}
     }
     let left = if safe {
         deps.detach_network().map_err(|e| e.code())
@@ -768,16 +785,20 @@ fn tell_network_left(code: ErrorCode) {
 /// 切り離し 1 回が最悪かける約 31 秒（往復 10 秒・終了の待ち 9.5 秒・監査の 11.45 秒）に余裕を足した上限（REPAIR-5・D15）。
 const NETWORK_DETACH_LIMIT: Duration = Duration::from_secs(35);
 
-/// [`run_within`] に、確かめられなかったときの知らせを足す。`attached`（接続を持つ構成）なら、切り離しが済んだか分からないので
+/// [`run_within`] に、確かめられなかったときの知らせを足す。`mode` が接続を持つ構成なら、切り離しが済んだか分からないので
 /// 残り得ることを 1 行出す。済んでいて `f` の後半で止まったときも出る。
-fn run_or_tell_left<F>(name: &str, limit: Duration, attached: bool, f: F) -> Result<bool, ErrorCode>
+fn run_or_tell_left<F>(
+    name: &str,
+    limit: Duration,
+    mode: NetworkAttachMode,
+    f: F,
+) -> Result<bool, ErrorCode>
 where
     F: FnOnce() -> bool + Send + 'static,
 {
-    run_within(name, limit, f).inspect_err(|code| {
-        if attached {
-            tell_network_left(*code);
-        }
+    run_within(name, limit, f).inspect_err(|code| match mode {
+        NetworkAttachMode::None => {}
+        NetworkAttachMode::Plugin => tell_network_left(*code),
     })
 }
 
@@ -1001,7 +1022,7 @@ fn start_reporting(
     observe: fn() -> fandhe_container_core::legacy_tiocsti::LegacyTiocsti,
 ) -> Result<Running, NonZeroU8> {
     let started = Instant::now();
-    let attached = deps.attaches_network();
+    let attach_mode = deps.network_attach_mode();
     let attach_until = attach_deadline(deadline, timeouts);
     let worker = match StartWorker::spawn(deps, store, recorder, req, *timeouts, attach_until) {
         Ok(w) => w,
@@ -1106,8 +1127,9 @@ fn start_reporting(
             // 作業スレッドがまだ戻らない（放棄は待ちの打ち切りと同じロックの下で記した）。以後に戻った結果は
             // 作業スレッドが後始末する（プロセスの終了まで）。
             log_event("start_worker_abandoned", Some(ErrorCode::Timeout));
-            if attached {
-                tell_network_left(ErrorCode::Timeout);
+            match attach_mode {
+                NetworkAttachMode::None => {}
+                NetworkAttachMode::Plugin => tell_network_left(ErrorCode::Timeout),
             }
         }
     }
@@ -1177,15 +1199,14 @@ fn reclaim_launched(
         placement.as_ref(),
     );
     let safe = disposed.0 && kill_ok;
-    let detached = if deps.attaches_network() {
-        run_or_tell_left(
+    let detached = match deps.network_attach_mode() {
+        NetworkAttachMode::None => Ok(true),
+        mode @ NetworkAttachMode::Plugin => run_or_tell_left(
             "supervisor-net-detach",
             NETWORK_DETACH_LIMIT,
-            true,
+            mode,
             move || detach_logged(deps.as_mut(), safe),
-        )
-    } else {
-        Ok(true)
+        ),
     };
     let Ok(detached) = detached else {
         return exit_code_for(ErrorCode::Internal);
@@ -1578,7 +1599,7 @@ fn cleanup_after_report(
     timeouts: &StartTimeouts,
     cleanup: Cleanup,
 ) -> bool {
-    let attached = deps.attaches_network();
+    let attach_mode = deps.network_attach_mode();
     match cleanup {
         Cleanup::Nothing => true,
         // 状態ルートにある hook の作業ディレクトリも消すため、これも期限つきで待つ。
@@ -1594,7 +1615,7 @@ fn cleanup_after_report(
             let confirmed = run_or_tell_left(
                 "supervisor-claim-release",
                 crate::start_contract::result_deadline(timeouts),
-                attached,
+                attach_mode,
                 move || {
                     // 接続も同じ理由で、予約を握っている間に外す（SEC-1・D12）。
                     let detached = detach_logged(deps.as_mut(), true);
@@ -1620,15 +1641,14 @@ fn cleanup_after_report(
         }
         Cleanup::AfterFailure(launcher, pending, late, shared, attachment) => {
             let (store, id, timeouts_owned) = (Arc::clone(store), id.clone(), *timeouts);
-            let detach_limit = if attached {
-                NETWORK_DETACH_LIMIT
-            } else {
-                Duration::ZERO
+            let detach_limit = match attach_mode {
+                NetworkAttachMode::None => Duration::ZERO,
+                NetworkAttachMode::Plugin => NETWORK_DETACH_LIMIT,
             };
             let confirmed = run_or_tell_left(
                 "supervisor-cleanup",
                 after_failure_limit(timeouts).saturating_add(detach_limit),
-                attached,
+                attach_mode,
                 move || {
                     let lost = matches!(attachment, FailedAttachment::Lost);
                     let mut detached = true;
@@ -1792,10 +1812,12 @@ fn prepare_start(
     let launcher: Arc<dyn ProcessLauncher> = capturing.clone();
     // 起動権の予約（状態の読み取り・bundle の検証・所有ロック・予約の更新）。ファイル I/O を含むため、入口が期限で
     // 待ち切れる作業スレッドで行う。ここまでで launcher は呼ばない（REPAIR-5・CORE-2）。
-    let claimed = if deps.attaches_network() {
-        claim_start_awaiting_netns(store, launcher.as_ref(), req).map(|c| Claim::Netns(Box::new(c)))
-    } else {
-        claim_start(store, launcher.as_ref(), req).map(|c| Claim::Plain(Box::new(c)))
+    let claimed = match deps.network_attach_mode() {
+        NetworkAttachMode::None => {
+            claim_start(store, launcher.as_ref(), req).map(|c| Claim::Plain(Box::new(c)))
+        }
+        NetworkAttachMode::Plugin => claim_start_awaiting_netns(store, launcher.as_ref(), req)
+            .map(|c| Claim::Netns(Box::new(c))),
     };
     let mut claimed = match claimed {
         Ok(c) => c,
@@ -7476,8 +7498,9 @@ mod tests {
         assert!(NETWORK_DETACH_LIMIT < frame);
 
         let (release, blocked) = std::sync::mpsc::channel::<()>();
-        let got = run_or_tell_left("test-detach", Duration::from_millis(50), true, move || {
-            blocked.recv().is_ok()
+        let (limit, mode) = (Duration::from_millis(50), NetworkAttachMode::Plugin);
+        let got = run_or_tell_left("test-detach", limit, mode, move || {
+            blocked.recv_timeout(Duration::from_secs(30)).is_ok()
         });
         assert_eq!(got, Err(ErrorCode::Timeout));
         drop(release);
@@ -7536,8 +7559,8 @@ mod tests {
             fn build_launcher(&mut self) -> Result<Arc<dyn ProcessLauncher>, TraitError> {
                 unreachable!()
             }
-            fn attaches_network(&self) -> bool {
-                true
+            fn network_attach_mode(&self) -> NetworkAttachMode {
+                NetworkAttachMode::Plugin
             }
             fn detach_network(&mut self) -> Result<(), TraitError> {
                 push(&self.log, format!("detach {}", state_of(&*self.store)));

@@ -44,9 +44,9 @@ use fandhe_container_supervisor::restart::{LauncherRelauncher, Relauncher, Resta
 use fandhe_container_supervisor::run::StopToken;
 use fandhe_container_supervisor::start_contract::{StartReport, StdinOption, result_deadline};
 use fandhe_container_supervisor::start_entry::{
-    DEADLINE_EXCEEDED_MESSAGE, LATE_DRAIN_BUDGET, REPORT_RESERVE, Running, START_OP, StartDeps,
-    TAMPER_AUDIT_BUDGET, run_start, run_start_after_options_worker_for_test, run_start_until,
-    run_supervised, start_metrics_line,
+    DEADLINE_EXCEEDED_MESSAGE, LATE_DRAIN_BUDGET, NetworkAttachMode, REPORT_RESERVE, Running,
+    START_OP, StartDeps, TAMPER_AUDIT_BUDGET, run_start, run_start_after_options_worker_for_test,
+    run_start_until, run_supervised, start_metrics_line,
 };
 use fandhe_container_supervisor::state::open_default_store;
 
@@ -507,8 +507,11 @@ impl StartDeps for FakeDeps {
         Ok(())
     }
 
-    fn attaches_network(&self) -> bool {
-        self.attach.is_some()
+    fn network_attach_mode(&self) -> NetworkAttachMode {
+        match self.attach {
+            Some(_) => NetworkAttachMode::Plugin,
+            None => NetworkAttachMode::None,
+        }
     }
 
     fn attach_network(
@@ -2934,7 +2937,10 @@ fn net1_core2_3074_pinned_netns_is_kept_on_success_and_detached_on_failure() {
     struct Unmount(PathBuf);
     impl Drop for Unmount {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("umount").arg(&self.0).status();
+            let mut umount = std::process::Command::new("umount");
+            if let Err(e) = reap::run_within(umount.arg(&self.0), reap::reap_within()) {
+                eprintln!("the netns pin may remain mounted: {e}");
+            }
         }
     }
     const BEFORE: [&str; 7] = [
@@ -2952,11 +2958,9 @@ fn net1_core2_3074_pinned_netns_is_kept_on_success_and_detached_on_failure() {
         let pin = env.base.join("pin");
         std::fs::write(&pin, b"").unwrap();
         let _unmount = Unmount(pin.clone());
-        let made = std::process::Command::new("unshare")
-            .arg(format!("--net={}", pin.display()))
-            .arg("true")
-            .status()
-            .unwrap();
+        let mut unshare = std::process::Command::new("unshare");
+        unshare.arg(format!("--net={}", pin.display())).arg("true");
+        let made = reap::run_within(&mut unshare, reap::reap_within()).unwrap();
         assert!(made.success(), "PRECONDITION FAILED: run as root");
         let meta = std::fs::metadata(&pin).unwrap();
         let target =

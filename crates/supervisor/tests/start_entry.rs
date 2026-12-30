@@ -3005,6 +3005,12 @@ fn net1_core2_3074_pinned_netns_is_kept_on_success_and_detached_on_failure() {
         let (d, l) = attaching_deps(&env, &calls, launcher, Ok(target));
         let got = start_with(&env, d, &env.id, &short_timeouts(), &mut Vec::new());
         assert_eq!(l.launches(), 1, "{tag}");
+        // 不在を確かめる経路を通るのは、プロセスが残り得る組だけ。
+        assert_eq!(
+            l.confirms.load(Ordering::SeqCst),
+            usize::from(left),
+            "{tag}"
+        );
         let calls = calls_of(&calls);
         let state = env.record(&env.id).status().state();
         if fails {

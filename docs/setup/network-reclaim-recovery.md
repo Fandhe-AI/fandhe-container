@@ -223,7 +223,7 @@ root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・vet
 | `FAILED_PRECONDITION` で、文言が `endpoint has a pending reclaim record` で始まらない | 請求書の分は片付き、意図記録が残っていることがある。上の「未完了の操作の記録」の表で引く。文言の途中のコードが `TIMEOUT`・`PERMISSION_DENIED` なら、原因を除いて頼み直せばよい |
 | `INTERNAL` で `DATA_LOSS: ...` | 何も消していない。下の表の `DATA_LOSS` の行 |
 
-supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detach してから 1 回やり直す。そこで片付かなかったか、その前に supervisor が落ちて既に残っている請求書は、接続し直すだけでは片付かない（接続は `FAILED_PRECONDITION` で断られ、supervisor は detach しない）。`Detach` を明示して頼む。
+supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detach してから 1 回やり直す。既に残っている請求書のために接続が `FAILED_PRECONDITION` で断られたときも、1 回だけ detach し、片付いたら 1 回やり直す。それでも接続が失敗するなら、`Detach` を明示して頼み、応答を上の表で引く。
 
 | 拒否の文言（`message`） | 意味と対処 |
 | ---- | ---- |

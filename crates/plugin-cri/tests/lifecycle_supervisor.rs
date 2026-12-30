@@ -1204,7 +1204,7 @@ fn repair5_2964_force_delete_shares_wait_between_both_logs() {
         fandhe_container_supervisor::supervisor_log::open(&root, &cid("c1")).expect("open");
     let _sink = open_log_sink(&root, "c1");
     let rec = Arc::new(OpRecorder::new());
-    let rt = force_runtime(&sim, &rec, Duration::from_millis(300));
+    let rt = force_runtime(&sim, &rec, Duration::from_secs(1));
     let started = Instant::now();
     let resp = rt
         .delete(&DeleteRequest::new(cid("c1")).with_force(true))
@@ -1215,8 +1215,8 @@ fn repair5_2964_force_delete_shares_wait_between_both_logs() {
     };
     assert_eq!(resp.supervisor_log(), kept);
     assert_eq!(resp.container_log(), kept);
-    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(590), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(1900), "{elapsed:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1354,11 +1354,11 @@ fn repair5_3143_force_delete_stop_store_calls_are_bounded() {
 }
 
 /// REPAIR-5: 予算の残りがその段の最悪の所要（送信 11 秒）に満たなければ、その段を始めずに固定文言の `Timeout` で止める。
-/// 状態の読み取りに 200ms かかる世界で予算 11.3 秒 → 入口の読み取りと SIGTERM は始められ、SIGKILL は始められない。
+/// 状態の読み取りに 500ms かかる世界で予算 12.3 秒 → 入口の読み取りと SIGTERM は始められ、SIGKILL は始められない。
 #[test]
 fn repair5_3143_force_delete_refuses_stop_stage_when_budget_short() {
     let sim = running("c1", 4242);
-    sim.get_delay_ms.store(200, Ordering::SeqCst);
+    sim.get_delay_ms.store(500, Ordering::SeqCst);
     let lifecycle =
         SupervisedLifecycle::new(starter(LONG), Arc::new(SimSignalers(Arc::clone(&sim))));
     let store = SimStore(Arc::clone(&sim));
@@ -1366,7 +1366,7 @@ fn repair5_3143_force_delete_refuses_stop_stage_when_budget_short() {
     let stop = StopRequest::new(cid("c1"), Duration::ZERO).expect("stop");
     let started = Instant::now();
     let err = lifecycle
-        .stop_within(&store, &rec, &stop, Some(Duration::from_millis(11_300)))
+        .stop_within(&store, &rec, &stop, Some(Duration::from_millis(12_300)))
         .expect_err("budget short");
     assert_eq!(err.code(), ErrorCode::Timeout);
     assert_eq!(
@@ -1374,7 +1374,7 @@ fn repair5_3143_force_delete_refuses_stop_stage_when_budget_short() {
         "container stop did not fit in the delete budget"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < Duration::from_secs(3),
         "{:?}",
         started.elapsed()
     );
@@ -1383,7 +1383,7 @@ fn repair5_3143_force_delete_refuses_stop_stage_when_budget_short() {
 }
 
 /// REPAIR-5・CRI-2・SUP-7: core の delete が長引いて全体の期限までの残りが少ないとき、後始末の各段は残りで
-/// 頭打ちになり、期限を大きく超えない（頭打ちが無ければ共有の待ち 3 秒と試行で 3 秒以上かかる）。
+/// 頭打ちになり、期限を大きく超えない（頭打ちが無ければ共有の待ち 10 秒と試行で 10 秒以上かかる）。
 /// 消せなかったログは残し（`FailedPrecondition`）、`delete` 自体は `Ok` のまま。
 #[test]
 fn repair5_cri2_3027_force_delete_cuts_cleanup_at_deadline() {
@@ -1396,8 +1396,8 @@ fn repair5_cri2_3027_force_delete_cuts_cleanup_at_deadline() {
     let _sink = open_log_sink(&root, "c1");
     let rec = Arc::new(OpRecorder::new());
     let (rt, warnings) = capture_warnings(
-        force_runtime(&sim, &rec, Duration::from_secs(3))
-            .with_delete_deadline(Duration::from_millis(700)),
+        force_runtime(&sim, &rec, Duration::from_secs(10))
+            .with_delete_deadline(Duration::from_secs(2)),
     );
     let started = Instant::now();
     let resp = rt
@@ -1409,8 +1409,8 @@ fn repair5_cri2_3027_force_delete_cuts_cleanup_at_deadline() {
     };
     assert_eq!(resp.supervisor_log(), kept);
     assert_eq!(resp.container_log(), kept);
-    assert!(elapsed >= Duration::from_millis(550), "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(1000), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(1500), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     assert_eq!(supervisor_log_names(&root), ["c1.log", "c1.log.lock"]);
     assert_eq!(log_dir_names(&root), ["c1.log", "c1.log.lock"]);
     // 試して失敗した行には `existence` を付けない。

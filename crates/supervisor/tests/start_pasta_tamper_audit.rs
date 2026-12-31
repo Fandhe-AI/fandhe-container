@@ -254,7 +254,12 @@ fn net1_6128_start_tells_missing_privileges_from_a_definition_mismatch() {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let held = status.lines().find_map(|l| l.strip_prefix("CapEff:"));
     let held = u64::from_str_radix(held.expect("CapEff").trim(), 16).unwrap();
-    assert_eq!(held & (1 << 12 | 1 << 21), 0, "run without capabilities");
+    // `assert_eq!` は 1 行目に比較の文言を足すので使わない（AGENTS.md の見分け方は 1 行目で照合する）。
+    assert!(
+        held & (1 << 12 | 1 << 21) == 0,
+        "net1_6128_start_tells_missing_privileges_from_a_definition_mismatch: PRECONDITION FAILED \
+         (test environment, not a start privilege regression): run without CAP_NET_ADMIN and CAP_SYS_ADMIN"
+    );
     let mismatch = "network definition does not match the container";
     let unprivileged = if cfg!(feature = "net-plugin") {
         "supervisor lacks the privileges to connect the container network"

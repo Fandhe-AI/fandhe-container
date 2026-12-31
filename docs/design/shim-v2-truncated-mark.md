@@ -1,6 +1,6 @@
-# shim v2 の応答へ message の切り詰めの印を運ばない判断（ERR-4・ERR-1・REPAIR-2・CRI-5）
+# shim v2 の応答と macOS の中継へ message の切り詰めの印を運ばない判断（ERR-4・ERR-1・REPAIR-2・CRI-5・MAC-4）
 
-issue #5784 のやることの 1 の設計記録。#4767 で、切り詰めた `message` の印は CLI のエラー行と plugin-cri の gRPC 応答のメタデータまで届くようになった。shim v2 の ttrpc 応答へも運ぶかを決める。
+issue #5784 の設計記録。macOS の VM 保持役の中継は末尾の節、ほかの節は shim v2 を扱う。#4767 で、切り詰めた `message` の印は CLI のエラー行と plugin-cri の gRPC 応答のメタデータまで届くようになった。shim v2 の ttrpc 応答へも運ぶかを決める。
 
 ## 判断
 
@@ -50,3 +50,32 @@ errdefs/pkg v0.3.0 の `ToNative` に、`code` 14・`message` が `launch failed
 
 - containerd が、エラー文言を変えずに `details` を渡すようになったとき
 - ttrpc の `Response` に、メタデータの欄が足されたとき
+
+## macOS の VM 保持役の中継（MAC-4）
+
+保持役が起動役（CLI）へ返す中継の失敗（`crates/supervisor/src/vm_keeper/protocol.rs` の `encode_relay_reply`）にも、印を運ばない。応答に印が無いことは、ここでも「切り詰めなし」を意味しない。
+
+### 運ばない理由
+
+- 中継の本体は plugin 境界の `ControlMessage` の JSON で、復号（`crates/plugin/src/message.rs`）は知らない欄を拒否する
+- `PluginError` に印の欄を足すと、欄を知らない起動役は応答を丸ごと断る。plugin が答えた `NOT_FOUND` は、実行の有無が分からない `INTERNAL`（`vm keeper relay reply is malformed`）に化ける
+- 保持役は常駐するので、起動役と版が違う組は起こりうる。印を切り詰めたときだけ付けても、その応答は同じく壊れる
+- 項目を足すには `PROTOCOL_VERSION` を上げる決まりで、plugin 境界の契約の破壊的変更になる
+
+### いまは実害が無い根拠
+
+中継に載る失敗の文言は、次の短い固定文言だけで、上限の 4096 バイトに届かない。
+
+| 失敗の出どころ | 文言 |
+| ---- | ---- |
+| 保持役が plugin へ渡さずに断る | `NotRelayed::error`（一覧は `NOT_RELAYED`） |
+| plugin の失敗・plugin との往復の失敗 | core の `trait_error_from_plugin` が作る `plugin backend call failed with <CODE>`。plugin の `message` は捨てる |
+| 送る前の検査・セッションの異常 | core の `ContainerId::new`・`session_unusable` の固定文言 |
+| 応答を符号化できない | `relay_reply_malformed` の固定文言 |
+
+同じファイルの試験 `err4_5784_relay_failures_carry_only_short_fixed_messages` が、上の 2 行について、plugin の長い `message` が中継の応答に出ないことを照合する。
+
+### 見直す条件
+
+- 可変長の文言（plugin・ゲスト・外部入力に由来する文字列）をこの中継に載せるとき
+- 別の用で `PROTOCOL_VERSION` を上げるとき

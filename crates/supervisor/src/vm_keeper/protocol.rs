@@ -233,6 +233,9 @@ impl Request {
 }
 
 /// 中継の応答を符号化する。`Ok` は plugin の応答、`Err` は保持役か plugin の失敗で、code の名前と文言を写す。
+///
+/// 文言の切り詰めの印は運ばない（欄を足すと古い起動役が応答ごと断る。ERR-4）。可変長の文言を載せる前に
+/// `docs/design/shim-v2-truncated-mark.md` を見直す。
 pub fn encode_relay_reply(
     id: MessageId,
     result: &Result<RuntimeResponse, TraitError>,
@@ -459,6 +462,7 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fandhe_container_core::plugin_backend::trait_error_from_plugin;
 
     fn id(s: &str) -> ContainerId {
         ContainerId::new(s).expect("valid id")
@@ -765,6 +769,34 @@ mod tests {
         let messages: Vec<_> = errors.iter().map(TraitError::message).collect();
         assert_eq!(messages, NOT_RELAYED);
         assert_eq!(relay_reply_malformed().code(), ErrorCode::Internal);
+    }
+
+    /// 中継の失敗の文言は短い固定文言だけで、plugin の長い `message` は載らない（切り詰めの印を運ばない前提。
+    /// ERR-4・MAC-4）。落ちたら `docs/design/shim-v2-truncated-mark.md` の判断を見直す。
+    #[test]
+    fn err4_5784_relay_failures_carry_only_short_fixed_messages() {
+        let id = MessageId::new(3);
+        let relayed = |e: TraitError| {
+            let bytes = encode_relay_reply(id, &Err(e)).expect("encode");
+            let e = decode_relay_reply(&bytes, id).expect("well-formed");
+            e.expect_err("an error must stay an error")
+                .message()
+                .to_owned()
+        };
+        for code in PluginErrorCode::ALL {
+            let from_plugin = PluginError::new(code, "a".repeat(4097));
+            assert_eq!(
+                relayed(trait_error_from_plugin(&from_plugin)),
+                format!("plugin backend call failed with {}", code.as_str())
+            );
+        }
+        for message in NOT_RELAYED {
+            assert!(message.len() <= 64, "{message}");
+            assert_eq!(
+                relayed(TraitError::new(ErrorCode::Internal, message)),
+                message
+            );
+        }
     }
 
     #[test]

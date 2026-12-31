@@ -16,6 +16,7 @@ use crate::nftables_rules::NftRuleHandle;
 mod claimed;
 mod pending;
 mod pending_privileged;
+mod pending_rules;
 mod rebooted;
 
 const TOKEN: &str = "fandhe-net:web:1:0:0";
@@ -82,6 +83,9 @@ fn intent(op: RealizedOp, token: &str) -> RealizedIntent {
     .unwrap()
 }
 fn realized_rec() -> RealizedRecord {
+    realized_rec_with_table(42)
+}
+fn realized_rec_with_table(handle: u64) -> RealizedRecord {
     let names = NetworkResourceNames::derive(&name()).unwrap();
     let created = CreatedNetwork {
         name: name(),
@@ -95,7 +99,7 @@ fn realized_rec() -> RealizedRecord {
     RealizedRecord::from_created(
         &created,
         pfx([10, 0, 0, 0], 24),
-        NftTableHandle::new(42).unwrap(),
+        NftTableHandle::new(handle).unwrap(),
         host(),
     )
     .unwrap()

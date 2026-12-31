@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 15 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 17 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -21,7 +21,7 @@ use fandhe_container_core::traits::{
 };
 use fandhe_container_net::error::NetErrorCode;
 use fandhe_container_net::netlink_route::IpPrefix;
-use fandhe_container_net::netns::reuse_netns_id_of_for_test;
+use fandhe_container_net::netns::{reuse_netns_id_of_for_test, run_after_next_pin_for_test};
 use fandhe_container_net::network::{
     FailedAttachClaim, FailedCreateClaim, NetworkName, NetworkResourceNames, PortProtocol,
     PortPublish,
@@ -31,6 +31,7 @@ use fandhe_container_net::network_store::{
     NetworkStore, RealizedIntent, RealizedOp, RealizedRecord, SyncFault, fail_syncs_of_for_test,
 };
 use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
+use fandhe_container_net::nftables_rules::RuleDump;
 use fandhe_container_plugin::{
     NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkNetnsBody,
     NetworkRequest, NetworkResponse, NetworkRpcNetnsPath, PLUGIN_SOCKET_ENV, PluginErrorCode,
@@ -690,11 +691,16 @@ fn with_guard<T>(root: &Path, run: impl FnOnce(&NetworkLockGuard<'_>) -> T) -> T
 
 /// `member` を接続する前に書いた意図記録。
 fn intent_of(member: &MemberRecord, pins: &Path) -> MemberIntent {
+    intent_at(member, member.address(), pins)
+}
+
+/// [`intent_of`] のアドレスを `address` に替えたもの。
+fn intent_at(member: &MemberRecord, address: IpPrefix, pins: &Path) -> MemberIntent {
     let dir = std::fs::metadata(pins).expect("netns dir");
     MemberIntent::new(
         member.id().clone(),
         member.endpoint().clone(),
-        member.address(),
+        address,
         member.token(),
     )
     .and_then(|i| i.with_netns_dir(pins))
@@ -702,33 +708,43 @@ fn intent_of(member: &MemberRecord, pins: &Path) -> MemberIntent {
     .expect("intent")
 }
 
-/// 接続済みの c1（唯一のメンバー）の記録を、接続の失敗が残す形（請求書と、`intent` なら意図記録）へ置き換える。
+/// 接続済みの c1 の記録を、払い出しの前の接続の失敗が残す形（請求書と、`intent` なら意図記録）へ置き換える。
 /// 接続の所有トークン（host veth の別名）を返す。
 fn fail_attach(root: &Path, intent: bool) -> String {
+    leave_attach(root, Some(false), intent).token().to_owned()
+}
+
+/// 接続済みの c1 の確定記録を消し、請求書（`claim`。値は隔離つきか）と意図記録（`intent`）を残す。消した確定記録を返す。
+fn leave_attach(root: &Path, claim: Option<bool>, intent: bool) -> MemberRecord {
     let pins = netns_dir(root);
     with_guard(root, |guard| {
-        let member = guard.members().expect("members").remove(0);
+        let mut members = guard.members().expect("members").into_iter();
+        let c1 = members.find(|m| m.endpoint().as_str() == "c1");
+        let member = c1.expect("c1 is attached");
         let (token, generation) = member.token().split_once("/ep/c1/g/").expect("token");
         let dir = std::fs::metadata(&pins).expect("netns dir");
         let owner = std::fs::read_to_string(pins.join(".owned/c1")).expect("owner record");
         let field = |key| owner.lines().find_map(|l| l.strip_prefix(key)).expect(key);
-        let claim = FailedAttachClaim::from_record(&format!(
-            "fandhe-net-attach-claim v3\nnetwork=web\nendpoint=c1\ntoken={token}\n\
-             generation={generation}\nveth=1\nnetns=1\npin={}:{}\nquarantine=0\npin-dir={}:{}\n",
-            field("file="),
-            field("serial="),
-            dir.dev(),
-            dir.ino()
-        ))
-        .expect("claim");
-        guard.save_reclaim_attach(&claim).expect("save claim");
+        if let Some(held) = claim {
+            let claim = FailedAttachClaim::from_record(&format!(
+                "fandhe-net-attach-claim v3\nnetwork=web\nendpoint=c1\ntoken={token}\n\
+                 generation={generation}\nveth=1\nnetns=1\npin={}:{}\nquarantine={}\npin-dir={}:{}\n",
+                field("file="),
+                field("serial="),
+                u8::from(held),
+                dir.dev(),
+                dir.ino()
+            ))
+            .expect("claim");
+            guard.save_reclaim_attach(&claim).expect("save claim");
+        }
         assert!(guard.remove_member(member.id()).expect("remove member"));
         if intent {
             guard
                 .write_member_intent(&intent_of(&member, &pins))
                 .expect("write intent");
         }
-        member.token().to_owned()
+        member
     })
 }
 
@@ -1045,6 +1061,99 @@ impl Rpc {
     }
 }
 
+/// NET-1・SEC-1・REPAIR-4・#6107（実機前提）: 接続の途中で置き場が動き、その接続が失敗したら、外せていない pin を
+/// 片付いたと答えず、再接続・削除・切り離しを断る。アドレスの払い出しの前の失敗も後の失敗（隔離つき。#5838）も、置き場を
+/// 元へ戻した後の切り離しで片付く。置き場が動かない失敗は、今までどおり元の分類で返り、何も残さない。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #6107"]
+fn net1_6107_failed_attach_in_a_moved_directory_is_not_reported_as_cleaned() {
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    let rpc = Rpc::new(&root);
+    let (pins, moved) = (netns_dir(&root), root.with_extension("moved"));
+    assert_eq!(rpc.create(), Ok(()));
+    assert_eq!(rpc.attach(), Ok(()));
+    let peer = links(VETH_PREFIX)[0].replacen(VETH_PREFIX, "fcvp", 1);
+    assert_eq!(rpc.detach(), Ok(()));
+
+    // netns の中に先に置いて失敗させるもの: 同じ名前の link（アドレスの払い出しの前）と、既定の経路（払い出しの後）。
+    let same_name = format!("ip link add {peer} type veth peer name zz1");
+    let default_route = "ip link add zz0 type veth peer name zz1; ip addr add 10.99.0.1/24 dev zz0; \
+                         ip link set zz0 up; ip route add default via 10.99.0.2";
+    // 取り残しの件数は pin と、払い出しの後ならアドレス。
+    for (obstacle, left) in [(same_name.as_str(), 1), (default_route, 2)] {
+        let fail_attach = |move_directory: bool| {
+            let (pins, moved) = (pins.clone(), moved.clone());
+            let obstacle = obstacle.to_owned();
+            run_after_next_pin_for_test(move || {
+                let netns = format!("--net={}", pins.join("c1").display());
+                run("nsenter", &[&netns, "sh", "-ec", &obstacle]);
+                if move_directory {
+                    std::fs::rename(&pins, &moved).expect("move the directory");
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&pins)
+                        .expect("new directory");
+                }
+            });
+            rpc.attach().expect_err("attach")
+        };
+        let (code, message) = fail_attach(false);
+        assert_eq!(code, traits::ErrorCode::AlreadyExists, "{message}");
+        assert!(!message.contains("left behind"), "{message}");
+        assert_c1_is_gone(&root);
+        assert_eq!(rpc.attach(), Ok(()));
+        assert_eq!(rpc.detach(), Ok(()));
+
+        assert_eq!(
+            fail_attach(true),
+            (
+                traits::ErrorCode::Internal,
+                format!("{message} (ALREADY_EXISTS); {left} resource(s) left behind")
+            )
+        );
+        let refused =
+            |message: &str| Err((traits::ErrorCode::FailedPrecondition, message.to_owned()));
+        assert_eq!(
+            rpc.attach(),
+            refused("endpoint has a pending reclaim record")
+        );
+        assert_eq!(rpc.delete(), refused("network has pending reclaim records"));
+        let reason = match left {
+            1 => "netns directory not proven (FAILED_PRECONDITION)",
+            _ => "netns pin ownership not proven (FAILED_PRECONDITION)",
+        };
+        let manual = format!(
+            "endpoint has a pending reclaim record: unfinished attach left resources: {reason}; \
+             manual reclaim required (FAILED_PRECONDITION)"
+        );
+        assert_eq!(rpc.detach(), refused(&manual));
+        // 外せていない pin はマウントされたまま残り、請求書は、その pin と動く前の置き場を指す。
+        let own = std::fs::metadata("/proc/self/ns/net").expect("own netns");
+        let pin = std::fs::metadata(moved.join("c1")).expect("pin");
+        assert_eq!(pin.dev(), own.dev(), "the pin is still mounted");
+        let directory = std::fs::metadata(&moved).expect("directory");
+        let claim = with_guard(&root, |guard| {
+            guard.reclaim_records().expect("reclaim").attach[0].to_record()
+        });
+        let pin_dir = format!("\npin-dir={}:{}\n", directory.dev(), directory.ino());
+        assert!(claim.contains(&pin_dir), "{claim}");
+        let owned = std::fs::read_to_string(moved.join(".owned/c1")).expect("ownership record");
+        let field = |key| owned.lines().find_map(|l| l.strip_prefix(key)).expect(key);
+        let pin = format!("\npin={}:{}\n", field("file="), field("serial="));
+        assert!(claim.contains(&pin), "{claim}");
+
+        std::fs::remove_dir(&pins).expect("nothing was created in the new directory");
+        std::fs::rename(&moved, &pins).expect("move the directory back");
+        assert_eq!(rpc.detach(), Ok(()));
+        assert_c1_is_gone(&root);
+        assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
+        assert_eq!(rpc.attach(), Ok(()));
+        assert_eq!(rpc.detach(), Ok(()));
+    }
+}
+
 /// NET-1・NET-3・REPAIR-4・#5838（実機前提）: 公開つきの接続は DNAT を入れて確定記録に残し、切り離しが両方を消す。
 /// 記録済みの受け口は、DNAT がもう無い前の boot の記録でも `AlreadyExists` で断り、途中まで作った netns・veth・意図記録を
 /// 残さない。断られたコンテナは、別の受け口ならそのままつなげる。
@@ -1110,6 +1219,103 @@ fn net3_5838_recorded_ports_stay_reserved_across_a_reboot() {
     );
     assert_eq!(rpc.publish("db", "c2", 8081), Ok(()));
     assert_eq!((records("members"), dnat_rules()), (1, 2));
+}
+
+/// NET-1・NET-3・SEC-1・REPAIR-4・#5838（実機前提）: 接続の途中で落ちて残った DNAT・veth・pin と、アドレスを抱えたままの
+/// 請求書・意図記録は、切り離しだけで片付き、同じ受け口へつなぎ直せる。ほかのコンテナの DNAT と veth は変わらない。
+/// 意図記録が無い・アドレスをほかのコンテナも使っているときは、何も消さずに断る。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #5838"]
+fn net1_5838_held_attach_is_reclaimed_over_rpc() {
+    enter_private_mounts();
+    run("ip", &["link", "set", "lo", "up"]);
+    run("ip", &["address", "add", "192.0.2.10/32", "dev", "lo"]);
+    let host = Host::bind();
+    let root = host.state_root();
+    let rpc = Rpc::new(&root);
+    let table = NetworkResourceNames::derive(&NetworkName::new("web").expect("name"));
+    let table = table.expect("names").table().clone();
+    let rules = || {
+        let nft = NetlinkNetfilterSocket::open().expect("nft socket");
+        let dump = RuleDump::new(NftFamily::Ipv4, table.clone());
+        nft.dump_rules(&dump, DEADLINE).expect("rules")
+    };
+    let refused = |message: &str| Err((traits::ErrorCode::FailedPrecondition, message.to_owned()));
+    let not_proven = |reason: &str| {
+        refused(&format!(
+            "endpoint has a pending reclaim record: unfinished attach left resources: {reason}; \
+             manual reclaim required (FAILED_PRECONDITION)"
+        ))
+    };
+    assert_eq!(rpc.create(), Ok(()));
+    assert_eq!(rpc.publish("web", "c2", 8082), Ok(()));
+    let others = (rules(), links(VETH_PREFIX));
+    let c2 = with_guard(&root, |guard| guard.members().expect("members").remove(0));
+
+    let attach = |published: bool| {
+        let attached = if published {
+            rpc.publish("web", "c1", 8081)
+        } else {
+            rpc.attach()
+        };
+        assert_eq!(attached, Ok(()));
+        let added = if published { 2 } else { 0 };
+        assert_eq!(rules().len(), others.0.len() + added);
+    };
+    let reclaimed = || {
+        assert_c1_is_gone(&root);
+        assert_eq!((rules(), links(VETH_PREFIX)), others);
+    };
+    // （請求書〔隔離つき〕が残る, DNAT が残る）。意図記録はどれも残る。
+    for (claimed, published) in [(true, false), (true, true), (false, true)] {
+        attach(published);
+        leave_attach(&root, claimed.then_some(true), true);
+        let (code, _) = rpc.attach().expect_err("the attach is unfinished");
+        let expected = match claimed {
+            true => traits::ErrorCode::FailedPrecondition,
+            false => traits::ErrorCode::AlreadyExists,
+        };
+        assert_eq!(code, expected);
+        assert_eq!(rpc.detach(), Ok(()), "{claimed} {published}");
+        reclaimed();
+        let (code, _) = rpc.detach().expect_err("nothing is attached");
+        assert_eq!(code, traits::ErrorCode::NotFound);
+    }
+
+    // 意図記録が無い、またはアドレスが c2 と重なる間は何も消さない。正しい意図記録があれば片付く。
+    attach(true);
+    let member = leave_attach(&root, Some(true), false);
+    let before = (rules(), links(VETH_PREFIX));
+    assert_eq!(rpc.detach(), not_proven("address or port rules are held"));
+    let intent = intent_of(&member, &netns_dir(&root));
+    let shared = intent_at(&member, c2.address(), &netns_dir(&root));
+    with_guard(&root, |guard| guard.write_member_intent(&shared)).expect("write intent");
+    let reason = "address is used by another member";
+    assert_eq!(rpc.detach(), not_proven(reason));
+    assert_eq!((rules(), links(VETH_PREFIX)), before);
+    assert!(netns_dir(&root).join("c1").exists());
+
+    // 請求書だけを消せなかった切り離しは成功と答えず、頼み直すと続きから片付く。
+    with_guard(&root, |guard| {
+        assert!(guard.remove_member_intent(shared.id()).expect("remove"));
+        guard.write_member_intent(&intent).expect("write intent");
+    });
+    let fault = SyncFault::on_this_thread();
+    fail_syncs_of_for_test(&["web/pending-reclaim/attach"]);
+    let outcome = rpc.detach();
+    let message = &outcome.as_ref().expect_err("unsynced").1;
+    assert!(message.ends_with("; retry the detach"), "{message}");
+    assert_unsynced(outcome);
+    assert_eq!((rules(), links(VETH_PREFIX)), others);
+    drop(fault);
+    assert_eq!(rpc.detach(), Ok(()));
+    reclaimed();
+
+    attach(true);
+    assert_eq!(rpc.detach(), Ok(()));
+    let c2 = DetachRequest::new(Rpc::web(), ContainerId::new("c2").expect("id"));
+    assert_eq!(Rpc::plain(rpc.0.detach_member(&c2)), Ok(()));
+    assert_eq!(rpc.delete(), Ok(()));
 }
 
 /// 消した記録の置き場を同期できないので断った。

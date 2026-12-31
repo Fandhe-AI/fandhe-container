@@ -269,11 +269,12 @@ impl RuleDump {
 
 /// `NFT_MSG_GETRULE` dump の応答 1 件（`NFT_MSG_NEWRULE`）から読み取ったルール（NET-3）。
 ///
-/// ハンドルは読まない（再起動後のハンドルは dump ではなく `network::recorded` の記録から復元する）。
-/// expr 列だけを保持する。
+/// 再起動後のハンドルは dump ではなく `network::recorded` の記録から復元する。ここのハンドルを使うのは、記録の無い
+/// 接続の残りの回収だけ（`network::reconcile::pending`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DumpedRule {
     chain: NftName,
+    handle: Option<NftRuleHandle>,
     exprs: NftRuleExprs,
 }
 
@@ -315,6 +316,8 @@ impl DumpedRule {
         }
         Ok(Self {
             chain,
+            // 受け口を読むだけの利用者を止めないよう、読めないハンドルは `None` にして、消す側に断らせる。
+            handle: NftRuleHandle::from_rule_attrs(AttrIter::new(attrs)).ok(),
             exprs: exprs.unwrap_or_default(),
         })
     }
@@ -322,6 +325,11 @@ impl DumpedRule {
     /// ルールの所属チェイン。
     pub fn chain(&self) -> &NftName {
         &self.chain
+    }
+
+    /// ルールのハンドル。欠落・重複・不正なら `None`（ハンドルを指定した削除に使えない）。
+    pub fn handle(&self) -> Option<NftRuleHandle> {
+        self.handle
     }
 
     /// ルールの expr 列。

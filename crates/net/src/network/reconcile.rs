@@ -47,7 +47,7 @@
 //!
 //! # 残余（REPAIR-3）
 //! - 記録の無い孤児 veth（意図記録も無いもの）の回収は未実装
-//! - 公開の帳尻は受け口の一致で保守的に判定する（`DumpedRule` はルールハンドルを読まない）。記録の無い公開が
+//! - 公開の帳尻は受け口の一致で保守的に判定する（ルールのハンドルとは照合しない）。記録の無い公開が
 //!   あると掃除を見送る側に倒れる
 //! - 共有ロックのガードでは何も変えない（各本体が `FailedPrecondition` で断る）
 
@@ -56,7 +56,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 mod pending;
-pub(crate) use pending::{reclaim_claimed_attach, reclaim_pending_attach};
+pub(crate) use pending::{UnfinishedAttach, reclaim_claimed_attach, reclaim_pending_attach};
 
 use super::delete::{
     BridgeProof, LinkAttachment, LinuxDeleteOps, TableProof, host_veth_candidates, judge_bridge,
@@ -674,23 +674,8 @@ impl ReconcileOps for LinuxReconcileOps<'_> {
     }
 
     fn dnat_targets(&self, table: &NftName) -> Result<Vec<Ipv4Addr>, NetError> {
-        let rules = self.inner.nft.dump_rules(
-            &RuleDump::new(NftFamily::Ipv4, table.clone()),
-            self.inner.request_timeout(),
-        )?;
-        if rules.len() > MAX_DUMP_RULES {
-            return Err(NetError::new(
-                NetErrorCode::ResourceExhausted,
-                "too many rules in the network table",
-            ));
-        }
-        let mut out = Vec::new();
-        for rule in &rules {
-            if let Some(a) = recognize_dnat_target(rule.exprs())? {
-                out.push(a);
-            }
-        }
-        Ok(out)
+        let rules = pending::PendingAttachOps::dnat_rules(self, table)?;
+        Ok(rules.into_iter().map(|rule| rule.target).collect())
     }
 }
 

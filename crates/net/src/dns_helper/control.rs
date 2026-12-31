@@ -48,9 +48,9 @@ pub mod frame;
 #[cfg(target_os = "linux")]
 mod os;
 #[cfg(target_os = "linux")]
-pub use os::{ControlStopRequest, reload_dns_helper};
+pub(crate) use os::prepare_helper_control;
 #[cfg(target_os = "linux")]
-pub(crate) use os::{HelperControl, prepare_helper_control};
+pub use os::{ControlStopRequest, reload_dns_helper};
 
 /// 制御 UDS のファイル名（ネットワークのディレクトリ直下）。
 pub const CONTROL_SOCKET_NAME: &str = "dns.ctl";

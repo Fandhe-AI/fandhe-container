@@ -17,7 +17,7 @@
 //!   意図記録・請求書、作成の失敗で残った請求書。どれも触れずに `FAILED_PRECONDITION` で止まる（手動回収。
 //!   `docs/setup/network-reclaim-recovery.md`）
 //! - 接続のやり直し: 記録が残る間は `ALREADY_EXISTS`。切り離してからやり直す。意図記録だけが残るとき（接続の途中で落ちた）の
-//!   切り離しは、自分のものと証明できた veth・netns だけを消す。できなければ何も消さずに `FAILED_PRECONDITION`（手動回収）
+//!   切り離しは、自分のものと証明できた DNAT・veth・netns だけを消す。できなければ何も消さずに `FAILED_PRECONDITION`（手動回収）
 //! - 1 つのコンテナがつなげるネットワークは 1 つ。netns の pin をコンテナの ID で置くため、2 つ目への接続は `ALREADY_EXISTS`
 //! - 切り離し: 記録だけで行うため、接続したのと別のプロセスでもできる。ホストの再起動の前に接続が済んでいたコンテナは、
 //!   資源がもう無いと確かめられたときだけ記録を片付ける（#5834）
@@ -313,7 +313,9 @@ impl RpcNetwork for RecordedNetwork {
             let started = Instant::now();
             let remaining = || NETSETUP_OPERATION_BUDGET.saturating_sub(started.elapsed());
             let claims = guard.reclaim_records().map_err(store_error)?.attach;
-            let claimed = claims.iter().any(|c| c.endpoint() == &endpoint);
+            let claim = claims.iter().find(|c| c.endpoint() == &endpoint);
+            let claimed = claim.is_some();
+            let held = claim.is_some_and(|c| c.includes_quarantine());
             let sockets = self.open_sockets();
             let (route, nft) = match claimed {
                 true => sockets.map_err(|e| claim_kept(e.message(), e.code().as_str()))?,
@@ -360,8 +362,8 @@ impl RpcNetwork for RecordedNetwork {
                     let e = absent_or_recorded_error(guard, e, |e| {
                         with_leftover(net_error_to_trait(&e.error), e.report.leftover.len())
                     });
-                    Err(match claimed && e.code() != ErrorCode::FailedPrecondition {
-                        true => partly_reclaimed(e.message(), e.code().as_str()),
+                    Err(match claimed {
+                        true => failed_after_claim(e, held),
                         false => e,
                     })
                 }
@@ -468,6 +470,17 @@ fn reclaim_claim<N, T>(
     };
     let e = recorded_error(error, |e| net_error_to_trait(&e.error));
     Err(partly_reclaimed(e.message(), e.code().as_str()))
+}
+
+/// 請求書を回収した後に、残った記録の切り離しが失敗したときの応答。
+///
+/// 隔離つき（`held`）の回収は意図記録の資源も消しているので、証明の失敗も `Internal` にする。隔離つきでなければ、意図記録を
+/// 別に証明して断った `FailedPrecondition` をそのまま返す（NET-1・REPAIR-4・#5838）。
+fn failed_after_claim(e: TraitError, held: bool) -> TraitError {
+    match held || e.code() != ErrorCode::FailedPrecondition {
+        true => partly_reclaimed(e.message(), e.code().as_str()),
+        false => e,
+    }
 }
 
 /// 請求書の接続の残りを、何も消さずに断るときの失敗。
@@ -983,6 +996,29 @@ mod tests {
                 .map_err(|e| (e.code(), e.message().to_owned()));
             assert_eq!(outcome, expected);
             assert!(results.next().is_none(), "every result must be consumed");
+        }
+    }
+
+    /// NET-1・REPAIR-4・#5838: 隔離つきの請求書で DNAT などを消した後は、意図記録を証明し直せなくても「何も消していない」と
+    /// 読める `FailedPrecondition` を返さない。隔離つきでなければ、別に証明した意図記録の拒否をそのまま返す。
+    #[test]
+    fn net1_5838_failure_after_a_held_claim_is_internal() {
+        use ErrorCode::{FailedPrecondition, Internal, Timeout};
+        for (held, code, expected) in [
+            (true, FailedPrecondition, Internal),
+            (true, Timeout, Internal),
+            (false, FailedPrecondition, FailedPrecondition),
+            (false, Timeout, Internal),
+        ] {
+            let e = failed_after_claim(TraitError::new(code, "why"), held);
+            let message = match expected {
+                Internal => format!(
+                    "failed to finish reclaiming the endpoint: why ({}); retry the detach",
+                    code.as_str()
+                ),
+                _ => "why".to_owned(),
+            };
+            assert_eq!((e.code(), e.message()), (expected, message.as_str()));
         }
     }
 

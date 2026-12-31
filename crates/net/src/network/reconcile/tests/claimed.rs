@@ -7,18 +7,27 @@ use super::pending::Kernel;
 use super::*;
 use crate::instrument::testing::Collect;
 use crate::instrument::{NetOpKind, NetOpOutcome};
-use crate::network::reconcile::pending::reclaim_claimed_attach_with;
+use crate::network::reconcile::pending::{UnfinishedAttach, reclaim_claimed_attach_with};
 use crate::network::recorded::reclaim_attach_recorded_with;
 use crate::network::{
     DeleteResource, DeleteStep, FailedAttachClaim, NetworkDeleteError, NetworkDeleteReport,
 };
 use crate::network_store::{NetnsIdentity, NetworkLockGuard, fail_next_syncs};
 
-const GENERATION: &str = "00000000000000000000000000000001";
+pub(super) const GENERATION: &str = "00000000000000000000000000000001";
 const BRIDGE: u32 = 7;
 
+/// 断られる呼び出しに渡す。呼ばれたら落ちる。
+fn never(
+    _: &RealizedRecord,
+    _: &FailedAttachClaim,
+    _: Option<UnfinishedAttach<'_>>,
+) -> Result<NetworkDeleteReport, Box<NetworkDeleteError>> {
+    panic!("the kernel must not be touched")
+}
+
 /// 請求書。netns を含むものは、[`DIR_ID`] の置き場に pin を作ったと控えている（v3）。
-fn claim(token: &str, veth: bool, netns: bool, quarantine: bool) -> FailedAttachClaim {
+pub(super) fn claim(token: &str, veth: bool, netns: bool, quarantine: bool) -> FailedAttachClaim {
     let claim =
         FailedAttachClaim::for_test(name(), ep("c1"), token, GENERATION, veth, netns, quarantine);
     if netns {
@@ -33,18 +42,23 @@ fn both() -> FailedAttachClaim {
     claim(TOKEN, true, true, false)
 }
 
-type Outcome =
+pub(super) type Outcome =
     Result<NetworkDeleteReport, RecordedError<Box<NetworkDeleteError>, NetworkDeleteReport>>;
 
 /// 保存した請求書を、代役のカーネルで回収する。
-fn reclaim(guard: &NetworkLockGuard<'_>, kernel: &Kernel) -> Outcome {
-    reclaim_attach_recorded_with(&host(), guard, &ep("c1"), |realized, claim| {
-        reclaim_claimed_attach_with(kernel, realized, claim, Path::new(NETNS_DIR)).map_err(Box::new)
+pub(super) fn reclaim(guard: &NetworkLockGuard<'_>, kernel: &Kernel) -> Outcome {
+    reclaim_attach_recorded_with(&host(), guard, &ep("c1"), |realized, claim, attach| {
+        reclaim_claimed_attach_with(kernel, realized, claim, attach, Path::new(NETNS_DIR))
+            .map_err(Box::new)
     })
 }
 
 /// `realized` と請求書 `claims` を保存したネットワークで `f` を呼ぶ。
-fn with_claims(tag: &str, claims: &[FailedAttachClaim], f: impl FnOnce(&NetworkLockGuard<'_>)) {
+pub(super) fn with_claims(
+    tag: &str,
+    claims: &[FailedAttachClaim],
+    f: impl FnOnce(&NetworkLockGuard<'_>),
+) {
     let t = Tmp::new(tag);
     let store = setup(&t);
     let g = store.lock_global_exclusive().unwrap();
@@ -56,7 +70,7 @@ fn with_claims(tag: &str, claims: &[FailedAttachClaim], f: impl FnOnce(&NetworkL
     f(&n);
 }
 
-fn claims_of(guard: &NetworkLockGuard<'_>) -> Vec<FailedAttachClaim> {
+pub(super) fn claims_of(guard: &NetworkLockGuard<'_>) -> Vec<FailedAttachClaim> {
     guard.reclaim_records().unwrap().attach
 }
 
@@ -253,7 +267,7 @@ fn net1_5834_claimed_attach_keeps_its_record_and_converges() {
 fn net1_5834_claimed_attach_reports_a_replaced_record() {
     with_claims("replaced", &[both()], |n| {
         let replaced = claim(TOKEN, true, false, false);
-        let outcome = reclaim_attach_recorded_with(&host(), n, &ep("c1"), |_, claim| {
+        let outcome = reclaim_attach_recorded_with(&host(), n, &ep("c1"), |_, claim, _| {
             assert!(n.remove_reclaim_attach_if(claim).unwrap());
             n.save_reclaim_attach(&replaced).unwrap();
             Ok::<_, Box<NetworkDeleteError>>(NetworkDeleteReport::default())
@@ -290,9 +304,6 @@ fn net1_5834_claimed_attach_is_not_absent_until_its_removal_is_synced() {
 /// 意図記録は妨げず、回収の後も残る（記録だけからの切り離しが片付ける）。
 #[test]
 fn net1_5834_claimed_attach_is_refused_before_the_kernel() {
-    let never = |_: &RealizedRecord, _: &FailedAttachClaim| -> Result<_, Box<NetworkDeleteError>> {
-        panic!("the kernel must not be touched")
-    };
     with_claims("gates", &[both()], |n| {
         let old = HostGeneration::new(
             "00000000-0000-4000-8000-000000000000",
@@ -339,9 +350,6 @@ fn repair4_5834_claimed_attach_records_every_outcome() {
         seen = all.len();
         new
     };
-    let never = |_: &RealizedRecord, _: &FailedAttachClaim| -> Result<_, Box<NetworkDeleteError>> {
-        panic!("the kernel must not be touched")
-    };
     let kernel = Kernel::crashed(Some(Some(BRIDGE)), true);
     let failure = [NetOpOutcome::Failure];
 
@@ -367,7 +375,7 @@ fn repair4_5834_claimed_attach_records_every_outcome() {
     assert_eq!(recorded(), failure, "deadline");
     kernel.expires_after.set(usize::MAX);
 
-    let outcome = reclaim_attach_recorded_with(&host(), n, &ep("c1"), |_, claim| {
+    let outcome = reclaim_attach_recorded_with(&host(), n, &ep("c1"), |_, claim, _| {
         assert!(n.remove_reclaim_attach_if(claim).unwrap());
         Ok::<_, Box<NetworkDeleteError>>(NetworkDeleteReport::default())
     });

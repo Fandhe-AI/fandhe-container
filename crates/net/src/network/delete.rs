@@ -201,6 +201,8 @@ pub enum DeleteResource {
     PortReservation(NetworkName),
     /// コンテナ単体の切り離しで扱った公開 1 件（DNAT ルール 2 本と受け口の予約。#3062）。
     PortRules(EndpointId, PortPublish),
+    /// 確定記録の無い接続のアドレスへ転送する DNAT ルールの全部（公開の内容は記録に無い。#5838）。
+    DnatRules(EndpointId),
 }
 
 /// ネットワーク削除の結果。

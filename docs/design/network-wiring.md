@@ -261,18 +261,24 @@ create 側を BundleLock を待つ取り方に変えると、create は net 全�
 | masquerade と `ip_forward` | net に `bitwise` / `meta` の expr と、postrouting の masquerade（出口が bridge 以外）を足す。host の `ip_forward` は net が変更しない方針のまま（NET-10 の診断で案内する） |
 | `eth0` へのリネーム | attach で peer を netns へ移した後、`IFLA_IFNAME` で `eth0` に変える（`LinkSet` に足す） |
 
-D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.intent` のカーネル照合と実体の無い `members-intent/*` の掃除は `crates/net/src/network/reconcile.rs` が行い、`recorded` の Linux ラッパー 4 本の先頭と公開入口 `reconcile_network_recorded` から呼ぶ。判定表と残余は同ファイルのモジュール doc を正とする。表の記述との差は 3 点ある。(1) 巻き戻しに失敗したときは、`FailedCreateClaim` 相当の請求書へ移さず意図記録を残して次の照合が再試行する（`@networks` 経路で作成・削除の請求書を消費する結線が未実装で、移すと別の記録で同じく止まるだけのため）。(2) `RealizedIntent`（FCRIN1）に gateway を必須項目として足した（昇格で `realized` を組み直すため。出荷済みの書き込み側が無いので magic は変えず、旧形式は `DataLoss`）。(3) pin の不存在確認に置き場が要るため、`attach` が仕様の `netns_dir` を `members-intent`（FCMIN1 の任意項目 `netns-dir`）に記録し、掃除は意図記録ごとの置き場で確かめる（接続ごとに置き場が違いうるため、呼び出しごとの単一の置き場は使わない。置き場の無い旧形式は `PinUnknown` で残す）。`delete_network_recorded` の先頭の照合が前回途中で落ちた削除を完了させたときは、それを成功として返す。`members-intent` は、確定記録・attach の請求書・host veth・pin・DNAT の帳尻のいずれかで実体の存在を否定できないものを消さない。掃除が消さずに残した意図記録のうち、自分のものと証明できた host veth・pin だけが残ったものは、同じコンテナの detach が回収する（D12 の「再送」。#5833）。手動回収は `docs/setup/network-reclaim-recovery.md`。
+D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.intent` のカーネル照合と実体の無い `members-intent/*` の掃除は `crates/net/src/network/reconcile.rs` が行い、`recorded` の Linux ラッパー 4 本の先頭と公開入口 `reconcile_network_recorded` から呼ぶ。判定表と残余は同ファイルのモジュール doc を正とする。表の記述との差は 3 点ある。(1) 巻き戻しに失敗したときは、`FailedCreateClaim` 相当の請求書へ移さず意図記録を残して次の照合が再試行する（`@networks` 経路で作成・削除の請求書を消費する結線が未実装で、移すと別の記録で同じく止まるだけのため）。(2) `RealizedIntent`（FCRIN1）に gateway を必須項目として足した（昇格で `realized` を組み直すため。出荷済みの書き込み側が無いので magic は変えず、旧形式は `DataLoss`）。(3) pin の不存在確認に置き場が要るため、`attach` が仕様の `netns_dir` を `members-intent`（FCMIN1 の任意項目 `netns-dir`）に記録し、掃除は意図記録ごとの置き場で確かめる（接続ごとに置き場が違いうるため、呼び出しごとの単一の置き場は使わない。置き場の無い旧形式は `PinUnknown` で残す）。`delete_network_recorded` の先頭の照合が前回途中で落ちた削除を完了させたときは、それを成功として返す。`members-intent` は、確定記録・attach の請求書・host veth・pin・DNAT の帳尻のいずれかで実体の存在を否定できないものを消さない。掃除が消さずに残した意図記録のうち、自分のものと証明できた DNAT・host veth・pin だけが残ったものは、同じコンテナの detach が回収する（D12 の「再送」。#5833・#5838）。手動回収は `docs/setup/network-reclaim-recovery.md`。
 
 #### 請求書の回収（NET-1・SEC-1・REPAIR-4・REPAIR-5・#5834）
 
 接続の失敗で残った請求書（`pending-reclaim/attach/<endpoint>`）は、`reclaim_attach_recorded`（`crates/net/src/network/recorded.rs`）が
 回収する。plugin-net の切り離しの RPC（`crates/plugin-net/src/recorded.rs`）が、確定記録・意図記録の片付けの前に呼ぶ。
-次の全部が成り立つときだけ、残りの veth と pin を自分のものとみなす。1 つでも欠ければ何も消さず、請求書も残して断る。
+次の全部が成り立つときだけ、残りの DNAT・veth・pin を自分のものとみなす。1 つでも欠ければ何も消さず、請求書も残して断る。
 
 1. ネットワークの排他ロックを持ち、`realized.intent` が無く、`realized` の世代（boot ID と network namespace）が今と一致する
 2. 請求書のトークンが `realized` の所有トークンと一致する。トークンは作成のたびに変わり、請求書が残る間はネットワークを
    削除できないので、1 と合わせて、今の boot の、このネットワークの請求書だと言える
-3. 請求書がアドレスやポートを隔離していない（`quarantine=0`）。隔離つきは DNAT が残りうるため断る（NET-3）
+3. 請求書がアドレスやポートを隔離していない（`quarantine=0`）。隔離つき（`quarantine=1`）は DNAT とアドレスが残りうるため、
+   次も全部成り立つときに限る（NET-3・#5838）
+   - 同じ endpoint の意図記録がちょうど 1 件あり、そのトークンが請求書の接続のもので、置き場が 5 の置き場と同じ。請求書は
+     アドレスを持たないので、意図記録が無ければ、もう別のコンテナへ払い出されたかもしれず、断る
+   - 専用テーブルの所有トークンとハンドルが `realized` と一致する。作り直したテーブルでは、ルールのハンドルの意味が変わる
+   - 意図記録のアドレスを、ほかの確定記録・意図記録が使っていない
+   - そのアドレス宛ての DNAT は、全部が `prerouting` か `output` にあり、ハンドルを読め、接続 1 回の上限（128 本）を超えない
 4. 同じ endpoint の確定記録が無い。稼働中の veth と pin も 5〜6 の証明に通るため。意図記録は回収を妨げず、触らずに残す
 5. pin: 請求書が pin の置き場の識別子（v3・v4 の `pin-dir`）を持ち、呼び出し側の固定設定の置き場を開いた fd の `dev`・`inode` と
    一致する（所有者と権限の検査にも通ること）。そのうえで、所有記録 `.owned/<endpoint>` の接続トークンとカーネルの実体が
@@ -281,24 +287,27 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
    ある。または、接続時の名前でも別名でも link が見つからない（探し方は残余 1）
 
 - 置き場の識別子が無い古い請求書（v1）は、netns を挙げていれば断る。別の置き場を見て「pin が無い」と誤り、元の pin を残して
-  請求書を消すのを防ぐため。veth だけを挙げた v1 は置き場を見ないので回収できる。v2 は必ず隔離つきなので 3 で断る
+  請求書を消すのを防ぐため。veth だけを挙げた v1 は置き場を見ないので回収できる。v2 も `pin-dir` を持たないので同じ
 - ホストの再起動をまたいだ請求書は、置き場の識別子に関わらず 1 で断る。請求書の boot ID は v4 にしか無いので、`realized` の世代と
   トークンの一致で代える。再起動で `dev`・`inode` が変わった場合も、別の置き場がたまたま同じ値になった場合も、カーネルも置き場も
   見る前に断るので、区別は要らない。片付けは手動
 - 同じ boot の中で識別子が変わる（置き場の作り直し・別名への移動・上への重ねマウント・設定の変更）と、5 で断る。値が一致するのは、
   同じディレクトリか、元のディレクトリが消えて番号が再び使われたときだけ。後者は、中の pin のファイルも先に消えている
   （空でないディレクトリは消せず、ファイルシステムごと消えたなら pin も無い）
-- 対象は、請求書が残りとして挙げた資源だけ。全部を証明してから veth、pin、請求書の順に消す。途中で失敗しても請求書が残り、
-  もう一度呼ぶと、既に無いものを回収済みとして続きから片付く
+- 対象は、請求書が残りとして挙げた資源だけ。隔離つきなら、意図記録のアドレス宛ての DNAT・veth・pin の全部。全部を証明してから
+  DNAT、veth、pin、請求書、意図記録の順に消す。DNAT はハンドルで消し、もう一度照会して残りが無いと確かめてから次へ進む。
+  DNAT の証明に要る意図記録が最後まで残るので、途中で失敗しても、もう一度呼ぶと、既に無いものを回収済みとして続きから片付く
 - 期限は全体で 1 つ。証明の間に過ぎたら何も消さない。veth を消した後に過ぎたら、pin と請求書を残して `TIMEOUT` を返す
-- 回収できるのは、アドレスを保持していない接続（払い出しの前か、受け口の予約に失敗してアドレスを返した接続）の請求書に限られる。
-  ほかの払い出し後の失敗と、`detach` の失敗で veth か pin が残った請求書は隔離つきなので、3 で断る
+- 意図記録だけが残る接続も同じ順で片付ける。3 の下の 4 つのうちテーブル・アドレス・DNAT の照合は、そのアドレス宛ての DNAT が
+  あるときだけ拒否に使う
+- `detach` の失敗で veth か pin が残った請求書は、隔離つきで意図記録が無いので、3 で断る
 - 請求書と確定記録の両方がある接続は、`detach_container_recorded`・`detach_member_recorded`・この回収のどれも断る。確定記録だけを
   消すと請求書が残り、以後の接続と削除を断り続けるため。自動の出口は無く、請求書を古い入口 `reclaim_failed_attach` で片付けてから
   切り離す（`docs/setup/network-reclaim-recovery.md`「確定記録と請求書の両方が残ったとき」）
 - 残余 1: 接続時の名前の link が無ければ、link の全件から `IFLA_IFALIAS` が接続のトークンと一致するものを探す。一覧を最後まで読めないとき（全体の期限切れ・netlink の応答の上限〔16 MiB・262,144 件〕の超過・`NLM_F_DUMP_INTR`・壊れた応答）と、2 本以上が一致したときは断る。別のプロセスが名前を変えた veth のうち、`IFLA_IFALIAS` も消されたか変えられたもの、`IFLA_IFALIAS` を付ける前に接続が落ちたものは見つけられず「無い」とする。別の netns へ移された veth も同じ
 - 残余 2: 請求書のフラグを信じる。`veth=0`・`netns=0` の資源は見ずに請求書を消す。請求書は状態ルートの所有者だけが書ける
-- 残余 3: 証明と削除の間に短い窓がある。link は証明した ifindex で消し、pin は消す直前にもう一度証明する
+- 残余 3: 証明と削除の間に短い窓がある。link は証明した ifindex で消し、pin は消す直前にもう一度証明する。DNAT はハンドルで消すので、
+  この間に、ネットワークのロックを取らない別の root が同じ名前のテーブルを作り直すと、別のルールを消しうる（公開の解除と同じ）
 
 請求書が残るコンテナの切り離しを RPC で頼んだときの応答は、次のとおり。
 
@@ -306,12 +315,13 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
 | ---- | ---- | ---- |
 | 残りの全部を自分のものと証明して片付けた | 成功。続けて接続し直せ、ほかに記録が無ければネットワークも削除できる | なし |
 | 証明した後、消す途中で失敗した（期限切れを含む） | `INTERNAL`（`failed to finish reclaiming the endpoint: ...`） | 請求書か意図記録。もう一度頼むと続きから片付く |
-| 証明できない（上の 1〜6 のどれかが欠ける。隔離つき、確定記録もある場合を含む）。証明を終える前に期限が切れた・権限が無い | `FAILED_PRECONDITION`（`endpoint has a pending reclaim record: <理由> (<コード>)`） | 全部。何も消さない |
+| 証明できない（上の 1〜6 のどれかが欠ける。隔離つきで意図記録が無い、確定記録もある場合を含む）。証明を終える前に期限が切れた・権限が無い | `FAILED_PRECONDITION`（`endpoint has a pending reclaim record: <理由> (<コード>)`） | 全部。何も消さない |
 | 同じネットワークに読めない請求書が 1 件でもある | `INTERNAL`（`DATA_LOSS: ...`） | 全部。何も消さない |
 | 消した記録の置き場を同期できない。つながっていないコンテナの切り離しでも起きる | `INTERNAL` | 消した記録は見えない（クラッシュの後に戻りうる）。故障が直ってから頼み直すと `NOT_FOUND`。消す前の意図記録があれば残り、頼み直すと続きから片付く |
 
 - 意図記録も残っていれば、請求書の回収に続けて片付ける。2 つの記録は別々に証明するので、請求書の分を片付けた後に意図記録の分を
-  証明できないと、意図記録だけが残って `FAILED_PRECONDITION`（意図記録だけが残る場合と同じ文言）になる。期限は両方で 1 つ
+  証明できないと、意図記録だけが残って `FAILED_PRECONDITION`（意図記録だけが残る場合と同じ文言）になる。隔離つきの請求書なら、
+  意図記録の資源も消した後なので `INTERNAL`（もう一度頼む）にする（#5838）。期限は両方で 1 つ
 - 請求書を消した後の同期だけに失敗したときは、その場で 1 回だけやり直す。請求書がもう無くても、置き場の同期が通るまでは成功と
   しない（クラッシュの後に請求書が戻りうるため）。通れば成功、また失敗すれば `INTERNAL`。請求書があったことはロックの下で
   確かめてあるので、「初めから何も無い」（`NOT_FOUND`）とは混ざらない
@@ -500,7 +510,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   - 再送: attach は冪等ではない。同じコンテナの確定記録か意図記録がある間は `ALREADY_EXISTS`（DNS 名の衝突でも同じコードになり、やり直しでは解けない）。応答を受け取れなかったときや失敗したときの戻し方は、残った記録で決まる。
     - 確定記録（`members`）がある（`DnsNotLoaded` で失敗したときを含む）: `detach` してから attach をやり直す
     - 意図記録（`members-intent`）だけで実体が無い: 照合（D11）が消した後に attach をやり直す
-    - 意図記録だけで pin・veth が残る、または有無を判定できない: `detach` してから attach をやり直す。detach は、意図記録の所有トークンで自分のものと証明できた veth と pin だけを消す（`crates/net/src/network/reconcile/pending.rs`・#5833）
+    - 意図記録だけで pin・veth が残る、または有無を判定できない: `detach` してから attach をやり直す。detach は、自分のものと証明できた DNAT・veth・pin だけを消す（条件と順は D11「請求書の回収」。`crates/net/src/network/reconcile/pending.rs`・#5833・#5838）
       - 1 つでも証明できなければ何も消さず、`FAILED_PRECONDITION`（`manual reclaim required`）を返す。手動回収（[network-reclaim-recovery.md](../setup/network-reclaim-recovery.md)）の後にやり直す
       - 証明した後の削除に失敗したら `INTERNAL`。意図記録は残り、もう一度 `detach` すれば続きから片付く
       - どの記録も無ければ、`detach` は `NOT_FOUND`。意図記録の置き場 `members-intent` を開けないときは有無が分からないので、何も消さず `FAILED_PRECONDITION`
@@ -595,7 +605,9 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 
 #### plugin に渡す権限（SEC-1・#3074）
 
-supervisor は、起動の仕組みに要る 7 個の capability を ambient で持つ（[privilege-separation.md](privilege-separation.md)）。plugin-net には、そのうち `CAP_NET_ADMIN` と `CAP_SYS_ADMIN` だけを渡す（`NET_PLUGIN_CAPABILITIES`）。
+supervisor が特権ランチャーから受け取るのは 8 個の capability（[privilege-separation.md](privilege-separation.md)）。plugin-net には、そのうち `CAP_NET_ADMIN`・`CAP_SYS_ADMIN`・`CAP_NET_BIND_SERVICE` の 3 個だけを渡す。
+
+`CAP_NET_BIND_SERVICE` は DNS ヘルパーが 53 番を開くためだけのもので（NET-7・#5837）、使い方は D14「53 番の権限」に書く。渡す側（特権ランチャーと supervisor）は後の本で入り、それまでは supervisor が 7 個、plugin-net が前の 2 個を受け取る。前の版の特権ランチャーから起動したときも、渡るのは同じ 2 個になる。
 
 | 操作 | 処理 | `CAP_NET_ADMIN` | `CAP_SYS_ADMIN` | 片方を外したときの応答 |
 | ---- | ---- | --------------- | --------------- | ---------------------- |
@@ -608,10 +620,10 @@ supervisor は、起動の仕組みに要る 7 個の capability を ambient で
 | すべて | 状態ルートの記録・ロック・socket への接続 | 要らない | 要らない | - |
 
 - 記録のファイルに `CAP_DAC_OVERRIDE` は要らない。状態ルートの所有者は supervisor と同じ uid で、plugin も同じ uid で動く。状態ルートまでのディレクトリは、その uid がたどれること（たどれなければ、起動の前に `UNAVAILABLE` で断る）。
-- plugin の実行ファイルは、supervisor の uid で実行できる権限で置く（`docs/setup/linux.md` の `0755`）。起動の前の検証は `CAP_DAC_OVERRIDE` のあるスレッドで通るが、起動は 2 個の権限で行う。root 所有の `0750` などでは起動だけが失敗し、結果の分からない `UNAVAILABLE` として扱う（attach は detach も失敗するので、残り得ると報告する。実際には何も作らない）。
-- start が接続へ進むのは、supervisor がこの 2 つを permitted と effective の両方に持つときだけ（`net_plugin_rpc.rs` の `holds_net_plugin_capabilities`）。足りなければ、権限の不足と分かる固定の文言の `FAILED_PRECONDITION` で断る（定義が構成に合わないときの文言とは分ける。足りない capability の名前は載せない。#6128）。`/proc/self/status` を読み解けないときも、理由を添えて断る（持つとはみなさない）。
+- plugin の実行ファイルは、supervisor の uid で実行できる権限で置く（`docs/setup/linux.md` の `0755`）。起動の前の検証は `CAP_DAC_OVERRIDE` のあるスレッドで通るが、起動は plugin へ渡す権限だけで行う。root 所有の `0750` などでは起動だけが失敗し、結果の分からない `UNAVAILABLE` として扱う（attach は detach も失敗するので、残り得ると報告する。実際には何も作らない）。
+- start が接続へ進むのは、supervisor が `CAP_NET_ADMIN` と `CAP_SYS_ADMIN` を permitted と effective の両方に持つときだけ（`net_plugin_rpc.rs` の `holds_net_plugin_capabilities`）。足りなければ、権限の不足と分かる固定の文言の `FAILED_PRECONDITION` で断る（定義が構成に合わないときの文言とは分ける。足りない capability の名前は載せない。#6128）。`/proc/self/status` を読み解けないときも、理由を添えて断る（持つとはみなさない）。
 - 縮める場所: 往復ごとに作る専用のスレッド（`net_plugin_rpc.rs` の `with_capabilities`）。capability はスレッドごとで、子は起動したスレッドの分を継ぐ。**理由**: supervisor のほかのスレッドと、後から起動する launch の子の権限を変えずに済む。fork と exec の間に処理を足さないので、`crates/plugin` の起動の仕方も、ほかの plugin も変わらない。
-- 縮める順: bounding の余りを落とす → permitted・effective・inheritable を 2 個にする → ambient を空にして 2 個を載せる → 5 つの集合を読み戻し、すべて 2 個ちょうどかを確かめる。bounding も落とすのは、supervisor が uid 0 のときの exec が、permitted を bounding まで満たすため。
+- 縮める順: bounding の余りを落とす → permitted・effective・inheritable を渡す分だけにする → ambient を空にして渡す分を載せる → 5 つの集合を読み戻し、すべて渡す分ちょうどかを確かめる。bounding も落とすのは、supervisor が uid 0 のときの exec が、permitted を bounding まで満たすため。
 - スレッドは plugin の回収まで生かし、client の呼び出しが戻る前に join する。**理由**: plugin は起動したスレッドの終了で止まる設定（`PR_SET_PDEATHSIG`）で動き、後の launch は単一スレッドを要る。
 - socket の置き場の残骸を掃除できなかった知らせ（1 行）は、その場で stderr へ書かず、start の報告の後にほかの行と一緒に出す（REPAIR-4・REPAIR-5・#6108）。**理由**: 詰まった stderr へ期限つきで書くとスレッドが残り、単一スレッドを要る launch が断られる。
 - 縮められないとき: plugin を起動せず `LaunchFailed`（`FAILED_PRECONDITION`）で返す。広い権限のまま続けない。何も起動していないので、attach の失敗の後の detach もしない。
@@ -730,12 +742,29 @@ supervisor は、起動の仕組みに要る 7 個の capability を ambient で
   - 移動する時点: 段 1 の exec の前に入れる。`systemd-run --user --scope --quiet --collect --slice=fandhe-container-net-helpers.slice -- <段 1>` は、自分が scope へ移ってから段 1 を exec する（pid は変わらない）。段 1 と段 2 は初めから scope に居るので、supervisor の scope に残る窓は無い。scope に入れなければ起動を失敗にし、D14 の逆順に戻す。
   - 作り方の理由: `user@UID.service` の木は user manager の持ち物で、`Delegate=` の無い所へほかのプロセスが cgroup を作ると、systemd の cgroup の単一の書き手の決まりに反する。そこで特権ランチャーにも本体にも cgroup を作らせず、systemd に作らせる。slice の名前の `-` は階層になるので（`fandhe.slice/fandhe-container.slice/…`）、照合は道の段数を決め打ちしない。
   - 段 1 の照合（`crates/net/src/dns_helper/detach/os/scope.rs`）: 段 1 は `/proc/self/cgroup` を読み、上の slice の直下の scope に居て、起動元の cgroup（`--launcher-cgroup`）の中にも、ほかの scope の中にも居ないことを確かめてから段 2 を起動する。違えば段 2 を起動せずに失敗する。
-  - 起動の前提（SEC-1）: `systemd-run` へ `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` を渡さない。呼び出し側は権限を縮めたスレッドから呼び、口は uid 0 か `CAP_NET_BIND_SERVICE` 以外の capability があれば、何も起動せずに断る。rootful の supervisor には `XDG_RUNTIME_DIR` が無いので `/run/user/<uid>` を組み、symlink でないこと・所有者が自分であること・モードが 0700 であることを確かめてから渡す。
+  - 起動の前提（SEC-1）: `systemd-run` へ `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` を渡さない。渡すのは多くても `CAP_NET_BIND_SERVICE` の 1 個で、口が自分で絞る（下の「53 番の権限」）。uid 0 からは、何も起動せずに断る（exec で権限が戻るため）。rootful の supervisor には `XDG_RUNTIME_DIR` が無いので `/run/user/<uid>` を組み、symlink でないこと・所有者が自分であること・モードが 0700 であることを確かめてから渡す。
+  - 53 番の権限（SEC-1・NET-7・#5837。`crates/net/src/dns_helper/privilege.rs`）: ヘルパーが `CAP_NET_BIND_SERVICE` を持つのは、53 番を開くまでに限る。
+
+    | 段 | inheritable・permitted・effective・ambient | bounding |
+    | -- | ------------------------------------------ | -------- |
+    | 呼び出し側（plugin-net） | 受け取ったまま（口は変えない） | 同左 |
+    | 起動用のスレッド・`systemd-run`・段 1・段 2 の bind まで | `CAP_NET_BIND_SERVICE` だけ。1024 番以上で待つときは空 | 呼び出し側と同じ |
+    | 段 2 の bind の直後から終了まで | 空（`no_new_privs` も立てる） | 呼び出し側と同じ |
+
+    - 絞る場所: 起動のたびに作る専用のスレッド。capability はスレッドごとで、子は起動したスレッドの分を継ぐ。4 つの集合を読み戻し、合わなければ何も起動しない。段 1 も自分の集合を見て、余りがあれば段 2 を起動しない。
+    - 捨てる場所: bind の直後で、最初の 1 バイトを読む前、スレッドを作る前。`/proc/self/task/*/status` で全部のスレッドを確かめ、確かめられなければ応答を始めずに終わる。TCP の待ち受け（NET-5。未実装）を足すときも、この前に開く。
+    - bounding は縮めない。**理由**: 縮めるには `CAP_SETPCAP` が要り、plugin-net は持たない。permitted が空で `no_new_privs` が立っていれば、exec でも戻らない。
+    - 開けないとき: 権限が足りないか、ホストの別の DNS が `0.0.0.0:53` を取っているかを、別の固定の文言の `FAILED_PRECONDITION` で返す。前者は特権ランチャーの入れ直しを案内する。起動の前に権限の有無では断らない。**理由**: `net.ipv4.ip_unprivileged_port_start` を下げたホストでは、権限が無くても開ける。
   - 期限（REPAIR-5）: 段 1 の終了待ちは scope の取得を含めて 2 秒のまま。実測（Docker のコンテナの中の systemd 255、カーネル 7.2、arm64、10 コア、各 20 回）は、無負荷で最大 2 ms、CPU の空回し 80 本で最大 14 ms、さらに `daemon-reload` の連続と 8 本同時の起動を重ねて最大 206 ms だった。素の Linux 機と x86_64 では測っていない。失敗まで含めた待ちの和は、段 1 の 2 秒と識別行の 2 秒に、ack の前の失敗なら後始末の 4 秒、後の失敗なら `ready_timeout` と後始末の 2 秒を足したもので、RPC の 10 秒の中で使うなら `ready_timeout` は 2 秒以下にする。
   - 残る場合: `systemctl restart user@<uid>.service` と、linger が無い利用者のログアウトで user manager が止まると、ヘルパーも消える。記録の同一性が合わなくなるので、次の起動で作り直す（配線は #5837 の続き）。
   - companion の範囲: plugin とヘルパーは companion に登録しない（登録すると、restart の prepare がコンテナ側へ退避して寿命が壊れるため）。companion は従来どおり、supervisor 自身に付随してコンテナと運命を共にするプロセスに限る。`prepare` の委譲親の検査はそのまま（supervisor と companion 以外のプロセスがいれば拒否）で、plugin は検査の後に起動して回収まで待ち、ヘルパーは `net-helpers` にいるため検査に掛からない。
   - 順序の整合: (5) から戻る時点で、起動したヘルパーの配置が済んでいることを前提とする。0→1 で起動したヘルパーは、最後の detach（1→0）の停止（D11）まで `net-helpers` に居続ける。最初の supervisor が先に終了・異常終了しても、`net-helpers` は supervisor の scope と独立しているのでヘルパーは生き残り、他のコンテナの DNS は途切れない。回収は次の特権操作が先頭で行う（D13）。
   - DNS ヘルパーの起動窓（意図記録）: 二重 fork で切り離した後、`dns-helper` の記録（pid・開始時刻・boot id）を書く前に起動元が SIGKILL されると、`net-helpers` に居る生存ヘルパーが記録に残らず、親の終了でも回収されず、次の起動で gateway:53 の bind が競合する。これを CreatedNetwork の意図記録と同じ扱いで閉じる。(i) 起動の前に意図記録（`dns-helper.intent`。ネットワーク名・起動 nonce・gateway:53）を fsync して書く。(ii) 子は起動直後に自身の識別情報（pid・開始時刻・boot id・nonce）を起動元との同期用 pipe へ送り、起動元が `dns-helper` の記録を fsync して書き終え ack を返すまで、期限つき（既定 2 秒。D15）で待つ。bind と応答の開始は ack の後で、期限内に ack が無ければ子は bind せず自ら終了する（起動元が記録前に死んだ場合もこの経路で子が残らない）。(iii) 記録の確定後に意図記録を消す。(iv) 次の特権操作の先頭は、意図記録が残っていれば `net-helpers` の cgroup の中から nonce を持つプロセス（起動引数の nonce を `/proc/<pid>/cmdline` で照合し、pidfd 取得後に開始時刻を再確認）を探して pidfd 経由で停止し、意図記録を捨ててから起動し直す。回収前に段 2 が終了して subreaper の子のゾンビになると、cmdline が空で nonce では帰属できず、cgroup v2 ではゾンビが `cgroup.procs` にも現れない（終了処理で task が css_set から外れる）。そこで識別行の照合後、`dns-helper` を書く前に、意図記録へ同一性（pid・開始時刻・boot id）を原子的に追記する（#3344。rename での置き換えで nonce を失う窓を作らない）。回収は同一性があれば候補の列挙に依らず先にその同一性で pidfd を取って照合し、生存なら停止、終了済みなら `waitid` で回収し、開始時刻が違えば何も送らない。段 1 の `SPAWN <pid>` 行が識別行より先に届いたときは、識別行を待つ前に、pidfd・nonce・開始時刻・boot id を照合できた相手の同一性を同じ方法で記録する（#3414。識別行が届く前に起動元が止まっても帰属できる。識別行の時点で同値なら置き換えを飛ばし、成功した起動の書き込み回数は変わらない）。書き込み回数の観測（#3455）: 計装 `NetworkStoreDnsHelperWrite` の成功サンプルは成功した起動で 3 件（意図記録の新規作成・同一性つきへの置き換え・`dns-helper`）で、SPAWN 先行でも識別行先行でも変わらない（`dns_helper_process` の `spawn_write_count` が照合）。`dns_helper_store.rs` から導出した fsync は、新規作成が `sync_all` と `dir.sync` の 2 回、置き換えが 2 回で、書き込み 3 回で 6 回、READY 後の意図記録の削除（`dir.sync` 1 回）で +1 回の計 7 回である（導出値で、計装が数えるのは操作の回数であり fsync の syscall ではない。残骸の回収の `dir.sync` は残骸があるときだけ加わる）。端から端までの照合は `launcher_killed_after_spawn_line`（起動元を SPAWN 行の後に SIGKILL）。候補の走査では、nonce も同一性も一致しない終了済みの子に `waitid` しない（#3414。同じ呼び出し元の別の部品の子から終了状態を奪うため）。SPAWN 行も識別行も得られず pid が分からない場合は帰属できないが、段 2 は ack の期限で自分から終了し、残るゾンビ 1 個分は呼び出し元の終了での付け替え、または未知の子の回収を担う呼び出し元側（#3074）が回収する。この手順は記録ベースの停止が使えない窓の専用回収である。 #3482 で、後始末の kill は cmdline の `--nonce` の直後の引数が偽の段 1 の書いた nonce と完全一致したときだけ送るようにした。否定確認（手元のみ・非コミット）: SIGKILL を 10 秒遅らせると起動元が `Timeout` で自分から戻り終了コード 3 で終わり、試験は `launcher must die by our SIGKILL, not by itself (exit Some(3))` で落ちる（3 秒では起動元が期限後の後始末の最中でまだ生きており落ちない。感度の境界は ack 期限の 2 秒ではなく後始末の完了時点）。#3508: この経路の後始末は `fail_before_ack_reap` の pidfd 待ち（`DNS_HELPER_KILL_REAP_TIMEOUT` 2 秒）と `kill_and_confirm` で、`DNS_HELPER_STOP_GRACE` は停止の経路（`stop_inner`）だけで使うため、境界は ack 2 秒＋`DNS_HELPER_KILL_REAP_TIMEOUT` 2 秒の約 4 秒である。試験専用 feature `dns-helper-test-support` の入口 `override_stop_timeouts_for_test` で、起動元の子モード（第 4 引数 ms）が両方を 50 ms に短縮し（製品の既定値と `net7_3070_timeout_constants` は不変。リリースビルドでは compile_error）、見逃す窓を ack 期限＋約 50 ms まで狭めた。陽性対照は `launcher_self_exits_after_ack_deadline`（kill せず待つと起動元が終了コード 3 で自分から終わり、段 2 相当を止め、意図記録も `dns-helper` の記録も残さない。成功行 `dns_helper_process: launcher_self_exits_after_ack_deadline ok launcher_exit=3 stage2_gone=1 intent_after=none record_after=none`）。#3559: 回収全体の期限 `DNS_HELPER_RECOVER_TIMEOUT`（30 秒）も同じ feature の別の入口 `override_recover_timeout_for_test` で短縮できるようにし（製品の既定値は不変で `net7_3070_timeout_constants` が 30 秒を照合）、`recover_deadline_keeps_intent` が期限切れの `Timeout` と意図記録の保持を照合する。3 OS の 100 回以上の繰り返し結果は PR 本文に記録する（未実施なら未実施と書く）。#3576 の否定確認（手元のみ・非コミット。Linux）: 親から子への ms 引数を外すと、子が使い方の誤りで終了コード 2 になり、`child must observe Timeout` で落ちる（left `Some(2)`・right `Some(0)`）。補強として、引数を残したまま子の `override_recover_timeout_for_test` の引数を 30 秒に替えると、回収が `Recovered { stopped: 0 }` で終わって子が終了コード 3 になり、同じアサーションで落ちる（`Timeout` が期限の短縮から来ていることの裏付け）。
+  - 残ったヘルパーを探して回収する口（(iv) の実装。`recover_dns_helper_in_scopes`。製品の経路からはまだ呼ばない。#5837）: 列挙と回収を 1 つの口にまとめ、列挙の結果を呼び出し側に渡させない。回収は候補が空だと何も止めずに意図記録を消すので、列挙の失敗を空の列と取り違えると、残ったヘルパーを見失うため。
+    - 探す場所: 自分の cgroup（`/proc/self/cgroup`）から `user@<uid>.service` までを取り（2 つ以上あれば入れ子の user manager なので断る）、slice の名前の `-` を階層に開いて組む（`fandhe.slice/fandhe-container.slice/fandhe-container-net.slice/fandhe-container-net-helpers.slice`）。読むのは直下の `*.scope` の `cgroup.procs` だけで、symlink はたどらない。`dns_helper_process` の `--scope-real` が、実際の systemd の置き方と合うことを照合する。
+    - 前提: 呼び出し元が `user@<uid>.service` の下に居ること。ログインの `session-N.scope` から直接呼ぶと、意図記録があるときは `FAILED_PRECONDITION` で断る。
+    - 候補なしと扱うのは、slice が無いときだけ。列挙の途中で消えた scope は飛ばす。user manager の cgroup が見えない・読めない・自分の pid namespace から見えない pid（`cgroup.procs` の 0）がある・上限（pid 4096 件、slice の項目 8192 件）か期限を超えたときは、何も止めずに失敗にし、意図記録を残す。列挙の後の照合で、`hidepid` などで `/proc` に無いのに生きている候補に当たったときも、意図記録を残して失敗にする。
+    - 期限（REPAIR-5）: 呼び出し側が渡す（0 より長く 10 秒まで）。列挙・照合・停止の確認を合わせた期限で、切れたら意図記録を残して `TIMEOUT`。RPC の往復の中では 2 秒を渡す。上の「期限」の起動の失敗までの和（`ready_timeout` 2 秒で 8 秒）と足して 10 秒に収まる長さで、既存の口の 30 秒では往復が先に切れるため。実測（Docker のコンテナの中の systemd 252、カーネル 7.2、arm64、各 20 回）の最大は、ほかの scope が無いときに 0.5 ms、scope 200 個で 4 ms、さらに CPU の空回し 80 本と scope の作り消しを重ねて 7 ms だった。素の Linux 機と x86_64 では測っていない。
   - 実装: `net-helpers` の作成とヘルパーの配置を #5837 に、DNS ヘルパーの同期手順（ack 待ち・意図記録・先頭での回収）を #3070 の設計と受け入れ条件に、`DelegatedCgroup` 側の変更が要れば（`net-helpers` を検査の対象外とする指定）core の cgroups に、受け入れ条件として入れる。
 - 並行する同じ ID の start: 生成(2)は起動権の予約(`claim_start` の所有ロック)を握った後にだけ行い、巻き戻し(`release_network`)は自分が作った分(`etc_created`)だけを消す。したがって予約に負けた側の巻き戻しは勝った側の `@container-etc/<id>` を消さない。既定の集合の照合は supervisor の `start_network_prepare`(`net12_core2_loser_release_keeps_winner_etc_files`)、実機の補強は cli の `network_modes_real`(running への 2 回目の start。#3345)。
 - stop / delete の後始末: none / host は delete で `@container-etc` を消すだけ。pasta は supervisor が PID 1 の回収後に pasta → holder の順で止めて `@pasta/<id>` を消し、CLI の delete は残骸の削除だけを行う（実装は #1940。`docs/design/rootless-network.md` 12.2「実装（#1940）」。CLI の受け口と D10 の再照合は #3329 で実装済み、監査は #3330 で実装済み、実機の通し確認の試験は `crates/supervisor/tests/pasta_launch_rootless.rs`〔#3331。実行と結果の記録は #341〕）。rootful bridge は D13「終了での切り離し」（supervisor が最後の終了で detach し、CLI の delete は接続に触れない）。netns の pin・veth・公開・DNS からの離脱は `detach` が逆順で行う。
@@ -750,6 +779,7 @@ supervisor は、起動の仕組みに要る 7 個の capability を ambient で
 | `network rm` の排他ロック待ち（#3550） | 5 秒（保持中の create が超えれば `TIMEOUT`、`network store lock timed out`。構造化エラーで fail-closed） |
 | `network rm` の排他ロック保持中の走査（#3550） | 10 秒（走査が 5 秒を超えると、並行する create の 2 回目の照合・`network create` が `TIMEOUT` になりうる。有界で再試行で解消） |
 | DNS の ack | 2 秒 |
+| 残った DNS ヘルパーの列挙と回収（#5837） | 呼び出し側が渡す（10 秒まで）。RPC の往復の中では 2 秒（D14「残ったヘルパーを探して回収する口」） |
 | plugin の RPC | 1 往復は既存の `OneShotTimeout`（既定・最大とも 10 秒）。plugin の終了と回収の待ちは別にかかる。attach と detach は呼び出し側の期限も受け、下の「plugin の RPC の全体の期限」のとおり切り詰める |
 | host / none の照合 | 既存の `MAX_PASSES` で有界（fd 方式〔D8。#3206〕では、子の ACK 待ちが 60 秒、C の受信が launch の単一期限の残り） |
 | supervisor の手順 3〜7 | 既存の `result_deadline` |
@@ -871,7 +901,7 @@ pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完�
 | #3057 | 人間担当: rootful の実行主体の判断シート（D13） | 人間 | なし | 完了（判断シートは PR #3186。2026-11-13 に #3207 で承認） |
 | #3069 | core: init user namespace 所有の netns への参加（D12） | runtime-builder | #3057・#3058 | 実装済み |
 | #3074 | supervisor: rootful の plugin 起動と attach / detach の結線（D13・D14） | runtime-builder | #3057・#3059・#3067・#3069・#3065 | 実装済み（start の作成・attach と失敗の巻き戻し・渡す capability の縮小・最後の終了での detach と削除・孤児の回収）。DNS ヘルパーの起動は #5837、ポート公開は #5838、CLI の解禁は #5839 |
-| #3070 | net: DNS ヘルパーの切り離し起動と停止（D11） | net-builder | #3059 | 実装済み（切り離し起動・記録・pidfd 経由の停止・起動窓の回収の判定。停止要求の UDS は #3071 で接続済み、`members/*` の件数による起動・停止の配線は #3067・#5837、回収の候補 pid を出す `net-helpers` の cgroup の列挙は #5837 が残る） |
+| #3070 | net: DNS ヘルパーの切り離し起動と停止（D11） | net-builder | #3059 | 実装済み（切り離し起動・記録・pidfd 経由の停止・起動窓の回収の判定。停止要求の UDS は #3071 で接続済み、残ったヘルパーを `net-helpers` の slice から探して回収する口は D14。`members/*` の件数による起動・停止と、回収の口の配線は #3067・#5837 が残る） |
 | #3071 | net: DNS ヘルパーの制御 UDS と記録からの名前の読み込み（D11） | net-builder | #3067・#3070 | 実装済み（制御 UDS `dns.ctl`・`Reload` / `Loaded` / `Stop` / `Error` のフレーム・メンバー記録からの名前の読み込み・attach の `Reload` の ack 待ちと失敗の結線・`Stop` による停止。呼び出し元の配線は #3074・#3075、`--dns` の上流は #3072、別 uid の実機確認は人間担当） |
 | #3531 | net: DNS ヘルパーにコンテナ名でも登録する（メンバー記録への名前の追加。NET-5） | net-builder | #3071 | 実装済み（FCMEM1 の省略可能な `dns-name`・読み込み時の ID と名前の 2 系統の登録と衝突の drop-both・記録つき attach の事前衝突検査。コンテナ名を `ContainerAttachSpec::with_dns_name` へ渡す配線は #3074・#3075） |
 | #3072 | net: `--dns` の上流転送を製品のヘルパーで有効化（D11） | net-builder | #3071 | 一部実装（記録の `--dns` からの上流の割り当ての組み直しまで。製品の待受を `ForwardingHandler` へ切り替える転送の有効化は、`SourceVerified` の製品での証明〔bridge 側の送信元詐称防止〕が無いため未実装。下の実装メモを参照） |

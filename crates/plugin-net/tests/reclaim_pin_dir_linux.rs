@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use fandhe_container_core::traits::{
     ContainerId, DetachRequest, ErrorCode, NetworkName, NetworkPlugin as _, TraitError,
@@ -17,13 +17,8 @@ use fandhe_container_plugin_net::netsetup::{LinuxNetsetup, NetsetupNetwork, Recl
 /// ホストに実在する veth と名前が重ならない endpoint。
 const ENDPOINT: &str = "it6059-plugin-c1";
 
-struct Root(PathBuf);
-
-impl Drop for Root {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../oci/tests/support/test_root.rs"]
+mod test_root;
 
 fn mkdir(path: &Path) {
     fs::DirBuilder::new().mode(0o700).create(path).unwrap();
@@ -51,9 +46,9 @@ fn restart_and_detach(state: &Path, netns_dir: &Path) -> Result<(), TraitError> 
 /// 戻せば回収でき、請求書も消える。
 #[test]
 fn net1_6059_detach_with_another_directory_keeps_the_claim_and_the_pin() {
-    let root = Root(std::env::temp_dir().join(format!("fc-pnet-6059-{}", std::process::id())));
-    let [state, used, other] = ["state", "used", "other"].map(|d| root.0.join(d));
-    for dir in [&root.0, &state, &used, &used.join(".owned"), &other] {
+    let root = test_root::test_root("fc-pnet", "6059");
+    let [state, used, other] = ["state", "used", "other"].map(|d| root.join(d));
+    for dir in [&state, &used, &used.join(".owned"), &other] {
         mkdir(dir);
     }
 

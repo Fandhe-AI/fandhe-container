@@ -235,8 +235,9 @@ impl RecordedNetwork {
                 MSG_STATIC_ADDRESS_UNAVAILABLE,
             ));
         }
-        let prepare =
-            |global: &GlobalLockGuard<'_>| rebuilt_ports(global, publishes, &mut io::stderr());
+        let prepare = |global: &GlobalLockGuard<'_>| {
+            rebuilt_ports(global, publishes, publish_deadline, &mut io::stderr())
+        };
         self.with_prepared(req.network(), prepare, |mut ports, _, guard| {
             let Some(realized) = guard.realized().map_err(store_error)? else {
                 return Err(match has_no_records(guard)? {
@@ -373,10 +374,12 @@ impl RpcNetwork for RecordedNetwork {
 /// 接続に渡す予約表。公開があれば記録から組み直し、無ければ組み直し待ちのまま返す（受け口の予約は通らない）。
 ///
 /// 組み直しが不完全なら `FailedPrecondition`（NET-3）。足りない予約のまま公開すると、記録済みの受け口と衝突しうるため。
+/// `publish_deadline` までに公開を始める時間が残らなければ、途中で打ち切って `Timeout`（REPAIR-5）。
 /// 見つけた問題は `log` へ 1 行で出す（[`rebuild_line`]）。
 fn rebuilt_ports(
     global: &GlobalLockGuard<'_>,
     publishes: &[PortPublish],
+    publish_deadline: Instant,
     log: &mut impl io::Write,
 ) -> Result<PortRegistry, TraitError> {
     let mut ports = PortRegistry::awaiting_rebuild();
@@ -384,7 +387,8 @@ fn rebuilt_ports(
         return Ok(ports);
     }
     let started = Instant::now();
-    let report = rebuild_port_registry_recorded(global, &mut ports).map_err(store_error)?;
+    let report = rebuild_port_registry_recorded(global, &mut ports, publish_deadline)
+        .map_err(store_error)?;
     if let Some(line) = rebuild_line(&report, started.elapsed()) {
         // 出力の失敗で接続の結果を変えない。
         let _ = writeln!(log, "{line}");
@@ -652,13 +656,12 @@ impl NetOpRecorder for NetOpBridge {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use fandhe_container_core::traits::ContainerId;
     use fandhe_container_net::network::{EndpointId, NetworkResourceNames, PortProtocol};
     use fandhe_container_net::network_store::{MemberIntent, MemberRecord, RealizedRecord};
 
     use super::*;
+    use crate::test_root::test_root;
 
     const OLD_BOOT: &str = "00000000-0000-0000-0000-000000000000";
 
@@ -715,9 +718,7 @@ mod tests {
     /// 分類を 1 行に出す。
     #[test]
     fn net3_5838_registry_is_handed_out_only_after_a_complete_rebuild() {
-        let root = std::env::temp_dir().join(format!("fc-pnet-ports-{}", std::process::id()));
-        std::fs::create_dir(&root).expect("state root");
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let root = test_root("fc-pnet", "ports");
         let store = NetworkStore::open(&root).expect("store");
         for (name, subnet) in [("web", [10, 89, 1, 0]), ("db", [10, 89, 2, 0])] {
             let subnet = IpPrefix::new(std::net::IpAddr::from(subnet), 24).expect("subnet");
@@ -741,9 +742,10 @@ mod tests {
         }
 
         let mut log = Vec::new();
-        let ports = rebuilt_ports(&global, &[], &mut log).expect("nothing to publish");
+        let enough = Instant::now() + Duration::from_secs(600);
+        let ports = rebuilt_ports(&global, &[], enough, &mut log).expect("nothing to publish");
         assert_eq!((ports.is_awaiting_rebuild(), ports.len()), (true, 0));
-        let ports = rebuilt_ports(&global, &[port(8081)], &mut log).expect("complete");
+        let ports = rebuilt_ports(&global, &[port(8081)], enough, &mut log).expect("complete");
         assert_eq!((ports.is_awaiting_rebuild(), ports.len()), (false, 1));
         assert_eq!(String::from_utf8_lossy(&log), "");
 
@@ -768,7 +770,7 @@ mod tests {
             elapsed.parse::<u64>().expect("elapsed_us");
             (head.to_owned(), tail.to_owned())
         };
-        rebuilt_ports(&global, &[port(8081)], &mut log).expect("complete");
+        rebuilt_ports(&global, &[port(8081)], enough, &mut log).expect("complete");
         assert_eq!(
             line(&mut log),
             (
@@ -783,7 +785,7 @@ mod tests {
             .expect("lock")
             .commit_member(&published_member("db", "c2"))
             .expect("member");
-        let e = rebuilt_ports(&global, &[port(8081)], &mut log).expect_err("incomplete");
+        let e = rebuilt_ports(&global, &[port(8081)], enough, &mut log).expect_err("incomplete");
         assert_eq!(
             (e.code(), e.message()),
             (ErrorCode::FailedPrecondition, MSG_PORT_REBUILD_INCOMPLETE)
@@ -797,17 +799,13 @@ mod tests {
                     .to_owned()
             )
         );
-        drop(global);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// NET-1・NET-3・REPAIR-5・#5838: 予約表を組み直しきれないときと、公開の時間が残っていないときは、netns の置き場も作らずに
     /// 断る。公開の無い接続は、期限が過ぎていても先へ進む（権限か資源が無いので、その先のカーネル操作で失敗する）。
     #[test]
     fn net3_5838_published_attach_is_refused_before_the_netns_dir_is_made() {
-        let root = std::env::temp_dir().join(format!("fc-pnet-late-{}", std::process::id()));
-        std::fs::create_dir(&root).expect("state root");
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let root = test_root("fc-pnet", "late");
         let store = NetworkStore::open(&root).expect("store");
         for (name, subnet) in [("web", [10, 89, 1, 0]), ("db", [10, 89, 2, 0])] {
             let subnet = IpPrefix::new(std::net::IpAddr::from(subnet), 24).expect("subnet");
@@ -824,7 +822,7 @@ mod tests {
             web.commit_realized(&realized(now.boot_id(), &netns))
                 .expect("realized");
         }
-        let plugin = RecordedNetwork::new(root.clone(), Arc::new(OpRecorder::new()));
+        let plugin = RecordedNetwork::new(root.to_path_buf(), Arc::new(OpRecorder::new()));
         let request = AttachRequest::new(
             NetworkName::new("web").expect("name"),
             ContainerId::new("c2").expect("id"),
@@ -848,14 +846,14 @@ mod tests {
                 MSG_PORT_REBUILD_INCOMPLETE.to_owned()
             )
         );
-        std::fs::remove_file(&broken).expect("repair the record");
-        assert_eq!(
-            refused(&port, Duration::ZERO),
-            (
-                ErrorCode::Timeout,
-                "not enough time left to publish ports".to_owned()
-            )
+        // 期限を過ぎていれば、壊れた記録を読む前に打ち切る（#6138）。
+        let late = (
+            ErrorCode::Timeout,
+            "not enough time left to publish ports".to_owned(),
         );
+        assert_eq!(refused(&port, Duration::ZERO), late);
+        std::fs::remove_file(&broken).expect("repair the record");
+        assert_eq!(refused(&port, Duration::ZERO), late);
         assert!(!netns_dir(&root).exists());
 
         let (code, message) = refused(&[], Duration::ZERO);
@@ -867,7 +865,6 @@ mod tests {
             "{message}"
         );
         assert!(netns_dir(&root).exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// NET-1・ERR-1・#5832: 置き場を private にできなかった理由は文言に足すだけで、接続の失敗のコードは変えない。

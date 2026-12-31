@@ -93,6 +93,7 @@
 
 use std::net::IpAddr;
 use std::path::Path;
+use std::time::Instant;
 
 #[cfg(any(target_os = "linux", test))]
 mod after_reboot;
@@ -103,7 +104,7 @@ use super::attach_claim::{ClaimedRules, CreatedPin};
 use super::{
     AttachedContainer, ContainerAttachError, ContainerAttachSpec, CreatedNetwork,
     FailedAttachClaim, NetnsDirRecord, NetworkCreateError, NetworkDeleteReport, StaticIpam,
-    host_owner_token, new_generation, ownership_token,
+    ensure_publish_time_left, host_owner_token, new_generation, ownership_token,
 };
 use crate::dns_helper::DnsName;
 use crate::dns_helper::upstream::{MAX_UPSTREAMS_PER_CONTAINER, UpstreamServer};
@@ -1325,12 +1326,17 @@ impl PortRegistryRebuild {
 /// `global` は共有・排他のどちらでもよい（各ネットワークは共有ロックで順に読む）。どの失敗経路でも、`Err` を返す前に
 /// `registry` へ不完全の印を立てる。組み直し待ち（`PortRegistry::awaiting_rebuild`）の予約表は、
 /// どの結果でも待ちが解ける（不完全なら印が拒否を続ける）。読めないネットワークがあっても、他のネットワークの登録は続ける。
+///
+/// `publish_deadline` までに公開を始める時間（1 秒）が残らなくなれば、次のネットワークを読まずに `Timeout`（REPAIR-5）。
+/// 見るのはネットワークを読む前だけなので、読み始めた 1 つと、読み終えた後の登録は止めない。
 pub fn rebuild_port_registry_recorded(
     global: &GlobalLockGuard<'_>,
     registry: &mut PortRegistry,
+    publish_deadline: Instant,
 ) -> Result<PortRegistryRebuild, NetError> {
     let mut report = PortRegistryRebuild::default();
-    let result = collect_recorded_listeners(global, &mut report)
+    let ensure_time = || ensure_publish_time_left(publish_deadline);
+    let result = collect_recorded_listeners(global, &mut report, ensure_time)
         .and_then(|entries| registry.adopt(&entries));
     match result {
         Ok(outcome) => {
@@ -1354,9 +1360,12 @@ pub fn rebuild_port_registry_recorded(
 type RecordedListener = (NetworkName, EndpointId, PortPublish);
 
 /// 全ネットワークの記録から登録すべき受け口を集める（レポートの診断欄も埋める）。
+///
+/// 1 ネットワークを読む前に毎回 `ensure_time` を呼び、`Err` ならそこで打ち切って返す。
 fn collect_recorded_listeners(
     global: &GlobalLockGuard<'_>,
     report: &mut PortRegistryRebuild,
+    mut ensure_time: impl FnMut() -> Result<(), NetError>,
 ) -> Result<Vec<RecordedListener>, NetError> {
     let listing = global.list()?;
     report.unrecognized = listing.unrecognized;
@@ -1364,6 +1373,7 @@ fn collect_recorded_listeners(
     report.broken = listing.broken;
     let mut entries = Vec::new();
     for def in &listing.definitions {
+        ensure_time()?;
         let name = def.name();
         let guard = match global.lock_network_shared(name) {
             Ok(g) => g,
@@ -4717,6 +4727,63 @@ mod tests {
             reg,
         );
         (r, calls.get())
+    }
+
+    /// 期限に掛からない組み直し（期限の試験は `repair5_6138_*`）。
+    fn rebuild_port_registry_recorded(
+        global: &GlobalLockGuard<'_>,
+        registry: &mut PortRegistry,
+    ) -> Result<PortRegistryRebuild, NetError> {
+        let far = Instant::now() + std::time::Duration::from_secs(600);
+        super::rebuild_port_registry_recorded(global, registry, far)
+    }
+
+    /// NET-3・REPAIR-5・#6138: 期限を過ぎた組み直しは `Timeout` で、受け口を登録せず、予約も断り続ける。
+    #[test]
+    fn repair5_6138_rebuild_past_the_deadline_times_out() {
+        let t = Tmp::new("rebuild-late");
+        attach_published(&t);
+        let store = NetworkStore::open(&t.0).unwrap();
+        let g = store.lock_global_exclusive().unwrap();
+        let mut reg = PortRegistry::awaiting_rebuild();
+        let e = super::rebuild_port_registry_recorded(&g, &mut reg, Instant::now()).unwrap_err();
+        assert_eq!(e.code(), NetErrorCode::Timeout);
+        assert!(reg.is_empty() && reg.is_incomplete());
+        let e = reg.reserve(&name(), &c2(), &[port_8081()]).unwrap_err();
+        assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
+    }
+
+    /// NET-3・REPAIR-5・#6138: 残り時間はネットワークごとに見る。1 つ目を読んだ後に時間が切れれば、2 つ目は読まない。
+    #[test]
+    fn repair5_6138_rebuild_stops_between_networks() {
+        let t = Tmp::new("rebuild-midway");
+        let store = NetworkStore::open(&t.0).unwrap();
+        for (name, third) in [("a", 1), ("b", 2)] {
+            let subnet = pfx([10, 89, third, 0], 24);
+            store
+                .create(&NetworkDefinition::bridge(name, subnet).unwrap())
+                .unwrap();
+            // 読めば `broken` に入るので、どこまで読んだかが分かる。
+            std::fs::write(t.0.join(format!("@networks/{name}/realized")), "broken").unwrap();
+        }
+        let g = store.lock_global_exclusive().unwrap();
+        let mut report = PortRegistryRebuild::default();
+        let mut left = 1;
+        let e = collect_recorded_listeners(&g, &mut report, || {
+            if left == 0 {
+                return Err(NetError::new(NetErrorCode::Timeout, "late"));
+            }
+            left -= 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(e.code(), NetErrorCode::Timeout);
+        let read: Vec<_> = report
+            .broken
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!((report.networks, read), (2, vec!["a"]));
     }
 
     /// NET-3・REPAIR-4・#3362（受け入れ条件 2）: 再起動を模して（ストアを開き直し）組み直すと、記録済みの公開と同じ

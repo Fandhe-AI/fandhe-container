@@ -31,23 +31,16 @@ use fandhe_container_net::network_store::{
 use fandhe_container_plugin_net::recorded::{RecordedNetwork, netns_dir};
 use fandhe_container_plugin_net::rpc::RpcNetwork as _;
 
-/// `0700` の状態ルート。`Drop` で消す。
-struct Root(PathBuf);
+#[path = "../../oci/tests/support/test_root.rs"]
+mod test_root;
+
+/// `0700` の状態ルート。`TestRoot` の `Drop` で消す。
+struct Root(PathBuf, #[allow(dead_code)] test_root::TestRoot);
 
 impl Root {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("fc-pnet-rec-{tag}-{}", std::process::id()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .expect("state root");
-        Self(path)
-    }
-}
-
-impl Drop for Root {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let root = test_root::test_root("fc-pnet-rec", tag);
+        Self(root.to_path_buf(), root)
     }
 }
 

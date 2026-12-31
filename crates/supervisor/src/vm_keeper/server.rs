@@ -21,7 +21,7 @@ use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 use fandhe_container_plugin::peer_backoff::{ACCEPT_ERROR_BACKOFF, PeerRejectBackoff};
 use fandhe_container_plugin::{
     Frame, JsonLinesPeerAuthObserver, MessageId, RpcTimeout, RuntimeDir, RuntimeRequest,
-    RuntimeResponse, UdsListener, UdsStream,
+    RuntimeResponse, SweepFailure, UdsListener, UdsStream,
 };
 
 use super::lock::KeeperLock;
@@ -572,6 +572,28 @@ fn threads_absent(sink_started: bool, single_threaded: bool) -> bool {
     !sink_started && single_threaded
 }
 
+/// 残骸の掃除の失敗の知らせ。drop で stderr の sink へ 1 行出す（REPAIR-4）。
+///
+/// 出すと専用スレッドができるので、VM の起動（fork する）が済むまで持つ。途中で戻る道でも drop が出す。
+pub(super) struct SweepNotice(Option<SweepFailure>);
+
+impl Drop for SweepNotice {
+    fn drop(&mut self) {
+        if let Some(failure) = self.0.take() {
+            let line = failure.to_json_line() + "\n";
+            let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+        }
+    }
+}
+
+/// 配置ディレクトリを用意する。スレッドを作らず、掃除の失敗は [`SweepNotice`] で返す。
+pub(super) fn prepare_dir(base: &Path) -> Result<(RuntimeDir, SweepNotice), TraitError> {
+    let mut swept = SweepNotice(None);
+    let dir = RuntimeDir::ensure_under_with_notice(base, &mut |failure| swept.0 = Some(failure))
+        .map_err(from_plugin)?;
+    Ok((dir, swept))
+}
+
 /// 保持役を実行する。猶予後に終了すると [`KeeperExit`] を返す。
 ///
 /// - 前提: `base` は配置ディレクトリの基底（絶対パス・自 UID 所有・存在すること）
@@ -584,7 +606,17 @@ pub fn run(
     base: &Path,
     vm: &mut dyn VmLifecycle,
 ) -> Result<KeeperExit, TraitError> {
-    let dir = RuntimeDir::ensure_under(base).map_err(from_plugin)?;
+    let (dir, swept) = prepare_dir(base)?;
+    run_in(config, &dir, swept, vm)
+}
+
+/// [`run`] の本体。`dir` と `swept` は [`prepare_dir`] の戻り値。
+pub(super) fn run_in(
+    config: &KeeperConfig,
+    dir: &RuntimeDir,
+    swept: SweepNotice,
+    vm: &mut dyn VmLifecycle,
+) -> Result<KeeperExit, TraitError> {
     let lock = KeeperLock::try_acquire(dir.path())?;
     let socket = dir.socket_path(SOCKET_NAME).map_err(from_plugin)?;
     let generation = Generation::random()?;
@@ -601,6 +633,7 @@ pub fn run(
         log("error", "vm keeper failed to start the backend vm");
         return Err(e);
     }
+    drop(swept);
     if !lost.is_empty() {
         log("warn", "vm keeper found containers of a lost vm");
     }

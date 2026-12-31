@@ -307,7 +307,7 @@ fn mark_error(_: std::io::Error) -> TraitError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
@@ -315,7 +315,9 @@ mod tests {
     use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::plugin_backend::PeerAuditTarget;
-    use fandhe_container_core::plugin_trust::{TrustedOwners, verify_plugin_dir};
+    use fandhe_container_core::plugin_trust::{
+        HashVerifiedPluginFile, TrustedOwners, verify_plugin_dir,
+    };
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 
     use super::*;
@@ -331,10 +333,10 @@ mod tests {
     }
 
     /// 試験の終わりに消すディレクトリ。
-    struct Dir(PathBuf);
+    pub(crate) struct Dir(pub(crate) PathBuf);
 
     impl Dir {
-        fn new(parent: PathBuf, tag: &str, mode: u32) -> Self {
+        pub(crate) fn new(parent: PathBuf, tag: &str, mode: u32) -> Self {
             let dir = parent.join(format!("fc-6120-{}-{tag}", std::process::id()));
             fs::create_dir(&dir).expect("mkdir");
             fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).expect("chmod");
@@ -348,8 +350,8 @@ mod tests {
         }
     }
 
-    /// 検証は通るが、起動すれば失敗する中身の plugin への client。
-    fn client(bin: &Path, store: &FileStateStore) -> NetPluginClient {
+    /// 検証は通るが、起動すれば失敗する中身の plugin。
+    pub(crate) fn verified_plugin(bin: &Path) -> HashVerifiedPluginFile {
         let put = |name: &str, text: &str, mode| {
             let path = bin.join(name);
             fs::write(&path, text).expect("write");
@@ -365,12 +367,21 @@ mod tests {
             &format!("{digest}  {PLUGIN}\n"),
             0o644,
         );
-        let recorder = OpRecorder::new();
         let owners = TrustedOwners::RootOrEffectiveUser;
         let verify = crate::net_plugin_launch::verify_net_plugin_in_for_test;
-        let plugin = verify(bin, owners, &NoSink, &recorder).expect("verify");
-        NetPluginClient::new(plugin, store, PeerAuditTarget::Unavailable, recorder.into())
-            .expect("client")
+        verify(bin, owners, &NoSink, &OpRecorder::new()).expect("verify")
+    }
+
+    /// [`verified_plugin`] への client。
+    fn client(bin: &Path, store: &FileStateStore) -> NetPluginClient {
+        let recorder = OpRecorder::new().into();
+        NetPluginClient::new(
+            verified_plugin(bin),
+            store,
+            PeerAuditTarget::Unavailable,
+            recorder,
+        )
+        .expect("client")
     }
 
     /// NET-1・REPAIR-5: 期限を過ぎていても、印が自分のものだけなら知らせない。ほかの印があれば `Timeout` を 1 回だけ

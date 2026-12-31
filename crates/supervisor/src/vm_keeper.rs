@@ -193,13 +193,12 @@ pub fn run_main(args: impl Iterator<Item = OsString>) -> ExitCode {
     let result = ensure_stdio_open()
         .and_then(|()| parse_args(args))
         .and_then(|(base, config)| {
-            let dir =
-                fandhe_container_plugin::RuntimeDir::ensure_under(&base).map_err(from_plugin)?;
+            let (dir, swept) = server::prepare_dir(&base)?;
             // 稼働中の stderr（操作別カウント・レイテンシ）は回転する上限つきログへ向ける（REPAIR-4）。
             // 起動前のログは出さない（起動前の失敗は `run` のエラーとして下で書く）。
             install_keeper_log(dir.path())?;
             let mut vm = PluginVm::new(dir.path());
-            run(&config, &base, &mut vm)
+            server::run_in(&config, &dir, swept, &mut vm)
         });
     emit_pending_child_cleanup();
     match result {

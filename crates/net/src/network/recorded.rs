@@ -4,7 +4,7 @@
 //! カーネル操作（`create_network`・`attach_container`・`detach_container`・`delete_network`）の合成を 1 か所に置く。
 //! 順序は D11 の write-ahead に従う: 意図記録 → カーネル操作 → 確定記録（成功）または請求書（取り残しつきの失敗）。
 //! IPAM は独立したカウンタを持たず、ネットワークの排他ロックの下で記録から組み直す（`NetworkLockGuard::rebuild_ipam`）。
-//! 呼び出し元の想定は supervisor（#3074）と plugin-cri（#3075）。ロック順序は「全体 → ネットワーク」で、
+//! 呼び出し元は plugin-net で、plugin-cri（#3075）は未結線。ロック順序は「全体 → ネットワーク」で、
 //! `NetworkLockGuard` が `GlobalLockGuard` の借用でしか作れないことで型が強制する。排他ロックのガードだけを受ける。
 //!
 //! # 構造
@@ -58,9 +58,9 @@
 //! # 再起動後の PortRegistry の組み直し（NET-3・REPAIR-4・REPAIR-5）
 //! `rebuild_port_registry_recorded` が、全ネットワークのメンバー記録の `publish` 行（Active・解除中・墓標のすべて）と、
 //! 回収待ちの請求書の DNAT ルールの受け口を、持ち主 `(ネットワーク名, endpoint)` で `PortRegistry` へ登録する。
-//! カーネル操作は無く記録を読むだけ（nft ソケットは取らない）。想定する呼び出し順は、起動時に `reconcile` →
-//! 本関数 → 以降の attach / publish / `restore_published_ports` → `unpublish_port_recorded`。呼び出し元は
-//! supervisor（#3074）と plugin-cri（#3075）の起動処理（結線は後続）。
+//! カーネル操作は無く記録を読むだけ（nft ソケットは取らない）。各ネットワークを自分でロックするので、同じプロセスが
+//! どれかのネットワークをロックする前に呼ぶ。呼び出し元は plugin-net の公開つきの接続（要求ごとに 1 回）で、
+//! plugin-cri（#3075）は未結線。
 //!
 //! - 世代（boot ID・netns）は照合しない。再起動前の記録でも、行がある間は予約を保つ（不変条件）。回収は
 //!   `detach_member_recorded`・`detach_member_recorded_after_reboot` か手動回収
@@ -79,7 +79,7 @@
 //!   不完全にすると 1 件の取り残しで状態ルートの `-p` をすべて断つ。新しい `reserve` の呼び出し元を足すときもこの照合を必須とする
 //! - 不完全の印はプロセスごとの値で、他プロセスへ伝えない（共有ファイルにも載せない）。判定は記録だけで決まるため、
 //!   `PortRegistry` を持つプロセスは、ストアを開いた後・最初の `reserve` より前に、自分の予約表でそれぞれ本関数を
-//!   1 回呼ぶ。記録を直した後は各プロセスが組み直し直す（再起動を含む）。呼び出し側（#3074・#3075）は
+//!   1 回呼ぶ。記録を直した後は各プロセスが組み直し直す（再起動を含む）。呼び出し側は
 //!   `unknown_port_holders`・`broken`・`conflicts` を構造化ログに出す
 //! - 本関数を呼ばない限り効果は無い（`PortRegistry::new()` の既定は未印のまま）
 //!
@@ -87,7 +87,7 @@
 //! - 状態での拒否は opt-in の構築口で採る。`PortRegistry::awaiting_rebuild()` /
 //!   `PortRegistry::with_shared_file_awaiting_rebuild()` で作った予約表は、本関数を 1 回通る（完全・不完全・`Err` の
 //!   いずれでも。不完全なら印が拒否を続ける）まで、受け口を伴う `reserve` を `FailedPrecondition` で断る。
-//!   結線する #3074・#3075 はこの構築口を使う（未結線。REPAIR-3）
+//!   plugin-net はこの構築口を使う。plugin-cri（#3075）は未結線（REPAIR-3）
 //! - 型での拒否と既定（`new()`・`with_shared_file()`）の待ち状態化、印の共有ファイルへの記録（形式 v2）は採らない。
 //!   判断と再評価の条件は `docs/design/network-wiring.md`「Issue #3477 の実装メモ」
 
@@ -609,8 +609,7 @@ where
 /// 再起動後は生きた `AttachedContainer` を持てない。`members/<id>` から請求書（`FailedAttachClaim`）を合成し、
 /// `run` が既存の回収（DNAT ルール → host veth → netns の pin。所有はトークン・bridge への所属・pin の三者照合で
 /// 証明する）で外す。成功したらポート予約を解放し、メンバー記録（と残っていれば意図記録）を消す。アドレスは
-/// IPAM を記録から組み直すので、メンバー記録を消せば解放される。呼び出し元の想定は supervisor（#3074）と
-/// plugin-cri（#3075）の再起動後の経路。
+/// IPAM を記録から組み直すので、メンバー記録を消せば解放される。呼び出し元は plugin-net の切り離し。
 ///
 /// カーネル操作の前に、次をすべて確かめ、満たさなければ何も変えずに断る（fail-closed）。
 /// - 排他ロックのガード・未完了の操作（`realized.intent`）が無い・世代（boot ID と network namespace）の一致
@@ -1585,6 +1584,7 @@ mod linux {
                         route,
                         nft,
                         timeout,
+                        publish_deadline: spec.publish_deadline,
                     },
                     spec,
                     ipam,

@@ -231,6 +231,7 @@ pub fn attach_container_with_fault_for_test(
                 route,
                 nft,
                 timeout,
+                publish_deadline: spec.publish_deadline,
             },
             fault,
         },

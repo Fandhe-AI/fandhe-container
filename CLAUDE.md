@@ -24,7 +24,7 @@ crates・scripts・benches・guest・poc・docs の配下の一覧（各ファ�
 ```text
 fandhe-container/
 ├── CLAUDE.md                      # Claude 運用方針（本ファイル）
-├── AGENTS.md                      # AI PR レビュー観点集 / ビルド・回帰確認コマンド（REPAIR-10。実機前提テストの手順本体は docs/verification/real-machine-tests.md）
+├── AGENTS.md                      # AI PR レビュー観点集 / ビルド・回帰確認（REPAIR-10。コマンド一覧・実機前提テストの本体は docs/verification/）
 ├── README.md                      # 概要・実装方針（要点）・クイックスタート・開発環境構築
 ├── CONTRIBUTING.md                # コントリビュータ向け最小骨子（TASK-2・OSS-1/OSS-2・MS-0。PR フロー詳細は TASK-99・OSS-6・MS-6 で後日整備）
 ├── MAINTAINERS.md                 # メンテナンス体制・コアチーム（TASK-100・OSS-6）

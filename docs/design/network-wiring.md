@@ -607,7 +607,7 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 
 supervisor が特権ランチャーから受け取るのは 8 個の capability（[privilege-separation.md](privilege-separation.md)）。plugin-net には、そのうち `CAP_NET_ADMIN`・`CAP_SYS_ADMIN`・`CAP_NET_BIND_SERVICE` の 3 個だけを渡す。
 
-`CAP_NET_BIND_SERVICE` は DNS ヘルパーが 53 番を開くためだけのもので（NET-7・#5837）、使い方は D14「53 番の権限」に書く。渡す側（特権ランチャーと supervisor）は後の本で入り、それまでは supervisor が 7 個、plugin-net が前の 2 個を受け取る。前の版の特権ランチャーから起動したときも、渡るのは同じ 2 個になる。
+`CAP_NET_BIND_SERVICE` は DNS ヘルパーが 53 番を開くためだけのもので（NET-7・#5837）、使い方は D14「53 番の権限」に書く。前の版の特権ランチャーから起動したときは、supervisor が受け取るのは 7 個、plugin-net に渡るのは前の 2 個になる。
 
 | 操作 | 処理 | `CAP_NET_ADMIN` | `CAP_SYS_ADMIN` | 片方を外したときの応答 |
 | ---- | ---- | --------------- | --------------- | ---------------------- |

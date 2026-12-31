@@ -45,6 +45,7 @@ const _: () = assert!(IDENT_LINE_MAX < crate::dns_helper::PIPE_ATOMIC_MAX);
 
 /// `/proc/<pid>/cmdline` の読み込み上限。
 const CMDLINE_MAX_BYTES: usize = 4096;
+const PROC_ROOT: &str = "/proc";
 
 fn err(code: NetErrorCode, msg: &'static str) -> NetError {
     NetError::new(code, msg)
@@ -861,8 +862,8 @@ pub enum IntentRecovery {
 ///
 /// `dns-helper` の記録があれば記録が正なので意図記録だけを消す。無ければ、`candidates`（[`super::HELPERS_SLICE`] の下の
 /// 各 scope に居るプロセスの pid。列挙ごと任せるなら [`recover_dns_helper_in_scopes`]）のうち、`/proc/<pid>/cmdline` に意図記録の nonce を持つものを、
-/// pidfd 取得後に開始時刻を再確認して pidfd 経由で停止し、意図記録を消す。停止を確認できなければ意図記録を
-/// 残して `Timeout`。候補は [`MAX_RECOVERY_CANDIDATES`] 件まで調べ、残りがあれば意図記録を残して
+/// pidfd 取得後に開始時刻を再確認して pidfd 経由で停止し、意図記録を消す。停止を確認できないか、全体の期限（30 秒）を過ぎていれば
+/// 意図記録を残して `Timeout`。候補は [`MAX_RECOVERY_CANDIDATES`] 件まで調べ、残りがあれば意図記録を残して
 /// `ResourceExhausted`。消滅を確認できない失敗（権限・fd 枯渇等）も意図記録を残して失敗にする。排他ロックでなければ
 /// 副作用の前に `FailedPrecondition`。
 pub fn recover_dns_helper_intent(
@@ -876,7 +877,7 @@ pub fn recover_dns_helper_intent(
             ControlFlow::Break(done) => return Ok(done),
         };
         let deadline = Instant::now() + recover_timeout();
-        recover_candidates(guard, &intent, candidates, deadline)
+        recover_candidates(guard, &intent, candidates, deadline, Path::new(PROC_ROOT))
     })
 }
 
@@ -908,7 +909,15 @@ fn recover_listed(
         ControlFlow::Break(done) => return Ok(done),
     };
     let pids = list(deadline).map_err(|e| with_note(e, "intent record kept"))?;
-    recover_candidates(guard, &intent, &mut pids.into_iter(), deadline)
+    // 期限を過ぎていれば、記録済みの同一性の相手にもシグナルを送らない。
+    check_recovery_deadline(deadline)?;
+    recover_candidates(
+        guard,
+        &intent,
+        &mut pids.into_iter(),
+        deadline,
+        Path::new(PROC_ROOT),
+    )
 }
 
 /// 回収が要る意図記録を返す。要らなければ（確定記録が正なら意図記録を消して）結果を返す。
@@ -932,11 +941,23 @@ fn pending_intent(
     Ok(ControlFlow::Continue(intent))
 }
 
+fn check_recovery_deadline(deadline: Instant) -> Result<(), NetError> {
+    if Instant::now() < deadline {
+        return Ok(());
+    }
+    Err(err(
+        NetErrorCode::Timeout,
+        "dns helper recovery exceeded its deadline; intent record kept",
+    ))
+}
+
+/// 候補を照合して止め、意図記録を消す。`proc_root` は [`refuse_hidden`] が見る `/proc` の場所（試験だけが差し替える）。
 fn recover_candidates(
     guard: &NetworkLockGuard<'_>,
     intent: &DnsHelperIntent,
     candidates: &mut dyn Iterator<Item = u32>,
     deadline: Instant,
+    proc_root: &Path,
 ) -> Result<IntentRecovery, NetError> {
     let mut stopped = 0usize;
     let mut seen = 0usize;
@@ -952,19 +973,14 @@ fn recover_candidates(
         if Some(pid) == recorded_pid {
             continue;
         }
-        if Instant::now() >= deadline {
-            return Err(err(
-                NetErrorCode::Timeout,
-                "dns helper recovery exceeded its deadline; intent record kept",
-            ));
-        }
+        check_recovery_deadline(deadline)?;
         // 消滅（NotFound）を確認できたものだけ読み飛ばす。確認できないエラーは意図記録（再試行に要る nonce）を
         // 残したまま失敗にする。
         if pid == 0 {
             continue;
         }
         if !cmdline_has_nonce(pid, intent.nonce())? {
-            refuse_hidden(pid)?;
+            refuse_hidden(proc_root, pid)?;
             // nonce で帰属できない候補（終了済みで cmdline が空のものを含む）には触れない。`waitid` もしない
             // （同じ呼び出し元の別の子の終了状態を奪うため。#3414）。帰属できるゾンビは記録済みの同一性が扱う。
             continue;
@@ -992,13 +1008,15 @@ fn recover_candidates(
     if stopped > 0 && guard.read_dns_helper()?.is_none() {
         guard.remove_dns_control_socket()?;
     }
+    // 候補が空でもここを通る。期限を過ぎた回収は成功にしない（REPAIR-5）。
+    check_recovery_deadline(deadline)?;
     guard.remove_dns_helper_intent()?;
     Ok(IntentRecovery::Recovered { stopped })
 }
 
 /// `/proc` に無いのに生きている候補（`hidepid` など）を断る。照合できないので「消えた」とは扱わない。
-fn refuse_hidden(pid: u32) -> Result<(), NetError> {
-    if Path::new(&format!("/proc/{pid}")).exists() {
+fn refuse_hidden(proc_root: &Path, pid: u32) -> Result<(), NetError> {
+    if proc_root.join(pid.to_string()).exists() {
         return Ok(());
     }
     match open_pidfd(pid) {
@@ -1707,6 +1725,7 @@ mod ack_tests {
     /// NET-7・REPAIR-5・#5837: 列挙の失敗と期限切れは、nonce の合うプロセスを止めず意図記録を残す。列挙が通れば
     /// 同じ相手を止めて意図記録を消し、nonce の違うプロセスは残す。期限の範囲外は断る。
     #[test]
+    // `mine` は回収の口が pidfd 経由で止めて回収する（`Child::wait` を呼ぶと回収の検証にならない）。
     #[allow(clippy::zombie_processes)]
     fn net7_5837_failed_listing_keeps_the_intent() {
         let (dir, st) = scratch_store();
@@ -1765,6 +1784,84 @@ mod ack_tests {
         assert!(others.try_wait().expect("wait").is_none(), "other helper");
         others.kill().expect("kill");
         others.wait().expect("wait");
+        drop(n);
+        drop(g);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// NET-7・REPAIR-5・#5837: 候補が空でも、期限を過ぎていれば意図記録を残して `Timeout`。列挙の間に過ぎたときは、
+    /// 記録済みの同一性の相手も止めない。
+    #[test]
+    fn net7_5837_expired_recovery_without_candidates_keeps_the_intent() {
+        let (dir, st) = scratch_store();
+        let name = crate::network::NetworkName::new("web").expect("name");
+        let g = st.lock_global_exclusive().expect("global");
+        let n = g.lock_network(&name).expect("net");
+        let nonce = HelperNonce::generate().expect("nonce");
+        let listen = DnsListenAddr::new(std::net::Ipv4Addr::LOCALHOST, 5353).expect("listen");
+        let intent = DnsHelperIntent::new(name.clone(), nonce, listen);
+        let mut child = spawn_sleeper();
+        let identity = read_identity(child.id()).expect("identity");
+        let expire = |deadline: Instant| {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Ok(Vec::new())
+        };
+        n.write_dns_helper_intent(&intent).expect("intent");
+        for intent in [intent.clone(), intent.with_identity(identity).expect("id")] {
+            n.replace_dns_helper_intent(&intent).expect("intent");
+            let got = recover_listed(&n, Duration::from_millis(20), expire);
+            let e = got.expect_err("expired");
+            assert_eq!(e.code(), NetErrorCode::Timeout);
+            // シグナルを送った後の `Timeout`（停止を確認できない）とは文言で分ける。
+            assert!(e.message().contains("exceeded its deadline"), "{e}");
+            assert_eq!(n.read_dns_helper_intent().expect("read"), Some(intent));
+            assert!(child.try_wait().expect("wait").is_none(), "left alone");
+        }
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        drop(n);
+        drop(g);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// NET-7・SEC-1・REPAIR-5・#5837: 照合の間に期限を過ぎたとき（空の候補）と、`/proc` に見えないのに生きている候補が
+    /// あるときは、意図記録を残して失敗にする。`/proc` に見える別のプロセスと、消えた候補では失敗にしない。
+    #[test]
+    fn net7_5837_expired_or_hidden_candidates_keep_the_intent() {
+        let (dir, st) = scratch_store();
+        let name = crate::network::NetworkName::new("web").expect("name");
+        let g = st.lock_global_exclusive().expect("global");
+        let n = g.lock_network(&name).expect("net");
+        let nonce = HelperNonce::generate().expect("nonce");
+        let listen = DnsListenAddr::new(std::net::Ipv4Addr::LOCALHOST, 5353).expect("listen");
+        let intent = DnsHelperIntent::new(name.clone(), nonce, listen);
+        let mut child = spawn_sleeper();
+        let pid = child.id();
+        let (empty, real) = (dir.join("empty-proc"), Path::new(PROC_ROOT));
+        std::fs::create_dir(&empty).expect("mkdir");
+        let recover = |pids: &[u32], deadline: Instant, proc_root: &Path| {
+            if n.read_dns_helper_intent().expect("read").is_none() {
+                n.write_dns_helper_intent(&intent).expect("intent");
+            }
+            let mut pids = pids.iter().copied();
+            let got = recover_candidates(&n, &intent, &mut pids, deadline, proc_root);
+            let kept = n.read_dns_helper_intent().expect("read").is_some();
+            (got.map_err(|e| e.code()), kept)
+        };
+        let done = (Ok(IntentRecovery::Recovered { stopped: 0 }), false);
+        assert_eq!(
+            recover(&[], Instant::now(), real),
+            (Err(NetErrorCode::Timeout), true)
+        );
+        assert_eq!(
+            recover(&[pid], soon(), &empty),
+            (Err(NetErrorCode::FailedPrecondition), true)
+        );
+        assert_eq!(recover(&[pid], soon(), real), done);
+        assert!(child.try_wait().expect("wait").is_none(), "left alone");
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        assert_eq!(recover(&[pid], soon(), &empty), done);
         drop(n);
         drop(g);
         let _ = std::fs::remove_dir_all(dir);

@@ -11,7 +11,7 @@
 //!
 //! シナリオ: root 所有 0755 の一時ディレクトリへランチャー（本物の bin のコピー）と代役を置き、ランチャーへ
 //! 必要最小集合 + `CAP_SETGID`（`+ep`）の file capability を付け、非特権 uid（65534）で起動する。代役が書いた
-//! `CapPrm`・`CapEff`・`CapAmb`・`CapBnd` が必要最小集合 `0000000028201122` ちょうどであることを照合する。
+//! `CapPrm`・`CapEff`・`CapAmb`・`CapBnd` が必要最小集合 `0000000028201522` ちょうどであることを照合する。
 //! 実行と結果の記録は人間担当（#538・#539）。Linux 限定。
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -36,7 +36,7 @@ mod linux {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    const MIN_HEX: &str = "0000000028201122";
+    const MIN_HEX: &str = "0000000028201522";
     const LAUNCHER: &str = env!("CARGO_BIN_EXE_fandhe-container-launcher");
     const UNPRIVILEGED_UID: u32 = 65534;
     const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -227,7 +227,7 @@ mod linux {
         for p in [&launcher, &sup] {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let caps = "cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_setgid+ep";
+        let caps = "cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_net_bind_service,cap_setgid+ep";
         let mut setcap = Command::new("setcap");
         setcap.arg(caps).arg(&launcher);
         // 期限なしの `status()` を避ける。期限切れ・spawn 失敗も前提欠如（SetcapFailed）として扱う（REPAIR-5・#3409）。

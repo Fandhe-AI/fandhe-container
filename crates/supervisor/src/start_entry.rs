@@ -4910,6 +4910,10 @@ mod linux {
                 )),
             );
         }
+        // plugin-net にだけ渡す capability を、最初の子やスレッドを作る前に継承から外す（SEC-1・#5837）。
+        if let Err(e) = crate::privilege::withhold_net_plugin_capability_from_children() {
+            return fail(&mut out, op_err(e.into()));
+        }
         // 2a: ゲスト向けモードはコンテナごとのスコープ `containers/fc-<id>` の退避リーフへ自分を移す（MAC-4・CORE-3）。
         // 監査の helper を fork する前に移り、helper も同じスコープで生まれて cgroup の準備の同伴になる。
         // 特権ランチャー経由（capability あり）では受けない（ゲストに launcher は無い）。
@@ -6979,6 +6983,20 @@ mod linux {
                 spawn < deps && deps < run,
                 "helper must be declared as a cgroup companion before run_start_until"
             );
+        }
+
+        /// SEC-1・#5837: plugin-net にだけ渡す capability は、最初の子（監査の helper）を作る前に継承から外す。
+        /// 実プロセスの権限は実機前提試験 `net_plugin_real` が照合し、呼ぶ順はソースで固定する。
+        #[test]
+        fn sec1_5837_bind_capability_is_withheld_before_the_first_child() {
+            let src = include_str!("start_entry.rs");
+            let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+            let entry = &production[production.find("fn run_main_inner<").expect("entry")..];
+            let at = |call: &str| entry.find(call).expect(call);
+            let withhold = at("withhold_net_plugin_capability_from_children() {");
+            assert!(at("if !is_single_threaded()") < withhold);
+            assert!(withhold < at("enter_guest_container_scope("));
+            assert!(withhold < at("open_control_audit_relay("));
         }
 
         /// SEC-4・ESC-06・#2236: 本番の入口は relay を launcher の回収点の記録先（`exit_audit_sink`）へ渡し、launch の時点の

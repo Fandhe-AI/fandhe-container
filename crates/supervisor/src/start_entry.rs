@@ -6739,7 +6739,7 @@ mod linux {
                     .collect();
                 (failed.message().to_owned(), lines)
             };
-            let sweep = "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
+            let sweep = "{\"event\":\"plugin_sweep_one_shot\",\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
                 \"error_code\":\"FAILED_PRECONDITION\",\"incomplete\":false}"
                 .to_owned();
             let left = network_left_line(ErrorCode::Timeout);

@@ -13,6 +13,10 @@ mod exclusive_dir;
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 
+#[cfg(unix)]
+#[path = "support/json_lines_contract.rs"]
+mod json_lines_contract;
+
 #[cfg(not(unix))]
 #[test]
 fn plug7_sweep_requires_unix_transport() {
@@ -23,6 +27,7 @@ fn plug7_sweep_requires_unix_transport() {
 
 #[cfg(unix)]
 mod unix {
+    use crate::json_lines_contract::{SHARED_MAX_LOG_LINE_BYTES, check_stream};
     use fandhe_container_plugin::{
         ONE_SHOT_SWEEP_MAX_ENTRIES, OneShotSweep, PluginErrorCode, RuntimeDir, SweepFailure,
         UdsListener,
@@ -143,20 +148,34 @@ mod unix {
         );
     }
 
-    /// 詰まった stderr の試験の子の入口。初期化を終えたら stdout へ知らせ、stdin が閉じるまで生き続ける。
+    /// 詰まった stderr の試験の子の入口。初期化を 2 回終えたら stdout へ知らせ、stdin へ 1 バイト来たら、
+    /// stdin が閉じるまで初期化を繰り返す。
     /// 単独で流しても何も確かめない（[`NOTICE_BASE_ENV`] が無ければすぐ戻る）。
     #[test]
     fn notice_child_entry() {
         let Some(base) = std::env::var_os(NOTICE_BASE_ENV) else {
             return;
         };
-        RuntimeDir::ensure_under(Path::new(&base)).unwrap();
+        let initialize = || RuntimeDir::ensure_under(Path::new(&base)).unwrap();
+        initialize();
+        initialize();
         println!("\n{INITIALIZED}");
-        let _ = std::io::stdin().read(&mut [0u8; 1]);
+        let mut byte = [0u8; 1];
+        if !matches!(std::io::stdin().read(&mut byte), Ok(1)) {
+            return;
+        }
+        std::thread::spawn(move || {
+            let _ = std::io::stdin().read(&mut byte);
+            std::process::exit(0);
+        });
+        loop {
+            initialize();
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// REPAIR-4・REPAIR-5・PLUG-7: 掃除を始められない runtime directory の初期化は、stderr が満杯でも戻る。失敗の 1 行は、
-    /// 読み手が空ければ届く。
+    /// 読み手が空ければ届き、その間に捨てた件数は次に書けた行に載る（#6137）。どちらの行も 1 行 1 JSON（ERR-4）。
     #[test]
     fn repair5_6108_initialization_returns_while_stderr_is_full() {
         for full in [false, true] {
@@ -187,20 +206,33 @@ mod unix {
             });
             let returned = initialized.recv_timeout(READY_WAIT);
             ours.set_read_timeout(Some(READY_WAIT)).unwrap();
-            let line = returned.is_ok().then(|| {
-                let mut lines = BufReader::new(&ours).lines().map_while(Result::ok);
-                lines.find(|l| !l.is_empty())
-            });
+            let mut lines = BufReader::new(&ours).lines().map_while(Result::ok);
+            let mut next = || lines.find(|l| !l.is_empty());
+            let line = returned.is_ok().then(&mut next);
+            let mut stdin = child.stdin.take().unwrap();
+            let after = (full && stdin.write_all(b"\n").is_ok()).then(&mut next);
+            drop(stdin);
             crate::reap::reap_or_report(&mut child, crate::reap::reap_within());
             assert_eq!(returned, Ok(true), "full={full}");
+            let line = line.flatten();
             assert_eq!(
-                line.flatten().as_deref(),
+                line.as_deref(),
                 Some(
-                    "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
+                    "{\"event\":\"plugin_sweep_one_shot\",\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
                      \"error_code\":\"FAILED_PRECONDITION\",\"incomplete\":false}"
                 ),
                 "full={full}"
             );
+            if full {
+                let (line, after) = (line.unwrap(), after.flatten().expect("a line after"));
+                // 件数は 1 以上。前の行のスレッドが終わる前の初期化も捨てられるので、ちょうどの数は決まらない。
+                let counted = format!("{},\"dropped_records\":", line.trim_end_matches('}'));
+                assert!(after.starts_with(&counted), "{after}");
+                let both = format!("{line}\n{after}\n");
+                let facts = check_stream(both.as_bytes(), SHARED_MAX_LOG_LINE_BYTES).unwrap();
+                let events: Vec<&str> = facts.iter().map(|f| f.event.as_str()).collect();
+                assert_eq!(events, ["plugin_sweep_one_shot"; 2]);
+            }
         }
     }
 

@@ -10,31 +10,22 @@ use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::Instant;
 
 use super::super::{ARG_LAUNCHER_CGROUP, HELPERS_SLICE, MAX_RECOVERY_CANDIDATES};
 use super::err;
-use crate::dns_helper::identity::read_limited;
-use crate::dns_helper::map_io;
+use crate::dns_helper::privilege::{self, PROC_MAX_BYTES, read_proc, status_field};
+use crate::dns_helper::{DnsListenAddr, map_io};
 use crate::error::{NetError, NetErrorCode};
 use crate::sys::{self, SysError};
 
-/// `/proc` の読み込み上限（`status` の `Groups` 行は長くなりうる）。
-const PROC_MAX_BYTES: usize = 64 * 1024;
-/// `CAP_NET_BIND_SERVICE` だけの集合。出典: `include/uapi/linux/capability.h`（番号 10。libc に無い）。
-const ALLOWED_CAPS: u64 = 1 << 10;
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// slice の直下で読む項目数の上限（scope のほかに cgroup の制御ファイルが数十個ある）。
 const MAX_SLICE_ENTRIES: usize = 2 * MAX_RECOVERY_CANDIDATES;
 
 fn refuse(msg: &'static str) -> NetError {
     err(NetErrorCode::FailedPrecondition, msg)
-}
-
-fn read_proc(path: &str) -> Result<String, NetError> {
-    String::from_utf8(read_limited(PathBuf::from(path), PROC_MAX_BYTES)?)
-        .map_err(|_| refuse("process information is not valid UTF-8"))
 }
 
 /// 解決済みの `systemd-run` での起動。
@@ -45,7 +36,7 @@ pub(super) struct ScopeLaunch<'a> {
 }
 
 impl<'a> ScopeLaunch<'a> {
-    /// 起動の前提を確かめる（副作用なし）。呼び出したスレッドの権限を見る（子はこのスレッドの分を継ぐ）。
+    /// 起動の前提を確かめる（副作用なし）。
     pub(super) fn prepare(systemd_run: &'a Path) -> Result<Self, NetError> {
         if !systemd_run.is_absolute() {
             return Err(err(
@@ -53,7 +44,7 @@ impl<'a> ScopeLaunch<'a> {
                 "systemd-run path must be absolute",
             ));
         }
-        check_privileges(&read_proc("/proc/thread-self/status")?)?;
+        check_not_root(&read_proc("/proc/thread-self/status".into())?)?;
         let uid = crate::sys::effective_uid();
         let runtime_dir = PathBuf::from(format!("/run/user/{uid}"));
         check_runtime_dir(&runtime_dir, uid)?;
@@ -82,27 +73,40 @@ impl<'a> ScopeLaunch<'a> {
             .arg(&self.launcher_cgroup)
             .env("XDG_RUNTIME_DIR", &self.runtime_dir);
     }
+
+    /// `listen` に要る権限だけに縮めた専用のスレッドから起動する（SEC-1）。子は起動したスレッドの権限を継ぐので、
+    /// 呼び出し側のスレッドとプロセスの権限は変わらない。`Err` なら子は居ない。
+    pub(super) fn spawn(
+        &self,
+        cmd: &mut Command,
+        listen: DnsListenAddr,
+    ) -> Result<Child, NetError> {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("dns-helper-spawn".to_owned())
+                .spawn_scoped(s, || {
+                    privilege::shrink_current_thread(listen)?;
+                    cmd.spawn().map_err(|e| map_io("spawn systemd-run", &e))
+                })
+                .map_err(|e| map_io("spawn dns helper launch thread", &e))?
+                .join()
+                .unwrap_or_else(|_| {
+                    Err(err(
+                        NetErrorCode::Internal,
+                        "dns helper launch thread panicked",
+                    ))
+                })
+        })
+    }
 }
 
-/// 権限が [`ALLOWED_CAPS`] に収まることを確かめる。uid 0 は exec で権限を取り戻すので拒否する。
-fn check_privileges(status: &str) -> Result<(), NetError> {
-    let field = |name: &str| {
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
-            .ok_or_else(|| refuse("process status is unreadable"))
-    };
-    if field("Uid")?.split_whitespace().any(|u| u == "0") {
+/// uid 0 は exec で権限を取り戻し、縮めても systemd-run へ渡るので断る。
+fn check_not_root(status: &str) -> Result<(), NetError> {
+    if status_field(status, "Uid")?
+        .split_whitespace()
+        .any(|u| u == "0")
+    {
         return Err(refuse("dns helper scope must not be started as root"));
-    }
-    for name in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
-        let caps = u64::from_str_radix(field(name)?.trim(), 16)
-            .map_err(|_| refuse("process status is unreadable"))?;
-        if caps & !ALLOWED_CAPS != 0 {
-            return Err(refuse(
-                "dns helper scope must be started without capabilities other than CAP_NET_BIND_SERVICE",
-            ));
-        }
     }
     Ok(())
 }
@@ -120,7 +124,7 @@ fn check_runtime_dir(dir: &Path, uid: u32) -> Result<(), NetError> {
 }
 
 fn own_cgroup() -> Result<String, NetError> {
-    parse_cgroup(&read_proc("/proc/self/cgroup")?).map(str::to_owned)
+    parse_cgroup(&read_proc("/proc/self/cgroup".into())?).map(str::to_owned)
 }
 
 /// `/proc/<pid>/cgroup` の本文から cgroup v2 のパスを取り出す（v1 との混在は拒否する）。
@@ -400,35 +404,22 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
-    fn status(uid: &str, inh: &str, prm: &str, eff: &str, amb: &str) -> String {
-        format!(
-            "Name:\tx\nUid:\t{uid}\nCapInh:\t{inh}\nCapPrm:\t{prm}\nCapEff:\t{eff}\nCapBnd:\t1ff\nCapAmb:\t{amb}\n"
-        )
-    }
-
-    /// SEC-1・#5837: 権限なしか `CAP_NET_BIND_SERVICE` だけを通し、どの集合の余分も uid 0 も読めない本文も断る。
+    /// SEC-1・#5837: uid のどれか 1 つでも 0 なら断り、読めない本文も断る。
     #[test]
-    fn sec1_5837_only_net_bind_service_is_allowed() {
-        let uid = "1000\t1000\t1000\t1000";
-        for (cap, ok) in [
-            ("0", true),
-            ("400", true),
-            ("1400", false),
-            ("200000", false),
+    fn sec1_5837_root_is_refused() {
+        for (status, ok) in [
+            ("Uid:\t1000\t1000\t1000\t1000\n", true),
+            ("Uid:\t1000\t0\t0\t0\n", false),
+            ("Uid:\t0\t1000\t1000\t1000\n", false),
+            ("Gid:\t1000\n", false),
         ] {
-            for at in 0..4 {
-                let c: Vec<&str> = (0..4).map(|i| if i == at { cap } else { "0" }).collect();
-                let got = check_privileges(&status(uid, c[0], c[1], c[2], c[3]));
-                assert_eq!(got.is_ok(), ok, "{cap} at {at}");
-            }
-        }
-        for bad in [
-            status("1000\t0\t0\t0", "0", "0", "0", "0"),
-            status(uid, "0", "zz", "0", "0"),
-            format!("Uid:\t{uid}\n"),
-        ] {
-            let e = check_privileges(&bad).expect_err("refused");
-            assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
+            let got = check_not_root(status).map_err(|e| e.code());
+            let want = if ok {
+                Ok(())
+            } else {
+                Err(NetErrorCode::FailedPrecondition)
+            };
+            assert_eq!(got, want, "{status}");
         }
     }
 

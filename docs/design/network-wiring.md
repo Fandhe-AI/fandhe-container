@@ -605,7 +605,9 @@ D13-1 の補足（選択肢ごとの影響。判断した時点の記述）:
 
 #### plugin に渡す権限（SEC-1・#3074）
 
-supervisor は、起動の仕組みに要る 7 個の capability を ambient で持つ（[privilege-separation.md](privilege-separation.md)）。plugin-net には、そのうち `CAP_NET_ADMIN` と `CAP_SYS_ADMIN` だけを渡す（`NET_PLUGIN_CAPABILITIES`）。
+supervisor が特権ランチャーから受け取るのは 8 個の capability（[privilege-separation.md](privilege-separation.md)）。plugin-net には、そのうち `CAP_NET_ADMIN`・`CAP_SYS_ADMIN`・`CAP_NET_BIND_SERVICE` の 3 個だけを渡す。
+
+`CAP_NET_BIND_SERVICE` は DNS ヘルパーが 53 番を開くためだけのもので（NET-7・#5837）、使い方は D14「53 番の権限」に書く。渡す側（特権ランチャーと supervisor）は後の本で入り、それまでは supervisor が 7 個、plugin-net が前の 2 個を受け取る。前の版の特権ランチャーから起動したときも、渡るのは同じ 2 個になる。
 
 | 操作 | 処理 | `CAP_NET_ADMIN` | `CAP_SYS_ADMIN` | 片方を外したときの応答 |
 | ---- | ---- | --------------- | --------------- | ---------------------- |
@@ -618,10 +620,10 @@ supervisor は、起動の仕組みに要る 7 個の capability を ambient で
 | すべて | 状態ルートの記録・ロック・socket への接続 | 要らない | 要らない | - |
 
 - 記録のファイルに `CAP_DAC_OVERRIDE` は要らない。状態ルートの所有者は supervisor と同じ uid で、plugin も同じ uid で動く。状態ルートまでのディレクトリは、その uid がたどれること（たどれなければ、起動の前に `UNAVAILABLE` で断る）。
-- plugin の実行ファイルは、supervisor の uid で実行できる権限で置く（`docs/setup/linux.md` の `0755`）。起動の前の検証は `CAP_DAC_OVERRIDE` のあるスレッドで通るが、起動は 2 個の権限で行う。root 所有の `0750` などでは起動だけが失敗し、結果の分からない `UNAVAILABLE` として扱う（attach は detach も失敗するので、残り得ると報告する。実際には何も作らない）。
-- start が接続へ進むのは、supervisor がこの 2 つを permitted と effective の両方に持つときだけ（`net_plugin_rpc.rs` の `holds_net_plugin_capabilities`）。足りなければ、権限の不足と分かる固定の文言の `FAILED_PRECONDITION` で断る（定義が構成に合わないときの文言とは分ける。足りない capability の名前は載せない。#6128）。`/proc/self/status` を読み解けないときも、理由を添えて断る（持つとはみなさない）。
+- plugin の実行ファイルは、supervisor の uid で実行できる権限で置く（`docs/setup/linux.md` の `0755`）。起動の前の検証は `CAP_DAC_OVERRIDE` のあるスレッドで通るが、起動は plugin へ渡す権限だけで行う。root 所有の `0750` などでは起動だけが失敗し、結果の分からない `UNAVAILABLE` として扱う（attach は detach も失敗するので、残り得ると報告する。実際には何も作らない）。
+- start が接続へ進むのは、supervisor が `CAP_NET_ADMIN` と `CAP_SYS_ADMIN` を permitted と effective の両方に持つときだけ（`net_plugin_rpc.rs` の `holds_net_plugin_capabilities`）。足りなければ、権限の不足と分かる固定の文言の `FAILED_PRECONDITION` で断る（定義が構成に合わないときの文言とは分ける。足りない capability の名前は載せない。#6128）。`/proc/self/status` を読み解けないときも、理由を添えて断る（持つとはみなさない）。
 - 縮める場所: 往復ごとに作る専用のスレッド（`net_plugin_rpc.rs` の `with_capabilities`）。capability はスレッドごとで、子は起動したスレッドの分を継ぐ。**理由**: supervisor のほかのスレッドと、後から起動する launch の子の権限を変えずに済む。fork と exec の間に処理を足さないので、`crates/plugin` の起動の仕方も、ほかの plugin も変わらない。
-- 縮める順: bounding の余りを落とす → permitted・effective・inheritable を 2 個にする → ambient を空にして 2 個を載せる → 5 つの集合を読み戻し、すべて 2 個ちょうどかを確かめる。bounding も落とすのは、supervisor が uid 0 のときの exec が、permitted を bounding まで満たすため。
+- 縮める順: bounding の余りを落とす → permitted・effective・inheritable を渡す分だけにする → ambient を空にして渡す分を載せる → 5 つの集合を読み戻し、すべて渡す分ちょうどかを確かめる。bounding も落とすのは、supervisor が uid 0 のときの exec が、permitted を bounding まで満たすため。
 - スレッドは plugin の回収まで生かし、client の呼び出しが戻る前に join する。**理由**: plugin は起動したスレッドの終了で止まる設定（`PR_SET_PDEATHSIG`）で動き、後の launch は単一スレッドを要る。
 - socket の置き場の残骸を掃除できなかった知らせ（1 行）は、その場で stderr へ書かず、start の報告の後にほかの行と一緒に出す（REPAIR-4・REPAIR-5・#6108）。**理由**: 詰まった stderr へ期限つきで書くとスレッドが残り、単一スレッドを要る launch が断られる。
 - 縮められないとき: plugin を起動せず `LaunchFailed`（`FAILED_PRECONDITION`）で返す。広い権限のまま続けない。何も起動していないので、attach の失敗の後の detach もしない。
@@ -740,8 +742,16 @@ supervisor は、起動の仕組みに要る 7 個の capability を ambient で
   - 移動する時点: 段 1 の exec の前に入れる。`systemd-run --user --scope --quiet --collect --slice=fandhe-container-net-helpers.slice -- <段 1>` は、自分が scope へ移ってから段 1 を exec する（pid は変わらない）。段 1 と段 2 は初めから scope に居るので、supervisor の scope に残る窓は無い。scope に入れなければ起動を失敗にし、D14 の逆順に戻す。
   - 作り方の理由: `user@UID.service` の木は user manager の持ち物で、`Delegate=` の無い所へほかのプロセスが cgroup を作ると、systemd の cgroup の単一の書き手の決まりに反する。そこで特権ランチャーにも本体にも cgroup を作らせず、systemd に作らせる。slice の名前の `-` は階層になるので（`fandhe.slice/fandhe-container.slice/…`）、照合は道の段数を決め打ちしない。
   - 段 1 の照合（`crates/net/src/dns_helper/detach/os/scope.rs`）: 段 1 は `/proc/self/cgroup` を読み、上の slice の直下の scope に居て、起動元の cgroup（`--launcher-cgroup`）の中にも、ほかの scope の中にも居ないことを確かめてから段 2 を起動する。違えば段 2 を起動せずに失敗する。
-  - 起動の前提（SEC-1）: `systemd-run` へ `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` を渡さない。呼び出し側は権限を縮めたスレッドから呼び、口は uid 0 か `CAP_NET_BIND_SERVICE` 以外の capability があれば、何も起動せずに断る。rootful の supervisor には `XDG_RUNTIME_DIR` が無いので `/run/user/<uid>` を組み、symlink でないこと・所有者が自分であること・モードが 0700 であることを確かめてから渡す。
-  - 53 番の権限（SEC-1・NET-7・#5837。`crates/net/src/dns_helper/privilege.rs`）: ヘルパーが権限を持つのは、53 番を開くまでに限る。
+  - 起動の前提（SEC-1）: `systemd-run` へ `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` を渡さない。渡すのは多くても `CAP_NET_BIND_SERVICE` の 1 個で、口が自分で絞る（下の「53 番の権限」）。uid 0 からは、何も起動せずに断る（exec で権限が戻るため）。rootful の supervisor には `XDG_RUNTIME_DIR` が無いので `/run/user/<uid>` を組み、symlink でないこと・所有者が自分であること・モードが 0700 であることを確かめてから渡す。
+  - 53 番の権限（SEC-1・NET-7・#5837。`crates/net/src/dns_helper/privilege.rs`）: ヘルパーが `CAP_NET_BIND_SERVICE` を持つのは、53 番を開くまでに限る。
+
+    | 段 | inheritable・permitted・effective・ambient | bounding |
+    | -- | ------------------------------------------ | -------- |
+    | 呼び出し側（plugin-net） | 受け取ったまま（口は変えない） | 同左 |
+    | 起動用のスレッド・`systemd-run`・段 1・段 2 の bind まで | `CAP_NET_BIND_SERVICE` だけ。1024 番以上で待つときは空 | 呼び出し側と同じ |
+    | 段 2 の bind の直後から終了まで | 空（`no_new_privs` も立てる） | 呼び出し側と同じ |
+
+    - 絞る場所: 起動のたびに作る専用のスレッド。capability はスレッドごとで、子は起動したスレッドの分を継ぐ。4 つの集合を読み戻し、合わなければ何も起動しない。段 1 も自分の集合を見て、余りがあれば段 2 を起動しない。
     - 捨てる場所: bind の直後で、最初の 1 バイトを読む前、スレッドを作る前。`/proc/self/task/*/status` で全部のスレッドを確かめ、確かめられなければ応答を始めずに終わる。TCP の待ち受け（NET-5。未実装）を足すときも、この前に開く。
     - bounding は縮めない。**理由**: 縮めるには `CAP_SETPCAP` が要り、plugin-net は持たない。permitted が空で `no_new_privs` が立っていれば、exec でも戻らない。
     - 開けないとき: 権限が足りないか、ホストの別の DNS が `0.0.0.0:53` を取っているかを、別の固定の文言の `FAILED_PRECONDITION` で返す。前者は特権ランチャーの入れ直しを案内する。起動の前に権限の有無では断らない。**理由**: `net.ipv4.ip_unprivileged_port_start` を下げたホストでは、権限が無くても開ける。

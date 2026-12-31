@@ -137,6 +137,13 @@ fn main() -> std::process::ExitCode {
     {
         return detached::scope::recover_child(&args);
     }
+    #[cfg(target_os = "linux")]
+    if args
+        .get(1)
+        .is_some_and(|a| a == detached::scope::ARG_SCOPE_CAPS_CHILD)
+    {
+        return detached::scope::caps_child(&args);
+    }
     let exe = std::env::current_exe().expect("current_exe");
     // systemd の user manager が要る場面は `--scope-real` のときだけ実行する（NET-7・#5837）。
     #[cfg(target_os = "linux")]

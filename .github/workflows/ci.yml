@@ -993,6 +993,12 @@ jobs:
         shell: bash
         timeout-minutes: 5
         run: make check-launch-target
+      # ロックの取得箇所と許可リスト（network-wiring.md D10）の照合。cargo を使わないソースの走査
+      - name: ロックの取得箇所の検証（NET-1・REPAIR-5・#6126）
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
+        shell: bash
+        timeout-minutes: 5
+        run: make check-lock-sites
       # venus 試験治具（poc/venus-decoder/jig。GPU-6・TASK-172.4・#888）の fmt-check・clippy・test。
       # 治具はルート workspace 外の独立パッケージで cargo build/test --workspace の対象に入らないが、
       # crates/plugin-macos（gpu::venus）へ path 依存するため、plugin-macos 側の変更で治具が壊れても
@@ -1488,6 +1494,12 @@ jobs:
         if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make check-launch-target-selftest
+
+      # ロックの取得箇所の照合の自己テスト。fixture の一時ツリーだけを使い、awk・find・grep の差を確かめるため 3 OS で回す
+      - name: ロックの取得箇所の照合の自己テスト（#6126・REPAIR-12。ubuntu・macos・windows）
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
+        timeout-minutes: 5
+        run: make check-lock-sites-selftest
 
       # stack の依存方向の判定スクリプトの自己テスト（#4638・REPAIR-12）。スタブの cargo と jq・tsort だけを使う。
       # 既存ジョブのステップ（check-run 件数は不変）

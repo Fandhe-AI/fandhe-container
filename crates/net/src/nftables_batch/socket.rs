@@ -18,9 +18,9 @@
 //!
 //! # 未実装範囲（REPAIR-3）
 //!
-//! - `SO_SNDBUF` / `SO_RCVBUF` の調整。送信できる長さはソケットの既定 `SO_SNDBUF`（sysctl 依存で約 212 KB）
-//!   で決まり、超えると `EMSGSIZE` を `ResourceExhausted`（`NotSent`）で返す。ACK が大量で受信バッファが
-//!   あふれた場合（`ENOBUFS`）も待ち続けず `ResourceExhausted`（`Unknown`）で返す（fail-closed）
+//! - `SO_SNDBUF` の調整。送信できる長さはソケットの既定 `SO_SNDBUF`（sysctl 依存で約 212 KB）で決まり、
+//!   超えると `EMSGSIZE` を `ResourceExhausted`（`NotSent`）で返す。受信バッファは open で広げるが、ACK が
+//!   あふれた場合（`ENOBUFS`）は待ち続けず `ResourceExhausted`（`Unknown`）で返す（fail-closed）
 //! - extended ACK と `NFTA_GEN_ID` による楽観的並行制御
 //! - route ソケットとの共通コア（`NetlinkSocketCore` 等）の切り出し
 

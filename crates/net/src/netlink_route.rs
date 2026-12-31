@@ -300,6 +300,10 @@ mod socket {
 
     const _: () = assert!(RECV_BUFFER_LEN <= MAX_RECV_DATAGRAM_LEN);
 
+    /// netfilter ソケットの受信バッファ。1 接続の公開の上限（64 件）が 1 バッチで返す ACK と echo 256 通は、
+    /// 既定（`rmem_default`。約 212 KB）に入りきらない（NET-3・#5838）。
+    const NETFILTER_RECEIVE_BUFFER: i32 = 1024 * 1024;
+
     /// 1 回の往復で収集する応答ペイロードの合計上限（バイト）。無制限の確保（DoS）を防ぐ暫定値で、
     /// spec に根拠値はない（REPAIR-3。実運用の dump 規模が分かった時点で見直す）。
     pub const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
@@ -532,7 +536,10 @@ mod socket {
         pub(crate) fn open_netfilter_with_recorder(
             recorder: Arc<dyn NetOpRecorder>,
         ) -> Result<Self, NetError> {
-            Self::open_protocol(recorder, sys::open_netfilter_socket, false)
+            let socket = Self::open_protocol(recorder, sys::open_netfilter_socket, false)?;
+            // 広げられなくても既定の大きさで動く。あふれたら `ENOBUFS` を失敗として返す（fail-closed）。
+            let _ = sys::set_receive_buffer(socket.fd.as_fd(), NETFILTER_RECEIVE_BUFFER);
+            Ok(socket)
         }
 
         /// カーネルが採番した自ソケットの port ID（`nl_pid`）。このソケット宛ての応答の

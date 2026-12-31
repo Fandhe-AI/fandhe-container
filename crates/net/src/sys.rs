@@ -138,6 +138,8 @@ mod consts {
     pub const NETLINK_NETFILTER: i32 = 12;
     pub const SOL_NETLINK: i32 = 270;
     pub const NETLINK_CAP_ACK: i32 = 10;
+    pub const SOL_SOCKET: i32 = 1;
+    pub const SO_RCVBUF: i32 = 8;
     pub const NETLINK_EXT_ACK: i32 = 11;
     pub const MSG_PEEK: i32 = 0x02;
     pub const MSG_TRUNC: i32 = 0x20;
@@ -196,6 +198,8 @@ mod consts {
     pub const NETLINK_NETFILTER: i32 = 12;
     pub const SOL_NETLINK: i32 = 270;
     pub const NETLINK_CAP_ACK: i32 = 10;
+    pub const SOL_SOCKET: i32 = 1;
+    pub const SO_RCVBUF: i32 = 8;
     pub const NETLINK_EXT_ACK: i32 = 11;
     pub const MSG_PEEK: i32 = 0x02;
     pub const MSG_TRUNC: i32 = 0x20;
@@ -264,6 +268,8 @@ mod consts {
     pub const NETLINK_NETFILTER: i32 = 0;
     pub const SOL_NETLINK: i32 = 0;
     pub const NETLINK_CAP_ACK: i32 = 0;
+    pub const SOL_SOCKET: i32 = 0;
+    pub const SO_RCVBUF: i32 = 0;
     pub const NETLINK_EXT_ACK: i32 = 0;
     pub const MSG_PEEK: i32 = 0;
     pub const MSG_TRUNC: i32 = 0;
@@ -487,30 +493,39 @@ fn open_socket(protocol: i32) -> Result<OwnedFd, SysError> {
 /// `NETLINK_EXT_ACK` を有効にする（拡張 ACK の `NLMSGERR_ATTR_MSG` / `OFFS` を受け取る。Linux 4.12 以降）。
 /// 失敗（古いカーネルの `ENOPROTOOPT` 等）は呼び出し側が無視して拡張 ACK なしで続ける（NET-11）。
 pub(crate) fn enable_ext_ack(fd: BorrowedFd<'_>) -> Result<(), SysError> {
-    set_netlink_flag(fd, consts::NETLINK_EXT_ACK)
+    set_int_option(fd, consts::SOL_NETLINK, consts::NETLINK_EXT_ACK, 1)
 }
 
 /// `NETLINK_CAP_ACK` を有効にする（エラー応答が元要求の本体を写さずヘッダのみになる。Linux 4.3 以降）。
 pub(crate) fn enable_cap_ack(fd: BorrowedFd<'_>) -> Result<(), SysError> {
-    set_netlink_flag(fd, consts::NETLINK_CAP_ACK)
+    set_int_option(fd, consts::SOL_NETLINK, consts::NETLINK_CAP_ACK, 1)
 }
 
-/// `SOL_NETLINK` の真偽値オプション `optname` を 1 にする。`optname` はこのモジュールの定数だけが
-/// 渡される（任意の optname・optval を渡す経路を公開しない）。
-fn set_netlink_flag(fd: BorrowedFd<'_>, optname: i32) -> Result<(), SysError> {
+/// 受信バッファを `bytes` に広げる。カーネルは `net.core.rmem_max` で切り詰めてから 2 倍にして使い、成功を返す。
+pub(crate) fn set_receive_buffer(fd: BorrowedFd<'_>, bytes: i32) -> Result<(), SysError> {
+    set_int_option(fd, consts::SOL_SOCKET, consts::SO_RCVBUF, bytes)
+}
+
+/// `int` 値のソケットオプションを `value` にする。`level`・`optname` はこのモジュールの定数だけが
+/// 渡される（任意のオプションを渡す経路を公開しない）。
+fn set_int_option(
+    fd: BorrowedFd<'_>,
+    level: i32,
+    optname: i32,
+    value: i32,
+) -> Result<(), SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
     }
-    let on: i32 = 1;
-    // SAFETY: `on` はスタック上の初期化済み `i32` で、`optlen` はその `size_of`（4）と一致する。
+    // SAFETY: `value` はスタック上の初期化済み `i32` で、`optlen` はその `size_of`（4）と一致する。
     // カーネルは呼び出しの間だけ `optval` を読む。`fd` は生存中の `BorrowedFd`。`level` / `optname` は
     // 値渡しの整数で、このモジュールの定義済み定数のみ。
     let rc = unsafe {
         setsockopt(
             fd.as_raw_fd(),
-            consts::SOL_NETLINK,
+            level,
             optname,
-            (&raw const on).cast(),
+            (&raw const value).cast(),
             core::mem::size_of::<i32>() as u32,
         )
     };
@@ -1210,6 +1225,8 @@ mod libc_abi {
         assert!(consts::NETLINK_NETFILTER == libc::NETLINK_NETFILTER);
         assert!(consts::SOL_NETLINK == libc::SOL_NETLINK);
         assert!(consts::NETLINK_CAP_ACK == libc::NETLINK_CAP_ACK);
+        assert!(consts::SOL_SOCKET == libc::SOL_SOCKET);
+        assert!(consts::SO_RCVBUF == libc::SO_RCVBUF);
         assert!(consts::NETLINK_EXT_ACK == libc::NETLINK_EXT_ACK);
         assert!(consts::MSG_PEEK == libc::MSG_PEEK);
         assert!(consts::MSG_TRUNC == libc::MSG_TRUNC);

@@ -172,7 +172,9 @@ detach も回収できないもの（`FAILED_PRECONDITION`。何も消さず、�
 
 | 拒否の文言（`message`） | 意味 |
 | ---- | ---- |
-| `unfinished attach left resources: port rules ...` | そのアドレス宛ての DNAT が残る、またはルールを読めない |
+| `unfinished attach left resources: port rules ...` | そのアドレス宛ての DNAT を、接続が作ったものと証明できない（決まったチェインの外にある・ハンドルを読めない・多すぎる）、ルールを読めない、または消す前に期限が切れた |
+| `unfinished attach left resources: nft table ...` | DNAT かアドレスの隔離が残り、テーブル `fandhe_net_<名前>` の所有トークンかハンドルが `realized` の記録と違う。テーブルが作り直されていて、中のルールを自分のものと言えない |
+| `unfinished attach left resources: address is used by another member ...` | DNAT かアドレスの隔離が残り、ほかのコンテナの `members/*` か `members-intent/*` が同じアドレスを持つ。DNAT はそのコンテナのものかもしれないので消さない |
 | `unfinished attach left resources: netns pin ownership not proven ...` | pin の所有記録に接続のトークンが無い（旧いバイナリの pin）・一致しない（ほかのネットワークの接続の pin を含む）、所有記録を書き終える前に落ちた（`ns=-`）、マウント中の pin の所有記録 `.owned/<endpoint>` が無い・壊れている、置き場が差し替わった |
 | `unfinished attach left resources: host veth ...` | veth の別名が接続のトークンと一致しない（別名を付ける前に落ちたものを含む）、別の bridge につながっている、同じ別名の link が複数ある、照会に失敗した |
 | `unfinished attach left resources: record ...` | 意図記録に置き場の識別子が無い、別のネットワークのトークンを持つ |
@@ -241,14 +243,15 @@ supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detac
 | ---- | ---- |
 | `unfinished attach left resources: netns directory not proven ...` | 今の設定の置き場が、pin を作った置き場（`pin-dir`）と違うか、開けない。設定の違い・置き場の移動・上への重ねマウントなら、元へ戻して再実行する。戻せなければ上の「v3・v4 の請求書」の手動回収 |
 | `unfinished attach left resources: record has no netns directory identity ...` | 置き場の識別子が無い古い請求書（v1）で、netns を挙げている。上の「v3・v4 の請求書」の手動回収の 2〜5。置き場は接続時の設定から確かめる |
-| `unfinished attach left resources: address or port rules are held ...` | 隔離つき（`quarantine=1`）。アドレスや DNAT が残りうる。上の「ハンドルを持たない DNAT ルール」と、`rule=` 行があれば「v2 の請求書」 |
-| `unfinished attach left resources: netns pin ownership not proven ...`・`host veth ...`・`record is from another network ...` | 上の「未完了の操作の記録」の表と同じ |
+| `unfinished attach left resources: address or port rules are held ...` | 隔離つき（`quarantine=1`）で、アドレスを示す意図記録 `members-intent/<id>` が無い。アドレスや DNAT が残りうる。上の「ハンドルを持たない DNAT ルール」と、`rule=` 行があれば「v2 の請求書」 |
+| `unfinished attach left resources: records are from different attaches ...` | 請求書と意図記録が別の接続のもの。どちらのアドレスと資源か決められない。上の「ハンドルを持たない DNAT ルール」 |
+| `unfinished attach left resources: netns pin ownership not proven ...`・`host veth ...`・`record is from another network ...`・`port rules ...`・`nft table ...`・`address is used ...` | 上の「未完了の操作の記録」の表と同じ。隔離つきの請求書では、置き場が動いた・差し替わったときも `netns pin ownership not proven ...` になる。元へ戻して頼み直す |
 | `unfinished attach left resources: netns pin ownership not proven ...` で、pin はマウントされているのに `.owned/<endpoint>` が無い・壊れている | 所有記録が外から消されたか壊された。netns の番号は使い回されるので、pin を作ったプロセス自身が頼んでも断り、頼み直しても解けない。上の「未完了の操作の記録」の手順 B の 2 の「別名や `token=` が無いもの」の条件を全部確かめられたときだけ、pin を手で外して `Detach` を頼み直す |
 | `unfinished attach left resources: host veth cannot be read (FAILED_PRECONDITION)` | link の一覧を読む間に、ホストの link が増減した。`Detach` を頼み直す |
 | `unfinished attach left resources: host veth ownership token is on several links` | 接続のトークンと同じ別名の link が複数ある。`ip -d link show` で別名の一致する link を並べ、接続の veth（種別が `veth`）でないものの別名を外してから `Detach` を頼み直す。どれが接続のものか決められなければ、何も変えない |
 | `recorded nft handles belong to another boot or network namespace` | `realized` の boot ID が今と違えば、ホストの再起動をまたいだ請求書で、置き場の識別子が一致していても断る。上の「v3・v4 の請求書」の手動回収。boot ID が同じなら network namespace が違う。資源は記録した側の namespace で生きているので、そこで再実行する。今の namespace に veth が見えないことを「無い」の根拠にして請求書を消さない |
 | `endpoint with a pending reclaim record is still a member ...` | 確定記録もある。次の節 |
-| `DATA_LOSS` | 同じネットワークに、壊れた請求書か読めない版の請求書が 1 件でもある（ほかの endpoint のものを含む）。`detach_container_recorded`・`detach_member_recorded` も同じ理由で断る。その請求書を上の「attach の取り残し」の表に従って片付けると進める |
+| `DATA_LOSS` | 同じネットワークに、壊れた請求書か読めない版の請求書が 1 件でもある（ほかの endpoint のものを含む）。`detach_container_recorded`・`detach_member_recorded` も同じ理由で断る。その請求書を上の「attach の取り残し」の表に従って片付けると進める。請求書が読めて隔離つき（`quarantine=1`）なら、同じネットワークの意図記録 `members-intent/*` が壊れている。手順 B の「記録が壊れている場合」で片付ける |
 
 - 手動で pin を外すときは、`<pin の置き場>/.owned/<endpoint>` の `token=` が、請求書の `token` に `/ep/<endpoint>/g/<generation>` を続けたものと一致するものだけを外す。置き場は全ネットワークで共通なので、同じ名前の pin がほかの接続のものであることがある
 

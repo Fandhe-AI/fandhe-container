@@ -123,6 +123,7 @@ use crate::nftables_rules::NftRuleHandle;
 
 use super::NftApplyFailure;
 use super::delete::require_table_owned;
+use super::reconcile::UnfinishedAttach;
 use super::unpublish::{delete_published_rules_with, release_published_listener};
 use super::{
     EndpointId, NetworkName, PortPublish, PortRegistry, PublishedPort, UnpublishPortError,
@@ -641,7 +642,7 @@ pub(crate) fn detach_member_recorded_with<E, F, U>(
 ) -> Result<NetworkDeleteReport, RecordedError<E, NetworkDeleteReport>>
 where
     F: FnOnce(&FailedAttachClaim, &NetnsDirRecord) -> Result<NetworkDeleteReport, E>,
-    U: FnOnce(&RealizedRecord, &MemberIntent) -> Result<NetworkDeleteReport, E>,
+    U: FnOnce(&RealizedRecord, UnfinishedAttach<'_>) -> Result<NetworkDeleteReport, E>,
 {
     // 検証拒否・回収失敗・記録の削除失敗・成功のすべてを 1 件の操作として結果と所要時間を記録する（REPAIR-4）。
     record_net_op(
@@ -672,7 +673,7 @@ fn detach_member_recorded_inner<E, F, U>(
 ) -> Result<NetworkDeleteReport, RecordedError<E, NetworkDeleteReport>>
 where
     F: FnOnce(&FailedAttachClaim, &NetnsDirRecord) -> Result<NetworkDeleteReport, E>,
-    U: FnOnce(&RealizedRecord, &MemberIntent) -> Result<NetworkDeleteReport, E>,
+    U: FnOnce(&RealizedRecord, UnfinishedAttach<'_>) -> Result<NetworkDeleteReport, E>,
 {
     require_exclusive_guard(guard)?;
     let realized = require_settled_current(guard, host)?;
@@ -759,6 +760,23 @@ where
     }
 }
 
+/// 意図記録 `intent` と、そのアドレスをほかの記録が使っていないか（NET-3）。`members`・`intents` は全メンバーの分。
+fn unfinished_attach<'a>(
+    intent: &'a MemberIntent,
+    members: &[MemberRecord],
+    intents: &[MemberIntent],
+) -> UnfinishedAttach<'a> {
+    let others = intents.iter().filter(|i| i.id() != intent.id());
+    let mut used = members
+        .iter()
+        .map(|m| m.address().addr())
+        .chain(others.map(|i| i.address().addr()));
+    UnfinishedAttach {
+        intent,
+        sole_address: used.all(|address| address != intent.address().addr()),
+    }
+}
+
 /// 確定記録の無いメンバー `member_id` を、意図記録だけから回収する（NET-1・SEC-1・REPAIR-4）。
 ///
 /// - 前提: 排他ロックと世代は確認済み。`members` は全メンバーの確定記録で、`member_id` を含まない
@@ -775,7 +793,7 @@ fn detach_unfinished<E, U>(
     run: U,
 ) -> Result<NetworkDeleteReport, RecordedError<E, NetworkDeleteReport>>
 where
-    U: FnOnce(&RealizedRecord, &MemberIntent) -> Result<NetworkDeleteReport, E>,
+    U: FnOnce(&RealizedRecord, UnfinishedAttach<'_>) -> Result<NetworkDeleteReport, E>,
 {
     let not_found =
         || RecordedError::Store(NetError::new(NetErrorCode::NotFound, "member not found"));
@@ -798,6 +816,7 @@ where
         .iter()
         .find(|i| i.id() == member_id)
         .ok_or_else(not_found)?;
+    let attach = unfinished_attach(intent, members, &intents);
     let endpoint = intent.endpoint();
     require_no_attach_claim(guard, endpoint).map_err(RecordedError::Store)?;
     if intent.netns_dir() != Some(netns_dir) {
@@ -815,7 +834,7 @@ where
             "unfinished attach shares its endpoint with another member; manual reclaim required",
         )));
     }
-    let report = run(realized, intent).map_err(RecordedError::Op)?;
+    let report = run(realized, attach).map_err(RecordedError::Op)?;
     match ports
         .release(realized.name(), endpoint)
         .and_then(|_| guard.remove_member_intent(member_id))
@@ -830,7 +849,8 @@ where
 
 /// `endpoint` に残った請求書（接続の失敗で残った回収待ちの記録）を回収する本体（OS 非依存。NET-1・SEC-1・REPAIR-4）。
 ///
-/// - 前提: `run` は、残りの全部を請求書の接続のものと証明してから消す（`reconcile::reclaim_claimed_attach`）
+/// - 前提: `run` は、残りの全部を請求書の接続のものと証明してから消す（`reconcile::reclaim_claimed_attach`）。隔離つきの
+///   請求書のときだけ、同じ endpoint の意図記録（ちょうど 1 件あるとき）を受ける
 /// - 戻り値: `run` の報告。請求書は消してある。意図記録が残っていれば触らず、記録だけからの切り離しに任せる
 /// - エラー: 請求書が無ければ、置き場の同期をやり直してから `NotFound`（同期の失敗はその分類の `Store`）。排他ロックでない・
 ///   世代が違う・確定記録がある（稼働中の資源も証明に通る）ときは `run` を呼ばずに断る。`run` か請求書の削除に失敗したら
@@ -844,7 +864,11 @@ pub(crate) fn reclaim_attach_recorded_with<E, F>(
     run: F,
 ) -> Result<NetworkDeleteReport, RecordedError<E, NetworkDeleteReport>>
 where
-    F: FnOnce(&RealizedRecord, &FailedAttachClaim) -> Result<NetworkDeleteReport, E>,
+    F: FnOnce(
+        &RealizedRecord,
+        &FailedAttachClaim,
+        Option<UnfinishedAttach<'_>>,
+    ) -> Result<NetworkDeleteReport, E>,
 {
     // 検証拒否・回収失敗・請求書の削除失敗・成功のすべてを 1 件の操作として結果と所要時間を記録する（REPAIR-4）。
     record_net_op(
@@ -862,7 +886,11 @@ fn reclaim_attach_recorded_inner<E, F>(
     run: F,
 ) -> Result<NetworkDeleteReport, RecordedError<E, NetworkDeleteReport>>
 where
-    F: FnOnce(&RealizedRecord, &FailedAttachClaim) -> Result<NetworkDeleteReport, E>,
+    F: FnOnce(
+        &RealizedRecord,
+        &FailedAttachClaim,
+        Option<UnfinishedAttach<'_>>,
+    ) -> Result<NetworkDeleteReport, E>,
 {
     require_exclusive_guard(guard)?;
     let realized = require_settled_current(guard, host)?;
@@ -881,7 +909,17 @@ where
             "endpoint with a pending reclaim record is still a member; manual reclaim required",
         )));
     }
-    let report = run(&realized, claim).map_err(RecordedError::Op)?;
+    let intents = if claim.includes_quarantine() {
+        guard.member_intents().map_err(RecordedError::Store)?
+    } else {
+        Vec::new()
+    };
+    let mut same = intents.iter().filter(|i| i.endpoint() == endpoint);
+    let attach = match (same.next(), same.next()) {
+        (Some(intent), None) => Some(unfinished_attach(intent, &members, &intents)),
+        _ => None,
+    };
+    let report = run(&realized, claim, attach).map_err(RecordedError::Op)?;
     let removed = guard.remove_reclaim_attach_if(claim).and_then(|removed| {
         // ロックを取らない書き手が途中で替えた。
         removed
@@ -1681,8 +1719,8 @@ mod linux {
             netns_dir,
             ports,
             |claim, dir| reclaim_member(route, nft, claim, dir, timeout).map_err(Box::new),
-            |realized, intent| {
-                reclaim_pending_attach(route, nft, realized, intent, timeout).map_err(Box::new)
+            |realized, attach| {
+                reclaim_pending_attach(route, nft, realized, attach, timeout).map_err(Box::new)
             },
         )
     }
@@ -1704,8 +1742,8 @@ mod linux {
         RecordedError<Box<NetworkDeleteError<ContainerNetns>>, NetworkDeleteReport>,
     > {
         let host = nft.host_generation().map_err(RecordedError::Store)?;
-        reclaim_attach_recorded_with(&host, guard, endpoint, |realized, claim| {
-            reclaim_claimed_attach(route, nft, realized, claim, netns_dir, timeout)
+        reclaim_attach_recorded_with(&host, guard, endpoint, |realized, claim, attach| {
+            reclaim_claimed_attach(route, nft, realized, claim, attach, netns_dir, timeout)
                 .map_err(Box::new)
         })
     }
@@ -4041,10 +4079,10 @@ mod tests {
             Path::new(dir),
             reg,
             |_, _| panic!("no committed member"),
-            |realized, intent| {
+            |realized, attach| {
                 ran.set(true);
                 assert_eq!(realized.token(), BRIDGE_TOKEN);
-                assert_eq!(intent.address(), pfx([10, 0, 0, 2], 24));
+                assert_eq!(attach.intent.address(), pfx([10, 0, 0, 2], 24));
                 run_result.map(|()| NetworkDeleteReport::default())
             },
         );

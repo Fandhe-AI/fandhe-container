@@ -597,8 +597,10 @@ impl Running {
         assert_eq!(caps(&supervisor), own);
         let children = format!("/proc/{supervisor}/task/{supervisor}/children");
         let children = std::fs::read_to_string(children).expect("children");
-        let children: Vec<_> = children.split_whitespace().map(caps).collect();
-        assert_eq!(children, [own, container]);
+        let mut children: Vec<_> = children.split_whitespace().map(caps).collect();
+        // 一覧の並び順には頼らない。子の数と権限の集合は、そのまま照合する。
+        children.sort();
+        assert_eq!(children, [container, own]);
     }
 
     fn stop(&self) {

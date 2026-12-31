@@ -1112,6 +1112,7 @@ enum HelperMode {
 /// - `--listen <ipv4:port>` のみ: 単独の起動（試験専用。D11）。bind 後に stdout へ `READY <ip:port>` を 1 行だけ
 ///   出し、以後 stdout には書かない（親が pipe を閉じても EPIPE で落ちないため）
 /// - `--dns-helper-detach --listen A --nonce N`: 切り離し起動の段 1（Linux のみ。`detach` の doc）
+///   `--launcher-cgroup P` があれば、`P` と別の scope に居ることを確かめてから段 2 を起動する（段 1 でだけ受ける）
 /// - `--dns-helper-stage2 --listen A --nonce N --state-root P --network NAME`: 段 2。識別行を stdout へ送り、stdin の
 ///   ack を 2 秒まで待ち、受けたらストアを開き直して制御 UDS を bind し、メンバー記録から名前を読み込み、
 ///   UDP を bind して `READY`。以後 `Reload` で読み直し、`Stop` で終了する（`control`）。
@@ -1127,6 +1128,7 @@ pub fn run_dns_helper_main(args: impl Iterator<Item = OsString>) -> ExitCode {
     let mut nonce: Option<HelperNonce> = None;
     let mut state_root: Option<std::path::PathBuf> = None;
     let mut network: Option<crate::network::NetworkName> = None;
+    let mut launcher_cgroup: Option<String> = None;
     let mut mode = HelperMode::Plain;
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -1179,6 +1181,16 @@ pub fn run_dns_helper_main(args: impl Iterator<Item = OsString>) -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+        } else if arg == detach::ARG_LAUNCHER_CGROUP && launcher_cgroup.is_none() {
+            let parsed = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .filter(|p| p.starts_with('/'));
+            if parsed.is_none() {
+                fail_line("INVALID_ARGUMENT", "invalid launcher cgroup");
+                return ExitCode::from(2);
+            }
+            launcher_cgroup = parsed;
         } else if mode == HelperMode::Plain && arg == detach::ARG_DETACH {
             mode = HelperMode::Detach;
         } else if mode == HelperMode::Plain && arg == detach::ARG_STAGE2 {
@@ -1210,6 +1222,13 @@ pub fn run_dns_helper_main(args: impl Iterator<Item = OsString>) -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    if launcher_cgroup.is_some() && mode != HelperMode::Detach {
+        fail_line(
+            "INVALID_ARGUMENT",
+            "--launcher-cgroup is accepted only with --dns-helper-detach",
+        );
+        return ExitCode::from(2);
+    }
     #[cfg(target_os = "linux")]
     let mut control: Option<control::HelperControl> = None;
     #[cfg(target_os = "linux")]
@@ -1220,7 +1239,7 @@ pub fn run_dns_helper_main(args: impl Iterator<Item = OsString>) -> ExitCode {
         network.as_ref(),
     ) {
         (HelperMode::Detach, Some(n), Some(root), Some(net)) => {
-            return match detach::run_stage1(listen, n, root, net) {
+            return match detach::run_stage1(listen, n, root, net, launcher_cgroup.as_deref()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     fail_line(e.code().as_str(), e.message());

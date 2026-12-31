@@ -35,6 +35,8 @@ use fandhe_container_net::network_store::{
     MemberId, MemberRecord, NetworkDefinition, NetworkStore,
 };
 
+pub mod scope;
+
 struct Tmp(PathBuf);
 impl Tmp {
     fn new(tag: &str) -> Self {
@@ -168,6 +170,7 @@ pub fn is_helper_arg(a: &std::ffi::OsStr) -> bool {
 
 pub fn run(exe: &Path) {
     lifecycle(exe);
+    scope::refusals(exe);
     stop_on_request(exe);
     ack_timeout(exe);
     recover_intent(exe);

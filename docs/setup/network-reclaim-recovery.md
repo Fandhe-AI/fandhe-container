@@ -234,7 +234,7 @@ root と `CAP_NET_ADMIN` を要する操作で、ホストの他の bridge・vet
 | 成功 | 何も無い。接続し直せる |
 | `INTERNAL` で `failed to finish reclaiming the endpoint: ...; retry the detach` | 消す途中で失敗したか、消したことをディスクに書き切れたか確かめられない。もう一度 `Detach` を頼むと続きから片付く（既に全部消えていれば `NOT_FOUND` が返り、それで済んでいる）。書き切れたと確かめられるまでは、接続とネットワークの削除も `INTERNAL` で断る。繰り返すときは、文言の理由とコードから原因（権限・カーネルのエラー）を除く |
 | `FAILED_PRECONDITION` で `endpoint has a pending reclaim record: <理由> (<コード>)` | 何も消していない。`<理由>` を下の表で引く。コードが `TIMEOUT`・`PERMISSION_DENIED` なら、原因を除いて頼み直せばよい |
-| `FAILED_PRECONDITION` で、文言が `endpoint has a pending reclaim record` で始まらない | 請求書の分は片付き、意図記録が残っていることがある。上の「未完了の操作の記録」の表で引く。文言の途中のコードが `TIMEOUT`・`PERMISSION_DENIED` なら、原因を除いて頼み直せばよい |
+| `FAILED_PRECONDITION` で、文言が `endpoint has a pending reclaim record` で始まらない | 隔離つきでない請求書の分は片付き、意図記録が残っていることがある。上の「未完了の操作の記録」の表で引く。文言の途中のコードが `TIMEOUT`・`PERMISSION_DENIED` なら、原因を除いて頼み直せばよい |
 | `INTERNAL` で `DATA_LOSS: ...` | 何も消していない。下の表の `DATA_LOSS` の行 |
 
 supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detach してから 1 回やり直す。既に残っている請求書のために接続が `FAILED_PRECONDITION` で断られたときも、1 回だけ detach し、片付いたら 1 回やり直す。それでも接続が失敗するなら、`Detach` を明示して頼み、応答を上の表で引く。

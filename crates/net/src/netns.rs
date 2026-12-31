@@ -75,7 +75,10 @@ const THREAD_NS_PATH: &CStr = c"/proc/thread-self/ns/net";
 #[derive(Debug)]
 pub struct ContainerNetns {
     fd: OwnedFd,
-    pin: PathBuf,
+    pin: Box<Path>,
+    /// 作成時に控えた pin と置き場の識別子。`pin` のパスが別の実体を指しても変わらない（NET-1・SEC-1）。
+    /// `pin` とともに `Box` なのは、ハンドルを載せる失敗の型を小さく保つため（`clippy::result_large_err`）。
+    created: Box<CreatedPin>,
     /// この netns に束縛された route ソケット。接続処理の終わりに [`release_route_socket`]
     /// で閉じる（コンテナごとに fd を常駐させない。CORE-9）。
     route: Option<NetlinkRouteSocket>,
@@ -91,6 +94,11 @@ impl ContainerNetns {
     /// pin 先のパス（runtime が join に使う）。
     pub fn pin_path(&self) -> &Path {
         &self.pin
+    }
+
+    /// 作成時に控えた pin と置き場の識別子（取り残しの請求書に載せる。NET-1）。
+    pub(crate) fn created_pin(&self) -> &CreatedPin {
+        &self.created
     }
 
     /// netns の中で動く route ソケット（接続処理の途中だけ存在する）。解放済みなら `None`。
@@ -683,7 +691,16 @@ pub(crate) fn create_pinned(
                 Ok(route) => Ok((
                     ContainerNetns {
                         fd,
-                        pin,
+                        pin: pin.into_boxed_path(),
+                        created: Box::new(CreatedPin {
+                            id: PinIdentity {
+                                dev: fid.0,
+                                ino: fid.1,
+                                serial,
+                            },
+                            dir: dir.id,
+                            boot: read_boot_id().ok(),
+                        }),
                         route: Some(route),
                     },
                     dir.id,
@@ -755,8 +772,22 @@ fn reclaim_abandoned(
 ///
 /// 失敗時は `ns`（fd と pin パス）を [`UnpinFailure`] に入れて返し、呼び出し側が再試行できる。
 /// 再試行しても、アンマウント済みやファイル削除済みの途中状態から続行できる。検証は [`unpin_path`] と同じ。
+///
+/// 加えて、パスの指す置き場が pin を作ったときの実体であることを照合する。置き場が動いた・差し替わった・
+/// 開けないときは、pin が無く見えても `Ok`（外した）とせずに断る（pin は動いた先に残りうる。NET-1・SEC-1）。
 pub(crate) fn unpin(ns: ContainerNetns) -> Result<(), UnpinFailure<ContainerNetns>> {
-    match unpin_path(&ns.pin) {
+    let result = split_pin_path(&ns.pin).and_then(|(parent, name)| {
+        let dir = open_recorded_pin_dir(parent, ns.created.dir).map_err(|e| match e.code() {
+            // `NotFound` のまま返すと、呼び出し側が「もう無い」（片付け済み）と読む。
+            NetErrorCode::NotFound => NetError::new(
+                NetErrorCode::FailedPrecondition,
+                "netns directory used at attach is missing",
+            ),
+            _ => e,
+        })?;
+        unpin_in_dir(&dir, name, None, MountPolicy::Unmount)
+    });
+    match result {
         Ok(()) => Ok(()),
         Err(error) => Err(UnpinFailure { error, netns: ns }),
     }
@@ -767,6 +798,7 @@ pub(crate) fn unpin(ns: ContainerNetns) -> Result<(), UnpinFailure<ContainerNetn
 /// ロールバックで `unpin` が失敗するとマウントとファイルだけが残る。接続失敗の報告
 /// （`AttachRollbackReport::leftover`）の pin パスを同じプロセス内で渡すと、アンマウントとファイル削除をやり直せる
 /// （所有記録は解除に成功するまで残る）。すでに消えている（`ENOENT`）場合は成功扱い（冪等）。
+/// 置き場の識別子を受け取らないので、置き場が動いた後の成功は、pin が外れた証明にならない（請求書で回収する）。
 ///
 /// 任意ファイルの削除・他者の pin の解除を防ぐため（P0）、次のすべてを満たす pin だけを対象にする（fail-closed）。
 /// - 絶対パスで、親ディレクトリが置き場の検証（symlink でない・group / other 書き込み不可・実効 UID 所有）に通る。
@@ -1271,6 +1303,30 @@ fn write_ns_to_stale_record(ns: FileId) {
     }
 }
 
+/// 試験専用: 次の pin を作り終えた直後に 1 回だけ呼ぶ処理（[`run_after_next_pin_for_test`] が置く）。
+#[cfg(feature = "attach-fault-test-support")]
+static AFTER_PIN: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+/// 試験専用: 次に作る pin のマウントと所有記録がそろった直後、接続が次の段へ進む前に `hook` を 1 回呼ぶ
+/// （接続の途中で置き場が動いた状態を作る。NET-1・SEC-1・#6107）。
+///
+/// - 呼び出し元: plugin-net の結合試験 `bin_linux` だけ。照合と解除には手を入れない
+#[cfg(feature = "attach-fault-test-support")]
+pub fn run_after_next_pin_for_test(hook: impl FnOnce() + Send + 'static) {
+    *AFTER_PIN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+}
+
+#[cfg(feature = "attach-fault-test-support")]
+pub(crate) fn run_after_pin_hook() {
+    let hook = AFTER_PIN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 fn forget_pin(file: FileId) {
     PINS.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1659,6 +1715,47 @@ pub(crate) mod tests {
         forget_pin((id.dev, id.ino));
         fs::remove_dir_all(&made).unwrap();
         fs::remove_dir_all(&other).unwrap();
+    }
+
+    /// NET-1・SEC-1・#6107: 置き場が動いた・差し替わった・消えたときは、pin が見えなくても外したと答えずに断る。
+    /// 元へ戻せば外せ、同じ置き場なら既に無い pin も成功する（冪等）。
+    #[test]
+    fn net1_6107_unpin_refuses_a_moved_directory() {
+        let (base, moved) = (scratch_dir("unpin-moved"), scratch_dir("unpin-moved-to"));
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let id = make_ledgered_pin(&base, "web-1");
+        let handle = || ContainerNetns {
+            fd: File::open("/dev/null").unwrap().into(),
+            pin: base.join("web-1").into_boxed_path(),
+            created: Box::new(CreatedPin {
+                id,
+                dir: lookup_pin((id.dev, id.ino)).map_or((0, 0), |r| r.dir),
+                boot: None,
+            }),
+            route: None,
+        };
+        let (first, again) = (handle(), handle());
+
+        fs::rename(&base, &moved).unwrap();
+        let UnpinFailure { error, netns } = unpin(first).unwrap_err();
+        assert_eq!(error.code(), NetErrorCode::FailedPrecondition, "{error:?}");
+        assert_eq!(error.message(), "netns directory used at attach is missing");
+        fs::create_dir(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let UnpinFailure { error, netns } = unpin(netns).unwrap_err();
+        assert_eq!(error.code(), NetErrorCode::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            "netns directory differs from the one used at attach"
+        );
+        assert!(moved.join("web-1").exists() && moved.join(".owned/web-1").exists());
+
+        fs::remove_dir(&base).unwrap();
+        fs::rename(&moved, &base).unwrap();
+        unpin(netns).unwrap();
+        assert!(!base.join("web-1").exists() && !base.join(".owned/web-1").exists());
+        unpin(again).unwrap();
+        cleanup_scratch(&base);
     }
 
     /// [`make_ledgered_pin`] の所有記録に、接続の所有トークンを載せたもの。

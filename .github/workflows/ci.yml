@@ -2376,14 +2376,15 @@ jobs:
             --forbid ' ... ignored' --forbid 'FAILED' --forbid 'PRECONDITION FAILED' --summary
 
       # plugin-net の接続が、shared なマウントの上の状態ルートでも通ること（#5832）と、消した記録の置き場を同期できない間の
-      # 応答（#6068）と、再起動の前の未完了の操作の片付け（#6093）と、操作ごとに要る capability（#3074）の実機前提テスト
+      # 応答（#6068）と、再起動の前の未完了の操作の片付け（#6093）と、置き場が動いた接続の失敗（#6107）と、
+      # 操作ごとに要る capability（#3074）の実機前提テスト
       # （`crates/plugin-net/tests/bin_linux.rs` の `#[ignore]` 試験。NET-1・SEC-1・REPAIR-4）。
       # shared なマウントは試験が自分の mount namespace に作る。
       # `unshare -r -m -n` で包み、上で緩和した sysctl を使い回す。sudo・新しい check-run・permissions は増やさない。
       # 同じネットワーク名を使うので 1 件ずつ別の namespace で回す。同じファイルに root 前提の `#[ignore]` 試験があり
       # `--libtest-ignored` は全件を期待するため、試験名と結果行を直接照合する。`/run` の伝播は実機の記録として出す。
-      # 期限の層: 試験ごとの補助 120 秒 × 9 件 = 1080 秒 + ビルド < ステップ 25 分。試験を足したら見直す（REPAIR-5）。
-      - name: plugin-net の接続と消した記録の同期の実行（実機前提テスト・--ignored。NET-1・#5832・#6068・#6093）
+      # 期限の層: 試験ごとの補助 120 秒 × 10 件 = 1200 秒 + ビルド < ステップ 25 分。試験を足したら見直す（REPAIR-5）。
+      - name: plugin-net の接続と消した記録の同期の実行（実機前提テスト・--ignored。NET-1・#5832・#6068・#6093・#6107）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 25
         run: |
@@ -2406,6 +2407,7 @@ jobs:
             net1_6093_rpc_clears_the_unfinished_operation_of_a_previous_boot \
             net1_6093_rpc_keeps_the_unfinished_operation_unless_absence_is_proven \
             net1_6093_rpc_clearing_a_previous_boot_waits_for_the_sync \
+            net1_6107_failed_attach_in_a_moved_directory_is_not_reported_as_cleaned \
             sec1_3074_operations_need_exactly_the_listed_capabilities; do
             log="${RUNNER_TEMP}/${t}.log"
             scripts/run-with-deadline.sh --name "${t:0:48}" --deadline 120 --log "${log}" -- \

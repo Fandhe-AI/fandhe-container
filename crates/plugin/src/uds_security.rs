@@ -73,13 +73,27 @@ impl OneShotSweep {
     /// ではなく [`PluginErrorCode`] で受け、その固定の表記（英大文字と `_` のみ）だけを埋め込む
     /// （エスケープが要る文字を渡せず、壊れた JSON を組み立てられない。REPAIR-2）。
     pub fn failure_json_line(error_code: Option<PluginErrorCode>, incomplete: bool) -> String {
+        Self::failure_line(error_code, incomplete, 0)
+    }
+
+    /// [`OneShotSweep::failure_json_line`] の本体。`dropped` は、この行より前に届けられなかった行の数で、0 なら
+    /// キー（`dropped_records`）ごと省く。
+    fn failure_line(
+        error_code: Option<PluginErrorCode>,
+        incomplete: bool,
+        dropped: usize,
+    ) -> String {
         let code = match error_code {
             Some(c) => format!("\"{}\"", c.as_str()),
             None => "null".to_string(),
         };
+        let dropped = match dropped {
+            0 => String::new(),
+            n => format!(",\"dropped_records\":{n}"),
+        };
         format!(
-            "{{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\"error_code\":{code},\
-             \"incomplete\":{incomplete}}}"
+            "{{\"event\":\"plugin_sweep_one_shot\",\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
+             \"error_code\":{code},\"incomplete\":{incomplete}{dropped}}}"
         )
     }
 }
@@ -125,8 +139,11 @@ impl RuntimeDir {
     /// 既に存在していなければならない（`NotFound`。基底は作成しない）。
     /// エラーメッセージは固定の英語で、パス・環境変数値を含めない。
     ///
-    /// 残骸の掃除に失敗すると stderr へ 1 行書く。stderr が詰まっていれば短い期限で戻り、書くスレッドは残る。残せない
-    /// 呼び出し元は [`RuntimeDir::ensure_under_with_notice`] を使う。
+    /// 残骸の掃除に失敗すると stderr へ 1 行書く。stderr が詰まっていれば短い期限で戻り、書くスレッドは残る。
+    ///
+    /// - 順番: 保証しない。期限で戻った行は、後から出したほかのログより後に届き得る
+    /// - 捨てた行: 前の行が残っている間の行は捨て、次に書けた行の `dropped_records` に件数を載せる
+    /// - スレッドを残せない・順番が要る呼び出し元は [`RuntimeDir::ensure_under_with_notice`] を使う
     pub fn ensure_under(base: &Path) -> Result<Self, PluginError> {
         imp::ensure_under(base)
     }
@@ -300,7 +317,7 @@ mod imp {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -313,8 +330,24 @@ mod imp {
     /// 掃除の失敗の 1 行を書き終えるのを待つ上限（REPAIR-5）。
     const SWEEP_NOTICE_TIMEOUT: Duration = Duration::from_millis(200);
 
-    /// 掃除の失敗の行を書くスレッドが残っている印（[`write_line_within`]）。
-    static SWEEP_NOTICE_BUSY: AtomicBool = AtomicBool::new(false);
+    /// 掃除の失敗の行の出口の状態（[`write_line_within`]）。
+    struct NoticeState {
+        /// 前の行を書くスレッドが残っている印。
+        busy: AtomicBool,
+        /// 届けられず、まだどの行にも載せていない行の数。
+        dropped: AtomicUsize,
+    }
+
+    impl NoticeState {
+        const fn new() -> Self {
+            Self {
+                busy: AtomicBool::new(false),
+                dropped: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    static SWEEP_NOTICE: NoticeState = NoticeState::new();
 
     const NO_FALLBACK: &str =
         "XDG_RUNTIME_DIR is not set and no fallback runtime directory is available";
@@ -659,41 +692,52 @@ mod imp {
     fn write_notice(failure: SweepFailure) {
         write_line_within(
             io::stderr(),
-            failure.to_json_line(),
+            |dropped| OneShotSweep::failure_line(failure.error_code, failure.incomplete, dropped),
             SWEEP_NOTICE_TIMEOUT,
-            &SWEEP_NOTICE_BUSY,
+            &SWEEP_NOTICE,
         );
     }
 
-    /// `line` に改行を付けて `fd` へ書き、`limit` までに戻る（REPAIR-5）。
+    /// `line` の返す行に改行を付けて `fd` へ書き、`limit` までに戻る（REPAIR-5）。
     ///
     /// - 戻り値: `limit` までに書き終えたら `true`
     /// - 詰まっているとき: 書くスレッドを残して戻る。行は、プロセスが生きている間に読み手が空ければ届く
-    /// - `busy`: 前の行を書いている印。その間の行は、詰まっていなくても書かずに捨てる（スレッドを増やさない）
+    /// - 順番: 保証しない。期限で戻った行は、後から同じ `fd` へ出したほかの行より後に届き得る
+    /// - 捨てる行: 前の行が残っている間は、詰まっていなくても書かずに捨てる（スレッドを増やさない）。書けなかった行と
+    ///   合わせて数え、次の行の `line` へ渡す（REPAIR-4）。次の行が無ければ件数は出ない
     fn write_line_within(
         fd: impl AsFd,
-        mut line: String,
+        line: impl FnOnce(usize) -> String,
         limit: Duration,
-        busy: &'static AtomicBool,
+        state: &'static NoticeState,
     ) -> bool {
+        let lost = |n| state.dropped.fetch_add(n, Ordering::AcqRel);
         // 複製した fd へ書く。`io::stderr()` のロックを持ったまま止まると、ほかの出力まで止める。
         let Ok(fd) = fd.as_fd().try_clone_to_owned() else {
+            lost(1);
             return false;
         };
-        if busy.swap(true, Ordering::AcqRel) {
+        if state.busy.swap(true, Ordering::AcqRel) {
+            lost(1);
             return false;
         }
+        let dropped = state.dropped.swap(0, Ordering::AcqRel);
+        let mut line = line(dropped);
         line.push('\n');
         let (tx, done) = mpsc::channel();
         let writer = std::thread::Builder::new()
             .name("plugin-sweep-notice".to_string())
             .spawn(move || {
                 let written = File::from(fd).write_all(line.as_bytes()).is_ok();
-                busy.store(false, Ordering::Release);
+                if !written {
+                    lost(dropped + 1);
+                }
+                state.busy.store(false, Ordering::Release);
                 let _ = tx.send(written);
             });
         let Ok(writer) = writer else {
-            busy.store(false, Ordering::Release);
+            lost(dropped + 1);
+            state.busy.store(false, Ordering::Release);
             return false;
         };
         match done.recv_timeout(limit) {
@@ -2947,13 +2991,16 @@ mod imp {
         }
 
         /// REPAIR-4・REPAIR-5: 読み手がいれば 1 行を書き終えて `true`。満杯なら期限で戻り、残っている間は次の行を
-        /// 捨てる。止まった行は、読み手が空ければ届く。
+        /// 捨てる。止まった行は、読み手が空ければ届き、捨てた件数は次に書けた行に 1 回だけ載る。
         #[test]
         fn repair5_6108_notice_returns_from_a_full_stderr() {
             use std::io::{BufRead as _, BufReader};
             use std::os::unix::net::UnixStream;
             const LONG: Duration = Duration::from_secs(30);
-            static BUSY: AtomicBool = AtomicBool::new(false);
+            static STATE: NoticeState = NoticeState::new();
+            let write = |out: &UnixStream, name: &str, limit| {
+                write_line_within(out, |dropped| format!("{name}{dropped}"), limit, &STATE)
+            };
             let (mut out, reader) = UnixStream::pair().unwrap();
             reader.set_read_timeout(Some(LONG)).unwrap();
             let mut reader = BufReader::new(reader);
@@ -2962,23 +3009,35 @@ mod imp {
                 reader.read_line(&mut line).unwrap();
                 line
             };
-            assert!(write_line_within(&out, "a".into(), LONG, &BUSY));
-            assert_eq!(next(), "a\n");
+            assert!(write(&out, "a", LONG));
+            assert_eq!(next(), "a0\n");
 
             out.set_nonblocking(true).unwrap();
             while out.write(&[b'\n'; 4096]).is_ok() {}
             while out.write(b"\n").is_ok() {}
             out.set_nonblocking(false).unwrap();
             let short = Duration::from_millis(1);
-            assert!(!write_line_within(&out, "b".into(), short, &BUSY));
+            assert!(!write(&out, "b", short));
             // 満杯のうちは前のスレッドが残っているので、長い期限でも待たずに捨てる。
-            assert!(!write_line_within(&out, "c".into(), LONG, &BUSY));
-            assert!(BUSY.load(Ordering::Acquire));
+            assert!(!write(&out, "c", LONG));
+            assert!(!write(&out, "c", LONG));
+            assert!(STATE.busy.load(Ordering::Acquire));
+            let late = std::iter::repeat_with(&mut next).find(|l| l != "\n");
+            assert_eq!(late.as_deref(), Some("b0\n"));
+            // 行が届いてから、書いたスレッドが印を下ろすまでを待つ。
+            let until = std::time::Instant::now() + LONG;
+            while STATE.busy.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < until, "writer did not finish");
+                std::thread::yield_now();
+            }
+            // 書けなかった行（読み手がいない）は、載せるはずだった件数ごと次へ持ち越す。
+            let (closed, peer) = UnixStream::pair().unwrap();
+            drop(peer);
+            assert!(!write(&closed, "d", LONG));
+            assert!(write(&out, "e", LONG));
+            assert!(write(&out, "f", LONG));
             drop(out);
-            let rest: Vec<String> = std::iter::from_fn(|| Some(next()).filter(|l| !l.is_empty()))
-                .filter(|l| l != "\n")
-                .collect();
-            assert_eq!(rest, ["b\n"]);
+            assert_eq!([next(), next(), next()], ["e3\n", "f0\n", ""]);
         }
 
         /// REPAIR-4・PLUG-7（#1310）: 列挙が途中で失敗した掃除は走査完了と区別でき（`incomplete`）、初期化時は
@@ -2998,7 +3057,7 @@ mod imp {
                     .map(|f| f.to_json_line())
                     .as_deref(),
                 Some(
-                    "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
+                    "{\"event\":\"plugin_sweep_one_shot\",\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
                      \"error_code\":null,\"incomplete\":true}"
                 )
             );
@@ -3008,13 +3067,13 @@ mod imp {
             );
             assert_eq!(
                 OneShotSweep::failure_json_line(Some(PluginErrorCode::PermissionDenied), false),
-                "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
+                "{\"event\":\"plugin_sweep_one_shot\",\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
                  \"error_code\":\"PERMISSION_DENIED\",\"incomplete\":false}"
             );
             assert_eq!(
                 sweep_failure(Err(&e)).map(|f| f.to_json_line()).as_deref(),
                 Some(
-                    "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
+                    "{\"event\":\"plugin_sweep_one_shot\",\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
                      \"error_code\":\"INTERNAL\",\"incomplete\":false}"
                 )
             );

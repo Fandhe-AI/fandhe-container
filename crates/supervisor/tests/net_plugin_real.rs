@@ -711,7 +711,7 @@ fn net1_repair5_3074_real_next_start_reclaims_a_killed_supervisor() {
             body
         })
         .collect();
-    let sweep = r#"{"op":"plugin.sweep_one_shot","success":false,"error_code":"FAILED_PRECONDITION","incomplete":false}"#;
+    let sweep = r#"{"event":"plugin_sweep_one_shot","op":"plugin.sweep_one_shot","success":false,"error_code":"FAILED_PRECONDITION","incomplete":false}"#;
     let at: Vec<usize> = (0..lines.len()).filter(|&i| lines[i] == sweep).collect();
     assert_eq!(at.len(), 1, "{log}");
     let next = r#"{"component":"supervisor","event":"start_metrics","#;

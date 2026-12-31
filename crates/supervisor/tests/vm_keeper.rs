@@ -1380,7 +1380,7 @@ mod unix {
 
     fn scenario_q() -> Res {
         use std::io::Read as _;
-        const SWEEP: &str = "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\"error_code\":\"FAILED_PRECONDITION\",\"incomplete\":false}";
+        const SWEEP: &str = "{\"event\":\"plugin_sweep_one_shot\",\"op\":\"plugin.sweep_one_shot\",\"success\":false,\"error_code\":\"FAILED_PRECONDITION\",\"incomplete\":false}";
         let one_sweep_line = |case: &str, text: &str| {
             // 回転ログは行の頭に出どころ（`stderr `）を付ける。
             let lines = text.lines().map(|l| l.strip_prefix("stderr ").unwrap_or(l));

@@ -4,7 +4,7 @@
 //! 共通ログ型を使えない（#3114 の判断 (f)）ため、core・cli・io と同じ検査器
 //! （`tests/support/json_lines_contract.rs`。本 crate と同じ `MIT OR Apache-2.0`）を取り込んで形式を保つ。
 //!
-//! 対象: `plugin_peer_auth`（拒否 1 行・集約行）・`plugin_child_cleanup`・`grpc_op_stats`（`grpc` feature）。
+//! 対象: `plugin_peer_auth`（拒否 1 行・集約行）・`plugin_child_cleanup`・`plugin_sweep_one_shot`・`grpc_op_stats`（`grpc` feature）。
 //! 最大長の入力: `socket_path` は `sockaddr_un` の上限（Linux 108 バイト）内の最大長と、
 //! `PEER_AUTH_SOCKET_PATH_MAX_BYTES` を超えて切り詰められる長さの両方で見る。
 
@@ -113,6 +113,19 @@ fn err4_3122_child_cleanup_lines() {
         let f = check_body(&line, SHARED_MAX_LOG_LINE_BYTES).unwrap();
         assert_eq!(f.event, "plugin_child_cleanup");
         assert_eq!(f.str_of("reason"), Some(reason));
+    }
+}
+
+/// ERR-4・REPAIR-4・#6137: 掃除の失敗の行。
+#[test]
+fn err4_6137_sweep_failure_lines() {
+    for (code, incomplete) in [(Some(PluginErrorCode::Internal), false), (None, true)] {
+        let line = crate::OneShotSweep::failure_json_line(code, incomplete);
+        let f = check_body(&line, SHARED_MAX_LOG_LINE_BYTES).unwrap();
+        assert_eq!(f.event, "plugin_sweep_one_shot");
+        assert_eq!(f.str_of("op"), Some("plugin.sweep_one_shot"));
+        assert_eq!(f.str_of("error_code"), code.map(|c| c.as_str()));
+        assert_eq!(f.bool_of("incomplete"), Some(incomplete));
     }
 }
 

@@ -251,6 +251,31 @@ fn cgroup_gone(path: &str) -> bool {
     !dir.exists()
 }
 
+/// スレッドごとの (inheritable・permitted・effective・ambient, `no_new_privs`)。
+fn privileges(dir: &str) -> ([u64; 4], bool) {
+    let status = std::fs::read_to_string(format!("{dir}/status")).expect("status");
+    let field = |name: &str| {
+        let line = status.lines().find_map(|l| l.strip_prefix(name));
+        line.expect(name).trim().to_owned()
+    };
+    let caps = ["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"]
+        .map(|name| u64::from_str_radix(&field(name), 16).expect(name));
+    (caps, field("NoNewPrivs:") == "1")
+}
+
+/// 応答を始めたヘルパーの全スレッド（受信と制御の 2 本以上）に権限が無く、`no_new_privs` が 1 であること（SEC-1・#5837）。
+pub(super) fn assert_dropped(pid: u32) {
+    let tasks: Vec<_> = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .expect("task")
+        .map(|t| t.expect("task").path())
+        .collect();
+    assert!(tasks.len() >= 2, "{tasks:?}");
+    for t in &tasks {
+        let got = privileges(t.to_str().expect("task"));
+        assert_eq!(got, ([0; 4], true), "{t:?}");
+    }
+}
+
 /// 起動元の scope が消えた後もヘルパーが [`HELPERS_SLICE`] の下の別の scope で応答し、記録で止めると scope も消える。
 /// その間に、起動の途中で残った別のヘルパーを回収する（[`leftover`]）。
 /// scope へ移さない偽の `systemd-run` では、段 1 が居場所を理由に断り、ヘルパーは残らない。

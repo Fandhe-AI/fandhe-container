@@ -6,9 +6,11 @@
 //! # 安全性
 //! - 停止は pidfd 経由だけで、pid 番号へシグナルを送らない。pidfd を取った後で開始時刻と boot id を照合する
 //! - 起動は絶対パス・`env_clear`・シェルを通さない。段 2 は `/proc/self/exe` で、`PATH` を探索しない
-//! - ヘルパーの出力（識別行 128 バイト・準備完了行 64 バイト）と `/proc` の読み込み（4 KiB）は上限を検証する
+//! - ヘルパーの出力（識別行 128 バイト・準備完了行 64 バイト）と `/proc` の読み込み（4 KiB。`scope` は 64 KiB）は上限を検証する
 //! - 待ちはすべて期限つき（REPAIR-5）。後始末に失敗したら記録を残して報告し、黙って捨てない
 //! - エラー文言に pid・ネットワーク名・アドレスを含めない
+
+mod scope;
 
 use std::net::SocketAddrV4;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -265,12 +267,35 @@ pub fn spawn_detached_dns_helper(
     recorder: &dyn NetOpRecorder,
 ) -> Result<DetachedDnsHelper, NetError> {
     record_net_op(recorder, NetOpKind::DnsHelperStart, || {
-        spawn_inner(guard, program, listen, ready_timeout)
+        spawn_inner(guard, None, program, listen, ready_timeout)
+    })
+}
+
+/// [`spawn_detached_dns_helper`] を、`systemd-run --user --scope` で起動元と別の scope の中で行う（NET-7・SEC-1・D14）。
+///
+/// 呼び出し元の前提: 権限を無しか `CAP_NET_BIND_SERVICE` だけに縮めた専用のスレッドから呼ぶ（縮めていない・uid 0 なら
+/// 何も起動せず `FailedPrecondition`。`systemd-run` へ `CAP_NET_ADMIN` などを渡さないため）。`systemd_run` は
+/// 所有者とモードを検証済みの絶対パスを渡す。待ちの和は、段 1（scope の取得を含む）2 秒と
+/// 識別行 2 秒に、ack の前の失敗なら後始末の 4 秒、後の失敗なら `ready_timeout` と後始末の 2 秒を足したもの。RPC の 10 秒の
+/// 中で使うなら `ready_timeout` は 2 秒以下にする。
+/// scope に入れない失敗でも意図記録が残りうる（[`recover_dns_helper_intent`] で片付ける）。
+pub fn spawn_detached_dns_helper_in_scope(
+    guard: &NetworkLockGuard<'_>,
+    systemd_run: &Path,
+    program: &Path,
+    listen: DnsListenAddr,
+    ready_timeout: Duration,
+    recorder: &dyn NetOpRecorder,
+) -> Result<DetachedDnsHelper, NetError> {
+    record_net_op(recorder, NetOpKind::DnsHelperStart, || {
+        let scope = scope::ScopeLaunch::prepare(systemd_run)?;
+        spawn_inner(guard, Some(&scope), program, listen, ready_timeout)
     })
 }
 
 fn spawn_inner(
     guard: &NetworkLockGuard<'_>,
+    scope: Option<&scope::ScopeLaunch<'_>>,
     program: &Path,
     listen: DnsListenAddr,
     ready_timeout: Duration,
@@ -301,7 +326,7 @@ fn spawn_inner(
         listen,
     ))?;
 
-    let mut cmd = Command::new(program);
+    let mut cmd = scope.map_or_else(|| Command::new(program), |s| s.command(program));
     cmd.arg(ARG_DETACH)
         .arg("--listen")
         .arg(listen.to_string())
@@ -315,10 +340,17 @@ fn spawn_inner(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(s) = scope {
+        s.finish(&mut cmd);
+    }
+    let via = |e| match scope {
+        Some(_) => with_note(e, "it was started through systemd-run"),
+        None => e,
+    };
     let mut stage1 = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return Err(fail_spawn(guard, map_io("spawn dns helper", &e)));
+            return Err(fail_spawn(guard, via(map_io("spawn dns helper", &e))));
         }
     };
     let stdin = stage1.stdin.take();
@@ -330,7 +362,7 @@ fn spawn_inner(
         ));
     };
     if let Err(e) = wait_stage1(stage1) {
-        return Err(fail_child_may_exist(stdin, e));
+        return Err(fail_child_may_exist(stdin, via(e)));
     }
 
     // 識別行と準備完了行を同じ pipe から、poll と絶対期限つきで順に読む（読み手のスレッドを作らない。REPAIR-5）。
@@ -816,8 +848,8 @@ pub enum IntentRecovery {
 
 /// 意図記録が残っているときの回収（D14 (iv)。次の特権操作の先頭で、ネットワークの排他ロックを持って呼ぶ）。
 ///
-/// `dns-helper` の記録があれば記録が正なので意図記録だけを消す。無ければ、`candidates`（`net-helpers` の cgroup に
-/// 居るプロセスの pid。列挙は呼び出し側。配線は #3074）のうち、`/proc/<pid>/cmdline` に意図記録の nonce を持つものを、
+/// `dns-helper` の記録があれば記録が正なので意図記録だけを消す。無ければ、`candidates`（[`super::HELPERS_SLICE`] の下の
+/// 各 scope に居るプロセスの pid。列挙は呼び出し側。配線は #5837）のうち、`/proc/<pid>/cmdline` に意図記録の nonce を持つものを、
 /// pidfd 取得後に開始時刻を再確認して pidfd 経由で停止し、意図記録を消す。停止を確認できなければ意図記録を
 /// 残して `Timeout`。候補は [`MAX_RECOVERY_CANDIDATES`] 件まで調べ、残りがあれば意図記録を残して
 /// `ResourceExhausted`。消滅を確認できない失敗（権限・fd 枯渇等）も意図記録を残して失敗にする。排他ロックでなければ
@@ -1046,13 +1078,17 @@ fn cmdline_nonce(pid: u32, nonce: &HelperNonce) -> Result<CmdlineNonce, NetError
 
 /// 段 1（`--dns-helper-detach`）の本体: 新しいセッションを作り、段 2 を起動して待たずに戻る。
 /// `setsid` に失敗したら（切り離せない）起動を続けず失敗にする（fail-closed）。段 2 は stdin・stdout を継承し、
-/// stderr を捨てる。
+/// stderr を捨てる。`launcher_cgroup` があれば、先に自分が [`super::HELPERS_SLICE`] の下の別の scope に居ることを確かめる。
 pub(crate) fn run_stage1(
     listen: DnsListenAddr,
     nonce: &HelperNonce,
     state_root: &Path,
     network: &NetworkName,
+    launcher_cgroup: Option<&str>,
 ) -> Result<(), NetError> {
+    if let Some(launcher) = launcher_cgroup {
+        scope::verify_own_placement(launcher)?;
+    }
     process::setsid().map_err(|_| err(NetErrorCode::Internal, "setsid failed"))?;
     let child = Command::new("/proc/self/exe")
         .arg(ARG_STAGE2)

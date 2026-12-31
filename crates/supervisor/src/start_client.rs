@@ -2062,8 +2062,10 @@ mod tests {
             SystemdRunRejection::Unreadable,
             SystemdRunRejection::NotRegularFile,
             SystemdRunRejection::NoExecuteBit,
+            SystemdRunRejection::UntrustedOwner { ancestor: false },
             SystemdRunRejection::UntrustedOwner { ancestor: true },
             SystemdRunRejection::GroupOrOtherWritable { ancestor: false },
+            SystemdRunRejection::GroupOrOtherWritable { ancestor: true },
         ] {
             let e = systemd_run_error(r);
             assert_eq!(e.code(), ErrorCode::FailedPrecondition);

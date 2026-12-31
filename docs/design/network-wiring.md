@@ -219,14 +219,15 @@
 
 | ロック | 本番の取得箇所 | 入る時点で保持 | 保持中に取る |
 | ------ | -------------- | -------------- | ------------ |
-| net 全体（排他） | `network create`、`network rm`（`commands/network.rs`）、plugin-net の各操作（`RecordedNetwork::with_locked`。supervisor が RPC で頼む） | CLI はなし。plugin-net 自身もなしだが、頼む supervisor は start の手順 5 と失敗の巻き戻しで BundleLock を持つ（下の「既知の逆順」） | rm は状態ストアの `@lock`（`network_refs` の走査）。ID ロックは取らない（`net6_cli1_3575_rm_does_not_wait_on_id_lock`）。plugin-net は net のネットワーク単位 |
+| net 全体（排他） | `network create`、`network rm`（`commands/network.rs`）、plugin-net の各操作（`RecordedNetwork::with_prepared`。supervisor が RPC で頼む） | CLI はなし。plugin-net 自身もなしだが、頼む supervisor は start の手順 5 と失敗の巻き戻しで BundleLock を持つ（下の「既知の逆順」） | rm は状態ストアの `@lock`（`network_refs` の走査）。ID ロックは取らない（`net6_cli1_3575_rm_does_not_wait_on_id_lock`）。plugin-net は net のネットワーク単位 |
 | net 全体（共有） | CLI create の `create_network::with_named_definition_held`、CLI create の早い段の `require_named_definition`、start の手順 2c（`start_entry::read_named_definition`）、start の手順 5（`attach_network` の中の `start_entry::bridge_network`。`read_named_definition` を呼ぶ。rootful）、`network ls` | 手順 5 は BundleLock（下の「既知の逆順」）。ほかはなし（2c は BundleLock・ID ロック・`@lock` のどれも持たない。`net6_net9_cli1_3575_step_2c_waits_on_net_lock_without_id_lock`） | with_named_definition_held のみ、FCOPT1 の ID ロック・BundleLock（待たない `lock_for_create`）→ 状態ストアの `@lock` |
 | net のネットワーク単位 | net 内部（`recorded/*`・`reconcile.rs`・`dns_helper/*`）だけ。CLI・supervisor に取得箇所は無い | net 全体 | 状態ストア・ID ロックには届かない（net は core・supervisor に依存しない） |
 | FCOPT1 の ID ロック | CLI create の `prepare_options_file`、CLI delete の後始末、supervisor の `pasta_attach` の置き場所の準備、plugin-cri の `remove_stale_bounded` | create のみ net 全体（共有）。ほかはなし | 状態ストアの `@lock`（`id_is_still_deleted`）。net のロックは取らない |
 | 状態ストアの `@lock` | `FileStateStore` の各操作 | 呼び出し側による（葉） | なし |
+| BundleLock だけ（待たない） | start と中断した start の回復（`StartReservation::lock_owner`）、delete（`delete_inner`）、孤児の rootfs の回収（`reap_published_orphan`）。取れなければ `FAILED_PRECONDITION` で断るか、回収を見送る | 孤児の回収は create の中なので、名前のネットワークなら net 全体（共有）。ほかはなし | 状態ストアの `@lock`。start は手順 5 で net 全体（下の「既知の逆順」） |
 | 既知の逆順（#6120）: net 全体と BundleLock | CLI create（`with_named_definition_held` → core の `lock_for_create`）は net 全体（共有）→ BundleLock。start の手順 5（`attach_network`）は BundleLock → net 全体（`bridge_network` は共有、plugin-net は排他） | 左の順のとおり | 下の条件を守る限り、待ち合って止まらない |
 
-取得箇所は `grep -rn 'lock_global_shared\|lock_global_exclusive\|lock_network\|check_pasta_definition\|read_named_definition\|read_definition\|acquire_lock\|BundleLock::acquire' crates` で列挙する（`crates/net` 内部と試験領域を除く）。取得箇所を増やす PR は、この表と上記の試験を更新する。依存の向きにより、葉のロックの保持中に net のロックを取れる経路は構造的に無い（net は core・supervisor に依存しない）。逆順が見つかった場合は、本表に「既知の逆順（追跡 issue）」として足し、修正は別の PR で行う。取得箇所と `acquire_waiting` の呼び出し元は、CI の `make check-lock-sites`（`scripts/check-lock-sites.sh` の許可リスト。#6126）が照合し、増減すると落ちる。
+取得箇所は `grep -rn 'lock_global_shared\|lock_global_exclusive\|lock_network\|check_pasta_definition\|read_named_definition\|read_definition\|acquire_lock\|BundleLock::acquire\|acquire_waiting\|NetworkStore::open' crates` で列挙する（`crates/net` 内部と試験領域を除く）。取得箇所を増やす PR は、この表と上記の試験を更新する。依存の向きにより、葉のロックの保持中に net のロックを取れる経路は構造的に無い（net は core・supervisor に依存しない）。逆順が見つかった場合は、本表に「既知の逆順（追跡 issue）」として足し、修正は別の PR で行う。取得箇所と `acquire_waiting` の呼び出し元は、CI の `make check-lock-sites`（`scripts/check-lock-sites.sh` の許可リスト。#6126）が照合し、増減すると落ちる。
 
 **BundleLock の条件（#6120・NET-1・REPAIR-5）**: net 全体のロックを握ったまま BundleLock を待たない。上の「既知の逆順」が待ち合って止まらないのは、次の 3 つがそろっているからである（コードを読んで確かめた。並べて走らせる試験は無い）。
 

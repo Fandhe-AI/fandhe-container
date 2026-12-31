@@ -4,8 +4,9 @@
 #
 # - 見る範囲: crates/*/src の *.rs。crates/net の内部と試験領域を除く
 # - 突き合わせの単位: 「パス 囲む関数 識別子」の件数（関数の外は `-`）。関数の定義そのものは数えない
-# - 落ちる条件: リストに無い箇所がある / リストの箇所が無い / ファイルを読めない・分類できない
-# - 見逃すもの: 別名（`BundleLock as X`）と、識別子の包みをさらに包んだ関数の呼び出し元
+# - 落ちる条件: リストに無い箇所がある / リストの箇所が無い / ファイルを読めない・分類できない / symlink がある
+# - 見逃すもの: 別名（`BundleLock as X`）、識別子の包みをさらに包んだ関数の呼び出し元、開いたストアを受け取って呼ぶ
+#   `create`・`list` など（中で net 全体のロックを取る。名前では見分けられないので、ストアを開く所を数える）
 #
 # 使い方: check-lock-sites.sh [--root <dir>] | --list（許可リストを出す）
 # 終了コード: 0 合格 / 1 違反または fail-closed / 2 usage。bash 3.2・BSD / Git Bash でも動く書き方にする。
@@ -25,12 +26,19 @@ crates/cli/src/commands/create_network.rs require_named_definition_at check_past
 crates/cli/src/commands/create_network.rs with_named_definition_held check_pasta_definition_locked
 crates/cli/src/commands/create_network.rs with_named_definition_held lock_global_shared
 crates/cli/src/commands/network.rs remove_definition lock_global_exclusive
-crates/plugin-net/src/recorded.rs with_locked lock_global_exclusive
-crates/plugin-net/src/recorded.rs with_locked lock_network
+crates/plugin-net/src/recorded.rs with_prepared lock_global_exclusive
+crates/plugin-net/src/recorded.rs with_prepared lock_network
 crates/supervisor/src/container_options/network_definition.rs check_pasta_definition read_definition
 crates/supervisor/src/start_entry.rs bridge_network read_named_definition
 crates/supervisor/src/start_entry.rs options_with_verified_pasta read_named_definition
 crates/supervisor/src/start_entry.rs read_named_definition read_definition
+# net のストアを開く所。開いた先の `create`・`create_bridge`・`list`・`get`・`remove` は、中で net 全体のロックを取る
+crates/cli/src/commands/create_network.rs with_named_definition_held NetworkStore::open_existing
+crates/cli/src/commands/create_network.rs with_named_definition_held NetworkStore::open_existing_with_recorder
+crates/cli/src/commands/network.rs open_net_store NetworkStore::open_with_recorder
+crates/plugin-net/src/recorded.rs with_prepared NetworkStore::open_existing_with_recorder
+crates/supervisor/src/container_options/network_definition.rs read_definition NetworkStore::open_existing
+crates/supervisor/src/container_options/network_definition.rs read_definition NetworkStore::open_existing_with_recorder
 # FCOPT1 の ID ロック
 crates/cli/src/commands/stop_delete.rs remove_etc_files_locked acquire_lock
 crates/cli/src/commands/stop_delete.rs remove_pasta_leftovers_locked acquire_lock
@@ -66,9 +74,9 @@ EOT
 }
 
 # BundleLock の `Self::acquire*` は定義元の launch.rs にだけある。
-idents='(BundleLock|Self)::acquire[a-z_]*|lock_global_shared|lock_global_exclusive|lock_network'
+idents='(BundleLock|Self)::acquire[a-z_]*|lock_global_shared|lock_global_exclusive|lock_network(_shared)?'
 idents="${idents}|check_pasta_definition(_locked)?|read_named_definition|read_definition|acquire_lock"
-idents="${idents}|acquire_waiting|lock_bundle_for_write|lock_for_relaunch|lock_bundle|lock_for_create"
+idents="${idents}|acquire_waiting|lock_bundle_for_write|lock_for_relaunch|lock_bundle|lock_for_create|NetworkStore::open[a-z_]*"
 
 usage() {
   echo "usage: check-lock-sites.sh [--root <dir>] | --list" >&2
@@ -134,6 +142,9 @@ is_test_file() {
   awk '{ sub(/\r$/, "") } p && $0 == "mod tests;" { f = 1 } { p = ($0 == "#[cfg(test)]") } END { exit !f }' "${parent}.rs"
 }
 
+# find は symlink の先を見ないので、あれば走査漏れになる。
+links="$(find crates -path crates/net -prune -o -type l -print)" || fail "failed to enumerate crates"
+[ -z "${links}" ] || fail "${links%%$'\n'*}: symlink is not scanned"
 find crates -path crates/net -prune -o -type f -name '*.rs' -path 'crates/*/src/*' -print >"${work}/all" ||
   fail "failed to enumerate crates"
 [ -s "${work}/all" ] || fail "no Rust source found under ${root}/crates"

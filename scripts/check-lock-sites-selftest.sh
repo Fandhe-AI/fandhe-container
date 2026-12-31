@@ -51,6 +51,10 @@ replace() {
 run_case "allowlisted sites pass" 0 "check-lock-sites: OK" ":"
 run_case "added site fails with its line" 1 "NG: ${NEW}:2: lock_global_shared in f (found 1, allowlisted 0)" \
   "printf 'fn f() {\n    s.lock_global_shared();\n}\n' >${NEW}"
+run_case "added shared per-network lock fails" 1 "NG: ${NEW}:2: lock_network_shared in f (found 1, allowlisted 0)" \
+  "printf 'fn f() {\n    g.lock_network_shared(&n);\n}\n' >${NEW}"
+run_case "added place that opens the net store fails" 1 "NG: ${NEW}:2: NetworkStore::open_existing in f (found 1" \
+  "printf 'fn f() {\n    NetworkStore::open_existing(r)?.list();\n}\n' >${NEW}"
 run_case "second site in an allowlisted function fails" 1 \
   "crates/cli/src/commands/network.rs:3: lock_global_exclusive in remove_definition (found 2, allowlisted 1)" \
   "replace crates/cli/src/commands/network.rs '2{p;}'"
@@ -82,6 +86,17 @@ run_case "crates/net is out of scope" 0 "check-lock-sites: OK" \
 run_case "unterminated comment fails" 1 "NG: ${NEW}: could not be classified" "echo '/* lock_network' >${NEW}"
 run_case "missing crates fails" 1 "NG: crates directory not found" "rm -r crates"
 run_case "no source fails" 1 "NG: no Rust source found" "rm -r crates; mkdir crates"
+
+# symlink を作れない環境（Git Bash で複製になる等）では note を出して先へ進む。
+mkdir "${work}/probe"
+if ln -s probe "${work}/link" 2>/dev/null && [ -L "${work}/link" ]; then
+  run_case "symlinked source fails" 1 "NG: ${NEW}: symlink is not scanned" \
+    "echo 'fn f() { lock_network(); }' >outside.rs; ln -s ../../../outside.rs ${NEW}"
+  run_case "symlinked directory fails" 1 "NG: crates/cli/src/new: symlink is not scanned" \
+    "mkdir outside; echo 'fn f() { lock_network(); }' >outside/a.rs; ln -s ../../../outside crates/cli/src/new"
+else
+  echo "note: symlink cases not applicable on this host"
+fi
 
 rc=0
 "${checker}" --bogus >/dev/null 2>&1 || rc=$?

@@ -83,44 +83,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-fail=0
-ng() {
-  echo "NG: $*" >&2
-  fail=1
-}
-
-root="$(cd "${root}" 2>/dev/null && pwd)" || {
-  echo "NG: root directory is not readable" >&2
-  exit 1
-}
-if [ ! -d "${root}/crates" ] || [ ! -r "${root}/crates" ]; then
-  echo "NG: crates directory not found or not readable" >&2
-  exit 1
-fi
-
-work="$(mktemp -d)"
-trap 'rm -rf "${work}"' EXIT
-list="${work}/files"
-
-# 走査対象の *.rs を NUL 区切りで集める。benches・poc は無ければ 0 件扱い。
-dirs="${root}/crates"
-[ -d "${root}/benches" ] && dirs="${dirs}
-${root}/benches"
-[ -d "${root}/poc" ] && dirs="${dirs}
-${root}/poc"
-: >"${list}"
-while IFS= read -r d; do
-  find "${d}" \( -type d \( -name target -o -name .git \) -prune \) -o -name '*.rs' -print0 >>"${list}" || {
-    ng "failed to scan ${d#"${root}"/}"
-  }
-  # symlink のディレクトリは find が辿らず走査できないため、あれば失敗にする（*.rs の symlink は -f で実体を読む）。
-  while IFS= read -r -d '' l; do
-    if [ -d "${l}" ]; then ng "${l#"${root}"/}: symlinked directory is not scanned"; fi
-  done < <(find "${d}" \( -type d \( -name target -o -name .git \) -prune \) -o -type l -print0)
-done <<EOF
-${dirs}
-EOF
-
 # 1 ファイルを走査し「行番号 種別」を出す。種別: D=試験領域外の定義 / P=試験領域外の一致 / T=試験領域内の一致。
 # shellcheck disable=SC2016  # awk プログラムは単引用符で渡す（シェル展開しない）
 scan_awk='
@@ -275,9 +237,48 @@ END {
 }
 '
 
+# 一時ファイルも走査も要らないので、判定の準備より前で抜ける（exec の後は trap が動かない）。
 if [ -n "${production}" ]; then
   exec awk -v print_production=1 "${scan_awk}" "${production}"
 fi
+
+fail=0
+ng() {
+  echo "NG: $*" >&2
+  fail=1
+}
+
+root="$(cd "${root}" 2>/dev/null && pwd)" || {
+  echo "NG: root directory is not readable" >&2
+  exit 1
+}
+if [ ! -d "${root}/crates" ] || [ ! -r "${root}/crates" ]; then
+  echo "NG: crates directory not found or not readable" >&2
+  exit 1
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+list="${work}/files"
+
+# 走査対象の *.rs を NUL 区切りで集める。benches・poc は無ければ 0 件扱い。
+dirs="${root}/crates"
+[ -d "${root}/benches" ] && dirs="${dirs}
+${root}/benches"
+[ -d "${root}/poc" ] && dirs="${dirs}
+${root}/poc"
+: >"${list}"
+while IFS= read -r d; do
+  find "${d}" \( -type d \( -name target -o -name .git \) -prune \) -o -name '*.rs' -print0 >>"${list}" || {
+    ng "failed to scan ${d#"${root}"/}"
+  }
+  # symlink のディレクトリは find が辿らず走査できないため、あれば失敗にする（*.rs の symlink は -f で実体を読む）。
+  while IFS= read -r -d '' l; do
+    if [ -d "${l}" ]; then ng "${l#"${root}"/}: symlinked directory is not scanned"; fi
+  done < <(find "${d}" \( -type d \( -name target -o -name .git \) -prune \) -o -type l -print0)
+done <<EOF
+${dirs}
+EOF
 
 scanned=0
 def_count=0

@@ -1763,18 +1763,19 @@ mod tests {
     }
 
     /// NET-1・REPAIR-5(#6126): ほかの保持者が居る間の `lock_for_create` は、待たずに断る（D10）。
-    /// 待つ取り方（`acquire_waiting`）は毎回 50 ms 以上かかる。混んだ環境で遅れても揺れないよう、1 回でも短ければ合格にする。
+    /// 待つ取り方（`acquire_waiting`）は、保持者が居続ける限り必ず 1 秒（`BUNDLE_LOCK_WAIT`）以上かかる。
+    /// 混んだ環境で遅れても揺れないよう、3 回のうち 1 回でもそれより短ければ合格にする。
     #[cfg(target_os = "linux")]
     #[test]
     fn net1_repair5_6126_lock_for_create_does_not_wait() {
         let b = Bundle::new("net1-lock-nowait");
         let _held = BundleLock::acquire(&b.dir).expect("hold the bundle lock");
-        let refused_at_once = (0..10).any(|_| {
+        let refused_at_once = (0..3).any(|_| {
             let started = std::time::Instant::now();
             let err = lock_for_create(&b.dir).expect_err("locked");
             let took = started.elapsed();
             assert_eq!(err.code(), ErrorCode::FailedPrecondition);
-            took < std::time::Duration::from_millis(50)
+            took < std::time::Duration::from_secs(1)
         });
         assert!(refused_at_once, "lock_for_create waited for the holder");
     }

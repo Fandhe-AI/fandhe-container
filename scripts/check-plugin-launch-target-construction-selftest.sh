@@ -330,6 +330,20 @@ else
 fi
 run_case bad_arg 2 "usage:" m_none --bogus
 
+# --print-production は一時ディレクトリを作らず、全体の走査もしない（mktemp と find を、呼ばれたら印を残して落ちる物に替える）。
+mkdir "${work}/stub"
+printf '#!/bin/sh\n: >"%s/stub-called"\nexit 1\n' "${work}" >"${work}/stub/mktemp"
+cp "${work}/stub/mktemp" "${work}/stub/find"
+chmod +x "${work}/stub/mktemp" "${work}/stub/find"
+echo 'fn f() {}' >"${work}/one.rs"
+if out="$(PATH="${work}/stub:${PATH}" "${checker}" --print-production "${work}/one.rs")" &&
+  [ "${out}" = "1:fn f() {}" ] && [ ! -e "${work}/stub-called" ]; then
+  echo "ok: print_production_leaves_no_temp_dir"
+else
+  echo "FAIL: print_production_leaves_no_temp_dir (output: ${out})" >&2
+  failures=$((failures + 1))
+fi
+
 # 読めないファイル。chmod 000 でも読めてしまう環境では実行できない。
 probe="${work}/probe"
 echo x >"${probe}"

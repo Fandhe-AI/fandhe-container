@@ -106,6 +106,7 @@
 //!   署名検証は未実装のため指定時は拒否する。fd 経由の fstat・ハッシュ計算で判定し検証済み fd を返す。
 //!   macOS は拡張 ACL を含めて実装済み、Windows は常に拒否。拒否の構造化エラーと `PluginTrust` 監査レコード化は
 //!   TASK-122.5。レジストリ・本番 sink `FileAuditSink` への配線は未実装
+//! - `systemd_run`: `systemd-run` の固定候補からの解決と、所有者・モード・祖先の検証（PLUG-11・CORE-3。Linux 限定）
 //!
 //! # プラットフォーム対応（TASK-27.5・CORE-1）
 //!
@@ -174,6 +175,8 @@ pub mod state_store;
 #[cfg(target_os = "linux")]
 mod sys;
 pub mod sysctl;
+#[cfg(target_os = "linux")]
+pub mod systemd_run;
 // macOS 向けの `sys` は別ファイル（Linux の宣言を macOS へ漏らさない。OCI-5）。
 #[cfg(target_os = "macos")]
 #[path = "sys/macos.rs"]

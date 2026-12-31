@@ -8,6 +8,8 @@
 //! - 計測（REPAIR-4）: 復号できた全要求（ping と断った要求を含む）を、渡された [`OpRecorder`] に `net.rpc.<操作名>` で数える。
 //!   失敗は `net.rpc.<操作名>.<エラーのコード>` にも同じ所要時間で数える。名前は固定の語彙だけで、入力値を載せない
 //! - 期限（REPAIR-5）: 処理全体の期限は置かず、途中で打ち切らない（打ち切ると実装の巻き戻しが走らない）
+//! - 未実装（NET-3・REPAIR-3・#3191）: 別の状態ルートとの同時の公開は排他しない。空でない `publish` を送る製品の経路は無い
+//!   （docs/design/network-wiring.md D11「接続の中の公開」）
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

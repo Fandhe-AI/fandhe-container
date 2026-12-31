@@ -86,16 +86,30 @@ impl HostIpv4Addrs {
 
 /// ホストの netns（`route` を開いた netns）の IPv4 アドレスと、全 link の別名を読む。
 ///
-/// アドレスを先に読む。bridge は所有トークンを刻んでからアドレスを付けるので、読んだ gateway の link は、
-/// トークンつきで見つかるか、もう無いかのどちらかになる。
 /// 2 回の照会は `deadline` を共有し、どちらかが失敗すれば公開を断る（fail-closed。REPAIR-5）。
 #[cfg(target_os = "linux")]
 pub(crate) fn scan_host_ipv4_addrs(
     route: &crate::netlink_route::NetlinkRouteSocket,
     deadline: &crate::sys::Deadline,
 ) -> Result<HostIpv4Addrs, NetError> {
-    let addrs = route.ipv4_addresses(deadline.remaining())?;
-    let links = route.link_aliases(deadline.remaining())?;
+    scan_with(
+        || route.ipv4_addresses(deadline.remaining()),
+        || route.link_aliases(deadline.remaining()),
+    )
+}
+
+/// 2 つの照会を、アドレス、link の順に呼ぶ。
+///
+/// bridge は所有トークンを刻んでからアドレスを付けるので、この順なら、読んだ gateway の link は、
+/// トークンつきで見つかるか、もう無いかのどちらかになる。逆の順では、トークンを刻む前の bridge を先に読み、
+/// その gateway をホストのアドレスとして通しうる（SEC-1）。
+#[cfg(any(target_os = "linux", test))]
+fn scan_with(
+    addrs: impl FnOnce() -> Result<Vec<Ipv4IfAddr>, NetError>,
+    links: impl FnOnce() -> Result<Vec<(IfIndex, Option<String>)>, NetError>,
+) -> Result<HostIpv4Addrs, NetError> {
+    let addrs = addrs()?;
+    let links = links()?;
     Ok(HostIpv4Addrs::new(addrs, links))
 }
 
@@ -188,6 +202,21 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
         assert_eq!(e.message(), "publish address is not assigned to this host");
+    }
+
+    /// NET-1・SEC-1・#6132: 2 つの照会の間に、作りかけの bridge へトークンと gateway が付いても、gateway を通さない。
+    #[test]
+    fn net1_6132_gateway_added_between_the_scans_is_refused() {
+        // どちらの照会も、先に呼ばれた方は link だけの bridge を、後の方は作り終えた bridge を見る。
+        let ready = std::cell::Cell::new(false);
+        let gateway = Ipv4IfAddr::for_test(ifx(7), Ipv4Addr::new(10, 89, 0, 1), 24);
+        let token = || "fandhe-net:front:1:2:3".to_owned();
+        let host = scan_with(
+            || Ok(ready.replace(true).then_some(gateway).into_iter().collect()),
+            || Ok(vec![(ifx(7), ready.replace(true).then(token))]),
+        );
+        let e = host.unwrap().ensure_publishable(&[port([10, 89, 0, 1])]);
+        assert_eq!(e.unwrap_err().code(), NetErrorCode::FailedPrecondition);
     }
 
     /// NET-1: 複数の公開のうち 1 件でも外れれば全体を断る。

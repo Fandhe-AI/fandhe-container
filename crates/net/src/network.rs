@@ -1254,6 +1254,17 @@ impl VethNames {
 /// 手元のカーネルとのやり取りはふつう数ミリ秒で済む。混んだホストでも投入の途中で切れない余裕を見た値。
 const MIN_PUBLISH_TIME: Duration = Duration::from_secs(1);
 
+/// `deadline` までの残りが [`MIN_PUBLISH_TIME`] を切っていれば `Timeout`。
+fn ensure_publish_time_left(deadline: Instant) -> Result<(), NetError> {
+    if deadline.saturating_duration_since(Instant::now()) < MIN_PUBLISH_TIME {
+        return Err(NetError::new(
+            NetErrorCode::Timeout,
+            "not enough time left to publish ports",
+        ));
+    }
+    Ok(())
+}
+
 /// コンテナ接続の入力（検証済み）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerAttachSpec {
@@ -1344,15 +1355,7 @@ impl ContainerAttachSpec {
     /// 公開の照会・投入を始めるだけの時間が残っていなければ `Timeout`。公開の指定か期限が無ければ見ない。
     pub fn ensure_publish_time(&self) -> Result<(), NetError> {
         match self.publish_deadline {
-            Some(d)
-                if !self.ports.is_empty()
-                    && d.saturating_duration_since(Instant::now()) < MIN_PUBLISH_TIME =>
-            {
-                Err(NetError::new(
-                    NetErrorCode::Timeout,
-                    "not enough time left to publish ports",
-                ))
-            }
+            Some(d) if !self.ports.is_empty() => ensure_publish_time_left(d),
             _ => Ok(()),
         }
     }

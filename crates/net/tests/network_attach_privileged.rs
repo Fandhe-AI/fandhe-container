@@ -13,7 +13,8 @@
 //!   名を事前に作って `AlreadyExists` で失敗させ、pin が消え事前作成の veth が残ること（他者のリソースを消さない）
 //!   も確認する
 //! - ポート公開付き（c3）: DNAT が 2 件入り、`unpublish_container_port`（NET-3）で 2 件が消えて予約が空になり、
-//!   同じ受け口を再び公開できる。ホストに付いていないアドレスと fandhe のサブネット内の公開は断る（#5838）。`detach_container`（NET-1・NET-3）は c11 だけを外し、c12 の公開・veth・IPAM・予約が残る
+//!   同じ受け口を再び公開できる。ホストに付いていないアドレスと fandhe のサブネット内（別の状態ルートのネットワークを含む。#6132）の公開は断る（#5838）。
+//!   `detach_container`（NET-1・NET-3）は c11 だけを外し、c12 の公開・veth・IPAM・予約が残る
 //! - `reclaim_failed_attach`: c4 を請求書の記録の復号から回収でき（2 回目も成功）、別名のない他者の veth は消えない。
 //!   プロセスをまたぐ回収（NET-1・REPAIR-3）: 子（`--attach-child`）が c8 を接続して SIGKILL で終わり、
 //!   別プロセス（`--reclaim-child`）が回収する（S1）。作り直された新しい pin は古い請求書では外れない（S2）
@@ -69,6 +70,9 @@ mod linux {
         LinkCreate, LinkDelete, LinkRef, NetlinkRouteSocket, NlMsgBuilder, RTM_GETLINK,
         RTM_NEWLINK, decode_created_veth,
     };
+    use fandhe_container_net::network::recorded::{
+        create_network_recorded, delete_network_recorded,
+    };
     #[cfg(feature = "attach-fault-test-support")]
     use fandhe_container_net::network::{
         AttachFault, AttachFaultPoint, attach_container_with_fault_for_test,
@@ -82,6 +86,7 @@ mod linux {
         reclaim_failed_attach, reclaim_failed_create, release_container_netns,
         unpublish_container_port,
     };
+    use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
     use fandhe_container_net::nftables_batch::{
         NetlinkNetfilterSocket, NftFamily, NftName, TableGet,
     };
@@ -1272,12 +1277,37 @@ mod linux {
             )));
         }
 
+        // 別の状態ルートで作ったネットワーク（#6132）。公開先の検査は、状態ルートを問わず断る。
+        let other_name = NetworkName::new("other")?;
+        let other_subnet = IpPrefix::new("10.217.0.0".parse().map_err(|_| fail("addr"))?, 24)?;
+        let other_gateway = IpPrefix::new("10.217.0.1".parse().map_err(|_| fail("addr"))?, 24)?;
+        let other_root = base.join("other-state");
+        fs::create_dir(&other_root)
+            .and_then(|()| fs::set_permissions(&other_root, fs::Permissions::from_mode(0o700)))
+            .map_err(|e| fail(format!("state root: {e}")))?;
+        let other_store = NetworkStore::open(&other_root)?;
+        let other_definition = NetworkDefinition::bridge("other", other_subnet)?;
+        other_store.create(&other_definition)?;
+        let other_global = other_store.lock_global_exclusive()?;
+        let other_guard = other_global.lock_network(&other_name)?;
+        create_network_recorded(
+            &route,
+            &nft,
+            &other_guard,
+            &other_definition,
+            &NetworkCreateSpec::new(other_name.clone(), other_gateway)?,
+            t,
+        )
+        .map_err(|e| fail(format!("create the network of another state root: {e:?}")))?;
+
         // --- 公開先の検査（NET-1・SEC-1・#5838）: ホストに付いていないアドレスと fandhe のサブネット内は投入しない ---
         for (addr, what) in [
             ("192.0.2.11", "neighbour"),
             ("192.0.2.255", "subnet broadcast"),
             ("10.213.0.1", "gateway"),
             ("10.213.0.77", "container subnet"),
+            ("10.217.0.1", "gateway of another state root"),
+            ("10.217.0.77", "subnet of another state root"),
         ] {
             let host = addr.parse().map_err(|_| fail("addr"))?;
             let p = PortPublish::new(PortProtocol::Tcp, host, 8099, 80)?;
@@ -1294,6 +1324,8 @@ mod linux {
                 )));
             }
         }
+        delete_network_recorded(&route, &nft, &other_guard, &mut PortRegistry::new(), t)
+            .map_err(|e| fail(format!("delete the network of another state root: {e:?}")))?;
 
         // --- コンテナ単体の切り離し（NET-1・NET-3・#3062）: c11 だけを外し、c12 の公開・veth・アドレスは残る ---
         let attach_published = |id: &str, host_port: u16| -> Result<_, NetError> {

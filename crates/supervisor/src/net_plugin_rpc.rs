@@ -11,8 +11,8 @@
 //! - 期限: 1 往復は `OneShotTimeout`（既定 10 秒）。別に plugin の終了・回収と監査の記録の待ちがかかる。呼び出し側の
 //!   期限も受け、残りが足りない往復を始めない（docs/design/network-wiring.md D15。接続の失敗の扱いは D12）
 //! - 監査（SEC-4）: 壊れた応答と、要求した対象と違う応答は、peer 認証の拒否と同じ中継へ 1 件ずつ記録する
-//! - 権限（SEC-1）: plugin に渡す capability は [`NET_PLUGIN_CAPABILITIES`] だけ。往復ごとの専用のスレッドで縮め、縮められなければ
-//!   起動しない。supervisor のほかのスレッドは変えない（docs/design/network-wiring.md D13「plugin に渡す権限」）
+//! - 権限（SEC-1）: plugin に渡す capability は [`NET_PLUGIN_CAPABILITIES`] と、持っていれば `CAP_NET_BIND_SERVICE` だけ。往復
+//!   ごとの専用のスレッドで縮め、縮められなければ起動しない。supervisor のほかのスレッドは変えない（docs/design/network-wiring.md D13「plugin に渡す権限」）
 //! - 呼び出し元は `net_plugin_start`（start の作成と接続、巻き戻し・最後の終了・孤児の回収の切り離しと削除）
 
 use std::ffi::OsString;
@@ -59,6 +59,9 @@ const DETACH_RESERVE: Duration = Duration::from_secs(5);
 ///
 /// - `CAP_NET_ADMIN`: bridge・veth・アドレス・経路（netlink）と nftables
 /// - `CAP_SYS_ADMIN`: netns の作成（`unshare`）と、pin の bind mount・umount
+///
+/// supervisor が持っていれば `CAP_NET_BIND_SERVICE` も足す（DNS ヘルパーが 53 番で待つため。NET-7・#5837）。持たない
+/// （前の版の特権ランチャーから起動した）ときは足さずに起動し、DNS を使わない操作は動き続ける。
 pub const NET_PLUGIN_CAPABILITIES: [Capability; 2] = [Capability::NetAdmin, Capability::SysAdmin];
 
 /// [`NetPluginClient`] の失敗（閉じた列挙。ERR-1）。
@@ -476,6 +479,7 @@ fn net_plugin_capabilities() -> CapabilitySet {
 
 /// 往復 `exchange` を、capability を `keep` だけに縮めた専用のスレッドで行う。縮められなければ行わずに `LaunchFailed`。
 ///
+/// 持っていれば `CAP_NET_BIND_SERVICE` も残す（[`NET_PLUGIN_CAPABILITIES`]）。
 /// capability はスレッドごとで、plugin は起動したスレッドの分を継ぐ。スレッドは往復（plugin の回収まで）の間だけ生き、
 /// 戻る前に join する（plugin は親のスレッドの終了で止まり、後の launch は単一スレッドを要るため）。
 /// capability の無い Linux 以外では、縮めるものが無いのでそのまま行う。
@@ -489,8 +493,11 @@ fn with_capabilities<T: Send>(
             std::thread::Builder::new()
                 .name("net-plugin-call".to_owned())
                 .spawn_scoped(scope, || {
-                    crate::privilege::restrict_current_thread(keep)
-                        .map_err(|_| NetPluginRpcError::LaunchFailed)?;
+                    crate::privilege::restrict_current_thread(
+                        keep,
+                        crate::privilege::NET_PLUGIN_ONLY_CAPABILITY,
+                    )
+                    .map_err(|_| NetPluginRpcError::LaunchFailed)?;
                     exchange()
                 })
                 .map_err(|_| NetPluginRpcError::LaunchFailed)?

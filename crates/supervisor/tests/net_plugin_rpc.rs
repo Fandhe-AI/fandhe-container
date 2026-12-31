@@ -1470,10 +1470,10 @@ fn capabilities(status: &str) -> [CapMask; 5] {
     ]
 }
 
-/// plugin に渡す集合（`CAP_NET_ADMIN` = 12・`CAP_SYS_ADMIN` = 21）。製品の定数を使わずに書く。
+/// plugin に渡す集合（`CAP_NET_BIND_SERVICE` = 10・`CAP_NET_ADMIN` = 12・`CAP_SYS_ADMIN` = 21）。製品の定数を使わずに書く。
 #[cfg(target_os = "linux")]
-const PLUGIN_CAPS: &str = "CapInh:\t0000000000201000\nCapPrm:\t0000000000201000\n\
-    CapEff:\t0000000000201000\nCapBnd:\t0000000000201000\nCapAmb:\t0000000000201000\n";
+const PLUGIN_CAPS: &str = "CapInh:\t0000000000201400\nCapPrm:\t0000000000201400\n\
+    CapEff:\t0000000000201400\nCapBnd:\t0000000000201400\nCapAmb:\t0000000000201400\n";
 
 /// SEC-1・#3074: 渡す権限へ縮められなければ、plugin を起動せずに `FAILED_PRECONDITION` で断る。何も起動していないので、
 /// 接続の失敗の後の切り離しもしない。
@@ -1510,7 +1510,7 @@ fn sec1_3074_plugin_is_not_launched_when_capabilities_cannot_be_reduced() {
     assert_eq!(capabilities(&own_status()), capabilities(&before));
 }
 
-/// SEC-1・#3074（実機前提）: 起動した plugin の 5 集合は `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` ちょうど。起動した側の権限と、
+/// SEC-1・#3074（実機前提）: 起動した plugin の 5 集合は [`PLUGIN_CAPS`] ちょうど。起動した側の権限と、
 /// その後に起動した別の子の権限は変わらない。
 #[cfg(target_os = "linux")]
 #[test]
@@ -1526,7 +1526,12 @@ fn sec1_3074_plugin_gets_only_the_listed_capabilities() {
     let (own, own_child) = (capabilities(&own_status()), child());
     for held in [own, own_child] {
         let held = held[1].known();
-        for cap in [Capability::NetAdmin, Capability::SysAdmin, Capability::Kill] {
+        for cap in [
+            Capability::NetBindService,
+            Capability::NetAdmin,
+            Capability::SysAdmin,
+            Capability::Kill,
+        ] {
             assert!(held.contains(cap), "PRECONDITION FAILED: {cap:?}");
         }
     }

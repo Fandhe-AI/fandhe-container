@@ -45,8 +45,8 @@ const PLUGIN: &str = "fandhe-container-plugin-net";
 const INSTALL: &str = "/usr/libexec/fandhe-container";
 /// supervisor を動かす非特権の利用者。
 const USER: u32 = 65534;
-/// ランチャーに付ける capability（`scripts/install-privileged-launcher.sh` と同じ 8 件）。
-const LAUNCHER_CAPS: &str = "cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_setgid+ep";
+/// ランチャーに付ける capability（`scripts/install-privileged-launcher.sh` と同じ 9 件）。
+const LAUNCHER_CAPS: &str = "cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_net_bind_service,cap_setgid+ep";
 const WITHIN: Duration = Duration::from_secs(60);
 /// cgroup の全プロセスを SIGKILL してから止まるまでの上限。
 const STOP_WITHIN: Duration = Duration::from_secs(10);
@@ -578,6 +578,29 @@ impl Running {
             .unwrap_or_else(|e| panic!("{} at {to}: {e}", self.id));
     }
 
+    /// 起動した supervisor と、監査の書き手（exec しない fork なので supervisor と同じ）と、コンテナの init の権限（SEC-1・#5837）。
+    ///
+    /// supervisor の子へ継がれる inheritable と ambient には、plugin-net にだけ渡す `CAP_NET_BIND_SERVICE`（0x400）が
+    /// 入らない。コンテナは OCI の既定の集合のまま変わらない。
+    fn assert_capabilities(&self) {
+        let caps = |pid: &str| {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+            let of = |name: &str| {
+                let line = status.lines().find_map(|l| l.strip_prefix(name));
+                line.expect(name).trim().trim_start_matches('0').to_owned()
+            };
+            ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"].map(of)
+        };
+        let own = ["28201122", "28201522", "28201522", "28201522", "28201122"];
+        let container = ["", "a80425fb", "a80425fb", "a80425fb", ""];
+        let supervisor = self.child.id().to_string();
+        assert_eq!(caps(&supervisor), own);
+        let children = format!("/proc/{supervisor}/task/{supervisor}/children");
+        let children = std::fs::read_to_string(children).expect("children");
+        let children: Vec<_> = children.split_whitespace().map(caps).collect();
+        assert_eq!(children, [own, container]);
+    }
+
     fn stop(&self) {
         std::fs::write(self.rootfs.join("stop"), "").expect("stop file");
     }
@@ -636,6 +659,7 @@ fn net1_sec1_3074_real_start_to_delete_leaves_nothing() {
     assert_eq!(host.inventory(), NOTHING);
     let c1 = host.start("c1");
     c1.assert_reachable();
+    c1.assert_capabilities();
     assert_eq!(host.inventory(), attached(&["c1"]));
     c1.finish(true);
     assert_eq!(host.status("c1"), "Stopped Some(7)");

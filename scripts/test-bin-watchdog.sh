@@ -79,10 +79,14 @@ bin_base="${1##*/}"
 safe_base="$(printf '%s' "${bin_base}" | tr -c 'A-Za-z0-9._-' '_')"
 
 # /proc/<pid>/stat から "ppid starttime" を読む。comm に空白や ')' を含み得るため最後の ')' 以降を切り出す。
-# 読めない（既に終了した）ときは 1 を返す。
+# 読めない（既に終了した）ときは 1 を返す。/proc の全プロセスを何周も見る経路なので、プロセスを起こさず組み込みの
+# read で読む（cat を起こすと、並んで走る負荷の下で凍結と回収が 10 秒単位で遅れる）。comm は改行も含み得るため
+# -d '' で末尾まで読む（終端の NUL が無いので read は常に非 0。成否は中身の有無で見る）。
 read_stat() {
   local s rest
-  s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+  s=""
+  { IFS= read -r -d '' s <"/proc/$1/stat"; } 2>/dev/null
+  [ -n "${s}" ] || return 1
   rest="${s##*) }"
   # shellcheck disable=SC2086
   set -- ${rest}

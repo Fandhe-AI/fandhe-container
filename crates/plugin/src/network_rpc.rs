@@ -4,18 +4,22 @@
 //! 対応する。形の規則（externally tagged・snake_case・未知フィールドと配列形の拒否・`Option` も省略不可）は
 //! [`crate::runtime_rpc`] と同じ。
 //! ```text
-//! {"attach":{"network":"app","container":"web-1","address":null}}
+//! {"attach":{"network":"app","container":"web-1","address":null,"publish":[
+//!   {"protocol":"tcp","host_addr":"192.0.2.10","host_port":8080,"container_port":80}]}}
 //! {"attached":{"network":"app","container":"web-1","address":"10.89.1.2/24","gateway":"10.89.1.1",
 //!   "netns":{"name":"web-1","path":"/run/fandhe/netns/web-1","dev":4,"ino":4026532008}}}
 //! ```
-//! - 信頼境界（SEC-1）: 形式と長さは復号時に newtype が検証する。列の欄を持たないため件数の上限は無い。
-//!   サブネット内か・予約アドレスか等の意味の検証は受け側が行う（core の契約 10）。
+//! - 信頼境界（SEC-1）: 形式・長さ・列の件数は復号時に検証する。サブネット内か・公開できるアドレスか等の
+//!   意味の検証は受け側が行う（core の契約 10）。
 //! - `attach` は netns の作成から接続までを 1 操作で行い、core の `NetworkPlugin::attach`（netns が無ければ `NOT_FOUND`）
 //!   とは意味が違う（[`NetworkRequest::Attach`]。docs/design/network-wiring.md D12）。`create_netns` の操作は置かない。
-//! - 範囲外（REPAIR-3）: `publish_port`・`unpublish_port`。
+//! - 範囲外（REPAIR-3）: 接続の後に公開を足す・外す操作（`publish_port`・`unpublish_port`）。
 
-use std::net::IpAddr;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU16;
 
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PluginError;
@@ -25,6 +29,8 @@ use crate::runtime_rpc::{RuntimeBundle, RuntimeId, invalid, map_only};
 pub const NETWORK_RPC_NAME_MAX_BYTES: usize = 64;
 /// CIDR 表記の最大バイト数（IP の最長表記 45 と `/128`）。
 pub const NETWORK_RPC_CIDR_MAX_BYTES: usize = 49;
+/// 1 つの attach で公開できるポートの最大件数（net の `MAX_PORT_PUBLISHES` と同じ）。
+pub const NETWORK_RPC_PUBLISH_MAX: usize = 64;
 
 /// ネットワーク名。英数字で始まり、以降は `[A-Za-z0-9-]` の [`NETWORK_RPC_NAME_MAX_BYTES`] 以下に限る。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +188,80 @@ pub struct NetworkMemberBody {
     pub container: RuntimeId,
 }
 
+/// 公開するポートのプロトコル（net の `PortProtocol`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkRpcPortProtocol {
+    /// TCP。
+    Tcp,
+    /// UDP。
+    Udp,
+}
+
+/// 公開するポート 1 件（net の `PortPublish`。NET-3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkPublishBody {
+    /// プロトコル。
+    pub protocol: NetworkRpcPortProtocol,
+    /// 受けるホストのアドレス。ホストのものかは受け側が確かめる（SEC-1）。
+    pub host_addr: Ipv4Addr,
+    /// 受けるホストのポート。
+    pub host_port: NonZeroU16,
+    /// 転送先のコンテナのポート。
+    pub container_port: NonZeroU16,
+}
+
+/// attach が公開するポートの列。空なら公開しない。[`NETWORK_RPC_PUBLISH_MAX`] 件以下に限る。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct NetworkRpcPublishes(Vec<NetworkPublishBody>);
+
+impl NetworkRpcPublishes {
+    /// 検証して作る。件数の超過は `InvalidArgument`。
+    pub fn new(entries: Vec<NetworkPublishBody>) -> Result<Self, PluginError> {
+        if entries.len() > NETWORK_RPC_PUBLISH_MAX {
+            return Err(too_many_publishes());
+        }
+        Ok(Self(entries))
+    }
+
+    /// 要求の順の列として返す。
+    pub fn as_slice(&self) -> &[NetworkPublishBody] {
+        &self.0
+    }
+}
+
+fn too_many_publishes() -> PluginError {
+    invalid("too many published ports")
+}
+
+impl<'de> Deserialize<'de> for NetworkRpcPublishes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Entry(#[serde(deserialize_with = "map_only")] NetworkPublishBody);
+
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NetworkRpcPublishes;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an array of published ports")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(Entry(entry)) = seq.next_element()? {
+                    if out.len() >= NETWORK_RPC_PUBLISH_MAX {
+                        return Err(de::Error::custom(too_many_publishes()));
+                    }
+                    out.push(entry);
+                }
+                Ok(NetworkRpcPublishes(out))
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
 /// attach の要求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -193,6 +273,8 @@ pub struct NetworkAttachBody {
     /// 固定アドレス。`null` なら plugin が割り当てる。
     #[serde(deserialize_with = "Option::deserialize")]
     pub address: Option<NetworkRpcCidr>,
+    /// 接続と一緒に公開するポート。空でも欄は必須（公開を知らない送り手の要求を、公開なしとして通さない）。
+    pub publish: NetworkRpcPublishes,
 }
 
 /// attach が作った netns の同一性（core の `AttachedNetns`）。
@@ -241,6 +323,7 @@ pub enum NetworkRequest {
     ///   何も作る前に `INVALID_ARGUMENT`
     /// - 受け口の実装（plugin-net の `recorded`）: net の記録つき経路（netns の作成から確定の記録まで）を直接呼ぶ。
     ///   core の `create_netns` と `attach` を続けて呼ぶと、間で落ちたときに記録の無い pin が残る
+    /// - 公開（NET-3）: 1 件でも投入できなければ接続ごと失敗する
     /// - 再送: 冪等ではない。記録が残っていれば `ALREADY_EXISTS`。戻し方は docs/design/network-wiring.md D12
     Attach(#[serde(deserialize_with = "map_only")] NetworkAttachBody),
     /// コンテナの切り離し。

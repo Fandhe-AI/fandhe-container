@@ -1,12 +1,13 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 17 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 19 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 mod support;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
@@ -40,7 +41,8 @@ use fandhe_container_plugin::{
 use fandhe_container_plugin_net::recorded::{RecordedNetwork, netns_dir};
 use fandhe_container_plugin_net::rpc::RpcNetwork as _;
 use support::{
-    Host, assert_disconnected, attach, attach_container, call, cidr, create, delete, detach, name,
+    Host, assert_disconnected, attach, attach_container, attach_publishing, call, cidr, create,
+    delete, detach, name, publish_tcp,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-net");
@@ -1154,6 +1156,214 @@ fn net1_6107_failed_attach_in_a_moved_directory_is_not_reported_as_cleaned() {
     }
 }
 
+/// 自プロセスの net namespace の nftables の全ルール。
+fn ruleset() -> String {
+    let out = reap::output_within(Command::new("nft").args(["list", "ruleset"]), DEADLINE);
+    let out = out.expect("nft");
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).expect("utf8")
+}
+
+fn dnat_rules() -> usize {
+    ruleset().matches("dnat to").count()
+}
+
+/// `dir` の下の全ファイルと中身（読めない pin は `None`）。
+fn files(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).expect("read_dir") {
+        let entry = entry.expect("entry");
+        if entry.file_type().expect("file type").is_dir() {
+            found.extend(files(&entry.path()));
+        } else {
+            found.insert(entry.path(), std::fs::read(entry.path()).ok());
+        }
+    }
+    found
+}
+
+/// NET-3・SEC-1・REPAIR-4・#5838（実機前提）: RPC の公開つきの接続は DNAT と確定記録を作り、別プロセスの切り離しで消える。
+/// ホストのアドレスでない・fandhe のネットワークの中・使用中・重複・公開できないアドレス・組み直しの不完全・復号できない
+/// 要求は、veth・ルール・状態ルートのファイルを何も変えずに断る。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-3, #5838"]
+fn net3_5838_attach_publishes_ports_over_rpc() {
+    enter_private_mounts();
+    run("ip", &["link", "set", "lo", "up"]);
+    run("ip", &["address", "add", "192.0.2.10/32", "dev", "lo"]);
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+    let state = || (links(VETH_PREFIX), ruleset(), files(&root));
+    let publish = |container: &str, ports: &[(&str, u16)]| {
+        let ports = ports.iter().map(|(addr, port)| publish_tcp(addr, *port));
+        attach_publishing("web", container, ports.collect())
+    };
+
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
+    call(&mut s, 2, publish("c1", &[("192.0.2.10", 8080)])).expect("attach");
+    assert_eq!(dnat_rules(), 2, "prerouting and output");
+    assert!(ruleset().contains("dnat to 10.89.1.2:80"), "{}", ruleset());
+    let recorded = || {
+        with_guard(&root, |guard| {
+            let members = guard.members().expect("members").into_iter();
+            members
+                .map(|m| (m.id().as_str().to_owned(), m.publishes().len()))
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(recorded(), [("c1".to_owned(), 1)]);
+
+    let before = state();
+    let refused: [(&[(&str, u16)], _, _); 5] = [
+        (
+            &[("198.51.100.7", 8081)],
+            PluginErrorCode::FailedPrecondition,
+            "publish address is not assigned to this host",
+        ),
+        (
+            &[("192.0.2.10", 8081), ("10.89.1.1", 8081)],
+            PluginErrorCode::FailedPrecondition,
+            "publish address belongs to a container network",
+        ),
+        (
+            &[("192.0.2.10", 8081), ("192.0.2.10", 8080)],
+            PluginErrorCode::AlreadyExists,
+            "port listener is already published by a fandhe_net table in the kernel",
+        ),
+        (
+            &[("192.0.2.10", 8081), ("192.0.2.10", 8081)],
+            PluginErrorCode::InvalidArgument,
+            "duplicate port publish listener",
+        ),
+        (
+            &[("0.0.0.0", 8081)],
+            PluginErrorCode::InvalidArgument,
+            "publish address is not allowed",
+        ),
+    ];
+    for (id, (ports, code, message)) in (3..).zip(refused) {
+        assert_eq!(
+            call(&mut s, id, publish("c2", ports)),
+            failure(code, message),
+            "{ports:?}"
+        );
+        assert_eq!(state(), before, "{ports:?}");
+    }
+    let ops = close(s, running);
+    assert_eq!(count(&ops, "net.rpc.attach"), Some((1, 5)));
+
+    for (case, bytes, _) in support::rejected_frames() {
+        let running = spawn(&host.socket(), &root);
+        let mut s = host.accept();
+        s.write_all(&bytes).expect("write");
+        assert_disconnected(&mut s, case);
+        assert_eq!(wait(running).0, Some(4), "{case}");
+        assert_eq!(state(), before, "{case}");
+    }
+
+    // ほかのネットワークの記録が 1 つ読めないだけで公開は断る。公開の無い接続は記録を組み直さないので通る。
+    let subnet = prefix("10.89.2.0", 24);
+    define(&root, &NetworkDefinition::bridge("db", subnet).expect("db"));
+    let broken = root.join("@networks/db/realized");
+    std::fs::write(&broken, "broken").expect("break the record");
+    let before = state();
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    assert_eq!(
+        call(&mut s, 1, publish("c2", &[("192.0.2.10", 8081)])),
+        failure(
+            PluginErrorCode::FailedPrecondition,
+            "published ports cannot be verified against the network records"
+        )
+    );
+    assert_eq!(state(), before);
+    call(&mut s, 2, attach_container("web", "c2")).expect("unpublished");
+    drop(s);
+    let (exit, stderr) = wait(running);
+    assert_eq!(exit, Some(0), "{stderr}");
+    let rebuilds: Vec<_> = stderr
+        .lines()
+        .filter(|l| l.contains("op=net.attach.port_rebuild"))
+        .collect();
+    assert_eq!(rebuilds.len(), 1, "only the published attach: {stderr}");
+    assert!(
+        rebuilds[0].contains("outcome=error code=FAILED_PRECONDITION"),
+        "{stderr}"
+    );
+    std::fs::remove_file(&broken).expect("remove the broken record");
+
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    call(&mut s, 1, detach("web")).expect("detach");
+    assert_eq!((dnat_rules(), links(VETH_PREFIX).len()), (0, 1));
+    let most: Vec<_> = (8001..=8064).map(|p| ("192.0.2.10", p)).collect();
+    call(&mut s, 2, publish("c1", &most)).expect("64 ports");
+    assert_eq!(dnat_rules(), 128);
+    assert_eq!(recorded(), [("c1".to_owned(), 64), ("c2".to_owned(), 0)]);
+    call(&mut s, 3, detach("web")).expect("detach");
+    assert_eq!((dnat_rules(), links(VETH_PREFIX).len()), (0, 1));
+    close(s, running);
+}
+
+/// NET-1・NET-3・REPAIR-4・#5838（実機前提）: 確定記録を書けずに失敗した公開つきの接続は、DNAT・veth・pin・意図記録を残し、
+/// 成功と答えない。別プロセスの切り離しが全部を片付け、同じ受け口でつなぎ直せる。ほかのコンテナの公開は変わらない。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #5838"]
+fn net1_5838_failed_publishing_attach_is_reclaimed_over_rpc() {
+    enter_private_mounts();
+    run("ip", &["link", "set", "lo", "up"]);
+    run("ip", &["address", "add", "192.0.2.10/32", "dev", "lo"]);
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+    let publish = |container: &str, port| {
+        attach_publishing("web", container, vec![publish_tcp("192.0.2.10", port)])
+    };
+
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
+    call(&mut s, 2, publish("c2", 8082)).expect("attach c2");
+    let others = (links(VETH_PREFIX), ruleset());
+    let members = root.join("@networks/web/members");
+    let members = members.to_str().expect("utf8");
+    run("mount", &["--bind", members, members]);
+    run("mount", &["-o", "remount,bind,ro", members]);
+    let (code, message) = call(&mut s, 3, publish("c1", 8081)).expect_err("read-only members");
+    assert_eq!(code, PluginErrorCode::Internal, "{message}");
+    run("umount", &[members]);
+    close(s, running);
+    assert_eq!((links(VETH_PREFIX).len(), dnat_rules()), (2, 4));
+    assert!(netns_dir(&root).join("c1").exists());
+    with_guard(&root, |guard| {
+        assert_eq!(guard.members().expect("members").len(), 1);
+        assert_eq!(guard.member_intents().expect("intents").len(), 1);
+    });
+
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    let (code, message) = call(&mut s, 1, publish("c1", 8081)).expect_err("unfinished");
+    assert_eq!(code, PluginErrorCode::AlreadyExists, "{message}");
+    call(&mut s, 2, detach("web")).expect("detach");
+    assert_c1_is_gone(&root);
+    assert_eq!((links(VETH_PREFIX), ruleset()), others);
+    call(&mut s, 3, publish("c1", 8081)).expect("attach again");
+    assert_eq!((links(VETH_PREFIX).len(), dnat_rules()), (2, 4));
+    call(&mut s, 4, detach("web")).expect("detach");
+    assert_c1_is_gone(&root);
+    assert_eq!((links(VETH_PREFIX), ruleset()), others);
+    drop(s);
+    let (exit, stderr) = wait(running);
+    assert_eq!(exit, Some(0), "{stderr}");
+    // 失敗の残りの間だけ、受け口を特定できない保持が 1 件あると記録する。
+    let rebuilds = stderr.matches("level=warn op=net.attach.port_rebuild outcome=success");
+    assert_eq!(rebuilds.count(), 1, "{stderr}");
+    assert!(stderr.contains(" unknown_port_holders=1 "), "{stderr}");
+}
+
 /// NET-1・NET-3・REPAIR-4・#5838（実機前提）: 公開つきの接続は DNAT を入れて確定記録に残し、切り離しが両方を消す。
 /// 記録済みの受け口は、DNAT がもう無い前の boot の記録でも `AlreadyExists` で断り、途中まで作った netns・veth・意図記録を
 /// 残さない。断られたコンテナは、別の受け口ならそのままつなげる。
@@ -1168,11 +1378,6 @@ fn net3_5838_recorded_ports_stay_reserved_across_a_reboot() {
     let rpc = Rpc::new(&root);
     let subnet = prefix("10.89.2.0", 24);
     define(&root, &NetworkDefinition::bridge("db", subnet).expect("db"));
-    let dnat_rules = || {
-        let out = reap::output_within(Command::new("nft").args(["list", "ruleset"]), DEADLINE);
-        let text = String::from_utf8(out.expect("nft").stdout).expect("utf8");
-        text.matches("dnat to").count()
-    };
     assert_eq!(rpc.create(), Ok(()));
     assert_eq!(rpc.publish("web", "c1", 8080), Ok(()));
     assert_eq!(dnat_rules(), 2, "prerouting and output");

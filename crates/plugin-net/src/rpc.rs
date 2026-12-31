@@ -17,12 +17,13 @@ use fandhe_container_core::traits::{
     AttachRequest, AttachResponse, ContainerId, CreateNetworkRequest, DeleteNetworkRequest,
     DetachRequest, DetachResponse, IpCidr, NetworkName, NetworkPlugin, TraitError,
 };
-use fandhe_container_net::network::PortPublish;
+use fandhe_container_net::network::{PortProtocol, PortPublish};
 use fandhe_container_plugin::frame_loop::TypedRequestHandler;
 use fandhe_container_plugin::{
     NetworkAttachBody, NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkNameBody,
-    NetworkNetnsBody, NetworkRequest, NetworkResponse, NetworkRpcCidr, NetworkRpcName,
-    NetworkRpcNetnsPath, PluginError, PluginErrorCode, RuntimeId,
+    NetworkNetnsBody, NetworkPublishBody, NetworkRequest, NetworkResponse, NetworkRpcCidr,
+    NetworkRpcName, NetworkRpcNetnsPath, NetworkRpcPortProtocol, PluginError, PluginErrorCode,
+    RuntimeId,
 };
 
 /// 受け口が呼ぶ操作。create・delete は [`NetworkPlugin`] のまま、コンテナの接続だけを別に持つ。
@@ -85,13 +86,21 @@ impl<P: RpcNetwork> NetworkRpcHandler<P> {
                 network,
                 container,
                 address,
+                publish,
             }) => {
                 let mut req = AttachRequest::new(core_name(&network)?, core_id(&container)?);
                 if let Some(address) = address {
                     req = req.with_address(core_cidr(address)?);
                 }
-                // 要求の形にまだ公開の欄が無い（REPAIR-3・#5838）。
-                let status = self.plugin.attach_member(&req, &[]).map_err(rpc_error)?;
+                let publishes = publish
+                    .as_slice()
+                    .iter()
+                    .map(net_publish)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let status = self
+                    .plugin
+                    .attach_member(&req, &publishes)
+                    .map_err(rpc_error)?;
                 attached_body(network, container, &status)
                     .map(NetworkResponse::Attached)
                     .ok_or_else(invalid_status)
@@ -182,6 +191,26 @@ fn core_cidr(cidr: NetworkRpcCidr) -> Result<IpCidr, PluginError> {
     IpCidr::new(cidr.addr(), cidr.prefix_len()).map_err(|_| invalid_request())
 }
 
+/// 公開 1 件を net の型へ写す。公開できないアドレス（`0.0.0.0`・loopback・multicast 等）は `INVALID_ARGUMENT`。
+fn net_publish(publish: &NetworkPublishBody) -> Result<PortPublish, PluginError> {
+    let protocol = match publish.protocol {
+        NetworkRpcPortProtocol::Tcp => PortProtocol::Tcp,
+        NetworkRpcPortProtocol::Udp => PortProtocol::Udp,
+    };
+    PortPublish::new(
+        protocol,
+        publish.host_addr,
+        publish.host_port.get(),
+        publish.container_port.get(),
+    )
+    .map_err(|_| {
+        PluginError::new(
+            PluginErrorCode::InvalidArgument,
+            "publish address is not allowed",
+        )
+    })
+}
+
 /// DTO と core の検証が食い違ったときの失敗（同じ境界であることは試験で固定する）。入力値は載せない（SEC-1）。
 fn invalid_request() -> PluginError {
     PluginError::new(PluginErrorCode::InvalidArgument, "invalid network request")
@@ -208,6 +237,7 @@ mod tests {
     use std::net::IpAddr;
 
     use fandhe_container_core::traits::ErrorCode;
+    use fandhe_container_plugin::NETWORK_RPC_PUBLISH_MAX;
 
     /// NET-1・REPAIR-2: 名前とコンテナ ID の境界は DTO と core で一致し、DTO を通った名前は core へ写せる。
     #[test]
@@ -253,6 +283,31 @@ mod tests {
                 let core = core_cidr(dto).expect("core");
                 assert_eq!((core.addr(), core.prefix_len()), (addr, prefix));
             }
+        }
+    }
+
+    /// NET-3・REPAIR-2・#5838: 公開の件数の上限は DTO と net で一致し、値が変わらずに写る。
+    #[test]
+    fn net3_5838_publish_limit_matches_net_and_values_are_kept() {
+        assert_eq!(
+            NETWORK_RPC_PUBLISH_MAX,
+            fandhe_container_net::network::MAX_PORT_PUBLISHES
+        );
+        for (dto, net) in [
+            (NetworkRpcPortProtocol::Tcp, PortProtocol::Tcp),
+            (NetworkRpcPortProtocol::Udp, PortProtocol::Udp),
+        ] {
+            let host_addr = "192.0.2.10".parse().expect("addr");
+            let publish = net_publish(&NetworkPublishBody {
+                protocol: dto,
+                host_addr,
+                host_port: 65535.try_into().expect("port"),
+                container_port: 1.try_into().expect("port"),
+            });
+            assert_eq!(
+                publish.expect("publish"),
+                PortPublish::new(net, host_addr, 65535, 1).expect("net")
+            );
         }
     }
 

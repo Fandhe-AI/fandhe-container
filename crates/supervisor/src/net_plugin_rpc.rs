@@ -36,9 +36,9 @@ use fandhe_container_core::traits::{
 use fandhe_container_net::network_store::netns_dir;
 use fandhe_container_plugin::{
     NetworkAttachBody, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkRequest,
-    NetworkResponse, NetworkRpcCidr, NetworkRpcName, OneShotTimeout, PLUGIN_REAP_TIMEOUT,
-    PluginErrorCode, PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir, RuntimeId,
-    SweepFailure,
+    NetworkResponse, NetworkRpcCidr, NetworkRpcName, NetworkRpcPublishes, OneShotTimeout,
+    PLUGIN_REAP_TIMEOUT, PluginErrorCode, PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir,
+    RuntimeId, SweepFailure,
 };
 
 /// 状態ルート直下の socket の置き場。
@@ -591,6 +591,8 @@ fn attach_body(
         network: rpc_name(network)?,
         container: rpc_id(container)?,
         address: address.map(rpc_cidr).transpose()?,
+        // `-p` からの公開はまだ渡さない（REPAIR-3・#5838）。
+        publish: NetworkRpcPublishes::default(),
     })
 }
 
@@ -711,6 +713,7 @@ mod tests {
             network: NetworkRpcName::new("front").expect("name"),
             container: RuntimeId::new("app").expect("id"),
             address,
+            publish: NetworkRpcPublishes::default(),
         }
     }
 

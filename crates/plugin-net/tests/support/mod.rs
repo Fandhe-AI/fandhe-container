@@ -8,8 +8,9 @@ use std::time::Duration;
 use fandhe_container_plugin::{
     ControlMessage, FRAME_HEADER_LEN, Frame, FrameHeader, JsonLinesPeerAuthObserver,
     MAX_PAYLOAD_LEN, MessageId, NetworkAttachBody, NetworkBody, NetworkMemberBody, NetworkNameBody,
-    NetworkRequest, NetworkResponse, NetworkRpcCidr, NetworkRpcName, PROTOCOL_VERSION, PluginError,
-    PluginErrorCode, RpcTimeout, RuntimeId, UdsListener, UdsStream, decode_message, encode_message,
+    NetworkPublishBody, NetworkRequest, NetworkResponse, NetworkRpcCidr, NetworkRpcName,
+    NetworkRpcPortProtocol, NetworkRpcPublishes, PROTOCOL_VERSION, PluginError, PluginErrorCode,
+    RpcTimeout, RuntimeId, UdsListener, UdsStream, decode_message, encode_message,
 };
 
 /// 排他作成した 0700 のディレクトリに bind した起動側。`sun_path` の上限に収めるため `/tmp` 直下に置く。
@@ -118,11 +119,31 @@ pub fn attach(network: &str) -> NetworkRequest {
 }
 
 pub fn attach_container(network: &str, container: &str) -> NetworkRequest {
+    attach_publishing(network, container, vec![])
+}
+
+/// `publish` の公開つきの接続。
+pub fn attach_publishing(
+    network: &str,
+    container: &str,
+    publish: Vec<NetworkPublishBody>,
+) -> NetworkRequest {
     NetworkRequest::Attach(NetworkAttachBody {
         network: name(network),
         container: RuntimeId::new(container).expect("id"),
         address: None,
+        publish: NetworkRpcPublishes::new(publish).expect("publish"),
     })
+}
+
+/// `host_addr:host_port` をコンテナの 80 番へ転送する TCP の公開。
+pub fn publish_tcp(host_addr: &str, host_port: u16) -> NetworkPublishBody {
+    NetworkPublishBody {
+        protocol: NetworkRpcPortProtocol::Tcp,
+        host_addr: host_addr.parse().expect("addr"),
+        host_port: host_port.try_into().expect("port"),
+        container_port: 80.try_into().expect("port"),
+    }
 }
 
 /// コンテナ `c1` の切り離し。
@@ -141,6 +162,14 @@ pub fn rejected_frames() -> Vec<(&'static str, Vec<u8>, PluginErrorCode)> {
             id: MessageId::new(1),
             body: body.to_owned(),
         }))
+    };
+    const PORT: &str =
+        r#"{"protocol":"tcp","host_addr":"192.0.2.10","host_port":8080,"container_port":80}"#;
+    let attach_with = |publish: &str| {
+        let body = format!(
+            r#"{{"request":{{"id":1,"body":{{"attach":{{"network":"web","container":"c1","address":null{publish}}}}}}}}}"#
+        );
+        bytes(Frame::new(body.into_bytes()))
     };
     let flip_last = |mut bytes: Vec<u8>| {
         *bytes.last_mut().expect("not empty") ^= 1;
@@ -178,6 +207,21 @@ pub fn rejected_frames() -> Vec<(&'static str, Vec<u8>, PluginErrorCode)> {
                     BTreeMap::from([("name", long_name.as_str())]),
                 )]),
             })),
+            PluginErrorCode::InvalidArgument,
+        ),
+        (
+            "attach without publish",
+            attach_with(""),
+            PluginErrorCode::InvalidArgument,
+        ),
+        (
+            "attach with 65 published ports",
+            attach_with(&format!(r#","publish":[{}]"#, vec![PORT; 65].join(","))),
+            PluginErrorCode::InvalidArgument,
+        ),
+        (
+            "attach with a zero port",
+            attach_with(&format!(r#","publish":[{}]"#, PORT.replace("8080", "0"))),
             PluginErrorCode::InvalidArgument,
         ),
         (

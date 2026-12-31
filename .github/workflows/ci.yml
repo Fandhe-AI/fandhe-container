@@ -2435,6 +2435,26 @@ jobs:
             grep -qF 'test result: ok. 1 passed; 0 failed;' "${log}"
           done
 
+      # RPC の要求からの公開つきの接続と、途中で失敗した接続の回収の実機前提テスト（同じファイルの `#[ignore]` 試験。
+      # NET-1・NET-3・SEC-1・REPAIR-4・#5838）。前提・包み方・照合は上のステップと同じで、上でビルドしたバイナリを使う。
+      # 期限の層: 試験ごとの補助 120 秒 × 2 件 = 240 秒 < ステップ 6 分。試験を足したら見直す（REPAIR-5）。
+      - name: plugin-net の公開つきの接続の実行（実機前提テスト・--ignored。NET-1・NET-3・#5838）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/plugin-net-bin-linux-build.json"
+          sel='select(.profile.test == true and .target.kind == ["test"] and .target.name == "bin_linux") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          for t in net3_5838_attach_publishes_ports_over_rpc \
+            net1_5838_failed_publishing_attach_is_reclaimed_over_rpc; do
+            log="${RUNNER_TEMP}/${t}.log"
+            scripts/run-with-deadline.sh --name "${t:0:48}" --deadline 120 --log "${log}" -- \
+              unshare -r -m -n -- "${bins}" --ignored --exact "${t}"
+            grep -qxF "test ${t} ... ok" "${log}"
+            grep -qF 'test result: ok. 1 passed; 0 failed;' "${log}"
+          done
+
       # production_launcher・rootless_file_owner・rootless_image_rootfs_remove・seccomp（`crates/core/tests/`。CORE-1・CORE-5・CORE-6・SEC-1・
       # SEC-4・SEC-5・#2376）と、rootless_launch・rootless・rootless_uid_mapping（core）・supervisor_bin_real（supervisor）・
       # start_stop_delete_real（cli）と、start_scope_real・delete_cgroup_real・start_recover_real（cli・#3105。下の専用ステップ）

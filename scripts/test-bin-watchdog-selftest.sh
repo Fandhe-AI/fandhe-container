@@ -136,10 +136,18 @@ for c in bash env cat tr cut grep sleep kill timeout head dirname setsid; do
   p="$(command -v "${c}" 2>/dev/null || true)"
   [ -n "${p}" ] && ln -sf "${p}" "${work}/min/${c}"
 done
+# cat は呼び出しを記録するスタブに差し替え、/proc/<pid>/stat を cat で読んでいないことも見る。全プロセスを何周も
+# 見る経路で 1 件ごとに cat を起こすと、並列の負荷の下で 5. の 12 秒の上限を超える。秒数では負荷に左右されるため、
+# 呼び出しの有無で照合する
+rm -f "${work}/min/cat"
+printf '#!%s\necho "$*" >>"%s"\nexec "%s" "$@"\n' "$(command -v bash)" "${work}/cat.log" "$(command -v cat)" >"${work}/min/cat"
+chmod +x "${work}/min/cat"
 rm -f "${work}/hang.pids"
 run "PATH=${work}/min" "${D}=2" -- "${target}" "${work}/hang.sh"
 expect_eq nops-rc 124 "$(rc)"
 expect_contains nops-diag "${work}/err" "ps not found"
+expect_contains nops-cat-stub-used "${work}/cat.log" "/comm" # 陽性対照: スタブが実際に使われている
+if grep -q '/stat$' "${work}/cat.log"; then fail "nops: /proc/<pid>/stat is read by spawning cat"; fi
 for p in $(cat "${work}/hang.pids" 2>/dev/null); do
   if kill -0 "${p}" 2>/dev/null; then fail "nops: descendant ${p} survived"; fi
 done

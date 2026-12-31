@@ -5,12 +5,15 @@
 
 use super::*;
 use fandhe_container_net::dns_helper::detach::{
-    ARG_LAUNCHER_CGROUP, HELPERS_SLICE, spawn_detached_dns_helper_in_scope,
+    ARG_LAUNCHER_CGROUP, HELPERS_SLICE, recover_dns_helper_in_scopes,
+    spawn_detached_dns_helper_in_scope,
 };
 use fandhe_container_net::network_store::NetworkLockGuard;
 
 /// `real` の起動元としての再実行の引数（`--scope-launcher-child <state_root> <systemd-run>`）。
 pub const ARG_SCOPE_LAUNCHER_CHILD: &str = "--scope-launcher-child";
+/// `leftover` の回収役としての再実行の引数（`--scope-recover-child <state_root>`）。
+pub const ARG_SCOPE_RECOVER_CHILD: &str = "--scope-recover-child";
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 /// 段 1 が居場所を理由に断るときの文言。
 const MISPLACED: &str = "was not placed in its own systemd scope";
@@ -121,6 +124,112 @@ pub fn launcher_child(args: &[std::ffi::OsString]) -> std::process::ExitCode {
     }
 }
 
+/// 次の特権操作の代わり。user manager の下の scope から、残ったヘルパーを探して止める。
+pub fn recover_child(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+    let Some(root) = args.get(2) else {
+        return std::process::ExitCode::from(2);
+    };
+    let store = NetworkStore::open(Path::new(root)).expect("open");
+    let name = NetworkName::new("dnsh").expect("name");
+    let g = store.lock_global_exclusive().expect("global");
+    let n = g.lock_network(&name).expect("net");
+    let got = recover_dns_helper_in_scopes(&n, Duration::from_secs(2), &NoopNetOpRecorder);
+    assert_eq!(
+        got.expect("recover"),
+        IntentRecovery::Recovered { stopped: 1 }
+    );
+    std::process::ExitCode::SUCCESS
+}
+
+/// 実行できる sh の台本を置く。
+fn script(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).expect("write");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(path, mode).expect("chmod");
+}
+
+/// 自分を user manager の新しい scope で再実行して待つ。シグナルで終われば `None`。
+fn in_scope(exe: &Path, args: &[&std::ffi::OsStr]) -> Result<Option<i32>, String> {
+    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").expect("uid"));
+    let mut cmd = Command::new(SYSTEMD_RUN);
+    cmd.args(["--user", "--scope", "--quiet", "--"])
+        .arg(exe)
+        .args(args)
+        .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
+        .stdin(Stdio::null());
+    crate::reap::run_within(&mut cmd, crate::reap::reap_within()).map(|st| st.code())
+}
+
+/// 起動の途中で起動元が SIGKILL され、ack を受けたヘルパーだけが残った場面。`other` は別のネットワークのヘルパー。
+/// 記録に pid が無いので、見つける手がかりは [`HELPERS_SLICE`] の下の列挙だけになる。
+fn leftover(exe: &Path, other: std::net::SocketAddrV4) {
+    let tmp = Tmp::new("scope-left");
+    let (store, name) = setup(&tmp);
+    let (wrap, out) = (tmp.0.join("wrap"), tmp.0.join("wrap.out"));
+    script(
+        &wrap,
+        &format!(
+            "exec {SYSTEMD_RUN} \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" -- \"$0.stage1\" \"$0\" \"$PPID\" \"$@\"\n"
+        ),
+    );
+    // 段 1 の出力を起動元へ渡さず、ack だけを代わりに送ってから起動元を止める。
+    script(
+        &tmp.0.join("wrap.stage1"),
+        "out=$1.out launcher=$2\nshift 8\necho \"$6\" >\"${out%.out}.nonce\"\nprintf 'ACK\\n' | \"$@\" >\"$out\"\nkill -KILL \"$launcher\"\n",
+    );
+    let stage2 = tmp.0.join("left.pid");
+    let _guard = KillGuard {
+        child: None,
+        stage2: stage2.clone(),
+        nonce_file: tmp.0.join("wrap.nonce"),
+    };
+    let code = in_scope(
+        exe,
+        &[
+            ARG_SCOPE_LAUNCHER_CHILD.as_ref(),
+            tmp.0.as_ref(),
+            wrap.as_ref(),
+        ],
+    );
+    let deadline = Instant::now() + crate::reap::reap_within();
+    let (pid, listen) = loop {
+        let text = std::fs::read_to_string(&out).unwrap_or_default();
+        let field = |p: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(p))
+                .map(str::to_owned)
+        };
+        if let Some(pid) = field("SPAWN ") {
+            std::fs::write(&stage2, &pid).expect("write");
+            if let Some(listen) = field("READY ") {
+                break (
+                    pid.parse::<u32>().expect("pid"),
+                    listen.parse().expect("addr"),
+                );
+            }
+        }
+        assert!(Instant::now() < deadline, "{code:?}: no helper: {text:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(code, Ok(None), "the launcher must be killed");
+    let own = cgroup_of(&pid.to_string());
+    assert!(answers(listen), "the leftover helper must answer");
+    {
+        let g = store.lock_global_exclusive().expect("global");
+        let n = g.lock_network(&name).expect("net");
+        let intent = n.read_dns_helper_intent().expect("read").expect("intent");
+        assert_eq!(intent.identity(), None);
+        assert_eq!(n.read_dns_helper().expect("read"), None);
+    }
+    let code = in_scope(exe, &[ARG_SCOPE_RECOVER_CHILD.as_ref(), tmp.0.as_ref()]);
+    assert_eq!(code, Ok(Some(0)), "recovery failed");
+    assert!(gone(pid) && cgroup_gone(&own), "leftover must be gone");
+    let g = store.lock_global_exclusive().expect("global");
+    let n = g.lock_network(&name).expect("net");
+    assert_eq!(n.read_dns_helper_intent().expect("read"), None);
+    assert!(answers(other), "other network's helper must survive");
+}
+
 /// 途中で落ちても、記録に残ったヘルパーを止める。
 struct StopOnDrop<'a, 'b>(&'a NetworkLockGuard<'b>);
 impl Drop for StopOnDrop<'_, '_> {
@@ -143,18 +252,18 @@ fn cgroup_gone(path: &str) -> bool {
 }
 
 /// 起動元の scope が消えた後もヘルパーが [`HELPERS_SLICE`] の下の別の scope で応答し、記録で止めると scope も消える。
+/// その間に、起動の途中で残った別のヘルパーを回収する（[`leftover`]）。
 /// scope へ移さない偽の `systemd-run` では、段 1 が居場所を理由に断り、ヘルパーは残らない。
 pub fn real(exe: &Path) {
-    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").expect("uid"));
     let launch = |root: &Path, systemd_run: &Path| {
-        let mut cmd = Command::new(SYSTEMD_RUN);
-        cmd.args(["--user", "--scope", "--quiet", "--"])
-            .arg(exe)
-            .arg(ARG_SCOPE_LAUNCHER_CHILD)
-            .args([root, systemd_run])
-            .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
-            .stdin(Stdio::null());
-        crate::reap::run_within(&mut cmd, crate::reap::reap_within()).map(|st| st.code())
+        in_scope(
+            exe,
+            &[
+                ARG_SCOPE_LAUNCHER_CHILD.as_ref(),
+                root.as_ref(),
+                systemd_run.as_ref(),
+            ],
+        )
     };
 
     let tmp = Tmp::new("scope-real");
@@ -171,7 +280,8 @@ pub fn real(exe: &Path) {
     let pid = rec.identity().pid;
     assert_eq!(&read_identity(pid).expect("alive"), rec.identity());
     let listen = std::fs::read_to_string(tmp.0.join("helper-listen")).expect("listen");
-    assert!(answers(listen.parse().expect("addr")), "must answer");
+    let listen = listen.parse().expect("addr");
+    assert!(answers(listen), "must answer");
     let own = cgroup_of(&pid.to_string());
     assert!(cgroup_dir(&own).is_dir(), "{own}");
     let (slice, scope) = own.rsplit_once('/').expect("scope");
@@ -179,6 +289,7 @@ pub fn real(exe: &Path) {
         slice.ends_with(&format!("/{HELPERS_SLICE}")) && scope.ends_with(".scope"),
         "{own}"
     );
+    leftover(exe, listen);
     let stopped = stop_recorded_dns_helper(&n, &NoStopRequest, &NoopNetOpRecorder);
     assert_eq!(stopped.expect("stop"), StopOutcome::Killed);
     assert!(gone(pid) && cgroup_gone(&own), "helper scope must be gone");
@@ -190,13 +301,10 @@ pub fn real(exe: &Path) {
     let tmp = Tmp::new("scope-fake");
     let (store, name) = setup(&tmp);
     let fake = tmp.0.join("fake-systemd-run");
-    std::fs::write(
+    script(
         &fake,
-        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\" 2>\"$0.err\"\n",
-    )
-    .expect("write");
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-    std::fs::set_permissions(&fake, mode).expect("chmod");
+        "while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\" 2>\"$0.err\"\n",
+    );
     let code = launch(&tmp.0, &fake);
     let g = store.lock_global_exclusive().expect("global");
     let n = g.lock_network(&name).expect("net");
@@ -205,5 +313,7 @@ pub fn real(exe: &Path) {
     let why = std::fs::read_to_string(tmp.0.join("fake-systemd-run.err")).expect("stderr");
     assert!(why.contains(MISPLACED), "{why}");
     assert_eq!(n.read_dns_helper().expect("read"), None);
-    println!("dns_helper_process: scope_real ok outlives_launcher=true unmoved=refused");
+    println!(
+        "dns_helper_process: scope_real ok outlives_launcher=true leftover=recovered unmoved=refused"
+    );
 }

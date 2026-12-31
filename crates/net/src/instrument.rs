@@ -88,7 +88,7 @@ pub enum NetOpKind {
     NetworkStoreDnsHelperWrite,
     /// DNS ヘルパーの記録の削除（NET-5・NET-7・REPAIR-4）。
     NetworkStoreDnsHelperRemove,
-    /// 起動窓の意図記録の回収（`recover_dns_helper_intent`。NET-5・NET-7・REPAIR-4）。
+    /// 起動窓の意図記録の回収（`recover_dns_helper_in_scopes`・`recover_dns_helper_intent`。NET-5・NET-7・REPAIR-4）。
     DnsHelperRecover,
     /// DNS ヘルパーへの `Reload` の送信と `Loaded` の待ち（`reload_dns_helper`。制御 UDS。NET-5・REPAIR-4）。
     DnsHelperReload,

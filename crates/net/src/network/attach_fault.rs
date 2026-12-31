@@ -19,6 +19,7 @@
 use std::net::Ipv4Addr;
 use std::path::Path;
 
+use super::attach_claim::CreatedPin;
 use super::{
     AttachOps, AttachStep, EndpointId, HostIpv4Addrs, NetnsFailure, NftApplyFailure, PortPublish,
     PublishedListeners, RuleHandlePair, UnpinFailure, VethCreated,
@@ -125,6 +126,9 @@ impl<O: AttachOps> AttachOps for FaultyAttachOps<O> {
         owner_token: &str,
     ) -> Result<(Self::Netns, (u64, u64)), NetnsFailure> {
         self.inner.create_netns(dir, id, owner_token)
+    }
+    fn created_pin(&self, ns: &Self::Netns) -> Option<CreatedPin> {
+        self.inner.created_pin(ns)
     }
     fn unpin_netns(&self, ns: Self::Netns) -> Result<(), UnpinFailure<Self::Netns>> {
         match self.fault.unpin {

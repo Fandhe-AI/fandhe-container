@@ -103,6 +103,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use attach_claim::CreatedPin;
 pub use attach_claim::FailedAttachClaim;
 #[cfg(all(feature = "attach-fault-test-support", target_os = "linux"))]
 pub use attach_fault::{AttachFault, AttachFaultPoint, attach_container_with_fault_for_test};
@@ -1415,7 +1416,7 @@ pub struct AttachedContainer<N> {
     pub published_ports: Vec<PublishedPort>,
     /// 接続時に固定した pin とその置き場の識別子（回収用。切り離しの請求書はこれを使い、現在のパスから採り直さない。
     /// pin が作り直された場合に新世代の pin を指さないため。NET-1）。特定できなければ `None`。
-    pub(crate) pin_identity: Option<attach_claim::CreatedPin>,
+    pub(crate) pin_identity: Option<CreatedPin>,
 }
 
 impl<N> AttachedContainer<N> {
@@ -1504,7 +1505,7 @@ struct AttachOwner {
     endpoint: EndpointId,
     generation: String,
     /// 失敗の時点で控えた取り残し pin とその置き場の識別子（請求書の生成時に採り直さない）。
-    pin: Option<attach_claim::CreatedPin>,
+    pin: Option<CreatedPin>,
 }
 
 /// コンテナ接続の失敗（元のエラー・失敗手順・ロールバック結果。ERR-1）。
@@ -1707,6 +1708,8 @@ pub(crate) trait AttachOps {
         id: &EndpointId,
         owner_token: &str,
     ) -> Result<(Self::Netns, (u64, u64)), NetnsFailure>;
+    /// pin を作ったときに控えた、pin と置き場の識別子（取り残しの請求書に載せる。パスからは採り直さない）。
+    fn created_pin(&self, ns: &Self::Netns) -> Option<CreatedPin>;
     /// pin を外す（umount → ファイル削除）。失敗時は `ns` を [`UnpinFailure`] で返し、呼び出し側が
     /// 再試行できるようにする。
     fn unpin_netns(&self, ns: Self::Netns) -> Result<(), UnpinFailure<Self::Netns>>;
@@ -1780,8 +1783,8 @@ fn rollback_netns<O: AttachOps>(
 ) {
     match ops.unpin_netns(ns) {
         Ok(()) => report.removed.push(AttachResource::Netns(pin.to_owned())),
-        // ハンドルはここで手放すが、pin のマウントは fd と独立に残るため、同じプロセス内なら報告した
-        // pin パスから `netns::unpin_path`（公開・冪等。所有記録のある pin だけを扱う）で解除をやり直せる。
+        // ハンドルはここで手放すが、pin のマウントは fd と独立に残る。解除のやり直しは、作成時の識別子を
+        // 載せた請求書（`ContainerAttachError::reclaim_claim`）で行う。
         Err(UnpinFailure { error, netns }) => {
             drop(netns);
             let state = if is_indeterminate(error.code()) {
@@ -1885,8 +1888,9 @@ fn attach_with_source<O: AttachOps>(
     ports: &mut PortRegistry,
     generation: &str,
 ) -> Result<AttachedContainer<O::Netns>, AttachFailure<O::Netns>> {
-    let fail = |error, step, rollback: AttachRollbackReport| {
-        // 取り残した pin の識別子は、この失敗の時点で控える（請求書の生成時に採り直さない。NET-1）。
+    let fail = |error, step, rollback: AttachRollbackReport, created: Option<CreatedPin>| {
+        // 取り残した pin の識別子は、作成時に控えた値を使う（置き場が動いた後のパスからは採れない）。
+        // ハンドルを得る前の失敗だけは、この時点のパスから控える（請求書の生成時に採り直さない。NET-1）。
         let pin = rollback
             .leftover
             .iter()
@@ -1894,7 +1898,7 @@ fn attach_with_source<O: AttachOps>(
                 AttachResource::Netns(path) => Some(path.as_path()),
                 _ => None,
             })
-            .and_then(attach_claim::pin_identity_of);
+            .and_then(|path| created.or_else(|| attach_claim::pin_identity_of(path)));
         ContainerAttachError {
             error,
             step,
@@ -1920,6 +1924,7 @@ fn attach_with_source<O: AttachOps>(
                 ),
                 AttachStep::CreateNetns,
                 AttachRollbackReport::default(),
+                None,
             ),
             source,
         )));
@@ -1965,7 +1970,7 @@ fn attach_with_source<O: AttachOps>(
         Ok(v) => v,
         Err((e, step)) => {
             return Err(Box::new((
-                fail(e, step, AttachRollbackReport::default()),
+                fail(e, step, AttachRollbackReport::default(), None),
                 source,
             )));
         }
@@ -1985,12 +1990,13 @@ fn attach_with_source<O: AttachOps>(
                     report.leftover.push((AttachResource::Netns(pin), state));
                 }
                 return Err(Box::new((
-                    fail(f.error, AttachStep::CreateNetns, report),
+                    fail(f.error, AttachStep::CreateNetns, report, None),
                     None,
                 )));
             }
         },
     };
+    let created = ops.created_pin(&netns);
     let give_back = |netns: O::Netns| PreparedNetns {
         netns,
         pin_dir_id,
@@ -2007,7 +2013,7 @@ fn attach_with_source<O: AttachOps>(
                 rollback_netns(ops, netns, &pin, &mut report);
                 None
             };
-            Box::new((fail(error, step, report), back))
+            Box::new((fail(error, step, report, created.clone()), back))
         };
 
     let veth_created = match ops.create_veth(names.host(), names.peer()) {
@@ -2160,7 +2166,7 @@ fn attach_with_source<O: AttachOps>(
                         .push((AttachResource::Address(address), ResourceState::Unknown));
                 }
             }
-            return Err(Box::new((fail(f.error, f.step, report), back)));
+            return Err(Box::new((fail(f.error, f.step, report, created), back)));
         }
     };
     ops.release_netns_socket(&mut netns);
@@ -2549,6 +2555,14 @@ impl AttachOps for LinuxAttachOps<'_> {
             self.timeout,
             self.route.recorder(),
         )
+        .inspect(|_| {
+            #[cfg(feature = "attach-fault-test-support")]
+            netns::run_after_pin_hook();
+        })
+    }
+
+    fn created_pin(&self, ns: &ContainerNetns) -> Option<CreatedPin> {
+        Some(ns.created_pin().clone())
     }
 
     fn unpin_netns(&self, ns: ContainerNetns) -> Result<(), UnpinFailure<ContainerNetns>> {
@@ -4219,6 +4233,8 @@ mod attach_tests {
         fail_move: Option<NetErrorCode>,
         delete_err: Option<NetErrorCode>,
         unpin_fails: bool,
+        /// ハンドルが控えている pin の識別子（None は識別子を持たない模型）。
+        created_pin: Option<CreatedPin>,
         /// netns 内の手順名（`ns_index_lo` 等）のうち失敗させるもの。
         fail_ns: Option<&'static str>,
         /// ポート公開の失敗（原因・バッチ結果）。
@@ -4264,6 +4280,9 @@ mod attach_tests {
                 }),
                 None => Ok(((), (8, 9))),
             }
+        }
+        fn created_pin(&self, (): &()) -> Option<CreatedPin> {
+            self.created_pin.clone()
         }
         fn unpin_netns(&self, (): ()) -> Result<(), UnpinFailure<()>> {
             self.rec("unpin_netns");
@@ -4769,7 +4788,7 @@ mod attach_tests {
         let mut e = e;
         // 失敗の時点で控えた pin があれば、その置き場・boot ID ごと v4 で載る（NET-1・SEC-1・#6059）。
         let boot = "00000000-0000-4000-8000-000000000001";
-        e.owner.as_mut().unwrap().pin = Some(attach_claim::CreatedPin {
+        e.owner.as_mut().unwrap().pin = Some(CreatedPin {
             id: attach_claim::TEST_PIN,
             dir: (9, 10),
             boot: Some(crate::dns_helper::identity::BootId::new(boot).unwrap()),
@@ -4794,6 +4813,30 @@ mod attach_tests {
 
         e.rollback.leftover.clear();
         assert_eq!(e.reclaim_claim(), None);
+    }
+
+    /// NET-1・SEC-1・#6107: unpin に失敗した接続の請求書は、払い出しの前後のどちらの失敗でも、作成時に控えた pin と
+    /// 置き場の識別子を持つ（pin のパスは実在せず、パスからは採れない）。
+    #[test]
+    fn net1_6107_claim_carries_the_pin_recorded_at_creation() {
+        for (fail_master, fail_ns) in [(true, None), (false, Some("ns_route"))] {
+            let f = Fake {
+                fail_master,
+                fail_ns,
+                unpin_fails: true,
+                created_pin: Some(CreatedPin {
+                    id: attach_claim::TEST_PIN,
+                    dir: (9, 10),
+                    boot: None,
+                }),
+                ..Default::default()
+            };
+            let e = attach_container_with(&f, &spec("c1"), &mut ipam(), &mut PortRegistry::new())
+                .unwrap_err();
+            let record = e.reclaim_claim().unwrap().to_record();
+            assert!(record.contains("\npin=1:2:3\n"), "{record}");
+            assert!(record.contains("\npin-dir=9:10\n"), "{record}");
+        }
     }
 
     /// NET-1: veth の AlreadyExists は他者のリソースなので削除せず、netns だけ戻す。

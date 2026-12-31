@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 15 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 16 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -21,7 +21,7 @@ use fandhe_container_core::traits::{
 };
 use fandhe_container_net::error::NetErrorCode;
 use fandhe_container_net::netlink_route::IpPrefix;
-use fandhe_container_net::netns::reuse_netns_id_of_for_test;
+use fandhe_container_net::netns::{reuse_netns_id_of_for_test, run_after_next_pin_for_test};
 use fandhe_container_net::network::{
     FailedAttachClaim, FailedCreateClaim, NetworkName, NetworkResourceNames, PortProtocol,
     PortPublish,
@@ -1042,6 +1042,104 @@ impl Rpc {
             self.0
                 .delete_network(&DeleteNetworkRequest::new(Self::web())),
         )
+    }
+}
+
+/// NET-1・SEC-1・REPAIR-4・#6107（実機前提）: 接続の途中で置き場が動き、その接続が失敗したら、外せていない pin を
+/// 片付いたと答えず、再接続・削除・切り離しを断る。アドレスの払い出しの前の失敗なら、置き場を元へ戻した後の切り離しで
+/// 片付く。置き場が動かない失敗は、今までどおり元の分類で返り、何も残さない。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #6107"]
+fn net1_6107_failed_attach_in_a_moved_directory_is_not_reported_as_cleaned() {
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    let rpc = Rpc::new(&root);
+    let (pins, moved) = (netns_dir(&root), root.with_extension("moved"));
+    assert_eq!(rpc.create(), Ok(()));
+    assert_eq!(rpc.attach(), Ok(()));
+    let peer = links(VETH_PREFIX)[0].replacen(VETH_PREFIX, "fcvp", 1);
+    assert_eq!(rpc.detach(), Ok(()));
+
+    // netns の中に先に置いて失敗させるもの: 同じ名前の link（アドレスの払い出しの前）と、既定の経路（払い出しの後）。
+    let same_name = format!("ip link add {peer} type veth peer name zz1");
+    let default_route = "ip link add zz0 type veth peer name zz1; ip addr add 10.99.0.1/24 dev zz0; \
+                         ip link set zz0 up; ip route add default via 10.99.0.2";
+    // 取り残しの件数は pin と、払い出しの後ならアドレス。
+    for (obstacle, left) in [(same_name.as_str(), 1), (default_route, 2)] {
+        let fail_attach = |move_directory: bool| {
+            let (pins, moved) = (pins.clone(), moved.clone());
+            let obstacle = obstacle.to_owned();
+            run_after_next_pin_for_test(move || {
+                let netns = format!("--net={}", pins.join("c1").display());
+                run("nsenter", &[&netns, "sh", "-ec", &obstacle]);
+                if move_directory {
+                    std::fs::rename(&pins, &moved).expect("move the directory");
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&pins)
+                        .expect("new directory");
+                }
+            });
+            rpc.attach().expect_err("attach")
+        };
+        let (code, message) = fail_attach(false);
+        assert_eq!(code, traits::ErrorCode::AlreadyExists, "{message}");
+        assert!(!message.contains("left behind"), "{message}");
+        assert_c1_is_gone(&root);
+        assert_eq!(rpc.attach(), Ok(()));
+        assert_eq!(rpc.detach(), Ok(()));
+
+        assert_eq!(
+            fail_attach(true),
+            (
+                traits::ErrorCode::Internal,
+                format!("{message} (ALREADY_EXISTS); {left} resource(s) left behind")
+            )
+        );
+        let refused =
+            |message: &str| Err((traits::ErrorCode::FailedPrecondition, message.to_owned()));
+        assert_eq!(
+            rpc.attach(),
+            refused("endpoint has a pending reclaim record")
+        );
+        assert_eq!(rpc.delete(), refused("network has pending reclaim records"));
+        // 払い出しの後の失敗はアドレスの隔離を伴い、置き場に依らず手での回収になる（置き場が動かない取り残しと同じ）。
+        let reason = match left {
+            1 => "netns directory not proven (FAILED_PRECONDITION)",
+            _ => "address or port rules are held",
+        };
+        let manual = format!(
+            "endpoint has a pending reclaim record: unfinished attach left resources: {reason}; \
+             manual reclaim required (FAILED_PRECONDITION)"
+        );
+        assert_eq!(rpc.detach(), refused(&manual));
+        // 外せていない pin はマウントされたまま残り、請求書は、その pin と動く前の置き場を指す。
+        let own = std::fs::metadata("/proc/self/ns/net").expect("own netns");
+        let pin = std::fs::metadata(moved.join("c1")).expect("pin");
+        assert_eq!(pin.dev(), own.dev(), "the pin is still mounted");
+        let directory = std::fs::metadata(&moved).expect("directory");
+        let claim = with_guard(&root, |guard| {
+            guard.reclaim_records().expect("reclaim").attach[0].to_record()
+        });
+        let pin_dir = format!("\npin-dir={}:{}\n", directory.dev(), directory.ino());
+        assert!(claim.contains(&pin_dir), "{claim}");
+        let owned = std::fs::read_to_string(moved.join(".owned/c1")).expect("ownership record");
+        let field = |key| owned.lines().find_map(|l| l.strip_prefix(key)).expect(key);
+        let pin = format!("\npin={}:{}\n", field("file="), field("serial="));
+        assert!(claim.contains(&pin), "{claim}");
+
+        std::fs::remove_dir(&pins).expect("nothing was created in the new directory");
+        std::fs::rename(&moved, &pins).expect("move the directory back");
+        if left > 1 {
+            assert_eq!(rpc.detach(), refused(&manual));
+            continue;
+        }
+        assert_eq!(rpc.detach(), Ok(()));
+        assert_c1_is_gone(&root);
+        assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
+        assert_eq!(rpc.attach(), Ok(()));
+        assert_eq!(rpc.detach(), Ok(()));
     }
 }
 

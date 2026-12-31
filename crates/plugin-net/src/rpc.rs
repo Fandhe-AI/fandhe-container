@@ -17,6 +17,7 @@ use fandhe_container_core::traits::{
     AttachRequest, AttachResponse, ContainerId, CreateNetworkRequest, DeleteNetworkRequest,
     DetachRequest, DetachResponse, IpCidr, NetworkName, NetworkPlugin, TraitError,
 };
+use fandhe_container_net::network::PortPublish;
 use fandhe_container_plugin::frame_loop::TypedRequestHandler;
 use fandhe_container_plugin::{
     NetworkAttachBody, NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkNameBody,
@@ -33,7 +34,14 @@ pub trait RpcNetwork: NetworkPlugin {
     ///
     /// 冪等ではない。接続の記録が残るコンテナには `AlreadyExists` を返し、やり直しは切り離してから行う。1 つのコンテナが
     /// つなげるネットワークは 1 つで、別のネットワークにつながっているときも `AlreadyExists`（先にそちらから切り離す）。
-    fn attach_member(&self, req: &AttachRequest) -> Result<AttachResponse, TraitError>;
+    ///
+    /// `publishes` は接続の中で投入する公開。1 つでも通らなければ接続ごと失敗させる。記録済みの公開と受け口が重なれば
+    /// `AlreadyExists`、記録と照合しきれなければ何も作らずに `FailedPrecondition`（NET-3）。
+    fn attach_member(
+        &self,
+        req: &AttachRequest,
+        publishes: &[PortPublish],
+    ) -> Result<AttachResponse, TraitError>;
 
     /// 切り離して netns を消す。接続していなければ（2 回目を含む）`NotFound`。途中で落ちた接続と、失敗した接続の残り
     /// （請求書）も消すが、自分のものと証明できない記録の分は消さずに `FailedPrecondition`（手動回収）。請求書と意図記録は
@@ -82,7 +90,8 @@ impl<P: RpcNetwork> NetworkRpcHandler<P> {
                 if let Some(address) = address {
                     req = req.with_address(core_cidr(address)?);
                 }
-                let status = self.plugin.attach_member(&req).map_err(rpc_error)?;
+                // 要求の形にまだ公開の欄が無い（REPAIR-3・#5838）。
+                let status = self.plugin.attach_member(&req, &[]).map_err(rpc_error)?;
                 attached_body(network, container, &status)
                     .map(NetworkResponse::Attached)
                     .ok_or_else(invalid_status)

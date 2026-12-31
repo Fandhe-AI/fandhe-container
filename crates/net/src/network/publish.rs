@@ -202,13 +202,13 @@ type ListenerOwner = (NetworkName, EndpointId);
 /// `reserve` の前に自分で `rebuild_port_registry_recorded` を呼ぶこと。`reserve` の製品の呼び出し元は、直前に
 /// カーネル dump の照合（`ensure_no_listener_conflict`）を通すこと（NET-3・REPAIR-4）。
 ///
-/// 結線する側（#3074 の supervisor・#3075 の plugin-cri）は [`PortRegistry::awaiting_rebuild`] または
+/// 記録つきで公開する側は [`PortRegistry::awaiting_rebuild`]（plugin-net が使う）または
 /// [`PortRegistry::with_shared_file_awaiting_rebuild`] で作る。この「組み直し待ち」の予約表は、
 /// `rebuild_port_registry_recorded`（Linux 限定）を 1 回通るまで、受け口を伴う `reserve` を
 /// `FailedPrecondition` で断る（型での拒否・既定の変更・共有ファイルへの印の記録は採らない。
 /// 判断は `docs/design/network-wiring.md`「Issue #3477 の実装メモ」）。`new()`・`with_shared_file()` は待ち状態にしない。
 /// 非 Linux には組み直しの関数が無いため、待ち状態の予約表は受け口を伴う予約を通さない（net の DNAT 公開は Linux 限定）。
-/// 待ち状態の構築口はまだどの製品経路にも結線していない（REPAIR-3。結線は #3074・#3075）。
+/// plugin-cri と、共有ファイルを使う待ち状態の構築口は未結線（REPAIR-3・#3075）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PortRegistry {
     owners: HashMap<ListenerKey, ListenerOwner>,

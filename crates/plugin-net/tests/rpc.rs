@@ -20,7 +20,7 @@ use fandhe_container_core::traits::{
     TraitError,
 };
 use fandhe_container_net::netlink_route::IpPrefix;
-use fandhe_container_net::network::{EndpointId, NetworkName as NetName};
+use fandhe_container_net::network::{EndpointId, NetworkName as NetName, PortPublish};
 use fandhe_container_plugin::frame_loop::{LoopExit, serve_typed_until};
 use fandhe_container_plugin::{
     JsonLinesPeerAuthObserver, NetworkAttachedBody, NetworkBody, NetworkMemberBody,
@@ -146,7 +146,12 @@ impl NetworkPlugin for FakeNetwork {
 }
 
 impl RpcNetwork for FakeNetwork {
-    fn attach_member(&self, req: &AttachRequest) -> Result<AttachResponse, TraitError> {
+    fn attach_member(
+        &self,
+        req: &AttachRequest,
+        publishes: &[PortPublish],
+    ) -> Result<AttachResponse, TraitError> {
+        assert_eq!(publishes, [], "the request has no field for ports yet");
         if let Some(a) = req.address() {
             let message = format!("address {}/{}", a.addr(), a.prefix_len());
             return Err(TraitError::new(ErrorCode::Unimplemented, message));

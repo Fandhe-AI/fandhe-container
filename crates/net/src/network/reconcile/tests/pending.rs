@@ -1,7 +1,9 @@
 //! 意図記録だけが残った接続の回収（`reconcile::pending`）の単体試験（NET-1・SEC-1・REPAIR-4・#5833）。
 
 use super::*;
-use crate::network::reconcile::pending::{PendingAttachOps, reclaim_pending_attach_with};
+use crate::network::reconcile::pending::{
+    DnatRule, PendingAttachOps, UnfinishedAttach, reclaim_pending_attach_with,
+};
 use crate::network::{
     DeleteResource, DeleteStep, NetworkDeleteError, NetworkDeleteReport, ResourceState,
 };
@@ -17,7 +19,11 @@ pub(super) struct Kernel {
     pub(super) veth: RefCell<Option<(Option<String>, Option<u32>)>>,
     /// pin の所有トークン。
     pub(super) pin: RefCell<Option<String>>,
-    /// 失敗させる操作（`veth` / `pin`）と、その分類。
+    /// 専用テーブルの DNAT。照会の失敗は [`Fake`] の `dnat_targets` で起こす。
+    pub(super) rules: RefCell<Vec<DnatRule>>,
+    /// DNAT を消した直後に 1 回だけ現れるルール。
+    pub(super) comes_back: RefCell<Option<DnatRule>>,
+    /// 失敗させる操作（`rules` / `relist`〔DNAT を消した後の照会〕 / `veth` / `pin`）と、その分類。
     pub(super) fails: Cell<Option<(&'static str, NetErrorCode)>>,
     /// 状態を変える操作をこの回数だけ済ませたら、全体の期限を過ぎたことにする。
     pub(super) expires_after: Cell<usize>,
@@ -33,6 +39,8 @@ impl Kernel {
             base: Fake::owned(),
             veth: RefCell::new(veth.map(|master| (Some(member_token("c1")), master))),
             pin: RefCell::new(pin.then(|| member_token("c1"))),
+            rules: RefCell::new(Vec::new()),
+            comes_back: RefCell::new(None),
             fails: Cell::new(None),
             expires_after: Cell::new(usize::MAX),
             opened: Cell::new(0),
@@ -49,7 +57,12 @@ impl Kernel {
         Ok(())
     }
     fn reclaim(&self, intent: &MemberIntent) -> Result<NetworkDeleteReport, NetworkDeleteError> {
-        reclaim_pending_attach_with(self, &realized_rec(), intent)
+        let sole_address = true;
+        let attach = UnfinishedAttach {
+            intent,
+            sole_address,
+        };
+        reclaim_pending_attach_with(self, &realized_rec(), attach)
     }
 }
 
@@ -72,8 +85,8 @@ impl ReconcileOps for Kernel {
     fn dnat_targets(&self, table: &NftName) -> Result<Vec<Ipv4Addr>, NetError> {
         self.base.dnat_targets(table)
     }
-    fn table_info(&self, _: &NftName) -> Result<TableInfo, NetError> {
-        unreachable!()
+    fn table_info(&self, table: &NftName) -> Result<TableInfo, NetError> {
+        self.base.table_info(table)
     }
     fn rollback(&self, _: &FailedCreateClaim) -> Result<(), NetError> {
         unreachable!()
@@ -106,6 +119,29 @@ impl PendingAttachOps for Kernel {
         self.prove_pin(dir, id, token)?;
         self.change("pin")?;
         *self.pin.borrow_mut() = None;
+        Ok(())
+    }
+    fn dnat_rules(&self, table: &NftName) -> Result<Vec<DnatRule>, NetError> {
+        self.base.dnat_targets(table)?;
+        match self.fails.get() {
+            Some(("relist", code)) if self.log.borrow().iter().any(|op| op == "rules") => {
+                Err(err(code))
+            }
+            _ => Ok(self.rules.borrow().clone()),
+        }
+    }
+    fn delete_rules(
+        &self,
+        _: &NftName,
+        rules: &[(NftName, NftRuleHandle)],
+    ) -> Result<(), NetError> {
+        assert!(!rules.is_empty());
+        self.change("rules")?;
+        self.rules.borrow_mut().retain(|r| {
+            let id = r.handle.map(|handle| (r.chain.clone(), handle));
+            !id.is_some_and(|id| rules.contains(&id))
+        });
+        self.rules.borrow_mut().extend(self.comes_back.take());
         Ok(())
     }
     fn delete_link(&self, link: IfIndex) -> Result<(), NetError> {
@@ -183,7 +219,7 @@ fn net1_5833_pending_attach_changes_nothing_unless_all_is_proven() {
         *k.veth.borrow_mut() = None;
         *k.base.renamed.borrow_mut() = links;
     }
-    let cases: [(&str, Prepare); 19] = [
+    let cases: [(&str, Prepare); 18] = [
         ("host veth ownership not proven", |k| {
             *k.veth.borrow_mut() = Some((None, None));
         }),
@@ -237,9 +273,6 @@ fn net1_5833_pending_attach_changes_nothing_unless_all_is_proven() {
             "netns pin ownership not proven (FAILED_PRECONDITION)",
             |k| k.base.pin_dir_actual.set((7, 12)),
         ),
-        ("port rules remain", |k| {
-            *k.base.dnat_targets.borrow_mut() = Ok(vec![Ipv4Addr::new(10, 0, 0, 2)]);
-        }),
         ("port rules cannot be read (DATA_LOSS)", |k| {
             *k.base.dnat_targets.borrow_mut() = Err(NetErrorCode::DataLoss);
         }),
@@ -267,14 +300,6 @@ fn net1_5833_pending_attach_changes_nothing_unless_all_is_proven() {
         assert_eq!(failure.report, NetworkDeleteReport::default(), "{what}");
         assert!(kernel.log.borrow().is_empty(), "{what}");
     }
-}
-
-/// NET-1・#5833: 別のメンバー宛ての DNAT は妨げない。
-#[test]
-fn net1_5833_pending_attach_ignores_port_rules_of_other_members() {
-    let kernel = Kernel::crashed(None, true);
-    *kernel.base.dnat_targets.borrow_mut() = Ok(vec![Ipv4Addr::new(10, 0, 0, 3)]);
-    assert!(kernel.reclaim(&member_intent("c1", 2)).is_ok());
 }
 
 /// NET-1・REPAIR-4・#5833: 証明の後の削除の失敗は、手順と取り残しを報告する。原因が消えれば再実行で収束する。

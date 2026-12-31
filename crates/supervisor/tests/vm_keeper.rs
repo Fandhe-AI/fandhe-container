@@ -34,6 +34,8 @@
 //! - P: 本番の `PluginVm` と偽の plugin（試験バイナリの複製）で、死活確認の失敗の後に `vm_keeper_backend_exit` が 1 行だけ
 //!   残る。応答せずに終了コード 7 で終わった plugin と、生きたまま接続だけを閉じた plugin と、id の違う応答（違反）を
 //!   返して生き続ける plugin の 3 つ。stderr の本文は出ず、もう一度止めても行は増えない（#5340・#5639）
+//! - Q: 残骸の掃除に失敗する置き場で、stderr が満杯でも保持役が VM を起動でき、掃除の失敗の行が後で 1 行だけ出る。
+//!   VM を起動できない道・本番の入口（`<印>.main` で `run_main`）・ログを差し込めない道でも 1 行だけ残る（REPAIR-4・#6108）
 //!
 //! 全体の watchdog（別スレッド）が期限を超えたら `WATCHDOG EXPIRED` と終了コード 124 で失敗する。
 
@@ -58,7 +60,9 @@ fn main() -> std::process::ExitCode {
 mod unix {
     use std::fs::File;
     use std::io;
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
     use std::time::{Duration, Instant};
@@ -81,7 +85,7 @@ mod unix {
     };
     use fandhe_container_supervisor::vm_keeper::{
         KeeperConfig, PluginVm, RELAY_QUEUE_CAP, VmLifecycle, VmStopOutcome, install_keeper_log,
-        run,
+        run, run_main,
     };
 
     use super::test_root::{TestRoot, test_root_at};
@@ -293,10 +297,17 @@ mod unix {
                 return ExitCode::from(2);
             }
         };
-        if Path::new(marker).with_extension("plugin").exists() {
+        let mut vm = RecordingVm(PathBuf::from(marker));
+        if vm.flag("presink") {
+            let _ =
+                stderr_sink::stderr().emit(b"vm_keeper child: sink used before start\n".to_vec());
+        }
+        if vm.flag("main") {
+            return run_main(["--base".into(), base.into()].into_iter());
+        }
+        if vm.flag("plugin") {
             return plugin_vm_child(&config, Path::new(base));
         }
-        let mut vm = RecordingVm(PathBuf::from(marker));
         if vm.flag("withlog") {
             let installed = RuntimeDir::ensure_under(Path::new(base))
                 .map_err(|e| e.to_string())
@@ -305,10 +316,6 @@ mod unix {
                 eprintln!("vm_keeper child: install log: {e}");
                 return ExitCode::from(2);
             }
-        }
-        if vm.flag("presink") {
-            let _ =
-                stderr_sink::stderr().emit(b"vm_keeper child: sink used before start\n".to_vec());
         }
         let code = match run(&config, Path::new(base), &mut vm) {
             Ok(_) => ExitCode::SUCCESS,
@@ -377,8 +384,11 @@ mod unix {
     }
 
     fn spawn_raw(stderr: &Path, base: &Path, grace_ms: u64, marker: &Path) -> io::Result<Child> {
+        spawn_with(File::create(stderr)?.into(), base, grace_ms, marker)
+    }
+
+    fn spawn_with(stderr: Stdio, base: &Path, grace_ms: u64, marker: &Path) -> io::Result<Child> {
         let exe = std::env::current_exe()?;
-        let file = File::create(stderr)?;
         let mut cmd = Command::new(exe);
         // `<印>.plugin` は plugin の発見の起点（`XDG_DATA_HOME`）を中身に持つ（シナリオ P）。
         if let Ok(data_home) = std::fs::read_to_string(marker.with_extension("plugin")) {
@@ -391,7 +401,7 @@ mod unix {
             .arg(marker)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(file))
+            .stderr(stderr)
             .spawn()
     }
 
@@ -1356,6 +1366,113 @@ mod unix {
         Ok(())
     }
 
+    /// 書き込みが止まるまで詰めた socket と、その読み手。
+    fn full_stderr() -> io::Result<(UnixStream, UnixStream)> {
+        use std::io::Write as _;
+        let (mut writer, reader) = UnixStream::pair()?;
+        writer.set_nonblocking(true)?;
+        while writer.write(&[b'\n'; 4096]).is_ok() {}
+        while writer.write(b"\n").is_ok() {}
+        writer.set_nonblocking(false)?;
+        reader.set_read_timeout(Some(Duration::from_secs(10)))?;
+        Ok((writer, reader))
+    }
+
+    fn scenario_q() -> Res {
+        use std::io::Read as _;
+        const SWEEP: &str = "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\"error_code\":\"FAILED_PRECONDITION\",\"incomplete\":false}";
+        let one_sweep_line = |case: &str, text: &str| {
+            // 回転ログは行の頭に出どころ（`stderr `）を付ける。
+            let lines = text.lines().map(|l| l.strip_prefix("stderr ").unwrap_or(l));
+            let n = lines.filter(|l| *l == SWEEP).count();
+            check(n == 1, || format!("{case}: {n} sweep lines in {text:?}"))
+        };
+        // 走査位置ヒントの名前がディレクトリだと、排他を確かめられず掃除を始めない。
+        let prepare = |tag: &str, flags: &[&str]| -> Res<(TestRoot, PathBuf, PathBuf)> {
+            let s = scratch(tag);
+            let marker = s.join("marker");
+            let dir = runtime_dir(&s)?;
+            std::fs::create_dir(dir.join("fcsweep-cursor")).map_err(|e| format!("block: {e}"))?;
+            for ext in flags {
+                File::create(marker.with_extension(ext)).map_err(|e| format!("flag: {e}"))?;
+            }
+            Ok((s, marker, dir))
+        };
+        // 起動できる道は猶予後に 0 で終わり、起動できない道は起動の失敗のコードで終わる。
+        for (tag, flags, want, marks) in [
+            ("q1", &[][..], Some(0), Some("start\nstop\n")),
+            (
+                "q2",
+                &["nostart"][..],
+                exit_of(ErrorCode::Unavailable),
+                None,
+            ),
+        ] {
+            let (s, marker, _) = prepare(tag, flags)?;
+            let (full, mut reader) = full_stderr().map_err(|e| format!("full stderr: {e}"))?;
+            let child = spawn_with(OwnedFd::from(full).into(), &s, 300, &marker)
+                .map_err(|e| format!("spawn keeper: {e}"))?;
+            let stderr = PathBuf::new();
+            let mut k = Keeper { child, stderr };
+            // 詰まったままで起動するのを見届けてから、読み手を空ける。
+            let until = Instant::now() + Duration::from_secs(10);
+            while marks.is_some() && !marker.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let started = marker.exists();
+            let mut text = String::new();
+            reader
+                .read_to_string(&mut text)
+                .map_err(|e| format!("{tag}: read stderr: {e}"))?;
+            let text = text.trim_start();
+            let st = wait_exit(&mut k.child, Duration::from_secs(10))?;
+            check(started == marks.is_some() && st.code() == want, || {
+                format!("{tag}: started {started}, exit {st:?}, stderr {text:?}")
+            })?;
+            let marked = std::fs::read_to_string(&marker).ok();
+            check(marked.as_deref() == marks, || format!("{tag}: {marked:?}"))?;
+            one_sweep_line(tag, text)?;
+        }
+        // 本番の入口は回転ログへ書くので、stderr は詰まったままでよい。plugin の無い発見の起点を渡し、起動の検査を
+        // 通った後の発見の失敗で終わらせる（system の置き場に plugin-macos が無い前提）。
+        let (s, marker, dir) = prepare("q3", &["main"])?;
+        std::fs::write(
+            marker.with_extension("plugin"),
+            s.to_str().ok_or("utf8 path")?,
+        )
+        .map_err(|e| format!("flag: {e}"))?;
+        let (full, _reader) = full_stderr().map_err(|e| format!("full stderr: {e}"))?;
+        let child = spawn_with(OwnedFd::from(full).into(), &s, 300, &marker)
+            .map_err(|e| format!("spawn keeper: {e}"))?;
+        let stderr = dir.join("vm-keeper-events.log");
+        let ended_in_log = Keeper { child, stderr };
+        // `presink` ではログを差し込めず、行は stderr へ出る。
+        let (s, marker, _) = prepare("q4", &["main", "presink"])?;
+        let ended_in_stderr = spawn_keeper(&s, &s, 300, &marker, "k")?;
+        for (tag, mut k, want) in [
+            (
+                "q3",
+                ended_in_log,
+                "platform backend plugin is not installed",
+            ),
+            (
+                "q4",
+                ended_in_stderr,
+                "stderr writer can only be installed once before first use",
+            ),
+        ] {
+            let st = wait_exit(&mut k.child, Duration::from_secs(20))?;
+            let text = k.stderr_text();
+            let ended = st.code() == exit_of(ErrorCode::FailedPrecondition) && text.contains(want);
+            check(ended, || format!("{tag}: exit {st:?}, output {text:?}"))?;
+            one_sweep_line(tag, &text)?;
+        }
+        println!(
+            "vm_keeper: a failed leftover sweep neither blocks the vm start nor loses or repeats its line"
+        );
+        Ok(())
+    }
+
     pub(super) fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().collect();
         if args.get(1).map(String::as_str) == Some("--vm-keeper-child") {
@@ -1366,7 +1483,7 @@ mod unix {
             eprintln!("WATCHDOG EXPIRED: vm_keeper did not finish within {WATCHDOG:?}");
             std::process::exit(124);
         });
-        let scenarios: [(&str, Scenario); 16] = [
+        let scenarios: [(&str, Scenario); 17] = [
             ("A", scenario_a),
             ("B", scenario_b),
             ("C", scenario_c),
@@ -1383,6 +1500,7 @@ mod unix {
             ("N", scenario_n),
             ("O", scenario_o),
             ("P", scenario_p),
+            ("Q", scenario_q),
         ];
         for (name, f) in scenarios {
             if let Err(e) = f() {

@@ -611,6 +611,7 @@ supervisor は、起動の仕組みに要る 7 個の capability を ambient で
 - 縮める場所: 往復ごとに作る専用のスレッド（`net_plugin_rpc.rs` の `with_capabilities`）。capability はスレッドごとで、子は起動したスレッドの分を継ぐ。**理由**: supervisor のほかのスレッドと、後から起動する launch の子の権限を変えずに済む。fork と exec の間に処理を足さないので、`crates/plugin` の起動の仕方も、ほかの plugin も変わらない。
 - 縮める順: bounding の余りを落とす → permitted・effective・inheritable を 2 個にする → ambient を空にして 2 個を載せる → 5 つの集合を読み戻し、すべて 2 個ちょうどかを確かめる。bounding も落とすのは、supervisor が uid 0 のときの exec が、permitted を bounding まで満たすため。
 - スレッドは plugin の回収まで生かし、client の呼び出しが戻る前に join する。**理由**: plugin は起動したスレッドの終了で止まる設定（`PR_SET_PDEATHSIG`）で動き、後の launch は単一スレッドを要る。
+- socket の置き場の残骸を掃除できなかった知らせ（1 行）は、その場で stderr へ書かず、start の報告の後にほかの行と一緒に出す（REPAIR-4・REPAIR-5・#6108）。**理由**: 詰まった stderr へ期限つきで書くとスレッドが残り、単一スレッドを要る launch が断られる。
 - 縮められないとき: plugin を起動せず `LaunchFailed`（`FAILED_PRECONDITION`）で返す。広い権限のまま続けない。何も起動していないので、attach の失敗の後の detach もしない。
 - plugin に `PR_SET_DUMPABLE=0` は設定しない（決定）。**理由**: カーネルは、対象の permitted が呼び出し側の permitted に含まれないとき、同じ uid でも ptrace の権限を断る。権限を持つ plugin には、同じ uid で権限の無いプロセスから `/proc/<pid>/mem`・`maps`・`environ`・`ns` を開くことも、ptrace・`pidfd_getfd` もできない（Linux 7.2 で実測。権限の無いプロセスが相手なら通る）。残るのは開いている fd の番号の一覧と、`oom_score_adj`・`coredump_filter` への書き込み、シグナルで、権限も接続の内容も渡らない。
 

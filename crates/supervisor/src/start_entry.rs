@@ -3711,6 +3711,40 @@ mod linux {
         })
     }
 
+    #[cfg(feature = "net-plugin")]
+    impl ProductionStartDeps {
+        /// 検証済みの `plugin` で、コンテナを `network` へつなぐ（[`StartDeps::attach_network`] の後半）。
+        ///
+        /// launch の前なので、知らせは直接出さずに遅延バッファへ積む（CORE-1・REPAIR-4・REPAIR-5）。
+        fn attach_verified(
+            &mut self,
+            plugin: fandhe_container_core::plugin_trust::HashVerifiedPluginFile,
+            network: crate::net_plugin_start::BridgeNetwork,
+            id: &ContainerId,
+            until: Instant,
+        ) -> Result<NetnsJoinTarget, TraitError> {
+            use crate::net_plugin_start::LeftBehind;
+            use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+            let logs = &self.pasta_logs;
+            let store = FileStateStore::open(StateRoot::resolve(Some(self.root.clone()))?)?;
+            let client = crate::net_plugin_rpc::NetPluginClient::new_with_notice(
+                plugin,
+                &store,
+                self.peer_audit.clone(),
+                Arc::clone(&self.recorder),
+                &mut |failure| logs.push(failure.to_json_line()),
+            )?;
+            self.net_attachment
+                .attach(client, &store, network, id, until, |whose, code| {
+                    logs.push(match whose {
+                        LeftBehind::ThisContainer => network_left_line(code),
+                        LeftBehind::Orphan => network_orphan_line(code),
+                        LeftBehind::Network => network_delete_failed_line(code),
+                    });
+                })
+        }
+    }
+
     impl StartDeps for ProductionStartDeps {
         fn use_recorder(&mut self, recorder: &Arc<OpRecorder>) {
             self.recorder = Arc::clone(recorder);
@@ -4122,28 +4156,10 @@ mod linux {
                     "the network was attached before its prerequisites",
                 ));
             };
-            use crate::net_plugin_start::LeftBehind;
-            use fandhe_container_core::state_store::{FileStateStore, StateRoot};
-            // launch の前なので、直接出さずに遅延バッファへ積む。
-            let logs = &self.pasta_logs;
-            let network = bridge_network(&self.root, name, id, logs, until)?;
+            let network = bridge_network(&self.root, name, id, &self.pasta_logs, until)?;
             let plugin =
                 crate::net_plugin_launch::verify_net_plugin(audit.as_ref(), &self.recorder)?;
-            let store = FileStateStore::open(StateRoot::resolve(Some(self.root.clone()))?)?;
-            let client = crate::net_plugin_rpc::NetPluginClient::new(
-                plugin,
-                &store,
-                self.peer_audit.clone(),
-                Arc::clone(&self.recorder),
-            )?;
-            self.net_attachment
-                .attach(client, &store, network, id, until, |whose, code| {
-                    logs.push(match whose {
-                        LeftBehind::ThisContainer => network_left_line(code),
-                        LeftBehind::Orphan => network_orphan_line(code),
-                        LeftBehind::Network => network_delete_failed_line(code),
-                    });
-                })
+            self.attach_verified(plugin, network, id, until)
         }
 
         #[cfg(feature = "net-plugin")]
@@ -6663,6 +6679,75 @@ mod linux {
                     assert_eq!(read(name), Err(want));
                 }
             }
+        }
+
+        /// REPAIR-4・REPAIR-5・ERR-4・PLUG-12: socket の置き場の残骸を掃除できなかった知らせは、後に続く行と別の行の JSON で
+        /// 遅延ログに積まれる。その後の検査（パスの長さ）で失敗しても失われない。
+        #[cfg(feature = "net-plugin")]
+        #[test]
+        fn repair4_6108_sweep_failure_is_logged_on_its_own_line() {
+            use crate::net_plugin_start::tests::{Dir, verified_plugin};
+            use fandhe_container_core::traits::{IpCidr, NetworkName};
+            use std::os::unix::fs::PermissionsExt as _;
+            let mkdir = |path: &std::path::Path, mode| {
+                std::fs::create_dir_all(path).expect("mkdir");
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                    .expect("chmod");
+            };
+            let scratch = crate::scratch_root::ScratchDir::new(
+                "fcsweep-6108",
+                std::time::Duration::from_secs(10),
+            );
+            // plugin の置き場は、他ユーザーが書ける祖先（`/tmp`）の下だと信頼されない。
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+            let bin = Dir::new(home, "sweep", 0o755);
+            let id = ContainerId::new("c1").expect("id");
+            let logged = |root: std::path::PathBuf| {
+                mkdir(&root, 0o700);
+                let sockets = root.join("@plugin-net");
+                mkdir(&sockets, 0o700);
+                mkdir(&sockets.join("fandhe-container"), 0o700);
+                // 走査位置ヒントの名前がディレクトリだと、排他を確かめられず掃除を始めない。
+                mkdir(&sockets.join("fandhe-container/fcsweep-cursor"), 0o700);
+                // 前の接続の印。切り離しの分の残り時間が無いので、plugin を起動せずに「残り得る」と知らせる。
+                mkdir(&sockets.join("attached"), 0o700);
+                std::fs::write(sockets.join("attached/c1"), "other").expect("mark");
+                let subnet = IpCidr::new(std::net::Ipv4Addr::new(10, 89, 1, 0).into(), 24);
+                let network = crate::net_plugin_start::BridgeNetwork {
+                    name: NetworkName::new("web").expect("name"),
+                    subnet: subnet.expect("subnet"),
+                };
+                let mut deps = ProductionStartDeps::new(root);
+                let until = Instant::now() + std::time::Duration::from_secs(11);
+                let failed = deps
+                    .attach_verified(verified_plugin(&bin.0), network, &id, until)
+                    .unwrap_err();
+                let lines = deps.pasta_logs.take().concat();
+                let lines: Vec<String> = lines
+                    .lines()
+                    .map(|line| {
+                        crate::stats::tests::parse_json(line).expect(line);
+                        line.to_owned()
+                    })
+                    .collect();
+                (failed.message().to_owned(), lines)
+            };
+            let sweep = "{\"op\":\"plugin.sweep_one_shot\",\"success\":false,\
+                \"error_code\":\"FAILED_PRECONDITION\",\"incomplete\":false}"
+                .to_owned();
+            let left = network_left_line(ErrorCode::Timeout);
+            let short = logged(scratch.path().join("s"));
+            let long = logged(scratch.path().join("l".repeat(100)));
+            assert_eq!(
+                short,
+                (
+                    "not enough time left to call the network plugin".to_owned(),
+                    vec![sweep.clone(), left]
+                )
+            );
+            let too_long = "state root path is too long for the network plugin socket; \
+                use a shorter --root";
+            assert_eq!(long, (too_long.to_owned(), vec![sweep]));
         }
 
         /// NET-6・NET-9・CLI-1・REPAIR-5(#3575・D10 のロック順): 手順 2c は net の全体ロックを待つ間、FCOPT1 の ID ロックを

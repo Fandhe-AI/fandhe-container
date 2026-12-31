@@ -537,7 +537,8 @@ mod socket {
             recorder: Arc<dyn NetOpRecorder>,
         ) -> Result<Self, NetError> {
             let socket = Self::open_protocol(recorder, sys::open_netfilter_socket, false)?;
-            // 広げられなくても既定の大きさで動く。あふれたら `ENOBUFS` を失敗として返す（fail-closed）。
+            // 実際の大きさは `rmem_max` で決まる。足りずにあふれたら `ENOBUFS` を失敗として返す（fail-closed）ので、
+            // ここの失敗は無視してよい。
             let _ = sys::set_receive_buffer(socket.fd.as_fd(), NETFILTER_RECEIVE_BUFFER);
             Ok(socket)
         }

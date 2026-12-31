@@ -1,7 +1,7 @@
 //! `systemd-run` の探索と信頼判定（CORE-3・PLUG-11・NET-7・CLI-1）。
 //!
-//! supervisor の `start` の事前検査・CLI の `doctor` と、core に依存する plugin（plugin-net）が同じ基準で判定するための
-//! Linux 専用の共通部（REPAIR-1）。net は core に依存しないため、検証済みの絶対パスを呼び出し側から受け取る。
+//! supervisor の `start` の事前検査と CLI の `doctor` が同じ基準で判定するための Linux 専用の共通部（REPAIR-1）。
+//! core に置くのは、supervisor を呼べない plugin-net からも使うため（呼び出しは未配線。#5837）。
 //!
 //! # 探索と信頼の基準
 //! - 探索先は固定候補だけで `PATH` は探さない。PLUG-11 は `PATH` 探索の opt-in に「発見ごとの警告」を求めるが、`start` の
@@ -10,8 +10,10 @@
 //! - 所有者・モードの判定は PLUG-11 と同じ関数（`plugin_trust::check_owner_and_mode`）を呼ぶ。所有者は root か実効 UID、
 //!   group / other 書き込み不可、sticky でも例外にしない。symlink は `canonicalize` した実体で判定し、実体の祖先ディレクトリも
 //!   同じ基準で確かめる。実体は実行ビットのある通常ファイルとする。
-//! - 実効 UID 所有を許すが権限の境界は増えない: rootful は `start` が先に拒否するため euid は 0 でなく、CLI・supervisor・
+//! - `start` と `doctor` は実効 UID 所有を許すが権限の境界は増えない: rootful は `start` が先に拒否するため euid は 0 でなく、CLI・supervisor・
 //!   systemd-run は同じ uid で動き、同じ uid の書き手はもともと CLI 自身も差し替えられる。
+//! - 利用者より強い権限（capability）を持つ呼び出し元には上の理由が当てはまらない。`euid` に 0 を渡し、root 所有だけを
+//!   許すこと（SEC-1。`plugin_trust::TrustedOwners::RootOnly` と同じ基準）。
 //! - ハッシュの許可一覧は適用しない（systemd-run は配布物の一部でハッシュを固定できない）。
 //! - 検証から exec までの TOCTOU は、信頼できる所有者だけが書ける場所に限ることで抑える。fd 経由の検証は
 //!   特権ランチャー（#1719）の責務とする。
@@ -76,6 +78,7 @@ fn map_trust(kind: PluginTrustErrorKind, ancestor: bool) -> SystemdRunRejection 
 /// 最初に `canonicalize` できた候補（usrmerge の `/bin -> usr/bin` を解く）について、実体の種別・実行ビット・所有者・モードと、
 /// `ancestor_floor` 以下の祖先ディレクトリの種別・所有者・モードを確かめる。本番は `ancestor_floor = "/"`。
 /// 試験は一時ディレクトリを floor にして成功経路を確かめる。
+/// `euid` は root のほかに許す所有者で、利用者より強い権限を持つ呼び出し元は 0 を渡す（module doc を参照）。
 pub fn resolve_systemd_run(
     candidates: &[&Path],
     euid: u32,
@@ -241,6 +244,27 @@ mod tests {
             resolve_systemd_run(&[bad.as_path()], me, &floor),
             Err(SystemdRunRejection::NoExecuteBit)
         );
+        // 実行ビット無しは、所有者の不正より先に返す。
+        set_mode(&bad, 0o644);
+        assert_eq!(
+            resolve_systemd_run(&[bad.as_path()], me.wrapping_add(1), &floor),
+            Err(SystemdRunRejection::NoExecuteBit)
+        );
+        // 実体の不正は、祖先の不正より先に返す。
+        set_mode(&bad, 0o775);
+        set_mode(&bin, 0o775);
+        assert_eq!(
+            resolve_systemd_run(&[bad.as_path()], me, &floor),
+            Err(SystemdRunRejection::GroupOrOtherWritable { ancestor: false })
+        );
+        set_mode(&bin, 0o755);
+        // `euid` に 0 を渡すと、利用者の所有は拒否する（root 所有だけを許す）。
+        if me != 0 {
+            assert_eq!(
+                resolve_systemd_run(&[good.as_path()], 0, &floor),
+                Err(SystemdRunRejection::UntrustedOwner { ancestor: false })
+            );
+        }
         // 最初に在った候補が信頼できなければ、次の候補へ進まずに拒否する。
         set_mode(&bad, 0o775);
         assert_eq!(

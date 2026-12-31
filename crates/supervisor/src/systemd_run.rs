@@ -272,6 +272,56 @@ mod tests {
         );
     }
 
+    /// PLUG-11: 拒否が重なったときに返す理由の順序と、候補の先勝ち・祖先の検査範囲。
+    #[test]
+    fn plug11_systemd_run_rejection_precedence() {
+        let tmp = TmpDir::new("prec");
+        let me = self_uid();
+        let floor = tmp.0.clone();
+        let bin = floor.join("bin");
+        std::fs::create_dir(&bin).expect("mkdir");
+        set_mode(&bin, 0o755);
+        let bad = bin.join("bad");
+        let good = bin.join("good");
+        for p in [&bad, &good] {
+            std::fs::write(p, b"#!/bin/sh\n").expect("write");
+            set_mode(p, 0o755);
+        }
+
+        // 実行ビット無しは、書き込み可より先に返す。
+        set_mode(&bad, 0o666);
+        assert_eq!(
+            resolve_systemd_run(&[bad.as_path()], me, &floor),
+            Err(SystemdRunRejection::NoExecuteBit)
+        );
+        // 最初に在った候補が信頼できなければ、次の候補へ進まずに拒否する。
+        set_mode(&bad, 0o775);
+        assert_eq!(
+            resolve_systemd_run(&[bad.as_path(), good.as_path()], me, &floor),
+            Err(SystemdRunRejection::GroupOrOtherWritable { ancestor: false })
+        );
+        // 祖先の検査は floor 自身を含み、floor より上は見ない。
+        set_mode(&floor, 0o777);
+        assert_eq!(
+            resolve_systemd_run(&[good.as_path()], me, &floor),
+            Err(SystemdRunRejection::GroupOrOtherWritable { ancestor: true })
+        );
+        assert_eq!(
+            resolve_systemd_run(&[good.as_path()], me, &bin).as_deref(),
+            Ok(good.as_path())
+        );
+        set_mode(&floor, 0o700);
+    }
+
+    /// PLUG-11: 祖先の所有者の不正は `ancestor` 付きで返す（他人所有の祖先は root 無しに作れないため写像で確かめる）。
+    #[test]
+    fn plug11_systemd_run_untrusted_ancestor_owner() {
+        assert_eq!(
+            map_trust(PluginTrustErrorKind::UntrustedOwner, true),
+            SystemdRunRejection::UntrustedOwner { ancestor: true }
+        );
+    }
+
     /// SEC-5: uid のどれかが 0 なら Rootful、全部非 0 なら実効 UID、壊れた入力は Unreadable。
     #[test]
     fn sec5_identity_from_status() {

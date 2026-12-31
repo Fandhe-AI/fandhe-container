@@ -7,6 +7,8 @@
 //! （試験専用）。本モジュールは CLI・supervisor・`NetworkPlugin` の実装が、ネットワークの排他ロック
 //! （`NetworkLockGuard`）を持ったまま呼ぶ入口を持つ。
 //! - 起動 `spawn_detached_dns_helper`（Linux）: 段 1 が `setsid` して段 2（ヘルパー本体）を起動して即終了する二重 fork 相当
+//! - 別の scope での起動 `spawn_detached_dns_helper_in_scope`（Linux）: 上の段 1 を `systemd-run` で包み、起動元の scope と
+//!   寿命を分ける。段 1 は [`HELPERS_SLICE`] の下に居ることを確かめてから段 2 を起動する（D14）。呼び出し元は #5837 で足す
 //! - 停止 `stop_recorded_dns_helper`（Linux）: 記録 → pidfd 取得 → 照合 → 停止要求 → 期限 → pidfd へ SIGKILL
 //! - 起動窓の回収 `recover_dns_helper_intent`（Linux）: 意図記録が残っているときの nonce 照合による停止（D14 (iv)）
 //! - 純粋な部分（停止の段の並び [`run_stop_sequence`]・参照カウントの遷移 [`helper_transition`]）は OS 非依存
@@ -34,10 +36,10 @@
 //! 記録を残して `Unimplemented`。
 //!
 //! # 未実装（REPAIR-3）
-//! - 呼び出し元の配線（0→1 の起動・1→0 の停止の呼び出し）は #3074・#3075、`--dns` の上流転送は #3072
-//! - 参照カウントはメンバー記録 `members/*` の件数を正とする。配線は #3074 で、本モジュールは遷移の判定
+//! - 呼び出し元の配線（0→1 の起動・1→0 の停止の呼び出し）は #5837・#3075、`--dns` の上流転送は #3072
+//! - 参照カウントはメンバー記録 `members/*` の件数を正とする。配線は #5837 で、本モジュールは遷移の判定
 //!   [`helper_transition`] だけを持つ
-//! - 起動窓の回収の候補 pid（`net-helpers` の cgroup の `cgroup.procs`）は #3074 の呼び出し側が渡す。cgroup の
+//! - 起動窓の回収の候補 pid（[`HELPERS_SLICE`] の下の各 scope の `cgroup.procs`）は #5837 の呼び出し側が渡す。cgroup の
 //!   列挙は本モジュールでは行わない。子は ack の期限（2 秒）で自分から終了するため、通常はこの経路に入る前に
 //!   消えている（入るのは、ack を受けた後で起動元が記録を確定する前に死んだ場合）
 //! - 回収前に終了したゾンビは cmdline が空で、cgroup v2 では `cgroup.procs` にも現れない。意図記録へ追記した
@@ -48,9 +50,9 @@
 //!   同じ呼び出し元の別の部品（pasta・netns holder 等）の子でもありうり、帰属を確かめない回収はその部品から終了状態を
 //!   奪うため。`SPAWN` 行も識別行も得られず pid が分からない窓の段 2 は、ack の期限で bind せず終了する。呼び出し元が
 //!   child subreaper ならその間は呼び出し元のゾンビとして残り（pid 1 個分でポートも fd も持たない）、呼び出し元の終了で
-//!   init へ付け替わって回収されるか、未知の子の回収を担う呼び出し元側（#3074 の配線）が回収する
+//!   init へ付け替わって回収されるか、未知の子の回収を担う呼び出し元側（#5837 の配線）が回収する
 //! - 呼び出し元が child subreaper のとき、切り離した孫は呼び出し元の子になる。停止後に `waitid(P_PIDFD, WNOHANG)`
-//!   で回収する。cgroup の配置（`net-helpers`）は #3074
+//!   で回収する
 
 use std::time::Duration;
 
@@ -171,8 +173,10 @@ pub fn override_recover_timeout_for_test(timeout: Duration) -> Result<(), NetErr
 /// 起動窓の回収（`recover_dns_helper_intent`）全体の期限。候補の走査が超えたら意図記録を残して `Timeout`。
 /// 実効値は `recover_timeout`（試験専用 feature では上書きできる）。
 pub const DNS_HELPER_RECOVER_TIMEOUT: Duration = Duration::from_secs(30);
-/// 段 1 の終了を待つ上限。
+/// 段 1 の終了を待つ上限。`systemd-run` で包むときは scope の取得を含む（実測の最大は 206 ms。測定の条件は D14）。
 pub const DNS_HELPER_STAGE1_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// ヘルパーの scope を置く user manager の slice（D14。systemd が作る。`-` は階層になる）。
+pub const HELPERS_SLICE: &str = "fandhe-container-net-helpers.slice";
 /// 識別行の最大バイト数。
 pub const IDENT_LINE_MAX: usize = 128;
 /// 起動窓の回収で調べる候補 pid の最大数（無制限の走査の防止）。
@@ -189,6 +193,8 @@ pub const ARG_NONCE: &str = "--nonce";
 pub const ARG_STATE_ROOT: &str = "--state-root";
 /// ネットワーク名を渡す起動引数（`--state-root` と対）。
 pub const ARG_NETWORK: &str = "--network";
+/// 起動元の cgroup のパスを段 1 へ渡す起動引数。あれば段 1 は居場所を確かめる（段 1 でだけ受ける）。
+pub const ARG_LAUNCHER_CGROUP: &str = "--launcher-cgroup";
 
 #[cfg(target_os = "linux")]
 const IDENT_PREFIX: &str = "IDENT ";
@@ -311,7 +317,7 @@ mod os;
 #[cfg(target_os = "linux")]
 pub use os::{
     DetachedDnsHelper, IntentRecovery, recover_dns_helper_intent, spawn_detached_dns_helper,
-    stop_recorded_dns_helper,
+    spawn_detached_dns_helper_in_scope, stop_recorded_dns_helper,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use os::{run_stage1, run_stage2_handshake};

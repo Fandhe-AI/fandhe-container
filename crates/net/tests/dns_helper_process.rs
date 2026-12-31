@@ -122,7 +122,21 @@ fn main() -> std::process::ExitCode {
     {
         return detached::foreign_uid_child(args);
     }
+    // 別の systemd の scope からの起動元としての再実行（`--scope-real` の場面。#5837）。
+    #[cfg(target_os = "linux")]
+    if args
+        .get(1)
+        .is_some_and(|a| a == detached::scope::ARG_SCOPE_LAUNCHER_CHILD)
+    {
+        return detached::scope::launcher_child(&args);
+    }
     let exe = std::env::current_exe().expect("current_exe");
+    // systemd の user manager が要る場面は `--scope-real` のときだけ実行する（NET-7・#5837）。
+    #[cfg(target_os = "linux")]
+    if args.iter().any(|a| a == "--scope-real") {
+        detached::scope::real(&exe);
+        return std::process::ExitCode::SUCCESS;
+    }
     #[cfg(target_os = "linux")]
     if args.iter().any(|a| a == "--ignored") {
         detached::foreign_uid(&exe);

@@ -50,6 +50,8 @@ mod consts {
     pub const PR_GET_DUMPABLE: i32 = 3;
     pub const PR_SET_DUMPABLE: i32 = 4;
     pub const PR_SET_NO_NEW_PRIVS: i32 = 38;
+    pub const PR_CAP_AMBIENT: i32 = 47;
+    pub const PR_CAP_AMBIENT_RAISE: i32 = 2;
     pub const PR_SIGKILL: i32 = 9;
     pub const ENOTSOCK: i32 = 88;
     pub const EPIPE: i32 = 32;
@@ -81,6 +83,8 @@ mod consts {
     pub const PR_GET_DUMPABLE: i32 = 3;
     pub const PR_SET_DUMPABLE: i32 = 4;
     pub const PR_SET_NO_NEW_PRIVS: i32 = 38;
+    pub const PR_CAP_AMBIENT: i32 = 47;
+    pub const PR_CAP_AMBIENT_RAISE: i32 = 2;
     pub const PR_SIGKILL: i32 = 9;
     pub const ENOTSOCK: i32 = 88;
     pub const EPIPE: i32 = 32;
@@ -115,6 +119,8 @@ mod consts {
     pub const PR_GET_DUMPABLE: i32 = 0;
     pub const PR_SET_DUMPABLE: i32 = 0;
     pub const PR_SET_NO_NEW_PRIVS: i32 = 0;
+    pub const PR_CAP_AMBIENT: i32 = 0;
+    pub const PR_CAP_AMBIENT_RAISE: i32 = 0;
     pub const PR_SIGKILL: i32 = 0;
     pub const ENOTSOCK: i32 = -1;
     pub const EPIPE: i32 = -2;
@@ -666,15 +672,20 @@ pub(crate) fn join_namespace(fd: BorrowedFd<'_>, nstype: i32) -> Result<(), SysE
     if rc < 0 { Err(last_error()) } else { Ok(()) }
 }
 
-/// ポインタを取らない `prctl(option, arg2, 0, 0, 0)` の薄い入口（失敗は errno、成功は戻り値）。
-fn prctl_value(option: i32, arg2: core::ffi::c_ulong) -> Result<i32, SysError> {
-    // SAFETY: 可変長引数に `unsigned long` を 4 個渡す（`prctl(2)` は使わない引数を無視する）。呼び出し元の option は
-    // `PR_SET_PDEATHSIG`・`PR_GET_DUMPABLE`・`PR_SET_DUMPABLE`・`PR_SET_NO_NEW_PRIVS` に限り、いずれもユーザーメモリを読み書きしない。
+/// ポインタを取らない `prctl(option, arg2, arg3, 0, 0)` の薄い入口（失敗は errno、成功は戻り値）。
+fn prctl_value(
+    option: i32,
+    arg2: core::ffi::c_ulong,
+    arg3: core::ffi::c_ulong,
+) -> Result<i32, SysError> {
+    // SAFETY: 可変長引数に `unsigned long` を 4 個渡す（余りは 0 を渡す。0 でないと `EINVAL` にする option がある）。呼び出し元の option は
+    // `PR_SET_PDEATHSIG`・`PR_GET_DUMPABLE`・`PR_SET_DUMPABLE`・`PR_SET_NO_NEW_PRIVS`・`PR_CAP_AMBIENT` に限り、
+    // いずれも引数を整数として扱い、ユーザーメモリを読み書きしない。
     let rc = unsafe {
         prctl(
             option,
             arg2,
-            0 as core::ffi::c_ulong,
+            arg3,
             0 as core::ffi::c_ulong,
             0 as core::ffi::c_ulong,
         )
@@ -691,6 +702,7 @@ pub(crate) fn set_pdeathsig_sigkill() -> Result<(), SysError> {
     prctl_value(
         consts::PR_SET_PDEATHSIG,
         consts::PR_SIGKILL as core::ffi::c_ulong,
+        0,
     )
     .map(|_| ())
 }
@@ -721,7 +733,7 @@ pub(crate) fn get_dumpable() -> Result<i32, SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
     }
-    prctl_value(consts::PR_GET_DUMPABLE, 0)
+    prctl_value(consts::PR_GET_DUMPABLE, 0, 0)
 }
 
 /// dumpable を 0（non-dumpable）にする（`PR_SET_DUMPABLE`）。`netns-dial` helper が起動直後と参加後に同じ uid からの
@@ -730,7 +742,7 @@ pub(crate) fn set_non_dumpable() -> Result<(), SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
     }
-    prctl_value(consts::PR_SET_DUMPABLE, 0).map(|_| ())
+    prctl_value(consts::PR_SET_DUMPABLE, 0, 0).map(|_| ())
 }
 
 /// 継承した fd 3 以上をすべて閉じる（`close_range(3, u32::MAX, 0)`）。dumpable な間に親から継承した fd が
@@ -761,12 +773,18 @@ pub(crate) fn set_no_new_privs() -> Result<(), SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
     }
-    prctl_value(consts::PR_SET_NO_NEW_PRIVS, 1).map(|_| ())
+    prctl_value(consts::PR_SET_NO_NEW_PRIVS, 1, 0).map(|_| ())
 }
 
 /// effective・permitted・inheritable をすべて空にする（`capset(2)`・`_LINUX_CAPABILITY_VERSION_3`・pid 0）。
 /// ambient は permitted の部分集合のため同時に空になる。呼び出しスレッド（単一スレッドの holder）の資格情報だけに効く。
 pub(crate) fn drop_all_capabilities() -> Result<(), SysError> {
+    set_capabilities(0)
+}
+
+/// effective・permitted・inheritable を `mask`（ビット n が capability n）ちょうどにする。`mask` の外は ambient からも
+/// 消える。permitted に無いビットは `EPERM`。呼び出しスレッドだけに効く。
+pub(crate) fn set_capabilities(mask: u64) -> Result<(), SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
     }
@@ -774,11 +792,12 @@ pub(crate) fn drop_all_capabilities() -> Result<(), SysError> {
         version: consts::LINUX_CAPABILITY_VERSION_3,
         pid: 0,
     };
-    let data = [CapUserData {
-        effective: 0,
-        permitted: 0,
-        inheritable: 0,
-    }; 2];
+    // 1 つ目が下位 32 個、2 つ目が上位 32 個。
+    let data = [mask as u32, (mask >> 32) as u32].map(|bits| CapUserData {
+        effective: bits,
+        permitted: bits,
+        inheritable: bits,
+    });
     // SAFETY: `header`（8 バイト）と `data`（`_LINUX_CAPABILITY_VERSION_3` が要求する 2 要素・計 24 バイト）は
     // スタック上の初期化済みローカルで呼び出しの間生存する。`capset(2)` は `header` を（バージョン不一致時に
     // だけ）書き換えうるため `*mut` で渡し、`data` は読むだけ。pid 0 は呼び出しスレッド自身。
@@ -790,6 +809,20 @@ pub(crate) fn drop_all_capabilities() -> Result<(), SysError> {
         )
     };
     if rc < 0 { Err(last_error()) } else { Ok(()) }
+}
+
+/// capability `cap` を ambient に入れる（`PR_CAP_AMBIENT_RAISE`）。permitted と inheritable に無ければ `EPERM`。
+/// 呼び出しスレッドだけに効き、そのスレッドが exec する非 root のプログラムへ渡る。
+pub(crate) fn raise_ambient_capability(cap: u32) -> Result<(), SysError> {
+    if !consts::SUPPORTED {
+        return Err(SysError::Unsupported);
+    }
+    prctl_value(
+        consts::PR_CAP_AMBIENT,
+        consts::PR_CAP_AMBIENT_RAISE as core::ffi::c_ulong,
+        core::ffi::c_ulong::from(cap),
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -1128,6 +1161,8 @@ mod libc_abi {
         assert!(consts::PR_GET_DUMPABLE == libc::PR_GET_DUMPABLE);
         assert!(consts::PR_SET_DUMPABLE == libc::PR_SET_DUMPABLE);
         assert!(consts::PR_SET_NO_NEW_PRIVS == libc::PR_SET_NO_NEW_PRIVS);
+        assert!(consts::PR_CAP_AMBIENT == libc::PR_CAP_AMBIENT);
+        assert!(consts::PR_CAP_AMBIENT_RAISE == libc::PR_CAP_AMBIENT_RAISE);
         assert!(consts::PR_SIGKILL == libc::SIGKILL);
         assert!(consts::ENOTSOCK == libc::ENOTSOCK);
         assert!(consts::EPIPE == libc::EPIPE);

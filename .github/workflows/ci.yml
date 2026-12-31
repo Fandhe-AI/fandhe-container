@@ -1933,7 +1933,8 @@ jobs:
             --forbid 'netns_holder_userns: ignored' --forbid 'not applicable' --forbid 'FAILED' --summary
 
       # dns_helper_process の `--scope-real`（NET-7・SEC-1・REPAIR-5・#5837）: DNS ヘルパーが起動元と別の scope に入り、
-      # 起動元の scope が消えた後も応答する。scope は試験が自分で作る。root は要らない。
+      # 起動元の scope が消えた後も応答する。受け取る権限は 53 番の 1 個だけで、開いた直後に捨てる。
+      # scope と user namespace は試験が自分で作る（上の AppArmor の緩和が前提）。root は要らない。
       - name: dns_helper_process のビルド（実行タイムアウトの時間枠を消費しないよう分離）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10

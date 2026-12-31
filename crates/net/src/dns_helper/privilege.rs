@@ -1,28 +1,40 @@
-//! DNS ヘルパーの権限の捨て方（Linux のみ。NET-7・SEC-1・`docs/design/network-wiring.md` の D14）。
+//! DNS ヘルパーへ渡す権限と、その捨て方（Linux のみ。NET-7・SEC-1・`docs/design/network-wiring.md` の D14）。
 //!
-//! 権限が要るのは 53 番を開くまでなので、ヘルパーは待ち受けを開いた直後に [`drop_all`] で全部捨てる。
+//! 渡すのは、待ち受けが 1024 番未満のときの `CAP_NET_BIND_SERVICE` だけ。起動元は [`shrink_current_thread`] で
+//! 専用のスレッドを縮めてから起動し、ヘルパーは待ち受けを開いた直後に [`drop_all`] で全部捨てる。
 //! bounding は見ない（縮めるには `CAP_SETPCAP` が要る。非 root で `no_new_privs` なら、そこから権限は増えない）。
 
 use std::path::PathBuf;
 
+use super::DnsListenAddr;
 use super::identity::read_limited;
 use crate::error::{NetError, NetErrorCode};
 use crate::sys::holder as sysh;
 
+/// `CAP_NET_BIND_SERVICE`。出典: `include/uapi/linux/capability.h`（Linux 6.12 の uapi で値を確認。libc に無い）。
+const CAP_NET_BIND_SERVICE: u32 = 10;
 /// `/proc` の読み込み上限（`status` の `Groups` 行は長くなりうる）。
-const PROC_MAX_BYTES: usize = 64 * 1024;
+pub(super) const PROC_MAX_BYTES: usize = 64 * 1024;
 
 fn refuse(msg: &'static str) -> NetError {
     NetError::new(NetErrorCode::FailedPrecondition, msg)
 }
 
-fn read_proc(path: PathBuf) -> Result<String, NetError> {
+/// `listen` を開くのに要る権限の集合（ビット n が capability n）。
+fn needed_for(listen: DnsListenAddr) -> u64 {
+    match listen.socket_addr().port() {
+        1..=1023 => 1 << CAP_NET_BIND_SERVICE,
+        _ => 0,
+    }
+}
+
+pub(super) fn read_proc(path: PathBuf) -> Result<String, NetError> {
     String::from_utf8(read_limited(path, PROC_MAX_BYTES)?)
         .map_err(|_| refuse("process information is not valid UTF-8"))
 }
 
 /// `/proc/<pid>/status` の本文から `name` の値を取り出す。
-fn status_field<'a>(status: &'a str, name: &str) -> Result<&'a str, NetError> {
+pub(super) fn status_field<'a>(status: &'a str, name: &str) -> Result<&'a str, NetError> {
     status
         .lines()
         .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
@@ -41,6 +53,42 @@ fn held(status: &str) -> Result<[u64; 4], NetError> {
             .map_err(|_| refuse("process status is unreadable"))?;
     }
     Ok(sets)
+}
+
+fn current_thread_status() -> Result<String, NetError> {
+    read_proc(PathBuf::from("/proc/thread-self/status"))
+}
+
+/// 呼び出しスレッドの権限を、`listen` に要るものだけに縮めて ambient に入れ、読み戻して確かめる（元へは戻せない）。
+///
+/// 要る権限を持っていなければ、無しに縮める。開けるかは `ip_unprivileged_port_start` にもよるので、ここでは断らず、
+/// ヘルパーの bind の失敗で知らせる。
+pub(super) fn shrink_current_thread(listen: DnsListenAddr) -> Result<(), NetError> {
+    let failed = || refuse("cannot limit the capabilities passed to the dns helper");
+    let [_, permitted, _, _] = held(&current_thread_status()?)?;
+    let keep = needed_for(listen) & permitted;
+    sysh::set_capabilities(keep).map_err(|_| failed())?;
+    if keep != 0 {
+        sysh::raise_ambient_capability(CAP_NET_BIND_SERVICE).map_err(|_| failed())?;
+    }
+    if held(&current_thread_status()?)? != [keep; 4] {
+        return Err(failed());
+    }
+    Ok(())
+}
+
+/// 呼び出しスレッドが、`listen` に要る権限のほかに何も持たないことを確かめる。
+pub(super) fn check_only_needed(listen: DnsListenAddr) -> Result<(), NetError> {
+    let extra = !needed_for(listen);
+    if held(&current_thread_status()?)?
+        .iter()
+        .any(|set| set & extra != 0)
+    {
+        return Err(refuse(
+            "dns helper was started with unexpected capabilities",
+        ));
+    }
+    Ok(())
 }
 
 /// 権限を全部捨てて `no_new_privs` を立て、プロセスの全スレッドで確かめる。失敗したら、応答を始めずに終わること。
@@ -68,12 +116,22 @@ fn is_unprivileged(status: &str) -> Result<bool, NetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     fn status(caps: [&str; 4], nnp: &str) -> String {
         let [inh, prm, eff, amb] = caps;
         format!(
             "Name:\tx\nUid:\t1\t1\t1\t1\nCapInh:\t{inh}\nCapPrm:\t{prm}\nCapEff:\t{eff}\nCapBnd:\tffff\nCapAmb:\t{amb}\nNoNewPrivs:\t{nnp}\n"
         )
+    }
+
+    /// NET-7・SEC-1・#5837: 権限を渡すのは 1〜1023 番だけで、中身は `CAP_NET_BIND_SERVICE` ちょうど。
+    #[test]
+    fn sec1_5837_only_low_ports_need_net_bind_service() {
+        for (port, want) in [(0, 0), (1, 0x400), (53, 0x400), (1023, 0x400), (1024, 0)] {
+            let listen = DnsListenAddr::new(Ipv4Addr::LOCALHOST, port).expect("listen");
+            assert_eq!(needed_for(listen), want, "{port}");
+        }
     }
 
     /// SEC-1・#5837: 4 つの集合のどれか 1 つでも残るか、`no_new_privs` が無ければ「捨てた」とみなさない。
@@ -106,7 +164,7 @@ mod tests {
         std::thread::spawn(move || {
             let dropped = drop_all();
             assert!(clean || dropped.is_err());
-            let own = read_proc(PathBuf::from("/proc/thread-self/status")).expect("status");
+            let own = current_thread_status().expect("status");
             assert!(is_unprivileged(&own).expect("status"));
         })
         .join()

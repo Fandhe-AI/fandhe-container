@@ -171,6 +171,7 @@ pub fn is_helper_arg(a: &std::ffi::OsStr) -> bool {
 pub fn run(exe: &Path) {
     lifecycle(exe);
     scope::refusals(exe);
+    port_in_use(exe);
     stop_on_request(exe);
     ack_timeout(exe);
     recover_intent(exe);
@@ -183,6 +184,24 @@ pub fn run(exe: &Path) {
     recover_deadline_keeps_intent(exe);
     control_reload(exe);
     upstream_load(exe);
+}
+
+/// 待ち受けの番号が使われていれば、原因の分かる文言で失敗し、ヘルパーも記録も残らない（NET-7・REPAIR-5・#5837）。
+fn port_in_use(exe: &Path) {
+    let tmp = Tmp::new("in-use");
+    let (store, name) = setup(&tmp);
+    let g = store.lock_global_exclusive().expect("global");
+    let n = g.lock_network(&name).expect("net");
+    // 別の DNS と同じく 0.0.0.0 で取る。
+    let taken = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind");
+    let port = taken.local_addr().expect("addr").port();
+    let listen = DnsListenAddr::new(Ipv4Addr::LOCALHOST, port).expect("listen");
+    let e = spawn_detached_dns_helper(&n, exe, listen, READY_TIMEOUT_DEFAULT, &NoopNetOpRecorder)
+        .expect_err("in use");
+    assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
+    assert!(e.message().contains("already in use"), "{}", e.message());
+    assert_eq!(n.read_dns_helper().expect("read"), None);
+    assert_eq!(n.read_dns_helper_intent().expect("read"), None);
 }
 
 /// 切り離し起動 → 記録 → 二重起動の拒否 → 古い記録は何も送らない → 記録で停止（SIGKILL）。
@@ -208,6 +227,7 @@ fn lifecycle(exe: &Path) {
     assert_eq!(&read_identity(pid).expect("identity"), rec.identity());
     assert_eq!(n.read_dns_helper_intent().expect("intent"), None);
     assert!(answers(h.listen), "detached helper must answer");
+    scope::assert_dropped(pid);
 
     // 二重起動はしない。
     let e = spawn_detached_dns_helper(&n, exe, listen, READY_TIMEOUT_DEFAULT, &NoopNetOpRecorder)

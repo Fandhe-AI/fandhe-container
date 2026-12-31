@@ -731,6 +731,10 @@ supervisor は、起動の仕組みに要る 7 個の capability を ambient で
   - 作り方の理由: `user@UID.service` の木は user manager の持ち物で、`Delegate=` の無い所へほかのプロセスが cgroup を作ると、systemd の cgroup の単一の書き手の決まりに反する。そこで特権ランチャーにも本体にも cgroup を作らせず、systemd に作らせる。slice の名前の `-` は階層になるので（`fandhe.slice/fandhe-container.slice/…`）、照合は道の段数を決め打ちしない。
   - 段 1 の照合（`crates/net/src/dns_helper/detach/os/scope.rs`）: 段 1 は `/proc/self/cgroup` を読み、上の slice の直下の scope に居て、起動元の cgroup（`--launcher-cgroup`）の中にも、ほかの scope の中にも居ないことを確かめてから段 2 を起動する。違えば段 2 を起動せずに失敗する。
   - 起動の前提（SEC-1）: `systemd-run` へ `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` を渡さない。呼び出し側は権限を縮めたスレッドから呼び、口は uid 0 か `CAP_NET_BIND_SERVICE` 以外の capability があれば、何も起動せずに断る。rootful の supervisor には `XDG_RUNTIME_DIR` が無いので `/run/user/<uid>` を組み、symlink でないこと・所有者が自分であること・モードが 0700 であることを確かめてから渡す。
+  - 53 番の権限（SEC-1・NET-7・#5837。`crates/net/src/dns_helper/privilege.rs`）: ヘルパーが権限を持つのは、53 番を開くまでに限る。
+    - 捨てる場所: bind の直後で、最初の 1 バイトを読む前、スレッドを作る前。`/proc/self/task/*/status` で全部のスレッドを確かめ、確かめられなければ応答を始めずに終わる。TCP の待ち受け（NET-5。未実装）を足すときも、この前に開く。
+    - bounding は縮めない。**理由**: 縮めるには `CAP_SETPCAP` が要り、plugin-net は持たない。permitted が空で `no_new_privs` が立っていれば、exec でも戻らない。
+    - 開けないとき: 権限が足りないか、ホストの別の DNS が `0.0.0.0:53` を取っているかを、別の固定の文言の `FAILED_PRECONDITION` で返す。前者は特権ランチャーの入れ直しを案内する。起動の前に権限の有無では断らない。**理由**: `net.ipv4.ip_unprivileged_port_start` を下げたホストでは、権限が無くても開ける。
   - 期限（REPAIR-5）: 段 1 の終了待ちは scope の取得を含めて 2 秒のまま。実測（Docker のコンテナの中の systemd 255、カーネル 7.2、arm64、10 コア、各 20 回）は、無負荷で最大 2 ms、CPU の空回し 80 本で最大 14 ms、さらに `daemon-reload` の連続と 8 本同時の起動を重ねて最大 206 ms だった。素の Linux 機と x86_64 では測っていない。失敗まで含めた待ちの和は、段 1 の 2 秒と識別行の 2 秒に、ack の前の失敗なら後始末の 4 秒、後の失敗なら `ready_timeout` と後始末の 2 秒を足したもので、RPC の 10 秒の中で使うなら `ready_timeout` は 2 秒以下にする。
   - 残る場合: `systemctl restart user@<uid>.service` と、linger が無い利用者のログアウトで user manager が止まると、ヘルパーも消える。記録の同一性が合わなくなるので、次の起動で作り直す（配線は #5837 の続き）。
   - companion の範囲: plugin とヘルパーは companion に登録しない（登録すると、restart の prepare がコンテナ側へ退避して寿命が壊れるため）。companion は従来どおり、supervisor 自身に付随してコンテナと運命を共にするプロセスに限る。`prepare` の委譲親の検査はそのまま（supervisor と companion 以外のプロセスがいれば拒否）で、plugin は検査の後に起動して回収まで待ち、ヘルパーは `net-helpers` にいるため検査に掛からない。

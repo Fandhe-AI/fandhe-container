@@ -61,6 +61,8 @@ pub mod control;
 pub mod detach;
 pub mod identity;
 pub mod load;
+#[cfg(target_os = "linux")]
+mod privilege;
 pub mod record;
 pub mod refcount;
 pub mod upstream;
@@ -979,6 +981,7 @@ pub struct DnsHelperServer {
 
 impl DnsHelperServer {
     /// 待受先へ bind する。port 53 の bind は呼び出し側の権限（`CAP_NET_BIND_SERVICE` 等）に依存し、本 crate は昇格しない。
+    /// ヘルパーはこの直後に権限を捨てるので、TCP の待ち受け（未実装。NET-5）を足すときもここで開く。
     pub fn bind(addr: DnsListenAddr) -> Result<Self, NetError> {
         let socket = UdpSocket::bind(addr.socket_addr()).map_err(|e| map_io("bind udp", &e))?;
         socket
@@ -1114,12 +1117,15 @@ enum HelperMode {
 /// - `--dns-helper-detach --listen A --nonce N`: 切り離し起動の段 1（Linux のみ。`detach` の doc）
 ///   `--launcher-cgroup P` があれば、`P` と別の scope に居ることを確かめてから段 2 を起動する（段 1 でだけ受ける）
 /// - `--dns-helper-stage2 --listen A --nonce N --state-root P --network NAME`: 段 2。識別行を stdout へ送り、stdin の
-///   ack を 2 秒まで待ち、受けたらストアを開き直して制御 UDS を bind し、メンバー記録から名前を読み込み、
-///   UDP を bind して `READY`。以後 `Reload` で読み直し、`Stop` で終了する（`control`）。
+///   ack を 2 秒まで待ち、受けたら UDP を bind して権限を捨て、ストアを開き直して制御 UDS を bind し、メンバー記録から
+///   名前を読み込んで `READY`。以後 `Reload` で読み直し、`Stop` で終了する（`control`）。
 ///   受けられなければ bind せずに終了する
+/// - 権限（Linux）: どの起動でも、待ち受けを bind した直後、最初の 1 バイトを読む前に全部捨てて確かめる（SEC-1）。
+///   権限はスレッドごとなので、呼び出し側はほかのスレッドを作る前に本関数を呼ぶ（作った後なら起動は失敗する）
 /// - 段 1 の `--state-root`（絶対パス）と `--network` は、切り離し起動の 2 段でだけ受ける（単独の `--listen` では受けない）
 ///
-/// 失敗は stderr に英語 1 行（code / message。ERR-1）を出して非ゼロで終了する。
+/// 失敗は stderr に英語 1 行（code / message。ERR-1）を出して非ゼロで終了する。起動元に理由を伝えたいもの
+/// （bind の失敗など）は、`READY` の代わりの 1 行を stdout にも出す。
 pub fn run_dns_helper_main(args: impl Iterator<Item = OsString>) -> ExitCode {
     fn fail_line(code: &str, message: &str) {
         let _ = writeln!(io::stderr(), "error code={code} message={message}");
@@ -1230,8 +1236,6 @@ pub fn run_dns_helper_main(args: impl Iterator<Item = OsString>) -> ExitCode {
         return ExitCode::from(2);
     }
     #[cfg(target_os = "linux")]
-    let mut control: Option<control::HelperControl> = None;
-    #[cfg(target_os = "linux")]
     match (
         mode,
         nonce.as_ref(),
@@ -1247,21 +1251,11 @@ pub fn run_dns_helper_main(args: impl Iterator<Item = OsString>) -> ExitCode {
                 }
             };
         }
-        (HelperMode::Stage2, Some(n), Some(root), Some(net)) => {
-            // ack を受けるまで bind しない（D14 (ii)。起動元が記録の前に死んでも孤児が残らない）。
+        // ack を受けるまで bind しない（D14 (ii)。起動元が記録の前に死んでも孤児が残らない）。
+        (HelperMode::Stage2, Some(n), _, _) => {
             if let Err(e) = detach::run_stage2_handshake(n) {
                 fail_line(e.code().as_str(), e.message());
                 return ExitCode::from(1);
-            }
-            // 制御 UDS の bind と最初の名前の読み込みも UDP の bind の前に済ませる（失敗したら READY を出さない）。
-            // gateway は待ち受けアドレスの IPv4（製品では gateway:53。`--dns` に gateway を指定したメンバーを飛ばす基準）。
-            let gateway = *listen.socket_addr().ip();
-            match control::prepare_helper_control(root, net, gateway) {
-                Ok(c) => control = Some(c),
-                Err(e) => {
-                    fail_line(e.code().as_str(), e.message());
-                    return ExitCode::from(1);
-                }
             }
         }
         _ => {}
@@ -1275,8 +1269,35 @@ pub fn run_dns_helper_main(args: impl Iterator<Item = OsString>) -> ExitCode {
         Ok(s) => s,
         Err(e) => {
             fail_line(e.code().as_str(), e.message());
+            match e.code() {
+                NetErrorCode::AlreadyExists => report_start_failure(FAILED_IN_USE),
+                NetErrorCode::PermissionDenied => report_start_failure(FAILED_DENIED),
+                _ => {}
+            }
             return ExitCode::from(1);
         }
+    };
+    // 状態ルートの読み込み・スレッドの生成・受信より前に捨てる。
+    #[cfg(target_os = "linux")]
+    if let Err(e) = privilege::drop_all() {
+        fail_line(e.code().as_str(), e.message());
+        report_start_failure(FAILED_PRIVILEGES);
+        return ExitCode::from(1);
+    }
+    // 制御 UDS の bind と最初の名前の読み込みも READY の前に済ませる（失敗したら READY を出さない）。
+    // gateway は待ち受けアドレスの IPv4（製品では gateway:53。`--dns` に gateway を指定したメンバーを飛ばす基準）。
+    #[cfg(target_os = "linux")]
+    let control = match (mode, state_root.as_deref(), network.as_ref()) {
+        (HelperMode::Stage2, Some(root), Some(net)) => {
+            match control::prepare_helper_control(root, net, *listen.socket_addr().ip()) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    fail_line(e.code().as_str(), e.message());
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        _ => None,
     };
     if write_stdout_line_atomic(&format!("{READY_PREFIX}{}", server.local_addr())).is_err() {
         fail_line("INTERNAL", "cannot write readiness line");
@@ -1502,7 +1523,39 @@ fn read_ready_line(out: impl io::Read) -> Result<String, &'static str> {
     read_line_limited(out, READY_LINE_MAX)
 }
 
+/// 起動に失敗したヘルパーが、準備完了行の代わりに stdout へ出す行（`FAILED <語>`）。
+const FAILED_PREFIX: &str = "FAILED ";
+const FAILED_IN_USE: &str = "in-use";
+const FAILED_DENIED: &str = "denied";
+const FAILED_PRIVILEGES: &str = "privileges";
+/// 起動元が [`FAILED_PREFIX`] の行の語から組む文言（ヘルパーの stderr は捨てるので、固定の語だけを渡す。SEC-1）。
+const START_FAILURES: [(&str, &str); 3] = [
+    (
+        FAILED_IN_USE,
+        "the dns listen address is already in use; another DNS server may be listening on it or on 0.0.0.0",
+    ),
+    (
+        FAILED_DENIED,
+        "no permission to open the dns port: a port below 1024 needs CAP_NET_BIND_SERVICE; \
+         reinstall the privileged launcher so that it grants this capability",
+    ),
+    (
+        FAILED_PRIVILEGES,
+        "dns helper could not drop its privileges",
+    ),
+];
+
+fn report_start_failure(word: &str) {
+    let _ = write_stdout_line_atomic(&format!("{FAILED_PREFIX}{word}"));
+}
+
 pub(crate) fn parse_ready(line: &str, want: SocketAddrV4) -> Result<SocketAddrV4, NetError> {
+    if let Some((_, why)) = line
+        .strip_prefix(FAILED_PREFIX)
+        .and_then(|word| START_FAILURES.iter().find(|(w, _)| *w == word))
+    {
+        return Err(NetError::new(NetErrorCode::FailedPrecondition, *why));
+    }
     let bad = || NetError::new(NetErrorCode::FailedPrecondition, "malformed readiness line");
     let addr: SocketAddrV4 = line
         .strip_prefix(READY_PREFIX)
@@ -1821,6 +1874,19 @@ mod tests {
         assert!(parse_ready("READY 127.0.0.1:0", want).is_err());
         assert!(parse_ready("READY 127.0.0.2:4000", want).is_err());
         assert!(parse_ready("garbage", want).is_err());
+        // 起動の失敗の行は固定の文言になり、知らない語は今までどおり「壊れた行」（NET-7・#5837）。
+        for (word, want_msg) in [
+            ("in-use", "already in use"),
+            ("denied", "reinstall the privileged launcher"),
+            ("privileges", "could not drop its privileges"),
+            ("other", "malformed readiness line"),
+        ] {
+            let line = format!("FAILED {word}");
+            assert!(line.len() <= READY_LINE_MAX);
+            let e = parse_ready(&line, want).expect_err("failed");
+            assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
+            assert!(e.message().contains(want_msg), "{word}: {}", e.message());
+        }
         let fixed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53);
         assert!(parse_ready("READY 127.0.0.1:54", fixed).is_err());
         assert_eq!(read_ready_line(&b"READY x\n"[..]), Ok("READY x".to_owned()));

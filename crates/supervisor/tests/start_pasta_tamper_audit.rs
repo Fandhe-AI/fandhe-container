@@ -4,7 +4,8 @@
 //! 起動オプション文書(`pasta` の記録つき)を実ストアの状態記録と組で用意し、supervisor の bin に `start` を渡す。
 //! 手順 2c の再検証が拒否し(cgroup にも launch にも触れない)、`options_with_verified_pasta` → 改ざんスロット →
 //! `record_pasta_tamper` → `@audit.log` の配送を通す。権限・Landlock・cgroup の委譲に依らず到達する手順だけを使うので、
-//! root 不要で既定のテスト集合で動く。`FileStateStore` は Linux 限定のため全体を Linux に限る。
+//! root 不要で既定のテスト集合で動く。同じ手順 2c が bridge の定義を断る文言も、ここで照合する(#6128)。
+//! `FileStateStore` は Linux 限定のため全体を Linux に限る。
 
 #![cfg(target_os = "linux")]
 
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 use fandhe_container_core::traits::{
     Annotations, ContainerId, ContainerState, ContainerStatus, CreateStateRequest, GetStateRequest,
 };
+use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
 use fandhe_container_supervisor::container_options::document::ContainerOptionsDocument;
 use fandhe_container_supervisor::container_options::store::{GENERATION_ANNOTATION, write_new};
@@ -75,6 +77,18 @@ fn record_body(path: &Path) -> String {
 
 /// 状態記録(世代つき)と、`pasta` の記録つきの起動オプション文書を作る。
 fn prepare(env: &Env, id: &ContainerId, pasta_path: &Path) {
+    // 手順 2c は pasta の再検証の前にユーザー定義名の定義を照合し直す(#3329)ため、pasta 構成の定義を用意する。
+    let definition = NetworkDefinition::pasta("tamper-net").unwrap();
+    prepare_with(env, id, Some(record_body(pasta_path)), &definition);
+}
+
+/// 状態記録(世代つき)と起動オプション文書(`pasta` の記録は任意)を、`tamper-net` の定義と組で作る。
+fn prepare_with(
+    env: &Env,
+    id: &ContainerId,
+    pasta: Option<String>,
+    definition: &NetworkDefinition,
+) {
     let store = open_default_store(Some(env.root.clone())).unwrap();
     let ann =
         Annotations::new([(GENERATION_ANNOTATION.to_owned(), GENERATION.to_owned())]).unwrap();
@@ -89,15 +103,14 @@ fn prepare(env: &Env, id: &ContainerId, pasta_path: &Path) {
         .unwrap()
         .with_network(Some("tamper-net".into()), vec![], vec![])
         .unwrap()
-        .with_pasta(Some(record_body(pasta_path)))
+        .with_pasta(pasta)
         .unwrap()
         .with_generation(GENERATION.into())
         .unwrap();
     write_new(&env.root, id, &doc).unwrap();
-    // 手順 2c は pasta の再検証の前にユーザー定義名の定義を照合し直す(#3329)ため、pasta 構成の定義を用意する。
     NetworkStore::open(&env.root)
         .unwrap()
-        .create(&NetworkDefinition::pasta("tamper-net").unwrap())
+        .create(definition)
         .unwrap();
 }
 
@@ -231,4 +244,35 @@ fn sec4_start_with_unwritable_audit_log_is_still_refused() {
         ],
         "{log}"
     );
+}
+
+/// NET-1・SEC-1・ERR-1・#6128: bridge の定義の start は、接続用の capability が足りなければ権限の不足と分かる文言で、文書が
+/// pasta の構成なら定義の不一致の文言で断る。どちらも `FAILED_PRECONDITION` で、状態は Created のまま。
+/// `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` を持たない利用者で実行する(持つと接続へ進むため、起動の前に止める)。
+#[test]
+fn net1_6128_start_tells_missing_privileges_from_a_definition_mismatch() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let held = status.lines().find_map(|l| l.strip_prefix("CapEff:"));
+    let held = u64::from_str_radix(held.expect("CapEff").trim(), 16).unwrap();
+    assert_eq!(held & (1 << 12 | 1 << 21), 0, "run without capabilities");
+    let mismatch = "network definition does not match the container";
+    let unprivileged = if cfg!(feature = "net-plugin") {
+        "supervisor lacks the privileges to connect the container network"
+    } else {
+        mismatch
+    };
+    let sh = std::fs::canonicalize("/bin/sh").expect("canonical /bin/sh");
+    let subnet = IpPrefix::new(std::net::Ipv4Addr::new(10, 89, 1, 0).into(), 24).unwrap();
+    let bridge = NetworkDefinition::bridge("tamper-net", subnet).unwrap();
+    for (pasta, message) in [(None, unprivileged), (Some(record_body(&sh)), mismatch)] {
+        let env = Env::new();
+        let id = ContainerId::new(CONTAINER).unwrap();
+        prepare_with(&env, &id, pasta, &bridge);
+        let (code, stdout, stderr) = run_start(&env, id.as_str());
+        let want = format!("FCSUP1 ERR FAILED_PRECONDITION 5 {message}\n");
+        assert_eq!((code, stdout), (Some(5), want), "{stderr}");
+        let store = open_default_store(Some(env.root.clone())).unwrap();
+        let st = store.get(&GetStateRequest::new(id)).unwrap();
+        assert_eq!(st.status().state(), ContainerState::Created);
+    }
 }

@@ -201,8 +201,10 @@ fn in_own_namespaces(test: &str, child: fn(&Path)) {
     }
     let base = std::env::temp_dir().join(format!("fc-{test}-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+    // 期限を過ぎたら、`timeout` が自分と子孫のプロセスグループを SIGKILL で止め、試験は失敗する（REPAIR-5）。
+    // 子の中の待ち（`ip`・`Barrier`・スレッドの `join`）も、この期限で切れる。
     let out = Command::new("timeout")
-        .args(["-k", "5", "100", "unshare", "-rnm", "--"])
+        .args(["-s", "KILL", "100", "unshare", "-rnm", "--"])
         .arg(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "--no-capture", test])
         .env(PARENT_NS, own_ns)

@@ -48,9 +48,12 @@
 //!   帰属できるようにするため
 //! - 候補の走査では、nonce も同一性も一致しない終了済みの子に `waitid` しない。候補は cgroup の任意のプロセスで、
 //!   同じ呼び出し元の別の部品（pasta・netns holder 等）の子でもありうり、帰属を確かめない回収はその部品から終了状態を
-//!   奪うため。`SPAWN` 行も識別行も得られず pid が分からない窓の段 2 は、ack の期限で bind せず終了する。呼び出し元が
-//!   child subreaper ならその間は呼び出し元のゾンビとして残り（pid 1 個分でポートも fd も持たない）、呼び出し元の終了で
-//!   init へ付け替わって回収されるか、未知の子の回収を担う呼び出し元側（#5837 の配線）が回収する
+//!   奪うため。`SPAWN` 行も識別行も得られず pid が分からない窓の段 2 は、ack の期限で bind せず終了する
+//! - pid が分からないまま終了した段 2 を回収できるのは親だけで、製品では child subreaper の supervisor が親になる
+//!   （plugin-net は child subreaper でない）。supervisor は自分の知らない子を回収しないので、supervisor の終了までゾンビで
+//!   残り、その後 user manager か init が回収する。scope とポートは残らず、意図記録は次の接続が先に片付けるので、次の起動を
+//!   止めない。数も接続のやり直しの回数（成功した start で多くて 3 つ）までなので、回収の口は足さない
+//!   （`net5_repair5_5837_real_unidentified_helper_goes_with_its_supervisor` が照合する）
 //! - 呼び出し元が child subreaper のとき、切り離した孫は呼び出し元の子になる。停止後に `waitid(P_PIDFD, WNOHANG)`
 //!   で回収する
 

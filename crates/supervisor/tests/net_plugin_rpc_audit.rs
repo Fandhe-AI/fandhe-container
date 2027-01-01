@@ -116,7 +116,7 @@ mod imp {
         let attach_with = |client: &NetPluginClient, word: &str| {
             fs::write(run.0.join("word"), word).expect("word");
             client
-                .attach(&net, &app, None, Instant::now() + WITHIN)
+                .attach(&net, &app, None, &[], Instant::now() + WITHIN)
                 .map(drop)
         };
 

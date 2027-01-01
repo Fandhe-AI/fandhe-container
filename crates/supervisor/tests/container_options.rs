@@ -14,7 +14,9 @@
 //! 実機適用は本番 `ProcessLauncher` の提供後の課題。
 
 use fandhe_container_core::rlimits::RlimitKind;
-use fandhe_container_core::traits::{ContainerId, ContainerStatus, CreateStateRequest, ErrorCode};
+use fandhe_container_core::traits::{
+    ContainerId, ContainerStatus, CreateStateRequest, ErrorCode, TraitError,
+};
 use fandhe_container_supervisor::container_options::env::{EnvFile, EnvSet, EnvVar};
 use fandhe_container_supervisor::container_options::{
     ContainerOptions, InjectedFileOption, InjectedFileOptions, InjectedKind, InjectedSource,
@@ -242,6 +244,43 @@ fn net1_6108_bridge_mark_needs_a_user_defined_network() {
         let e = parse(network).with_bridge().expect_err("refused");
         assert_eq!(e.code(), ErrorCode::InvalidArgument, "{network:?}");
     }
+}
+
+/// NET-1・NET-3・SEC-1・#5838: bridge で公開できるのは、ホストの IPv4 アドレスを書いた `-p` だけ。書き方の誤りは指定を読む
+/// 時点で、公開できないアドレスは bridge の印を付ける時点で、どちらも `InvalidArgument` で断る。
+#[test]
+fn net1_net3_5838_bridge_publish_needs_an_explicit_host_address() {
+    let parse = |specs: &[String]| NetworkOptions::parse(Some("web"), &[], &[], specs);
+    let one = |spec: &str| parse(&[spec.to_owned()]);
+    let code = |r: Result<NetworkOptions, _>| r.map(drop).map_err(|e: TraitError| e.code());
+    for spec in ["192.0.2.10:8080:80", "192.0.2.10:53:53/udp"] {
+        assert_eq!(code(one(spec).expect(spec).with_bridge()), Ok(()), "{spec}");
+    }
+    let refused = Err(ErrorCode::InvalidArgument);
+    for spec in ["8080:80", "127.0.0.1:8080:80", "0.0.0.0:8080:80"] {
+        assert_eq!(
+            code(one(spec).expect(spec).with_bridge()),
+            refused,
+            "{spec}"
+        );
+    }
+    for spec in [
+        "[2001:db8::1]:8080:80",
+        "192.0.2.10:8080-8081:80-81",
+        "192.0.2.10:0:80",
+        "192.0.2.10:8080:0",
+        "224.0.0.1:8080:80",
+        "255.255.255.255:8080:80",
+    ] {
+        assert_eq!(code(one(spec)), refused, "{spec}");
+    }
+    let many = |n| (1..=n).map(|p| format!("192.0.2.10:{p}:80")).collect();
+    let specs: Vec<String> = many(64);
+    assert_eq!(code(parse(&specs).expect("64").with_bridge()), Ok(()));
+    let specs: Vec<String> = many(65);
+    assert_eq!(code(parse(&specs)), refused);
+    let twice = ["192.0.2.10:8080:80", "192.0.2.10:8080:81"].map(str::to_owned);
+    assert_eq!(code(parse(&twice)), refused);
 }
 
 /// AC: `--ipc=host` と `--shm-size` の併用は適用順によらず InvalidArgument で拒否し、他オプションは読める。

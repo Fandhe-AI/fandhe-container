@@ -17,6 +17,7 @@
 
 use std::ffi::OsString;
 use std::net::IpAddr;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,12 +34,13 @@ use fandhe_container_core::state_store::FileStateStore;
 use fandhe_container_core::traits::{
     ContainerId, ErrorCode, IpCidr, NetworkName, StateStore as _, TraitError,
 };
+use fandhe_container_net::network::{PortProtocol, PortPublish};
 use fandhe_container_net::network_store::netns_dir;
 use fandhe_container_plugin::{
-    NetworkAttachBody, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkRequest,
-    NetworkResponse, NetworkRpcCidr, NetworkRpcName, NetworkRpcPublishes, OneShotTimeout,
-    PLUGIN_REAP_TIMEOUT, PluginErrorCode, PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir,
-    RuntimeId, SweepFailure,
+    NetworkAttachBody, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkPublishBody,
+    NetworkRequest, NetworkResponse, NetworkRpcCidr, NetworkRpcName, NetworkRpcPortProtocol,
+    NetworkRpcPublishes, OneShotTimeout, PLUGIN_REAP_TIMEOUT, PluginErrorCode, PluginLaunchSpec,
+    PluginMode, PluginSession, RuntimeDir, RuntimeId, SweepFailure,
 };
 
 /// 状態ルート直下の socket の置き場。
@@ -313,7 +315,7 @@ impl NetPluginClient {
         self.call_echoed("net_plugin_create_network", None, request, deadline)
     }
 
-    /// netns の作成と接続を行い、応答が要求したコンテナのものかを照合して返す。失敗の後の扱いは D12 の表。
+    /// netns の作成と接続・ポートの公開を行い、応答が要求したコンテナのものかを照合して返す。失敗の後の扱いは D12 の表。
     ///
     /// - 前提: 呼び出し側がコンテナ ID の起動権を持ち、コンテナは動いていない。失敗の後に同じ ID を切り離すため、
     ///   前提が無いと動いているコンテナの接続を外す。この呼び出しが戻るまで起動権を放さない
@@ -325,9 +327,10 @@ impl NetPluginClient {
         network: &NetworkName,
         container: &ContainerId,
         address: Option<IpCidr>,
+        publish: &[PortPublish],
         deadline: Instant,
     ) -> Result<NetPluginAttachment, NetPluginRpcError> {
-        let request = attach_body(network, container, address)?;
+        let request = attach_body(network, container, address, publish)?;
         let until = deadline
             .checked_sub(DETACH_RESERVE)
             .ok_or(NetPluginRpcError::NotEnoughTime)?;
@@ -594,13 +597,13 @@ fn attach_body(
     network: &NetworkName,
     container: &ContainerId,
     address: Option<IpCidr>,
+    publish: &[PortPublish],
 ) -> Result<NetworkAttachBody, NetPluginRpcError> {
     Ok(NetworkAttachBody {
         network: rpc_name(network)?,
         container: rpc_id(container)?,
         address: address.map(rpc_cidr).transpose()?,
-        // `-p` からの公開はまだ渡さない（REPAIR-3・#5838）。
-        publish: NetworkRpcPublishes::default(),
+        publish: rpc_publishes(publish)?,
     })
 }
 
@@ -701,6 +704,26 @@ fn rpc_id(id: &ContainerId) -> Result<RuntimeId, NetPluginRpcError> {
 fn rpc_cidr(cidr: IpCidr) -> Result<NetworkRpcCidr, NetPluginRpcError> {
     NetworkRpcCidr::new(cidr.addr(), cidr.prefix_len())
         .map_err(|_| NetPluginRpcError::InvalidRequest)
+}
+
+/// 公開の列を要求の型へ写す。件数の超過と、要求に無いプロトコルは `InvalidRequest`（plugin を起動しない）。
+fn rpc_publishes(publish: &[PortPublish]) -> Result<NetworkRpcPublishes, NetPluginRpcError> {
+    let invalid = || NetPluginRpcError::InvalidRequest;
+    let port = |p| NonZeroU16::new(p).ok_or_else(invalid);
+    let body = |p: &PortPublish| {
+        Ok(NetworkPublishBody {
+            protocol: match p.protocol() {
+                PortProtocol::Tcp => NetworkRpcPortProtocol::Tcp,
+                PortProtocol::Udp => NetworkRpcPortProtocol::Udp,
+                _ => return Err(invalid()),
+            },
+            host_addr: p.host_addr(),
+            host_port: port(p.host_port())?,
+            container_port: port(p.container_port())?,
+        })
+    };
+    let bodies = publish.iter().map(body).collect::<Result<_, _>>()?;
+    NetworkRpcPublishes::new(bodies).map_err(|_| invalid())
 }
 
 #[cfg(test)]
@@ -840,7 +863,7 @@ mod tests {
         ]
     }
 
-    /// NET-1: 4 操作の要求は、渡した名前・コンテナ ID・アドレスをそのまま載せる。
+    /// NET-1・NET-3: 4 操作の要求は、渡した名前・コンテナ ID・アドレス・公開するポートをそのまま載せる。
     #[test]
     fn net1_3074_requests_carry_the_given_target() {
         let front = NetworkName::new("front").expect("name");
@@ -850,10 +873,25 @@ mod tests {
             create_request(&front, ip(1)),
             Ok(NetworkRequest::CreateNetwork(network("front", cidr(1))))
         );
-        assert_eq!(attach_body(&front, &app, None), Ok(request(None)));
+        assert_eq!(attach_body(&front, &app, None, &[]), Ok(request(None)));
         assert_eq!(
-            attach_body(&front, &app, Some(ip(9))),
+            attach_body(&front, &app, Some(ip(9)), &[]),
             Ok(request(Some(cidr(9))))
+        );
+        let publish = PortPublish::new(PortProtocol::Udp, [192, 0, 2, 10].into(), 53, 5353);
+        let body = NetworkPublishBody {
+            protocol: NetworkRpcPortProtocol::Udp,
+            host_addr: [192, 0, 2, 10].into(),
+            host_port: NonZeroU16::new(53).expect("port"),
+            container_port: NonZeroU16::new(5353).expect("port"),
+        };
+        let want = NetworkAttachBody {
+            publish: NetworkRpcPublishes::new(vec![body]).expect("publishes"),
+            ..request(None)
+        };
+        assert_eq!(
+            attach_body(&front, &app, None, &[publish.expect("publish")]),
+            Ok(want)
         );
         assert_eq!(
             detach_request(&front, &app),

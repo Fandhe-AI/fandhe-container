@@ -13,6 +13,7 @@ use fandhe_container_core::oci_runtime::NetnsJoinTarget;
 use fandhe_container_core::traits::{
     ContainerId, ErrorCode, GetStateRequest, IpCidr, NetworkName, StateStore, TraitError,
 };
+use fandhe_container_net::network::PortPublish;
 
 use crate::net_attach_mark::AttachMark;
 use crate::net_plugin_rpc::{NetPluginClient, NetPluginRpcError};
@@ -50,6 +51,8 @@ pub struct BridgeNetwork {
     pub name: NetworkName,
     /// サブネット。
     pub subnet: IpCidr,
+    /// 接続と一緒に公開するポート（NET-3）。無ければ空。
+    pub publish: Vec<PortPublish>,
 }
 
 /// 後始末の相手。`attached` が無ければ、作成だけを頼んだネットワーク。
@@ -67,7 +70,7 @@ pub struct StartAttachment {
 }
 
 impl StartAttachment {
-    /// `network` を作り（あればそのまま使い）、`id` を接続して、参加する netns を返す。
+    /// `network` を作り（あればそのまま使い）、`id` を接続してポートを公開し、参加する netns を返す。
     ///
     /// 別の supervisor の削除が先に通って接続が断られたら、作成と接続を 1 回だけやり直す。
     ///
@@ -88,6 +91,7 @@ impl StartAttachment {
         let BridgeNetwork {
             name: network,
             subnet,
+            publish,
         } = network;
         let dir = client.mark_dir()?;
         let before = until.checked_sub(ATTACH_RESERVE).ok_or(E::NotEnoughTime)?;
@@ -138,12 +142,12 @@ impl StartAttachment {
                 note_left(LeftBehind::Orphan, code);
             }
         });
-        let mut result = client.attach(&network, id, None, until);
+        let mut result = client.attach(&network, id, None, &publish, until);
         if let Err(E::Rejected(ErrorCode::NotFound | ErrorCode::FailedPrecondition)) = result
             && create().is_ok()
         {
             // やり直しを始められなければ、元の失敗を返す。
-            match client.attach(&network, id, None, until) {
+            match client.attach(&network, id, None, &publish, until) {
                 Err(E::NotEnoughTime) => {}
                 again => result = again,
             }

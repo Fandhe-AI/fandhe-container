@@ -28,6 +28,7 @@ use fandhe_container_core::traits::{
     ErrorCode, GetStateRequest, IpCidr, ListStateRequest, NetworkName, StateList, StateRecord,
     StateStore, TraitError, UpdateStateRequest,
 };
+use fandhe_container_net::network::{MAX_PORT_PUBLISHES, PortProtocol, PortPublish};
 use fandhe_container_plugin::{
     ControlMessage, FRAME_HEADER_LEN, Frame, FrameHeader, JsonLinesPeerAuthObserver,
     MAX_PAYLOAD_LEN, MessageId, NetworkAttachedBody, NetworkNetnsBody, NetworkRequest,
@@ -160,6 +161,7 @@ impl Fixture {
         fs::write(self.run.join("script"), script).expect("script");
         fs::write(self.log(), "").expect("log");
         fs::write(self.run.join("targets"), "").expect("targets");
+        fs::write(self.run.join("published"), "").expect("published");
         self.client_at(self.state_root(), OneShotTimeout::default().as_duration())
             .expect("client")
     }
@@ -176,6 +178,12 @@ impl Fixture {
         let mut lines: Vec<_> = log.lines().map(str::to_owned).collect();
         lines.sort();
         lines
+    }
+
+    /// plugin が受けた接続の要求ごとの公開の列を、受けた順で返す。
+    fn published(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.run.join("published")).expect("read published");
+        log.lines().map(str::to_owned).collect()
     }
 
     /// 接続の印の置き場。
@@ -226,7 +234,7 @@ impl Fixture {
     fn attach(&self, script: &str) -> Result<(), NetPluginRpcError> {
         let client = self.client(script);
         client
-            .attach(&net(), &app(), Some(fixed()), ample())
+            .attach(&net(), &app(), Some(fixed()), &[], ample())
             .map(drop)
     }
 }
@@ -421,6 +429,19 @@ fn fake_plugin_child() {
         .open(targets)
         .expect("open");
     writeln!(targets, "{kind} {target}").expect("append");
+    if let NetworkRequest::Attach(b) = &body {
+        let publish = b.publish.as_slice().iter().map(|p| {
+            let (proto, addr) = (p.protocol, p.host_addr);
+            format!("{proto:?} {addr}:{}:{}", p.host_port, p.container_port)
+        });
+        let publish = publish.collect::<Vec<_>>().join(", ");
+        let published = run.join("published");
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(published);
+        writeln!(file.expect("open"), "{publish}").expect("append");
+    }
 
     let script = fs::read_to_string(run.join("script")).expect("script");
     let word = script
@@ -472,7 +493,7 @@ fn net1_3074_create_attach_detach_delete_round_trip() {
         .create_network(&net(), fixed(), ample())
         .expect("create");
     let got = client
-        .attach(&net(), &app(), None, ample())
+        .attach(&net(), &app(), None, &[], ample())
         .expect("attach");
     let root = fs::canonicalize(f.state_root()).expect("canonicalize");
     assert_eq!(got.netns.root(), root.join("@netns"));
@@ -482,7 +503,7 @@ fn net1_3074_create_attach_detach_delete_round_trip() {
     assert_eq!(got.gateway, Some(ip(1)));
     client.detach(&net(), &app(), ample()).expect("detach");
     let got = client
-        .attach(&net(), &app(), Some(fixed()), ample())
+        .attach(&net(), &app(), Some(fixed()), &[], ample())
         .expect("attach");
     assert_eq!(got.address, fixed());
     client.delete_network(&net(), ample()).expect("delete");
@@ -531,7 +552,7 @@ fn repair5_3074_unknown_attach_result_is_detached_once() {
     let client = f
         .client_at(f.state_root(), Duration::from_secs(5))
         .expect("client");
-    let got = client.attach(&net(), &app(), None, ample()).map(drop);
+    let got = client.attach(&net(), &app(), None, &[], ample()).map(drop);
     assert_eq!(got, Err(NetPluginRpcError::TimedOut));
     assert_eq!(f.requests(), "attach detach");
 
@@ -699,7 +720,9 @@ fn repair5_3074_nothing_is_launched_without_enough_time() {
     let client = f.client("");
     let within = |secs| Instant::now() + Duration::from_secs(secs);
     for secs in [0, 7] {
-        let got = client.attach(&net(), &app(), None, within(secs)).map(drop);
+        let got = client
+            .attach(&net(), &app(), None, &[], within(secs))
+            .map(drop);
         let e = got.expect_err("no time to attach");
         assert_eq!(e, NetPluginRpcError::NotEnoughTime, "{secs}");
         let t = TraitError::from(e);
@@ -729,7 +752,7 @@ fn repair5_3074_attach_leaves_time_for_the_detach() {
     let f = Fixture::new("reserve");
     let client = f.client("hang ok");
     let deadline = Instant::now() + Duration::from_secs(12);
-    let got = client.attach(&net(), &app(), None, deadline).map(drop);
+    let got = client.attach(&net(), &app(), None, &[], deadline).map(drop);
     assert_eq!(got, Err(NetPluginRpcError::TimedOut));
     assert_eq!(f.requests(), "attach detach");
 }
@@ -740,7 +763,7 @@ fn repair5_3074_retry_is_not_started_without_enough_time() {
     let f = Fixture::new("late");
     let client = f.client("err:ALREADY_EXISTS slow");
     let deadline = Instant::now() + Duration::from_secs(8) + SLOW;
-    let got = client.attach(&net(), &app(), None, deadline).map(drop);
+    let got = client.attach(&net(), &app(), None, &[], deadline).map(drop);
     let rejected = NetPluginRpcError::Rejected(ErrorCode::AlreadyExists);
     assert_eq!(got, Err(rejected));
     assert_eq!(f.requests(), "attach detach");
@@ -1128,6 +1151,95 @@ fn net1_core1_3074_network_is_deleted_by_the_last_container() {
     }
 }
 
+/// NET-1・NET-3・#5838: 公開の指定は、接続の要求にそのまま載る。client の中のやり直しと、作成からのやり直しにも同じ列が載り、
+/// 無ければ空のまま。要求の順と回数は公開の有無で変わらない。公開できなかった接続は成功にならず、外すべき接続も残らない。
+#[test]
+fn net1_net3_5838_every_attach_carries_the_published_ports() {
+    use ErrorCode::{AlreadyExists, InvalidArgument};
+    let f = Fixture::new("publish");
+    let store = f.records();
+    let port = |proto, host, container| {
+        PortPublish::new(proto, [192, 0, 2, 10].into(), host, container).expect("publish")
+    };
+    let ports = vec![
+        port(PortProtocol::Tcp, 8080, 80),
+        port(PortProtocol::Udp, 53, 5353),
+    ];
+    let listed = "Tcp 192.0.2.10:8080:80, Udp 192.0.2.10:53:5353";
+    // (台本, 接続の結果, 接続の要求の数, 後始末までに plugin が受けた要求)
+    for (script, code, attaches, requests) in [
+        ("ok ok ok ok", None, 1, "create attach detach delete"),
+        (
+            "ok err:ALREADY_EXISTS ok ok ok ok",
+            None,
+            2,
+            "create attach detach attach detach delete",
+        ),
+        (
+            "ok err:FAILED_PRECONDITION err:NOT_FOUND ok ok ok ok",
+            None,
+            2,
+            "create attach detach create attach detach delete",
+        ),
+        // 受け口が使用中。やり直しは 1 回で、切り離しの対象は残らない。
+        (
+            "ok err:ALREADY_EXISTS err:NOT_FOUND err:ALREADY_EXISTS ok",
+            Some(AlreadyExists),
+            2,
+            "create attach detach attach delete",
+        ),
+        (
+            "ok err:INVALID_ARGUMENT ok",
+            Some(InvalidArgument),
+            1,
+            "create attach delete",
+        ),
+    ] {
+        for (publish, line) in [(ports.clone(), listed), (vec![], "")] {
+            let network = BridgeNetwork { publish, ..front() };
+            let mut start = StartAttachment::default();
+            let got = start.attach(
+                f.client(script),
+                &store,
+                network,
+                &app(),
+                ample(),
+                |_, _| {},
+            );
+            assert_eq!(got.err().map(|e| e.code()), code, "{script}");
+            assert_eq!(detach(&mut start), (None, Some(Ok(()))), "{script}");
+            assert_eq!(f.published(), vec![line; attaches], "{script}");
+            assert_eq!(f.requests(), requests, "{script}");
+            assert_eq!(f.marks(), [], "{script}");
+        }
+    }
+}
+
+/// NET-3・REPAIR-5・#5838: 上限を超える公開は、接続を頼む plugin を起動せずに断る。上限ちょうどは通る。
+#[test]
+fn net3_5838_too_many_published_ports_are_refused_before_launch() {
+    let f = Fixture::new("many");
+    let ports = |n: usize| -> Vec<_> {
+        (1..=u16::try_from(n).expect("count"))
+            .map(|p| PortPublish::new(PortProtocol::Tcp, [192, 0, 2, 10].into(), p, 80))
+            .collect::<Result<_, _>>()
+            .expect("publish")
+    };
+    for (count, want, requests) in [
+        (MAX_PORT_PUBLISHES, Ok(()), "attach"),
+        (
+            MAX_PORT_PUBLISHES + 1,
+            Err(NetPluginRpcError::InvalidRequest),
+            "",
+        ),
+    ] {
+        let client = f.client("ok");
+        let got = client.attach(&net(), &app(), None, &ports(count), ample());
+        assert_eq!(got.map(drop), want, "{count}");
+        assert_eq!(f.requests(), requests, "{count}");
+    }
+}
+
 /// 印の一覧の期待値。
 fn marks(want: &[(&str, &str)]) -> Vec<(String, String)> {
     want.iter()
@@ -1140,6 +1252,7 @@ fn front() -> BridgeNetwork {
     BridgeNetwork {
         name: net(),
         subnet: fixed(),
+        publish: vec![],
     }
 }
 
@@ -1488,7 +1601,7 @@ fn sec1_3074_plugin_is_not_launched_when_capabilities_cannot_be_reduced() {
     );
     let f = Fixture::new("nocap");
     let client = f.client("ok ok ok").restrict_for_test(true);
-    let got = client.attach(&net(), &app(), None, ample()).map(drop);
+    let got = client.attach(&net(), &app(), None, &[], ample()).map(drop);
     assert_eq!(got, Err(NetPluginRpcError::LaunchFailed));
     assert_eq!(
         NetPluginRpcError::LaunchFailed.code(),
@@ -1546,7 +1659,7 @@ fn sec1_3074_plugin_gets_only_the_listed_capabilities() {
     assert_eq!(capabilities(&status()), own_child);
 
     let client = client.restrict_for_test(true);
-    let attached = client.attach(&net(), &app(), None, ample());
+    let attached = client.attach(&net(), &app(), None, &[], ample());
     attached.expect("attach");
     let got = status();
     let caps: String = got

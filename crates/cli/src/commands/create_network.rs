@@ -423,15 +423,18 @@ mod tests {
     /// NET-9・D13: rootful の `-p` は `UNIMPLEMENTED`(専用の文言)。
     #[test]
     fn net9_publish_rootful_is_unimplemented() {
-        let e = validate_network_options(&ap(Some("web"), &["8080:80"]), || {
-            Ok(InstallPrivilege::Rootful)
-        })
-        .expect_err("rootful");
-        assert_eq!(e.code(), ErrorCode::Unimplemented);
-        assert_eq!(
-            e.message(),
-            "port publishing on rootful installations is not supported yet"
-        );
+        // アドレスつき（supervisor が bridge で公開できる書き方）も、ここで止まる（#5839 まで）。
+        for publish in ["8080:80", "192.0.2.10:8080:80"] {
+            let e = validate_network_options(&ap(Some("web"), &[publish]), || {
+                Ok(InstallPrivilege::Rootful)
+            })
+            .expect_err("rootful");
+            assert_eq!(e.code(), ErrorCode::Unimplemented, "{publish}");
+            assert_eq!(
+                e.message(),
+                "port publishing on rootful installations is not supported yet"
+            );
+        }
         let e = validate_network_options(&ap(Some("web"), &["8080:80"]), || {
             Ok(InstallPrivilege::Unavailable)
         })

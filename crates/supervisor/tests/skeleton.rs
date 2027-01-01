@@ -44,3 +44,35 @@ fn task_157_1_listed_in_workspace_members() {
         "root workspace members must include \"crates/supervisor\""
     );
 }
+
+/// NET-3・SEC-1・REPAIR-3・#5838: 既定のビルドは plugin-net を呼ばない。feature `net-plugin` が出てくるのは、本 crate の定義と、
+/// 試験だけで効く自己参照の dev-dependency だけで、ほかの crate は有効にしない（製品で有効にするのは #5839）。
+#[test]
+fn net3_5838_net_plugin_is_not_enabled_in_product_builds() {
+    let lines = |manifest: &str| -> Vec<String> {
+        let used = |l: &&str| l.contains("net-plugin") && !l.trim_start().starts_with('#');
+        manifest.lines().filter(used).map(str::to_owned).collect()
+    };
+    let own = lines(CRATE_MANIFEST);
+    assert_eq!(own.len(), 2, "{own:?}");
+    assert!(own[0].starts_with("net-plugin = ["), "{own:?}");
+    assert!(
+        own[1].starts_with("fandhe-container-supervisor = { path = \".\""),
+        "{own:?}"
+    );
+    assert_eq!(lines(ROOT_MANIFEST), Vec::<String>::new());
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    let mut others = 0;
+    for entry in std::fs::read_dir(crates.expect("crates")).expect("read crates") {
+        let dir = entry.expect("entry");
+        // `crates/` には crate でないもの（`.DS_Store` など）もあり得る。
+        let Ok(manifest) = std::fs::read_to_string(dir.path().join("Cargo.toml")) else {
+            continue;
+        };
+        if dir.file_name() != "supervisor" {
+            others += 1;
+            assert_eq!(lines(&manifest), Vec::<String>::new(), "{:?}", dir.path());
+        }
+    }
+    assert!(others > 0, "no other crate was checked");
+}

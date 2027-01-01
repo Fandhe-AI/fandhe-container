@@ -112,9 +112,10 @@ fn check_subnet(subnet: &IpPrefix) -> Result<(), NetError> {
 
 /// pool の空いている先頭の /24 を返す（NET-6・D13）。無ければ `ResourceExhausted`。
 ///
-/// - 前提: `used` は全定義の subnet。読んでから定義を書き終えるまで、呼び出し側が全体の排他ロックを持つ
+/// - 前提: `used` は全定義の subnet と、避けたいホストのアドレス（/32）。
+///   定義を読んでから書き終えるまで、呼び出し側が全体の排他ロックを持つ
 /// - 使用中の判定は範囲の重なりで行う（定義は /24 以外も持てる）
-/// - ホストの経路や他のツールの subnet との重なりは見ない
+/// - ホストの経路との重なりは見ない
 pub fn first_free_subnet(used: &[IpPrefix]) -> Result<IpPrefix, NetError> {
     let [a, b] = BRIDGE_POOL;
     for third in 0..=u8::MAX {

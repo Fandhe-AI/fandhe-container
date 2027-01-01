@@ -558,7 +558,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
 
 - 前提: CLI は特権を持たない。特権を持つのはランチャー経由の supervisor だけ。2026-10-15 の決定で、設定は `NetworkPlugin` の実装（plugin 側）が行う。
 - 流れ:
-  1. `network create` は定義（D10）と subnet の予約だけ行う。subnet は pool `10.89.0.0/16` の /24 から、全体のロックの下で空きの先頭を取る（実装済み。#5826。使用中かは保存済みの定義との範囲の重なりだけで決め、ホストの経路や他のツールのネットワークとの重なりは見ない。読めない定義がある間は、subnet を二重に配らないよう `FAILED_PRECONDITION` で断る）
+  1. `network create` は定義（D10）と subnet の予約だけ行う。subnet は pool `10.89.0.0/16` の /24 から、全体のロックの下で空きの先頭を取る（実装済み。#5826。使用中かは保存済みの定義との範囲の重なりで決める。ホストの IPv4 アドレスを含む /24 も飛ばすが、ぶつかりにくくするだけで、アドレスを読めなければ飛ばさずに選ぶ（#6174）。経路との重なりは見ない。読めない定義がある間は、subnet を二重に配らないよう `FAILED_PRECONDITION` で断る）
   2. 最初の attach で supervisor が `NetworkPlugin` の plugin を一回起動し（要る capability だけを渡す。下の「plugin に渡す権限」）、`create_network` を呼ぶ。続けて DNS ヘルパーを起動し、attach の RPC を呼ぶ（netns の作成と接続を中で行う。D12）
   3. 最後の detach（コンテナの最終終了・stop）で `detach` を呼び、0 件なら `delete_network` を呼んでヘルパーを停止する
   4. CLI の `delete` は特権が無いので、接続には触れない。印は supervisor が attach の前に付けておき、supervisor が異常終了しても残る。孤児の回収は次の特権操作（同じネットワークの start）が先頭で行う（下の「終了での切り離し」）。`network rm` は孤児があれば拒否し、手動の手順（[network-reclaim-recovery.md](../setup/network-reclaim-recovery.md)）を示す

@@ -1148,9 +1148,9 @@ fn net1_6068_network_is_not_absent_until_its_removal_is_synced() {
     assert!(fx.with_guard(|g| g.remove_realized()).is_err());
     // DNS ヘルパーの記録も同じ置き場なので、止まったとも確かめられない（#5837）。
     let unsynced = [
-        "failed to stop the unused dns helper: injected sync failure (INTERNAL); retry the request",
-        "injected sync failure; the dns helper was not stopped: injected sync failure (INTERNAL)",
-        "injected sync failure; the dns helper was not stopped: injected sync failure (INTERNAL)",
+        "failed to stop or reload the dns helper: injected sync failure (INTERNAL); retry the request",
+        "injected sync failure; the dns helper was not stopped or reloaded: injected sync failure (INTERNAL)",
+        "injected sync failure; the dns helper was not stopped or reloaded: injected sync failure (INTERNAL)",
     ]
     .map(|message| failure(ErrorCode::Internal, message));
     for _ in 0..2 {
@@ -1204,7 +1204,15 @@ fn net5_5837_dns_helper_is_stopped_once_no_member_is_left() {
     let used = member(&fx.pins());
     fx.with_guard(|g| g.commit_member(&used).expect("commit member"));
     let pid = start_helper(&fx);
-    assert_eq!(detach(&fx.plugin, "web", "c9"), not_found);
+    // 動いているのに名前の読み直しに答えないので、切り離し済みとは答えない。
+    assert_eq!(
+        detach(&fx.plugin, "web", "c9"),
+        failure(
+            ErrorCode::Internal,
+            "failed to stop or reload the dns helper: dns control socket is missing \
+             (FAILED_PRECONDITION); retry the request"
+        )
+    );
     assert_eq!(helper_left(&fx, pid), [true, true, false]);
     assert_eq!(fx.count("dns.helper.stop"), (0, 0));
     fx.with_guard(|g| assert!(g.remove_member(used.id()).expect("remove member")));
@@ -1262,9 +1270,9 @@ fn net5_5837_unfinished_dns_helper_start_is_reported_and_kept() {
         attach(&fx.plugin, &attach_request("web", FAILED)).expect_err("pending claim");
     assert_eq!(code, ErrorCode::FailedPrecondition, "{message}");
     assert!(
-        message
-            .starts_with("endpoint has a pending reclaim record; the dns helper was not stopped: ")
-            && message.ends_with(" (DATA_LOSS)"),
+        message.starts_with(
+            "endpoint has a pending reclaim record; the dns helper was not stopped or reloaded: "
+        ) && message.ends_with(" (DATA_LOSS)"),
         "{message}"
     );
     assert_eq!(helper_left(&fx, pid), [false, false, true]);
@@ -1278,7 +1286,7 @@ fn net5_5837_unfinished_dns_helper_start_is_reported_and_kept() {
         let (code, message) = answer.expect_err("intent is kept");
         assert_eq!(code, ErrorCode::Internal, "{message}");
         assert!(
-            message.starts_with("failed to stop the unused dns helper: ")
+            message.starts_with("failed to stop or reload the dns helper: ")
                 && message.ends_with(" (DATA_LOSS); retry the request"),
             "{message}"
         );
@@ -1317,12 +1325,12 @@ fn net5_5837_dns_helper_is_not_stopped_until_its_removal_is_synced() {
             answer,
             failure(
                 ErrorCode::Internal,
-                "failed to stop the unused dns helper: injected sync failure (INTERNAL); retry the request"
+                "failed to stop or reload the dns helper: injected sync failure (INTERNAL); retry the request"
             )
         );
     }
     assert_eq!(helper_left(&fx, pid), [false; 3]);
-    let unsynced = "the dns helper was not stopped: injected sync failure (INTERNAL)";
+    let unsynced = "the dns helper was not stopped or reloaded: injected sync failure (INTERNAL)";
     assert_eq!(
         refused(),
         failure(

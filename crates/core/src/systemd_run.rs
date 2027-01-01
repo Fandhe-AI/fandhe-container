@@ -1,7 +1,7 @@
 //! `systemd-run` の探索と信頼判定（CORE-3・PLUG-11・NET-7・CLI-1）。
 //!
 //! supervisor の `start` の事前検査と CLI の `doctor` が同じ基準で判定するための Linux 専用の共通部（REPAIR-1）。
-//! core に置くのは、supervisor を呼べない plugin-net からも使うため（呼び出しは未配線。#5837）。
+//! core に置くのは、supervisor を呼べない plugin-net からも使うため（DNS ヘルパーの起動。#5837）。
 //!
 //! # 探索と信頼の基準
 //! - 探索先は固定候補だけで `PATH` は探さない。PLUG-11 は `PATH` 探索の opt-in に「発見ごとの警告」を求めるが、`start` の

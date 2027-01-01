@@ -12,9 +12,9 @@
 //! 呼び出し元は `network::publish_ports_with`（attach 後の公開 `publish_container_ports`）と
 //! `network::attach_with_source`（attach 時の公開。`AttachOps::published_listeners` 経由）で、いずれも
 //! `PortRegistry::reserve` の前に呼ぶ。衝突しても何も投入せず、予約にも触れない。予約の後の投入
-//! （`network::send_dnat_batch`）は [`publish_when_settled`] の中でもう一度照合する。
+//! （`network::send_dnat_batch`）は `publish_when_settled` の中でもう一度照合する。
 //!
-//! # 照合から投入まで（[`settled_listeners`]・[`publish_when_settled`]。NET-3・SEC-1・#3191）
+//! # 照合から投入まで（`settled_listeners`・`publish_when_settled`。NET-3・SEC-1・#3191）
 //!
 //! 別の状態ルートが照合と投入の間に割り込むと二重に公開できるため、nf_tables の版番号で防ぐ。
 //!
@@ -493,6 +493,7 @@ fn scan_published_listeners(
 
 /// 版番号を付けた要求の失敗（`NftGenerationError` の OS 非依存の形）。
 #[derive(Debug, Clone, PartialEq, Eq)]
+// 値を作るのは Linux の実装と単体試験だけ。Linux 以外の非 test ビルドでは作られない。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum AtGenerationError {
     /// 版が進んでいて、何も適用されていないと確定している。やり直せる。
@@ -516,7 +517,6 @@ impl From<crate::nftables_batch::NftGenerationError> for AtGenerationError {
 }
 
 /// 版番号つきの照合に使うカーネル操作。どれも全体の期限の残りで待つ（手順はモジュール doc）。
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) trait SettledKernel {
     /// ルールセットの版番号。
     type Generation: Copy + PartialEq;
@@ -531,7 +531,6 @@ pub(crate) trait SettledKernel {
 }
 
 /// 公開済みの受け口を、それを読んだ版番号とともに返す（手順 1〜3）。`retry` は、やり直しの 1 回目か。
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn settle<K: SettledKernel>(
     kernel: &K,
     mut retry: bool,
@@ -559,6 +558,7 @@ fn settle<K: SettledKernel>(
 }
 
 /// 受け口を照合し、照合した版のままのときだけ `submit` で投入する（手順 1〜4）。
+// Linux 以外では単体試験からしか使わない（`settle` と `SettledKernel` も、ここからだけ使うので同じ）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn publish_when_settled<K: SettledKernel, T>(
     kernel: &K,

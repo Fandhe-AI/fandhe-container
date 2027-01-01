@@ -44,10 +44,12 @@ pub use socket::NetlinkNetfilterSocket;
 pub(crate) use table_chain::start as start_nft_request;
 pub use table_chain::*;
 
+use std::num::NonZeroU32;
+
 use crate::error::{NetError, NetErrorCode};
 use crate::netlink::{
-    MAX_MESSAGE_LEN, NLM_F_ACK, NLM_F_ECHO, NLM_F_REQUEST, NLMSG_HEADER_LEN, NlMsgBuilder,
-    NlMsgHeader, NlMsgIter,
+    AttrIter, MAX_MESSAGE_LEN, NLM_F_ACK, NLM_F_ECHO, NLM_F_REQUEST, NLMSG_HEADER_LEN,
+    NlMsgBuilder, NlMsgHeader, NlMsgIter,
 };
 use crate::nftables_rules::{NFT_MSG_NEWRULE, rule_table_chain_attrs};
 
@@ -69,6 +71,11 @@ pub const NFNL_SUBSYS_NFTABLES: u8 = 10;
 pub const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
 /// バッチ終了（`NFNL_MSG_BATCH_END`）。
 pub const NFNL_MSG_BATCH_END: u16 = 0x11;
+/// BATCH_BEGIN に付ける版番号の属性（`NFNL_BATCH_GENID`。`__be32`）。
+pub const NFNL_BATCH_GENID: u16 = 1;
+/// `NFT_MSG_NEWGEN` の版番号の属性（`NFTA_GEN_ID`。`__be32`）。
+/// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 6.12 の uapi で値を確認。libc 0.2.189 に無い）
+pub const NFTA_GEN_ID: u16 = 1;
 /// nfnetlink バージョン 0（`NFNETLINK_V0`）。
 pub const NFNETLINK_V0: u8 = 0;
 /// `nfgenmsg` の固定長（バイト）。
@@ -194,6 +201,46 @@ impl NfGenMsg {
     }
 }
 
+/// ルールセットの版番号（`NFTA_GEN_ID`。network namespace ごとで、commit のたびに進む。NET-3・NET-11）。
+///
+/// カーネルは 0 を「検査しない」と解釈するため、0 は表現できない。下位 16 ビットだけの `res_id` からは作らない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NftGeneration(NonZeroU32);
+
+impl NftGeneration {
+    /// 版番号の値。
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    /// `NFT_MSG_NEWGEN` のペイロード（外部入力）から読み取る。
+    ///
+    /// 短い・version / family の不一致・`NFTA_GEN_ID` の欠落 / 重複 / 長さ不正・0 は `DataLoss`（fail-closed）。
+    pub fn decode(payload: &[u8]) -> Result<Self, NetError> {
+        let head = NfGenMsg::decode(payload)?;
+        if head.version() != NFNETLINK_V0 || head.family() != NFPROTO_UNSPEC {
+            return Err(data_loss("generation reply has an unexpected header"));
+        }
+        let mut found = None;
+        for attr in AttrIter::new(payload.get(NFGENMSG_LEN..).unwrap_or(&[])) {
+            let attr = attr?;
+            if attr.attr_type() != NFTA_GEN_ID {
+                continue;
+            }
+            if found.is_some() || attr.is_nested() || attr.is_net_byteorder() {
+                return Err(data_loss("generation id is duplicated or has flags"));
+            }
+            let raw = <[u8; 4]>::try_from(attr.payload())
+                .map_err(|_| data_loss("generation id has an invalid length"))?;
+            found = Some(u32::from_be_bytes(raw));
+        }
+        found
+            .and_then(NonZeroU32::new)
+            .map(Self)
+            .ok_or_else(|| data_loss("generation id is missing or zero"))
+    }
+}
+
 fn encode_batch_marker(msg_type: u16, seq: u32) -> Result<Vec<u8>, NetError> {
     let mut b = NlMsgBuilder::new(msg_type, NLM_F_REQUEST, seq, 0);
     NfGenMsg::new(NFPROTO_UNSPEC, u16::from(NFNL_SUBSYS_NFTABLES)).put_into(&mut b)?;
@@ -301,6 +348,19 @@ impl NftBatch {
             next_seq: first_seq.wrapping_add(1),
             body_seqs: Vec::new(),
             body_echo: Vec::new(),
+        })
+    }
+
+    /// BEGIN に `generation` を付けたバッチを作る（NET-3・NET-11）。
+    ///
+    /// 今の版と違えば、カーネルはバッチ全体を `ERESTART` で断り、何も適用しない。
+    pub fn at_generation(first_seq: u32, generation: NftGeneration) -> Result<Self, NetError> {
+        let mut b = NlMsgBuilder::new(NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST, first_seq, 0);
+        NfGenMsg::new(NFPROTO_UNSPEC, u16::from(NFNL_SUBSYS_NFTABLES)).put_into(&mut b)?;
+        b.put_attr(NFNL_BATCH_GENID, &generation.get().to_be_bytes())?;
+        Ok(Self {
+            buf: b.finish()?,
+            ..Self::new(first_seq)?
         })
     }
 
@@ -476,6 +536,52 @@ mod tests {
     #[test]
     fn batch_end_specifies_nftables_subsys() {
         check_marker(&encode_batch_end(8).unwrap(), 0x11, 8);
+    }
+
+    /// NET-3・NET-11・REPAIR-2: 版番号は 32 ビットの `NFTA_GEN_ID` から読む。0・欠落・重複・長さ不正・
+    /// version / family の不一致・短い応答は `DataLoss`。
+    #[test]
+    fn net3_generation_decode() {
+        // `head` は nfgenmsg（res_id は下位 16 ビットの 2）、`attrs` は（型, 値）。
+        let decode = |head: [u8; 4], attrs: &[(u16, &[u8])]| {
+            let mut b = NlMsgBuilder::new(0, 0, 1, 0);
+            b.put_fixed(&head).unwrap();
+            for (ty, raw) in attrs {
+                b.put_attr(*ty, raw).unwrap();
+            }
+            NftGeneration::decode(&b.finish().unwrap()[NLMSG_HEADER_LEN..]).map(NftGeneration::get)
+        };
+        let head = [0, 0, 0, 2];
+        let ok: (u16, &[u8]) = (NFTA_GEN_ID, &[0, 1, 0, 2]);
+        assert_eq!(decode(head, &[(2, &[0, 0, 0, 9]), ok]), Ok(65_538));
+        for bad in [
+            decode(head, &[(NFTA_GEN_ID, &[0; 4])]),
+            decode(head, &[(2, &[0, 0, 0, 1])]),
+            decode(head, &[ok, ok]),
+            decode(head, &[(NFTA_GEN_ID, &[0, 1])]),
+            decode([1, 0, 0, 2], &[ok]),
+            decode([0, 1, 0, 2], &[ok]),
+            NftGeneration::decode(&[0, 0]).map(NftGeneration::get),
+        ] {
+            assert_eq!(bad.unwrap_err().code(), NetErrorCode::DataLoss);
+        }
+    }
+
+    /// NET-3・NET-11: 版番号は BEGIN の属性 1 にビッグエンディアンで載り、END は変わらない。
+    #[test]
+    fn net3_batch_begin_carries_generation() {
+        let generation = NftGeneration(NonZeroU32::new(0x0001_0002).unwrap());
+        let out = NftBatch::at_generation(7, generation)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let (begin, end) = out.bytes().split_at(28);
+        assert_eq!(begin[..4], 28u32.to_ne_bytes());
+        assert_eq!(begin[16..20], [0, 0, 0, 10]);
+        assert_eq!(begin[20..22], 8u16.to_ne_bytes());
+        assert_eq!(begin[22..24], 1u16.to_ne_bytes());
+        assert_eq!(begin[24..], [0, 1, 0, 2]);
+        check_marker(end, 0x11, 8);
     }
 
     /// NET-11: type の合成と分解。
@@ -692,7 +798,7 @@ mod tests {
 /// nfnetlink のサブシステム・バッチ・`NFPROTO_*` 定数の `libc` 照合（NET-1・MVM-4・REPAIR-12。#3102。方式は
 /// `docs/design/ffi-libc-check.md`）。
 ///
-/// 宣言と同じく Linux の試験ビルド限定。`libc` に無い `NFGENMSG_LEN`（`struct nfgenmsg`）は定義の横に出典を書いた。
+/// 宣言と同じく Linux の試験ビルド限定。`libc` に無い `NFGENMSG_LEN`（`struct nfgenmsg`）と `NFTA_GEN_ID` は定義の横に出典を書いた。
 /// `BATCH_MARKER_LEN` は派生値（nlmsghdr + nfgenmsg）として構造体サイズで照合する。
 #[cfg(all(test, target_os = "linux"))]
 mod libc_abi {
@@ -703,6 +809,7 @@ mod libc_abi {
         libc_const_eq!(NFNL_SUBSYS_NFTABLES, u8, c_int);
         libc_const_eq!(NFNL_MSG_BATCH_BEGIN, u16, c_int);
         libc_const_eq!(NFNL_MSG_BATCH_END, u16, c_int);
+        libc_const_eq!(NFNL_BATCH_GENID, u16, c_int);
         libc_const_eq!(NFNETLINK_V0, u8, c_int);
         libc_const_eq!(NFPROTO_UNSPEC, u8, c_int);
         libc_const_eq!(NFPROTO_INET, u8, c_int);

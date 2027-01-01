@@ -1,13 +1,13 @@
-//! `nftables_batch` 公開 API の結合試験（NET-11・TASK-137.1・#304・MS-8）。
+//! `nftables_batch` 公開 API の結合試験（NET-3・NET-11・TASK-137.1・#304・MS-8）。
 //!
 //! crate 外部から公開 API だけで BEGIN・本体・END のバッチを組み立て、バイト列と seq を機械照合する。
 //! ソケットを使わない OS 非依存のテストのため 3 OS の既定結合試験集合で実行する（ci.md）。
 
 use fandhe_container_net::error::{NetError, NetErrorCode};
-use fandhe_container_net::netlink::{NLM_F_ACK, NLM_F_REQUEST, NlMsgBuilder, NlMsgIter};
+use fandhe_container_net::netlink::{AttrIter, NLM_F_ACK, NLM_F_REQUEST, NlMsgBuilder, NlMsgIter};
 use fandhe_container_net::nftables_batch::{
-    NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFNL_SUBSYS_NFTABLES, NFPROTO_INET, NfGenMsg,
-    NftBatch, nfnl_msg_type,
+    NFNL_BATCH_GENID, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFNL_SUBSYS_NFTABLES, NFPROTO_INET,
+    NFTA_GEN_ID, NfGenMsg, NftBatch, NftGeneration, nfnl_msg_type,
 };
 
 const NEWTABLE: u16 = nfnl_msg_type(NFNL_SUBSYS_NFTABLES, 0);
@@ -53,6 +53,56 @@ fn net11_batch_bytes_and_seq() {
     assert_eq!(out.bytes()[36..40], [NFPROTO_INET, 0x00, 0x00, 0x00]);
     // END の nfgenmsg
     assert_eq!(out.bytes()[76..80], [0x00, 0x00, 0x00, 0x0A]);
+}
+
+/// NET-3・NET-11: 版番号の応答を復号してまとまりを作ると、BEGIN の属性 1 に同じ値がビッグエンディアンで載り、
+/// 本体・END の seq は版番号の無いまとまりと同じ並びになる。版番号 0 の応答は `DataLoss`。
+#[test]
+fn net3_net11_generation_reply_becomes_batch_begin_attribute() {
+    // NEWGEN の応答のペイロード: nfgenmsg（family=UNSPEC, version=0, res_id=2）+ NFTA_GEN_ID（長さ 8）。
+    let reply = |id: [u8; 4]| {
+        let mut payload = vec![0, 0, 0, 2];
+        payload.extend_from_slice(&8u16.to_ne_bytes());
+        payload.extend_from_slice(&NFTA_GEN_ID.to_ne_bytes());
+        payload.extend_from_slice(&id);
+        payload
+    };
+    let zero = NftGeneration::decode(&reply([0; 4])).expect_err("zero");
+    assert_eq!(zero.code(), NetErrorCode::DataLoss);
+    let generation = NftGeneration::decode(&reply([0, 1, 0, 2])).expect("decode");
+    assert_eq!(generation.get(), 65_538);
+
+    let mut batch = NftBatch::at_generation(200, generation).expect("new");
+    assert_eq!(batch.push_with(body).expect("push"), 201);
+    assert_eq!(batch.push_with(body).expect("push"), 202);
+    let out = batch.finish().expect("finish");
+    assert_eq!((out.begin_seq(), out.end_seq()), (200, 203));
+    assert_eq!(out.body_seqs(), &[201, 202][..]);
+
+    let messages: Vec<_> = NlMsgIter::new(out.bytes())
+        .map(|m| m.expect("decode"))
+        .collect();
+    let got: Vec<(u16, u32, usize)> = messages
+        .iter()
+        .map(|m| (m.header().msg_type(), m.header().seq(), m.payload().len()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (NFNL_MSG_BATCH_BEGIN, 200, 12),
+            (NEWTABLE, 201, 4),
+            (NEWTABLE, 202, 4),
+            (NFNL_MSG_BATCH_END, 203, 4),
+        ]
+    );
+    let begin = messages[0].payload();
+    assert_eq!(begin[..4], [0x00, 0x00, 0x00, 0x0A]);
+    let attrs: Vec<(u16, &[u8])> = AttrIter::new(&begin[4..])
+        .map(|a| a.expect("attr"))
+        .map(|a| (a.attr_type(), a.payload()))
+        .collect();
+    assert_eq!(attrs, vec![(NFNL_BATCH_GENID, &[0, 1, 0, 2][..])]);
+    assert_eq!(NFNL_BATCH_GENID, 1);
 }
 
 /// NET-11・REPAIR-2: NLM_F_ACK のない本体は拒否し、body_seqs に登録しない。

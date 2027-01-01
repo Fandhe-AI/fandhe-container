@@ -21,18 +21,21 @@
 //! - `SO_SNDBUF` / `SO_RCVBUF` の調整。送信できる長さはソケットの既定 `SO_SNDBUF`（sysctl 依存で約 212 KB）
 //!   で決まり、超えると `EMSGSIZE` を `ResourceExhausted`（`NotSent`）で返す。ACK が大量で受信バッファが
 //!   あふれた場合（`ENOBUFS`）も待ち続けず `ResourceExhausted`（`Unknown`）で返す（fail-closed）
-//! - extended ACK と `NFTA_GEN_ID` による楽観的並行制御
+//! - extended ACK
 //! - route ソケットとの共通コア（`NetlinkSocketCore` 等）の切り出し
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use super::ack::{NFT_MSG_GETGEN, NftBatchAck, NftBatchAckCollector, NftBatchError, Progress};
+use super::ack::{
+    NFT_MSG_GETGEN, NFT_MSG_NEWGEN, NftBatchAck, NftBatchAckCollector, NftBatchError,
+    NftGenerationError, Progress,
+};
 use super::{
     BATCH_MARKER_LEN, ChainGet, ChainInfo, MAX_BATCH_LEN, NFNL_SUBSYS_NFTABLES, NFPROTO_UNSPEC,
-    NFT_MSG_NEWCHAIN, NFT_MSG_NEWTABLE, NfGenMsg, NftBatch, NftBatchBytes, NftFamily, NftName,
-    TableDump, TableGet, TableInfo, decode_table_name, nfnl_msg_type,
+    NFT_MSG_NEWCHAIN, NFT_MSG_NEWTABLE, NfGenMsg, NftBatch, NftBatchBytes, NftFamily,
+    NftGeneration, NftName, TableDump, TableGet, TableInfo, decode_table_name, nfnl_msg_type,
 };
 use crate::error::{NetError, NetErrorCode};
 use crate::instrument::{NetOpKind, NetOpRecorder, NoopNetOpRecorder, record_net_op};
@@ -91,9 +94,12 @@ fn timeout_not_sent(msg: String) -> NftBatchError {
 /// 閉じたバッチを `send` で送り、`recv` で ACK / エラーを期限内に集める（判定の本体）。
 ///
 /// `send` / `recv` は本番では `NetlinkNetfilterSocket` のもの、単体試験では決定的な偽物。
+/// `empty` は本体の無いバッチ（[`NetlinkNetfilterSocket::sync_generation`]）。成功時は応答が来ないので、待たずに
+/// 同期点を送り、そこまでに失敗が無いことを成功とする（NET-11）。
 /// 期限後に届いた応答は成功・エラーを問わず `Timeout`（`Unknown`）に揃える（REPAIR-5）。
 fn exchange(
     batch: &NftBatchBytes,
+    empty: bool,
     deadline: &Deadline,
     total: Duration,
     send: impl FnOnce(&NftBatchBytes) -> Result<(), NetError>,
@@ -101,7 +107,7 @@ fn exchange(
     mut recv: impl FnMut(Duration) -> Result<Vec<u8>, NetError>,
 ) -> Result<NftBatchAck, NftBatchError> {
     // 本体が無いと成功 ACK が 1 件も返らず、成功を確認できない（fail-closed）。
-    if batch.body_seqs().is_empty() {
+    if batch.body_seqs().is_empty() != empty {
         return Err(NftBatchError::not_sent(NetError::new(
             NetErrorCode::InvalidArgument,
             "nf_tables batch has no body message",
@@ -122,7 +128,8 @@ fn exchange(
             NftBatchError::not_sent(e)
         });
     }
-    loop {
+    let mut decided = empty;
+    while !decided {
         let data = match recv(deadline.remaining()) {
             Ok(d) => d,
             Err(e) if e.code() == NetErrorCode::Timeout => {
@@ -140,22 +147,20 @@ fn exchange(
             };
         }
         // 判定済みでも成功・失敗はまだ確定しない。同期点まで読み切って全応答を集めてから確定する。
-        if result? == Progress::Pending {
-            continue;
-        }
-        // 同期点の seq は END の次（呼び出し側が範囲を予約済み）。
-        let barrier_seq = seq_after(batch.end_seq());
-        collector.set_barrier(barrier_seq);
-        let barrier = encode_barrier(barrier_seq).map_err(|e| collector.unknown(e))?;
-        // 本体判定後の期限切れでは同期点を送らず、全体期限（REPAIR-5）を超えて送信しない。
-        if deadline.remaining().is_zero() {
-            return Err(collector.timeout_error(total));
-        }
-        // 送れなければ END の判定を確認できない（適用済みかも不明）。
-        send_barrier(&barrier).map_err(|e| collector.unknown(e))?;
-        drain_until_barrier(&mut collector, deadline, total, recv)?;
-        return collector.conclude();
+        decided = result? == Progress::Decided;
     }
+    // 同期点の seq は END の次（呼び出し側が範囲を予約済み）。
+    let barrier_seq = seq_after(batch.end_seq());
+    collector.set_barrier(barrier_seq);
+    let barrier = encode_barrier(barrier_seq).map_err(|e| collector.unknown(e))?;
+    // 本体判定後の期限切れでは同期点を送らず、全体期限（REPAIR-5）を超えて送信しない。
+    if deadline.remaining().is_zero() {
+        return Err(collector.timeout_error(total));
+    }
+    // 送れなければ END の判定を確認できない（適用済みかも不明）。
+    send_barrier(&barrier).map_err(|e| collector.unknown(e))?;
+    drain_until_barrier(&mut collector, deadline, total, recv)?;
+    collector.conclude()
 }
 
 /// 判定済み（本体の判定が揃った、または BEGIN / END の失敗）の後、同期点への応答が届くまで読み、
@@ -271,6 +276,33 @@ impl NetlinkNetfilterSocket {
             )
         })?;
         crate::network_store::HostGeneration::for_netns(netns)
+    }
+
+    /// ルールセットの今の版番号を `NFT_MSG_GETGEN` で読む（読み取り専用。NET-3・NET-11）。
+    ///
+    /// 版番号が進んだ直後は、その更新のルールがまだ dump に出ないことがある。この後に dump と照合をするなら、
+    /// 先に [`Self::sync_generation`] を通す。seq の確保・期限は [`Self::table_info`] と同じ（REPAIR-5）。
+    pub fn generation(&self, timeout: Duration) -> Result<NftGeneration, NetError> {
+        let deadline = Deadline::after(timeout);
+        let _turn = self.gate.acquire(&deadline, timeout)?;
+        let seq = reserve_first_seq(self.next_seq.load(Ordering::Relaxed));
+        self.next_seq.store(seq_after(seq), Ordering::Relaxed);
+        let reply = self.inner.request_with_seq(
+            Some(seq),
+            nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_GETGEN),
+            0,
+            deadline.remaining(),
+            |b| NfGenMsg::new(NFPROTO_UNSPEC, 0).put_into(b),
+        )?;
+        let want = nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWGEN);
+        let msg = reply
+            .messages()
+            .iter()
+            .find(|m| m.msg_type() == want)
+            .ok_or_else(|| {
+                NetError::new(NetErrorCode::DataLoss, "no NEWGEN in generation reply")
+            })?;
+        NftGeneration::decode(msg.payload())
     }
 
     /// 専用テーブルの識別情報（ハンドル・ユーザーデータ）を `NFT_MSG_GETTABLE` で照会する
@@ -442,6 +474,43 @@ impl NetlinkNetfilterSocket {
         timeout: Duration,
         fill: impl FnOnce(&mut NftBatch) -> Result<(), NetError>,
     ) -> Result<NftBatchAck, NftBatchError> {
+        self.transact(None, timeout, false, fill)
+    }
+
+    /// ルールセットが `generation` のままのときだけ適用する [`Self::send_batch`]（NET-3・NET-11・SEC-1）。
+    ///
+    /// 版の照合と適用はカーネルが 1 つのロックの中で行う。版が変わっていれば
+    /// [`NftGenerationError::Changed`] で、何も適用していない。空のバッチは `send_batch` と同じく断る。
+    pub fn send_batch_at(
+        &self,
+        generation: NftGeneration,
+        timeout: Duration,
+        fill: impl FnOnce(&mut NftBatch) -> Result<(), NetError>,
+    ) -> Result<NftBatchAck, NftGenerationError> {
+        Ok(self.transact(Some(generation), timeout, false, fill)?)
+    }
+
+    /// `generation` を作った更新の終わりを待ち、今もその版であることを確かめる（NET-3・NET-11）。
+    ///
+    /// 本体の無いバッチに版番号を付けて送る。カーネルは更新のロックを取ってから版を照合するので、成功した後の
+    /// dump には `generation` までのルールがすべて出る。ルールも版番号も変えない。
+    pub fn sync_generation(
+        &self,
+        generation: NftGeneration,
+        timeout: Duration,
+    ) -> Result<(), NftGenerationError> {
+        self.transact(Some(generation), timeout, true, |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// バッチの組み立て・seq の確保・往復の共通部分。`empty` なら本体の無いバッチとして往復する。
+    fn transact(
+        &self,
+        generation: Option<NftGeneration>,
+        timeout: Duration,
+        empty: bool,
+        fill: impl FnOnce(&mut NftBatch) -> Result<(), NetError>,
+    ) -> Result<NftBatchAck, NftBatchError> {
         record_net_op(self.inner.recorder().as_ref(), NetOpKind::NftBatch, || {
             let deadline = Deadline::after(timeout);
             let _turn = self
@@ -449,7 +518,11 @@ impl NetlinkNetfilterSocket {
                 .acquire(&deadline, timeout)
                 .map_err(NftBatchError::not_sent)?;
             let first_seq = reserve_first_seq(self.next_seq.load(Ordering::Relaxed));
-            let mut batch = NftBatch::new(first_seq).map_err(NftBatchError::not_sent)?;
+            let mut batch = match generation {
+                Some(g) => NftBatch::at_generation(first_seq, g),
+                None => NftBatch::new(first_seq),
+            }
+            .map_err(NftBatchError::not_sent)?;
             fill(&mut batch).map_err(NftBatchError::not_sent)?;
             let bytes = batch.finish().map_err(NftBatchError::not_sent)?;
             // 防御: 予約により起こらないはずだが、0 の seq を含むバッチは送らない。
@@ -464,6 +537,7 @@ impl NetlinkNetfilterSocket {
                 .store(seq_after(seq_after(bytes.end_seq())), Ordering::Relaxed);
             exchange(
                 &bytes,
+                empty,
                 &deadline,
                 timeout,
                 |b| self.inner.send_batch_bytes(b),
@@ -507,6 +581,7 @@ mod tests {
         // `/proc/self`（メインスレッド）の値には戻らない。
         assert_eq!(main_sock.host_generation().unwrap().netns(), main_ns);
     }
+
     use crate::instrument::NetOpOutcome;
     use crate::instrument::testing::Collect;
     use crate::netlink::{NLM_F_ACK, NLM_F_REQUEST, NLMSG_ERROR, NlMsgBuilder};
@@ -592,7 +667,8 @@ mod tests {
         send: impl FnOnce(&NftBatchBytes) -> Result<(), NetError>,
         recv: impl FnMut(Duration) -> Result<Vec<u8>, NetError>,
     ) -> Result<NftBatchAck, NftBatchError> {
-        exchange(b, &Deadline::after(total), total, send, |_| Ok(()), recv)
+        let deadline = Deadline::after(total);
+        exchange(b, false, &deadline, total, send, |_| Ok(()), recv)
     }
 
     /// NET-11: 全 ACK で成功する。
@@ -824,6 +900,7 @@ mod tests {
         let mut sent = Vec::new();
         let e = exchange(
             &b,
+            false,
             &Deadline::after(Duration::from_millis(50)),
             Duration::from_millis(50),
             |_| Ok(()),
@@ -973,6 +1050,7 @@ mod tests {
         let mut sent = Vec::new();
         let e = exchange(
             &b,
+            false,
             &Deadline::after(Duration::from_secs(5)),
             Duration::from_secs(5),
             |_| Ok(()),
@@ -1001,6 +1079,7 @@ mod tests {
         let b = batch(1);
         let e = exchange(
             &b,
+            false,
             &Deadline::after(Duration::from_secs(5)),
             Duration::from_secs(5),
             |_| Ok(()),
@@ -1075,6 +1154,49 @@ mod tests {
         assert!(!sent);
         assert_eq!(e.code(), NetErrorCode::Timeout);
         assert_eq!(e.outcome(), NftBatchOutcome::NotSent);
+    }
+
+    /// NET-3・NET-11: `seq` への `errno` だけが返った 1 バッチ（BEGIN = 10。`n` 件の本体・END・同期点が続く）の判定。
+    fn judge(n: usize, failure: Option<(u32, i32)>, sync: bool) -> Result<(), NftGenerationError> {
+        let end = batch(n).end_seq();
+        let mut replies = Vec::from_iter(failure.map(|(seq, errno)| Ok(err_dgram(seq, errno))));
+        if sync {
+            replies.extend([Ok(gen_dgram(end + 1)), Ok(err_dgram(end + 1, 0))]);
+        }
+        let total = Duration::from_secs(5);
+        let deadline = Deadline::after(total);
+        let recv = script(replies);
+        exchange(
+            &batch(n),
+            n == 0,
+            &deadline,
+            total,
+            |_| Ok(()),
+            |_| Ok(()),
+            recv,
+        )?;
+        Ok(())
+    }
+
+    /// NET-3・NET-11: 85 は BEGIN・本体・END のどれに付いても `Changed`。ほかの errno と、同期点まで読めず
+    /// 結果が不明なもの（85 を受けていても）は `Batch`。空のまとまりは同期点まで失敗が無ければ成功。
+    #[test]
+    fn net3_generation_change_is_separated_from_other_failures() {
+        assert_eq!(judge(0, None, true), Ok(()));
+        for (n, seq) in [(0, 10), (0, 11), (3, 10), (3, 11), (3, 13), (3, 14)] {
+            let got = judge(n, Some((seq, 85)), true);
+            assert_eq!(got, Err(NftGenerationError::Changed), "{n} {seq}");
+        }
+        for (n, failure, sync, want) in [
+            (0, Some((10, 1)), true, NftBatchOutcome::Aborted),
+            (0, None, false, NftBatchOutcome::Unknown),
+            (1, Some((10, 85)), false, NftBatchOutcome::Unknown),
+        ] {
+            match judge(n, failure, sync) {
+                Err(NftGenerationError::Batch(e)) => assert_eq!(e.outcome(), want),
+                other => panic!("unexpected result {other:?}"),
+            }
+        }
     }
 
     /// NET-11: 空バッチは送らずに InvalidArgument / NotSent。

@@ -26,7 +26,7 @@
 //! # 未実装範囲（REPAIR-3）
 //! ルール本体（NEWRULE）は `nftables_rules` が担当する（TASK-138.1・TASK-138.2）。NEWRULE の `NLM_F_ECHO` 応答からの
 //! ルールハンドル取得と、echo の family・テーブル名・チェイン名の照合は `ack` が担う（NET-3・SEC-1。GETRULE dump は
-//! 未実装。#2905）。`SO_SNDBUF` / `SO_RCVBUF` の調整・extended ACK・`NFTA_GEN_ID` も未実装（`socket` の doc）。
+//! 未実装。#2905）。`SO_SNDBUF` / `SO_RCVBUF` の調整・extended ACK も未実装（`socket` の doc）。
 //! 実機前提テストは `tests/nftables_batch_privileged.rs`（TASK-137.4。AGENTS.md「実機前提テスト」）。
 //! 定数値は Linux UAPI（`nfnetlink.h`・`netfilter.h`）に基づく。
 
@@ -37,7 +37,9 @@ mod socket;
 mod table_chain;
 
 #[cfg(target_os = "linux")]
-pub use ack::{NftBatchAck, NftBatchError, NftBatchPosition, NftMessageFailure};
+pub use ack::{
+    NftBatchAck, NftBatchError, NftBatchPosition, NftGenerationError, NftMessageFailure,
+};
 #[cfg(target_os = "linux")]
 pub use socket::NetlinkNetfilterSocket;
 /// NEWRULE 等、他モジュールの nf_tables メッセージが REQUEST / ACK 付きヘッダーを組み立てる共通入口。
@@ -470,6 +472,7 @@ impl NftBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::netlink::{NLA_F_NESTED, NLA_F_NET_BYTEORDER};
 
     const NEWTABLE: u16 = nfnl_msg_type(NFNL_SUBSYS_NFTABLES, 0);
 
@@ -539,7 +542,7 @@ mod tests {
     }
 
     /// NET-3・NET-11・REPAIR-2: 版番号は 32 ビットの `NFTA_GEN_ID` から読む。0・欠落・重複・長さ不正・
-    /// version / family の不一致・短い応答は `DataLoss`。
+    /// version / family の不一致・短い応答・フラグ付き（#6161）は `DataLoss`。
     #[test]
     fn net3_generation_decode() {
         // `head` は nfgenmsg（res_id は下位 16 ビットの 2）、`attrs` は（型, 値）。
@@ -564,6 +567,18 @@ mod tests {
             NftGeneration::decode(&[0, 0]).map(NftGeneration::get),
         ] {
             assert_eq!(bad.unwrap_err().code(), NetErrorCode::DataLoss);
+        }
+        // `put_attr` はフラグ付きの型を断るため、属性を生のバイト列で組む。
+        let flagged = |flag: u16| {
+            let mut raw = head.to_vec();
+            raw.extend_from_slice(&8u16.to_ne_bytes());
+            raw.extend_from_slice(&(NFTA_GEN_ID | flag).to_ne_bytes());
+            raw.extend_from_slice(ok.1);
+            NftGeneration::decode(&raw).map(NftGeneration::get)
+        };
+        assert_eq!(flagged(0), Ok(65_538));
+        for flag in [NLA_F_NESTED, NLA_F_NET_BYTEORDER] {
+            assert_eq!(flagged(flag).unwrap_err().code(), NetErrorCode::DataLoss);
         }
     }
 

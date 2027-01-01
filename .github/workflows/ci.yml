@@ -2314,6 +2314,31 @@ jobs:
             --libtest-ignored --libtest-module "${m}" \
             --select '^test [A-Za-z0-9_:]+ \.\.\. ' --summary
 
+      # nf_tables のバッチの実機前提テスト 4 件（`crates/net/tests/nftables_batch_privileged.rs`。NET-3・NET-10・NET-11・
+      # SEC-1・#307・#3191）。古い版番号の投入をカーネルが断り、ルールが入らないことを含む。試験は親プロセスの netns を
+      # 読んで隔離を確かめるので、`unshare -r --fork` を親に残してから `unshare -n` で包む（`-r -n` の 1 段では親が別の
+      # user namespace になり読めない）。上で緩和した sysctl を使い回し、sudo・新しい check-run・permissions は増やさない。
+      - name: net の nf_tables バッチの試験の実行（実機前提テスト・--ignored。NET-3・NET-11・SEC-1・#3191）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/net-nft-batch-build.json"
+          cargo test -p fandhe-container-net --test nftables_batch_privileged --no-run \
+            --message-format=json > "${json}"
+          sel='select(.profile.test == true and .target.name == "nftables_batch_privileged") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::net nftables_batch_privileged test binary not uniquely identified" >&2
+            exit 1
+          fi
+          log="${RUNNER_TEMP}/net_nft_batch.log"
+          scripts/run-with-deadline.sh --name net_nft_batch --deadline 150 --log "${log}" -- \
+            unshare -r --fork -- unshare -n -- "${bins}" --ignored
+          scripts/check-success-lines.sh --name net_nft_batch \
+            --src crates/net/tests/nftables_batch_privileged.rs --log "${log}" \
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 4 --summary
+
       # 名前を変えられた veth・bridge の切り離しと削除の実機前提テスト 2 件
       # （`crates/net/tests/network_detach_renamed_veth.rs`。NET-1・SEC-1・REPAIR-4・#6069）。
       # 試験が自分を `unshare -rnm` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。

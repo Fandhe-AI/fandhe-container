@@ -3,6 +3,7 @@
 //! `NetlinkNetfilterSocket::send_batch` で、隔離 netns の中にテーブル・regular chain・nat base chain を
 //! 作って消す往復と、失敗バッチが all-or-nothing（何も適用されない）であることを実カーネルで照合する。
 //! `chain_info`（GETCHAIN の成功経路。NET-10・TASK-148.1）で base chain の policy を読み取れることも照合する。
+//! 版番号つきの投入と空のまとまりが、古い版番号では断られて何も適用しないことも照合する（NET-3・SEC-1・#3191）。
 //! 成功時の同期点（`NFT_MSG_GETGEN` → `NEWGEN` → errno 0 の ACK。#306 で実機未確認だった経路）の確認も兼ねる。
 //!
 //! `CAP_NET_ADMIN` が必要なため既定のテスト集合から `#[ignore]` で分離する（ci.md「実機前提テスト」。
@@ -12,14 +13,17 @@
 
 #![cfg(target_os = "linux")]
 
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::nftables_batch::{
     BaseChain, ChainCreate, ChainType, NF_IP_PRI_NAT_SRC, NetlinkNetfilterSocket, NfInetHook,
-    NftBatch, NftBatchAck, NftBatchError, NftBatchOutcome, NftBatchPosition, NftFamily, NftName,
-    TableCreate, TableDelete,
+    NftBatch, NftBatchAck, NftBatchError, NftBatchOutcome, NftBatchPosition, NftFamily,
+    NftGenerationError, NftName, TableCreate, TableDelete,
 };
+use fandhe_container_net::nftables_rules::{NftRuleExprs, RuleCreate, RuleDump};
 
 /// 待ちの期限（REPAIR-5）。`FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（1〜600、既定 10 秒）で上書きできる。
 fn timeout() -> Duration {
@@ -35,7 +39,10 @@ fn timeout() -> Duration {
 ///
 /// `unshare -n <exe>` は unshare 自身が exec で置き換わるため、親は host netns のシェル等になる。
 /// 素の `cargo test -- --ignored` では親が cargo（host netns）になり、ここで拒否される。
-fn assert_isolated_from_parent_netns() {
+/// 同じ netns で並列に走る試験が版番号を進め合わないよう、返した guard を持つ間はほかの試験を待たせる。
+fn assert_isolated_from_parent_netns() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let own = std::fs::read_link("/proc/self/ns/net").expect("read own netns link");
     let parent_path = format!("/proc/{}/ns/net", std::os::unix::process::parent_id());
     let parent = std::fs::read_link(&parent_path)
@@ -44,6 +51,7 @@ fn assert_isolated_from_parent_netns() {
         own, parent,
         "refusing to run: same network namespace as the parent process; run under `unshare -n` so the host ruleset is not modified"
     );
+    serial
 }
 
 fn unique_name(tag: &str) -> NftName {
@@ -102,7 +110,7 @@ impl Drop for Cleanup<'_> {
 #[test]
 #[ignore = "requires CAP_NET_ADMIN inside an isolated network namespace (e.g. unshare -n as root); NET-11"]
 fn net11_table_chain_create_delete_roundtrip_in_isolated_netns() {
-    assert_isolated_from_parent_netns();
+    let _serial = assert_isolated_from_parent_netns();
     let socket = NetlinkNetfilterSocket::open().expect("open NETLINK_NETFILTER");
     let t = unique_name("rt");
     let _cleanup = Cleanup {
@@ -158,7 +166,7 @@ fn net11_table_chain_create_delete_roundtrip_in_isolated_netns() {
 #[test]
 #[ignore = "requires CAP_NET_ADMIN inside an isolated network namespace (e.g. unshare -n as root); NET-11"]
 fn net11_failed_batch_is_all_or_nothing_in_isolated_netns() {
-    assert_isolated_from_parent_netns();
+    let _serial = assert_isolated_from_parent_netns();
     let socket = NetlinkNetfilterSocket::open().expect("open NETLINK_NETFILTER");
     let t = unique_name("aon");
     let _cleanup = Cleanup {
@@ -196,7 +204,7 @@ fn net10_chain_info_reads_policy_of_base_chain_in_isolated_netns() {
         ChainGet, ChainPolicy, ChainType, NF_IP_PRI_FILTER,
     };
 
-    assert_isolated_from_parent_netns();
+    let _serial = assert_isolated_from_parent_netns();
     let socket = NetlinkNetfilterSocket::open().expect("open NETLINK_NETFILTER");
     let t = unique_name("ci");
     let _cleanup = Cleanup {
@@ -243,4 +251,79 @@ fn net10_chain_info_reads_policy_of_base_chain_in_isolated_netns() {
         )
         .expect_err("missing chain");
     assert_eq!(err.code(), NetErrorCode::NotFound, "{err}");
+}
+
+/// NET-3・NET-11・SEC-1・#3191: 古い版番号の投入は `Changed` でルールが 1 つも入らず、今の版番号なら入る。
+/// 空のまとまりも同じ版で判定され、版は進まない。別の netns の更新でも版は動かない。
+#[test]
+#[ignore = "requires CAP_NET_ADMIN inside an isolated network namespace (e.g. unshare -n as root); NET-3, NET-11"]
+fn net3_3191_stale_generation_is_rejected_by_kernel() {
+    let _serial = assert_isolated_from_parent_netns();
+    let limit = timeout();
+    let socket = NetlinkNetfilterSocket::open().expect("open NETLINK_NETFILTER");
+    let (first, second) = (unique_name("gen-a"), unique_name("gen-b"));
+    let _cleanup = [&first, &second].map(|t| Cleanup {
+        socket: &socket,
+        table: t.clone(),
+    });
+    // テーブル・チェイン・ルール 1 件を 1 バッチで入れる。
+    let install = |b: &mut NftBatch, t: &NftName| {
+        let (f, c) = (NftFamily::Inet, name("c"));
+        b.push_with(|seq| TableCreate::new(f, t.clone()).build(seq))?;
+        b.push_with(|seq| ChainCreate::regular(f, t.clone(), c.clone()).build(seq))?;
+        let rule = RuleCreate::new(f, t.clone(), c.clone(), NftRuleExprs::new());
+        b.push_with(|seq| rule.build(seq)).map(|_| ())
+    };
+    let rules = |t: &NftName| {
+        let req = RuleDump::new(NftFamily::Inet, t.clone());
+        socket.dump_rules(&req, limit).expect("dump rules").len()
+    };
+
+    let stale = socket.generation(limit).expect("generation");
+    socket
+        .send_batch_at(stale, limit, |b| install(b, &first))
+        .expect("install at the current generation");
+    let current = socket.generation(limit).expect("generation");
+    assert_ne!(current, stale);
+
+    let got = socket.send_batch_at(stale, limit, |b| install(b, &second));
+    assert_eq!(got.map(|_| ()), Err(NftGenerationError::Changed));
+    assert_eq!((rules(&first), rules(&second)), (1, 0));
+    assert_eq!(
+        socket.sync_generation(stale, limit),
+        Err(NftGenerationError::Changed)
+    );
+    assert_eq!(socket.sync_generation(current, limit), Ok(()));
+
+    // 空のまとまりは専用の入口でだけ送れる。
+    match socket.send_batch_at(current, limit, |_| Ok(())) {
+        Err(NftGenerationError::Batch(e)) => {
+            assert_eq!(e.code(), NetErrorCode::InvalidArgument, "{e}");
+            assert_eq!(e.outcome(), NftBatchOutcome::NotSent, "{e}");
+        }
+        other => panic!("empty batch must be refused: {other:?}"),
+    }
+
+    // 別の netns で、テーブルの作成・削除の試験を別プロセスとして走らせる。
+    // 期限を過ぎたら、`timeout` が自分と子孫のプロセスグループを SIGKILL で止め、試験は失敗する（REPAIR-5）。
+    // SIGTERM では、それを無視する孫が残って出力の読み取りも終わらない。
+    let other = Command::new("timeout")
+        .args(["-s", "KILL", &limit.as_secs().to_string()])
+        .args(["unshare", "-n"])
+        .arg(std::env::current_exe().expect("current exe"))
+        .args(["--ignored", "--exact"])
+        .arg("net11_table_chain_create_delete_roundtrip_in_isolated_netns")
+        .output()
+        .expect("run unshare");
+    let stdout = String::from_utf8_lossy(&other.stdout);
+    assert!(
+        other.status.success() && stdout.contains("1 passed"),
+        "{other:?}"
+    );
+    assert_eq!(socket.generation(limit).expect("generation"), current);
+
+    socket
+        .send_batch_at(current, limit, |b| install(b, &second))
+        .expect("install at the unchanged generation");
+    assert_eq!(rules(&second), 1);
 }

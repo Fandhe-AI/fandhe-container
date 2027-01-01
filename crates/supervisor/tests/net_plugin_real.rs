@@ -1,9 +1,10 @@
-//! 本物の plugin-net と本番の特権ランチャーで、start → 接続 → 終了 → 切り離し → 削除を通す実機前提試験
-//! （NET-1・CORE-1・SEC-1・REPAIR-4・REPAIR-12・#3074）。
+//! 本物の plugin-net と本番の特権ランチャーで、start → 接続と公開 → 終了 → 切り離し → 削除を通す実機前提試験
+//! （NET-1・NET-3・CORE-1・SEC-1・REPAIR-4・REPAIR-12・#3074）。
 //!
-//! - 前提: root・使い捨ての network / mount namespace と、外部コマンドの `setcap`・`setpriv`・`nft`・`mount`・`systemd-run`。
-//!   plugin-net の bin は [`PLUGIN_ENV`]、user manager（`cpu`・`memory`・`pids` の委譲つき）が動いていて subuid の割り当ての
-//!   無い利用者の uid は [`USER_ENV`] で渡す。subuid のほかは、欠ければ `PRECONDITION FAILED` で失敗する
+//! - 前提: root・使い捨ての network / mount namespace と、外部コマンドの `setcap`・`setpriv`・`nft`・`mount`・`systemd-run`
+//!   （公開の試験は `ip`・`unshare`・`nsenter` も）。plugin-net の bin は [`PLUGIN_ENV`]、user manager（`cpu`・`memory`・
+//!   `pids` の委譲つき）が動いていて subuid の割り当ての無い利用者の uid は [`USER_ENV`] で渡す。subuid のほかは、欠ければ
+//!   失敗する
 //! - ホストに残さないもの: 導入先・状態ルートは、自分の mount namespace の `/usr/libexec` に載せた tmpfs に作る
 //! - 実行方法: `docs/verification/real-machine-tests.md`「本物の plugin-net の start から削除まで」
 #![cfg(target_os = "linux")]
@@ -54,6 +55,8 @@ const WITHIN: Duration = Duration::from_secs(60);
 /// cgroup の全プロセスを SIGKILL してから止まるまでの上限。
 const STOP_WITHIN: Duration = Duration::from_secs(10);
 const PORT: u16 = 8080;
+/// 公開先のアドレス（文書用の範囲。自分の network namespace の `lo` に付ける）。
+const HOST_ADDR: &str = "192.0.2.10";
 const EXIT_CODE: i32 = 7;
 
 /// `ready` が値を返すまで待つ。[`WITHIN`] を過ぎたら `what` を出して失敗する。
@@ -95,7 +98,14 @@ fn child_role() {
     let role = role.into_string().expect("utf8");
     match role.split(' ').collect::<Vec<_>>()[..] {
         ["container"] => container(),
-        ["create", state, bundle, id] => create_container(Path::new(state), Path::new(bundle), id),
+        ["create", state, bundle, id, ref publish @ ..] => {
+            create_container(Path::new(state), Path::new(bundle), id, publish);
+        }
+        ["connect", to] => {
+            let to = to.parse().expect("address");
+            let got = TcpStream::connect_timeout(&to, Duration::from_secs(5));
+            println!("\nCONNECT {:?}", got.map(drop).map_err(|e| e.kind()));
+        }
         ["define", state] => {
             // 状態ルートは状態ストアが先に初期化する（CLI の `network create` と同じ順）。
             open_default_store(Some(state.into())).expect("store");
@@ -158,12 +168,13 @@ fn container() {
     std::process::exit(EXIT_CODE);
 }
 
-/// CLI の `create --network web`（#5839 まで断られる）と同じ順で、文書と記録を作る。
-fn create_container(state: &Path, bundle: &Path, id: &str) {
+/// CLI の `create --network web -p …`（#5839 まで断られる）と同じ順で、文書と記録を作る。
+fn create_container(state: &Path, bundle: &Path, id: &str, publish: &[&str]) {
     let store = open_default_store(Some(state.to_owned())).expect("store");
     let id = ContainerId::new(id).expect("id");
     let doc = ContainerOptionsDocument::new(vec![], vec![], None, None, vec![])
         .and_then(|d| d.with_network(Some("web".to_owned()), vec![], vec![]))
+        .and_then(|d| d.with_publish(publish.iter().map(|p| (*p).to_owned()).collect()))
         .expect("document");
     let req = CreateRequest::new(id.clone(), bundle.to_owned()).expect("request");
     let (req, doc) = bind_generation(&req, &doc).expect("generation");
@@ -321,8 +332,8 @@ impl Host {
         String::from_utf8(out.stdout).expect("utf8")
     }
 
-    /// bundle とコンテナの記録を作る。
-    fn create(&self, id: &str) {
+    /// bundle とコンテナの記録を作る。`publish` は `-p` の書き方のまま。
+    fn create(&self, id: &str, publish: &[&str]) {
         let bundle = self.work.join(id);
         std::fs::create_dir(&bundle).expect("bundle");
         let ld = rootfs::make_rootfs(&bundle.join("rootfs"), rootfs::ProcDir::Create);
@@ -336,14 +347,32 @@ impl Host {
         std::fs::write(bundle.join("config.json"), config).expect("config.json");
         let owner = format!("{0}:{0}", self.user);
         run("chown", &["-R", &owner, bundle.to_str().expect("utf8")]);
-        self.role(
-            "setup",
-            &format!("create {} {} {id}", self.state.display(), bundle.display()),
-        );
+        let paths = format!("{} {}", self.state.display(), bundle.display());
+        let role = [&["create", &paths, id], publish].concat().join(" ");
+        self.role("setup", &role);
     }
 
-    /// 本番と同じ引数でランチャーから start し、成功の報告を待つ。
+    /// start し、成功の報告を待つ。
     fn start(&self, id: &str) -> Running {
+        let (running, line) = self.launch(id);
+        match StartReport::decode(&line) {
+            Ok(StartReport::Started { .. }) => {}
+            other => panic!("{id}: {other:?}\n{}", running.stderr()),
+        }
+        running
+    }
+
+    /// 失敗する start。報告の行を返す。
+    fn start_fails(&self, id: &str) -> String {
+        let (mut running, line) = self.launch(id);
+        let status = reap::wait_within(&mut running.child, WITHIN)
+            .unwrap_or_else(|e| panic!("{id}: {e}\n{}", running.stderr()));
+        assert!(!status.success(), "{status}: {}", running.stderr());
+        String::from_utf8(line).expect("utf8")
+    }
+
+    /// 本番と同じ引数でランチャーから start し、報告の 1 行を待つ。
+    fn launch(&self, id: &str) -> (Running, Vec<u8>) {
         let log = self.work.join(format!("{id}.stderr"));
         let mut child = self
             .as_user(id)
@@ -374,11 +403,13 @@ impl Host {
             .recv_timeout(WITHIN)
             .unwrap_or_else(|e| panic!("{id}: no start report: {e}\n{}", running.stderr()))
             .expect("read the start report");
-        match StartReport::decode(&line) {
-            Ok(StartReport::Started { .. }) => {}
-            other => panic!("{id}: {other:?}\n{}", running.stderr()),
-        }
-        running
+        (running, line)
+    }
+
+    /// `id` の supervisor の記録。
+    fn log(&self, id: &str) -> String {
+        let path = self.state.join(format!("@supervisor-logs/{id}.log"));
+        std::fs::read_to_string(path).expect("supervisor log")
     }
 
     /// socket の置き場の掃除を失敗させる。走査位置の記録の名前がディレクトリだと、排他を確かめられず始められない。
@@ -409,7 +440,7 @@ impl Host {
         (ino, std::fs::read(&path).expect("realized"))
     }
 
-    /// カーネル資源・pin・記録・印。消えるべきものが残っていれば名前で分かる。
+    /// カーネル資源・pin・記録・印・動いている DNS ヘルパー。消えるべきものが残っていれば名前で分かる。
     ///
     /// 調べられなかったものを「残っていない」と読まない（無いときだけ飛ばし、ほかの失敗は試験を落とす）。
     fn inventory(&self) -> Vec<String> {
@@ -476,6 +507,8 @@ impl Host {
                 found.push(name.to_owned());
             }
         }
+        let helpers = leftover_helpers::leftover_helpers(Path::new(INSTALL));
+        found.extend(helpers.iter().map(|_| "dns process".to_owned()));
         found.sort();
         found
     }
@@ -655,11 +688,91 @@ impl Drop for Running {
     }
 }
 
+/// ホストの外の相手。自分だけの network namespace から、ホスト（試験の namespace）へ経路を持つ。
+struct Peer(Child);
+
+impl Peer {
+    /// [`HOST_ADDR`] をホストに付け、相手とつなぐ。名前空間はプロセスが持つので、ファイルは残らない。
+    fn join() -> Self {
+        run("ip", &["link", "set", "lo", "up"]);
+        run("ip", &["address", "add", HOST_ADDR, "dev", "lo"]);
+        // 製品は変えない設定。新しい namespace の初期値は環境で違う。
+        std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").expect("ip_forward");
+        let mut holder = Command::new("unshare");
+        holder.args(["--net", "--", "sleep", "170"]);
+        let peer = Self(holder.stdin(Stdio::null()).spawn().expect("unshare"));
+        let pid = peer.0.id().to_string();
+        let ns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/net")).expect("ns");
+        wait_until("the peer namespace", || {
+            (ns(&pid) != ns("self")).then_some(())
+        });
+        let add = "link add peer0 type veth peer name eth0 netns";
+        run("ip", &[add.split(' ').collect(), vec![&pid[..]]].concat());
+        run("ip", &["address", "add", "198.51.100.1/24", "dev", "peer0"]);
+        run("ip", &["link", "set", "peer0", "up"]);
+        for args in [
+            "address add 198.51.100.2/24 dev eth0",
+            "link set eth0 up",
+            "route add default via 198.51.100.1",
+        ] {
+            let inside = ["--target", &pid, "--net", "--", "ip"];
+            run(
+                "nsenter",
+                &[&inside, &args.split(' ').collect::<Vec<_>>()[..]].concat(),
+            );
+        }
+        peer
+    }
+
+    /// ホストの `port` へ TCP でつないだ結果。
+    fn connect(&self, port: u16) -> String {
+        let mut cmd = Command::new("nsenter");
+        cmd.args(["--target", &self.0.id().to_string(), "--net", "--"])
+            .arg(std::env::current_exe().expect("current_exe"))
+            .args(ROLE_ARGS)
+            .env(ROLE_ENV, format!("connect {HOST_ADDR}:{port}"));
+        let out = reap::output_within(&mut cmd, WITHIN).expect("connect");
+        assert!(out.status.success(), "{out:?}");
+        let out = String::from_utf8(out.stdout).expect("utf8");
+        let line = out.lines().find_map(|l| l.strip_prefix("CONNECT "));
+        line.expect("connect line").to_owned()
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        reap::reap_on_drop(&mut self.0);
+    }
+}
+
+/// カーネルにある DNAT のルールの全部。入っている chain の名前を頭に付ける。
+fn port_rules() -> Vec<String> {
+    let (mut chain, mut rules) = ("", Vec::new());
+    for line in run("nft", &["list", "ruleset"]).lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix("chain ") {
+            chain = name.trim_end_matches(" {");
+        } else if line.contains("dnat") {
+            rules.push(format!("{chain}: {line}"));
+        }
+    }
+    rules
+}
+
+const REACHED: &str = "Ok(())";
+const REFUSED: &str = "Err(ConnectionRefused)";
+
 /// `ids` がつながっているときの [`Host::inventory`]。
 fn attached(ids: &[&str]) -> Vec<String> {
-    let mut want = ["bridge", "dns-helper", "dns.ctl", "realized", "table ip"]
-        .map(str::to_owned)
-        .to_vec();
+    let mut want = [
+        "bridge",
+        "dns process",
+        "dns-helper",
+        "dns.ctl",
+        "realized",
+        "table ip",
+    ]
+    .map(str::to_owned)
+    .to_vec();
     for id in ids {
         want.push("veth".to_owned());
         want.extend(["mark", "member", "netns", "owned", "pin"].map(|kind| format!("{kind} {id}")));
@@ -675,7 +788,7 @@ const NOTHING: [&str; 0] = [];
 #[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: NET-1, #3074"]
 fn net1_sec1_3074_real_start_to_delete_leaves_nothing() {
     let host = Host::install();
-    host.create("c1");
+    host.create("c1", &[]);
     assert_eq!(host.inventory(), NOTHING);
     let c1 = host.start("c1");
     c1.assert_reachable();
@@ -690,8 +803,8 @@ fn net1_sec1_3074_real_start_to_delete_leaves_nothing() {
 #[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: NET-1, #3074"]
 fn net1_core1_3074_real_network_goes_with_the_last_of_two() {
     let host = Host::install();
-    host.create("c1");
-    host.create("c2");
+    host.create("c1", &[]);
+    host.create("c2", &[]);
     let c1 = host.start("c1");
     let realized = host.realized();
     let c2 = host.start("c2");
@@ -715,8 +828,8 @@ fn net1_core1_3074_real_network_goes_with_the_last_of_two() {
 #[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: NET-1, #3074"]
 fn net1_repair5_3074_real_next_start_reclaims_a_killed_supervisor() {
     let host = Host::install();
-    host.create("c1");
-    host.create("c2");
+    host.create("c1", &[]);
+    host.create("c2", &[]);
     let mut c1 = host.start("c1");
     c1.assert_reachable();
     // start の成功の報告は監視の記録より先に出る。記録の前に落とすと孤児と判定されない（SUP-8）。
@@ -761,4 +874,83 @@ fn net1_repair5_3074_real_next_start_reclaims_a_killed_supervisor() {
     let next = r#"{"component":"supervisor","event":"start_metrics","#;
     assert!(lines[at[0] + 1].starts_with(next), "{log}");
     assert_eq!(host.inventory(), NOTHING);
+}
+
+/// NET-1・NET-3・SEC-1: 公開した受け口だけにホストの外から届き、使用中の受け口を頼んだ別のコンテナの start は、先の公開を
+/// 変えずに断られる。終了で全部が消え、断られたコンテナは同じ受け口で start し直せる。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: NET-3, #5838"]
+fn net1_net3_5838_real_published_ports_live_with_the_container() {
+    let host = Host::install();
+    let peer = Peer::join();
+    host.create("c1", &["192.0.2.10:18080:8080", "192.0.2.10:53:5353/udp"]);
+    host.create("c2", &["192.0.2.10:18081:8080", "192.0.2.10:18080:8080"]);
+    let c1 = host.start("c1");
+    c1.assert_reachable();
+    let rules = [
+        "ip daddr 192.0.2.10 tcp dport 18080 dnat to 10.89.1.2:8080",
+        "ip daddr 192.0.2.10 udp dport 53 dnat to 10.89.1.2:5353",
+    ];
+    let want = ["prerouting", "output"].map(|chain| rules.map(|r| format!("{chain}: {r}")));
+    assert_eq!(port_rules(), want.concat());
+    assert_eq!(peer.connect(18080), REACHED);
+    assert_eq!(peer.connect(PORT), REFUSED, "the container port itself");
+    let to = format!("{HOST_ADDR}:18080").parse().expect("address");
+    TcpStream::connect_timeout(&to, Duration::from_secs(5)).expect("from the host itself");
+
+    // start ごとに別の plugin-net が動くので、c1 を公開したプロセスはもう居ない。
+    let before = (host.inventory(), host.realized(), port_rules());
+    assert_eq!(before.0, attached(&["c1"]));
+    assert_eq!(
+        host.start_fails("c2"),
+        "FCSUP1 ERR ALREADY_EXISTS 4 network plugin rejected the request\n"
+    );
+    assert_eq!((host.inventory(), host.realized(), port_rules()), before);
+    assert_eq!(peer.connect(18080), REACHED);
+    assert_eq!(peer.connect(18081), REFUSED, "nothing of c2 is published");
+
+    c1.finish(true);
+    assert_eq!(host.inventory(), NOTHING);
+    assert_eq!(port_rules(), NOTHING);
+    assert_eq!(peer.connect(18080), REFUSED);
+
+    let c2 = host.start("c2");
+    c2.assert_reachable();
+    assert_eq!([18080, 18081].map(|p| peer.connect(p)), [REACHED; 2]);
+    c2.finish(true);
+    assert_eq!(host.inventory(), NOTHING);
+    assert_eq!(port_rules(), NOTHING);
+}
+
+/// NET-1・NET-3・REPAIR-4: 公開の後でコンテナを起動できなかった start は、公開も接続もネットワークも残さず、直した後の
+/// start が同じ受け口を使える。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: NET-3, #5838"]
+fn net1_net3_5838_real_failed_launch_takes_the_published_ports_back() {
+    let host = Host::install();
+    let peer = Peer::join();
+    host.create("c1", &["192.0.2.10:18080:8080"]);
+    let rootfs = host.work.join("c1/rootfs");
+    std::fs::rename(rootfs.join("probe"), rootfs.join("moved")).expect("hide the program");
+    assert_eq!(
+        host.start_fails("c1"),
+        "FCSUP1 ERR NOT_FOUND 3 container launch failed in the exec stage\n"
+    );
+    // 公開つきの接続が済んだ後の失敗であること。
+    let log = host.log("c1");
+    for op in ["net_plugin_attach", "net_plugin_detach"] {
+        let want = format!(r#"{{"op":"{op}","success":1,"failure":0,"#);
+        assert_eq!(log.matches(&want).count(), 1, "{want}: {log}");
+    }
+    assert_eq!(host.inventory(), NOTHING);
+    assert_eq!(port_rules(), NOTHING);
+    assert_eq!(peer.connect(18080), REFUSED);
+
+    std::fs::rename(rootfs.join("moved"), rootfs.join("probe")).expect("restore");
+    let c1 = host.start("c1");
+    c1.assert_reachable();
+    assert_eq!(peer.connect(18080), REACHED);
+    c1.finish(true);
+    assert_eq!(host.inventory(), NOTHING);
+    assert_eq!(port_rules(), NOTHING);
 }

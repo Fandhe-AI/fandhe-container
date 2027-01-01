@@ -154,7 +154,7 @@ pub fn recover_child(args: &[std::ffi::OsString]) -> std::process::ExitCode {
 }
 
 /// 実行できる sh の台本を置く。
-fn script(path: &Path, body: &str) {
+pub fn script(path: &Path, body: &str) {
     std::fs::write(path, format!("#!/bin/sh\n{body}")).expect("write");
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
     std::fs::set_permissions(path, mode).expect("chmod");

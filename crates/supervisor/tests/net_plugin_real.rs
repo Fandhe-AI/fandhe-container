@@ -31,6 +31,9 @@ use fandhe_container_core::cgroups::DelegatedCgroup;
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::oci_runtime::{create, delete};
 use fandhe_container_core::plugin_trust::verify_plugin_dir;
+use fandhe_container_core::systemd_run::{
+    SystemdRunRejection, resolve_systemd_run, systemd_run_candidates,
+};
 use fandhe_container_core::traits::{ContainerId, CreateRequest, DeleteRequest, GetStateRequest};
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
@@ -888,6 +891,115 @@ fn net1_repair5_3074_real_next_start_reclaims_a_killed_supervisor() {
     assert_eq!(at.len(), 1, "{log}");
     let next = r#"{"component":"supervisor","event":"start_metrics","#;
     assert!(lines[at[0] + 1].starts_with(next), "{log}");
+    assert_eq!(host.inventory(), NOTHING);
+}
+
+/// NET-5・NET-7・REPAIR-5: 起動元が pid を知る前に落ちた DNS ヘルパーは、接続のやり直しを止めず、意図記録も scope も残さない。
+/// 終了済みのプロセスだけが supervisor の子として残り、supervisor の終了で消える（設計は network-wiring.md の D14 (iv)）。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: NET-5, #5837"]
+fn net5_repair5_5837_real_unidentified_helper_goes_with_its_supervisor() {
+    let host = Host::install();
+    let work = host.work.display();
+    let script = |name: &str, body: String| {
+        let path = host.work.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    };
+    std::fs::copy("/usr/bin/systemd-run", host.work.join("systemd-run")).expect("systemd-run");
+    // 1 回目だけ、本物の段 1 の出力を起動元へ渡さずに段 2 を落とす。2 回目からは本物をそのまま動かす。
+    script(
+        "stage1",
+        format!(
+            "shift 6\n\"$@\" >'{work}/lines'\npid=$(sed -n 's/^SPAWN //p' '{work}/lines')\n\
+             kill -KILL \"$pid\" && echo \"$pid $(cat /proc/self/cgroup)\" >'{work}/killed'\n"
+        ),
+    );
+    let wrap = script(
+        "wrap",
+        format!(
+            "mkdir '{work}/once' 2>/dev/null || exec '{work}/systemd-run' \"$@\"\n\
+             exec '{work}/systemd-run' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" -- '{work}/stage1' \"$@\"\n"
+        ),
+    );
+    let wrap = wrap.to_str().expect("utf8");
+    run("mount", &["--bind", wrap, "/usr/bin/systemd-run"]);
+
+    host.create("c1", &[]);
+    let mut c1 = host.start("c1");
+    c1.assert_reachable();
+    let killed = std::fs::read_to_string(host.work.join("killed")).expect("the first helper");
+    let (pid, scope) = killed.trim_end().split_once(" 0::/").expect("cgroup v2");
+    assert!(
+        scope.contains("/fandhe-container-net-helpers.slice/"),
+        "{scope}"
+    );
+    let scope = Path::new("/sys/fs/cgroup").join(scope);
+    // やり直しで起動したヘルパーが同じ slice に居る。パスの組み立ての誤りを「消えた」と読まない。
+    assert!(scope.parent().expect("slice").is_dir(), "{scope:?}");
+    wait_until("the scope of the killed helper to go", || {
+        if_present(&scope, std::fs::symlink_metadata(&scope))
+            .is_none()
+            .then_some(())
+    });
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("not reaped yet");
+    let (_, state) = stat.rsplit_once(") ").expect("stat");
+    let want = format!("Z {} ", c1.child.id());
+    assert!(state.starts_with(&want), "{want}: {stat}");
+    assert_eq!(host.inventory(), attached(&["c1"]));
+
+    c1.stop();
+    let status = reap::wait_within(&mut c1.child, WITHIN).expect("the supervisor exits");
+    assert_eq!(status.code(), Some(0), "{}", c1.stderr());
+    let left = Path::new("/proc").join(pid);
+    wait_until("the killed helper to be reaped", || {
+        (!left.exists()).then_some(())
+    });
+    assert_eq!(host.inventory(), NOTHING);
+}
+
+/// SEC-1・PLUG-11: root 所有の `systemd-run` でも、利用者が入れ替えられるディレクトリにあれば、接続を断って何も残さない。
+/// 置き場の所有者を root に戻すだけで、同じコンテナを start できる。
+///
+/// plugin-net は利用者の uid で動くので、自分の uid を渡していれば通ってしまう（`bin_linux` は起動の口を差し替えるので、この判定を通らない）。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: SEC-1, #5837"]
+fn sec1_plug11_5837_real_systemd_run_in_a_user_owned_directory_is_refused() {
+    let host = Host::install();
+    let candidates = systemd_run_candidates();
+    let candidates: Vec<&Path> = candidates.iter().map(AsRef::as_ref).collect();
+    let resolve = |euid| resolve_systemd_run(&candidates, euid, Path::new("/"));
+    let systemd_run = resolve(0).expect("a trusted systemd-run");
+    let dir = systemd_run.parent().expect("directory");
+    // 中身は root 所有のまま、ディレクトリだけを利用者の所有にする。自分の mount namespace の外は変わらない。
+    let (upper, scratch) = (host.work.join("upper"), host.work.join("scratch"));
+    for layer in [&upper, &scratch] {
+        std::fs::create_dir(layer).expect("layer");
+    }
+    std::fs::set_permissions(&upper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    chown(&upper, Some(host.user), Some(host.user)).expect("chown");
+    let (dir, upper, scratch) = (dir.display(), upper.display(), scratch.display());
+    let layers = format!("lowerdir={dir},upperdir={upper},workdir={scratch}");
+    let dir = dir.to_string();
+    run("mount", &["-t", "overlay", "-o", &layers, "overlay", &dir]);
+    let refused = SystemdRunRejection::UntrustedOwner { ancestor: true };
+    assert_eq!(resolve(0), Err(refused));
+    assert_eq!(resolve(host.user).as_ref(), Ok(&systemd_run));
+
+    host.create("c1", &[]);
+    assert_eq!(
+        host.start_fails("c1"),
+        "FCSUP1 ERR FAILED_PRECONDITION 5 network plugin rejected the request\n"
+    );
+    // 残るのは終了済みの印だけで、次の start が片付ける。
+    assert_eq!(host.inventory(), ["mark c1"]);
+
+    chown(&dir, Some(0), Some(0)).expect("chown");
+    let c1 = host.start("c1");
+    c1.assert_reachable();
+    assert_eq!(host.inventory(), attached(&["c1"]));
+    c1.finish(true);
     assert_eq!(host.inventory(), NOTHING);
 }
 

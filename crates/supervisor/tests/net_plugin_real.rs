@@ -31,6 +31,9 @@ use fandhe_container_core::cgroups::DelegatedCgroup;
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::oci_runtime::{create, delete};
 use fandhe_container_core::plugin_trust::verify_plugin_dir;
+use fandhe_container_core::systemd_run::{
+    SystemdRunRejection, resolve_systemd_run, systemd_run_candidates,
+};
 use fandhe_container_core::traits::{ContainerId, CreateRequest, DeleteRequest, GetStateRequest};
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network_store::{NetworkDefinition, NetworkStore};
@@ -953,6 +956,50 @@ fn net5_repair5_5837_real_unidentified_helper_goes_with_its_supervisor() {
     wait_until("the killed helper to be reaped", || {
         (!left.exists()).then_some(())
     });
+    assert_eq!(host.inventory(), NOTHING);
+}
+
+/// SEC-1・PLUG-11: root 所有の `systemd-run` でも、利用者が入れ替えられるディレクトリにあれば、接続を断って何も残さない。
+/// 置き場の所有者を root に戻すだけで、同じコンテナを start できる。
+///
+/// plugin-net は利用者の uid で動くので、自分の uid を渡していれば通ってしまう（`bin_linux` は起動の口を差し替えるので、この判定を通らない）。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: SEC-1, #5837"]
+fn sec1_plug11_5837_real_systemd_run_in_a_user_owned_directory_is_refused() {
+    let host = Host::install();
+    let candidates = systemd_run_candidates();
+    let candidates: Vec<&Path> = candidates.iter().map(AsRef::as_ref).collect();
+    let resolve = |euid| resolve_systemd_run(&candidates, euid, Path::new("/"));
+    let systemd_run = resolve(0).expect("a trusted systemd-run");
+    let dir = systemd_run.parent().expect("directory");
+    // 中身は root 所有のまま、ディレクトリだけを利用者の所有にする。自分の mount namespace の外は変わらない。
+    let (upper, scratch) = (host.work.join("upper"), host.work.join("scratch"));
+    for layer in [&upper, &scratch] {
+        std::fs::create_dir(layer).expect("layer");
+    }
+    std::fs::set_permissions(&upper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    chown(&upper, Some(host.user), Some(host.user)).expect("chown");
+    let (dir, upper, scratch) = (dir.display(), upper.display(), scratch.display());
+    let layers = format!("lowerdir={dir},upperdir={upper},workdir={scratch}");
+    let dir = dir.to_string();
+    run("mount", &["-t", "overlay", "-o", &layers, "overlay", &dir]);
+    let refused = SystemdRunRejection::UntrustedOwner { ancestor: true };
+    assert_eq!(resolve(0), Err(refused));
+    assert_eq!(resolve(host.user).as_ref(), Ok(&systemd_run));
+
+    host.create("c1", &[]);
+    assert_eq!(
+        host.start_fails("c1"),
+        "FCSUP1 ERR FAILED_PRECONDITION 5 network plugin rejected the request\n"
+    );
+    // 残るのは終了済みの印だけで、次の start が片付ける。
+    assert_eq!(host.inventory(), ["mark c1"]);
+
+    chown(&dir, Some(0), Some(0)).expect("chown");
+    let c1 = host.start("c1");
+    c1.assert_reachable();
+    assert_eq!(host.inventory(), attached(&["c1"]));
+    c1.finish(true);
     assert_eq!(host.inventory(), NOTHING);
 }
 

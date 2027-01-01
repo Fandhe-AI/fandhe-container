@@ -910,7 +910,7 @@ pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完�
 | #3477 | net: 組み直す前の `reserve` の拒否と不完全の印の共有（形式 v2）の採否を決めて記録する（#3433 の残り） | net-builder | #3433 | 判断済み（状態での拒否を opt-in の構築口で採る・型と既定は採らない・形式 v2 は却下を維持。下の注） |
 | #3057 | 人間担当: rootful の実行主体の判断シート（D13） | 人間 | なし | 完了（判断シートは PR #3186。2026-11-13 に #3207 で承認） |
 | #3069 | core: init user namespace 所有の netns への参加（D12） | runtime-builder | #3057・#3058 | 実装済み |
-| #3074 | supervisor: rootful の plugin 起動と attach / detach の結線（D13・D14） | runtime-builder | #3057・#3059・#3067・#3069・#3065 | 実装済み（start の作成・attach と失敗の巻き戻し・渡す capability の縮小・最後の終了での detach と削除・孤児の回収）。DNS ヘルパーの起動は #5837、`-p` からのポート公開は #5838（RPC の要求の欄は実装済み）、CLI の解禁は #5839 |
+| #3074 | supervisor: rootful の plugin 起動と attach / detach の結線（D13・D14） | runtime-builder | #3057・#3059・#3067・#3069・#3065 | 実装済み（start の作成・attach と失敗の巻き戻し・渡す capability の縮小・最後の終了での detach と削除・孤児の回収）。DNS ヘルパーの起動は #5837、`-p` のポート公開は #5838 で実装済み（start は、既定で無効の feature `net-plugin` の中）、CLI の解禁は #5839 |
 | #3070 | net: DNS ヘルパーの切り離し起動と停止（D11） | net-builder | #3059 | 実装済み（切り離し起動・記録・pidfd 経由の停止・起動窓の回収の判定。停止要求の UDS は #3071 で接続済み、残ったヘルパーを `net-helpers` の slice から探して回収する口は D14。停止と回収の呼び出しは plugin-net に配線済みで、最初の接続での起動の配線は #5837 が残る） |
 | #3071 | net: DNS ヘルパーの制御 UDS と記録からの名前の読み込み（D11） | net-builder | #3067・#3070 | 実装済み（制御 UDS `dns.ctl`・`Reload` / `Loaded` / `Stop` / `Error` のフレーム・メンバー記録からの名前の読み込み・attach の `Reload` の ack 待ちと失敗の結線・`Stop` による停止。呼び出し元の配線は #3074・#3075、`--dns` の上流は #3072、別 uid の実機確認は人間担当） |
 | #3531 | net: DNS ヘルパーにコンテナ名でも登録する（メンバー記録への名前の追加。NET-5） | net-builder | #3071 | 実装済み（FCMEM1 の省略可能な `dns-name`・読み込み時の ID と名前の 2 系統の登録と衝突の drop-both・記録つき attach の事前衝突検査。コンテナ名を `ContainerAttachSpec::with_dns_name` へ渡す配線は #3074・#3075） |

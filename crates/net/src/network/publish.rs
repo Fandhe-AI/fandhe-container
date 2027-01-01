@@ -29,9 +29,8 @@
 //!   `<path>.lock` に掛ける。再起動後の予約表の組み直しは `network::recorded::rebuild_port_registry_recorded`
 //!   （メンバー記録の公開の行から登録する。NET-3・REPAIR-4）。孤児エントリの回収は未実装で担当 Issue 未確定（REPAIR-3）
 //! - 状態ルートをまたぐ衝突は、公開の前にカーネルの全 `fandhe_net_*` テーブルの DNAT を dump して照合する
-//!   （`crate::network::listener_dump`。NET-3。`PortRegistry::reserve` の前に呼ぶ多層防御）。未実装範囲として、
-//!   照会から投入までを排他する共有ロックと、投入後の再 dump による事後確認が残る（照会から投入までの間に別の
-//!   状態ルートが割り込むと二重に投入できる窓がある。REPAIR-3。D11 の全体はまだ満たしていない。#3191）
+//!   （`crate::network::listener_dump`。NET-3）。`PortRegistry::reserve` の前と投入のときに照合し、投入には照合した版番号を
+//!   付けるので、間に別の状態ルートが割り込んでも二重に投入しない（#3191）
 //! - IPv4 のみ（静的 IPAM が IPv4 のみのため）。公開の個別解除は
 //!   `network::unpublish_container_port`（NEWRULE の echo 応答のハンドル指定。NET-3）。プロセス再起動後は
 //!   `network::recorded` がメンバー記録に永続化したハンドルから復元して個別に解除する。記録の無い公開と

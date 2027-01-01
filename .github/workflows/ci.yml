@@ -2387,6 +2387,30 @@ jobs:
             --src crates/net/tests/publish_race_userns.rs --log "${log}" \
             --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 6 --summary
 
+      # ホストのアドレスを含む /24 を避ける network create の実機前提テスト 1 件
+      # （`crates/net/tests/network_create_host_subnet_userns.rs`。NET-1・NET-6・#6174）。
+      # 試験が自分を `unshare -rn` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。
+      # sudo・新しい check-run・permissions は増やさない。
+      - name: net のホストの subnet を避ける作成の試験の実行（実機前提テスト・--ignored。NET-1・NET-6・#6174）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/net-create-host-subnet-build.json"
+          cargo test -p fandhe-container-net --test network_create_host_subnet_userns --no-run \
+            --message-format=json > "${json}"
+          sel='select(.profile.test == true and .target.name == "network_create_host_subnet_userns") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::net network_create_host_subnet_userns test binary not uniquely identified" >&2
+            exit 1
+          fi
+          log="${RUNNER_TEMP}/net_create_host_subnet.log"
+          scripts/run-with-deadline.sh --name net_create_host_subnet --deadline 90 --log "${log}" -- "${bins}" --ignored
+          scripts/check-success-lines.sh --name net_create_host_subnet \
+            --src crates/net/tests/network_create_host_subnet_userns.rs --log "${log}" \
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 1 --summary
+
       # bridge の所有トークンの実機前提テスト（`crates/net/tests/bridge_owner_token_privileged.rs`。NET-1・NET-4・#1925・#6082）。
       # 試験は euid 0 と `unshare --net` を要するので `unshare -r` で包み、上で緩和した sysctl を使い回す。
       # sudo・新しい check-run・permissions は増やさない。`--ignored` が届かなくても exit 0 になるため成功行を照合する。

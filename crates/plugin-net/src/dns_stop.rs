@@ -201,7 +201,86 @@ pub(crate) fn with_helper_left(error: TraitError, stop: &NetError) -> TraitError
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use fandhe_container_net::dns_helper::DnsListenAddr;
+    use fandhe_container_net::dns_helper::identity::read_identity;
+    use fandhe_container_net::dns_helper::record::{DnsHelperRecord, HelperNonce};
+    use fandhe_container_net::instrument::{NetOpKind, NetOpSample};
+    use fandhe_container_net::netlink_route::IpPrefix;
+    use fandhe_container_net::network::{EndpointId, NetworkName};
+    use fandhe_container_net::network_store::{
+        MemberId, MemberRecord, NetworkDefinition, NetworkStore,
+    };
+
     use super::*;
+    use crate::test_root::test_root;
+
+    /// 始めた操作の種別。
+    #[derive(Default)]
+    struct Ops(Mutex<Vec<NetOpKind>>);
+
+    impl NetOpRecorder for Ops {
+        fn record_net_op(&self, sample: &NetOpSample) {
+            self.0.lock().expect("ops").push(sample.kind());
+        }
+    }
+
+    /// REPAIR-5・D15: メンバーが残る切り離しは、答えを待ちきれない読み直しを送らない。そのときの結果は、ヘルパーが動いて
+    /// いれば `Timeout`、動いていなければ成功。時間が足りれば送る（ここでは接続先の socket が無いので失敗する）。
+    #[test]
+    fn repair5_5837_reload_is_not_sent_without_time_for_the_answer() {
+        let root = test_root("fc-pnet", "dns-settle");
+        let store = NetworkStore::open(&root).expect("store");
+        let prefix = |last, len| IpPrefix::new([10, 89, 1, last].into(), len).expect("prefix");
+        store
+            .create(&NetworkDefinition::bridge("web", prefix(0, 24)).expect("definition"))
+            .expect("create");
+        let global = store.lock_global_exclusive().expect("global");
+        let guard = global
+            .lock_network(&NetworkName::new("web").expect("name"))
+            .expect("lock");
+        let member = MemberRecord::new(
+            MemberId::new("c1").expect("id"),
+            EndpointId::new("c1").expect("endpoint"),
+            prefix(2, 24),
+            "fandhe-net:web:1:0:0/ep/c1/g/00000000000000000000000000000001",
+            &root,
+            (4, 1),
+            &[],
+        );
+        guard
+            .commit_member(&member.expect("member"))
+            .expect("commit");
+
+        let settle = |alive: bool, left: Duration| {
+            let mut identity = read_identity(std::process::id()).expect("identity");
+            identity.start_time_ticks += u64::from(!alive);
+            let nonce = HelperNonce::new("00000000000000000000000000000001").expect("nonce");
+            let listen = DnsListenAddr::new([10, 89, 1, 1].into(), 53).expect("listen");
+            let record = DnsHelperRecord::new(identity, nonce, listen).expect("record");
+            guard.write_dns_helper(&record).expect("write record");
+            let ops = Ops::default();
+            let result = settle_helper(&guard, Instant::now() + left, &ops).map_err(|e| e.code());
+            guard.remove_dns_helper().expect("remove record");
+            (result, ops.0.into_inner().expect("ops"))
+        };
+        let short = DNS_RELOAD_ACK_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(
+            settle(true, short),
+            (Err(NetErrorCode::Timeout), Vec::new())
+        );
+        assert_eq!(settle(false, short), (Ok(()), Vec::new()));
+
+        let sent = vec![NetOpKind::DnsHelperReload];
+        let (result, ops) = settle(true, STOP_WITHIN);
+        assert!(
+            matches!(result, Err(code) if code != NetErrorCode::Timeout),
+            "{result:?}"
+        );
+        assert_eq!(ops, sent);
+        assert_eq!(settle(false, STOP_WITHIN), (Ok(()), sent));
+    }
 
     /// REPAIR-5・D15: 停止は残り時間に収まる手順だけを選ぶ。SIGKILL の確認（2 秒）も収まらなければ始めない。
     #[test]

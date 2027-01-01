@@ -1250,7 +1250,8 @@ impl VethNames {
     }
 }
 
-/// 公開の照会・投入を始めるのに要る残り時間（[`ContainerAttachSpec::with_publish_deadline`]）。
+/// 公開の照会・投入を始める・やり直すのに要る残り時間（[`ContainerAttachSpec::with_publish_deadline`]・
+/// `listener_dump`）。
 ///
 /// 手元のカーネルとのやり取りはふつう数ミリ秒で済む。混んだホストでも投入の途中で切れない余裕を見た値。
 const MIN_PUBLISH_TIME: Duration = Duration::from_secs(1);
@@ -2090,7 +2091,7 @@ fn attach_with_source<O: AttachOps>(
     // 公開する受け口を、ルールを入れる前に予約する。他のコンテナ・ネットワークが公開済みなら
     // 接続を失敗させる（nft は重複ルールを拒否せず、後から入れた公開が機能しないため）。予約表は
     // 状態ルートごとのため、先にカーネルの `fandhe_net_*` の DNAT を dump して他の状態ルートが公開済みの
-    // 受け口との衝突も検出する（NET-3。照会から投入までの窓は `listener_dump` の未実装範囲）。
+    // 受け口との衝突も検出する（NET-3。投入のときにもう一度照合する。`listener_dump`）。
     // 公開先がホスト自身のアドレスであることも、同じく投入の前に確かめる（NET-1。`host_addr`）。
     let reserved = if spec.ports.is_empty() {
         Ok(())
@@ -2444,14 +2445,14 @@ fn publish_failed(
 /// アドレスかを確かめ、違えば `FailedPrecondition` で断る（NET-1・SEC-1。`host_addr`）。
 ///
 /// 続けて、カーネルの全 `fandhe_net_*` テーブルの DNAT を dump して受け口の衝突を検出する
-/// （他の状態ルートが公開済みの受け口との衝突は `AlreadyExists`。NET-3。`listener_dump`）。照会と
-/// DNAT の投入は `timeout` の 1 つの期限を共有する。
+/// （他の状態ルートが公開済みの受け口との衝突は `AlreadyExists`。NET-3。`listener_dump`）。投入のときにも
+/// 照合し、その間にルールセットが変わればやり直す。照会・投入・やり直しは `timeout` の 1 つの期限を共有し、変わり続けて
+/// 終わらなければ、何も入れず予約も戻して `Timeout` を返す（#3191）。
 ///
 /// # 未実装範囲（REPAIR-3）
 /// [`PublishedPort`] のプロセス再起動後の復元は、記録つきの経路（`recorded` の attach が `members/<id>` に記録する）
 /// だけ。この関数単独の結果は記録されず、記録の無い公開は `delete_network` がテーブルごと解放する。
-/// host の `ip_forward` は別途必要（masquerade は `create_network` が投入済み）。dump から投入までの間に別の状態ルートが割り込む窓は
-/// 残る（共有ロックと事後確認は未実装。`listener_dump` の未実装範囲）。
+/// host の `ip_forward` は別途必要（masquerade は `create_network` が投入済み）。
 #[cfg(target_os = "linux")]
 pub fn publish_container_ports<N>(
     route: &NetlinkRouteSocket,
@@ -2464,13 +2465,10 @@ pub fn publish_container_ports<N>(
 ) -> Result<Vec<PublishedPort>, PublishPortsError> {
     let deadline = crate::sys::Deadline::after(timeout);
     publish_ports_with(
-        |table, addr, ports| send_dnat_batch(nft, deadline.remaining(), table, addr, ports),
+        |table, addr, ports| send_dnat_batch(nft, &deadline, table, addr, ports),
         || {
             let host = host_addr::scan_host_ipv4_addrs(route, &deadline)?;
-            Ok((
-                host,
-                listener_dump::scan_published_listeners(nft, &deadline)?,
-            ))
+            Ok((host, listener_dump::settled_listeners(nft, &deadline)?))
         },
         network,
         &container.endpoint,
@@ -2704,22 +2702,25 @@ impl AttachOps for LinuxAttachOps<'_> {
         container: Ipv4Addr,
         ports: &[PortPublish],
     ) -> Result<Vec<RuleHandlePair>, NftApplyFailure> {
-        send_dnat_batch(self.nft, self.publish_timeout(), table, container, ports)
+        let deadline = crate::sys::Deadline::after(self.publish_timeout());
+        send_dnat_batch(self.nft, &deadline, table, container, ports)
     }
 }
 
 /// `table` の `prerouting` / `output` へ DNAT ルールを 1 バッチで投入する（attach 時と attach 後の
-/// 公開で共有）。
+/// 公開で共有）。DNAT を入れる製品の入口はここだけで、受け口を照合した版番号を付けずには投入しない
+/// （NET-3・SEC-1・#3191。手順は `listener_dump`）。
 #[cfg(target_os = "linux")]
 fn send_dnat_batch(
     nft: &NetlinkNetfilterSocket,
-    timeout: Duration,
+    deadline: &crate::sys::Deadline,
     table: &NftName,
     container: Ipv4Addr,
     ports: &[PortPublish],
 ) -> Result<Vec<RuleHandlePair>, NftApplyFailure> {
-    let ack = nft
-        .send_batch(timeout, |batch| {
+    let kernel = listener_dump::NftKernel { nft, deadline };
+    let ack = listener_dump::publish_when_settled(&kernel, ports, |at| {
+        let ack = nft.send_batch_at(at, deadline.remaining(), |batch| {
             for port in ports {
                 // 外部から（prerouting）とホスト自身から（output）の両経路へ同じルールを入れる。
                 for chain in ["prerouting", "output"] {
@@ -2734,11 +2735,9 @@ fn send_dnat_batch(
                 }
             }
             Ok(())
-        })
-        .map_err(|e| NftApplyFailure {
-            outcome: e.outcome(),
-            error: e.into(),
         })?;
+        Ok(ack)
+    })?;
     // 公開 i のルールは本体の添字 2i（prerouting）・2i+1（output）。ACK 判定は echo を要求した本体の
     // ハンドルが揃わなければ成功にしない（ここでの欠落は防御。結果不明として予約を保持させる）。
     let missing = || NftApplyFailure {

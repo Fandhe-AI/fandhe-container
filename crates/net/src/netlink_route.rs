@@ -1097,7 +1097,8 @@ mod socket {
     ///   送出順に反するため `DataLoss`。終端より後のデータグラムは読まず、次の往復が seq 不一致として破棄する。
     ///
     /// `NLM_F_DUMP_INTR`（`nl_dump_check_consistent` だけが立てる）のついた応答は不完全なので
-    /// `FailedPrecondition`（再試行可能）で返す。
+    /// `FailedPrecondition`（再試行可能）で返す。dump では `NLMSG_DONE` まで読み終えてから返す。途中で返すと
+    /// カーネルの dump が続いたままになり、同じソケットの次の dump が `EBUSY` で断られるため（#3191）。
     fn await_reply_for(
         seq: u32,
         dump: bool,
@@ -1158,6 +1159,7 @@ mod socket {
                 Ok(NetlinkReply { seq, messages })
             }
         };
+        let mut torn = false;
         loop {
             let data = match recv(deadline.remaining()) {
                 Err(e) if e.code() == NetErrorCode::Timeout => return Err(timed_out()),
@@ -1184,6 +1186,9 @@ mod socket {
                 }
                 // DUMP_INTR は dump の応答にしか立たないため、dump 判定によらず検査する。
                 if h.flags() & NLM_F_DUMP_INTR != 0 {
+                    torn = true;
+                }
+                if torn && !dump {
                     return Err(interrupted());
                 }
                 match h.msg_type() {
@@ -1242,7 +1247,11 @@ mod socket {
                 }
             }
             if terminal {
-                return finish(messages);
+                return if torn {
+                    Err(interrupted())
+                } else {
+                    finish(messages)
+                };
             }
             if deadline.remaining().is_zero() {
                 return Err(timed_out());
@@ -2229,22 +2238,29 @@ mod socket {
             );
         }
 
-        /// NET-11: NLM_F_DUMP_INTR の dump は FailedPrecondition（再試行可能）。
+        /// NET-3・NET-11・#3191: NLM_F_DUMP_INTR の dump は、DONE まで読み終えてから FailedPrecondition
+        /// （再試行可能）で返す。
         #[test]
         fn dump_intr_is_retryable_error() {
             let mut b = NlMsgBuilder::new(16, NLM_F_DUMP_INTR, 4, TEST_LOCAL_PID.get());
             b.put_fixed(b"aaaa").expect("payload");
-            let items = vec![b.finish().expect("finish")];
+            let mut done = NlMsgBuilder::new(NLMSG_DONE, 0, 4, TEST_LOCAL_PID.get());
+            done.put_fixed(&[0u8; 4]).expect("payload");
+            let items = vec![b.finish().expect("finish"), done.finish().expect("finish")];
+            let (mut recv, mut reads) = (script(items), 0);
             let e = await_reply_for(
                 4,
                 true,
                 TEST_LOCAL_PID,
                 &Deadline::after(Duration::from_secs(5)),
                 Duration::from_secs(5),
-                script(items),
+                |left| {
+                    reads += 1;
+                    recv(left)
+                },
             )
             .expect_err("intr");
-            assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
+            assert_eq!((e.code(), reads), (NetErrorCode::FailedPrecondition, 2));
         }
 
         /// NET-11: DUMP_INTR は dump 判定によらず検出する（DONE 側に立っても成功にしない）。

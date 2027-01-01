@@ -11,7 +11,26 @@
 //!
 //! 呼び出し元は `network::publish_ports_with`（attach 後の公開 `publish_container_ports`）と
 //! `network::attach_with_source`（attach 時の公開。`AttachOps::published_listeners` 経由）で、いずれも
-//! `PortRegistry::reserve` の前に呼ぶ。衝突しても何も投入せず、予約にも触れない。
+//! `PortRegistry::reserve` の前に呼ぶ。衝突しても何も投入せず、予約にも触れない。予約の後の投入
+//! （`network::send_dnat_batch`）は [`publish_when_settled`] の中でもう一度照合する。
+//!
+//! # 照合から投入まで（[`settled_listeners`]・[`publish_when_settled`]。NET-3・SEC-1・#3191）
+//!
+//! 別の状態ルートが照合と投入の間に割り込むと二重に公開できるため、nf_tables の版番号で防ぐ。
+//!
+//! 1. 版番号を読む
+//! 2. その版を作った更新の終わりを待つ（版が先に進み、ルールが後から dump に出るため）。進んでいたら 1 へ
+//! 3. dump して照合する。dump に失敗して版が進んでいたら 1 へ。進んでいなければ、その失敗を返す
+//! 4. 版番号を付けて投入する。版が進んでいればカーネルが断る（何も入らない）ので 1 へ
+//!
+//! やり直すのは上の場合だけ。投入の結果が分からないときはやり直さず、予約を残す側へ返す。2 回目からは残りが
+//! `MIN_PUBLISH_TIME` を切れば始めずに `Timeout` を返す。4 より前の失敗は「入っていない」と確定している。
+//!
+//! 弱い所: 版番号はホストの net namespace に 1 つなので、無関係な更新でもやり直す。照合に時間が掛かる規模
+//! （256 ネットワーク・約 3 万ルールで 1 回約 20 ms）で毎秒 100 回ほど更新され続けると、公開は期限まで成功せず
+//! 断られる（二重にはならない）。やり直す間、呼び出し側が持つ保存先のロックも放さない。公開の後から nft や
+//! legacy の iptables で入る規則は防げない。期限は応答の待ちに効き、送った要求がカーネルの中でほかの更新の
+//! 終わりを待つ時間は打ち切れない。
 //!
 //! # 手順（`scan_with`。OS 非依存でカーネル操作は呼び出し側が渡す）
 //!
@@ -33,7 +52,7 @@
 //! - [`MAX_DUMP_RULES`] は全 `fandhe_net_*` テーブルのルール総数（1 公開あたり 2 ルール、1 ネットワークあたり masquerade 1 ルール）
 //!
 //! 期限は呼び出し側の `Deadline` で dump 全体を覆い、超えたら `Timeout`。dump 中の変更
-//! （`NLM_F_DUMP_INTR`）は `FailedPrecondition` で返し、再試行はしない（公開は fail-closed）。
+//! （`NLM_F_DUMP_INTR`）は `FailedPrecondition`。やり直すかは上の節のとおり、版番号で決める。
 //! エラーメッセージにアドレス・ポート・テーブル名は載せない。
 //!
 //! # DNAT の認識
@@ -47,22 +66,20 @@
 //! 受け口を確定できないため `FailedPrecondition` で fail-closed にする。DNAT を含まないルール
 //! （masquerade 等）は無視する。チェインは問わない（`prerouting` と `output` に同じ受け口が入る）。
 //!
-//! # 未実装範囲（REPAIR-3。D11 の全体を満たしてはいない）
+//! # 未実装範囲（REPAIR-3）
 //!
-//! - 状態ルートに依らない共有ロック（照会から投入までを排他する）と、投入後にもう一度 dump して自分の
-//!   受け口が複数あれば自分のルールを消す事後確認は**未実装**。このため、照会から投入までの間に別の
-//!   `--root` が割り込むと二重に投入できる窓（TOCTOU）が残る。専用グループの用意と特権ランチャーの
-//!   構成が前提で、担当は #3191
+//! - ホストで待ち受け中のソケットとは照合しない（#3191）
 //! - 照合の対象は ipv4 family の `fandhe_net_*` テーブルのみ（本 crate が作るテーブルはすべて ipv4）
 //! - 再起動後のハンドルは dump から復元しない（メンバー記録に永続化した値を使う）。記録の無いルールは本物の衝突として扱う
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
-use super::TABLE_PREFIX;
 use super::publish::{PortProtocol, PortPublish};
+use super::{MIN_PUBLISH_TIME, NftApplyFailure, TABLE_PREFIX};
 use crate::error::{NetError, NetErrorCode};
-use crate::nftables_batch::NftName;
+use crate::nftables_batch::{NftBatchOutcome, NftName};
 use crate::nftables_rules::{
     DumpedRule, NFT_NAT_DNAT, NFT_NAT_SNAT, NFT_REG_1, NFT_REG32_00, NFTA_NAT_REG_ADDR_MAX,
     NFTA_NAT_REG_ADDR_MIN, NFTA_NAT_TYPE, NftBitwise, NftCmp, NftCmpOp, NftExpr, NftImmediate,
@@ -449,7 +466,7 @@ pub(crate) fn scan_with(
 /// `CAP_NET_ADMIN` が必要で、本 crate は権限を上げない。`deadline` は dump 全体（テーブル一覧と全テーブルの
 /// ルール）を覆う。
 #[cfg(target_os = "linux")]
-pub(crate) fn scan_published_listeners(
+fn scan_published_listeners(
     nft: &crate::nftables_batch::NetlinkNetfilterSocket,
     deadline: &crate::sys::Deadline,
 ) -> Result<PublishedListeners, NetError> {
@@ -474,14 +491,141 @@ pub(crate) fn scan_published_listeners(
     )
 }
 
+/// 版番号を付けた要求の失敗（`NftGenerationError` の OS 非依存の形）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum AtGenerationError {
+    /// 版が進んでいて、何も適用されていないと確定している。やり直せる。
+    Changed,
+    /// それ以外。やり直さない。
+    Failed(NftApplyFailure),
+}
+
+#[cfg(target_os = "linux")]
+impl From<crate::nftables_batch::NftGenerationError> for AtGenerationError {
+    fn from(e: crate::nftables_batch::NftGenerationError) -> Self {
+        use crate::nftables_batch::NftGenerationError;
+        match e {
+            NftGenerationError::Changed => Self::Changed,
+            NftGenerationError::Batch(e) => Self::Failed(NftApplyFailure {
+                outcome: e.outcome(),
+                error: e.into(),
+            }),
+        }
+    }
+}
+
+/// 版番号つきの照合に使うカーネル操作。どれも全体の期限の残りで待つ（手順はモジュール doc）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) trait SettledKernel {
+    /// ルールセットの版番号。
+    type Generation: Copy + PartialEq;
+    /// 全体の期限までの残り。
+    fn remaining(&self) -> Duration;
+    /// 今の版番号を読む。
+    fn generation(&self) -> Result<Self::Generation, NetError>;
+    /// `at` を作った更新の終わりを待つ。版が進んでいれば `Changed`。何も変えない。
+    fn sync(&self, at: Self::Generation) -> Result<(), AtGenerationError>;
+    /// 公開済みの受け口を dump する。
+    fn listeners(&self) -> Result<PublishedListeners, NetError>;
+}
+
+/// 公開済みの受け口を、それを読んだ版番号とともに返す（手順 1〜3）。`retry` は、やり直しの 1 回目か。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn settle<K: SettledKernel>(
+    kernel: &K,
+    mut retry: bool,
+) -> Result<(K::Generation, PublishedListeners), NetError> {
+    loop {
+        if retry && kernel.remaining() < MIN_PUBLISH_TIME {
+            return Err(NetError::new(
+                NetErrorCode::Timeout,
+                "nftables kept changing while publishing ports",
+            ));
+        }
+        retry = true;
+        let at = kernel.generation()?;
+        match kernel.sync(at) {
+            Ok(()) => {}
+            Err(AtGenerationError::Changed) => continue,
+            Err(AtGenerationError::Failed(e)) => return Err(e.error),
+        }
+        match kernel.listeners() {
+            Ok(published) => return Ok((at, published)),
+            Err(_) if kernel.generation().is_ok_and(|now| now != at) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 受け口を照合し、照合した版のままのときだけ `submit` で投入する（手順 1〜4）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn publish_when_settled<K: SettledKernel, T>(
+    kernel: &K,
+    ports: &[PortPublish],
+    submit: impl Fn(K::Generation) -> Result<T, AtGenerationError>,
+) -> Result<T, NftApplyFailure> {
+    let not_sent = |error| NftApplyFailure {
+        error,
+        outcome: NftBatchOutcome::NotSent,
+    };
+    let mut retry = false;
+    loop {
+        let (at, published) = settle(kernel, retry).map_err(not_sent)?;
+        ensure_no_listener_conflict(&published, ports).map_err(not_sent)?;
+        match submit(at) {
+            Ok(done) => return Ok(done),
+            Err(AtGenerationError::Changed) => retry = true,
+            Err(AtGenerationError::Failed(e)) => return Err(e),
+        }
+    }
+}
+
+/// [`SettledKernel`] の Linux の実装。
+#[cfg(target_os = "linux")]
+pub(crate) struct NftKernel<'a> {
+    pub(crate) nft: &'a crate::nftables_batch::NetlinkNetfilterSocket,
+    pub(crate) deadline: &'a crate::sys::Deadline,
+}
+
+#[cfg(target_os = "linux")]
+impl SettledKernel for NftKernel<'_> {
+    type Generation = crate::nftables_batch::NftGeneration;
+
+    fn remaining(&self) -> Duration {
+        self.deadline.remaining()
+    }
+
+    fn generation(&self) -> Result<Self::Generation, NetError> {
+        self.nft.generation(self.remaining())
+    }
+
+    fn sync(&self, at: Self::Generation) -> Result<(), AtGenerationError> {
+        Ok(self.nft.sync_generation(at, self.remaining())?)
+    }
+
+    fn listeners(&self) -> Result<PublishedListeners, NetError> {
+        scan_published_listeners(self.nft, self.deadline)
+    }
+}
+
+/// 予約の前の照合に使う受け口の集合（Linux。読み取り専用）。dump 中の変更は期限の中でやり直す。
+#[cfg(target_os = "linux")]
+pub(crate) fn settled_listeners(
+    nft: &crate::nftables_batch::NetlinkNetfilterSocket,
+    deadline: &crate::sys::Deadline,
+) -> Result<PublishedListeners, NetError> {
+    settle(&NftKernel { nft, deadline }, false).map(|(_, published)| published)
+}
+
 /// 全 `fandhe_net_*` テーブルの DNAT を dump して、公開済みの受け口の集合を返す（Linux。読み取り専用。
-/// NET-3・#3063）。`timeout` は dump 全体の期限。上限・失敗の扱いはモジュール doc のとおり。
+/// NET-3・#3063）。`timeout` はやり直しを含む全体の期限。上限・失敗の扱いはモジュール doc のとおり。
 #[cfg(target_os = "linux")]
 pub fn published_dnat_listeners(
     nft: &crate::nftables_batch::NetlinkNetfilterSocket,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> Result<PublishedListeners, NetError> {
-    scan_published_listeners(nft, &crate::sys::Deadline::after(timeout))
+    settled_listeners(nft, &crate::sys::Deadline::after(timeout))
 }
 
 #[cfg(test)]
@@ -558,6 +702,149 @@ mod tests {
     fn dumped(table: &str, exprs: &NftRuleExprs) -> DumpedRule {
         DumpedRule::decode(&rule_payload(table, exprs), NftFamily::Ipv4, &name(table))
             .expect("decode")
+    }
+
+    /// 台本どおりに答えるカーネル。`log` は呼ばれた順で、1 文字が 1 回の操作。
+    #[derive(Default)]
+    struct Script {
+        /// 版番号を読むたびに先頭から返す。尽きたら最後の値を返し続ける。
+        generations: RefCell<Vec<u32>>,
+        /// この版の `sync` を断る。
+        stale_sync: Option<u32>,
+        /// dump の失敗の回数。
+        failed_scans: Cell<u32>,
+        published: PublishedListeners,
+        /// 残り時間を読むたびに 1 秒減る。
+        seconds: Cell<u64>,
+        log: RefCell<String>,
+    }
+
+    impl SettledKernel for Script {
+        type Generation = u32;
+        fn remaining(&self) -> Duration {
+            let left = self.seconds.get();
+            self.seconds.set(left.saturating_sub(1));
+            Duration::from_secs(left)
+        }
+        fn generation(&self) -> Result<u32, NetError> {
+            self.log.borrow_mut().push('g');
+            let mut all = self.generations.borrow_mut();
+            Ok(if all.len() > 1 { all.remove(0) } else { all[0] })
+        }
+        fn sync(&self, at: u32) -> Result<(), AtGenerationError> {
+            self.log.borrow_mut().push('s');
+            match self.stale_sync {
+                Some(stale) if stale == at => Err(AtGenerationError::Changed),
+                _ => Ok(()),
+            }
+        }
+        fn listeners(&self) -> Result<PublishedListeners, NetError> {
+            self.log.borrow_mut().push('d');
+            match self.failed_scans.get() {
+                0 => Ok(self.published.clone()),
+                left => {
+                    self.failed_scans.set(left - 1);
+                    Err(unrecognized())
+                }
+            }
+        }
+    }
+
+    /// 版 `current` のときだけ受け付けるカーネルへ公開する。戻り値は結果と、操作の並び（`p` は投入）。
+    fn publish(
+        kernel: &Script,
+        current: u32,
+        failure: Option<NftBatchOutcome>,
+    ) -> (Result<u32, NftApplyFailure>, String) {
+        let ports = [port(PortProtocol::Tcp, [192, 0, 2, 10], 8080)];
+        let got = publish_when_settled(kernel, &ports, |at| {
+            kernel.log.borrow_mut().push('p');
+            match failure {
+                _ if at != current => Err(AtGenerationError::Changed),
+                Some(outcome) => Err(AtGenerationError::Failed(NftApplyFailure {
+                    error: timed_out(),
+                    outcome,
+                })),
+                None => Ok(at),
+            }
+        });
+        (got, kernel.log.borrow().clone())
+    }
+
+    fn script(generations: &[u32]) -> Script {
+        Script {
+            generations: RefCell::new(generations.to_vec()),
+            seconds: Cell::new(5),
+            ..Default::default()
+        }
+    }
+
+    /// NET-3・SEC-1・#3191: 版が進んだと確定したとき（投入・同期・dump の失敗）だけ、読み取りからやり直す。
+    #[test]
+    fn net3_3191_retries_only_when_the_generation_moved() {
+        assert_eq!(publish(&script(&[7]), 7, None), (Ok(7), "gsdp".into()));
+        // 照合の後に割り込まれた投入。
+        let (got, log) = publish(&script(&[6, 7]), 7, None);
+        assert_eq!((got, log.as_str()), (Ok(7), "gsdpgsdp"));
+        // 同期の前に割り込まれた。
+        let mut kernel = script(&[6, 7]);
+        kernel.stale_sync = Some(6);
+        let (got, log) = publish(&kernel, 7, None);
+        assert_eq!((got, log.as_str()), (Ok(7), "gsgsdp"));
+        // dump の失敗。版が進んでいればやり直し、進んでいなければその失敗を返す。
+        let kernel = script(&[6, 7]);
+        kernel.failed_scans.set(1);
+        let (got, log) = publish(&kernel, 7, None);
+        assert_eq!((got, log.as_str()), (Ok(7), "gsdggsdp"));
+        let kernel = script(&[7]);
+        kernel.failed_scans.set(1);
+        let (got, log) = publish(&kernel, 7, None);
+        let got = got.expect_err("scan failure");
+        assert_eq!(
+            (got.error, got.outcome, log.as_str()),
+            (unrecognized(), NftBatchOutcome::NotSent, "gsdg")
+        );
+    }
+
+    /// NET-3・REPAIR-5・SEC-1・#3191: 投入の失敗は結果を変えずに返してやり直さず、照合の失敗は投入しない。
+    #[test]
+    fn net3_3191_other_failures_are_returned_as_they_are() {
+        for outcome in [
+            NftBatchOutcome::Unknown,
+            NftBatchOutcome::Aborted,
+            NftBatchOutcome::NotSent,
+        ] {
+            let (got, log) = publish(&script(&[7]), 7, Some(outcome));
+            assert_eq!(got.expect_err("failed").outcome, outcome);
+            assert_eq!(log, "gsdp");
+        }
+        let mut kernel = script(&[7]);
+        let taken = port(PortProtocol::Tcp, [192, 0, 2, 10], 8080);
+        kernel.published = PublishedListeners::from_ports_for_test(&[taken]);
+        let (got, log) = publish(&kernel, 7, None);
+        let got = got.expect_err("conflict");
+        assert_eq!(got.error.code(), NetErrorCode::AlreadyExists);
+        assert_eq!(
+            (got.outcome, log.as_str()),
+            (NftBatchOutcome::NotSent, "gsd")
+        );
+    }
+
+    /// NET-3・REPAIR-5・#3191: 変わり続ければ、残りが 1 秒を切った所で始めずに `Timeout`（入っていないと確定）。
+    #[test]
+    fn net3_3191_endless_changes_end_in_timeout() {
+        let (got, log) = publish(&script(&[6]), 7, None);
+        let got = got.expect_err("timeout");
+        assert_eq!(
+            (got.error.code(), got.error.message(), got.outcome),
+            (
+                NetErrorCode::Timeout,
+                "nftables kept changing while publishing ports",
+                NftBatchOutcome::NotSent
+            )
+        );
+        // 1 回目は残りを見ない。2 回目から 5・4・3・2・1 秒で通り、0 秒で止まる。
+        assert_eq!(log, "gsdp".repeat(6));
     }
 
     /// 実カーネル（Linux 7.2 aarch64）の NEWRULE 応答。tcp 192.0.2.10:8091 → 10.232.0.2:80。

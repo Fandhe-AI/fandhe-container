@@ -391,7 +391,7 @@
   - 1 つ目: bridge の gateway 側からコンテナへ TCP でつながること、コンテナの終了コード 7 が `Stopped` の記録に残ること、終了の後に bridge・veth・nft のテーブル・netns の pin・ネットワークの記録・接続の印が 1 つも残らないこと
   - 2 つ目: 2 つ目のコンテナの start でネットワークの記録の inode と中身が変わらないこと（作り直さない）、1 つ終わっても残りのコンテナへつながること、最後の 1 つで全部消えること
   - 3 つ目: supervisor を SIGKILL で落とすと接続が残り、次の別のコンテナの start がそれを回収すること、そのコンテナの終了で全部消えること。次の start の socket の置き場の掃除も失敗させ、start は成功し、失敗の 1 行が supervisor の記録に 1 回だけ、後に続く `start_metrics` の行と別の行の JSON で出ること（#6108）
-  - 4 つ目: 別の netns（ホストの外の相手）とホスト自身から、公開したポートへつながり、公開していないポートは断られること。使用中の受け口を含む 2 つ目のコンテナの start が `ALREADY_EXISTS` で断られ、先の公開と記録が変わらないこと。1 つ目の終了で DNAT・veth・pin・記録が残らず、つながらなくなること。断られたコンテナを同じ受け口で start し直せること
+  - 4 つ目: 別の netns（ホストの外の相手）とホスト自身から、公開したポートへつながり、公開していないポートは断られること。使用中の受け口を含む 2 つ目のコンテナの start が `ALREADY_EXISTS` で断られ、先の公開と記録が変わらないこと。ホストに無いアドレスへの公開も `FAILED_PRECONDITION` で断られ、接続は残らず、残った印は次の start が片付けること。どちらの `network_attachment_left` の行も、回収より先に `-p` を見るように伝えること（#6169）。1 つ目の終了で DNAT・veth・pin・記録が残らず、つながらなくなること。断られたコンテナを同じ受け口で start し直せること
   - 5 つ目: 公開の後でコンテナの起動に失敗した start が、公開も接続もネットワークも残さず、直した後の start が同じ受け口を使えること
   - `#[ignore]` の理由: file capability の付与・`/usr/libexec` へのマウント・cgroup の作成に加え、netns の固定が init user namespace の所有を求めるので、本物の root が要る。同じ理由で、CI の plugin-net のステップの `unshare -r -m -n` では流せず、CI では実行しない
   - 必要環境: Linux、cgroup v2 の根の `cgroup.subtree_control` に `cpu`・`memory`・`pids`、`setcap`（libcap）・`setpriv`・`unshare`・`nsenter`・`mount`（util-linux）・`ip`（iproute2）・`nft`。試験ごとに新しい network / mount namespace で起動する（前の試験の namespace やホストの namespace では、何も作らずに `PRECONDITION FAILED` で失敗する）

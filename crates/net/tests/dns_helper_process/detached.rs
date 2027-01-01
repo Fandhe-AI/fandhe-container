@@ -18,9 +18,10 @@ use fandhe_container_net::dns_helper::control::{
 };
 use fandhe_container_net::dns_helper::detach::{
     ARG_DETACH, ARG_NETWORK, ARG_NONCE, ARG_STAGE2, ARG_STATE_ROOT, DNS_HELPER_ACK_TIMEOUT,
-    DnsHelperStopRequest, IntentRecovery, MAX_RECOVERY_CANDIDATES, NoStopRequest, RequestOutcome,
-    StopOutcome, override_recover_timeout_for_test, override_stop_timeouts_for_test,
-    recover_dns_helper_intent, spawn_detached_dns_helper, stop_recorded_dns_helper,
+    DNS_HELPER_STAGE1_EXIT_TIMEOUT, DnsHelperStopRequest, IntentRecovery, MAX_RECOVERY_CANDIDATES,
+    NoStopRequest, RequestOutcome, StopOutcome, override_recover_timeout_for_test,
+    override_stop_timeouts_for_test, recover_dns_helper_intent, spawn_detached_dns_helper,
+    stop_recorded_dns_helper,
 };
 use fandhe_container_net::dns_helper::identity::{ProcessIdentity, read_identity};
 use fandhe_container_net::dns_helper::record::{DnsHelperIntent, DnsHelperRecord, HelperNonce};
@@ -174,6 +175,7 @@ pub fn run(exe: &Path) {
     port_in_use(exe);
     stop_on_request(exe);
     ack_timeout(exe);
+    silent_helper_times_out();
     recover_intent(exe);
     recover_intent_by_nonce(exe);
     start_failure_records(exe);
@@ -286,6 +288,64 @@ fn stop_on_request(exe: &Path) {
     assert!(gone(h.identity.pid));
     drop(n);
     drop(g);
+}
+
+/// 起動の 3 つの待ち（段 1 の終了・識別行・準備完了）は、相手が黙ってもそれぞれの期限で切れる（REPAIR-5・D15・#5837）。
+///
+/// 相手は黙る段だけが違う台本。`SPAWN` 行を出さず pid が分からないので、識別行までの失敗は意図記録を回収のために残す。
+/// ack の後の失敗は、ヘルパーを止めて意図記録も消す。
+fn silent_helper_times_out() {
+    // `$5` は nonce。背景のコマンドの標準入力は /dev/null になるので、別の番号で渡す。
+    let ident = r#"echo "IDENT $$ $(cut -d" " -f22 /proc/$$/stat) $(cat /proc/sys/kernel/random/boot_id) $0""#;
+    // ほかの 2 つの期限（2 秒）との取り違えを見分けるため、それより長くする。
+    let ready = Duration::from_secs(3);
+    for (body, within, why, intent_left) in [
+        (
+            "exec sleep 30\n".to_owned(),
+            DNS_HELPER_STAGE1_EXIT_TIMEOUT,
+            "dns helper stage 1 did not exit before the deadline",
+            true,
+        ),
+        (
+            "exec 3<&0\ncat <&3 &\n".to_owned(),
+            DNS_HELPER_ACK_TIMEOUT,
+            "dns helper did not report before the deadline",
+            true,
+        ),
+        (
+            format!(
+                "exec 3<&0\nsh -c '{ident}; read ack <&3 && exec sleep 30' \"$5\" &\necho $! >\"$0.pid\"\n"
+            ),
+            ready,
+            "dns helper was not ready before the deadline",
+            false,
+        ),
+    ] {
+        let tmp = Tmp::new("silent");
+        let (store, name) = setup(&tmp);
+        let fake = tmp.0.join("silent-helper");
+        scope::script(&fake, &body);
+        let g = store.lock_global_exclusive().expect("global");
+        let n = g.lock_network(&name).expect("net");
+        let listen = DnsListenAddr::new(Ipv4Addr::LOCALHOST, 0).expect("listen");
+        let t = Instant::now();
+        let e =
+            spawn_detached_dns_helper(&n, &fake, listen, ready, &NoopNetOpRecorder).expect_err(why);
+        let took = t.elapsed();
+        assert_eq!(e.code(), NetErrorCode::Timeout, "{}", e.message());
+        assert!(e.message().starts_with(why), "{}", e.message());
+        assert!(
+            (within..within + Duration::from_secs(5)).contains(&took),
+            "{why}: {took:?}"
+        );
+        assert_eq!(n.read_dns_helper().expect("read"), None);
+        let intent = n.read_dns_helper_intent().expect("read");
+        assert_eq!(intent.is_some(), intent_left, "{why}");
+        if !intent_left {
+            let pid = std::fs::read_to_string(tmp.0.join("silent-helper.pid")).expect("pid");
+            assert!(gone(pid.trim().parse().expect("pid")), "{why}");
+        }
+    }
 }
 
 /// ack を返さなければ、段 2 は bind せずに約 2 秒で自分から終了する（D14 (ii)）。

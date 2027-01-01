@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 20 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 21 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -20,7 +20,11 @@ use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::traits::{
     self, AttachRequest, ContainerId, DeleteNetworkRequest, DetachRequest, NetworkPlugin as _,
 };
+use fandhe_container_net::dns_helper::DnsListenAddr;
+use fandhe_container_net::dns_helper::detach::spawn_detached_dns_helper;
+use fandhe_container_net::dns_helper::identity::read_identity;
 use fandhe_container_net::error::NetErrorCode;
+use fandhe_container_net::instrument::NoopNetOpRecorder;
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::netns::{reuse_netns_id_of_for_test, run_after_next_pin_for_test};
 use fandhe_container_net::network::{
@@ -42,7 +46,7 @@ use fandhe_container_plugin_net::recorded::{RecordedNetwork, netns_dir};
 use fandhe_container_plugin_net::rpc::RpcNetwork as _;
 use support::{
     Host, assert_disconnected, attach, attach_container, attach_publishing, call, cidr, create,
-    delete, detach, name, publish_tcp,
+    delete, detach, detach_container, name, publish_tcp,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-net");
@@ -896,6 +900,7 @@ fn net1_5834_member_of_a_previous_boot_is_detached_over_rpc() {
     call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
     call(&mut s, 2, attach("web")).expect("attach");
     close(s, running);
+    let helper = start_helper(&root);
 
     let (pins, records) = (netns_dir(&root), root.join("@networks/web"));
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot id");
@@ -969,8 +974,10 @@ fn net1_5834_member_of_a_previous_boot_is_detached_over_rpc() {
         id += 1;
         call(&mut s, id, body)
     };
+    assert!(helper_runs(helper));
     rpc(detach("web")).expect("detach");
     assert_c1_is_gone(&root);
+    assert_helper_is_gone(&root, helper);
     assert!(!records.join("members/c1").exists());
     assert_eq!(
         rpc(detach("web")),
@@ -993,6 +1000,87 @@ fn net1_5834_member_of_a_previous_boot_is_detached_over_rpc() {
         Some((1, 5))
     );
     assert_eq!(count(&ops, "network.member.detach_recorded"), Some((1, 0)));
+}
+
+/// ビルドした bin を DNS ヘルパーとして `web` の gateway の 53 番で起動し、pid を返す。
+///
+/// 製品の接続はまだ起動しない（#5837）。切り離した起動なので、ヘルパーはこのプロセスの子ではない。
+fn start_helper(root: &Path) -> u32 {
+    let listen = DnsListenAddr::new("10.89.1.1".parse().expect("addr"), 53).expect("listen");
+    with_guard(root, |guard| {
+        let ready = Duration::from_secs(2);
+        spawn_detached_dns_helper(guard, Path::new(BIN), listen, ready, &NoopNetOpRecorder)
+            .expect("dns helper")
+            .identity
+            .pid
+    })
+}
+
+/// ヘルパーが動いているか。init が回収する前のゾンビは終了済みとする。
+fn helper_runs(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+}
+
+/// ヘルパーが終わり、記録・意図記録・制御 socket も残っていない。
+#[track_caller]
+fn assert_helper_is_gone(root: &Path, pid: u32) {
+    assert!(!helper_runs(pid));
+    for file in ["dns-helper", "dns-helper.intent", "dns.ctl"] {
+        let left = std::fs::symlink_metadata(root.join("@networks/web").join(file));
+        assert!(left.is_err(), "{file}");
+    }
+}
+
+/// NET-5・NET-7・REPAIR-4・D11（実機前提）: bin を DNS ヘルパーとして起動し、別の plugin のプロセスから止める。最初につないだ
+/// コンテナの切り離しでは同じプロセスが動き続け、最後の切り離しで止まる。メンバーの居ない間の接続の失敗と削除も止める。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-5, #5837"]
+fn net5_5837_dns_helper_stops_with_its_last_member_over_rpc() {
+    enter_private_mounts();
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
+    call(&mut s, 2, attach("web")).expect("attach c1");
+    assert_eq!(count(&close(s, running), "dns.helper.stop"), None);
+
+    let pid = start_helper(&root);
+    let started = read_identity(pid).expect("identity");
+    let running = spawn(&host.socket(), &root);
+    let mut s = host.accept();
+    let mut id = 0;
+    let mut rpc = |body| {
+        id += 1;
+        call(&mut s, id, body)
+    };
+    rpc(attach_container("web", "c2")).expect("attach c2");
+    rpc(detach("web")).expect("detach c1");
+    assert!(helper_runs(pid));
+    assert_eq!(read_identity(pid).expect("same process"), started);
+    rpc(detach_container("web", "c2")).expect("detach c2");
+    assert_helper_is_gone(&root, pid);
+
+    // ホストに無いアドレスへの公開で、接続を失敗させる。
+    let pid = start_helper(&root);
+    let refused = attach_publishing("web", "c1", vec![publish_tcp("198.51.100.7", 8081)]);
+    assert_eq!(
+        rpc(refused),
+        failure(
+            PluginErrorCode::FailedPrecondition,
+            "publish address is not assigned to this host"
+        )
+    );
+    assert_helper_is_gone(&root, pid);
+
+    let pid = start_helper(&root);
+    rpc(delete("web")).expect("delete");
+    assert!(!helper_runs(pid));
+    assert_eq!(bridges(), Vec::<String>::new());
+    let ops = close(s, running);
+    assert_eq!(count(&ops, "dns.helper.reload"), Some((1, 0)));
+    assert_eq!(count(&ops, "dns.helper.stop"), Some((3, 0)));
 }
 
 /// 受け口を同じプロセスで呼ぶ。失敗は（分類, 本文）。

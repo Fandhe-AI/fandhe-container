@@ -340,6 +340,15 @@ net の API で行うときは、`detach_member_recorded_after_reboot`（記録�
 
 umount だけして状態ルートを残しても、次の接続がまた bind するので支障は無い。
 
+## 使われていない DNS ヘルパーを止められないとき（NET-5・REPAIR-4・#5837）
+
+切り離しかネットワークの削除が `INTERNAL` の `failed to stop the unused dns helper: ...` で断り続けるか、接続の失敗の文言に `the dns helper was not stopped` が付く。コンテナの片付けは済んでいて、残っているのはヘルパーのプロセスか、その記録である。
+
+1. `<状態ルート>/@networks/<名前>/members/` が空であることを確かめる。**空でなければ、ヘルパーは使用中なので触らない**
+2. 文言の `(CODE)` を見る。`TIMEOUT` は、もう一度頼めば片付く。`FAILED_PRECONDITION` は、`user@<uid>.service` の下（ログインのセッションではなく user manager の下）から頼み直す。`DATA_LOSS` は `dns-helper` か `dns-helper.intent` が壊れていて、頼み直しても変わらない。3 へ進む
+3. `ps -eo pid,args` で、引数に `--dns-helper-stage2` と、この状態ルート・このネットワーク名の両方を持つプロセスを探し、あれば `kill <pid>` で止める。どちらかが違うものは別のネットワークのヘルパーなので止めない
+4. プロセスが無いことを確かめてから、`<状態ルート>/@networks/<名前>/` の `dns-helper`・`dns-helper.intent`・`dns.ctl` だけを消し、同じ要求を頼み直す
+
 ## 予約表の組み直しが不完全なとき（NET-3・REPAIR-4・REPAIR-5・#3362）
 
 再起動後、`rebuild_port_registry_recorded` が記録から `PortRegistry` を組み直す。読めない記録・食い違う記録が 1 件でもあると、予約表に「不完全」の印が立ち、受け口を伴う新規の公開と attach の公開が `FailedPrecondition`（`message` が `port registry is incomplete; rebuild from records failed`）で拒否される。公開なしの attach・detach・解除・ネットワーク削除は止まらない（解放は安全側のため）。

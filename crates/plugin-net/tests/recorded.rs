@@ -11,6 +11,7 @@ use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 use fandhe_container_core::observability::{OpName, OpRecorder};
@@ -18,6 +19,9 @@ use fandhe_container_core::traits::{
     AttachRequest, ContainerId, CreateNetworkRequest, DeleteNetworkRequest, DetachRequest,
     ErrorCode, IpCidr, NetworkName, NetworkPlugin as _,
 };
+use fandhe_container_net::dns_helper::DnsListenAddr;
+use fandhe_container_net::dns_helper::identity::read_identity;
+use fandhe_container_net::dns_helper::record::{DnsHelperIntent, DnsHelperRecord, HelperNonce};
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{
     self, EndpointId, FailedAttachClaim, FailedCreateClaim, NetworkResourceNames, PortProtocol,
@@ -1148,4 +1152,137 @@ fn net1_6068_network_is_not_absent_until_its_removal_is_synced() {
     fail_syncs_of_for_test(&[]);
     let absent = failure(ErrorCode::NotFound, ABSENT);
     assert_eq!(answers(), [(); 3].map(|()| absent.clone()));
+}
+
+/// 生きたプロセスを `web` の DNS ヘルパーとして記録し、pid を返す。制御 socket は持たないので、停止は SIGKILL になる。
+/// 止め損ねても 60 秒で終わる。本物のヘルパーは `bin_linux.rs` の実機前提の試験が見る。
+fn start_helper(fx: &FailedAttach) -> u32 {
+    // 停止が pidfd で回収するので、`wait` は呼ばない。
+    #[allow(clippy::zombie_processes)]
+    let pid = Command::new("sleep").arg("60").spawn().expect("sleep").id();
+    let (nonce, listen) = helper_id();
+    let identity = read_identity(pid).expect("identity");
+    let record = DnsHelperRecord::new(identity, nonce, listen).expect("record");
+    fx.with_guard(|g| g.write_dns_helper(&record).expect("write record"));
+    pid
+}
+
+fn helper_id() -> (HelperNonce, DnsListenAddr) {
+    let nonce = HelperNonce::new(GENERATION).expect("nonce");
+    let listen = DnsListenAddr::new("10.89.1.1".parse().expect("addr"), 53).expect("listen");
+    (nonce, listen)
+}
+
+/// ヘルパーのプロセスと、`dns-helper`・`dns-helper.intent` が残っているか。
+fn helper_left(fx: &FailedAttach, pid: u32) -> [bool; 3] {
+    let web = fx.root.0.join("@networks/web");
+    [
+        PathBuf::from(format!("/proc/{pid}")),
+        web.join("dns-helper"),
+        web.join("dns-helper.intent"),
+    ]
+    .map(|path| path.exists())
+}
+
+/// NET-5・REPAIR-4・D11: 確定記録のメンバーが居る間はヘルパーに触れず、居なくなれば切り離し・接続の失敗・削除のどれもが
+/// プロセスと記録を片付ける。ヘルパーが無ければ何もしない。
+#[test]
+fn net5_5837_dns_helper_is_stopped_once_no_member_is_left() {
+    let fx = FailedAttach::new("dns-stop");
+    let not_found = failure(ErrorCode::NotFound, "member not found");
+    let gone = [false; 3];
+    assert_eq!(detach(&fx.plugin, "web", "c9"), not_found);
+    assert_eq!(fx.count("dns.helper.stop"), (0, 0));
+
+    let used = member(&fx.pins());
+    fx.with_guard(|g| g.commit_member(&used).expect("commit member"));
+    let pid = start_helper(&fx);
+    assert_eq!(detach(&fx.plugin, "web", "c9"), not_found);
+    assert_eq!(helper_left(&fx, pid), [true, true, false]);
+    assert_eq!(fx.count("dns.helper.stop"), (0, 0));
+    fx.with_guard(|g| assert!(g.remove_member(used.id()).expect("remove member")));
+
+    // 前の切り離しが止め損ねたヘルパーも、頼み直しの `NotFound` までに片付く。
+    assert_eq!(detach(&fx.plugin, "web", "c9"), not_found);
+    assert_eq!(helper_left(&fx, pid), gone);
+    assert_eq!(fx.count("dns.helper.stop"), (1, 0));
+
+    fx.save_claim(TOKEN, GENERATION, 0, true);
+    let pid = start_helper(&fx);
+    assert_eq!(
+        attach(&fx.plugin, &attach_request("web", FAILED)),
+        failure(
+            ErrorCode::FailedPrecondition,
+            "endpoint has a pending reclaim record"
+        )
+    );
+    assert_eq!(helper_left(&fx, pid), gone);
+
+    // 確定記録と同じ起動の意図記録は、候補を探さずに消える。
+    let pid = start_helper(&fx);
+    let (nonce, listen) = helper_id();
+    let web = network::NetworkName::new("web").expect("name");
+    let intent = DnsHelperIntent::new(web, nonce, listen);
+    fx.with_guard(|g| g.write_dns_helper_intent(&intent).expect("write intent"));
+    assert_eq!(detach(&fx.plugin, "web", FAILED), Ok(()));
+    assert_eq!(helper_left(&fx, pid), gone);
+
+    // その先の削除は、権限か bridge が無いので失敗する（成功までは `bin_linux.rs` が見る）。
+    let pid = start_helper(&fx);
+    let _ = delete(&fx.plugin, "web");
+    assert_eq!(helper_left(&fx, pid), gone);
+    assert_eq!(fx.count("dns.helper.stop"), (4, 0));
+}
+
+/// NET-5・ERR-1・REPAIR-5: 意図記録を片付けられない間は、記録のヘルパーだけを止め、切り離しを「済んだ」と答えず、
+/// ネットワークも削除しない。接続の失敗は元のコードを保つ。原因が消えた後の切り離しで片付く。
+#[test]
+fn net5_5837_unfinished_dns_helper_start_is_reported_and_kept() {
+    let fx = FailedAttach::new("dns-intent");
+    fx.save_claim(TOKEN, GENERATION, 0, true);
+    let pid = start_helper(&fx);
+    let path = fx.root.0.join("@networks/web/dns-helper.intent");
+    let mut new = std::fs::OpenOptions::new();
+    let mut broken = new
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("intent");
+    broken.write_all(b"broken").expect("write intent");
+
+    let (code, message) =
+        attach(&fx.plugin, &attach_request("web", FAILED)).expect_err("pending claim");
+    assert_eq!(code, ErrorCode::FailedPrecondition, "{message}");
+    assert!(
+        message
+            .starts_with("endpoint has a pending reclaim record; the dns helper was not stopped: ")
+            && message.ends_with(" (DATA_LOSS)"),
+        "{message}"
+    );
+    assert_eq!(helper_left(&fx, pid), [false, false, true]);
+
+    // 削除の失敗が停止から来たものなら、コードは `Internal` で、切り離しと同じ文言になる。
+    for answer in [
+        detach(&fx.plugin, "web", FAILED),
+        detach(&fx.plugin, "web", FAILED),
+        delete(&fx.plugin, "web"),
+    ] {
+        let (code, message) = answer.expect_err("intent is kept");
+        assert_eq!(code, ErrorCode::Internal, "{message}");
+        assert!(
+            message.starts_with("failed to stop the unused dns helper: ")
+                && message.ends_with(" (DATA_LOSS); retry the request"),
+            "{message}"
+        );
+        assert_eq!(fx.left(), [false; 3]);
+    }
+    assert!(fx.root.0.join("@networks/web/realized").exists());
+    assert!(path.exists());
+
+    std::fs::remove_file(&path).expect("remove intent");
+    assert_eq!(
+        detach(&fx.plugin, "web", FAILED),
+        failure(ErrorCode::NotFound, "member not found")
+    );
 }

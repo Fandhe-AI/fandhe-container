@@ -10,7 +10,7 @@
 //! - 送り手側: 記録を書いた側（`network::recorded` の attach）が `reload_dns_helper` で `Reload` を送り、`Loaded` を
 //!   [`DNS_RELOAD_ACK_TIMEOUT`]（2 秒。D15）まで待つ。来なければ attach を失敗にする。停止は
 //!   `ControlStopRequest` が `DnsHelperStopRequest` として `stop_recorded_dns_helper` に渡る
-//! - 呼び出し元の配線（0→1 の起動・1→0 の停止の呼び出し）は #5837・#3075。上流転送（`--dns`）は #3072
+//! - 1→0 の停止は plugin-net が呼ぶ。0→1 の起動の配線は #5837・#3075。上流転送（`--dns`）は #3072
 //!
 //! # 構成
 //! - [`frame`]: 型付きの長さ接頭辞フレーム（OS 非依存）

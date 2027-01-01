@@ -148,9 +148,13 @@ pub fn publish_tcp(host_addr: &str, host_port: u16) -> NetworkPublishBody {
 
 /// コンテナ `c1` の切り離し。
 pub fn detach(network: &str) -> NetworkRequest {
+    detach_container(network, "c1")
+}
+
+pub fn detach_container(network: &str, container: &str) -> NetworkRequest {
     NetworkRequest::Detach(NetworkMemberBody {
         network: name(network),
-        container: RuntimeId::new("c1").expect("id"),
+        container: RuntimeId::new(container).expect("id"),
     })
 }
 

@@ -6,6 +6,8 @@
 //! - bin は [`rpc`] で要求を受け、`recorded` で作成・削除・接続・切り離しを行い、peer 認証の拒否を [`peer_audit`] でパスを除いて出す
 //! - 未実装（REPAIR-3）: supervisor の start からの呼び出し（#3074）
 
+#[cfg(target_os = "linux")]
+mod dns_stop;
 mod flock_release;
 
 pub mod netsetup;

@@ -7,6 +7,8 @@
 //! - socket のパスは `PLUGIN_SOCKET_ENV` だけから受ける。引数は `--state-root=<絶対パス>`（必須・1 つだけ・UTF-8）で、
 //!   どちらも既定値は無い。状態ルート自体の所有者・権限・symlink は検証しないので、起動側が保証する（`NetworkStore` が
 //!   検証するのは、その下の `@networks` から先）
+//! - 最初の引数が `--dns-helper-detach`・`--dns-helper-stage2` なら、DNS ヘルパーの起動の段として動く（NET-5・D14。Linux 限定）。
+//!   この形で起動するのは本 bin 自身だけで、引数・出力・終了コードは net の `run_dns_helper_main` が決める
 //! - create_network・delete_network・attach・detach は `recorded::RecordedNetwork` が処理する
 //! - 終了の契機は相手の切断（EOF）。終了時に資源を解放しない（作成したネットワークは記録とともに残り、後の plugin の
 //!   プロセスが削除する。D13）。途中で止められたときの回収と、手動回収になる場合は `recorded` の doc
@@ -16,11 +18,13 @@
 //! - 終了コード: 0 = 相手の切断、1 = Linux 以外（引数によらない）、2 = 不明な引数、状態ルート・socket のパスの未設定・相対・`..`、
 //!   3 = 接続失敗（長すぎるパスの `INVALID_ARGUMENT` を含む）、4 = 受信ループの異常終了
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use fandhe_container_net::dns_helper::detach::{ARG_DETACH, ARG_STAGE2};
+use fandhe_container_net::dns_helper::run_dns_helper_main;
 use fandhe_container_plugin::{PLUGIN_SOCKET_ENV, PluginError, PluginErrorCode};
 
 /// Linux 以外での起動の終了コード（ほかの plugin の「その他の起動失敗」と同じ値）。
@@ -190,7 +194,17 @@ fn run() -> Result<(), Failure> {
     Ok(())
 }
 
+/// DNS ヘルパーの起動の段としての再実行か（`first` は `argv[1]`）。Linux 以外は [`judge_start`] が断る。
+fn is_dns_helper(is_linux: bool, first: Option<&OsStr>) -> bool {
+    is_linux && first.is_some_and(|a| a == ARG_DETACH || a == ARG_STAGE2)
+}
+
 fn main() -> ExitCode {
+    // 権限はスレッドごとなので、スレッドを作る前に分ける（SEC-1）。
+    let args = || std::env::args_os().skip(1);
+    if is_dns_helper(cfg!(target_os = "linux"), args().next().as_deref()) {
+        return run_dns_helper_main(args());
+    }
     let started = Instant::now();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -270,6 +284,23 @@ mod tests {
                 )),
                 "{args:?} {socket:?}"
             );
+        }
+    }
+
+    /// NET-5・D14: 起動の 2 段の引数が先頭にあるときだけ、DNS ヘルパーとして動く。試験専用の `--listen` は受けない。
+    #[test]
+    fn net5_5837_only_the_two_helper_stages_run_as_the_dns_helper() {
+        let cases = [
+            (Some("--dns-helper-detach"), true),
+            (Some("--dns-helper-stage2"), true),
+            (Some("--listen"), false),
+            (Some(ROOT), false),
+            (None, false),
+        ];
+        for (first, expected) in cases {
+            let first = first.map(OsStr::new);
+            assert_eq!(is_dns_helper(true, first), expected, "{first:?}");
+            assert!(!is_dns_helper(false, first), "{first:?}");
         }
     }
 

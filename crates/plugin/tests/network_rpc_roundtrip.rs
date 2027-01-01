@@ -3,9 +3,10 @@
 
 use fandhe_container_plugin::{
     ControlMessage, Frame, MessageId, NetworkAttachBody, NetworkAttachedBody, NetworkBody,
-    NetworkMemberBody, NetworkNameBody, NetworkNetnsBody, NetworkRequest, NetworkResponse,
-    NetworkRpcCidr, NetworkRpcName, NetworkRpcNetnsPath, PROTOCOL_VERSION, PluginErrorCode,
-    RuntimeId, decode_message, encode_message,
+    NetworkMemberBody, NetworkNameBody, NetworkNetnsBody, NetworkPublishBody, NetworkRequest,
+    NetworkResponse, NetworkRpcCidr, NetworkRpcName, NetworkRpcNetnsPath, NetworkRpcPortProtocol,
+    NetworkRpcPublishes, PROTOCOL_VERSION, PluginErrorCode, RuntimeId, decode_message,
+    encode_message,
 };
 
 fn name() -> NetworkRpcName {
@@ -43,13 +44,24 @@ fn member() -> NetworkMemberBody {
     }
 }
 
+/// 192.0.2.10 の `host_port` を、コンテナの 80 番へ公開する。
+fn publish(protocol: NetworkRpcPortProtocol, host_port: u16) -> NetworkPublishBody {
+    NetworkPublishBody {
+        protocol,
+        host_addr: "192.0.2.10".parse().expect("addr"),
+        host_port: host_port.try_into().expect("port"),
+        container_port: 80.try_into().expect("port"),
+    }
+}
+
 /// 要求の全 variant と、エンベロープ込みのペイロード（id は 1）。
 fn requests() -> Vec<(NetworkRequest, &'static str)> {
-    let attach = |address| {
+    let attach = |address, publish| {
         NetworkRequest::Attach(NetworkAttachBody {
             network: name(),
             container: container(),
             address,
+            publish: NetworkRpcPublishes::new(publish).expect("publish"),
         })
     };
     vec![
@@ -58,12 +70,18 @@ fn requests() -> Vec<(NetworkRequest, &'static str)> {
             r#"{"request":{"id":1,"body":{"create_network":{"name":"app","subnet":"10.89.1.0/24"}}}}"#,
         ),
         (
-            attach(None),
-            r#"{"request":{"id":1,"body":{"attach":{"network":"app","container":"web-1","address":null}}}}"#,
+            attach(None, vec![]),
+            r#"{"request":{"id":1,"body":{"attach":{"network":"app","container":"web-1","address":null,"publish":[]}}}}"#,
         ),
         (
-            attach(Some(cidr("10.89.1.7", 24))),
-            r#"{"request":{"id":1,"body":{"attach":{"network":"app","container":"web-1","address":"10.89.1.7/24"}}}}"#,
+            attach(
+                Some(cidr("10.89.1.7", 24)),
+                vec![
+                    publish(NetworkRpcPortProtocol::Tcp, 8080),
+                    publish(NetworkRpcPortProtocol::Udp, 65535),
+                ],
+            ),
+            r#"{"request":{"id":1,"body":{"attach":{"network":"app","container":"web-1","address":"10.89.1.7/24","publish":[{"protocol":"tcp","host_addr":"192.0.2.10","host_port":8080,"container_port":80},{"protocol":"udp","host_addr":"192.0.2.10","host_port":65535,"container_port":80}]}}}}"#,
         ),
         (
             NetworkRequest::Detach(member()),
@@ -178,15 +196,16 @@ fn assert_response_rejected(body: &str) {
 fn sec1_4721_unknown_and_malformed_bodies_are_rejected() {
     for bad in [
         r#"{"create_network":{"name":"app","subnet":"10.89.1.0/24","x":0}}"#,
-        r#"{"attach":{"network":"app","container":"web-1","address":null,"x":0}}"#,
+        r#"{"attach":{"network":"app","container":"web-1","address":null,"publish":[],"x":0}}"#,
         r#"{"detach":{"network":"app","container":"web-1","x":0}}"#,
         r#"{"delete_network":{"name":"app","x":0}}"#,
         r#"{"create_network":["app","10.89.1.0/24"]}"#,
-        r#"{"attach":["app","web-1",null]}"#,
+        r#"{"attach":["app","web-1",null,[]]}"#,
         r#"{"detach":["app","web-1"]}"#,
         r#"{"delete_network":["app"]}"#,
         r#"["ping"]"#,
-        r#"{"attach":{"network":"app","container":"web-1"}}"#,
+        r#"{"attach":{"network":"app","container":"web-1","publish":[]}}"#,
+        r#"{"attach":{"network":"app","container":"web-1","address":null}}"#,
         r#"{"detach":{"network":"app"}}"#,
         r#"{"create_netns":{"network":"app","container":"web-1"}}"#,
         r#"{"publish_port":{"network":"app","container":"web-1"}}"#,
@@ -218,7 +237,7 @@ fn sec1_4721_unknown_and_malformed_bodies_are_rejected() {
 fn repair2_4721_limits_accept_boundary_and_reject_over_through_wire() {
     let attach = |network: &str, container: &str, address: &str| {
         format!(
-            r#"{{"attach":{{"network":"{network}","container":"{container}","address":"{address}"}}}}"#
+            r#"{{"attach":{{"network":"{network}","container":"{container}","address":"{address}","publish":[]}}}}"#
         )
     };
     let longest_cidr = "0000:0000:0000:0000:0000:ffff:255.255.255.255/128";
@@ -232,6 +251,7 @@ fn repair2_4721_limits_accept_boundary_and_reject_over_through_wire() {
                 network: NetworkRpcName::new("n".repeat(64)).expect("name"),
                 container: RuntimeId::new("c".repeat(255)).expect("id"),
                 address: Some(cidr("::ffff:255.255.255.255", 128)),
+                publish: NetworkRpcPublishes::default(),
             }),
         })
     );
@@ -246,6 +266,97 @@ fn repair2_4721_limits_accept_boundary_and_reject_over_through_wire() {
         assert_response_rejected(&format!(
             r#"{{"attached":{{"network":"n","container":"c","address":"10.89.1.2/24","gateway":"{gateway}","netns":{{"name":"c","path":"/n","dev":4,"ino":5}}}}}}"#
         ));
+    }
+}
+
+/// NET-3・SEC-1・REPAIR-2・#5838: attach の公開の列は 64 件ちょうどまでを受け、`null`・列でない形・不正な要素を拒否する。
+/// 欄の省略は `sec1_4721_*` が固定する。
+#[test]
+fn net3_5838_attach_publish_is_bounded_and_strict() {
+    let body = |publish: &str| {
+        format!(
+            r#"{{"attach":{{"network":"app","container":"web-1","address":null,"publish":{publish}}}}}"#
+        )
+    };
+    let port = |protocol: &str, addr: &str, host: &str, container: &str| {
+        format!(
+            r#"{{"protocol":{protocol},"host_addr":{addr},"host_port":{host},"container_port":{container}}}"#
+        )
+    };
+    let ports = |n: u16| {
+        let ports: Vec<_> = (1..=n)
+            .map(|p| port(r#""tcp""#, r#""192.0.2.10""#, &p.to_string(), "80"))
+            .collect();
+        body(&format!("[{}]", ports.join(",")))
+    };
+    let entries = |n: u16| -> Vec<_> {
+        (1..=n)
+            .map(|p| publish(NetworkRpcPortProtocol::Tcp, p))
+            .collect()
+    };
+    let wire = format!(r#"{{"request":{{"id":1,"body":{}}}}}"#, ports(64));
+    let request = decode_wire::<NetworkRequest>(&wire).expect("64 ports");
+    let ControlMessage::Request {
+        body: NetworkRequest::Attach(attach),
+        ..
+    } = request
+    else {
+        panic!("not an attach request");
+    };
+    assert_eq!(attach.publish.as_slice(), entries(64));
+    assert_request_rejected(&ports(65));
+    let error = NetworkRpcPublishes::new(entries(65)).expect_err("65 ports");
+    assert_eq!(
+        (error.code(), error.message()),
+        (PluginErrorCode::InvalidArgument, "too many published ports")
+    );
+
+    let (tcp, addr) = (r#""tcp""#, r#""192.0.2.10""#);
+    let good = port(tcp, addr, "8080", "80");
+    for publish in [
+        "null",
+        "{}",
+        r#""""#,
+        "[null]",
+        &good,
+        &format!("[[{good}]]"),
+    ] {
+        assert_request_rejected(&body(publish));
+    }
+    for entry in [
+        // 配列形・欄の省略・知らない欄・同じ欄の重複。
+        r#"["tcp","192.0.2.10",8080,80]"#,
+        r#"{"host_addr":"192.0.2.10","host_port":8080,"container_port":80}"#,
+        r#"{"protocol":"tcp","host_port":8080,"container_port":80}"#,
+        r#"{"protocol":"tcp","host_addr":"192.0.2.10","container_port":80}"#,
+        r#"{"protocol":"tcp","host_addr":"192.0.2.10","host_port":8080}"#,
+        r#"{"protocol":"tcp","host_addr":"192.0.2.10","host_port":8080,"container_port":80,"x":0}"#,
+        r#"{"protocol":"tcp","host_addr":"192.0.2.10","host_port":8080,"host_port":1,"container_port":80}"#,
+        // プロトコル。
+        &port("null", addr, "8080", "80"),
+        &port(r#""TCP""#, addr, "8080", "80"),
+        &port(r#""sctp""#, addr, "8080", "80"),
+        // アドレスは IPv4 の正規形だけ。
+        &port(tcp, "null", "8080", "80"),
+        &port(tcp, r#""""#, "8080", "80"),
+        &port(tcp, r#""::1""#, "8080", "80"),
+        &port(tcp, r#""192.0.2""#, "8080", "80"),
+        &port(tcp, r#""192.0.2.010""#, "8080", "80"),
+        &port(tcp, r#""192.0.2.10/24""#, "8080", "80"),
+        &port(tcp, r#""localhost""#, "8080", "80"),
+        &port(tcp, "[192,0,2,10]", "8080", "80"),
+        // ポートは 1〜65535 の整数だけ。
+        &port(tcp, addr, "0", "80"),
+        &port(tcp, addr, "65536", "80"),
+        &port(tcp, addr, "-1", "80"),
+        &port(tcp, addr, "80.0", "80"),
+        &port(tcp, addr, r#""8080""#, "80"),
+        &port(tcp, addr, "null", "80"),
+        &port(tcp, addr, "8080", "0"),
+        &port(tcp, addr, "8080", "65536"),
+    ] {
+        // 正しい要素の後ろにあっても断る。
+        assert_request_rejected(&body(&format!("[{good},{entry}]")));
     }
 }
 

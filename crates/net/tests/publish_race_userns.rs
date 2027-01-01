@@ -1,9 +1,9 @@
-//! 別の状態ルートとの同時の公開の結合試験（NET-3・NET-11・SEC-1・REPAIR-5・#3191）。
+//! 別の状態ルートとの同時の公開と、上限の件数の一括の公開の結合試験（NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163）。
 //!
 //! 公開の入口だけを使い、同じ受け口の片方だけが成功すること、照合の最中の更新ではやり直して成功すること、更新が続けば
 //! 期限で断って何も残さないことを確かめる。割り込みは、公開する側の nf_tables のソケットの記録先（`NetOpRecorder`）から、
-//! カーネルとのやり取りの番号を 1 つずつずらして起こす（時間に頼らない）。非特権 user namespace と `ip` が要るため
-//! `#[ignore]` で分ける。実行方法は `docs/verification/real-machine-tests.md`。Linux のみ。
+//! カーネルとのやり取りの番号を 1 つずつずらして起こす（時間に頼らない）。非特権 user namespace と `ip`・`nft` が
+//! 要るため `#[ignore]` で分ける。実行方法は `docs/verification/real-machine-tests.md`。Linux のみ。
 
 #![cfg(target_os = "linux")]
 
@@ -217,6 +217,33 @@ fn in_own_namespaces(test: &str, child: fn(&Path)) {
     assert!(out.status.success(), "child failed: {out:?}");
     assert!(stdout.contains(&format!("{test}: child ok")), "{stdout}");
     print!("{stdout}");
+}
+
+/// NET-3・NET-11・#6163: 1 回の上限の 64 件を接続の後に公開しても、応答で受信バッファがあふれず、ルールが 128 本入る。
+#[test]
+#[ignore = "needs an unprivileged user namespace, ip and nft; NET-3・NET-11・#6163. See AGENTS.md real-machine tests"]
+fn net3_6163_the_most_ports_are_published_at_once() {
+    in_own_namespaces("net3_6163_the_most_ports_are_published_at_once", |base| {
+        let mut a = Root::new(base, "race-a", 1);
+        let most: Vec<_> = (8001..=8064)
+            .map(|port| PortPublish::new(PortProtocol::Udp, HOST, port, 80).unwrap())
+            .collect();
+        let published = publish_container_ports(
+            &a.route,
+            &a.nft,
+            &a.net,
+            &a.container,
+            &most,
+            &mut a.ports,
+            TIMEOUT,
+        )
+        .unwrap();
+        let rules = Command::new("nft").args(["list", "ruleset"]).output();
+        let rules = String::from_utf8(rules.unwrap().stdout).unwrap();
+        assert_eq!(rules.matches("dnat to").count(), 128, "{rules}");
+        a.unpublish(published);
+        assert_eq!(a.listeners(), 0);
+    });
 }
 
 /// NET-3・SEC-1・#3191: 公開のどの操作の直後に別の状態ルートが同じ受け口を公開しても、片方だけが成功する。

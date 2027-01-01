@@ -26,7 +26,7 @@
 //! # 未実装範囲（REPAIR-3）
 //! ルール本体（NEWRULE）は `nftables_rules` が担当する（TASK-138.1・TASK-138.2）。NEWRULE の `NLM_F_ECHO` 応答からの
 //! ルールハンドル取得と、echo の family・テーブル名・チェイン名の照合は `ack` が担う（NET-3・SEC-1。GETRULE dump は
-//! 未実装。#2905）。`SO_SNDBUF` / `SO_RCVBUF` の調整・extended ACK も未実装（`socket` の doc）。
+//! 未実装。#2905）。`SO_SNDBUF` の調整・extended ACK も未実装（`socket` の doc）。
 //! 実機前提テストは `tests/nftables_batch_privileged.rs`（TASK-137.4。AGENTS.md「実機前提テスト」）。
 //! 定数値は Linux UAPI（`nfnetlink.h`・`netfilter.h`）に基づく。
 

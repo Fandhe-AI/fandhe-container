@@ -20,12 +20,15 @@ use fandhe_container_core::traits::{
     TraitError,
 };
 use fandhe_container_net::netlink_route::IpPrefix;
-use fandhe_container_net::network::{EndpointId, NetworkName as NetName, PortPublish};
+use fandhe_container_net::network::{
+    EndpointId, NetworkName as NetName, PortProtocol, PortPublish,
+};
 use fandhe_container_plugin::frame_loop::{LoopExit, serve_typed_until};
 use fandhe_container_plugin::{
     JsonLinesPeerAuthObserver, NetworkAttachedBody, NetworkBody, NetworkMemberBody,
-    NetworkNameBody, NetworkNetnsBody, NetworkRequest, NetworkResponse, NetworkRpcNetnsPath,
-    PluginError, PluginErrorCode, RuntimeId, UdsStream,
+    NetworkNameBody, NetworkNetnsBody, NetworkPublishBody, NetworkRequest, NetworkResponse,
+    NetworkRpcNetnsPath, NetworkRpcPortProtocol, PluginError, PluginErrorCode, RuntimeId,
+    UdsStream,
 };
 use fandhe_container_plugin_net::netsetup::{
     AttachFailure, AttachOutcome, CreateFailure, DeleteFailure, DetachFailure, NetsetupBackend,
@@ -33,7 +36,8 @@ use fandhe_container_plugin_net::netsetup::{
 };
 use fandhe_container_plugin_net::rpc::{NetworkRpcHandler, RpcNetwork};
 use support::{
-    Host, assert_disconnected, attach, attach_container, call, cidr, create, delete, detach, name,
+    Host, assert_disconnected, attach, attach_container, attach_publishing, call, cidr, create,
+    delete, detach, name, publish_tcp,
 };
 
 type Calls = Arc<Mutex<Vec<String>>>;
@@ -114,7 +118,7 @@ impl NetsetupBackend for Fake {
 }
 
 /// 記録つきの実装の代わり。接続は `NetsetupNetwork` の `create_netns` と `attach` を続けて呼んで作る。
-struct FakeNetwork(NetsetupNetwork<Fake>);
+struct FakeNetwork(NetsetupNetwork<Fake>, Fake);
 
 impl NetworkPlugin for FakeNetwork {
     fn create_network(&self, req: &CreateNetworkRequest) -> Result<NetworkStatus, TraitError> {
@@ -151,7 +155,9 @@ impl RpcNetwork for FakeNetwork {
         req: &AttachRequest,
         publishes: &[PortPublish],
     ) -> Result<AttachResponse, TraitError> {
-        assert_eq!(publishes, [], "the request has no field for ports yet");
+        if !publishes.is_empty() {
+            self.1.push(format!("publish {publishes:?}"));
+        }
         if let Some(a) = req.address() {
             let message = format!("address {}/{}", a.addr(), a.prefix_len());
             return Err(TraitError::new(ErrorCode::Unimplemented, message));
@@ -188,12 +194,13 @@ impl Server {
         let socket = host.socket();
         let calls = Calls::default();
         let backend = Fake(calls.clone());
+        let log = Fake(calls.clone());
         let recorder = Arc::new(OpRecorder::new());
         let shared = recorder.clone();
         let (tx, exit) = mpsc::channel();
         std::thread::spawn(move || {
             let mut handler =
-                NetworkRpcHandler::new(FakeNetwork(NetsetupNetwork::new(backend)), shared);
+                NetworkRpcHandler::new(FakeNetwork(NetsetupNetwork::new(backend), log), shared);
             let result = UdsStream::connect(
                 &socket,
                 Duration::from_secs(5),
@@ -402,6 +409,63 @@ fn net1_4724_attach_passes_the_address_and_rejects_a_missing_netns() {
     ];
     assert_eq!(server.counts(), expected.map(|(n, s, f)| (n.into(), s, f)));
     assert_eq!(server.latencies().len(), expected.len());
+    server.close();
+}
+
+/// NET-3・SEC-1・#5838: 公開は順序も値も変えずに実装へ渡り、空の列は公開なしとして渡る。公開できないアドレスは
+/// `INVALID_ARGUMENT` で実装を呼ばずに断り、接続は続く。
+#[test]
+fn net3_5838_attach_passes_the_published_ports() {
+    let mut server = Server::start();
+    let s = server.stream();
+    call(s, 1, create("web", "10.89.1.0", 24)).expect("create");
+    let udp = NetworkPublishBody {
+        protocol: NetworkRpcPortProtocol::Udp,
+        host_addr: "198.51.100.7".parse().expect("addr"),
+        host_port: 65535.try_into().expect("port"),
+        container_port: 53.try_into().expect("port"),
+    };
+    let tcp = publish_tcp("192.0.2.10", 8080);
+    call(s, 2, attach_publishing("web", "c1", vec![udp, tcp])).expect("published");
+    call(s, 3, attach_container("web", "c2")).expect("unpublished");
+    let most: Vec<_> = (1..=64).map(|p| publish_tcp("192.0.2.10", p)).collect();
+    call(s, 4, attach_publishing("web", "c3", most)).expect("64 ports");
+    for (id, addr) in (5..).zip(["0.0.0.0", "127.0.0.1", "224.0.0.1", "255.255.255.255"]) {
+        assert_eq!(
+            call(
+                s,
+                id,
+                attach_publishing("web", "c4", vec![tcp, publish_tcp(addr, 80)])
+            ),
+            Err((
+                PluginErrorCode::InvalidArgument,
+                "publish address is not allowed".into()
+            )),
+            "{addr}"
+        );
+    }
+    assert_eq!(call(s, 9, NetworkRequest::Ping), Ok(NetworkResponse::Pong));
+    let port = |protocol, addr: &str, host, container| {
+        PortPublish::new(protocol, addr.parse().expect("addr"), host, container).expect("port")
+    };
+    let first = [
+        port(PortProtocol::Udp, "198.51.100.7", 65535, 53),
+        port(PortProtocol::Tcp, "192.0.2.10", 8080, 80),
+    ];
+    let most: Vec<_> = (1..=64)
+        .map(|p| port(PortProtocol::Tcp, "192.0.2.10", p, 80))
+        .collect();
+    assert_eq!(
+        server.calls(),
+        [
+            "create web 10.89.1.1/24".to_owned(),
+            format!("publish {first:?}"),
+            "attach web c1".to_owned(),
+            "attach web c2".to_owned(),
+            format!("publish {most:?}"),
+            "attach web c3".to_owned(),
+        ]
+    );
     server.close();
 }
 

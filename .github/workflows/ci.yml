@@ -2363,8 +2363,8 @@ jobs:
             --src crates/net/tests/network_detach_renamed_veth.rs --log "${log}" \
             --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 2 --summary
 
-      # 別の状態ルートとの同時の公開の実機前提テスト 4 件
-      # （`crates/net/tests/publish_race_userns.rs`。NET-3・NET-11・SEC-1・REPAIR-5・#3191）。
+      # 別の状態ルートとの同時の公開と、上限の 64 件の一括の公開の実機前提テスト 5 件
+      # （`crates/net/tests/publish_race_userns.rs`。NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163）。
       # 試験が自分を `unshare -rnm` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。
       # sudo・新しい check-run・permissions は増やさない。
       - name: net の同時の公開の試験の実行（実機前提テスト・--ignored。NET-3・SEC-1・#3191）
@@ -2385,7 +2385,7 @@ jobs:
           scripts/run-with-deadline.sh --name net_publish_race --deadline 150 --log "${log}" -- "${bins}" --ignored
           scripts/check-success-lines.sh --name net_publish_race \
             --src crates/net/tests/publish_race_userns.rs --log "${log}" \
-            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 4 --summary
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 5 --summary
 
       # bridge の所有トークンの実機前提テスト（`crates/net/tests/bridge_owner_token_privileged.rs`。NET-1・NET-4・#1925・#6082）。
       # 試験は euid 0 と `unshare --net` を要するので `unshare -r` で包み、上で緩和した sysctl を使い回す。
@@ -2478,6 +2478,28 @@ jobs:
             net1_6107_failed_attach_in_a_moved_directory_is_not_reported_as_cleaned \
             net1_5838_held_attach_is_reclaimed_over_rpc \
             sec1_3074_operations_need_exactly_the_listed_capabilities; do
+            log="${RUNNER_TEMP}/${t}.log"
+            scripts/run-with-deadline.sh --name "${t:0:48}" --deadline 120 --log "${log}" -- \
+              unshare -r -m -n -- "${bins}" --ignored --exact "${t}"
+            grep -qxF "test ${t} ... ok" "${log}"
+            grep -qF 'test result: ok. 1 passed; 0 failed;' "${log}"
+          done
+
+      # RPC の要求からの公開つきの接続と、別の状態ルートとの同時の公開と、途中で失敗した接続の回収の実機前提テスト
+      # （同じファイルの `#[ignore]` 試験。NET-1・NET-3・SEC-1・REPAIR-4・#5838・#3191）。
+      # 前提・包み方・照合は上のステップと同じで、上でビルドしたバイナリを使う。
+      # 期限の層: 試験ごとの補助 120 秒 × 3 件 = 360 秒 < ステップ 8 分。試験を足したら見直す（REPAIR-5）。
+      - name: plugin-net の公開つきの接続の実行（実機前提テスト・--ignored。NET-1・NET-3・#5838）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/plugin-net-bin-linux-build.json"
+          sel='select(.profile.test == true and .target.kind == ["test"] and .target.name == "bin_linux") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          for t in net3_5838_attach_publishes_ports_over_rpc \
+            net3_3191_concurrent_attach_over_rpc_has_one_winner \
+            net1_5838_failed_publishing_attach_is_reclaimed_over_rpc; do
             log="${RUNNER_TEMP}/${t}.log"
             scripts/run-with-deadline.sh --name "${t:0:48}" --deadline 120 --log "${log}" -- \
               unshare -r -m -n -- "${bins}" --ignored --exact "${t}"

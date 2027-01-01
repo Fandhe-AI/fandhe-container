@@ -312,13 +312,25 @@ pub enum StopOutcome {
     Killed,
 }
 
+/// 記録のヘルパーの今の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecordedHelperState {
+    /// 記録が無い。
+    NoRecord,
+    /// 記録はあるが、プロセスは終了済みか、pid が別のプロセスに再利用されている。
+    NotRunning,
+    /// 記録のプロセスが動いている。
+    Running,
+}
+
 #[cfg(target_os = "linux")]
 mod os;
 #[cfg(target_os = "linux")]
 pub use os::{
-    DetachedDnsHelper, IntentRecovery, recorded_dns_helper_is_running,
-    recover_dns_helper_in_scopes, recover_dns_helper_intent, spawn_detached_dns_helper,
-    spawn_detached_dns_helper_in_scope, stop_recorded_dns_helper,
+    DetachedDnsHelper, IntentRecovery, recorded_dns_helper_state, recover_dns_helper_in_scopes,
+    recover_dns_helper_intent, spawn_detached_dns_helper, spawn_detached_dns_helper_in_scope,
+    stop_recorded_dns_helper,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use os::{run_stage1, run_stage2_handshake};

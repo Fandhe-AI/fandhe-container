@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use super::{
     ACK, ARG_DETACH, ARG_NETWORK, ARG_NONCE, ARG_STAGE2, ARG_STATE_ROOT, DNS_HELPER_ACK_TIMEOUT,
     DNS_HELPER_STAGE1_EXIT_TIMEOUT, DnsHelperStopRequest, HelperProcessOps, IDENT_LINE_MAX,
-    IDENT_PREFIX, MAX_RECOVERY_CANDIDATES, RequestOutcome, SPAWN_PREFIX, StopOutcome, StopStage,
-    kill_reap_timeout, recover_timeout, run_stop_sequence, stop_grace,
+    IDENT_PREFIX, MAX_RECOVERY_CANDIDATES, RecordedHelperState, RequestOutcome, SPAWN_PREFIX,
+    StopOutcome, StopStage, kill_reap_timeout, recover_timeout, run_stop_sequence, stop_grace,
 };
 use crate::dns_helper::identity::{
     self, BootId, ProcessIdentity, Verify, read_boot_id, read_identity, read_limited,
@@ -216,16 +216,22 @@ fn stop_inner(
     })
 }
 
-/// 記録のヘルパーが今も動いているか。記録が無い・終了済み・別のプロセスなら `false`（何も送らず、記録も変えない）。
-pub fn recorded_dns_helper_is_running(guard: &NetworkLockGuard<'_>) -> Result<bool, NetError> {
+/// 記録のヘルパーの今の状態を調べる（何も送らず、記録も変えない）。
+pub fn recorded_dns_helper_state(
+    guard: &NetworkLockGuard<'_>,
+) -> Result<RecordedHelperState, NetError> {
     let Some(record) = guard.read_dns_helper()? else {
-        return Ok(false);
+        return Ok(RecordedHelperState::NoRecord);
     };
-    match open_pidfd(record.identity().pid) {
-        Ok(fd) => Ok(verify_pidfd_target(fd.as_fd(), record.identity())? == Verify::Same),
-        Err(e) if e.code() == NetErrorCode::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
+    let verify = match open_pidfd(record.identity().pid) {
+        Ok(fd) => verify_pidfd_target(fd.as_fd(), record.identity())?,
+        Err(e) if e.code() == NetErrorCode::NotFound => Verify::Gone,
+        Err(e) => return Err(e),
+    };
+    Ok(match verify {
+        Verify::Same => RecordedHelperState::Running,
+        Verify::Gone | Verify::Different => RecordedHelperState::NotRunning,
+    })
 }
 
 /// 識別行 `IDENT <pid> <start> <boot> <nonce>` を解析する（nonce の一致を要する）。

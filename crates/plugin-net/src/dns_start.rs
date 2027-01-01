@@ -14,7 +14,7 @@ use fandhe_container_core::systemd_run::{
 use fandhe_container_core::traits::TraitError;
 use fandhe_container_net::dns_helper::DnsListenAddr;
 use fandhe_container_net::dns_helper::detach::{
-    DNS_HELPER_KILL_REAP_TIMEOUT, NoStopRequest, recorded_dns_helper_is_running,
+    DNS_HELPER_KILL_REAP_TIMEOUT, NoStopRequest, RecordedHelperState, recorded_dns_helper_state,
     recover_dns_helper_in_scopes, spawn_detached_dns_helper_in_scope, stop_recorded_dns_helper,
 };
 use fandhe_container_net::error::{NetError, NetErrorCode};
@@ -42,7 +42,7 @@ const _: () = {
 
 /// ヘルパーを起動する口。引数は順に、排他ロック・待ち受け・起動の全体の期限・計測先。
 ///
-/// 製品は [`start_in_scope`] だけを使う。uid 0 の user namespace で流す試験だけが差し替える。
+/// 製品は `start_in_scope` だけを使う。uid 0 の user namespace で流す試験だけが差し替える。
 pub type HelperStart =
     fn(&NetworkLockGuard<'_>, DnsListenAddr, Duration, &dyn NetOpRecorder) -> Result<(), NetError>;
 
@@ -70,11 +70,12 @@ pub(crate) fn ensure_helper(
     if guard.read_dns_helper_intent()?.is_some() {
         recover_dns_helper_in_scopes(guard, remaining()?.min(RECOVER_TIMEOUT), recorder)?;
     }
-    if guard.read_dns_helper()?.is_some() {
-        if recorded_dns_helper_is_running(guard)? {
-            return Ok(());
+    match recorded_dns_helper_state(guard)? {
+        RecordedHelperState::Running => return Ok(()),
+        RecordedHelperState::NoRecord => {}
+        _ => {
+            stop_recorded_dns_helper(guard, &NoStopRequest, recorder)?;
         }
-        stop_recorded_dns_helper(guard, &NoStopRequest, recorder)?;
     }
     start(guard, listen, remaining()?, recorder)
 }

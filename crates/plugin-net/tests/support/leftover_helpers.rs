@@ -1,6 +1,11 @@
 //! 試験が残した DNS ヘルパーの後始末（NET-5・REPAIR-5・#5837）。supervisor の実機前提試験も `#[path]` で取り込む。
+//! 取り込む試験は、期限つきで子を待つ `core/tests/support/reap.rs` もクレート直下の `mod reap` に取り込む。
 
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use crate::reap::run_within;
 
 /// 状態ルートが `dir` の下にある、自分の netns の DNS ヘルパーを SIGKILL する（best-effort）。
 ///
@@ -22,9 +27,10 @@ pub fn kill_leftover_helpers(dir: &Path) {
             && root.is_some_and(|r| Path::new(r.as_ref()).starts_with(dir))
             && netns(pid).is_some_and(|ns| Some(ns) == netns("self"))
         {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", pid])
-                .status();
+            let mut kill = Command::new("kill");
+            if let Err(e) = run_within(kill.args(["-KILL", pid]), Duration::from_secs(10)) {
+                eprintln!("dns helper {pid}: {e}");
+            }
         }
     }
 }

@@ -13,8 +13,8 @@ use fandhe_container_net::dns_helper::control::{
     ControlStopRequest, DNS_RELOAD_ACK_TIMEOUT, reload_dns_helper,
 };
 use fandhe_container_net::dns_helper::detach::{
-    DNS_HELPER_KILL_REAP_TIMEOUT, DNS_HELPER_STOP_GRACE, NoStopRequest,
-    recorded_dns_helper_is_running, recover_dns_helper_in_scopes, stop_recorded_dns_helper,
+    DNS_HELPER_KILL_REAP_TIMEOUT, DNS_HELPER_STOP_GRACE, NoStopRequest, RecordedHelperState,
+    recorded_dns_helper_state, recover_dns_helper_in_scopes, stop_recorded_dns_helper,
 };
 use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::instrument::NetOpRecorder;
@@ -143,8 +143,8 @@ pub(crate) fn settle_helper(
     };
     match reloaded {
         Ok(_) => Ok(()),
-        Err(e) => match recorded_dns_helper_is_running(guard) {
-            Ok(false) => Ok(()),
+        Err(e) => match recorded_dns_helper_state(guard) {
+            Ok(RecordedHelperState::NoRecord | RecordedHelperState::NotRunning) => Ok(()),
             _ => Err(e),
         },
     }

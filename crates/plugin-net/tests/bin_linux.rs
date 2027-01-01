@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 19 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 20 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -13,7 +13,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::OpRecorder;
@@ -1306,6 +1306,65 @@ fn net3_5838_attach_publishes_ports_over_rpc() {
     call(&mut s, 3, detach("web")).expect("detach");
     assert_eq!((dnat_rules(), links(VETH_PREFIX).len()), (0, 1));
     close(s, running);
+}
+
+/// NET-3・SEC-1・#3191・#5838（実機前提）: 状態ルートの違う 2 つの plugin が同じ受け口の公開つきの接続を同時に受けると、
+/// 毎回ちょうど片方が成功する。断られた側は `AlreadyExists` を返し、veth・ルール・状態ルートのファイルを残さない。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-3, #3191, #5838"]
+fn net3_3191_concurrent_attach_over_rpc_has_one_winner() {
+    enter_private_mounts();
+    run("ip", &["link", "set", "lo", "up"]);
+    run("ip", &["address", "add", "192.0.2.10/32", "dev", "lo"]);
+    let host = Host::bind();
+    let mut sides = [("web", "c1", "10.89.1.0"), ("db", "c2", "10.89.2.0")].map(
+        |(network, container, subnet)| {
+            let root = host.state_root().with_file_name(network);
+            let bridge = NetworkDefinition::bridge(network, prefix(subnet, 24)).expect(network);
+            define(&root, &bridge);
+            let running = spawn(&host.socket(), &root);
+            let mut s = host.accept();
+            call(&mut s, 1, create(network, subnet, 24)).expect("create");
+            let before = files(&root);
+            (s, running, root, before, network, container)
+        },
+    );
+    let mut wins = [0; 2];
+    for round in 1..=50 {
+        let start = Barrier::new(2);
+        let got = std::thread::scope(|scope| {
+            let attaches = sides.each_mut().map(|(s, .., network, container)| {
+                let start = &start;
+                let publish = vec![publish_tcp("192.0.2.10", 8080)];
+                let request = attach_publishing(network, container, publish);
+                scope.spawn(move || {
+                    start.wait();
+                    call(s, 2 * round, request)
+                })
+            });
+            attaches.map(|attach| attach.join().expect("attach"))
+        });
+        let winner = usize::from(got[0].is_err());
+        assert!(got[winner].is_ok(), "{got:?}");
+        let (code, message) = got[1 - winner].as_ref().expect_err("one winner");
+        assert_eq!(*code, PluginErrorCode::AlreadyExists, "{message}");
+        assert_eq!((links(VETH_PREFIX).len(), dnat_rules()), (1, 2));
+        let (_, _, root, before, ..) = &sides[1 - winner];
+        assert_eq!(files(root), *before, "the refused side");
+
+        let (s, .., network, container) = &mut sides[winner];
+        let body = NetworkMemberBody {
+            network: name(network),
+            container: RuntimeId::new(*container).expect("id"),
+        };
+        call(s, 2 * round + 1, NetworkRequest::Detach(body)).expect("detach");
+        assert_eq!((links(VETH_PREFIX).len(), dnat_rules()), (0, 0));
+        wins[winner] += 1;
+    }
+    println!("net3_3191: wins={wins:?}");
+    for (s, running, ..) in sides {
+        close(s, running);
+    }
 }
 
 /// NET-1・NET-3・REPAIR-4・#5838（実機前提）: 確定記録を書けずに失敗した公開つきの接続は、DNAT・veth・pin・意図記録を残し、

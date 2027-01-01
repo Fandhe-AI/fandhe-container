@@ -472,6 +472,7 @@ impl NftBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::netlink::{NLA_F_NESTED, NLA_F_NET_BYTEORDER};
 
     const NEWTABLE: u16 = nfnl_msg_type(NFNL_SUBSYS_NFTABLES, 0);
 
@@ -541,7 +542,7 @@ mod tests {
     }
 
     /// NET-3・NET-11・REPAIR-2: 版番号は 32 ビットの `NFTA_GEN_ID` から読む。0・欠落・重複・長さ不正・
-    /// version / family の不一致・短い応答は `DataLoss`。
+    /// version / family の不一致・短い応答・フラグ付き（#6161）は `DataLoss`。
     #[test]
     fn net3_generation_decode() {
         // `head` は nfgenmsg（res_id は下位 16 ビットの 2）、`attrs` は（型, 値）。
@@ -566,6 +567,18 @@ mod tests {
             NftGeneration::decode(&[0, 0]).map(NftGeneration::get),
         ] {
             assert_eq!(bad.unwrap_err().code(), NetErrorCode::DataLoss);
+        }
+        // `put_attr` はフラグ付きの型を断るため、属性を生のバイト列で組む。
+        let flagged = |flag: u16| {
+            let mut raw = head.to_vec();
+            raw.extend_from_slice(&8u16.to_ne_bytes());
+            raw.extend_from_slice(&(NFTA_GEN_ID | flag).to_ne_bytes());
+            raw.extend_from_slice(ok.1);
+            NftGeneration::decode(&raw).map(NftGeneration::get)
+        };
+        assert_eq!(flagged(0), Ok(65_538));
+        for flag in [NLA_F_NESTED, NLA_F_NET_BYTEORDER] {
+            assert_eq!(flagged(flag).unwrap_err().code(), NetErrorCode::DataLoss);
         }
     }
 

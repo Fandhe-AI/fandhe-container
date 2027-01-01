@@ -7,6 +7,8 @@
 //! - 未実装（REPAIR-3）: supervisor の start からの呼び出し（#3074）
 
 #[cfg(target_os = "linux")]
+mod dns_start;
+#[cfg(target_os = "linux")]
 mod dns_stop;
 mod flock_release;
 

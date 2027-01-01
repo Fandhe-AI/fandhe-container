@@ -1,15 +1,18 @@
 //! 本物の plugin-net と本番の特権ランチャーで、start → 接続と公開 → 終了 → 切り離し → 削除を通す実機前提試験
 //! （NET-1・NET-3・CORE-1・SEC-1・REPAIR-4・REPAIR-12・#3074）。
 //!
-//! - 前提: root・使い捨ての network / mount namespace・cgroup v2 の `cpu`・`memory`・`pids` の委譲と、外部コマンドの
-//!   `setcap`・`setpriv`・`nft`・`mount`（公開の試験は `ip`・`unshare`・`nsenter` も）。
-//!   plugin-net の bin は [`PLUGIN_ENV`] で渡す。欠ければ失敗する
+//! - 前提: root・使い捨ての network / mount namespace と、外部コマンドの `setcap`・`setpriv`・`nft`・`mount`・`systemd-run`
+//!   （公開の試験は `ip`・`unshare`・`nsenter` も）。plugin-net の bin は [`PLUGIN_ENV`]、user manager（`cpu`・`memory`・
+//!   `pids` の委譲つき）が動いていて subuid の割り当ての無い利用者の uid は [`USER_ENV`] で渡す。subuid のほかは、欠ければ
+//!   失敗する
 //! - ホストに残さないもの: 導入先・状態ルートは、自分の mount namespace の `/usr/libexec` に載せた tmpfs に作る
 //! - 実行方法: `docs/verification/real-machine-tests.md`「本物の plugin-net の start から削除まで」
 #![cfg(target_os = "linux")]
 
 #[path = "../../plugin/tests/support/json_lines_contract.rs"]
 mod json_lines;
+#[path = "../../plugin-net/tests/support/leftover_helpers.rs"]
+mod leftover_helpers;
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 #[path = "support/rootfs.rs"]
@@ -44,8 +47,8 @@ const PLUGIN_ENV: &str = "FANDHE_CONTAINER_TEST_PLUGIN_NET";
 const ROLE_ENV: &str = "FANDHE_CONTAINER_TEST_NET_REAL_ROLE";
 const PLUGIN: &str = "fandhe-container-plugin-net";
 const INSTALL: &str = "/usr/libexec/fandhe-container";
-/// supervisor を動かす非特権の利用者。
-const USER: u32 = 65534;
+/// supervisor を動かす非特権の利用者の uid を渡す環境変数。DNS ヘルパーの scope を作るので、user manager が動いていること。
+const USER_ENV: &str = "FANDHE_CONTAINER_TEST_NET_USER";
 /// ランチャーに付ける capability（`scripts/install-privileged-launcher.sh` と同じ 9 件）。
 const LAUNCHER_CAPS: &str = "cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_net_bind_service,cap_setgid+ep";
 const WITHIN: Duration = Duration::from_secs(60);
@@ -184,6 +187,7 @@ struct Host {
     work: PathBuf,
     state: PathBuf,
     cgroup: PathBuf,
+    user: u32,
 }
 
 impl Host {
@@ -209,13 +213,25 @@ impl Host {
             plugin.as_ref().is_some_and(|p| p.is_file()),
             "set FANDHE_CONTAINER_TEST_PLUGIN_NET to the plugin-net binary",
         );
-        let controllers = std::fs::read_to_string("/sys/fs/cgroup/cgroup.subtree_control");
+        let user = std::env::var(USER_ENV)
+            .ok()
+            .and_then(|uid| uid.parse().ok());
+        let user = user.filter(|uid| *uid != 0).unwrap_or(0);
+        precondition(
+            user != 0 && Path::new(&format!("/run/user/{user}/systemd/private")).exists(),
+            "set FANDHE_CONTAINER_TEST_NET_USER to a uid with a running systemd user manager",
+        );
+        // 本番の start と同じく user manager の下に置く。外からは、残った DNS ヘルパーを回収できない。
+        let manager = PathBuf::from(format!(
+            "/sys/fs/cgroup/user.slice/user-{user}.slice/user@{user}.service"
+        ));
+        let controllers = std::fs::read_to_string(manager.join("cgroup.subtree_control"));
         let controllers = controllers.expect("cgroup v2");
         precondition(
             ["cpu", "memory", "pids"]
                 .iter()
                 .all(|c| controllers.split_whitespace().any(|have| have == *c)),
-            "cpu, memory and pids must be enabled in the root cgroup.subtree_control",
+            "cpu, memory and pids must be enabled in the user manager's cgroup.subtree_control",
         );
         run("mount", &["--make-rprivate", "/"]);
         run(
@@ -261,18 +277,16 @@ impl Host {
             .expect("chmod");
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         for dir in [&work, &state] {
-            chown(dir, Some(USER), Some(USER)).expect("chown");
+            chown(dir, Some(user), Some(user)).expect("chown");
         }
-        let cgroup = PathBuf::from(format!(
-            "/sys/fs/cgroup/fandhe-net-real-{}",
-            std::process::id()
-        ));
+        let cgroup = manager.join(format!("fandhe-net-real-{}", std::process::id()));
         std::fs::create_dir(&cgroup).expect("cgroup");
         // ここから先で失敗しても `Drop` が cgroup を消す。
         let host = Self {
             work,
             state,
             cgroup,
+            user,
         };
         std::fs::write(
             host.cgroup.join("cgroup.subtree_control"),
@@ -287,13 +301,13 @@ impl Host {
         host
     }
 
-    /// `argv` を、利用者 [`USER`] として、委譲した自分の cgroup `name` の中で起動するコマンド。
+    /// `argv` を、利用者 `user` として、委譲した自分の cgroup `name` の中で起動するコマンド。
     fn as_user(&self, name: &str) -> Command {
         let dir = self.cgroup.join(name);
         if if_present(&dir, std::fs::metadata(&dir)).is_none() {
             std::fs::create_dir(&dir).expect("cgroup");
             for f in ["", "cgroup.procs", "cgroup.subtree_control"] {
-                chown(dir.join(f), Some(USER), Some(USER)).expect("chown cgroup");
+                chown(dir.join(f), Some(self.user), Some(self.user)).expect("chown cgroup");
             }
         }
         let mut cmd = Command::new("sh");
@@ -302,7 +316,7 @@ impl Host {
             r#"echo $$ > "$0/cgroup.procs" && u=$1 && shift && exec setpriv --reuid "$u" --regid "$u" --clear-groups -- "$@""#,
         ])
         .arg(&dir)
-        .arg(USER.to_string())
+        .arg(self.user.to_string())
         .stdin(Stdio::null());
         cmd
     }
@@ -331,14 +345,8 @@ impl Host {
 "linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"uts"}},{{"type":"ipc"}},{{"type":"user"}},{{"type":"network"}}]}}}}"#
         );
         std::fs::write(bundle.join("config.json"), config).expect("config.json");
-        run(
-            "chown",
-            &[
-                "-R",
-                &format!("{USER}:{USER}"),
-                bundle.to_str().expect("utf8"),
-            ],
-        );
+        let owner = format!("{0}:{0}", self.user);
+        run("chown", &["-R", &owner, bundle.to_str().expect("utf8")]);
         let paths = format!("{} {}", self.state.display(), bundle.display());
         let role = [&["create", &paths, id], publish].concat().join(" ");
         self.role("setup", &role);
@@ -426,7 +434,7 @@ impl Host {
             std::fs::remove_file(&cursor).expect("cursor");
         }
         std::fs::create_dir(&cursor).expect("cursor");
-        chown(&cursor, Some(USER), Some(USER)).expect("chown cursor");
+        chown(&cursor, Some(self.user), Some(self.user)).expect("chown cursor");
     }
 
     /// 終了の記録（状態と終了コード）。
@@ -445,7 +453,7 @@ impl Host {
         (ino, std::fs::read(&path).expect("realized"))
     }
 
-    /// カーネル資源・pin・記録・印。消えるべきものが残っていれば名前で分かる。
+    /// カーネル資源・pin・記録・印・動いている DNS ヘルパー。消えるべきものが残っていれば名前で分かる。
     ///
     /// 調べられなかったものを「残っていない」と読まない（無いときだけ飛ばし、ほかの失敗は試験を落とす）。
     fn inventory(&self) -> Vec<String> {
@@ -500,12 +508,20 @@ impl Host {
                 found.push(format!("{kind} {}", name.to_str().expect("utf8")));
             }
         }
-        for name in ["realized", "realized.intent"] {
+        for name in [
+            "realized",
+            "realized.intent",
+            "dns-helper",
+            "dns-helper.intent",
+            "dns.ctl",
+        ] {
             let path = network.join(name);
             if if_present(&path, std::fs::symlink_metadata(&path)).is_some() {
                 found.push(name.to_owned());
             }
         }
+        let helpers = leftover_helpers::leftover_helpers(Path::new(INSTALL));
+        found.extend(helpers.iter().map(|_| "dns process".to_owned()));
         found.sort();
         found
     }
@@ -532,6 +548,8 @@ impl Host {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        // 別の scope に居るので、上の cgroup.kill は届かない。
+        leftover_helpers::kill_leftover_helpers(Path::new(INSTALL));
         remove_cgroups(&self.cgroup, &mut failed);
         if failed.is_empty() {
             Ok(())
@@ -622,10 +640,11 @@ impl Running {
             .unwrap_or_else(|e| panic!("{} at {to}: {e}", self.id));
     }
 
-    /// 起動した supervisor と、監査の書き手（exec しない fork なので supervisor と同じ）と、コンテナの init の権限（SEC-1・#5837）。
+    /// supervisor と、その子（監査の書き手・コンテナの init・DNS ヘルパー）の権限（SEC-1・#5837）。
     ///
-    /// supervisor の子へ継がれる inheritable と ambient には、plugin-net にだけ渡す `CAP_NET_BIND_SERVICE`（0x400）が
-    /// 入らない。コンテナは OCI の既定の集合のまま変わらない。
+    /// supervisor の inheritable と ambient には、plugin-net にだけ渡す `CAP_NET_BIND_SERVICE`（0x400）が入らない。
+    /// 監査の書き手は exec しない fork なので supervisor と同じ。ヘルパーは child subreaper の supervisor へ
+    /// 付け替わった孤児で、bind の後に権限を全部捨てている。
     fn assert_capabilities(&self) {
         let caps = |pid: &str| {
             let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
@@ -637,6 +656,7 @@ impl Running {
         };
         let own = ["28201122", "28201522", "28201522", "28201522", "28201122"];
         let container = ["", "a80425fb", "a80425fb", "a80425fb", ""];
+        let helper = ["", "", "", "201400", ""];
         let supervisor = self.child.id().to_string();
         assert_eq!(caps(&supervisor), own);
         let children = format!("/proc/{supervisor}/task/{supervisor}/children");
@@ -644,7 +664,7 @@ impl Running {
         let mut children: Vec<_> = children.split_whitespace().map(caps).collect();
         // 一覧の並び順には頼らない。子の数と権限の集合は、そのまま照合する。
         children.sort();
-        assert_eq!(children, [container, own]);
+        assert_eq!(children, [helper, container, own]);
     }
 
     fn stop(&self) {
@@ -758,9 +778,16 @@ const REFUSED: &str = "Err(ConnectionRefused)";
 
 /// `ids` がつながっているときの [`Host::inventory`]。
 fn attached(ids: &[&str]) -> Vec<String> {
-    let mut want = ["bridge", "realized", "table ip"]
-        .map(str::to_owned)
-        .to_vec();
+    let mut want = [
+        "bridge",
+        "dns process",
+        "dns-helper",
+        "dns.ctl",
+        "realized",
+        "table ip",
+    ]
+    .map(str::to_owned)
+    .to_vec();
     for id in ids {
         want.push("veth".to_owned());
         want.extend(["mark", "member", "netns", "owned", "pin"].map(|kind| format!("{kind} {id}")));

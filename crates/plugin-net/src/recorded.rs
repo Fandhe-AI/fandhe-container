@@ -23,7 +23,8 @@
 //!   資源がもう無いと確かめられたときだけ記録を片付ける（#5834）
 //! - 接続の失敗で残った請求書: 切り離しが、残りの全部を自分のものと証明できたときだけ片付ける。残る間は、接続とネットワークの
 //!   削除を断る（応答の表は `docs/design/network-wiring.md` の D11「請求書の回収」）
-//! - DNS ヘルパー（NET-5・D14）: 切り離し・接続の失敗・削除が、使うメンバーの居ないヘルパーを止める（`dns_stop`）。接続での起動は #5837
+//! - DNS ヘルパー（NET-5・D14）: 接続が、動いていなければ起動する（`dns_start`）。切り離し・接続の失敗・削除が、使うメンバーの
+//!   居ないヘルパーを止め、メンバーが残る切り離しは名前を読み直させる（`dns_stop`）
 //! - 未実装（REPAIR-3）: `NetworkPlugin` の create_netns・attach・publish_port・detach は `UNIMPLEMENTED`。RPC の接続・切り離しは
 //!   契約の違う `RpcNetwork` で受ける。固定アドレスの指定も `UNIMPLEMENTED`
 
@@ -41,6 +42,7 @@ use fandhe_container_core::traits::{
     NetnsStatus, NetworkName, NetworkPlugin, NetworkStatus, PortMapping, PublishPortRequest,
     TraitError,
 };
+use fandhe_container_net::dns_helper::DnsListenAddr;
 use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::instrument::{NetOpOutcome, NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
@@ -62,9 +64,12 @@ use fandhe_container_net::network_store::{
 };
 use fandhe_container_net::nftables_batch::NetlinkNetfilterSocket;
 
+#[doc(hidden)]
+pub use crate::dns_start::HelperStart;
+use crate::dns_start::{START_WITHIN, ensure_helper, not_started, start_in_scope};
 use crate::dns_stop::{
-    STOP_BEFORE_DELETE_WITHIN, STOP_WITHIN, detached, not_stopped, stop_unused_helper,
-    with_helper_left,
+    STOP_BEFORE_DELETE_WITHIN, STOP_WITHIN, detached, not_stopped, settle_helper,
+    stop_unused_helper, with_helper_left,
 };
 use crate::netsetup::{
     MSG_STATIC_ADDRESS_UNAVAILABLE, NETSETUP_OPERATION_BUDGET, NETSETUP_REQUEST_TIMEOUT,
@@ -79,6 +84,7 @@ const MSG_PORT_REBUILD_INCOMPLETE: &str =
 pub struct RecordedNetwork {
     state_root: PathBuf,
     recorder: Arc<dyn NetOpRecorder>,
+    start_helper: HelperStart,
 }
 
 impl RecordedNetwork {
@@ -89,7 +95,17 @@ impl RecordedNetwork {
         Self {
             state_root,
             recorder: Arc::new(NetOpBridge(recorder)),
+            start_helper: start_in_scope,
         }
+    }
+
+    /// 試験専用（製品からは呼ばない）: DNS ヘルパーの起動の口を差し替える。
+    ///
+    /// 製品の口は uid 0 を断り、root 所有の `systemd-run` を要るため、`unshare -r` の中で流す試験では使えない（#5837）。
+    #[doc(hidden)]
+    pub fn with_helper_start_for_test(mut self, start: HelperStart) -> Self {
+        self.start_helper = start;
+        self
     }
 
     /// ストアを開き、全体 → ネットワークの順に排他ロックを取って `run` を呼ぶ。定義が無ければ `NotFound`。
@@ -224,6 +240,7 @@ impl RecordedNetwork {
     /// 接続の後の失敗（DNS の再読込・netns の番号の取得）は `Internal` で、記録と資源は残る。戻し方は切り離し。
     ///
     /// 公開は受付（`received`）から 5 秒までに終える。始める分が残っていなければ、何も作らずに `Timeout` で断る（REPAIR-5）。
+    /// DNS ヘルパーは、動いていなければ受付から 3 秒までに起動する。起動できなければ、何も作らずに接続を失敗にする（D15）。
     /// ネットワークをロックした後に失敗してメンバーが 1 つも残らなければ、DNS ヘルパーも止める（NET-5）。
     fn attach_by(
         &self,
@@ -270,6 +287,15 @@ impl RecordedNetwork {
                 .map_err(store_error)?;
             // ロック待ちと組み直しで時間を使い切っていれば、何も作らずに断る。
             spec.ensure_publish_time().map_err(store_error)?;
+            let listen = DnsListenAddr::for_network(&network).map_err(store_error)?;
+            let (start_by, start) = (received + START_WITHIN, self.start_helper);
+            // bridge が無ければ起動しない。続く接続が断り、再起動の前の作りかけ・消しかけの記録も片付ける（#6093）。
+            match route.link_index(&network.bridge, NETSETUP_REQUEST_TIMEOUT) {
+                Ok(_) => ensure_helper(guard, listen, start_by, start, &*self.recorder),
+                Err(e) if e.code() == NetErrorCode::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+            .map_err(|e| not_started(&e))?;
             ensure_dir(&dir)?;
             // 失敗はここで返さない。置き場が shared のままなら net が pin の前に断るので、応答の種類と順序が変わらない。
             let private = make_dir_private(&dir);
@@ -325,7 +351,7 @@ impl RpcNetwork for RecordedNetwork {
     /// 接続の失敗の請求書が残っていれば先に回収し、続けて確定記録か意図記録を片付ける。期限は両方で 1 つ（REPAIR-5）。
     ///
     /// ホストの再起動の前の記録は、回収より前に分けて再起動後の道へ回す。回せない記録は通常の道が世代の照合で断る（SEC-1）。
-    /// どの道のどの結果の後でも、メンバーが 1 つも残らなければ DNS ヘルパーを止める（NET-5）。
+    /// どの道のどの結果の後でも、DNS ヘルパーを、メンバーが残らなければ止め、残れば名前を読み直させる（NET-5）。
     fn detach_member(&self, req: &DetachRequest) -> Result<DetachResponse, TraitError> {
         let stop_by = Instant::now() + STOP_WITHIN;
         let endpoint = to_endpoint(req.container())?;
@@ -394,7 +420,7 @@ impl RpcNetwork for RecordedNetwork {
         };
         self.with_locked(req.network(), |_, guard| {
             let outcome = detach(guard);
-            detached(outcome, stop_unused_helper(guard, stop_by, &*self.recorder))
+            detached(outcome, settle_helper(guard, stop_by, &*self.recorder))
         })
     }
 }

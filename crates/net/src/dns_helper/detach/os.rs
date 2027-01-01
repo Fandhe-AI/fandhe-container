@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use super::{
     ACK, ARG_DETACH, ARG_NETWORK, ARG_NONCE, ARG_STAGE2, ARG_STATE_ROOT, DNS_HELPER_ACK_TIMEOUT,
     DNS_HELPER_STAGE1_EXIT_TIMEOUT, DnsHelperStopRequest, HelperProcessOps, IDENT_LINE_MAX,
-    IDENT_PREFIX, MAX_RECOVERY_CANDIDATES, RequestOutcome, SPAWN_PREFIX, StopOutcome, StopStage,
-    kill_reap_timeout, recover_timeout, run_stop_sequence, stop_grace,
+    IDENT_PREFIX, MAX_RECOVERY_CANDIDATES, RecordedHelperState, RequestOutcome, SPAWN_PREFIX,
+    StopOutcome, StopStage, kill_reap_timeout, recover_timeout, run_stop_sequence, stop_grace,
 };
 use crate::dns_helper::identity::{
     self, BootId, ProcessIdentity, Verify, read_boot_id, read_identity, read_limited,
@@ -216,6 +216,24 @@ fn stop_inner(
     })
 }
 
+/// 記録のヘルパーの今の状態を調べる（何も送らず、記録も変えない）。
+pub fn recorded_dns_helper_state(
+    guard: &NetworkLockGuard<'_>,
+) -> Result<RecordedHelperState, NetError> {
+    let Some(record) = guard.read_dns_helper()? else {
+        return Ok(RecordedHelperState::NoRecord);
+    };
+    let verify = match open_pidfd(record.identity().pid) {
+        Ok(fd) => verify_pidfd_target(fd.as_fd(), record.identity())?,
+        Err(e) if e.code() == NetErrorCode::NotFound => Verify::Gone,
+        Err(e) => return Err(e),
+    };
+    Ok(match verify {
+        Verify::Same => RecordedHelperState::Running,
+        Verify::Gone | Verify::Different => RecordedHelperState::NotRunning,
+    })
+}
+
 /// 識別行 `IDENT <pid> <start> <boot> <nonce>` を解析する（nonce の一致を要する）。
 fn parse_ident(line: &str, nonce: &HelperNonce) -> Result<ProcessIdentity, NetError> {
     let bad = || err(NetErrorCode::FailedPrecondition, "malformed identity line");
@@ -234,9 +252,9 @@ fn parse_ident(line: &str, nonce: &HelperNonce) -> Result<ProcessIdentity, NetEr
     })
 }
 
-/// 段 1 の終了を期限つきで待つ。期限切れ・異常終了は失敗。
-fn wait_stage1(mut child: Child) -> Result<(), NetError> {
-    let deadline = Instant::now() + DNS_HELPER_STAGE1_EXIT_TIMEOUT;
+/// 段 1 の終了を `timeout` まで待つ。期限切れ・異常終了は失敗。
+fn wait_stage1(mut child: Child, timeout: Duration) -> Result<(), NetError> {
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(st)) if st.success() => return Ok(()),
@@ -288,21 +306,21 @@ pub fn spawn_detached_dns_helper(
 ///
 /// 権限: 待ち受けが 1024 番未満なら、呼び出しスレッドの permitted から `CAP_NET_BIND_SERVICE` だけを渡し、ほかは渡さない
 /// （呼び出し側の権限は変えない）。持っていなくて開けなければ、理由の分かる `FailedPrecondition`。uid 0 は断る。
-/// `systemd_run` は所有者とモードを検証済みの絶対パスを渡す。待ちの和は、段 1（scope の取得を含む）2 秒と
-/// 識別行 2 秒に、ack の前の失敗なら後始末の 4 秒、後の失敗なら `ready_timeout` と後始末の 2 秒を足したもの。RPC の 10 秒の
-/// 中で使うなら `ready_timeout` は 2 秒以下にする。
+/// `systemd_run` は所有者とモードを検証済みの絶対パスを渡す。段 1（scope の取得を含む）・識別行・準備完了の待ちは、
+/// それぞれの上限を保ったまま、合わせて `timeout` までに終える
+/// （`SPAWN` 行の相手の照合の最大 0.5 秒だけは別）。失敗の後始末は、その後に最大 4 秒かかる（REPAIR-5）。
 /// scope に入れない失敗でも意図記録が残りうる（[`recover_dns_helper_in_scopes`] で片付ける）。
 pub fn spawn_detached_dns_helper_in_scope(
     guard: &NetworkLockGuard<'_>,
     systemd_run: &Path,
     program: &Path,
     listen: DnsListenAddr,
-    ready_timeout: Duration,
+    timeout: Duration,
     recorder: &dyn NetOpRecorder,
 ) -> Result<DetachedDnsHelper, NetError> {
     record_net_op(recorder, NetOpKind::DnsHelperStart, || {
         let scope = scope::ScopeLaunch::prepare(systemd_run)?;
-        spawn_inner(guard, Some(&scope), program, listen, ready_timeout)
+        spawn_inner(guard, Some(&scope), program, listen, timeout)
     })
 }
 
@@ -314,6 +332,12 @@ fn spawn_inner(
     ready_timeout: Duration,
 ) -> Result<DetachedDnsHelper, NetError> {
     check_timeout(ready_timeout)?;
+    // scope での起動は、3 つの待ちの全体を `ready_timeout` で切る。
+    let whole = Instant::now() + ready_timeout;
+    let within = |own: Duration| match scope {
+        Some(_) => own.min(whole.saturating_duration_since(Instant::now())),
+        None => own,
+    };
     if !program.is_absolute() {
         return Err(err(
             NetErrorCode::InvalidArgument,
@@ -376,14 +400,14 @@ fn spawn_inner(
             err(NetErrorCode::Internal, "helper stdout unavailable"),
         ));
     };
-    if let Err(e) = wait_stage1(stage1) {
+    if let Err(e) = wait_stage1(stage1, within(DNS_HELPER_STAGE1_EXIT_TIMEOUT)) {
         return Err(fail_child_may_exist(stdin, via(e)));
     }
 
     // 識別行と準備完了行を同じ pipe から、poll と絶対期限つきで順に読む（読み手のスレッドを作らない。REPAIR-5）。
     // 段 1 が書く `SPAWN <pid>` 行は段 2 の識別行と前後しうるため、識別行が得られるまで高々 2 行を読む。
     let mut stdout = stdout;
-    let ident_deadline = Deadline::after(DNS_HELPER_ACK_TIMEOUT);
+    let ident_deadline = Deadline::after(within(DNS_HELPER_ACK_TIMEOUT));
     // `SPAWN` が識別行より先に届いたときは、識別行を待つ前に照合済みの同一性を意図記録へ残す（#3414）。
     // 識別行が届く前に呼び出し元が止まっても、回収が記録で帰属できる。
     let mut spawn_adopt: Option<SpawnAdopt> = None;
@@ -463,7 +487,8 @@ fn spawn_inner(
         None => false,
     };
     let result = if acked {
-        match read_line_deadline(&mut stdout, READY_LINE_MAX, &Deadline::after(ready_timeout)) {
+        let ready_deadline = Deadline::after(within(ready_timeout));
+        match read_line_deadline(&mut stdout, READY_LINE_MAX, &ready_deadline) {
             Ok(line) => parse_ready(&line, listen.socket_addr()),
             Err(e) if e.code() == NetErrorCode::Timeout => Err(err(
                 NetErrorCode::Timeout,

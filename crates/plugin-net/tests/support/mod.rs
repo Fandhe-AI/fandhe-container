@@ -1,5 +1,8 @@
 //! RPC の結合試験の共有部品: 起動側（bind する側）の socket・要求 1 往復・受け入れてはならないフレームの表。
 
+#[path = "leftover_helpers.rs"]
+mod leftover_helpers;
+
 use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
@@ -57,6 +60,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        leftover_helpers::kill_leftover_helpers(&self.dir);
         let _ = std::fs::remove_dir_all(&self.dir); // 排他作成した自前のディレクトリのみ
     }
 }

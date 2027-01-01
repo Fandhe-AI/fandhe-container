@@ -13,6 +13,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -23,8 +24,8 @@ use fandhe_container_core::traits::{
 use fandhe_container_net::dns_helper::DnsListenAddr;
 use fandhe_container_net::dns_helper::detach::spawn_detached_dns_helper;
 use fandhe_container_net::dns_helper::identity::read_identity;
-use fandhe_container_net::error::NetErrorCode;
-use fandhe_container_net::instrument::NoopNetOpRecorder;
+use fandhe_container_net::error::{NetError, NetErrorCode};
+use fandhe_container_net::instrument::{NetOpRecorder, NoopNetOpRecorder};
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::netns::{reuse_netns_id_of_for_test, run_after_next_pin_for_test};
 use fandhe_container_net::network::{
@@ -37,13 +38,14 @@ use fandhe_container_net::network_store::{
 };
 use fandhe_container_net::nftables_batch::{NetlinkNetfilterSocket, NftFamily, TableGet};
 use fandhe_container_net::nftables_rules::RuleDump;
+use fandhe_container_plugin::frame_loop::{LoopExit, serve_typed_until};
 use fandhe_container_plugin::{
-    NetworkAttachedBody, NetworkBody, NetworkMemberBody, NetworkNameBody, NetworkNetnsBody,
-    NetworkRequest, NetworkResponse, NetworkRpcNetnsPath, PLUGIN_SOCKET_ENV, PluginErrorCode,
-    RuntimeId, UdsStream,
+    JsonLinesPeerAuthObserver, NetworkAttachedBody, NetworkBody, NetworkMemberBody,
+    NetworkNameBody, NetworkNetnsBody, NetworkRequest, NetworkResponse, NetworkRpcNetnsPath,
+    PLUGIN_SOCKET_ENV, PluginErrorCode, RuntimeId, UdsStream,
 };
 use fandhe_container_plugin_net::recorded::{RecordedNetwork, netns_dir};
-use fandhe_container_plugin_net::rpc::RpcNetwork as _;
+use fandhe_container_plugin_net::rpc::{NetworkRpcHandler, RpcNetwork as _};
 use support::{
     Host, assert_disconnected, attach, attach_container, attach_publishing, call, cidr, create,
     delete, detach, detach_container, name, publish_tcp,
@@ -56,7 +58,7 @@ const BRIDGE_PREFIX: &str = "fcbr";
 const VETH_PREFIX: &str = "fcvh";
 const DEADLINE: Duration = Duration::from_secs(60);
 
-/// bin の終了を期限つきで待つスレッド。結果は（終了コード, stderr）。stdout は常に空。
+/// plugin の終了を期限つきで待つスレッド。結果は（終了コード, stderr）。
 type Running = std::thread::JoinHandle<(Option<i32>, String)>;
 
 /// 環境変数を socket のパスだけ、引数を状態ルートだけにして起動する。`output_within` が期限を持つので、`join` も期限内に返る。
@@ -64,7 +66,65 @@ fn spawn(socket: &Path, state_root: &Path) -> Running {
     spawn_with(Command::new(BIN), socket, state_root)
 }
 
-/// [`spawn`] と同じ。`cmd` は bin を起動するコマンド（`unshare` を前に付けられる）。
+/// [`spawn`] と同じ。ただし DNS ヘルパーの起動だけを [`start_unscoped`] に替えた plugin（[`plugin_role`]）を起動する。
+fn spawn_attacher(socket: &Path, state_root: &Path) -> Running {
+    spawn_with(attacher(&[]), socket, state_root)
+}
+
+/// [`plugin_role`] を起動するコマンド。`wrapper` は前に付けるコマンド（`unshare` など）。
+fn attacher(wrapper: &[&str]) -> Command {
+    let exe = std::env::current_exe().expect("test binary");
+    let role = ["--exact", "--nocapture", "plugin_role", "--"].map(OsString::from);
+    let mut words = wrapper.iter().map(OsString::from);
+    let (mut cmd, rest) = match words.next() {
+        Some(program) => (Command::new(program), Some(exe.into_os_string())),
+        None => (Command::new(exe), None),
+    };
+    cmd.args(words).args(rest).args(role);
+    cmd
+}
+
+/// 製品の起動の口の代わり。systemd の scope を作らず、ビルドした bin を直接 DNS ヘルパーとして起動する。
+///
+/// 製品の口は uid 0 を断る。この試験は `unshare -r` の root で流すので使えない（製品の口は `net_plugin_real` が通す）。
+fn start_unscoped(
+    guard: &NetworkLockGuard<'_>,
+    listen: DnsListenAddr,
+    timeout: Duration,
+    recorder: &dyn NetOpRecorder,
+) -> Result<(), NetError> {
+    spawn_detached_dns_helper(guard, Path::new(BIN), listen, timeout, recorder).map(drop)
+}
+
+/// [`attacher`] が再実行する役。ヘルパーの起動のほかは bin の `linux::serve` と同じ。socket が無ければ何もしない。
+#[test]
+fn plugin_role() {
+    let Some(socket) = std::env::var_os(PLUGIN_SOCKET_ENV) else {
+        return;
+    };
+    let root = std::env::args()
+        .find_map(|a| a.strip_prefix("--state-root=").map(PathBuf::from))
+        .expect("state root");
+    let mut observer = JsonLinesPeerAuthObserver::new();
+    let mut stream =
+        UdsStream::connect(Path::new(&socket), DEADLINE, &mut observer).expect("connect");
+    let (rpc_ops, net_ops) = (Arc::new(OpRecorder::new()), Arc::new(OpRecorder::new()));
+    let network =
+        RecordedNetwork::new(root, Arc::clone(&net_ops)).with_helper_start_for_test(start_unscoped);
+    let mut handler = NetworkRpcHandler::new(network, Arc::clone(&rpc_ops));
+    let exit = serve_typed_until(&mut stream, &mut handler, &AtomicBool::new(false));
+    for ops in [rpc_ops, net_ops] {
+        if !ops.snapshot().is_empty() {
+            ops.export_json_lines(Some(&mut std::io::stderr()))
+                .expect("export");
+        }
+    }
+    assert!(matches!(exit, Ok(LoopExit::PeerClosed)), "{exit:?}");
+    // libtest に結果を書かせず、標準出力を読む側の照合を保つ。
+    std::process::exit(0);
+}
+
+/// [`spawn`] と同じ。`cmd` は plugin を起動するコマンド（`unshare` を前に付けられる）。
 fn spawn_with(mut cmd: Command, socket: &Path, state_root: &Path) -> Running {
     let (socket, state_root) = (socket.to_owned(), state_root.to_owned());
     std::thread::spawn(move || {
@@ -72,7 +132,10 @@ fn spawn_with(mut cmd: Command, socket: &Path, state_root: &Path) -> Running {
             .env_clear()
             .env(PLUGIN_SOCKET_ENV, &socket);
         let out = reap::output_within(&mut cmd, DEADLINE).expect("plugin binary");
-        assert_eq!(out.stdout, b"");
+        // bin は何も書かない。[`plugin_role`] では、始まる前に libtest が 1 行書く。
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let quiet = ["", "\nrunning 1 test\n"].contains(&&*stdout);
+        assert!(quiet, "{stdout}{}", String::from_utf8_lossy(&out.stderr));
         let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
         for path in [&socket, &state_root] {
             let path = path.to_str().expect("utf8");
@@ -385,7 +448,7 @@ fn net1_4724_attach_is_detached_by_another_plugin_process() {
         (ids, intents, claims)
     };
 
-    let running = spawn(&host.socket(), &root);
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
     let attached = call(&mut s, 2, attach("web"));
@@ -446,9 +509,9 @@ fn net1_4724_attach_is_detached_by_another_plugin_process() {
     assert_eq!(count(&ops, "net.rpc.detach"), Some((1, 1)));
 }
 
-/// NET-1・SEC-1・#3074（実機前提）: 渡された capability だけで動く plugin で、操作ごとに要るものを確かめる。supervisor が渡す
-/// `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` の 2 つですべて通り、片方を外すと、それを要る操作が失敗する。足りない権限で途中まで進んだ
-/// 切り離しも、2 つを渡し直せば片付く。
+/// NET-1・SEC-1・#3074（実機前提）: 渡された capability だけで動く plugin で、操作ごとに要るものを確かめる。supervisor が渡す 3 つで
+/// すべて通り、外すと、それを要る操作が失敗する（`CAP_NET_BIND_SERVICE` は接続だけ。#5837）。足りない権限で途中まで進んだ
+/// 切り離しも、`CAP_NET_ADMIN`・`CAP_SYS_ADMIN` を渡し直せば片付く。
 #[test]
 #[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, #3074"]
 fn sec1_3074_operations_need_exactly_the_listed_capabilities() {
@@ -458,11 +521,10 @@ fn sec1_3074_operations_need_exactly_the_listed_capabilities() {
     define(&root, &bridge_definition("web"));
     // `caps` だけを持つ plugin を起動して 1 往復する。断られたら code を返す。
     let with = |caps: &str, body| {
-        let mut cmd = Command::new("setpriv");
-        for set in ["--inh-caps", "--ambient-caps", "--bounding-set"] {
-            cmd.arg(format!("{set}=-all,{caps}"));
-        }
-        cmd.arg(BIN);
+        let sets = ["--inh-caps", "--ambient-caps", "--bounding-set"]
+            .map(|set| format!("{set}=-all,{caps}"));
+        let [inh, ambient, bounding] = sets.each_ref().map(String::as_str);
+        let cmd = attacher(&["setpriv", inh, ambient, bounding]);
         let running = spawn_with(cmd, &host.socket(), &root);
         let mut s = host.accept();
         let reply = call(&mut s, 1, body);
@@ -470,6 +532,7 @@ fn sec1_3074_operations_need_exactly_the_listed_capabilities() {
         reply.map(drop).map_err(|(code, _)| code)
     };
     const BOTH: &str = "+net_admin,+sys_admin";
+    const ALL: &str = "+net_admin,+sys_admin,+net_bind_service";
     // 作る側は権限の不足、片付ける側は「残りがある」として返る。
     let denied = Err(PluginErrorCode::PermissionDenied);
     let stuck = Err(PluginErrorCode::Internal);
@@ -479,11 +542,17 @@ fn sec1_3074_operations_need_exactly_the_listed_capabilities() {
     assert_eq!(bridges(), Vec::<String>::new());
     assert_eq!(with("+net_admin", create()), Ok(()), "create");
 
-    for caps in ["+sys_admin", "+net_admin"] {
-        assert_eq!(with(caps, attach("web")), denied, "attach {caps}");
+    // 接続は、DNS ヘルパーが 53 番を開く権限も要る。
+    let no_helper = Err(PluginErrorCode::FailedPrecondition);
+    for (caps, refused) in [
+        ("+sys_admin,+net_bind_service", denied),
+        ("+net_admin,+net_bind_service", denied),
+        (BOTH, no_helper),
+    ] {
+        assert_eq!(with(caps, attach("web")), refused, "attach {caps}");
         assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
     }
-    assert_eq!(with(BOTH, attach("web")), Ok(()), "attach");
+    assert_eq!(with(ALL, attach("web")), Ok(()), "attach");
 
     // SYS_ADMIN だけでは veth を消せない。NET_ADMIN だけでは veth は消えるが、netns の pin を外せない。
     assert_eq!(with("+sys_admin", detach("web")), stuck, "detach");
@@ -597,7 +666,7 @@ fn attach_twice_on(parent: &SharedParent) {
     let (root, pins) = (parent.root(), parent.pins());
 
     for (step, container) in ["c1", "c2"].into_iter().enumerate() {
-        let running = spawn(&parent.host.socket(), &root);
+        let running = spawn_attacher(&parent.host.socket(), &root);
         let mut s = parent.host.accept();
         if step == 0 {
             call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
@@ -645,7 +714,7 @@ fn net1_5832_unfinished_bind_is_resumed_and_foreign_mounts_are_refused() {
     let parent = SharedParent::new();
     let (root, pins) = (parent.root(), parent.pins());
     let path = pins.to_str().expect("utf8");
-    let running = spawn(&parent.host.socket(), &root);
+    let running = spawn_attacher(&parent.host.socket(), &root);
     let mut s = parent.host.accept();
     call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
     let mut refused = |id, reason: &str| {
@@ -776,7 +845,7 @@ fn net1_5834_failed_attach_is_reclaimed_over_rpc() {
     let root = host.state_root();
     define(&root, &bridge_definition("web"));
 
-    let running = spawn(&host.socket(), &root);
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
     let mut id = 1;
@@ -857,7 +926,7 @@ fn net1_5834_claim_of_another_process_is_reclaimed_despite_a_stale_pin_record() 
     let host = Host::bind();
     let root = host.state_root();
     define(&root, &bridge_definition("web"));
-    let running = spawn(&host.socket(), &root);
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
     call(&mut s, 2, attach("web")).expect("attach c1");
@@ -865,7 +934,8 @@ fn net1_5834_claim_of_another_process_is_reclaimed_despite_a_stale_pin_record() 
     fail_attach(&root, false);
 
     // このプロセスが作った pin のマウントだけを外から外し、pin ファイルとメモリの記録を残す（netns と veth は消える）。
-    let plugin = RecordedNetwork::new(root.clone(), Arc::new(OpRecorder::new()));
+    let plugin = RecordedNetwork::new(root.clone(), Arc::new(OpRecorder::new()))
+        .with_helper_start_for_test(start_unscoped);
     let web = || traits::NetworkName::new("web").expect("name");
     let id = |id| ContainerId::new(id).expect("id");
     let old = netns_dir(&root).join("old");
@@ -895,12 +965,12 @@ fn net1_5834_member_of_a_previous_boot_is_detached_over_rpc() {
     let host = Host::bind();
     let root = host.state_root();
     define(&root, &bridge_definition("web"));
-    let running = spawn(&host.socket(), &root);
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
     call(&mut s, 2, attach("web")).expect("attach");
     close(s, running);
-    let helper = start_helper(&root);
+    let helper = helper_pid(&root);
 
     let (pins, records) = (netns_dir(&root), root.join("@networks/web"));
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot id");
@@ -928,7 +998,7 @@ fn net1_5834_member_of_a_previous_boot_is_detached_over_rpc() {
     };
 
     // 記録の boot ID が違っていても、生きた接続には触れない。
-    let running = spawn(&host.socket(), &root);
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     refused(
         &mut s,
@@ -943,9 +1013,7 @@ fn net1_5834_member_of_a_previous_boot_is_detached_over_rpc() {
     );
 
     // ここからは、bridge・テーブル・veth の無い network namespace で動かす。
-    let mut cmd = Command::new("unshare");
-    cmd.args(["--net", BIN]);
-    let running = spawn_with(cmd, &host.socket(), &root);
+    let running = spawn_with(attacher(&["unshare", "--net"]), &host.socket(), &root);
     let mut s = host.accept();
     refused(&mut s, 1, "netns pin is mounted in this boot");
     run("umount", &[pins.join("c1").to_str().expect("utf8")]);
@@ -1002,18 +1070,27 @@ fn net1_5834_member_of_a_previous_boot_is_detached_over_rpc() {
     assert_eq!(count(&ops, "network.member.detach_recorded"), Some((1, 0)));
 }
 
-/// ビルドした bin を DNS ヘルパーとして `web` の gateway の 53 番で起動し、pid を返す。
-///
-/// 製品の接続はまだ起動しない（#5837）。切り離した起動なので、ヘルパーはこのプロセスの子ではない。
-fn start_helper(root: &Path) -> u32 {
-    let listen = DnsListenAddr::new("10.89.1.1".parse().expect("addr"), 53).expect("listen");
-    with_guard(root, |guard| {
-        let ready = Duration::from_secs(2);
-        spawn_detached_dns_helper(guard, Path::new(BIN), listen, ready, &NoopNetOpRecorder)
-            .expect("dns helper")
-            .identity
-            .pid
-    })
+/// `web` の記録にあるヘルパーの pid。切り離した起動なので、ヘルパーは plugin の子でもこのプロセスの子でもない。
+#[track_caller]
+fn helper_pid(root: &Path) -> u32 {
+    let record = with_guard(root, |guard| guard.read_dns_helper());
+    let record = record.expect("read").expect("dns helper record");
+    record.identity().pid
+}
+
+/// `name` の A を `web` のヘルパーに問い合わせ、（応答コード, 応答の数）を返す。
+fn resolve(name: &str) -> (u8, u8) {
+    let client = std::net::UdpSocket::bind(("10.89.1.1", 0)).expect("client");
+    client.set_read_timeout(Some(DEADLINE)).expect("timeout");
+    let mut query = vec![0xAB, 0xCD, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    query.push(u8::try_from(name.len()).expect("label"));
+    query.extend_from_slice(name.as_bytes());
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    client.send_to(&query, ("10.89.1.1", 53)).expect("send");
+    let mut reply = [0; 512];
+    let (len, _) = client.recv_from(&mut reply).expect("reply");
+    assert!(len >= 12 && reply[..2] == query[..2], "{len}");
+    (reply[3] & 0xf, reply[7])
 }
 
 /// ヘルパーが動いているか。init が回収する前のゾンビは終了済みとする。
@@ -1031,24 +1108,30 @@ fn assert_helper_is_gone(root: &Path, pid: u32) {
     }
 }
 
-/// NET-5・NET-7・REPAIR-4・D11（実機前提）: bin を DNS ヘルパーとして起動し、別の plugin のプロセスから止める。最初につないだ
-/// コンテナの切り離しでは同じプロセスが動き続け、最後の切り離しで止まる。メンバーの居ない間の接続の失敗と削除も止める。
+/// NET-5・NET-7・REPAIR-4・D11・#5837（実機前提）: 最初の接続がヘルパーを起動し、別の plugin のプロセスの 2 つ目の接続と、
+/// 最後でない切り離しは、同じプロセスに名前の変更を伝える。落ちたヘルパーは次の接続が作り直す。最後の切り離しと、メンバーの
+/// 居ない間の接続の失敗で止まる。起動できなければ接続を断り、veth・記録・ヘルパーを残さない。
 #[test]
 #[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-5, #5837"]
 fn net5_5837_dns_helper_stops_with_its_last_member_over_rpc() {
+    const ANSWERED: (u8, u8) = (0, 1);
     enter_private_mounts();
+    run("ip", &["link", "set", "lo", "up"]);
     let host = Host::bind();
     let root = host.state_root();
     define(&root, &bridge_definition("web"));
-    let running = spawn(&host.socket(), &root);
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
     call(&mut s, 2, attach("web")).expect("attach c1");
-    assert_eq!(count(&close(s, running), "dns.helper.stop"), None);
-
-    let pid = start_helper(&root);
+    assert_eq!(resolve("c1"), ANSWERED);
+    assert_ne!(resolve("c2"), ANSWERED);
+    let ops = close(s, running);
+    assert_eq!(count(&ops, "dns.helper.start"), Some((1, 0)));
+    let pid = helper_pid(&root);
     let started = read_identity(pid).expect("identity");
-    let running = spawn(&host.socket(), &root);
+
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     let mut id = 0;
     let mut rpc = |body| {
@@ -1056,14 +1139,29 @@ fn net5_5837_dns_helper_stops_with_its_last_member_over_rpc() {
         call(&mut s, id, body)
     };
     rpc(attach_container("web", "c2")).expect("attach c2");
+    assert_eq!(resolve("c2"), ANSWERED);
     rpc(detach("web")).expect("detach c1");
-    assert!(helper_runs(pid));
+    assert_eq!((resolve("c2"), helper_pid(&root)), (ANSWERED, pid));
+    assert_ne!(resolve("c1"), ANSWERED);
     assert_eq!(read_identity(pid).expect("same process"), started);
-    rpc(detach_container("web", "c2")).expect("detach c2");
-    assert_helper_is_gone(&root, pid);
 
-    // ホストに無いアドレスへの公開で、接続を失敗させる。
-    let pid = start_helper(&root);
+    // 落ちたヘルパーは、残ったメンバーの分も合わせて次の接続が作り直す。
+    kill_helper(pid);
+    rpc(attach("web")).expect("attach c1 again");
+    let again = helper_pid(&root);
+    assert_ne!(again, pid);
+    assert_eq!((resolve("c1"), resolve("c2")), (ANSWERED, ANSWERED));
+    // 落ちたままでも切り離しは進み、最後の切り離しが記録を消す。
+    kill_helper(again);
+    rpc(detach("web")).expect("detach c1 without a helper");
+    rpc(attach("web")).expect("attach c1 once more");
+    let last = helper_pid(&root);
+    rpc(detach("web")).expect("detach c1");
+    assert!(helper_runs(last));
+    rpc(detach_container("web", "c2")).expect("detach c2");
+    assert_helper_is_gone(&root, last);
+
+    // ホストに無いアドレスへの公開は、ヘルパーを起動した後に失敗する。
     let refused = attach_publishing("web", "c1", vec![publish_tcp("198.51.100.7", 8081)]);
     assert_eq!(
         rpc(refused),
@@ -1072,15 +1170,50 @@ fn net5_5837_dns_helper_stops_with_its_last_member_over_rpc() {
             "publish address is not assigned to this host"
         )
     );
-    assert_helper_is_gone(&root, pid);
+    let gone = |file: &str| !root.join("@networks/web").join(file).exists();
+    assert!(gone("dns-helper") && gone("dns-helper.intent") && gone("dns.ctl"));
 
-    let pid = start_helper(&root);
+    let taken = std::net::UdpSocket::bind(("10.89.1.1", 53)).expect("port 53");
+    let (code, message) = rpc(attach("web")).expect_err("port 53 is taken");
+    assert_eq!(code, PluginErrorCode::FailedPrecondition, "{message}");
+    assert!(
+        message.starts_with("failed to start the dns helper: "),
+        "{message}"
+    );
+    assert!(gone("dns-helper") && gone("dns-helper.intent") && gone("dns.ctl"));
+    assert_eq!(links(VETH_PREFIX), Vec::<String>::new());
+    assert_c1_is_gone(&root);
+    drop(taken);
+    rpc(attach("web")).expect("attach after the port is free");
+    let last = helper_pid(&root);
+    rpc(detach("web")).expect("detach");
+    assert_helper_is_gone(&root, last);
+
+    // 前の要求が止め損ねたヘルパーは、削除が止める。
+    let left = Duration::from_secs(3);
+    let listen = DnsListenAddr::new("10.89.1.1".parse().expect("addr"), 53).expect("listen");
+    with_guard(&root, |g| {
+        start_unscoped(g, listen, left, &NoopNetOpRecorder).expect("start")
+    });
+    let last = helper_pid(&root);
     rpc(delete("web")).expect("delete");
-    assert!(!helper_runs(pid));
+    assert_helper_is_gone(&root, last);
     assert_eq!(bridges(), Vec::<String>::new());
     let ops = close(s, running);
-    assert_eq!(count(&ops, "dns.helper.reload"), Some((1, 0)));
-    assert_eq!(count(&ops, "dns.helper.stop"), Some((3, 0)));
+    // 起動の失敗は 53 番を取られた 1 回だけ。停止は、落ちた 2 つの片付け・切り離し 2 回・公開の失敗・削除。
+    assert_eq!(count(&ops, "dns.helper.start"), Some((4, 1)));
+    assert_eq!(count(&ops, "dns.helper.stop"), Some((6, 0)));
+}
+
+/// ヘルパーを SIGKILL で落とし、終わるまで待つ。
+#[track_caller]
+fn kill_helper(pid: u32) {
+    run("kill", &["-KILL", &pid.to_string()]);
+    let started = Instant::now();
+    while helper_runs(pid) {
+        assert!(started.elapsed() < DEADLINE, "dns helper is still running");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// 受け口を同じプロセスで呼ぶ。失敗は（分類, 本文）。
@@ -1092,10 +1225,10 @@ impl Rpc {
     /// `web` を定義した状態ルートの受け口。
     fn new(root: &Path) -> Self {
         define(root, &bridge_definition("web"));
-        Self(RecordedNetwork::new(
-            root.to_owned(),
-            Arc::new(OpRecorder::new()),
-        ))
+        Self(
+            RecordedNetwork::new(root.to_owned(), Arc::new(OpRecorder::new()))
+                .with_helper_start_for_test(start_unscoped),
+        )
     }
 
     fn web() -> traits::NetworkName {
@@ -1288,7 +1421,7 @@ fn net3_5838_attach_publishes_ports_over_rpc() {
         attach_publishing("web", container, ports.collect())
     };
 
-    let running = spawn(&host.socket(), &root);
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
     call(&mut s, 2, publish("c1", &[("192.0.2.10", 8080)])).expect("attach");
@@ -1358,7 +1491,7 @@ fn net3_5838_attach_publishes_ports_over_rpc() {
     let broken = root.join("@networks/db/realized");
     std::fs::write(&broken, "broken").expect("break the record");
     let before = state();
-    let running = spawn(&host.socket(), &root);
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     assert_eq!(
         call(&mut s, 1, publish("c2", &[("192.0.2.10", 8081)])),
@@ -1383,7 +1516,7 @@ fn net3_5838_attach_publishes_ports_over_rpc() {
     );
     std::fs::remove_file(&broken).expect("remove the broken record");
 
-    let running = spawn(&host.socket(), &root);
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     call(&mut s, 1, detach("web")).expect("detach");
     assert_eq!((dnat_rules(), links(VETH_PREFIX).len()), (0, 1));
@@ -1410,7 +1543,7 @@ fn net3_3191_concurrent_attach_over_rpc_has_one_winner() {
             let root = host.state_root().with_file_name(network);
             let bridge = NetworkDefinition::bridge(network, prefix(subnet, 24)).expect(network);
             define(&root, &bridge);
-            let running = spawn(&host.socket(), &root);
+            let running = spawn_attacher(&host.socket(), &root);
             let mut s = host.accept();
             call(&mut s, 1, create(network, subnet, 24)).expect("create");
             let before = files(&root);
@@ -1470,7 +1603,7 @@ fn net1_5838_failed_publishing_attach_is_reclaimed_over_rpc() {
         attach_publishing("web", container, vec![publish_tcp("192.0.2.10", port)])
     };
 
-    let running = spawn(&host.socket(), &root);
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
     call(&mut s, 2, publish("c2", 8082)).expect("attach c2");
@@ -1490,7 +1623,7 @@ fn net1_5838_failed_publishing_attach_is_reclaimed_over_rpc() {
         assert_eq!(guard.member_intents().expect("intents").len(), 1);
     });
 
-    let running = spawn(&host.socket(), &root);
+    let running = spawn_attacher(&host.socket(), &root);
     let mut s = host.accept();
     let (code, message) = call(&mut s, 1, publish("c1", 8081)).expect_err("unfinished");
     assert_eq!(code, PluginErrorCode::AlreadyExists, "{message}");

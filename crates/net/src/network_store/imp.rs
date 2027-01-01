@@ -8,6 +8,7 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
 use std::marker::PhantomData;
+use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ use super::{
 use crate::error::{NetError, NetErrorCode};
 use crate::flock_release::ExplicitUnlockFile;
 use crate::instrument::{NetOpKind, NetOpRecorder, NoopNetOpRecorder, record_net_op};
+use crate::netlink_route::{IpPrefix, Ipv4IfAddr, NetlinkRouteSocket};
 use crate::network::NetworkName;
 use crate::sys;
 
@@ -44,6 +46,8 @@ const SCAN_LIMIT: usize = MAX_NETWORKS + 64;
 /// ネットワークのディレクトリの走査で許す項目数（これを超えれば確実に余分な項目がある）。
 /// 正規の項目は definition・@lock・realized・realized.intent・members・members-intent・pending-reclaim の 7 つ。
 const NET_DIR_SCAN_LIMIT: usize = 16;
+/// ホストのアドレスの照会を待つ上限（REPAIR-5）。カーネルはすぐ返すので、ふつうは待たない。
+const HOST_ADDRS_TIMEOUT: Duration = Duration::from_secs(1);
 /// 期限の上限（`Instant` の加算が溢れないよう丸める）。
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -70,6 +74,12 @@ fn map_io(e: &io::Error, msg: &'static str) -> NetError {
         _ => NetErrorCode::Internal,
     };
     NetError::new(code, msg)
+}
+
+/// 呼び出したスレッドの netns の link に付いた IPv4 アドレスの全部（NET-1）。権限は要らない。
+fn host_ipv4_addrs() -> Result<Vec<Ipv4Addr>, NetError> {
+    let addrs = NetlinkRouteSocket::open()?.ipv4_addresses(HOST_ADDRS_TIMEOUT)?;
+    Ok(addrs.iter().map(Ipv4IfAddr::local).collect())
 }
 
 fn note_release() {
@@ -659,11 +669,24 @@ impl NetworkStore {
     /// 空いている先頭の /24 を pool から選び、`bridge` の定義を作って返す（NET-6・D13）。カーネル資源は作らない。
     ///
     /// - 排他: 不在の確認・使用中の subnet の読み取り・書き込みを、1 回の全体の排他ロックの下で行う
+    /// - ホストのアドレス: ホストの IPv4 アドレスを含む /24 は飛ばす（NET-1・#6174）。ぶつかりにくくするだけで、守りではない
+    ///   （後から付いたアドレスは見えない）。読めなければ、作成の応答を変えないよう、飛ばさずに選ぶ
     /// - エラー: 予約名はロックを待たずに `InvalidArgument`。同名は `AlreadyExists`、空きが無ければ `ResourceExhausted`。
     ///   読めない定義があれば、その subnet を二重に配らないよう `FailedPrecondition`。どれも何も書かない
     pub fn create_bridge(&self, name: &NetworkName) -> Result<NetworkDefinition, NetError> {
+        self.create_bridge_with(name, host_ipv4_addrs)
+    }
+
+    /// [`create_bridge`](Self::create_bridge) の本体。ホストのアドレスの読み方を差し替えられる（試験用）。
+    fn create_bridge_with(
+        &self,
+        name: &NetworkName,
+        host_addrs: impl FnOnce() -> Result<Vec<Ipv4Addr>, NetError>,
+    ) -> Result<NetworkDefinition, NetError> {
         record_net_op(&*self.recorder, NetOpKind::NetworkStoreCreate, || {
             refuse_reserved_name(name)?;
+            // ほかの作成を待たせないよう、ロックの前に読む。
+            let host_addrs = host_addrs().unwrap_or_default();
             let g = self.lock_global_exclusive()?;
             self.ensure_absent(name.as_str())?;
             let listing = self.list_locked()?;
@@ -673,7 +696,7 @@ impl NetworkStore {
                     "an unreadable network definition hides its subnet",
                 ));
             }
-            let used: Vec<_> = listing
+            let mut used: Vec<_> = listing
                 .definitions
                 .iter()
                 .filter_map(|d| match d.install() {
@@ -681,6 +704,11 @@ impl NetworkStore {
                     InstallMode::Pasta => None,
                 })
                 .collect();
+            // このストアの bridge の gateway も含むが、定義の subnet と重なるだけなので、空きは余分に減らない。
+            // 別の状態ルートの bridge は定義に無いので、ここで避ける。
+            for addr in host_addrs {
+                used.push(IpPrefix::new(addr.into(), 32)?);
+            }
             let def = NetworkDefinition::bridge(name.as_str(), first_free_subnet(&used)?)?;
             self.create_locked(&g, &def, &Dir::sync)?;
             Ok(def)
@@ -1237,16 +1265,77 @@ mod tests {
         assert_eq!(fs::read_dir(t.nets()).unwrap().count(), before);
     }
 
+    fn bridge_subnet(def: Result<NetworkDefinition, NetError>) -> (String, u8) {
+        match def.unwrap().install() {
+            InstallMode::Bridge { subnet } => (subnet.addr().to_string(), subnet.prefix_len()),
+            InstallMode::Pasta => panic!("expected a bridge definition"),
+        }
+    }
+
+    /// NET-1・NET-6（#6174）: ホストのアドレスを含む /24 を飛ばす。pool の外のアドレスと、定義済みの bridge の
+    /// gateway は空きを減らさない。
+    #[test]
+    fn net1_6174_create_bridge_skips_subnets_holding_host_addresses() {
+        let t = Tmp::new("hostaddr");
+        let s = NetworkStore::open(&t.0).unwrap();
+        let host: Vec<Ipv4Addr> = [
+            [127, 0, 0, 1],
+            [10, 88, 0, 1],
+            [10, 89, 0, 17],
+            [10, 89, 1, 1],
+            [10, 89, 3, 255],
+        ]
+        .map(Ipv4Addr::from)
+        .into();
+        let front = IpPrefix::new(Ipv4Addr::new(10, 89, 1, 0).into(), 24).unwrap();
+        s.create(&NetworkDefinition::bridge("front", front).unwrap())
+            .unwrap();
+        for (n, addr) in [("a", "10.89.2.0"), ("b", "10.89.4.0")] {
+            let def = s.create_bridge_with(&nn(n), || Ok(host.clone()));
+            assert_eq!(bridge_subnet(def), (addr.to_owned(), 24), "{n}");
+        }
+    }
+
+    /// NET-1・NET-6（#6174）: ホストのアドレスを読めなくても失敗にせず、定義だけを見て空きの先頭を取る。
+    #[test]
+    fn net1_6174_create_bridge_ignores_unreadable_host_addresses() {
+        let t = Tmp::new("hostaddrerr");
+        let s = NetworkStore::open(&t.0).unwrap();
+        let def = s.create_bridge_with(&nn("a"), || Err(err(NetErrorCode::Timeout, "timed out")));
+        assert_eq!(bridge_subnet(def), ("10.89.0.0".to_owned(), 24));
+    }
+
+    /// NET-1・NET-6（#6174）: 全部の /24 がホストのアドレスを含めば、空きが無いときと同じ失敗で、何も書かない。
+    #[test]
+    fn net1_6174_create_bridge_exhausted_by_host_addresses_writes_nothing() {
+        let t = Tmp::new("hostaddrfull");
+        let s = NetworkStore::open(&t.0).unwrap();
+        let before = fs::read_dir(t.nets()).unwrap().count();
+        let all = || Ok((0..=255).map(|i| Ipv4Addr::new(10, 89, i, 9)).collect());
+        let e = s.create_bridge_with(&nn("a"), all).unwrap_err();
+        assert_eq!(
+            (e.code(), e.message()),
+            (
+                NetErrorCode::ResourceExhausted,
+                "no free subnet in the bridge pool"
+            )
+        );
+        assert_eq!(fs::read_dir(t.nets()).unwrap().count(), before);
+    }
+
+    /// NET-1（#6174）: ホストのアドレスは、権限なしで実際のカーネルから読める。
+    #[test]
+    fn net1_6174_host_addresses_are_readable_without_privileges() {
+        assert!(host_ipv4_addrs().unwrap().contains(&Ipv4Addr::LOCALHOST));
+    }
+
     /// NET-6・D13（#5826）: 空き・歯抜けで先頭の /24 を取り、消した subnet を次の作成で再び使う。
     #[test]
     fn net6_5826_create_bridge_takes_first_free_subnet_and_reuses_removed() {
         let t = Tmp::new("pool");
         let s = NetworkStore::open(&t.0).unwrap();
         s.create(&pasta("p")).unwrap();
-        let subnet = |n: &str| match s.create_bridge(&nn(n)).unwrap().install() {
-            InstallMode::Bridge { subnet } => (subnet.addr().to_string(), subnet.prefix_len()),
-            InstallMode::Pasta => panic!("expected a bridge definition"),
-        };
+        let subnet = |n: &str| bridge_subnet(s.create_bridge_with(&nn(n), || Ok(vec![])));
         for (n, addr) in [("a", "10.89.0.0"), ("b", "10.89.1.0"), ("c", "10.89.2.0")] {
             assert_eq!(subnet(n), (addr.to_owned(), 24), "{n}");
         }

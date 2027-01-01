@@ -2363,6 +2363,30 @@ jobs:
             --src crates/net/tests/network_detach_renamed_veth.rs --log "${log}" \
             --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 2 --summary
 
+      # 別の状態ルートとの同時の公開の実機前提テスト 4 件
+      # （`crates/net/tests/publish_race_userns.rs`。NET-3・NET-11・SEC-1・REPAIR-5・#3191）。
+      # 試験が自分を `unshare -rnm` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。
+      # sudo・新しい check-run・permissions は増やさない。
+      - name: net の同時の公開の試験の実行（実機前提テスト・--ignored。NET-3・SEC-1・#3191）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/net-publish-race-build.json"
+          cargo test -p fandhe-container-net --test publish_race_userns --no-run \
+            --message-format=json > "${json}"
+          sel='select(.profile.test == true and .target.name == "publish_race_userns") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::net publish_race_userns test binary not uniquely identified" >&2
+            exit 1
+          fi
+          log="${RUNNER_TEMP}/net_publish_race.log"
+          scripts/run-with-deadline.sh --name net_publish_race --deadline 150 --log "${log}" -- "${bins}" --ignored
+          scripts/check-success-lines.sh --name net_publish_race \
+            --src crates/net/tests/publish_race_userns.rs --log "${log}" \
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 4 --summary
+
       # bridge の所有トークンの実機前提テスト（`crates/net/tests/bridge_owner_token_privileged.rs`。NET-1・NET-4・#1925・#6082）。
       # 試験は euid 0 と `unshare --net` を要するので `unshare -r` で包み、上で緩和した sysctl を使い回す。
       # sudo・新しい check-run・permissions は増やさない。`--ignored` が届かなくても exit 0 になるため成功行を照合する。

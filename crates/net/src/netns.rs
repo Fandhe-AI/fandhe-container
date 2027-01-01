@@ -2878,7 +2878,8 @@ pub(crate) mod tests {
         cleanup_scratch(&base);
     }
 
-    fn scratch_dir(tag: &str) -> PathBuf {
+    /// 毎回変わる名前の一時ディレクトリを作る（既にあれば失敗する。消すのは呼び出し側）。
+    pub(crate) fn scratch_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "fandhe-netns-test-{tag}-{}-{:?}",
             std::process::id(),

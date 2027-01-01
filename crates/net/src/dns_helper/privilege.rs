@@ -79,11 +79,13 @@ pub(super) fn shrink_current_thread(listen: DnsListenAddr) -> Result<(), NetErro
 
 /// 呼び出しスレッドが、`listen` に要る権限のほかに何も持たないことを確かめる。
 pub(super) fn check_only_needed(listen: DnsListenAddr) -> Result<(), NetError> {
+    has_only_needed(&current_thread_status()?, listen)
+}
+
+/// [`check_only_needed`] の判定（`/proc/<pid>/status` の本文から決まる純関数）。
+fn has_only_needed(status: &str, listen: DnsListenAddr) -> Result<(), NetError> {
     let extra = !needed_for(listen);
-    if held(&current_thread_status()?)?
-        .iter()
-        .any(|set| set & extra != 0)
-    {
+    if held(status)?.iter().any(|set| set & extra != 0) {
         return Err(refuse(
             "dns helper was started with unexpected capabilities",
         ));
@@ -153,6 +155,38 @@ mod tests {
         }
         let cut = status(NONE, "1").replace("CapAmb", "Cap");
         assert!(is_unprivileged(&cut).is_err());
+    }
+
+    /// SEC-1・REPAIR-12・#5837: 4 つの集合のどれかに 1 ビットでも余れば断る。`CAP_NET_BIND_SERVICE` が通るのは
+    /// 1024 番未満だけで、1024 番以上は空だけが通る。読めない本文も断る。
+    #[test]
+    fn sec1_5837_only_needed_refuses_any_extra_bit() {
+        const NONE: [&str; 4] = ["0000000000000000"; 4];
+        const BIND: &str = "0000000000000400";
+        let check = |caps: [&str; 4], port: u16| {
+            let listen = DnsListenAddr::new(Ipv4Addr::LOCALHOST, port).expect("listen");
+            has_only_needed(&status(caps, "0"), listen).map_err(|e| e.code())
+        };
+        let refused = Err(NetErrorCode::FailedPrecondition);
+        for port in [53, 1023, 1024, 5353] {
+            assert_eq!(check(NONE, port), Ok(()), "{port}");
+            let want = if port < 1024 { Ok(()) } else { refused };
+            assert_eq!(check([BIND; 4], port), want, "{port}");
+            for at in 0..4 {
+                let only = |set: &str| {
+                    check(
+                        std::array::from_fn(|i| if i == at { set } else { NONE[i] }),
+                        port,
+                    )
+                };
+                assert_eq!(only(BIND), want, "{port} {at}");
+                assert_eq!(only("zz"), refused, "{port} {at}");
+                for bit in (0..64).filter(|bit| *bit != CAP_NET_BIND_SERVICE) {
+                    let extra = format!("{:016x}", 1u64 << bit);
+                    assert_eq!(only(&extra), refused, "{port} {at} {bit}");
+                }
+            }
+        }
     }
 
     /// SEC-1・#5837: 捨てていないスレッドがプロセスに残っていれば失敗にする（試験のハーネスの main スレッドは捨てない）。

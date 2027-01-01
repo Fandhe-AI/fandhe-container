@@ -71,7 +71,7 @@ fn stop_plan(remaining: Duration) -> Option<StopPlan> {
 /// 確定記録のメンバーが 1 つも無いネットワークの DNS ヘルパーを、`stop_by` までに回収・停止する。
 ///
 /// - 前提: 排他ロック
-/// - 戻り値: ヘルパーも記録も無いか、使うメンバーが居る。後者では記録が壊れていても触れない
+/// - 戻り値: ヘルパーも記録も無い（消した記録の置き場の同期まで通った）か、使うメンバーが居る。後者では記録が壊れていても触れない
 /// - エラー: 止まったと確かめられない。記録は残るので、次の要求がやり直せる
 pub(crate) fn stop_unused_helper(
     guard: &NetworkLockGuard<'_>,
@@ -80,7 +80,16 @@ pub(crate) fn stop_unused_helper(
 ) -> Result<(), NetError> {
     let intent = guard.read_dns_helper_intent();
     let record = guard.read_dns_helper();
-    if matches!((&intent, &record), (Ok(None), Ok(None))) || !guard.members()?.is_empty() {
+    let used = guard.members().map(|members| !members.is_empty());
+    if matches!((&intent, &record), (Ok(None), Ok(None))) {
+        // 前の要求が記録を消した後の同期に失敗していると、見えない記録がクラッシュの後に戻りうる（REPAIR-4・#6068）。
+        return match used {
+            Ok(true) => Ok(()),
+            // メンバーの記録を読めなくても、止めるヘルパーは無いので失敗にしない。
+            _ => guard.sync_removed_realized(),
+        };
+    }
+    if used? {
         return Ok(());
     }
     let remaining = || stop_by.saturating_duration_since(Instant::now());

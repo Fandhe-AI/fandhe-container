@@ -884,7 +884,7 @@ pub fn recover_dns_helper_intent(
     })
 }
 
-/// 起動の途中で残ったヘルパーを [`super::HELPERS_SLICE`] の下から自分で探して回収する（D14 (iv)。呼び出し側の配線は #5837）。
+/// 起動の途中で残ったヘルパーを [`super::HELPERS_SLICE`] の下から自分で探して回収する（D14 (iv)）。
 ///
 /// - 前提: 排他ロックと、`user@<uid>.service` の下に居る呼び出し元（違えば `FailedPrecondition`）
 /// - `timeout`: 列挙・照合・停止の確認を合わせた期限（0 < t ≤ 10 秒）

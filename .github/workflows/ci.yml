@@ -2486,12 +2486,13 @@ jobs:
           done
 
       # RPC の要求からの公開つきの接続と、別の状態ルートとの同時の公開と、途中で失敗した接続の回収の実機前提テスト
-      # （同じファイルの `#[ignore]` 試験。NET-1・NET-3・SEC-1・REPAIR-4・#5838・#3191）。
+      # （同じファイルの `#[ignore]` 試験。NET-1・NET-3・SEC-1・REPAIR-4・#5838・#3191）。最後の切り離し・接続の失敗・削除での
+      # DNS ヘルパーの停止も見る（NET-5・#5837。ヘルパーは試験が同じ bin から起動する）。
       # 前提・包み方・照合は上のステップと同じで、上でビルドしたバイナリを使う。
-      # 期限の層: 試験ごとの補助 120 秒 × 3 件 = 360 秒 < ステップ 8 分。試験を足したら見直す（REPAIR-5）。
-      - name: plugin-net の公開つきの接続の実行（実機前提テスト・--ignored。NET-1・NET-3・#5838）
+      # 期限の層: 試験ごとの補助 120 秒 × 4 件 = 480 秒 < ステップ 10 分。試験を足したら見直す（REPAIR-5）。
+      - name: plugin-net の公開つきの接続と DNS ヘルパーの停止の実行（実機前提テスト・--ignored。NET-1・NET-3・NET-5・#5838・#5837）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
-        timeout-minutes: 8
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           json="${RUNNER_TEMP}/plugin-net-bin-linux-build.json"
@@ -2499,7 +2500,8 @@ jobs:
           bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
           for t in net3_5838_attach_publishes_ports_over_rpc \
             net3_3191_concurrent_attach_over_rpc_has_one_winner \
-            net1_5838_failed_publishing_attach_is_reclaimed_over_rpc; do
+            net1_5838_failed_publishing_attach_is_reclaimed_over_rpc \
+            net5_5837_dns_helper_stops_with_its_last_member_over_rpc; do
             log="${RUNNER_TEMP}/${t}.log"
             scripts/run-with-deadline.sh --name "${t:0:48}" --deadline 120 --log "${log}" -- \
               unshare -r -m -n -- "${bins}" --ignored --exact "${t}"

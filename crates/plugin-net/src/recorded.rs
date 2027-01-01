@@ -23,6 +23,7 @@
 //!   資源がもう無いと確かめられたときだけ記録を片付ける（#5834）
 //! - 接続の失敗で残った請求書: 切り離しが、残りの全部を自分のものと証明できたときだけ片付ける。残る間は、接続とネットワークの
 //!   削除を断る（応答の表は `docs/design/network-wiring.md` の D11「請求書の回収」）
+//! - DNS ヘルパー（NET-5・D14）: 切り離し・接続の失敗・削除が、使うメンバーの居ないヘルパーを止める（`dns_stop`）。接続での起動は #5837
 //! - 未実装（REPAIR-3）: `NetworkPlugin` の create_netns・attach・publish_port・detach は `UNIMPLEMENTED`。RPC の接続・切り離しは
 //!   契約の違う `RpcNetwork` で受ける。固定アドレスの指定も `UNIMPLEMENTED`
 
@@ -61,6 +62,10 @@ use fandhe_container_net::network_store::{
 };
 use fandhe_container_net::nftables_batch::NetlinkNetfilterSocket;
 
+use crate::dns_stop::{
+    STOP_BEFORE_DELETE_WITHIN, STOP_WITHIN, detached, not_stopped, stop_unused_helper,
+    with_helper_left,
+};
 use crate::netsetup::{
     MSG_STATIC_ADDRESS_UNAVAILABLE, NETSETUP_OPERATION_BUDGET, NETSETUP_REQUEST_TIMEOUT,
     derive_netns_name, gateway_for, net_error_to_trait, to_endpoint, to_net_name, with_leftover,
@@ -173,13 +178,16 @@ impl NetworkPlugin for RecordedNetwork {
     /// 定義・置き場・資源の記録が無ければ `NotFound`（状態ルートの指定違いもこれになる）。
     ///
     /// メンバー・回収待ちの記録が残るときと、同じ boot の別の network namespace で作った記録は `FailedPrecondition`。
+    /// 残っていた DNS ヘルパーは先に止める。止められなければ `Internal` で、資源も記録も消さない（NET-5）。
     fn delete_network(
         &self,
         req: &DeleteNetworkRequest,
     ) -> Result<DeleteNetworkResponse, TraitError> {
+        let stop_by = Instant::now() + STOP_BEFORE_DELETE_WITHIN;
         self.with_locked(req.name(), |_, guard| {
             let (route, nft) = self.open_sockets()?;
             check_same_netns(guard, &nft.host_generation().map_err(store_error)?)?;
+            stop_unused_helper(guard, stop_by, &*self.recorder).map_err(|e| not_stopped(&e))?;
             // 削除できるのはメンバーの記録が無いネットワークだけなので、解放するポートの予約も無い。
             let mut ports = PortRegistry::awaiting_rebuild();
             let result =
@@ -215,13 +223,15 @@ impl RecordedNetwork {
     ///
     /// 接続の後の失敗（DNS の再読込・netns の番号の取得）は `Internal` で、記録と資源は残る。戻し方は切り離し。
     ///
-    /// 公開は `publish_deadline` までに終える。始める分が残っていなければ、何も作らずに `Timeout` で断る（REPAIR-5）。
+    /// 公開は受付（`received`）から 5 秒までに終える。始める分が残っていなければ、何も作らずに `Timeout` で断る（REPAIR-5）。
+    /// ネットワークをロックした後に失敗してメンバーが 1 つも残らなければ、DNS ヘルパーも止める（NET-5）。
     fn attach_by(
         &self,
         req: &AttachRequest,
         publishes: &[PortPublish],
-        publish_deadline: Instant,
+        received: Instant,
     ) -> Result<AttachResponse, TraitError> {
+        let publish_deadline = received + NETSETUP_OPERATION_BUDGET;
         let endpoint = to_endpoint(req.container())?;
         let netns_name = derive_netns_name(req.container())?;
         let member = MemberId::new(req.container().as_str()).map_err(store_error)?;
@@ -238,7 +248,9 @@ impl RecordedNetwork {
         let prepare = |global: &GlobalLockGuard<'_>| {
             rebuilt_ports(global, publishes, publish_deadline, &mut io::stderr())
         };
-        self.with_prepared(req.network(), prepare, |mut ports, _, guard| {
+        let attach = |mut ports: PortRegistry,
+                      guard: &NetworkLockGuard<'_>|
+         -> Result<AttachResponse, TraitError> {
             let Some(realized) = guard.realized().map_err(store_error)? else {
                 return Err(match has_no_records(guard)? {
                     true => not_found(),
@@ -288,6 +300,14 @@ impl RecordedNetwork {
                 Some(realized.gateway().addr()),
             )
             .with_netns(netns(identity)?))
+        };
+        self.with_prepared(req.network(), prepare, |ports, _, guard| {
+            attach(ports, guard).map_err(|e| {
+                match stop_unused_helper(guard, received + STOP_WITHIN, &*self.recorder) {
+                    Ok(()) => e,
+                    Err(stop) => with_helper_left(e, &stop),
+                }
+            })
         })
     }
 }
@@ -299,17 +319,19 @@ impl RpcNetwork for RecordedNetwork {
         publishes: &[PortPublish],
     ) -> Result<AttachResponse, TraitError> {
         // 期限は受付から数える。ロック待ちと組み直しの時間も含む。
-        self.attach_by(req, publishes, Instant::now() + NETSETUP_OPERATION_BUDGET)
+        self.attach_by(req, publishes, Instant::now())
     }
 
     /// 接続の失敗の請求書が残っていれば先に回収し、続けて確定記録か意図記録を片付ける。期限は両方で 1 つ（REPAIR-5）。
     ///
     /// ホストの再起動の前の記録は、回収より前に分けて再起動後の道へ回す。回せない記録は通常の道が世代の照合で断る（SEC-1）。
+    /// どの道のどの結果の後でも、メンバーが 1 つも残らなければ DNS ヘルパーを止める（NET-5）。
     fn detach_member(&self, req: &DetachRequest) -> Result<DetachResponse, TraitError> {
+        let stop_by = Instant::now() + STOP_WITHIN;
         let endpoint = to_endpoint(req.container())?;
         let member = MemberId::new(req.container().as_str()).map_err(store_error)?;
         let dir = netns_dir(&self.state_root);
-        self.with_locked(req.network(), |_, guard| {
+        let detach = |guard: &NetworkLockGuard<'_>| -> Result<DetachResponse, TraitError> {
             let started = Instant::now();
             let remaining = || NETSETUP_OPERATION_BUDGET.saturating_sub(started.elapsed());
             let claims = guard.reclaim_records().map_err(store_error)?.attach;
@@ -369,6 +391,10 @@ impl RpcNetwork for RecordedNetwork {
                 }
             };
             done_after_sync(outcome, || guard.sync_removed_records())
+        };
+        self.with_locked(req.network(), |_, guard| {
+            let outcome = detach(guard);
+            detached(outcome, stop_unused_helper(guard, stop_by, &*self.recorder))
         })
     }
 }
@@ -842,9 +868,11 @@ mod tests {
         );
         let addr = std::net::Ipv4Addr::new(192, 0, 2, 10);
         let port = [PortPublish::new(PortProtocol::Tcp, addr, 8081, 80).expect("publish")];
+        // `left` は公開の期限までの残り。
         let refused = |publishes: &[PortPublish], left: Duration| {
+            let received = Instant::now() + left - NETSETUP_OPERATION_BUDGET;
             let e = plugin
-                .attach_by(&request, publishes, Instant::now() + left)
+                .attach_by(&request, publishes, received)
                 .expect_err("no bridge");
             (e.code(), e.message().to_owned())
         };

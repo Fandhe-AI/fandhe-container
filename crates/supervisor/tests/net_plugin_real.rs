@@ -4,7 +4,7 @@
 //! - 前提: root・使い捨ての network / mount namespace と、外部コマンドの `setcap`・`setpriv`・`nft`・`mount`・`systemd-run`
 //!   （公開の試験は `ip`・`unshare`・`nsenter` も）。plugin-net の bin は [`PLUGIN_ENV`]、user manager（`cpu`・`memory`・
 //!   `pids` の委譲つき）が動いていて subuid の割り当ての無い利用者の uid は [`USER_ENV`] で渡す。subuid のほかは、欠ければ
-//!   失敗する
+//!   `PRECONDITION FAILED` で失敗する
 //! - ホストに残さないもの: 導入先・状態ルートは、自分の mount namespace の `/usr/libexec` に載せた tmpfs に作る
 //! - 実行方法: `docs/verification/real-machine-tests.md`「本物の plugin-net の start から削除まで」
 #![cfg(target_os = "linux")]

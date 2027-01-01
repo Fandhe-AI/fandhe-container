@@ -347,10 +347,14 @@ mod tests {
             assess_elevation(0, plain, &present(v2(1, MASK | (1 << 16), 0))),
             A::FileCapabilitiesExcess
         );
-        assert_eq!(
-            assess_elevation(0, plain, &present(v2(1, MASK & !(1 << 6), 0))),
-            A::FileCapabilitiesInsufficient
-        );
+        // 1 件だけ欠けた集合。bit 6 は CAP_SETGID、bit 10 は CAP_NET_BIND_SERVICE（前の版のランチャー。NET-7・#5837）。
+        for missing in [6, 10] {
+            assert_eq!(
+                assess_elevation(0, plain, &present(v2(1, MASK & !(1 << missing), 0))),
+                A::FileCapabilitiesInsufficient,
+                "{missing}"
+            );
+        }
         assert_eq!(
             assess_elevation(0, plain, &present(v2(0, MASK, 0))),
             A::FileCapabilitiesNotEffective

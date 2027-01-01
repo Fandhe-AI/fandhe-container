@@ -8,7 +8,7 @@
 //! （`NetworkLockGuard`）を持ったまま呼ぶ入口を持つ。
 //! - 起動 `spawn_detached_dns_helper`（Linux）: 段 1 が `setsid` して段 2（ヘルパー本体）を起動して即終了する二重 fork 相当
 //! - 別の scope での起動 `spawn_detached_dns_helper_in_scope`（Linux）: 上の段 1 を `systemd-run` で包み、起動元の scope と
-//!   寿命を分ける。段 1 は [`HELPERS_SLICE`] の下に居ることを確かめてから段 2 を起動する（D14）。呼び出し元は #5837 で足す
+//!   寿命を分ける。段 1 は [`HELPERS_SLICE`] の下に居ることを確かめてから段 2 を起動する（D14）
 //! - 停止 `stop_recorded_dns_helper`（Linux）: 記録 → pidfd 取得 → 照合 → 停止要求 → 期限 → pidfd へ SIGKILL
 //! - 起動窓の回収 `recover_dns_helper_in_scopes`（Linux）: 意図記録が残っているとき、[`HELPERS_SLICE`] の下から nonce の
 //!   合うヘルパーを探して止める（D14 (iv)）。候補を渡す口は `recover_dns_helper_intent`
@@ -37,11 +37,11 @@
 //! 記録を残して `Unimplemented`。
 //!
 //! # 未実装（REPAIR-3）
-//! - 呼び出し元の配線（0→1 の起動・1→0 の停止の呼び出し）は #5837・#3075、`--dns` の上流転送は #3072
-//! - 参照カウントはメンバー記録 `members/*` の件数を正とする。配線は #5837 で、本モジュールは遷移の判定
+//! - 0→1 の起動は plugin-net の `dns_start`、1→0 の停止は `dns_stop` が呼ぶ（rootless は #3075）。`--dns` の上流転送は #3072
+//! - 参照カウントはメンバー記録 `members/*` の件数を正とする。件数は呼び出し元が数え、本モジュールは遷移の判定
 //!   [`helper_transition`] だけを持つ
-//! - 起動窓の回収 `recover_dns_helper_in_scopes` を呼ぶ製品の経路はまだ無い（#5837）。子は ack の期限（2 秒）で自分から
-//!   終了するため、通常はこの経路に入る前に消えている
+//! - 起動窓の回収 `recover_dns_helper_in_scopes` は、起動の前と、最後の切り離しなどの停止の前に呼ぶ。子は
+//!   ack の期限（2 秒）で自分から終了するため、通常はこの経路に入る前に消えている
 //! - 回収前に終了したゾンビは cmdline が空で、cgroup v2 では `cgroup.procs` にも現れない。意図記録へ追記した
 //!   同一性（`SPAWN` 行の時点か識別行の照合後）があれば、回収は候補の列挙に依らずその同一性で pidfd を取って
 //!   照合し、停止または `waitid` で回収する。`SPAWN` 行を記録の対象にするのは、識別行が届く前に起動元が止まった窓でも
@@ -312,12 +312,25 @@ pub enum StopOutcome {
     Killed,
 }
 
+/// 記録のヘルパーの今の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecordedHelperState {
+    /// 記録が無い。
+    NoRecord,
+    /// 記録はあるが、プロセスは終了済みか、pid が別のプロセスに再利用されている。
+    NotRunning,
+    /// 記録のプロセスが動いている。
+    Running,
+}
+
 #[cfg(target_os = "linux")]
 mod os;
 #[cfg(target_os = "linux")]
 pub use os::{
-    DetachedDnsHelper, IntentRecovery, recover_dns_helper_in_scopes, recover_dns_helper_intent,
-    spawn_detached_dns_helper, spawn_detached_dns_helper_in_scope, stop_recorded_dns_helper,
+    DetachedDnsHelper, IntentRecovery, recorded_dns_helper_state, recover_dns_helper_in_scopes,
+    recover_dns_helper_intent, spawn_detached_dns_helper, spawn_detached_dns_helper_in_scope,
+    stop_recorded_dns_helper,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use os::{run_stage1, run_stage2_handshake};

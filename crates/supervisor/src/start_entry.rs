@@ -772,10 +772,10 @@ fn release_logged(deps: &mut dyn StartDeps) -> bool {
 
 /// 接続の片付けに人の手が要り得ることと、手順書の場所を知らせる 1 行（固定語彙だけ。NET-1・REPAIR-4・D12）。
 /// 終わった後の切り離しの失敗でも出すので、start し直せないコンテナへの対処も含める。
-/// 接続は無くネットワークの作成の途中の記録だけが残るときも、plugin の応答では見分けられず出すので、両方を挙げる。
+/// plugin の応答では、作成の途中の記録だけが残るときも、`-p` の誤りで何も残らないときも見分けられず出すので、全部を挙げる。
 fn network_left_line(code: ErrorCode) -> String {
     format!(
-        "{{\"component\":\"supervisor\",\"event\":\"network_attachment_left\",\"code\":\"{}\",\"detail\":\"the network attachment, or records of an unfinished network creation, may remain; start the container again, or another one on the same network if this one has stopped, or see docs/setup/network-reclaim-recovery.md\"}}",
+        "{{\"component\":\"supervisor\",\"event\":\"network_attachment_left\",\"code\":\"{}\",\"detail\":\"the network attachment, or records of an unfinished network creation, may remain; if a start with -p failed, first check that each host address exists on this host and each host port is free; then start the container again, or another one on the same network if this one has stopped, or see docs/setup/network-reclaim-recovery.md\"}}",
         code.as_str()
     )
 }
@@ -4156,7 +4156,8 @@ mod linux {
                     "the network was attached before its prerequisites",
                 ));
             };
-            let network = bridge_network(&self.root, name, id, &self.pasta_logs, until)?;
+            let options = self.container_options.network();
+            let network = bridge_network(&self.root, name, options, id, &self.pasta_logs, until)?;
             let plugin =
                 crate::net_plugin_launch::verify_net_plugin(audit.as_ref(), &self.recorder)?;
             self.attach_verified(plugin, network, id, until)
@@ -4581,14 +4582,16 @@ mod linux {
         }
     }
 
-    /// 接続先のサブネットを定義ストアから読む（NET-1・D12）。plugin が作成のときに同じ定義と照合する。
+    /// 接続先のサブネットを定義ストアから読み、`options` の公開するポートと組にする（NET-1・NET-3・D12）。plugin が作成の
+    /// ときに同じ定義と照合する。
     ///
     /// - `until`: 接続の期限。ロックの待ちは、作成と接続に要る分（[`NETWORK_REQUEST_RESERVE`]）を引いた残りまで（REPAIR-5）
-    /// - エラー: 定義が消えたか bridge でなければ `FailedPrecondition`。何も作らない
+    /// - エラー: 定義が消えたか bridge でなければ `FailedPrecondition`、公開できない `-p` は `InvalidArgument`。何も作らない
     #[cfg(feature = "net-plugin")]
     fn bridge_network(
         state_root: &std::path::Path,
         name: &fandhe_container_net::network::NetworkName,
+        options: &crate::container_options::network::NetworkOptions,
         id: &ContainerId,
         logs: &crate::pasta_attach::PastaLogBuffer,
         until: Instant,
@@ -4607,6 +4610,7 @@ mod linux {
         Ok(crate::net_plugin_start::BridgeNetwork {
             name: NetworkName::new(name.as_str())?,
             subnet: IpCidr::new(subnet.addr(), subnet.prefix_len())?,
+            publish: options.port_publishes()?,
         })
     }
 
@@ -6612,6 +6616,32 @@ mod linux {
                 let want = want.map_err(|m| (ErrorCode::FailedPrecondition, m.to_owned()));
                 assert_eq!(got, want, "{text}");
             }
+            // `-p`（#5838）: 公開できるものは接続へ進み、できないものはここ（起動・接続の前）で断る。権限の不足が先。
+            let address = "host address must be an explicit unicast non-loopback address";
+            for (publish, text, want) in [
+                ("192.0.2.10:8080:80", &readable, Ok(1)),
+                (
+                    "8080:80",
+                    &readable,
+                    Err((ErrorCode::InvalidArgument, address)),
+                ),
+                (
+                    "8080:80",
+                    &status(0, 0),
+                    Err((ErrorCode::FailedPrecondition, refused)),
+                ),
+            ] {
+                let options = ContainerOptionsDocument::default()
+                    .with_network(Some("web".into()), vec![], vec![])
+                    .and_then(|d| d.with_publish(vec![publish.into()]))
+                    .and_then(|d| d.to_container_options())
+                    .expect("options");
+                let got = bridge_options(options, text).and_then(|o| o.network().port_publishes());
+                let got = got.map(|p| p.len());
+                let got = got.map_err(|e| (e.code(), e.message().to_owned()));
+                let want = want.map_err(|(c, m)| (c, m.to_owned()));
+                assert_eq!(got, want, "{publish}");
+            }
         }
 
         /// NET-1・NET-6・CORE-6・SUP-14: bridge の定義を接続の対象にするのは capability を持つ起動だけで、pasta の記録がある文書と
@@ -6664,14 +6694,26 @@ mod linux {
             }
             #[cfg(feature = "net-plugin")]
             {
-                // 作成へ渡すサブネットは定義のもの。定義が無い・bridge でないなら断る。
+                // 作成へ渡すサブネットは定義のもので、公開するポートは文書のもの。定義が無い・bridge でないなら断る。
                 store
                     .create(&NetworkDefinition::pasta("slirp").expect("def"))
                     .expect("create");
+                let publish = fandhe_container_net::network::PortPublish::new(
+                    fandhe_container_net::network::PortProtocol::Tcp,
+                    [192, 0, 2, 10].into(),
+                    8080,
+                    80,
+                )
+                .expect("publish");
+                let options = named
+                    .with_publish(vec!["192.0.2.10:8080:80".into()])
+                    .and_then(|d| d.to_container_options())
+                    .expect("options");
                 let read = |name| {
                     let name = fandhe_container_net::network::NetworkName::new(name).expect("name");
-                    bridge_network(&root, &name, &id, &logs, Instant::now())
+                    bridge_network(&root, &name, options.network(), &id, &logs, Instant::now())
                         .map(|n| {
+                            assert_eq!(n.publish, [publish]);
                             (
                                 n.name.as_str().to_owned(),
                                 n.subnet.addr(),
@@ -6727,6 +6769,7 @@ mod linux {
                 let network = crate::net_plugin_start::BridgeNetwork {
                     name: NetworkName::new("web").expect("name"),
                     subnet: subnet.expect("subnet"),
+                    publish: vec![],
                 };
                 let mut deps = ProductionStartDeps::new(root);
                 let until = Instant::now() + std::time::Duration::from_secs(11);

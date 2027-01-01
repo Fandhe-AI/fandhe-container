@@ -1,5 +1,8 @@
 //! RPC の結合試験の共有部品: 起動側（bind する側）の socket・要求 1 往復・受け入れてはならないフレームの表。
 
+#[path = "leftover_helpers.rs"]
+mod leftover_helpers;
+
 use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
@@ -57,6 +60,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        leftover_helpers::kill_leftover_helpers(&self.dir);
         let _ = std::fs::remove_dir_all(&self.dir); // 排他作成した自前のディレクトリのみ
     }
 }
@@ -148,9 +152,13 @@ pub fn publish_tcp(host_addr: &str, host_port: u16) -> NetworkPublishBody {
 
 /// コンテナ `c1` の切り離し。
 pub fn detach(network: &str) -> NetworkRequest {
+    detach_container(network, "c1")
+}
+
+pub fn detach_container(network: &str, container: &str) -> NetworkRequest {
     NetworkRequest::Detach(NetworkMemberBody {
         network: name(network),
-        container: RuntimeId::new("c1").expect("id"),
+        container: RuntimeId::new(container).expect("id"),
     })
 }
 

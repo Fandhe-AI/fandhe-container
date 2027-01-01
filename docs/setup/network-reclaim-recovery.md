@@ -22,7 +22,7 @@
 - `delete_network` の応答（直接呼び出し時）: `FailedPrecondition` の `manual reclaim required`、または `Internal` の `N resource(s) left behind`
 - 記録ファイル: `ls <状態ルート>/.cri/net/pending-reclaim/`（残っていれば回収待ち）
 - 記録器の失敗件数: `net.delete_network`（回収の失敗）と `net.reclaim_store_load`（起動時に読めなかった記録）
-- supervisor の stderr の `"event":"network_attachment_left"`: rootful のコンテナの start が失敗したか、コンテナが終わった後の切り離しができず、接続か、ネットワークの作成の途中の記録が残り得る（NET-1・#3074）。接続は無く、作成の途中の記録だけが残っていることもある（`code` は `FAILED_PRECONDITION`。#6108）。まず同じコンテナをもう一度 start すると（終わったコンテナは start し直せないので、同じネットワークのほかのコンテナを start するか、`delete` して作り直してから start すると）、自分のものと証明できる残りは片付く。同じ行が続くときは、`code` が `FAILED_PRECONDITION` なら下の「請求書の回収が断ったとき」（ネットワークに `realized.intent` が残っていれば「未完了の操作の記録」の A、ホストを再起動した後なら「再起動をまたいだ記録の回収」）、それ以外なら「attach の取り残し」を見る。`INTERNAL` は、消した記録をディスクに書き切れたか確かめられないだけのこともある。状態ルートのストレージの故障を直してから start し直す。`ALREADY_EXISTS` は、同じ ID の接続が別のネットワークに残っているか、DNS 名がほかのコンテナと重なっている。名前が重なっていなければ、前に使っていたネットワークの記録を同じ節で見る
+- supervisor の stderr の `"event":"network_attachment_left"`: rootful のコンテナの start が失敗したか、コンテナが終わった後の切り離しができず、接続か、ネットワークの作成の途中の記録が残り得る（NET-1・#3074）。接続は無く、作成の途中の記録だけが残っていることもある（`code` は `FAILED_PRECONDITION`。#6108）。start の失敗で出て、コンテナに `-p` の公開があるなら、先に `-p` を見る。公開先のポートが使用中（`ALREADY_EXISTS`）か、公開先のアドレスがホストに無い（`FAILED_PRECONDITION`）だけでも同じ行が出て、そのときこの start の接続は残っていない（NET-3・#6169）。ポートを空けるか、アドレスをホストに付けるか、`delete` して正しい `-p` で作り直す。それ以外のときは、まず同じコンテナをもう一度 start すると（終わったコンテナは start し直せないので、同じネットワークのほかのコンテナを start するか、`delete` して作り直してから start すると）、自分のものと証明できる残りは片付く。同じ行が続くときは、`code` が `FAILED_PRECONDITION` なら下の「請求書の回収が断ったとき」（ネットワークに `realized.intent` が残っていれば「未完了の操作の記録」の A、ホストを再起動した後なら「再起動をまたいだ記録の回収」）、それ以外なら「attach の取り残し」を見る。`INTERNAL` は、消した記録をディスクに書き切れたか確かめられないだけのこともある。状態ルートのストレージの故障を直してから start し直す。`ALREADY_EXISTS` は、同じ ID の接続が別のネットワークに残っているか、DNS 名がほかのコンテナと重なっている。名前が重なっていなければ、前に使っていたネットワークの記録を同じ節で見る
 - supervisor の stderr の `"event":"network_detach_skipped"`: start の失敗か監視の終わりに、コンテナがまだ動いているかもしれないので、切り離しを試していない（NET-1・SEC-1・#3074）。請求書を調べる前に、`fandhe-container state <id>` と記録の pid でプロセスの有無を見る。別の start が動かしているなら、その接続は使用中なので何もしない。プロセスが残っているだけなら `fandhe-container stop <id>` で止め、終わったことを確かめる。その後、記録が `created` なら start し直し、それ以外なら `delete` して同じ ID で作り直してから start する。同じネットワークの接続の残りは、その start が片付ける。それが `network_attachment_left` を出したら、上の項で見る
 - supervisor の stderr の `"event":"network_orphan_left"`: start の先頭で、もう動いていないほかのコンテナの接続を外そうとして、できなかったか、全部を調べ終える前に打ち切った（NET-1・REPAIR-4・#3074）。start 自体は続く。1 回の start で同じ `code` は 1 行だけなので、残りが 1 つとは限らない。残っているのは `<状態ルート>/@plugin-net/attached/` のファイルのどれかで、ファイル名がコンテナ ID、中身がネットワーク名（後ろに空白を挟んで付く `exited` は、コンテナのプロセスの終了を確かめた印）。同じネットワークの次の start がまた試すので、`TIMEOUT` は待てばよい。`RESOURCE_EXHAUSTED` は、このディレクトリの名前が 4096 個を超えていて途中で打ち切った。名前の数を調べ、コンテナ ID でない名前など、supervisor が作ったのではないファイルを除く。同じ行が続くときは、ファイル名の ID について、`code` ごとに上の `network_attachment_left` と同じ所を見る。残りを手で消した後、印のファイルは消さなくてよい（次の start が、残りが無いことを確かめて消す）。ただし、中身がネットワーク名として読めない印（途中で切れた `exited` など）は `INTERNAL` で毎回出て、同じ ID の start も断られる。その ID のコンテナが動いていないことと、その ID の残りが無いことを上と同じ所で確かめてから、そのファイルだけを消す
 - supervisor の stderr の `"event":"network_delete_failed"`: 最後の終了か start の失敗の後か、前と違うネットワークでの start の先頭に、使う者の居なくなったネットワークの削除を頼んだが、消せたか分からない（NET-1・REPAIR-4・#3074）。残ったのは、`<状態ルート>/@networks/<名前>/` に `realized` があり、`members/` が空のネットワークで、start の先頭で出たときは今のネットワークではなく前のものを指す。コンテナの終了コードと記録には影響しない。同じネットワークのコンテナを start すれば、残った bridge と nft テーブルをそのまま使い、最後の 1 つが終わるときにまた消すので、急いで片付ける必要はない。もう使わないネットワークなら `fandhe-container network rm <名前>` が `FAILED_PRECONDITION` で断るので、コンテナを 1 つ start して終わらせてから `network rm` する。それでも同じ行が続くときは、`<状態ルート>/@networks/<名前>/` に `realized.intent` が残っていれば「未完了の操作の記録」の A を見る。無ければ bridge に触る前に失敗しているので、`code` に応じて、`TIMEOUT` は同じ状態ルートのほかの操作が終わるのを待ち、`INTERNAL` は状態ルートのストレージ、`UNAVAILABLE`・`FAILED_PRECONDITION` は plugin-net の導入と、起動に使う socket の置き場の権限を直してから、同じように start して終わらせる
@@ -339,6 +339,15 @@ net の API で行うときは、`detach_member_recorded_after_reboot`（記録�
 4. 2 のコマンドが何も出さないことを確かめてから、状態ルートを消す
 
 umount だけして状態ルートを残しても、次の接続がまた bind するので支障は無い。
+
+## 使われていない DNS ヘルパーを止められないとき（NET-5・REPAIR-4・#5837）
+
+切り離しかネットワークの削除が `INTERNAL` の `failed to stop the unused dns helper: ...` で断り続けるか、接続の失敗の文言に `the dns helper was not stopped` が付く。コンテナの片付けは済んでいて、残っているのはヘルパーのプロセスか、その記録である。
+
+1. `<状態ルート>/@networks/<名前>/members/` が空であることを確かめる。**空でなければ、ヘルパーは使用中なので触らない**
+2. 文言の `(CODE)` を見る。`TIMEOUT` は、もう一度頼めば片付く。`FAILED_PRECONDITION` は、`user@<uid>.service` の下（ログインのセッションではなく user manager の下）から頼み直す。`DATA_LOSS` は `dns-helper` か `dns-helper.intent` が壊れていて、頼み直しても変わらない。3 へ進む
+3. `ps -eo pid,args` で、引数に `--dns-helper-stage2` と、この状態ルート・このネットワーク名の両方を持つプロセスを探し、あれば `kill <pid>` で止める。どちらかが違うものは別のネットワークのヘルパーなので止めない
+4. プロセスが無いことを確かめてから、`<状態ルート>/@networks/<名前>/` の `dns-helper`・`dns-helper.intent`・`dns.ctl` だけを消し、同じ要求を頼み直す
 
 ## 予約表の組み直しが不完全なとき（NET-3・REPAIR-4・REPAIR-5・#3362）
 

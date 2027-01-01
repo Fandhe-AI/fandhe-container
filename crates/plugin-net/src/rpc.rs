@@ -11,7 +11,7 @@
 //! - 公開つきの attach（NET-3・#3191。D11「接続の中の公開」）: 別の状態ルートが同じ受け口を同時に公開すると片方だけが成功し、
 //!   もう片方は `ALREADY_EXISTS`。nftables の更新が絶えず期限までに終わらなければ `TIMEOUT`。ホストのアプリが待ち受けている
 //!   ポートも `ALREADY_EXISTS`（文は `port is already in use on the host`）。どれも何も残さない
-//! - 未実装（REPAIR-3）: 空でない `publish` を送る製品の経路は無い
+//! - 未実装（REPAIR-3）: 空でない `publish` を送る supervisor の経路は、既定で無効の feature `net-plugin` の中にある（#5839）
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

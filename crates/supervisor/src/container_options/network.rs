@@ -16,6 +16,7 @@
 //! - rootful の bridge は、start が定義を照合して [`NetworkOptions::with_bridge`] で印を付け、plugin-net の netns へ参加する
 //!   (feature `net-plugin`。既定は無効。CLI の `create` はまだ受けない。#5839)。
 //! - `publish`(`-p`)は検証済みの [`PastaPortForwards`] として保持し、`pasta_attach` が pasta の引数へ連結する(NET-9・NET-3)。
+//!   rootful の bridge では `NetworkOptions::port_publishes` で写し、plugin-net の接続の要求に載せる(#5838)。
 //! - `add-host`・`dns` の hosts / resolv.conf への反映は start の手順 4b(`etc_files`。D9)。
 //!   種別の決定は [`NetworkOptions::etc_file_selection`]。ユーザー定義名(pasta 構成)は `--dns` の有無に依らず
 //!   resolv.conf を生成する(`--dns` が無ければ nameserver は [`PASTA_DEFAULT_NAMESERVER`]。D9・12.7)。
@@ -30,8 +31,7 @@ use fandhe_container_core::traits::types::{ErrorCode, TraitError};
 use fandhe_container_net::add_host_dns::resolv_conf::{MAX_DNS_SERVERS, ResolvConfPlan};
 use fandhe_container_net::add_host_dns::{AddHostEntry, parse_add_hosts, parse_ip_addr};
 use fandhe_container_net::error::{NetError, NetErrorCode};
-use fandhe_container_net::network::MAX_PORT_PUBLISHES;
-use fandhe_container_net::network::NetworkName;
+use fandhe_container_net::network::{MAX_PORT_PUBLISHES, NetworkName, PortPublish};
 use fandhe_container_net::network_mode::{NetworkChoice, NetworkMode};
 use fandhe_container_net::pasta::PastaPortForwards;
 
@@ -220,8 +220,7 @@ impl NetworkOptions {
 
     /// ユーザー定義名を、rootful の bridge への接続として扱う（NET-1・D12）。特権の経路で定義を照合した start だけが呼ぶ。
     ///
-    /// - エラー: ユーザー定義名でなければ `InvalidArgument`。`-p` があれば `Unimplemented`（bridge のポート公開は未実装。
-    ///   REPAIR-3・#5838。無視して起動しない）
+    /// - エラー: ユーザー定義名でないか、rootful で公開できない `-p`（`port_publishes`）があれば `InvalidArgument`
     pub fn with_bridge(mut self) -> Result<Self, TraitError> {
         if !matches!(self.selection, Some(NetworkSelection::Named(_))) {
             return Err(TraitError::new(
@@ -229,14 +228,28 @@ impl NetworkOptions {
                 "bridge requires a user-defined network",
             ));
         }
-        if !self.publish.is_empty() {
-            return Err(TraitError::new(
-                ErrorCode::Unimplemented,
-                "publishing ports on a bridge network is not supported yet",
-            ));
-        }
+        self.port_publishes()?;
         self.bridge = true;
         Ok(self)
+    }
+
+    /// `-p` を、rootful の公開（DNAT）の型へ写す（NET-1・NET-3・#5838）。plugin-net の受け口と同じ [`PortPublish::new`] で検証する。
+    ///
+    /// - エラー: 公開できないアドレスなら `InvalidArgument`。`0.0.0.0`・loopback と、アドレスの省略（文書の検証が
+    ///   `127.0.0.1` に決める）を含む。黙って別のアドレスで公開しない（SEC-1）
+    pub(crate) fn port_publishes(&self) -> Result<Vec<PortPublish>, TraitError> {
+        self.publish
+            .iter()
+            .map(|f| {
+                PortPublish::new(
+                    f.protocol(),
+                    f.listen_addr(),
+                    f.host_port(),
+                    f.container_port(),
+                )
+            })
+            .collect::<Result<_, _>>()
+            .map_err(|e| net_error_to_trait(&e))
     }
 
     /// 起動のたびに network plugin から netns を受け取る構成か（[`Self::with_bridge`]）。
@@ -382,9 +395,9 @@ mod tests {
         );
     }
 
-    /// NET-1・NET-12・REPAIR-3: bridge の構成は、`--dns` が無ければ resolv.conf を作らず、`-p` は無視せずに拒否する。
+    /// NET-1・NET-12: bridge の構成は、`--dns` が無ければ resolv.conf を作らない。
     #[test]
-    fn net1_3074_bridge_rejects_publish_and_has_no_default_nameserver() {
+    fn net1_3074_bridge_has_no_default_nameserver() {
         let sel = |dns: &[&str]| {
             let options = p(Some("web"), &["a:192.0.2.1"], dns).expect("parse");
             assert!(!options.is_bridge());
@@ -397,13 +410,45 @@ mod tests {
             sel(&["192.0.2.53"]),
             vec![EtcFileKind::Hosts, EtcFileKind::ResolvConf]
         );
-        let published = pp(Some("web"), &["8080:80"]).expect("parse");
-        let e = published.with_bridge().expect_err("publish");
-        assert_eq!(e.code(), ErrorCode::Unimplemented);
+    }
+
+    /// NET-1・NET-3・SEC-1・#5838: bridge の `-p` は、書いた順のまま公開の型へ写る。アドレスの省略と、公開できないアドレスは、
+    /// 1 件でもあれば全体を断る。
+    #[test]
+    fn net1_net3_5838_bridge_takes_only_ports_on_an_explicit_host_address() {
+        use fandhe_container_net::network::PortProtocol;
+        let bridged = |publish: &[&str]| {
+            let options = pp(Some("web"), publish).expect("parse").with_bridge()?;
+            assert!(options.is_bridge());
+            options.port_publishes()
+        };
+        let port = |proto, host, container| {
+            PortPublish::new(proto, [192, 0, 2, 10].into(), host, container).expect("publish")
+        };
+        assert_eq!(bridged(&[]), Ok(vec![]));
         assert_eq!(
-            e.message(),
-            "publishing ports on a bridge network is not supported yet"
+            bridged(&["192.0.2.10:8080:80", "192.0.2.10:53:5353/udp"]),
+            Ok(vec![
+                port(PortProtocol::Tcp, 8080, 80),
+                port(PortProtocol::Udp, 53, 5353)
+            ])
         );
+        for bad in [
+            "8080:80",
+            "127.0.0.1:8080:80",
+            "0.0.0.0:8080:80",
+            "127.0.0.2:8080:80",
+        ] {
+            let e = bridged(&["192.0.2.10:8081:80", bad]).expect_err(bad);
+            assert_eq!(
+                (e.code(), e.message()),
+                (
+                    ErrorCode::InvalidArgument,
+                    "host address must be an explicit unicast non-loopback address"
+                ),
+                "{bad}"
+            );
+        }
     }
 
     /// NET-1・REPAIR-4: ユーザー定義名でない指定（指定なし・`none`・`host`）には bridge の印を付けない。

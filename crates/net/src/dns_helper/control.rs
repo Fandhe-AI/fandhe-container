@@ -10,7 +10,7 @@
 //! - 送り手側: 記録を書いた側（`network::recorded` の attach）が `reload_dns_helper` で `Reload` を送り、`Loaded` を
 //!   [`DNS_RELOAD_ACK_TIMEOUT`]（2 秒。D15）まで待つ。来なければ attach を失敗にする。停止は
 //!   `ControlStopRequest` が `DnsHelperStopRequest` として `stop_recorded_dns_helper` に渡る
-//! - 呼び出し元の配線（0→1 の起動・1→0 の停止の呼び出し）は #5837・#3075。上流転送（`--dns`）は #3072
+//! - 0→1 の起動と 1→0 の停止は plugin-net が呼ぶ（rootless は #3075）。上流転送（`--dns`）は #3072
 //!
 //! # 構成
 //! - [`frame`]: 型付きの長さ接頭辞フレーム（OS 非依存）
@@ -35,9 +35,9 @@
 //!   D13 の実装（#3074 など）で bridge が本番に入ったとき）
 //! - 掃除経路も connect の前に lstat で種別と所有者を検査し、symlink・通常ファイル・他人所有は connect せず拒否する
 //!
-//! # 未実装（REPAIR-3）
-//! detach の後の `Reload` は送らない（古い名前は次の attach の `Reload` か 1→0 の停止で消える。残余は
-//! `network::recorded` の doc を参照）。
+//! # 呼び出し側の責務（REPAIR-3）
+//! attach の後の `Reload` は `network::recorded`、detach の後の `Reload` は plugin-net の `dns_stop` が送る。net の detach だけを
+//! 呼ぶ側では送られず、古い名前は次の attach の `Reload` か 1→0 の停止で消える。
 
 use std::time::Duration;
 

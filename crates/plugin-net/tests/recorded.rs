@@ -11,6 +11,7 @@ use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 use fandhe_container_core::observability::{OpName, OpRecorder};
@@ -18,6 +19,9 @@ use fandhe_container_core::traits::{
     AttachRequest, ContainerId, CreateNetworkRequest, DeleteNetworkRequest, DetachRequest,
     ErrorCode, IpCidr, NetworkName, NetworkPlugin as _,
 };
+use fandhe_container_net::dns_helper::DnsListenAddr;
+use fandhe_container_net::dns_helper::identity::read_identity;
+use fandhe_container_net::dns_helper::record::{DnsHelperIntent, DnsHelperRecord, HelperNonce};
 use fandhe_container_net::netlink_route::IpPrefix;
 use fandhe_container_net::network::{
     self, EndpointId, FailedAttachClaim, FailedCreateClaim, NetworkResourceNames, PortProtocol,
@@ -703,8 +707,9 @@ fn net1_5834_detach_reclaims_a_failed_attach_and_unblocks_the_network() {
         failure(ErrorCode::NotFound, "member not found")
     );
     assert_eq!(fx.reclaims(), (1, 0));
-    // 前の切り離しが削除の同期に失敗していた場合に備えて、「無い」と答える前に置き場を同期し直している。
-    let synced = (syncs.0 + 1, syncs.1);
+    // 前の切り離しが削除の同期に失敗していた場合に備えて、「無い」と答える前に、メンバーの記録の置き場と DNS ヘルパーの
+    // 記録の置き場を 1 回ずつ同期し直している。
+    let synced = (syncs.0 + 2, syncs.1);
     assert_eq!(fx.count("network.store.reclaim_sync"), synced);
     assert_eq!(fx.count("network.store.reclaim_write"), writes);
 
@@ -852,8 +857,8 @@ fn net1_5834_detach_changes_nothing_it_cannot_prove() {
     assert_eq!(fx.files(), before);
 }
 
-/// NET-1・ERR-1・#5834: 前の boot のネットワークでも、記録が何も無いコンテナの切り離しは、請求書の置き場を同期してから
-/// `NotFound` を返す。何も変えない。
+/// NET-1・ERR-1・#5834: 前の boot のネットワークでも、記録が何も無いコンテナの切り離しは、請求書と DNS ヘルパーの記録の
+/// 置き場を同期してから `NotFound` を返す。何も変えない。
 #[test]
 fn net1_5834_detach_after_reboot_without_records_is_not_found() {
     let fx = FailedAttach::before_reboot("reboot-none");
@@ -865,7 +870,7 @@ fn net1_5834_detach_after_reboot_without_records_is_not_found() {
     assert_eq!(fx.files(), before);
     assert_eq!(fx.count("network.member.detach_after_reboot"), (0, 1));
     assert_eq!(fx.count("network.member.detach_recorded"), (0, 0));
-    assert_eq!(fx.count("network.store.reclaim_sync"), (1, 0));
+    assert_eq!(fx.count("network.store.reclaim_sync"), (2, 0));
 }
 
 /// NET-1・SEC-1・ERR-1・#5834: 前の boot の確定記録の切り離しは、資源が無いことを確かめる権限が無ければ `PermissionDenied`。
@@ -1141,11 +1146,203 @@ fn net1_6068_network_is_not_absent_until_its_removal_is_synced() {
     };
     fail_syncs_of_for_test(&["@networks/web"]);
     assert!(fx.with_guard(|g| g.remove_realized()).is_err());
+    // DNS ヘルパーの記録も同じ置き場なので、止まったとも確かめられない（#5837）。
+    let unsynced = [
+        "failed to stop or reload the dns helper: injected sync failure (INTERNAL); retry the request",
+        "injected sync failure; the dns helper was not stopped or reloaded: injected sync failure (INTERNAL)",
+        "injected sync failure; the dns helper was not stopped or reloaded: injected sync failure (INTERNAL)",
+    ]
+    .map(|message| failure(ErrorCode::Internal, message));
     for _ in 0..2 {
-        let unsynced = failure(ErrorCode::Internal, "injected sync failure");
-        assert_eq!(answers(), [(); 3].map(|()| unsynced.clone()));
+        assert_eq!(answers(), unsynced);
     }
     fail_syncs_of_for_test(&[]);
     let absent = failure(ErrorCode::NotFound, ABSENT);
     assert_eq!(answers(), [(); 3].map(|()| absent.clone()));
+}
+
+/// 生きたプロセスを `web` の DNS ヘルパーとして記録し、pid を返す。制御 socket は持たないので、停止は SIGKILL になる。
+/// 止め損ねても 60 秒で終わる。本物のヘルパーは `bin_linux.rs` の実機前提の試験が見る。
+fn start_helper(fx: &FailedAttach) -> u32 {
+    // 停止が pidfd で回収するので、`wait` は呼ばない。
+    #[allow(clippy::zombie_processes)]
+    let pid = Command::new("sleep").arg("60").spawn().expect("sleep").id();
+    let (nonce, listen) = helper_id();
+    let identity = read_identity(pid).expect("identity");
+    let record = DnsHelperRecord::new(identity, nonce, listen).expect("record");
+    fx.with_guard(|g| g.write_dns_helper(&record).expect("write record"));
+    pid
+}
+
+fn helper_id() -> (HelperNonce, DnsListenAddr) {
+    let nonce = HelperNonce::new(GENERATION).expect("nonce");
+    let listen = DnsListenAddr::new("10.89.1.1".parse().expect("addr"), 53).expect("listen");
+    (nonce, listen)
+}
+
+/// ヘルパーのプロセスと、`dns-helper`・`dns-helper.intent` が残っているか。
+fn helper_left(fx: &FailedAttach, pid: u32) -> [bool; 3] {
+    let web = fx.root.0.join("@networks/web");
+    [
+        PathBuf::from(format!("/proc/{pid}")),
+        web.join("dns-helper"),
+        web.join("dns-helper.intent"),
+    ]
+    .map(|path| path.exists())
+}
+
+/// NET-5・REPAIR-4・D11: 確定記録のメンバーが居る間はヘルパーに触れず、居なくなれば切り離し・接続の失敗・削除のどれもが
+/// プロセスと記録を片付ける。ヘルパーが無ければ何もしない。
+#[test]
+fn net5_5837_dns_helper_is_stopped_once_no_member_is_left() {
+    let fx = FailedAttach::new("dns-stop");
+    let not_found = failure(ErrorCode::NotFound, "member not found");
+    let gone = [false; 3];
+    assert_eq!(detach(&fx.plugin, "web", "c9"), not_found);
+    assert_eq!(fx.count("dns.helper.stop"), (0, 0));
+
+    let used = member(&fx.pins());
+    fx.with_guard(|g| g.commit_member(&used).expect("commit member"));
+    let pid = start_helper(&fx);
+    // 動いているのに名前の読み直しに答えないので、切り離し済みとは答えない。
+    assert_eq!(
+        detach(&fx.plugin, "web", "c9"),
+        failure(
+            ErrorCode::Internal,
+            "failed to stop or reload the dns helper: dns control socket is missing \
+             (FAILED_PRECONDITION); retry the request"
+        )
+    );
+    assert_eq!(helper_left(&fx, pid), [true, true, false]);
+    assert_eq!(fx.count("dns.helper.stop"), (0, 0));
+    fx.with_guard(|g| assert!(g.remove_member(used.id()).expect("remove member")));
+
+    // 前の切り離しが止め損ねたヘルパーも、頼み直しの `NotFound` までに片付く。
+    assert_eq!(detach(&fx.plugin, "web", "c9"), not_found);
+    assert_eq!(helper_left(&fx, pid), gone);
+    assert_eq!(fx.count("dns.helper.stop"), (1, 0));
+
+    fx.save_claim(TOKEN, GENERATION, 0, true);
+    let pid = start_helper(&fx);
+    assert_eq!(
+        attach(&fx.plugin, &attach_request("web", FAILED)),
+        failure(
+            ErrorCode::FailedPrecondition,
+            "endpoint has a pending reclaim record"
+        )
+    );
+    assert_eq!(helper_left(&fx, pid), gone);
+
+    // 確定記録と同じ起動の意図記録は、候補を探さずに消える。
+    let pid = start_helper(&fx);
+    let (nonce, listen) = helper_id();
+    let web = network::NetworkName::new("web").expect("name");
+    let intent = DnsHelperIntent::new(web, nonce, listen);
+    fx.with_guard(|g| g.write_dns_helper_intent(&intent).expect("write intent"));
+    assert_eq!(detach(&fx.plugin, "web", FAILED), Ok(()));
+    assert_eq!(helper_left(&fx, pid), gone);
+
+    // その先の削除は、権限か bridge が無いので失敗する（成功までは `bin_linux.rs` が見る）。
+    let pid = start_helper(&fx);
+    let _ = delete(&fx.plugin, "web");
+    assert_eq!(helper_left(&fx, pid), gone);
+    assert_eq!(fx.count("dns.helper.stop"), (4, 0));
+}
+
+/// NET-5・ERR-1・REPAIR-5: 意図記録を片付けられない間は、記録のヘルパーだけを止め、切り離しを「済んだ」と答えず、
+/// ネットワークも削除しない。接続の失敗は元のコードを保つ。原因が消えた後の切り離しで片付く。
+#[test]
+fn net5_5837_unfinished_dns_helper_start_is_reported_and_kept() {
+    let fx = FailedAttach::new("dns-intent");
+    fx.save_claim(TOKEN, GENERATION, 0, true);
+    let pid = start_helper(&fx);
+    let path = fx.root.0.join("@networks/web/dns-helper.intent");
+    let mut new = std::fs::OpenOptions::new();
+    let mut broken = new
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("intent");
+    broken.write_all(b"broken").expect("write intent");
+
+    let (code, message) =
+        attach(&fx.plugin, &attach_request("web", FAILED)).expect_err("pending claim");
+    assert_eq!(code, ErrorCode::FailedPrecondition, "{message}");
+    assert!(
+        message.starts_with(
+            "endpoint has a pending reclaim record; the dns helper was not stopped or reloaded: "
+        ) && message.ends_with(" (DATA_LOSS)"),
+        "{message}"
+    );
+    assert_eq!(helper_left(&fx, pid), [false, false, true]);
+
+    // 削除の失敗が停止から来たものなら、コードは `Internal` で、切り離しと同じ文言になる。
+    for answer in [
+        detach(&fx.plugin, "web", FAILED),
+        detach(&fx.plugin, "web", FAILED),
+        delete(&fx.plugin, "web"),
+    ] {
+        let (code, message) = answer.expect_err("intent is kept");
+        assert_eq!(code, ErrorCode::Internal, "{message}");
+        assert!(
+            message.starts_with("failed to stop or reload the dns helper: ")
+                && message.ends_with(" (DATA_LOSS); retry the request"),
+            "{message}"
+        );
+        assert_eq!(fx.left(), [false; 3]);
+    }
+    assert!(fx.root.0.join("@networks/web/realized").exists());
+    assert!(path.exists());
+
+    std::fs::remove_file(&path).expect("remove intent");
+    assert_eq!(
+        detach(&fx.plugin, "web", FAILED),
+        failure(ErrorCode::NotFound, "member not found")
+    );
+}
+
+/// NET-5・REPAIR-4・#6068: ヘルパーの記録を消した後の同期に失敗したら、同期が通るまで、記録が見えないことを「止まった」と
+/// 読まない。切り離しと削除は `Internal`、接続の失敗は元のコードを保つ。使うメンバーが居る間は同期を求めない。
+#[test]
+fn net5_5837_dns_helper_is_not_stopped_until_its_removal_is_synced() {
+    let _fault = SyncFault::on_this_thread();
+    let fx = FailedAttach::new("dns-unsynced");
+    fx.save_claim(TOKEN, GENERATION, 0, true);
+    let pid = start_helper(&fx);
+    let not_found = failure(ErrorCode::NotFound, "member not found");
+    let pending = "endpoint has a pending reclaim record";
+    let refused = || attach(&fx.plugin, &attach_request("web", FAILED));
+
+    fail_syncs_of_for_test(&["@networks/web"]);
+    // 1 回目は記録を消した同期に、2 回目からは見えない記録の同期のやり直しに失敗する。
+    for answer in [
+        detach(&fx.plugin, "web", "c9"),
+        detach(&fx.plugin, "web", "c9"),
+        delete(&fx.plugin, "web"),
+    ] {
+        assert_eq!(
+            answer,
+            failure(
+                ErrorCode::Internal,
+                "failed to stop or reload the dns helper: injected sync failure (INTERNAL); retry the request"
+            )
+        );
+    }
+    assert_eq!(helper_left(&fx, pid), [false; 3]);
+    let unsynced = "the dns helper was not stopped or reloaded: injected sync failure (INTERNAL)";
+    assert_eq!(
+        refused(),
+        failure(
+            ErrorCode::FailedPrecondition,
+            &format!("{pending}; {unsynced}")
+        )
+    );
+    fail_syncs_of_for_test(&[]);
+    assert_eq!(detach(&fx.plugin, "web", "c9"), not_found);
+    assert_eq!(refused(), failure(ErrorCode::FailedPrecondition, pending));
+
+    fx.with_guard(|g| g.commit_member(&member(&fx.pins())).expect("commit member"));
+    fail_syncs_of_for_test(&["@networks/web"]);
+    assert_eq!(detach(&fx.plugin, "web", "c9"), not_found);
 }

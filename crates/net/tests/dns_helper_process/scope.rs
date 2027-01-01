@@ -467,6 +467,27 @@ fn while_privileged(n: &NetworkLockGuard<'_>, exe: &Path, root: &Path) {
     assert!(why.contains("unexpected capabilities"), "{why}");
 }
 
+/// 段 1 が終わらなければ、渡した期限で打ち切る（REPAIR-5・D15）。段ごとの 2 秒の期限は待たず、意図記録は回収のために残す。
+fn stuck(exe: &Path) {
+    let tmp = Tmp::new("scope-stuck");
+    let (store, name) = setup(&tmp);
+    let fake = tmp.0.join("stuck-systemd-run");
+    script(&fake, "exec sleep 30\n");
+    let g = store.lock_global_exclusive().expect("global");
+    let n = g.lock_network(&name).expect("net");
+    let (timeout, started) = (Duration::from_millis(300), Instant::now());
+    let listen = DnsListenAddr::new("127.0.0.1".parse().expect("addr"), 0).expect("listen");
+    let launched =
+        spawn_detached_dns_helper_in_scope(&n, &fake, exe, listen, timeout, &NoopNetOpRecorder);
+    let took = started.elapsed();
+    assert_eq!(launched.expect_err("stuck").code(), NetErrorCode::Timeout);
+    assert!(
+        (timeout..Duration::from_millis(1500)).contains(&took),
+        "{took:?}"
+    );
+    assert_eq!(n.read_dns_helper().expect("read"), None);
+}
+
 /// 起動元の scope が消えた後もヘルパーが [`HELPERS_SLICE`] の下の別の scope で応答し、記録で止めると scope も消える。
 /// その間に、起動の途中で残った別のヘルパーを回収する（[`leftover`]）。
 /// scope へ移さない偽の `systemd-run` では、段 1 が居場所を理由に断り、ヘルパーは残らない。
@@ -528,9 +549,10 @@ pub fn real(exe: &Path) {
     let why = std::fs::read_to_string(tmp.0.join("fake-systemd-run.err")).expect("stderr");
     assert!(why.contains(MISPLACED), "{why}");
     assert_eq!(n.read_dns_helper().expect("read"), None);
+    stuck(exe);
     privileged_port(exe);
     println!(
         "dns_helper_process: scope_real ok outlives_launcher=true leftover=recovered unmoved=refused \
-         capabilities=dropped"
+         stuck=timeout capabilities=dropped"
     );
 }

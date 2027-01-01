@@ -2276,13 +2276,12 @@ jobs:
             --libtest-ignored --libtest-module "${m}" \
             --select '^test [A-Za-z0-9_:]+ \.\.\. ' --min 2 --summary
 
-      # `crates/net/src/nftables_batch/socket.rs` の lib 内 `#[ignore]` の実機前提テスト 2 件（NET-3・SEC-1・REPAIR-12）。
-      # - net3_3068_…: nft ソケットの世代が「開いたスレッドの netns」に従うこと（#3068・#3356）
-      # - net3_3191_…: 古い版番号の投入をカーネルが断り、ルールが入らないこと（NET-11・#3191）
+      # net の nft ソケットの世代が「開いたスレッドの netns」に従うことの実機前提テスト 1 件（`crates/net/src/nftables_batch/socket.rs`
+      # の lib 内 `#[ignore]` 試験 net3_3068_socket_generation_follows_opening_thread。NET-3・SEC-1・REPAIR-12・#3068・#3356）。
       # スレッドの `unshare(CLONE_NEWNET)` には、そのスレッドの netns を所有する user namespace での CAP_SYS_ADMIN が要る。
       # `unshare -r` だけだと netns は init user namespace 所有のままで EPERM になるため、`-r -n` で包む（新しい netns が
       # 新しい user namespace の所有になり、その中の root が権限を持つ）。上で緩和した sysctl を使い回し、sudo・新しい
-      # check-run・permissions は増やさない。バッチは試験が作る netns の中だけで送る。`--ignored` が届かなくても
+      # check-run・permissions は増やさない。試験はバッチを送らずホストの nftables に触れない。`--ignored` が届かなくても
       # exit 0 になるため、成功行を試験ソースから導出して照合する（`--libtest-module`）。
       - name: net の socket 世代の namespace 試験のビルド（バイナリの特定。NET-3・SEC-1・#3356）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
@@ -2309,12 +2308,36 @@ jobs:
           m='nftables_batch::socket::tests'
           scripts/run-with-deadline.sh --name net_socket_generation_ns --deadline 240 --log "${log}" -- \
             unshare -r -n -- "${NET_LIB_TEST_BIN}" --ignored --exact \
-              "${m}::net3_3068_socket_generation_follows_opening_thread" \
-              "${m}::net3_3191_stale_generation_is_rejected_by_kernel"
+              "${m}::net3_3068_socket_generation_follows_opening_thread"
           scripts/check-success-lines.sh --name net_socket_generation_ns \
             --src crates/net/src/nftables_batch/socket.rs --log "${log}" \
             --libtest-ignored --libtest-module "${m}" \
             --select '^test [A-Za-z0-9_:]+ \.\.\. ' --summary
+
+      # nf_tables のバッチの実機前提テスト 4 件（`crates/net/tests/nftables_batch_privileged.rs`。NET-3・NET-10・NET-11・
+      # SEC-1・#307・#3191）。古い版番号の投入をカーネルが断り、ルールが入らないことを含む。試験は親プロセスの netns を
+      # 読んで隔離を確かめるので、`unshare -r --fork` を親に残してから `unshare -n` で包む（`-r -n` の 1 段では親が別の
+      # user namespace になり読めない）。上で緩和した sysctl を使い回し、sudo・新しい check-run・permissions は増やさない。
+      - name: net の nf_tables バッチの試験の実行（実機前提テスト・--ignored。NET-3・NET-11・SEC-1・#3191）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/net-nft-batch-build.json"
+          cargo test -p fandhe-container-net --test nftables_batch_privileged --no-run \
+            --message-format=json > "${json}"
+          sel='select(.profile.test == true and .target.name == "nftables_batch_privileged") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::net nftables_batch_privileged test binary not uniquely identified" >&2
+            exit 1
+          fi
+          log="${RUNNER_TEMP}/net_nft_batch.log"
+          scripts/run-with-deadline.sh --name net_nft_batch --deadline 150 --log "${log}" -- \
+            unshare -r --fork -- unshare -n -- "${bins}" --ignored
+          scripts/check-success-lines.sh --name net_nft_batch \
+            --src crates/net/tests/nftables_batch_privileged.rs --log "${log}" \
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 4 --summary
 
       # 名前を変えられた veth・bridge の切り離しと削除の実機前提テスト 2 件
       # （`crates/net/tests/network_detach_renamed_veth.rs`。NET-1・SEC-1・REPAIR-4・#6069）。

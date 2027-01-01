@@ -582,61 +582,6 @@ mod tests {
         assert_eq!(main_sock.host_generation().unwrap().netns(), main_ns);
     }
 
-    /// NET-3・NET-11・SEC-1: 実カーネルで、古い版番号の投入は `Changed` でルールが 1 つも入らず、今の版番号なら
-    /// 入る。空のまとまりも同じ版で判定され、版は進まない。別の netns の更新でも版は動かない。
-    /// 実行方法は docs/verification/real-machine-tests.md（上の世代の試験と同じ項目）。
-    #[test]
-    #[ignore = "needs CAP_SYS_ADMIN and CAP_NET_ADMIN (unshare --map-root-user --net)"]
-    fn net3_3191_stale_generation_is_rejected_by_kernel() {
-        use crate::nftables_batch::{ChainCreate, TableCreate};
-        use crate::nftables_rules::{NftRuleExprs, RuleCreate};
-        const T: Duration = Duration::from_secs(10);
-
-        // 並列に走るほかの試験が版を進めないよう、試験ごとに新しい netns を使う。
-        fn in_new_netns<R: Send + 'static>(
-            f: impl FnOnce(NetlinkNetfilterSocket) -> R + Send + 'static,
-        ) -> R {
-            std::thread::spawn(|| {
-                crate::sys::unshare_net().unwrap();
-                f(NetlinkNetfilterSocket::open().unwrap())
-            })
-            .join()
-            .unwrap()
-        }
-        // テーブル・チェイン・ルール 1 件を 1 バッチで入れる。
-        fn install(b: &mut NftBatch, table: &str) -> Result<(), NetError> {
-            let (t, c, f) = (NftName::new(table)?, NftName::new("c")?, NftFamily::Ipv4);
-            b.push_with(|seq| TableCreate::new(f, t.clone()).build(seq))?;
-            b.push_with(|seq| ChainCreate::regular(f, t.clone(), c.clone()).build(seq))?;
-            let rule = RuleCreate::new(f, t.clone(), c.clone(), NftRuleExprs::new());
-            b.push_with(|seq| rule.build(seq))?;
-            Ok(())
-        }
-
-        in_new_netns(|s| {
-            let rules = |table| {
-                let req = RuleDump::new(NftFamily::Ipv4, NftName::new(table).unwrap());
-                s.dump_rules(&req, T).unwrap().len()
-            };
-            let stale = s.generation(T).unwrap();
-            s.send_batch_at(stale, T, |b| install(b, "a")).unwrap();
-            let current = s.generation(T).unwrap();
-            assert_ne!(current, stale);
-
-            let changed = Err(NftGenerationError::Changed);
-            let got = s.send_batch_at(stale, T, |b| install(b, "b"));
-            assert_eq!(got.map(|_| ()), changed);
-            assert_eq!((rules("a"), rules("b")), (1, 0));
-            assert_eq!(s.sync_generation(stale, T), changed);
-            assert_eq!(s.sync_generation(current, T), Ok(()));
-            in_new_netns(|other| other.send_batch(T, |b| install(b, "a")).unwrap());
-            assert_eq!(s.generation(T).unwrap(), current);
-
-            s.send_batch_at(current, T, |b| install(b, "b")).unwrap();
-            assert_eq!(rules("b"), 1);
-        });
-    }
-
     use crate::instrument::NetOpOutcome;
     use crate::instrument::testing::Collect;
     use crate::netlink::{NLM_F_ACK, NLM_F_REQUEST, NLMSG_ERROR, NlMsgBuilder};

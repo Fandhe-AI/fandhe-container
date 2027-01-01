@@ -363,6 +363,19 @@ impl Host {
         String::from_utf8(line).expect("utf8")
     }
 
+    /// 失敗した start の知らせが 1 行だけで、回収より先に `-p` を見るように伝えること（NET-3・REPAIR-4・#6169）。
+    fn assert_told_to_check_publish_first(&self, id: &str, code: &str) {
+        let log = self.log(id);
+        let told: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("network_attachment_left"))
+            .collect();
+        let want = format!(
+            r#"stderr {{"component":"supervisor","event":"network_attachment_left","code":"{code}","detail":"the network attachment, or records of an unfinished network creation, may remain; if a start with -p failed, first check that each host address exists on this host and each host port is free; then start the container again, or another one on the same network if this one has stopped, or see docs/setup/network-reclaim-recovery.md"}}"#
+        );
+        assert_eq!(told, [want], "{log}");
+    }
+
     /// 本番と同じ引数でランチャーから start し、報告の 1 行を待つ。
     fn launch(&self, id: &str) -> (Running, Vec<u8>) {
         let log = self.work.join(format!("{id}.stderr"));
@@ -669,6 +682,8 @@ impl Drop for Running {
 }
 
 /// ホストの外の相手。自分だけの network namespace から、ホスト（試験の namespace）へ経路を持つ。
+///
+/// namespace を持つ `cat` は、試験が握る標準入力のパイプが閉じるまで生きる。試験が強制終了しても残らない（REPAIR-12）。
 struct Peer(Child);
 
 impl Peer {
@@ -679,8 +694,8 @@ impl Peer {
         // 製品は変えない設定。新しい namespace の初期値は環境で違う。
         std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").expect("ip_forward");
         let mut holder = Command::new("unshare");
-        holder.args(["--net", "--", "sleep", "170"]);
-        let peer = Self(holder.stdin(Stdio::null()).spawn().expect("unshare"));
+        holder.args(["--net", "--", "cat"]);
+        let peer = Self(holder.stdin(Stdio::piped()).spawn().expect("unshare"));
         let pid = peer.0.id().to_string();
         let ns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/net")).expect("ns");
         wait_until("the peer namespace", || {
@@ -858,6 +873,7 @@ fn net1_net3_5838_real_published_ports_live_with_the_container() {
     let peer = Peer::join();
     host.create("c1", &["192.0.2.10:18080:8080", "192.0.2.10:53:5353/udp"]);
     host.create("c2", &["192.0.2.10:18081:8080", "192.0.2.10:18080:8080"]);
+    host.create("c3", &["192.0.2.99:18082:8080"]);
     let c1 = host.start("c1");
     c1.assert_reachable();
     let rules = [
@@ -881,9 +897,22 @@ fn net1_net3_5838_real_published_ports_live_with_the_container() {
     assert_eq!((host.inventory(), host.realized(), port_rules()), before);
     assert_eq!(peer.connect(18080), REACHED);
     assert_eq!(peer.connect(18081), REFUSED, "nothing of c2 is published");
+    host.assert_told_to_check_publish_first("c2", "ALREADY_EXISTS");
+
+    // ホストに無いアドレス。残るのは終了済みの印だけで、次の c2 の start が片付ける。
+    assert_eq!(
+        host.start_fails("c3"),
+        "FCSUP1 ERR FAILED_PRECONDITION 5 network plugin rejected the request\n"
+    );
+    let mut with_mark = before.0;
+    with_mark.push("mark c3".to_owned());
+    with_mark.sort();
+    assert_eq!(host.inventory(), with_mark);
+    assert_eq!((host.realized(), port_rules()), (before.1, before.2));
+    host.assert_told_to_check_publish_first("c3", "FAILED_PRECONDITION");
 
     c1.finish(true);
-    assert_eq!(host.inventory(), NOTHING);
+    assert_eq!(host.inventory(), ["mark c3"]);
     assert_eq!(port_rules(), NOTHING);
     assert_eq!(peer.connect(18080), REFUSED);
 

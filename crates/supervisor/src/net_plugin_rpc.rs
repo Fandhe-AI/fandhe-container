@@ -55,7 +55,8 @@ const ROUND_SETTLE: Duration = PLUGIN_REAP_TIMEOUT;
 /// [`NetPluginClient::attach`] の期限のうち、失敗の後の切り離しに取り分ける長さ（往復 3 秒と回収 2 秒）。
 const DETACH_RESERVE: Duration = Duration::from_secs(5);
 
-/// plugin-net に渡す capability（SEC-1・#3074）。処理ごとの内訳は docs/design/network-wiring.md D13「plugin に渡す権限」。
+/// plugin-net にいつも渡す 2 件の capability（SEC-1・#3074）。
+/// 処理ごとの内訳は docs/design/network-wiring.md D13「plugin に渡す権限」。
 ///
 /// - `CAP_NET_ADMIN`: bridge・veth・アドレス・経路（netlink）と nftables
 /// - `CAP_SYS_ADMIN`: netns の作成（`unshare`）と、pin の bind mount・umount

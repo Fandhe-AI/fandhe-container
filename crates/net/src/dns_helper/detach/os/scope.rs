@@ -338,9 +338,7 @@ mod tests {
     #[test]
     fn net7_5837_listing_is_complete_or_fails() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!("fc-dnsh-cg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir(&root).expect("mkdir");
+        let root = crate::netns::tests::scratch_dir("dnsh-cg");
         let list = |timeout: Duration| {
             let got = helper_pids_under(&root, OWN, 1000, Instant::now() + timeout);
             got.map(|mut pids| {

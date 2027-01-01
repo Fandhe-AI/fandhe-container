@@ -2363,7 +2363,7 @@ jobs:
             --src crates/net/tests/network_detach_renamed_veth.rs --log "${log}" \
             --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 2 --summary
 
-      # 別の状態ルートとの同時の公開の実機前提テスト 4 件
+      # 別の状態ルートとの同時の公開と、ホストで待ち受け中のポートへの公開の実機前提テスト 5 件
       # （`crates/net/tests/publish_race_userns.rs`。NET-3・NET-11・SEC-1・REPAIR-5・#3191）。
       # 試験が自分を `unshare -rnm` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。
       # sudo・新しい check-run・permissions は増やさない。
@@ -2385,7 +2385,7 @@ jobs:
           scripts/run-with-deadline.sh --name net_publish_race --deadline 150 --log "${log}" -- "${bins}" --ignored
           scripts/check-success-lines.sh --name net_publish_race \
             --src crates/net/tests/publish_race_userns.rs --log "${log}" \
-            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 4 --summary
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 5 --summary
 
       # bridge の所有トークンの実機前提テスト（`crates/net/tests/bridge_owner_token_privileged.rs`。NET-1・NET-4・#1925・#6082）。
       # 試験は euid 0 と `unshare --net` を要するので `unshare -r` で包み、上で緩和した sysctl を使い回す。

@@ -578,6 +578,25 @@ mod tests {
             .unwrap();
         assert_eq!(moved.netns(), other_ns);
         assert_ne!(moved, main_sock.host_generation().unwrap());
+        // ホストの待ち受けの照合は、呼んだスレッドの namespace を読む（メインスレッドのものではない）。
+        // ソケットが別の namespace のものなら断る（#3191）。
+        let scan = |nft: &NetlinkNetfilterSocket| {
+            use crate::network::publish::{PortProtocol, PortPublish};
+            let host = std::net::Ipv4Addr::new(192, 0, 2, 10);
+            let port = PortPublish::new(PortProtocol::Udp, host, 8080, 80).unwrap();
+            let deadline = Deadline::after(Duration::from_secs(1));
+            crate::network::host_listeners::scan_in_use(nft, &[port], &deadline)
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                crate::sys::unshare_net().unwrap();
+                let _app = std::net::UdpSocket::bind("0.0.0.0:8080").unwrap();
+                assert_eq!(scan(&NetlinkNetfilterSocket::open().unwrap()), Ok(true));
+                let foreign = scan(&main_sock).unwrap_err();
+                assert_eq!(foreign.code(), NetErrorCode::FailedPrecondition);
+            });
+        });
+        assert_eq!(scan(&main_sock), Ok(false));
         // `/proc/self`（メインスレッド）の値には戻らない。
         assert_eq!(main_sock.host_generation().unwrap().netns(), main_ns);
     }

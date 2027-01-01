@@ -88,6 +88,7 @@ pub mod attach_claim;
 mod attach_fault;
 pub mod delete;
 mod host_addr;
+pub(crate) mod host_listeners;
 pub mod ipam;
 pub mod listener_dump;
 mod masquerade;
@@ -1762,6 +1763,9 @@ pub(crate) trait AttachOps {
     /// （読み取り専用。NET-3）。`ports.reserve` の前に呼び、他の状態ルートが公開済みの受け口との
     /// 衝突を検出する。`ports` が空の接続では呼ばない。
     fn published_listeners(&self) -> Result<PublishedListeners, NetError>;
+    /// `ports` のどれかをホストのソケットが待ち受けているか（読み取り専用。NET-3・#3191）。`ports.reserve` の
+    /// 直前に 1 回だけ呼ぶ。`ports` が空の接続では呼ばない。
+    fn host_ports_in_use(&self, ports: &[PortPublish]) -> Result<bool, NetError>;
     /// `table` の `prerouting` / `output` へ DNAT ルールを 1 バッチで投入する。
     /// 戻り値は `ports` と同じ順の `(prerouting, output)` のルールハンドル（echo 応答。NET-3）。
     fn publish_ports(
@@ -2092,7 +2096,8 @@ fn attach_with_source<O: AttachOps>(
     // 接続を失敗させる（nft は重複ルールを拒否せず、後から入れた公開が機能しないため）。予約表は
     // 状態ルートごとのため、先にカーネルの `fandhe_net_*` の DNAT を dump して他の状態ルートが公開済みの
     // 受け口との衝突も検出する（NET-3。投入のときにもう一度照合する。`listener_dump`）。
-    // 公開先がホスト自身のアドレスであることも、同じく投入の前に確かめる（NET-1。`host_addr`）。
+    // 公開先がホスト自身のアドレスであることと、ホストのアプリが待ち受けていないことも、同じく予約の前に
+    // 確かめる（NET-1・NET-3。`host_addr`・`host_listeners`）。
     let reserved = if spec.ports.is_empty() {
         Ok(())
     } else {
@@ -2103,6 +2108,8 @@ fn attach_with_source<O: AttachOps>(
             .and_then(|published| {
                 listener_dump::ensure_no_listener_conflict(&published, &spec.ports)
             })
+            .and_then(|()| ops.host_ports_in_use(&spec.ports))
+            .and_then(host_listeners::ensure_not_in_use)
             .and_then(|()| ports.reserve(&spec.network, &spec.endpoint, &spec.ports))
     };
     if let Err(e) = reserved {
@@ -2323,7 +2330,8 @@ impl std::error::Error for PublishPortsError {}
 /// 再確認（取り違えの多層防御）→ 公開先がホスト自身のアドレスかの確認（`dump` の 1 つ目。違えば
 /// `FailedPrecondition`。NET-1。`host_addr`）→ カーネルの `fandhe_net_*` の DNAT の dump と照合（`dump` の 2 つ目。他の状態ルートが
 /// 公開済みの受け口との衝突は `AlreadyExists`、dump の失敗・上限超過・期限切れもここで失敗にする。
-/// NET-3）→ 受け口の予約（衝突は `AlreadyExists`。この時点では何も変えない）→
+/// NET-3）→ ホストのアプリが待ち受けているポートかの確認（`dump` の 3 つ目。待ち受け中なら `AlreadyExists`。
+/// `host_listeners`）→ 受け口の予約（衝突は `AlreadyExists`。この時点では何も変えない）→
 /// DNAT の 1 バッチ投入。dump の失敗では予約に触れず、投入もしない（`rules_unknown = false`）。確定的な失敗（`Aborted` / `NotSent`）では今回の予約だけを戻し、結果不明では
 /// 予約を保持する。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -2333,7 +2341,7 @@ pub(crate) fn publish_ports_with(
         Ipv4Addr,
         &[PortPublish],
     ) -> Result<Vec<RuleHandlePair>, NftApplyFailure>,
-    dump: impl FnOnce() -> Result<(HostIpv4Addrs, PublishedListeners), NetError>,
+    dump: impl FnOnce() -> Result<(HostIpv4Addrs, PublishedListeners, bool), NetError>,
     network: &CreatedNetwork,
     endpoint: &EndpointId,
     container_addr: IpPrefix,
@@ -2374,9 +2382,10 @@ pub(crate) fn publish_ports_with(
             "container address is outside the network subnet",
         )));
     }
-    let (host, published) = dump().map_err(known)?;
+    let (host, published, in_use) = dump().map_err(known)?;
     host.ensure_publishable(ports).map_err(known)?;
     listener_dump::ensure_no_listener_conflict(&published, ports).map_err(known)?;
+    host_listeners::ensure_not_in_use(in_use).map_err(known)?;
     registry
         .reserve(&network.name, endpoint, ports)
         .map_err(known)?;
@@ -2449,6 +2458,9 @@ fn publish_failed(
 /// 照合し、その間にルールセットが変わればやり直す。照会・投入・やり直しは `timeout` の 1 つの期限を共有し、変わり続けて
 /// 終わらなければ、何も入れず予約も戻して `Timeout` を返す（#3191）。
 ///
+/// 予約の前に 1 回、ホストのアプリが同じポートで待ち受けていないかも確かめ、いれば `AlreadyExists` で断る。
+/// `nft` を開いた netns にいるスレッドから呼ぶこと（違えば `FailedPrecondition`。`host_listeners`）。
+///
 /// # 未実装範囲（REPAIR-3）
 /// [`PublishedPort`] のプロセス再起動後の復元は、記録つきの経路（`recorded` の attach が `members/<id>` に記録する）
 /// だけ。この関数単独の結果は記録されず、記録の無い公開は `delete_network` がテーブルごと解放する。
@@ -2468,7 +2480,9 @@ pub fn publish_container_ports<N>(
         |table, addr, ports| send_dnat_batch(nft, &deadline, table, addr, ports),
         || {
             let host = host_addr::scan_host_ipv4_addrs(route, &deadline)?;
-            Ok((host, listener_dump::settled_listeners(nft, &deadline)?))
+            let published = listener_dump::settled_listeners(nft, &deadline)?;
+            let in_use = host_listeners::scan_in_use(nft, ports, &deadline)?;
+            Ok((host, published, in_use))
         },
         network,
         &container.endpoint,
@@ -2696,6 +2710,11 @@ impl AttachOps for LinuxAttachOps<'_> {
         published_dnat_listeners(self.nft, self.publish_timeout())
     }
 
+    fn host_ports_in_use(&self, ports: &[PortPublish]) -> Result<bool, NetError> {
+        let deadline = crate::sys::Deadline::after(self.publish_timeout());
+        host_listeners::scan_in_use(self.nft, ports, &deadline)
+    }
+
     fn publish_ports(
         &self,
         table: &NftName,
@@ -2765,6 +2784,8 @@ fn send_dnat_batch(
 /// ポート公開の受け口は投入前に `ports`（全ネットワークで共有する [`PortRegistry`]）へ予約し、他のコンテナ・
 /// ネットワークが公開済みなら `AlreadyExists` で失敗させる（共有予約ファイル使用時は、そのサイズ上限超過の
 /// `ResourceExhausted`・破損の `Internal`・ロック待ち期限切れの `Timeout` でも失敗させる。[`PortRegistry`]）。
+/// 予約の前に、ホストのアプリが同じポートで待ち受けていないかも確かめ、いれば `AlreadyExists` で断る。公開があるときは、
+/// `nft` を開いた netns にいるスレッドから呼ぶこと（違えば `FailedPrecondition`。`host_listeners`。記録つき版も同じ）。
 /// 失敗時は自分が作った veth と netns と IPAM の払い出し・受け口の予約を戻し、結果を [`ContainerAttachError::rollback`] で返す。
 /// ただし DNAT バッチの結果が不明な場合は、残ったルールが再利用先へ転送しないよう IPAM のアドレスと受け口の予約を
 /// 保持する（quarantine。`AttachResource::Address`・`PortRules` を `Unknown` で報告）。
@@ -4244,6 +4265,8 @@ mod attach_tests {
         kernel_listeners: PublishedListeners,
         /// dump の失敗（原因）。
         fail_scan: Option<NetErrorCode>,
+        /// ホストのソケットの照会の応答（None は待ち受けなし。NET-3）。
+        ports_in_use: Option<Result<bool, NetErrorCode>>,
     }
 
     impl Fake {
@@ -4429,6 +4452,10 @@ mod attach_tests {
                 Some(c) => Err(err(c)),
                 None => Ok(self.kernel_listeners.clone()),
             }
+        }
+        fn host_ports_in_use(&self, _: &[PortPublish]) -> Result<bool, NetError> {
+            self.rec("scan_host_ports");
+            self.ports_in_use.unwrap_or(Ok(false)).map_err(err)
         }
         fn publish_ports(
             &self,
@@ -5232,8 +5259,8 @@ mod attach_tests {
     /// attach 後の公開へ渡す照会の応答。ホストは `port()` の公開先を持つ。
     fn kernel(
         published: PublishedListeners,
-    ) -> Result<(HostIpv4Addrs, PublishedListeners), NetError> {
-        Ok((HostIpv4Addrs::documentation_host(), published))
+    ) -> Result<(HostIpv4Addrs, PublishedListeners, bool), NetError> {
+        Ok((HostIpv4Addrs::documentation_host(), published, false))
     }
 
     fn spec_with_ports(id: &str, ports: Vec<PortPublish>) -> ContainerAttachSpec {
@@ -5678,6 +5705,57 @@ mod attach_tests {
         }
     }
 
+    /// NET-3・SEC-1・#3191: ホストのアプリが待ち受けているポートへの公開は、接続と同時でも後からでも `AlreadyExists`。
+    /// 照会の失敗もそのまま返す。どちらも予約も投入もせず、接続なら veth・netns・アドレスを戻す。
+    #[test]
+    fn net3_3191_publish_rejects_a_port_in_use_on_the_host() {
+        let used = "port is already in use on the host";
+        for (answer, code, message) in [
+            (Ok(true), NetErrorCode::AlreadyExists, used),
+            (
+                Err(NetErrorCode::Timeout),
+                NetErrorCode::Timeout,
+                "injected",
+            ),
+        ] {
+            let fake = Fake {
+                ports_in_use: Some(answer),
+                ..Default::default()
+            };
+            let (mut pool, mut reg) = (ipam(), PortRegistry::new());
+            let sp = spec_with_ports("c1", vec![port(8080)]);
+            let e = attach_container_with(&fake, &sp, &mut pool, &mut reg).unwrap_err();
+            assert_eq!(
+                (e.step, e.code(), e.error.message()),
+                (AttachStep::PublishPorts, code, message)
+            );
+            assert!(e.rollback.leftover.is_empty());
+            assert_eq!(e.rollback.removed.len(), 2, "veth and netns are removed");
+            assert!(!fake.calls().iter().any(|c| c.starts_with("publish")));
+            // 公開の無い接続では照会しない。
+            attach_container_with(&fake, &spec("c2"), &mut pool, &mut reg).unwrap();
+            let scans = |c: &&String| *c == "scan_host_ports";
+            assert_eq!(fake.calls().iter().filter(scans).count(), 1);
+            assert_eq!((pool.allocated_count(), reg.len()), (1, 0));
+
+            let e = super::publish_ports_with(
+                |_, _, _| panic!("must not publish"),
+                || {
+                    let (host, published, _) = kernel(PublishedListeners::default())?;
+                    Ok((host, published, answer.map_err(err)?))
+                },
+                &created(),
+                &eid("c1"),
+                ip(2),
+                &[port(8080)],
+                &mut reg,
+            )
+            .unwrap_err();
+            assert_eq!((e.error.code(), e.error.message()), (code, message));
+            assert!(!e.rules_unknown && reg.is_empty());
+        }
+    }
+
     /// NET-1・REPAIR-5・#5838: 公開の期限の残りが足りない接続は、照会も投入も始めずに `Timeout` で断り、作った資源を戻す。
     /// 照会の後に足りなくなったときも、投入を始めないので結果不明にしない。公開の無い接続には効かない。
     #[test]
@@ -5740,7 +5818,13 @@ mod attach_tests {
         let mut reg = PortRegistry::new();
         let e = super::publish_ports_with(
             |_, _, _| panic!("must not publish"),
-            || Ok((HostIpv4Addrs::default(), PublishedListeners::default())),
+            || {
+                Ok((
+                    HostIpv4Addrs::default(),
+                    PublishedListeners::default(),
+                    true,
+                ))
+            },
             &created(),
             &eid("c1"),
             ip(2),

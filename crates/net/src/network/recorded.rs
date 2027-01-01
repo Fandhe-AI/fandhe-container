@@ -4756,7 +4756,7 @@ mod tests {
             },
             || {
                 let host = crate::network::host_addr::HostIpv4Addrs::documentation_host();
-                Ok((host, dump))
+                Ok((host, dump, false))
             },
             &created(),
             &c2(),

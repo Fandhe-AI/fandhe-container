@@ -38,10 +38,12 @@
 //! # 未実装範囲（REPAIR-3。実装済みを装わない）
 //!
 //! - `NFTA_RULE_POSITION`（挿入位置の指定）・`NFTA_RULE_USERDATA`・`NLM_F_REPLACE`
-//! - GETRULE dump によるハンドルの再照会（dump 自体は [`RuleDump`]・[`DumpedRule`] で実装済みだが、expr 列のみを
-//!   読む。NET-3）。ハンドルの取得は [`RuleCreate::build_echo`]（NEWRULE の `NLM_F_ECHO` 応答。`nftables_batch` の
-//!   ACK 判定が回収し、[`NftRuleHandle::from_rule_attrs`] で復号する。NET-3・CRI-2）。プロセス再起動後は、
-//!   メンバー記録に永続化した値から復元する。
+//!
+//! # ハンドルの取得（NET-3・CRI-2）
+//!
+//! - 追加したとき: [`RuleCreate::build_echo`]（NEWRULE の `NLM_F_ECHO` 応答）を `nftables_batch` の ACK 判定が回収し、
+//!   [`NftRuleHandle::from_rule_attrs`] で復号する。プロセスの再起動の後は、メンバー記録に永続化した値から復元する
+//! - 記録に無いルール: GETRULE の dump の [`DumpedRule::handle`]。途中で止まった接続の回収だけが使う
 
 use std::num::NonZeroU64;
 
@@ -629,6 +631,26 @@ mod tests {
         ] {
             let e = DumpedRule::decode(&p, NftFamily::Ipv4, &t).expect_err(label);
             assert_eq!(e.code(), NetErrorCode::DataLoss, "{label}");
+        }
+        // ハンドルを読めないルールも dump からは落とさず、ハンドルだけを `None` にする（#6150）。
+        let (one, two) = (1u64.to_be_bytes(), 2u64.to_be_bytes());
+        let cases = [
+            ("valid", vec![&one[..]], Some(1)),
+            ("missing", vec![], None),
+            ("short", vec![&one[4..]], None),
+            ("zero", vec![&[0; 8]], None),
+            ("duplicate", vec![&one, &two], None),
+        ];
+        for (label, handles, want) in cases {
+            let bytes = rule_payload(|b| {
+                for handle in handles {
+                    b.put_attr(NFTA_RULE_HANDLE, handle).expect("handle");
+                }
+            });
+            let msg = NlMsgIter::new(&bytes).next().expect("one").expect("msg");
+            let rule = DumpedRule::decode(msg.payload(), NftFamily::Ipv4, &name("t"));
+            let handle = rule.expect(label).handle();
+            assert_eq!(handle.map(NftRuleHandle::get), want, "{label}");
         }
     }
 

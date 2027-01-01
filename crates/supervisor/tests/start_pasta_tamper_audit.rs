@@ -79,7 +79,7 @@ fn record_body(path: &Path) -> String {
 fn prepare(env: &Env, id: &ContainerId, pasta_path: &Path) {
     // 手順 2c は pasta の再検証の前にユーザー定義名の定義を照合し直す(#3329)ため、pasta 構成の定義を用意する。
     let definition = NetworkDefinition::pasta("tamper-net").unwrap();
-    prepare_with(env, id, Some(record_body(pasta_path)), &definition);
+    prepare_with(env, id, Some(record_body(pasta_path)), &[], &definition);
 }
 
 /// 状態記録(世代つき)と起動オプション文書(`pasta` の記録は任意)を、`tamper-net` の定義と組で作る。
@@ -87,6 +87,7 @@ fn prepare_with(
     env: &Env,
     id: &ContainerId,
     pasta: Option<String>,
+    publish: &[&str],
     definition: &NetworkDefinition,
 ) {
     let store = open_default_store(Some(env.root.clone())).unwrap();
@@ -104,6 +105,8 @@ fn prepare_with(
         .with_network(Some("tamper-net".into()), vec![], vec![])
         .unwrap()
         .with_pasta(pasta)
+        .unwrap()
+        .with_publish(publish.iter().map(|s| (*s).to_owned()).collect())
         .unwrap()
         .with_generation(GENERATION.into())
         .unwrap();
@@ -247,7 +250,8 @@ fn sec4_start_with_unwritable_audit_log_is_still_refused() {
 }
 
 /// NET-1・SEC-1・ERR-1・#6128: bridge の定義の start は、接続用の capability が足りなければ権限の不足と分かる文言で、文書が
-/// pasta の構成なら定義の不一致の文言で断る。どちらも `FAILED_PRECONDITION` で、状態は Created のまま。
+/// pasta の構成なら定義の不一致の文言で断る。どちらも `FAILED_PRECONDITION` で、状態は Created のまま。公開できる `-p` が
+/// あっても同じで、feature `net-plugin` の無い既定のビルドは公開へ進まない（NET-3・#5838）。
 /// `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` を持たない利用者で実行する(持つと接続へ進むため、起動の前に止める)。
 #[test]
 fn net1_6128_start_tells_missing_privileges_from_a_definition_mismatch() {
@@ -269,10 +273,15 @@ fn net1_6128_start_tells_missing_privileges_from_a_definition_mismatch() {
     let sh = std::fs::canonicalize("/bin/sh").expect("canonical /bin/sh");
     let subnet = IpPrefix::new(std::net::Ipv4Addr::new(10, 89, 1, 0).into(), 24).unwrap();
     let bridge = NetworkDefinition::bridge("tamper-net", subnet).unwrap();
-    for (pasta, message) in [(None, unprivileged), (Some(record_body(&sh)), mismatch)] {
+    let publish: &[&str] = &["192.0.2.10:8080:80"];
+    for (pasta, publish, message) in [
+        (None, &[][..], unprivileged),
+        (None, publish, unprivileged),
+        (Some(record_body(&sh)), &[], mismatch),
+    ] {
         let env = Env::new();
         let id = ContainerId::new(CONTAINER).unwrap();
-        prepare_with(&env, &id, pasta, &bridge);
+        prepare_with(&env, &id, pasta, publish, &bridge);
         let (code, stdout, stderr) = run_start(&env, id.as_str());
         let want = format!("FCSUP1 ERR FAILED_PRECONDITION 5 {message}\n");
         assert_eq!((code, stdout), (Some(5), want), "{stderr}");

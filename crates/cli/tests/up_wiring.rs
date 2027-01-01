@@ -1789,16 +1789,19 @@ fn sup14_sec5_5934_launcher_beside_cli_decides_every_refusal() {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
-    let publish = [
-        "create",
-        "--bundle",
-        "/nonexistent-bundle",
-        "--network",
-        "web",
-        "-p",
-        "8080:80",
-        "c1",
-    ];
+    let publish = |spec| {
+        let bundle = "/nonexistent-bundle";
+        run(&[
+            "create",
+            "--bundle",
+            bundle,
+            "--network",
+            "web",
+            "-p",
+            spec,
+            "c1",
+        ])
+    };
     let create_line = |code: &str, message: &str| {
         code_line(code, message).replace(
             "\"event\":\"cli_error\",",
@@ -1818,11 +1821,14 @@ fn sup14_sec5_5934_launcher_beside_cli_decides_every_refusal() {
             (exit, String::new(), code_line(code, up)),
             "{mode:o}"
         );
-        assert_eq!(
-            run(&publish),
-            (Some(exit), create_line(code, create)),
-            "{mode:o}"
-        );
+        // アドレスつきは supervisor が bridge で公開できる書き方。CLI は同じ失敗で断る（#5839 まで）。
+        for spec in ["8080:80", "192.0.2.10:8080:80"] {
+            assert_eq!(
+                publish(spec),
+                (Some(exit), create_line(code, create)),
+                "{mode:o} {spec}"
+            );
+        }
         d.assert_no_side_effects();
         assert!(!d.base.join("data").exists(), "{mode:o}");
     };

@@ -28,7 +28,7 @@
 //!   復号は形だけ検証し、バイナリの再検証は [`super::pasta::reverify_recorded_pasta`] が起動の直前に行う(監査の記録は start の入口が行う)。
 //!   rootful・非 Linux は CLI が `UNIMPLEMENTED` で書かない。
 //! - `publish`(NET-9・NET-3): `-p` / `--publish` の生の文字列(`[<ipv4>:]<host>:<container>[/tcp|udp]`)を 1 件 64 バイト以下・`MAX_PORT_PUBLISHES` 件以下で持ち、
-//!   復号のたびに net の `PastaPortForwards::parse_all` で検証し直す。ユーザー定義名の `network` と組でなければ拒否する(rootless の pasta のみ。D13)。
+//!   復号のたびに net の `PastaPortForwards::parse_all` で検証し直す。ユーザー定義名の `network` と組でなければ拒否する(rootless の pasta と、rootful の bridge〔feature `net-plugin`〕が使う。D13)。
 //! - `health-*`(SUP-4・TASK-161): `health-cmd` は argv の 1 要素ずつの繰り返し(`MAX_COMMAND_ARGS` 件以下・合計 `MAX_COMMAND_BYTES` 以下)、
 //!   `health-interval`・`health-timeout`・`health-start-period` は Docker 構文の時間文字列、`health-retries` は 10 進の整数文字列で、それぞれ 1 件まで。
 //!   復号のたびに `HealthcheckDefinition::parse` と `HealthcheckSchedule::from_definition` に通し直し、`health-cmd` が無い文書と

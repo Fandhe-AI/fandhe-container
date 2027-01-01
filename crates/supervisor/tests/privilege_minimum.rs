@@ -18,7 +18,7 @@ fn fixture(prm: &str, bnd: &str, amb: &str) -> String {
 
 #[test]
 fn sup14_task171_1_2_exact_minimum_set_is_accepted() {
-    let t = fixture("0000000028201122", "0000000028201122", "0000000028201122");
+    let t = fixture("0000000028201522", "0000000028201522", "0000000028201522");
     let snap = parse_proc_status(&t).unwrap();
     let report = verify_elevation(
         &snap,
@@ -34,6 +34,7 @@ fn sup14_task171_1_2_exact_minimum_set_is_accepted() {
             "CAP_DAC_OVERRIDE",
             "CAP_KILL",
             "CAP_SETPCAP",
+            "CAP_NET_BIND_SERVICE",
             "CAP_NET_ADMIN",
             "CAP_SYS_ADMIN",
             "CAP_MKNOD",
@@ -45,7 +46,7 @@ fn sup14_task171_1_2_exact_minimum_set_is_accepted() {
 #[test]
 fn sup14_task171_1_2_full_privileges_are_rejected() {
     let full = "000001ffffffffff";
-    let snap = parse_proc_status(&fixture(full, full, "0000000028201122")).unwrap();
+    let snap = parse_proc_status(&fixture(full, full, "0000000028201522")).unwrap();
     let e = verify_elevation(
         &snap,
         KeepCapsState::Cleared,
@@ -77,7 +78,7 @@ fn sup14_task171_1_3_elevate_refuses_without_changing_anything() {
 /// SUP-14: 権限保持設定（`PR_SET_KEEPCAPS`）が残る・未確認の縮退結果は、capability が最小集合ちょうどでも拒否する。
 #[test]
 fn sup14_task171_1_2_keepcaps_retained_is_rejected() {
-    let t = fixture("0000000028201122", "0000000028201122", "0000000028201122");
+    let t = fixture("0000000028201522", "0000000028201522", "0000000028201522");
     let snap = parse_proc_status(&t).unwrap();
     for (state, code) in [
         (KeepCapsState::Set, ErrorCode::PermissionDenied),

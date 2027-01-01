@@ -40,9 +40,9 @@
 #                                 置換を確かめられなかったときは `error: state-indeterminate`
 #     warning: cleanup-incomplete 一時ファイル・退避ファイルを消せなかった（置換の成否には影響しない。成功時は終了コード 0 のまま）
 #   setuid へ切り替えたときは成功でも `warning: setuid-fallback` が出る。
-# 付与する capability: crates/supervisor/src/privilege.rs の RUNTIME_REQUIRED_CAPABILITIES（7 件）に、`elevate` の契約
-#   （方式 (c) は補助グループを持つ利用者向けに CAP_SETGID を effective で要る）に従って cap_setgid を足した 8 件を +ep で
-#   付ける。縮退後の保持集合は最小の 7 件ちょうどに戻る（必要最小集合は広がらない）。自己テストが privilege.rs の集合との
+# 付与する capability: crates/supervisor/src/privilege.rs の RUNTIME_REQUIRED_CAPABILITIES（8 件）に、`elevate` の契約
+#   （方式 (c) は補助グループを持つ利用者向けに CAP_SETGID を effective で要る）に従って cap_setgid を足した 9 件を +ep で
+#   付ける。縮退後の保持集合は最小の 8 件ちょうどに戻る（必要最小集合は広がらない）。自己テストが privilege.rs の集合との
 #   ドリフトを検出する。
 # fail-closed: setuid root への切り替えは「setcap が非 0 かつ stderr が `not supported`（ENOTSUP/EOPNOTSUPP。xattr 非対応）」
 #   のときだけ。EPERM・EINVAL・setcap 未導入・読み戻し不一致では切り替えず止まる（権限の多い方式へ黙って降格しない）。
@@ -92,7 +92,7 @@ CLI_NAME="fandhe-container"
 # plugin-net の bin 名は crates/plugin-net/Cargo.toml の [[bin]] 名、配置先は Linux の system の探索先と一致させる。
 PLUGIN_NET_NAME="fandhe-container-plugin-net"
 PLUGIN_NET_DIR="/usr/libexec/fandhe-container/plugins"
-LAUNCHER_CAPS="cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_setgid+ep"
+LAUNCHER_CAPS="cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_net_bind_service,cap_setgid+ep"
 
 # 子プロセス 1 つあたりの期限（秒）と、期限超過後に KILL するまでの猶予（秒）。
 CHILD_TIMEOUT=30

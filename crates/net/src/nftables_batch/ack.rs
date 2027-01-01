@@ -26,7 +26,7 @@
 //!   `DataLoss`（カーネル応答の境界検査）
 //! - 同期点の NEWGEN は外部入力として nfgenmsg を照合する（NET-3・SEC-1）。ペイロードは 4 バイト以上、version は
 //!   `NFNETLINK_V0`、family は `NFPROTO_UNSPEC`（`nf_tables_fill_gen_info` が固定する値）でなければ `DataLoss`。
-//!   `res_id`（世代番号）・flags・属性は見ない（REPAIR-3）。拒否は `Unknown`（上位は quarantine 側）
+//!   `res_id`（世代番号）・flags・属性は見ない（REPAIR-3。版番号の読み取りは `NftGeneration::decode`）。拒否は `Unknown`（上位は quarantine 側）
 //! - 同期点が非 0 errno で拒否された場合（権限不足のバッチでは同期点も `EPERM`）も、バッチより後に処理された
 //!   要求への応答なので読み切りの印になる。失敗を集めていれば `Aborted`、なければ適用状態を確認できないので
 //!   `Unknown` にする
@@ -80,7 +80,7 @@
 //!
 //! # 未実装範囲（REPAIR-3）
 //!
-//! nf_tables バッチでは extended ACK（`NETLINK_EXT_ACK`）の解釈と、`NFTA_GEN_ID` による楽観的並行制御は未実装。
+//! nf_tables バッチでは extended ACK（`NETLINK_EXT_ACK`）の解釈は未実装。
 
 use std::fmt;
 use std::time::Duration;
@@ -103,6 +103,9 @@ pub(crate) const NFT_MSG_NEWGEN: u8 = 15;
 const NEWGEN_TYPE: u16 = nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWGEN);
 /// `NLM_F_ECHO` に対する応答 `NFT_MSG_NEWRULE` の `nlmsg_type`（0x0A06）。
 const NEWRULE_TYPE: u16 = nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWRULE);
+
+/// BEGIN に付けた版番号が今の版と違うときのカーネルの応答（`asm-generic/errno.h` の `ERESTART`）。
+const ERESTART: i32 = 85;
 
 /// 失敗したメッセージのバッチ内位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -225,6 +228,29 @@ impl From<NftBatchError> for NetError {
     }
 }
 
+/// 版番号つきの投入の失敗（NET-3・NET-11・SEC-1）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NftGenerationError {
+    /// 版番号を読んだ後にルールセットが変わっていた。カーネルが断り、何も適用していないと確定している。
+    /// 版番号の読み取りからやり直せる。
+    Changed,
+    /// それ以外の失敗。適用されたかどうかは [`NftBatchError::outcome`] に従う。
+    Batch(NftBatchError),
+}
+
+impl From<NftBatchError> for NftGenerationError {
+    /// `ERESTART` は BEGIN 以外の seq で返ることもある（モジュール読み込み後の再処理）ため、位置は問わない。
+    fn from(e: NftBatchError) -> Self {
+        let changed =
+            e.outcome == NftBatchOutcome::Aborted && e.failures.iter().any(|f| f.errno == ERESTART);
+        if changed {
+            Self::Changed
+        } else {
+            Self::Batch(e)
+        }
+    }
+}
+
 /// 全メッセージが成功した結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NftBatchAck {
@@ -287,7 +313,7 @@ pub(crate) struct NftBatchAckCollector {
     /// commit の NEWGEN（最初の本体の seq に届く）を受けたか。
     commit_gen_seen: bool,
     failures: Vec<NftMessageFailure>,
-    /// BEGIN / END の非 0 errno を受けたか（本体の判定を待たずに判定済みにする）。
+    /// BEGIN / END の非 0 errno か `ERESTART` を受けたか（残りの本体の判定を待たずに判定済みにする）。
     marker_failed: bool,
     /// 判定後に送る同期点（`NFT_MSG_GETGEN` + `NLM_F_ACK`）の seq と、その応答 NEWGEN を受けたか。
     barrier_seq: Option<u32>,
@@ -434,6 +460,8 @@ impl NftBatchAckCollector {
                     if errno != 0 {
                         self.record(position, h.seq(), errno);
                     }
+                    // 版の不一致はバッチ全体の失敗で、ほかの本体への応答は来ない。
+                    self.marker_failed |= errno == ERESTART;
                 }
             }
         }
@@ -1634,5 +1662,6 @@ mod libc_abi {
     const _: () = {
         libc_const_eq!(NFT_MSG_NEWGEN, u8, c_int);
         libc_const_eq!(NFT_MSG_GETGEN, u8, c_int);
+        libc_const_eq!(ERESTART, i32, c_int);
     };
 }

@@ -14,7 +14,7 @@
 //! - セッション切り離し（SUP-14 の要素 (B)。TASK-171.2）は [`detach_session`]。ランチャーの入口で [`elevate`] より前に呼ぶ
 //!
 //! # 本モジュールの範囲外（REPAIR-3。実装済みを装わない）
-//! - ambient は exec 後の子孫へ引き継がれる。healthcheck の helper は継承したまま動き、コマンドの `execveat` の前に
+//! - ambient は exec 後の子孫へ引き継がれる（[`NET_PLUGIN_ONLY_CAPABILITY`] だけは supervisor が起動時に外す）。healthcheck の helper は継承したまま動き、コマンドの `execveat` の前に
 //!   core の再適用が落とす（#2441。`docs/design/healthcheck-exec-helper.md`）
 //! - fd 検証付き exec・入口検証・ランチャー bin: `crate::launcher`（#1719）。file capability / setuid ビットの付与:
 //!   `scripts/install-privileged-launcher.sh`（#1721。いずれも実装済み。実機での実行と検証は人間担当: #538・#539）
@@ -56,9 +56,10 @@ pub enum PrivilegeMethod {
 /// - `CAP_AUDIT_WRITE`: 監査ログのカーネル監査フォールバック（SEC-4。確認済み）
 /// - `CAP_DAC_OVERRIDE`: cgroup 書き込み（所有者 root 前提。委譲方式は未確認のため想定）
 /// - `CAP_KILL`: 他 UID へのシグナル送信（想定）
+/// - `CAP_NET_BIND_SERVICE`: plugin-net の DNS ヘルパーが 53 番で待つ（[`NET_PLUGIN_ONLY_CAPABILITY`]。NET-7）
 ///
 /// 設計書が未確認とする `CAP_SYS_CHROOT` は最小側に倒して含めない。必要と判明した時点で設計書とともに追加する。
-pub const RUNTIME_REQUIRED_CAPABILITIES: [Capability; 7] = [
+pub const RUNTIME_REQUIRED_CAPABILITIES: [Capability; 8] = [
     Capability::SysAdmin,
     Capability::Mknod,
     Capability::Setpcap,
@@ -66,7 +67,13 @@ pub const RUNTIME_REQUIRED_CAPABILITIES: [Capability; 7] = [
     Capability::AuditWrite,
     Capability::DacOverride,
     Capability::Kill,
+    Capability::NetBindService,
 ];
+
+/// supervisor が plugin-net にだけ渡し、ほかの子へは継がせない capability（SEC-1・NET-7・#5837）。
+///
+/// supervisor 自身は使わない。前の版の特権ランチャーから起動した supervisor は持たず、plugin-net も無しで動く。
+pub const NET_PLUGIN_ONLY_CAPABILITY: Capability = Capability::NetBindService;
 
 /// [`RUNTIME_REQUIRED_CAPABILITIES`] を集合として返す。
 pub fn runtime_required_capabilities() -> CapabilitySet {
@@ -707,7 +714,7 @@ pub fn plan_reduction(
     if !current.permitted.is_superset_of(exp) || !current.bounding.is_superset_of(exp) {
         return Err(denied(
             PrivilegeErrorReason::MissingCapabilities,
-            "required capabilities are not in the permitted or bounding set",
+            "required capabilities are not in the permitted or bounding set; reinstall the privileged launcher",
         ));
     }
     let need_setgid = !current.groups.is_empty()
@@ -1047,9 +1054,25 @@ impl PrivilegeKernel for RealKernel {
 /// 縮小は戻せない。plugin を起動するためだけの使い捨てのスレッドから呼び、`Err` なら何も起動せずに終える（途中まで縮んで
 /// いることがある）。uid・gid・補助グループは変えない。bounding も縮めるのは、uid 0 や setuid root の exec が bounding から
 /// permitted を作り直すため。bounding の削除は effective の `CAP_SETPCAP` が要るので、`capset` より先に行う。
+///
+/// `optional` は permitted と bounding の両方にあるときだけ `keep` に足す（無くても `Err` にしない）。
 #[cfg(all(target_os = "linux", feature = "net-plugin"))]
-pub(crate) fn restrict_current_thread(keep: CapabilitySet) -> Result<(), PrivilegeError> {
-    restrict_thread_with(&mut RealKernel, keep)
+pub(crate) fn restrict_current_thread(
+    keep: CapabilitySet,
+    optional: Capability,
+) -> Result<(), PrivilegeError> {
+    restrict_thread_with(&mut RealKernel, keep, optional)
+}
+
+/// 自スレッドの status を読む（[`restrict_thread_with`] と [`withhold_with`] が前後の確認に使う）。
+#[cfg(any(target_os = "linux", test))]
+fn read_thread_snapshot<K: PrivilegeKernel>(
+    k: &mut K,
+) -> Result<CredentialSnapshot, PrivilegeError> {
+    let text = k
+        .read_self_status()
+        .map_err(|e| syscall_failed("read thread status", &e))?;
+    parse_proc_status(&text)
 }
 
 /// [`restrict_current_thread`] の本体。`keep` のどれかを持っていなければ `capset` が拒否される。
@@ -1057,16 +1080,18 @@ pub(crate) fn restrict_current_thread(keep: CapabilitySet) -> Result<(), Privile
 fn restrict_thread_with<K: PrivilegeKernel>(
     k: &mut K,
     keep: CapabilitySet,
+    optional: Capability,
 ) -> Result<(), PrivilegeError> {
-    fn read<K: PrivilegeKernel>(k: &mut K) -> Result<CredentialSnapshot, PrivilegeError> {
-        let text = k
-            .read_self_status()
-            .map_err(|e| syscall_failed("read thread status", &e))?;
-        parse_proc_status(&text)
-    }
     let fail = |what: &'static str| move |e: std::io::Error| syscall_failed(what, &e);
+    let before = read_thread_snapshot(k)?;
+    let held = |m: CapMask| m.known().contains(optional);
+    let keep = if held(before.permitted) && held(before.bounding) {
+        keep.with(optional)
+    } else {
+        keep
+    };
     let want = CapMask::from_set(keep);
-    let excess = read(k)?.bounding.0 & !want.0;
+    let excess = before.bounding.0 & !want.0;
     for cap in (0..64u8).filter(|c| excess & (1 << c) != 0) {
         k.drop_bounding(cap).map_err(fail("bounding drop"))?;
     }
@@ -1076,7 +1101,7 @@ fn restrict_thread_with<K: PrivilegeKernel>(
         k.ambient_raise(cap.index())
             .map_err(fail("ambient raise"))?;
     }
-    let s = read(k)?;
+    let s = read_thread_snapshot(k)?;
     if [
         s.inheritable,
         s.permitted,
@@ -1088,6 +1113,41 @@ fn restrict_thread_with<K: PrivilegeKernel>(
         return Err(denied(
             PrivilegeErrorReason::ExcessCapabilities,
             "thread capabilities do not match the requested set after reduction",
+        ));
+    }
+    Ok(())
+}
+
+/// [`NET_PLUGIN_ONLY_CAPABILITY`] を、これから起動する子（healthcheck の helper・getent など）へ継がせない
+/// ようにする（SEC-1・#5837）。supervisor の入口が、単一スレッドのうちに 1 回呼ぶ。
+///
+/// - 効果: inheritable から外す。ambient からはカーネルが同時に外す。permitted には残り、plugin-net へは渡せる
+/// - 対象: ambient が [`runtime_required_capabilities`] ちょうどのとき、つまり特権ランチャーから起動したときだけ。
+///   利用者が自分で付けた ambient は変えない
+#[cfg(target_os = "linux")]
+pub(crate) fn withhold_net_plugin_capability_from_children() -> Result<(), PrivilegeError> {
+    withhold_with(&mut RealKernel)
+}
+
+/// [`withhold_net_plugin_capability_from_children`] の本体。
+#[cfg(any(target_os = "linux", test))]
+fn withhold_with<K: PrivilegeKernel>(k: &mut K) -> Result<(), PrivilegeError> {
+    let before = read_thread_snapshot(k)?;
+    if before.ambient != CapMask::from_set(runtime_required_capabilities()) {
+        return Ok(());
+    }
+    let kept = !(1u64 << NET_PLUGIN_ONLY_CAPABILITY.index());
+    let want = CredentialSnapshot {
+        inheritable: CapMask(before.inheritable.0 & kept),
+        ambient: CapMask(before.ambient.0 & kept),
+        ..before
+    };
+    k.capset(want.effective.0, want.permitted.0, want.inheritable.0)
+        .map_err(|e| syscall_failed("capset", &e))?;
+    if read_thread_snapshot(k)? != want {
+        return Err(denied(
+            PrivilegeErrorReason::AmbientMismatch,
+            "thread capabilities do not match after withholding CAP_NET_BIND_SERVICE",
         ));
     }
     Ok(())
@@ -1430,8 +1490,8 @@ mod tests {
     #[test]
     fn sup14_task171_1_2_minimum_set_is_fixed() {
         let s = runtime_required_capabilities();
-        assert_eq!(s.len(), 7);
-        assert_eq!(mask_hex(), "0000000028201122");
+        assert_eq!(s.len(), 8);
+        assert_eq!(mask_hex(), "0000000028201522");
         for c in [
             Capability::SysPtrace,
             Capability::SysModule,
@@ -1548,7 +1608,7 @@ mod tests {
         let exp = runtime_required_capabilities();
         let t = status("0", FULL, FULL, FULL, "0", "0", UID);
         let plan = plan_reduction(&parse_proc_status(&t).unwrap(), exp, 1000, 1000).unwrap();
-        assert_eq!(plan.bounding_drop.len(), 41 - 7);
+        assert_eq!(plan.bounding_drop.len(), 41 - 8);
         assert_eq!(plan.bounding_drop.first(), Some(&0));
         assert!(!plan.bounding_drop.contains(&21));
         assert_eq!(plan.ambient, exp);
@@ -1858,16 +1918,18 @@ mod tests {
         }
     }
 
-    const MIN: &str = "0000000028201122";
+    const MIN: &str = "0000000028201522";
+    /// 前の版の特権ランチャーが渡す 7 個（`CAP_NET_BIND_SERVICE` が無い）。
+    const OLD_MIN: &str = "0000000028201122";
     /// 最小集合 + `CAP_SETGID`（bit 6）。方式 (c) で補助グループを持つ利用者の file capability。
-    const MIN_SETGID: &str = "0000000028201162";
+    const MIN_SETGID: &str = "0000000028201562";
     const NONE: &str = "0000000000000000";
 
     /// SUP-14・#2599: ランチャーの file capability の期待集合は最小集合 + `CAP_SETGID` ちょうど。
     #[test]
     fn sup14_launcher_file_capability_mask_is_exact() {
-        assert_eq!(launcher_file_capability_mask(), 0x0000_0000_2820_1162);
-        assert_eq!(launcher_file_capabilities().len(), 8);
+        assert_eq!(launcher_file_capability_mask(), 0x0000_0000_2820_1562);
+        assert_eq!(launcher_file_capabilities().len(), 9);
         assert!(launcher_file_capabilities().contains(Capability::Setgid));
     }
     /// 方式 (a): real は非 root、effective / saved / fs が 0（setuid root を非 root が起動した状態）。
@@ -1921,19 +1983,19 @@ mod tests {
         .render()
     }
 
-    const MIN_MASK: u64 = 0x2820_1122;
+    const MIN_MASK: u64 = 0x2820_1522;
 
     fn dropped_bounding() -> Vec<Op> {
-        // FULL は番号 0..=40。最小集合 {1,5,8,12,21,27,29} 以外を昇順に落とす（CAP_SETPCAP=8 は残るため末尾移動なし）。
+        // FULL は番号 0..=40。最小集合 {1,5,8,10,12,21,27,29} 以外を昇順に落とす（CAP_SETPCAP=8 は残るため末尾移動なし）。
         (0u8..41)
-            .filter(|i| !matches!(*i, 1 | 5 | 8 | 12 | 21 | 27 | 29))
+            .filter(|i| !matches!(*i, 1 | 5 | 8 | 10 | 12 | 21 | 27 | 29))
             .map(Op::DropBounding)
             .collect()
     }
 
     fn ambient_ops() -> Vec<Op> {
         let mut v = vec![Op::AmbientClearAll];
-        v.extend([1u8, 5, 8, 12, 21, 27, 29].map(Op::AmbientRaise));
+        v.extend([1u8, 5, 8, 10, 12, 21, 27, 29].map(Op::AmbientRaise));
         v
     }
 
@@ -1950,14 +2012,14 @@ mod tests {
         v
     }
 
-    /// SUP-14・TASK-171.1.3: 方式 (a) の適用順が `ReductionPlan::steps` どおりで、34 個の bounding 削除・7 個の ambient 載せが
+    /// SUP-14・TASK-171.1.3: 方式 (a) の適用順が `ReductionPlan::steps` どおりで、33 個の bounding 削除・8 個の ambient 載せが
     /// 具体値で一致し、結果が必要最小集合ちょうどになる。
     #[test]
     fn sup14_task171_1_3_setuid_applies_steps_in_order() {
         let mut k = FakeKernel::new(vec![before_setuid(), after_ok()]);
         let r = elevate_with(&mut k, PrivilegeMethod::SetuidRoot).unwrap();
         assert_eq!(k.ops, setuid_expected_ops());
-        assert_eq!(dropped_bounding().len(), 34);
+        assert_eq!(dropped_bounding().len(), 33);
         assert_eq!(r.held, runtime_required_capabilities());
         assert_eq!(r.method, PrivilegeMethod::SetuidRoot);
         assert_eq!(r.uid.real, 1000);
@@ -1977,9 +2039,9 @@ mod tests {
         assert_eq!(r.held, runtime_required_capabilities());
     }
 
-    /// `CAP_NET_ADMIN`（12）と `CAP_SYS_ADMIN`（21）。
-    const PLUGIN: &str = "0000000000201000";
-    const PLUGIN_MASK: u64 = 0x20_1000;
+    /// `CAP_NET_BIND_SERVICE`（10）と `CAP_NET_ADMIN`（12）と `CAP_SYS_ADMIN`（21）。
+    const PLUGIN: &str = "0000000000201400";
+    const PLUGIN_MASK: u64 = 0x20_1400;
 
     /// 5 集合が (inheritable, permitted, effective, bounding, ambient) のスレッドの status。複数スレッドのプロセスの中。
     fn thread_caps([inh, prm, eff, bnd, amb]: [&str; 5]) -> String {
@@ -2002,17 +2064,18 @@ mod tests {
         let keep = CapabilitySet::empty()
             .with(Capability::NetAdmin)
             .with(Capability::SysAdmin);
-        restrict_thread_with(k, keep)
+        restrict_thread_with(k, keep, NET_PLUGIN_ONLY_CAPABILITY)
     }
 
-    /// supervisor の 7 個から plugin の 2 個へ縮める手順。
+    /// supervisor の 8 個から plugin の 3 個へ縮める手順。
     fn restrict_ops() -> Vec<Op> {
         let mut want = vec![Op::ReadStatus];
-        // 残す 12・21 以外の、MKNOD・SETPCAP・AUDIT_WRITE・DAC_OVERRIDE・KILL。
+        // 残す 10・12・21 以外の、MKNOD・SETPCAP・AUDIT_WRITE・DAC_OVERRIDE・KILL。
         want.extend([1, 5, 8, 27, 29].map(Op::DropBounding));
         want.extend([
             Op::Capset(PLUGIN_MASK, PLUGIN_MASK, PLUGIN_MASK),
             Op::AmbientClearAll,
+            Op::AmbientRaise(10),
             Op::AmbientRaise(12),
             Op::AmbientRaise(21),
             Op::ReadStatus,
@@ -2020,7 +2083,7 @@ mod tests {
         want
     }
 
-    /// SEC-1・#3074: supervisor の集合から、5 集合とも `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` だけに縮める。uid・gid は変えない。
+    /// SEC-1・#3074: supervisor の集合から、5 集合とも plugin へ渡す 3 個だけに縮める。uid・gid は変えない。
     #[test]
     fn sec1_3074_thread_is_restricted_to_the_requested_set() {
         let mut k = FakeKernel::new(vec![thread_caps([MIN; 5]), thread_caps([PLUGIN; 5])]);
@@ -2028,12 +2091,61 @@ mod tests {
         assert_eq!(k.ops, restrict_ops());
     }
 
+    /// SEC-1・#5837: 前の版のランチャーから起動した 7 個の supervisor は、これまでどおり 2 個へ縮めて plugin を起動できる。
+    /// permitted か bounding の片方にしか無いときも、縮めるのを失敗させずに足さない。
+    #[test]
+    fn sec1_5837_missing_bind_capability_keeps_the_previous_two() {
+        const TWO: &str = "0000000000201000";
+        for before in [
+            [OLD_MIN; 5],
+            [MIN, OLD_MIN, OLD_MIN, MIN, OLD_MIN],
+            [OLD_MIN, MIN, MIN, OLD_MIN, OLD_MIN],
+        ] {
+            let mut k = FakeKernel::new(vec![thread_caps(before), thread_caps([TWO; 5])]);
+            assert_eq!(restrict(&mut k), Ok(()), "{before:?}");
+            let capset = Op::Capset(0x20_1000, 0x20_1000, 0x20_1000);
+            assert!(k.ops.contains(&capset), "{:?}", k.ops);
+            assert!(!k.ops.contains(&Op::AmbientRaise(10)), "{:?}", k.ops);
+        }
+    }
+
+    /// SEC-1・#5837: 特権ランチャーから起動した supervisor は、子に継がせる 2 集合からだけ `CAP_NET_BIND_SERVICE` を外す。
+    #[test]
+    fn sec1_5837_bind_capability_is_withheld_from_children() {
+        // supervisor が起動時に持つのは inh・prm・eff・bnd・amb とも 8 個。
+        let held = thread_caps([MIN; 5]);
+        let withheld = thread_caps([OLD_MIN, MIN, MIN, MIN, OLD_MIN]);
+        let capset = Op::Capset(MIN_MASK, MIN_MASK, 0x2820_1122);
+        let mut k = FakeKernel::new(vec![held.clone(), withheld]);
+        assert_eq!(withhold_with(&mut k), Ok(()));
+        assert_eq!(k.ops, [Op::ReadStatus, capset, Op::ReadStatus]);
+        // 外せていなければ起動へ進まない。
+        let mut k = FakeKernel::new(vec![held.clone()]);
+        let e = withhold_with(&mut k).unwrap_err();
+        assert_eq!(e.reason, PrivilegeErrorReason::AmbientMismatch);
+        let mut k = FakeKernel::new(vec![held]);
+        k.fail_nth = Some((0, EPERM));
+        let e = withhold_with(&mut k).unwrap_err();
+        assert_eq!(e.reason, PrivilegeErrorReason::SyscallFailed);
+    }
+
+    /// SEC-1・#5837: 前の版のランチャー・rootless・利用者が自分で付けた ambient では、何も変えない。
+    #[test]
+    fn sec1_5837_other_ambient_sets_are_left_alone() {
+        const BIND_ONLY: &str = "0000000000000400";
+        for caps in [OLD_MIN, NONE, BIND_ONLY] {
+            let mut k = FakeKernel::new(vec![thread_caps([caps; 5])]);
+            assert_eq!(withhold_with(&mut k), Ok(()));
+            assert_eq!(k.ops, [Op::ReadStatus], "{caps}");
+        }
+    }
+
     /// SEC-1・#3074: どの手順が失敗しても、続きを行わずに `Err` になる。
     #[test]
     fn sec1_3074_every_failed_restriction_step_is_an_error() {
         let ops = restrict_ops();
         let steps = ops.len() - 2;
-        assert_eq!(steps, 9);
+        assert_eq!(steps, 10);
         for n in 0..steps {
             let mut k = FakeKernel::new(vec![thread_caps([MIN; 5]), thread_caps([PLUGIN; 5])]);
             k.fail_nth = Some((n, EPERM));
@@ -2094,7 +2206,7 @@ mod tests {
             .collect();
         let keep_on = full.iter().position(|o| *o == Op::KeepCaps(true)).unwrap();
         let last = full.len() - 1;
-        assert_eq!(full.len(), 1 + 34 + 1 + 1 + 1 + 8 + 1);
+        assert_eq!(full.len(), 1 + 33 + 1 + 1 + 1 + 9 + 1);
         for (i, failing) in full.iter().enumerate() {
             for (errno, code) in [(1, ErrorCode::PermissionDenied), (12, ErrorCode::Internal)] {
                 let mut k = FakeKernel::new(vec![before_setuid(), after_ok()]);
@@ -2201,7 +2313,7 @@ mod tests {
     /// SUP-14・TASK-171.1.3: 読み戻しの不一致（過剰 capability・keepcaps 残存 / 未確認・スレッド増加）は `Ok` にしない。
     #[test]
     fn sup14_task171_1_3_readback_rejections() {
-        let excess = after_ok().replace("CapBnd:\t0000000028201122", "CapBnd:\t000001ffffffffff");
+        let excess = after_ok().replace("CapBnd:\t0000000028201522", "CapBnd:\t000001ffffffffff");
         let mut k = FakeKernel::new(vec![before_setuid(), excess]);
         let e = elevate_with(&mut k, PrivilegeMethod::SetuidRoot).unwrap_err();
         assert_eq!(e.reason, PrivilegeErrorReason::ExcessCapabilities);

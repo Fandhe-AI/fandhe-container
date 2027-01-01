@@ -7,7 +7,7 @@
 //!   fail-closed に拒否し、資格情報（`Cap*`・`Uid`・`Gid`・`Groups`）を一切変えないことを具体値で照合する
 //! - 実機のシナリオ（`-- --ignored` のときだけ。root・util-linux の `setpriv`・libcap の `setcap`・xattr と suid が
 //!   効く一時ディレクトリが要る。AGENTS.md「実機前提テスト」）: 方式 (a) setuid 相当と方式 (c) ランチャー相当で
-//!   縮退後の資格情報が必要最小集合（`0x0000000028201122`）ちょうどであることを、自分自身を子として起動して照合する。
+//!   縮退後の資格情報が必要最小集合（`0x0000000028201522`）ちょうどであることを、自分自身を子として起動して照合する。
 //!   前提が満たせないときは skip せず非ゼロで失敗する
 //!
 //! fd 検証付き exec・入口検証は #1719 の範囲で、本試験の対象外。
@@ -40,7 +40,7 @@ mod linux {
     use fandhe_container_supervisor::privilege::{PrivilegeErrorReason, PrivilegeMethod, elevate};
 
     const CHILD_ENV: &str = "FANDHE_PRIVILEGE_ELEVATE_CHILD";
-    const MIN_HEX: &str = "0000000028201122";
+    const MIN_HEX: &str = "0000000028201522";
     /// 実機のシナリオで子の待機に設ける上限（REPAIR-5）。
     const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
     /// 強制終了後の回収（`wait`）と、子の終了後の標準出力回収に設ける上限（REPAIR-5）。
@@ -278,7 +278,7 @@ mod linux {
     }
 
     fn assert_reduced(kv: &[(String, String)]) {
-        assert!(get(kv, "elevate").starts_with("ok held=7"), "{kv:?}");
+        assert!(get(kv, "elevate").starts_with("ok held=8"), "{kv:?}");
         for k in ["CapPrm", "CapEff", "CapInh", "CapBnd", "CapAmb"] {
             assert_eq!(get(kv, k), MIN_HEX, "{k}");
         }
@@ -316,7 +316,7 @@ mod linux {
         let result = std::panic::catch_unwind(|| {
             copy_exclusive(&exe, &copy);
             fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).expect("chmod");
-            let caps = "cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill+ep";
+            let caps = "cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_net_bind_service+ep";
             let mut sc = Command::new("setcap");
             sc.arg(caps).arg(&copy);
             let (st, _) = run_bounded(sc, "setcap");

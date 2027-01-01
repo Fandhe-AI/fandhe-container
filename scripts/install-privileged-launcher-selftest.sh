@@ -42,7 +42,7 @@ eq() { # <name> <expected> <actual>
 root_tmp="$(mktemp -d)"
 trap 'chmod -R u+rwx "${root_tmp}" 2>/dev/null || true; rm -rf "${root_tmp}"' EXIT
 
-CAPS="cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_setgid+ep"
+CAPS="cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_net_bind_service,cap_setgid+ep"
 # 配置先・属性を変えるスタブ呼び出し（「何も変更していない」の照合に使う）。
 MUTATING='^(chown|chmod|setcap|mkdir|mktemp|dd|ln|mv|rm) '
 # 属性の変更と置換だけ（sha256sum の照合で止まる場合に何も起きていないことの照合に使う）。
@@ -207,7 +207,7 @@ if [ "${mode}" = "term-installer" ]; then
   # 起動時に書いたファイルから読む（プロセスの親子関係からは推測しない。bash の版で fork の有無が変わるため）。
   case "$file" in */.supervisor.*) ;; *supervisor) kill -TERM "$(cat "${FANDHE_INSTALL_TEST_SANDBOX}/installer.pid")" ;; esac
 fi
-caps="cap_kill,cap_setgid,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_sys_admin"
+caps="cap_kill,cap_net_bind_service,cap_setgid,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_sys_admin"
 emit() { # <caps>
   if [ "${STUB_GETCAP_FORMAT:-old}" = "new" ]; then echo "$file = $1+ep"; else echo "$file $1=ep"; fi
 }
@@ -890,7 +890,7 @@ rust_caps="$(sed -n '/RUNTIME_REQUIRED_CAPABILITIES: \[Capability; [0-9]*\] = \[
   sed -E 's/([a-z])([A-Z])/\1_\2/g' | tr '[:upper:]' '[:lower:]' | sed 's/^/cap_/' | sort | paste -sd, -)"
 script_caps="$(sed -n 's/^LAUNCHER_CAPS="\(.*\)+ep"$/\1/p' "${target}" | tr ',' '\n' | grep -v '^cap_setgid$' | sort | paste -sd, -)"
 eq "capability set matches privilege.rs (minus cap_setgid)" "${rust_caps}" "${script_caps}"
-eq "capability set is non-empty" 7 "$(printf '%s\n' "${rust_caps}" | tr ',' '\n' | grep -c .)"
+eq "capability set is non-empty" 8 "$(printf '%s\n' "${rust_caps}" | tr ',' '\n' | grep -c .)"
 
 # --- 8. 期限: 呼び出し 1 件ずつのハング（REPAIR-5） ---
 # 背景で 1 ケースを実行し、終了コードと経過秒を sandbox へ書く。SB は呼び出し時点の sandbox。

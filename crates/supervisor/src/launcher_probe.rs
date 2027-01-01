@@ -230,7 +230,7 @@ pub fn read_launcher_file_caps(path: &std::path::Path) -> XattrRead {
 mod tests {
     use super::*;
 
-    const MASK: u64 = 0x0000_0000_2820_1162;
+    const MASK: u64 = 0x0000_0000_2820_1562;
 
     /// SUP-14・#2661: `VFS_CAP_*` / `XATTR_CAPS_SZ_*` を torvalds/linux v6.12 の
     /// `include/uapi/linux/capability.h` の原文の値と、導出式の両方で照合する。
@@ -279,7 +279,7 @@ mod tests {
     fn sup14_decode_v2_exact_bytes() {
         let bytes = [
             0x01, 0x00, 0x00, 0x02, // magic_etc = REVISION_2 | EFFECTIVE
-            0x62, 0x11, 0x20, 0x28, // permitted[0] = 0x28201162
+            0x62, 0x15, 0x20, 0x28, // permitted[0] = 0x28201562
             0x00, 0x00, 0x00, 0x00, // inheritable[0]
             0x00, 0x00, 0x00, 0x00, // permitted[1]
             0x00, 0x00, 0x00, 0x00, // inheritable[1]
@@ -439,6 +439,17 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(from_script, expected);
+        // 実機前提試験が file capability に付ける一覧も、同じ並びのまま揃っていること（SEC-1・#5837）。
+        let without_setgid = line.trim_end_matches(",cap_setgid");
+        for (file, caps) in [
+            ("net_plugin_real.rs", line),
+            ("launcher_entry_real.rs", line),
+            ("privilege_elevate.rs", without_setgid),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+            let test = std::fs::read_to_string(path.join(file)).expect("read test source");
+            assert!(test.contains(&format!("\"{caps}+ep\"")), "{file}");
+        }
     }
 
     /// SUP-14・#2599: 実ファイルの読み取り。setcap していない一時ファイルは xattr 無し（または非対応 FS）になる。

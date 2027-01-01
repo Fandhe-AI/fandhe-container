@@ -4,6 +4,8 @@
 //! `NetworkRpcHandler`・`NetsetupNetwork`）で要求を処理する。待ちはすべて期限つき（REPAIR-5）。権限は要らない。
 #![cfg(unix)]
 
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
 mod support;
 
 use std::io::Write as _;

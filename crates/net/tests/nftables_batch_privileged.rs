@@ -305,8 +305,11 @@ fn net3_3191_stale_generation_is_rejected_by_kernel() {
     }
 
     // 別の netns で、テーブルの作成・削除の試験を別プロセスとして走らせる。
-    let other = Command::new("unshare")
-        .arg("-n")
+    // 期限を過ぎたら、`timeout` が自分と子孫のプロセスグループを SIGKILL で止め、試験は失敗する（REPAIR-5）。
+    // SIGTERM では、それを無視する孫が残って出力の読み取りも終わらない。
+    let other = Command::new("timeout")
+        .args(["-s", "KILL", &limit.as_secs().to_string()])
+        .args(["unshare", "-n"])
         .arg(std::env::current_exe().expect("current exe"))
         .args(["--ignored", "--exact"])
         .arg("net11_table_chain_create_delete_roundtrip_in_isolated_netns")

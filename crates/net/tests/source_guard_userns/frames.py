@@ -166,6 +166,8 @@ def devices():
     for name, kind in (("dev-vlan", "vlan id 7"), ("dev-macvlan", "macvlan mode bridge")):
         ip(f"link add link eth0 name probe0 type {kind}")
         ip("link set probe0 up")
+        # 足した口から直接届く経路。口を消すと一緒に消える。
+        ip(f"route add {gateway} dev probe0")
         say(name, "probe0", ip_a)
         ip("link del probe0")
     ip(f"link set eth0 address {MAC_NEW.hex(':')}")

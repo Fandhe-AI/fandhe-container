@@ -3,14 +3,18 @@
 //! 決まりの正本は `docs/design/network-wiring.md` の D18「`--dns` が無いコンテナの上流」。
 //! - [`HostUpstream`] はホストの設定から来た値だけの型で、loopback と IPv4 の link-local を許す。作れるのは本モジュールの
 //!   解釈だけで、`--dns` の型（[`super::upstream::UpstreamServer`]）との変換は置かない（`--dns` の拒否を緩める道を作らない）
+//! - [`HostResolver`] は作るときと、転送の直前に前の読み込みから [`REREAD_INTERVAL`] 以上たっていたときに読む。
+//!   呼ぶのは転送のワーカーだけで、`serve` の受信ループ（登録済みの名前の応答）は読み込みを待たない
 //! - `search`・`options` は読まない。systemd-resolved の stub のときも別のファイルへ読み替えない
 //!
-//! 未実装（REPAIR-3）: 5 秒ごとの読み直し（#6190 の続き）と、製品の待受での転送（#6191）。今は使う所が無い。
+//! 製品の待受は、まだ転送を有効にしていない（REPAIR-3。[`super::upstream`] の「未実装」を参照）。
 
 use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::DNS_PORT;
 use crate::add_host_dns::parse_ip_addr;
@@ -21,6 +25,8 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 const MAX_RESOLV_CONF_BYTES: usize = 64 * 1024;
 /// 使う `nameserver` の上限（glibc の MAXNS と同じ）。
 pub const MAX_HOST_UPSTREAMS: usize = 3;
+/// 前の読み込みからこの時間がたっていれば、次の転送の直前に読み直す。
+pub const REREAD_INTERVAL: Duration = Duration::from_secs(5);
 
 /// ホストの設定から来た上流 DNS サーバー（ポートは 53 固定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +102,78 @@ pub fn read_host_upstreams(gateway: Ipv4Addr) -> Option<Vec<HostUpstream>> {
 /// `--dns` の拒否は緩まない（SEC-1）。`path` に外から来た値を渡さない。
 pub fn read_host_upstreams_from(path: &Path, gateway: Ipv4Addr) -> Option<Vec<HostUpstream>> {
     read_conf(path).map(|conf| parse(&conf, gateway))
+}
+
+/// 今の上流を読む関数。読めなければ `None`。
+type ReadUpstreams = Box<dyn Fn() -> Option<Vec<HostUpstream>> + Send + Sync>;
+
+struct State {
+    /// 最後に読もうとした時刻（読めなかったときも進める）。
+    read_at: Instant,
+    /// 最後に読めた内容の上流。一度も読めていない・使えるものが 0 件なら空。
+    servers: Vec<HostUpstream>,
+}
+
+/// ホストの DNS サーバーの今の一覧。読めない間は最後に読めた内容を使う。
+pub struct HostResolver {
+    read: ReadUpstreams,
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for HostResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostResolver").finish_non_exhaustive()
+    }
+}
+
+impl HostResolver {
+    /// ホストの `/etc/resolv.conf` を読んで作る。読めなくても失敗にせず、上流が無い状態で始める。
+    pub fn new(gateway: Ipv4Addr) -> Self {
+        Self::from_path(PathBuf::from(RESOLV_CONF), gateway)
+    }
+
+    /// `path` を読む版。製品は [`HostResolver::new`] だけを使う（理由は [`read_host_upstreams_from`] と同じ）。
+    pub fn from_path(path: PathBuf, gateway: Ipv4Addr) -> Self {
+        let read = move || read_host_upstreams_from(&path, gateway);
+        Self::with_reader(read, Instant::now())
+    }
+
+    /// 読む関数と、最初の読み込みの時刻を渡して作る（試験が差し替える）。
+    pub(super) fn with_reader(
+        read: impl Fn() -> Option<Vec<HostUpstream>> + Send + Sync + 'static,
+        now: Instant,
+    ) -> Self {
+        let servers = read().unwrap_or_default();
+        Self {
+            read: Box::new(read),
+            state: Mutex::new(State {
+                read_at: now,
+                servers,
+            }),
+        }
+    }
+
+    /// 任意のポートの模擬上流だけを持つ（試験専用）。読み直しは必ず失敗するので、ずっとこのまま。
+    #[cfg(test)]
+    pub(super) fn fixed_for_test(servers: &[SocketAddr]) -> Self {
+        let r = Self::with_reader(|| None, Instant::now());
+        r.state.lock().unwrap().servers = servers.iter().copied().map(HostUpstream).collect();
+        r
+    }
+
+    /// `now` の時点の上流（ホストの設定の順）。空なら転送できない（呼び出し側が SERVFAIL を返す）。
+    ///
+    /// ファイルを読むことがあるので、`serve` の受信ループから呼ばない。
+    pub fn servers(&self, now: Instant) -> Vec<HostUpstream> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if now.saturating_duration_since(state.read_at) >= REREAD_INTERVAL {
+            state.read_at = now;
+            if let Some(servers) = (self.read)() {
+                state.servers = servers;
+            }
+        }
+        state.servers.clone()
+    }
 }
 
 #[cfg(test)]

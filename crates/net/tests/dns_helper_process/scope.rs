@@ -350,6 +350,8 @@ pub fn caps_child(args: &[std::ffi::OsString]) -> std::process::ExitCode {
         let got = privileges(root.to_str().expect("root"));
         assert_eq!(got.0, [want; 4], "{listen}: only what the port needs");
         assert!(answers(h.listen), "{listen}: must answer");
+        // 権限の無いプロセスが 53 番の TCP で待っている = 捨てる前に開いている。
+        super::tcp_connect(h.listen);
         let pid = h.identity.pid;
         assert_dropped(pid);
         assert_eq!(privileges("/proc/thread-self"), before, "{listen}: caller");

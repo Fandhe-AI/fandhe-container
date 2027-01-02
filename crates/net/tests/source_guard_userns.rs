@@ -8,11 +8,15 @@
 use std::fs;
 use std::net::Ipv4Addr;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fandhe_container_net::error::NetErrorCode;
+use fandhe_container_net::instrument::{NetOpKind, NetOpOutcome, NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::IfName;
-use fandhe_container_net::network::source_guard::{SourceGuard, remove_source_guard};
+use fandhe_container_net::network::source_guard::{
+    SourceGuard, SourceGuardRemoval, SourceGuardState, remove_source_guard,
+};
 use fandhe_container_net::network::{EndpointId, VethNames};
 use fandhe_container_net::nftables_batch::{
     ChainCreate, ChainPolicy, NetlinkNetfilterSocket, NftFamily, NftName, TableCreate, TableGet,
@@ -54,6 +58,69 @@ fn in_own_namespaces(test: &str, child: fn()) {
     print!("{stdout}");
 }
 
+/// 守りの投入・削除の記録を控える。`after_batch` があれば、次に成功したバッチの直後に `nft` で 1 回流す。
+#[derive(Default)]
+struct Ops {
+    seen: Mutex<Vec<(NetOpKind, NetOpOutcome)>>,
+    after_batch: Mutex<Option<String>>,
+}
+
+impl NetOpRecorder for Ops {
+    fn record_net_op(&self, sample: &NetOpSample) {
+        match (sample.kind(), sample.outcome()) {
+            (NetOpKind::NftBatch, NetOpOutcome::Success) => {
+                if let Some(change) = self.after_batch.lock().unwrap().take() {
+                    run("nft", &[&change]);
+                }
+            }
+            op @ (NetOpKind::SourceGuardInstall | NetOpKind::SourceGuardRemove, _) => {
+                self.seen.lock().unwrap().push(op);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// NET-5・SEC-1・REPAIR-4・#6186: 投入・削除は、成功も失敗も 1 回につき 1 件として記録先へ届く。バッチが成功した後の
+/// 読み戻しの不一致と、バッチを送らずに断る所有の不一致も失敗になる。
+fn check_recorded(id: &EndpointId, guard: &SourceGuard, chain: &str) {
+    use NetOpKind::{SourceGuardInstall as Install, SourceGuardRemove as Remove};
+    use NetOpOutcome::{Failure, Success};
+    let ops = Arc::new(Ops::default());
+    let nft = NetlinkNetfilterSocket::open_with_recorder(ops.clone()).unwrap();
+    let remove = |token, timeout| remove_source_guard(&nft, id, token, timeout);
+    let seen = || std::mem::take(&mut *ops.seen.lock().unwrap());
+
+    *ops.after_batch.lock().unwrap() = Some(format!("add rule {chain} accept"));
+    let err = guard.install(&nft, TIMEOUT).unwrap_err();
+    assert_eq!(err.code(), NetErrorCode::FailedPrecondition);
+    assert!(ops.after_batch.lock().unwrap().is_none());
+    assert_eq!(seen(), [(Install, Failure)]);
+
+    let err = remove("other", TIMEOUT).unwrap_err();
+    assert_eq!(err.code(), NetErrorCode::FailedPrecondition);
+    let err = remove("token", Duration::ZERO).unwrap_err();
+    assert_eq!(err.code(), NetErrorCode::Timeout);
+    assert_eq!(seen(), [(Remove, Failure); 2]);
+
+    assert_eq!(remove("token", TIMEOUT), Ok(SourceGuardRemoval::Removed));
+    assert_eq!(
+        remove("token", TIMEOUT),
+        Ok(SourceGuardRemoval::AlreadyAbsent)
+    );
+    guard.install(&nft, TIMEOUT).unwrap();
+    assert_eq!(remove("token", TIMEOUT), Ok(SourceGuardRemoval::Removed));
+    assert_eq!(
+        seen(),
+        [
+            (Remove, Success),
+            (Remove, Success),
+            (Install, Success),
+            (Remove, Success)
+        ]
+    );
+}
+
 /// NET-5・SEC-1・#6186: 入れた守りはそのまま読み戻せて、外から 1 か所変えると「不一致」になる。別のトークンの表は
 /// 消さず、自分の表は chain が無くても口が消えた後でも消す。
 #[test]
@@ -75,14 +142,16 @@ fn sec1_6186_read_back_and_ownership() {
             SourceGuard::new(&id, "token", [2, 0, 0, 0, 0, 1], addr).unwrap()
         };
         let (own, other) = (guard(2), guard(3));
-        let installed = || own.is_installed(&nft, TIMEOUT).unwrap();
+        let state = |guard: &SourceGuard| guard.is_installed(&nft, TIMEOUT).unwrap();
+        let installed = || state(&own) == SourceGuardState::Installed;
         let remove = |token| remove_source_guard(&nft, &id, token, TIMEOUT);
 
         assert!(!installed());
-        assert!(!remove("token").unwrap());
+        check_recorded(&id, &own, &chain);
+        assert_eq!(remove("token"), Ok(SourceGuardRemoval::AlreadyAbsent));
         own.install(&nft, TIMEOUT).unwrap();
-        assert!(installed());
-        assert!(!other.is_installed(&nft, TIMEOUT).unwrap());
+        assert_eq!(state(&own), SourceGuardState::Installed);
+        assert_eq!(state(&other), SourceGuardState::NotInstalled);
 
         // 同名の表があれば、中身が同じでも断り、何も変えない。
         for guard in [&own, &other] {
@@ -116,7 +185,7 @@ fn sec1_6186_read_back_and_ownership() {
             // handle は表ごとの通し番号なので、作り直した表でも `first` は同じ規則を指す（違えば `nft` が失敗する）。
             run("nft", &[&change]);
             assert!(!installed(), "{change}");
-            assert!(remove("token").unwrap(), "{change}");
+            assert_eq!(remove("token"), Ok(SourceGuardRemoval::Removed), "{change}");
             own.install(&nft, TIMEOUT).unwrap();
             assert!(installed(), "{change}");
         }
@@ -132,7 +201,7 @@ fn sec1_6186_read_back_and_ownership() {
             (host, -499, ChainPolicy::Drop, false),
             (host, -500, ChainPolicy::Accept, false),
         ] {
-            assert!(remove("token").unwrap());
+            assert_eq!(remove("token"), Ok(SourceGuardRemoval::Removed));
             let create = TableCreate::new(NftFamily::Netdev, name.clone());
             let create = create.with_userdata(b"token").unwrap();
             let device = IfName::new(device).unwrap();
@@ -161,8 +230,8 @@ fn sec1_6186_read_back_and_ownership() {
 
         // 口が消えた後も、表は残っていれば消せる。
         run("ip", &["link", "del", host]);
-        assert!(remove("token").unwrap());
-        assert!(!remove("token").unwrap());
+        assert_eq!(remove("token"), Ok(SourceGuardRemoval::Removed));
+        assert_eq!(remove("token"), Ok(SourceGuardRemoval::AlreadyAbsent));
 
         // 持ち主の印が無い表・別の持ち主の表は、どちらの入口からも変えない。
         let create = TableCreate::new(NftFamily::Netdev, name.clone());

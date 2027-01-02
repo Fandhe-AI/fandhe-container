@@ -23,6 +23,8 @@ use super::{EndpointId, VETH_HOST_PREFIX, VethNames};
 use crate::error::NetError;
 #[cfg(target_os = "linux")]
 use crate::error::NetErrorCode;
+#[cfg(target_os = "linux")]
+use crate::instrument::{NetOpKind, record_net_op};
 use crate::netlink_route::IfName;
 #[cfg(any(target_os = "linux", test))]
 use crate::nftables_batch::NF_NETDEV_INGRESS;
@@ -41,6 +43,26 @@ const FAMILY: NftFamily = NftFamily::Netdev;
 const TABLE_PREFIX: &str = "fandhe_ep_";
 const CHAIN: &str = "ingress";
 const PRIORITY: i32 = -500;
+
+/// 守りの照合の結果（[`SourceGuard::is_installed`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SourceGuardState {
+    /// カーネルの表・chain・規則が、作る形と一致する。口があるとは限らない（モジュールの説明）。
+    Installed,
+    /// 表か chain が無い・トークンが違う・1 か所でも違う。
+    NotInstalled,
+}
+
+/// 守りの削除の結果（[`remove_source_guard`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SourceGuardRemoval {
+    /// この呼び出しで表を消した。
+    Removed,
+    /// 表は初めから無かった（回収済み）。
+    AlreadyAbsent,
+}
 
 /// `endpoint` の守りの表の名前。
 fn table_name(device: &IfName) -> Result<NftName, NetError> {
@@ -142,38 +164,39 @@ impl SourceGuard {
     ///   `AlreadyExists` のほかは、表が残っていることがある
     /// - 失敗しても自分では消さない。口より先に表を消すと守りの無い口ができるので、呼び出し元が口を消してから
     ///   [`remove_source_guard`] を呼ぶ
+    /// - 計測: 読み戻しまでの全体を `NetOpKind::SourceGuardInstall` の 1 件で `nft` の記録先へ渡す（REPAIR-4）
     #[cfg(target_os = "linux")]
     pub fn install(&self, nft: &NetlinkNetfilterSocket, timeout: Duration) -> Result<(), NetError> {
-        let deadline = crate::sys::Deadline::after(timeout);
-        nft.send_batch(deadline.remaining(), |batch| self.push(batch))
-            .map_err(|e| match NetError::from(e) {
-                e if e.code() == NetErrorCode::AlreadyExists => NetError::new(
-                    e.code(),
-                    format!("nft table netdev {} already exists", self.table.as_str()),
-                ),
-                e => e,
-            })?;
-        if self.is_installed(nft, deadline.remaining())? {
-            return Ok(());
-        }
-        Err(NetError::new(
-            NetErrorCode::FailedPrecondition,
-            "source guard read back from the kernel does not match",
-        ))
+        record_net_op(nft.recorder(), NetOpKind::SourceGuardInstall, || {
+            let deadline = crate::sys::Deadline::after(timeout);
+            nft.send_batch(deadline.remaining(), |batch| self.push(batch))
+                .map_err(|e| match NetError::from(e) {
+                    e if e.code() == NetErrorCode::AlreadyExists => NetError::new(
+                        e.code(),
+                        format!("nft table netdev {} already exists", self.table.as_str()),
+                    ),
+                    e => e,
+                })?;
+            match self.is_installed(nft, deadline.remaining())? {
+                SourceGuardState::Installed => Ok(()),
+                SourceGuardState::NotInstalled => Err(NetError::new(
+                    NetErrorCode::FailedPrecondition,
+                    "source guard read back from the kernel does not match",
+                )),
+            }
+        })
     }
 
     /// カーネルの表・`ingress` の chain・表の中の全部の規則が、作る形と一致するか。規則の無い余分な chain は見ない。
     /// `timeout` は 3 回の照会の全体で 1 つ（REPAIR-5）。
     ///
-    /// - 戻り値: 表か chain が無い・トークンが違う・1 か所でも違えば `Ok(false)`。真でも口があるとは限らない
-    ///   （モジュールの説明）
     /// - エラー: 照会の失敗・時間切れ。あるとも無いとも言えない
     #[cfg(target_os = "linux")]
     pub fn is_installed(
         &self,
         nft: &NetlinkNetfilterSocket,
         timeout: Duration,
-    ) -> Result<bool, NetError> {
+    ) -> Result<SourceGuardState, NetError> {
         let deadline = crate::sys::Deadline::after(timeout);
         let read = || -> Result<Shape, NetError> {
             let table = nft.table_info(
@@ -198,8 +221,9 @@ impl SourceGuard {
             })
         };
         match read() {
-            Ok(shape) => Ok(shape == self.shape()),
-            Err(e) if e.code() == NetErrorCode::NotFound => Ok(false),
+            Ok(shape) if shape == self.shape() => Ok(SourceGuardState::Installed),
+            Ok(_) => Ok(SourceGuardState::NotInstalled),
+            Err(e) if e.code() == NetErrorCode::NotFound => Ok(SourceGuardState::NotInstalled),
             Err(e) => Err(e),
         }
     }
@@ -239,9 +263,10 @@ struct Shape {
 
 /// `endpoint` の守りの表を、ユーザーデータが `token` と一致するときだけ消す。`timeout` は全体の期限（REPAIR-5）。
 ///
-/// - 戻り値: 消したら `true`、表が無ければ `false`（回収済み）。中の chain が無い表も自分のものとして消す
+/// - 中の chain が無い表も自分のものとして消す
 /// - エラー: 表はあるがトークンが違う・付いていなければ `FailedPrecondition` で、何も変えない。照会・削除の失敗は
 ///   そのまま返すので、呼び直せる
+/// - 計測: 所有の確認からの全体を `NetOpKind::SourceGuardRemove` の 1 件で `nft` の記録先へ渡す（REPAIR-4）
 /// - 確かめた個体だけを handle で消すので、確かめた後に同名の別の表へ替わっても巻き込まない
 #[cfg(target_os = "linux")]
 pub fn remove_source_guard(
@@ -249,20 +274,22 @@ pub fn remove_source_guard(
     endpoint: &EndpointId,
     token: &str,
     timeout: Duration,
-) -> Result<bool, NetError> {
-    let deadline = crate::sys::Deadline::after(timeout);
-    let table = table_name(VethNames::derive(endpoint)?.host())?;
-    let get = TableGet::new(FAMILY, table.clone());
-    let handle = match judge_table_info(nft.table_info(&get, deadline.remaining()), token) {
-        TableProof::Owned(handle) => handle,
-        TableProof::Absent => return Ok(false),
-        TableProof::Unproven(e) => return Err(e),
-    };
-    nft.send_batch(deadline.remaining(), |batch| {
-        batch.push_with(|seq| TableDelete::by_handle(FAMILY, table, handle).build(seq))?;
-        Ok(())
-    })?;
-    Ok(true)
+) -> Result<SourceGuardRemoval, NetError> {
+    record_net_op(nft.recorder(), NetOpKind::SourceGuardRemove, || {
+        let deadline = crate::sys::Deadline::after(timeout);
+        let table = table_name(VethNames::derive(endpoint)?.host())?;
+        let get = TableGet::new(FAMILY, table.clone());
+        let handle = match judge_table_info(nft.table_info(&get, deadline.remaining()), token) {
+            TableProof::Owned(handle) => handle,
+            TableProof::Absent => return Ok(SourceGuardRemoval::AlreadyAbsent),
+            TableProof::Unproven(e) => return Err(e),
+        };
+        nft.send_batch(deadline.remaining(), |batch| {
+            batch.push_with(|seq| TableDelete::by_handle(FAMILY, table, handle).build(seq))?;
+            Ok(())
+        })?;
+        Ok(SourceGuardRemoval::Removed)
+    })
 }
 
 #[cfg(test)]

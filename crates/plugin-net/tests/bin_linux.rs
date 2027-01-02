@@ -402,8 +402,9 @@ fn net1_4723_network_outlives_the_plugin_that_created_it() {
     );
     let ops = close(s, running);
     assert_eq!(count(&ops, "net.rpc.create_network"), Some((1, 1)));
-    // 公開の照合のテーブル一覧が 2 回（アドレスを付ける前・投入の前。#6174）と、投入が 1 回。
-    assert_eq!(count(&ops, "nftables.batch"), Some((3, 0)));
+    // 更新の終わりを待つ空のバッチが 3 回（公開の照合はアドレスを付ける前と投入の前。#6174。詐称を落とす規則の読み戻し。
+    // #6189）と、投入が 1 回。
+    assert_eq!(count(&ops, "nftables.batch"), Some((4, 0)));
     assert_eq!(bridges(), [bridge]);
     assert_eq!(table(), Ok(()));
 

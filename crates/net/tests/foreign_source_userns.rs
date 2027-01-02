@@ -329,7 +329,7 @@ impl NetOpRecorder for Interrupt {
 
 /// NET-1・NET-11・SEC-1・#6189: 作成の途中のどの操作の直後に無関係な nftables の更新が入っても、作成は成功する。
 #[test]
-#[ignore = "needs an unprivileged user namespace and ip; NET-1・NET-11・SEC-1・#6189. See AGENTS.md real-machine tests"]
+#[ignore = "needs an unprivileged user namespace, ip and nft; NET-1・NET-11・SEC-1・#6189. See AGENTS.md real-machine tests"]
 fn net1_6189_create_survives_unrelated_nftables_changes() {
     let test = "net1_6189_create_survives_unrelated_nftables_changes";
     in_own_namespaces(test, |base| {
@@ -344,6 +344,8 @@ fn net1_6189_create_survives_unrelated_nftables_changes() {
                 nft: NetlinkNetfilterSocket::open_with_recorder(hook.clone()).unwrap(),
             };
             network::<0>(&k, base, &format!("n{at}"), u8::try_from(at).unwrap());
+            // 残すと、次の作成の公開の照合が読む表が増え、割り込む箇所が尽きない。
+            run("nft", &format!("delete table ip fandhe_net_n{at}"));
             if hook.seen.load(Ordering::Relaxed) <= at {
                 println!("net1_6189: interrupted at {at} points");
                 break;

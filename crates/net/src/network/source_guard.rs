@@ -102,7 +102,8 @@ pub struct SourceGuard {
 impl SourceGuard {
     /// `endpoint` のホスト側の veth から、送信元が `mac`・`addr` の IPv4 と ARP だけを通す守り。
     ///
-    /// `token` は veth の別名と同じ、世代つきの所有トークン。`mac` はコンテナ側の口を netns へ移した後に読んだ値。
+    /// `token` は veth の別名と同じ、世代つきの所有トークン。表のユーザーデータに載らない長さ（空・
+    /// `NFT_USERDATA_MAXLEN` 超）は `InvalidArgument`。`mac` はコンテナ側の口を netns へ移した後に読んだ値。
     pub fn new(
         endpoint: &EndpointId,
         token: &str,
@@ -110,6 +111,9 @@ impl SourceGuard {
         addr: Ipv4Addr,
     ) -> Result<Self, NetError> {
         let device = VethNames::derive(endpoint)?.host().clone();
+        let table = table_name(&device)?;
+        // `push` まで待たずに断る。長さの決まりは `with_userdata` だけが持つので、ここでは試しに載せる。
+        TableCreate::new(FAMILY, table.clone()).with_userdata(token.as_bytes())?;
         // 枠の 6 バイト目からの送信元 MAC と型は、続いているのでまとめて比べる。
         let frame = |ethertype: u16| -> Result<NftRuleExprs, NetError> {
             let mut exprs = NftRuleExprs::new();
@@ -136,7 +140,7 @@ impl SourceGuard {
             finish(exprs, 14)
         };
         Ok(Self {
-            table: table_name(&device)?,
+            table,
             device,
             token: token.to_owned(),
             rules: [finish(frame(0x0800)?, 12)?, arp(1)?, arp(2)?],
@@ -319,6 +323,8 @@ pub(super) fn source_guard_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::NetErrorCode;
+    use crate::nftables_batch::NFT_USERDATA_MAXLEN;
 
     const MAC: [u8; 6] = [2, 0xfc, 0, 0, 0, 7];
     const ADDR: Ipv4Addr = Ipv4Addr::new(10, 89, 0, 2);
@@ -363,6 +369,23 @@ mod tests {
                 })
                 .collect();
             assert_eq!(got, want);
+        }
+    }
+
+    /// NET-5・SEC-1: 表に載らない長さのトークンは、積むときではなく作るときに断る。
+    #[test]
+    fn sec1_6187_guard_rejects_a_token_that_does_not_fit_the_table() {
+        let new = |len: usize| {
+            let endpoint = EndpointId::new("c1").unwrap();
+            SourceGuard::new(&endpoint, &"a".repeat(len), MAC, ADDR)
+        };
+        for len in [0, NFT_USERDATA_MAXLEN + 1] {
+            let e = new(len).unwrap_err();
+            assert_eq!(e.code(), NetErrorCode::InvalidArgument, "{len}");
+        }
+        for len in [1, NFT_USERDATA_MAXLEN] {
+            let guard = new(len).unwrap();
+            guard.push(&mut NftBatch::new(1).unwrap()).unwrap();
         }
     }
 

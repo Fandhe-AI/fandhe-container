@@ -616,7 +616,11 @@ impl TableInfo {
                     info.handle = Some(u64::from_be_bytes(raw));
                 }
                 NFTA_TABLE_USERDATA => info.userdata = Some(attr.payload().to_vec()),
-                NFTA_TABLE_FLAGS => info.flags = Some(be32(attr.payload())?),
+                NFTA_TABLE_FLAGS => {
+                    let flags = be32(attr.payload())
+                        .map_err(|_| data_loss("NFTA_TABLE_FLAGS has an invalid length"))?;
+                    info.flags = Some(flags);
+                }
                 _ => {}
             }
         }
@@ -1408,6 +1412,15 @@ mod tests {
             TableInfo::decode(&bad).expect_err("short").code(),
             NetErrorCode::DataLoss
         );
+        // NFTA_TABLE_FLAGS(2) が 4 バイトでない。表の属性だと分かる文言で断る。
+        for bad in [
+            vec![2u8, 0, 0, 0, 6, 0, 2, 0, 0, 1, 0, 0],
+            vec![2u8, 0, 0, 0, 12, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        ] {
+            let e = TableInfo::decode(&bad).expect_err("flags");
+            assert_eq!(e.code(), NetErrorCode::DataLoss);
+            assert_eq!(e.message(), "NFTA_TABLE_FLAGS has an invalid length");
+        }
     }
 
     /// NET-10・TASK-148.1: GETCHAIN はテーブル名とチェイン名だけを持つ読み取り専用の照会（type 0x0A04）。

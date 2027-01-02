@@ -168,6 +168,7 @@ fn framed(msg: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// 上流へ 1 往復する（NET-12）。接続・送信・受信の全部を 1 つの期限 `until` で切る（REPAIR-5）。
+/// 停止要求の後は接続しない（上流が複数あっても、次の上流へ進まずに終わる）。
 /// 返す応答は検証していない（長さは申告どおりで、65,535 バイトまで）。
 pub(super) fn exchange(
     server: SocketAddr,
@@ -175,6 +176,9 @@ pub(super) fn exchange(
     until: Instant,
     stop: &AtomicBool,
 ) -> io::Result<Vec<u8>> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     let left = until.saturating_duration_since(Instant::now());
     let stream = TcpStream::connect_timeout(&server, left)?;
     let mut conn = Conn {
@@ -278,7 +282,7 @@ pub(super) mod tests {
         })
     }
 
-    pub(in crate::dns_helper) fn connect(addr: SocketAddr) -> TcpStream {
+    fn connect(addr: SocketAddr) -> TcpStream {
         let c = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -289,7 +293,7 @@ pub(super) mod tests {
         super::framed(msg).unwrap()
     }
 
-    pub(in crate::dns_helper) fn read_reply(mut c: &TcpStream) -> Vec<u8> {
+    fn read_reply(mut c: &TcpStream) -> Vec<u8> {
         let mut len = [0; 2];
         c.read_exact(&mut len).unwrap();
         let mut body = vec![0; usize::from(u16::from_be_bytes(len))];
@@ -420,6 +424,19 @@ pub(super) mod tests {
         };
         run(false);
         run(true);
+    }
+
+    /// NET-12・REPAIR-5: 停止要求の後は、上流へ新しい接続を作らない。
+    #[test]
+    fn repair5_6192_no_upstream_connection_after_stop() {
+        let listener = TcpListener::bind((LOCAL, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let e = exchange(addr, b"query", until, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        // 接続は来た順に受けるので、後からつないだ方が最初に出てくれば、`exchange` はつないでいない。
+        let marker = connect(addr);
+        assert_eq!(listener.accept().unwrap().1, marker.local_addr().unwrap());
     }
 
     /// NET-5・SEC-1: 待受を作った時点で TCP も開いている（権限はこの直後に捨てる）。片方でも塞がっていれば作れない。

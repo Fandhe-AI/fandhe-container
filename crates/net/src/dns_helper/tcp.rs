@@ -351,13 +351,19 @@ mod tests {
             thread::spawn(move || {
                 let (stop, until) = (AtomicBool::new(false), started + limit);
                 let r = if send_all {
-                    // 送信バッファより大きい応答を、受け取らない相手へ書く。
+                    // 受け取らない相手へ、詰まって切られるまで書き続ける。1 回の大きさには頼らない
+                    // （Windows は送信待ちが空なら、大きな書き込みも 1 回で引き受ける）。
                     let mut conn = Conn {
                         stream,
                         stop: &stop,
                         until,
                     };
-                    conn.write_all(&vec![0; 64 << 20])
+                    let chunk = vec![0; 64 << 10];
+                    loop {
+                        if let Err(e) = conn.write_all(&chunk) {
+                            break Err(e);
+                        }
+                    }
                 } else {
                     let h = RegistryHandler::new(Arc::new(DnsRegistry::new()));
                     handle(stream, peer, &h, &stop, until, &AtomicU64::new(0))

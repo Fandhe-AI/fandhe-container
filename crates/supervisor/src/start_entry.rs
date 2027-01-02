@@ -3551,6 +3551,11 @@ mod linux {
                 .map(Some)
         }
 
+        /// 範囲写像（`newuidmap`・`newgidmap`）を使うか。権限モデルを決められなかったときは `false`（起動は後で拒否される）。
+        fn uses_subordinate_ids(&self) -> bool {
+            matches!(&self.privilege, Ok(p) if p.subordinate.is_some())
+        }
+
         /// cgroup の退避で自プロセスと一緒に移す同伴プロセス（入口が fork した監査 helper）の PID を宣言する。
         #[must_use]
         pub fn with_companions(mut self, pids: Vec<u32>) -> Self {
@@ -4942,6 +4947,14 @@ mod linux {
         let deadline =
             Instant::now().checked_add(crate::start_contract::result_deadline(&timeouts));
         out.limit_until(deadline);
+        // 権限モデルはここで 1 回だけ決める。範囲写像でない（決められなかった場合も含む）なら、`newuidmap`・`newgidmap` のために
+        // bounding に残っている 2 つを、監査の helper を作る前に落とす（SEC-1・SEC-5・#6172）。
+        let deps = ProductionStartDeps::new(args.root.clone());
+        if !deps.uses_subordinate_ids()
+            && let Err(e) = crate::privilege::drop_id_map_helper_capabilities()
+        {
+            return fail(&mut out, op_err(e.into()));
+        }
         // 制御チャネルの認証境界の拒否の記録先（SEC-4）。制御チャネルのサーバスレッドは監視スレッドと並行して動くため、
         // 複数スレッドでは `FileAuditSink` の隔離（fork）が使えない。そこで監査専用の helper プロセスを fork し、以後の
         // 記録はそこへ渡して期限付きで永続化する（`ControlAuditRelay`）。`spawn` は単一スレッドのときだけ成功するので、
@@ -4976,7 +4989,7 @@ mod linux {
             .ok();
         // seccomp の通知への応答ハブ（SEC-4・REPAIR-5・#2025）。スレッドは attach まで作らないので、launch の単一スレッド要求に
         // 触れない。
-        let deps = ProductionStartDeps::new(args.root.clone())
+        let deps = deps
             .with_companions(companions)
             .with_pre_evacuated(args.guest_cgroup)
             .with_audit_policy(args.audit_policy)
@@ -6949,6 +6962,8 @@ mod linux {
                 privilege: IsolationPrivilege::RootlessSubordinateIds,
                 subordinate: Some(source),
             });
+            // 範囲写像なら、入口は `newuidmap`・`newgidmap` のための 2 つを bounding に残す（SEC-5・#6172）。
+            assert!(deps.uses_subordinate_ids());
             deps.recovery_privilege = Ok(IsolationPrivilege::RootlessSingleId);
             let sink: Arc<dyn AuditSink> = Arc::new(NullSink);
             let strict = deps
@@ -7040,6 +7055,29 @@ mod linux {
             assert!(at("if !is_single_threaded()") < withhold);
             assert!(withhold < at("enter_guest_container_scope("));
             assert!(withhold < at("open_control_audit_relay("));
+        }
+
+        /// SEC-1・SEC-5・#6172: 範囲写像でない supervisor は、監査の helper を作る前に `CAP_SETGID`・`CAP_SETUID` を bounding から
+        /// 落とす。権限モデルを決められなかったときも落とす側に倒す。
+        #[test]
+        fn sec1_6172_id_map_capabilities_are_dropped_before_the_audit_helper() {
+            let src = include_str!("start_entry.rs");
+            let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+            let entry = &production[production.find("fn run_main_inner<").expect("entry")..];
+            let at = |call: &str| entry.find(call).expect(call);
+            let drop = at("if !deps.uses_subordinate_ids()");
+            assert!(drop < at("drop_id_map_helper_capabilities()"));
+            assert!(at("out.limit_until(deadline)") < drop);
+            assert!(at("drop_id_map_helper_capabilities()") < at("open_control_audit_relay("));
+
+            let mut deps = ProductionStartDeps::new(std::env::temp_dir());
+            deps.privilege = Err(TraitError::new(ErrorCode::Internal, "unreadable"));
+            assert!(!deps.uses_subordinate_ids());
+            deps.privilege = Ok(LaunchPrivilege {
+                privilege: IsolationPrivilege::RootlessSingleId,
+                subordinate: None,
+            });
+            assert!(!deps.uses_subordinate_ids());
         }
 
         /// SEC-4・ESC-06・#2236: 本番の入口は relay を launcher の回収点の記録先（`exit_audit_sink`）へ渡し、launch の時点の

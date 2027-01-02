@@ -567,7 +567,10 @@ mod linux {
             .stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)));
         // 専用プロセスグループで起動し、期限切れ・出力超過時に子孫まで kill する（pgid = 子の pid）。
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        crate::sys::clear_ambient_caps_on_exec(&mut cmd);
+        crate::sys::drop_inherited_caps_on_exec(
+            &mut cmd,
+            &crate::privilege::ID_MAP_HELPER_CAPABILITIES,
+        );
         let spawned = cmd.spawn();
         // Command が持つ親側の書き込み端を閉じる。残ると子の終了後も EOF が来ない。
         drop(cmd);

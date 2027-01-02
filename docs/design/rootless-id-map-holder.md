@@ -15,7 +15,7 @@ PR #2243 の実装では、写像の対象を launcher の中間プロセス I �
 | A | 窓を許容する | I の fd と制御フローが露出するため不採用 |
 | B | 写像の書き込み先を使い捨ての holder に分ける | **採用** |
 | C | `fd:N` 等で helper 側が回避する | 所有者の検査は fd でも同じため不可能 |
-| D | 特権ランチャーが写像を書く | `CAP_SETUID` が増え、[privilege-separation.md](./privilege-separation.md) の範囲外 |
+| D | 特権ランチャーが写像を書く | ランチャーか supervisor が `CAP_SETUID` を実際に持つことになる。[privilege-separation.md](./privilege-separation.md) 5 章が認めるのは、helper のために bounding set へ残すことまで |
 
 注入ファイルの secret を holder の継承メモリから外す方式（#2628。CORE-6・SEC-5・SUP-12）の比較は §4 の「注入ファイルの扱い」に書く。
 

@@ -26,6 +26,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+use fandhe_container_core::capabilities::Capability;
+
 /// `capget(2)` / `capset(2)` の syscall 番号（`syscall(2)` 経由。glibc にラッパーが無い）。
 /// 出典: x86_64 は arch/x86/entry/syscalls/syscall_64.tbl、aarch64 は include/uapi/asm-generic/unistd.h。
 /// 値が同じでも arch ごとに別定義にし、他 arch の定義を流用しない。
@@ -440,17 +442,31 @@ pub(crate) fn kill_process_group(pgid: u32) -> io::Result<()> {
     check(i64::from(rc)).map(|_| ())
 }
 
-/// 子プロセスの exec 直前に ambient capability をすべて消すよう `cmd` へ登録する（#2390・SEC-5・SUP-14）。
+/// 子プロセスの exec 直前に、ambient capability をすべて消し `bounding` を bounding set から落とすよう `cmd` へ登録する
+/// （#2390・#6172・SEC-5・SUP-14）。
 ///
-/// supervisor は特権ランチャー経由で ambient capability を持つことがあり、setuid でない外部コマンド
-/// （NSS 参照の `getent`）はそのまま exec すると ambient を引き継ぐ。`id_model` が `getent` を起動する前に
-/// 呼ぶ。消去に失敗したら子は exec せず `spawn` が `Err` を返す（fail-closed）。
-pub(crate) fn clear_ambient_caps_on_exec(cmd: &mut std::process::Command) {
+/// 特権ランチャー経由の supervisor が持つ権限を、外部コマンド（NSS 参照の `getent`）へ渡さないために使う。
+/// - エラー: どちらかに失敗したら子は exec せず `spawn` が `Err` を返す（fail-closed）
+/// - 例外: bounding の `EPERM`（`CAP_SETPCAP` を持たない＝特権ランチャー経由でない）だけは、落とさずに exec する
+pub(crate) fn drop_inherited_caps_on_exec(
+    cmd: &mut std::process::Command,
+    bounding: &'static [Capability],
+) {
     use std::os::unix::process::CommandExt as _;
-    // SAFETY: クロージャは fork 後・exec 前の子で実行される。呼ぶのは整数引数のみの `prctl` 1 回で、
-    // 確保・ロック・親との共有状態の操作をしない（async-signal-safe。非 LP64 のスタブも確保しない `unsupported()` を返す）。影響は子の ambient 集合の縮小のみ。
+    let drop_caps = move || {
+        cap_ambient_clear_all()?;
+        bounding
+            .iter()
+            .try_for_each(|c| match cap_bounding_drop(c.index()) {
+                Err(e) if e.raw_os_error() != Some(EPERM) => Err(e),
+                _ => Ok(()),
+            })
+    };
+    // SAFETY: クロージャは fork 後・exec 前の子で実行される。呼ぶのは整数引数のみの `prctl` だけで、`'static` の一覧を読む以外に
+    // 確保・ロック・親との共有状態の操作をしない（async-signal-safe。非 LP64 のスタブも確保しない `unsupported()` を返す）。影響は子の
+    // ambient と bounding の縮小のみ。
     unsafe {
-        cmd.pre_exec(cap_ambient_clear_all);
+        cmd.pre_exec(drop_caps);
     }
 }
 
@@ -805,7 +821,7 @@ mod syscall_ffi {
         Err(unsupported())
     }
 
-    /// 非 LP64 では `Err` を返す。`clear_ambient_caps_on_exec` が登録する `pre_exec` も失敗し、`spawn` が
+    /// 非 LP64 では `Err` を返す。`drop_inherited_caps_on_exec` が登録する `pre_exec` も失敗し、`spawn` が
     /// `Err` になる（ambient を持ったまま子を exec しない。fail-closed）。
     pub(crate) fn cap_ambient_clear_all() -> io::Result<()> {
         Err(unsupported())

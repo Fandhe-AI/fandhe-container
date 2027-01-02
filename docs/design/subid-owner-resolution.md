@@ -45,7 +45,7 @@ PR #2367（#2243）の `start` は所有者名を `/etc/passwd` だけから得�
 
 - 実行ファイルは固定候補（`/usr/bin/getent`・`/bin/getent`・`/usr/sbin/getent`・`/sbin/getent`・`/run/current-system/sw/bin/getent`）のみ。`PATH` は探索しない。`canonicalize` した実体と全祖先ディレクトリが root 所有で group / other から書き込めないこと（`plugin_trust::check_owner_and_mode`）。NixOS の `/nix/store` などこれを満たさないものは「利用不可」になる（例外は作らない）
 - `env_clear`（`LD_*` を渡さない）、stdin / stderr は null、stdout は pipe
-- **ambient capability は exec 直前に全消去**（`sys::clear_ambient_caps_on_exec`。`pre_exec` で `prctl(PR_CAP_AMBIENT_CLEAR_ALL)`。失敗したら exec しない）。supervisor は特権ランチャー経由で ambient capability を持つため、setuid でない `getent` へそのまま渡さないための措置
+- **ambient capability は exec 直前に全消去し、bounding set から `CAP_SETGID`・`CAP_SETUID` を落とす**（`sys::drop_inherited_caps_on_exec`。`pre_exec` で `prctl(PR_CAP_AMBIENT_CLEAR_ALL)` と `PR_CAPBSET_DROP`〔#6172〕。失敗したら exec しない。`CAP_SETPCAP` を持たない、特権ランチャー経由でない起動の `EPERM` だけは、落とさずに進む）。supervisor は特権ランチャー経由で ambient capability を持つため、setuid でない `getent` へそのまま渡さないための措置
 - 読み取り用スレッドを作らない（`start_entry` の手順 8 より前に常駐スレッドを作らない制約）。`try_wait` で期限まで待ち、超えたら kill して回収する。出力は 4 KiB まで。1 エントリは通常パイプの容量に収まり、超える出力は期限切れで fail-closed になる
 - 出力は `名前:…:uid:…` の uid 欄が要求した uid と一致するときだけ採用する
 

@@ -11,7 +11,8 @@
 //!
 //! シナリオ: root 所有 0755 の一時ディレクトリへランチャー（本物の bin のコピー）と代役を置き、ランチャーへ
 //! 必要最小集合 + `CAP_SETGID`（`+ep`）の file capability を付け、非特権 uid（65534）で起動する。代役が書いた
-//! `CapPrm`・`CapEff`・`CapAmb`・`CapBnd` が必要最小集合 `0000000028201522` ちょうどであることを照合する。
+//! `CapPrm`・`CapEff`・`CapAmb` が必要最小集合 `0000000028201522` ちょうどで、`CapBnd` だけが `CAP_SETGID`・`CAP_SETUID` を足した
+//! `00000000282015e2` であることを照合する（#6172）。
 //! 実行と結果の記録は人間担当（#538・#539）。Linux 限定。
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -202,9 +203,10 @@ mod linux {
             status.success(),
             "launcher failed: {status:?}\nstdout: {o}\nstderr: {e}"
         );
-        for name in ["CapPrm:", "CapEff:", "CapAmb:", "CapBnd:"] {
+        for name in ["CapPrm:", "CapEff:", "CapAmb:"] {
             assert_eq!(field(&o, name), MIN_HEX, "{name}\nstdout: {o}");
         }
+        assert_eq!(field(&o, "CapBnd:"), "00000000282015e2", "stdout: {o}");
         // セッションの切り離し（SUP-14 の要素 (B)）: pgrp == session == pid、制御端末なし、標準入出力が端末でない。
         let sess = field(&o, "Sess:");
         let v: Vec<&str> = sess.split_whitespace().collect();

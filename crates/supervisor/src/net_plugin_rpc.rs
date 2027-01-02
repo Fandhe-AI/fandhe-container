@@ -311,7 +311,8 @@ impl NetPluginClient {
     /// ネットワークのカーネル資源を作る。定義は呼び出し側が先に書いておく。
     ///
     /// - `Rejected(AlreadyExists)`: 作成済みの記録がある（資源があるかは確かめていない）か、記録に無い同名の資源がある
-    /// - `CreateRefused`: 何も作らずに断った（`Rejected(FailedPrecondition)` の代わり）
+    /// - `CreateRefused`: 断った。この作成の bridge・テーブルは残らないが、前の残りを片付けられずに断ったときはそれが残る
+    ///   （`Rejected(FailedPrecondition)` の代わり）
     /// - `TimedOut`・`Unavailable`・`ProtocolViolation`: 結果は分からない。次の作成・削除の先頭の照合が片づけるか、
     ///   手動回収になる（D11）
     /// - `deadline`: 残りが足りなければ、plugin を起動せずに `NotEnoughTime` を返す

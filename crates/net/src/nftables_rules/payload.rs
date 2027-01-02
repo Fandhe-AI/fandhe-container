@@ -1,7 +1,7 @@
 //! nf_tables の `payload` expr（パケットフィールドのレジスタへの load）の型付きエンコード
 //! （TASK-138.2・NET-11・REPAIR-2・MS-8）。
 //!
-//! network header / transport header の `base`・`offset`・`len` を、データレジスタ `dreg` へ読み込む
+//! link layer / network / transport header の `base`・`offset`・`len` を、データレジスタ `dreg` へ読み込む
 //! expr を [`NftExpr`] へ変換する OS 非依存のコーデック。ソケット・`unsafe` は持たない。
 //! 汎用層（[`NftExpr`]）の上に載り、expr 名 `"payload"` はコンパイル時定数に固定する
 //! （kernel は expr 名からモジュールを自動ロードするため、呼び出し側から名前を渡させない）。
@@ -19,7 +19,7 @@
 //! ```text
 //! NFTA_EXPR_DATA (nested) {
 //!   NFTA_PAYLOAD_DREG   = be32 (NFT_REG_1..4 または NFT_REG32_00..15)
-//!   NFTA_PAYLOAD_BASE   = be32 (NFT_PAYLOAD_NETWORK_HEADER=1 / NFT_PAYLOAD_TRANSPORT_HEADER=2)
+//!   NFTA_PAYLOAD_BASE   = be32 (NFT_PAYLOAD_LL_HEADER=0 / NETWORK_HEADER=1 / TRANSPORT_HEADER=2)
 //!   NFTA_PAYLOAD_OFFSET = be32 (0..=255)
 //!   NFTA_PAYLOAD_LEN    = be32 (1..=255)
 //! }
@@ -36,7 +36,7 @@
 //!
 //! # 未実装範囲（REPAIR-3。実装済みを装わない）
 //!
-//! - link layer / inner / tunnel header（`NFT_PAYLOAD_LL_HEADER` / `INNER_HEADER` / `TUN_HEADER`）
+//! - inner / tunnel header（`NFT_PAYLOAD_INNER_HEADER` / `TUN_HEADER`）
 //! - write 形式（`NFTA_PAYLOAD_SREG`・`CSUM_TYPE` / `CSUM_OFFSET` / `CSUM_FLAGS`）
 
 use super::{NftExpr, NftExprAttr, NftExprName, collect_u32_attrs, data_loss, invalid};
@@ -54,6 +54,8 @@ pub const NFTA_PAYLOAD_OFFSET: u16 = 3;
 /// 読み込み長（`NFTA_PAYLOAD_LEN`）。
 /// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 7.0.14 の uapi〔linux-libc-dev 7.0.0-38.38〕で値を確認。libc 0.2.189 に無い）
 pub const NFTA_PAYLOAD_LEN: u16 = 4;
+/// link layer header（`NFT_PAYLOAD_LL_HEADER`）。
+pub const NFT_PAYLOAD_LL_HEADER: u32 = 0;
 /// network header（`NFT_PAYLOAD_NETWORK_HEADER`）。
 pub const NFT_PAYLOAD_NETWORK_HEADER: u32 = 1;
 /// transport header（`NFT_PAYLOAD_TRANSPORT_HEADER`）。
@@ -128,6 +130,8 @@ impl NftRegister {
 /// payload の基準ヘッダー。他の種別は未実装（REPAIR-3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PayloadBase {
+    /// link layer header（枠の先頭。Ethernet なら宛先 MAC から）。
+    LinkLayer,
     /// network header（IPv4 / IPv6 ヘッダー）。
     Network,
     /// transport header（TCP / UDP 等）。
@@ -138,6 +142,7 @@ impl PayloadBase {
     /// `NFT_PAYLOAD_*_HEADER` の値。
     pub const fn wire_value(self) -> u32 {
         match self {
+            Self::LinkLayer => NFT_PAYLOAD_LL_HEADER,
             Self::Network => NFT_PAYLOAD_NETWORK_HEADER,
             Self::Transport => NFT_PAYLOAD_TRANSPORT_HEADER,
         }
@@ -145,6 +150,7 @@ impl PayloadBase {
 
     fn from_wire(value: u32) -> Option<Self> {
         match value {
+            NFT_PAYLOAD_LL_HEADER => Some(Self::LinkLayer),
             NFT_PAYLOAD_NETWORK_HEADER => Some(Self::Network),
             NFT_PAYLOAD_TRANSPORT_HEADER => Some(Self::Transport),
             _ => None,
@@ -334,6 +340,13 @@ mod tests {
         assert_eq!(data_bytes(&d.to_expr().expect("expr")), want(2, 2, 2, 2));
     }
 
+    /// NET-5・SEC-1: link layer header（枠の先頭）の base・offset・len。
+    #[test]
+    fn link_layer_header_wire_bytes() {
+        let p = NftPayload::load(PayloadBase::LinkLayer, 6, 8, NftRegister::REG_1).expect("ll");
+        assert_eq!(data_bytes(&p.to_expr().expect("expr")), want(1, 0, 6, 8));
+    }
+
     /// NET-11: reg32 は NFT_REG32_00(8) 起点のワイヤー値になる。
     #[test]
     fn reg32_wire_values() {
@@ -399,6 +412,7 @@ mod tests {
             NftPayload::ipv4_saddr(NftRegister::REG_1).expect("p"),
             NftPayload::transport_dport(NftRegister::reg32(3).expect("r")).expect("p"),
             NftPayload::load(PayloadBase::Network, 255, 1, NftRegister::REG_4).expect("p"),
+            NftPayload::load(PayloadBase::LinkLayer, 6, 8, NftRegister::REG_1).expect("p"),
         ];
         for p in cases {
             let mut rule = NftRuleExprs::new();
@@ -458,7 +472,7 @@ mod tests {
         bad_len[3] = u32a(NFTA_PAYLOAD_LEN, 0);
         cases.push(expr_with("payload", bad_len));
         let mut bad_base = full();
-        bad_base[1] = u32a(NFTA_PAYLOAD_BASE, 0);
+        bad_base[1] = u32a(NFTA_PAYLOAD_BASE, 3);
         cases.push(expr_with("payload", bad_base));
         let mut bad_reg = full();
         bad_reg[0] = u32a(NFTA_PAYLOAD_DREG, 0);
@@ -503,6 +517,7 @@ mod libc_abi {
     use core::ffi::c_int;
 
     const _: () = {
+        libc_const_eq!(NFT_PAYLOAD_LL_HEADER, u32, c_int);
         libc_const_eq!(NFT_PAYLOAD_NETWORK_HEADER, u32, c_int);
         libc_const_eq!(NFT_PAYLOAD_TRANSPORT_HEADER, u32, c_int);
         libc_const_eq!(NFT_REG_1, u32, c_int);

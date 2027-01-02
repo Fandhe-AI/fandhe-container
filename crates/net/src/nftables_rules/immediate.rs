@@ -1,9 +1,10 @@
-//! nf_tables の `immediate` expr（レジスタへ定数を書き込む）の型付きエンコード
-//! （TASK-138.3・NET-11・REPAIR-2・MS-8）。
+//! nf_tables の `immediate` expr（レジスタへ定数か判定を書き込む）の型付きエンコード
+//! （TASK-138.3・NET-5・NET-11・REPAIR-2・MS-8）。
 //!
 //! `nat` expr は変換先アドレス・ポートをレジスタからしか読めないため、DNAT ルールでは
 //! 本 expr で先に定数をレジスタへ置く。OS 非依存のコーデックで、ソケット・`unsafe` は持たない。
 //! expr 名 `"immediate"` はコンパイル時定数に固定する。
+//! accept・drop は、判定レジスタへの同じ expr を [`NftVerdict`] として別の型で扱う。
 //!
 //! # 呼び出し元
 //!
@@ -19,6 +20,12 @@
 //!   NFTA_IMMEDIATE_DREG = be32 (データレジスタ)
 //!   NFTA_IMMEDIATE_DATA (nested) { NFTA_DATA_VALUE = 1..=16 バイト }
 //! }
+//! NFTA_EXPR_DATA (nested) {                              // 判定（NftVerdict）
+//!   NFTA_IMMEDIATE_DREG = be32 (NFT_REG_VERDICT=0)
+//!   NFTA_IMMEDIATE_DATA (nested) {
+//!     NFTA_DATA_VERDICT (nested) { NFTA_VERDICT_CODE = be32 (NF_DROP=0 / NF_ACCEPT=1) }
+//!   }
+//! }
 //! ```
 //!
 //! # 信頼境界
@@ -28,11 +35,14 @@
 //!
 //! # 未実装範囲（REPAIR-3。実装済みを装わない）
 //!
-//! - verdict の書き込み（`NFTA_DATA_VERDICT`。`NFT_REG_VERDICT` への immediate）
+//! - accept・drop 以外の判定（jump・goto・return・continue・queue）
 
 use std::net::Ipv4Addr;
 
-use super::{NftDataValue, NftExpr, NftExprAttr, NftExprName, NftRegister, data_loss, invalid};
+use super::{
+    NFTA_DATA_VERDICT, NftDataValue, NftExpr, NftExprAttr, NftExprName, NftRegister, data_loss,
+    invalid,
+};
 use crate::error::NetError;
 
 /// 書き込み先レジスタ（`NFTA_IMMEDIATE_DREG`）。
@@ -41,6 +51,15 @@ pub const NFTA_IMMEDIATE_DREG: u16 = 1;
 /// 書き込むデータ（ネスト。`NFTA_IMMEDIATE_DATA`）。
 /// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 7.0.14 の uapi〔linux-libc-dev 7.0.0-38.38〕で値を確認。libc 0.2.189 に無い）
 pub const NFTA_IMMEDIATE_DATA: u16 = 2;
+/// 判定の値（`NFTA_VERDICT_CODE`）。
+/// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 6.12.118 の uapi〔linux-libc-dev 6.12.118-1〕で値を確認。libc 0.2.189 に無い）
+pub const NFTA_VERDICT_CODE: u16 = 1;
+/// 判定レジスタ（`NFT_REG_VERDICT`）。
+pub const NFT_REG_VERDICT: u32 = 0;
+/// パケットを落とす判定（`NF_DROP`）。
+pub const NF_DROP: u32 = 0;
+/// パケットを通す判定（`NF_ACCEPT`）。
+pub const NF_ACCEPT: u32 = 1;
 
 const IMMEDIATE_EXPR_NAME: &str = "immediate";
 
@@ -125,6 +144,49 @@ impl NftImmediate {
                 .map_err(|_| data_loss("immediate data exceeds destination register capacity")),
             _ => Err(data_loss("missing attribute in immediate expr")),
         }
+    }
+}
+
+/// ルールの判定（判定レジスタへの `immediate`）。評価はここで終わるため、ルールの末尾に置く。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NftVerdict {
+    /// `drop`。
+    Drop,
+    /// `accept`。
+    Accept,
+}
+
+impl NftVerdict {
+    /// `NFTA_VERDICT_CODE` に載せる値。
+    pub const fn wire_value(self) -> u32 {
+        match self {
+            Self::Drop => NF_DROP,
+            Self::Accept => NF_ACCEPT,
+        }
+    }
+
+    /// 汎用 [`NftExpr`] へ変換する。
+    pub fn to_expr(self) -> Result<NftExpr, NetError> {
+        let code = NftExprAttr::u32_be(NFTA_VERDICT_CODE, self.wire_value())?;
+        let verdict = NftExprAttr::nested(NFTA_DATA_VERDICT, vec![code])?;
+        NftExpr::new(
+            NftExprName::new(IMMEDIATE_EXPR_NAME)?,
+            vec![
+                NftExprAttr::u32_be(NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT)?,
+                NftExprAttr::nested(NFTA_IMMEDIATE_DATA, vec![verdict])?,
+            ],
+        )
+    }
+
+    /// 汎用 [`NftExpr`] から復元する。[`Self::to_expr`] の形（kernel も同じ並びで返す）と
+    /// 完全に一致しなければ `DataLoss`（fail-closed）。
+    pub fn from_expr(expr: &NftExpr) -> Result<Self, NetError> {
+        for v in [Self::Drop, Self::Accept] {
+            if v.to_expr()? == *expr {
+                return Ok(v);
+            }
+        }
+        Err(data_loss("expr is not an accept or drop verdict"))
     }
 }
 
@@ -232,4 +294,71 @@ mod tests {
             assert_eq!(e.code(), NetErrorCode::DataLoss, "case {i}");
         }
     }
+
+    /// NET-5・SEC-1: accept・drop が具体値で一致し、往復で元に戻る。値の immediate とは互いに読み替えない。
+    #[test]
+    fn verdict_wire_layout_and_roundtrip() {
+        for (v, code) in [(NftVerdict::Drop, 0u8), (NftVerdict::Accept, 1)] {
+            let e = v.to_expr().expect("expr");
+            assert_eq!(e.name().as_str(), "immediate");
+            let mut want = Vec::new();
+            for (len, ty) in [(8u16, 1u16), (16, 0x8002), (12, 0x8002), (8, 1)] {
+                want.extend_from_slice(&len.to_ne_bytes());
+                want.extend_from_slice(&ty.to_ne_bytes());
+                match want.len() {
+                    4 => want.extend_from_slice(&[0, 0, 0, 0]),
+                    20 => want.extend_from_slice(&[0, 0, 0, code]),
+                    _ => {}
+                }
+            }
+            assert_eq!(data_bytes(&e), want);
+            assert_eq!(NftVerdict::from_expr(&e).expect("back"), v);
+            let err = NftImmediate::from_expr(&e).expect_err("not a value");
+            assert_eq!(err.code(), NetErrorCode::DataLoss);
+        }
+    }
+
+    /// NET-5・SEC-1: accept・drop ちょうどでない式は DataLoss で拒否する。
+    #[test]
+    fn verdict_from_expr_rejects_other_exprs() {
+        let u32a = |ty: u16, v: u32| NftExprAttr::u32_be(ty, v).expect("attr");
+        let nest = |ty: u16, c: Vec<NftExprAttr>| NftExprAttr::nested(ty, c).expect("attr");
+        let data = |c: Vec<NftExprAttr>| nest(NFTA_IMMEDIATE_DATA, vec![nest(2, c)]);
+        let accept = || data(vec![u32a(1, 1)]);
+        let chain = NftExprAttr::bytes(2, b"d\0".to_vec()).expect("attr");
+        let cases = [
+            expr_with("cmp", vec![reg(0), accept()]),
+            expr_with("immediate", vec![reg(1), accept()]),
+            expr_with("immediate", vec![accept()]),
+            expr_with("immediate", vec![reg(0)]),
+            expr_with("immediate", vec![reg(0), accept(), accept()]),
+            expr_with("immediate", vec![reg(0), data(vec![])]),
+            expr_with("immediate", vec![reg(0), nest(2, vec![val(&[0, 0, 0, 1])])]),
+            // queue（NF_QUEUE=3）・return（-5）・errno つきの drop・jump（-3。chain 名つき）
+            expr_with("immediate", vec![reg(0), data(vec![u32a(1, 3)])]),
+            expr_with("immediate", vec![reg(0), data(vec![u32a(1, 0xffff_fffb)])]),
+            expr_with("immediate", vec![reg(0), data(vec![u32a(1, 0xffff_0000)])]),
+            expr_with(
+                "immediate",
+                vec![reg(0), data(vec![u32a(1, 0xffff_fffd), chain])],
+            ),
+        ];
+        for (i, c) in cases.iter().enumerate() {
+            let e = NftVerdict::from_expr(c).expect_err("reject");
+            assert_eq!(e.code(), NetErrorCode::DataLoss, "case {i}");
+        }
+    }
+}
+
+/// 判定レジスタと判定の値の `libc` 照合（NET-1・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
+/// `libc` に無い `NFTA_*` は定義の横に出典を書いた。
+#[cfg(all(test, target_os = "linux"))]
+mod libc_abi {
+    use core::ffi::c_int;
+
+    const _: () = {
+        libc_const_eq!(NFT_REG_VERDICT, u32, c_int);
+        libc_const_eq!(NF_DROP, u32, c_int);
+        libc_const_eq!(NF_ACCEPT, u32, c_int);
+    };
 }

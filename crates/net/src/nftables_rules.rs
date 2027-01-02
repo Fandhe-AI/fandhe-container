@@ -5,7 +5,7 @@
 //! `AttrIter` で復号する OS 非依存のコーデック。ソケット・`unsafe` は持たない。任意の expr 名・データを運べる汎用層で、
 //! 型付き expr はこの層の上に `NftExpr` へ変換する形で載せる。
 //! - 型付き expr: `payload`（load 形式。[`NftPayload`]・TASK-138.2）・`masq`（[`NftMasq`]・TASK-138.2）・`cmp`（[`NftCmp`]）・
-//!   `immediate`（[`NftImmediate`]）・`nat`（[`NftNat`]。TASK-138.3）。
+//!   `immediate`（[`NftImmediate`]。accept・drop の判定は [`NftVerdict`]）・`nat`（[`NftNat`]。TASK-138.3）。
 //! - メッセージ: NEWRULE 本体は [`RuleCreate`]（TASK-138.2）、ハンドル指定の削除は [`RuleDelete`]（TASK-138.3）。
 //!
 //! # 呼び出し元
@@ -36,7 +36,7 @@
 //!   （[`NftExprAttr::nested`]・[`NftExpr::new`]）
 //! - デコードは kernel 応答も untrusted として扱い、重複・欠落・未知属性・想定外フラグを `DataLoss` で拒否する（fail-closed）
 //! - kernel は入れ子の属性に `NLA_F_NESTED` を付けずに返す（`nla_nest_start_noflag`。v5.15・v6.8・v6.17 で確認）。
-//!   expr 列・expr・`nft_data`（`carries_nft_data`）は印が無くても入れ子として読み、子の列でなければ `DataLoss` にする
+//!   expr 列・expr・`nft_data`（`carries_nft_data`）とその中の判定は印が無くても入れ子として読み、子の列でなければ `DataLoss` にする
 //! - 1 ルールの `NFTA_RULE_EXPRESSIONS` 全体は rtattr の u16 長（65535 バイト）に収まる必要があり、超過は `InvalidArgument`
 //!   （ビルダーは巻き戻され半端な属性を残さない）
 //!
@@ -263,19 +263,27 @@ impl NftExprAttr {
         }
     }
 
-    /// `depth_left` は残りに許すネスト段数。`nested` は、印が無くても入れ子として読む種別か。
-    fn decode(attr: Attr<'_>, depth_left: usize, nested: bool) -> Result<Self, NetError> {
+    /// `depth_left` は残りに許すネスト段数。`kind` は、印が無くても入れ子として読む種別か。
+    fn decode(attr: Attr<'_>, depth_left: usize, kind: AttrKind) -> Result<Self, NetError> {
         if attr.is_net_byteorder() {
             return Err(data_loss("unexpected NLA_F_NET_BYTEORDER in expr data"));
         }
         let attr_type = attr.attr_type();
-        if nested || attr.is_nested() {
+        if kind != AttrKind::AsFlagged || attr.is_nested() {
             let left = depth_left
                 .checked_sub(1)
                 .ok_or_else(|| data_loss("expr data nesting too deep"))?;
             let mut children = Vec::new();
             for child in attr.nested() {
-                children.push(Self::decode(child?, left, false)?);
+                let child = child?;
+                // 判定の中の chain 名（`NFTA_VERDICT_CHAIN`）も種別 2 なので、`nft_data` の直下だけを見る。
+                let child_kind = if kind == AttrKind::Data && child.attr_type() == NFTA_DATA_VERDICT
+                {
+                    AttrKind::Verdict
+                } else {
+                    AttrKind::AsFlagged
+                };
+                children.push(Self::decode(child, left, child_kind)?);
             }
             Ok(Self {
                 attr_type,
@@ -288,6 +296,17 @@ impl NftExprAttr {
             })
         }
     }
+}
+
+/// 属性の読み方。kernel は入れ子に印を付けずに返すため、入れ子と分かっている種別を区別する。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrKind {
+    /// 印（`NLA_F_NESTED`）どおりに読む。
+    AsFlagged,
+    /// `struct nft_data`（入れ子）。
+    Data,
+    /// `nft_data` の中の判定（入れ子）。
+    Verdict,
 }
 
 /// `struct nft_data` を運ぶ入れ子の属性か（kernel の `nft_data_dump` が書く属性のうち、型付き expr が読むもの）。
@@ -378,8 +397,12 @@ impl NftExpr {
         let mut attrs = Vec::new();
         for a in data.iter().flat_map(Attr::nested) {
             let a = a?;
-            let nested = carries_nft_data(&name, a.attr_type());
-            attrs.push(NftExprAttr::decode(a, MAX_EXPR_NEST_DEPTH, nested)?);
+            let kind = if carries_nft_data(&name, a.attr_type()) {
+                AttrKind::Data
+            } else {
+                AttrKind::AsFlagged
+            };
+            attrs.push(NftExprAttr::decode(a, MAX_EXPR_NEST_DEPTH, kind)?);
         }
         Ok(Self { name, data: attrs })
     }
@@ -896,5 +919,45 @@ mod tests {
         );
         assert!(r.exprs()[5].data().is_empty());
         assert_eq!(decode_msg(&encode(&r)).expect("flagged"), r);
+    }
+
+    /// NET-5・SEC-1: `@ll,48,64 <MAC と型> accept`・`drop`・`jump d` を実カーネル（Linux 7.2 aarch64）が返す
+    /// `NFTA_RULE_EXPRESSIONS`。判定も印なしの入れ子で返る。accept・drop は組み立てた式と等しく、jump は拒否する。
+    /// 式の並びは `nft --debug=netlink`（1.1.3）の表示と同じ。
+    #[test]
+    fn net5_kernel_link_layer_rule_with_verdict_is_decoded() {
+        const MATCH: &[u8] = b"\
+        4\0\x01\0\x0c\0\x01\0payload\0\x24\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\0\x08\0\x03\0\0\0\0\x06\x08\0\x04\0\0\0\0\x08\
+        0\0\x01\0\x08\0\x01\0cmp\0\x24\0\x02\0\x08\0\x01\0\0\0\0\x01\x08\0\x02\0\0\0\0\0\x10\0\x03\0\x0c\0\x01\0\x02\x42\x0a\x59\0\x02\x08\0";
+        const JUMP: &[u8] = b"\x3c\0\x04\0\
+        8\0\x01\0\x0e\0\x01\0immediate\0\0\0\x24\0\x02\0\x08\0\x01\0\0\0\0\0\x18\0\x02\0\x14\0\x02\0\x08\0\x01\0\xff\xff\xff\xfd\x06\0\x02\0d\0\0\0";
+        let decode = |bytes: &[u8]| {
+            NftRuleExprs::decode(AttrIter::new(bytes).next().expect("one").expect("attr"))
+                .expect("decode")
+        };
+        let reg = NftRegister::REG_1;
+        for (code, verdict) in [(0u8, NftVerdict::Drop), (1, NftVerdict::Accept)] {
+            let tail = b"0\0\x01\0\x0e\0\x01\0immediate\0\0\0\x1c\0\x02\0\x08\0\x01\0\0\0\0\0\x10\0\x02\0\x0c\0\x02\0\x08\0\x01\0\0\0\0";
+            let kernel = decode(&[b"\x98\0\x04\0", MATCH, tail, &[code]].concat());
+            let value = NftDataValue::new(&[0x02, 0x42, 0x0a, 0x59, 0, 2, 8, 0]).expect("value");
+            let built = rule(vec![
+                NftPayload::load(PayloadBase::LinkLayer, 6, 8, reg)
+                    .and_then(|p| p.to_expr())
+                    .expect("payload"),
+                NftCmp::eq(reg, value)
+                    .and_then(|c| c.to_expr())
+                    .expect("cmp"),
+                verdict.to_expr().expect("verdict"),
+            ]);
+            assert_eq!(kernel, built);
+            assert_eq!(decode_msg(&encode(&built)).expect("flagged"), built);
+            assert_eq!(
+                NftVerdict::from_expr(&kernel.exprs()[2]).expect("v"),
+                verdict
+            );
+        }
+        let jump = decode(JUMP);
+        let e = NftVerdict::from_expr(&jump.exprs()[0]).expect_err("jump");
+        assert_eq!(e.code(), NetErrorCode::DataLoss);
     }
 }

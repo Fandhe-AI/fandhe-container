@@ -857,7 +857,7 @@ pasta 構成の期限（`--version` 2 秒・holder の READY 2 秒・準備完�
 
 ### D18 送信元の固定と、DNS ヘルパーの上流への転送（NET-5・NET-12・SEC-1・#3523・#3072・#5837）
 
-設計だけで、実装はまだ無い。承認は #3523 のコメント（2027-01-02）。新しい権限・`unsafe`・依存は要らない。RPC の形の変更は、
+「実装の本」の 1（#6184）と 6（#6189）は実装済みで、ほかは設計だけ。承認は #3523 のコメント（2027-01-02）。新しい権限・`unsafe`・依存は要らない。RPC の形の変更は、
 `--dns` を付けたコンテナの転送にだけ要る（下の「`--dns` を付けたコンテナ」。承認の範囲の外なので、承認が出るまで作らない）。
 
 **決定の要約**: コンテナ 1 つごとに、ホスト側の veth の入口（netdev family の ingress hook）へ既定で落とす chain を置き、
@@ -1250,7 +1250,7 @@ VLAN（番号つき 2 種、0 番 2 種）・QinQ・IPv6・RARP・PPPoE・壊れ
 | #3071 | net: DNS ヘルパーの制御 UDS と記録からの名前の読み込み（D11） | net-builder | #3067・#3070 | 実装済み（制御 UDS `dns.ctl`・`Reload` / `Loaded` / `Stop` / `Error` のフレーム・メンバー記録からの名前の読み込み・attach の `Reload` の ack 待ちと失敗の結線・`Stop` による停止。呼び出し元の配線は #3074・#3075、`--dns` の上流は #3072、別 uid の実機確認は人間担当） |
 | #3531 | net: DNS ヘルパーにコンテナ名でも登録する（メンバー記録への名前の追加。NET-5） | net-builder | #3071 | 実装済み（FCMEM1 の省略可能な `dns-name`・読み込み時の ID と名前の 2 系統の登録と衝突の drop-both・記録つき attach の事前衝突検査。コンテナ名を `ContainerAttachSpec::with_dns_name` へ渡す配線は #3074・#3075） |
 | #3072 | net: `--dns` の上流転送を製品のヘルパーで有効化（D11） | net-builder | #3071 | 一部実装（記録の `--dns` からの上流の割り当ての組み直しまで。製品の待受を `ForwardingHandler` へ切り替える転送の有効化は、`SourceVerified` の製品での証明〔bridge 側の送信元詐称防止〕が無いため未実装。下の実装メモを参照） |
-| #3523 | net: コンテナの送信元の固定と `SourceVerified` の証明（D18） | net-builder | #3072 | 設計済み（D18。未実装） |
+| #3523 | net: コンテナの送信元の固定と `SourceVerified` の証明（D18） | net-builder | #3072 | 設計済み（D18。本 1・6 は実装済み） |
 | #3060 | net: nftables の `bitwise`・`meta` expr（D11） | net-builder | なし | 実装済み（PR #3189） |
 | #3073 | net: postrouting の masquerade（D11） | net-builder | #3060 | 実装済み |
 | #3061 | net: attach で peer を `eth0` へリネーム（D11） | net-builder | なし | 実装済み（PR #3190） |

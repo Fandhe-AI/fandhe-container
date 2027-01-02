@@ -191,6 +191,7 @@ struct Fake {
     rollback_ok: Cell<bool>,
     /// 巻き戻しの請求書の (bridge, table) の組。
     rollbacks: RefCell<Vec<(bool, bool)>>,
+    source_filter: Cell<Result<bool, NetErrorCode>>,
     dnat_calls: Cell<usize>,
     /// pin が残っている置き場（この置き場への照会だけ `Ok(false)`）。
     pin_present_dir: RefCell<Option<PathBuf>>,
@@ -213,6 +214,7 @@ impl Fake {
             dnat_targets: RefCell::new(Ok(Vec::new())),
             rollback_ok: Cell::new(true),
             rollbacks: RefCell::new(Vec::new()),
+            source_filter: Cell::new(Ok(true)),
             dnat_calls: Cell::new(0),
             pin_present_dir: RefCell::new(None),
             pin_dir_actual: Cell::new(DIR_ID),
@@ -315,6 +317,16 @@ impl ReconcileOps for Fake {
     fn dnat_targets(&self, _table: &NftName) -> Result<Vec<Ipv4Addr>, NetError> {
         self.dnat_targets.borrow().clone().map_err(err)
     }
+    fn source_filter_installed(
+        &self,
+        _: &NftName,
+        bridge: IfIndex,
+        gateway: &IpPrefix,
+    ) -> Result<bool, NetError> {
+        assert_eq!(bridge.get(), 7);
+        assert_eq!(*gateway, intent(RealizedOp::Create, TOKEN).gateway());
+        self.source_filter.get().map_err(err)
+    }
 }
 
 fn run(guard: &NetworkLockGuard<'_>, fake: &Fake) -> Result<ReconcileReport, NetError> {
@@ -361,6 +373,36 @@ fn net1_3346_create_intent_complete_promotes() {
     assert_eq!(n.realized_intent().unwrap(), None);
     assert_eq!(n.realized().unwrap(), Some(realized_rec()));
     assert_eq!(fake.rollback_count(), 0, "昇格ではカーネルを変更しない");
+}
+
+/// NET-1・NET-5・SEC-1・#6189: 詐称を落とす chain が無い・違う作成は昇格せずに巻き戻し、照会できなければ何も変えない。
+#[test]
+fn sec1_6189_create_intent_without_source_filter_is_not_promoted() {
+    for (filter, want, rolled_back) in [
+        (Ok(false), RealizedReconcile::RolledBack, true),
+        (
+            Err(NetErrorCode::Timeout),
+            RealizedReconcile::Unresolved(Unresolved::Unproven),
+            false,
+        ),
+    ] {
+        let t = Tmp::new("filter");
+        let store = setup(&t);
+        let g = store.lock_global_exclusive().unwrap();
+        let n = g.lock_network(&name()).unwrap();
+        crashed_create(&n);
+        let fake = Fake::owned();
+        fake.source_filter.set(filter);
+        assert_eq!(run(&n, &fake).unwrap().realized, want);
+        assert_eq!(n.realized().unwrap(), None);
+        let (rollbacks, kept) = if rolled_back {
+            (vec![(true, true)], None)
+        } else {
+            (vec![], Some(intent(RealizedOp::Create, TOKEN)))
+        };
+        assert_eq!(*fake.rollbacks.borrow(), rollbacks);
+        assert_eq!(n.realized_intent().unwrap(), kept);
+    }
 }
 
 /// NET-1・REPAIR-4・#6068: 作成の請求書を消した後の同期に失敗したら、同期が通るまで意図記録を消さず、次の操作へ進まない。

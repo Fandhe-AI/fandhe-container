@@ -2458,7 +2458,7 @@ jobs:
           scripts/run-with-deadline.sh --name net_foreign_source --deadline 90 --log "${log}" -- "${bins}" --ignored
           scripts/check-success-lines.sh --name net_foreign_source \
             --src crates/net/tests/foreign_source_userns.rs --log "${log}" \
-            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 2 --summary
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 3 --summary
 
       # bridge の所有トークンの実機前提テスト（`crates/net/tests/bridge_owner_token_privileged.rs`。NET-1・NET-4・#1925・#6082）。
       # 試験は euid 0 と `unshare --net` を要するので `unshare -r` で包み、上で緩和した sysctl を使い回す。

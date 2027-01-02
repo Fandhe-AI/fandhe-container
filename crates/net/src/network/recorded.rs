@@ -183,9 +183,9 @@ impl<E, T> RecordedError<E, T> {
 /// そのまま `Ok`、失敗なら [`RecordedError::DnsNotLoaded`] に成功の値を載せて返す（メンバー記録は消さない）。
 /// attach 自体の失敗はそのまま返す（再読込しない）。
 ///
-/// 残余（REPAIR-3）: detach の後の再読込は行わない。古い名前は、次の attach の再読込（アドレスを再び払い出すのは
-/// attach だけ）か、1→0 の停止（#3074）で消える。detach から次の再読込までの間、再利用されたアドレスを
-/// 古い名前が指しうる。attach はコンテナの起動より前に行われるため、実害は小さい。
+/// ヘルパーの起動・停止と、detach の後の再読込は、本モジュールでは行わない。plugin-net が同じ排他ロックの中で行う
+/// （NET-5・#5837。attach の前に起動し、detach の後はメンバーが残れば読み直させ、残らなければ止める）。
+/// detach の後の再読込に失敗すると、次の attach の再読込までは古い名前が残りうる。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn finish_attach_with_reload<E, T>(
     result: Result<T, RecordedError<E, T>>,
@@ -4756,7 +4756,7 @@ mod tests {
             },
             || {
                 let host = crate::network::host_addr::HostIpv4Addrs::documentation_host();
-                Ok((host, dump))
+                Ok((host, dump, false))
             },
             &created(),
             &c2(),

@@ -9,7 +9,8 @@
 //!   失敗は `net.rpc.<操作名>.<エラーのコード>` にも同じ所要時間で数える。名前は固定の語彙だけで、入力値を載せない
 //! - 期限（REPAIR-5）: 処理全体の期限は置かず、途中で打ち切らない（打ち切ると実装の巻き戻しが走らない）
 //! - 公開つきの attach（NET-3・#3191。D11「接続の中の公開」）: 別の状態ルートが同じ受け口を同時に公開すると片方だけが成功し、
-//!   もう片方は `ALREADY_EXISTS`。nftables の更新が絶えず期限までに終わらなければ `TIMEOUT`。どちらも何も残さない
+//!   もう片方は `ALREADY_EXISTS`。nftables の更新が絶えず期限までに終わらなければ `TIMEOUT`。ホストのアプリが待ち受けている
+//!   ポートも `ALREADY_EXISTS`（文は `port is already in use on the host`）。どれも何も残さない
 //! - 未実装（REPAIR-3）: 空でない `publish` を送る supervisor の経路は、既定で無効の feature `net-plugin` の中にある（#5839）
 
 use std::sync::Arc;

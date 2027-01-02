@@ -1,14 +1,16 @@
-//! 別の状態ルートとの同時の公開と、上限の件数の一括の公開の結合試験（NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163）。
+//! 別の状態ルートとの同時の公開と、上限の件数の一括の公開と、ホストのアプリが待ち受けているポートへの公開の結合試験
+//! （NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163）。
 //!
 //! 公開の入口だけを使い、同じ受け口の片方だけが成功すること、照合の最中の更新ではやり直して成功すること、更新が続けば
-//! 期限で断って何も残さないことを確かめる。割り込みは、公開する側の nf_tables のソケットの記録先（`NetOpRecorder`）から、
+//! 期限で断って何も残さないことを確かめる。アプリが待ち受けている間は断って何も残さず、やめれば成功することも、実物の
+//! ソケットで確かめる。割り込みは、公開する側の nf_tables のソケットの記録先（`NetOpRecorder`）から、
 //! カーネルとのやり取りの番号を 1 つずつずらして起こす（時間に頼らない）。非特権 user namespace と `ip`・`nft` が
 //! 要るため `#[ignore]` で分ける。実行方法は `docs/verification/real-machine-tests.md`。Linux のみ。
 
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::ops::Range;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
@@ -17,15 +19,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
-use fandhe_container_net::error::NetErrorCode;
+use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::instrument::{NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
 use fandhe_container_net::netns::ContainerNetns;
 use fandhe_container_net::network::{
     AttachStep, AttachedContainer, ContainerAttachSpec, CreatedNetwork, EndpointId,
     NetworkCreateSpec, NetworkName, PortProtocol, PortPublish, PortRegistry, PublishPortsError,
-    PublishedPort, StaticIpam, attach_container, create_network, publish_container_ports,
-    published_dnat_listeners, unpublish_container_port,
+    PublishedPort, StaticIpam, attach_container, create_network, detach_container,
+    publish_container_ports, published_dnat_listeners, unpublish_container_port,
 };
 use fandhe_container_net::nftables_batch::{
     ChainCreate, NetlinkNetfilterSocket, NftFamily, NftName, TableCreate, TableDelete,
@@ -94,6 +96,60 @@ impl Root {
             &mut self.ports,
             TIMEOUT,
         )
+    }
+
+    /// `port` を、接続済みのコンテナへの公開と、新しいコンテナの接続と同時の公開の順に試し、成功したら片付ける。
+    /// 2 つの結果は同じで、失敗なら規則・予約・アドレスが残らないことも確かめる。
+    fn try_publish(&mut self, port: PortPublish) -> Result<(), (NetErrorCode, String)> {
+        let (route, nft, net) = (&self.route, &self.nft, &self.net);
+        let reason = |e: &NetError| (e.code(), e.message().to_owned());
+        let later = publish_container_ports(
+            route,
+            nft,
+            net,
+            &self.container,
+            &[port],
+            &mut self.ports,
+            TIMEOUT,
+        );
+        let later = match later {
+            Ok(published) => {
+                self.unpublish(published);
+                Ok(())
+            }
+            Err(e) => {
+                assert!(!e.rules_unknown);
+                Err(reason(&e.error))
+            }
+        };
+        self.nothing_left();
+
+        let (route, nft, net) = (&self.route, &self.nft, &self.net);
+        let id = EndpointId::new("app").unwrap();
+        let spec = ContainerAttachSpec::new(id, net, self.ns_dir.clone())
+            .and_then(|spec| spec.with_port_publishes(vec![port]))
+            .unwrap();
+        let (ipam, ports) = (&mut self.ipam, &mut self.ports);
+        let attached = match attach_container(route, nft, &spec, ipam, ports, TIMEOUT) {
+            Ok(c) => {
+                detach_container(route, nft, net, c, Vec::new(), ipam, ports, TIMEOUT).unwrap();
+                Ok(())
+            }
+            Err(e) => {
+                assert_eq!(e.step, AttachStep::PublishPorts);
+                assert!(e.rollback.leftover.is_empty(), "{e:?}");
+                Err(reason(&e.error))
+            }
+        };
+        self.nothing_left();
+        assert_eq!(later, attached);
+        later
+    }
+
+    /// 公開の規則と予約が無く、アドレスは初めのコンテナの 1 つだけ。
+    fn nothing_left(&self) {
+        assert_eq!(self.listeners(), 0);
+        assert_eq!((self.ipam.allocated_count(), self.ports.len()), (1, 0));
     }
 
     fn unpublish(&mut self, published: Vec<PublishedPort>) {
@@ -361,4 +417,48 @@ fn net3_3191_endless_changes_time_out_and_leave_nothing() {
             }
         },
     );
+}
+
+/// NET-3・SEC-1・#3191: ホストのアプリが待ち受けているポートへの公開は断られて何も残らず、待ち受けをやめれば成功する。
+/// 公開先に当たらない待ち受けと、待ち受けでないソケットは妨げない。
+#[test]
+#[ignore = "needs an unprivileged user namespace and ip; NET-3・SEC-1・#3191. See AGENTS.md real-machine tests"]
+fn net3_3191_port_in_use_on_the_host_is_refused() {
+    in_own_namespaces("net3_3191_port_in_use_on_the_host_is_refused", |base| {
+        let mut a = Root::new(base, "race-a", 1);
+        let tcp = |addr: &str| TcpListener::bind((addr, 8080)).unwrap();
+        let udp = |addr: &str| UdpSocket::bind((addr, 8080)).unwrap();
+        let udp_port = PortPublish::new(PortProtocol::Udp, HOST, 8080, 80).unwrap();
+        let used = Err((
+            NetErrorCode::AlreadyExists,
+            "port is already in use on the host".to_owned(),
+        ));
+        for addr in ["192.0.2.10", "0.0.0.0", "::", "::ffff:192.0.2.10"] {
+            let app = tcp(addr);
+            assert_eq!(a.try_publish(listener()), used, "{addr}");
+            assert_eq!(a.try_publish(udp_port), Ok(()), "{addr}");
+            drop(app);
+            assert_eq!(a.try_publish(listener()), Ok(()), "{addr}");
+
+            let app = udp(addr);
+            assert_eq!(a.try_publish(udp_port), used, "{addr}");
+            assert_eq!(a.try_publish(listener()), Ok(()), "{addr}");
+            drop(app);
+            assert_eq!(a.try_publish(udp_port), Ok(()), "{addr}");
+        }
+
+        // 別のアドレスと別のポートで待つアプリ。
+        let _others = (tcp("127.0.0.1"), udp("127.0.0.1"));
+        let next = TcpListener::bind((HOST, 8081)).unwrap();
+        // 公開先と同じアドレスとポートの、確立済みの TCP と接続済みの UDP。
+        let app = tcp("192.0.2.10");
+        let _client = TcpStream::connect((HOST, 8080)).unwrap();
+        let _accepted = app.accept().unwrap();
+        drop(app);
+        let connected = udp("192.0.2.10");
+        connected.connect((HOST, 9)).unwrap();
+        assert_eq!(a.try_publish(listener()), Ok(()));
+        assert_eq!(a.try_publish(udp_port), Ok(()));
+        drop(next);
+    });
 }

@@ -1404,7 +1404,7 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 /// NET-3・SEC-1・REPAIR-4・#5838（実機前提）: RPC の公開つきの接続は DNAT と確定記録を作り、別プロセスの切り離しで消える。
-/// ホストのアドレスでない・fandhe のネットワークの中・使用中・重複・公開できないアドレス・組み直しの不完全・復号できない
+/// ホストのアドレスでない・fandhe のネットワークの中・公開済み・ホストのアプリが待ち受け中・重複・公開できないアドレス・組み直しの不完全・復号できない
 /// 要求は、veth・ルール・状態ルートのファイルを何も変えずに断る。
 #[test]
 #[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-3, #5838"]
@@ -1437,8 +1437,9 @@ fn net3_5838_attach_publishes_ports_over_rpc() {
     };
     assert_eq!(recorded(), [("c1".to_owned(), 1)]);
 
+    let _app = std::net::TcpListener::bind("192.0.2.10:8082").expect("host app");
     let before = state();
-    let refused: [(&[(&str, u16)], _, _); 5] = [
+    let refused: [(&[(&str, u16)], _, _); 6] = [
         (
             &[("198.51.100.7", 8081)],
             PluginErrorCode::FailedPrecondition,
@@ -1453,6 +1454,11 @@ fn net3_5838_attach_publishes_ports_over_rpc() {
             &[("192.0.2.10", 8081), ("192.0.2.10", 8080)],
             PluginErrorCode::AlreadyExists,
             "port listener is already published by a fandhe_net table in the kernel",
+        ),
+        (
+            &[("192.0.2.10", 8081), ("192.0.2.10", 8082)],
+            PluginErrorCode::AlreadyExists,
+            "port is already in use on the host",
         ),
         (
             &[("192.0.2.10", 8081), ("192.0.2.10", 8081)],
@@ -1474,7 +1480,7 @@ fn net3_5838_attach_publishes_ports_over_rpc() {
         assert_eq!(state(), before, "{ports:?}");
     }
     let ops = close(s, running);
-    assert_eq!(count(&ops, "net.rpc.attach"), Some((1, 5)));
+    assert_eq!(count(&ops, "net.rpc.attach"), Some((1, 6)));
 
     for (case, bytes, _) in support::rejected_frames() {
         let running = spawn(&host.socket(), &root);

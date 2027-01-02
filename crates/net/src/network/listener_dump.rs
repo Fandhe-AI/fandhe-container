@@ -13,6 +13,7 @@
 //! `network::attach_with_source`（attach 時の公開。`AttachOps::published_listeners` 経由）で、いずれも
 //! `PortRegistry::reserve` の前に呼ぶ。衝突しても何も投入せず、予約にも触れない。予約の後の投入
 //! （`network::send_dnat_batch`）は `publish_when_settled` の中でもう一度照合する。
+//! ホストのアプリが待ち受けているソケットとの照合は `host_listeners` が予約の前に 1 回だけ行い、ここでは見ない。
 //!
 //! # 照合から投入まで（`settled_listeners`・`publish_when_settled`。NET-3・SEC-1・#3191）
 //!
@@ -68,7 +69,6 @@
 //!
 //! # 未実装範囲（REPAIR-3）
 //!
-//! - ホストで待ち受け中のソケットとは照合しない（#3191）
 //! - 照合の対象は ipv4 family の `fandhe_net_*` テーブルのみ（本 crate が作るテーブルはすべて ipv4）
 //! - 再起動後のハンドルは dump から復元しない（メンバー記録に永続化した値を使う）。記録の無いルールは本物の衝突として扱う
 

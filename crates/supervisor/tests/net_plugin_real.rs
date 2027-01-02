@@ -1055,6 +1055,16 @@ fn net1_net3_5838_real_published_ports_live_with_the_container() {
     assert_eq!(port_rules(), NOTHING);
     assert_eq!(peer.connect(18080), REFUSED);
 
+    // ホストのアプリが待ち受けているポート。最初の接続として起動した DNS ヘルパーも残らない。
+    let app = TcpListener::bind((HOST_ADDR, 18081)).expect("app");
+    assert_eq!(
+        host.start_fails("c2"),
+        "FCSUP1 ERR ALREADY_EXISTS 4 network plugin rejected the request\n"
+    );
+    assert_eq!(host.inventory(), NOTHING);
+    assert_eq!(port_rules(), NOTHING);
+    drop(app);
+
     let c2 = host.start("c2");
     c2.assert_reachable();
     assert_eq!([18080, 18081].map(|p| peer.connect(p)), [REACHED; 2]);

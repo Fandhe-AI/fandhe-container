@@ -207,6 +207,9 @@ impl<O: AttachOps> AttachOps for FaultyAttachOps<O> {
     fn published_listeners(&self) -> Result<PublishedListeners, NetError> {
         self.inner.published_listeners()
     }
+    fn host_ports_in_use(&self, ports: &[PortPublish]) -> Result<bool, NetError> {
+        self.inner.host_ports_in_use(ports)
+    }
     fn publish_ports(
         &self,
         table: &NftName,

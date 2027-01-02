@@ -1,7 +1,7 @@
 //! DNS ヘルパーの TCP の受け口（NET-5・NET-12・SEC-1・REPAIR-5。`docs/design/network-wiring.md` D18「TCP の受け口」）。
 //!
 //! - 受け付け: UDP の受信ループとは別のスレッド。1 接続を 1 スレッドで処理する
-//! - 送信元: accept の直後、接続の枠に数える前に確かめる（[`QueryHandler::accepts_tcp_from`]）。違えば何も読まずに閉じる
+//! - 送信元: accept の直後、接続の枠に数える前に確かめる（[`QueryHandler::tcp_source`]）。違えば何も読まずに閉じる
 //! - 名前の扱いは UDP と同じ [`QueryHandler::respond_from`]。転送（`Defer`）は未対応で、応答せずに閉じる
 //!   （製品の待受は転送しない。上流への TCP は NET-12・REPAIR-3）
 //! - 増幅の上限（UDP の `guarded_send`）は課さない。TCP は接続が成り立った時点で送信元を騙れないため
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     DEFERRED_WORKER_STACK, DatagramVerdict, DnsHelperStats, HandlerOutcome, InflightSlot,
-    MAX_DATAGRAM_LEN, QueryHandler, RECV_POLL_INTERVAL, ResponseBuf, classify_datagram,
+    MAX_DATAGRAM_LEN, QueryHandler, RECV_POLL_INTERVAL, ResponseBuf, TcpSource, classify_datagram,
 };
 
 /// 同時に受け持つ接続の上限（暫定値。spec に規定なし）。UDP の転送の枠とは別に数える。全コンテナで分けるので、
@@ -91,7 +91,7 @@ pub(super) fn serve(
                     continue;
                 }
             };
-            if !handler.accepts_tcp_from(peer) {
+            if handler.tcp_source(peer) != TcpSource::Registered {
                 count(&counters.rejected_source);
                 continue;
             }

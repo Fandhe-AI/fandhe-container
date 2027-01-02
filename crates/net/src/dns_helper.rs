@@ -384,6 +384,15 @@ pub enum HandlerOutcome {
     NoResponse,
 }
 
+/// TCP の接続元の判定（[`QueryHandler::tcp_source`]。SEC-1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpSource {
+    /// 登録済みのコンテナ。接続を受ける。
+    Registered,
+    /// 登録の無い送信元。何も読まずに閉じる。
+    Unregistered,
+}
+
 /// 検証済みクエリの応答処理（本実装は [`RegistryHandler`]。TASK-141.2）。
 pub trait QueryHandler {
     /// `header` は検証済み、`datagram` は受信全体（512 バイト以下）。
@@ -417,8 +426,8 @@ pub trait QueryHandler {
 
     /// TCP の接続を受けてよい送信元か。受け口（[`tcp`]）が、枠に数える前・何も読む前に聞く（SEC-1）。
     /// 既定は全部断る（登録したコンテナを知らないハンドラは TCP で答えない）。
-    fn accepts_tcp_from(&self, _peer: SocketAddr) -> bool {
-        false
+    fn tcp_source(&self, _peer: SocketAddr) -> TcpSource {
+        TcpSource::Unregistered
     }
 }
 
@@ -595,7 +604,7 @@ impl DnsRegistry {
     }
 
     /// 接続中のコンテナのアドレスか。
-    pub fn is_member(&self, addr: IpAddr) -> bool {
+    fn is_member(&self, addr: IpAddr) -> bool {
         let members = self
             .members
             .read()
@@ -764,8 +773,12 @@ impl QueryHandler for RegistryHandler {
         }
     }
 
-    fn accepts_tcp_from(&self, peer: SocketAddr) -> bool {
-        self.registry.is_member(peer.ip())
+    fn tcp_source(&self, peer: SocketAddr) -> TcpSource {
+        if self.registry.is_member(peer.ip()) {
+            TcpSource::Registered
+        } else {
+            TcpSource::Unregistered
+        }
     }
 }
 

@@ -73,7 +73,8 @@ use super::host_upstream::{HostResolver, HostUpstream};
 use super::{
     DNS_PORT, DnsHeader, DnsRegistry, FLAG_QR, FLAG_RD, ForwardedProof, HEADER_LEN, HandlerOutcome,
     MAX_DATAGRAM_LEN, MAX_NAME_LEN, MAX_REGISTRY_ENTRIES, MsgWriter, QCLASS_IN, QueryHandler,
-    RCODE_SERVFAIL, RegistryHandler, ResponseBuf, is_msgsize, normalize_qname, parse_question,
+    RCODE_SERVFAIL, RegistryHandler, ResponseBuf, TcpSource, is_msgsize, normalize_qname,
+    parse_question,
 };
 use crate::error::{NetError, NetErrorCode};
 
@@ -751,8 +752,8 @@ impl QueryHandler for ForwardingHandler {
         }
     }
 
-    fn accepts_tcp_from(&self, peer: SocketAddr) -> bool {
-        self.local.accepts_tcp_from(peer)
+    fn tcp_source(&self, peer: SocketAddr) -> TcpSource {
+        self.local.tcp_source(peer)
     }
 
     /// ワーカーで上流へ転送する（高々 [`FORWARD_TOTAL_DEADLINE`]）。ホストの設定の読み直しもここで行う。

@@ -107,21 +107,21 @@ fn child_role() {
     match role.split(' ').collect::<Vec<_>>()[..] {
         ["container"] => container(true),
         ["container", NO_NETWORK] => container(false),
-        ["create", state, bundle, id, ref publish @ ..] => {
-            create_container(Path::new(state), Path::new(bundle), id, publish);
+        ["create", state, bundle, network, id, ref publish @ ..] => {
+            create_container(Path::new(state), Path::new(bundle), network, id, publish);
         }
         ["connect", to] => {
             let to = to.parse().expect("address");
             let got = TcpStream::connect_timeout(&to, Duration::from_secs(5));
             println!("\nCONNECT {:?}", got.map(drop).map_err(|e| e.kind()));
         }
-        ["define", state] => {
+        ["define", state, name, addr] => {
             // 状態ルートは状態ストアが先に初期化する（CLI の `network create` と同じ順）。
             open_default_store(Some(state.into())).expect("store");
-            let subnet = IpPrefix::new("10.89.1.0".parse().expect("addr"), 24).expect("subnet");
+            let subnet = IpPrefix::new(addr.parse().expect("addr"), 24).expect("subnet");
             NetworkStore::open(Path::new(state))
                 .expect("network store")
-                .create(&NetworkDefinition::bridge("web", subnet).expect("definition"))
+                .create(&NetworkDefinition::bridge(name, subnet).expect("definition"))
                 .expect("define");
         }
         // supervisor が居ないコンテナへの CLI の `stop` と `delete`。
@@ -186,13 +186,13 @@ fn container(networked: bool) {
     std::process::exit(EXIT_CODE);
 }
 
-/// CLI の `create --network web -p …`（#5839 まで断られる）と同じ順で、文書と記録を作る。
-fn create_container(state: &Path, bundle: &Path, id: &str, publish: &[&str]) {
+/// CLI の `create --network <network> -p …`（#5839 まで断られる）と同じ順で、文書と記録を作る。
+fn create_container(state: &Path, bundle: &Path, network: &str, id: &str, publish: &[&str]) {
     let store = open_default_store(Some(state.to_owned())).expect("store");
     let id = ContainerId::new(id).expect("id");
     let (network, publish) = match publish {
         [NO_NETWORK] => ("none", &[][..]),
-        publish => ("web", publish),
+        publish => (network, publish),
     };
     let doc = ContainerOptionsDocument::new(vec![], vec![], None, None, vec![])
         .and_then(|d| d.with_network(Some(network.to_owned()), vec![], vec![]))
@@ -346,7 +346,10 @@ impl Host {
             host.inventory().is_empty(),
             "run each test in its own network and mount namespaces",
         );
-        host.role("setup", &format!("define {}", host.state.display()));
+        host.role(
+            "setup",
+            &format!("define {} web 10.89.1.0", host.state.display()),
+        );
         host
     }
 
@@ -381,8 +384,13 @@ impl Host {
         String::from_utf8(out.stdout).expect("utf8")
     }
 
-    /// bundle とコンテナの記録を作る。`publish` は `-p` の書き方のまま。
+    /// ネットワーク `web` のコンテナを作る。`publish` は `-p` の書き方のまま。
     fn create(&self, id: &str, publish: &[&str]) {
+        self.create_in("web", id, publish);
+    }
+
+    /// bundle とコンテナの記録を作る。
+    fn create_in(&self, network: &str, id: &str, publish: &[&str]) {
         let bundle = self.work.join(id);
         std::fs::create_dir(&bundle).expect("bundle");
         let ld = rootfs::make_rootfs(&bundle.join("rootfs"), rootfs::ProcDir::Create);
@@ -401,7 +409,9 @@ impl Host {
         let owner = format!("{0}:{0}", self.user);
         run("chown", &["-R", &owner, bundle.to_str().expect("utf8")]);
         let paths = format!("{} {}", self.state.display(), bundle.display());
-        let role = [&["create", &paths, id], publish].concat().join(" ");
+        let role = [&["create", &paths, network, id], publish]
+            .concat()
+            .join(" ");
         self.role("setup", &role);
     }
 
@@ -1284,4 +1294,41 @@ fn net1_net3_5838_real_failed_launch_takes_the_published_ports_back() {
     c1.finish(true);
     assert_eq!(host.inventory(), NOTHING);
     assert_eq!(port_rules(), NOTHING);
+}
+
+/// NET-1・NET-3・SEC-1・#6174: 動作中の公開先のアドレスを含むネットワークの start は、公開を変えず、何も残さずに断られる。
+/// 公開しているコンテナを止めれば、同じコンテナを start できる。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: NET-1, #6174"]
+fn net1_net3_6174_real_network_over_a_published_address_is_refused() {
+    let host = Host::install();
+    let peer = Peer::join();
+    host.role(
+        "setup",
+        &format!("define {} over 192.0.2.0", host.state.display()),
+    );
+    host.create("c1", &["192.0.2.10:18080:8080"]);
+    host.create_in("over", "c2", &[]);
+    let c1 = host.start("c1");
+    let over = || {
+        let dir = std::fs::read_dir(host.state.join("@networks/over")).expect("definition");
+        let mut names: Vec<_> = dir.map(|e| e.expect("entry").file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = (host.inventory(), host.realized(), port_rules(), over());
+    assert_eq!(before.0, attached(&["c1"]));
+    assert_eq!(
+        host.start_fails("c2"),
+        "FCSUP1 ERR FAILED_PRECONDITION 5 network plugin refused to create the network; its subnet may contain an address that a running container publishes: stop that container and start again, or see docs/setup/network-reclaim-recovery.md\n"
+    );
+    let after = (host.inventory(), host.realized(), port_rules(), over());
+    assert_eq!(after, before);
+    assert_eq!(peer.connect(18080), REACHED);
+
+    c1.finish(true);
+    assert_eq!(host.inventory(), NOTHING);
+    // ホストと相手の間のアドレスと重なるので、つながることではなく、動いて終わることを確かめる。
+    host.start("c2").finish(true);
+    assert_eq!(host.inventory(), NOTHING);
 }

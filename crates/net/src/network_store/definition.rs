@@ -131,7 +131,7 @@ pub fn first_free_subnet(used: &[IpPrefix]) -> Result<IpPrefix, NetError> {
 }
 
 /// 2 つの IPv4 prefix の範囲が重なるか（短い方の prefix 長で比べる）。IPv4 以外は重ならない。
-fn overlaps(x: &IpPrefix, y: &IpPrefix) -> bool {
+pub(crate) fn overlaps(x: &IpPrefix, y: &IpPrefix) -> bool {
     let (IpAddr::V4(a), IpAddr::V4(b)) = (x.addr(), y.addr()) else {
         return false;
     };

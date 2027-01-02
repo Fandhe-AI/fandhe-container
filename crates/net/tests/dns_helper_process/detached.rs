@@ -3,8 +3,8 @@
 //! `dns_helper_process` の一部。ヘルパーは試験バイナリ自身の再実行（段 1 `--dns-helper-detach`・段 2
 //! `--dns-helper-stage2`）で、ループバックの `127.0.0.1:0` のみを使い root を要さない。待ちはすべて期限つき。
 
-use std::io::{BufRead, BufReader, Read};
-use std::net::{Ipv4Addr, UdpSocket};
+use std::io::{BufRead, BufReader, Read, Write as _};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,6 +25,7 @@ use fandhe_container_net::dns_helper::detach::{
 };
 use fandhe_container_net::dns_helper::identity::{ProcessIdentity, read_identity};
 use fandhe_container_net::dns_helper::record::{DnsHelperIntent, DnsHelperRecord, HelperNonce};
+use fandhe_container_net::dns_helper::tcp::MAX_TCP_CONNECTIONS;
 use fandhe_container_net::dns_helper::{DnsListenAddr, READY_TIMEOUT_DEFAULT};
 use fandhe_container_net::error::NetErrorCode;
 use fandhe_container_net::instrument::{
@@ -106,18 +107,24 @@ fn connect_within(path: &Path, within: Duration) -> Result<std::os::unix::net::U
     }
 }
 
-/// `name` の A クエリ（ID 0xABCD）を送り、最初に届いた応答のバイト列を返す（届かなければ None）。
-fn query_a(target: std::net::SocketAddrV4, name: &str) -> Option<Vec<u8>> {
-    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("client");
-    client
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .expect("timeout");
+/// `name` の A クエリ（ID 0xABCD）。
+fn a_query(name: &str) -> Vec<u8> {
     let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in name.split('.') {
         q.push(u8::try_from(label.len()).expect("label len"));
         q.extend_from_slice(label.as_bytes());
     }
     q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    q
+}
+
+/// [`a_query`] を送り、最初に届いた応答のバイト列を返す（届かなければ None）。
+fn query_a(target: std::net::SocketAddrV4, name: &str) -> Option<Vec<u8>> {
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("client");
+    client
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .expect("timeout");
+    let q = a_query(name);
     let mut buf = [0u8; 600];
     for _ in 0..20 {
         client.send_to(&q, target).expect("send");
@@ -186,6 +193,7 @@ pub fn run(exe: &Path) {
     recover_deadline_keeps_intent(exe);
     control_reload(exe);
     upstream_load(exe);
+    tcp_listener(exe);
 }
 
 /// 待ち受けの番号が使われていれば、原因の分かる文言で失敗し、ヘルパーも記録も残らない（NET-7・REPAIR-5・#5837）。
@@ -194,16 +202,20 @@ fn port_in_use(exe: &Path) {
     let (store, name) = setup(&tmp);
     let g = store.lock_global_exclusive().expect("global");
     let n = g.lock_network(&name).expect("net");
-    // 別の DNS と同じく 0.0.0.0 で取る。
-    let taken = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind");
-    let port = taken.local_addr().expect("addr").port();
-    let listen = DnsListenAddr::new(Ipv4Addr::LOCALHOST, port).expect("listen");
-    let e = spawn_detached_dns_helper(&n, exe, listen, READY_TIMEOUT_DEFAULT, &NoopNetOpRecorder)
-        .expect_err("in use");
-    assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
-    assert!(e.message().contains("already in use"), "{}", e.message());
-    assert_eq!(n.read_dns_helper().expect("read"), None);
-    assert_eq!(n.read_dns_helper_intent().expect("read"), None);
+    // 別の DNS と同じく 0.0.0.0 で取る。UDP と TCP のどちらが塞がっていても同じ。
+    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind");
+    let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind");
+    for taken in [udp.local_addr(), tcp.local_addr()] {
+        let port = taken.expect("addr").port();
+        let listen = DnsListenAddr::new(Ipv4Addr::LOCALHOST, port).expect("listen");
+        let e =
+            spawn_detached_dns_helper(&n, exe, listen, READY_TIMEOUT_DEFAULT, &NoopNetOpRecorder)
+                .expect_err("in use");
+        assert_eq!(e.code(), NetErrorCode::FailedPrecondition);
+        assert!(e.message().contains("already in use"), "{}", e.message());
+        assert_eq!(n.read_dns_helper().expect("read"), None);
+        assert_eq!(n.read_dns_helper_intent().expect("read"), None);
+    }
 }
 
 /// 切り離し起動 → 記録 → 二重起動の拒否 → 古い記録は何も送らない → 記録で停止（SIGKILL）。
@@ -1287,11 +1299,16 @@ fn control_reload(exe: &Path) {
 
 /// `dns` つきのメンバー記録（`member` の上流指定つき版）。
 fn member_dns(id: &str, last: u8, dns: &[std::net::IpAddr]) -> MemberRecord {
+    member_at(id, Ipv4Addr::new(10, 89, 0, last), dns)
+}
+
+/// アドレスを選べるメンバー記録。
+fn member_at(id: &str, addr: Ipv4Addr, dns: &[std::net::IpAddr]) -> MemberRecord {
     let token = format!("fandhe-net:dnsh:1:0:0/ep/{id}/g/00000000000000000000000000000001");
     MemberRecord::new(
         MemberId::new(id).expect("member id"),
         EndpointId::new(id).expect("endpoint"),
-        IpPrefix::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 89, 0, last)), 24).expect("prefix"),
+        IpPrefix::new(std::net::IpAddr::V4(addr), 24).expect("prefix"),
         &token,
         Path::new("/run/fc-test-ns"),
         (8, 9),
@@ -1331,7 +1348,6 @@ fn next_line_with(rx: &std::sync::mpsc::Receiver<String>, prefix: &str) -> Strin
 /// 出す件数の行（`dns upstreams loaded count= skipped= collisions=`）で、起動時の初回読み込みと制御 UDS の
 /// `Reload` 後の再構築を具体値で照合する。アドレスが衝突したメンバーは collisions に数えられる。
 fn upstream_load(exe: &Path) {
-    use std::io::Write as _;
     use std::net::IpAddr;
     let ip = |a: u8, b: u8, c: u8, d: u8| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
     let tmp = Tmp::new("ups");
@@ -1447,6 +1463,83 @@ fn upstream_load(exe: &Path) {
     println!(
         "dns_helper_process: upstream_load ok initial=2/collide2 reload=3/collide2 resolved=4/0"
     );
+}
+
+/// TCP でつなぐ（読み書きは 5 秒まで）。
+fn tcp_connect(target: std::net::SocketAddrV4) -> TcpStream {
+    let limit = Duration::from_secs(5);
+    let c = TcpStream::connect_timeout(&target.into(), limit).expect("tcp connect");
+    c.set_read_timeout(Some(limit)).expect("timeout");
+    c.set_write_timeout(Some(limit)).expect("timeout");
+    c
+}
+
+/// TCP で `name` の A を聞く。答えずに閉じられたら `None`。
+fn tcp_query(mut c: &TcpStream, name: &str) -> Option<Vec<u8>> {
+    let q = a_query(name);
+    let len = u16::try_from(q.len()).expect("len").to_be_bytes();
+    c.write_all(&[&len, q.as_slice()].concat()).ok()?;
+    let mut len = [0; 2];
+    c.read_exact(&mut len).ok()?;
+    let mut body = vec![0; usize::from(u16::from_be_bytes(len))];
+    c.read_exact(&mut body).ok()?;
+    Some(body)
+}
+
+/// 製品の経路のヘルパーが、登録したコンテナの TCP だけに、枠の数まで答える（NET-5・SEC-1・REPAIR-5・#6192）。
+/// 試験の送信元は 127.0.0.1 なので、そのアドレスのメンバーの有無で登録・未登録を作る。
+fn tcp_listener(exe: &Path) {
+    let tmp = Tmp::new("tcp");
+    let (store, name) = setup(&tmp);
+    let g = store.lock_global_exclusive().expect("global");
+    let n = g.lock_network(&name).expect("net");
+    n.commit_member(&member("web", 2)).expect("web");
+    let listen = DnsListenAddr::new(Ipv4Addr::LOCALHOST, 0).expect("listen");
+    let h = spawn_detached_dns_helper(&n, exe, listen, READY_TIMEOUT_DEFAULT, &NoopNetOpRecorder)
+        .expect("spawn");
+
+    // 未登録: 枠の数より多い接続を開いたままにしても、どれも読まれずに閉じる。
+    let strangers: Vec<_> = (0..=MAX_TCP_CONNECTIONS)
+        .map(|_| tcp_connect(h.listen))
+        .collect();
+    for mut c in &strangers {
+        assert_eq!(c.read(&mut [0; 1]).expect("closed"), 0);
+    }
+
+    // 登録すると、未登録の接続が残っていても枠の数まで答える。名前は DNS に載らない形でもよい。
+    let me = member_at("my_app", Ipv4Addr::LOCALHOST, &[]);
+    n.commit_member(&me).expect("me");
+    assert_eq!(
+        reload_dns_helper(&n, &NoopNetOpRecorder).expect("reload"),
+        ReloadOutcome::Loaded
+    );
+    let mut silent: Vec<_> = (0..MAX_TCP_CONNECTIONS)
+        .map(|_| {
+            let c = tcp_connect(h.listen);
+            let r = tcp_query(&c, "web").expect("registered source");
+            assert!(r.ends_with(&[10, 89, 0, 2]), "{r:?}");
+            c
+        })
+        .collect();
+    assert_eq!(tcp_query(&tcp_connect(h.listen), "web"), None, "over limit");
+    // 枠を黙る接続が使い切っていても、UDP は答える。
+    assert_eq!(a_record(h.listen, "web"), Some(Ipv4Addr::new(10, 89, 0, 2)));
+    // 1 本閉じれば、次の接続が入れる。
+    silent.pop();
+    let until = Instant::now() + Duration::from_secs(5);
+    while tcp_query(&tcp_connect(h.listen), "web").is_none() {
+        assert!(Instant::now() < until, "the slot must be released");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 黙る接続が残っていても、停止の猶予の中で自分で終わる。
+    assert_eq!(
+        stop_recorded_dns_helper(&n, &ControlStopRequest::new(&n), &NoopNetOpRecorder)
+            .expect("stop"),
+        StopOutcome::StoppedOnRequest
+    );
+    assert!(gone(h.identity.pid));
+    println!("dns_helper_process: tcp_listener ok limit={MAX_TCP_CONNECTIONS}");
 }
 
 /// 実機前提（`--ignored`・root と util-linux の `setpriv`）: 別 uid の接続は、フレームを読まれずに切断される

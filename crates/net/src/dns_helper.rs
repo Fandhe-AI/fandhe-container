@@ -1,8 +1,8 @@
-//! ネットワークごとの DNS ヘルパー: プロセス起動・UDP 待受基盤・不正パケットの破棄・A レコード応答
+//! ネットワークごとの DNS ヘルパー: プロセス起動・UDP と TCP の待受基盤・不正パケットの破棄・A レコード応答
 //! （NET-5・TASK-141.1・TASK-141.2・MS-8）。
 //!
 //! # 役割と関係
-//! - ネットワーク（`network::create_network` が作る bridge）の gateway の IPv4:53 に UDP で待ち受けるヘルパー
+//! - ネットワーク（`network::create_network` が作る bridge）の gateway の IPv4:53 に UDP と TCP（[`tcp`]）で待ち受けるヘルパー
 //!   プロセスを 1 つ起動する基盤。質問セクションのパース（[`parse_question`]）、コンテナ名 → IPv4 のレジストリ
 //!   （[`DnsRegistry`]）、A 応答・REFUSED / NODATA の組み立て（[`RegistryHandler`]。TASK-141.2）を持つ。
 //!   上流 DNS への転送は [`upstream`]（NET-12・TASK-185.3）、参照カウントによるオンデマンド起動・終了は
@@ -23,7 +23,7 @@
 //! - レジストリに無い名前は存在・不存在を断定せず REFUSED（AA=0）。[`upstream::ForwardingHandler`] を組み立てた場合に限り、
 //!   上流マッピング登録済みのコンテナからの管理外名はそのコンテナの `--dns` 上流へ転送する（ワーカー
 //!   [`MAX_INFLIGHT_DEFERRED`] 件の [`HandlerOutcome::Defer`] で行い、`serve` の受信ループを待たせない）。
-//!   この転送機構は製品の入口に未接続（`--dns` の上流の記録からの組み立ては #3072）。TCP・AAAA・EDNS0・TCP 再試行（TC=1）は未対応。
+//!   この転送機構は製品の入口に未接続（`--dns` の上流の記録からの組み立ては #3072）。上流への TCP・AAAA・EDNS0 は未対応。
 //! - DNS ヘルパーは plugin 側（`NetworkPlugin` の実装）が起動し、`crates/net` は core 側のライブラリである
 //!   （PLUG-1。`docs/design/network-wiring.md` の前提）。
 //!
@@ -39,11 +39,11 @@
 //! 保証した場合だけ転送を有効にできるため、増幅の上限を緩める）。ログ・統計にはパケットの内容を載せない。
 //! 待受・準備完了待ち・回収はすべて期限つき（REPAIR-5）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::num::NonZeroU8;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -66,6 +66,7 @@ pub mod load;
 mod privilege;
 pub mod record;
 pub mod refcount;
+pub mod tcp;
 pub mod upstream;
 
 /// DNS の既定ポート。
@@ -383,6 +384,15 @@ pub enum HandlerOutcome {
     NoResponse,
 }
 
+/// TCP の接続元の判定（[`QueryHandler::tcp_source`]。SEC-1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpSource {
+    /// 登録済みのコンテナ。接続を受ける。
+    Registered,
+    /// 登録の無い送信元。何も読まずに閉じる。
+    Unregistered,
+}
+
 /// 検証済みクエリの応答処理（本実装は [`RegistryHandler`]。TASK-141.2）。
 pub trait QueryHandler {
     /// `header` は検証済み、`datagram` は受信全体（512 バイト以下）。
@@ -412,6 +422,12 @@ pub trait QueryHandler {
         _out: &mut ResponseBuf,
     ) -> HandlerOutcome {
         HandlerOutcome::NoResponse
+    }
+
+    /// TCP の接続を受けてよい送信元か。受け口（[`tcp`]）が、枠に数える前・何も読む前に聞く（SEC-1）。
+    /// 既定は全部断る（登録したコンテナを知らないハンドラは TCP で答えない）。
+    fn tcp_source(&self, _peer: SocketAddr) -> TcpSource {
+        TcpSource::Unregistered
     }
 }
 
@@ -517,6 +533,8 @@ pub enum UnregisterOutcome {
 #[derive(Debug, Default)]
 pub struct DnsRegistry {
     entries: RwLock<HashMap<String, Ipv4Addr>>,
+    /// 接続中のコンテナのアドレス。DNS に載せられない名前のコンテナも含むので `entries` とは別に持つ。
+    members: RwLock<HashSet<Ipv4Addr>>,
 }
 
 impl DnsRegistry {
@@ -575,6 +593,23 @@ impl DnsRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *map = fresh;
         Ok(())
+    }
+
+    /// 接続中のコンテナのアドレスを一括に差し替える（TCP の受け口が送信元の確認に使う。SEC-1）。
+    pub fn replace_members(&self, members: HashSet<Ipv4Addr>) {
+        *self
+            .members
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = members;
+    }
+
+    /// 接続中のコンテナのアドレスか。
+    fn is_member(&self, addr: IpAddr) -> bool {
+        let members = self
+            .members
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(addr, IpAddr::V4(a) if members.contains(&a))
     }
 
     /// 登録を削除する。未登録でもエラーにしない。
@@ -737,6 +772,14 @@ impl QueryHandler for RegistryHandler {
             None => HandlerOutcome::NoResponse,
         }
     }
+
+    fn tcp_source(&self, peer: SocketAddr) -> TcpSource {
+        if self.registry.is_member(peer.ip()) {
+            TcpSource::Registered
+        } else {
+            TcpSource::Unregistered
+        }
+    }
 }
 
 /// 受信ループの統計（REPAIR-4）。パケット内容・送信元アドレスは持たない。
@@ -769,6 +812,14 @@ pub struct DnsHelperStats {
     /// [`HandlerOutcome::Defer`] のうち、同時処理の上限（[`MAX_INFLIGHT_DEFERRED`]）超過・ワーカーのスレッド生成失敗で
     /// 応答せず破棄した数（NET-12・TASK-185.3）。
     pub deferred_dropped: u64,
+    /// TCP で答えた問い合わせの数（`answered` には含まない）。
+    pub tcp_answered: u64,
+    /// 登録したコンテナでない送信元の接続を、読まずに閉じた数。
+    pub tcp_rejected_source: u64,
+    /// 同時接続の上限（[`tcp::MAX_TCP_CONNECTIONS`]）超過・スレッド生成失敗で閉じた接続の数。
+    pub tcp_over_limit: u64,
+    /// accept の失敗数（受け付けは続ける）。
+    pub tcp_accept_errors: u64,
 }
 
 impl DnsHelperStats {
@@ -907,15 +958,15 @@ impl DeferredCounters {
     }
 }
 
-/// Defer ワーカーの同時実行枠。drop で枠を返す（ワーカーの終了・スレッド生成失敗のどちらでも漏らさない）。
+/// 同時実行枠（Defer ワーカー・TCP の接続）。drop で枠を返す（ワーカーの終了・スレッド生成失敗のどちらでも漏らさない）。
 struct InflightSlot<'a>(&'a AtomicUsize);
 
 impl<'a> InflightSlot<'a> {
-    fn try_acquire(inflight: &'a AtomicUsize) -> Option<Self> {
+    fn try_acquire(inflight: &'a AtomicUsize, max: usize) -> Option<Self> {
         // `fetch_update` は新しい toolchain で非推奨（`try_update` へ改名）のため、CAS ループで書く。
         let mut cur = inflight.load(Ordering::Acquire);
         loop {
-            if cur >= MAX_INFLIGHT_DEFERRED {
+            if cur >= max {
                 return None;
             }
             match inflight.compare_exchange_weak(
@@ -950,7 +1001,7 @@ fn spawn_deferred<'scope, 'env>(
     header: DnsHeader,
     datagram: &[u8],
 ) -> bool {
-    let Some(slot) = InflightSlot::try_acquire(inflight) else {
+    let Some(slot) = InflightSlot::try_acquire(inflight, MAX_INFLIGHT_DEFERRED) else {
         return false;
     };
     let n = datagram.len();
@@ -972,18 +1023,45 @@ fn spawn_deferred<'scope, 'env>(
         .is_ok()
 }
 
-/// UDP 待受サーバー。ヘルパープロセスの本体で、テストからはスレッドでも動かせる。
+/// drop で停止要求を立てる（受信ループがどう終わっても、TCP の受け口を残さない）。
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// 番号 0（試験）で待ち受けるときに、UDP と TCP の両方が空いた番号を探す回数。
+const ANY_PORT_ATTEMPTS: usize = 16;
+
+/// UDP と TCP の待受サーバー。ヘルパープロセスの本体で、テストからはスレッドでも動かせる。
 #[derive(Debug)]
 pub struct DnsHelperServer {
     socket: UdpSocket,
+    tcp: TcpListener,
     local: SocketAddrV4,
     stats: DnsHelperStats,
 }
 
 impl DnsHelperServer {
     /// 待受先へ bind する。port 53 の bind は呼び出し側の権限（`CAP_NET_BIND_SERVICE` 等）に依存し、本 crate は昇格しない。
-    /// ヘルパーはこの直後に権限を捨てるので、TCP の待ち受け（未実装。NET-5）を足すときもここで開く。
+    /// ヘルパーはこの直後に権限を捨てるので、TCP の待ち受けもここで同じ番号に開く（NET-5・SEC-1）。
     pub fn bind(addr: DnsListenAddr) -> Result<Self, NetError> {
+        let attempts = match addr.socket_addr().port() {
+            0 => ANY_PORT_ATTEMPTS,
+            _ => 1,
+        };
+        // UDP で選ばれた番号が TCP で塞がっていれば、選び直す。
+        for _ in 1..attempts {
+            if let Ok(server) = Self::bind_once(addr) {
+                return Ok(server);
+            }
+        }
+        Self::bind_once(addr)
+    }
+
+    fn bind_once(addr: DnsListenAddr) -> Result<Self, NetError> {
         let socket = UdpSocket::bind(addr.socket_addr()).map_err(|e| map_io("bind udp", &e))?;
         socket
             .set_read_timeout(Some(RECV_POLL_INTERVAL))
@@ -992,8 +1070,12 @@ impl DnsHelperServer {
             SocketAddr::V4(a) => a,
             SocketAddr::V6(_) => return Err(invalid("bound address is not IPv4")),
         };
+        let tcp = TcpListener::bind(local).map_err(|e| map_io("bind tcp", &e))?;
+        tcp.set_nonblocking(true)
+            .map_err(|e| map_io("set tcp nonblocking", &e))?;
         Ok(Self {
             socket,
+            tcp,
             local,
             stats: DnsHelperStats::default(),
         })
@@ -1022,6 +1104,9 @@ impl DnsHelperServer {
     /// （`deferred_dropped`。クライアントは再送する）。停止・エラー終了時は処理中のワーカーの終了を待ってから返る
     /// （ワーカーはハンドラ側の期限〔`upstream::FORWARD_TOTAL_DEADLINE`〕で終わるため有界）。ワーカーの統計は
     /// その後に [`DnsHelperStats`] へ合算する。
+    ///
+    /// TCP は別のスレッド（[`tcp`]）で受けるので、TCP の相手が黙っても UDP の応答は待たない。受信ループを抜けるときは
+    /// 自分で `stop` を立て、TCP の接続が全部終わってから返る。
     pub fn serve(
         &mut self,
         handler: &(dyn QueryHandler + Sync),
@@ -1031,7 +1116,15 @@ impl DnsHelperServer {
         let stats = &mut self.stats;
         let inflight = AtomicUsize::new(0);
         let deferred = DeferredCounters::default();
+        let (listener, tcp_counters) = (&self.tcp, tcp::TcpCounters::default());
         let result = thread::scope(|scope| {
+            let _stop_tcp = StopOnDrop(stop);
+            thread::Builder::new()
+                .name("dns-helper-tcp-accept".to_owned())
+                .spawn_scoped(scope, || {
+                    tcp::serve(listener, handler, stop, &tcp_counters);
+                })
+                .map_err(|e| map_io("spawn tcp accept thread", &e))?;
             let mut buf = [0u8; MAX_DATAGRAM_LEN + 1];
             let mut out = ResponseBuf::new();
             let mut consecutive_errors: u32 = 0;
@@ -1097,6 +1190,7 @@ impl DnsHelperServer {
             Ok(())
         });
         deferred.merge_into(stats);
+        tcp_counters.merge_into(stats);
         result
     }
 }
@@ -1118,7 +1212,7 @@ enum HelperMode {
 /// - `--dns-helper-detach --listen A --nonce N`: 切り離し起動の段 1（Linux のみ。`detach` の doc）
 ///   `--launcher-cgroup P` があれば、`P` と別の scope に居ることを確かめてから段 2 を起動する（段 1 でだけ受ける）
 /// - `--dns-helper-stage2 --listen A --nonce N --state-root P --network NAME`: 段 2。識別行を stdout へ送り、stdin の
-///   ack を 2 秒まで待ち、受けたら UDP を bind して権限を捨て、ストアを開き直して制御 UDS を bind し、メンバー記録から
+///   ack を 2 秒まで待ち、受けたら UDP と TCP を bind して権限を捨て、ストアを開き直して制御 UDS を bind し、メンバー記録から
 ///   名前を読み込んで `READY`。以後 `Reload` で読み直し、`Stop` で終了する（`control`）。
 ///   受けられなければ bind せずに終了する
 /// - 権限（Linux）: どの起動でも、待ち受けを bind した直後、最初の 1 バイトを読む前に全部捨てて確かめる（SEC-1）。
@@ -2002,7 +2096,7 @@ mod tests {
     // ---- TASK-141.2: 質問パース・レジストリ・A 応答 ----
 
     /// 任意の QNAME 文字列（ドット区切り）・QTYPE・QCLASS のクエリを組む。
-    fn named_query(id: u16, flags: u16, name: &str, qtype: u16, qclass: u16) -> Vec<u8> {
+    pub(super) fn named_query(id: u16, flags: u16, name: &str, qtype: u16, qclass: u16) -> Vec<u8> {
         let mut v = hdr(id, flags, 1);
         for label in name.split('.').filter(|l| !l.is_empty()) {
             v.push(u8::try_from(label.len()).expect("label len"));

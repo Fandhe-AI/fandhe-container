@@ -5,7 +5,7 @@
 //! bind と accept は標準ライブラリを使い、経路は検査済みのネットワークのディレクトリの fd 起点で組む。
 
 use std::io::{self, Read, Write as _};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -28,7 +28,7 @@ use crate::error::{NetError, NetErrorCode};
 use crate::instrument::{NetOpKind, NetOpRecorder, record_net_op};
 use crate::network::NetworkName;
 use crate::network_store::{
-    NetworkDir, NetworkLockGuard, NetworkStore, PeerCredFn, peer_cred_errno_word,
+    MemberRecord, NetworkDir, NetworkLockGuard, NetworkStore, PeerCredFn, peer_cred_errno_word,
 };
 use crate::sys::{self, Deadline, Readiness, SysError, holder, unix_socket};
 
@@ -217,7 +217,8 @@ fn bind_control(dir: &NetworkDir) -> Result<UnixListener, NetError> {
     Ok(listener)
 }
 
-/// メンバー記録を読み直し、名前のレジストリと `--dns` の上流の割り当てを一括に差し替える（NET-5・NET-12）。
+/// メンバー記録を読み直し、名前のレジストリ・TCP を受けてよいアドレス・`--dns` の上流の割り当てを一括に差し替える
+/// （NET-5・NET-12・SEC-1）。
 ///
 /// 両方を作り、件数の上限を先に検査してから差し替える。食い違い（`DataLoss` 等）や上限超過は、どちらも前の状態を
 /// 保ったまま `Err`（片方だけが新しくなる半端な状態を作らない）。`gateway` はヘルパーの待ち受けアドレスで、
@@ -238,6 +239,11 @@ fn load_into(
         ));
     }
     registry.replace_all(&names.entries)?;
+    let v4 = |m: &MemberRecord| match m.address().addr() {
+        IpAddr::V4(a) => Some(a),
+        IpAddr::V6(_) => None,
+    };
+    registry.replace_members(members.iter().filter_map(v4).collect());
     upstreams.replace_all(&ups.entries)?;
     let _ = writeln!(
         io::stderr(),
@@ -440,7 +446,7 @@ pub(crate) fn prepare_helper_control(
 }
 
 impl HelperControl {
-    /// UDP の待受（`server`）と制御 UDS を並行して動かす。どちらかが終わったら（`Stop`・エラー）もう一方も止める。
+    /// DNS の待受（`server`）と制御 UDS を並行して動かす。どちらかが終わったら（`Stop`・エラー）もう一方も止める。
     pub(crate) fn serve(self, server: &mut DnsHelperServer) -> Result<(), NetError> {
         let stop = AtomicBool::new(false);
         // 上流の割り当ては組むが、ここでは `ForwardingHandler` に切り替えない。転送には `SourceVerified`

@@ -40,7 +40,7 @@
 //! - 上の保証があるため詐称による増幅反射は成立しない。転送応答には自前応答の `MAX_RESPONSE_GROWTH` ではなく UDP の上限
 //!   （[`MAX_DATAGRAM_LEN`] = 512 バイト。EDNS OPT を転送しないため上流も 512 以下で返す）を課し、複数 RR・CNAME 連鎖を含む
 //!   通常の応答を TCP 再試行なしで解決できるようにする。上流自身が TC=1 で返した応答は素通しで、クライアントの TCP 再試行は
-//!   ヘルパーが TCP 未対応のため解決できない（後続課題）
+//!   ヘルパーが上流へ TCP で聞けないため解決できない（後続課題）
 //! - 上流応答は質問の一致に加え、後続レコード（名前・RDLENGTH・既知の型の RDATA 内の名前）が末尾ちょうどまで境界内で
 //!   完結することを検証し、不正な応答は破棄する。圧縮ポインタは参照先を終端まで追跡して検証し、参照先は追跡のたびに
 //!   厳密に前方へ戻ること（ループ不可）・追跡回数・展開後の名前長 255 で有界にする
@@ -73,7 +73,8 @@ use super::host_upstream::{HostResolver, HostUpstream};
 use super::{
     DNS_PORT, DnsHeader, DnsRegistry, FLAG_QR, FLAG_RD, ForwardedProof, HEADER_LEN, HandlerOutcome,
     MAX_DATAGRAM_LEN, MAX_NAME_LEN, MAX_REGISTRY_ENTRIES, MsgWriter, QCLASS_IN, QueryHandler,
-    RCODE_SERVFAIL, RegistryHandler, ResponseBuf, is_msgsize, normalize_qname, parse_question,
+    RCODE_SERVFAIL, RegistryHandler, ResponseBuf, TcpSource, is_msgsize, normalize_qname,
+    parse_question,
 };
 use crate::error::{NetError, NetErrorCode};
 
@@ -749,6 +750,10 @@ impl QueryHandler for ForwardingHandler {
         } else {
             self.local.respond(header, datagram, out)
         }
+    }
+
+    fn tcp_source(&self, peer: SocketAddr) -> TcpSource {
+        self.local.tcp_source(peer)
     }
 
     /// ワーカーで上流へ転送する（高々 [`FORWARD_TOTAL_DEADLINE`]）。ホストの設定の読み直しもここで行う。

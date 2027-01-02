@@ -31,7 +31,7 @@
   1. root で `nft list ruleset | grep -E '^table ip fandhe_net_|dnat to'` を打つ。公開は、ネットワークのテーブルの見出しの下に `ip daddr 192.0.2.10 tcp dport 18080 fib daddr type local dnat to 10.89.1.2:8080` の形で、1 件につき 2 行出る。`ip daddr` が公開先、`dnat to` が公開しているコンテナのアドレス
   2. `ip daddr` が、作るネットワークのサブネット（`<状態ルート>/@networks/<名前>/definition` の `subnet` の次の行）に入る行を探す。`grep -rl '^10.89.1.2/' <状態ルート>/@networks/<見出しのネットワーク>/members/` のように `dnat to` のアドレスで探すと、出たファイルの名前が、公開しているコンテナの ID になる。そのコンテナを止めてから start し直す。止められなければ、断られたコンテナを `delete` し、別の名前で `network create` したネットワークで作り直す。前のネットワークはその後で消す（先に `network rm` すると、公開先のアドレスがホストに無いときは同じサブネットがまた選ばれ得る）
   3. そのコンテナが動いていなければ、切り離せなかった残りである。同じネットワークのコンテナを start すれば片付く。見出しのネットワークがこの状態ルートに無ければ、別の状態ルートのものなので、その持ち主に頼む
-  4. サブネットに入る行が無ければ、`fandhe_net_*` に手で足した読めない規則があるか、この状態ルートの残りを片付けられていない。前者は足した規則を除く。後者は `<状態ルート>/@networks/<名前>/` に `realized.intent` があれば「未完了の操作の記録」の A、`pending-reclaim/create` があれば「手順（所有トークンを持つ bridge）」の 1〜3、どちらも無ければ「請求書の回収が断ったとき」を見る。`pending-reclaim/create` は自動では消えないので、bridge と nft テーブルが残っていないことを確かめてから手で消す
+  4. サブネットに入る行が無ければ、まずもう一度 start する。作成は、入れた規則を直後に読み戻して確かめ、その間にほかのプログラムが nftables を更新しただけでも断る（作ったものは消してある。NET-5・SEC-1・#6189）。続くなら、ほかのプログラムが `fandhe_net_*` を書き換えているか、手で足した読めない規則があるか、この状態ルートの残りを片付けられていない。1 つめはそのプログラムを止め、2 つめは足した規則を除く。3 つめは `<状態ルート>/@networks/<名前>/` に `realized.intent` があれば「未完了の操作の記録」の A、`pending-reclaim/create` があれば「手順（所有トークンを持つ bridge）」の 1〜3、どちらも無ければ「請求書の回収が断ったとき」を見る。`pending-reclaim/create` は自動では消えないので、bridge と nft テーブルが残っていないことを確かめてから手で消す
 - plugin の stderr の `unusable pending-reclaim record(s)`（件数のみ。ファイル名は出ない）
 - カーネルの資源: bridge は `ip -o link show type bridge`（名前は `fcbr` + 11 桁の 16 進で、ネットワーク名から決まる）。所有の印は行内の `alias fandhe-net:<名前>:...`。nft テーブルは `nft list tables`（`fandhe_net_<名前>`）
 

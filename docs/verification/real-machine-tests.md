@@ -234,6 +234,10 @@
   - `net1_6173_rules_match_only_while_the_host_has_the_address`: 公開先のアドレスをホストから外すと、規則が残っていても、ホスト発と別のコンテナ発の TCP・UDP がそのアドレスを持つ別の netns に届き、戻すとまた公開中のコンテナに届く（2 周）。`fib` 式の使えるカーネルが要る
   - 実行: `cargo test -p fandhe-container-net --test publish_race_userns -- --ignored`。`--no-capture` を付けると、割り込ませた箇所の数と `net3_3191: rounds=N wins=[a, b]` が出る
   - 必要環境: Linux・非特権 user namespace・util-linux の `unshare`・coreutils の `timeout`・`ip`・`nft`・`nsenter`・`bash`。root は不要。試験ごとに自身を `unshare -rnm` で起動し直すので、ホストの network と mount は変えない。CI は `platform-ci` の ubuntu で実行する
+- `foreign_source_userns`（NET-5・SEC-1・#6189。`crates/net/tests/foreign_source_userns.rs`、`#[ignore]` 1 件）: 公開の入口で 2 つのネットワークとコンテナを作り、詐称が落ちたことは、同じ道を通る正しい送信が全部届いたことで判定する（時間に頼らない）
+  - `sec1_6189_spoofing_from_another_link_is_dropped`: 別のネットワークのコンテナがサブネット内の送信元を名乗っても、`rp_filter` が 0 でも 2 でもホストに届かない。ホストから・コンテナどうし・公開したポートの通信は変わらず、bridge の名前を変えた後も同じ。規則を消した対照では同じ詐称が届く
+  - 実行: `cargo test -p fandhe-container-net --test foreign_source_userns -- --ignored`
+  - 必要環境: `publish_race_userns` と同じ。CI は `platform-ci` の ubuntu で実行する
 - `network_create_host_subnet_userns`（NET-1・NET-6・#6174。`crates/net/tests/network_create_host_subnet_userns.rs`、`#[ignore]` 1 件）: 隔離した netns の link に `10.89.0.17/32` と `10.89.2.1/24` を付け、公開の `NetworkStore::create_bridge` を 2 回呼ぶ。開き直したストアの subnet が、それらを含む /24 を避けた `10.89.1.0/24` と `10.89.3.0/24` であることを確かめる
   - 実行: `cargo test -p fandhe-container-net --test network_create_host_subnet_userns -- --ignored`
   - 必要環境: Linux・非特権 user namespace・util-linux の `unshare`・coreutils の `timeout`・`ip`・veth。root は不要。自身を `unshare -rn` で起動し直すので、ホストの network は変えない。CI は `platform-ci` の ubuntu で実行する

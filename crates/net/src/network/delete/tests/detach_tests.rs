@@ -20,7 +20,12 @@ fn pub_of(host_port: u16) -> PortPublish {
 }
 
 /// `id` の公開 1 件を予約してハンドル（`h`・`h + 1`）を作る。
-fn published(ports: &mut PortRegistry, id: &str, host_port: u16, h: u64) -> PublishedPort {
+pub(super) fn published(
+    ports: &mut PortRegistry,
+    id: &str,
+    host_port: u16,
+    h: u64,
+) -> PublishedPort {
     let p = pub_of(host_port);
     ports
         .reserve(&NetworkName::new("web").unwrap(), &eid(id), &[p])

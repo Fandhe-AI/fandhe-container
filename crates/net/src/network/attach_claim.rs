@@ -179,7 +179,8 @@ impl FailedAttachClaim {
         err: &ContainerAttachError,
     ) -> Option<Self> {
         let has = |f: fn(&AttachResource) -> bool| err.rollback.leftover.iter().any(|(r, _)| f(r));
-        let veth = has(|r| matches!(r, AttachResource::Veth(_)));
+        // 守りの表は veth の取り残しに数える（回収は veth が無いことを確かめてから表を消す）。
+        let veth = has(|r| matches!(r, AttachResource::Veth(_) | AttachResource::SourceGuard(_)));
         let netns = has(|r| matches!(r, AttachResource::Netns(_)));
         let quarantine = has(|r| {
             matches!(
@@ -210,7 +211,7 @@ impl FailedAttachClaim {
     ///
     /// 世代は veth の所有トークン `host_token` の末尾 `/g/<世代>` から取る（入力検証で `host_token_is_for` を
     /// 通した値だけを渡す）。取れない・3 つのフラグがすべて偽なら `None`（`from_record` が資源なしの記録を
-    /// 拒否する規則と揃える）。`pin` は `netns` のときだけ持つ。`rules` があれば DNAT ルールが残りうるので
+    /// 拒否する規則と揃える）。`veth` は守りの表だけが残ったときも真。`pin` は `netns` のときだけ持つ。`rules` があれば DNAT ルールが残りうるので
     /// `quarantine` を真にする。
     // 呼び出し元の `detach_container_with` は OS 非依存だが、実機の呼び出しは Linux 限定。
     #[allow(clippy::too_many_arguments)]

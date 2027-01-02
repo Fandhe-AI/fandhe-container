@@ -4,6 +4,7 @@ use super::*;
 use crate::network::reconcile::pending::{
     DnatRule, PendingAttachOps, UnfinishedAttach, reclaim_pending_attach_with,
 };
+use crate::network::source_guard::SourceGuardRemoval;
 use crate::network::{
     DeleteResource, DeleteStep, NetworkDeleteError, NetworkDeleteReport, ResourceState,
 };
@@ -23,7 +24,7 @@ pub(super) struct Kernel {
     pub(super) rules: RefCell<Vec<DnatRule>>,
     /// DNAT を消した直後に 1 回だけ現れるルール。
     pub(super) comes_back: RefCell<Option<DnatRule>>,
-    /// 失敗させる操作（`rules` / `relist`〔DNAT を消した後の照会〕 / `veth` / `pin`）と、その分類。
+    /// 失敗させる操作（`rules` / `relist`〔DNAT を消した後の照会〕 / `veth` / `guard` / `pin`）と、その分類。
     pub(super) fails: Cell<Option<(&'static str, NetErrorCode)>>,
     /// 状態を変える操作をこの回数だけ済ませたら、全体の期限を過ぎたことにする。
     pub(super) expires_after: Cell<usize>,
@@ -87,6 +88,9 @@ impl ReconcileOps for Kernel {
     }
     fn table_info(&self, table: &NftName) -> Result<TableInfo, NetError> {
         self.base.table_info(table)
+    }
+    fn source_guard_info(&self, endpoint: &EndpointId) -> Result<TableInfo, NetError> {
+        self.base.source_guard_info(endpoint)
     }
     fn rollback(&self, _: &FailedCreateClaim) -> Result<(), NetError> {
         unreachable!()
@@ -160,6 +164,18 @@ impl PendingAttachOps for Kernel {
             links.retain(|(_, index, _)| *index != VETH);
         }
         Ok(())
+    }
+    fn remove_source_guard(
+        &self,
+        endpoint: &EndpointId,
+        token: &str,
+    ) -> Result<SourceGuardRemoval, NetError> {
+        assert_eq!((endpoint, token), (&ep("c1"), &*member_token("c1")));
+        // 生きた veth の守りを先に外さない（SEC-1）。
+        assert!(self.veth.borrow().is_none());
+        self.change("guard")?;
+        *self.base.guard.borrow_mut() = Tb::Absent;
+        Ok(SourceGuardRemoval::Removed)
     }
     fn deadline_exceeded(&self) -> bool {
         self.log.borrow().len() >= self.expires_after.get()

@@ -94,6 +94,8 @@ pub(crate) trait ReconcileOps {
     fn links_by_alias(&self, token: &str) -> Result<Vec<LinkAttachment>, NetError>;
     /// 専用テーブルのハンドルとユーザーデータ。無ければ `NotFound`。
     fn table_info(&self, table: &NftName) -> Result<TableInfo, NetError>;
+    /// `endpoint` の送信元の守りの表を引く。無ければ `NotFound`。
+    fn source_guard_info(&self, endpoint: &EndpointId) -> Result<TableInfo, NetError>;
     /// 請求書の対象を、所有を証明してから巻き戻す（`reclaim_failed_create_with`）。取り残しがあれば `Err`。
     fn rollback(&self, claim: &FailedCreateClaim) -> Result<(), NetError>;
     /// 接続時に記録した置き場 `dir`（パスと識別子）の直下に `endpoint` 名の pin が無いと確かめられるか
@@ -652,6 +654,11 @@ impl ReconcileOps for LinuxReconcileOps<'_> {
     fn table_info(&self, table: &NftName) -> Result<TableInfo, NetError> {
         use super::delete::DeleteOps;
         self.inner.table_info(table)
+    }
+
+    fn source_guard_info(&self, endpoint: &EndpointId) -> Result<TableInfo, NetError> {
+        use super::delete::DeleteOps;
+        self.inner.source_guard_info(endpoint)
     }
 
     fn rollback(&self, claim: &FailedCreateClaim) -> Result<(), NetError> {

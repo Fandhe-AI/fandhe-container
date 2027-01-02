@@ -1,10 +1,12 @@
 //! 請求書（接続の失敗で残った回収待ちの記録）の回収 `reclaim_attach_recorded` の結合試験
 //! （NET-1・SEC-1・REPAIR-4・REPAIR-5・#5834）。
 //!
-//! 公開 API だけで、実物のストア・netlink ソケット・pin の置き場に対して回収・拒否・再実行を照合する。root 不要で
-//! 既定の集合で動く（実物の veth を使う 1 件だけは非特権 user namespace が要り `#[ignore]` で分ける）: veth は「既に無い」状態、pin は netns を mount する前の実物のファイルで表し、ホストの link と
-//! nft は読むだけ。実物の veth と mount 済みの pin は `network_recorded_lifecycle_privileged` が見る。
-//! pin を消せない失敗は置き場の権限で起こすため、その 1 件は root では前提を満たさず失敗する。Linux のみ。
+//! 公開 API だけで、実物のストア・netlink ソケット・pin の置き場に対して回収・拒否・再実行を照合する。pin は netns を
+//! mount する前の実物のファイルで表す。実物の veth と mount 済みの pin は `network_recorded_lifecycle_privileged` が見る。
+//!
+//! - 既定の集合: 権限なしで動く。pin だけを挙げる請求書を使い、ホストの link は読むだけ。非 root で流す（pin を消せない
+//!   失敗は置き場の権限、表を読めない失敗は `CAP_NET_ADMIN` が無いことで起こす）
+//! - `#[ignore]`: veth も挙げる請求書の回収。守りの表の照会に `CAP_NET_ADMIN` が要るので、`unshare -rn` で自分を起動し直す
 
 #![cfg(target_os = "linux")]
 
@@ -178,9 +180,13 @@ impl Fixture {
         (ns.dev(), ns.ino())
     }
 
-    /// inode が `ino` の pin を今の `ns` に作った接続の請求書（v3）を保存する。
-    fn save_claim(&self, ino: u64) {
-        self.save_record(&v3_record(self.ns_id(), ino, 0));
+    /// inode が `ino` の pin を今の `ns` に作った接続の請求書（v3）を保存する。`veth` なら veth も挙げる。
+    fn save_claim(&self, ino: u64, veth: bool) {
+        let record = v3_record(self.ns_id(), ino, 0);
+        self.save_record(&match veth {
+            true => record,
+            false => record.replace("\nveth=1\n", "\nveth=0\n"),
+        });
     }
 
     fn save_record(&self, record: &str) {
@@ -227,15 +233,18 @@ impl Fixture {
         )
     }
 
-    /// 回収が成功し、veth と pin の両方を報告し、請求書・所有記録・pin が消えたことを確かめる。
-    fn assert_reclaims(&self, case: &str) {
+    /// 回収が成功し、pin（`veth` なら veth も）を報告し、請求書・所有記録・pin が消えたことを確かめる。
+    fn assert_reclaims(&self, case: &str, veth: bool) {
         let report = self
             .reclaim(TIMEOUT)
             .unwrap_or_else(|e| panic!("{case}: {e:?}"));
-        assert!(
-            matches!(&report.removed[..], [DeleteResource::Veth(_), DeleteResource::Netns(p)] if *p == self.pin()),
-            "{case}: {report:?}"
-        );
+        let host = VethNames::derive(&EndpointId::new(ENDPOINT).unwrap()).unwrap();
+        let host = veth.then(|| DeleteResource::Veth(host.host().clone()));
+        let removed: Vec<_> = host
+            .into_iter()
+            .chain([DeleteResource::Netns(self.pin())])
+            .collect();
+        assert_eq!(report.removed, removed, "{case}");
         assert!(report.leftover.is_empty(), "{case}: {report:?}");
         assert_eq!(self.left(), (None, None, None), "{case}");
     }
@@ -282,9 +291,13 @@ fn op_failure(result: Reclaimed, step: DeleteStep, case: &str) -> NetError {
 /// 回収済みの endpoint は `NOT_FOUND`。
 #[test]
 fn net1_5834_public_reclaim_removes_a_proven_pin_and_the_claim() {
+    removes_a_proven_pin_and_the_claim(false);
+}
+
+fn removes_a_proven_pin_and_the_claim(veth: bool) {
     let fx = Fixture::new("ok");
     let ino = fx.put_pin(Some(&connection_token()));
-    fx.save_claim(ino);
+    fx.save_claim(ino, veth);
     let before = fx.left();
     assert!(before.0.is_some() && before.1.is_some() && before.2 == Some(ino));
 
@@ -293,7 +306,7 @@ fn net1_5834_public_reclaim_removes_a_proven_pin_and_the_claim() {
     assert_eq!(e.message(), "reclaim deadline exceeded");
     assert_eq!(fx.left(), before);
 
-    fx.assert_reclaims("in time");
+    fx.assert_reclaims("in time", veth);
     match fx.reclaim(TIMEOUT) {
         Err(RecordedError::Store(e)) => {
             assert_eq!(e.code(), NetErrorCode::NotFound);
@@ -314,14 +327,35 @@ fn net1_5834_public_reclaim_removes_a_proven_pin_and_the_claim() {
 /// NET-1・REPAIR-4・#5834: 資源が既に無く請求書だけが残っていても回収できる。
 #[test]
 fn net1_5834_public_reclaim_clears_a_claim_whose_resources_are_gone() {
-    let fx = Fixture::new("gone");
-    fx.save_claim(1);
-    fx.assert_reclaims("gone");
+    clears_a_claim_whose_resources_are_gone(false);
 }
 
-/// NET-1・#5834: veth だけを挙げた古い請求書（v1）は、置き場の印が無くても回収できる。
+fn clears_a_claim_whose_resources_are_gone(veth: bool) {
+    let fx = Fixture::new("gone");
+    fx.save_claim(1, veth);
+    fx.assert_reclaims("gone", veth);
+}
+
+/// SEC-1・NET-5・#6187: 守りの表を読む権限が無ければ、veth が既に無くても、表が残りうるので pin・所有記録・請求書を残す。
 #[test]
-fn net1_5834_public_reclaim_clears_a_veth_only_v1_claim() {
+fn sec1_6187_public_reclaim_without_net_admin_keeps_the_claim() {
+    let fx = Fixture::new("no-net-admin");
+    let ino = fx.put_pin(Some(&connection_token()));
+    fx.save_claim(ino, true);
+    let before = fx.left();
+    let e = op_failure(
+        fx.reclaim(TIMEOUT),
+        DeleteStep::DeleteSourceGuard,
+        "PRECONDITION FAILED: this test must run without CAP_NET_ADMIN",
+    );
+    assert_eq!(e.code(), NetErrorCode::PermissionDenied);
+    assert!(before.0.is_some());
+    assert_eq!(fx.left(), before);
+    assert_eq!(fx.outcomes(), [NetOpOutcome::Failure]);
+}
+
+/// veth だけを挙げた古い請求書（v1）は、置き場の印が無くても回収できる。
+fn clears_a_veth_only_v1_claim() {
     let fx = Fixture::new("veth-only");
     fx.save_record(&record(1, (1, 0, 0), "-"));
     let report = fx.reclaim(TIMEOUT).unwrap();
@@ -423,9 +457,13 @@ fn net1_5834_public_reclaim_refuses_what_it_cannot_prove() {
 /// 「pin は無い」と取り違えず請求書を残す。置き場を戻すと回収できる。
 #[test]
 fn net1_5834_public_reclaim_does_not_trust_a_replaced_directory() {
+    does_not_trust_a_replaced_directory(false);
+}
+
+fn does_not_trust_a_replaced_directory(veth: bool) {
     let fx = Fixture::new("replaced-dir");
     let ino = fx.put_pin(Some(&connection_token()));
-    fx.save_claim(ino);
+    fx.save_claim(ino, veth);
     let moved = fx.base.join("moved");
     let (made_dev, made_ino) = fx.ns_id();
     fs::rename(fx.ns_dir(), &moved).unwrap();
@@ -442,7 +480,7 @@ fn net1_5834_public_reclaim_does_not_trust_a_replaced_directory() {
 
     fs::remove_dir(fx.ns_dir()).unwrap();
     fs::rename(&moved, fx.ns_dir()).unwrap();
-    fx.assert_reclaims("restored");
+    fx.assert_reclaims("restored", veth);
 }
 
 /// NET-1・REPAIR-4・#5834: pin を消せずに失敗したら pin・所有記録・請求書を残し、原因が消えた後の再実行で収束する。
@@ -450,7 +488,7 @@ fn net1_5834_public_reclaim_does_not_trust_a_replaced_directory() {
 fn net1_5834_public_reclaim_converges_after_the_pin_could_not_be_removed() {
     let fx = Fixture::new("pin-fails");
     let ino = fx.put_pin(Some(&connection_token()));
-    fx.save_claim(ino);
+    fx.save_claim(ino, false);
     let before = fx.left();
 
     chmod(&fx.ns_dir(), 0o500);
@@ -463,15 +501,14 @@ fn net1_5834_public_reclaim_converges_after_the_pin_could_not_be_removed() {
     assert_eq!(fx.left(), before);
 
     chmod(&fx.ns_dir(), 0o700);
-    fx.assert_reclaims("retry");
+    fx.assert_reclaims("retry", false);
 }
 
-/// NET-1・REPAIR-4・#5834: 資源を消した後に請求書を消せなければ `Uncommitted` で請求書を残し、再実行で収束する。
-#[test]
-fn net1_5834_public_reclaim_converges_after_the_claim_could_not_be_removed() {
+/// 資源を消した後に請求書を消せなければ `Uncommitted` で請求書を残し、再実行で収束する。
+fn converges_after_the_claim_could_not_be_removed() {
     let fx = Fixture::new("claim-fails");
     let ino = fx.put_pin(Some(&connection_token()));
-    fx.save_claim(ino);
+    fx.save_claim(ino, true);
     let claim = fx.left().0;
     assert!(claim.is_some());
 
@@ -487,7 +524,7 @@ fn net1_5834_public_reclaim_converges_after_the_claim_could_not_be_removed() {
     assert_eq!(fx.left(), (claim, None, None));
 
     chmod(&fx.close_claims.dir, 0o700);
-    fx.assert_reclaims("retry");
+    fx.assert_reclaims("retry", true);
     assert_eq!(
         fx.outcomes(),
         [NetOpOutcome::Failure, NetOpOutcome::Success]
@@ -496,6 +533,49 @@ fn net1_5834_public_reclaim_converges_after_the_claim_could_not_be_removed() {
 
 /// 子役へ、親の network namespace（子が隔離されたことの確認用）を渡す。
 const PARENT_NS: &str = "FANDHE_NET_RECLAIM_RENAMED_PARENT_NS";
+
+/// 試験 `name` を `unshare -rn` の中で起動し直して成功行 `ok` を確かめる（親役。`true`）。中で呼ばれた子役なら `false`。
+fn ran_in_userns(name: &str, ok: &str) -> bool {
+    let own_ns = fs::read_link("/proc/self/ns/net").unwrap();
+    if let Some(parent) = std::env::var_os(PARENT_NS) {
+        assert_ne!(own_ns.as_os_str(), parent, "run via the parent role");
+        return false;
+    }
+    let out = Command::new("timeout")
+        .args(["-k", "5", "60", "unshare", "-rn", "--"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--no-capture", name])
+        .env(PARENT_NS, own_ns)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "child failed: {out:?}");
+    assert!(stdout.contains(ok), "{stdout}");
+    println!("{ok}");
+    true
+}
+
+const VETH_CLAIM_OK: &str = "net1_5834: ok veth claims=5";
+
+/// NET-1・SEC-1・REPAIR-4・#5834: veth も挙げる請求書は、veth も守りの表も既に無ければ、pin だけのものと同じに回収できる。
+/// 古い請求書（v1）と、請求書を消せなかった後の再実行も見る。
+#[test]
+#[ignore = "needs an unprivileged user namespace (CAP_NET_ADMIN to read nft tables); NET-1・SEC-1・#5834. See AGENTS.md real-machine tests"]
+fn net1_5834_public_reclaim_clears_claims_that_list_a_veth() {
+    if ran_in_userns(
+        "net1_5834_public_reclaim_clears_claims_that_list_a_veth",
+        VETH_CLAIM_OK,
+    ) {
+        return;
+    }
+    removes_a_proven_pin_and_the_claim(true);
+    clears_a_claim_whose_resources_are_gone(true);
+    clears_a_veth_only_v1_claim();
+    does_not_trust_a_replaced_directory(true);
+    converges_after_the_claim_could_not_be_removed();
+    println!("{VETH_CLAIM_OK}");
+}
+
 const RENAMED_OK: &str = "net1_6063: ok refused=2 reclaimed=1 bystanders=kept";
 
 fn ip(args: &[&str]) -> String {
@@ -509,24 +589,9 @@ fn ip(args: &[&str]) -> String {
 #[test]
 #[ignore = "needs an unprivileged user namespace and ip; NET-1・SEC-1・#6063. See AGENTS.md real-machine tests"]
 fn net1_6063_public_reclaim_finds_a_renamed_veth() {
-    let own_ns = fs::read_link("/proc/self/ns/net").unwrap();
-    let Some(parent) = std::env::var_os(PARENT_NS) else {
-        let out = Command::new("timeout")
-            .args(["-k", "5", "60", "unshare", "-rn", "--"])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "--no-capture"])
-            .arg("net1_6063_public_reclaim_finds_a_renamed_veth")
-            .env(PARENT_NS, own_ns)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "child failed: {out:?}");
-        assert!(stdout.contains(RENAMED_OK), "{stdout}");
-        println!("{RENAMED_OK}");
+    if ran_in_userns("net1_6063_public_reclaim_finds_a_renamed_veth", RENAMED_OK) {
         return;
-    };
-    assert_ne!(own_ns.as_os_str(), parent, "run via the parent role");
-
+    }
     let token = connection_token();
     let other = token.replace("/g/0", "/g/1");
     let veth = VethNames::derive(&EndpointId::new(ENDPOINT).unwrap()).unwrap();
@@ -542,7 +607,7 @@ fn net1_6063_public_reclaim_finds_a_renamed_veth() {
 
     let fx = Fixture::new("renamed");
     let ino = fx.put_pin(Some(&token));
-    fx.save_claim(ino);
+    fx.save_claim(ino, true);
     let refused = |reason: &str| {
         let links = ip(&["-o", "link", "show"]);
         assert_refused(&fx, reason, reason);
@@ -556,11 +621,11 @@ fn net1_6063_public_reclaim_finds_a_renamed_veth() {
     refused("host veth is attached elsewhere");
     ip(&["link", "set", "moved0", "nomaster"]);
 
-    fx.assert_reclaims("renamed");
+    fx.assert_reclaims("renamed", true);
     assert!(!ip(&["-o", "link", "show"]).contains("moved0"));
     // 自分の veth がもう無く、ほかの link だけがあるとき。
-    fx.save_claim(ino);
-    fx.assert_reclaims("bystanders only");
+    fx.save_claim(ino, true);
+    fx.assert_reclaims("bystanders only", true);
     assert_eq!(bystanders(), before);
     println!("{RENAMED_OK}");
 }

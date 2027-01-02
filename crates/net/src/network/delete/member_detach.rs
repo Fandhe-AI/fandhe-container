@@ -3,7 +3,7 @@
 //! 役割: プロセスの再起動後は、生きた `AttachedContainer`（netns の fd・host veth の ifindex）を持てない。
 //! 呼び出し元の `network::recorded::detach_member_recorded_with` は `members/<id>` から請求書
 //! （[`FailedAttachClaim`]）を合成して本モジュールへ渡し、本モジュールは既存の `reclaim_attach_in`
-//! （DNAT ルール → host veth → netns の pin の順。所有の証明はそちらの規則を流用する）で外す。
+//! （DNAT ルール → host veth → 守りの表 → netns の pin の順。所有の証明はそちらの規則を流用する）で外す。
 //! 呼び出し元の想定は supervisor（#3074）と plugin-cri（#3075。結線は後続）。
 //!
 //! # 本モジュールが足す関門（カーネル操作の前・何も変えずに断る）

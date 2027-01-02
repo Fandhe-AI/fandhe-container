@@ -18,6 +18,7 @@ mod pending;
 mod pending_privileged;
 mod pending_rules;
 mod rebooted;
+mod source_guard;
 
 const TOKEN: &str = "fandhe-net:web:1:0:0";
 const OTHER_TOKEN: &str = "fandhe-net:web:9:9:9";
@@ -174,6 +175,16 @@ enum Tb {
     Fail(NetErrorCode),
 }
 
+impl Tb {
+    fn reply(&self) -> Result<TableInfo, NetError> {
+        match self {
+            Tb::Absent => Err(err(NetErrorCode::NotFound)),
+            Tb::Userdata(u) => Ok(table_reply(42, u.as_deref())),
+            Tb::Fail(c) => Err(err(*c)),
+        }
+    }
+}
+
 /// link の一覧の代役。(別名, ifindex, master) の列で、`Err` は全件を確かめきれないとき。
 type RenamedLinks = Result<Vec<(String, u32, Option<u32>)>, NetErrorCode>;
 
@@ -182,6 +193,8 @@ struct Fake {
     table: RefCell<Tb>,
     live_veths: RefCell<Vec<String>>,
     veth_err: Cell<Option<NetErrorCode>>,
+    /// c1 の送信元の守りの表。
+    guard: RefCell<Tb>,
     /// 接続時の名前では引けない link。
     renamed: RefCell<RenamedLinks>,
     pin: RefCell<Result<bool, NetErrorCode>>,
@@ -208,6 +221,7 @@ impl Fake {
             table: RefCell::new(table),
             live_veths: RefCell::new(Vec::new()),
             veth_err: Cell::new(None),
+            guard: RefCell::new(Tb::Absent),
             renamed: RefCell::new(Ok(Vec::new())),
             pin: RefCell::new(Ok(true)),
             dnat: RefCell::new(Ok(Vec::new())),
@@ -278,11 +292,14 @@ impl ReconcileOps for Fake {
             .collect())
     }
     fn table_info(&self, _table: &NftName) -> Result<TableInfo, NetError> {
-        match &*self.table.borrow() {
-            Tb::Absent => Err(err(NetErrorCode::NotFound)),
-            Tb::Userdata(u) => Ok(table_reply(42, u.as_deref())),
-            Tb::Fail(c) => Err(err(*c)),
+        self.table.borrow().reply()
+    }
+    fn source_guard_info(&self, endpoint: &EndpointId) -> Result<TableInfo, NetError> {
+        // 表を持てるのは c1 だけ。
+        if *endpoint != ep("c1") {
+            return Err(err(NetErrorCode::NotFound));
         }
+        self.guard.borrow().reply()
     }
     fn rollback(&self, claim: &FailedCreateClaim) -> Result<(), NetError> {
         self.rollbacks

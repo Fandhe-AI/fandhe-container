@@ -152,6 +152,7 @@ use crate::nftables_batch::{
 };
 use crate::nftables_rules::NftRuleHandle;
 use crate::nftables_rules::RuleCreate;
+use source_guard::SourceGuardRemoval;
 
 /// bridge 名のプレフィックス。
 const BRIDGE_PREFIX: &str = "fcbr";
@@ -1543,6 +1544,8 @@ pub enum AttachStep {
 pub enum AttachResource {
     /// veth ペア（host 側の名前。peer 側は同時に消える）。
     Veth(IfName),
+    /// コンテナの口の送信元の守りの表（`source_guard`）。無いとき・他人のもののときは載せない。
+    SourceGuard(EndpointId),
     /// pin 済みの netns（pin 先パス）。
     Netns(PathBuf),
     /// ポート公開の DNAT ルールを投入した nft テーブル（結果不明のバッチ。個別削除の手段が無く、
@@ -1801,6 +1804,12 @@ pub(crate) trait AttachOps {
     fn move_to_netns(&self, link: IfIndex, ns: &Self::Netns) -> Result<(), NetError>;
     /// ifindex 指定で link を削除する（veth は peer も一緒に消える）。
     fn delete_link(&self, link: IfIndex) -> Result<(), NetError>;
+    /// `endpoint` の守りの表を、`token` と一致するときだけ消す（`source_guard::remove_source_guard`）。
+    fn remove_source_guard(
+        &self,
+        endpoint: &EndpointId,
+        token: &str,
+    ) -> Result<SourceGuardRemoval, NetError>;
     /// `ns` の中で名前から ifindex を引く。
     fn netns_link_index(&self, ns: &Self::Netns, name: &IfName) -> Result<IfIndex, NetError>;
     /// `ns` の中で ifindex 指定で up にする。
@@ -1874,24 +1883,28 @@ fn rollback_netns<O: AttachOps>(
 
 /// 作成直後に確保した ifindex 指定で veth を削除する。`Timeout` / `DataLoss` は適用済みか不明なので
 /// `Unknown`、それ以外の失敗は存在が分かっているので `Present` で報告する。
+///
+/// 消せたときだけ、続けて `endpoint` の守りの表を消す（守りの無い口を作らない。SEC-1）。`token` はこの接続だけの値
+/// なので、違う表（`FailedPrecondition`）はこの接続のものではない。変えず、取り残しにも数えない。
 fn rollback_veth<O: AttachOps>(
     ops: &O,
     host: &IfName,
     index: IfIndex,
+    (endpoint, token): (&EndpointId, &str),
     report: &mut AttachRollbackReport,
 ) {
-    match ops.delete_link(index) {
-        Ok(()) => report.removed.push(AttachResource::Veth(host.clone())),
-        Err(e) => {
-            let state = if is_indeterminate(e.code()) {
-                ResourceState::Unknown
-            } else {
-                ResourceState::Present
-            };
-            report
-                .leftover
-                .push((AttachResource::Veth(host.clone()), state));
-        }
+    if let Err(e) = ops.delete_link(index) {
+        let veth = AttachResource::Veth(host.clone());
+        report.leftover.push((veth, delete::state_of(e.code())));
+        return;
+    }
+    report.removed.push(AttachResource::Veth(host.clone()));
+    let guard = AttachResource::SourceGuard(endpoint.clone());
+    match ops.remove_source_guard(endpoint, token) {
+        Ok(SourceGuardRemoval::Removed) => report.removed.push(guard),
+        Ok(SourceGuardRemoval::AlreadyAbsent) => {}
+        Err(e) if e.code() == NetErrorCode::FailedPrecondition => {}
+        Err(e) => report.leftover.push((guard, delete::state_of(e.code()))),
     }
 }
 
@@ -2131,6 +2144,11 @@ fn attach_with_source<O: AttachOps>(
         }
     };
 
+    let undo_veth = |report: &mut AttachRollbackReport| {
+        let owner = (&spec.endpoint, host_token.as_str());
+        rollback_veth(ops, names.host(), host_index, owner, report);
+    };
+
     // ifindex は再利用されうるため、削除時に元の veth と照合できるよう所有トークンを刻む。
     let attach = || {
         ops.set_owner_token(host_index, &host_token)
@@ -2143,7 +2161,7 @@ fn attach_with_source<O: AttachOps>(
     };
     if let Err((error, step)) = attach() {
         let mut report = AttachRollbackReport::default();
-        rollback_veth(ops, names.host(), host_index, &mut report);
+        undo_veth(&mut report);
         return Err(abort(netns, report, error, step));
     }
 
@@ -2155,7 +2173,7 @@ fn attach_with_source<O: AttachOps>(
         Ok(a) => a,
         Err(e) => {
             let mut report = AttachRollbackReport::default();
-            rollback_veth(ops, names.host(), host_index, &mut report);
+            undo_veth(&mut report);
             return Err(abort(netns, report, e, AttachStep::AllocateAddress));
         }
     };
@@ -2183,7 +2201,7 @@ fn attach_with_source<O: AttachOps>(
     if let Err(e) = reserved {
         let _ = ipam.release(&spec.endpoint);
         let mut report = AttachRollbackReport::default();
-        rollback_veth(ops, names.host(), host_index, &mut report);
+        undo_veth(&mut report);
         return Err(abort(netns, report, e, AttachStep::PublishPorts));
     }
 
@@ -2210,7 +2228,7 @@ fn attach_with_source<O: AttachOps>(
                     .leftover
                     .push((AttachResource::Address(address), ResourceState::Unknown));
             }
-            rollback_veth(ops, names.host(), host_index, &mut report);
+            undo_veth(&mut report);
             let back = if keep_netns {
                 Some(give_back(netns))
             } else {
@@ -2709,6 +2727,14 @@ impl AttachOps for LinuxAttachOps<'_> {
         self.route
             .delete_link(&LinkDelete::new(link_ref(link)?), self.timeout)
             .map(|_| ())
+    }
+
+    fn remove_source_guard(
+        &self,
+        endpoint: &EndpointId,
+        token: &str,
+    ) -> Result<SourceGuardRemoval, NetError> {
+        source_guard::remove_source_guard(self.nft, endpoint, token, self.timeout)
     }
 
     fn netns_link_index(&self, ns: &ContainerNetns, name: &IfName) -> Result<IfIndex, NetError> {
@@ -4407,6 +4433,8 @@ mod attach_tests {
         fail_move: Option<NetErrorCode>,
         delete_err: Option<NetErrorCode>,
         unpin_fails: bool,
+        /// 守りの表の削除の結果。`None` は表が無く、操作も `calls` に記録しない。
+        guard: Option<Result<(), NetErrorCode>>,
         /// ハンドルが控えている pin の識別子（None は識別子を持たない模型）。
         created_pin: Option<CreatedPin>,
         /// netns 内の手順名（`ns_index_lo` 等）のうち失敗させるもの。
@@ -4534,6 +4562,17 @@ mod attach_tests {
         fn delete_link(&self, link: IfIndex) -> Result<(), NetError> {
             self.rec(format!("delete_link {}", link.get()));
             self.delete_err.map_or(Ok(()), |c| Err(err(c)))
+        }
+        fn remove_source_guard(
+            &self,
+            endpoint: &EndpointId,
+            token: &str,
+        ) -> Result<SourceGuardRemoval, NetError> {
+            let Some(removed) = self.guard else {
+                return Ok(SourceGuardRemoval::AlreadyAbsent);
+            };
+            self.rec(format!("remove_guard {} {token}", endpoint.as_str()));
+            removed.map(|()| SourceGuardRemoval::Removed).map_err(err)
         }
         fn netns_link_index(&self, (): &(), name: &IfName) -> Result<IfIndex, NetError> {
             let (tag, idx) = if name.as_str() == "lo" {
@@ -5195,6 +5234,93 @@ mod attach_tests {
             let n = calls.len();
             assert_eq!(calls[n - 2], "delete_link 21");
             assert_eq!(calls[n - 1], "unpin_netns");
+        }
+    }
+
+    /// veth を戻す 4 か所（作成直後・アドレスの払い出し・netns の設定・公開）で失敗させた接続のエラーと呼び出し。
+    fn rolled_back(make: impl Fn() -> Fake) -> Vec<(ContainerAttachError, Vec<String>)> {
+        let ports = vec![port(8080)];
+        let publish = Some((NetErrorCode::Timeout, NftBatchOutcome::Aborted));
+        let cases = [
+            (AttachStep::SetMaster, ipam(), vec![]),
+            (AttachStep::AllocateAddress, exhausted_ipam(), vec![]),
+            (AttachStep::DefaultRoute, ipam(), vec![]),
+            (AttachStep::PublishPorts, ipam(), ports),
+        ];
+        let run = |(step, mut pool, ports): (AttachStep, StaticIpam, Vec<PortPublish>)| {
+            let f = Fake {
+                fail_master: step == AttachStep::SetMaster,
+                fail_ns: (step == AttachStep::DefaultRoute).then_some("ns_route"),
+                fail_publish: publish.filter(|_| step == AttachStep::PublishPorts),
+                ..make()
+            };
+            let mut s = spec_for(
+                "c1",
+                if step == AttachStep::AllocateAddress {
+                    30
+                } else {
+                    24
+                },
+            );
+            s.ports = ports;
+            let e = attach_container_with(&f, &s, &mut pool, &mut PortRegistry::new()).unwrap_err();
+            assert_eq!(e.step, step);
+            (e, f.calls())
+        };
+        cases.map(run).into()
+    }
+
+    /// NET-1・NET-5・SEC-1・#6187: 巻き戻しは veth の後・netns の前に、この接続のトークンで守りの表を消す。
+    /// 他人の表は変えず、取り残しにも数えない。消せなければ veth の取り残しとして請求書に載る。
+    #[test]
+    fn net5_6187_rollback_removes_the_guard_after_the_veth() {
+        let token = host_owner_token(&created().bridge_token, &eid("c1"), TEST_GEN);
+        let veth = AttachResource::Veth(host_of("c1"));
+        let netns = AttachResource::Netns(pin_of("c1"));
+        let guard = AttachResource::SourceGuard(eid("c1"));
+        let failed = |code| Some(Err(code));
+        for (outcome, left) in [
+            (Some(Ok(())), None),
+            (failed(NetErrorCode::FailedPrecondition), None),
+            (failed(NetErrorCode::Internal), Some(ResourceState::Present)),
+            (failed(NetErrorCode::Timeout), Some(ResourceState::Unknown)),
+        ] {
+            let make = || Fake {
+                guard: outcome,
+                ..Default::default()
+            };
+            for (e, calls) in rolled_back(make) {
+                let n = calls.iter().position(|c| c == "delete_link 21").unwrap();
+                let want = [format!("remove_guard c1 {token}"), "unpin_netns".to_owned()];
+                assert_eq!(calls[n + 1..n + 3], want, "{:?}", e.step);
+                let mut removed = vec![veth.clone(), netns.clone()];
+                if outcome == Some(Ok(())) {
+                    removed.insert(1, guard.clone());
+                }
+                assert_eq!(e.rollback.removed, removed, "{:?}", e.step);
+                // 表が残れば、払い出し済みのアドレスも返さない（2 件目に載る）。
+                let leftover = left.map(|s| (guard.clone(), s));
+                assert_eq!(e.rollback.leftover.first(), leftover.as_ref());
+                let claimed = e
+                    .reclaim_claim()
+                    .map(|c| (c.includes_veth(), c.includes_netns()));
+                assert_eq!(claimed, left.map(|_| (true, false)), "{:?}", e.step);
+            }
+        }
+    }
+
+    /// SEC-1・#6187: veth を消せなかった巻き戻しは、守りの表に触らない（守りの無い口を作らない）。
+    #[test]
+    fn sec1_6187_rollback_keeps_the_guard_while_the_veth_remains() {
+        let make = || Fake {
+            guard: Some(Ok(())),
+            delete_err: Some(NetErrorCode::Internal),
+            ..Default::default()
+        };
+        for (e, calls) in rolled_back(make) {
+            assert!(!calls.iter().any(|c| c.starts_with("remove_guard")));
+            let left = (AttachResource::Veth(host_of("c1")), ResourceState::Present);
+            assert_eq!(e.rollback.leftover.first(), Some(&left), "{:?}", e.step);
         }
     }
 

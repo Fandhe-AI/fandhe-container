@@ -261,13 +261,13 @@ create 側を BundleLock を待つ取り方に変えると、create は net 全�
 | masquerade と `ip_forward` | net に `bitwise` / `meta` の expr と、postrouting の masquerade（出口が bridge 以外）を足す。host の `ip_forward` は net が変更しない方針のまま（NET-10 の診断で案内する） |
 | `eth0` へのリネーム | attach で peer を netns へ移した後、`IFLA_IFNAME` で `eth0` に変える（`LinkSet` に足す） |
 
-D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.intent` のカーネル照合と実体の無い `members-intent/*` の掃除は `crates/net/src/network/reconcile.rs` が行い、`recorded` の Linux ラッパー 4 本の先頭と公開入口 `reconcile_network_recorded` から呼ぶ。判定表と残余は同ファイルのモジュール doc を正とする。表の記述との差は 3 点ある。(1) 巻き戻しに失敗したときは、`FailedCreateClaim` 相当の請求書へ移さず意図記録を残して次の照合が再試行する（`@networks` 経路で作成・削除の請求書を消費する結線が未実装で、移すと別の記録で同じく止まるだけのため）。(2) `RealizedIntent`（FCRIN1）に gateway を必須項目として足した（昇格で `realized` を組み直すため。出荷済みの書き込み側が無いので magic は変えず、旧形式は `DataLoss`）。(3) pin の不存在確認に置き場が要るため、`attach` が仕様の `netns_dir` を `members-intent`（FCMIN1 の任意項目 `netns-dir`）に記録し、掃除は意図記録ごとの置き場で確かめる（接続ごとに置き場が違いうるため、呼び出しごとの単一の置き場は使わない。置き場の無い旧形式は `PinUnknown` で残す）。`delete_network_recorded` の先頭の照合が前回途中で落ちた削除を完了させたときは、それを成功として返す。`members-intent` は、確定記録・attach の請求書・host veth・pin・DNAT の帳尻のいずれかで実体の存在を否定できないものを消さない。掃除が消さずに残した意図記録のうち、自分のものと証明できた DNAT・host veth・pin だけが残ったものは、同じコンテナの detach が回収する（D12 の「再送」。#5833・#5838）。手動回収は `docs/setup/network-reclaim-recovery.md`。
+D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.intent` のカーネル照合と実体の無い `members-intent/*` の掃除は `crates/net/src/network/reconcile.rs` が行い、`recorded` の Linux ラッパー 4 本の先頭と公開入口 `reconcile_network_recorded` から呼ぶ。判定表と残余は同ファイルのモジュール doc を正とする。表の記述との差は 3 点ある。(1) 巻き戻しに失敗したときは、`FailedCreateClaim` 相当の請求書へ移さず意図記録を残して次の照合が再試行する（`@networks` 経路で作成・削除の請求書を消費する結線が未実装で、移すと別の記録で同じく止まるだけのため）。(2) `RealizedIntent`（FCRIN1）に gateway を必須項目として足した（昇格で `realized` を組み直すため。出荷済みの書き込み側が無いので magic は変えず、旧形式は `DataLoss`）。(3) pin の不存在確認に置き場が要るため、`attach` が仕様の `netns_dir` を `members-intent`（FCMIN1 の任意項目 `netns-dir`）に記録し、掃除は意図記録ごとの置き場で確かめる（接続ごとに置き場が違いうるため、呼び出しごとの単一の置き場は使わない。置き場の無い旧形式は `PinUnknown` で残す）。`delete_network_recorded` の先頭の照合が前回途中で落ちた削除を完了させたときは、それを成功として返す。`members-intent` は、確定記録・attach の請求書・host veth・pin・DNAT の帳尻のいずれかで実体の存在を否定できないものを消さない（送信元の守りの表〔D18〕はまだ見ない。#6187）。掃除が消さずに残した意図記録のうち、自分のものと証明できた DNAT・host veth・守りの表・pin だけが残ったものは、同じコンテナの detach が回収する（D12 の「再送」。#5833・#5838）。手動回収は `docs/setup/network-reclaim-recovery.md`。
 
 #### 請求書の回収（NET-1・SEC-1・REPAIR-4・REPAIR-5・#5834）
 
 接続の失敗で残った請求書（`pending-reclaim/attach/<endpoint>`）は、`reclaim_attach_recorded`（`crates/net/src/network/recorded.rs`）が
 回収する。plugin-net の切り離しの RPC（`crates/plugin-net/src/recorded.rs`）が、確定記録・意図記録の片付けの前に呼ぶ。
-次の全部が成り立つときだけ、残りの DNAT・veth・pin を自分のものとみなす。1 つでも欠ければ何も消さず、請求書も残して断る。
+次の全部が成り立つときだけ、残りの DNAT・veth・送信元の守りの表・pin を自分のものとみなす。1 つでも欠ければ何も消さず、請求書も残して断る。
 
 1. ネットワークの排他ロックを持ち、`realized.intent` が無く、`realized` の世代（boot ID と network namespace）が今と一致する
 2. 請求書のトークンが `realized` の所有トークンと一致する。トークンは作成のたびに変わり、請求書が残る間はネットワークを
@@ -285,6 +285,9 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
    一致するか、pin が無い。照合・pin の有無の確かめ・削除は同じ fd で行い、パスを開き直さない
 6. host veth: 別名が接続トークン（`<所有トークン>/ep/<endpoint>/g/<世代>`）と完全に一致し、master が無いか自分の bridge で
    ある。または、接続時の名前でも別名でも link が見つからない（探し方は残余 1）
+7. 送信元の守りの表（D18。veth を挙げた請求書でだけ見る）: ユーザーデータが 6 と同じ接続トークンと一致するか、表が無い。
+   chain の有無は問わない。照会に失敗したら断るが、`CAP_NET_ADMIN` が無くて読めないときだけは、表があるものとして消す段へ進む。
+   同じ権限が要る削除が失敗して止まり、表・pin・請求書が残る
 
 - 置き場の識別子が無い古い請求書（v1）は、netns を挙げていれば断る。別の置き場を見て「pin が無い」と誤り、元の pin を残して
   請求書を消すのを防ぐため。veth だけを挙げた v1 は置き場を見ないので回収できる。v2 も `pin-dir` を持たないので同じ
@@ -294,10 +297,10 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
 - 同じ boot の中で識別子が変わる（置き場の作り直し・別名への移動・上への重ねマウント・設定の変更）と、5 で断る。値が一致するのは、
   同じディレクトリか、元のディレクトリが消えて番号が再び使われたときだけ。後者は、中の pin のファイルも先に消えている
   （空でないディレクトリは消せず、ファイルシステムごと消えたなら pin も無い）
-- 対象は、請求書が残りとして挙げた資源だけ。隔離つきなら、意図記録のアドレス宛ての DNAT・veth・pin の全部。全部を証明してから
-  DNAT、veth、pin、請求書、意図記録の順に消す。DNAT はハンドルで消し、もう一度照会して残りが無いと確かめてから次へ進む。
+- 対象は、請求書が残りとして挙げた資源だけ。隔離つきなら、意図記録のアドレス宛ての DNAT・veth・守りの表・pin の全部。全部を証明して
+  から DNAT、veth、守りの表、pin、請求書、意図記録の順に消す。DNAT はハンドルで消し、もう一度照会して残りが無いと確かめてから次へ進む。
   DNAT の証明に要る意図記録が最後まで残るので、途中で失敗しても、もう一度呼ぶと、既に無いものを回収済みとして続きから片付く
-- 期限は全体で 1 つ。証明の間に過ぎたら何も消さない。veth を消した後に過ぎたら、pin と請求書を残して `TIMEOUT` を返す
+- 期限は全体で 1 つ。証明の間に過ぎたら何も消さない。veth を消した後に過ぎたら、残りの表・pin と請求書を残して `TIMEOUT` を返す
 - 意図記録だけが残る接続も同じ順で片付ける。3 の下の 4 つのうちテーブル・アドレス・DNAT の照合は、そのアドレス宛ての DNAT が
   あるときだけ拒否に使う
 - `detach` の失敗で veth か pin が残った請求書は、隔離つきで意図記録が無いので、3 で断る
@@ -315,7 +318,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
 | ---- | ---- | ---- |
 | 残りの全部を自分のものと証明して片付けた | 成功。続けて接続し直せ、ほかに記録が無ければネットワークも削除できる | なし |
 | 証明した後、消す途中で失敗した（期限切れを含む） | `INTERNAL`（`failed to finish reclaiming the endpoint: ...`） | 請求書か意図記録。もう一度頼むと続きから片付く |
-| 証明できない（上の 1〜6 のどれかが欠ける。隔離つきで意図記録が無い、確定記録もある場合を含む）。証明を終える前に期限が切れた・権限が無い | `FAILED_PRECONDITION`（`endpoint has a pending reclaim record: <理由> (<コード>)`） | 全部。何も消さない |
+| 証明できない（上の 1〜7 のどれかが欠ける。隔離つきで意図記録が無い、確定記録もある場合を含む）。証明を終える前に期限が切れた・権限が無い（守りの表を読む権限だけは 7 のとおり） | `FAILED_PRECONDITION`（`endpoint has a pending reclaim record: <理由> (<コード>)`） | 全部。何も消さない |
 | 同じネットワークに読めない請求書が 1 件でもある | `INTERNAL`（`DATA_LOSS: ...`） | 全部。何も消さない |
 | 消した記録の置き場を同期できない。つながっていないコンテナの切り離しでも起きる | `INTERNAL` | 消した記録は見えない（クラッシュの後に戻りうる）。故障が直ってから頼み直すと `NOT_FOUND`。消す前の意図記録があれば残り、頼み直すと続きから片付く |
 
@@ -510,7 +513,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   - 再送: attach は冪等ではない。同じコンテナの確定記録か意図記録がある間は `ALREADY_EXISTS`（DNS 名の衝突でも同じコードになり、やり直しでは解けない）。応答を受け取れなかったときや失敗したときの戻し方は、残った記録で決まる。
     - 確定記録（`members`）がある（`DnsNotLoaded` で失敗したときを含む）: `detach` してから attach をやり直す
     - 意図記録（`members-intent`）だけで実体が無い: 照合（D11）が消した後に attach をやり直す
-    - 意図記録だけで pin・veth が残る、または有無を判定できない: `detach` してから attach をやり直す。detach は、自分のものと証明できた DNAT・veth・pin だけを消す（条件と順は D11「請求書の回収」。`crates/net/src/network/reconcile/pending.rs`・#5833・#5838）
+    - 意図記録だけで pin・veth・守りの表が残る、または有無を判定できない: `detach` してから attach をやり直す。detach は、自分のものと証明できた DNAT・veth・守りの表・pin だけを消す（条件と順は D11「請求書の回収」。`crates/net/src/network/reconcile/pending.rs`・#5833・#5838）
       - 1 つでも証明できなければ何も消さず、`FAILED_PRECONDITION`（`manual reclaim required`）を返す。手動回収（[network-reclaim-recovery.md](../setup/network-reclaim-recovery.md)）の後にやり直す
       - 証明した後の削除に失敗したら `INTERNAL`。意図記録は残り、もう一度 `detach` すれば続きから片付く
       - どの記録も無ければ、`detach` は `NOT_FOUND`。意図記録の置き場 `members-intent` を開けないときは有無が分からないので、何も消さず `FAILED_PRECONDITION`
@@ -615,7 +618,7 @@ supervisor が特権ランチャーから受け取るのは 8 個の capability�
 | attach | netns の作成（`unshare`）、pin の bind mount と置き場の private 化 | 要らない | 要る | `PERMISSION_DENIED`。veth は残らない |
 | attach | veth の作成・netns への移動・アドレス・経路 | 要る | 要らない | 同上 |
 | attach | DNS ヘルパーの起動（53 番。`CAP_NET_BIND_SERVICE` が要る。#5837） | 要らない | 要らない | `FAILED_PRECONDITION`（`CAP_NET_BIND_SERVICE` を外したとき）。何もつながない |
-| detach | veth の削除 | 要る | 要らない | `INTERNAL`。veth も記録も残り、権限があれば頼み直しで片付く |
+| detach | veth の削除、送信元の守りの表（D18）の照会と削除 | 要る | 要らない | `INTERNAL`。veth も記録も残り、権限があれば頼み直しで片付く。veth が既に無くても、表が無いことを確かめるのに要る |
 | detach | pin の umount | 要らない | 要る | `INTERNAL`。veth は消え、残りは頼み直しで片付く |
 | delete_network | bridge とテーブルの削除 | 要る | 要らない | `INTERNAL`。bridge が残る |
 | すべて | 状態ルートの記録・ロック・socket への接続 | 要らない | 要らない | - |
@@ -920,11 +923,11 @@ bridge のネットワークで通らなくなるもの:
 | 接続 | veth の作成 → 別名 → peer を netns へ移す → アドレスの割り当て → netns の中で `lo`・改名・アドレス → peer の MAC を読む → 表・chain・規則を 1 つのバッチで入れ、読み戻して照合する → bridge へ所属 → ホスト側を up → peer を up → 経路 → ポートの公開 |
 | 最初の 1 パケット | 規則を照合するまで、口は bridge に付かず、両側とも down。コンテナのプロセスが始まるのも接続の後（D14）なので、規則の前に出られるものは無い |
 | 接続の失敗 | 規則を入れられない・読み戻しが合わないなら、接続を失敗にする。巻き戻しは veth → 表 → netns の順 |
-| 切り離し | DNAT → ホスト側の veth → 表 → pin の順。veth より先に表を消さない（守りの無い口を作らないため）。表はユーザーデータのトークンを確かめ、handle で消す。無ければ回収済みとして進む |
+| 切り離し | DNAT → ホスト側の veth → 表 → pin の順。veth より先に表を消さない（守りの無い口を作らないため）。表はユーザーデータのトークンを確かめ、handle で消す。無ければ回収済みとして進む。他人の表なら、DNAT も含めて何も変えずに断る。表だけを消せなかったときは pin を残し、請求書には veth の残りとして載せる（記録の形を変えないため。回収は veth が無いことを確かめてから表を消す） |
 | 途中で落ちた（意図記録・請求書が残る） | 今の回収（D11「請求書の回収」）に「表」を 1 つ足す。表の名前と期待するトークンは、どちらも今の記録から決まるので、記録の形は変えない |
 | supervisor・plugin-net の SIGKILL | カーネルに残る。コンテナが生きている間は守りも残る |
 | コンテナの netns が先に消えた | veth は消えるが、表は残る。中の chain が残るかはカーネルの版で違う（下）ので、回収は chain の無い表も自分のものとして消す。次の切り離しか回収が消す |
-| ネットワークの削除 | メンバーが 0 なので endpoint の表は無い。`ip` の表の chain は表と一緒に消える |
+| ネットワークの削除 | 記録つきの削除はメンバーが 0 なので、endpoint の表は無い。CRI 用の記録なしの削除は生きたコンテナを渡されるので、切り離しと同じ順で表も消す。`ip` の表の chain は表と一緒に消える |
 | ホストの再起動 | すべて消える。再起動の後の切り離しは、同名の表が無いことの照会を 1 つ足す |
 
 - bridge への所属とホスト側の up は、今は veth を作った直後にある。これを規則の照合の後ろへ動かす。規則は口に付くので、bridge に付いていなくても入る

@@ -11,6 +11,10 @@
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use super::listener_dump::NftKernel;
+#[cfg(any(target_os = "linux", test))]
+use super::listener_dump::{AtGenerationError, SettledKernel};
 use super::masquerade::ipv4_prefix_mask;
 use crate::error::{NetError, NetErrorCode};
 use crate::netlink_route::{IfIndex, IpPrefix};
@@ -97,6 +101,31 @@ fn matches(shape: ChainShape, rules: &[&NftRuleExprs], expected: &NftRuleExprs) 
     shape == want && rules == [expected]
 }
 
+/// 複数の照会を `read` でまとめて行い、その間に nftables が変わらなかったときの結果だけを返す（NET-11・SEC-1）。
+///
+/// - 変わっていれば、成功・不一致・失敗のどれでも読み直す。表ごとではなくホストの版番号で見るので、無関係な更新でも
+///   読み直す。次を読む前に更新の終わりを待つ
+/// - 変わっていなければ、`read` の失敗もそのまま返す
+/// - 前提: `read` と `kernel` は同じ期限で動き、残り 0 なら `Timeout` を返す。変わり続けたときはこれで止まる（REPAIR-5）
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn read_settled<K: SettledKernel, T>(
+    kernel: &K,
+    read: impl Fn() -> Result<T, NetError>,
+) -> Result<T, NetError> {
+    loop {
+        let at = kernel.generation()?;
+        match kernel.sync(at) {
+            Ok(()) => {}
+            Err(AtGenerationError::Changed) => continue,
+            Err(AtGenerationError::Failed(e)) => return Err(e.error),
+        }
+        let result = read();
+        if kernel.generation()? == at {
+            return result;
+        }
+    }
+}
+
 /// chain と規則を続けて照会する。期限 `timeout` は 2 回の照会の全体で 1 つ（REPAIR-5）。chain が無ければ `None`。
 #[cfg(target_os = "linux")]
 fn read_within<C, R>(
@@ -113,10 +142,10 @@ fn read_within<C, R>(
     Ok(Some((chain, rules(deadline.remaining())?)))
 }
 
-/// 表に、作る形とちょうど一致する chain と規則があるか。`timeout` は全体の期限。
+/// 表に、作る形とちょうど一致する chain と規則があるか。`timeout` は読み直しを含む全体の期限。
 ///
 /// - 戻り値: chain が無い・1 か所でも違えば `Ok(false)`
-/// - エラー: 照会の失敗・時間切れ。あるとも無いとも言えない
+/// - エラー: 照会の失敗・時間切れ（ほかの更新が続いて読み終わらないときを含む）。あるとも無いとも言えない
 #[cfg(target_os = "linux")]
 pub(super) fn is_installed(
     nft: &NetlinkNetfilterSocket,
@@ -129,11 +158,14 @@ pub(super) fn is_installed(
     let chain = NftName::new(CHAIN)?;
     let get = ChainGet::new(NftFamily::Ipv4, table.clone(), chain.clone());
     let dump = RuleDump::new(NftFamily::Ipv4, table.clone());
-    let read = read_within(
-        timeout,
-        |left| nft.chain_info(&get, left),
-        |left| nft.dump_rules(&dump, left),
-    )?;
+    let deadline = &crate::sys::Deadline::after(timeout);
+    let read = read_settled(&NftKernel { nft, deadline }, || {
+        read_within(
+            deadline.remaining(),
+            |left| nft.chain_info(&get, left),
+            |left| nft.dump_rules(&dump, left),
+        )
+    })?;
     let Some((info, dumped)) = read else {
         return Ok(false);
     };
@@ -148,8 +180,11 @@ pub(super) fn is_installed(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::time::Duration;
 
+    use super::super::listener_dump::PublishedListeners;
     use super::*;
 
     fn gw(a: [u8; 4], len: u8) -> IpPrefix {
@@ -268,5 +303,95 @@ mod tests {
             |_| -> Result<(), _> { panic!("rules must not be read") },
         );
         assert_eq!(none.unwrap(), None);
+    }
+
+    /// 版番号と残り時間だけのカーネル。残りは版番号を読むたびに 1 秒減り、0 なら実物と同じく `Timeout`。
+    struct Fake {
+        version: Cell<u32>,
+        seconds: Cell<u64>,
+        /// 残りの回数だけ、`sync` の直前に版を進める。
+        before_sync: Cell<u32>,
+    }
+
+    impl SettledKernel for Fake {
+        type Generation = u32;
+        fn remaining(&self) -> Duration {
+            Duration::from_secs(self.seconds.get())
+        }
+        fn generation(&self) -> Result<u32, NetError> {
+            let Some(left) = self.seconds.get().checked_sub(1) else {
+                return Err(NetError::new(NetErrorCode::Timeout, "spent"));
+            };
+            self.seconds.set(left);
+            Ok(self.version.get())
+        }
+        fn sync(&self, at: u32) -> Result<(), AtGenerationError> {
+            if let Some(left) = self.before_sync.get().checked_sub(1) {
+                self.before_sync.set(left);
+                self.version.set(self.version.get() + 1);
+            }
+            if at == self.version.get() {
+                Ok(())
+            } else {
+                Err(AtGenerationError::Changed)
+            }
+        }
+        fn listeners(&self) -> Result<PublishedListeners, NetError> {
+            unreachable!("not used by read_settled")
+        }
+    }
+
+    type Answer = Result<bool, NetErrorCode>;
+
+    /// `reads` は 1 回ごとの（読む間に版が進むか, 答え）。尽きたら最後を繰り返す。戻り値は結果と読んだ回数。
+    fn settled(seconds: u64, before_sync: u32, reads: &[(bool, Answer)]) -> (Answer, usize) {
+        let kernel = Fake {
+            version: Cell::new(1),
+            seconds: Cell::new(seconds),
+            before_sync: Cell::new(before_sync),
+        };
+        let count = Cell::new(0);
+        let got = read_settled(&kernel, || {
+            let (changes, answer) = reads[count.get().min(reads.len() - 1)];
+            count.set(count.get() + 1);
+            kernel
+                .version
+                .set(kernel.version.get() + u32::from(changes));
+            answer.map_err(|code| NetError::new(code, "read"))
+        });
+        (got.map_err(|e| e.code()), count.get())
+    }
+
+    /// NET-11・SEC-1・#6189: 版が同じなら、失敗も不一致も 1 回で返す。
+    #[test]
+    fn sec1_6189_same_version_is_not_read_again() {
+        let interrupted = Err(NetErrorCode::FailedPrecondition);
+        for answer in [Ok(true), Ok(false), interrupted] {
+            assert_eq!(settled(10, 0, &[(false, answer)]), (answer, 1));
+        }
+    }
+
+    /// NET-11・SEC-1・#6189: 読む間に版が進んだら、どの答えも捨てて読み直し、落ち着いた版の答えを返す。
+    /// 版を読んでから更新の終わりを待つ間に進んだときは、読まずに版から読み直す。
+    #[test]
+    fn sec1_6189_newer_version_is_read_again() {
+        let interrupted = Err(NetErrorCode::FailedPrecondition);
+        for first in [Ok(true), Ok(false), interrupted] {
+            for last in [Ok(true), Ok(false), interrupted] {
+                let reads = [(true, first), (false, last)];
+                assert_eq!(settled(10, 0, &reads), (last, 2), "{first:?}");
+            }
+        }
+        assert_eq!(settled(10, 3, &[(false, Ok(true))]), (Ok(true), 1));
+    }
+
+    /// NET-11・REPAIR-5・#6189: 版が進み続ければ、期限で `Timeout`。
+    #[test]
+    fn sec1_6189_endless_changes_end_in_timeout() {
+        let timeout = Err(NetErrorCode::Timeout);
+        let interrupted = Err(NetErrorCode::FailedPrecondition);
+        // 1 回の読みで版番号を 2 回読む。5 秒なら 3 回目を読んだ後に尽きる。
+        assert_eq!(settled(5, 0, &[(true, interrupted)]), (timeout, 3));
+        assert_eq!(settled(5, u32::MAX, &[(false, Ok(true))]), (timeout, 0));
     }
 }

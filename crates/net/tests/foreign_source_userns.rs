@@ -2,7 +2,8 @@
 //!
 //! 公開の入口だけを使い、隔離した netns に本物の bridge とコンテナの netns を作る。「ほかの口」は別のネットワークの
 //! bridge で、そこのコンテナが相手のサブネットのアドレスを名乗る。落ちることは、同じ道を通る正しい送信が届いたことで
-//! 判定する（時間に頼らない）。規則を消すと同じ詐称が届くことも対照として確かめる。非特権 user namespace と
+//! 判定する（時間に頼らない）。規則を消すと同じ詐称が届くことも対照として確かめる。作成の途中にほかの nftables の更新を
+//! 割り込ませても、作成が成功することも確かめる。非特権 user namespace と
 //! `ip`・`nft`・`nsenter`・`bash` が要るため `#[ignore]` で分ける。実行方法は `docs/verification/real-machine-tests.md`。
 //! Linux のみ。
 
@@ -14,8 +15,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use fandhe_container_net::error::NetError;
+use fandhe_container_net::instrument::{NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
 use fandhe_container_net::netns::ContainerNetns;
 use fandhe_container_net::network::{
@@ -23,7 +28,9 @@ use fandhe_container_net::network::{
     NetworkName, PortProtocol, PortPublish, PortRegistry, StaticIpam, attach_container,
     create_network, publish_container_ports,
 };
-use fandhe_container_net::nftables_batch::NetlinkNetfilterSocket;
+use fandhe_container_net::nftables_batch::{
+    NetlinkNetfilterSocket, NftBatch, NftFamily, NftName, TableCreate, TableDelete,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// 公開先。ホストの `lo` に付ける。
@@ -293,6 +300,56 @@ fn sec1_6189_spoofing_from_another_link_is_dropped() {
         for value in ["0", "2"] {
             set_rp_filter(value);
             assert_spoofed(TEST, &attacker, gateway, spoof, ROUNDS);
+        }
+    });
+}
+
+/// ソケットの操作を数え、`at` 番目の操作の直後に、別のソケットで無関係な表を作って消す。
+struct Interrupt {
+    seen: AtomicUsize,
+    at: usize,
+    other: NetlinkNetfilterSocket,
+}
+
+impl NetOpRecorder for Interrupt {
+    fn record_net_op(&self, _: &NetOpSample) {
+        if self.seen.fetch_add(1, Ordering::Relaxed) != self.at {
+            return;
+        }
+        let name = NftName::new("noise").unwrap();
+        let create = TableCreate::new(NftFamily::Ipv4, name.clone());
+        let delete = TableDelete::new(NftFamily::Ipv4, name);
+        let batch = |fill: &dyn Fn(&mut NftBatch) -> Result<(), NetError>| {
+            self.other.send_batch(TIMEOUT, fill).unwrap();
+        };
+        batch(&|b| b.push_with(|seq| create.build(seq)).map(drop));
+        batch(&|b| b.push_with(|seq| delete.build(seq)).map(drop));
+    }
+}
+
+/// NET-1・NET-11・SEC-1・#6189: 作成の途中のどの操作の直後に無関係な nftables の更新が入っても、作成は成功する。
+#[test]
+#[ignore = "needs an unprivileged user namespace, ip and nft; NET-1・NET-11・SEC-1・#6189. See AGENTS.md real-machine tests"]
+fn net1_6189_create_survives_unrelated_nftables_changes() {
+    let test = "net1_6189_create_survives_unrelated_nftables_changes";
+    in_own_namespaces(test, |base| {
+        for at in 0.. {
+            let hook = Arc::new(Interrupt {
+                seen: AtomicUsize::new(0),
+                at,
+                other: NetlinkNetfilterSocket::open().unwrap(),
+            });
+            let k = Kernel {
+                route: NetlinkRouteSocket::open().unwrap(),
+                nft: NetlinkNetfilterSocket::open_with_recorder(hook.clone()).unwrap(),
+            };
+            network::<0>(&k, base, &format!("n{at}"), u8::try_from(at).unwrap());
+            // 残すと、次の作成の公開の照合が読む表が増え、割り込む箇所が尽きない。
+            run("nft", &format!("delete table ip fandhe_net_n{at}"));
+            if hook.seen.load(Ordering::Relaxed) <= at {
+                println!("net1_6189: interrupted at {at} points");
+                break;
+            }
         }
     });
 }

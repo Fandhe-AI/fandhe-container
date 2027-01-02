@@ -236,9 +236,10 @@
   - `net1_6174_network_over_a_published_address_is_refused`: 公開中のアドレスを含むネットワークの作成が `FailedPrecondition` で断られ、link・IPv4 アドレス・ruleset が前と同じになる（公開先がサブネットの中か gateway そのものか、アドレスがホストにあるか外れているかの 4 通り）。重ならない作成と、公開をやめた後の作成は成功する
   - 実行: `cargo test -p fandhe-container-net --test publish_race_userns -- --ignored`。`--no-capture` を付けると、割り込ませた箇所の数と `net3_3191: rounds=N wins=[a, b]`・`net1_6174: create_first=B rounds=N wins=[a, b]` が出る
   - 必要環境: Linux・非特権 user namespace・util-linux の `unshare`・coreutils の `timeout`・`ip`・`nft`・`nsenter`・`bash`。root は不要。試験ごとに自身を `unshare -rnm` で起動し直すので、ホストの network と mount は変えない。CI は `platform-ci` の ubuntu で実行する
-- `foreign_source_userns`（NET-5・SEC-1・#6189。`crates/net/tests/foreign_source_userns.rs`、`#[ignore]` 1 件）: 公開の入口で 2 つのネットワークとコンテナを作り、詐称が落ちたことは、同じ道を通る正しい送信が全部届いたことで判定する（時間に頼らない）
+- `foreign_source_userns`（NET-1・NET-5・NET-11・SEC-1・#6189。`crates/net/tests/foreign_source_userns.rs`、`#[ignore]` 2 件）: 公開の入口で 2 つのネットワークとコンテナを作り、詐称が落ちたことは、同じ道を通る正しい送信が全部届いたことで判定する（時間に頼らない）
   - `sec1_6189_spoofing_from_another_link_is_dropped`: 別のネットワークのコンテナがサブネット内の送信元を名乗っても、`rp_filter` が 0 でも 2 でもホストに届かない。ホストから・コンテナどうし・公開したポートの通信は変わらず、bridge の名前を変えた後も同じ。規則を消した対照では同じ詐称が届く
-  - 実行: `cargo test -p fandhe-container-net --test foreign_source_userns -- --ignored`
+  - `net1_6189_create_survives_unrelated_nftables_changes`: ネットワークの作成の途中のどの nftables の操作の直後に、ほかの socket から無関係な表の作成と削除が入っても、作成が成功する。割り込む位置は、操作が尽きるまで 1 つずつずらす
+  - 実行: `cargo test -p fandhe-container-net --test foreign_source_userns -- --ignored`。`--no-capture` を付けると、割り込ませた箇所の数（`net1_6189: interrupted at N points`）が出る
   - 必要環境: `publish_race_userns` と同じ。CI は `platform-ci` の ubuntu で実行する
 - `network_create_host_subnet_userns`（NET-1・NET-6・#6174。`crates/net/tests/network_create_host_subnet_userns.rs`、`#[ignore]` 1 件）: 隔離した netns の link に `10.89.0.17/32` と `10.89.2.1/24` を付け、公開の `NetworkStore::create_bridge` を 2 回呼ぶ。開き直したストアの subnet が、それらを含む /24 を避けた `10.89.1.0/24` と `10.89.3.0/24` であることを確かめる
   - 実行: `cargo test -p fandhe-container-net --test network_create_host_subnet_userns -- --ignored`

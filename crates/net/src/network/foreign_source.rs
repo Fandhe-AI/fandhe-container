@@ -4,7 +4,7 @@
 //! `iif != <bridge> iif != lo ip saddr <subnet> drop`。コンテナのアドレスを名乗れるのを bridge とホスト自身に限る。
 //!
 //! - 口は名前ではなく ifindex で比べる。名前で比べると、bridge の改名で正しい通信が落ちる
-//! - 作成の直後に `is_installed` で読み戻す
+//! - 作成の直後と、途中で落ちた作成の昇格の前に `is_installed` で読み戻す
 //! - chain の種別は読み戻さない。`prerouting` の priority -300 をカーネルが許すのは `filter` だけ
 //!   （`nat` は -200 以下を拒否し、`route` は `output` 専用）
 

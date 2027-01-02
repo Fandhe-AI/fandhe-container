@@ -97,6 +97,14 @@ impl ReconcileOps for Kernel {
     fn dnat_listeners(&self, _: &NftName) -> Result<Vec<PublishedListener>, NetError> {
         unreachable!()
     }
+    fn source_filter_installed(
+        &self,
+        _: &NftName,
+        _: IfIndex,
+        _: &IpPrefix,
+    ) -> Result<bool, NetError> {
+        unreachable!()
+    }
 }
 
 impl PendingAttachOps for Kernel {

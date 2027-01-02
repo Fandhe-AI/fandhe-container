@@ -15,7 +15,7 @@
 //! | op | `realized` | bridge / テーブル | 処理 |
 //! | -- | ---------- | ------------------ | ---- |
 //! | create | あり | トークン一致 | `commit_realized` の後に意図記録だけ残った窓。意図記録を消す（不一致は `DataLoss`） |
-//! | create | なし | 両方所有 | 昇格（同じトークンの `pending-reclaim/create` があるか、bridge の名前が変えられていれば、昇格せず下の巻き戻し）。意図記録の gateway・subnet と照会で得た ifindex・ハンドルから `realized` を作る |
+//! | create | なし | 両方所有 | 昇格（同じトークンの `pending-reclaim/create` があるか、bridge の名前が変えられているか、送信元詐称を落とす chain が作った形でなければ、昇格せず下の巻き戻し。chain を照会できなければ据え置き）。意図記録の gateway・subnet と照会で得た ifindex・ハンドルから `realized` を作る |
 //! | create | なし | 両方不在 | カーネル操作の前に落ちた。意図記録を消す |
 //! | create | なし | 所有と不在の混在 | 所有する資源だけを `reclaim_failed_create_with` で巻き戻して意図記録を消す |
 //! | delete | あり / なし | 両方不在 | 削除は完了済み。`realized`（あれば）と意図記録を消す |
@@ -68,7 +68,7 @@ use super::{
 };
 use crate::error::{NetError, NetErrorCode};
 use crate::etc_hosts::NameResolution;
-use crate::netlink_route::{IfIndex, IfName, NetlinkRouteSocket};
+use crate::netlink_route::{IfIndex, IfName, IpPrefix, NetlinkRouteSocket};
 use crate::network::listener_dump::{
     MAX_DUMP_RULES, recognize_dnat_listener, recognize_dnat_target,
 };
@@ -105,6 +105,13 @@ pub(crate) trait ReconcileOps {
     /// 専用テーブルの DNAT ルールの転送先アドレス（重複を含む）。受け口と本数だけでは別メンバーの DNAT と
     /// 区別できないため、掃除は候補のアドレス宛ての DNAT が無いことをここで直接確かめる（NET-3・SEC-1）。
     fn dnat_targets(&self, table: &NftName) -> Result<Vec<Ipv4Addr>, NetError>;
+    /// 専用テーブルの、ほかの口からの送信元詐称を落とす chain が作った形のままか（NET-5・SEC-1）。
+    fn source_filter_installed(
+        &self,
+        table: &NftName,
+        bridge: IfIndex,
+        gateway: &IpPrefix,
+    ) -> Result<bool, NetError>;
 }
 
 /// `realized.intent` の照合の結果。
@@ -368,21 +375,32 @@ fn reconcile_intent<O: ReconcileOps>(
                 && realized.is_none()
                 && !has_matching_create_claim(guard, token)? =>
         {
-            // 昇格: 両方の所有が証明できた。bridge の別名とテーブルの userdata は、アドレス設定と up の後・
-            // nft バッチの最後に作られる資源にしか付かないため、作成の手順は完了している。
-            let created = CreatedNetwork {
-                name: intent.name().clone(),
-                bridge: names.bridge().clone(),
-                bridge_index: *index,
-                bridge_token: token.to_owned(),
-                table: names.table().clone(),
-                gateway: intent.gateway(),
-                name_resolution: NameResolution::default(),
-            };
-            let rec =
-                RealizedRecord::from_created(&created, intent.subnet(), *handle, host.clone())?;
-            guard.commit_realized(&rec)?;
-            return Ok(RealizedReconcile::Promoted);
+            match ops.source_filter_installed(names.table(), *index, &intent.gateway()) {
+                // 作成が読み戻しで断るはずのネットワーク。昇格せず、下で巻き戻す。
+                Ok(false) => (true, true),
+                Err(_) => return Ok(RealizedReconcile::Unresolved(Unresolved::Unproven)),
+                Ok(true) => {
+                    // 昇格: 両方の所有が証明できた。bridge の別名とテーブルの userdata は、アドレス設定と up の後・
+                    // nft バッチの最後に作られる資源にしか付かないため、作成の手順は完了している。
+                    let created = CreatedNetwork {
+                        name: intent.name().clone(),
+                        bridge: names.bridge().clone(),
+                        bridge_index: *index,
+                        bridge_token: token.to_owned(),
+                        table: names.table().clone(),
+                        gateway: intent.gateway(),
+                        name_resolution: NameResolution::default(),
+                    };
+                    let rec = RealizedRecord::from_created(
+                        &created,
+                        intent.subnet(),
+                        *handle,
+                        host.clone(),
+                    )?;
+                    guard.commit_realized(&rec)?;
+                    return Ok(RealizedReconcile::Promoted);
+                }
+            }
         }
         (b, t) => (matches!(b, Proof::Owned(_)), matches!(t, Proof::Owned(_))),
     };
@@ -676,6 +694,16 @@ impl ReconcileOps for LinuxReconcileOps<'_> {
     fn dnat_targets(&self, table: &NftName) -> Result<Vec<Ipv4Addr>, NetError> {
         let rules = pending::PendingAttachOps::dnat_rules(self, table)?;
         Ok(rules.into_iter().map(|rule| rule.target).collect())
+    }
+
+    fn source_filter_installed(
+        &self,
+        table: &NftName,
+        bridge: IfIndex,
+        gateway: &IpPrefix,
+    ) -> Result<bool, NetError> {
+        let timeout = self.inner.request_timeout();
+        super::foreign_source::is_installed(self.inner.nft, table, bridge, gateway, timeout)
     }
 }
 

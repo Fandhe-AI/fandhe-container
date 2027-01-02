@@ -23,10 +23,18 @@ use fandhe_container_net::error::NetError;
 use fandhe_container_net::instrument::{NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
 use fandhe_container_net::netns::ContainerNetns;
+use fandhe_container_net::network::reconcile::{RealizedReconcile, reconcile_network_recorded};
+use fandhe_container_net::network::recorded::{
+    attach_container_recorded, create_network_recorded, delete_network_recorded,
+    detach_container_recorded,
+};
 use fandhe_container_net::network::{
     AttachedContainer, ContainerAttachSpec, CreatedNetwork, EndpointId, NetworkCreateSpec,
     NetworkName, PortProtocol, PortPublish, PortRegistry, StaticIpam, attach_container,
     create_network, publish_container_ports,
+};
+use fandhe_container_net::network_store::{
+    HostGeneration, MemberId, NetworkDefinition, NetworkStore, RealizedIntent, RealizedOp,
 };
 use fandhe_container_net::nftables_batch::{
     NetlinkNetfilterSocket, NftBatch, NftFamily, NftName, TableCreate, TableDelete,
@@ -352,4 +360,66 @@ fn net1_6189_create_survives_unrelated_nftables_changes() {
             }
         }
     });
+}
+
+/// NET-1・NET-5・SEC-1・#6189: 確定記録のあるネットワークは、詐称を落とす chain が無くても接続・切断・削除ができる。
+/// 作成の途中で落ちて chain が無いものは、確定させずに片付ける。
+#[test]
+#[ignore = "needs an unprivileged user namespace, ip and nft; NET-1・NET-5・SEC-1・#6189. See AGENTS.md real-machine tests"]
+fn net1_6189_network_without_the_filter_is_used_but_not_promoted() {
+    in_own_namespaces(
+        "net1_6189_network_without_the_filter_is_used_but_not_promoted",
+        |base| {
+            let k = Kernel::open();
+            let (r, n) = (&k.route, &k.nft);
+            let store = NetworkStore::open(&private_dir(base, "store")).unwrap();
+            let ns_dir = private_dir(base, "ns");
+            let name = NetworkName::new("old").unwrap();
+            let subnet = prefix(3, 0);
+            let definition = NetworkDefinition::bridge("old", subnet).unwrap();
+            store.create(&definition).unwrap();
+            let global = store.lock_global_exclusive().unwrap();
+            let guard = global.lock_network(&name).unwrap();
+            let spec = NetworkCreateSpec::new(name.clone(), prefix(3, 1)).unwrap();
+            let create = || {
+                let net = create_network_recorded(r, n, &guard, &definition, &spec, TIMEOUT);
+                let net = net.unwrap();
+                let table = net.table.as_str();
+                run("nft", &format!("delete chain ip {table} foreign_source"));
+                net
+            };
+            let link_exists = |net: &CreatedNetwork| {
+                let args = ["link", "show", net.bridge.as_str()];
+                let out = Command::new("ip").args(args).output().unwrap();
+                out.status.success()
+            };
+
+            let net = create();
+            let report = reconcile_network_recorded(r, n, &guard, TIMEOUT).unwrap();
+            assert_eq!(report.realized, RealizedReconcile::None);
+            let mut ports = PortRegistry::new();
+            let id = MemberId::new("c1").unwrap();
+            let endpoint = EndpointId::new("c1").unwrap();
+            let attach = ContainerAttachSpec::new(endpoint, &net, ns_dir).unwrap();
+            let c = attach_container_recorded(r, n, &guard, &id, &attach, &[], &mut ports, TIMEOUT)
+                .unwrap();
+            detach_container_recorded(r, n, &guard, &id, c, vec![], &mut ports, TIMEOUT).unwrap();
+            assert!(link_exists(&net));
+            delete_network_recorded(r, n, &guard, &mut ports, TIMEOUT).unwrap();
+            assert!(!link_exists(&net));
+
+            // 表と bridge を作った後、確定記録の前に落ちた形にする。
+            let net = create();
+            guard.remove_realized().unwrap();
+            let generation = HostGeneration::current().unwrap();
+            let token = &net.bridge_token;
+            let op = RealizedOp::Create;
+            let intent = RealizedIntent::new(op, name, token, subnet, net.gateway, generation);
+            guard.write_realized_intent(&intent.unwrap()).unwrap();
+            let report = reconcile_network_recorded(r, n, &guard, TIMEOUT).unwrap();
+            assert_eq!(report.realized, RealizedReconcile::RolledBack);
+            assert_eq!(guard.realized().unwrap(), None);
+            assert!(!link_exists(&net));
+        },
+    );
 }

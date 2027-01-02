@@ -1,13 +1,15 @@
 //! コンテナの口ごとの送信元の固定（`network::source_guard`）の実カーネルの結合試験（NET-5・SEC-1・#6186）。
 //!
-//! 公開の入口だけを使い、隔離した netns で、読み戻しの照合と所有の確認を確かめる。照合の途中に
-//! ほかの nftables の更新を割り込ませても、答えが変わらないことも確かめる。非特権 user namespace と
-//! `ip`・`nft` が要るため `#[ignore]` で分ける。実行方法は `docs/verification/real-machine-tests.md`。Linux のみ。
+//! 公開の入口だけを使い、隔離した netns で、通る枠・落ちる枠と、読み戻しの照合・所有の確認を確かめる。照合の途中に
+//! ほかの nftables の更新を割り込ませても、答えが変わらないことも確かめる。
+//! 生の枠は `source_guard_userns/frames.py`（python3 の標準ライブラリだけ）で送る。Rust で書くと、試験に新しい
+//! `unsafe` が要るため。非特権 user namespace と `ip`・`bridge`・`nft`・`python3` が要るため `#[ignore]` で分ける。
+//! 実行方法は `docs/verification/real-machine-tests.md`。Linux のみ。
 
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,11 +17,15 @@ use std::time::Duration;
 
 use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::instrument::{NetOpKind, NetOpOutcome, NetOpRecorder, NetOpSample};
-use fandhe_container_net::netlink_route::IfName;
+use fandhe_container_net::netlink_route::{IfName, IpPrefix, NetlinkRouteSocket};
+use fandhe_container_net::netns::ContainerNetns;
 use fandhe_container_net::network::source_guard::{
     SourceGuard, SourceGuardRemoval, SourceGuardState, remove_source_guard,
 };
-use fandhe_container_net::network::{EndpointId, VethNames};
+use fandhe_container_net::network::{
+    AttachedContainer, ContainerAttachSpec, CreatedNetwork, EndpointId, NetworkCreateSpec,
+    NetworkName, PortRegistry, StaticIpam, VethNames, attach_container, create_network,
+};
 use fandhe_container_net::nftables_batch::{
     ChainCreate, ChainPolicy, NetlinkNetfilterSocket, NftBatch, NftFamily, NftName, TableCreate,
     TableDelete, TableGet,
@@ -31,6 +37,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const PARENT_NS: &str = "FANDHE_NET_SOURCE_GUARD_PARENT_NS";
 /// 照合 1 回の中で割り込む箇所の上限。今は 26 で尽きる。
 const MAX_POINTS: usize = 64;
+const FRAMES: &str = include_str!("source_guard_userns/frames.py");
 
 fn run(program: &str, args: &[&str]) -> String {
     let out = Command::new(program).args(args).output();
@@ -124,6 +131,104 @@ fn check_recorded(id: &EndpointId, guard: &SourceGuard, chain: &str) {
             (Remove, Success)
         ]
     );
+}
+
+type Container = AttachedContainer<ContainerNetns>;
+
+/// コンテナの口の MAC と、それを通す守り。
+fn guard_of(container: &Container) -> (String, SourceGuard) {
+    let pin = format!("--net={}", container.netns_path.display());
+    let text = run("nsenter", &[&pin, "ip", "-o", "link", "show", "eth0"]);
+    let mac = text.split("link/ether ").nth(1).unwrap()[..17].to_owned();
+    let mut bytes = mac.split(':').map(|b| u8::from_str_radix(b, 16).unwrap());
+    let bytes = std::array::from_fn(|_| bytes.next().unwrap());
+    let IpAddr::V4(addr) = container.address.addr() else {
+        panic!("not IPv4");
+    };
+    let guard = SourceGuard::new(&container.endpoint, &container.host_token, bytes, addr).unwrap();
+    (mac, guard)
+}
+
+/// 枠を流し、届いた枠の名前・送った枠の数・`b` の MAC を覚えている口を返す。
+fn send_frames(
+    net: &CreatedNetwork,
+    [a, b]: [&Container; 2],
+    [mac_a, mac_b]: [&str; 2],
+) -> (Vec<String>, usize, String) {
+    let pins = [a, b].map(|c| c.netns_path.to_str().unwrap().to_owned());
+    let [ip_a, ip_b, gateway] =
+        [a.address, b.address, net.gateway].map(|prefix| prefix.addr().to_string());
+    let (bridge, port) = (net.bridge.as_str(), a.host_veth.as_str());
+    let out = run(
+        "python3",
+        &[
+            "-I",
+            "-c",
+            FRAMES,
+            bridge,
+            port,
+            &pins[0],
+            &pins[1],
+            mac_a,
+            mac_b,
+            &ip_a,
+            &ip_b,
+            &gateway,
+            "10.237.0.99",
+        ],
+    );
+    print!("{out}");
+    let (mut arrived, mut sent, mut learned) = (Vec::new(), 0, String::new());
+    for line in out.lines() {
+        match line.split_once(' ').unwrap() {
+            ("fdb", port) => learned = port.to_owned(),
+            (name, seen) => {
+                sent += 1;
+                if seen == "1" {
+                    arrived.push(name.to_owned());
+                }
+            }
+        }
+    }
+    (arrived, sent, learned)
+}
+
+/// NET-5・SEC-1・#6186: 守りを入れた口からは正しい IPv4 と ARP だけが通り、隣の MAC の付け替わりも起きない。
+/// 守りを消すと同じ枠が全部届き、付け替わりも起きる（対照）。
+#[test]
+#[ignore = "needs an unprivileged user namespace, ip, bridge, nsenter and python3; NET-5・SEC-1・#6186. See AGENTS.md real-machine tests"]
+fn sec1_6186_only_the_recorded_source_passes() {
+    in_own_namespaces("sec1_6186_only_the_recorded_source_passes", || {
+        // pin の置き場。この mount namespace と一緒に消える。
+        run("mount", &["-t", "tmpfs", "-o", "mode=700", "tmpfs", "/mnt"]);
+        let route = NetlinkRouteSocket::open().unwrap();
+        let nft = NetlinkNetfilterSocket::open().unwrap();
+        let gateway = IpPrefix::new(Ipv4Addr::new(10, 237, 0, 1).into(), 24).unwrap();
+        let spec = NetworkCreateSpec::new(NetworkName::new("guarded").unwrap(), gateway).unwrap();
+        let net = create_network(&route, &nft, &spec, TIMEOUT).unwrap();
+        let (mut ipam, mut ports) = (StaticIpam::for_network(&net).unwrap(), PortRegistry::new());
+        let [a, b] = ["a", "b"].map(|id| {
+            let id = EndpointId::new(id).unwrap();
+            let spec = ContainerAttachSpec::new(id, &net, "/mnt".into()).unwrap();
+            attach_container(&route, &nft, &spec, &mut ipam, &mut ports, TIMEOUT).unwrap()
+        });
+        let ((mac_a, guard_a), (mac_b, guard_b)) = (guard_of(&a), guard_of(&b));
+        guard_a.install(&nft, TIMEOUT).unwrap();
+        guard_b.install(&nft, TIMEOUT).unwrap();
+
+        let send = || send_frames(&net, [&a, &b], [&mac_a, &mac_b]);
+        let (arrived, sent, learned) = send();
+        assert_eq!(arrived, ["ipv4", "arp-request", "arp-reply", "last"]);
+        assert_eq!(learned, b.host_veth.as_str());
+
+        let removed = remove_source_guard(&nft, &a.endpoint, &a.host_token, TIMEOUT);
+        assert_eq!(removed, Ok(SourceGuardRemoval::Removed));
+        let other = guard_b.is_installed(&nft, TIMEOUT);
+        assert_eq!(other, Ok(SourceGuardState::Installed));
+        let (arrived, _, learned) = send();
+        assert_eq!((arrived.len(), sent), (29, 29));
+        assert_eq!(learned, a.host_veth.as_str());
+    });
 }
 
 /// NET-5・SEC-1・#6186: 入れた守りはそのまま読み戻せて、外から 1 か所変えると「不一致」になる。別のトークンの表は

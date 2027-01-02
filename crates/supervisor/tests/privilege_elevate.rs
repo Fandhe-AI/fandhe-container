@@ -7,8 +7,8 @@
 //!   fail-closed に拒否し、資格情報（`Cap*`・`Uid`・`Gid`・`Groups`）を一切変えないことを具体値で照合する
 //! - 実機のシナリオ（`-- --ignored` のときだけ。root・util-linux の `setpriv`・libcap の `setcap`・xattr と suid が
 //!   効く一時ディレクトリが要る。AGENTS.md「実機前提テスト」）: 方式 (a) setuid 相当と方式 (c) ランチャー相当で
-//!   縮退後の資格情報が必要最小集合（`0x0000000028201522`）ちょうどであることを、自分自身を子として起動して照合する。
-//!   前提が満たせないときは skip せず非ゼロで失敗する
+//!   縮退後の資格情報が必要最小集合（`0x0000000028201522`）ちょうどで、bounding set だけが `CAP_SETGID`・`CAP_SETUID` を
+//!   足した `0x00000000282015e2` であることを、自分自身を子として起動して照合する（#6172）。前提が満たせないときは skip せず非ゼロで失敗する
 //!
 //! fd 検証付き exec・入口検証は #1719 の範囲で、本試験の対象外。
 
@@ -279,9 +279,10 @@ mod linux {
 
     fn assert_reduced(kv: &[(String, String)]) {
         assert!(get(kv, "elevate").starts_with("ok held=8"), "{kv:?}");
-        for k in ["CapPrm", "CapEff", "CapInh", "CapBnd", "CapAmb"] {
+        for k in ["CapPrm", "CapEff", "CapInh", "CapAmb"] {
             assert_eq!(get(kv, k), MIN_HEX, "{k}");
         }
+        assert_eq!(get(kv, "CapBnd"), "00000000282015e2");
         assert_eq!(get(kv, "Uid"), "65534 65534 65534 65534");
         assert_eq!(get(kv, "Gid"), "65534 65534 65534 65534");
         assert_eq!(get(kv, "Groups"), "");

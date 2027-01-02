@@ -75,6 +75,23 @@ pub const RUNTIME_REQUIRED_CAPABILITIES: [Capability; 8] = [
 /// supervisor 自身は使わない。前の版の特権ランチャーから起動した supervisor は持たず、plugin-net も無しで動く。
 pub const NET_PLUGIN_ONLY_CAPABILITY: Capability = Capability::NetBindService;
 
+/// 縮退のときに bounding set にだけ残す capability（SEC-1・SEC-5・#6172）。
+///
+/// - 理由: setuid root（または file capability）の `newuidmap`・`newgidmap` は、exec で bounding の範囲の権限しか得られない
+/// - 制約: permitted・effective・inheritable・ambient には入れない（[`verify_elevation`] が拒否する）
+/// - 範囲: subuid / subgid の割り当てが無い利用者では、supervisor の入口が [`drop_id_map_helper_capabilities`] で落とす
+pub(crate) const ID_MAP_HELPER_CAPABILITIES: [Capability; 2] =
+    [Capability::Setgid, Capability::Setuid];
+
+/// [`ID_MAP_HELPER_CAPABILITIES`] のマスク。
+fn id_map_helper_mask() -> CapMask {
+    CapMask::from_set(
+        ID_MAP_HELPER_CAPABILITIES
+            .iter()
+            .fold(CapabilitySet::empty(), |s, c| s.with(*c)),
+    )
+}
+
 /// [`RUNTIME_REQUIRED_CAPABILITIES`] を集合として返す。
 pub fn runtime_required_capabilities() -> CapabilitySet {
     RUNTIME_REQUIRED_CAPABILITIES
@@ -497,7 +514,8 @@ fn denied(reason: PrivilegeErrorReason, message: &str) -> PrivilegeError {
 /// 縮退後のスナップショットが期待集合ちょうどであることを fail-closed で検証する。
 ///
 /// 判定順: `no_new_privs` → uid 0 残存 → gid 0・補助グループ残存（補助グループは空のみ許可）→ `PR_SET_KEEPCAPS` の残存・未確認
-/// → 過剰（permitted・effective・bounding・inheritable・ambient。未知ビット含む）
+/// → 過剰（permitted・effective・bounding・inheritable・ambient。未知ビット含む。bounding だけは
+/// `ID_MAP_HELPER_CAPABILITIES` の 2 つを許す。無くてもよい）
 /// → 不足（permitted・effective・bounding）→ ambient 一致（ambient == 期待、inheritable ⊇ ambient）。
 /// ambient 一致は方式によらず要求する（設計書 5 章 4 は (c)(a) とも ambient へ載せるため）。
 ///
@@ -549,13 +567,13 @@ pub fn verify_elevation(
     let excess = [
         snapshot.permitted,
         snapshot.effective,
-        snapshot.bounding,
         snapshot.inheritable,
         snapshot.ambient,
     ]
     .iter()
     .any(|m| m.excess_over(exp));
-    if excess {
+    let bounding_limit = CapMask(exp.0 | id_map_helper_mask().0);
+    if excess || snapshot.bounding.excess_over(bounding_limit) {
         return Err(denied(
             PrivilegeErrorReason::ExcessCapabilities,
             "capabilities exceed the required minimum set",
@@ -602,7 +620,7 @@ pub fn verify_elevation(
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReductionPlan {
-    /// bounding set から落とす capability 番号。現在 bounding にあり期待集合外のもの。
+    /// bounding set から落とす capability 番号。現在 bounding にあり、期待集合にも `ID_MAP_HELPER_CAPABILITIES` にも無いもの。
     /// bounding の削除自体に `CAP_SETPCAP` が要るため、含まれる場合は番号 8 を末尾に置き、昇順で並べる。
     pub bounding_drop: Vec<u8>,
     /// 設定する permitted。
@@ -748,10 +766,11 @@ pub fn plan_reduction(
         ));
     }
     let setpcap = Capability::Setpcap.index();
+    let bounding_keep = exp.0 | id_map_helper_mask().0;
     let mut bounding_drop: Vec<u8> = (0u8..64)
         .filter(|i| {
             let bit = 1u64 << u32::from(*i);
-            current.bounding.0 & bit != 0 && exp.0 & bit == 0
+            current.bounding.0 & bit != 0 && bounding_keep & bit == 0
         })
         .collect();
     if !bounding_drop.is_empty() {
@@ -1153,10 +1172,45 @@ fn withhold_with<K: PrivilegeKernel>(k: &mut K) -> Result<(), PrivilegeError> {
     Ok(())
 }
 
+/// 範囲写像を使わない supervisor の bounding set から [`ID_MAP_HELPER_CAPABILITIES`] を落とす（SEC-1・#6172）。
+/// supervisor の入口が、単一スレッドのうちに 1 回呼ぶ。
+///
+/// - 対象: permitted が [`runtime_required_capabilities`] ちょうどのとき、つまり特権ランチャーから起動したときだけ
+/// - エラー: 落とせなければ `Err`。呼び出し元は起動へ進まない
+#[cfg(target_os = "linux")]
+pub(crate) fn drop_id_map_helper_capabilities() -> Result<(), PrivilegeError> {
+    drop_id_map_helper_with(&mut RealKernel)
+}
+
+/// [`drop_id_map_helper_capabilities`] の本体。
+#[cfg(any(target_os = "linux", test))]
+fn drop_id_map_helper_with<K: PrivilegeKernel>(k: &mut K) -> Result<(), PrivilegeError> {
+    let before = read_thread_snapshot(k)?;
+    if before.permitted != CapMask::from_set(runtime_required_capabilities()) {
+        return Ok(());
+    }
+    let want = CredentialSnapshot {
+        bounding: CapMask(before.bounding.0 & !id_map_helper_mask().0),
+        ..before
+    };
+    for cap in ID_MAP_HELPER_CAPABILITIES {
+        // bounding に無い番号を落としても、カーネルは成功を返す。
+        k.drop_bounding(cap.index())
+            .map_err(|e| syscall_failed("bounding drop", &e))?;
+    }
+    if read_thread_snapshot(k)? != want {
+        return Err(denied(
+            PrivilegeErrorReason::ExcessCapabilities,
+            "thread capabilities do not match after dropping CAP_SETGID and CAP_SETUID from the bounding set",
+        ));
+    }
+    Ok(())
+}
+
 /// 権限を縮退して必要最小集合だけを保持する状態にし、読み戻して検証する入口（SUP-14・SEC-1・TASK-171.1.3・#1475）。
 ///
 /// 特権ランチャー（#1719）が起動直後に呼ぶ。呼び出し元の本来の uid / gid（real）へ遷移し、補助グループを消し、
-/// bounding を必要最小集合へ縮め、`capset` と ambient で [`runtime_required_capabilities`] ちょうどを保持する。
+/// bounding を必要最小集合（と、あれば `ID_MAP_HELPER_CAPABILITIES`）へ縮め、`capset` と ambient で [`runtime_required_capabilities`] ちょうどを保持する。
 /// どの段で失敗しても `Err` を返し、`sudo` へ戻らない（fail-closed）。
 ///
 /// # 契約
@@ -1608,7 +1662,9 @@ mod tests {
         let exp = runtime_required_capabilities();
         let t = status("0", FULL, FULL, FULL, "0", "0", UID);
         let plan = plan_reduction(&parse_proc_status(&t).unwrap(), exp, 1000, 1000).unwrap();
-        assert_eq!(plan.bounding_drop.len(), 41 - 8);
+        // 必要最小集合の 8 個と、newuidmap・newgidmap のための SETGID・SETUID は落とさない。
+        assert_eq!(plan.bounding_drop.len(), 41 - 8 - 2);
+        assert!(!plan.bounding_drop.contains(&6) && !plan.bounding_drop.contains(&7));
         assert_eq!(plan.bounding_drop.first(), Some(&0));
         assert!(!plan.bounding_drop.contains(&21));
         assert_eq!(plan.ambient, exp);
@@ -1759,10 +1815,11 @@ mod tests {
         let plan = plan_reduction(&parse_proc_status(&t).unwrap(), exp, 1000, 1000).unwrap();
         assert_eq!(plan.bounding_drop.last(), Some(&8));
         assert_eq!(plan.bounding_drop.iter().filter(|i| **i == 8).count(), 1);
-        assert_eq!(plan.bounding_drop.len(), 40);
+        // 41 個から、期待集合の 1 個と、範囲写像の helper のために残す 6・7 を除いた数。
+        assert_eq!(plan.bounding_drop.len(), 38);
         assert_eq!(plan.bounding_drop.first(), Some(&0));
-        assert_eq!(plan.bounding_drop.get(7), Some(&7));
-        assert_eq!(plan.bounding_drop.get(8), Some(&9));
+        assert_eq!(plan.bounding_drop.get(5), Some(&5));
+        assert_eq!(plan.bounding_drop.get(6), Some(&9));
     }
 
     #[test]
@@ -1923,6 +1980,8 @@ mod tests {
     const OLD_MIN: &str = "0000000028201122";
     /// 最小集合 + `CAP_SETGID`（bit 6）。方式 (c) で補助グループを持つ利用者の file capability。
     const MIN_SETGID: &str = "0000000028201562";
+    /// 最小集合 + `CAP_SETGID`（6）・`CAP_SETUID`（7）。縮退の後の bounding だけがこの値になる。
+    const MIN_ID_MAP: &str = "00000000282015e2";
     const NONE: &str = "0000000000000000";
 
     /// SUP-14・#2599: ランチャーの file capability の期待集合は最小集合 + `CAP_SETGID` ちょうど。
@@ -1976,7 +2035,7 @@ mod tests {
             inh: MIN,
             prm: MIN,
             eff: MIN,
-            bnd: MIN,
+            bnd: MIN_ID_MAP,
             amb: MIN,
             nnp: "0",
         }
@@ -1986,9 +2045,9 @@ mod tests {
     const MIN_MASK: u64 = 0x2820_1522;
 
     fn dropped_bounding() -> Vec<Op> {
-        // FULL は番号 0..=40。最小集合 {1,5,8,10,12,21,27,29} 以外を昇順に落とす（CAP_SETPCAP=8 は残るため末尾移動なし）。
+        // FULL は番号 0..=40。最小集合 {1,5,8,10,12,21,27,29} と SETGID=6・SETUID=7 以外を昇順に落とす（CAP_SETPCAP=8 は残るため末尾移動なし）。
         (0u8..41)
-            .filter(|i| !matches!(*i, 1 | 5 | 8 | 10 | 12 | 21 | 27 | 29))
+            .filter(|i| !matches!(*i, 1 | 5..=8 | 10 | 12 | 21 | 27 | 29))
             .map(Op::DropBounding)
             .collect()
     }
@@ -2012,14 +2071,14 @@ mod tests {
         v
     }
 
-    /// SUP-14・TASK-171.1.3: 方式 (a) の適用順が `ReductionPlan::steps` どおりで、33 個の bounding 削除・8 個の ambient 載せが
+    /// SUP-14・TASK-171.1.3: 方式 (a) の適用順が `ReductionPlan::steps` どおりで、31 個の bounding 削除・8 個の ambient 載せが
     /// 具体値で一致し、結果が必要最小集合ちょうどになる。
     #[test]
     fn sup14_task171_1_3_setuid_applies_steps_in_order() {
         let mut k = FakeKernel::new(vec![before_setuid(), after_ok()]);
         let r = elevate_with(&mut k, PrivilegeMethod::SetuidRoot).unwrap();
         assert_eq!(k.ops, setuid_expected_ops());
-        assert_eq!(dropped_bounding().len(), 33);
+        assert_eq!(dropped_bounding().len(), 31);
         assert_eq!(r.held, runtime_required_capabilities());
         assert_eq!(r.method, PrivilegeMethod::SetuidRoot);
         assert_eq!(r.uid.real, 1000);
@@ -2181,6 +2240,95 @@ mod tests {
         assert_eq!(k.ops, [Op::ReadStatus]);
     }
 
+    /// SEC-1・#6172: `CAP_SETGID`・`CAP_SETUID` は bounding にだけあってよい。ほかの 4 集合に入るか、bounding にほかの 1 個が
+    /// 混じれば拒否する。
+    #[test]
+    fn sec1_6172_id_map_capabilities_are_allowed_only_in_bounding() {
+        let at = |set: usize, bits: u64| {
+            let mut caps = [MIN_MASK; 5];
+            *caps.get_mut(set).unwrap() |= bits;
+            let hex = caps.map(|c| format!("{c:016x}"));
+            verify(&thread_caps(hex.each_ref().map(String::as_str)))
+        };
+        // thread_caps の並びは inh・prm・eff・bnd・amb。
+        const BOUNDING: usize = 3;
+        for bits in [0, 1 << 6, 1 << 7, 0xc0] {
+            let report = at(BOUNDING, bits).unwrap();
+            assert_eq!(report.held, runtime_required_capabilities(), "{bits:#x}");
+        }
+        for cap in (0..64u8).filter(|c| MIN_MASK & (1 << c) == 0) {
+            for set in 0..5 {
+                if set == BOUNDING && matches!(cap, 6 | 7) {
+                    continue;
+                }
+                let e = at(set, 1 << cap).unwrap_err();
+                let want = PrivilegeErrorReason::ExcessCapabilities;
+                assert_eq!(e.reason, want, "{set} {cap}");
+            }
+            if !matches!(cap, 6 | 7) {
+                let e = at(BOUNDING, 0xc0 | 1 << cap).unwrap_err();
+                assert_eq!(e.reason, PrivilegeErrorReason::ExcessCapabilities, "{cap}");
+            }
+        }
+    }
+
+    /// SEC-5・#6172: bounding に SETGID・SETUID が無くても縮退は通る（範囲写像の起動だけが後で失敗する）。
+    #[test]
+    fn sec5_6172_missing_id_map_capabilities_do_not_fail_the_reduction() {
+        let before = before_launcher().replace(FULL, MIN);
+        let after = after_ok().replace(MIN_ID_MAP, MIN);
+        let mut k = FakeKernel::new(vec![before, after]);
+        let r = elevate_with(&mut k, PrivilegeMethod::LauncherAmbient).unwrap();
+        assert_eq!(r.held, runtime_required_capabilities());
+        assert!(!k.ops.iter().any(|o| matches!(o, Op::DropBounding(_))));
+    }
+
+    /// SEC-1・#6172: 特権ランチャーから起動した supervisor の bounding から 2 つだけを落とし、読み戻して確かめる。
+    #[test]
+    fn sec1_6172_id_map_capabilities_are_dropped_from_the_supervisor() {
+        let held = thread_caps([OLD_MIN, MIN, MIN, MIN_ID_MAP, OLD_MIN]);
+        let dropped = thread_caps([OLD_MIN, MIN, MIN, MIN, OLD_MIN]);
+        let (setgid, setuid) = (Op::DropBounding(6), Op::DropBounding(7));
+        let mut k = FakeKernel::new(vec![held.clone(), dropped.clone()]);
+        assert_eq!(drop_id_map_helper_with(&mut k), Ok(()));
+        assert_eq!(k.ops, [Op::ReadStatus, setgid, setuid, Op::ReadStatus]);
+        for n in 0..2 {
+            let mut k = FakeKernel::new(vec![held.clone(), dropped.clone()]);
+            k.fail_nth = Some((n, EPERM));
+            let e = drop_id_map_helper_with(&mut k).unwrap_err();
+            assert_eq!(e.reason, PrivilegeErrorReason::SyscallFailed, "{n}");
+        }
+        // 落とせていなければ起動へ進まない。
+        let mut k = FakeKernel::new(vec![held]);
+        let e = drop_id_map_helper_with(&mut k).unwrap_err();
+        assert_eq!(e.reason, PrivilegeErrorReason::ExcessCapabilities);
+    }
+
+    /// SEC-1・#6172: 前の版のランチャー・rootless・利用者が自分で付けた権限では、何も変えない。
+    #[test]
+    fn sec1_6172_other_permitted_sets_are_left_alone() {
+        for permitted in [OLD_MIN, NONE, MIN_SETGID, FULL] {
+            let before = thread_caps([NONE, permitted, permitted, FULL, NONE]);
+            let mut k = FakeKernel::new(vec![before]);
+            assert_eq!(drop_id_map_helper_with(&mut k), Ok(()));
+            assert_eq!(k.ops, [Op::ReadStatus], "{permitted}");
+        }
+    }
+
+    /// SEC-1・#6172: 範囲写像の supervisor（bounding に 2 つが残る）からも、plugin へは同じ 3 個だけを渡す。
+    #[test]
+    fn sec1_6172_id_map_capabilities_do_not_reach_the_plugin() {
+        let before = thread_caps([OLD_MIN, MIN, MIN, MIN_ID_MAP, OLD_MIN]);
+        let mut k = FakeKernel::new(vec![before.clone(), thread_caps([PLUGIN; 5])]);
+        assert_eq!(restrict(&mut k), Ok(()));
+        assert!(k.ops.contains(&Op::DropBounding(6)) && k.ops.contains(&Op::DropBounding(7)));
+        // 2 つが bounding に残った結果は受け入れない。
+        let left = thread_caps([PLUGIN, PLUGIN, PLUGIN, "00000000002014c0", PLUGIN]);
+        let mut k = FakeKernel::new(vec![before, left]);
+        let e = restrict(&mut k).unwrap_err();
+        assert_eq!(e.reason, PrivilegeErrorReason::ExcessCapabilities);
+    }
+
     fn op_name(op: &Op) -> &'static str {
         match op {
             Op::ClearGroups => "setgroups",
@@ -2206,7 +2354,7 @@ mod tests {
             .collect();
         let keep_on = full.iter().position(|o| *o == Op::KeepCaps(true)).unwrap();
         let last = full.len() - 1;
-        assert_eq!(full.len(), 1 + 33 + 1 + 1 + 1 + 9 + 1);
+        assert_eq!(full.len(), 1 + 31 + 1 + 1 + 1 + 9 + 1);
         for (i, failing) in full.iter().enumerate() {
             for (errno, code) in [(1, ErrorCode::PermissionDenied), (12, ErrorCode::Internal)] {
                 let mut k = FakeKernel::new(vec![before_setuid(), after_ok()]);
@@ -2313,7 +2461,7 @@ mod tests {
     /// SUP-14・TASK-171.1.3: 読み戻しの不一致（過剰 capability・keepcaps 残存 / 未確認・スレッド増加）は `Ok` にしない。
     #[test]
     fn sup14_task171_1_3_readback_rejections() {
-        let excess = after_ok().replace("CapBnd:\t0000000028201522", "CapBnd:\t000001ffffffffff");
+        let excess = after_ok().replace("CapBnd:\t00000000282015e2", "CapBnd:\t000001ffffffffff");
         let mut k = FakeKernel::new(vec![before_setuid(), excess]);
         let e = elevate_with(&mut k, PrivilegeMethod::SetuidRoot).unwrap_err();
         assert_eq!(e.reason, PrivilegeErrorReason::ExcessCapabilities);

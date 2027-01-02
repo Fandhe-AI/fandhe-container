@@ -87,12 +87,18 @@ rootful 時に、本リポのコードが行う特権操作と、それに要す
 
 1. ランチャーが `setsid` し、制御端末・標準入出力が pty でないことを確認する（(B)。#537。実装済み）。順序は、標準入出力が端末でないことの判定（端末なら `setsid` の前に拒否）→ `setsid` → `/proc/self/stat` の読み戻しで `session == pid`・`pgrp == pid`・`tty_nr == 0` を確認、とする。`setsid` が `EPERM`（プロセスグループのリーダーとして起動された）のときは、読み戻しで上の 3 条件を満たす場合に限り「既に切り離されている」として成功扱いにし、それ以外は拒否する。fork で回避しない（ランチャーは exec で置き換わり待機しない契約のため）。**起動側の契約**: ランチャーを `process_group(0)` で起動しない（`setsid` が新しいセッションとプロセスグループを作るので代わりになる）。標準入出力に pty を渡さない。CLI の `start` は共有クライアント `crates/supervisor/src/start_client.rs` で経路を選ぶ（#2442）: 非 root で CLI の実体の隣に信頼できる（通常ファイル・実行可・所有者が root か euid・g/o 書き込み不可の）`fandhe-container-launcher` があれば rootful のインストールとして `systemd-run --user --scope -p Delegate=yes -- <launcher> start ...` で起動し（`process_group(0)` なし・stdio は null / pipe / null）、無ければ従来どおり supervisor を `process_group(0)` で直接起動する。在るのに信頼できなければ直接経路へ落とさず `FAILED_PRECONDITION`。uid 0 の起動はランチャーの前提（呼び出し元は非 root。`check_method_premise`）に反し、`RootfulHostRoot` は #2241 の決定により spawn 前に `PERMISSION_DENIED` で恒久拒否する。**supervisor 側の契約**: exec 後の supervisor はセッションリーダーのままなので、端末になりうる対象の `open` には常に `O_NOCTTY` を付ける（理由: 制御端末の再取得により `TIOCSTI` の入力注入や hangup 時の SIGHUP の波及という、ここで断った経路が再発するため。#2426）。実装上の対応は `crates/supervisor/src/launcher.rs` の module doc
 2. 環境変数をサニタイズ（`LD_*`・`PATH` 等を信用しない）し、引数・cwd・継承 fd を検証する
-3. 必要最小集合以外を bounding set から落とす（`CAP_SETPCAP` が要る）
+3. 必要最小集合以外を bounding set から落とす（`CAP_SETPCAP` が要る）。例外は、範囲写像の helper（setuid root か file capability つきの `newuidmap`・`newgidmap`）が使う `CAP_SETUID`・`CAP_SETGID` の 2 つで、bounding set にだけ残す（#6172）
+   - 残す理由: bounding set に無い権限は、setuid root のプログラムを exec しても得られない。落とすと helper が `EPERM` で失敗し、`/etc/subuid`・`/etc/subgid` に割り当てのある利用者が 1 つも起動できない
+   - 広げない範囲: 2 つが permitted・effective・inheritable・ambient のどれかにあるか、bounding set にほかの権限が混じれば、縮退後の検証が起動を断る。元から 2 つが無い環境では、足さずにそのまま進む
+   - 割り当ての無い利用者では、supervisor が監査の書き手を作る前に 2 つとも落とす（判定できないときも落とす。判定の途中で起動する `getent` の子は、自分で落とす）
 4. 必要最小集合だけを inheritable・ambient に載せ、supervisor を exec する（(c)）。(a) の場合は uid を非特権へ戻す前に `PR_SET_KEEPCAPS` を 1 にして、setuid 遷移で permitted が失われないようにする。`setresuid` で非特権 UID へ戻した直後は effective が落ちるため、`capset` で permitted・effective・inheritable を必要最小集合に再設定し、ambient へ載せたうえで `PR_SET_KEEPCAPS` を 0 に戻す。`capget`・`/proc/self/status` の `CapPrm`・`CapEff`・`CapAmb` が期待集合と一致することを exec 前に検証し、不一致なら 6 章に従い fail-closed とする
 5. supervisor はヘルスチェック exec・ログ処理などの子で ambient を落としてから exec する。plugin-net には `CAP_NET_ADMIN`・`CAP_SYS_ADMIN` と、持っていれば `CAP_NET_BIND_SERVICE` だけを渡す（[network-wiring.md](network-wiring.md) D13「plugin に渡す権限」）
    - `CAP_NET_BIND_SERVICE` は plugin-net 専用（#5837）。特権ランチャーから起動した supervisor は、単一スレッドのうちに inheritable と ambient からこれを外す。exec するほかの子（ヘルスチェックの helper・getent など）が継ぐ集合は、増やす前の 7 件のまま
    - permitted・effective・bounding には残る。exec しない fork（監査の書き手など、supervisor 自身のコード）は supervisor と同じ集合を持つ。bounding は exec する子にも残る。それで子がこの権限を得るのは、管理者が印を付けたプログラム（setuid root か、この capability の file capability つき）を exec したときに限る
    - 利用者が自分で付けた ambient（最小集合ちょうどでないもの）は変えない
+   - 範囲写像のために残した 2 つ（3 の例外。#6172）は、`newuidmap`・`newgidmap` のほかへ広げない。利用者の名前を引く `getent` の子は exec の前に落とし、plugin-net・DNS ヘルパー・コンテナの中のプロセスの bounding set は 2 つを残す前と変わらない
+   - 割り当てのある利用者では、supervisor・監査の書き手（exec しない fork）・supervisor が自分の bin を exec するヘルスチェックと exec の helper の bounding set に 2 つが残る。helper がコンテナで動かすコマンドには、コンテナの集合を当て直してから exec する
+   - 残る危険: これらのプロセスが乗っ取られると、setuid root のプログラムなどを exec して 2 つを使える道が増える。2 つを直接持つわけではない
    - 前の版のランチャー（7 件）から起動した supervisor は、plugin-net に 2 個を渡して今までどおり動く。`doctor` は警告（終了コード 3）で入れ直しを案内する。インストールスクリプトは CLI とランチャーを一組で替えるので、CLI だけを差し替えた機械に限る。ランチャーの bin だけを新しくし、file capability が古いままだと、起動を断って入れ直しを案内する
 6. コンテナ子プロセスは既存の制限段（`exec/stages.rs`）で capability 削減 → `no_new_privs` → Landlock → seccomp を適用する。昇格経路を `no_new_privs` より後に使わない
 

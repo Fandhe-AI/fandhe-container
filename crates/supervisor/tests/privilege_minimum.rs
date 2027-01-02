@@ -43,6 +43,32 @@ fn sup14_task171_1_2_exact_minimum_set_is_accepted() {
     );
 }
 
+/// SEC-1・SEC-5・#6172: `CAP_SETGID`・`CAP_SETUID`（0xc0）は bounding set にだけ残ってよい。ほかの集合にあるか、
+/// bounding set にほかの 1 個が混じれば拒否する。
+#[test]
+fn sec1_6172_id_map_capabilities_are_accepted_only_in_the_bounding_set() {
+    let (min, with_ids) = ("0000000028201522", "00000000282015e2");
+    let verify = |prm: &str, bnd: &str, amb: &str| {
+        verify_elevation(
+            &parse_proc_status(&fixture(prm, bnd, amb)).unwrap(),
+            KeepCapsState::Cleared,
+            runtime_required_capabilities(),
+            PrivilegeMethod::LauncherAmbient,
+        )
+    };
+    let report = verify(min, with_ids, min).unwrap();
+    assert_eq!(report.held, runtime_required_capabilities());
+    for (prm, bnd, amb) in [
+        (with_ids, with_ids, min),
+        (min, with_ids, with_ids),
+        (min, "00000000282015f2", min),
+    ] {
+        let e = verify(prm, bnd, amb).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PermissionDenied, "{prm} {bnd} {amb}");
+        assert_eq!(e.reason, PrivilegeErrorReason::ExcessCapabilities);
+    }
+}
+
 #[test]
 fn sup14_task171_1_2_full_privileges_are_rejected() {
     let full = "000001ffffffffff";

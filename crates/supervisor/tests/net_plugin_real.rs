@@ -3,8 +3,9 @@
 //!
 //! - 前提: root・使い捨ての network / mount namespace と、外部コマンドの `setcap`・`setpriv`・`nft`・`mount`・`systemd-run`
 //!   （公開の試験は `ip`・`unshare`・`nsenter` も）。plugin-net の bin は [`PLUGIN_ENV`]、user manager（`cpu`・`memory`・
-//!   `pids` の委譲つき）が動いていて subuid の割り当ての無い利用者の uid は [`USER_ENV`] で渡す。subuid のほかは、欠ければ
-//!   `PRECONDITION FAILED` で失敗する
+//!   `pids` の委譲つき）が動いている利用者の uid は [`USER_ENV`] で渡す。欠ければ `PRECONDITION FAILED` で失敗する
+//! - `/etc/subuid`・`/etc/subgid` の割り当ての有無で、期待する写像と supervisor の bounding set が変わる。利用者を変えて両方を
+//!   流す（#6172）
 //! - ホストに残さないもの: 導入先・状態ルートは、自分の mount namespace の `/usr/libexec` に載せた tmpfs に作る
 //! - 実行方法: `docs/verification/real-machine-tests.md`「本物の plugin-net の start から削除まで」
 #![cfg(target_os = "linux")]
@@ -52,6 +53,8 @@ const PLUGIN: &str = "fandhe-container-plugin-net";
 const INSTALL: &str = "/usr/libexec/fandhe-container";
 /// supervisor を動かす非特権の利用者の uid を渡す環境変数。DNS ヘルパーの scope を作るので、user manager が動いていること。
 const USER_ENV: &str = "FANDHE_CONTAINER_TEST_NET_USER";
+/// 割り当てのある利用者で流す回に `1` を付ける。付け方と実際の割り当てが食い違えば失敗する（片方だけを 2 回流さないため）。
+const ID_HELPER_ENV: &str = "FANDHE_CONTAINER_TEST_ID_HELPER";
 /// ランチャーに付ける capability（`scripts/install-privileged-launcher.sh` と同じ 9 件）。
 const LAUNCHER_CAPS: &str = "cap_sys_admin,cap_mknod,cap_setpcap,cap_net_admin,cap_audit_write,cap_dac_override,cap_kill,cap_net_bind_service,cap_setgid+ep";
 const WITHIN: Duration = Duration::from_secs(60);
@@ -61,6 +64,8 @@ const PORT: u16 = 8080;
 /// 公開先のアドレス（文書用の範囲。自分の network namespace の `lo` に付ける）。
 const HOST_ADDR: &str = "192.0.2.10";
 const EXIT_CODE: i32 = 7;
+/// [`Host::create`] の `publish` に 1 つだけ渡すと、ネットワークなし（`none`）のコンテナにする。
+const NO_NETWORK: &str = "no-network";
 
 /// `ready` が値を返すまで待つ。[`WITHIN`] を過ぎたら `what` を出して失敗する。
 fn wait_until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
@@ -100,7 +105,8 @@ fn child_role() {
     };
     let role = role.into_string().expect("utf8");
     match role.split(' ').collect::<Vec<_>>()[..] {
-        ["container"] => container(),
+        ["container"] => container(true),
+        ["container", NO_NETWORK] => container(false),
         ["create", state, bundle, id, ref publish @ ..] => {
             create_container(Path::new(state), Path::new(bundle), id, publish);
         }
@@ -157,10 +163,15 @@ fn child_role() {
 }
 
 /// コンテナの中の役: 自分のアドレスを `/ready` に書いて [`PORT`] で待ち受け、`/stop` ができたら [`EXIT_CODE`] で終わる。
-fn container() {
+fn container(networked: bool) {
     let _listener = TcpListener::bind(("0.0.0.0", PORT)).expect("listen");
     let route = UdpSocket::bind("0.0.0.0:0").expect("udp");
-    route.connect("10.89.1.1:9").expect("route to the gateway");
+    let routed = route.connect("10.89.1.1:9");
+    assert_eq!(
+        routed.is_ok(),
+        networked,
+        "route to the gateway: {routed:?}"
+    );
     let addr = route.local_addr().expect("local addr").ip().to_string();
     std::fs::write("/ready.tmp", addr).expect("write");
     std::fs::rename("/ready.tmp", "/ready").expect("rename");
@@ -168,6 +179,10 @@ fn container() {
         let stop = Path::new("/stop");
         if_present(stop, std::fs::metadata(stop)).map(drop)
     });
+    // 再起動した次のコンテナが、前の合図と宛先を読まないようにする。
+    for name in ["/ready", "/stop"] {
+        std::fs::remove_file(name).expect("remove");
+    }
     std::process::exit(EXIT_CODE);
 }
 
@@ -175,8 +190,12 @@ fn container() {
 fn create_container(state: &Path, bundle: &Path, id: &str, publish: &[&str]) {
     let store = open_default_store(Some(state.to_owned())).expect("store");
     let id = ContainerId::new(id).expect("id");
+    let (network, publish) = match publish {
+        [NO_NETWORK] => ("none", &[][..]),
+        publish => ("web", publish),
+    };
     let doc = ContainerOptionsDocument::new(vec![], vec![], None, None, vec![])
-        .and_then(|d| d.with_network(Some("web".to_owned()), vec![], vec![]))
+        .and_then(|d| d.with_network(Some(network.to_owned()), vec![], vec![]))
         .and_then(|d| d.with_publish(publish.iter().map(|p| (*p).to_owned()).collect()))
         .expect("document");
     let req = CreateRequest::new(id.clone(), bundle.to_owned()).expect("request");
@@ -191,6 +210,27 @@ struct Host {
     state: PathBuf,
     cgroup: PathBuf,
     user: u32,
+    /// 利用者の範囲の割り当ての先頭（subuid・subgid）。無ければ `None`。
+    subordinate: Option<[u32; 2]>,
+}
+
+/// `user` の最初の割り当ての先頭。片方のファイルにしか無いのは前提の誤り。
+fn subordinate_ids(user: u32) -> Option<[u32; 2]> {
+    let name = run("id", &["-un", &user.to_string()]);
+    let start = |path: &str| {
+        let text = if_present(Path::new(path), std::fs::read_to_string(path))?;
+        text.lines().find_map(|line| {
+            let mut fields = line.split(':');
+            let owner = fields.next()?;
+            (owner == name.trim() || owner == user.to_string())
+                .then(|| fields.next()?.parse().ok())?
+        })
+    };
+    match ["/etc/subuid", "/etc/subgid"].map(start) {
+        [Some(uid), Some(gid)] => Some([uid, gid]),
+        [None, None] => None,
+        other => panic!("the user must be in both subuid and subgid, or in neither: {other:?}"),
+    }
 }
 
 impl Host {
@@ -223,6 +263,11 @@ impl Host {
         precondition(
             user != 0 && Path::new(&format!("/run/user/{user}/systemd/private")).exists(),
             "set FANDHE_CONTAINER_TEST_NET_USER to a uid with a running systemd user manager",
+        );
+        let subordinate = subordinate_ids(user);
+        precondition(
+            subordinate.is_some() == std::env::var(ID_HELPER_ENV).is_ok_and(|v| v == "1"),
+            "set FANDHE_CONTAINER_TEST_ID_HELPER=1 if and only if the user has subordinate ids",
         );
         // 本番の start と同じく user manager の下に置く。外からは、残った DNS ヘルパーを回収できない。
         let manager = PathBuf::from(format!(
@@ -290,6 +335,7 @@ impl Host {
             state,
             cgroup,
             user,
+            subordinate,
         };
         std::fs::write(
             host.cgroup.join("cgroup.subtree_control"),
@@ -340,11 +386,15 @@ impl Host {
         let bundle = self.work.join(id);
         std::fs::create_dir(&bundle).expect("bundle");
         let ld = rootfs::make_rootfs(&bundle.join("rootfs"), rootfs::ProcDir::Create);
+        let role = match publish {
+            [NO_NETWORK] => format!("container {NO_NETWORK}"),
+            _ => "container".to_owned(),
+        };
         let args = ROLE_ARGS.map(|a| format!("\"{a}\"")).join(",");
         let config = format!(
             r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs","readonly":false}},"hostname":"{id}",
 "process":{{"user":{{"uid":0,"gid":0}},"args":["/probe",{args}],
-"env":["PATH=/","{ROLE_ENV}=container","LD_LIBRARY_PATH={ld}"],"cwd":"/"}},
+"env":["PATH=/","{ROLE_ENV}={role}","LD_LIBRARY_PATH={ld}"],"cwd":"/"}},
 "linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"uts"}},{{"type":"ipc"}},{{"type":"user"}},{{"type":"network"}}]}}}}"#
         );
         std::fs::write(bundle.join("config.json"), config).expect("config.json");
@@ -357,7 +407,12 @@ impl Host {
 
     /// start し、成功の報告を待つ。
     fn start(&self, id: &str) -> Running {
-        let (running, line) = self.launch(id);
+        self.start_with(id, &[])
+    }
+
+    /// `options` を足して start し、成功の報告を待つ。
+    fn start_with(&self, id: &str, options: &[&str]) -> Running {
+        let (running, line) = self.launch(id, options);
         match StartReport::decode(&line) {
             Ok(StartReport::Started { .. }) => {}
             other => panic!("{id}: {other:?}\n{}", running.stderr()),
@@ -367,7 +422,7 @@ impl Host {
 
     /// 失敗する start。報告の行を返す。
     fn start_fails(&self, id: &str) -> String {
-        let (mut running, line) = self.launch(id);
+        let (mut running, line) = self.launch(id, &[]);
         let status = reap::wait_within(&mut running.child, WITHIN)
             .unwrap_or_else(|e| panic!("{id}: {e}\n{}", running.stderr()));
         assert!(!status.success(), "{status}: {}", running.stderr());
@@ -388,7 +443,7 @@ impl Host {
     }
 
     /// 本番と同じ引数でランチャーから start し、報告の 1 行を待つ。
-    fn launch(&self, id: &str) -> (Running, Vec<u8>) {
+    fn launch(&self, id: &str, options: &[&str]) -> (Running, Vec<u8>) {
         let log = self.work.join(format!("{id}.stderr"));
         let mut child = self
             .as_user(id)
@@ -396,6 +451,7 @@ impl Host {
             .arg("start")
             .arg("--root")
             .arg(&self.state)
+            .args(options)
             .arg(id)
             .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&log).expect("log"))
@@ -414,6 +470,8 @@ impl Host {
             child,
             log,
             rootfs: self.work.join(id).join("rootfs"),
+            user: self.user,
+            subordinate: self.subordinate,
         };
         let line = rx
             .recv_timeout(WITHIN)
@@ -618,12 +676,23 @@ fn processes(dir: &Path) -> Vec<String> {
     found
 }
 
+/// `pid` の capability の 5 集合（inheritable・permitted・effective・bounding・ambient）。頭の 0 は省く。
+fn caps(pid: &str) -> [String; 5] {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+    ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"].map(|name| {
+        let line = status.lines().find_map(|l| l.strip_prefix(name));
+        line.expect(name).trim().trim_start_matches('0').to_owned()
+    })
+}
+
 /// start に成功した supervisor。
 struct Running {
     id: String,
     child: Child,
     log: PathBuf,
     rootfs: PathBuf,
+    user: u32,
+    subordinate: Option<[u32; 2]>,
 }
 
 impl Running {
@@ -643,31 +712,60 @@ impl Running {
             .unwrap_or_else(|e| panic!("{} at {to}: {e}", self.id));
     }
 
-    /// supervisor と、その子（監査の書き手・コンテナの init・DNS ヘルパー）の権限（SEC-1・#5837）。
+    /// supervisor と、その子（監査の書き手・コンテナの init・あれば DNS ヘルパー）の権限（SEC-1・#5837・#6172）。コンテナの
+    /// init の pid を返す。
     ///
-    /// supervisor の inheritable と ambient には、plugin-net にだけ渡す `CAP_NET_BIND_SERVICE`（0x400）が入らない。
-    /// 監査の書き手は exec しない fork なので supervisor と同じ。ヘルパーは child subreaper の supervisor へ
-    /// 付け替わった孤児で、bind の後に権限を全部捨てている。
-    fn assert_capabilities(&self) {
-        let caps = |pid: &str| {
-            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
-            let of = |name: &str| {
-                let line = status.lines().find_map(|l| l.strip_prefix(name));
-                line.expect(name).trim().trim_start_matches('0').to_owned()
-            };
-            ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"].map(of)
+    /// - supervisor の inheritable と ambient には、plugin-net にだけ渡す `CAP_NET_BIND_SERVICE`（0x400）が入らない
+    /// - 範囲の割り当てがあるときだけ、bounding set に `CAP_SETGID`・`CAP_SETUID`（0xc0）が残る。コンテナとヘルパーは変わらない
+    /// - 監査の書き手は exec しない fork なので supervisor と同じ。ヘルパーは child subreaper の supervisor へ
+    ///   付け替わった孤児で、bind の後に権限を全部捨てている
+    fn assert_capabilities(&self, network: bool) -> String {
+        let bounding = match self.subordinate {
+            Some(_) => "282015e2",
+            None => "28201522",
         };
-        let own = ["28201122", "28201522", "28201522", "28201522", "28201122"];
+        let own = ["28201122", "28201522", "28201522", bounding, "28201122"];
         let container = ["", "a80425fb", "a80425fb", "a80425fb", ""];
         let helper = ["", "", "", "201400", ""];
         let supervisor = self.child.id().to_string();
         assert_eq!(caps(&supervisor), own);
+        let children = self.children();
+        // 一覧の並び順には頼らない。子の数と権限の集合は、そのまま照合する。
+        let mut held: Vec<_> = children.iter().map(|pid| caps(pid)).collect();
+        held.sort();
+        let want = [helper, container, own];
+        assert_eq!(held, want[usize::from(!network)..]);
+        let init = children.into_iter().find(|pid| caps(pid) == container);
+        init.expect("checked above")
+    }
+
+    fn children(&self) -> Vec<String> {
+        let supervisor = self.child.id();
         let children = format!("/proc/{supervisor}/task/{supervisor}/children");
         let children = std::fs::read_to_string(children).expect("children");
-        let mut children: Vec<_> = children.split_whitespace().map(caps).collect();
-        // 一覧の並び順には頼らない。子の数と権限の集合は、そのまま照合する。
-        children.sort();
-        assert_eq!(children, [helper, container, own]);
+        children.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// コンテナの init の写像。割り当てがあれば範囲写像、無ければ利用者 1 人だけ（SEC-5・#6172）。
+    fn assert_id_maps(&self, init: &str) {
+        for (i, file) in ["uid_map", "gid_map"].into_iter().enumerate() {
+            let map = std::fs::read_to_string(format!("/proc/{init}/{file}")).expect("map");
+            let map: Vec<Vec<u32>> = map
+                .lines()
+                .map(|l| {
+                    l.split_whitespace()
+                        .map(|n| n.parse().expect("id"))
+                        .collect()
+                })
+                .collect();
+            let mut want = vec![vec![0, self.user, 1]];
+            if let Some(start) = self.subordinate {
+                let count = map.get(1).and_then(|row| row.get(2)).copied().unwrap_or(0);
+                assert!(count > 1, "{file}: {map:?}");
+                want.push(vec![1, start[i], count]);
+            }
+            assert_eq!(map, want, "{file}");
+        }
     }
 
     fn stop(&self) {
@@ -810,9 +908,41 @@ fn net1_sec1_3074_real_start_to_delete_leaves_nothing() {
     assert_eq!(host.inventory(), NOTHING);
     let c1 = host.start("c1");
     c1.assert_reachable();
-    c1.assert_capabilities();
+    let init = c1.assert_capabilities(true);
+    c1.assert_id_maps(&init);
     assert_eq!(host.inventory(), attached(&["c1"]));
     c1.finish(true);
+    assert_eq!(host.status("c1"), "Stopped Some(7)");
+    assert_eq!(host.inventory(), NOTHING);
+}
+
+/// SEC-1・SEC-5・SUP-3: 範囲の割り当ての有無によらず、ネットワークなしのコンテナが起動し、再起動した 2 回目も同じ写像と
+/// 権限になる。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: SEC-5, #6172"]
+fn sec1_sec5_6172_real_restart_without_a_network_keeps_the_id_maps() {
+    let host = Host::install();
+    host.create("c1", &[NO_NETWORK]);
+    let mut c1 = host.start_with("c1", &["--restart", "on-failure:1"]);
+    let ready = c1.rootfs.join("ready");
+    let wait_ready = || {
+        wait_until("the container", || {
+            if_present(&ready, std::fs::metadata(&ready))
+        })
+    };
+    wait_ready();
+    let first = c1.assert_capabilities(false);
+    c1.assert_id_maps(&first);
+    c1.stop();
+    wait_until("the first container to go", || {
+        (!c1.children().contains(&first)).then_some(())
+    });
+    wait_ready();
+    let second = c1.assert_capabilities(false);
+    c1.assert_id_maps(&second);
+    c1.stop();
+    let status = reap::wait_within(&mut c1.child, WITHIN).expect("the supervisor exits");
+    assert_eq!(status.code(), Some(0), "{}", c1.stderr());
     assert_eq!(host.status("c1"), "Stopped Some(7)");
     assert_eq!(host.inventory(), NOTHING);
 }
@@ -891,6 +1021,48 @@ fn net1_repair5_3074_real_next_start_reclaims_a_killed_supervisor() {
     assert_eq!(at.len(), 1, "{log}");
     let next = r#"{"component":"supervisor","event":"start_metrics","#;
     assert!(lines[at[0] + 1].starts_with(next), "{log}");
+    assert_eq!(host.inventory(), NOTHING);
+}
+
+/// SEC-1・SEC-5: 利用者の名前を引く `getent` の子へは、範囲の割り当てによらず、bounding set に残した 2 つも渡らない。
+///
+/// `/etc/passwd` に行の無い利用者にし、`getent` を、自分の権限を記録して失敗する台本に差し替える。start は接続の前に断られる。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces and the plugin-net binary: SEC-1, #6172"]
+fn sec1_sec5_6172_real_name_lookup_gets_no_id_map_capabilities() {
+    let host = Host::install();
+    host.create("c1", &[NO_NETWORK]);
+    let (wrap, seen) = (host.work.join("getent"), host.work.join("caps"));
+    let body = format!(
+        "#!/bin/sh\n/bin/grep '^Cap' /proc/self/status >'{}'\nexit 1\n",
+        seen.display()
+    );
+    std::fs::write(&wrap, body).expect("script");
+    std::fs::set_permissions(&wrap, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let passwd = std::fs::read_to_string("/etc/passwd").expect("passwd");
+    let user = host.user.to_string();
+    let others: Vec<_> = passwd
+        .lines()
+        .filter(|l| l.split(':').nth(2) != Some(&user))
+        .collect();
+    let hidden = Path::new(INSTALL).join("passwd");
+    std::fs::write(&hidden, others.join("\n") + "\n").expect("passwd");
+    for (from, to) in [(&wrap, "/usr/bin/getent"), (&hidden, "/etc/passwd")] {
+        run("mount", &["--bind", from.to_str().expect("utf8"), to]);
+    }
+
+    assert_eq!(
+        host.start_fails("c1"),
+        "FCSUP1 ERR FAILED_PRECONDITION 5 the user database lookup failed\n"
+    );
+    let seen = std::fs::read_to_string(&seen).expect("getent ran");
+    let held: Vec<_> = seen
+        .lines()
+        .filter(|l| !l.starts_with("CapInh:"))
+        .filter_map(|l| l.split_whitespace().last())
+        .collect();
+    let zero = "0000000000000000";
+    assert_eq!(held, [zero, zero, "0000000028201522", zero], "{seen}");
     assert_eq!(host.inventory(), NOTHING);
 }
 
@@ -988,12 +1160,20 @@ fn sec1_plug11_5837_real_systemd_run_in_a_user_owned_directory_is_refused() {
     assert_eq!(resolve(host.user).as_ref(), Ok(&systemd_run));
 
     host.create("c1", &[]);
-    assert_eq!(
-        host.start_fails("c1"),
-        "FCSUP1 ERR FAILED_PRECONDITION 5 network plugin rejected the request\n"
-    );
+    // 割り当てのある利用者では、同じ置き場の `newuidmap` が、接続を始める前に断られる。
+    let (refused, left) = match host.subordinate {
+        None => (
+            "FAILED_PRECONDITION 5 network plugin rejected the request",
+            &["mark c1"][..],
+        ),
+        Some(_) => (
+            "PERMISSION_DENIED 6 failed to resolve the subordinate id mapping for the launcher",
+            &[][..],
+        ),
+    };
+    assert_eq!(host.start_fails("c1"), format!("FCSUP1 ERR {refused}\n"));
     // 残るのは終了済みの印だけで、次の start が片付ける。
-    assert_eq!(host.inventory(), ["mark c1"]);
+    assert_eq!(host.inventory(), left);
 
     chown(&dir, Some(0), Some(0)).expect("chown");
     let c1 = host.start("c1");

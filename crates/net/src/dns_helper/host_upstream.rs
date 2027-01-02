@@ -3,14 +3,18 @@
 //! 決まりの正本は `docs/design/network-wiring.md` の D18「`--dns` が無いコンテナの上流」。
 //! - [`HostUpstream`] はホストの設定から来た値だけの型で、loopback と IPv4 の link-local を許す。作れるのは本モジュールの
 //!   解釈だけで、`--dns` の型（[`super::upstream::UpstreamServer`]）との変換は置かない（`--dns` の拒否を緩める道を作らない）
+//! - [`HostResolver`] は作るときと、転送の直前に前の読み込みから [`REREAD_INTERVAL`] 以上たっていたときに読む。
+//!   呼ぶのは転送のワーカーだけで、`serve` の受信ループ（登録済みの名前の応答）は読み込みを待たない
 //! - `search`・`options` は読まない。systemd-resolved の stub のときも別のファイルへ読み替えない
 //!
-//! 未実装（REPAIR-3）: 5 秒ごとの読み直し（#6190 の続き）と、製品の待受での転送（#6191）。今は使う所が無い。
+//! 製品の待受は、まだ転送を有効にしていない（REPAIR-3。[`super::upstream`] の「未実装」を参照）。
 
 use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::DNS_PORT;
 use crate::add_host_dns::parse_ip_addr;
@@ -21,6 +25,8 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 const MAX_RESOLV_CONF_BYTES: usize = 64 * 1024;
 /// 使う `nameserver` の上限（glibc の MAXNS と同じ）。
 pub const MAX_HOST_UPSTREAMS: usize = 3;
+/// 前の読み込みからこの時間がたっていれば、次の転送の直前に読み直す。
+pub const REREAD_INTERVAL: Duration = Duration::from_secs(5);
 
 /// ホストの設定から来た上流 DNS サーバー（ポートは 53 固定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,10 +104,77 @@ pub fn read_host_upstreams_from(path: &Path, gateway: Ipv4Addr) -> Option<Vec<Ho
     read_conf(path).map(|conf| parse(&conf, gateway))
 }
 
+/// 今の上流を読む関数。読めなければ `None`。
+type ReadUpstreams = Box<dyn Fn() -> Option<Vec<HostUpstream>> + Send + Sync>;
+
+struct State {
+    /// 最後に読もうとした時刻（読めなかったときも進める）。
+    read_at: Instant,
+    /// 最後に読めた内容の上流。一度も読めていない・使えるものが 0 件なら空。
+    servers: Vec<HostUpstream>,
+}
+
+/// ホストの DNS サーバーの今の一覧。読めない間は最後に読めた内容を使う。
+pub struct HostResolver {
+    read: ReadUpstreams,
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for HostResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostResolver").finish_non_exhaustive()
+    }
+}
+
+impl HostResolver {
+    /// ホストの `/etc/resolv.conf` を読んで作る。読めなくても失敗にせず、上流が無い状態で始める。
+    pub fn new(gateway: Ipv4Addr) -> Self {
+        Self::with_reader(move || read_host_upstreams(gateway), Instant::now())
+    }
+
+    /// 読む関数と、最初の読み込みの時刻を渡して作る（試験が差し替える）。
+    pub(super) fn with_reader(
+        read: impl Fn() -> Option<Vec<HostUpstream>> + Send + Sync + 'static,
+        now: Instant,
+    ) -> Self {
+        let servers = read().unwrap_or_default();
+        Self {
+            read: Box::new(read),
+            state: Mutex::new(State {
+                read_at: now,
+                servers,
+            }),
+        }
+    }
+
+    /// 任意のポートの模擬上流だけを持つ（試験専用）。読み直しは必ず失敗するので、ずっとこのまま。
+    #[cfg(test)]
+    pub(super) fn fixed_for_test(servers: &[SocketAddr]) -> Self {
+        let r = Self::with_reader(|| None, Instant::now());
+        r.state.lock().unwrap().servers = servers.iter().copied().map(HostUpstream).collect();
+        r
+    }
+
+    /// `now` の時点の上流（ホストの設定の順）。空なら転送できない（呼び出し側が SERVFAIL を返す）。
+    ///
+    /// ファイルを読むことがあるので、`serve` の受信ループから呼ばない。
+    pub fn servers(&self, now: Instant) -> Vec<HostUpstream> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if now.saturating_duration_since(state.read_at) >= REREAD_INTERVAL {
+            state.read_at = now;
+            if let Some(servers) = (self.read)() {
+                state.servers = servers;
+            }
+        }
+        state.servers.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dns_helper::upstream::UpstreamServer;
+    use std::sync::Arc;
 
     const GW: Ipv4Addr = Ipv4Addr::new(10, 215, 0, 1);
 
@@ -171,5 +244,44 @@ mod tests {
             parsed(conf),
             ["192.0.2.1:53", "192.0.2.2:53", "192.0.2.3:53"]
         );
+    }
+
+    /// NET-5: 読み直しは 5 秒以上たってから。読めなければ前の内容を保ち、読めて 0 件なら捨てる。
+    #[test]
+    fn net5_6190_reread_keeps_last_readable_content() {
+        let file: Arc<Mutex<Option<&str>>> = Arc::new(Mutex::new(Some("nameserver 192.0.2.1\n")));
+        let f = Arc::clone(&file);
+        let t0 = Instant::now();
+        let read = move || f.lock().unwrap().map(|s| parse(s.as_bytes(), GW));
+        let r = HostResolver::with_reader(read, t0);
+        let at = |ms: u64| strings(&r.servers(t0 + Duration::from_millis(ms)));
+
+        *file.lock().unwrap() = Some("nameserver 192.0.2.2\n");
+        assert_eq!(at(4_999), ["192.0.2.1:53"]);
+        assert_eq!(at(5_000), ["192.0.2.2:53"]);
+        // 間隔は前の読み込みから数える。
+        *file.lock().unwrap() = None;
+        assert_eq!(at(9_999), ["192.0.2.2:53"]);
+        assert_eq!(at(10_000), ["192.0.2.2:53"]);
+        // 読めなかった回も 1 回に数える。
+        *file.lock().unwrap() = Some("search corp.example\n");
+        assert_eq!(at(14_999), ["192.0.2.2:53"]);
+        assert_eq!(at(15_000), [""; 0]);
+        // 0 件は「前の内容」になるので、続けて読めなくても古い上流に戻らない。
+        *file.lock().unwrap() = None;
+        assert_eq!(at(20_000), [""; 0]);
+    }
+
+    /// NET-5: 起動のときに読めなくても、後で読めるようになれば使う。
+    #[test]
+    fn net5_6190_recovers_when_first_read_failed() {
+        let file: Arc<Mutex<Option<&str>>> = Arc::new(Mutex::new(None));
+        let f = Arc::clone(&file);
+        let t0 = Instant::now();
+        let read = move || f.lock().unwrap().map(|s| parse(s.as_bytes(), GW));
+        let r = HostResolver::with_reader(read, t0);
+        *file.lock().unwrap() = Some("nameserver 127.0.0.53\n");
+        assert_eq!(strings(&r.servers(t0)), [""; 0]);
+        assert_eq!(strings(&r.servers(t0 + REREAD_INTERVAL)), ["127.0.0.53:53"]);
     }
 }

@@ -7,6 +7,8 @@
 //!   「期限つきの転送」（`forward_query`）、両者を [`RegistryHandler`] と合成する [`ForwardingHandler`] を持つ
 //! - 上流アドレスの入力検証は `add_host_dns::parse_ip_addr`（TASK-185.1）が済ませた `IpAddr` を受け、
 //!   [`UpstreamServer::new`] が種別ポリシーを足す。`resolv.conf` への反映は TASK-185.4 の責務
+//! - `--dns` が無いコンテナの転送先は [`ForwardTarget::Host`] で、サーバーは [`HostResolver`] がホストの設定から読む
+//!   （`docs/design/network-wiring.md` の D18。種別の決まりも `--dns` と別で、`host_upstream` が持つ）
 //! - 登録側は `network::attach_container` が返す `AttachedContainer.address`（IPv4）をキーに
 //!   [`DnsUpstreamMap::set`] を呼び、切断・停止で [`DnsUpstreamMap::remove`] を呼ぶ。`serve` は
 //!   `QueryHandler::respond_from` で受けた送信元 IP をキーに引く（bridge 上の直接送信なので NAT は挟まらない）
@@ -19,7 +21,7 @@
 //! 4. QCLASS=IN でレジストリに無く、送信元が未登録: REFUSED（オープンリゾルバにしない）
 //!
 //! # 安全性
-//! - 転送は登録済みコンテナ宛てに限る。上流は loopback・unspecified・multicast・broadcast・link-local（IPv4 169.254.0.0/16〔メタデータ系アドレスを含む〕・IPv6 fe80::/10）を拒否する。
+//! - 転送は登録済みコンテナ宛てに限る。`--dns` の上流は loopback・unspecified・multicast・broadcast・link-local（IPv4 169.254.0.0/16〔メタデータ系アドレスを含む〕・IPv6 fe80::/10）を拒否する。
 //!   これは NET-12 に規定の無い安全側の制限である（ヘルパーはホスト側 netns で動くため、`--dns 127.0.0.53` を許すと
 //!   コンテナがホストローカルの UDP:53 サービスへ到達できてしまう）。ユーザー確認事項（未承認）
 //! - 上流とのやりとりは試行ごとに新しいエフェメラルポートの UDP ソケットを `connect` し（送信元ポートの乱択と
@@ -54,6 +56,7 @@
 //!   [`SourceVerified`] の製品での証明（bridge 側の送信元詐称防止）が無く、切り替えると fail-open になるため、
 //!   製品は `RegistryHandler`（転送しない）のままである。切り替えは証明の実装後（追跡 issue 起票待ち）。
 //!   [`ForwardingHandler`] は同一プロセス内の登録側（テスト・将来の組み込み）からのみ到達できる
+//! - [`ForwardTarget::Host`] を登録する製品の経路は無い（`--dns` の無いメンバーは登録しないまま。#6191）
 //! - TCP 再試行・EDNS0・上流応答の加工（TC=1 は素通し）は未対応
 
 use std::collections::HashMap;
@@ -66,6 +69,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use super::host_upstream::{HostResolver, HostUpstream};
 use super::{
     DNS_PORT, DnsHeader, DnsRegistry, FLAG_QR, FLAG_RD, ForwardedProof, HEADER_LEN, HandlerOutcome,
     MAX_DATAGRAM_LEN, MAX_NAME_LEN, MAX_REGISTRY_ENTRIES, MsgWriter, QCLASS_IN, QueryHandler,
@@ -156,6 +160,21 @@ impl UpstreamList {
     }
 }
 
+/// 登録済みコンテナの転送先。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardTarget {
+    /// `--dns` で指定された上流。
+    Servers(UpstreamList),
+    /// ホストの DNS（`--dns` なし）。サーバーは転送のたびに [`HostResolver`] から引く。
+    Host,
+}
+
+impl From<UpstreamList> for ForwardTarget {
+    fn from(list: UpstreamList) -> Self {
+        Self::Servers(list)
+    }
+}
+
 /// [`DnsUpstreamMap::set`] の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -201,11 +220,11 @@ pub(crate) fn validated_list(
         .ok_or_else(|| invalid("upstream DNS server count must be between 1 and 3"))
 }
 
-/// コンテナ IPv4 → 上流リストのマッピング（NET-12）。`Arc` で `serve` 側と登録側が共有する。
+/// コンテナ IPv4 → 転送先のマッピング（NET-12）。`Arc` で `serve` 側と登録側が共有する。
 /// コンテナ間で上流が混ざらないよう、キーは送信元 IP のみで引く。
 #[derive(Debug, Default)]
 pub struct DnsUpstreamMap {
-    entries: RwLock<HashMap<Ipv4Addr, UpstreamList>>,
+    entries: RwLock<HashMap<Ipv4Addr, ForwardTarget>>,
 }
 
 impl DnsUpstreamMap {
@@ -232,9 +251,10 @@ impl DnsUpstreamMap {
         container: Ipv4Addr,
         list: UpstreamList,
     ) -> Result<UpstreamSetOutcome, NetError> {
+        let target = ForwardTarget::Servers(list);
         let mut map = lock_poisoned(self.entries.write());
         match map.get(&container) {
-            Some(cur) if *cur == list => return Ok(UpstreamSetOutcome::Unchanged),
+            Some(cur) if *cur == target => return Ok(UpstreamSetOutcome::Unchanged),
             Some(_) => {
                 return Err(NetError::new(
                     NetErrorCode::AlreadyExists,
@@ -249,7 +269,7 @@ impl DnsUpstreamMap {
                 "upstream DNS map is full",
             ));
         }
-        map.insert(container, list);
+        map.insert(container, target);
         Ok(UpstreamSetOutcome::Inserted)
     }
 
@@ -267,14 +287,17 @@ impl DnsUpstreamMap {
     /// 全登録を丸ごと差し替える（メンバー記録の再読み込み用。NET-12）。件数が [`MAX_REGISTRY_ENTRIES`] を超えれば
     /// 何も変えず `ResourceExhausted`。それ以外は 1 回の書き込みロックで入れ替え、半端な状態を見せない。
     /// 同じアドレスが重複していれば後の方が前を上書きする（呼び出し側の `load::upstreams_from_members` は重複を作らない）。
-    pub fn replace_all(&self, entries: &[(Ipv4Addr, UpstreamList)]) -> Result<(), NetError> {
+    pub fn replace_all<T: Into<ForwardTarget> + Copy>(
+        &self,
+        entries: &[(Ipv4Addr, T)],
+    ) -> Result<(), NetError> {
         if entries.len() > MAX_REGISTRY_ENTRIES {
             return Err(NetError::new(
                 NetErrorCode::ResourceExhausted,
                 "upstream DNS map is full",
             ));
         }
-        let fresh: HashMap<Ipv4Addr, UpstreamList> = entries.iter().copied().collect();
+        let fresh = entries.iter().map(|&(a, t)| (a, t.into())).collect();
         *lock_poisoned(self.entries.write()) = fresh;
         Ok(())
     }
@@ -287,9 +310,17 @@ impl DnsUpstreamMap {
         }
     }
 
-    /// 送信元 IP で引く。
-    pub fn lookup(&self, peer: Ipv4Addr) -> Option<UpstreamList> {
+    /// 送信元 IP で転送先を引く。
+    pub fn target(&self, peer: Ipv4Addr) -> Option<ForwardTarget> {
         lock_poisoned(self.entries.read()).get(&peer).copied()
+    }
+
+    /// 送信元 IP で `--dns` の上流を引く（転送先がホストの DNS なら `None`）。
+    pub fn lookup(&self, peer: Ipv4Addr) -> Option<UpstreamList> {
+        match self.target(peer)? {
+            ForwardTarget::Servers(list) => Some(list),
+            ForwardTarget::Host => None,
+        }
     }
 
     /// 登録件数。
@@ -544,7 +575,7 @@ fn recv_error_is_retryable(e: &io::Error) -> bool {
 /// 上流を登録順に試し、最初に受理できた応答を `out` に格納する。各試行は [`FORWARD_ATTEMPT_TIMEOUT`]、全体は
 /// [`FORWARD_TOTAL_DEADLINE`] で打ち切る（REPAIR-5）。
 fn forward_query(
-    list: &UpstreamList,
+    servers: impl Iterator<Item = SocketAddr>,
     datagram: &[u8],
     q_end: usize,
     client_id: u16,
@@ -560,7 +591,7 @@ fn forward_query(
     };
     let start = Instant::now();
     let total = start + FORWARD_TOTAL_DEADLINE;
-    for server in list.iter() {
+    for server in servers {
         let now = Instant::now();
         if now >= total {
             break;
@@ -643,22 +674,25 @@ pub struct ForwardingHandler {
     registry: Arc<DnsRegistry>,
     local: RegistryHandler,
     upstreams: Arc<DnsUpstreamMap>,
+    host: HostResolver,
     counter: AtomicU64,
     forward_failed: AtomicU64,
 }
 
 impl ForwardingHandler {
-    /// 共有レジストリと共有上流マップから作る。
+    /// 共有レジストリ・共有上流マップ・ホストの DNS の読み手から作る。
     /// `_verified` は送信元詐称防止の保証（[`SourceVerified`]）。
     pub fn new(
         registry: Arc<DnsRegistry>,
         upstreams: Arc<DnsUpstreamMap>,
+        host: HostResolver,
         _verified: SourceVerified,
     ) -> Self {
         Self {
             local: RegistryHandler::new(Arc::clone(&registry)),
             registry,
             upstreams,
+            host,
             counter: AtomicU64::new(0),
             forward_failed: AtomicU64::new(0),
         }
@@ -679,7 +713,7 @@ impl ForwardingHandler {
 
     /// 転送するクエリなら転送先と質問の終端を返す。判定順は module doc のとおりで、非 IN・レジストリの名前・
     /// 未登録の送信元（IPv6 を含む）・質問の解析失敗は `None`（[`RegistryHandler`] の自前応答に委ねる）。
-    fn route(&self, peer: SocketAddr, datagram: &[u8]) -> Option<(UpstreamList, usize)> {
+    fn route(&self, peer: SocketAddr, datagram: &[u8]) -> Option<(ForwardTarget, usize)> {
         let q = parse_question(datagram)?;
         let IpAddr::V4(ip) = peer.ip().to_canonical() else {
             return None;
@@ -687,7 +721,7 @@ impl ForwardingHandler {
         if q.qclass != QCLASS_IN || self.is_local_name(q.qname) {
             return None;
         }
-        self.upstreams.lookup(ip).map(|list| (list, q.end))
+        self.upstreams.target(ip).map(|target| (target, q.end))
     }
 }
 
@@ -717,7 +751,8 @@ impl QueryHandler for ForwardingHandler {
         }
     }
 
-    /// ワーカーで上流へ転送する（高々 [`FORWARD_TOTAL_DEADLINE`]）。Defer 後にマッピングが外れていれば自前応答に戻す。
+    /// ワーカーで上流へ転送する（高々 [`FORWARD_TOTAL_DEADLINE`]）。ホストの設定の読み直しもここで行う。
+    /// Defer 後にマッピングが外れていれば自前応答に戻す。
     fn respond_deferred(
         &self,
         peer: SocketAddr,
@@ -725,11 +760,22 @@ impl QueryHandler for ForwardingHandler {
         datagram: &[u8],
         out: &mut ResponseBuf,
     ) -> HandlerOutcome {
-        let Some((list, q_end)) = self.route(peer, datagram) else {
+        let Some((target, q_end)) = self.route(peer, datagram) else {
             return self.local.respond(header, datagram, out);
         };
         let counter = self.counter.fetch_add(1, Ordering::Relaxed);
-        match forward_query(&list, datagram, q_end, header.id(), counter, out) {
+        let id = header.id();
+        let result = match target {
+            ForwardTarget::Servers(list) => {
+                forward_query(list.iter(), datagram, q_end, id, counter, out)
+            }
+            ForwardTarget::Host => {
+                let servers = self.host.servers(Instant::now());
+                let servers = servers.iter().map(HostUpstream::socket_addr);
+                forward_query(servers, datagram, q_end, id, counter, out)
+            }
+        };
+        match result {
             // 受理済みの上流応答は 512 バイト以下（validate_upstream_reply）。サイズ上限は serve が課す。
             ForwardResult::Forwarded => HandlerOutcome::RespondForwarded(ForwardedProof::issue()),
             ForwardResult::AllFailed => {
@@ -747,6 +793,7 @@ impl QueryHandler for ForwardingHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns_helper::host_upstream::REREAD_INTERVAL;
     use crate::dns_helper::tests::recv_uninterrupted;
     use crate::dns_helper::{
         DnsHelperServer, DnsListenAddr, DnsName, MAX_INFLIGHT_DEFERRED, MAX_RESPONSE_GROWTH,
@@ -754,6 +801,7 @@ mod tests {
     use std::net::SocketAddrV4;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
     use std::thread;
 
     const PEER1: Ipv4Addr = Ipv4Addr::new(10, 215, 0, 2);
@@ -865,13 +913,19 @@ mod tests {
     }
 
     fn handler_with(up: &[(Ipv4Addr, SocketAddr)]) -> (ForwardingHandler, Arc<DnsRegistry>) {
+        let (h, reg) = handler_with_host(HostResolver::fixed_for_test(&[]));
+        for (peer, addr) in up {
+            h.upstreams.set_unchecked_for_test(*peer, &[*addr]).unwrap();
+        }
+        (h, reg)
+    }
+
+    /// `host` をホストの DNS の読み手に持つハンドラ（転送先の登録は呼び出し側）。
+    fn handler_with_host(host: HostResolver) -> (ForwardingHandler, Arc<DnsRegistry>) {
         let reg = Arc::new(DnsRegistry::new());
         let map = Arc::new(DnsUpstreamMap::new());
-        for (peer, addr) in up {
-            map.set_unchecked_for_test(*peer, &[*addr]).unwrap();
-        }
         (
-            ForwardingHandler::new(Arc::clone(&reg), map, SourceVerified::for_test()),
+            ForwardingHandler::new(Arc::clone(&reg), map, host, SourceVerified::for_test()),
             reg,
         )
     }
@@ -1443,6 +1497,70 @@ mod tests {
         );
         let st = server.stats();
         assert_eq!((st.answered, st.forwarded, st.deferred_dropped), (2, 0, 0));
+    }
+
+    /// NET-5・NET-12: 転送先がホストの DNS のコンテナは、ホストの設定のサーバーの答えを受け取る。上流が 0 件なら SERVFAIL。
+    #[test]
+    fn net5_6190_host_target_forwards_to_host_servers() {
+        let up = MockUpstream::start(Ipv4Addr::new(198, 51, 100, 7), 1, true);
+        let pkt = query(0x6262, EXTERNAL, 1, 0);
+        let (h, _) = handler_with_host(HostResolver::fixed_for_test(&[up.addr]));
+        h.upstreams
+            .replace_all(&[(PEER1, ForwardTarget::Host)])
+            .unwrap();
+        let (o, reply) = respond_from(&h, sa(PEER1), &pkt);
+        assert_eq!(o, HandlerOutcome::RespondForwarded(ForwardedProof::issue()));
+        assert_eq!(answer_ip(&reply), Ipv4Addr::new(198, 51, 100, 7));
+        assert_eq!((up.count(), h.forward_failed()), (1, 0));
+
+        let (h, _) = handler_with_host(HostResolver::fixed_for_test(&[]));
+        h.upstreams
+            .replace_all(&[(PEER1, ForwardTarget::Host)])
+            .unwrap();
+        let (o, reply) = respond_from(&h, sa(PEER1), &pkt);
+        assert_eq!((o, reply[3] & 0x0F), (HandlerOutcome::Respond, 2));
+        assert_eq!(h.forward_failed(), 1);
+    }
+
+    /// NET-5・NET-12: ホストの設定の読み直しが終わらない間も、登録済みの名前には答える。
+    /// 読み手は合図があるまで返らないので、応答が届くこと自体が「待たせない」の証拠になる。
+    #[test]
+    fn net5_6190_reread_does_not_block_registry_replies() {
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let gate = Mutex::new((true, release_rx));
+        let read = move || {
+            let mut g = gate.lock().unwrap();
+            if !std::mem::take(&mut g.0) {
+                entered_tx.send(()).unwrap();
+                let _ = g.1.recv();
+            }
+            Some(Vec::new())
+        };
+        let stale = Instant::now().checked_sub(REREAD_INTERVAL).unwrap();
+        let (h, reg) = handler_with_host(HostResolver::with_reader(read, stale));
+        h.upstreams
+            .replace_all(&[(Ipv4Addr::LOCALHOST, ForwardTarget::Host)])
+            .unwrap();
+        reg.register(
+            &DnsName::new("svc-a").unwrap(),
+            Ipv4Addr::new(10, 215, 0, 9),
+        )
+        .unwrap();
+        let (stop, join, addr) = spawn_serve(h);
+        let (slow, fast) = (client(), client());
+        slow.send_to(&query(0x0A0A, EXTERNAL, 1, 0), addr).unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        fast.send_to(&query(0x0B0B, SVC_A, 1, 0), addr).unwrap();
+        let mut buf = [0u8; 600];
+        let (n, _) = recv_uninterrupted(&fast, &mut buf).unwrap();
+        assert_eq!(answer_ip(&buf[..n]), Ipv4Addr::new(10, 215, 0, 9));
+        // 読み終われば、待っていた転送も（上流が 0 件なので SERVFAIL で）返る。
+        release.send(()).unwrap();
+        recv_uninterrupted(&slow, &mut buf).unwrap();
+        assert_eq!((&buf[..2], buf[3] & 0x0F), (&[0x0A, 0x0A][..], 2));
+        stop.store(true, Ordering::Relaxed);
+        join.join().unwrap();
     }
 
     /// NET-12: 同時に処理する転送は MAX_INFLIGHT_DEFERRED（16）件までで、超過分は応答せず破棄して数える。

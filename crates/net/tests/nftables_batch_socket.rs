@@ -137,3 +137,22 @@ fn net3_dump_of_tables_and_rules_terminates_with_done() {
     }
     assert!(started.elapsed() < limit);
 }
+
+/// NET-5・NET-11・#6185: family 単位の chain・規則の列挙も、期限内に戻る。権限なしは `PermissionDenied`、
+/// ありは、使われていない接頭辞なので空。
+#[test]
+fn net5_6185_family_dumps_terminate_with_done() {
+    let socket = NetlinkNetfilterSocket::open().expect("open NETLINK_NETFILTER");
+    let limit = Duration::from_secs(5);
+    let prefix = unique_name();
+    let started = Instant::now();
+    let chains = socket.dump_chains(NftFamily::Inet, &prefix, 4096, limit);
+    let rules = socket.dump_family_rules(NftFamily::Inet, &prefix, 4096, limit);
+    assert!(started.elapsed() < limit);
+    for got in [chains.map(|c| c.len()), rules.map(|r| r.len())] {
+        match got {
+            Ok(n) => assert_eq!(n, 0),
+            Err(e) => assert_eq!(e.code(), NetErrorCode::PermissionDenied, "{e}"),
+        }
+    }
+}

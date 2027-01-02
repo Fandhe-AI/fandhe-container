@@ -7,8 +7,8 @@
 //!
 //! # 構成と責務境界
 //!
-//! - dump（`dump_table_names`・`dump_rules`。NET-3）は読み取り専用で、`NetlinkRouteSocket::dump_with_seq`
-//!   に `NLMSG_DONE` 終端を明示して往復する
+//! - dump（`dump_table_names`・`dump_chains`・`dump_family_rules`・`dump_rules`。NET-3・NET-5）は読み取り専用で、
+//!   `NetlinkRouteSocket::dump_with_seq` に `NLMSG_DONE` 終端を明示して往復する
 //! - ソケットの open / bind / send / recv は `NetlinkRouteSocket`（TASK-136.2。protocol だけ
 //!   `NETLINK_NETFILTER` に差し替えて再利用）が担い、本型は seq の採番・往復の直列化・期限の管理だけを持つ。
 //!   rtnetlink 固有の往復（dump / DONE の終端規則）は公開しない
@@ -32,17 +32,21 @@ use super::ack::{
     NFT_MSG_GETGEN, NFT_MSG_NEWGEN, NftBatchAck, NftBatchAckCollector, NftBatchError,
     NftGenerationError, Progress,
 };
+use super::table_chain::decode_name_attr;
 use super::{
-    BATCH_MARKER_LEN, ChainGet, ChainInfo, MAX_BATCH_LEN, NFNL_SUBSYS_NFTABLES, NFPROTO_UNSPEC,
-    NFT_MSG_NEWCHAIN, NFT_MSG_NEWTABLE, NfGenMsg, NftBatch, NftBatchBytes, NftFamily,
-    NftGeneration, NftName, TableDump, TableGet, TableInfo, decode_table_name, nfnl_msg_type,
+    BATCH_MARKER_LEN, ChainGet, ChainInfo, DumpedChain, MAX_BATCH_LEN, NFNL_SUBSYS_NFTABLES,
+    NFPROTO_UNSPEC, NFT_MSG_GETCHAIN, NFT_MSG_NEWCHAIN, NFT_MSG_NEWTABLE, NfGenMsg, NftBatch,
+    NftBatchBytes, NftFamily, NftGeneration, NftName, TableDump, TableGet, TableInfo,
+    decode_table_name, nfnl_msg_type,
 };
 use crate::error::{NetError, NetErrorCode};
 use crate::instrument::{NetOpKind, NetOpRecorder, NoopNetOpRecorder, record_net_op};
 use crate::netlink::{NLM_F_ACK, NLM_F_REQUEST, NlMsgBuilder};
 use crate::netlink_route::{NetlinkRouteSocket, RequestGate};
 use crate::network_store::NetnsIdentity;
-use crate::nftables_rules::{DumpedRule, NFT_MSG_NEWRULE, RuleDump};
+use crate::nftables_rules::{
+    DumpedRule, NFT_MSG_GETRULE, NFT_MSG_NEWRULE, NFTA_RULE_TABLE, RuleDump,
+};
 use crate::sys::Deadline;
 
 /// bind 済みの `NETLINK_NETFILTER` ソケット（NET-11）。
@@ -376,41 +380,103 @@ impl NetlinkNetfilterSocket {
         max_total: usize,
         timeout: Duration,
     ) -> Result<Vec<NftName>, NetError> {
+        let req = TableDump::new(family);
+        self.dump_family(
+            (req.msg_type(), NFT_MSG_NEWTABLE),
+            |b| req.encode(b),
+            max_total,
+            timeout,
+            |payload| decode_table_name(payload, family, prefix),
+        )
+    }
+
+    /// `family` の chain を、表の名前が `prefix` で始まるものだけ列挙する（読み取り専用。NET-5・SEC-1）。
+    ///
+    /// chain の無い表は現れない（表の列挙は [`Self::dump_table_names`]）。上限・期限・エラーは同じ。
+    pub fn dump_chains(
+        &self,
+        family: NftFamily,
+        prefix: &str,
+        max_total: usize,
+        timeout: Duration,
+    ) -> Result<Vec<DumpedChain>, NetError> {
+        self.dump_family(
+            (
+                nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_GETCHAIN),
+                NFT_MSG_NEWCHAIN,
+            ),
+            |b| NfGenMsg::new(family.nfproto(), 0).put_into(b),
+            max_total,
+            timeout,
+            |payload| DumpedChain::decode(payload, family, prefix),
+        )
+    }
+
+    /// `family` のルールを、表の名前が `prefix` で始まるものだけ、表の名前と組で列挙する
+    /// （読み取り専用。NET-5・SEC-1）。上限・期限・エラーは [`Self::dump_table_names`] と同じ。
+    pub fn dump_family_rules(
+        &self,
+        family: NftFamily,
+        prefix: &str,
+        max_total: usize,
+        timeout: Duration,
+    ) -> Result<Vec<(NftName, DumpedRule)>, NetError> {
+        self.dump_family(
+            (
+                nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_GETRULE),
+                NFT_MSG_NEWRULE,
+            ),
+            |b| NfGenMsg::new(family.nfproto(), 0).put_into(b),
+            max_total,
+            timeout,
+            |payload| {
+                let table = decode_name_attr(payload, family, NFTA_RULE_TABLE, prefix)?;
+                table
+                    .map(|table| {
+                        DumpedRule::decode(payload, family, &table).map(|rule| (table, rule))
+                    })
+                    .transpose()
+            },
+        )
+    }
+
+    /// family 単位の dump の往復。`types` は要求の `nlmsg_type` と、応答の nf_tables のメッセージ種別。
+    /// `decode` が `None` を返した応答（他者の表のもの）は読み飛ばす。
+    fn dump_family<T>(
+        &self,
+        types: (u16, u8),
+        encode: impl FnOnce(&mut NlMsgBuilder) -> Result<(), NetError>,
+        max_total: usize,
+        timeout: Duration,
+        decode: impl Fn(&[u8]) -> Result<Option<T>, NetError>,
+    ) -> Result<Vec<T>, NetError> {
         let deadline = Deadline::after(timeout);
         let _turn = self.gate.acquire(&deadline, timeout)?;
         let seq = reserve_first_seq(self.next_seq.load(Ordering::Relaxed));
         self.next_seq.store(seq_after(seq), Ordering::Relaxed);
-        let req = TableDump::new(family);
-        let reply = self.inner.dump_with_seq(
-            Some(seq),
-            req.msg_type(),
-            req.flags(),
-            deadline.remaining(),
-            |b| req.encode(b),
-        )?;
-        // 接頭辞で絞る前の総数に上限を掛ける（他者のテーブルも数える。絞り込み後の件数では
+        let reply =
+            self.inner
+                .dump_with_seq(Some(seq), types.0, 0, deadline.remaining(), encode)?;
+        // 接頭辞で絞る前の総数に上限を掛ける（他者の表のものも数える。絞り込み後の件数では
         // 総数の上限が効かないため）。
         if reply.messages().len() > max_total {
             return Err(NetError::new(
                 NetErrorCode::ResourceExhausted,
-                "too many nftables tables in the dump reply",
+                "too many nftables entries in the dump reply",
             ));
         }
-        let want = nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWTABLE);
-        let mut names = Vec::new();
+        let want = nfnl_msg_type(NFNL_SUBSYS_NFTABLES, types.1);
+        let mut found = Vec::new();
         for m in reply.messages() {
             if m.msg_type() != want {
                 return Err(NetError::new(
                     NetErrorCode::DataLoss,
-                    "unexpected message type in table dump reply",
+                    "unexpected message type in nftables dump reply",
                 ));
             }
-            // 接頭辞に一致しない他者のテーブルは読み飛ばす（名前を検証しない）。
-            if let Some(n) = decode_table_name(m.payload(), family, prefix)? {
-                names.push(n);
-            }
+            found.extend(decode(m.payload())?);
         }
-        Ok(names)
+        Ok(found)
     }
 
     /// 1 テーブルの全ルールを `NFT_MSG_GETRULE` の dump で列挙する（読み取り専用。NET-3）。

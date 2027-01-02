@@ -43,7 +43,7 @@
 //! - netdev の ingress の chain（[`ChainCreate::netdev_ingress`]）を作る側の配線（NET-5・SEC-1。network-wiring.md D18）
 //!
 //! chain の読み取りは `NFT_MSG_GETCHAIN` の応答の policy・hook・優先度・口だけを復号する
-//! （[`ChainGet`]・[`ChainInfo`]。TASK-148.1・NET-10）。
+//! （[`ChainGet`]・[`ChainInfo`]・[`DumpedChain`]。TASK-148.1・NET-10・NET-5）。
 
 use super::{
     NFNL_SUBSYS_NFTABLES, NFPROTO_ARP, NFPROTO_BRIDGE, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6,
@@ -513,29 +513,39 @@ pub fn decode_table_name(
     family: NftFamily,
     prefix: &str,
 ) -> Result<Option<NftName>, NetError> {
+    decode_name_attr(payload, family, NFTA_TABLE_NAME, prefix)
+}
+
+/// dump の応答 1 件から、名前の属性 `name_attr` を取り出す。検証は [`decode_table_name`] と同じ。
+pub(super) fn decode_name_attr(
+    payload: &[u8],
+    family: NftFamily,
+    name_attr: u16,
+    prefix: &str,
+) -> Result<Option<NftName>, NetError> {
     let loss = |m: &'static str| NetError::new(NetErrorCode::DataLoss, m);
     let head = NfGenMsg::decode(payload)?;
     if head.family() != family.nfproto() {
-        return Err(loss("table dump reply has an unexpected family"));
+        return Err(loss("dump reply has an unexpected family"));
     }
     let attrs = payload
         .get(NFGENMSG_LEN..)
-        .ok_or_else(|| loss("table reply is shorter than nfgenmsg"))?;
+        .ok_or_else(|| loss("dump reply is shorter than nfgenmsg"))?;
     let mut found: Option<Option<NftName>> = None;
     for attr in crate::netlink::AttrIter::new(attrs) {
         let attr = attr?;
-        if attr.attr_type() != NFTA_TABLE_NAME {
+        if attr.attr_type() != name_attr {
             continue;
         }
         if found.is_some() {
-            return Err(loss("duplicate table name attribute"));
+            return Err(loss("duplicate name attribute"));
         }
         if attr.is_nested() || attr.is_net_byteorder() {
-            return Err(loss("table name attribute has unexpected flags"));
+            return Err(loss("name attribute has unexpected flags"));
         }
         let bytes = match attr.payload().split_last() {
             Some((0, name)) if !name.contains(&0) => name,
-            _ => return Err(loss("table name is not a single NUL-terminated string")),
+            _ => return Err(loss("name is not a single NUL-terminated string")),
         };
         if !bytes.starts_with(prefix.as_bytes()) {
             // 他者のテーブル（docker・kube-proxy 等）は名前を検証せず読み飛ばす。nft の識別子は
@@ -543,12 +553,12 @@ pub fn decode_table_name(
             found = Some(None);
             continue;
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| loss("table name is not valid text"))?;
+        let text = std::str::from_utf8(bytes).map_err(|_| loss("name is not valid text"))?;
         found = Some(Some(
-            NftName::new(text).map_err(|_| loss("table name is not a valid nft name"))?,
+            NftName::new(text).map_err(|_| loss("name is not a valid nft name"))?,
         ));
     }
-    found.ok_or_else(|| loss("table name attribute is missing"))
+    found.ok_or_else(|| loss("name attribute is missing"))
 }
 
 /// `NFT_MSG_GETTABLE` 応答（`NFT_MSG_NEWTABLE`）から読み取ったテーブルの識別情報（TASK-139.4）。
@@ -750,6 +760,47 @@ impl ChainInfo {
             }
         }
         Ok(info)
+    }
+}
+
+/// chain の dump の 1 件（NET-5・NET-11・SEC-1）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpedChain {
+    table: NftName,
+    name: NftName,
+    info: ChainInfo,
+}
+
+impl DumpedChain {
+    /// chain が属する表の名前。
+    pub fn table(&self) -> &NftName {
+        &self.table
+    }
+
+    /// chain の名前。
+    pub fn name(&self) -> &NftName {
+        &self.name
+    }
+
+    /// policy・hook・優先度・口。
+    pub fn info(&self) -> &ChainInfo {
+        &self.info
+    }
+
+    /// 応答ペイロードを復号する。表の名前が `prefix` で始まらない他者の chain は、中身を検証せず `None`。
+    /// 検証は [`decode_table_name`]・[`ChainInfo::decode`] と同じで、違反は `DataLoss`。
+    pub fn decode(
+        payload: &[u8],
+        family: NftFamily,
+        prefix: &str,
+    ) -> Result<Option<Self>, NetError> {
+        let Some(table) = decode_name_attr(payload, family, NFTA_CHAIN_TABLE, prefix)? else {
+            return Ok(None);
+        };
+        let name = decode_name_attr(payload, family, NFTA_CHAIN_NAME, "")?
+            .ok_or_else(|| data_loss("chain name attribute is missing"))?;
+        let info = ChainInfo::decode(payload)?;
+        Ok(Some(Self { table, name, info }))
     }
 }
 
@@ -1436,6 +1487,70 @@ mod tests {
                 .code(),
             NetErrorCode::DataLoss
         );
+    }
+
+    /// `attrs` を並べた netdev の dump の応答。
+    fn netdev_reply(attrs: &[Pair<'_>]) -> Vec<u8> {
+        table_reply(5, |b| {
+            let put = attrs.iter().try_for_each(|(ty, v)| b.put_attr(*ty, v));
+            put.expect("attrs");
+        })
+    }
+
+    /// NET-5・NET-11・SEC-1: chain の列挙の境目。他者の表は壊れていても読み飛ばし、自分の表の欠け・重複は断る。
+    #[test]
+    fn net11_6185_dumped_chain_boundaries() {
+        const OURS: Pair<'_> = (NFTA_CHAIN_TABLE, b"ep_a\0");
+        const CHAIN: Pair<'_> = (NFTA_CHAIN_NAME, b"c\0");
+        const SHORT_POLICY: Pair<'_> = (NFTA_CHAIN_POLICY, &[0; 3]);
+        let read = |attrs: &[Pair<'_>]| {
+            DumpedChain::decode(&netdev_reply(attrs), NftFamily::Netdev, "ep_")
+                .map(|c| c.map(|c| (c.table, c.name, c.info.policy)))
+                .map_err(|e| e.code())
+        };
+        let found = (name("ep_a"), name("c"), None);
+        assert_eq!(read(&[OURS, CHAIN]), Ok(Some(found)));
+        let foreign = (NFTA_CHAIN_TABLE, &b"ep\0"[..]);
+        assert_eq!(read(&[foreign, SHORT_POLICY]), Ok(None));
+        let bad: [&[Pair<'_>]; 4] = [
+            &[CHAIN],
+            &[OURS],
+            &[OURS, CHAIN, CHAIN],
+            &[OURS, CHAIN, SHORT_POLICY],
+        ];
+        for attrs in bad {
+            assert_eq!(read(attrs), Err(NetErrorCode::DataLoss), "{attrs:?}");
+        }
+    }
+
+    /// NET-5・NET-11・SEC-1: 規則の列挙は、規則の表の名前だけを見て自分のものを選ぶ。
+    #[test]
+    fn net11_6185_rule_dump_table_name_boundaries() {
+        use crate::nftables_rules::{NFTA_RULE_CHAIN, NFTA_RULE_TABLE};
+        let read = |attrs: &[Pair<'_>]| {
+            decode_name_attr(
+                &netdev_reply(attrs),
+                NftFamily::Netdev,
+                NFTA_RULE_TABLE,
+                "ep_",
+            )
+            .map_err(|e| e.code())
+        };
+        let loss = Err(NetErrorCode::DataLoss);
+        let chain = (NFTA_RULE_CHAIN, &b"ep_c\0"[..]);
+        let cases: [(&[Pair<'_>], _); 5] = [
+            (
+                &[chain, (NFTA_RULE_TABLE, b"ep_a\0")],
+                Ok(Some(name("ep_a"))),
+            ),
+            (&[(NFTA_RULE_TABLE, b"a/b\0"), chain], Ok(None)),
+            (&[chain], loss.clone()),
+            (&[(NFTA_RULE_TABLE, b"ep_a/b\0")], loss.clone()),
+            (&[(NFTA_RULE_TABLE, b"ep_a")], loss),
+        ];
+        for (attrs, want) in cases {
+            assert_eq!(read(attrs), want, "{attrs:?}");
+        }
     }
 
     /// REPAIR-2: 名前の長さ・文字集合の検証。

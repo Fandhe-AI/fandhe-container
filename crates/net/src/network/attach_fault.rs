@@ -20,6 +20,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 
 use super::attach_claim::CreatedPin;
+use super::source_guard::SourceGuardRemoval;
 use super::{
     AttachOps, AttachStep, EndpointId, HostIpv4Addrs, NetnsFailure, NftApplyFailure, PortPublish,
     PublishedListeners, RuleHandlePair, UnpinFailure, VethCreated,
@@ -170,6 +171,13 @@ impl<O: AttachOps> AttachOps for FaultyAttachOps<O> {
             Some(code) => Err(injected(code)),
             None => self.inner.delete_link(link),
         }
+    }
+    fn remove_source_guard(
+        &self,
+        endpoint: &EndpointId,
+        token: &str,
+    ) -> Result<SourceGuardRemoval, NetError> {
+        self.inner.remove_source_guard(endpoint, token)
     }
     fn netns_link_index(&self, ns: &Self::Netns, name: &IfName) -> Result<IfIndex, NetError> {
         self.inner.netns_link_index(ns, name)

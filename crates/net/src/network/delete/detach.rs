@@ -9,14 +9,18 @@
 //! # 手順（`detach_container_with`。OS 非依存。カーネル操作は `DeleteOps` で差し替える）
 //!
 //! 0. 入力検証（何も変更しない。失敗はコンテナと公開ハンドルを返す）: ネットワーク・IPAM・コンテナの整合
-//!    （`delete_network` と同じ照合）、公開ハンドルの endpoint・network の束縛、受け口の重複、件数の上限
+//!    （`delete_network` と同じ照合）、公開ハンドルの endpoint・network の束縛、受け口の重複、件数の上限。続けて
+//!    送信元の守りの表（D18）が無いか自分のものかを照会で確かめる
 //! 1. 公開の個別解除（`unpublish_ports_with`。逆順。1 件の失敗で止めず残りも続ける。全体の期限が切れたら
 //!    残りの件は要求を出さずに取り残し〔`Present`〕として報告する）
 //! 2. 結果不明の公開が残した予約の確認（残っていればアドレスを保持する）
 //! 3. veth の所有確認と削除（`delete_veth`。`delete_network` と同じ規則。期限が切れていれば要求を出さず
 //!    `Present` の取り残しとして報告する）
-//! 4. veth が消えたときだけ netns の pin を外す
-//! 5. veth・pin が消え、予約も残っていないときだけ IPAM のアドレスを解放する
+//! 4. veth が消えたときだけ守りの表を消し、それも消えたときだけ netns の pin を外す
+//! 5. veth・守りの表・pin が消え、予約も残っていないときだけ IPAM のアドレスを解放する
+//!
+//! 守りの表だけが残ったときも、請求書には veth の取り残しとして載せる（記録の形は変えない。回収は veth が無いことを
+//! 確かめてから表を消す）。
 //!
 //! 公開 → veth → netns の逆順は `NetworkPlugin::detach` の契約（契約 9）に従う。取り残しがあれば `Err` で
 //! 返し、カーネル操作を始めた後の失敗では [`ContainerDetachError::reclaim_claim`] の請求書を返す。
@@ -49,8 +53,8 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use super::LinuxDeleteOps;
 use super::{
-    DeleteOps, DeleteResource, DeleteStep, Failures, NetworkDeleteReport, delete_veth,
-    precondition, state_of, validate_container, validate_network,
+    DeleteOps, DeleteResource, DeleteStep, Failures, NetworkDeleteReport, delete_source_guard,
+    delete_veth, precondition, prove_source_guard, state_of, validate_container, validate_network,
 };
 use crate::error::{NetError, NetErrorCode};
 #[cfg(target_os = "linux")]
@@ -167,17 +171,26 @@ pub(crate) fn detach_container_with<O: DeleteOps>(
     ipam: &mut StaticIpam,
     ports: &mut PortRegistry,
 ) -> Result<NetworkDeleteReport, Box<ContainerDetachError<O::Netns>>> {
-    // 0. 入力検証。
-    if let Err(error) = validate(network, ipam, &container, &extra_published) {
-        return Err(Box::new(ContainerDetachError {
-            error,
-            step: DeleteStep::Validate,
-            report: NetworkDeleteReport::default(),
-            retry: Some(Box::new(container)),
-            published: extra_published,
-            claim: None,
-        }));
-    }
+    // 0. 入力検証と、守りの表の確認。期限が切れていれば、後の手順も要求を出さないので照会しない。
+    let proven = validate(network, ipam, &container, &extra_published).and_then(|()| {
+        if ops.deadline_exceeded() {
+            return Ok(false);
+        }
+        prove_source_guard(ops, &container.endpoint, &container.host_token)
+    });
+    let guarded = match proven {
+        Ok(guarded) => guarded,
+        Err(error) => {
+            return Err(Box::new(ContainerDetachError {
+                error,
+                step: DeleteStep::Validate,
+                report: NetworkDeleteReport::default(),
+                retry: Some(Box::new(container)),
+                published: extra_published,
+                claim: None,
+            }));
+        }
+    };
     let AttachedContainer {
         endpoint,
         host_veth,
@@ -274,7 +287,7 @@ pub(crate) fn detach_container_with<O: DeleteOps>(
 
     // 3. veth。pin の識別子は接続時に固定したものを使う（現在のパスから採り直すと、pin が作り直された
     //    ときに新世代の識別子を請求書へ取り込み、新世代の pin を回収で外せてしまう。NET-1）。
-    let veth_gone = if ops.deadline_exceeded() {
+    let link_gone = if ops.deadline_exceeded() {
         // 全体の期限切れ。要求を出さず、veth は残るものとして報告する（pin も外さない）。
         report.leftover.push((
             DeleteResource::Veth(host_veth.clone()),
@@ -294,12 +307,13 @@ pub(crate) fn detach_container_with<O: DeleteOps>(
             network.bridge_index,
             &mut report,
             &mut failures,
-        )
+        ) && (!guarded
+            || delete_source_guard(ops, &endpoint, &host_token, &mut report, &mut failures))
     };
 
-    // 4. pin。veth が残るあいだは外さない（所有の証明を残し、回収で収束させる）。ハンドルは手放し、
+    // 4. pin。veth か守りの表が残るあいだは外さない（所有の証明を残し、回収で収束させる）。ハンドルは手放し、
     //    請求書の識別子と所有記録の照合で回収できる（`netns::unpin_path` の doc）。
-    let unpinned = if veth_gone {
+    let unpinned = if link_gone {
         match ops.unpin_netns(netns) {
             Ok(()) => {
                 report.removed.push(DeleteResource::Netns(netns_path));
@@ -320,10 +334,10 @@ pub(crate) fn detach_container_with<O: DeleteOps>(
         false
     };
 
-    // 5. アドレス。公開の残りがなく、veth・pin が消えたときだけ解放する。解放できなかった（保持した）
+    // 5. アドレス。公開の残りがなく、veth・守りの表・pin が消えたときだけ解放する。解放できなかった（保持した）
     //    ときは請求書に quarantine を立てる。立てないと、回収（veth・pin だけ）が記録を外して成功し、
     //    IPAM のアドレスだけが残って同じ endpoint の再 attach が `AlreadyExists` になる（NET-1・#3062）。
-    if veth_gone && unpinned && !quarantine {
+    if link_gone && unpinned && !quarantine {
         match ipam.release(&endpoint) {
             Ok(addr) => report
                 .removed
@@ -381,7 +395,7 @@ pub(crate) fn detach_container_with<O: DeleteOps>(
                 &endpoint,
                 &host_token,
                 pin_identity,
-                !veth_gone,
+                !link_gone,
                 !unpinned,
                 quarantine,
                 rules,

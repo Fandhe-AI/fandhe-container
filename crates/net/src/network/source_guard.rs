@@ -11,7 +11,8 @@
 //! - chain の種別は読み戻さない。netdev family には `filter` しか無い
 //!
 //! # 未実装範囲（REPAIR-3）
-//! 呼ぶ所はまだ無い。切り離し・回収は #6187、接続は #6188 でつなぐ。
+//! 入れる所はまだ無い（接続は #6188 でつなぐ）。消すのは生きているコンテナの切り離し・ネットワークの削除・接続の
+//! 巻き戻しで、記録からの回収と再起動の後の切り離しは #6187 でつなぐ。
 
 use std::net::Ipv4Addr;
 #[cfg(target_os = "linux")]
@@ -34,7 +35,9 @@ use crate::netlink_route::IfName;
 use crate::nftables_batch::NF_NETDEV_INGRESS;
 use crate::nftables_batch::{ChainCreate, ChainPolicy, NftBatch, NftFamily, NftName, TableCreate};
 #[cfg(target_os = "linux")]
-use crate::nftables_batch::{ChainGet, NetlinkNetfilterSocket, TableDelete, TableGet};
+use crate::nftables_batch::{
+    ChainGet, NetlinkNetfilterSocket, NftBatchOutcome, TableDelete, TableGet, TableInfo,
+};
 #[cfg(target_os = "linux")]
 use crate::nftables_rules::RuleDump;
 use crate::nftables_rules::{
@@ -64,7 +67,7 @@ pub enum SourceGuardState {
 pub enum SourceGuardRemoval {
     /// この呼び出しで表を消した。
     Removed,
-    /// 表は初めから無かった（回収済み）。
+    /// 表は無かったか、確かめた後に消えた（回収済み）。
     AlreadyAbsent,
 }
 
@@ -282,18 +285,35 @@ pub fn remove_source_guard(
     record_net_op(nft.recorder(), NetOpKind::SourceGuardRemove, || {
         let deadline = crate::sys::Deadline::after(timeout);
         let table = table_name(VethNames::derive(endpoint)?.host())?;
-        let get = TableGet::new(FAMILY, table.clone());
-        let handle = match judge_table_info(nft.table_info(&get, deadline.remaining()), token) {
+        let info = source_guard_info(nft, endpoint, deadline.remaining());
+        let handle = match judge_table_info(info, token) {
             TableProof::Owned(handle) => handle,
             TableProof::Absent => return Ok(SourceGuardRemoval::AlreadyAbsent),
             TableProof::Unproven(e) => return Err(e),
         };
-        nft.send_batch(deadline.remaining(), |batch| {
+        let sent = nft.send_batch(deadline.remaining(), |batch| {
             batch.push_with(|seq| TableDelete::by_handle(FAMILY, table, handle).build(seq))?;
             Ok(())
-        })?;
-        Ok(SourceGuardRemoval::Removed)
+        });
+        match sent.map_err(|e| (e.outcome(), NetError::from(e))) {
+            Ok(_) => Ok(SourceGuardRemoval::Removed),
+            Err((NftBatchOutcome::Aborted, e)) if e.code() == NetErrorCode::NotFound => {
+                Ok(SourceGuardRemoval::AlreadyAbsent)
+            }
+            Err((_, e)) => Err(e),
+        }
     })
+}
+
+/// `endpoint` の守りの表の照会（読み取り専用）。無ければ `NotFound`。中の chain は見ない。
+#[cfg(target_os = "linux")]
+pub(super) fn source_guard_info(
+    nft: &NetlinkNetfilterSocket,
+    endpoint: &EndpointId,
+    timeout: Duration,
+) -> Result<TableInfo, NetError> {
+    let table = table_name(VethNames::derive(endpoint)?.host())?;
+    nft.table_info(&TableGet::new(FAMILY, table), timeout)
 }
 
 #[cfg(test)]

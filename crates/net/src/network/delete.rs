@@ -27,7 +27,7 @@
 //! # 順序
 //!
 //! 入力検証 → 渡されていない endpoint の preflight（veth と pin の確認。ここまで何も変更しない）→
-//! コンテナごとの veth の所有確認と削除・netns の unpin → bridge の所有確認 → 専用 nft テーブルの所有確認と削除
+//! コンテナごとの veth の所有確認と削除・送信元の守りの表の削除・netns の unpin → bridge の所有確認 → 専用 nft テーブルの所有確認と削除
 //! （配下の chain と DNAT ルールも消える）→ bridge の削除 → 予約の解放。
 //! 各段を可能な限り試し（best-effort）、取り残しを [`NetworkDeleteReport::leftover`] にまとめて `Err` で
 //! 返す。最初のエラーは後続の失敗で上書きしない（ERR-1）。各段は「すでに無い」（`NotFound`）を完了扱いにする。
@@ -106,6 +106,12 @@
 //! 変更せずに拒否する。コンテナ側の資源が残るあいだは bridge を削除しない。bridge が消えると veth の所有の
 //! 証明（bridge への所属）を失い、再実行で残りを片付けられなくなるため（テーブルは先に削除してよい）。
 //!
+//! # 送信元の守りの表
+//!
+//! 口ごとの守り（`source_guard`。D18）は、何かを変える前に、無いか自分のものかを確かめる。他人のもの・照会の失敗なら
+//! 何も変えずに断る（権限不足だけは `prove_source_guard`）。消すのは veth が消えた後だけで（守りの無い口を作らない）、
+//! 消せなければ pin を外さない。ネットワークの削除は、渡されていない endpoint の表が残るときも何も変えずに断る。
+//!
 //! # 残余リスクと未実装（REPAIR-3）
 //!
 //! - テーブルの所有トークンは `NFTA_TABLE_USERDATA` を保持するカーネルを前提とする。保持しない
@@ -153,6 +159,9 @@ pub use detach::detach_container;
 use super::attach_claim::{PinIdentity, UNPROVEN_PIN_DIR};
 #[cfg(target_os = "linux")]
 use super::link_ref;
+use super::source_guard::SourceGuardRemoval;
+#[cfg(target_os = "linux")]
+use super::source_guard::{remove_source_guard, source_guard_info};
 use super::{
     AttachedContainer, CreatedNetwork, EndpointId, FailedAttachClaim, FailedCreateClaim,
     NetnsDirRecord, NetworkName, NetworkResourceNames, NftApplyFailure, PortPublish, PortRegistry,
@@ -171,6 +180,8 @@ pub enum DeleteStep {
     Preflight,
     /// veth の削除。
     DeleteVeth,
+    /// 送信元の守りの表の削除。
+    DeleteSourceGuard,
     /// netns の pin 解除。
     UnpinNetns,
     /// 専用 nft テーブルの削除。
@@ -193,6 +204,8 @@ pub enum DeleteResource {
     NftTable(NftName),
     /// veth ペア（host 側の名前）。
     Veth(IfName),
+    /// コンテナの口の送信元の守りの表（`source_guard`）。初めから無いときは載せない。
+    SourceGuard(EndpointId),
     /// pin 済みの netns（pin 先パス）。
     Netns(PathBuf),
     /// IPAM のアドレス。
@@ -273,6 +286,14 @@ pub(crate) trait DeleteOps {
     fn owned_bridge_index(&self, name: &IfName, token: &str) -> Result<IfIndex, NetError>;
     /// ifindex 指定で link を削除する（veth は peer も消える）。
     fn delete_link(&self, link: IfIndex) -> Result<(), NetError>;
+    /// `endpoint` の送信元の守りの表を引く（読み取り専用の照会）。無ければ `NotFound`。
+    fn source_guard_info(&self, endpoint: &EndpointId) -> Result<TableInfo, NetError>;
+    /// `endpoint` の守りの表を、`token` と一致するときだけ消す（`source_guard::remove_source_guard`）。
+    fn remove_source_guard(
+        &self,
+        endpoint: &EndpointId,
+        token: &str,
+    ) -> Result<SourceGuardRemoval, NetError>;
     /// pin を外す。失敗時はハンドルを返す。
     fn unpin_netns(&self, ns: Self::Netns) -> Result<(), UnpinFailure<Self::Netns>>;
     /// ハンドルを持たない pin をパスで外す（attach の取り残しの回収。#2681）。同じプロセスの所有記録に
@@ -528,6 +549,47 @@ pub(super) fn judge_table_info(info: Result<TableInfo, NetError>, token: &str) -
     }
 }
 
+/// `endpoint` の守りの表を消す手順が要るか。何かを変える前に呼ぶ。
+///
+/// - 戻り値: `true` は `token` と一致する自分の表（中の chain が無いものを含む）、`false` は表が無い
+/// - 権限が無くて読めないときも `true`。veth の削除が同じ権限で失敗し、veth が無ければ表の削除が失敗して残る
+/// - エラー: 他人の表・ほかの照会の失敗。呼び出し元は何も変えずに断る
+fn prove_source_guard<O: DeleteOps>(
+    ops: &O,
+    endpoint: &EndpointId,
+    token: &str,
+) -> Result<bool, NetError> {
+    match judge_table_info(ops.source_guard_info(endpoint), token) {
+        TableProof::Owned(_) => Ok(true),
+        TableProof::Absent => Ok(false),
+        TableProof::Unproven(e) if e.code() == NetErrorCode::PermissionDenied => Ok(true),
+        TableProof::Unproven(e) => Err(e),
+    }
+}
+
+/// [`prove_source_guard`] で見つけた自分の表を消す。消えている（または今回消せた）なら `true`。
+/// 守りの無い口を作らないよう、host 側の veth が消えた後にだけ呼ぶ（SEC-1）。
+fn delete_source_guard<O: DeleteOps>(
+    ops: &O,
+    endpoint: &EndpointId,
+    token: &str,
+    report: &mut NetworkDeleteReport,
+    failures: &mut Failures,
+) -> bool {
+    let res = DeleteResource::SourceGuard(endpoint.clone());
+    match ops.remove_source_guard(endpoint, token) {
+        Ok(_) => {
+            report.removed.push(res);
+            true
+        }
+        Err(e) => {
+            report.leftover.push((res, state_of(e.code())));
+            failures.note(e, DeleteStep::DeleteSourceGuard);
+            false
+        }
+    }
+}
+
 /// 公開の個別解除（`network::unpublish`）の事前確認。テーブルの `NFTA_TABLE_USERDATA` が `token` と一致する
 /// ときだけ、生きたテーブルのハンドルを返す。無い・不一致・照会失敗・ハンドル欠落（0 を含む）はすべて `Err`
 /// （何も変えずに断る）。ルールのハンドルはテーブルごとに採番されるため、同名で作り直された別のテーブルで
@@ -673,7 +735,24 @@ pub(crate) fn delete_network_with<O: DeleteOps>(
                 };
                 let pin = DeleteResource::Netns(dir.path().join(endpoint.as_str()));
                 match ops.pin_exists(dir, &endpoint) {
-                    Ok(false) => releasable.push(endpoint),
+                    // 守りの表だけが残っていても、解放すると同じ endpoint の次の接続を妨げる。回収は請求書で行う。
+                    // 表を読む権限が無ければ下の専用テーブルも消せず、何も解放されない。
+                    Ok(false) => match ops.source_guard_info(&endpoint) {
+                        Err(e)
+                            if matches!(
+                                e.code(),
+                                NetErrorCode::NotFound | NetErrorCode::PermissionDenied
+                            ) =>
+                        {
+                            releasable.push(endpoint);
+                        }
+                        found => {
+                            let e = found.err().unwrap_or_else(|| {
+                                precondition("source guard of an unpassed endpoint remains")
+                            });
+                            return Err(fail(e, DeleteStep::Preflight, report, containers));
+                        }
+                    },
                     Ok(true) => pin_kept.push((
                         pin,
                         ResourceState::Present,
@@ -707,6 +786,16 @@ pub(crate) fn delete_network_with<O: DeleteOps>(
         return Err(fail(e, DeleteStep::Preflight, report, containers));
     }
 
+    // 守りの表がある endpoint。自分のものと決められない表が 1 つでもあれば、何も触らず拒否する。
+    let mut guarded: HashSet<EndpointId> = HashSet::new();
+    for c in &containers {
+        match prove_source_guard(ops, &c.endpoint, &c.host_token) {
+            Ok(true) => drop(guarded.insert(c.endpoint.clone())),
+            Ok(false) => {}
+            Err(e) => return Err(fail(e, DeleteStep::Preflight, report, containers)),
+        }
+    }
+
     let mut failures = Failures::default();
     // コンテナ側の資源（veth・netns pin）がすべて解放済みか。残るあいだは bridge を消さず、
     // 再実行で所有の証明を再利用できるようにする。
@@ -717,7 +806,7 @@ pub(crate) fn delete_network_with<O: DeleteOps>(
     }
     let mut retry: Vec<AttachedContainer<O::Netns>> = Vec::new();
 
-    // 2. コンテナ側の解放。veth を ifindex 指定で消してから pin を外す。
+    // 2. コンテナ側の解放。veth を ifindex 指定で消し、守りの表を消してから pin を外す。
     for c in containers {
         let AttachedContainer {
             endpoint,
@@ -732,7 +821,7 @@ pub(crate) fn delete_network_with<O: DeleteOps>(
             published_ports,
             pin_identity,
         } = c;
-        let veth_gone = delete_veth(
+        let link_gone = delete_veth(
             ops,
             &host_veth,
             host_index,
@@ -740,10 +829,11 @@ pub(crate) fn delete_network_with<O: DeleteOps>(
             network.bridge_index,
             &mut report,
             &mut failures,
-        );
-        // veth が残っているなら unpin しない。ハンドルを消費すると再試行で veth を消す経路を失い、
+        ) && (!guarded.contains(&endpoint)
+            || delete_source_guard(ops, &endpoint, &host_token, &mut report, &mut failures));
+        // veth か守りの表が残っているなら unpin しない。ハンドルを消費すると再試行で veth を消す経路を失い、
         // 残った veth が IPAM 上の生存 endpoint として次回の preflight に拒否され続ける。
-        let unpinned = if !veth_gone {
+        let unpinned = if !link_gone {
             report.leftover.push((
                 DeleteResource::Netns(netns_path.clone()),
                 ResourceState::Present,
@@ -792,7 +882,7 @@ pub(crate) fn delete_network_with<O: DeleteOps>(
                 }
             }
         };
-        if veth_gone && unpinned {
+        if link_gone && unpinned {
             releasable.push(endpoint);
         }
     }
@@ -1484,6 +1574,18 @@ impl DeleteOps for LinuxDeleteOps<'_> {
             .map(|_| ())
     }
 
+    fn source_guard_info(&self, endpoint: &EndpointId) -> Result<TableInfo, NetError> {
+        source_guard_info(self.nft, endpoint, self.request_timeout())
+    }
+
+    fn remove_source_guard(
+        &self,
+        endpoint: &EndpointId,
+        token: &str,
+    ) -> Result<SourceGuardRemoval, NetError> {
+        remove_source_guard(self.nft, endpoint, token, self.request_timeout())
+    }
+
     fn unpin_netns(&self, ns: ContainerNetns) -> Result<(), UnpinFailure<ContainerNetns>> {
         netns::unpin(ns)
     }
@@ -1711,6 +1813,40 @@ mod tests {
         NetError::new(code, "injected")
     }
 
+    /// fake の守りの表。
+    #[derive(Clone)]
+    struct FakeGuard {
+        /// 表のユーザーデータ。
+        owner: String,
+        /// 中の chain の数。chain だけ消えた表は 0。
+        chains: u32,
+        lookup_err: Option<NetErrorCode>,
+        delete_err: Option<NetErrorCode>,
+    }
+
+    impl FakeGuard {
+        fn new(owner: &str, chains: u32) -> Self {
+            Self {
+                owner: owner.to_owned(),
+                chains,
+                lookup_err: None,
+                delete_err: None,
+            }
+        }
+    }
+
+    /// nfgenmsg と属性から表の照会の応答を組み、実際の復号を通す。
+    fn table_reply(family: u8, attrs: &[(u16, &[u8])]) -> Result<TableInfo, NetError> {
+        let mut p = vec![family, 0, 0, 0];
+        for (ty, data) in attrs {
+            p.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
+            p.extend_from_slice(&ty.to_ne_bytes());
+            p.extend_from_slice(data);
+            p.resize(p.len().next_multiple_of(4), 0);
+        }
+        TableInfo::decode(&p)
+    }
+
     /// 呼び出しを記録し、失敗を注入する fake。veth の ifindex は 21 固定。
     #[derive(Default)]
     struct Fake {
@@ -1721,6 +1857,8 @@ mod tests {
         veth_index: Option<u32>,
         veth_delete_err: Option<NetErrorCode>,
         unpin_fails: bool,
+        /// 送信元の守りの表。`None` は表が無く、操作も `calls` に記録しない。
+        guard: Option<FakeGuard>,
         /// `unpin_path` の失敗。
         unpin_path_err: Option<NetErrorCode>,
         /// 現在の pin の識別子。`Some` で請求書のものと違えば別世代の pin とみなして拒否する。
@@ -1869,6 +2007,33 @@ mod tests {
                 None => Ok(()),
             }
         }
+        fn source_guard_info(&self, endpoint: &EndpointId) -> Result<TableInfo, NetError> {
+            let Some(guard) = &self.guard else {
+                return Err(err(NetErrorCode::NotFound));
+            };
+            self.rec(format!("guard_info {}", endpoint.as_str()));
+            if let Some(c) = guard.lookup_err {
+                return Err(err(c));
+            }
+            // NFTA_TABLE_USE(3)・NFTA_TABLE_HANDLE(4)・NFTA_TABLE_USERDATA(6)。
+            table_reply(
+                5,
+                &[
+                    (3, &guard.chains.to_be_bytes()),
+                    (4, &55u64.to_be_bytes()),
+                    (6, guard.owner.as_bytes()),
+                ],
+            )
+        }
+        fn remove_source_guard(
+            &self,
+            endpoint: &EndpointId,
+            token: &str,
+        ) -> Result<SourceGuardRemoval, NetError> {
+            self.rec(format!("remove_guard {} {token}", endpoint.as_str()));
+            let deleted = self.guard.as_ref().and_then(|g| g.delete_err);
+            deleted.map_or(Ok(SourceGuardRemoval::Removed), |c| Err(err(c)))
+        }
         fn rebooted_since(&self, _: &BootId) -> bool {
             self.rebooted
         }
@@ -1936,24 +2101,11 @@ mod tests {
             if self.table_absent {
                 return Err(err(NetErrorCode::NotFound));
             }
-            // nfgenmsg + NFTA_TABLE_HANDLE(4) + NFTA_TABLE_USERDATA(6) の応答を組み、実際の復号を通す。
-            let mut p = vec![2u8, 0, 0, 0];
-            let mut put = |ty: u16, data: &[u8]| {
-                p.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
-                p.extend_from_slice(&ty.to_ne_bytes());
-                p.extend_from_slice(data);
-                while p.len() % 4 != 0 {
-                    p.push(0);
-                }
-            };
-            if !self.table_no_handle {
-                put(4, &self.table_handle_now.unwrap_or(99).to_be_bytes());
-            }
-            put(
-                6,
-                self.table_userdata.as_deref().unwrap_or(TOKEN.as_bytes()),
-            );
-            TableInfo::decode(&p)
+            // NFTA_TABLE_HANDLE(4)・NFTA_TABLE_USERDATA(6)。
+            let handle = self.table_handle_now.unwrap_or(99).to_be_bytes();
+            let owner = self.table_userdata.as_deref().unwrap_or(TOKEN.as_bytes());
+            let attrs = [(4, &handle[..]), (6, owner)];
+            table_reply(2, &attrs[usize::from(self.table_no_handle)..])
         }
         fn delete_table(&self, table: &NftName, handle: u64) -> Result<(), NftApplyFailure> {
             self.rec(format!("delete_table {} handle={handle}", table.as_str()));
@@ -4123,4 +4275,5 @@ mod tests {
     mod member_detach_tests;
     mod renamed_bridge_tests;
     mod renamed_veth_tests;
+    mod source_guard_tests;
 }

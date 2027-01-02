@@ -2459,8 +2459,8 @@ jobs:
           scripts/check-success-lines.sh --name net_foreign_source \
             --src crates/net/tests/foreign_source_userns.rs --log "${log}" \
             --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 3 --summary
-      # コンテナの口ごとの送信元の固定の実機前提テスト 3 件
-      # （`crates/net/tests/source_guard_userns.rs`。NET-5・NET-11・SEC-1・#6186）。
+      # コンテナの口ごとの送信元の固定の実機前提テスト 5 件
+      # （`crates/net/tests/source_guard_userns.rs`。NET-5・NET-11・SEC-1・#6186・#6187）。
       # 試験が自分を `unshare -rnm` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。
       # sudo・新しい check-run・permissions は増やさない。
       - name: net の送信元の固定の試験の実行（実機前提テスト・--ignored。NET-5・NET-11・SEC-1・#6186）
@@ -2481,7 +2481,7 @@ jobs:
           scripts/run-with-deadline.sh --name net_source_guard --deadline 90 --log "${log}" -- "${bins}" --ignored
           scripts/check-success-lines.sh --name net_source_guard \
             --src crates/net/tests/source_guard_userns.rs --log "${log}" \
-            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 3 --summary
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 5 --summary
 
       # bridge の所有トークンの実機前提テスト（`crates/net/tests/bridge_owner_token_privileged.rs`。NET-1・NET-4・#1925・#6082）。
       # 試験は euid 0 と `unshare --net` を要するので `unshare -r` で包み、上で緩和した sysctl を使い回す。

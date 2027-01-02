@@ -19,9 +19,7 @@
 //! [`NftDataValue::from_attr`] は kernel 応答など外部由来の属性も untrusted として扱い、
 //! 非ネスト・子の過不足・`NFTA_DATA_VERDICT`・ネストした子・長さ違反を `DataLoss` で拒否する。
 //!
-//! # 未実装範囲（REPAIR-3。実装済みを装わない）
-//!
-//! - verdict データ（`NFTA_DATA_VERDICT`）。型として表現できず、受け取ると `DataLoss` にする
+//! 判定（`NFTA_DATA_VERDICT`）は定数データではないため、本型では表現せず [`super::NftVerdict`] が扱う。
 
 use super::{NftExprAttr, NftExprValue, data_loss, invalid};
 use crate::error::NetError;
@@ -29,6 +27,9 @@ use crate::error::NetError;
 /// データ値の属性（`NFTA_DATA_VALUE`）。
 /// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 7.0.14 の uapi〔linux-libc-dev 7.0.0-38.38〕で値を確認。libc 0.2.189 に無い）
 pub const NFTA_DATA_VALUE: u16 = 1;
+/// 判定の属性（ネスト。`NFTA_DATA_VERDICT`）。
+/// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 6.12.118 の uapi〔linux-libc-dev 6.12.118-1〕で値を確認。libc 0.2.189 に無い）
+pub const NFTA_DATA_VERDICT: u16 = 2;
 /// データ値の最大長（`NFT_REG_SIZE`）。
 pub const NFT_REG_SIZE: usize = 16;
 

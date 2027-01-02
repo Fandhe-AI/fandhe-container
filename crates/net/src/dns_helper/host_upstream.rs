@@ -87,7 +87,15 @@ fn read_conf(path: &Path) -> Option<Vec<u8>> {
 ///
 /// - 戻り値: 読めなければ `None`。読めて使えるものが無ければ空（前の内容を捨てるべきことを、読めないときと区別する）
 pub fn read_host_upstreams(gateway: Ipv4Addr) -> Option<Vec<HostUpstream>> {
-    read_conf(Path::new(RESOLV_CONF)).map(|conf| parse(&conf, gateway))
+    read_host_upstreams_from(Path::new(RESOLV_CONF), gateway)
+}
+
+/// `path` を読む版（戻り値は [`read_host_upstreams`] と同じ）。製品は場所を固定した [`read_host_upstreams`] だけを使う。
+///
+/// `--dns` の値はパスでなく IP で来て [`super::upstream::UpstreamServer`] が検証するので、この入口があっても
+/// `--dns` の拒否は緩まない（SEC-1）。`path` に外から来た値を渡さない。
+pub fn read_host_upstreams_from(path: &Path, gateway: Ipv4Addr) -> Option<Vec<HostUpstream>> {
+    read_conf(path).map(|conf| parse(&conf, gateway))
 }
 
 #[cfg(test)]
@@ -163,35 +171,5 @@ mod tests {
             parsed(conf),
             ["192.0.2.1:53", "192.0.2.2:53", "192.0.2.3:53"]
         );
-    }
-
-    /// NET-5・REPAIR-5: 通常ファイルで 64 KiB 以下のものだけを読み、symlink はたどる。FIFO では止まらない。
-    #[test]
-    fn net5_6190_reads_only_bounded_regular_files() {
-        let dir = std::env::temp_dir().join(format!("fc-host-resolv-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let conf = dir.join("resolv.conf");
-        assert_eq!(read_conf(&conf), None, "missing");
-        assert_eq!(read_conf(&dir), None, "directory");
-        std::fs::write(&conf, vec![b'#'; 65_536]).unwrap();
-        assert_eq!(read_conf(&conf).map(|b| b.len()), Some(65_536));
-        std::fs::write(&conf, vec![b'#'; 65_537]).unwrap();
-        assert_eq!(read_conf(&conf), None, "too large");
-        #[cfg(unix)]
-        {
-            std::fs::write(&conf, "nameserver ::1\n").unwrap();
-            let link = dir.join("link");
-            std::os::unix::fs::symlink(&conf, &link).unwrap();
-            assert_eq!(read_conf(&link).unwrap(), b"nameserver ::1\n");
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let fifo = dir.join("fifo");
-            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
-            assert!(made.unwrap().success());
-            assert_eq!(read_conf(&fifo), None, "fifo");
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

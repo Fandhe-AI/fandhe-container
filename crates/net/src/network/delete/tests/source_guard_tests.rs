@@ -1,7 +1,8 @@
-//! 生きているコンテナの切り離しとネットワークの削除が、送信元の守りの表を消す順と断る条件の単体試験
-//! （NET-1・NET-5・SEC-1・#6187）。表が無いときの並びは、既存の切り離し・削除の試験が見る。
+//! 切り離し・ネットワークの削除・請求書からの回収が、送信元の守りの表を消す順と断る条件の単体試験
+//! （NET-1・NET-5・SEC-1・#6187）。表が無いときの並びは、既存の切り離し・削除・回収の試験が見る。
 
 use super::*;
+use crate::network::attach_claim::TEST_PIN;
 
 /// 中の chain が残る表（2）と、chain だけ消えた表（0）。
 const CHAINS: [u32; 2] = [2, 0];
@@ -318,4 +319,96 @@ fn sec1_6187_delete_network_retries_the_remaining_guard() {
     assert!(fake.calls().contains(&remove_call()));
     assert!(report.leftover.is_empty(), "{report:?}");
     assert_eq!(ipam.allocated_count(), 0);
+}
+
+/// c1 の veth と pin を挙げた、公開 1 件の請求書。
+fn recorded() -> FailedAttachClaim {
+    rules_claim(true, true).with_pin_for_test(Some(TEST_PIN))
+}
+
+/// 請求書からの回収も、変える前に表を確かめ、veth の後・pin の前に消す。
+#[test]
+fn net5_6187_reclaim_removes_the_guard_after_the_veth() {
+    let without = Fake::default();
+    reclaim_failed_attach_with(&without, &recorded(), &netns_dir()).unwrap();
+    for chains in CHAINS {
+        let fake = guarded(own(chains));
+        let report = reclaim_failed_attach_with(&fake, &recorded(), &netns_dir()).unwrap();
+        // 表の照会と削除のほかは、表が無いときと同じ並び。
+        let mut expected = without.calls();
+        let veth = expected.iter().position(|c| c == "delete_link 21").unwrap();
+        expected.insert(veth + 1, remove_call());
+        expected.insert(0, "guard_info c1".to_owned());
+        assert_eq!(fake.calls(), expected);
+        let tail = &report.removed[report.removed.len() - 3..];
+        let netns = DeleteResource::Netns(pin("c1"));
+        assert_eq!(
+            tail,
+            [DeleteResource::Veth(host_of("c1")), guard_res(), netns]
+        );
+        assert!(report.leftover.is_empty(), "{report:?}");
+    }
+}
+
+/// 自分のものと決められない表なら、請求書からの回収は DNAT も veth も変えずに断る。
+#[test]
+fn sec1_6187_reclaim_refuses_an_unproven_guard_untouched() {
+    for (guard, code) in unproven() {
+        let fake = guarded(guard);
+        let e = reclaim_failed_attach_with(&fake, &recorded(), &netns_dir()).unwrap_err();
+        assert_eq!((e.code(), e.step), (code, DeleteStep::Validate));
+        assert_eq!(fake.calls(), ["guard_info c1"]);
+        assert_eq!(e.report, NetworkDeleteReport::default());
+    }
+}
+
+/// veth を消せなければ表に触らず、表を消せなければ pin を外さない。原因が消えれば、やり直しで収束する。
+#[test]
+fn sec1_6187_reclaim_stops_at_the_remaining_resource_and_converges() {
+    let fake = Fake {
+        veth_delete_err: Some(NetErrorCode::Internal),
+        ..guarded(own(2))
+    };
+    let e = reclaim_failed_attach_with(&fake, &recorded(), &netns_dir()).unwrap_err();
+    assert_eq!(e.step, DeleteStep::DeleteVeth);
+    assert_eq!(fake.calls().last().unwrap(), "delete_link 21");
+
+    let fake = guarded(FakeGuard {
+        delete_err: Some(NetErrorCode::Timeout),
+        ..own(2)
+    });
+    let e = reclaim_failed_attach_with(&fake, &recorded(), &netns_dir()).unwrap_err();
+    assert_eq!(e.step, DeleteStep::DeleteSourceGuard);
+    assert_eq!(fake.calls().last(), Some(&remove_call()));
+    let netns = DeleteResource::Netns(pin("c1"));
+    assert_eq!(
+        e.report.leftover,
+        [
+            (guard_res(), ResourceState::Unknown),
+            (netns, ResourceState::Unknown)
+        ]
+    );
+
+    let fake = Fake {
+        absent_veths: vec![host_of("c1").as_str().to_owned()],
+        ..guarded(own(0))
+    };
+    let report = reclaim_failed_attach_with(&fake, &recorded(), &netns_dir()).unwrap();
+    assert!(fake.calls().contains(&remove_call()));
+    assert!(report.leftover.is_empty(), "{report:?}");
+}
+
+/// veth を挙げない請求書では、表を見ない。期限が切れていれば、照会も出さない（REPAIR-5）。
+#[test]
+fn repair5_6187_reclaim_asks_for_the_guard_only_when_needed() {
+    let fake = guarded(FakeGuard::new("other", 2));
+    let _ = reclaim_failed_attach_with(&fake, &attach_claim(false, true, false), &netns_dir());
+    assert!(!fake.calls().contains(&"guard_info c1".to_owned()));
+
+    let fake = Fake {
+        expire_after_calls: Some(0),
+        ..guarded(own(2))
+    };
+    let _ = reclaim_failed_attach_with(&fake, &recorded(), &netns_dir());
+    assert!(!fake.calls().contains(&"guard_info c1".to_owned()));
 }

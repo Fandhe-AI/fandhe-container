@@ -1,8 +1,8 @@
-//! 接続の途中で落ちて残った DNAT・host veth・netns の pin の回収（NET-1・SEC-1・REPAIR-4）。
+//! 接続の途中で落ちて残った DNAT・host veth・送信元の守りの表・netns の pin の回収（NET-1・SEC-1・REPAIR-4）。
 //!
 //! 役割: `network::recorded` が、確定記録の無い接続の残りを片付けるときに呼ぶ。入力は次のどちらか。
 //! - 意図記録（[`reclaim_pending_attach`]）と、接続の失敗で残った請求書（[`reclaim_claimed_attach`]）
-//! - 消すのは DNAT・host veth・pin。veth と pin は、その接続の所有トークン（接続ごとに違う）と一致するものに限る。DNAT は、
+//! - 消すのは DNAT・host veth・守りの表・pin。DNAT のほかは、その接続の所有トークン（接続ごとに違う）と一致するものに限る。DNAT は、
 //!   作成時と同じ専用テーブルにあり、その接続だけが使うアドレスへ転送するものに限る（#5838）
 //! - 先に全部を証明し、1 つでも証明できなければ何も変えずに `FailedPrecondition` で断る（手動回収は
 //!   `docs/setup/network-reclaim-recovery.md`）
@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::netns::{self, ContainerNetns};
-use crate::network::delete::{DeleteOps as _, fail, require_table_owned, state_of};
+use crate::network::delete::{
+    DeleteOps as _, fail, judge_source_guard, require_table_owned, state_of,
+};
+use crate::network::source_guard::SourceGuardRemoval;
 use crate::network::{
     DeleteResource, DeleteStep, FailedAttachClaim, MAX_PORT_PUBLISHES, NetworkDeleteError,
     NetworkDeleteReport, ResourceState, host_owner_token, host_token_is_for,
@@ -67,6 +70,12 @@ pub(super) trait PendingAttachOps: ReconcileOps {
     ) -> Result<(), NetError>;
     /// ifindex 指定で link を消す（veth は peer も消える）。
     fn delete_link(&self, link: IfIndex) -> Result<(), NetError>;
+    /// `endpoint` の守りの表を、`token` と一致するときだけ消す。既に無ければ `Ok`。
+    fn remove_source_guard(
+        &self,
+        endpoint: &EndpointId,
+        token: &str,
+    ) -> Result<SourceGuardRemoval, NetError>;
     /// 全体の期限を過ぎたか（REPAIR-5）。
     fn deadline_exceeded(&self) -> bool;
 }
@@ -143,6 +152,14 @@ impl PendingAttachOps for LinuxReconcileOps<'_> {
         self.inner.delete_link(link)
     }
 
+    fn remove_source_guard(
+        &self,
+        endpoint: &EndpointId,
+        token: &str,
+    ) -> Result<SourceGuardRemoval, NetError> {
+        self.inner.remove_source_guard(endpoint, token)
+    }
+
     fn deadline_exceeded(&self) -> bool {
         self.inner.deadline_exceeded()
     }
@@ -166,6 +183,8 @@ struct Proven<'a, D> {
     rules: Option<ProvenRules>,
     /// host veth の接続時の名前（報告用）と、残っていればその ifindex。
     veth: Option<(IfName, Option<IfIndex>)>,
+    /// この接続の守りの表があるか。veth を挙げた記録でだけ見る。
+    guard: bool,
     /// 固定した pin の置き場と、そのパス（報告用）。
     dir: Option<(D, PathBuf)>,
 }
@@ -312,7 +331,7 @@ fn prove_claim<'a, O: PendingAttachOps>(
     )
 }
 
-/// pin（`dir` があるとき）と host veth（`veth` のとき）が、`token` の接続のものか、または無いことを確かめる。何も変えない。
+/// pin（`dir` があるとき）と、host veth・守りの表（`veth` のとき）が、`token` の接続のものか、または無いことを確かめる。何も変えない。
 fn prove_resources<'a, O: PendingAttachOps>(
     ops: &O,
     realized: &RealizedRecord,
@@ -326,19 +345,20 @@ fn prove_resources<'a, O: PendingAttachOps>(
         ops.prove_pin(dir, endpoint, token)
             .map_err(|e| unproven("netns pin ownership not proven", Some(&e)))?;
     }
-    let veth = if veth {
-        Some((
-            names.host().clone(),
-            prove_veth(ops, realized, names.host(), token)?,
-        ))
+    let (veth, guard) = if veth {
+        let link = prove_veth(ops, realized, names.host(), token)?;
+        let guard = judge_source_guard(ops.source_guard_info(endpoint), token)
+            .map_err(|e| unproven("source guard ownership not proven", Some(&e)))?;
+        (Some((names.host().clone(), link)), guard)
     } else {
-        None
+        (None, false)
     };
     Ok(Proven {
         endpoint,
         token,
         rules: None,
         veth,
+        guard,
         dir,
     })
 }
@@ -389,10 +409,10 @@ fn remove_rules<O: PendingAttachOps>(ops: &O, proven: &ProvenRules) -> Result<()
     Ok(())
 }
 
-/// 証明を終えた資源を DNAT → host veth → pin の順に消す。既に無い veth と pin は消したものとして報告する。
+/// 証明を終えた資源を DNAT → host veth → 守りの表 → pin の順に消す。既に無い veth と pin は消したものとして報告する。
 ///
 /// 所有を次も証明できる順にする。DNAT の証明に要る記録は、呼び出し元が最後に消す。
-/// - エラー: 失敗した手順と取り残し。`expired` が真なら pin を外す前に `Timeout` で止める
+/// - エラー: 失敗した手順と取り残し。`expired` が真なら表を消す前か pin を外す前に `Timeout` で止める
 fn remove_proven<O: PendingAttachOps, N>(
     ops: &O,
     proven: Proven<'_, O::PinDir>,
@@ -403,12 +423,15 @@ fn remove_proven<O: PendingAttachOps, N>(
         let path = path.join(proven.endpoint.as_str());
         (dir, DeleteResource::Netns(path))
     });
+    let guard = proven
+        .guard
+        .then(|| DeleteResource::SourceGuard(proven.endpoint.clone()));
     if let Some(rules) = proven.rules {
         let resource = DeleteResource::DnatRules(proven.endpoint.clone());
         if let Err(e) = remove_rules(ops, &rules) {
             report.leftover.push((resource, state_of(e.code())));
             let veth = proven.veth.map(|(host, _)| DeleteResource::Veth(host));
-            let later = veth.into_iter().chain(pin.map(|(_, pin)| pin));
+            let later = veth.into_iter().chain(guard).chain(pin.map(|(_, pin)| pin));
             let later = later.map(|resource| (resource, ResourceState::Unknown));
             report.leftover.extend(later);
             return Err(fail(e, DeleteStep::UnpublishPorts, report, Vec::new()));
@@ -420,13 +443,27 @@ fn remove_proven<O: PendingAttachOps, N>(
         match index.map_or(Ok(()), |index| ops.delete_link(index)) {
             Err(e) if e.code() != NetErrorCode::NotFound => {
                 report.leftover.push((link, state_of(e.code())));
-                if let Some((_, pin)) = pin {
-                    report.leftover.push((pin, ResourceState::Unknown));
-                }
+                let later = guard.into_iter().chain(pin.map(|(_, pin)| pin));
+                let later = later.map(|resource| (resource, ResourceState::Unknown));
+                report.leftover.extend(later);
                 return Err(fail(e, DeleteStep::DeleteVeth, report, Vec::new()));
             }
             _ => report.removed.push(link),
         }
+    }
+    if let Some(guard) = guard {
+        let removed = if expired() {
+            Err(timed_out())
+        } else {
+            ops.remove_source_guard(proven.endpoint, proven.token)
+        };
+        if let Err(e) = removed {
+            report.leftover.push((guard, state_of(e.code())));
+            let later = pin.map(|(_, pin)| (pin, ResourceState::Unknown));
+            report.leftover.extend(later);
+            return Err(fail(e, DeleteStep::DeleteSourceGuard, report, Vec::new()));
+        }
+        report.removed.push(guard);
     }
     let Some((dir, pin)) = pin else {
         return Ok(report);
@@ -452,7 +489,7 @@ fn timed_out() -> NetError {
     NetError::new(NetErrorCode::Timeout, "reclaim deadline exceeded")
 }
 
-/// 意図記録の接続の DNAT・host veth・pin を、所有を証明してから消す（OS 非依存の手順）。前提はモジュール doc。
+/// 意図記録の接続の DNAT・host veth・守りの表・pin を、所有を証明してから消す（OS 非依存の手順）。前提はモジュール doc。
 ///
 /// - 戻り値: 消したもの、または既に無かったものの報告。記録とアドレスの解放は呼び出し元が行う
 /// - エラー: 証明できない、または DNAT を消し始める前に期限を過ぎたら、何も変えず `DeleteStep::Validate`。証明の後の失敗は、その手順と取り残し
@@ -476,7 +513,7 @@ fn rejected<N>(e: NetError) -> NetworkDeleteError<N> {
     fail(e, DeleteStep::Validate, report, Vec::new())
 }
 
-/// 接続の失敗で残った請求書 `claim` の DNAT・host veth・pin を、全部の所有を証明してから消す（OS 非依存の手順）。
+/// 接続の失敗で残った請求書 `claim` の DNAT・host veth・守りの表・pin を、全部の所有を証明してから消す（OS 非依存の手順）。
 ///
 /// - 前提: モジュール doc。`attach` は同じ endpoint の意図記録で、隔離つきの請求書にだけ使う。`netns_dir` は接続時と同じ固定設定
 /// - 戻り値: 消したもの、または既に無かったものの報告。請求書は呼び出し元が消す

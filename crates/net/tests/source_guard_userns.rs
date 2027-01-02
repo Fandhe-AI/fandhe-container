@@ -1,8 +1,8 @@
 //! コンテナの口ごとの送信元の固定（`network::source_guard`）の実カーネルの結合試験（NET-5・SEC-1・#6186）。
 //!
 //! 公開の入口だけを使い、隔離した netns で、通る枠・落ちる枠、読み戻しの照合・所有の確認と、切り離し・ネットワークの
-//! 削除・接続の巻き戻しが表を残さないことを確かめる。照合の途中にほかの nftables の更新を割り込ませても、答えが
-//! 変わらないことも確かめる。
+//! 削除・接続の巻き戻し・記録からの回収が表を残さないことを確かめる。照合の途中にほかの nftables の更新を
+//! 割り込ませても、答えが変わらないことも確かめる。
 //! 生の枠は `source_guard_userns/frames.py`（python3 の標準ライブラリだけ）で送る。Rust で書くと、試験に新しい
 //! `unsafe` が要るため。非特権 user namespace と `ip`・`bridge`・`nft`・`python3` が要るため `#[ignore]` で分ける。
 //! 実行方法は `docs/verification/real-machine-tests.md`。Linux のみ。
@@ -11,6 +11,8 @@
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,15 +22,22 @@ use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::instrument::{NetOpKind, NetOpOutcome, NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::{IfName, IpPrefix, NetlinkRouteSocket};
 use fandhe_container_net::netns::ContainerNetns;
+use fandhe_container_net::network::recorded::{
+    RecordedError, attach_container_recorded, create_network_recorded, detach_member_recorded,
+    reclaim_attach_recorded,
+};
 use fandhe_container_net::network::source_guard::{
     SourceGuard, SourceGuardRemoval, SourceGuardState, remove_source_guard,
 };
 use fandhe_container_net::network::{
     AttachFault, AttachFaultPoint, AttachResource, AttachedContainer, ContainerAttachSpec,
-    CreatedNetwork, DeleteResource, DeleteStep, EndpointId, NetworkCreateSpec, NetworkDeleteReport,
-    NetworkName, PortProtocol, PortPublish, PortRegistry, ResourceState, StaticIpam, VethNames,
-    attach_container, attach_container_with_fault_for_test, create_network, delete_network,
-    detach_container,
+    CreatedNetwork, DeleteResource, DeleteStep, EndpointId, FailedAttachClaim, NetworkCreateSpec,
+    NetworkDeleteError, NetworkDeleteReport, NetworkName, PortProtocol, PortPublish, PortRegistry,
+    ResourceState, StaticIpam, VethNames, attach_container, attach_container_with_fault_for_test,
+    create_network, delete_network, detach_container,
+};
+use fandhe_container_net::network_store::{
+    MemberId, MemberIntent, NetworkDefinition, NetworkLockGuard, NetworkStore,
 };
 use fandhe_container_net::nftables_batch::{
     ChainCreate, ChainPolicy, NetlinkNetfilterSocket, NftBatch, NftFamily, NftName, TableCreate,
@@ -482,9 +491,16 @@ impl Lab {
     fn new() -> Self {
         let route = NetlinkRouteSocket::open().unwrap();
         let nft = NetlinkNetfilterSocket::open().unwrap();
+        let net = create_network(&route, &nft, &Self::network(), TIMEOUT).unwrap();
+        Self::of(route, nft, net)
+    }
+
+    fn network() -> NetworkCreateSpec {
         let gateway = IpPrefix::new(Ipv4Addr::new(10, 237, 0, 1).into(), 24).unwrap();
-        let spec = NetworkCreateSpec::new(NetworkName::new("guarded").unwrap(), gateway).unwrap();
-        let net = create_network(&route, &nft, &spec, TIMEOUT).unwrap();
+        NetworkCreateSpec::new(NetworkName::new("guarded").unwrap(), gateway).unwrap()
+    }
+
+    fn of(route: NetlinkRouteSocket, nft: NetlinkNetfilterSocket, net: CreatedNetwork) -> Self {
         let id = EndpointId::new("a").unwrap();
         let host = VethNames::derive(&id).unwrap().host().as_str().to_owned();
         Self {
@@ -513,6 +529,13 @@ impl Lab {
     /// `a` の口の表の名前で、chain の無い表を入れる。
     fn bare_table(&self, owner: &str) {
         bare_table(&self.nft, &self.table, owner);
+    }
+
+    /// 表から chain だけを消す。
+    fn drop_chain(&self) {
+        let chain = format!("netdev {} ingress", self.table);
+        let change = format!("flush chain {chain}; delete chain {chain}");
+        run("nft", &[&change]);
     }
 
     fn drop_table(&self) {
@@ -626,11 +649,7 @@ fn sec1_6187_detach_and_delete_leave_no_guard() {
                     guard_of(&c).1.install(&lab.nft, TIMEOUT).unwrap();
                 }
                 match state {
-                    "no chain" => {
-                        let chain = format!("netdev {} ingress", lab.table);
-                        let change = format!("flush chain {chain}; delete chain {chain}");
-                        run("nft", &[&change]);
-                    }
+                    "no chain" => lab.drop_chain(),
                     "no veth" => drop(run("ip", &["link", "del", &lab.host])),
                     _ => {}
                 }
@@ -734,6 +753,195 @@ fn net5_6187_rollback_leaves_no_guard() {
                 Way::Detach.run(&mut lab, &route, c).unwrap();
                 lab.assert_clean();
             }
+        }
+    });
+}
+
+/// 記録だけを頼りに接続を片付ける入口。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Record {
+    /// メンバー記録からの切り離し。
+    Member,
+    /// 確定記録を書く前に落ちて残った意図記録からの切り離し。
+    Intent,
+    /// 接続の失敗で残った請求書の回収。
+    Claim,
+}
+
+type Recovered = Result<
+    NetworkDeleteReport,
+    RecordedError<Box<NetworkDeleteError<ContainerNetns>>, NetworkDeleteReport>,
+>;
+
+/// 記録を `/mnt/store`、pin を `/mnt/ns` に置くネットワーク。
+struct Recorded {
+    store: NetworkStore,
+    lab: Lab,
+    id: MemberId,
+}
+
+impl Recorded {
+    fn new() -> Self {
+        for dir in ["/mnt/store", "/mnt/ns"] {
+            run("mkdir", &["-m", "700", dir]);
+        }
+        let store = NetworkStore::open(Path::new("/mnt/store")).unwrap();
+        let subnet = IpPrefix::new(Ipv4Addr::new(10, 237, 0, 0).into(), 24).unwrap();
+        let def = NetworkDefinition::bridge("guarded", subnet).unwrap();
+        store.create(&def).unwrap();
+        let route = NetlinkRouteSocket::open().unwrap();
+        let nft = NetlinkNetfilterSocket::open().unwrap();
+        let net = locked(&store, |guard| {
+            create_network_recorded(&route, &nft, guard, &def, &Lab::network(), TIMEOUT).unwrap()
+        });
+        let id = MemberId::new("a").unwrap();
+        let lab = Lab::of(route, nft, net);
+        Self { store, lab, id }
+    }
+
+    /// `a` をつなぎ、`record` の入口が読む記録だけが残った状態にする。請求書は DNAT を持たないので公開しない。
+    fn attach(&mut self, record: Record) -> Container {
+        let Self { store, lab, id } = self;
+        let ns = Path::new("/mnt/ns");
+        let mut spec = ContainerAttachSpec::new(lab.id.clone(), &lab.net, ns.into()).unwrap();
+        if record != Record::Claim {
+            let publish = PortPublish::new(PortProtocol::Tcp, HOST, 8080, 80).unwrap();
+            spec = spec.with_port_publishes(vec![publish]).unwrap();
+        }
+        locked(store, |guard| {
+            let (route, nft, ports) = (&lab.route, &lab.nft, &mut lab.ports);
+            let c = attach_container_recorded(route, nft, guard, id, &spec, &[], ports, TIMEOUT);
+            let c = c.unwrap();
+            let dir = fs::metadata(ns).unwrap();
+            let dir = (dir.dev(), dir.ino());
+            match record {
+                Record::Member => {}
+                Record::Intent => {
+                    let intent =
+                        MemberIntent::new(id.clone(), lab.id.clone(), c.address, &c.host_token)
+                            .and_then(|intent| intent.with_netns_dir(ns))
+                            .and_then(|intent| intent.with_netns_dir_id(dir))
+                            .unwrap();
+                    assert!(guard.remove_member(id).unwrap());
+                    guard.write_member_intent(&intent).unwrap();
+                }
+                Record::Claim => {
+                    let (token, generation) = c.host_token.split_once("/ep/a/g/").unwrap();
+                    let claim = FailedAttachClaim::from_record(&format!(
+                        "fandhe-net-attach-claim v3\nnetwork=guarded\nendpoint=a\ntoken={token}\n\
+                         generation={generation}\nveth=1\nnetns=1\npin={}\nquarantine=0\n\
+                         pin-dir={}:{}\n",
+                        c.netns_pin_record_value(),
+                        dir.0,
+                        dir.1
+                    ));
+                    assert!(guard.remove_member(id).unwrap());
+                    guard.save_reclaim_attach(&claim.unwrap()).unwrap();
+                }
+            }
+            c
+        })
+    }
+
+    fn recover(&mut self, record: Record, route: &NetlinkRouteSocket) -> Recovered {
+        let Self { store, lab, id } = self;
+        let (nft, ports, ns) = (&lab.nft, &mut lab.ports, Path::new("/mnt/ns"));
+        locked(store, |guard| match record {
+            Record::Member | Record::Intent => {
+                detach_member_recorded(route, nft, guard, id, ns, ports, TIMEOUT)
+            }
+            Record::Claim => reclaim_attach_recorded(route, nft, guard, &lab.id, ns, TIMEOUT),
+        })
+    }
+
+    /// 残っている記録の数（メンバー・意図記録・請求書）。
+    fn records(&self) -> [usize; 3] {
+        locked(&self.store, |guard| {
+            [
+                guard.members().unwrap().len(),
+                guard.member_intents().unwrap().len(),
+                guard.reclaim_records().unwrap().attach.len(),
+            ]
+        })
+    }
+
+    /// 手順 `step` で断られ、記録が残っている。
+    fn refused(&mut self, record: Record, route: &NetlinkRouteSocket, step: DeleteStep) {
+        let records = self.records();
+        assert_eq!(records.iter().sum::<usize>(), 1, "{record:?}: {records:?}");
+        match self.recover(record, route) {
+            Err(RecordedError::Op(e)) => assert_eq!(
+                (e.step, e.code()),
+                (step, NetErrorCode::FailedPrecondition),
+                "{record:?}: {e:?}"
+            ),
+            other => panic!("{record:?}: {other:?}"),
+        }
+        assert_eq!(self.records(), records, "{record:?}");
+    }
+
+    fn recovered(&mut self, record: Record, guarded: bool) {
+        let route = NetlinkRouteSocket::open().unwrap();
+        let report = self.recover(record, &route).unwrap();
+        let guard = DeleteResource::SourceGuard(self.lab.id.clone());
+        assert_eq!(report.removed.contains(&guard), guarded, "{record:?}");
+        assert!(report.leftover.is_empty(), "{record:?}: {report:?}");
+        assert_eq!(self.records(), [0, 0, 0], "{record:?}");
+        self.lab.assert_clean();
+    }
+}
+
+fn locked<T>(store: &NetworkStore, job: impl FnOnce(&NetworkLockGuard<'_>) -> T) -> T {
+    let global = store.lock_global_exclusive().unwrap();
+    let name = NetworkName::new("guarded").unwrap();
+    job(&global.lock_network(&name).unwrap())
+}
+
+/// NET-1・NET-5・SEC-1・REPAIR-4・#6187: 記録からの回収は、他人の表があれば DNAT も veth も記録も変えずに断り、自分の
+/// 表は chain が無くても veth が先に消えていても消す。途中で止まっても記録が残り、2 回目で全部消える。
+#[test]
+#[ignore = "needs an unprivileged user namespace, ip, nft and nsenter; NET-5・SEC-1・#6187. See AGENTS.md real-machine tests"]
+fn sec1_6187_recovery_from_records_leaves_no_guard() {
+    in_own_namespaces("sec1_6187_recovery_from_records_leaves_no_guard", || {
+        prepare();
+        let mut all = Recorded::new();
+        let route = NetlinkRouteSocket::open().unwrap();
+        for record in [Record::Member, Record::Intent, Record::Claim] {
+            for state in ["whole", "no chain", "no veth", "no table"] {
+                let c = all.attach(record);
+                all.lab.bare_table("other");
+                let before = all.lab.snapshot();
+                all.refused(record, &route, DeleteStep::Validate);
+                assert_eq!(all.lab.snapshot(), before, "{record:?}");
+                all.lab.drop_table();
+
+                if state != "no table" {
+                    guard_of(&c).1.install(&all.lab.nft, TIMEOUT).unwrap();
+                }
+                match state {
+                    "no chain" => all.lab.drop_chain(),
+                    "no veth" => drop(run("ip", &["link", "del", &all.lab.host])),
+                    _ => {}
+                }
+                all.recovered(record, state != "no table");
+            }
+
+            // veth を消した直後に表を消せなくなると、記録と pin が残る。
+            let c = all.attach(record);
+            guard_of(&c).1.install(&all.lab.nft, TIMEOUT).unwrap();
+            let table = all.lab.table.clone();
+            let (after, swapped) = After::route(NetOpKind::LinkDelete, move || {
+                run("nft", &["delete", "table", "netdev", &table]);
+                bare_table(&NetlinkNetfilterSocket::open().unwrap(), &table, "other");
+            });
+            all.refused(record, &swapped, DeleteStep::DeleteSourceGuard);
+            assert!(after.ran());
+            assert!(!all.lab.snapshot()[1].contains(&all.lab.host));
+            let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+            assert!(mounts.contains(" /mnt/ns/a "), "{mounts}");
+            all.lab.drop_table();
+            all.lab.bare_table(&c.host_token);
+            all.recovered(record, true);
         }
     });
 }

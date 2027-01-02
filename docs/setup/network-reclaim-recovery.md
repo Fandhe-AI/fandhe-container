@@ -133,7 +133,7 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・ハンドルを確か�
 
 1. pin のある置き場を確かめる。`stat -c '%d:%i' <pin の置き場>` が `pin-dir` と一致すれば、pin を作ったディレクトリである。一致しないときは、設定が別のディレクトリを指しているか、ホストの再起動で `st_dev` が変わったか、置き場が作り直されている。接続したときの置き場が分かり、そこに pin が無いことを確かめられるまでは、請求書を消さない
 2. pin が残っていれば、上の「照合できない pin の手動回収」の 1〜3 に従って外す
-3. `veth=1` なら host 側 veth を確かめる。別名が請求書の `token` に `/ep/<endpoint>/g/<generation>` を続けたものと一致する veth だけを `ip link delete <host側veth名>` で消す。一致しない veth は別の接続のものなので消さない
+3. `veth=1` なら host 側 veth を確かめる。別名が請求書の `token` に `/ep/<endpoint>/g/<generation>` を続けたものと一致する veth だけを `ip link delete <host側veth名>` で消す。一致しない veth は別の接続のものなので消さない。veth が無いことを確かめてから、送信元の守りの表も下の「未完了の操作の記録」の手順 B の 2 の条件で消す
 4. `quarantine=1` なら、上の「ハンドルを持たない DNAT ルール」の確認も行う
 5. 全資源が無いことを確かめてから請求書を手で消し、plugin を再起動する
 
@@ -156,7 +156,7 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・別名を確かめて�
 | 確定記録（`members/<id>`）と同一の `members-intent` | 意図記録だけ消す |
 | 実体の無い `members-intent`（attach の請求書・host veth・pin が無く、DNAT が公開の記録で説明でき、そのアドレス宛ての DNAT が残っていない） | 消す（アドレスは次の操作で再び払い出せる） |
 
-照合が残した `members-intent` のうち、自分の host veth・pin だけが残ったものは、同じコンテナの detach（`detach_member_recorded`。plugin の `Detach`）が回収する（#5833）。supervisor の接続は、`ALREADY_EXISTS` のときに detach してから 1 回やり直すので、手動の操作は要らない。
+照合が残した `members-intent` のうち、自分の host veth・送信元の守りの表・pin だけが残ったものは、同じコンテナの detach（`detach_member_recorded`。plugin の `Detach`）が回収する（#5833）。supervisor の接続は、`ALREADY_EXISTS` のときに detach してから 1 回やり直すので、手動の操作は要らない。
 
 照合で処理されないもの（意図記録を残す。見分け方は `ReconcileReport` の `Unresolved` / `IntentKeep` と、上のエラー）:
 
@@ -182,6 +182,7 @@ detach も回収できないもの（`FAILED_PRECONDITION`。何も消さず、�
 | `unfinished attach left resources: address is used by another member ...` | DNAT かアドレスの隔離が残り、ほかのコンテナの `members/*` か `members-intent/*` が同じアドレスを持つ。DNAT はそのコンテナのものかもしれないので消さない |
 | `unfinished attach left resources: netns pin ownership not proven ...` | pin の所有記録に接続のトークンが無い（旧いバイナリの pin）・一致しない（ほかのネットワークの接続の pin を含む）、所有記録を書き終える前に落ちた（`ns=-`）、マウント中の pin の所有記録 `.owned/<endpoint>` が無い・壊れている、置き場が差し替わった |
 | `unfinished attach left resources: host veth ...` | veth の別名が接続のトークンと一致しない（別名を付ける前に落ちたものを含む）、別の bridge につながっている、同じ別名の link が複数ある、照会に失敗した |
+| `unfinished attach left resources: source guard ownership not proven ...` | 送信元の守りの表 `fandhe_ep_<11 桁>` のトークンが接続のものと一致しない、または照会に失敗した。消し方は手順 B の 2 |
 | `unfinished attach left resources: record ...` | 意図記録に置き場の識別子が無い、別のネットワークのトークンを持つ |
 | `unfinished attach record cannot be read ...` | 意図記録（同じネットワークのほかのメンバーのものを含む）が壊れているか、記録や置き場 `members-intent` を開けない。`(DATA_LOSS)` なら手順 B の「記録が壊れている場合」で片付ける。ほかは手順 B の「記録や置き場を開けない場合」で直す。壊れた記録がある間、同じネットワークの attach と delete も `DATA_LOSS` で失敗する |
 | `unfinished attach used another netns directory ...` | 接続したときと `netns_dir` の設定が違う。同じ設定で detach し直す。意図記録に `netns-dir` が無い旧形式も同じ文言で、これは手順 B |
@@ -211,6 +212,7 @@ bridge の名前は変えられていることがあるので、`<bridge名>` �
 1. `members/<id>` があれば中止し、通常の detach を使う（接続が稼働中のことがあり、意図記録と同じトークンを持つので下の照合を通る）。無ければ `members-intent/<id>` の `endpoint`・`address`・`token`・`netns-dir` を読む
 2. 対象 endpoint の host 側 veth（`ip -o link show` で探す。bridge につながる前に落ちていれば master は無い）と netns の pin（`<netns置き場>/<endpoint>`。置き場は意図記録の `netns-dir`）を、次の条件で消す。どの場合も、先に `lsns -t net` でその netns の利用者がいないことを確かめ、いれば消さない。pin は `umount` してから、空になったファイルと `.owned/<endpoint>` を消す。pin の置き場は全ネットワークで共通なので、pin があるだけでは消さない
    - veth: 別名の全体が、意図記録の `token` と一致する
+   - 送信元の守りの表（netdev family の `fandhe_ep_<11 桁>`。11 桁は host veth の `fcvh` の後と同じ）: 持ち主のトークンは `nft` の表示に出ないので、守る口が残っていないことで決める。`ip -o link show` に `fcvh<11 桁>` も、別名に `/ep/<endpoint>/g/` を含む link も無いときだけ、`nft delete table netdev fandhe_ep_<11 桁>` で消す。中の chain が無くても同じ。口が残っていれば、生きているコンテナの守りかもしれないので消さない
    - pin: `<netns置き場>/.owned/<endpoint>` の `token=` が、意図記録の `token` と一致する
    - 別名や `token=` があって一致しないもの: ほかの接続の持ち物なので消さない（veth の名前は endpoint だけから決まり、状態ルートが違っても同じ名前になる）。資源には触れず、手順 3 と 4 で意図記録だけを片付ける
    - 別名や `token=` が無いもの: 持ち主が分からない。このホストのすべての状態ルートで、`@networks/*/` の `members/*`・`members-intent/*`・`pending-reclaim/attach/*` と `.cri/net/pending-reclaim/attach/` に同じ endpoint の記録がほかに無く、`lsns -t net` と `findmnt` でその netns の利用者がいないと確かめたときだけ消す。確かめられなければ消さず、意図記録も残す。別名を付ける前に落ちた veth は master も無い（名前は `fcvh` + 11 桁の 16 進）
@@ -250,7 +252,7 @@ supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detac
 | `unfinished attach left resources: record has no netns directory identity ...` | 置き場の識別子が無い古い請求書（v1）で、netns を挙げている。上の「v3・v4 の請求書」の手動回収の 2〜5。置き場は接続時の設定から確かめる |
 | `unfinished attach left resources: address or port rules are held ...` | 隔離つき（`quarantine=1`）で、アドレスを示す意図記録 `members-intent/<id>` が無い。アドレスや DNAT が残りうる。上の「ハンドルを持たない DNAT ルール」と、`rule=` 行があれば「v2 の請求書」 |
 | `unfinished attach left resources: records are from different attaches ...` | 請求書と意図記録が別の接続のもの。どちらのアドレスと資源か決められない。上の「ハンドルを持たない DNAT ルール」 |
-| `unfinished attach left resources: netns pin ownership not proven ...`・`host veth ...`・`record is from another network ...`・`port rules ...`・`nft table ...`・`address is used ...` | 上の「未完了の操作の記録」の表と同じ。隔離つきの請求書では、置き場が動いた・差し替わったときも `netns pin ownership not proven ...` になる。元へ戻して頼み直す |
+| `unfinished attach left resources: netns pin ownership not proven ...`・`host veth ...`・`source guard ownership not proven ...`・`record is from another network ...`・`port rules ...`・`nft table ...`・`address is used ...` | 上の「未完了の操作の記録」の表と同じ。隔離つきの請求書では、置き場が動いた・差し替わったときも `netns pin ownership not proven ...` になる。元へ戻して頼み直す |
 | `unfinished attach left resources: netns pin ownership not proven ...` で、pin はマウントされているのに `.owned/<endpoint>` が無い・壊れている | 所有記録が外から消されたか壊された。netns の番号は使い回されるので、pin を作ったプロセス自身が頼んでも断り、頼み直しても解けない。上の「未完了の操作の記録」の手順 B の 2 の「別名や `token=` が無いもの」の条件を全部確かめられたときだけ、pin を手で外して `Detach` を頼み直す |
 | `unfinished attach left resources: host veth cannot be read (FAILED_PRECONDITION)` | link の一覧を読む間に、ホストの link が増減した。`Detach` を頼み直す |
 | `unfinished attach left resources: host veth ownership token is on several links` | 接続のトークンと同じ別名の link が複数ある。`ip -d link show` で別名の一致する link を並べ、接続の veth（種別が `veth`）でないものの別名を外してから `Detach` を頼み直す。どれが接続のものか決められなければ、何も変えない |
@@ -329,7 +331,7 @@ net の API で行うときは、`detach_member_recorded_after_reboot`（記録�
 
 1. 全ネットワークの `members/*`・`members-intent/*`・`pending-reclaim/attach/*` と、旧置き場 `.cri/net/pending-reclaim/attach/` に、その endpoint を参照するものが無いことを確かめる（あれば上の入口や `reclaim_failed_attach` で回収する）
 2. `lsns -t net`・`findmnt` で、その netns の利用者（生きたコンテナ）がいないことを確かめる
-3. host veth の別名（`ip -o link show` の `alias`。`.../ep/<endpoint>/g/<世代>`）と master を確かめてから `ip link delete <host veth 名>` で消す
+3. host veth の別名（`ip -o link show` の `alias`。`.../ep/<endpoint>/g/<世代>`）と master を確かめてから `ip link delete <host veth 名>` で消す。続けて、送信元の守りの表 `fandhe_ep_<11 桁>` を消す（条件は上の「未完了の操作の記録」の手順 B の 2）
 4. `nft -a list table ip fandhe_net_<名前>` で、宛先がそのコンテナのアドレスの DNAT ルールだけをハンドル指定で消す（`nft delete rule ip <テーブル> <チェイン> handle <番号>`）
 5. `umount <netns_dir>/<endpoint>` してから、pin ファイルと `<netns_dir>/.owned/<endpoint>` を `rm` で消す
 6. プロセス内の予約表には予約が残る。plugin / supervisor を再起動して、記録から組み直す

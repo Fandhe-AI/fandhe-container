@@ -71,11 +71,12 @@
 //! # attach の取り残しの回収
 //!
 //! `ContainerAttachError::reclaim_claim` の請求書（[`FailedAttachClaim`]）で `reclaim_failed_attach`（Linux のみ）を
-//! 呼ぶと、host 側 veth・netns の pin・DNAT ルールを回収できる。
+//! 呼ぶと、host 側 veth・送信元の守りの表・netns の pin・DNAT ルールを回収できる。
 //!
 //! - veth: 別名が endpoint のトークン（`host_owner_token`）に一致し、master が所有を確かめた bridge
 //!   （`owned_bridge_index`）の ifindex に一致するときだけ、照会で得た ifindex で削除する。bridge が無い・不一致の
 //!   ときは `Unknown` のまま触れない。名前で見つからなければ別名で探す（下の「veth の所有」）
+//! - 守りの表: veth を載せた請求書だけ。初めに所有を確かめ、他人のものなら何も変えずに断る。消すのは veth の後
 //! - pin: 請求書の識別子を `netns::unpin_path_expecting` で所有記録と照合して外す。再起動後も、置き場の
 //!   `.owned/<endpoint>` の所有記録・請求書・カーネルの実状態の三者が一致すれば外せる。照合できない pin は
 //!   拒否されて取り残しになり、手動回収に回る。置き場 `netns_dir` は請求書ではなく呼び出し側の固定設定から受け、
@@ -109,7 +110,7 @@
 //! # 送信元の守りの表
 //!
 //! 口ごとの守り（`source_guard`。D18）は、何かを変える前に、無いか自分のものかを確かめる。他人のもの・照会の失敗なら
-//! 何も変えずに断る（権限不足だけは `prove_source_guard`）。消すのは veth が消えた後だけで（守りの無い口を作らない）、
+//! 何も変えずに断る（権限不足だけは `judge_source_guard`）。消すのは veth が消えた後だけで（守りの無い口を作らない）、
 //! 消せなければ pin を外さない。ネットワークの削除は、渡されていない endpoint の表が残るときも何も変えずに断る。
 //!
 //! # 残余リスクと未実装（REPAIR-3）
@@ -549,17 +550,25 @@ pub(super) fn judge_table_info(info: Result<TableInfo, NetError>, token: &str) -
     }
 }
 
-/// `endpoint` の守りの表を消す手順が要るか。何かを変える前に呼ぶ。
-///
-/// - 戻り値: `true` は `token` と一致する自分の表（中の chain が無いものを含む）、`false` は表が無い
-/// - 権限が無くて読めないときも `true`。veth の削除が同じ権限で失敗し、veth が無ければ表の削除が失敗して残る
-/// - エラー: 他人の表・ほかの照会の失敗。呼び出し元は何も変えずに断る
+/// `endpoint` の守りの表を消す手順が要るか。何かを変える前に呼ぶ。契約は [`judge_source_guard`]。
 fn prove_source_guard<O: DeleteOps>(
     ops: &O,
     endpoint: &EndpointId,
     token: &str,
 ) -> Result<bool, NetError> {
-    match judge_table_info(ops.source_guard_info(endpoint), token) {
+    judge_source_guard(ops.source_guard_info(endpoint), token)
+}
+
+/// 守りの表の照会の結果から、表を消す手順が要るかを決める。
+///
+/// - 戻り値: `true` は `token` と一致する自分の表（中の chain が無いものを含む）、`false` は表が無い
+/// - 権限が無くて読めないときも `true`。veth の削除が同じ権限で失敗し、veth が無ければ表の削除が失敗して残る
+/// - エラー: 他人の表・ほかの照会の失敗。呼び出し元は何も変えずに断る
+pub(super) fn judge_source_guard(
+    info: Result<TableInfo, NetError>,
+    token: &str,
+) -> Result<bool, NetError> {
+    match judge_table_info(info, token) {
         TableProof::Owned(_) => Ok(true),
         TableProof::Absent => Ok(false),
         TableProof::Unproven(e) if e.code() == NetErrorCode::PermissionDenied => Ok(true),
@@ -1107,13 +1116,22 @@ fn reclaim_attach_in<O: DeleteOps>(
         Err(e) => return Err(fail(e, DeleteStep::Validate, report, Vec::new())),
     };
 
+    let want = host_owner_token(token, claim.endpoint(), claim.generation());
+    // 守りの表。他人のもの・確かめられないものなら、何も変えずに断る（SEC-1）。期限が切れていれば、後の手順も
+    // 要求を出さないので照会しない。
+    let guarded = claim.includes_veth()
+        && !ops.deadline_exceeded()
+        && match prove_source_guard(ops, claim.endpoint(), &want) {
+            Ok(guarded) => guarded,
+            Err(e) => return Err(fail(e, DeleteStep::Validate, report, Vec::new())),
+        };
+
     // 2. DNAT ルール（請求書が載せたときだけ。v1 の請求書では何もしない）。detach の「公開 → veth → netns」と
     //    同じ順で、veth より前に置く。ルールの回収の失敗でも、独立した資源の veth・pin の回収は続ける。
     reclaim_port_rules(ops, claim, names.table(), token, &mut report, &mut failures);
 
     // 3. host 側 veth。別名が endpoint のトークンと一致し、master が所有を確かめた bridge と一致するときだけ、
     //    照会で得た ifindex で消す。名前では消さない。名前で見つからなければ別名で探す。
-    let want = host_owner_token(token, claim.endpoint(), claim.generation());
     if claim.includes_veth() {
         let res = DeleteResource::Veth(veth_names.host().clone());
         match find_host_veth(ops, ops.link_attachment(veth_names.host()), &want) {
@@ -1159,6 +1177,12 @@ fn reclaim_attach_in<O: DeleteOps>(
         }
     }
 
+    // 守りの表は、veth が消えたと言えるときだけ消す。
+    let veth_res = DeleteResource::Veth(veth_names.host().clone());
+    let link_gone = report.removed.contains(&veth_res)
+        && (!guarded
+            || delete_source_guard(ops, claim.endpoint(), &want, &mut report, &mut failures));
+
     // 4. netns の pin。プロセス内または永続の所有記録と請求書の識別子に照合できる pin だけを外せる。
     //    照合できない pin は拒否されて取り残しになり、手動回収に回る（fail-closed）。
     //    解除は、請求書に控えた pin の実体の識別子（dev・ino・作成の連番）を解除の直前に所有記録と照合する
@@ -1166,12 +1190,11 @@ fn reclaim_attach_in<O: DeleteOps>(
     //    外れない（veth の不在は pin の世代の証明にならない。fail-closed）。識別子を控えていない請求書は
     //    pin に触れない。加えて、同じ endpoint の veth がこの請求書の世代のものと確認できる（または存在しない）
     //    ときだけ pin へ進む。
-    //    veth を含む請求書は、veth を消せた（消失を確認した）ときだけ。netns のみの請求書は、同じ endpoint の host veth が
+    //    veth を含む請求書は、veth と守りの表を消せた（消失を確認した）ときだけ。netns のみの請求書は、同じ endpoint の host veth が
     //    世代を問わず居ないときだけ（居れば請求書を消費させず未回収として拒否する）。
     if claim.includes_netns() {
         let pin = netns_dir.join(claim.endpoint().as_str());
         let res = DeleteResource::Netns(pin.clone());
-        let veth_res = DeleteResource::Veth(veth_names.host().clone());
         // netns のみの請求書で、請求書が含まない host veth が同じ endpoint に（世代を問わず）居ないかを確かめる。
         // 居る間は成功を返さない。返すと請求書が消費され、veth が bridge 上に追跡外で残って再 attach が
         // AlreadyExists になる（NET-1・REPAIR-3）。veth は請求書の対象外のため、ここでは消さず、手動回収または
@@ -1216,7 +1239,7 @@ fn reclaim_attach_in<O: DeleteOps>(
             };
         }
         let proven: Result<(), NetError> = if claim.includes_veth() {
-            if report.removed.contains(&veth_res) {
+            if link_gone {
                 Ok(())
             } else {
                 Err(precondition(

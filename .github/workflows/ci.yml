@@ -2459,7 +2459,7 @@ jobs:
           scripts/check-success-lines.sh --name net_foreign_source \
             --src crates/net/tests/foreign_source_userns.rs --log "${log}" \
             --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 3 --summary
-      # コンテナの口ごとの送信元の固定の実機前提テスト 5 件
+      # コンテナの口ごとの送信元の固定の実機前提テスト 6 件
       # （`crates/net/tests/source_guard_userns.rs`。NET-5・NET-11・SEC-1・#6186・#6187）。
       # 試験が自分を `unshare -rnm` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。
       # sudo・新しい check-run・permissions は増やさない。
@@ -2481,7 +2481,32 @@ jobs:
           scripts/run-with-deadline.sh --name net_source_guard --deadline 90 --log "${log}" -- "${bins}" --ignored
           scripts/check-success-lines.sh --name net_source_guard \
             --src crates/net/tests/source_guard_userns.rs --log "${log}" \
-            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 5 --summary
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 6 --summary
+
+      # veth も挙げる請求書の回収の実機前提テスト 2 件
+      # （`crates/net/tests/network_reclaim_recorded.rs`。NET-1・SEC-1・REPAIR-4・#5834・#6063）。
+      # 試験が自分を `unshare -rn` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。
+      # sudo・新しい check-run・permissions は増やさない。
+      - name: net の veth を挙げる請求書の回収の実行（実機前提テスト・--ignored。NET-1・SEC-1・#5834・#6063）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/net-reclaim-recorded-build.json"
+          cargo test -p fandhe-container-net --test network_reclaim_recorded --no-run \
+            --message-format=json > "${json}"
+          sel='select(.profile.test == true and .target.name == "network_reclaim_recorded") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::fandhe-container-net network_reclaim_recorded test binary not uniquely identified" >&2
+            exit 1
+          fi
+          log="${RUNNER_TEMP}/net_reclaim_recorded.log"
+          scripts/run-with-deadline.sh --name net_reclaim_recorded --deadline 90 --log "${log}" -- \
+            "${bins}" --ignored
+          scripts/check-success-lines.sh --name net_reclaim_recorded \
+            --src crates/net/tests/network_reclaim_recorded.rs --log "${log}" \
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 2 --summary
 
       # bridge の所有トークンの実機前提テスト（`crates/net/tests/bridge_owner_token_privileged.rs`。NET-1・NET-4・#1925・#6082）。
       # 試験は euid 0 と `unshare --net` を要するので `unshare -r` で包み、上で緩和した sysctl を使い回す。
@@ -2580,6 +2605,30 @@ jobs:
             grep -qxF "test ${t} ... ok" "${log}"
             grep -qF 'test result: ok. 1 passed; 0 failed;' "${log}"
           done
+
+      # 確定記録のあるメンバーの切り離しが、先に消した記録の同期を待つこと（`crates/plugin-net/tests/recorded.rs` の `#[ignore]` 1 件。
+      # NET-1・REPAIR-4・#6068）。守りの表の照会に `CAP_NET_ADMIN` が要るので `unshare -rn` で包む。
+      # sudo・新しい check-run・permissions は増やさない。
+      - name: plugin-net の確定記録からの切り離しの実行（実機前提テスト・--ignored。NET-1・#6068）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/plugin-net-recorded-build.json"
+          cargo test -p fandhe-container-plugin-net --test recorded --no-run \
+            --message-format=json > "${json}"
+          sel='select(.profile.test == true and .target.name == "recorded") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::fandhe-container-plugin-net recorded test binary not uniquely identified" >&2
+            exit 1
+          fi
+          log="${RUNNER_TEMP}/plugin_net_recorded.log"
+          scripts/run-with-deadline.sh --name plugin_net_recorded --deadline 90 --log "${log}" -- \
+            unshare -rn -- "${bins}" --ignored
+          scripts/check-success-lines.sh --name plugin_net_recorded \
+            --src crates/plugin-net/tests/recorded.rs --log "${log}" \
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 1 --summary
 
       # RPC の要求からの公開つきの接続と、別の状態ルートとの同時の公開と、途中で失敗した接続の回収の実機前提テスト
       # （同じファイルの `#[ignore]` 試験。NET-1・NET-3・SEC-1・REPAIR-4・#5838・#3191）。最後の切り離し・接続の失敗・削除での

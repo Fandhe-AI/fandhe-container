@@ -1,7 +1,7 @@
 //! 記録つきの `NetworkPlugin` の実装を、実物の記録の置き場で動かす結合試験（NET-1・PLUG-1・ERR-1・#4723・#4724）。Linux だけで動く。
 //!
-//! 権限なしで動く経路だけを照合する。カーネル資源に触れる前に断る経路と、請求書の回収のうち実物の pin のファイルまで
-//! （veth は「既に無い」状態で表す）。実物の veth と mount 済みの pin は `bin_linux.rs` の実機前提の試験が見る。
+//! カーネル資源に触れる前に断る経路と、pin だけを挙げる請求書の回収（実物の pin のファイルまで）は、権限なしで照合する。
+//! 確定記録のあるメンバーの切り離しは守りの表の照会に `CAP_NET_ADMIN` が要るので、`unshare -rn` で包む 1 件（`#[ignore]`）に分ける。実物の veth と mount 済みの pin は `bin_linux.rs` の実機前提の試験が見る。
 //! pin を消せない失敗は置き場の権限で、再起動後の `PermissionDenied` は `CAP_NET_ADMIN` が無いことで起こすため、その 2 件は root では失敗する。
 #![cfg(target_os = "linux")]
 
@@ -609,7 +609,7 @@ impl FailedAttach {
         run(&global.lock_network(&name).expect("lock"))
     }
 
-    /// 請求書を保存する。`v3` でなければ、置き場の識別子を持たない v1。
+    /// pin だけを挙げる請求書を保存する。`v3` でなければ、置き場の識別子を持たない v1。
     fn save_claim(&self, token: &str, generation: &str, quarantine: u8, v3: bool) {
         let pin = std::fs::metadata(self.pins().join(FAILED)).expect("pin");
         let dir = std::fs::metadata(self.pins()).expect("netns dir");
@@ -619,7 +619,7 @@ impl FailedAttach {
         };
         let claim = FailedAttachClaim::from_record(&format!(
             "fandhe-net-attach-claim v{version}\nnetwork=web\nendpoint={FAILED}\ntoken={token}\n\
-             generation={generation}\nveth=1\nnetns=1\npin={}:{}:7\nquarantine={quarantine}\n{id}",
+             generation={generation}\nveth=0\nnetns=1\npin={}:{}:7\nquarantine={quarantine}\n{id}",
             pin.dev(),
             pin.ino()
         ))
@@ -1089,47 +1089,49 @@ fn net1_6068_absence_is_not_reported_until_the_removal_is_synced() {
 }
 
 /// NET-1・REPAIR-4・#6068: 切り離しが資源を片付けても、先に消えていた意図記録の削除を同期できなければ成功と答えない。
+/// 接続に失敗して請求書を残し、意図記録を消した同期に失敗した場合。
 #[test]
 fn net1_6068_detach_does_not_succeed_until_earlier_removals_are_synced() {
+    detach_waits_for_earlier_removals("claimed", |fx| {
+        fx.save_claim(TOKEN, GENERATION, 0, true);
+        fx.with_guard(|g| {
+            let intent = unfinished(&fx.pins());
+            g.write_member_intent(&intent).expect("write");
+            fail_syncs_of_for_test(INTENTS);
+            assert!(g.remove_member_intent(intent.id()).is_err());
+        });
+    });
+}
+
+/// 同上。確定記録を書いた後、意図記録を消した同期だけに失敗した接続で、pin は片付いている場合。
+#[test]
+#[ignore = "requires CAP_NET_ADMIN in a fresh network namespace (unshare -rn): NET-1, #6068"]
+fn net1_6068_member_detach_does_not_succeed_until_earlier_removals_are_synced() {
+    detach_waits_for_earlier_removals("committed", |fx| {
+        fx.with_guard(|g| {
+            g.write_member_intent(&unfinished(&fx.pins()))
+                .expect("write");
+            fail_syncs_of_for_test(INTENTS);
+            assert!(g.commit_member(&member(&fx.pins())).is_err());
+        });
+        std::fs::remove_file(fx.pins().join(FAILED)).expect("pin");
+        std::fs::remove_file(fx.pins().join(".owned").join(FAILED)).expect("owner record");
+    });
+}
+
+fn detach_waits_for_earlier_removals(tag: &str, prepare: fn(&FailedAttach)) {
     let _fault = SyncFault::on_this_thread();
-    type Step = fn(&FailedAttach);
-    let cases: [(&str, Step); 2] = [
-        // 確定記録を書いた後、意図記録を消した同期だけに失敗した接続。pin は片付いている。
-        ("committed", |fx| {
-            fx.with_guard(|g| {
-                g.write_member_intent(&unfinished(&fx.pins()))
-                    .expect("write");
-                fail_syncs_of_for_test(INTENTS);
-                assert!(g.commit_member(&member(&fx.pins())).is_err());
-            });
-            std::fs::remove_file(fx.pins().join(FAILED)).expect("pin");
-            std::fs::remove_file(fx.pins().join(".owned").join(FAILED)).expect("owner record");
-        }),
-        // 接続に失敗して請求書を残し、意図記録を消した同期に失敗した。
-        ("claimed", |fx| {
-            fx.save_claim(TOKEN, GENERATION, 0, true);
-            fx.with_guard(|g| {
-                let intent = unfinished(&fx.pins());
-                g.write_member_intent(&intent).expect("write");
-                fail_syncs_of_for_test(INTENTS);
-                assert!(g.remove_member_intent(intent.id()).is_err());
-            });
-        }),
-    ];
-    for (tag, prepare) in cases {
-        let fx = FailedAttach::new(&format!("earlier-{tag}"));
-        prepare(&fx);
-        for _ in 0..2 {
-            assert_eq!(detach(&fx.plugin, "web", FAILED), unsynced(), "{tag}");
-            assert_eq!(fx.left(), [false; 3], "{tag}");
-        }
-        fail_syncs_of_for_test(&[]);
-        assert_eq!(
-            detach(&fx.plugin, "web", FAILED),
-            failure(ErrorCode::NotFound, "member not found"),
-            "{tag}"
-        );
+    let fx = FailedAttach::new(&format!("earlier-{tag}"));
+    prepare(&fx);
+    for _ in 0..2 {
+        assert_eq!(detach(&fx.plugin, "web", FAILED), unsynced());
+        assert_eq!(fx.left(), [false; 3]);
     }
+    fail_syncs_of_for_test(&[]);
+    assert_eq!(
+        detach(&fx.plugin, "web", FAILED),
+        failure(ErrorCode::NotFound, "member not found")
+    );
 }
 
 /// NET-1・REPAIR-4・#6068: 確定記録を消した後の同期に失敗したら、同期が通るまで、記録が 1 つも無いネットワークを「無い」と答えない。

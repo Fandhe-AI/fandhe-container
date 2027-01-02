@@ -106,18 +106,8 @@ impl PendingAttachOps for LinuxReconcileOps<'_> {
     }
 
     fn dnat_rules(&self, table: &NftName) -> Result<Vec<DnatRule>, NetError> {
-        let rules = self.inner.nft.dump_rules(
-            &RuleDump::new(NftFamily::Ipv4, table.clone()),
-            self.inner.request_timeout(),
-        )?;
-        if rules.len() > MAX_DUMP_RULES {
-            return Err(NetError::new(
-                NetErrorCode::ResourceExhausted,
-                "too many rules in the network table",
-            ));
-        }
         let mut out = Vec::new();
-        for rule in &rules {
+        for rule in &self.table_rules(table)? {
             if let Some(target) = recognize_dnat_target(rule.exprs())? {
                 out.push(DnatRule {
                     target,

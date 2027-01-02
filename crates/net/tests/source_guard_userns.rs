@@ -49,8 +49,8 @@ use fandhe_container_net::nftables_rules::{RuleCreate, RuleDump};
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// 子役へ渡す、親の network namespace（子が隔離されたことの確認用）。
 const PARENT_NS: &str = "FANDHE_NET_SOURCE_GUARD_PARENT_NS";
-/// 照合 1 回の中で割り込む箇所の上限。今は 26 で尽きる。
-const MAX_POINTS: usize = 64;
+/// 呼び出し 1 回の中で割り込む箇所の上限。今は最大の回収が 61 で尽きる。
+const MAX_POINTS: usize = 128;
 const FRAMES: &str = include_str!("source_guard_userns/frames.py");
 
 fn run(program: &str, args: &[&str]) -> String {
@@ -415,29 +415,35 @@ fn sec1_6186_read_back_survives_unrelated_nftables_changes() {
         let guard = SourceGuard::new(&id, "token", [2, 0, 0, 0, 0, 1], addr).unwrap();
         let plain = NetlinkNetfilterSocket::open().unwrap();
         guard.install(&plain, TIMEOUT).unwrap();
-        for at in 0.. {
-            assert!(
-                at < MAX_POINTS,
-                "is_installed still had operations to interrupt after {MAX_POINTS} points"
-            );
-            let hook = Arc::new(Interrupt {
-                seen: AtomicUsize::new(0),
-                at,
-                other: NetlinkNetfilterSocket::open().unwrap(),
-            });
-            let nft = NetlinkNetfilterSocket::open_with_recorder(hook.clone()).unwrap();
+        let points = interrupt_everywhere(|nft, at| {
             let state = guard.is_installed(&nft, TIMEOUT);
             assert_eq!(
                 state,
                 Ok(SourceGuardState::Installed),
                 "interrupted at {at}"
             );
-            if hook.seen.load(Ordering::Relaxed) <= at {
-                println!("sec1_6186: interrupted at {at} points");
-                break;
-            }
-        }
+        });
+        println!("sec1_6186: interrupted at {points} points");
     });
+}
+
+/// 割り込む箇所を 1 つずつ後ろへずらしながら、尽きるまで `job` を呼ぶ。箇所の数を返す。
+fn interrupt_everywhere(mut job: impl FnMut(NetlinkNetfilterSocket, usize)) -> usize {
+    for at in 0..MAX_POINTS {
+        let hook = Arc::new(Interrupt {
+            seen: AtomicUsize::new(0),
+            at,
+            other: NetlinkNetfilterSocket::open().unwrap(),
+        });
+        job(
+            NetlinkNetfilterSocket::open_with_recorder(hook.clone()).unwrap(),
+            at,
+        );
+        if hook.seen.load(Ordering::Relaxed) <= at {
+            return at;
+        }
+    }
+    panic!("still had operations to interrupt after {MAX_POINTS} points");
 }
 
 /// 次に成功した `kind` の操作の直後に、`job` を 1 回だけ流す記録先。
@@ -959,6 +965,40 @@ fn sec1_6187_recovery_from_records_leaves_no_guard() {
             all.recovered(record, true);
         }
         after_reboot_refuses_any_guard(all);
+    });
+}
+
+/// NET-1・NET-11・SEC-1・REPAIR-4・#6187: 意図記録からの回収と掃除は、途中のどの操作の直後に無関係な nftables の
+/// 更新が入っても、1 回で片付く。
+#[test]
+#[ignore = "needs an unprivileged user namespace, ip, nft and nsenter; NET-1・NET-11・#6187. See AGENTS.md real-machine tests"]
+fn net11_6187_recovery_survives_unrelated_nftables_changes() {
+    let test = "net11_6187_recovery_survives_unrelated_nftables_changes";
+    in_own_namespaces(test, || {
+        prepare();
+        let mut all = Recorded::new();
+        let mut intent = None;
+        let recovery = interrupt_everywhere(|nft, _| {
+            let c = all.attach(Record::Intent);
+            guard_of(&c).1.install(&all.lab.nft, TIMEOUT).unwrap();
+            intent = locked(&all.store, |guard| guard.member_intents().unwrap().pop());
+            let plain = std::mem::replace(&mut all.lab.nft, nft);
+            all.recovered(Record::Intent, true);
+            all.lab.nft = plain;
+        });
+
+        // 実体の無い意図記録の掃除。DNAT の帳尻を読めなければ、記録が残る。
+        let intent = intent.unwrap();
+        let route = NetlinkRouteSocket::open().unwrap();
+        let sweep = interrupt_everywhere(|nft, at| {
+            let report = locked(&all.store, |guard| {
+                guard.write_member_intent(&intent).unwrap();
+                reconcile_network_recorded(&route, &nft, guard, TIMEOUT).unwrap()
+            });
+            assert!(report.kept_intents.is_empty(), "{at}: {report:?}");
+            assert_eq!(all.records(), [0, 0, 0], "{at}");
+        });
+        println!("net11_6187: recovery interrupted at {recovery} points, sweep at {sweep}");
     });
 }
 

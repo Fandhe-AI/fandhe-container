@@ -70,8 +70,9 @@ use super::{
 use crate::error::{NetError, NetErrorCode};
 use crate::etc_hosts::NameResolution;
 use crate::netlink_route::{IfIndex, IfName, IpPrefix, NetlinkRouteSocket};
+use crate::network::foreign_source::read_settled;
 use crate::network::listener_dump::{
-    MAX_DUMP_RULES, recognize_dnat_listener, recognize_dnat_target,
+    MAX_DUMP_RULES, NftKernel, recognize_dnat_listener, recognize_dnat_target,
 };
 use crate::network_store::{
     HostGeneration, InstallMode, MemberId, NetworkLockGuard, RealizedIntent, RealizedOp,
@@ -80,7 +81,7 @@ use crate::network_store::{
 use crate::nftables_batch::{
     NetlinkNetfilterSocket, NftFamily, NftName, NftTableHandle, TableInfo,
 };
-use crate::nftables_rules::RuleDump;
+use crate::nftables_rules::{DumpedRule, RuleDump};
 
 fn data_loss(msg: &'static str) -> NetError {
     NetError::new(NetErrorCode::DataLoss, msg)
@@ -653,6 +654,27 @@ struct LinuxReconcileOps<'a> {
     inner: LinuxDeleteOps<'a>,
 }
 
+impl LinuxReconcileOps<'_> {
+    /// 専用テーブルのルールの全部。読む間に nftables が変わったら（無関係な更新でも）、1 件の要求の期限の中で
+    /// 読み直す（NET-11・REPAIR-5）。
+    fn table_rules(&self, table: &NftName) -> Result<Vec<DumpedRule>, NetError> {
+        let nft = self.inner.nft;
+        let deadline = &crate::sys::Deadline::after(self.inner.request_timeout());
+        let dump = RuleDump::new(NftFamily::Ipv4, table.clone());
+        let rules = read_settled(&NftKernel { nft, deadline }, || {
+            nft.dump_rules(&dump, deadline.remaining())
+        })?;
+        if rules.len() > MAX_DUMP_RULES {
+            return Err(NetError::new(
+                NetErrorCode::ResourceExhausted,
+                "too many rules in the network table",
+            ));
+        }
+        Ok(rules)
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl ReconcileOps for LinuxReconcileOps<'_> {
     fn link_attachment(&self, name: &IfName) -> Result<LinkAttachment, NetError> {
         use super::delete::DeleteOps;
@@ -692,18 +714,8 @@ impl ReconcileOps for LinuxReconcileOps<'_> {
     }
 
     fn dnat_listeners(&self, table: &NftName) -> Result<Vec<PublishedListener>, NetError> {
-        let rules = self.inner.nft.dump_rules(
-            &RuleDump::new(NftFamily::Ipv4, table.clone()),
-            self.inner.request_timeout(),
-        )?;
-        if rules.len() > MAX_DUMP_RULES {
-            return Err(NetError::new(
-                NetErrorCode::ResourceExhausted,
-                "too many rules in the network table",
-            ));
-        }
         let mut out = Vec::new();
-        for rule in &rules {
+        for rule in &self.table_rules(table)? {
             if let Some(l) = recognize_dnat_listener(rule.exprs())? {
                 out.push(l);
             }

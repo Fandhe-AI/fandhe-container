@@ -13,6 +13,8 @@
 //! `network::attach_with_source`（attach 時の公開。`AttachOps::published_listeners` 経由）で、いずれも
 //! `PortRegistry::reserve` の前に呼ぶ。衝突しても何も投入せず、予約にも触れない。予約の後の投入
 //! （`network::send_dnat_batch`）は `publish_when_settled` の中でもう一度照合する。
+//! ネットワークの作成（`LinuxNetworkOps`）も、gateway を付ける前と nft テーブルを入れるときに、公開先のアドレスが
+//! サブネットに無いことを照合する（`ensure_no_listener_in_subnet`。#6174）。
 //! ホストのアプリが待ち受けているソケットとの照合は `host_listeners` が予約の前に 1 回だけ行い、ここでは見ない。
 //!
 //! # 照合から投入まで（`settled_listeners`・`publish_when_settled`。NET-3・SEC-1・#3191）
@@ -24,11 +26,11 @@
 //! 3. dump して照合する。dump に失敗して版が進んでいたら 1 へ。進んでいなければ、その失敗を返す
 //! 4. 版番号を付けて投入する。版が進んでいればカーネルが断る（何も入らない）ので 1 へ
 //!
-//! やり直すのは上の場合だけ。投入の結果が分からないときはやり直さず、予約を残す側へ返す。2 回目からは残りが
-//! `MIN_PUBLISH_TIME` を切れば始めずに `Timeout` を返す。4 より前の失敗は「入っていない」と確定している。
+//! やり直すのは上の場合だけ。投入の結果が分からないときはやり直さず、残りとして扱う側へ返す。読み取りのやり直しと 4 は、
+//! 残りが `MIN_PUBLISH_TIME` を切れば始めずに `Timeout` を返す。4 より前の失敗は「入っていない」と確定している。
 //!
 //! 弱い所: 版番号はホストの net namespace に 1 つなので、無関係な更新でもやり直す。照合に時間が掛かる規模
-//! （256 ネットワーク・約 3 万ルールで 1 回約 20 ms）で毎秒 100 回ほど更新され続けると、公開は期限まで成功せず
+//! （256 ネットワーク・約 3 万ルールで 1 回約 20 ms）で毎秒 100 回ほど更新され続けると、公開と作成は期限まで成功せず
 //! 断られる（二重にはならない）。やり直す間、呼び出し側が持つ保存先のロックも放さない。公開の後から nft や
 //! legacy の iptables で入る規則は防げない。期限は応答の待ちに効き、送った要求がカーネルの中でほかの更新の
 //! 終わりを待つ時間は打ち切れない。
@@ -79,6 +81,8 @@ use std::time::Duration;
 use super::publish::{PortProtocol, PortPublish};
 use super::{MIN_PUBLISH_TIME, NftApplyFailure, TABLE_PREFIX};
 use crate::error::{NetError, NetErrorCode};
+use crate::netlink_route::IpPrefix;
+use crate::network_store::definition::overlaps;
 use crate::nftables_batch::{NftBatchOutcome, NftName};
 use crate::nftables_rules::{
     DumpedRule, NFT_NAT_DNAT, NFT_NAT_SNAT, NFT_REG_1, NFT_REG32_00, NFTA_NAT_REG_ADDR_MAX,
@@ -180,6 +184,27 @@ pub(crate) fn ensure_no_listener_conflict(
             NetErrorCode::AlreadyExists,
             "port listener is already published by a fandhe_net table in the kernel",
         ));
+    }
+    Ok(())
+}
+
+/// これから作るネットワークのサブネット（`gateway` の範囲）に、公開先のアドレスが無いことを確かめる
+/// （NET-1・NET-3・SEC-1・#6174）。
+///
+/// あれば `FailedPrecondition`。別の利用者の公開も見えるため、どの公開かはメッセージに載せない。
+// 呼び出し元は Linux の実装と単体試験だけ。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn ensure_no_listener_in_subnet(
+    published: &PublishedListeners,
+    gateway: &IpPrefix,
+) -> Result<(), NetError> {
+    for listener in &published.listeners {
+        if overlaps(&IpPrefix::new(listener.host_addr.into(), 32)?, gateway) {
+            return Err(NetError::new(
+                NetErrorCode::FailedPrecondition,
+                "network subnet contains an address published by a container",
+            ));
+        }
     }
     Ok(())
 }
@@ -536,17 +561,23 @@ pub(crate) trait SettledKernel {
     fn listeners(&self) -> Result<PublishedListeners, NetError>;
 }
 
-/// 公開済みの受け口を、それを読んだ版番号とともに返す（手順 1〜3）。`retry` は、やり直しの 1 回目か。
-fn settle<K: SettledKernel>(
-    kernel: &K,
-    mut retry: bool,
-) -> Result<(K::Generation, PublishedListeners), NetError> {
+/// 残りが [`MIN_PUBLISH_TIME`] を切っていれば `Timeout`。
+fn ensure_time_left<K: SettledKernel>(kernel: &K) -> Result<(), NetError> {
+    if kernel.remaining() < MIN_PUBLISH_TIME {
+        return Err(NetError::new(
+            NetErrorCode::Timeout,
+            "nftables kept changing while checking published ports",
+        ));
+    }
+    Ok(())
+}
+
+/// 公開済みの受け口を、それを読んだ版番号とともに返す（手順 1〜3）。
+fn settle<K: SettledKernel>(kernel: &K) -> Result<(K::Generation, PublishedListeners), NetError> {
+    let mut retry = false;
     loop {
-        if retry && kernel.remaining() < MIN_PUBLISH_TIME {
-            return Err(NetError::new(
-                NetErrorCode::Timeout,
-                "nftables kept changing while publishing ports",
-            ));
+        if retry {
+            ensure_time_left(kernel)?;
         }
         retry = true;
         let at = kernel.generation()?;
@@ -563,25 +594,28 @@ fn settle<K: SettledKernel>(
     }
 }
 
-/// 受け口を照合し、照合した版のままのときだけ `submit` で投入する（手順 1〜4）。
+/// 受け口を `check` で照合し、照合した版のままのときだけ `submit` で投入する（手順 1〜4）。
+///
+/// `check` は版番号を読んだ後に、やり直すたびに呼ぶ。nft の外の状態（ホストのアドレス）もここで見る。
 // Linux 以外では単体試験からしか使わない（`settle` と `SettledKernel` も、ここからだけ使うので同じ）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn publish_when_settled<K: SettledKernel, T>(
     kernel: &K,
-    ports: &[PortPublish],
+    check: impl Fn(&PublishedListeners) -> Result<(), NetError>,
     submit: impl Fn(K::Generation) -> Result<T, AtGenerationError>,
 ) -> Result<T, NftApplyFailure> {
     let not_sent = |error| NftApplyFailure {
         error,
         outcome: NftBatchOutcome::NotSent,
     };
-    let mut retry = false;
     loop {
-        let (at, published) = settle(kernel, retry).map_err(not_sent)?;
-        ensure_no_listener_conflict(&published, ports).map_err(not_sent)?;
+        let (at, published) = settle(kernel).map_err(not_sent)?;
+        check(&published).map_err(not_sent)?;
+        // 途中で切れた投入は結果不明の残りになる。作成の残りは次の start でも片付かない（REPAIR-4）。
+        ensure_time_left(kernel).map_err(not_sent)?;
         match submit(at) {
             Ok(done) => return Ok(done),
-            Err(AtGenerationError::Changed) => retry = true,
+            Err(AtGenerationError::Changed) => {}
             Err(AtGenerationError::Failed(e)) => return Err(e),
         }
     }
@@ -621,7 +655,7 @@ pub(crate) fn settled_listeners(
     nft: &crate::nftables_batch::NetlinkNetfilterSocket,
     deadline: &crate::sys::Deadline,
 ) -> Result<PublishedListeners, NetError> {
-    settle(&NftKernel { nft, deadline }, false).map(|(_, published)| published)
+    settle(&NftKernel { nft, deadline }).map(|(_, published)| published)
 }
 
 /// 全 `fandhe_net_*` テーブルの DNAT を dump して、公開済みの受け口の集合を返す（Linux。読み取り専用。
@@ -763,17 +797,21 @@ mod tests {
         failure: Option<NftBatchOutcome>,
     ) -> (Result<u32, NftApplyFailure>, String) {
         let ports = [port(PortProtocol::Tcp, [192, 0, 2, 10], 8080)];
-        let got = publish_when_settled(kernel, &ports, |at| {
-            kernel.log.borrow_mut().push('p');
-            match failure {
-                _ if at != current => Err(AtGenerationError::Changed),
-                Some(outcome) => Err(AtGenerationError::Failed(NftApplyFailure {
-                    error: timed_out(),
-                    outcome,
-                })),
-                None => Ok(at),
-            }
-        });
+        let got = publish_when_settled(
+            kernel,
+            |p| ensure_no_listener_conflict(p, &ports),
+            |at| {
+                kernel.log.borrow_mut().push('p');
+                match failure {
+                    _ if at != current => Err(AtGenerationError::Changed),
+                    Some(outcome) => Err(AtGenerationError::Failed(NftApplyFailure {
+                        error: timed_out(),
+                        outcome,
+                    })),
+                    None => Ok(at),
+                }
+            },
+        );
         (got, kernel.log.borrow().clone())
     }
 
@@ -836,21 +874,57 @@ mod tests {
         );
     }
 
-    /// NET-3・REPAIR-5・#3191: 変わり続ければ、残りが 1 秒を切った所で始めずに `Timeout`（入っていないと確定）。
+    /// NET-3・REPAIR-5・#3191・#6174: 変わり続けるか照合に時間が掛かり、残りが 1 秒を切れば、投入せずに
+    /// `Timeout`（入っていないと確定）。
     #[test]
     fn net3_3191_endless_changes_end_in_timeout() {
-        let (got, log) = publish(&script(&[6]), 7, None);
-        let got = got.expect_err("timeout");
-        assert_eq!(
-            (got.error.code(), got.error.message(), got.outcome),
-            (
-                NetErrorCode::Timeout,
-                "nftables kept changing while publishing ports",
-                NftBatchOutcome::NotSent
-            )
-        );
-        // 1 回目は残りを見ない。2 回目から 5・4・3・2・1 秒で通り、0 秒で止まる。
-        assert_eq!(log, "gsdp".repeat(6));
+        // 投入の前ごとに 5・4・3・2・1 秒で通り、0 秒で止まる。1 回目の投入も同じ。
+        for (seconds, want) in [(5, "gsdp".repeat(5) + "gsd"), (0, "gsd".to_owned())] {
+            let kernel = script(&[6]);
+            kernel.seconds.set(seconds);
+            let (got, log) = publish(&kernel, 7, None);
+            let got = got.expect_err("timeout");
+            assert_eq!(
+                (got.error.code(), got.error.message(), got.outcome),
+                (
+                    NetErrorCode::Timeout,
+                    "nftables kept changing while checking published ports",
+                    NftBatchOutcome::NotSent
+                )
+            );
+            assert_eq!(log, want);
+        }
+    }
+
+    /// NET-1・NET-3・SEC-1・#6174: 公開先のアドレスが gateway の範囲に入るときだけ断る（端・1 つ外・/32・/0）。
+    #[test]
+    fn net1_6174_published_address_in_the_subnet_is_refused() {
+        let check = |gateway: [u8; 4], len, published: [u8; 4]| {
+            let published =
+                PublishedListeners::from_ports_for_test(&[port(PortProtocol::Udp, published, 53)]);
+            let gateway = IpPrefix::new(gateway.into(), len).expect("prefix");
+            ensure_no_listener_in_subnet(&published, &gateway)
+        };
+        let refused = Err(NetError::new(
+            NetErrorCode::FailedPrecondition,
+            "network subnet contains an address published by a container",
+        ));
+        for (len, published, want) in [
+            (24, [10, 1, 2, 0], &refused),
+            (24, [10, 1, 2, 1], &refused),
+            (24, [10, 1, 2, 255], &refused),
+            (24, [10, 1, 1, 255], &Ok(())),
+            (24, [10, 1, 3, 0], &Ok(())),
+            (32, [10, 1, 2, 1], &refused),
+            (32, [10, 1, 2, 2], &Ok(())),
+            (0, [192, 0, 2, 10], &refused),
+        ] {
+            assert_eq!(
+                &check([10, 1, 2, 1], len, published),
+                want,
+                "{len} {published:?}"
+            );
+        }
     }
 
     /// 実カーネル（Linux 7.2 aarch64）の NEWRULE 応答。tcp 192.0.2.10:8091 → 10.232.0.2:80。

@@ -662,6 +662,46 @@ fn err1_3074_rejections_without_side_effects_are_returned_as_is() {
     }
 }
 
+/// NET-1・ERR-1・SEC-1・#6174: 作成を `FAILED_PRECONDITION` で断られたときだけ、公開中のアドレスを疑う固定の文を出す。
+/// 作成のほかの code と、接続・切り離し・削除の同じ code は、共通の文のまま。
+#[test]
+fn net1_6174_only_a_refused_create_points_at_published_addresses() {
+    let f = Fixture::new("refused-create");
+    let told = |e: NetPluginRpcError| {
+        let t = TraitError::from(e);
+        (t.code(), t.message().to_owned())
+    };
+    let create = |word: &str| {
+        let got = f
+            .client(word)
+            .create_network(&net(), fixed(), ample())
+            .expect_err("rejected");
+        assert_eq!(f.requests(), "create", "{word}");
+        told(got)
+    };
+    let common = |code| (code, "network plugin rejected the request".to_owned());
+    let refused = ErrorCode::FailedPrecondition;
+    assert_eq!(
+        create("err:FAILED_PRECONDITION"),
+        (
+            refused,
+            "network plugin refused to create the network; its subnet may contain an address that a running container publishes: stop that container and start again, or see docs/setup/network-reclaim-recovery.md".to_owned()
+        )
+    );
+    assert_eq!(create("err:TIMEOUT"), common(ErrorCode::Timeout));
+
+    let script = "err:FAILED_PRECONDITION err:FAILED_PRECONDITION";
+    assert_eq!(f.attach(script).map_err(told), Err(common(refused)));
+    let detached = f
+        .client("err:FAILED_PRECONDITION")
+        .detach(&net(), &app(), ample());
+    assert_eq!(detached.map_err(told), Err(common(refused)));
+    let deleted = f
+        .client("err:FAILED_PRECONDITION")
+        .delete_network(&net(), ample());
+    assert_eq!(deleted.map_err(told), Err(common(refused)));
+}
+
 /// NET-1: 前の接続の残り（請求書）を理由に断られたら、切り離しを 1 回だけ頼み、通ったときだけ 1 回やり直す。切り離しも
 /// 断られたら、消さずに接続の失敗をそのまま返す。切り離しの結果が分からなければ、残りうることを伝える。
 #[test]

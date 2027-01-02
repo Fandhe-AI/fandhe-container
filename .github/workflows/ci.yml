@@ -2364,8 +2364,8 @@ jobs:
             --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 2 --summary
 
       # 別の状態ルートとの同時の公開と、上限の 64 件の一括の公開と、ホストで待ち受け中のポートへの公開と、
-      # 公開先のアドレスがホストから外れた後の通信の実機前提テスト 7 件
-      # （`crates/net/tests/publish_race_userns.rs`。NET-1・NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163・#6173）。
+      # 公開先のアドレスがホストから外れた後の通信と、公開中のアドレスを含むネットワークの作成の実機前提テスト 10 件
+      # （`crates/net/tests/publish_race_userns.rs`。NET-1・NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163・#6173・#6174）。
       # 試験が自分を `unshare -rnm` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。
       # sudo・新しい check-run・permissions は増やさない。
       - name: net の同時の公開の試験の実行（実機前提テスト・--ignored。NET-3・SEC-1・#3191）
@@ -2383,10 +2383,10 @@ jobs:
             exit 1
           fi
           log="${RUNNER_TEMP}/net_publish_race.log"
-          scripts/run-with-deadline.sh --name net_publish_race --deadline 150 --log "${log}" -- "${bins}" --ignored
+          scripts/run-with-deadline.sh --name net_publish_race --deadline 300 --log "${log}" -- "${bins}" --ignored
           scripts/check-success-lines.sh --name net_publish_race \
             --src crates/net/tests/publish_race_userns.rs --log "${log}" \
-            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 7 --summary
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 10 --summary
 
       # ホストのアドレスを含む /24 を避ける network create の実機前提テスト 1 件
       # （`crates/net/tests/network_create_host_subnet_userns.rs`。NET-1・NET-6・#6174）。

@@ -1,5 +1,6 @@
 //! 別の状態ルートとの同時の公開と、上限の件数の一括の公開と、ホストのアプリが待ち受けているポートへの公開と、
-//! 公開先のアドレスがホストから外れた後の通信の結合試験（NET-1・NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163・#6173）。
+//! 公開先のアドレスがホストから外れた後の通信と、公開先のアドレスを含むネットワークの作成の結合試験
+//! （NET-1・NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163・#6173・#6174）。
 //!
 //! 公開の入口だけを使い、同じ受け口の片方だけが成功すること、照合の最中の更新ではやり直して成功すること、更新が続けば
 //! 期限で断って何も残さないことを確かめる。アプリが待ち受けている間は断って何も残さず、やめれば成功することも、実物の
@@ -17,17 +18,17 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::Duration;
 
 use fandhe_container_net::error::{NetError, NetErrorCode};
-use fandhe_container_net::instrument::{NetOpRecorder, NetOpSample};
+use fandhe_container_net::instrument::{NetOpKind, NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::{IpPrefix, NetlinkRouteSocket};
 use fandhe_container_net::netns::ContainerNetns;
 use fandhe_container_net::network::{
-    AttachStep, AttachedContainer, ContainerAttachSpec, CreatedNetwork, EndpointId,
+    AttachStep, AttachedContainer, ContainerAttachSpec, CreateStep, CreatedNetwork, EndpointId,
     NetworkCreateSpec, NetworkName, PortProtocol, PortPublish, PortRegistry, PublishPortsError,
-    PublishedPort, StaticIpam, attach_container, create_network, detach_container,
+    PublishedPort, StaticIpam, attach_container, create_network, delete_network, detach_container,
     publish_container_ports, published_dnat_listeners, unpublish_container_port,
 };
 use fandhe_container_net::nftables_batch::{
@@ -182,15 +183,19 @@ fn exactly_one(roots: [&mut Root; 2], got: [Published; 2]) {
     assert_eq!(winner.listeners(), 0);
 }
 
-/// ソケットの操作を数え、番号が `when` に入る操作の直後に `run` を割り込ませる。
+/// ソケットの操作（`only` があればその種別だけ）を数え、番号が `when` に入る操作の直後に `run` を割り込ませる。
 struct Interrupt {
+    only: Option<NetOpKind>,
     seen: AtomicUsize,
     when: Range<usize>,
     run: Mutex<Box<dyn FnMut() + Send>>,
 }
 
 impl NetOpRecorder for Interrupt {
-    fn record_net_op(&self, _: &NetOpSample) {
+    fn record_net_op(&self, op: &NetOpSample) {
+        if self.only.is_some_and(|kind| kind != op.kind()) {
+            return;
+        }
         if self
             .when
             .contains(&self.seen.fetch_add(1, Ordering::Relaxed))
@@ -204,7 +209,16 @@ fn interrupted(
     when: Range<usize>,
     run: impl FnMut() + Send + 'static,
 ) -> (Arc<Interrupt>, NetlinkNetfilterSocket) {
+    interrupted_at(None, when, run)
+}
+
+fn interrupted_at(
+    only: Option<NetOpKind>,
+    when: Range<usize>,
+    run: impl FnMut() + Send + 'static,
+) -> (Arc<Interrupt>, NetlinkNetfilterSocket) {
     let hook = Arc::new(Interrupt {
+        only,
         seen: AtomicUsize::new(0),
         when,
         run: Mutex::new(Box::new(run)),
@@ -291,10 +305,17 @@ impl Responder {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let ready = lines.any(|l| l.unwrap().ends_with("ready"));
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let started = Self(child);
-        assert!(ready, "{name} did not start");
+        let (ready, wait) = mpsc::channel();
+        std::thread::spawn(move || {
+            if lines.map_while(Result::ok).any(|l| l.ends_with("ready")) {
+                let _ = ready.send(());
+            }
+        });
+        // 期限を過ぎるか、言わずに終われば失敗。`started` の drop が止めて回収する（REPAIR-5）。
+        let got = wait.recv_timeout(TIMEOUT);
+        assert!(got.is_ok(), "{name} did not start: {got:?}");
         started
     }
 
@@ -547,7 +568,7 @@ fn net3_3191_endless_changes_time_out_and_leave_nothing() {
                     (
                         AttachStep::PublishPorts,
                         NetErrorCode::Timeout,
-                        "nftables kept changing while publishing ports"
+                        "nftables kept changing while checking published ports"
                     )
                 );
                 assert!(e.rollback.leftover.is_empty(), "{e:?}");
@@ -600,4 +621,180 @@ fn net3_3191_port_in_use_on_the_host_is_refused() {
         assert_eq!(a.try_publish(udp_port), Ok(()));
         drop(next);
     });
+}
+
+/// `gateway`/24 のネットワークの作成の仕様。
+fn network_at(gateway: [u8; 4]) -> NetworkCreateSpec {
+    let gateway = IpPrefix::new(IpAddr::from(gateway), 24).unwrap();
+    NetworkCreateSpec::new(NetworkName::new("race-new").unwrap(), gateway).unwrap()
+}
+
+fn delete(root: &Root, net: &CreatedNetwork) {
+    let (mut ipam, mut ports) = (StaticIpam::for_network(net).unwrap(), PortRegistry::new());
+    let (route, nft) = (&root.route, &root.nft);
+    delete_network(route, nft, net, Vec::new(), &mut ipam, &mut ports, TIMEOUT).unwrap();
+}
+
+/// 1 つの流れ。渡されたソケットの操作の番号で止められる。
+type Turn<'a> = &'a mut (dyn FnMut(&NetlinkRouteSocket, &NetlinkNetfilterSocket) + Send);
+
+/// 2 つの流れを、決めた番号の受信の直後で順に止めてから、1 つめ、2 つめの順に終わりまで進める。同時には動かさない。
+/// 戻り値は、それぞれが終わる前に止まったか。
+///
+/// 受信だけを数えるのは、応答を読み終えてから次の要求を送るまでの間で止めるため。送信の直後で止めると、dump が途中の
+/// 変更として失敗してやり直しになり、読んだ後に変わる場面を作れない。
+fn take_turns(turns: [(usize, Turn<'_>); 2]) -> [bool; 2] {
+    std::thread::scope(|s| {
+        let stopped = turns.map(|(at, run)| {
+            let ((reached, stop), (go, wait)) = (mpsc::channel(), mpsc::channel());
+            let running = s.spawn(move || {
+                let only = Some(NetOpKind::NetlinkRecv);
+                let (hook, nft) = interrupted_at(only, at..at + 1, move || {
+                    reached.send(()).unwrap();
+                    wait.recv().unwrap();
+                });
+                let route = NetlinkRouteSocket::open_with_recorder(hook).unwrap();
+                run(&route, &nft);
+            });
+            // 止まらずに終われば、送る側が消えて `Err` になる。
+            (stop.recv().is_ok(), go, running)
+        });
+        stopped.map(|(stopped, go, running)| {
+            if stopped {
+                go.send(()).unwrap();
+            }
+            running.join().unwrap();
+            stopped
+        })
+    })
+}
+
+/// 公開と、その公開先のアドレスを含むネットワークの作成を、どの受信の直後で止めて交互に進めても、ちょうど片方だけが
+/// 成功し、もう片方が何も残さないことを確かめる。`create_first` なら作成から始める。
+fn create_and_publish_have_one_winner(base: &Path, create_first: bool) {
+    ip(Command::new("ip"), "addr add 10.236.0.5/32 dev lo");
+    let port = PortPublish::new(PortProtocol::Tcp, [10, 236, 0, 5].into(), 8080, 80).unwrap();
+    let spec = network_at([10, 236, 0, 1]);
+    let mut a = Root::new(base, "race-a", 1);
+    let (mut stops, mut rounds, mut wins) = ([0; 2], 0, [0; 2]);
+    loop {
+        let (mut created, mut published) = (None, None);
+        let mut create = |route: &NetlinkRouteSocket, nft: &NetlinkNetfilterSocket| {
+            created = Some(create_network(route, nft, &spec, TIMEOUT));
+        };
+        let mut publish = |route: &NetlinkRouteSocket, nft: &NetlinkNetfilterSocket| {
+            let (net, container, ports) = (&a.net, &a.container, &mut a.ports);
+            let got = publish_container_ports(route, nft, net, container, &[port], ports, TIMEOUT);
+            published = Some(got);
+        };
+        let [first, second]: [Turn<'_>; 2] = if create_first {
+            [&mut create, &mut publish]
+        } else {
+            [&mut publish, &mut create]
+        };
+        let stopped = take_turns([(stops[0], first), (stops[1], second)]);
+        rounds += 1;
+        // 断られた側が何か残せば、次の回が別のエラーで落ちる。
+        match (created.unwrap(), published.unwrap()) {
+            (Ok(net), Err(e)) => {
+                let refused = "publish address belongs to a container network";
+                assert_eq!(e.error.message(), refused, "{stops:?}");
+                assert!(!e.rules_unknown && a.ports.is_empty());
+                delete(&a, &net);
+                wins[0] += 1;
+            }
+            (Err(e), Ok(port)) => {
+                let refused = "network subnet contains an address published by a container";
+                assert_eq!(e.error.message(), refused, "{stops:?}");
+                assert!(e.rollback.leftover.is_empty(), "{e:?}");
+                a.unpublish(port);
+                wins[1] += 1;
+            }
+            other => panic!("exactly one must succeed: {stops:?} {other:?}"),
+        }
+        stops = match stopped {
+            [_, true] => [stops[0], stops[1] + 1],
+            [true, false] => [stops[0] + 1, 0],
+            [false, false] => break,
+        };
+    }
+    println!("net1_6174: create_first={create_first} rounds={rounds} wins={wins:?}");
+    assert!(wins.iter().all(|n| *n > 0), "{wins:?}");
+}
+
+/// NET-1・NET-3・SEC-1・#6174: 作成から始めて交互に進める。公開の側の見直しを外すと両方が成功する。
+#[test]
+#[ignore = "needs an unprivileged user namespace and ip; NET-1・NET-3・SEC-1・#6174. See AGENTS.md real-machine tests"]
+fn net1_6174_create_then_publish_have_one_winner() {
+    in_own_namespaces("net1_6174_create_then_publish_have_one_winner", |base| {
+        create_and_publish_have_one_winner(base, true);
+    });
+}
+
+/// NET-1・NET-3・SEC-1・#6174: 公開から始めて交互に進める。作成の側の版番号を外すと両方が成功する。
+#[test]
+#[ignore = "needs an unprivileged user namespace and ip; NET-1・NET-3・SEC-1・#6174. See AGENTS.md real-machine tests"]
+fn net1_6174_publish_then_create_have_one_winner() {
+    in_own_namespaces("net1_6174_publish_then_create_have_one_winner", |base| {
+        create_and_publish_have_one_winner(base, false);
+    });
+}
+
+/// NET-1・NET-3・SEC-1・#6174: 公開先のアドレスを含むネットワークは、アドレスがホストから外れて規則が止まっていても、
+/// gateway を付ける前に断られて何も残らない。公開をやめれば作れる。重ならないネットワークは妨げない。
+#[test]
+#[ignore = "needs an unprivileged user namespace, ip and nft; NET-1・NET-3・SEC-1・#6174. See AGENTS.md real-machine tests"]
+fn net1_6174_network_over_a_published_address_is_refused() {
+    in_own_namespaces(
+        "net1_6174_network_over_a_published_address_is_refused",
+        |base| {
+            let mut a = Root::new(base, "race-a", 1);
+            let create = |gateway| create_network(&a.route, &a.nft, &network_at(gateway), TIMEOUT);
+            let state = || {
+                // link の状態と IPv6 の重複確認は、後から裏で変わるので見ない。
+                let script = "ip -o link | cut -d' ' -f2 && ip -4 -o addr && nft list ruleset";
+                let out = Command::new("sh").args(["-c", script]).output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            // サブネットの中のアドレスと、作る gateway そのもの。
+            for addr in ["10.236.0.5", "10.236.0.1"] {
+                ip(Command::new("ip"), &format!("addr add {addr}/32 dev lo"));
+                let port = PortPublish::new(PortProtocol::Udp, addr.parse().unwrap(), 53, 53);
+                let (net, container) = (&a.net, &a.container);
+                let published = publish_container_ports(
+                    &a.route,
+                    &a.nft,
+                    net,
+                    container,
+                    &[port.unwrap()],
+                    &mut a.ports,
+                    TIMEOUT,
+                )
+                .unwrap();
+                for host_has_it in [true, false] {
+                    if !host_has_it {
+                        ip(Command::new("ip"), &format!("addr del {addr}/32 dev lo"));
+                    }
+                    let before = state();
+                    let e = create([10, 236, 0, 1]).unwrap_err();
+                    assert_eq!(
+                        (e.step, e.error.code(), e.error.message()),
+                        (
+                            CreateStep::AddAddress,
+                            NetErrorCode::FailedPrecondition,
+                            "network subnet contains an address published by a container"
+                        )
+                    );
+                    assert!(e.rollback.leftover.is_empty(), "{e:?}");
+                    assert_eq!(state(), before);
+                    delete(&a, &create([10, 236, 1, 1]).unwrap());
+                }
+                for port in published {
+                    unpublish_container_port(&a.nft, &a.net, port, &mut a.ports, TIMEOUT).unwrap();
+                }
+                delete(&a, &create([10, 236, 0, 1]).unwrap());
+            }
+        },
+    );
 }

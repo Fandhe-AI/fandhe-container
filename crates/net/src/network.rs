@@ -1094,6 +1094,10 @@ impl NetworkOps for LinuxNetworkOps<'_> {
     }
 
     fn add_address(&self, index: IfIndex, gateway: &IpPrefix) -> Result<(), NetError> {
+        // `apply_nft` でも照合するが、付けた時点で、ホストから外れて止まっていた公開がこの gateway で動き出すため、
+        // 付ける前にも見る（SEC-1・#6174）。
+        let published = published_dnat_listeners(self.nft, self.timeout)?;
+        listener_dump::ensure_no_listener_in_subnet(&published, gateway)?;
         self.route
             .add_address(
                 &AddressSpec::new(index, *gateway, AddrScope::Universe),
@@ -1128,15 +1132,20 @@ impl NetworkOps for LinuxNetworkOps<'_> {
         index: IfIndex,
         gateway: &IpPrefix,
     ) -> Result<(), NftApplyFailure> {
-        self.nft
-            .send_batch(self.timeout, |batch| {
-                fill_create_batch(batch, table, token, bridge, index, gateway)
-            })
-            .map(|_| ())
-            .map_err(|e| NftApplyFailure {
-                outcome: e.outcome(),
-                error: e.into(),
-            })
+        // gateway を付けた後に照合し、照合した版のときだけ入れる。公開の側（`send_dnat_batch`）は版番号を読んだ後に
+        // ホストのアドレスを見るので、同時に進んでも両方は成功しない（SEC-1・#6174）。
+        let deadline = &crate::sys::Deadline::after(self.timeout);
+        let nft = self.nft;
+        listener_dump::publish_when_settled(
+            &listener_dump::NftKernel { nft, deadline },
+            |published| listener_dump::ensure_no_listener_in_subnet(published, gateway),
+            |at| {
+                nft.send_batch_at(at, deadline.remaining(), |batch| {
+                    fill_create_batch(batch, table, token, bridge, index, gateway)
+                })?;
+                Ok(())
+            },
+        )
     }
 
     fn verify_nft(
@@ -2535,7 +2544,7 @@ pub fn publish_container_ports<N>(
 ) -> Result<Vec<PublishedPort>, PublishPortsError> {
     let deadline = crate::sys::Deadline::after(timeout);
     publish_ports_with(
-        |table, addr, ports| send_dnat_batch(nft, &deadline, table, addr, ports),
+        |table, addr, ports| send_dnat_batch(route, nft, &deadline, table, addr, ports),
         || {
             let host = host_addr::scan_host_ipv4_addrs(route, &deadline)?;
             let published = listener_dump::settled_listeners(nft, &deadline)?;
@@ -2780,15 +2789,17 @@ impl AttachOps for LinuxAttachOps<'_> {
         ports: &[PortPublish],
     ) -> Result<Vec<RuleHandlePair>, NftApplyFailure> {
         let deadline = crate::sys::Deadline::after(self.publish_timeout());
-        send_dnat_batch(self.nft, &deadline, table, container, ports)
+        send_dnat_batch(self.route, self.nft, &deadline, table, container, ports)
     }
 }
 
 /// `table` の `prerouting` / `output` へ DNAT ルールを 1 バッチで投入する（attach 時と attach 後の
 /// 公開で共有）。DNAT を入れる製品の入口はここだけで、受け口を照合した版番号を付けずには投入しない
-/// （NET-3・SEC-1・#3191。手順は `listener_dump`）。
+/// （NET-3・SEC-1・#3191。手順は `listener_dump`）。ホストのアドレスも版番号を読むたびに見直し、予約の前の検査の後に
+/// 作られたネットワークのサブネットへは公開しない（#6174）。
 #[cfg(target_os = "linux")]
 fn send_dnat_batch(
+    route: &NetlinkRouteSocket,
     nft: &NetlinkNetfilterSocket,
     deadline: &crate::sys::Deadline,
     table: &NftName,
@@ -2796,7 +2807,11 @@ fn send_dnat_batch(
     ports: &[PortPublish],
 ) -> Result<Vec<RuleHandlePair>, NftApplyFailure> {
     let kernel = listener_dump::NftKernel { nft, deadline };
-    let ack = listener_dump::publish_when_settled(&kernel, ports, |at| {
+    let check = |published: &PublishedListeners| {
+        host_addr::scan_host_ipv4_addrs(route, deadline)?.ensure_publishable(ports)?;
+        listener_dump::ensure_no_listener_conflict(published, ports)
+    };
+    let ack = listener_dump::publish_when_settled(&kernel, check, |at| {
         let ack = nft.send_batch_at(at, deadline.remaining(), |batch| {
             for port in ports {
                 // 外部から（prerouting）とホスト自身から（output）の両経路へ同じルールを入れる。

@@ -7,8 +7,9 @@
 //!
 //! `bind` の成否では判定しない。broadcast や `ip_nonlocal_bind=1` でも成功するため。
 //!
-//! 呼び出し元は `network::attach_with_source` と `network::publish_ports_with`。どちらも受け口の予約の前に呼ぶ。
-//! 照会から投入までの間と、投入の後にアドレスが外れる窓は残る（`docs/design/network-wiring.md` の D11）。
+//! 呼び出し元は、受け口の予約の前の `network::attach_with_source`・`network::publish_ports_with` と、版番号を読んだ
+//! 後の `network::send_dnat_batch`。後者は、同時に作られるネットワークを見落とさないため（#6174）。
+//! 最後の照会の後にアドレスが外れる窓は残る（`docs/design/network-wiring.md` の D11）。
 
 use std::net::Ipv4Addr;
 

@@ -82,6 +82,9 @@ pub enum NetPluginRpcError {
     InvalidRequest,
     /// plugin が要求を断った。code だけを運ぶ。
     Rejected(ErrorCode),
+    /// plugin がネットワークの作成を `FailedPrecondition` で断った。サブネットが公開中のアドレスを含むときのほか、
+    /// 前の残りを片付けられないときなどにも返るので、文言は原因を言い切らない（NET-1）。
+    CreateRefused,
     /// 呼び出し側の期限までの残りが足りない。plugin は起動していない。
     NotEnoughTime,
     /// 往復の期限が切れた。plugin が要求を実行したかは分からない。
@@ -106,6 +109,9 @@ impl NetPluginRpcError {
             Self::LaunchFailed => "network plugin could not be launched",
             Self::InvalidRequest => "request cannot be encoded for the network plugin",
             Self::Rejected(_) => "network plugin rejected the request",
+            Self::CreateRefused => {
+                "network plugin refused to create the network; its subnet may contain an address that a running container publishes: stop that container and start again, or see docs/setup/network-reclaim-recovery.md"
+            }
             Self::NotEnoughTime => "not enough time left to call the network plugin",
             Self::TimedOut => "network plugin call timed out",
             Self::ProtocolViolation => "network plugin response violated the protocol",
@@ -120,6 +126,7 @@ impl NetPluginRpcError {
     pub(crate) fn may_have_run(self) -> bool {
         match self {
             Self::Rejected(_)
+            | Self::CreateRefused
             | Self::TimedOut
             | Self::ProtocolViolation
             | Self::Unavailable
@@ -136,7 +143,9 @@ impl NetPluginRpcError {
     /// 対応する core のエラーコード。
     pub fn code(self) -> ErrorCode {
         match self {
-            Self::SocketDirUnavailable | Self::LaunchFailed => ErrorCode::FailedPrecondition,
+            Self::SocketDirUnavailable | Self::LaunchFailed | Self::CreateRefused => {
+                ErrorCode::FailedPrecondition
+            }
             Self::SocketPathTooLong | Self::StateRootNotUtf8 | Self::InvalidRequest => {
                 ErrorCode::InvalidArgument
             }
@@ -302,6 +311,7 @@ impl NetPluginClient {
     /// ネットワークのカーネル資源を作る。定義は呼び出し側が先に書いておく。
     ///
     /// - `Rejected(AlreadyExists)`: 作成済みの記録がある（資源があるかは確かめていない）か、記録に無い同名の資源がある
+    /// - `CreateRefused`: 何も作らずに断った（`Rejected(FailedPrecondition)` の代わり）
     /// - `TimedOut`・`Unavailable`・`ProtocolViolation`: 結果は分からない。次の作成・削除の先頭の照合が片づけるか、
     ///   手動回収になる（D11）
     /// - `deadline`: 残りが足りなければ、plugin を起動せずに `NotEnoughTime` を返す
@@ -313,6 +323,12 @@ impl NetPluginClient {
     ) -> Result<(), NetPluginRpcError> {
         let request = create_request(name, subnet)?;
         self.call_echoed("net_plugin_create_network", None, request, deadline)
+            .map_err(|e| match e {
+                NetPluginRpcError::Rejected(ErrorCode::FailedPrecondition) => {
+                    NetPluginRpcError::CreateRefused
+                }
+                other => other,
+            })
     }
 
     /// netns の作成と接続・ポートの公開を行い、応答が要求したコンテナのものかを照合して返す。失敗の後の扱いは D12 の表。

@@ -997,6 +997,17 @@ mod tests {
         assert_eq!(recognize_dnat_listener(&exprs).expect("ok"), None);
     }
 
+    /// NET-3・NET-5・#6189: 送信元詐称を落とす規則（判定を含む）は、DNAT の照合で無視される。
+    #[test]
+    fn net3_6189_ignores_source_filter_rule() {
+        use crate::netlink_route::{IfIndex, IpPrefix};
+        let gateway = IpPrefix::new(Ipv4Addr::new(10, 88, 0, 1).into(), 24).expect("gw");
+        let bridge = IfIndex::new(7).expect("index");
+        let exprs = crate::network::foreign_source::rule_exprs(bridge, &gateway).expect("exprs");
+        assert_eq!(recognize_dnat_listener(&exprs).expect("listener"), None);
+        assert_eq!(recognize_dnat_target(&exprs).expect("target"), None);
+    }
+
     /// DNAT の expr 列を組み直す。`edit` が (index, expr) ごとに差し替え・挿入を決める。
     fn rebuilt(p: &PortPublish, f: impl Fn(&NftExpr) -> Vec<NftExpr>) -> NftRuleExprs {
         let mut out = NftRuleExprs::new();

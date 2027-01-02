@@ -59,6 +59,7 @@ use self::record::HelperNonce;
 
 pub mod control;
 pub mod detach;
+pub mod host_upstream;
 pub mod identity;
 pub mod load;
 #[cfg(target_os = "linux")]

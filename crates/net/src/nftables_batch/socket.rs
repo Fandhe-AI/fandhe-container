@@ -268,6 +268,11 @@ impl NetlinkNetfilterSocket {
         })
     }
 
+    /// 計装の記録先（複数の往復からなる操作の全体を、1 件として記録するために共有する。REPAIR-4）。
+    pub(crate) fn recorder(&self) -> &dyn NetOpRecorder {
+        self.inner.recorder().as_ref()
+    }
+
     /// このソケットが束縛された network namespace と現在の boot ID から、nft ハンドルの世代を作る。
     ///
     /// ソケットを開いたスレッドの namespace を使う（プロセス既定の `/proc/self` ではない）。記録の書き込みと
@@ -577,7 +582,7 @@ impl NetlinkNetfilterSocket {
         empty: bool,
         fill: impl FnOnce(&mut NftBatch) -> Result<(), NetError>,
     ) -> Result<NftBatchAck, NftBatchError> {
-        record_net_op(self.inner.recorder().as_ref(), NetOpKind::NftBatch, || {
+        record_net_op(self.recorder(), NetOpKind::NftBatch, || {
             let deadline = Deadline::after(timeout);
             let _turn = self
                 .gate

@@ -2459,6 +2459,29 @@ jobs:
           scripts/check-success-lines.sh --name net_foreign_source \
             --src crates/net/tests/foreign_source_userns.rs --log "${log}" \
             --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 3 --summary
+      # コンテナの口ごとの送信元の固定の実機前提テスト 2 件
+      # （`crates/net/tests/source_guard_userns.rs`。NET-5・NET-11・SEC-1・#6186）。
+      # 試験が自分を `unshare -rnm` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。
+      # sudo・新しい check-run・permissions は増やさない。
+      - name: net の送信元の固定の試験の実行（実機前提テスト・--ignored。NET-5・NET-11・SEC-1・#6186）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/net-source-guard-build.json"
+          cargo test -p fandhe-container-net --test source_guard_userns --no-run \
+            --message-format=json > "${json}"
+          sel='select(.profile.test == true and .target.name == "source_guard_userns") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::net source_guard_userns test binary not uniquely identified" >&2
+            exit 1
+          fi
+          log="${RUNNER_TEMP}/net_source_guard.log"
+          scripts/run-with-deadline.sh --name net_source_guard --deadline 90 --log "${log}" -- "${bins}" --ignored
+          scripts/check-success-lines.sh --name net_source_guard \
+            --src crates/net/tests/source_guard_userns.rs --log "${log}" \
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 2 --summary
 
       # bridge の所有トークンの実機前提テスト（`crates/net/tests/bridge_owner_token_privileged.rs`。NET-1・NET-4・#1925・#6082）。
       # 試験は euid 0 と `unshare --net` を要するので `unshare -r` で包み、上で緩和した sysctl を使い回す。

@@ -101,6 +101,12 @@ pub enum NetOpKind {
     /// 接続の失敗で残った請求書 1 件の回収全体（検証拒否・回収・請求書の削除を含む。
     /// `reclaim_attach_recorded_with`。NET-1・SEC-1・REPAIR-4）。
     AttachReclaimRecorded,
+    /// コンテナの口の送信元の固定の投入全体（読み戻しの不一致を含む。`SourceGuard::install`。
+    /// NET-5・SEC-1・REPAIR-4）。
+    SourceGuardInstall,
+    /// 同じ固定の削除全体（所有の不一致を含む。表が無いときは成功。`remove_source_guard`。
+    /// NET-5・SEC-1・REPAIR-4）。
+    SourceGuardRemove,
 }
 
 impl NetOpKind {
@@ -141,6 +147,8 @@ impl NetOpKind {
             NetOpKind::MemberDetachRecorded => "network.member.detach_recorded",
             NetOpKind::MemberDetachAfterReboot => "network.member.detach_after_reboot",
             NetOpKind::AttachReclaimRecorded => "network.attach.reclaim_recorded",
+            NetOpKind::SourceGuardInstall => "network.source_guard.install",
+            NetOpKind::SourceGuardRemove => "network.source_guard.remove",
         }
     }
 }
@@ -315,7 +323,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    const ALL_KINDS: [NetOpKind; 34] = [
+    const ALL_KINDS: [NetOpKind; 36] = [
         NetOpKind::NetlinkOpen,
         NetOpKind::NetlinkSend,
         NetOpKind::NetlinkRecv,
@@ -350,6 +358,8 @@ mod tests {
         NetOpKind::MemberDetachRecorded,
         NetOpKind::MemberDetachAfterReboot,
         NetOpKind::AttachReclaimRecorded,
+        NetOpKind::SourceGuardInstall,
+        NetOpKind::SourceGuardRemove,
     ];
 
     /// REPAIR-4: 操作名は安定した固定文字列。
@@ -420,6 +430,14 @@ mod tests {
         assert_eq!(
             NetOpKind::AttachReclaimRecorded.as_str(),
             "network.attach.reclaim_recorded"
+        );
+        assert_eq!(
+            NetOpKind::SourceGuardInstall.as_str(),
+            "network.source_guard.install"
+        );
+        assert_eq!(
+            NetOpKind::SourceGuardRemove.as_str(),
+            "network.source_guard.remove"
         );
         assert_eq!(NetOpKind::PastaStart.as_str(), "pasta.start");
         assert_eq!(NetOpKind::PastaStop.as_str(), "pasta.stop");

@@ -6,7 +6,7 @@ use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::netlink::{AttrIter, NlMsgBuilder, NlMsgIter};
 use fandhe_container_net::netlink_route::IfName;
 use fandhe_container_net::nftables_batch::{
-    ChainCreate, ChainInfo, ChainPolicy, NftBatch, NftFamily, NftName, TableCreate,
+    ChainCreate, ChainInfo, ChainPolicy, DumpedChain, NftBatch, NftFamily, NftName, TableCreate,
 };
 
 const PRIORITY: [u8; 4] = [0xff, 0xff, 0xfe, 0x0c]; // -500
@@ -108,5 +108,27 @@ fn net5_6185_ingress_chain_reply_is_decoded() {
     for entry in bad {
         let err = reply(&[entry]).unwrap_err();
         assert_eq!(err.code(), NetErrorCode::DataLoss, "{entry:?}");
+    }
+}
+
+/// NET-5・NET-11・SEC-1: chain の列挙は他者の表を読み飛ばし、自分の表の壊れた応答は `DataLoss`。
+#[test]
+fn net5_6185_dumped_chains_are_filtered_by_table_prefix() {
+    let decode = |family: u8, table: &[u8], chain: &[u8]| {
+        let mut b = NlMsgBuilder::new(0x0A03, 0, 1, 0);
+        b.put_fixed(&[family, 0, 0, 0]).unwrap();
+        b.put_attr(1, table).unwrap();
+        b.put_attr(3, chain).unwrap();
+        b.put_attr(5, &[0; 4]).unwrap();
+        DumpedChain::decode(&b.finish().unwrap()[16..], NftFamily::Netdev, "fandhe_ep_")
+    };
+    let ours = decode(5, b"fandhe_ep_a\0", b"ingress\0").unwrap().unwrap();
+    assert_eq!(ours.table().as_str(), "fandhe_ep_a");
+    assert_eq!(ours.name().as_str(), "ingress");
+    assert_eq!(ours.info().policy(), Some(ChainPolicy::Drop));
+    assert_eq!(decode(5, b"other\0", b"a/b\0").unwrap(), None);
+    for (family, chain) in [(1, &b"ingress\0"[..]), (5, b"a/b\0"), (5, b"ingress")] {
+        let err = decode(family, b"fandhe_ep_a\0", chain).unwrap_err();
+        assert_eq!(err.code(), NetErrorCode::DataLoss, "{family} {chain:?}");
     }
 }

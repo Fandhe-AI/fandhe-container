@@ -1,4 +1,4 @@
-//! netdev の表と ingress の chain の作成と読み戻しの結合試験（NET-5・NET-11・SEC-1・#6185）。
+//! netdev の表と ingress の chain の作成・読み戻し・family 単位の列挙の結合試験（NET-5・NET-11・SEC-1・#6185）。
 //!
 //! 隔離した netns の実カーネルで、作った口・優先度・policy がそのまま読み戻せることと、chain の無い表・口の無い chain・
 //! 口が消えた後の表も読み戻せることを確かめる。非特権 user namespace と `ip`・`nft` が要るため `#[ignore]` で分ける。
@@ -81,7 +81,7 @@ fn child() {
     nft.send_batch(TIMEOUT, |batch| {
         batch.push_with(|seq| owned.build(seq))?;
         batch.push_with(|seq| ingress.build(seq))?;
-        // chain の無い表・口の無い chain・接頭辞の違う表。
+        // chain の無い表・口の無い chain・他者の表。
         for table in ["fandhe_ep_b", "fandhe_ep_c", "other"] {
             let table = TableCreate::new(NETDEV, name(table));
             batch.push_with(|seq| table.build(seq))?;
@@ -94,6 +94,18 @@ fn child() {
         Ok(())
     })
     .unwrap();
+    run("nft", &["add", "chain", "netdev", "other", "foreign"]);
+    for table in ["fandhe_ep_a", "other"] {
+        let chain = if table == "other" {
+            "foreign"
+        } else {
+            "ingress"
+        };
+        run(
+            "nft",
+            &["add", "rule", "netdev", table, chain, "counter", "drop"],
+        );
+    }
 
     let get = |table| {
         nft.chain_info(
@@ -129,17 +141,45 @@ fn child() {
     };
     let all = ["fandhe_ep_a", "fandhe_ep_b", "fandhe_ep_c"];
     assert_eq!(tables(), all);
+    let chains = nft.dump_chains(NETDEV, PREFIX, 64, TIMEOUT).unwrap();
+    let mut got: Vec<_> = chains
+        .iter()
+        .map(|c| (c.table().as_str(), c.name().as_str(), shape(c.info())))
+        .collect();
+    got.sort_by_key(|(table, ..)| *table);
+    let want = [
+        ("fandhe_ep_a", "ingress", with(vec!["fcvh0"])),
+        ("fandhe_ep_c", "ingress", with(vec![])),
+    ];
+    assert_eq!(got, want);
+    let rules = nft.dump_family_rules(NETDEV, PREFIX, 64, TIMEOUT).unwrap();
+    let got: Vec<_> = rules
+        .iter()
+        .map(|(t, r)| (t.as_str(), r.chain().as_str()))
+        .collect();
+    assert_eq!(got, [("fandhe_ep_a", "ingress")]);
+    // 上限は、接頭辞で絞る前の 3 件（他者の表の 1 件を含む）に掛かる。
+    let over = nft.dump_chains(NETDEV, PREFIX, 2, TIMEOUT).unwrap_err();
+    assert_eq!(over.code(), NetErrorCode::ResourceExhausted);
 
     // 口が消えると、v6.13 以前は chain も消え、v6.14 以降は chain が残る。どちらでも読み戻せて、表は残る。
     run("ip", &["link", "del", "fcvh0"]);
-    match get("fandhe_ep_a") {
-        Ok(info) => assert_eq!((info.hook(), info.priority()), (Some(0), Some(-500))),
-        Err(e) => assert_eq!(e.code(), NetErrorCode::NotFound, "{e}"),
-    }
+    let left = match get("fandhe_ep_a") {
+        Ok(info) => {
+            assert_eq!((info.hook(), info.priority()), (Some(0), Some(-500)));
+            2
+        }
+        Err(e) => {
+            assert_eq!(e.code(), NetErrorCode::NotFound, "{e}");
+            1
+        }
+    };
+    let chains = nft.dump_chains(NETDEV, PREFIX, 64, TIMEOUT).unwrap();
+    assert_eq!(chains.len(), left);
     assert_eq!(tables(), all);
 }
 
-/// NET-5・NET-11・SEC-1・#6185: 作った表と chain が、そのまま読み戻せる。
+/// NET-5・NET-11・SEC-1・#6185: 作った表と chain が、単独の照会と family 単位の列挙の両方で、そのまま読み戻せる。
 #[test]
 #[ignore = "needs an unprivileged user namespace, ip and nft; NET-5・NET-11・#6185. See AGENTS.md real-machine tests"]
 fn net5_6185_netdev_tables_and_ingress_chains_read_back() {

@@ -2363,8 +2363,9 @@ jobs:
             --src crates/net/tests/network_detach_renamed_veth.rs --log "${log}" \
             --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 2 --summary
 
-      # 別の状態ルートとの同時の公開と、上限の 64 件の一括の公開と、ホストで待ち受け中のポートへの公開の実機前提テスト 6 件
-      # （`crates/net/tests/publish_race_userns.rs`。NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163）。
+      # 別の状態ルートとの同時の公開と、上限の 64 件の一括の公開と、ホストで待ち受け中のポートへの公開と、
+      # 公開先のアドレスがホストから外れた後の通信の実機前提テスト 7 件
+      # （`crates/net/tests/publish_race_userns.rs`。NET-1・NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163・#6173）。
       # 試験が自分を `unshare -rnm` で起動し直すので外側は包まず、上で緩和した sysctl を使い回す。
       # sudo・新しい check-run・permissions は増やさない。
       - name: net の同時の公開の試験の実行（実機前提テスト・--ignored。NET-3・SEC-1・#3191）
@@ -2385,7 +2386,7 @@ jobs:
           scripts/run-with-deadline.sh --name net_publish_race --deadline 150 --log "${log}" -- "${bins}" --ignored
           scripts/check-success-lines.sh --name net_publish_race \
             --src crates/net/tests/publish_race_userns.rs --log "${log}" \
-            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 6 --summary
+            --libtest-ignored --select '^test [A-Za-z0-9_]+ \.\.\. ' --min 7 --summary
 
       # ホストのアドレスを含む /24 を避ける network create の実機前提テスト 1 件
       # （`crates/net/tests/network_create_host_subnet_userns.rs`。NET-1・NET-6・#6174）。
@@ -2512,11 +2513,12 @@ jobs:
       # RPC の要求からの公開つきの接続と、別の状態ルートとの同時の公開と、途中で失敗した接続の回収の実機前提テスト
       # （同じファイルの `#[ignore]` 試験。NET-1・NET-3・SEC-1・REPAIR-4・#5838・#3191）。最後の切り離し・接続の失敗・削除での
       # DNS ヘルパーの停止も見る（NET-5・#5837。起動は接続が行い、別の scope には入れない口に差し替える）。
+      # `fib` の無いカーネルの代わりの拒否も見る（#6173。共有ライブラリを `cc` でビルドする）。
       # 前提・包み方・照合は上のステップと同じで、上でビルドしたバイナリを使う。
-      # 期限の層: 試験ごとの補助 120 秒 × 5 件 = 600 秒 < ステップ 12 分。試験を足したら見直す（REPAIR-5）。
+      # 期限の層: 試験ごとの補助 120 秒 × 6 件 = 720 秒 < ステップ 14 分。試験を足したら見直す（REPAIR-5）。
       - name: plugin-net の公開つきの接続と DNS ヘルパーの停止の実行（実機前提テスト・--ignored。NET-1・NET-3・NET-5・#5838・#5837）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
-        timeout-minutes: 12
+        timeout-minutes: 14
         run: |
           set -euo pipefail
           json="${RUNNER_TEMP}/plugin-net-bin-linux-build.json"
@@ -2526,6 +2528,7 @@ jobs:
             net3_5838_recorded_ports_stay_reserved_across_a_reboot \
             net3_3191_concurrent_attach_over_rpc_has_one_winner \
             net1_5838_failed_publishing_attach_is_reclaimed_over_rpc \
+            net3_6173_publishing_is_refused_without_fib_over_rpc \
             net5_5837_dns_helper_stops_with_its_last_member_over_rpc; do
             log="${RUNNER_TEMP}/${t}.log"
             scripts/run-with-deadline.sh --name "${t:0:48}" --deadline 120 --log "${log}" -- \

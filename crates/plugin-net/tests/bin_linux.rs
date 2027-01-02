@@ -1,6 +1,6 @@
 //! ビルドした bin を起動側の試験から駆動する結合試験（PLUG-1・PLUG-12・NET-1・REPAIR-5・#4723・#4724）。Linux だけで動く。
 //!
-//! 別 UID の listener が要る 1 件と、カーネル資源を作る 21 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
+//! 別 UID の listener が要る 1 件と、カーネル資源を作る 22 件は `#[ignore]`（実行方法は `AGENTS.md`「実機前提テスト」）。
 #![cfg(target_os = "linux")]
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -1532,6 +1532,84 @@ fn net3_5838_attach_publishes_ports_over_rpc() {
     assert_eq!(recorded(), [("c1".to_owned(), 64), ("c2".to_owned(), 0)]);
     call(&mut s, 3, detach("web")).expect("detach");
     assert_eq!((dnat_rules(), links(VETH_PREFIX).len()), (0, 1));
+    close(s, running);
+}
+
+/// `fib` 式の無いカーネルの代わり。`LD_PRELOAD` で読ませ、plugin が送る netlink の式の名前 `fib`（`NFTA_EXPR_NAME`）を
+/// カーネルに無い名前に書き換える。
+const NO_FIB: &str = r#"
+#define _GNU_SOURCE
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *to, socklen_t to_len)
+{
+    static const struct { unsigned short len, type; char name[4]; } fib = { 8, 1, "fib" };
+    char *copy = malloc(len + 1);
+    if (!copy)
+        abort();
+    memcpy(copy, buf, len);
+    for (size_t at = 0; at + sizeof fib <= len; at += 4)
+        if (!memcmp(copy + at, &fib, sizeof fib))
+            copy[at + 4] = 'x';
+    ssize_t sent = syscall(SYS_sendto, fd, copy, len, flags, to, to_len);
+    free(copy);
+    return sent;
+}
+"#;
+
+/// NET-1・NET-3・SEC-1・ERR-1・#6173（実機前提）: `fib` の無いカーネルでは、公開つきの接続は `FailedPrecondition` で断られ、
+/// veth・ルール・状態ルートのファイル・予約・アドレスを残さない。公開の無い接続は通る。
+#[test]
+#[ignore = "requires root in fresh network and mount namespaces (unshare --net --mount): NET-1, NET-3, #6173"]
+fn net3_6173_publishing_is_refused_without_fib_over_rpc() {
+    enter_private_mounts();
+    run("ip", &["link", "set", "lo", "up"]);
+    run("ip", &["address", "add", "192.0.2.10/32", "dev", "lo"]);
+    let host = Host::bind();
+    let root = host.state_root();
+    define(&root, &bridge_definition("web"));
+    let source = host.socket().with_file_name("no_fib.c");
+    let library = source.with_extension("so");
+    std::fs::write(&source, NO_FIB).expect("write the source");
+    let [source, library] = [&source, &library].map(|p| p.to_str().expect("utf8"));
+    run("cc", &["-shared", "-fPIC", "-o", library, source]);
+    let publish = || attach_publishing("web", "c1", vec![publish_tcp("192.0.2.10", 8080)]);
+
+    let preload = format!("LD_PRELOAD={library}");
+    let running = spawn_with(attacher(&["env", &preload]), &host.socket(), &root);
+    let mut s = host.accept();
+    call(&mut s, 1, create("web", "10.89.1.0", 24)).expect("create");
+    let state = || (links(VETH_PREFIX), ruleset(), files(&root));
+    let before = state();
+    // 2 回目も同じ理由で断られる（1 回目が予約を残すと `AlreadyExists` になる）。
+    for id in 2..4 {
+        let (code, message) = call(&mut s, id, publish()).expect_err("no fib");
+        assert_eq!(code, PluginErrorCode::FailedPrecondition, "{message}");
+        // `ENOENT`（2）。カーネルは規則 2 本を含むバッチを丸ごと断る。
+        let rejected = "nf_tables batch rejected: 2 message failure(s), first at body[0] ";
+        assert!(
+            message.starts_with(rejected) && message.ends_with("errno 2)"),
+            "{message}"
+        );
+        assert_eq!(state(), before);
+    }
+    let Ok(NetworkResponse::Attached(c1)) = call(&mut s, 4, attach("web")) else {
+        panic!("an attach without published ports must succeed");
+    };
+    assert_eq!(c1.address, cidr("10.89.1.2", 24));
+    assert!(!ruleset().contains("fib"), "{}", ruleset());
+    call(&mut s, 5, detach("web")).expect("detach");
+    close(s, running);
+
+    // `fib` があれば、同じ要求は通る。
+    let running = spawn_attacher(&host.socket(), &root);
+    let mut s = host.accept();
+    call(&mut s, 1, publish()).expect("attach");
+    assert_eq!(ruleset().matches("fib daddr type local dnat to").count(), 2);
     close(s, running);
 }
 

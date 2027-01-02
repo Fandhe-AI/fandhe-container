@@ -3363,6 +3363,13 @@ mod tests {
             rule.exprs(),
             &masquerade::masquerade_rule_exprs(&gateway, &bridge).unwrap()
         );
+        // `-p` の無い接続は、fib の無いカーネルでも動く（接続は公開が無ければ nft のバッチを送らない。#6173）。
+        assert!(
+            rule.exprs()
+                .exprs()
+                .iter()
+                .all(|e| e.name().as_str() != "fib")
+        );
     }
 
     /// NET-1・TASK-139.1: 全手順成功。

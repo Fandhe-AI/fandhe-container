@@ -82,8 +82,8 @@ use crate::error::{NetError, NetErrorCode};
 use crate::nftables_batch::{NftBatchOutcome, NftName};
 use crate::nftables_rules::{
     DumpedRule, NFT_NAT_DNAT, NFT_NAT_SNAT, NFT_REG_1, NFT_REG32_00, NFTA_NAT_REG_ADDR_MAX,
-    NFTA_NAT_REG_ADDR_MIN, NFTA_NAT_TYPE, NftBitwise, NftCmp, NftCmpOp, NftExpr, NftImmediate,
-    NftPayload, NftRegister, NftRuleExprs, PayloadBase,
+    NFTA_NAT_REG_ADDR_MIN, NFTA_NAT_TYPE, NftBitwise, NftCmp, NftCmpOp, NftExpr, NftFib,
+    NftImmediate, NftPayload, NftRegister, NftRuleExprs, PayloadBase,
 };
 
 /// GETTABLE dump で受け取る ipv4 テーブルの総数の上限。
@@ -313,7 +313,7 @@ fn spans_overlap(a: &std::ops::Range<usize>, b: &std::ops::Range<usize>) -> bool
 }
 
 /// nat より前の式列を遡り、レジスタ `reg` の 4 バイトへ最後に書いた式が `immediate` であることを証明して
-/// その値を返す。間に同じ領域を書き換える式（payload・bitwise）や、書き込みの有無を判定できない式が
+/// その値を返す。間に同じ領域を書き換える式（payload・bitwise・fib）や、書き込みの有無を判定できない式が
 /// あれば `FailedPrecondition`（fail-closed。NET-1・NET-3・SEC-1・#3346）。
 fn proven_immediate(before_nat: &[NftExpr], reg: NftRegister) -> Result<Ipv4Addr, NetError> {
     let target = reg_span(reg, 4);
@@ -340,6 +340,12 @@ fn proven_immediate(before_nat: &[NftExpr], reg: NftRegister) -> Result<Ipv4Addr
             "bitwise" => {
                 let b = NftBitwise::from_expr(e).map_err(|_| unrecognized())?;
                 if spans_overlap(&reg_span(b.dreg(), b.byte_len()), &target) {
+                    value = None;
+                }
+            }
+            "fib" => {
+                let f = NftFib::from_expr(e).map_err(|_| unrecognized())?;
+                if spans_overlap(&reg_span(f.dreg(), f.byte_len()), &target) {
                     value = None;
                 }
             }
@@ -1043,6 +1049,59 @@ mod tests {
         });
         let err = recognize_dnat_target(&exprs).expect_err("reject");
         assert_eq!(err.code(), NetErrorCode::FailedPrecondition);
+    }
+
+    /// NET-1・NET-3・SEC-1・#6173: `fib daddr type local` の条件を持つ今の形も、持たない前の版の形も、
+    /// 受け口と転送先を同じに読む。
+    #[test]
+    fn net3_6173_rules_with_and_without_fib_are_recognized() {
+        let p = port(PortProtocol::Tcp, [192, 0, 2, 10], 8080);
+        let is_local =
+            |e: &NftExpr| NftCmp::from_expr(e).is_ok_and(|c| c.data().as_bytes() == NftFib::LOCAL);
+        let old = rebuilt(&p, |e| {
+            let condition = e.name().as_str() == "fib" || is_local(e);
+            if condition { vec![] } else { vec![e.clone()] }
+        });
+        let now = kernel_shaped(&p);
+        assert_eq!((now.exprs().len(), old.exprs().len()), (11, 9));
+        for rule in [now, old] {
+            let l = recognize_dnat_listener(&rule).expect("ok").expect("some");
+            assert_eq!((l.host_addr(), l.host_port()), (p.host_addr(), 8080));
+            assert_eq!(
+                recognize_dnat_target(&rule).expect("ok"),
+                Some(Ipv4Addr::new(10, 0, 0, 2))
+            );
+        }
+    }
+
+    /// NET-1・NET-3・SEC-1・#6173: immediate の後の fib は、転送先のレジスタに重ならないときだけ転送先を変えない。
+    /// 知らない形の fib は、置き場所によらず拒否する。
+    #[test]
+    fn net3_6173_dnat_target_rejects_fib_overwrite_and_unknown_fib() {
+        let p = port(PortProtocol::Tcp, [192, 0, 2, 10], 8080);
+        let fib = |attrs: &[(u16, u32)]| {
+            let attrs = attrs
+                .iter()
+                .map(|(t, v)| NftExprAttr::u32_be(*t, *v).expect("a"))
+                .collect();
+            NftExpr::new(NftExprName::new("fib").expect("n"), attrs).expect("fib")
+        };
+        let target = |fib: NftExpr| {
+            recognize_dnat_target(&rebuilt(&p, |e| match e.name().as_str() {
+                NAT_EXPR => vec![fib.clone(), e.clone()],
+                _ => vec![e.clone()],
+            }))
+            .map_err(|e| e.code())
+        };
+        let refused = Err(NetErrorCode::FailedPrecondition);
+        // 1 と 8 は転送先のレジスタ（`NFT_REG_1` と、同じ領域の `NFT_REG32_00`）、3 は別のレジスタ。
+        assert_eq!(target(fib(&[(1, 1), (2, 3), (3, 2)])), refused);
+        assert_eq!(target(fib(&[(1, 8), (2, 3), (3, 2)])), refused);
+        let moved = Some(Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(target(fib(&[(1, 3), (2, 3), (3, 2)])), Ok(moved));
+        assert_eq!(target(fib(&[(1, 3), (2, 3)])), refused);
+        assert_eq!(target(fib(&[(1, 3), (2, 1), (3, 2)])), refused);
+        assert_eq!(target(fib(&[(1, 3), (2, 3), (3, 2), (4, 0)])), refused);
     }
 
     /// NET-1・NET-3・SEC-1・#3346: nat が immediate の書いていない別レジスタを参照する並びは拒否する。

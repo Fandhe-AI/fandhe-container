@@ -1016,8 +1016,8 @@ fn net1_net3_5838_real_published_ports_live_with_the_container() {
     let c1 = host.start("c1");
     c1.assert_reachable();
     let rules = [
-        "ip daddr 192.0.2.10 tcp dport 18080 dnat to 10.89.1.2:8080",
-        "ip daddr 192.0.2.10 udp dport 53 dnat to 10.89.1.2:5353",
+        "ip daddr 192.0.2.10 tcp dport 18080 fib daddr type local dnat to 10.89.1.2:8080",
+        "ip daddr 192.0.2.10 udp dport 53 fib daddr type local dnat to 10.89.1.2:5353",
     ];
     let want = ["prerouting", "output"].map(|chain| rules.map(|r| format!("{chain}: {r}")));
     assert_eq!(port_rules(), want.concat());

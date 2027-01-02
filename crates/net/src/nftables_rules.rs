@@ -42,7 +42,7 @@
 //!
 //! # 未実装範囲（REPAIR-3。実装済みを装わない）
 //! - 型付き expr は payload（load 形式）・masq・cmp・immediate・nat・bitwise（mask-xor 形式のみ。[`NftBitwise`]）・meta（load 形式のみ。
-//!   [`NftMeta`]）。shift 等の bitwise・meta の set 形式は未実装
+//!   [`NftMeta`]）・fib（`daddr type` のみ。[`NftFib`]）。shift 等の bitwise・meta の set 形式は未実装
 //! - GETRULE dump によるハンドルの再照会・プロセス再起動後のハンドル復元。ハンドルは NEWRULE の `NLM_F_ECHO` 応答
 //!   （`RuleCreate::build_echo`。NET-3）からだけ取れる。詳細は各サブモジュールの doc
 //! - `NLA_F_NET_BYTEORDER` 付き属性のデコード（本エンコーダが出さないため現状は拒否。必要になった時点で受理を検討する）
@@ -50,6 +50,7 @@
 mod bitwise;
 mod cmp;
 mod data;
+mod fib;
 mod immediate;
 mod masq;
 mod meta;
@@ -60,6 +61,7 @@ mod rule;
 pub use bitwise::*;
 pub use cmp::*;
 pub use data::*;
+pub use fib::*;
 pub use immediate::*;
 pub use masq::*;
 pub use meta::*;

@@ -1,5 +1,5 @@
-//! 別の状態ルートとの同時の公開と、上限の件数の一括の公開と、ホストのアプリが待ち受けているポートへの公開の結合試験
-//! （NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163）。
+//! 別の状態ルートとの同時の公開と、上限の件数の一括の公開と、ホストのアプリが待ち受けているポートへの公開と、
+//! 公開先のアドレスがホストから外れた後の通信の結合試験（NET-1・NET-3・NET-11・SEC-1・REPAIR-5・#3191・#6163・#6173）。
 //!
 //! 公開の入口だけを使い、同じ受け口の片方だけが成功すること、照合の最中の更新ではやり直して成功すること、更新が続けば
 //! 期限で断って何も残さないことを確かめる。アプリが待ち受けている間は断って何も残さず、やめれば成功することも、実物の
@@ -10,11 +10,12 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::ops::Range;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
@@ -41,6 +42,9 @@ const PARENT_NS: &str = "FANDHE_NET_PUBLISH_RACE_PARENT_NS";
 const BASE: &str = "FANDHE_NET_PUBLISH_RACE_BASE";
 /// 同時に公開する回数。手元で多く回すときに変える。
 const ROUNDS: &str = "FANDHE_NET_PUBLISH_RACE_ROUNDS";
+
+/// 応答役へ、返す名前と待つ先を渡す。
+const ANSWER: &str = "FANDHE_NET_PUBLISH_RACE_ANSWER";
 
 type Published = Result<Vec<PublishedPort>, PublishPortsError>;
 
@@ -273,6 +277,141 @@ fn in_own_namespaces(test: &str, child: fn(&Path)) {
     assert!(out.status.success(), "child failed: {out:?}");
     assert!(stdout.contains(&format!("{test}: child ok")), "{stdout}");
     print!("{stdout}");
+}
+
+/// コンテナの中で `at` の TCP と UDP を待ち、つながるたびに名前を返すプロセス。
+struct Responder(Child);
+
+impl Responder {
+    fn start(test: &str, root: &Root, name: &str, at: (IpAddr, u16)) -> Self {
+        let mut child = in_netns(&root.container.netns_path)
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--no-capture", test])
+            .env(ANSWER, format!("{name} {}", SocketAddr::from(at)))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = lines.any(|l| l.unwrap().ends_with("ready"));
+        let started = Self(child);
+        assert!(ready, "{name} did not start");
+        started
+    }
+
+    /// 応答役として起動されていれば、止められるまで応答する。
+    fn serve_if_asked() {
+        let Ok(answer) = std::env::var(ANSWER) else {
+            return;
+        };
+        let (name, at) = answer.split_once(' ').unwrap();
+        let (reply, at) = (format!("{name}\n"), at.parse::<SocketAddr>().unwrap());
+        let (tcp, udp) = (TcpListener::bind(at).unwrap(), UdpSocket::bind(at).unwrap());
+        println!("ready");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for stream in tcp.incoming() {
+                    let mut stream = stream.unwrap();
+                    stream.read_exact(&mut [0]).unwrap();
+                    stream.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+            loop {
+                let (_, from) = udp.recv_from(&mut [0; 8]).unwrap();
+                udp.send_to(reply.as_bytes(), from).unwrap();
+            }
+        });
+    }
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+fn in_netns(netns: &Path) -> Command {
+    let mut cmd = Command::new("nsenter");
+    cmd.arg(format!("--net={}", netns.display())).arg("--");
+    cmd
+}
+
+fn ip(mut cmd: Command, args: &str) {
+    let out = cmd.args(args.split(' ')).output().unwrap();
+    assert!(out.status.success(), "{args}: {out:?}");
+}
+
+/// `HOST` の 8080 番へ新しくつなぎ、返った名前を、ホスト発と `sender` のコンテナ発の TCP・UDP の順に返す。
+fn who_answers(sender: &Root) -> [String; 4] {
+    let ask = |mut cmd: Command, protocol: &str| {
+        let script = format!("exec 3<>/dev/{protocol}/{HOST}/8080; echo >&3; head -n 1 <&3");
+        let out = cmd
+            .args(["timeout", "5", "bash", "-c", &script])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let host = || Command::new("env");
+    let container = || in_netns(&sender.container.netns_path);
+    [
+        ask(host(), "tcp"),
+        ask(host(), "udp"),
+        ask(container(), "tcp"),
+        ask(container(), "udp"),
+    ]
+}
+
+/// NET-1・NET-3・SEC-1・#6173: 公開先のアドレスがホストから外れている間、規則は残っていても当たらず、通信はその
+/// アドレスを持つ別の機械に届く。アドレスが戻ればまたコンテナに届く。
+#[test]
+#[ignore = "needs an unprivileged user namespace, ip, nsenter and bash; NET-1・NET-3・SEC-1・#6173. See AGENTS.md real-machine tests"]
+fn net1_6173_rules_match_only_while_the_host_has_the_address() {
+    const TEST: &str = "net1_6173_rules_match_only_while_the_host_has_the_address";
+    Responder::serve_if_asked();
+    in_own_namespaces(TEST, |base| {
+        fs::write("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+        let mut published = Root::new(base, "race-a", 1);
+        let mut sender = Root::new(base, "race-b", 2);
+        // アドレスを引き継ぐ「別の機械」。ホストにアドレスがある間は、ホスト自身への経路が先に選ばれる。
+        let other = Root::new(base, "race-c", 3);
+        ip(
+            in_netns(&other.container.netns_path),
+            &format!("ip addr add {HOST}/32 dev lo"),
+        );
+        let via = other.container.address.addr();
+        ip(
+            Command::new("ip"),
+            &format!("route add {HOST}/32 via {via}"),
+        );
+        let inside = published.container.address.addr();
+        let _container = Responder::start(TEST, &published, "container", (inside, 80));
+        let _other = Responder::start(TEST, &other, "other", (HOST.into(), 8080));
+
+        let ports = [PortProtocol::Tcp, PortProtocol::Udp]
+            .map(|protocol| PortPublish::new(protocol, HOST, 8080, 80).unwrap());
+        let handles = publish_container_ports(
+            &published.route,
+            &published.nft,
+            &published.net,
+            &published.container,
+            &ports,
+            &mut published.ports,
+            TIMEOUT,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert_eq!(who_answers(&sender), ["container"; 4]);
+            let taken = sender.publish(None).unwrap_err();
+            assert_eq!(taken.error.code(), NetErrorCode::AlreadyExists);
+
+            ip(Command::new("ip"), &format!("addr del {HOST}/24 dev lo"));
+            assert_eq!(who_answers(&sender), ["other"; 4]);
+            assert_eq!(published.listeners(), 2);
+            ip(Command::new("ip"), &format!("addr add {HOST}/24 dev lo"));
+        }
+        published.unpublish(handles);
+        assert_eq!(published.listeners(), 0);
+    });
 }
 
 /// NET-3・NET-11・#6163: 1 回の上限の 64 件を接続の後に公開しても、応答で受信バッファがあふれず、ルールが 128 本入る。

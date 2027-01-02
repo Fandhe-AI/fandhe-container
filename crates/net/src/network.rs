@@ -87,6 +87,11 @@ pub mod attach_claim;
 #[cfg(any(test, all(feature = "attach-fault-test-support", target_os = "linux")))]
 mod attach_fault;
 pub mod delete;
+#[expect(
+    dead_code,
+    reason = "ネットワークの作成への配線は #6189 の次の本で足す"
+)]
+mod foreign_source;
 mod host_addr;
 pub(crate) mod host_listeners;
 pub mod ipam;

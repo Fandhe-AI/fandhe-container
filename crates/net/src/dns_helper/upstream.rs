@@ -669,7 +669,8 @@ fn build_servfail(
 
 /// bridge 側で送信元詐称（他コンテナの IP・MAC の騙り）が防がれていることの証明（NET-12・NET-5）。
 /// 転送はクエリの送信元 IP だけでコンテナを識別するため、これが成り立たない環境では別コンテナの上流を利用できてしまう。
-/// 製品ビルドでは値を作る公開 API が無く（検証済みを装えない）、bridge ルールの実検査が入るまで転送は有効化できない。
+/// 製品のビルドでは値を作る公開 API が無く（検証済みを装えない）、bridge ルールの実検査が入るまで転送は有効化できない。
+/// 例外は試験専用の feature `dns-helper-test-support` の `for_test` だけで、リリースビルドは compile_error で止まる。
 /// `Clone` / `Copy` / `Default` を実装せず、証明の複製・既定値での生成もできない。`std::mem::zeroed` / `transmute` は
 /// `unsafe` で安全なコードからは偽造できないが、防御的にフィールドを `NonZeroU8` にして全ゼロのビットパターンを
 /// 有効値にしない。
@@ -683,12 +684,14 @@ pub struct SourceVerified(
 );
 
 impl SourceVerified {
-    /// テスト専用の証明生成。製品ビルドには公開コンストラクタを置かない（fail-closed）。
+    /// 試験専用の証明生成。単体試験か feature `dns-helper-test-support`（リリースでは compile_error）のときだけあり、
+    /// 製品のビルドには公開コンストラクタを置かない（fail-closed）。
     /// 「各 port の送信元 MAC と IPv4 アドレスの対応が bridge で強制され、ARP 詐称も防がれている」ことを
     /// 実際のルールから確認して証明を返す実装〔nftables の bridge 家族ルール。`nftables_rules` に必要な expr が未実装〕
     /// が入るまで、製品コードから [`ForwardingHandler`] を作る経路は存在しない（REPAIR-3。NET-12・NET-5）。
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
+    #[cfg(any(test, feature = "dns-helper-test-support"))]
+    #[doc(hidden)]
+    pub fn for_test() -> Self {
         Self(NonZeroU8::MIN)
     }
 }
@@ -882,7 +885,7 @@ impl QueryHandler for ForwardingHandler {
 mod tests {
     use super::*;
     use crate::dns_helper::host_upstream::REREAD_INTERVAL;
-    use crate::dns_helper::tcp::tests::{connect, framed, read_reply};
+    use crate::dns_helper::tcp::tests::framed;
     use crate::dns_helper::tests::recv_uninterrupted;
     use crate::dns_helper::{
         DnsHelperServer, DnsListenAddr, DnsName, MAX_INFLIGHT_DEFERRED, MAX_RESPONSE_GROWTH,
@@ -1344,54 +1347,8 @@ mod tests {
         assert_eq!(server.stats().suppressed, 0);
     }
 
-    /// NET-5・NET-12（#6192）: 512 バイトを超える応答は UDP では TC=1 のまま届き、TCP で聞き直すと全部届く。
-    #[test]
-    fn net12_6192_large_reply_arrives_over_tcp() {
-        const ANSWERS: usize = 300;
-        let a = Ipv4Addr::new(198, 51, 100, 7);
-        // 同じ番号の UDP と TCP を持つ上流。UDP は質問だけを TC=1 で返す。
-        let (udp, listener) = (0..16)
-            .find_map(|_| {
-                let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-                let tcp = TcpListener::bind(udp.local_addr().unwrap()).ok()?;
-                Some((udp, tcp))
-            })
-            .unwrap();
-        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        thread::spawn(move || {
-            let mut buf = [0; 600];
-            let (n, from) = recv_uninterrupted(&udp, &mut buf).unwrap();
-            let mut r = reply_to(&buf[..n], a, 0);
-            r[2] |= 0x02;
-            udp.send_to(&r, from).unwrap();
-        });
-        let addr = tcp_upstream(listener, move |mut s| {
-            let q = read_framed(&mut s)?;
-            s.write_all(&framed(&reply_to(&q, a, ANSWERS)))
-        });
-        let (h, reg) = handler_with(&[(Ipv4Addr::LOCALHOST, addr)]);
-        reg.replace_members([Ipv4Addr::LOCALHOST].into());
-        let (stop, join, addr) = spawn_serve(h);
-
-        let pkt = query(0x7777, EXTERNAL, 1, 0);
-        let udp = client();
-        udp.send_to(&pkt, addr).unwrap();
-        let mut buf = [0; 600];
-        let (n, _) = recv_uninterrupted(&udp, &mut buf).unwrap();
-        assert_eq!((n, &buf[..2], buf[2] & 0x02), (pkt.len(), &pkt[..2], 0x02));
-
-        // 1 接続で 2 件続けて（glibc の A と AAAA の聞き方）。
-        let mut c = connect(addr.into());
-        for _ in 0..2 {
-            c.write_all(&framed(&pkt)).unwrap();
-            assert_eq!(read_reply(&c), reply_to(&pkt, a, ANSWERS));
-        }
-        stop.store(true, Ordering::Relaxed);
-        assert_eq!(join.join().unwrap().stats().tcp_answered, 2);
-    }
-
-    /// NET-12・REPAIR-5（#6192）: 黙る・少しずつ返す・壊れた応答の上流は 1 試行で見切って次へ進む。全部だめなら
-    /// SERVFAIL を返し、渡した期限（接続の全体の期限）が短ければそこで切る。
+    /// NET-12・REPAIR-5（#6192）: 少しずつ返す・壊れた応答の上流は 1 試行で見切って次へ進む。渡した期限（接続の全体の
+    /// 期限）が短ければそこで切って SERVFAIL を返す。黙る・切る上流は結合試験 `dns_forward_tcp` が見る。
     #[test]
     fn repair5_6192_bad_tcp_upstreams_are_cut_and_skipped() {
         let local = || TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1426,12 +1383,10 @@ mod tests {
         };
         let long = Duration::from_secs(60);
 
-        for bad in [silent, drip] {
-            set(&[wrong_id, bad, good]);
-            let t = Instant::now();
-            assert_eq!(deferred_tcp(&h, &pkt, long), reply_to(&pkt, a, 1));
-            assert!(t.elapsed() >= FORWARD_ATTEMPT_TIMEOUT);
-        }
+        set(&[wrong_id, drip, good]);
+        let t = Instant::now();
+        assert_eq!(deferred_tcp(&h, &pkt, long), reply_to(&pkt, a, 1));
+        assert!(t.elapsed() >= FORWARD_ATTEMPT_TIMEOUT);
         assert_eq!(h.forward_failed(), 0);
         // 全部だめで、接続の残りが短い: 1 試行の期限も待たずに切れる（切れなければ転送の全体の 2.5 秒かかる）。
         set(&[silent, drip, silent]);

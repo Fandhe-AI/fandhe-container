@@ -12,7 +12,8 @@
 //! 1. 専用テーブルの照会が `NotFound`（所有トークンの一致・不一致を問わず、あれば断る。照会の失敗も断る）
 //! 2. bridge の照会が `NotFound`
 //! 3. host veth の照会が `NotFound`
-//! 4. pin: 置き場が記録と同じ実体なら、マウントされていない空ファイルで、所有記録と請求書の識別子が
+//! 4. 送信元の守りの表の照会が `NotFound`（所有トークンの一致・不一致を問わない。#6187）
+//! 5. pin: 置き場が記録と同じ実体なら、マウントされていない空ファイルで、所有記録と請求書の識別子が
 //!    一致するときだけ消す（`unpin_stale_path`。マウントがあれば umount せず断る）。置き場の実体が違うとき
 //!    （tmpfs の作り直し等）は、固定設定の置き場に同名の pin が無いと確かめられたときだけ進む。識別子の無い
 //!    記録は pin が無ければ進み、あれば断る
@@ -79,7 +80,7 @@ pub(crate) fn reclaim_member_after_reboot_with<O: DeleteOps>(
     let table: &NftName = names.table();
     let bridge: &IfName = names.bridge();
 
-    // 1〜3. カーネルに同名の資源が無いことを、変更の前に確かめる。
+    // 1〜4. カーネルに同名の資源が無いことを、変更の前に確かめる。
     if ops.deadline_exceeded() {
         return Err(reject(expired(), report));
     }
@@ -104,8 +105,16 @@ pub(crate) fn reclaim_member_after_reboot_with<O: DeleteOps>(
         "host veth of the member exists in this boot",
     )
     .map_err(|e| reject(e, NetworkDeleteReport::default()))?;
+    if ops.deadline_exceeded() {
+        return Err(reject(expired(), report));
+    }
+    require_absent(
+        ops.source_guard_info(claim.endpoint()),
+        "source guard of the member exists in this boot",
+    )
+    .map_err(|e| reject(e, NetworkDeleteReport::default()))?;
 
-    // 4. pin。置き場が記録と同じ実体かを見てから、残った空ファイルだけを消す。
+    // 5. pin。置き場が記録と同じ実体かを見てから、残った空ファイルだけを消す。
     if ops.deadline_exceeded() {
         return Err(reject(expired(), report));
     }

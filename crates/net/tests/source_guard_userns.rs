@@ -22,9 +22,10 @@ use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::instrument::{NetOpKind, NetOpOutcome, NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::{IfName, IpPrefix, NetlinkRouteSocket};
 use fandhe_container_net::netns::ContainerNetns;
+use fandhe_container_net::network::reconcile::{IntentKeep, reconcile_network_recorded};
 use fandhe_container_net::network::recorded::{
-    RecordedError, attach_container_recorded, create_network_recorded, detach_member_recorded,
-    reclaim_attach_recorded,
+    RecordedError, attach_container_recorded, create_network_recorded, delete_network_recorded,
+    detach_member_recorded, detach_member_recorded_after_reboot, reclaim_attach_recorded,
 };
 use fandhe_container_net::network::source_guard::{
     SourceGuard, SourceGuardRemoval, SourceGuardState, remove_source_guard,
@@ -37,7 +38,7 @@ use fandhe_container_net::network::{
     create_network, delete_network, detach_container,
 };
 use fandhe_container_net::network_store::{
-    MemberId, MemberIntent, NetworkDefinition, NetworkLockGuard, NetworkStore,
+    HostGeneration, MemberId, MemberIntent, NetworkDefinition, NetworkLockGuard, NetworkStore,
 };
 use fandhe_container_net::nftables_batch::{
     ChainCreate, ChainPolicy, NetlinkNetfilterSocket, NftBatch, NftFamily, NftName, TableCreate,
@@ -766,6 +767,8 @@ enum Record {
     Intent,
     /// 接続の失敗で残った請求書の回収。
     Claim,
+    /// 再起動の後の、メンバー記録からの切り離し。
+    AfterReboot,
 }
 
 type Recovered = Result<
@@ -815,7 +818,7 @@ impl Recorded {
             let dir = fs::metadata(ns).unwrap();
             let dir = (dir.dev(), dir.ino());
             match record {
-                Record::Member => {}
+                Record::Member | Record::AfterReboot => {}
                 Record::Intent => {
                     let intent =
                         MemberIntent::new(id.clone(), lab.id.clone(), c.address, &c.host_token)
@@ -851,6 +854,9 @@ impl Recorded {
                 detach_member_recorded(route, nft, guard, id, ns, ports, TIMEOUT)
             }
             Record::Claim => reclaim_attach_recorded(route, nft, guard, &lab.id, ns, TIMEOUT),
+            Record::AfterReboot => {
+                detach_member_recorded_after_reboot(route, nft, guard, id, ns, ports, TIMEOUT)
+            }
         })
     }
 
@@ -923,6 +929,15 @@ fn sec1_6187_recovery_from_records_leaves_no_guard() {
                     "no veth" => drop(run("ip", &["link", "del", &all.lab.host])),
                     _ => {}
                 }
+                if (record, state) == (Record::Intent, "no veth") {
+                    // 掃除は、表だけが残った意図記録も残す。
+                    let nft = &all.lab.nft;
+                    let report = locked(&all.store, |guard| {
+                        reconcile_network_recorded(&route, nft, guard, TIMEOUT).unwrap()
+                    });
+                    let kept = (all.id.clone(), IntentKeep::SourceGuard);
+                    assert_eq!(report.kept_intents, [kept]);
+                }
                 all.recovered(record, state != "no table");
             }
 
@@ -943,5 +958,40 @@ fn sec1_6187_recovery_from_records_leaves_no_guard() {
             all.lab.bare_table(&c.host_token);
             all.recovered(record, true);
         }
+        after_reboot_refuses_any_guard(all);
+    });
+}
+
+/// 記録を前の起動のものにし、表のほかを消した後の切り離しは、自分の表でも断る。表が無くなれば片付く。
+fn after_reboot_refuses_any_guard(mut all: Recorded) {
+    let route = NetlinkRouteSocket::open().unwrap();
+    let c = all.attach(Record::AfterReboot);
+    let path = "/mnt/store/@networks/guarded/realized";
+    let record = fs::read_to_string(path).unwrap();
+    let now = HostGeneration::current().unwrap();
+    let old = record.replace(now.boot_id(), "00000000-0000-0000-0000-000000000000");
+    assert_ne!(record, old);
+    fs::write(path, old).unwrap();
+    run("ip", &["link", "del", &all.lab.host]);
+    run("ip", &["link", "del", all.lab.net.bridge.as_str()]);
+    run(
+        "nft",
+        &["delete", "table", "ip", all.lab.net.table.as_str()],
+    );
+    run("umount", &[c.netns_path.to_str().unwrap()]);
+
+    for owner in [c.host_token.as_str(), "other"] {
+        all.lab.bare_table(owner);
+        let before = all.lab.snapshot();
+        all.refused(Record::AfterReboot, &route, DeleteStep::Validate);
+        assert_eq!(all.lab.snapshot(), before, "{owner}");
+        assert!(c.netns_path.exists());
+        all.lab.drop_table();
+    }
+    all.recovered(Record::AfterReboot, false);
+    assert!(!c.netns_path.exists());
+    let (nft, ports) = (&all.lab.nft, &mut all.lab.ports);
+    locked(&all.store, |guard| {
+        delete_network_recorded(&route, nft, guard, ports, TIMEOUT).unwrap();
     });
 }

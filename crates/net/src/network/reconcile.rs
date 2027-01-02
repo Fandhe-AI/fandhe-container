@@ -39,6 +39,7 @@
 //! 1. 同じ ID の確定記録があり同一性が一致する: 冗長な意図記録（`commit_member` の後に落ちた窓）。確定記録は残す
 //! 2. `pending-reclaim/attach/<endpoint>` の請求書が無い（quarantine・取り残しの追跡中は残す）
 //! 3. host 側 veth が、名前を変えられたものも含めて不在と確かめられる（生きた veth・照会の失敗は残す）
+//!    送信元の守りの表も同じ（veth の後に消すので、表だけが残りうる。SEC-1）
 //! 4. netns の pin が不在と確かめられる（置き場は意図記録に記録した接続時のもの。記録が無ければ掃除しない）
 //! 5. DNAT の帳尻が合う: 専用テーブルの DNAT の受け口が、全メンバー記録の確定した公開（墓標・解除中は含めない。1 件 2 ルール）で
 //!    説明できる。加えて、どの DNAT も候補のアドレスへ転送していない（転送先を直接確かめる。受け口と本数だけでは
@@ -158,6 +159,8 @@ pub enum IntentKeep {
     VethPresent,
     /// host 側 veth の有無を判定できない。
     VethUnproven,
+    /// 送信元の守りの表が残っている、または有無を判定できない。
+    SourceGuard,
     /// netns の pin が残っている。
     PinPresent,
     /// pin の有無を判定できない（置き場が与えられない場合を含む）。
@@ -530,6 +533,16 @@ fn sweep_member_intents<O: ReconcileOps>(
                     .push((it.id().clone(), IntentKeep::VethUnproven));
                 continue;
             }
+        }
+        // 表だけが残ったものは、同じコンテナの切り離しが回収する。記録を消すと、表を自分のものと言えなくなる。
+        let guard_absent = ops
+            .source_guard_info(it.endpoint())
+            .is_err_and(|e| e.code() == NetErrorCode::NotFound);
+        if !guard_absent {
+            report
+                .kept_intents
+                .push((it.id().clone(), IntentKeep::SourceGuard));
+            continue;
         }
         // 4. netns の pin。置き場は意図記録が持つ（接続ごとに違いうるため、呼び出しごとの単一の置き場では
         //    確かめない）。記録の無い旧形式は判定不能として残す。

@@ -261,7 +261,7 @@ create 側を BundleLock を待つ取り方に変えると、create は net 全�
 | masquerade と `ip_forward` | net に `bitwise` / `meta` の expr と、postrouting の masquerade（出口が bridge 以外）を足す。host の `ip_forward` は net が変更しない方針のまま（NET-10 の診断で案内する） |
 | `eth0` へのリネーム | attach で peer を netns へ移した後、`IFLA_IFNAME` で `eth0` に変える（`LinkSet` に足す） |
 
-D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.intent` のカーネル照合と実体の無い `members-intent/*` の掃除は `crates/net/src/network/reconcile.rs` が行い、`recorded` の Linux ラッパー 4 本の先頭と公開入口 `reconcile_network_recorded` から呼ぶ。判定表と残余は同ファイルのモジュール doc を正とする。表の記述との差は 3 点ある。(1) 巻き戻しに失敗したときは、`FailedCreateClaim` 相当の請求書へ移さず意図記録を残して次の照合が再試行する（`@networks` 経路で作成・削除の請求書を消費する結線が未実装で、移すと別の記録で同じく止まるだけのため）。(2) `RealizedIntent`（FCRIN1）に gateway を必須項目として足した（昇格で `realized` を組み直すため。出荷済みの書き込み側が無いので magic は変えず、旧形式は `DataLoss`）。(3) pin の不存在確認に置き場が要るため、`attach` が仕様の `netns_dir` を `members-intent`（FCMIN1 の任意項目 `netns-dir`）に記録し、掃除は意図記録ごとの置き場で確かめる（接続ごとに置き場が違いうるため、呼び出しごとの単一の置き場は使わない。置き場の無い旧形式は `PinUnknown` で残す）。`delete_network_recorded` の先頭の照合が前回途中で落ちた削除を完了させたときは、それを成功として返す。`members-intent` は、確定記録・attach の請求書・host veth・pin・DNAT の帳尻のいずれかで実体の存在を否定できないものを消さない（送信元の守りの表〔D18〕はまだ見ない。#6187）。掃除が消さずに残した意図記録のうち、自分のものと証明できた DNAT・host veth・守りの表・pin だけが残ったものは、同じコンテナの detach が回収する（D12 の「再送」。#5833・#5838）。手動回収は `docs/setup/network-reclaim-recovery.md`。
+D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.intent` のカーネル照合と実体の無い `members-intent/*` の掃除は `crates/net/src/network/reconcile.rs` が行い、`recorded` の Linux ラッパー 4 本の先頭と公開入口 `reconcile_network_recorded` から呼ぶ。判定表と残余は同ファイルのモジュール doc を正とする。表の記述との差は 3 点ある。(1) 巻き戻しに失敗したときは、`FailedCreateClaim` 相当の請求書へ移さず意図記録を残して次の照合が再試行する（`@networks` 経路で作成・削除の請求書を消費する結線が未実装で、移すと別の記録で同じく止まるだけのため）。(2) `RealizedIntent`（FCRIN1）に gateway を必須項目として足した（昇格で `realized` を組み直すため。出荷済みの書き込み側が無いので magic は変えず、旧形式は `DataLoss`）。(3) pin の不存在確認に置き場が要るため、`attach` が仕様の `netns_dir` を `members-intent`（FCMIN1 の任意項目 `netns-dir`）に記録し、掃除は意図記録ごとの置き場で確かめる（接続ごとに置き場が違いうるため、呼び出しごとの単一の置き場は使わない。置き場の無い旧形式は `PinUnknown` で残す）。`delete_network_recorded` の先頭の照合が前回途中で落ちた削除を完了させたときは、それを成功として返す。`members-intent` は、確定記録・attach の請求書・host veth・送信元の守りの表（D18）・pin・DNAT の帳尻のいずれかで実体の存在を否定できないものを消さない。掃除が消さずに残した意図記録のうち、自分のものと証明できた DNAT・host veth・守りの表・pin だけが残ったものは、同じコンテナの detach が回収する（D12 の「再送」。#5833・#5838）。手動回収は `docs/setup/network-reclaim-recovery.md`。
 
 #### 請求書の回収（NET-1・SEC-1・REPAIR-4・REPAIR-5・#5834）
 
@@ -459,7 +459,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
 | 確定記録があり、資源がもう無いと確かめて片付けた | 成功。ほかに記録が無ければネットワークを削除できる | なし |
 | そのコンテナの記録が何も無い | `NOT_FOUND` | 何も変えない |
 | 確かめる途中か片付けの途中で失敗した | 原因どおり（`PERMISSION_DENIED`・`TIMEOUT`・`INTERNAL`） | 確定記録。もう一度頼むと続きから片付く |
-| 同名のテーブル・bridge・veth が今の boot にある、pin がマウントされている、pin の所有を証明できない、netns の置き場が無い | `FAILED_PRECONDITION`（理由つき） | 全部。何も消さない |
+| 同名のテーブル・bridge・veth・送信元の守りの表が今の boot にある、pin がマウントされている、pin の所有を証明できない、netns の置き場が無い | `FAILED_PRECONDITION`（理由つき） | 全部。何も消さない |
 | 意図記録だけがある、解除の印がある、記録の所有や置き場が違う | `FAILED_PRECONDITION`（`recorded nft handles belong to another boot or network namespace`） | 全部。何も消さない |
 | 請求書がある（隔離つき・確定記録もある場合を含む） | `FAILED_PRECONDITION`（`endpoint has a pending reclaim record: <上と同じ文言> (FAILED_PRECONDITION)`） | 全部。何も消さない |
 

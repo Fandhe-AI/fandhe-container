@@ -39,8 +39,8 @@
 //!   （追跡 Issue: #3523。オーナー承認待ち）
 //! - 上の保証があるため詐称による増幅反射は成立しない。転送応答には自前応答の `MAX_RESPONSE_GROWTH` ではなく UDP の上限
 //!   （[`MAX_DATAGRAM_LEN`] = 512 バイト。EDNS OPT を転送しないため上流も 512 以下で返す）を課し、複数 RR・CNAME 連鎖を含む
-//!   通常の応答を TCP 再試行なしで解決できるようにする。上流自身が TC=1 で返した応答は素通しで、クライアントの TCP 再試行は
-//!   ヘルパーが上流へ TCP で聞けないため解決できない（後続課題）
+//!   通常の応答を TCP 再試行なしで解決できるようにする。上流自身が TC=1 で返した応答は素通しで、クライアントが TCP で
+//!   聞き直せば、ヘルパーも上流へ TCP で聞いて 65,535 バイトまでの応答を返す（`tcp::exchange`。検証と期限は UDP と同じ）
 //! - 上流応答は質問の一致に加え、後続レコード（名前・RDLENGTH・既知の型の RDATA 内の名前）が末尾ちょうどまで境界内で
 //!   完結することを検証し、不正な応答は破棄する。圧縮ポインタは参照先を終端まで追跡して検証し、参照先は追跡のたびに
 //!   厳密に前方へ戻ること（ループ不可）・追跡回数・展開後の名前長 255 で有界にする
@@ -57,7 +57,7 @@
 //!   製品は `RegistryHandler`（転送しない）のままである。切り替えは証明の実装後（追跡 issue 起票待ち）。
 //!   [`ForwardingHandler`] は同一プロセス内の登録側（テスト・将来の組み込み）からのみ到達できる
 //! - [`ForwardTarget::Host`] を登録する製品の経路は無い（`--dns` の無いメンバーは登録しないまま。#6191）
-//! - TCP 再試行・EDNS0・上流応答の加工（TC=1 は素通し）は未対応
+//! - EDNS0・上流応答の加工（TC=1 は素通し）は未対応
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -65,7 +65,7 @@ use std::hash::BuildHasher as _;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU8;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -74,7 +74,7 @@ use super::{
     DNS_PORT, DnsHeader, DnsRegistry, FLAG_QR, FLAG_RD, ForwardedProof, HEADER_LEN, HandlerOutcome,
     MAX_DATAGRAM_LEN, MAX_NAME_LEN, MAX_REGISTRY_ENTRIES, MsgWriter, QCLASS_IN, QueryHandler,
     RCODE_SERVFAIL, RegistryHandler, ResponseBuf, TcpSource, is_msgsize, normalize_qname,
-    parse_question,
+    parse_question, tcp,
 };
 use crate::error::{NetError, NetErrorCode};
 
@@ -489,10 +489,11 @@ fn records_well_formed(reply: &[u8], mut pos: usize) -> bool {
     pos == reply.len()
 }
 
-/// 上流応答の受理条件: 長さ 12〜512・QR=1・Opcode=0・転送 ID 一致・QDCOUNT=1・質問バイト列の完全一致・
+/// 上流応答の受理条件: 長さ 12 以上・QR=1・Opcode=0・転送 ID 一致・QDCOUNT=1・質問バイト列の完全一致・
 /// 後続レコードが末尾まで境界内で完結していること（不正な応答はクライアントへ渡さず破棄する）。
+/// 長さの上限は呼び出し側が課す（UDP は 512、TCP は長さの欄の 65,535）。
 fn validate_upstream_reply(reply: &[u8], fwd_id: u16, question: &[u8]) -> bool {
-    if reply.len() < HEADER_LEN || reply.len() > MAX_DATAGRAM_LEN {
+    if reply.len() < HEADER_LEN {
         return false;
     }
     let Ok(h) = DnsHeader::parse(reply) else {
@@ -507,7 +508,7 @@ fn validate_upstream_reply(reply: &[u8], fwd_id: u16, question: &[u8]) -> bool {
         && records_well_formed(reply, q_end)
 }
 
-/// 1 つの上流へ 1 試行する。受理した応答を `out` に格納して true を返す。
+/// 1 つの上流へ UDP で 1 試行する。受理した応答を `out` に格納して true を返す。
 fn try_upstream(
     server: SocketAddr,
     query: &[u8],
@@ -544,7 +545,7 @@ fn try_upstream(
         match sock.recv(&mut buf) {
             Ok(n) => {
                 let reply = buf.get(..n).unwrap_or(&[]);
-                if validate_upstream_reply(reply, fwd_id, question) {
+                if n <= MAX_DATAGRAM_LEN && validate_upstream_reply(reply, fwd_id, question) {
                     // クライアントの ID に戻して他は素通しする。
                     let mut fixed = [0u8; MAX_DATAGRAM_LEN];
                     let Some(dst) = fixed.get_mut(..n) else {
@@ -573,15 +574,39 @@ fn recv_error_is_retryable(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::Interrupted || is_msgsize(e)
 }
 
-/// 上流を登録順に試し、最初に受理できた応答を `out` に格納する。各試行は [`FORWARD_ATTEMPT_TIMEOUT`]、全体は
-/// [`FORWARD_TOTAL_DEADLINE`] で打ち切る（REPAIR-5）。
+/// 1 つの上流へ TCP で 1 試行する。受理した応答を `reply` に入れて true を返す。UDP と違い、応答は接続した相手から
+/// しか届かないので、条件を満たさない応答は待ち直さず、この上流の失敗とする。
+fn try_upstream_tcp(
+    server: SocketAddr,
+    (query, fwd_id, question): (&[u8], u16, &[u8]),
+    client_id: u16,
+    deadline: Instant,
+    stop: &AtomicBool,
+    reply: &mut Vec<u8>,
+) -> bool {
+    let Ok(got) = tcp::exchange(server, query, deadline, stop) else {
+        return false;
+    };
+    if !validate_upstream_reply(&got, fwd_id, question) {
+        return false;
+    }
+    *reply = got;
+    // クライアントの ID に戻して他は素通しする（長さは上の検証で 12 以上）。
+    reply
+        .get_mut(0..2)
+        .map(|id| id.copy_from_slice(&client_id.to_be_bytes()))
+        .is_some()
+}
+
+/// 上流を登録順に試し、`attempt`（引数は上流・クエリ・転送 ID・質問・試行の期限）が最初に true を返したら終える。
+/// 各試行は [`FORWARD_ATTEMPT_TIMEOUT`]、全体は [`FORWARD_TOTAL_DEADLINE`] と `limit` の早い方で打ち切る（REPAIR-5）。
 fn forward_query(
     servers: impl Iterator<Item = SocketAddr>,
     datagram: &[u8],
     q_end: usize,
-    client_id: u16,
     counter: u64,
-    out: &mut ResponseBuf,
+    limit: Option<Instant>,
+    mut attempt: impl FnMut(SocketAddr, &[u8], u16, &[u8], Instant) -> bool,
 ) -> ForwardResult {
     let fwd_id = random_id(counter);
     let Some((query, qlen)) = build_forward_query(datagram, q_end, fwd_id) else {
@@ -590,15 +615,15 @@ fn forward_query(
     let (Some(query), Some(question)) = (query.get(..qlen), query.get(HEADER_LEN..qlen)) else {
         return ForwardResult::AllFailed;
     };
-    let start = Instant::now();
-    let total = start + FORWARD_TOTAL_DEADLINE;
+    let total = Instant::now() + FORWARD_TOTAL_DEADLINE;
+    let total = limit.map_or(total, |l| l.min(total));
     for server in servers {
         let now = Instant::now();
         if now >= total {
             break;
         }
         let deadline = (now + FORWARD_ATTEMPT_TIMEOUT).min(total);
-        if try_upstream(server, query, fwd_id, question, client_id, deadline, out) {
+        if attempt(server, query, fwd_id, question, deadline) {
             return ForwardResult::Forwarded;
         }
     }
@@ -724,6 +749,55 @@ impl ForwardingHandler {
         }
         self.upstreams.target(ip).map(|target| (target, q.end))
     }
+
+    /// 転送先へ `attempt` で聞き（[`forward_query`]）、結果と質問の終端を返す。ホストの設定の読み直しもここで行う。
+    /// Defer 後にマッピングが外れていれば `None`。
+    fn forward(
+        &self,
+        peer: SocketAddr,
+        datagram: &[u8],
+        limit: Option<Instant>,
+        attempt: impl FnMut(SocketAddr, &[u8], u16, &[u8], Instant) -> bool,
+    ) -> Option<(ForwardResult, usize)> {
+        let (target, q_end) = self.route(peer, datagram)?;
+        let counter = self.counter.fetch_add(1, Ordering::Relaxed);
+        let result = match target {
+            ForwardTarget::Servers(list) => {
+                forward_query(list.iter(), datagram, q_end, counter, limit, attempt)
+            }
+            ForwardTarget::Host => {
+                let servers = self.host.servers(Instant::now());
+                let servers = servers.iter().map(HostUpstream::socket_addr);
+                forward_query(servers, datagram, q_end, counter, limit, attempt)
+            }
+        };
+        Some((result, q_end))
+    }
+
+    /// [`Self::forward`] の結果を応答に直す。転送しなかったものは自前応答、全部の上流が失敗したものは SERVFAIL を
+    /// `out` に入れる（受理した応答は `attempt` が置いた所にある）。
+    fn settle(
+        &self,
+        header: &DnsHeader,
+        datagram: &[u8],
+        forwarded: Option<(ForwardResult, usize)>,
+        out: &mut ResponseBuf,
+    ) -> HandlerOutcome {
+        match forwarded {
+            None => self.local.respond(header, datagram, out),
+            Some((ForwardResult::Forwarded, _)) => {
+                HandlerOutcome::RespondForwarded(ForwardedProof::issue())
+            }
+            Some((ForwardResult::AllFailed, q_end)) => {
+                self.forward_failed.fetch_add(1, Ordering::Relaxed);
+                if build_servfail(header, datagram, q_end, out) {
+                    HandlerOutcome::Respond
+                } else {
+                    HandlerOutcome::NoResponse
+                }
+            }
+        }
+    }
 }
 
 impl QueryHandler for ForwardingHandler {
@@ -756,8 +830,8 @@ impl QueryHandler for ForwardingHandler {
         self.local.tcp_source(peer)
     }
 
-    /// ワーカーで上流へ転送する（高々 [`FORWARD_TOTAL_DEADLINE`]）。ホストの設定の読み直しもここで行う。
-    /// Defer 後にマッピングが外れていれば自前応答に戻す。
+    /// ワーカーで上流へ UDP で転送する（高々 [`FORWARD_TOTAL_DEADLINE`]）。
+    /// 受理済みの上流応答は 512 バイト以下（`try_upstream`）。サイズ上限は serve が課す。
     fn respond_deferred(
         &self,
         peer: SocketAddr,
@@ -765,33 +839,42 @@ impl QueryHandler for ForwardingHandler {
         datagram: &[u8],
         out: &mut ResponseBuf,
     ) -> HandlerOutcome {
-        let Some((target, q_end)) = self.route(peer, datagram) else {
-            return self.local.respond(header, datagram, out);
-        };
-        let counter = self.counter.fetch_add(1, Ordering::Relaxed);
         let id = header.id();
-        let result = match target {
-            ForwardTarget::Servers(list) => {
-                forward_query(list.iter(), datagram, q_end, id, counter, out)
-            }
-            ForwardTarget::Host => {
-                let servers = self.host.servers(Instant::now());
-                let servers = servers.iter().map(HostUpstream::socket_addr);
-                forward_query(servers, datagram, q_end, id, counter, out)
-            }
-        };
-        match result {
-            // 受理済みの上流応答は 512 バイト以下（validate_upstream_reply）。サイズ上限は serve が課す。
-            ForwardResult::Forwarded => HandlerOutcome::RespondForwarded(ForwardedProof::issue()),
-            ForwardResult::AllFailed => {
-                self.forward_failed.fetch_add(1, Ordering::Relaxed);
-                if build_servfail(header, datagram, q_end, out) {
-                    HandlerOutcome::Respond
-                } else {
-                    HandlerOutcome::NoResponse
-                }
-            }
-        }
+        let forwarded = self.forward(
+            peer,
+            datagram,
+            None,
+            |server, query, fwd_id, question, deadline| {
+                try_upstream(server, query, fwd_id, question, id, deadline, out)
+            },
+        );
+        self.settle(header, datagram, forwarded, out)
+    }
+
+    fn respond_deferred_tcp(
+        &self,
+        peer: SocketAddr,
+        header: &DnsHeader,
+        datagram: &[u8],
+        until: Instant,
+        stop: &AtomicBool,
+        out: &mut Vec<u8>,
+    ) -> HandlerOutcome {
+        let id = header.id();
+        let forwarded = self.forward(
+            peer,
+            datagram,
+            Some(until),
+            |server, query, fwd_id, question, deadline| {
+                let query = (query, fwd_id, question);
+                try_upstream_tcp(server, query, id, deadline, stop, out)
+            },
+        );
+        let mut own = ResponseBuf::new();
+        let outcome = self.settle(header, datagram, forwarded, &mut own);
+        // 転送した応答は `out` にある。それ以外（自前応答・SERVFAIL）は `own` に入る。
+        out.extend_from_slice(own.as_bytes());
+        outcome
     }
 }
 
@@ -799,13 +882,14 @@ impl QueryHandler for ForwardingHandler {
 mod tests {
     use super::*;
     use crate::dns_helper::host_upstream::REREAD_INTERVAL;
+    use crate::dns_helper::tcp::tests::{connect, framed, read_reply};
     use crate::dns_helper::tests::recv_uninterrupted;
     use crate::dns_helper::{
         DnsHelperServer, DnsListenAddr, DnsName, MAX_INFLIGHT_DEFERRED, MAX_RESPONSE_GROWTH,
     };
-    use std::net::SocketAddrV4;
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddrV4, TcpListener, TcpStream};
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
     use std::thread;
 
@@ -856,6 +940,56 @@ mod tests {
         (o, out.as_bytes().to_vec())
     }
 
+    /// `pkt` への正しい応答（`a` の A を `answers` 件）。
+    fn reply_to(pkt: &[u8], a: Ipv4Addr, answers: usize) -> Vec<u8> {
+        let q = parse_question(pkt).unwrap();
+        let mut r = pkt[..2].to_vec();
+        r.extend_from_slice(&[0x81, 0x80, 0, 1]);
+        r.extend_from_slice(&u16::try_from(answers).unwrap().to_be_bytes());
+        r.extend_from_slice(&[0; 4]);
+        r.extend_from_slice(&pkt[HEADER_LEN..q.end]);
+        for _ in 0..answers {
+            r.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4]);
+            r.extend_from_slice(&a.octets());
+        }
+        r
+    }
+
+    /// TCP の模擬上流: 来た接続ごとに `serve` を呼ぶ。接続を待つスレッドは試験のプロセスの終わりまで残る。
+    fn tcp_upstream(
+        listener: TcpListener,
+        serve: impl Fn(TcpStream) -> io::Result<()> + Send + 'static,
+    ) -> SocketAddr {
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let _ = serve(stream);
+            }
+        });
+        addr
+    }
+
+    /// 長さつきの問い合わせを 1 件読む。
+    fn read_framed(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+        let mut len = [0; 2];
+        stream.read_exact(&mut len)?;
+        let mut query = vec![0; usize::from(u16::from_be_bytes(len))];
+        stream.read_exact(&mut query)?;
+        Ok(query)
+    }
+
+    fn deferred_tcp(h: &ForwardingHandler, pkt: &[u8], limit: Duration) -> Vec<u8> {
+        let header = DnsHeader::parse(pkt).unwrap();
+        let (until, stop) = (Instant::now() + limit, AtomicBool::new(false));
+        let mut out = Vec::new();
+        let o = h.respond_deferred_tcp(sa(PEER1), &header, pkt, until, &stop, &mut out);
+        assert_ne!(o, HandlerOutcome::NoResponse);
+        out
+    }
+
     /// 模擬上流: 固定の A を `answers` 件返し、受信した QNAME（ラベル列）を記録する。
     struct MockUpstream {
         addr: SocketAddr,
@@ -885,14 +1019,7 @@ mod tests {
                     if !respond {
                         continue;
                     }
-                    let mut r = pkt[..2].to_vec();
-                    r.extend_from_slice(&[0x81, 0x80, 0, 1, 0, answers as u8, 0, 0, 0, 0]);
-                    r.extend_from_slice(&pkt[HEADER_LEN..q.end]);
-                    for _ in 0..answers {
-                        r.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4]);
-                        r.extend_from_slice(&a.octets());
-                    }
-                    let _ = sock.send_to(&r, from);
+                    let _ = sock.send_to(&reply_to(pkt, a, answers), from);
                 }
             });
             Self {
@@ -1122,9 +1249,6 @@ mod tests {
         let mut many = rr(4, &[1, 2, 3, 4], &[0xC0, 0x0C]);
         many[7] = 2;
         assert!(!validate_upstream_reply(&many, 7, &question), "count");
-        let mut big = mk(7, 0x81, 1, &question);
-        big.resize(513, 0);
-        assert!(!validate_upstream_reply(&big, 7, &question), "oversized");
     }
 
     /// NET-12・REPAIR-5: 応答しない上流でも全体期限内に SERVFAIL（RCODE=2・AA=0・ANCOUNT=0）。
@@ -1218,6 +1342,114 @@ mod tests {
         let server = join.join().unwrap();
         assert_eq!(server.stats().forwarded, 1);
         assert_eq!(server.stats().suppressed, 0);
+    }
+
+    /// NET-5・NET-12（#6192）: 512 バイトを超える応答は UDP では TC=1 のまま届き、TCP で聞き直すと全部届く。
+    #[test]
+    fn net12_6192_large_reply_arrives_over_tcp() {
+        const ANSWERS: usize = 300;
+        let a = Ipv4Addr::new(198, 51, 100, 7);
+        // 同じ番号の UDP と TCP を持つ上流。UDP は質問だけを TC=1 で返す。
+        let (udp, listener) = (0..16)
+            .find_map(|_| {
+                let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let tcp = TcpListener::bind(udp.local_addr().unwrap()).ok()?;
+                Some((udp, tcp))
+            })
+            .unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        thread::spawn(move || {
+            let mut buf = [0; 600];
+            let (n, from) = recv_uninterrupted(&udp, &mut buf).unwrap();
+            let mut r = reply_to(&buf[..n], a, 0);
+            r[2] |= 0x02;
+            udp.send_to(&r, from).unwrap();
+        });
+        let addr = tcp_upstream(listener, move |mut s| {
+            let q = read_framed(&mut s)?;
+            s.write_all(&framed(&reply_to(&q, a, ANSWERS)))
+        });
+        let (h, reg) = handler_with(&[(Ipv4Addr::LOCALHOST, addr)]);
+        reg.replace_members([Ipv4Addr::LOCALHOST].into());
+        let (stop, join, addr) = spawn_serve(h);
+
+        let pkt = query(0x7777, EXTERNAL, 1, 0);
+        let udp = client();
+        udp.send_to(&pkt, addr).unwrap();
+        let mut buf = [0; 600];
+        let (n, _) = recv_uninterrupted(&udp, &mut buf).unwrap();
+        assert_eq!((n, &buf[..2], buf[2] & 0x02), (pkt.len(), &pkt[..2], 0x02));
+
+        // 1 接続で 2 件続けて（glibc の A と AAAA の聞き方）。
+        let mut c = connect(addr.into());
+        for _ in 0..2 {
+            c.write_all(&framed(&pkt)).unwrap();
+            assert_eq!(read_reply(&c), reply_to(&pkt, a, ANSWERS));
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(join.join().unwrap().stats().tcp_answered, 2);
+    }
+
+    /// NET-12・REPAIR-5（#6192）: 黙る・少しずつ返す・壊れた応答の上流は 1 試行で見切って次へ進む。全部だめなら
+    /// SERVFAIL を返し、渡した期限（接続の全体の期限）が短ければそこで切る。
+    #[test]
+    fn repair5_6192_bad_tcp_upstreams_are_cut_and_skipped() {
+        let local = || TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = Ipv4Addr::new(198, 51, 100, 8);
+        let silent = tcp_upstream(local(), |mut s| {
+            // 相手が見切って閉じるまで黙る。
+            s.read_to_end(&mut Vec::new()).map(drop)
+        });
+        let drip = tcp_upstream(local(), move |mut s| {
+            let q = read_framed(&mut s)?;
+            // 全部送るには 1 試行の期限の 30 倍以上かかる。
+            for b in framed(&reply_to(&q, a, 100)) {
+                s.write_all(&[b])?;
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(())
+        });
+        let wrong_id = tcp_upstream(local(), move |mut s| {
+            let mut r = reply_to(&read_framed(&mut s)?, a, 1);
+            r[0] ^= 0xFF;
+            s.write_all(&framed(&r))
+        });
+        let good = tcp_upstream(local(), move |mut s| {
+            let q = read_framed(&mut s)?;
+            s.write_all(&framed(&reply_to(&q, a, 1)))
+        });
+        let (h, _) = handler_with(&[]);
+        let pkt = query(0x4242, EXTERNAL, 1, 0);
+        let set = |up: &[SocketAddr]| {
+            h.upstreams.remove(PEER1);
+            h.upstreams.set_unchecked_for_test(PEER1, up).unwrap();
+        };
+        let long = Duration::from_secs(60);
+
+        for bad in [silent, drip] {
+            set(&[wrong_id, bad, good]);
+            let t = Instant::now();
+            assert_eq!(deferred_tcp(&h, &pkt, long), reply_to(&pkt, a, 1));
+            assert!(t.elapsed() >= FORWARD_ATTEMPT_TIMEOUT);
+        }
+        assert_eq!(h.forward_failed(), 0);
+        // 全部だめで、接続の残りが短い: 1 試行の期限も待たずに切れる（切れなければ転送の全体の 2.5 秒かかる）。
+        set(&[silent, drip, silent]);
+        let t = Instant::now();
+        let r = deferred_tcp(&h, &pkt, Duration::from_millis(300));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!((&r[..2], r[3] & 0x0F), (&pkt[..2], 2), "SERVFAIL");
+        assert_eq!(h.forward_failed(), 1);
+    }
+
+    /// NET-12: 中身が正しくても 512 バイトを超える UDP の応答は受理しない。
+    #[test]
+    fn net12_6192_oversized_udp_reply_is_dropped() {
+        let big = MockUpstream::start(Ipv4Addr::new(198, 51, 100, 9), 40, true);
+        let (h, _) = handler_with(&[(PEER1, big.addr)]);
+        let (_, r) = respond_from(&h, sa(PEER1), &query(1, EXTERNAL, 1, 0));
+        assert_eq!(r[3] & 0x0F, 2, "SERVFAIL");
+        assert_eq!(big.count(), 1);
     }
 
     /// NET-12: A レコードの RDLENGTH が 4 でない応答は境界内でも不正として拒否する。

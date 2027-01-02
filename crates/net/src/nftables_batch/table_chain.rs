@@ -24,23 +24,26 @@
 //! NEWCHAIN (base):    nfgenmsg | NFTA_CHAIN_TABLE | NFTA_CHAIN_NAME
 //!                     | NFTA_CHAIN_HOOK (nested) { NFTA_HOOK_HOOKNUM = be32, NFTA_HOOK_PRIORITY = be32 }
 //!                     | NFTA_CHAIN_TYPE = "nat\0"
+//! NEWCHAIN (netdev ingress): base と同じ並びで、HOOK の末尾に NFTA_HOOK_DEV = "dev\0"、
+//!                     HOOK と TYPE の間に NFTA_CHAIN_POLICY = be32 を足す
 //! ```
 //!
 //! # 信頼境界
 //!
 //! テーブル名・チェイン名は [`NftName`] で長さと文字集合を検証してから載せる（REPAIR-2）。
-//! `NFPROTO_UNSPEC`・`NLM_F_REPLACE`（kernel が `EOPNOTSUPP`）・inet 以外の base chain・ingress hook は
-//! 型で表現できないか `InvalidArgument` で拒否する（fail-closed）。エラーメッセージに入力値は載せない。
+//! `NFPROTO_UNSPEC`・`NLM_F_REPLACE`（kernel が `EOPNOTSUPP`）・口（device）の無い ingress の chain・
+//! 扱わない family の base chain は型で表現できないか `InvalidArgument` で拒否する（fail-closed）。エラーメッセージに入力値は載せない。
 //!
 //! # 未実装範囲（REPAIR-3。実装済みを装わない）
 //!
-//! - `NFTA_TABLE_FLAGS`（dormant / owner）、`NFTA_CHAIN_POLICY`（書き込み）/ `FLAGS` / `HANDLE`、チェインの handle 指定の削除
+//! - `NFTA_TABLE_FLAGS`（dormant / owner）、inet / ip / ip6 の `NFTA_CHAIN_POLICY`（書き込み）、`NFTA_CHAIN_FLAGS` / `HANDLE`、チェインの handle 指定の削除
 //! - `DELCHAIN`・GETTABLE / GETCHAIN / GETRULE 以外の GET 系・`NFT_MSG_DESTROYTABLE`
 //!   （テーブルの dump 要求は [`TableDump`]・[`decode_table_name`]、ルールは `nftables_rules`（TASK-138）で実装済み。NET-3）
-//! - ARP / Bridge / Netdev の base chain と ingress hook（netdev は `NFTA_HOOK_DEV` が必須）
+//! - ARP / Bridge の base chain、netdev の egress hook と 2 つ以上の口の指定、inet の ingress hook
+//! - netdev の ingress の chain（[`ChainCreate::netdev_ingress`]）を作る側の配線（NET-5・SEC-1。network-wiring.md D18）
 //!
-//! 読み取りは `NFT_MSG_GETCHAIN` と応答の `NFTA_CHAIN_POLICY` の復号のみ実装済み（[`ChainGet`]・[`ChainInfo`]。
-//! TASK-148.1・NET-10。cli の `doctor` がホストの `ip filter FORWARD` チェイン policy を調べるために使う）。
+//! chain の読み取りは `NFT_MSG_GETCHAIN` の応答の policy・hook・優先度・口だけを復号する
+//! （[`ChainGet`]・[`ChainInfo`]。TASK-148.1・NET-10）。
 
 use super::{
     NFNL_SUBSYS_NFTABLES, NFPROTO_ARP, NFPROTO_BRIDGE, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6,
@@ -48,6 +51,7 @@ use super::{
 };
 use crate::error::{NetError, NetErrorCode};
 use crate::netlink::{NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NlMsgBuilder};
+use crate::netlink_route::IfName;
 
 /// テーブル作成（`linux/netfilter/nf_tables.h` の `NFT_MSG_NEWTABLE`）。
 pub const NFT_MSG_NEWTABLE: u8 = 0;
@@ -95,6 +99,17 @@ pub const NFTA_HOOK_HOOKNUM: u16 = 1;
 /// hook 優先度（`NFTA_HOOK_PRIORITY`。`__be32` 上の符号付き値）。
 /// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 7.0.14 の uapi〔linux-libc-dev 7.0.0-38.38〕で値を確認。libc 0.2.189 に無い）
 pub const NFTA_HOOK_PRIORITY: u16 = 2;
+/// 作成のときに口を 1 つ指す属性（`NFTA_HOOK_DEV`。NUL 終端の名前）。
+/// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 7.0.14 の uapi〔linux-libc-dev 7.0.0-38.38〕で値を確認。libc 0.2.189 に無い）
+pub const NFTA_HOOK_DEV: u16 = 3;
+/// 口の一覧（ネスト。`NFTA_HOOK_DEVS`）。応答では口が 0 個でも付く。
+/// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 7.0.14 の uapi〔linux-libc-dev 7.0.0-38.38〕で値を確認。libc 0.2.189 に無い）
+pub const NFTA_HOOK_DEVS: u16 = 4;
+/// `NFTA_HOOK_DEVS` の中の口の名前（`NFTA_DEVICE_NAME`）。
+/// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 7.0.14 の uapi〔linux-libc-dev 7.0.0-38.38〕で値を確認。libc 0.2.189 に無い）
+pub const NFTA_DEVICE_NAME: u16 = 1;
+/// netdev family の ingress hook（`linux/netfilter.h` の `NF_NETDEV_INGRESS`）。
+pub const NF_NETDEV_INGRESS: u32 = 0;
 /// 名前の最大長（NUL を含む。`NFT_NAME_MAXLEN`）。
 pub const NFT_NAME_MAXLEN: usize = 256;
 /// filter の標準優先度（`NF_IP_PRI_FILTER`。`linux/netfilter_ipv4.h`）。
@@ -193,11 +208,16 @@ impl NftName {
 
     /// NUL 終端付きでワイヤーに載せる。
     pub(crate) fn put_into(&self, b: &mut NlMsgBuilder, attr_type: u16) -> Result<(), NetError> {
-        let mut bytes = Vec::with_capacity(self.0.len() + 1);
-        bytes.extend_from_slice(self.0.as_bytes());
-        bytes.push(0);
-        b.put_attr(attr_type, &bytes)
+        put_strz(b, attr_type, &self.0)
     }
+}
+
+/// 文字列属性を NUL 終端付きで載せる。
+fn put_strz(b: &mut NlMsgBuilder, attr_type: u16, s: &str) -> Result<(), NetError> {
+    let mut bytes = Vec::with_capacity(s.len() + 1);
+    bytes.extend_from_slice(s.as_bytes());
+    bytes.push(0);
+    b.put_attr(attr_type, &bytes)
 }
 
 /// base chain の hook（inet / ip / ip6 共通。ingress は含めない）。
@@ -648,6 +668,19 @@ impl ChainPolicy {
 pub struct ChainInfo {
     policy: Option<ChainPolicy>,
     hook: Option<u32>,
+    priority: Option<i32>,
+    devices: Vec<IfName>,
+}
+
+fn data_loss(msg: &'static str) -> NetError {
+    NetError::new(NetErrorCode::DataLoss, msg)
+}
+
+/// `__be32` の属性値。長さが違えば `DataLoss`。
+fn be32(payload: &[u8]) -> Result<u32, NetError> {
+    <[u8; 4]>::try_from(payload)
+        .map(u32::from_be_bytes)
+        .map_err(|_| data_loss("a chain attribute has an invalid u32 length"))
 }
 
 impl ChainInfo {
@@ -656,7 +689,9 @@ impl ChainInfo {
         self.policy
     }
 
-    /// base chain の hook 番号（`NFTA_HOOK_HOOKNUM`。`NF_INET_*` の値）。hook 属性が無い場合は `None`。
+    /// base chain の hook 番号（`NFTA_HOOK_HOOKNUM`）。hook 属性が無い場合は `None`。
+    ///
+    /// 値の意味は照会した family で決まる（inet・ip・ip6 は `NF_INET_*`、netdev は ingress が 0）。
     ///
     /// 同名のチェインでも別 hook の base chain でありうるため、policy を転送経路のものとして
     /// 扱う側（cli の `doctor`。NET-10）はこの値が `NfInetHook::Forward` と一致することを確認する。
@@ -664,46 +699,70 @@ impl ChainInfo {
         self.hook
     }
 
+    /// base chain の優先度（`NFTA_HOOK_PRIORITY`）。hook 属性が無い場合は `None`。
+    pub fn priority(&self) -> Option<i32> {
+        self.priority
+    }
+
+    /// chain に書かれた口の名前（`NFTA_HOOK_DEVS`）。口を持たない chain では空。
+    ///
+    /// 名前があっても、その口に付いているとは限らない（v6.16 以降は口が消えても名前が残る）。
+    /// 付いていることの証明に使わない（NET-5・SEC-1。network-wiring.md D18）。
+    pub fn devices(&self) -> &[IfName] {
+        &self.devices
+    }
+
     /// 応答ペイロード（nfgenmsg + 属性）を復号する。カーネル由来の外部入力として属性走査で検証し、
-    /// 短い・不正な属性列は `DataLoss`。
+    /// 短い・不正な属性列は `DataLoss`。名前以外の形の口（前方一致など）も、読み落とさず `DataLoss`。
     pub fn decode(payload: &[u8]) -> Result<Self, NetError> {
-        let attrs = payload.get(NFGENMSG_LEN..).ok_or_else(|| {
-            NetError::new(
-                NetErrorCode::DataLoss,
-                "chain reply is shorter than nfgenmsg",
-            )
-        })?;
+        let attrs = payload
+            .get(NFGENMSG_LEN..)
+            .ok_or_else(|| data_loss("chain reply is shorter than nfgenmsg"))?;
         let mut info = Self {
             policy: None,
             hook: None,
+            priority: None,
+            devices: Vec::new(),
         };
         for attr in crate::netlink::AttrIter::new(attrs) {
             let attr = attr?;
-            if attr.attr_type() == NFTA_CHAIN_HOOK {
-                for child in attr.nested() {
-                    let child = child?;
-                    if child.attr_type() == NFTA_HOOK_HOOKNUM {
-                        let raw = <[u8; 4]>::try_from(child.payload()).map_err(|_| {
-                            NetError::new(
-                                NetErrorCode::DataLoss,
-                                "NFTA_HOOK_HOOKNUM has an invalid length",
-                            )
-                        })?;
-                        info.hook = Some(u32::from_be_bytes(raw));
+            match attr.attr_type() {
+                NFTA_CHAIN_HOOK => {
+                    for child in attr.nested() {
+                        let child = child?;
+                        let raw = child.payload();
+                        match child.attr_type() {
+                            NFTA_HOOK_HOOKNUM => info.hook = Some(be32(raw)?),
+                            NFTA_HOOK_PRIORITY => info.priority = Some(be32(raw)? as i32),
+                            NFTA_HOOK_DEVS => {
+                                for device in child.nested() {
+                                    info.devices.push(decode_device(&device?)?);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
-            } else if attr.attr_type() == NFTA_CHAIN_POLICY {
-                let raw = <[u8; 4]>::try_from(attr.payload()).map_err(|_| {
-                    NetError::new(
-                        NetErrorCode::DataLoss,
-                        "NFTA_CHAIN_POLICY has an invalid length",
-                    )
-                })?;
-                info.policy = Some(ChainPolicy::from_raw(u32::from_be_bytes(raw)));
+                NFTA_CHAIN_POLICY => {
+                    info.policy = Some(ChainPolicy::from_raw(be32(attr.payload())?));
+                }
+                _ => {}
             }
         }
         Ok(info)
     }
+}
+
+/// `NFTA_HOOK_DEVS` の 1 件を口の名前として復号する。
+fn decode_device(attr: &crate::netlink::Attr<'_>) -> Result<IfName, NetError> {
+    if attr.attr_type() != NFTA_DEVICE_NAME {
+        return Err(data_loss("NFTA_HOOK_DEVS has an unsupported device entry"));
+    }
+    attr.payload()
+        .strip_suffix(&[0])
+        .and_then(|raw| std::str::from_utf8(raw).ok())
+        .and_then(|name| IfName::new(name).ok())
+        .ok_or_else(|| data_loss("NFTA_DEVICE_NAME is not a valid interface name"))
 }
 
 /// nfgenmsg の長さ（family・version・res_id）。
@@ -715,8 +774,19 @@ pub struct ChainCreate {
     family: NftFamily,
     table: NftName,
     name: NftName,
-    base: Option<BaseChain>,
+    base: Option<HookSpec>,
     exclusive: bool,
+}
+
+/// ワイヤーへ載せる hook の指定。組み合わせは [`ChainCreate`] のコンストラクタが決める。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HookSpec {
+    chain_type: ChainType,
+    hook: u32,
+    priority: i32,
+    /// netdev のときだけ持つ。
+    device: Option<IfName>,
+    policy: Option<u32>,
 }
 
 impl ChainCreate {
@@ -747,8 +817,42 @@ impl ChainCreate {
             family,
             table,
             name,
-            base: Some(base),
+            base: Some(HookSpec {
+                chain_type: base.chain_type,
+                hook: base.hook.value(),
+                priority: base.priority,
+                device: None,
+                policy: None,
+            }),
             exclusive: false,
+        })
+    }
+
+    /// netdev family の、口 `device` に付ける ingress の chain（種別は filter。NET-5・NET-11・SEC-1）。
+    ///
+    /// - エラー: `policy` が `Other` なら `InvalidArgument`
+    /// - 注意: 口が無くても作成は成功しうる。口に付いたことは呼び出し元が別に確かめる（network-wiring.md D18）
+    pub fn netdev_ingress(
+        table: NftName,
+        name: NftName,
+        device: IfName,
+        priority: i32,
+        policy: ChainPolicy,
+    ) -> Result<Self, NetError> {
+        let policy = match policy {
+            ChainPolicy::Accept => NF_ACCEPT,
+            ChainPolicy::Drop => NF_DROP,
+            ChainPolicy::Other(_) => return Err(invalid("chain policy is unknown")),
+        };
+        Ok(Self {
+            base: Some(HookSpec {
+                chain_type: ChainType::Filter,
+                hook: NF_NETDEV_INGRESS,
+                priority,
+                device: Some(device),
+                policy: Some(policy),
+            }),
+            ..Self::regular(NftFamily::Netdev, table, name)
         })
     }
 
@@ -768,7 +872,7 @@ impl ChainCreate {
         create_flags(self.exclusive)
     }
 
-    /// nfgenmsg と属性を `b` へ追記する。属性順は libnftnl に倣う（TABLE → NAME → HOOK → TYPE）。
+    /// nfgenmsg と属性を `b` へ追記する。属性順は libnftnl に倣う（TABLE → NAME → HOOK → POLICY → TYPE）。
     pub fn encode(&self, b: &mut NlMsgBuilder) -> Result<(), NetError> {
         NfGenMsg::new(self.family.nfproto(), 0).put_into(b)?;
         self.put_attrs(b)
@@ -779,13 +883,18 @@ impl ChainCreate {
         self.name.put_into(b, NFTA_CHAIN_NAME)?;
         if let Some(base) = &self.base {
             b.put_nested(NFTA_CHAIN_HOOK, |n| {
-                n.put_attr(NFTA_HOOK_HOOKNUM, &base.hook.value().to_be_bytes())?;
+                n.put_attr(NFTA_HOOK_HOOKNUM, &base.hook.to_be_bytes())?;
                 // 符号付き優先度は u32 のビット表現を BE で載せる。
-                n.put_attr(NFTA_HOOK_PRIORITY, &(base.priority as u32).to_be_bytes())
+                n.put_attr(NFTA_HOOK_PRIORITY, &(base.priority as u32).to_be_bytes())?;
+                match &base.device {
+                    Some(device) => put_strz(n, NFTA_HOOK_DEV, device.as_str()),
+                    None => Ok(()),
+                }
             })?;
-            let mut ty = Vec::from(base.chain_type.as_str().as_bytes());
-            ty.push(0);
-            b.put_attr(NFTA_CHAIN_TYPE, &ty)?;
+            if let Some(policy) = base.policy {
+                b.put_attr(NFTA_CHAIN_POLICY, &policy.to_be_bytes())?;
+            }
+            put_strz(b, NFTA_CHAIN_TYPE, base.chain_type.as_str())?;
         }
         Ok(())
     }
@@ -906,6 +1015,121 @@ mod tests {
             assert_eq!(kids, vec![(1, false, hn.to_vec()), (2, false, pr.to_vec())]);
             let ty = attrs.get(3).expect("type");
             assert_eq!((ty.attr_type(), ty.payload()), (7, &b"nat\0"[..]));
+        }
+    }
+
+    /// NET-11: 既存の family の chain の作成は、バイト列が変わらない（`seq` = 7。リトルエンディアンの並び）。
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn net11_6185_existing_families_keep_their_bytes() {
+        let hex = |m: ChainCreate| -> String {
+            let bytes = m.build(7).expect("build").finish().expect("finish");
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let base = |family, chain_type, hook, priority| {
+            let base = BaseChain {
+                chain_type,
+                hook,
+                priority,
+            };
+            hex(ChainCreate::base(family, name("t"), name("c"), base).expect("base"))
+        };
+        assert_eq!(
+            hex(ChainCreate::regular(NftFamily::Inet, name("t"), name("c"))),
+            "22000000030a050407000000000000000100000006000100740000000600030063000000"
+        );
+        assert_eq!(
+            base(
+                NftFamily::Ipv4,
+                ChainType::Nat,
+                NfInetHook::PreRouting,
+                -100
+            ),
+            "40000000030a05040700000000000000020000000600010074000000060003006300000014000480080001000000000008000200ffffff9c080007006e617400"
+        );
+        assert_eq!(
+            base(NftFamily::Ipv6, ChainType::Filter, NfInetHook::Forward, 0),
+            "43000000030a050407000000000000000a0000000600010074000000060003006300000014000480080001000000000208000200000000000b00070066696c7465720000"
+        );
+    }
+
+    /// 属性の種類と値。
+    type Pair<'a> = (u16, &'a [u8]);
+
+    /// 属性列を `(種類, 値)` の並びにする。
+    fn pairs(attrs: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        crate::netlink::AttrIter::new(attrs)
+            .map(|a| a.expect("attr"))
+            .map(|a| (a.attr_type(), a.payload().to_vec()))
+            .collect()
+    }
+
+    /// NET-5・NET-11・SEC-1: ingress の chain の hook と policy の値。未知の policy は値によらず断る。
+    #[test]
+    fn net11_6185_netdev_ingress_accepts_only_known_policies() {
+        let refused = Err(NetErrorCode::InvalidArgument);
+        for (policy, want) in [
+            (ChainPolicy::Drop, Ok(vec![0, 0, 0, 0])),
+            (ChainPolicy::Accept, Ok(vec![0, 0, 0, 1])),
+            (ChainPolicy::Other(1), refused.clone()),
+            (ChainPolicy::Other(u32::MAX), refused),
+        ] {
+            let device = IfName::new("a").expect("device");
+            let got = ChainCreate::netdev_ingress(name("t"), name("c"), device, i32::MIN, policy)
+                .map_err(|e| e.code())
+                .map(|m| {
+                    let (_, _, _, attrs) = decode(m.build(7).expect("build"));
+                    let hook = [
+                        (1, vec![0; 4]),
+                        (2, vec![0x80, 0, 0, 0]),
+                        (3, b"a\0".to_vec()),
+                    ];
+                    assert_eq!(pairs(&attrs[2].3), hook);
+                    attrs[3].3.clone()
+                });
+            assert_eq!(got, want, "{policy:?}");
+        }
+    }
+
+    /// NET-5・NET-11・SEC-1: hook の属性が無ければ `None` と空。長さの違う優先度と不正な口は `DataLoss`。
+    #[test]
+    fn net11_6185_chain_info_hook_boundaries() {
+        let none = ChainInfo::decode(&table_reply(5, |_| {})).expect("no hook");
+        assert_eq!((none.hook(), none.priority()), (None, None));
+        assert_eq!(none.devices(), []);
+
+        let read = |priority: &[u8], devices: &[Pair<'_>]| {
+            let reply = table_reply(5, |b| {
+                b.put_nested(NFTA_CHAIN_HOOK, |h| {
+                    h.put_attr(NFTA_HOOK_PRIORITY, priority)?;
+                    h.put_nested(NFTA_HOOK_DEVS, |d| {
+                        devices.iter().try_for_each(|(ty, v)| d.put_attr(*ty, v))
+                    })
+                })
+                .expect("hook");
+            });
+            ChainInfo::decode(&reply)
+                .map(|i| (i.priority(), i.devices().to_vec()))
+                .map_err(|e| e.code())
+        };
+        let min = [0x80, 0, 0, 0];
+        // 口の名前は 15 文字まで。
+        let longest = IfName::new("abcdefghijklmno").expect("device");
+        assert_eq!(
+            read(&min, &[(1, b"abcdefghijklmno\0")]),
+            Ok((Some(i32::MIN), vec![longest]))
+        );
+        let bad: [(&[u8], &[Pair<'_>]); 6] = [
+            (&[0; 3], &[]),
+            (&[0; 5], &[]),
+            (&min, &[(1, b"abcdefghijklmnop\0")]),
+            (&min, &[(1, b"")]),
+            (&min, &[(1, b"a\0b\0")]),
+            (&min, &[(1, b"a\0"), (2, b"b\0")]), // 正しい口の後の、名前以外の形。
+        ];
+        for (priority, devices) in bad {
+            let got = read(priority, devices);
+            assert_eq!(got, Err(NetErrorCode::DataLoss), "{priority:?} {devices:?}");
         }
     }
 
@@ -1319,6 +1543,7 @@ mod libc_abi {
         libc_const_eq!(NFT_USERDATA_MAXLEN, usize, c_int);
         libc_const_eq!(NF_DROP, u32, c_int);
         libc_const_eq!(NF_ACCEPT, u32, c_int);
+        libc_const_eq!(NF_NETDEV_INGRESS, u32, c_int);
         libc_const_eq!(NF_IP_PRI_FILTER, i32, c_int);
         libc_const_eq!(NF_IP_PRI_NAT_DST, i32, c_int);
         libc_const_eq!(NF_IP_PRI_NAT_SRC, i32, c_int);

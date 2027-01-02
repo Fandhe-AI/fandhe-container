@@ -39,6 +39,7 @@
 //! 1. 同じ ID の確定記録があり同一性が一致する: 冗長な意図記録（`commit_member` の後に落ちた窓）。確定記録は残す
 //! 2. `pending-reclaim/attach/<endpoint>` の請求書が無い（quarantine・取り残しの追跡中は残す）
 //! 3. host 側 veth が、名前を変えられたものも含めて不在と確かめられる（生きた veth・照会の失敗は残す）
+//!    送信元の守りの表も同じ（veth の後に消すので、表だけが残りうる。SEC-1）
 //! 4. netns の pin が不在と確かめられる（置き場は意図記録に記録した接続時のもの。記録が無ければ掃除しない）
 //! 5. DNAT の帳尻が合う: 専用テーブルの DNAT の受け口が、全メンバー記録の確定した公開（墓標・解除中は含めない。1 件 2 ルール）で
 //!    説明できる。加えて、どの DNAT も候補のアドレスへ転送していない（転送先を直接確かめる。受け口と本数だけでは
@@ -69,8 +70,9 @@ use super::{
 use crate::error::{NetError, NetErrorCode};
 use crate::etc_hosts::NameResolution;
 use crate::netlink_route::{IfIndex, IfName, IpPrefix, NetlinkRouteSocket};
+use crate::network::foreign_source::read_settled;
 use crate::network::listener_dump::{
-    MAX_DUMP_RULES, recognize_dnat_listener, recognize_dnat_target,
+    MAX_DUMP_RULES, NftKernel, recognize_dnat_listener, recognize_dnat_target,
 };
 use crate::network_store::{
     HostGeneration, InstallMode, MemberId, NetworkLockGuard, RealizedIntent, RealizedOp,
@@ -79,7 +81,7 @@ use crate::network_store::{
 use crate::nftables_batch::{
     NetlinkNetfilterSocket, NftFamily, NftName, NftTableHandle, TableInfo,
 };
-use crate::nftables_rules::RuleDump;
+use crate::nftables_rules::{DumpedRule, RuleDump};
 
 fn data_loss(msg: &'static str) -> NetError {
     NetError::new(NetErrorCode::DataLoss, msg)
@@ -158,6 +160,8 @@ pub enum IntentKeep {
     VethPresent,
     /// host 側 veth の有無を判定できない。
     VethUnproven,
+    /// 送信元の守りの表が残っている、または有無を判定できない。
+    SourceGuard,
     /// netns の pin が残っている。
     PinPresent,
     /// pin の有無を判定できない（置き場が与えられない場合を含む）。
@@ -531,6 +535,16 @@ fn sweep_member_intents<O: ReconcileOps>(
                 continue;
             }
         }
+        // 表だけが残ったものは、同じコンテナの切り離しが回収する。記録を消すと、表を自分のものと言えなくなる。
+        let guard_absent = ops
+            .source_guard_info(it.endpoint())
+            .is_err_and(|e| e.code() == NetErrorCode::NotFound);
+        if !guard_absent {
+            report
+                .kept_intents
+                .push((it.id().clone(), IntentKeep::SourceGuard));
+            continue;
+        }
         // 4. netns の pin。置き場は意図記録が持つ（接続ごとに違いうるため、呼び出しごとの単一の置き場では
         //    確かめない）。記録の無い旧形式は判定不能として残す。
         let Some(dir) = it.netns_dir_record() else {
@@ -640,6 +654,27 @@ struct LinuxReconcileOps<'a> {
     inner: LinuxDeleteOps<'a>,
 }
 
+impl LinuxReconcileOps<'_> {
+    /// 専用テーブルのルールの全部。読む間に nftables が変わったら（無関係な更新でも）、1 件の要求の期限の中で
+    /// 読み直す（NET-11・REPAIR-5）。
+    fn table_rules(&self, table: &NftName) -> Result<Vec<DumpedRule>, NetError> {
+        let nft = self.inner.nft;
+        let deadline = &crate::sys::Deadline::after(self.inner.request_timeout());
+        let dump = RuleDump::new(NftFamily::Ipv4, table.clone());
+        let rules = read_settled(&NftKernel { nft, deadline }, || {
+            nft.dump_rules(&dump, deadline.remaining())
+        })?;
+        if rules.len() > MAX_DUMP_RULES {
+            return Err(NetError::new(
+                NetErrorCode::ResourceExhausted,
+                "too many rules in the network table",
+            ));
+        }
+        Ok(rules)
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl ReconcileOps for LinuxReconcileOps<'_> {
     fn link_attachment(&self, name: &IfName) -> Result<LinkAttachment, NetError> {
         use super::delete::DeleteOps;
@@ -679,18 +714,8 @@ impl ReconcileOps for LinuxReconcileOps<'_> {
     }
 
     fn dnat_listeners(&self, table: &NftName) -> Result<Vec<PublishedListener>, NetError> {
-        let rules = self.inner.nft.dump_rules(
-            &RuleDump::new(NftFamily::Ipv4, table.clone()),
-            self.inner.request_timeout(),
-        )?;
-        if rules.len() > MAX_DUMP_RULES {
-            return Err(NetError::new(
-                NetErrorCode::ResourceExhausted,
-                "too many rules in the network table",
-            ));
-        }
         let mut out = Vec::new();
-        for rule in &rules {
+        for rule in &self.table_rules(table)? {
             if let Some(l) = recognize_dnat_listener(rule.exprs())? {
                 out.push(l);
             }

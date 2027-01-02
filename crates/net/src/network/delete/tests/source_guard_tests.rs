@@ -412,3 +412,33 @@ fn repair5_6187_reclaim_asks_for_the_guard_only_when_needed() {
     let _ = reclaim_failed_attach_with(&fake, &recorded(), &netns_dir());
     assert!(!fake.calls().contains(&"guard_info c1".to_owned()));
 }
+
+/// 再起動の後の切り離しは、同名の表があれば、自分のトークンでも何も変えずに断る。
+#[test]
+fn sec1_6187_reboot_detach_refuses_any_guard() {
+    let found = |guard| (guard, NetErrorCode::FailedPrecondition);
+    for (guard, code) in unproven()
+        .into_iter()
+        .chain(CHAINS.map(|chains| found(own(chains))))
+    {
+        let fake = Fake {
+            table_absent: true,
+            absent_veths: vec![
+                created().bridge.as_str().to_owned(),
+                host_of("c1").as_str().to_owned(),
+            ],
+            pins_present: vec![pin("c1")],
+            ..guarded(guard)
+        };
+        let dir = NetnsDirRecord::new(netns_dir(), DIR_ID);
+        let claim = attach_claim(true, true, false);
+        let e =
+            member_after_reboot::reclaim_member_after_reboot_with(&fake, &claim, &dir).unwrap_err();
+        assert_eq!((e.code(), e.step), (code, DeleteStep::Validate));
+        let calls = fake.calls();
+        assert_eq!(calls.last().unwrap(), "guard_info c1");
+        for changing in ["delete_", "remove_", "unpin_"] {
+            assert!(!calls.iter().any(|c| c.starts_with(changing)), "{calls:?}");
+        }
+    }
+}

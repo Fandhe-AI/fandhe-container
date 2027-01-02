@@ -825,6 +825,25 @@ fn net7_3346_sweep_keeps_intents_with_substance() {
             true,
             IntentKeep::VethUnproven,
         ),
+        // #6187: 守りの表だけが残ったとき。自分のものも他人のものも、確かめられないときも残す。
+        (
+            "guard-own",
+            Box::new(|f: &Fake| *f.guard.borrow_mut() = Tb::Userdata(Some(member_token("c1")))),
+            true,
+            IntentKeep::SourceGuard,
+        ),
+        (
+            "guard-foreign",
+            Box::new(|f: &Fake| *f.guard.borrow_mut() = Tb::Userdata(None)),
+            true,
+            IntentKeep::SourceGuard,
+        ),
+        (
+            "guard-query-fails",
+            Box::new(|f: &Fake| *f.guard.borrow_mut() = Tb::Fail(NetErrorCode::Timeout)),
+            true,
+            IntentKeep::SourceGuard,
+        ),
         (
             "pin-present",
             Box::new(|f: &Fake| *f.pin.borrow_mut() = Ok(false)),

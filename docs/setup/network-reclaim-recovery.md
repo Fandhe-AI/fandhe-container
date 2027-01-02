@@ -154,7 +154,7 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・別名を確かめて�
 | delete の途中で落ちた | 残った資源を巻き戻して `realized` と意図記録を消す（削除済みなら記録だけ消す） |
 | create / delete の途中で落ちた後にホストを再起動し、同名の bridge・テーブルも、別名がトークンと一致する link も無い | 意図記録と `realized`、同じトークンの作成の請求書を消す。plugin の `Create` か `Delete` を頼み直せば進む（#6093） |
 | 確定記録（`members/<id>`）と同一の `members-intent` | 意図記録だけ消す |
-| 実体の無い `members-intent`（attach の請求書・host veth・pin が無く、DNAT が公開の記録で説明でき、そのアドレス宛ての DNAT が残っていない） | 消す（アドレスは次の操作で再び払い出せる） |
+| 実体の無い `members-intent`（attach の請求書・host veth・送信元の守りの表・pin が無く、DNAT が公開の記録で説明でき、そのアドレス宛ての DNAT が残っていない） | 消す（アドレスは次の操作で再び払い出せる） |
 
 照合が残した `members-intent` のうち、自分の host veth・送信元の守りの表・pin だけが残ったものは、同じコンテナの detach（`detach_member_recorded`。plugin の `Detach`）が回収する（#5833）。supervisor の接続は、`ALREADY_EXISTS` のときに detach してから 1 回やり直すので、手動の操作は要らない。
 
@@ -170,7 +170,7 @@ root と `CAP_NET_ADMIN` を要する操作で、名前・別名を確かめて�
 | boot ID が同じで network namespace だけが違う（`GenerationMismatch`） | 資源が別の namespace で生きうるため触れない。作ったときの namespace で頼み直す。その namespace がもう無ければ手順 A |
 | 旧形式（gateway の無い）の `realized.intent` | 復号が `DataLoss` で失敗する。下の手順で手動回収する |
 | attach の請求書（`pending-reclaim/attach/<endpoint>`）が残る `members-intent`（`AttachClaim`） | 接続の失敗の取り残しか、quarantine の追跡中。同じコンテナの detach が、請求書、意図記録の順に片付ける。断られたら下の「請求書の回収が断ったとき」 |
-| host veth が残る（`VethPresent`）・判定不能（`VethUnproven`）、pin が残る（`PinPresent`）・判定不能（`PinUnknown`、置き場が与えられない場合を含む） | 照合では消さない。detach が所有を証明できれば消す。できなければ下の表 |
+| host veth が残る（`VethPresent`）・判定不能（`VethUnproven`）、送信元の守りの表が残る・判定不能（`SourceGuard`）、pin が残る（`PinPresent`）・判定不能（`PinUnknown`、置き場が与えられない場合を含む） | 照合では消さない。detach が所有を証明できれば消す。できなければ下の表 |
 | DNAT の受け口が公開の記録で説明できない、または候補のアドレス宛ての DNAT が残っている・転送先を読めない（`DnatUnaccounted`） | 残った DNAT がそのアドレスへ転送し続けうるため、再割り当てしない |
 
 detach も回収できないもの（`FAILED_PRECONDITION`。何も消さず、意図記録も残す）は、下の手順 B で手動回収する:
@@ -310,7 +310,7 @@ supervisor は、接続が `INTERNAL` で失敗した直後に、自分で detac
 net の API で行うときは、`detach_member_recorded_after_reboot`（記録だけから行う再起動後の入口）を、メンバーごとに同じメンバー ID と `netns_dir`（接続時と同じ固定設定）で呼ぶ。
 
 - 前提: 排他ロック、`realized.intent` と `members-intent/<id>` の残りが無いこと、同じ endpoint の `pending-reclaim/attach` の請求書が無いこと（あれば先に `reclaim_failed_attach`）。解除の印や墓標が残る公開もこの入口が予約ごと解放する
-- この入口はカーネル資源を消さない。bridge・テーブル・host veth が今の boot に無いことを照会で確かめ、残った空の pin ファイルと `.owned/<endpoint>`、ポート予約、メンバー記録（= アドレス）だけを片付ける。DELRULE は送らない
+- この入口はカーネル資源を消さない。bridge・テーブル・host veth・送信元の守りの表が今の boot に無いことを照会で確かめ、残った空の pin ファイルと `.owned/<endpoint>`、ポート予約、メンバー記録（= アドレス）だけを片付ける。DELRULE は送らない
 - 全メンバーを片付けたら `delete_network_recorded` を呼ぶと `realized` が消え、同じ名前で作り直せる
 - 失敗しても記録は残り、再実行で収束する
 
@@ -320,7 +320,7 @@ net の API で行うときは、`detach_member_recorded_after_reboot`（記録�
 | ---- | ---- | ---- |
 | `member belongs to the current boot; use detach_member_recorded` | boot ID が同じ（再起動をまたいでいない） | 通常の `detach_member_recorded` を使う |
 | `record is from another network namespace of the same boot` | 同じ boot で netns だけ違う。資源が別の namespace で生きている可能性がある | 該当の namespace を確かめてから、下の「記録の無いコンテナの手動回収」の手順で個別に回収する |
-| `resources of the recorded network exist in this boot` / `host veth of the member exists in this boot` | 同名のテーブル・bridge・veth が今の boot にある（ルールセットの復元・同名の再作成） | `nft list tables`・`ip -o link show` で所有を確かめ、他者のものは触れない。自分のものだけ `nft delete table ip <テーブル名>`、`ip link delete <名前>` で消してから再実行する |
+| `resources of the recorded network exist in this boot` / `host veth of the member exists in this boot` / `source guard of the member exists in this boot` | 同名のテーブル・bridge・veth・送信元の守りの表が今の boot にある（ルールセットの復元・同名の再作成） | `nft list tables`・`ip -o link show` で所有を確かめ、他者のものは触れない。自分のものだけ `nft delete table ip <テーブル名>`、`ip link delete <名前>`、守りの表は上の「未完了の操作の記録」の手順 B の 2 の条件で消してから再実行する |
 | `netns pin remains in a directory that differs from the record` | 置き場が作り直されたのに同名の pin が残っている | 「照合できない netns の pin の手動回収」の手順でパスと endpoint を確認し、`umount`（マウントがあれば）と `rm` を行ってから再実行する |
 | `netns pin is mounted in this boot` / `claim has no pin identity; netns pin left in place` | pin にマウントがある、または識別子の無い旧形式で pin が残っている | 同上。マウントは今の boot の別の利用者のものかもしれないので、`findmnt` で確認してから `umount` する |
 | `endpoint has a pending reclaim record` | 回収待ちの請求書がある | 先に `reclaim_failed_attach` で回収する（再起動前の請求書は世代を照合しないため、ルールハンドルの再利用に注意し、テーブルが作り直されているなら `nft -a list table` でルールを確かめる） |

@@ -66,6 +66,9 @@ pub const NFT_MSG_GETCHAIN: u8 = 4;
 /// テーブル名属性（`NFTA_TABLE_NAME`）。
 /// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 7.0.14 の uapi〔linux-libc-dev 7.0.0-38.38〕で値を確認。libc 0.2.189 に無い）
 pub const NFTA_TABLE_NAME: u16 = 1;
+/// テーブルのフラグ（`NFTA_TABLE_FLAGS`。`__be32`）。
+/// （出典: `include/uapi/linux/netfilter/nf_tables.h`。linux-libc-dev 6.1.180-1 の uapi で値を確認。libc 0.2.189 に無い）
+pub const NFTA_TABLE_FLAGS: u16 = 2;
 /// テーブルのハンドル属性（`NFTA_TABLE_HANDLE`。`__be64`。カーネルが採番し再利用されない）。
 /// （出典: `include/uapi/linux/netfilter/nf_tables.h`。Linux 7.0.14 の uapi〔linux-libc-dev 7.0.0-38.38〕で値を確認。libc 0.2.189 に無い）
 pub const NFTA_TABLE_HANDLE: u16 = 4;
@@ -566,6 +569,7 @@ pub(super) fn decode_name_attr(
 pub struct TableInfo {
     handle: Option<u64>,
     userdata: Option<Vec<u8>>,
+    flags: Option<u32>,
 }
 
 impl TableInfo {
@@ -577,6 +581,12 @@ impl TableInfo {
     /// 作成時に載せたユーザーデータ（無ければ `None`）。
     pub fn userdata(&self) -> Option<&[u8]> {
         self.userdata.as_deref()
+    }
+
+    /// テーブルのフラグ（応答に無ければ `None`）。0 でなければ、休止（dormant。chain が働かない）などの
+    /// 印が付いている（NET-5・SEC-1）。
+    pub fn flags(&self) -> Option<u32> {
+        self.flags
     }
 
     /// 応答ペイロード（nfgenmsg + 属性）を復号する。カーネル由来の外部入力として属性走査で検証し、
@@ -591,6 +601,7 @@ impl TableInfo {
         let mut info = Self {
             handle: None,
             userdata: None,
+            flags: None,
         };
         for attr in crate::netlink::AttrIter::new(attrs) {
             let attr = attr?;
@@ -605,6 +616,7 @@ impl TableInfo {
                     info.handle = Some(u64::from_be_bytes(raw));
                 }
                 NFTA_TABLE_USERDATA => info.userdata = Some(attr.payload().to_vec()),
+                NFTA_TABLE_FLAGS => info.flags = Some(be32(attr.payload())?),
                 _ => {}
             }
         }
@@ -1374,14 +1386,17 @@ mod tests {
             }
         };
         put(1, b"fandhe\0");
+        put(2, &1u32.to_be_bytes());
         put(4, &7u64.to_be_bytes());
         put(6, b"tok");
         let info = TableInfo::decode(&p).expect("decode");
         assert_eq!(info.handle(), Some(7));
+        assert_eq!(info.flags(), Some(1));
         assert_eq!(info.userdata(), Some(&b"tok"[..]));
 
         let bare = TableInfo::decode(&[2, 0, 0, 0]).expect("bare");
         assert_eq!((bare.handle(), bare.userdata()), (None, None));
+        assert_eq!(bare.flags(), None);
 
         let mut bad = vec![2u8, 0, 0, 0, 8, 0, 4, 0, 1, 2, 3, 4];
         assert_eq!(

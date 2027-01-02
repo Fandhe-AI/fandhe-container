@@ -98,6 +98,7 @@ pub mod publish;
 pub mod reconcile;
 #[cfg(target_os = "linux")]
 pub mod recorded;
+pub mod source_guard;
 pub mod unpublish;
 
 use std::fmt;

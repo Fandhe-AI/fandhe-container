@@ -1,12 +1,15 @@
-//! ホストの `resolv.conf` から DNS の転送先を読む公開 API の結合試験（NET-5・NET-12・SEC-1・REPAIR-5・#6190）。
+//! ホストの `resolv.conf` から DNS の転送先を読む・読み直す公開 API の結合試験（NET-5・NET-12・SEC-1・REPAIR-5・#6190）。
 //!
 //! 一時ファイルだけを使い権限が要らないので、3 OS の既定の集合で実行する。決まりの正本は
 //! `docs/design/network-wiring.md` の D18。
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use fandhe_container_net::dns_helper::host_upstream::{HostUpstream, read_host_upstreams_from};
+use fandhe_container_net::dns_helper::host_upstream::{
+    HostResolver, HostUpstream, REREAD_INTERVAL, read_host_upstreams_from,
+};
 
 #[cfg(target_os = "linux")]
 #[path = "../../core/tests/support/reap.rs"]
@@ -100,4 +103,44 @@ fn net5_6190_fifo_does_not_block() {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(read(&conf)));
     assert_eq!(rx.recv_timeout(reap::reap_within()), Ok(None));
+}
+
+/// NET-5・NET-12: 前の読み込みから 5 秒で読み直す。読めない間は前の内容を保ち、読めて 0 件なら捨てる。
+#[test]
+fn net5_6190_resolver_rereads_after_five_seconds() {
+    let dir = Dir::new("reread");
+    let conf = dir.conf();
+    std::fs::write(&conf, "nameserver 192.0.2.1\n").unwrap();
+    let start = Instant::now();
+    let r = HostResolver::from_path(conf.clone(), GW);
+    // 作ったときの読み込みは `start` 以後・`t0` 以前なので、`t0` から 5 秒なら必ず読み直す。
+    let t0 = Instant::now();
+    let at = |t: Instant, ms: u64| strings(r.servers(t + Duration::from_millis(ms)));
+    assert_eq!(REREAD_INTERVAL, Duration::from_secs(5));
+
+    std::fs::write(&conf, "nameserver 192.0.2.2\n").unwrap();
+    assert_eq!(at(start, 4_999), ["192.0.2.1:53"]);
+    assert_eq!(at(t0, 5_000), ["192.0.2.2:53"]);
+    // ここからは前の読み込みの時刻が `t0` からちょうど決まる。
+    std::fs::remove_file(&conf).unwrap();
+    assert_eq!(at(t0, 10_000), ["192.0.2.2:53"], "unreadable");
+    // 読めなかった回も 1 回に数える。
+    std::fs::write(&conf, "search corp.example\n").unwrap();
+    assert_eq!(at(t0, 14_999), ["192.0.2.2:53"]);
+    assert_eq!(at(t0, 15_000), [""; 0], "no servers");
+    // 0 件が「前の内容」になるので、続けて読めなくても古い転送先に戻らない。
+    std::fs::remove_file(&conf).unwrap();
+    assert_eq!(at(t0, 20_000), [""; 0], "unreadable after no servers");
+}
+
+/// NET-5: 作るときに読めなくても失敗にせず、後で読めるようになれば使う。
+#[test]
+fn net5_6190_resolver_recovers_when_first_read_failed() {
+    let dir = Dir::new("recover");
+    let r = HostResolver::from_path(dir.conf(), GW);
+    let t0 = Instant::now();
+    assert_eq!(strings(r.servers(t0)), [""; 0]);
+    std::fs::write(dir.conf(), "nameserver 127.0.0.53\n").unwrap();
+    let later = strings(r.servers(t0 + REREAD_INTERVAL));
+    assert_eq!(later, ["127.0.0.53:53"]);
 }

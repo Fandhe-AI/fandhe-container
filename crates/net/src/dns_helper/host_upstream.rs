@@ -12,7 +12,7 @@
 use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -129,7 +129,13 @@ impl std::fmt::Debug for HostResolver {
 impl HostResolver {
     /// ホストの `/etc/resolv.conf` を読んで作る。読めなくても失敗にせず、上流が無い状態で始める。
     pub fn new(gateway: Ipv4Addr) -> Self {
-        Self::with_reader(move || read_host_upstreams(gateway), Instant::now())
+        Self::from_path(PathBuf::from(RESOLV_CONF), gateway)
+    }
+
+    /// `path` を読む版。製品は [`HostResolver::new`] だけを使う（理由は [`read_host_upstreams_from`] と同じ）。
+    pub fn from_path(path: PathBuf, gateway: Ipv4Addr) -> Self {
+        let read = move || read_host_upstreams_from(&path, gateway);
+        Self::with_reader(read, Instant::now())
     }
 
     /// 読む関数と、最初の読み込みの時刻を渡して作る（試験が差し替える）。
@@ -174,7 +180,6 @@ impl HostResolver {
 mod tests {
     use super::*;
     use crate::dns_helper::upstream::UpstreamServer;
-    use std::sync::Arc;
 
     const GW: Ipv4Addr = Ipv4Addr::new(10, 215, 0, 1);
 
@@ -244,44 +249,5 @@ mod tests {
             parsed(conf),
             ["192.0.2.1:53", "192.0.2.2:53", "192.0.2.3:53"]
         );
-    }
-
-    /// NET-5: 読み直しは 5 秒以上たってから。読めなければ前の内容を保ち、読めて 0 件なら捨てる。
-    #[test]
-    fn net5_6190_reread_keeps_last_readable_content() {
-        let file: Arc<Mutex<Option<&str>>> = Arc::new(Mutex::new(Some("nameserver 192.0.2.1\n")));
-        let f = Arc::clone(&file);
-        let t0 = Instant::now();
-        let read = move || f.lock().unwrap().map(|s| parse(s.as_bytes(), GW));
-        let r = HostResolver::with_reader(read, t0);
-        let at = |ms: u64| strings(&r.servers(t0 + Duration::from_millis(ms)));
-
-        *file.lock().unwrap() = Some("nameserver 192.0.2.2\n");
-        assert_eq!(at(4_999), ["192.0.2.1:53"]);
-        assert_eq!(at(5_000), ["192.0.2.2:53"]);
-        // 間隔は前の読み込みから数える。
-        *file.lock().unwrap() = None;
-        assert_eq!(at(9_999), ["192.0.2.2:53"]);
-        assert_eq!(at(10_000), ["192.0.2.2:53"]);
-        // 読めなかった回も 1 回に数える。
-        *file.lock().unwrap() = Some("search corp.example\n");
-        assert_eq!(at(14_999), ["192.0.2.2:53"]);
-        assert_eq!(at(15_000), [""; 0]);
-        // 0 件は「前の内容」になるので、続けて読めなくても古い上流に戻らない。
-        *file.lock().unwrap() = None;
-        assert_eq!(at(20_000), [""; 0]);
-    }
-
-    /// NET-5: 起動のときに読めなくても、後で読めるようになれば使う。
-    #[test]
-    fn net5_6190_recovers_when_first_read_failed() {
-        let file: Arc<Mutex<Option<&str>>> = Arc::new(Mutex::new(None));
-        let f = Arc::clone(&file);
-        let t0 = Instant::now();
-        let read = move || f.lock().unwrap().map(|s| parse(s.as_bytes(), GW));
-        let r = HostResolver::with_reader(read, t0);
-        *file.lock().unwrap() = Some("nameserver 127.0.0.53\n");
-        assert_eq!(strings(&r.servers(t0)), [""; 0]);
-        assert_eq!(strings(&r.servers(t0 + REREAD_INTERVAL)), ["127.0.0.53:53"]);
     }
 }

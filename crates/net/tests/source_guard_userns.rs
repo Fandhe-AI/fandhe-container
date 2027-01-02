@@ -1,6 +1,7 @@
 //! コンテナの口ごとの送信元の固定（`network::source_guard`）の実カーネルの結合試験（NET-5・SEC-1・#6186）。
 //!
-//! 公開の入口だけを使い、隔離した netns で、読み戻しの照合と所有の確認を確かめる。非特権 user namespace と
+//! 公開の入口だけを使い、隔離した netns で、読み戻しの照合と所有の確認を確かめる。照合の途中に
+//! ほかの nftables の更新を割り込ませても、答えが変わらないことも確かめる。非特権 user namespace と
 //! `ip`・`nft` が要るため `#[ignore]` で分ける。実行方法は `docs/verification/real-machine-tests.md`。Linux のみ。
 
 #![cfg(target_os = "linux")]
@@ -8,10 +9,11 @@
 use std::fs;
 use std::net::Ipv4Addr;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fandhe_container_net::error::NetErrorCode;
+use fandhe_container_net::error::{NetError, NetErrorCode};
 use fandhe_container_net::instrument::{NetOpKind, NetOpOutcome, NetOpRecorder, NetOpSample};
 use fandhe_container_net::netlink_route::IfName;
 use fandhe_container_net::network::source_guard::{
@@ -19,13 +21,16 @@ use fandhe_container_net::network::source_guard::{
 };
 use fandhe_container_net::network::{EndpointId, VethNames};
 use fandhe_container_net::nftables_batch::{
-    ChainCreate, ChainPolicy, NetlinkNetfilterSocket, NftFamily, NftName, TableCreate, TableGet,
+    ChainCreate, ChainPolicy, NetlinkNetfilterSocket, NftBatch, NftFamily, NftName, TableCreate,
+    TableDelete, TableGet,
 };
 use fandhe_container_net::nftables_rules::{RuleCreate, RuleDump};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// 子役へ渡す、親の network namespace（子が隔離されたことの確認用）。
 const PARENT_NS: &str = "FANDHE_NET_SOURCE_GUARD_PARENT_NS";
+/// 照合 1 回の中で割り込む箇所の上限。今は 26 で尽きる。
+const MAX_POINTS: usize = 64;
 
 fn run(program: &str, args: &[&str]) -> String {
     let out = Command::new(program).args(args).output();
@@ -246,6 +251,72 @@ fn sec1_6186_read_back_and_ownership() {
             assert_eq!(err.code(), NetErrorCode::FailedPrecondition);
             assert_eq!(info().unwrap(), before);
             run("nft", &["delete", "table", "netdev", &table]);
+        }
+    });
+}
+
+/// ソケットの操作を数え、`at` 番目の操作の直後に、別のソケットで無関係な表を作って消す。
+struct Interrupt {
+    seen: AtomicUsize,
+    at: usize,
+    other: NetlinkNetfilterSocket,
+}
+
+impl NetOpRecorder for Interrupt {
+    fn record_net_op(&self, _: &NetOpSample) {
+        if self.seen.fetch_add(1, Ordering::Relaxed) != self.at {
+            return;
+        }
+        let name = NftName::new("noise").unwrap();
+        let create = TableCreate::new(NftFamily::Ipv4, name.clone());
+        let delete = TableDelete::new(NftFamily::Ipv4, name);
+        let batch = |fill: &dyn Fn(&mut NftBatch) -> Result<(), NetError>| {
+            self.other.send_batch(TIMEOUT, fill).unwrap();
+        };
+        batch(&|b| b.push_with(|seq| create.build(seq)).map(drop));
+        batch(&|b| b.push_with(|seq| delete.build(seq)).map(drop));
+    }
+}
+
+/// NET-5・NET-11・SEC-1・#6186: 照合の途中のどの操作の直後に無関係な nftables の更新が入っても、入れた守りは
+/// 「一致」と読める。
+#[test]
+#[ignore = "needs an unprivileged user namespace and ip; NET-5・NET-11・SEC-1・#6186. See AGENTS.md real-machine tests"]
+fn sec1_6186_read_back_survives_unrelated_nftables_changes() {
+    let test = "sec1_6186_read_back_survives_unrelated_nftables_changes";
+    in_own_namespaces(test, || {
+        let id = EndpointId::new("a").unwrap();
+        let veth = VethNames::derive(&id).unwrap();
+        let (host, peer) = (veth.host().as_str(), veth.peer().as_str());
+        run(
+            "ip",
+            &["link", "add", host, "type", "veth", "peer", "name", peer],
+        );
+        let addr = Ipv4Addr::new(10, 237, 0, 2);
+        let guard = SourceGuard::new(&id, "token", [2, 0, 0, 0, 0, 1], addr).unwrap();
+        let plain = NetlinkNetfilterSocket::open().unwrap();
+        guard.install(&plain, TIMEOUT).unwrap();
+        for at in 0.. {
+            assert!(
+                at < MAX_POINTS,
+                "is_installed still had operations to interrupt after {MAX_POINTS} points"
+            );
+            let hook = Arc::new(Interrupt {
+                seen: AtomicUsize::new(0),
+                at,
+                other: NetlinkNetfilterSocket::open().unwrap(),
+            });
+            let nft = NetlinkNetfilterSocket::open_with_recorder(hook.clone()).unwrap();
+            let state = guard.is_installed(&nft, TIMEOUT);
+            assert_eq!(
+                state,
+                Ok(SourceGuardState::Installed),
+                "interrupted at {at}"
+            );
+            if hook.seen.load(Ordering::Relaxed) <= at {
+                println!("sec1_6186: interrupted at {at} points");
+                break;
+            }
         }
     });
 }

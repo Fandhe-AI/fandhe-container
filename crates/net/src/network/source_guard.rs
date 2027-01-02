@@ -5,7 +5,7 @@
 //!
 //! - 型は `meta protocol` ではなく枠の 12 バイト目で見る。カーネルは ingress の前に VLAN タグを外し、
 //!   `skb->protocol` を中の型に替えるので、`meta protocol` ではタグ付きの枠を通してしまう
-//! - [`SourceGuard::is_installed`] は、口があることも、chain が口に付いていることも確かめない。カーネルは、口が
+//! - `SourceGuard::is_installed` は、口があることも、chain が口に付いていることも確かめない。カーネルは、口が
 //!   消えた後も古い名前を返すことがある（v6.16 以降）。
 //!   接続の側が、口を作ってから入れ、口が今もあることを別に確かめる
 //! - chain の種別は読み戻さない。netdev family には `filter` しか無い
@@ -19,6 +19,10 @@ use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use super::delete::{TableProof, judge_table_info};
+#[cfg(target_os = "linux")]
+use super::foreign_source::read_settled;
+#[cfg(target_os = "linux")]
+use super::listener_dump::NftKernel;
 use super::{EndpointId, VETH_HOST_PREFIX, VethNames};
 use crate::error::NetError;
 #[cfg(target_os = "linux")]
@@ -44,7 +48,7 @@ const TABLE_PREFIX: &str = "fandhe_ep_";
 const CHAIN: &str = "ingress";
 const PRIORITY: i32 = -500;
 
-/// 守りの照合の結果（[`SourceGuard::is_installed`]）。
+/// 守りの照合の結果（`SourceGuard::is_installed`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SourceGuardState {
@@ -54,7 +58,7 @@ pub enum SourceGuardState {
     NotInstalled,
 }
 
-/// 守りの削除の結果（[`remove_source_guard`]）。
+/// 守りの削除の結果（`remove_source_guard`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SourceGuardRemoval {
@@ -188,17 +192,17 @@ impl SourceGuard {
     }
 
     /// カーネルの表・`ingress` の chain・表の中の全部の規則が、作る形と一致するか。規則の無い余分な chain は見ない。
-    /// `timeout` は 3 回の照会の全体で 1 つ（REPAIR-5）。
+    /// 読む間に nftables が変わったら（無関係な更新でも）読み直す。`timeout` は読み直しを含む全体の期限（REPAIR-5）。
     ///
-    /// - エラー: 照会の失敗・時間切れ。あるとも無いとも言えない
+    /// - エラー: 照会の失敗・時間切れ（ほかの更新が続いて読み終わらないときを含む）。あるとも無いとも言えない
     #[cfg(target_os = "linux")]
     pub fn is_installed(
         &self,
         nft: &NetlinkNetfilterSocket,
         timeout: Duration,
     ) -> Result<SourceGuardState, NetError> {
-        let deadline = crate::sys::Deadline::after(timeout);
-        let read = || -> Result<Shape, NetError> {
+        let deadline = &crate::sys::Deadline::after(timeout);
+        let read = read_settled(&NftKernel { nft, deadline }, || {
             let table = nft.table_info(
                 &TableGet::new(FAMILY, self.table.clone()),
                 deadline.remaining(),
@@ -219,8 +223,8 @@ impl SourceGuard {
                     .map(|r| (r.chain().as_str().to_owned(), r.exprs().clone()))
                     .collect(),
             })
-        };
-        match read() {
+        });
+        match read {
             Ok(shape) if shape == self.shape() => Ok(SourceGuardState::Installed),
             Ok(_) => Ok(SourceGuardState::NotInstalled),
             Err(e) if e.code() == NetErrorCode::NotFound => Ok(SourceGuardState::NotInstalled),

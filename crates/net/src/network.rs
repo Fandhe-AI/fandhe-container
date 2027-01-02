@@ -87,6 +87,7 @@ pub mod attach_claim;
 #[cfg(any(test, all(feature = "attach-fault-test-support", target_os = "linux")))]
 mod attach_fault;
 pub mod delete;
+mod foreign_source;
 mod host_addr;
 pub(crate) mod host_listeners;
 pub mod ipam;
@@ -387,6 +388,8 @@ pub enum CreateStep {
     SetUp,
     /// nft テーブル・チェインの作成。
     CreateNftTable,
+    /// ほかの口からの送信元詐称を落とす規則の読み戻し（NET-5・SEC-1）。
+    VerifyNftTable,
 }
 
 /// ロールバック対象のリソース。
@@ -707,15 +710,25 @@ pub(crate) trait NetworkOps {
     /// 取得済みの ifindex で削除する。外部で bridge が消され同名の別 link ができても巻き込まない。
     fn delete_bridge(&self, index: IfIndex) -> Result<(), NetError>;
     /// 専用テーブルと NAT base chain を作る。テーブルには所有トークン（`token`）を `NFTA_TABLE_USERDATA` で
-    /// 載せ、削除時に照合できるようにする（TASK-139.4）。同じバッチの末尾で `postrouting` に
-    /// masquerade（`gateway` のサブネット発で出口が `bridge` 以外）を 1 件積む（all-or-nothing。NET-1）。
+    /// 載せ、削除時に照合できるようにする（TASK-139.4）。同じバッチに、送信元詐称を落とす chain（`index` は
+    /// bridge の ifindex）と masquerade（出口が `bridge` 以外）も積む（all-or-nothing。NET-1・NET-5）。
     fn apply_nft(
         &self,
         table: &NftName,
         token: &str,
         bridge: &IfName,
+        index: IfIndex,
         gateway: &IpPrefix,
     ) -> Result<(), NftApplyFailure>;
+    /// 送信元詐称を落とす chain を読み戻し、作った形と一致することを確かめる（NET-5・SEC-1）。
+    fn verify_nft(
+        &self,
+        table: &NftName,
+        index: IfIndex,
+        gateway: &IpPrefix,
+    ) -> Result<(), NetError>;
+    /// 専用テーブルを、所有トークンを確かめてから消す。
+    fn delete_nft(&self, network: &NetworkName, token: &str) -> Result<(), NetError>;
 }
 
 const COLLISION_MSG: &str =
@@ -985,7 +998,7 @@ pub(crate) fn create_network_with_token(
         .map_err(|e| step_fail(e, CreateStep::SetUp))?;
 
     // 8. nft テーブル。バッチは all-or-nothing のため、Unknown 以外は nft 側に何も残らない。
-    if let Err(f) = ops.apply_nft(&table, &token, &bridge, &spec.gateway()) {
+    if let Err(f) = ops.apply_nft(&table, &token, &bridge, index, &spec.gateway()) {
         let mut report = RollbackReport::default();
         rollback_bridge(ops, &bridge, &token, index, &mut report);
         if !matches!(
@@ -1001,6 +1014,18 @@ pub(crate) fn create_network_with_token(
             CreateStep::CreateNftTable,
             report,
         ));
+    }
+
+    // 9. 読み戻し。確かめられなければ、詐称を通すネットワークを残さないよう作成ごと取り消す。
+    if let Err(e) = ops.verify_nft(&table, index, &spec.gateway()) {
+        let mut report = RollbackReport::default();
+        let resource = NetworkResource::NftTable(table);
+        match ops.delete_nft(spec.name(), &token) {
+            Ok(()) => report.removed.push(resource),
+            Err(_) => report.leftover.push((resource, ResourceState::Unknown)),
+        }
+        rollback_bridge(ops, &bridge, &token, index, &mut report);
+        return Err(fail(e, CreateStep::VerifyNftTable, report));
     }
 
     Ok(CreatedNetwork {
@@ -1100,11 +1125,12 @@ impl NetworkOps for LinuxNetworkOps<'_> {
         table: &NftName,
         token: &str,
         bridge: &IfName,
+        index: IfIndex,
         gateway: &IpPrefix,
     ) -> Result<(), NftApplyFailure> {
         self.nft
             .send_batch(self.timeout, |batch| {
-                fill_create_batch(batch, table, token, bridge, gateway)
+                fill_create_batch(batch, table, token, bridge, index, gateway)
             })
             .map(|_| ())
             .map_err(|e| NftApplyFailure {
@@ -1112,9 +1138,39 @@ impl NetworkOps for LinuxNetworkOps<'_> {
                 error: e.into(),
             })
     }
+
+    fn verify_nft(
+        &self,
+        table: &NftName,
+        index: IfIndex,
+        gateway: &IpPrefix,
+    ) -> Result<(), NetError> {
+        if foreign_source::is_installed(self.nft, table, index, gateway, self.timeout)? {
+            return Ok(());
+        }
+        Err(NetError::new(
+            NetErrorCode::FailedPrecondition,
+            "source filter of the network differs from what was installed",
+        ))
+    }
+
+    fn delete_nft(&self, network: &NetworkName, token: &str) -> Result<(), NetError> {
+        let claim = FailedCreateClaim::for_reconcile(network.clone(), token, false, true)?;
+        let ops = delete::LinuxDeleteOps {
+            route: self.route,
+            nft: self.nft,
+            timeout: self.timeout,
+            deadline: None,
+            rebooted: false,
+        };
+        delete::reclaim_failed_create_with(&ops, &claim)
+            .map(|_| ())
+            .map_err(|e| e.error)
+    }
 }
 
-/// `create_network` の nft バッチ（テーブル・NAT base chain 3 本・`postrouting` の masquerade）を積む。
+/// `create_network` の nft バッチ（テーブル・NAT base chain 3 本・送信元詐称を落とす chain と規則・
+/// `postrouting` の masquerade）を積む。
 ///
 /// 全部を 1 バッチに入れるのは all-or-nothing にするため。カーネルがルールを拒否すればテーブルごと
 /// 何も残らず、テーブルがあればルールも必ずある。削除はテーブル単位なのでルールのハンドルは取らない
@@ -1125,6 +1181,7 @@ pub(crate) fn fill_create_batch(
     table: &NftName,
     token: &str,
     bridge: &IfName,
+    index: IfIndex,
     gateway: &IpPrefix,
 ) -> Result<(), NetError> {
     batch.push_with(|seq| {
@@ -1153,6 +1210,7 @@ pub(crate) fn fill_create_batch(
             .build(seq)
         })?;
     }
+    foreign_source::push(batch, table, index, gateway)?;
     let rule = RuleCreate::new(
         NftFamily::Ipv4,
         table.clone(),
@@ -3139,8 +3197,10 @@ mod tests {
         fail_addr: bool,
         fail_up: bool,
         fail_nft: Option<(NetErrorCode, NftBatchOutcome)>,
-        /// apply_nft が受け取った (bridge 名, gateway)。
-        nft_args: RefCell<Vec<(String, IpPrefix)>>,
+        /// apply_nft と verify_nft が受け取った (ifindex, gateway)。
+        nft_args: RefCell<Vec<(u32, IpPrefix)>>,
+        fail_verify_nft: Option<NetErrorCode>,
+        fail_delete_nft: bool,
         fail_delete: bool,
         delete_code: Option<NetErrorCode>,
         /// 指定回数の verify_owned 成功後に FailedPrecondition を返す（差し替えの注入）。
@@ -3281,12 +3341,12 @@ mod tests {
             _: &NftName,
             _: &str,
             bridge: &IfName,
+            index: IfIndex,
             gateway: &IpPrefix,
         ) -> Result<(), NftApplyFailure> {
             self.rec("apply_nft");
-            self.nft_args
-                .borrow_mut()
-                .push((bridge.as_str().to_owned(), *gateway));
+            assert_eq!(*bridge, bridge_of("web"));
+            self.nft_args.borrow_mut().push((index.get(), *gateway));
             match self.fail_nft {
                 Some((c, o)) => Err(NftApplyFailure {
                     error: err(c),
@@ -3294,6 +3354,19 @@ mod tests {
                 }),
                 None => Ok(()),
             }
+        }
+        fn verify_nft(&self, _: &NftName, i: IfIndex, g: &IpPrefix) -> Result<(), NetError> {
+            self.rec("verify_nft");
+            self.nft_args.borrow_mut().push((i.get(), *g));
+            self.fail_verify_nft.map_or(Ok(()), |c| Err(err(c)))
+        }
+        fn delete_nft(&self, network: &NetworkName, token: &str) -> Result<(), NetError> {
+            self.rec("delete_nft");
+            assert!(token_names_network(token, network));
+            if self.fail_delete_nft {
+                return Err(err(NetErrorCode::Internal));
+            }
+            Ok(())
         }
     }
 
@@ -3317,19 +3390,63 @@ mod tests {
         assert_eq!(c.name_resolution, NameResolution::StaticHosts);
     }
 
-    /// NET-1・NET-11: apply_nft へ bridge と gateway が渡る。
+    /// NET-1・NET-5・NET-11: nft の投入と読み戻しへ、bridge の ifindex と gateway が渡る。
     #[test]
     fn net1_create_passes_bridge_and_gateway_to_nft() {
         let f = Fake::default();
         let c = create_network_with(&f, &spec("web")).unwrap();
-        assert_eq!(
-            *f.nft_args.borrow(),
-            [(bridge_of("web").as_str().to_owned(), c.gateway)]
-        );
+        assert_eq!(*f.nft_args.borrow(), [(7, c.gateway); 2]);
     }
 
-    /// NET-1・NET-11: nft バッチはテーブル 1・チェイン 3・masquerade ルール 1 の順で、
-    /// ルールは postrouting に入り echo なし。
+    /// NET-1・NET-5・SEC-1・#6189: 読み戻しが合わない・できないなら作成は失敗し、表・bridge の順に消す。消せなかった
+    /// ものは請求書に載る。
+    #[test]
+    fn sec1_6189_read_back_failure_removes_table_and_bridge() {
+        let table = NetworkResource::NftTable(table_of("web"));
+        let bridge = NetworkResource::Bridge(bridge_of("web"));
+        for code in [NetErrorCode::FailedPrecondition, NetErrorCode::Timeout] {
+            for (fail_delete_nft, fail_delete) in [(false, false), (true, false), (true, true)] {
+                let f = Fake {
+                    fail_verify_nft: Some(code),
+                    fail_delete_nft,
+                    fail_delete,
+                    ..Default::default()
+                };
+                let e = create_network_with(&f, &spec("web")).unwrap_err();
+                assert_eq!((e.step, e.code()), (CreateStep::VerifyNftTable, code));
+                let tail = [
+                    "apply_nft",
+                    "verify_nft",
+                    "delete_nft",
+                    "verify_owned",
+                    "delete_bridge",
+                ];
+                assert!(f.calls().ends_with(&tail), "{:?}", f.calls());
+                let (mut removed, mut leftover) = (vec![], vec![]);
+                if fail_delete_nft {
+                    leftover.push((table.clone(), ResourceState::Unknown));
+                } else {
+                    removed.push(table.clone());
+                }
+                if fail_delete {
+                    leftover.push((bridge.clone(), ResourceState::Present));
+                } else {
+                    removed.push(bridge.clone());
+                }
+                assert_eq!(
+                    (&e.rollback.removed, &e.rollback.leftover),
+                    (&removed, &leftover)
+                );
+                let claim = e.reclaim_claim();
+                let claimed = claim.map(|c| (c.includes_bridge(), c.includes_table()));
+                let want = fail_delete_nft.then_some((fail_delete, true));
+                assert_eq!(claimed, want);
+            }
+        }
+    }
+
+    /// NET-1・NET-5・NET-11: nft バッチはテーブル 1・NAT のチェイン 3・詐称を落とすチェインとルール・masquerade
+    /// ルールの順で、echo なし。
     #[test]
     fn net1_create_batch_ends_with_masquerade_rule() {
         use crate::netlink::NlMsgIter;
@@ -3340,24 +3457,29 @@ mod tests {
         let bridge = bridge_of("web");
         let gateway = gw([10, 88, 0, 1], 24);
         let mut batch = NftBatch::new(1).unwrap();
-        fill_create_batch(&mut batch, &table, "tok", &bridge, &gateway).unwrap();
+        let index = IfIndex::new(7).unwrap();
+        fill_create_batch(&mut batch, &table, "tok", &bridge, index, &gateway).unwrap();
         let sealed = batch.finish().unwrap();
-        assert_eq!(sealed.body_seqs().len(), 5);
-        assert!((0..5).all(|i| !sealed.body_echo(i)));
+        assert_eq!(sealed.body_seqs().len(), 7);
+        assert!((0..7).all(|i| !sealed.body_echo(i)));
         let newrule = nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWRULE);
-        let nft_types: Vec<u16> = NlMsgIter::new(sealed.bytes())
+        let body: Vec<_> = NlMsgIter::new(sealed.bytes())
             .map(|m| m.unwrap())
             .filter(|m| m.header().msg_type() >> 8 == NFNL_SUBSYS_NFTABLES.into())
-            .map(|m| m.header().msg_type())
             .collect();
-        assert_eq!(nft_types.len(), 5);
-        assert_eq!(nft_types.iter().filter(|t| **t == newrule).count(), 1);
-        assert_eq!(nft_types.last(), Some(&newrule));
-        let msg = NlMsgIter::new(sealed.bytes())
-            .map(|m| m.unwrap())
-            .find(|m| m.header().msg_type() == newrule)
-            .unwrap();
-        let rule = DumpedRule::decode(msg.payload(), NftFamily::Ipv4, &table).unwrap();
+        let is_rule: Vec<_> = body
+            .iter()
+            .map(|m| m.header().msg_type() == newrule)
+            .collect();
+        assert_eq!(is_rule, [false, false, false, false, false, true, true]);
+        let rule =
+            |at: usize| DumpedRule::decode(body[at].payload(), NftFamily::Ipv4, &table).unwrap();
+        assert_eq!(rule(5).chain().as_str(), "foreign_source");
+        assert_eq!(
+            rule(5).exprs(),
+            &foreign_source::rule_exprs(index, &gateway).unwrap()
+        );
+        let rule = rule(6);
         assert_eq!(rule.chain().as_str(), "postrouting");
         assert_eq!(
             rule.exprs(),
@@ -3388,7 +3510,8 @@ mod tests {
                 "add_address",
                 "verify_owned",
                 "set_up",
-                "apply_nft"
+                "apply_nft",
+                "verify_nft"
             ]
         );
         assert!(token_names_network(&c.bridge_token, &nname("web")));
@@ -3902,7 +4025,8 @@ mod tests {
                 "add_address",
                 "verify_owned",
                 "set_up",
-                "apply_nft"
+                "apply_nft",
+                "verify_nft"
             ]
         );
         assert_eq!(c.bridge_index.get(), 7);
@@ -4190,9 +4314,16 @@ mod tests {
             t: &NftName,
             k: &str,
             b: &IfName,
+            i: IfIndex,
             g: &IpPrefix,
         ) -> Result<(), NftApplyFailure> {
-            self.inner.apply_nft(t, k, b, g)
+            self.inner.apply_nft(t, k, b, i, g)
+        }
+        fn verify_nft(&self, t: &NftName, i: IfIndex, g: &IpPrefix) -> Result<(), NetError> {
+            self.inner.verify_nft(t, i, g)
+        }
+        fn delete_nft(&self, n: &NetworkName, t: &str) -> Result<(), NetError> {
+            self.inner.delete_nft(n, t)
         }
     }
 }

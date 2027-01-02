@@ -56,10 +56,11 @@ compile_error!(
     "the `netns-dial-test-support` feature exposes raw frame injection and must not be enabled in release builds"
 );
 
-// dns-helper の後始末・回収の期限を短縮する試験専用の入口（NET-5・REPAIR-5）。
+// dns-helper の後始末・回収の期限を短縮する入口と、送信元の証明なしに上流への転送を動かす入口
+// （`SourceVerified::for_test`・`HostResolver::fixed_for_test`）。どちらも試験専用（NET-5・NET-12・SEC-1・REPAIR-5）。
 #[cfg(all(feature = "dns-helper-test-support", not(debug_assertions)))]
 compile_error!(
-    "the `dns-helper-test-support` feature shortens dns helper cleanup and recovery deadlines and must not be enabled in release builds"
+    "the `dns-helper-test-support` feature shortens dns helper cleanup and recovery deadlines, forges the source verification proof for dns forwarding, and must not be enabled in release builds"
 );
 
 /// uapi 定数を `libc` と `const` 評価で照合するマクロ（Linux の試験ビルド限定。MVM-4・REPAIR-12）。

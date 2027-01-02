@@ -22,8 +22,10 @@ pasta-test-support = []
 netns-holder-test-support = []
 # 試験専用: dns-helper の起動元の後始末の期限（停止の猶予・SIGKILL 後の終了待ち）を短くする入口 `override_stop_timeouts_for_test`
 # （`launcher_killed_after_spawn_line` の否定確認の感度のため。NET-5・REPAIR-5・REPAIR-12・#3508）と、起動窓の回収全体の期限
-# `override_recover_timeout_for_test`（期限切れの Timeout と意図記録の保持の照合のため。#3559）。
-# リリースビルドで有効なら lib.rs の compile_error! で止める。結合試験 dns_helper_process が使う。依存は増えない。
+# `override_recover_timeout_for_test`（期限切れの Timeout と意図記録の保持の照合のため。#3559）。結合試験 dns_helper_process が使う。
+# あわせて、上流への転送を模擬の上流で動かす入口 `SourceVerified::for_test`（送信元の証明を偽造する）と
+# `HostResolver::fixed_for_test`（NET-12・SEC-1・#6192）。結合試験 dns_forward_tcp が使う。
+# リリースビルドで有効なら lib.rs の compile_error! で止める。依存は増えない。
 dns-helper-test-support = []
 # 試験専用: netns-dial helper の stdin 側の seqpacket 対の作成と、任意のバイト列・fd の送受信の入口
 # （`netns_dial::test_support`。helper の実プロセス経路の結合試験用。CRI-6・NET-3・SEC-1・REPAIR-12・#4479）。

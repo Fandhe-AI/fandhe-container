@@ -1,9 +1,9 @@
-//! DNS ヘルパーの TCP の受け口（NET-5・NET-12・SEC-1・REPAIR-5。`docs/design/network-wiring.md` D18「TCP の受け口」）。
+//! DNS ヘルパーの TCP の受け口と、上流への TCP の 1 往復（NET-5・NET-12・SEC-1・REPAIR-5。`docs/design/network-wiring.md` D18「TCP の受け口」）。
 //!
 //! - 受け付け: UDP の受信ループとは別のスレッド。1 接続を 1 スレッドで処理する
 //! - 送信元: accept の直後、接続の枠に数える前に確かめる（[`QueryHandler::tcp_source`]）。違えば何も読まずに閉じる
-//! - 名前の扱いは UDP と同じ [`QueryHandler::respond_from`]。転送（`Defer`）は未対応で、応答せずに閉じる
-//!   （製品の待受は転送しない。上流への TCP は NET-12・REPAIR-3）
+//! - 名前の扱いは UDP と同じ [`QueryHandler::respond_from`]。転送（`Defer`）は同じスレッドのまま上流へも TCP で聞く
+//!   （[`QueryHandler::respond_deferred_tcp`]。NET-12）。製品の待受は転送しない
 //! - 増幅の上限（UDP の `guarded_send`）は課さない。TCP は接続が成り立った時点で送信元を騙れないため
 
 use std::io::{self, Read, Write};
@@ -145,15 +145,53 @@ fn handle(
             return Ok(());
         };
         out.clear();
-        match handler.respond_from(peer, &header, query, &mut out) {
+        let mut reply = Vec::new();
+        let mut outcome = handler.respond_from(peer, &header, query, &mut out);
+        if outcome == HandlerOutcome::Defer {
+            outcome = handler.respond_deferred_tcp(peer, &header, query, until, stop, &mut reply);
+        } else {
+            reply.extend_from_slice(out.as_bytes());
+        }
+        match outcome {
             HandlerOutcome::Respond | HandlerOutcome::RespondForwarded(_) => {}
             HandlerOutcome::Defer | HandlerOutcome::NoResponse => return Ok(()),
         }
-        let body = out.as_bytes();
-        let len = u16::try_from(body.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-        conn.write_all(&[&len.to_be_bytes(), body].concat())?;
+        conn.write_all(&framed(&reply)?)?;
         count(answered);
     }
+}
+
+/// 長さを前に付ける（1 回で書くため、本文とつなげて返す）。
+fn framed(msg: &[u8]) -> io::Result<Vec<u8>> {
+    let len = u16::try_from(msg.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok([&len.to_be_bytes(), msg].concat())
+}
+
+/// 上流へ 1 往復する（NET-12）。接続・送信・受信の全部を 1 つの期限 `until` で切る（REPAIR-5）。
+/// 停止要求の後は接続しない（上流が複数あっても、次の上流へ進まずに終わる）。
+/// 返す応答は検証していない（長さは申告どおりで、65,535 バイトまで）。
+pub(super) fn exchange(
+    server: SocketAddr,
+    query: &[u8],
+    until: Instant,
+    stop: &AtomicBool,
+) -> io::Result<Vec<u8>> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let left = until.saturating_duration_since(Instant::now());
+    let stream = TcpStream::connect_timeout(&server, left)?;
+    let mut conn = Conn {
+        stream,
+        stop,
+        until,
+    };
+    conn.write_all(&framed(query)?)?;
+    let mut len = [0u8; 2];
+    conn.read_exact(&mut len)?;
+    let mut reply = vec![0; usize::from(u16::from_be_bytes(len))];
+    conn.read_exact(&mut reply)?;
+    Ok(reply)
 }
 
 /// 全体の期限と停止要求を、読み書きの 1 回ごとに確かめる接続（REPAIR-5）。
@@ -205,7 +243,7 @@ impl Write for Conn<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::dns_helper::tests::{named_query, recv_uninterrupted};
     use crate::dns_helper::{
@@ -251,8 +289,8 @@ mod tests {
         c
     }
 
-    fn framed(msg: &[u8]) -> Vec<u8> {
-        [&u16::try_from(msg.len()).unwrap().to_be_bytes(), msg].concat()
+    pub(in crate::dns_helper) fn framed(msg: &[u8]) -> Vec<u8> {
+        super::framed(msg).unwrap()
     }
 
     fn read_reply(mut c: &TcpStream) -> Vec<u8> {
@@ -386,6 +424,19 @@ mod tests {
         };
         run(false);
         run(true);
+    }
+
+    /// NET-12・REPAIR-5: 停止要求の後は、上流へ新しい接続を作らない。
+    #[test]
+    fn repair5_6192_no_upstream_connection_after_stop() {
+        let listener = TcpListener::bind((LOCAL, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let e = exchange(addr, b"query", until, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        // 接続は来た順に受けるので、後からつないだ方が最初に出てくれば、`exchange` はつないでいない。
+        let marker = connect(addr);
+        assert_eq!(listener.accept().unwrap().1, marker.local_addr().unwrap());
     }
 
     /// NET-5・SEC-1: 待受を作った時点で TCP も開いている（権限はこの直後に捨てる）。片方でも塞がっていれば作れない。

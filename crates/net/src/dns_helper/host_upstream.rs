@@ -153,9 +153,11 @@ impl HostResolver {
         }
     }
 
-    /// 任意のポートの模擬上流だけを持つ（試験専用）。読み直しは必ず失敗するので、ずっとこのまま。
-    #[cfg(test)]
-    pub(super) fn fixed_for_test(servers: &[SocketAddr]) -> Self {
+    /// 任意のポートの模擬上流だけを持つ。読み直しは必ず失敗するので、ずっとこのまま。
+    /// 試験専用で、単体試験か feature `dns-helper-test-support`（リリースでは compile_error）のときだけある。
+    #[cfg(any(test, feature = "dns-helper-test-support"))]
+    #[doc(hidden)]
+    pub fn fixed_for_test(servers: &[SocketAddr]) -> Self {
         let r = Self::with_reader(|| None, Instant::now());
         r.state.lock().unwrap().servers = servers.iter().copied().map(HostUpstream).collect();
         r

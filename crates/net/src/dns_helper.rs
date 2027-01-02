@@ -23,7 +23,7 @@
 //! - レジストリに無い名前は存在・不存在を断定せず REFUSED（AA=0）。[`upstream::ForwardingHandler`] を組み立てた場合に限り、
 //!   上流マッピング登録済みのコンテナからの管理外名はそのコンテナの `--dns` 上流へ転送する（ワーカー
 //!   [`MAX_INFLIGHT_DEFERRED`] 件の [`HandlerOutcome::Defer`] で行い、`serve` の受信ループを待たせない）。
-//!   この転送機構は製品の入口に未接続（`--dns` の上流の記録からの組み立ては #3072）。上流への TCP・AAAA・EDNS0 は未対応。
+//!   この転送機構は製品の入口に未接続（`--dns` の上流の記録からの組み立ては #3072）。AAAA・EDNS0 は未対応。
 //! - DNS ヘルパーは plugin 側（`NetworkPlugin` の実装）が起動し、`crates/net` は core 側のライブラリである
 //!   （PLUG-1。`docs/design/network-wiring.md` の前提）。
 //!
@@ -420,6 +420,21 @@ pub trait QueryHandler {
         _header: &DnsHeader,
         _datagram: &[u8],
         _out: &mut ResponseBuf,
+    ) -> HandlerOutcome {
+        HandlerOutcome::NoResponse
+    }
+
+    /// TCP で受けたクエリに `respond_from` が [`HandlerOutcome::Defer`] を返したときの応答処理。`out`（空で渡る）に
+    /// 65,535 バイトまでの応答を入れる。接続のスレッドから呼ぶ。`until`（接続の全体の期限）を過ぎず、`stop` が立てば
+    /// 早めに終えること（REPAIR-5）。返信しなければ接続を閉じる（既定）。
+    fn respond_deferred_tcp(
+        &self,
+        _peer: SocketAddr,
+        _header: &DnsHeader,
+        _datagram: &[u8],
+        _until: Instant,
+        _stop: &AtomicBool,
+        _out: &mut Vec<u8>,
     ) -> HandlerOutcome {
         HandlerOutcome::NoResponse
     }
